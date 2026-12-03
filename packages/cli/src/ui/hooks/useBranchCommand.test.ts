@@ -13,6 +13,22 @@ import type { LoadedSettings } from '../../config/settings.js';
 import * as interactiveMods from '../../services/interactive-mod-session.js';
 import { ModSession } from '../../services/mod-session.js';
 
+// 【補足】このファイルの役割: `/branch` コマンドの本体フック useBranchCommand（./useBranchCommand.ts、
+// 呼び出し元は AppContainer.tsx）の単体テスト。/branch は現在の会話（JSONL に記録されたセッション）を
+// 複製（fork）して新しいセッション ID に切り替え、分岐先で作業を続けられるようにする。
+// 処理のおおまかな順序（テストで固定している契約）:
+//   0. テレメトリ切り替えスロット（swap latch）を確保。他の /resume や /branch が実行中なら拒否
+//   1. 元セッションの記録を確定（finalize）してディスクへ書き出し（flush）
+//   2. ロールバック用に親セッションを読み込む → fork → 仮読み込み → タイトル保存（rename）→ 最終読み込み
+//   3. core 側のセッションを切り替え（config.startNewSession）→ Goal ランタイムの準備待ち
+//      → LLM クライアント初期化
+//   4. UI 側を切り替え（履歴クリア・再読み込み・セッション名表示・成功メッセージ）
+// 失敗時は「core と UI が別々のセッションを指す不整合（split-brain）」を起こさないよう、
+// 段階に応じて fork の削除や core の親セッションへの巻き戻し（rollback）を行う。
+// 【補足】ほぼすべての依存（SessionService、ChatRecordingService、各レジストリ、LLM クライアント）を
+// vi.fn() のモックで置き換え、呼び出しの有無・順序（mock.invocationCallOrder）で振る舞いを検証する。
+
+// 【補足】履歴の折りたたみ設定（collapseOnResume）を無効にした最小限の設定オブジェクト。
 const mockSettings = {
   merged: { ui: { history: { collapseOnResume: false } } },
 } as unknown as LoadedSettings;
@@ -59,9 +75,12 @@ describe('useBranchCommand', () => {
     abortAll: ReturnType<typeof vi.fn>;
   };
   // Mock Config shape covers only what useBranchCommand touches.
+  // （モックの Config は useBranchCommand が触る部分だけを持つ。そのため型は any にしている）
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let config: any;
 
+  // 【補足】useBranchCommand に渡すオプション一式を毎回組み立てる。beforeEach で作り直された
+  // 最新のモックを参照するため、定数ではなく関数にしている。
   const makeOptions = () => ({
     config,
     settings: mockSettings,
@@ -76,6 +95,11 @@ describe('useBranchCommand', () => {
   // Helper to build a ChatRecord-shaped user message for loadSession mocks.
   // Keeps intent explicit at each call site (genuine user msg vs. synthetic
   // subtype vs. non-text) without pulling in the full ChatRecord type here.
+  //
+  // 日本語
+  // loadSession のモック用に、ChatRecord 形式のユーザーメッセージを作るヘルパー。
+  // 完全な ChatRecord 型を持ち込まずに、呼び出し箇所ごとの意図（本物のユーザー発言か、
+  // subtype 付きの合成メッセージか、テキスト以外か）を明示できるようにする。
   const userRecord = (text: string, subtype?: string) => ({
     uuid: 'u' + text.slice(0, 3),
     parentUuid: null,
@@ -88,6 +112,8 @@ describe('useBranchCommand', () => {
     message: { role: 'user', parts: [{ text }] },
   });
 
+  // 【補足】各テストの前に全モックを「正常に成功する」既定の挙動で作り直す。
+  // 個々のテストは必要なモックだけ mockRejectedValue などで失敗させて分岐を再現する。
   beforeEach(() => {
     forkSession = vi
       .fn()
@@ -163,6 +189,11 @@ describe('useBranchCommand', () => {
     };
   });
 
+  // 【補足】ワークフローモードの状態スナップショット取得（captureWorkflowModeState）は、
+  // スワップ用ラッチ（latch: 同時実行を防ぐ排他フラグ）を確保した状態で行い、その完了を待ってから
+  // fork すること。held という未解決の Promise でスナップショット取得を止めておき、その間に
+  // fork が呼ばれていない（forksBeforeSnapshot === 0）ことを確認する。初期化失敗後は
+  // スナップショットから状態が復元（restore）され、ラッチも解放されること。
   it('waits for the mode snapshot under the swap latch before forking', async () => {
     const client = makeSwapSlotClient();
     client.initialize.mockRejectedValueOnce(new Error('destination failed'));
@@ -201,6 +232,12 @@ describe('useBranchCommand', () => {
     expect(client.isTelemetrySwapInProgress()).toBe(false);
   });
 
+  // 【補足】Mod（ユーザー拡張）のツール所有権が、失敗の段階ごとに正しく扱われることを検証する。
+  //   - rollback-init: 切り替え後の初期化に失敗し core を巻き戻した → 所有権を新たに復元
+  //   - forward-old: core の切り替え自体が状態変更前に失敗 → 所有権を新たに復元
+  //   - forward-target: core が新セッションに切り替わった後に失敗 → 復元しない（中断のまま）
+  //   - before-invalidate: fork が失敗し、ツールの無効化より前に止まった → 何も変えない
+  // captureToolSignal() は AbortSignal を返し、aborted でツールが無効化されたかを判定する。
   it.each([
     'rollback-init',
     'forward-old',
@@ -265,6 +302,8 @@ describe('useBranchCommand', () => {
     }
   });
 
+  // 【補足】バックグラウンドタスクが実行中のときは分岐を拒否し、何も変更せずにエラーを表示すること。
+  // 分岐するとセッションが切り替わり、実行中のタスクの結果の行き先が失われるため。
   it('refuses to branch while background work is running', async () => {
     backgroundTaskRegistry.hasRunningTasks.mockReturnValue(true);
     backgroundTaskRegistry.getAll.mockReturnValue([
@@ -296,6 +335,8 @@ describe('useBranchCommand', () => {
   });
 
   it.each([false, true])(
+    // 【補足】Mod のセッション同期（syncSession('resume')）は分岐が確定した後にだけ、
+    // かつ UI 切り替え（startNewSessionUI）より後に行われること。失敗時は呼ばれないこと。
     'synchronizes Mods only after a committed branch (failed: %s)',
     async (failed) => {
       const syncSession = vi.fn().mockResolvedValue(undefined);
@@ -335,6 +376,13 @@ describe('useBranchCommand', () => {
     // pre-increment mint re-uses an id the forked transcript still wears.
     // The seed is highestClaim + 1, computed against the NEW session id, and
     // must land AFTER the stats reset.
+    //
+    // 日本語
+    // fork のレコードは forkSession によって新しいセッション ID に付け替えられる。startNewSession は
+    // promptCount を 0 に戻すため、初期値（seed）を与えないと、次に前置インクリメントで発行する ID が
+    // fork した記録ですでに使われている ID と重複する。seed は「使用済みの最大番号 + 1」で、
+    // 新しいセッション ID を基準に計算し、統計のリセットより「後」に設定しなければならない。
+    // 【補足】promptId は `<セッションID>########<番号>` 形式。
     loadSession.mockImplementation(async (id: string) => ({
       conversation: {
         messages: [
@@ -346,6 +394,10 @@ describe('useBranchCommand', () => {
           // A background notification claims a higher id but is not a user
           // turn, so the mint seed (6) and the user-turn seed (2) diverge and
           // the assertion can tell them apart (R16).
+          //
+          // 日本語
+          // バックグラウンド通知はより大きな ID を使っているがユーザーのターンではない。そのため
+          // 発行用 seed（6）とユーザーターン数の seed（2）が異なる値になり、アサーションで両者を区別できる（R16）。
           {
             ...userRecord('background', 'notification'),
             sessionId: id,
@@ -364,12 +416,16 @@ describe('useBranchCommand', () => {
 
     // Mint seed 6 (highest claimed id 5 + 1); the visible Prompts statistic
     // seeds from the user-turn count (2), not the mint seed (S1).
+    // （発行用 seed は 6（使用済み最大 ID 5 + 1）。画面に見える Prompts 統計は発行用 seed ではなく、
+    // ユーザーターン数（2）から設定される（S1））
     expect(seedPromptCount).toHaveBeenCalledWith(6, 2);
     expect(startNewSessionUI.mock.invocationCallOrder[0]).toBeLessThan(
       seedPromptCount.mock.invocationCallOrder[0]!,
     );
   });
 
+  // 【補足】分岐が初期化された後に、各レジストリに残った終了済みのバックグラウンド状態をリセットすること。
+  // 順序も検証: 保留状態のクリアは履歴の再読み込みより前、レジストリのリセットは UI 切り替えより後。
   it('clears terminal background state after the branch initializes', async () => {
     const { result } = renderHook(() => useBranchCommand(makeOptions()));
     await act(async () => {
@@ -396,6 +452,14 @@ describe('useBranchCommand', () => {
     // a stale tail; on rollback the restored recorder would chain its next
     // record's parentUuid to a record that's no longer the JSONL tail,
     // orphaning the custom_title record from the parent chain.
+    //
+    // 日本語
+    // 親セッションのスナップショットは finalize() の「後」でなければならない。finalize() は親の JSONL の
+    // 末尾に custom_title レコードを追記し、記録係（recorder）の lastCompletedUuid を進める。それより前に
+    // 取ったスナップショットは古い末尾を指してしまう。するとロールバック時に、復元された recorder が
+    // 次のレコードの parentUuid を「もう JSONL の末尾ではないレコード」につなげ、custom_title レコードが
+    // 親チェーンから孤立する。
+    // 【補足】各モックが order 配列に名前を積むことで、呼び出し順序全体を 1 つの配列として検証している。
     const order: string[] = [];
     finalize.mockImplementation(() => order.push('finalize'));
     flush.mockImplementation(async () => {
@@ -431,16 +495,18 @@ describe('useBranchCommand', () => {
     expect(order).toEqual([
       'finalize',
       'flush',
-      'load', // parent snapshot for rollback (after finalize so it captures the custom_title append)
+      'load', // parent snapshot for rollback (after finalize so it captures the custom_title append) （ロールバック用の親スナップショット。custom_title の追記を含めるため finalize の後）
       'fork',
-      'load', // provisional fork load
+      'load', // provisional fork load （fork の仮読み込み）
       'rename',
-      'load', // final load after title persistence
+      'load', // final load after title persistence （タイトル保存後の最終読み込み）
       'config.start',
       'goal.ready',
     ]);
   });
 
+  // 【補足】core に渡すセッションデータは、タイトル追記後に読み直したもの（titled）であること。
+  // 仮読み込み（provisional）を渡すと、記録の末尾がタイトルレコードより前を指してしまう。
   it('starts the forked recorder from the post-title JSONL tail', async () => {
     const parent = {
       conversation: { messages: [userRecord('parent msg')] },
@@ -480,6 +546,8 @@ describe('useBranchCommand', () => {
     expect(getGoalRuntimeReady).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】fork したセッションの Goal（目標管理）状態が壊れていたら、core を親に戻し
+  // （startNewSession が 2 回: 分岐先へ→親へ）、fork を削除し、UI は切り替えずにエラーを表示すること。
   it('rolls core back when the fork contains malformed Goal state', async () => {
     getGoalRuntimeReady.mockRejectedValueOnce(
       new Error('unsupported Goal lifecycle record'),
@@ -504,6 +572,8 @@ describe('useBranchCommand', () => {
     );
   });
 
+  // 【補足】以下はタイトル決定ロジックのテスト。分岐先のタイトルは「基本名(番号)」形式で、
+  // 既存タイトルと重ならない最小の番号が付く。名前を指定した場合は 'manual'、自動生成は 'auto' として保存される。
   it('records the user-provided name with a numeric suffix', async () => {
     const { result } = renderHook(() => useBranchCommand(makeOptions()));
     await act(async () => {
@@ -521,6 +591,10 @@ describe('useBranchCommand', () => {
     // `findSessionTitlesByPrefix` returns every existing title under the
     // `${name}(` prefix in one shot, so the bump logic picks the
     // first free slot in memory — no per-candidate disk probe.
+    //
+    // 日本語
+    // `findSessionTitlesByPrefix` は `${name}(` で始まる既存タイトルを一度にすべて返すので、
+    // 番号を進めるロジックはメモリ上で最初の空き番号を選ぶ。候補ごとにディスクを調べることはしない。
     findSessionTitlesByPrefix.mockResolvedValue(['my-branch(1)']);
 
     const { result } = renderHook(() => useBranchCommand(makeOptions()));
@@ -540,6 +614,11 @@ describe('useBranchCommand', () => {
     // collision lookup must be a single project-wide scan, not N probes.
     // Reviewer's concern was that 99 sequential probes can stall /branch
     // on dense title spaces.
+    //
+    // 日本語
+    // 性能上の不変条件を固定する: 衝突がどれだけ多くても、衝突の確認はプロジェクト全体を 1 回走査する
+    // だけで、N 回の個別確認ではないこと。レビュアーの懸念は、タイトルが密集していると 99 回の
+    // 逐次確認で /branch が止まってしまうことだった。
     findSessionTitlesByPrefix.mockResolvedValue([
       'my-branch(1)',
       'my-branch(2)',
@@ -568,6 +647,8 @@ describe('useBranchCommand', () => {
     });
     // deriveFirstPrompt collapses whitespace and truncates to 100 chars;
     // "help me fix the login bug" fits, then + "(1)"
+    // （deriveFirstPrompt は空白をまとめて 100 文字に切り詰める。"help me fix the login bug" は
+    // 収まるので、そこに "(1)" が付く）
     expect(renameSession).toHaveBeenCalledWith(
       expect.any(String),
       'help me fix the login bug(1)',
@@ -575,6 +656,7 @@ describe('useBranchCommand', () => {
     );
   });
 
+  // 【補足】名前が無い場合、元セッションにユーザーが付けたタイトルがあればそれを優先する。
   it('prefers the source custom title when no name is given', async () => {
     getCurrentCustomTitle.mockReturnValue('My Project');
 
@@ -598,6 +680,9 @@ describe('useBranchCommand', () => {
     ['(Branch)', 'help me fix the login bug(1)'],
     ['(Branch 2)', 'help me fix the login bug(1)'],
   ])(
+    // 【補足】元タイトルに付いている分岐由来の接尾辞（"(2)"、" (Branch)"、" (Branch 2)"）は取り除いて
+    // から番号を付ける（分岐を重ねても "X(1)(1)" のように増殖しないため）。空白付きの " (2)" は
+    // ユーザーが付けた名前の一部とみなして残す。接尾辞だけのタイトルは最初のプロンプトにフォールバックする。
     'normalizes the derived source title %s',
     async (sourceTitle, expectedTitle) => {
       getCurrentCustomTitle.mockReturnValue(sourceTitle);
@@ -615,6 +700,8 @@ describe('useBranchCommand', () => {
     },
   );
 
+  // 【補足】タイトルが無いセッションでは、セッション選択画面（picker）と同じ表示名を基本名に使う。
+  // 表示名が空・空白だけなら最初のプロンプトにフォールバックする（次のテスト）。
   it('uses the picker display name for an untitled source session', async () => {
     const pickerDisplayName = `Error: first line\n${'x'.repeat(120)}`;
     getSessionDisplayName.mockResolvedValue(pickerDisplayName);
@@ -652,6 +739,7 @@ describe('useBranchCommand', () => {
     },
   );
 
+  // 【補足】明示的に指定した名前の中の "(2026)" は接尾辞として除去せず、そのまま残すこと。
   it('preserves a numeric token in an explicit branch name', async () => {
     const { result } = renderHook(() => useBranchCommand(makeOptions()));
     await act(async () => {
@@ -682,6 +770,8 @@ describe('useBranchCommand', () => {
     );
   });
 
+  // 【補足】role が user でも、cron（定期実行）や notification（通知）など subtype 付きの合成メッセージは
+  // ユーザーが打ったプロンプトではないので、タイトルの元にしないこと。
   it('skips synthetic user-role records (cron, notification, etc.) and picks the first real prompt', async () => {
     loadSession.mockResolvedValue({
       conversation: {
@@ -706,6 +796,7 @@ describe('useBranchCommand', () => {
     );
   });
 
+  // 【補足】成功時に 2 つの INFO メッセージ（分岐したこと／元の会話に戻るための /resume コマンド）を出すこと。
   it('emits the Claude-style success pair naming the branch and the resume hint with the old sessionId', async () => {
     const { result } = renderHook(() => useBranchCommand(makeOptions()));
     await act(async () => {
@@ -728,6 +819,8 @@ describe('useBranchCommand', () => {
     );
   });
 
+  // 【補足】LLM クライアントの初期化時に、セッション開始の理由として 'branch' を渡すこと
+  // （SessionStart フックなどが開始理由を区別できるようにするため）。
   it('initializes LlmClient with SessionStartSource.Branch', async () => {
     const initialize = vi.fn().mockResolvedValue(undefined);
     config.getLlmClient = () => ({ initialize });
@@ -755,6 +848,7 @@ describe('useBranchCommand', () => {
     );
   });
 
+  // 【補足】以下は失敗系。fork 前後のどこで失敗しても、セッションを中途半端に切り替えないことを検証する。
   it('surfaces an error item and does not switch sessions when forkSession throws', async () => {
     forkSession.mockRejectedValue(new Error('disk full'));
 
@@ -811,6 +905,14 @@ describe('useBranchCommand', () => {
     // undo and reintroduce the #9833 double-count (#9844). The latch also
     // runs BEFORE any outgoing-session work, so nothing is finalized or
     // forked on a rejection.
+    //
+    // 日本語
+    // 別の /resume や /branch がテレメトリ切り替え用の唯一のスロットを確保しているため、
+    // beginTelemetrySwap は false を返す。フックはエラーを表示し、fork を作らず、何も確定（settle）
+    // してはならない。そのスロットは実行中の切り替えのものであり、ここで commit や abort をすると
+    // その切り替えが用意した取り消し処理（undo）を捨ててしまい、#9833 の二重計上が再発する（#9844）。
+    // ラッチの確保は送り出し側セッションのどの処理よりも「前」に行うので、拒否された場合は
+    // finalize も fork も一切行われない。
     const beginTelemetrySwap = vi.fn().mockReturnValue(false);
     const commitTelemetrySwap = vi.fn();
     const abortTelemetrySwap = vi.fn();
@@ -851,6 +953,13 @@ describe('useBranchCommand', () => {
     // ({ initialize: vi.fn() }) has no commitTelemetrySwap, so the settle
     // there is an optional-chained no-op — observe the release through a
     // stateful slot fake instead.
+    //
+    // 日本語
+    // ステップ 0 で開いたラッチにより、core の切り替え前の処理（flush / fork / タイトル保存）が失敗しても、
+    // この試行がスロットを所有している。catch 節はそのトランザクションを確定させなければならず、そうしないと
+    // 次の切り替えが "already in progress" で拒否される（#9844）。既定のクライアントモック
+    // （{ initialize: vi.fn() }）には commitTelemetrySwap が無いので、そこでの確定はオプショナルチェーン
+    // （`?.`）による何もしない呼び出しになる。そこで代わりに状態を持つスロットのフェイクで解放を観察する。
     forkSession.mockRejectedValue(new Error('disk full'));
     const llmClient = makeSwapSlotClient();
     config.getLlmClient = () => llmClient;
@@ -861,6 +970,7 @@ describe('useBranchCommand', () => {
     });
 
     // The failure surfaced before any core/UI swap...
+    // （失敗は core/UI の切り替えより前に表面化し…）
     expect(startNewSessionConfig).not.toHaveBeenCalled();
     expect(startNewSessionUI).not.toHaveBeenCalled();
     expect(addItem).toHaveBeenCalledWith(
@@ -872,11 +982,13 @@ describe('useBranchCommand', () => {
     );
     // ...and the catch settled (committed, never aborted) the transaction
     // this attempt opened.
+    // （…catch 節はこの試行が開いたトランザクションを確定させた（commit のみ、abort は無し））
     expect(llmClient.commitTelemetrySwap).toHaveBeenCalledTimes(1);
     expect(llmClient.abortTelemetrySwap).not.toHaveBeenCalled();
 
     // The released slot admits the next attempt: the retry is NOT rejected
     // with "already in progress" and completes the full swap.
+    // （解放されたスロットは次の試行を受け入れる: 再試行は "already in progress" で拒否されず、切り替えを最後まで完了する）
     forkSession.mockResolvedValue({
       filePath: '/tmp/new.jsonl',
       copiedCount: 2,
@@ -902,6 +1014,8 @@ describe('useBranchCommand', () => {
       () => renameSession.mockRejectedValue(new Error('title write failed')),
     ],
   ])(
+    // 【補足】タイトル保存が false を返す／例外を投げる場合は、作った fork を削除し、親セッションのまま
+    // 何も切り替えないこと。【補足】`_label` の先頭 `_` は「未使用の引数」を示す慣習。
     'removes the fork and leaves the parent active when title persistence %s',
     async (_label, arrange) => {
       arrange();
@@ -925,9 +1039,9 @@ describe('useBranchCommand', () => {
       lastCompletedUuid: 'u2',
     };
     loadSession
-      .mockResolvedValueOnce(loaded) // parent rollback snapshot
-      .mockResolvedValueOnce(loaded) // provisional fork
-      .mockResolvedValueOnce(undefined); // final titled fork
+      .mockResolvedValueOnce(loaded) // parent rollback snapshot （ロールバック用の親スナップショット）
+      .mockResolvedValueOnce(loaded) // provisional fork （fork の仮読み込み）
+      .mockResolvedValueOnce(undefined); // final titled fork （タイトル付き fork の最終読み込み。ここで失敗させる）
 
     const { result } = renderHook(() => useBranchCommand(makeOptions()));
     await act(async () => {
@@ -947,6 +1061,13 @@ describe('useBranchCommand', () => {
     // the recorder silently writes subsequent user input into an orphan
     // JSONL. This test pins the rollback invariant — after the failure core
     // must be back on the parent sessionId with the parent's ResumedSessionData.
+    //
+    // 日本語
+    // レビュアーが指摘したシナリオ: config.startNewSession は成功する（core は fork 側に移る）が、
+    // その後 getLlmClient().initialize() が reject する。ロールバックが無いと、core は fork 側、UI は
+    // 親側のままになり、記録係がその後のユーザー入力を孤立した JSONL に黙って書き込んでしまう。
+    // このテストはロールバックの不変条件を固定する: 失敗後、core は親の ResumedSessionData とともに
+    // 親のセッション ID に戻っていなければならない。
     const oldSessionId = '12345678-aaaa-bbbb-cccc-dddddddddddd';
     const parentResumed = {
       conversation: { messages: [userRecord('parent msg')] },
@@ -960,14 +1081,15 @@ describe('useBranchCommand', () => {
     };
     // The parent is loaded once for rollback. The fork is loaded before and
     // after its title append so the live recorder starts at the true tail.
+    // （親はロールバック用に 1 回読み込む。fork はタイトル追記の前後で読み込み、稼働中の記録係が本当の末尾から始まるようにする）
     loadSession.mockImplementation(async (sid: string) =>
       sid === oldSessionId ? parentResumed : forkResumed,
     );
 
     const llmClient = makeSwapSlotClient();
     llmClient.initialize
-      .mockRejectedValueOnce(new Error('init boom')) // fork init fails
-      .mockResolvedValueOnce(undefined); // rollback re-init succeeds
+      .mockRejectedValueOnce(new Error('init boom')) // fork init fails （fork 側での初期化が失敗）
+      .mockResolvedValueOnce(undefined); // rollback re-init succeeds （ロールバック後の再初期化は成功）
     config.getLlmClient = () => llmClient;
 
     const { result } = renderHook(() => useBranchCommand(makeOptions()));
@@ -976,6 +1098,7 @@ describe('useBranchCommand', () => {
     });
 
     // Core was swapped to the fork, then rolled back to the parent.
+    // （core は一度 fork に切り替わり、その後親に戻された）
     expect(startNewSessionConfig).toHaveBeenNthCalledWith(
       1,
       expect.not.stringMatching(oldSessionId),
@@ -988,6 +1111,7 @@ describe('useBranchCommand', () => {
     );
     // Client was re-initialized after rollback so chat history re-hydrates
     // against the parent session.
+    // （ロールバック後にクライアントを再初期化し、チャット履歴を親セッションの内容で復元する）
     expect(llmClient.initialize).toHaveBeenCalledTimes(2);
     // The rollback aborted the transaction this attempt opened — never
     // committed it. The true return is safe to assert here: initialize ran
@@ -995,10 +1119,18 @@ describe('useBranchCommand', () => {
     // also returns true — unlike the open-but-unarmed shape, which the
     // slot fake over-approximates (#9844 review; see
     // mock-swap-slot-client.ts).
+    //
+    // 日本語
+    // ロールバックは、この試行が開いたトランザクションを abort した（commit はしていない）。
+    // ここで戻り値 true を検証しても安全: 開いているトランザクションの間に initialize が実行されたので、
+    // 本物のクライアントも取り消し処理（undo）を用意しており true を返す。開いているが undo 未準備の形は
+    // スロットのフェイクが過大に近似している（true を返してしまう）ので、その場合とは異なる
+    // （#9844 のレビュー。mock-swap-slot-client.ts を参照）。
     expect(llmClient.abortTelemetrySwap).toHaveBeenCalledTimes(1);
     expect(llmClient.abortTelemetrySwap).toHaveReturnedWith(true);
     expect(llmClient.commitTelemetrySwap).not.toHaveBeenCalled();
     // UI never switched — no cleared history, no UI sessionId swap.
+    // （UI は一度も切り替わっていない。履歴のクリアも UI のセッション ID 変更も無い）
     expect(clearItems).not.toHaveBeenCalled();
     expect(loadHistory).not.toHaveBeenCalled();
     expect(startNewSessionUI).not.toHaveBeenCalled();
@@ -1006,6 +1138,7 @@ describe('useBranchCommand', () => {
     expect(removeSession).toHaveBeenCalledTimes(1);
     expect(backgroundTaskRegistry.reset).not.toHaveBeenCalled();
     // User sees the failure.
+    // （ユーザーには失敗が表示される）
     expect(addItem).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'error',
@@ -1019,6 +1152,10 @@ describe('useBranchCommand', () => {
     // If the rollback initialize() itself rejects, the swap of sessionId +
     // recorder has still happened — that is the load-bearing invariant —
     // so we just log and surface the original failure without crashing.
+    //
+    // 日本語
+    // ロールバック時の initialize() 自体が reject しても、セッション ID と記録係の切り戻しはすでに
+    // 済んでいる（これが肝心な不変条件）。なので、クラッシュさせずにログを出し、元の失敗を表示するだけにする。
     const oldSessionId = '12345678-aaaa-bbbb-cccc-dddddddddddd';
     loadSession.mockResolvedValue({
       conversation: { messages: [userRecord('parent msg')] },
@@ -1040,6 +1177,7 @@ describe('useBranchCommand', () => {
     });
 
     // Core was still rolled back to the parent sessionId.
+    // （それでも core は親のセッション ID に戻されている）
     expect(startNewSessionConfig).toHaveBeenNthCalledWith(
       2,
       oldSessionId,
@@ -1050,6 +1188,7 @@ describe('useBranchCommand', () => {
       expect.stringContaining('Rollback after failed /branch init failed'),
     );
     // Original failure is what the user sees, not the rollback failure.
+    // （ユーザーに見えるのは元の失敗であり、ロールバックの失敗ではない）
     expect(addItem).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'error',
@@ -1069,6 +1208,15 @@ describe('useBranchCommand', () => {
     // Pin the invariant by making remount() — which runs after the UI swap —
     // throw, then assert: only ONE config.startNewSession call (to the
     // branch), no second call resetting it back to the parent.
+    //
+    // 日本語
+    // レビュアーが指摘した逆方向の不整合（split-brain）: UI がいったん分岐先に確定したら、その後の失敗
+    // （フックの発火、再マウント、案内メッセージの描画）で catch 節が core をロールバックしてはならない。
+    // ロールバックすると、ユーザーには分岐先の UI が見えているのに、新しいプロンプトはすべて親の JSONL に
+    // 記録されてしまう。
+    //
+    // UI 切り替え後に実行される remount() で例外を投げさせ、config.startNewSession の呼び出しが
+    // 分岐先への 1 回だけで、親に戻す 2 回目が無いことを検証してこの不変条件を固定する。
     const oldSessionId = '12345678-aaaa-bbbb-cccc-dddddddddddd';
     remount.mockImplementation(() => {
       throw new Error('remount boom');
@@ -1080,18 +1228,22 @@ describe('useBranchCommand', () => {
     });
 
     // UI did swap.
+    // （UI は切り替わった）
     expect(startNewSessionUI).toHaveBeenCalledTimes(1);
     expect(clearItems).toHaveBeenCalled();
     expect(loadHistory).toHaveBeenCalled();
     // Core did NOT roll back to the parent — only the initial swap to
     // the branch. A second call with `oldSessionId` would mean the catch
     // block reverted core while UI stayed on the branch.
+    // （core は親に戻っていない。分岐先への最初の切り替えだけ。`oldSessionId` での 2 回目の呼び出しがあれば、
+    // UI は分岐先のまま catch 節が core を戻したことになる）
     expect(startNewSessionConfig).toHaveBeenCalledTimes(1);
     expect(startNewSessionConfig).not.toHaveBeenCalledWith(
       oldSessionId,
       expect.anything(),
     );
     // The user still sees the failure surfaced as an error item.
+    // （それでもユーザーには失敗がエラーとして表示される）
     expect(addItem).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'error',
@@ -1107,6 +1259,8 @@ describe('useBranchCommand', () => {
     // Guards the "swap core first" invariant: if core swap fails after the
     // disk fork succeeds, the UI must stay on the parent — no cleared
     // history, no new UI sessionId — so the user is not stranded.
+    // （「core を先に切り替える」不変条件を守る: ディスク上の fork が成功した後に core の切り替えが失敗したら、
+    // UI は親のまま（履歴クリアなし、UI のセッション ID 変更なし）にし、ユーザーが行き場を失わないようにする）
     startNewSessionConfig.mockImplementation(() => {
       throw new Error('core boom');
     });
@@ -1147,6 +1301,8 @@ describe('useBranchCommand', () => {
 
     // loadHistory should have been called with items that include
     // suppressOnRestore and a collapse-summary item.
+    // （loadHistory には、suppressOnRestore 付きの項目と collapse-summary（折りたたみ要約）項目を
+    // 含む一覧が渡されているはず。collapseOnResume 設定が有効なときに古い履歴を折りたたむ機能）
     expect(loadHistory).toHaveBeenCalledTimes(1);
     const loadedItems = loadHistory.mock.calls[0][0];
     expect(loadedItems).toEqual(

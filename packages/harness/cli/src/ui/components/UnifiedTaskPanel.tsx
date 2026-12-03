@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /tasks（別名 /bg）で開く「バックグラウンドタスク一覧」パネル。
+// シェルコマンド・ワークフロー・内部エージェント・サブエージェント（通常/チームメイト）・動画生成といった
+// 種類の異なるタスク（core の UnifiedTask、ユニオン型）を 1 つの一覧にまとめ、種類ごとに見出しを付けて表示する。
+// - 呼び出し元: ui/commands/tasksCommand.tsx、AppContainer.tsx（LiveUnifiedTaskPanel）
+// - Enter で種類別の詳細画面へ（シェル出力 / AgentTaskDetailView / WorkflowPanel / 内部エージェント詳細）
+// - k キーで選択中タスクを停止（実行中）またはクリア（終了済み）。実処理は呼び出し元の onDismissTask
+// - 詳細表示中のタスクには TaskRegistry の retainReason を付け、終了後の自動削除（evictTerminal）から守る
 import type React from 'react';
 import { useState, useCallback, useMemo, useEffect } from 'react';
 import { Box, Text } from 'ink';
@@ -41,8 +48,11 @@ import { useTaskRegistry } from '../contexts/TaskRegistryContext.js';
 import { WorkflowPanel } from './WorkflowPanel.js';
 
 // ── Helpers ──
-// ── 補助関数 ──
+// ── 補助関数（ヘルパー） ──
 
+// 【補足】バックグラウンドのシェルコマンドは終了コード取得等のため「(\n<元のコマンド>\n); __code=$?; ...」の形に
+// 包まれて保存される（ui/utils/backgroundTaskStatus.ts にも同じ処理がある）。正規表現で元のコマンド部分だけを取り出し、
+// 形式が合わなければそのまま返す。`[\s\S]*?` は改行も含む任意の文字列への最短一致。
 function extractOriginalCommand(command: string): string {
   const match = command.match(/^\(\n([\s\S]*?)\n\); __code=\$\?;/);
   return match ? match[1] : command;
@@ -52,6 +62,7 @@ function formatCommandFirstLine(command: string): string {
   return extractOriginalCommand(command).split('\n')[0];
 }
 
+// 【補足】実行時間を「42s」「3m 5s」の形式にする。終了済みなら終了時刻まで、実行中なら現在時刻までの差を使う。
 function formatRuntime(task: BashUnifiedTask): string {
   const end = task.endTime ?? Date.now();
   const elapsed = Math.max(0, Math.floor((end - task.startTime) / 1000));
@@ -61,6 +72,9 @@ function formatRuntime(task: BashUnifiedTask): string {
   return `${m}m ${s}s`;
 }
 
+// 【補足】実行中のあいだ 1 秒ごとに state（tick）を更新して再描画を起こし、経過時間表示を進めるためのフック。
+// tick の値自体は使わない（`const [, setTick]` は配列の分割代入で 1 番目を読み飛ばす書き方）。
+// 終了すると effect の後始末（return の関数）で clearInterval され、タイマーが止まる。
 function useElapsedTime(task: BashUnifiedTask): string {
   const [, setTick] = useState(0);
 
@@ -73,6 +87,8 @@ function useElapsedTime(task: BashUnifiedTask): string {
   return formatRuntime(task);
 }
 
+// 【補足】以下の taskLabel / taskStatusColor / taskStatusLabel / taskInfo は、一覧の 1 行に出す「名前・状態の色・状態文字・補足情報」を
+// タスクの種類ごとに決める関数。isBashTask などは型ガード関数で、true の分岐内では task がその種類の型として扱われる。
 function taskLabel(task: UnifiedTask): string {
   if (isBashTask(task)) {
     return formatCommandFirstLine(task.command);
@@ -122,6 +138,9 @@ function taskStatusLabel(task: UnifiedTask): string {
   return task.status;
 }
 
+// 【補足】右端の補足情報。例: シェル→「PID 1234」、サブエージェント→「種類 · 実行中の最後の操作」、
+// ワークフロー→「3 agents · 現在のフェーズ名 · 実行中エージェント名 · 最後に使ったツール名」。
+// ワークフローでは進捗配列を末尾から探す（[...arr].reverse() で元の配列を壊さずに逆順コピー）ことで最新の状態を得る。
 function taskInfo(task: UnifiedTask): string {
   if (isBashTask(task)) {
     return `PID ${task.executionId}`;
@@ -172,10 +191,13 @@ function taskInfo(task: UnifiedTask): string {
   return '';
 }
 
+// 【補足】停止（kill）できるタスクか。内部エージェントで killable=false が明示されたものだけ停止不可。
 function isKillableTask(task: UnifiedTask): boolean {
   return !(isInternalAgentTask(task) && task.killable === false);
 }
 
+// 【補足】`Extract<Union, { type: 'x' }>` はユニオン型から type が 'x' のメンバーだけを取り出すユーティリティ型。
+// 戻り値の `item is ...` により、find の結果がその具体的な型として扱われる。
 function isWorkflowAgentProgress(
   item: WorkflowProgressItem,
 ): item is Extract<WorkflowProgressItem, { type: 'workflow_agent' }> {
@@ -200,28 +222,31 @@ function UnifiedTaskRow({
   index: number;
   isActive: boolean;
 }) {
+  // 【補足】1 行の構成（下の JSX のコメント: Indicator / Label / Status / Info）:
+  // 左から「選択記号または番号（3 文字幅）」「タスク名（残りの幅を使い、はみ出たら切り詰め）」
+  // 「状態（14 文字幅）」「補足情報（20 文字幅）」。選択中の行は背景色を変える。
   const textColor = isActive ? theme.ui.focus : theme.text.primary;
   const bg = isActive ? theme.background.focus : undefined;
 
   return (
     <Box flexDirection="row" backgroundColor={bg}>
-      {/* Indicator: 3 chars（状態を示す記号の幅は3桁。） */}
+      {/* Indicator: 3 chars */}
       <Box width={3} flexShrink={0}>
         <Text color={isActive ? theme.ui.focus : theme.text.secondary}>
           {isActive ? `${figures.pointer} ` : `${index + 1}.`}
         </Text>
       </Box>
-      {/* Label: fills remaining space（ラベルは残りの幅を使う。） */}
+      {/* Label: fills remaining space */}
       <Box flexGrow={1} flexShrink={1} overflow="hidden" marginRight={1}>
         <Text color={textColor} wrap="truncate">
           {taskLabel(task)}
         </Text>
       </Box>
-      {/* Status（タスクの状態） */}
+      {/* Status */}
       <Box flexShrink={0} width={14}>
         <Text color={taskStatusColor(task)}>{taskStatusLabel(task)}</Text>
       </Box>
-      {/* Info（補足情報） */}
+      {/* Info */}
       <Box flexShrink={0} width={20}>
         <Text
           color={isActive ? theme.ui.focus : theme.text.secondary}
@@ -237,6 +262,7 @@ function UnifiedTaskRow({
 // ── Shell Output View (reused from TasksPanel pattern) ──
 // TasksPanel と同じ構成のシェル出力画面
 
+// 【補足】シェル詳細画面で表示する出力の末尾行数と、コマンド本文のプレビュー行数。
 const OUTPUT_TAIL_LINES = 9;
 const COMMAND_PREVIEW_LINES = 3;
 
@@ -299,6 +325,9 @@ function GenericStatusBadge({ task }: { task: UnifiedTask }) {
   }
 }
 
+// 【補足】シェルタスクの詳細画面。出力は ShellExecutionService が書き出すログファイルを 500ms ごとに読み直して表示する
+// （ポーリング）。ファイルが読めるまでは task.output（メモリ上の出力）を使う。
+// inFlight で読み込みの重複を防ぎ、cancelled で画面を閉じた後の setState（アンマウント後の更新）を防いでいる。
 function ShellOutputView({
   task,
   onBack,
@@ -348,6 +377,7 @@ function ShellOutputView({
 
   const runtime = useElapsedTime(task);
   const displayPath = logPath ? tildeifyPath(logPath) : undefined;
+  // 【補足】出力の行数を数える。末尾が改行で終わる場合の最後の空要素は数えず、出力が空なら 0 行とする。
   const { lines, lineCount } = useMemo(() => {
     const split = output.split('\n');
     const count = split[split.length - 1] === '' ? split.length - 1 : split.length;
@@ -420,6 +450,7 @@ function ShellOutputView({
   );
 }
 
+// 【補足】ワークフロータスクの詳細は WorkflowPanel.tsx に丸ごと任せる薄いラッパー（export して他からも使えるようにしている）。
 export function WorkflowTaskDetailView({
   task,
   onBack,
@@ -430,6 +461,8 @@ export function WorkflowTaskDetailView({
   return <WorkflowPanel task={task} onBack={onBack} />;
 }
 
+// 【補足】内部エージェント（CLI 自身が裏で動かす管理用エージェント）の詳細画面。状態・名前・種類・フェーズ・結果・エラーを表示するだけで、
+// 操作はできない（「Managed by the background service.」と表示）。
 function InternalAgentDetailView({
   task,
   onBack,
@@ -490,6 +523,8 @@ function InternalAgentDetailView({
 // ── UnifiedTaskPanel ──
 // タスクをまとめて表示するパネル
 
+// 【補足】props: tasks=表示対象の全タスク、onDismissTask=k キー押下時の処理、filterTask=表示するタスクの絞り込み条件、
+// title / emptyMessage=見出しと空のときの文言（既定は「Background tasks」「No background tasks.」）。
 export interface UnifiedTaskPanelProps {
   tasks: UnifiedTask[];
   onClose?: () => void;
@@ -551,6 +586,9 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
     };
   }, [tasks, filterTask]);
 
+  // 【補足】画面の状態: activeIndex=一覧の選択位置、detailView=今どの画面か（一覧 or 種類別の詳細）、
+  // detailTaskId=詳細表示中のタスク ID。詳細対象はオブジェクトではなく ID で持ち、毎回 displayTasks から引き直すことで
+  // タスクの最新状態を表示する。タスクが消えた・種類が合わない場合は下の useEffect で一覧に戻す。
   const [activeIndex, setActiveIndex] = useState(0);
   const [detailView, setDetailView] = useState<
     | 'list'
@@ -626,6 +664,8 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
     internalAgentDetailTask,
   ]);
 
+  // 【補足】`() => () => {...}` は「後始末関数を返す effect」。詳細対象が変わる・パネルが閉じるときに、
+  // 前のタスクに付けた retainReason（自動削除からの保護）を外す。
   useEffect(
     () => () => {
       if (detailTaskId) {
@@ -635,6 +675,8 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
     [detailTaskId, registry],
   );
 
+  // 【補足】詳細画面を開く。retainReason='task-detail-view' を付けると、TaskRegistry（core/src/tasks/task-registry.ts）の
+  // evictTerminal が終了済みタスクを一定時間後に削除する処理をスキップする。表示中にタスクが消えるのを防ぐため。
   const openDetail = useCallback(
     (
       task: UnifiedTask,
@@ -670,6 +712,7 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
 
   const isListActive = displayTasks.length > 0 && isListView;
 
+  // 【補足】一覧表示中（isListActive）だけ有効なキー操作: ↑/↓ で選択移動、Enter で種類に応じた詳細画面を開く。
   const actionHandlers = useMemo(
     (): Record<string, ActionHandler> => ({
       'dialog:navigate:up': () => {
@@ -699,6 +742,7 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
   );
   useRegisterActionHandlers('Dialog', actionHandlers, isListActive);
 
+  // 【補足】k / K で選択中のタスクを停止またはクリアする。終了済みタスクは一覧から消えるので、選択位置を 1 つ上へずらす。
   const fallbackHandler = useCallback<ActionHandler>(
     (key) => {
       if (key.sequence === 'k' || key.sequence === 'K') {
@@ -775,6 +819,7 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
   if (completedCount > 0) summaryParts.push(`${completedCount} completed`);
   if (failedCount > 0) summaryParts.push(`${failedCount} failed`);
   if (pausedCount > 0) summaryParts.push(`${pausedCount} paused`);
+  // 【補足】画面下部のキー操作ヒント。終了済みタスクなら「k clear」、停止できる実行中タスクなら「k kill」を出す。
   const taskDetailHint =
     selectedTask && isBashTask(selectedTask)
       ? SHORTCUT_HINTS.ENTER_OUTPUT
@@ -786,6 +831,9 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
         ? SHORTCUT_HINTS.K_KILL
         : undefined;
 
+  // 【補足】一覧の描画（下の JSX のコメント: Title + summary / Rows — grouped by type with separators の訳）:
+  // 見出しと集計（「2 running, 1 completed」など）を表示し、続いてタスクの行を並べる。
+  // displayTasks は種類順に並んでいるので、直前の行と type が変わったところで種類の見出し（「Commands (2)」など）を差し込む。
   return (
     <BaseTabDialog
       title=""
@@ -814,7 +862,7 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
         </Box>
       ) : (
         <Box flexDirection="column" marginTop={1}>
-          {/* Title + summary（見出しと集計結果） */}
+          {/* Title + summary */}
           <Text bold color={theme.ui.focus}>
             {title}
           </Text>
@@ -824,7 +872,7 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
               : `${displayTasks.length} task${displayTasks.length > 1 ? 's' : ''}`}
           </Text>
 
-          {/* Rows — grouped by type with separators（タスクの行は種類ごとにまとめ、グループ間に区切りを入れる。） */}
+          {/* Rows — grouped by type with separators */}
           {displayTasks.map((task, index) => {
             const prevTask = index > 0 ? displayTasks[index - 1] : null;
             const showSeparator = !prevTask || prevTask.type !== task.type;

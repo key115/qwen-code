@@ -18,11 +18,18 @@ import { ProgressBar } from '../ProgressBar.js';
 import { PrefixedMessage } from './PrefixedMessage.js';
 import { INDENT } from '../../constants/messageLayout.js';
 
+// 【補足】このファイルの役割: モデル API が混雑していてリクエストが「待ち行列（queue）」に入ったときの表示。
+// 待機中はスピナー＋進捗バー＋推定待ち時間、利用可能になったら ✓ と「continuing request」を表示する。
+// 呼び出し元: HistoryItemDisplay.tsx（履歴項目の type が 'model_queue' のとき）。
+// 状態（ModelQueueProps: status/progress/waitTimeMs など）は types.ts に定義され、
+// hooks/useLocalTuiSessionOrchestrator.ts が更新し、ready 後しばらくして履歴から消す。
+
 export interface ModelQueueMessageProps {
   modelQueue: ModelQueueProps;
   terminalWidth: number;
 }
 
+// 【補足】タイトル下に出す補足情報を組み立てる。現状は待機中の推定待ち時間だけ（なければ空文字）。
 function buildDetails(modelQueue: ModelQueueProps): string {
   const details: string[] = [];
   if (modelQueue.status === 'queued') {

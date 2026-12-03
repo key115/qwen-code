@@ -9,6 +9,11 @@ import com.alibaba.fastjson2.annotation.JSONType;
 
 import static com.alibaba.acp.sdk.protocol.client.request.LoadSessionRequest.LoadSessionRequestParams;
 
+// 【補足】このファイルの役割: ACP の「session/load」リクエスト。
+// 過去に作ったセッションを sessionId で再開（会話履歴を復元）するようエージェントへ依頼する。
+// AcpClient.java の loadSession() から送信される。
+// @JSONType(typeName = ...) は fastjson2 の注釈で、JSON の "method" 値（MethodMessage の typeKey）が
+// "session/load" のときにこのクラスへデシリアライズされるよう対応付ける。
 @JSONType(typeName = "session/load")
 public class LoadSessionRequest extends Request<LoadSessionRequestParams> {
     public LoadSessionRequest() {
@@ -19,6 +24,12 @@ public class LoadSessionRequest extends Request<LoadSessionRequestParams> {
         super("session/load", requestParams);
     }
 
+    // 【補足】params 部分。
+    // - sessionId: 再開するセッションの ID
+    // - cwd: エージェントが作業するディレクトリ（ファイル操作の基準パス）
+    // - mcpServers: このセッションで接続する MCP サーバーの一覧
+    // setter が this を返すので、new LoadSessionRequestParams().setSessionId(..).setCwd(..) のように
+    // メソッドチェーンで組み立てられる（AcpClient.java で使用）。
     public static class LoadSessionRequestParams extends Meta {
         private String sessionId;
         private String cwd;

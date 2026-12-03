@@ -28,6 +28,16 @@
 // 再起動マーカーは、この認証済みワーカー接続の内部だけ
 // で使う。公開クライアント向けの経路は設けない。
 
+// 【補足】このファイルの役割: Windows 専用の高権限（uiAccess）ワーカープロセスの本体。
+// 全体の流れ:
+//   1. デーモン（platform-windows/src/uia_worker.rs）が `--authorized-parent-pid` 付きでこのプロセスを起動
+//   2. 親プロセスが終了したら自分も終了するよう監視スレッドを立てる
+//   3. 現在ユーザーだけがアクセスできる ACL 付きで名前付きパイプを作り、接続を待つ
+//   4. 接続相手の PID/SID を確認し、親以外なら要求を読む前に切断する
+//   5. 1 行 1 JSON の要求を読み、handle_request で list/describe/call/shutdown を処理して応答を書く
+// UI Automation（Windows のアクセシビリティ API）の一部操作は uiAccess 権限が必要なため、
+// 権限の必要な処理だけをこの別プロセスに分離している。非 Windows では何もしない main が使われる。
+
 #[cfg(not(target_os = "windows"))]
 fn main() {
     eprintln!("cua-driver-uia: Windows-only. (this binary is a no-op on non-Windows hosts.)");
@@ -83,6 +93,8 @@ impl PipeResponse {
     }
 }
 
+// 【補足】自分の実行ファイル名が qwen-cua-driver-uia-local.exe かどうかで「-local チャネル」を判定し、
+// パイプ名（lib.rs の pipe_path）を切り替える。開発用ビルドと配布版の共存のため【推測】。
 #[cfg(target_os = "windows")]
 fn is_local_worker() -> bool {
     let is_local = std::env::current_exe()
@@ -101,6 +113,9 @@ struct SecurityAttributesRaw {
     b_inherit_handle: i32,
 }
 
+// 【補足】SDDL（セキュリティ記述子を表す文字列形式）を Win32 の SECURITY_ATTRIBUTES に変換する。
+// windows クレートを使わず extern "system" で Win32 API を直接宣言している（Java の JNI に近い）。
+// #[repr(C)] の構造体は C と同じメモリ配置になり、API にそのまま渡せる。
 #[cfg(target_os = "windows")]
 unsafe fn security_attrs_from_sddl(
     sddl: &str,
@@ -137,6 +152,9 @@ unsafe fn security_attrs_from_sddl(
     ))
 }
 
+// 【補足】アクセストークンからユーザー SID（Windows のユーザー識別子、例 "S-1-5-21-..."）を文字列で取り出す。
+// GetTokenInformation は「まずサイズだけ問い合わせ → バッファを確保して再呼び出し」という
+// Win32 の定番 2 段階パターン。受け取った token ハンドルはこの関数内で必ず閉じる。
 #[cfg(target_os = "windows")]
 unsafe fn token_user_sid(token: *mut std::ffi::c_void) -> Option<String> {
     #[repr(C)]
@@ -226,6 +244,8 @@ unsafe fn current_user_sid_string() -> Option<String> {
     token_user_sid(token)
 }
 
+// 【補足】名前付きパイプの接続相手のプロセス ID を取得し、そのプロセスのトークンから SID を得る。
+// 戻り値の (PID, SID) が lib.rs の client_identity_is_authorized で検証される。
 #[cfg(target_os = "windows")]
 unsafe fn named_pipe_client_identity(pipe: *mut std::ffi::c_void) -> Option<(u32, String)> {
     #[link(name = "kernel32")]
@@ -269,6 +289,9 @@ unsafe fn named_pipe_client_identity(pipe: *mut std::ffi::c_void) -> Option<(u32
     token_user_sid(token).map(|sid| (client_process_id, sid))
 }
 
+// 【補足】SDDL の意味: `D:P` = 継承しない DACL、`(A;;GA;;;{sid})` = そのユーザーに全権限を許可
+// （他のユーザーは許可が無いので拒否）、`S:(ML;;NW;;;LW)` = 整合性レベル Low 以上なら書き込み可
+// （uiAccess プロセスとの間で整合性レベルの差による接続失敗を避けるため【推測】）。
 #[cfg(target_os = "windows")]
 fn current_user_pipe_sddl(sid: &str) -> String {
     format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;LW)")
@@ -279,6 +302,9 @@ fn authorized_parent_pid_from_args() -> anyhow::Result<u32> {
     cua_driver_uia::authorized_parent_pid_from(std::env::args().skip(1))
 }
 
+// 【補足】親プロセスのハンドルを開き、別スレッドで終了を無期限に待つ。親が終われば自分も exit(0) する。
+// これが無いと、デーモンがクラッシュした後も高権限ワーカーが孤児プロセスとして残り続ける。
+// HANDLE（生ポインタ）はそのままではスレッド間で渡せないため、usize に変換して move している。
 #[cfg(target_os = "windows")]
 unsafe fn exit_when_authorized_parent_exits(parent_pid: u32) -> anyhow::Result<()> {
     #[link(name = "kernel32")]
@@ -320,6 +346,8 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    // 【補足】tokio は Rust の非同期ランタイム（Node.js のイベントループに相当）。
+    // マルチスレッド版を作り、block_on で async_main が終わるまで（実際は無限ループ）待つ。
     let authorized_parent_pid = authorized_parent_pid_from_args()?;
     unsafe { exit_when_authorized_parent_exits(authorized_parent_pid)? };
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -349,6 +377,9 @@ async fn async_main(authorized_parent_pid: u32) -> anyhow::Result<()> {
     // すべてのパイプインスタンスには、現在の利用者に対する同じ ACL を適用する。
     let security_attributes = &pipe_security.0 as *const _ as *mut std::ffi::c_void;
 
+    // 【補足】接続受付ループ。名前付きパイプは 1 インスタンス = 1 クライアントなので、
+    // 毎回新しいインスタンスを作って connect() で待つ。認可された接続は tokio::spawn で
+    // 別タスクに渡し、すぐ次のインスタンスの作成に戻る（Java の ServerSocket.accept ループに近い）。
     loop {
         let server = unsafe {
             ServerOptions::new()
@@ -404,6 +435,9 @@ async fn async_main(authorized_parent_pid: u32) -> anyhow::Result<()> {
                     }
                 };
 
+                // 【補足】ツールが structuredContent に内部用フラグ `_uia_worker_restart_required` を
+                // 立てた場合は、それを取り除いて応答のトップレベル `restart_required: true` に移し替える。
+                // 親はこれを見てワーカーを作り直す（COM 呼び出しが固まった場合など）。
                 let mut resp = handle_request(&reg, req).await;
                 let restart_required = resp
                     .result
@@ -444,6 +478,13 @@ async fn async_main(authorized_parent_pid: u32) -> anyhow::Result<()> {
     }
 }
 
+// 【補足】1 要求の処理。method ごとに:
+//   list     → 登録済みツールの定義（名前・説明・入力スキーマ・性質フラグ）一覧
+//   describe → 指定ツールの定義
+//   call     → ツールを実行し、MCP の tools/call 結果と同じ形（content/isError/structuredContent）で返す。
+//              旧名 type_text_chars は type_text として扱う（後方互換）
+//   shutdown → 何もしない
+// エラー時の exit_code 64/65 は sysexits の EX_USAGE / EX_DATAERR に倣った値【推測】。
 #[cfg(target_os = "windows")]
 async fn handle_request(
     reg: &cua_driver_core::tool::ToolRegistry,

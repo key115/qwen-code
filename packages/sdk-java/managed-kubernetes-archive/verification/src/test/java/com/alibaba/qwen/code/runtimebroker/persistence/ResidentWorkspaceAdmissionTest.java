@@ -28,12 +28,26 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: 常駐ワークスペース（Resident Workspace、ワークスペース単位で 1 つの Kubernetes Pod を
+// 常駐させる方式）の「受け入れ（admission）」を JdbcRuntimeBindingRepository が正しく閉じるかを検証する単体テスト。
+// - findOrCreate(): リクエストに対応するランタイムバインディング（ma_runtime_binding）とスロット（ma_runtime_slot）を
+//   作成または再利用する。ワークスペースが ACTIVE で世代・ストレージが一致する場合だけ許可され、
+//   それ以外は runtime_admission_closed で拒否される。
+// - sealForRetirement(): 退役のためにバインディングを封印（seal）する。封印後は再利用・操作の取得（claim）ができない。
+// DB は H2 インメモリ（MySQL 互換モード）。AesGcmSecretProtector はリーストークン等を暗号化して保存するための部品で、
+// テストではゼロ鍵を使う。
 class ResidentWorkspaceAdmissionTest {
+    // 【補足】常駐ワークスペース用のプロビジョン要求。分離単位は "workspace"（セッション単位ではない）なので分離キーは null、
+    // プロビジョナーは kubernetes-workspace、ストレージ ID は "storage"。
     private static final RuntimeProvisionRequest REQUEST = new RuntimeProvisionRequest(
             new RuntimeScope("tenant", "workspace", "1", "/workspace",
                     ResidentWorkspaceProfile.CAPABILITY_DIGEST, "workspace"),
             null, "kubernetes-workspace", "storage");
 
+    // 【補足】配置（placement）は現在 ACTIVE なワークスペースでのみ可能であることを検証する:
+    // 1. ワークスペース行がない → 拒否。ACTIVE・世代 1・storage → 作成でき、2 回目は同じバインディングを再利用。
+    // 2. DRAINING / REMOVED、世代 2（要求は世代 1）、別ストレージ → いずれも拒否。
+    // 3. 拒否されてもスロットの active_binding_id と last_generation は元のまま（拒否時に新スロットを作ったり壊したりしない）。
     @Test
     void placementRequiresTheCurrentActiveWorkspaceBeforeCreatingOrReusingASlot() throws Exception {
         var fixture = new Fixture();
@@ -62,6 +76,9 @@ class ResidentWorkspaceAdmissionTest {
         }
     }
 
+    // 【補足】退役のため封印した常駐バインディングは、同じリポジトリでも再起動後（新しいリポジトリインスタンス）でも
+    // 再利用（findOrCreate）・操作の取得（claimOperation）ができず、版も封印時のまま変わらないことを検証する。
+    // 古い版に対する compareAndSet（楽観的排他更新）も null（失敗）になる。状態が DB にだけ保存されている確認。
     @Test
     void aSealedResidentCannotBeReusedOrClaimedAfterRestart() throws Exception {
         var fixture = new Fixture();
@@ -83,6 +100,13 @@ class ResidentWorkspaceAdmissionTest {
                 original.withLastHealthAt(Instant.now(), Instant.now())));
     }
 
+    // 【補足】並行処理の検証。手順:
+    // 1. テストスレッドがテナントの配置ドメインのロック（lockPlacementDomain）を取得したまま保持する。
+    // 2. 別スレッドで claimOperation を開始 → ロック待ちでブロックされ、100ms ではタイムアウトする。
+    // 3. テストスレッドが同じトランザクションで封印してコミット → ロックが解放される。
+    // 4. 待っていた claim は封印済みの状態を観測して null（取得失敗）を返す。
+    // ロック待ちの後に古い状態で claim が成功すると、退役中の Pod に新しい操作が入り込んでしまうため、それを防ぐ柵（fence）の確認。
+    // @Timeout(10) はデッドロック時にテストが永久に止まらないための保険。
     @Test
     @Timeout(10)
     void aClaimWaitingForPlacementObservesTheCommittedRetirementFence() throws Exception {
@@ -110,6 +134,10 @@ class ResidentWorkspaceAdmissionTest {
         assertEquals("runtime_admission_closed", refusal.getCode());
     }
 
+    // 【補足】テストごとの H2 DB とリポジトリをまとめたフィクスチャ。
+    // workspace(): ma_workspace 行を MERGE（あれば更新、なければ挿入）で状態・世代・ストレージを切り替える。
+    // ready(): ACTIVE なワークスペースにバインディングを作り、操作を claim し、プロビジョン用シード（トークン・リース ID 等）から
+    //          リースを組み立てて attestation（Pod 起動の確認）済み＝READY 状態にしたレコードを返す。
     private static final class Fixture {
         private final JdbcDataSource source = new JdbcDataSource();
         private final JdbcRuntimeBindingRepository bindings;

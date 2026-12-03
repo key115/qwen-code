@@ -4,6 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - ./live-host-coordinator.ts（LiveHostCoordinator: ネイティブ Live Host アプリとデーモン間の
+//   WebSocket プロトコルを管理するクラス）の単体テスト。
+// - 本物の WebSocket は使わず、FakeSocket（EventEmitter ベースの偽ソケット）を attachHost() に渡し、
+//   Host からの受信（receive / receiveAudio）とデーモンからの送信（sent 配列）を直接操作・観察する。
+// - 主な検証テーマ:
+//   1. 接続の受け入れ（nonce 確認・hello 検証・重複接続拒否・ハートビート切れ）
+//   2. 利用可否の判定（権限・自己診断・Appshot・プロバイダー状態による hard gate）
+//   3. 通話のエポック（世代番号）管理と、古いエポック宛てのメッセージ/音声の破棄
+//   4. 出力音声の outputId 管理と再生通知（playback_started/completed）のルーティング
+//   5. 視覚入力（画面/カメラ、オンデマンド/ライブフィード、ディスプレイ指定）のキャプチャ要求と検証
+//   6. ショートカット変更・言語変更・メモリ RPC・サブエージェント状態などの付加機能
+// - WebSocket のクローズコード（テスト中で頻出）:
+//   1001=終了（going away）, 1002=プロトコル違反（不正メッセージ）, 1009=メッセージ不正/大きすぎ,
+//   4003=デーモン nonce 不一致, 4006=互換性のない Host, 4008=ハートビート切れ, 4009=既に別の Host が接続中
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { WebSocket } from 'ws';
@@ -27,6 +42,13 @@ import {
   type LiveMemoryState,
 } from './types.js';
 
+// 【補足】ws の WebSocket の代わりに使う偽ソケット。コーディネーターが使うメンバー
+// （readyState / bufferedAmount / send / close と 'message' / 'close' イベント）だけを実装する。
+// - sent: コーディネーターが送ったデータ（JSON 文字列またはバイナリ音声フレーム）を記録する
+// - receive(): Host からの JSON テキストフレーム受信を模擬（第 2 引数 false = テキスト）
+// - receiveAudio(): 「8 バイトのエポック（ビッグエンディアン）+ PCM16」形式の入力音声バイナリを模擬
+// - receiveRawAudio(): エポックヘッダーの無い不正なバイナリを模擬（拒否されることの確認用）
+// - messages() / outputFrames(): 送信記録を JSON メッセージ / 出力音声フレーム（epoch・outputId・音声）に分解する
 class FakeSocket extends EventEmitter {
   readyState: number = WebSocket.OPEN;
   bufferedAmount = 0;
@@ -84,8 +106,12 @@ class FakeSocket extends EventEmitter {
   }
 }
 
+// 【補足】テスト中に作ったコーディネーター。afterEach で dispose() してタイマー等を確実に止める。
 const coordinators: LiveHostCoordinator[] = [];
 
+// 【補足】全権限が granted・全自己診断が OK の「完全に準備できた Host」の host.hello を作る。
+// overrides で一部だけ差し替えて、権限拒否や旧バージョンの Host を表現する
+// （Partial<T> は全プロパティを省略可能にした型。...overrides のスプレッドで後勝ち上書き）。
 function readyHello(overrides: Partial<LiveHostHello> = {}): LiveHostHello {
   return {
     type: 'host.hello',
@@ -110,6 +136,9 @@ function readyHello(overrides: Partial<LiveHostHello> = {}): LiveHostHello {
   };
 }
 
+// 【補足】テスト用のコーディネーターを作る。プロバイダーは常に ready、Appshot も ready に設定済み。
+// ConstructorParameters<typeof X>[0] は「X のコンストラクタの第 1 引数の型」を取り出す型演算で、
+// それを Partial にしてテストごとに必要なオプションだけ渡せるようにしている。
 function coordinator(
   options: Partial<ConstructorParameters<typeof LiveHostCoordinator>[0]> = {},
 ): LiveHostCoordinator {
@@ -123,6 +152,8 @@ function coordinator(
   return value;
 }
 
+// 【補足】偽ソケットを接続（正しいデーモン nonce で attachHost）し、hello を受信させて「準備完了の Host」にする。
+// `as unknown as WebSocket` は型の強制変換（Java のキャストより緩く、実行時チェックは無い）。
 function connectReady(
   value: LiveHostCoordinator,
   hello = readyHello(),
@@ -133,12 +164,17 @@ function connectReady(
   return socket;
 }
 
+// 【補足】各テスト後にコーディネーターを破棄し、偽タイマー（vi.useFakeTimers）を使ったテストの影響を戻す。
 afterEach(() => {
   for (const value of coordinators.splice(0)) value.dispose();
   vi.useRealTimers();
 });
 
 describe('LiveHostCoordinator', () => {
+  // 【補足】画面キャプチャの範囲: screenScope='display' 指定時は設定済みのディスプレイ UUID 全体を要求し、
+  // 指定しない通常のオンデマンドキャプチャ（Appshot）は従来どおりウィンドウ単位のまま（screenScope を付けない）こと。
+  // あわせて、Host が大文字で返した displayId を正規化して受け入れること、デバッグログには画像本体ではなく
+  // SHA-256 ハッシュ先頭 16 文字（frameHash）だけが出ること（画面内容をログに漏らさない）も確認する。
   it('requests the selected full display for monitors but keeps Appshot window-scoped', async () => {
     const displayId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     const debug = vi.fn();
@@ -221,6 +257,8 @@ describe('LiveHostCoordinator', () => {
     await expect(window).rejects.toThrow();
   });
 
+  // 【補足】displayCaptureV1 を宣言しない旧 Host に全画面キャプチャを頼んだ場合、黙ってウィンドウキャプチャに
+  // すり替えず、エラーにすること（host.capture_visual が 1 件も送られない）。
   it('fails full-display capture against an old Host without silently requesting a window', async () => {
     const value = coordinator();
     const socket = connectReady(
@@ -245,6 +283,8 @@ describe('LiveHostCoordinator', () => {
     ).toHaveLength(0);
   });
 
+  // 【補足】画面のライブフィードではアクセシビリティ権限や Appshot は不要で、画面収録権限だけで利用可能になること。
+  // 一方、全画面キャプチャに対応しない旧 Host では blocker が host_version（バージョン不適合）になること。
   it('requires only Screen Recording for full-display Live Feed and rejects old Host support', () => {
     const value = coordinator({
       visualInput: {
@@ -287,6 +327,8 @@ describe('LiveHostCoordinator', () => {
     expect(old.getStatus().blocker).toBe('host_version');
   });
 
+  // 【補足】指定と違うディスプレイのキャプチャ結果は拒否すること。ライブフィードでも、screenScope/displayId が
+  // 無いフレームや別ディスプレイのフレームは捨て、設定ディスプレイのフレームだけを onInputImage に渡すこと。
   it('rejects wrong-display monitor captures and screen feeds lacking matching full-display identity', async () => {
     const displayId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     const otherDisplayId = '11111111-2222-3333-4444-555555555555';
@@ -371,6 +413,9 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】Host の UI でディスプレイが選ばれたら onScreenDisplayChange で保存すること。ソース/モードを
+  // カメラに切り替えてもディスプレイ選択は保持されること。保存が失敗（例外）した場合は設定を変えずに
+  // host.error を送ること（fail closed: 失敗時は安全側＝変更しない側に倒す）。
   it('persists explicit display changes while idle, retains selection across mode changes, and fails closed on save errors', () => {
     const displayId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     const onScreenDisplayChange = vi.fn();
@@ -408,6 +453,8 @@ describe('LiveHostCoordinator', () => {
     expect(socket.messages().at(-2)).toMatchObject({ type: 'host.error' });
   });
 
+  // 【補足】キャプチャ待ちの間にディスプレイ設定が変わったら、その要求は 'visual settings changed' で失敗させる
+  // （古い設定で撮った画像を新しい設定の結果として使わないため）。
   it('invalidates pending captures on display changes and ignores their late result', async () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -432,6 +479,12 @@ describe('LiveHostCoordinator', () => {
     await expect(capture).rejects.toThrow('visual settings changed');
   });
 
+  // 【補足】停止（stop）の後処理が成功しても失敗しても、停止中に送った出力音声の「再生の持ち主」がリセットされること。
+  // 手順: 1 回目の通話で音声を送り停止 → 停止完了後に古い outputId の playback_completed が届く →
+  // 2 回目の通話の outputId は古いものより大きく、その再生開始/完了通知がそれぞれ 2 回ずつ正しく届くこと。
+  // finishStop は onStop が返す Promise の resolve を外に取り出したもので、停止完了のタイミングをテストから制御する。
+  // `let x!: T` の `!` は「使う前に必ず代入される」とコンパイラに伝える明確代入アサーション。
+  // expect.soft は失敗しても即座にテストを止めず、残りの検証も続けるアサーション。
   it.each(['success', 'failure'] as const)(
     'R1-7 resets drained-call playback ownership after stop %s',
     async (outcome) => {
@@ -490,6 +543,10 @@ describe('LiveHostCoordinator', () => {
     },
   );
 
+  // 【補足】サブエージェント（タスク）状態の配信: subagentsV1 対応 Host には welcome でスナップショットを送り、
+  // 更新時は host.subagents メッセージだけを送ること（通話状態は idle のまま変わらない）。
+  // getSubagents が無いデーモン、または対応を宣言しない旧 Host には一切送らないこと（後方互換）。
+  // SubagentsLedger は本物を使い、upsert で状態を変えてから refreshSubagentsState() を呼んでいる。
   it('publishes optional task snapshots on handshake and separate updates without changing call state', () => {
     const ledger = new SubagentsLedger();
     const value = coordinator({ getSubagents: () => ledger.snapshot() });
@@ -536,6 +593,9 @@ describe('LiveHostCoordinator', () => {
     oldHostCoordinator.refreshSubagentsState();
     expect(oldHost.sent).toEqual([]);
   });
+  // 【補足】UI 言語の変更（host.language_action）: welcome で現在の言語を通知し、通話中でも変更でき、結果を
+  // host.language_result と host.state で返すこと。同じ requestId の再送は保存処理を二重実行せずに
+  // キャッシュした結果を返すこと（冪等性）。古いエポック宛ての要求は保存せず ok: false を返すこと。
   it('advertises and persists language independently of Memory during a call', () => {
     let language: 'en' | 'zh-CN' = 'en';
     const onLanguageAction = vi.fn((next: 'en' | 'zh-CN') => ({
@@ -598,6 +658,9 @@ describe('LiveHostCoordinator', () => {
     ).toMatchObject({ ok: false, uiLanguageV1: { language: 'zh-CN' } });
   });
 
+  // 【補足】言語変更の異常系: 保存が例外を投げたら ok: false を返し、内部エラーの文言（private disk error）を
+  // Host に漏らさないこと。未対応の言語（'fr'）は不正メッセージとして 1002 で切断すること。
+  // onLanguageAction が無いデーモンでは welcome に uiLanguageV1 を載せず、要求には ok: false を返すこと。
   it('rejects malformed or unsupported language requests and reports failed saves without changing language', () => {
     const save = vi.fn(() => {
       throw new Error('private disk error');
@@ -649,6 +712,8 @@ describe('LiveHostCoordinator', () => {
     ).toMatchObject({ ok: false });
   });
 
+  // 【補足】daemonShutdownV1（Host からデーモンを終了できる機能）は、オプションで明示的に有効化された
+  // 単体デーモンのときだけ welcome で宣言されること（qwen serve 組み込み版では Host に終了させない）。
   it('advertises process shutdown only when explicitly owned by a standalone daemon', () => {
     for (const enabled of [false, true]) {
       const value = coordinator({ daemonShutdownV1: enabled });
@@ -665,6 +730,7 @@ describe('LiveHostCoordinator', () => {
     }
   });
 
+  // 【補足】subagentsControlV1（サブエージェント操作機能）も同様に、有効化されたときだけ宣言されること。
   it('advertises subagent management only when the standalone daemon owns the control route', () => {
     for (const enabled of [false, true]) {
       const value = coordinator({ subagentsControlV1: enabled });
@@ -679,6 +745,13 @@ describe('LiveHostCoordinator', () => {
     }
   });
 
+  // 【補足】Host からの再生通知（playback_started / playback_completed）は、現在の通話エポックかつ
+  // 現在の出力世代（outputId）のものだけをハンドラーに渡すこと。
+  // 確認の流れ:
+  //   1. 通話前の通知は無視 → 2. 送った 2 フレームは同じ outputId=1 →
+  //   3. 古いエポックや未知の outputId=2 の通知は無視 → 4. clearOutput（割り込み等で出力破棄）後は outputId=2 になり、
+  //   古い outputId=1 の completed は無視 → 5. finishOutputAudio（出力の終わり）を呼んで初めて completed が届く →
+  //   6. 停止後の通知は無視
   it('routes playback receipts only for the active output generation', () => {
     const onPlaybackStarted = vi.fn();
     const onPlaybackCompleted = vi.fn();
@@ -784,6 +857,8 @@ describe('LiveHostCoordinator', () => {
     expect(onPlaybackCompleted).toHaveBeenCalledOnce();
   });
 
+  // 【補足】出力音声が途切れ途切れ（バースト）に届いても、finishOutputAudio が呼ばれるまでは同じ outputId を使い続けること。
+  // 途中で Host が「再生し終わった」と言っても、まだ続きがあるので完了扱いにしない。
   it('keeps one output id across audio bursts until the stream is finished', () => {
     const onPlaybackCompleted = vi.fn();
     const value = coordinator({ handlers: { onPlaybackCompleted } });
@@ -817,6 +892,8 @@ describe('LiveHostCoordinator', () => {
     expect(socket.outputFrames().at(-1)?.outputId).toBe(2);
   });
 
+  // 【補足】outputAudioEndMarkerV1 対応 Host には、出力の終わりを host.output_audio_finished で明示的に伝え、
+  // その後に届いた playback_completed で初めて再生完了とすること（途中の completed は無視）。
   it('waits for an end-marker-aware Host to drain every sent audio frame', () => {
     const onPlaybackCompleted = vi.fn();
     const value = coordinator({ handlers: { onPlaybackCompleted } });
@@ -858,6 +935,9 @@ describe('LiveHostCoordinator', () => {
     expect(onPlaybackCompleted).toHaveBeenCalledOnce();
   });
 
+  // 【補足】終端マーカー対応 Host では finishOutputAudio ごとに outputId を締めて（seal）次の番号に進む。
+  // 連続する出力（outputId=1, 2）は 1 つの再生区間として扱い、playback_started は最初の 1 回だけ、
+  // playback_completed は最後の outputId=2 の完了時に 1 回だけハンドラーへ届くこと。
   it('seals each marked output and waits for consecutive outputs as one playback window', () => {
     const onPlaybackStarted = vi.fn();
     const onPlaybackCompleted = vi.fn();
@@ -937,6 +1017,9 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】視覚入力の設定を welcome で通知し、ライブフィードのフレームは「設定中のソース（camera）かつ現在のエポック」
+  // のものだけを onInputImage に渡すこと。Host から設定変更（host.visual_settings）が届いたら
+  // onVisualSettings に通知し、host.state で新しい設定を配信すること。
   it('advertises visual settings and routes only matching Live Feed frames', () => {
     const onInputImage = vi.fn();
     const onVisualSettings = vi.fn();
@@ -1027,6 +1110,7 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】JPEG でない画像データのフレームは信頼境界で拒否し、1002 で切断すること（ハンドラーには渡さない）。
   it('rejects a malformed visual frame at the Host protocol boundary', () => {
     const onInputImage = vi.fn();
     const value = coordinator({
@@ -1053,6 +1137,7 @@ describe('LiveHostCoordinator', () => {
     expect(socket.closeCode).toBe(1002);
   });
 
+  // 【補足】フレーム受信ログには受理可否・バイト数・ハッシュだけを出し、画像本体（Base64）を出さないこと（プライバシー保護）。
   it('logs visual-frame acceptance without logging image data', () => {
     const debug = vi.fn();
     const logger = {
@@ -1097,6 +1182,8 @@ describe('LiveHostCoordinator', () => {
     expect(visualLog).not.toContain(image);
   });
 
+  // 【補足】オンデマンドキャプチャは、setCoordinator で登録された通話中のセッションからしか要求できないこと
+  // （worker-1 は拒否）。要求と結果は requestId で対応付けられ、Appshot 情報付きの結果が返ること。
   it('routes one correlated On Demand capture only for the active Live session', async () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1149,6 +1236,8 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】persistAsset: false（画像をファイル保存しない）の要求が Host にそのまま伝わり、
+  // screenshotPath の無い結果も正常として受け入れること（バックグラウンドの定期サンプリング用途）。
   it('requests a non-persistent capture for background visual sampling', async () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1197,6 +1286,8 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】保存を要求（persistAsset: true）したのに Host が screenshotPath を返さなければエラーにすること。
+  // ただしプロトコル違反ではないので接続は切らない（closeCode は undefined）。
   it('rejects a persistent capture when the Host omits its asset path', async () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1232,6 +1323,8 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】カメラのオンデマンドキャプチャは、画面収録・アクセシビリティ権限や Appshot が無くても利用可能であること。
+  // 要求サイズにはカメラ専用の cameraSnapshotWidth/Height が使われることも確認する。
   it('captures Camera on demand without requiring Screen readiness', async () => {
     const value = coordinator({
       visualInput: {
@@ -1307,6 +1400,8 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】通話中にカメラへ切り替わったがカメラ権限が拒否されている場合、Host にキャプチャ要求を送らずにエラーにすること。
+  // onStop は永遠に解決しない Promise にして、権限喪失による停止処理が完了しない状態で検証している。
   it('does not request an On Demand camera frame without Camera permission', async () => {
     const value = coordinator({
       handlers: { onStop: () => new Promise<void>(() => undefined) },
@@ -1341,6 +1436,7 @@ describe('LiveHostCoordinator', () => {
     ).toHaveLength(0);
   });
 
+  // 【補足】画面を要求したのにカメラ画像が返ってきた場合は拒否すること。
   it('rejects an On Demand result from a different visual source', async () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1370,6 +1466,7 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】カメラがソースのときはカメラ権限が必須（blocker: camera_permission）で、画面系の要件（appshot）は要求しないこと。
   it('requires Camera permission when Camera is the configured source', () => {
     const value = coordinator({
       visualInput: {
@@ -1401,6 +1498,8 @@ describe('LiveHostCoordinator', () => {
     expect(value.getStatus().requirements).not.toHaveProperty('appshot');
   });
 
+  // 【補足】待機中に視覚設定が変わったら、Host が同時に送ってきた最新の権限状態で可否を判定し直すこと。
+  // （hello 時点ではカメラ拒否でも、設定変更時に granted なら利用可能になり、その設定で通話が始まる）
   it('changes idle visual settings and uses fresh source readiness', () => {
     const onStart = vi.fn();
     const value = coordinator({ handlers: { onStart } });
@@ -1445,6 +1544,8 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】通話中にソースを切り替えるとき、新しいソースの権限更新を同じメッセージ内で一緒に反映すること。
+  // 順番に反映すると一瞬「権限不足」と判定されて通話が止まってしまうため、onStop が呼ばれないことを確認する。
   it('updates permissions atomically while switching an active source', () => {
     const onStop = vi.fn();
     const value = coordinator({
@@ -1495,6 +1596,8 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】キャプチャ待ちの間にソースやモードが変わったら、その要求を失敗させ、待ち一覧（pendingVisualCaptures）からも消すこと。
+  // capture.catch(...) で先に拒否を受け止めておき、未処理の Promise 拒否（unhandled rejection）を防いでいる。
   it('rejects an obsolete On Demand capture when Source or Mode changes', async () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1526,6 +1629,8 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】コーディネーターセッションがツール実行の許可待ちの間だけ、ステータスに pendingPermission
+  // （WebShell で開くべき workspaceId と sessionId）を載せること。古いエポックからの設定は拒否（false）すること。
   it('projects a WebShell target only while the coordinator awaits permission', () => {
     const value = coordinator();
     connectReady(value);
@@ -1547,6 +1652,8 @@ describe('LiveHostCoordinator', () => {
     expect(value.setPendingPermission(call.epoch + 1, true)).toBe(false);
   });
 
+  // 【補足】停止処理中（stopping、後処理の完了待ち＝drain）でも、通話中だったセッションはオンデマンドキャプチャを完了できること。
+  // 停止直前の最後の発話への応答でキャプチャが必要になる場合があるため。
   it('lets the active Live session finish On Demand capture during stop drain', async () => {
     let finishStop: (() => void) | undefined;
     const value = coordinator({
@@ -1602,6 +1709,8 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】Host が応答しないキャプチャはタイムアウト（ここでは 100ms）で失敗させること。
+  // vi.useFakeTimers() で時計を偽物にし、advanceTimersByTimeAsync で時間を進めて実時間待ちを避けている。
   it('bounds a Host capture that never answers', async () => {
     vi.useFakeTimers();
     const value = coordinator({ visualCaptureTimeoutMs: 100 });
@@ -1622,6 +1731,8 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】Appshot の準備状態がまだ確認されていない（setAppshotReadiness 未呼び出し）間は利用不可とすること。
+  // このテストだけ coordinator() ヘルパーを使わずに生成しているのは、ヘルパーが Appshot を ready にしてしまうため。
   it('fails closed until Appshot has been verified', () => {
     const value = new LiveHostCoordinator({
       daemonInstanceNonce: 'daemon_instance_nonce_0002',
@@ -1639,6 +1750,7 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】ショートカット変更は Host が OS への登録成功を返すまで確定しないこと（それまでは旧値 Command+E のまま）。
   it('commits a shortcut only after the Host confirms registration', async () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1668,6 +1780,7 @@ describe('LiveHostCoordinator', () => {
     expect(value.getStatus().shortcut).toBe('Command+Shift+E');
   });
 
+  // 【補足】Host が「既に使われている」と拒否したら、エラーにして旧ショートカットを維持すること。
   it('keeps the previous shortcut when the Host rejects a conflict', async () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1691,6 +1804,7 @@ describe('LiveHostCoordinator', () => {
     expect(value.getStatus().shortcut).toBe('Command+E');
   });
 
+  // 【補足】空文字でショートカットを無効化しても、Live 自体は利用可能なままであること。
   it('can turn the global shortcut off without disabling Live', async () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1715,6 +1829,7 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】接続時のデーモン nonce が一致しない Host は 4003 で拒否すること（古いディスカバリー情報での誤接続防止）。
   it('requires the discovery nonce before accepting a Host', () => {
     const value = coordinator();
     const socket = new FakeSocket();
@@ -1728,6 +1843,8 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】カメラ権限を送らない旧プロトコル（v7）の hello は、不正メッセージではなく「互換性のない Host」として
+  // 4006 で切断し、blocker: host_version を報告すること（ユーザーに更新を促せるようにするため）。
   it('reports a pre-camera Host hello as an incompatible protocol', () => {
     const value = coordinator();
     const socket = new FakeSocket();
@@ -1746,6 +1863,7 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】現行プロトコル（v9）なのにカメラ権限が欠けている hello は不正メッセージとして 1002 で切断すること。
   it('rejects a v9 Host hello that omits camera readiness', () => {
     const value = coordinator();
     const socket = new FakeSocket();
@@ -1764,6 +1882,8 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】正常系: 準備完了の Host には welcome → state の順で送り、全要件が ready になること。
+  // 2 台目の Host が接続してきたら 4009 で拒否すること（同時に接続できる Host は 1 台だけ）。
   it('welcomes one compatible, fully-authorized Host', () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1800,6 +1920,8 @@ describe('LiveHostCoordinator', () => {
     expect(duplicate.closeCode).toBe(4009);
   });
 
+  // 【補足】セッションの場所情報（workspaceCwd・sessionId）は内部でのみ使い、Host に送るステータスには含めないこと
+  // （ローカルのパスなどを不要に渡さないため）。isActiveSession では内部的に判定できることも確認する。
   it('never sends WebShell session locators to the native Host', () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1830,6 +1952,7 @@ describe('LiveHostCoordinator', () => {
     }
   });
 
+  // 【補足】権限が 1 つでも欠けていれば通話開始を LiveUnavailableError で拒否する（hard gate）こと。
   it('hard-gates start on every permission and self-check', () => {
     const value = coordinator();
     connectReady(
@@ -1851,6 +1974,7 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】Appshot 経路が利用不可の場合も通話開始を拒否し、その理由メッセージを表示すること。
   it('hard-gates start when the built-in Appshot channel is unavailable', () => {
     const value = coordinator();
     connectReady(value);
@@ -1870,6 +1994,9 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】エポック管理: 'resume' は既存通話を返し、'new' は旧通話を止めて新しいエポックで開始すること。
+  // 旧エポックへの状態更新は false を返して無視し、旧エポックの host.action には stale_epoch エラーを返すこと。
+  // 停止後に古いエポックの 'new' 操作が届いても通話を開始しないこと。
   it('owns one call epoch and ignores stale updates and actions', () => {
     const starts = vi.fn();
     const stops = vi.fn();
@@ -1910,6 +2037,8 @@ describe('LiveHostCoordinator', () => {
     expect(value.getStatus().state).toBe('idle');
   });
 
+  // 【補足】停止処理（onStop）が完了するまでは stopping 状態でエポックと通話 ID を保持し、遅れて届いた最終文字起こしも
+  // 受け付けること。完了後に idle になり通話 ID が消えること。vi.waitFor は条件が満たされるまで再試行する。
   it('keeps the stopping call epoch until the session drain succeeds', async () => {
     let finishStop: (() => void) | undefined;
     const onStop = vi.fn(
@@ -1940,6 +2069,8 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】ユーザー発話の文字起こし（transcript）・アシスタントの字幕（caption）・作業状況（statusText）を
+  // 別々の項目として保持し、host.state で Host に送ること。
   it('projects user transcript, assistant caption, and task status separately', () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -1964,6 +2095,8 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】通話中に 'new' を要求した場合、旧通話の最後の入力が保存（persist）されてから新しい通話を始めること。
+  // lifecycle 配列にイベント順序を記録し、start:resume → stop:requested → persist:exact-final → start:new の順を確認する。
   it('starts a replacement only after the exact pending input is persisted', async () => {
     let finishPersistence!: () => void;
     const persisted = new Promise<void>((resolve) => {
@@ -2005,6 +2138,7 @@ describe('LiveHostCoordinator', () => {
     expect(value.getStatus().callId).not.toBe(first.callId);
   });
 
+  // 【補足】置き換え時に旧通話の保存が失敗（onStop が { error } を返す）したら、新しい通話は始めずエラー状態にすること。
   it('does not rotate when persistence fails during replacement', async () => {
     const onStart = vi.fn();
     const value = coordinator({
@@ -2029,6 +2163,7 @@ describe('LiveHostCoordinator', () => {
     expect(onStart).toHaveBeenCalledOnce();
   });
 
+  // 【補足】置き換え予約中に明示的な stop が来たら、予約をキャンセルして新しい通話を始めないこと。
   it('lets an explicit stop cancel a pending replacement', async () => {
     let finishStop!: () => void;
     const onStart = vi.fn();
@@ -2054,6 +2189,7 @@ describe('LiveHostCoordinator', () => {
     expect(onStart).toHaveBeenCalledOnce();
   });
 
+  // 【補足】停止処理が失敗を返したら、その理由をエラー状態としてユーザーに見える形で配信すること。
   it('publishes a visible error when the session drain cannot be confirmed', async () => {
     let finishStop: ((outcome: { error: string }) => void) | undefined;
     const onStop = vi.fn(
@@ -2076,6 +2212,8 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】旧プロトコルで廃止されたメッセージ（権限要求・セッションを開く・screen_context_result）を送ってきたら
+  // invalid_message エラーを返して 1002 で切断すること。
   it('rejects removed Host messages', () => {
     const removedMessages = [
       {
@@ -2111,6 +2249,7 @@ describe('LiveHostCoordinator', () => {
     }
   });
 
+  // 【補足】onStart が同期的に例外を投げても start() 自体は例外を出さず、通話状態を error にして閉じ込めること。
   it('contains a synchronous start-handler failure in the call state', async () => {
     const value = coordinator({
       handlers: {
@@ -2131,6 +2270,7 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】failCall が複数回呼ばれても、最初の（より具体的な）失敗理由を保持すること。
   it('preserves the first call failure while the call is stopping', () => {
     const value = coordinator({
       handlers: { onStop: () => new Promise<void>(() => undefined) },
@@ -2146,6 +2286,9 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】入力音声（PCM16）は通話中かつ入力ミュートでないときだけ onInputAudio に渡すこと。
+  // 出力ミュート時は: onOutputMuted を通知し、host.clear_output で Host の再生バッファを消させ、
+  // 以降の出力音声は送らず（false）、再生通知もハンドラーに渡さないこと。
   it('forwards bounded PCM only for an active, unmuted call', () => {
     const onInputAudio = vi.fn();
     const onOutputMuted = vi.fn();
@@ -2202,6 +2345,7 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】onInputAudio が false（プロバイダー側で音声を受け取れなかった）を返したら、音声が欠落したとして通話をエラーにすること。
   it('fails the call when the provider audio path rejects a frame', () => {
     const value = coordinator({
       handlers: { onInputAudio: () => false },
@@ -2217,6 +2361,8 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】停止処理中は同じエポックの音声でも捨て、エラー扱いにもしないこと（停止後の音声は不要なため）。
+  // 停止完了後の次の通話は、より大きいエポックで始まること。
   it('drops same-epoch audio while stop is draining', async () => {
     let finishStop: (() => void) | undefined;
     const onInputAudio = vi.fn(() => false);
@@ -2250,6 +2396,7 @@ describe('LiveHostCoordinator', () => {
     expect(value.start('resume').epoch).toBeGreaterThan(call.epoch);
   });
 
+  // 【補足】新しい通話を始めた後に届いた旧エポックの音声は捨て、新エポックの音声だけを渡すこと。
   it('drops audio from the previous epoch after starting a new call', () => {
     const onInputAudio = vi.fn();
     const value = coordinator({ handlers: { onInputAudio } });
@@ -2268,6 +2415,9 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】onInputAudio の中で stop() を呼んだ上に例外を投げるような異常なハンドラーでも、
+  // プロセスをクラッシュさせたり接続を切ったりせず、停止が 1 回だけ行われること。
+  // ref オブジェクトは、生成前のコーディネーターをハンドラー内から参照するための入れ物。
   it('fails the call instead of crashing when onInputAudio stops and throws', () => {
     const onStop = vi.fn();
     const ref: { current: LiveHostCoordinator | undefined } = {
@@ -2289,6 +2439,7 @@ describe('LiveHostCoordinator', () => {
     expect(socket.closeCode).toBeUndefined();
   });
 
+  // 【補足】8 バイトのエポックヘッダーが無い（短すぎる）バイナリ入力は 1009 で切断すること。
   it('rejects binary input without the protocol-v2 epoch header', () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -2299,6 +2450,7 @@ describe('LiveHostCoordinator', () => {
     expect(socket.closeCode).toBe(1009);
   });
 
+  // 【補足】プロバイダー（Realtime API）に到達できなくなったら、利用不可にして通話を停止すること。
   it('fails closed and stops the call when provider readiness is lost', () => {
     const onStop = vi.fn();
     const value = coordinator({ handlers: { onStop } });
@@ -2321,6 +2473,8 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】利用不可で停止した場合でも、停止処理が終わるまではセッションの所有（isActiveSession）を保持すること
+  // （最後の入力の保存中にセッションが他から使われないようにするため）。
   it('retains session ownership while readiness-loss persistence drains', async () => {
     let finishStop: (() => void) | undefined;
     const stopPending = new Promise<void>((resolve) => {
@@ -2354,6 +2508,7 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】プロバイダーが確認中（checking）の一時的な状態では、進行中の通話は止めないが新しい通話の開始は拒否すること。
   it('keeps the active call while provider readiness is checking but rejects a new start', () => {
     const onStop = vi.fn();
     const value = coordinator({ handlers: { onStop } });
@@ -2381,6 +2536,7 @@ describe('LiveHostCoordinator', () => {
     value.stop();
   });
 
+  // 【補足】プロバイダー確認中でも、Appshot という別の阻害要因が出たら通話を停止すること。
   it('stops an active call when Appshot is lost while the provider is checking', () => {
     const onStop = vi.fn();
     const value = coordinator({ handlers: { onStop } });
@@ -2407,6 +2563,7 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】プロバイダー確認中でも、権限の喪失（hello の再送で画面収録が denied）があれば通話を停止すること。
   it('stops an active call when a permission is lost while the provider is checking', () => {
     const onStop = vi.fn();
     const value = coordinator({ handlers: { onStop } });
@@ -2436,6 +2593,7 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】明示的な stop と利用不可化が同時に起きても onStop は 1 回だけ呼ばれること（二重停止の防止）。
   it('stops exactly once when readiness changes during an explicit stop', () => {
     let providerReady = true;
     const onStop = vi.fn();
@@ -2459,6 +2617,8 @@ describe('LiveHostCoordinator', () => {
     });
   });
 
+  // 【補足】ハートビート（アプリケーションレベルの ping/pong）に応答しない Host は 4008 で切断し、通話を停止すること。
+  // now を注入して時刻を 20ms に進め、偽タイマーで ping 間隔（5ms）を経過させてタイムアウト（10ms）を発生させる。
   it('expires a Host that misses the application heartbeat', async () => {
     vi.useFakeTimers();
     let now = 0;
@@ -2483,6 +2643,7 @@ describe('LiveHostCoordinator', () => {
     expect(onStop).toHaveBeenCalledOnce();
   });
 
+  // 【補足】deactivate()（Live 無効化）は、まず通話を停止して完了を待ち、その後に Host を 1001 で切断すること。
   it('stops the active call before disconnecting the Host on disable', async () => {
     let finishStop: (() => void) | undefined;
     const value = coordinator({
@@ -2506,11 +2667,14 @@ describe('LiveHostCoordinator', () => {
     expect(value.getStatus().callId).toBeUndefined();
   });
 
+  // 【補足】Host 接続前でも設定上のショートカットを反映できること。
   it('applies a configured shortcut before a Host connects', () => {
     const value = coordinator();
     expect(value.setConfiguredShortcut('Command+K').shortcut).toBe('Command+K');
   });
 
+  // 【補足】各項目が上限ぎりぎりのキャプチャ結果でも、フレームサイズ上限に引っかからず受け入れられること。
+  // （フレーム全体の上限値が、項目ごとの上限から計算した最大サイズ以上であることの確認）
   it('accepts a maximum-size visual capture without closing the socket', async () => {
     const value = coordinator();
     const socket = connectReady(value);
@@ -2529,6 +2693,8 @@ describe('LiveHostCoordinator', () => {
     }
     // Unpaired surrogates occupy six bytes each after JSON escaping. Combined
     // with a maximum JPEG, this exercises the largest field-valid frame.
+    // ペアになっていないサロゲート文字（'\ud800'）は JSON エスケープ後に 1 文字 6 バイト（\ud800）になる。
+    // これを最大サイズの JPEG と組み合わせることで、各項目の上限内で最大となるフレームを試している。
     const accessibilityText = '\ud800'.repeat(32_000);
     const jpeg = Buffer.alloc(190 * 1024);
     jpeg[0] = 0xff;
@@ -2555,6 +2721,8 @@ describe('LiveHostCoordinator', () => {
     expect(pendingVisualCaptureCount(value)).toBe(0);
   });
 
+  // 【補足】無効化の途中で Host から開始操作が来ても無視すること（停止中の通話のエポックは照合を通ってしまうため、
+  // deactivating フラグで別途防ぐ必要がある）。
   it('ignores host-initiated starts while deactivating', async () => {
     let finishStop: (() => void) | undefined;
     const onStart = vi.fn();
@@ -2574,6 +2742,7 @@ describe('LiveHostCoordinator', () => {
     const deactivating = value.deactivate();
     // The stopping call's epoch still passes the epoch gate, but the start
     // must be ignored during the deactivation drain.
+    // 停止中の通話のエポックはエポック照合をまだ通過してしまうが、無効化の後処理中は開始操作を無視しなければならない。
     socket.receive({ type: 'host.action', action: 'new', epoch: call.epoch });
     finishStop?.();
     await deactivating;
@@ -2582,6 +2751,7 @@ describe('LiveHostCoordinator', () => {
     expect(onStart).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】無効化後に Host が再接続したら、Host からの開始操作が再び有効になること（再接続が再有効化の合図）。
   it('lets a host-initiated start work again after the Host reattaches', async () => {
     const onStart = vi.fn();
     const value = coordinator({ handlers: { onStart } });
@@ -2593,6 +2763,7 @@ describe('LiveHostCoordinator', () => {
     expect(onStart).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】タイムアウトしたキャプチャ要求が待ち一覧から削除されること（メモリリーク防止）。
   it('removes a timed-out visual capture from the pending map', async () => {
     vi.useFakeTimers();
     const value = coordinator({ visualCaptureTimeoutMs: 50 });
@@ -2611,6 +2782,10 @@ describe('LiveHostCoordinator', () => {
     // The handler must exist before the clock advances (see comment above);
     // awaited on the line after advanceTimersByTimeAsync, which the lint
     // rule cannot see across the assignment.
+    // 拒否ハンドラーは時計を進める前に付けておく必要がある: タイムアウトは advanceTimersByTimeAsync の中で同期的に
+    // 発火し、その瞬間に未処理の拒否（unhandled rejection）があると CI 全体が失敗する（全テストが通っていても
+    // vitest はエラーとして数える）。下の expect は advanceTimersByTimeAsync の次の行で await されるが、
+    // lint ルールは代入をまたいでそれを認識できないため、ルールを無効化している。
     // eslint-disable-next-line vitest/valid-expect
     const rejection = expect(capture).rejects.toThrow('timed out');
     expect(pendingVisualCaptureCount(value)).toBe(1);
@@ -2620,6 +2795,7 @@ describe('LiveHostCoordinator', () => {
     expect(pendingVisualCaptureCount(value)).toBe(0);
   });
 
+  // 【補足】通話停止で失敗させたキャプチャ要求も待ち一覧から削除されること。
   it('drops a rejected visual capture from the pending map when the call stops', async () => {
     const value = coordinator();
     connectReady(value);
@@ -2639,6 +2815,7 @@ describe('LiveHostCoordinator', () => {
     expect(pendingVisualCaptureCount(value)).toBe(0);
   });
 
+  // 【補足】deactivate() が使う「通話が無くなるのを待つ」待機者（inactiveWaiters）が、解決後に削除されること。
   it('clears resolved inactive waiters instead of retaining them', async () => {
     let finishStop: (() => void) | undefined;
     const value = coordinator({
@@ -2661,7 +2838,10 @@ describe('LiveHostCoordinator', () => {
   });
 });
 
+// 【補足】メモリ機能（会話の記憶ライブラリ）の RPC（Host からの host.memory_action → host.memory_result）のテスト群。
+// getMemoryState / onMemoryAction はメモリサービスの代わりのモック。
 describe('LiveHostCoordinator memory RPC', () => {
+  // 【補足】初期のメモリ状態（有効・視覚記憶なし・default ライブラリ・ロックなし）。
   function initialMemory(): LiveMemoryState {
     return {
       enabled: true,
@@ -2673,6 +2853,8 @@ describe('LiveHostCoordinator memory RPC', () => {
     };
   }
 
+  // 【補足】送信記録から host.memory_result だけを取り出す。`message is LiveMemoryResult` は型ガード
+  // （filter 後の配列の型を絞り込む。Java には無い仕組み）。
   function results(socket: FakeSocket): LiveMemoryResult[] {
     return socket
       .messages()
@@ -2682,6 +2864,8 @@ describe('LiveHostCoordinator memory RPC', () => {
       );
   }
 
+  // 【補足】メモリ状態はサービスの値を正とし、locked（変更ロック）だけは「通話中かどうか」から決めて上書きすること。
+  // サービスが locked: true を返しても、通話が無ければ false、通話を始めると true になる。
   it('publishes the authoritative memory state and projects call ownership into the lock', () => {
     let memory = { ...initialMemory(), locked: true };
     const value = coordinator({ getMemoryState: () => memory });
@@ -2710,6 +2894,9 @@ describe('LiveHostCoordinator memory RPC', () => {
     });
   });
 
+  // 【補足】6 種類の操作（set_enabled / set_visual_enabled / create / rename / select / set_model）がすべて
+  // onMemoryAction に渡り、更新後の状態が memory_result と host.state で返ること。
+  // await Promise.resolve() はマイクロタスクを 1 回進めて、非同期の結果送信を待つため。
   it('dispatches all six actions and replies with the updated state', async () => {
     let memory = initialMemory();
     const onMemoryAction = vi.fn((action: LiveMemoryAction) => {
@@ -2790,6 +2977,7 @@ describe('LiveHostCoordinator memory RPC', () => {
     });
   });
 
+  // 【補足】古いエポックの操作は、メモリサービスを呼ぶ前に「通話が変わった」として拒否すること。
   it('rejects stale epochs before calling the memory service', async () => {
     const memory = initialMemory();
     const onMemoryAction = vi.fn(() => memory);
@@ -2816,6 +3004,8 @@ describe('LiveHostCoordinator memory RPC', () => {
     ]);
   });
 
+  // 【補足】ライブラリの選択・作成・モデル変更は、通話中および停止処理中ずっとロックされること（通話中に記憶先が変わるのを防ぐ）。
+  // 停止完了後は locked: false の状態が配信されること。
   it('locks select, create, and model changes for the whole call, including stop drain', async () => {
     const memory = initialMemory();
     let completeStop: (() => void) | undefined;
@@ -2865,6 +3055,7 @@ describe('LiveHostCoordinator memory RPC', () => {
     });
   });
 
+  // 【補足】一方、改名と有効/無効の切り替えは通話中でも許可されること。
   it('allows rename and both toggles in an active call', async () => {
     const memory = initialMemory();
     const onMemoryAction = vi.fn(() => memory);
@@ -2893,6 +3084,7 @@ describe('LiveHostCoordinator memory RPC', () => {
     expect(value.getStatus().callId).toBe(call.callId);
   });
 
+  // 【補足】処理中の create に同じ requestId の再送が来ても二重実行せず、完了後の再送にはキャッシュした結果を返すこと。
   it('deduplicates an in-flight create and replays its cached result', async () => {
     let memory = initialMemory();
     let complete: ((memory: LiveMemoryState) => void) | undefined;
@@ -2929,6 +3121,8 @@ describe('LiveHostCoordinator memory RPC', () => {
     expect(results(socket)).toEqual([result, result]);
   });
 
+  // 【補足】メモリサービスが例外を投げても ok: false で返し、通話状態に影響させないこと。
+  // メモリ機能が無いデーモンでは welcome に memory を載せず、操作には unavailable を返すこと。
   it('contains service errors and reports unavailability without changing call state', async () => {
     const memory = initialMemory();
     const value = coordinator({
@@ -2974,6 +3168,8 @@ describe('LiveHostCoordinator memory RPC', () => {
     });
   });
 
+  // 【補足】Host が再接続（新しいリース）した後に、古い接続で受けた操作の結果が遅れて完了しても、
+  // 新しい接続には送らないこと（別の Host インスタンスに無関係な応答を送らない）。
   it('does not deliver late memory results into a replacement Host lease', async () => {
     const memory = initialMemory();
     let complete: ((memory: LiveMemoryState) => void) | undefined;
@@ -3010,13 +3206,13 @@ describe('LiveHostCoordinator memory RPC', () => {
   });
 });
 
-/** Reach into the private pending-capture map to pin its cleanup paths. */
+/** Reach into the private pending-capture map to pin its cleanup paths. （private な待ち一覧 Map を覗き、後片付けの経路を検証するためのヘルパー） */
 function pendingVisualCaptureCount(value: LiveHostCoordinator): number {
   return (value as unknown as { pendingVisualCaptures: Map<string, unknown> })
     .pendingVisualCaptures.size;
 }
 
-/** Reach into the private inactive-waiter set to pin notifyInactive. */
+/** Reach into the private inactive-waiter set to pin notifyInactive. （private な inactiveWaiters を覗き、notifyInactive の後片付けを検証するためのヘルパー） */
 function inactiveWaiterCount(value: LiveHostCoordinator): number {
   return (value as unknown as { inactiveWaiters: Set<() => void> })
     .inactiveWaiters.size;

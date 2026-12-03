@@ -38,6 +38,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Operator allocation is simulated; HTTP, Broker and CLI worker are real.
  * 運用者による割り当ては模擬し、HTTP、Broker、CLI ワーカーには実物を使う。
+ *
+ * 【補足】このファイルの役割: 外部 Runtime（ExternalRuntimeProvisioner）方式の障害注入テスト（fault-gate）。
+ * 「運用者（Operator）」= Runtime ワーカーを実際に割り当てる外部システムを、JDK 組み込みの HttpServer で模擬する。
+ * ワーカー本体は本物の Qwen Code CLI（dist/cli.js の managed-runtime-worker サブコマンド）を node で起動する。
+ * そのため事前に CLI のビルドとバンドル（npm run build && npm run bundle）が必要。
+ * 確かめたいこと:
+ *   - provision の応答が失われても、再試行で同じワーカーを再利用し、二重に割り当てない（allocations == 1）。
+ *   - Broker を作り直しても、既存ワーカーを「観測（observe）」して引き継ぎ、新規割り当てしない。
+ *   - 引き継ぎ後も同じキーの実行は元の確定結果を返し、ファイル書き込みが再実行されない。
+ *   - ワーカーの起動トークンがログ（stdout/stderr）に漏れない。
  */
 @Tag("fault-gate")
 @Timeout(120)
@@ -47,6 +57,15 @@ class ExternalRuntimeWorkerFaultGateTest {
 
     @Test
     void lostProvisionReplyAndBrokerRecreationKeepTheOriginalWorkerAndItsWrites() throws Exception {
+        // 【補足】全体の流れ:
+        //   1. 1 つ目の Broker で warm → 運用者が応答を途中で失わせるので再試行可能エラーになる。
+        //      ただしバインディングは PROVISIONING のままリソースハンドルを保持している。
+        //   2. 再度 warm すると、同じワーカー（同じ PID）で READY になる。
+        //   3. write_file / edit ツールを実行してファイル内容を確認する。
+        //   4. 運用者が状態 UNKNOWN を返すと warm は再試行可能エラーになるが、バインディングは READY のまま。
+        //   5. 2 つ目の Broker（restored）を作って warm → 既存ワーカーを引き継ぎ、リースも不変。
+        //   6. 同じキーで write を再要求しても元の受領記録が返り、ファイルは書き換わらない。
+        //   7. release してもワーカーの物理的な停止は Broker の責任ではない（生存している）。
         Path cli = Path.of(System.getProperty("qwen.cli.entry", "../../dist/cli.js")).toAbsolutePath().normalize();
         assertTrue(Files.isRegularFile(cli), "Build and bundle the CLI before running this fault gate");
         Path workspace = Files.createDirectory(directory.resolve("workspace")).toRealPath();
@@ -152,6 +171,8 @@ class ExternalRuntimeWorkerFaultGateTest {
         }
     }
 
+    // 【補足】リースの各項目（インスタンス ID・エンドポイント・リース ID・エポック・トークン）が同一であることを確認する。
+    // トークンは assertEquals だと失敗時にメッセージへ値が出てしまうため、equals の真偽だけで比較している【推測】。
     private static void assertSameLease(RuntimeLease expected, RuntimeLease actual) {
         assertEquals(expected.getRuntimeInstanceId(), actual.getRuntimeInstanceId());
         assertEquals(expected.getEndpoint(), actual.getEndpoint());
@@ -167,6 +188,7 @@ class ExternalRuntimeWorkerFaultGateTest {
                 bindings, sessions, executions, owner, Duration.ofSeconds(30), Duration.ofSeconds(30));
     }
 
+    // 【補足】Broker に渡すツール呼び出しの参照情報（どの Session・ターン・呼び出し ID・ツール名・入力か）を組み立てる。
     private static Map<String, Object> reference(String call, String tool, Map<String, Object> input) {
         return Map.of("sessionId", "runtime-session", "promptId", "turn", "callId", call,
                 "argsDigest", "digest-" + call, "toolName", tool, "input", input);
@@ -176,6 +198,7 @@ class ExternalRuntimeWorkerFaultGateTest {
         return result.toCompletableFuture().get(35, TimeUnit.SECONDS);
     }
 
+    // 【補足】実行は非同期に進むため、最大 10 秒間 25ms 間隔でポーリングし、確定（settled）状態になるまで待つ。
     private static ToolExecutionRecord settle(RuntimeBrokerService broker, ToolExecutionRecord record) throws Exception {
         long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
         while (!record.isSettled() && System.nanoTime() < deadline) {
@@ -186,6 +209,11 @@ class ExternalRuntimeWorkerFaultGateTest {
         return record;
     }
 
+    // 【補足】外部の運用者 API を模擬する HTTP サーバー。/operator/provision（割り当て）と /operator/observe（状態観測）を持つ。
+    //   - 最初の provision ではワーカーを起動したうえで、ヘッダーだけ送って本文を返さず「応答喪失」を再現する。
+    //   - 2 回目以降の provision は、最初と同じ要求なら同じハンドル・エンドポイントを返す（冪等性）。異なれば 409。
+    //   - observe は unknown フラグに応じて RUNNING / UNKNOWN を返す。
+    // 各カウンターは HTTP サーバーのスレッドとテストスレッドから読み書きされるため volatile にしている。
     private final class Operator implements AutoCloseable {
         private static final String TOKEN = "operator-test-credential";
         private final HttpServer server;
@@ -215,6 +243,8 @@ class ExternalRuntimeWorkerFaultGateTest {
                     "operator", Duration.ofSeconds(30));
         }
 
+        // 【補足】認証（Bearer トークン）・メソッド（POST）・Cache-Control: no-store を満たさない要求は 403 にする。
+        // Broker 側クライアントがこれらのヘッダーを正しく付けていることも同時に検証している。
         private void handle(HttpExchange exchange) throws IOException {
             try (exchange) {
                 if (!"POST".equals(exchange.getRequestMethod())
@@ -257,6 +287,8 @@ class ExternalRuntimeWorkerFaultGateTest {
             }
         }
 
+        // 【補足】CLI ワーカーを子プロセスとして起動し、標準入力に起動情報（boot: トークン等）を 1 行の JSON で渡す。
+        // ワーカーが標準出力に {"type":"ready","url":...} を出すまで最大 20 秒待ち、その url をエンドポイントにする。
         private void startWorker(Map<String, Object> incoming) throws IOException, InterruptedException {
             var builder = new ProcessBuilder("node", cli.toString(), "managed-runtime-worker")
                     .directory(workspace.toFile()).redirectOutput(stdout.toFile()).redirectError(stderr.toFile());

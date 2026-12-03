@@ -15,8 +15,15 @@ import {
   defaultSource,
 } from './configResolver.js';
 
+// 【補足】このファイルの役割: configResolver.ts（設定値を複数の出所から優先順位付きで解決する仕組み）の単体テスト。
+// 設定値は「CLI 引数 > 環境変数 > settings.json > 既定値」のように複数の層（layer）から来る。
+// resolveField() は層を先頭から順に見て最初に「値がある」層を採用し、値と一緒にその出所（source）を返す。
+// 出所は「この設定はどこから来たか」の表示・デバッグに使われる。
+// 主な利用元: packages/core/src/models/modelConfigResolver.ts、packages/core/src/core/contentGenerator.ts。
+
 describe('configResolver', () => {
   describe('resolveField', () => {
+    // 【補足】CLI 層が undefined のため飛ばされ、2 番目の環境変数層の値と出所が採用されることを確認。
     it('returns first present value from layers', () => {
       const result = resolveField(
         [
@@ -59,6 +66,7 @@ describe('configResolver', () => {
       expect(result.source.kind).toBe('cli');
     });
 
+    // 【補足】空文字列は「値なし」とみなして次の層へ進む（例: MODEL="" を設定しても既定値を潰さない）。
     it('skips empty strings', () => {
       const result = resolveField(
         [
@@ -72,6 +80,7 @@ describe('configResolver', () => {
     });
   });
 
+  // 【補足】resolveOptionalField: 既定値を持たない版。どの層にも値がなければ undefined を返す。
   describe('resolveOptionalField', () => {
     it('returns undefined when no value present', () => {
       const result = resolveOptionalField([
@@ -94,6 +103,8 @@ describe('configResolver', () => {
     });
   });
 
+  // 【補足】envLayer: 環境変数オブジェクトから 1 キーを読んで層を作る。第 3 引数の変換関数で
+  // 文字列を数値などに変換できる（環境変数は常に文字列のため）。
   describe('envLayer', () => {
     it('creates layer from environment variable', () => {
       const env = { MY_VAR: 'my-value' };
@@ -119,6 +130,8 @@ describe('configResolver', () => {
     });
   });
 
+  // 【補足】出所（source）を表すオブジェクトを作るファクトリー関数。kind フィールドで種類を区別する
+  // 判別可能なユニオン型（discriminated union）で、Java の sealed interface + record の組み合わせに近い。
   describe('source factory functions', () => {
     it('creates CLI source', () => {
       expect(cliSource('--model')).toEqual({ kind: 'cli', detail: '--model' });

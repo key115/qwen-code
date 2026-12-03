@@ -15,6 +15,18 @@ use std::{
     time::Duration,
 };
 
+// 【補足】このファイルの役割: macOS のアプリ一覧取得・起動・アクティブ化を担うモジュール。
+// - 主な呼び出し元: src/tools/launch_app.rs（launch_app ツール）、list_apps ツール、
+//   src/browser/*.rs（ブラウザ/Electron アプリの PID 探索）。
+// - 下位モジュール: nsworkspace.rs（NSWorkspace による起動の詳細）、
+//   process_manager.rs（メインループに依存しない実行中プロセスの列挙）。
+// - 「フォーカスを奪わない」ことが一貫した設計方針。エージェントがアプリを起動・操作しても、
+//   ユーザーが使っている最前面アプリを切り替えないよう activates=false で起動する。
+// - objc2 系クレートで Objective-C の API（NSRunningApplication など）を呼ぶため `unsafe` ブロックが多い。
+
+// 【補足】1 アプリ分の情報。list_apps ツールの結果として JSON にシリアライズされる
+// （`#[derive(Serialize, Deserialize)]` は Java の Jackson アノテーションのような自動変換）。
+// `pid` は未起動なら 0、`active` は最前面かどうか。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppInfo {
     pub name: String,
@@ -67,6 +79,10 @@ pub fn list_running_apps() -> Vec<AppInfo> {
     list_running_apps_native().0
 }
 
+// 【補足】実行中アプリを起動ポリシー別に 3 つに分けて返す:
+// (通常アプリ=Dock に出る Regular, Accessory=メニューバー常駐など, その他=バックグラウンド)。
+// 処理: Process Manager で PID を列挙 → 各 PID の NSRunningApplication を取得 →
+// 終了済み・名前なしを除外 → AppInfo を作って分類する。
 fn list_running_apps_native() -> (Vec<AppInfo>, Vec<AppInfo>, Vec<AppInfo>) {
     use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
 
@@ -292,12 +308,23 @@ pub fn launch_with_urls_by_name(
     Ok(pid)
 }
 
+// 【補足】「Finder でフォルダを開く」特別経路を使うべきか判定する。
+// 対象が Finder で、渡された URL がすべて実在するディレクトリの場合だけ true。
+// （通常の URL 受け渡しで Finder を起動するとフォーカスが移るなどの問題を避けるため【推測】）
 pub(crate) fn finder_folder_handoff(bundle_id: &str, urls: &[String]) -> bool {
     bundle_id == "com.apple.finder"
         && !urls.is_empty()
         && urls.iter().all(|url| std::path::Path::new(url).is_dir())
 }
 
+// 【補足】Finder にフォルダを表示させ、Finder の PID を返す。
+// AppKit の API はメインスレッドで呼ぶ必要があるため:
+// 1. 今がメインスレッドなら（MainThreadMarker::new() が Some）その場で実行する。
+// 2. そうでなければ、GCD（Grand Central Dispatch）の dispatch_async_f でメインキューに処理を投げ、
+//    sync_channel（容量 1 のチャネル。Java の BlockingQueue に近い）で結果を最大 5 秒待つ。
+//    リクエストは Box::into_raw で生ポインターにして C 側へ渡し、コールバック側で Box::from_raw で取り戻す
+//    （所有権を C 経由で受け渡すための定石）。
+// 3. 最後に実行中アプリ一覧から Finder の PID を探して返す。
 fn open_finder_folders(urls: &[String]) -> anyhow::Result<i32> {
     const MAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -345,11 +372,15 @@ fn select_finder_folders(urls: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+// 【補足】メインキューへ渡す依頼内容。開くフォルダと、結果を返すための送信側チャネル。
 struct FinderFolderRequest {
     folders: Vec<String>,
     tx: SyncSender<Result<(), String>>,
 }
 
+// 【補足】libdispatch（GCD）の C API 宣言。`_dispatch_main_q` はメインキューの実体で、
+// そのアドレスを dispatch_async_f に渡すとメインスレッドで `work` が実行される。
+// build.rs で SDK のライブラリ検索パスを追加しているのは、この libdispatch.tbd を見つけるため。
 #[link(name = "dispatch", kind = "dylib")]
 extern "C" {
     static _dispatch_main_q: u8;
@@ -360,6 +391,9 @@ extern "C" {
     );
 }
 
+// 【補足】メインスレッドで呼ばれるコールバック。生ポインターから Box を復元して所有権を取り戻し
+// （関数終了時に解放される）、処理結果をチャネルで呼び出し元スレッドへ送る。
+// 受信側がタイムアウトで既にいない場合は send が失敗するが、`let _ =` で無視する。
 unsafe extern "C" fn open_finder_folders_on_main(context: *mut c_void) {
     let request = unsafe { Box::from_raw(context.cast::<FinderFolderRequest>()) };
     let result = select_finder_folders(&request.folders).map_err(|error| error.to_string());
@@ -490,6 +524,9 @@ pub(crate) fn resolve_bundle_id_to_locator(bundle_id: &str) -> Option<AppLocator
 /// 有効な NSURL を使える（Cryptex 対応。CodeRabbit #3 を参照）。
 /// 3. ローカライズされた名前の全件検索は省略する。現在の統合テストには
 /// 不要だが、実際に英語以外の名前のアプリが必要になった際に追加できる。
+///
+/// 【補足】`name` が絶対パスなら、それが実在する `.app` ディレクトリのときだけ採用する。
+/// 例: "Safari" → "/Applications/Safari.app" を探し、なければ "Safari" をバンドル ID として検索する。
 pub(crate) fn locate_by_name(name: &str) -> Option<AppLocator> {
     let path = std::path::Path::new(name);
     if path.is_absolute() {
@@ -570,6 +607,14 @@ pub fn list_all_apps() -> Vec<AppInfo> {
     merge_app_lists(running, accessory, background, installed)
 }
 
+// 【補足】実行中アプリとインストール済みアプリを 1 つの一覧にまとめる。手順:
+// 1. インストール済みアプリを `.app` パスで引ける HashMap にする。
+// 2. 通常アプリにアクセサリーアプリを全部足し、バックグラウンドアプリは
+//    「インストール済みフォルダにある `.app`」のものだけ足す（ヘルパープロセス等のノイズを除く）。
+// 3. 実行中アプリに、同じパスのインストール済み情報から last_used（最終使用時刻の推定値）を写す。
+// 4. まだ一覧にないパスのインストール済みアプリ（＝未起動）を末尾に足す。
+//    `paths.insert` は新規なら true を返すので、同じパスの重複追加を防げる。
+//    launch_path がない項目は `is_none_or` により常に追加される。
 fn merge_app_lists(
     mut running: Vec<AppInfo>,
     accessory: Vec<AppInfo>,
@@ -607,6 +652,9 @@ fn merge_app_lists(
     running
 }
 
+// 【補足】シンボリックリンクなどを解決した正規パスにし、末尾の "/" を取り除く。
+// 実行中アプリとインストール済みアプリのパスを同じ形にそろえて比較できるようにするため。
+// 正規化に失敗したら元のパスをそのまま使う。
 pub(crate) fn canonical_app_path(path: &str) -> String {
     std::fs::canonicalize(path)
         .unwrap_or_else(|_| std::path::PathBuf::from(path))
@@ -615,6 +663,9 @@ pub(crate) fn canonical_app_path(path: &str) -> String {
         .to_owned()
 }
 
+// 【補足】標準のアプリフォルダ（/Applications、/System/Applications、~/Applications など）直下の
+// `.app` を列挙し、各 Info.plist から名前とバンドル ID を読んで「未起動」の AppInfo を作る。
+// サブフォルダは再帰的には探さない。
 fn scan_installed_apps() -> Vec<AppInfo> {
     let dirs = [
         "/Applications",
@@ -682,6 +733,9 @@ pub(crate) fn unix_secs_to_rfc3339(secs: i64) -> String {
     let minute = (seconds_of_day % 3600) / 60;
     let second = seconds_of_day % 60;
 
+    // 【補足】以下は「日数 → 年月日」の整数演算。3 月始まりの暦（閏日が年末に来る）で計算し、
+    // 400 年周期（146,097 日）の「era」に分けることで、負の日数（1970 年以前）も正しく扱える。
+    // 行末の [0, 146096] などは各変数が取りうる値の範囲。
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64; // [0, 146096]
@@ -699,6 +753,11 @@ pub(crate) fn unix_secs_to_rfc3339(secs: i64) -> String {
     )
 }
 
+// 【補足】Info.plist（XML またはバイナリ形式）を CoreFoundation でパースし、未起動アプリの AppInfo を作る。
+// - バンドル ID（CFBundleIdentifier）が文字列でなければ None。
+// - 名前は CFBundleDisplayName → CFBundleName → `.app` のファイル名の順に、空白除去後に空でないものを使う。
+// - `wrap_under_create_rule` は「作成した参照の所有権を引き取る」、`wrap_under_get_rule` は
+//   「借りた参照の参照カウントを増やして保持する」という CoreFoundation のメモリ管理規則に対応する。
 fn read_app_plist(plist_path: &std::path::Path) -> Option<AppInfo> {
     use core_foundation::{
         base::{CFType, TCFType},
@@ -776,6 +835,14 @@ pub fn activate_pid(pid: i32) -> bool {
     }
 }
 
+// 【補足】アプリのウィンドウを観測（AX ツリー取得やスクリーンショット）する前に、
+// 観測可能なウィンドウがある状態を整えてから `body` を実行するラッパー。
+// 1. 対象 PID のアプリウィンドウがすでにあれば、そのまま `body` を実行する。
+// 2. なければ、アプリが起動途中なら retry_pause の間隔で待ちつつウィンドウの出現を再確認する。
+// 3. 起動途中でなければ（例: ウィンドウを全部閉じたアプリ）、activates=false・reopen=true で
+//    アプリを「再オープン」させ、最大 400ms ウィンドウの出現を待つ（Dock アイコンをクリックした時と
+//    同様にウィンドウを作らせるが、フォーカスは奪わない）。
+// どの経路でも最後に必ず `body` を実行する。`<R>` はジェネリクスで、`body` の戻り値型をそのまま返す。
 pub fn with_app_observation<R>(
     pid: i32,
     readiness_deadline: Option<std::time::Instant>,
@@ -914,12 +981,17 @@ pub fn format_app_list(apps: &[AppInfo]) -> String {
     lines.join("\n")
 }
 
+// 【補足】単体テスト。一覧の統合ルール、plist の読み取り、Finder 特別経路の判定、
+// 自前実装の日時フォーマット（境界値・閏年・年またぎ・1970 年以前）を検証する。
 #[cfg(test)]
 mod tests {
     use super::{
         finder_folder_handoff, merge_app_lists, read_app_plist, unix_secs_to_rfc3339, AppInfo,
     };
 
+    // 【補足】同じバンドル ID のコピーが複数あっても、パス単位で照合されること。
+    // インストール済みフォルダにあるバックグラウンドアプリ（PID 41, 42）は残り、
+    // 未インストール場所のヘルパー（PID 9）は除外され、未起動の Copy.app だけが末尾に追加される。
     #[test]
     fn installed_background_apps_keep_all_live_pids_without_matching_other_bundle_copies() {
         let app = |pid: i32, path: &str| AppInfo {
@@ -958,6 +1030,8 @@ mod tests {
         assert_eq!(merged[3].launch_path.as_deref(), Some("/Apps/Copy.app"));
     }
 
+    // 【補足】アクセサリーアプリはインストール場所に関係なく残り、バックグラウンドの
+    // 未インストールヘルパーは除外されること。
     #[test]
     fn uninstalled_accessories_keep_live_bundle_identity() {
         let app = |pid, path: &str, bundle_id: &str| AppInfo {
@@ -983,6 +1057,8 @@ mod tests {
         assert!(merged[0].last_used.is_none());
     }
 
+    // 【補足】XML 版とバイナリ版の両方の plist で、名前の代替順と空白除去が効くこと、
+    // 壊れた・型が違う plist では None になることを一時ディレクトリ上で確認する。
     #[test]
     fn plist_reader_supports_xml_binary_fallbacks_and_invalid_metadata() {
         use core_foundation::{
@@ -1024,6 +1100,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // 【補足】Finder ＋実在フォルダの組み合わせだけが特別経路になり、他アプリや URL では使われないこと。
     #[test]
     fn finder_folder_handoff_is_narrowly_selected() {
         let folder = std::env::temp_dir().to_string_lossy().into_owned();
@@ -1036,6 +1113,7 @@ mod tests {
         ));
     }
 
+    // 【補足】以下の rfc3339_* は unix_secs_to_rfc3339 の境界値テスト。
     #[test]
     fn rfc3339_epoch() {
         assert_eq!(unix_secs_to_rfc3339(0), "1970-01-01T00:00:00Z");
@@ -1068,6 +1146,7 @@ mod tests {
     #[test]
     fn rfc3339_feb_28_non_leap_year() {
         // 2019-02-28T00:00:00Z → 1551312000.
+        // 2019-02-28T00:00:00Z は 1551312000 秒。
         assert_eq!(unix_secs_to_rfc3339(1_551_312_000), "2019-02-28T00:00:00Z");
         // The very next second is Mar 1, not Feb 29.
         // その次の秒は2月29日ではなく3月1日になる。
@@ -1088,12 +1167,14 @@ mod tests {
     #[test]
     fn rfc3339_recent_arbitrary_timestamp() {
         // 2024-06-15T13:45:30Z → 1718459130.
+        // 2024-06-15T13:45:30Z は 1718459130 秒。
         assert_eq!(unix_secs_to_rfc3339(1_718_459_130), "2024-06-15T13:45:30Z");
     }
 
     #[test]
     fn rfc3339_known_pre_2000_timestamp() {
         // 1990-07-04T15:30:00Z → 647105400.
+        // 1990-07-04T15:30:00Z は 647105400 秒（2000 年より前の例）。
         assert_eq!(unix_secs_to_rfc3339(647_105_400), "1990-07-04T15:30:00Z");
     }
 }

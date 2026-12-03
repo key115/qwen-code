@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /permissions 画面の「信頼（Trust）」タブ。エージェントが作業してよい
+// 追加ディレクトリ（ワークスペースのルート以外に信頼したディレクトリ）を一覧表示し、追加・削除する。
+// 呼び出し元: PermissionRuleList.tsx。子画面として AddWorkspaceDirectory.tsx（追加）と
+// RemoveWorkspaceDirectory.tsx（削除確認）を同じ枠内に切り替えて表示する。
+// 変更は 2 か所に反映する: (a) settings.local.json（保存を選んだ場合）、(b) 実行中の権限モジュール（applyUpdates）。
 import type React from 'react';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
@@ -48,6 +53,7 @@ import { formatScopeTag } from '../../utils/scopeTag.js';
 // 「Add directory…」の操作項目を識別するキーおよび値。
 const ADD_DIRECTORY_KEY = '__add-workspace-directory__';
 
+// 【補足】ここからは補助関数をまとめた区画。
 // ── Helpers ──────────────────────────────────────────────────────────────────
 // ── 補助関数 ──────────────────────────────────────────────────────────────────
 
@@ -161,6 +167,9 @@ export function TrustTab({
   // fallback handler. Initialize to the first item.
   // フォールバックのハンドラーが古い選択を参照しないよう、選択中のディレクトリを ref に保持する。
   // 初期値は先頭の項目。
+  // 【注意: 実装との差異】一覧の先頭項目は「Add directory…」だが、初期値は directories[0]（最初の実ディレクトリ）になっている。
+  // 【推測】カーソルを動かす前に x を押すと、画面上は「Add directory…」が選ばれていても最初のディレクトリの削除確認が開く。
+  // ただし削除は確認画面を経るため、誤って消えることはない。
   const highlightedPathRef = useRef<string | undefined>(directories[0]?.path);
 
   const handleHighlight = useCallback((path: string) => {
@@ -174,6 +183,8 @@ export function TrustTab({
     DirEntry | null
   >(null);
 
+  // 【補足】削除処理: settings.local.json に保存されていたものは、まず設定ファイルの配列から取り除く
+  // （書き込み失敗なら中断）。その後、実行中の権限モジュールから removeDirectories で外す。
   const performDelete = useCallback(
     (dir: DirEntry) => {
       if (dir.source === 'localSettings') {
@@ -222,6 +233,14 @@ export function TrustTab({
   const [isAddingDirectory, setIsAddingDirectory] = useState(false);
   const [addWarning, setAddWarning] = useState<string | null>(null);
 
+  // 【補足】追加処理。戻り値の意味: null = 成功、文字列 = 警告メッセージ付きで完了（または重複で中止）、
+  // false = 設定ファイルへの保存に失敗（子画面を閉じずに再試行できるようにする）。
+  // 手順:
+  // 1. 既に信頼済みなら警告を返して終了。
+  // 2. 'persist' でもローカル設定が読み取り専用（ホームディレクトリを開いている等）なら 'memory' に格下げ。
+  // 3. 'persist' なら settings.local.json の additionalDirectories に追記（文字列以外の不正値は除外し、重複は追加しない）。
+  // 4. ワークスペースコンテキスト（ファイル操作ツールが参照する作業範囲）に追加。
+  // 5. 権限モジュールに addDirectories を適用し、画面を更新。
   const performAdd = useCallback(
     (
       resolvedPath: string,
@@ -376,6 +395,7 @@ export function TrustTab({
   // 子画面を開いても一覧は display:none でマウントを保ち、RadioButtonSelect のカーソル位置を維持する。
   // 非表示の Box は子画面より前に描画する必要がある。
   // 一覧の useLayoutEffect が Select の登録を解除し、その後で子画面のマウント処理が Select を登録する順になり、キー入力が有効なままになる。
+  // 【補足】!! は値を真偽値に変換する JavaScript の慣用句（null → false、オブジェクト → true）。
   const isSubScreenActive = !!pendingRemoval || isAddingDirectory;
 
   return (

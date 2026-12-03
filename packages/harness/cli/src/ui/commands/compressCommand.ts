@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド /compact（別名 /summarize, /compress）の定義。
+// 会話履歴を LLM に要約させ、その要約で履歴を置き換えることでコンテキストウィンドウ
+// （モデルに一度に渡せるトークン量）の消費を減らす。引数を付けると要約時の追加指示になる
+// （例: `/compact テスト結果を重点的に残して`）。
+// 実際の圧縮処理は context.runManualCompress（AppContainer 側で注入）が行い、
+// ここでは前提条件のチェック、進行中表示、結果ステータスに応じたメッセージ表示を担う。
+// 製品側は harness/cli/ui.ts から公開される createCompactCommand(hooks) で振る舞いを拡張できる。
 import {
   CompressionStatus,
   QODER_PROVIDER_ID,
@@ -17,11 +24,16 @@ import {
   getCompressionModelRequestFailureText,
 } from '../../utils/compressionFailureText.js';
 
+// 【補足】製品ごとに差し込める任意のフック（いずれも省略可）:
+// - isResourceExhausted: 要約が空で返ってきたとき、原因が利用枠（クォータ）切れかどうかを判定する
+// - onResourceExhausted: クォータ切れと判断されたときに呼ばれる（例: 課金・プラン案内を出す）
 export interface CompactCommandHooks {
   isResourceExhausted?(context: CommandContext): Promise<boolean>;
   onResourceExhausted?(): void;
 }
 
+// 【補足】/compact コマンドを生成するファクトリ関数。hooks を省略した既定版が
+// 下の compactCommand で、BuiltinCommandLoader などから組み込みコマンドとして使われる。
 export function createCompactCommand(
   hooks: CompactCommandHooks = {},
 ): SlashCommand {
@@ -33,6 +45,7 @@ export function createCompactCommand(
     autoExecute: true,
     action: async (context, args) => {
     const { ui } = context;
+    // 【補足】pendingItem（進行中表示）が既にあれば、別の圧縮や処理が走っているとみなして二重実行を防ぐ。
     if (ui.pendingItem) {
       ui.addItem(
         {
@@ -58,6 +71,7 @@ export function createCompactCommand(
       return;
     }
 
+    // 【補足】runManualCompress は対話 UI のセッションでのみ注入される。注入されない実行環境では使えない。
     if (!context.runManualCompress) {
       ui.addItem(
         {
@@ -82,6 +96,7 @@ export function createCompactCommand(
       return;
     }
 
+    // 【補足】「圧縮中」を示す仮の履歴項目。トークン数などは結果が出るまで null。
     const pendingMessage: HistoryItemCompression = {
       type: MessageType.COMPRESSION,
       compression: {
@@ -109,9 +124,14 @@ export function createCompactCommand(
       // エージェントループの onCompressionCompleted フックと同様に処理することで、/compact と自動圧縮の後の状態を一致させる。
       // 保留項目はコマンドのロックと入力可否を示す内部用の印。
       // 進捗パネルはライフサイクルイベントで更新するため、AppContainer はこの印を表示履歴に含めない。
+      // 【補足】引数を要約時の追加指示として渡す。空文字なら undefined にして「指示なし」扱いにする。
       const customInstructions = (args ?? '').trim() || undefined;
       const result = await context.runManualCompress(customInstructions);
 
+      // 【補足】結果は次の 3 通りに分岐する:
+      //   1. PreCompact フック（ユーザー設定のフック）が圧縮を拒否した → 理由をエラー表示
+      //   2. newHistory がある（成功）→ React 側のメッセージ状態を新しい履歴に差し替える
+      //   3. それ以外（失敗・何もしなかった）→ ステータスごとの説明文を INFO で表示
       if (
         result.info.compressionStatus ===
         CompressionStatus.COMPRESSION_FAILED_PRECOMPACT_BLOCKED
@@ -135,6 +155,12 @@ export function createCompactCommand(
         context.setMessages(() => newHistory);
       } else {
         const { compressionStatus, originalTokenCount } = result.info;
+        // 【補足】失敗理由ごとのメッセージ:
+        // - INFLATED_TOKEN_COUNT: 要約の方が元より長くなる（会話が短すぎる）
+        // - MODEL_REQUEST: 要約用の LLM 呼び出しが失敗。クォータ切れならフックで通知
+        // - EMPTY_SUMMARY: モデルが空の要約を返した。クォータ切れが原因ならそれとして案内
+        // - TOKEN_COUNT_ERROR: トークン数の計算に失敗
+        // - NOOP: 圧縮の必要がなく何もしなかった
         let text: string;
         switch (compressionStatus) {
           case CompressionStatus.COMPRESSION_FAILED_INFLATED_TOKEN_COUNT:
@@ -184,6 +210,7 @@ export function createCompactCommand(
         Date.now(),
       );
     } finally {
+      // 【補足】成功・失敗どちらでも進行中表示を消し、次のコマンドを受け付けられるようにする。
       ui.setPendingItem(null);
     }
   },

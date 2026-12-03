@@ -4,6 +4,22 @@
 //! For keyboard events, `post_to_pid` attaches an `SLSEventAuthenticationMessage`
 //! so Chromium-based apps accept synthetic keystrokes as trusted live input
 //! (required on macOS 14+ for VS Code, Chrome, Electron apps).
+//!
+//! SkyLight の非公開 API（SPI）である SLEventPostToPid を使ってバックグラウンドで
+//! キーボード入力を合成する。使えない場合は公開 API の CGEvent::post_to_pid にフォールバックする。
+//!
+//! キーボードイベントでは、`post_to_pid` が `SLSEventAuthenticationMessage` を添付する。
+//! これにより Chromium 系アプリが合成キー入力を信頼できる実入力として受け付ける
+//! （macOS 14 以降の VS Code、Chrome、Electron アプリで必要）。
+
+// 【補足】このファイルの役割: キー入力（単一キー・ホットキー・テキスト入力）を合成して送る関数群。
+// 送り先は大きく 2 種類:
+// - PID 宛て（press_key / type_text / hotkey など）: 対象アプリを前面に出さずに入力する通常経路。
+// - グローバル HID キュー（*_global）: 物理キーボードと同じ経路。最前面アプリに届くので、
+//   呼び出し側が対象ウィンドウを前面化・検証した上でのみ使う（「画面共有」など特殊な相手向け）。
+// 主な呼び出し元: tools/press_key.rs・tools/hotkey.rs・tools/type_text.rs（input/mod.rs の再エクスポート経由）、
+// document_edit.rs の send_net_zero_edit、interactive.rs（key_name_to_code / post_keyboard_event）。
+// キーコード（36=Return, 49=Space など）は macOS の仮想キーコード（US 配列の物理キー位置）。
 
 use core_graphics::{
     event::{CGEvent, CGEventFlags},
@@ -11,6 +27,7 @@ use core_graphics::{
 };
 use foreign_types::ForeignType;
 
+// 【補足】Apple「画面共有」アプリのバンドル ID と、左 Shift キーの仮想キーコード。
 const SCREEN_SHARING_BUNDLE_ID: &str = "com.apple.ScreenSharing";
 const SHIFT_KEY_CODE: u16 = 56;
 
@@ -37,6 +54,8 @@ pub fn is_screen_sharing_pid(pid: i32) -> bool {
         .is_some_and(is_screen_sharing_bundle_id)
 }
 
+// 【補足】キー入力の宛先を「アプリ（メニュー処理を含む）」にすべきかの判定。
+// 前面配送か、Command を含むショートカット（⌘C など）なら true。
 pub(crate) fn uses_application_keyboard_target(foreground: bool, modifiers: &[&str]) -> bool {
     // Command equivalents are dispatched through the application's menu chain.
     // コマンドに対応するキーショートカットは、アプリのメニューの処理経路を通じて実行する。
@@ -67,6 +86,10 @@ pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> 
     Ok(())
 }
 
+// 【補足】改行コードを正規化した文字列の反復子を返す。CRLF（\r\n）は 1 つの \n に、単独の \r も \n にする。
+// 例: "a\r\nb\rc" → 'a', '\n', 'b', '\n', 'c'。Windows 由来のテキストで Return が二重にならないため。
+// `impl Iterator<...> + '_` は「text を借用したまま遅延評価で文字を返す何らかの反復子」という戻り値型
+// （Java の Stream<Character> を返すのに近い）。
 fn text_characters(text: &str) -> impl Iterator<Item = char> + '_ {
     let mut previous_was_cr = false;
     text.chars().filter_map(move |ch| {
@@ -157,6 +180,15 @@ pub fn hotkey(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
 /// forks onto a direct-mach path that bypasses IOHIDPostEvent — NSMenu never
 /// sees those events. Without the envelope the path goes through IOHIDPostEvent
 /// so NSApplication.sendEvent: dispatches NSMenu key equivalents.
+///
+/// 認証メッセージ（auth-message envelope）を付けずに、キーの組み合わせを `pid` に送る。
+///
+/// NSMenu のキーショートカット（key equivalent）に必要。認証メッセージを付けると
+/// SLEventPostToPid は IOHIDPostEvent を通らない直接の mach 経路に分岐し、NSMenu には
+/// イベントが届かない。付けなければ IOHIDPostEvent を通るので、NSApplication.sendEvent: が
+/// NSMenu のショートカットを処理する。
+/// 【補足】つまり Chromium 向けの「信頼された入力」と、メニューショートカットの発火は両立しないため、
+/// 用途に応じて関数を使い分ける（tools/hotkey.rs 等で選択される）。
 pub fn hotkey_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     let key_code = key_name_to_code(key)?;
     let flags = modifier_flags(modifiers);
@@ -168,6 +200,9 @@ pub fn hotkey_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result
 
 /// Press and release a single key to `pid` WITHOUT the auth-message envelope.
 /// Works for single keys as well as combinations (same as hotkey_no_auth for single key).
+///
+/// 認証メッセージを付けずに、単一キーの押下と解放を `pid` に送る。
+/// 単一キーにも組み合わせにも使える（単一キーなら hotkey_no_auth と同じ）。
 pub fn press_key_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     let key_code = key_name_to_code(key)?;
     let flags = modifier_flags(modifiers);
@@ -317,6 +352,7 @@ pub(super) fn with_global_modifier_keys<T>(
     result
 }
 
+// 【補足】グローバル HID キューへキーイベントを 1 つ送る（押下または解放）。
 fn post_global_key(
     source: &CGEventSource,
     key_code: u16,
@@ -331,6 +367,9 @@ fn post_global_key(
     Ok(())
 }
 
+// 【補足】送信するキーイベントのフラグを決める。呼び出し側の修飾キー状態に、キー固有のフラグを足す。
+// 矢印キー（123〜126）は Fn＋テンキー、F キーや Home/End などは Fn、テンキーの数字類は NumericPad。
+// 実際のキーボードが出すイベントと同じフラグ構造にしないと、アプリによってはキーを正しく解釈しない。
 fn key_event_flags(key_code: u16, modifiers: CGEventFlags) -> CGEventFlags {
     // Preserve key structure without inheriting physical modifiers from the
     // event source. Fn (63) is a modifier, not an intrinsically marked key.
@@ -363,6 +402,7 @@ fn release_global_modifiers(
     }
 }
 
+// 【補足】修飾キー名（別名を含む、大文字小文字は無視）を、そのキーの仮想キーコードとフラグに変換する。
 fn modifier_key_code_and_flag(modifier: &str) -> Option<(u16, CGEventFlags)> {
     match modifier.to_lowercase().as_str() {
         "cmd" | "command" | "meta" | "super" => Some((55, CGEventFlags::CGEventFlagCommand)),
@@ -534,6 +574,8 @@ pub fn press_key_bare_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()
     Ok(())
 }
 
+// 【補足】(キーコード, 押下か) の並びを作る: 修飾キー押下（指定順）→ 基本キー押下・解放 → 修飾キー解放（逆順）。
+// 例: ⌘V なら [(55,true),(9,true),(9,false),(55,false)]。
 fn bare_chord_transitions(key_code: u16, modifier_codes: &[u16]) -> Vec<(u16, bool)> {
     let mut transitions = Vec::with_capacity(modifier_codes.len() * 2 + 2);
     transitions.extend(modifier_codes.iter().map(|&code| (code, true)));
@@ -543,6 +585,8 @@ fn bare_chord_transitions(key_code: u16, modifier_codes: &[u16]) -> Vec<(u16, bo
     transitions
 }
 
+// 【補足】イベントソースを NULL にして C API を直接呼び、加工のないキーイベントを作る。
+// Rust ラッパーの CGEvent::new_keyboard_event はソースが必須なので、ここだけ extern "C" 宣言を使っている。
 fn create_bare_keyboard_event(key_code: u16, key_down: bool) -> anyhow::Result<CGEvent> {
     unsafe {
         let event_ref = CGEventCreateKeyboardEvent(std::ptr::null_mut(), key_code, key_down);
@@ -562,6 +606,8 @@ extern "C" {
     ) -> core_graphics::sys::CGEventRef;
 }
 
+// 【補足】「画面共有」向けの物理キー入力の 1 ステップ。event_type / shift / text は主にテストで
+// 期待する並びを検証するための情報で、実際の送信では key_code と key_down だけを使う。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PhysicalTextEvent {
     key_code: u16,
@@ -578,6 +624,9 @@ enum PhysicalEventType {
     FlagsChanged,
 }
 
+// 【補足】1 文字を物理キー操作の列に変換する。Shift が必要な文字（大文字や記号）なら
+// Shift 押下 → キー押下 → キー解放 → Shift 解放 の 4 ステップ、不要なら 2 ステップ。
+// US 配列で打てない文字（日本語や絵文字など）はエラーにする。
 fn physical_text_events(ch: char) -> anyhow::Result<Vec<PhysicalTextEvent>> {
     let (key_code, shift) = physical_key_for_char(ch).ok_or_else(|| {
         anyhow::anyhow!(
@@ -683,14 +732,19 @@ fn physical_key_for_char(ch: char) -> Option<(u16, bool)> {
 
 /// Post a keyboard event to `pid` via SLEventPostToPid (with auth message for
 /// Chromium/Electron support) or fall back to CGEvent::post_to_pid.
+///
+/// キーボードイベントを SLEventPostToPid で `pid` に送る（Chromium／Electron 対応のため認証
+/// メッセージを付ける）。送れなければ CGEvent::post_to_pid にフォールバックする。
 pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
     let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
     // attachAuthMessage = true: required for Chromium keyboard on macOS 14+.
+    // attachAuthMessage = true: macOS 14 以降の Chromium でキー入力を受け付けさせるのに必要。
     if !crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, true) {
         event.post_to_pid(pid as libc::pid_t);
     }
 }
 
+// 【補足】PID 宛てにキーイベントを 1 つ作って送る（認証メッセージ付き）。press_key などの共通部品。
 fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<()> {
     let source = crate::input::new_event_source()
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
@@ -714,12 +768,14 @@ fn post_key_no_auth(
     event.set_flags(key_event_flags(key_code, flags));
     let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
     // attach_auth_message = false → IOHIDPostEvent path → NSMenu fires
+    // attach_auth_message = false にすると IOHIDPostEvent 経由になり、NSMenu のショートカットが発火する。
     if !crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false) {
         event.post_to_pid(pid as libc::pid_t);
     }
     Ok(())
 }
 
+// 【補足】修飾キー名の配列を CGEventFlags のビット和に変換する。未知の名前は無視する。
 fn modifier_flags(modifiers: &[&str]) -> CGEventFlags {
     let mut flags = CGEventFlags::CGEventFlagNull;
     for m in modifiers {
@@ -735,6 +791,9 @@ fn modifier_flags(modifiers: &[&str]) -> CGEventFlags {
     flags
 }
 
+// 【補足】ツール引数のキー名（"return"、"ArrowLeft"、"a" など、大文字小文字は無視）を
+// macOS の仮想キーコードに変換する。未知の名前はエラー（LLM に分かる文言で返る）。
+// 文字キーのコードは US 配列の物理位置に基づくため、アルファベット順ではない。
 pub(super) fn key_name_to_code(key: &str) -> anyhow::Result<u16> {
     let code = match key.to_lowercase().as_str() {
         "return" | "enter" => 36,
@@ -825,6 +884,8 @@ pub(super) fn key_name_to_code(key: &str) -> anyhow::Result<u16> {
 mod tests {
     use super::*;
 
+    // 【補足】⌘ を含む組み合わせ（別名・大文字も含む）や前面配送はアプリ宛てになり、
+    // それ以外の修飾キーだけでは対象にならないことを確認する。
     #[test]
     fn command_chords_keep_application_target() {
         for command in ["cmd", "COMMAND", "meta", "super"] {
@@ -837,6 +898,9 @@ mod tests {
     }
     use core_graphics::{event::CGEventType, event_source::CGEventSourceStateID};
 
+    // 【補足】全キーコード 0〜127 について、macOS 自身が作るキーイベントの固有フラグ（Fn・テンキー）と
+    // key_event_flags の結果が一致し、かつ呼び出し側の修飾状態がそのまま反映されることを確認する。
+    // 手書きのキーコード表が OS の実際の構造とずれていないかを網羅的に検査する回帰テスト。
     #[test]
     fn named_key_flags_match_native_structure_without_inheriting_modifiers() {
         let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
@@ -871,6 +935,7 @@ mod tests {
         );
     }
 
+    // 【補足】CRLF・CR が LF 1 つにまとめられ、日本語・タブ・絵文字などの他の文字は変わらないことを確認する。
     #[test]
     fn synthesized_line_breaks_coalesce_crlf_and_preserve_unicode() {
         assert_eq!(
@@ -879,6 +944,8 @@ mod tests {
         );
     }
 
+    // 【補足】改行だけが Return の物理キーコード 36 になり、他の文字はキーコード 0 で、
+    // 押下・解放ともフラグが空であることを確認する。
     #[test]
     fn synthesized_return_uses_physical_keycode_in_both_transitions() {
         use core_graphics::event::EventField;
@@ -895,6 +962,8 @@ mod tests {
         }
     }
 
+    // 【補足】記号・漢字・絵文字を含む各文字について、イベントに載せた Unicode 文字列を
+    // OS の API で読み戻し、元の文字と完全に一致することを確認する。
     #[test]
     fn synthesized_text_preserves_exact_unicode_and_punctuation_payloads() {
         extern "C" {
@@ -928,6 +997,7 @@ mod tests {
         }
     }
 
+    // 【補足】meta/super が cmd と同じに扱われ、ブラウザ風の ArrowLeft などの別名も正しいコードになることを確認する。
     #[test]
     fn common_key_aliases_preserve_native_codes_and_flags() {
         for alias in ["meta", "super", "Meta"] {
@@ -949,6 +1019,8 @@ mod tests {
         assert!(key_name_to_code("ArrowDiagonal").is_err());
     }
 
+    // 【補足】小文字は 2 ステップ、大文字は Shift の押下・解放で挟んだ 4 ステップになり、
+    // Shift の押下と解放が必ず対になる（押しっぱなしにならない）ことを確認する。
     #[test]
     fn physical_text_uses_flags_changed_for_balanced_shift_transitions() {
         assert_eq!(
@@ -1009,6 +1081,8 @@ mod tests {
         assert_eq!(physical_key_for_char('?'), Some((44, true)));
     }
 
+    // 【補足】NULL ソースで作った修飾キーのイベントが FlagsChanged 型になり、Shift フラグが押下で立ち
+    // 解放で消えること、ソースが HID 状態ではなく CombinedSessionState になることを確認する。
     #[test]
     fn bare_modifier_events_derive_type_and_flags_from_default_source() {
         let shift_down = create_bare_keyboard_event(SHIFT_KEY_CODE, true).unwrap();
@@ -1047,6 +1121,7 @@ mod tests {
         );
     }
 
+    // 【補足】⌘V の遷移順序と、Command 押下イベントに Command フラグが付くことを確認する。
     #[test]
     fn bare_command_chord_orders_modifier_base_and_reverse_release() {
         assert_eq!(
@@ -1066,12 +1141,14 @@ mod tests {
         );
     }
 
+    // 【補足】物理キーで打てない絵文字はエラーになり、メッセージにコードポイントが含まれることを確認する。
     #[test]
     fn physical_text_rejects_characters_without_a_lossless_keycode() {
         let error = physical_text_events('🙂').unwrap_err().to_string();
         assert!(error.contains("U+1F642"), "{error}");
     }
 
+    // 【補足】表示可能な ASCII 全文字とタブ・改行に物理キーの対応があることを網羅的に確認する。
     #[test]
     fn physical_text_covers_printable_ascii_and_common_text_whitespace() {
         for byte in 0x20_u8..=0x7e {
@@ -1089,6 +1166,7 @@ mod tests {
         }
     }
 
+    // 【補足】「画面共有」の判定がバンドル ID の完全一致（大文字小文字を区別）で、他のリモートデスクトップは対象外であることを確認する。
     #[test]
     fn screen_sharing_detection_is_exact_and_case_sensitive() {
         assert!(is_screen_sharing_bundle_id("com.apple.ScreenSharing"));
@@ -1097,6 +1175,9 @@ mod tests {
     }
 }
 
+// 【補足】プラットフォーム共通層（cua_driver_core の DesktopKeyboard トレイト）の macOS 実装。
+// トレイトは Java のインターフェースに相当する。resolve はキー名→コード、transition は
+// 押下中のキー（held）に応じたフラグを付けてグローバル HID キューに 1 イベントを送る。
 pub struct DesktopKeyboard;
 impl cua_driver_core::desktop_keyboard::DesktopKeyboard for DesktopKeyboard {
     fn resolve(&self, key: &str) -> Result<u32, String> {
@@ -1115,6 +1196,7 @@ impl cua_driver_core::desktop_keyboard::DesktopKeyboard for DesktopKeyboard {
     }
 }
 
+// 【補足】押下中の修飾キーのコード一覧（左右両方: 55/54=⌘, 56/60=Shift など）からフラグを合成する。
 fn flags_for_codes(codes: &[u32]) -> CGEventFlags {
     codes
         .iter()
@@ -1131,6 +1213,7 @@ fn flags_for_codes(codes: &[u32]) -> CGEventFlags {
         })
 }
 
+// 【補足】共通層が記録している「現在押下中のキー」から修飾フラグを求める（with_global_modifier_keys が使用）。
 pub(super) fn held_flags() -> CGEventFlags {
     flags_for_codes(&cua_driver_core::desktop_keyboard::held_codes())
 }

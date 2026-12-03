@@ -12,6 +12,14 @@
 //! このモジュールは通信方式に依存しない状態、セッションの色、実行時に共用する
 //! 浮遊アニメーションの変換を担当する。実行時に Lottie 自体を解析することはない。
 
+// 【補足】このファイルの役割:
+// - カーソルの「今どの操作を表示しているか」という表示状態（CursorVisualState）の状態遷移、
+//   セッションごとのカーソル色の決定、全アクション共通の「ふわふわ浮く」動きの計算を担う。
+// - 実際の絵柄の描画は theme_artifact.rs（コンパイル済みテーマの描画）に委譲する。
+// - 主な呼び出し元: src/render_state.rs（BeginAction/EndAction で begin()/end()、毎フレーム tick()、
+//   描画時に paint_default_theme_with_fill() 等）。
+// - CursorAction 等の列挙型は cua_driver_contract クレート（言語間で共有する API 定義）から
+//   別名を付けて再公開している（`as` で改名。例: CursorDelivery → DeliveryModifier）。
 use serde::{Deserialize, Serialize};
 
 pub use cua_driver_contract::{
@@ -19,6 +27,9 @@ pub use cua_driver_contract::{
     CursorReducedMotion as ReducedMotion, CursorTarget as TargetModifier,
 };
 
+// 【補足】既定テーマの ID・版・互換プロファイル（assets/build_default_theme.py の
+// semantic_manifest() と一致させる値）。CANVAS_SIZE はテーマの描画キャンバス（128）、
+// DISPLAY_SIZE は画面上でのカーソルの表示サイズ（42 ポイント）。浮遊アニメーションは 4 秒周期。
 pub const DEFAULT_THEME_ID: &str = "cua.default";
 pub const DEFAULT_THEME_VERSION: &str = "2.0.0";
 pub const THEME_PROFILE: &str = "cua-driver-actions-v2";
@@ -26,6 +37,8 @@ pub const CANVAS_SIZE: f32 = 128.0;
 pub const DISPLAY_SIZE: f32 = 42.0;
 const FLOAT_DURATION_SECS: f32 = 4.0;
 
+// 【補足】既定カーソルの色（Cua ブルー、RGBA）と、名前付きセッションに割り当てる 9 色のパレット。
+// 複数のエージェントが同時に動くとき、カーソルの色で見分けられるようにする。
 pub const DEFAULT_CURSOR_FILL: [u8; 4] = [94, 192, 232, 255];
 
 const SESSION_CURSOR_FILLS: &[[u8; 4]] = &[
@@ -59,11 +72,18 @@ pub fn session_fill_rgba(session_id: &str) -> [u8; 4] {
     SESSION_CURSOR_FILLS[stable_session_index(session_id, SESSION_CURSOR_FILLS.len())]
 }
 
+// 【補足】同じ色を "#RRGGBB" 形式の文字列で返す（例: "default" → "#5EC0E8"）。
 pub fn session_fill_hex(session_id: &str) -> String {
     let [r, g, b, _] = session_fill_rgba(session_id);
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
+// 【補足】セッション ID からパレットの添字を決める。同じ ID なら常に同じ色になる（安定）。
+// 1. 末尾の区切り（- _ .）以降が正の整数なら (番号 - 1) % 色数（例: "agent-1" → 0, "agent-2" → 1）
+//    → 連番のセッションが確実に別の色になる
+// 2. 末尾が英字 1 文字なら a=0, b=1, ... で割り当てる（例: "worker-b" → 1）
+// 3. それ以外は ID 全体の FNV-1a ハッシュ（定数 2166136261 / 16777619 が FNV の基準値と係数）で決める
+//    wrapping_mul はオーバーフロー時に折り返す掛け算（Java の int 演算と同じ挙動を明示的に指定）。
 fn stable_session_index(id: &str, count: usize) -> usize {
     let suffix = id
         .rfind(['-', '_', '.'])
@@ -90,6 +110,12 @@ fn stable_session_index(id: &str, count: usize) -> usize {
     hash as usize % count
 }
 
+// 【補足】カーソル 1 個の表示状態。
+// - requested_action / resolved_action: 要求された操作と実際に表示中の操作（現状は常に同じ値を設定）
+// - delivery / target: バッジに出す修飾（入力の届け方・操作対象）
+// - elapsed_secs: 現在の操作アニメーション開始からの経過秒（フレーム番号の計算に使う）
+// - reduced_motion: 動きを減らす設定（On なら浮遊アニメを止める）
+// - preempted_count: 前の操作が終わる前に別の操作で上書きされた回数（診断用）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CursorVisualState {
     pub requested_action: CursorAction,
@@ -124,6 +150,8 @@ impl Default for CursorVisualState {
 }
 
 impl CursorVisualState {
+    // 【補足】操作の表示を開始する（OverlayCommand::BeginAction から呼ばれる）。別の操作の表示中に
+    // 割り込んだ場合は preempted_count を数え、経過時間と終了猶予をリセットする。
     pub fn begin(
         &mut self,
         action: CursorAction,
@@ -141,6 +169,10 @@ impl CursorVisualState {
         self.ending_secs = None;
     }
 
+    // 【補足】操作の表示を終える要求（EndAction）。表示中の操作と一致し、かつ押し続け（Held）や
+    // 繰り返し（Loop）型の場合だけ、0.4 秒の猶予（ending_secs）を設定する。すぐ Idle にしないのは、
+    // 短いツール呼び出しでも合図が一瞬は見えるようにするため。1 回再生（OneShot）型は tick() で自然に終わる。
+    // 別の操作の end が来ても無視する（後から始まった操作の表示を誤って消さないため）。
     pub fn end(&mut self, action: CursorAction) {
         if self.resolved_action == action
             && matches!(action.playback(), PlaybackKind::Held | PlaybackKind::Loop)
@@ -158,6 +190,10 @@ impl CursorVisualState {
         self.ending_secs = None;
     }
 
+    // 【補足】毎フレーム呼ばれ、dt 秒だけ時間を進める。
+    // 1. 経過時間を加算（1 日 = 86400 秒で頭打ちにして浮動小数点の精度劣化を防ぐ）
+    // 2. 終了猶予中なら残り時間を減らし、尽きたら Idle に戻す
+    // 3. 1 回再生型の操作はアニメーションの長さを過ぎたら Idle に戻す
     pub fn tick(&mut self, dt: f64) {
         let dt = dt.max(0.0);
         self.elapsed_secs = (self.elapsed_secs + dt).min(86_400.0);
@@ -175,6 +211,7 @@ impl CursorVisualState {
         }
     }
 
+    // 【補足】再生方式を外部向けの文字列（"loop" / "sustain" / "one_shot"）にする。状態報告用。
     pub fn phase(&self) -> &'static str {
         match self.resolved_action.playback() {
             PlaybackKind::Resting | PlaybackKind::Loop => "loop",
@@ -183,6 +220,8 @@ impl CursorVisualState {
         }
     }
 
+    // 【補足】現在表示すべきアニメーションのフレーム番号（30fps 換算）を求める。
+    // 繰り返し系は経過時間を長さで割った余り（rem_euclid は負にならない剰余）、1 回再生は最後のフレームで止める。
     pub fn frame(&self) -> u32 {
         let duration = self.resolved_action.duration_secs().max(1.0 / 30.0);
         let elapsed = match self.resolved_action.playback() {
@@ -195,6 +234,10 @@ impl CursorVisualState {
     }
 }
 
+// 【補足】全アクション共通の浮遊アニメーション。4 秒周期で (x ずれ, y ずれ, 回転[ラジアン]) を返す。
+// x は ±5、y は -11〜+1 の範囲で円を描くように動き、回転は ±2.5 度で揺れる。
+// reduced_motion が On（OS の「視差効果を減らす」等）のときは動かさない。
+// pub(crate) はクレート内だけに公開する可視性（Java のパッケージプライベートに近い）。
 pub(crate) fn shared_float_motion(visual: &CursorVisualState) -> (f32, f32, f32) {
     if visual.reduced_motion == ReducedMotion::On {
         return (0.0, 0.0, 0.0);
@@ -242,6 +285,8 @@ pub fn paint_default_theme(
     );
 }
 
+// 【補足】埋め込みの既定テーマを取得し、ティントキーの青を fill_rgba（セッション色）に置き換えて描く。
+// paint_default_theme() は既定色（Cua ブルー）固定版。
 #[allow(clippy::too_many_arguments)]
 pub fn paint_default_theme_with_fill(
     pm: &mut tiny_skia::Pixmap,
@@ -267,10 +312,13 @@ pub fn paint_default_theme_with_fill(
     );
 }
 
+// 【補足】テスト: アクション定義の網羅、セッション色の決定、既定テーマの描画結果（色・光彩の範囲）、
+// 表示状態の遷移（OneShot の自動終了、Held の終了待ち）、浮遊アニメの共通性を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】アクションが 12 種類で名前が重複しないこと（テーマ側の 12 アニメーションと対応）。
     #[test]
     fn full_profile_has_twelve_unique_actions() {
         let mut names = std::collections::BTreeSet::new();
@@ -280,17 +328,20 @@ mod tests {
         assert_eq!(names.len(), 12);
     }
 
+    // 【補足】表示サイズが 42 ポイントであること（変更するとレイアウト全体に影響するため固定値を確認）。
     #[test]
     fn default_theme_uses_compact_42_point_footprint() {
         assert_eq!(DISPLAY_SIZE, 42.0);
     }
 
+    // 【補足】"default" セッションは元の Cua ブルーのままであること。
     #[test]
     fn default_cursor_keeps_original_blue_fill() {
         assert_eq!(session_fill_rgba("default"), DEFAULT_CURSOR_FILL);
         assert_eq!(session_fill_hex("default"), "#5EC0E8");
     }
 
+    // 【補足】同じ名前なら同じ色、連番の別セッションは別の色、かつ既定色とも異なること。
     #[test]
     fn named_session_colors_are_stable_and_distinct() {
         assert_eq!(session_fill_rgba("agent-1"), session_fill_rgba("agent-1"));
@@ -298,6 +349,8 @@ mod tests {
         assert_ne!(session_fill_rgba("agent-2"), DEFAULT_CURSOR_FILL);
     }
 
+    // 【補足】指定した塗り色 [12,34,56] がそのまま現れ（ティント置換が効いている）、白い縁取りと、
+    // 塗り色と同系統の半透明の光彩も描かれていることを画素から確認する。
     #[test]
     fn default_cursor_uses_parameterized_fill_white_ink_and_matching_glow() {
         let mut pixmap = tiny_skia::Pixmap::new(256, 256).unwrap();
@@ -322,6 +375,9 @@ mod tests {
             && pixel[3] < 200));
     }
 
+    // 【補足】光彩がカーソル本体の上下左右すべてで 4px 以上外側まで広がっていることを確認する。
+    // 本体色の画素と光彩らしい画素それぞれの外接矩形を求めて比較している。
+    // reduced_motion=On で浮遊を止め、描画位置を決定的にしている。
     #[test]
     fn matching_glow_surrounds_the_full_pointer_silhouette() {
         let mut pixmap = tiny_skia::Pixmap::new(256, 256).unwrap();
@@ -381,6 +437,8 @@ mod tests {
         );
     }
 
+    // 【補足】delivery/target の修飾はバッジ（ホスト側）が描くもので、テーマの絵柄には影響しない
+    // ことを、修飾あり/なしの描画結果がバイト単位で一致することで確認する。
     #[test]
     fn action_theme_ignores_host_owned_modifiers() {
         let mut base = tiny_skia::Pixmap::new(128, 128).unwrap();
@@ -419,6 +477,7 @@ mod tests {
         assert_eq!(pixmap.data(), base.data());
     }
 
+    // 【補足】どのアクション中でも同じ時刻なら浮遊の動きが同一であること（全レイヤーが揃って動く）。
     #[test]
     fn every_action_inherits_the_same_floating_base_motion() {
         let idle = CursorVisualState {
@@ -441,6 +500,7 @@ mod tests {
         }
     }
 
+    // 【補足】reduced_motion=On では浮遊の動きが完全に 0 になること（アクセシビリティ対応）。
     #[test]
     fn reduced_motion_disables_shared_floating_motion() {
         let visual = CursorVisualState {
@@ -451,6 +511,7 @@ mod tests {
         assert_eq!(shared_float_motion(&visual), (0.0, 0.0, 0.0));
     }
 
+    // 【補足】クリック（1 回再生型）はアニメーションの長さを過ぎると Idle に戻り、修飾も消えること。
     #[test]
     fn one_shot_returns_to_idle() {
         let mut state = CursorVisualState::default();
@@ -460,6 +521,8 @@ mod tests {
         assert_eq!(state.target, None);
     }
 
+    // 【補足】文字入力（押し続け型）は 30 秒経っても終わらず、別アクションの end では終わらず、
+    // 一致する end の後 0.4 秒の猶予を過ぎて初めて Idle に戻ることを確認する。
     #[test]
     fn held_action_waits_for_matching_end() {
         let mut state = CursorVisualState::default();
@@ -474,6 +537,7 @@ mod tests {
         assert_eq!(state.resolved_action, CursorAction::Idle);
     }
 
+    // 【補足】全アクション × 等倍/2 倍で、何かしらの画素が描かれる（描画が空にならない）ことを確認。
     #[test]
     fn every_action_renders_pixels_at_one_and_two_x() {
         for action in CursorAction::ALL {

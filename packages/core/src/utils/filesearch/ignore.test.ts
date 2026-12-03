@@ -12,6 +12,17 @@ import {
   cleanupTmpDir,
 } from '../../test-utils/file-system-test-helpers.js';
 
+// 【補足】このファイルの役割: ignore.ts の Ignore クラスと loadIgnoreRules() の単体テスト。
+// これらは crawler.ts（クロール時のディレクトリ枝刈り・ファイル除外）と fileSearch.ts（@ 補完などの
+// ファイル検索）から使われ、.gitignore / .qwenignore / .agentignore / .aiignore / 設定 customIgnoreFiles の
+// 内容に従って「エージェントに見せない・検索させない」ファイルを決める。
+// ここが壊れると、秘密ファイルが検索候補に出たり、逆に必要なファイルが見えなくなったりする。
+// 前半（describe('Ignore')）はパターン判定そのもの、後半（describe('loadIgnoreRules')）は
+// createTmpDir で作った一時ディレクトリに実ファイルを置いて読み込み経路を検証する。
+
+// 【補足】読み込み失敗時の警告ログ（debugLogger.warn）が出たかを検証するため、ロガーをモックに差し替える。
+// vi.mock のファクトリはファイル先頭へ巻き上げ（hoisting）られて import より先に実行されるので、
+// そこで参照する変数は vi.hoisted() で同じく先に初期化しておく必要がある。
 const mockDebugLogger = vi.hoisted(() => ({
   debug: vi.fn(),
   warn: vi.fn(),
@@ -25,6 +36,9 @@ vi.mock('../debugLogger.js', () => ({
 }));
 
 describe('Ignore', () => {
+  // 【補足】getDirectoryFilter はクロール時に「このディレクトリに降りるか」を決める枝刈り用の判定関数。
+  // 'foo/' のような末尾スラッシュ付きパターンだけが対象で、'*.log' などのファイルパターンでは
+  // ディレクトリを除外しない（除外しすぎると配下の必要なファイルまで見えなくなるため）。
   describe('getDirectoryFilter', () => {
     it('should return a fresh predicate for each call', () => {
       const ig = new Ignore();
@@ -47,6 +61,8 @@ describe('Ignore', () => {
     });
   });
 
+  // 【補足】getFileFilter はファイル単位の最終判定。ディレクトリパターン（'foo/'）はここでは効かない
+  // （ディレクトリはクロール時に getDirectoryFilter 側で枝刈り済みという役割分担）。
   describe('getFileFilter', () => {
     it('should not ignore files with directory patterns', () => {
       const ig = new Ignore().add(['foo/', 'bar/']);
@@ -77,14 +93,20 @@ describe('Ignore', () => {
     const ig1 = new Ignore().add(['foo', '!bar']);
     const ig2 = new Ignore().add('foo\n!bar');
 
+    // 【補足】フィンガープリント（fingerprint）は crawler.ts のクロール結果キャッシュのキーに使われる。
+    // 配列で渡しても改行区切りの文字列で渡しても、同じルールなら同じ値になることを確認する。
     // Fingerprints should be identical for the same rules.
+    // 同じルールならフィンガープリントは同一になるべき。
     expect(ig1.getFingerprint()).toBe(ig2.getFingerprint());
 
     // Adding a new rule should change the fingerprint.
+    // ルールを追加したらフィンガープリントは変わるべき（変わらないと古いキャッシュが使われてしまう）。
     ig2.add('baz');
     expect(ig1.getFingerprint()).not.toBe(ig2.getFingerprint());
   });
 
+  // 【補足】addSource()（除外ファイル単位で独立させて登録する API）のパターンも
+  // フィンガープリントに含まれないと、.qwenignore を編集してもクロールキャッシュが更新されない。
   it('should include addSource patterns in the fingerprint', () => {
     const ig1 = new Ignore().addSource('build/');
     const ig2 = new Ignore().addSource('dist/');
@@ -93,6 +115,8 @@ describe('Ignore', () => {
   });
 });
 
+// 【補足】loadIgnoreRules() は設定（useGitignore / useQwenignore / customIgnoreFiles / ignoreDirs）に従って
+// プロジェクトルートの除外ファイルを読み、Ignore を組み立てる。各テストは一時ディレクトリに実ファイルを作って検証する。
 describe('loadIgnoreRules', () => {
   let tmpDir: string;
 
@@ -134,6 +158,8 @@ describe('loadIgnoreRules', () => {
     expect(fileFilter('test.txt')).toBe(false);
   });
 
+  // 【補足】.agentignore / .aiignore は customIgnoreFiles を指定しない場合の既定の追加除外ファイル
+  // （qwenIgnoreParser.ts の getQwenIgnoreFileNames() 参照）。useQwenignore=true なら一緒に読まれる。
   it('should load rules from .agentignore and .aiignore with qwenignore enabled', async () => {
     tmpDir = await createTmpDir({
       '.agentignore': 'agent-secret.txt',
@@ -166,6 +192,9 @@ describe('loadIgnoreRules', () => {
     expect(dirFilter('src/')).toBe(false);
   });
 
+  // 【補足】セキュリティ上重要なケース。除外ファイルはそれぞれ独立したソース（addSource）として登録されるので、
+  // .agentignore の否定パターン '!secrets/**' が .qwenignore の 'secrets/**' を打ち消してはいけない。
+  // 打ち消せてしまうと、別ツール向けの設定ファイル 1 つで秘密ファイルがエージェントに見えてしまう。
   it('should not let custom ignore negations unignore .qwenignore matches', async () => {
     tmpDir = await createTmpDir({
       '.qwenignore': 'secrets/**',
@@ -181,6 +210,7 @@ describe('loadIgnoreRules', () => {
     expect(fileFilter('secrets/token.txt')).toBe(true);
   });
 
+  // 【補足】一方、同じファイル内の否定パターンは通常の gitignore 構文どおり効く（public.txt だけ除外を解除）。
   it('should keep negations scoped to the same ignore file', async () => {
     tmpDir = await createTmpDir({
       '.qwenignore': 'secrets/**\n!secrets/public.txt',
@@ -196,6 +226,8 @@ describe('loadIgnoreRules', () => {
     expect(fileFilter('secrets/public.txt')).toBe(false);
   });
 
+  // 【補足】customIgnoreFiles を指定すると既定の .agentignore / .aiignore を置き換える
+  // （追加ではない）ので、.cursorignore は効き、.agentignore は読まれないことを確認する。
   it('should load rules from configured custom ignore files with qwenignore enabled', async () => {
     tmpDir = await createTmpDir({
       '.cursorignore': 'cursor-secret.txt',
@@ -256,6 +288,9 @@ describe('loadIgnoreRules', () => {
     expect(fileFilter('anyfile.txt')).toBe(false);
   });
 
+  // 【補足】exists チェック後に読もうとしたら消えていた、などで読み込みが失敗しても例外を投げないこと
+  // （除外ファイル 1 つの問題でファイル検索全体を止めない）を確認する。
+  // vi.spyOn で fs.readFileSync を差し替え、.qwenignore のときだけ例外を投げ、それ以外は本物を呼ぶ。
   it('should handle ignore files that cannot be read gracefully', async () => {
     tmpDir = await createTmpDir({
       '.qwenignore': '*.log',
@@ -281,6 +316,8 @@ describe('loadIgnoreRules', () => {
     ).not.toThrow();
   });
 
+  // 【補足】ENOENT（ファイルが無い）以外のエラー（ここでは EACCES = 権限不足）は黙って無視せず、
+  // ユーザーが原因に気づけるよう警告ログを出すことを確認する（ignore.ts の readIgnoreFile）。
   it('should warn when an existing ignore file cannot be read', async () => {
     tmpDir = await createTmpDir({
       '.agentignore': '*.log',
@@ -311,6 +348,7 @@ describe('loadIgnoreRules', () => {
     );
   });
 
+  // 【補足】設定に関わらず .git ディレクトリは常に除外される（巨大な内部オブジェクト群を検索対象にしないため）。
   it('should always add .git to the ignore list', async () => {
     tmpDir = await createTmpDir({});
     const ignore = loadIgnoreRules({

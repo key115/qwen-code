@@ -42,6 +42,13 @@ import {
   type PluginSettingsReader,
 } from './pluginManagerSettings.js';
 
+// 【補足】このファイルの役割: `/plugins` スラッシュコマンドや `qwen plugins ...` サブコマンドなど、
+// CLI のコマンド層から呼ばれる「コマンド用の窓口関数」群。PluginManager の操作を呼び出し、
+// 結果をユーザー向けのメッセージ文字列に整形して返す（xxxForCommand という名前の関数）。
+// ほかに、引数のパース（--scope 等）、エラーコードの推定、daemon 向けのプラグイン一括検証を含む。
+// 主な呼び出し元: harness/cli/src/ui/commands/pluginsCommand.ts、PluginBrowser 配下の UI コンポーネント。
+
+// 【補足】コマンドが必要とする設定機能だけを LoadedSettings から抜き出した型（Pick = 指定プロパティだけの型）。
 type CommandSettings = Pick<
   LoadedSettings,
   | 'merged'
@@ -52,6 +59,7 @@ type CommandSettings = Pick<
   | 'mutateScope'
 >;
 
+// 【補足】以下 3 行は既存の名前を CLI 向けの別名で再公開しているだけ（互換性のための別名）。
 export const VALID_PLUGIN_SCOPES = PLUGIN_MANAGEMENT_SCOPES;
 export type PluginCliScope = PluginManagementScope;
 
@@ -61,6 +69,8 @@ export function getMarketplaceOperationTimeoutMs(): number {
   return getPluginGitTimeoutMs();
 }
 
+// 【補足】マーケットプレイス操作（git clone 等）の開始時刻から、タイムアウトまでの残り秒数を計算する。
+// 進捗表示で「あと N 秒でタイムアウト」と出すために使う。負にならないよう Math.max(0, ...) で下限を 0 にする。
 export function getRemainingOperationSeconds(
   startedAt: number,
   timeoutMs = getMarketplaceOperationTimeoutMs(),
@@ -69,6 +79,7 @@ export function getRemainingOperationSeconds(
   return Math.max(0, Math.ceil((timeoutMs - elapsedMs) / 1000));
 }
 
+// 【補足】進捗メッセージを組み立てる。例: 'Adding marketplace "foo"... 95s until timeout - cloning'
 export function formatMarketplaceOperationStatus(
   action: string,
   options: {
@@ -86,10 +97,14 @@ export function formatMarketplaceOperationStatus(
   return `${action} marketplace${target}... ${remainingSeconds}s until timeout${detail}`;
 }
 
+// 【補足】例外が PluginManagerError なら中の構造化エラー（PluginError）を取り出す。それ以外は undefined。
 export function getPluginCommandError(error: unknown): PluginError | undefined {
   return error instanceof PluginManagerError ? error.pluginError : undefined;
 }
 
+// 【補足】例外から機械可読なエラーコード（'plugin_not_found' など）を推定する。
+// 構造化エラーがあればその type から判定し、なければエラーメッセージの文字列を見て推測する（フォールバック）。
+// メッセージ文言に依存するため、エラーメッセージを変更するとコードが変わりうる点に注意。
 export function inferPluginErrorCode(error: unknown): string {
   const pluginError = getPluginCommandError(error);
   if (pluginError) {
@@ -122,6 +137,8 @@ export function parsePluginArgs(args: string): string[] {
   return parseArguments(args);
 }
 
+// 【補足】文字列のスコープ指定を検証して PluginCliScope 型に変換する。省略時は 'user'、不正値なら例外。
+// `candidate as PluginCliScope` は型アサーション（実行時の変換はしない）。includes の検査で安全性を担保している。
 export function normalizePluginScope(
   scope: string | undefined,
 ): PluginCliScope {
@@ -134,6 +151,9 @@ export function normalizePluginScope(
   return candidate as PluginCliScope;
 }
 
+// 【補足】引数配列から `--scope <値>` / `-s <値>` / `--scope=<値>` を取り出し、残りの引数を rest として返す。
+// 例: ['foo', '-s', 'project'] → { scope: 'project', rest: ['foo'] }
+// 値が欠けている、または次の引数が別のフラグ（"-" で始まる）ならエラーにする。
 export function parseScopeFlag(args: string[]): {
   scope?: PluginCliScope;
   rest: string[];
@@ -156,6 +176,7 @@ export function parseScopeFlag(args: string[]): {
   return { scope, rest };
 }
 
+// 【補足】引数配列に names のいずれかのフラグ（例: '--keep-data'）があれば enabled: true とし、それを除いた残りを返す。
 export function parseBooleanFlag(
   args: string[],
   names: string[],
@@ -181,6 +202,9 @@ export interface PluginCommandManagerOptions {
   config?: Config | null;
 }
 
+// 【補足】コマンド用の PluginManager を用意する。テスト等で manager が渡されていればそれを使い、
+// なければ設定から生成する。config があれば、製品固有のファクトリーと対象ディレクトリ（cwd）を引き継ぐ。
+// `config?.getPluginManagerFactory?.()` の `?.()` は「メソッドが存在すれば呼ぶ」オプショナル呼び出し。
 function managerForCommand(
   settings: PluginSettingsAccess,
   options: PluginCommandManagerOptions,
@@ -225,6 +249,8 @@ export interface InstallPluginCommandResult {
   installPath: string;
 }
 
+// 【補足】変更系操作のメッセージ末尾に、必要なら「/plugins reload で反映してください」を付ける。
+// 設定やファイルを変えても、実行中セッションのプラグインは自動では読み直されないため。
 export function formatPluginMutationMessage(result: {
   message: string;
   runtimeReloadRequired: boolean;
@@ -234,6 +260,8 @@ export function formatPluginMutationMessage(result: {
     : result.message;
 }
 
+// 【補足】`plugins install` コマンドの実処理。`{...} & PluginCommandManagerOptions` は交差型で、
+// 引数オブジェクトに manager / config も任意で含められるようにしている。
 export async function installPluginForCommand(
   args: {
     plugin: string;
@@ -301,11 +329,14 @@ export async function validatePluginReportForCommand(
   return createCorePluginManager().validate(pluginPath);
 }
 
-/** daemon.validate_plugins 单请求的路径上限：启动期一次校验通常只有个位数。 */
+/** daemon.validate_plugins 单请求的路径上限：启动期一次校验通常只有个位数。 （daemon.validate_plugins の 1 リクエストで受け付けるパス数の上限。起動時の検証は通常 1 桁程度で済む） */
 export const DAEMON_PLUGIN_VALIDATION_MAX_PATHS = 16;
+// 【補足】同時に検証するパス数（並行度）と、1 パスあたりのタイムアウト（ミリ秒）。30_000 の `_` は桁区切り。
 const DAEMON_PLUGIN_VALIDATION_CONCURRENCY = 4;
 const DAEMON_PLUGIN_VALIDATION_TIMEOUT_MS = 30_000;
 
+// 【補足】daemon からの検証要求で、タイムアウトまたはキャンセルが起きたことを表す例外。
+// code で両者を区別し、daemon 側はこれをプロトコルのエラーコードとして返す【推測】。
 export class DaemonPluginValidationError extends Error {
   constructor(
     readonly code: 'PLUGIN_VALIDATION_TIMEOUT' | 'CANCELLED',
@@ -317,18 +348,30 @@ export class DaemonPluginValidationError extends Error {
 }
 
 export interface DaemonPluginValidationOptions {
-  /** 相对路径的解析基准；wire 侧 `config_dir`。绝对路径不受影响。 */
+  /** 相对路径的解析基准；wire 侧 `config_dir`。绝对路径不受影响。 （相対パスを解決する基準ディレクトリ。通信（wire）側の `config_dir` に相当。絶対パスには影響しない） */
   configDir?: string;
+  // 【補足】中断シグナル（AbortSignal）。呼び出し側がキャンセルすると、残りの検証を打ち切る。
   signal?: AbortSignal;
-  /** 单路径超时，默认 30s；测试可缩短。 */
+  /** 单路径超时，默认 30s；测试可缩短。 （1 パスあたりのタイムアウト。既定は 30 秒。テストでは短くできる） */
   timeoutMs?: number;
-  /** 校验实现，默认 validatePluginReportForCommand；测试可注入。 */
+  /** 校验实现，默认 validatePluginReportForCommand；测试可注入。 （検証処理の実装。既定は validatePluginReportForCommand。テストでは差し替え可能） */
   validate?: (pluginPath: string) => Promise<PluginValidationReport>;
 }
 
 /**
  * daemon 内批量校验插件：固定并发 4，单路径 30s 超时，结果顺序与入参一致。
  * 校验是纯静态读盘，不触发登录、不执行 hook/MCP/二进制。
+ *
+ * 日本語
+ * daemon 内でプラグインを一括検証する。並行度は 4 で固定、1 パスあたり 30 秒でタイムアウトし、
+ * 結果の順序は引数の順序と一致する。
+ * 検証はディスクを静的に読むだけで、ログインを発生させず、hook / MCP / バイナリも実行しない。
+ * 【補足】実装は「ワーカープール」方式:
+ *   1. 最大 4 個の runWorker を Promise.all で同時に走らせる
+ *   2. 各ワーカーは共有カウンタ nextIndex から次の番号を取り、そのパスを検証する
+ *      （JavaScript はシングルスレッドなので `nextIndex++` が競合することはない）
+ *   3. 結果は reports[index] に格納するので、完了順に関係なく入力と同じ順序になる
+ * どれか 1 つでもタイムアウト/キャンセルで reject されると、Promise.all 全体が reject される。
  */
 export async function validatePluginReportsForDaemon(
   paths: readonly string[],
@@ -370,6 +413,10 @@ export async function validatePluginReportsForDaemon(
   return reports;
 }
 
+// 【補足】検証の Promise を「タイムアウト」「中断シグナル」と競争（race）させる。
+// 最初に起きたものだけを採用し、settled フラグで二重に resolve/reject しないようにする。
+// finish() ではタイマーの解除とイベントリスナーの削除も行い、リソースリーク（後片付け漏れ）を防ぐ。
+// 注意: タイムアウトしても元の validation 処理自体は止められない（結果を無視するだけ）。
 function raceValidation(
   validation: Promise<PluginValidationReport>,
   timeoutMs: number,
@@ -421,6 +468,8 @@ function raceValidation(
   });
 }
 
+// 【補足】検証レポートを人が読むテキストに整形する（`plugins validate` コマンドの出力）。
+// エラー・警告の一覧、読み込めたコンポーネント（skills, agents 等）の数、最終的な合否を並べる。
 export function formatPluginValidationReport(
   report: PluginValidationReport,
 ): string {
@@ -491,6 +540,13 @@ export async function validatePluginForCommand(
   return formatted;
 }
 
+// 【補足】`plugins enable/disable` コマンドの実処理。組み込み（builtin）プラグインかどうかで経路が分かれる:
+// (A) 組み込みプラグインの場合: 設定を書き込んだうえで、その場で実行中セッションに反映する
+//     1. 無効化なら先に MCP サーバーを停止（停止に失敗しても設定は残り、再試行できるように Config 置き換え前に行う）
+//     2. config.reloadPlugins() と reloadSkills() でプラグインとスキルを読み直す
+//     3. 読み直し後の状態が要求どおりか確認（他スコープの設定で上書きされていればエラー）
+//     4. 有効化なら MCP サーバーを起動する
+// (B) 通常のプラグインの場合: PluginManager.setEnabled() で設定を書き込み、「/plugins reload で反映」と案内する
 export async function setPluginEnabledForCommand(
   args: {
     plugin: string;
@@ -527,6 +583,7 @@ export async function setPluginEnabledForCommand(
     const mcp = config.getMcpClientManager();
     try {
       // Stop before replacing Config so a failed stop remains retryable.
+      // Config を置き換える前に停止する。こうすると停止に失敗しても再試行できる状態が保たれる。
       if (!args.enabled && builtin.mcpServers) await mcp?.stopPlugin(owner);
       const reloaded = await config.reloadPlugins();
       await config.reloadSkills();
@@ -560,6 +617,7 @@ export async function setPluginEnabledForCommand(
   return `Plugin "${result.pluginId}" ${action}. Run /plugins reload to apply.`;
 }
 
+// 【補足】「全プラグインを無効化」コマンド。管理者が強制しているプラグインはスキップし、その数をメッセージに含める。
 export async function disableAllPluginsForCommand(
   settings: CommandSettings,
   options: PluginCommandManagerOptions = {},
@@ -586,11 +644,15 @@ export function getStaleEnabledPluginSettings(
   );
 }
 
+// 【補足】表示用のバージョン文字列（" v1.2.3"）。ローカルや不明なバージョンは表示しない。
 function formatInstalledPluginVersion(version?: string): string {
   if (!version || version === 'local' || version === 'unknown') return '';
   return ` v${version}`;
 }
 
+// 【補足】`plugins list` コマンドの実処理。--json 指定時はリソース情報付きの JSON を返し、
+// --available（インストール可能な一覧）は --json と組み合わせたときだけ使える。
+// それ以外は「ID・スコープ・状態」を人が読む形式で並べる。
 export async function listPluginsForCommand(
   args: {
     settings: PluginSettingsReader;
@@ -645,6 +707,7 @@ export async function listPluginsForCommand(
   return sections.join('\n\n');
 }
 
+// 【補足】マーケットプレイスを追加し、指定スコープの設定に宣言する（marketplaceOperations.ts に委譲）。
 export async function addMarketplaceForCommand(args: {
   settings: CommandSettings;
   sourceInput: string;
@@ -658,6 +721,9 @@ export async function addMarketplaceForCommand(args: {
     : `Marketplace "${name}" added successfully. Declared in ${args.scope} settings.`;
 }
 
+// 【補足】マーケットプレイスを削除する。結果は 2 種類:
+// - 'scope-only': 他のスコープでもまだ宣言されているので、そのスコープの設定から外しただけ（プラグインは残す）
+// - それ以外: 完全に削除し、そこからインストールしたプラグインもアンインストールする
 export async function removeMarketplaceForCommand(
   args: {
     settings: CommandSettings;
@@ -680,6 +746,8 @@ export async function removeMarketplaceForCommand(
   return `Marketplace "${args.name}" removed. Uninstalled ${removedCount} installed ${removedCount === 1 ? 'plugin' : 'plugins'} from it; plugin caches were marked orphaned.${cacheNote} Run /plugins reload to apply.`;
 }
 
+// 【補足】マーケットプレイスのカタログを最新化する（git pull 等）。名前指定なら 1 つ、省略時は全部。
+// 更新後は clearAllPluginCaches() でプラグイン関連のメモリキャッシュを破棄し、新しい情報を読ませる。
 export async function updateMarketplaceForCommand(
   name: string | undefined,
   onProgress?: (message: string) => void,
@@ -701,6 +769,7 @@ export async function updateMarketplaceForCommand(
   return parts.join(' ');
 }
 
+// 【補足】既知のマーケットプレイス一覧を表示用に整形する。ブロック中のものは表示しない。
 export function listMarketplacesForCommand(
   settings: MergedSettings,
   json?: boolean,

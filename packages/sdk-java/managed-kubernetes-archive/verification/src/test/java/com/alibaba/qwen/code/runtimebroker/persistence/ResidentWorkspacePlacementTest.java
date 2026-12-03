@@ -23,7 +23,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: 常駐ワークスペース（Resident Workspace）の配置（placement）で、
+// 別ワークスペースのバインディング同士が誤って同一視（alias）されないこと、そして同じストレージを使う配置が
+// 回復待ちのバインディングによって正しく止められる（fence）ことを、JdbcRuntimeBindingRepository で検証する。
+// - verify() は DataSource を受け取る static メソッドで、H2 以外（例えば MySQL の結合テスト）からも再利用できる形にしてある【推測】。
+// - 各ケースでリポジトリを作り直し（＝Broker 再起動の模擬）、DB 上の状態だけで判定できることを確認する。
 class ResidentWorkspacePlacementTest {
+    // 【補足】「バインディングが残っている（retained）」状態の一覧。これらの状態ではストレージがまだ解放されておらず、
+    // 同じストレージへの新しい配置は回復（recovery）が終わるまで止める必要がある。
     private static final List<RuntimeBindingRecord.State> RETAINED = List.of(
             RuntimeBindingRecord.State.DRAINING, RuntimeBindingRecord.State.LOST,
             RuntimeBindingRecord.State.RECOVERY_BLOCKED, RuntimeBindingRecord.State.OPERATOR_RECOVERY,
@@ -37,6 +44,13 @@ class ResidentWorkspacePlacementTest {
         verify(source);
     }
 
+    // 【補足】検証本体。RETAINED の各状態について:
+    // 1. 同一テナントに original / independent / same-storage（original と同じストレージ）の 3 ワークスペースを作る。
+    // 2. original のバインディングをその状態にして残す。
+    // 3. 再起動後、別ストレージの independent は新しいバインディング（世代 1）を得られ、original の状態も保持されている。
+    // 4. 同じストレージを使う same-storage と、ローカル実行（local-process、セッション分離）の要求は
+    //    runtime_placement_recovery_required で拒否される。
+    // 最後に逆パターン（ローカル実行のバインディングが DRAINING で残っていると常駐の配置が止まる）も確認する。
     static void verify(DataSource source) throws Exception {
         ManagedSchema.initialize(source);
         for (var state : RETAINED) {
@@ -61,6 +75,7 @@ class ResidentWorkspacePlacementTest {
         assertFenced(repository(source), request(tenant, "resident", "storage-resident", true));
     }
 
+    // 【補足】バインディングを作成→操作を claim→指定の状態へ compareAndSet で遷移させるヘルパー。
     private static RuntimeBindingRecord retain(RuntimeBindingRepository bindings, RuntimeProvisionRequest request,
             RuntimeBindingRecord.State state) {
         var created = bindings.findOrCreate(request);
@@ -68,6 +83,8 @@ class ResidentWorkspacePlacementTest {
         return bindings.compareAndSet(claimed, claimed.withState(state, null, Instant.now()));
     }
 
+    // 【補足】resident=true なら常駐ワークスペース用（ワークスペース分離・kubernetes-workspace）、
+    // false なら通常のワークスペース実行用（セッション分離・分離キー "harness"・local-process）の要求を作る。
     private static RuntimeProvisionRequest request(String tenant, String workspace, String storage, boolean resident) {
         return new RuntimeProvisionRequest(new RuntimeScope(tenant, workspace, "1", "/workspace",
                 resident ? ResidentWorkspaceProfile.CAPABILITY_DIGEST : WorkspaceExecutionProfile.CAPABILITY_DIGEST,

@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: local-directory.ts の LocalDirectory（ユーザーが許可したフォルダに対する
+// list/read/write/search の実装）と splitRelativePath（相対パスの検証・分割）のテスト。
+// LocalDirectory は mcp-server.ts の LocalFilesMcpServer から呼ばれ、結果はモデル（LLM）に返る。
+// ブラウザの File System Access API（FileSystemDirectoryHandle 等）は Node に無いため、
+// 下の FakeFile / FakeWriter / FakeFileHandle / FakeDir でメモリ上のフォルダツリーを再現する。
+// 主な検証観点:
+//   1. パスの安全性（ルート外への脱出、絶対パス、Windows 形式の拒否）
+//   2. 各操作の上限（件数・バイト数・ディレクトリ数）と「打ち切られたこと」の報告
+//   3. 文字コード（不正 UTF-8・バイナリ・BOM・サロゲート）で内容を壊さないこと
+//   4. DOMException 名（NotFoundError 等）を code 付きの LocalDirectoryError に変換すること
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_LOCAL_DIRECTORY_LIMITS,
@@ -10,10 +20,12 @@ import {
   type LocalFileWriterLike,
 } from './local-directory.js';
 
+// 【補足】ブラウザの DOMException を模したエラー。実装は err.name（'NotFoundError' 等）で分岐するため name だけ設定する。
 function domError(name: string, message = name): Error {
   return Object.assign(new Error(message), { name });
 }
 
+// 【補足】File の偽物。rawBytes を渡すと任意のバイト列（不正 UTF-8 等）を再現できる。
 class FakeFile implements LocalFileLike {
   lastModified = 1_700_000_000_000;
   type = 'text/plain';
@@ -28,6 +40,7 @@ class FakeFile implements LocalFileLike {
   }
   async text(): Promise<string> {
     // Lossy on purpose, mirroring the real File API.
+    // 本物の File API と同じく、わざと損失のある（不正バイトを置換文字にする）デコードをする。
     return this.rawBytes
       ? new TextDecoder().decode(this.rawBytes)
       : this.content;
@@ -38,6 +51,7 @@ class FakeFile implements LocalFileLike {
   }
 }
 
+// 【補足】createWritable() が返す書き込みストリームの偽物。write で内容を置き換え、close を記録する。
 class FakeWriter implements LocalFileWriterLike {
   closed = false;
   constructor(private readonly file: FakeFile) {}
@@ -63,12 +77,16 @@ class FakeFileHandle implements LocalFileHandleLike {
   }
 }
 
+// 【補足】ディレクトリの偽物。子ディレクトリとファイルを Map で持つ。
+// getDirectoryHandle/getFileHandle は本物と同じく、種類違いなら TypeMismatchError、
+// 存在せず create 指定もなければ NotFoundError を投げる。
 class FakeDir implements LocalDirectoryHandleLike {
   readonly kind = 'directory';
   readonly dirs = new Map<string, FakeDir>();
   readonly files = new Map<string, FakeFileHandle>();
   constructor(readonly name: string) {}
 
+  // 【補足】テスト準備・検証用: 'a/b' のようなパスで既存のサブディレクトリを辿る。
   dir(path: string): FakeDir {
     return path
       .split('/')
@@ -80,6 +98,7 @@ class FakeDir implements LocalDirectoryHandleLike {
       }, this);
   }
 
+  // 【補足】テスト準備用: 途中のディレクトリを作りながらファイルを追加する。this を返すのでメソッドチェーンできる。
   withFile(path: string, content: string): this {
     const segments = path.split('/');
     const name = segments.pop()!;
@@ -125,6 +144,8 @@ class FakeDir implements LocalDirectoryHandleLike {
     return created;
   }
 
+  // 【補足】本物の FileSystemDirectoryHandle.values() は非同期イテレータ（for await ... of で回す）。
+  // その最小限の実装で、ディレクトリ→ファイルの順に返す。
   values(): AsyncIterableIterator<unknown> {
     const entries: unknown[] = [...this.dirs.values(), ...this.files.values()];
     let index = 0;
@@ -140,6 +161,7 @@ class FakeDir implements LocalDirectoryHandleLike {
   }
 }
 
+// 【補足】多くのテストが使う標準ツリー。notes/binary.bin は NUL を含み「バイナリ」と判定される想定。
 function tree(): FakeDir {
   return new FakeDir('ai_coding')
     .withFile('README.md', '# hello\nworld\n')
@@ -156,12 +178,16 @@ describe('splitRelativePath', () => {
     expect(splitRelativePath('./src//main.ts')).toEqual(['src', 'main.ts']);
     // Verbatim: list()/search() echo names as-is, and whitespace-padded names
     // are legal on POSIX — trimming would resolve one name to another file.
+    // 加工しない: list()/search() は名前をそのまま返し、前後に空白のある名前は POSIX では正当。
+    // trim すると別のファイルを指してしまう。
     expect(splitRelativePath('  src/main.ts  ')).toEqual([
       '  src',
       'main.ts  ',
     ]);
   });
 
+  // 【補足】許可フォルダの外に出られる（パストラバーサル）パスや、絶対パス・Windows 形式・制御文字は
+  // すべて code='invalid_path' で拒否する。セキュリティ上の重要な境界。
   it.each([
     ['parent escape', '../etc/passwd'],
     ['embedded parent escape', 'src/../../etc/passwd'],
@@ -216,15 +242,18 @@ describe('LocalDirectory.list', () => {
     expect(entries.map((e) => e.path)).toEqual(['src/main.ts', 'src/util']);
   });
 
+  // 【補足】件数上限で打ち切ったことは truncated フィールドで表し、「…」のような偽エントリは混ぜない。
   it('reports truncation as a field, not as a synthetic entry', async () => {
     const result = await new LocalDirectory(tree()).list('', 1);
     expect(result.entries).toHaveLength(1);
     expect(result.truncated).toBe(true);
     expect(result.limit).toBe(1);
     // A fake "... truncated" entry would look like a path the agent could list.
+    // 偽の「... truncated」エントリがあると、エージェントはそれを一覧可能なパスだと思ってしまう。
     expect(result.entries.every((e) => !e.name.startsWith('…'))).toBe(true);
   });
 
+  // 【補足】呼び出し側（モデル）が大きな limit を指定しても、設定上限 maxListEntries を超えない。
   it('never exceeds the configured cap even when asked to', async () => {
     const dir = new LocalDirectory(tree(), {
       ...DEFAULT_LOCAL_DIRECTORY_LIMITS,
@@ -248,12 +277,15 @@ describe('LocalDirectory.list', () => {
   it('floors a fractional limit at one entry', async () => {
     // Math.trunc(0.5) is 0: without the floor a non-empty directory would be
     // reported as empty.
+    // Math.trunc(0.5) は 0 になる。最小 1 件に切り上げないと、中身のあるディレクトリが空と報告されてしまう。
     const result = await new LocalDirectory(tree()).list('', 0.5);
     expect(result.entries).toHaveLength(1);
     expect(result.truncated).toBe(true);
     expect(result.limit).toBe(1);
   });
 
+  // 【補足】列挙の途中で権限が取り消された/フォルダが消された場合、async generator（async function*）で
+  // 1 件返した後に例外を投げて再現し、permission_denied / not_found の LocalDirectoryError になることを確認する。
   it('maps an enumeration failure to a tool error, not a protocol error', async () => {
     const revoked = Object.assign(tree(), {
       values: () => {
@@ -333,6 +365,7 @@ describe('LocalDirectory.read', () => {
     await expect(dir.read('README.md')).rejects.toThrow(/14 bytes.*5-byte/);
   });
 
+  // 【補足】mojibake = 文字化け。NUL を含むファイルはバイナリとして binary_content で拒否する。
   it('refuses binary content instead of returning mojibake', async () => {
     await expect(
       new LocalDirectory(tree()).read('notes/binary.bin'),
@@ -342,6 +375,9 @@ describe('LocalDirectory.read', () => {
   it('refuses invalid UTF-8 without NUL instead of returning replacement chars', async () => {
     // A lossy decode would return U+FFFD mojibake, and write_file's
     // read-modify-write cycle would then replace the original bytes.
+    // 損失のあるデコードをすると U+FFFD（置換文字）だらけの文字化けを返し、
+    // write_file による「読んで→直して→書く」サイクルで元のバイト列が上書きされてしまう。
+    // 【補足】0xe9 は Latin-1 の「é」で、UTF-8 としては不正なバイト。
     const root = tree();
     root
       .dir('notes')
@@ -363,6 +399,7 @@ describe('LocalDirectory.read', () => {
     ).rejects.toMatchObject({ code: 'not_found' });
   });
 
+  // 【補足】パス検証はファイルシステムに触れる前に行う（脱出パスで何かが作られたりしない）。
   it('rejects a path that escapes the root before touching the filesystem', async () => {
     await expect(
       new LocalDirectory(tree()).read('../../etc/passwd'),
@@ -391,6 +428,8 @@ describe('LocalDirectory.write', () => {
     ).rejects.toMatchObject({ code: 'not_a_file' });
   });
 
+  // 【補足】JS の文字列は UTF-16。対になっていないサロゲート（0xD800 単独）は UTF-8 に正しく変換できず
+  // 文字化けして書き込まれるため拒否する。ファイルが作られないことも確認。
   it('refuses content with unpaired surrogates instead of committing mojibake', async () => {
     const root = tree();
     const lone = String.fromCharCode(0xd800);
@@ -400,6 +439,8 @@ describe('LocalDirectory.write', () => {
     expect(root.files.has('out.txt')).toBe(false);
   });
 
+  // 【補足】BOM（U+FEFF、UTF-8 で 3 バイト）付きの内容は勝手に除去せずそのまま書く。
+  // 以下 3 テストで「先頭 BOM」「BOM のみ」「途中の BOM」を確認する（bytes は UTF-8 換算のバイト数）。
   it('writes content starting with a UTF-8 BOM verbatim', async () => {
     const root = tree();
     const bom = String.fromCodePoint(0xfeff);
@@ -427,6 +468,7 @@ describe('LocalDirectory.write', () => {
     expect(root.files.get('out.txt')?.file.content).toBe(`a${bom}b`);
   });
 
+  // 【補足】BOM の特別扱いがサロゲート検査をすり抜ける抜け道にならないことの確認。
   it('still refuses a lone surrogate hiding behind a leading BOM', async () => {
     const root = tree();
     const bom = String.fromCodePoint(0xfeff);
@@ -444,6 +486,7 @@ describe('LocalDirectory.write', () => {
     const dir = new LocalDirectory(root);
     // A trimmed resolver would return the wrong file's content here and let a
     // read-modify-write cycle clobber `notes.txt`.
+    // trim して解決する実装だとここで別ファイルの内容を返し、「読む→直す→書く」で notes.txt を壊してしまう。
     expect((await dir.read(' notes.txt')).content).toBe('B');
     await dir.write(' notes.txt', 'B2');
     expect(root.files.get('notes.txt')?.file.content).toBe('A');
@@ -473,6 +516,8 @@ describe('LocalDirectory.write', () => {
     ).rejects.toMatchObject({ code: 'invalid_path' });
   });
 
+  // 【補足】書き込み失敗時も close() が呼ばれること（finally 相当の後始末）。
+  // 本物の createWritable は一時ファイルに書き、close で確定する方式なので、失敗時に元の内容は残る。
   it('closes the writer even when the write itself fails', async () => {
     const root = tree();
     const handle = (await root.getFileHandle('README.md')) as FakeFileHandle;
@@ -491,6 +536,7 @@ describe('LocalDirectory.write', () => {
     ).rejects.toThrow(/disk full/);
     expect(closed).toBe(true);
     // The failed write must not have half-replaced the file's content.
+    // 失敗した書き込みでファイル内容が中途半端に置き換わっていてはならない。
     expect(handle.file.content).toBe('# hello\nworld\n');
   });
 });
@@ -509,6 +555,8 @@ describe('LocalDirectory.search', () => {
   it('rejects a multi-line pattern instead of reporting a silent no-match', async () => {
     // Matching is per line, so this pattern could never hit; a definitive
     // "No match" would be a false negative the model acts on.
+    // 照合は行単位なので、このパターンは絶対にヒットしない。断定的に「No match」と返すと、
+    // モデルが偽陰性を前提に行動してしまう。
     await expect(
       new LocalDirectory(tree()).search('export default a;\nconst'),
     ).rejects.toMatchObject({ code: 'invalid_path' });
@@ -517,6 +565,8 @@ describe('LocalDirectory.search', () => {
   it('rejects a NUL-bearing pattern instead of reporting a silent no-match', async () => {
     // Every file containing NUL is skipped as binary, so such a pattern can
     // never hit either; same false-negative class as the multi-line guard.
+    // NUL を含むファイルはすべてバイナリとしてスキップされるので、このパターンも決してヒットしない。
+    // 複数行パターンの拒否と同じ「偽陰性」対策。
     await expect(
       new LocalDirectory(tree()).search('SQLite\u0000'),
     ).rejects.toMatchObject({ code: 'invalid_path' });
@@ -536,6 +586,8 @@ describe('LocalDirectory.search', () => {
     }
     // The attempt counts, not the success: a mid-scan revocation must stop at
     // the cap instead of paying a failing round trip per file.
+    // 数えるのは成功ではなく試行回数。走査中に権限が取り消された場合、ファイルごとに失敗する
+    // 往復を払い続けず、上限で止まらなければならない。
     const result = await new LocalDirectory(root).search('x', { maxFiles: 2 });
     expect(result.filesSkipped).toBe(2);
     expect(result.truncatedBy).toBe('files');
@@ -545,6 +597,7 @@ describe('LocalDirectory.search', () => {
   it('bounds directory skeletons with their own budget', async () => {
     const root = new FakeDir('root');
     // A huge near-file-less tree must not hang this one tool call.
+    // ファイルがほとんど無い巨大なディレクトリツリーで、1 回のツール呼び出しが固まってはならない。
     for (const name of ['d1', 'd2', 'd3']) {
       root.dirs.set(name, new FakeDir(name));
     }
@@ -563,6 +616,11 @@ describe('LocalDirectory.search', () => {
     // Five subdirectories each holding one matching file: the directory
     // bound must not spend maxFiles, and the file budget must still cut in
     // at its own cap without hiding the hits it did reach.
+    //
+    // 日本語
+    // 5 つのサブディレクトリにそれぞれ 1 つずつヒットするファイルがある。ディレクトリ数の上限が
+    // maxFiles を消費してはならず、ファイル数の上限は自身の上限で打ち切りつつ、
+    // そこまでに得たヒットは隠さず返さなければならない。
     for (const name of ['d1', 'd2', 'd3', 'd4', 'd5']) {
       root.dirs.set(name, new FakeDir(name).withFile('hit.txt', 'needle'));
     }
@@ -597,6 +655,7 @@ describe('LocalDirectory.search', () => {
     expect(result.hits[0]!.path).toBe('src/util/paths.ts');
   });
 
+  // 【補足】パターンは正規表現ではなく固定文字列。'a.b' は 'axb' にマッチしない。
   it('treats the pattern literally, not as a regex', async () => {
     const dir = tree().withFile('re.txt', 'a.b and axb\n');
     const result = await new LocalDirectory(dir).search('a.b');
@@ -618,6 +677,8 @@ describe('LocalDirectory.search', () => {
     const result = await dir.search('hello');
     // Every text file in the tree is over a 5-byte cap, so nothing was scanned
     // and the report must say so instead of claiming "no match".
+    // ツリー内のテキストファイルはどれも 5 バイト上限を超えるので何も走査されていない。
+    // 結果は「一致なし」と主張せず、そのこと（スキップ数）を伝えなければならない。
     expect(result.filesScanned).toBe(0);
     expect(result.filesSkipped).toBeGreaterThan(0);
     expect(result.truncated).toBe(false);
@@ -631,6 +692,7 @@ describe('LocalDirectory.search', () => {
     const result = await new LocalDirectory(dir).search('x', { maxFiles: 2 });
     expect(result.truncatedBy).toBe('files');
     // Every examined file is accounted for exactly once, as scanned or skipped.
+    // 調べたファイルはすべて、走査済みかスキップのどちらか一方としてちょうど 1 回数えられる。
     expect(result.filesScanned + result.filesSkipped).toBeLessThanOrEqual(2);
   });
 
@@ -653,6 +715,7 @@ describe('LocalDirectory.search', () => {
     expect(result.truncatedBy).toBe('hits');
   });
 
+  // 【補足】minify された JS のような超長行は省略記号「…」付きで切り詰め、モデルのコンテキストを浪費しない。
   it('truncates a very long matching line instead of echoing all of it', async () => {
     const dir = tree().withFile('min.js', `needle${'x'.repeat(900)}`);
     const result = await new LocalDirectory(dir).search('needle');

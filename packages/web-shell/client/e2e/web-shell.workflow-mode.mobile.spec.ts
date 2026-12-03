@@ -11,6 +11,19 @@ import {
   replayCompleteEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: スマホ幅（390px）のタッチ操作で、入力欄の「+」メニュー内にある
+// Workflow モードのトグルを検証する Playwright E2E テスト（デスクトップ版は
+// ./web-shell.workflow-mode.spec.ts、実行時の挙動は ./web-shell.workflow-mode.runtime.spec.ts）。
+// 想定状況: セッション設定（configOptions）の workflow_mode は 'on' だが、_meta の
+// 'qwen.workflowMode' で available: false（現在は利用不可）と申告されている。
+// 検証点:
+// 1. トグルは押下状態（aria-pressed=true）のまま操作可能で、「オンだが利用不可」の説明が出る
+//    （利用不可でもオフに戻せる＝ reversible であることが重要）。
+// 2. 詳細ダイアログが画面幅内に収まり、行の高さが隣の Plan 項目より高くならない。
+// 3. タップでオフにすると config-option 要求が 1 回だけ送られ、オフ後は（利用不可なので）
+//    再度オンにできないよう無効化される。プロンプト送信は発生しない。
+// 英語/ライトテーマと中国語/ダークテーマの 2 通りで実行する。
+
 for (const { language, theme } of [
   { language: 'en', theme: 'light' },
   { language: 'zh-CN', theme: 'dark' },
@@ -70,6 +83,8 @@ for (const { language, theme } of [
     );
     const details = page.getByRole('dialog');
     await expect(details).toBeVisible();
+    // 【補足】ダイアログの表示アニメーション（Web Animations API）がすべて終わるまで待ってから
+    // 位置とサイズを測る。途中のフレームで測ると拡大縮小中の値になってしまうため。
     await details.evaluate(async (element) => {
       await Promise.all(
         element.getAnimations().map((animation) => animation.finished),
@@ -98,6 +113,8 @@ for (const { language, theme } of [
       path: testInfo.outputPath(`workflow-${language}-${theme}-details.png`),
       animations: 'disabled',
     });
+    // 【補足】testInfo.attach() は測定値をテストレポートに添付する（失敗時の調査用）。
+    // 以下、トグルをタップしてオフにし、メニューを開き直して状態を確認する。
     await toggle.tap();
     await expect(details).toBeHidden();
     await trigger.tap();

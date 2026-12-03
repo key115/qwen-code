@@ -21,6 +21,17 @@ import type { TranscriptIndex } from './index.js';
 import { isToolResultMessage } from './graph-resolver.js';
 import { COMPACT_TAIL_THRESHOLD_BYTES } from './scanner.js';
 
+// 【補足】このファイルの役割: 過去バージョンのトランスクリプトに残る「古い形」を、読み込み時だけ
+// 現在の形に直す（ファイルは書き換えない、読み取り専用のマイグレーション）。
+// index.ts で作ったインデックスを入力に、会話グラフ解決（graph-resolver.ts）が使えるメッセージ集合を作る。
+// 主な補正内容:
+// 1. 圧縮（compact）境界より前のメッセージの刈り込み（大きいファイルのみ）
+// 2. 旧形式で parentUuid にプロバイダーのメッセージ ID が入っていたものを UUID に付け替え
+// 3. キュー投入コマンド（queued_command）直後で親を失ったメッセージの親を補完
+// 4. 圧縮時に要約されずに残した区間（preserved segment）を要約の後ろにつなぎ直し
+// 各補正の件数は diagnostics に記録される。主な利用元: repository.ts、resume-reader.ts。
+
+// 【補足】どの互換補正を何件適用したかの記録（ログやテストでの確認用）。
 export interface CompatibilityDiagnostic {
   readonly kind:
     | 'legacy-provider-parent-repaired'
@@ -31,6 +42,8 @@ export interface CompatibilityDiagnostic {
   readonly count: number;
 }
 
+// 【補足】補正後のビュー。messagesByUuid は Map の挿入順 = ファイル順を保っている点が重要
+// （後続処理が「前のメッセージ」を参照するため）。
 export interface CompatibleTranscriptView {
   readonly messagesByUuid: ReadonlyMap<string, TranscriptMessage>;
   readonly orderByUuid: ReadonlyMap<string, number>;
@@ -39,11 +52,14 @@ export interface CompatibleTranscriptView {
 }
 
 export interface TranscriptCompatibilityOptions {
-  /** Keeps active-lineage nodes that precede a Compact Boundary. */
+  /** Keeps active-lineage nodes that precede a Compact Boundary. （圧縮境界より前にあるアクティブ系列のノードも保持する。） */
+  // 【補足】通常のレジュームでは不要だが、巻き戻し（rewind）や fork で圧縮前の地点を選ぶ場合に true にする。
   readonly retainPreCompactHistory?: boolean;
 }
 
-/** Applies named, read-only migrations for historical transcript shapes. */
+/** Applies named, read-only migrations for historical transcript shapes. （過去のトランスクリプト形式に対して、名前付きの読み取り専用マイグレーションを適用する。） */
+// 【補足】yield* は別のジェネレーターに処理を委譲し、その戻り値を受け取る構文。
+// これにより各補正ステップも cooperative.ts の実行器で細かく中断可能になる。
 export function* applyTranscriptCompatibilitySteps(
   index: TranscriptIndex,
   options: TranscriptCompatibilityOptions = {},
@@ -91,6 +107,10 @@ export function* applyTranscriptCompatibilitySteps(
   };
 }
 
+// 【補足】インデックスからメッセージだけを集める。ファイルが大きい（COMPACT_TAIL_THRESHOLD_BYTES 超）
+// 場合は、確定済みの圧縮境界（preserved segment なし）に出会うたびにそれまでのメッセージを捨てる。
+// 境界以降の要約だけあれば会話を再開できるので、メモリと処理時間を節約できる。
+// 一時的なシステムメッセージ（shouldSkipPersistedMessage）はここで除外する。
 function* collectResumeMessagesSteps(
   index: TranscriptIndex,
   diagnostics: CompatibilityDiagnostic[],
@@ -125,12 +145,16 @@ function* collectResumeMessagesSteps(
   return messages;
 }
 
+// 【補足】圧縮境界の「確定（コミット）」記録。active-leaf エントリ（explicit=false）が compactBoundaryUuid を
+// 持つと、その境界が確定したことを意味する。order はそのエントリのファイル内位置。
 export interface CompactCommit {
   readonly order: number;
   readonly sessionId: string;
 }
 
 /** 结构扫描与完整兼容读取共用隐式提交语义，按边界 UUID 独立追踪。 */
+// 構造スキャン（scanner.ts）と完全な互換読み込みで、同じ「暗黙のコミット」セマンティクスを共有する。
+// 境界 UUID ごとに独立して追跡する。
 export function recordCompactCommit(
   entry: Entry,
   order: number,
@@ -159,6 +183,10 @@ function* collectCompactCommitsSteps(
   return commits;
 }
 
+// 【補足】圧縮境界が確定済みかを判定する。
+// - requiresActiveLeafCommit が無い境界（旧形式や preserved segment 付き）は無条件で確定扱い。
+// - ある場合は、境界より後ろ（order が大きい）に同じセッションのコミット記録があるときだけ確定。
+// 圧縮処理の途中でクラッシュした場合に、未確定の境界で古い履歴を捨ててしまう事故を防ぐ二段階コミット。
 export function isCommittedCompactBoundary(
   boundary: Pick<TranscriptMessage, 'type' | 'uuid' | 'sessionId'> & {
     readonly requiresActiveLeafCommit?: boolean;
@@ -180,6 +208,8 @@ export function isCommittedCompactBoundary(
   );
 }
 
+// 【補足】レジューム時に復元すべきでない一時的なシステムメッセージを判定する:
+// タスクのライフサイクル通知、一時的な権限モード表示、古い権限モード切替の警告文。
 function shouldSkipPersistedMessage(message: TranscriptMessage): boolean {
   if (message.type !== 'system') {
     return false;
@@ -192,6 +222,8 @@ function shouldSkipPersistedMessage(message: TranscriptMessage): boolean {
   );
 }
 
+// 【補足】YOLO モード等の切替案内（Shift+Tab / Alt+Q）を含む情報メッセージかを文字列で判定する
+// 旧データ向けのヒューリスティック。
 function isStalePermissionModeWarning(content: string): boolean {
   if (typeof content !== 'string') return false;
   const hasSwitchHint =
@@ -202,6 +234,11 @@ function isStalePermissionModeWarning(content: string): boolean {
   );
 }
 
+// 【補足】旧バージョンでは parentUuid/logicalParentUuid に、トランスクリプトの UUID ではなく
+// LLM プロバイダー側のメッセージ ID（message.message.id）が入っていることがあった。
+// 1. まず「プロバイダーメッセージ ID → それを持つ UUID 一覧」の対応表を作る。
+// 2. 各メッセージの親参照が UUID として見つからなければ、対応表で UUID に変換する。
+// 変換したメッセージは新しいオブジェクトで Map を上書きする（元のインデックスは変更しない）。
 function* normalizeLegacyProviderParentsSteps(
   messages: Map<string, TranscriptMessage>,
 ): Generator<void, number> {
@@ -251,6 +288,8 @@ function* normalizeLegacyProviderParentsSteps(
   return repairs;
 }
 
+// 【補足】parentUuid が無い（null）メッセージの直前が「キュー投入コマンド」の添付で、かつその添付に
+// 親がある場合、同じ親を引き継がせる。旧バージョンの書き込みでチェーンが途切れていたケースの修復。
 function* repairQueuedCommandParentsSteps(
   messages: Map<string, TranscriptMessage>,
 ): Generator<void, number> {
@@ -278,6 +317,12 @@ function* repairQueuedCommandParentsSteps(
   return repairs;
 }
 
+// 【補足】通常レジューム用の preserved segment つなぎ直し。
+// 圧縮時、直近の応答区間（head〜tail）は要約せずそのまま残され、要約メッセージ（anchor）の後ろに
+// つながるべきだが、ファイル上の parentUuid は圧縮前のまま。そこで読み込み時に親を付け替える。
+// 1. 最後の圧縮境界と、最後の preserved segment 付き境界の位置を探す。
+// 2. 両者が同じ（= 最新の境界が preserved segment を持つ）ときだけ区間をつなぎ直す。
+// 3. 最後の境界より前にあり、保持区間に含まれないメッセージは削除する（要約で置き換え済みのため）。
 function* applyPreservedSegmentRelinksSteps(
   messages: Map<string, TranscriptMessage>,
 ): Generator<
@@ -340,6 +385,15 @@ function* applyPreservedSegmentRelinksSteps(
  * boundary then continues from the last summarized record (the original
  * parent of the segment head), keeping the boundary on the active lineage so
  * runtime projections of post-compact targets restart at the right summary.
+ *
+ * 日本語
+ * 履歴ビューは圧縮前のレコードも保持するため、最新のものだけでなく全ての preserved segment を、
+ * それぞれの要約部分の後ろに配置しなければならない。そのうえで境界は、要約された最後のレコード
+ * （区間の先頭 head の元の親）から続くようにする。これにより境界がアクティブな系列上に残り、
+ * 圧縮後の地点を対象にした実行時射影が、正しい要約から再開される。
+ *
+ * 【補足】retainPreCompactHistory=true（巻き戻し・fork 用）のときに使われる。
+ * 壊れた区間（head が見つからない等）は数えるだけで処理を続け、最後に broken として報告する。
  */
 function* applyHistoricalPreservedSegmentRelinksSteps(
   messages: Map<string, TranscriptMessage>,
@@ -379,6 +433,8 @@ function* applyHistoricalPreservedSegmentRelinksSteps(
     relinkCount += relinked.count;
     // Already-relinked copies (for example a forked historical chain) keep
     // their recorded logical parent; pointing it at the anchor would cycle.
+    // 既につなぎ直し済みのコピー（例: fork された過去チェーン）は、記録済みの論理的な親を維持する。
+    // それを anchor に向けると循環参照になってしまう。
     if (summarizedParentUuid !== segment.anchorUuid) {
       const current = messages.get(boundary.uuid) ?? boundary;
       messages.set(boundary.uuid, {
@@ -398,7 +454,12 @@ function* applyHistoricalPreservedSegmentRelinksSteps(
 
 type PreservedSegment = NonNullable<CompactMetadata['preservedSegment']>;
 
-/** Relinks one preserved segment after its anchor; validates before mutating. */
+/** Relinks one preserved segment after its anchor; validates before mutating. （1 つの preserved segment を anchor の後ろにつなぎ直す。変更する前に検証を行う。） */
+// 【補足】2 通りの方式がある:
+// - messageUuids あり（新形式）: 記録された順序どおりに anchor → u1 → u2 → … と一直線に親を付け替える。
+//   先頭が head、末尾が tail か、重複や欠落が無いかを先に全部検証し、問題があれば何も変更せず ok:false。
+// - messageUuids なし（旧形式）: tail から parentUuid を遡って head に到達できるかを確認し、head の親だけを anchor にする。
+// 最後に、元々 anchor を親にしていた他のメッセージ（要約後に続いた会話）を tail の後ろに付け替える。
 function* relinkPreservedSegmentSteps(
   messages: Map<string, TranscriptMessage>,
   segment: PreservedSegment,
@@ -419,6 +480,8 @@ function* relinkPreservedSegmentSteps(
       return { ok: false, preservedUuids, count: 0 };
     // A response with parallel tools has sibling result parents. Following
     // only the final result's ancestry would silently drop the other results.
+    // 並列ツール呼び出しを含む応答では、各ツール結果が兄弟関係の親を持つ。最後の結果の祖先だけを
+    // 辿ると、他の結果が黙って失われてしまう（そのため記録済みの全 UUID リストを使う）。
     for (const uuid of ordered) {
       yield;
       if (
@@ -480,6 +543,12 @@ function* relinkPreservedSegmentSteps(
   return { ok: true, preservedUuids, count: relinkCount };
 }
 
+// 【補足】1 つの親参照を正規化する。
+// - 参照が無い、または既に有効な UUID ならそのまま。
+// - プロバイダー ID に対応する UUID が 1 つならそれを採用。
+// - 複数ある場合（1 つの応答がストリーミング中に複数レコードへ分割保存されたケース）:
+//   ツール結果メッセージなら、そのツール呼び出し ID をすべて含む assistant レコードが一意に決まればそれを採用。
+//   決まらなければ、タイムスタンプがこのメッセージ以前のもののうち最後の候補（splitMatch）を採用。
 function* normalizeLegacyParentReferenceSteps(
   message: TranscriptMessage,
   parentUuid: string | null | undefined,
@@ -515,6 +584,7 @@ function* normalizeLegacyParentReferenceSteps(
   return (parallelMatches === 1 ? parallelMatch : splitMatch) ?? parentUuid;
 }
 
+// 【補足】user/assistant レコード内の、プロバイダー由来のメッセージ ID（message.id）を取り出す。
 function getNestedMessageId(message: TranscriptMessage): string | undefined {
   if (message.type !== 'assistant' && message.type !== 'user') {
     return undefined;
@@ -554,6 +624,7 @@ function assistantContainsToolUseIds(
   return toolUseIds.every((id) => candidateIds.has(id));
 }
 
+// 【補足】圧縮境界（subtype 'compact_boundary' のシステムメッセージ）かを判定する型ガード。
 export function isCompactBoundary(
   message: TranscriptMessage,
 ): message is TranscriptMessage & {
@@ -570,6 +641,7 @@ function isQueuedCommandAttachment(message: TranscriptMessage): boolean {
   );
 }
 
+// 【補足】同期版のエントリーポイント。
 export function applyTranscriptCompatibility(
   index: TranscriptIndex,
   options: TranscriptCompatibilityOptions = {},

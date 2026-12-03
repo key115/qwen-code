@@ -14,6 +14,16 @@ import {
 import { HookDetailStep } from './HookDetailStep.js';
 import type { HookConfigDisplayInfo, HookEventDisplayInfo } from './types.js';
 
+// 【補足】このファイルの役割:
+// /hooks 管理ダイアログで 1 つのイベント（例: PreToolUse）を選んだときの画面
+// （HookDetailStep.tsx）のテスト。表示の仕方はイベントの種類で 2 通りある:
+// - マッチャー対応イベント（PreToolUse 等）: 「<イベント> - Matchers」の見出しで、
+//   マッチャー（'*' や 'Bash'）ごとに [設定元] とフック件数を 1 行で表示する（コマンド本文は出さない）
+// - マッチャー非対応イベント（Stop 等）: マッチャー一覧を挟まず、フック（ハンドラー）一覧を直接表示する
+// 加えて、イベント説明・終了コードの説明・空状態・選択矢印・フッターのヒントを検証する。
+
+// 【補足】i18n の t() のモック。件数の単数/複数形（'{{count}} hook' / '{{count}} hooks'）だけは
+// 補間結果を返し、それ以外はキーをそのまま返す。「1 hook」「2 hooks」の出し分けを検証するため。
 vi.mock('../../../i18n/index.js', () => ({
   t: vi.fn((key: string, options?: { count?: string }) => {
     if (key === '{{count}} hook' && options?.count) {
@@ -44,6 +54,8 @@ vi.mock('../../semantic-colors.js', () => ({
   },
 }));
 
+// 【補足】command 型フックの表示用設定を作る。設定元が User なら 'User Settings'、
+// それ以外なら 'Local Settings' を表示名にする。
 function makeConfig(
   command: string,
   source: HooksConfigSource = HooksConfigSource.User,
@@ -59,6 +71,9 @@ function makeConfig(
   };
 }
 
+// 【補足】イベント 1 件分の表示情報を作る。既定は PreToolUse。
+// opts.flatConfigs を渡すと、マッチャー非対応イベント用に '*' の 1 グループへまとめた形にする
+// （その場合 groups 引数は無視される）。
 function makeHookInfo(
   groups: Array<{
     matcher: string;
@@ -117,6 +132,8 @@ describe('HookDetailStep', () => {
     expect(lastFrame()).toContain('desc-for-event');
   });
 
+  // 【補足】終了コードの説明（0 = Success、2 = Block 等）が画面内に表示されること。
+  // コードが 'Other' の場合は「Other exit codes」（その他の終了コード）という表記になる。
   it('renders inline exit code descriptions', () => {
     const hook = makeHookInfo([
       { matcher: '*', configs: [makeConfig('/x.sh')] },
@@ -151,6 +168,9 @@ describe('HookDetailStep', () => {
     expect(out).toContain('Esc to go back');
   });
 
+  // 【補足】マッチャー行の [設定元] ラベルのテスト群:
+  // - User 設定は [User]、ワークスペース（Project）設定は [Project]
+  // - 1 つのマッチャーに複数の設定元が混在する場合は重複を除いて [User, Project] のように並べる
   it('renders matcher rows with [Source] label and matcher', () => {
     const hook = makeHookInfo([
       {
@@ -224,6 +244,8 @@ describe('HookDetailStep', () => {
     expect(out).toContain('2 hooks');
   });
 
+  // 【補足】マッチャー一覧ページは概要表示なので、個々のコマンド文字列は出さないこと
+  // （コマンドはマッチャーを選んだ先の画面で表示する）。
   it('does not render specific command text on the matcher list page', () => {
     const hook = makeHookInfo([
       {
@@ -276,6 +298,9 @@ describe('HookDetailStep', () => {
     expect(out).toContain('Esc to go back');
   });
 
+  // 【補足】マッチャー非対応イベント（Stop 等）のテスト群。見出しに「 - Matchers」を付けず、
+  // マッチャー階層を省いてフック一覧（種類・コマンド・設定元）を直接表示し、
+  // フックが無ければ空状態のメッセージを出すことを確認する。
   describe('non-matcher events (e.g. Stop)', () => {
     it('does not append " - Matchers" to the title', () => {
       const hook = makeHookInfo([], {

@@ -36,6 +36,14 @@ import org.slf4j.LoggerFactory;
  * 日本語
  * ACP（Agent Client Protocol）クライアントの実装。
  * AI エージェントと通信するための窓口で、接続の初期化やセッションの管理を行う。
+ *
+ * 【補足】このファイルの役割: Java から ACP 対応エージェント（qwen --acp など）を子プロセス等の
+ * {@link Transport} 越しに操作する SDK の入口。典型的な使い方は
+ * 1. Transport（例: プロセスの stdin/stdout）を用意して new AcpClient(transport) → initialize ハンドシェイク
+ * 2. newSession() / loadSession() で {@link Session} を得る
+ * 3. Session#sendPrompt() でプロンプトを送り、AgentEventConsumer でストリーミングのイベントを受け取る
+ * 4. close() でトランスポートを閉じる
+ * 要求/応答は TransportUtils.inputWaitForOneLine() で「1 行の JSON-RPC 要求を送り、対応する 1 行の応答を待つ」形で同期的に行う。
  * @author SkyFire
  * @version 0.0.1
  */
@@ -110,6 +118,8 @@ public class AcpClient {
         }
     }
 
+    // 【補足】簡易 API: 呼ぶたびに新しいセッションを作ってからプロンプトを送る（会話の文脈は引き継がれない）。
+    // 同じセッションで続けて会話したい場合は newSession() で得た Session の sendPrompt() を直接使う。
     public void sendPrompt(List<ContentBlock> prompts, AgentEventConsumer agentEventConsumer) throws IOException, SessionNewException {
         newSession();
         session.sendPrompt(prompts, agentEventConsumer);
@@ -172,6 +182,8 @@ public class AcpClient {
                     .addContextValue("newSessionResponse", newSessionResponse);
         }
 
+        // 【補足】エージェントが払い出したセッション ID と、作成時の cwd・MCP サーバー設定を Session に持たせる
+        // （LoadSessionRequestParams を流用しているのは、後で同じセッションを再読み込みできる情報をまとめて保持するため【推測】）。
         session = new Session(transport, new LoadSessionRequestParams()
                 .setSessionId(newSessionResponse.getResult().getSessionId())
                 .setCwd(newSessionRequestParams.getCwd())
@@ -211,14 +223,19 @@ public class AcpClient {
                     .addContextValue("loadSessionRequest", loadSessionRequest);
         }
         logger.debug("loadSessionResponse: {}", loadSessionResponse);
+        // 【注意: 実装との差異】Javadoc ではセッション読み込み失敗時に SessionLoadException を投げるとあるが、
+        // newSession() と違い loadSessionResponse.getError() を確認していないため、エージェントがエラー応答を
+        // 返しても例外にならず Session が作られる（例外になるのは通信エラー時のみ）。
         session = new Session(transport, loadSessionRequestParams);
         return session;
     }
 
+    // 【補足】トランスポート（エージェントとの接続や子プロセス）を閉じる。使い終わったら必ず呼ぶ。
     public void close() throws IOException {
         if (transport != null) {
             transport.close();
         }
         //ThreadPoolConfig.shutdown();
+        // （コメントアウトされたコード: 共有スレッドプール ThreadPoolConfig の停止処理。現在は実行されない）
     }
 }

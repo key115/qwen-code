@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: McpPromptLoader.ts の単体テスト。McpPromptLoader は、接続中の
+// MCP（Model Context Protocol）サーバーが公開する「プロンプト」（サーバー側で定義された定型プロンプト、
+// 引数付き）をスラッシュコマンド（CommandKind.MCP_PROMPT）として登録するローダー。
+// ユーザーが /test-prompt alice 3 tiger のように入力すると、引数を解析して MCP サーバーの prompt を
+// 呼び出し（invoke）、返ってきたメッセージを LLM へ送るプロンプト（submit_prompt）にする。
+// 主な検証観点:
+// 1. parseArgs: 位置引数・名前付き引数（--name="value"）・引用符/エスケープの解析と必須引数チェック
+// 2. loadCommands: コマンド化、呼び出し成功/失敗時の戻り値
+// 3. completion: 入力途中に表示する引数補完候補（Tab 補完）
+// core の getMCPServerPrompts() を vi.spyOn で差し替え、下の mockPrompt を返すようにしている。
 import { McpPromptLoader } from './McpPromptLoader.js';
 import type { Config } from '@qwen-code/qwen-code-core';
 import type { PromptArgument } from '@modelcontextprotocol/sdk/types.js';
@@ -12,6 +22,9 @@ import { CommandKind, type CommandContext } from '../ui/commands/types.js';
 import * as cliCore from '@qwen-code/qwen-code-core';
 
 // Define the mock prompt data at a higher scope
+// モックのプロンプトデータを外側のスコープで定義する（全テストで共有）
+// 【補足】必須引数 3 つ（name, age, species）と任意引数 2 つ（enclosure, trail）を持つ MCP プロンプト。
+// invoke() は MCP サーバー呼び出しの代わりで、'Hello, world!' というテキストメッセージを返す。
 const mockPrompt = {
   name: 'test-prompt',
   description: 'A test prompt.',
@@ -36,13 +49,23 @@ describe('McpPromptLoader', () => {
   const mockConfig = {} as Config;
 
   // Use a beforeEach to set up and clean a spy for each test
+  // beforeEach で、テストごとにスパイ（spy）を設定し直してクリーンな状態にする
   beforeEach(() => {
     vi.clearAllMocks();
     vi.spyOn(cliCore, 'getMCPServerPrompts').mockReturnValue([mockPrompt]);
   });
 
   // --- `parseArgs` tests remain the same ---
+  // --- `parseArgs` のテストは従来どおり ---
 
+  // 【補足】parseArgs(userArgs, promptArgs) はユーザーの入力文字列を、MCP プロンプトに渡す
+  // { 引数名: 値 } のオブジェクトへ変換する。必須引数が足りなければ Error オブジェクトを「返す」（投げない）。
+  // 主な規則（下のテストで個別に検証）:
+  // - 名前付き引数 --name="value"（または --name=value）を先に取り出し、残りのトークンを位置引数とする
+  // - 位置引数は「必須引数 → 任意引数」の順に割り当てる（宣言順に関係なく必須を優先、#7314）
+  // - 位置引数が引数の数より多い場合、残りは最後の引数にまとめて入る（例: 引数 1 つに 'hello world'）
+  // - "..." で空白を含む値、\" と \\ でエスケープ
+  // - プロンプトが引数を宣言していない場合は、位置入力を 'input' キーで、名前付き引数はそのまま転送する
   describe('parseArgs', () => {
     it('should handle multi-word positional arguments', () => {
       const loader = new McpPromptLoader(mockConfig);
@@ -288,6 +311,8 @@ describe('McpPromptLoader', () => {
     });
   });
 
+  // 【補足】loadCommands と、生成されたコマンドの action（実行）・completion（補完）を検証するグループ。
+  // getMcpServers() で MCP サーバー 'test-server' が設定されている状態を模擬する。
   describe('loadCommands', () => {
     const mockConfigWithPrompts = {
       getMcpServers: () => ({
@@ -304,6 +329,8 @@ describe('McpPromptLoader', () => {
       expect(commands[0].kind).toBe(CommandKind.MCP_PROMPT);
     });
 
+    // 【補足】位置引数 3 つが必須引数 name/age/species に割り当てられて invoke され、
+    // 返ったメッセージのテキストが JSON 文字列化されて submit_prompt の content になることを検証する。
     it('should handle prompt invocation successfully', async () => {
       const loader = new McpPromptLoader(mockConfigWithPrompts);
       const commands = await loader.loadCommands(new AbortController().signal);
@@ -321,6 +348,8 @@ describe('McpPromptLoader', () => {
       });
     });
 
+    // 【補足】必須引数不足や invoke の失敗は例外にせず、type: 'message' / messageType: 'error' で
+    // UI にエラー表示させることを検証する（以下 2 テスト）。
     it('should return an error for missing required arguments', async () => {
       const loader = new McpPromptLoader(mockConfigWithPrompts);
       const commands = await loader.loadCommands(new AbortController().signal);
@@ -374,6 +403,12 @@ describe('McpPromptLoader', () => {
       expect(commands).toEqual([]);
     });
 
+    // 【補足】completion(context, partialArg) は入力中の補完候補を返す。設計方針（#7991）:
+    // - 必須引数が埋まっていれば空リストを返し、Enter でそのまま実行できるようにする
+    //   （候補が残っていると Enter が補完確定に使われ、実行できなくなるため）
+    // - 候補は未入力の必須引数だけ。任意引数は、ユーザーが --enc のように途中まで打ったときだけ出す
+    // - --name="test のように値の途中なら閉じ引用符を補う
+    // context.invocation.args は入力済みの引数全体、第 2 引数は最後の（入力中の）トークン。
     describe('completion', () => {
       it('should suggest no arguments when using positional arguments', async () => {
         const loader = new McpPromptLoader(mockConfigWithPrompts);
@@ -391,6 +426,7 @@ describe('McpPromptLoader', () => {
         const suggestions = await completion(context, '');
         // Positional args fill the required params, so nothing is suggested
         // and Enter executes the prompt (#7991).
+        // 位置引数で必須パラメータが埋まるので候補は出さず、Enter でプロンプトが実行される（#7991）。
         expect(suggestions).toEqual([]);
       });
 
@@ -411,9 +447,12 @@ describe('McpPromptLoader', () => {
         // --name fills "name" by name; the two positional tokens fill the
         // remaining required args (age, species), so nothing is suggested
         // and Enter executes the prompt (#7991).
+        // --name は名前指定で "name" を埋め、2 つの位置トークンが残りの必須引数（age, species）を埋める。
+        // よって候補は出さず、Enter でプロンプトが実行される（#7991）。
         expect(suggestions).toEqual([]);
       });
 
+      // 【補足】"Fluffy Cat" は 1 つの値として扱われるので、埋まるのは name と age だけで species が候補に残る。
       it('should handle multi-word quoted positional arguments', async () => {
         const loader = new McpPromptLoader(mockConfigWithPrompts);
         const commands = await loader.loadCommands(
@@ -447,6 +486,7 @@ describe('McpPromptLoader', () => {
         const suggestions = await completion(context, '');
         // Only required args are suggested; optional args don't block
         // Enter-to-execute (#7991).
+        // 候補は必須引数だけ。任意引数は Enter での実行を妨げない（#7991）。
         expect(suggestions).toEqual(['--name="', '--age="', '--species="']);
       });
 
@@ -466,6 +506,8 @@ describe('McpPromptLoader', () => {
         const suggestions = await completion(context, '');
         // All required args are filled; only optional remain → empty list
         // so Enter executes the prompt with defaults (#7991).
+        // 必須引数はすべて埋まり、残りは任意引数だけ → 空リストを返すので、Enter で
+        // 任意引数は既定のままプロンプトが実行される（#7991）。
         expect(suggestions).toEqual([]);
       });
 
@@ -485,6 +527,8 @@ describe('McpPromptLoader', () => {
         const suggestions = await completion(context, '--enc');
         // Required args are filled; typing an optional flag discovers it
         // without blocking Enter-to-execute for an empty partial (#7991).
+        // 必須引数は埋まっている。任意引数のフラグを途中まで打つと候補として見つかるが、
+        // 何も打っていない（空の）ときは Enter での実行を妨げない（#7991）。
         expect(suggestions).toEqual(['--enclosure="']);
       });
 
@@ -521,6 +565,7 @@ describe('McpPromptLoader', () => {
         const suggestions = await completion(context, '');
         // Only the remaining required arg is suggested; optional args
         // are not suggested until all required are filled (#7991).
+        // 残っている必須引数だけを候補にする。任意引数は必須がすべて埋まるまで候補に出さない（#7991）。
         expect(suggestions).toEqual(['--species="']);
       });
 
@@ -540,6 +585,7 @@ describe('McpPromptLoader', () => {
 
       it('should suggest nothing for prompts with no arguments', async () => {
         // Temporarily override the mock to return a prompt with no args
+        // このテストだけ、引数のないプロンプトを返すようにモックを上書きする
         vi.spyOn(cliCore, 'getMCPServerPrompts').mockReturnValue([
           { ...mockPrompt, arguments: [] },
         ]);
@@ -604,6 +650,8 @@ describe('McpPromptLoader', () => {
         expect(suggestions).toEqual(['--age="']);
       });
 
+      // 【補足】以下 3 テスト: 値の入力途中（--name="test）では閉じ引用符を補った候補を出し、
+      // 既に閉じていれば候補を出さないことを検証する。
       it('should auto-close the quote for a named argument value', async () => {
         const loader = new McpPromptLoader(mockConfigWithPrompts);
         const commands = await loader.loadCommands(

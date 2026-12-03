@@ -37,6 +37,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 // under a pinning guard only one caller per carrier can ever arrive, so a
 // caller-sized latch would burn the whole timeout before the probe assert
 // below names the starvation.
+//
+// 日本語
+// #13388 のうち BindingRenewal 側の不具合を検出する証人（witness）テスト。#13365 で計測した
+// パッケージ済みスタックでは、BindingRenewal.persistResourceHandle がキャリアスレッドをピン留め
+// （pinning）していた。このメソッドは更新用ガード（ロック）を保持したまま
+// bindingRepository.compareAndSet（MySQL では行ロックを取る UPDATE）を呼ぶためである。
+// キャリア数 + 2 個の仮想スレッドがそれぞれ自分専用の永続バインディングを warm し、
+// ガードの内側でラッチ付きのリソースハンドル書き込みに入って待機（park）する。それでも無関係な
+// 仮想スレッドのプローブ（probe）は実行できなければならない。BindingRenewal を synchronized に戻すと
+// このテストは失敗し、BrokerVirtualThreadPinningTest は成功したままになる。
+// 到着ラッチの大きさは呼び出し元の数ではなくキャリア数に合わせている。ピン留めするガードの下では
+// キャリア 1 つにつき 1 つの呼び出し元しか到着できないため、呼び出し元の数に合わせると、下のプローブの
+// アサーションが枯渇（starvation）を報告する前にタイムアウトを使い切ってしまう。
+//
+// 【補足】このファイルの役割と前提知識:
+//   - Java 21 の仮想スレッド（virtual thread）は、少数の「キャリアスレッド」（OS スレッド）上に載って動く。
+//     通常はブロッキング I/O で待つとキャリアから外れる（unmount）が、synchronized ブロック内で待つと
+//     キャリアを占有したままになる（= ピン留め）。全キャリアがピン留めされると他の仮想スレッドが一切進めない。
+//   - このテストは RuntimeBrokerService.warm() → BindingRenewal のガード内 → compareAndSet で
+//     わざと待たせ（LatchedBindingRepository）、その間に別の仮想スレッド（probe）が動けるかを確認する。
+//   - ガードが ReentrantLock 等の仮想スレッド対応ロックなら probe は進み、synchronized なら止まる。
+//   - BrokerVirtualThreadPinningTest は別のロック箇所を対象とした兄弟テスト。
 class BrokerRenewalPinningTest {
     private static final RuntimeResourceHandle HANDLE =
             new RuntimeResourceHandle("test-scheduler", 1,
@@ -61,6 +83,12 @@ class BrokerRenewalPinningTest {
     @Timeout(120)
     void renewalGuardMustNotPinCarriersWhileTheHandleWriteBlocks()
             throws Exception {
+        // 【補足】手順:
+        //   1. キャリア数を取得し、それより 2 多い呼び出し元（仮想スレッド）を用意する。
+        //   2. MySQL 互換モードの H2 インメモリ DB にスキーマを作成し、ラッチ付きリポジトリで包む。
+        //   3. 各呼び出し元が別 Workspace で warm() し、リソースハンドル書き込みで待機するまで待つ。
+        //   4. その状態で probe 仮想スレッドを起動し、30 秒以内に完走するかを確認する。
+        //   5. finally でラッチを開放し、全呼び出し元の終了を共通の制限時間内で待つ。
         int carriers = CarrierCount.resolve();
         int callerCount = carriers + 2;
         var source = new JdbcDataSource();
@@ -101,6 +129,7 @@ class BrokerRenewalPinningTest {
                 }));
             }
             bindings.awaitArrived(60, TimeUnit.SECONDS);
+            // 【補足】残りの呼び出し元もガードに到達しうるよう、少し待ってから probe を起動する。
             Thread.sleep(1000);
             Thread probe = Thread.ofVirtual().start(() -> {
                 for (int tick = 0; tick < 400; tick++) {
@@ -115,6 +144,8 @@ class BrokerRenewalPinningTest {
                             + " (progress=" + probeProgress.get()
                             + ") — a guard pinned its carrier");
         } catch (Throwable failure) {
+            // 【補足】主たる失敗を記録しておき、finally で見つかった「終わらない呼び出し元」は
+            // 上書きせず suppressed として添付する。
             primary = failure;
             throw failure;
         } finally {
@@ -124,6 +155,12 @@ class BrokerRenewalPinningTest {
             // assertion. One shared budget keeps the method inside @Timeout,
             // and a pending failure keeps its own message: the wedged callers
             // ride along as a suppressed error instead of replacing it.
+            //
+            // 日本語
+            // ラッチはキャリア数の大きさなので、最後の 2 つの呼び出し元が到着しなくても開く。ガード付き呼び出しの
+            // 手前で詰まった呼び出し元は、他のアサーションでは失敗しない。全体で 1 つの待ち時間予算を共有して
+            // @Timeout 内に収め、既に失敗が起きている場合はそのメッセージを保つ。詰まった呼び出し元は
+            // 失敗を置き換えるのではなく、抑制された（suppressed）エラーとして添付する。
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
             int unsettled = 0;
             for (Thread caller : callers) {
@@ -175,6 +212,8 @@ class BrokerRenewalPinningTest {
             }
         }
 
+        // 【補足】リソースハンドルが「未設定 → 設定」になる最初の書き込みだけを捕まえ、open() されるまで
+        // 待機させる。これは BindingRenewal.persistResourceHandle がガードを保持したまま呼ぶ箇所に当たる。
         @Override
         public RuntimeBindingRecord compareAndSet(
                 RuntimeBindingRecord expected,
@@ -195,6 +234,8 @@ class BrokerRenewalPinningTest {
         }
     }
 
+    // 【補足】常に同じリソースハンドルを即座に返すテスト用プロビジョナー。永続（durable）方式の
+    // ensureResource/provision(request, seed) だけを使い、旧方式の provision(request) は呼ばれたら失敗させる。
     private static final class DurableProvisioner
             implements RuntimeProvisioner {
         @Override
@@ -225,6 +266,8 @@ class BrokerRenewalPinningTest {
         }
     }
 
+    // 【補足】Runtime との通信をすべて即時成功で返すダミーのトランスポート。ネットワークを使わずに
+    // RuntimeBrokerService を動かすためのもの。
     private static final class NoopTransport implements RuntimeTransport {
         @Override
         public CompletionStage<Void> acquire(RuntimeLease lease,

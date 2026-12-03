@@ -5,7 +5,12 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ExecutedQueryPlan（実測の実行計画パーサー）自体の単体テスト。
+// 性能系 IT がこのパーサーの結果を根拠に合否を決めるので、パーサーが走査行数を過小評価したり
+// 推定値で誤魔化したりしないことを、実 DB を使わず固定の計画文字列で確認する。
 class ExecutedQueryPlanTest {
+    // 【補足】行数は r_rows × r_loops（2×3=6, 0.5×4=2 → 合計 8）で計算し、推定値 rows=10000 は無視する。
+    // また候補 possible_keys に挙がっただけの "unused" は「使用インデックス」と見なさない。
     @Test
     void multipliesActualMariaDbRowsByLoopsAndUsesOnlyTheChosenIndex() {
         var plan = ExecutedQueryPlan.mariaDb("""
@@ -24,6 +29,8 @@ class ExecutedQueryPlanTest {
         assertThat(plan.tableScan()).isFalse();
     }
 
+    // 【補足】推定 rows=1 やフィルタ後の割合 r_filtered=0.01 が小さくても、実際に読んだ
+    // 10000×2=20000 行を走査行数として数え、access_type=ALL を全件走査として検出する。
     @Test
     void doesNotHideLargeScansBehindEstimatesOrFiltering() {
         var plan = ExecutedQueryPlan.mariaDb("""
@@ -34,6 +41,8 @@ class ExecutedQueryPlanTest {
         assertThat(plan.tableScan()).isTrue();
     }
 
+    // 【補足】推定値のみ・r_loops 欠落・r_rows=null なのに r_loops>0、といった不完全な統計は
+    // 例外で拒否する。黙って 0 行扱いにすると性能テストが偽の合格になるため。
     @Test
     void refusesEstimatedOnlyPlansAndIncompleteRuntimeCounters() {
         for (String statistics : new String[] {
@@ -45,6 +54,7 @@ class ExecutedQueryPlanTest {
         }
     }
 
+    // 【補足】r_loops=0（一度も実行されなかった結合先）は正当な 0 行として受け入れる。
     @Test
     void preservesZeroLoopsForAnUnexecutedJoinTable() {
         var plan = ExecutedQueryPlan.mariaDb("""
@@ -56,6 +66,8 @@ class ExecutedQueryPlanTest {
         assertThat(plan.preExecutionPageReads()).isZero();
     }
 
+    // 【補足】const アクセスで最適化段階に読んだページ数（pages_accessed=2）は、走査行数とは
+    // 別枠（preExecutionPageReads）で報告する。推定 rows=9999 は行数に混ぜない。
     @Test
     void keepsOptimizationStagePageReadsSeparateFromRowsAndEstimates() {
         var plan = ExecutedQueryPlan.mariaDb("""
@@ -69,6 +81,9 @@ class ExecutedQueryPlanTest {
         assertThat(plan.usesIndex("PRIMARY")).isTrue();
     }
 
+    // 【補足】access_type × key × pages_accessed の全組み合わせを総当たりし、実行前ページ読み取りとして
+    // 数えるのは「const かつ key が空でない かつ pages_accessed が正の整数（文字列 "2" は不可）」の
+    // ときだけであることを確認する。
     @Test
     void requiresActualConstIndexPageEvidence() {
         for (String access : new String[] {"ref", "const"}) {
@@ -85,6 +100,8 @@ class ExecutedQueryPlanTest {
         }
     }
 
+    // 【補足】MySQL の EXPLAIN ANALYZE ツリー形式: 各演算子の rows×loops（3×1, 1.5×2）を数え、
+    // "Table scan" という文字列で全件走査を検出する。
     @Test
     void preservesMySqlTreeOperatorCountsAndScanDetection() {
         var plan = ExecutedQueryPlan.mysql("""

@@ -40,12 +40,24 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: SessionWorktreeGit（セッション専用の Git worktree を作成・検証・削除する低レベル処理）を、
+// 一時ディレクトリ（@TempDir）上の本物の git リポジトリと git コマンドで検証するテスト。
+// 用語:
+// - Plan: worktree の作成計画（ストレージのルート、リポジトリ位置、基準コミット baseCommit、作成先 worktreeRoot、ブランチ名など）。
+// - CONTAINER（.qwen-managed-worktrees）: worktree 群と、計画 <id>.json・完了記録 <id>.ready を置くディレクトリ。
+// - identity: 作成したディレクトリ・.git ファイル・gitdir の「同一性」（inode 等）を記録した JSON。後で別物に置き換わって
+//   いないかを verify() で確認するために使う。
+// - prepare(): worktree を作成（または途中から再開）し identity を返す。cleanupBlocker()/cleanup(): 削除可否の判定と削除。
+// 全体を通した設計方針は「利用者の作業（未コミット変更・未追跡ファイル・独自ブランチ）を決して失わない」こと。
 class SessionWorktreeGitTest {
     @TempDir
     Path root;
     private Path repository;
     private SessionWorktreeGit git;
 
+    // 【補足】macOS 限定。旧形式の識別子（fileKey:作成時刻）で保存された計画と完了記録を、reattest() で
+    // ボリューム UUID ベースの新形式（macos-volume/1:...）へ明示的に移行できることを検証する。違うボリューム UUID では拒否し、
+    // 移行後も worktree 内の未コミット変更（再起動後も残った作業）は保たれ、削除判定は worktree_dirty になる。
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.MAC)
     @Test
     void explicitOfflineUpgradeKeepsAllLegacyAnchorsAndDirtyWork() throws Exception {
@@ -80,6 +92,8 @@ class SessionWorktreeGitTest {
         assertThat(git.cleanupBlocker(next, upgraded.get("identity"))).isEqualTo("worktree_dirty");
     }
 
+    // 【補足】macOS 限定。計画だけ旧形式で、完了記録（identity）は既に新形式という混在状態でも reattest() で計画を
+    // 新形式に移行でき、identity は変わらず verify() が通ることを検証する。
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.MAC)
     @Test
     void reattestUpgradesALegacyPlanOverAnAlreadyStableCompletion() throws Exception {
@@ -104,11 +118,13 @@ class SessionWorktreeGitTest {
         assertThat(SessionWorktreeGit.verify(next, upgraded.get("identity"))).isEqualTo(stable);
     }
 
+    // 【補足】旧形式の識別子（ファイルキー + 作成時刻）を作るヘルパー。
     private static String legacyIdentity(Path path) throws Exception {
         var attributes = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class);
         return attributes.fileKey() + ":" + attributes.creationTime();
     }
 
+    // 【補足】各テストの前に root/project に main ブランチで初期コミット（file.txt と src/module.txt）を持つリポジトリを作る。
     @BeforeEach
     void setup() throws Exception {
         root = root.toRealPath();
@@ -129,6 +145,9 @@ class SessionWorktreeGitTest {
         }
     }
 
+    // 【補足】ストレージのルート自体が Git リポジトリの場合、現在のブランチは読めるが、新しい worktree を
+    // その中に入れ子で作ることは worktree_layout_unsupported で拒否する。拒否時にはコンテナもブランチも作らず、
+    // 元リポジトリの状態（status・現在ブランチ）を一切変えないことも確認する。
     @Test
     void storageRootRepositoryKeepsCurrentModeButRefusesNewNestedCheckouts() throws Exception {
         root = repository;
@@ -146,6 +165,8 @@ class SessionWorktreeGitTest {
         assertThat(run(root, "branch", "--show-current").strip()).isEqualTo("main");
     }
 
+    // 【補足】上の制限が入る前に作られた（永続化済みの）ルート直下の worktree は、引き続き verify と安全な削除ができる。
+    // 未コミット変更がある間は削除を拒否し、内容を元に戻すと削除でき、元リポジトリには影響しない。
     @Test
     void persistedStorageRootCheckoutCanStillBeVerifiedAndSafelyCleaned() throws Exception {
         root = repository;
@@ -172,6 +193,10 @@ class SessionWorktreeGitTest {
         assertThat(run(root, "branch", "--show-current").strip()).isEqualTo("main");
     }
 
+    // 【補足】SessionWorktreeService.options() の currentBranch は、基準に指定した ref（ブランチ・タグ・コミット）に関係なく
+    // 「元リポジトリの現在のブランチ」を返す。存在しない ref や不正な ref では supported=false。
+    // API（SessionWorktreeController）の JSON では current_branch（スネークケース）で返る。detached HEAD では "HEAD"、
+    // 機能無効時は null になる。
     @Test
     void optionsKeepCurrentBranchIndependentOfBaseAndExposeBothApiNames() throws Exception {
         run(repository, "branch", "topic");
@@ -214,6 +239,8 @@ class SessionWorktreeGitTest {
         }
     }
 
+    // 【補足】サブディレクトリ指定・コミットのない（unborn）リポジトリでも現在のブランチを返す。
+    // Git でないディレクトリ（worktree_not_git）と、管理用コンテナ内（worktree_source_private）は拒否する。
     @Test
     void currentBranchHandlesNestedAndUnbornReposAndRefusesPrivateOrNonGitPaths() throws Exception {
         assertThat(git.currentBranch(root, "project/src")).isEqualTo("main");
@@ -227,6 +254,8 @@ class SessionWorktreeGitTest {
                 .hasFieldOrPropertyWithValue("code", "worktree_source_private");
     }
 
+    // 【補足】worktree は作成済みだが DB への完了記録の前に中断した状態から drive() すると、作り直さずに READY を記録する。
+    // その際ワークスペース実行権限やランタイム（HarnessCoordinator）には触れず、利用者の変更も保たれる。
     @Test
     void closedSessionRecordsACompletedPreparationWithoutRestartingRuntime() throws Exception {
         Plan plan = plan("project", null);
@@ -253,6 +282,8 @@ class SessionWorktreeGitTest {
         }
     }
 
+    // 【補足】worktree の中身は基準コミット時点の内容で固定される（元リポジトリのステージ済み・未ステージ・未追跡の変更は入らない）。
+    // また作成処理が元リポジトリの作業ツリーやインデックス（index）を変更しないことを確認する。
     @Test
     void preparationFreezesCommittedContentsWithoutChangingDirtySourceOrIndex() throws Exception {
         Plan plan = plan("project", null);
@@ -270,6 +301,7 @@ class SessionWorktreeGitTest {
         assertThat(SessionWorktreeGit.verify(plan, identity)).isEqualTo(identity);
     }
 
+    // 【補足】prepare() の再実行（リトライ）は、利用者の編集やブランチ名の変更をリセットせず、同じ identity を返す。
     @Test
     void retryNeverResetsUserEditsOrRenamedBranch() throws Exception {
         Plan plan = plan("project", null);
@@ -282,6 +314,10 @@ class SessionWorktreeGitTest {
         assertThat(SessionWorktreeGit.currentBranch(SessionWorktreeGit.verify(plan, identity))).isEqualTo("renamed-work");
     }
 
+    // 【補足】初回チェックアウトが途中で中断された worktree を、再実行時に「完成品」として採用しないことを検証する。手順:
+    //   1. 1 万ファイルのコミットを作り、--no-checkout で worktree を作ってから reset --hard でチェックアウトを開始
+    //   2. 最初のファイルが現れたらプロセスを強制終了し、一部だけ展開された状態を作る
+    //   3. prepare() は "checkout completion" で拒否、verify も拒否。利用者のファイルや展開済みファイルは削除しない
     @Test
     void interruptedInitialCheckoutIsNeverAdoptedOnReentry() throws Exception {
         Path bulk = Files.createDirectory(repository.resolve("bulk"));
@@ -334,6 +370,7 @@ class SessionWorktreeGitTest {
         }
     }
 
+    // 【補足】完了記録（.ready）が無い・壊れている場合は、チェックアウト自体が完成していても prepare/verify を拒否する。
     @Test
     void missingOrPartialCompletionRecordBlocksEvenACompletedCheckout() throws Exception {
         Plan plan = plan("project", null);
@@ -346,6 +383,8 @@ class SessionWorktreeGitTest {
         assertThat(Files.readString(target(plan).resolve("file.txt"))).isEqualTo("committed\n");
     }
 
+    // 【補足】別セッションの worktree は互いに独立し、それぞれ作成計画時点の基準コミットで固定される
+    // （1 つ目は HEAD が進む前のコミット）。サブディレクトリ指定（project/src）も保たれ、ブランチ名も異なる。
     @Test
     void separateSessionsPreserveSubdirectoryAndFrozenBaseAfterHeadMoves() throws Exception {
         Plan first = plan("project/src", null);
@@ -364,6 +403,7 @@ class SessionWorktreeGitTest {
         assertThat(first.branch()).isNotEqualTo(second.branch());
     }
 
+    // 【補足】コミット済みの作業は、worktree 削除後もブランチとして元リポジトリに残る。cleanup() は 2 回呼んでも安全（冪等）。
     @Test
     void cleanupRetainsCommittedBranchAndIsIdempotent() throws Exception {
         Plan plan = plan("project", null);
@@ -380,6 +420,7 @@ class SessionWorktreeGitTest {
         assertThat(run(repository, "show", plan.branch() + ":file.txt")).isEqualTo("result\n");
     }
 
+    // 【補足】未追跡ファイルや、info/exclude で無視されたファイル（private.env 等）があれば削除を拒否する（worktree_dirty）。
     @Test
     void cleanupRefusesIgnoredAndUntrackedContents() throws Exception {
         Plan plan = plan("project", null);
@@ -394,6 +435,7 @@ class SessionWorktreeGitTest {
         assertThat(Files.readString(target(plan).resolve("private.env"))).isEqualTo("valuable\n");
     }
 
+    // 【補足】assume-unchanged / skip-worktree フラグで git status から隠された変更も検出し、worktree_index_flags で削除を拒否する。
     @Test
     void cleanupRefusesHiddenTrackedChanges() throws Exception {
         Plan plan = plan("project", null);
@@ -409,6 +451,8 @@ class SessionWorktreeGitTest {
         assertThat(git.cleanupBlocker(plan, identity)).isEqualTo("worktree_index_flags");
     }
 
+    // 【補足】detached HEAD 上のコミットはどの ref からも参照されないため削除で失われる。worktree_unretained_commit で拒否し、
+    // タグを付けて参照を残せば削除可能になる。
     @Test
     void cleanupProtectsDetachedCommitWithoutRetainedRef() throws Exception {
         Plan plan = plan("project", null);
@@ -422,6 +466,8 @@ class SessionWorktreeGitTest {
         assertThat(git.cleanupBlocker(plan, identity)).isNull();
     }
 
+    // 【補足】既に同名のブランチがある場合は作成を拒否する（他人のブランチを乗っ取らない）。作成後にディレクトリが
+    // 別物に置き換わった場合も、identity 不一致で verify と prepare を拒否する。
     @Test
     void replacedDirectoryAndForeignBranchAreNeverAdopted() throws Exception {
         Plan plan = plan("project", null);
@@ -437,6 +483,8 @@ class SessionWorktreeGitTest {
         assertThatThrownBy(() -> git.prepare(other)).isInstanceOf(ManagedAgentException.class);
     }
 
+    // 【補足】元にしたチェックアウトがそれ自体リンクされた worktree でも、準備後にそれが削除されたら、作成済みの worktree は
+    // 引き続き verify・削除できる。
     @Test
     void sourceLinkedCheckoutCanDisappearAfterPreparation() throws Exception {
         Path source = root.resolve("source-linked");
@@ -449,6 +497,8 @@ class SessionWorktreeGitTest {
         assertThat(Files.exists(target(plan))).isFalse();
     }
 
+    // 【補足】共通 Git ディレクトリ（.git 本体）がストレージ外にあるリンク worktree は拒否する（ストレージ外への書き込み防止）。
+    // また基準 ref に指定サブディレクトリが存在しない場合も拒否する。
     @Test
     void rejectsCommonDirectoryOutsideStorageAndMissingBaseDirectory() throws Exception {
         Path smallStorage = Files.createDirectory(root.resolve("small-storage"));
@@ -463,6 +513,7 @@ class SessionWorktreeGitTest {
         assertThatThrownBy(() -> git.source(root, "project/src", "empty")).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】ストレージのルート自体をリポジトリとする（旧来の）作成計画を作るヘルパー。
     private Plan storageRootPlan() throws Exception {
         String id = UUID.randomUUID().toString().replace("-", "");
         String directory = SessionWorktreeGit.CONTAINER + "/" + id;
@@ -472,6 +523,8 @@ class SessionWorktreeGitTest {
                 null, run(root, "rev-parse", "HEAD").strip(), id, directory, directory, "worktree-managed-" + id);
     }
 
+    // 【補足】git.source() でリポジトリ情報を解決し、新しいランダム ID で作成計画を作るヘルパー。cwd がサブディレクトリなら
+    // worktreeRoot の下に同じ相対位置（offset）を足した場所が作業ディレクトリになる。
     private Plan plan(String cwd, String ref) {
         var source = git.source(root, cwd, ref);
         String id = UUID.randomUUID().toString().replace("-", "");
@@ -486,6 +539,8 @@ class SessionWorktreeGitTest {
         return root.resolve(plan.worktreeRoot());
     }
 
+    // 【補足】git コマンドを実行して出力を返すヘルパー。コミット者情報を固定し、core.hooksPath=/dev/null で
+    // 利用者環境の Git フックを無効化する。終了コード 0 でなければテスト失敗。
     private static String run(Path directory, String... args) throws Exception {
         List<String> command = new ArrayList<>(List.of("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                 "-c", "core.hooksPath=/dev/null", "-C", directory.toString()));

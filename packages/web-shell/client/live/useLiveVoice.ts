@@ -20,18 +20,28 @@ import {
 } from './useLiveBrowserHost';
 import { getLivePresence, setLivePresence } from './live-presence';
 
+// 【補足】このファイルの役割: Live Voice（リアルタイム音声会話）の通話状態を管理する React カスタムフック。
+// - 呼び出し元: live/LiveVoiceButton.tsx（通話ボタンとダイアログ）。
+// - デーモン API: workspace.client.liveStatus() / startLive() / stopLive() / setLiveMute()。
+// - 状態の入手経路は 2 つ: (1) 1 秒ごとのポーリング、(2) ブラウザをホストにしている場合の
+//   WebSocket からのプッシュ（live/useLiveBrowserHost.ts の onStatus）。プッシュのほうが速い。
+// - 通話中かどうかは live/live-presence.ts のストアにも公開し、サイドバーが通話中表示に使う。
+// - 「Host」は音声の入出力を担う側のこと。macOS ネイティブアプリ（Qwen Live Host）か、このブラウザページ自身のどちらか。
+
 // A native macOS Host can attach (`/live/host`).
+// ネイティブの macOS ホストが接続できる（`/live/host`）ことを示すデーモンの機能（feature）名。
 const LIVE_NATIVE_FEATURE = 'realtime_voice';
 // This page may itself be the audio endpoint (`/live/web`), on any platform.
+// どのプラットフォームでも、このページ自身が音声エンドポイントになれる（`/live/web`）ことを示す機能名。
 const LIVE_BROWSER_FEATURE = 'realtime_voice_web';
 const POLL_INTERVAL_MS = 1_000;
 
 export interface UseLiveVoiceResult {
-  /** Either kind of Host is available on this daemon. */
+  /** Either kind of Host is available on this daemon. （このデーモンでいずれかの種類のホストが使える） */
   supported: boolean;
   nativeSupported: boolean;
   browserSupported: boolean;
-  /** This page as the audio endpoint; idle until the user connects it. */
+  /** This page as the audio endpoint; idle until the user connects it. （このページを音声エンドポイントとして使うための状態。ユーザーが接続するまでは待機状態） */
   browserHost: UseLiveBrowserHostResult;
   status: DaemonLiveStatus | undefined;
   loading: boolean;
@@ -44,6 +54,7 @@ export interface UseLiveVoiceResult {
   setMute: (update: DaemonLiveMuteUpdate) => Promise<void>;
 }
 
+// 【補足】エラー時に表示用の「利用不可」状態オブジェクトを作る。UI はエラーも通常の状態と同じ形で扱える。
 function unavailableStatus(message: string): DaemonLiveStatus {
   return {
     v: 1,
@@ -74,6 +85,8 @@ export function useLiveVoice(): UseLiveVoiceResult {
   // Polls and pushes share a validity counter of their own: a push must
   // retire an older in-flight poll without invalidating a mutation, whose
   // identity is generationRef/mutationRef.
+  // ポーリングとプッシュは専用の有効性カウンタを共有する。プッシュは進行中の古いポーリングを無効化する必要があるが、
+  // 更新操作（mutation）まで無効化してはならない。mutation の識別は generationRef/mutationRef で行う。
   const pollGenerationRef = useRef(0);
   const contextRef = useRef({ client: workspace.client, supported });
   const requestRef = useRef<Promise<void> | undefined>(undefined);
@@ -101,14 +114,20 @@ export function useLiveVoice(): UseLiveVoiceResult {
     )
       return;
     // A mutation in flight delivers its own status; polling now would race it.
+    // 実行中の更新操作は自分で最新状態を返すので、今ポーリングするとそれと競合してしまう。
     if (mutationRef.current !== undefined) return;
     // Dedupe on the in-flight request itself. The poll generation cannot key
     // this: every push bumps it (to retire stale answers), so under a chatty
     // Host each interval would stack another identical liveStatus request.
+    // 重複排除は進行中のリクエストそのものをキーにする。ポーリング世代はキーにできない。プッシュのたびに
+    // （古い応答を捨てるため）世代が進むので、プッシュが頻繁なホストだと、間隔ごとに同じ liveStatus
+    // リクエストが積み重なってしまうから。
     if (requestRef.current) return await requestRef.current;
     const generation = pollGenerationRef.current;
     // Not an IIFE: a self-referencing one fails `tsc` definite assignment
     // (TS2454), since the `finally` below names `request` mid-initializer.
+    // 即時実行関数（IIFE）にしない理由: 自分自身を参照する IIFE だと、下の `finally` が初期化途中の
+    // `request` を参照するため、`tsc` の確定代入チェック（TS2454）に失敗する。
     const run = async (): Promise<void> => {
       setLoading(true);
       try {
@@ -153,6 +172,8 @@ export function useLiveVoice(): UseLiveVoiceResult {
       mutationRef.current = undefined;
       // A request still pending on the replaced client must not absorb the
       // first refresh against the new one.
+      // 置き換え前のクライアントでまだ保留中のリクエストが、新しいクライアントへの最初の refresh を
+      // 吸収（重複排除で横取り）してはならない。
       requestRef.current = undefined;
     }
     setStatus(undefined);
@@ -168,10 +189,13 @@ export function useLiveVoice(): UseLiveVoiceResult {
       // A torn-down call must stop advertising itself: nothing else clears a
       // published 'listening' presence while the outage keeps every poll
       // parked, and the sidebar would keep offering a call that is gone.
+      // 切断された通話は通話中の表示をやめなければならない。接続断の間はポーリングが全て止まるので、
+      // 公開済みの 'listening' 在席状態を消すものが他に無く、サイドバーが存在しない通話を表示し続けてしまう。
       setLivePresence(workspace.client, undefined);
       return;
     }
     if (!supported) return undefined;
+    // 【補足】初回取得、表示中のみ 1 秒ごとのポーリング、タブ再表示/フォーカス時の即時再取得を設定する。
     void refresh();
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') void refresh();
@@ -188,6 +212,8 @@ export function useLiveVoice(): UseLiveVoiceResult {
     };
   }, [availability, refresh, supported, workspace.client]);
 
+  // 【補足】通話開始/終了/ミュートなどの更新操作の共通処理。同時に 1 つだけ実行し、
+  // 結果（またはエラーを unavailableStatus に変換したもの）を status に反映する。
   const mutate = useCallback(
     async (operation: () => Promise<DaemonLiveStatus>): Promise<void> => {
       if (mutationRef.current !== undefined) return;
@@ -195,6 +221,7 @@ export function useLiveVoice(): UseLiveVoiceResult {
       const mutationGeneration = generationRef.current;
       mutationRef.current = mutationGeneration;
       // A poll answered now predates the mutation's own outcome.
+      // 今応答したポーリングは、更新操作自身の結果より古い情報なので無効化する。
       pollGenerationRef.current += 1;
       setLoading(false);
       setMutating(true);
@@ -246,6 +273,8 @@ export function useLiveVoice(): UseLiveVoiceResult {
     [mutate, workspace.client],
   );
 
+  // 【補足】begin: ユーザーが通話を始めようとした時点で 'connecting' を公開し、サイドバーに即座に反映する。
+  // cancelPending: 開始をやめた場合、まだ 'connecting' のままならそれを取り消す。
   const begin = useCallback(() => {
     if (!getLivePresence(workspace.client)) {
       setLivePresence(workspace.client, { state: 'connecting' });
@@ -257,6 +286,10 @@ export function useLiveVoice(): UseLiveVoiceResult {
     }
   }, [workspace.client]);
 
+  // 【補足】デーモンの通話状態を在席状態（live-presence）に同期する。
+  // - 通話中の状態（starting〜stopping）なら公開する。
+  // - エラー、ホスト不在/切断以外の理由での利用不可、または idle（ただし開始操作中の 'connecting' は除く）なら消す。
+  // ホスト不在/切断時に消さないのは、ホスト再接続までの一時的な状態だから【推測】。
   useEffect(() => {
     if (!status) return;
     if (
@@ -281,6 +314,8 @@ export function useLiveVoice(): UseLiveVoiceResult {
     }
   }, [status, workspace.client]);
 
+  // 【補足】通話を取りまとめる coordinator セッションが新たに見つかったら、セッション一覧（session catalog）に
+  // 登録し、ワークスペースの機能情報も再取得する。同じセッションを何度も登録しないよう ref で記憶する。
   useEffect(() => {
     const coordinator = status?.coordinator;
     if (!coordinator) return;
@@ -312,18 +347,24 @@ export function useLiveVoice(): UseLiveVoiceResult {
     // interval. The mutation identity is untouched: the daemon pushes
     // host.state before the mutation's HTTP response finishes, and the push
     // must not discard that mutation's own result or error.
+    // 進行中のポーリングはこのプッシュより前に応答が作られたものなので、いつ届いてもこちらより古い。
+    // ポーリング世代を進めてそれを無効化し、最大 1 ポーリング間隔のあいだ新しい状態が上書きされるのを防ぐ。
+    // 更新操作の識別子には触れない。デーモンは更新操作の HTTP 応答が終わる前に host.state をプッシュしてくるので、
+    // プッシュがその更新操作自身の結果やエラーを捨ててはならないから。
     pollGenerationRef.current += 1;
     setLoading(false);
     setStatus(next);
   }, []);
 
   // The daemon pushes status over the Host socket; it beats the 1 s poll.
+  // デーモンはホスト用ソケット経由で状態をプッシュしてくる。1 秒ポーリングより速い。
   const browserHost = useLiveBrowserHost({
     baseUrl: workspace.baseUrl,
     token: workspace.token,
     onStatus: pushStatus,
   });
 
+  // 【補足】ブラウザホストの接続が閉じたのに 'connecting' 表示が残っていたら消す（接続失敗時の後始末）。
   useEffect(() => {
     if (
       browserHost.closeReason &&

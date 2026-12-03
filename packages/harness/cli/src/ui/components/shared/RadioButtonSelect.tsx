@@ -14,6 +14,12 @@ import {
 } from './BaseSelectionList.js';
 import type { SelectionListItem } from '../../hooks/useSelectionList.js';
 
+// 【補足】このファイルの役割: CLI のダイアログ全般で使われる最も基本的な単一選択リスト。
+// 確認ダイアログ（./DeleteConfirmation.tsx 等）、モデル選択、テーマ選択、権限確認など多数の画面から使われる。
+// 実際のキー操作（↑↓・番号キー・Enter・Esc）とスクロールは ./BaseSelectionList.tsx と
+// ../../hooks/useSelectionList.ts が担当し、このコンポーネントは各行の既定の見た目を決めるだけの薄いラッパー。
+// 呼び出し元は onSelect で選ばれた項目の value（型 T）を受け取る。
+
 /**
  * Represents a single option for the RadioButtonSelect.
  * Requires a label for display and a value to be returned on selection.
@@ -71,6 +77,7 @@ export interface RadioButtonSelectProps<T> {
   enableNumericSelection?: boolean;
   /** Forwarded to {@link BaseSelectionList}. */
   // BaseSelectionList にそのまま渡す。
+  // 【補足】true にすると Enter で確定せず、Enter を同じ画面の入力欄（TextInput など）に譲る。
   suppressAccept?: boolean;
   /** Optional custom renderer for items. */
   // 項目を独自に描画するための任意の関数。
@@ -103,6 +110,8 @@ export function RadioButtonSelect<T>({
   suppressAccept,
   renderItem,
 }: RadioButtonSelectProps<T>): React.JSX.Element {
+  // 【補足】renderItem が渡されなければ既定の描画（テーマ表示用の特別形式、または label＋sublabel）を使う。
+  // `renderItem || (...)` は「左が falsy なら右」を返す JavaScript の論理和で、デフォルト値の指定によく使われる。
   return (
     <BaseSelectionList<T, RadioSelectItem<T>>
       items={items}

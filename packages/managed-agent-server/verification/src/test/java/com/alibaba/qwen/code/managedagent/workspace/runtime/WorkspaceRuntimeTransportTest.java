@@ -39,7 +39,21 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: WorkspaceRuntimeTransport の単体テスト。WorkspaceRuntimeTransport は、ランタイム
+// ブローカーとランタイムワーカー間の HTTP 通信（HttpRuntimeTransport）を包むデコレーター（decorator）で、
+// 各リクエストを送る前に「このセッションは今もこのワークスペースを使ってよいか」を検査する門番の役割を持つ。
+// 主な検査:
+//   - スコープ照合: 記録済み RuntimeScope と現在解決したスコープが一致するか（計測フラグ差だけは許容）
+//   - 物理的な所有権（ownership = JdbcWorkspaceExecutionStore）: claim（取得）/assertHeld（保持確認）/release（解放）
+//   - SSH / 外部ストレージ（external-workspace）での事前検査（preflight, verifier）
+// 拒否時は "workspace_unavailable" の RuntimeBrokerException、または実行結果 executionStatus=not_started を返し、
+// その場合は HTTP（ワーカー）へは一切送らない（verifyNoInteractions(http) で確認）。
+// 依存先はすべて Mockito のモックで、末尾の fixture() / sshAcquisitionFixture() / externalFixture() が
+// 典型的な状態一式を Fixture レコードにまとめて返す。
 class WorkspaceRuntimeTransportTest {
+    // 【補足】通常のツール実行（execute）は、計測フラグの切り替えで能力ダイジェストだけが変わっても、記録済みの
+    // セッション（元のスコープ）のまま実行できることを検証する。後半では、テナント・ワークスペース・世代・cwd・
+    // 隔離クラスのいずれかが変わったスコープでは、ワーカーへ送らずに not_started（workspace_unavailable）を返す。
     @Test
     void ordinaryExecutionKeepsItsRecordedSessionAcrossMeasurementFlagChangesButRejectsChangedScope() throws Exception {
         for (String recordedProfile : List.of(WorkspaceExecutionProfile.CAPABILITY_DIGEST,
@@ -89,6 +103,8 @@ class WorkspaceRuntimeTransportTest {
         }
     }
 
+    // 【補足】リモート（SSH）の cwd がインストール不可と判定されたら、ストレージの所有権取得（claim）や
+    // コンテキストのインストールより前に拒否する。何も確保していないので後始末も不要になる。
     @Test
     void invalidRemoteCwdIsRejectedBeforeClaimingStorageOrInstallingContext() throws Exception {
         var fixture = sshAcquisitionFixture();
@@ -99,6 +115,8 @@ class WorkspaceRuntimeTransportTest {
         verifyNoInteractions(fixture.ownership(), fixture.http());
     }
 
+    // 【補足】SSH 事前検査の個別の拒否理由（状態取得不可・識別子の衝突）は、外向きには共通の "workspace_unavailable"
+    // に変換され、元の理由は cause（原因例外）として保持されることを検証する。
     @Test
     void sshPreflightVerdictsTranslateToTheDefiniteRefusalContract() throws Exception {
         var fixture = sshAcquisitionFixture();
@@ -117,6 +135,9 @@ class WorkspaceRuntimeTransportTest {
         }
     }
 
+    // 【補足】呼び出し順が「事前検査 → claim → installContext」であることを InOrder で確認する。
+    // installContext の応答が失われた（成功したか不明）場合でも、所有権を release しない。ワーカー側でインストールが
+    // 実は成功していたかもしれないので、勝手に手放すと他者と同時使用になる危険があるため。
     @Test
     void remotePreflightPrecedesClaimButAnUncertainInstallStillRetainsOwnership() throws Exception {
         var fixture = sshAcquisitionFixture();
@@ -134,6 +155,9 @@ class WorkspaceRuntimeTransportTest {
         verify(fixture.ownership(), never()).release(any(), any());
     }
 
+    // 【補足】v2 プロトコルの確認応答（acknowledgeV2）は、既に RELEASED になった元の SSH セッションに対しても、
+    // 現在の解決（resolve）や所有権の再取得をせずに送れることを検証する（後片付けの完了通知のため）。
+    // ただしリースのランタイム ID が別物（crossed）なら拒否する。
     @Test
     void v2AcknowledgementUsesTheReleasedOriginalSshSessionWithoutReclaimingStorage() throws Exception {
         var fixture = fixture();
@@ -162,6 +186,8 @@ class WorkspaceRuntimeTransportTest {
         unavailable(() -> fixture.transport().acknowledgeV2(crossed, session, reference));
     }
 
+    // 【補足】確認応答の特例（上のテスト）は他の経路には適用されない。resolve が拒否される状態では、
+    // status/cancel/acknowledge（v3 含む）や acquire はすべて workspace_unavailable になる。
     @Test
     void dedicatedWorkspaceExemptionDoesNotOpenTheExistingGenericRoutes() throws Exception {
         var fixture = fixture();
@@ -176,6 +202,8 @@ class WorkspaceRuntimeTransportTest {
         verifyNoInteractions(fixture.http(), fixture.ownership());
     }
 
+    // 【補足】隔離クラス "workspace" のローカル束縛は複数の Harness セッションで共有される。各ランタイムセッションの
+    // release は自分の Harness セッションの分だけ成功し、他人のランタイムセッション ID を指定した release は拒否される。
     @Test
     void sharedLocalBindingAnswersEachRuntimeSessionForItsOwnHarnessSession() {
         var scope = new RuntimeScope("tenant", "workspace", "7", "/workspace", WorkspaceExecutionProfile.CAPABILITY_DIGEST,
@@ -202,6 +230,8 @@ class WorkspaceRuntimeTransportTest {
         verifyNoInteractions(http);
     }
 
+    // 【補足】ドレイン中の束縛に、一致するドレイン受領証（RuntimeDrainReceipt）が永続化されていれば、
+    // releaseRetired() で物理的な保持者を解除（ownership.release）できる。
     @Test
     void releaseRetiredClearsTheHolderWithAMatchingReceipt() throws Exception {
         var fixture = sshAcquisitionFixture();
@@ -218,6 +248,7 @@ class WorkspaceRuntimeTransportTest {
         verify(fixture.ownership()).release(any(), any());
     }
 
+    // 【補足】受領証が永続化されていない場合は false を返し、保持者を解除しない（ワーカーの停止が証明されていないため）。
     @Test
     void releaseRetiredRefusesWithoutAPersistedReceipt() throws Exception {
         var fixture = sshAcquisitionFixture();
@@ -232,6 +263,10 @@ class WorkspaceRuntimeTransportTest {
         verify(fixture.ownership(), never()).release(any(), any());
     }
 
+    // 【補足】外部ストレージでは verifier（登録の検証関数）が呼ばれるタイミングを events リストで記録して検証する:
+    //   acquire: verify → claim → install → activate →（activate 完了後に）verify → assertHeld
+    //   reclaimMount: verify → claim → assertHeld
+    // activation の Future が未完了の間は acquire も完了しない（isNotDone）。外部では SSH 用の verifyInstallable は使わない。
     @Test
     void externalVerifierRunsBeforeClaimAndAfterActivationAndReclaim() throws Exception {
         var events = new java.util.ArrayList<String>();
@@ -269,6 +304,9 @@ class WorkspaceRuntimeTransportTest {
         verify(fixture.resolver(), never()).verifyInstallable(any(), any());
     }
 
+    // 【補足】verifier が claim 前に失敗したら何も所有しない（claim も HTTP も無し）。その後の再起動時の release は、
+    // メンバーシップが無くてもワーカーへ release と activateWorkspace(false)（切り離し）を送り、所有権解放も行う。
+    // RELEASED 後の acknowledgeV2 は「元の外部保持者か」（assertOriginalExternal）だけを確認して送る。
     @Test
     void externalPreclaimFailureOwnsNothingAndRestartReleaseStillDetachesWithoutMembership() throws Exception {
         var fixture = externalFixture(runtime -> CompletableFuture.failedFuture(com.alibaba.qwen.code.managedagent.repository.WorkspaceExecutionStore.unavailable()));
@@ -293,6 +331,7 @@ class WorkspaceRuntimeTransportTest {
         verify(fixture.http()).acknowledgeV2(fixture.lease(), fixture.session(), Map.of("callId", "original"));
     }
 
+    // 【補足】外部ストレージの登録が使えない（requireExternalExecution が拒否）なら、reclaimMount は claim 前に拒否する。
     @Test
     void externalReclaimRefusesUnavailableRegistrationBeforeClaimingStorage() throws Exception {
         var fixture = externalFixture(runtime -> CompletableFuture.completedFuture(null));
@@ -302,6 +341,8 @@ class WorkspaceRuntimeTransportTest {
         verifyNoInteractions(fixture.http());
     }
 
+    // 【補足】ファイル履歴の prepare に渡すパスが不正・非正規形（"..", "//", "./", "." など）なら、
+    // 409 / workspace_unavailable / 再試行不可 で恒久的に拒否する。パストラバーサル（ディレクトリ外参照）対策。
     @Test
     void externalPreparePermanentlyRefusesInvalidAndNonCanonicalPaths() throws Exception {
         var fixture = externalFixture(runtime -> CompletableFuture.completedFuture(null));
@@ -317,6 +358,11 @@ class WorkspaceRuntimeTransportTest {
         verifyNoInteractions(fixture.http());
     }
 
+    // 【補足】外部ストレージで許される control 操作の許可リスト（allowlist）を検証する:
+    //   1. 許可: raw-file-history の bind(state=null)/prepare/snapshot と workspace-context → ワーカーへ転送
+    //   2. 不許可: history・manifest・rewind・余分なキー付き・他人の ownerSessionId での bind など → 拒否（HTTP なし）
+    //   3. 登録が使えなくなると workspace-context は拒否されるが、snapshot は元の保持者が続く限り送れる
+    //   4. 保持者でなくなった（isHeld=false）ら snapshot も拒否
     @Test
     void externalFileAuxiliaryControlsPreserveOriginalHolderAndRejectOtherOperations() throws Exception {
         var fixture = externalFixture(runtime -> CompletableFuture.completedFuture(null));
@@ -355,6 +401,8 @@ class WorkspaceRuntimeTransportTest {
         verifyNoInteractions(fixture.http());
     }
 
+    // 【補足】SSH 用フィクスチャを基に、プロバイダー種別 "external-workspace" の束縛と、外部用 verifier を渡した
+    // Transport を組み立てる。
     private static Fixture externalFixture(java.util.function.Function<RuntimeBindingRecord,
             java.util.concurrent.CompletionStage<Void>> verifier) throws Exception {
         var fixture = sshAcquisitionFixture();
@@ -375,11 +423,14 @@ class WorkspaceRuntimeTransportTest {
                 runtime, fixture.record(), fixture.lease(), fixture.session());
     }
 
+    // 【補足】処理が "workspace_unavailable" の RuntimeBrokerException で拒否されることを確認するヘルパー。
     private static void unavailable(Runnable action) {
         assertThatThrownBy(action::run).isInstanceOf(RuntimeBrokerException.class)
                 .extracting(error -> ((RuntimeBrokerException) error).getCode()).isEqualTo("workspace_unavailable");
     }
 
+    // 【補足】基本フィクスチャ: ssh-process の束縛（DRAINING・ドレイン要求あり）と READY のランタイムセッション、
+    // 保存済みのコンテキスト束縛（ContextBinding）をモックに仕込む。
     private static Fixture fixture() throws Exception {
         var scope = new RuntimeScope("tenant-a", "workspace-a", "7", "/runtime/workspaces/workspace-a",
                 WorkspaceExecutionProfile.CAPABILITY_DIGEST, "workspace");
@@ -408,6 +459,8 @@ class WorkspaceRuntimeTransportTest {
         return sshAcquisitionFixture(WorkspaceExecutionProfile.CAPABILITY_DIGEST);
     }
 
+    // 【補足】取得（acquire）用の SSH フィクスチャ: 隔離クラス "session"、状態 READY の束縛に置き換え、
+    // resolve() が保存済み束縛と同じスコープを返すようにする。capabilityDigest で記録済みプロファイルを指定できる。
     private static Fixture sshAcquisitionFixture(String capabilityDigest) throws Exception {
         var fixture = fixture();
         var original = fixture.runtime();
@@ -431,6 +484,7 @@ class WorkspaceRuntimeTransportTest {
                 fixture.bindings(), fixture.sessions(), runtime, record, fixture.lease(), session);
     }
 
+    // 【補足】テストに必要なモックと状態をひとまとめにした record（Java 16+ の不変データクラス。getter は transport() 形式）。
     private record Fixture(WorkspaceRuntimeTransport transport, HttpRuntimeTransport http, WorkspaceRuntimeResolver resolver,
             JdbcWorkspaceExecutionStore ownership, RuntimeBindingRepository bindings, RuntimeSessionRepository sessions,
             RuntimeBindingRecord runtime, RuntimeSessionRecord record, RuntimeLease lease, RuntimeSession session) {

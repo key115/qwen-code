@@ -9,6 +9,11 @@ import { useCallback, useState } from 'react';
 import type { AgentDefinition } from '@qwen-code/core';
 import type { SourceTabKey } from '../components/AgentBrowser.js';
 
+// 【補足】このファイルの役割: サブエージェント関連の 2 つのダイアログ（エージェント一覧を見る「エージェントブラウザー」と、
+// 1 つのエージェントの設定ダイアログ）の開閉状態を持つ React カスタムフック。
+// - 呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx。戻り値を UI の状態・操作として各コンポーネントへ渡す。
+// - React のフック（useState / useCallback）は関数コンポーネントの中で状態を保持する仕組みで、
+//   Java でいうとインスタンスフィールド＋setter に近い役割を持つ。
 export interface UseAgentDialogsReturn {
   isAgentConfigDialogOpen: boolean;
   isAgentBrowserOpen: boolean;
@@ -42,6 +47,8 @@ export function useAgentDialogs(): UseAgentDialogsReturn {
     AgentDefinition | undefined
   >();
 
+  // 【補足】useCallback(fn, []) は依存配列が空なので、再描画しても同じ関数インスタンスを返す。
+  // 子コンポーネントに渡しても不要な再描画を起こさないための定番の書き方。
   const openAgentConfigDialog = useCallback(
     (name: string, definition: AgentDefinition) => {
       setSelectedAgentName(name);
@@ -61,6 +68,7 @@ export function useAgentDialogs(): UseAgentDialogsReturn {
     setIsAgentBrowserOpen(true);
   }, []);
 
+  // 【補足】閉じるときにタブを既定の 'project' に戻し、次に開いたときは常に同じタブから始まるようにする。
   const closeAgentBrowser = useCallback(() => {
     setIsAgentBrowserOpen(false);
     setAgentBrowserActiveTab('project');

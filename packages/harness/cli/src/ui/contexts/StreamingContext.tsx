@@ -8,6 +8,10 @@
 import React, { createContext } from 'react';
 import type { StreamingState } from '../types.js';
 
+// 【補足】このファイルの役割: モデル応答のストリーミング状態（StreamingState: 待機中・応答受信中・
+// 確認待ちなど）を配る Context。スピナー表示や入力欄の有効・無効の切り替えなど、
+// 「今モデルが応答中か」で見た目を変えたいコンポーネントが useStreamingContext() で読む。
+// 値は AppContainer.tsx 側で StreamingContext.Provider に渡される【推測】。
 export const StreamingContext = createContext<StreamingState | undefined>(
   undefined,
 );

@@ -21,6 +21,23 @@ import {
   type ToolLifecycleState,
 } from '@qwen-code/sdk/daemon';
 
+// 【補足】このファイルの役割: デーモンのイベントストリーム（SSE）から、LLM リクエスト・ツール実行・
+// フックの「ライフサイクル（開始/終了/実行中）」を取り出して蓄積する、セッション単位のライブストア。
+// トラジェクトリの「最近の実行」パネルで、実行中のものをリアルタイム表示するために使う。
+// - daemon/session/DaemonSessionProvider.tsx が createTrajectoryLiveStore() で作り、
+//   セッション接続時に begin()、イベント受信ごとに ingest()、再接続時に reconnect()、
+//   ストリーム切断時に invalidate()、セッション解除時に clear() を呼ぶ。
+// - 状態の集約（reduce）自体は SDK（@qwen-code/sdk/daemon）の reduceExecutionLifecycle 等に任せている。
+// - スナップショットは不変（immutable）オブジェクトで、変更時は新しいオブジェクトを作る（React が参照比較で変化を検知するため）。
+
+// 【補足】ストアの公開状態。status の意味:
+// - 'catching-up': 過去イベントのリプレイ中（まだ最新に追いついていない）。
+// - 'live': リプレイ完了、リアルタイム受信中。
+// - 'stale': 切断・エポック変更などで信頼できなくなった（reason に理由）。
+// - 'unavailable': 未接続、またはエポックが不明。
+// epoch はイベントバスの世代 ID（デーモン再起動等で変わる）、lastEventId は処理済みの最後のイベント ID。
+// hookPromptIds はイベントの promptId → フックの promptId の対応表。
+// incomplete は一部のイベントを処理できなかった、truncated は上限（256 件）超過で古いものが捨てられた印。
 export interface TrajectoryLiveSnapshot {
   readonly sessionId?: string;
   readonly scope?: string;
@@ -36,6 +53,7 @@ export interface TrajectoryLiveSnapshot {
   readonly truncated: boolean;
 }
 
+// 【補足】begin() に渡す初期データ。events は接続時に取得済みの過去イベント（リプレイ対象）。
 export interface TrajectoryLiveInput {
   sessionId: string;
   scope: string;
@@ -45,6 +63,8 @@ export interface TrajectoryLiveInput {
   incomplete: boolean;
 }
 
+// 【補足】ストアの操作。owner は「どのセッション接続に属する呼び出しか」を示すオブジェクトで、
+// 古い接続からの遅れて届いた呼び出しを無視するために、全メソッドで現在の owner と一致するか確認する。
 export interface TrajectoryLiveStore {
   getSnapshot(): TrajectoryLiveSnapshot;
   subscribe(listener: () => void): () => void;
@@ -67,6 +87,8 @@ function emptySnapshot(): TrajectoryLiveSnapshot {
   };
 }
 
+// 【補足】'running' のエントリをすべて 'unknown' に変える。切断や再接続で「まだ実行中か」が
+// 確かめられなくなったとき、誤って実行中と表示し続けないようにするため。
 function unknownRunning(state: TrajectoryLiveSnapshot): TrajectoryLiveSnapshot {
   return {
     ...state,
@@ -103,6 +125,13 @@ function unknownRunning(state: TrajectoryLiveSnapshot): TrajectoryLiveSnapshot {
   };
 }
 
+// 【補足】イベント 1 件をスナップショットに適用する（例外を投げうる版）。処理:
+//   1. history_truncated なら incomplete/truncated を立てるだけ。session_update 以外は無視。
+//   2. ペイロードからリクエスト/ツール/フックのライフサイクル情報を抽出。
+//   3. hookUpdates 配列が渡された場合（begin() のリプレイ時）はフック更新を溜めて最後にまとめて reduce する。
+//   4. 既に知っているエントリへの更新は 'replay' 扱いにして reduce（重複適用で状態が壊れないように）。
+//   5. 何も変わらなければ同じ参照を返す（publish で通知を省くため）。
+//   6. 上限 256 件に達した状態で新しいエントリが来たら、古いものが追い出されたとして truncated を立てる。
 function applyLifecycleUnchecked(
   state: TrajectoryLiveSnapshot,
   event: DaemonEvent,
@@ -179,10 +208,17 @@ function applyLifecycle(
   } catch {
     // Match transcript replay's per-frame isolation: bad metadata must not
     // prevent later replay or the shared chat subscription from being consumed.
+    // （トランスクリプトのリプレイと同じく、フレーム単位で失敗を隔離する。不正なメタデータがあっても、
+    //  後続のリプレイや共有チャット購読の処理を止めてはならない）
     return { ...state, incomplete: true };
   }
 }
 
+// 【補足】ストアの実装（クロージャで状態を保持）。内部状態:
+// - owner: 現在のセッション接続。cursor: 処理済みイベント ID（重複・巻き戻りを捨てる）。
+// - busEpoch: イベントバスの世代。変わったら履歴の連続性が失われたとして stale にする。
+// - liveOnly: 再接続時に「リプレイ無しで新着だけ受ける」モードか。
+// - transient(): 'stream_closed' / 'stream_error' は一時的な切断なので reconnect で復帰を許す。
 export function createTrajectoryLiveStore(): TrajectoryLiveStore {
   let owner: object | undefined;
   let snapshot = emptySnapshot();
@@ -208,6 +244,7 @@ export function createTrajectoryLiveStore(): TrajectoryLiveStore {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    // 【補足】新しいセッション接続の開始。過去イベントをリプレイして 'catching-up' 状態で公開する。
     begin(candidate, input) {
       if (candidate === owner) return;
       owner = candidate;
@@ -234,6 +271,8 @@ export function createTrajectoryLiveStore(): TrajectoryLiveStore {
       };
       publish(next);
     },
+    // 【補足】一時的な切断からの再接続。実行中は不明扱いにして 'catching-up' に戻す。
+    // 一時的でない理由で stale になっている場合は復帰させない。
     reconnect(candidate, nextLiveOnly = false) {
       if (
         candidate !== owner ||
@@ -247,6 +286,11 @@ export function createTrajectoryLiveStore(): TrajectoryLiveStore {
         reason: undefined,
       });
     },
+    // 【補足】ライブイベント 1 件の受信。判定順:
+    //   1. エポックが変わった → stale（epoch_reset）。
+    //   2. state_resync_required / セッション終了 / ストリームエラー → invalidate。
+    //   3. stale 中は以降を無視。replay_complete → 'live'（エポック不明なら 'unavailable'）。
+    //   4. 処理済み ID 以下のイベントは捨て、それ以外を適用する。
     ingest(candidate, event, epoch) {
       if (candidate !== owner) return;
       if (epoch !== undefined && busEpoch !== undefined && epoch !== busEpoch) {

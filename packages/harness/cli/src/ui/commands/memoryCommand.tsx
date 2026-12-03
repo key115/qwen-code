@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /memory スラッシュコマンドの定義。
+// 「メモリ」はモデルに毎回渡す永続的な知識（AGENTS.md / QWEN.md などのコンテキストファイルや、
+// エージェントが自動で書き溜める自動メモリ MEMORY.md）を指す。
+//   - /memory        … MemoryOverview（components/views/MemoryOverview.tsx）で概要を表示
+//   - /memory manage … MemoryManager で自動メモリのファイルを対話的に管理（自動メモリ有効時のみ）
+// BuiltinCommandLoader.ts で組み込みコマンドとして登録される。
+
 import {
   getScopedAutoMemoryDirs,
   listStructuredMemoryFiles,
@@ -52,6 +59,7 @@ const manageCommand: SlashCommand = {
 
     // One independently enabled root or both USER + PROJECT roots.
     // 個別に有効化したルート１つ、または USER と PROJECT の両ルート。
+    // 【補足】Promise.all で各ルート（USER / PROJECT）のファイル一覧取得を並行実行し、全部そろうのを待つ。
     const roots = await Promise.all(
       getScopedAutoMemoryDirs(config).map(async ({ scope, dir }) => ({
         scope,
@@ -80,6 +88,7 @@ export const memoryCommand: SlashCommand = {
   autoExecute: true,
   subCommands: [manageCommand],
   action: async (context, args): Promise<SlashCommandActionReturn | void> => {
+    // 【補足】引数があればサブコマンド（manage）として解釈して実行する。
     if (args) {
       const parsed = parseSlashCommand(`/${args}`, memoryCommand.subCommands!);
       if (parsed.commandToExecute?.action) {

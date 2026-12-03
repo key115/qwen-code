@@ -11,6 +11,12 @@ import type { LoadableSettingScope } from '../../../config/settings.js';
 import { getScopeItems } from '../../../utils/dialogScopeUtils.js';
 import { RadioButtonSelect } from './RadioButtonSelect.js';
 
+// 【補足】このファイルの役割: 設定変更をどの設定ファイルに保存するか（適用範囲 = scope）を選ばせる部品。
+// 選択肢は getScopeItems() が返す「User（ユーザー全体の ~/.qwen/settings.json）」と
+// 「Project（現在のプロジェクトの .qwen/settings.json）」の 2 つ。
+// 例: ../ThemeDialog.tsx でテーマ変更の保存先を選ぶときに使われる。
+// フォーカス中は見出しの前に「> 」を付け、番号キーでの選択も有効にする。
+
 interface ScopeSelectorProps {
   /** Callback function when a scope is selected */
   // 適用範囲を選択したときのコールバック。
@@ -37,6 +43,7 @@ export function ScopeSelector({
     key: item.value,
   }));
 
+  // 【補足】findIndex は見つからないと -1 を返すため、その場合は先頭（0）を初期選択にする。
   const initialIndex = scopeItems.findIndex(
     (item) => item.value === initialScope,
   );

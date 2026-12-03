@@ -11,6 +11,15 @@ import {
   PluginInstallationEntrySchema,
 } from './schemas.js';
 
+// 【補足】このファイルの役割: schemas.ts にある Zod スキーマ（実行時に値の形を検証する仕組み。
+// Java の Bean Validation に近い）のうち、企業向け（enterprise）機能に関わる部分のテスト。
+//   1. MarketplaceNameSchema: ユーザーが 'qoder-enterprise-*' / 'qoderwork-enterprise-*' という
+//      マーケットプレイス名を使えないようにする（企業管理用の予約名をなりすましで使われるのを防ぐ）。
+//   2. PluginInstallationEntrySchema: インストール記録に企業向けの追加フィールド（orgId、userVisible など）を
+//      持てること、かつ無くても受け付けること。
+// safeParse() は例外を投げずに { success, data | error } を返す検証メソッド。
+
+// 【補足】予約済み接頭辞の保護。大文字小文字を区別せずに拒否し、似ているが異なる名前は通すこと。
 describe('MarketplaceNameSchema — qoder-enterprise-* prefix protection', () => {
   it('rejects exact prefix with org id', () => {
     const result = MarketplaceNameSchema.safeParse('qoder-enterprise-acme');
@@ -31,6 +40,10 @@ describe('MarketplaceNameSchema — qoder-enterprise-* prefix protection', () =>
   it('rejects bare prefix without trailing org id', () => {
     // "qoder-enterprise-" is invalid because of the dangling dash but the
     // refine still adds protection in case the user supplies it
+    //
+    // 日本語
+    // "qoder-enterprise-" は末尾のハイフンのせいでもともと不正だが、ユーザーがこれを指定した場合に備えて
+    // refine（Zod の追加検証）でも保護している。
     const result = MarketplaceNameSchema.safeParse('qoder-enterprise-');
     expect(result.success).toBe(false);
   });
@@ -61,6 +74,8 @@ describe('MarketplaceNameSchema — qoder-enterprise-* prefix protection', () =>
   });
 });
 
+// 【補足】インストール記録（installed_plugins の各エントリ）の企業向けフィールドの検証。
+// scope: 'managed' は組織が配布・管理するプラグイン、'user' はユーザー自身がインストールしたもの。
 describe('PluginInstallationEntrySchema — enterprise fields', () => {
   it('accepts a managed entry with all enterprise fields populated', () => {
     const entry = {
@@ -98,6 +113,10 @@ describe('PluginInstallationEntrySchema — enterprise fields', () => {
     // Schema does not REQUIRE enterprise fields on managed scope — they are
     // populated by the sync layer and may legitimately be missing on read of
     // a corrupted/older entry.
+    //
+    // 日本語
+    // スキーマは managed スコープでも企業向けフィールドを「必須」にはしない — これらは同期層が埋めるもので、
+    // 壊れたエントリや古いエントリを読む場合には欠けていても正当である。
     const entry = {
       scope: 'managed' as const,
       installPath: '/tmp/foo',

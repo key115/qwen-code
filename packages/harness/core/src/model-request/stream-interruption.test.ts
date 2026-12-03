@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: model-request/stream-interruption.ts のテスト。
+// LLM の応答ストリーム（SSE などで少しずつ届く応答）が途中で途切れたとき、
+//   - isResumableStreamFailure:   受信中の通信障害（接続切断・読み取りタイムアウト）か
+//   - isContinuableStreamFailure: 「続きから再試行」してよい一時的な障害か
+//   - describeStreamInterruption: モデルに渡す理由文（機密を含まない定型文）
+// を正しく判定・生成できるかを検証する。core/model-request-execution.ts が再試行の可否判断に使うため、
+// 判定を誤ると「認証エラーなのに何度も再試行する」「一時障害なのに会話が止まる」といった問題になる。
+// 共通の考え方: 明示的な HTTP エラーや意味の分類されたエラーは、cause にソケットエラーがあっても「再開不可」を優先する。
 import { describe, expect, it } from 'vitest';
 import {
   ModelInferenceError,
@@ -18,7 +26,10 @@ import {
   isResumableStreamFailure,
 } from './stream-interruption.js';
 
+// 【補足】isResumableStreamFailure: 「ローカルで受信が中断された」ことだけを再開可能とする判定。
 describe('isResumableStreamFailure', () => {
+  // 【補足】auth/quota_exhausted/server/unknown に分類済みの推論エラーは再開不可。
+  // network 分類でも、cause にソケットのエラーコード（ECONNRESET）があって初めて再開可能になる。
   it('resumes only transport interruptions, not classified inference failures', () => {
     const classified: Array<['auth' | 'quota_exhausted' | 'server' | 'unknown']> = [
       ['auth'],
@@ -34,6 +45,7 @@ describe('isResumableStreamFailure', () => {
       expect(isResumableStreamFailure(error)).toBe(false);
     }
     // network 分类只是不排除；仍要底层 socket code 才能证明是接收中断。
+    // network という分類は「除外しない」だけ。受信中断と証明するには、下層のソケットのエラーコードがさらに必要。
     const network = new ModelInferenceError('read failed', {
       kind: 'network',
       phase: 'after_output',
@@ -42,6 +54,8 @@ describe('isResumableStreamFailure', () => {
     expect(isResumableStreamFailure(network)).toBe(true);
   });
 
+  // 【補足】サーバーが返したエラー本文（qoderApiError）の code が偶然 ECONNRESET 等でも、それは 403 の認証エラーであって
+  // ローカルの通信切断ではないので再開しない（サーバー側の文字列でローカル障害を装えないことの確認）。
   it.each(['ECONNRESET', 'UND_ERR_SOCKET'])(
     'does not treat a server error body mimicking %s as a local interruption',
     (code) => {
@@ -60,6 +74,8 @@ describe('isResumableStreamFailure', () => {
       expect(isResumableStreamFailure(error)).toBe(false);
     },
   );
+  // 【補足】明示的な失敗（HTTP 403 など）が、外側・内側どちらのラッパー（cause チェーン）にあっても再開不可が優先されること。
+  // 3 番目は httpStatus=200 でも status=403 がある場合で、どれか 1 つでも失敗ステータスがあれば不可。
   it.each([
     { status: 403, code: 'ECONNRESET' },
     { httpStatus: 403, phase: 'stream_idle' },
@@ -70,6 +86,7 @@ describe('isResumableStreamFailure', () => {
     expect(isResumableStreamFailure({ ...socket, cause: failure })).toBe(false);
   });
 
+  // 【補足】ソケット切断・読み取りタイムアウト・ストリーム無応答（stream_idle）は、Error の cause に包まれていても再開可能と判定される。
   it.each([
     { code: 'ECONNRESET' },
     { code: 'EPIPE' },
@@ -82,6 +99,7 @@ describe('isResumableStreamFailure', () => {
     );
   });
 
+  // 【補足】自分自身を cause に持つ循環参照で無限ループせず、無関係なエラーや null は再開不可。
   it('terminates cyclic causes and does not resume unrelated errors', () => {
     const error = Object.assign(new Error('unrelated'), { cause: {} });
     error.cause = error;
@@ -90,7 +108,10 @@ describe('isResumableStreamFailure', () => {
   });
 });
 
+// 【補足】isContinuableStreamFailure(error, retryFetchErrors): 途切れた応答を続きとして再試行してよいかの判定。
+// retryFetchErrors はユーザー設定で、通信系エラーの再試行を許すかどうか。
 describe('isContinuableStreamFailure', () => {
+  // 【補足】受信の中断（ストリームが完了前に終了・ソケット切断・タイムアウト）は、retryFetchErrors 設定が true のときだけ続行可能。
   it.each([
     { code: INCOMPLETE_STREAM_CODE },
     { code: 'ECONNRESET' },
@@ -107,6 +128,7 @@ describe('isContinuableStreamFailure', () => {
     expect(isContinuableStreamFailure(error, false)).toBe(false);
   });
 
+  // 【補足】ストリーム途中終了（EOF）の印があっても、明示的な失敗（HTTP ステータスや auth/protocol 分類）があれば続行しない。
   it.each([
     { status: 403 },
     { httpStatus: 503 },
@@ -123,6 +145,8 @@ describe('isContinuableStreamFailure', () => {
     );
   });
 
+  // 【補足】出力開始後（after_output）の server / rate_limited エラーは「一時的」とみなし、retryFetchErrors 設定に関係なく続行する
+  // （ラッパーに包まれていても同じ）。ただし出力前（before_output）の失敗は「続き」の対象が無いので続行しない。
   it.each(['server', 'rate_limited'] as const)(
     'continues classified %s failures independently of retryFetchErrors',
     (kind) => {
@@ -147,6 +171,9 @@ describe('isContinuableStreamFailure', () => {
     },
   );
 
+  // 【補足】ゲートウェイが上流の過負荷を HTTP 400 に包んで返すケース。プロバイダー側の分類（classifyClientError）で
+  // overloaded_error は server（一時的）とされるので続行し、理由文は「上流サービスが一時的に利用不可」になる。
+  // 一方 invalid_request_error は invalid_request に分類され、続行しない。
   it('follows the Provider classification of an upstream overload wrapped as HTTP 400', () => {
     const toFailure = (responseBody: string) => {
       const cause = new ClientError('failed', {
@@ -173,6 +200,7 @@ describe('isContinuableStreamFailure', () => {
     expect(isContinuableStreamFailure(invalid, true)).toBe(false);
   });
 
+  // 【補足】分類が server（一時的）でも、401/402/403/404/413 のように意味が明確な 4xx は終端エラーとして続行しない。
   it.each([401, 402, 403, 404, 413])(
     'keeps HTTP %s terminal under a transient classification',
     (status) => {
@@ -185,6 +213,7 @@ describe('isContinuableStreamFailure', () => {
     },
   );
 
+  // 【補足】終端（再試行しても直らない）分類のエラーは、cause にソケットエラーがあっても、外側を server で包まれても続行しない。
   it.each([
     'auth',
     'quota_exhausted',
@@ -215,6 +244,8 @@ describe('isContinuableStreamFailure', () => {
     },
   );
 
+  // 【補足】外側が一時的（server）でも、内側の原因が終端的なら続行しない:
+  // TLS 証明書エラー、中断（AbortError）、401、プロバイダーがリトライ不可（retryable: false）と明示したもの。
   it.each([
     { code: 'CERT_HAS_EXPIRED' },
     { code: 'ERR_TLS_CERT_ALTNAME_INVALID' },
@@ -237,6 +268,7 @@ describe('isContinuableStreamFailure', () => {
     },
   );
 
+  // 【補足】SSE イベントのサイズ上限超過（ProtocolLimitError）は、再試行しても同じ結果になるため続行しない。
   it('does not continue protocol limits wrapped in a transient failure', () => {
     const cause = new ProtocolLimitError('too large', 'sse_event', 100, 101);
     expect(
@@ -251,6 +283,7 @@ describe('isContinuableStreamFailure', () => {
     ).toBe(false);
   });
 
+  // 【補足】循環参照の cause で無限ループせず、無関係なエラーや null は続行不可。
   it('terminates cycles and rejects unrelated errors', () => {
     const error = Object.assign(new Error('unrelated'), { cause: {} });
     error.cause = error;
@@ -259,6 +292,9 @@ describe('isContinuableStreamFailure', () => {
   });
 });
 
+// 【補足】describeStreamInterruption: モデル向けの中断リマインダーに載せる理由文の生成。
+// エラーメッセージ（URL やトークンを含み得る）は使わず、エラーコード・フェーズ・ステータスから定型文を選ぶので、
+// 'secret' を含む URL がメッセージにあっても理由文には出ないことを各ケースで確認する。%o はオブジェクト表示のプレースホルダー。
 describe('describeStreamInterruption', () => {
   it.each([
     [

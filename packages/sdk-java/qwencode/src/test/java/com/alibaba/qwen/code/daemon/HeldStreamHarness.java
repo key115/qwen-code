@@ -18,7 +18,17 @@ import java.util.concurrent.Executors;
 // 送らず本文を開いたままにする Hosted Harness の模擬実装。モデルのストリームが
 // 滞留している状態を表し、クライアントからは半開きの接続に見える。機能の
 // ネゴシエーションを一か所にまとめるため、各ストリームテストで共有する。
+//
+// 【補足】このファイルの役割: JDK 標準の簡易 HTTP サーバー（com.sun.net.httpserver.HttpServer）で
+// 立てるテスト用の偽 Hosted Harness。HarnessEventStreamCloseTest / HarnessEventStreamPinningTest から使われる。
+// 用意するエンドポイント:
+//   1. /capabilities  … 機能一覧（features, protocolVersions, bootId, capabilityDigest）を返す
+//   2. /session       … セッション作成・接続に成功した応答を返す
+//   3. /session/{id}/events … SSE ヘッダーだけ返し、releaseBodies() まで本文を送らずに待つ
+// 3 によって「イベントが来ないまま読み取りスレッドがブロックし続ける」状況を再現し、
+// close() でブロック中の読み取りを確実に解除できるか、などを検証できる。
 final class HeldStreamHarness {
+    // 【補足】偽サーバーとクライアントで一致させる必要のある固定値（起動 ID・セッション ID・機能 digest 等）。
     static final String BOOT_ID = "11111111-1111-4111-8111-111111111111";
     static final String SESSION_ID = "33333333-3333-4333-8333-333333333333";
     static final String CLIENT_ID = "client-1";
@@ -27,6 +37,7 @@ final class HeldStreamHarness {
             + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     static final String EVENT_EPOCH = "epoch-1";
 
+    // 【補足】events ハンドラーはこのラッチを await() して本文を開いたまま待つ。countDown() で全員が解放される。
     private final CountDownLatch holdStream = new CountDownLatch(1);
     private final HttpServer server;
     private final ExecutorService serverExecutor;
@@ -37,6 +48,8 @@ final class HeldStreamHarness {
         this.serverExecutor = serverExecutor;
     }
 
+    // 【補足】ポート 0（OS が空きポートを割り当てる）で 127.0.0.1 にサーバーを起動する。
+    // ハンドラーはキャッシュ型スレッドプールで動くため、複数ストリームを同時に保持してもサーバー側は詰まらない。
     static HeldStreamHarness start() throws IOException {
         HttpServer server = HttpServer.create(
                 new InetSocketAddress("127.0.0.1", 0), 0);
@@ -102,6 +115,8 @@ final class HeldStreamHarness {
                 + server.getAddress().getPort());
     }
 
+    // 【補足】この偽サーバーに接続する HostedHarnessClient を作る。capabilityDigest を一致させないと
+    // クライアントは機能ネゴシエーションで失敗するため、サーバーと同じ DIGEST を渡す。
     HostedHarnessClient client() {
         return HostedHarnessClient.builder()
                 .baseUri(baseUri())

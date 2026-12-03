@@ -46,6 +46,20 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: 「非公開 CSI セッション（PrivateCsiSession）」に対するガード（防御）の単体テスト。
+// 非公開 CSI セッションは、特定の CSI ボリュームに 1 対 1 で結び付いた managed セッションで、
+//   - 元の（original）Runtime バインディングと、元のセッション ID（UUID）だけが使える
+//   - セッションジャーナルの書き手（writer）権限も元の書き手だけが取得・更新できる
+//   - 一般の API（公開ライフサイクル操作 CLOSE/DELETE、汎用読み出し、通常のセッション解放）からは触れない
+// という制約を持つ。これらを JdbcCsiFilesRetirementGuard などのガードが DB 上で強制していることを確認する。
+// 制約が破れると、別のバインディングや別セッションが同じディスク上の会話履歴を書き換えたり、
+// 退役中に新しい仕事が入り込んだりする恐れがある。
+// 【補足】主なテーブル: ma_session（managed セッション）、ma_session_head（ジャーナルの書き手リース）、
+// ma_runtime_slot（要求キーごとの現役バインディング）、ma_runtime_binding、ma_runtime_session、ma_operation（退役ジャーナル）。
+// 【補足】DB は H2 インメモリに Flyway で本番と同じマイグレーション（db/managed-schema）を適用して作る。
+// このディレクトリはビルド/CI 対象外の保管用ソース（README.md 参照）。
+// 【注意: 実装との差異】retire() が使う beginRetirement は、現行 packages/managed-agent-server では
+// sealForRetirement が常に例外を投げるため成立しない（CSI 退役は廃止済み）。
 class WorkspaceCsiSessionGuardTest {
     private static final String TOKEN = "csi-original-writer-token-for-test";
     private JdbcTemplate jdbc;
@@ -61,6 +75,13 @@ class WorkspaceCsiSessionGuardTest {
     private String sessionId;
     private RuntimeBindingRecord binding;
 
+    // 【補足】共通の前提を組み立てる:
+    //   1. DB 作成と Flyway マイグレーション
+    //   2. CSI 登録（リビジョン 7）、ワークスペース行とアクセス権（actor は OPERATOR）の挿入
+    //   3. PrivateCsiFixture で非公開 CSI セッションを作成し、その session ID を取得
+    //   4. managed エージェントストアから、そのセッション用のプロビジョニング要求（request）を取得
+    //   5. バインディング/セッション/ツール実行のリポジトリとジャーナル（JdbcManagedSessionStore）を用意
+    // この時点ではまだバインディングは作らない（各テストで ready() を呼ぶ）。
     @BeforeEach
     void setUp() {
         var source = new DriverManagerDataSource("jdbc:h2:mem:csi-guard-" + UUID.randomUUID()
@@ -98,6 +119,9 @@ class WorkspaceCsiSessionGuardTest {
         journal = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(jdbc);
     }
 
+    // 【補足】公開 API のライフサイクル操作（CLOSE / DELETE の 2 パターンをパラメーター化テストで実行）は、
+    // 非公開 CSI セッションに対して csi_managed_mutation_unavailable で拒否され、セッション行・操作行・
+    // ジャーナルヘッド・物理所有のいずれも変わらないことを確認する。
     @ParameterizedTest
     @EnumSource(value = StoreModels.OperationKind.class, names = {"CLOSE", "DELETE"})
     void publicLifecycleCannotFenceAnOriginalPrivateCsiSession(StoreModels.OperationKind kind) {
@@ -117,6 +141,8 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(reservations.inspect(registration)).isEqualTo(ownership);
     }
 
+    // 【補足】元のバインディングがまだ無い状態で書き手を取得しようとすると拒否され、
+    // ジャーナルヘッドもバインディングも勝手に作られない。
     @Test
     void missingOriginalBindingRefusesWriterWithoutCreatingAnyNativeAuthority() {
         assertBrokerCode(() -> transaction.execute(status -> acquire()), "csi_original_binding_unavailable");
@@ -124,6 +150,9 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_runtime_binding", Integer.class)).isZero();
     }
 
+    // 【補足】書き手の取得: 1 回目は書き手世代 1、同じ要求の再実行は「再生（replayed）」として同じ結果。
+    // ただしリースが期限切れになったヘッドを取り直す（乗っ取る）ことはできず、通常の封印（sealWriter）も
+    // csi_finalize_required（CSI 専用の確定処理が必要）で拒否。いずれもヘッド行は不変。
     @Test
     void originalWriterCanReplayButNeverTakeOverAnExpiredOrSealedHead() {
         ready();
@@ -139,6 +168,11 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(jdbc.queryForMap("SELECT " + ManagedSchemaProjection.SESSION_HEAD.columns() + " FROM ma_session_head")).isEqualTo(before);
     }
 
+    // 【補足】退役開始（retire）後の挙動:
+    //   - 新しい書き手取得、Runtime セッションの作成・READY 化は runtime_admission_closed で拒否
+    //   - 元の書き手のリース更新は可能だが、期限は退役の清算期限（settlement_deadline_ms）以内に制限される
+    //   - 清算期限を超える更新や、退役が FROZEN 段階に進んだ後の更新は csi_application_continuation_unavailable
+    //   - 物理所有は DRAINING のまま
     @Test
     void settlingClosesNewAdmissionButBoundsOriginalWriterRenewal() {
         ready();
@@ -169,6 +203,9 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(reservations.inspect(registration).phase()).isEqualTo("DRAINING");
     }
 
+    // 【補足】Runtime セッションとして参加できるのは元のセッション ID のものだけ（ランダムな別 UUID は拒否）。
+    // また通常のセッション解放（beginSessionRelease / completeSessionRelease / 直接 RELEASED へ変更）は
+    // csi_finalize_required で拒否され、セッション行と予約は変わらない。
     @Test
     void onlyTheOriginalUuidSessionCanJoinAndOrdinaryReleaseCannotMutateIt() {
         ready();
@@ -187,6 +224,11 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(reservations.inspect(registration)).isEqualTo(reservation);
     }
 
+    // 【補足】セッションが固定（pin）している要求キー、スロットの現役バインディング、履歴の 3 つが一致しないと拒否し、
+    // 代わりの新しい世代のバインディングも作らない:
+    //   1. セッションの runtime_request_key を別値にすると拒否
+    //   2. スロットの現役バインディングを空にすると拒否（バインディング数は 1 のまま）
+    //   3. 元に戻せば、Runtime セッションが RELEASED でも lockManagedSession は元のバインディングを返す
     @Test
     void currentPinSlotAndHistoryMustAgreeAndNoReplacementGenerationIsCreated() {
         ready();
@@ -206,6 +248,8 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(original.bindingId()).isEqualTo(binding.getBindingId());
     }
 
+    // 【補足】requireSessionAdmission（受け入れ済みセッションの再確認）は、既存の READY セッションを読むだけで
+    // 行を変更しない。RELEASED や削除済みなら runtime_session_not_ready で拒否し、作り直しもしない。
     @Test
     void admissionRecheckReadsOnlyExistingReadySessionAndNeverRecreatesIt() {
         ready();
@@ -229,6 +273,8 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_runtime_session", Integer.class)).isZero();
     }
 
+    // 【補足】呼び出し側がキャッシュしていた READY セッションでも、退役開始後に再確認すると
+    // runtime_admission_closed で拒否される（セッション行は不変）。
     @Test
     void cachedAdmissionRecheckRefusesRetirementWithoutChangingSession() {
         ready();
@@ -241,6 +287,8 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(jdbc.queryForMap("SELECT " + ManagedSchemaProjection.RUNTIME_SESSION.columns() + " FROM ma_runtime_session")).isEqualTo(before);
     }
 
+    // 【補足】別の Runtime セッション ID（foreign-session）の履歴が RELEASED で残っているだけでも、
+    // 元のセッションの再受け入れは拒否する（1 つのバインディングに 2 つ目のセッションの痕跡があってはならない）。
     @Test
     void releasedSecondSessionHistoryStillBlocksAdmission() {
         ready();
@@ -255,6 +303,8 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_runtime_session", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】元のバインディング行をコピーし、隔離キー（isolation_key）だけ別物にした RELEASED の第 2 世代を挿入すると、
+    // 書き手更新もバインディング取得も拒否される。別の隔離キーに履歴を「隠して」ガードをすり抜けることを防ぐ。
     @Test
     void originalRequestHistoryCannotHideBehindAnotherIsolationKey() {
         ready();
@@ -279,6 +329,9 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(reservations.inspect(registration)).isEqualTo(reservation);
     }
 
+    // 【補足】旧プロファイル（hosted-workspace-files/1、要求キーの固定なし）のセッションでは、同じ隔離キーのスロットを
+    // 要求キー順に調べて CSI かどうかを判別する。CSI のスロット（"f"×64）がソート順で 4 番目（先頭 2 件より後ろ）に
+    // あっても見逃さず拒否することを確認する。CSI 側を消せば通常どおり書き手を取得できる。
     @Test
     void legacyDiscriminatorCannotMissCsiAfterTheFirstTwoSortedCandidates() {
         ready();
@@ -304,6 +357,8 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(transaction.execute(status -> acquire()).writerGeneration()).isEqualTo(1);
     }
 
+    // 【補足】バインディングが 1 件も無く、スロットにだけ CSI の印（provisioner 種別）が残っている状態でも、
+    // ガードが働いて拒否する（セッション行の is_csi_guard が false でも、スロット側から CSI と判定する）。
     @Test
     void slotOnlyCsiMarkerWithoutAnyBindingStillTakesTheLockedFence() {
         ready();
@@ -316,6 +371,9 @@ class WorkspaceCsiSessionGuardTest {
         assertBrokerCode(() -> transaction.execute(status -> acquire()), "csi_original_binding_unavailable");
     }
 
+    // 【補足】通常（非 CSI）のレガシーセッションでも、3 番目のスロットが CSI バインディングを指すように改ざんされたら
+    // 書き手更新を拒否する（先頭 2 件だけ見て判断しない）。元に戻せば更新できる。
+    // X'74656e616e74' は文字列 "tenant" の 16 進表記（tenant_id はバイナリ列）。
     @Test
     void ordinarySlotReferencesCannotHideForeignCsiAfterTheFirstTwoCandidates() {
         ready();
@@ -348,6 +406,8 @@ class WorkspaceCsiSessionGuardTest {
                 .writerGeneration()).isEqualTo(1);
     }
 
+    // 【補足】CSI セッションの書き手操作は、呼び出し側トランザクションの接続が必須。トランザクション外で
+    // renewWriter を呼ぶと IllegalStateException になり、ヘッド行は変わらない（ロックとガードを同一接続で行うため）。
     @Test
     void privateWriterCannotBorrowAnUnboundConnection() {
         ready();
@@ -362,6 +422,8 @@ class WorkspaceCsiSessionGuardTest {
         assertThat(jdbc.queryForMap("SELECT " + ManagedSchemaProjection.SESSION_HEAD.columns() + " FROM ma_session_head")).isEqualTo(before);
     }
 
+    // 【補足】プロファイルを旧形式に書き換えても旧方式の判定に落ちない（新プロファイル→旧へのすり替え防止）。
+    // 旧プロファイルのまま要求キーの固定だけ外しても拒否される。
     @Test
     void newProfileCannotFallBackToLegacyAndLegacyCannotCarryItsPin() {
         ready();
@@ -371,6 +433,8 @@ class WorkspaceCsiSessionGuardTest {
         assertBrokerCode(() -> transaction.execute(status -> acquire()), "csi_original_binding_unavailable");
     }
 
+    // 【補足】汎用の読み出し（ToolPublicationRetentionStore.read）は、非公開 CSI セッションに対して拒否し、
+    // 読み出しリース（ma_read_lease）やテナントガードを作らない。プロファイルを書き換えた後（要求キーの固定は残る）でも同様。
     @Test
     void genericReadRefusesOriginalPrivateSessionEvenAfterProfileChangesWithPinRetained() {
         var source = jdbc.getDataSource();
@@ -390,16 +454,19 @@ class WorkspaceCsiSessionGuardTest {
         }
     }
 
+    // 【補足】元のセッションのジャーナル書き手（writer）をリース 60 秒で取得するヘルパー。
     private ManagedSessionStoreModels.WriterGrant acquire() {
         return journal.acquireWriter("tenant", sessionId, TOKEN,
                 new ManagedSessionStoreModels.AcquireWriterRequest("workspace", "writer", 60_000L));
     }
 
+    // 【補足】元のバインディングに参加させる Runtime セッション候補（ACQUIRING）を作る。
     private RuntimeSessionRecord candidate(String runtimeId) {
         return new RuntimeSessionRecord(new RuntimeSession(sessionId, runtimeId, "bootstrap", request.getScope()),
                 binding.getBindingId(), binding.getGeneration(), RuntimeSessionRecord.State.ACQUIRING, 0, Instant.now());
     }
 
+    // 【補足】元のバインディングを作成 → 操作リース取得 → CSI 予約 → アテステーション（READY 化）まで進める。
     private void ready() {
         binding = bindings.findOrCreate(request);
         binding = bindings.claimOperation(binding.getBindingId(), "operator", Duration.ofSeconds(120));
@@ -411,10 +478,12 @@ class WorkspaceCsiSessionGuardTest {
         binding = bindings.compareAndSet(binding, binding.withAttestation(lease, handle, Instant.now(), Instant.now()));
     }
 
+    // 【補足】元のバインディングの CSI 退役を開始する（封印して DRAINING にする）。
     private void retire() {
         reservations.beginRetirement(registration, bindings, binding, reservation, UUID.randomUUID().toString());
     }
 
+    // 【補足】Broker 層の例外（RuntimeBrokerException）と、API 層の例外（ManagedAgentException）でエラーコードを確認するヘルパー。
     private static void assertBrokerCode(Runnable action, String code) {
         assertThatThrownBy(action::run).isInstanceOfSatisfying(RuntimeBrokerException.class,
                 error -> assertThat(error.getCode()).isEqualTo(code));

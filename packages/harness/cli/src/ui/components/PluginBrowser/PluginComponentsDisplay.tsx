@@ -15,6 +15,11 @@
 // プラグインが提供するリソースの個別の名前を表示する。
 // 種類と件数をまとめて表示するだけでなく、コマンド、エージェント、スキルの各ディレクトリを非同期で読んで各リソースの名前を示す。
 
+// 【補足】このファイルの役割: プラグイン詳細画面の「Components:」欄。プラグインが提供する
+// スラッシュコマンド・サブエージェント・スキル・フック・MCP サーバー・出力スタイルの名前を一覧表示する。
+// - 呼び出し元: InstalledPluginsView.tsx の plugin-details 表示。
+// - ファイルシステムを node:fs/promises（Promise ベースの非同期 API）で読むため、表示まで少し時間がかかる。
+// - 読み取り失敗（ディレクトリがない等）はすべて空配列として扱い、画面をエラーで止めない。
 import type React from 'react';
 import { useState, useEffect } from 'react';
 import { Box, Text } from 'ink';
@@ -87,6 +92,8 @@ async function getCommandNamesFromDir(
     // same directory; subdirectories are unaffected.
     // 実行時と同様に、SKILL.md があれば同じディレクトリの他の .md ファイルを隠す。
     // サブディレクトリには影響しない。
+    // 【補足】displayBase は deriveCommandName（core 側）が返す表示用の名前（例: foo:bar）。
+    // 実際のコマンド登録と同じ関数を使うことで、一覧と / メニューで名前が食い違わないようにしている。
     const mdToProcess = skillEntry ? [skillEntry] : mdFiles;
     for (const entry of mdToProcess) {
       const full = path.join(currentDir, entry.name);
@@ -112,6 +119,8 @@ async function getCommandNamesFromDir(
   }
 }
 
+// 【補足】SKILL.md 先頭のフロントマター（--- で囲まれた YAML 風メタデータ）から `name:` の値を取り出す。
+// 前後の引用符は外す（例: name: "my-skill" → my-skill）。見つからなければ fallbackName（ディレクトリ名）を返す。
 async function getSkillNameFromFile(
   filePath: string,
   fallbackName: string,
@@ -203,6 +212,8 @@ function collectPaths(
   conventionPath: string | undefined,
   manifestPaths: string[] | undefined,
 ): string[] {
+  // 【補足】規約上の既定ディレクトリ（例: <plugin>/commands）と、マニフェスト（plugin.json）で追加指定された
+  // ディレクトリを合わせる。相対パスはプラグインのルート基準で絶対パスにし、重複は除く。
   const paths: string[] = [];
   if (conventionPath) paths.push(conventionPath);
   if (manifestPaths) {
@@ -223,6 +234,8 @@ function collectPaths(
 async function resolveComponents(
   plugin: LoadedPlugin,
 ): Promise<ResolvedComponents> {
+  // 【補足】種類ごとに名前を集め、includes で重複を除いて追加する。ディレクトリは順番に await で読む（直列）。
+  // フックと MCP サーバーはファイルではなく、読み込み済みの設定オブジェクトのキーから名前を取る。
   const result: ResolvedComponents = {
     commands: [],
     agents: [],
@@ -335,6 +348,9 @@ export function PluginComponentsDisplay({
 }: PluginComponentsDisplayProps): React.JSX.Element | null {
   const [components, setComponents] = useState<ResolvedComponents | null>(null);
 
+  // 【補足】plugin が変わるたびに非同期で読み直す。cancelled フラグで、古いプラグインの結果が
+  // 遅れて届いても上書きしないようにしている（画面を閉じた後の setState も防ぐ）。
+  // 何もコンポーネントがなければ null を返し、「Components:」欄自体を表示しない。
   useEffect(() => {
     let cancelled = false;
     void resolveComponents(plugin).then((resolved) => {

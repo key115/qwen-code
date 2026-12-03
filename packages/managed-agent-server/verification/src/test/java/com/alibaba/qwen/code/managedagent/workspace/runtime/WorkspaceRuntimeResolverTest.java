@@ -22,6 +22,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: WorkspaceRuntimeResolver の「外部ストレージ（external storage）」上のワークスペース
+// に関する単体テスト。Resolver はセッション ID から、ランタイムを動かすスコープ（RuntimeScope: テナント・
+// ワークスペース・世代・cwd・プロファイル・隔離クラス）を解決し、同時に権限（authority）チェックを行う。
+// 外部ストレージは ExternalStorageRegistry に登録されたマウントを使い、cwd は登録された worker 側パスになる。
+// 拒否時は HTTP 409 / workspace_unavailable / 再試行不可 の RuntimeBrokerException を投げるのが仕様（refused() で検査）。
+// モック: セッションストア・実行権限ストア・登録レジストリをすべてモックにし、setUp で「外部ワークスペースに
+// 紐づく session」を用意している。
 class WorkspaceRuntimeResolverTest {
     private final AgentStateStore sessions = mock(AgentStateStore.class);
     private final JdbcWorkspaceExecutionStore authority = mock(JdbcWorkspaceExecutionStore.class);
@@ -41,6 +48,8 @@ class WorkspaceRuntimeResolverTest {
         when(registrations.find("tenant", "workspace")).thenReturn(Optional.of(registration("workspace")));
     }
 
+    // 【補足】正常系。登録済みマウントの worker 側パス（/worker/registered-root）が cwd になり、
+    // 認可は外部用の authorizeExternal() で行われ、通常の authorize() は呼ばれないことを確認する。
     @Test
     void externalScopeUsesRegisteredMountAndAuthorizesSavedSession() {
         var resolved = resolver().resolve("session");
@@ -55,6 +64,8 @@ class WorkspaceRuntimeResolverTest {
         verify(authority, never()).authorize(session);
     }
 
+    // 【補足】外部ワークスペースではフック（hook）実行を許可しない。認可やレジストリ参照より前に拒否されること
+    // （＝余計な副作用を起こさないこと）を確認する。
     @Test
     void externalHooksAreRefusedBeforeAuthorizationOrRegistrationLookup() {
         refused(() -> resolver().resolveHook("session", null));
@@ -62,6 +73,7 @@ class WorkspaceRuntimeResolverTest {
         verifyNoInteractions(registrations);
     }
 
+    // 【補足】拡張機能（extensions / managed extensions）が有効な設定でも、外部ワークスペースでは使えないので拒否される。
     @Test
     void externalManagedExtensionsAreRefusedEvenWhenExtensionsAreConfigured() {
         properties.getExtensions().setEnabled(true);
@@ -71,6 +83,8 @@ class WorkspaceRuntimeResolverTest {
         verifyNoInteractions(registrations);
     }
 
+    // 【補足】レジストリが返した登録が別のワークスペース（other-workspace）を指していたら拒否する。
+    // 他人のストレージを誤ってマウントしないための防御。
     @Test
     void externalRegistrationCannotResolveAnotherWorkspace() {
         when(registrations.find("tenant", "workspace")).thenReturn(Optional.of(registration("other-workspace")));

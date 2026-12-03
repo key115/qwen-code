@@ -15,6 +15,15 @@ import {
   type SpawnedDaemon,
 } from '../../../../integration-tests/cli/_daemon-harness.js';
 
+// 【補足】このファイルの役割: 入力履歴（過去に送信したプロンプトを ↑↓ で呼び出す機能）がワークスペース単位で
+// 複数クライアント間に共有されることを検証する Playwright E2E テスト。
+// モバイル端末で履歴パネルを開いたまま、別のデスクトップクライアントからプロンプトを送信すると、
+// モバイル側の履歴がその場で更新され、デーモンのファイルにも永続化されることを確認する。
+// 特徴: 本物のデーモン（ビルド済みの dist/cli.js）を spawnDaemon() で起動し、LLM と通信する ACP 子プロセスだけを
+// integration-tests/fixtures/mock-acp-child/agent.mjs のモックに差し替える。事前に npm run bundle が必要。
+// SDK の DaemonClient / DaemonSessionClient（@qwen-code/sdk）でセッションを作り、ブラウザーは
+// live-input-history-harness.html（E2E 用ハーネスページ）でそのセッションに接続する。
+
 const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 const token = 'shared-input-history-test';
 const editorSelector =
@@ -24,9 +33,18 @@ let root: string;
 let workspace: string;
 
 // Only the ACP model child is replaced; HTTP, SSE and history files are real.
+// （差し替えるのは ACP（Agent Client Protocol）のモデル子プロセスだけで、HTTP・SSE・履歴ファイルは本物）
 test.skip(process.platform === 'win32', 'Daemon harness requires POSIX');
 test.setTimeout(120_000);
 
+// 【補足】全テストの前に 1 回だけ実行する準備:
+// 1. 一時ディレクトリ（realpath でシンボリックリンクを解決した実パス）に workspace と home を作り、
+//    フォルダー信頼（folderTrust）を有効にした settings.json を置く。
+// 2. 環境変数の QWEN_ / OPENAI_ / ANTHROPIC_ / AWS_ 系を除外（envDrop）して、開発者の実 API キー等が漏れ込まないようにする。
+// 3. Web Shell の origin からのアクセスを許可（--allow-origin）し、シェル実行も有効にしてデーモンを起動する。
+// 4. MOCK_ACP_PROMPT_DELAY_MS でモック応答を 500ms 遅らせ、実行中状態も現実的に再現する。
+// 5. ワークスペースを信頼済みにする（未信頼だとプロンプトを受け付けない）。
+// 引数の `browserName: _browserName` は未使用だが、Playwright が第 2 引数 testInfo を渡すためにフィクスチャの分割代入が必要なので置いている（【推測】）。
 test.beforeAll(async ({ browserName: _browserName }, testInfo) => {
   root = await realpath(
     await mkdtemp(join(tmpdir(), 'qwen-shared-input-history-')),
@@ -77,8 +95,10 @@ test.afterAll(async () => {
   }
 });
 
+// 【補足】入力欄は環境により CodeMirror（.cm-content）か textarea のどちらかになるため、両方に対応するセレクターを使う。
 const editor = (page: Page) => page.locator(editorSelector).first();
 
+// 【補足】入力欄の中身が期待値になるまで待つ。textarea なら value、CodeMirror なら textContent を読む。
 async function expectEditorText(locator: Locator, text: string) {
   await expect
     .poll(() =>
@@ -98,6 +118,8 @@ async function writeDraft(page: Page, text: string) {
   await editor(page).pressSequentially(text);
 }
 
+// 【補足】下書きを書いて送信し、デーモンが POST .../prompt を受理（200/202 と promptId）したことまで確認する。
+// waitForResponse は送信より前に仕掛けておく（後から待つと応答を取り逃すため）。
 async function submit(page: Page, text: string) {
   const admitted = page.waitForResponse(
     (response) =>
@@ -113,6 +135,15 @@ async function submit(page: Page, text: string) {
   });
 }
 
+// 【補足】検証の流れ:
+// 1. SDK クライアントでセッションを作り、シェルコマンドを 1 回実行（シェル実行は入力履歴に入らないことの前提づくり）。
+// 2. モバイル（Pixel 7）で、localStorage に未同期のローカル履歴 'local-only-pending' を入れた状態で開き、
+//    下書きを入力してから「Input history」パネルを開く（この時点で 1 件）。
+// 3. 別ページ（デスクトップ）から 2 回送信すると、開いたままのモバイルの履歴が新しい順に更新される。
+// 4. パネルを閉じると下書きが復元され、↑↓ ボタンで共有履歴を辿って、最後に下書きへ戻れる。
+// 5. 入力行の履歴ボタンからも同じ履歴を直接開ける。
+// 6. デーモンの /workspace/input-history には送信された 2 件だけが古い順に永続化されている
+//    （ローカル専用の項目や下書きはサーバーに送られない）。
 test('refreshes an open mobile history from another desktop client @smoke', async ({
   browser,
   baseURL,
@@ -186,6 +217,7 @@ test('refreshes an open mobile history from another desktop client @smoke', asyn
     await expectEditorText(editor(mobile), 'draft-not-submitted');
 
     // Touch editing-row Up/Down buttons also page shared history and restore the draft.
+    // （タッチ用の入力行にある上下ボタンでも共有履歴をたどれ、最後は下書きに戻る）
     const mobileUp = mobile.locator('[data-web-shell-mobile-caret-up]');
     const mobileDown = mobile.locator('[data-web-shell-mobile-caret-down]');
     await mobileUp.click();
@@ -199,6 +231,7 @@ test('refreshes an open mobile history from another desktop client @smoke', asyn
 
     // The editing-row entry reaches the same shared history in one tap,
     // without opening the Add drawer first.
+    // （入力行の履歴ボタンなら、先に「追加（Add）」ドロワーを開かなくても 1 タップで同じ共有履歴に届く）
     await mobile.locator('[data-web-shell-mobile-history]').click();
     await expect(historyEntries).toHaveCount(3);
     await expect(historyPanel).toContainText('desktop-followup');

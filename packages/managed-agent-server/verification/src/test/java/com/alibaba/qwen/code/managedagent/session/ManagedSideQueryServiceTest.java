@@ -21,6 +21,14 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
+// 【補足】このファイルの役割: ManagedSideQueryService（サイドクエリ = メインの会話ターンとは別に、会話について
+// 横から短く質問する "btw" 質問などを Harness に実行させる仕組み）の単体テスト。
+// 検証の観点は主に 3 つ:
+//   1. ディスパッチ時は DB で取得した claim（処理権）に紐づく凍結入力を送り、Session 自体には接続しない
+//   2. 冪等な再送（replay）や機能無効時は Harness を呼ばずに記録済み結果を返す
+//   3. reconcile()（定期的な後始末）で、提供側（Harness 上の実処理）が本当に止まるまで接続を保持し、
+//      一時的な DB/通信エラーでは健全なクエリを中断しない
+// DB 側 ManagedSideQueries と HarnessConnector/SideQueryTarget は Mockito の mock。
 class ManagedSideQueryServiceTest {
     private final ManagedSideQueries queries = mock(ManagedSideQueries.class);
     private final HarnessConnector harness = mock(HarnessConnector.class);
@@ -32,6 +40,9 @@ class ManagedSideQueryServiceTest {
     private ManagedSideQueryService service;
     private ExecutorService executor;
 
+    // 【補足】各テスト前の共通準備。機能フラグ・セッションストア・Harness トークンを有効にし、
+    // 「受け付け（admit）→ claim 取得 → 凍結入力（frozen）の読み出し → submit」がすべて成功する正常系を mock で組む。
+    // executor は mock にして execute() に渡された Runnable をその場で実行させ、非同期処理を同期的に検証できるようにしている。
     @BeforeEach
     void setup() {
         properties.setSideQueriesEnabled(true);
@@ -58,6 +69,10 @@ class ManagedSideQueryServiceTest {
         service = new ManagedSideQueryService(queries, properties, harness, executor);
     }
 
+    // 【補足】Harness へ送る本文（submit の引数）を ArgumentCaptor で捕まえ、
+    // 凍結入力のモデル設定ダイジェストと、結果を書き戻す内部 Store API の URL（Session ID・クエリ ID 入り）が入っていることを確認する。
+    // また createOrLoad()（Session を Harness に読み込む＝接続する処理）を呼ばないこと、
+    // 実行中の target を閉じないことを確認する。サイドクエリでメインの Session を接続すると、本来のターン処理と衝突するため。
     @Test
     void dispatchUsesClaimScopedInputAndNeverAttachesTheSession() {
         service.create("tenant", "actor", "session", request);
@@ -71,6 +86,7 @@ class ManagedSideQueryServiceTest {
         verify(target, never()).close();
     }
 
+    // 【補足】admit が replayed=true（同じ冪等キーで既に受け付け済み）を返したら、Harness の準備すら行わない。
     @Test
     void replayNeverRedispatches() {
         when(queries.admit("tenant", "actor", "session", request, true))
@@ -79,6 +95,9 @@ class ManagedSideQueryServiceTest {
         verify(harness, never()).prepareSideQuery();
     }
 
+    // 【補足】submit が例外を投げた＝Harness に届いたか不明（uncertain）な場合、再送はせず（submit は 1 回のみ）、
+    // DB 上のクエリを side_query_dispatch_interrupted で中断扱いにし、提供側が非アクティブになったのを確認してから閉じる。
+    // 不明なまま再送すると、Harness 側で同じクエリが二重実行される恐れがある。
     @Test
     void uncertainDispatchIsInterruptedAndOnlyObserved() {
         when(target.submit(any())).thenThrow(new IllegalStateException("uncertain"));
@@ -90,6 +109,8 @@ class ManagedSideQueryServiceTest {
         verify(target).close();
     }
 
+    // 【補足】DB 上は cancelled でも、Harness 側がまだ active=true の間は target を閉じない。
+    // 2 回目の reconcile で active=false になって初めて close() する（実処理が終わる前に接続を捨てない）。
     @Test
     void cancelledProviderRetainsConnectorUntilItActuallySettles() {
         service.create("tenant", "actor", "session", request);
@@ -101,6 +122,8 @@ class ManagedSideQueryServiceTest {
         verify(target).close();
     }
 
+    // 【補足】機能フラグを無効にしても、admit は「新規生成不可（false）」で呼ばれ、既に完了済みの結果は再送として返せる。
+    // Harness の準備は行わない。
     @Test
     void disablingAdmissionStillReplaysCompletedResults() {
         properties.setSideQueriesEnabled(false);
@@ -111,6 +134,9 @@ class ManagedSideQueryServiceTest {
         verify(harness, never()).prepareSideQuery();
     }
 
+    // 【補足】executor が満杯などで投入を拒否（RejectedExecutionException）した場合、
+    // submit/status/cancel はどれも呼ばれず、target は 1 回だけ閉じられ、DB 上のクエリは中断扱いになる。
+    // close() 後に二重に閉じないことも times(1) で確認している（実行情報がマップから取り除かれている）。
     @Test
     void rejectedDispatchReleasesAndRemovesItsExecution() {
         doThrow(new RejectedExecutionException()).when(executor).execute(any());
@@ -123,6 +149,9 @@ class ManagedSideQueryServiceTest {
         verify(queries).interrupt("tenant", "session", "query", "side_query_dispatch_interrupted");
     }
 
+    // 【補足】Session やクエリが削除されて DB 読み出し・中断がともに 404 になっても、Harness 側の実処理が
+    // 終わるまでは接続を保持し、その間は cancel を送り続ける（2 回の reconcile で 2 回 cancel）。
+    // 先に接続を捨てると、Harness 上で処理が走り続けているのを観測・停止できなくなる。
     @Test
     void deletedQueryStillRetainsWorkUntilTheProviderSettles() {
         service.create("tenant", "actor", "session", request);
@@ -138,6 +167,8 @@ class ManagedSideQueryServiceTest {
         verify(target, times(2)).cancel(any(), any());
     }
 
+    // 【補足】DB の期限切れ処理（reconcileExpired）が失敗しても、同じ reconcile 内で Harness の状態監視は続け、
+    // 非アクティブになった target を閉じることを確認する。
     @Test
     void failedExpirySweepDoesNotStopObservingPhysicalWork() {
         service.create("tenant", "actor", "session", request);
@@ -147,6 +178,7 @@ class ManagedSideQueryServiceTest {
         verify(target).close();
     }
 
+    // 【補足】DB 読み出しが一時的に失敗（デッドロックによるロールバック等）しても、健全なクエリを中断・キャンセルしない。
     @Test
     void transientReconcileReadDoesNotInterruptAHealthyQuery() {
         service.create("tenant", "actor", "session", request);
@@ -161,6 +193,7 @@ class ManagedSideQueryServiceTest {
         verify(target, never()).cancel(any(), any());
     }
 
+    // 【補足】Harness への状態照会が一時的に失敗（接続リセット等）しても、健全なクエリを中断・キャンセルしない。
     @Test
     void transientStatusProbeDoesNotInterruptAHealthyQuery() {
         service.create("tenant", "actor", "session", request);
@@ -172,6 +205,7 @@ class ManagedSideQueryServiceTest {
         verify(target, never()).cancel(any(), any());
     }
 
+    // 【補足】テスト用ヘルパー: 指定状態（preparing / running / cancelled / completed など）のクエリ表現を作る。
     private Query query(String state) {
         return new Query("query", "session", "btw", "manual", "question", state, null,
                 prefix, 1, "", Map.of(), null, 1, 1, System.currentTimeMillis() + 300_000);

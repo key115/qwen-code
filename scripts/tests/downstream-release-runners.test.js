@@ -3,6 +3,11 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: リリース系 GitHub Actions ワークフロー（.github/workflows/*.yml）を YAML として
+// パースし、「どのジョブがどのランナー（runs-on）で動くか」と「事前準備（preflight）ステップの形」を固定する
+// メタテスト。リリース用の専用セルフホストランナー群（ecs-qwen-release-host）を変数
+// ECS_RELEASE_HOST_RUNNER_ENABLED でオプトインし、無効時やフォークでは GitHub ホストランナーに戻ることを確認する。
+// AGENTS.md の「CI 定義を変えたら scripts/tests のメタテストも更新する」ルールの対象ファイル。
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
@@ -10,6 +15,8 @@ import { parse } from 'yaml';
 const workflow = (name) =>
   parse(readFileSync(`.github/workflows/${name}.yml`, 'utf8'));
 // Architecture-free jobs can use either reserved ARM64 or x64 slots.
+// CPU アーキテクチャに依存しないジョブは、予約済みの ARM64 枠と x64 枠のどちらでも使える。
+// 【補足】[ワークフローファイル名, ジョブ ID] の組の一覧。
 const routes = [
   ['release-vscode-companion', 'prepare'],
   ['release-vscode-companion', 'build'],
@@ -20,6 +27,9 @@ const routes = [
   ['release-chrome-extension', 'publish'],
   ['build-and-publish-image', 'build-and-push-to-ghcr'],
 ];
+// 【補足】各リリースジョブの先頭に置くべきインライン事前準備スクリプトの「正解」全文。
+// gh api で実行中コミット（WORKFLOW_SHA）の .github/scripts/ からスクリプトを最大 3 回の再試行で取得し、
+// ランナー準備・Node 22 であることの確認・ディスク残量チェックを行う。文字列完全一致で比較する。
 const canonicalPreflightBootstrap = `set -euo pipefail
 bootstrap=$(mktemp -d "\${RUNNER_TEMP:?}/release-bootstrap.XXXXXX")
 trap 'rm -rf -- "$bootstrap"' EXIT
@@ -38,6 +48,8 @@ bash "$bootstrap/prepare-release-runner.sh"
 node -e 'if (Number(process.versions.node.split(".")[0]) !== 22) throw new Error("Release hosts require Node 22")'
 bash "$bootstrap/check-disk-floor.sh" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"`;
 
+// 【補足】ステップが上記の事前準備ステップそのものか（セルフホスト時のみ実行・runner.temp で実行・
+// トークンと SHA を env で渡す、など）を判定する述語。`?.` はオプショナルチェーンで、step が undefined でも例外にならない。
 const isInlinePreflight = (step) =>
   step?.uses === undefined &&
   step?.if === "${{ runner.environment == 'self-hosted' }}" &&
@@ -48,6 +60,7 @@ const isInlinePreflight = (step) =>
   step?.run === canonicalPreflightBootstrap;
 
 // The VSCode build is a matrix: only the universal leg is architecture-free.
+// VSCode 拡張のビルドはマトリクス構成で、アーキテクチャ非依存なのは universal の脚（leg）だけ。
 const matrixLeg = (file, id) =>
   file === 'release-vscode-companion' && id === 'build';
 
@@ -62,6 +75,10 @@ describe('downstream release pool', () => {
         matrix = { os: 'ubuntu-latest', universal: true },
       ) =>
         // Evaluate these fixed repository expressions for the supported routing cases.
+        // リポジトリに固定で書かれたこれらの式を、サポートするルーティングの各ケースについて評価する。
+        // 【補足】runs-on の `${{ ... }}` の中身（slice(3, -2) で外側を剥がす）を JavaScript の式として
+        // Function コンストラクタで評価し、github / vars / matrix / fromJSON を偽の値で与えている。
+        // GitHub Actions の式構文が JS とほぼ同じ（&&, ||, 文字列比較）であることを利用した簡易評価器。
         Function(
           'github',
           'vars',
@@ -87,6 +104,8 @@ describe('downstream release pool', () => {
       if (matrixLeg(file, id)) {
         // Native legs keep their own platforms, including the linux-x64 one:
         // it resolves native dependencies for the host it builds on.
+        // ネイティブの脚は linux-x64 を含めて各自のプラットフォームを保つ:
+        // ビルドするホスト向けにネイティブ依存を解決するためである。
         for (const os of ['windows-latest', 'macos-latest', 'macos-15-intel'])
           expect(
             route('true', 'QwenLM/qwen-code', { os, universal: false }),
@@ -98,6 +117,8 @@ describe('downstream release pool', () => {
           }),
         ).toBe('ubuntu-latest');
       }
+      // 【補足】事前準備ステップは先頭（GHCR イメージのジョブだけは 2 番目）にあり、
+      // セルフホスト時は setup-node をスキップする（ランナーに Node 22 が用意済みのため）ことを確認する。
       const init = job.steps.findIndex(isInlinePreflight);
       expect(init).toBe(id === 'build-and-push-to-ghcr' ? 1 : 0);
       for (const setup of job.steps.filter((s) =>
@@ -114,6 +135,13 @@ describe('downstream release pool', () => {
   // (which downloads the entire ~100 MB repository archive during Set up job).
   // Instead, every routed job runs the exact same inline bootstrap in
   // runner.temp to fetch the pinned scripts at github.workflow_sha via gh api.
+  //
+  // 日本語
+  // 事前準備は actions/checkout より前にワークスペースを消去するので、'./' のローカルアクション
+  // （GITHUB_WORKSPACE 基準で解決され、先にチェックアウトが必要）は使えず、'$/' の自リポジトリアクション
+  // （Set up job の間にリポジトリ全体の約 100 MB のアーカイブをダウンロードする）も使ってはならない。
+  // 代わりに、ルーティングされた全ジョブが runner.temp でまったく同じインラインのブートストラップを実行し、
+  // gh api で github.workflow_sha に固定されたスクリプトを取得する。
   it('runs the shared inline preflight from the running commit, before checkout', () => {
     for (const [file, id] of [
       ...routes,
@@ -148,6 +176,8 @@ describe('downstream release pool', () => {
     // These execute a hardcoded linux-amd64 ossutil, so they cannot ride the
     // architecture-free routes. Their migration to the reserved x64 slot is
     // separate from this change.
+    // これらはハードコードされた linux-amd64 版 ossutil を実行するため、アーキテクチャ非依存のルートには乗れない。
+    // 予約済み x64 枠への移行はこの変更とは別に行う。
     for (const [file, id] of [
       ['sync-release-to-oss', 'sync'],
       ['sync-desktop-to-oss', 'sync'],
@@ -160,6 +190,8 @@ describe('downstream release pool', () => {
     }
   });
 
+  // 【補足】セルフホストランナーはジョブ間でマシンが使い回されるため、git/npm/docker/gh の設定や認証情報が
+  // 次のジョブへ残らないよう、各ツールの設定ディレクトリを一時領域に向ける環境変数が設定されていることを確認する。
   it('isolates persistent tool and credential state', () => {
     const script = readFileSync(
       '.github/scripts/prepare-release-runner.sh',
@@ -176,6 +208,9 @@ describe('downstream release pool', () => {
   });
 });
 
+// 【補足】SDK リリースは「ビルド（build-sdk、セルフホスト）」と「公開（release-sdk、GitHub ホスト。npm の
+// provenance（出所証明）付き公開はホストランナーが必要）」の 2 ジョブに分かれる。成果物の受け渡しと、
+// ECS ビルド失敗時にホスト側で黙って再ビルドしないことを検証する。
 describe('SDK build/publish handoff', () => {
   const jobs = workflow('release-sdk').jobs;
   const builder = jobs['build-sdk'];
@@ -187,6 +222,8 @@ describe('SDK build/publish handoff', () => {
     // The builder's label is a literal array rather than a switched
     // expression, so the arch-free contract needs its own assertion: the
     // pool has both architectures and this job only bundles with Node.
+    // ビルダーのラベルは条件で切り替わる式ではなくリテラルの配列なので、アーキテクチャ非依存という
+    // 約束には専用のアサーションが要る: プールには両アーキテクチャがあり、このジョブは Node でバンドルするだけである。
     expect(builder['runs-on']).toEqual([
       'self-hosted',
       'linux',
@@ -209,6 +246,8 @@ describe('SDK build/publish handoff', () => {
       "${{ needs.build-sdk.result != 'success' }}",
     );
   });
+  // 【補足】公開ジョブがビルドジョブと同じソース SHA・同じ成果物 ID を使うこと、テスト後に CLI を元に戻してから
+  // パックすること、npm publish が --ignore-scripts --provenance 付きで integrity を確認することを検証する。
   it('pins source and artifact identity and restores the chosen CLI after tests', () => {
     expect(
       publisher.steps.find((s) => s.name === 'Checkout').with.ref,
@@ -239,6 +278,8 @@ describe('SDK build/publish handoff', () => {
   });
 });
 
+// 【補足】音声キャプチャのネイティブ prebuild（audio-capture-prebuilds.yml）のランナー選択と、
+// Linux バイナリを古い glibc のコンテナでビルドする（新しいホストの glibc に依存させない）ことを検証する。
 describe('audio release slots', () => {
   const audio = workflow('audio-capture-prebuilds');
   const release = workflow('release');

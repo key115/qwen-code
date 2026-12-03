@@ -15,17 +15,41 @@
 //!
 //! 往復する呼び出しごとの厳密なタイムアウトは4秒。
 
+// 【補足】このファイルの役割:
+// Windows 版 cua-driver（AI エージェントが PC を操作するためのドライバー）の互換性（parity）チェック。
+// 稼働中のデーモンへ名前付きパイプ経由で `get_cursor_position` を呼び出し、返ってくる文言や JSON の形が
+// 参照実装である macOS 版（Swift 製）と一致するかを assert! で確かめる。
+// 実行方法: 先に `qwen-cua-driver serve` でデーモンを起動してから
+//   cargo run -p platform-windows --example <このファイル名（拡張子なし）>
+// assert! が失敗すると panic してプロセスが異常終了する（JUnit のテスト失敗に相当）。
+// cargo test ではビルドされるだけで実行されないため、Windows 実機で人が実行して確認する前提。
+// サーバー側: packages/cua-driver/rust/crates/cua-driver/src/serve.rs（パイプの待ち受け）、
+// ツール本体: packages/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs。
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 fn main() {
+    // 【補足】デーモンが待ち受ける Windows の名前付きパイプ（named pipe）を、通常のファイルとして
+    // 読み書き両用で開く。`r"..."` は raw 文字列（バックスラッシュをエスケープしない）。
+    // デーモンが起動していなければ open が失敗し、expect により即座に panic する。
+    // 1 本の接続で複数の要求を順に送れる（サーバーは改行ごとに 1 要求として読み続ける）。
     let mut pipe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(r"\\.\pipe\qwen-cua-driver")
         .expect("open pipe — start daemon first");
 
+    // 【補足】req は「JSON を 1 行送り、応答を 1 行受け取る」最小限のクライアント。
+    // 1. 要求 JSON の末尾に改行を付けて書き込む（プロトコルは改行区切りの JSON）。
+    // 2. 読み取ったバイトを out に追記し、改行が含まれた時点で 1 応答の受信完了とみなす。
+    // 3. read が 0 バイト（相手が切断）なら打ち切る。4 秒の期限を過ぎていたら panic で失敗させる。
+    // 応答は {"ok":true,"result":...} または {"ok":false,"error":"..."} の形。
+    // Rust は関数の中に関数を定義できる（外側の変数は捕捉しない点が Java のラムダと異なる）。
+    // 本番用の同期クライアントは crates/cua-driver-core/src/daemon.rs にあり、ここは依存を増やさない簡易版。
+    // 【注意: 実装との差異】ファイル冒頭では「厳密なタイムアウト」とあるが、read はブロッキング呼び出しなので、
+    // デーモンが何も返さないまま接続を保つと read から戻らず、期限の判定に到達しない。
+    // 期限が効くのは「少しずつ届いているが改行がなかなか来ない」場合だけ。
     fn req(p: &mut std::fs::File, json: &str) -> String {
         p.write_all(format!("{json}\n").as_bytes()).unwrap();
         p.flush().ok();
@@ -62,6 +86,8 @@ fn main() {
 
     // Parse "✅ Cursor at (X, Y)" by hand — no regex crate dependency.
     // 正規表現クレートに依存せず、「✅ Cursor at (X, Y)」を直接解析する。
+    // 【補足】手順: 接頭辞 "✅ Cursor at (" と末尾の ")" を取り除き、", " で x と y に分けて整数に変換する。
+    // strip_prefix / strip_suffix は一致しなければ None を返すので、unwrap_or_else で失敗内容を示して panic する。
     let stripped = text
         .strip_prefix("✅ Cursor at (")
         .and_then(|s| s.strip_suffix(')'))
@@ -92,6 +118,7 @@ fn main() {
     // and our local call).
     // 念のため、その時点のネイティブ GetCursorPos の結果とも比較する。デーモンを呼んで
     // からローカルで取得するまでにカーソルが動く場合を考慮し、±5 px のずれを認める。
+    // 【補足】Win32 API はメモリ安全性をコンパイラが保証できないため、呼び出しを `unsafe` ブロックで囲む必要がある。
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut pt = POINT { x: 0, y: 0 };
@@ -116,5 +143,9 @@ fn main() {
     );
 }
 
+// 【補足】Windows 以外でビルドしたときの空の main。
+// examples はワークスペースのビルドで全 OS 向けにコンパイルされるため、名前付きパイプや Win32 API に
+// 依存する本体は `#[cfg(target_os = "windows")]`（条件付きコンパイル。Java にはない仕組み）で
+// Windows 限定にし、他の OS では何もしない main を用意してビルドエラーを防ぐ。
 #[cfg(not(target_os = "windows"))]
 fn main() {}

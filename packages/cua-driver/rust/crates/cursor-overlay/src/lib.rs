@@ -14,6 +14,17 @@
 //! - `CubicBezier` と `PathPlanner` はベジェ曲線の経路を計算する。C# の実装をそのまま移植したもの。
 //! - `OverlayCommand` は MCP ツールからオーバーレイスレッドに送るメッセージ。
 
+// 【補足】このファイルの役割:
+// - cua-driver（AI エージェントが PC の GUI を操作するためのドライバー）で、エージェントの操作位置を
+//   画面上に「もう 1 つのカーソル」として描くオーバーレイ機能の共通クレートの入口（Java でいう
+//   パッケージの公開 API をまとめたファサード）。
+// - 下の `pub mod` はサブモジュール宣言、`pub use` は外部に再公開する型・関数の一覧。
+//   利用側（crates/platform-macos・platform-linux・platform-windows の overlay.rs など）は
+//   `cursor_overlay::RenderStateCore` のように短いパスで参照できる。
+// - このファイル自体には、CLI 引数からの設定（CursorConfig）、カーソルの共有レジストリ
+//   （CursorRegistry）、描画スレッドへ送るメッセージ型（OverlayMsg / OverlayCommand）を定義している。
+// - 全体の流れ: MCP ツール（click/drag 等）の処理 → OverlayCommand をチャネルで送信 →
+//   各 OS の描画スレッドが render_state.rs の RenderStateCore に適用 → render_frame() で描画。
 pub mod badge_glyphs;
 pub mod bezier;
 pub mod capture_utils;
@@ -52,6 +63,8 @@ pub use theme_artifact::{
     CompiledDrawCommand, CompiledFrame, CompiledGeometry, CompiledStroke, CompiledTheme,
     CompiledTransform,
 };
+// 【補足】テーマの書き出し・インストール系 API は Cargo の feature "theme-authoring" を有効に
+// したビルド（cursor-theme-cli など）でだけ公開される（条件付きコンパイル）。
 #[cfg(feature = "theme-authoring")]
 pub use theme_artifact::{encode_theme, install_artifact, uninstall_theme};
 pub use z_order::ZOrderEnforcer;
@@ -124,6 +137,10 @@ impl CursorConfig {
         Self::parse(&args[1..])
     }
 
+    // 【補足】引数を先頭から順に見る素朴なパーサー。値を取るフラグは次の要素を読んで i を余分に
+    // 1 進める。値が欠けている・数値として解釈できない場合は黙って無視し既定値のまま
+    // （--cursor-reduced-motion だけは不正値を警告ログに出して auto にする）。
+    // 未知のフラグも無視するので、本体の CLI 引数と混在していても安全に読める。
     pub fn parse(args: &[String]) -> Self {
         let mut cfg = CursorConfig::default();
         let mut i = 0usize;
@@ -181,6 +198,8 @@ impl CursorConfig {
 // ── Shared cursor instance registry ──────────────────────────────────────────
 // ── カーソルインスタンスの共有レジストリ ──
 
+// 【補足】ここから下は、複数のカーソル（= 複数のエージェントセッション）を cursor_id ごとに
+// 管理するための仕組み。Serialize/Deserialize（serde）を derive すると JSON 等へ変換できる。
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -220,6 +239,11 @@ pub struct CursorInstanceState {
 /// Global registry of cursor instances, keyed by `cursor_id`.
 ///
 /// `cursor_id` をキーとするカーソルインスタンスのグローバルレジストリ。
+// 【補足】Mutex<HashMap> で包んでいるため、複数スレッド（MCP リクエスト処理スレッド等）から
+// 同時に呼んでも安全（Java の Collections.synchronizedMap に近い）。各プラットフォームでは
+// Arc<CursorRegistry>（参照カウント付き共有ポインタ）として共有される
+// （例: crates/platform-linux/src/tools/impl_.rs、platform-linux/src/browser_platform.rs）。
+// lock().unwrap() は、他スレッドが lock 中に panic した（ロックが poisoned）場合は panic する。
 pub struct CursorRegistry {
     inner: Mutex<HashMap<String, CursorInstanceState>>,
 }
@@ -240,6 +264,9 @@ impl CursorRegistry {
         }
     }
 
+    // 【補足】entry(...).or_insert_with(...) は「キーがなければ既定値で作って挿入し、その参照を返す」
+    // HashMap の API（Java の computeIfAbsent に相当）。最後に clone() してロック外へコピーを返す。
+    // 以下の update_position / set_enabled / update_config も同じく「無ければ作る」動作。
     pub fn get_or_create(&self, cursor_id: &str) -> CursorInstanceState {
         let mut inner = self.inner.lock().unwrap();
         inner
@@ -477,6 +504,9 @@ pub enum OverlayCommand {
 /// カーソル画像の中心は右下に 16 ポイントずらし、その先端が
 /// イベント座標に合うようにする。この変換をここに集約し、
 /// プラットフォームごとのドラッグループでずれないようにする。
+// 【補足】例: ポインター座標 (120, 80) → 45 度方向へ 16 ずらした約 (131.3, 91.3) に
+// カーソル画像の中心を置く（向きは常に 45 度 = 左上を指す通常の矢印の向き）。
+// 呼び出し元: crates/platform-macos/src/tools/drag.rs のドラッグ中ループ。
 pub fn track_pointer_command(x: f64, y: f64) -> OverlayCommand {
     const CLICK_OFFSET: f64 = 16.0;
     let heading = std::f64::consts::FRAC_PI_4;
@@ -487,6 +517,8 @@ pub fn track_pointer_command(x: f64, y: f64) -> OverlayCommand {
     }
 }
 
+// 【補足】テスト: track_pointer_command() が SnapTo を返し、座標が「45 度方向に 16 ずらす」
+// 計算どおりであること（= カーソルの先端が実ポインターに一致すること）を検証する。
 #[cfg(test)]
 mod pointer_tracking_tests {
     use super::*;

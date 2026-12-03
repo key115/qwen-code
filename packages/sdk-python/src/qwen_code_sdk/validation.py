@@ -1,5 +1,13 @@
 """Validation helpers for query options."""
 
+# 【補足】このファイルの役割:
+# QueryOptions の値の妥当性(取り得る値、範囲、
+# オプション同士の組み合わせ)を CLI 起動前に検証する。
+# query.py の query() から validate_query_options()
+# が呼ばれ、問題があれば ValidationError を送出する。
+# CLI に渡してから失敗させるより、SDK 側で早く分かりやすいエラーを出すことが目的。
+# 型そのものの確認は types.py の QueryOptions.from_mapping() が担当する。
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -16,11 +24,18 @@ from .types import (
     _validate_stderr_callable,
 )
 
+# 【補足】get_args() で Literal 型に列挙された値を取り出
+# して集合にする(型定義と検証用の値を二重管理しないため)。
 _VALID_PERMISSION_MODES = set(get_args(PermissionMode))
 _VALID_AUTH_TYPES = set(get_args(AuthType))
 _VALID_EFFORTS = set(get_args(Effort))
 
 
+# 【補足】extra_args に指定できない CLI フラグの一覧。
+# SDK が自身で設定するフラグ(入出力形式、セッション指定など)や、
+# SDK の動作と矛盾するフラグ(--prompt や対話モードなど)を
+# extra_args で上書きされるとプロトコルが壊れるため禁止する。
+# 短縮形(-m、-r など)や否定形(--no-sandbox など)も含めて列挙している。
 _RESERVED_CLI_FLAGS = frozenset(
     {
         "--input-format",
@@ -84,6 +99,19 @@ _RESERVED_CLI_FLAGS = frozenset(
 )
 
 
+# 【補足】オプション全体を検証する。主なチェック:
+# 1. permission_mode / auth_type / effort が定義済みの値か。
+# 2. can_use_tool / stderr コールバックの形(async か、引数の数)。
+# 3. セッション指定の組み合わせ: resume と
+#    continue_session は排他。session_id は(fork しない限り)
+#    resume/continue と併用不可。fork_session は resume
+#    か continue_session が前提。ID は正規形式の UUID。
+# 4. 数値の範囲: max_session_turns / max_tool_calls
+#    は -1(無制限)以上、max_subagent_depth は 1〜100。
+# 5. agents の必須フィールド、mcp_servers の形、extra_args の予約フラグ。
+# 6. カンマ区切りで CLI に渡すリスト項目にカンマが含ま
+#    れないこと(含まれると分割されて意味が変わるため)。
+# 7. fallback_model は最大 3 件、proxy や実行ファイルパスは空文字不可。
 def validate_query_options(options: QueryOptions) -> None:
     if (
         options.permission_mode
@@ -177,6 +205,7 @@ def validate_query_options(options: QueryOptions) -> None:
         for arg in options.extra_args:
             if not arg:
                 raise ValidationError("extra_args items cannot be empty")
+            # 【補足】"--model=qwen3" のような = 付き指定もフラグ名部分だけで判定する。
             flag = arg.split("=", 1)[0]
             if flag in _RESERVED_CLI_FLAGS:
                 raise ValidationError(
@@ -216,9 +245,16 @@ def _is_int(value: object) -> bool:
     ``bool`` subclasses ``int``, so ``isinstance(True, int)`` is True and a
     bare isinstance check would let ``max_tool_calls=True`` through as 1.
     """
+    # 本物の整数なら True を返す。
+    # bool は int のサブクラスなので isinstance(True, int) は True になり、単純な
+    # isinstance チェックだと max_tool_calls=True が 1 として通ってしまう。
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+# 【補足】値が None でなければ、指定の検査関数(types.py
+# の _validate_*_callable)を ValidationError 指定で呼ぶ。
+# from_mapping 経由では TypeError、dataclass
+# を直接渡した場合はここで ValidationError になる。
 def _validate_optional_callable(
     value: object,
     validator: Callable[[object, type[ValidationError]], None],
@@ -228,6 +264,8 @@ def _validate_optional_callable(
     validator(value, ValidationError)
 
 
+# 【補足】セッション ID(session_id / resume)が RFC 4122
+# 形式の UUID で、かつ正規の 8-4-4-4-12 表記かを検証する。
 def validate_session_id(value: str, param_name: str) -> None:
     try:
         parsed = UUID(value)

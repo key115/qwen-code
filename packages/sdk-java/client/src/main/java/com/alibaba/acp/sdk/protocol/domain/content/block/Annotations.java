@@ -4,6 +4,11 @@ import java.util.List;
 
 import com.alibaba.acp.sdk.protocol.jsonrpc.Meta;
 
+// 【補足】このファイルの役割: ContentBlock（テキスト・画像など）に付ける付加情報（MCP 由来の annotations）。
+// - audience: 誰に向けた内容か（"user" / "assistant" の Role のリスト）
+// - priority: 重要度（0.0〜1.0 を想定）
+// - lastModified: 最終更新日時を表す ISO 8601 文字列
+// 表示や LLM への渡し方のヒントであり、SDK 内では値を保持して受け渡すだけ。
 public class Annotations extends Meta {
     private List<Role> audience;
     private Double priority;

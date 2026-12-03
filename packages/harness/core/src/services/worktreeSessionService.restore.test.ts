@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: worktreeSessionService.restore（セッション再開時に、transcript に保存された
+// worktree 状態から worktree 内の作業環境を復元する処理）の単体テスト。結果は 3 種類:
+//   - { status: 'restored' }: worktree に戻れた
+//   - { status: 'fallback' }: worktree が消えていたので、通常の（worktree なしの）セッションとして再開
+//   - { status: 'failed', message }: 安全に判断できないので復元を中止（状態も transcript も変えない）
+// 保存データは古い・壊れている・改ざんされている可能性があるため、パスが別リポジトリを指していないか、
+// 所有者メタデータが一致するか、アクセス不能を「存在しない」と誤認しないか、などを重点的に検証する。
+// モック構成は enter/leave/ownership のテストと共通（test-utils/worktreeSession.ts のファクトリ）。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -58,6 +66,7 @@ vi.mock('../utils/gitUtils.js', () => ({
   resolveGitRepositoryLayout: vi.fn(),
 }));
 
+// 【補足】transcript に保存されていた worktree 状態を作るヘルパー（overrides で一部だけ変更できる）。
 function makeTranscriptState(
   worktreePath: string,
   originalCwd: string,
@@ -129,6 +138,8 @@ describe('WorktreeSessionService.restore', () => {
     await fs.rm(temporaryRoot, { recursive: true, force: true });
   });
 
+  // 【補足】正常系: 保存された worktreeCwd に戻り、worktree 側の所有者メタデータ（inspectWorktreeOwnership）で
+  // このセッションが本当に所有者かを確かめたうえで lifecycle: 'owner' を復元し、状態を記録し直す。
   it('restores a new state from worktreeCwd and verifies durable owner metadata', async () => {
     const { config, state } = createRuntimeConfig(originalCwd);
     const record = vi.fn().mockResolvedValue(undefined);
@@ -162,6 +173,8 @@ describe('WorktreeSessionService.restore', () => {
       expect.objectContaining({ worktreeCwd: worktreePath }),
     );
   });
+  // 【補足】attached（所有者でない）worktree の復元。未完了の引き継ぎ（前の worktree の解放）は完了させるが、
+  // 自分は所有者にならない（sessionId なし＝削除権限なし）ことを確認する。
   it('restores an attached worktree and settles its previous owner handoff without gaining delete authority', async () => {
     const { config, state } = createRuntimeConfig(originalCwd);
     const record = vi.fn().mockResolvedValue(undefined);
@@ -208,6 +221,9 @@ describe('WorktreeSessionService.restore', () => {
     );
   });
 
+  // 【補足】1 回目の restore で前の worktree の解放には成功したが、マーカーを外した状態の記録に失敗した場合。
+  // transcript にはマーカーが残るので、2 回目の restore で再度解放を試み、'already-released'（解放済み）を
+  // 成功として扱って復元を完了できる（＝処理が冪等（idempotent）であること）を確認する。
   it('retries an attached handoff after its stable-state confirmation cannot be persisted', async () => {
     const previousWorktreePath = path.join(
       temporaryRoot,
@@ -263,6 +279,8 @@ describe('WorktreeSessionService.restore', () => {
     );
   });
 
+  // 【補足】保存時から時間が経ち、同じパスが別のリポジトリ（replacement）の worktree になっていた場合は失敗にする。
+  // commonDir（リポジトリの実体）が元の cwd と一致するかで同一性を判定している。
   it('rejects a path that now belongs to a different Git repository', async () => {
     const worktreeRoot = path.dirname(path.dirname(worktreePath));
     const sourceCommonDir = path.join(temporaryRoot, 'repo', '.git');
@@ -305,6 +323,8 @@ describe('WorktreeSessionService.restore', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
+  // 【補足】フック方式の worktree は git で同一性を確認できないため、所有者ファイルに記録された
+  // originalCwd（作成元プロジェクト）で確認する。別プロジェクト由来なら失敗にする。
   it('rejects a hook checkout whose durable origin belongs to another project', async () => {
     const worktreeRoot = path.dirname(path.dirname(worktreePath));
     vi.mocked(readWorktreeOwnerState).mockResolvedValue({
@@ -336,6 +356,7 @@ describe('WorktreeSessionService.restore', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
+  // 【補足】git 管理の worktree なのにリポジトリ構造を解決できない（null）場合も、推測で進めず失敗にする。
   it('rejects a Git-managed worktree when repository identity cannot be resolved', async () => {
     const { config, state } = createRuntimeConfig(originalCwd);
     const record = vi.fn();
@@ -361,6 +382,8 @@ describe('WorktreeSessionService.restore', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
+  // 【補足】元のリポジトリ（sourceRoot）自体の構造が解決できない場合に、それを「リポジトリ内にネストした
+  // 別リポジトリ」と誤解して同一性チェックをすり抜けないこと。結果は failed になる。
   it('does not treat an unresolved source repository itself as a nested repository', async () => {
     const sourceRoot = await fs.realpath(path.join(temporaryRoot, 'repo'));
     const worktreeRoot = path.dirname(path.dirname(worktreePath));
@@ -392,6 +415,8 @@ describe('WorktreeSessionService.restore', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
+  // 【補足】fs.stat が EACCES（権限なし）で失敗した場合、「worktree が消えた」とみなして fallback
+  // （worktree 記録の破棄）をしてはならない。一時的なアクセス不能で記録を失わないよう failed を返す。
   it('does not downgrade to originalCwd when the persisted worktree cannot be accessed', async () => {
     const worktreeRoot = path.dirname(path.dirname(worktreePath));
     vi.mocked(fs.stat).mockRejectedValueOnce(
@@ -421,6 +446,8 @@ describe('WorktreeSessionService.restore', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
+  // 【補足】transcript 上は owner でも、worktree 側の所有者メタデータが一致しなければ attached に格下げし、
+  // 削除権限を持たせない（transcript だけを信用しない）。
   it('downgrades a restore owner claim to attached when durable metadata does not match', async () => {
     vi.mocked(inspectWorktreeOwnership).mockResolvedValue('not-owned');
     const { config, state } = createRuntimeConfig(originalCwd);
@@ -441,6 +468,9 @@ describe('WorktreeSessionService.restore', () => {
     expect(state.worktreeSettings?.sessionId).toBeUndefined();
   });
 
+  // 【補足】以下 2 つは worktreeCwd を持たない旧形式（legacy）の記録の互換処理:
+  //   - 元の cwd がリポジトリ内の apps/desktop なら、worktree 内の同じ相対パスを worktreeCwd にする
+  //   - その相対パスが worktree 内に無ければ worktree のルートを使う
   it('derives a legacy worktree cwd from the original relative project path', async () => {
     const { config, state } = createRuntimeConfig(originalCwd);
     const stateToRestore = makeTranscriptState(path.dirname(path.dirname(worktreePath)), originalCwd, {
@@ -481,6 +511,9 @@ describe('WorktreeSessionService.restore', () => {
     expect(state.worktreeSettings?.worktreeCwd).toBe(root);
   });
 
+  // 【補足】worktree が本当に存在しない（ENOENT）場合は fallback: 元の cwd で通常セッションとして再開し、
+  // null を記録する。第 2 引数 true は discardLegacyFileHistorySnapshots（旧 worktree 用の
+  // ファイル履歴スナップショットを捨てる）指定。
   it('falls back to the original ordinary session when the persisted worktree is missing', async () => {
     const { config, state } = createRuntimeConfig(originalCwd);
     const missingWorktree = path.join(temporaryRoot, 'missing-worktree');
@@ -508,6 +541,10 @@ describe('WorktreeSessionService.restore', () => {
     expect(record).toHaveBeenCalledWith(null, true);
   });
 
+  // 【補足】以下 3 つは「worktree は消えたが、引き継ぎマーカーが残っている」場合:
+  //   - 前の worktree の解放ができない → failed（null を記録するとマーカーが消え再試行できなくなるため）
+  //   - マーカーが別リポジトリを指す不正な値 → 解放を試みず failed（記録も破棄しない）
+  //   - 既に解放済み（'already-released'）→ fallback して null を記録してよい
   it('keeps a missing worktree transcript recoverable when its previous owner handoff is unresolved', async () => {
     const { config, state } = createRuntimeConfig(originalCwd);
     const missingWorktree = path.join(temporaryRoot, 'missing-worktree');
@@ -629,6 +666,7 @@ describe('WorktreeSessionService.restore', () => {
     expect(record).toHaveBeenCalledWith(null, true);
   });
 
+  // 【補足】worktree も元の cwd も無い場合は、戻り先を推測せず failed にする。
   it('fails without guessing when both the worktree and original cwd are missing', async () => {
     const { config } = createRuntimeConfig(originalCwd);
     const missingWorktree = path.join(temporaryRoot, 'missing-worktree');

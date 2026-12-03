@@ -9,6 +9,12 @@ import type React from 'react';
 import { Box, Text } from 'ink';
 import type { HistoryItemCustomContent } from '../../types.js';
 
+// 【補足】このファイルの役割: Stop フック（エージェントが応答を終えて停止するときに実行されるユーザー設定のフック）の
+// 結果を、1 ターン分まとめて表示する。個々の Stop フック結果は HookAttachmentMessage.tsx では表示せず、
+// hooks/useLocalTuiSessionOrchestrator.ts がターン中に集計（hookErrors / preventedContinuation / stopReason）し、
+// ターン終了時に buildStopHookSummaryHistoryItem() で 1 つの履歴項目にする。
+// preventedContinuation = フックがエージェントの続行を止めたかどうか。止めた場合はその理由を先頭に表示する。
+
 export interface StopHookSummaryProps {
   hookErrors: string[];
   preventedContinuation: boolean;

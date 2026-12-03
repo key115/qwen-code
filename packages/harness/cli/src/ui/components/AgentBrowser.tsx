@@ -45,6 +45,16 @@ import {
   handleErrorItemKeyPress,
 } from './shared/configErrorItems.js';
 
+// 【補足】このファイルの役割: `/agents` で開くサブエージェント管理画面の一覧部分。
+// - 定義の出所（提供元: project / user / built-in / plugin / flag(--agents 引数)）ごとのタブで一覧を切り替える。
+// - Space 等で有効/無効を切り替え（設定ファイルに保存）、Enter で詳細設定画面（AgentDetailView）を開く。
+// - project / user タブ先頭の「[+] New ... Agent」から、説明文を入力して新規エージェント作成を依頼できる
+//   （実際の作成は /agent-creator プロンプトをモデルに送り、モデルがファイルを書く）。
+// - 読み込みに失敗した定義もエラー項目として一覧に出し、Enter で詳細を確認できる。
+// 一覧の描画・検索・キー移動は共通部品 SettingsListPanel に任せ、本ファイルは
+// 「データを集めて SettingsDialogItem 形式に変換し、操作時のコールバックを渡す」ことに専念する。
+// 親（エージェント管理ダイアログ）から activeSourceTab と各種コールバックを受け取る。
+
 // ─── Types ───────────────────────────────────────────────────────────────────
 // ─── 型 ───────────────────────────────────────────────────────────────────
 
@@ -77,6 +87,8 @@ export interface AgentBrowserProps {
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 // ─── 定数 ──────────────────────────────────────────────────────────────
+// 【補足】CREATE_AGENT_KEY は「新規作成」行を通常のエージェント項目と区別するための特別なキー
+// （実在のエージェント名と衝突しないよう __ で囲んでいる）。
 
 export type SourceTabKey = 'project' | 'user' | 'built-in' | 'plugin' | 'flag';
 
@@ -93,6 +105,10 @@ const SCOPE_META: Record<'project' | 'user', { label: string; path: string }> =
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 // ─── 補助関数 ─────────────────────────────────────────────────────────────────
+// 【補足】loadAgentDisplayInfo: AgentRegistry から「発見されたすべての定義」を取得し、表示用に変換する。
+// 同名エージェントが複数の提供元にある場合、実際に使われるのは優先度の高い 1 つだけ
+// （getDefinition(name) が返すもの）。それ以外は「shadowed（隠されている）」として表示し、
+// 有効扱いにしない。modelId は実際に使われる定義（effectiveDef）のモデル設定を表示する。
 
 function loadAgentDisplayInfo(
   config: Config,
@@ -165,6 +181,15 @@ export function AgentBrowser({
   const currentModel = config.getModel();
   // Load agents
   // エージェントを読み込む。
+  // 【補足】非同期読み込みの手順と「古い結果を捨てる」仕組み:
+  // 1. load() のたびに revision を増やし、自分の番号（request）を覚えておく。
+  // 2. 各エージェントのモデル ID から表示名（modelLabel）を並列に問い合わせる（Promise.all）。
+  //    問い合わせ失敗はデバッグログ（中国語の文言は「モデル表示の問い合わせ失敗」の意）に残し、ID 表示で続行する。
+  // 3. 完了時に「アンマウント済みでない」「より新しい load() が始まっていない」
+  //    「認証情報・セッション・モデルが開始時から変わっていない」をすべて満たす場合だけ state に反映する。
+  //    こうしないと、遅れて返った古い結果が新しい結果を上書きしてしまう（競合状態）。
+  // 4. モデル変更イベント（coreEvents）を購読し、変更時に再読み込みする。クリーンアップで購読解除する。
+  // settingsNonce は有効/無効切り替え後に強制的に再読み込みさせるためのカウンタ。
   useEffect(() => {
     let disposed = false;
     let revision = 0;
@@ -250,6 +275,8 @@ export function AgentBrowser({
     return tabs;
   }, [agents, agentErrors]);
 
+  // 【補足】plugin / flag タブは該当エージェントがいる時だけ存在する。選択中のタブが
+  // 消えた場合（例: プラグイン無効化）は project タブに戻す。
   useEffect(() => {
     const validKeys = sourceTabs.map((tab) => tab.key);
     if (!validKeys.includes(activeSourceTab)) {
@@ -381,6 +408,11 @@ export function AgentBrowser({
 
   const handleItemToggle = useCallback(
     async (key: string, _item: SettingsDialogItem) => {
+      // 【補足】有効/無効の切り替え手順:
+      // 1. 新規作成行・読み取り専用タブ・shadowed なエージェントは対象外。
+      // 2. エージェントの提供元から設定の保存先スコープ（ユーザー設定 or ワークスペース設定）を決め、
+      //    utils/agentSettings.ts の enableAgent/disableAgent で settings に書き込む。
+      // 3. AgentRegistry を再読み込みし、settingsNonce を増やして一覧を作り直させる。
       if (key === CREATE_AGENT_KEY) return;
       // Plugin and --agents definitions are runtime-owned and read-only.
       // プラグインや --agents が提供する定義は実行環境が管理するため、読み取り専用。
@@ -491,6 +523,7 @@ export function AgentBrowser({
 
   // ─── Render ───────────────────────────────────────────────────────────────
   // ─── 描画 ───────────────────────────────────────────────────────────────
+  // 【補足】表示は 3 パターン: エージェントが 0 件 / 新規作成の入力画面 / タブ付き一覧画面。
 
   if (agents.length === 0) {
     return (
@@ -502,6 +535,9 @@ export function AgentBrowser({
 
   // ─── Create Mode (input agent description) ─────────────────────────────────
   // 作成画面でエージェントの説明を入力する。
+  // 【補足】入力された要望は、組み込みの /agent-creator（エージェント定義ファイルを作る
+  // スキル/コマンド）向けのプロンプトに埋め込まれ、onCreateAgent 経由でモデルに送られる。
+  // 保存先（project なら .qwen/agents/、user ならユーザー設定ディレクトリ）もプロンプトで指定する。
 
   if (isCreateMode) {
     const scopeKey = activeSourceTab === 'project' ? 'project' : 'user';

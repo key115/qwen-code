@@ -18,14 +18,38 @@ import java.util.Set;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.WorkspaceCsiApplicationJson.closed;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.WorkspaceCsiApplicationJson.require;
 
+// 【補足】このファイルの役割: Workspace CSI の「アプリケーション退役（retirement）」処理で、ワーカー
+// （ワークスペースのボリュームをマウントしているプロセス）から返ってきた観測結果（observation）JSON が、
+// DB に保存済みの証拠（JdbcCsiRetirementEvidence.Evidence）と完全に一致するかを厳密に照合する検証器。
+// WorkspaceCsiApplicationStore（observe 応答受信時・保存済み結果の再検証時）と
+// WorkspaceCsiApplicationHistory から verify() が呼ばれる。
+// 1 つでも食い違えば require() が IllegalArgumentException を投げ、退役処理は先へ進まない。
+// これにより「ワーカーが静止（quiescent）していて、ツール実行やファイル状態が記録どおり」であることを
+// 確認してからでないとワークスペースを最終確定（finalize）できない、という安全性を保証している。
+// closed(node, fields) は「JSON オブジェクトのキー集合が fields と完全一致すること」を検証するヘルパー
+// （WorkspaceCsiApplicationJson で定義、static import している）。
+// このディレクトリはビルド対象外のアーカイブ（managed-kubernetes-archive/README.md 参照）。
 final class WorkspaceCsiApplicationWorkerMatch {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final int MAX_BYTES = 32 * 1024 * 1024;
     private static final int MAX_ITEMS = 4096;
+    // 【補足】MAX_BYTES は受け付ける JSON 1 件の最大サイズ（32 MiB）、MAX_ITEMS は配列要素数の上限。
+    // 不正・巨大な入力でメモリを使い果たさないための防御。
 
     private WorkspaceCsiApplicationWorkerMatch() {
     }
 
+    // 【補足】照合の手順（すべて不一致なら例外）:
+    //   1. CsiFileFinalizeProtocol.response() で応答の形式自体を検証し、raw を JSON オブジェクトとして読む。
+    //   2. execution: 状態が DRAINING かつ QUIESCENT（新しい処理を受け付けず、実行中の処理もない）、
+    //      保留中の開始・呼び出しが 0、ブロッカー/履歴が空であること。
+    //   3. secondary: MCP・フック・プロバイダー利用・バックグラウンド活動などが一切ないこと。
+    //   4. entries: ワーカーが記録したツール実行（read_file / write_file / edit のみ許可）が、
+    //      DB に記録されたネイティブ実行（evidence.executions()）と 1 対 1 で一致し、
+    //      引数のダイジェスト（sha256）・入力・結果まで一致すること。
+    //   5. preparations: ファイル履歴のバッチ準備状態が保存済みリソースと一致すること。
+    //   6. files: verifyFiles() でマウント・バックアップ・作業ファイルの状態を照合する。
+    // request は元のワーカー要求（マウント情報などを含む）で、ルートデバイス/inode の照合に使う。
     static void verify(JdbcCsiRetirementEvidence.Evidence evidence, byte[] raw,
             Map<String, Object> request) {
         CsiFileFinalizeProtocol.response(raw, request);
@@ -51,6 +75,8 @@ final class WorkspaceCsiApplicationWorkerMatch {
         empty(secondary.path("providerSessions"));
         empty(secondary.path("closedSessions"));
         require(number(secondary.get("mcpCalls")) == 0);
+        // 【補足】DB 側のツール実行記録から「callId → 実行記録」の期待値マップを作る。
+        // callId の重複や、executionCallId の重複があれば不正とみなす（Set.add / Map.put の戻り値で検出）。
         Map<String, ToolExecutionRecord> expected = new HashMap<>();
         Set<String> executionCalls = new HashSet<>();
         for (var member : evidence.executions()) {
@@ -61,6 +87,8 @@ final class WorkspaceCsiApplicationWorkerMatch {
                     && expected.put(nativeCall, member) == null);
         }
         require(executionCalls.equals(prefix.receipts().keySet()));
+        // 【補足】ワーカー側の entries を 1 件ずつ期待値と突き合わせる。入力の実体は evidence のリソースから
+        // 取り出し（resource()）、その sha256 が reference.argsDigest と一致することで改ざんがないことを確認する。
         Set<String> entries = new HashSet<>();
         require(execution.path("entries").isArray());
         for (JsonNode entry : execution.path("entries")) {
@@ -98,6 +126,8 @@ final class WorkspaceCsiApplicationWorkerMatch {
                     && result.equals(prefix.receipts().get(member.getExecutionCallId()).body().path("envelope")));
         }
         require(entries.equals(expected.keySet()));
+        // 【補足】ファイル履歴のうち「準備済み（preparedRef あり）」のバッチを期待値とし、ワーカーが報告した
+        // preparations と過不足なく一致するか確認する。
         Map<String, CsiNativeActivationProof.FrozenBatch> expectedPreparations = new HashMap<>();
         for (var batch : prefix.fileHistory().batches().values()) {
             if (batch.preparedRef() != null) {
@@ -124,6 +154,14 @@ final class WorkspaceCsiApplicationWorkerMatch {
         verifyFiles(observation.path("files"), prefix.fileHistory().body(), request);
     }
 
+    // 【補足】ファイルシステム状態の照合。history は DB に保存されたファイル履歴本体。
+    //   - mount: 受付が閉じておらず、保留操作が 0、クローズ失敗なし。ルートのデバイス番号/inode が
+    //     元の要求のマウント情報（rootDevice / rootInode）と一致すること（別ボリュームのすり替え防止）。
+    //   - directories: "prefix" と "owner" の 2 つのみで、同じデバイス上にあること。
+    //   - backups: 保持中バックアップ（retainedBackups）と名前・デバイス・inode が一致すること。
+    //   - files: 履歴に載っている全パスについて、ピン（pin）の内容ダイジェスト・モードが一致すること
+    //     （履歴で null ＝削除済みのファイルはピンも null）。
+    // fds はファイルディスクリプター番号の重複検出用（同じ fd が 2 か所に出てきたら不正）。
     private static void verifyFiles(JsonNode files, JsonNode history, Map<String, Object> request) {
         closed(files, Set.of("history", "backend", "mount"));
         require(files.path("history").equals(history.path("state")));
@@ -184,12 +222,15 @@ final class WorkspaceCsiApplicationWorkerMatch {
         }
     }
 
+    // 【補足】ディレクトリ/バックアップの記述子を検証する: キー集合が固定であること、
+    // 同じデバイス上にあること、fd が重複しないこと、inode が 64 ビット以内の 10 進文字列であること。
     private static void descriptor(JsonNode value, Set<Long> fds, JsonNode device) {
         closed(value, Set.of("name", "fd", "device", "inode"));
         require(value.path("device").equals(device) && fds.add(number(value.get("fd"))));
         decimal(value.get("inode"));
     }
 
+    // 【補足】JSON 配列を key フィールドの値で索引化した Map に変換する（キー重複・要素数超過は不正）。
     private static Map<String, JsonNode> indexed(JsonNode values, String key) {
         require(values.isArray() && values.size() <= MAX_ITEMS);
         Map<String, JsonNode> result = new HashMap<>();
@@ -199,6 +240,8 @@ final class WorkspaceCsiApplicationWorkerMatch {
         return result;
     }
 
+    // 【補足】参照（ref）が指すリソース本体を evidence から取り出し、バイト長と sha256 ダイジェストが
+    // 参照に記録された値と一致することを確認してから JSON として返す（内容の改ざん検出）。
     private static JsonNode resource(JdbcCsiRetirementEvidence.Evidence evidence, JsonNode ref) {
         closed(ref, Set.of("resourceId", "kind", "schemaVersion", "byteLength", "digest"));
         byte[] bytes = evidence.resources().apply(ref);
@@ -213,6 +256,9 @@ final class WorkspaceCsiApplicationWorkerMatch {
         require(value.path(field).isTextual() && !value.path(field).textValue().isEmpty());
         return value.path(field).textValue();
     }
+    // 【補足】0 以上 2^53-1（JavaScript の Number.MAX_SAFE_INTEGER）以下の整数のみ許可する。
+    // ワーカー側が Node.js（JavaScript）で、数値が安全に表現できる範囲に制限しているため。
+    // text() は空でない文字列、decimal() は 64 ビットに収まる 10 進文字列（inode 用）であることを検証する。
     private static long number(JsonNode value) {
         require(value != null && value.isIntegralNumber() && value.canConvertToLong()
                 && value.longValue() >= 0 && value.longValue() <= 9_007_199_254_740_991L);

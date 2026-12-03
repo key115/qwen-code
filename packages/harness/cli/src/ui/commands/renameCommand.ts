@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /rename スラッシュコマンドの定義（現在の会話＝セッションの名前を変更する）。
+//   - /rename <名前> … 指定した名前を、不可視文字・制御文字を除去してから保存
+//   - /rename        … 会話内容から LLM に名前を生成させて保存（SessionTitleService を使用、最大 30 秒）
+// 保存は config.persistSessionTitle() が行い、トピック状態（StatusLine の表示やピア一覧の名前）と
+// トランスクリプトのメタデータ（/resume の一覧に出る名前）に反映される。
+// 名前のサニタイズは、端末表示を壊す制御文字や、見た目を偽装できる双方向テキスト制御文字を防ぐためのセキュリティ対策でもある。
+
 import {
   SessionTitleService,
   extractConversationTitleText,
@@ -43,6 +50,8 @@ const INVISIBLE_OR_CONTROL_RE =
   // eslint-disable-next-line no-control-regex
   /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
 
+// 【補足】Intl.Segmenter は文字列を「人が 1 文字と認識する単位（書記素クラスター grapheme cluster）」で区切る標準 API。
+// 'und' は特定の言語に依存しない既定ロケール。古い実行環境で使えない場合は null にし、1 コード単位ずつの処理にフォールバックする。
 const graphemeSegmenter =
   typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
     ? new Intl.Segmenter('und', { granularity: 'grapheme' })
@@ -70,6 +79,8 @@ function truncateToUnits(text: string, maxUnits: number): string {
   return result;
 }
 
+// 【補足】セッション名の正規化: 不可視文字の除去 → 連続空白を 1 つに → 前後の空白除去 → 最大長に切り詰め。
+// 例: "  my\tsession\u200B name\n" → "my session name"
 function sanitizeSessionName(raw: string): string {
   const cleaned = raw
     // First, so \uFEFF, \x0B and \x0C are removed rather than turned into spaces.
@@ -86,6 +97,10 @@ function errorResult(content: string): SlashCommandActionReturn {
   return { type: 'message', messageType: 'error', content };
 }
 
+// 【補足】会話内容から名前を生成する。戻り値は { name }（成功）か { result }（エラー等の表示内容）のどちらかのユニオン型で、
+// 呼び出し側は 'result' in generated で判別する（in 演算子による型の絞り込み）。
+// 手順: 会話の有無を確認 → 生成中の表示 → LLM で生成（タイムアウト付き）→ その間にセッションや名前が
+// 変わっていないか確認（変わっていれば上書きしない）→ サニタイズして返す。
 async function generateSessionName(
   context: CommandContext,
 ): Promise<{ name: string } | { result: SlashCommandActionReturn }> {
@@ -130,6 +145,8 @@ async function generateSessionName(
   // 並行実行してよいコマンドには Esc が届かないため、中断はタイムアウトで行う。
   // context.abortSignal が渡される形式は上の判定で除外済み。
   const signal = AbortSignal.timeout(RENAME_GENERATE_TIMEOUT_MS);
+  // 【補足】sessionIdContext は AsyncLocalStorage（非同期処理の連鎖を通じて値を引き継ぐ、Java の ThreadLocal に近い仕組み）。
+  // run() の中で行う LLM 呼び出しやログ出力が、どのセッションの処理か分かるようにセッション ID を紐付ける。
   const title = await sessionIdContext.run(sessionId, () =>
     service.generateTitle({
       sessionId,

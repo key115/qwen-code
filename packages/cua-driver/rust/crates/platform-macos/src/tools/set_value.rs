@@ -22,6 +22,16 @@
 //! それ以外では `AXValue` を直接書き込む。スライダー、ステッパー、
 //! 書き込み可能な AXValue を公開するネイティブのテキストフィールドなどが該当する。
 
+// 【補足】このファイルの役割: macOS 向け CUA ドライバーの `set_value` ツール本体。
+// エージェントが要素（element_index / element_token）を指定して「値をこれにして」と依頼したときに、
+// キー入力を使わずアクセシビリティ API で直接値を設定する。処理の分岐は次のとおり。
+//   1. Finder のファイル名 → AppleScript（Apple Events）による rename で、ディスク上の結果まで確認。
+//   2. AXPopUpButton → select_popup_option()（必要ならメニューを開いて一致項目を AXPress）。
+//      Safari の <select> は set_select_via_js()（osascript で JavaScript を実行）。
+//   3. それ以外 → AXValue を数値→文字列の順で書き込み、読み戻して検証。拒否されたら
+//      step_to_value() で AXIncrement/AXDecrement を繰り返して目標値に寄せる。
+// Web コンテンツ上の要素は読み戻しが信用できないため、常に「未検証」として報告する。
+// tools/mod.rs のツール登録処理で SetValueTool::new() として登録される。
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::ToolResult,
@@ -51,6 +61,8 @@ impl SetValueTool {
     }
 }
 
+// 【補足】LLM に見せるツール定義を一度だけ生成してキャッシュする。description で
+// 「Web の自由入力には type_text_chars を使え」と案内し、AXValue が効かないケースへ誘導している。
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn def() -> &'static ToolDef {
@@ -195,6 +207,12 @@ impl Tool for SetValueTool {
             Err(refusal_result) => return refusal_result,
         };
 
+        // 【補足】ファイル名の変更を AXValue 書き込みで行うと、表示だけ変わって実ファイルが
+        // 変わらない等の事故が起きうる。そのため:
+        //   - Finder の「情報を見る」の名前欄（未フォーカス）→ 専用の名前変更 UI が必要として拒否。
+        //   - 一覧表示中のファイル名（AXFilename あり、未フォーカス）→ Finder でパスが分かる場合だけ
+        //     Apple Events の rename に切り替え、それ以外は拒否する。
+        // rename には Some(パス) が入り、None なら通常の値設定に進む。
         let rename = unsafe {
             let element = element_ptr as AXUIElementRef;
             let filename = copy_string_attr(element, "AXFilename");
@@ -253,6 +271,8 @@ impl Tool for SetValueTool {
             };
         }
 
+        // 【補足】要素中心にエージェント用カーソルのオーバーレイを移動させる（表示上の演出で、
+        // 実際のマウスカーソルは動かさない）。座標が取れなければ演出だけ省略する。
         let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
         let center_ptr = element_ptr as usize;
         if let Ok(Some((screen_x, screen_y))) = tokio::task::spawn_blocking(move || unsafe {
@@ -310,6 +330,11 @@ impl Tool for SetValueTool {
 
         let changes = snapshot.detect_async().await;
 
+        // 【補足】結果の後処理:
+        //   1. apply_surface_trust(): Web コンテンツなら verified=true を false に格下げする。
+        //   2. apply_verification_label(): 未検証なら「✅ Set」を「📨 Sent (unverified)」に書き換える。
+        //   3. ウィンドウ変化（新しいダイアログ等）の要約を文末に付け、structured を組み立てる。
+        // Web コンテンツの場合は escalation でピクセル操作やブラウザーツールへの切り替えを推奨する。
         match result {
             Ok(Ok(mut outcome)) => {
                 apply_surface_trust(&mut outcome, ax_echo_surface);
@@ -373,6 +398,9 @@ struct SetValueOutcome {
     changed: Option<bool>,
 }
 
+// 【補足】Safari の「最前面ドキュメント」が要求ウィンドウと一致しないことを表す専用エラー型。
+// anyhow::Error に包んで返し、invoke() 側で `error.is::<...>()` で型判定して専用の拒否応答に変換する。
+// （Java で独自例外クラスを作り instanceof で分岐するのに近い。）
 #[derive(Debug)]
 struct SafariFrontDocumentUnavailable;
 
@@ -384,6 +412,9 @@ impl std::fmt::Display for SafariFrontDocumentUnavailable {
 
 impl std::error::Error for SafariFrontDocumentUnavailable {}
 
+// 【補足】AppleScript の "in front document" は Safari の最前面ドキュメントに対して実行されるため、
+// 対象 pid が最前面アプリで、かつフォーカス中のウィンドウが要求 window_id のときだけ true にする。
+// そうでないと別タブ/別ウィンドウのページで JavaScript を実行してしまう。
 fn safari_front_document_matches(
     pid: i32,
     window_id: u32,
@@ -412,6 +443,7 @@ fn safari_front_document_refusal(pid: i32, window_id: u32) -> ToolResult {
         }))
 }
 
+// 【補足】Web コンテンツ（ax_echo_surface=true）では、読み戻し一致を根拠にした verified=true を取り消す。
 fn apply_surface_trust(outcome: &mut SetValueOutcome, ax_echo_surface: bool) {
     if ax_echo_surface && outcome.verified == Some(true) {
         outcome.verified = Some(false);
@@ -423,6 +455,7 @@ fn apply_surface_trust(outcome: &mut SetValueOutcome, ax_echo_surface: bool) {
     }
 }
 
+// 【補足】検証できていない結果に成功マーク（✅）を残さないよう、文言を「送信済み（未検証）」に置き換える。
 fn apply_verification_label(outcome: &mut SetValueOutcome) {
     if outcome.verified != Some(true) {
         if let Some(rest) = outcome.detail.strip_prefix("✅ Set") {
@@ -431,6 +464,13 @@ fn apply_verification_label(outcome: &mut SetValueOutcome) {
     }
 }
 
+// 【補足】spawn_blocking 上で実行される値設定の本体。ロールが AXPopUpButton かどうかで分岐する。
+// 非ポップアップの流れ:
+//   1. AXSlider/AXStepper 以外で AXValue が書き込み不可なら即エラー。
+//   2. 書き込み前の値を読み、数値として解釈できれば数値で、だめなら文字列で書き込む。
+//   3. 成功したら読み戻して classify_write() で判定。テキスト欄なら document_edit で
+//      「文書が編集済み」とアプリに認識させ（保存対象にする）、できなければ失敗扱い。
+//   4. 書き込み自体が拒否され、数値目標なら step_to_value() で段階的に近づける。
 fn set_value_blocking(
     element_ptr: usize,
     element_index: usize,
@@ -860,6 +900,13 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
     }
 }
 
+// 【補足】ポップアップ（ドロップダウン）で value に一致する項目を選ぶ。手順:
+//   1. 閉じた状態で見えている選択肢から一致を探す（見つかれば即 AXPress）。
+//   2. 選択肢が空で Safari なら、最前面ドキュメントを確認したうえで JavaScript 経路へ。
+//   3. それ以外は別スレッドで AXPress してメニューを開き、50ms 間隔で一覧を監視する。
+//      一致が出たら、または一覧が 3 回連続で変化しなくなったら（読み込み完了）、または 2.5 秒経ったら抜ける。
+//   4. 一致項目を AXPress。失敗・不一致なら自分で開いたメニューを閉じる。
+//   5. メニューを開いたスレッドの終了を join で待ち、保持した AX 要素を解放する。
 fn select_popup_option(
     element: AXUIElementRef,
     element_index: usize,
@@ -943,6 +990,7 @@ fn select_popup_option(
         loop {
             options = popup_options(element);
             let seen = option_pairs(&options);
+            // 【補足】一致が見つかった時点で監視を打ち切る（options はこのループ外で使うので解放しない）。
             if matching_option(&seen, value).is_some() {
                 break;
             }
@@ -1041,6 +1089,8 @@ mod popup_option_tests {
             .collect()
     }
 
+    // 【補足】popup_option_tests: matching_option() の一致規則を検証する。
+    // 大文字小文字と前後空白を無視して一致すること、一致なしは None になることを確認する。
     #[test]
     fn matches_title_ignoring_case_and_whitespace() {
         let options = pairs(&["Open", "Duplicate", "Closed"]);
@@ -1049,11 +1099,13 @@ mod popup_option_tests {
         assert_eq!(matching_option(&options, "Pending"), None);
     }
 
+    // 【補足】大文字小文字を無視すると 2 件一致する場合は None（あいまいなので選ばない）ことを検証する。
     #[test]
     fn refuses_ambiguous_options() {
         assert_eq!(matching_option(&pairs(&["Same", "same"]), "Same"), None);
     }
 
+    // 【補足】表示タイトルが違っても AXValue 側が一致すれば選べることを検証する。
     #[test]
     fn matches_value_when_title_differs() {
         let options = vec![("Duplicate of".to_owned(), "dup".to_owned())];
@@ -1071,6 +1123,9 @@ mod popup_option_tests {
 /// Safari の HTML の `<select>` 要素を `osascript do JavaScript` 経由で設定する。
 /// すべての `<select>` から、テキストまたは値が `value` に大文字・小文字を
 /// 区別せず一致する `<option>` を探し、値を設定して `change` イベントを送る。
+// 【補足】【注意】element_index は結果メッセージに使うだけで、実際にはページ内の全 <select> を先頭から走査し、
+// 最初に一致した option を設定する。同じ選択肢を持つ <select> が複数あると、意図と別のものが変わりうる。
+// JavaScript の戻り値は "SET:値" または "NOTFOUND:候補一覧" の文字列で、Rust 側で接頭辞を見て分岐する。
 fn set_select_via_js(
     element_index: usize,
     element_title: &str,
@@ -1185,6 +1240,7 @@ fn percent_encode_unreserved(s: &str) -> String {
     out
 }
 
+// 【補足】0〜15 を 16 進数の 1 文字（大文字）に変換する。15 を超える入力は呼び出し側で起こらない。
 fn hex_digit(n: u8) -> char {
     match n {
         0..=9 => (b'0' + n) as char,
@@ -1200,6 +1256,8 @@ mod tests {
         safari_front_document_matches, SetValueOutcome,
     };
 
+    // 【補足】tests: Safari 判定と書き込み結果の分類（classify_write）、Web コンテンツの信頼度調整を検証する。
+    // 以下は、pid と window_id の両方が最前面/フォーカス中と一致する場合だけ JavaScript 実行を許すことの検証。
     #[test]
     fn safari_script_requires_the_exact_frontmost_window() {
         assert!(safari_front_document_matches(42, 7, Some(42), Some(7)));
@@ -1220,6 +1278,7 @@ mod tests {
         );
     }
 
+    // 【補足】読み戻し値が要求値と一致し、前の値から変わっていれば (確認済み, 変化あり) になる。
     #[test]
     fn matching_read_back_verifies_the_write() {
         assert_eq!(
@@ -1242,6 +1301,7 @@ mod tests {
         );
     }
 
+    // 【補足】元から同じ値だった場合は (確認済み, 変化なし) ＝ 冪等な書き込みとして区別できることを検証する。
     #[test]
     fn idempotent_write_is_verified_but_unchanged() {
         assert_eq!(
@@ -1260,6 +1320,7 @@ mod tests {
         );
     }
 
+    // 【補足】数値でないターゲット（テキスト欄）では "007" と "7" を数値として同一視しないことを検証する。
     #[test]
     fn numeric_text_is_not_normalised_on_a_text_target() {
         assert_eq!(
@@ -1268,6 +1329,7 @@ mod tests {
         );
     }
 
+    // 【補足】書き込み前の値が読めなくても、書き込み後の値で検証はでき、changed だけ不明（None）になる。
     #[test]
     fn missing_before_still_verifies_numeric_after() {
         assert_eq!(
@@ -1276,6 +1338,8 @@ mod tests {
         );
     }
 
+    // 【補足】Web コンテンツでは読み戻しが一致しても verified=false・changed=None に格下げされ、
+    // 注意文が付くことを検証する（レンダラーに届いていない値を成功と報告しないため）。
     #[test]
     fn web_content_ax_echo_is_never_reported_as_verified() {
         let mut outcome = SetValueOutcome {
@@ -1289,6 +1353,7 @@ mod tests {
         assert!(outcome.detail.contains("not trusted for web content"));
     }
 
+    // 【補足】ネイティブ UI では読み戻し結果をそのまま信頼し、何も書き換えないことを検証する。
     #[test]
     fn native_read_back_remains_trusted() {
         let mut outcome = SetValueOutcome {
@@ -1302,6 +1367,7 @@ mod tests {
         assert_eq!(outcome.detail, "Set value.");
     }
 
+    // 【補足】未検証の結果では「✅ Set」が「📨 Sent (unverified)」に置き換わることを検証する。
     #[test]
     fn unverified_result_does_not_keep_a_success_checkmark() {
         let mut outcome = SetValueOutcome {

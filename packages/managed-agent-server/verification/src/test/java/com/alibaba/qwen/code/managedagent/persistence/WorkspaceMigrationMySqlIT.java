@@ -45,6 +45,14 @@ import java.util.concurrent.TimeoutException;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ストレージ移行（workspace migration）とスキーマ初期化に関する MySQL 結合テスト（IT）。
+// 検証対象は主に次の 3 つ:
+// 1. ManagedSchema.initialize（DB スキーマの初回作成）が、旧形式の移行証跡や作りかけのテーブルを見つけたら
+//    何も変更せずに拒否すること（データを壊さない安全側の失敗）。
+// 2. 移行フェンス（ma_storage への fence 行挿入）がコミットされるまで、同じテナントのセッション作成などの受付が
+//    行ロックで待たされ、コミット後にフェンスを見て拒否されること。他テナントは待たされないこと。
+// 3. REPEATABLE READ のスナップショットより後にコミットされたセッションも移行処理が見落とさないこと。
+// 実行には -Dmysql.url / -Dmysql.user が必要。テストごとに使い捨てデータベースを作成し @AfterEach で削除する。
 class WorkspaceMigrationMySqlIT {
     @TempDir Path temp;
     private JdbcTemplate admin;
@@ -67,6 +75,9 @@ class WorkspaceMigrationMySqlIT {
         jdbc = new ManagedSchemaJdbcTemplate(data);
     }
 
+    // 【補足】旧実装のテーブル managed_workspace_migration に完了済みの移行証跡がある DB に対しては、
+    // 初期化が IllegalStateException で拒否し、旧テーブルの内容を変えず、新しい ma_ テーブルも 1 つも作らないことを確認する。
+    // 証跡を黙って無視・上書きすると、過去の移行結果が失われるため。
     @Test
     void freshBaselineRefusesLegacyMigrationEvidenceWithoutMutatingIt() {
         jdbc.execute(
@@ -83,6 +94,8 @@ class WorkspaceMigrationMySqlIT {
                                         + " = ? AND LEFT(table_name, 3) = 'ma_'", Integer.class, schema)).isZero();
     }
 
+    // 【補足】空の DB を初期化すると、契約（ManagedSchemaContract.TABLES）で定めたテーブルがちょうど全部作られ、
+    // セッション資源 GC 用の操作行は初期状態では存在しないことを確認する。
     @Test
     void freshBaselineContainsOneGcAuthorityAndEveryContractTable() {
         ManagedSchema.initialize(data);
@@ -94,6 +107,9 @@ class WorkspaceMigrationMySqlIT {
                                         + " 'SESSION_RESOURCE_GC'", Integer.class)).isZero();
     }
 
+    // 【補足】MySQL の照合順序（collation）は既定で大文字小文字を区別しないことが多いが、テナント ID "Tenant" と "tenant" は
+    // 別物として扱われ、それぞれの移行証跡が独立して 1 件ずつ残ることを確認する（バイナリ比較のスコープ）。
+    // 再度 initialize しても既存の操作行が一切変わらない（冪等）ことも検証する。
     @Test
     void freshBinaryScopeKeepsCaseDistinctMigrationEvidence() {
         ManagedSchema.initialize(data);
@@ -112,18 +128,29 @@ class WorkspaceMigrationMySqlIT {
         assertThat(jdbc.queryForList("SELECT " + ManagedSchemaProjection.OPERATION.columns() + " FROM ma_operation ORDER BY operation_ref")).isEqualTo(before);
     }
 
+    // 【補足】セッション作成版。共通処理 admissionWaitingForMigration...（下）を cwd=false で実行する。
+    // @Timeout(30) はデッドロック等で無限に待たないための保険。
     @Test
     @Timeout(30)
     void creationWaitingForMigrationSeesCommittedFenceAndPreservesReplay() throws Exception {
         admissionWaitingForMigrationSeesCommittedFenceAndPreservesReplay(false);
     }
 
+    // 【補足】旧方式の作業ディレクトリ（cwd）変更操作の完了版。共通処理を cwd=true で実行する。
     @Test
     @Timeout(30)
     void legacyCwdSettlementWaitingForMigrationSeesCommittedFence() throws Exception {
         admissionWaitingForMigrationSeesCommittedFenceAndPreservesReplay(true);
     }
 
+    // 【補足】REPEATABLE READ では、トランザクション開始後の最初の読み取りでスナップショットが固定され、
+    // その後に他の接続がコミットした行は通常の SELECT では見えない。
+    // 1. 移行側トランザクションで ma_session の件数（0 件）を読み、スナップショットを固定する。
+    // 2. 別接続で ACTIVE なセッションを追加してコミットする（通常の SELECT ではまだ 0 件に見える）。
+    // 3. その状態で WorkspaceMigrationStore を作る（コンストラクタで移行計画を立てる）と、
+    //    ロック付き読み取りで後から来たセッションを検出し migration_member_uninitialized で拒否する。
+    // 4. 拒否後は移行操作もフェンスも残らず、追加したセッションはそのまま残っていることを確認する。
+    // スナップショットの古い情報で移行を始めると、移行対象から漏れたセッションのデータが失われる恐れがある。
     @Test
     @Timeout(30)
     void migrationSeesSessionCommittedAfterItsRepeatableReadSnapshot() throws Exception {
@@ -172,6 +199,15 @@ class WorkspaceMigrationMySqlIT {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage WHERE fence_operation_id IS NOT NULL", Long.class)).isZero();
     }
 
+    // 【補足】上の 2 つのテストの共通本体。手順:
+    // 1. テナント migrating / unrelated にそれぞれワークスペースとアクセス権を用意し、migrating に元のセッション original を作る。
+    //    cwd=true の場合は旧方式の cwd 変更操作も用意して担当（claim）しておく。
+    // 2. 別接続（migration）で配置ロックを取り、移行フェンス行を未コミットのまま挿入する。
+    // 3. 別スレッドで migrating の受付（セッション作成 or cwd 変更完了）を始めると、ma_storage の行ロック待ちになることを
+    //    performance_schema のロック待ち情報で確認する。unrelated テナントの受付は 5 秒以内に完了する（巻き込まれない）。
+    // 4. フェンスをコミットすると、待っていた受付は workspace_unavailable（409、再試行不可）で拒否される。
+    // 5. 最後に（フェンスはロールバック済み）、同じ冪等キー original で再作成すると「再送（replay）」として
+    //    元のセッションがそのまま返り、ワークスペース束縛も変わらないことを確認する。
     private void admissionWaitingForMigrationSeesCommittedFenceAndPreservesReplay(boolean cwd) throws Exception {
         ManagedSchema.initialize(data);
         for (String tenant : List.of("migrating", "unrelated")) {
@@ -273,6 +309,7 @@ class WorkspaceMigrationMySqlIT {
         }
     }
 
+    // 【補足】移行中を示すフェンス行（fence_operation_id 付き）を、渡された接続のトランザクション内で挿入する（コミットは呼び出し側）。
     private void installMigrationFence(Connection migration) throws SQLException {
         try (var fence = migration.prepareStatement(
                 "INSERT INTO ma_storage (tenant_id, storage_id, fence_operation_id) VALUES ("
@@ -282,6 +319,8 @@ class WorkspaceMigrationMySqlIT {
         }
     }
 
+    // 【補足】指定テナントで冪等キー key を持つセッション作成コマンドを発行する補助メソッド。
+    // 同じキーで再度呼ぶと新規作成ではなく再送（replayed=true）として既存セッションが返る。
     private StoreModels.Admission create(ManagedAgentStore store, TransactionTemplate transaction, String tenant, String key) {
         return transaction.execute(status -> store.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
                 .tenantId(tenant)
@@ -293,6 +332,9 @@ class WorkspaceMigrationMySqlIT {
                 .build()));
     }
 
+    // 【補足】head 行を持たない（headless）削除済みセッションのリカバリ調査（currentSource）がテナント A のロックを取っている間でも、
+    // テナント B の新しいセッションの writer 取得が待たされないことを検証する。
+    // 別スレッド側はロック待ちタイムアウトを 2 秒に縮め、ブロックされたら早く失敗するようにしている。
     @Test
     @Timeout(30)
     void headlessRetirementDoesNotBlockAnotherTenantsWriter() throws Exception {
@@ -341,6 +383,7 @@ class WorkspaceMigrationMySqlIT {
         }
     }
 
+    // 【補足】ma_ テーブルが一部だけ存在する中途半端な DB では、初期化が拒否し、不足テーブルを勝手に追加しないことを確認する。
     @Test
     void baselineRefusesAnIncompleteCatalogWithoutAddingOtherTables() {
         jdbc.execute("CREATE TABLE ma_operation (operation_ref VARBINARY(1024) PRIMARY KEY)");
@@ -350,6 +393,7 @@ class WorkspaceMigrationMySqlIT {
                                         + " = ?", Integer.class, schema)).isOne();
     }
 
+    // 【補足】指定状態のセッション行と、その作成受領記録（receipt）・イベントストリーム行をまとめて挿入するテストデータ準備。
     private void seed(JdbcTemplate writer, String tenant, String session, String state) {
         writer.update(
                 "INSERT INTO ma_session (tenant_id, session_id, agent_id, status, gmt_create, gmt_modified, workspace_id, workspace_generation, workspace_storage_id, cwd_relative, context_config_ref, context_revision, workspace_config_ref, workspace_policy_ref, deleted_at) VALUES (?, ?, 'qwen-code', ?, 1, 1, 'workspace', 1, 'storage', '.', ?, 1, ?, ?, ?)",

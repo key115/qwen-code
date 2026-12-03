@@ -12,6 +12,17 @@ import {
 import { SseFramingError } from '../../src/daemon/sse.js';
 import type { DaemonWorkspaceArtifactLibraryStreamEvent } from '../../src/daemon/types.js';
 
+// 【補足】このファイルの役割: ワークスペース単位のクライアント（WorkspaceDaemonClient）の
+// artifactLibrary() / artifactLibraryStream()（packages/sdk-typescript/src/daemon/DaemonClient.ts）の単体テスト。
+// 「アーティファクトライブラリ」は、ワークスペース内の各セッションが作成した成果物
+// （レポート、ファイル等の artifact）をセッション横断で一覧する API。
+// - artifactLibrary(): 一覧全体を 1 回の JSON 応答（エンベロープ）で取得する。
+// - artifactLibraryStream(): 同じ内容を SSE（Server-Sent Events）でセッションごとに逐次受け取る。
+// fetch をモックし、URL・ヘッダー・SSE パース結果・エラー変換を検証する。
+
+// 【補足】テスト用に、与えた文字列チャンクを順に流して閉じる ReadableStream（Web Streams API）を作る。
+// 実サーバーの SSE レスポンスボディを模擬するためのもの。
+// TextEncoder で文字列を UTF-8 のバイト列（Uint8Array）に変換して enqueue する。
 function createSseStream(
   chunks: readonly string[],
 ): ReadableStream<Uint8Array> {
@@ -27,6 +38,13 @@ function createSseStream(
 }
 
 describe('WorkspaceDaemonClient artifactLibrary', () => {
+  // 【補足】JSON 版の取得を検証する。
+  // 1. workspaceByCwd('/work/proj') でワークスペースをパス指定すると、URL では %2F にエンコードされること。
+  // 2. token は Authorization: Bearer ヘッダー、clientId は X-Qwen-Client-Id ヘッダーとして送られること。
+  // 3. 応答のエンベロープ（sessions と errors）が欠落なく返ること。
+  //    特に errors 内の snapshotSize / maxBytes / retryable などの追加フィールドが
+  //    SDK 側で捨てられないことを確認している（UI がサイズ超過の詳細や再試行可否を表示するため）。
+  // 【補足】`1 as const` はリテラル型 1 として扱わせる TypeScript の指定（number に広がらないようにする）。
   it('requests JSON GET /workspaces/:workspace/artifact-library and parses the envelope result', async () => {
     const payload = {
       v: 1 as const,
@@ -106,6 +124,10 @@ describe('WorkspaceDaemonClient artifactLibrary', () => {
     );
   });
 
+  // 【補足】ストリーム版を検証する。SSE の各フレーム（"event: 名前" と "data: JSON" の組、空行区切り）が
+  // { type: イベント名, ...data } の形のオブジェクトに変換されて順に yield されることを確認する。
+  // 先頭の ': heartbeat' は SSE のコメント行（接続維持用）で、イベントとしては出力されないことも暗に検証している。
+  // また、リクエストに Accept: text/event-stream が付き、JSON 版と同じ URL を使うこと（内容交渉で切り替える）も確認する。
   it('streams start, session, session_error, complete, and error events with Accept: text/event-stream', async () => {
     const sseBody = [
       ': heartbeat\n\n',
@@ -123,6 +145,7 @@ describe('WorkspaceDaemonClient artifactLibrary', () => {
     );
     const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
 
+    // 【補足】for await...of は非同期ジェネレーター（AsyncGenerator）から値を 1 つずつ待って取り出す構文。
     const events: DaemonWorkspaceArtifactLibraryStreamEvent[] = [];
     for await (const event of client
       .workspaceById('ws-1')
@@ -179,6 +202,8 @@ describe('WorkspaceDaemonClient artifactLibrary', () => {
     ]);
   });
 
+  // 【補足】ストリームを要求したのに Content-Type が application/json で返ってきた場合（古いデーモンや
+  // プロキシの誤動作など）、黙って空として扱わず SseFramingError で失敗させることを検証する。
   it('rejects a non-SSE 200 response on artifactLibraryStream with SseFramingError', async () => {
     const fetch = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ v: 1, sessions: [], errors: [] }), {
@@ -193,10 +218,16 @@ describe('WorkspaceDaemonClient artifactLibrary', () => {
         .workspaceById('ws-1')
         .artifactLibraryStream()) {
         // unreachable
+        // （ここには到達しない）
       }
     }).rejects.toThrow(SseFramingError);
   });
 
+  // 【補足】ストリーム開始前（SSE ヘッダー送出前）のエラー応答が DaemonHttpError に変換されることを検証する。
+  // - 1 回目の fetch: 503 + SSE 接続数上限。Retry-After ヘッダーの値が err.retryAfter に入ること。
+  // - 2 回目の fetch: 409 + アーティファクトライブラリ利用不可（JSON 版 artifactLibrary() で確認）。
+  // mockResolvedValueOnce を連ねると、呼び出し順に異なるレスポンスを返せる。
+  // 呼び出し側はこの status / body.code / retryAfter を見て、待って再試行するかエラー表示するかを決める。
   it('maps pre-stream 503 sse_connection_limit_exceeded and 409 artifact_library_unavailable to DaemonHttpError', async () => {
     const fetch = vi
       .fn()
@@ -231,6 +262,7 @@ describe('WorkspaceDaemonClient artifactLibrary', () => {
         .workspaceById('ws-1')
         .artifactLibraryStream()) {
         // unreachable
+        // （ここには到達しない）
       }
     }).rejects.toSatisfy((err: unknown) => {
       return (

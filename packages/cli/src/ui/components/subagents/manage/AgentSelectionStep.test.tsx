@@ -15,10 +15,16 @@ import type {
 import { useKeypress } from '../../../hooks/useKeypress.js';
 import { AgentSelectionStep } from './AgentSelectionStep.js';
 
+// 【補足】このファイルの役割: サブエージェント管理ダイアログ（AgentsManagerDialog.tsx）の
+// エージェント選択ステップ（AgentSelectionStep.tsx）のテスト。Ctrl+N / Ctrl+P（readline 系エディタの
+// 「次/前」キー）で選択を上下に動かせることを確認する。
+// useKeypress フックをモックし、コンポーネントが登録したキーハンドラーを activeKeypressHandler に捕まえて、
+// テストから直接キーイベントを送り込む（実際の stdin を使わずに済む）。
 vi.mock('../../../hooks/useKeypress.js');
 
 let activeKeypressHandler: KeypressHandler | null = null;
 
+// 【補足】Key オブジェクトの既定値を作り、テストで指定した項目だけ上書きする（Partial<Key> は全項目任意の Key 型）。
 const createKey = (overrides: Partial<Key>): Key => ({
   name: '',
   sequence: '',
@@ -29,6 +35,7 @@ const createKey = (overrides: Partial<Key>): Key => ({
   ...overrides,
 });
 
+// 【補足】捕まえたキーハンドラーを act() の中で呼ぶ。act() は React の状態更新と再描画を完了させてから戻る。
 const pressKey = (overrides: Partial<Key>) => {
   if (!activeKeypressHandler) {
     throw new Error('No active keypress handler');
@@ -39,6 +46,7 @@ const pressKey = (overrides: Partial<Key>) => {
   });
 };
 
+// 【補足】テスト用の SubagentConfig を最小限の項目だけで作る。
 const agent = (
   name: string,
   level: SubagentConfig['level'] = 'project',
@@ -53,6 +61,7 @@ const agent = (
 describe('AgentSelectionStep', () => {
   beforeEach(() => {
     activeKeypressHandler = null;
+    // 【補足】isActive が true のハンドラーだけを「現在キー入力を受け取るハンドラー」として記録する。
     vi.mocked(useKeypress).mockImplementation((handler, { isActive }) => {
       if (isActive) {
         activeKeypressHandler = handler;
@@ -61,6 +70,8 @@ describe('AgentSelectionStep', () => {
   });
 
   it('navigates with Ctrl+N/P readline aliases', () => {
+    // 【補足】'●\uFE0E' は選択中の行の印（\uFE0E は絵文字ではなく文字として表示させる異体字セレクタ）。
+    // '\u000E' は Ctrl+N、'\u0010' は Ctrl+P の制御文字。
     const { lastFrame } = render(
       <AgentSelectionStep
         availableAgents={[agent('first'), agent('second')]}

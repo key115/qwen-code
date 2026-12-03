@@ -11,6 +11,12 @@ import { describe, expect, it } from 'vitest';
 import { FIXED_CAPTURE_TIME } from './e2e/visuals/constants';
 import smokeConfig from '../playwright.config';
 
+// 【補足】このファイルの役割: Web Shell のビジュアル回帰テスト（e2e/visuals/ 配下の Playwright スクリーンショット比較）と
+// E2E スモークテストが前提としている「約束事（contract）」を、ソースや CSS・設定ファイルを文字列として読んで検証する
+// 静的テスト。実際にブラウザは起動しない。
+// ビジュアルテスト自体は失敗しても CI を赤くしない設定のため、そこが壊れても誰も気付かない。
+// そこで、必ず CI を止める通常の vitest（npm run test:ci:workspaces）側にこの検査を置いている。
+
 /*
  * Contracts the visuals pipeline depends on and that no runtime assertion
  * can reach.
@@ -22,12 +28,26 @@ import smokeConfig from '../playwright.config';
  * preview even when a scenario fails. An invariant asserted in there can be
  * violated without any red build. This file is collected by
  * `npm run test:ci:workspaces`, which gates.
+ *
+ * 日本語
+ * ビジュアル（スクリーンショット）パイプラインが依存しているが、実行時のどのアサーションからも
+ * 検証できない約束事（contract）。
+ *
+ * これらはわざと `e2e/` の「外」の vitest ファイルに置いている。`vitest.config.ts` は `e2e/**` を除外し、
+ * `playwright.config.ts` は visuals ディレクトリ配下を無視する。さらにビジュアルスイートを実行する唯一の
+ * ワークフローステップは設計上 `continue-on-error: true` なので、シナリオが失敗してもジョブは緑のまま
+ * プレビューを公開する。つまり、あちら側でアサートした不変条件は、ビルドを赤くすることなく破られ得る。
+ * このファイルは CI を止める（gate する）`npm run test:ci:workspaces` で収集される。
  */
 
+// 【補足】ESM では CommonJS の __dirname が使えないため、import.meta.url（このファイルの file:// URL）から
+// ディレクトリパスを求めている。HERE は packages/web-shell/client を指す。
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VISUALS_DIR = join(HERE, 'e2e/visuals');
 const E2E_UTILS_DIR = join(HERE, 'e2e/utils');
 
+// 【補足】指定ディレクトリ直下の .ts ファイル（skip に含むものを除く）を読み、
+// [client/ からの相対パス, ファイル内容] の組の配列で返すヘルパー。
 function readSources(
   dir: string,
   skip: readonly string[] = [],
@@ -53,6 +73,18 @@ describe('visual capture contracts', () => {
     // written. `e2e/utils` is scanned because `mockDaemon.ts` holds the date
     // the default scenario's session rows actually render through
     // `formatRelativeTime` -- scanning only `visuals/` missed it.
+    //
+    // 日本語
+    // 固定されたキャプチャ時刻「より後」の日付を持つフィクスチャ（テストデータ）は、黙って「たった今」と表示される。
+    // `formatRelativeTime` は `Date.now() - value` を計算するので、未来の値だと経過時間が負になり、
+    // `mins < 1` の分岐に入るためだ。実際に起きたことがある — 以前の定数ではチャンネル編集画面の
+    // 2026-07-28 付けペアリング要求が「たった今」になったが何も失敗せず、プレビューの差分を目視して初めて発覚した。
+    //
+    // `constants.ts` は境界（固定時刻）そのものを書いている場所なのでスキャン対象から外す。
+    // `e2e/utils` をスキャンするのは、既定シナリオのセッション行が `formatRelativeTime` で実際に描画する日付を
+    // `mockDaemon.ts` が持っているから — `visuals/` だけをスキャンしていたときはそれを見逃していた。
+    // 【補足】手順: 対象ファイル中の ISO 8601 形式の文字列リテラル（'2026-01-02T03:04:05Z' など）を正規表現で抜き出し、
+    // FIXED_CAPTURE_TIME 以降の日時を違反（offenders）として集める。
     const sources = [
       ...readSources(VISUALS_DIR, ['constants.ts']),
       ...readSources(E2E_UTILS_DIR),
@@ -73,11 +105,17 @@ describe('visual capture contracts', () => {
     // Fix by dating the fixture earlier, not by moving the clock forward: the
     // clock is what every capture renders at, and pushing it out re-dates every
     // other relative label in the suite.
+    // 直すときはフィクスチャの日付を前にずらすこと。時計を先に進めてはいけない:
+    // 時計はすべてのキャプチャが描画される時刻であり、それを動かすとスイート内の他の相対時刻ラベルが全部変わってしまう。
     expect(offenders).toEqual([]);
 
     // The scan reaches ISO string literals only. Epoch-millis fixtures and
     // date-only strings stay invisible to it, so this is a floor rather than a
     // proof; it fails loudly on the shape that actually regressed.
+    // このスキャンが拾えるのは ISO 形式の文字列リテラルだけ。エポックミリ秒のフィクスチャや日付のみの文字列は
+    // 見えないので、これは証明ではなく最低限の歯止め（floor）である。実際に回帰した形に対しては確実に失敗する。
+    // 【補足】ファイル数が 5 より多いことの確認は、パス変更などでスキャン対象が空になり「違反 0 件」で
+    // 素通りするのを防ぐため。
     expect(sources.length).toBeGreaterThan(5);
   });
 
@@ -86,6 +124,12 @@ describe('visual capture contracts', () => {
     // reads the page clock -- so dropping the call, or moving it after
     // `page.goto`, leaves every test green while timestamped captures silently
     // resume drifting between the base and head passes.
+    // `freezeWallClock`（ページ内の時計を固定する処理）は暗黙的にしか実行されず、ビジュアルスイートの中で
+    // ページの時計を読むものもない。そのため、呼び出しを消したり `page.goto` の後ろへ移したりしても
+    // テストは全部緑のまま、タイムスタンプを含むキャプチャが base（変更前）と head（変更後）の比較で
+    // 再びずれ始めてしまう。
+    // 【補足】harness.ts のソースを文字列として読み、各ナビゲーション用ヘルパー関数の本体内で
+    // freezeWallClock の呼び出し位置が page.goto より前にあることを indexOf の大小で検証する。
     const harness = readFileSync(join(VISUALS_DIR, 'harness.ts'), 'utf8');
 
     for (const helper of [
@@ -120,6 +164,18 @@ describe('visual capture contracts', () => {
     // required only of `.tip`, whose row wraps and therefore has a ragged last
     // line to move into. `.toolTimeTip`'s row cannot wrap and is about as tall
     // as the chip, so it has no slack and stays where it is.
+    //
+    // 日本語
+    // ホバー時に出るタイムスタンプの小さなラベル（chip）はホバーするまで `opacity: 0` で、ターン失敗時の
+    // キャプチャが削除されて以降、それを描画するキャプチャは 1 つもない。そのため、配置の基準を `top` に戻したり
+    // 半透明の背景を復活させたりしてもスイートは全部緑のまま、このテストが固定しているバグ —
+    // 文字の上端（ascender）が切れる問題（"finished." が "finisheu." に見える。元はプレビューで報告された形）—
+    // が再発してしまう。
+    //
+    // 不透明であることはすべての chip に必須: 半透明の重ね表示の下にある文字は合成されて崩れた文字に見える。
+    // 下端基準（bottom anchor）の配置は `.tip` にだけ必須で、その行は折り返すので、最終行の右側に余白があり
+    // そこへ移せる。`.toolTimeTip` の行は折り返さず chip とほぼ同じ高さなので、余裕がなくそのままの位置にする。
+    // 【補足】chips の各要素は [CSS ファイル, セレクタ, 下端基準が必須か]。`as const` で読み取り専用のタプルとして型付けしている。
     const chips = [
       ['components/MessageTimestamp.module.css', '.tip', true],
       [
@@ -185,6 +241,29 @@ describe('visual capture contracts', () => {
     // `contextOptions` reads back correctly from `project.use` and still leaves
     // the page on `no-preference`. That refactor looks like a cleanup, keeps
     // this suite green on the string alone, and silently re-arms the race.
+    //
+    // 日本語
+    // `captureScreenshot` は `animations: 'disabled'` を渡すが、これはスクリーンショット開始時点で「既に実行中の」
+    // アニメーションを終了状態にするだけである。アーティファクトドックの開くアニメーションはこれに頼れない:
+    // `artifactPanelDockOpen` は `flex-basis`/`width` を 0 から `--artifact-panel-dock-width` まで 200ms かけて
+    // 変化させるので、ドックされたパネルの区切り線がパネル幅いっぱいを横切り、しかもどのスクリーンショット
+    // テストのアサーションもドックを待っていない。cockpit シナリオでの計測（#11465）: `.artifactPanelDock` が
+    // 挿入された時点で `dock.getAnimations()` は `artifactPanelDockOpen` を `currentTime: 0` の `running` と報告し、
+    // ドックの矩形は `width: 0`、区切り線は `x: 1276`。落ち着いた後は `width: 504`、`x: 772`。
+    // キャプチャがその期間に入るかどうかは、ドックのマウントとテストのキャプチャ前待機の間のタイミング競合になる —
+    // #11465 がこの画面で報告した症状そのもの: 全高の区切り線が数 px ずれ、同じコミットでもある描画では 1.31%、
+    // 再実行では 0% の差分になる。
+    //
+    // CSS にはまさにこのための除外指定（prefers-reduced-motion）が既にあるが、Playwright の既定値は
+    // `no-preference`（同じ実行で計測: `matchMedia('(prefers-reduced-motion: reduce)').matches === false`）なので、
+    // 一度も適用されていなかった。両方をアサートするのは、片方だけでは効果がないから:
+    // 設定を消すと競合が再発し、CSS ブロックを消すと設定が無意味になるのに、テストはすべて緑のままになる。
+    //
+    // 設定側は、単なる `reducedMotion: 'reduce'` ではなく `contextOptions` 内にある形でアサートする必要がある。
+    // テストランナーは自分で宣言しているオプション（`viewport`, `userAgent`, `colorScheme`, ...）しか転送せず、
+    // `reducedMotion` はその中にない。そのため `contextOptions` の外へ出すと、`project.use` からは正しく読めるのに
+    // ページは `no-preference` のままになる。その変更は一見ただの整理に見え、文字列だけならこのスイートも緑のまま、
+    // 黙って競合を再発させてしまう。
     const config = readFileSync(
       join(HERE, '..', 'playwright.visuals.config.ts'),
       'utf8',
@@ -220,6 +299,23 @@ describe('visual capture contracts', () => {
     // fails without it — leaves the coin flip in place and every test green.
     // Scoped to the cockpit spec rather than to `captureScreenshot` because a
     // blanket blur moved 11 of 68 views, `slash-menu-dark` by 30.1%.
+    //
+    // 日本語
+    // どの要素がフォーカスを持っているかはキャプチャに影響する状態なのに、パイプラインの他のどこもそれを固定していない。
+    // cockpit 画面はマウント時に戻るボタンへ自動フォーカスする（`SessionWorkflowCockpit.tsx`:
+    // `backButtonRef.current?.focus()`）。Chrome がプログラムによるフォーカスで `:focus-visible` のリングを描くかは
+    // ヒューリスティックで決まるので、同じツリーが両方の見た目で描画されていた。変更のない同一ツリーを
+    // 5 回連続キャプチャした計測（#11465）では、ライト・ダークともに 5 回中 3 回リングがあり、そのたびに
+    // 閾値の 2.5 倍となる 0.05% の差分でその画面が CHANGED 判定になった。差分のある 499 ピクセルはすべて
+    // リングの範囲内（x 280-360, y 69-112）で、ボタン自体の枠線とラベルはバイト単位で同一だった。
+    //
+    // 上の `freezeWallClock` のガードと同様に「順序」としてアサートする: 呼び出しを `captureScreenshot` の後ろへ
+    // 移しても — あるいは、それがなくても失敗するシナリオがないので消してしまっても — 運任せの状態が残るのに
+    // テストは全部緑になるからだ。`captureScreenshot` 全体ではなく cockpit のテストに範囲を限定しているのは、
+    // 一律に blur（フォーカス解除）すると 68 画面中 11 画面が変化し、`slash-menu-dark` は 30.1% も変わったから。
+    // 【補足】ここでは (1) harness.ts に clearFocus が定義されていること、(2) captureScreenshot の本体内では
+    // clearFocus を呼んでいない（シナリオごとのオプトインのまま）こと、(3) session-workflow.spec.ts で
+    // clearFocus がキャプチャより前に呼ばれていること、の 3 点を確認している。
     const harness = readFileSync(join(VISUALS_DIR, 'harness.ts'), 'utf8');
     expect(harness, 'harness must define clearFocus').toMatch(
       /export async function clearFocus\(/,
@@ -248,6 +344,11 @@ describe('visual capture contracts', () => {
     // Touch devices get no hover reveal: the (hover: none) block keeps row
     // actions always visible, and this (0,4,0) rule would out-specify it on a
     // sticky tap-hover, hiding (but not disarming) the buttons.
+    // タッチ端末ではホバーで表示する仕組みが使えない: (hover: none) のブロックが行の操作ボタンを常に表示させているが、
+    // この詳細度 (0,4,0) のルールがあると、タップ後にホバー状態が残る（sticky tap-hover）とそれに勝ってしまい、
+    // ボタンを（押せるのに）見えなくしてしまう。
+    // 【補足】そこで、このルールがファイル中に 1 回だけ現れ（indexOf と lastIndexOf が一致）、それが
+    // `@media (hover: hover)` ブロックの中にあることを検証する。
     const css = readFileSync(
       join(HERE, 'components/sidebar/WebShellSidebar.module.css'),
       'utf8',
@@ -269,6 +370,13 @@ describe('visual capture contracts', () => {
     // playwright ignores **/visuals/**, and the visuals step is
     // continue-on-error). Pin the rule here so a later refactor of `.actions`
     // cannot drop it with every gate green.
+    // 5 つ目の操作ボタン（"Ask for details"）があると、行が 320px のパネル幅を超えることがある。flex-end の行は
+    // 「左」にはみ出し、それは scrollWidth に現れない。`flex-wrap: wrap` があるからこそ、すべてのボタンが
+    // パネル内に収まりクリックできる。これを測るテストはビジュアル用の Playwright ケースだけで、
+    // それを収集する CI ゲートはない（vitest は e2e/** を除外、playwright は **/visuals/** を無視、
+    // ビジュアルのステップは continue-on-error）。後で `.actions` をリファクタリングしたときに、
+    // ゲートが全部緑のままこのルールが消えないよう、ここで固定する。
+    // 【補足】AskUserQuestion はエージェントがユーザーに質問するときの選択肢 UI。CSS コメントを先に除去してから検査している。
     const css = readFileSync(
       join(HERE, 'components/messages/AskUserQuestion.module.css'),
       'utf8',
@@ -277,6 +385,9 @@ describe('visual capture contracts', () => {
     // @container form) may turn wrapping off for the same selector. Matching
     // each `.actions { … }` block rather than only the first one keeps a later
     // override from slipping through green.
+    // 基本ルールは折り返し指定を持たねばならず、その後の上書き（例: 幅が狭いときの @container 形式）が
+    // 同じセレクタで折り返しを無効にしてもいけない。最初のブロックだけでなく、すべての `.actions { … }` ブロックを
+    // 照合することで、後から追加された上書きが緑のまま素通りするのを防ぐ。
     const actionBlocks = [...css.matchAll(/\.actions\s*\{([^}]*)\}/g)].map(
       (m) => m[1],
     );
@@ -295,6 +406,8 @@ describe('visual capture contracts', () => {
     // Markup half: the wrap rule only protects the details button if that
     // button is rendered inside the .actions row. Pin that it appears in the
     // row region of the component, not orphaned by a markup-only refactor.
+    // マークアップ側: 折り返しルールが詳細ボタンを守れるのは、そのボタンが .actions 行の中に描画されている場合だけ。
+    // マークアップだけのリファクタリングで行から外されていないこと（行より後ろに出現すること）を固定する。
     const tsx = readFileSync(
       join(HERE, 'components/messages/AskUserQuestion.tsx'),
       'utf8',
@@ -317,6 +430,16 @@ describe('smoke lane browser projects', () => {
   // silently drop the repo's only WebKit execution while the separately
   // pinned WebKit install steps (scripts/tests/no-ak-integration-ci.test.js)
   // keep every gate green.
+  //
+  // 日本語
+  // `npm run test:e2e:smoke` は playwright.config.ts のすべてのプロジェクトに対して `--grep @smoke` で絞り込む。
+  // テスト時にそのプロジェクト一覧を読むものはなく、Playwright はプロジェクト定義が消えても失敗せず、
+  // 単に収集するテストが減るだけである。そのため WebKit プロジェクトを削除したり対象範囲を変えたりすると、
+  // このリポジトリで唯一の WebKit 実行が黙って消えるのに、別途固定されている WebKit インストール手順
+  // （scripts/tests/no-ak-integration-ci.test.js）のおかげで全ゲートが緑のままになってしまう。
+  // 【補足】そこで、chromium と webkit のそれぞれについて「*.mobile.spec.ts を対象にし、かつ grep 条件が
+  // @smoke にマッチする（または grep 指定なし）」プロジェクトが 1 つ以上あることを検証する。
+  // testMatch / grep は文字列・正規表現・配列のいずれもあり得るので、[x].flat() で配列にそろえてから調べている。
   it('keeps a WebKit and a Chromium mobile project intersecting --grep @smoke', () => {
     const projects = smokeConfig.projects ?? [];
     const coversMobileSpecs = (project: (typeof projects)[number]) =>

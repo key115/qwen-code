@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: `qwen serve` の「セッション用 git worktree の保持数制限（retention）」
+// 関連テストで使うフィクスチャ群。一時ディレクトリに本物の git リポジトリを作り、セッションに紐づく
+// worktree・サイドカー（worktree 情報の JSON）・トランスクリプト（会話ログ .jsonl）を用意する。
+// 保持処理本体: packages/cli/src/serve/server/worktree-retention.ts（設定 worktree.maxRetained を超えた
+// 古い worktree を片付ける）。主な利用元: packages/cli/src/serve/server/session-archive.test.ts、
+// session-worktree-restore.test.ts、server-workspace-service.test.ts。
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -18,6 +24,8 @@ import {
   type WorkspaceRuntime,
 } from '../serve/workspace-registry.js';
 
+// 【補足】makeRetentionRepo() が返すテスト用一式: ワークスペースのランタイム、リポジトリのパス、
+// 初回コミットのハッシュ（head）、セッション管理サービス、worktree 操作サービス、隔離した HOME。
 export interface RetentionTestRuntime {
   runtime: WorkspaceRuntime;
   repo: string;
@@ -27,6 +35,8 @@ export interface RetentionTestRuntime {
   home: string;
 }
 
+// 【補足】git コマンドを同期実行して標準出力を返す。環境変数を最小限にし、グローバル/システムの git 設定を
+// /dev/null に向けることで、開発者マシンの ~/.gitconfig（署名必須やフックなど）の影響を受けないようにする。
 function git(cwd: string, home: string, ...args: string[]): string {
   return execFileSync('git', args, {
     cwd,
@@ -40,6 +50,13 @@ function git(cwd: string, home: string, ...args: string[]): string {
   }).trim();
 }
 
+// 【補足】root 配下に名前付きのテスト用リポジトリを作る。手順:
+//   1. repo-<name>（リポジトリ）、home-<name>（隔離 HOME）を作り、main ブランチで git init。
+//   2. tracked.txt と delete-me.txt をコミット（後で「変更あり（dirty）」状態を作るための素材）。
+//   3. WorkspaceRuntime 相当のオブジェクトを組み立てる。name が 'primary' なら主ワークスペース扱い。
+//      bridge.getSessionSummary は常に SessionNotFoundError を投げ、「稼働中ではない（オフラインで保持された）
+//      セッション」として扱われるようにしている。
+// 必要なプロパティだけを持つオブジェクトを `as unknown as 型` で無理やり型に合わせている（テスト用の簡易化）。
 export function makeRetentionRepo(
   root: string,
   name: string,
@@ -101,6 +118,13 @@ export function makeRetentionRepo(
   };
 }
 
+// 【補足】保持対象となるセッションを 1 つ作る。手順:
+//   1. head から切り離し（detached）状態の worktree を作成。branch 指定があればブランチを切る。
+//   2. dirty 指定なら、追跡ファイルの内容と実行権限の変更、未追跡バイナリの追加、ファイル削除を行い
+//      「未コミットの変更がある」状態にする（片付けで変更が失われないかの検証用）。
+//   3. worktree にセッションのマーカーを作り、サイドカー JSON（archiveState に応じた場所）を書く。
+//   4. トランスクリプトを 1 行書き、最終アクティビティ時刻（activity）をファイルの更新時刻にも反映する。
+//      保持処理は「最近使われていない」順に片付けるため、activity で古さを制御できる。
 export async function makeRetainedSession(
   target: RetentionTestRuntime,
   options: {
@@ -183,6 +207,9 @@ export async function makeRetainedSession(
   return { id: sessionId, worktreePath, sidecarPath, transcriptPath, sidecar };
 }
 
+// 【補足】リポジトリの .qwen/settings.json に worktree.maxRetained（保持上限）を書く。
+// value に 'raw' を渡すと壊れた JSON を書き、設定の読み込み失敗時の挙動を検証できる。
+// 数値以外（負数や文字列など）を渡せば、不正値で保持処理が一時停止することも検証できる。
 export function configureRetention(
   target: RetentionTestRuntime,
   value: unknown,

@@ -64,6 +64,16 @@
 //! 各ティックで呼ぶので、重複処理は許容するが、フォーカス変更、
 //! アクティブ化、アニメーションなどの副作用は許容しない。
 
+// 【補足】このファイルの役割:
+// - エージェント用カーソルのオーバーレイ（透明な最前面ウィンドウ）を、操作対象アプリのウィンドウの
+//   「すぐ上」に保つための共通インターフェース（トレイト = Java のインターフェースに相当）を定義する。
+// - 実装は各 OS 側にある: platform-windows/src/overlay.rs の WinZOrderEnforcer、
+//   platform-macos/src/cursor/overlay.rs の MacZOrderEnforcer、platform-linux/src/overlay.rs。
+//   どれも描画ループの毎ティックで reassert(固定先のウィンドウ ID) を呼ぶ。
+// - なぜ「常に最前面」にしないのか: ユーザーが別のウィンドウを前面に出したとき、そのウィンドウの
+//   上にエージェントのカーソルが重なって邪魔にならないようにするため（対象ウィンドウの z+1 に留める）。
+// - target の u64 は OS ごとのウィンドウ ID（PinAbove コマンドで指定される）。
+
 /// Keeps the overlay window at z+1 of `target`.
 ///
 /// See the [module-level docs](self) for the full behavioural contract.

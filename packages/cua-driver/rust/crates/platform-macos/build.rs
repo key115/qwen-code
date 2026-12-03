@@ -1,4 +1,16 @@
 fn main() {
+    // 【補足】このファイルの役割: platform-macos クレートのビルドスクリプト（build.rs）。
+    // - Cargo は本体をコンパイルする前にこの main() を実行し、`println!("cargo:...")` で出力された
+    //   行を「リンカーへの指示」として解釈する（Java の Maven/Gradle プラグイン設定をコードで書くイメージ）。
+    // - 行うこと:
+    //   1. macOS 以外がターゲットなら何もしない（Linux/Windows での workspace ビルドを壊さないため）。
+    //   2. AppKit など Apple のフレームワークを明示的にリンクする。
+    //   3. SDK のライブラリ検索パスを追加する（libdispatch などを見つけるため）。
+    //   4. Swift ランタイムの検索パスと rpath（実行時のライブラリ探索パス）を追加する。
+    // - これがないと、リンク時に「シンボルが見つからない」エラーや、テスト実行時に
+    //   libswift_Concurrency.dylib が読み込めないエラーになる。
+    // - `CARGO_CFG_TARGET_OS` を見るのは、build.rs 自体はビルドするマシン（ホスト）上で動くため、
+    //   `#[cfg(target_os)]` ではクロスコンパイル先を判定できないから。
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "macos" {
         return;
@@ -52,6 +64,12 @@ fn main() {
     emit_swift_runtime_link_args();
 }
 
+// 【補足】Swift ランタイムの置き場所候補を集め、実在するディレクトリだけを
+// リンク検索パス（rustc-link-search）と rpath（-Wl,-rpath）に追加する。
+// 候補は 2 系統: `xcode-select -p`（Xcode / CLT の開発者ディレクトリ）配下と、
+// `xcrun --find swiftc` で見つけた swiftc の 2 階層上（usr/）配下。
+// Swift のバージョン別ディレクトリ（swift-5.5、swift-6.2）も含める。
+// BTreeSet を使うのは重複を除き、出力順を安定させるため。
 fn emit_swift_runtime_link_args() {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};

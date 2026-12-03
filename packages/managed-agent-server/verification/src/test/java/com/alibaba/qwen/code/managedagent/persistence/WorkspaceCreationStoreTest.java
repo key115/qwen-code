@@ -35,6 +35,17 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 
+// 【補足】このファイルの役割: WorkspaceCreationStore（ワークスペースの新規作成・既存ディレクトリの選択・ローカルプロジェクトの取り込み）の単体テスト。
+// ワークスペースとは、エージェントのセッションが作業するディレクトリ（ストレージのルート＋既定の作業ディレクトリ）と
+// そのアクセス権の組。create() には 3 つの使い方がある:
+//   1. 新規作成: workspaceCreationRoot 配下に専用ディレクトリを作り、マーカーファイル（.qwen-managed-storage.json）で所有を示す。
+//   2. 既存ワークスペース内のサブディレクトリを選んで、新しいワークスペースとして登録する（ストレージは共有）。
+//   3. ローカルディレクトリの取り込み（import）: 既存プロジェクトの親ディレクトリをストレージとして登録する。
+// どの経路も冪等キー（idempotency key）で受領記録（ma_request_receipt）を残し、途中で落ちても同じキーで再実行すれば
+// 同じ結果に収束すること、取り消された権限を再実行で復活させないこと、シンボリックリンクや私的ディレクトリへの
+// すり替えを拒否すること（パストラバーサル対策）を重点的に検証する。
+// @TempDir は JUnit が用意する一時ディレクトリで、テスト後に自動削除される。
+// サブクラス WorkspaceDirectorySelectionMySqlIT が実 MySQL で同じテストを再実行する。
 class WorkspaceCreationStoreTest {
     @TempDir
     Path temp;
@@ -44,11 +55,15 @@ class WorkspaceCreationStoreTest {
     protected WorkspaceStorageGuard guard;
     protected JdbcManagedWorkspaceRegistry registry;
 
+    // 【補足】テストごとの H2 インメモリ DB（MySQL 互換モード）。MySQL 版の結合テストで上書きされる。
     protected DataSource dataSource() {
         return new DriverManagerDataSource("jdbc:h2:mem:create-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】スキーマを作り、一時ディレクトリ配下に作成ルート（created）と内部状態ディレクトリ（runtime）を設定する。
+    // WorkspaceStorageGuard（ストレージの所有と同一性を検証する仕組み）には、ファイルの fileKey（inode 相当）から
+    // 同一性を作る偽の StorageIdentityReader を渡す。ディレクトリが別物にすり替わると fileKey が変わるので検出できる。
     @BeforeEach
     void setUp() throws Exception {
         source = dataSource();
@@ -65,11 +80,16 @@ class WorkspaceCreationStoreTest {
                         "2026-10-15T00:00:00.123456789Z"));
     }
 
+    // 【補足】テスト対象の WorkspaceCreationStore を作るヘルパー。storage に Mockito の spy を渡すと途中失敗を注入できる。
+    // 毎回新しいインスタンスを作るのは、プロセス再起動後の状態を模擬するため。
     protected WorkspaceCreationStore store(WorkspaceStorageGuard storage) {
         return new WorkspaceCreationStore(jdbc, new DataSourceTransactionManager(source), storage,
                 registry, properties, new ObjectMapper(), Clock.systemUTC());
     }
 
+    // 【補足】新規作成の基本動作を検証する: 表示名の前後空白が除去される、ワークスペースごとに別のルートができる、
+    // 受領記録にローカルの絶対パス（localRoot）を含めない、他テナント・他アクターからは見えない、
+    // マーカーと同一性が一致する、同じキーの再実行は同じ結果を返しファイルも残る、既定ワークスペースにはならない。
     @Test
     void createsSeparateRegisteredRootsAndSurvivesRestart() throws Exception {
         var first = store(guard).create("tenant", "actor", "  First  ", "one");
@@ -97,6 +117,8 @@ class WorkspaceCreationStoreTest {
         assertThat(guard.createdStorageRoot("tenant", storage)).isEqualTo(root);
     }
 
+    // 【補足】ストレージ登録の直後に応答が失われた（spy で例外を投げる）場合、受領記録は PENDING で残り、
+    // 同じキーで再実行すると同じストレージ ID（created-受領キー）と同じ所有者登録を使って完了することを検証する。
     @Test
     void uncertainRegistrationResumesSameRootAndOperation() {
         var interrupted = spy(guard);
@@ -117,6 +139,9 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForMap("SELECT * FROM ma_storage_owner")).isEqualTo(before);
     }
 
+    // 【補足】完了済みリクエストの再実行（replay）では、ストレージを再登録しないこと、別の内容なら idempotency_conflict、
+    // アクセス権を削除した後の再実行で権限を復活させないこと（workspace_not_found）を検証する。
+    // 冪等キーを使った再実行が、取り消された権限の抜け道にならないようにするため。
     @Test
     void replayDoesNotRestoreRevokedAccessOrReRegisterHeldStorage() {
         var created = store(guard).create("tenant", "actor", "Held", "held");
@@ -133,6 +158,8 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_workspace", Integer.class)).isZero();
     }
 
+    // 【補足】同じ冪等キーで 2 スレッドが同時に作成しても、ワークスペースもストレージ所有者も 1 件だけ作られ、
+    // 両方が同じ結果を受け取ることを検証する。CyclicBarrier で 2 スレッドの開始を揃えている。
     @Test
     void concurrentSameKeyCreatesOneWorkspace() throws Exception {
         var barrier = new CyclicBarrier(2);
@@ -152,6 +179,8 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage_owner", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】空白のみ・改行入り・129 文字以上の名前は拒否されること、作成ルートが未設定なら機能が無効になり、
+    // 受領記録すら作らずに拒否することを検証する。
     @Test
     void validatesNamesAndDisabledConfiguration() {
         for (String name : List.of(" ", "a\nb", "x".repeat(129))) {
@@ -164,6 +193,8 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt", Integer.class)).isZero();
     }
 
+    // 【補足】ルートディレクトリがシンボリックリンクにすり替えられた場合や、同名の別ディレクトリにマーカーだけコピーされた場合
+    // （fileKey が変わる）、検証が失敗することを検証する。外部ディレクトリへの書き込みを防ぐため。
     @Test
     void refusesSymlinkAndReplacedRootsAndUnbackedStorage() throws Exception {
         assertThat(guard.createdStorageRoot("tenant", "created-" + "a".repeat(64))).isNull();
@@ -179,6 +210,8 @@ class WorkspaceCreationStoreTest {
         assertThatThrownBy(() -> guard.verify(binding(created.workspaceId()))).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】作成したワークスペースを指定して、ツールを使う最初のターン付きのセッション作成が受け付けられることを検証する
+    // （作成直後のストレージがセッション作成の検証を通過する）。
     @Test
     void initialToolTurnAdmitsCompletedDynamicStorage() {
         var created = store(guard).create("tenant", "actor", "Tools", "tools");
@@ -199,6 +232,8 @@ class WorkspaceCreationStoreTest {
         assertThat(admitted.sessionId()).isNotBlank();
     }
 
+    // 【補足】作成ルートと内部状態ディレクトリ・既存マウントが重なる設定は起動時に拒否されること、
+    // 受領記録の内容が壊れていたらルート解決を拒否することを検証する。私的なディレクトリを利用者に見せないため。
     @Test
     void refusesOverlappingPrivateRootsAndMalformedReceipt() throws Exception {
         Path base = Path.of(properties.getRuntimeBroker().getWorkspaceCreationRoot());
@@ -215,10 +250,14 @@ class WorkspaceCreationStoreTest {
         assertThatThrownBy(() -> guard.createdStorageRoot("tenant", storage)).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】ワークスペース ID からストレージ ID を引くヘルパー。
     private String storage(String workspace) {
         return jdbc.queryForObject("SELECT storage_id FROM ma_workspace WHERE workspace_id = ?", String.class, workspace);
     }
 
+    // 【補足】既存ワークスペース内のサブディレクトリ（"./existing-project/"）を選んで新しいワークスペースを作ると、
+    // パスが正規化され（existing-project）、ストレージは親と共有・再登録されず、既存ファイルも変更されないことを検証する。
+    // 元ワークスペースの権限が消えても再実行は既存結果を返すが、新ワークスペースの権限が消えていれば拒否される。
     @Test
     void selectsExistingProjectAndPersistsItsDefaultWithoutRegisteringStorageAgain() throws Exception {
         var parent = store(guard).create("tenant", "actor", "Projects", "projects");
@@ -250,6 +289,8 @@ class WorkspaceCreationStoreTest {
                 parent.workspaceId(), "existing-project")).isInstanceOf(ManagedAgentException.class);
     }
 
+    // 【補足】ディレクトリ一覧（directories）は実ディレクトリだけを返し、"../"、外部へのシンボリックリンク、.git、
+    // 内部用ディレクトリは一覧にも選択にも使えないことを検証する。他テナント・他アクター・OWNER 以外の権限（READER/OPERATOR）も拒否。
     @Test
     void browsesOnlyOwnedRealDirectoriesAndRefusesUnsafeSelections() throws Exception {
         var parent = store(guard).create("tenant", "actor", "Projects", "browse");
@@ -284,6 +325,7 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_workspace", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】一覧は最大 100 件で、ちょうど 100 件なら truncated=false、101 件目があるときだけ truncated=true になることを検証する。
     @Test
     void truncatesOnlyWhenAnotherEligibleDirectoryRemains() throws Exception {
         var parent = store(guard).create("tenant", "actor", "Projects", "directory-limit");
@@ -301,6 +343,8 @@ class WorkspaceCreationStoreTest {
         assertThat(limited.truncated()).isTrue();
     }
 
+    // 【補足】ディレクトリ以外のエントリが大量（1025 件）にあっても、走査するエントリ数の上限（1024 件）で打ち切り
+    // truncated=true を返すことを検証する（巨大ディレクトリで応答が遅くなるのを防ぐ）。
     @Test
     void preservesTheRawEntryScanBudgetWhenEntriesAreFilteredOut() throws Exception {
         var parent = store(guard).create("tenant", "actor", "Projects", "directory-scan-limit");
@@ -313,6 +357,8 @@ class WorkspaceCreationStoreTest {
         assertThat(page.truncated()).isTrue();
     }
 
+    // 【補足】ストレージがリモート種別（SSH_LOCAL）なら、一般の検証が通っても、サーバーのローカルファイルシステムを
+    // 見るディレクトリ選択・一覧は使えない（canSelectDirectory=false）ことを検証する。
     @Test
     void localDirectorySelectionRefusesRemoteStorageEvenIfGeneralVerificationSucceeds() {
         var parent = store(guard).create("tenant", "actor", "Projects", "remote-parent");
@@ -334,6 +380,8 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_workspace", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】選択による作成が受領記録の後で中断（PENDING）し、その間に元ワークスペースの世代が変わった場合、
+    // 再実行で新しい世代に付け替えず失敗することを検証する（中断前と違うストレージを指す危険を避ける）。
     @Test
     void pendingSelectionCannotRebindAfterSourceGenerationChanges() throws Exception {
         var parent = store(guard).create("tenant", "actor", "Projects", "pending-parent");
@@ -357,6 +405,7 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_workspace", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】同じキーでの選択による作成を 2 スレッド同時に行っても、新しいワークスペースは 1 件だけ公開されることを検証する。
     @Test
     void concurrentSelectionPublishesOneWorkspace() throws Exception {
         var parent = store(guard).create("tenant", "actor", "Projects", "concurrent-parent");
@@ -377,6 +426,7 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage_owner", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】一時ディレクトリに .git と README.md を持つローカルプロジェクトを作り、取り込み機能を有効にするヘルパー。
     private Path localProject(String name) throws Exception {
         properties.getRuntimeBroker().setLocalDirectoryImportEnabled(true);
         Path projects = temp.resolve("projects");
@@ -387,10 +437,14 @@ class WorkspaceCreationStoreTest {
         return project.toRealPath();
     }
 
+    // 【補足】ローカルディレクトリの絶対パスを指定して取り込み（import）するヘルパー。
     private JdbcManagedWorkspaceRegistry.WorkspaceSummary importProject(Path project, String key) {
         return store(guard).create("tenant", "actor", project.getFileName().toString(), key, null, null, project.toString());
     }
 
+    // 【補足】取り込みでは、プロジェクトの親ディレクトリがストレージルートになり、作成者が OWNER 権限を得ること、
+    // 既存ファイルを変更せず、マーカーはプロジェクト側ではなく内部状態ディレクトリ（imported-projects）に置くこと、
+    // 取り込み機能を無効にしても既存の取り込み済みワークスペースは解決できセッションも作れることを検証する。
     @Test
     void importsAnExistingProjectWithoutRegisteredParentAndResolvesAfterRestart() throws Exception {
         Path project = localProject("first");
@@ -426,6 +480,7 @@ class WorkspaceCreationStoreTest {
         assertThat(admitted.sessionId()).isNotBlank();
     }
 
+    // 【補足】同じ親を持つ 2 つ目のプロジェクトを取り込むと、ストレージは共有され、使用中（holder あり）の所有者登録を上書きしないことを検証する。
     @Test
     void importsASecondProjectWithoutRegisteringHeldParentAgain() throws Exception {
         Path first = localProject("first");
@@ -441,6 +496,7 @@ class WorkspaceCreationStoreTest {
                 .containsEntry("mount_registration_id", before.get("mount_registration_id"));
     }
 
+    // 【補足】取り込みの再実行はパスを固定し、別パスなら idempotency_conflict、権限削除後の再実行で権限を復活させないことを検証する。
     @Test
     void importedRequestReplayFreezesPathAndNeverRestoresRevokedAccess() throws Exception {
         Path first = localProject("first");
@@ -454,6 +510,7 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_workspace_access", Integer.class)).isZero();
     }
 
+    // 【補足】取り込み機能が無効なら拒否、「選択」と「取り込み」を混ぜた要求も invalid_request で拒否し、どちらも受領記録を作らないことを検証する。
     @Test
     void refusesDisabledImportAndMixedRequestsBeforeCreatingReceipts() throws Exception {
         Path project = localProject("project");
@@ -466,6 +523,8 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt", Integer.class)).isZero();
     }
 
+    // 【補足】内部状態ディレクトリと重なる場所、相対パス、シンボリックリンク、存在しないパス、.git は
+    // invalid_local_directory で拒否し、権限を一切付与しないことを検証する。
     @Test
     void refusesPrivateSymlinkAndMissingDirectoriesWithoutGrantingAccess() throws Exception {
         Path project = localProject("project");
@@ -486,6 +545,8 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_workspace_access", Integer.class)).isZero();
     }
 
+    // 【補足】取り込みが登録前に中断した後、親ディレクトリが同名の別ディレクトリにすり替えられた場合、
+    // 再実行は物理的な同一性の違いを検出して失敗し、すり替え先を登録しないことを検証する。
     @Test
     void pendingImportPinsPhysicalIdentityAndDoesNotRegisterReplacementRoot() throws Exception {
         Path project = localProject("project");
@@ -501,6 +562,7 @@ class WorkspaceCreationStoreTest {
         assertThat(Files.exists(project.getParent().resolve(".qwen-managed-storage.json"))).isFalse();
     }
 
+    // 【補足】中断した取り込みの再実行時に、同じ親が別の取り込みで既に登録済みなら、そのストレージを再利用して完了できることを検証する。
     @Test
     void pendingImportCanReuseAnotherCompletedImportOfItsPinnedParent() throws Exception {
         Path first = localProject("first");
@@ -518,6 +580,7 @@ class WorkspaceCreationStoreTest {
         assertThat(retried.defaultCwdRelative()).isEqualTo("first");
     }
 
+    // 【補足】同じキーの取り込みを 2 スレッド同時に行っても、ワークスペースは 1 件だけになることを検証する。
     @Test
     void concurrentImportsOfTheSameRequestPublishOneWorkspace() throws Exception {
         Path project = localProject("project");
@@ -535,6 +598,7 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage_owner", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】以前に取り込んだプロジェクトのディレクトリが消えていても、無関係な別の取り込みは妨げられないことを検証する。
     @Test
     void unrelatedMissingImportedRootDoesNotBlockAnotherImport() throws Exception {
         Path first = localProject("first");
@@ -545,6 +609,8 @@ class WorkspaceCreationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_workspace", Integer.class)).isEqualTo(2);
     }
 
+    // 【補足】設定変更で内部状態ディレクトリが取り込み済みパスと重なるようになった場合、中断中の再実行も完了済みのルート解決も
+    // 拒否されることを検証する（設定変更後も毎回安全性を再確認する）。
     @Test
     void pendingAndCompletedImportsRecheckPrivateStateAfterConfigurationChanges() throws Exception {
         Path project = localProject("project");
@@ -564,6 +630,7 @@ class WorkspaceCreationStoreTest {
                 .hasFieldOrPropertyWithValue("code", "workspace_unavailable");
     }
 
+    // 【補足】ワークスペース ID から検証用の ContextBinding（テナント・ワークスペース・世代・ストレージ・作業ディレクトリ）を作るヘルパー。
     private ContextBinding binding(String workspace) {
         return new ContextBinding("tenant", workspace, 1, storage(workspace), ".", "config", 1);
     }

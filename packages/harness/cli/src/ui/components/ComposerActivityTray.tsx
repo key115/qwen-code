@@ -12,6 +12,11 @@ import { QueuedMessageDisplay } from './QueuedMessageDisplay.js';
 import { StashedPromptNotice } from './StashedPromptNotice.js';
 import { TodoTray } from './messages/Todo.js';
 
+// 【補足】このファイルの役割: 入力欄（Composer.tsx）の上部にまとめて表示する「作業中トレイ」。
+// 上から順に、送信待ちキューのメッセージ（QueuedMessageDisplay）、退避中プロンプトの通知
+// （StashedPromptNotice）、TODO リスト（TodoTray）を並べる。
+// showUiDetails が false（詳細非表示モード）の場合はどれも表示しない。
+
 interface ComposerActivityTrayProps {
   config: Config;
   messageQueue: string[];

@@ -28,6 +28,14 @@ use serde_json::{json, Value};
 use super::ToolState;
 use crate::ax::bindings::*;
 
+// 【補足】このファイルの役割: macOS 向け CUA ドライバーの `select_text` ツール。
+// テキスト要素（element_token で指定）の中から、指定文字列（必要なら前後の文脈 prefix/suffix 付き）に
+// 一意に一致する範囲を探し、AXSelectedTextRange 属性を書き込んで選択状態にする（またはカーソルを前後に置く）。
+// バックグラウンドのアプリに対して、前面化やキー入力なしで「この語を選択」を実現するのが目的。
+// tools/mod.rs のツール登録処理で SelectTextTool::new() として登録される。
+// read_range() は pub(crate) で、他ツール（【推測】テキスト編集系）からも選択範囲の読み取りに使われる。
+
+// 【補足】_state は現状未使用（他ツールと同じ new(state) の形をそろえるため保持）。
 pub struct SelectTextTool {
     _state: Arc<ToolState>,
 }
@@ -86,6 +94,14 @@ impl Tool for SelectTextTool {
                 "The text element is stale. Observe the app again.",
             );
         };
+        // 【補足】ここから先の流れ:
+        //   1. PID 単位の排他ロック（lease）を取り、キャンセル検知用フラグを用意する。
+        //   2. spawn_blocking のワーカーで exact-target 判定 → prepare()（一致範囲の計算）。
+        //   3. 他アプリが前面なら、フォーカス奪取の抑制（focus_steal）を開始する。
+        //   4. 必要なら focus_field()/click_field() でフィールドにフォーカスを当てる。
+        //   5. 直前に再判定してから apply() で選択範囲を書き込み、読み戻しで検証する。
+        // _cancel は invoke() の Future が破棄（MCP リクエストのキャンセル等）されたときに Drop で
+        // フラグを立て、ワーカー側が check_cancelled() で途中終了できるようにする。
         let lease = super::acquire_background_mutation(pid).await;
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&cancelled));
@@ -105,6 +121,8 @@ impl Tool for SelectTextTool {
             let _focus = prior.filter(|prior| *prior != pid).map(|prior| {
                 crate::focus_steal::begin_suppression(Some(pid), prior, "app.selectText")
             });
+            // 【補足】即時実行クロージャ `(|| { ... })()` で `?` による早期リターンをまとめ、
+            // どの段階で失敗しても下の match で同じ形式のエラーに変換する。
             let result = (|| unsafe {
                 check_cancelled(&cancelled)?;
                 if focus_field(pointer, pid)? {
@@ -129,6 +147,8 @@ impl Tool for SelectTextTool {
     }
 }
 
+// 【補足】スコープを抜けると（Drop 時に）共有フラグを true にするガード。Java の
+// try-finally でフラグを立てるのに近いが、Future がキャンセルされた場合も確実に呼ばれる。
 struct CancelOnDrop(Arc<AtomicBool>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -144,6 +164,9 @@ fn check_cancelled(cancelled: &AtomicBool) -> anyhow::Result<()> {
     Ok(())
 }
 
+// 【補足】ワーカースレッド内で使う同期版の可否判定。要素・ウィンドウの最新情報を集め、
+// 操作種別（AxSemantic / WindowPointer）ごとにバックグラウンド操作が許されるかを判定する。
+// 拒否時は "コード: 理由" のエラーにして呼び出し元の `?` で中断させる。
 fn gate(
     pid: i32,
     window_id: u32,
@@ -164,6 +187,8 @@ fn refusal(code: &str, message: &str) -> ToolResult {
     ToolResult::error(message).with_structured(json!({"code":code,"effect":"refused"}))
 }
 
+// 【補足】操作の実行記録（ActionExecutionRecord）を作る。読み戻しで一致を確認できた場合だけ
+// Confirmed とし、証拠（evidence）として AccessibilityReadback を添える。
 fn selection_record(verified: bool) -> ActionExecutionRecord {
     let mut record = ActionExecutionRecord::new(
         if verified {
@@ -248,12 +273,19 @@ fn unique_range(
     })
 }
 
+// 【補足】prepare() の結果。source は計算時点の AXValue 全文で、apply() 直前に再読込して
+// 比較し、その間にテキストが変わっていたら選択を中止するために使う。location/length は UTF-16 単位。
 struct Prepared {
     source: String,
     location: usize,
     length: usize,
 }
 
+// 【補足】選択範囲を計算する。手順:
+//   1. 要素が AXSelectedTextRange の書き込みに対応しているか確認する。
+//   2. AXValue（テキスト全文）を読み、リッチテキスト（markdown 表現と元テキストへのオフセット対応表）も取得する。
+//   3. まず markdown 上で一意一致を探し、オフセット表で元テキストの位置に変換する。失敗したら素のテキストで探す。
+//   4. selection が CursorBefore/CursorAfter なら長さ 0 の範囲（キャレット位置）に変換する。
 unsafe fn prepare(element: AXUIElementRef, input: &SelectTextInput) -> anyhow::Result<Prepared> {
     anyhow::ensure!(
         is_attribute_settable(element, "AXSelectedTextRange"),
@@ -302,6 +334,11 @@ unsafe fn prepare(element: AXUIElementRef, input: &SelectTextInput) -> anyhow::R
     })
 }
 
+// 【補足】テキスト入力欄にフォーカスを当てる。戻り値 true は「AX だけではフォーカスできないので
+// ポインタークリック（click_field）が必要」を意味する。
+//   - 入力欄以外のロール、既にフォーカス済み、AXFocused が書けない → false（何もしない）。
+//   - Safari の Web 入力欄（AXDOMClassList を持つ）→ AX のフォーカス設定が効かないため true。
+//   - それ以外は AXFocused=true を書き、反映されなければ true。
 unsafe fn focus_field(element: AXUIElementRef, pid: i32) -> anyhow::Result<bool> {
     let role = copy_string_attr(element, "AXRole").unwrap_or_default();
     if !matches!(
@@ -333,6 +370,8 @@ unsafe fn focus_field(element: AXUIElementRef, pid: i32) -> anyhow::Result<bool>
     Ok(copy_bool_attr(element, "AXFocused") != Some(true))
 }
 
+// 【補足】要素中心をウィンドウ内座標に変換し、ウィンドウ範囲内であることを確認してから
+// app_pointer 経由で左クリック 1 回を送る（バックグラウンドのウィンドウにも届く経路）。
 unsafe fn click_field(element: AXUIElementRef, pid: i32, window_id: u32) -> anyhow::Result<()> {
     let point = element_screen_center(element)
         .ok_or_else(|| anyhow::anyhow!("Text field has no clickable bounds"))?;
@@ -360,6 +399,8 @@ unsafe fn click_field(element: AXUIElementRef, pid: i32, window_id: u32) -> anyh
     )
 }
 
+// 【補足】AXSelectedTextRange を読み、(開始位置, 長さ) を返す。AX の値は AXValue でラップされた
+// CFRange なので、型 ID と値の種類を確認してから取り出す。取得できなければ None。
 pub(crate) unsafe fn read_range(element: AXUIElementRef) -> Option<(usize, usize)> {
     let attr = CFString::new("AXSelectedTextRange");
     let mut value = std::ptr::null();
@@ -386,6 +427,8 @@ pub(crate) unsafe fn read_range(element: AXUIElementRef) -> Option<(usize, usize
     ))
 }
 
+// 【補足】選択範囲を書き込む。テキストが prepare() 時点から変わっていれば中止し、書き込み後は
+// 最大 200ms まで 10ms 間隔で読み戻して一致を確認する。戻り値 true = 確認済み、false = 送ったが未確認。
 unsafe fn apply(element: AXUIElementRef, prepared: &Prepared) -> anyhow::Result<bool> {
     anyhow::ensure!(
         copy_string_attr(element, "AXValue").as_deref() == Some(prepared.source.as_str()),
@@ -421,6 +464,9 @@ unsafe fn apply(element: AXUIElementRef, prepared: &Prepared) -> anyhow::Result<
 mod tests {
     use super::*;
 
+    // 【補足】一意一致の判定を検証する。"banana" 中の "ana" は位置 1 と 3 で重なって 2 回現れるので
+    // None（あいまい）になること、prefix/suffix で 1 つに絞れること、文脈が隣接していなければ一致しないこと、
+    // 大文字小文字を区別すること、空文字は不可であることを確認する。誤った箇所を選択しないための保証。
     #[test]
     fn unique_matching_counts_overlap_and_requires_adjacent_context() {
         assert_eq!(unique_range("banana", "ana", None, None), None);
@@ -442,6 +488,9 @@ mod tests {
         assert_eq!(unique_range("hello", "", None, None), None);
     }
 
+    // 【補足】範囲が UTF-16 コード単位で返ること（絵文字 🙂 は 2 単位）と、Unicode の正規等価性
+    // （"cafe" + 結合アクセント と "café" が一致する）を検証する。AX API は UTF-16 位置を要求するため、
+    // Rust の文字列（UTF-8 バイト位置）で計算すると選択位置がずれる問題を防ぐ。
     #[test]
     fn foundation_matches_unicode_and_reports_utf16_ranges() {
         assert_eq!(

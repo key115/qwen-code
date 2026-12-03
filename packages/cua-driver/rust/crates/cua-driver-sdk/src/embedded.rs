@@ -8,6 +8,17 @@
 //! 各言語のバインディングでプロセス、接続先、準備状態、認可、
 //! 後始末を実装し直さず、このオブジェクトを公開して共通の処理を使う。
 
+// 【補足】このファイルの役割: ホストアプリ（例: デスクトップアプリ）が cua-driver の実行ファイルを
+// 子プロセス（デーモン）として起動・監視・停止するための `EmbeddedCuaDriverHost` を提供する。
+// UniFFI で Python / Kotlin / Swift などにも公開される（`uniffi::Object` 等の属性）。
+// 起動から接続までの流れ（perform_start）:
+//   1. ソケットパス（Unix ドメインソケット / Windows 名前付きパイプ）を決め、古いソケットを安全に片付ける。
+//   2. `cua-driver serve --embedded ...` を環境変数を絞った状態（env_clear + 許可リスト）で起動する。
+//   3. ソケットが現れるまで 50ms 間隔でポーリングし、メタデータ（pid・契約バージョン等）を問い合わせる。
+//   4. pid やバージョンが一致することを確認し、MCP クライアント用の接続設定を返す。
+// 停止は「子の標準入力を閉じる（親が生きている合図をやめる）→ 待つ → 応答がなければ kill」。
+// 利用例: crates/cua-driver/tests/embedded_host_sdk_mcp_test.rs。
+
 use cua_driver_contract::{
     CAPABILITY_VERSION, CONTRACT_VERSION, MCP_PROTOCOL_VERSION, TOOLS_LIST_SCHEMA_VERSION,
 };
@@ -27,6 +38,8 @@ const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 2_000;
 const HANDSHAKE_ATTEMPT_TIMEOUT_MS: u64 = 500;
 
+// 【補足】デーモンの権限モード。Standard=通常（危険操作は都度承認）、Bounded=能力マニフェストで
+// 許可された範囲だけ、Unrestricted=承認なし（dangerously_bypass_approvals の明示が必須）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum EmbeddedPermissionMode {
     Standard,
@@ -40,6 +53,9 @@ pub struct EmbeddedEnvironmentVariable {
     pub value: String,
 }
 
+// 【補足】ホストが指定する起動オプション。binary_path は cua-driver 実行ファイルの絶対パス、
+// host_bundle_id はホストアプリの識別子（例: com.example.app）、environment は子プロセスへ渡す
+// 追加の環境変数（許可リストにあるものだけ有効）、inherit_stderr はデーモンのログを親に流すか。
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct EmbeddedDriverHostOptions {
     pub binary_path: String,
@@ -69,6 +85,8 @@ pub struct EmbeddedMcpConfiguration {
     pub environment: Vec<EmbeddedEnvironmentVariable>,
 }
 
+// 【補足】起動成功時に返す接続情報。generation は起動ごとに振る UUID で、再起動後に古い接続情報や
+// 終了通知を取り違えないための世代番号。mcp は MCP クライアントの設定（command/args）にそのまま使える。
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct EmbeddedDriverConnection {
     pub socket_path: String,
@@ -130,6 +148,8 @@ struct ValidatedOptions {
     inherit_stderr: bool,
 }
 
+// 【補足】ソケットファイルの同一性（デバイス番号＋inode）。後片付けで削除する際、同じパスに
+// 別プロセスが作った別のソケットを誤って消さないよう、自分が作ったものか照合するために使う。
 #[cfg(unix)]
 #[derive(Debug, Clone)]
 struct EndpointIdentity {
@@ -148,6 +168,8 @@ struct RunningProcess {
     endpoint_identity: EndpointIdentity,
 }
 
+// 【補足】ホストの状態機械（ステートマシン）: Stopped → Starting → Ready → Stopping → Stopped。
+// Starting は cancel フラグを持ち、起動中に stop() が呼ばれたら途中で中止できる。
 enum HostPhase {
     Stopped,
     Starting {
@@ -165,6 +187,8 @@ struct HostInner {
     last_exit: Option<EmbeddedDriverExit>,
 }
 
+// 【補足】公開オブジェクト本体。inner（状態）を Mutex で保護し、状態が変わるたびに changed（Notify）で
+// 待機中の start()/stop() を起こす。同時に start と stop が呼ばれても状態が壊れない設計。
 #[derive(uniffi::Object)]
 pub struct EmbeddedCuaDriverHost {
     options: ValidatedOptions,
@@ -172,6 +196,9 @@ pub struct EmbeddedCuaDriverHost {
     changed: Notify,
 }
 
+// 【補足】状態遷移のガード（RAII）。起動・停止処理の途中で Future が破棄されたり（呼び出し側が
+// キャンセル）、エラーで早期 return した場合でも、Drop で状態を Stopped に戻し後片付けする。
+// 正常に完了したときは disarm() で無効化し、Drop 時に何もしないようにする。
 struct StartupTransitionGuard {
     host: Arc<EmbeddedCuaDriverHost>,
     generation: String,
@@ -308,6 +335,9 @@ impl EmbeddedCuaDriverHost {
         }
     }
 
+    // 【補足】起動要求。Ready なら既存の接続情報を返し、Stopped なら Starting に遷移して起動処理へ、
+    // Starting / Stopping 中なら状態変化を待ってからやり直す（ループ）。notified() をロック前に
+    // 作っておくことで、確認と待機の間に来た通知を取りこぼさない。
     pub async fn start(self: Arc<Self>) -> Result<EmbeddedDriverConnection, EmbeddedDriverError> {
         loop {
             let notified = self.changed.notified();
@@ -335,6 +365,8 @@ impl EmbeddedCuaDriverHost {
         }
     }
 
+    // 【補足】停止要求。Starting 中なら cancel フラグを立てて起動側の中止を待ち、Ready なら
+    // Stopping に遷移して finish_stop() で実際の停止を行う。Stopped なら何もしない（冪等）。
     pub async fn stop(self: Arc<Self>) -> Result<(), EmbeddedDriverError> {
         loop {
             let notified = self.changed.notified();
@@ -378,6 +410,8 @@ impl EmbeddedCuaDriverHost {
         self.start().await
     }
 
+    // 【補足】指定した世代（generation）のデーモンが終了するまで 50ms 間隔で待ち、終了コードを返す。
+    // その世代がすでに存在しない（別の世代に入れ替わった等）場合はエラー。
     pub async fn wait_for_exit(
         self: Arc<Self>,
         generation: String,
@@ -431,6 +465,10 @@ impl EmbeddedCuaDriverHost {
             .unwrap_or_else(|| default_socket_path(&generation));
         prepare_endpoint(&socket_path)?;
 
+        // 【補足】env_clear() で親の環境変数をすべて消し、safe_environment() の許可リストに
+        // 合うものだけを渡す。API キー等の秘密情報がデーモンへ漏れるのを防ぐため。
+        // stdin は「親の生存確認用パイプ」（--parent-liveness-stdio）で、親が死ぬとパイプが閉じ、
+        // デーモンが自動終了する。kill_on_drop は Child が破棄されたら子を kill する指定。
         let mut command = Command::new(&self.options.binary_path);
         command
             .args(self.serve_args(&socket_path))
@@ -471,6 +509,9 @@ impl EmbeddedCuaDriverHost {
                 reason: "failed to create parent-liveness stdin pipe".into(),
             })?;
 
+        // 【補足】準備完了待ちループ。毎回「キャンセルされたか」「子が既に終了したか」「期限切れか」を
+        // 確認し、ソケットが現れていればメタデータ要求（同期 I/O なので spawn_blocking）を最大 500ms 試す。
+        // `Ok(Ok(Ok(metadata)))` はタイムアウト・スレッド結合・要求それぞれの Result が全部成功した場合。
         let deadline = tokio::time::Instant::now() + self.options.startup_timeout;
         let metadata = loop {
             if cancel.load(Ordering::Acquire) {
@@ -556,6 +597,8 @@ impl EmbeddedCuaDriverHost {
             liveness: Some(liveness),
             endpoint_identity,
         });
+        // 【補足】ロックを取り直して、まだ同じ世代の Starting であることを確認してから Ready にする。
+        // 起動処理の間に stop() が割り込んでいたら、作ったプロセスを片付けて StartupCancelled を返す。
         let still_starting = {
             let mut inner = self.inner.lock().unwrap();
             let still_starting = matches!(
@@ -632,6 +675,11 @@ impl EmbeddedCuaDriverHost {
         status.map(|_| ())
     }
 
+    // 【補足】デーモン起動時のコマンドライン引数を組み立てる。例:
+    //   cua-driver serve --embedded --parent-liveness-stdio --no-permissions-gate
+    //     --socket /tmp/qwen-cua-123-abcd1234.sock --host-bundle-id com.example.app
+    //     --permission-mode standard
+    // --no-permissions-gate は OS 権限の確認 UI をホスト側が担うため、デーモン側では出さない指定【推測】。
     fn serve_args(&self, socket_path: &str) -> Vec<String> {
         let mut args = vec![
             "serve".into(),
@@ -683,6 +731,9 @@ impl EmbeddedCuaDriverHost {
         }
     }
 
+    // 【補足】Ready 中の子プロセスが勝手に終了していないか確認し、終了していれば Stopped に戻して
+    // 終了情報（last_exit）を記録する。state()/connection()/start() などの冒頭で毎回呼ばれる。
+    // 呼び出し側がすでにロックを持っている前提（_locked の名前の由来）。
     fn refresh_exit_locked(&self, inner: &mut HostInner) {
         let phase = std::mem::replace(&mut inner.phase, HostPhase::Stopped);
         match phase {
@@ -721,6 +772,12 @@ impl Drop for EmbeddedCuaDriverHost {
     }
 }
 
+// 【補足】起動オプションの検証。主なルール:
+//   - binary_path は絶対パス、host_bundle_id は 1〜255 文字で空白・制御文字なし。
+//   - タイムアウトは正の値。マニフェストのパスと承認フラグは必ずセットで指定する。
+//   - Standard では承認バイパス不可、Bounded はマニフェスト必須、Unrestricted はバイパスの明示が必須。
+//   - 追加の環境変数は許可リストにある名前だけ。
+// 危険な設定を「うっかり」有効にできないよう、組み合わせが不正なら Configuration エラーにする。
 fn validate_options(
     options: EmbeddedDriverHostOptions,
 ) -> Result<ValidatedOptions, EmbeddedDriverError> {
@@ -838,6 +895,9 @@ fn configuration_error<T>(reason: impl Into<String>) -> Result<T, EmbeddedDriver
     })
 }
 
+// 【補足】デーモンへ渡してよい環境変数名の許可リスト（大文字小文字を区別しない）。
+// OS の基本変数（PATH, HOME など）、ロケール（LC_*）、Linux の画面接続（DISPLAY, XAUTHORITY など）、
+// ログ・テレメトリ設定のみ。
 pub(crate) fn allowed_environment_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper.starts_with("LC_")
@@ -871,6 +931,8 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
         )
 }
 
+// 【補足】管理者が設定する権限関連の環境変数。親プロセスの環境からは引き継ぐが、
+// ホストの overrides では上書きできない（merge_safe_environment 参照）。
 pub(crate) fn inherited_managed_environment_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
@@ -892,6 +954,8 @@ pub(crate) fn safe_environment(
     merge_safe_environment(std::env::vars(), overrides)
 }
 
+// 【補足】親の環境変数（許可リスト＋管理用）とホスト指定の上書き（許可リストのみ）を合成する。
+// キーを大文字化した BTreeMap で重複を除くため、Windows の Path と PATH のような表記揺れも 1 つになる。
 fn merge_safe_environment(
     inherited: impl IntoIterator<Item = (String, String)>,
     overrides: &[EmbeddedEnvironmentVariable],
@@ -921,6 +985,8 @@ fn merge_safe_environment(
     values.into_values().collect()
 }
 
+// 【補足】起動したデーモンが本当に自分の子で、互換性があるかを確認する。pid が一致しないと、
+// 同じソケットパスで別プロセスが応答している（なりすまし・取り違え）可能性があるため拒否する。
 fn validate_metadata(
     metadata: &DaemonMetadata,
     expected_pid: u32,
@@ -966,6 +1032,8 @@ fn validate_metadata(
     })
 }
 
+// 【補足】既定のソケットパスを生成する（親 pid と世代 UUID の先頭 8 文字を含め一意にする）。
+// Unix ソケットのパスは OS により約 104 バイトが上限なので、一時ディレクトリが長ければ /tmp を使う。
 fn default_socket_path(generation: &str) -> String {
     #[cfg(target_os = "windows")]
     {
@@ -1009,6 +1077,10 @@ fn validate_socket_path(socket_path: &str) -> Result<(), EmbeddedDriverError> {
     Ok(())
 }
 
+// 【補足】起動前のソケットパスの事前確認（preflight）。Unix では:
+//   - 既存のソケットに接続できる → 他プロセスが使用中なので EndpointConflict。
+//   - 接続できない古いソケット → 同一性を再確認してから削除（確認中に差し替えられる競合への対策）。
+//   - ソケット以外のファイルやシンボリックリンク → 誤削除を避けるため拒否。
 fn prepare_endpoint(socket_path: &str) -> Result<(), EmbeddedDriverError> {
     validate_socket_path(socket_path)?;
     #[cfg(unix)]
@@ -1090,6 +1162,8 @@ fn endpoint_may_be_ready(socket_path: &str) -> bool {
     }
 }
 
+// 【補足】準備完了後のソケットの同一性を記録する。パーミッションが 0600（所有者のみ読み書き）で
+// なければ、他ユーザーが接続できてしまうので拒否する。
 fn capture_endpoint_identity(socket_path: &str) -> Result<EndpointIdentity, EmbeddedDriverError> {
     #[cfg(unix)]
     {
@@ -1132,6 +1206,8 @@ fn cleanup_owned_endpoint(socket_path: &str, identity: &EndpointIdentity) {
     }
 }
 
+// 【補足】起動途中で失敗・キャンセルした子プロセスを止める。stdin を閉じて 250ms 待ち、
+// 終わらなければ kill して回収（wait）する。
 async fn terminate_startup_child(child: &mut Child, liveness: &mut ChildStdin) {
     let _ = liveness.shutdown().await;
     if tokio::time::timeout(Duration::from_millis(250), child.wait())
@@ -1143,6 +1219,8 @@ async fn terminate_startup_child(child: &mut Child, liveness: &mut ChildStdin) {
     }
 }
 
+// 【補足】Windows 専用。ホスト自身がコンソールを持たない（GUI アプリ）場合、デーモン起動時に
+// 黒いコンソールウィンドウが開かないよう CREATE_NO_WINDOW フラグを付ける。
 #[cfg(target_os = "windows")]
 fn prevent_console_window(command: &mut Command) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1155,6 +1233,7 @@ fn prevent_console_window(command: &mut Command) {
     }
 }
 
+// 【補足】オプション検証・環境変数の絞り込み・メタデータ照合・ソケット片付け・状態遷移ガードの単体テスト。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,6 +1260,7 @@ mod tests {
         }
     }
 
+    // 【補足】各権限モードで必要な承認フラグ・マニフェストが揃っていないと設定エラーになること。
     #[test]
     fn authorization_modes_require_explicit_acknowledgements() {
         assert!(validate_options(options(EmbeddedPermissionMode::Standard)).is_ok());
@@ -1210,6 +1290,7 @@ mod tests {
         assert!(validate_options(unrestricted_manifest).is_ok());
     }
 
+    // 【補足】新旧 2 つのマニフェストパス指定が食い違うと拒否されること。
     #[test]
     fn capability_manifest_aliases_must_not_conflict() {
         let mut options = options(EmbeddedPermissionMode::Standard);
@@ -1219,6 +1300,7 @@ mod tests {
         assert!(validate_options(options).is_err());
     }
 
+    // 【補足】許可リスト外の環境変数や、ドライバーの権限制御用変数をホストが渡せないこと。
     #[test]
     fn environment_is_allowlisted_and_driver_controls_are_reserved() {
         assert!(allowed_environment_name("PATH"));
@@ -1228,6 +1310,7 @@ mod tests {
         assert!(!allowed_environment_name("NODE_OPTIONS"));
     }
 
+    // 【補足】テレメトリや更新確認の設定はホストが明示した値がデーモンに引き継がれること。
     #[test]
     fn embedded_environment_preserves_explicit_telemetry_and_update_preferences() {
         for name in [
@@ -1253,6 +1336,7 @@ mod tests {
         }
     }
 
+    // 【補足】管理者用の権限変数は大文字小文字に関係なく継承され、ホストの指定では上書きされないこと。
     #[test]
     fn managed_environment_is_inherited_case_insensitively_but_never_overridden() {
         assert!(inherited_managed_environment_name(
@@ -1288,6 +1372,7 @@ mod tests {
             .any(|variable| variable.value == "forged-lock"));
     }
 
+    // 【補足】Linux のデスクトップ操作に必要な DISPLAY や DBUS などのセッション変数が引き継がれること。
     #[test]
     fn interactive_linux_session_environment_is_inherited() {
         let values = merge_safe_environment(
@@ -1323,6 +1408,7 @@ mod tests {
                 || variable.name == "WAYLAND_DISPLAY"));
     }
 
+    // 【補足】pid・埋め込みモード・バンドル ID・各バージョンが一致しないデーモンを拒否すること。
     #[test]
     fn metadata_validation_requires_same_process_and_contract() {
         let metadata = DaemonMetadata {
@@ -1340,6 +1426,7 @@ mod tests {
         assert!(validate_metadata(&metadata, 42, "com.other").is_err());
     }
 
+    // 【補足】ソケットでない通常ファイルのパスを指定されたら、削除せずに拒否すること。
     #[cfg(unix)]
     #[test]
     fn endpoint_preflight_refuses_non_socket_paths() {
@@ -1354,6 +1441,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(file).unwrap(), "keep");
     }
 
+    // 【補足】既定ソケットパスが世代ごとに異なり、Unix のパス長上限未満であること。
     #[test]
     fn generated_default_endpoint_is_short_and_unique() {
         let first = default_socket_path("01234567-89ab-cdef-0123-456789abcdef");
@@ -1363,6 +1451,8 @@ mod tests {
         assert!(first.len() < 104);
     }
 
+    // 【補足】停止処理の途中でガードが破棄された（キャンセル）場合でも、状態が Stopped に戻り
+    // ソケットファイルが削除されること。実プロセスとして sh の無限ループを使う。
     #[cfg(unix)]
     #[tokio::test]
     async fn cancelled_stop_resets_state_and_cleans_its_endpoint() {
@@ -1420,6 +1510,8 @@ mod tests {
         assert!(!socket_path.exists());
     }
 
+    // 【補足】Windows 専用。ホストがコンソールを持つかどうかに応じて、デーモンのコンソールウィンドウ
+    // 有無が切り替わること（テストバイナリ自身を子プロセスとして再実行して確認する）。
     #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn daemon_console_window_follows_the_host_console() {

@@ -20,7 +20,18 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: QwenHostedHarnessConnector（adapters モジュール）の回帰テスト。
+// 新規の永続（durable）Session に初めて接続するとき、コネクターが Harness デーモンへ「読み込み（loadSession）」を
+// 試さずに、いきなり「作成（createSession）」を送ることを確認する。
+// 存在しない Session を先に読み込もうとすると、無駄な往復や誤った失敗（not found）につながるため、その退行を防ぐ。
+// 詳細な挙動の網羅テストは同じディレクトリの QwenHostedHarnessConnectorTest.java にある。
 class QwenHostedHarnessNewSessionRegressionTest {
+    // 【補足】手順:
+    // 1. HostedHarnessClient をモックし、loadSession が呼ばれたら AssertionError を投げるようにする（呼ばれてはいけない印）。
+    // 2. createSession は Session 参照を返し、その boot ID（Harness プロセスの起動ごとの ID）を capabilities と一致させる。
+    // 3. Session ストア（AgentStateStore）は ACTIVE な Session 記録を返すモックにする。
+    // 4. 遅延生成される private フィールド client を ReflectionTestUtils でモックに差し替え、createOrLoad を呼ぶ。
+    // 5. 返された接続情報の boot ID と、create が 1 回・load が 0 回呼ばれたことを検証する。
     @Test
     void createsNewDurableSessionWithoutFirstLoadingIt() {
         String bootId = "11111111-1111-4111-8111-111111111111";
@@ -44,6 +55,7 @@ class QwenHostedHarnessNewSessionRegressionTest {
                 + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         properties.getSessionStore().setEnabled(true);
         properties.getSessionStore().setBaseUrl("https://store.example");
+        // 【補足】この前後の行で Session ストアを有効化し、接続先 URL と Workspace ID を設定している（コネクター構築に必要な最小限の設定）。
         properties.getSessionStore().setWorkspaceId("workspace-a");
         AgentStateStore sessions = mock(AgentStateStore.class);
         when(sessions.requireSession("tenant-a", sessionId)).thenReturn(

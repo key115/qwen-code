@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 同梱スキル loop（`/loop` コマンド: プロンプトを一定間隔やモデル自身の
+// ペースで繰り返し実行する）の SKILL.md を検証するテスト。SKILL.md はモデルが従う手順書なので、
+// 許可ツールの一覧と、入力の形ごとの分岐（固定間隔 → cron、プロンプトのみ → 自己ペース（LoopWakeup）、
+// 引数なし → 自律モード、loop.md タスクファイルモード）を説明する文言が消えていないことを固定する。
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +25,7 @@ function loadLoopSkill() {
 }
 
 describe('bundled loop skill', () => {
+  // 【補足】スキル実行中に確認なしで使えるツールが、cron 系 3 つと loop_wakeup（指定秒後に自分を再起動する仕組み）だけであることを確認する。
   it('allows both cron tools and the loop wakeup primitive', () => {
     const { config } = loadLoopSkill();
 
@@ -43,10 +48,13 @@ describe('bundled loop skill', () => {
     );
     expect(body).toContain('`prompt`: `/loop ${original prompt}`');
     // Drives the second-resolution wakeup engine — seconds, not minutes.
+    // 秒単位の wakeup エンジンを駆動する — 分ではなく秒で指定する。
     expect(body).toContain('`delaySeconds`');
     expect(body).not.toContain('delayMinutes');
   });
 
+  // 【補足】自己ペースのループでは、待ち時間を推測でポーリングするより、モニターやバックグラウンドタスクの
+  // 完了通知（<task-notification>）を主な合図にし、LoopWakeup は長めの保険として使う、という指示を確認する。
   it('teaches the self-paced loop to lean on monitor/background-task notifications', () => {
     const { body } = loadLoopSkill();
 
@@ -113,6 +121,7 @@ describe('bundled loop skill', () => {
     expect(body).toContain('`<<autonomous-loop-dynamic>>`');
     expect(body).toContain('`<<autonomous-loop>>`');
     // Empty input now enters autonomous mode, not a usage message.
+    // 空の入力は使い方メッセージではなく自律モードに入るようになった。
     expect(body).toContain('the **autonomous path**');
     expect(body).toContain('You are a steward, not an initiator');
   });

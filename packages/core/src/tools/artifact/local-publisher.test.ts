@@ -11,7 +11,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LocalPublisher } from './local-publisher.js';
 
+// 【補足】このファイルの役割: local-publisher.ts の LocalPublisher（アーティファクトの HTML を
+// ローカルの <baseDir>/<id>/index.html に書き出し、file:// URL を返す公開先実装）のテスト。
+// 設定で公開先が 'local' のとき create-publisher.ts から生成され、artifact-tool.ts が使う。
+// 本物の一時ディレクトリに書き出し、内容と URL を確認する（モックなし）。
 describe('LocalPublisher', () => {
+  // 【補足】テストごとに作り直す公開先ルートディレクトリ。
   let baseDir: string;
 
   beforeEach(async () => {
@@ -22,6 +27,7 @@ describe('LocalPublisher', () => {
     await fs.rm(baseDir, { recursive: true, force: true });
   });
 
+  // 【補足】<baseDir>/<id>/index.html に書き出され、その場所を指す file:// URL と filePath が返ること。
   it('writes index.html and returns a file:// url', async () => {
     const pub = new LocalPublisher(baseDir);
     const res = await pub.publish({
@@ -38,6 +44,8 @@ describe('LocalPublisher', () => {
     expect(written).toContain('<p>hi</p>');
   });
 
+  // 【補足】同じ ID で再公開すると同じ URL のファイルが上書きされ、古い内容が残らないこと。
+  // ブラウザで開いたままのタブを再読み込みすれば最新版が見える、という使い勝手のため。
   it('redeploys the same id to the same url (overwrite in place)', async () => {
     const pub = new LocalPublisher(baseDir);
     const first = await pub.publish({
@@ -57,6 +65,7 @@ describe('LocalPublisher', () => {
     expect(written).not.toContain('<p>v1</p>');
   });
 
+  // 【補足】異なる ID は別ディレクトリ（別 URL）になり、互いに上書きしないこと。
   it('isolates different ids into different directories', async () => {
     const pub = new LocalPublisher(baseDir);
     const a = await pub.publish({ id: 'a', title: 'A', html: '<p>a</p>' });

@@ -2,6 +2,17 @@
 //!
 //! Chromium 自身が管理するデバッグの同意画面を、Linux の AT-SPI で正確に扱う。
 
+// 【補足】このファイルの役割:
+// AI エージェントが Chrome/Chromium に CDP（Chrome DevTools Protocol）で再接続しようとすると、
+// Chromium が「Allow remote debugging?（リモートデバッグを許可しますか？）」という同意ダイアログを出す。
+// このファイルは、その本物のダイアログを AT-SPI（Linux のアクセシビリティ API。画面上の UI 要素を
+// ツリーとして取得・操作できる）で見つけ、「Allow」ボタンを押す処理を担う。
+// - 呼び出し元: platform-linux/src/browser_platform.rs の同意処理（crate::browser_consent_ui::handle）。
+// - セキュリティ上の要点: Web ページ内に描かれた偽のダイアログ（なりすまし）を押さないよう、
+//   Web コンテンツ（document 要素）配下のノードは信頼しない。また、文言が完全一致しない場合や
+//   Allow ボタンが一意に決まらない場合は押さずに拒否（BrowserRefusal）を返す。
+// - 「Allow」を押す手段は 2 段階: まず AT-SPI のアクション実行、効かなければ XTest による実クリック。
+
 use std::time::{Duration, Instant};
 
 use cua_driver_core::browser::{
@@ -14,6 +25,9 @@ fn refusal(code: BrowserRefusalCode, message: impl Into<String>) -> BrowserRefus
     BrowserRefusal::new(code, message)
 }
 
+// 【補足】ノードの name / value / description のうち存在するものを空白で連結し、
+// 前後の空白を除いて小文字化した文字列を返す。文言比較を大文字小文字の差に左右されなくするため。
+// `as_deref()` は Option<String> を Option<&str> に変換し、`flatten()` で None を取り除いている。
 fn normalized_text(node: &AtspiNode) -> String {
     [
         node.name.as_deref(),
@@ -33,6 +47,13 @@ fn role_is(node: &AtspiNode, accepted: &[&str]) -> bool {
     accepted.iter().any(|candidate| role == *candidate)
 }
 
+// 【補足】node の親を順にたどり、祖先に Web ページの文書要素（document web など）があるかを調べる。
+// ある場合、そのノードは Web ページが描いた内容＝攻撃者が自由に作れる UI なので信頼できない。
+// ループ回数を nodes.len() に制限しているのは、親参照が循環していても無限ループしないため。
+// 判定の結論:
+// - 親が無い / 親ノードが見つからない → ブラウザ側 UI とみなして false
+// - 文書要素に到達 → true
+// - 上限回数たどっても決着しない（循環など異常） → 安全側に倒して true（信頼しない）
 fn is_in_web_content(nodes: &[AtspiNode], node: &AtspiNode) -> bool {
     let mut parent = node.parent_element_index;
     for _ in 0..nodes.len() {
@@ -53,6 +74,9 @@ fn is_in_web_content(nodes: &[AtspiNode], node: &AtspiNode) -> bool {
     true
 }
 
+// 【補足】ブラウザ自身の UI（Web コンテンツ外）に属すると判断できるノードだけを返すイテレータ。
+// AT-SPI 取得時に付く in_web_content フラグ、自身のロール、祖先たどりの 3 重で Web 内容を除外する。
+// `impl Iterator<Item = ...>` は「具体型は隠した上でイテレータを返す」という戻り値型の書き方。
 fn trusted_prompt_nodes(nodes: &[AtspiNode]) -> impl Iterator<Item = &AtspiNode> {
     nodes.iter().filter(|node| {
         !node.in_web_content
@@ -61,6 +85,9 @@ fn trusted_prompt_nodes(nodes: &[AtspiNode]) -> impl Iterator<Item = &AtspiNode>
     })
 }
 
+// 【補足】信頼できるノード群の中に、Chromium のリモートデバッグ同意ダイアログが表示されているかを判定する。
+// タイトルの完全一致に加え、本文に固有の警告文言 3 つが全て含まれることを要求し、
+// 別のダイアログ（似たタイトルの別機能など）を誤認しないようにしている。
 fn remote_debugging_prompt_present(nodes: &[AtspiNode]) -> bool {
     let has_title =
         trusted_prompt_nodes(nodes).any(|node| normalized_text(node) == "allow remote debugging?");
@@ -74,6 +101,18 @@ fn remote_debugging_prompt_present(nodes: &[AtspiNode]) -> bool {
         && body.contains("navigate to any url")
 }
 
+// 【補足】同意ダイアログ内の「Allow」ボタンの element_index（AT-SPI 上の要素番号）を一意に特定する。
+// bounds は (element_index, x, y, width, height) の配列で、各要素の画面上の矩形。
+// 戻り値:
+// - Ok(None): ダイアログが無い、または Allow ボタンが見つからない（まだ表示途中の可能性あり）
+// - Ok(Some(index)): 押すべきボタンが 1 つに決まった
+// - Err(BrowserWrongTargetRefused): 候補が複数あり曖昧 → 誤ったボタンを押さないよう拒否
+// 手順:
+// 1. ダイアログが本物か remote_debugging_prompt_present() で確認
+// 2. 信頼ノードから「ロールがボタン・文言が allow・アクションあり・index あり」のものを集める
+// 3. 候補が複数でも、ロール・アクション・画面上の矩形がすべて同じなら、AT-SPI ツリー上で
+//    同じ物理ボタンが別経路で重複して見えているだけと判断し、最も深い（depth 最大）ものを採用
+// 4. それでも複数なら、診断用に候補の詳細を JSON で添えてエラーにする
 fn exact_allow_button(
     nodes: &[AtspiNode],
     bounds: &[(usize, i32, i32, u32, u32)],
@@ -148,6 +187,9 @@ fn exact_allow_button(
     }
 }
 
+// 【補足】利用者が承認したブラウザのウィンドウ（X11 の window ID）が、今も同じプロセス（pid）に
+// 属していることを確認する。ウィンドウが閉じられて別プロセスが同じ ID を再利用した場合などに、
+// 無関係なアプリの「Allow」を押してしまうのを防ぐ。所有が崩れていれば BrowserBindingStale を返す。
 fn prove_window_owner(pid: u32, window_id: u64) -> Result<(), BrowserRefusal> {
     let owned = crate::x11::list_windows(Some(pid))
         .into_iter()
@@ -161,6 +203,9 @@ fn prove_window_owner(pid: u32, window_id: u64) -> Result<(), BrowserRefusal> {
     Ok(())
 }
 
+// 【補足】対象ウィンドウを一時的に前面（フォアグラウンド）にした状態で body を実行するラッパー。
+// 実マウスクリックは画面上で最前面のウィンドウに届くため、クリック前に前面化が必要。
+// 80 は前面化を待つ時間（ミリ秒）と思われる【推測】。_pid は現状未使用（他 OS 実装との引数合わせ）【推測】。
 fn with_target_foreground<T>(
     _pid: u32,
     window_id: u64,
@@ -171,6 +216,8 @@ fn with_target_foreground<T>(
     }
 }
 
+// 【補足】ボタンの画面上の矩形から中心座標を計算する。幅・高さが 1 以下（実質見えない）なら
+// クリック位置が信用できないためエラー。i32 への変換や加算のオーバーフローも checked_* で検出する。
 fn exact_button_center(
     bounds: &[(usize, i32, i32, u32, u32)],
     element_index: usize,
@@ -188,6 +235,10 @@ fn exact_button_center(
     Ok((center_x, center_y))
 }
 
+// 【補足】AT-SPI のアクション実行で同意できなかった場合の 2 段目の手段。
+// Chromium は自動操作による同意を受け付けない場合があるため、XTest 拡張で OS レベルの
+// 「本物の」マウスクリック（trusted click）を送る。前面化した状態で AT-SPI ツリーを取り直し、
+// Allow ボタンを再特定してから中心をクリックすることで、古い座標を押す事故を避けている。
 fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
     with_target_foreground(pid, window_id, || {
         let tree = crate::atspi::walk_tree(pid, window_id, None);
@@ -203,6 +254,17 @@ fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
     })
 }
 
+// 【補足】同意ダイアログ処理の入口（browser_platform.rs から呼ばれる async 関数）。
+// 50ms 間隔でポーリングし、ダイアログの状態に応じて次のように動く:
+// 1. 毎周回、ウィンドウ所有者を再確認し、AT-SPI ツリーを取得する
+//    （AT-SPI 呼び出しはブロッキングなので tokio::task::spawn_blocking で別スレッドに逃がし、
+//     非同期ランタイムのスレッドを塞がないようにしている）
+// 2. Allow ボタンが見つかり未操作なら、AT-SPI のアクション（perform_action）で押す
+// 3. 押してから 150ms 以上経ってもボタンが残っていれば、XTest の実クリックを 1 回だけ試す
+// 4. 一度ダイアログを見た後に消えたら: 押していれば Accepted、押していなければ
+//    利用者が自分で閉じた（拒否した）とみなして BrowserConsentRevoked
+// 5. 4 秒経ってもダイアログが出なければ BrowserWrongTargetRefused で諦める
+// 【補足】期限チェックは `None` の分岐にしか無いため、ボタンが見え続ける限りループは続く。
 pub async fn handle(
     request: BrowserConsentRequest,
 ) -> Result<BrowserConsentOutcome, BrowserRefusal> {
@@ -302,6 +364,8 @@ pub async fn handle(
 mod tests {
     use super::*;
 
+    // 【補足】テスト用の AtspiNode を作るヘルパー。アクションを持つノードだけ element_index=7 を付ける
+    // （実際の AT-SPI でも操作可能な要素にだけ index が振られる挙動を模している）。
     fn node(role: &str, name: &str, actions: &[&str]) -> AtspiNode {
         AtspiNode {
             element_index: (!actions.is_empty()).then_some(7),
@@ -322,6 +386,7 @@ mod tests {
         }
     }
 
+    // 【補足】本物の Chromium 同意ダイアログを模したノード列（タイトル・本文・Cancel・Allow）。
     fn prompt() -> Vec<AtspiNode> {
         vec![
             node("heading", "Allow remote debugging?", &[]),
@@ -335,6 +400,8 @@ mod tests {
         ]
     }
 
+    // 【補足】本物のダイアログでは Allow が見つかり、ダイアログ文言が無い単独の Allow ボタンは
+    // 無視されること（他画面の Allow を誤って押さないこと）を検証する。
     #[test]
     fn matcher_requires_exact_security_prompt_and_unique_allow_action() {
         assert_eq!(exact_allow_button(&prompt(), &[]).unwrap(), Some(7));
@@ -345,6 +412,8 @@ mod tests {
         );
     }
 
+    // 【補足】Allow ボタンが 2 つあり、同一の物理ボタンと証明できない（bounds が無い）場合は
+    // どちらも押さずに BrowserWrongTargetRefused で拒否することを検証する。
     #[test]
     fn matcher_refuses_ambiguous_allow_actions() {
         let mut nodes = prompt();
@@ -355,6 +424,8 @@ mod tests {
         );
     }
 
+    // 【補足】同じ画面矩形を持つ 2 つの Allow ノード（AT-SPI ツリーの重複経路）は 1 つのボタンとみなし、
+    // より深い方（index 8, depth 2）が選ばれることを検証する。
     #[test]
     fn matcher_collapses_duplicate_atspi_paths_for_one_physical_button() {
         let mut nodes = prompt();
@@ -368,6 +439,8 @@ mod tests {
         assert_eq!(exact_allow_button(&nodes, &bounds).unwrap(), Some(8));
     }
 
+    // 【補足】セキュリティ上最重要のテスト。Web ページ（document web）の中に同じ文言のダイアログを
+    // 偽装しても、Web コンテンツ配下のノードは信頼されず Allow を押さない（None）ことを検証する。
     #[test]
     fn matcher_ignores_a_spoofed_prompt_inside_web_content() {
         let mut nodes = prompt();
@@ -381,6 +454,7 @@ mod tests {
         assert_eq!(exact_allow_button(&nodes, &[]).unwrap(), None);
     }
 
+    // 【補足】中心座標の計算 (10+80/2, 20+30/2) = (50, 35) と、幅 1 以下や index 不一致ではエラーになることを検証する。
     #[test]
     fn exact_button_center_requires_nonempty_bounds() {
         assert_eq!(

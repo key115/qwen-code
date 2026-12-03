@@ -16,9 +16,24 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: Web Shell 上の PDF プレビュー（Chromium 内蔵 PDF ビューアを blob: URL の iframe で表示）を
+// 実ブラウザで確かめる Playwright E2E テスト。PDF の入手経路ごとに検証する:
+//   未送信の貼り付け添付 / 送信済みメッセージの添付 / ワークスペース上の成果物（artifact）と @ファイル参照 /
+//   ファイルブラウザ（Files）での選択と単独タブ / URL 特殊文字（# ?）を含むパス / Sources（参照元）パネル
+// 重要な不変条件: ワークスペースの PDF はバイナリ用 API（/file/bytes）でだけ読み、テキスト用 API（/file）は使わない。
+// デーモンは utils/mockDaemon.ts のモックで、ファイル系 API は installPdfScenario() 内の page.route() で差し替える。
+//
 // Full Chromium includes the PDF viewer; headless-shell does not.
+// 日本語訳: フル版の Chromium には PDF ビューアが含まれるが、headless-shell（軽量なヘッドレス版）には無い。
+// 【補足】そのため channel: 'chromium' でフル版を使う。serviceWorkers: 'block' は Service Worker が
+// リクエストを横取りして page.route() のモックをすり抜けるのを防ぐ設定【推測】。
 test.use({ channel: 'chromium', serviceWorkers: 'block' });
 
+// 【補足】開発サーバーのコンテンツセキュリティポリシー（CSP）が frame-src に blob: を許可しており、
+// blob: URL の PDF を iframe に読み込んでも CSP 違反がコンソールに出ないことを検証する。
+// 許可が無いと、すべての PDF プレビューが空白になる。
+// 作成した Object URL は finally で revokeObjectURL し、メモリを解放する。
+// 【補足】pdfBytes はこの describe より下で宣言された const だが、テスト本体が実行されるのはモジュール読み込み完了後なので参照できる。
 test.describe('PDF attachment framing', () => {
   test('@smoke permits PDF blob frames under the development CSP', async ({
     page,
@@ -55,6 +70,8 @@ test.describe('PDF attachment framing', () => {
   });
 });
 
+// 【補足】テスト用データ: pdfPath は拡張子が大文字（.PDF）のパスで、拡張子判定が大文字小文字を区別しないことも兼ねて確認する。
+// pdfBytes は「PDF probe」と 1 ページだけ描かれた最小の PDF を base64 から復元した Buffer（Node.js のバイト列型）。
 const PDF_MIME = 'application/pdf';
 const pdfPath = 'report.PDF';
 const pdfBytes = Buffer.from(
@@ -62,6 +79,7 @@ const pdfBytes = Buffer.from(
   'base64',
 );
 
+// 【補足】ツール（Artifact）がワークスペースに生成した PDF 成果物のメタデータ。session_artifacts 機能で成果物一覧に出る。
 function pdfArtifact(): DaemonSessionArtifact {
   return {
     id: 'pdf-report',
@@ -81,6 +99,8 @@ function pdfArtifact(): DaemonSessionArtifact {
   };
 }
 
+// 【補足】ユーザーメッセージ「@<パス>」を、ファイル参照の注釈（inputAnnotations の reference）付きで作る。
+// 画面ではこの部分がクリック可能なファイル参照として描画され、クリックでプレビューが開く。
 function pdfReference(workspacePath = pdfPath): DaemonEvent {
   const text = `@${workspacePath}`;
   return {
@@ -113,7 +133,15 @@ function pdfReference(workspacePath = pdfPath): DaemonEvent {
   };
 }
 
+// 【補足】ワークスペースに workspacePath の PDF が 1 つだけある状態をモックする準備処理。差し替える API:
+// - /list: ディレクトリ一覧。パスを '/' で分割し、要求された階層の要素 1 つだけを返す
+// - /stat: ファイル情報 / /file/bytes: offset と maxBytes で切り出したバイト列（base64）を返し、読んだパスを byteReads に記録
+// - /file: テキスト読み取り。PDF では呼ばれてはならないので 400 を返し、呼ばれたら textReads に記録
+// - /session/*/attachments/*: 送信済み添付の取得。attachmentReads に記録
+// 戻り値の open() でセッション画面を開き、各 *Reads 配列でテスト側が「どの API が呼ばれたか」を検証する。
+//
 // Simulated daemon responses exercise browser integration, not real filesystem operations.
+// 日本語訳: 模擬デーモンの応答で検証するのはブラウザ側の統合動作であり、実際のファイルシステム操作ではない。
 async function installPdfScenario(
   page: Page,
   info: TestInfo,
@@ -206,6 +234,9 @@ async function installPdfScenario(
   return { open, byteReads, textReads, attachmentReads };
 }
 
+// 【補足】表示中のプレビュー iframe（src が blob:）の中に Chromium の PDF ビューア（chrome-extension:// のフレーム）が
+// 読み込まれ、ページ数表示が「1」になる（＝PDF の解析・描画まで成功した）ことを確認してスクリーンショットを撮る。
+// 単に iframe があるだけでなく、中身が本当に表示されたかまで確かめるための共通ヘルパー。
 async function capturePdf(page: Page, info: TestInfo, label: string) {
   const iframe = page.locator('iframe[title^="Preview "]:visible');
   await expect(iframe).toBeVisible();
@@ -230,6 +261,8 @@ async function capturePdf(page: Page, info: TestInfo, label: string) {
   });
 }
 
+// 【補足】入力欄に PDF ファイル（incoming.PDF）を貼り付け、添付カードをクリックしてプレビューを開く。
+// mimeType を変えることで、MIME 型が汎用（application/octet-stream）でも拡張子で PDF と判定できるかを検証できる。
 async function pastePdf(page: Page, mimeType = PDF_MIME) {
   await page.locator('[data-web-shell-composer-editor] .cm-content').evaluate(
     (element, file) => {
@@ -259,6 +292,8 @@ async function pastePdf(page: Page, mimeType = PDF_MIME) {
     .click();
 }
 
+// 【補足】未送信の添付はブラウザ内のデータだけでプレビューでき、デーモンの API（バイト読み・テキスト読み・添付取得）を
+// 一切呼ばないことを検証する。
 test('previews an unsent PDF attachment without workspace reads', async ({
   page,
 }, info) => {
@@ -275,6 +310,7 @@ test('previews an unsent PDF attachment without workspace reads', async ({
   expect(mock.attachmentReads).toEqual([]);
 });
 
+// 【補足】MIME 型が application/octet-stream でも拡張子 .PDF から PDF と判定してプレビューできることを検証する。
 test('previews a generic-MIME PDF attachment by its extension', async ({
   page,
 }, info) => {
@@ -290,6 +326,8 @@ test('previews a generic-MIME PDF attachment by its extension', async ({
   expect(mock.textReads).toEqual([]);
 });
 
+// 【補足】送信済みメッセージの PDF 添付（content.type='resource'）は、添付取得 API で 1 回だけ取り寄せて表示し、
+// ワークスペースのファイル API は使わないことを検証する。
 test('previews a persisted PDF attachment from its message', async ({
   page,
 }, info) => {
@@ -328,6 +366,9 @@ test('previews a persisted PDF attachment from its message', async ({
   expect(mock.textReads).toEqual([]);
 });
 
+// 【補足】ワークスペース上の PDF を (1) 成果物リンク (2) ユーザーメッセージ内の @ファイル参照 の両方から開けること、
+// ダウンロードした内容が元のバイト列と一致すること、読み取りはすべて /file/bytes（対象パスのみ）で
+// テキスト読み取りが 0 件であることを検証する。page.waitForEvent('download') はクリック前に待機を仕掛けておくのがポイント。
 test('previews workspace PDF artifacts and @file references using byte reads', async ({
   page,
 }, info) => {
@@ -365,6 +406,8 @@ test('previews workspace PDF artifacts and @file references using byte reads', a
   expect(mock.textReads).toEqual([]);
 });
 
+// 【補足】ファイルブラウザ（Files）で PDF を選ぶとその場でプレビューされ、右クリックメニューの「Preview」で
+// 単独のタブとして開けること（ブラウザは閉じる）を検証する。
 test('previews PDF selection in Files and opens its standalone tab', async ({
   page,
 }, info) => {
@@ -393,6 +436,12 @@ test('previews PDF selection in Files and opens its standalone tab', async ({
   expect(mock.textReads).toEqual([]);
 });
 
+// 【補足】ファイル名やディレクトリ名に URL で特別な意味を持つ文字（# はフラグメント、? はクエリの開始）や、
+// 別の拡張子（.xlsx）を含むパスでも、文字どおりのパスとして扱われることを 5 パターンで検証する。
+// URL への埋め込みでエスケープを忘れると、パスが途中で切れて別ファイル（または 404）になってしまう。
+// 参照 → Files → 単独タブ → Sources（参照元パネル、session_sources 機能）の全経路でプレビューでき、
+// バイト読みは常に正確なパスだけであることを確認する。
+// 配列の entries() は [添字, 要素] の組を返すイテレータで、分割代入で index と workspacePath に受け取っている。
 for (const [index, workspacePath] of [
   'reports/Q3#final.pdf',
   'reports/Q3?final.pdf',

@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: TurnHooks（core/turn-hooks.ts）の「同期段階」フックの単体テスト。
+// 同期段階は turn.run.start（実行開始直前にタスクの発生源 trigger を決める）/ turn.step.result（ステップ結果）/
+// turn.run.end（終端状態に入った直後。終了情報と統計を渡す）の 3 つ。
+// 非同期段階と違い、同期段階では「失敗を握りつぶさず伝播する」「next() を必ずちょうど 1 回、同期的に呼ぶ」
+// という厳しい契約がある。その契約違反を確実に検出できるか、渡すデータが凍結（freeze）されているかを検証する。
+// 本番の呼び出し元: core/query-turn.ts の QueryTurn.runStart / stepResult / runEnd。
 import { describe, expect, it, vi } from 'vitest';
 import { cloneUsage } from '../protocol/provider/empty-usage.js';
 import {
@@ -17,6 +23,7 @@ import {
   type TurnRunEndInput,
 } from './turn-hooks.js';
 
+// 【補足】共通の入力データ。ready は turn.run.start、terminal は turn.run.end に渡す見本（統計付き）。
 const signal = new AbortController().signal;
 const ready: TurnRunStartInput = {
   turnId: 'turn',
@@ -44,6 +51,7 @@ const terminal: TurnRunEndInput = {
     totalOriginalCredits: 6,
   },
 };
+// 【補足】turn.run.start のハンドラー 1 つだけを登録するモジュールを作るヘルパー。
 const moduleFor = (
   id: string,
   handler: TurnRunStartHandler,
@@ -51,10 +59,14 @@ const moduleFor = (
   id,
   register: (on) => on('turn.run.start', handler),
 });
+// 【補足】モジュールを並べて TurnHooks を作るヘルパー。可変長引数 `...modules` は Java の `TurnHookModule... modules` に相当。
 const hooksFor = (...modules: TurnHookModule[]) =>
   new TurnHooks(modules, { sessionId: 'session' });
 
 describe('Synchronous lifecycle hooks', () => {
+  // 【補足】ハンドラーは登録順に外側から内側へ入れ子で実行される（outer:before → inner:before → inner:after → outer:after）。
+  // 戻り値は最も外側のハンドラーの結果が採用され（ここでは 'scheduled'）、コンテキスト・入力・中断シグナルが
+  // 正しく渡されることも確認する。「without yielding」は同期段階なのでジェネレーターのような中継が無いという意味。
   it('runs in registration order and adopts the outer result without yielding', () => {
     const order: string[] = [];
     const hooks = hooksFor(
@@ -81,6 +93,9 @@ describe('Synchronous lifecycle hooks', () => {
     ]);
   });
 
+  // 【補足】製品モジュールが 1 つも無い場合の既定の trigger を確認する（%j は値を JSON で名前に埋め込む書式）:
+  //   入力に trigger 無し → 'unknown' / trigger 指定 → そのまま / ワークフロー → 'workflow'（trigger より優先）/
+  //   サブエージェント → 'subagent'（ワークフローより優先）
   it.each([
     [{}, 'unknown'],
     [{ trigger: 'continuation' as const }, 'continuation'],
@@ -95,6 +110,9 @@ describe('Synchronous lifecycle hooks', () => {
     },
   );
 
+  // 【補足】ハンドラーが失敗したら、その例外はそのまま呼び出し元へ伝播し、再試行（retry）されないことを確認する。
+  // next() を呼ぶ前に失敗した場合は後続ハンドラーは実行されず、呼んだ後なら 1 回だけ実行済みになる。
+  // 同期段階は課金やタスク管理などの重要な処理を担うため、失敗を黙って飲み込まない設計。
   it.each([false, true])(
     'propagates failures without retry after next=%s',
     (afterNext) => {
@@ -114,6 +132,8 @@ describe('Synchronous lifecycle hooks', () => {
     },
   );
 
+  // 【補足】外側のハンドラーが try/catch で next() の例外を握りつぶして別の結果を返しても、
+  // 下流の失敗は隠されずに呼び出し元へ伝わることを確認する。
   it('does not allow a wrapper to hide a downstream failure', () => {
     const failure = new Error('downstream');
     const hooks = hooksFor(
@@ -131,6 +151,10 @@ describe('Synchronous lifecycle hooks', () => {
     expect(() => hooks.runStart(ready, signal)).toThrow(failure);
   });
 
+  // 【補足】next() の呼び方の契約違反を検出することを確認する:
+  //   1. next() を呼ばずに結果を返す → 'must call next once'
+  //   2. next() を 2 回呼ぶ → 'next may only be called once'（下流の副作用 effect は 1 回だけ）
+  //   3. ハンドラーが返った後に保存しておいた next を呼ぶ → 'next called after handler returned'
   it('rejects skipped, duplicate and late next without replaying effects', () => {
     expect(() =>
       hooksFor(moduleFor('skip', () => ({ trigger: 'unknown' }))).runStart(
@@ -163,6 +187,9 @@ describe('Synchronous lifecycle hooks', () => {
     expect(saved).toThrow('next called after handler returned');
   });
 
+  // 【補足】同期段階に async 関数（Promise を返すハンドラー）を登録すると 'must be synchronous' で拒否し、
+  // Promise の中で後から呼ばれた next() でも下流の副作用が実行されないことを確認する。
+  // await Promise.resolve() を 2 回挟むのは、マイクロタスク（Promise の後続処理）を進めて遅延実行の有無を見るため。
   it('rejects asynchronous handlers and prevents deferred next from running effects', async () => {
     const effect = vi.fn();
     const asyncHandler = async (
@@ -186,6 +213,7 @@ describe('Synchronous lifecycle hooks', () => {
     expect(effect).not.toHaveBeenCalled();
   });
 
+  // 【補足】trigger に許可された値以外が返されたら 'invalid turn.run.start result' で拒否する。
   it('rejects invalid source results', () => {
     const hooks = hooksFor(
       moduleFor('invalid', (_context, _input, next) => {
@@ -198,6 +226,10 @@ describe('Synchronous lifecycle hooks', () => {
     );
   });
 
+  // 【補足】turn.run.end のハンドラーには、元データから切り離された（detached）凍結済みのコピーが渡されることを確認する。
+  // - 統計・使用量は Object.isFrozen で凍結済み。書き換えようとすると例外（strict mode）
+  // - 全ハンドラーは同じコピーを共有するが、呼び出し元の terminal とは別オブジェクトで、元は凍結されない
+  // あるハンドラーがデータを書き換えて他のハンドラーや本体に影響するのを防ぐため。
   it('delivers detached frozen terminal and statistics facts to every handler', () => {
     const seen: TurnRunEndInput[] = [];
     const hooks = hooksFor(
@@ -225,6 +257,8 @@ describe('Synchronous lifecycle hooks', () => {
     expect(Object.isFrozen(terminal.terminal.usage)).toBe(false);
   });
 
+  // 【補足】終了情報の error の cause（原因）が関数のように複製できない値でも、例外にせず
+  // name / message / stack だけのエラースナップショットを渡すことを確認する。元の Error は変更・凍結されない。
   it('reports an error snapshot even when its original cause cannot be cloned', () => {
     const cause = () => undefined;
     const error = new Error('transport failed', { cause });
@@ -256,6 +290,8 @@ describe('Synchronous lifecycle hooks', () => {
     expect(Object.isFrozen(error)).toBe(false);
   });
 
+  // 【補足】ターンが中断（abort）済みでも、到達済みのモデル境界（turn.step.result）と終端境界（turn.run.end）の
+  // ハンドラーは同期的に実行されることを確認する。中断時も時間計測（clock）や予算（budget）の後処理を漏らさないため。
   it('runs reached model and terminal boundaries synchronously after cancellation', () => {
     const controller = new AbortController();
     controller.abort();
@@ -283,6 +319,8 @@ describe('Synchronous lifecycle hooks', () => {
     expect(order).toEqual(['clock', 'budget']);
   });
 
+  // 【補足】同期段階でも既存の登録ガードが働くことを確認する:
+  // 同じモジュールが同じ段階を 2 回登録 → エラー、register() の外（登録期間の後）で登録 → エラー。
   it('uses the existing registration guards for synchronous phases', () => {
     expect(() =>
       hooksFor({

@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: packages/cli/src/i18n/languageUtils.ts のテスト。
+// languageUtils は「LLM の応答言語」を扱う。UI の表示言語（i18n）とは別に、モデルにどの言語で答えさせるかを
+// output-language.md（~/.qwen/ 配下などのルールファイル）に書き出し、そのファイルがシステムプロンプトの
+// コンテキストとして読み込まれる。起動時は packages/cli/src/llm.tsx の initializeLlmOutputLanguage()、
+// 設定画面からは ui/components/SettingsDialog.tsx の writeOutputLanguageAndRegisterPath() が呼ぶ。
+// テストでは node:fs をすべてモックにし、実ファイルを書かずに「何を・どこへ書いたか」を検証する。
+// 'auto' は「ユーザーの入力と同じ言語で答える」ルールを意味する。
+
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -64,17 +72,21 @@ import {
   initializeLlmOutputLanguage,
 } from './languageUtils.js';
 
+// 【補足】vi.mock は巻き上げられてファイル先頭で実行されるため、上の import * as i18n / fs は
+// すでにモック版になっている。vi.mocked(fs.existsSync) で型付きのモック関数として扱える。
 describe('languageUtils', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】「自動（ユーザーの言語に合わせる）」を表す定数値の確認。
   describe('OUTPUT_LANGUAGE_AUTO', () => {
     it('should be "auto"', () => {
       expect(OUTPUT_LANGUAGE_AUTO).toBe('auto');
     });
   });
 
+  // 【補足】'auto'（大文字小文字を問わない）・undefined・null・空文字を「自動」とみなし、具体的な言語名やロケールコードは自動とみなさないこと。
   describe('isAutoLanguage', () => {
     it('should return true for "auto"', () => {
       expect(isAutoLanguage('auto')).toBe(true);
@@ -109,6 +121,8 @@ describe('languageUtils', () => {
     });
   });
 
+  // 【補足】ロケールコード（en, zh, zh-TW など）を LLM に伝える英語の言語名（English, Chinese など）に
+  // 変換すること。大文字小文字を区別せず、言語名や未知の値はそのまま残す。
   describe('normalizeOutputLanguage', () => {
     it('should convert "en" to "English"', () => {
       expect(normalizeOutputLanguage('en')).toBe('English');
@@ -159,6 +173,8 @@ describe('languageUtils', () => {
     });
   });
 
+  // 【補足】明示的な言語指定だけを受け付けて正規化する関数。'auto' は例外で拒否し、呼び出し側に
+  // auto を明示的に扱わせる。また OS の言語検出（detectSystemLanguage）を呼ばないことも確認する。
   describe('resolveOutputLanguage', () => {
     it('should reject auto values so callers preserve auto explicitly', () => {
       expect(() => resolveOutputLanguage('auto')).toThrow(
@@ -183,6 +199,7 @@ describe('languageUtils', () => {
     });
   });
 
+  // 【補足】auto 系の値は 'auto' のまま残し、それ以外は正規化する関数。OS の言語検出は呼ばない。
   describe('resolveOutputLanguageOrPreserveAuto', () => {
     it('should preserve auto values', () => {
       expect(resolveOutputLanguageOrPreserveAuto('auto')).toBe('auto');
@@ -197,6 +214,9 @@ describe('languageUtils', () => {
     });
   });
 
+  // 【補足】ルールファイル output-language.md の書き出し内容の検証。ファイルには人間向けの見出しと、
+  // 機械が読み取るためのマーカー（HTML コメント `<!-- qwen-code:llm-output-language: X -->`）が入る。
+  // マーカーは後で「自動生成されたファイルか」「どの言語か」を判定するのに使われる。
   describe('writeOutputLanguageFile', () => {
     beforeEach(() => {
       vi.mocked(fs.mkdirSync).mockImplementation(() => undefined);
@@ -239,6 +259,7 @@ describe('languageUtils', () => {
       );
     });
 
+    // 【補足】言語名に `--` が含まれると HTML コメント（`-->`）を壊しうるため、マーカー側では取り除くこと。
     it('should sanitize language for marker (remove dangerous characters)', () => {
       writeOutputLanguageFile('Test--Language');
 
@@ -325,6 +346,7 @@ describe('languageUtils', () => {
     });
   });
 
+  // 【補足】設定変更時にルールファイルを更新する関数。auto は同一言語ルール、ロケールコードは正式名に変換して書く。
   describe('updateOutputLanguageFile', () => {
     beforeEach(() => {
       vi.mocked(fs.mkdirSync).mockImplementation(() => undefined);
@@ -360,6 +382,9 @@ describe('languageUtils', () => {
     });
   });
 
+  // 【補足】起動時の初期化処理。基本方針は「既存ファイルは尊重して上書きしない」だが、
+  // 自動生成された固定言語ファイルで設定が auto の場合だけは、auto ルールへ移行（上書き）する。
+  // 手で編集されたファイルは移行しない。ファイル操作の失敗では例外を投げず起動を止めない。
   describe('initializeLlmOutputLanguage', () => {
     beforeEach(() => {
       vi.mocked(fs.existsSync).mockReturnValue(false);
@@ -474,6 +499,8 @@ describe('languageUtils', () => {
       expect(i18n.detectSystemLanguage).not.toHaveBeenCalled();
     });
 
+    // 【補足】テンプレートの文言が多少変わった（行が 1 つ増えた）古い生成ファイルでも、
+    // 自動生成ファイルと判定して auto ルールへ移行すること。
     it('should migrate generated fixed-language files after harmless template wording changes', () => {
       writeOutputLanguageFile('Chinese');
       const generatedFixedLanguageContent = vi.mocked(fs.writeFileSync).mock
@@ -501,6 +528,7 @@ describe('languageUtils', () => {
       );
     });
 
+    // 【補足】利用者が独自の節（## Custom）を足したファイルは手動カスタマイズとみなし、auto 設定でも上書きしないこと。
     it('should preserve a manually customized fixed-language file even when setting is auto', () => {
       vi.mocked(fs.existsSync).mockReturnValue(true);
       vi.mocked(fs.readFileSync).mockReturnValue(
@@ -592,6 +620,7 @@ Always use formal tone.
       expect(fs.writeFileSync).toHaveBeenCalled();
     });
 
+    // 【補足】旧形式の見出し（'# CRITICAL: Chinese Output Language Rule ...'）からも言語を読み取れること。
     it('should parse legacy heading format', () => {
       vi.mocked(fs.existsSync).mockReturnValue(true);
       vi.mocked(fs.readFileSync).mockReturnValue(
@@ -609,6 +638,9 @@ Always use formal tone.
     });
   });
 
+  // 【補足】ルールファイルの探索優先順位（プロジェクトの .qwen/ > グローバルの ~/.qwen/）を示すテスト。
+  // 【注意】このブロックは本番コードの関数を呼ばず、優先順位のロジックをテスト内で再現して
+  // 確認しているだけである（実装の探索処理そのものは検証していない）。
   describe('output-language.md path resolution priority', () => {
     it('should prefer project-level path over global path', () => {
       const projectPath = '/project/.qwen/output-language.md';
@@ -667,6 +699,9 @@ Always use formal tone.
     });
   });
 
+  // 【補足】設定画面から言語を変えたときの書き出し。Config に保存先パスが登録済みならそこへ書き、
+  // 未登録ならグローバルの既定パスへ書いてそのパスを Config に登録する（以降のプロンプト構築で読まれる）。
+  // Config が null/undefined でも例外にせずグローバルへ書くこと。
   describe('writeOutputLanguageAndRegisterPath', () => {
     beforeEach(() => {
       vi.mocked(fs.mkdirSync).mockImplementation(() => undefined);

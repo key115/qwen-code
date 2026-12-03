@@ -18,9 +18,23 @@ import {
 import type { Trajectory } from './types';
 import type { TrajectoryLiveSnapshot } from './trajectory-live-store';
 
+// 【補足】このファイルの役割: 「実行ライフサイクル」（LLM リクエストやツールの開始/終了/状態）を、
+// (a) 読み込み済みの過去イベント履歴 と (b) ライブストア（trajectory-live-store.ts）の両方から集めて統合し、
+// トラジェクトリ表の行と対応付ける。
+// - trajectory/useTrajectoryWindow.ts が projectHistoricalLifecycle() と projectTrajectoryLifecycle() を呼ぶ。
+// - 結果は project-trajectory-executions.ts（「最近の実行」一覧）や
+//   components/artifacts/TrajectoryExecutions.tsx / TrajectoryDetail.tsx、trajectory-status.ts で使われる。
+// 【補足】リクエスト用とツール用のライフサイクルエントリのユニオン型（event.kind で区別）。
+
 export type TrajectoryLifecycleEntry =
   | ExecutionLifecycleEntry
   | ToolLifecycleEntry;
+// 【補足】統合結果:
+// - byRowKey: トラジェクトリの行キー → ライフサイクル（表の行と紐づいたもの）。
+// - byExecution: 実行の一意キー → ライフサイクル（全件）。
+// - outsideWindow: ライブで観測したが、読み込み中のウィンドウ内に対応する行が無いもの。
+// - status: ライブストアの状態（セッションが一致しなければ 'unavailable'）。
+// - incomplete / truncated: 一部欠損・上限超過の印。
 export interface TrajectoryLifecycleProjection {
   byRowKey: ReadonlyMap<string, TrajectoryLifecycleEntry>;
   byExecution: ReadonlyMap<string, TrajectoryLifecycleEntry>;
@@ -30,6 +44,9 @@ export interface TrajectoryLifecycleProjection {
   truncated: boolean;
 }
 
+// 【補足】過去のイベント列（トランスクリプトのページ）を 'replay' として reduce し、リクエストと
+// ツールのライフサイクル状態を作る。1 件ごとに try/catch し、壊れたイベントがあっても全体を止めず
+// incomplete を立てる。SDK 側は 256 件で古いエントリを追い出すため、満杯時に新規キーが来たら truncated とする。
 export function projectHistoricalLifecycle(events: readonly DaemonEvent[]) {
   let requests = createExecutionLifecycleState();
   let tools = createToolLifecycleState();
@@ -72,6 +89,15 @@ export function projectHistoricalLifecycle(events: readonly DaemonEvent[]) {
   };
 }
 
+// 【補足】履歴とライブを統合する。手順:
+//   1. 履歴のエントリを [種類, セッション, サブエージェント, 実行 ID] のキーで merged に入れる。
+//   2. ライブのセッション/スコープが表示中と一致する場合のみ、ライブのエントリで上書きする。
+//      ただし履歴側で既に終了（ended）しているものは上書きしない。ライブが 'live' でないのに
+//      'running' のものは 'unknown' にする（本当に実行中か確かめられないため）。
+//   3. トラジェクトリのリクエスト行（executionId を持つもの）と merged を突き合わせ、byRowKey を作る。
+//   4. ライブで見えたが行に紐づかなかったものを outsideWindow とする。
+// `ReturnType<typeof f>` は関数 f の戻り値の型を取り出すユーティリティ型。
+// `Omit<T, K>` は型 T からプロパティ K を除いた型。
 export function projectTrajectoryLifecycle(
   history: ReturnType<typeof projectHistoricalLifecycle>,
   trajectory: Trajectory | undefined,

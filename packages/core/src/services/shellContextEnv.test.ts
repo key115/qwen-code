@@ -484,6 +484,11 @@ describe('getShellContextEnvVars', () => {
       // publishModelEnv in config.ts rewrites the slot on set/switchModel and
       // refreshAuth; spawn-time reads must see the CURRENT value, not one
       // captured earlier.
+      //
+      // 日本語
+      // config.ts の publishModelEnv は setModel/switchModel と refreshAuth のたびにスロットを書き直す。
+      // spawn 時の読み取りは、以前に捕捉した値ではなく「現在の」値を見なければならない。
+      // 【補足】1 回目の呼び出しで値がキャッシュされていないことを、2 回呼んで確かめている。
       process.env['QWEN_CODE_MODEL'] = 'model-before-switch';
       getShellContextEnvVars();
       process.env['QWEN_CODE_MODEL'] = 'model-after-switch';
@@ -493,6 +498,9 @@ describe('getShellContextEnvVars', () => {
     });
   });
 
+  // 【補足】QWEN_CODE_MODEL_IDENTITY は「モデル ID@プロバイダー設定のダイジェスト（8 桁 16 進）」の形。
+  // 同名モデルでも接続先プロバイダーが違えば区別できるようにするための識別子。実装は、識別子の
+  // 末尾 `@xxxxxxxx` を取り除いた先頭部分が現在のモデル ID と一致するときだけ渡し、それ以外は空文字にする。
   describe('provider-qualified identity (QWEN_CODE_MODEL_IDENTITY)', () => {
     it('passes the qualified identity down beside the bare model', () => {
       process.env['QWEN_CODE_MODEL'] = 'qwen3-coder-plus';
@@ -509,9 +517,16 @@ describe('getShellContextEnvVars', () => {
       // leaves the parent's stale global riding the spread — the first cut of
       // this test asserted on the raw record and passed while the leak was
       // live. Compose it the way the spawn sites do.
+      //
+      // 日本語
+      // daemon モード。要点は戻り値のレコードに何が入っているかではなく、子プロセスが最終的に何を
+      // 受け取るかである。すべての spawn 箇所は `{...process.env, ...getShellContextEnvVars()}` で
+      // 合成するので、省略されたキーは親の古いグローバル値をスプレッドに乗せたまま残す——このテストの
+      // 初版は生のレコードに対してアサートしていたため、漏れが起きている間も通ってしまった。
+      // spawn 箇所と同じ方法で合成して確かめる。
       registerSessionModel('sess-A', 'model-A', 'model-A@aaaaaaaa');
       registerSessionModel('sess-B', 'model-B', 'model-B@bbbbbbbb');
-      process.env['QWEN_CODE_MODEL'] = 'model-A'; // the first to boot
+      process.env['QWEN_CODE_MODEL'] = 'model-A'; // the first to boot （最初に起動したセッション）
       process.env['QWEN_CODE_MODEL_IDENTITY'] = 'model-A@aaaaaaaa';
 
       const child = (sid: string) => ({ ...process.env, ...inSession(sid) });
@@ -525,6 +540,10 @@ describe('getShellContextEnvVars', () => {
       // A session with no identity of its own must not inherit A's either —
       // and the global describes a DIFFERENT model, so it is dropped, not
       // passed down as a qualification of the wrong one.
+      //
+      // 日本語
+      // 自分の識別子を持たないセッションも A の識別子を継承してはならない——しかもグローバル値は
+      // 「別の」モデルを表しているので、誤ったモデルの修飾として渡すのではなく破棄する（空文字にする）。
       registerSessionModel('sess-C', 'model-C');
       expect(child('sess-C')['QWEN_CODE_MODEL']).toBe('model-C');
       expect(child('sess-C')['QWEN_CODE_MODEL_IDENTITY']).toBe('');
@@ -546,6 +565,10 @@ describe('getShellContextEnvVars', () => {
     it('matches on the whole model id, `@` in the name included', () => {
       // Split-on-first-`@` would compare `vendor` against `vendor@2026-01`
       // and withhold a correct identity; the suffix is what is anchored.
+      //
+      // 日本語
+      // 最初の `@` で分割すると `vendor` と `vendor@2026-01` を比べてしまい、正しい識別子を渡さなくなる。
+      // 判定の基準は末尾（サフィックス `@xxxxxxxx`）の方である。
       process.env['QWEN_CODE_MODEL'] = 'vendor@2026-01';
       process.env['QWEN_CODE_MODEL_IDENTITY'] = 'vendor@2026-01@0f0f0f0f';
       expect(getShellContextEnvVars()['QWEN_CODE_MODEL_IDENTITY']).toBe(
@@ -560,6 +583,12 @@ describe('getShellContextEnvVars', () => {
       // the qualification and nothing else: the subprocess falls back to the
       // bare id, which is coarser and true. Mis-qualifying would be the
       // failure; being coarse is the fail-safe direction.
+      //
+      // 日本語
+      // `foo@1a2b3c4d` は正当なモデル ID であり、サフィックス規則ではそれと「ダイジェストで修飾された
+      // `foo`」を区別できない。この場合、先頭部分は `foo` と読まれ、それはこのセッションのモデルではないので
+      // 識別子は破棄される。失うのは修飾情報だけで、サブプロセスは粗いが正しい素のモデル ID に
+      // フォールバックする。誤って修飾してしまうことこそが失敗であり、粗くなるのは安全側（fail-safe）である。
       process.env['QWEN_CODE_MODEL'] = 'foo@1a2b3c4d';
       process.env['QWEN_CODE_MODEL_IDENTITY'] = 'foo@1a2b3c4d';
       const env = getShellContextEnvVars();
@@ -571,6 +600,11 @@ describe('getShellContextEnvVars', () => {
       // `''`, not absent: the spawn-site spread would otherwise leak an
       // inherited value from a parent qwen-code process. `roundModelIdFrom`
       // reads an empty identity as unpublished and falls back to the bare id.
+      //
+      // 日本語
+      // キーを省かず `''` にする。そうしないと spawn 箇所のスプレッドが、親の qwen-code プロセスから
+      // 継承した値を漏らしてしまう。`roundModelIdFrom` は空の識別子を「未公開」と読み、素の ID に
+      // フォールバックする。
       process.env['QWEN_CODE_MODEL'] = 'qwen3-coder-plus';
       expect(getShellContextEnvVars()['QWEN_CODE_MODEL_IDENTITY']).toBe('');
     });
@@ -582,15 +616,20 @@ describe('getShellContextEnvVars', () => {
       // process-global slot holds whichever booted first — and every later
       // session would then stamp a model that never ran the review, the exact
       // bug this PR opens with, relocated to the consumer.
+      //
+      // 日本語
+      // 1 つの daemon プロセスに 2 つのセッション、2 つの /model 選択。プロセス全体で 1 つのスロットだと
+      // 最初に起動した方の値しか持てず、後続のセッションはレビューを実行してもいないモデル名を記録して
+      // しまう——この PR の発端となったバグが、利用側に場所を移しただけになる。
       registerSessionModel('sess-A', 'model-A');
       registerSessionModel('sess-B', 'model-B');
-      process.env['QWEN_CODE_MODEL'] = 'model-A'; // the first to boot
+      process.env['QWEN_CODE_MODEL'] = 'model-A'; // the first to boot （最初に起動したセッション）
 
       const a = inSession('sess-A');
       const b = inSession('sess-B');
 
       expect(a['QWEN_CODE_MODEL']).toBe('model-A');
-      expect(b['QWEN_CODE_MODEL']).toBe('model-B'); // NOT A's
+      expect(b['QWEN_CODE_MODEL']).toBe('model-B'); // NOT A's （A のものではない）
     });
 
     it('drops a session entry on unregister — no daemon leak', () => {
@@ -609,12 +648,18 @@ describe('getShellContextEnvVars', () => {
 
   it('sets empty string for agent/prompt to override inherited env', () => {
     // Simulates a nested qwen-code process where parent injected these
+    // 親が注入したこれらの値を持つ、入れ子の qwen-code プロセスを想定している
     const env = getShellContextEnvVars();
     expect(env['QWEN_CODE_AGENT_ID']).toBe('');
     expect(env['QWEN_CODE_PROMPT_ID']).toBe('');
     // Empty strings will overwrite any stale inherited values in process.env
+    // 空文字が process.env 内に継承された古い値を上書きする
   });
 
+  // 【補足】OpenTelemetry の W3C Trace Context を子プロセスへ伝播する機能のテスト。
+  // 有効時は現在のトレース/スパン ID から TRACEPARENT を作って渡し、TRACESTATE は親の古い値を
+  // 消すため空文字にする。有効だがトレースコンテキストが無い場合は両方空文字にして継承値を打ち消す。
+  // afterEach でモックを既定（無効・コンテキスト無し）に戻し、他のテストへの影響を防ぐ。
   describe('TRACEPARENT injection', () => {
     afterEach(() => {
       vi.mocked(isShellTracePropagationEnabled).mockReturnValue(false);

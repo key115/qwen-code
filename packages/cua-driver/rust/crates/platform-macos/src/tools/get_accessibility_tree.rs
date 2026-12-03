@@ -11,6 +11,12 @@
 //! 含む、ウィンドウごとの完全な AX 部分ツリーには `get_window_state` を使う。
 //! スクリーンショットを省く場合は `get_window_state` に `capture_mode="ax"` を指定する。
 
+// 【補足】このファイルの役割: MCP ツール `get_accessibility_tree` の macOS 実装。
+// エージェントが最初に「今どのアプリ・ウィンドウがあるか」を把握し、操作対象の pid / window_id を
+// 選ぶための入口。ここで得た pid と window_id を get_window_state や click 等の操作ツールに渡す。
+// TCC（macOS のプライバシー許可: アクセシビリティ・画面収録など）が無くても動く情報だけを使う。
+// 登録は tools/mod.rs。アプリ一覧は crate::apps、ウィンドウ一覧は crate::windows に委譲している。
+
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::ToolResult,
@@ -42,6 +48,8 @@ fn def() -> &'static ToolDef {
              you can click by), use `get_window_state` instead — that's the heavy per-window \
              tool. This one is a fast discovery read that needs no TCC grants."
             .into(),
+        // 【補足】引数なしのツール。additionalProperties: false で未知の引数を受け付けない。
+        // read_only / idempotent はクライアント（MCP ホスト）向けのヒントで、副作用が無く何度呼んでも安全なことを示す。
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {},
@@ -67,6 +75,9 @@ impl Tool for GetAccessibilityTreeTool {
         let apps = crate::apps::list_running_apps();
         let windows = crate::windows::visible_windows();
 
+        // 【補足】結果は 2 形式で返す: LLM が読む人間向けテキスト（lines）と、
+        // プログラムが扱う構造化 JSON（structured）。テキスト末尾の「→ Call get_window_state…」は
+        // 次に呼ぶべきツールを LLM に案内するためのヒント。
         let mut lines = vec![format!(
             "{} running app(s), {} visible window(s)",
             apps.len(),

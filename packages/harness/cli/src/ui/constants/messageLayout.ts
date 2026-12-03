@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話履歴（フィード）に並ぶメッセージの「見た目の配置ルール」を一元管理する。
+// - INDENT: ツール結果などの字下げ幅（列数）
+// - getSpacingCategory / getSpacingGap: メッセージ同士の間に何行空けるか
+// - FoldLevel / getNextFoldLevel: ツール出力の折りたたみ状態と Ctrl+O での切り替え順
+// 主に components/messages/ 配下（ToolShared.tsx、ThinkingMessage.tsx、ToolGroupSummary.tsx など）から参照される。
+// 数値を各コンポーネントに直書きすると縦線や記号の位置がずれるため、ここに集めている。
+
 /**
  * Unified semantic indentation constants for message layout.
  *
@@ -42,6 +49,8 @@ export const INDENT = {
   // ToolShared で定めた状態表示の幅。
   STATUS_INDICATOR_WIDTH: 2,
 } as const;
+// 【補足】`as const` を付けると各プロパティが readonly かつリテラル型（例: 1 ではなく型も `1`）になる。
+// Java の static final 定数の集まりに近く、誤って書き換えるとコンパイルエラーになる。
 
 // ---------------------------------------------------------------------------
 // Spacing Category
@@ -55,11 +64,11 @@ export const INDENT = {
 // 履歴項目の各種別は一つの SpacingCategory に対応する。
 // MessageSlot はこれを使ってメッセージ間の余白を決める。
 export type SpacingCategory =
-  | 'user-input' // UserMessage, UserShellMessage, HintMessage
-  | 'model-output' // AssistantMessage, AssistantMessageContent
-  | 'thinking' // ThinkingMessage
-  | 'tool-group' // ToolGroupMessage
-  | 'system-notice' // InfoMessage, WarningMessage, ErrorMessage, CompressionMessage
+  | 'user-input' // UserMessage, UserShellMessage, HintMessage（ユーザー入力系）
+  | 'model-output' // AssistantMessage, AssistantMessageContent（モデル出力系）
+  | 'thinking' // ThinkingMessage（モデルの思考の表示）
+  | 'tool-group' // ToolGroupMessage（ツール呼び出しのまとまり）
+  | 'system-notice' // InfoMessage, WarningMessage, ErrorMessage, CompressionMessage（システム通知系）
   | 'structural' // about, help, stats, model, quit, lists, etc.（about、help、stats、model、quit、各種一覧など。）
   | 'topic'; // TopicMessage (when rendered at top level)（TopicMessage を最上位に描画する場合。）
 
@@ -68,6 +77,8 @@ export type SpacingCategory =
  */
 // HistoryItem.type の文字列から SpacingCategory を求める。
 export function getSpacingCategory(itemType: string): SpacingCategory {
+  // 【補足】'gemini' / 'gemini_content' はモデル応答の種別名（Gemini CLI からのフォーク由来の名前）で、
+  // Qwen を含むどのモデルの応答でもこの名前が使われる。未知の種別は 'structural' 扱いにする。
   switch (itemType) {
     case 'user':
     case 'user_shell':
@@ -205,6 +216,7 @@ export type FoldCycleMode = '2-level' | '3-level';
  */
 // Ctrl+O で使用する切り替え方式。
 // 単純に展開と折りたたみを切り替えるなら 2-level、三つの状態を順に巡るなら 3-level を指定する。
+// 【補足】現在は '2-level' 固定。コード上の定数なので、ユーザー設定では変更できない。
 export const FOLD_CYCLE_MODE: FoldCycleMode = '2-level';
 
 /**

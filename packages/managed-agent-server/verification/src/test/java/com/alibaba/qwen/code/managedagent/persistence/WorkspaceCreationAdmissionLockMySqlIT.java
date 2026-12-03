@@ -19,15 +19,22 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
+// 【補足】このファイルの役割: WorkspaceCreationAdmissionLockTest の全テストを実 MySQL で再実行し、さらに H2 では再現できない
+// InnoDB の行ロックの待ち合わせを検証する結合テスト（*IT）。
+// - sys.innodb_lock_waits（ロック待ちの一覧ビュー）を見て、ある更新が ma_workspace の行ロック待ちになっているかを判定する。
+// - @Timeout(30) はデッドロックなどでテストが永久に止まらないよう 30 秒で打ち切る指定。
+// maven-failsafe-plugin の mysql-integration プロファイル（verification/pom.xml）で実行される。
 class WorkspaceCreationAdmissionLockMySqlIT extends WorkspaceCreationAdmissionLockTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 
+    // 【補足】親クラスの dataSource() を上書きし、テスト専用に作った MySQL データベースを使う。
     @Override
     protected DataSource dataSource() {
         database = new IsolatedManagedSchemaMySqlTestDatabase();
         return database.source();
     }
 
+    // 【補足】各テストの後に、テスト専用の MySQL データベースを DROP する。
     @AfterEach
     void closeDatabase() {
         if (database != null) {
@@ -35,6 +42,10 @@ class WorkspaceCreationAdmissionLockMySqlIT extends WorkspaceCreationAdmissionLo
         }
     }
 
+    // 【補足】ワークスペースを明示指定した選択処理は、選んだワークスペースの行だけをロックし、
+    // 選ばれていない別のワークスペースの更新をブロックしないことを検証する（ロック範囲が広すぎると無関係な管理操作が止まる）。
+    // 手順: 1. 選択処理のトランザクションを Latch で開いたまま止める 2. 別スレッドで unselected を UPDATE
+    // 3. ロック待ちになっていない（blocked=false）ことを確認。PROBE 出力は performance_schema.data_locks のロック一覧で、調査用。
     @Test
     @Timeout(30)
     void explicitResolutionAllowsUpdatingAnUnselectedWorkspace() throws Exception {
@@ -75,6 +86,10 @@ class WorkspaceCreationAdmissionLockMySqlIT extends WorkspaceCreationAdmissionLo
         }
     }
 
+    // 【補足】管理者が既定ワークスペースの行を更新中（未コミット）に選択処理が始まると、選択処理はその行ロックを待つ。
+    // その後管理者が既定を別のワークスペースに切り替えてコミットしても、デッドロックにならず、
+    // 選択処理は新しい既定（unselected）を選ぶことを検証する。
+    // SingleConnectionDataSource で 1 本の接続を JdbcTemplate に包み、管理者のトランザクションを手動で制御している。
     @Test
     @Timeout(30)
     void defaultSwitchAfterMetadataUpdateDoesNotDeadlockAdmission() throws Exception {
@@ -101,6 +116,9 @@ class WorkspaceCreationAdmissionLockMySqlIT extends WorkspaceCreationAdmissionLo
         }
     }
 
+    // 【補足】選択処理がコミットするまで、選んだワークスペースや権限への変更（4 種）はロック待ちでブロックされ、
+    // 選択処理のコミット後に適用されることを検証する。選択から実際のセッション作成までの間に、
+    // 選んだワークスペースが消されたり権限が取り消されたりしないことを保証するため。
     @ParameterizedTest
     @ValueSource(strings = {"default", "grant", "inactive", "registration"})
     @Timeout(30)
@@ -137,6 +155,7 @@ class WorkspaceCreationAdmissionLockMySqlIT extends WorkspaceCreationAdmissionLo
         }
     }
 
+    // 【補足】ma_workspace 系テーブルで発生しているロック待ちの件数を返す（MySQL の sys スキーマを使用）。
     private static long workspaceWaits(JdbcTemplate observer) {
         return observer.queryForObject("SELECT COUNT(*) FROM sys.innodb_lock_waits"
                 + " WHERE locked_table LIKE '%ma_workspace%'", Long.class);

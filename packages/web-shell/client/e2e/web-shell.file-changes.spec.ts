@@ -8,7 +8,23 @@ import {
   userTextEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: Web Shell の「ファイル変更カード」（エージェントの write_file 等で
+// 編集されたファイルを一覧表示するカード、例: "Edited 3 files"）と「Changes」レビュー画面が、
+// ワークスペース外のファイルや .gitignore で無視されるファイルを除外して表示することを検証する
+// Playwright E2E テスト。Git の無視判定は daemon の POST .../git/check-ignore に問い合わせる仕組みで、
+// ここでは page.route() でそのエンドポイントを横取りして応答を固定している。
+
 // A simulated daemon verifies UI behavior; real Git is covered by route tests.
+// 模擬 daemon で UI の振る舞いを検証する。実際の Git の挙動はルート（サーバー側 API）のテストでカバーしている。
+//
+// 【補足】onlyNoise=false / true の 2 パターンでテストを生成する:
+//   - false: 表示すべきファイル 3 件 + 除外すべき「ノイズ」ファイルが混在するターン
+//   - true : ターン全体がノイズだけのケース。カード自体が表示されないことを、後続の
+//            制御用ターン（control.ts を書き込む）のカードが 1 枚だけ出ることで間接的に確かめる
+// ノイズとなるパス:
+//   - ignored.log / .qwen/tmp/helper.py … check-ignore で「無視」と返す
+//   - ${cwd}-other/outside.ts … cwd と前方一致するが別ディレクトリ（単純な startsWith 判定の誤りを検出）
+//   - /Users/example/.qwen/memory/feedback.md … ワークスペース外の絶対パス
 for (const onlyNoise of [false, true]) {
   test(`file change cards exclude external and Git-ignored files${onlyNoise ? ' when a turn only contains noise' : ''}`, async ({
     page,
@@ -74,6 +90,9 @@ for (const onlyNoise of [false, true]) {
     scenario.transcriptPage = { events: scenario.events, hasMore: false };
     await page.setViewportSize({ width: 1500, height: 1000 });
     await installMockDaemon(page, scenario, { baseURL });
+    // 【補足】batches: check-ignore に送られたパスのバッチを記録する（相対パスで送られることを後で検証）。
+    // releases / holdRequests: リロード後の check-ignore 応答を保留するためのゲート。
+    // 判定結果が返るまでは（ノイズが紛れ込む可能性があるので）カードを表示しないことを確認する。
     const batches: string[][] = [];
     const releases: Array<() => void> = [];
     let holdRequests = false;
@@ -134,6 +153,8 @@ for (const onlyNoise of [false, true]) {
         'aria-label',
         `${cwd}/tmp-script.sh`,
       );
+      // 【補足】リロードして check-ignore の応答を保留 → その間ファイル行が 0 件であること、
+      // 応答を解放すると元どおり 3 件表示されることを確認する（判定前の誤表示防止）。
       holdRequests = true;
       await page.reload();
       await expect.poll(() => releases.length).toBeGreaterThan(0);

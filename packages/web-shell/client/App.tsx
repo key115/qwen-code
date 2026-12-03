@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: Web Shell（ブラウザ版 Qwen Code UI）の中核となる巨大な React コンポーネント `App` と、
+// その公開 Props 型 `WebShellProps`・命令的 API 型 `WebShellApi` などを定義する。
+// daemon（ローカルで動く Qwen Code サーバー）と接続し、セッションの表示・プロンプト送信・中断・巻き戻し（rewind）、
+// 権限承認、スラッシュコマンド、右パネル（アーティファクト/差分/タスク）、分割表示などの状態をまとめて管理する。
+// 主な利用元: client/index.tsx（ライブラリとして外部ホストへ公開）、components/WorkspaceSessionProvider.tsx（App を描画）、
+// main.tsx の StandaloneApp（単体ページ）。型だけは SplitView.tsx / ChatPane.tsx / navigation.tsx などからも参照される。
+// Java で言えば「巨大な画面コントローラ兼ビュー」。React では関数コンポーネント内で useState/useEffect などの
+// フック（hooks）を使って状態と副作用を管理し、再描画のたびに関数全体が再実行される点に注意。
 import { randomUUID } from './utils/random-uuid.js';
 import {
   extractVisionTimeout,
@@ -764,6 +772,14 @@ function isWebTerminalTarget(event: Event): boolean {
 // shell is modal: DrawerContent always mounts its overlay, both for the
 // floating artifact panel (narrow viewport or split view, fullscreen or not)
 // and for the composer's mobile add menu.
+//
+// 日本語
+// シェルのモーダル部品（ui/dialog, ui/alert-dialog, ui/drawer）の「開いている中身」を表すセレクタ。
+// ARIA ロールではなく部品そのものに一致させることで、role="dialog" を持つ非モーダルのポップオーバー
+// （セッション/ワークスペース詳細のツールチップ）や、インラインのツール承認カード（role="alertdialog"）を除外できる。
+// シェル内の ui/drawer はすべてモーダル: DrawerContent は常にオーバーレイを描画する。これはフローティングの
+// アーティファクトパネル（狭い画面や分割表示時、全画面かどうかを問わない）にも、モバイルの入力欄の追加メニューにも当てはまる。
+// 【補足】主にキーボードショートカット処理で「今モーダルが開いているか（=ショートカットを無効化すべきか）」の判定に使う。
 const OPEN_MODAL_SURFACE_SELECTOR =
   '[data-slot="dialog-content"][data-state="open"], ' +
   '[data-slot="alert-dialog-content"][data-state="open"], ' +
@@ -773,6 +789,11 @@ const OPEN_MODAL_SURFACE_SELECTOR =
 // AlertDialog) are not in the shell's own dialog state. They portal into
 // the shell portal root, which a shadowDom `portals` embedding places inside
 // a shadow root that document.querySelector cannot see, so query it too.
+//
+// 日本語
+// コンポーネント自身が持つモーダル確認（Session Overview のアーカイブ/削除 AlertDialog）は、シェル側のダイアログ状態に含まれない。
+// それらはシェルのポータルルート（portal root）に描画されるが、shadowDom の `portals` 埋め込みではポータルルートが
+// Shadow Root の中に置かれ、document.querySelector からは見えない。そのためポータルルートも直接検索する。
 function hasOpenModalSurface(portalRoot: HTMLElement | null): boolean {
   return (
     document.querySelector(OPEN_MODAL_SURFACE_SELECTOR) !== null ||
@@ -786,6 +807,14 @@ function hasOpenModalSurface(portalRoot: HTMLElement | null): boolean {
 // so a docked panel mounting under an open DialogShell would pause the
 // modal's trap. The surface covers the viewport, so the keyboard is the only
 // escape route; wrap it at the tabbable edges like FocusScope's loop does.
+//
+// 日本語
+// ドッキングされた全画面サーフェスは、Radix の FocusScope を使わず自前で Tab キーの移動を閉じ込める。
+// 理由: FocusScope はマウントされたすべてのスコープをモジュール全体で共有するスタックに登録し、
+// trapped={false} でも現在の先頭スコープを一時停止してしまう。そのため開いている DialogShell の下でドッキングパネルが
+// マウントされると、モーダル側のフォーカストラップが止まってしまう。
+// サーフェスは画面全体を覆うのでキーボードが唯一の脱出手段になる。FocusScope のループと同様に、
+// タブ移動可能な要素の端で先頭/末尾へ折り返す。
 function getArtifactPanelTabStops(
   container: HTMLElement | ShadowRoot,
 ): HTMLElement[] {
@@ -841,6 +870,10 @@ const DEFAULT_EMPTY_COMPOSER_TOOLBAR_ACTIONS = [
 const MAX_ARTIFACT_PANEL_SESSION_STATES = 20;
 // Malformed pagination stops at 250k events; add a targeted daemon lookup if
 // real sessions approach this ceiling.
+//
+// 日本語
+// 不正なページネーションでも 25 万イベント（1,000 ページ）で打ち切る。
+// 実際のセッションがこの上限に近づくようなら、daemon 側に対象を絞った検索 API を追加すること。
 const MAX_ARTIFACT_PANEL_TRANSCRIPT_PAGES = 1_000;
 interface ArtifactPanelSessionState {
   open: boolean;
@@ -941,7 +974,7 @@ function mergeSkillToggles(
 
 const HIDE_TIPS_SETTING_KEY = 'ui.hideTips';
 
-/** Maps each ModelDialogMode to its i18n title key — single source of truth. */
+/** Maps each ModelDialogMode to its i18n title key — single source of truth. （各 ModelDialogMode を i18n のタイトルキーに対応付ける表。ここが唯一の定義元（single source of truth）。） */
 const MODE_TITLE_KEY: Record<ModelDialogMode, string> = {
   main: 'model.select',
   fast: 'model.setFast',
@@ -1019,7 +1052,7 @@ interface InFlightPrompt {
   images?: PromptImage[];
   files?: PromptFile[];
   inputAnnotations?: DaemonInputAnnotation[];
-  /** The daemon's id for the prompt, known once it is admitted. */
+  /** The daemon's id for the prompt, known once it is admitted. （daemon がこのプロンプトに付けた ID。プロンプトが受理（admit）された時点で判明する。） */
   promptId?: string;
 }
 
@@ -1029,6 +1062,11 @@ interface InFlightPrompt {
  * before the cancel landed can still be on its way when the cancel returns.
  * The turn is recognised by the prompt's id, or — when the cancel cut the
  * admission response short — as the next turn of this client's to settle.
+ *
+ * 日本語
+ * このタブがキャンセルし、daemon がターン終了を報告した後に「取り消し（入力欄へ戻す）」できるかもしれないプロンプト。
+ * ターン終了前には何も決めない: キャンセルが返ってきた時点でも、キャンセル前に生成された出力がまだ届く途中の可能性があるため。
+ * ターンはプロンプト ID で識別する。キャンセルで受理レスポンスが途中で切れた場合は「このクライアントで次に確定するターン」として識別する。
  */
 interface CancelledPromptTakeBack {
   prompt: InFlightPrompt;
@@ -1053,7 +1091,7 @@ function settlesCancelledPrompt(
   );
 }
 
-/** Longest a cancelled turn may take to settle before its take-back lapses. */
+/** Longest a cancelled turn may take to settle before its take-back lapses. （キャンセルしたターンが確定するまで待つ最長時間。これを過ぎると取り消し（take-back）は無効になる。） */
 const CANCELLED_TURN_SETTLE_TIMEOUT_MS = 10_000;
 
 interface TranscriptTurnErrorIdentity {
@@ -1166,6 +1204,10 @@ function getLatestUserBlock(
 /**
  * Conversational user turns, i.e. the blocks a rewind indexes against.
  * Background notifications are injected as user blocks but are not turns.
+ *
+ * 日本語
+ * 会話としてのユーザーターン数（rewind のインデックス対象になるブロック）を数える。
+ * バックグラウンド通知はユーザーブロックとして挿入されるが、ターンには数えない。
  */
 function countUserTurns(blocks: readonly DaemonTranscriptBlock[]): number {
   let count = 0;
@@ -1177,10 +1219,10 @@ function countUserTurns(blocks: readonly DaemonTranscriptBlock[]): number {
   return count;
 }
 
-/** Longest a resend waits for the rewind to land in the transcript. */
+/** Longest a resend waits for the rewind to land in the transcript. （再送時に、rewind がトランスクリプトへ反映されるのを待つ最長時間。） */
 const REWIND_APPLIED_TIMEOUT_MS = 2000;
 
-/** Wait for the rewind event before adding any new optimistic message. */
+/** Wait for the rewind event before adding any new optimistic message. （新しい楽観的メッセージ（optimistic message）を追加する前に rewind イベントを待つ。） */
 function waitForRewindApplied(
   getBlocks: () => readonly DaemonTranscriptBlock[],
   targetTurnIndex: number,
@@ -1203,9 +1245,9 @@ function waitForRewindApplied(
   });
 }
 
-/** Pause before asking the daemon again whether a rewind landed. */
+/** Pause before asking the daemon again whether a rewind landed. （rewind が反映されたかを daemon に再確認するまでの待ち時間。） */
 const REWIND_OUTCOME_RECHECK_MS = 500;
-/** Longest pause between attempts to reach the daemon about it. */
+/** Longest pause between attempts to reach the daemon about it. （daemon への問い合わせを再試行する間隔の上限。） */
 const REWIND_OUTCOME_RETRY_MAX_MS = 2_000;
 
 /**
@@ -1218,6 +1260,15 @@ const REWIND_OUTCOME_RETRY_MAX_MS = 2_000;
  * means no rewind happened. Keeps asking while the daemon cannot be
  * reached. Resolves `false` once the daemon shows the rewind landed (the
  * transcript then lifts the hold) or `stillHeld` says the hold is gone.
+ *
+ * 日本語
+ * タブが待つのをやめた rewind が、実際には daemon に届かなかったかどうかを判定する。
+ * daemon は受理した rewind を取り消せないので、判断できるのは daemon だけ。daemon は
+ * (1) ターンが履歴にある間はそのスナップショットを一覧に出し、(2) スナップショット ID を再利用せず、
+ * (3) 一覧要求より前に受理したすべての rewind を実行してから一覧に応答する。
+ * 対象が 2 回続けて一覧に残っていれば rewind は起きていない（1 回目は rewind 要求自体を読み込み中に応答される可能性があるため 2 回確認する）。
+ * daemon に到達できない間は問い合わせ続ける。rewind の反映が確認できた（トランスクリプト側が保留を解除する）か、
+ * `stillHeld` が保留の消滅を示したら `false` で解決する。
  */
 async function rewindMissed(
   target: string,
@@ -1467,27 +1518,31 @@ export interface BugReportInfo {
 export interface WebShellSidebarOptions {
   enabled?: boolean;
   defaultCollapsed?: boolean;
-  /** Whether to show WebShell's built-in compact drawer toggle. Defaults to true. */
+  /** Whether to show WebShell's built-in compact drawer toggle. Defaults to true. （WebShell 組み込みのコンパクトドロワー切り替えボタンを表示するか。既定 true） */
   showCompactToggle?: boolean;
-  /** Whether to show the Tasks/Channels session-source switch. Defaults to true. */
+  /** Whether to show the Tasks/Channels session-source switch. Defaults to true. （Tasks/Channels のセッション種別切り替えを表示するか。既定 true） */
   showSessionSourceSwitch?: boolean;
-  /** Show Live conversations and, in rail layout, the Live entry. Defaults to false. */
+  /** Show Live conversations and, in rail layout, the Live entry. Defaults to false. （Live 会話と（レール表示では）Live 項目を表示する。既定 false） */
   showLive?: boolean;
-  /** Hide or replace the complete sidebar branding row. */
+  /** Hide or replace the complete sidebar branding row. （サイドバーのブランド表示行全体を隠す、または差し替える） */
   branding?: false | WebShellSidebarBranding;
-  /** Customize the primary navigation area (new session button, custom entries). */
+  /** Customize the primary navigation area (new session button, custom entries). （主要ナビゲーション領域（新規セッションボタン、独自項目）をカスタマイズする） */
   primaryNav?: WebShellSidebarPrimaryNavOptions;
-  /** Whether to hide the "Workspaces" header row (with search and add workspace). Defaults to false (shown). */
+  /** Whether to hide the "Workspaces" header row (with search and add workspace). Defaults to false (shown). （「Workspaces」見出し行（検索・ワークスペース追加付き）を隠すか。既定 false（表示）） */
   hideProjectHeader?: boolean;
-  /** Customize which action buttons appear on session rows. */
+  /** Customize which action buttons appear on session rows. （セッション行に表示する操作ボタンをカスタマイズする） */
   sessionActions?: WebShellSidebarSessionActionsOptions;
-  /** Hide the footer completely or select the built-in entries it exposes. */
+  /** Hide the footer completely or select the built-in entries it exposes. （フッターを完全に隠す、または表示する組み込み項目を選ぶ） */
   footer?: false | WebShellSidebarFooterOptions;
-  /** Customize the workspace row shown when lockWorkspaceCwd is active. */
+  /** Customize the workspace row shown when lockWorkspaceCwd is active. （lockWorkspaceCwd 有効時に表示するワークスペース行をカスタマイズする） */
   lockedWorkspace?: WebShellSidebarLockedWorkspace;
   /**
    * Session counts, full path and facet chips (MCP, skills, …) on workspace
    * rows. Pass `false` to keep plain folder headers.
+   *
+   * 日本語
+   * ワークスペース行にセッション数・フルパス・ファセットチップ（MCP、スキルなど）を表示する。
+   * `false` を渡すと単純なフォルダ見出しのままになる。
    */
   workspaceOverview?: false | WebShellSidebarWorkspaceOverviewOptions;
 }
@@ -1497,23 +1552,25 @@ export type SessionChangeEvent =
   | { type: 'submit'; sessionId: string; prompt: string; queued: boolean }
   | { type: 'turn_complete'; sessionId: string; error?: Error };
 
+// 【補足】WebShellApi: ホスト（埋め込み側）が `shellRef` 経由で受け取る命令的 API。Java のインターフェースに近いが、
+// TypeScript ではメソッドを「関数型のプロパティ」として宣言している。App 内の useImperativeHandle で実装が結び付けられる。
 export interface WebShellApi {
   refreshModels: () => Promise<void>;
   /** 按持久化记录 ID 定位当前会话消息，包含尚未渲染的历史。宿主先切换会话。 */
   navigateToMessage: (
     request: WebShellMessageNavigationRequest,
   ) => Promise<WebShellMessageNavigationResult>;
-  /** Open the in-window split view, matching the built-in sidebar button. */
+  /** Open the in-window split view, matching the built-in sidebar button. （分割ビューを開く。組み込みのサイドバーボタンと同じ動作） */
   openSplitView: () => void;
-  /** Open the Session Overview panel, matching the built-in sidebar button. */
+  /** Open the Session Overview panel, matching the built-in sidebar button. （Session Overview パネルを開く。組み込みのサイドバーボタンと同じ動作） */
   openSessionOverview: () => void;
-  /** Open the compact session drawer, matching the hamburger control. */
+  /** Open the compact session drawer, matching the hamburger control. （コンパクトなセッションドロワーを開く。ハンバーガーボタンと同じ動作） */
   openSessionDrawer: () => void;
-  /** Start a new session using the same lifecycle as the built-in New Chat action. */
+  /** Start a new session using the same lifecycle as the built-in New Chat action. （組み込みの New Chat と同じライフサイクルで新規セッションを開始する） */
   createNewSession: () => Promise<boolean>;
-  /** Open the right panel with a new side-task draft. */
+  /** Open the right panel with a new side-task draft. （新しいサイドタスクの下書き付きで右パネルを開く） */
   createSideTask: () => boolean;
-  /** Resolve the visible approval, optionally binding it to an exact request. */
+  /** Resolve the visible approval, optionally binding it to an exact request. （表示中の承認要求に応答する。特定のリクエストに限定して応答することも可能） */
   respondToPendingPermission?: {
     (decision: 'allow' | 'reject'): Promise<boolean>;
     (requestId: string, decision: 'allow' | 'reject'): Promise<boolean>;
@@ -1527,11 +1584,11 @@ export type WebShellComposerPlaceholders = Readonly<
 >;
 
 export interface WebShellSlashCommand {
-  /** Slash command name without the leading slash, normalized to lower case. */
+  /** Slash command name without the leading slash, normalized to lower case. （先頭のスラッシュを除き小文字に正規化したスラッシュコマンド名） */
   command: string;
-  /** Trimmed text following the command name. */
+  /** Trimmed text following the command name. （コマンド名の後ろに続く、前後の空白を除いた引数テキスト） */
   args: string;
-  /** Original text submitted from the composer. */
+  /** Original text submitted from the composer. （入力欄から送信された元のテキスト） */
   input: string;
 }
 
@@ -1539,45 +1596,48 @@ export type WebShellSlashCommandHandler = (
   command: WebShellSlashCommand,
 ) => boolean | void;
 
+// 【補足】WebShellProps: Web Shell を埋め込むホストが渡せる設定・コールバックの一覧（公開 API）。すべて `?:` 付きの省略可能プロパティで、
+// 省略時はコメントに書かれた既定動作になる。client/index.tsx から外部に export され、WorkspaceSessionProvider.tsx などが App に渡す。
+// `render〇〇` は描画の差し替え（React ノードを返す関数）、`on〇〇` はイベント通知のコールバック、という命名規則になっている。
 export interface WebShellProps {
-  /** Refresh and persist the host catalog before Qwen reloads models. No return data is required. */
+  /** Refresh and persist the host catalog before Qwen reloads models. No return data is required. （Qwen がモデルを再読み込みする前に、ホスト側カタログを更新・永続化する。戻り値は不要） */
   onRefreshModels?: WebShellCustomization['onRefreshModels'];
-  /** Native settings-page presentation. Does not restrict commands or daemon access. */
+  /** Native settings-page presentation. Does not restrict commands or daemon access. （ネイティブ設定ページの表示方法。コマンドや daemon へのアクセスは制限しない） */
   settings?: WebShellSettingsOptions;
-  /** Model add/delete interactions across WebShell. Not a backend permission policy. */
+  /** Model add/delete interactions across WebShell. Not a backend permission policy. （WebShell 全体でのモデル追加/削除の操作。バックエンドの権限ポリシーではない） */
   modelManagement?: WebShellModelManagementOptions;
-  /** Host-owned header and per-model display content in composer pickers. */
+  /** Host-owned header and per-model display content in composer pickers. （入力欄のモデル選択でホストが提供するヘッダーとモデルごとの表示内容） */
   modelPicker?: WebShellModelPickerOptions;
-  /** Extra catalog models shown disabled in the composer picker. */
+  /** Extra catalog models shown disabled in the composer picker. （入力欄のモデル選択に無効状態で表示する追加のカタログモデル） */
   unavailableModels?: readonly WebShellUnavailableModel[];
-  /** Host-owned hint for a disabled model. DOM/Solid hosts mount into the container. */
+  /** Host-owned hint for a disabled model. DOM/Solid hosts mount into the container. （無効なモデルに対するホスト提供のヒント。DOM/Solid のホストはコンテナにマウントする） */
   mountUnavailableModelTooltip?: WebShellUnavailableModelTooltipMount;
-  /** Host-specific label for the Ask User Question free-text choice. */
+  /** Host-specific label for the Ask User Question free-text choice. （Ask User Question の自由記述選択肢に使うホスト固有のラベル） */
   askUserFreeTextLabel?: string;
-  /** Called whenever the attached daemon session or workspace changes. */
+  /** Called whenever the attached daemon session or workspace changes. （接続中の daemon セッションまたはワークスペースが変わるたびに呼ばれる） */
   onSessionIdChange?: (
     sessionId: string | undefined,
     workspaceId?: string,
     workspaceCwd?: string,
     sessionContext?: DaemonProductSessionContext,
   ) => void;
-  /** Called when the active session id or display name changes. */
+  /** Called when the active session id or display name changes. （アクティブなセッション ID または表示名が変わったときに呼ばれる） */
   onSessionInfoChange?: (session: {
     sessionId?: string;
     sessionName?: string;
   }) => void;
-  /** Called when the active model connection changes. */
+  /** Called when the active model connection changes. （アクティブなモデル接続が変わったときに呼ばれる） */
   onModelChange?: (
     modelId: string | undefined,
     authType: string | undefined,
   ) => void;
-  /** Called after a new session is created. Session setup waits up to 30 seconds. */
+  /** Called after a new session is created. Session setup waits up to 30 seconds. （新規セッション作成後に呼ばれる。セッションのセットアップは最大 30 秒待つ） */
   onSessionCreated?: (sessionId: string) => Promise<void> | void;
-  /** Explicit Managed Agent backend. Omit to keep the daemon provider unchanged. */
+  /** Explicit Managed Agent backend. Omit to keep the daemon provider unchanged. （Managed Agent バックエンドの明示指定。省略すると daemon のプロバイダーは変更しない） */
   managedAgentProvider?: ManagedAgentProvider;
-  /** Visual theme for the embedded shell. */
+  /** Visual theme for the embedded shell. （埋め込みシェルの見た目テーマ） */
   theme?: WebShellTheme;
-  /** Called when `/theme` changes the web-shell theme. */
+  /** Called when `/theme` changes the web-shell theme. （`/theme` で web-shell のテーマが変更されたときに呼ばれる） */
   onThemeChange?: (theme: WebShellTheme) => void;
   /**
    * Called when no `theme` prop was provided and the shell resolved a theme
@@ -1586,9 +1646,15 @@ export interface WebShellProps {
    * chrome (html class, `theme-color` meta) should follow it without
    * persisting the value as its own preference, or the next settings edit
    * would be shadowed by the stale copy.
+   *
+   * 日本語
+   * `theme` prop が渡されておらず、daemon の実効設定 `ui.theme` からテーマを決定したときに呼ばれる。
+   * `onThemeChange` と違いユーザー操作ではない。ドキュメント外枠（html のクラスや `theme-color` meta）にテーマを
+   * 反映するホストは、この値に追従はしてよいが自分の設定として永続化してはいけない。永続化すると古いコピーが
+   * 次の設定変更を上書きして隠してしまう。
    */
   onThemeResolved?: (theme: WebShellTheme) => void;
-  /** UI language for the web-shell. Defaults to `?language=` or browser language. */
+  /** UI language for the web-shell. Defaults to `?language=` or browser language. （web-shell の UI 言語。既定は `?language=` クエリまたはブラウザの言語） */
   language?:
     | 'en'
     | 'zh-CN'
@@ -1604,13 +1670,17 @@ export interface WebShellProps {
     | 'zh-mo'
     | 'ru'
     | 'ru-ru';
-  /** Called when `/language ui` changes the web-shell UI language. */
+  /** Called when `/language ui` changes the web-shell UI language. （`/language ui` で web-shell の UI 言語が変わったときに呼ばれる） */
   onLanguageChange?: (language: WebShellLanguage) => void;
   /**
    * Called when no `language` prop was provided and the effective UI language
    * changes without becoming a host opinion, including settings resolution and
    * optimistic changes or rollbacks. Hosts may mirror document chrome but must
    * not persist this value.
+   *
+   * 日本語
+   * `language` prop が渡されておらず、ホストの意思ではない形で実効 UI 言語が変わったときに呼ばれる
+   * （設定からの決定や、楽観的変更・そのロールバックを含む）。ホストはドキュメント外枠に反映してよいが、値を永続化してはいけない。
    */
   onLanguageResolved?: (language: WebShellLanguage) => void;
   /**
@@ -1618,6 +1688,11 @@ export interface WebShellProps {
    * wholesale when provided: a host that sets `brand` owns both the name and the
    * logo. `logo` may be any node, because the host owns its own document and
    * Content Security Policy.
+   *
+   * 日本語
+   * 埋め込みシェルの製品ブランド。指定すると daemon が決めたブランドを丸ごと置き換える:
+   * `brand` を設定したホストが名前とロゴの両方を持つ。ホストは自分のドキュメントと CSP（Content Security Policy）を
+   * 管理しているので、`logo` には任意のノードを渡せる。
    */
   brand?: WebShellBrand;
   /**
@@ -1626,91 +1701,115 @@ export interface WebShellProps {
    * inline handler alongside an inline `brand` object without re-firing on every
    * render. The shell itself never writes `document.title` or the favicon; an
    * embedded shell must not hijack its host page's tab.
+   *
+   * 日本語
+   * ブランドが確定した時点で、確定したブランド名とロゴ URI を渡して呼ばれる。以後はその 2 つの値が変わったときだけ再度呼ばれる。
+   * そのためホストはインラインの `brand` オブジェクトとインラインのハンドラを渡しても、描画のたびに発火することはない。
+   * シェル自身は `document.title` やファビコンを書き換えない。埋め込みシェルがホストページのタブを乗っ取ってはならないため。
    */
   onBrandResolved?: (brand: WebShellResolvedBrand) => void;
-  /** Additional CSS class name appended to the root element. */
+  /** Additional CSS class name appended to the root element. （ルート要素に追加する CSS クラス名） */
   className?: string;
-  /** Inline styles applied to the root element. */
+  /** Inline styles applied to the root element. （ルート要素に適用するインラインスタイル） */
   style?: React.CSSProperties;
-  /** Optional Shadow DOM isolation for plugin content and/or all portals. */
+  /** Optional Shadow DOM isolation for plugin content and/or all portals. （プラグインのコンテンツやすべてのポータルを Shadow DOM で分離するオプション） */
   shadowDom?: WebShellShadowDom;
-  /** Maximum chat content width in regular mode. Defaults to 1000px. */
+  /** Maximum chat content width in regular mode. Defaults to 1000px. （通常モードでのチャット本文の最大幅。既定 1000px） */
   chatMaxWidth?: number;
-  /** Workspace sidebar. Defaults to Home only; false hides it. */
+  /** Workspace sidebar. Defaults to Home only; false hides it. （ワークスペースのサイドバー。既定は Home のみ。false で非表示） */
   sidebar?: boolean | WebShellSidebarOptions;
-  /** Persistent chat header options. */
+  /** Persistent chat header options. （常時表示のチャットヘッダーのオプション） */
   header?: WebShellChatHeaderOptions;
-  /** Right extension panel options. */
+  /** Right extension panel options. （右側の拡張パネルのオプション） */
   rightPanel?: WebShellRightPanelOptions;
-  /** Show the tool-call entry on user messages. Defaults to false. */
+  /** Show the tool-call entry on user messages. Defaults to false. （ユーザーメッセージにツール呼び出し項目を表示する。既定 false） */
   showToolCalls?: boolean;
-  /** Environment information panel options. */
+  /** Environment information panel options. （環境情報パネルのオプション） */
   environmentPanel?: WebShellEnvironmentPanelOptions;
-  /** Session ids to control the split view; an empty array closes it. */
+  /** Session ids to control the split view; an empty array closes it. （分割ビューを制御するセッション ID 一覧。空配列で分割ビューを閉じる） */
   splitSessionIds?: readonly string[];
-  /** Called when the split pane list changes from inside WebShell. */
+  /** Called when the split pane list changes from inside WebShell. （WebShell 内部で分割ペインの一覧が変わったときに呼ばれる） */
   onSplitSessionIdsChange?: (sessionIds: string[]) => void;
   /**
    * Extra actions rendered in each split-pane header, before the built-in
    * close button. Receives the pane's session id (and workspace when known).
    * When the actions no longer fit they collapse into a `…` overflow menu.
+   *
+   * 日本語
+   * 各分割ペインのヘッダーで、組み込みの閉じるボタンの前に描画する追加操作。
+   * ペインのセッション ID（分かる場合はワークスペースも）を受け取る。
+   * 収まらなくなった操作は `…` のオーバーフローメニューにまとめられる。
    */
   renderPaneHeaderActions?: PaneHeaderActionsRenderer;
   /**
    * Called instead of the built-in right panel open behavior when a user clicks
    * a turn output such as review changes, an artifact, or a scheduled task.
    * Return false to use the built-in behavior; true or undefined claims the open.
+   *
+   * 日本語
+   * ユーザーがターン出力（変更のレビュー、アーティファクト、スケジュールタスクなど）をクリックしたとき、
+   * 組み込みの右パネルを開く代わりに呼ばれる。false を返すと組み込み動作を使い、true か undefined なら開く処理をホストが引き受ける。
    */
   onRightPanelOpen?:
     | ((request: TurnOutputOpenRequest) => void)
     | ((request: TurnOutputOpenRequest) => boolean);
-  /** Override file-review links without replacing the other right panels. */
+  /** Override file-review links without replacing the other right panels. （他の右パネルはそのままに、ファイルレビューのリンクだけを差し替える） */
   onFileReviewOpen?: (
     request: Extract<TurnOutputOpenRequest, { kind: 'review' }>,
   ) => void;
-  /** Open a workspace file in the embedding host instead of WebShell preview. */
+  /** Open a workspace file in the embedding host instead of WebShell preview. （ワークスペースのファイルを WebShell のプレビューではなく埋め込み先ホストで開く） */
   onWorkspaceFileOpen?: (path: string) => void;
-  /** Select a directory on the connected daemon. Overrides native picking without registering or trusting the path. */
+  /** Select a directory on the connected daemon. Overrides native picking without registering or trusting the path. （接続中の daemon 上のディレクトリを選択する。ネイティブの選択を置き換えるが、そのパスの登録や信頼付与はしない） */
   onPickWorkspaceDirectory?: WebShellWorkspaceDirectoryPicker;
-  /** Open a completed Insight report in a host-native surface. */
+  /** Open a completed Insight report in a host-native surface. （完了した Insight レポートをホスト側のネイティブ画面で開く） */
   onInsightReportOpen?: (path: string) => void;
-  /** Open context usage details in the host instead of the built-in panel. */
+  /** Open context usage details in the host instead of the built-in panel. （コンテキスト使用量の詳細を組み込みパネルではなくホストで開く） */
   onContextUsageOpen?: (sessionId: string) => void;
   /**
    * Controls which turn output cards appear below messages. Defaults to all.
+   *
+   * 日本語
+   * メッセージの下に表示するターン出力カードの種類を制御する。既定はすべて表示。
    */
   messageTurnOutputs?: readonly TurnOutputKind[];
   filterArtifact?: ArtifactFilter;
-  /** Imperative handle for externally opening WebShell surfaces. */
+  /** Imperative handle for externally opening WebShell surfaces. （外部から WebShell の各画面を開くための命令的ハンドル（imperative handle）） */
   shellRef?: React.Ref<WebShellApi>;
   /**
    * Built-in composer toolbar actions to show. Omitted uses the defaults.
    * Excluding gitBranch skips chat Git reads unless the environment panel
    * needs them. Plan must be explicitly included.
+   *
+   * 日本語
+   * 表示する組み込みの入力欄ツールバー操作。省略時は既定値を使う。
+   * gitBranch を除外すると、環境パネルが必要としない限りチャットでの Git 読み取りを行わない。Plan は明示的に含める必要がある。
    */
   composerToolbarActions?: readonly ComposerToolbarAction[];
   /**
    * The host renders its own add ("+") entry in
    * `renderComposerToolbarStart`; hide the built-in composer AddMenu.
+   *
+   * 日本語
+   * ホストが `renderComposerToolbarStart` で独自の追加（"+"）項目を描画する場合に指定し、組み込みの AddMenu を隠す。
    */
   hostOwnsAddMenu?: boolean;
-  /** Execution mode choices. Overrides ui.allowedApprovalModes; [] offers none. Presentation only. */
+  /** Execution mode choices. Overrides ui.allowedApprovalModes; [] offers none. Presentation only. （実行モードの選択肢。ui.allowedApprovalModes を上書きする。[] なら選択肢なし。表示のみの設定） */
   allowedApprovalModes?: readonly WebShellApprovalMode[];
-  /** Composer presentation shared by the main chat, split panes, and side tasks. */
+  /** Composer presentation shared by the main chat, split panes, and side tasks. （メインチャット・分割ペイン・サイドタスクで共有する入力欄の表示形式） */
   composerVariant?: 'default' | 'simple';
-  /** Show the composer focus glow and typing animation. Defaults to true. */
+  /** Show the composer focus glow and typing animation. Defaults to true. （入力欄のフォーカス時の発光とタイピングアニメーションを表示する。既定 true） */
   composerGlowEnabled?: boolean;
-  /** Turn off Up/Down prompt recall for this shell, regardless of the browser preference. */
+  /** Turn off Up/Down prompt recall for this shell, regardless of the browser preference. （ブラウザ側の設定に関係なく、このシェルで上下キーによるプロンプト履歴呼び出しを無効にする） */
   disableArrowKeyHistory?: boolean;
-  /** Optionally filter main-model entries without changing shared defaults. */
+  /** Optionally filter main-model entries without changing shared defaults. （共有の既定値を変えずに、メインモデルの候補を必要に応じて絞り込む） */
   mainModelFilter?: (model: ModelDialogModel) => boolean;
-  /** Stack completion details vertically for narrow embedded hosts. */
+  /** Stack completion details vertically for narrow embedded hosts. （狭い埋め込みホスト向けに、補完の詳細を縦に積んで表示する） */
   compactComposerOverlays?: boolean;
-  /** Submit slash items marked as immediate actions when selected. */
+  /** Submit slash items marked as immediate actions when selected. （即時実行マークの付いたスラッシュ項目を、選択した時点で送信する） */
   autoSubmitSlashCommands?: boolean;
-  /** Host-only slash entries or presentation overrides. */
+  /** Host-only slash entries or presentation overrides. （ホスト専用のスラッシュ項目、または表示の上書き） */
   additionalSlashCommands?: readonly CommandInfo[];
-  /** Keep Context Usage available while restored-session usage is loading. */
+  /** Keep Context Usage available while restored-session usage is loading. （復元したセッションの使用量を読み込み中でも Context Usage を利用可能にしておく） */
   contextUsageAlwaysVisible?: boolean;
   /**
    * Offer the last user turn's edit-and-resend action. On by default. Editing
@@ -1718,69 +1817,103 @@ export interface WebShellProps {
    * time, so abandoning the edit keeps the turns after it. Hosts that own the
    * lifecycle pass `false`, or answer `onUserMessageEditRequest` with `true` to
    * keep their own editor.
+   *
+   * 日本語
+   * 最後のユーザーターンの「編集して再送」操作を提供する。既定で有効。
+   * 編集はメッセージの吹き出し内でその場で行い、rewind（巻き戻し）は送信時まで遅らせる。そのため編集をやめれば後続のターンは残る。
+   * ライフサイクルを自前で持つホストは `false` を渡すか、`onUserMessageEditRequest` で `true` を返して独自エディタを使う。
    */
   userMessageEditing?: boolean;
   /**
    * Called before WebShell starts its built-in user-message edit flow. Return
    * true when the host owns the edit-and-resend lifecycle.
+   *
+   * 日本語
+   * WebShell 組み込みのユーザーメッセージ編集フローを始める前に呼ばれる。
+   * ホストが「編集して再送」のライフサイクルを担当する場合は true を返す。
    */
   onUserMessageEditRequest?: (
     turnIndex: number,
     content: string,
   ) => boolean | void;
-  /** Cycle the approval mode when an otherwise-unhandled Tab is pressed. */
+  /** Cycle the approval mode when an otherwise-unhandled Tab is pressed. （他で処理されなかった Tab キーが押されたとき、承認モードを順に切り替える） */
   cycleModeOnTab?: boolean;
   /**
    * Creator attribution recorded on sessions this shell creates, and the
    * source filter embedded hosts use to list only their own sessions. Defaults
    * to the browser Web Shell's `'default'`; the VS Code companion overrides it
    * so its sessions stay distinguishable from CLI and browser ones.
+   *
+   * 日本語
+   * このシェルが作成するセッションに記録する作成元（creator attribution）。埋め込みホストが自分のセッションだけを
+   * 一覧表示するためのソースフィルタにも使う。既定はブラウザ版 Web Shell の `'default'`。
+   * VS Code コンパニオンはこれを上書きし、CLI やブラウザのセッションと区別できるようにしている。
    */
   sessionSourceType?: string;
   subscriptionDraft?: { modelId: string };
-  /** Built-in actions appended to the context-sensitive default toolbar. */
+  /** Built-in actions appended to the context-sensitive default toolbar. （状況に応じた既定ツールバーの末尾に追加する組み込み操作） */
   composerToolbarAdditionalActions?: readonly ComposerToolbarAction[];
   /**
    * Main-composer copy by semantic state. Omitted or blank entries retain the
    * WebShell localized default; shell-mode and follow-up copy still wins.
+   *
+   * 日本語
+   * メイン入力欄のプレースホルダー文言を意味的な状態ごとに指定する。省略または空の項目は WebShell のローカライズ済み既定値のまま。
+   * シェルモードとフォローアップ用の文言はこちらより優先される。
    */
   composerPlaceholders?: WebShellComposerPlaceholders;
-  /** Called when connection status changes (idle/connecting/connected/disconnected/error). */
+  /** Called when connection status changes (idle/connecting/connected/disconnected/error). （接続状態（idle/connecting/connected/disconnected/error）が変わったときに呼ばれる） */
   onConnectionChange?: (status: string) => void;
-  /** Called when prompt status changes (idle/waiting/responding). */
+  /** Called when prompt status changes (idle/waiting/responding). （プロンプトの状態（idle/waiting/responding）が変わったときに呼ばれる） */
   onStreamingStateChange?: (state: DaemonStreamingState) => void;
   /**
    * Called with the initial merged agent task snapshot and when its roster,
    * status, or stable metadata changes. Poll-only runtime, stats, and activity
    * updates are suppressed.
+   *
+   * 日本語
+   * 統合済みのエージェントタスクの初期スナップショットと、その一覧・ステータス・安定したメタデータが変わったときに呼ばれる。
+   * ポーリングでしか変わらない実行時間・統計・アクティビティの更新では呼ばれない。
    */
   onAgentTasksChange?: (tasks: readonly DaemonSessionAgentTaskStatus[]) => void;
   /**
    * Called whenever transcript blocks change. Receives the full blocks array
    * at most once per animation frame during active generation.
+   *
+   * 日本語
+   * トランスクリプトのブロックが変わるたびに呼ばれる。生成中はアニメーションフレームごとに最大 1 回、ブロック配列全体を受け取る。
    */
   onTranscriptChange?: (blocks: readonly DaemonTranscriptBlock[]) => void;
-  /** Called with the complete Artifact snapshot after restore or change. */
+  /** Called with the complete Artifact snapshot after restore or change. （復元または変更の後、アーティファクトの完全なスナップショットを渡して呼ばれる） */
   onSessionArtifactsChange?: (change: WebShellSessionArtifactsChange) => void;
   /**
    * Called when a critical error occurs (auth failure, session gone, etc).
    * Each distinct connection error value is reported once; reporting resets
    * when the connection recovers. Replacing the handler while an error
    * persists does not re-deliver that error.
+   *
+   * 日本語
+   * 重大なエラー（認証失敗、セッション消失など）が起きたときに呼ばれる。
+   * 異なる接続エラー値ごとに 1 回だけ通知し、接続が回復すると通知状態はリセットされる。
+   * エラーが続いている間にハンドラを差し替えても、そのエラーは再通知されない。
    */
   onError?: (error: Error) => void;
-  /** Called when `/bug` is invoked. Receives system info. If omitted, web-shell opens the report URL itself. */
+  /** Called when `/bug` is invoked. Receives system info. If omitted, web-shell opens the report URL itself. （`/bug` 実行時に呼ばれ、システム情報を受け取る。省略時は web-shell 自身がレポート URL を開く） */
   onBugReport?: (info: BugReportInfo) => void;
-  /** Slash command names to hide from completion/help, for example `['approval-mode']`. */
+  /** Slash command names to hide from completion/help, for example `['approval-mode']`. （補完/ヘルプから隠すスラッシュコマンド名。例: `['approval-mode']`） */
   hiddenSlashCommands?: string[];
-  /** Slash command category order. Defaults to custom, skill, system. */
+  /** Slash command category order. Defaults to custom, skill, system. （スラッシュコマンドのカテゴリ表示順。既定は custom, skill, system） */
   slashCommandCategoryOrder?: CommandDisplayCategoryOrder;
   /**
    * Called before Web Shell handles a slash command. Return true to skip the
    * built-in or daemon behavior after handling the command in the host.
+   *
+   * 日本語
+   * Web Shell がスラッシュコマンドを処理する前に呼ばれる。ホストで処理した後、
+   * 組み込みや daemon の処理を飛ばしたい場合は true を返す。
    */
   onSlashCommand?: WebShellSlashCommandHandler;
-  /** Built-in @ mention providers to enable. Defaults to all built-ins. */
+  /** Built-in @ mention providers to enable. Defaults to all built-ins. （有効にする組み込みの @ メンション提供元。既定はすべて） */
   builtinAtProviders?: WebShellBuiltinAtProvidersConfig;
   /**
    * Controls composer uploads (drag-and-drop and the @ panel upload item)
@@ -1789,10 +1922,19 @@ export interface WebShellProps {
    * `workspace_file_upload` capability, not instead of it: `false` force-
    * disables upload even when the daemon advertises the capability, while
    * `true`/omitted still requires the capability to be satisfied.
+   *
+   * 日本語
+   * 入力欄へのアップロード（ドラッグ&ドロップと @ パネルのアップロード項目）と、Files ツリーへのドラッグ&ドロップアップロードを制御する。
+   * 添付ファイル機能自体は無効にしない。daemon の `workspace_file_upload` 機能（capability）と併用されるもので、置き換えではない:
+   * `false` は daemon が機能を提供していても強制的に無効化し、`true`/省略時でも機能の提供は引き続き必要。
    */
   fileUploadEnabled?: boolean;
   /** Preferred file-drop destination. Omitted: ask only when both are available.
    * If the preference is unavailable, use the sole available destination.
+   *
+   * 日本語
+   * ファイルをドロップしたときの優先先（アップロード or 添付）。省略時は両方使えるときだけ確認する。
+   * 優先先が使えない場合は、使える方を使う。
    */
   fileDropAction?: 'upload' | 'attach';
   /**
@@ -1804,113 +1946,148 @@ export interface WebShellProps {
    * (including intermediate components) is created automatically on upload
    * when it does not exist. Files tree drops use the explicit tree destination
    * instead of this setting.
+   *
+   * 日本語
+   * 入力欄にドロップしたファイルのアップロード先ディレクトリ（**ワークスペースルートからの相対パス**）。
+   * 先頭に `/` を付けない相対パスを使う。例: `'uploads'`、`'uploads/images'`。省略するとワークスペースルート（既定）にアップロードする。
+   * `'/uploads'` のような先頭スラッシュ付きのパスは、ワークスペース外として daemon に拒否される。
+   * ディレクトリ（途中の階層を含む）が無ければアップロード時に自動作成される。
+   * Files ツリーへのドロップはこの設定ではなく、ツリー上で明示された場所を使う。
    */
   fileUploadDirectory?: string;
-  /** Additional @ mention categories shown alongside built-in files/extensions. */
+  /** Additional @ mention categories shown alongside built-in files/extensions. （組み込みのファイル/拡張機能に加えて表示する @ メンションのカテゴリ） */
   atProviders?: readonly WebShellAtProvider[];
-  /** Icon URLs for custom composer tag kinds used by @ mention chips. */
+  /** Icon URLs for custom composer tag kinds used by @ mention chips. （@ メンションのチップで使う、独自のタグ種別ごとのアイコン URL） */
   composerTagIcons?: WebShellComposerTagIconMap;
-  /** Custom renderer for the tool-card header content after the status icon and tool name. */
+  /** Custom renderer for the tool-card header content after the status icon and tool name. （ツールカードのヘッダーで、状態アイコンとツール名の後ろに描画する独自レンダラー） */
   renderToolHeaderExtra?: ToolHeaderExtraRenderer;
-  /** Artifact-card rendering overrides. */
+  /** Artifact-card rendering overrides. （アーティファクトカードの描画の上書き） */
   artifact?: WebShellArtifactCustomization;
   /**
    * 与普通会话对齐 Managed 对话区文案与能力提示口径（宿主已有外壳时置 true）。
+   *
+   * 日本語
+   * （中国語コメントの訳）Managed の会話エリアの文言と機能説明を通常セッションと揃える（ホストが既に外枠を持つ場合に true）。
    */
   alignManagedChatWithHost?: boolean;
   /**
    * 宿主外壳已展示会话身份（如宿主侧栏）时置 false，Managed 对话区不重复渲染
    * 自有的会话标题 / 工作区 / 状态徽章。默认 true 保持独立整页行为。
+   *
+   * 日本語
+   * （中国語コメントの訳）ホストの外枠が既にセッション情報（ホスト側サイドバーなど）を表示している場合は false にする。
+   * Managed の会話エリアは自前のセッションタイトル / ワークスペース / 状態バッジを重複して描画しない。既定 true は独立したページとしての動作を保つ。
    */
   showManagedSessionHeader?: boolean;
-  /** Custom renderer for the welcome header. Receives version, cwd, model, and mode. */
+  /** Custom renderer for the welcome header. Receives version, cwd, model, and mode. （ウェルカムヘッダーの独自レンダラー。バージョン・cwd・モデル・モードを受け取る） */
   renderWelcomeHeader?: WelcomeHeaderRenderer;
-  /** Custom renderer shown below the chat composer in the empty welcome state. */
+  /** Custom renderer shown below the chat composer in the empty welcome state. （空のウェルカム状態で、チャット入力欄の下に表示する独自レンダラー） */
   renderWelcomeFooter?: WelcomeFooterRenderer;
   /**
    * Show renderWelcomeFooter between the welcome header and composer on
    * mobile empty state. Requires renderWelcomeFooter to be provided for the
    * mobile CSS reordering to take effect.
+   *
+   * 日本語
+   * モバイルの空状態で、renderWelcomeFooter をウェルカムヘッダーと入力欄の間に表示する。
+   * モバイル用の CSS 並べ替えを効かせるには renderWelcomeFooter の指定が必要。
    */
   mobileWelcomeFooterMiddle?: boolean;
   /**
    * Parse user-message text into display parts such as chips. Desktop composer
    * drafts also use this parser to restore inline chips when its parts preserve
    * the complete original text.
+   *
+   * 日本語
+   * ユーザーメッセージのテキストを、チップなどの表示パーツに分解する。
+   * デスクトップの入力欄の下書きも、パーツが元のテキストを完全に保持している場合はこのパーサーでインラインチップを復元する。
    */
   parseUserMessageContent?: UserMessageContentParser;
-  /** Custom renderer for the inside of user chat bubbles. Defaults to plain text. */
+  /** Custom renderer for the inside of user chat bubbles. Defaults to plain text. （ユーザーの吹き出し内部の独自レンダラー。既定はプレーンテキスト） */
   renderUserMessageContent?: UserMessageContentRenderer;
-  /** Custom renderer for composer and user-message tags. */
+  /** Custom renderer for composer and user-message tags. （入力欄とユーザーメッセージのタグの独自レンダラー） */
   renderComposerTag?: ComposerTagRenderer;
-  /** Custom hover content for composer and user-message tags. */
+  /** Custom hover content for composer and user-message tags. （入力欄とユーザーメッセージのタグのホバー時内容） */
   renderComposerTagTooltip?: ComposerTagRenderer;
-  /** Click handler for composer and user-message tags. */
+  /** Click handler for composer and user-message tags. （入力欄とユーザーメッセージのタグのクリック処理） */
   onComposerTagClick?: ComposerTagClickHandler;
-  /** Custom renderer displayed after the final assistant message of each turn. */
+  /** Custom renderer displayed after the final assistant message of each turn. （各ターンの最後のアシスタントメッセージの後に表示する独自レンダラー） */
   renderAssistantTurnFooter?: AssistantTurnFooterRenderer;
   /**
    * Satisfied / not-satisfied marks on each completed assistant turn. Omit the
    * object to leave the answer footer unchanged.
+   *
+   * 日本語
+   * 完了した各アシスタントターンに付ける「満足 / 不満足」マーク。オブジェクトを省略すると回答フッターは変わらない。
    */
   assistantFeedback?: WebShellAssistantFeedbackOptions;
   getAssistantSourcesIcon?: WebShellSourceIconResolver;
   sourceReferences?: readonly WebShellSourceReference[];
-  /** Custom renderer inserted before the built-in chat composer toolbar controls. */
+  /** Custom renderer inserted before the built-in chat composer toolbar controls. （組み込みの入力欄ツールバーの前に挿入する独自レンダラー） */
   renderComposerToolbarStart?: ComposerToolbarStartRenderer;
-  /** Custom renderer inserted after the built-in composer toolbar controls. */
+  /** Custom renderer inserted after the built-in composer toolbar controls. （組み込みの入力欄ツールバーの後ろに挿入する独自レンダラー） */
   renderComposerToolbarEnd?: ComposerToolbarEndRenderer;
-  /** Custom renderer inserted into the composer toolbar's right-side action area. */
+  /** Custom renderer inserted into the composer toolbar's right-side action area. （入力欄ツールバーの右側の操作エリアに挿入する独自レンダラー） */
   renderComposerToolbarRight?: ComposerToolbarRightRenderer;
-  /** Custom renderer shown directly above the chat composer input. */
+  /** Custom renderer shown directly above the chat composer input. （チャット入力欄の直上に表示する独自レンダラー） */
   renderComposerHeader?: ComposerHeaderRenderer;
-  /** Custom renderer shown directly below the chat composer input. */
+  /** Custom renderer shown directly below the chat composer input. （チャット入力欄の直下に表示する独自レンダラー） */
   renderComposerFooter?: ComposerFooterRenderer;
   /**
    * Replaces the complete persistent chat header. Only rendered when a
    * session is active (not in the welcome/empty state).
+   *
+   * 日本語
+   * 常時表示のチャットヘッダー全体を置き換える。セッションがアクティブなとき（ウェルカム/空状態ではないとき）だけ描画される。
    */
   renderChatHeader?: ChatHeaderRenderer;
-  /** Custom component for the footer area below the Editor. Replaces the built-in StatusBar. */
+  /** Custom component for the footer area below the Editor. Replaces the built-in StatusBar. （エディタ下のフッター領域の独自コンポーネント。組み込みの StatusBar を置き換える） */
   renderFooter?: FooterRenderer;
-  /** Extra status items shown in the floating bottom panel beside the TODO summary. */
+  /** Extra status items shown in the floating bottom panel beside the TODO summary. （フローティングの下部パネルで TODO 概要の横に表示する追加ステータス項目） */
   bottomStatusItems?: readonly WebShellBottomStatusItem[];
-  /** Collapse thinking blocks to 5 lines with a click-to-expand toggle. */
+  /** Collapse thinking blocks to 5 lines with a click-to-expand toggle. （思考（thinking）ブロックを 5 行に折りたたみ、クリックで展開できるようにする） */
   compactThinking?: boolean;
-  /** Let the host own pending Edit diff previews instead of the inline tool row. */
+  /** Let the host own pending Edit diff previews instead of the inline tool row. （保留中の Edit の差分プレビューを、インラインのツール行ではなくホストが担当する） */
   hostOwnsEditDiffPreview?: boolean;
-  /** Auto-collapse completed turns to just the prompt and final answer, with a per-turn toggle. Defaults to true. */
+  /** Auto-collapse completed turns to just the prompt and final answer, with a per-turn toggle. Defaults to true. （完了したターンをプロンプトと最終回答だけに自動で折りたたむ（ターンごとに切替可能）。既定 true） */
   collapseCompletedTurns?: boolean;
-  /** Markdown table rendering mode. Defaults to basic. */
+  /** Markdown table rendering mode. Defaults to basic. （Markdown の表の描画モード。既定は basic） */
   markdownTableMode?: MarkdownTableMode;
-  /** Enable virtual scrolling only when rendered transcript rows exceed this threshold. Defaults to 200. */
+  /** Enable virtual scrolling only when rendered transcript rows exceed this threshold. Defaults to 200. （描画するトランスクリプト行数がこの閾値を超えたときだけ仮想スクロールを有効にする。既定 200） */
   virtualScrollThreshold?: number;
-  /** Extra transcript rows to render on each side of the viewport when virtualized. Defaults to 15. */
+  /** Extra transcript rows to render on each side of the viewport when virtualized. Defaults to 15. （仮想スクロール時、表示領域の上下にそれぞれ余分に描画する行数。既定 15） */
   overscan?: number;
   /** 会话消息数超过此阈值时显示搜索入口，默认 10。 */
   conversationSearchThreshold?: number;
-  /** Custom Markdown behavior for assistant content only. */
+  /** Custom Markdown behavior for assistant content only. （アシスタントの内容にだけ適用する独自の Markdown 動作） */
   markdown?: WebShellMarkdownCustomization;
   /**
+   *
+   * 日本語
+   * （非推奨）回転表示されるローディング文言は削除済み。この prop は無視される。
    * @deprecated Rotating loading phrases have been removed; this prop is ignored.
    */
   loadingPhrases?: LoadingPhrasesResolver;
-  /** When provided, all toast notifications are forwarded to this callback and the built-in ToastHost is hidden. */
+  /** When provided, all toast notifications are forwarded to this callback and the built-in ToastHost is hidden. （指定すると、すべてのトースト通知をこのコールバックへ転送し、組み込みの ToastHost は表示しない） */
   onToast?: (tone: ToastTone, message: string) => void;
-  /** Imperative handle for externally controlling the composer input. */
+  /** Imperative handle for externally controlling the composer input. （外部から入力欄を制御するための命令的ハンドル） */
   composerRef?: React.Ref<WebShellComposerApi>;
-  /** Called once the real composer API is mounted and safe to call. */
+  /** Called once the real composer API is mounted and safe to call. （実際の入力欄 API がマウントされ、呼び出しても安全になった時点で一度呼ばれる） */
   onComposerReady?: (api: WebShellComposerApi) => void;
-  /** Declarative composer input value. Increment composerInputVersion to replay the same value. */
+  /** Declarative composer input value. Increment composerInputVersion to replay the same value. （宣言的に指定する入力欄の値。同じ値を再適用するには composerInputVersion を増やす） */
   composerInput?: WebShellComposerInput;
-  /** Replay key for composerInput. */
+  /** Replay key for composerInput. （composerInput を再適用するためのキー） */
   composerInputVersion?: number;
-  /** Called when a session-level event occurs (rename, submit, turn complete). */
+  /** Called when a session-level event occurs (rename, submit, turn complete). （セッション単位のイベント（名前変更、送信、ターン完了）が起きたときに呼ばれる） */
   onSessionChange?: (event: SessionChangeEvent) => void;
   /**
    * Called for authoritative terminals observed live, or replayed for a prompt
    * this provider admitted. Multiple mounted providers can report the same
    * `(sessionId, promptId)`, so hosts should deduplicate by that key.
+   *
+   * 日本語
+   * ライブで観測した確定的な終端（ターン終了）、またはこのプロバイダーが受理したプロンプトについて再生（replay）された終端に対して呼ばれる。
+   * 複数のプロバイダーがマウントされていると同じ `(sessionId, promptId)` が重複して通知されうるので、ホストはそのキーで重複排除すること。
    */
   onAssistantTurnSettled?: (event: WebShellAssistantTurnSettledEvent) => void;
   /**
@@ -1920,6 +2097,12 @@ export interface WebShellProps {
    * Retries reuse the previously prepared payload and skip this callback.
    * If this callback rejects, the submission is cancelled and the rejection's
    * `Error.message` is surfaced to the user, so hosts must localize it.
+   *
+   * 日本語
+   * daemon へ送信する不変のペイロードを準備する。直接送信でもキュー経由の送信でも論理的な送信 1 回につき 1 回だけ呼ばれる。
+   * タイミングはローカルコマンドの振り分けの後、かつセッション作成・入力欄の確定・楽観的描画・受理（admission）の前。
+   * リトライ時は以前に準備したペイロードを再利用し、このコールバックは呼ばない。
+   * このコールバックが reject すると送信は取り消され、reject の `Error.message` がユーザーに表示されるので、ホストは文言をローカライズすること。
    */
   prepareSubmit?: (
     submission: WebShellSubmitSnapshot,
@@ -1931,6 +2114,12 @@ export interface WebShellProps {
    * Also called for queued prompts (submitted while a turn is streaming).
    * A rejection's `Error.message` is surfaced to the user, so hosts must
    * localize it.
+   *
+   * 日本語
+   * プロンプト送信の直前に呼ばれる。Promise を返すと、それが resolve するまでプロンプトは保留される。reject するとプロンプトは取り消される。
+   * セッションがまだ作られていない（遅延作成）場合 `sessionId` は `undefined`。
+   * キューに入ったプロンプト（ターンのストリーミング中に送信されたもの）でも呼ばれる。
+   * reject の `Error.message` はユーザーに表示されるので、ホストは文言をローカライズすること。
    */
   onSubmitBefore?: (params: {
     sessionId: string | undefined;
@@ -1939,6 +2128,8 @@ export interface WebShellProps {
   }) => Promise<void>;
 }
 
+// 【補足】AppProps: 公開用の WebShellProps に、内部の呼び出し元（WorkspaceSessionProvider など）だけが渡す追加プロパティを足した型。
+// `extends` は Java のインターフェース継承と同様の意味。
 interface AppProps extends WebShellProps {
   initialSelectedWorkspaceCwd?: string;
   lockedWorkspaceCwd?: string;
@@ -1976,6 +2167,12 @@ type NewSessionIntent =
    * daemon offers neither). Leaving also drops the connection's live session
    * context, so the resulting draft does not inherit Live on its first
    * prompt.
+   *
+   * 日本語
+   * 現在のコンテキストに留まる。Live チャットからなら新しい Live 会話になる。ただし `leaveLive` 指定時は、
+   * 未作成の下書き（cold draft）と同じく、信頼済みのプライマリワークスペースで新規チャットを始める
+   * （信頼済みプライマリがなければ単独の下書き、daemon がどちらも提供しなければ cwd なしの素の下書き）。
+   * 離脱時は接続の Live セッションコンテキストも破棄するので、作られた下書きが最初のプロンプトで Live を引き継ぐことはない。
    */
   | { kind: 'inherit'; leaveLive?: boolean }
   | { kind: 'workspace'; cwd: string };
@@ -1985,6 +2182,10 @@ type NewSessionIntent =
  * is set when the user navigated away during creation: the connection was
  * never bound, so the prompt must be dispatched through this client without
  * touching the current transcript.
+ *
+ * 日本語
+ * 送信されたプロンプトが所有するセッションを作成した結果。作成中にユーザーが別画面へ移動した場合は `detachedSession` が設定される:
+ * その場合、接続はセッションに結び付けられていないので、現在のトランスクリプトに触れずにこのクライアント経由でプロンプトを送る必要がある。
  */
 type PromptSessionAllocation = {
   sessionId: string;
@@ -2084,6 +2285,9 @@ const DEFAULT_RIGHT_PANEL_ITEMS: readonly WebShellRightPanelItem[] = [
 /**
  * Right-panel entries that work without a session; the empty new-task page
  * offers only these.
+ *
+ * 日本語
+ * セッションなしでも機能する右パネル項目。空の新規タスク画面ではこれらだけを提供する。
  */
 const EMPTY_STATE_RIGHT_PANEL_ITEMS: readonly WebShellRightPanelItem[] = [
   'files',
@@ -2095,12 +2299,21 @@ const EMPTY_STATE_RIGHT_PANEL_ITEMS: readonly WebShellRightPanelItem[] = [
  * Key prefix backing the empty new-task page's panel state: one draft entry
  * per workspace, migrated to the session's key when the first prompt
  * materializes one.
+ *
+ * 日本語
+ * 空の新規タスク画面のパネル状態を保存するキーの接頭辞。ワークスペースごとに下書き用エントリを 1 つ持ち、
+ * 最初のプロンプトでセッションが実体化したらそのセッションのキーへ移行する。
+ * 【補足】'\0'（NUL 文字）を含めることで、実在のセッション ID やパスと衝突しないキーにしている【推測】。
  */
 const DRAFT_PANEL_KEY_PREFIX = 'draft\0';
 /**
  * One trajectory tab per session, so re-opening an already-open one reveals it
  * rather than stacking a second. Shared with the entry, which hides itself
  * once this session's tab is open.
+ *
+ * 日本語
+ * トラジェクトリ（実行軌跡）タブはセッションごとに 1 つ。既に開いているものを再度開くと、2 つ目を積まずに既存タブを表示する。
+ * このタブ ID は入口側とも共有され、入口はこのセッションのタブが開いていれば自身を隠す。
  */
 const trajectoryTabId = (sessionId: string) => `trajectory:${sessionId}`;
 const DEFAULT_ENVIRONMENT_PANEL_ITEMS: readonly WebShellEnvironmentPanelItem[] =
@@ -2123,6 +2336,10 @@ const BOTTOM_PANEL_FALLBACK_INSET_PX = 40;
 
 // One preview tab per image, keyed by its content, so opening several images
 // keeps a tab each while re-clicking the same image just focuses its tab.
+//
+// 日本語
+// 画像 1 枚につきプレビュータブ 1 つ。内容をキーにしているので、複数の画像を開けばそれぞれタブができ、
+// 同じ画像を再クリックしたときはそのタブにフォーカスするだけになる。
 function imageTabId(src: string): string {
   let hash = 0;
   for (let i = 0; i < src.length; i++) {
@@ -2192,6 +2409,11 @@ function resolveSidebarOptions(sidebar: WebShellProps['sidebar']): {
 // govern (#13175): the rail table and the chord gates both read this
 // predicate, so a key never opens a view the sidebar withholds, and an edit
 // in one place cannot leave the other reading stale.
+//
+// 日本語
+// 画面切り替えホットキーが対象とする 2 つのフッター項目の利用可否ルールを 1 か所にまとめたもの（#13175）。
+// レールの表とショートカット（chord）判定の両方がこの述語を読むので、サイドバーが出していない画面をキーで開くことはなく、
+// 片方だけ修正して他方が古い判定のまま残ることもない。
 function isSidebarFooterItemAvailable(
   item: 'sessionsOverview' | 'splitView',
   projectFeaturesAvailable: boolean,
@@ -2209,6 +2431,7 @@ function readSidebarCollapsed(defaultCollapsed: boolean): boolean {
     if (stored === 'false') return false;
   } catch {
     // localStorage can be unavailable in private or embedded contexts.
+    // プライベートブラウズや埋め込み環境では localStorage が使えないことがある。
   }
   return defaultCollapsed;
 }
@@ -2221,6 +2444,7 @@ function writeSidebarCollapsed(collapsed: boolean): void {
     );
   } catch {
     // localStorage can be unavailable in private or embedded contexts.
+    // プライベートブラウズや埋め込み環境では localStorage が使えないことがある。
   }
 }
 
@@ -2245,6 +2469,7 @@ function readStoredBooleanMap(key: string): Record<string, boolean> {
     return result;
   } catch {
     // localStorage can be unavailable in private or embedded contexts.
+    // プライベートブラウズや埋め込み環境では localStorage が使えないことがある。
   }
   return {};
 }
@@ -2273,6 +2498,11 @@ function writeStoredBooleanMap(
 // the existing child instead of provisioning a duplicate. One entry per
 // parent: a session has at most one pending question, so a newer details
 // task supersedes the resolved question's association.
+//
+// 日本語
+// 親セッションごとに「保留中の AskUser リクエスト → 詳細確認用サイドタスク（子）」を対応付ける。
+// 詳細タブを閉じても（リロードしても）残るので、「Ask for details」を押すと重複を作らずに既存の子を開き直せる。
+// 親ごとに 1 エントリ: セッションが持つ保留中の質問は最大 1 つなので、新しい詳細タスクは解決済みの質問の対応付けを置き換える。
 type StoredDetailsChildren = Record<string, Record<string, string>>;
 
 function readStoredDetailsChildren(key: string): StoredDetailsChildren {
@@ -2306,6 +2536,7 @@ function readStoredDetailsChildren(key: string): StoredDetailsChildren {
     return result;
   } catch {
     // localStorage can be unavailable in private or embedded contexts.
+    // プライベートブラウズや埋め込み環境では localStorage が使えないことがある。
   }
   return {};
 }
@@ -2465,6 +2696,7 @@ function resolveScheduledTaskWorkspace(
     return { workspaceId: undefined, resolvable: false };
   }
   // The primary can use the unqualified route when it is trusted.
+  // プライマリワークスペースは信頼済みなら、workspaceId なしの（修飾なし）ルートを使える。
   return {
     workspaceId: matched.primary ? undefined : matched.id,
     ownerWorkspaceId: matched.id,
@@ -2524,6 +2756,10 @@ function findRestoredScheduledTask(
   const reference = getScheduledTaskRestoreReference(tab);
   // A stopped or consumed task is absent live, but its backend id can still
   // identify the original creation record even with a synthetic toolCallId.
+  //
+  // 日本語
+  // 停止済みや消費済みのタスクはライブ一覧に存在しないが、そのバックエンド ID は、
+  // toolCallId が合成されたものであっても元の作成記録を特定できる。
   const matching = tasks.filter(
     (task) =>
       reference &&
@@ -2803,6 +3039,11 @@ function parsePersistedArtifactPanelTab(
 
 // localStorage holds only stable lookup keys. Runtime snapshots, transcript
 // content, Blobs, data URLs and live actions are rebuilt after session load.
+//
+// 日本語
+// localStorage には安定した検索キーだけを保存する。実行時スナップショット、トランスクリプト内容、Blob、data URL、
+// ライブ操作はセッション読み込み後に作り直す。
+// 【補足】タブ構成を永続化して、リロード後に右パネルのタブを復元するための直列化処理。
 function serializeArtifactPanelTabs(
   tabs: readonly ArtifactPanelTab[],
 ): PersistedArtifactPanelTab[] {
@@ -2819,6 +3060,7 @@ function serializeArtifactPanelTabs(
         return [];
       case 'turn_calls':
         // Projection-local turn IDs can identify a different turn after reload.
+        // 投影（projection）ローカルのターン ID は、リロード後には別のターンを指してしまう可能性がある。
         if (!tab.recordId && !tab.promptId) return [];
         return [
           {
@@ -2927,6 +3169,7 @@ function serializeArtifactPanelTabs(
         ];
       case 'session':
         // A live view of another session; nothing to restore.
+        // 別セッションのライブ表示。復元するものはない。
         return [];
       case 'side_task':
         return tab.sessionId
@@ -2972,6 +3215,10 @@ function serializeArtifactPanelTabs(
       case 'change_overview':
         // Persist the identity like the neighbouring trajectory/workflow arms;
         // the panel refetches its content from git on mount.
+        //
+        // 日本語
+        // 隣の trajectory/workflow の分岐と同様に識別情報だけを永続化する。
+        // パネルはマウント時に git から内容を再取得する。
         return [
           {
             id,
@@ -3145,6 +3392,7 @@ function readStoredArtifactPanelStates(
     return result;
   } catch {
     // localStorage can be unavailable in private or embedded contexts.
+    // プライベートブラウズや埋め込み環境では localStorage が使えないことがある。
   }
   return {};
 }
@@ -3186,6 +3434,7 @@ function writeChatWidthMode(mode: ChatWidthMode): void {
     window.localStorage.setItem(CHAT_WIDTH_STORAGE_KEY, mode);
   } catch {
     // localStorage can be unavailable in private or embedded contexts.
+    // プライベートブラウズや埋め込み環境では localStorage が使えないことがある。
   }
 }
 
@@ -3201,6 +3450,7 @@ function getChatWidthStyle(
 ): CSSProperties {
   const contentWidth = `${getChatMaxWidth(chatMaxWidth)}px`;
   // Reserve timeline gutters where they fit without over-shrinking phone layouts.
+  // スマートフォンのレイアウトを縮めすぎない範囲で、タイムライン用の左右の余白を確保する。
   const responsiveContentWidth = `min(${contentWidth}, clamp(440px, 85cqw, calc(100cqw - 128px)))`;
   const regularShellWidth = `calc(${contentWidth} + ${CHAT_SHELL_HORIZONTAL_PADDING}px)`;
   const shellWidth = `calc(${responsiveContentWidth} + ${CHAT_SHELL_HORIZONTAL_PADDING}px)`;
@@ -3423,6 +3673,11 @@ export function canArchiveSideTaskSummary(
 // locally created draft the daemon has not echoed back yet (optimisticIds).
 // Without the optimistic guard, a task deleted or archived on another client
 // would be re-added from the cache forever.
+//
+// 日本語
+// 新しく取得したサイドタスク一覧をキャッシュ済みカタログへ統合する。一覧の内容が正（authoritative）:
+// キャッシュ済み項目が残るのは、まだ一覧に載っているか、daemon がまだ返してきていないローカル作成の下書き（optimisticIds）の場合だけ。
+// この楽観的ガードがないと、他のクライアントで削除/アーカイブされたタスクがキャッシュから永遠に復活してしまう。
 export function mergeSideTaskCatalog(
   catalog: SideTaskCatalogState,
   parentSessionId: string,
@@ -3536,6 +3791,11 @@ export function getEnvironmentAgentTasks(
   // content fallback: two agents sharing a description would otherwise collapse
   // into one (the fallback steals the linked task, its owner re-matches it, and
   // the orphan is dropped).
+  //
+  // 日本語
+  // 既にトランスクリプト上のツール呼び出しに（toolUseId、メッセージの taskId、または導出 ID で）正確に結び付いたライブタスクは、
+  // 緩い内容一致のフォールバックに奪われてはならない。そうしないと説明文が同じ 2 つのエージェントが 1 つに潰れてしまう
+  // （フォールバックが結び付き済みタスクを奪い、元の持ち主が再度一致させ、孤立した方が捨てられる）。
   const envToolCallIds = new Set<string>();
   const preciselyClaimedTaskIds = new Set<string>(taskIdsByToolUseId.values());
   const collectPreciseLinks = (tools: readonly ACPToolCall[]) => {
@@ -3594,6 +3854,10 @@ export function getEnvironmentAgentTasks(
         // Completed background agents can lose their toolUseId / derived-id
         // linkage (e.g. across a daemon reload); fall back to content matching,
         // the same signal the daemon's legacy resolver uses.
+        //
+        // 日本語
+        // 完了したバックグラウンドエージェントは、toolUseId や導出 ID の結び付きを失うことがある（例: daemon の再読み込みをまたいだ場合）。
+        // その場合は内容一致にフォールバックする。daemon の旧来のリゾルバーと同じ手がかりを使う。
         const matchesLiveTaskContent = (
           task: DaemonSessionAgentTaskStatus,
         ): boolean => {
@@ -3784,7 +4048,7 @@ function findToolCall(
   return undefined;
 }
 
-/** The id of the tool-group message whose row (or nested row) is `callId`. */
+/** The id of the tool-group message whose row (or nested row) is `callId`. （`callId` の行（または入れ子の行）を含むツールグループメッセージの ID を返す。） */
 function findToolMessageId(
   messages: readonly Message[],
   callId: string,
@@ -3909,6 +4173,10 @@ function isSameGitStatus(
     current.detached === next.detached &&
     // ?? true: the field is optional on the wire; a one-sided absence is
     // not a change, but the first-commit false → true transition must be.
+    //
+    // 日本語
+    // ?? true とするのは、このフィールドが通信上は省略可能なため。片方だけ欠けていても変更とはみなさないが、
+    // 最初のコミットでの false → true の遷移は変更として検出しなければならない。
     (current.hasHead ?? true) === (next.hasHead ?? true) &&
     current.staged === next.staged &&
     current.unstaged === next.unstaged &&
@@ -3928,6 +4196,11 @@ function isSameGitStatus(
  * pickers persist to `modelSettingScope`, so their "current" value reflects
  * only that scope's own value (not the merged/effective one) — otherwise the
  * User tab would show, and appear to clear, an inherited workspace value.
+ *
+ * 日本語
+ * 現在編集中のスコープにおけるモデル設定の値を読む。モデル選択は `modelSettingScope` へ保存するので、
+ * その「現在値」はマージ後の実効値ではなく、そのスコープ自身の値を反映する。
+ * そうしないと User タブが継承されたワークスペースの値を表示し、しかもそれをクリアできるように見えてしまう。
  */
 function readScopedModelSetting(
   settings: ReadonlyArray<{
@@ -3967,6 +4240,13 @@ function SecondaryWorkspaceSettingsBridge({
   return <>{render(state)}</>;
 }
 
+// 【補足】App: Web Shell 全体を描画する関数コンポーネント（約 2.6 万行）。大まかな構成は次のとおり:
+// 1. props の分割代入（destructuring）で受け取った設定値を展開する。
+// 2. useConnection/useWorkspace/useTranscriptStore など daemon-react-sdk のフックで、daemon との接続状態・トランスクリプト・ワークスペース情報を取得する。
+// 3. useState/useRef で UI 状態（パネル、分割ビュー、ダイアログ、保留中のプロンプトなど）を保持し、useEffect で daemon やブラウザとの同期を行う。
+// 4. useCallback で送信（sendPrompt/handleSubmit）、キャンセル（handleCancel）、セッション作成/切り替え（createNewSession/loadSidebarSession）などの操作を定義する。
+// 5. 末尾の return で、各種 Context Provider に包んだ JSX（サイドバー、チャット、右パネル、ダイアログ）を返す。
+// 多くの処理で「ref に最新値を入れ、非同期処理の完了時に ref と照合して古い結果を捨てる」パターンが使われている（React の state は非同期に反映されるため）。
 export function App({
   onRefreshModels,
   askUserFreeTextLabel,
@@ -4109,6 +4389,11 @@ export function App({
         // (StandaloneContext), which gates App in only for local targets, and
         // the managed-only shell, which wraps App itself and defaults to the
         // managed home. Only the former counts as a local target here.
+        //
+        // 日本語
+        // WorkspaceSessionProvider と同じ規則で分類する。ルートを持たないホストが App に到達する経路は 2 つある:
+        // スタンドアロンの埋め込み（StandaloneContext。ローカル対象のときだけ App を通す）と、App 自体をラップして既定で
+        // managed ホームを表示する managed 専用シェル。ここで「ローカル対象」と数えるのは前者だけ。
         standaloneShell,
       ).open,
   );
@@ -4174,6 +4459,7 @@ export function App({
     [sidebar],
   );
   // Menu defaults do not restrict page URLs; only explicit host lists do.
+  // メニューの既定値はページ URL を制限しない。制限するのはホストが明示したリストだけ。
   const hostSidebar = typeof sidebar === 'object' ? sidebar : undefined;
   const showMobileAccess = header?.showMobileAccess ?? false;
   const chatHeaderItems = header?.items ?? DEFAULT_CHAT_HEADER_ITEMS;
@@ -4191,6 +4477,9 @@ export function App({
   const rightPanelItems = rightPanel?.items ?? DEFAULT_RIGHT_PANEL_ITEMS;
   // Workspace-scoped entries are the only ones usable before a session
   // exists; the empty new-task page offers just those.
+  //
+  // 日本語
+  // セッションが存在する前に使えるのはワークスペース単位の項目だけ。空の新規タスク画面ではそれだけを提供する。
   const emptyStateRightPanelItems = rightPanelItems.filter((item) =>
     EMPTY_STATE_RIGHT_PANEL_ITEMS.includes(item),
   );
@@ -4201,6 +4490,11 @@ export function App({
   // agents a home, which the composer task chips rely on) only when that
   // header is actually enabled. Embeddings that omit the header keep the
   // legacy entries.
+  //
+  // 日本語
+  // 環境パネルはチャットヘッダーのトグルからしか開けない。そのため、ヘッダーが実際に有効なときだけ、環境パネルの各セクションが
+  // 入力欄の git 項目を置き換える（さらに、入力欄のタスクチップが前提とするバックグラウンドエージェントの居場所にもなる）。
+  // ヘッダーを省略した埋め込みでは従来の項目のまま。
   const environmentPanelReachable =
     chatHeaderEnabled &&
     environmentHeaderItemVisible &&
@@ -4222,6 +4516,10 @@ export function App({
   // unmounts when the column is hidden (collapsed rail, closed compact
   // drawer), and the chat composer is display:none on the Live page, so
   // without it an ongoing call loses every visible control.
+  //
+  // 日本語
+  // Live ページヘッダー内の予備のポータル先。サイドバー側のスロットは列が隠れると（レールの折りたたみ、コンパクトドロワーを閉じた状態）
+  // アンマウントされ、Live ページではチャット入力欄も display:none になる。これがないと通話中に操作ボタンが一つも見えなくなる。
   const [liveVoicePageSlot, setLiveVoicePageSlot] =
     useState<HTMLDivElement | null>(null);
   const [sidebarSection, setSidebarSection] = useState<
@@ -4240,6 +4538,7 @@ export function App({
     setForceMobileDrawer(false);
   }, []);
   // Split view still needs desktop-scale horizontal room.
+  // 分割ビューにはデスクトップ並みの横幅が必要。
   const largeViewport = useIsLargeScreen();
   const isLargeScreen =
     sidebarLayoutWidth === undefined
@@ -4251,6 +4550,10 @@ export function App({
   // this width it auto-collapses to its icon rail so the panes get the room, and
   // expands again once the container grows back. A wide split keeps the full
   // sidebar (and the user's own collapse preference).
+  //
+  // 日本語
+  // 分割ビューではセッションサイドバーとペインが横幅を取り合う。この幅を下回るとサイドバーは自動でアイコンレールに折りたたまれて
+  // ペインに場所を譲り、コンテナが広がれば再び展開する。十分広い分割表示ではサイドバーは全体表示のまま（ユーザー自身の折りたたみ設定も保つ）。
   const wideViewport = useIsLargeScreen('(min-width: 1200px)');
   const splitSidebarHasRoom =
     sidebarLayoutWidth === undefined
@@ -4285,13 +4588,23 @@ export function App({
       if (isWebTerminalTarget(e)) return;
       // A pending tool/permission approval owns Escape (it rejects the call),
       // so don't let the drawer swallow it while a prompt is visible.
+      //
+      // 日本語
+      // 保留中のツール/権限承認が Escape を担当する（呼び出しを拒否する）ので、承認プロンプト表示中はドロワーにキーを奪わせない。
       if (pendingApprovalRef.current) return;
       // The fullscreen artifact surface owns Escape too (it shrinks back);
       // a force-hidden drawer must not swallow the key first.
+      //
+      // 日本語
+      // 全画面のアーティファクト表示も Escape を担当する（元のサイズへ戻る）。強制的に隠されたドロワーが先にキーを奪ってはならない。
       if (artifactPanelFullscreenRef.current) return;
       // An open session action sheet or sidebar dropdown menu portals outside
       // [data-sidebar-shell] and may leave focus on the underlying trigger, so
       // let Escape dismiss the overlay first instead of closing the drawer.
+      //
+      // 日本語
+      // 開いているセッション操作シートやサイドバーのドロップダウンメニューは [data-sidebar-shell] の外にポータル描画され、
+      // フォーカスが下のトリガーに残ることがある。そのため、ドロワーを閉じる前にまず Escape でオーバーレイを閉じさせる。
       const sidebarRoot = sidebarLayoutRef.current?.getRootNode();
       const openOverlaySelector =
         '[data-web-shell-session-action-sheet][data-state="open"], [data-slot="dropdown-menu-content"][data-state="open"]';
@@ -4314,6 +4627,10 @@ export function App({
       // Only let an editable element keep Escape for itself when it lives
       // outside the drawer; the drawer's own search input should still close
       // the drawer on the first Escape.
+      //
+      // 日本語
+      // 編集可能な要素が Escape を自分で使ってよいのは、ドロワーの外にある場合だけ。
+      // ドロワー自身の検索入力では、最初の Escape でドロワーを閉じるべき。
       if (
         isEditableTarget(target) &&
         !target?.closest('[data-sidebar-shell]')
@@ -4331,9 +4648,18 @@ export function App({
       // The dim backdrop also lives under [data-sidebar-shell], so exclude it:
       // a touchmove starting on the backdrop must still be blocked, otherwise
       // iOS Safari scrolls the page behind the open drawer.
+      //
+      // 日本語
+      // ドロワーパネル内（例: セッション一覧）ではネイティブスクロールを許可する。
+      // 薄暗い背景（backdrop）も [data-sidebar-shell] 配下にあるので除外する: 背景上で始まった touchmove は引き続きブロックしないと、
+      // iOS Safari が開いたドロワーの背後にあるページをスクロールしてしまう。
       const el = (e.composedPath()[0] ?? e.target) as HTMLElement | null;
       // Dialogs and dropdown menus portal outside the drawer subtree but stack
       // above it. They must keep native touch scrolling over the drawer.
+      //
+      // 日本語
+      // ダイアログやドロップダウンメニューはドロワーのサブツリー外にポータル描画されるが、ドロワーより前面に重なる。
+      // それらはドロワー上でもネイティブのタッチスクロールを保つ必要がある。
       if (
         el instanceof Element &&
         el.closest(
@@ -4362,6 +4688,12 @@ export function App({
   // `sidebarCollapsed` would close over the mount-time value, and
   // `splitFoldedSidebar` (declared around 9447) sits after this callback in
   // the component body, so a dependency on it would throw TDZ during render.
+  //
+  // 日本語
+  // 折りたたみの入口すべてが共有する書き込み関数。入力は ref 経由で読む必要がある:
+  // `sidebarCollapsed` を直接使うとマウント時の値を閉じ込めてしまう（クロージャ）。また `splitFoldedSidebar`（9447 行付近で宣言）は
+  // コンポーネント本体でこのコールバックより後にあるので、依存にすると描画中に TDZ（Temporal Dead Zone: 宣言前参照）エラーになる。
+  // 【補足】TypeScript/JS の const は宣言行より前で参照すると例外になる（Java の「未初期化変数」はコンパイルエラーだが JS は実行時エラー）。
   const sidebarCollapsedRef = useRef(sidebarCollapsed);
   sidebarCollapsedRef.current = sidebarCollapsed;
   const splitFoldedSidebarRef = useRef(false);
@@ -4376,6 +4708,14 @@ export function App({
       // The carve-out, `exitFoldBand`, marks entrances that reorganize the
       // layout away from split view: the write is exactly what the user
       // asked for, not a no-op tap in place, so it bypasses preservation.
+      //
+      // 日本語
+      // 分割ビューの自動折りたたみ帯では、表示状態を決めるのはユーザーではなく自動折りたたみ。Cmd/Ctrl+B ショートカットも
+      // レールの Collapse/Expand ボタンも、どの入口でもそこでは保存済みの設定を保たなければならない:
+      // 見た目上何も起きない操作が設定を `false` に書き換えると、その帯の中では元に戻せなくなる（ボタンはその値しか要求できない）ため、
+      // 書き込み関数は代わりに現在の設定を保存し直す。
+      // 例外の `exitFoldBand` は、分割ビューから離れるようにレイアウトを組み替える入口を表す。その書き込みはまさにユーザーの要求であり、
+      // その場での無意味なタップではないので、保持処理を迂回する。
       const preserve =
         options?.exitFoldBand !== true && splitFoldedSidebarRef.current;
       const target = preserve ? sidebarCollapsedRef.current : collapsed;
@@ -4406,12 +4746,18 @@ export function App({
 
   const allowedApprovalModes = useShallowMemo(allowedApprovalModesProp);
   const hostOwnsArtifactPreview = Boolean(onRightPanelOpen);
+  // 【補足】useConnection(): 現在接続中の daemon セッションの状態（sessionId、ストリーミング状態、エラー、capabilities など）を返すフック。
+  // `@qwen-code/web-shell/daemon-react-sdk`（このパッケージ自身のサブパス export）が提供し、値が変わると App が再描画される。
   const connection = useConnection();
   const standalone = useContext(StandaloneContext);
   const sessionActions = useActions();
   // Standalone opt-in for the per-turn marks: the entry has no session
   // client, so the app wires the telemetry notification itself, gated by
   // the daemon capability. A host-provided option always wins.
+  //
+  // 日本語
+  // ターンごとの評価マークのスタンドアロン用オプトイン。エントリ（main.tsx）にはセッションクライアントがないので、
+  // daemon の機能（capability）で判定した上で App 自身がテレメトリ通知を配線する。ホストが指定したオプションが常に優先される。
   const effectiveAssistantFeedback = useMemo<
     WebShellAssistantFeedbackOptions | undefined
   >(() => {
@@ -4426,6 +4772,10 @@ export function App({
         // mark must never be recorded under a session that did not admit
         // its turn. Pane marks stay local-only until dispatch can reach
         // the pane's own session client.
+        //
+        // 日本語
+        // 分割ペインはこのオプションを継承するが、所有するセッションは別。評価マークは、そのターンを受理していないセッションの下に
+        // 記録してはならない。送信処理がペイン自身のセッションクライアントに届くようになるまで、ペインのマークはローカルのみに留める。
         if (
           info.sessionId !== undefined &&
           info.sessionId !== connection.sessionId
@@ -4538,6 +4888,8 @@ export function App({
   const CustomFooter = renderFooter;
   const CustomComposerHeader = renderComposerHeader;
   const CustomComposerFooter = renderComposerFooter;
+  // 【補足】useTranscriptStore(): 会話のトランスクリプト（ユーザー/アシスタント/ツール呼び出しのブロック列）を保持するストア。
+  // store.getSnapshot() で最新のブロックを同期的に読める。楽観的メッセージの追加やローカルコマンドの表示もこのストア経由で行う。
   const store = useTranscriptStore();
   const { blocks, blockChangeSummary } = useAnimationFrameTranscriptSnapshot({
     structuralOnly: true,
@@ -4550,11 +4902,15 @@ export function App({
   // A rewind this tab asked for whose `session_rewound` has not reached the
   // transcript yet. Prompts wait for it: one sent in between would land after
   // the turn the daemon is dropping, and be dropped with it.
+  //
+  // 日本語
+  // このタブが要求した rewind のうち、`session_rewound` がまだトランスクリプトに届いていないもの。プロンプトはこれを待つ:
+  // 間に送ったプロンプトは daemon が削除しようとしているターンの後ろに入ってしまい、一緒に削除されてしまうため。
   const [pendingRewind, setPendingRewind] = useState<{
     sessionKey: string | undefined;
     turnIndex: number;
     owner: DaemonSessionOwnerSnapshot;
-    /** Runs once the hold lifts with the session still current. */
+    /** Runs once the hold lifts with the session still current. （保留が解除され、かつセッションがまだ現在のものであるときに一度だけ実行される。） */
     recover?: () => void;
   } | null>(null);
   const rewindSyncBlocked = Boolean(
@@ -4590,6 +4946,8 @@ export function App({
   }, []);
   const sessionOwnerGuard = useDaemonSessionOwnerGuard();
   const transcriptHistory = useTranscriptHistory();
+  // 【補足】useWorkspace(): daemon 全体（ワークスペース単位）の情報を返すフック。workspace.client が daemon の HTTP API クライアント、
+  // workspace.capabilities が daemon の対応機能一覧で、多くの機能はこの capabilities の features で有効/無効を判定している。
   const workspace = useWorkspace();
   const modelPreferencesSupported =
     standalone &&
@@ -4673,9 +5031,16 @@ export function App({
   // the provider that owns this App subtree; the picker and sidebar consume
   // their live workspaces/sessions; embedded shells have no controller and
   // fan out to nothing.
+  //
+  // 日本語
+  // マルチ daemon（#13727）: 保存済みホストは、この App サブツリーを所有するプロバイダーと並んで読み取り専用で接続されたままになる。
+  // ピッカーとサイドバーはそれらのライブなワークスペース/セッションを使う。埋め込みシェルにはコントローラーがなく、ファンアウト先は無い。
   const daemonTarget = useDaemonTargetOptional();
   // Same-origin links pointing at a connected host become in-app focus
   // switches instead of document reloads (#13727).
+  //
+  // 日本語
+  // 接続済みホストを指す同一オリジンのリンクを、ページ再読み込みではなくアプリ内のフォーカス切り替えにする（#13727）。
   useInterceptHostLinks();
   const fanoutOrigins = useFanoutOrigins();
   const { workspacesByOrigin, refreshAll: refreshAllHosts } =
@@ -4714,6 +5079,10 @@ export function App({
   const workspaceHostsEnabled = useContext(WorkspaceHostsEnabled);
   // Keep the connected host's saved project identities fresh so the sidebar
   // can group local and remote projects and navigate back across hosts.
+  //
+  // 日本語
+  // 接続中ホストに保存されたプロジェクト識別情報を最新に保ち、サイドバーがローカルとリモートのプロジェクトをまとめたり、
+  // ホストをまたいで戻ったりできるようにする。
   useEffect(() => {
     if (!workspaceHostsEnabled || !workspace.capabilities?.workspaces) return;
     rememberWorkspaceHost(
@@ -4760,6 +5129,10 @@ export function App({
   // Daemon-authoritative "turn is running" signal for the connected session:
   // keeps the conversation indicator (and its cancel affordances) alive
   // through >3s silent tool gaps where streamingState drops to idle (#9487).
+  //
+  // 日本語
+  // 接続中セッションの「ターン実行中」を daemon が権威を持って示すシグナル。streamingState が idle に落ちる
+  // 3 秒超の無出力なツール実行の間も、会話インジケーター（とキャンセル操作）を生かしておく（#9487）。
   const trustedLiveWorkspaces = useMemo(
     () =>
       workspaces.filter(
@@ -4772,6 +5145,10 @@ export function App({
   // sessionId gate the activity bridge would keep arming its full-catalog
   // fallback for that cwd on the welcome view, issuing one idle catalog
   // fetch for a result it then discards (#16355).
+  //
+  // 日本語
+  // クリアされたセッションでも connection.workspaceCwd は残る。sessionId による制限がないと、ウェルカム画面でもアクティビティブリッジが
+  // その cwd 向けの全カタログ取得フォールバックを準備し続け、結果を捨てるだけの無駄なカタログ取得を 1 回発行してしまう（#16355）。
   const activePromptWorkspaceCwd = !connection.sessionId
     ? undefined
     : connection.sessionContext?.kind === 'live'
@@ -4807,6 +5184,11 @@ export function App({
   // the shell is attached to: the connected session's workspace (every
   // trusted live workspace for a Live session), the mounted split panes, and
   // the session overview's displayed set (#16355).
+  //
+  // 日本語
+  // サイドバーがない場合、アプリ全体のポーラー（定期取得）はシェルが接続しているワークスペースだけを対象にする:
+  // 接続中セッションのワークスペース（Live セッションなら信頼済みのライブワークスペースすべて）、マウント済みの分割ペイン、
+  // Session Overview が表示しているもの（#16355）。
   const sidebarlessLiveStateWorkspaceCwds = useMemo(() => {
     if (sidebarOptions.enabled) return [];
     const targets = new Set<string>([
@@ -4900,6 +5282,10 @@ export function App({
         // (#13727); composite ids keep a cwd that exists on two hosts one
         // selectable option each — selection routes through the hosted
         // callback with the option's hostOrigin.
+        //
+        // 日本語
+        // ファンアウト先ホストも同じピッカーに自分のライブワークスペースを提示する（#13727）。複合 ID により、2 つのホストに同じ cwd があっても
+        // それぞれ別の選択肢になる。選択時はその選択肢の hostOrigin を付けてホスト用コールバックへ振り分ける。
         ...fanoutOrigins.flatMap((origin) =>
           (workspacesByOrigin.get(origin) ?? [])
             .filter((entry) => entry.kind !== 'live')
@@ -5006,6 +5392,11 @@ export function App({
   // refuses them, so do not offer the section at all. Registration rewrites an
   // `ssh://` URL to a local mirror directory, so the cwd never carries that
   // scheme: the selected workspace entry's SSH marker is the signal.
+  //
+  // 日本語
+  // SSH ワークスペースはリモートホスト側でパスを検証する。daemon のルートはそれを拒否するので、このセクション自体を提示しない。
+  // 登録処理は `ssh://` URL をローカルのミラーディレクトリへ書き換えるため cwd にそのスキームは残らない。
+  // 判断材料は選択中ワークスペースエントリの SSH マーカーになる。
   const workspaceDirectoriesSupported =
     workspace.capabilities?.features?.includes('workspace_directories') ===
       true &&
@@ -5019,6 +5410,9 @@ export function App({
     true;
   // Headless daemon hosts omit the tag so the Browse affordance stays
   // hidden instead of failing on every click.
+  //
+  // 日本語
+  // ヘッドレス（画面なし）の daemon ホストはこのタグを省略するので、Browse ボタンはクリックのたびに失敗するのではなく非表示のままになる。
   const nativeDirectoryPickerSupported =
     workspace.capabilities?.features?.includes('native_directory_picker') ===
     true;
@@ -5035,12 +5429,19 @@ export function App({
   );
   // Browsing the daemon's folders, whether this tab navigated here for it or
   // opened the browser in place.
+  //
+  // 日本語
+  // daemon のフォルダを閲覧中かどうか。このタブがそのために遷移してきた場合も、その場でブラウザを開いた場合も含む。
   const workspaceBrowseActiveRef = useRef(initialRemoteWorkspaceAddActive);
   useEffect(() => {
     // No marker on a standalone boot means the hand-over that wrote the return
     // location was abandoned (reload or Back), not resumed. Dropping it here
     // keeps a later Cancel in an unrelated Add-workspace dialog from consuming
     // the stale location and navigating the shell away.
+    //
+    // 日本語
+    // スタンドアロン起動時にマーカーがないのは、戻り先を書いた引き継ぎが再開されずに放棄された（リロードや戻る操作）ことを意味する。
+    // ここで破棄しておかないと、無関係な Add-workspace ダイアログで後から Cancel したときに古い戻り先を使ってシェルが別画面へ移動してしまう。
     if (initialRemoteWorkspaceAddActive) clearRemoteWorkspaceAddStep();
     else if (standalone) discardAbandonedRemoteWorkspaceAdd();
   }, [initialRemoteWorkspaceAddActive, standalone]);
@@ -5048,6 +5449,7 @@ export function App({
   const workspaceMutationTokenRef = useRef<symbol | null>(null);
   const workspaceSwitchTokenRef = useRef<symbol | null>(null);
   // Changes before async session clearing updates connection state.
+  // 非同期のセッションクリアが接続状態を更新する前に変わるバージョン番号。
   const composerSourceVersionRef = useRef(0);
   type ScratchOutcomeState = 'clear' | 'refreshing' | 'awaiting-ack';
   const scratchOutcomeUnknownRef = useRef<ScratchOutcomeState>('clear');
@@ -5056,6 +5458,10 @@ export function App({
     useState<ScratchOutcomeState>('clear');
   // The ref is the synchronous authority: a second click can arrive before
   // React commits the disabled state rendered from its state mirror.
+  //
+  // 日本語
+  // ref が同期的な正（authority）。React が state から描画した disabled 状態を確定させる前に、2 回目のクリックが届くことがあるため。
+  // 【補足】useState の更新は次の描画まで反映されないが、useRef の .current は即座に読み書きできる。二重クリック防止にはこちらを使う。
   const setScratchOutcome = useCallback((state: ScratchOutcomeState) => {
     scratchOutcomeUnknownRef.current = state;
     setScratchOutcomeUnknown(state);
@@ -5063,6 +5469,10 @@ export function App({
   // Phase 4: the workspace picked for the *next* new session on multi-workspace
   // daemons. Kept in a ref too because session creation is lazy (first prompt),
   // so the ensureSessionForPrompt callback must read the latest value.
+  //
+  // 日本語
+  // Phase 4: マルチワークスペースの daemon で「次に作る新規セッション」用に選ばれたワークスペース。
+  // セッション作成は遅延（最初のプロンプト時）なので、ensureSessionForPrompt コールバックが最新値を読めるよう ref にも保持する。
   const [selectedWorkspaceCwd, setSelectedWorkspaceCwd] = useState<
     string | undefined
   >(initialSelectedWorkspaceCwd);
@@ -5096,6 +5506,7 @@ export function App({
     projectFeaturesAvailable || archiveManagementAvailable;
   const externalManagedAgentAvailable = managedAgentProvider !== undefined;
   // The daemon lists the `/autofix-pr` watches of its workspaces' clones.
+  // daemon は、そのワークスペースのクローンに対する `/autofix-pr` の監視一覧を提供する。
   const prWatchesAvailable =
     workspace.capabilities?.features?.includes('autofix_pr_watches') === true;
   const workspaceArtifactLibraryAvailable =
@@ -5106,6 +5517,10 @@ export function App({
   // to the settings panel's own consumers: the rail predicate below and the
   // nav the sidebar renders must read one settings-applied list, and the rail
   // predicate runs first.
+  //
+  // 日本語
+  // 設定パネル側の利用箇所ではなく、他のサイドバー利用可否判定の横でここで読む。下のレール判定とサイドバーが描画するナビは
+  // 設定を適用した同じリストを読まなければならず、しかもレール判定の方が先に実行されるため。
   const workspaceSettingsState = useSettings({
     autoLoad: projectFeaturesAvailable,
     enabled: projectFeaturesAvailable,
@@ -5121,6 +5536,9 @@ export function App({
   );
   // Only an explicit `false` hides an entry, so an unset or still-loading
   // settings resource keeps the built-in nav instead of blanking it.
+  //
+  // 日本語
+  // 明示的に `false` のときだけ項目を隠す。未設定や読み込み中の設定ではナビを空にせず組み込みのまま表示する。
   const sidebarEntryOff = (key: string) =>
     workspaceSettings.find((setting) => setting.key === key)?.values
       .effective === false;
@@ -5187,6 +5605,10 @@ export function App({
   // The composer picker chooses the target of the next session, so a
   // projectless draft keeps it enabled: that is where "no workspace" is
   // chosen. An attached projectless session hides it again.
+  //
+  // 日本語
+  // 入力欄のピッカーは次に作るセッションの対象を選ぶので、プロジェクトなしの下書きでは有効のままにする（そこで「ワークスペースなし」を選ぶため）。
+  // プロジェクトなしの既存セッションに接続している場合は再び隠す。
   const composerWorkspaceSelectEnabled =
     workspaceContextActive || connection.sessionId === undefined;
   const effectiveStandaloneSession =
@@ -5223,7 +5645,7 @@ export function App({
   const [selectedWorkspaceGitStatus, setSelectedWorkspaceGitStatus] = useState<
     DaemonWorkspaceGitStatus | undefined
   >(undefined);
-  /** Git mode intent for the next lazily-created session (branch or worktree). */
+  /** Git mode intent for the next lazily-created session (branch or worktree). （次に遅延作成するセッションの Git モードの意図（ブランチまたはワークツリー）。） */
   const [gitModeIntent, setGitModeIntent] = useState<SessionGitIntent>({
     mode: 'current',
   });
@@ -5234,10 +5656,18 @@ export function App({
   // True once the user explicitly picked a git mode for the current draft;
   // the worktree default must not overwrite an explicit choice. Cleared at
   // draft boundaries (session created/opened, workspace switched).
+  //
+  // 日本語
+  // 現在の下書きでユーザーが明示的に Git モードを選んだら true。ワークツリーの既定値で明示的な選択を上書きしてはならない。
+  // 下書きの境界（セッション作成/オープン、ワークスペース切り替え）でクリアされる。
   const gitModeIntentTouchedRef = useRef(false);
   // Bumped on every fresh draft so the worktree-default effect re-arms even
   // when sessionId and workspace stay unchanged ("New chat" from an empty
   // draft produces no rising edge on the eligibility deps alone).
+  //
+  // 日本語
+  // 新しい下書きのたびに増やす世代番号。sessionId やワークスペースが変わらなくても、ワークツリー既定値の effect を再度有効にするため
+  // （空の下書きから「New chat」を押しても、利用可否の依存値だけでは立ち上がりエッジが生じない）。
   const [gitDraftGeneration, setGitDraftGeneration] = useState(0);
 
   useEffect(() => {
@@ -5274,12 +5704,16 @@ export function App({
   // we clear the status immediately so the chip never shows the previous repo's
   // branch/dirty counts while the new fetch is in flight; same-workspace
   // re-runs (branch change, focus, poll) keep the live value to avoid flicker.
+  //
+  // 日本語
+  // チップの状態を最後に取得したワークスペース。ワークスペースが切り替わったら状態を即座にクリアし、新しい取得中に前のリポジトリの
+  // ブランチ/変更数が表示されないようにする。同じワークスペースでの再実行（ブランチ変更、フォーカス、ポーリング）では、ちらつき防止のため現在値を保つ。
   const gitStatusWorkspaceCwdRef = useRef<string | undefined>(undefined);
-  /** Worktree metadata for the current session (set after creation). */
+  /** Worktree metadata for the current session (set after creation). （現在のセッションのワークツリー情報（作成後に設定される）。） */
   const [sessionWorktree, setSessionWorktree] = useState<
     { slug: string; path: string; branch: string } | undefined
   >(undefined);
-  /** Branch metadata for the current session (set after creation with branch mode). */
+  /** Branch metadata for the current session (set after creation with branch mode). （現在のセッションのブランチ情報（branch モードでの作成後に設定される）。） */
   const [sessionBranch, setSessionBranch] = useState<
     { name: string; baseBranch: string } | undefined
   >(undefined);
@@ -5296,6 +5730,12 @@ export function App({
   // the response is still relevant and may set OR clear the worktree state;
   // a mismatch means connection.sessionId moved on (reconnect cycling or a
   // user-initiated switch) and the stale response is dropped.
+  //
+  // 日本語
+  // 最新の effect 実行時点の論理セッションを記録する。実行中の取得処理は完了時に、取得開始時に控えたキーとこの ref を比較する:
+  // 一致すれば応答はまだ有効で、ワークツリー状態を設定またはクリアしてよい。不一致なら connection.sessionId が先に進んだ
+  // （再接続による循環やユーザーの切り替え）ということなので、古い応答は捨てる。
+  // 【補足】非同期処理の「古い応答で新しい状態を上書きする」競合（race condition）を防ぐ定番パターン。
   const worktreeSessionKeyRef = useRef<string | undefined>(undefined);
   const sidebarStandaloneTitleRef = useRef<
     | {
@@ -5317,10 +5757,19 @@ export function App({
   // load response nor the metadata events carry it — so seeding it from the
   // cache here keeps the header from flashing the "New session" placeholder
   // while the load round-trip is in flight.
+  //
+  // 日本語
+  // 上のリセットより後に宣言しているので、同じレイアウトパスではこちらが勝つ。履歴セッションの名前はセッションカタログにしかなく、
+  // 読み込み応答にもメタデータイベントにも含まれない。そこでここでキャッシュから初期値を入れ、読み込みの往復中にヘッダーが
+  // 「New session」のプレースホルダーを一瞬表示しないようにする。
   useLayoutEffect(() => {
     // `?? prev` keeps this from ever blanking a title the catalog already
     // resolved; the reset above runs first in the same layout pass, so a
     // session switch still starts from an empty title.
+    //
+    // 日本語
+    // `?? prev` により、カタログで既に決まったタイトルを空にすることはない。上のリセットは同じレイアウトパスで先に実行されるので、
+    // セッション切り替え時はちゃんと空のタイトルから始まる。
     setSessionStatusDisplayName(
       (prev) =>
         (connection.sessionContext?.kind === 'standalone' &&
@@ -5345,6 +5794,11 @@ export function App({
   // cleanup: connection.sessionId can cycle through several sessions during
   // the DaemonSessionProvider reconnection loop, and cancelling would
   // discard the one response we actually need.
+  //
+  // 日本語
+  // 既存セッションへ切り替えたとき、サーバーからワークツリー情報を復元する。この effect は意図的にクリーンアップで実行中の取得を
+  // キャンセルしない: DaemonSessionProvider の再接続ループ中に connection.sessionId が複数のセッションを行き来することがあり、
+  // キャンセルすると本当に必要な 1 つの応答まで捨ててしまうため。
   useEffect(() => {
     const sid = connection.sessionId;
     const sessionKey = logicalSessionKey;
@@ -5390,6 +5844,9 @@ export function App({
           ) {
             // A failed refresh must not blank a title the catalog already
             // resolved.
+            //
+            // 日本語
+            // 更新に失敗しても、カタログで既に決まったタイトルを空にしてはならない。
             setCurrentSessionSummary(undefined);
           }
         });
@@ -5458,6 +5915,9 @@ export function App({
           // The live summary does not carry a history session's name, and a
           // failed refresh must not blank a title the catalog already
           // resolved.
+          //
+          // 日本語
+          // ライブの概要情報には履歴セッションの名前が含まれない。また更新に失敗しても、カタログで既に決まったタイトルを空にしてはならない。
           setSessionWorktree(undefined);
           setSessionBranch(undefined);
           setCurrentSessionSummary(undefined);
@@ -5479,6 +5939,10 @@ export function App({
   // Active workspace: the connected workspace session's workspace, else the
   // workspace picked for the next workspace session. Maintenance views resolve
   // their target separately and standalone sessions never borrow that repo.
+  //
+  // 日本語
+  // アクティブなワークスペース: 接続中のワークスペースセッションのワークスペース、なければ次のワークスペースセッション用に選ばれたもの。
+  // メンテナンス画面は対象を別途解決し、スタンドアロンのセッションがそのリポジトリを借りることはない。
   const activeWorkspaceCwd = useMemo(() => {
     if (!workspaceContextActive) return undefined;
     const explicitContext = pendingSessionContext ?? connection.sessionContext;
@@ -5515,12 +5979,20 @@ export function App({
   // workspace's name when there is one, and nothing when the session lives
   // outside every workspace (standalone, Live), which the header shows as the
   // no-workspace icon.
+  //
+  // 日本語
+  // チャットヘッダーは常に「このセッションはどのワークスペースにあるか」を示す: ワークスペースがあればその名前、
+  // どのワークスペースにも属さない（スタンドアロン、Live）場合は何も出さず、ヘッダー側で「ワークスペースなし」アイコンを表示する。
   const headerWorkspaceName = activeWorkspaceCwd
     ? workspaceLabelForCwd(activeWorkspaceCwd, ordinaryWorkspaces)
     : undefined;
   // The artifact panel keys its state per session; the empty new-task page
   // gets a per-workspace draft key so its files/terminal/web-preview tabs
   // persist and restore like a session's.
+  //
+  // 日本語
+  // アーティファクトパネルは状態をセッションごとに保持する。空の新規タスク画面にはワークスペースごとの下書きキーを与え、
+  // そこで開いたファイル/ターミナル/Web プレビューのタブもセッションと同じように保存・復元されるようにする。
   const panelWorkspaceCwd = connection.sessionId
     ? connection.workspaceCwd
     : activeWorkspaceCwd;
@@ -5545,6 +6017,11 @@ export function App({
   // enriched counters fill in right after the branch-only first paint.
   // Worktree sessions bypass the daemon cache/SSE path — their status comes
   // from the worktree-qualified ?cwd= fetch.
+  //
+  // 日本語
+  // daemon の `git_status_changed` プッシュ（セッションプロバイダーが connection.gitStatus として公開）をチップの状態へ反映し、
+  // ブランチ名だけの初回表示の直後に詳細な件数が埋まるようにする。
+  // ワークツリーのセッションは daemon のキャッシュ/SSE 経路を通らず、ワークツリーを指定した ?cwd= の取得で状態を得る。
   useEffect(() => {
     const status = connection.gitStatus;
     if (!status || sessionWorktree) return;
@@ -5779,6 +6256,10 @@ export function App({
     // Extras referenced by open artifact tabs must survive the reconcile:
     // they keep those tabs renderable through transient gaps in the live
     // list, and stay inert while the live list (merged first) covers them.
+    //
+    // 日本語
+    // 開いているアーティファクトタブが参照する追加分（extras）は、照合（reconcile）後も残さなければならない:
+    // ライブ一覧が一時的に欠けても、それらのタブを描画できるようにするため。ライブ一覧（先にマージされる）がカバーしている間は何もしない。
     const openArtifactIds = new Set(
       artifactPanelTabs
         .filter((tab) => tab.kind === 'artifact')
@@ -5809,6 +6290,9 @@ export function App({
     const merged = [...artifacts];
     // Pane snapshots outrank open-time extras so a retained extra never
     // shadows a fresher pane report for the same artifact id.
+    //
+    // 日本語
+    // ペインのスナップショットを開いた時点の追加分より優先する。保持された追加分が、同じアーティファクト ID のより新しいペイン報告を隠さないようにするため。
     for (const artifact of [
       ...paneArtifactExtras,
       ...artifactPanelExtraArtifacts,
@@ -5831,6 +6315,9 @@ export function App({
         );
         // Keep extras whose artifact tab is still open: once the pane closes
         // and its snapshot is dropped, the extra is the tab's only copy.
+        //
+        // 日本語
+        // アーティファクトタブがまだ開いている追加分は残す: ペインが閉じてスナップショットが破棄されると、追加分がそのタブの唯一のコピーになるため。
         const openArtifactIds = new Set(
           artifactPanelTabsRef.current
             .filter((tab) => tab.kind === 'artifact')
@@ -5854,6 +6341,10 @@ export function App({
             // `metadata` is deliberately not compared: artifact events carry
             // freshly parsed objects, so an identity check here would defeat
             // the guard without catching a realistic change.
+            //
+            // 日本語
+            // `metadata` は意図的に比較しない: アーティファクトイベントは毎回新しくパースしたオブジェクトを運ぶので、
+            // ここで同一性比較をすると現実的な変更を検出しないままガードが常に無効になってしまう。
             return (
               nextArtifact?.id === artifact.id &&
               nextArtifact.status === artifact.status &&
@@ -5948,6 +6439,10 @@ export function App({
   );
   // The artifact panel's open state and restorable tabs survive reloads per
   // session; tab content itself re-fetches from the daemon where possible.
+  //
+  // 日本語
+  // アーティファクトパネルの開閉状態と復元可能なタブは、セッションごとにリロード後も保持される。
+  // タブの中身自体は、可能な限り daemon から取得し直す。
   const [initialArtifactPanelPersistedStates] = useState(() =>
     readStoredArtifactPanelStates(RIGHT_PANEL_STATE_STORAGE_KEY),
   );
@@ -5960,6 +6455,9 @@ export function App({
   const detailsChildrenRef = useRef(initialDetailsChildren);
   // Details creations that are still in flight, keyed by tab id: the parent
   // identity must survive the draft tab closing before creation resolves.
+  //
+  // 日本語
+  // まだ作成中の詳細タスク（タブ ID がキー）。作成が完了する前に下書きタブが閉じられても、親セッションの識別情報は残しておく必要がある。
   const detailsParentByTabRef = useRef(new Map<string, string>());
   const initialArtifactPanelOpen = Boolean(
     panelStateKey && initialArtifactPanelPersistedStates[panelStateKey]?.open,
@@ -5972,6 +6470,9 @@ export function App({
   );
   // The environment panel's open state is per session: opening it in one
   // session must not leak into another, while switching back restores it.
+  //
+  // 日本語
+  // 環境パネルの開閉状態はセッションごと: あるセッションで開いても別のセッションには漏れず、戻ってくれば復元される。
   const [initialEnvironmentPanelOpenBySession] = useState(() =>
     readStoredBooleanMap(ENVIRONMENT_PANEL_OPEN_STORAGE_KEY),
   );
@@ -6063,6 +6564,10 @@ export function App({
   const [attachmentRefreshNonce, setAttachmentRefreshNonce] = useState(0);
   // The source panel and turn footers share the attachment inventory.
   // Refresh on transcript updates, throttled during streaming.
+  //
+  // 日本語
+  // ソースパネルとターンのフッターは添付ファイル一覧を共有する。
+  // トランスクリプト更新時に再取得し、ストリーミング中は間引く（throttle）。
   const transcriptRevision = blockChangeSummary?.revision ?? 0;
   const sessionAttachmentsRequestEligibleRef = useRef(false);
   sessionAttachmentsRequestEligibleRef.current =
@@ -6301,6 +6806,10 @@ export function App({
   // whose open animation would re-play on the already-open panel; suppress it
   // until the dock remounts for a genuine open (panel close, or the floating
   // drawer handing back).
+  //
+  // 日本語
+  // 全画面を終了すると、同じ DOM ノードが .artifactPanelDock に戻る。その開くアニメーションが既に開いているパネルで再生されてしまうので、
+  // 本当に開く操作でドックが再マウントされる（パネルを閉じる、またはフローティングのドロワーから戻る）まで抑止する。
   const [
     suppressArtifactDockOpenAnimation,
     setSuppressArtifactDockOpenAnimation,
@@ -6320,6 +6829,11 @@ export function App({
   // In-tree portal target for the docked panel (display:contents keeps the
   // portaled wrapper a direct flex item of .appShell). Held in state so the
   // portal container exists before the wrapper renders.
+  //
+  // 日本語
+  // ドッキングされたパネル用の、ツリー内のポータル先（display:contents により、ポータルされたラッパーが .appShell の直接の flex 子要素になる）。
+  // ラッパーの描画前にポータル先が存在するよう state に保持する。
+  // 【補足】ref ではなく state（useState）にするのは、要素がマウントされたら再描画を起こして createPortal に渡すため。
   const [artifactPanelSlotEl, setArtifactPanelSlotEl] =
     useState<HTMLDivElement | null>(null);
   const artifactPanelFullscreenSurfaceRef = useRef<HTMLDivElement | null>(null);
@@ -6333,10 +6847,17 @@ export function App({
   const artifactPanelSessionIdRef = useRef(panelStateKey);
   // Set when a session materialized out of the empty new-task state and
   // adopted the panel as-is; cleared on the next real session switch.
+  //
+  // 日本語
+  // 空の新規タスク状態からセッションが実体化し、パネルをそのまま引き継いだときに設定される。次の本当のセッション切り替えでクリアされる。
   const artifactPanelAdoptedSessionRef = useRef<string | undefined>(undefined);
   // Set when the lazy first-prompt creation allocates a session id: the panel
   // effect then treats the draft→session transition as a migration (panel
   // carries over, draft entry dropped) instead of a session switch.
+  //
+  // 日本語
+  // 最初のプロンプトでの遅延作成がセッション ID を割り当てたときに設定される。パネルの effect は下書き→セッションの遷移を
+  // セッション切り替えではなく移行（パネルを引き継ぎ、下書きエントリを削除）として扱う。
   const draftMaterializedSessionIdRef = useRef<string | undefined>(undefined);
   artifactPanelSessionStateRef.current = {
     open: artifactPanelOpen,
@@ -6450,6 +6971,10 @@ export function App({
       // This question already has a details child: focus whichever tab shows
       // it (the details tab or a catalog reopen) instead of adding a second
       // tab for the same session.
+      //
+      // 日本語
+      // この質問には既に詳細確認用の子セッションがある: 同じセッションに 2 つ目のタブを作らず、それを表示しているタブ
+      // （詳細タブまたはカタログから開き直したもの）にフォーカスする。
       if (existingChildSessionId) {
         const openTab = artifactPanelTabsRef.current.find(
           (item): item is Extract<ArtifactPanelTab, { kind: 'side_task' }> =>
@@ -6461,6 +6986,10 @@ export function App({
           // was closed before the pane admitted it, the child is still empty;
           // supply the pending prompt so the pane's empty-session guard can
           // deliver it (it never re-sends once the child has a user prompt).
+          //
+          // 日本語
+          // カタログから開き直したタブはプロンプトを持たない。元の詳細タブがペインに受理される前に閉じられていた場合、子セッションはまだ空なので、
+          // 保留中のプロンプトを渡してペインの空セッション用ガードがそれを送れるようにする（子にユーザープロンプトが入った後は再送しない）。
           const prompt = initialPrompt?.trim();
           if (prompt && openTab.initialPrompt !== prompt) {
             setArtifactPanelTabs((tabs) =>
@@ -6475,6 +7004,7 @@ export function App({
         }
       } else if (overloadPausedRef.current && !managedModeRef.current) {
         // Opening a brand-new side-task tab spawns a fresh daemon child.
+        // 新しいサイドタスクタブを開くと、daemon 上に新しい子セッションが作られる。
         pushToast(
           'warning',
           overloadDetailRef.current ?? t('sidebar.overloadPaused'),
@@ -6488,6 +7018,12 @@ export function App({
       // `side-task:<parentSessionId>:<tabId>` and the daemon rejects client
       // ids over 128 chars. The request id alone is unique (uuid); tabs are
       // already bucketed per parent session.
+      //
+      // 日本語
+      // 詳細確認用サイドタスクは保留中の質問 1 つにつき 1 つ: 繰り返しクリックしても子セッションを重複作成せず、既存タブにフォーカスする。
+      // /btw side は一意な下書き ID を使い続ける（実行のたびに新しいタスク）。
+      // ID は短く保つ必要がある: SideTaskPanel はペインの clientId を `side-task:<parentSessionId>:<tabId>` として作り、
+      // daemon は 128 文字を超える clientId を拒否するため。リクエスト ID（uuid）だけで一意であり、タブは既に親セッションごとに分けられている。
       const id = detailsRequestId
         ? `${DETAILS_TAB_ID_PREFIX}${detailsRequestId}`
         : `side-task:draft:${Date.now()}:${++nextSideTaskTabIdRef.current}`;
@@ -6502,6 +7038,10 @@ export function App({
         // admits the prompt, so a tab closed in that window leaves an empty
         // child. SideTaskPanel's empty-session guard sends the prompt only
         // while the child has no user prompt yet, and never re-sends it.
+        //
+        // 日本語
+        // 既存の子を開き直すときはそれに直接接続する。開き直したタブにもプロンプトを持たせておく: 作成はペインがプロンプトを受理する前に完了するので、
+        // その間にタブを閉じると空の子が残る。SideTaskPanel の空セッション用ガードは、子にまだユーザープロンプトがない間だけ送信し、再送はしない。
         ...(existingChildSessionId
           ? {
               sessionId: existingChildSessionId,
@@ -6525,6 +7065,12 @@ export function App({
         // copied from another browser tab). Replace it so the pane attaches to
         // the right child instead of re-focusing an unloadable pane. The id
         // stays the same (clientId budget).
+        //
+        // 日本語
+        // ここまで来た同じ ID のタブは、開き直そうとしている子とは別の子に結び付いている: 上の openTab 検索で existingChildSessionId を表示するタブには
+        // 既にフォーカス済みなので、残っているのは古い sessionId を持つタブ（読み取り側のチェックで漏れたアーカイブ済みの子、
+        // または別のブラウザタブからコピーされた結び付け）。読み込めないペインに再フォーカスするのではなく、正しい子に接続するよう置き換える。
+        // ID は同じまま（clientId の長さ制限のため）。
         return tabs.map((item) => (item.id === id ? tab : item));
       });
       setActiveArtifactPanelTabId(id);
@@ -6605,6 +7151,7 @@ export function App({
       if (pending) return pending;
       if (overloadPausedRef.current && !managedModeRef.current) {
         // A failed tab's Retry bypasses the tab-opening guard.
+        // 失敗したタブの Retry は、タブを開く際のガードを迂回する。
         pushToast(
           'warning',
           overloadDetailRef.current ?? t('sidebar.overloadPaused'),
@@ -6618,6 +7165,9 @@ export function App({
       if (tabId.startsWith(DETAILS_TAB_ID_PREFIX)) {
         // Capture the parent identity now: the draft tab may close before
         // creation resolves, and the association must still be recorded.
+        //
+        // 日本語
+        // 親の識別情報を今のうちに控えておく: 作成完了前に下書きタブが閉じられても、対応付けは記録しなければならないため。
         detailsParentByTabRef.current.set(tabId, parentSessionId);
       }
       const creation = (async () => {
@@ -6652,6 +7202,10 @@ export function App({
           // A failed creation never reaches handleSideTaskCreated, so release
           // the captured parent identity here or it leaks until reload. The
           // success path keeps it: handleSideTaskCreated reads then deletes it.
+          //
+          // 日本語
+          // 作成に失敗した場合は handleSideTaskCreated に到達しないので、控えておいた親の識別情報をここで解放する（しないとリロードまでリークする）。
+          // 成功時は残す: handleSideTaskCreated がそれを読んでから削除する。
           detailsParentByTabRef.current.delete(tabId);
           throw error;
         })
@@ -6687,6 +7241,10 @@ export function App({
         // the draft tab then lives in a saved per-session bucket rather than the
         // live tabs, so write the sessionId there too or reopening the parent
         // creates a duplicate side task.
+        //
+        // 日本語
+        // 親セッションから離れた後に作成が完了することがある。その場合、下書きタブはライブのタブではなくセッションごとの保存領域にあるので、
+        // そちらにも sessionId を書き込む。そうしないと親を開き直したときにサイドタスクが重複作成される。
         for (const [
           sessionKey,
           state,
@@ -6734,6 +7292,11 @@ export function App({
         // a duplicate. Record it even when the draft tab already closed:
         // server-side creation is not cancelled by closing the tab. One entry
         // per parent supersedes the resolved question's association.
+        //
+        // 日本語
+        // この保留中の質問を説明している子がどれかを記録し、タブを閉じても（リロードしても）「Ask for details」が重複作成されないようにする。
+        // 下書きタブが既に閉じていても記録する: タブを閉じてもサーバー側の作成はキャンセルされないため。
+        // 親ごとに 1 エントリなので、解決済みの質問の対応付けは上書きされる。
         const requestId = tabId.slice(DETAILS_TAB_ID_PREFIX.length);
         const parentId =
           (createdTab?.kind === 'side_task'
@@ -6745,6 +7308,11 @@ export function App({
           // key slot: the writer evicts the oldest key, and a plain spread
           // would leave a live, frequently re-recorded parent first in line
           // (see utils/bounded-map.ts).
+          //
+          // 日本語
+          // 親を入れ直して、再記録されたエントリが最新のキー位置へ移動するようにする: 書き込み側は最も古いキーから追い出す（evict）ので、
+          // 単純なスプレッドだと、頻繁に再記録されるアクティブな親が追い出し候補の先頭に残ってしまう（utils/bounded-map.ts 参照）。
+          // 【補足】JS のオブジェクトは文字列キーを挿入順に保持するため、delete してから再代入すると「最後」に移動する（LRU 的な使い方）。
           const nextParents = { ...detailsChildrenRef.current };
           delete nextParents[parentId];
           nextParents[parentId] = { [requestId]: sessionId };
@@ -6820,6 +7388,10 @@ export function App({
   // A policy-refused initial prompt must die with the refusal: drop it from the
   // live tabs AND the per-session bucket mirror, or switching away and back
   // re-arms the toast and a later policy relaxation replays the command.
+  //
+  // 日本語
+  // ポリシーで拒否された初期プロンプトは拒否と同時に破棄しなければならない: ライブのタブとセッションごとの保存領域の両方から削除する。
+  // しないと、一度離れて戻ったときにトーストが再表示され、後でポリシーが緩和されたときにコマンドが再実行されてしまう。
   const handleSideTaskInitialPromptRefused = useCallback((tabId: string) => {
     setArtifactPanelTabs((tabs) =>
       tabs.map((tab) =>
@@ -7240,6 +7812,10 @@ export function App({
   // the first prompt materializes one, adopt the live session id so the per-PR
   // units and worktree scoping appear without reopening the tab. Only tabs that
   // lack a session are touched, so the draft-adoption path stays untouched.
+  //
+  // 日本語
+  // 新規タスク画面で開いた変更概要タブはまだセッションを持たない。最初のプロンプトでセッションが実体化したら、ライブのセッション ID を採用し、
+  // タブを開き直さなくても PR ごとの単位やワークツリーの範囲が表示されるようにする。セッションのないタブだけを対象にするので、下書き引き継ぎの経路には影響しない。
   useEffect(() => {
     const liveSessionId = connection.sessionId;
     if (!liveSessionId) return;
@@ -7443,6 +8019,9 @@ export function App({
   // The composer reading refreshes in the background, so it reads the route
   // directly: a failed read must not raise a notice the way the session
   // action does.
+  //
+  // 日本語
+  // 入力欄に表示する使用量はバックグラウンドで更新されるので、ルートを直接読む: 読み込みに失敗しても、セッション操作のように通知を出してはならない。
   const loadComposerUsageStats = useCallback(
     (sessionId: string) => workspace.client.sessionStats(sessionId),
     [workspace.client],
@@ -8342,6 +8921,10 @@ export function App({
       // Steady no-key states keep an already-open panel usable; only a real
       // key change (leaving a session, or a draft losing its workspace
       // context) drops the live panel content — persisted entries survive.
+      //
+      // 日本語
+      // キーのない状態が続くだけなら、既に開いているパネルは使えるままにする。本当にキーが変わったとき（セッションを離れた、
+      // または下書きがワークスペースコンテキストを失った）だけライブのパネル内容を破棄する。永続化されたエントリは残る。
       if (previousSessionId !== nextSessionId) {
         setArtifactPanelOpen(false);
         setArtifactPanelTabs([]);
@@ -8358,12 +8941,18 @@ export function App({
       // The first prompt consumed the draft: the panel carries into the new
       // session, and the workspace's draft resets to empty for the next
       // new-task visit.
+      //
+      // 日本語
+      // 最初のプロンプトで下書きが消費された: パネルは新しいセッションへ引き継がれ、ワークスペースの下書きは次回の新規タスク訪問に備えて空にリセットされる。
       artifactPanelStateBySessionRef.current.delete(previousSessionId);
       const previousDraftPersisted =
         artifactPanelPersistedStatesRef.current[previousSessionId];
       delete artifactPanelPersistedStatesRef.current[previousSessionId];
       // Deferred tabs belong to the draft too: move them under the session
       // key so a capability flip can still restore them later.
+      //
+      // 日本語
+      // 保留（deferred）中のタブも下書きのもの: セッションキーの下に移して、後で機能（capability）が切り替わっても復元できるようにする。
       const deferredDraftTabs =
         artifactPanelDeferredPersistedTabsRef.current.get(previousSessionId) ??
         [];
@@ -8380,6 +8969,10 @@ export function App({
       // persist writer already ran earlier in this commit (before this
       // effect) and would otherwise leave the session unrecorded until the
       // next panel change.
+      //
+      // 日本語
+      // 引き継いだ状態をすぐにセッションキーで永続化する: 永続化処理はこのコミットの中で（この effect より前に）既に実行済みなので、
+      // そうしないと次にパネルが変わるまでセッションが記録されないままになる。
       const carriedState = artifactPanelSessionStateRef.current;
       if (carriedState) {
         setArtifactPanelWidth(carriedState.width);
@@ -8426,6 +9019,9 @@ export function App({
     ) {
       // An adopted new-task panel stays untouched through the session's
       // first load (transcript/artifact flips included).
+      //
+      // 日本語
+      // 引き継がれた新規タスク用パネルは、そのセッションの初回読み込み（トランスクリプト/アーティファクトの切り替えを含む）の間は触らない。
       return;
     }
     const saveCurrentState = () => {
@@ -8816,9 +9412,16 @@ export function App({
                   // has since stopped listing the item would get the panel
                   // back — and fetching with it — through the browser profile
                   // alone.
+                  //
+                  // 日本語
+                  // 保存されたタブはホストのオプトインより長生きする。そのため、項目を既に一覧から外したホストでも、ブラウザのプロファイル（保存データ）
+                  // だけを通じてパネルが復活し、取得処理まで走ってしまう恐れがある。それを防ぐ。
                   if (!trajectoryAvailable) return undefined;
                   // The loader is a function, so it cannot survive storage;
                   // a restored tab is inert until it is rewired here.
+                  //
+                  // 日本語
+                  // ローダーは関数なので保存できない。復元したタブはここで配線し直すまで何もしない。
                   return {
                     ...tab,
                     loadPage: createTrajectoryPageLoader(
@@ -8863,19 +9466,32 @@ export function App({
                   // A stored tab outlives the host's opt-in, like the sibling
                   // restore arms: a host that hides the artifacts header entry
                   // must not get the list tab back through the browser profile.
+                  //
+                  // 日本語
+                  // 保存されたタブはホストのオプトインより長生きする（兄弟の復元分岐と同じ）: アーティファクトのヘッダー項目を隠しているホストに、
+                  // ブラウザのプロファイル経由で一覧タブが戻ってきてはならない。
                   if (!artifactsHeaderItemVisible) return undefined;
                   // Identity only; the list reads the live artifacts prop.
+                  // 識別情報だけを持つ。一覧はライブの artifacts prop を読む。
                   return tab;
                 case 'change_overview':
                   // A stored tab outlives the host's opt-in, so a host that
                   // has stopped listing the item must not get the panel back
                   // — and fetching with it — through the browser profile.
+                  //
+                  // 日本語
+                  // 保存されたタブはホストのオプトインより長生きするので、項目を一覧から外したホストにブラウザのプロファイル経由でパネルが戻り、
+                  // 取得処理まで走ることがないようにする。
                   if (!rightPanelItems.includes('changeOverview')) {
                     return undefined;
                   }
                   // Identity only; the panel refetches from git on mount. A
                   // tab saved without a session picks up the live one via the
                   // session-id reconciliation effect.
+                  //
+                  // 日本語
+                  // 識別情報だけを持つ。パネルはマウント時に git から再取得する。セッションなしで保存されたタブは、
+                  // セッション ID の照合 effect によってライブのセッションを拾う。
                   return tab;
               }
             },
@@ -8914,6 +9530,10 @@ export function App({
           // Once the split decision is final, drop stale pane-bound tabs before
           // they can be selected active and mount a foreign collection; while
           // the decision is pending, commit and let the settled sweep reclaim.
+          //
+          // 日本語
+          // 分割の判定が確定したら、古いペイン紐付きタブがアクティブとして選ばれて他人のコレクションをマウントする前に削除する。
+          // 判定が保留中の間は確定させ、判定確定後の一掃で回収させる。
           !splitViewSettledRef.current ||
           !(
             (tab.kind === 'token_usage' || tab.kind === 'context_usage') &&
@@ -8945,6 +9565,9 @@ export function App({
       if (reclaimEmptiedPanel) {
         // The reclaim removed every restored tab; apply the canonical empty
         // panel reset so no stale panel state is persisted as open.
+        //
+        // 日本語
+        // 回収処理で復元したタブがすべて消えた: 正規の空パネルリセットを適用し、古いパネル状態が「開いている」として永続化されないようにする。
         resetEmptyArtifactPanel();
       } else {
         setSuppressArtifactDockOpenAnimation(restoredOpen);
@@ -9240,6 +9863,9 @@ export function App({
       };
       // One panel follows the turn the reader asked about, so opening another
       // turn's list retargets the existing tab instead of stacking tabs.
+      //
+      // 日本語
+      // パネルは 1 つだけで、読み手が尋ねたターンに追従する。そのため別のターンの一覧を開くとタブを積み増さず既存タブの対象を切り替える。
       setArtifactPanelTabs((tabs) => [
         tab,
         ...tabs.filter((item) => item.kind !== 'turn_calls'),
@@ -9268,6 +9894,10 @@ export function App({
         // the transcript already on screen, and no task registry entry can
         // hydrate a pending tab for it. A rendering of its own is a
         // follow-up; until then there is nothing to open.
+        //
+        // 日本語
+        // このセッション内で別のピア（peer）ターンがメッセージを処理した: その内容は既に画面上のトランスクリプトにあり、
+        // タスクレジストリのどのエントリからも保留タブを補完できない。専用の表示は今後の課題で、それまでは開くものがない。
         if (turn.kind === 'peer') return;
         const tab: ArtifactPanelTab =
           turn.kind === 'workflow'
@@ -9415,6 +10045,10 @@ export function App({
       // gaps in the live artifact lists (an SSE reconnect, or the source
       // pane closing); the snapshot/live-list reconciles drop the copy once
       // a fresher source covers the artifact again.
+      //
+      // 日本語
+      // 開いた行をキャッシュし、ライブのアーティファクト一覧が一時的に欠けても（SSE の再接続、元ペインの閉鎖）タブを描画し続けられるようにする。
+      // より新しい情報源が再びそのアーティファクトをカバーしたら、スナップショット/ライブ一覧の照合でコピーは削除される。
       setArtifactPanelExtraArtifacts((current) => {
         const index = current.findIndex(
           (artifact) => artifact.id === request.artifact.id,
@@ -9545,6 +10179,10 @@ export function App({
     // Reset fullscreen in the same commit: while it stays true the covered
     // shells keep display:none, and deferring the reset to the management
     // effect would paint one frame of an empty shell after the close.
+    //
+    // 日本語
+    // 全画面状態を同じコミットでリセットする: true のままだと覆われたシェルは display:none のままで、リセットを管理用 effect に遅らせると
+    // 閉じた後に空のシェルが 1 フレーム描画されてしまう。
     setArtifactPanelFullscreen(false);
     setSuppressArtifactDockOpenAnimation(false);
     setSideTaskCatalog((catalog) =>
@@ -9554,6 +10192,9 @@ export function App({
   useLayoutEffect(() => {
     // Fullscreen hides the chat pane (display:none); measuring it there
     // reports 0 and would clamp the panel down to its minimum width.
+    //
+    // 日本語
+    // 全画面ではチャットペインが非表示（display:none）なので、そこで測ると幅 0 となり、パネルが最小幅まで縮められてしまう。
     if (!artifactPanelOpen || artifactPanelFullscreen) return;
     const clampWidth = () => {
       setArtifactPanelWidth((width) => {
@@ -9812,6 +10453,11 @@ export function App({
   // that must treat the composer as dormant while an approval owns the keyboard:
   // the panel auto-close, the panel focus-restore guard, and the ChatEditor
   // dialogOpen prop.
+  //
+  // 日本語
+  // 操作可能な承認オーバーレイ（ToolApproval または AskUserQuestion）が画面にあるときだけ true。
+  // 承認がキーボードを占有している間に入力欄を休止状態として扱う必要がある 3 か所（パネルの自動クローズ、パネルのフォーカス復元ガード、
+  // ChatEditor の dialogOpen prop）にとって唯一の判定元。
   const approvalOverlayActive =
     !managedMode &&
     (pendingToolApproval !== null ||
@@ -9838,6 +10484,11 @@ export function App({
   // don't touch any todo snapshot. The Map is a context value, so a fresh
   // reference would re-render every todo/plan row regardless of memoization;
   // only rebuild when the todo snapshots themselves change.
+  //
+  // 日本語
+  // TODO スナップショットに触れないストリーミング更新の間は、タイムラインの Map の参照を変えない。Map はコンテキスト（React Context）の値なので、
+  // 参照が新しくなるとメモ化に関係なくすべての TODO/計画の行が再描画される。TODO スナップショット自体が変わったときだけ作り直す。
+  // 【補足】React の Context は値の参照（===）が変わると購読している全コンポーネントを再描画する。signature 文字列で変化を検出している。
   const todoTimelineRef = useRef<{
     signature: string;
     timeline: Map<string, TodoSnapshotDiff>;
@@ -9857,6 +10508,12 @@ export function App({
   // above (rebuilt only when a relevant snapshot, timestamp, stat, or tool span
   // changes) so an unrelated streaming tick doesn't re-render every expanded
   // todo row that consumes TodoDetailContext.
+  //
+  // 日本語
+  // TODO ごとの詳細（開始/終了とトークン/API/ツールの消費量）はすべてトランスクリプトから導出する: エージェントは TODO 更新のたびに
+  // 累積使用量のスナップショットを記録し、web-shell が連続するスナップショットの差分を取る。そのためライブでも再開時でもポーリング不要で動く。
+  // 上のタイムラインと同様に参照を安定させ（関連するスナップショット・タイムスタンプ・統計・ツール区間が変わったときだけ作り直す）、
+  // 無関係なストリーミング更新で TodoDetailContext を使う展開中の TODO 行がすべて再描画されないようにする。
   const todoDetailRef = useRef<{
     signature: string;
     details: Map<string, TodoDetail>;
@@ -9944,6 +10601,9 @@ export function App({
   );
   // The activity fact travels beside the key, derived structurally — the
   // key itself is not parseable back (callId is unconstrained text).
+  //
+  // 日本語
+  // アクティビティの有無はキーとは別に、構造から導出して持ち運ぶ。キー自体は元に戻せない（callId は制約のない任意テキストのため）。
   const taskActivityActive = useMemo(
     () => hasActiveTaskActivity(messages, { workflowsEnabled }),
     [messages, workflowsEnabled],
@@ -10083,6 +10743,7 @@ export function App({
     scheduledTaskActivityKey,
   );
   // Bumped after a `/send` so its chip shows without waiting for the event.
+  // `/send` の後に増やし、イベントを待たずにチップを表示させる。
   const [subSessionTasksRefresh, setSubSessionTasksRefresh] = useState(0);
   const subSessionTasks = useSubSessionTasks(
     connection.sessionId,
@@ -10208,6 +10869,7 @@ export function App({
     [sessionTasks],
   );
   // Preserve Set identity when polling returns an equivalent task snapshot.
+  // ポーリングが同等のタスクスナップショットを返したときは Set の同一性を保つ。
   const terminalBackgroundShellTaskIds = useMemo(
     () =>
       new Set(
@@ -10343,11 +11005,17 @@ export function App({
   const backgroundTasks = useMemo(
     // Same rule as the status-bar pill: live background state only, never
     // the project's retained workflow history.
+    //
+    // 日本語
+    // ステータスバーのピルと同じルール: ライブのバックグラウンド状態だけを対象にし、プロジェクトに保持されたワークフロー履歴は含めない。
     () => sessionTasks.filter(isComposerTask),
     [sessionTasks],
   );
   // The header dot promises only what the panel can show, so it follows the
   // same section gating and the same in-progress rule as the panel's rows.
+  //
+  // 日本語
+  // ヘッダーのドットはパネルが表示できるものしか示さないので、パネルの行と同じセクション判定と「進行中」ルールに従う。
   const environmentRunning =
     (environmentPanelItems.includes('subagents') &&
       environmentAgentTasks.some((task) => isTaskInProgress(task.status))) ||
@@ -10448,6 +11116,10 @@ export function App({
   // Host-provided footers render their own task list from composer tasks
   // plus background agents (foreground agents are transcript-only; terminal
   // background agents keep reaching hosts, matching the design doc).
+  //
+  // 日本語
+  // ホストが提供するフッターは、入力欄のタスクとバックグラウンドエージェントから独自のタスク一覧を描画する
+  // （フォアグラウンドのエージェントはトランスクリプトのみ。終了したバックグラウンドエージェントも設計ドキュメントどおりホストに届き続ける）。
   const footerHostTasks = useMemo(
     () =>
       sessionTasks.filter(
@@ -10472,6 +11144,7 @@ export function App({
   const focusChatAfterNavigation = useCallback(() => {
     if (chatFocusBlockedRef.current) return;
     // Keep touch navigation accessible without opening the soft keyboard.
+    // ソフトウェアキーボードを開かずに、タッチ操作でのナビゲーションを利用可能にする。
     if (isCoarsePointerDevice()) {
       chatPaneRef.current?.focus({ preventScroll: true });
     } else {
@@ -10519,6 +11192,10 @@ export function App({
   // finishing operation must not release the latch under a newer one that is
   // still in flight, or the strip re-enables mid-control and a second dispatch
   // races the first against the same expected revision.
+  //
+  // 日本語
+  // どの制御操作が busy ラッチ（処理中フラグ）を持っているか。ChatPane の同等処理と対応する。完了した操作が、まだ実行中のより新しい操作の
+  // ラッチを解放してはならない。解放すると制御の途中でストリップが再び有効になり、2 回目の送信が同じ期待リビジョンで 1 回目と競合する。
   const goalControlOpSeqRef = useRef(0);
   const goalControlOwnerRef = useRef<
     { opId: number; sessionId: string | undefined } | undefined
@@ -10595,6 +11272,13 @@ export function App({
   // The session-switch effect exempts the lazy-creation transition (into
   // preparingSessionIdRef.current) so a submit's own session creation does
   // not cancel the command.
+  //
+  // 日本語
+  // クリアする場所は 3 か所: セッション切り替えの effect、drain ループ、handleCancel。各クリア地点で drainGenerationRef を増やすことで、
+  // ensureSessionForPrompt の解決待ちをしている実行中のインライン ! コマンドもキャンセルされる。
+  // セッション切り替えの effect は遅延作成による遷移（preparingSessionIdRef.current への移行）を除外するので、送信自身によるセッション作成で
+  // コマンドがキャンセルされることはない。
+  // 【補足】「世代番号（generation）」パターン: 非同期処理の開始時に番号を控え、完了時に番号が変わっていれば結果を捨てる。
   const queuedShellCommandsRef = useRef<string[]>([]);
   const drainGenerationRef = useRef(0);
   const shellSubmitInFlightRef = useRef(false);
@@ -10653,6 +11337,9 @@ export function App({
   );
   // The composer prompt this client still has in flight. Cancelling it before
   // the turn produced anything hands it back instead of leaving it in history.
+  //
+  // 日本語
+  // このクライアントでまだ実行中の入力欄プロンプト。ターンが何も出力しないうちにキャンセルすると、履歴に残さず入力欄へ戻す。
   const inFlightPromptRef = useRef<InFlightPrompt | null>(null);
   const retryableTurnErrorIdRef = useRef<string | null>(null);
   const lastTurnErrorIdRef = useRef<string | null>(null);
@@ -11195,6 +11882,7 @@ export function App({
   useEffect(() => {
     if (!connected || !workspaceContextActive || !skillsCatalogActive) return;
     // Attached sessions already supply their authoritative Skill commands.
+    // 接続済みセッションは、既に権威ある Skill コマンド一覧を提供している。
     if (
       connectionSkillSnapshotRef.current.sessionId &&
       connectionSkillSnapshotRef.current.skills !== undefined
@@ -11374,11 +12062,19 @@ export function App({
   // reading the latest values inside the async voice loadProviders callback, so
   // it doesn't open the voice picker on top of a surface opened while loading
   // (see the voiceModel branch in onSubDialog).
+  //
+  // 日本語
+  // modelDialogMode（と下のフォールバック/認証ダイアログのフラグ）の写し。非同期の音声 loadProviders コールバック内で最新値を読むために使い、
+  // 読み込み中に開かれた別の画面の上に音声モデル選択を重ねて開かないようにする（onSubDialog の voiceModel 分岐を参照）。
   const modelDialogModeRef = useRef<ModelDialogMode | null>(modelDialogMode);
   // Scope a model sub-dialog opened from the Settings panel persists to. Set
   // when opening from the User/Workspace settings tab; reset to 'workspace'
   // whenever the model dialog closes (any path) so command-launched pickers
   // (/model --vision, etc.) always write workspace.
+  //
+  // 日本語
+  // Settings パネルから開いたモデルのサブダイアログが保存先とするスコープ。User/Workspace の設定タブから開いたときに設定され、
+  // モデルダイアログが（どの経路でも）閉じたら 'workspace' に戻る。そのためコマンドから開いたピッカー（/model --vision など）は常に workspace に書き込む。
   const [modelSettingScope, setModelSettingScope] = useState<
     'workspace' | 'user'
   >('workspace');
@@ -11403,6 +12099,10 @@ export function App({
   // `system_overloaded` refusal. The refusal hint matches the daemon's
   // Retry-After so the UI never stays paused longer than advised without
   // poll confirmation.
+  //
+  // 日本語
+  // 負荷による受付停止: 事前ポーリングの判定、または期限内の `system_overloaded` 拒否のいずれか。拒否時のヒントは daemon の Retry-After に合わせるので、
+  // ポーリングの確認なしに推奨より長く UI が停止状態に留まることはない。
   const [overloadRefusal, setOverloadRefusal] = useState<{
     message: string;
     expiresAt: number;
@@ -11434,6 +12134,10 @@ export function App({
   // The workspace the Git dialog reads. Set by whichever entry point opened
   // it — the composer git chip / `/diff` (current workspace) or a sidebar
   // folder's git chip (that workspace) — so each can target its own repo.
+  //
+  // 日本語
+  // Git ダイアログが読み取るワークスペース。開いた入口（入力欄の git チップ / `/diff` なら現在のワークスペース、
+  // サイドバーのフォルダの git チップならそのワークスペース）が設定するので、それぞれが自分のリポジトリを対象にできる。
   const [gitDialog, setGitDialog] = useState<
     | {
         workspaceCwd: string;
@@ -11453,6 +12157,10 @@ export function App({
   // (not a modal overlay), mirroring the reference design; creating or opening
   // a chat returns to 'chat'. (Daemon Status is no longer a boolean dialog — it
   // is one of the activePanel values below.)
+  //
+  // 日本語
+  // メインコンテンツの表示。スケジュールタスク画面はチャットペインをその場で置き換える（モーダルではない）。参照デザインに合わせたもので、
+  // チャットを作成/開くと 'chat' に戻る。（Daemon Status はもう boolean のダイアログではなく、下の activePanel の値の 1 つ。）
   const [mainView, setMainView] = useState<MainView>('chat');
   const mainViewRef = useRef(mainView);
   const showChat = useCallback(() => {
@@ -11468,6 +12176,12 @@ export function App({
   // tracks the panel's open state at the last render where the drawer was
   // NOT mounted and stays frozen while it is, so re-renders never flip the
   // prop under the drawer's mount-time autofocus wiring.
+  //
+  // 日本語
+  // フローティングのドロワーは最初から開いた状態でマウントされる。フォーカスをその中へ移してよいのは本当に閉→開になったときだけ:
+  // 開いているパネルのドック→フローティングへの引き継ぎ（画面サイズ変更、分割ビュー）ではセッション途中でドロワーがマウントされ、
+  // そこで autofocus するとユーザーの入力中のフォーカスを奪ってしまう。ref は「ドロワーがマウントされていなかった最後の描画」時点の
+  // 開閉状態を記録し、マウント中は固定されるので、再描画でドロワーのマウント時 autofocus 配線の下の prop が変わることはない。
   const floatingArtifactPanelVisible =
     artifactPanelOpen && useFloatingArtifactPanel;
   const artifactPanelOpenBeforeDrawerMountRef = useRef(artifactPanelOpen);
@@ -11500,6 +12214,9 @@ export function App({
     setArtifactPanelFullscreen((value) => !value);
     // Only the docked node replays its open animation on the fullscreen ->
     // docked class swap; the floating drawer has no such replay.
+    //
+    // 日本語
+    // 全画面→ドックのクラス切り替えで開くアニメーションを再生してしまうのはドックのノードだけ。フローティングのドロワーにはその再生はない。
     if (!useFloatingArtifactPanel) setSuppressArtifactDockOpenAnimation(true);
   }, [useFloatingArtifactPanel]);
   useEffect(() => {
@@ -11511,6 +12228,10 @@ export function App({
       // suppress the slide-in of the next genuine dock mount. Keep it while
       // fullscreen persists: the next dock mount enters the fullscreen class,
       // and shrinking it back still replays the slide-in without the flag.
+      //
+      // 日本語
+      // ドロワーが引き継いでいる間はドックのノードはアンマウントされる。古いフラグが残ると次の本当のドックのマウントでスライドインが抑止されてしまう。
+      // 全画面が続いている間はフラグを残す: 次のドックマウントは全画面クラスで入り、縮めて戻すときはフラグがなくてもスライドインが再生されるため。
       if (!artifactPanelFullscreen) {
         setSuppressArtifactDockOpenAnimation(false);
       }
@@ -11518,6 +12239,10 @@ export function App({
       // Floating -> docked hand-over mid-fullscreen: the toggle never set the
       // flag (the panel was floating when it fired), but shrinking the dock
       // back to its docked class would replay the slide-in.
+      //
+      // 日本語
+      // 全画面中のフローティング→ドック引き継ぎ: トグル時にはパネルがフローティングだったのでフラグは設定されていないが、
+      // ドックを通常のクラスに縮めて戻すとスライドインが再生されてしまう。
       setSuppressArtifactDockOpenAnimation(true);
     }
   }, [artifactPanelOpen, useFloatingArtifactPanel, artifactPanelFullscreen]);
@@ -11529,6 +12254,12 @@ export function App({
   // back. The wrapper itself is portaled INTO the slot, so it stays mounted
   // (and React's delegated listeners stay attached to the slot) across the
   // move — a remount would discard panel-local state.
+  //
+  // 日本語
+  // 全画面時は、ドックパネルのポータル先スロットを最上位のポータルルートへ移す。そうすることで transform/paint containment を持つ、
+  // または重なり順の低いホスト側の祖先要素が、固定配置のサーフェスを範囲制限したり上から描画したりできなくなる。縮めると元に戻す。
+  // ラッパー自体はスロットの中へポータルされているので、移動の間もマウントされたまま（React の委譲リスナーもスロットに付いたまま）。
+  // 再マウントするとパネル内の状態が失われてしまう。
   useLayoutEffect(() => {
     const slot = artifactPanelSlotEl;
     if (!slot || !dockedFullscreenActive) return;
@@ -11545,6 +12276,11 @@ export function App({
   // every outside tree from AT (Tab containment is the surface's own keydown
   // handler) and move stray focus into the surface — the covered chat subtree
   // drops focus to body when it goes display:none.
+  //
+  // 日本語
+  // 全画面サーフェスにドキュメント全体のモーダル動作を与える。フローティング版が vaul の Radix ダイアログから得るものと同等:
+  // 外側のツリーをすべて支援技術（AT: スクリーンリーダー等）から隠し（Tab の閉じ込めはサーフェス自身の keydown ハンドラが担当）、
+  // はぐれたフォーカスをサーフェス内に移す。覆われたチャットのサブツリーは display:none になるとフォーカスを body に落としてしまうため。
   useLayoutEffect(() => {
     const surface = artifactPanelFullscreenSurfaceRef.current;
     if (!dockedFullscreenActive || !surface) return;
@@ -11559,12 +12295,19 @@ export function App({
         if (sibling === node) continue;
         // The elevated toast host shares this portal root and must stay
         // announced (and dismissible) while the surface is up.
+        //
+        // 日本語
+        // 前面に出したトーストホストはこのポータルルートを共有しており、サーフェス表示中も読み上げられ（閉じられ）なければならない。
         if (sibling.matches('[data-web-shell-toast-host]')) continue;
         hidden.push({
           element: sibling,
           // A live hideOthers lock (e.g. the floating drawer unmounting in
           // the same commit that mounts the surface) owns this value; its
           // unlock restores the true original itself.
+          //
+          // 日本語
+          // 実行中の hideOthers ロック（例: サーフェスをマウントするのと同じコミットでアンマウントされるフローティングのドロワー）がこの値を持っている。
+          // そのアンロック処理が本来の元の値を自分で復元する。
           previous: sibling.hasAttribute('data-aria-hidden')
             ? null
             : sibling.getAttribute('aria-hidden'),
@@ -11575,6 +12318,9 @@ export function App({
     }
     // document.activeElement retargets to the shadow host in shadow-DOM
     // portal mode; read the focused node from the surface's own root.
+    //
+    // 日本語
+    // Shadow DOM のポータルモードでは document.activeElement がシャドウホストに置き換わる（retarget）ので、サーフェス自身のルートからフォーカス中のノードを読む。
     const surfaceActive = getShadowAwareActiveElement(surface);
     if (!surface.contains(surfaceActive)) surface.focus();
     // Keydowns inside the sandboxed HTML preview iframe never reach the
@@ -11582,9 +12328,17 @@ export function App({
     // past the preview's last focusable lands focus natively outside the
     // surface. Pull stray focus back like the floating variant's Radix
     // focus trap, so the keyboard stays the surface's escape route.
+    //
+    // 日本語
+    // サンドボックス化された HTML プレビューの iframe 内の keydown は、サーフェスの Tab 折り返しハンドラにもウィンドウの Escape ハンドラにも届かない。
+    // また、プレビューの最後のフォーカス可能要素からさらに Tab を押すと、フォーカスがネイティブにサーフェスの外へ出てしまう。
+    // フローティング版の Radix フォーカストラップと同様に、はぐれたフォーカスを引き戻し、キーボードがサーフェスの脱出手段であり続けるようにする。
     const pullStrayFocusIntoSurface = (event: FocusEvent) => {
       // focusin is composed: at this document-level listener the browser
       // retargets it to the shadow host, so resolve the real node.
+      //
+      // 日本語
+      // focusin は composed なイベント: ドキュメントレベルのこのリスナーでは、ブラウザがシャドウホストに置き換えて届けるので、実際のノードを取り出す。
       const target =
         (event.composedPath()[0] as Element | undefined) ??
         (event.target as Element | null);
@@ -11597,6 +12351,9 @@ export function App({
       }
       // The elevated toast host and any Radix layer opened from the panel
       // share this portal root and stay actionable beside the surface.
+      //
+      // 日本語
+      // 前面に出したトーストホストと、パネルから開いた Radix のレイヤーはこのポータルルートを共有しており、サーフェスの横でも操作可能なままにする。
       if (portalRoot?.contains(target)) return;
       surface.focus();
     };
@@ -11616,6 +12373,11 @@ export function App({
         // owns this node now: it recorded the node as already hidden, so its
         // own unlock will not restore it, and restoring now would expose the
         // app behind the open modal. Wait for the lock's marker to drop.
+        //
+        // 日本語
+        // Radix の hideOthers ロック（サーフェスの上に開いた DialogShell）が今このノードを所有している: ロックはこのノードを「既に隠れていた」と記録したので、
+        // 自分のアンロック時には元に戻さない。ここで戻すと開いたモーダルの背後のアプリが露出してしまう。ロックのマーカーが外れるまで待つ。
+        // 【補足】MutationObserver は DOM 属性の変化を監視する標準 API。data-aria-hidden 属性が消えた時点で復元処理を行う。
         const observer = new MutationObserver(() => {
           if (element.hasAttribute('data-aria-hidden')) return;
           observer.disconnect();
@@ -11655,6 +12417,10 @@ export function App({
       }
       // Radix's drawer loop only sees light DOM, so own Tab before it can
       // wrap from the filter past the file tree's shadow-root rows.
+      //
+      // 日本語
+      // Radix のドロワーのループ処理は通常の DOM（light DOM）しか見ないので、フィルタからファイルツリーの Shadow Root 内の行を飛び越えて
+      // 折り返される前に、Tab をこちらで処理する。
       if (useFloatingArtifactPanel) {
         const index = candidates.indexOf(focused as HTMLElement);
         const next =
@@ -11691,6 +12457,13 @@ export function App({
   // capture-phase dismiss listener and restore it before the event reaches
   // the focused input, mirroring DialogShell.preserveImeEscape. The docked
   // fullscreen branch is covered by the window handler's IME guard.
+  //
+  // 日本語
+  // ドロワーの Radix の閉じる処理（dismiss layer）は `event.key === 'Escape'` しか確認しない（isComposing のガードがない）。
+  // そのためパネル内の入力欄で日本語入力などの変換中（IME composition）に Escape で変換を取り消すと、ドロワーまで閉じてしまい、
+  // しかも preventDefault でネイティブの取り消しが飲み込まれる。キャプチャ段階の閉じる処理に対してはキーを隠し、
+  // フォーカス中の入力欄にイベントが届く前に元に戻す（DialogShell.preserveImeEscape と同じ手法）。
+  // ドッキングの全画面の分岐は、ウィンドウハンドラの IME ガードで対応済み。
   useEffect(() => {
     if (!artifactPanelOpen || !useFloatingArtifactPanel) return;
     const preserveImeEscape = (event: KeyboardEvent) => {
@@ -11720,6 +12493,7 @@ export function App({
     };
   }, [artifactPanelOpen, useFloatingArtifactPanel]);
   // Sessions to seed the split view with (e.g. the selection from the overview).
+  // 分割ビューの初期表示に使うセッション（例: Overview での選択）。
   const [splitSessionIds, setSplitSessionIds] = useState<string[]>([]);
   const [outerSplitPanePending, setOuterSplitPanePending] = useState(false);
   const handleSplitPendingPanesChange = useCallback(
@@ -11731,11 +12505,18 @@ export function App({
   // coming (URL deep link, per-tab sessionStorage, or controlled prop). The
   // pane-tab reclaim below must wait for it: at restore-commit time
   // mainView/splitSessionIds are still their useState initials.
+  //
+  // 日本語
+  // 分割の初期化処理が、分割ビューが来るかどうか（URL のディープリンク、タブごとの sessionStorage、または制御 prop）を決めるまで false。
+  // 下のペイン紐付きタブの回収はこれを待つ必要がある: 復元のコミット時点では mainView/splitSessionIds はまだ useState の初期値のため。
   const [splitViewSettled, setSplitViewSettled] = useState(false);
   const splitViewSettledRef = useRef(splitViewSettled);
   splitViewSettledRef.current = splitViewSettled;
   // Latest pane list, readable from the shrink-close effect without making it a
   // dependency (it changes on every pane add/remove).
+  //
+  // 日本語
+  // 最新のペイン一覧。縮小で閉じる effect から、依存配列に入れずに読めるようにする（ペインの追加/削除のたびに変わるため）。
   const splitSessionIdsRef = useRef<string[]>(splitSessionIds);
   const splitClassificationGenerationRef = useRef(0);
   const artifactLibraryJumpGenRef = useRef(0);
@@ -11744,6 +12525,9 @@ export function App({
   );
   // Generation recorded when the latest classification started; differs from
   // the live generation only while a superseded classification is in flight.
+  //
+  // 日本語
+  // 最新の分類（classification）開始時に記録した世代。置き換えられた古い分類が実行中の間だけ、ライブの世代と異なる値になる。
   const splitClassificationStartGenerationRef = useRef(0);
   // Publish/clear contract: a pending open is published when a classification
   // starts (beginSplitClassification) and cleared when that generation settles
@@ -11752,6 +12536,11 @@ export function App({
   // cancel a pending selection. Do not clear it on the controlled effect's
   // early returns: merging into a not-yet-classified controlled request is
   // intended.
+  //
+  // 日本語
+  // 公開/クリアの約束事: 保留中のオープンは分類開始時（beginSplitClassification）に公開され、その世代が確定したとき（settlePendingSplitOpen）にクリアされる。
+  // 有効なのは、その世代がライブの splitClassificationGenerationRef と等しい間だけ。画面遷移はこの ref を増やして保留中の選択をキャンセルする。
+  // 制御 effect の早期 return ではクリアしないこと: まだ分類されていない制御リクエストへマージするのは意図した動作。
   const pendingSplitOpenRef = useRef<{
     generation: number;
     sessionIds: string[];
@@ -11761,6 +12550,11 @@ export function App({
   // and the real splitSessionIds is not handed over. Written and cleared
   // alongside pendingSplitOpenRef; surfaced only while its generation is the
   // live one (navigation invalidates it the same way it supersedes the ref).
+  //
+  // 日本語
+  // ライブの保留中オープンの ID を state に写したもの。mainView がまだ 'split' でなく、本物の splitSessionIds も渡されていない
+  // オープン途中の期間に、サイドバーが無効状態やタイトルを描画できるようにする。pendingSplitOpenRef と一緒に書き込み/クリアされ、
+  // 世代がライブのものである間だけ表示に使う（遷移は ref を置き換えるのと同じ方法でこれを無効化する）。
   const [pendingSplitPaneIds, setPendingSplitPaneIds] = useState<{
     generation: number;
     sessionIds: string[];
@@ -11777,6 +12571,9 @@ export function App({
   }, [closeUsageTabs, splitSessionIds]);
   // Signature of the pane-bound usage tabs, so the sweep below re-runs when
   // restoration lands them even if no other dependency moves.
+  //
+  // 日本語
+  // ペイン紐付きの使用量タブのシグネチャ。他の依存値が変わらなくても、復元でタブが入ってきたら下の一掃処理が再実行されるようにする。
   const paneBoundUsageTabsSignature = useMemo(
     () =>
       artifactPanelTabs
@@ -11793,6 +12590,10 @@ export function App({
   // split bootstrap has settled: deciding at restore-commit time reads
   // mainView/splitSessionIds before the split lands, dropping tabs whose
   // panes arrive a moment later — and the drop is written back to storage.
+  //
+  // 日本語
+  // ストレージから復元したペイン紐付きの使用量タブは、分割の初期化が確定してから回収する: 復元のコミット時点で判定すると、
+  // 分割が反映される前の mainView/splitSessionIds を読んでしまい、少し後に来るペインのタブを削除し、しかもその削除がストレージに書き戻されてしまう。
   useEffect(() => {
     if (!splitViewSettled || artifactPanelRestoring) return;
     if (mainView === 'split') {
@@ -11829,6 +12630,10 @@ export function App({
   // Settings and Daemon Status are shown as an in-place panel that replaces the
   // chat view (message list + composer), not as a modal overlay. Only one may be
   // active at a time; null means the normal chat view is shown.
+  //
+  // 日本語
+  // Settings と Daemon Status は、チャット画面（メッセージ一覧 + 入力欄）を置き換えるその場のパネルとして表示され、モーダルではない。
+  // 同時にアクティブにできるのは 1 つだけ。null は通常のチャット画面を表示中であることを意味する。
   const [activePanel, setActivePanel] = useState<
     | 'settings'
     | 'status'
@@ -11889,6 +12694,11 @@ export function App({
   // Control QR popover). Cleared on any panel close/switch, not just
   // closePanel — several paths call setActivePanel directly (approval
   // overlay auto-close, openScheduledTasks, openSplitView, ...).
+  //
+  // 日本語
+  // Settings パネルのディープリンク先（例: Local Control の QR ポップオーバーからの 'Daemon'）。closePanel だけでなく、
+  // パネルを閉じる/切り替えるすべての場面でクリアする。複数の経路（承認オーバーレイによる自動クローズ、openScheduledTasks、openSplitView など）が
+  // setActivePanel を直接呼ぶため。
   const [settingsInitialCategory, setSettingsInitialCategory] = useState<
     string | undefined
   >(initialConnectionsSettingsCategory);
@@ -11926,6 +12736,10 @@ export function App({
     // navigation supersedes it; bumping here would silently kill the in-flight
     // classification the click just began, so cancellation (the bump) is
     // skipped while a pending open is live. The teardown below still runs.
+    //
+    // 日本語
+    // サイドバーから始まった最初のオープンは、遷移で置き換えられるまでライブの世代を所有する。ここで世代を増やすと、クリックが始めたばかりの
+    // 実行中の分類を黙って殺してしまうので、保留中のオープンが生きている間はキャンセル（世代の増加）を省略する。下の後始末は引き続き実行される。
     if (
       pendingSplitOpenRef.current?.generation !==
       splitClassificationGenerationRef.current
@@ -12000,6 +12814,11 @@ export function App({
   // one closes the other. Without this, opening Scheduled Tasks then Daemon
   // Status left the panel rendered behind the Scheduled Tasks overlay, looking
   // like the button did nothing.
+  //
+  // 日本語
+  // Settings/Status パネル（activePanel）と Scheduled Tasks 画面（mainView）は互いに排他的な全面表示。後者は position:absolute のオーバーレイで
+  // 前者を覆ってしまうため、一方を開いたら他方を閉じる。これがないと Scheduled Tasks を開いた後に Daemon Status を開いたとき、
+  // パネルが Scheduled Tasks のオーバーレイの背後に描画され、ボタンが何もしなかったように見えてしまう。
   const openPanel = useCallback(
     (
       panel:
@@ -12031,6 +12850,10 @@ export function App({
     // deep link — the URL-sync removal branch only fires when the feature is
     // disabled, and a stale deep link would reopen the cockpit on reload or
     // Forward navigation instead of the view actually on screen.
+    //
+    // 日本語
+    // showChat を経由させ、コックピットを離れるときに ?view=cockpit のディープリンクを外す。URL 同期の削除分岐は機能が無効のときしか動かないので、
+    // 古いディープリンクが残るとリロードや「進む」で、実際に表示中の画面ではなくコックピットが再び開いてしまう。
     if (!navigationRef.current) showChat();
     setMainView('scheduledTasks');
     navigationRef.current?.openPage('scheduled-tasks');
@@ -12054,6 +12877,7 @@ export function App({
     splitClassificationGenerationRef.current += 1;
     setActivePanel(null);
     // See openScheduledTasks: leaving the cockpit must strip its deep link.
+    // openScheduledTasks を参照: コックピットを離れるときはディープリンクを外す必要がある。
     if (!navigationRef.current) showChat();
     setMainView('goals');
     navigationRef.current?.openPage('goals');
@@ -12062,12 +12886,16 @@ export function App({
     splitClassificationGenerationRef.current += 1;
     setActivePanel(null);
     // See openScheduledTasks: leaving the cockpit must strip its deep link.
+    // openScheduledTasks を参照: コックピットを離れるときはディープリンクを外す必要がある。
     if (!navigationRef.current) showChat();
     setMainView('prWatches');
     navigationRef.current?.openPage('pr-watches');
   }, [showChat]);
   // A daemon that stops listing watches (another daemon behind the same
   // origin) leaves no page to show.
+  //
+  // 日本語
+  // 監視一覧を出さなくなった daemon（同じオリジンの背後の別 daemon）では、表示する画面がなくなる。
   useEffect(() => {
     if (
       mainView === 'prWatches' &&
@@ -12127,6 +12955,11 @@ export function App({
   // rendered state. Toggles issued there must rewrite the unchanged
   // preference rather than toggle it, or a visually no-op keypress flips the
   // stored value (and a stored `true` can never be reached again).
+  //
+  // 日本語
+  // 分割ビューの自動折りたたみ帯では、表示状態を決めるのはユーザーではなく自動折りたたみ。そこで発行されたトグルは設定を反転させるのではなく、
+  // 変わっていない設定値を書き直さなければならない。そうしないと見た目上何も起きないキー操作で保存値が反転してしまう
+  // （そして保存値 `true` には二度と到達できなくなる）。
   const splitFoldedSidebar =
     mainView === 'split' && !splitSidebarHasRoom && !mobileDrawerOpen;
   splitFoldedSidebarRef.current = splitFoldedSidebar;
@@ -12135,11 +12968,20 @@ export function App({
   // Keyboard toggles and dock breakpoints must read this expression, not the
   // raw state, or they silently invert the stored preference while the
   // auto-fold owns the screen.
+  //
+  // 日本語
+  // サイドバーが実際に描画する折りたたみ値: 分割ビューの自動折りたたみとモバイルのドロワーが、永続化された設定より優先される。
+  // キーボードのトグルやドックのブレークポイントは生の state ではなくこの式を読む必要がある。そうしないと、自動折りたたみが画面を
+  // 支配している間に保存値を黙って反転させてしまう。
   const sidebarCollapsedEffective =
     (sidebarCollapsed || splitFoldedSidebar) && !mobileDrawerOpen;
   // One compact-chrome signal for the whole shell: the sidebar drawer chrome
   // and the empty-chat welcome layout both key off it, so they cannot split
   // when an embedded container disagrees with the viewport.
+  //
+  // 日本語
+  // シェル全体で 1 つのコンパクト表示シグナル: サイドバーのドロワー表示と空チャットのウェルカムレイアウトの両方がこれを基準にするので、
+  // 埋め込みコンテナの幅とビューポートの幅が食い違っても両者がばらばらになることはない。
   const compactShell =
     sidebarLayoutWidth !== undefined && sidebarLayoutWidth <= 760;
   useLayoutEffect(() => {
@@ -12164,11 +13006,16 @@ export function App({
       // The compact welcome layout only anchors its group to the bottom of the
       // reserved box while the keyboard actually occludes the viewport, so the
       // unoccluded welcome state keeps its vertical centring.
+      //
+      // 日本語
+      // コンパクトなウェルカムレイアウトは、キーボードが実際にビューポートを覆っている間だけグループを確保領域の下端に寄せる。
+      // 覆われていないウェルカム状態では縦方向の中央揃えを保つ。
       root.toggleAttribute('data-visual-viewport-occluded', inset > 0);
     };
     updateInset();
     viewport.addEventListener('resize', updateInset);
     // Safari changes offsetTop while scrolling or revealing browser chrome.
+    // Safari はスクロール中やブラウザの UI が現れたときに offsetTop を変える。
     viewport.addEventListener('scroll', updateInset);
     window.addEventListener('resize', updateInset);
     return () => {
@@ -12218,6 +13065,10 @@ export function App({
     // Closing a panel returns to the chat. Keep a still-valid current
     // section — an explicit Home choice or the Channels column the opened
     // conversation came from — and only drop sections whose feature is gone.
+    //
+    // 日本語
+    // パネルを閉じるとチャットに戻る。まだ有効な現在のセクション（明示的に選んだ Home や、開いた会話の元の Channels 列）は保ち、
+    // 機能が無くなったセクションだけを外す。
     if (activePanel === null) {
       setSidebarSection((current) => {
         if (current === 'channels') {
@@ -12268,6 +13119,11 @@ export function App({
   // the composer has no bold formatting, so nothing competes for the
   // binding. Phone-width layouts render the sidebar as a drawer, so the
   // shortcut toggles that instead of the collapsed rail.
+  //
+  // 日本語
+  // #5074: Cmd+B / Ctrl+B でセッションサイドバーを切り替える。エディタの慣習（VS Code など）に合わせたもの。
+  // どの要素にフォーカスがあっても動作する（入力欄には太字書式がないので、このキーを奪い合う機能がない）。
+  // スマートフォン幅のレイアウトではサイドバーはドロワーとして描画されるので、折りたたみレールではなくドロワーを切り替える。
   useEffect(() => {
     if (!sidebarOptions.enabled) return undefined;
     const onKey = (e: KeyboardEvent) => {
@@ -12279,6 +13135,11 @@ export function App({
       // the sidebar yanked around while the user is typing, matching the
       // codebase's isEditableTarget convention. Shadow-DOM portal hosts
       // retarget the event to the host element, so resolve the real target.
+      //
+      // 日本語
+      // 入力欄ではエディタの慣習の動作を保つ（VS Code はエディタにフォーカスがあってもサイドバーを切り替える）。一方、その他の編集可能な要素
+      // （サイドバー検索、セッション名変更、設定の入力欄）では、入力中にサイドバーが動いてはならない（コードベースの isEditableTarget の慣習に合わせる）。
+      // Shadow DOM のポータルホストではイベントがホスト要素に置き換えられるので、実際の対象を取り出す。
       const target = (e.composedPath()[0] ?? e.target) as HTMLElement | null;
       if (
         isEditableTarget(target) &&
@@ -12291,6 +13152,11 @@ export function App({
       // functions (React purity contract — mirrors the hamburger handler),
       // which is why this effect re-binds on state changes: the listener
       // closure must stay fresh.
+      //
+      // 日本語
+      // すべての state 更新は updater 関数の外で順番に発行する（React の純粋性の約束。ハンバーガーのハンドラと同じ）。
+      // そのためこの effect は state が変わるたびにリスナーを付け直す: リスナーのクロージャを常に最新に保つ必要があるため。
+      // 【補足】setState((prev) => ...) の updater 関数は純粋であるべきで、その中で別の setState を呼ぶのは避ける、という React の規約。
       if (
         forceMobileDrawer ||
         (sidebarLayoutWidth ?? window.innerWidth) <= 760
@@ -12298,6 +13164,9 @@ export function App({
         // A forced drawer on a wide viewport still belongs to the drawer
         // path: collapsing the rail underneath the overlay would look like
         // a no-op to the user.
+        //
+        // 日本語
+        // 広いビューポートで強制表示されたドロワーも、ドロワーの経路として扱う: オーバーレイの下でレールを折りたたんでも、ユーザーには何も起きないように見えるため。
         if (mobileDrawerOpen) {
           setMobileDrawerOpen(false);
           setForceMobileDrawer(false);
@@ -12366,6 +13235,9 @@ export function App({
               true)) ||
           // An explicit scheduled-tasks opening can also come from the task
           // surfaces, not only a primary navigation entry.
+          //
+          // 日本語
+          // スケジュールタスクの明示的なオープンは、主要ナビゲーション項目だけでなくタスク関連の画面からも来ることがある。
           (page === 'scheduled-tasks' &&
             projectFeaturesAvailable &&
             visibleNavigationPage === page));
@@ -12440,6 +13312,13 @@ export function App({
   // are still in flight when their open is cancelled by navigation are
   // dropped at the next begin (see beginSplitClassification), so a re-open
   // never waits on the cancelled open's classification.
+  //
+  // 日本語
+  // ID ごとの分割判定（classification）のメモ化。保留中にマージして開き直すときは、既に判定済み（実行中または確定済み）の ID を再取得してはならない。
+  // 一時的な失敗は削除して、再試行で判定し直せるようにする。メモは sanitizeSplitSessionIds が作り直されるのと同じ識別子でクリアされるので、
+  // daemon を切り替えても前の接続先の答えを再利用することはない。オープンが遷移でキャンセルされた時点でまだ実行中のエントリは、
+  // 次の開始時（beginSplitClassification 参照）に削除されるので、開き直しがキャンセル済みオープンの判定を待ち続けることはない。
+  // 【補足】Map の値に Promise を入れておくことで、同じ ID への同時リクエストを 1 回の通信にまとめている（in-flight の重複排除）。
   const splitSessionClassificationRef = useRef<
     Map<string, { promise: Promise<SplitSessionOutcome>; settled: boolean }>
   >(new Map());
@@ -12457,6 +13336,7 @@ export function App({
         )
       ) {
         // Capability-absent fast path: every id is eligible, nothing to cache.
+        // 機能（capability）がない場合の高速経路: すべての ID が対象になるので、キャッシュするものはない。
         return Promise.resolve('workspace');
       }
       const outcome = workspace.client.getStandaloneSession(sessionId).then(
@@ -12481,6 +13361,11 @@ export function App({
   // un-settles the split view so pane-bound reclaim waits for the decision.
   // A pending open already superseded by navigation drops its still-in-flight
   // classifications (see below). Returns the new generation.
+  //
+  // 日本語
+  // 分割判定の開始時に保留中のオープンを公開する: 世代 ref を増やし、要求された ID をライブの保留中オープンとして記録し、
+  // 分割ビューを未確定に戻して、ペイン紐付きタブの回収が判定を待つようにする。
+  // 既に遷移で置き換えられた保留中オープンは、まだ実行中の判定を削除する（下記参照）。新しい世代を返す。
   const beginSplitClassification = useCallback(
     (requested: readonly string[]) => {
       // A pending open that is no longer on the live generation was
@@ -12490,6 +13375,12 @@ export function App({
       // entries. Settled outcomes stay reusable; a live pending open (merged
       // sidebar re-open) keeps its in-flight promises so the merged list
       // doesn't re-classify.
+      //
+      // 日本語
+      // ライブの世代でなくなった保留中オープンは、確定前に遷移で置き換えられたもの: その実行中の判定は孤児になり（daemon 呼び出しが永遠に
+      // 解決しないかもしれない）、新しいオープンがそれを再利用すると止まってしまうので、まだ実行中のエントリを削除する。
+      // 確定済みの結果は再利用可能なまま残す。ライブの保留中オープン（サイドバーからのマージ再オープン）は実行中の Promise を保つので、
+      // マージ後の一覧を再判定しない。
       const supersededPending = pendingSplitOpenRef.current;
       if (
         supersededPending &&
@@ -12512,6 +13403,9 @@ export function App({
       setPendingSplitPaneIds(pending);
       // A new decision is pending: un-settle so reclaim waits for it. The
       // empty-request branch settles without classifying.
+      //
+      // 日本語
+      // 新しい判定が保留中: 回収処理が待つよう未確定に戻す。空リクエストの分岐は判定せずに確定させる。
       if (requested.length > 0) setSplitViewSettled(false);
       return generation;
     },
@@ -12519,6 +13413,9 @@ export function App({
   );
   // Clears the pending open when its generation settles; no-op once a newer
   // generation (or navigation) has superseded it.
+  //
+  // 日本語
+  // その世代が確定したら保留中オープンをクリアする。より新しい世代（または遷移）に置き換えられていれば何もしない。
   const settlePendingSplitOpen = useCallback((generation: number) => {
     if (pendingSplitOpenRef.current?.generation === generation) {
       pendingSplitOpenRef.current = null;
@@ -12550,16 +13447,24 @@ export function App({
   // Open the in-window split view showing 2+ sessions side by side. `splitSessionIds`
   // is the live pane set — SplitView mirrors add/remove back into it via
   // onPanesChange — so it must be preserved across entries, not blindly reset.
+  //
+  // 日本語
+  // 2 つ以上のセッションを横に並べるウィンドウ内分割ビューを開く。`splitSessionIds` はライブのペイン集合で、SplitView が onPanesChange 経由で
+  // 追加/削除を書き戻すので、入るたびに無条件にリセットせず保持しなければならない。
   const openSplitView = useCallback(
     (sessionIds?: readonly string[]) => {
       if (!projectFeaturesAvailable) {
         // No classification can start past this guard, so the split decision
         // is final here: settle so pane-bound reclaim is not stranded.
+        //
+        // 日本語
+        // このガードより先では判定を始められないので、分割の判定はここで確定: 確定させてペイン紐付きタブの回収が取り残されないようにする。
         setSplitViewSettled(true);
         return;
       }
       setActivePanel(null);
       // See openScheduledTasks: leaving the cockpit must strip its deep link.
+      // openScheduledTasks を参照: コックピットを離れるときはディープリンクを外す必要がある。
       showChat();
       const requested = Array.from(
         new Set((sessionIds ?? []).filter(Boolean)),
@@ -12589,6 +13494,9 @@ export function App({
         if (splitClassificationGenerationRef.current !== generation) {
           // Superseded: settle only when no newer classification started,
           // otherwise the newer one owns the decision.
+          //
+          // 日本語
+          // 置き換えられた: より新しい判定が始まっていない場合だけ確定させる。始まっていればその新しい方が判定を担う。
           if (
             splitClassificationStartGenerationRef.current !==
             splitClassificationGenerationRef.current
@@ -12601,6 +13509,9 @@ export function App({
         if (result.transientFailures.length > 0) {
           // A named session was lost to a transient (non-404) classification
           // error: say so instead of opening a partial split silently.
+          //
+          // 日本語
+          // 指定されたセッションが一時的な（404 以外の）判定エラーで失われた: 黙って一部だけの分割を開くのではなく、その旨を通知する。
           pushToast('info', t('session.splitAddFailed'));
         }
         if (result.kept.length === 0) {
@@ -12635,6 +13546,10 @@ export function App({
   // The pane list a fresh split seeds with when the user picks no explicit
   // sessions: the current session, but only in a workspace context — a
   // standalone/live session is its own pane and must not be duplicated.
+  //
+  // 日本語
+  // ユーザーが明示的にセッションを選ばなかったときに、新しい分割の初期ペインとする一覧: 現在のセッション。ただしワークスペースのコンテキスト内の
+  // 場合だけ。スタンドアロン/Live のセッションはそれ自体が独立したペインなので重複させてはならない。
   const splitSeedIds = useCallback(
     () =>
       workspaceContextActive && connection.sessionId
@@ -12689,6 +13604,10 @@ export function App({
       // A terminal capabilities error means no classification can start, so
       // the split decision is final here; a merely pending load must not
       // settle, or the latch would license the premature drop it prevents.
+      //
+      // 日本語
+      // capabilities の取得が最終的にエラーになったなら判定は始められないので、分割の判定はここで確定。単に読み込み中なだけなら確定させてはならない。
+      // 確定させると、このラッチ（latch: 一度立てたら戻さないフラグ）が防ぐはずの早すぎる削除を許してしまう。
       if (workspace.status === 'error') setSplitViewSettled(true);
       return;
     }
@@ -12714,6 +13633,9 @@ export function App({
       if (result.transientFailures.length > 0) {
         // A named session was lost to a transient (non-404) classification
         // error: say so instead of opening a partial split silently.
+        //
+        // 日本語
+        // 指定されたセッションが一時的な（404 以外の）判定エラーで失われた: 黙って一部だけの分割を開くのではなく、その旨を通知する。
         pushToast('info', t('session.splitAddFailed'));
       }
       const kept = result.kept;
@@ -12762,6 +13684,7 @@ export function App({
       if (!isLargeScreen || !projectFeaturesAvailable) return;
       const pending = pendingSplitOpenRef.current;
       // Only merge an opening request that navigation has not superseded.
+      // 遷移で置き換えられていないオープン要求だけをマージする。
       const previous =
         pending?.generation === splitClassificationGenerationRef.current
           ? pending.sessionIds
@@ -12797,6 +13720,9 @@ export function App({
   );
   // `/send` targets: trusted workspaces, which are the ones that can run.
   // Kept by content so an equivalent list refresh keeps the composer props.
+  //
+  // 日本語
+  // `/send` の送り先: 信頼済みワークスペース（実行可能なのはそれだけ）。内容で比較して保持するので、同等の一覧が再取得されても入力欄の props は変わらない。
   const sendWorkspacesRef = useRef<DaemonWorkspaceCapability[]>([]);
   const nextSendWorkspaces = ordinaryWorkspaces.filter(
     (entry) => entry.trusted,
@@ -12817,6 +13743,9 @@ export function App({
   const sendWorkspaces = sendWorkspacesRef.current;
   // The workspace a `/send` being typed targets, so its sessions can be
   // offered for `--session-id`.
+  //
+  // 日本語
+  // 入力中の `/send` が対象とするワークスペース。そのセッションを `--session-id` の候補として出すために使う。
   const [sendCompletionCwd, setSendCompletionCwd] = useState<string>();
   const sendSessionsQuery = useMemo<SessionCatalogQuery | undefined>(
     () =>
@@ -12902,6 +13831,7 @@ export function App({
           ? resolveSendWorkspace(sendWorkspaces, named)
           : connection.workspaceCwd;
         // Only a workspace it knows; a half-typed name lists nothing.
+        // 既知のワークスペースだけ。入力途中の名前では何も一覧しない。
         next =
           (!lockedWorkspaceCwd || cwd === lockedWorkspaceCwd) &&
           (cwd === connection.workspaceCwd ||
@@ -13024,13 +13954,21 @@ export function App({
   // Stable so SplitView's onExit-dependent effect (auto-exit on last pane
   // close) doesn't re-fire on every App re-render. Back from the split returns
   // to the Session Overview — the hub the split is launched from.
+  //
+  // 日本語
+  // 参照を安定させ、SplitView の onExit に依存する effect（最後のペインを閉じたら自動で抜ける）が App の再描画のたびに再発火しないようにする。
+  // 分割から戻ると Session Overview（分割を起動する起点）に戻る。
   const handleSplitExit = useCallback(() => {
     splitClassificationGenerationRef.current += 1;
     notifyControlledSplitClose();
     // The user left the split of their own accord, so a refresh must not bring
     // it back. (A shrink-fold is transient and deliberately doesn't clear it.)
+    //
+    // 日本語
+    // ユーザーが自分の意思で分割を抜けたので、リロードで復活させてはならない。（縮小による折りたたみは一時的なので、意図的にクリアしない。）
     clearSplitSessions();
     // Explicit exit also cancels any pending shrink-fold restore.
+    // 明示的に抜けた場合は、保留中の縮小折りたたみからの復元もキャンセルする。
     splitFoldedByShrinkRef.current = false;
     openPanel('sessions');
   }, [notifyControlledSplitClose, openPanel]);
@@ -13040,6 +13978,9 @@ export function App({
   }, [openPanel]);
   // Built-in pane actions follow the same opt-ins as the chat header.
   // Hosts can override via `renderPaneHeaderActions` to replace or extend it.
+  //
+  // 日本語
+  // 組み込みのペイン操作はチャットヘッダーと同じオプトインに従う。ホストは `renderPaneHeaderActions` で置き換えや拡張ができる。
   const defaultPaneHeaderActions = useCallback<PaneHeaderActionsRenderer>(
     ({ sessionId, sessionActions }) => (
       <>
@@ -13096,6 +14037,10 @@ export function App({
   // A `?split=a,b` URL (opened in a new tab from the overview) enters the split
   // view with those sessions on load. Consume the param once so a later reload
   // or exit doesn't force the split back on.
+  //
+  // 日本語
+  // `?split=a,b` 付きの URL（Overview から新しいタブで開いたもの）は、読み込み時にそれらのセッションで分割ビューに入る。
+  // パラメータは一度だけ消費し、後のリロードや終了時に分割が強制的に戻らないようにする。
   useEffect(() => {
     if (!workspace.capabilities || splitBootstrapHandledRef.current) return;
     splitBootstrapHandledRef.current = true;
@@ -13113,6 +14058,10 @@ export function App({
     // refresh, when one was persisted for this tab. sessionStorage is per-tab,
     // so a fresh tab (or a controlled host, which owns its own lifecycle)
     // restores nothing.
+    //
+    // 日本語
+    // `?split=` のディープリンクがない場合: このタブで永続化されていれば、リロード前のウィンドウ内分割を復元する。
+    // sessionStorage はタブごとなので、新しいタブ（あるいは独自にライフサイクルを持つ制御ホスト）では何も復元しない。
     if (externalSplitControlled) return;
     const saved = loadSplitSessions();
     if (saved.length > 0) {
@@ -13125,6 +14074,11 @@ export function App({
   // active view, so a refresh restores exactly these panes. Not written when the
   // split is merely folded by a shrink (mainView flips to 'chat' transiently) —
   // the saved set is kept so growing back, or refreshing mid-fold, still restores.
+  //
+  // 日本語
+  // 分割がアクティブな画面の間、ライブの分割セッション集合をタブごとのストレージに写し、リロードでちょうどそのペインが復元されるようにする。
+  // 縮小で一時的に折りたたまれただけ（mainView が一時的に 'chat' になる）のときは書き込まない。保存済みの集合を残すことで、
+  // 幅が戻ったときや折りたたみ中のリロードでも復元できる。
   useEffect(() => {
     if (externalSplitControlled) return;
     if (mainView === 'split' && splitSessionIds.length > 0) {
@@ -13136,16 +14090,30 @@ export function App({
   // breakpoint restores it, so a transient resize is lossless. When a shrink
   // folds the split, its panes unmount and take keyboard focus with them; flag
   // the composer to be refocused once the chat is shown again.
+  //
+  // 日本語
+  // ビューポートが大画面のブレークポイントより狭くなったら、分割ビューを折りたたむ。破棄ではなく折りたたみなので、ブレークポイントを超えて
+  // 広がれば復元され、一時的なサイズ変更で情報は失われない。縮小で分割が折りたたまれるとペインがアンマウントされてキーボードフォーカスも失われるので、
+  // チャットが再表示されたら入力欄にフォーカスを戻すようフラグを立てる。
   const focusComposerAfterSplitCloseRef = useRef(false);
   // True while the split view is only *temporarily* folded away because the
   // container is narrower than the large-screen breakpoint. Growing back past the
   // breakpoint restores it, so a transient resize doesn't drop the user's panes.
+  //
+  // 日本語
+  // コンテナが大画面のブレークポイントより狭いために、分割ビューが「一時的に」折りたたまれている間 true。ブレークポイントを超えて広がれば
+  // 復元されるので、一時的なサイズ変更でユーザーのペインが失われない。
   const splitFoldedByShrinkRef = useRef(false);
   // The manual title an armed `/clear` carries into the next created session
   // (consumed by the deferred creation in ensureSessionForPrompt). Session
   // binding outside the carry flow — sidebar navigation, workspace switches,
   // the shrink-fold landing, workspace-resolver creation — must discard it,
   // or a cleared title resurfaces on an unrelated session's successor.
+  //
+  // 日本語
+  // 有効化された `/clear` が次に作るセッションへ持ち越す手動タイトル（ensureSessionForPrompt の遅延作成で消費される）。
+  // 持ち越しの流れ以外のセッション結び付け（サイドバーでの移動、ワークスペース切り替え、縮小折りたたみ後の着地、ワークスペース解決による作成）では
+  // 破棄しなければならない。そうしないと、クリアしたはずのタイトルが無関係なセッションの後継に再び現れてしまう。
   const pendingManualTitleRef = useRef<{ displayName: string } | undefined>(
     undefined,
   );
@@ -13154,6 +14122,10 @@ export function App({
       // Grew back above the breakpoint: restore a split that a shrink folded
       // away. Standalone/uncontrolled only — a controlled host owns its split
       // lifecycle and re-opens it itself.
+      //
+      // 日本語
+      // ブレークポイントを超えて広がった: 縮小で折りたたまれた分割を復元する。スタンドアロン/非制御の場合だけ。制御ホストは分割のライフサイクルを
+      // 自分で持ち、自分で開き直す。
       if (splitFoldedByShrinkRef.current && !activePanel) {
         splitFoldedByShrinkRef.current = false;
         if (!externalSplitControlled && splitSessionIdsRef.current.length > 0) {
@@ -13170,6 +14142,10 @@ export function App({
       // grows back, so a transient shrink is lossless. The chat's own connection
       // (its session, git branch, URL, …) is left untouched — restoring the
       // split, or dropping back to that chat, is exactly what it was before.
+      //
+      // 日本語
+      // 破棄せず折りたたむ: 画面が広がったら同じ分割を復元するよう記録し、一時的な縮小で情報を失わないようにする。チャット自身の接続
+      // （セッション、git ブランチ、URL など）には手を付けない。分割の復元も、そのチャットへの戻りも、元の状態そのものになる。
       if (!externalSplitControlled) {
         splitFoldedByShrinkRef.current = true;
         // …except when the chat has no session of its own — the common case
@@ -13180,11 +14156,22 @@ export function App({
         // (which would wipe its git branch / change the session+URL it drops
         // back to). Best-effort: a load failure (e.g. a non-primary-workspace
         // pane the single connection can't own) just leaves the empty chat.
+        //
+        // 日本語
+        // …ただし、チャット自身がセッションを持たない場合は例外。これは Session Overview や `?split=a,b` リンクから分割に入った場合によくある。
+        // 単に折りたたむとユーザーは空の「新規チャット」に取り残されるので、代わりに分割の最初（一番左）のペインに着地する。
+        // *空の* チャットの場合に限定しているので、既にセッションを持つチャットの向き先を変えることはない（変えると git ブランチが消えたり、
+        // 戻り先のセッションや URL が変わってしまう）。ベストエフォート: 読み込みに失敗した場合（例: 単一接続では扱えない非プライマリ
+        // ワークスペースのペイン）は空のチャットのままにする。
         const firstPane = splitSessionIdsRef.current[0];
         if (firstPane && !currentSessionIdRef.current) {
           // Landing on a pane is session navigation: discard an armed
           // `/clear` carry so the pane session's lineage never inherits the
           // cleared session's title.
+          //
+          // 日本語
+          // ペインへの着地はセッション移動にあたる: 有効化された `/clear` の持ち越しを破棄し、ペインのセッションの系譜がクリアされたセッションのタイトルを
+          // 引き継がないようにする。
           pendingManualTitleRef.current = undefined;
           artifactLibraryJumpGenRef.current += 1;
           void sessionActions.loadSession(firstPane).catch(() => undefined);
@@ -13202,6 +14189,10 @@ export function App({
   // Land focus in the chat after a shrink-driven split close so keyboard
   // users aren't dropped onto <body> — but not when the chat now shows an
   // approval overlay (it owns the keyboard) or a panel (it manages focus).
+  //
+  // 日本語
+  // 縮小で分割が閉じた後、フォーカスをチャットに移し、キーボード利用者が <body> に取り残されないようにする。ただしチャットが承認オーバーレイ
+  // （キーボードを占有する）やパネル（自分でフォーカスを管理する）を表示している場合は除く。
   useEffect(() => {
     if (mainView !== 'chat' || !focusComposerAfterSplitCloseRef.current) return;
     focusComposerAfterSplitCloseRef.current = false;
@@ -13211,6 +14202,10 @@ export function App({
   // DialogShell's focus trap/restore. Move focus into a panel when it opens (or
   // when switching directly between panels) and back to the chat when it
   // closes, so keyboard users aren't stranded on an element that is hidden.
+  //
+  // 日本語
+  // Settings / Daemon Status パネルはモーダルではなく画面なので、DialogShell のフォーカストラップ/復元を持たない。パネルが開いたとき
+  // （またはパネル間で直接切り替えたとき）にフォーカスをパネル内へ移し、閉じたときにチャットへ戻して、キーボード利用者が非表示の要素に取り残されないようにする。
   const panelBackRef = useRef<HTMLButtonElement | null>(null);
   const panelHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const pluginTabRef = useRef<HTMLButtonElement | null>(null);
@@ -13229,6 +14224,9 @@ export function App({
         // The Workspaces panel renders its own header; the generic Back
         // button (panelBackRef) is excluded for it, so the fallback below
         // would focus nothing.
+        //
+        // 日本語
+        // Workspaces パネルは独自のヘッダーを描画し、汎用の Back ボタン（panelBackRef）は除外されているので、下のフォールバックでは何にもフォーカスできない。
         activePanel === 'workspaces'
       ) {
         panelHeadingRef.current?.focus();
@@ -13241,6 +14239,9 @@ export function App({
       // Covers null→panel and panel→panel: the Back button lives outside the
       // keyed panel body so it survives a switch, but refocus explicitly rather
       // than depending on that DOM coincidence.
+      //
+      // 日本語
+      // null→パネル と パネル→パネル の両方に対応: Back ボタンはキー付きのパネル本体の外にあるので切り替えでも残るが、その DOM 上の偶然に頼らず明示的にフォーカスし直す。
       panelBackRef.current?.focus();
     } else if (prev) {
       // Panel just closed. Return focus to the chat — unless an approval
@@ -13248,6 +14249,11 @@ export function App({
       // drives its own keyboard handling and ToolApproval ignores keys from
       // editable targets, so focusing the composer here would swallow its
       // shortcuts and leave the user unable to respond by keyboard.
+      //
+      // 日本語
+      // パネルが閉じたところ。フォーカスをチャットに戻す。ただし承認オーバーレイがパネルを強制的に閉じた場合は除く（下の effect を参照）:
+      // そのオーバーレイは独自にキーボードを処理し、ToolApproval は編集可能な要素からのキーを無視するので、ここで入力欄にフォーカスすると
+      // ショートカットが飲み込まれ、ユーザーがキーボードで応答できなくなる。
       if (!approvalOverlayActive) {
         focusChatAfterNavigation();
       }
@@ -13257,6 +14263,11 @@ export function App({
       // no panel to return to, so restore chat focus here. (useComposerCore's
       // dialogOpen effect also refocuses on this transition; this keeps the
       // panel focus effect self-contained instead of relying on that.)
+      //
+      // 日本語
+      // 承認のためにパネルが自動で閉じられた（その描画で prev は null に消費され、エディタへのフォーカスは省略された）。今、戻るべきパネルがないまま承認が
+      // 解決したので、ここでチャットのフォーカスを復元する。（useComposerCore の dialogOpen effect もこの遷移でフォーカスし直すが、
+      // パネルのフォーカス effect をそれに頼らず自己完結させるためにここでも行う。）
       focusChatAfterNavigation();
     }
   }, [activePanel, approvalOverlayActive, focusChatAfterNavigation]);
@@ -13267,6 +14278,12 @@ export function App({
   // approvals count — pendingToolApproval/pendingAskUserApproval already gate on
   // canActOnPendingApproval, so a non-owner in a shared session isn't yanked out
   // of Settings by someone else's prompt.
+  //
+  // 日本語
+  // 保留中の承認（ゲートされたツール呼び出しや AskUserQuestion）はチャットのフッターにオーバーレイを描画するが、パネル表示中はフッターが
+  // 非表示（display:none）になっている。放っておくとターンは Settings/Status の背後で、見えるプロンプトもないまま止まってしまう。そこでパネルを閉じて承認を表に出す。
+  // 対象は操作可能な承認だけ: pendingToolApproval/pendingAskUserApproval は既に canActOnPendingApproval で絞り込まれているので、
+  // 共有セッションで所有者でない人が他人のプロンプトによって Settings から追い出されることはない。
   useEffect(() => {
     if (!approvalOverlayActive) return;
     // The approval overlay renders in the chat footer; dismiss anything layered
@@ -13276,6 +14293,12 @@ export function App({
     // is also a security hole: the user could pick "yolo" and silently
     // auto-approve a tool call they never saw (handleSetMode auto-approves
     // pendingApprovalRef.current).
+    //
+    // 日本語
+    // 承認オーバーレイはチャットのフッターに描画される。その上に重なっているもの（パネル自体と、そこから開いた DialogShell のサブダイアログ:
+    // モデル選択、承認モード選択）をすべて閉じ、背景の下に閉じ込められず見えて操作できるようにする。
+    // 承認モード選択を開いたままにするのはセキュリティホールでもある: ユーザーが「yolo」を選ぶと、見てもいないツール呼び出しが黙って自動承認されてしまう
+    // （handleSetMode は pendingApprovalRef.current を自動承認する）。
     if (activePanel) setActivePanel(null);
     if (modelDialogMode) setModelDialogMode(null);
     if (showApprovalModeDialog) setShowApprovalModeDialog(false);
@@ -13286,12 +14309,22 @@ export function App({
     // pane renders its own approval banner, and surfacing them here would
     // need a pending-approval signal plumbed up through SplitView. Escape or
     // the toolbar exits fullscreen and reveals them.
+    //
+    // 日本語
+    // 全画面のアーティファクトパネルはチャットを隠し（display:none + aria-hidden）、承認オーバーレイはチャットのフッター内に描画されるので、
+    // パネルをドック/ドロワーに縮めて承認を表に出す。分割ビューのペインでの承認では意図的にパネルを縮めない: 各ペインが独自の承認バナーを描画しており、
+    // ここで表に出すには保留中承認のシグナルを SplitView 経由で上まで配線する必要があるため。Escape かツールバーで全画面を抜ければ表示される。
     if (artifactPanelFullscreen) setArtifactPanelFullscreen(false);
     // Workflow, Scheduled Tasks, and Goals are full-pane overlays
     // (position:absolute) that cover the chat footer too, so dismiss them for
     // the same reason. The split view is deliberately NOT dismissed: each pane
     // owns and renders its own session's approval, so an approval on the (outer)
     // main session must not yank the user out of the panes they are working in.
+    //
+    // 日本語
+    // Workflow、Scheduled Tasks、Goals はチャットのフッターも覆う全面オーバーレイ（position:absolute）なので、同じ理由で閉じる。
+    // 分割ビューは意図的に閉じない: 各ペインが自分のセッションの承認を所有・描画しているので、（外側の）メインセッションの承認で
+    // ユーザーが作業中のペインから追い出されてはならない。
     if (cockpitViewRequested()) updateCockpitLocation(false, true);
     if (
       mainView === 'cockpit' ||
@@ -13317,6 +14350,12 @@ export function App({
   // keyboard focus to their own safe-default option. Focus handling now lives in
   // ToolApproval/AskUserQuestion (their keyboard handling is focus-scoped), so
   // the app no longer focuses the wrapper element directly.
+  //
+  // 日本語
+  // 各承認オーバーレイが最前面（見えていて覆われていない）かどうか。オーバーレイのコンポーネントはこれを `keyboardActive` として受け取り、
+  // true になったとき（表示時、または覆っていたパネル/ダイアログが閉じたとき）に、自分の安全な既定の選択肢へキーボードフォーカスを移す。
+  // フォーカス処理は ToolApproval/AskUserQuestion 側にある（キーボード処理がフォーカス範囲に限定されている）ので、
+  // アプリはもうラッパー要素に直接フォーカスしない。
   const toolApprovalOverlayVisible =
     !managedMode &&
     pendingToolApproval !== null &&
@@ -13353,6 +14392,7 @@ export function App({
   }, []);
 
   // Extension changes invalidate command suggestions until their next use.
+  // 拡張機能（extension）が変わると、次に使うまでコマンド候補は無効になる。
   const commandsRefreshSessionRef = useRef<string | undefined>(undefined);
   const commandsRefreshRequestRef = useRef(0);
   const [commandsRefreshErrorOwner, setCommandsRefreshErrorOwner] =
@@ -13473,8 +14513,12 @@ export function App({
   const [escapeHintVisible, setEscapeHintVisible] = useState(false);
   // Whether the first Esc has armed a stream cancellation; the composer's send
   // button shows an "Esc again to stop" affordance while true.
+  //
+  // 日本語
+  // 1 回目の Esc でストリームのキャンセルが準備済みかどうか。true の間、入力欄の送信ボタンは「もう一度 Esc で停止」の表示になる。
   const [cancelArmed, setCancelArmed] = useState(false);
   // Which action the pending second Esc would perform, or null when idle.
+  // 保留中の 2 回目の Esc が行う操作。待機中でなければ null。
   const escArmedActionRef = useRef<'cancel' | 'clear' | null>(null);
   const escapeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [tasksDialogMessage, setTasksDialogMessage] =
@@ -13574,6 +14618,11 @@ export function App({
    * Reads the latest connection through the ref so callers get the gate as of
    * call time. Commands and run guards fail closed during Goal hydration;
    * ordinary chat submissions do not consult this gate.
+   *
+   * 日本語
+   * Goal（目標駆動の自動実行）がセッションを所有しているためにローカル操作を保留すべきかどうか。ref 経由で最新の接続を読むので、
+   * 呼び出し時点の判定が得られる。コマンドや実行ガードは Goal の状態読み込み（hydration）中は安全側（fail closed: 拒否）に倒す。
+   * 通常のチャット送信はこの判定を参照しない。
    */
   const isGoalGateBlocked = useCallback(
     () => isGoalGateBlockedFor(connectionRef.current),
@@ -13600,6 +14649,7 @@ export function App({
         }
       } catch {
         // A title refresh must not disrupt the completed conversation.
+        // タイトルの更新が、完了した会話を乱してはならない。
       }
       return;
     }
@@ -13636,6 +14686,7 @@ export function App({
       if (displayName?.trim()) setSessionStatusDisplayName(displayName);
     } catch {
       // The live session_metadata_updated event remains the primary path.
+      // ライブの session_metadata_updated イベントが引き続き主要な経路。
     }
   }, [sessionOwnerGuard, workspace.client]);
   const refreshActiveSessionDisplayNameRef = useRef(
@@ -13760,6 +14811,9 @@ export function App({
   const preparingSessionIdRef = useRef<string | null>(null);
   // The composer source generation that started the pending creation: a
   // different draft (New session bumps the generation) must not reuse it.
+  //
+  // 日本語
+  // 保留中の作成を開始した入力欄の世代番号: 別の下書き（New session で世代が増える）はこれを再利用してはならない。
   const preparingSessionSourceVersionRef = useRef<number | null>(null);
   useEffect(() => {
     if (
@@ -13802,6 +14856,15 @@ export function App({
    * that session is reachable from the composer and may stop being a scratch
    * session, so the effect below forgets it: a later Goal then starts a fresh
    * session rather than landing on top of a conversation.
+   *
+   * 日本語
+   * Goal の作成に失敗した結果、取り残されたセッション。
+   * Goals 画面から Goal を作成すると、新しいセッションを割り当ててからそこに Goal を設定する。daemon のセッションは遅延作成されるので、
+   * 失敗した試行では「セッションは存在するが Goal は設定されていない」状態が残る。
+   * フォームは条件を保持して再試行させる。この ref がないと再試行のたびにそのセッションを放棄して別のセッションを作り、
+   * サイドバーに空のチャットが積み上がってしまう。記録しておけば再試行でそれを再利用できる（セッションを削除することはない）。
+   * 有効なのは Goals 画面がマウントされている間だけ。ユーザーが離れた瞬間、そのセッションは入力欄から到達可能になり、もう使い捨てではなくなる
+   * かもしれないので、下の effect で忘れる: その後の Goal は会話の上に重ねず、新しいセッションで始まる。
    */
   const strandedGoalSessionRef = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -13826,6 +14889,9 @@ export function App({
       workspacesRef.current.find((entry) => entry.primary)?.cwd
     );
   }, []);
+  // 【補足】ensureSessionForPrompt: プロンプト送信時に必要なら daemon セッションを遅延作成し、そのセッション ID を返す。
+  // セッションは「最初のプロンプトを送ったとき」に初めて作られる設計（空の新規チャットを開いただけでは作られない）。
+  // 作成中の Promise を createSessionPromiseRef に保持し、同時に複数の送信が来ても作成は 1 回にまとめる。
   const ensureSessionForPrompt = useCallback(
     (notify?: (id: string) => void, initialTitle?: string) => {
       const currentSessionId = connectionRef.current.sessionId;
@@ -13843,11 +14909,19 @@ export function App({
         // this submission owns a fresh session, not the pending allocation.
         // Fall through to create it; the pending creation keeps running for
         // its own submitter.
+        //
+        // 日本語
+        // 別の下書きの作成が実行中に、新しい下書きが始まった: この送信は保留中の割り当てではなく新しいセッションを所有する。
+        // そのまま進んで作成する。保留中の作成は、元の送信者のために実行を続ける。
       }
       if (currentSessionId) return Promise.resolve(undefined);
       // Chokepoint for !ls / control commands / @-mention runs: refuse the
       // allocation up front while paused instead of paying a doomed create
       // round-trip on a saturated host.
+      //
+      // 日本語
+      // !ls / 制御コマンド / @メンション実行が必ず通る関所（chokepoint）: 停止中は割り当てを最初に拒否し、
+      // 飽和したホストに対して失敗が確実な作成の往復通信をしないようにする。
       if (overloadPausedRef.current && !managedModeRef.current) {
         pushToast(
           'warning',
@@ -13933,6 +15007,9 @@ export function App({
         const draftProviders = connectionRef.current.providers;
         // Reapplying the effective workspace default would save it again,
         // potentially overwriting a different default in user settings.
+        //
+        // 日本語
+        // 実効的なワークスペースの既定値を再適用すると、それを再度保存することになり、ユーザー設定にある別の既定値を上書きしてしまう恐れがある。
         const useWorkspaceDefault =
           !reasoningEffort &&
           draftProviders?.workspaceCwd === catalogWorkspaceCwd &&
@@ -13975,6 +15052,9 @@ export function App({
             ) => {
               // A detached creation never bound the connection: rename
               // through the created client, not the current-session action.
+              //
+              // 日本語
+              // 切り離された（detached）作成は接続を結び付けていない: 現在のセッション用の操作ではなく、作成したクライアント経由で名前を変更する。
               const rename = (displayName: string) =>
                 detachedSession
                   ? detachedSession.updateMetadata({ displayName })
@@ -13999,6 +15079,9 @@ export function App({
                 // The catalog already has a provisional title. Reconcile
                 // through daemon events and reads, since a manual rename can
                 // land while this request is still in flight.
+                //
+                // 日本語
+                // カタログには既に仮のタイトルがある。手動の名前変更がこのリクエストの実行中に届くことがあるので、daemon のイベントと読み取りを通じて整合させる。
                 void createdSession
                   .updateMetadata({ initialDisplayName: initialTitle })
                   .catch(() => {});
@@ -14017,6 +15100,9 @@ export function App({
               draftMaterializedSessionIdRef.current = sessionId;
               // A still-armed /clear carry wins over the fresh prompt title;
               // do not register a provisional title it would have to undo.
+              //
+              // 日本語
+              // まだ有効な /clear の持ち越しタイトルは、新しいプロンプトから作るタイトルより優先される。後で取り消すことになる仮のタイトルは登録しない。
               const carryWillApply =
                 pendingManualTitle !== undefined &&
                 pendingManualTitleRef.current === pendingManualTitle;
@@ -14029,6 +15115,9 @@ export function App({
                   // The carry title is authoritative for this successor; use
                   // it as the provisional name too so no read can publish the
                   // id before the rename lands.
+                  //
+                  // 日本語
+                  // 持ち越しタイトルはこの後継セッションにとって正のタイトル: 仮の名前としても使い、名前変更が反映される前に読み取りが ID を公開してしまわないようにする。
                   sessionCatalogController.setPendingSessionTitle(
                     catalogWorkspaceCwd,
                     sessionId,
@@ -14037,6 +15126,9 @@ export function App({
                 } else if (initialTitle) {
                   // Register the title before notify() so a render triggered
                   // by the callback cannot publish the row first.
+                  //
+                  // 日本語
+                  // notify() より前にタイトルを登録し、コールバックが引き起こした描画が先に行を公開しないようにする。
                   sessionCatalogController.setPendingSessionTitle(
                     catalogWorkspaceCwd,
                     sessionId,
@@ -14063,6 +15155,9 @@ export function App({
             // Worktree/branch state describes the connected session; a
             // detached creation belongs to a session the user left, so it
             // must not overwrite the current session's chips.
+            //
+            // 日本語
+            // ワークツリー/ブランチの状態は接続中のセッションを表す。切り離された作成はユーザーが離れたセッションのものなので、現在のセッションのチップを上書きしてはならない。
             if (!result.detachedSession) {
               if (result.worktree) {
                 setSessionWorktree(result.worktree);
@@ -14074,6 +15169,9 @@ export function App({
             // Clear the pending intent only on success. On failure the
             // composer chip stays in the selected mode so the user knows
             // the intent was not fulfilled and can retry.
+            //
+            // 日本語
+            // 保留中の意図は成功時だけクリアする。失敗時は入力欄のチップが選択したモードのまま残り、意図が実現しなかったことをユーザーが分かり再試行できる。
             setGitModeIntent({ mode: 'current' });
             if (pendingReasoningIntentRef.current === reasoningIntent) {
               setPendingReasoningIntent(undefined);
@@ -14091,6 +15189,9 @@ export function App({
         // One-shot: the picker targets only the *next* new session, so clear
         // it after creation. The next new chat defaults back to the primary
         // workspace unless the user picks one again.
+        //
+        // 日本語
+        // 一度きり: ピッカーは *次の* 新規セッションだけを対象にするので、作成後にクリアする。次の新規チャットは、ユーザーが再度選ばない限りプライマリワークスペースに戻る。
         if (creationSessionContext?.kind === 'workspace') {
           setSelectedWorkspaceCwd(undefined);
         }
@@ -14152,12 +15253,21 @@ export function App({
   // turn_complete effect) don't need dispatchSessionChange in their dep arrays.
   // Without this, an unstable onSessionChange prop would cause those callbacks
   // to be recreated on every render, cascading into downstream effect chains.
+  //
+  // 日本語
+  // 参照が安定したハンドル。useCallback フック（sendPrompt、enqueuePrompt、turn_complete の effect）の依存配列に dispatchSessionChange を入れずに済むようにする。
+  // これがないと、不安定な onSessionChange prop によってそれらのコールバックが毎回作り直され、下流の effect の連鎖に波及する。
+  // 【補足】「最新値を ref に入れて、安定した関数から ref.current を呼ぶ」は React でよく使う手法（latest ref パターン）。
   const dispatchSessionChangeRef = useRef(dispatchSessionChange);
   dispatchSessionChangeRef.current = dispatchSessionChange;
   // Single error-to-toast helper: suppresses aborts, daemon-turn errors and
   // already-dispatched notices before surfacing anything. Declared above
   // sendPrompt / enqueuePrompt so their dep arrays can reference it (a
   // reference below those callbacks would be a TDZ error).
+  //
+  // 日本語
+  // エラー→トースト変換の共通ヘルパー: 中断（abort）、daemon のターンエラー、既に通知済みのものを抑止してから表示する。
+  // sendPrompt / enqueuePrompt の依存配列から参照できるよう、それらより上で宣言する（下で宣言すると TDZ エラーになる）。
   const reportError = useCallback(
     (error: unknown, fallback: string, includeErrorContext = false) => {
       if (isAbortError(error)) return;
@@ -14218,6 +15328,10 @@ export function App({
   // Scheduled-task manual runs already suppress internal target-replacement
   // cancellations before reaching onError; non-cancellation AbortErrors
   // (revalidation failures) and consumed one-shot warnings must stay visible.
+  //
+  // 日本語
+  // スケジュールタスクの手動実行は、内部的な対象差し替えによるキャンセルを onError に届く前に既に抑止している。
+  // キャンセル以外の AbortError（再検証の失敗）や消費済みの一回限りの警告は表示しなければならない。
   const reportScheduledTaskError = useCallback(
     (error: unknown, fallback: string, includeErrorContext = false) => {
       if (isAbortError(error)) {
@@ -14241,6 +15355,10 @@ export function App({
   // the panel archive path and the read-site check so every route that retires
   // a child forgets it the same way; an archived child's load 409s
   // (session_archived), so a surviving binding would trap later clicks.
+  //
+  // 日本語
+  // これらの子を指す詳細の対応付けを削除する。パネルのアーカイブ経路と読み取り側のチェックで共有し、子を退役させるすべての経路が同じ方法で忘れるようにする。
+  // アーカイブ済みの子の読み込みは 409（session_archived）になるので、対応付けが残ると以後のクリックが閉じ込められてしまう。
   const forgetDetailsChildren = useCallback((childIds: ReadonlySet<string>) => {
     if (childIds.size === 0) return;
     const next: StoredDetailsChildren = {};
@@ -14271,6 +15389,10 @@ export function App({
       // Archive through each task's owning workspace runtime: the unscoped
       // route resolves ids against the legacy-primary catalog, where a
       // secondary-Workspace task answers notFound without migrating.
+      //
+      // 日本語
+      // 各タスクの所有ワークスペースのランタイム経由でアーカイブする: スコープなしのルートは ID を旧プライマリのカタログで解決するため、
+      // セカンダリワークスペースのタスクは移行されないまま notFound が返ってしまう。
       const idsByWorkspace = new Map<string | undefined, string[]>();
       for (const sideTask of eligibleTasks) {
         const key = sideTask.workspaceCwd?.trim()
@@ -14327,6 +15449,10 @@ export function App({
           // route 409s session_archived), so drop any details association
           // pointing at it; the next click provisions a fresh child instead
           // of reopening an unloadable one.
+          //
+          // 日本語
+          // アーカイブ済みの子にはもう接続できない（daemon の読み込みルートは 409 session_archived を返す）ので、それを指す詳細の対応付けを削除する。
+          // 次のクリックでは読み込めない子を開き直すのではなく新しい子を作る。
           forgetDetailsChildren(archived);
           setSideTaskCatalogRefreshNonce((nonce) => nonce + 1);
         }
@@ -14442,6 +15568,13 @@ export function App({
     },
     [pushToast, t],
   );
+  // 【補足】sendPrompt: プロンプトを daemon へ送る中心的な関数。おおまかな流れ:
+  // 1. 負荷による停止（overload）や Goal のブロックなど送信可否を確認する。
+  // 2. prepareSubmit / onSubmitBefore（ホストのフック）を呼ぶ。
+  // 3. ensureSessionForPrompt でセッションを確保し、必要なら楽観的なユーザーメッセージをトランスクリプトに追加する。
+  // 4. daemon にプロンプトを送り、受理（admission）されたら in-flight プロンプトとして記録する。
+  // 5. 失敗時はエラーをトースト表示し、リトライ用の状態を整える。
+  // handleSubmit（入力欄の送信）や enqueuePrompt（キュー経由の送信）、スケジュールタスクの手動実行などから呼ばれる。
   const sendPrompt = useCallback(
     async (
       text: string,
@@ -14455,6 +15588,9 @@ export function App({
         // Skips prepareSubmit without daemon retry semantics; used
         // by the failed-prompt retry, whose user message was never
         // recorded.
+        //
+        // 日本語
+        // daemon のリトライの意味付けなしに prepareSubmit を飛ばす。失敗したプロンプトのリトライ（ユーザーメッセージが記録されなかったもの）で使う。
         skipPrepareSubmit?: boolean;
         skipSubmitBefore?: boolean;
         submittedPrompt?: string;
@@ -14480,6 +15616,9 @@ export function App({
         /**
          * Internal commands (settings language switches) reuse the prompt
          * path but must not name the session they create.
+         *
+         * 日本語
+         * 内部コマンド（設定の言語切り替え）はプロンプトの経路を再利用するが、作成したセッションに名前を付けてはならない。
          */
         suppressSessionTitle?: boolean;
         ownerRef?: { current: DaemonSessionOwnerSnapshot };
@@ -14489,6 +15628,10 @@ export function App({
       // refuse it up front while paused instead of failing after submit.
       // `false` is the refusal contract: awaited callers (composer submit,
       // settings language sync) must not treat it as an accepted submission.
+      //
+      // 日本語
+      // 新しい下書きでの最初のプロンプトは daemon セッションを割り当てる。停止中は送信後に失敗させるのではなく最初に拒否する。
+      // `false` が拒否の約束: await する呼び出し元（入力欄の送信、設定の言語同期）はこれを受理された送信として扱ってはならない。
       if (
         overloadPausedRef.current &&
         !managedModeRef.current &&
@@ -14620,11 +15763,20 @@ export function App({
           // they have left would be noise. reportError suppresses aborts and
           // logs the error itself, so this catch no longer warns (that would
           // double-log a real failure).
+          //
+          // 日本語
+          // ユーザーに伝える。ホストはこれらのエラーにユーザー向けの文言を入れる（VS Code コンパニオンのメッセージ編集の rewind は、ローカライズされた失敗をここで投げる）。
+          // 黙ってキャンセルすると、ユーザーは何もしなかったように見える入力欄の前に残される（#9911）。
+          // ただしユーザーがまだこの送信の属するセッションにいる場合だけ。離れたセッションのトーストはノイズになる。
+          // reportError は中断を抑止し自分でエラーを記録するので、この catch ではもう警告しない（すると本物の失敗を二重に記録してしまう）。
           if (admissionOwnerIsCurrent()) {
             reportError(err, 'Message could not be submitted');
           }
           // Restore retry-critical refs so Ctrl+Y doesn't resend the
           // cancelled prompt.
+          //
+          // 日本語
+          // リトライに重要な ref を元に戻し、Ctrl+Y がキャンセルしたプロンプトを再送しないようにする。
           restoreCancelledSubmitState();
           if (preserveComposer && !isAbortError(err)) throw err;
           return;
@@ -14668,6 +15820,9 @@ export function App({
         detachedSession = allocation?.detachedSession;
         // A detached allocation is dispatched to its own session below; the
         // current-connection guards only apply to the attached path.
+        //
+        // 日本語
+        // 切り離された割り当ては下で専用のセッションへ送られる。現在の接続のガードは接続済みの経路にだけ適用する。
         if (!detachedSession && !admissionSourceIsCurrent(allocatedSessionId)) {
           restoreCancelledSubmitState();
           return;
@@ -14689,6 +15844,11 @@ export function App({
         // through the created client. The transcript store, prompt status,
         // and composer belong to the session the user opened — never touch
         // them here. The daemon runs the turn in the background.
+        //
+        // 日本語
+        // セッション作成中にユーザーが別画面へ移動した。送信されたプロンプトは引き続きそのセッションを所有する: 作成したクライアント経由で受理だけを行う。
+        // トランスクリプトのストア、プロンプトの状態、入力欄はユーザーが開いたセッションのものなので、ここでは決して触らない。
+        // daemon はターンをバックグラウンドで実行する。
         const detachedSessionId = allocatedSessionId;
         const detachedOwner = allocatedSessionCatalogOwnerRef.current;
         const detachedWorkspaceCwd =
@@ -14767,6 +15927,10 @@ export function App({
             // Navigation-safe: commitAccepted's sourceChanged branch clears
             // the original draft without touching the current composer. On
             // failure the draft text stays so the user can resend it.
+            //
+            // 日本語
+            // 画面遷移に対して安全: commitAccepted の sourceChanged 分岐は、現在の入力欄に触れずに元の下書きをクリアする。
+            // 失敗時は下書きのテキストが残り、ユーザーは再送できる。
             opts?.commitComposerAccepted?.();
           }
         } catch (error) {
@@ -14851,6 +16015,10 @@ export function App({
         // A slash submit is never retried; disarm the previous submit's
         // recorded retry state so a turn error on the slash turn cannot
         // resend the already-succeeded earlier prompt.
+        //
+        // 日本語
+        // スラッシュコマンドの送信はリトライされない。前回の送信で記録したリトライ状態を解除し、スラッシュのターンでのエラーが
+        // 既に成功した前のプロンプトを再送しないようにする。
         disarmSubmittedPromptRetry();
       }
       if (!preserveComposer) setShowRetryHint(false);
@@ -14872,6 +16040,9 @@ export function App({
       let inFlightPrompt: InFlightPrompt | undefined;
       // A text prompt gets its transcript block as it is sent, one with
       // attachments only once it is admitted, so both points try.
+      //
+      // 日本語
+      // テキストのプロンプトは送信時にトランスクリプトのブロックを得るが、添付付きのものは受理されてから得る。そのため両方の時点で試みる。
       const trackInFlightPrompt = () => {
         if (
           preserveComposer ||
@@ -15054,11 +16225,17 @@ export function App({
           // For a linked-worktree session the owned checkout is the worktree
           // path, not the base workspace (activeWorkspaceCwd), so a Commit
           // opened on the base workspace must not borrow the worktree session.
+          //
+          // 日本語
+          // 接続中のセッションを再利用するのは、それが対象のチェックアウトを所有している場合だけ。リンクされたワークツリーのセッションでは、
+          // 所有するチェックアウトはベースのワークスペース（activeWorkspaceCwd）ではなくワークツリーのパスなので、ベースのワークスペースで開いた
+          // Commit がワークツリーのセッションを借りてはならない。
           const sessionOwnerCwd = sessionWorktree?.path ?? activeWorkspaceCwd;
           if (connection.sessionId && sessionOwnerCwd === cwd) {
             return connection.sessionId;
           }
           // Fetch the most recent session for this workspace.
+          // このワークスペースの最新のセッションを取得する。
           const page = await loadSessionCatalogOnce(
             workspace.client,
             {
@@ -15072,6 +16249,9 @@ export function App({
         }
         // Only allocation is paused: reuse above must keep working while
         // overloaded (GitDialog commit/PR generation allocates nothing).
+        //
+        // 日本語
+        // 停止するのは割り当てだけ: 上の再利用は過負荷中も動き続ける必要がある（GitDialog のコミット/PR 生成は何も割り当てない）。
         if (overloadPausedRef.current && !managedModeRef.current) {
           pushToast(
             'warning',
@@ -15082,6 +16262,10 @@ export function App({
         // No session exists or forced: create one. Creating binds the chat
         // connection — session navigation that must discard an armed
         // `/clear` carry, mirroring loadSidebarSession.
+        //
+        // 日本語
+        // セッションが存在しない、または強制指定: 作成する。作成はチャット接続を結び付ける（セッション移動にあたる）ので、
+        // loadSidebarSession と同様に有効化された `/clear` の持ち越しを破棄する。
         pendingManualTitleRef.current = undefined;
         if (pendingBoundRunRef.current) {
           const stale = pendingBoundRunRef.current;
@@ -15179,6 +16363,10 @@ export function App({
   // The workspace the Changes dialog reads — the same active workspace the
   // git-status effect targets, so the chip and the
   // dialog always target the same repo.
+  //
+  // 日本語
+  // Changes ダイアログが読み取るワークスペース。git-status の effect が対象とするのと同じアクティブなワークスペースなので、
+  // チップとダイアログは常に同じリポジトリを対象にする。
   const gitDiffWorkspaceCwd = isKnownLiveWorkspaceCwd(activeWorkspaceCwd)
     ? undefined
     : activeWorkspaceCwd;
@@ -15191,10 +16379,17 @@ export function App({
       // A detached-HEAD workspace (tag/SHA checkout) reports branch:null
       // with detached:true; it is exactly the shared-checkout shape the
       // worktree default exists to isolate.
+      //
+      // 日本語
+      // detached HEAD のワークスペース（タグ/SHA のチェックアウト）は branch:null と detached:true を報告する。
+      // これはまさに、ワークツリーの既定値が分離するために存在する共有チェックアウトの形。
       (selectedWorkspaceGitStatus?.branch ||
         selectedWorkspaceGitStatus?.detached) &&
       // An unborn HEAD (no commits yet) has no worktree base; the create
       // path would refuse. Keep the composer on the current branch.
+      //
+      // 日本語
+      // unborn HEAD（まだコミットがない）にはワークツリーのベースがなく、作成処理は拒否される。入力欄は現在のブランチのままにする。
       selectedWorkspaceGitStatus?.hasHead !== false,
   );
   const branchWorktreeEligible = Boolean(
@@ -15217,6 +16412,13 @@ export function App({
   // clears it only after this commit), and a definitive no-branch answer for
   // the workspace being left must not clear an intent armed for the new one.
   // Same cwd-keying as the `git_status_changed` mirror effect above.
+  //
+  // 日本語
+  // 有効化されたブランチ/ワークツリーの意図は、状態の一時的な欠落（ポーリングの失敗、取得し直しの実行中）では消えない。確定的な答えだけがクリアする。
+  // その間チップは `gitModeEligible` を基準にしているので非表示のまま。
+  // 状態はワークスペースをキーにしている: 下書きの対象を変えた直後は、state にまだ前のワークスペースの答えが残っている
+  // （git-status の effect がクリアするのはこのコミットの後）ので、離れるワークスペースについての確定的な「ブランチなし」が、
+  // 新しいワークスペース用に有効化した意図をクリアしてはならない。上の `git_status_changed` の写し effect と同じ cwd キーの考え方。
   const gitModeIntentInvalid = gitModeIntentMustReset({
     sessionId: connection.sessionId,
     workspaceTrusted: activeWorkspaceTrusted,
@@ -15228,6 +16430,10 @@ export function App({
   // Re-run on intent changes as well: an intent set while a session already
   // exists (or the workspace is untrusted / not a repo) has nothing to apply
   // to and must not survive into the next draft.
+  //
+  // 日本語
+  // 意図が変わったときにも再実行する: 既にセッションがある状態で（あるいはワークスペースが未信頼/リポジトリでない状態で）設定された意図には
+  // 適用先がなく、次の下書きへ持ち越してはならない。
   useEffect(() => {
     if (gitModeIntentInvalid && gitModeIntent.mode !== 'current') {
       setGitModeIntent({ mode: 'current' });
@@ -15256,6 +16462,10 @@ export function App({
     // The dialog's tab bar reaches Changes and History from here, and both
     // read `gitCwd`. Omitting it would answer a session running in a worktree
     // with the workspace root's diff and log.
+    //
+    // 日本語
+    // ダイアログのタブバーはここから Changes と History に移動でき、どちらも `gitCwd` を読む。省略すると、ワークツリーで実行中のセッションに対して
+    // ワークスペースルートの差分とログを返してしまう。
     setGitDialog({
       workspaceCwd: gitDiffWorkspaceCwd,
       gitCwd: sessionWorktree?.path,
@@ -15273,12 +16483,18 @@ export function App({
   }, [connection.sessionId, gitDiffWorkspaceCwd, sessionWorktree]);
   // "Create branch here": the daemon branches the detached checkout in
   // place; only the local branch metadata changes.
+  //
+  // 日本語
+  // 「Create branch here」: daemon が detached のチェックアウトをその場でブランチにする。変わるのはローカルのブランチ情報だけ。
   const handleCreateWorktreeBranch = useCallback(
     async (name: string) => {
       const sessionIdAtCall = connection.sessionId;
       const result = await sessionActions.createWorktreeBranch(name);
       // The user may have switched sessions while the request was in
       // flight; never apply the response to a different session's state.
+      //
+      // 日本語
+      // リクエスト実行中にユーザーがセッションを切り替えたかもしれない。応答を別のセッションの状態に適用してはならない。
       if (connectionRef.current.sessionId !== sessionIdAtCall) return;
       setSessionWorktree((current) =>
         current ? { ...current, branch: result.worktree.branch } : current,
@@ -15288,6 +16504,9 @@ export function App({
   );
   // "Hand off": the daemon moves the session between checkouts; the local
   // worktree association follows the response (null => back on local).
+  //
+  // 日本語
+  // 「Hand off」: daemon がセッションをチェックアウト間で移動する。ローカルのワークツリーの対応付けは応答に従う（null => ローカルに戻った）。
   const handleHandoff = useCallback(
     async (to: 'local' | 'worktree') => {
       const sessionIdAtCall = connection.sessionId;
@@ -15301,6 +16520,10 @@ export function App({
   // blocks. View navigation hotkeys gate on this rather than dialogOpen,
   // because dialogOpen also counts activePanel and the Session Overview is
   // itself a panel.
+  //
+  // 日本語
+  // シェル自身が追跡するすべてのモーダルと、ホストが登録した操作ブロック。画面切り替えのホットキーは dialogOpen ではなくこれで判定する。
+  // dialogOpen は activePanel も含み、Session Overview 自体がパネルだから。
   const modalDialogOpen =
     capacityRecovery !== undefined ||
     showResumeDialog ||
@@ -15317,6 +16540,9 @@ export function App({
     tasksDialogMessage !== null ||
     // mcpDialogMessage survives closing the Plugins panel; MCP surfaces are
     // already blocked by activePanel below, so including it would lock chat.
+    //
+    // 日本語
+    // mcpDialogMessage は Plugins パネルを閉じても残る。MCP の画面は下の activePanel で既にブロックされているので、これを含めるとチャットがロックされてしまう。
     showMemoryDialog ||
     hooksDialogWorkspaceCwd !== undefined ||
     (modelManagementPolicy.allowAdd && showAuthDialog) ||
@@ -15330,6 +16556,11 @@ export function App({
     // modal — it must suppress chat-only global shortcuts (Ctrl+L/O/Y, the
     // Shift+Tab mode cycle, the btw hotkey). Escape is intercepted earlier and
     // returns to the chat instead of falling through to those handlers.
+    //
+    // 日本語
+    // Settings / Daemon Status パネルはチャット画面を置き換えるので、モーダルと同様にチャット専用のグローバルショートカット
+    // （Ctrl+L/O/Y、Shift+Tab のモード切り替え、btw のホットキー）を抑止する必要がある。Escape はそれより前で横取りされ、
+    // これらのハンドラに落ちるのではなくチャットへ戻る。
     activePanel !== null;
   // Block chat interaction (composer, chat keyboard shortcuts) both when a modal
   // is open (dialogOpen, which already includes the Settings/Status panel) and
@@ -15339,6 +16570,12 @@ export function App({
   // btw capture-phase Escape handler from dismissing hidden content and
   // swallowing the Escape that shrinks the panel. Managed home also hides
   // this daemon composer; its shortcuts must not reach the Local session.
+  //
+  // 日本語
+  // チャット操作（入力欄、チャットのキーボードショートカット）をブロックする条件: モーダルが開いているとき（dialogOpen。Settings/Status パネルも含む）と、
+  // 覆う画面がチャットを隠している間（全面ビュー＝Scheduled Tasks 画面、または全画面のアーティファクトパネル）。これにより、キー入力や Escape が
+  // 下に隠れた入力欄に届かない。全画面の判定は、btw のキャプチャ段階の Escape ハンドラが隠れた内容を閉じてパネルを縮める Escape を飲み込むことも防ぐ。
+  // Managed のホームもこの daemon 用入力欄を隠すので、そのショートカットがローカルのセッションに届いてはならない。
   const interactionBlocked =
     managedMode || dialogOpen || mainView !== 'chat' || artifactPanelFullscreen;
   chatFocusBlockedRef.current = interactionBlocked;
@@ -15479,6 +16716,7 @@ export function App({
     sendPrompt(failed.text, failed.images, failed.files, {
       optimisticUserMessage: false,
       // The failed attempt appended this block but never got it bound.
+      // 失敗した試行はこのブロックを追加したが、結び付けられないままだった。
       bindBlockId: failed.messageId,
       skipPrepareSubmit: true,
       idempotencyKey: retryIdempotencyKey,
@@ -15688,6 +16926,9 @@ export function App({
             submission.onDispatched();
             // A card's values attached to the composer are now sent with
             // this message; keep the next message from repeating them.
+            //
+            // 日本語
+            // 入力欄に付けたカードの値はこのメッセージと一緒に送られた。次のメッセージで繰り返さないようにする。
             for (const annotation of submission.inputAnnotations ?? []) {
               if (annotation.reference.kind === GENERATED_UI_CONTEXT_TAG_KIND)
                 editorRef.current?.removeTag(annotation.reference.id);
@@ -15714,12 +16955,16 @@ export function App({
                 return;
               // One removable tag per card, replaced as its values change and
               // sent with whatever the user types next.
+              //
+              // 日本語
+              // カード 1 つにつき削除可能なタグ 1 つ。値が変わると置き換えられ、ユーザーが次に入力したものと一緒に送られる。
               editorRef.current?.addTags(
                 [
                   {
                     id,
                     kind: GENERATED_UI_CONTEXT_TAG_KIND,
                     // Tags with a kind display their value.
+                    // kind を持つタグは値を表示する。
                     value: t('mcpApp.generatedUi.contextTag', { title }),
                     serialized: text,
                     removable: true,
@@ -15741,6 +16986,7 @@ export function App({
     translate: t,
   });
 
+  // 【補足】enqueuePrompt: ターンのストリーミング中に送られたプロンプトをキューに入れ、現在のターンが終わってから順に送信する。
   const enqueuePrompt = useCallback(
     (
       text: string,
@@ -15819,6 +17065,12 @@ export function App({
         // moves that — so reusing it here would suppress the very message the
         // user needs (#9911). The full guard is composed on this base rather
         // than restating the same four conjuncts, so the two cannot drift.
+        //
+        // 日本語
+        // 下の submissionOwnerIsCurrent より範囲が狭い: 「ユーザーがまだこの送信の属するセッションを見ているか」に答えるもので、
+        // これが失敗を伝える価値があるかを決める。完全なガードは入力欄の同一性も追跡するが、送信そのものがそれを変えるので、
+        // ここで再利用するとユーザーが必要とするメッセージそのものを抑止してしまう（#9911）。完全なガードはこの土台の上に組み立てており、
+        // 同じ 4 つの条件を書き直していないので、両者がずれることはない。
         const submissionSessionIsCurrent = () =>
           appMountedRef.current &&
           sourceOwner.isCurrent() &&
@@ -15873,6 +17125,12 @@ export function App({
             // has already left. reportError suppresses aborts and logs the
             // error itself, so this catch no longer warns (that would
             // double-log a real failure).
+            //
+            // 日本語
+            // 事前チェック（preflight）が reject されると送信は取り消されるので、そのことを伝えなければならない。ホストはこれらのエラーにユーザー向けの文言を入れる
+            // （VS Code コンパニオンの rewind 失敗はローカライズ済みの文字列）。黙ってキャンセルするとユーザーは何もしなかった入力欄の前に残される（#9911）。
+            // 黙っているのは、この送信がもう現在のものでない場合（トーストがユーザーの離れたセッションのものになる場合）だけ。
+            // reportError は中断を抑止し自分でエラーを記録するので、この catch ではもう警告しない（本物の失敗を二重に記録してしまうため）。
             if (submissionSessionIsCurrent()) {
               reportError(err, 'Message could not be submitted');
             }
@@ -15980,6 +17238,10 @@ export function App({
   // owns it, so a newer recap replaces the previous one instead of accumulating
   // in the transcript. Each request writes under the generation it was issued
   // with, so a slow answer cannot replace a newer recap.
+  //
+  // 日本語
+  // recap（要約）は両方のトリガーで共有する 1 つのローカル注釈: 最新のリクエストがそれを所有するので、新しい要約はトランスクリプトに積み上がらず前のものを置き換える。
+  // 各リクエストは発行時の世代で書き込むので、遅れた応答が新しい要約を置き換えることはない。
   const recapRequestRef = useRef(0);
 
   const showRecapMessage = useCallback(
@@ -15995,6 +17257,10 @@ export function App({
       // A superseded request must not write, but it must still drop the row it
       // owns: an answer that never lands would otherwise strand the manual
       // path's "Generating recap" placeholder in the transcript.
+      //
+      // 日本語
+      // 置き換えられたリクエストは書き込んではならないが、自分が所有する行は削除しなければならない: そうしないと応答が来ないまま、
+      // 手動経路の「Generating recap」プレースホルダーがトランスクリプトに取り残されてしまう。
       const ownMessageId = anchor?.messageId;
       if (requestId !== recapRequestRef.current) {
         if (ownMessageId) {
@@ -16063,6 +17329,7 @@ export function App({
         )
           return;
         // A stale failure must not clear a newer recap.
+        // 古い失敗が新しい要約をクリアしてはならない。
         if (requestId === recapRequestRef.current) setRecapMessage(null);
         if (!isAbortError(error) && !isAlreadyDispatched(error)) {
           console.warn('[web-shell] unhandled recap failure', error);
@@ -16083,6 +17350,10 @@ export function App({
     // displayQuestion overrides what the panel echoes; the model still
     // receives the full question. Typed /btw keeps echoing the user's words.
     // taskId marks a task explanation so the detail panel can mirror it.
+    //
+    // 日本語
+    // displayQuestion はパネルに表示する内容を上書きする（モデルには完全な質問が渡る）。入力された /btw はユーザーの言葉をそのまま表示する。
+    // taskId はタスク説明であることを示し、詳細パネルがそれを反映できるようにする。
     (rawQuestion: string, displayQuestion?: string, taskId?: string) => {
       if (sessionWriteBlocked) return;
       const question = rawQuestion.trim();
@@ -16206,6 +17477,14 @@ export function App({
       // role on a real text surface under a guard: Ctrl+D never copies, and a
       // keyboard scope is not itself a text surface (a button inside a status
       // card still cancels).
+      //
+      // 日本語
+      // キーボードを所有する画面は、自分が実際に消費するキーを譲ってもらう。
+      // ダイアログ/ドロワー（シェルのルートにポータルされたコンポーネント独自の確認も含む）が所有するのは Escape だけ: 本文上の Enter/Space は
+      // 引き続き確定済みの説明を閉じ、コントロール上ではそれを実行する。待機中のミニゲーム（Space で一時停止、Enter で再開）や、
+      // キーボード範囲を持つステータスカード（Enter/Space で詳細の開閉やサーバー操作）は Escape に加えて Enter/Space も消費するので、それらにも譲る。
+      // キャンセル用のキー組み合わせはこれらの画面が所有することはない。例外はガード下の実際のテキスト画面における Ctrl+C のコピー役割だけ:
+      // Ctrl+D はコピーしないし、キーボード範囲自体はテキスト画面ではない（ステータスカード内のボタンでもキャンセルされる）。
       const inKeyboardScope =
         target instanceof Element &&
         target.closest('[data-keyboard-scope]') !== null;
@@ -16242,6 +17521,13 @@ export function App({
       // row selection), so they appear only in the activation list —
       // exempting their Escape would leave the key unconsumed and let the
       // app-level handler arm a surprise turn-cancel behind the panel.
+      //
+      // 日本語
+      // Enter/Space はコントロール（ボタン、リンク、入力欄、メニュー項目、タブ、グリッド/ツリーの行など）を実行し、チップ行や開いたメニュー/リストボックス内の
+      // Escape はそのウィジェットのもの。それ以外のキー（他の場所での Escape、Ctrl+C/Ctrl+D）は下の閉じる/キャンセル経路に届く必要がある。
+      // パネルのキーヒントが案内しているのはそれだから。入力欄エディタは決して除外しない: そこが閉じるショートカットの本拠地。
+      // グリッドとツリーは Enter/Space で行を実行するが、Escape を常に所有するわけではない（トラジェクトリのグリッドは行選択時だけ取る）ので、
+      // 実行対象のリストにだけ含める。Escape まで除外するとキーが消費されないまま残り、アプリ全体のハンドラがパネルの背後で予期しないターンキャンセルを準備してしまう。
       if (
         target instanceof Element &&
         !target.closest('[data-web-shell-composer-editor]') &&
@@ -16292,6 +17578,11 @@ export function App({
   // read-only display commands wrap this in echoLocalCommandIfIdle and
   // intentionally ignore the suppression signal — their status-block output
   // does not split the active turn.
+  //
+  // 日本語
+  // ローカルコマンドをトランスクリプトに表示する。ターンのストリーミング中は、挿入したユーザー行が実行中のターンを分断しないよう抑止する
+  // （appendOrDeferLocalUserMessage 参照）。抑止したときは true を返すので、呼び出し元はそこで止まり、コマンドのインラインの副作用を実行してはならない。
+  // 例外: 読み取り専用の表示コマンドはこれを echoLocalCommandIfIdle で包み、抑止シグナルを意図的に無視する（ステータスブロックの出力は実行中のターンを分断しないため）。
   useEffect(() => {
     clearPendingLocalCommands(store);
   }, [connection.sessionId, store]);
@@ -16321,6 +17612,10 @@ export function App({
   // commands (/stats, /about, /context) render their result as a status
   // block, which does not split the active turn, so they run immediately
   // mid-turn with only the echo skipped.
+  //
+  // 日本語
+  // アイドル時はローカルコマンドを表示するが、決してブロックはしない。読み取り専用の表示コマンド（/stats、/about、/context）は結果をステータスブロックとして描画し、
+  // 実行中のターンを分断しないので、ターンの途中でも表示だけ省略して即座に実行する。
   const echoLocalCommandIfIdle = useCallback(
     (text: string): string => {
       const localCommandId = `local-command:echo:${randomUUID()}`;
@@ -16340,6 +17635,10 @@ export function App({
   // false` keeps the status block from finalizing the in-flight assistant
   // block mid-stream, which would split the streaming answer and orphan its
   // usage frames.
+  //
+  // 日本語
+  // それら読み取り専用コマンドの共通の結果送出: `clearActiveText: false` により、ステータスブロックがストリーミング途中の実行中アシスタントブロックを
+  // 確定させないようにする。確定させるとストリーミング中の回答が分断され、その使用量フレームが孤立してしまう。
   const dispatchReadOnlyStatus = useCallback(
     (text: string, data?: unknown, localCommandId?: string) => {
       finishLocalCommand(store, localCommandId);
@@ -16458,6 +17757,10 @@ export function App({
   // useProviders returns a fresh object each render, but its `reload` identity is
   // stable — pull it out so callbacks can depend on the function alone without
   // re-creating on every render (and without an exhaustive-deps warning).
+  //
+  // 日本語
+  // useProviders は描画のたびに新しいオブジェクトを返すが、その `reload` 関数の同一性は安定している。取り出しておけば、コールバックは
+  // 関数だけに依存でき、毎回作り直されない（exhaustive-deps の警告も出ない）。
   const reloadProviders = providersState.reload;
   const {
     available: subscriptionAvailable,
@@ -16512,12 +17815,20 @@ export function App({
   // draft boundaries (session created/opened, workspace switched), not on
   // transient eligibility drops — a git-status blip must not let the
   // default overwrite an explicit current-branch choice.
+  //
+  // 日本語
+  // 明示的な選択は 1 つの下書きに属する: touched フラグは下書きの境界（セッション作成/オープン、ワークスペース切り替え）でリセットし、
+  // 一時的に対象外になったときにはリセットしない。git-status の一瞬の揺らぎで、既定値が明示的な「現在のブランチ」の選択を上書きしてはならない。
   useEffect(() => {
     gitModeIntentTouchedRef.current = false;
   }, [connection.sessionId, activeWorkspaceCwd]);
   // Apply the worktree default on the rising edge of eligibility + setting
   // (settings load asynchronously, so the default may land after the chip
   // first renders). An explicit selection wins.
+  //
+  // 日本語
+  // ワークツリーの既定値は、「対象であること + 設定」が立ち上がったエッジで適用する（設定は非同期に読み込まれるので、チップの初回描画の後に既定値が届くことがある）。
+  // 明示的な選択が優先される。
   const gitModeDefaultConditionRef = useRef(false);
   useEffect(() => {
     const condition = gitModeEligible && defaultWorktreeForNewSessions;
@@ -16548,6 +17859,12 @@ export function App({
   // the last-known-good data, and gating on it would evict the user from an
   // established Workflow view and delete its deep link. The initial load still
   // fails closed via `status === undefined`.
+  //
+  // 日本語
+  // 設定の読み込みが成功するまで、ワークフロー関連の画面を公開しない。再読み込みに失敗しても resource は古いデータを保持するので、
+  // その場合も安全側に倒すにはエラーのチェックが必要。`loading` は意図的に判定に含めない: バックグラウンドの再検証
+  // （このワークスペースのどのクライアントがどの設定を保存しても settingsVersion が増える）は最後の正常データを保ったまま loading:true にするので、
+  // それで判定するとユーザーを開いている Workflow 画面から追い出し、ディープリンクも消してしまう。初回読み込みは `status === undefined` で引き続き安全側に倒れる。
   const sessionWorkflowEnabled =
     !workspaceSettingsState.error &&
     workspaceSettingsState.status !== undefined &&
@@ -16624,6 +17941,11 @@ export function App({
   // the dialog and would lose (or re-anchor) the session-workflow plan's
   // linked tools whenever the dialog opens after a user message emptied the
   // floating plan.
+  //
+  // 日本語
+  // タスクダイアログはフローティングの（最新の）計画を描画するので、そのエージェントツールは floatingTodosState に紐付く。その紐付けを planAgentTools に入れてはならない:
+  // コックピットとワークフローのインスペクタはダイアログの背後でマウントされたままであり、ユーザーメッセージでフローティングの計画が空になった後に
+  // ダイアログが開くと、セッションワークフローの計画に結び付いたツールを失う（または付け替えてしまう）ため。
   const tasksDialogAgentTools = useMemo(
     () =>
       tasksDialogMessage
@@ -16636,6 +17958,10 @@ export function App({
   // cockpit each used to derive their own copy of the same projection; they
   // now share this one, which also carries the single task-execution index
   // they all read from.
+  //
+  // 日本語
+  // セッションワークフロー関連のすべての画面向けに、描画ごとに 1 つの投影（projection）を作る。コックピット、アーティファクトパネルのインスペクタ、
+  // コックピット内のグラフはかつてそれぞれ同じ投影のコピーを導出していたが、今はこれを共有し、全員が読む唯一のタスク実行インデックスもこれが持つ。
   const sessionWorkflowProjection = useMemo(
     () =>
       sessionWorkflowEnabled
@@ -16712,6 +18038,7 @@ export function App({
         scope === 'user' ||
         mainVoiceTarget?.route === 'legacy-primary' ||
         // Standalone Settings exposes the primary's workspace model picker.
+        // スタンドアロンの Settings は、プライマリのワークスペースのモデル選択を公開する。
         (sessionIsStandalone && key === 'visionModel')
       ) {
         return setWorkspaceSetting(scope, key, value);
@@ -17080,9 +18407,15 @@ export function App({
   ]);
   // Fallback candidates are the selectable (non-runtime) models, keyed by their
   // base id — the same value shape the modelFallbacks setting stores.
+  //
+  // 日本語
+  // フォールバック候補は選択可能な（ランタイムでない）モデルで、ベース ID をキーにする（modelFallbacks 設定が保存する値の形と同じ）。
   const fallbackModelOptions = useMemo(() => {
     // modelFallbacks stores bare ids and the dialog keys rows by baseId, so
     // dedupe here — multiple endpoints can expose the same base model id.
+    //
+    // 日本語
+    // modelFallbacks は素の ID を保存し、ダイアログは行を baseId でキーにするので、ここで重複を除く。複数のエンドポイントが同じベースモデル ID を公開することがあるため。
     const seen = new Set<string>();
     const options: Array<{ baseId: string; label: string }> = [];
     for (const m of (connection.models ?? [])
@@ -17102,6 +18435,10 @@ export function App({
   // Settings-resolved values are reported to the host through refs, keyed on
   // the setting value itself — an inline host handler must not re-fire the
   // effect on every render (same loop hazard as onBrandResolved below).
+  //
+  // 日本語
+  // 設定から決まった値は、設定値そのものをキーにして ref 経由でホストへ通知する。インラインのホストハンドラが描画のたびに effect を再発火させてはならない
+  // （下の onBrandResolved と同じ無限ループの危険）。
   const onThemeResolvedRef = useRef(onThemeResolved);
   onThemeResolvedRef.current = onThemeResolved;
   const onLanguageResolvedRef = useRef(onLanguageResolved);
@@ -17119,6 +18456,9 @@ export function App({
       setSelectedTheme(settingTheme);
       // Let the host steer document chrome (html class, theme-color meta)
       // without handing it a new opinion — the value stays settings-owned.
+      //
+      // 日本語
+      // ホストにドキュメント外枠（html のクラス、theme-color meta）を操作させるが、新しい意思としては渡さない。値の所有者は設定のまま。
       onThemeResolvedRef.current?.(settingTheme);
     }
   }, [providedTheme, themeSetting?.values.effective]);
@@ -17141,6 +18481,10 @@ export function App({
   // how the `theme` and `language` props win above. The daemon-resolved brand
   // arrives asynchronously and stays undefined on a daemon without `GET /brand`,
   // in which case every consumer falls back to its built-in literal.
+  //
+  // 日本語
+  // `brand` を渡したホストは名前とロゴを完全に所有する。上で `theme` と `language` の props が優先されるのと同じ。
+  // daemon が決めるブランドは非同期に届き、`GET /brand` を持たない daemon では undefined のまま。その場合、各利用箇所は組み込みの固定値にフォールバックする。
   const resolvedBrand = providedBrand ?? workspace.brand ?? EMPTY_BRAND;
 
   // `workspace.brand` is undefined both while the fetch is in flight and when a
@@ -17154,6 +18498,13 @@ export function App({
   // a retryable failure clears nothing. The prop check is `!= null`, matching
   // the `??` above: an untyped host passing `null` must not open the gate
   // during the in-flight state either.
+  //
+  // 日本語
+  // `workspace.brand` は取得中も、daemon にブランドのルートがない場合も undefined。そのため描画は「組み込み」として扱えるが、
+  // 解決コールバックを取得中の状態で発火させてはならない。発火させるとスタンドアロンのエントリが毎回の読み込みでタブのタイトルをリセットし、
+  // 描画前のキャッシュを捨ててしまう。両者を区別するのが `brandSettled`: 取得が確定的な結果（応答、またはルートのない daemon からの 404）に達したら立つ。
+  // これにより「確定したがブランドなし」（古い daemon、ホストの prop の撤回）は空のブランドとして通知され古いキャッシュ表示をクリアする一方、
+  // 再試行可能な失敗では何もクリアしない。prop のチェックは上の `??` に合わせて `!= null`: 型のないホストが `null` を渡しても、取得中に判定が開かないようにする。
   const brandResolved =
     providedBrand != null || workspace.brandSettled === true;
 
@@ -17164,11 +18515,21 @@ export function App({
   // object, React never bails out, and the host re-renders into the next call.
   // `logo` is left out because a document can only act on the title and the
   // favicon, and a React node has no stable identity by construction.
+  //
+  // 日本語
+  // 2 つのプリミティブ値をキーにし、コールバックは ref の背後に置く。これによりインラインの `brand` オブジェクトとインラインのハンドラを渡すホスト
+  // （README が示す形）でも描画のたびに再発火しない。同一性をキーにすると、値を保存するハンドラとの間で無限ループになる:
+  // 毎回新しいオブジェクトを渡すので React は処理を省略できず、ホストが再描画して次の呼び出しへ進んでしまう。
+  // `logo` を除外しているのは、ドキュメントが扱えるのはタイトルとファビコンだけで、React ノードには構造上安定した同一性がないため。
   const onBrandResolvedRef = useRef(onBrandResolved);
   onBrandResolvedRef.current = onBrandResolved;
   // Empty means unset on the settings surface; the payload must not hand a host
   // an `''` it would write into a tab title. Truthiness matches every in-shell
   // reader (`useBrandName`, `webShellDocumentTitle`).
+  //
+  // 日本語
+  // 設定画面では空は未設定を意味する。ホストにタブのタイトルへ書き込まれる `''` を渡してはならない。真偽値判定はシェル内のすべての読み手
+  // （`useBrandName`、`webShellDocumentTitle`）と一致させている。
   const brandNameValue = resolvedBrand.name || undefined;
   const brandLogoUri = resolvedBrand.logoDataUri || undefined;
 
@@ -17193,6 +18554,10 @@ export function App({
       // writable language scope is the user one. The settings panel hides the
       // row on the Workspace tab there; keep this guard for a scope that was
       // picked before the session context settled.
+      //
+      // 日本語
+      // スタンドアロンのセッションはワークスペースへの書き込みをすべて拒否するので、書き込める言語スコープは user だけ。そこでは設定パネルが
+      // Workspace タブの行を隠すが、セッションのコンテキストが確定する前に選ばれたスコープに備えてこのガードを残す。
       const effectiveScope = sessionIsStandalone ? 'user' : scope;
       const resolvedWorkspaceCwd =
         effectiveScope === 'workspace' && targetWorkspaceCwd
@@ -17220,6 +18585,12 @@ export function App({
       // onLanguageChange persists an accepted user-scoped choice as a new host
       // opinion; the observe-only channel keeps settings-derived values from
       // shadowing later settings.json edits (#11955).
+      //
+      // 日本語
+      // ここではターンの判定をしない: セッションなしの言語ルートは設定を保存してプロセスの i18n を切り替えるだけなので、実行中のターンを分断しない。
+      // 楽観的に切り替えるのは設定が言語を所有している場合だけ。ワークスペースの値が保存されている間も、ホストの明示的な prop が正であり続ける。
+      // onLanguageChange は受理された user スコープの選択を新しいホストの意思として保存する。観測専用のチャネルは、設定由来の値が後の
+      // settings.json の編集を隠さないようにする（#11955）。
       const hostControlsLanguage = providedLanguage !== undefined;
       if (!hostControlsLanguage && !targetsDifferentWorkspace) {
         setSelectedLanguage(nextLanguage);
@@ -17247,6 +18618,9 @@ export function App({
           if (effectiveScope === 'user') {
             // A user-scoped choice becomes the host's persisted opinion. A
             // workspace choice remains settings-owned for that workspace.
+            //
+            // 日本語
+            // user スコープの選択はホストが保存する意思になる。workspace の選択はそのワークスペースの設定が所有したまま。
             handleLanguageChange(appliedLanguage);
           }
           if (result.refresh.failed > 0) {
@@ -17295,6 +18669,9 @@ export function App({
       ) {
         // A Goal blocks an idle session too, and while its state hydrates, so
         // "try again when it's idle" would name a wait that never ends.
+        //
+        // 日本語
+        // Goal はアイドルのセッションもブロックし、その状態の読み込み中もブロックする。そのため「アイドルになったら再試行して」と案内すると、終わらない待ちを示すことになる。
         pushToast(
           'error',
           t(goalBlocked ? 'language.outputGoalBlocked' : 'language.outputBusy'),
@@ -17303,6 +18680,9 @@ export function App({
       }
       // Only the language command rewrites output-language.md and refreshes
       // running sessions; a plain settings write would leave both stale.
+      //
+      // 日本語
+      // output-language.md を書き換えて実行中のセッションを更新するのは言語コマンドだけ。単なる設定の書き込みでは両方とも古いままになる。
       const command = `/language output ${language.trim() || 'auto'}`;
       try {
         const admitted = await sendPrompt(command, undefined, undefined, {
@@ -17360,6 +18740,9 @@ export function App({
     autoRecapVersionRef.current += 1;
     // Clearing the screen wipes the transcript, so it also drops every recap:
     // the one on screen and any request still in flight.
+    //
+    // 日本語
+    // 画面のクリアはトランスクリプトを消すので、要約（recap）もすべて破棄する: 画面上のものも、まだ実行中のリクエストも。
     recapRequestRef.current += 1;
     setRecapMessage(null);
     lastRecapBlockCountRef.current = 0;
@@ -17503,6 +18886,9 @@ export function App({
 
   // Drop queued commands on a session switch so the drain never runs a
   // command against a different workspace's daemon (mirrors useQueuedPrompts).
+  //
+  // 日本語
+  // セッション切り替え時にキュー中のコマンドを破棄し、drain（キュー消化）処理が別のワークスペースの daemon に対してコマンドを実行しないようにする（useQueuedPrompts と同じ）。
   const prevQueueSessionIdRef = useRef(logicalSessionKey);
   useEffect(() => {
     if (prevQueueSessionIdRef.current === logicalSessionKey) return;
@@ -17512,6 +18898,9 @@ export function App({
     // Skip the bump when the transition is into the session that
     // ensureSessionForPrompt is preparing — that is the submit's own lazy
     // creation, not a user-initiated switch.
+    //
+    // 日本語
+    // 遷移先が ensureSessionForPrompt が準備中のセッションなら世代を増やさない: それは送信自身による遅延作成であり、ユーザーによる切り替えではないため。
     if (connection.sessionId !== preparingSessionIdRef.current) {
       drainGenerationRef.current++;
       isDrainingRef.current = false;
@@ -17523,6 +18912,9 @@ export function App({
 
   // Declared after the session-switch wipe effect above: React runs effects in
   // declaration order, so the queue is already cleared before this drain sees it.
+  //
+  // 日本語
+  // 上のセッション切り替え時の消去 effect より後で宣言している: React は effect を宣言順に実行するので、この drain が見る時点でキューは既にクリアされている。
   const prevShellDrainStreamingStateRef = useRef(streamingState);
   useEffect(() => {
     const prev = prevShellDrainStreamingStateRef.current;
@@ -17530,10 +18922,18 @@ export function App({
     // Only start a drain on the transition into idle. sendShellCommand drives
     // streamingState non-idle while each command runs, so cancelling the drain
     // on every streamingState change would drop every command after the first.
+    //
+    // 日本語
+    // drain を開始するのは idle へ遷移したときだけ。sendShellCommand は各コマンドの実行中 streamingState を idle 以外にするので、
+    // streamingState が変わるたびに drain をキャンセルすると最初以外のコマンドがすべて落ちてしまう。
     if (prev === 'idle' || streamingState !== 'idle') return;
     // A running drain re-reads the queue after each batch, so commands queued
     // mid-drain are picked up by it. Starting a second drain here would bump the
     // generation and cancel the in-flight batch, silently dropping commands.
+    //
+    // 日本語
+    // 実行中の drain はバッチごとにキューを読み直すので、drain 中にキューに入ったコマンドもそれが拾う。ここで 2 つ目の drain を始めると
+    // 世代が増えて実行中のバッチがキャンセルされ、コマンドが黙って落ちてしまう。
     if (isDrainingRef.current) return;
     const cmds = queuedShellCommandsRef.current;
     if (cmds.length === 0) return;
@@ -17562,6 +18962,10 @@ export function App({
                 // after the drop and is fresh user intent. A disconnect has no
                 // such wipe — clear it so a reconnect cannot resurrect a newer
                 // command behind an already-dropped older one.
+                //
+                // 日本語
+                // 世代を増やす 2 か所（セッション切り替え、キャンセル）は自分でキューを消去するので、ここに残っているものは破棄の後にキューに入った新しいユーザーの意図。
+                // 切断にはそうした消去がないので、ここでクリアし、再接続時に既に破棄された古いコマンドの後ろの新しいコマンドが復活しないようにする。
                 dropped += queuedShellCommandsRef.current.length;
                 queuedShellCommandsRef.current = [];
               }
@@ -17592,6 +18996,10 @@ export function App({
         // Release the lock only if this IIFE is still the active drainer; a
         // cancel or session switch may have bumped the generation and handed
         // the lock to a newer drain that must not be unblocked prematurely.
+        //
+        // 日本語
+        // ロックを解放するのは、この IIFE（即時実行関数）がまだアクティブな drain 担当である場合だけ。キャンセルやセッション切り替えで世代が増え、
+        // ロックが新しい drain に渡されていることがあり、それを早まって解除してはならない。
         if (drainGenerationRef.current === generation) {
           isDrainingRef.current = false;
         }
@@ -17613,6 +19021,9 @@ export function App({
     // Loop-detected turn errors still surface through turn_complete below,
     // but resubmitting a prompt the daemon stopped for loop protection
     // tends to re-loop, so no retry affordance is offered for them.
+    //
+    // 日本語
+    // ループ検出によるターンエラーも下の turn_complete で表面化するが、ループ保護で daemon が止めたプロンプトを再送するとまたループしがちなので、リトライ操作は提供しない。
     const retryableTurnError =
       lastTurnError &&
       lastTurnError.kind === 'error' &&
@@ -17641,6 +19052,11 @@ export function App({
     // error the user already retried stays suppressed, mirroring the
     // retry affordance; loop-detected errors are never retried, so they
     // always surface.
+    //
+    // 日本語
+    // 上のリトライ判定と同じたどり方をするので、turn_complete とリトライ操作が「現在のターンにエラーがあるか」で食い違うことはない
+    // （例: 末尾のバックグラウンド通知をまたぐ場合）。ユーザーが既にリトライしたエラーはリトライ操作と同様に抑止したまま。
+    // ループ検出のエラーはリトライされないので常に表面化する。
     lastTurnErrorIdRef.current =
       lastTurnError && lastTurnError.id !== retriedTurnErrorIdRef.current
         ? lastTurnError.id
@@ -17680,6 +19096,10 @@ export function App({
   // Reads lastTurnErrorIdRef which is set by the blocks effect above.
   // Declaration order matters: this effect must run after the blocks effect
   // so that within the same render, the ref is already updated before we read it.
+  //
+  // 日本語
+  // 上のブロック用 effect が設定する lastTurnErrorIdRef を読む。宣言順が重要: 同じ描画の中で ref が読む前に更新されているよう、
+  // この effect はブロック用 effect の後に実行されなければならない。
   const prevStreamingForTurnCompleteRef = useRef(streamingState);
   const streamingSessionIdRef = useRef<string | undefined>(undefined);
   const streamingWorkspaceCwdRef = useRef<string | undefined>(undefined);
@@ -17703,6 +19123,10 @@ export function App({
       // Only fire if the session that was streaming is still the active one.
       // Session switches reset streamingState to idle, which must not produce
       // a spurious turn_complete for the new session.
+      //
+      // 日本語
+      // ストリーミング中だったセッションがまだアクティブな場合だけ発火する。セッション切り替えは streamingState を idle にリセットするが、
+      // それで新しいセッションに偽の turn_complete を出してはならない。
       if (
         !sessionId ||
         sessionId !== streamingSessionIdRef.current ||
@@ -17762,6 +19186,10 @@ export function App({
   // when it fires; the resulting re-render then hands this effect a fresh
   // callback identity, which would re-notify the same persistent error
   // forever (#10406).
+  //
+  // 日本語
+  // 異なる connection.error の値ごとに一度だけ通知する。ホストはインラインの onError（または同一性が変わるもの）を渡し、
+  // 発火時に自分の state を更新することがある。その結果の再描画でこの effect に新しいコールバックが渡され、同じ持続的エラーを永遠に再通知してしまう（#10406）。
   const lastReportedConnectionErrorRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!connection.error) {
@@ -17783,6 +19211,9 @@ export function App({
     const next = connection.currentModel;
     // A late standalone options publish lands as an undefined→value change;
     // never let it overwrite a model the user already picked while waiting.
+    //
+    // 日本語
+    // スタンドアロンのオプションの遅れた公開は undefined→値 の変化として届く。待っている間にユーザーが既に選んだモデルを上書きしてはならない。
     const wasLateHydration =
       prevConnectionModelRef.current === undefined && next !== undefined;
     prevConnectionModelRef.current = next;
@@ -17837,6 +19268,9 @@ export function App({
     if (!connection.sessionId && connection.missingSession) {
       // Keep the dead-session route visible until the user explicitly starts a
       // new chat; clearing it here would immediately hide the recovery state.
+      //
+      // 日本語
+      // ユーザーが明示的に新しいチャットを始めるまで、終了したセッションのルートを表示したままにする。ここでクリアすると回復用の状態がすぐ隠れてしまう。
       lastNotifiedSessionIdRef.current = connection.sessionId;
       lastNotifiedWorkspaceIdRef.current = undefined;
       lastNotifiedWorkspaceCwdRef.current = undefined;
@@ -18005,6 +19439,7 @@ export function App({
     goalSnapshot?.goal?.status === 'complete' ? null : goalSnapshot;
 
   // Auto-recap: fire when the user returns after being away ≥ 3 minutes
+  // 自動要約（auto-recap）: ユーザーが 3 分以上離れてから戻ってきたときに発火する。
   const hiddenAtRef = useRef<number | null>(null);
   const lastRecapBlockCountRef = useRef(0);
   const autoRecapVersionRef = useRef(0);
@@ -18014,6 +19449,7 @@ export function App({
   }, [logicalSessionKey]);
   useEffect(() => {
     // OpenAPI and Managed hosts may not expose the daemon's recap route.
+    // OpenAPI や Managed のホストは daemon の要約ルートを公開していないことがある。
     if (!connection.capabilities?.features.includes('session_recap')) return;
     const AWAY_THRESHOLD_MS = 3 * 60 * 1000;
     const MIN_NEW_BLOCKS = 4;
@@ -18038,6 +19474,9 @@ export function App({
       const owner = sessionOwnerGuard.capture();
       // Local-only commands also append user blocks. Treat any new visible user
       // activity as invalidating the recap rather than risk placing it too late.
+      //
+      // 日本語
+      // ローカル専用のコマンドもユーザーブロックを追加する。新しく見えるユーザーの活動はすべて要約を無効化するものとして扱い、要約を遅すぎる位置に置く危険を避ける。
       const userBlockId = getLatestUserBlockId(store.getSnapshot().blocks);
       recapRequestRef.current += 1;
       const recapRequestId = recapRequestRef.current;
@@ -18049,6 +19488,10 @@ export function App({
           // result.sessionId only pins the daemon wire contract (the daemon
           // echoes the id back), not a real race; the epoch/connection checks
           // catch those. Kept so it is not simplified away as redundant.
+          //
+          // 日本語
+          // result.sessionId は daemon の通信上の約束（daemon が ID をそのまま返す）を確認しているだけで、本当の競合を防ぐものではない（それはエポック/接続のチェックが担う）。
+          // 冗長として削られないよう残している。
           if (
             autoRecapVersionRef.current !== version ||
             !owner.isCurrent() ||
@@ -18105,11 +19548,19 @@ export function App({
   // follow the tail (MessageList Rule 4). Mid-turn the echo is skipped and
   // dispatchReadOnlyStatus's resumeChatBottomFollow resumes bottom-follow,
   // so the panel is revealed even when the click comes while scrolled up.
+  //
+  // 日本語
+  // /context スラッシュコマンドとステータスバーのコンテキスト表示で共有する。アイドル時はコマンドを表示し、それによりトランスクリプトが末尾に追従する
+  // （MessageList のルール 4）。ターン途中では表示を省略し、dispatchReadOnlyStatus の resumeChatBottomFollow が末尾追従を再開するので、
+  // 上にスクロールした状態でクリックしてもパネルが見える。
   const showContextUsage = useCallback(
     (commandText: string, detail: boolean) => {
       // Read-only: every entry point (keyboard, status-bar button) runs
       // immediately, even mid-turn — only the echo is skipped while streaming
       // so the active turn is not split.
+      //
+      // 日本語
+      // 読み取り専用: どの入口（キーボード、ステータスバーのボタン）でもターン途中でも即座に実行する。ストリーミング中は実行中のターンを分断しないよう表示だけ省略する。
       if (!requireActiveSessionForLocalCommand()) return;
       const owner = sessionOwnerGuard.capture();
       const localCommandId = echoLocalCommandIfIdle(commandText);
@@ -18165,6 +19616,9 @@ export function App({
       if (!requireActiveSessionForLocalCommand()) return;
       // A record-point branch also reaches startSessionSwitch and can allocate
       // a restored child, so every branch path must honor load admission.
+      //
+      // 日本語
+      // 記録時点からの分岐（branch）も startSessionSwitch に到達し、復元された子を割り当てることがあるので、すべての分岐経路で負荷による受付制限に従う必要がある。
       if (overloadPausedRef.current && !managedModeRef.current) {
         pushToast(
           'warning',
@@ -18202,6 +19656,9 @@ export function App({
         .then(async (result) => {
           // The branch itself was created, so source-copy warnings apply
           // whether or not the follow-up switch completes.
+          //
+          // 日本語
+          // 分岐自体は作成されたので、続く切り替えが完了したかどうかに関わらず、元からのコピーに関する警告は適用される。
           if (result.sourceWarnings?.length)
             pushToast('warning', result.sourceWarnings.join(' '));
           if (
@@ -18210,6 +19667,9 @@ export function App({
           ) {
             // The branch metadata was already published even when its
             // switch was refused or aborted.
+            //
+            // 日本語
+            // 切り替えが拒否・中断された場合でも、分岐のメタデータは既に公開されている。
             if (sourceWorkspaceCwd) {
               sessionCatalogController.invalidateWorkspace(sourceWorkspaceCwd);
             }
@@ -18241,6 +19701,10 @@ export function App({
             // The recovery reload targets whatever session is selected when
             // the branch call returns. If the user switched away in flight,
             // report the failure without refreshing the unrelated session.
+            //
+            // 日本語
+            // 回復用の再読み込みは、分岐の呼び出しが返った時点で選択されているセッションを対象にする。実行中にユーザーが切り替えていたら、
+            // 無関係なセッションを更新せずに失敗だけを通知する。
             if (connectionRef.current.sessionId !== sourceSessionId) {
               pushToast('error', t('branch.failed'));
               return;
@@ -18254,6 +19718,9 @@ export function App({
             }
             // A switch landing while the recovery reload is in flight
             // supersedes it; the outcome toast belongs to the source session.
+            //
+            // 日本語
+            // 回復用の再読み込み中に切り替えが完了したら、そちらが優先される。結果のトーストは元のセッションのもの。
             if (connectionRef.current.sessionId !== sourceSessionId) return;
             pushToast(
               'error',
@@ -18406,20 +19873,30 @@ export function App({
     },
     [],
   );
+  // 【補足】createNewSession: 「New chat / New task」の処理。現在のセッションをクリアして新しい下書き状態にする
+  // （daemon セッションはまだ作らず、最初のプロンプトで ensureSessionForPrompt が作る）。
+  // サイドバー、Workspaces パネル、セッション削除後の着地などから呼ばれる。
   const createNewSession = useCallback(
     async (
       intent: NewSessionIntent,
-      /** Preserve the current full-page view and/or active panel while clearing. */
+      /** Preserve the current full-page view and/or active panel while clearing. （クリア時に、現在の全面ビューやアクティブなパネルを保持する。） */
       opts?: {
         keepView?: boolean;
         keepPanel?: boolean;
         // A directory recovery reset clears local state; a later prompt
         // still observes fresh-child admission independently.
+        //
+        // 日本語
+        // ディレクトリの回復用リセットはローカル状態をクリアする。後のプロンプトは新しい子の受理を独立に観測する。
         allowRecoveryReset?: boolean;
         /**
          * Git mode the new workspace draft starts with. Set here, in the same
          * synchronous step that resets the previous intent, so the first
          * prompt sees it even while the clear is still in flight.
+         *
+         * 日本語
+         * 新しいワークスペースの下書きが開始時に持つ Git モード。前の意図をリセットするのと同じ同期処理の中でここで設定するので、
+         * クリアがまだ実行中でも最初のプロンプトはこれを参照できる。
          */
         gitIntent?: SessionGitIntent;
         carryManualTitle?: string;
@@ -18476,6 +19953,12 @@ export function App({
           // clear below is told to drop the connection's live context: an
           // undefined pending context means "inherit from the connection", so
           // leaving it in place would send the first prompt back to Live.
+          //
+          // 日本語
+          // 信頼済みのプライマリがない場合、daemon がスタンドアロンの下書きを提供していればそちらへ移る。そうでなければ、その構成での未作成の下書きと同じく
+          // cwd なしの素の下書きにフォールバックし、Live の経路には留まらない。ここで startLive('new') を試みると、Live Voice が使えないときに例外になり
+          // New task のクリックが捨てられてしまう（#12620）。undefined が「素の下書き」を意味するのは、下のクリア処理に接続の Live コンテキストを破棄するよう
+          // 指示しているから: 保留中のコンテキストが undefined なら「接続から継承」を意味するので、そのままだと最初のプロンプトが Live に戻ってしまう。
           const primaryCwd = workspacesRef.current.find(
             (entry) => entry.primary && entry.trusted !== false,
           )?.cwd;
@@ -18528,6 +20011,10 @@ export function App({
             // never retried on its own; the recovery path is the one place
             // that can re-ask. Gated inside the provider to the genuinely-
             // missing state, so an already-branded shell is unaffected.
+            //
+            // 日本語
+            // ブランドの取得は capabilities とは独立に失敗し、単独では再試行されない。再度問い合わせられるのは回復経路だけ。
+            // プロバイダー内で本当に欠けている状態に限定しているので、既にブランドのあるシェルには影響しない。
             refreshWorkspaceBrand?.();
           } catch (error) {
             reportError(error, t('session.capabilitiesFailed'));
@@ -18573,6 +20060,10 @@ export function App({
       // leaks into the next created session; a caller-supplied intent takes
       // its place. The ref is written too so a prompt admitted before the
       // next render reads the same answer.
+      //
+      // 日本語
+      // 新しいチャットを始めたら保留中の Git モードの意図を破棄し、次に作成するセッションへ漏れないようにする。呼び出し元が指定した意図がそれに代わる。
+      // ref にも書き込むので、次の描画より前に受理されたプロンプトも同じ答えを読む。
       const nextGitIntent: SessionGitIntent =
         nextContext?.kind === 'workspace'
           ? (opts?.gitIntent ?? { mode: 'current' })
@@ -18584,16 +20075,27 @@ export function App({
       // effect never re-fires when "New chat" leaves sessionId and
       // workspace unchanged, silently dropping the enabled default. A
       // caller-supplied intent counts as an explicit choice and wins.
+      //
+      // 日本語
+      // 新しい下書きは明示的な選択の新しい境界: ワークツリーの既定値を再度有効にする。世代を増やさないと、「New chat」で sessionId とワークスペースが
+      // 変わらないときに立ち上がりエッジの effect が再発火せず、有効な既定値が黙って落ちてしまう。呼び出し元が指定した意図は明示的な選択とみなし優先する。
       gitModeIntentTouchedRef.current = opts?.gitIntent !== undefined;
       gitModeDefaultConditionRef.current = false;
       setGitDraftGeneration((generation) => generation + 1);
       // Close the drawer before awaiting so a failed createSession() doesn't leave
       // it stuck open with the page scroll still locked, matching loadSidebarSession.
+      //
+      // 日本語
+      // await の前にドロワーを閉じ、createSession() が失敗してもドロワーが開いたまま（ページのスクロールもロックされたまま）にならないようにする（loadSidebarSession と同じ）。
       closeMobileDrawer();
       // Starting a new chat means the user wants to see it — leave any open
       // Settings/Status panel so the fresh chat is visible (no-op when closed).
+      //
+      // 日本語
+      // 新しいチャットを始めるのはそれを見たいということ: 開いている Settings/Status パネルを離れて新しいチャットを見えるようにする（閉じていれば何もしない）。
       if (!opts?.keepPanel) {
         // Explicit navigation cancels any pending shrink-fold split restore.
+        // 明示的な画面遷移は、保留中の縮小折りたたみからの分割復元をキャンセルする。
         splitFoldedByShrinkRef.current = false;
         closePanel();
       }
@@ -18604,6 +20106,11 @@ export function App({
       // createSession rejects a live context (#12620). Only a context this
       // click chose to leave is dropped — a workspace connection still
       // inherits its cwd on the next prompt.
+      //
+      // 日本語
+      // Live を離れることを接続まで伝える必要がある: `undefined` は下流で「接続から継承」を表す番兵値（sentinel）なので、クリアだけだと
+      // 今離れた Live コンテキストを最初のプロンプトに渡してしまい、createSession は Live コンテキストを拒否する（#12620）。
+      // 破棄するのはこのクリックが離れると決めたコンテキストだけ。ワークスペースの接続は次のプロンプトでも cwd を継承する。
       const dropSessionContextOnClear =
         nextContext === undefined &&
         connectionRef.current.sessionContext?.kind === 'live';
@@ -18635,6 +20142,9 @@ export function App({
         }
         // Clear after successful clearSession — if it rejects, the old
         // session's worktree/branch state is preserved.
+        //
+        // 日本語
+        // clearSession が成功した後でクリアする。reject された場合は、古いセッションのワークツリー/ブランチ状態が保たれる。
         setSessionWorktree(undefined);
         setSessionBranch(undefined);
         return true;
@@ -18677,6 +20187,10 @@ export function App({
    */
   // The Workspaces panel's rows always name a workspace; a stable identity
   // matters because the panel keys its column definitions on this handler.
+  //
+  // 日本語
+  // ワークスペースの意図を直列化して処理する。アクティブなセッションは所有者を保ったまま新しいチャットに置き換えられ、下書きは次のセッションの対象だけが変わる。
+  // Workspaces パネルの行は常にワークスペースを指定する。パネルはこのハンドラを基準に列定義をキー付けするので、同一性の安定が重要。
   const handlePanelNewSession = useCallback(
     (workspaceCwd: string) =>
       createNewSession({ kind: 'workspace', cwd: workspaceCwd }),
@@ -18688,6 +20202,10 @@ export function App({
    * leave the deleted conversation and open a fresh draft in the same
    * workspace context. Shared by the Session Overview panel, the sidebar row
    * delete, and the delete-session picker (issue #12619).
+   *
+   * 日本語
+   * クライアントが現在接続しているセッションを削除した後の着地先: 削除された会話を離れ、同じワークスペースのコンテキストで新しい下書きを開く。
+   * Session Overview パネル、サイドバーの行の削除、セッション削除ピッカーで共有する（issue #12619）。
    */
   const handleCurrentSessionRemoved = useCallback(
     async (removed: { sessionId: string; workspaceCwd: string }) => {
@@ -18696,6 +20214,10 @@ export function App({
       // cwd of its own; the call sites substitute the primary workspace cwd
       // for a missing one, which must not pull the post-delete landing into
       // that workspace (#12619).
+      //
+      // 日本語
+      // ワークスペースなしの領域（スタンドアロン）の現在のセッションは自分の cwd を持たない。呼び出し側は欠けた cwd をプライマリワークスペースの cwd で
+      // 代用するが、それで削除後の着地先をそのワークスペースに引き込んではならない（#12619）。
       const removedWorkspaceCwd =
         current.sessionContext?.kind === 'standalone'
           ? ''
@@ -18704,6 +20226,10 @@ export function App({
       // answers the delete request, so the attachment is usually already
       // cleared by the time this runs. Only a *different* attached session
       // means the client moved on mid-delete (#12619).
+      //
+      // 日本語
+      // daemon は削除リクエストに応答する前に終端の `session_closed` フレームを発行するので、これが実行される頃には接続は通常既にクリアされている。
+      // *別の* セッションに接続している場合だけ、削除中にクライアントが移動したことを意味する（#12619）。
       if (
         current.sessionId !== undefined &&
         current.sessionId !== removed.sessionId
@@ -18718,6 +20244,7 @@ export function App({
           return;
       } else if (current.workspaceCwd || lockedWorkspaceCwd) {
         // The client moved into a workspace after the delete started.
+        // 削除開始後にクライアントがワークスペースへ移動した。
         return;
       }
       const cleared = await createNewSession(
@@ -18728,6 +20255,9 @@ export function App({
             }
           : // No-workspace landing: a fresh standalone draft where the daemon
             // supports one, mirroring the Session Overview delete (#12619).
+            //
+            // 日本語
+            // ワークスペースなしの着地先: daemon が対応していれば新しいスタンドアロンの下書き。Session Overview での削除と同じ（#12619）。
             { kind: 'global' },
         {
           keepView: true,
@@ -18745,6 +20275,10 @@ export function App({
         : // The no-workspace landing only counts while the client stays
           // cwd-less; the primary fallback is a display default, not where
           // the deleted session lived.
+          //
+          // 日本語
+          // ワークスペースなしの着地が有効なのは、クライアントが cwd なしのままである間だけ。プライマリへのフォールバックは表示上の既定値であり、
+          // 削除されたセッションがあった場所ではない。
           !(latest.workspaceCwd || lockedWorkspaceCwd);
       if (
         cleared &&
@@ -18789,6 +20323,10 @@ export function App({
         // the draft's own workspace changes nothing and must keep an armed
         // intent. Compared before the ref is overwritten below. `undefined`
         // is the primary selection on both sides.
+        //
+        // 日本語
+        // 入力欄のピッカーはチェック済みの行に対しても発火する。下書き自身のワークスペースを再選択しても何も変わらず、有効化された意図は保たなければならない。
+        // 下で ref を上書きする前に比較する。`undefined` はどちら側でもプライマリの選択を表す。
         const sameTarget = workspaceCwd === selectedWorkspaceCwdRef.current;
         if (!sameTarget) pendingManualTitleRef.current = undefined;
         const subscriptionDraft = subscriptionDraftModelRef.current;
@@ -18807,6 +20345,9 @@ export function App({
         );
         // The intent was armed for the previous draft workspace; a switch
         // must not carry a branch/worktree request over to another repo.
+        //
+        // 日本語
+        // 意図は前の下書きのワークスペース用に有効化されたもの。切り替え時にブランチ/ワークツリーの要求を別のリポジトリへ持ち越してはならない。
         if (!sameTarget) {
           gitModeIntentRef.current = { mode: 'current' };
           setGitModeIntent({ mode: 'current' });
@@ -18820,7 +20361,7 @@ export function App({
     [createNewSession, setPendingSessionContext],
   );
 
-  /** Refreshes once and switches only from the accepted capability snapshot. */
+  /** Refreshes once and switches only from the accepted capability snapshot. （一度だけ再取得し、受理された capabilities のスナップショットからのみ切り替える。） */
   const reconcileAddedWorkspace = useCallback(
     async (canonicalCwd: string): Promise<boolean> => {
       try {
@@ -18844,7 +20385,7 @@ export function App({
     [refreshWorkspaceCapabilities, reportError, switchWorkspace],
   );
 
-  /** Registers an existing directory through the shared mutation lane. */
+  /** Registers an existing directory through the shared mutation lane. （既存のディレクトリを、共有の変更処理レーン（mutation lane）を通じて登録する。） */
   const handleAddWorkspace = useCallback(
     async (cwd: string, persist: boolean, displayName?: string) => {
       if (workspaceMutationTokenRef.current) {
@@ -18923,6 +20464,15 @@ export function App({
   // the target answers with an empty (not failed) list. Before in-place browse
   // the location switch navigated first, so all of these re-resolved against
   // the target.
+  //
+  // 日本語
+  // ダイアログが閲覧している場所が、このシェルが実際に接続している daemon かどうか。`handleAddRemoteWorkspace` がローカル追加か
+  // リモートのプロキシかを選ぶのと同じ比較。
+  // 下の capabilities に基づく操作はすべて `workspace.capabilities` を読むが、それは接続中の daemon だけを表す。別の場所がその場で選ばれている間は、
+  // 問い合わせない限り対象の答えは分からないので、接続中の daemon の値を仮定せず、正直にその操作を出さない。
+  // 仮定すると: ネイティブのピッカーは違うマシン上で OS のダイアログを開いてその結果を対象に登録してしまい、Persist スイッチは対象の生の 501 を表示するか、
+  // 次の再起動で消えるワークスペースを黙って登録してしまい、このファイルシステムの cwd を初期値にすると対象は空の（失敗ではない）一覧を返してしまう。
+  // その場での閲覧が導入される前は場所の切り替えが先に画面遷移していたので、これらはすべて対象に対して解決し直されていた。
   const workspaceAddLocationIsConnected =
     workspaceAddSelectedLocation ===
     (workspace.baseUrl || window.location.origin);
@@ -18960,6 +20510,9 @@ export function App({
   // Suggest paths from the selected location's daemon, not necessarily the
   // currently connected one. This lets the user browse a remote daemon's
   // folders without navigating the page.
+  //
+  // 日本語
+  // 現在接続中の daemon ではなく、選択した場所の daemon からパスを候補として出す。これによりページ遷移せずにリモートの daemon のフォルダを閲覧できる。
   const suggestWorkspacePathsForLocation = useMemo(() => {
     if (!hasRemoteWorkspaceLocation) {
       return workspaceActions.suggestWorkspacePaths;
@@ -19006,6 +20559,9 @@ export function App({
       ) {
         // The user browsed a different daemon's folders in place. Register
         // the workspace there via REST, then navigate to that daemon.
+        //
+        // 日本語
+        // ユーザーはその場で別の daemon のフォルダを閲覧した。REST でそちらにワークスペースを登録してから、その daemon へ移動する。
         await addWorkspaceToDaemon(
           workspaceAddSelectedLocation,
           cwd,
@@ -19019,6 +20575,9 @@ export function App({
           // Multi-daemon (#13727): an already-connected host needs no
           // navigation — focus it in-app and hand the new workspace's
           // preselection to the remounted picker state.
+          //
+          // 日本語
+          // マルチ daemon（#13727）: 既に接続済みのホストなら画面遷移は不要。アプリ内でフォーカスし、新しいワークスペースの事前選択を再マウントされたピッカーの状態へ渡す。
           daemonTarget.focusHost({ origin: targetOrigin });
           refreshAllHosts();
           return;
@@ -19030,6 +20589,11 @@ export function App({
         // daemon we just registered on would boot into a fresh, empty Add
         // Workspace dialog on top of the workspace the user already added.
         // The add is finished — there is no flow left to continue.
+        //
+        // 日本語
+        // 対象の daemon へ移動し、ユーザーが新しいワークスペースに着地するようにする。意図的に単純な切り替えにしており、selectRemoteWorkspaceLocation() は使わない:
+        // そのヘルパーは対象 URL に `addRemoteWorkspace=browse` の続きを仕込むので、登録したばかりの daemon が、ユーザーが既に追加したワークスペースの上に
+        // 新しい空の Add Workspace ダイアログを開いて起動してしまう。追加は完了しており、続ける流れは残っていない。
         navigateToDaemon(targetOrigin, getDaemonToken(targetOrigin));
         return;
       }
@@ -19055,6 +20619,7 @@ export function App({
   }, []);
 
   // Which computer the folder step is reading, for loading and error states.
+  // フォルダ選択ステップがどのコンピューターを読んでいるか。読み込み中/エラー状態の表示に使う。
   const workspaceAddRemoteHost = isPageOriginDaemon(
     workspaceAddSelectedLocation,
   )
@@ -19067,6 +20632,9 @@ export function App({
   /**
    * Reconciles either a known committed cwd or an unknown POST outcome. Known
    * commits may switch; unknown outcomes require explicit user acknowledgement.
+   *
+   * 日本語
+   * 既知の確定済み cwd、または結果不明の POST のいずれかを整合させる。既知の確定なら切り替えてよいが、結果不明の場合はユーザーの明示的な確認が必要。
    */
   const refreshScratchOutcome = useCallback(async () => {
     setScratchOutcome('refreshing');
@@ -19103,6 +20671,10 @@ export function App({
   /**
    * Creates at most one scratch directory per intent and locks further POSTs
    * whenever timeout, transport failure, or refresh leaves the result unclear.
+   *
+   * 日本語
+   * 意図 1 つにつき作業用（scratch）ディレクトリを最大 1 つ作成し、タイムアウト・通信失敗・再取得によって結果が不明になったら以降の POST をロックする。
+   * 【補足】POST は冪等（idempotent）でないため、結果不明のまま再送するとディレクトリが重複作成される恐れがある。そのための安全策。
    */
   const handleCreateScratchWorkspace = useCallback(async () => {
     if (
@@ -19156,6 +20728,10 @@ export function App({
   // in-app (no document reload), carrying the target cwd and any typed draft
   // text so the remounted composer lands ready to submit there. Attachments
   // cannot cross the provider remount and are dropped.
+  //
+  // 日本語
+  // 別の接続済みホストで選ばれたワークスペース（#13727）: そのホストにアプリ内でフォーカスし（ドキュメントの再読み込みなし）、対象の cwd と入力済みの
+  // 下書きテキストを持ち越して、再マウントされた入力欄がそこで送信できる状態で着地するようにする。添付ファイルはプロバイダーの再マウントを越えられないので破棄される。
   const handleSelectHostedWorkspace = useCallback(
     (hostOrigin: string, cwd: string | undefined) => {
       if (!daemonTarget || hostOrigin === focusedHostOrigin) {
@@ -19472,6 +21048,10 @@ export function App({
   // Carries the specific host diagnostic across ChatSurface's generic
   // approval/question-rejection error sinks so transport errors and mode-lock
   // refusals preserve their cause without double-reporting.
+  //
+  // 日本語
+  // ホスト固有の診断情報を、ChatSurface の汎用の承認/質問拒否エラーの受け口を越えて運ぶ。これにより通信エラーやモードロックによる拒否が、
+  // 二重に通知されることなく原因を保てる。
   const pendingPermissionFailureRef = useRef<{
     error: unknown;
     fallback: string;
@@ -19729,6 +21309,8 @@ export function App({
     }
   }, [createNewSession, onSessionIdChange]);
 
+  // 【補足】loadSidebarSession: 既存のセッションを読み込んで現在のチャットに表示する（サイドバーのセッション行のクリックなど）。
+  // パネルやドロワーを閉じ、分割ビューの復元予約を取り消してから、daemon からトランスクリプトを読み込む。
   const loadSidebarSession = useCallback(
     async (
       sessionId: string,
@@ -19740,6 +21322,10 @@ export function App({
       // Suppress the generation bump for the jump's own load so a rejection
       // from `loadSidebarSession` stays current in `runArtifactLibrarySessionJump`'s
       // catch block and still clears pending state and surfaces the error.
+      //
+      // 日本語
+      // ジャンプ自身の読み込みでは世代を増やさない。そうすることで `loadSidebarSession` からの reject が `runArtifactLibrarySessionJump` の catch ブロックで
+      // 現在のものとして扱われ、保留状態をクリアしてエラーを表示できる。
       if (artifactLibraryJumpDispatchingRef.current !== sessionId) {
         artifactLibraryJumpGenRef.current += 1;
       }
@@ -19800,8 +21386,12 @@ export function App({
       closeMobileDrawer();
       // Loading another session should reveal its chat, not stay on the
       // Settings/Status panel (no-op when the panel is closed).
+      //
+      // 日本語
+      // 別のセッションを読み込んだらそのチャットを表示すべきで、Settings/Status パネルに留まるべきではない（パネルが閉じていれば何もしない）。
       closePanel();
       // Explicit navigation cancels any pending shrink-fold split restore.
+      // 明示的な画面遷移は、保留中の縮小折りたたみからの分割復元をキャンセルする。
       splitFoldedByShrinkRef.current = false;
       try {
         await sessionActions.loadSession(sessionId, {
@@ -19913,6 +21503,9 @@ export function App({
   // A session row opened from a fan-out host group (#13727): same in-app
   // focus switch as the hosted composer pick, with an 'open' intent drained
   // by the handoff effect below.
+  //
+  // 日本語
+  // ファンアウト先ホストのグループから開いたセッション行（#13727）: ホスト側入力欄での選択と同じアプリ内フォーカス切り替えで、'open' の意図は下の引き継ぎ effect が消化する。
   const handleOpenHostSession = useCallback(
     (origin: string, sessionId: string, workspaceCwd?: string) => {
       if (!daemonTarget) return;
@@ -19932,6 +21525,10 @@ export function App({
   // Drain the intent carried across a focused-host switch (#13727): fires
   // once the NEW host's provider is connected; stale intents from an
   // aborted switch (user moved to a third host meanwhile) are dropped.
+  //
+  // 日本語
+  // フォーカスしたホストの切り替えをまたいで運ばれた意図を消化する（#13727）: *新しい* ホストのプロバイダーが接続されたら一度発火する。
+  // 中断された切り替え（その間にユーザーが第三のホストへ移動した）による古い意図は捨てる。
   const pendingHostHandoff = daemonTarget?.pendingHandoff;
   useEffect(() => {
     if (!daemonTarget || !pendingHostHandoff) return;
@@ -19949,6 +21546,9 @@ export function App({
     }
     // 'create': preselect the picked workspace on this host and put any
     // carried draft text back into the composer.
+    //
+    // 日本語
+    // 'create': このホストで選んだワークスペースを事前選択し、持ち越した下書きテキストを入力欄に戻す。
     if (taken.draftText) {
       handleComposerTextChange(taken.draftText);
       editorRef.current?.insertText(taken.draftText);
@@ -20131,12 +21731,19 @@ export function App({
 
   // Shared by the sidebar entry and the Worktrees tab so both start a
   // worktree draft the same way.
+  //
+  // 日本語
+  // サイドバーの項目と Worktrees タブで共有し、どちらも同じ方法でワークツリーの下書きを始める。
   const handleNewWorktreeSession = useCallback(
     (workspaceCwd?: string) => {
       // The intent travels with the draft it belongs to: set inside
       // createNewSession's synchronous step, it is what the first prompt
       // reads, and any later session start or workspace switch resets it
       // like any other intent.
+      //
+      // 日本語
+      // 意図はそれが属する下書きと一緒に運ばれる: createNewSession の同期処理の中で設定されるので最初のプロンプトがそれを読み、
+      // 以後のセッション開始やワークスペース切り替えでは他の意図と同様にリセットされる。
       const targetWorkspaceCwd =
         workspaceCwd ??
         lockedWorkspaceCwd ??
@@ -20154,6 +21761,10 @@ export function App({
   // Clicking a card in the Session Overview panel switches the current window
   // to that session. loadSidebarSession already closes the panel, so this just
   // returns to the chat view and reports load failures.
+  //
+  // 日本語
+  // Session Overview パネルのカードをクリックすると、現在のウィンドウがそのセッションに切り替わる。loadSidebarSession が既にパネルを閉じるので、
+  // ここではチャット画面に戻って読み込み失敗を通知するだけ。
   const handleOpenSessionFromOverview = useCallback(
     (
       sessionId: string,
@@ -20163,6 +21774,7 @@ export function App({
     ) => {
       splitClassificationGenerationRef.current += 1;
       // Explicit navigation cancels any pending shrink-fold split restore.
+      // 明示的な画面遷移は、保留中の縮小折りたたみからの分割復元をキャンセルする。
       if (mainView === 'split' || splitFoldedByShrinkRef.current) {
         notifyControlledSplitClose();
         clearSplitSessions();
@@ -20224,6 +21836,8 @@ export function App({
   );
 
   // Markdown links and browser notifications share the session navigation path.
+  // Markdown のリンクとブラウザ通知は、セッション移動の経路を共有する。
+  // 【補足】window の CustomEvent を介して、深くネストしたコンポーネントからここへセッション移動を依頼する仕組み。
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (
@@ -20308,6 +21922,9 @@ export function App({
 
   // Listen for toast requests from deeply nested components (markdown links
   // and artifact actions reporting a failed external open, for example).
+  //
+  // 日本語
+  // 深くネストしたコンポーネント（例: 外部オープンの失敗を報告する Markdown リンクやアーティファクト操作）からのトースト要求を待ち受ける。
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<ToastRequestDetail>).detail;
@@ -20349,6 +21966,14 @@ export function App({
   // rejects if the bound session can't be opened (archived/deleted), supersedes,
   // or times out — so the caller only records the run after it truly happened,
   // never on a failed session switch. Only one bound run waits at a time.
+  //
+  // 日本語
+  // スケジュールタスク画面からの手動「今すぐ実行」。セッションに紐付いたタスクは自分のセッションで実行され（手動実行と定期実行が 1 つのトランスクリプトを共有するため）、
+  // 紐付いていないタスクは現在のセッションで実行される。セッションの切り替えは非同期なので、対象セッションが完全にアクティブになるまで
+  // ラッチ（latch）がプロンプトを保持してから送信する。
+  // 戻り値の Promise は、プロンプトが実際にキューに入った（ENQUEUED）時点で resolve し、紐付いたセッションを開けない（アーカイブ/削除済み）、
+  // 置き換えられた、またはタイムアウトした場合は reject する。そのため呼び出し元は本当に実行された後にだけ実行を記録し、
+  // セッション切り替えに失敗したときには記録しない。待機できる紐付き実行は同時に 1 つだけ。
   const boundRunRuntimeClientRef = useRef(workspace.client);
   boundRunRuntimeClientRef.current = workspace.client;
   const pendingBoundRunRef = useRef<{
@@ -20421,6 +22046,17 @@ export function App({
   // the send settles WITHOUT admitting (onSubmitBefore cancel) or throws before
   // admission, reject so the caller skips recording a run that never reached the
   // session.
+  //
+  // 日本語
+  // 手動実行のプロンプトを「現在の」セッションのキューに入れ、ターン全体の完了ではなく daemon が受理（ADMIT）した時点で resolve する。
+  // sendPrompt は waitForAcceptedPromptCompletion（ターン終了）で resolve するが、それでは遅すぎる: 長い実行や権限待ちで止まった実行、
+  // あるいはタブが閉じられた場合、セッション内では実行されても記録されないことになる。`onAdmitted` は submitPrompt の受理時に発火する。
+  // ここでは意図的に受理前のタイムアウトを設けない。`sendPrompt` は中断できないので、送信がまだ実行中にタイマーが reject すると、
+  // 呼び出し元が reject を処理して記録を省略した *後* に遅れて受理され、プロンプトがセッションで実行されてしまう恐れがある
+  // （記録されない実行をユーザーが再試行して重複させうる）。受理に結び付けておけば、受理されたプロンプトは必ず記録され、
+  // 送信が受理か確定するまで実行操作は busy のまま（再発火できない）になる。それより前の「セッションがアクティブにならない」段階は、
+  // runTaskManually の切り替えタイムアウトで引き続き上限がある。送信が受理されずに確定した場合（onSubmitBefore によるキャンセル）や受理前に例外が出た場合は
+  // reject し、セッションに届かなかった実行を呼び出し元が記録しないようにする。
   const enqueueManualRun = useCallback(
     (
       prompt: string,
@@ -20526,6 +22162,10 @@ export function App({
         // Session-less means no Goal can exist (and `sendPrompt` allocates a
         // session itself), so gate on the shared predicate rather than on a
         // bare `goalState === undefined`, which also fires with no session.
+        //
+        // 日本語
+        // セッションがなければ Goal は存在しえない（そして `sendPrompt` は自分でセッションを割り当てる）ので、セッションがない場合にも真になる
+        // 単なる `goalState === undefined` ではなく、共有の判定関数で判定する。
         if (isGoalGateBlocked()) {
           reject(new Error(t('scheduledTasks.error.goalActive')));
           return;
@@ -20587,6 +22227,10 @@ export function App({
                 // sendPrompt's guard already pushed the warning toast with
                 // load readings; mark as dispatched so reportError does not
                 // surface a duplicate error-toned toast for the same click.
+                //
+                // 日本語
+                // sendPrompt のガードが既に負荷情報付きの警告トーストを出している。dispatched（通知済み）とマークし、同じクリックに対して reportError が
+                // エラー調のトーストを重複して出さないようにする。
                 reject(
                   Object.assign(new Error(t('sidebar.overloadPaused')), {
                     _alreadyDispatched: true,
@@ -20640,6 +22284,12 @@ export function App({
   // ALREADY active, so no dep changes and the effect never re-runs — otherwise
   // the run would hang until the switch timeout and falsely report a failure).
   // Whoever fires first nulls the latch, so it runs exactly once.
+  //
+  // 日本語
+  // 保留中の紐付き実行を、そのセッションが現在の完全に読み込まれたセッションになった時点でキューに入れる。起動元は 2 つ:
+  // 下の effect（セッション切り替えで依存値が変わったとき）と、loadSidebarSession の resolve 直後の直接呼び出し（セッションが *既に* アクティブだった場合は
+  // 依存値が変わらず effect が再実行されないため。そうでないと実行は切り替えタイムアウトまで止まり、誤って失敗を報告してしまう）。
+  // 先に発火した方がラッチを null にするので、実行はちょうど 1 回になる。
   const tryFireBoundRun = useCallback(() => {
     const pending = pendingBoundRunRef.current;
     const conn = connectionRef.current;
@@ -20696,6 +22346,10 @@ export function App({
     // Resolves at prompt admission (see enqueueManualRun); the switch-timeout was
     // cleared above, so a long turn can't trip it. Recording happens in the
     // dialog once this resolves.
+    //
+    // 日本語
+    // プロンプトの受理時に resolve する（enqueueManualRun 参照）。切り替えタイムアウトは上でクリア済みなので、長いターンで発動することはない。
+    // 記録は resolve 後にダイアログ側で行う。
     enqueueManualRun(
       pending.prompt,
       pending.taskIsStale,
@@ -20722,6 +22376,9 @@ export function App({
       sessionId: string | null,
       // The workspace the bound session lives in: restoring it from another
       // workspace's conversation would name the wrong one.
+      //
+      // 日本語
+      // 紐付いたセッションが属するワークスペース: 別のワークスペースの会話から復元すると誤ったワークスペースを指してしまう。
       workspaceCwd?: string,
       taskIsStale?: () => boolean,
       beforeTaskDispatch?: () => void | Promise<void>,
@@ -20729,6 +22386,7 @@ export function App({
       showChat();
       if (!sessionId) {
         // Unbound: runs in the current session — resolves at admission.
+        // 紐付きなし: 現在のセッションで実行し、受理時に resolve する。
         const activeLogicalKey = getLogicalSessionKey(
           connectionRef.current.sessionId,
           connectionRef.current.workspaceCwd,
@@ -20749,6 +22407,10 @@ export function App({
       // reject the old promise so its caller doesn't record a dropped run.
       // Once the older run has already started dispatching, refuse the
       // incoming run instead of cancelling an in-flight POST.
+      //
+      // 日本語
+      // 新しい紐付き実行は、まだラッチで待っている古いものを置き換える。古い Promise を reject し、その呼び出し元が破棄された実行を記録しないようにする。
+      // 古い実行が既に送信を始めていたら、実行中の POST をキャンセルする代わりに、新しく来た実行の方を拒否する。
       const prev = pendingBoundRunRef.current;
       if (prev) {
         if (prev.dispatchStarted) {
@@ -20805,6 +22467,9 @@ export function App({
           // Fire immediately when the session was already active (no dep change
           // to trigger the effect); a no-op if the load is still settling, in
           // which case the effect picks it up.
+          //
+          // 日本語
+          // セッションが既にアクティブだった場合（effect を起こす依存値の変化がない）は即座に発火する。読み込みがまだ確定していなければ何もせず、その場合は effect が拾う。
           .then(() => {
             if (pendingBoundRunRef.current !== pending) return;
             if (
@@ -21121,6 +22786,10 @@ export function App({
       // Capture the exact object identity that `createNewSession` synchronously
       // installed before its first `await`, so an overlapping run can neither
       // claim nor clear another run's title object.
+      //
+      // 日本語
+      // `createNewSession` が最初の `await` より前に同期的に設定したオブジェクトの同一性そのものを控える。そうすることで、重なって実行された別の処理が
+      // 他の実行のタイトルオブジェクトを奪ったりクリアしたりできないようにする。
       const carriedManualTitleToken =
         request.sessionTitle &&
         pendingManualTitleRef.current !== prevTitleBeforeCreate
@@ -21378,6 +23047,10 @@ export function App({
     // opened: openCockpit() silently aborts on the approval-overlay and
     // active-session guards, and closing the drawer anyway would drop the
     // interactive workflow surface without delivering the expand action.
+    //
+    // 日本語
+    // フローティングのインスペクタのドロワーを閉じるのは、コックピットが実際に開いたときだけ: openCockpit() は承認オーバーレイやアクティブセッションの
+    // ガードで黙って中断するので、それでもドロワーを閉じると展開操作を届けないまま対話的なワークフロー画面を失ってしまう。
     if (!openCockpit()) return;
     if (artifactPanelFullscreen) setArtifactPanelFullscreen(false);
     if (useFloatingArtifactPanel) {
@@ -21560,6 +23233,10 @@ export function App({
   // and opens its inline view. A run with no row in this transcript (started
   // from the runs page, a rerun, or history that is not loaded) opens in the
   // tasks dialog instead, which renders the same run view.
+  //
+  // 日本語
+  // ワークフローのチップは、実行を開始した呼び出しまでトランスクリプトをスクロールし、そのインライン表示を開く。このトランスクリプトに行がない実行
+  // （実行一覧画面から開始したもの、再実行、読み込まれていない履歴）は、代わりに同じ実行表示を描画するタスクダイアログで開く。
   const locateWorkflowTask = useCallback(
     (task: DaemonSessionWorkflowTaskStatus) => {
       const callId = task.toolUseId;
@@ -21686,6 +23363,10 @@ export function App({
   // The detail panel's "?" explains the task shown in the active tab. Shell
   // and monitor tabs carry their snapshot; a subagent tab resolves through
   // the registry by its spawning tool call. Workflow tabs name no run.
+  //
+  // 日本語
+  // 詳細パネルの「?」はアクティブなタブに表示中のタスクを説明する。シェルとモニターのタブはスナップショットを持ち、サブエージェントのタブは
+  // 起動元のツール呼び出しからレジストリ経由で解決する。ワークフローのタブは実行を指定しない。
   const activeExplainTask = useMemo(() => {
     const tab = artifactPanelTabs.find(
       (item) => item.id === activeArtifactPanelTabId,
@@ -21695,6 +23376,9 @@ export function App({
     if (tab.kind === 'subagent') {
       // The open path registers the tab under toolUseId ?? id
       // (agentTaskAsToolCall), so accept both id domains here.
+      //
+      // 日本語
+      // 開く処理はタブを toolUseId ?? id で登録する（agentTaskAsToolCall）ので、ここでは両方の ID 体系を受け付ける。
       return (
         sessionTasks.find(
           (task) =>
@@ -21765,6 +23449,9 @@ export function App({
       } finally {
         // A newer operation (or a session change) owns the latch now; leave it
         // to whoever owns it rather than releasing it under them.
+        //
+        // 日本語
+        // より新しい操作（またはセッション変更）が今ラッチを所有している。その所有者の下で解放せず、所有者に任せる。
         if (goalControlOwnerRef.current?.opId === opId) {
           goalControlOwnerRef.current = undefined;
           if (connectionRef.current.sessionId === busySessionId) {
@@ -21793,11 +23480,19 @@ export function App({
         // The workspace-scoped control does not write `connection.goalState`
         // the way `sessionActions.controlGoal` does, so install the create
         // response directly to keep the Goal strip and controls authoritative.
+        //
+        // 日本語
+        // ワークスペース単位の制御は `sessionActions.controlGoal` のように `connection.goalState` を書き込まないので、作成の応答を直接設定して
+        // Goal のストリップと操作を正しい状態に保つ。
         sessionActions.applyGoalSnapshot(sessionId, response.snapshot);
         // A detached allocation belongs to a session the user left: the
         // current view — possibly an unrelated new draft — must not receive
         // its goal strip. The missing-session publication below is only for
         // the attached flow, where the draft is becoming this session.
+        //
+        // 日本語
+        // 切り離された割り当てはユーザーが離れたセッションのもの: 現在の画面（無関係な新しい下書きかもしれない）がその Goal ストリップを受け取ってはならない。
+        // 下の「セッション未作成時の公開」は、下書きがこのセッションになりつつある接続済みの流れのためだけのもの。
         if (
           !opts?.detached &&
           (!connectionRef.current.sessionId ||
@@ -21814,6 +23509,10 @@ export function App({
         // after the user switched sessions must not release a latch a newer
         // control now holds, or the strip re-enables mid-control and a second
         // dispatch loses the daemon's CAS with a 409.
+        //
+        // 日本語
+        // `controlCurrentGoal` と同じ所有ルール: ユーザーがセッションを切り替えた後に確定した作成は、今より新しい制御が持つラッチを解放してはならない。
+        // 解放すると制御の途中でストリップが再び有効になり、2 回目の送信が daemon の CAS（compare-and-swap）で 409 になって負ける。
         if (goalControlOwnerRef.current?.opId === opId) {
           goalControlOwnerRef.current = undefined;
           setGoalControlBusy(false);
@@ -21838,6 +23537,9 @@ export function App({
 
   // The inline editor is owned by the message row. This only reports whether a
   // host takes the lifecycle over, so the row can skip its own editor.
+  //
+  // 日本語
+  // インラインのエディタはメッセージ行が所有する。これはホストがライフサイクルを引き受けるかどうかを報告するだけで、そうなら行は自分のエディタを省略できる。
   const beginUserMessageEdit = useCallback(
     (turnIndex: number, content: string) =>
       onUserMessageEditRequest?.(turnIndex, content) === true,
@@ -21882,6 +23584,7 @@ export function App({
       if (!trimmed && !images?.length && !files?.length) return false;
       const inputAnnotations = mapRestoredInputAnnotationsAfterTextChange(
         // Only reference chips follow the text; who sent it does not.
+        // テキストに追従するのは参照チップだけで、送信者の情報は追従しない。
         (original.meta?.inputAnnotations ?? []).filter(
           (annotation) => annotation?.type === 'reference',
         ),
@@ -22024,6 +23727,7 @@ export function App({
         if (rewindStarted && !admitted && isCurrent()) {
           const recover = () => {
             // Only create a replacement after the old turn has been removed.
+            // 古いターンが削除された後でだけ、置き換えのメッセージを作成する。
             if (countUserTurns(store.getSnapshot().blocks) === turnIndex) {
               store.appendLocalUserMessage(
                 preparedEdit.prompt,
@@ -22130,6 +23834,10 @@ export function App({
       // Returning true wipes the composer, so the preconditions that can be
       // checked here must be checked before that happens — a control typed
       // without a session would otherwise lose its text to a toast.
+      //
+      // 日本語
+      // true を返すと入力欄が消去されるので、ここで確認できる前提条件はその前に確認しなければならない。そうしないと、
+      // セッションなしで入力した制御コマンドがトーストと引き換えにテキストを失ってしまう。
       if (!connectionRef.current.sessionId && operation.kind !== 'set') {
         pushToast('error', t('localCommand.noSession'));
         return false;
@@ -22138,6 +23846,10 @@ export function App({
       // composer has no disabled state, so it has to refuse here. Two controls
       // read the same snapshot and stamp the same `expectedGoalId`/
       // `expectedRevision`, and the daemon rejects the loser with a 409.
+      //
+      // 日本語
+      // ストリップは制御の実行中ボタンを無効にするが、入力欄には無効状態がないので、ここで拒否する必要がある。2 つの制御は同じスナップショットを読んで
+      // 同じ `expectedGoalId`/`expectedRevision` を付けるので、daemon は負けた方を 409 で拒否する。
       if (
         goalControlOwnerRef.current ||
         goalSessionCreationInFlightRef.current
@@ -22200,6 +23912,9 @@ export function App({
         }
         // A detached goal targets its own session by id; the visible
         // transcript belongs to the session the user navigated to.
+        //
+        // 日本語
+        // 切り離された Goal は ID で自分のセッションを対象にする。表示中のトランスクリプトはユーザーが移動した先のセッションのもの。
         if (!detachedGoalSession) {
           store.appendLocalUserMessage(text, undefined, {
             localCommandId: `local-command:${randomUUID()}`,
@@ -22224,6 +23939,9 @@ export function App({
           // Release only after the dispatch settles: the daemon closes an
           // idle session when its last client detaches, and goal control
           // resolves live sessions only.
+          //
+          // 日本語
+          // 解放は送信が確定した後でだけ行う: daemon は最後のクライアントが切断されるとアイドルのセッションを閉じ、Goal の制御はライブのセッションしか解決しないため。
           if (detachedGoalClient) {
             void detachedGoalClient.detach().catch(() => undefined);
           }
@@ -22286,6 +24004,9 @@ export function App({
     [hiddenSlashCommands],
   );
 
+  // 【補足】handleSubmit: 入力欄の送信ボタン/Enter から呼ばれる入口。スラッシュコマンド（/xxx）、シェルコマンド（!xxx）、
+  // ローカルコマンドを振り分け、通常のテキストなら sendPrompt（ストリーミング中なら enqueuePrompt）へ渡す。
+  // 戻り値 true は「入力欄をクリアしてよい」、false は「入力を残す」を意味する。
   const handleSubmit = useCallback(
     (
       text: string,
@@ -22317,6 +24038,7 @@ export function App({
         return false;
       }
       // Account commands must pass login and model checks before host overrides.
+      // アカウント関連のコマンドは、ホストによる上書きより前にログインとモデルのチェックを通る必要がある。
       const subscriptionHandled = handleSubscriptionLogout(text);
       if (subscriptionHandled !== undefined) return subscriptionHandled;
       if (
@@ -22795,6 +24517,9 @@ export function App({
             // Take over only the surface this command owns: clearing an
             // unrelated settings-launched key would disarm its exclusion
             // force-close.
+            //
+            // 日本語
+            // このコマンドが所有する画面だけを引き継ぐ: 無関係な、設定から起動したキーをクリアすると、その排他的な強制クローズが解除されてしまう。
             if (settingsDialogKeyRef.current === 'builtin:model-management') {
               settingsDialogKeyRef.current = undefined;
             }
@@ -23162,6 +24887,9 @@ export function App({
             if (subCommand === 'install') {
               // Install echoes into the transcript (and its error/usage replies
               // do too); block it mid-turn so it can't split the active turn.
+              //
+              // 日本語
+              // install はトランスクリプトに表示される（エラー/使用量の応答も同様）。実行中のターンを分断しないよう、ターン途中ではブロックする。
               if (commandBlocked) return blockCommand();
               const tokens = args.slice('install'.length).trim().split(/\s+/);
               let source = '';
@@ -23304,6 +25032,9 @@ export function App({
             if (renameArg.type === 'auto' || renameArg.type === 'delegate') {
               // `/rename --auto` renames the current session; without one it
               // must not provision a session just to title it with the command.
+              //
+              // 日本語
+              // `/rename --auto` は現在のセッションの名前を変える。セッションがないときに、コマンドでタイトルを付けるためだけにセッションを用意してはならない。
               if (!requireActiveSessionForLocalCommand()) return false;
               if (commandBlocked) {
                 return enqueueBlockedCommand(text);
@@ -23424,6 +25155,9 @@ export function App({
               // Refuse before a session is provisioned; the panel's
               // initial-prompt guard stays as the backstop for tabs created
               // before a policy flip.
+              //
+              // 日本語
+              // セッションを用意する前に拒否する。パネルの初期プロンプトのガードは、ポリシー変更前に作られたタブに対する最後の防衛線として残す。
               if (
                 !modelManagementRef.current.allowAdd &&
                 isModelSetupCommand(question, connectionRef.current.commands)
@@ -23633,6 +25367,7 @@ export function App({
           }
         }
         // Forward slash commands as prompts
+        // スラッシュコマンドをプロンプトとして転送する。
         if (commandBlocked) {
           return enqueueBlockedCommand(text);
         }
@@ -23648,6 +25383,9 @@ export function App({
       } else if (!daemonAvailableRef.current) {
         // Local slash commands above stay reachable during an outage; only
         // network submissions are gated.
+        //
+        // 日本語
+        // 上のローカルのスラッシュコマンドは障害中も使える。制限するのはネットワーク経由の送信だけ。
         return false;
       } else if (text.startsWith('!')) {
         const cmd = text.slice(1).trim();
@@ -23689,6 +25427,9 @@ export function App({
             const detachedShellSession = allocation?.detachedSession;
             // A detached command owns its session: a navigation bump of the
             // drain generation cancels only current-session queue work.
+            //
+            // 日本語
+            // 切り離されたコマンドは自分のセッションを所有する: 画面遷移による drain 世代の増加がキャンセルするのは、現在のセッションのキュー処理だけ。
             if (
               !detachedShellSession &&
               drainGenerationRef.current !== generationAtSubmit
@@ -23857,6 +25598,9 @@ export function App({
   // The composer is hidden while a question is pending, so the panel itself
   // offers the /btw-side escape hatch: a side task that explains the question
   // without answering it or touching the main session.
+  //
+  // 日本語
+  // 質問が保留中は入力欄が隠れるので、パネル自体が /btw-side の逃げ道を提供する: 質問に答えたりメインのセッションに触れたりせずに、質問を説明するサイドタスク。
   const handleAskUserDetails = useCallback(async () => {
     const request = pendingAskUserApproval;
     const parentSessionId = connection.sessionId;
@@ -23864,6 +25608,9 @@ export function App({
     if (!request || !parentSessionId) return;
     // The association outlives the details tab (and reloads): a closed tab
     // must reopen its existing child, not provision a second one.
+    //
+    // 日本語
+    // 対応付けは詳細タブより（リロードより）長生きする: 閉じたタブは既存の子を開き直すべきで、2 つ目を用意してはならない。
     const existingChild =
       detailsChildrenRef.current[parentSessionId]?.[request.id];
     const questions = formatAskUserQuestions(request.rawInput);
@@ -23876,6 +25623,11 @@ export function App({
       // 409s (session_archived), which would otherwise trap every later click.
       // On a query failure fall back to the persisted binding (no worse than
       // trusting it outright).
+      //
+      // 日本語
+      // 子はどの画面（サイドバー、Overview、アクティビティカタログ）や別のブラウザタブからでもアーカイブでき、そのどれもこの結び付けには触れない。
+      // 接続する前にまだアクティブか確認する: アーカイブ済みの子の読み込みは 409（session_archived）になり、以後のクリックがすべて閉じ込められてしまうため。
+      // 問い合わせに失敗したら保存済みの結び付けにフォールバックする（無条件に信用するより悪くはならない）。
       try {
         const page = await loadSessionCatalogOnce(
           workspace.client,
@@ -23899,12 +25651,17 @@ export function App({
         }
       } catch {
         // Keep the persisted binding when the check cannot run.
+        // チェックを実行できないときは、保存済みの結び付けを残す。
       }
     }
     // The catalog query is async: the question may have been answered, ignored
     // or cancelled, or the user may have switched sessions, during the
     // round-trip. Re-check before opening a tab so we do not add a details tab
     // for a resolved question or into another session's tab list.
+    //
+    // 日本語
+    // カタログの問い合わせは非同期: その往復の間に質問が回答・無視・キャンセルされたり、ユーザーがセッションを切り替えたりしているかもしれない。
+    // タブを開く前に再確認し、解決済みの質問の詳細タブや、別セッションのタブ一覧への追加を防ぐ。
     if (
       pendingAskUserApprovalRef.current?.id !== request.id ||
       connectionRef.current.sessionId !== parentSessionId
@@ -23924,6 +25681,10 @@ export function App({
 
   // Runs once the daemon has settled the cancelled turn, so the transcript
   // holds everything the turn produced.
+  //
+  // 日本語
+  // daemon がキャンセルしたターンを確定させた後に実行されるので、トランスクリプトにはそのターンが生成したものがすべて含まれている。
+  // 【補足】キャンセルしたプロンプトを入力欄に戻し（take back）、可能なら rewind で履歴からも消す処理。
   const takeBackCancelledPrompt = useCallback(
     async ({
       prompt: cancelled,
@@ -23937,6 +25698,9 @@ export function App({
         connectionRef.current.sessionId === sessionId;
       // The turn index of the cancelled prompt while it is still the newest
       // turn and nothing but thoughts and notices came after it.
+      //
+      // 日本語
+      // キャンセルしたプロンプトのターン番号。ただしそれがまだ最新のターンで、その後に思考と通知しか来ていない間だけ。
       const bareTurnIndex = () => {
         if (!isCurrent()) return undefined;
         const blocks = store.getSnapshot().blocks;
@@ -23969,9 +25733,15 @@ export function App({
       }
       // A partial transcript cannot tell which turn the prompt was, so the
       // prompt goes back to the composer but stays in history.
+      //
+      // 日本語
+      // トランスクリプトが部分的だと、プロンプトがどのターンだったか分からない。そのためプロンプトは入力欄に戻すが、履歴には残す。
       if (!historyComplete) return;
       // Hold prompts from here until the rewind has shown up in the
       // transcript or is known not to happen.
+      //
+      // 日本語
+      // ここから、rewind がトランスクリプトに現れるか、起きないことが分かるまでプロンプトを保留する。
       let lifted = false;
       const pending = {
         sessionKey: logicalSessionKey,
@@ -23995,6 +25765,10 @@ export function App({
         // Only ever rewind the daemon's newest turn: a prompt cancelled before
         // it reached the model has no snapshot of its own, and the newest one
         // then belongs to the turn before it.
+        //
+        // 日本語
+        // rewind するのは常に daemon の最新のターンだけ: モデルに届く前にキャンセルされたプロンプトは自分のスナップショットを持たず、
+        // その場合の最新スナップショットは 1 つ前のターンのものになるため。
         const newest = snapshots[snapshots.length - 1];
         const blocks = store.getSnapshot().blocks;
         const current = getLatestUserBlock(blocks);
@@ -24015,6 +25789,7 @@ export function App({
           silent: true,
         });
         // `pendingRewind` releases itself once the transcript shows the rewind.
+        // `pendingRewind` は、トランスクリプトに rewind が現れたら自分で解除される。
         rewound = true;
       } catch (error) {
         // Nobody asked for a rewind, so a failed one is not worth a toast:
@@ -24024,6 +25799,11 @@ export function App({
         // applied it, and a wait proves nothing: prompts stay held until
         // the daemon says the turn is still there or the transcript shows
         // it gone.
+        //
+        // 日本語
+        // rewind は誰も要求していないので、失敗してもトーストを出すほどではない: プロンプトは入力欄に戻り、単に履歴に残るだけ。
+        // daemon が拒否した場合（例: SSH ワークスペース）は rewind されていない。発行した rewind のそれ以外の失敗は、daemon が適用したかどうか分からない状態を残し、
+        // 待っても何も証明できない: daemon がターンはまだあると答えるか、トランスクリプトでターンが消えたと分かるまで、プロンプトは保留されたまま。
         if (target !== undefined && !(error instanceof DaemonHttpError)) {
           rewound = !(await rewindMissed(
             target,
@@ -24052,6 +25832,7 @@ export function App({
     }
     cancelledPromptTakeBackRef.current = null;
     // A turn that finished or failed on its own keeps its result.
+    // 自力で完了または失敗したターンは、その結果を保持する。
     if (
       event.outcome !== 'cancelled' ||
       Date.now() - takeBack.requestedAt > CANCELLED_TURN_SETTLE_TIMEOUT_MS
@@ -24064,6 +25845,8 @@ export function App({
   const transcriptHistoryComplete =
     !transcriptHistory.hasMore && !transcriptHistory.capacityReached;
   const hasQueuedPrompts = queuedPrompts.length > 0;
+  // 【補足】handleCancel: 実行中のターンをキャンセルする（2 回目の Esc や停止ボタンから呼ばれる）。キュー中のシェルコマンドを破棄し、
+  // 必要なら cancelledPromptTakeBackRef にプロンプトを記録して、ターン終了後に入力欄へ戻せるようにする（takeBackCancelledPrompt 参照）。
   const handleCancel = useCallback(() => {
     const owner = sessionOwnerGuard.capture();
     const dropped = queuedShellCommandsRef.current.length;
@@ -24076,6 +25859,9 @@ export function App({
     }
     // Read before cancelling: the abort settles the send, which clears the ref.
     // Queued prompts mean the user has moved on, so the turn is just stopped.
+    //
+    // 日本語
+    // キャンセルする前に読む: 中断で送信が確定すると ref がクリアされるため。キュー中のプロンプトがあるならユーザーは先へ進んでいるので、ターンは単に停止するだけ。
     const cancelled = hasQueuedPrompts ? null : inFlightPromptRef.current;
     cancelledPromptTakeBackRef.current = cancelled
       ? {
@@ -24292,6 +26078,10 @@ export function App({
             // retried turn itself was stopped by the tool-call cap or the
             // duplicate tool-call breaker, so the stashed prompt must not
             // be re-offered — resubmitting it tends to hit the same stop.
+            //
+            // 日本語
+            // ループ検出による拒否でリトライの系譜は終わる: リトライしたターン自体がツール呼び出しの上限や重複ツール呼び出しの遮断で止められたので、
+            // 控えておいたプロンプトを再度提示してはならない（再送すると同じ停止に当たりがち）。
             if (error.body !== 'LOOP_DETECTED') {
               failedTurnErrorRetryRef.current = {
                 errorId: retryErrorId,
@@ -24366,6 +26156,9 @@ export function App({
         if (e.key === 'o') {
           // The compact toggle is gone; keep Ctrl+O suppressed everywhere so
           // the key never falls through to the browser's Open File dialog.
+          //
+          // 日本語
+          // コンパクト切り替えは削除済み。Ctrl+O はどこでも抑止したままにし、キーがブラウザの「ファイルを開く」ダイアログに落ちないようにする。
           e.preventDefault();
           return;
         }
@@ -24382,6 +26175,9 @@ export function App({
 
   // The sidebar footer buttons for Session Overview and Split View; the view
   // hotkeys below run these same callbacks.
+  //
+  // 日本語
+  // Session Overview と Split View のサイドバーのフッターボタン。下の画面切り替えホットキーも同じコールバックを実行する。
   const openSessionsOverviewFromSidebar = useCallback(() => {
     closeMobileDrawer();
     openPanel('sessions');
@@ -24393,6 +26189,9 @@ export function App({
   // The sidebar buttons' own availability gates, passed to WebShellSidebar
   // below and shared with the view hotkeys; the rail table reads the same
   // predicate, so button and chord cannot drift apart.
+  //
+  // 日本語
+  // サイドバーボタン自身の利用可否判定。下の WebShellSidebar に渡し、画面切り替えホットキーとも共有する。レールの表も同じ判定関数を読むので、ボタンとキー操作がずれることはない。
   const canOpenSessionsOverview = isSidebarFooterItemAvailable(
     'sessionsOverview',
     projectFeaturesAvailable,
@@ -24407,6 +26206,10 @@ export function App({
   // enabled, item in the resolved footer, the button's availability gate),
   // so a key never opens what the host's chrome withholds and an inert chord
   // leaves the key to the browser.
+  //
+  // 日本語
+  // 各キー操作が有効なのは、サイドバーがそのボタンを提供している間だけ（サイドバーが有効、解決済みのフッターに項目がある、ボタンの利用可否判定を満たす）。
+  // これにより、ホストの UI が出していないものをキーで開くことはなく、無効なキー操作はキーをブラウザに渡す。
   const sidebarFooterItems =
     sidebarOptions.enabled && sidebarOptions.footer !== false
       ? (sidebarOptions.footer?.items ?? [])
@@ -24423,6 +26226,11 @@ export function App({
     // non-QWERTY layouts; ISO keyboards report the key that types "\" as
     // IntlBackslash. Capture phase, so the chords also work while the
     // composer has focus.
+    //
+    // 日本語
+    // 画面切り替えホットキー（#13175）: Cmd/Ctrl+Shift+O は Session Overview ボタン、Cmd/Ctrl+\ は Split View ボタンを押すのと同じ。
+    // 入力される文字ではなく物理キー（e.code）で照合するので、QWERTY 以外の配列でも動作する。ISO キーボードは「\」を入力するキーを IntlBackslash として報告する。
+    // キャプチャ段階で処理するので、入力欄にフォーカスがあっても動作する。
     const onViewShortcut = (e: KeyboardEvent) => {
       if (e.repeat || e.isComposing) return;
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
@@ -24442,6 +26250,10 @@ export function App({
       // interaction block (both in modalDialogOpen), the docked fullscreen
       // artifact panel, a component-owned modal (dialog, confirm, drawer),
       // and the web terminal.
+      //
+      // 日本語
+      // 覆う画面がキーボードを持つ: シェルのモーダルやホストの操作ブロック（どちらも modalDialogOpen に含まれる）、ドッキングされた全画面のアーティファクトパネル、
+      // コンポーネント独自のモーダル（ダイアログ、確認、ドロワー）、そして Web ターミナル。
       if (modalDialogOpen || artifactPanelFullscreen) return;
       if (isWebTerminalTarget(e)) return;
       // Other editable targets — Session Overview search, session rename,
@@ -24450,6 +26262,11 @@ export function App({
       // isEditableTarget convention. The composer stays exempt: the chords
       // produce no text there (issue #13175). Shadow-DOM portal hosts
       // retarget the event to the host element, so resolve the real target.
+      //
+      // 日本語
+      // その他の編集可能な要素（Session Overview の検索、セッション名変更、設定の入力欄、Live のショートカット記録）では、入力中に画面を奪われてはならない
+      // （コードベースの isEditableTarget の慣習に合わせる）。入力欄は対象外のまま: そこではこれらのキー操作は文字を生まない（issue #13175）。
+      // Shadow DOM のポータルホストではイベントがホスト要素に置き換えられるので、実際の対象を取り出す。
       const target = (e.composedPath()[0] ?? e.target) as HTMLElement | null;
       if (
         isEditableTarget(target) &&
@@ -24489,6 +26306,11 @@ export function App({
   // and if it were an effect dep each flip would tear the listener down and run
   // resetEscapeState(), wiping a half-armed two-press cancel. Read live values
   // through a ref so the listener stays put across re-renders.
+  //
+  // 日本語
+  // Esc ハンドラはライブの状態を読むが、そのグローバルな keydown リスナーは一度だけマウントしなければならない: streamingState はターン途中で
+  // 'waiting'/'responding'/'thinking' の間を行き来するので、effect の依存にすると切り替わるたびにリスナーが外されて resetEscapeState() が実行され、
+  // 2 回押しキャンセルの準備途中の状態が消えてしまう。ライブの値は ref 経由で読み、リスナーを再描画をまたいで固定する。
   const escLiveRef = useRef({
     streamingState,
     sessionHasActivePrompt,
@@ -24517,6 +26339,10 @@ export function App({
   // Clear a half-armed two-press whenever the streaming/idle boundary flips — the
   // relevant action (cancel vs clear) changes with it, so a leftover arm is now
   // stale. Keyed on the boolean, so intra-turn sub-state flips don't reset it.
+  //
+  // 日本語
+  // ストリーミング/アイドルの境界が切り替わるたびに、準備途中の 2 回押しをクリアする: 該当する操作（キャンセルかクリアか）がそれに応じて変わるので、
+  // 残った準備は古くなる。boolean をキーにしているので、ターン内の細かな状態の切り替えではリセットされない。
   const escStreamingBoundary =
     streamingState !== 'idle' || sessionHasActivePrompt;
   useEffect(() => {
@@ -24526,6 +26352,9 @@ export function App({
   useEffect(() => {
     // Arm a two-press action: the first Esc shows the affordance and starts a
     // confirm window; a second Esc within it confirms, any other key resets it.
+    //
+    // 日本語
+    // 2 回押し操作の準備: 1 回目の Esc で案内を表示して確認の時間枠を開始し、その時間内の 2 回目の Esc で確定、他のキーでリセットする。
     const ESC_CANCEL_CONFIRM_WINDOW_MS = 2000;
     const ESC_CLEAR_CONFIRM_WINDOW_MS = 500;
     const armEscape = (action: 'cancel' | 'clear', windowMs: number) => {
@@ -24539,6 +26368,9 @@ export function App({
     const onKeyDown = (e: KeyboardEvent) => {
       // keyCode 229: WebKit marks IME-owned keys this way while isComposing
       // is still false; the IME owns them exactly like composing keys.
+      //
+      // 日本語
+      // keyCode 229: WebKit は isComposing がまだ false の間、IME が持つキーをこのように示す。IME はそれらを変換中のキーと全く同じように所有する。
       if (
         e.defaultPrevented ||
         e.isComposing ||
@@ -24552,10 +26384,17 @@ export function App({
       // surface; Escape shrinks it back to its dock/drawer. Modals opened on
       // top are DialogShells, whose own handler stops Escape before this
       // listener, so this only fires when the panel itself is topmost.
+      //
+      // 日本語
+      // 全画面の右パネル（アーティファクト/サブエージェント）が最前面の画面: Escape でドック/ドロワーに縮める。その上に開いたモーダルは DialogShell で、
+      // 自分のハンドラがこのリスナーより前に Escape を止めるので、これはパネル自体が最前面のときだけ発火する。
       if (e.key === 'Escape' && live.artifactPanelFullscreen) {
         // Mirror the activePanel branch below: the sidebar search input
         // clears on Escape without stopping the event, so don't also shrink
         // the panel when Escape is being handled inside the sidebar.
+        //
+        // 日本語
+        // 下の activePanel の分岐と同じ: サイドバーの検索入力は Escape でイベントを止めずに入力をクリアするので、サイドバー内で Escape を処理中のときはパネルを縮めない。
         const target = e.target as HTMLElement | null;
         if (!target?.closest('[data-sidebar-shell]')) {
           e.preventDefault();
@@ -24569,11 +26408,19 @@ export function App({
       // of the panel is a DialogShell, whose own handler stops Escape from
       // reaching this window listener, so this only fires when the panel itself
       // is the topmost surface.
+      //
+      // 日本語
+      // 全面ビューのパネル（Settings / Daemon Status）はチャットを覆うのではなく置き換える。Escape でチャットに戻る。パネルの上に開いたモーダルは DialogShell で、
+      // 自分のハンドラが Escape をこのウィンドウリスナーに届かないよう止めるので、これはパネル自体が最前面のときだけ発火する。
       if (e.key === 'Escape' && live.activePanel) {
         // The sidebar stays usable beside the panel and its search input clears
         // on Escape without stopping the event; don't also close the panel when
         // Escape is being handled inside the sidebar. Scope the panel close to
         // Escape originating outside the sidebar drawer.
+        //
+        // 日本語
+        // サイドバーはパネルの横でも使え、その検索入力は Escape でイベントを止めずにクリアする。サイドバー内で Escape を処理中のときはパネルを閉じない。
+        // パネルを閉じるのは、サイドバーのドロワーの外で発生した Escape に限定する。
         const target = e.target as HTMLElement | null;
         if (!target?.closest('[data-sidebar-shell]')) {
           e.preventDefault();
@@ -24607,6 +26454,10 @@ export function App({
       // The open waiting minigame owns Escape: its own window listener
       // collapses the board. Don't also arm the two-press stream cancel
       // behind it, or a second Escape would stop the turn by surprise.
+      //
+      // 日本語
+      // 開いている待機中ミニゲームが Escape を所有する: 自分のウィンドウリスナーでボードを畳む。その背後で 2 回押しのストリームキャンセルを準備しない。
+      // 準備すると 2 回目の Escape で予期せずターンが止まってしまう。
       if (live.waitingMinigameOpen) return;
 
       // A keyboard-scoped surface (Tasks/Mcp status cards) owns Escape too:
@@ -24614,6 +26465,11 @@ export function App({
       // bails on defaultPrevented. Arming the two-press stream cancel here
       // would both swallow the card's Escape and stop the turn on a second
       // press, so yield before deciding the escape intent.
+      //
+      // 日本語
+      // キーボード範囲を持つ画面（Tasks/Mcp のステータスカード）も Escape を所有する: 自分の遅延ウィンドウリスナーでカードを畳み、そのリスナーは defaultPrevented なら
+      // 何もしない。ここで 2 回押しのストリームキャンセルを準備すると、カードの Escape を飲み込んだ上に 2 回目でターンを止めてしまうので、
+      // Escape の意図を決める前に譲る。
       const escScopeTarget = e.composedPath()[0] ?? e.target;
       if (
         escScopeTarget instanceof Element &&
@@ -24623,6 +26479,9 @@ export function App({
 
       // Streaming takes priority over clearing text (queued prompts stay intact
       // and drain after the turn settles); see decideEscapeIntent for the rules.
+      //
+      // 日本語
+      // ストリーミング（のキャンセル）はテキストのクリアより優先される（キュー中のプロンプトはそのまま残り、ターン確定後に消化される）。ルールは decideEscapeIntent を参照。
       const intent = decideEscapeIntent({
         blocked: !!live.pendingApproval || live.interactionBlocked,
         streaming:
@@ -24720,6 +26579,10 @@ export function App({
       // selection is in flight — rapid Set current clicks would otherwise launch
       // concurrent setModel calls that can resolve out of order and leave a
       // model other than the user's last click active.
+      //
+      // 日本語
+      // 共有の busy フラグを操作し、選択の実行中はモデル管理の行を無効にする。そうしないと「Set current」の連打で setModel が並行して呼ばれ、
+      // 順不同に解決して、ユーザーが最後にクリックしたものとは別のモデルがアクティブに残ってしまう。
       const owner = sessionOwnerGuard.capture();
       const modelActionToken = ++modelActionTokenRef.current;
       setModelActionBusy(true);
@@ -24806,6 +26669,7 @@ export function App({
       })
       .catch(() => {
         // The model picker's refresh remains available if this read fails.
+        // この読み取りに失敗しても、モデル選択の更新操作は使えるまま。
       });
   }, [sessionActions, sessionOwnerGuard]);
   useEffect(() => {
@@ -24844,6 +26708,7 @@ export function App({
         await sessionActions.setModel(modelId);
       } else {
         // The daemon can switch a live session while its event stream reconnects.
+        // daemon はイベントストリームの再接続中でもライブのセッションを切り替えられる。
         await workspace.client.setSessionModel(sessionId, modelId);
       }
       if (!isTarget()) return;
@@ -24936,6 +26801,9 @@ export function App({
           }
           // A scrubbed fallback requires a restart — surface it like the
           // settings panel does.
+          //
+          // 日本語
+          // 取り除かれた（scrubbed）フォールバックには再起動が必要。設定パネルと同様に表示する。
           if (owner.isCurrent() && result?.requiresRestart) {
             store.dispatch([
               {
@@ -24948,6 +26816,10 @@ export function App({
           // A transient reload failure shouldn't surface as "delete failed" —
           // the model was already removed. Just log it. Reload settings too so a
           // cleared active model / scrubbed fallback isn't shown stale.
+          //
+          // 日本語
+          // 一時的な再読み込みの失敗を「削除に失敗」と表示すべきではない（モデルは既に削除済み）。ログに記録するだけにする。
+          // 設定も再読み込みし、クリアされたアクティブモデルや取り除かれたフォールバックが古いまま表示されないようにする。
           void reloadModelConfigurations().catch((error: unknown) =>
             console.warn(
               '[web-shell] failed to reload model configurations',
@@ -24979,6 +26851,9 @@ export function App({
     },
     // Depend on the stable `reload` fn, not the whole providersState object,
     // which useProviders returns fresh each render (would defeat the memo).
+    //
+    // 日本語
+    // providersState オブジェクト全体ではなく、安定した `reload` 関数に依存する。useProviders は描画のたびに新しいオブジェクトを返すため（メモ化が無効になる）。
     [
       workspaceActions,
       reloadProviders,
@@ -24999,6 +26874,9 @@ export function App({
     );
     // Refresh visible Settings after provider installation; hidden Settings
     // reloads when opened.
+    //
+    // 日本語
+    // プロバイダーのインストール後、表示中の Settings を更新する。非表示の Settings は開いたときに再読み込みされる。
     reloadProviders().catch((err: unknown) => {
       console.warn(
         '[web-shell] failed to reload providers after auth dialog close',
@@ -25019,6 +26897,9 @@ export function App({
         .then((result) => {
           // modelFallbacks requiresRestart — tell the user, like the settings
           // panel does for restart-required edits.
+          //
+          // 日本語
+          // modelFallbacks の requiresRestart: 設定パネルが再起動の必要な編集で行うのと同様に、ユーザーに伝える。
           if (result?.requiresRestart) {
             store.dispatch([
               {
@@ -25030,6 +26911,9 @@ export function App({
           }
           // A reload failure shouldn't surface as "save failed" — the value
           // was already persisted. Just log it.
+          //
+          // 日本語
+          // 再読み込みの失敗を「保存に失敗」と表示すべきではない（値は既に保存済み）。ログに記録するだけにする。
           reloadWorkspaceSettings().catch((err: unknown) => {
             console.warn(
               '[web-shell] failed to reload settings after fallbacks save',
@@ -25084,11 +26968,20 @@ export function App({
       // that response would pile up behind it and surprise the user on close.
       // Closing first returns them to the chat to see it in context (matching
       // the pre-panel modal behavior).
+      //
+      // 日本語
+      // 送信前にパネルを閉じる: vision/voice のピッカー（黙って setWorkspaceSetting する）と違い、`/model --fast` は本物のターンを実行し、その応答はメッセージ一覧に届く。
+      // パネルが開いているとチャットは隠れているので、応答が背後に積み上がり、閉じたときにユーザーを驚かせてしまう。先に閉じることで、
+      // ユーザーをチャットに戻して文脈の中で応答を見せる（パネル導入前のモーダルの動作に合わせる）。
       closePanel();
       // Persist to the scope the picker was opened for (matching the silent
       // vision/voice pickers). `/model` parses --global/--project as the persist
       // scope; without a flag the command would default to its own scope logic
       // and ignore the user's User-vs-Workspace choice.
+      //
+      // 日本語
+      // ピッカーを開いたときのスコープに保存する（黙って保存する vision/voice のピッカーと同じ）。`/model` は --global/--project を保存スコープとして解釈する。
+      // フラグがないとコマンドは独自のスコープ判定を既定とし、ユーザーの User/Workspace の選択を無視してしまう。
       const scopeFlag =
         modelSettingScope === 'user' ? ' --global' : ' --project';
       const owner = { current: sessionOwnerGuard.capture() };
@@ -25107,6 +27000,12 @@ export function App({
           // doesn't bump the settingsVersion signal). Guard its own rejection —
           // the .catch below only covers sendPrompt — and log it so a failed
           // reload (leaving stale settings on next open) leaves a trace.
+          //
+          // 日本語
+          // sendPrompt は `/model --fast` のターンが *完了* してから resolve する（actions.ts → waitForAcceptedPromptCompletion）ので、ここでは変更は既に適用済み。
+          // この再読み込みは古い値ではなく新しい値を読む。次に Settings を開いたときのためにワークスペース設定の状態を新しく保つ
+          // （コマンドの経路は setWorkspaceSetting と違い settingsVersion シグナルを増やさない）。自身の reject は自分で処理し（下の .catch は sendPrompt だけを対象にする）、
+          // ログに残して、再読み込みの失敗（次に開いたとき古い設定が残る）の痕跡を残す。
           reloadWorkspaceSettings().catch((err: unknown) => {
             console.warn(
               '[web-shell] failed to reload workspace settings after fast-model switch',
@@ -25139,6 +27038,9 @@ export function App({
     (modelId: string) => {
       // Model IDs from the voice picker arrive as bare model IDs (baseModelId),
       // not ACP format. The voice status API supplies the raw model id.
+      //
+      // 日本語
+      // 音声ピッカーからのモデル ID は ACP 形式ではなく素のモデル ID（baseModelId）で届く。音声ステータス API が生のモデル ID を提供する。
       const bareModelId = extractBareModelId(modelId);
       const target = voicePickerTargetRef.current;
       if (!target || target.ownerKey !== mainVoiceTargetRef.current?.ownerKey) {
@@ -25164,6 +27066,9 @@ export function App({
       if (!projectFeaturesAvailable) return;
       // Model IDs from the picker arrive in ACP format: `modelId(authType)`.
       // Core's resolveVisionModelSelection() expects `authType:modelId`.
+      //
+      // 日本語
+      // ピッカーからのモデル ID は ACP 形式 `modelId(authType)` で届く。Core の resolveVisionModelSelection() は `authType:modelId` を期待する。
       const encoded = encodeVisionModelForSetting(modelId);
       writeVisionSetting(modelSettingScope, 'visionModel', encoded)
         .then(() => {
@@ -25272,6 +27177,10 @@ export function App({
   // modelDialogMode, the fallbacks dialog, or the Add Model / auth dialog),
   // reset the persist scope so a later command-launched picker defaults back
   // to workspace.
+  //
+  // 日本語
+  // 設定から起動したモデル関連の画面（modelDialogMode によるモデルピッカー、フォールバックダイアログ、Add Model / 認証ダイアログ）がすべて閉じたら、
+  // 保存スコープをリセットし、後でコマンドから起動したピッカーが workspace を既定に戻すようにする。
   useEffect(() => {
     if (!modelDialogMode && !showFallbacksDialog && !showAuthDialog) {
       setModelSettingScope('workspace');
@@ -25293,6 +27202,9 @@ export function App({
       // Close only the dialog the held key owns: a stale key left over from a
       // settings launch must not close a surface a command or the status bar
       // opened afterwards.
+      //
+      // 日本語
+      // 保持しているキーが所有するダイアログだけを閉じる: 設定からの起動で残った古いキーが、後でコマンドやステータスバーが開いた画面を閉じてはならない。
       if (key === 'modelFallbacks') {
         setShowFallbacksDialog(false);
       } else if (key === 'builtin:model-management') {
@@ -25493,6 +27405,9 @@ export function App({
     !btwMessage;
   // Custom header renderers require a session. The built-in empty-state
   // header exposes only configured workspace actions with a resolved owner.
+  //
+  // 日本語
+  // 独自のヘッダーレンダラーにはセッションが必要。組み込みの空状態のヘッダーは、所有者が解決済みの設定されたワークスペース操作だけを公開する。
   const emptyStateChatHeader =
     isChatEmptyState &&
     Boolean(header) &&
@@ -25509,6 +27424,9 @@ export function App({
   );
   // Agents @-mentioned in this chat answer inside it: the session routes of
   // the session's workspace.
+  //
+  // 日本語
+  // このチャットで @メンションされたエージェントはこの中で応答する: セッションのワークスペースのセッションルートを使う。
   const sessionAgentsApi = useMemo(
     () =>
       collaborationAvailable && legacyWorkspaceContextCwd
@@ -25531,6 +27449,10 @@ export function App({
   // chat's session is created in the composer's workspace, which can differ
   // from the one this hook's routes were built for. Same resolution as an
   // ordinary first prompt (`promptWorkspaceCwd` in the submit path).
+  //
+  // 日本語
+  // @メンションの送り先セッションと、それが属するワークスペース: 新しいチャットのセッションは入力欄のワークスペースに作成され、このフックのルートが
+  // 作られたワークスペースとは異なることがある。通常の最初のプロンプトと同じ解決方法（送信経路の `promptWorkspaceCwd`）。
   const ensureAgentMentionSession = useCallback(async () => {
     const existing = connectionRef.current.sessionId;
     if (!existing && overloadPausedRef.current && !managedModeRef.current) {
@@ -25555,6 +27477,9 @@ export function App({
       ...(workspaceCwd ? { workspaceCwd } : {}),
       // The daemon closes an idle session when its last client detaches;
       // the hook releases only after the mention posts.
+      //
+      // 日本語
+      // daemon は最後のクライアントが切断されるとアイドルのセッションを閉じる。フックはメンションを投稿した後でだけ解放する。
       ...(detachedClient
         ? {
             release: () => {
@@ -25620,6 +27545,7 @@ export function App({
       } catch (error) {
         reportAgentError(error);
         // Rethrown so the card comes back for another vote.
+        // 再スローしてカードを戻し、もう一度投票できるようにする。
         throw error;
       }
     },
@@ -25638,6 +27564,9 @@ export function App({
   );
   // The @-mentions recorded in the shown session, keyed so the list keeps its
   // identity across streamed deltas (it changes far less often than blocks).
+  //
+  // 日本語
+  // 表示中のセッションで記録された @メンション。キーを付けて、ストリーミングの差分をまたいでも一覧の同一性が保たれるようにする（ブロックよりずっと変化が少ないため）。
   const recordedMentionTextsKey = useMemo(
     () => JSON.stringify(recordedAgentMentionTexts(blocks)),
     [blocks],
@@ -25771,6 +27700,9 @@ export function App({
   const activeGitBranch = sessionWorktree
     ? // A detached managed worktree has no branch (live status reports
       // null, creation metadata ''); show its slug instead.
+      //
+      // 日本語
+      // detached 状態の managed ワークツリーにはブランチがない（ライブの状態は null、作成時のメタデータは '' を報告する）。代わりにその slug を表示する。
       selectedWorkspaceGitStatus?.branch ||
       sessionWorktree.branch ||
       sessionWorktree.slug
@@ -25786,6 +27718,10 @@ export function App({
   // docking at the same window widths hosts had before the rail (1440px
   // laptops included): the message area yields those 56px rather than the
   // panel losing its dock.
+  //
+  // 日本語
+  // レールは Home 列の横に 56px の常設ナビゲーションを追加する。それをドックの予算から除外し、環境パネルがレール導入前と同じウィンドウ幅
+  // （1440px のノート PC を含む）でドッキングし続けられるようにする: パネルがドックを失うのではなく、メッセージ領域がその 56px を譲る。
   const environmentPanelCanDock =
     contextBodyWidth === null ||
     contextBodyWidth +
@@ -25809,6 +27745,10 @@ export function App({
   // The floating panel and the question are in separate stacking contexts.
   // Give the panel a real scroll boundary above the question, not a z-index
   // that makes either surface cover the other.
+  //
+  // 日本語
+  // フローティングのパネルと質問は別々の重なりコンテキスト（stacking context）にある。どちらかが他方を覆う z-index ではなく、
+  // 質問の上にパネルの本物のスクロール境界を設ける。
   useLayoutEffect(() => {
     if (!reserveQuestionSpaceForEnvironmentPanel) return;
     const body = contextBodyRef.current;
@@ -25822,6 +27762,9 @@ export function App({
       if (!bounds.height) return;
       // Convert viewport coordinates back to the panel's CSS pixels if an
       // embedding host scaled the shell.
+      //
+      // 日本語
+      // 埋め込みホストがシェルを拡大縮小している場合に備え、ビューポート座標をパネルの CSS ピクセルに戻す。
       const inset =
         ((bounds.bottom - question.getBoundingClientRect().top) *
           body.offsetHeight) /
@@ -25849,6 +27792,10 @@ export function App({
   // Worktree sessions query git status with the worktree path (?cwd=
   // parameter); the chip prefers the live branch from that status, falling
   // back to the creation-time sessionWorktree.branch.
+  //
+  // 日本語
+  // ワークツリーのセッションはワークツリーのパス（?cwd= パラメータ）で git の状態を問い合わせる。チップはその状態のライブのブランチを優先し、
+  // なければ作成時の sessionWorktree.branch にフォールバックする。
   const gitStatusTarget = activeWorkspaceCwd
     ? `${connection.sessionId ?? ''}:${sessionWorktree?.path ?? activeWorkspaceCwd}`
     : undefined;
@@ -25868,6 +27815,9 @@ export function App({
       const git = workspace.client.workspaceByCwd(activeWorkspaceCwd);
       // Fast path: last-known cache (branch-only on a cold start) paints the
       // chip immediately.
+      //
+      // 日本語
+      // 高速経路: 最後に分かっているキャッシュ（コールドスタート時はブランチのみ）で、チップを即座に描画する。
       void git
         .workspaceGit({
           cwd: sessionWorktree?.path,
@@ -25892,6 +27842,12 @@ export function App({
       // Daemon-side in-flight dedup shares one `git status` computation
       // across both requests. Worktree `?cwd=` reads always compute
       // directly, so a second request would be a duplicate there.
+      //
+      // 日本語
+      // 最新経路: daemon の再計算が終わった時点で resolve するので、SSE に頼らず詳細な件数が埋まる。`git_status_changed` のプッシュはセッションごとの
+      // イベントストリームでしか流れず、それは最初のプロンプト前（遅延接続）には存在しないため。
+      // daemon 側の実行中の重複排除により、両方のリクエストで 1 回の `git status` 計算を共有する。ワークツリーの `?cwd=` の読み取りは常に直接計算するので、
+      // そこでは 2 つ目のリクエストは重複になる。
       if (!sessionWorktree) {
         void git
           .workspaceGit({ wait: true, sessionId: connection.sessionId })
@@ -25915,6 +27871,11 @@ export function App({
     // connection.gitBranch dependency. With an active session the daemon's
     // `git_status_changed` push (mirrored into chip state) additionally
     // covers realtime updates between polls.
+    //
+    // 日本語
+    // 更新のきっかけはフォーカス時と、アクティブなワークスペースだけを対象にした遅いポーリング。ブランチがライブで変わると connection.gitBranch の依存で
+    // この effect が再実行される。アクティブなセッションがある場合は、daemon の `git_status_changed` プッシュ（チップの状態に反映される）が
+    // ポーリング間のリアルタイム更新も担う。
     const onFocus = () => fetchStatus();
     window.addEventListener('focus', onFocus);
     const poll = window.setInterval(() => {
@@ -25954,6 +27915,10 @@ export function App({
   // requires both props, but the custom renderChatHeader contract does not.
   // The entry toggles the right panel's artifacts list tab, independent of the
   // environment panel.
+  //
+  // 日本語
+  // 件数とオープン操作は 1 つの判定から導出するので、埋め込み側が操作できない件数を受け取ることはない: 組み込みヘッダーは追加で両方の props を要求するが、
+  // 独自の renderChatHeader の約束ではそうではない。この項目は環境パネルとは独立に、右パネルのアーティファクト一覧タブを切り替える。
   const artifactsTabActive =
     activeArtifactPanelTabId === `artifacts:${connection.sessionId}`;
   const artifactsHeaderEntry =
@@ -25962,6 +27927,10 @@ export function App({
           // The live list wins once present; before it lands, the click-time
           // hint from the session-list summary shows the count early. The
           // hook retires the hint when authoritative data arrives.
+          //
+          // 日本語
+          // ライブの一覧があればそちらが優先される。届く前は、セッション一覧の概要から得たクリック時のヒントで早めに件数を表示する。
+          // 権威あるデータが届いたらフックがヒントを退役させる。
           artifactCount:
             artifacts.length > 0 ? artifacts.length : (artifactCountHint ?? 0),
           artifactsTabActive,
@@ -26157,6 +28126,7 @@ export function App({
       const computedStyle = getComputedStyle(root);
       const nextVariables = new Map<string, string>();
       // Read the live computed style before any portal writes can invalidate it.
+      // ポータルへの書き込みで無効になる前に、ライブの計算済みスタイル（computed style）を読む。
       const propertyCount = computedStyle.length;
       for (let index = 0; index < propertyCount; index += 1) {
         const name = computedStyle[index];
@@ -26293,6 +28263,9 @@ export function App({
       });
       // Reattachment can restore old replay counters even on the same reader.
       // Reconcile through its current owner, never copy another one's counters.
+      //
+      // 日本語
+      // 再接続すると、同じ読み手でも古いリプレイカウンターが復元されることがある。他者のカウンターをコピーせず、現在の所有者を通じて整合させる。
       void controls
         .getContextUsage({ silent: true, syncCounters: true })
         .catch(() => undefined);
@@ -26300,6 +28273,9 @@ export function App({
   }, [primaryContextControls, paneContextControls, compressionResults]);
   // A compression typed into the composer never reaches the controls above, so
   // the transcript outcome reconciles the ring for both entry points.
+  //
+  // 日本語
+  // 入力欄で入力された圧縮（compression）は上の操作に届かないので、トランスクリプトの結果で両方の入口のリングを整合させる。
   useContextCompressionReconcile({
     blocks,
     sessionId: connection.sessionId,
@@ -26351,6 +28327,9 @@ export function App({
 
   // Shared by the drawer and docked render sites below; only the genuine
   // per-variant props (variant / panelWidth) stay at each site.
+  //
+  // 日本語
+  // 下のドロワーとドックの両方の描画箇所で共有する。各箇所に残すのは本当にバリアントごとの props（variant / panelWidth）だけ。
   const artifactPanelSharedProps = {
     onSelectTurnCallsPrompt: openTurnCalls,
     artifacts: artifactPanelArtifacts,
@@ -26410,6 +28389,10 @@ export function App({
     // Available for any workspace; the panel itself reports non-git workspaces.
     // Deliberately not gated on the branch chip's git status, which is only
     // fetched while that chip (or the environment panel) is visible.
+    //
+    // 日本語
+    // どのワークスペースでも利用可能。git でないワークスペースはパネル自体が報告する。
+    // ブランチチップの git 状態は、そのチップ（または環境パネル）が表示されている間しか取得されないので、意図的にそれでは判定しない。
     changeOverviewAvailable: Boolean(activeWorkspaceCwd),
     onOpenChangeOverview: openChangeOverviewPanel,
     onOpenTrajectory: connection.sessionId
@@ -26562,6 +28545,26 @@ export function App({
   // BrandProvider sits above I18nProvider so portals and every pane see it. The
   // prettier-ignore keeps adding it from re-indenting the whole subtree, the
   // same reason WebShellPortalRootContext below carries one.
+  //
+  // 日本語
+  // BrandProvider は I18nProvider より上に置き、ポータルとすべてのペインから見えるようにする。整形抑止の指定（Prettier の ignore コメント）は、これを追加したことで
+  // サブツリー全体が再インデントされるのを防ぐためのもの（下の WebShellPortalRootContext に付いているのと同じ理由）。
+  // 【補足】以下は、この return（JSX）内にある英語の JSX コメント `{/* ... */}` などの訳（規約上 JSX 内に追記できないためここにまとめる）。
+  // - ReportedArtifactRegistration の前: ポータルルートのプロバイダーの内側で描画し、登録失敗のトーストをこのシェルに限定する。
+  //   App 自身の本体は、自分が返すプロバイダーより上で実行されるため。
+  // - CompactModeContext.Provider の前: コンパクト表示はすべてのメッセージ画面（メインチャット、分割ペイン、サブエージェント詳細、ドロワー）で
+  //   常に有効。切り替えは残っていない。
+  // - 分割ビュー内の承認バナーの前: 外側のセッションの承認オーバーレイは分割中は抑止される（存在しないキーボードショートカットを持ってしまうため）。
+  //   そのセッションのペインが承認を表示していない場合（失敗したペインや接続中のペインを含む）は、そこへ戻る手段を表示する。
+  // - 分割ビューの WebShellCustomizationProvider の前: アプリ全体のカスタマイズを共有し、分割ペインが単一セッションのチャットと同じように
+  //   Markdown/ツールヘッダー/思考を描画するようにする（TODO のコンテキストはチャット専用のまま。ペインではなく外側のセッションのものだから）。
+  // - panels={...} 内: ワークスペース単位のフック信頼の判断は、ツール承認と同じ承認スロットとカードを使うが、セッションの権限リクエストではない。
+  // - アーティファクトパネルのスロット div の前: パネルが閉じていてもマウントしたままにする。全画面の effect がこれをポータルルートへ移すので、
+  //   そこに置かれている間に React が削除してはならない。
+  // - ドッキングのラッパーの前: ラッパーは上のスロットへポータルされ、全画面の effect がそのスロットをポータルルートへ（そして元へ）移すので、
+  //   モード変更をまたいでもパネルはマウントされたまま。全画面中はそれがモーダルの画面になる: dialog ロールと名前、および Tab の閉じ込め
+  //   （フローティング版が vaul の Radix ダイアログから得るもの）。
+  // 【補足】下の JSX にある Prettier の ignore 指定コメントは Prettier（自動整形ツール）に次の要素を整形しないよう指示する特殊コメント。
   return (
     <ThemeProvider value={selectedTheme}>
       {/* prettier-ignore */}
@@ -26885,6 +28888,10 @@ export function App({
                   // terminal `session_closed` frame clears the attachment
                   // before the delete response resolves, so fall back to the
                   // id the dialog captured at confirm time.
+                  //
+                  // 日本語
+                  // 接続中のセッションを削除したら、削除された会話を離れなければならない: Session Overview と同様に、同じコンテキストで新しい下書きを開く（#12619）。
+                  // daemon の終端 `session_closed` フレームは削除の応答が返る前に接続をクリアするので、ダイアログが確認時に控えた ID にフォールバックする。
                   const current = connectionRef.current;
                   const attachedId =
                     current.sessionId ?? meta?.attachedSessionId;
@@ -27017,6 +29024,10 @@ export function App({
                         // machine; seeding it here makes the target answer with
                         // an empty list (or a 400 across platforms) instead of
                         // a usable browse. Root is absolute on every platform.
+                        //
+                        // 日本語
+                        // 接続中の daemon の cwd は別マシン上のパス。ここで初期値にすると、対象は使える一覧ではなく空の一覧（プラットフォームが違えば 400）を返す。
+                        // ルート '/' はどのプラットフォームでも絶対パス。
                         '/'
                 }
                 locations={workspaceAddLocations}
@@ -27131,6 +29142,11 @@ export function App({
                     // restoresColumn call is clamped by design for taps that
                     // stay in split view, so the exit-split entry points
                     // must restore the user's column themselves.
+                    //
+                    // 日本語
+                    // 一般的な場合はここで handleSidebarCollapsedChange を呼ばない: レールの openNavigation が実際に折りたたまれているときに列を既に復元しており、
+                    // 強制的に開かれたモバイルドロワーの中から書き込むとデスクトップの設定を黙ってクリアしてしまうため。唯一の例外は折りたたみ帯の中で分割ビューを離れる場合:
+                    // 分割ビューに留まるタップに対してはレールの restoresColumn 呼び出しが設計上制限されているので、分割を抜ける入口が自分でユーザーの列を復元しなければならない。
                     closeMobileDrawer();
                     setSidebarSection('home');
                     splitFoldedByShrinkRef.current = false;
@@ -27153,6 +29169,9 @@ export function App({
                           openPanel('live');
                           // Leaving split view for a section column restores
                           // the rail column just like the Home entry does.
+                          //
+                          // 日本語
+                          // 分割ビューを離れてセクションの列に移る場合も、Home 項目と同じくレールの列を復元する。
                           if (splitFoldedSidebarRef.current) {
                             handleSidebarCollapsedChange(false, {
                               exitFoldBand: true,
@@ -27272,6 +29291,10 @@ export function App({
                   // in the composer's workspace picker instead. From a Live
                   // chat it opens an ordinary task; a fresh voice conversation
                   // comes from the Live controls.
+                  //
+                  // 日本語
+                  // cwd なしの New task は現在のコンテキストを継承する: ワークスペースのチャットはそのワークスペースに留まり、未作成の下書きはプライマリに着地する。
+                  // プロジェクトなしの対象は代わりに入力欄のワークスペースピッカーで選ぶ。Live チャットからは通常のタスクを開く。新しい音声会話は Live の操作から始める。
                   overloadPaused={overloadPaused && !managedMode}
                   overloadDetail={overloadDetail}
                   onOverloadRefused={() => {
@@ -27365,6 +29388,10 @@ export function App({
                     // terminal `session_closed` frame clears the attachment
                     // before the delete response resolves, so fall back to the
                     // id the sidebar captured at confirm time.
+                    //
+                    // 日本語
+                    // 接続中のセッションを削除したら、削除された会話を離れなければならない: Session Overview と同様に、同じコンテキストで新しい下書きを開く（#12619）。
+                    // daemon の終端 `session_closed` フレームは削除の応答が返る前に接続をクリアするので、サイドバーが確認時に控えた ID にフォールバックする。
                     const current = connectionRef.current;
                     const attachedId =
                       current.sessionId ?? meta?.attachedSessionId;
@@ -27430,6 +29457,10 @@ export function App({
                             // not the base workspace cwd — but only for the active
                             // session's own workspace row; another workspace's row
                             // has no association with this session's worktree.
+                            //
+                            // 日本語
+                            // ワークツリーのセッションはベースのワークスペースの cwd ではなくワークツリーのチェックアウトでコミットする。ただしアクティブなセッション自身の
+                            // ワークスペース行の場合だけ。別のワークスペースの行は、このセッションのワークツリーとは関係がない。
                             gitCwd:
                               workspaceCwd === activeWorkspaceCwd
                                 ? sessionWorktree?.path
@@ -27866,6 +29897,9 @@ export function App({
                         }
                         // Explicit navigation cancels any pending shrink-fold
                         // split restore.
+                        //
+                        // 日本語
+                        // 明示的な画面遷移は、保留中の縮小折りたたみからの分割復元をキャンセルする。
                         splitFoldedByShrinkRef.current = false;
                         const current = connectionRef.current;
                         const currentSessionId = current.sessionId;
@@ -28096,6 +30130,10 @@ export function App({
                               // the reset effect is gated on the dialog/fallback/auth
                               // flags, so it never runs for the approvalMode dialog
                               // and would leave a stale scope behind.
+                              //
+                              // 日本語
+                              // 保存スコープを記録するのはモデル設定の場合だけ: リセット用の effect はダイアログ/フォールバック/認証のフラグで判定されるので、
+                              // approvalMode のダイアログでは実行されず、古いスコープが残ってしまうため。
                               if (
                                 key === 'advisorModel' ||
                                 key === 'imageModel'
@@ -28120,6 +30158,7 @@ export function App({
                                 setShowFallbacksDialog(true);
                               } else if (key === 'tools.approvalMode') {
                                 // Not a model setting — leave modelSettingScope alone.
+                                // モデル設定ではない: modelSettingScope には触れない。
                                 setShowApprovalModeDialog(true);
                               }
                             }}
@@ -28178,6 +30217,9 @@ export function App({
                         onMentionAgent={(name) => {
                           // Agents answer inside the chat: "Mention in chat"
                           // starts the @ there.
+                          //
+                          // 日本語
+                          // エージェントはチャットの中で応答する: 「Mention in chat」でそこに @ を入力し始める。
                           setAgentsCreateScope(null);
                           closePanel();
                           window.setTimeout(() => {
@@ -28220,6 +30262,9 @@ export function App({
                         // A cleared session keeps clientId and workspaceCwd,
                         // so the workspace comparison alone would still send
                         // an id the daemon no longer knows (400).
+                        //
+                        // 日本語
+                        // クリアされたセッションは clientId と workspaceCwd を保持しているので、ワークスペースの比較だけでは daemon がもう知らない ID を送ってしまう（400）。
                         clientId={
                           connection.sessionId ? connection.clientId : undefined
                         }
@@ -28278,6 +30323,9 @@ export function App({
                         onClose={closePanel}
                         // A new draft replaces the panel with the chat view;
                         // createNewSession's default (no keepPanel) does that.
+                        //
+                        // 日本語
+                        // 新しい下書きはパネルをチャット画面に置き換える。createNewSession の既定（keepPanel なし）がそれを行う。
                         onNewSession={handlePanelNewSession}
                         onAddWorkspace={
                           dynamicWorkspaceRegistrationSupported ||
@@ -28293,6 +30341,9 @@ export function App({
                         onOpenSession={handleOpenSessionFromOverview}
                         // Split view cannot exist below the breakpoint; the
                         // panel hides the action when the prop is absent.
+                        //
+                        // 日本語
+                        // ブレークポイント未満では分割ビューは存在できない。prop がなければパネルはその操作を隠す。
                         onOpenSplit={isLargeScreen ? openSplitView : undefined}
                         onCurrentSessionRemoved={handleCurrentSessionRemoved}
                         includeOtherWorkspaces={!lockedWorkspaceCwd}
@@ -28348,6 +30399,9 @@ export function App({
                       // Registered workspaces let the page aggregate schedules
                       // and the New form target a project; absent/single →
                       // primary-only view.
+                      //
+                      // 日本語
+                      // 登録済みワークスペースにより、画面はスケジュールを集約でき、New フォームはプロジェクトを対象にできる。なし/1 つ → プライマリのみの表示。
                       workspaces={
                         lockedWorkspaceCwd
                           ? visibleWorkspaces
@@ -28403,6 +30457,11 @@ export function App({
                         // describe the task in natural language; the agent
                         // creates it via its cron_create tool. Focus is deferred
                         // so the new session's composer is mounted/visible first.
+                        //
+                        // 日本語
+                        // 「新しい」セッションを開始してそこへ移動し、タスク作成のチャットが現在の会話に積み重ならないようにする。その後入力欄に下書きを入れ、
+                        // ユーザーが自然言語でタスクを説明できるようにする。エージェントは cron_create ツールでタスクを作成する。新しいセッションの入力欄がマウントされ
+                        // 表示されるよう、フォーカスは遅らせる。
                         const targetCwd =
                           resolveWorkspaceMaintenanceTargetCwd();
                         if (!targetCwd) return;
@@ -28414,6 +30473,10 @@ export function App({
                           // createNewSession already surfaced the error — do NOT
                           // prime the (still-current) session with the task
                           // starter, which would land in the wrong conversation.
+                          //
+                          // 日本語
+                          // 新しいセッションを開始できなかった場合、createNewSession が既にエラーを表示している。（まだ現在の）セッションにタスク作成の下書きを入れてはならない。
+                          // 間違った会話に入ってしまうため。
                           if (!created) return;
                           onSessionIdChange?.(undefined);
                           window.setTimeout(() => {
@@ -28429,6 +30492,9 @@ export function App({
                         // The task's bound session IS its run history — switch
                         // to the chat view and load that session's transcript,
                         // in the task's own workspace.
+                        //
+                        // 日本語
+                        // タスクに紐付いたセッションこそがその実行履歴: チャット画面に切り替え、タスク自身のワークスペースでそのセッションのトランスクリプトを読み込む。
                         showChat();
                         loadSidebarSession(sessionId, workspaceCwd).catch(
                           (error: unknown) => {
@@ -28541,6 +30607,9 @@ export function App({
                       <AutofixPrWatchesDialog
                         // Stopping runs the skill in the watch's own session,
                         // as a scheduled task's manual run does.
+                        //
+                        // 日本語
+                        // 停止は、スケジュールタスクの手動実行と同様に、監視（watch）自身のセッションでスキルを実行する。
                         onRunPrompt={runTaskManually}
                         onStartWatch={
                           canStartAnyAutofixWatch
@@ -28602,6 +30671,10 @@ export function App({
                       // Registered workspaces (multi-workspace daemons only) so
                       // the page aggregates every project's goals and the New
                       // form can target one; absent/single → primary-only view.
+                      //
+                      // 日本語
+                      // 登録済みワークスペース（マルチワークスペースの daemon のみ）により、画面はすべてのプロジェクトの Goal を集約でき、New フォームはその 1 つを対象にできる。
+                      // なし/1 つ → プライマリのみの表示。
                       workspaces={
                         lockedWorkspaceCwd
                           ? visibleWorkspaces
@@ -28615,6 +30688,10 @@ export function App({
                         // targets its workspace; otherwise a retry after a failed
                         // attempt would silently create the goal in the previous
                         // workspace while the picker displays the new one.
+                        //
+                        // 日本語
+                        // 取り残されたセッションを再利用するのは、ピッカーがまだそのワークスペースを対象にしている場合だけ。そうでないと、失敗後の再試行で、
+                        // ピッカーが新しいワークスペースを表示しているのに、前のワークスペースに Goal を黙って作成してしまう。
                         const canReuseStranded =
                           stranded !== undefined &&
                           connectionRef.current.sessionId === stranded &&
@@ -28626,6 +30703,10 @@ export function App({
                           // removal: re-validate its cwd before createNewSession,
                           // which clears the current session before allocation
                           // would refuse an untrusted target.
+                          //
+                          // 日本語
+                          // ピッカーは信頼の変更やワークスペースの削除より長生きすることがある: createNewSession の前に cwd を再検証する。createNewSession は、
+                          // 割り当て時に未信頼の対象が拒否されるより前に現在のセッションをクリアしてしまうため。
                           const pickedCwd =
                             workspaceCwd === undefined
                               ? undefined
@@ -28644,6 +30725,9 @@ export function App({
                           // Only forget the stranded session once the retry
                           // actually proceeds; a refused target must leave the
                           // recovery handle intact for a later retry.
+                          //
+                          // 日本語
+                          // 取り残されたセッションを忘れるのは、再試行が実際に進んだときだけ。拒否された対象では、後の再試行のために回復用のハンドルを残しておく必要がある。
                           strandedGoalSessionRef.current = undefined;
                           const targetCwd =
                             pickedCwd ??
@@ -28711,6 +30795,9 @@ export function App({
                         } finally {
                           // Same release rule as the /goal command: after
                           // the dispatch settles, never at allocation.
+                          //
+                          // 日本語
+                          // /goal コマンドと同じ解放ルール: 割り当て時ではなく、送信が確定した後に解放する。
                           if (allocation?.detachedSession) {
                             void allocation.detachedSession
                               .detach()
@@ -28721,6 +30808,9 @@ export function App({
                           // The goal landed in its own session; the user
                           // already navigated away, so do not pull the view
                           // back to chat.
+                          //
+                          // 日本語
+                          // Goal は自分のセッションに設定された。ユーザーは既に別画面へ移動しているので、画面をチャットへ引き戻さない。
                           strandedGoalSessionRef.current = undefined;
                           return true;
                         }
@@ -28731,6 +30821,9 @@ export function App({
                       onOpenSession={(sessionId, workspaceCwd) => {
                         // The goal's session transcript IS its history — load
                         // it in the goal's own workspace.
+                        //
+                        // 日本語
+                        // Goal のセッションのトランスクリプトこそがその履歴: Goal 自身のワークスペースで読み込む。
                         showChat();
                         loadSidebarSession(sessionId, workspaceCwd).catch(
                           (error: unknown) => {
@@ -28870,6 +30963,10 @@ export function App({
                         // and re-entering restores the same panes. Keep this
                         // callback stable to avoid looping SplitView's reporting
                         // effect.
+                        //
+                        // 日本語
+                        // ライブのペインの追加/削除を上に書き戻し、離れて再び入ったときに同じペインが復元されるようにする。SplitView の報告用 effect がループしないよう、
+                        // このコールバックは安定させる。
                         onPanesChange={handleSplitPanesChange}
                         onPaneWorkspacesChange={
                           sidebarOptions.enabled
@@ -28881,6 +30978,9 @@ export function App({
                         workspaceCwd={lockedWorkspaceCwd}
                         // Back returns to the Session Overview (the hub the split
                         // is launched from), not the single-session chat.
+                        //
+                        // 日本語
+                        // Back は単一セッションのチャットではなく、Session Overview（分割を起動する起点）に戻る。
                         onExit={handleSplitExit}
                         onError={reportError}
                         onImageIngestionNotice={pushToast}
@@ -28974,6 +31074,11 @@ export function App({
                       // sidebar:false 表示外壳由宿主提供（宿主外壳即如此）。此处传 null 而非 undefined：
                       // 按 navigationTarget 的既有约定，null 保持 home 布局但不挂载内置侧栏槽位，
                       // 托管页因此与 ChatPane 一样不渲染自己的导航与「新建/刷新」工具条。
+                      //
+                      // 日本語
+                      // （中国語コメントの訳）sidebar:false はホストが外枠を提供することを表す（ホストの外枠がそうなっている）。ここで undefined ではなく null を渡す:
+                      // navigationTarget の既存の約束では、null は home レイアウトを保ちつつ組み込みのサイドバー用スロットをマウントしない。
+                      // そのため managed ページは ChatPane と同様に、自前のナビゲーションと「新規/更新」ツールバーを描画しない。
                       navigationTarget={
                         sidebarOptions.enabled
                           ? managedNavigationTarget
@@ -29000,6 +31105,9 @@ export function App({
                   // Positioning hook: completes the compound selector in
                   // App.module.css that keeps this wrap relative so the
                   // absolutely-positioned bottom panels keep their anchor.
+                  //
+                  // 日本語
+                  // 位置決め用のフック: App.module.css の複合セレクタを完成させ、このラッパーを relative に保って、絶対配置の下部パネルの基準位置を維持する。
                   CustomFooter ? styles.chatViewWithCustomFooter : undefined,
                   managedMode || activePanel ||
                   mainView !== 'chat' ||
@@ -29015,6 +31123,11 @@ export function App({
                 // order, and aria-hidden keeps AT out — so no keyboard/AT can
                 // reach the outer composer/toolbar behind the covering surface.
                 // State is preserved (the node stays mounted).
+                //
+                // 日本語
+                // パネル、全面ビュー（分割 / スケジュールタスク）、または全画面のアーティファクトパネルが覆っているときは、外側のチャットを隠す。
+                // `display:none` はサブツリーをレイアウトとタブ順から外し、aria-hidden は支援技術から隠すので、覆っている画面の背後にある外側の入力欄やツールバーに
+                // キーボードや支援技術が届くことはない。状態は保たれる（ノードはマウントされたまま）。
                 aria-hidden={
                   managedMode || activePanel ||
                   mainView !== 'chat' ||
@@ -29281,6 +31394,9 @@ export function App({
                                 onOpenSession={(request) => {
                                   // Without a workspace in the link, the
                                   // session runs beside this one.
+                                  //
+                                  // 日本語
+                                  // リンクにワークスペースがなければ、セッションはこのセッションの横で実行される。
                                   const workspaceCwd =
                                     request.workspaceCwd ??
                                     connection.workspaceCwd;
@@ -29675,6 +31791,9 @@ export function App({
                             // Headerless embeds have no environment panel to
                             // list background agents, and keep them out of
                             // their task surfaces.
+                            //
+                            // 日本語
+                            // ヘッダーのない埋め込みには、バックグラウンドエージェントを一覧する環境パネルがなく、自分のタスク画面にも含めない。
                             includeAgents={environmentTasksReplacementEnabled}
                             onSelectTask={openComposerTask}
                             isTaskOpen={isComposerTaskOpen}
@@ -29910,6 +32029,10 @@ export function App({
                           // chips sit under the composer, next to the prompt
                           // they describe; once it does, the header owns the
                           // workspace and the composer keeps only git.
+                          //
+                          // 日本語
+                          // セッションが存在する前は、ワークスペースと git のチップは入力欄の下、それが説明するプロンプトの隣に置かれる。セッションができたら
+                          // ヘッダーがワークスペースを担い、入力欄には git だけが残る。
                           contextChipPlacement: isChatEmptyState
                             ? 'below'
                             : 'header',
@@ -30326,6 +32449,9 @@ export function App({
                       // IME owns Escape; keep the dismiss layer from acting
                       // on it. The preserveImeEscape mask above normally
                       // hides composition Escapes from this handler entirely.
+                      //
+                      // 日本語
+                      // IME が Escape を所有している。閉じる処理（dismiss layer）に処理させない。通常は上の preserveImeEscape のマスクが、変換中の Escape をこのハンドラから完全に隠している。
                       event.preventDefault();
                       return;
                     }
@@ -30341,6 +32467,9 @@ export function App({
                     // Fullscreen is the topmost surface: Escape shrinks the
                     // panel back to its drawer width. Without this the
                     // drawer's dismiss layer would close the panel instead.
+                    //
+                    // 日本語
+                    // 全画面が最前面の画面: Escape でパネルをドロワーの幅に縮める。これがないとドロワーの閉じる処理がパネルを閉じてしまう。
                     if (!artifactPanelFullscreen) return;
                     event.preventDefault();
                     setArtifactPanelFullscreen(false);

@@ -13,6 +13,11 @@ import { PrefixedMessage } from './PrefixedMessage.js';
 import { INDENT } from '../../constants/messageLayout.js';
 import { FEED_MARKER } from '../../constants/feedGrammar.js';
 
+// 【補足】このファイルの役割: 会話履歴にエラーメッセージ（API エラー、コマンド失敗など）を表示するコンポーネント。
+// ツールエラーと同じマーカー記号を先頭に付け、本文はエラー色でインライン Markdown（`code` や **太字**）として描画する。
+// 呼び出し元: HistoryItemDisplay.tsx（履歴項目の type が 'error' のとき）。
+// 先頭記号＋本文の配置は共通部品 PrefixedMessage.tsx に任せている。
+
 interface ErrorMessageProps {
   text: string;
 }

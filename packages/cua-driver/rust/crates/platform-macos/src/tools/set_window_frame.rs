@@ -11,6 +11,13 @@ use cua_driver_core::{
 };
 use serde_json::Value;
 
+// 【補足】このファイルの役割: macOS 向け CUA ドライバーの `set_window_frame` ツール。
+// 指定 pid のウィンドウ（window_id）の位置とサイズを、アクセシビリティ API の AXPosition / AXSize
+// 書き込みで変更し、WindowServer から読み戻した実際のフレームで成否を検証する。
+// ツール定義（名前・説明・スキーマ）は cua_driver_contract の共通契約から生成し、
+// Windows/Linux 実装と仕様をそろえている。tools/mod.rs で SetWindowFrameTool として登録される。
+
+// 【補足】状態を持たないユニット構造体（フィールドなし。Java のステートレスなシングルトンに近い）。
 pub struct SetWindowFrameTool;
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -31,6 +38,7 @@ fn def() -> &'static ToolDef {
     })
 }
 
+// 【補足】ウィンドウの矩形（左上原点の論理ポイント座標）。Copy なので値渡しで気軽に比較できる。
 #[derive(Clone, Copy, Debug)]
 struct Frame {
     x: f64,
@@ -82,6 +90,9 @@ impl Frame {
     }
 }
 
+// 【補足】mutate_and_verify() の結果。observed は WindowServer から読めた最終フレーム（読めなければ None）、
+// confirmed は要求どおりになったか、changed は操作前から変化したか、mutation_errors は AX 書き込みの拒否理由。
+// action_record() で「確認済み/変化あり/検証不能」の判定材料になる。
 #[derive(Debug)]
 struct FrameOutcome {
     requested: Frame,
@@ -107,6 +118,8 @@ const FRAME_MUTATION_ORDER: [FrameMutation; 2] = [FrameMutation::Position, Frame
 const POSITION_ONLY: [FrameMutation; 1] = [FrameMutation::Position];
 const SIZE_ONLY: [FrameMutation; 1] = [FrameMutation::Size];
 
+// 【補足】要求値と観測値を許容誤差 2pt で比べ、まだずれている成分（位置/サイズ）だけを返す。
+// 両方ずれていれば位置→サイズの順（FRAME_MUTATION_ORDER）で再設定する。
 fn corrective_mutations(requested: Frame, observed: Frame) -> &'static [FrameMutation] {
     const TOLERANCE: f64 = 2.0;
     match (
@@ -120,6 +133,8 @@ fn corrective_mutations(requested: Frame, observed: Frame) -> &'static [FrameMut
     }
 }
 
+// 【補足】WindowServer（macOS の画面合成サーバー）が持つ実際のウィンドウ境界を読む。
+// AX の値はアプリ側の自己申告なので、検証にはこちらを使う。
 fn window_server_frame(window_id: u32) -> Option<Frame> {
     crate::windows::window_bounds_by_id(window_id).map(|bounds| Frame {
         x: bounds.x,
@@ -129,6 +144,14 @@ fn window_server_frame(window_id: u32) -> Option<Frame> {
     })
 }
 
+// 【補足】ブロッキング処理の本体（invoke() から spawn_blocking で呼ばれる）。手順:
+//   1. pid/window_id の範囲と、要求フレームの妥当性（有限値・正のサイズ）を検査する。
+//   2. WindowServer 上で window_id が本当にその pid のものか確認する（他アプリの窓を動かさない）。
+//   3. アプリの AX 要素から対象の AXWindow を探し、AXPosition/AXSize が書き込み可能か確認する。
+//   4. 位置→サイズの順に書き込み、50ms 間隔で最大 20 回 WindowServer のフレームを読み戻す。
+//      最初の 6 回は、ずれている成分だけを再設定して収束を促す。
+//   5. 取得した AX オブジェクトを CFRelease で解放し（手動の参照カウント管理）、結果を返す。
+// AXUIElementSetMessagingTimeout(2.0) は応答しないアプリで無限に待たないための 2 秒のタイムアウト。
 fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String> {
     use crate::{
         ax::bindings::{
@@ -278,6 +301,8 @@ fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String
     }
 }
 
+// 【補足】結果を操作記録（ActionExecutionRecord）に変換する。読み戻せた場合だけ証拠（ValueReadback）を付け、
+// 読めなかった場合に「確認済み」と偽らないようにする（下のテストで検証）。
 fn action_record(outcome: &FrameOutcome) -> ActionExecutionRecord {
     let effect = effect_from_value_readback(
         outcome.confirmed,
@@ -343,6 +368,7 @@ impl Tool for SetWindowFrameTool {
 mod tests {
     use super::*;
 
+    // 【補足】サイズ 0 や NaN を含むフレームが不正と判定されることを検証する（不正値を AX に渡さないため）。
     #[test]
     fn frame_validation_rejects_non_positive_or_non_finite_size() {
         assert!(Frame {
@@ -368,6 +394,8 @@ mod tests {
         .is_valid());
     }
 
+    // 【補足】読み戻し比較の許容誤差が 2pt であることを検証する。OS 側の丸めで 1〜1.5pt ずれても成功、
+    // 3pt ずれたら失敗と判定される。
     #[test]
     fn frame_readback_uses_small_platform_tolerance() {
         let requested = Frame {
@@ -394,6 +422,7 @@ mod tests {
         ));
     }
 
+    // 【補足】macOS Tahoe のサイズ巻き戻り問題を避けるため、書き込み順が位置→サイズであることを固定する回帰テスト。
     #[test]
     fn macos_applies_position_before_size_to_avoid_size_rollback() {
         assert_eq!(
@@ -402,6 +431,8 @@ mod tests {
         );
     }
 
+    // 【補足】位置だけずれていれば位置だけ、サイズだけずれていればサイズだけを再設定することを検証する。
+    // 両方を毎回書くと互いに打ち消し合って収束しないため。
     #[test]
     fn corrective_pass_updates_only_the_component_that_did_not_settle() {
         let requested = Frame {
@@ -434,6 +465,8 @@ mod tests {
         );
     }
 
+    // 【補足】フレームを読み戻せなかった場合、効果は Unverifiable（検証不能）で、証拠も付かないことを検証する。
+    // 存在しない証拠を捏造してエージェントに成功と誤認させないため。
     #[test]
     fn missing_frame_readback_is_unverifiable_without_fabricated_evidence() {
         let frame = Frame {

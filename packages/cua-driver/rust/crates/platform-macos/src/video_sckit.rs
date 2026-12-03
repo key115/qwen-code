@@ -56,6 +56,13 @@
 //! または `recordingOutput:didFailWithError:` で結果を通知する。コールバック前に完了と
 //! 報告すると、短い録画では直後の読み取り時に0バイトのファイルが見えることがあった。
 
+// 【補足】このファイルの役割: 画面録画（record/stop_recording 系ツール）の macOS 用動画バックエンド。
+// cua-driver-core::video の VideoBackendFactory / VideoBackend トレイト（Java のインターフェースに相当）を実装する。
+// cua-driver-sdk/src/runtime.rs で SckitVideoBackendFactory が macOS 用ファクトリとして組み込まれ、
+// 録画開始時に start()、停止時に stop() が呼ばれる。他 OS は cua-driver-core/src/video_ffmpeg.rs の
+// ffmpeg バックエンドを使う。
+// 重要な点は「stop() が戻った時点で MP4 が書き終わっていること」を保証するため、
+// デリゲートの完了コールバックを Mutex + Condvar で待つ（RecordingFinishSignal）ところ。
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -127,7 +134,15 @@ struct RecordingFinishSignal {
     changed: Condvar,
 }
 
+// 【補足】Mutex<Option<..>> と Condvar（条件変数）の組み合わせは、Java の
+// synchronized + wait()/notifyAll() と同じ考え方。
+// - settle(): コールバック側スレッドが結果を書き込み、待っているスレッドを起こす。
+// - wait(): stop() 側スレッドが結果が入るまで（または timeout まで）眠って待つ。
+// `unwrap_or_else(|e| e.into_inner())` は、別スレッドが panic してロックが「汚染（poisoned）」
+// されていても中身を取り出して処理を続けるための書き方。
 impl RecordingFinishSignal {
+    // 【補足】結果が未設定のときだけ書き込む。これにより「最初の終了イベントが勝つ」が保証される
+    // （例: finished の後に遅れて failed が届いても無視される）。
     fn settle(&self, outcome: FinishOutcome) {
         let mut slot = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
@@ -179,6 +194,9 @@ impl SCRecordingOutputDelegate for FinishDelegate {
     }
 }
 
+// 【補足】録画バックエンドを生成するファクトリ。状態を持たないユニット構造体。
+// start() の戻り値 Box<dyn VideoBackend> は「VideoBackend を実装した何らかの型を
+// ヒープに置いたもの」で、Java でインターフェース型の参照を返すのに相当する。
 pub struct SckitVideoBackendFactory;
 
 impl VideoBackendFactory for SckitVideoBackendFactory {
@@ -187,6 +205,8 @@ impl VideoBackendFactory for SckitVideoBackendFactory {
     }
 }
 
+// 【補足】録画中の状態を保持する。stream（キャプチャ本体）、_recording（MP4 書き出し）、
+// finish（完了通知の待ち合わせ）、保存先パスと開始時刻（duration_ms 計算用）を持つ。
 pub struct SckitVideoBackend {
     stream: SCStream,
     // SCStream's add_recording_output is non-owning — Apple's API requires
@@ -204,6 +224,14 @@ pub struct SckitVideoBackend {
 }
 
 impl SckitVideoBackend {
+    // 【補足】録画開始の手順:
+    // 1. 保存先ディレクトリを作り、前回の古い MP4 を削除する（存在しなければ何もしない）。
+    // 2. ScreenCaptureKit から共有可能なディスプレイ一覧を取得し、先頭（メインディスプレイ）を選ぶ。
+    // 3. ディスプレイ全体を対象にしたフィルタと、ネイティブ解像度・30fps・カーソル表示ありの設定を作る。
+    // 4. H.264 / MP4 で書き出す SCRecordingOutput を、完了通知用デリゲート付きで作る
+    //    （macOS 15 未満だと nil が返るのでエラーにする）。
+    // 5. 出力をストリームに接続してキャプチャを開始する。
+    // `?` 演算子はエラー時にその場で呼び出し元へ Err を返す（Java の throws に近い）。
     fn start(output_path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = output_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -300,6 +328,10 @@ impl SckitVideoBackend {
 }
 
 impl VideoBackend for SckitVideoBackend {
+    // 【補足】`self: Box<Self>` は所有権ごと受け取るので、stop() 後にこのバックエンドは使えない
+    // （二重停止をコンパイル時に防げる）。stop_capture() に失敗した場合は finalized: false で返し、
+    // 成功した場合は完了コールバックを最大 FINISH_TIMEOUT 待って finalized: true を返す。
+    // 待機がタイムアウトまたは失敗通知なら Err を返す。
     fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata> {
         let elapsed = self.started_at.elapsed();
         // stop_capture() only stops the stream; SCRecordingOutput writes the
@@ -338,11 +370,14 @@ impl VideoBackend for SckitVideoBackend {
     }
 }
 
+// 【補足】テスト: RecordingFinishSignal の待ち合わせ動作を検証する。実機の画面収録権限が
+// 不要な単体テストと、#[ignore] 付きの実機回帰テスト（D-MAC-10）に分かれる。
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::thread;
 
+    // 【補足】完了通知が wait() より先に届いていても、取りこぼさずすぐ Ok を返すことを確認する。
     #[test]
     fn finish_before_wait_returns_immediately() {
         let signal = RecordingFinishSignal::default();
@@ -350,6 +385,8 @@ mod tests {
         assert_eq!(signal.wait(Duration::from_millis(1)), Ok(()));
     }
 
+    // 【補足】別スレッドが 150ms 後に完了を通知するまで wait() が実際にブロックすることを確認する
+    // （早く戻ると 0 バイトファイルを返してしまう不具合の再発防止）。
     #[test]
     fn wait_blocks_until_the_delegate_reports_finish() {
         let signal = Arc::new(RecordingFinishSignal::default());
@@ -367,6 +404,7 @@ mod tests {
         finisher.join().unwrap();
     }
 
+    // 【補足】デリゲートの失敗通知が Failed エラーとして伝わり、メッセージに原因が含まれることを確認する。
     #[test]
     fn delegate_failure_is_reported_as_an_error() {
         let signal = Arc::new(RecordingFinishSignal::default());
@@ -376,6 +414,7 @@ mod tests {
         assert!(error.to_string().contains("disk full"));
     }
 
+    // 【補足】最初の終了イベント（finished）が優先され、後から来た failed で上書きされないことを確認する。
     #[test]
     fn first_terminal_event_wins() {
         let signal = RecordingFinishSignal::default();
@@ -384,6 +423,7 @@ mod tests {
         assert_eq!(signal.wait(Duration::from_millis(1)), Ok(()));
     }
 
+    // 【補足】コールバックが来ない場合、timeout 経過後に TimedOut エラーを返し、ハングしないことを確認する。
     #[test]
     fn missing_callback_times_out_with_a_clear_error() {
         let signal = RecordingFinishSignal::default();

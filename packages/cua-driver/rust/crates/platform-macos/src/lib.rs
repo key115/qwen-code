@@ -13,7 +13,18 @@
 //! - バックグラウンドでのマウス・キーボード入力には CGEvent と SkyLight SPI を使う。
 //! - アプリの列挙とライフサイクル管理には NSRunningApplication と NSWorkspace を使う。
 //! - ウィンドウの列挙とスクリーンショットには CGWindow と ScreenCaptureKit を使う。
+//!
+//! 【補足】このファイルの役割: platform-macos クレートのルート（Java でいうパッケージの入口）。
+//! - 各サブモジュール（`pub mod ...`）を宣言し、外部に公開する範囲を決める。
+//! - `register_tools*` 系の関数で、macOS 用の全ツール（click, type_text, screenshot など）を
+//!   `ToolRegistry` に登録して返す。実際の登録処理は `tools::register_all`（src/tools/mod.rs）。
+//! - 主な呼び出し元は crates/cua-driver-sdk/src/runtime.rs の
+//!   `platform_macos::register_tools_with_cursor_and_provider(...)`。
+//! - Linux 用の同等品は crates/platform-linux/src/lib.rs にあり、関数名をそろえている。
 
+// 【補足】`#[cfg(target_os = "macos")]` は条件付きコンパイル属性。macOS 向けにビルドするときだけ
+// 直後のモジュールがコンパイルされる（Java には無い仕組みで、C の #ifdef に近い）。
+// 他 OS でビルドしても、このクレートはモジュール無しの空実装としてコンパイルが通るようにしている。
 #[cfg(target_os = "macos")]
 pub mod apps;
 #[cfg(target_os = "macos")]
@@ -60,6 +71,7 @@ use cua_driver_core::tool::ToolRegistry;
 ///
 /// macOS のすべてのツールを登録する。テストハーネスなど `main` の
 /// 構造を変更しないプログラムでは、オーバーレイを省略する。
+// 【補足】カーソルオーバーレイ無し・互換モード無しで登録する簡易版。テストや埋め込み用途向け。
 pub fn register_tools() -> ToolRegistry {
     register_tools_with_compat(false)
 }
@@ -74,6 +86,9 @@ pub fn register_tools() -> ToolRegistry {
 /// 通常の `screenshot` をウィンドウ単位のツールに置き換える。pid と window_id が
 /// 必須で、品質 85% の JPEG と、ピクセル操作ツールの案内を返す。
 pub fn register_tools_with_compat(compat: bool) -> ToolRegistry {
+    // 【補足】`tools::register_all` の引数は順に (registry, compat, カーソルオーバーレイ利用可否,
+    // 権限 UI をホスト側が持つか, ホストのバンドル ID)。ここではオーバーレイ無し・権限 UI はドライバー側。
+    // macOS 以外では `let _ = compat;` で未使用変数の警告を抑え、空のレジストリを返す。
     #[cfg(target_os = "macos")]
     {
         let mut r = ToolRegistry::new();
@@ -132,6 +147,13 @@ pub fn register_tools_with_cursor(
 ///
 /// 標準の SDK ランタイムが使う。保護された同意処理をホストしない
 /// 利用側には、元の公開コンストラクターを引き続き提供する。
+// 【補足】処理の流れ（macOS の場合）:
+//   1. ホスト設定でオーバーレイが有効、かつ GUI セッションにアクセスできる（SSH 越しなどでない）かを判定。
+//   2. 使えるならオーバーレイを初期化し、メインスレッドで起動済みか、ここで起動できたかを確認する。
+//      起動に失敗した場合はオーバーレイ無しとして扱う（ツール側でカーソル演出を省く）。
+//   3. 保護された同意（consent）プロバイダー付きでレジストリを作り、全ツールを登録する。
+// `Option<Arc<dyn Trait>>` は「スレッド間で共有できる、トレイト（Java のインターフェース相当）実装への
+// 参照カウント付きポインター。無い場合は None」という意味。
 pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
@@ -169,15 +191,21 @@ pub fn register_tools_with_cursor_and_provider(
     }
 }
 
+// 【補足】オーバーレイを使える条件を純粋関数として切り出したもの（下のテストで検証する）。
+// ホストが有効化していて、かつ画面描画できるセッションにいる場合だけ true。
 #[cfg(target_os = "macos")]
 fn cursor_overlay_facility_available(enabled: bool, graphic_access: bool) -> bool {
     enabled && graphic_access
 }
 
+// 【補足】テストモジュール。`#[cfg(all(test, target_os = "macos"))]` により、macOS 上で
+// `cargo test` を実行したときだけコンパイルされる。
 #[cfg(all(test, target_os = "macos"))]
 mod cursor_overlay_host_tests {
     use super::cursor_overlay_facility_available;
 
+    // 【補足】2 つの条件の全組み合わせ（真理値表）を確認し、片方でも欠ければ
+    // オーバーレイを起動しないことを保証する。GUI の無い環境で描画処理を走らせないための検証。
     #[test]
     fn overlay_requires_both_host_enablement_and_graphic_session_access() {
         assert!(cursor_overlay_facility_available(true, true));
@@ -187,6 +215,9 @@ mod cursor_overlay_host_tests {
     }
 }
 
+// 【補足】以下の 2 モジュールには cfg 属性が無く、ビルド対象 OS を問わずコンパイル対象になる。
+// ただし cua-driver-sdk/Cargo.toml はこのクレートを macOS ターゲットのときだけ依存に加えるため、
+// 実際に使われるのは macOS 上のみ。
 pub mod apple_events;
 
 pub mod document_edit;

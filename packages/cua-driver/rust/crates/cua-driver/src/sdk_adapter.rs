@@ -8,6 +8,18 @@
 //! デーモン、各 MCP トランスポート、実行後に終了する CLI の照会コマンドは、いずれもこの
 //! アダプターを使用する。プラットフォーム別レジストリは `cua-driver-sdk` の内部に留める。
 
+// 【補足】このファイルの役割: `cua_driver_sdk::CuaDriver`（実際のツール実行エンジン）を、
+// 各トランスポート（Unix ソケットのデーモン = serve.rs、MCP over HTTP = mcp_http.rs、MCP stdio、
+// CLI）から共通に使えるようにする薄いラッパー `SdkAdapter`。主な機能:
+// - ツール一覧（MCP の tools/list 形式）を起動時に 1 回読み込みキャッシュする
+// - ツール呼び出し（invoke_raw）を SDK に渡し、結果 JSON を返す
+// - 「どのセッションが終了済みか（tombstone = 墓標）」「キャプチャ範囲（capture scope）」の写しを
+//   アダプター内に持ち、serve.rs の旧ソケット経路で終了済みセッションへの呼び出しを早期に拒否する
+// - 旧デーモン形式のツール一覧（snake_case キー）への変換
+// 「runtime_prefix」は 1 つのドライバーランタイムに属する内部セッション ID の接頭辞
+// （例: "__cua_runtime_<scope>:"）。公開ラベル "foo" は内部的には "<prefix>foo" として扱われ、
+// 同じプロセスに複数ランタイムがあっても同名セッションが混ざらないようにしている。
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -17,6 +29,11 @@ use cua_driver_core::{server::ToolProvider, CaptureScope};
 use cua_driver_sdk::{CuaDriver, CuaDriverSession, TrustedSessionOptions};
 use serde_json::{json, Value};
 
+// 【補足】公開セッションラベル単位の状態の写し。
+// - scopes: セッションごとのキャプチャ範囲（ウィンドウ単位か自動か等）
+// - ended: 終了済みセッション → 墓標番号（marker）。番号を持たせるのは、後で取り消す（rollback）とき
+//   「自分が付けた印か」を確認するため（並行で別の終了処理が上書きしていたら取り消さない）
+// - next_tombstone: 墓標番号の採番カウンター
 #[derive(Default)]
 struct PublicSessionState {
     scopes: HashMap<String, CaptureScope>,
@@ -25,6 +42,8 @@ struct PublicSessionState {
 }
 
 impl PublicSessionState {
+    // 【補足】終了済みの印を付け、採番した墓標番号を返す。wrapping_add(1).max(1) は
+    // オーバーフローしても 0 にならない（0 を使わない）ようにする工夫。
     fn mark_ended(&mut self, session: &str) -> u64 {
         self.next_tombstone = self.next_tombstone.wrapping_add(1).max(1);
         let marker = self.next_tombstone;
@@ -32,6 +51,8 @@ impl PublicSessionState {
         marker
     }
 
+    // 【補足】end_session が失敗したときに印を元に戻す。現在の印が自分の marker と一致する場合だけ、
+    // 以前の状態（previous: 以前の印、または印なし）に復元する。
     fn rollback_ended(&mut self, session: &str, marker: u64, previous: Option<u64>) {
         if self.ended.get(session).copied() != Some(marker) {
             return;
@@ -47,6 +68,14 @@ impl PublicSessionState {
     }
 }
 
+// 【補足】フィールドの役割:
+// - driver: 実際のツール実行を行う SDK のドライバー（Arc = 参照カウント付き共有ポインタ）
+// - tools_list: 起動時に読み込んだ MCP 形式のツール一覧のキャッシュ
+// - runtime_prefix / runtime_scope: このランタイムの内部セッション ID 接頭辞と、そこから取り出したスコープ名
+// - _session_end_hook / _session_revive_hook: コアに登録したフックの登録解除用ハンドル。
+//   先頭 `_` は「読まないが保持が必要」という意味。この構造体が破棄（drop）されるとフックも解除される
+//   （Java でいうと close() で listener を外すのを自動化したもの）
+// - session_lifecycle: start_session / end_session を直列化するための非同期 Mutex
 pub struct SdkAdapter {
     driver: Arc<CuaDriver>,
     tools_list: Value,
@@ -67,6 +96,13 @@ pub struct SdkAdapter {
 }
 
 impl SdkAdapter {
+    // 【補足】アダプターを生成する。手順:
+    //   1. ドライバーからツール一覧 JSON を取得し、"tools" 配列があることを検証
+    //   2. ランタイム接頭辞 "__cua_runtime_<scope>:" からスコープ名を取り出す（埋め込みランタイム必須）
+    //   3. コアに「セッション終了フック」と「セッション復活フック」を登録する。
+    //      アイドルタイムアウト等、invoke_raw を経由せずにコア側でセッションが終了・復活した場合も
+    //      写し（public_sessions）を同期させるため。自分の接頭辞を持つセッションだけを対象にする。
+    // 呼び出し元: serve.rs のデーモン起動処理、proxy.rs（MCP stdio 経路）など。
     pub async fn load(driver: Arc<CuaDriver>) -> anyhow::Result<Arc<Self>> {
         let tools_json = driver
             .list_tools_json()
@@ -125,6 +161,7 @@ impl SdkAdapter {
         self.tools_list.clone()
     }
 
+    // 【補足】ツール名が既知か。セッション操作系 3 種は一覧に無くても既知扱いにする。
     pub fn is_known_tool(&self, name: &str) -> bool {
         matches!(name, "type_text_chars" | "start_session" | "end_session")
             || self
@@ -138,6 +175,7 @@ impl SdkAdapter {
                 })
     }
 
+    // 【補足】CLI の照会コマンド向けに、指定ツールの名前・説明・入力スキーマだけを返す。
     pub fn describe(&self, name: &str) -> Option<Value> {
         self.tools_list
             .get("tools")?
@@ -160,6 +198,13 @@ impl SdkAdapter {
         daemon_tools_list_from(&self.tools_list)
     }
 
+    // 【補足】ツールを実行して結果 JSON（MCP の CallToolResult 形式）を返す中心メソッド。手順:
+    //   1. start_session / end_session なら session_lifecycle をロックし、同時実行による状態の食い違いを防ぐ
+    //   2. 引数の "session"（公開ラベル）または "_session_id"（トランスポート発行 ID）から写しのキーを決める
+    //   3. end_session なら SDK 呼び出しの前に終了済みの印を付ける（下の英語コメント参照）
+    //   4. SDK でツールを実行。呼び出し失敗・JSON 不正・isError=true のときは 3 の印を取り消す
+    //   5. 成功時: start_session なら終了済みの印を外し、結果の capture_scope を写しに記録する
+    // `?` 演算子はエラーなら即座に呼び出し元へ Err を返す（Java の throws の伝播に近い）。
     pub async fn invoke_raw(&self, name: &str, arguments: Value) -> Result<Value, String> {
         let _lifecycle = if matches!(name, "start_session" | "end_session") {
             Some(self.session_lifecycle.lock().await)
@@ -254,6 +299,9 @@ impl SdkAdapter {
         Ok(value)
     }
 
+    // 【補足】serve.rs の旧ソケット経路が、ツール実行前に「終了済みセッションへの呼び出しか」を
+    // 判定するために呼ぶ。終了の印があっても、コアが「次回呼び出しで再作成する」状態
+    // （アイドル退避された暗黙セッション等）なら拒否しない（false を返す）。
     pub fn is_session_ended(&self, session: &str) -> bool {
         if !self
             .public_sessions
@@ -276,6 +324,8 @@ impl SdkAdapter {
         }
     }
 
+    // 【補足】このランタイムの全セッションを強制的に失効させ、失効数を返す。serve.rs のデーモン要求から呼ばれる。
+    // 先にランタイムスコープを一時停止して新しいセッション作成を止めてから失効させる。
     pub async fn revoke_all_sessions(&self) -> usize {
         let _lifecycle = self.session_lifecycle.lock().await;
         cua_driver_core::session::suspend_runtime_scope(&self.runtime_scope);
@@ -284,6 +334,9 @@ impl SdkAdapter {
         count
     }
 
+    // 【補足】ツール呼び出しの開始をコアのセッション管理に通知し、呼び出しコンテキストを得る。
+    // 公開セッション名があれば写しの状態（終了済みか・キャプチャ範囲）も渡す。
+    // serve.rs と mcp_http.rs から呼ばれる。
     pub fn begin_tool_call(
         &self,
         name: &str,
@@ -323,6 +376,8 @@ impl SdkAdapter {
             .map(|_| ())
     }
 
+    // 【補足】接続（トランスポートセッション）が切れたときに、その接続が所有していたセッションを
+    // まとめて終了させる（理由は ProcessExit 扱い）。終了させた数を返す。
     pub fn end_transport_sessions(&self, transport_session: &str) -> usize {
         let owner = format!("{}{}", self.runtime_prefix, transport_session);
         cua_driver_core::session::end_sessions_for_owner(
@@ -331,6 +386,9 @@ impl SdkAdapter {
         )
     }
 
+    // 【補足】運用者向けのセッション一覧 JSON を作る（serve.rs のセッション一覧要求から呼ばれる）。
+    // owner_short_id は所有トランスポート ID の英数字の末尾 8 文字（ID 全体を出さないための短縮表示）。
+    // enum を文字列に変換して、状態・経過秒数・カーソル表示/録画中かなどを返す。
     pub fn operator_sessions_json(&self) -> Value {
         let sessions = cua_driver_core::session::list_session_snapshots_with_prefix(
             &self.runtime_prefix,
@@ -401,6 +459,10 @@ impl SdkAdapter {
     }
 }
 
+// 【補足】MCP 形式（camelCase、annotations 内のヒント）のツール一覧を、旧デーモン形式
+// （snake_case、read_only / destructive などをトップレベルに展開）に変換する。
+// 例: {"inputSchema":..., "annotations":{"readOnlyHint":true}} → {"input_schema":..., "read_only":true}
+// 値が無い項目は false / 空配列 / null を既定値にする。outputSchema は存在する場合だけ追加する。
 fn daemon_tools_list_from(tools_list: &Value) -> Value {
     let tools = tools_list
             .get("tools")
@@ -438,6 +500,8 @@ fn daemon_tools_list_from(tools_list: &Value) -> Value {
     })
 }
 
+// 【補足】コアの MCP サーバー（cua_driver_core::server）が要求するインターフェース ToolProvider の実装。
+// Rust のトレイトは Java の interface に相当。`async_trait` はトレイト内で async fn を使うためのマクロ。
 #[async_trait::async_trait]
 impl ToolProvider for SdkAdapter {
     fn tools_list(&self) -> Value {
@@ -453,6 +517,8 @@ impl ToolProvider for SdkAdapter {
 mod tests {
     use super::*;
 
+    // 【補足】テスト用ドライバー。カーソル表示・デスクトップ準備を無効にし、画面に影響を与えずに
+    // セッション管理のロジックだけを検証できるようにしている。
     fn host_driver() -> Arc<cua_driver_sdk::CuaDriver> {
         cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
             cursor: cursor_overlay::CursorConfig {
@@ -469,6 +535,9 @@ mod tests {
         })
     }
 
+    // 【補足】旧デーモン形式の一覧が MCP 形式から正しく変換されること（キー名の変換、
+    // outputSchema・annotations・enforcement_adapters の引き継ぎ）を確認する。
+    // リリース済みソケットクライアントとの互換性を守るため。
     #[test]
     fn daemon_shape_is_derived_from_canonical_mcp_inventory() {
         let tools_list = json!({
@@ -511,6 +580,9 @@ mod tests {
         assert_eq!(daemon["tool_observation_owner"], "daemon");
     }
 
+    // 【補足】名前付きセッションで、開始時に capture_scope が記録され、終了で印が付き、
+    // 再度 start_session すると印が外れる（復活）ことを確認する。
+    // test_runtime_lock は、コアのグローバルなセッション状態を共有するテスト同士を直列化するためのロック。
     #[tokio::test]
     async fn public_observation_mirror_tracks_scope_end_and_revival() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
@@ -547,6 +619,7 @@ mod tests {
         sdk.shutdown().await.expect("shutdown");
     }
 
+    // 【補足】名前の無い（暗黙の）セッションでも、"_session_id" をキーに終了・復活が写しに反映されることを確認する。
     #[tokio::test]
     async fn public_observation_mirror_revives_an_implicit_transport_session() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
@@ -586,6 +659,9 @@ mod tests {
         sdk.shutdown().await.expect("shutdown");
     }
 
+    // 【補足】アイドルで退避（evict）された暗黙セッションは、写しでは終了扱いでも is_session_ended は false
+    // （コアが次回呼び出しで再作成するため）になり、実際に再作成されると印が外れることを確認する。
+    // 一方、明示的に end_session した後は呼び出しが "session_ended" で拒否されることも確認する。
     #[tokio::test]
     async fn idle_implicit_recreation_updates_the_daemon_mirror() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
@@ -618,6 +694,9 @@ mod tests {
         sdk.shutdown().await.unwrap();
     }
 
+    // 【補足】同じプロセスに 2 つのアダプター（ランタイム）があり、同じ公開ラベルのセッションを持つ場合でも、
+    // 終了フック・一括失効が自分のランタイムにしか影響しないことを確認する（接頭辞による分離の検証）。
+    // 最後に、escalate_session で実効範囲が広がっても記録上の capture_scope（ポリシー）は Auto のままであることも確認する。
     #[tokio::test]
     async fn runtime_owned_end_hook_updates_only_its_adapter() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
@@ -682,6 +761,8 @@ mod tests {
         second.shutdown().await.expect("shutdown second");
     }
 
+    // 【補足】shutdown など invoke_raw 外（out-of-band）で付いた終了の印が、その後失敗した end_session の
+    // 取り消し処理（rollback）で誤って消されないことを確認する（marker 照合の意味の検証）。
     #[tokio::test]
     async fn failed_end_preserves_an_existing_out_of_band_tombstone() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;

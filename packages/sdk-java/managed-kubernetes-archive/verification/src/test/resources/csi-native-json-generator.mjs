@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割:
+// Java の CsiNativeActivationProofTest が使う csi-native-json-fixture.json を作る生成スクリプト（出力は標準出力）。
+// 目的は「JSON の数値・文字列表現が TypeScript と Java で同じダイジェストになるか」を確かめること。
+// ジャーナルのダイジェストは JSON 文字列のハッシュなので、-0、極小値、1e21 のような浮動小数点の境界値や、
+// サロゲート文字・制御文字・数字キーの並び順などで両言語の JSON 直列化がずれると検証に失敗する。
+// そこで本番の TypeScript 関数（イベント解析・ダイジェスト計算・トランザクション記述）で正解データを作り、
+// Java 側でも同じ値になるかを比較する。
+// 【補足】実行はリポジトリのルートで行う（モジュールのパスが process.cwd() 基準のため）。
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import process from 'node:process';
@@ -26,6 +34,9 @@ const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const encode = (records) =>
   Buffer.from(records.map((record) => JSON.stringify(record) + '\n').join(''));
 
+// 【補足】任意の JSON 値 target を、取り消し要求イベント（cancel.requested）の payload.target に埋め込み、
+// 「イベント 1 件 + コミットマーカー 1 件」の最小トランザクションを組み立てる。
+// 戻り値は、そのレコードバイト（base64）・ダイジェスト・本番の describeTransaction() が作るメタデータ。
 function produce(name, target) {
   const event = parseManagedSessionEvent({
     v: 1,
@@ -87,11 +98,15 @@ function produce(name, target) {
   };
 }
 
+// 【補足】64 ビットのビット列（BigInt）を IEEE 754 倍精度浮動小数点（double）として解釈する。
+// Java の Double.longBitsToDouble() に相当。
 const fromBits = (bits) => {
   const buffer = Buffer.alloc(8);
   buffer.writeBigUInt64BE(bits);
   return buffer.readDoubleBE();
 };
+// 【補足】数値の境界値: ±0、最小・最大値、指数表記に切り替わる境目（1e-7 / 1e21 など）、
+// 2^53（整数を正確に表せる上限）、および 16 進ビット列で指定した「最短表現の丸めが紛らわしい」値とその負数。
 const boundaries = [
   0,
   -0,
@@ -128,6 +143,8 @@ const boundaries = [
     return [value, -value];
   }),
 ];
+// 【補足】固定シードの擬似乱数（64 ビット線形合同法、末尾の n は BigInt リテラル）で、
+// 有限な double をランダムに 256 個作る。シード固定なので毎回同じ値になる。
 let state = 0x4b325f6e61746976n;
 const sampled = [];
 while (sampled.length < 256) {
@@ -138,6 +155,9 @@ while (sampled.length < 256) {
   const value = fromBits(state);
   if (Number.isFinite(value)) sampled.push(value);
 }
+// 【補足】文字列・キーの境界値: 数字キー（JS のオブジェクトは整数風キーを昇順に並べ替える）、
+// 対になっていないサロゲート（\ud800 など）、絵文字、私用領域文字、制御文字やエスケープが必要な文字、
+// JSON っぽい文字列、入れ子の配列・オブジェクト。
 const strings = {
   10: 'ten',
   2: 'two',
@@ -158,6 +178,9 @@ const cases = [
   produce('scalar-zero', 0),
   produce('scalar-rounded-integer', 9007199254740992),
 ];
+// 【補足】不正なコミットマーカーの例を作る。operation / contentDigest / previousCommitDigest の各フィールドを
+// 数値（-0.125）や真偽値（false）に差し替え、ダイジェストだけは付け直す（3 × 2 = 6 件）。
+// Java 側が「ダイジェストが合っていても型が不正なら拒否する」ことの検証に使う。
 const malformedMarkers = [];
 for (const field of ['operation', 'contentDigest', 'previousCommitDigest']) {
   for (const value of [-0.125, false]) {

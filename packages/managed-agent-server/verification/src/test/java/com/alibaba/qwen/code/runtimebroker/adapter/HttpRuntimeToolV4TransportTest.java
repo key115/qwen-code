@@ -32,7 +32,22 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: HttpRuntimeTransport の「ツール v4（計測付き結果プロトコル）」用 HTTP 通信
+// （executeV4 / statusV4 / cancelV4 / acknowledgeV4）を、JDK 内蔵の com.sun.net.httpserver.HttpServer で立てた
+// ローカルのスタブ Runtime に対して検証する。v4 では Runtime が結果に計測値（measurements）と
+// 結果ダイジェスト（resultDigest = SHA-256）を付けて返し、Broker 側はそれを検証してから受け取る。
+// 主な検証観点:
+// - 送信: /internal/managed-runtime/v4/<操作> へ、Bearer トークンとリース ID ヘッダー付きで送る。
+//   reference からは Broker 内部用のキー（resultProtocol / runtimeProtocol）を取り除いて 4 キーだけ送る
+// - 受信: ダイジェスト不一致・未知フィールド・計測値の不正・プロトコル版のダウングレードはすべて拒否し、
+//   旧来（legacy）の経路にフォールバックして再送しない
+// - 送信前の拒否: 計測なしプロファイル・resultProtocol 未指定・負のカーソルは HTTP を送る前にはじく
+// ダイジェストの正規化（RuntimeToolMeasurements.canonical）は TypeScript 側と一致させる必要がある。
 class HttpRuntimeToolV4TransportTest {
+    // 【補足】スタブサーバーとテスト本体で値を受け渡す AtomicReference 群。HttpServer のハンドラーは
+    // 別スレッドで動くため、スレッド間で安全に読み書きできる Atomic* を使っている。
+    // response: 次に返す応答、captured / path / authorization / leaseHeader: 最後に受けたリクエストの内容、
+    // requests: 受信したリクエスト数（「送っていない」ことの検証に使う）。
     private static final ObjectMapper JSON = new ObjectMapper();
     private final AtomicReference<Map<String, Object>> response = new AtomicReference<>();
     private final AtomicReference<JsonNode> captured = new AtomicReference<>();
@@ -44,6 +59,8 @@ class HttpRuntimeToolV4TransportTest {
     private HttpServer server;
     private RuntimeLease lease;
 
+    // 【補足】各テスト前に 127.0.0.1 の空きポート（0 指定で OS が割り当て）でスタブサーバーを起動する。
+    // どのパスでも受け取ったリクエストを記録し、response に設定された JSON を 200 で返す。
     @BeforeEach
     void startServer() throws Exception {
         response.set(Map.of("protocolVersion", 4, "executionProtocol", 2, "state", "unknown"));
@@ -69,6 +86,8 @@ class HttpRuntimeToolV4TransportTest {
                 new RuntimeLease(
                         "measured-runtime",
                         URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
+                        // 【補足】以降の "measured-token" / "measured-lease" は、それぞれ Authorization ヘッダーと
+                        // X-Qwen-Managed-Lease-Id ヘッダーで送られる（assertWire で検証）。
                         "measured-token",
                         "measured-lease",
                         2);
@@ -97,6 +116,8 @@ class HttpRuntimeToolV4TransportTest {
         return session(WorkspaceExecutionProfile.MEASURED_CAPABILITY_DIGEST);
     }
 
+    // 【補足】Broker 内部の実行参照（reference）を作る。executionProtocol=3 なら Shell（run_shell_command）、
+    // 2 ならファイル読み取り（read_file）。resultProtocol=4 は「v4 で結果を受け取る」という Broker 内部の指定。
     private static Map<String, Object> reference(int executionProtocol) {
         Map<String, Object> value =
                 new LinkedHashMap<>(
@@ -132,6 +153,9 @@ class HttpRuntimeToolV4TransportTest {
         return value;
     }
 
+    // 【補足】Runtime が返す正しい v4 応答を組み立てる。executionProtocol / result / measurements の 3 つを
+    // 正規化 JSON にして SHA-256 を取ったものが resultDigest になる（＝この 3 つが署名対象）。
+    // protocolVersion / state / lastSequence は署名対象外の外側フィールド。
     private static Map<String, Object> measuredReply(
             int protocol, Map<String, Object> result, Map<String, Object> measurements) {
         Map<String, Object> signed = new LinkedHashMap<>();
@@ -157,6 +181,7 @@ class HttpRuntimeToolV4TransportTest {
                 List.of(Map.of("type", "text", "text", "fixture")));
     }
 
+    // 【補足】最後に送られたリクエストが v4 の形式どおりか検査する共通ヘルパー（パス・版・reference のキー数・ヘッダー）。
     private void assertWire(String operation, int protocol) {
         assertEquals("/internal/managed-runtime/v4/" + operation, path.get());
         assertEquals(4, captured.get().path("protocolVersion").asInt());
@@ -168,6 +193,9 @@ class HttpRuntimeToolV4TransportTest {
         assertEquals("measured-lease", leaseHeader.get());
     }
 
+    // 【補足】正常系: execute / status / cancel のどれでも同じ計測付き結果が取り出せ、
+    // RuntimeToolMeasurements.base() で計測を除いた元の結果、metadata() でダイジェストと計測値が得られる。
+    // acknowledge では結果本体（input 等）を送らず、resultDigest だけで「どの結果を受け取ったか」を伝える。
     @Test
     void carriesTheSameMeasuredResultThroughExecuteStatusCancelAndDigestAcknowledgement()
             throws Exception {
@@ -218,6 +246,12 @@ class HttpRuntimeToolV4TransportTest {
         assertEquals(4, requests.get());
     }
 
+    // 【補足】成果物キャプチャ（capture）付きの Shell 実行。TypeScript 側と共有しているフィクスチャ
+    // （packages/core/src/managed-runtime/contracts/managed-tool-result-v1.fixtures.json）の結果エンベロープを使い、
+    // - execute で capture 指示がそのまま送られる
+    // - 返った結果から計測を除くと、フィクスチャのエンベロープと完全一致する（形が崩れない）
+    // - acknowledge では受領記録（receipt）がそのまま、外側の resultDigest と一緒に送られる
+    // ことを確認する。言語間で同じフィクスチャを使い、契約のずれを検出する狙い。
     @Test
     void preservesTheSharedCaptureEnvelopeAndForwardsItsExactReceiptWithTheOuterDigest()
             throws Exception {
@@ -281,6 +315,9 @@ class HttpRuntimeToolV4TransportTest {
         assertEquals(JSON.valueToTree(receipt), captured.get().path("receipt"));
     }
 
+    // 【補足】不正な応答 4 種（ダイジェスト改ざん、未知フィールド、計測値に非公開パス、protocolVersion=2 への
+    // ダウングレード）はすべて例外になり、しかも 1 リクエストだけで終わる（旧プロトコルの URL へ再送しない）。
+    // ダウングレードを受け入れると、検証済みの計測を迂回されてしまうため。
     @Test
     void rejectsCorruptDigestsUnknownFieldsAndProtocolDowngradesWithoutLegacyDispatch()
             throws Exception {
@@ -311,6 +348,9 @@ class HttpRuntimeToolV4TransportTest {
         }
     }
 
+    // 【補足】送信前のバリデーション: 計測なしプロファイルの Session（runtime_tool_v4_unsupported）、
+    // resultProtocol が予約されていない reference、負の afterSequence カーソルはいずれも即座に例外となり、
+    // サーバーには 1 件もリクエストが届かない。
     @Test
     void refusesLegacyProfilesUnreservedProtocolsAndNegativeCursorsBeforeSending() {
         var failure =
@@ -336,6 +376,8 @@ class HttpRuntimeToolV4TransportTest {
         assertNull(captured.get());
     }
 
+    // 【補足】measurements が null の応答でも "measurements" キー自体は保持される（null を明示的に記録し、欠落と区別）。
+    // また acknowledge の応答に結果本体（result）が含まれていたら拒否する（ACK 応答は状態だけを返すべきため）。
     @Test
     void keepsMissingMeasurementsExplicitAndRejectsPayloadInAcknowledgedResponses()
             throws Exception {

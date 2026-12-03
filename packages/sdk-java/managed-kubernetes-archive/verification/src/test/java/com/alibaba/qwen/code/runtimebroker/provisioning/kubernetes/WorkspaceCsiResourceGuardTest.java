@@ -17,7 +17,17 @@ import java.util.function.Consumer;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: WorkspaceCsiResourceGuard（runtime-kubernetes/.../WorkspaceCsiResourceGuard.java）の単体テスト。
+// このガードは Pod を起動する前に、Kubernetes 上の次のオブジェクトが「登録どおり・改ざんなし」であることを読み取りだけで確かめる:
+// - PVC（PersistentVolumeClaim）と PV（PersistentVolume）: UID・束縛先・アクセスモード・CSI ドライバー/ハンドル等が一致し Bound であること。
+// - Namespace: 削除中でなく、Pod Security が restricted であること。
+// - ValidatingAdmissionPolicy と その Binding（保護ポリシー）: 弱められておらず、型チェック済みであること。
+// どれか 1 つでも違えば workspace_csi_protection_unavailable（再試行不可）で拒否し、一時的な API 障害だけ再試行可とする。
+// モック: Api クラスは KubernetesRuntimeClient のテスト用実装で、objects に正常なオブジェクト一式を持ち、
+// 読み取り回数を数える。テストは 1 オブジェクトの 1 フィールドだけ壊して拒否されることを確認するパターンが中心。
 class WorkspaceCsiResourceGuardTest {
+    // 【補足】期待値となる CSI 登録情報（テナント・ストレージ・クラスタ・namespace・PVC/PV 名と UID・ドライバー・ハンドル等）と、
+    // 保護リソースの ID（namespace UID、ポリシー名/UID/世代、Binding 名/UID/世代）。
     private final WorkspaceCsiRegistration registration = new WorkspaceCsiRegistration("tenant", "storage",
             "cluster", "runtime", "claim", "pvc-uid", "volume", "pv-uid", "diskplugin.csi.alibabacloud.com",
             "opaque-handle", "backend", "serial", "/workspace", 1);
@@ -25,6 +35,10 @@ class WorkspaceCsiResourceGuardTest {
             new com.alibaba.qwen.code.managedagent.contracts.runtime.ProtectionIdentity("ns-uid", "protect", "policy-uid", 2,
                     "protect-binding", "binding-uid", 1);
 
+    // 【補足】正常系: 検証が成功し、レシートに物理キー・登録リビジョン・namespace UID が入る。
+    // 読み取りは計 7 回（PVC・PV・namespace 各 1 回、ポリシーと Binding は各 2 回）。保護リソースを
+    // ストレージ確認の前後で 2 回読み、その間に作り直されて（incarnation が変わって）いないことを確かめている。
+    // 作成系 API は一度も呼ばない。クラスタ名が登録と異なる場合はコンストラクタで拒否。
     @Test
     void corroboratesExactBoundObjectsAndRechecksBothProtectionIncarnations() {
         var api = new Api();
@@ -40,6 +54,12 @@ class WorkspaceCsiResourceGuardTest {
                 .isInstanceOf(RuntimeBrokerException.class);
     }
 
+    // 【補足】ストレージと namespace の改ざん・置き換えを拒否することを検証する:
+    // - 全 5 種: UID が別物（同名で作り直された）、削除予定（deletionTimestamp あり）、resourceVersion 欠落、オブジェクト不在。
+    // - PVC の束縛先 PV 名違い。PVC/PV のアクセスモードが ReadWriteOncePod 以外、Block モード、Bound 以外。
+    // - PV の claimRef（どの PVC に束縛されているか）や CSI 設定（ドライバー・ハンドル・ファイルシステム・readOnly）の不一致、
+    //   hostPath の追加（ホストの / をマウントされる危険）。
+    // - namespace が Terminating、Pod Security が privileged に緩められている。
     @Test
     void rejectsReplacementWrongBindingModesDriverHandleFilesystemAndNamespace() {
         for (String resource : List.of("persistentvolumeclaims", "persistentvolumes", "namespaces",
@@ -68,6 +88,12 @@ class WorkspaceCsiResourceGuardTest {
         reject("namespaces", object -> nested(object, "metadata", "labels").put("pod-security.kubernetes.io/enforce", "privileged"));
     }
 
+    // 【補足】保護ポリシーの弱体化・未反映を拒否することを検証する:
+    // - ポリシー: failurePolicy=Ignore（失敗時に素通り）、検証式が空、世代の不一致、observedGeneration が古い
+    //   （API サーバーが最新版をまだ反映していない）、typeChecking 欠落、式の警告あり。
+    // - Binding: validationActions が Audit（記録だけで拒否しない）、参照ポリシー名違い。
+    // - ストレージ読み取りの最中（namespace 読み取り直後）にポリシー/Binding の世代が変わった場合。
+    // - 403 など再試行不可の API エラー。
     @Test
     void rejectsPolicyWeakeningStaleTypeCheckingAndChangeDuringStorageReads() {
         reject("validatingadmissionpolicies", object -> nested(object, "spec").put("failurePolicy", "Ignore"));
@@ -89,6 +115,9 @@ class WorkspaceCsiResourceGuardTest {
         refused(denied);
     }
 
+    // 【補足】API の一時障害（429/503）は、同期的な例外でも非同期の失敗でも、503 workspace_csi_protection_unavailable
+    // （再試行可）に変換されることを検証する。元の例外（cause）・詳細・本文やボリュームハンドルなどの機密情報は含めない。
+    // 403 は再試行不可として扱う。
     @Test
     void preservesRetryabilityWithoutExposingUpstreamFailure() {
         for (boolean synchronous : List.of(false, true)) {
@@ -120,6 +149,8 @@ class WorkspaceCsiResourceGuardTest {
         return new WorkspaceCsiResourceGuard(api, "cluster", registration, protection);
     }
 
+    // 【補足】reject: 正常な Api を作り、指定リソースのオブジェクトに mutation（改変処理）を適用してから拒否を確認する。
+    // refused: 検証が workspace_csi_protection_unavailable・再試行不可で失敗し、機密文字列を含まず、作成 API も呼ばないことを確認する。
     private void reject(String resource, Consumer<Map<String, Object>> mutation) {
         var api = new Api();
         mutation.accept(api.objects.get(resource));
@@ -137,6 +168,12 @@ class WorkspaceCsiResourceGuardTest {
         assertThat(api.creates).isZero();
     }
 
+    // 【補足】KubernetesRuntimeClient の手書きスタブ（偽 API）。
+    // - objects: リソース種別 → 返すオブジェクト（JSON を Map で表現）。コンストラクタで正常な一式を用意する。
+    //   ポリシーと Binding は本番コード（WorkspaceCsiResourceGuard.policy()/binding()）が生成する定義に UID 等を足したもの。
+    // - afterStorage: namespace を読んだ直後に実行するフック（読み取り途中の変更を再現する）。
+    // - failure / synchronousFailure: 設定されていれば読み取りを例外送出（同期）または失敗 Future（非同期）にする。
+    // - get() は PVC の取得だけを想定し、それ以外の引数ならテスト失敗にする。create() は呼ばれたら即失敗。
     private final class Api implements KubernetesRuntimeClient {
         private final Map<String, Map<String, Object>> objects = new LinkedHashMap<>();
         private int reads;
@@ -216,10 +253,13 @@ class WorkspaceCsiResourceGuardTest {
                 "status", Map.of("phase", "Bound")));
     }
 
+    // 【補足】Map.of() は不変（immutable）なので、Jackson で変換して変更可能な入れ子の Map（ディープコピー）にする。
+    // テストでフィールドを書き換えられるようにするため。
     private static Map<String, Object> copy(Map<String, Object> object) {
         return new ObjectMapper().convertValue(object, new TypeReference<>() { });
     }
 
+    // 【補足】nested(object, "spec", "csi") のようにキーをたどって入れ子の Map を取り出すヘルパー（例: object.spec.csi）。
     @SuppressWarnings("unchecked")
     private static Map<String, Object> nested(Map<String, Object> object, String... path) {
         Map<String, Object> current = object;

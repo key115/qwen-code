@@ -19,6 +19,18 @@ import {
 import { join } from 'node:path';
 import { isScreenDisplayId } from './host/screen-display.js';
 
+// 【補足】このファイルの役割: Live の映像入力で「どのディスプレイ（画面）を使うか」という設定を
+// データディレクトリの config.json に保存する。daemon.ts でユーザーが画面を切り替えたときに呼ばれる。
+// 既存の設定を壊さないよう、他の項目は保ったまま visualInput.screenDisplayId だけを書き換える。
+
+// 【補足】手順:
+// 1. ID の形式を検証し、小文字に正規化する。
+// 2. 既存の config.json を読む（先頭の BOM ﻿ は除去）。無ければ空オブジェクト。
+//    中身や visualInput がオブジェクトでなければ、壊れた設定を上書きしないよう例外にする。
+// 3. 一時ファイル（ランダム名、'wx' = 既存なら失敗、権限 0600）に書いて fsync でディスクへ確定させ、
+//    rename で本来のファイルと置き換える（アトミック書き込み。途中でクラッシュしても半端なファイルが残らない）。
+// 4. finally で一時ファイルの削除を試みる（rename 成功時は既に無いので失敗を無視）。
+// 戻り値は保存した正規化後の ID。
 export function persistScreenDisplayPreference(
   dataDir: string,
   value: string,
@@ -57,6 +69,7 @@ export function persistScreenDisplayPreference(
       unlinkSync(temporary);
     } catch {
       /* Rename consumed the temporary file. */
+      // rename で一時ファイルは既に移動済み（なので削除失敗は想定内）。
     }
   }
   return screenDisplayId;

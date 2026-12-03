@@ -25,8 +25,23 @@ import type { CodeModeSetting } from '../codemode/settings.js';
 import { DEFAULT_CONTEXT_FILENAME } from '../tools/memoryTool.js';
 import { getUserConfigDisplayPath } from '../utils/paths.js';
 
-// --- Section Renderers ---
+// 【補足】このファイルの役割: system prompt の各節の「本文テキスト」（LLM に渡す英語の指示文）を
+// 生成する関数群。テンプレートリテラル（`...${x}...`）内の英語はプロンプトそのもの（実行時の値）なので
+// 翻訳・変更してはいけない。主な利用元:
+// - ./sections/core-full.ts: renderSystemSection / renderDoingTasksSection /
+//   renderExecutingActionsSection / renderToneAndStyleSection
+// - ./render-inputs.ts: renderUsingToolsSection（Using your tools 節）
+// - ./sections/core-lean.ts: renderLeanToolCallRule（lean 版のツール呼び出しルール）
+// - ./sections/communication.ts: renderOutputEfficiencySection
+// - ../agents/run-agent.ts: renderUserMemory（QWEN.md 等のメモリ内容をサブエージェントへ渡す）
+// - ../core/prompts.ts → ../compression-v2/compact-utils.ts: getCompressionPrompt（会話圧縮用プロンプト）
 
+// --- Section Renderers ---
+// （各節の本文を生成する関数）
+
+// 【補足】「# System」節: 出力は Markdown で表示されること、権限モードで拒否されたツール呼び出しを
+// 同じ形で再試行しないこと、<system-reminder> タグの意味、プロンプトインジェクションへの注意、
+// hooks の出力はユーザーからのものとして扱うこと、コンテキスト上限が近づくと自動圧縮されること、を伝える。
 export function renderSystemSection(): string {
   return `# System
  - All text you output outside of tool use is displayed to the user. Output text to communicate with the user. You can use Github-flavored markdown for formatting, and will be rendered in a monospace font using the CommonMark specification.
@@ -37,6 +52,12 @@ export function renderSystemSection(): string {
  - The system will automatically compress prior messages in your conversation as it approaches context limits. This means your conversation with the user is not limited by the context window.`;
 }
 
+// 【補足】「# Doing tasks」節: ソフトウェア開発タスクの進め方（既存ファイル優先、セキュリティ脆弱性を
+// 作らない、要求以上の機能・抽象化を足さない、コメントは原則書かない 等）を指示する。
+// - includeVerifiedVsAssumed: true なら「検証したことと推測を区別して報告する」箇条を追加
+//   （リモートゲート behavior.verified_vs_assumed が ON のとき）。
+// - includeLegacyFrontendGuidance: true なら「UI 変更はブラウザで実際に動かして確認する」箇条を追加。
+//   モデル別の frontendGuidance 節が有効なときは重複を避けるため false で呼ばれる。
 export function renderDoingTasksSection(
   includeVerifiedVsAssumed = false,
   includeLegacyFrontendGuidance = true,
@@ -61,6 +82,8 @@ export function renderDoingTasksSection(
  - Avoid backwards-compatibility hacks like renaming unused _vars, re-exporting types, adding // removed comments for removed code, etc. If you are certain that something is unused, you can delete it completely.${verifiedVsAssumedBullet}`;
 }
 
+// 【補足】「# Executing actions with care」節: 操作の可逆性と影響範囲を考え、削除・force-push・
+// 外部への投稿など取り消しにくい操作はユーザーに確認すること、障害を破壊的操作で回避しないことを指示する。
 export function renderExecutingActionsSection(): string {
   return `# Executing actions with care
 
@@ -77,6 +100,16 @@ When you encounter an obstacle, do not use destructive actions as a shortcut to 
 
 // Selection policy only. Script mechanics (awaiting, result checks, discovery,
 // limits) live in the CodeMode tool description, which the prompt cache covers.
+//
+// 日本語
+// ここに書くのは「どちらを選ぶか」の方針だけ。スクリプトの細かい作法（await、結果の確認、
+// ツールの探し方、制限など）は CodeMode ツールの説明文に書かれており、そちらも prompt cache の対象になる。
+// 【補足】Code Mode = モデルがスクリプトを書いて複数ツールをまとめて呼び出す仕組み（../codemode/）。
+// 以下の定数は CodeModeSetting（'off' | 'on' | 'only'）ごとのツール呼び出しルール文:
+// - off : 独立した呼び出しは並列で、依存関係があるものは順番に呼ぶ
+// - on  : 上記 + 前の結果を次の引数に使う場合などは CodeMode ツールを使う
+// - only: カタログ内のツールは CodeMode 経由でのみ呼び出す
+// Record<K, V> は Java の Map<K, V> に近いが、K の全値（ここでは 3 つ）をキーに持つことが型で保証される。
 const PARALLEL_CALLS_RULE =
   'You can call multiple tools in a single response. If you intend to call multiple tools and there are no dependencies between them, make all independent tool calls in parallel.';
 const LEAN_PARALLEL_CALLS_RULE =
@@ -96,10 +129,18 @@ const LEAN_TOOL_CALL_RULES: Record<CodeModeSetting, string> = {
   only: TOOL_CALL_RULES.only,
 };
 
+// 【補足】lean 版 Harness 節（./sections/core-lean.ts）に埋め込む短いツール呼び出しルールを返す。
 export function renderLeanToolCallRule(codeMode: CodeModeSetting): string {
   return LEAN_TOOL_CALL_RULES[codeMode];
 }
 
+// 【補足】「# Using your tools」節を生成する。有効なツールに合わせて文言を切り替える:
+// 1. シェルツール名: Shell が有効ならそれ、なければ PowerShell（Windows 向け）、どちらも無ければ Shell 名
+// 2. タスク管理: 永続タスク（TaskCreate 等）が有効ならその案内、なければ WriteTodos の案内、
+//    どちらも無ければ箇条自体を出さない（enabledToolNames 未指定時は WriteTodos 有効とみなす）
+// 3. ツール呼び出しルール: codeMode に応じた TOOL_CALL_RULES
+// 最後に filter(Boolean) で空文字の箇条を取り除いて改行で連結する。
+// ./render-inputs.ts の usingTools 入力の compute() から呼ばれる。
 export function renderUsingToolsSection(
   enabledToolNames?: Set<string>,
   codeMode: CodeModeSetting = 'off',
@@ -134,6 +175,8 @@ export function renderUsingToolsSection(
     .join('\n');
 }
 
+// 【補足】「# Tone and style」節: 絵文字は求められた時だけ、簡潔に、コード参照は file_path:line_number、
+// ツール呼び出しの前にコロンを書かない、等の出力スタイル指示。
 export function renderToneAndStyleSection(): string {
   return `# Tone and style
  - Only use emojis if the user explicitly requests it. Avoid using emojis in all communication unless asked.
@@ -142,6 +185,9 @@ export function renderToneAndStyleSection(): string {
  - Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like "Let me read the file:" followed by a read tool call should just be "Let me read the file." with a period.`;
 }
 
+// 【補足】「# Text output」節: ユーザーにはツール呼び出しや思考はほぼ見えない前提で、作業前に一文で
+// 何をするか述べる、要所で短く進捗を伝える、最後の要約は 1〜2 文、等を指示する。
+// ./sections/communication.ts の communication 変体の 1 つとして使われる。
 export function renderOutputEfficiencySection(): string {
   return `# Text output (does not apply to tool calls)
 Assume users can't see most tool calls or thinking — only your text output. Before your first tool call, state in one sentence what you're about to do. While working, give short updates at key moments: when you find something, when you change direction, or when you hit a blocker. Brief is good — silent is not. One sentence per update is almost always enough.
@@ -157,6 +203,13 @@ Match responses to the task: a simple question gets a direct answer, not headers
 In code: default to writing no comments. Never write multi-paragraph docstrings or multi-line comment blocks — one short line max. Don't create planning, decision, or analysis documents unless the user asks for them — work from conversation context, not intermediate files.`;
 }
 
+// 【補足】ユーザーのメモリ（QWEN.md などのコンテキストファイルから読み込んだ指示）をプロンプト用に整形する。
+// 引数 memory はユニオン型で 2 形式を受け付ける:
+// - string: 1 本の文字列。見出し「# Contextual Instructions (ファイル名)」と優先順位の説明
+//   （サブディレクトリ > ワークスペース > 拡張 > グローバル）を付け、<loaded_context> で囲む。
+// - HierarchicalMemory: global / plugin / project / local の階層別。それぞれ専用タグ
+//   （<global_context> 等）で囲み、local は「チェックインされない個人用指示」と明示する。
+// 内容が空なら空文字を返す。../agents/run-agent.ts がサブエージェントに <system-reminder> として渡す。
 export function renderUserMemory(
   memory?: string | HierarchicalMemory,
   contextFilenames?: string[],
@@ -212,8 +265,10 @@ ${trimmed}
 }
 
 // --- Helpers ---
+// （ヘルパー。現在このファイルには該当関数なし）
 
 // --- Compression ---
+// （会話履歴の圧縮）
 
 /**
  * Provides the system prompt for history compression.
@@ -222,6 +277,20 @@ ${trimmed}
  * followed by a <summary> block containing 9 numbered sections.
  * The caller post-processes the output via formatCompactSummary() in
  * core/prompts.ts to strip the scratchpad and extract the summary.
+ *
+ * 日本語
+ * 会話履歴の圧縮（要約）用のシステムプロンプトを返す。
+ *
+ * モデルは、下書き用の <analysis> ブロックに続けて、番号付き 9 項目を含む <summary> ブロックを
+ * 返すことが期待される。呼び出し側は core/prompts.ts の formatCompactSummary() で出力を後処理し、
+ * 下書き部分を取り除いて要約を取り出す。
+ *
+ * 【補足】コンテキストウィンドウ（モデルが一度に読めるトークン数）の上限に近づいたとき、それまでの会話を
+ * この要約で置き換えて作業を続けるために使う。
+ * - approvedPlanPath: 承認済みの実装計画ファイルがあれば、そのパスと各ステップの進捗を要約に残すよう指示を追加。
+ * - omitAnalysis: true なら <analysis> を出させず <summary> だけを要求する（出力トークン節約）。
+ * 呼び出し経路: ../compression-v2/compact-utils.ts → ../core/prompts.ts の getCompressionPrompt(config) → ここ。
+ * 【注意: 実装との差異】現在の compact-utils.ts は formatCompactSummary() ではなく parseCompactSummary() を直接使う。
  */
 export function getCompressionPrompt(approvedPlanPath?: string, omitAnalysis = false): string {
   const planPreservation = approvedPlanPath

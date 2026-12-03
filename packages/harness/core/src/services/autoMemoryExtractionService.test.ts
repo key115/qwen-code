@@ -5,6 +5,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: AutoMemoryExtractionService（./autoMemoryExtractionService.ts）のテスト。
+// このサービスはメインセッションのターン（ユーザー入力 → エージェント応答）が完了するたびに
+// onTurnComplete() で呼ばれ、会話から「後で役立つ記憶（ユーザーの好み・プロジェクトの事実など）」を
+// メモリファイル（MEMORY.md インデックスとトピック別ファイル）に保存するバックグラウンド処理を起動する。
+// 主な判断と処理の流れ:
+//   1. Turn Complete 生成が有効か（リモート機能フラグ）、N ターンごとの実行間隔に達したか、プランモード中でないか
+//   2. 実行戦略を選ぶ（./auto-memory-generation/strategy-selection.ts）:
+//      - existing / fork_full_context: 親の会話コンテキストを引き継いだフォークエージェント（runForkedAgent）で抽出
+//      - independent_model_incremental: 別モデルの増分エージェントにスケジュール（非ブロッキング）
+//   3. 前回抽出以降の新しいメッセージだけを対象にし、フォークが実際に書いたメモリファイルを集計
+//   4. 結果を onGenerationResult / onMemoriesSaved / onMemoryRefresh コールバックで通知（UI のバナー表示等）
+// LLM を呼ぶ runForkedAgent、機能フラグ、戦略選択、増分エージェント、メモリストアはすべてモック化し、
+// サービスの判断ロジックとフォークへ渡す引数を検証する。
+// テスト名の一部は中国語のまま（日本語訳は各テストの【補足】に記載）。
 import { StreamingToolExecutor } from '../tool-executor/index.js';
 import { testModelResolution } from '../test-utils/model-resolution.js';
 
@@ -30,11 +44,15 @@ import { EDIT_TOOL_NAME, WRITE_FILE_TOOL_NAME } from '../tools/tool-names.js';
 import type { AutoMemoryGenerationSelection } from './auto-memory-generation/strategy-selection.js';
 import type { IndependentModelIncrementalMemoryResultCallback } from './auto-memory-generation/independent-model-incremental-agent.js';
 
+// 【補足】リモート設定（機能フラグ）のモック: 何ターンごとに抽出するか（既定 1 = 毎ターン）と、
+// ターン完了時の生成が有効か。vi.hoisted で作るのは vi.mock のファクトリから参照するため。
 const autoMemoryGateMocks = vi.hoisted(() => ({
   extractionEveryNTurns: vi.fn(() => 1),
   turnCompleteEnabled: vi.fn(() => true),
 }));
 
+// 【補足】戦略選択と増分エージェント（independent_model_incremental 用）のモック。
+// 下の vi.mock で、これらを呼ぶだけの偽クラスに差し替える。
 const generationStrategyMocks = vi.hoisted(() => ({
   resolve: vi.fn<() => AutoMemoryGenerationSelection>(() => ({
     kind: 'existing',
@@ -82,6 +100,8 @@ vi.mock(
   }),
 );
 
+// 【補足】メモリの保存先を固定する: 現在有効なのは project スコープ（/tmp/project-memory）のみ。
+// 既知のディレクトリとしては user スコープ（/tmp/user-memory）もある（無効スコープへの書き込み判定に使う）。
 vi.mock('../memory/structured-memory-store.js', () => ({
   getScopedAutoMemoryDirs: vi.fn(() => [
     { scope: 'project', dir: '/tmp/project-memory' },
@@ -102,6 +122,8 @@ vi.mock('../memory/memory-index.js', () => ({
 
 
 
+// 【補足】サービスが参照する Config のメソッドだけを持つ偽 Config。
+// getSessionArtifactProjectRoot（'/artifact-project'）はセッション状態ファイルの保存先の決定に使われる。
 function createConfig(): Config {
   const toolExecutor = new StreamingToolExecutor();
   return {
@@ -126,6 +148,9 @@ function createConfig(): Config {
   } as unknown as Config;
 }
 
+// 【補足】会話記録（transcript）のメッセージを作るヘルパー群:
+//   createUserMessage: ユーザー発言 / createAssistantMessage: アシスタント応答（テキストや tool_use ブロック）/
+//   createToolResultMessage: ツール実行結果（is_error で成功/失敗、errorType で失敗種別）
 function createUserMessage(uuid: string, text: string): Message {
   return {
     type: 'user',
@@ -196,6 +221,7 @@ function createToolResultMessage(
 describe('AutoMemoryExtractionService', () => {
   const runForkedAgentMock = vi.mocked(runForkedAgent);
 
+  // 【補足】既定: 毎ターン抽出、生成有効、戦略は existing、フォークは何も書かずに正常終了。
   beforeEach(() => {
     vi.clearAllMocks();
     autoMemoryGateMocks.extractionEveryNTurns.mockReturnValue(1);
@@ -208,6 +234,9 @@ describe('AutoMemoryExtractionService', () => {
     });
   });
 
+  // 【補足】抽出対象のメッセージ範囲の検証。1 ターン目はツール呼び出し/結果を含む 4 メッセージ全部が対象
+  // （プロンプトに「recent ~4 messages」と書かれる）。2 ターン目は前回抽出以降に増えた 2 メッセージだけが対象になる。
+  // 同じ会話を何度も抽出して重複したメモリを作らないための増分処理。
   it('uses all model-visible messages accumulated since the last extraction', async () => {
     const service = new AutoMemoryExtractionService(createConfig());
     const firstTurn = [
@@ -257,6 +286,8 @@ describe('AutoMemoryExtractionService', () => {
     );
   });
 
+  // 【補足】existing 戦略ではフォークに model を明示しない（＝現在のセッションのモデルをそのまま使う）ことを、
+  // 1 回目・2 回目とも確認する。`mock.calls.at(-1)` は最後の呼び出し（at は負のインデックスで末尾から数える）。
   it('keeps the existing path on the current session model', async () => {
     const config = createConfig();
     const service = new AutoMemoryExtractionService(config);
@@ -290,6 +321,11 @@ describe('AutoMemoryExtractionService', () => {
     );
   });
 
+  // 【補足】independent_model_incremental 戦略（テスト名では「A executor」と呼ぶ）への振り分け:
+  //   1. 5 ターンごとの設定なので、最初の 4 ターンは何もしない（戦略選択すら行わない）
+  //   2. 5 ターン目で戦略を選び、増分エージェントを固定モデル 'qfmodel' で生成し、ジョブをスケジュールする
+  //   3. 増分状態の保存先は「成果物用プロジェクトルート + ルートセッション ID」のセッション状態ファイル
+  // フォーク（runForkedAgent）は使わず、メインの処理をブロックしない。
   it('routes an eligible session to the non-blocking fixed-model A executor', async () => {
     autoMemoryGateMocks.extractionEveryNTurns.mockReturnValue(5);
     generationStrategyMocks.resolve.mockReturnValue({
@@ -344,6 +380,9 @@ describe('AutoMemoryExtractionService', () => {
     ).toHaveBeenCalledWith(context, expect.any(Function));
   });
 
+  // 【補足】増分エージェントの完了コールバック（schedule の第 2 引数）を取り出して手動で呼び、
+  // その結果が onGenerationResult（status: 'saved'、モデルリクエスト ID、消費クレジット）に変換されること、
+  // onMemoriesSaved には MEMORY.md インデックスを除いた実際の内容ファイルだけが渡ることを確認する。
   it('reports the A executor result with model request ids and usage', async () => {
     generationStrategyMocks.resolve.mockReturnValue({
       kind: 'independent_model_incremental',
@@ -439,6 +478,7 @@ describe('AutoMemoryExtractionService', () => {
     ]);
   });
 
+  // 【補足】既定戦略 fork_full_context はフォークエージェントで処理し、増分エージェントは使わない。
   it('routes the default strategy through the existing fork', async () => {
     generationStrategyMocks.resolve.mockReturnValue({
       kind: 'fork_full_context',
@@ -461,6 +501,7 @@ describe('AutoMemoryExtractionService', () => {
     ).not.toHaveBeenCalled();
   });
 
+  // 【補足】機能フラグで生成が無効なら、戦略選択もフォークも行わない（判定の順序: 有効判定 → 戦略選択）。
   it('does not select a strategy when Turn Complete generation is disabled', async () => {
     autoMemoryGateMocks.turnCompleteEnabled.mockReturnValue(false);
     const service = new AutoMemoryExtractionService(createConfig());
@@ -475,6 +516,8 @@ describe('AutoMemoryExtractionService', () => {
     expect(runForkedAgentMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】2 ターンごとの設定では、1 ターン目はスキップ（reason: 'turn_interval_gate'）を通知し、
+  // 2 ターン目で 1・2 ターン目の計 4 メッセージをまとめて抽出する（スキップしたターンの内容も取りこぼさない）。
   it('accumulates eligible messages until the remote every-N-turn gate opens', async () => {
     autoMemoryGateMocks.extractionEveryNTurns.mockReturnValue(2);
     const onGenerationResult = vi.fn();
@@ -524,6 +567,8 @@ describe('AutoMemoryExtractionService', () => {
     );
   });
 
+  // 【補足】SDK 側が実行を承認したターン（skipExtractionIntervalGate: true）は、N ターン間隔の判定を
+  // 行わずに（設定値の取得すらせずに）即座に抽出する。SDK の判断を最終決定として扱う。
   it('treats an SDK-approved turn as the final cadence decision', async () => {
     autoMemoryGateMocks.extractionEveryNTurns.mockReturnValue(3);
     const service = new AutoMemoryExtractionService(createConfig());
@@ -545,6 +590,11 @@ describe('AutoMemoryExtractionService', () => {
     expect(autoMemoryGateMocks.extractionEveryNTurns).not.toHaveBeenCalled();
   });
 
+  // 【補足】SDK が configureSdkGeneration で独自の保存先（roots）と指示文を設定した場合:
+  //   - SDK 指定のディレクトリを作成する
+  //   - フォークのプロンプトに SDK の指示文・サブエージェントとしての役割説明・保存先一覧（ID: パス (権限)）が入る
+  //   - システムプロンプトは親のものをそのまま使う（プロンプトキャッシュを効かせるため）
+  //   - 何も書かれなければ status: 'no_change' の結果を通知する
   it('uses SDK custom roots and prompt and emits a generation result', async () => {
     const onGenerationResult = vi.fn();
     const parentSystemPrompt = systemPromptFromText(
@@ -602,6 +652,8 @@ describe('AutoMemoryExtractionService', () => {
     );
   });
 
+  // 【補足】SDK の保存先で indexFile を宣言していなければ、MEMORY.md という名前でもインデックスではなく
+  // 通常の内容ファイルとして扱う（contentUpdated: true、onMemoriesSaved にも含める、メモリ再読み込みも 1 回行う）。
   it('treats an undeclared custom MEMORY.md as content', async () => {
     runForkedAgentMock.mockResolvedValue({
       messages: [
@@ -656,6 +708,9 @@ describe('AutoMemoryExtractionService', () => {
     expect(onMemoryRefresh).toHaveBeenCalledOnce();
   });
 
+  // 【補足】indexFile: 'MEMORY.md' を宣言した場合は、インデックス更新（indexUpdated）と内容更新（contentUpdated）を
+  // 区別して報告し、onMemoriesSaved には内容ファイル（preferences.md）だけを渡す。
+  // プロンプトの保存先一覧にも「index: MEMORY.md」が表示される。
   it('reports custom index and content updates separately', async () => {
     runForkedAgentMock.mockResolvedValue({
       messages: [
@@ -727,6 +782,12 @@ describe('AutoMemoryExtractionService', () => {
     ]);
   });
 
+  // 【補足】プロンプトキャッシュ（prompt cache: 同じ先頭部分を持つリクエストの再計算を省く LLM 側の仕組み）を
+  // 効かせるため、フォークは直前に完了した親リクエストのスナップショット（getCacheSafeQuerySnapshot）から
+  // モデル選択・システムプロンプト・会話メッセージ・ツール定義・最大出力トークン・思考予算・推論努力度・
+  // 生成パラメータ・コンテキストウィンドウ・customContext をすべてそのまま引き継ぐ。
+  // onTurnComplete に渡した「再構築された」システムプロンプトではなく、スナップショット側が優先されること、
+  // 値がコピーではなく同一参照（toBe）であることも確認する。1 つでも違うとキャッシュが外れてコストが増える。
   it('inherits every cache-critical parameter from the completed parent request', async () => {
     const config = createConfig();
     const parentSystemPrompt = systemPromptFromText(
@@ -823,6 +884,9 @@ describe('AutoMemoryExtractionService', () => {
     );
   });
 
+  // 【補足】テスト名の訳:「customContext が省略された場合、前のターンの識別情報を引き継がない」。
+  // 1 ターン目は identity: 'first' 付き、2 ターン目は customContext 無し。2 回目のフォークに
+  // 1 ターン目の値が残らず undefined になることを確認する（別タスクの識別情報が混ざるのを防ぐ）。
   it('缺省 customContext 不继承上一轮身份', async () => {
     const service = new AutoMemoryExtractionService(createConfig());
     const firstTurn: AutoMemoryTurnContext = {
@@ -860,6 +924,13 @@ describe('AutoMemoryExtractionService', () => {
     );
   });
 
+  // 【補足】テスト名の訳:「実行中の抽出と、最新の保留中の抽出は、それぞれのタスク内容と識別情報の対応を保つ」。
+  // 手順:
+  //   1. 1 回目のフォークを forkGate（外から解放するまで待つ Promise）で止め、実行中の状態を作る
+  //   2. 実行中に pending ターンと latest ターンを続けて投入する → 保留枠は 1 つだけなので latest が pending を上書き
+  //   3. フォークを解放し、drain() で保留分の処理完了まで待つ
+  // 期待: フォークは first と latest の 2 回だけ実行され、各回の customContext / parentRequestSetId /
+  // systemPrompt / 末尾 2 メッセージ（そのターンの入力と応答）が、それぞれ自分のターンのものと一致する。
   it('在途与 latest pending 抽取保持任务内容和身份绑定', async () => {
     let releaseFork!: () => void;
     const forkGate = new Promise<void>((resolve) => {
@@ -912,6 +983,7 @@ describe('AutoMemoryExtractionService', () => {
     await service.drain();
 
     // 单槽合并只保留 latest pending；在途任务不被后续轮次身份覆盖。
+    // 保留枠は 1 つ（single slot）なので最新の保留分だけが残る。実行中のタスクの識別情報は後続ターンで上書きされない。
     expect(
       runForkedAgentMock.mock.calls.map(([params]) => ({
         customContext: params.customContext,
@@ -945,6 +1017,8 @@ describe('AutoMemoryExtractionService', () => {
     }
   });
 
+  // 【補足】プランモード（ファイルを変更せず計画だけ立てるモード）中は、メモリファイルへの書き込みを伴う
+  // バックグラウンド抽出を行わず、開始/終了の通知も出さない。
   it('skips background extraction while plan mode is active', async () => {
     const onExtractionStarted = vi.fn();
     const onExtractionFinished = vi.fn();
@@ -970,6 +1044,9 @@ describe('AutoMemoryExtractionService', () => {
     expect(onExtractionFinished).not.toHaveBeenCalled();
   });
 
+  // 【補足】メインのエージェント自身がそのターンでメモリファイルを書いた（ユーザーが「覚えて」と頼んだ等）場合、
+  // 重複保存を避けるためフォーク抽出をスキップする。次のターンは通常どおり抽出するが、
+  // skipCacheWrite: true（プロンプトキャッシュの書き込みを省略）で実行されることも確認する。
   it('skips fork extraction when the current turn already wrote auto-memory files', async () => {
     const onExtractionStarted = vi.fn();
     const onExtractionFinished = vi.fn();
@@ -1022,6 +1099,8 @@ describe('AutoMemoryExtractionService', () => {
     expect(onExtractionFinished).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】メインが書いたのが現在無効なスコープ（user スコープ /tmp/user-memory）のファイルなら、
+  // 有効スコープへの保存ではないのでスキップ条件にならず、フォーク抽出は通常どおり実行される。
   it('does not change fork strategy when the main session writes inactive-scope user memory', async () => {
     const onGenerationResult = vi.fn();
     const service = new AutoMemoryExtractionService(createConfig(), {
@@ -1052,6 +1131,9 @@ describe('AutoMemoryExtractionService', () => {
 
   it('counts only memory files the fork itself wrote, excluding the MEMORY.md index', async () => {
     // Fork writes two topic files plus a mechanical MEMORY.md index touch.
+    // フォークは 2 つのトピックファイルを書き、さらに機械的に MEMORY.md インデックスも更新する。
+    // 【補足】ユーザーへの「メモリを保存しました」通知（onMemoriesSaved）にはインデックスを含めず、
+    // 生成結果では indexUpdated と contentUpdated の両方が true になることを確認する。
     runForkedAgentMock.mockResolvedValue({
       messages: [
         createAssistantMessage('fork-1', [
@@ -1100,6 +1182,7 @@ describe('AutoMemoryExtractionService', () => {
     });
 
     // MEMORY.md excluded → only the two topic files are reported.
+    // MEMORY.md は除外され、2 つのトピックファイルだけが報告される。
     expect(onMemoriesSaved).toHaveBeenCalledTimes(1);
     expect(onMemoriesSaved).toHaveBeenCalledWith([
       '/tmp/project-memory/pref-a.md',
@@ -1114,6 +1197,9 @@ describe('AutoMemoryExtractionService', () => {
     );
   });
 
+  // 【補足】成功と失敗が混在する場合は status: 'partial'。同じファイル pref-a.md への Write と Edit は
+  // writtenFiles に 1 件として重複なく記録され、失敗した failed.md は failedFiles に error: 'tool_result_error' で入る。
+  // （テストデータ中の中国語: '新内容' = 新しい内容、'旧' / '更新' = 編集前後の文字列、'不应计入' = 計上されるべきでない）
   it('marks successful and failed fork memory writes in the generation result', async () => {
     runForkedAgentMock.mockResolvedValue({
       messages: [
@@ -1189,6 +1275,11 @@ describe('AutoMemoryExtractionService', () => {
     // Fork itself writes nothing. The race that the directory-diff counter hit
     // was a concurrent foreground save inflating the count; sourcing the count
     // from the fork's own result messages makes that impossible — no banner.
+    //
+    // 日本語
+    // フォーク自身は何も書かない。以前のディレクトリ差分方式のカウンターが踏んだ競合（race）は、
+    // 前景（メインセッション）の同時保存が件数を水増しするというものだった。件数をフォーク自身の結果メッセージから
+    // 数えるようにしたことで、それは起こり得なくなる — 保存通知のバナーは出ない。
     runForkedAgentMock.mockResolvedValue({
       messages: [
         createAssistantMessage('fork-1', [
@@ -1223,6 +1314,9 @@ describe('AutoMemoryExtractionService', () => {
     expect(onExtractionFinished).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】メインのエージェントによるメモリ書き込みが失敗（FILE_WRITE_FAILURE）した場合は、
+  // 「既に保存済み」とはみなさずフォーク抽出を実行する（保存の取りこぼしを防ぐ）。
+  // 生成結果は failed で、失敗したファイルと失敗種別が failedFiles に記録される。
   it('retries extraction when the main-session memory write fails', async () => {
     const onGenerationResult = vi.fn();
     const service = new AutoMemoryExtractionService(createConfig(), {
@@ -1264,6 +1358,7 @@ describe('AutoMemoryExtractionService', () => {
     );
   });
 
+  // 【補足】フォークの書き込みがすべて失敗した場合は status: 'failed'（一部成功なら partial）。
   it('reports failed fork memory writes as failed generation result', async () => {
     runForkedAgentMock.mockResolvedValue({
       messages: [
@@ -1310,6 +1405,8 @@ describe('AutoMemoryExtractionService', () => {
     );
   });
 
+  // 【補足】準備段階（メモリディレクトリの作成）が失敗したら、フォークを起動せず開始/終了の通知も出さない
+  // （「開始」だけ通知されて「終了」が来ない、という UI の不整合を避ける）。
   it('does not start extraction when fork preparation fails', async () => {
     vi.mocked(ensureAutoMemoryDir).mockRejectedValueOnce(
       new Error('mkdir failed'),
@@ -1337,6 +1434,8 @@ describe('AutoMemoryExtractionService', () => {
     expect(onExtractionFinished).not.toHaveBeenCalled();
   });
 
+  // 【補足】フォークが（途中までのリクエスト統計を onCompleted で報告した後に）例外を投げた場合、
+  // 開始通知に対応する終了通知が status: 'failed'・エラーメッセージ・起動元リクエストセット ID 付きで必ず出ることを確認する。
   it('reports failed extraction completion when the memory fork throws', async () => {
     runForkedAgentMock.mockImplementation(async (params) => {
       const totalUsage = {

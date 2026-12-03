@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: モデルの応答を待っている間、スピナーの横に表示する
+// 「ちょっと気の利いた（witty）」待機メッセージの一覧。
+// 呼び出し元: hooks/usePhraseCycler.ts が、設定でカスタムの文言が無い場合にこの配列から一定間隔で選んで表示する。
+// 内容は冗談やジョーク（例:「Reticulating splines（スプラインを網状化中）」は古いゲーム由来のネタ）で、
+// 動作には影響しない。文言は UI 表示用の文字列リテラルなので翻訳・変更はしない。
 export const WITTY_LOADING_PHRASES = [
   "I'm Feeling Lucky",
   'Shipping awesomeness',

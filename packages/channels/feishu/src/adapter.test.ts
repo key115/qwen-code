@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: 飛書（Feishu / Lark）チャネルアダプター FeishuChannel
+// （packages/channels/feishu/src/FeishuAdapter.ts）の単体テスト。
+// FeishuChannel は ChannelBase（@qwen-code/channel-base）を継承し、飛書のメッセージイベントを受けて
+// エージェント（ChannelAgentBridge）にプロンプトを渡し、応答を「ストリーミングカード」として飛書に表示する。
+// 主な検証対象:
+// - 受信: onMessage() によるメッセージ解析（テキスト/リッチテキスト/画像/ファイル）、@メンション処理、重複排除
+// - 出力カード: 作成・間引き更新（throttle）・最終化・停止ボタン・切り詰め（truncate）の状態遷移
+// - 質問カード（ユーザー入力リクエスト）と出力カードの受け渡し、トークン取得/再取得、能動送信（proactive send）
+// - observed contact（観測した連絡先）の表示名補完とキャッシュ
+// 多くのテストは private メソッド/フィールドを getPrivateMethod() や Object.assign で直接触る。
+// fetch は vi.spyOn(global, 'fetch') でモックし、実際の飛書 API には一切通信しない。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { MockInstance } from 'vitest';
 import {
@@ -10,11 +21,17 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// 【補足】vi.hoisted(): vi.mock() のファクトリはファイル先頭へ巻き上げ（hoist）られて import より先に
+// 実行されるため、そこから参照する変数も vi.hoisted で巻き上げて定義する必要がある。
+// wsMock は Lark SDK の WebSocket クライアント（WSClient）の start/close の偽物で、
+// テストから「接続が成功/失敗した」状態を作るために使う。
 const wsMock = vi.hoisted(() => ({
   close: vi.fn(),
   start: vi.fn<() => Promise<void>>(),
 }));
 
+// 【補足】Lark（飛書）公式 SDK のうち WSClient だけを偽クラスに差し替え、他は本物を使う
+// （importOriginal で元のモジュールを取得してスプレッド）。実ネットワーク接続を防ぐのが目的。
 vi.mock('@larksuiteoapi/node-sdk', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@larksuiteoapi/node-sdk')>();
@@ -27,6 +44,8 @@ vi.mock('@larksuiteoapi/node-sdk', async (importOriginal) => {
   };
 });
 
+// 【補足】tmpdir() をモック可能にする（中身は本物のまま）。受信ファイルの保存先テスト
+// （'inbound file dispatch'）で一時ディレクトリをテストごとの専用ディレクトリへ向けるため。
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:os')>();
   return { ...actual, tmpdir: vi.fn(actual.tmpdir) };
@@ -49,9 +68,14 @@ import type {
   UserInputSettlementReason,
 } from '@qwen-code/channel-base';
 
+// 【補足】tenant_access_token（アプリ単位のアクセストークン）を取得する飛書 API の URL。
+// fetch モックの中で「トークン取得リクエストかどうか」を判定するのに使う。
 const authUrl =
   'https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal';
 
+// 【補足】エージェント側との橋渡し（ChannelAgentBridge）のモック。prompt は空文字を返し、
+// newSession は常に 'session-1' を返す。テストでは bridge.prompt が呼ばれたか・何が渡されたかで
+// 「メッセージがエージェントまで届いたか」を確認する。
 function createMockBridge(): ChannelAgentBridge {
   return {
     prompt: vi.fn().mockResolvedValue(''),
@@ -64,6 +88,9 @@ function createMockBridge(): ChannelAgentBridge {
   } as unknown as ChannelAgentBridge;
 }
 
+// 【補足】テスト用の最小チャネル設定。送信者・グループ・DM のポリシーはすべて 'open'（誰でも可）、
+// グループでは @メンション必須（requireMention: true）。overrides で個別のテストが一部だけ上書きする。
+// Partial<T> は「T の全プロパティを省略可能にした型」（Java には直接の対応がない TypeScript の組み込み型）。
 function createConfig(overrides?: Partial<ChannelConfig>): ChannelConfig {
   return {
     type: 'feishu',
@@ -89,6 +116,7 @@ function createChannel(
   return new FeishuChannel('test', config, bridge);
 }
 
+// 【補足】protected なメソッド（pushProactive / sendThreadMessage）をテストから呼べるよう公開するサブクラス。
 class TestableFeishuChannel extends FeishuChannel {
   pushLoop(target: SessionTarget, text: string): Promise<void> {
     return this.pushProactive(target, text);
@@ -107,6 +135,8 @@ function createTestableChannel(
   return new TestableFeishuChannel('test', config, bridge);
 }
 
+// 【補足】observed contact のテスト用サブクラス。onPromptStart/onPromptEnd を空にして
+// カード作成など出力側の処理を止め、連絡先の補完処理だけを観察できるようにする。
 class ObservedContactFeishuChannel extends FeishuChannel {
   protected override onPromptStart(): void {}
 
@@ -115,6 +145,8 @@ class ObservedContactFeishuChannel extends FeishuChannel {
   }
 }
 
+// 【補足】observed contact を記録する ChannelBase のオプション（observe / list）を注入したチャネルを作る。
+// グループでもメンション不要にし、tokenCache に有効なトークンを入れてトークン取得 API を呼ばずに済むようにする。
 function createObservedContactChannel(
   observe: NonNullable<ChannelBaseOptions['observedContacts']>['observe'],
   list?: NonNullable<ChannelBaseOptions['observedContacts']>['list'],
@@ -141,6 +173,8 @@ function createObservedContactChannel(
   return { channel, bridge };
 }
 
+// 【補足】飛書の受信イベント（im.message.receive_v1）を模したテストデータ。
+// feishuGroupMessage はグループ（chat_type: 'group'）、feishuDmMessage は 1 対 1 の DM（'p2p'）。
 function feishuGroupMessage(messageId: string): Record<string, unknown> {
   return {
     message: {
@@ -184,10 +218,15 @@ function feishuDmMessage(messageId: string): Record<string, unknown> {
 }
 
 // Access private methods for unit testing
+// 非公開（private）メソッドへアクセスし単体テストするためのヘルパー
+// 【補足】TypeScript の private はコンパイル時のチェックだけで、実行時は普通のプロパティなので
+// このように文字列キーで取り出せる（Java のリフレクションに近い使い方）。
 function getPrivateMethod<T>(instance: unknown, method: string): T {
   return (instance as Record<string, unknown>)[method] as T;
 }
 
+// 【補足】外から resolve できる Promise を作るヘルパー。「API 呼び出しがまだ終わっていない（in-flight）」
+// 状態を作り、任意のタイミングで完了させて競合状態（race condition）を再現するのに使う。
 function deferred<T>(): {
   promise: Promise<T>;
   resolve: (value: T) => void;
@@ -199,6 +238,7 @@ function deferred<T>(): {
   return { promise, resolve };
 }
 
+// 【補足】fetch モックの戻り値用に、JSON（または文字列）ボディの Response を作る。
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(typeof body === 'string' ? body : JSON.stringify(body), {
     status,
@@ -206,6 +246,9 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe('FeishuChannel', () => {
+  // 【補足】コンストラクタの必須設定チェックと、SDK イベント名 → 処理関数の対応表（buildHandlerMap）の検証。
+  // 'card.action.trigger'（カード上のボタン操作）は、まず質問カード（questionCardController.claim）が
+  // 処理できるか判定し、できなければ停止（Stop）ボタン処理（onCardAction）へ回す、という順序を確認する。
   describe('constructor', () => {
     it('throws if clientId is missing', () => {
       expect(() => createChannel({ clientId: undefined })).toThrow(
@@ -225,6 +268,8 @@ describe('FeishuChannel', () => {
       expect(channel.supportsProactiveSend()).toBe(true);
     });
 
+    // 【補足】受信メッセージイベントがデバッグログ（logDebugPayload）に出たうえで onMessage に渡り、
+    // SDK へは空オブジェクトを返すこと。
     it('logs message debug payloads from the shared handler map', () => {
       const channel = createChannel();
       const logDebugPayload = vi.fn();
@@ -257,6 +302,7 @@ describe('FeishuChannel', () => {
       expect(result).toEqual({});
     });
 
+    // 【補足】停止ボタン操作では、飛書のクライアントに表示されるトースト「已停止（停止しました）」を返すこと。
     it('logs card action debug payloads and preserves stop toast response', () => {
       const channel = createChannel();
       const logDebugPayload = vi.fn();
@@ -280,6 +326,9 @@ describe('FeishuChannel', () => {
       expect(result).toEqual({ toast: { type: 'info', content: '已停止' } });
     });
 
+    // 【補足】質問カードの回答送信（qwen_ask_submit）は onCardAction より先に処理され、
+    // 応答（トースト）はすぐ返し、実処理 execute() は後から非同期で実行されること。
+    // 飛書のカードコールバックは短時間で応答しないとタイムアウトするため、重い処理を後回しにする。
     it('routes handled question actions before Stop and executes asynchronously', async () => {
       const channel = createChannel();
       const response = {
@@ -315,6 +364,7 @@ describe('FeishuChannel', () => {
       await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
     });
 
+    // 【補足】非同期実行の execute() が失敗しても例外が外に漏れず、識別しやすいラベル付きで stderr に出ること。
     it('contains question action execution failures with a labeled error', async () => {
       const channel = createChannel();
       const response = {
@@ -357,6 +407,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】execute を持たない「トーストだけ返す」処理済み結果（例: 入力不備の警告）でも落ちないこと。
     it('routes toast-only handled question actions without executing anything', async () => {
       const channel = createChannel();
       const response = {
@@ -385,9 +436,14 @@ describe('FeishuChannel', () => {
       // Flush immediates: without the `if (execute)` guard the handler would
       // call `execute()` on undefined inside setImmediate and surface as an
       // uncaught exception instead of the warning toast.
+      // 日本語
+      // 即時実行キュー（setImmediate）を流し切る。`if (execute)` のガードが無いと、ハンドラーは
+      // setImmediate の中で undefined の execute() を呼んでしまい、警告トーストではなく
+      // 捕捉されない例外（uncaught exception）として表に出てしまう。
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
+    // 【補足】質問カードが扱わない（unhandled）操作は、通常の停止ボタン処理へ流れること。
     it('falls through unhandled question actions to Stop handling', () => {
       const channel = createChannel();
       const claim = vi.fn().mockReturnValue({ kind: 'unhandled' });
@@ -408,6 +464,7 @@ describe('FeishuChannel', () => {
       expect(onCardAction).toHaveBeenCalledWith(payload);
     });
 
+    // 【補足】ユーザー入力リクエスト（エージェントからの質問）の表示は questionCardController.present に委譲されること。
     it('delegates user input presentation to the question controller', async () => {
       const channel = createChannel();
       const result = { kind: 'presented' } as const;
@@ -427,6 +484,8 @@ describe('FeishuChannel', () => {
       expect(present).toHaveBeenCalledWith(context);
     });
 
+    // 【補足】モックではない本物の質問カードコントローラーが、チャネルの送信/更新ヘルパー経由で
+    // 飛書 API（POST で送信、dispose 時に PATCH で終了表示）を呼ぶ配線になっていることを確認する。
     it('wires the real question controller through the native card helpers', async () => {
       const channel = createChannel();
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
@@ -489,6 +548,9 @@ describe('FeishuChannel', () => {
       ).questionCardController.dispose();
       // Drain the dispose-time terminal projection so the PATCH can never
       // reach the real network once the spy is restored.
+      // 日本語
+      // dispose 時に投影される終了状態（terminal projection）の処理を流し切っておく。
+      // こうしないと、スパイを元に戻した後にその PATCH が実ネットワークへ届いてしまう可能性がある。
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(fetchSpy).toHaveBeenLastCalledWith(
         expect.stringContaining('/im/v1/messages/om_question'),
@@ -497,6 +559,7 @@ describe('FeishuChannel', () => {
       fetchSpy.mockRestore();
     });
 
+    // 【補足】出力テキストなしに質問だけで終わった実行では、終了時に余計なメッセージ（sendMessage）を送らないこと。
     it('does not send an extra terminal message after a direct question', async () => {
       const channel = createChannel();
       const present = vi.fn().mockResolvedValue({ kind: 'presented' });
@@ -555,6 +618,9 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】extractContent: 飛書のメッセージ種別（text/post/image/file/audio/media）ごとに
+  // content（JSON 文字列）からテキストや画像キー・ファイルキーを取り出す private メソッドの検証。
+  // 画像やファイルは "(image)" のようなプレースホルダー文字列になる。不正な JSON でも例外にしない。
   describe('extractContent', () => {
     let channel: FeishuChannel;
     let extractContent: (
@@ -656,6 +722,9 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】グループでは通常 @メンションが必要だが、「ボットの発言への返信」はメンションなしでも受け付ける。
+  // その判定のために親メッセージ（parent_id）を API で取得して送信者がボット（sender_type: 'app'）か調べる。
+  // ボットへの返信は通り、一般ユーザーへの返信は弾かれる（prompt が 1 回だけ）ことを確認する。
   it('resolves reply-to-bot status before group mention gating', async () => {
     const bridge = createMockBridge();
     const channel = new FeishuChannel('test', createConfig(), bridge);
@@ -738,6 +807,8 @@ describe('FeishuChannel', () => {
     }
   });
 
+  // 【補足】画像メッセージをダウンロードして base64 でプロンプトに添付すること。Content-Type が無い場合は
+  // image/jpeg とみなす。続くテキストメッセージには画像が付かない（前の画像が漏れない）ことも確認する。
   it.each([
     { contentType: 'image/png', mimeType: 'image/png' },
     { contentType: 'image/webp', mimeType: 'image/webp' },
@@ -824,6 +895,8 @@ describe('FeishuChannel', () => {
     }
   });
 
+  // 【補足】トークン取得失敗・画像ダウンロード失敗・権限エラーのどれでも、メッセージ自体は捨てず
+  // "(image)" というテキストとしてエージェントに渡し、原因を stderr に記録すること。
   it.each([
     {
       failure: 'authentication',
@@ -918,6 +991,10 @@ describe('FeishuChannel', () => {
     },
   );
 
+  // 【補足】受信ファイル（file/media メッセージ）をダウンロードして一時ディレクトリ配下の channel-files/ に保存し、
+  // 添付（attachments）としてエージェントへ渡す処理の検証。偽タイマー（vi.useFakeTimers）で
+  // 「処理完了から 60 秒後にファイルを削除する」掃除の挙動も確認する。
+  // beforeEach で tmpdir() の戻り値をテスト専用ディレクトリに差し替え、handleInbound をスパイ（dispatch）にする。
   describe('inbound file dispatch', () => {
     const systemTmpDir = tmpdir();
     const bytes = new Uint8Array([0, 1, 255]);
@@ -959,6 +1036,7 @@ describe('FeishuChannel', () => {
       rmSync(directory, { recursive: true, force: true });
     });
 
+    // 【補足】ファイル付きの DM 受信イベントを作って onMessage に流すテスト用ヘルパー。
     function receive(
       fileName: string | undefined,
       messageId = 'inbound-file',
@@ -975,6 +1053,7 @@ describe('FeishuChannel', () => {
       );
     }
 
+    // 【補足】正常系: ファイルが保存され、添付として渡り、syntheticText（自動生成テキスト）フラグが立つこと。
     it.each(['file', 'media'])(
       'persists a %s message and dispatches its attachment',
       async (messageType) => {
@@ -1012,6 +1091,7 @@ describe('FeishuChannel', () => {
       },
     );
 
+    // 【補足】ダウンロード失敗時は "(file: 名前)" のテキストだけ渡し、ディスクに何も作らないこと。
     it('retains the text fallback without creating a file on download failure', async () => {
       const downloadSpy = vi.spyOn(media, 'downloadMedia');
       fetchSpy.mockImplementation(async (input) => {
@@ -1043,6 +1123,7 @@ describe('FeishuChannel', () => {
       expect(existsSync(join(directory, 'channel-files'))).toBe(false);
     });
 
+    // 【補足】許可されていない送信者のメッセージは、ダウンロードや保存の前に拒否すること（無駄な通信・保存を防ぐ）。
     it('rejects a disallowed sender before downloading or storing a file', async () => {
       channel = createChannel({ senderPolicy: 'allowlist', allowedUsers: [] });
       dispatch = vi
@@ -1057,6 +1138,7 @@ describe('FeishuChannel', () => {
       expect(existsSync(join(directory, 'channel-files'))).toBe(false);
     });
 
+    // 【補足】トークン取得が HTTP エラー/ネットワークエラーで失敗しても、テキストのフォールバックで渡すこと。
     it.each([
       { failure: 'HTTP 401', status: 401 },
       { failure: 'HTTP 500', status: 500 },
@@ -1091,6 +1173,7 @@ describe('FeishuChannel', () => {
       },
     );
 
+    // 【補足】file_name が無いイベントはダウンロードせずテキストのフォールバックにすること。
     it('dispatches the text fallback when the event omits file_name', async () => {
       receive(undefined);
       await vi.advanceTimersByTimeAsync(0);
@@ -1103,6 +1186,7 @@ describe('FeishuChannel', () => {
       expect(existsSync(join(directory, 'channel-files'))).toBe(false);
     });
 
+    // 【補足】同名ファイルでもメッセージごとに別ディレクトリへ保存して上書きを防ぎ、60 秒後に両方消えること。
     it('keeps two messages with the same filename in separate directories', async () => {
       fetchSpy.mockImplementation(async (input) => {
         if (
@@ -1131,6 +1215,8 @@ describe('FeishuChannel', () => {
       expect(readdirSync(join(directory, 'channel-files'))).toEqual([]);
     });
 
+    // 【補足】エージェントの処理（dispatch）が終わるまではファイルを消さず、完了後に 60 秒のカウントダウンを始めること。
+    // 処理中にファイルが消えるとエージェントが読めなくなるため。
     it('starts the 60-second cleanup countdown only after the mocked dispatch settles', async () => {
       const pending = deferred<void>();
       dispatch.mockReturnValue(pending.promise);
@@ -1146,6 +1232,7 @@ describe('FeishuChannel', () => {
       expect(existsSync(filePath)).toBe(false);
     });
 
+    // 【補足】ダウンロード中に停止（stoppedMessages に登録）された場合は、渡さずにすぐファイルを消すこと。
     it('removes a downloaded file immediately when stopped during preparation', async () => {
       const pendingDownload = deferred<Response>();
       fetchSpy.mockReturnValue(pendingDownload.promise);
@@ -1161,6 +1248,8 @@ describe('FeishuChannel', () => {
       expect(readdirSync(join(directory, 'channel-files'))).toEqual([]);
     });
 
+    // 【補足】dispatch が失敗しても 60 秒後にファイルが掃除され、重複排除の記録（seenMessages）からも消えること
+    // （消えないと再送されたイベントが重複扱いで捨てられてしまう）。
     it('cleans up after dispatch rejects', async () => {
       dispatch.mockRejectedValue(new Error('Synthetic dispatch failure'));
       receive('report.txt');
@@ -1178,6 +1267,9 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】ここからの数件は @メンション処理のテスト。飛書はテキスト中のメンションを "@_user_1" のような
+  // キーに置き換え、mentions 配列で実際のユーザーを示す。ボット宛てのメンションだけを取り除き、
+  // 他のメンバーへのメンション（名前に空白を含む場合など）やその後ろの本文を壊さないことを確認する。
   it('preserves text after platform-normalized mentions with spaced names', async () => {
     const bridge = createMockBridge();
     const channel = new FeishuChannel('test', createConfig(), bridge);
@@ -1239,6 +1331,7 @@ describe('FeishuChannel', () => {
     await vi.waitFor(() => expect(bridge.prompt).toHaveBeenCalledTimes(2));
   });
 
+  // 【補足】ボット名 "Qwen Bot" を前方一致で含む別メンバー "Qwen Bot 2" を誤って削除しないこと。
   it('preserves a mentioned member whose name extends the bot name', async () => {
     const bridge = createMockBridge();
     const channel = new FeishuChannel('test', createConfig(), bridge);
@@ -1276,6 +1369,7 @@ describe('FeishuChannel', () => {
     expect(prompt).toContain('/review');
   });
 
+  // 【補足】メンバー名 "Qwen Fan" の一部 "Qwen"（ボット名）だけを削って名前を壊さないこと。
   it('removes the structured bot mention without corrupting a longer member name', async () => {
     const bridge = createMockBridge();
     const channel = new FeishuChannel('test', createConfig(), bridge);
@@ -1313,6 +1407,7 @@ describe('FeishuChannel', () => {
     expect(prompt).toContain('/review');
   });
 
+  // 【補足】メンションでない "@bot" という文字列はそのまま残すこと。
   it('preserves a mentioned member alongside literal at-sign text', async () => {
     const bridge = createMockBridge();
     const channel = new FeishuChannel('test', createConfig(), bridge);
@@ -1350,6 +1445,7 @@ describe('FeishuChannel', () => {
     expect(prompt).toContain('@botswana @bot do X');
   });
 
+  // 【補足】スラッシュコマンド（/review）の引数中にあるメンバーへのメンションは表示名に戻して残すこと。
   it('keeps a member mention within slash-prefixed text', async () => {
     const bridge = createMockBridge();
     const channel = new FeishuChannel('test', createConfig(), bridge);
@@ -1384,6 +1480,7 @@ describe('FeishuChannel', () => {
     expect(prompt).toContain('/review');
   });
 
+  // 【補足】リッチテキスト（post）の at ノード + 本文でも、ボットへのメンション後ろの本文が保たれること。
   it('preserves a rich-text post behind a spaced mention', async () => {
     const bridge = createMockBridge();
     const channel = new FeishuChannel('test', createConfig(), bridge);
@@ -1423,6 +1520,9 @@ describe('FeishuChannel', () => {
 
   it('keeps a media placeholder out of the next prompt as group history', async () => {
     // Synthetic media placeholders must not be quoted as user-authored history.
+    // 自動生成されたメディアのプレースホルダー（"(image)" など）を、ユーザーが書いた履歴として引用してはならない。
+    // 【補足】グループでメンションなしの発言は「グループ履歴」として溜められ、次にボットが呼ばれたとき
+    // プロンプトに含められる（groupHistoryLimit）。画像の "(image)" がそこへ紛れ込まないことを確認する。
     const previousQwenHome = process.env['QWEN_HOME'];
     const qwenHome = mkdtempSync(join(tmpdir(), 'feishu-history-'));
     process.env['QWEN_HOME'] = qwenHome;
@@ -1483,6 +1583,9 @@ describe('FeishuChannel', () => {
     }
   });
 
+  // 【補足】ペアリング（pairing: 初回利用時に承認を求める仕組み）ポリシー下で、親メッセージの送信者を
+  // 受け入れ判定（admission）の前に解決すること。ボットへの返信なら、グループペアリングでは承認リクエストを作り、
+  // 送信者ペアリングでは（ボットへの返信なので）そのまま許可する、といった組み合わせを表形式で検証する。
   it.each([
     {
       label: 'group pairing with a user parent',
@@ -1585,7 +1688,15 @@ describe('FeishuChannel', () => {
     },
   );
 
+  // 【補足】observed contact（観測した連絡先）の表示名補完の検証。
+  // 受信時、ChannelBase はまず ID をそのままラベルにした観測（例: label 'ou_user'）を observe に渡す。
+  // その後 FeishuChannel が飛書 API でユーザー名（/contact/v3/users/basic_batch）とグループ名
+  // （/im/v1/chats/{id}）を引き、名前付きの観測（label 'Alice'）を追加で書き込む。
+  // 検証ポイント: 結果のキャッシュ再利用、失敗時に受信処理を止めない・ログを出さない（silent）、
+  // トークン失敗/401 時の再試行、同時リクエストの共有、再起動後の永続データからの復元（hydrate）、キャッシュ上限。
   describe('observed contact enrichment', () => {
+    // 【補足】1 通目で名前を解決し（observe 2 回: ID ラベル → 名前ラベル）、2 通目はキャッシュを使って
+    // API を再度呼ばない（fetch は合計 2 回のまま）こと。
     it('resolves labels once and reuses them on later observations', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -1663,6 +1774,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】名前検索が終わらなくても受信処理（bridge.prompt）は先に進み、検索失敗はログを出さずに
+    // 「失敗」としてキャッシュされ、次のメッセージで同じ検索を繰り返さないこと。
     it('does not block inbound processing and silently caches lookup failures', async () => {
       const observe = vi.fn();
       const { channel, bridge } = createObservedContactChannel(observe);
@@ -1707,6 +1820,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】引用元メッセージの取得で遅れて処理された 2 通目が、古い（ID のみの）スナップショットで
+    // 観測を上書きしても、最後には名前付きラベルに修復されること（並行する非同期処理の順序の問題）。
     it('repairs labels from a delayed message with a stale snapshot', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -1790,6 +1905,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】トークン取得自体が失敗（503）した場合は「失敗」をキャッシュせず、次の呼び出しで再試行すること。
     it('retries a label lookup when token acquisition fails before the request', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -1829,6 +1945,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】名前検索が 401（トークン期限切れ等）を返したら、トークンを取り直して以降の検索が成功すること。
     it('refreshes the token after a label lookup returns 401', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -1870,6 +1987,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】グループ名の検索でも、トークン取得失敗時は次回再試行されること。
     it('retries a chat lookup when token acquisition fails before the request', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -1908,6 +2026,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】401 で失敗した ID は失敗扱いでキャッシュせず、トークン更新後に同じ ID を再検索できること。
     it('retries a 401 lookup for the same ID once the token refreshes', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -1948,6 +2067,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】API から得た表示名に含まれる制御文字（\r など）を無害化してからキャッシュすること
+    // （ログやプロンプトへの改行注入を防ぐ）。
     it('sanitizes resolved display names before caching them', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -1977,6 +2098,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】実行中検索の記録（observedUserLookups）が消えても、名前のキャッシュが残っていれば再検索しないこと。
     it('reuses a cached label without a new lookup after lookup entries evict', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -2002,6 +2124,8 @@ describe('FeishuChannel', () => {
 
         // Simulate FIFO eviction of the resolved lookup entry while the
         // cached label survives.
+        // 日本語
+        // 名前のキャッシュは残したまま、解決済みの検索エントリが FIFO（先入れ先出し）で追い出された状況を模擬する。
         (
           (channel as unknown as Record<string, unknown>)[
             'observedUserLookups'
@@ -2015,6 +2139,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】ゼロ幅文字だけの名前のように無害化すると空になる場合は、名前を保存せず ID のラベルのままにすること。
     it('keeps the ID label when a resolved name sanitizes to unknown', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -2044,6 +2169,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】グループ名の取得が権限エラーで失敗しても、ユーザー名だけ補完した観測を書き込むこと。
     it('writes an enriched observation when only the user lookup resolves', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -2093,6 +2219,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】DM（1 対 1）ではグループが無いので、ユーザー名だけ検索しグループ名の検索はしないこと。
     it('enriches direct-chat senders without issuing chat lookups', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -2141,6 +2268,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】送信者 ID が open_id でなく union_id / user_id しかない場合、API の user_id_type をそれに合わせること。
     it('maps non-open_id senders to the matching user_id_type', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -2205,6 +2333,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】同時に届いた 2 通のメッセージが同じ ID を検索するとき、API 呼び出しを 1 回に共有すること。
     it('shares one in-flight lookup across concurrent messages', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -2260,6 +2389,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】プロセス再起動後、永続化された観測（list() の結果）から名前キャッシュを復元し、API を呼ばずに使うこと。
+    // 他のチャネル名（'other'）で記録されたデータは取り込まないことも確認する。
     it('hydrates label caches from persisted observations after a restart', async () => {
       const observe = vi.fn();
       const list = vi.fn(
@@ -2327,10 +2458,13 @@ describe('FeishuChannel', () => {
         });
         expect(list).toHaveBeenCalledTimes(1);
         // Hydrated labels short-circuit the enrichment lookups.
+        // 復元（hydrate）したラベルがあるので、補完のための検索は行われない。
         expect(fetchSpy).toHaveBeenCalledTimes(0);
 
         // Labels persisted by another channel instance must not hydrate into
         // this channel's caches.
+        // 日本語
+        // 別のチャネルインスタンスが永続化したラベルを、このチャネルのキャッシュに復元してはならない。
         const foreign = feishuGroupMessage('message_3');
         (foreign['message'] as Record<string, unknown>)['chat_id'] =
           'oc_foreign';
@@ -2360,6 +2494,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】永続データの読み込み（list）が例外を投げても、受信処理は続き、エラーも表に出さないこと。
     it('still processes messages when persisted observations cannot be listed', async () => {
       const observe = vi.fn();
       const list = vi.fn((): ObservedChannelContactGraph => {
@@ -2396,6 +2531,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】キャッシュ済みの名前が、後続メッセージのプロンプト内の送信者表記（[ou_user] → [Alice]）に使われること。
     it('attaches cached labels to later envelopes and prompts', async () => {
       const observe = vi.fn();
       const { channel, bridge } = createObservedContactChannel(observe);
@@ -2450,6 +2586,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】名前補完のためのトークン取得が失敗しても、ログを出さずに（silent）ID ラベルのまま続けること。
     it('keeps enrichment silent when tenant token acquisition fails', async () => {
       const observe = vi.fn();
       const { channel, bridge } = createObservedContactChannel(observe);
@@ -2492,6 +2629,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】サイレントな呼び出しが始めたトークン更新に、ログが必要な通常の呼び出しが合流した場合、
+    // 更新リクエストは 1 回にまとめつつ、エラーログは 1 回出すこと（tokenRefreshHasCoreWaiters の検証）。
     it('logs token errors for core callers that join a silent-initiated refresh', async () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -2524,6 +2663,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】同じユーザーが複数箇所に記録されている場合、lastObservedAt が最も新しいラベルを採用すること。
     it('prefers the newest persisted label when hydrating overlapping contacts', async () => {
       const observe = vi.fn();
       const list = vi.fn(
@@ -2585,6 +2725,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】名前キャッシュは上限 500 件（OBSERVED_LABEL_CACHE_LIMIT）で、古いものから削除されること。
+    // JavaScript の Map は挿入順を保持するので、先頭から消せば「古い順」になる。
     it('bounds runtime label caches to the observed-contact retention cap', () => {
       const observe = vi.fn();
       const { channel } = createObservedContactChannel(observe);
@@ -2605,6 +2747,7 @@ describe('FeishuChannel', () => {
       expect(cache.has('id_524')).toBe(true);
     });
 
+    // 【補足】キャッシュ上限で復元済みの名前が追い出された後も、永続データから再度復元できること。
     it('re-hydrates persisted labels after in-lifetime cache eviction', async () => {
       const observe = vi.fn();
       const list = vi.fn(
@@ -2656,6 +2799,9 @@ describe('FeishuChannel', () => {
 
         // Churn the label cache past the cap so the hydrated entry evicts
         // when the next successful lookup is cached.
+        // 日本語
+        // ラベルキャッシュを上限を超えるまで埋め、次に成功した検索結果がキャッシュされる時点で
+        // 復元（hydrate）済みのエントリが追い出されるようにする。
         const names = (channel as unknown as Record<string, unknown>)[
           'observedUserNames'
         ] as Map<string, string>;
@@ -2681,6 +2827,11 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】extractCardText: ユーザーが「カード」メッセージ（ボットの過去の応答など）を引用・返信したとき、
+  // カードの JSON からプロンプト用の本文テキストを取り出す private メソッドの検証。
+  // カードには本文以外に、ボット自身が付けた装飾（「已完成（完了）」などの状態ラベル、
+  // 「[名前 · タスク名]」の帰属表示、切り詰め通知）が含まれるので、それらを取り除いて本文だけにする。
+  // 新形式（v2: body.elements）・旧形式（v1: 平坦な elements）・折りたたみパネル（collapsible_panel）に対応する。
   describe('extractCardText', () => {
     let channel: FeishuChannel;
     let extractCardText: (card: Record<string, unknown>) => string | undefined;
@@ -2692,6 +2843,8 @@ describe('FeishuChannel', () => {
       >(channel, 'extractCardText').bind(channel);
     });
 
+    // 【補足】multiSession（名前付きタスク）有効時、ボットのカード（第 2 引数 isFromBot=true）先頭の
+    // 「\[Alice · review\]」のような帰属表示を取り除くこと。ユーザーが書いたカード（false）は変えない。
     it('strips named-task attribution from quoted cards', () => {
       const stateDir = mkdtempSync(join(tmpdir(), 'qwen-feishu-card-text-'));
       try {
@@ -2775,6 +2928,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】名前付きタスクが無効なら、先頭の "\[review\]" は帰属表示ではなく本文として残すこと。
     it('preserves leading escaped brackets when named tasks are disabled', () => {
       const card = {
         body: {
@@ -2826,6 +2980,7 @@ describe('FeishuChannel', () => {
       expect(result).toContain('Body text');
     });
 
+    // 【補足】ここからの数件: 本文末尾の「---」区切り + 斜体の状態ラベル（生成中.../运行中.../已完成 など）を除去する。
     it('strips streaming indicator', () => {
       const card = {
         body: {
@@ -2868,6 +3023,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】区切り線（---）なしの単なる強調テキスト "*已完成*" はユーザーの本文とみなし、消さないこと。
     it('keeps bare emphasized text matching a status label', () => {
       const card = {
         body: {
@@ -2883,6 +3039,9 @@ describe('FeishuChannel', () => {
     it('strips truncation notice with terminal lifecycle label', () => {
       // Real last-resort shape: the truncation notice block is baked into the
       // card text and buildCardContent appends the label as its own block.
+      // 日本語
+      // 実際の最終手段（last-resort）の形: 切り詰め通知のブロックがカード本文に焼き込まれており、
+      // さらに buildCardContent が状態ラベルを独立したブロックとして末尾に付け足している。
       const card = {
         body: {
           elements: [
@@ -2902,6 +3061,8 @@ describe('FeishuChannel', () => {
     it('strips a terminal label joined before a collapsible panel body', () => {
       // Finished collapsible card: the label lands in the preview element and
       // sits mid-string once the elements are joined.
+      // 日本語
+      // 完了した折りたたみカード: 状態ラベルはプレビュー要素に入り、要素を連結すると文字列の途中に位置する。
       const card = {
         body: {
           elements: [
@@ -2938,6 +3099,7 @@ describe('FeishuChannel', () => {
       expect(result).toBe('Partial answer');
     });
 
+    // 【補足】ラベルしかない停止済みカードは、引用すべき本文が無いので undefined を返すこと。
     it('returns undefined for a label-only stopped card', () => {
       const card = {
         body: {
@@ -2955,6 +3117,7 @@ describe('FeishuChannel', () => {
       expect(result).toBeUndefined();
     });
 
+    // 【補足】古いクライアント向けの代替文言「请升级至最新版本客户端，以查看内容（最新版にアップデートしてください）」は本文として扱わないこと。
     it('filters fallback text', () => {
       const card = {
         elements: [
@@ -2966,6 +3129,8 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】重複排除（dedup）の検証。飛書は応答が遅いと同じイベントを再送するため、
+  // seenMessages（メッセージ ID → 受信時刻）で TTL（5 分）以内の同じ ID を無視する。
   describe('state machine: dedup', () => {
     let channel: FeishuChannel;
     let seenMessages: Map<string, number>;
@@ -2978,12 +3143,14 @@ describe('FeishuChannel', () => {
     it('deduplicates messages with same ID within TTL', () => {
       seenMessages.set('msg_1', Date.now());
       // Simulate calling onMessage with same ID — it should be skipped
+      // 同じ ID で onMessage を呼んだ状況を模擬する — このメッセージはスキップされるはず
       const onMessage = getPrivateMethod<(data: unknown) => void>(
         channel,
         'onMessage',
       ).bind(channel);
 
       // Mock fetchBotInfo result
+      // fetchBotInfo（ボット自身の情報取得）の結果を模擬する
       (channel as unknown as Record<string, unknown>)['botOpenId'] = 'bot_123';
 
       onMessage({
@@ -3001,6 +3168,7 @@ describe('FeishuChannel', () => {
       });
 
       // Should not create a card session since it's a duplicate
+      // 重複なのでカードセッションは作られないはず
       const cardSessions = getPrivateMethod<Map<string, unknown>>(
         channel,
         'cardSessions',
@@ -3010,10 +3178,15 @@ describe('FeishuChannel', () => {
 
     it('allows message after TTL expiry', () => {
       // Set a message that expired 6 minutes ago
+      // 6 分前に期限切れになったメッセージを登録する
+      // 【注意: 実装との差異】実際に設定しているのは「TTL(5 分) + 1 秒」前であり、6 分前ではない（期限切れである点は同じ）。
       const DEDUP_TTL_MS = 5 * 60 * 1000;
       seenMessages.set('msg_old', Date.now() - DEDUP_TTL_MS - 1000);
 
       // Simulate the cleanup timer logic
+      // 掃除タイマーの処理を模擬する
+      // 【補足】本物のタイマー（dedupTimer）を待たず、同等の削除ロジックをテスト内で再現している。
+      // そのため実装の掃除処理そのものを検証しているわけではない点に注意。
       const now = Date.now();
       for (const [id, ts] of seenMessages) {
         if (now - ts > DEDUP_TTL_MS) {
@@ -3025,6 +3198,8 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】cleanupCard: 1 件の受信メッセージに紐づく状態（cardSessions・sessionToInboundMsg・msgToQuestion・
+  // msgToSenderName など）をまとめて削除する処理の検証。削除漏れがあると長時間稼働でメモリが増え続ける。
   describe('state machine: cleanupCard', () => {
     let channel: FeishuChannel;
     let cleanupCard: (inboundMsgId: string) => void;
@@ -3055,6 +3230,7 @@ describe('FeishuChannel', () => {
         'msgToSenderName',
       );
       // Populate all maps
+      // すべての Map に値を入れておく
       cardSessions.set('msg_1', {
         messageId: 'card_1',
         created: true,
@@ -3075,6 +3251,7 @@ describe('FeishuChannel', () => {
       expect(msgToSenderName.has('msg_1')).toBe(false);
     });
 
+    // 【補足】保留中の更新タイマー（pendingUpdateTimer）も clearTimeout されること。残ると削除後にカード更新が走る。
     it('clears pending timer on cleanup', () => {
       const cardSessions = getPrivateMethod<
         Map<string, Record<string, unknown>>
@@ -3100,7 +3277,11 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】プロンプトのライフサイクルフック（onPromptStart → onResponseChunk → onPromptEnd）と
+  // 受信メッセージ ID の扱い、出力カードの作成タイミング、入力リクエスト（質問）時のカード受け渡しを検証する。
   describe('prompt hook inbound IDs', () => {
+    // 【補足】ループ（定期実行）ジョブの ID のように、processMessage で登録されていない ID が messageId として
+    // 渡されても、リアクション付与やカード作成をしないこと（存在しない飛書メッセージへの API 呼び出しを防ぐ）。
     it('ignores loop job ids that were not registered by processMessage', async () => {
       const channel = createChannel();
       const createStreamingCard = vi.fn().mockResolvedValue({
@@ -3153,6 +3334,8 @@ describe('FeishuChannel', () => {
       expect(createStreamingCard).not.toHaveBeenCalled();
     });
 
+    // 【補足】プロンプト開始時は「OnIt」リアクションを付けるだけで、カードは最初の応答チャンクが来てから作ること
+    // （「思考中」のような空のカードを先に出さない）。
     it('waits for the first response chunk before creating a card', async () => {
       vi.useFakeTimers();
       try {
@@ -3190,6 +3373,9 @@ describe('FeishuChannel', () => {
         expect(createStreamingCard).not.toHaveBeenCalled();
         // A prompt-start creation regression may only schedule the card;
         // flush timers so the scheduled shape is caught as well.
+        // 日本語
+        // プロンプト開始時にカードを作ってしまう退行（regression）は、カード作成を「予約」するだけかもしれない。
+        // タイマーを流し切って、予約された形の退行も検出できるようにする。
         await vi.runAllTimersAsync();
         expect(createStreamingCard).not.toHaveBeenCalled();
 
@@ -3215,6 +3401,10 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】エージェントがユーザーに質問（入力リクエスト）すると、出力セグメントが 'input_requested' で終わる。
+    // そのとき今の出力カードは「已完成」で確定させ、カード固有の状態だけを初期化（release）する。
+    // 一方で sessionToInboundMsg・msgToQuestion・送信者情報などの補助 Map は残し、回答後の出力で
+    // 2 枚目のカードを新たに作れることを確認する（質問カードの上に古い出力カードが更新され続けないようにするため）。
     it('releases only output-card state at an input request and creates a second card later', async () => {
       vi.useFakeTimers();
       try {
@@ -3329,6 +3519,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】確定の更新（updateCard）が false を返す/例外を投げる場合の補償処理: カードを削除し、
+    // 同じ本文を通常メッセージ（sendMessage）で送り直して、質問前の出力が失われないようにする。
     it.each([
       ['returns false', false],
       ['throws', new Error('patch failed')],
@@ -3408,6 +3600,8 @@ describe('FeishuChannel', () => {
       },
     );
 
+    // 【補足】更新が失敗したら、表（table）を「(表格内容请查看原文)（表の内容は原文を参照）」に置き換えて
+    // 1 回だけ再試行すること。飛書カードは表の数などに制限があり、表が原因で更新が拒否されることがあるため。
     it('recovers input-request card finalization with a table-stripped retry', async () => {
       const channel = createChannel();
       const updateCard = vi
@@ -3461,6 +3655,7 @@ describe('FeishuChannel', () => {
       expect(sendMessage).not.toHaveBeenCalled();
     });
 
+    // 【補足】表を除いた再試行でも、本文がカードの文字数上限（20,000 文字）を超えないよう切り詰めること。
     it('caps the input-request table-stripped retry at the card size limit', async () => {
       const channel = createChannel();
       const updateCard = vi
@@ -3514,6 +3709,9 @@ describe('FeishuChannel', () => {
       expect(sendMessage).not.toHaveBeenCalled();
     });
 
+    // 【補足】カードがまだ作成中、または作成に失敗している状態で質問が来た場合も、質問前のテキストを
+    // 通常メッセージで送って失わないこと。作成中のカードは stopped/abandoned（放棄）の印を付け、
+    // 後から作成が完了しても使われないようにする。
     it.each([
       ['while card creation is in flight', { creating: true }],
       ['after card creation failed', { cardCreationFailed: true }],
@@ -3577,6 +3775,10 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】停止（Stop）ボタンの検証。停止ボタンは出力カード上にあり、押されると onCardAction が呼ばれる。
+  // 処理の流れ: 1) 押した人が元の質問者か確認（違えば拒否） 2) cancelling を同期的に立てる
+  // 3) requestActivePromptCancellation でエージェントの実行を取り消す 4) 成功したら stopped を立て、
+  // カードを「已停止生成（生成を停止しました）」で確定する。失敗したら「停止失败，请重试（停止に失敗、再試行してください）」。
   describe('state machine: stop button during card creation', () => {
     let channel: FeishuChannel;
 
@@ -3584,12 +3786,14 @@ describe('FeishuChannel', () => {
       channel = createChannel();
     });
 
+    // 【補足】カードがまだ作成中（creating）でも、停止ボタンで停止状態にできること。
     it('marks card as stopped even when still creating', async () => {
       const cardSessions = getPrivateMethod<
         Map<string, Record<string, unknown>>
       >(channel, 'cardSessions');
 
       // Simulate card in "creating" state
+      // カードが「作成中」の状態を模擬する
       cardSessions.set('inbound_1', {
         messageId: 'card_1',
         created: false,
@@ -3609,11 +3813,13 @@ describe('FeishuChannel', () => {
       ).requestActivePromptCancellation = cancelPromptSpy;
 
       // Mock updateCard to not actually call HTTP
+      // updateCard をモックし、実際の HTTP 通信を行わないようにする
       const updateCardMock = vi.fn().mockResolvedValue(true);
       (channel as unknown as Record<string, unknown>)['updateCard'] =
         updateCardMock;
 
       // Simulate sessionToInboundMsg mapping
+      // sessionToInboundMsg（セッション ID → 受信メッセージ ID）の対応を模擬する
       const sessionToInboundMsg = getPrivateMethod<Map<string, string>>(
         channel,
         'sessionToInboundMsg',
@@ -3621,6 +3827,8 @@ describe('FeishuChannel', () => {
       sessionToInboundMsg.set('session_abc', 'inbound_1');
 
       // Simulate msgToSenderId mapping (fail-closed auth check)
+      // msgToSenderId の対応を模擬する（フェイルクローズ（fail-closed）の認可チェック用）
+      // 【補足】fail-closed: 判断材料が無いときは「拒否」側に倒す設計。ここでは押した人の確認に使う。
       const msgToSenderId = getPrivateMethod<Map<string, string>>(
         channel,
         'msgToSenderId',
@@ -3628,6 +3836,7 @@ describe('FeishuChannel', () => {
       msgToSenderId.set('inbound_1', 'user_open_id');
 
       // Call onCardAction with stop
+      // stop アクションで onCardAction を呼ぶ
       const onCardAction = getPrivateMethod<
         (data: Record<string, unknown>) => boolean
       >(channel, 'onCardAction').bind(channel);
@@ -3642,9 +3851,11 @@ describe('FeishuChannel', () => {
         | Record<string, unknown>
         | undefined;
       // cancelling is set synchronously (stopped is deferred until cancellation resolves)
+      // cancelling は同期的に立つ（stopped は取り消しが完了するまで遅延される）
       expect(state?.['cancelling']).toBe(true);
 
       // Wait for async handleStop to complete — stopped is set after cancellation resolves
+      // 非同期の handleStop が終わるのを待つ — stopped は取り消し完了後に立つ
       await vi.waitFor(() => {
         expect(state?.['stopped']).toBe(true);
       });
@@ -3655,6 +3866,8 @@ describe('FeishuChannel', () => {
       expect(state?.['cancelling']).toBe(false);
     });
 
+    // 【補足】取り消しの過程でライフサイクルイベント 'cancelled'（已取消）が来ても、ユーザーが自分で止めた場合は
+    // 「已停止生成」の表示を優先すること。
     it('keeps user stop label when cancellation lifecycle marks the card cancelled', async () => {
       const cardSessions = getPrivateMethod<
         Map<string, Record<string, unknown>>
@@ -3721,10 +3934,12 @@ describe('FeishuChannel', () => {
         expect(updateCard).toHaveBeenCalledTimes(1);
       });
       // Terminal labels travel via the statusLabel param, not the card text.
+      // 終了状態のラベルはカード本文ではなく、statusLabel 引数（第 5 引数）で渡される。
       expect(updateCard.mock.calls[0]![4]).toBe('已停止生成');
       expect(updateCard.mock.calls[0]![1]).not.toContain('已取消');
     });
 
+    // 【補足】ここから 3 件は停止ボタンの認可の検証。グループでは他人のカードを止められないようにする。
     it('rejects stop from a different user (operator mismatch)', () => {
       const cardSessions = getPrivateMethod<
         Map<string, Record<string, unknown>>
@@ -3785,6 +4000,7 @@ describe('FeishuChannel', () => {
       >(channel, 'onCardAction').bind(channel);
 
       // No operator field at all
+      // operator（押した人）フィールドがまったく無い
       const result = onCardAction({
         action: { value: { action: 'stop' } },
         context: { open_message_id: 'card_1' },
@@ -3807,6 +4023,7 @@ describe('FeishuChannel', () => {
       });
 
       // msgToSenderId intentionally not populated for inbound_1
+      // inbound_1 に対する msgToSenderId はあえて登録しない
 
       const onCardAction = getPrivateMethod<
         (data: Record<string, unknown>) => boolean
@@ -3822,12 +4039,15 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】WebSocket モードの接続（connect）の検証。WSClient は冒頭の vi.mock で偽物に差し替え済み。
+  // 接続前に tenant_access_token を取得して認証情報が正しいか確認する。
   describe('connect: WebSocket', () => {
     beforeEach(() => {
       wsMock.close.mockReset();
       wsMock.start.mockReset().mockResolvedValue(undefined);
     });
 
+    // 【補足】トークン取得とボット情報取得の両方を成功させる fetch モック。
     function mockSuccessfulTokenFetch(): void {
       vi.spyOn(global, 'fetch').mockImplementation(async (input) => {
         if (String(input).includes('/tenant_access_token/internal')) {
@@ -3857,6 +4077,7 @@ describe('FeishuChannel', () => {
       expect(wsMock.start).not.toHaveBeenCalled();
     });
 
+    // 【補足】SDK の start() が解決すれば connect() も完了し、onReady コールバックの到着までは待たないこと。
     it('resolves after the SDK start promise without waiting for onReady', async () => {
       const channel = createChannel();
       mockSuccessfulTokenFetch();
@@ -3868,6 +4089,7 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】disconnect で WebSocket・重複排除タイマー・未回答の質問カードをすべて後始末すること。
   describe('disconnect', () => {
     it('closes wsClient on disconnect', () => {
       const channel = createChannel();
@@ -3910,6 +4132,7 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】リッチテキスト（post）内の at ノード（メンション）が "@名前" に変換されること。名前が無ければ省く。
   describe('extractContent: post at-node mentions', () => {
     it('extracts @mention user_name from post at nodes', () => {
       const channel = createChannel();
@@ -3955,7 +4178,10 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】停止ボタン処理でエージェントの取り消しが失敗した場合や、停止後のカード更新が失敗した場合の挙動。
   describe('onCardAction: cancelSession failure', () => {
+    // 【補足】取り消しが失敗（requestActivePromptCancellation が false。テスト名の throws とは異なり例外ではなく
+    // false を返すモック）なら「停止失败，请重试」を表示し、stopped は立てないこと（実行は続いているため）。
     it('shows stop failure status when cancelSession throws', async () => {
       const bridge = createMockBridge();
       const config = createConfig();
@@ -3969,6 +4195,7 @@ describe('FeishuChannel', () => {
       ).requestActivePromptCancellation = vi.fn().mockResolvedValue(false);
 
       // Set up botOpenId and card state
+      // botOpenId とカードの状態を用意する
       (channel as unknown as Record<string, unknown>)['botOpenId'] = 'bot_123';
 
       const cardSessions = getPrivateMethod<
@@ -3996,6 +4223,7 @@ describe('FeishuChannel', () => {
       msgToSenderName.set('inbound_1', '@sender');
 
       // Set up session mapping so cancelSession is actually called
+      // セッションの対応を登録し、cancelSession が実際に呼ばれるようにする
       const sessionToInboundMsg = getPrivateMethod<Map<string, string>>(
         channel,
         'sessionToInboundMsg',
@@ -4003,6 +4231,7 @@ describe('FeishuChannel', () => {
       sessionToInboundMsg.set('session_1', 'inbound_1');
 
       // Mock updateCard to capture the text
+      // updateCard をモックして渡された本文を記録する
       const updateCardSpy = vi.fn().mockResolvedValue(true);
       (channel as unknown as Record<string, unknown>)['updateCard'] =
         updateCardSpy;
@@ -4018,6 +4247,7 @@ describe('FeishuChannel', () => {
       });
 
       // Wait for the fire-and-forget handleStop to complete
+      // 投げっぱなし（fire-and-forget）の handleStop が終わるのを待つ
       await new Promise((r) => setTimeout(r, 50));
 
       expect(updateCardSpy).toHaveBeenCalled();
@@ -4025,9 +4255,11 @@ describe('FeishuChannel', () => {
       const cardText = updateCardSpy.mock.calls[0][1] as string;
       expect(cardText).not.toContain('已失败，请重试');
       // A failed cancel must not mark the card stopped — the run continues.
+      // 取り消しに失敗したらカードを停止済みにしてはならない — 実行は続いている。
       expect(cardSessions.get('inbound_1')?.['stopped']).toBe(false);
     });
 
+    // 【補足】空のカードを停止して更新が失敗した場合、代わりに通常メッセージで "---" 区切り + 状態ラベルを送ること。
     it('uses divider status shape when stopped empty-card fallback sends a message', async () => {
       const bridge = createMockBridge();
       const config = createConfig();
@@ -4090,6 +4322,8 @@ describe('FeishuChannel', () => {
       });
     });
 
+    // 【補足】間引き（throttle）されたストリーミング更新の PATCH が通信中なら、停止の PATCH はその完了を待つこと。
+    // 待たないと飛書側で古いストリーミング内容が後から適用され、停止表示が上書きされてしまう。
     it('awaits an in-flight streaming PATCH before the stop patch', async () => {
       vi.useFakeTimers();
       try {
@@ -4147,6 +4381,8 @@ describe('FeishuChannel', () => {
           'session_1',
         );
         // Fire the throttled callback; its streaming PATCH stays in flight.
+        // 間引きタイマーのコールバックを発火させる。そのストリーミング PATCH は通信中のまま止めておく。
+        // 【補足】CARD_UPDATE_INTERVAL_MS（1,500ms）進めると、間引かれていた更新が実行される。
         await vi.advanceTimersByTimeAsync(1_500);
         expect(updateCard).toHaveBeenCalledTimes(1);
 
@@ -4163,6 +4399,7 @@ describe('FeishuChannel', () => {
         });
         await vi.advanceTimersByTimeAsync(0);
         // The stop patch must not start while the streaming PATCH flies.
+        // ストリーミング PATCH が通信中の間は、停止の PATCH を始めてはならない。
         expect(updateCard).toHaveBeenCalledTimes(1);
 
         resolveStreaming(true);
@@ -4177,6 +4414,8 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】deleteCard: 飛書のメッセージ（カード）を DELETE API で削除する。カードの更新に失敗したとき、
+  // 壊れたカードを消して通常メッセージで送り直す補償処理で使われる。成功/失敗を boolean で返す。
   describe('deleteCard', () => {
     it('returns true on successful deletion', async () => {
       const channel = createChannel();
@@ -4186,6 +4425,7 @@ describe('FeishuChannel', () => {
       vi.spyOn(global, 'fetch').mockImplementation(fetchMock);
 
       // Provide a valid token
+      // 有効なトークンを用意する
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
         token: 'test_token',
         expiresAt: Date.now() + 3600_000,
@@ -4206,6 +4446,7 @@ describe('FeishuChannel', () => {
     it('returns false when token is unavailable', async () => {
       const channel = createChannel();
       // No token cache and getTenantAccessToken will fail
+      // トークンのキャッシュが無く、getTenantAccessToken も失敗する状況
       const fetchMock = vi
         .fn()
         .mockResolvedValue(
@@ -4240,6 +4481,7 @@ describe('FeishuChannel', () => {
       expect(result).toBe(false);
     });
 
+    // 【補足】401 はトークンが無効になった合図なので、キャッシュを捨てて次回の呼び出しで取り直させること。
     it('clears token cache on 401', async () => {
       const channel = createChannel();
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
@@ -4262,11 +4504,20 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】質問カード（エージェントからユーザーへの質問フォーム）用の低レベル送信/更新ヘルパー
+  // sendInteractiveCard（POST で新規送信）と patchInteractiveCard（PATCH で更新）の検証。
+  // ストリーミング出力カードも同じヘルパーを使うこと、本物の FeishuQuestionCardController
+  // （question-card-controller.ts）との配線、送信失敗時のフォールバック、270 秒での有効期限切れも確認する。
   describe('question card native helpers', () => {
     // The transport tests spy on global.fetch / process.stderr.write; restore
     // them so no spy leaks into later tests in the file.
+    // 日本語
+    // このグループの通信テストは global.fetch や process.stderr.write をスパイするので、
+    // 後続のテストにスパイが漏れないよう毎回元に戻す。
     afterEach(() => vi.restoreAllMocks());
 
+    // 【補足】質問カード表示に必要なユーザー入力リクエストのコンテキストを作る。onSettled はリスナーを登録し、
+    // 解除関数を返す（イベント購読の典型的なパターン）。respond はユーザーの回答をエージェントへ返す関数のモック。
     function createWiringContext(requestId: string) {
       const listeners = new Set<(reason: UserInputSettlementReason) => void>();
       const respond = vi.fn().mockResolvedValue(true);
@@ -4300,6 +4551,7 @@ describe('FeishuChannel', () => {
       return { context, respond };
     }
 
+    // 【補足】チャネル内部の本物の質問カードコントローラーを取り出すヘルパー。
     function getWiringController(channel: FeishuChannel) {
       return (
         channel as unknown as {
@@ -4348,6 +4600,8 @@ describe('FeishuChannel', () => {
       );
     });
 
+    // 【補足】トークンが取れない、HTTP エラー（401 ならトークンキャッシュも破棄）、message_id が無い応答は
+    // いずれも Promise を reject すること（呼び出し側のコントローラーが失敗を検知してフォールバックできるように）。
     it('rejects interactive-card delivery without an access token', async () => {
       const channel = createChannel();
       Object.assign(channel as unknown as Record<string, unknown>, {
@@ -4450,6 +4704,8 @@ describe('FeishuChannel', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】message_id が飛書の ID 形式（FEISHU_ID_RE）に合わない場合は、URL に埋め込む前に弾き fetch しないこと
+    // （パスの改ざん（path injection）防止）。
     it('rejects card patches for invalid message ids without fetching', async () => {
       const channel = createChannel();
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
@@ -4468,6 +4724,8 @@ describe('FeishuChannel', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
+    // 【補足】ストリーミング出力カードの作成/更新も共通ヘルパーを通ること。更新中のカードには「停止」ボタンがあり、
+    // 最終更新（finished=true）では状態ラベル「已完成」を表示し、停止ボタンを消すこと。
     it('keeps streaming cards on the generic send and patch paths', async () => {
       const channel = createChannel();
       const sendInteractiveCard = vi.fn().mockResolvedValue('om_stream');
@@ -4526,6 +4784,8 @@ describe('FeishuChannel', () => {
       expect(finalCard).not.toContain('停止');
     });
 
+    // 【補足】共通ヘルパーが reject に変わっても、createStreamingCard は従来どおり { success: false } を返し、
+    // エラーを stderr に記録すること（呼び出し側の互換性を保つ）。
     it('preserves streaming-card failure reporting around the rejecting helper', async () => {
       const channel = createChannel();
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
@@ -4559,6 +4819,10 @@ describe('FeishuChannel', () => {
       // constructor wiring seams (sendCard -> sendInteractiveCard, patchCard
       // -> patchInteractiveCard) are exercised by no other test. Keep the real
       // controller and mock only fetch.
+      // 日本語
+      // 他のルーティングのテストはすべて questionCardController をモックに置き換えているので、
+      // コンストラクタでの配線の継ぎ目（sendCard -> sendInteractiveCard、patchCard -> patchInteractiveCard）は
+      // 他のどのテストでも実行されない。ここでは本物のコントローラーを使い、fetch だけをモックする。
       const channel = createChannel();
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
         token: 'tenant-token',
@@ -4599,6 +4863,10 @@ describe('FeishuChannel', () => {
       controller.dispose();
       // Drain the dispose-time terminal projection on the mock so the PATCH
       // can never reach the real network once the spy is restored.
+      // 日本語
+      // dispose 時の終了状態の投影（PATCH）をモック上で流し切っておく。
+      // こうしないと、スパイを元に戻した後にその PATCH が実ネットワークへ届く可能性がある。
+      // 【補足】dispose では未回答の質問カードを「已过期（期限切れ）」表示に更新する。
       await new Promise((resolve) => setTimeout(resolve, 0));
 
       expect(fetchSpy).toHaveBeenCalledTimes(2);
@@ -4616,6 +4884,8 @@ describe('FeishuChannel', () => {
       expect(JSON.stringify(JSON.parse(patchBody.content))).toContain('已过期');
     });
 
+    // 【補足】質問カードの送信が失敗したら、エージェントには「取り消し（cancelled）」を返し、
+    // 代わりに「互动问题卡片投递失败（質問カードの配信に失敗）」という通知カードを送ること。
     it('wires the delivery-failure fallback through the real send path', async () => {
       const channel = createChannel();
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
@@ -4650,6 +4920,9 @@ describe('FeishuChannel', () => {
       expect(fallbackCard).toContain('Which region?');
     });
 
+    // 【補足】質問カードは 270 秒で期限切れになり、エージェントへ cancelled を返してカードを PATCH で更新すること。
+    // 偽タイマーで 269,999ms までは何も起きず、1ms 進めた瞬間に期限切れになる境界を確認する。
+    // 【推測】飛書のカードコールバックの有効期間（約 5 分）より少し短く設定していると思われる。
     it('wires the 270s question expiry through the real controller', async () => {
       vi.useFakeTimers();
       try {
@@ -4690,18 +4963,24 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】通常送信（sendMessage）と能動送信（proactive send: ループや定期実行の結果を自分から送る）の検証。
+  // 能動送信の失敗は disposition で分類される: 'transient'（一時的。再試行の価値あり: 5xx やネットワーク障害）と
+  // 'permanent'（恒久的。再試行しても無駄: 403 など）。呼び出し側はこれで再試行するかを決める。
   describe('sendMessage: token failure logging', () => {
+    // 【補足】通常の sendMessage はトークンが無いとログを出して何もせず終わる（例外にしない）。
     it('logs and returns early when token is unavailable', async () => {
       const channel = createChannel();
       const stderrSpy = vi
         .spyOn(process.stderr, 'write')
         .mockImplementation(() => true);
       // The token refresh must never reach the real Feishu endpoint.
+      // トークン更新処理が本物の飛書エンドポイントへ到達しないようにする。
       const fetchSpy = vi
         .spyOn(global, 'fetch')
         .mockResolvedValue(new Response(null, { status: 500 }));
 
       // No token available
+      // トークンが取得できない状態
       await channel.sendMessage('oc_chat_id', 'hello');
 
       expect(stderrSpy).toHaveBeenCalledWith(
@@ -4711,12 +4990,14 @@ describe('FeishuChannel', () => {
       fetchSpy.mockRestore();
     });
 
+    // 【補足】一方、能動送信はトークンが無いと reject すること（呼び出し側が失敗を知り、再試行できるように）。
     it('rejects proactive sends when token is unavailable', async () => {
       const channel = createTestableChannel();
       const stderrSpy = vi
         .spyOn(process.stderr, 'write')
         .mockImplementation(() => true);
       // The token refresh must never reach the real Feishu endpoint.
+      // トークン更新処理が本物の飛書エンドポイントへ到達しないようにする。
       const fetchSpy = vi
         .spyOn(global, 'fetch')
         .mockResolvedValue(new Response(null, { status: 500 }));
@@ -4830,6 +5111,8 @@ describe('FeishuChannel', () => {
       fetchSpy.mockRestore();
     });
 
+    // 【補足】帰属ラベル（sourceLabel）に含まれる "<at ...>" のような飛書のメンション記法を HTML エスケープし、
+    // 意図しない人へのメンション（通知）が発生しないようにすること。
     it('neutralizes Feishu mention markup in attributed messages', async () => {
       const channel = createTestableChannel();
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
@@ -4854,6 +5137,7 @@ describe('FeishuChannel', () => {
       fetchSpy.mockRestore();
     });
 
+    // 【補足】宛先の種類が chat ならグループ ID（chat_id）、user ならユーザー ID（open_id）として送ること。
     it('maps typed chat and user deliveries to Feishu receive ID types', async () => {
       const channel = createTestableChannel();
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
@@ -4881,6 +5165,8 @@ describe('FeishuChannel', () => {
       );
     });
 
+    // 【補足】ネットワーク例外のメッセージ（'socket token=secret'）をそのまま出さず、汎用の 'network error' にすること
+    // （エラーメッセージ経由の秘密情報の漏えいを防ぐ）。
     it('classifies proactive network failures as transient', async () => {
       const channel = createTestableChannel();
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
@@ -4926,7 +5212,12 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】プロンプト終了（onPromptEnd）・ライフサイクルイベント・応答境界（response boundary）での
+  // エラー回復と出力カード最終化の分岐を検証する。カードが作れなかった、途中で失敗した、取り消されたなど
+  // どの経路でも、ユーザーに結果（または失敗）が見える形で残ることが目的。
   describe('onPromptEnd: error recovery branches', () => {
+    // 【補足】実行（run）が終わったら、その runId の未回答の質問カードを無効化すること。ユーザーの取り消しなら
+    // 'cancelled'、それ以外の終了（完了・失敗・dropped）は 'expired'。runId の無いイベントや 'started' は無視する。
     it('cancels question cards for the exact terminal run even without output-card state', () => {
       const channel = createChannel();
       const cancelRun = vi.fn();
@@ -4982,6 +5273,7 @@ describe('FeishuChannel', () => {
       expect(cancelRun).toHaveBeenCalledWith('run-dropped', 'expired');
     });
 
+    // 【補足】最初の応答チャンクが来る前（カード未作成）に失敗しても、「已失败（失敗しました）」をメッセージで伝えること。
     it('keeps a local card state so failures before the first chunk stay visible', async () => {
       const channel = createChannel();
       const sendMessage = vi.fn().mockResolvedValue(undefined);
@@ -5032,6 +5324,7 @@ describe('FeishuChannel', () => {
       );
     });
 
+    // 【補足】カード作成に失敗し本文も無い場合は「出错了（エラーが発生しました）」系のメッセージを送ること。
     it('sends error fallback when card creation failed and no accumulated text', async () => {
       const channel = createChannel();
       (channel as unknown as Record<string, unknown>)['botOpenId'] = 'bot_123';
@@ -5068,12 +5361,14 @@ describe('FeishuChannel', () => {
       await onPromptEnd('oc_chat_id', 'session_1');
 
       // Should send error fallback message
+      // エラー時のフォールバックメッセージが送られるはず
       expect(sendMessageSpy).toHaveBeenCalledWith(
         'oc_chat_id',
         expect.stringContaining('出错了'),
       );
     });
 
+    // 【補足】カード作成に失敗しても蓄積済みの応答テキストがあれば、通常メッセージとして送ること。
     it('sends accumulated text via sendMessage when card creation failed', async () => {
       const channel = createChannel();
       (channel as unknown as Record<string, unknown>)['botOpenId'] = 'bot_123';
@@ -5115,6 +5410,8 @@ describe('FeishuChannel', () => {
       );
     });
 
+    // 【補足】応答境界（1 つの応答が終わり次の応答に移る区切り。例: ツール呼び出しの前後）で蓄積テキストを消すこと。
+    // 消さないと次の応答に前の応答の内容が混ざって表示される。
     it('clears accumulated card text at response boundary', () => {
       const channel = createChannel();
       const cardSessions = getPrivateMethod<
@@ -5137,6 +5434,7 @@ describe('FeishuChannel', () => {
       expect(cardSessions.get('inbound_1')?.accumulatedText).toBe('');
     });
 
+    // 【補足】応答境界では保留中の間引き更新タイマーも取り消すこと（古いテキストでの更新を防ぐ）。
     it('cancels pending card updates at response boundary', () => {
       vi.useFakeTimers();
       try {
@@ -5175,6 +5473,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】出力セグメントが 'response_boundary' で終わった場合は onResponseBoundary と同じ処理をし、
+    // 消す前のテキストを boundaryText に退避すること（その直後に質問が来たときの最終化で使う）。
     it('forwards response_boundary segment ends and snapshots the cleared text', async () => {
       const channel = createChannel();
       const cardSessions = getPrivateMethod<
@@ -5215,6 +5515,8 @@ describe('FeishuChannel', () => {
       });
     });
 
+    // 【補足】ここから 3 件: ライフサイクルイベント（failed / cancelled）で記録した終了状態が、
+    // onPromptEnd でのカード最終化のラベル（已失败 / 已取消）に反映されること。最初に来た終了状態を優先する。
     it('records failed lifecycle state for prompt-end card finalization', async () => {
       const channel = createChannel();
       const cardSessions = getPrivateMethod<Map<string, unknown>>(
@@ -5308,6 +5610,9 @@ describe('FeishuChannel', () => {
       expect(updateCard.mock.calls[0]![4]).toBe('已取消');
     });
 
+    // 【補足】completed の後に cancelled が来るなど終了イベントが矛盾したら、最初の状態（已完成）を保ち、
+    // 矛盾を stderr に警告すること。`satisfies` は「この値が型に適合するか検査するが、推論された型はそのまま保つ」
+    // TypeScript の演算子（Java には相当する構文がない）。
     it('keeps the first terminal lifecycle state for prompt-end card finalization', async () => {
       const channel = createChannel();
       const stderr = vi
@@ -5370,6 +5675,8 @@ describe('FeishuChannel', () => {
       stderr.mockRestore();
     });
 
+    // 【補足】ライフサイクルイベントに messageId が無い場合でも、sessionId → 受信メッセージ ID の対応から
+    // 対象カードを見つけて終了状態を記録すること。
     it('resolves the card via sessionToInboundMsg when the event has no messageId', async () => {
       const channel = createChannel();
       const cardSessions = getPrivateMethod<Map<string, unknown>>(
@@ -5418,6 +5725,7 @@ describe('FeishuChannel', () => {
       expect(updateCard.mock.calls[0]![4]).toBe('已取消');
     });
 
+    // 【補足】停止ボタンの取り消し処理中（cancelling=true）にプロンプトが終わったら、取消（已取消）として確定すること。
     it('treats prompt-end during stop cancellation as cancelled', async () => {
       const channel = createChannel();
       const cardSessions = getPrivateMethod<Map<string, unknown>>(
@@ -5450,6 +5758,11 @@ describe('FeishuChannel', () => {
       expect(updateCard.mock.calls[0]![4]).toBe('已取消');
     });
 
+    // 【補足】ここから 3 件: カード作成 API が未完了（createStreamingCard の Promise が未解決）のうちに
+    // プロンプトが終わった場合、後から作成が完了した時点で、そのカードを正しい終了状態（失敗/取消/完了）で
+    // 確定すること。誤って「已停止生成（停止）」と表示しないことを確認する。
+    // 手順: 1) onPromptStart 2) onResponseChunk でカード作成開始（未完了のまま） 3) ライフサイクルイベント
+    // 4) onPromptEnd 5) カード作成を完了させる → updateCard が終了ラベル付きで 1 回呼ばれる。
     it('finalizes creating cards as failed instead of stopped after prompt end', async () => {
       const channel = createChannel();
       let resolveCreateCard:
@@ -5724,7 +6037,10 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】onResponseComplete（応答全体の完了通知）での出力カードの最終化の検証。
+  // 停止済みカードの後始末、完了ラベル、通信中の更新との順序保証、停止との競合、文字数上限などを確認する。
   describe('onResponseComplete: stopped card cleanup', () => {
+    // 【補足】すでに停止済みのカードは停止処理側が担当しているので、完了処理は何も送らず状態だけ片付けること。
     it('cleans up and returns early when card was stopped', async () => {
       const channel = createChannel();
       (channel as unknown as Record<string, unknown>)['botOpenId'] = 'bot_123';
@@ -5761,8 +6077,10 @@ describe('FeishuChannel', () => {
       await onResponseComplete('oc_chat_id', 'full response', 'session_1');
 
       // Should NOT call sendMessage — the stop handler owns the card
+      // sendMessage を呼んではならない — カードは停止処理（stop handler）の担当
       expect(sendMessageSpy).not.toHaveBeenCalled();
       // Card session should be cleaned up
+      // カードセッションは片付けられているはず
       expect(cardSessions.has('inbound_1')).toBe(false);
     });
 
@@ -5803,6 +6121,7 @@ describe('FeishuChannel', () => {
       expect(updateCard.mock.calls[0]![4]).toBe('已完成');
     });
 
+    // 【補足】停止ボタンのケースと同様に、通信中のストリーミング PATCH が終わってから完了の PATCH を送ること。
     it('awaits an in-flight throttled streaming PATCH before the completion patch', async () => {
       vi.useFakeTimers();
       try {
@@ -5845,6 +6164,7 @@ describe('FeishuChannel', () => {
           'session_1',
         );
         // Fire the throttled callback; its streaming PATCH stays in flight.
+        // 間引きタイマーのコールバックを発火させる。そのストリーミング PATCH は通信中のまま止めておく。
         await vi.advanceTimersByTimeAsync(1_500);
         expect(updateCard).toHaveBeenCalledTimes(1);
 
@@ -5858,6 +6178,7 @@ describe('FeishuChannel', () => {
         );
         await Promise.resolve();
         // The completion patch must not start while the streaming PATCH flies.
+        // ストリーミング PATCH が通信中の間は、完了の PATCH を始めてはならない。
         expect(updateCard).toHaveBeenCalledTimes(1);
 
         resolveStreaming(true);
@@ -5872,6 +6193,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】カード作成タイマー（0ms）が発火する前に完了通知が来ても、カード作成を待ってからそのカードを確定すること。
+    // 待ちがタイムアウトしてカードを諦め、通常テキスト送信に「格下げ（demote）」してはいけない。
     it('lets the pending creation timer complete instead of demoting to plain text', async () => {
       vi.useFakeTimers();
       try {
@@ -5914,6 +6237,10 @@ describe('FeishuChannel', () => {
         // Completion lands in the same burst, before the 0ms creation timer
         // fires. The busy-wait must be released by the creation, not time
         // out into a plain-text demotion.
+        // 日本語
+        // 完了通知は同じ一連の処理の中で、0ms のカード作成タイマーが発火する前に届く。
+        // ビジーウェイト（busy-wait: 作成完了を待つループ）はカード作成によって解放されるべきで、
+        // タイムアウトして通常テキストへ格下げされてはならない。
         const completing = getPrivateMethod<
           (chatId: string, fullText: string, sessionId: string) => Promise<void>
         >(channel, 'onResponseComplete').call(
@@ -5936,6 +6263,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】完了の最終更新が通信中に停止ボタンが押された場合、最後に「已停止生成」で上書きし、
+    // 「已完成」が残らないこと（ユーザーの停止操作を優先する）。
     it('keeps stop status when user stops during final card update', async () => {
       const channel = createChannel();
       const sessionToInboundMsg = getPrivateMethod<Map<string, string>>(
@@ -6020,6 +6349,8 @@ describe('FeishuChannel', () => {
       expect(stoppedCard).not.toContain('已完成');
     });
 
+    // 【補足】停止カードの更新に失敗して新しいメッセージで送り直すとき、@送信者 の接頭辞（atPrefix）が
+    // 帰属ラベルより前に 1 回だけ入り、ラベル内の Markdown 記号（_ や *）がエスケープされること。
     it('keeps the sender mention before attribution in stopped-card fallback', async () => {
       const channel = createChannel();
       (channel as unknown as Record<string, unknown>)['tokenCache'] = {
@@ -6069,6 +6400,8 @@ describe('FeishuChannel', () => {
       expect(content.match(/<at id=ou_sender><\/at>/g)).toHaveLength(1);
     });
 
+    // 【補足】最終化の途中で停止が失敗したら、カードは実行中のまま（stopped=false）にし、
+    // その後の完了で通常どおり「已完成」で確定すること。
     it('keeps the card running when cancellation fails mid-finalization', async () => {
       const channel = createChannel();
       const sessionToInboundMsg = getPrivateMethod<Map<string, string>>(
@@ -6109,6 +6442,7 @@ describe('FeishuChannel', () => {
       ).requestActivePromptCancellation = vi.fn().mockResolvedValue(false);
 
       // Stop clicked, but the cancel RPC fails — the run continues.
+      // 停止が押されたが、取り消しの RPC（遠隔呼び出し）が失敗する — 実行は続く。
       getPrivateMethod<(data: Record<string, unknown>) => boolean>(
         channel,
         'onCardAction',
@@ -6128,6 +6462,7 @@ describe('FeishuChannel', () => {
       expect(cardSessions.get('inbound_1')?.['stopped']).toBe(false);
 
       // The run then completes: the response must still land on the card.
+      // その後実行が完了する: 応答はそれでもカードに反映されなければならない。
       await getPrivateMethod<
         (chatId: string, fullText: string, sessionId: string) => Promise<void>
       >(channel, 'onResponseComplete').call(
@@ -6144,6 +6479,8 @@ describe('FeishuChannel', () => {
       expect(cardSessions.has('inbound_1')).toBe(false);
     });
 
+    // 【補足】本文が長すぎる場合、末尾に付く状態ラベル（"\n\n---\n*已完成*"）の分の文字数を先に確保してから
+    // 切り詰めること。確保しないとラベルを付けた時点でカードの上限（20,000 文字）を超えてしまう。
     it('reserves final card space for the completed status label', async () => {
       const channel = createChannel();
       const sessionToInboundMsg = getPrivateMethod<Map<string, string>>(
@@ -6187,11 +6524,17 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】Webhook モード（HTTP サーバーで飛書のイベントを受ける方式）の JSON 解析エラーのテスト。
   describe('webhook: JSON parse error logging', () => {
     it('logs error message on malformed JSON body', async () => {
       // This test verifies the fix is in place by checking the source code
       // contains the error capture. A full integration test would require
       // starting an HTTP server.
+      // 日本語
+      // このテストは、エラーを捕捉する処理がソースコードに含まれていることを確かめて、修正が入っていることを検証する。
+      // 完全な結合テストには HTTP サーバーの起動が必要になる。
+      // 【注意: 実装との差異】実際にはソースコードの中身は確認しておらず、connectWebhook がメソッドとして
+      // 存在することしか検証していない（下のコメントのとおり）。
       const channel = createChannel();
       const connectWebhook = getPrivateMethod<
         (
@@ -6202,11 +6545,18 @@ describe('FeishuChannel', () => {
       >(channel, 'connectWebhook').bind(channel);
 
       // Just verify the method exists and is callable
+      // メソッドが存在し呼び出せることだけを確認する
       expect(typeof connectWebhook).toBe('function');
     });
   });
 
+  // 【補足】質問（入力リクエスト）の前後での出力カードの受け渡し（handoff）の検証。
+  // 基本方針: 質問カードを表示する前に、それまでの出力カードを最終化（PATCH で「已完成」）してから質問を出す。
+  // 停止ボタン・間引き更新・カード作成中・切り詰めなど、非同期処理が絡む競合状態ごとに正しい順序を確認する。
+  // 偽タイマー（vi.useFakeTimers）と未解決の Promise（resolveXxx を後で呼ぶ）で「通信中」の状態を作っている。
   describe('question flow output-card handoff', () => {
+    // 【補足】応答境界（response_boundary）で先にセグメントが閉じても、質問の前にカードを最終化し、
+    // その最終 PATCH が完了するまで質問カードの表示（present）を待つこと（invocationCallOrder で呼び出し順を確認）。
     it('finalizes a streamed card before a question when the boundary closed the segment first', async () => {
       vi.useFakeTimers();
       try {
@@ -6279,6 +6629,8 @@ describe('FeishuChannel', () => {
 
         // The final patch is still in flight: the question must wait for it,
         // not merely start after it.
+        // 日本語
+        // 最終パッチはまだ通信中: 質問は最終パッチの「開始後」ではなく「完了」まで待たなければならない。
         expect(updateCard).toHaveBeenCalledTimes(1);
         expect(present).not.toHaveBeenCalled();
 
@@ -6311,6 +6663,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】質問コンテキストに precedingSegmentId（直前のセグメントは質問のために閉じ済み）がある場合は、
+    // 既にその処理で受け渡し済みなので、ここでは出力カードの状態に触らないこと。
     it('keeps an active output-card session when a preceding segment closed for the request', async () => {
       const channel = createChannel();
       const present = vi.fn().mockResolvedValue({ kind: 'presented' });
@@ -6348,6 +6702,8 @@ describe('FeishuChannel', () => {
       expect(present).toHaveBeenCalledWith(context);
     });
 
+    // 【補足】質問で出力カードを手放した後に実行が失敗しても、失敗（已失败）をメッセージで伝え、
+    // 「OnIt」リアクションを外すこと。
     it('surfaces a post-answer failure after the output card was released', async () => {
       const channel = createChannel();
       const sendMessage = vi.fn().mockResolvedValue(undefined);
@@ -6413,6 +6769,8 @@ describe('FeishuChannel', () => {
       expect(removeReaction).toHaveBeenCalledWith('inbound_1', 'OnIt');
     });
 
+    // 【補足】カード作成タイマーが発火する前に質問が来て作成を放棄（abandoned）した場合、作成は行われず、
+    // 回答後の出力に必要な補助 Map（質問・送信者情報など）は残ること。
     it('keeps auxiliary maps when an abandoned creation never starts', async () => {
       vi.useFakeTimers();
       try {
@@ -6488,12 +6846,16 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】作成中（creating）のまま 60 秒経ったカードは定期掃除で消される。回答待ちの時間でこの
+    // タイムアウトが誤って発動しないよう、回答後にカード作成を始めた時刻を基準（lastUpdateAt）にすること。
     it('anchors the creating-timeout at post-answer card creation start', async () => {
       vi.useFakeTimers();
       try {
         const channel = createChannel();
         // Never resolves: the pre-question creation stays in flight so the
         // clock can advance past it without side effects.
+        // 日本語
+        // 決して解決しない: 質問前のカード作成を通信中のままにしておき、副作用なしに時計を進められるようにする。
         const createStreamingCard = vi
           .fn()
           .mockReturnValue(new Promise(() => {}));
@@ -6527,6 +6889,9 @@ describe('FeishuChannel', () => {
         );
         // Thinking time before the question arrives. This fires the pending
         // creation timer, which suspends on the unresolved delivery promise.
+        // 日本語
+        // 質問が来るまでの思考時間。これで保留中のカード作成タイマーが発火し、
+        // そのタイマーは解決しない配信 Promise の上で停止（await のまま）する。
         vi.advanceTimersByTime(5 * 60 * 1000);
         await getPrivateMethod<
           (
@@ -6548,6 +6913,9 @@ describe('FeishuChannel', () => {
         >(channel, 'cardSessions');
         // The released entry's timestamp is refreshed at release time — now
         // the only satisfiable value because the clock has advanced.
+        // 日本語
+        // 手放した（release した）エントリのタイムスタンプは手放した時点で更新される —
+        // 時計が進んでいるので、満たせる値はこれしかない。
         expect(cardSessions.get('inbound_1')?.lastUpdateAt).toBe(
           startedAt + 5 * 60 * 1000,
         );
@@ -6555,6 +6923,9 @@ describe('FeishuChannel', () => {
 
         // The user takes longer than the sweep's 60s creating-timeout to
         // answer; the first post-answer chunk restarts card creation.
+        // 日本語
+        // ユーザーが回答に、掃除処理の 60 秒の creating タイムアウトより長い時間をかける。
+        // 回答後の最初のチャンクでカード作成が再開される。
         vi.advanceTimersByTime(90_000);
         getPrivateMethod<
           (chatId: string, chunk: string, sessionId: string) => void
@@ -6573,6 +6944,7 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】質問による最終化では、予約済みの間引き更新タイマーを解除し、最終 PATCH の後に古い更新が走らないこと。
     it('blocks the throttled update before the input-request final patch', async () => {
       vi.useFakeTimers();
       try {
@@ -6598,6 +6970,7 @@ describe('FeishuChannel', () => {
         ).set('session_1', 'inbound_1');
 
         // onResponseChunk arms the throttled streaming update timer.
+        // onResponseChunk が間引きストリーミング更新のタイマーを仕掛ける。
         getPrivateMethod<
           (chatId: string, chunk: string, sessionId: string) => void
         >(channel, 'onResponseChunk').call(
@@ -6629,12 +7002,14 @@ describe('FeishuChannel', () => {
         expect(updateCard).toHaveBeenCalledTimes(1);
         await vi.runAllTimersAsync();
         // The cleared throttled callback must never race the final patch.
+        // 解除された間引きコールバックが最終パッチと競合することは決してあってはならない。
         expect(updateCard).toHaveBeenCalledTimes(1);
       } finally {
         vi.useRealTimers();
       }
     });
 
+    // 【補足】通信中のストリーミング PATCH がある場合、質問時の最終 PATCH はその完了を待ってから送ること。
     it('awaits an in-flight throttled streaming PATCH before the final patch', async () => {
       vi.useFakeTimers();
       try {
@@ -6677,6 +7052,7 @@ describe('FeishuChannel', () => {
           'session_1',
         );
         // Fire the throttled callback; its streaming PATCH stays in flight.
+        // 間引きタイマーのコールバックを発火させる。そのストリーミング PATCH は通信中のまま止めておく。
         await vi.advanceTimersByTimeAsync(1_500);
         expect(updateCard).toHaveBeenCalledTimes(1);
         expect(updateCard.mock.calls[0]?.[2]).toBe(false);
@@ -6697,6 +7073,7 @@ describe('FeishuChannel', () => {
         );
         await Promise.resolve();
         // The final patch must not start while the streaming PATCH is flying.
+        // ストリーミング PATCH が通信中の間は、最終パッチを始めてはならない。
         expect(updateCard).toHaveBeenCalledTimes(1);
 
         resolveStreaming(true);
@@ -6710,6 +7087,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】停止の取り消し処理中に質問が来たら、出力カードは停止処理に任せ、質問側では最終化しないこと。
+    // 取り消しが完了すると停止処理がカードを「已停止生成」で確定する。
     it('leaves the output card to the stop flow when stop is in flight before a question', async () => {
       const channel = createChannel();
       let resolveCancel!: (ok: boolean) => void;
@@ -6756,6 +7135,7 @@ describe('FeishuChannel', () => {
       );
 
       // Stop clicked; the cancel RPC is still in flight (cancelling only).
+      // 停止が押された。取り消しの RPC はまだ通信中（cancelling が立っているだけ）。
       getPrivateMethod<(data: Record<string, unknown>) => boolean>(
         channel,
         'onCardAction',
@@ -6770,6 +7150,7 @@ describe('FeishuChannel', () => {
       expect(cardSessions.get('inbound_1')?.['cancelling']).toBe(true);
 
       // The input request must not finalize the card over the pending stop.
+      // 入力リクエストは、保留中の停止を上書きする形でカードを最終化してはならない。
       await getPrivateMethod<
         (
           chatId: string,
@@ -6797,6 +7178,7 @@ describe('FeishuChannel', () => {
       expect(updateCard.mock.calls[0]?.[4]).toBe('已停止生成');
     });
 
+    // 【補足】質問の前に停止が完了していたら、質問時に完了の PATCH も本文の再送もしないこと（二重表示を防ぐ）。
     it('does not re-deliver stopped content when Stop settled before the input request', async () => {
       const channel = createChannel();
       (
@@ -6867,10 +7249,13 @@ describe('FeishuChannel', () => {
 
       // No completion patch and no plain-message re-delivery of content the
       // stopped card already shows.
+      // 日本語
+      // 完了の PATCH も、停止済みカードに既に表示されている内容の通常メッセージでの再送も行わない。
       expect(updateCard).toHaveBeenCalledTimes(1);
       expect(sendMessage).not.toHaveBeenCalled();
     });
 
+    // 【補足】質問時の最終化が通信中の PATCH を待っている間に停止が完了した場合、最終表示は「已停止生成」になること。
     it('renders the stop label when Stop settles during input-request finalization', async () => {
       const channel = createChannel();
       let resolveDrain!: () => void;
@@ -6933,6 +7318,7 @@ describe('FeishuChannel', () => {
       expect(updateCard).not.toHaveBeenCalled();
 
       // Stop settles while finalization drains the in-flight streaming PATCH.
+      // 最終化処理が通信中のストリーミング PATCH を待っている（drain している）間に、停止が完了する。
       getPrivateMethod<(data: Record<string, unknown>) => boolean>(
         channel,
         'onCardAction',
@@ -6957,6 +7343,7 @@ describe('FeishuChannel', () => {
       expect(cardSessions.has('inbound_1')).toBe(false);
     });
 
+    // 【補足】最終 PATCH の完了待ちの間に停止が完了した場合も、PATCH 後の再確認で「已停止生成」に更新し直すこと。
     it('renders the stop label when Stop settles during the final patch await', async () => {
       const channel = createChannel();
       let resolveFinalPatch!: (ok: boolean) => void;
@@ -7019,6 +7406,9 @@ describe('FeishuChannel', () => {
 
       // Stop settles while the final patch is in flight; handleStop defers
       // to the finalizer's post-patch recheck because the card is finalizing.
+      // 日本語
+      // 最終パッチが通信中に停止が完了する。カードは最終化中なので、handleStop は
+      // 最終化処理側のパッチ後の再確認（post-patch recheck）に処理を委ねる。
       getPrivateMethod<(data: Record<string, unknown>) => boolean>(
         channel,
         'onCardAction',
@@ -7043,6 +7433,8 @@ describe('FeishuChannel', () => {
       expect(cardSessions.has('inbound_1')).toBe(false);
     });
 
+    // 【補足】PATCH が詰まっている（stalled）間に間引きタイマーが何度発火しても、PATCH を溜め込まず、
+    // 詰まりが解消したら最新の内容で 1 回だけ追加実行（trailing run）すること（updateQueued フラグの検証）。
     it('coalesces throttled updates queued behind a stalled PATCH', async () => {
       vi.useFakeTimers();
       try {
@@ -7081,10 +7473,12 @@ describe('FeishuChannel', () => {
         >(channel, 'onResponseChunk');
         chunk.call(channel, 'oc_chat_id', 'chunk-1', 'session_1');
         // Fire the throttled callback; its PATCH stalls in flight.
+        // 間引きタイマーのコールバックを発火させる。その PATCH は通信中のまま詰まる。
         await vi.advanceTimersByTimeAsync(1_500);
         expect(updateCard).toHaveBeenCalledTimes(1);
 
         // Later timer fires coalesce instead of queueing a PATCH burst.
+        // 後続のタイマー発火は、PATCH を連続でキューに積むのではなく 1 回分にまとめられる（coalesce）。
         chunk.call(channel, 'oc_chat_id', 'chunk-2', 'session_1');
         await vi.advanceTimersByTimeAsync(1_500);
         chunk.call(channel, 'oc_chat_id', 'chunk-3', 'session_1');
@@ -7095,6 +7489,7 @@ describe('FeishuChannel', () => {
         await vi.advanceTimersByTimeAsync(0);
 
         // Exactly one trailing run carries the latest buffer.
+        // 最新のバッファを載せた後続実行（trailing run）がちょうど 1 回だけ行われる。
         expect(updateCard).toHaveBeenCalledTimes(2);
         expect(updateCard.mock.calls[1]?.[1]).toContain('chunk-3');
       } finally {
@@ -7102,6 +7497,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】まとめられた後続実行が残っていても、最終化が始まったら破棄し、最終 PATCH の後に
+    // 最終でない PATCH が飛ばないこと。
     it('drops the coalesced trailing run when finalization drains the chain', async () => {
       vi.useFakeTimers();
       try {
@@ -7140,16 +7537,19 @@ describe('FeishuChannel', () => {
         >(channel, 'onResponseChunk');
         chunk.call(channel, 'oc_chat_id', 'chunk-1', 'session_1');
         // Fire the throttled callback; its PATCH stalls in flight.
+        // 間引きタイマーのコールバックを発火させる。その PATCH は通信中のまま詰まる。
         await vi.advanceTimersByTimeAsync(1_500);
         expect(updateCard).toHaveBeenCalledTimes(1);
 
         // A later timer fire coalesces behind the stalled PATCH.
+        // 後続のタイマー発火は、詰まった PATCH の後ろに 1 回分としてまとめられる。
         chunk.call(channel, 'oc_chat_id', 'chunk-2', 'session_1');
         await vi.advanceTimersByTimeAsync(1_500);
         expect(cardSessions.get('inbound_1')?.['updateQueued']).toBe(true);
         expect(updateCard).toHaveBeenCalledTimes(1);
 
         // Finalization drains the chain before the final patch.
+        // 最終化処理は、最終パッチの前にチェーンを流し切る（drain）。
         const finalizing = getPrivateMethod<
           (
             chatId: string,
@@ -7172,6 +7572,9 @@ describe('FeishuChannel', () => {
 
         // Stalled PATCH + final patch only: the entry guard stops the
         // coalesced trailing run from emitting a non-final PATCH.
+        // 日本語
+        // 詰まっていた PATCH と最終パッチの 2 回だけ: 入口のガードが、まとめられた後続実行による
+        // 最終でない PATCH の送信を止める。
         expect(updateCard).toHaveBeenCalledTimes(2);
         expect(updateCard.mock.calls[1]?.[2]).toBe(true);
         expect(updateCard.mock.calls[1]?.[4]).toBe('已完成');
@@ -7180,6 +7583,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】質問時の最終 PATCH が通信中に実行が取り消された場合、その終了状態（已取消）を手放した後の
+    // カード状態に引き継ぎ、onPromptEnd で正しく「已取消」と伝えること。
     it('carries a concurrent terminal status into the released card entry', async () => {
       const channel = createChannel();
       let resolveFinalization!: (ok: boolean) => void;
@@ -7229,6 +7634,7 @@ describe('FeishuChannel', () => {
       await vi.waitFor(() => expect(updateCard).toHaveBeenCalledTimes(1));
 
       // The run terminates while the finalization patch is in flight.
+      // 最終化のパッチが通信中に、実行が終了する。
       getPrivateMethod<(event: ChannelTaskLifecycleEvent) => void>(
         channel,
         'onTaskLifecycle',
@@ -7260,6 +7666,8 @@ describe('FeishuChannel', () => {
       );
     });
 
+    // 【補足】カード作成の HTTP が通信中に質問が来た場合、後から作成されたカード（om_late）は不要なので削除し、
+    // 更新はしないこと。補助 Map は回答後のために残す。
     it('deletes a late card when the input request lands mid-creation', async () => {
       vi.useFakeTimers();
       try {
@@ -7314,6 +7722,7 @@ describe('FeishuChannel', () => {
           'session_1',
         );
         // Fire the creation timer; the HTTP create stays pending.
+        // カード作成タイマーを発火させる。HTTP の作成リクエストは保留のまま。
         await vi.advanceTimersByTimeAsync(0);
         expect(createStreamingCard).toHaveBeenCalledOnce();
 
@@ -7333,6 +7742,7 @@ describe('FeishuChannel', () => {
         );
 
         // The late creation resolves after the release.
+        // 手放した後に、遅れていたカード作成が完了する。
         resolveCreate({ messageId: 'om_late', success: true });
         await vi.advanceTimersByTimeAsync(0);
 
@@ -7364,6 +7774,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】放棄（abandoned）済みのカード作成タイマーが遅れて発火しても、cleanupCard を呼ばず
+    // 補助 Map を残すこと（消すと回答後の出力で送信者情報などが失われる）。
     it('skips cleanup when an abandoned creation timer fires late', async () => {
       vi.useFakeTimers();
       try {
@@ -7373,6 +7785,9 @@ describe('FeishuChannel', () => {
           createStreamingCard,
           // The 0ms creation timer fires while the finalization else branch
           // awaits sendMessage, before releaseOutputCard runs.
+          // 日本語
+          // 0ms のカード作成タイマーは、最終化処理の else 分岐が sendMessage を await している間、
+          // releaseOutputCard が走る前に発火する。
           sendMessage: vi.fn().mockImplementation(async () => {
             await vi.advanceTimersByTimeAsync(0);
           }),
@@ -7426,6 +7841,9 @@ describe('FeishuChannel', () => {
 
         // The pending creation timer fires after the abandoned mark; the
         // guard must skip cleanupCard so the auxiliary maps survive.
+        // 日本語
+        // 保留中の作成タイマーは放棄マークの後に発火する。ガードによって cleanupCard が
+        // スキップされ、補助 Map が生き残らなければならない。
         await vi.advanceTimersByTimeAsync(0);
 
         expect(createStreamingCard).not.toHaveBeenCalled();
@@ -7455,6 +7873,8 @@ describe('FeishuChannel', () => {
       }
     });
 
+    // 【補足】ここから 3 件: カードの文字数上限（20,000 文字）を超える本文の切り詰め。
+    // 古い先頭部分を捨てて末尾（最新の出力）を残し、「内容过长，已截断早期内容（長すぎるため前半を省略）」を付ける。
     it('truncates oversized input-request card finalization', async () => {
       const channel = createChannel();
       const updateCard = vi.fn().mockResolvedValue(true);
@@ -7498,10 +7918,14 @@ describe('FeishuChannel', () => {
       expect(finalText.endsWith(marker)).toBe(true);
       // Truncation keeps the tail: the head marker is dropped, the tail
       // marker survives immediately before the truncation note.
+      // 日本語
+      // 切り詰めでは末尾を残す: 先頭の目印（HEAD）は捨てられ、末尾の目印（TAIL）は切り詰め通知の直前に残る。
       expect(finalText).not.toContain('HEAD');
       expect(finalText.slice(0, -marker.length).endsWith('TAIL')).toBe(true);
     });
 
+    // 【補足】残した末尾にコードブロックの区切り（```）が奇数個あると Markdown が崩れるので、先頭に ``` を補う。
+    // その補った分も含めて上限を超えないこと。
     it('keeps the card cap when fence rebalancing prepends a fence', async () => {
       const channel = createChannel();
       const updateCard = vi.fn().mockResolvedValue(true);
@@ -7518,6 +7942,9 @@ describe('FeishuChannel', () => {
         stopped: false,
         // Oversized body whose kept tail carries a single (odd) code fence,
         // forcing the '```\n' rebalance prepend.
+        // 日本語
+        // 上限を超える本文で、残される末尾にコードフェンス（```）が 1 つ（奇数個）だけ含まれるため、
+        // バランスを取るための '```\n' の先頭追加が強制される。
         accumulatedText: 'x'.repeat(20_500) + '\n```\n' + 'y'.repeat(500),
         lastUpdateAt: Date.now(),
       });
@@ -7547,6 +7974,8 @@ describe('FeishuChannel', () => {
       expect(finalText).toContain('内容过长，已截断早期内容');
     });
 
+    // 【補足】本物のカード更新経路（runThrottledCardUpdate → カード JSON 組み立て → patchInteractiveCard）を通しても、
+    // 切り詰め通知・帰属ラベル・「运行中...（実行中）」がそれぞれ 1 回だけ表示されること（重複付与の退行防止）。
     it('renders one truncation marker through the real card update path', async () => {
       const channel = createChannel();
       const patchInteractiveCard = vi.fn().mockResolvedValue(true);
@@ -7592,12 +8021,18 @@ describe('FeishuChannel', () => {
     });
   });
 
+  // 【補足】補助 Map（msgToQuestion・msgToSenderName・msgToSenderId）の寿命の検証。
+  // collect モード（複数メッセージをまとめてから処理するモード）ではカードセッションが作られないことがあるが、
+  // その場合も補助 Map を消してはいけない（後でカードを作るときに必要）。
   describe('auxiliary map lifecycle', () => {
     it('preserves auxiliary maps after handleInbound when no card session exists', () => {
       const channel = createChannel();
 
       // Simulate the state after processMessage populates maps but
       // handleInbound (collect mode) didn't create a card session
+      // 日本語
+      // processMessage が Map に値を入れたが、handleInbound（collect モード）がカードセッションを
+      // 作らなかった後の状態を模擬する
       const msgToQuestion = getPrivateMethod<Map<string, string>>(
         channel,
         'msgToQuestion',
@@ -7616,12 +8051,16 @@ describe('FeishuChannel', () => {
       );
 
       // Populate auxiliary maps (as processMessage would)
+      // 補助 Map に値を入れる（processMessage が行うのと同じように）
       msgToQuestion.set('msg_collect', 'question?');
       msgToSenderName.set('msg_collect', '@sender');
       msgToSenderId.set('msg_collect', 'user_123');
       // No cardSession for msg_collect (collect mode)
+      // msg_collect のカードセッションは無い（collect モード）
 
       // Verify maps are intact (the old code would have deleted them here)
+      // Map が残っていることを確認する（以前のコードではここで削除されていた）
+      // 【補足】実装の処理を呼ばずに状態を作って確認しているだけなので、事実上「回帰の記録」としてのテスト。
       expect(msgToQuestion.has('msg_collect')).toBe(true);
       expect(msgToSenderName.has('msg_collect')).toBe(true);
       expect(msgToSenderId.has('msg_collect')).toBe(true);

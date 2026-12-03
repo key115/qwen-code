@@ -25,16 +25,32 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SSH_WORKSPACE_SCRIPT } from './ssh-workspace-script.js';
 import { arePermissionBitsEnforced } from '../test-utils/permission-bits.js';
 
+// 【補足】このファイルの役割: SSH_WORKSPACE_SCRIPT（ssh-workspace-script.ts に文字列として埋め込まれた
+// Python スクリプト）を、実際に python3 で実行して動作を検証する結合テスト。
+// 本番では ssh-workspace.ts の SshWorkspaceClient がこのスクリプトを `python3 -c` でリモートホスト上で実行し、
+// stdin に { root, operation, params } の JSON を送り、stdout から JSON 応答を受け取る。
+// このテストでは ssh を介さず、ローカルの一時ディレクトリを「リモートのワークスペース root」に見立てて
+// 直接 python3 を起動する。検証対象は read/write/list/glob/grep/execute 等の各操作の結果形式、
+// ワークスペース外への脱出（../ やシンボリックリンク）防止、.gitignore/.qwenignore の尊重、
+// サイズ上限、接続断時のリモートプロセス停止など、セキュリティと正確性に関わる挙動。
+
+// 【補足】スクリプトが返す応答の形。ok=true なら result に結果、ok=false なら error に code/message が入る。
 interface Reply {
   ok: boolean;
   result?: unknown;
   error?: { code: string; message: string };
 }
 
-/** The exact reply shapes for a success and for a failure with `code`. */
+/** The exact reply shapes for a success and for a failure with `code`. （成功時の応答と、`code` 付き失敗時の応答の正確な形） */
+// 【補足】期待値を短く書くためのヘルパー。failure は message を含めないので、toMatchObject と組み合わせて
+// 「code が一致すること」だけを検証する（toEqual だと message 不一致で失敗する）。
 const success = (result: unknown) => ({ ok: true, result });
 const failure = (code: string) => ({ ok: false, error: { code } });
 
+// 【補足】Windows ではスキップ（スクリプトは POSIX 系のリモートホストを前提とし、シンボリックリンクや
+// パーミッションビット、プロセスグループなどの検証が成立しないため）。
+// 各テストで新しい一時ディレクトリを作り、realpathSync で実体パスに正規化してから root とする
+// （macOS の /tmp → /private/tmp のようなリンクがあると、スクリプトが返す正規化パスと比較できないため）。
 describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
   let root: string;
   beforeEach(() => {
@@ -42,6 +58,10 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+  // 【補足】1 回のファイル操作要求を同期実行するヘルパー。spawnSync で python3 -c <スクリプト> を起動し、
+  // stdin に JSON 要求を渡して stdout の JSON 応答を返す。
+  // env はテストごとに環境変数（PATH や GIT_DIR）を差し替えるため、script は改変版スクリプトを注入するために使う。
+  // stderr が空・終了コード 0 であることも毎回確認する（エラーも必ず JSON 応答で返すという契約の検証）。
   function request(
     operation: string,
     params: Record<string, unknown> = {},
@@ -61,7 +81,10 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     return JSON.parse(child.stdout) as Reply;
   }
 
-  /** Runs `execute` to completion; `frames()` parses its output after the caller's own checks. */
+  /** Runs `execute` to completion; `frames()` parses its output after the caller's own checks. （`execute` 操作を完了まで実行する。`frames()` は呼び出し側が自分の検証を済ませた後で出力を解析する） */
+  // 【補足】execute の出力は 1 行 1 JSON の「フレーム」列（出力断片 { stream, data } と最後の終了フレーム）。
+  // frames を関数にして遅延評価にしているのは、出力が JSON でなかった場合でも先に status 等を検証できるようにするため。
+  // `...(cond && { timeout })` は条件が真のときだけプロパティを追加する TypeScript/JS の定番イディオム。
   function runExecute(params: Record<string, unknown>, timeout?: number) {
     const child = spawnSync('python3', ['-c', SSH_WORKSPACE_SCRIPT], {
       input: JSON.stringify({ root, operation: 'execute', params }),
@@ -76,11 +99,19 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     return { child, frames };
   }
 
+  // 【補足】出力フレームの Base64 データを復号して連結し、1 つの文字列に戻す。
   const decode = (frames: Array<{ data: string }>) =>
     frames
       .map((frame) => Buffer.from(frame.data, 'base64').toString())
       .join('');
 
+  // 【補足】基本の読み書きを検証する。
+  // 1. probe は正規化済みの root を返す。
+  // 2. read は BOM（﻿）や CRLF を勝手に除去・変換せず、そのままの内容とバイト数、sha256 ハッシュを返す。
+  // 3. write の expectedHash（楽観的ロック）: 読んだ時のハッシュと現在の内容が一致すれば置換でき、
+  //    既存ファイルのパーミッション（0o700）も維持される。
+  // 4. 置換後に古いハッシュで再度書くと 'hash_mismatch' で拒否され、内容は変わらない
+  //    （他者がファイルを変更していた場合に上書きしてしまう事故を防ぐ）。
   it('probes the remote root and preserves UTF-8 BOM and CRLF in reads and conditional writes', () => {
     expect(request('probe')).toEqual(success({ directory: root }));
     const content = '\uFEFF你好\r\nsecond\r\n';
@@ -118,6 +149,9 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     expect(readFileSync(join(root, 'script.sh'), 'utf8')).toBe('changed\r\n');
   });
 
+  // 【補足】mode: 'create'（新規作成）の検証。新規ファイルは所有者のみ読み書き可（0o600）で作られ、
+  // 既に存在すれば 'file_already_exists'。mode: 'replace' で expectedHash なしは 'invalid_argument'
+  // （ハッシュ確認なしの上書きは許可しない）。
   it('creates private files atomically and rejects overwrite through create mode', () => {
     expect(request('mkdir', { path: 'a/b', recursive: true }).ok).toBe(true);
     expect(
@@ -132,6 +166,11 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     ).toMatchObject(failure('invalid_argument'));
   });
 
+  // 【補足】ワークスペース外へのアクセス防止の検証（read/write 両方）。
+  // - '../outside' や絶対パス '/etc/passwd' → 'path_outside_workspace'
+  // - ファイルへのシンボリックリンク 'link'、ディレクトリリンクを経由する 'directory-link/safe' → 'symlink_escape'
+  //   （リンク先が root 内でも、リンクを辿ること自体を禁止している）
+  // 書き込みが全て拒否され 'safe' の内容が変わらないこと、stat ではリンク自体を 'symlink' として報告することも確認。
   it('rejects traversal and symbolic links for both reads and writes', () => {
     writeFileSync(join(root, 'safe'), 'original');
     symlinkSync(join(root, 'safe'), join(root, 'link'));
@@ -152,6 +191,12 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
   });
 
+  // 【補足】バイナリ読み込み（readBytes）の検証。
+  // - data（Base64）で書いたバイナリを、範囲指定なしで読むとハッシュ付きで返る。
+  // - offset/maxBytes で一部の範囲（ウィンドウ）だけを読むと、その範囲のデータと「ファイル全体の」サイズが返る。
+  //   部分読みではファイル全体のハッシュを計算しないので hash は含まれない（toEqual で厳密に確認）。
+  // - 負の offset は 'invalid_argument'。
+  // - テキスト読み込み（read）では NUL を含むファイルは 'binary_file'、UTF-8 でないファイルは 'unsupported_encoding'。
   it('returns bounded byte windows with the full file size and hash', () => {
     const bytes = Buffer.from([0, 255, 1, 2, 3]);
     expect(
@@ -184,6 +229,9 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
   });
 
+  // 【補足】テキスト読み込みの上限（16MiB）を 1 バイト超えるファイルは、途中まで読んだ内容を返すのではなく
+  // 'file_too_large' で失敗すること、存在しないファイルは 'path_not_found' になることを確認する。
+  // （ここでは root 内の絶対パスを渡しているので、root 内の絶対パスは許可されることも暗に検証している）
   it('enforces the file size limit without returning partial text as complete', () => {
     const file = join(root, 'large');
     writeFileSync(file, Buffer.alloc(16 * 1024 * 1024 + 1));
@@ -195,6 +243,14 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
   });
 
+  // 【補足】glob/grep が ignore ルールを守ることの検証。
+  // 1. .gitignore の ignored.txt と .qwenignore の secret.txt を、あえて `git add --force` で追跡対象にする。
+  //    それでも検索結果から除外されること（「追跡済みなら表示」ではなく ignore ルールを優先）。
+  // 2. core.fsmonitor に「実行されたら印のファイルを作る」スクリプトを設定し、検索時に git が
+  //    リポジトリ設定由来の外部プログラムを実行しないこと（最後の fsmonitor-ran が存在しない）を確認する。
+  //    リモートの悪意あるリポジトリ設定で任意コード実行されるのを防ぐセキュリティ検証。
+  // 3. 環境変数 GIT_DIR が不正な場所を指していても、それに影響されず同じ結果になる。
+  // 4. grep の limit / caseSensitive / path 指定、結果が上限で切れたときの truncated: true。
   it('honors Git and Qwen ignore rules, including tracked files, and bounds search results', () => {
     execFileSync('git', ['init', '-q', root]);
     mkdirSync(join(root, 'src'));
@@ -258,6 +314,13 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     expect(existsSync(join(root, 'fsmonitor-ran'))).toBe(false);
   });
 
+  // 【補足】追加の ignore ファイルの扱いをファイル名ごとに検証する。
+  // - .qwenignore で first.txt を除外し、追加 ignore ファイルで `!first.txt`（除外の取り消し）と second.txt の除外を書く。
+  //   結果に first.txt が戻らないこと＝ .qwenignore の除外は他のファイルで打ち消せないこと、second.txt も除外されることを確認。
+  // - .agentignore/.aiignore は既定で読まれるので options 不要。それ以外は ignoreFiles で明示する
+  //   （'./.cursorignore' や '.config/./ignore' のような冗長な表記も正規化されて効くこと）。
+  // - 最後に .git と .qwenignore を消すと（git なしで ignore を正しく解釈できないため）、
+  //   黙って不完全な結果を返さず 'unsupported_ignore' で失敗することを確認する。
   it.each([
     '.agentignore',
     '.aiignore',
@@ -298,6 +361,11 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     },
   );
 
+  // 【補足】gitUntrackedStats（未追跡ファイルの追加行数を集計する操作。差分表示用）の検証。
+  // - 'text' は 8 バイトだが maxBytes: 6 で途中までしか読まない → 2 行、truncated: true。
+  // - バイナリ、シンボリックリンク（リンク先は辿らない）、存在しないファイルはすべて isBinary: true・0 行扱い。
+  // - ワークスペース外のパスは 'path_outside_workspace'。
+  // - maxLines: 1 を指定すると、内容の先頭 1 行（lines）も返す。
   it('collects bounded Git untracked statistics in one request without following links', () => {
     writeFileSync(join(root, 'text'), 'one\ntwo\n');
     writeFileSync(join(root, 'binary'), Buffer.from([0, 1, 2]));
@@ -325,6 +393,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
   });
 
+  // 【補足】glob は更新日時の新しい順に並べてから件数上限（limit）を適用する。utimesSync で
+  // a.txt を古く、z.txt を新しく設定し、limit: 1 で z.txt だけが返る（名前順なら a.txt になる）ことを確認。
   it('sorts glob matches by modification time before applying the result limit', () => {
     writeFileSync(join(root, 'a.txt'), 'older');
     writeFileSync(join(root, 'z.txt'), 'newer');
@@ -335,6 +405,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
   });
 
+  // 【補足】list の maxEntries で先頭 N 件だけ返すこと、glob が maxResults: 50001 を受け付けることを確認する。
+  // 【推測】50001 は呼び出し側（ルート/ツール層）が「上限 50000 件を超えるか」を判定するために 1 件多く要求する値。
   it('returns the requested directory window and accepts the route glob truncation probe', () => {
     for (const name of ['a.txt', 'b.txt', 'c.txt'])
       writeFileSync(join(root, name), 'text');
@@ -349,6 +421,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     expect((result.result as { paths: string[] }).paths).toHaveLength(3);
   });
 
+  // 【補足】grep の path にファイルを直接指定したときも、glob フィルタ（*.txt）がそのファイル名に対して
+  // 正しく評価され、ヒットすることを確認する。
   it('matches a glob filter against an explicitly selected file name', () => {
     writeFileSync(join(root, 'visible.txt'), 'needle\n');
     expect(
@@ -362,6 +436,10 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
   });
 
+  // 【補足】サポートできない状況では明示的に失敗することの検証。
+  // - git リポジトリでないのに .gitignore がある → ignore を正しく適用できないので 'unsupported_ignore'
+  //   （secret が漏れた結果を返すより失敗する方が安全）。
+  // - ブレース展開 {a,b} のような未対応の glob 構文 → 'unsupported_pattern'。
   it('fails explicitly for unsupported ignore files and glob features', () => {
     writeFileSync(join(root, '.gitignore'), 'secret\n');
     writeFileSync(join(root, 'secret'), 'secret');
@@ -373,6 +451,9 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     ).toMatchObject(failure('unsupported_pattern'));
   });
 
+  // 【補足】execute の基本動作。シングルクォートを含むディレクトリ名でも正しく cd でき（文字列埋め込みで
+  // シェルが壊れない）、出力フレームを結合すると pwd と printf の出力になり、最後のフレームに
+  // コマンドの終了コード 7 が入ること。スクリプト自体（python3）は終了コード 0 で正常終了する点に注意。
   it('runs shell commands in a checked remote directory without interpolating the command', () => {
     mkdirSync(join(root, "quoted ' directory"));
     const run = runExecute({
@@ -387,6 +468,9 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
     expect(run.child.stderr).toBe('');
   });
+  // 【補足】コマンドが /bin/sh ではなく bash で実行されることの検証。[[ ]]、source、set -o pipefail、
+  // ブレース展開 {one,two} は bash 固有の構文。$0 が 'bash' になることも確認する。
+  // エージェント（LLM）にはシェルツールが Bash だと案内しているので、実行環境もそれに合わせる必要がある。
   it('executes the Bash syntax advertised to the agent', () => {
     const run = runExecute(
       {
@@ -403,6 +487,15 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     expect(output).toBe('bash\none\ntwo\n');
   });
 
+  // 【補足】接続断（ローカル側の ssh が死んだ状況）でリモートのプロセスグループ全体が止まることの検証。
+  // 手順:
+  // 1. スクリプトを非同期 spawn し、watchStdin: true 付きで execute を送る。コマンドは最初に自分の PID
+  //    （$$＝プロセスグループ ID）を group-pid に書き、started を作ってから 4 秒後に after-disconnect を作る。
+  // 2. started ができたら、stdin を閉じる（接続断の模擬）か、closeOutput=true なら stdout を破棄する（出力先の消失）。
+  // 3. スクリプトが 4 秒以内に終了し、さらに 4.5 秒経っても after-disconnect が作られない＝コマンドが止まったことを確認。
+  // パターン: 何も出力しない / 出力を /dev/null に向ける / SIGTERM を無視する子プロセス / 出力パイプ破断。
+  // finally では、失敗時に残ったプロセスをグループごと SIGKILL して後始末する（テスト環境を汚さないため）。
+  // 最後の 10_000 はこのテストのタイムアウト（ms）。
   it.each([
     ['silent', 'touch started; sleep 4; touch after-disconnect', false],
     [
@@ -463,7 +556,7 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
               try {
                 process.kill(-group, 'SIGKILL');
               } catch {
-                /* Already exited. */
+                /* Already exited. （既に終了している） */
               }
             }
           }
@@ -476,6 +569,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     10_000,
   );
 
+  // 【補足】名前付きパイプ（FIFO）は open すると書き手が現れるまでブロックする。list/stat では開かずに
+  // kind: 'other' と報告し、read は 'not_file' で拒否する（スクリプトがハングしないことの確認）。
   it('lists FIFOs without opening them and rejects reading one', () => {
     execFileSync('mkfifo', [join(root, 'pipe')]);
     expect(request('list')).toMatchObject(
@@ -489,6 +584,9 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
   });
 
+  // 【補足】createParents: true の新規作成では途中のディレクトリも作られ、そのパーミッションは
+  // 0o755 から umask を引いた値になる。親ディレクトリがシンボリックリンク経由の場合は 'symlink_escape' で拒否し、
+  // リンク先に何も作らないことを確認する。
   it('creates missing parents only for an approved create and refuses symlink parents', () => {
     expect(
       request('write', {
@@ -514,6 +612,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     expect(existsSync(join(root, 'new/escape'))).toBe(false);
   });
 
+  // 【補足】テキスト上限（16MiB）を超える 17MiB 地点のバイト範囲も readBytes なら読める（先頭から読まず
+  // シークする）こと、部分読みなので hash が付かない（toEqual で厳密比較）ことを確認する。
   it('seeks directly to byte windows beyond the text limit without a partial-file hash', () => {
     const offset = 17 * 1024 * 1024;
     writeFileSync(
@@ -530,6 +630,12 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
   });
 
+  // 【補足】PATH の先頭に偽の git ラッパーを置いて git の挙動を検証する。偽 git は:
+  // - 毎回 stderr に警告を出す → 警告がパス一覧に混入しないこと
+  // - `--others --ignored` が両方付いた呼び出し（無視された未追跡ファイルの全列挙。node_modules 等で巨大になる）
+  //   なら 99 で失敗する → スクリプトがそういう呼び出しをしないこと
+  // - それ以外は本物の git に委譲する（パスは '"'"' でシングルクォートをエスケープして埋め込む）
+  // 警告が出た場合は結果が不完全かもしれないので truncated: true になることも確認している。
   it('keeps Git warnings separate from paths and never expands ignored untracked trees', () => {
     execFileSync('git', ['init', '-q', root]);
     writeFileSync(join(root, '.gitignore'), 'node_modules/\n');
@@ -553,6 +659,7 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     ).toMatchObject(success({ text: 'visible.txt:1:needle', truncated: true }));
   });
 
+  // 【補足】glob は既定で大文字小文字を区別する（*.md は README.MD に一致しない）。caseSensitive: false で一致する。
   it('matches glob case when requested and preserves the default exact-case API', () => {
     writeFileSync(join(root, 'README.MD'), 'text');
     expect(request('glob', { pattern: '*.md' })).toMatchObject({
@@ -562,6 +669,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
       request('glob', { pattern: '*.md', caseSensitive: false }),
     ).toMatchObject({ result: { paths: [join(root, 'README.MD')] } });
   });
+  // 【補足】サブディレクトリの .qwenignore も有効であること。.gitignore で .qwenignore 自体が無視されていても
+  // （git の一覧に出てこなくても）ルールファイルとして読み込まれ、secret.txt が除外されることを確認する。
   it('honors a nested Qwen ignore file even when Git ignores that rule file', () => {
     execFileSync('git', ['init', '-q', root]);
     mkdirSync(join(root, 'nested'));
@@ -573,6 +682,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
       success({ paths: [join(root, 'nested/visible.txt')], truncated: false }),
     );
   });
+  // 【補足】list の ignore 処理。既定では無視対象（.git、node_modules、secret.txt）を一覧から除き、
+  // includeIgnored: true では全件を返しつつ無視対象に ignored: true の印を付ける。
   it('filters and marks ignored directory entries without descending ignored trees', () => {
     execFileSync('git', ['init', '-q', root]);
     writeFileSync(join(root, '.gitignore'), 'node_modules/\n');
@@ -596,6 +707,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     ).toEqual(['.git', 'node_modules', 'secret.txt']);
   });
 
+  // 【補足】git にはパス指定の特殊記法 pathspec magic（':(literal)' など）がある。ディレクトリ名が
+  // ':(literal)plain' でも git に特殊記法として解釈されず、文字どおりのディレクトリ名として扱われることを確認する。
   it.each(['plain', ':(literal)plain'])(
     'treats directory names literally when listing ignored entries: %s',
     (directory) => {
@@ -618,6 +731,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     },
   );
 
+  // 【補足】16MiB を超えるファイルの grep では、読めた範囲のヒット（1 行目の needle）は返しつつ、
+  // 残りを読み飛ばしたので truncated: true（結果が不完全）とすることを確認する。
   it('returns readable grep hits and marks a skipped tail as incomplete', () => {
     writeFileSync(
       join(root, 'a-large.txt'),
@@ -632,6 +747,9 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
   });
 
+  // 【補足】読み取り権限のないファイル/ディレクトリ（mode 0o000）があっても検索全体を失敗させず、
+  // 読めた結果を返して truncated: true にする。gitUntrackedStats では読めないファイルをバイナリ扱いにする。
+  // root ユーザー等でパーミッションが効かない環境ではスキップ。finally で権限を戻し、後片付け（rmSync）を可能にする。
   it.skipIf(!arePermissionBitsEnforced())(
     'keeps readable results when files and directories deny access',
     () => {
@@ -664,6 +782,11 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
       }
     },
   );
+  // 【補足】スクリプト文字列を置換して障害を注入するテスト。
+  // 1. 一時ファイルを本来の名前で公開する os.link の直前に fail('io_error') を挿入 → 'io_error' で失敗し、
+  //    一時ファイルが残らない（root が空）ことを確認。
+  // 2. os.fsync(fd) を EINVAL 例外に置換（ディレクトリの fsync 非対応のファイルシステムを模擬）→
+  //    書き込み自体は成功し、ファイルが正しく作られることを確認。
   it('removes temporary writes after publication fails and tolerates unsupported directory fsync', () => {
     const failedPublish = SSH_WORKSPACE_SCRIPT.replace(
       'os.link(temporary, name,',
@@ -694,6 +817,10 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     expect(readFileSync(join(root, 'file'), 'utf8')).toBe('value');
   });
 
+  // 【補足】全てのパス指定操作で '../outside' は 'path_outside_workspace'、途中にシンボリックリンクを
+  // 含む 'link/nested' は 'symlink_escape' で拒否されることを網羅的に確認する。
+  // 例外: gitUntrackedStats は集計用途なので、リンク経由のパスは失敗にせず「バイナリ・0 行」として扱う。
+  // 各操作が必要とする引数（path/paths/pattern/recursive）をまとめて渡している。
   it.each([
     'stat',
     'list',
@@ -727,6 +854,9 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     },
   );
 
+  // 【補足】root 自体がシンボリックリンク（alias）の場合の扱い。
+  // - probe（ワークスペース登録時の確認）ではリンクを解決した実体パスを返す → 以後はこの実体パスを root として使う想定。
+  // - それ以外の操作に alias のまま root を渡すと 'symlink_escape'。登録後にリンク先がすり替えられる攻撃を防ぐ。
   it('canonicalizes a selected root symlink at registration but rejects later symlink traversal', () => {
     const alias = root + '-alias';
     symlinkSync(root, alias);
@@ -746,6 +876,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
       rmSync(alias);
     }
   });
+  // 【補足】git update-index で mode 160000（サブモジュール/gitlink）のエントリを直接登録する。
+  // 検索はサブモジュール内に入らないので inside.txt は結果に出ないが、その分を「不完全」と示すため truncated: true になる。
   it('marks an omitted checked-out submodule as incomplete', () => {
     execFileSync('git', ['init', '-q', root]);
     mkdirSync(join(root, 'submodule'));
@@ -766,6 +898,8 @@ describe.skipIf(process.platform === 'win32')('SSH filesystem script', () => {
     );
   });
 
+  // 【補足】root が bare リポジトリ（作業ツリーのない git ディレクトリ）の場合、git の作業ツリー操作は失敗するが、
+  // それを検索失敗とせず普通のディレクトリとして検索することを確認する。
   it('searches a bare repository as a filesystem instead of misclassifying it as a Git failure', () => {
     execFileSync('git', ['init', '--bare', '-q', root]);
     writeFileSync(join(root, 'visible.txt'), 'needle');

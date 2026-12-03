@@ -8,6 +8,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import yargs from 'yargs';
 import type { ArgumentsCamelCase } from 'yargs';
 
+// 【補足】このファイルの役割: `qwen update` サブコマンド（packages/cli/src/commands/update.ts の
+// updateCommand）の単体テスト。
+// - 設定読み込み・更新チェック・インストール情報・スタンドアロン更新・標準出力/標準エラー出力・i18n を
+//   すべてモックに差し替え、handler() が「どの順で何を呼び、何を表示し、終了コードをどうするか」を検証する。
+// - 主な観点: (1) --target-version 指定時はレジストリ検索をせず指定版を入れる、(2) 不正なバージョン文字列は
+//   何もせず拒否し、端末制御文字（エスケープシーケンス）を出力に混ぜない、(3) 失敗時は process.exitCode=1。
+// - 後半の describe は yargs の引数定義（builder）が --target-version を正しく argv に載せるかを確認する。
+
+// 【補足】以下の vi.fn() はモック関数。vi.mock() のファクトリから参照されるため、
+// テスト対象モジュールを import する前にトップレベルで用意しておく。
+// resolveUpdateCommand / formatUpdateInstructions は本物に近い簡易実装を持たせ、
+// 「@latest を具体的なバージョンに置き換えた更新コマンドが表示されるか」を検証できるようにしている。
 const loadSettings = vi.fn();
 const checkForUpdatesDetailed = vi.fn();
 const getInstallationInfo = vi.fn();
@@ -43,6 +55,10 @@ const writeStderrLine = vi.fn();
 const initializeI18n = vi.fn();
 const resolveLanguageSetting = vi.fn((language?: string) => language || 'auto');
 
+// 【補足】モジュール差し替え。`async (importOriginal) => ({ ...await importOriginal(), x })` は
+// 「本物のモジュールを読み込んだうえで一部の関数だけモックに置き換える」部分モックの書き方。
+// i18n の t() はキー文字列の {{name}} を params で置換するだけの簡易版にし、
+// 翻訳ファイルに依存せず英語メッセージをそのまま検証できるようにしている。
 vi.mock('../config/settings.js', () => ({ loadSettings }));
 vi.mock('../ui/utils/updateCheck.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../ui/utils/updateCheck.js')>()),
@@ -73,6 +89,8 @@ vi.mock('../i18n/index.js', () => ({
     ),
 }));
 
+// 【補足】vi.mock() を登録した後で動的 import（トップレベル await）することで、
+// update.js が読み込む依存がすべてモック版になる。
 const { updateCommand } = await import('./update.js');
 
 // The ecs-qwen pool runs several jobs at once; under that contention these
@@ -90,6 +108,8 @@ const updateArgs: ArgumentsCamelCase<object> = {
   $0: 'qwen',
 };
 
+// 【補足】loadSettings() の戻り値を模したヘルパー。language は常に 'zh' にして、
+// handler が設定の言語で i18n を初期化することを検証できるようにしている。
 function settings(enableAutoUpdate?: boolean) {
   return {
     merged: {
@@ -98,6 +118,8 @@ function settings(enableAutoUpdate?: boolean) {
   };
 }
 
+// 【補足】updateCommand.handler() の振る舞いを検証するテスト群。
+// 既定状態（beforeEach）は「npm でグローバルインストールされた環境で、1.2.3 への更新がある」。
 describe('update command', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -116,6 +138,9 @@ describe('update command', () => {
     });
   });
 
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest 相当）。
+  // 正しい形式のバージョンを指定した場合、レジストリへの更新チェックを飛ばして
+  // その版を直接スタンドアロン更新に渡すこと、先頭の "v" は取り除かれることを確認する。
   it.each(['1.2.3', 'v1.2.3', '1.2.3-preview.1', '1.2.3-nightly.20260909'])(
     'installs exact version %s without discovery',
     async (version) => {
@@ -133,6 +158,9 @@ describe('update command', () => {
     },
   );
 
+  // 【補足】不正なバージョン指定（空文字、'latest' などのタグ、パス区切りを含む値、桁不足、
+  // 先頭ゼロ、クエリ文字列など）は、更新チェックやインストール情報の取得に進む前に拒否し、
+  // 終了コード 1 にすることを確認する。ユーザー入力をそのままダウンロード URL 等に使わせないための防御。
   it.each([
     '',
     'latest',
@@ -160,6 +188,12 @@ describe('update command', () => {
     },
   );
 
+  // 【補足】以下 4 件は、エラーメッセージにユーザー入力や外部由来の文字列を含めるときの無害化
+  // （update.ts の sanitizeUpdateEcho）を検証する。
+  // - 双方向テキスト制御文字（U+202E など。表示順を偽装できる）を除去する
+  // - 連続空白を 1 つにまとめる
+  // - 極端に長い入力は省略記号「…」付きで切り詰める
+  // - ダウンロード失敗のエラー文に含まれる端末制御シーケンスを除去する
   it('strips bidi-format characters from an echoed rejection', async () => {
     await updateCommand.handler({
       ...updateArgs,
@@ -208,6 +242,8 @@ describe('update command', () => {
     );
   });
 
+  // 【補足】更新もロールバックも失敗した長いエラーでも、切り詰めによって
+  // 利用者が自力で復旧するための「Manual recovery: mv ...」行が失われないことを確認する。
   it('keeps the manual recovery step in a long rollback failure', async () => {
     getInstallationInfo.mockReturnValue({
       isStandalone: true,
@@ -229,6 +265,9 @@ describe('update command', () => {
     expect(message).toContain('Manual recovery: mv');
   });
 
+  // 【補足】npm 等で入れた（CLI 自身が更新を管理しない）環境で特定版を指定された場合、
+  // 「npm install ...@latest」のような版を固定しない案内を出すと指定と違う版が入るため、
+  // 手動で指定版を入れるよう案内してエラー終了することを確認する。
   it('rejects an unmanaged exact target without suggesting an unpinned upgrade', async () => {
     await updateCommand.handler({ ...updateArgs, targetVersion: 'v1.2.3' });
     expect(checkForUpdatesDetailed).not.toHaveBeenCalled();
@@ -240,6 +279,10 @@ describe('update command', () => {
     expect(performStandaloneUpdate).not.toHaveBeenCalled();
   });
 
+  // 【補足】設定で自動更新（enableAutoUpdate）が無効でも、明示的に `qwen update` を実行した場合は
+  // 更新コマンドを案内すること、設定の言語で i18n が初期化されることを確認する。
+  // getInstallationInfo の第 2 引数は isAutoUpdateEnabled。`qwen update` は設定値ではなく常に true を渡し、
+  // 自動更新が有効なときと同じ案内（更新コマンド）を得る。
   it('prints the package-manager update command even when auto-update is disabled', async () => {
     loadSettings.mockReturnValue(settings(false));
 
@@ -339,6 +382,8 @@ describe('update command', () => {
     );
   });
 
+  // 【補足】'deferred' は実行中のバイナリをすぐ置き換えられない場合の結果で、
+  // セッション終了後に適用される旨を表示することを確認する。
   it('prints deferred message on standalone update', async () => {
     getInstallationInfo.mockReturnValue({
       isStandalone: true,
@@ -354,6 +399,8 @@ describe('update command', () => {
     );
   });
 
+  // 【補足】ここから 3 件は更新チェック結果（status: 'up-to-date' / 'error' / 'skipped'）ごとの分岐。
+  // いずれもインストール情報の取得まで進まないこと、失敗系は終了コード 1 になることを確認する。
   it('prints the current version when no update is available', async () => {
     checkForUpdatesDetailed.mockResolvedValue({
       status: 'up-to-date',
@@ -405,6 +452,8 @@ describe('update command argument parsing', () => {
   // instead of silently falling through to registry discovery.
   // 本番の config.ts と同じく yargs に .strict() を指定する。
   // --target-version が未定義の場合（ビルダーを外した、オプション名を変更したなど）は例外にし、黙ってレジストリでの検索に進まないことを確かめる。
+  // 【補足】handler を「受け取った argv を記録するだけ」の関数に差し替えたパーサーを作る。
+  // .fail(false) でエラー時に process.exit せず例外を投げさせ、.locale('en') でメッセージを英語に固定する。
   function capturingParser(received: { argv?: ArgumentsCamelCase<unknown> }) {
     return yargs([])
       .command({

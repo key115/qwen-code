@@ -12,6 +12,11 @@ import type {
 } from '@qwen-code/core';
 import type { SkillDisplayInfo } from '../components/SkillBrowser.js';
 
+// 【補足】このファイルの役割: /skills、/plugins、/hooks、/mcp などのコマンドで開く「一覧（ブラウザー）＋詳細」ダイアログと、
+// 設定読み込みエラーの詳細ダイアログの開閉状態をまとめて持つ React フック。
+// - 呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx（戻り値を UI の状態・操作として配る）。
+// - どのダイアログも「is〇〇Open（開いているか）」と「選択中の項目」、open/close 関数の組で構成される。
+//   close 時に選択中の項目も undefined に戻し、次に開いたとき前回の内容が残らないようにしている。
 export interface UseBrowserDialogsReturn {
   // Skill browser + detail view
   // スキル一覧と詳細画面。
@@ -121,6 +126,7 @@ export function useBrowserDialogs(): UseBrowserDialogsReturn {
     HookRegistryEntry | undefined
   >();
   const openHookBrowser = useCallback(() => setIsHookBrowserOpen(true), []);
+  // 【補足】フック一覧を閉じるときは、その上に重なっているフック設定ダイアログもまとめて閉じる。
   const closeHookBrowser = useCallback(() => {
     setIsHookBrowserOpen(false);
     setIsHookConfigDialogOpen(false);

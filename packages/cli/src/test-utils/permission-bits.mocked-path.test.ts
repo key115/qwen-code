@@ -14,6 +14,13 @@ import { arePermissionBitsEnforced } from './permission-bits.js';
 // must not break the probe into returning false via an inconclusive TypeError.
 // The probe resolves node:path outside vitest's module graph so chmod-gated
 // tests still run there instead of silently skipping.
+//
+// 日本語
+// node:path を自動モック（automock）するテストファイル（例: sessionService.test.ts）で、プローブが
+// 判定不能の TypeError を起こして false を返すようになってはならない。プローブは node:path を vitest の
+// モジュールグラフの外から解決するので、chmod 依存のテストはそこでも黙ってスキップされずに実行される。
+// 【補足】vi.mock('node:path') をファクトリ無しで呼ぶと全関数が undefined を返すモックになる。
+// プローブがこれを使うと path.join() が undefined を返し、mkdtempSync が TypeError で失敗してしまう。
 vi.mock('node:path');
 
 const nodeRequire = createRequire(import.meta.url);
@@ -21,6 +28,7 @@ const realFs = nodeRequire('node:fs') as typeof import('node:fs');
 const realOs = nodeRequire('node:os') as typeof import('node:os');
 const realPath = nodeRequire('node:path') as typeof import('node:path');
 
+// 【補足】テスト側で独立にカーネルの答え（期待値）を求めるための判定関数。
 function refusedWithEacces(attempt: () => unknown): boolean {
   try {
     attempt();
@@ -33,6 +41,7 @@ function refusedWithEacces(attempt: () => unknown): boolean {
 it.skipIf(process.platform === 'win32')(
   'answers for the kernel without going inconclusive while the test file mocks node:path',
   () => {
+    // 【補足】まず自動モックが効いている（join が undefined を返す）ことを確認する。
     expect(mockedPath.join('a', 'b')).toBeUndefined();
     expect(mockedPathDefault.join('a', 'b')).toBeUndefined();
 
@@ -50,6 +59,8 @@ it.skipIf(process.platform === 'win32')(
       realFs.rmSync(dir, { recursive: true, force: true });
     }
 
+    // 【補足】プローブの答えがカーネルと一致し、かつ「判定不能」の診断（[permission-bits] 行）が
+    // stderr に一切出ていないことを検証する。
     const stderrSpy = vi
       .spyOn(process.stderr, 'write')
       .mockImplementation(() => true);

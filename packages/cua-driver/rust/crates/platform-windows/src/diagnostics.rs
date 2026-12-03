@@ -38,6 +38,14 @@
 //! 利用者は RDP、コンソール、またはユーザーセッション内の
 //! スケジュール済みタスクなど、対話ログオンから実行し直せる。
 
+// 【補足】このファイルの役割:
+// - `cua-driver doctor`（packages/cua-driver/rust/crates/cua-driver/src/doctor.rs の
+//   `diag::desktop_state()`）が表示する「GUI を操作できる環境か」の診断値を集める。
+// - `interactive_desktop_check()` は cua-driver-sdk/src/runtime.rs から呼ばれ、
+//   対話デスクトップが無いプロセスがデスクトップ操作ランタイムの所有者になるのを拒否する。
+// - `current_session_id()` は serve.rs / launch_uwp.rs などで「セッション 0 なら機能を諦める」判定に使う。
+// - `#[cfg(target_os = "windows")]` は Java にはない条件付きコンパイルで、Windows 以外では
+//   ファイル末尾のスタブ版関数が代わりにコンパイルされる。
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HANDLE;
 #[cfg(target_os = "windows")]
@@ -55,6 +63,11 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 /// Snapshot of the desktop context visible to the calling process.
 ///
 /// 呼び出しプロセスから見えるデスクトップ環境のスナップショット。
+///
+/// 【補足】各フィールドは「値」と「取得失敗時のエラー文字列」の組で持つ
+/// （例: `thread_desktop_name` / `thread_desktop_error`）。Rust の `Option<T>` は
+/// Java の `Optional<T>` に近く、`None` は「取得できなかった」を表す。
+/// `foreground_hwnd` は前面ウィンドウのハンドル（HWND）を数値化したもので、無ければ `None`。
 #[derive(Debug, Clone)]
 pub struct DesktopState {
     pub session_id: Option<u32>,
@@ -78,10 +91,14 @@ impl DesktopState {
             .unwrap_or(false)
     }
 
+    /// 【補足】前面ウィンドウが取れたか。null ならロック画面や非対話環境の可能性がある。
     pub fn has_foreground_window(&self) -> bool {
         self.foreground_hwnd.is_some()
     }
 
+    /// 【補足】doctor 出力用に 1 行の要約文字列を作る。
+    /// 例: `session=2; window_station=attached; thread_desktop=Default; input_desktop=Default; foreground_hwnd=0x1a2b`。
+    /// 内部関数 `describe` は「名前があれば名前、無ければ error(...)、どちらも無ければ unknown」を返す。
     pub fn summary(&self) -> String {
         fn describe(name: &Option<String>, error: &Option<String>) -> String {
             match (name, error) {
@@ -137,6 +154,10 @@ pub fn current_session_id() -> Option<u32> {
     }
 }
 
+// 【補足】デスクトップハンドル（HDESK）から名前（通常は "Default"、ロック中/UAC 時は
+// "Winlogon" など）を取得する。Win32 は UTF-16 の文字列を返すので、u16 配列に受け取り、
+// 最初の NUL 文字までを `String::from_utf16_lossy` で Rust の文字列に変換する。
+// `unsafe` は Win32 API（FFI）を直接呼ぶため Rust の安全性検査の外にあることを示す。
 #[cfg(target_os = "windows")]
 unsafe fn desktop_name(handle: HDESK) -> Result<String, String> {
     let mut buf = vec![0u16; 256];
@@ -154,6 +175,14 @@ unsafe fn desktop_name(handle: HDESK) -> Result<String, String> {
     Ok(String::from_utf16_lossy(&buf[..end]))
 }
 
+// 【補足】現在のプロセス/スレッドのデスクトップ環境を一通り調べて `DesktopState` を作る。
+// 手順:
+//   1. セッション ID を取得（0 ならサービス用セッション）。
+//   2. GetProcessWindowStation でウィンドウステーションが接続されているか。
+//   3. GetThreadDesktop で現在スレッドが属するデスクトップ名を取得。
+//   4. OpenInputDesktop で「キーボード/マウス入力を受けている」デスクトップ名を取得し、ハンドルは閉じる。
+//   5. GetForegroundWindow で前面ウィンドウの有無を取得。
+// どの失敗も panic させず、エラー文字列としてフィールドに残す（doctor で原因を見せるため）。
 #[cfg(target_os = "windows")]
 pub fn desktop_state() -> DesktopState {
     unsafe {
@@ -241,6 +270,9 @@ pub fn interactive_desktop_check() -> Result<bool, String> {
     classify_interactive_desktop(&state)
 }
 
+// 【補足】判定ロジック本体を純粋関数として切り出したもの。実 API に依存しないため、
+// 下のテストで任意の `DesktopState` を組み立てて分類結果を検証できる。
+// セッション ID が不明（None）の場合も安全側に倒して Err（所有権を主張させない）にする。
 #[cfg(target_os = "windows")]
 fn classify_interactive_desktop(state: &DesktopState) -> Result<bool, String> {
     match state.session_id {
@@ -342,6 +374,10 @@ pub fn is_non_interactive_error(err: &str) -> bool {
         || lower.contains("not been initialized")
 }
 
+// 【補足】テストは Windows 上でのみコンパイル・実行される。
+// - session_zero_is_classified_as_runtime_unavailable: 判定関数が
+//   セッション 0 / 不明 を拒否し、ロック中（前面ウィンドウ無し）は Ok(false) で許容することを確認。
+// - 残り 2 つは実 API を呼ぶスモークテストで、CI（SYSTEM 実行）でも落ちないよう許容条件を持つ。
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;

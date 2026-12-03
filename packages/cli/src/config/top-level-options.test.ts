@@ -26,6 +26,11 @@ import { DEFAULT_COMMAND_OPTIONS } from './top-level-options.js';
 // ただし値や説明の文言だけがコアで変わると気付かず、
 // 古い `qwen --help` を出荷し得る。テストは起動時のコストに影響しないので、
 // コアを直接インポートして、コピーを実物と照合できる。
+//
+// 【補足】このファイルの役割: CLI の --approval-mode（ツール実行の承認モード）と --auth-type（認証方式）の
+// 選択肢・説明文が、core の定義（APPROVAL_MODES / APPROVAL_MODE_INFO / AuthType）と一致しているかを確認する同期テスト。
+// top-level-options.ts は起動を速くするため core を import せずに値を手書きでコピーしているので、
+// core 側の変更に追従し忘れると `qwen --help` の表示や受け付ける値が古くなる。それをここで検出する。
 describe('shared option definitions stay in sync with core', () => {
   it('mirrors core ApprovalMode values in the --approval-mode choices', () => {
     expect(DEFAULT_COMMAND_OPTIONS['approval-mode'].choices).toEqual(
@@ -33,6 +38,8 @@ describe('shared option definitions stay in sync with core', () => {
     );
   });
 
+  // 【補足】ヘルプ文は "Set the approval mode: <mode> (<説明>), ..." の形で組み立てられる。core 側の説明文の変更が
+  // CLI のヘルプにも反映されているかを、期待値を同じ規則で組み立てて比較する。
   it('mirrors core approval-mode descriptions in the --approval-mode help', () => {
     const expected = `Set the approval mode: ${APPROVAL_MODES.map(
       (mode) => `${mode} (${APPROVAL_MODE_INFO[mode].description})`,

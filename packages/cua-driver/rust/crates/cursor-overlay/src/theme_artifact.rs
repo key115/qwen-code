@@ -23,6 +23,24 @@ use std::{
 };
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Stroke, Transform};
 
+// 【補足】このファイルの役割:
+// - カーソルテーマの「コンパイル済み成果物（.cua-theme）」の形式定義・エンコード/デコード・検証、
+//   インストール済みテーマの保存場所の管理、そしてテーマを 1 フレーム描画する処理を担う。
+// - 設計の要点（セキュリティ）: オーバーレイは画面最前面に描く権限を持つプロセスで動くため、
+//   複雑で攻撃面の大きい形式（Lottie JSON、ZIP 等）は実行時に一切読まない。代わりに開発時に
+//   cursor-theme-cli（crates/cursor-theme-cli）で単純なベクター描画命令の列へ変換し、
+//   ここでは各種上限（サイズ・フレーム数・命令数・座標範囲）を厳しく検証してから使う。
+// - 主な呼び出し元: theme.rs の paint_default_theme_with_fill()（既定テーマの描画）、
+//   render_state.rs（SetTheme 時の load_installed_theme() とテーマの描画）、cursor-theme-cli（encode/install）。
+//
+// 【補足】.cua-theme のバイナリ構造（HEADER_LEN = 46 バイト + 圧縮データ）:
+//   [0..8)   マジック "CUATHEM3"（"CUATHEM2" は旧形式として拒否）
+//   [8..10)  成果物のバージョン（u16 リトルエンディアン、現在 3）
+//   [10..14) 展開後のデータ長（u32 リトルエンディアン）
+//   [14..46) 元ソース（.lottie）の SHA-256 ハッシュ
+//   [46..)   postcard（Rust 用のコンパクトなバイナリシリアライズ形式）で直列化した
+//            CompiledTheme を zstd 圧縮したもの
+// 以下の MAX_* 定数は、悪意ある/壊れたテーマでメモリや CPU を食い潰されないための上限。
 const MAGIC: &[u8; 8] = b"CUATHEM3";
 const LEGACY_MAGIC: &[u8; 8] = b"CUATHEM2";
 const HEADER_LEN: usize = 8 + 2 + 4 + 32;
@@ -39,6 +57,9 @@ const CANVAS: u32 = 128;
 const FPS: u16 = 30;
 const DEFAULT_THEME_BYTES: &[u8] = include_bytes!("../assets/cua.default.cua-theme");
 
+// 【補足】描画できる図形の種類（パス・楕円・角丸矩形の 3 種のみ）。Lottie の図形に対応する。
+// Path の in/out_tangents は各頂点のベジェハンドル（頂点からの相対座標）。
+// Rust の enum はバリアントごとに異なるフィールドを持てる（Java の sealed interface + record に近い）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum CompiledGeometry {
     Path {
@@ -58,6 +79,8 @@ pub enum CompiledGeometry {
     },
 }
 
+// 【補足】描画命令ごとの変換（アンカー点を原点に移動 → 拡大 → 回転 → 位置へ移動）。
+// compiled_transform() で tiny-skia の Transform（アフィン変換行列）に変換される。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct CompiledTransform {
     pub anchor: [f32; 2],
@@ -80,6 +103,8 @@ impl Default for CompiledTransform {
     }
 }
 
+// 【補足】線のスタイル。line_cap / line_join は 1〜3 の数値で表す（draw_frame() で
+// 1=Butt/Miter、2=Round、3=Square/Bevel に対応）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct CompiledStroke {
     pub color: [u8; 4],
@@ -88,6 +113,7 @@ pub struct CompiledStroke {
     pub line_join: u8,
 }
 
+// 【補足】描画命令 1 つ = 「図形の集合 + 変換 + 不透明度 + 塗り and/or 線」。Lottie の 1 レイヤーに相当。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompiledDrawCommand {
     pub geometries: Vec<CompiledGeometry>,
@@ -105,12 +131,18 @@ pub struct CompiledFrame {
     pub commands: Vec<CompiledDrawCommand>,
 }
 
+// 【補足】1 アクション分のアニメーション。frames は 30fps でサンプリング済みのフレーム列
+// （キーフレーム補間は開発時に済ませてあり、実行時は番号で引くだけ）。
+// still_frame は動きを減らす設定（reduced motion）のときに静止画として使うフレーム番号。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompiledAnimation {
     pub still_frame: u16,
     pub frames: Vec<CompiledFrame>,
 }
 
+// 【補足】テーマ全体。id は "cua.default" のような逆 DNS 形式、profile は互換プロファイル
+// （"cua-driver-actions-v2" なら全 12 アクション必須）、hotspot はカーソルが指す点（128×128 座標）、
+// actions はアクション名（"click" 等）→ アニメーションの対応表（BTreeMap = キー順の TreeMap）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompiledTheme {
     pub id: String,
@@ -138,6 +170,8 @@ impl CompiledTheme {
     }
 }
 
+// 【補足】テーマ ID の検証。ドットを含み、各区切りが 1〜63 文字の英数字・ハイフン・アンダースコアのみ。
+// ID はファイル名（<id>.cua-theme）にも使うため、"../bad" のようなパス・トラバーサルを防ぐ意味もある。
 fn valid_theme_id(value: &str) -> bool {
     value.len() <= MAX_TEXT_BYTES
         && value.contains('.')
@@ -150,10 +184,14 @@ fn valid_theme_id(value: &str) -> bool {
         })
 }
 
+// 【補足】数値が有限（NaN や無限大でない）かつ絶対値 4096 以下であることを確認する。
 fn bounded_number(value: f32) -> bool {
     value.is_finite() && value.abs() <= 4096.0
 }
 
+// 【補足】図形 1 つの検証。座標がすべて bounded_number を満たし、パスは頂点数が 1〜512 で
+// ハンドル配列と長さが一致、楕円・矩形はサイズが負でないこと。違反なら bail!（エラーを返して早期終了
+// するマクロ。Java でいう throw new Exception(...) に相当し、Result::Err として呼び出し元に伝わる）。
 fn validate_geometry(name: &str, frame: usize, geometry: &CompiledGeometry) -> Result<()> {
     let validate_pair = |label: &str, pair: [f32; 2]| -> Result<()> {
         if !pair.into_iter().all(bounded_number) {
@@ -210,6 +248,9 @@ fn validate_geometry(name: &str, frame: usize, geometry: &CompiledGeometry) -> R
     Ok(())
 }
 
+// 【補足】アニメーション 1 本の検証。フレーム数（1〜120）、still_frame の範囲、フレームあたりの命令数、
+// 不透明度（0〜1）、変換値、塗りか線のどちらかがあること、線の太さと種類を検査する。
+// 戻り値はフレーム数（テーマ全体の総フレーム数の上限チェックに使う）。
 fn validate_animation(name: &str, animation: &CompiledAnimation) -> Result<usize> {
     if animation.frames.is_empty() || animation.frames.len() > MAX_FRAMES_PER_ANIMATION {
         bail!("animation `{name}` must contain 1..={MAX_FRAMES_PER_ANIMATION} frames");
@@ -262,6 +303,8 @@ fn validate_animation(name: &str, animation: &CompiledAnimation) -> Result<usize
     Ok(animation.frames.len())
 }
 
+// 【補足】テーマ全体の検証。full=true（本番プロファイル）なら全 12 アクションが必須、
+// false（開発用プロファイル）なら最低限 idle と click があればよい。全アニメーションの総フレーム数は 1000 まで。
 pub fn validate_compiled_theme(theme: &CompiledTheme, full: bool) -> Result<()> {
     if !valid_theme_id(&theme.id) {
         bail!("theme id must be a bounded reverse-DNS identifier");
@@ -301,6 +344,8 @@ pub fn validate_compiled_theme(theme: &CompiledTheme, full: bool) -> Result<()> 
     Ok(())
 }
 
+// 【補足】テーマを .cua-theme のバイト列にする（テスト時と theme-authoring 機能有効時だけコンパイル）。
+// 検証 → postcard で直列化 → zstd（レベル 12）で圧縮 → ヘッダー + 圧縮データの順に連結する。
 #[cfg(any(test, feature = "theme-authoring"))]
 pub fn encode_theme(theme: &CompiledTheme) -> Result<Vec<u8>> {
     validate_compiled_theme(theme, theme.profile == crate::THEME_PROFILE)?;
@@ -322,6 +367,13 @@ pub fn encode_theme(theme: &CompiledTheme) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+// 【補足】.cua-theme のバイト列を検証しながら CompiledTheme に戻す。
+// 1. 旧形式のマジックなら作り直しを促すエラー、マジック不一致や短すぎるデータは拒否
+// 2. 圧縮サイズ・バージョン・ヘッダー記載の展開後サイズを確認
+// 3. zstd で展開。take() で上限 + 1 バイトまでしか読まないので、圧縮爆弾（zip bomb）でも
+//    メモリを使い切らない。展開結果の長さがヘッダーと一致しなければ拒否
+// 4. postcard でデシリアライズし、ヘッダーのソースハッシュと中身のハッシュの一致を確認
+// 5. 最後に validate_compiled_theme() で内容を検証
 pub fn decode_theme(bytes: &[u8]) -> Result<CompiledTheme> {
     if bytes.len() >= LEGACY_MAGIC.len() && &bytes[..LEGACY_MAGIC.len()] == LEGACY_MAGIC {
         bail!(
@@ -361,6 +413,12 @@ pub fn decode_theme(bytes: &[u8]) -> Result<CompiledTheme> {
     Ok(theme)
 }
 
+// 【補足】インストール済みテーマの保存ディレクトリを返す。
+// 環境変数 CUA_DRIVER_CURSOR_THEME_DIR（絶対パス必須）があれば最優先。なければ OS ごとの既定:
+// - Windows: %LOCALAPPDATA%\Qwen Cua Driver\cursor-themes
+// - macOS: ~/Library/Application Support/Qwen Cua Driver/cursor-themes
+// - Linux 等: $XDG_DATA_HOME/qwen-cua-driver/cursor-themes（未設定なら ~/.local/share/...）
+// #[cfg(target_os = ...)] はコンパイル対象 OS ごとにコードを切り替える条件付きコンパイル。
 pub fn theme_store_root() -> Result<PathBuf> {
     if let Some(override_path) = std::env::var_os("CUA_DRIVER_CURSOR_THEME_DIR") {
         let path = PathBuf::from(override_path);
@@ -412,6 +470,9 @@ fn installed_path(id: &str) -> Result<PathBuf> {
     Ok(theme_store_root()?.join(format!("{id}.cua-theme")))
 }
 
+// 【補足】テーマのインストール。デコードで検証してから、一時ファイル（.<id>.<PID>.tmp）に書き、
+// rename で本来の名前に置き換える。rename は同一ディレクトリ内なら原子的なので、
+// 読み込み側が書きかけのファイルを見ることがない。
 #[cfg(feature = "theme-authoring")]
 pub fn install_artifact(bytes: &[u8]) -> Result<PathBuf> {
     let theme = decode_theme(bytes)?;
@@ -424,6 +485,8 @@ pub fn install_artifact(bytes: &[u8]) -> Result<PathBuf> {
     Ok(target)
 }
 
+// 【補足】テーマのアンインストール。既定テーマ（バイナリ埋め込み）は削除不可。
+// 戻り値: 削除できたら true、元々無ければ false、その他の I/O エラーは Err。
 #[cfg(feature = "theme-authoring")]
 pub fn uninstall_theme(id: &str) -> Result<bool> {
     if id == crate::DEFAULT_THEME_ID {
@@ -437,6 +500,8 @@ pub fn uninstall_theme(id: &str) -> Result<bool> {
     }
 }
 
+// 【補足】利用可能なテーマ ID の一覧（既定テーマ + 保存ディレクトリ内の正しい ID の .cua-theme）を
+// ソート・重複除去して返す。ディレクトリが無いのはエラーではなく「インストールなし」として扱う。
 pub fn list_installed_themes() -> Result<Vec<String>> {
     let mut ids = vec![crate::DEFAULT_THEME_ID.to_owned()];
     let root = theme_store_root()?;
@@ -463,11 +528,19 @@ pub fn list_installed_themes() -> Result<Vec<String>> {
     Ok(ids)
 }
 
+// 【補足】読み込んだテーマのプロセス全体キャッシュ（ID → テーマ）。毎フレームのファイル読み込みを避ける。
+// Arc で共有するので、複数カーソルが同じテーマを使ってもデータは 1 つ。
 fn theme_cache() -> &'static Mutex<BTreeMap<String, Arc<CompiledTheme>>> {
     static CACHE: OnceLock<Mutex<BTreeMap<String, Arc<CompiledTheme>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+// 【補足】テーマ ID からテーマを読み込む。
+// 1. 既定テーマなら埋め込み版を返す
+// 2. キャッシュにあればそれを返す（lock が poisoned でも into_inner() で中身を使い続ける）
+// 3. ファイルの存在・種類を確認。シンボリックリンクは拒否（リンク先の任意ファイルを読ませない
+//    ためのセキュリティ対策）。サイズ上限も読む前に確認する
+// 4. デコード・検証し、中身の ID とファイル名が一致することを確認してキャッシュに保存
 pub fn load_installed_theme(id: &str) -> Result<Option<Arc<CompiledTheme>>> {
     if id == crate::DEFAULT_THEME_ID {
         return Ok(Some(embedded_default_theme()));
@@ -501,6 +574,8 @@ pub fn load_installed_theme(id: &str) -> Result<Option<Arc<CompiledTheme>>> {
     Ok(Some(theme))
 }
 
+// 【補足】テーマ選択の解決。現状は load_installed_theme() をそのまま呼ぶだけの別名
+// （【推測】将来、別名やフォールバックの解決を加えるための入口）。
 pub fn resolve_theme_selection(id: &str) -> Result<Option<Arc<CompiledTheme>>> {
     load_installed_theme(id)
 }
@@ -532,6 +607,8 @@ pub fn embedded_default_theme() -> Arc<CompiledTheme> {
     }))
 }
 
+// 【補足】経過時間から表示するフレームを選ぶ。reduced motion なら常に still_frame、
+// そうでなければ 30fps 換算のフレーム番号をフレーム数で割った余り（ループ再生）。
 fn animation_frame(
     animation: &CompiledAnimation,
     elapsed_secs: f64,
@@ -545,6 +622,8 @@ fn animation_frame(
     animation.frames.get(index)
 }
 
+// 【補足】Lottie の変換順（アンカーを原点へ → 拡大 → 回転 → 位置へ移動）を行列に組み立てる。
+// post_xxx は「現在の変換の後に xxx を適用する」の意味。
 fn compiled_transform(transform: CompiledTransform) -> Transform {
     Transform::from_translate(-transform.anchor[0], -transform.anchor[1])
         .post_scale(transform.scale[0], transform.scale[1])
@@ -552,6 +631,7 @@ fn compiled_transform(transform: CompiledTransform) -> Transform {
         .post_translate(transform.position[0], transform.position[1])
 }
 
+// 【補足】楕円を 4 本の 3 次ベジェ曲線で近似してパスに追加する（K は四分円近似の係数）。
 fn append_ellipse(builder: &mut PathBuilder, center: [f32; 2], size: [f32; 2]) {
     const K: f32 = 0.552_284_8;
     let rx = size[0] * 0.5;
@@ -612,6 +692,8 @@ fn append_rectangle(builder: &mut PathBuilder, center: [f32; 2], size: [f32; 2],
     builder.close();
 }
 
+// 【補足】図形をパスビルダーに追加する。Path の場合、隣り合う頂点の間をハンドルがあれば
+// 3 次ベジェ（制御点 = 頂点 + ハンドル）、両方 0 なら直線で結ぶ。closed なら最後の頂点から先頭へも結ぶ。
 fn append_geometry(builder: &mut PathBuilder, geometry: &CompiledGeometry) {
     match geometry {
         CompiledGeometry::Path {
@@ -661,6 +743,8 @@ fn append_geometry(builder: &mut PathBuilder, geometry: &CompiledGeometry) {
     }
 }
 
+// 【補足】ティント置換。色の RGB が既定の Cua ブルー（パレットキー）と完全一致し、tint が指定されて
+// いれば RGB だけをセッション色に置き換える（アルファは元のまま）。白など他の色はそのまま。
 fn resolved_color(mut color: [u8; 4], tint: Option<[u8; 4]>) -> [u8; 4] {
     if color[0..3] == crate::theme::DEFAULT_CURSOR_FILL[0..3] {
         if let Some(tint) = tint {
@@ -688,6 +772,8 @@ fn vector_paint(color: [u8; 4], opacity: f32, tint: Option<[u8; 4]>) -> Paint<'s
     }
 }
 
+// 【補足】1 フレーム分の描画命令を順に実行する。各命令の図形をまとめて 1 本のパスにし、
+// 命令ごとの変換に外側の変換（カーソル位置・向き・拡大率）を合成して、塗り → 線の順で描く。
 fn draw_frame(
     target: &mut tiny_skia::Pixmap,
     frame: &CompiledFrame,
@@ -740,6 +826,7 @@ fn draw_frame(
     }
 }
 
+// 【補足】経過時間に対応するフレームを選んで draw_frame() する薄いラッパー。
 fn draw_layer(
     target: &mut tiny_skia::Pixmap,
     animation: &CompiledAnimation,
@@ -756,6 +843,7 @@ fn draw_layer(
 }
 
 #[allow(clippy::too_many_arguments)]
+// 【補足】ティント置換なしでテーマを描く（カスタムテーマ用）。
 pub fn paint_compiled_theme(
     target: &mut tiny_skia::Pixmap,
     theme: &CompiledTheme,
@@ -802,6 +890,13 @@ pub fn paint_compiled_theme_with_tint(
     alpha: f32,
     tint: Option<[u8; 4]>,
 ) {
+    // 【補足】外側の変換の組み立て:
+    // 1. キャンバス中心 (64, 64) を原点へ移動
+    // 2. 128 のキャンバスを画面上 42 ポイント × backing_scale に縮小
+    // 3. heading から 45 度（π/4）を引いて回転（絵柄はもともと 45 度傾いた矢印として描かれているため、
+    //    heading = π/4 のとき無回転になる）。既定テーマなら浮遊の回転も加える
+    // 4. カーソル位置（+ 浮遊のずれ）へ移動
+    // その後、表示中のアクションに対応するアニメーションを描く（テーマに無ければ何も描かない）。
     let scale = crate::theme::DISPLAY_SIZE * backing_scale / crate::theme::CANVAS_SIZE;
     let (float_dx, float_dy, float_rotation) = if theme.id == crate::DEFAULT_THEME_ID {
         crate::theme::shared_float_motion(visual)
@@ -826,6 +921,7 @@ pub fn paint_compiled_theme_with_tint(
     }
 }
 
+// 【補足】バイト列を小文字 16 進文字列に変換する（content_hash() 用）。
 fn hex_digest(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
@@ -836,15 +932,20 @@ fn hex_digest(bytes: &[u8]) -> String {
     output
 }
 
+// 【補足】ファイルを読んでデコード・検証する（cursor-theme-cli の inspect サブコマンド用）。
 pub fn inspect_artifact(path: &Path) -> Result<CompiledTheme> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     decode_theme(&bytes)
 }
 
+// 【補足】テスト: 成果物のエンコード/デコードの往復、旧形式・不正 ID の拒否、
+// 埋め込み既定テーマの正当性と元ソース（.lottie）との一致、ティント置換を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】テスト用の最小フレーム（中央に Cua ブルーの小さな円 1 つ）と、
+    // idle と click だけを持つ開発用プロファイルの最小テーマ。
     fn frame() -> CompiledFrame {
         CompiledFrame {
             commands: vec![CompiledDrawCommand {
@@ -881,6 +982,7 @@ mod tests {
         }
     }
 
+    // 【補足】エンコード → デコードで元と同じテーマに戻ること、途中で切れたデータは拒否されることを確認。
     #[test]
     fn artifact_round_trip_and_bounds() {
         let theme = minimal_theme();
@@ -889,6 +991,7 @@ mod tests {
         assert!(decode_theme(&bytes[..20]).is_err());
     }
 
+    // 【補足】旧マジック（CUATHEM2）のデータは、作り直し方を案内するエラーメッセージで拒否されること。
     #[test]
     fn rejects_v1_artifacts_with_rebuild_guidance() {
         let mut bytes = encode_theme(&minimal_theme()).unwrap();
@@ -898,6 +1001,7 @@ mod tests {
         assert!(message.contains("cua.cursor-theme/2"));
     }
 
+    // 【補足】本番プロファイルでは idle/click だけのテーマは不合格になること。
     #[test]
     fn full_profile_requires_every_action() {
         let mut theme = minimal_theme();
@@ -905,6 +1009,7 @@ mod tests {
         assert!(validate_compiled_theme(&theme, true).is_err());
     }
 
+    // 【補足】"../bad" のようなパスに見える ID を拒否すること（パス・トラバーサル対策）。
     #[test]
     fn rejects_paths_disguised_as_ids() {
         let mut theme = minimal_theme();
@@ -912,6 +1017,8 @@ mod tests {
         assert!(validate_compiled_theme(&theme, false).is_err());
     }
 
+    // 【補足】埋め込み既定テーマが全アクションを持ち、描画命令が空でなく、本番プロファイルの検証に通り、
+    // load_installed_theme() からも取得できることを確認する。
     #[test]
     fn embedded_default_is_a_full_compiled_theme() {
         let theme = embedded_default_theme();
@@ -928,6 +1035,7 @@ mod tests {
             .is_some());
     }
 
+    // 【補足】埋め込みテーマが 100KB 未満と小さく、現行マジック（ベクター形式）であることを確認する。
     #[test]
     fn embedded_default_is_a_compact_vector_artifact() {
         assert!(
@@ -942,6 +1050,8 @@ mod tests {
         );
     }
 
+    // 【補足】埋め込みテーマのソースハッシュが、リポジトリ内の cua.default.lottie の SHA-256 と一致すること。
+    // .lottie を更新して .cua-theme の再生成を忘れると、このテストが失敗して気付ける。
     #[test]
     fn embedded_default_was_compiled_from_the_checked_in_lottie() {
         let source = include_bytes!("../assets/cua.default.lottie");
@@ -949,6 +1059,7 @@ mod tests {
         assert_eq!(embedded_default_theme().source_hash, expected);
     }
 
+    // 【補足】ティント置換で青は指定色に変わり、白はそのまま残ることを確認する。
     #[test]
     fn default_tint_preserves_white_and_replaces_blue() {
         assert_eq!(

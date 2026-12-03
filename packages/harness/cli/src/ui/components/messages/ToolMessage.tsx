@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 一般的なツール呼び出し 1 件（Read、Write、MCP ツールなど）を表示する標準コンポーネント。
+// 見出し行（状態アイコン + ツール名 + 説明）と、実行結果（ToolResultDisplay）または
+// MCP の進捗バーを ToolContainer に載せて描画する。
+// 呼び出し元: ToolGroupMessage.tsx（シェルやワークフローなど専用表示のないツールはここに来る）。
 import type React from 'react';
 import type { IndividualToolCallDisplay } from '../../types.js';
 import { ToolResultDisplay } from './ToolResultDisplay.js';
@@ -21,6 +25,9 @@ import { ToolContainer } from './ToolContainer.js';
 
 export type { TextEmphasis };
 
+// 【補足】IndividualToolCallDisplay（ui/types.ts）を継承し、名前・状態・結果などツール 1 件分の情報に
+// 表示用の設定（幅・強調度・枠線の色など）を加えた props。
+// emphasis は見出しの強調度で、'high' のとき末尾に TrailingIndicator を付ける。
 export interface ToolMessageProps extends IndividualToolCallDisplay {
   availableTerminalHeight?: number;
   terminalWidth: number;
@@ -60,6 +67,7 @@ export const ToolMessage: React.FC<ToolMessageProps> = ({
   progressTotal,
   maxOutputLines,
 }) => {
+  // 【補足】実行中かつ進捗値があるときだけ進捗バーを出し、結果文字列が空でなければ結果を出す。
   const showProgress =
     status === CoreToolCallStatus.Executing && progress !== undefined;
   const showResult = resultDisplay !== undefined && resultDisplay !== '';
@@ -79,6 +87,11 @@ export const ToolMessage: React.FC<ToolMessageProps> = ({
     </>
   );
 
+  // 【補足】最大行数の決め方: 明示指定があればそれを使う。なければサブエージェント（Kind.Agent）で
+  // 高さ制限がある場合だけ SUBAGENT_MAX_LINES に制限する。サブエージェントは出力が長くなりがちなので、
+  // 末尾（最新）側を残すよう overflowDirection を 'bottom' にしている。
+  // 【注意: 実装との差異】下の英語コメントは「この <>」と書いているが、現在は直接 <> を返さず ToolContainer を返している。
+  // ToolContainer 自身がフラグメントを返すので、趣旨（Box で包まない）は ToolContainer 側で守られている。
   return (
     // It is crucial we don't replace this <> with a Box because otherwise the
     // sticky header inside it would be sticky to that box rather than to the

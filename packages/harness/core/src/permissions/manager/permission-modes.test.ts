@@ -21,6 +21,17 @@ import type {
   ToolPermissionResult,
 } from '../../tools/tool-checkers/rule-precedence.js';
 
+// 【補足】このファイルの役割: 各権限モード（Yolo / AcceptEdits / DontAsk / Auto / Default）が、
+// ツールチェッカーの返した「ask（ユーザーに確認したい）」をどう解決するかを検証する単体テスト。
+// 前提となる設計:
+//   - モードが変えられるのは ask だけ。deny（拒否）や allow（許可）はそのまま通す。
+//   - ask の「理由（attribution）」によって、モードが上書きしてよいかが変わる
+//     （安全性チェック・ワークスペース境界・ask ルール・フック・対話型ツールは簡単には自動許可しない）。
+// checkInPermissionMode()（src/test-utils/permission-mode.ts）は、固定結果を返すチェッカーを
+// 本物のモード定義（permission-manager.ts の createPermissionModes）に通すテスト用ラッパー。
+// result.extra.decisionPoint / reason.decisionPoint は「どの分岐で決まったか」を表す識別子で、ログや監査に使われる。
+
+// 【補足】指定モードの最小限の ToolCheckContext を作る。ルールは空、ツール名は 'T'。
 function contextIn(
   mode: PermissionMode,
 ): ToolCheckContext<ToolPermissionReason> {
@@ -35,10 +46,13 @@ function contextIn(
   };
 }
 
+// 【補足】入力に関係なく常に同じ結果を返すダミーチェッカーを作る。
 function returning(result: ToolPermissionResult): HostToolChecker {
   return { check: () => result };
 }
 
+// 【補足】以下はテストで使う代表的な ask/deny の固定結果（フィクスチャ）。attribution.type が「なぜ確認が必要か」を表す。
+// plainAsk: 該当ルールがないだけの普通の確認（モードで自動解決してよい）。
 const plainAsk: ToolPermissionResult = {
   kind: 'ask',
   reason: {
@@ -48,6 +62,8 @@ const plainAsk: ToolPermissionResult = {
   },
 };
 
+// 【補足】safetyAsk: 安全性チェック（危険なパスなど）による確認。classifierApprovable: false は
+// auto モードの分類器でも承認できないことを示す。
 const safetyAsk: ToolPermissionResult = {
   kind: 'ask',
   reason: {
@@ -60,6 +76,8 @@ const safetyAsk: ToolPermissionResult = {
   },
 };
 
+// 【補足】interactionAsk: ユーザーへの質問そのものが目的のツール（例: エージェントからの質問）。
+// 確認を省略するとツールの意味がなくなるので、yolo でも ask のまま残す必要がある。
 const interactionAsk: ToolPermissionResult = {
   kind: 'ask',
   reason: {
@@ -68,6 +86,7 @@ const interactionAsk: ToolPermissionResult = {
   },
 };
 
+// 【補足】boundaryAsk: ワークスペース外（blockedPath）へのアクセスによる確認。
 const boundaryAsk: ToolPermissionResult = {
   kind: 'ask',
   reason: {
@@ -77,6 +96,7 @@ const boundaryAsk: ToolPermissionResult = {
   },
 };
 
+// 【補足】askRuleAsk: ユーザー設定の ask ルール（「ツール T は必ず確認」）による確認。
 const askRuleAsk: ToolPermissionResult = {
   kind: 'ask',
   reason: {
@@ -92,6 +112,7 @@ const askRuleAsk: ToolPermissionResult = {
   },
 };
 
+// 【補足】hookAsk: PreToolUse フック（ツール実行前に走るユーザー定義スクリプト）が確認を要求したケース。
 const hookAsk: ToolPermissionResult = {
   kind: 'ask',
   reason: {
@@ -100,11 +121,13 @@ const hookAsk: ToolPermissionResult = {
   },
 };
 
+// 【補足】denied: deny ルールによる拒否。どのモードでも覆らないことを確認するために使う。
 const denied: ToolPermissionResult = {
   kind: 'deny',
   extra: { decisionPoint: 'tool.rule.deny' },
 };
 
+// 【補足】Yolo モード（確認なしで実行する）の検証: 普通の ask は allow に変わるが、deny と対話型ツールの ask は変えない。
 describe('Yolo', () => {
   it('turns an ask into an allow', async () => {
     const result = await checkInPermissionMode(returning(plainAsk)).check(
@@ -135,6 +158,9 @@ describe('Yolo', () => {
   });
 });
 
+// 【補足】AcceptEdits モード（ファイル編集を自動承認する）の検証。
+// coveredByAcceptEdits: true は「このツールは編集系で、このモードの対象」という指定。
+// 対象ツールの普通の ask だけ allow にし、対象外ツール・フック・安全性/境界/ask ルールによる ask は確認を残す。
 describe('AcceptEdits', () => {
   it('allows a plain ask from a tool it covers', async () => {
     const result = await checkInPermissionMode(returning(plainAsk), {
@@ -147,6 +173,8 @@ describe('AcceptEdits', () => {
   it('keeps the prompt for a tool the mode does not cover', async () => {
     // acceptEdits is a narrow capability: an ask from a tool it does not
     // cover (MCP passthrough, Bash, Agent) stays visible to the user.
+    // acceptEdits は適用範囲の狭い機能。対象外のツール（MCP のパススルー、Bash、Agent）からの ask は
+    // ユーザーに見える形（確認ダイアログ）で残す。
     const result = await checkInPermissionMode(returning(plainAsk)).check(
       {},
       contextIn(PermissionModes.AcceptEdits),
@@ -194,6 +222,9 @@ describe('AcceptEdits', () => {
   });
 });
 
+// 【補足】DontAsk モード（確認を出さない）の検証: ask は一律 deny に変わり、拒否理由に
+// DONT_ASK_REJECT_MESSAGE と「モードによる拒否」という attribution が付く。対話型ツールも例外ではない。
+// 非対話実行（CI など）でダイアログ待ちのまま止まらないようにするためのモード。
 describe('DontAsk', () => {
   it('refuses instead of prompting', async () => {
     const result = await checkInPermissionMode(returning(plainAsk)).check(
@@ -217,6 +248,9 @@ describe('DontAsk', () => {
   });
 });
 
+// 【補足】Auto モード（分類器 = autoClassifier に判断を任せる）の検証。
+// ask は分類器の classify() に 1 回だけ渡され、その結果が最終判定になる。
+// 分類器が無い場合は、確認を出す代わりに deny する（auto を選んだユーザーはダイアログを想定していないため）。
 describe('Auto', () => {
   it('hands the ask to the classifier', async () => {
     const classify = vi.fn(async () => ({ kind: 'allow' }) as const);
@@ -224,6 +258,8 @@ describe('Auto', () => {
       autoClassifier: { classify },
       coveredByAcceptEdits: true,
     }).check({}, contextIn(PermissionModes.Auto));
+    // 【補足】classify の引数: (ツール情報, 入力, チェック文脈, 元の ask 結果, agentId, signal)。
+    // agentId と signal はこのテストでは未指定なので undefined。
     expect(classify).toHaveBeenCalledExactlyOnceWith(
       { toolName: 'TestTool' },
       {},
@@ -245,6 +281,9 @@ describe('Auto', () => {
   });
 });
 
+// 【補足】Default モードの検証: ask はそのまま（ユーザー確認）。
+// ただし AcceptEdits の対象ツールなら、確認ダイアログに「このセッションを AcceptEdits モードに切り替える」
+// 提案（suggestions の setMode）を付ける。allow はそのまま通す。
 describe('Default', () => {
   it('leaves the prompt alone', async () => {
     const result = await checkInPermissionMode(returning(plainAsk)).check(
@@ -282,6 +321,8 @@ describe('Default', () => {
   });
 });
 
+// 【補足】bypassImmuneAsk: ホームディレクトリ（~）の rm のような致命的な削除操作による安全性チェック。
+// bypassImmune: true は「yolo でもバイパスできない」印。一方 classifierApprovable: true なので auto の分類器には判断させてよい。
 const bypassImmuneAsk: ToolPermissionResult = {
   kind: 'ask',
   reason: {
@@ -298,6 +339,8 @@ const bypassImmuneAsk: ToolPermissionResult = {
   suggestions: [],
 };
 
+// 【補足】bypassImmune の扱いの検証: yolo では ask のまま残り（mode.bypass_immune.keep_ask）、
+// 普通の安全性チェックは yolo で allow、auto では他の安全性チェックと同様に分類器へ回される。
 describe('Yolo and a bypass-immune ask', () => {
   it('keeps a catastrophic-removal ask as a prompt', async () => {
     const result = await checkInPermissionMode(
@@ -332,6 +375,10 @@ describe('Yolo and a bypass-immune ask', () => {
   });
 });
 
+// 【補足】「この呼び出しは編集扱い（acceptEditsEligible）」の判定は、チェッカーが返す extra からのみ取り、
+// ツール入力（input）にある同名フラグは無視することを検証する。
+// 入力はモデルが自由に作れるので、入力のフラグを信じるとモデルが自分で確認を回避できてしまう（セキュリティ上の理由）。
+// また、eligible でも安全性・ルール・境界・フックによる ask は抑止できないことを it.each で確認する。
 describe('per-invocation edit eligibility', () => {
   it('consumes only checker eligibility, not an input flag', async () => {
     const eligible = checkInPermissionMode(

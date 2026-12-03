@@ -26,6 +26,11 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: WorkspaceStorageGuard（ホスト型ワークスペースのディスクが「登録時と同じ物理ストレージか」を
+// 確認し、fence/restore で利用を止めたり戻したりする仕組み）を、実 MySQL 8.4 と Linux の物理ファイル識別で検証する IT。
+// 保守操作（register / restore-original）は運用者 CLI である WorkspaceStorageRegistrationMain を別 JVM で起動して実行し、
+// 「プロセス再起動後も登録が有効か」「2 つの MySQL クライアントからの同時 fence が直列化されるか」を確かめる。
+// 物理識別（inode・作成時刻など）が必要なため @EnabledOnOs(OS.LINUX) で Linux 以外では実行されない。
 @EnabledOnOs(OS.LINUX)
 class HostedWorkspaceStorageGuardMySqlIT {
     @TempDir
@@ -56,6 +61,13 @@ class HostedWorkspaceStorageGuardMySqlIT {
         var binding = new ContextBinding(tenant, "workspace", 1, storage, "child", "config", 1);
         var guard = new WorkspaceStorageGuard(jdbc, new DataSourceTransactionManager(dataSource), properties, new com.alibaba.qwen.code.runtimebroker.provisioning.NativeStorageIdentityReader());
         String registration = UUID.randomUUID().toString();
+        // 【補足】検証の流れ:
+        //   1. 未登録のストレージは verify で workspace_unavailable
+        //   2. CLI で register → verify が通る。同じ登録 ID で再 register しても行は変わらない（冪等）
+        //   3. 2 つの独立した接続から同じ operation で同時に fence → どちらも成功（直列化され二重適用にならない）、以後 verify は失敗
+        //   4. CLI で restore-original → verify が再び通る。同じ operation での再 fence は拒否される
+        //   5. ルートディレクトリを作り直して（マーカーファイルだけコピー）別物にすり替える → 新しい Guard でも
+        //      verify・restore は失敗し、inspect で identity=mismatch が報告される（偽装したディスクを受け入れない）
         try {
             assertUnavailable(() -> guard.verify(binding));
             maintenance(url, user, password, "register", tenant, storage, root.toString(), registration,
@@ -99,6 +111,8 @@ class HostedWorkspaceStorageGuardMySqlIT {
         }
     }
 
+    // 【補足】運用者 CLI（WorkspaceStorageRegistrationMain）を別 JVM プロセスとして実行するヘルパー。
+    // DB 接続情報は環境変数 W1_JDBC_* で渡し、15 秒以内に終了コード 0 で終わることを確認する（失敗時はログを表示）。
     private void maintenance(String url, String user, String password, String... arguments) throws Exception {
         var command = new java.util.ArrayList<>(List.of(
                 Path.of(System.getProperty("java.home"), "bin/java").toString(), "-cp",

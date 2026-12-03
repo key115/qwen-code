@@ -26,10 +26,27 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
+// 【補足】このファイルの役割: マネージド（managed）なホスト型実行環境の E2E テスト。
+// 構成は「Hosted Harness（エージェントの思考・モデル呼び出しを担う）」と、ツールを実際に実行する
+// 「Runtime（物理的な実行環境。コンテナ等をブローカーが払い出す）」に分かれている。
+// Runtime の起動（provision）は遅い（コールドスタート）ため、次の性質を検証する:
+//   1. モデルの最初の応答は Runtime の準備を待たずに届く（体感の初動を速くする）
+//   2. ツール実行だけが Runtime の準備完了を待ち、同じターンのまま続行できる
+//   3. Runtime 準備前にキャンセルすれば、物理的な副作用（ファイル書き込み等）は起きない
+//   4. 物理実行開始後にキャンセルすれば、起動したプロセスツリー（子プロセス含む）が停止する
+//   5. 2 つのセッションは 1 つの Runtime を共有しても、テキスト・ツール・ファイルが混ざらない
+// 実行には QWEN_MANAGED_HOSTED_E2E_* 環境変数（接続先 URL、トークン、capability digest、ワークスペース、
+// テスト用フィクスチャ（fixture）ブローカーの制御 URL など）が必要。BASE_URL が無ければテストはスキップされる。
+// フィクスチャブローカーの /fixture/status から provisionCount 等のカウンターや時刻を取得して検証に使う。
 @Tag("managed-hosted-integration")
 @EnabledIfEnvironmentVariable(named = "QWEN_MANAGED_HOSTED_E2E_BASE_URL",
         matches = ".+")
 class ManagedHostedRuntimeE2ETest {
+    // 【補足】性質 1・2 の検証。時刻を記録して次の順序関係を確認する:
+    //   プロンプト開始 <= 最初のモデルイベント <= 最初のツールイベント < Runtime 準備完了
+    // さらに最初のモデルイベントは開始から 5 秒未満、Runtime の準備には設定した遅延（DELAY_MS）程度
+    // かかったこと、provision・warm・acquire・execute が各 1 回ずつであること、ファイルが Runtime 準備後に
+    // 書かれたことを確認する。最後に計測値を MANAGED_HOSTED_E2E_METRICS として標準出力に出す。
     @Test
     void firstModelEventPrecedesColdRuntimeAndSameTurnContinues()
             throws Exception {
@@ -126,6 +143,10 @@ class ManagedHostedRuntimeE2ETest {
         }
     }
 
+    // 【補足】性質 3 の検証。ツール要求が届いた時点で Runtime がまだ準備中（runtimeReadyAtEpochMillis == -1）
+    // であることを確認してからキャンセルする。その後 Runtime の取得（acquire）が完了するのを待ち、
+    // physicalExecutionCount が 0（物理実行していない）で、ファイルも作られていないことを確認する。
+    // Runtime は取得はされる（acquire=1）が、キャンセル済みターンのツールは実行されてはならない。
     @Test
     void cancellationBeforeRuntimeReadinessHasNoPhysicalSideEffect()
             throws Exception {
@@ -170,6 +191,7 @@ class ManagedHostedRuntimeE2ETest {
             PromptTerminal terminal = call.completionFuture()
                     .get(30, TimeUnit.SECONDS);
             assertCancelled(terminal);
+            // 【補足】acquire 完了後さらに 500ms 待ち、遅れて物理実行が走らないこと（execute が 0 のまま）を確かめる。
             Map<String, Object> settled = waitForRuntimeAcquired();
             Thread.sleep(500);
             settled = brokerStatus();
@@ -200,6 +222,13 @@ class ManagedHostedRuntimeE2ETest {
         }
     }
 
+    // 【補足】性質 4 の検証。手順:
+    //   1. 長時間動く親子プロセスを起動させるプロンプトを送る
+    //   2. ACTIVE_CANCEL_STARTED ファイル（親 PID・子 PID・開始時刻の JSON）が現れるまで待ち、両プロセスの生存を確認
+    //   3. キャンセルし、終端が cancelled であること、physicalCancelCount が 1 になることを確認
+    //   4. 親・子プロセスとも終了したこと、開始から 5 秒待っても DELAYED ファイルが存在しないことを確認
+    //      （【推測】フィクスチャのプロセスは止められなければ数秒後にこのファイルを書く作り）
+    // 子プロセスまで止めないと、キャンセル後もコマンドが裏で動き続けて副作用を起こしてしまう。
     @Test
     void cancellationAfterPhysicalStartStopsProcessTree() throws Exception {
         String workspace = requiredEnvironment(
@@ -268,6 +297,11 @@ class ManagedHostedRuntimeE2ETest {
         }
     }
 
+    // 【補足】性質 5 の検証。alpha / beta の 2 セッションで同時にプロンプトを流し、
+    //   - 各セッションのテキスト・ツール更新に相手側の名前（alpha/beta）が混入しない
+    //   - それぞれ自分のファイルを正しい内容で書く
+    //   - provision は 1 回（Runtime は共有）だが、acquire と execute は 2 回で、両方のセッション ID が記録される
+    // ことを確認する。論理セッション 2 つ・物理 provision 1 つという構成でも分離が保たれることが狙い。
     @Test
     void twoHostedSessionsStayIsolated() throws Exception {
         String workspace = requiredEnvironment(
@@ -357,6 +391,8 @@ class ManagedHostedRuntimeE2ETest {
                 .build();
     }
 
+    // 【補足】承認モード YOLO（全ツールを確認なしで実行）でセッションを作り、ハーネスが報告する作業ディレクトリが
+    // 期待するワークスペースと同一（シンボリックリンク解決後）であることを確認する。
     private static HostedSession createSession(HostedHarnessClient harness,
             String workspace) throws Exception {
         HarnessSessionRef session = harness.createSession(
@@ -369,6 +405,8 @@ class ManagedHostedRuntimeE2ETest {
         return new HostedSession(harness, session);
     }
 
+    // 【補足】低レベルの HostedHarnessClient を、DaemonSessionClient に似た使い勝手（startPrompt で PromptCall を返す）
+    // に包むテスト用アダプター。try-with-resources で使えるよう AutoCloseable を実装し、close() でセッションから切断する。
     private static final class HostedSession implements AutoCloseable {
         private final HostedHarnessClient harness;
         private final HarnessSessionRef session;
@@ -383,6 +421,11 @@ class ManagedHostedRuntimeE2ETest {
             return session.getHarnessSessionId();
         }
 
+        // 【補足】処理の流れ:
+        //   1. 新しい promptId と内容の digest を付けて submitTurn（ターン投入）。応答 receipt に
+        //      受付時点の lastEventId と eventEpoch が入る
+        //   2. observe() を ForkJoinPool の別スレッドで非同期実行し、その結果を completion とする
+        //   3. 受付は既に済んでいるので acceptance は完了済み Future で包み、PromptCall にまとめて返す
         private PromptCall startPrompt(PromptRequest request,
                 PromptObserver observer) {
             String promptId = UUID.randomUUID().toString();
@@ -409,6 +452,9 @@ class ManagedHostedRuntimeE2ETest {
                     new CountDownLatch(0));
         }
 
+        // 【補足】受付時点の lastEventId から SSE を購読し、このプロンプトに属するイベントだけを処理する。
+        // turn_complete / turn_error を受けたら PromptTerminal に変換して返す。それ以外は dispatch() で
+        // observer に配る。終端前にストリームが切れたらプロトコル違反として例外にする。
         private PromptTerminal observe(PromptReceipt receipt,
                 PromptObserver observer) {
             try (HarnessEventStream stream = harness.streamEvents(
@@ -444,6 +490,9 @@ class ManagedHostedRuntimeE2ETest {
         }
     }
 
+    // 【補足】イベントを種類別に observer へ振り分ける。session_update の中身が
+    // agent_message_chunk（モデルのテキスト断片）なら onText、tool_call / tool_call_update なら onTool を呼び、
+    // どの場合も最後に onEvent を呼ぶ。session_update のセッション ID が別セッションなら例外（混線防止）。
     private static void dispatch(PromptObserver observer, DaemonEvent event,
             String sessionId) {
         if (!"session_update".equals(event.getType())) {
@@ -481,6 +530,8 @@ class ManagedHostedRuntimeE2ETest {
         };
     }
 
+    // 【補足】フィクスチャブローカーの制御 API（/fixture/warm）に POST し、指定セッション用の Runtime の
+    // 事前起動（warm-up）を開始させる。202 Accepted（非同期で受け付けた）が返ることだけを確認する。
     private static void startWarmup(String harnessSessionId)
             throws Exception {
         Map<String, Object> body = new LinkedHashMap<>();
@@ -498,6 +549,8 @@ class ManagedHostedRuntimeE2ETest {
         assertEquals(202, response.statusCode(), response.body());
     }
 
+    // 【補足】/fixture/status からブローカーの状態（各種カウンターや provision 開始・Runtime 準備完了の時刻）を取得する。
+    // 以下の waitForXxx() はこれを 50ms 間隔でポーリングし、条件を満たすか期限切れ（AssertionError）まで待つ。
     private static Map<String, Object> brokerStatus() throws Exception {
         HttpResponse<String> response = HttpClient.newHttpClient().send(
                 HttpRequest.newBuilder(controlUri("fixture/status"))
@@ -571,11 +624,14 @@ class ManagedHostedRuntimeE2ETest {
         }
     }
 
+    // 【補足】Java 9+ の ProcessHandle で PID のプロセスが生きているか調べる。存在しなければ Optional が空なので false。
     private static boolean isProcessAlive(long pid) {
         return ProcessHandle.of(pid).map(ProcessHandle::isAlive)
                 .orElse(false);
     }
 
+    // 【補足】キャンセルの終端は競合により 2 通りありうるので両方を許容する:
+    // 「COMPLETE かつ stopReason=cancelled」か「JSON-RPC エラー -32603 Request was aborted.」。
     private static void assertCancelled(PromptTerminal terminal) {
         if (terminal.getKind() == PromptTerminal.Kind.COMPLETE) {
             assertEquals("cancelled", terminal.getStopReason());

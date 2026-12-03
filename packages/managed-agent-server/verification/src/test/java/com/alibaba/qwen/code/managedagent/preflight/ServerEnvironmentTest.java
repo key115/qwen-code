@@ -1,5 +1,18 @@
 package com.alibaba.qwen.code.managedagent.preflight;
 
+// 【補足】このファイルの役割: ServerEnvironment（サーバーと同じ手順で Spring の Environment を準備するクラス）と、
+// それを使う ManagedAgentPreflight の config 行・ファイル行のテスト。
+// 事前チェック（--check）が「サーバーが実際に読むのと同じ設定ファイル群」を特定できることが重要で、
+// 特定を誤ると、秘密を含むファイルのパーミッション検査漏れや、起動失敗の原因ファイルの取り違えが起きる。
+// 主な観点:
+//   1. Spring Boot の設定探索（既定の場所、additional-location / location、import、プロファイル別ファイル、
+//      ワイルドカード、config tree、XML）を正確に再現し、読まれるファイルを漏れなく・重複なく列挙する
+//   2. 起動できない設定（存在しない・構文エラー・読めない・未解決プレースホルダー）を原因ファイル付きで FAIL にする
+//   3. コメントアウトされた行も含め、秘密を含むファイルが他者から読めるなら WARN（chmod 600 を案内）
+//   4. サービスアカウントの権限で読めるかを判定し、判定できない場合は実行すべきアカウントを案内する
+//   5. 悪意ある YAML（自己参照エイリアスや指数的展開）で固まらない
+// POSIX パーミッションやシンボリックリンクに依存するため、クラス全体を Windows では無効（@DisabledOnOs）にしている。
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -58,6 +71,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  */
 @DisabledOnOs(OS.WINDOWS)
 class ServerEnvironmentTest {
+    // 【補足】JUnit がテストごとに作り、終了後に削除する一時ディレクトリ。設定ファイルはすべてこの下に作る。
     @TempDir
     Path directory;
 
@@ -86,6 +100,7 @@ class ServerEnvironmentTest {
         return environment(Map.of("SPRING_CONFIG_ADDITIONAL_LOCATION", locations));
     }
 
+    // 【補足】@TempDir の一時ディレクトリ配下に設定ファイルを作るヘルパー（親ディレクトリも作成）。
     private Path write(String name, String text) throws IOException {
         Path file = directory.resolve(name);
         Files.createDirectories(file.getParent());
@@ -93,6 +108,9 @@ class ServerEnvironmentTest {
         return file;
     }
 
+    // 【補足】ManagedAgentPreflight.prepare() の引数順を入れ替えただけのヘルパー。Spring と同じ手順で環境を準備し、
+    // 読んだファイル一覧（files）・失敗内容（failure）・覗けなかったディレクトリ（hidden）などを持つ Prepared を返す。
+    // checks には準備中に記録される注意行が追加される。
     private static ManagedAgentPreflight.Prepared prepare(
             ConfigurableEnvironment environment,
             List<ManagedAgentPreflight.Check> checks, String... args) {
@@ -139,6 +157,7 @@ class ServerEnvironmentTest {
                 () -> ServerEnvironment.prepare(new String[0], environment));
     }
 
+    // 【補足】ポート 0 で一時的にソケットを開き、OS が割り当てた空きポート番号を得るヘルパー。
     private static int freePort() throws IOException {
         try (ServerSocket probe = new ServerSocket(0)) {
             return probe.getLocalPort();
@@ -156,10 +175,15 @@ class ServerEnvironmentTest {
         ServiceAccountTest.assumeOthersCanSearchAbove(directory);
     }
 
+    // 【補足】OS に "nobody" アカウントがあるか。無い環境ではそのアカウントを使うテストを assumeTrue でスキップする。
     private static boolean nobodyExists() {
         return ServiceAccountTest.nobodyExists();
     }
 
+    // 【補足】このファイルの中心となるテスト（issue #16057 の再発防止）。明示した設定ファイルだけでなく、
+    // そこからの spring.config.import、プロファイル別ファイル（application-edge.yml）、既定の場所の
+    // config/application.yml まで、サーバーが実際に読むすべてのファイルを列挙し、それぞれ config 行（PASS）を出すことを確認する。
+    // 同梱の既定値（クラスパス上の application.yml）は値としては読むが、ファイル行には出さない。
     @Test
     void readsEveryFileTheServerReadsBesideTheNamedOne() throws IOException {
         // server.env names /etc's file, and the server also reads the
@@ -208,6 +232,7 @@ class ServerEnvironmentTest {
         }
     }
 
+    // 【補足】同じファイルが 2 つの場所指定から見つかっても、一覧には 1 回だけ載ることを確認する。
     @Test
     void listsAFileReadThroughTwoLocationsOnce() throws IOException {
         // The launcher names config/application.yml, which Spring's default
@@ -222,6 +247,8 @@ class ServerEnvironmentTest {
         assertEquals(List.of(config), prepared.files());
     }
 
+    // 【補足】自分自身を指すシンボリックリンクを含む場所でも無限ループせず（30 秒のタイムアウトで保証）、
+    // ファイルも隠れディレクトリも報告しないことを確認する。
     @Test
     void stopsAtASymbolicLinkToItself() throws IOException {
         // Spring reads no file through it, and the check names no directory for it.
@@ -234,6 +261,8 @@ class ServerEnvironmentTest {
         assertEquals(List.of(), prepared.hidden());
     }
 
+    // 【補足】Linux カーネルはシンボリックリンクを最大 40 段までしかたどらない。事前チェックも同じ上限で動き、
+    // 41 段では到達不能（何も報告しない）、40 段なら「中を覗けないディレクトリ」（Hidden）として報告することを確認する。
     @Test
     @EnabledOnOs(OS.LINUX)
     void followsNoMoreSymbolicLinksThanTheKernel() throws IOException {
@@ -270,6 +299,8 @@ class ServerEnvironmentTest {
         }
     }
 
+    // 【補足】spring.config.location（場所の「置き換え」）を指定すると、クラスパス上の同梱既定値（server.address=127.0.0.1）
+    // まで読まれなくなる Spring の挙動を再現できていることを確認する。外部公開の危険に気付くために重要。
     @Test
     void aReplacedLocationDropsTheClasspathDefaults() throws IOException {
         // spring.config.location replaces the classpath location as well, and
@@ -286,6 +317,7 @@ class ServerEnvironmentTest {
                 .environment().getProperty("server.address"));
     }
 
+    // 【補足】後に指定した場所の値が優先されるが、後のファイルに無いキー（server.address）は前のファイルの値が残ることを確認する。
     @Test
     void laterLocationsOverrideEarlierOnesWithoutDroppingKeys() throws IOException {
         Path first = write("first.yml", "server:\n  address: 0.0.0.0\n  port: 1\n");
@@ -299,6 +331,8 @@ class ServerEnvironmentTest {
         assertEquals("0", environment.getProperty("server.port"));
     }
 
+    // 【補足】コマンドライン引数の spring.config.additional-location が環境変数より優先され、
+    // 環境変数側のファイルは読まれないことを確認する。
     @Test
     void theArgumentNamesTheLocationOverTheVariable() throws IOException {
         Path argument = write("argument.yml", "server.port: 9091\n");
@@ -311,6 +345,11 @@ class ServerEnvironmentTest {
         assertEquals(List.of(argument), prepared.files());
     }
 
+    // 【補足】サーバーが起動に失敗する設定（存在しないファイルの指定、YAML 構文エラー）を config 行の FAIL として報告し、
+    // 原因のファイルと行・列を特定することを確認する。Spring のエラーにはファイル名が無いため、事前チェックが
+    // 候補ファイルを自前で解析して原因を探す。その際、実際には読まれなかった候補に含まれる「悪意ある YAML」
+    // （自己参照エイリアス、Billion Laughs 型の指数的展開）で固まらないこと（assertTimeoutPreemptively で 10 秒以内）、
+    // 未知のタグ・重複キー・巨大ファイルも Spring と同じエラーになることも検証している。
     @Test
     void failsTheConfigRowWhereTheServerWouldNotStart() throws IOException {
         Path missing = directory.resolve("missing.yml");
@@ -367,6 +406,8 @@ class ServerEnvironmentTest {
         // Spring stopped at the first, so a candidate it never read may hold
         // an alias its YAML loader would follow without end; that is no
         // culprit, and the row still names the file.
+        // Spring は最初のファイルで停止したので、実際には読まなかった候補ファイルに、YAML ローダーが
+        // 無限にたどるエイリアスが含まれていても原因ではない。報告行は引き続き最初のファイルを示す。
         Path endless = write("f/w/a/app.conf", "a: &x [*x]\n");
         assertEquals(broken + ", line 2, column 1: expected the node content,"
                 + " but found '<stream end>'", refused(named("optional:file:"
@@ -375,12 +416,16 @@ class ServerEnvironmentTest {
         // A wildcard's variant of a profile no one activated is a candidate
         // Spring never read: nor is one whose key holds a collection that
         // holds itself, which overflows as it is hashed.
+        // ワイルドカードで見つかる、誰も有効にしていないプロファイル用ファイルも Spring が読まなかった
+        // 候補である。自分自身を含むコレクションをキーに持ち、ハッシュ計算でスタックオーバーフローする
+        // ファイルも同様に原因ではない。
         Path unparsed = write("chain/sub/application.yml", "server: [\n");
         write("chain/sub/application-edge.yml", "? [&a [*a]]\n: 1\n");
         assertEquals(unparsed + ", line 2, column 1: expected the node content, but found"
                 + " '<stream end>'", refused(named("optional:file:" + directory.resolve("chain")
                         + "/*/")).detail());
         // Nor one that would expand an alias of aliases without end.
+        // エイリアスのエイリアスを際限なく展開してしまうファイル（いわゆる Billion Laughs 攻撃）も同様である。
         StringBuilder laughs = new StringBuilder("{a0: &a0 [x]");
         for (int level = 1; level < 9; level++) {
             laughs.append(", a").append(level).append(": &a").append(level).append(" [")
@@ -388,6 +433,7 @@ class ServerEnvironmentTest {
                     .append("]");
         }
         // Nor one whose key is such an alias, which hashing would expand.
+        // そのようなエイリアスをキーに持ち、ハッシュ計算で展開されてしまうファイルも同様である。
         StringBuilder keyed = new StringBuilder("a0: &a0 [x]\n");
         for (int level = 1; level < 11; level++) {
             keyed.append('a').append(level).append(": &a").append(level).append(" [")
@@ -442,6 +488,8 @@ class ServerEnvironmentTest {
                         + directory.resolve("nulw") + "/*/x\u0000.yml,file:" + broken)).detail());
     }
 
+    // 【補足】設定ファイルの解析に失敗しても、他の行は「Spring に渡された入力」（引数・環境変数・同梱既定値）で
+    // 評価を続けられることを確認する。失敗前のファイルの値（server.port=9090）は混ざらない。
     @Test
     void theOtherRowsReadWhatSpringWasGivenWhereItRefuses() throws IOException {
         Path fine = write("fine.yml", "server.port: 9090\n");
@@ -471,6 +519,8 @@ class ServerEnvironmentTest {
         assertTrue(checks.isEmpty(), checks.toString());
     }
 
+    // 【補足】ファイル内で有効化されたプロファイルの別ファイルが構文エラーの場合、有効でないプロファイルのファイル
+    // （別のエラーを含んでいても）ではなく、実際に読まれた edge 用ファイルを原因として示すことを確認する。
     @Test
     void namesTheProfileVariantThatDoesNotParse() throws IOException {
         // The named file activates the profile, so the environment Spring
@@ -496,6 +546,8 @@ class ServerEnvironmentTest {
                 refused(named("optional:file:" + config.getParent() + "/")).detail());
     }
 
+    // 【補足】読み取り権限の無いファイルを、Spring の FileNotFoundException から特定し、
+    // 「どのアカウントが読めないか」と chown/chmod の修正案を示すことを確認する（import 経由でも同様）。
     @Test
     void namesTheFileThisProcessCannotRead() throws IOException {
         // Spring words it as its cause's FileNotFoundException, with the
@@ -519,6 +571,8 @@ class ServerEnvironmentTest {
         assertEquals(ManagedAgentPreflight.unreadableFix(user, locked.toString()), config.fix());
     }
 
+    // 【補足】ServerEnvironment.failure() が、Spring・NIO のどちらの例外表現（絶対パス・相対パス・AccessDeniedException）からでも
+    // 読めなかったファイルを特定できることを確認する。読める・存在するの判定はラムダで差し替えている。
     @Test
     void namesTheFileTheIoErrorNamesWhereverSpringFoundIt() throws IOException {
         // An import inside another file names a file no location does.
@@ -548,6 +602,9 @@ class ServerEnvironmentTest {
                 file -> false, directory).detail());
     }
 
+    // 【補足】サービスアカウント（QWEN_MANAGED_AGENT_SERVICE_USER=nobody）を指定した場合:
+    // サーバーも読めないなら「nobody が読めない」と修正案を示し、事前チェック実行者だけが読めないなら
+    // 「nobody か root で --check を実行せよ」と案内することを確認する。
     @Test
     void namesTheServiceAccountWhereTheServerCannotReadTheFile() throws IOException {
         assumeOthersCanSearchTheDirectory();
@@ -585,6 +642,8 @@ class ServerEnvironmentTest {
         assertEquals("run --check as nobody or as root", config.get(0).fix());
     }
 
+    // 【補足】configFailureCheck() が、サービスアカウントの視点（所有者・モードから算出）で読めるかどうかに応じて
+    // 「アカウントが読めない」「実行者が調べられない」を出し分けることを、複数のパターンで確認する。
     @Test
     void namesTheAccountThatMustReadTheFileItCannot() throws IOException {
         assumeOthersCanSearchTheDirectory();
@@ -651,6 +710,8 @@ class ServerEnvironmentTest {
         assertEquals("x", check.detail());
     }
 
+    // 【補足】入れないディレクトリの奥のファイルを Spring は「存在しない」と扱うが、事前チェックは「存在しない」と
+    // 断定せず「読めない」と報告することを確認する（本当に無い場合は "does not exist"）。
     @Test
     void saysAFileBehindADirectoryItCannotEnterIsNotMissing() throws IOException {
         // Spring reads a file it cannot see as missing; this process can
@@ -669,6 +730,8 @@ class ServerEnvironmentTest {
                 environment, file -> true, file -> true, directory).detail());
     }
 
+    // 【補足】運用者のログインでは中を覗けない設定ディレクトリ（root:qwen 0750 など）について、
+    // 「ファイルが無い」ではなく「覗けないディレクトリがある」と報告することを確認する。
     @Test
     void namesADirectoryItCannotLookInRatherThanNoFile() throws IOException {
         assumeOthersCanSearchTheDirectory();
@@ -830,6 +893,8 @@ class ServerEnvironmentTest {
                 file + " (Permission denied)"));
     }
 
+    // 【補足】Spring の失敗原因になり得る複数のファイルのうち、実際に読めなかったファイルを正しく選ぶことを確認する。
+    // 読めて解析もできるファイルや、有効でないプロファイルのファイルは原因から除外する。
     @Test
     void namesTheFileTheProcessCannotReadAmongThoseItMayHaveFailedOn() throws IOException {
         // As root reads every file, the account's view is passed in.
@@ -873,6 +938,8 @@ class ServerEnvironmentTest {
                 file -> false, directory).detail());
     }
 
+    // 【補足】Spring Boot の既定の検索場所（作業ディレクトリの ./ と ./config/、./config/*/）にあるファイルも
+    // 明示なしで見つけることを確認する。spring.config.location で置き換えた場合や、spring.config.name の扱いも検証する。
     @Test
     void looksAtTheDefaultLocationsInTheWorkingDirectory() throws IOException {
         // Nothing names the distribution's config/application.yml, which the
@@ -932,6 +999,8 @@ class ServerEnvironmentTest {
                         file -> false, directory).detail());
     }
 
+    // 【補足】全行コメントアウトされた配布例のように、設定を 1 つも持たないファイルでもサーバーが読む以上は一覧に載せ、
+    // パーミッション検査の対象にすることを確認する（コメントにも秘密が書かれている可能性があるため）。
     @Test
     void listsTheFilesTheServerReadsThatHoldNoSetting() throws IOException {
         // The shipped example copied to a default location, every line a
@@ -977,11 +1046,14 @@ class ServerEnvironmentTest {
     // setting have no precedence to keep.
     // ファイルを順不同でそれぞれ1回列挙する。設定を含まない指定場所のファイル間には維持すべき優先順位
     // がない。
+    // 【補足】順序を無視し、重複が無いことも含めてファイル一覧が期待集合と一致するかを確認するヘルパー。
     private static void assertSameFiles(Set<Path> expected, List<Path> files) {
         assertEquals(expected, Set.copyOf(files), files.toString());
         assertEquals(expected.size(), files.size(), files.toString());
     }
 
+    // 【補足】場所の書き方（ワイルドカード */、拡張子ヒント [.yml]、大文字拡張子、空の location/name、
+    // ".." で始まるディレクトリ＝Kubernetes ConfigMap の ..data など）ごとに、Spring が実際に探すファイルだけを列挙することを確認する。
     @Test
     void findsTheFilesSpringLooksForHoweverALocationIsSpelled() throws IOException {
         // Each holds no setting, so only where Spring looked finds it: a
@@ -1056,6 +1128,9 @@ class ServerEnvironmentTest {
         }
     }
 
+    // 【補足】ワイルドカードの後がファイル名でなく拡張子だけの指定（*/properties など）での Spring の独特な挙動を
+    // そのまま再現することを確認する。*/properties は Spring 自身が「'*/' で終わる必要がある」と拒否し、
+    // */xproperties は拡張子直前の 1 文字を切り落として各ディレクトリの ".properties" を探す。
     @Test
     void leavesAWildcardFileNamedOnlyByAnExtensionToSpring() throws IOException {
         // */properties leaves Spring a location whose last directory is no
@@ -1099,6 +1174,8 @@ class ServerEnvironmentTest {
                 prepared.configurations());
     }
 
+    // 【補足】秘密を含むかの判定は、Spring がそのファイルを読むのと同じ形式（YAML か .properties か、拡張子ヒントを考慮）で
+    // 解析して行うことを確認する。形式を取り違えると、秘密を見逃したり誤検出したりするため。
     @Test
     void readsAFileForASecretAsTheLoaderSpringReadsItWith() throws IOException {
         // The loader is the one a location names, which a hint may name
@@ -1260,6 +1337,9 @@ class ServerEnvironmentTest {
         assertEquals(ManagedAgentPreflight.Status.WARN, rows(prepared).get(0).status());
     }
 
+    // 【補足】コメントアウトされた行も「コメントを外したら設定になる」ものとして秘密の有無を判定することを確認する。
+    // 運用者がパスワード行をコメントにしただけでファイルに秘密が残っているケースを WARN にするため。
+    // マーカーの数・インデント・YAML のリスト項目・UTF-16 の XML などの書き方の違いを網羅している。
     @Test
     void readsACommentAsTheSettingItWouldBeUncommented() throws IOException {
         // .properties reads white space as a separator, so this is the
@@ -1358,6 +1438,8 @@ class ServerEnvironmentTest {
         assertEquals("chmod 600 " + both, rows.get(0).fix());
     }
 
+    // 【補足】コメント内の秘密判定を、エスケープ・行継続・コレクション・マージキー・大量のエイリアス・XML コメントなど、
+    // あらゆる書き方で一貫して行えることを確認する。値の無いキーや単なる説明文は秘密とみなさない。
     @Test
     void judgesWhatACommentHoldsHoweverItIsWritten() throws IOException {
         Map<Path, ManagedAgentPreflight.Status> expected = new HashMap<>();
@@ -1522,6 +1604,8 @@ class ServerEnvironmentTest {
         assertEquals(expected, verdicts);
     }
 
+    // 【補足】import のプレースホルダーを解決できない等で「Spring が読んだファイルを特定できない」場合でも、
+    // 分かっているファイルの行は残し、特定できない旨を WARN で示すことを確認する。
     @Test
     void keepsTheRowsWhereItCannotTellTheFilesSpringRead() throws IOException {
         // Spring prepares these, but the check cannot resolve the import's
@@ -1579,6 +1663,8 @@ class ServerEnvironmentTest {
         }
     }
 
+    // 【補足】file:/[.properties] のように Spring がルート "/" をファイルとして読む指定では、他のファイルを特定できない理由を
+    // 最後の WARN 行に明記することを確認する。
     @Test
     void saysWhyItCannotTellTheFilesWhereSpringReadsTheRootAsAFile() {
         // Under file:/[.properties] Spring reads / as a properties file, its
@@ -1605,11 +1691,15 @@ class ServerEnvironmentTest {
         assertEquals("cannot tell which other files the server reads: " + why, last.detail());
     }
 
+    // 【補足】コメント内に悪意ある YAML 風の文字列（Billion Laughs、5000 段の連鎖など）があっても、
+    // 秘密判定の処理時間・メモリが爆発しないこと（DoS 耐性）を確認する。
     @Test
     void boundsWhatACommentCanCost() throws IOException {
         // Spring's YAML loader follows an alias that holds itself, and
         // expands one alias of another without end; a comment never runs
         // either, and a long line of comments takes no time to judge.
+        // Spring の YAML ローダーは自分自身を含むエイリアスをたどり、エイリアスのエイリアスを際限なく
+        // 展開する。コメント内ではどちらも起こらず、長いコメント行でも判定に時間はかからない。
         StringBuilder laughs = new StringBuilder("# {a0: &a0 [x]");
         for (int level = 1; level < 9; level++) {
             laughs.append(", a").append(level).append(": &a").append(level).append(" [");
@@ -1704,6 +1794,8 @@ class ServerEnvironmentTest {
         });
     }
 
+    // 【補足】config tree（Kubernetes の Secret をマウントしたときのように、1 プロパティ = 1 ファイルの形式）の
+    // 各ファイルを列挙し、プロパティ名から秘密かどうかを判定することを確認する。
     @Test
     void listsEachFileOfAConfigTree() throws IOException {
         // A mounted Secret presents one file for each property.
@@ -1750,6 +1842,8 @@ class ServerEnvironmentTest {
                 ManagedAgentPreflight.configFileCheck(password, null).status());
     }
 
+    // 【補足】secretProperty() が設定リファレンスどおりに秘密プロパティ（password, token, key など）を判定し、
+    // 秘密ファイルへのパスや ID は秘密としないことを確認する。
     @Test
     void tellsTheSecretPropertiesAsTheConfigurationReferenceDoes() {
         for (String secret : List.of("spring.datasource.password",
@@ -1787,6 +1881,8 @@ class ServerEnvironmentTest {
         }
     }
 
+    // 【補足】ファイル内で宣言されたキー名（緩やかなバインドの別綴りやコメントアウトされたキーを含む）と、
+    // 値そのもの（JDBC URL のパスワードパラメーター、URL のユーザー情報）から秘密の有無を判定することを確認する。
     @Test
     void judgesAFileByTheKeysItDeclares() throws IOException {
         // The same rule as a config tree value file's name: a token the
@@ -1887,6 +1983,8 @@ class ServerEnvironmentTest {
                 inlineLater, ManagedAgentPreflight.Status.WARN), verdicts);
     }
 
+    // 【補足】値も既定値も無いプレースホルダー（${QMA_PREFLIGHT_UNSET}）がサーバーの読む設定にある場合、
+    // その設定を読む行（auth・server-port・database）だけを FAIL にし、他の行（java など）は引き続き実行することを確認する。
     @Test
     void failsTheRowsThatReadASettingSpringCannotResolve() throws IOException {
         // A placeholder with no value and no default, in a file the server
@@ -1912,6 +2010,8 @@ class ServerEnvironmentTest {
         assertEquals(ManagedAgentPreflight.Status.SKIP, rows.get("capacity").status());
     }
 
+    // 【補足】同じファイルが「設定ファイル」としても「config tree の値ファイル」としても読まれる場合、
+    // 両方の観点（キー・値とプロパティ名）で秘密判定することを確認する。
     @Test
     void judgesAFileAConfigTreeAlsoReadsByBoth() throws IOException {
         // A config tree imported over a configuration file's directory reads
@@ -2016,6 +2116,8 @@ class ServerEnvironmentTest {
                         .findFirst().orElseThrow().status(), rows.toString());
     }
 
+    // 【補足】SPRING_CONFIG_IMPORT（環境変数）、-D システムプロパティ（JAVA_TOOL_OPTIONS 経由など）、
+    // ファイル内 import のプレースホルダーなど、あらゆる入口から指定されたファイルを列挙することを確認する。
     @Test
     void readsTheImportsTheArgumentsTheEnvironmentAndTheSystemPropertiesName() throws IOException {
         // A top-level import, as SPRING_CONFIG_IMPORT gives it.
@@ -2047,6 +2149,7 @@ class ServerEnvironmentTest {
         assertEquals(Set.of(declaring, near), Set.copyOf(prepared.files()));
     }
 
+    // 【補足】場所指定に含まれる ${...} プレースホルダーを Spring と同じく解決する（ファイルからは供給できない）ことを確認する。
     @Test
     void resolvesAPlaceholderInALocationAsSpringDoes() throws IOException {
         // systemd does not expand ${...} in an environment file; Spring does,
@@ -2070,6 +2173,8 @@ class ServerEnvironmentTest {
         assertEquals(List.of(named), prepared.files());
     }
 
+    // 【補足】同じエラーを持つ候補が複数あり原因を 1 つに絞れない場合はすべて示し、
+    // 有効なプロファイルやベースファイルで特定できる場合はそれだけを示すことを確認する。
     @Test
     void namesEveryVariantThatHoldsTheErrorUnlessAProfileSaysWhich() throws IOException {
         // Two variants with the very same error at the very same place.
@@ -2101,6 +2206,7 @@ class ServerEnvironmentTest {
                 refused(named("optional:file:" + config.getParent() + "/")).detail());
     }
 
+    // 【補足】application.xml（XML 形式のプロパティ）も読まれるファイルとして列挙することを確認する。
     @Test
     void listsAnXmlFileTheServerReads() throws IOException {
         // Spring reads application.xml, whose values carry no origin.
@@ -2116,6 +2222,9 @@ class ServerEnvironmentTest {
         assertEquals("chmod 600 " + xml, rows(prepared).get(0).fix());
     }
 
+    // 【補足】検索場所を決める設定（spring.config.location / name）は引数・環境変数などファイル以外からだけ読み、
+    // ファイル内の指定は無視するという Spring の規則と、ベースファイル → プロファイル別ファイルの順序、
+    // import の相対パスの基準を確認する。
     @Test
     void readsTheLocationsSpringReadsBeforeAnyFile() throws IOException {
         // A file cannot move Spring's locations: it ignores
@@ -2170,6 +2279,7 @@ class ServerEnvironmentTest {
                 ServerEnvironment.files(prepared.environment(), directory));
     }
 
+    // 【補足】file: の後のコロンはパスの一部、file: が無い classpath:/ はクラスパスを意味するという解釈を確認する。
     @Test
     void readsALocationWhosePathHoldsAColon() throws IOException {
         // After file:, a colon is part of the path, as Spring reads it.
@@ -2187,6 +2297,8 @@ class ServerEnvironmentTest {
         assertEquals(List.of(), ServerEnvironment.files(prepared.environment(), directory));
     }
 
+    // 【補足】ISO-8859-1 の .properties、BOM 付き UTF-16（両エンディアン）・UTF-8 の YAML など、
+    // どのエンコーディングでも秘密を検出してパーミッション検査を行うことを確認する。
     @Test
     void checksThePermissionsOfAConfigurationFileInAnyEncoding() throws IOException {
         // Spring reads .properties as ISO-8859-1, where any byte is a character.
@@ -2222,6 +2334,7 @@ class ServerEnvironmentTest {
         assertNull(prepared.failure());
     }
 
+    // 【補足】サービスアカウントを指定すると、各ファイル行がそのアカウントの権限で可読性を判定することを確認する。
     @Test
     void checksEachFileAsTheServiceAccount() throws IOException {
         assumeOthersCanSearchTheDirectory();
@@ -2241,6 +2354,7 @@ class ServerEnvironmentTest {
                 own.toString()), rows.get(1).fix());
     }
 
+    // 【補足】Spring が I/O エラーを同じ内容のメッセージで包んでも、報告では原因を 1 回だけ表示することを確認する。
     @Test
     void saysAWrappedCauseOnce() {
         // Spring wraps an I/O error in a message that repeats it.
@@ -2257,6 +2371,7 @@ class ServerEnvironmentTest {
                 environment(Map.of()), file -> true, file -> false, directory).detail());
     }
 
+    // 【補足】サーバーが設定ファイルを 1 つも読まない（任意指定の場所が存在しない）場合は WARN にすることを確認する。
     @Test
     void warnsWhenTheServerReadsNoFile() {
         // An optional location that does not exist is no file the server reads.
@@ -2275,6 +2390,8 @@ class ServerEnvironmentTest {
                 + " config/application.yml, for the credential key ring", rows.get(0).fix());
     }
 
+    // 【補足】issue で報告されたケースの回帰テスト。server.port が明示ファイルではなく既定の場所のファイルにだけある場合でも、
+    // server-port 行がサーバーの実際のポートを検査することを確認する。
     @Test
     void theRowsCheckTheSettingsFromAFileBesideTheNamedOne() throws IOException {
         // The issue's case: server.port only in the file the named one does
@@ -2318,6 +2435,8 @@ class ServerEnvironmentTest {
                 "FAIL " + beside + " is not readable by nobody"), Set.copyOf(config));
     }
 
+    // 【補足】別 JVM（子プロセス）を配布物ルートを作業ディレクトリとして起動し、サーバーのエントリーポイントが
+    // 何も明示しなくても既定の場所のファイルを読むことを確認する（このテスト JVM の作業ディレクトリは変えられないため）。
     @Test
     void readsTheFilesAtTheDefaultLocationsOfTheDirectoryItRunsIn() throws Exception {
         // The server's own entry point, in a JVM whose working directory is

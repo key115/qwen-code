@@ -5,6 +5,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: フォーク圧縮 runForkCompact() / runPartialForkCompact()
+// （./fork-compact.ts）の単体テスト。フォーク圧縮とは、親の会話と同じシステムプロンプト・
+// ツール定義を使った「1 ターン限り・ツール実行禁止」の子エージェント（runForkedAgent）に
+// 会話を要約させ、[境界マーカー, 要約, 保持した末尾...] の新しい履歴を作る処理。
+// 親と先頭を揃えることでプロンプトキャッシュ（prefix cache）を再利用できる。
+// 主な検証観点:
+//   1. 要約対象の分割: 最新のレスポンスグループ（ツール呼び出しとその結果）は要約せずそのまま残す
+//   2. リクエスト内容: 選択された圧縮用モデル・親のリクエスト先頭部分・ツール禁止の指定
+//   3. 失敗の分類: クォータ・認証・レート制限・サーバーエラー・ローカルエラー等を failureReason に
+//      正しく振り分ける（./cleanup.ts のサーキットブレーカーが参照する）
+//   4. 要約の解析: <analysis>/<summary> タグの有無や不完全な出力への寛容な対応
+//   5. 復旧: プロンプト過大（PTL: prompt too long）・メディア過大時にインライン画像を外す、
+//      古いメッセージを削るなどして再試行する
+//   6. 中断（AbortSignal）の伝搬と、使用量（課金）の通知
+// runForkedAgent は全テストでモックし、成功・失敗の応答を自由に差し替える。
 import {
   testModelProviderManager,
   testProviderModelResolution,
@@ -31,10 +46,13 @@ import { makeAssistant, makeUser } from './test-helpers.js';
 import type { AssistantMessage, Message } from './message-types.js';
 import type { CompressionStageContext } from './types.js';
 
+// 【補足】要約用の子エージェント実行をモック化（実際の LLM は呼ばない）。
 vi.mock('../core/forkedAgent.js', () => ({
   runForkedAgent: vi.fn(),
 }));
 
+// 【補足】「プロンプトが長すぎる」（prompt_too_long）種別のモデル推論エラーを作るヘルパー。
+// phase: 'before_output' は出力が始まる前に失敗したことを表す（再試行可能）。
 function ptlError(message: string): ModelInferenceError {
   return new ModelInferenceError(message, {
     kind: 'prompt_too_long',
@@ -42,6 +60,8 @@ function ptlError(message: string): ModelInferenceError {
   });
 }
 
+// 【補足】user → assistant → user の 3 メッセージを持つ、手動圧縮（force: true）用の
+// 標準的なステージコンテキスト。
 function createContext(): CompressionStageContext {
   const manager = testModelProviderManager();
   const history = [
@@ -91,6 +111,8 @@ function createContext(): CompressionStageContext {
   };
 }
 
+// 【補足】HTTP 403 とプロバイダー独自のエラーコード（既定 '112'＝クォータ切れ）を持つ
+// エラーを作る。Object.assign で Error オブジェクトに任意のプロパティを後付けしている。
 function createQuotaError(code: string | number = '112') {
   return Object.assign(new Error('quota exhausted'), {
     code,
@@ -99,6 +121,11 @@ function createQuotaError(code: string | number = '112') {
   });
 }
 
+// 【補足】M1〜M10 の 10 メッセージを持つコンテキストを作る。構成:
+//   M1 ユーザー依頼 / M2-M3 Read 呼び出しと結果（response-1）/ M4-M5 Grep（response-2）/
+//   M6-M7 Bash（response-3）/ M8 ユーザーの追加指示 / M9-M10 Read 呼び出しと結果（response-4）
+// 同期圧縮では最新のレスポンスグループ（response-4 = M9/M10）を要約せず保持し、
+// M1〜M8 だけを要約する、という分割の検証に使う。uuid も 'M1'〜'M10' に固定する。
 function createTenMessageContext(): CompressionStageContext {
   const response = (
     marker: string,
@@ -134,6 +161,9 @@ function createTenMessageContext(): CompressionStageContext {
 }
 
 describe('fork compact requests', () => {
+  // 【補足】全体圧縮・部分圧縮のどちらでも、選択された Qwen 系モデルに対しては
+  // <summary> のみを求める指示になり、ツール使用禁止（toolChoice: 'none'）・
+  // 最大 1 ターン（maxTurns: 1）でリクエストされること。
   it.each(['full', 'partial'] as const)(
     'requests only a summary from the selected Qwen model for %s compaction',
     async (mode) => {
@@ -166,6 +196,9 @@ describe('fork compact requests', () => {
     },
   );
 
+  // 【補足】外側のライフサイクルエラー（code: 'http_error', status: 403）が、内側の原因
+  // （プロバイダーの 503）を包んでいる場合、外側のコードでエラーコードを捏造せず、
+  // プロバイダーのステータス 503 を providerStatus として報告すること。
   it('does not replace a missing Provider code with an outer lifecycle code', async () => {
     const failure = new ModelInferenceError('Provider failed', {
       kind: 'server',
@@ -184,6 +217,8 @@ describe('fork compact requests', () => {
     expect(result.info.providerStatus).toBe(503);
   });
 
+  // 【補足】各テスト前に runForkedAgent のモックの実装と呼び出し履歴をリセットし、
+  // 各テスト後に環境変数のスタブを戻す。
   beforeEach(() => {
     vi.mocked(runForkedAgent).mockReset();
   });
@@ -192,6 +227,9 @@ describe('fork compact requests', () => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】分割の基本形: フォークに送る文脈には M1〜M8 だけが含まれ、保持する M9/M10
+  // （と呼び出し ID read-2）は含まれない。新しい履歴は
+  // [境界（要約数 8）, 要約, M9, M10] の 4 件で、M9/M10 は元のオブジェクトそのもの（toBe）であること。
   it('summarizes M1-M8 without sending the preserved M9/M10 tool pair to the fork', async () => {
     const context = createTenMessageContext();
     vi.mocked(runForkedAgent).mockResolvedValueOnce({
@@ -228,6 +266,10 @@ describe('fork compact requests', () => {
     expect(result.newHistory![3]).toBe(context.workingHistory[9]);
   });
 
+  // 【補足】最新のレスポンスグループが複数の assistant メッセージ（説明テキスト・並列の
+  // ツール呼び出し 2 つ）と 2 つのツール結果から成る場合でも、グループ全体を丸ごと保持し、
+  // どの部分もフォークには送らないこと。グループを途中で切ると tool_use と tool_result の
+  // 対応が崩れるため、responseGroupId 単位で扱う必要がある。
   it('preserves every assistant block and both tool results in the latest response group', async () => {
     const context = createTenMessageContext();
     const firstCall = context.workingHistory[8] as AssistantMessage;
@@ -305,6 +347,8 @@ describe('fork compact requests', () => {
     });
   });
 
+  // 【補足】レスポンスグループが 1 つしか無い（それより古い応答が無い）場合は、保持すると
+  // 要約対象が無くなるので、全体を要約する（full-summary）方式にフォールバックすること。
   it('keeps full-summary recovery available when the opening response is the only response group', async () => {
     const context = createTenMessageContext();
     context.workingHistory = context.workingHistory.slice(0, 3);
@@ -330,6 +374,11 @@ describe('fork compact requests', () => {
     });
   });
 
+  // 【補足】旧来の環境変数 QODER_SEGMENTED_COMPACTION の値に関わらず、分割（最新グループの保持）が
+  // 常に有効であること（AGENTS.md「No environment variable or feature gate is required」）。
+  // 要約メッセージの末尾には「この後のメッセージは圧縮前の最新メッセージをそのまま残したもの」
+  // という注意書きが付くことも確認する。
+  // 【補足】全ケースで preserved: true なので、テスト本体の preserved が false 側の分岐は現状使われていない。
   it.each([
     { value: undefined, preserved: true },
     { value: 'false', preserved: true },
@@ -391,6 +440,9 @@ describe('fork compact requests', () => {
     },
   );
 
+  // 【補足】同じプロセス内で環境変数を false → true → false と切り替えても、毎回分割が
+  // 有効なままであること（値をキャッシュして挙動が変わる、といった回帰の防止）。
+  // `[...].entries()` は [インデックス, 値] の組を順に返す（Java の拡張 for にインデックスを付けた形）。
   it('keeps synchronous segmentation enabled when the obsolete environment variable changes', async () => {
     vi.mocked(runForkedAgent).mockResolvedValue({
       messages: [],
@@ -419,6 +471,10 @@ describe('fork compact requests', () => {
     }
   });
 
+  // 【補足】フォークの文脈には、親リクエストで実際に送った先頭部分（requestPrefixMessages）を
+  // そのまま使い、Config からメモリ（AGENTS.md 等）を読み直さないこと。読み直すと親と内容が
+  // ずれてプロンプトキャッシュが効かなくなり、古い内容が混ざる恐れもある。
+  // また圧縮指示が「内部指示であり、ユーザーメッセージ一覧に含めない」旨を伝えることも確認する。
   it('uses the exact parent request prefix instead of re-reading Config', async () => {
     const context = createContext();
     const getUserContext = vi.fn(() => ({
@@ -459,6 +515,9 @@ describe('fork compact requests', () => {
     );
   });
 
+  // 【補足】先頭部分が空の場合（サブエージェント等）でも Config のメモリを読み直さず、
+  // 作業履歴にあるサブエージェント自身の文脈だけを（重複なく 1 回）使うこと。
+  // メインセッション専用のメモリがサブエージェントの要約に漏れるのを防ぐ。
   it('does not re-read Config memory when the parent request prefix is empty', async () => {
     const context = createContext();
     const getUserContext = vi.fn(() => ({
@@ -493,6 +552,7 @@ describe('fork compact requests', () => {
     expect(getUserContext).not.toHaveBeenCalled();
   });
 
+  // 【補足】呼び出し側が指定したカスタムコンテキスト（テナント情報など）がフォークにも渡ること。
   it('forwards custom context to the compact fork', async () => {
     const context = createContext();
     const customContext = { tenant: 'pds', request_scope: 'compact-test' };
@@ -510,6 +570,8 @@ describe('fork compact requests', () => {
     );
   });
 
+  // 【補足】ここから失敗分類のテスト。リクエスト失敗は「空の要約」とは別のステータス
+  // （COMPRESSION_FAILED_MODEL_REQUEST）になり、コード 112 / HTTP 403 はクォータ切れと判定される。
   it('classifies full fork request failures separately from empty summaries', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(createQuotaError());
 
@@ -524,6 +586,7 @@ describe('fork compact requests', () => {
     expect(result.info.errorCode).toBe('112');
   });
 
+  // 【補足】エラーコードが数値 112 でも文字列 '112' と同様にクォータ切れと判定されること。
   it('classifies numeric quota provider codes', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(createQuotaError(112));
 
@@ -537,6 +600,9 @@ describe('fork compact requests', () => {
     expect(result.info.errorCode).toBe('112');
   });
 
+  // 【補足】サードパーティのプロバイダーが返した 403 + code 122 は、自社サービス固有の
+  // クォータコードと解釈せず、一般的な認証エラー（auth_error）として扱うこと。
+  // コード体系はプロバイダーごとに異なるため、出所（providerSource）で区別する。
   it('does not treat a third-party HTTP 403 with code 122 as Qoder quota', async () => {
     const context = createContext();
     const selection = context.input.modelResolution;
@@ -566,6 +632,8 @@ describe('fork compact requests', () => {
     });
   });
 
+  // 【補足】モデルが内容を理由に応答を拒否した場合（MODEL_REFUSAL）、表示用エラーコード 406 と
+  // 元のメッセージを UI 向けに設定すること。
   it('maps a semantic model refusal to dynamic error code 406', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(
       Object.assign(new Error('Content filtered'), {
@@ -585,6 +653,7 @@ describe('fork compact requests', () => {
     expect(result.info.errorCode).toBe('406');
   });
 
+  // 【補足】プロバイダーのコードが無ければ、既知の HTTP ステータス（416）をエラーコードに使う。
   it('uses a recognized ResultCode when no raw provider code is available', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(
       Object.assign(new Error('Request rejected'), { status: 416 }),
@@ -597,6 +666,7 @@ describe('fork compact requests', () => {
     expect(result.info.providerStatus).toBe(416);
   });
 
+  // 【補足】それも無ければ通信層のコード（invalid_request）をエラーコードに使う。
   it('uses the transport code when provider and ResultCode are unavailable', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(
       Object.assign(new Error('Transport failed'), { code: 'invalid_request' }),
@@ -608,6 +678,7 @@ describe('fork compact requests', () => {
     expect(result.info.errorCode).toBe('invalid_request');
   });
 
+  // 【補足】無料トライアルのクォータ切れ（コード 114）もクォータ切れと判定されること。
   it('classifies free-trial quota exhaustion', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(createQuotaError('114'));
 
@@ -621,6 +692,7 @@ describe('fork compact requests', () => {
     expect(result.info.errorCode).toBe('114');
   });
 
+  // 【補足】部分圧縮（runPartialForkCompact）でも全体圧縮と同じように失敗を分類すること。
   it('classifies partial fork request failures the same way', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(createQuotaError());
 
@@ -638,6 +710,7 @@ describe('fork compact requests', () => {
     expect(result.info.errorCode).toBe('112');
   });
 
+  // 【補足】モデルが空文字を返した場合は「空の要約」（COMPRESSION_FAILED_EMPTY_SUMMARY）になること。
   it('keeps empty model output on the existing empty-summary status', async () => {
     vi.mocked(runForkedAgent).mockResolvedValueOnce({
       messages: [],
@@ -654,6 +727,8 @@ describe('fork compact requests', () => {
     expect(result.info.failureReason).toBe('empty_summary');
   });
 
+  // 【補足】モデルが推論（reasoning）ブロックだけを返し本文が空だった場合、そのまま投げられても
+  // ModelInferenceError に包まれても（wrapped）、failureReason が 'reasoning_only' になること。
   it.each([false, true])(
     'preserves reasoning-only model completions in failure_reason (wrapped=%s)',
     async (wrapped) => {
@@ -687,6 +762,8 @@ describe('fork compact requests', () => {
     },
   );
 
+  // 【補足】cause の奥にあるカスタムプロバイダーへのアクセス拒否も検出し、'provider_access'
+  // （サーキットブレーカーで数えない失敗）として分類すること。
   it('preserves nested custom-provider access failures', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(
       Object.assign(new Error('Model request failed'), {
@@ -703,6 +780,10 @@ describe('fork compact requests', () => {
     expect(result.info.failureReason).toBe('provider_access');
   });
 
+  // 【補足】要約テキストの整形（タグ解析）のテストを全体・部分圧縮の両方で行う。
+  // compact() は指定した生出力を返すモックを仕込んで圧縮を 1 回実行するヘルパー。
+  // summaryParseReason はどの形式として解析したかの記録（paired: タグが対になっている、
+  // plain: タグなし、open_only/close_only: 開始/終了タグの片方だけ）。
   describe.each(['full', 'partial'] as const)('%s summary cleanup', (mode) => {
     async function compact(textContent: string) {
       vi.mocked(runForkedAgent).mockResolvedValueOnce({
@@ -717,6 +798,8 @@ describe('fork compact requests', () => {
         : runPartialForkCompact(context, { direction: 'up_to', pivotIndex: 1 });
     }
 
+    // 【補足】タグが揃っていない出力でも、中身が使えれば圧縮成功とすること。
+    // 対になった <summary> は「Summary:」見出し付きに整形され、<analysis> ブロックは除去される。
     it.each([
       [
         '<summary>paired summary</summary>',
@@ -756,6 +839,8 @@ describe('fork compact requests', () => {
       },
     );
 
+    // 【補足】空白以外の生出力があれば寛容に受け入れること（例: 分析だけ、閉じていない分析、
+    // 空の <summary>）。要約本文の中にタグ名が文字列として含まれていても壊さずに残すことも確認する。
     it.each([
       ['<analysis>draft</analysis>', '', 'summary_parse_plain'],
       [
@@ -791,6 +876,7 @@ describe('fork compact requests', () => {
       },
     );
 
+    // 【補足】空白・改行だけの出力は「空の要約」として失敗にすること。
     it('rejects whitespace-only raw output', async () => {
       const result = await compact(' \n ');
       expect(result.newHistory).toBeNull();
@@ -801,6 +887,8 @@ describe('fork compact requests', () => {
     });
   });
 
+  // 【補足】進捗イベント（summarizing / post_processing）に、起動理由（reactive）と
+  // 所有者情報（セッションスコープ・対象）がそのまま載ること。UI が正しいセッションに表示するため。
   it('preserves reactive trigger and owner on progress events', async () => {
     vi.mocked(runForkedAgent).mockResolvedValueOnce({
       messages: [],
@@ -836,6 +924,9 @@ describe('fork compact requests', () => {
     }
   });
 
+  // 【補足】1 回目は PTL で失敗、2 回目で成功するシナリオ。各フォークリクエストの完了時に
+  // onCompleted 経由で通知される「リクエスト ID と使用量（クレジット）」が、失敗した分も含めて
+  // onCompactUsage に順に報告され、圧縮結果自体には影響しないこと（課金の取りこぼし防止）。
   it('observes actual fork request ids and usage without changing the result', async () => {
     const usageEvents: unknown[] = [];
     const onUsage = (event: unknown) => usageEvents.push(event);
@@ -912,6 +1003,7 @@ describe('fork compact requests', () => {
     expect(result.info.compressionStatus).toBe(CompressionStatus.COMPRESSED);
   });
 
+  // 【補足】圧縮が失敗して境界が作られなかった場合でも、課金済みの使用量は報告されること。
   it('exposes billed usage when compression fails without a boundary', async () => {
     clearSessionCredits('root-session-main');
     const usageEvents: unknown[] = [];
@@ -947,6 +1039,9 @@ describe('fork compact requests', () => {
     }
   });
 
+  // 【補足】ここからメディア／PTL 復旧のテスト。大きな画像（base64）を含む履歴で
+  // 「プロンプトが長すぎる」エラーが出たら、2 回目は画像を '[image]' という文字列に置き換えて
+  // 再試行し、成功すること。
   it('retries prompt-too-long compaction without inline media', async () => {
     const context = createContext();
     context.workingHistory = [
@@ -987,6 +1082,7 @@ describe('fork compact requests', () => {
     expect(JSON.stringify(retryContext)).not.toContain('large-base64-payload');
   });
 
+  // 【補足】「メディアが大きすぎる」（media_too_large）エラーでも同様に画像を外して再試行すること。
   it('retries media-too-large compaction without inline media', async () => {
     const context = createContext();
     context.workingHistory = [
@@ -1029,6 +1125,11 @@ describe('fork compact requests', () => {
     expect(JSON.stringify(retryContext)).not.toContain('large-base64-payload');
   });
 
+  // 【補足】復旧手順が段階的に適用されることの確認:
+  //   1 回目: 元の履歴（画像あり）→ media_too_large で失敗
+  //   2 回目: 画像を外した履歴 → PTL で失敗
+  //   3 回目: さらに古いメッセージ（最初のユーザー依頼）を削った履歴 → 成功
+  // また、再試行用の加工はコピーに対して行い、元の workingHistory は変更しないこと。
   it('links media removal and PTL truncation to their actual summary forks', async () => {
     const context = createContext();
     context.workingHistory = [
@@ -1075,6 +1176,7 @@ describe('fork compact requests', () => {
     expect(context.workingHistory).toEqual(original);
   });
 
+  // 【補足】クォータ切れのように再試行しても直らないエラーでは、画像を外す再試行をせず 1 回で終えること。
   it('stops media recovery on a non-recoverable error', async () => {
     const context = createContext();
     context.workingHistory = [
@@ -1099,6 +1201,8 @@ describe('fork compact requests', () => {
     expect(runForkedAgent).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】request_too_large は既存の分類器で 'media_too_large' と判定され、画像が無い履歴では
+  // 再試行せずに失敗を返すこと。
   it('returns media-too-large from the existing request classifier', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(
       Object.assign(new Error('Error in upstream response'), {
@@ -1115,6 +1219,11 @@ describe('fork compact requests', () => {
     expect(runForkedAgent).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】選択された圧縮用モデル（API キーを含む接続情報付き）と、マージ済みの完全な設定
+  // （sampling/reasoning/context）を compactSelection としてそのまま渡すこと。
+  // 旧方式の個別パラメータ（thinkingBudget、reasoningEffort など）を組み立て直したり、
+  // 認証情報を再構築したりしない（AGENTS.md「ModelProvider selection」の方針）。
+  // skipCacheWrite: true は、要約リクエストでプロンプトキャッシュへの書き込みを行わない指定。
   it('passes the selected direct model and complete configuration without rebuilding credentials', async () => {
     const context = createContext();
     const compactModel = {
@@ -1174,6 +1283,8 @@ describe('fork compact requests', () => {
     }
   });
 
+  // 【補足】親と同じモデルで圧縮する場合、thinking 設定が未指定・無効・有効のいずれでも、
+  // 親の選択結果オブジェクトをそのまま compactSelection として渡し、設定を書き換えないこと。
   it.each([
     undefined,
     { type: 'disabled' },
@@ -1211,6 +1322,8 @@ describe('fork compact requests', () => {
     },
   );
 
+  // 【補足】圧縮用モデルの選択（遅延解決）中にキャンセルされた場合は、そのエラーをそのまま
+  // 再送出し、フォークを開始しないこと。
   it.each([
     Object.assign(new Error('aborted'), { name: 'AbortError' }),
     new Error('Operation cancelled by user'),
@@ -1227,6 +1340,8 @@ describe('fork compact requests', () => {
     },
   );
 
+  // 【補足】正常時、フォークに渡される中断シグナル（AbortSignal）は中断されていない状態であること
+  // （タイムアウト等で途中打ち切りされず、要約が返るまで待つ）。
   it('keeps an in-flight fork running until it returns a usable summary', async () => {
     vi.mocked(runForkedAgent).mockImplementationOnce(async (params) => {
       expect(params.signal?.aborted).toBe(false);
@@ -1242,6 +1357,7 @@ describe('fork compact requests', () => {
     expect(result.newHistory).not.toBeNull();
   });
 
+  // 【補足】ユーザーによるキャンセル（AbortError）はプロバイダー失敗として分類せず、例外として再送出すること。
   it('rethrows user cancellation instead of classifying it as a provider failure', async () => {
     const abortError = new Error('Operation cancelled by user');
     abortError.name = 'AbortError';
@@ -1250,6 +1366,11 @@ describe('fork compact requests', () => {
     await expect(runForkCompact(createContext())).rejects.toBe(abortError);
   });
 
+  // 【補足】親の AbortController を abort() すると、実行中のフォークに渡したシグナルも中断され、
+  // 圧縮全体が AbortError で終わること。手順:
+  //   1. フォークのモックは渡されたシグナルの 'abort' イベントで reject する Promise を返す
+  //   2. vi.waitFor でフォークが開始されシグナルを受け取るまで待つ
+  //   3. 親を abort し、子シグナルも aborted になったことを確認する
   it('propagates parent cancellation to an in-flight fork', async () => {
     const controller = new AbortController();
     const context = createContext();
@@ -1280,6 +1401,7 @@ describe('fork compact requests', () => {
     expect(childSignal?.aborted).toBe(true);
   });
 
+  // 【補足】TypeError などのローカルなプログラムエラーはプロバイダーの失敗とは区別し、'local_error' にすること。
   it('classifies local programming errors separately from provider failures', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(
       new TypeError('config.getWorkspaceContext is not a function'),
@@ -1293,6 +1415,7 @@ describe('fork compact requests', () => {
     expect(result.info.failureReason).toBe('local_error');
   });
 
+  // 【補足】HTTP 429 は一時的な失敗 'rate_limited' に分類されること。
   it('classifies HTTP rate limits as transient request failures', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(
       Object.assign(new Error('Too many requests'), { status: 429 }),
@@ -1303,6 +1426,7 @@ describe('fork compact requests', () => {
     expect(result.info.failureReason).toBe('rate_limited');
   });
 
+  // 【補足】HTTP 5xx は 'server_error' に分類されること。
   it('classifies HTTP 5xx failures as server errors', async () => {
     vi.mocked(runForkedAgent).mockRejectedValueOnce(
       Object.assign(new Error('Internal server error'), {
@@ -1316,6 +1440,8 @@ describe('fork compact requests', () => {
     expect(result.info.failureReason).toBe('server_error');
   });
 
+  // 【補足】PTL が続いて復旧の再試行（ここでは 1 回）を使い切った場合、全体で 1 回の
+  // 'prompt_too_long' 失敗として扱うこと（フォーク呼び出しは計 2 回）。
   it('classifies exhausted prompt-too-long recovery as one request failure', async () => {
     vi.mocked(runForkedAgent).mockRejectedValue(
       ptlError('Prompt is too long: 120000 tokens exceeds the limit 100000'),
@@ -1327,6 +1453,8 @@ describe('fork compact requests', () => {
     expect(runForkedAgent).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】上流 API のエラー本文の奥（JSON の中の JSON）に埋まった
+  // 「maximum context length」メッセージも PTL として認識し、再試行すること。
   it('classifies a nested maximum context length error as prompt-too-long', async () => {
     const body = JSON.stringify({
       code: 'provider_error',
@@ -1352,6 +1480,7 @@ describe('fork compact requests', () => {
     expect(runForkedAgent).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】<analysis> と <summary> が揃った標準的な出力は 'summary_parse_paired' として成功すること。
   it('accepts a paired full-fork summary', async () => {
     vi.mocked(runForkedAgent).mockImplementationOnce(async () => ({
       messages: [],
@@ -1367,6 +1496,7 @@ describe('fork compact requests', () => {
     expect(result.newHistory).not.toBeNull();
   });
 
+  // 【補足】mockImplementationOnce 経由で空文字が返った場合も「空の要約」になること。
   it('classifies empty fork output as an empty summary', async () => {
     vi.mocked(runForkedAgent).mockImplementationOnce(async () => ({
       messages: [],

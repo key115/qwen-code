@@ -7,6 +7,19 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { handleList, SESSION_COL, TIME_COL, TITLE_COL } from './list.js';
 
+// 【補足】このファイルの役割: packages/cli/src/commands/sessions/list.ts の handleList()
+// （`qwen sessions list`。カレントプロジェクトの過去セッション一覧を表示する）の単体テスト。
+// 主な検証内容:
+// 1. 人間向けの表形式（SESSION ID / STARTED / TITLE / BRANCH / PROMPT 列）と、--json の JSON Lines 形式
+// 2. タイトルの決め方（customTitle 優先、未設定なら最初のプロンプト）や欠損値の表示（ブランチ無し → '-'）
+// 3. 件数（--limit、既定 20）と「まだあります」ヒントの出し分け（JSON モードでは stderr に出す）
+// 4. セッション記録から読んだ文字列に含まれる改行・制御文字・ANSI エスケープを無害化してから表示すること
+//    （記録ファイルの内容は信頼できないので、端末表示を乱したり偽装したりできないようにする）
+// 5. SessionService の初期化や一覧取得が失敗したときに stderr へ理由を出し、終了コード 1 にすること
+//
+// 【補足】ここで import しているが、vi.mock() はファイル先頭に巻き上げられるので、list.js が読み込む
+// stdioHelpers / settings / common はすべて下のモックに置き換わった状態で評価される。
+
 const mockWriteStdoutLine = vi.hoisted(() => vi.fn());
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 const mockListSessions = vi.hoisted(() => vi.fn());
@@ -23,10 +36,13 @@ vi.mock('../../config/settings.js', () => ({
   })),
 }));
 
+// 【補足】SessionService の生成をモックし、listSessions() の戻り値（{ items, hasMore }）をテストごとに決める。
 vi.mock('./common.js', () => ({
   initSessionService: mockInitSessionService,
 }));
 
+// 【補足】一覧に表示される 1 セッション分のデータ例。プロンプト・タイトルに中国語（CJK、全角）を使い、
+// 表示幅の計算が全角文字でも崩れないことを合わせて確かめている。
 const sampleSession = {
   sessionId: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890',
   cwd: '/Users/test/project',
@@ -40,6 +56,8 @@ const sampleSession = {
 };
 
 describe('sessions list command', () => {
+  // 【補足】process.exit を何もしない関数に差し替える（本当に終了するとテストランナーごと止まるため）。
+  // resetAllMocks で戻り値設定も消えるので、initSessionService の戻り値は毎回設定し直す。
   beforeEach(() => {
     vi.resetAllMocks();
     vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
@@ -56,6 +74,7 @@ describe('sessions list command', () => {
     expect(mockWriteStdoutLine).toHaveBeenCalledWith('No sessions found.');
   });
 
+  // 【補足】ヘッダー行に全列名が出て、データ行にセッション ID とタイトルが含まれることを確認する。
   it('should display sessions in human-readable table format', async () => {
     mockListSessions.mockResolvedValue({
       items: [sampleSession],
@@ -91,6 +110,7 @@ describe('sessions list command', () => {
     expect(dataLine).toContain('-');
   });
 
+  // 【補足】タイトルが無い（undefined）セッションは、代わりに最初のプロンプトを表示する。
   it('should fall back to prompt when customTitle is missing', async () => {
     mockListSessions.mockResolvedValue({
       items: [
@@ -141,6 +161,8 @@ describe('sessions list command', () => {
     expect(titleCol.trim()).toBe('');
   });
 
+  // 【補足】--json ではセッションごとに 1 行の JSON（JSON Lines）を出し、全項目がそのまま含まれること。
+  // スクリプトや他ツールから一覧を機械的に処理できるようにするための形式。
   it('should output JSON Lines format when --json is set', async () => {
     mockListSessions.mockResolvedValue({
       items: [sampleSession],
@@ -167,6 +189,8 @@ describe('sessions list command', () => {
     expect(parsed.cwd).toBe(sampleSession.cwd);
   });
 
+  // 【補足】JSON.stringify は undefined のプロパティを出力から落とすので、明示的に null にしてキーを残すことを確認する。
+  // 利用側が「キーが無い」と「ブランチ無し」を区別しなくて済む。
   it('should output gitBranch as null in JSON when undefined', async () => {
     mockListSessions.mockResolvedValue({
       items: [{ ...sampleSession, gitBranch: undefined }],
@@ -185,6 +209,8 @@ describe('sessions list command', () => {
     expect(parsed.gitBranch).toBeNull();
   });
 
+  // 【補足】--limit が listSessions の size になること。また、サブエージェント（agent / agent-host）が内部で
+  // 作ったセッションは利用者が再開する対象ではないので、常に除外条件として渡すことを確認する。
   it('should pass limit option to listSessions', async () => {
     mockListSessions.mockResolvedValue({ items: [], hasMore: false });
 
@@ -228,6 +254,7 @@ describe('sessions list command', () => {
     expect(jsonLines.length).toBe(2);
   });
 
+  // 【補足】hasMore のヒント表示は「続きがあり、かつ 1 件以上表示した」ときだけ。以下 3 件でその組み合わせを確認する。
   it('should show hasMore hint when there are more sessions', async () => {
     mockListSessions.mockResolvedValue({
       items: [sampleSession],
@@ -291,6 +318,7 @@ describe('sessions list command', () => {
     expect(dataLine).not.toContain(longPrompt);
   });
 
+  // 【補足】CJK 文字は 1 文字が表示幅 2 列なので、文字数ではなく表示幅で切り詰める必要がある。
   it('should truncate CJK characters correctly', async () => {
     const longCjk = '这是一个非常非常长的中文测试标题文本内容'.repeat(5);
     mockListSessions.mockResolvedValue({
@@ -386,6 +414,7 @@ describe('sessions list command', () => {
     expect(dataLine).toContain('abcd');
   });
 
+  // 【補足】無害化が行き過ぎて、普通の英数字や空白まで消さないことを確認する。
   it('should not strip printable text in sanitize', async () => {
     mockListSessions.mockResolvedValue({
       items: [
@@ -484,6 +513,8 @@ describe('sessions list command', () => {
     expect(stderrCalls.some((c) => c.includes('Use --limit'))).toBe(false);
   });
 
+  // 【補足】設定読み込みなどで SessionService の初期化に失敗した場合、何に失敗したか（initialize session service）と
+  // 元のエラー内容を stderr に出し、終了コード 1 で終わること。
   it('should handle initSessionService failure', async () => {
     mockInitSessionService.mockImplementation(() => {
       throw new Error('settings not found');
@@ -500,6 +531,7 @@ describe('sessions list command', () => {
     expect(process.exit).toHaveBeenCalledWith(1);
   });
 
+  // 【補足】一覧の読み込み自体が失敗した場合（ディスク障害など）も同様に理由を出して終了コード 1。
   it('should handle listSessions failure', async () => {
     mockListSessions.mockRejectedValue(new Error('disk full'));
 

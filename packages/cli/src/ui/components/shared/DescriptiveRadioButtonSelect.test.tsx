@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: DescriptiveRadioButtonSelect（タイトル＋説明文の 2 行で各選択肢を表示する
+// ラジオボタン形式の選択 UI）の描画をテストする。キー操作などの選択ロジックは共通土台の
+// BaseSelectionList（BaseSelectionList.test.tsx で検証）に任せているため、ここでは見た目
+// （スナップショット、空の説明行を出さないこと、ReactNode の説明文）だけを確認する。
 import { Text } from 'ink';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderWithProviders } from '../../../test-utils/render.js';
@@ -13,6 +17,8 @@ import {
   type DescriptiveRadioButtonSelectProps,
 } from './DescriptiveRadioButtonSelect.js';
 
+// 【補足】BaseSelectionList は本物をそのまま描画しつつ vi.fn() で包み、渡された props を
+// 後から検査できるようにする部分モック（importOriginal で元のモジュールを取得）。
 vi.mock('./BaseSelectionList.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('./BaseSelectionList.js')>();
@@ -24,6 +30,7 @@ vi.mock('./BaseSelectionList.js', async (importOriginal) => {
   };
 });
 
+// 【補足】テーマ色を固定の文字列に差し替え、実行環境のテーマ設定でスナップショットが変わらないようにする。
 vi.mock('../../semantic-colors.js', () => ({
   theme: {
     text: {
@@ -62,6 +69,8 @@ describe('DescriptiveRadioButtonSelect', () => {
     },
   ];
 
+  // 【補足】既定 props（ITEMS と onSelect）に、テストごとの上書き props をマージして描画するヘルパー。
+  // Partial<T> は T の全プロパティを省略可能にした型（Java にはない TypeScript のユーティリティ型）。
   const renderComponent = (
     props: Partial<DescriptiveRadioButtonSelectProps<string>> = {},
   ) => {
@@ -96,6 +105,8 @@ describe('DescriptiveRadioButtonSelect', () => {
     expect(lastFrame()).toMatchSnapshot();
   });
 
+  // 【補足】説明が空文字や空白だけの項目では説明行を出力しない（余計な空行で一覧が間延びしないため）。
+  // 先頭の「›」はフォーカス中（ハイライト）の項目を示すマーカー。
   it('does not render empty description rows', () => {
     const { lastFrame } = renderComponent({
       items: [
@@ -117,6 +128,7 @@ describe('DescriptiveRadioButtonSelect', () => {
     expect(lastFrame()).toBe('› Foo Title\n  Bar Title');
   });
 
+  // 【補足】description には文字列だけでなく Ink の <Text> などの ReactNode も渡せることを確認する。
   it('renders a non-string (ReactNode) description', () => {
     const { lastFrame } = renderComponent({
       items: [

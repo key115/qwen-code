@@ -27,6 +27,17 @@
 //! 現在のユーザーにインストールされたすべての `Main` パッケージを調べる。`launch_app` に
 //! 渡せる起動トークン `shell:appsFolder\{PackageFamilyName}!{AppId}` を組み立てる。
 //! マニフェストに個別の Application.Id がなければ、`{AppId}` には `App` を使う。
+//!
+//! 【補足】このファイルの役割: エージェント向けツール `list_apps` が返す「インストール済みアプリ一覧」
+//! の Windows 実装。呼び出し元は `tools/impl_.rs` の list_apps 処理（`crate::win32::list_installed_apps()`）で、
+//! 実行中プロセスの一覧と統合してエージェントに返す。エージェントはここで得た `launch_path` を
+//! `launch_app` ツールに渡してアプリを起動する。
+//! 設計上のポイント:
+//! - どちらの情報源も「取れる分だけ取る」（エラーは握りつぶしてログだけ残す）。
+//! - WinRT の PackageManager 呼び出しはハングすることがあるため、専用スレッド＋タイムアウト＋
+//!   同時実行 1 本（single-flight）＋クールダウンで、ツール呼び出し全体が止まらないよう守っている。
+//! - COM（Windows のコンポーネント呼び出し機構）はスレッドごとに初期化が必要なので、
+//!   CoInitializeEx / CoUninitialize を対で呼ぶ。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -118,6 +129,9 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
     out
 }
 
+// 【補足】sort_by に渡す比較関数（Java の Comparator.compare に相当）。
+// last_used は RFC3339 文字列なので文字列比較がそのまま時刻順になる。`bx.cmp(ax)` と逆順にして新しい順、
+// 時刻ありを時刻なしより前に、同順位は小文字化した名前の昇順にする。
 fn app_sort_key(a: &InstalledApp, b: &InstalledApp) -> std::cmp::Ordering {
     // Keep recently-used apps near the top when we can infer usage recency.
     // Interface-Agent's Windows adapter sorts by LastAccessTime; mirror that
@@ -175,6 +189,8 @@ fn start_menu_roots() -> Vec<PathBuf> {
     out
 }
 
+// 【補足】ディレクトリを再帰的に走査し、拡張子 .lnk のファイルを resolve_lnk で解決して sink に追加する。
+// サブディレクトリの読み取りエラーは無視して走査を続ける（アクセス権の無いフォルダーがあっても全体を止めない）。
 fn walk_for_lnks(dir: &Path, sink: &mut Vec<InstalledApp>) -> std::io::Result<()> {
     let entries = std::fs::read_dir(dir)?;
     for entry in entries.flatten() {
@@ -269,6 +285,12 @@ fn resolve_lnk(lnk_path: &Path) -> Option<InstalledApp> {
 /// COM の IShellLinkW と IPersistFile を呼び、対象の `.exe` のパスと
 /// 記録済みのコマンドライン引数を読み取る。返す値は `(target, args)`。
 /// ショートカットに引数がなければ `args` は空文字列。
+///
+/// 【補足】手順: (1) CoCreateInstance で ShellLink COM オブジェクトを生成 → (2) `cast()` で
+/// IPersistFile インターフェースを取得（Java のインターフェースへのキャストに相当、COM では QueryInterface）
+/// → (3) Load で .lnk ファイルを読み込む → (4) GetPath / GetArguments で値を取り出す。
+/// flags=0 の GetPath は `%windir%` などの環境変数を展開済みのパスを返す（テスト
+/// `shortcut_environment_target_resolves_without_changing_arguments` で検証）。
 unsafe fn read_lnk_target(lnk_path: &Path) -> windows::core::Result<(String, String)> {
     let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
     let persist: IPersistFile = shell_link.cast()?;
@@ -312,9 +334,14 @@ fn decode_wstr(buf: &[u16]) -> String {
 // ── UWP / packaged-app enumeration via WinRT PackageManager ──────────────────
 // ── WinRT PackageManager による UWP・パッケージアプリの列挙 ──
 
+// 【補足】UWP 検索の待ち時間上限（4 秒）と、タイムアウト後に再試行を控える時間（30 秒）。
+// 上限を超えたら UWP 分を諦め、スタートメニュー分だけで list_apps を返す。
 const UWP_SCAN_TIMEOUT: Duration = Duration::from_secs(4);
 const UWP_SCAN_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
+// 【補足】UwpScanSingleFlight::run の失敗理由。Timeout=期限内に結果が来なかった、
+// Busy=前回の検索がまだ実行中かクールダウン中で今回は実行しなかった、
+// Unavailable=ワーカースレッドを起動できなかった／結果を返さずに終了した。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UwpScanDeadlineError {
     Timeout,
@@ -336,6 +363,10 @@ enum UwpScanDeadlineError {
 /// ワーカーも実際に戻るまで実行枠を保持し、後続要求は直ちに失敗するため、
 /// `list_apps` を呼ぶたびに待機スレッドが増えることはない。遅れて返った後も少し
 /// 待ち、パッケージリポジトリやトークンの状態に問題がある場合の連続再試行を防ぐ。
+///
+/// 【補足】フィールドの意味: `in_flight`=ワーカー実行中フラグ、`cooldown_until_ms`=この時刻（プロセス起動からの
+/// ミリ秒）までは新規実行を拒否する、`cooldown_ms`=クールダウンの長さ。複数スレッドから同時に触るため、
+/// Mutex ではなくアトミック変数（Java の AtomicBoolean / AtomicLong に相当）で管理している。
 struct UwpScanSingleFlight {
     in_flight: AtomicBool,
     cooldown_until_ms: AtomicU64,
@@ -351,6 +382,13 @@ impl UwpScanSingleFlight {
         }
     }
 
+    // 【補足】`f` を専用スレッドで実行し、`timeout` 以内に結果が来れば Ok で返す。処理の流れ:
+    // 1. クールダウン中、または compare_exchange で in_flight を false→true にできなければ（既に実行中）Busy。
+    // 2. ワーカースレッドを起動し、結果を mpsc チャネル（Java の BlockingQueue に近い）で送らせる。
+    //    ワーカーは UwpScanInFlightGuard を持ち、終了時（Drop）に必ず in_flight を false に戻す。
+    // 3. recv_timeout で待つ。期限切れならワーカーは放置（WinRT 呼び出しは中断できない）し、
+    //    timed_out を立ててクールダウンを設定、Timeout を返す。
+    // ジェネリクス `T: Send + 'static` は「別スレッドへ安全に渡せ、借用を含まない型」という制約。
     fn run<T, F>(self: &Arc<Self>, timeout: Duration, f: F) -> Result<T, UwpScanDeadlineError>
     where
         T: Send + 'static,
@@ -423,6 +461,8 @@ impl UwpScanSingleFlight {
     }
 }
 
+// 【補足】ワーカースレッド終了時の後始末を担うガード。Rust の Drop は Java の try-finally / AutoCloseable に相当し、
+// `f()` がパニックしても必ず実行される。タイムアウト後に遅れて戻った場合はクールダウンを設定し直す。
 struct UwpScanInFlightGuard {
     gate: Arc<UwpScanSingleFlight>,
     timed_out: Arc<AtomicBool>,
@@ -445,6 +485,7 @@ impl Drop for UwpScanInFlightGuard {
     }
 }
 
+// 【補足】プロセス全体で 1 つのゲートを遅延初期化して返す（OnceLock は Java のスレッドセーフなシングルトン相当）。
 fn uwp_scan_single_flight() -> &'static Arc<UwpScanSingleFlight> {
     static GATE: OnceLock<Arc<UwpScanSingleFlight>> = OnceLock::new();
     GATE.get_or_init(|| {
@@ -454,11 +495,14 @@ fn uwp_scan_single_flight() -> &'static Arc<UwpScanSingleFlight> {
     })
 }
 
+// 【補足】単調増加する時計（Instant）で「初回呼び出しからの経過ミリ秒」を返す。
+// システム時刻の変更に影響されないクールダウン判定用。
 fn uwp_scan_now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+// 【補足】UWP 検索の入口。single-flight ゲート経由で実行し、どの失敗でも空 Vec を返す（list_apps は継続）。
 fn scan_uwp_packages() -> Vec<InstalledApp> {
     match uwp_scan_single_flight().run(UWP_SCAN_TIMEOUT, scan_uwp_packages_unbounded) {
         Ok(packages) => packages,
@@ -473,6 +517,9 @@ fn scan_uwp_packages() -> Vec<InstalledApp> {
     }
 }
 
+// 【補足】実際の UWP パッケージ列挙（時間制限なし版。必ず scan_uwp_packages 経由で呼ぶ）。
+// 各パッケージについて: ファミリ名取得 → 表示名の正規化 → 内部コンポーネントの除外 →
+// Application.Id を読んで起動トークン `shell:appsFolder\ファミリ名!AppId` を組み立てる。
 fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
     // Wrapped in catch_unwind because the WinRT activation path can panic on
     // very old Windows builds (pre-1809) that lack PackageManager altogether.
@@ -621,6 +668,8 @@ fn read_uwp_application_id(pkg: &windows::ApplicationModel::Package) -> Option<S
     let manifest = std::path::Path::new(&base).join("AppxManifest.xml");
     let xml = std::fs::read_to_string(manifest).ok()?;
 
+    // 【補足】XML パーサーを使わず文字列検索で済ませている簡易実装。最初の `<Application` タグの
+    // `Id="..."` だけを取り出す（複数 Application を持つパッケージでも先頭のものを使う）。
     // Look for the first <Application ... Id="..."> start tag.
     // Id 属性を持つ最初の Application 開始タグを探す。
     let app_pos = xml.find("<Application")?;
@@ -640,6 +689,8 @@ fn read_uwp_application_id(pkg: &windows::ApplicationModel::Package) -> Option<S
     }
 }
 
+// 【補足】表示名の決定規則: 空ならファミリ名、`ms-resource:`（リソース参照で未解決）ならマニフェストの
+// DisplayName を試し、それも使えなければ元の値（ms-resource: のまま）を返す。
 fn normalize_uwp_display_name(
     raw_display: Option<String>,
     pkg: &windows::ApplicationModel::Package,
@@ -759,6 +810,10 @@ fn read_install_mtime(pkg: &windows::ApplicationModel::Package) -> Option<String
 /// Format Unix epoch seconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
 ///
 /// Unix エポックからの秒数を UTC の `YYYY-MM-DDTHH:MM:SSZ` 形式に変換する。
+///
+/// 【補足】外部の日付ライブラリ（chrono など）に依存しないため、通算日数から年月日を求める
+/// 既知のアルゴリズム（Howard Hinnant の days-from-civil の逆変換）で自前計算している。
+/// 719_468 は 0000-03-01 から 1970-01-01 までの日数、146_097 は 400 年分の日数。
 fn unix_secs_to_rfc3339(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let seconds_of_day = secs.rem_euclid(86_400);
@@ -788,6 +843,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    // 【補足】実際に COM で .lnk を一時ディレクトリに作成し、リンク先が `%windir%` を含む環境変数形式でも
+    // resolve_lnk が展開済みの cmd.exe パスを bundle_id に返し、引数（空白・引用符入り）を
+    // 変えずに launch_path の末尾へ付けることを検証する。Windows 上でのみ意味のある統合寄りのテスト。
     #[test]
     fn shortcut_environment_target_resolves_without_changing_arguments() {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
@@ -851,6 +909,10 @@ mod tests {
         }
     }
 
+    // 【補足】WinRT 呼び出しが固まった状況を、チャネルで解放されるまで戻らないワーカーで再現する。
+    // 検証内容: (1) 最初の呼び出しは Timeout、(2) その間の 100 回の再試行はすべて Busy でスレッドが増えない
+    // （starts=1, max_active=1）、(3) 遅れてワーカーが戻ると in_flight が解除されクールダウンに入る、
+    // (4) クールダウン（40ms）経過後は正常に結果を返す。スレッドが際限なく溜まる不具合の回帰防止。
     #[test]
     fn wedged_uwp_scan_has_bounded_worker_growth_and_recovers() {
         let gate = Arc::new(UwpScanSingleFlight::new(40));
@@ -908,6 +970,8 @@ mod tests {
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
     }
 
+    // 【補足】以下 4 つは looks_like_opaque_system_family の判定規則（GUID 形式・Windows.Internal 接頭辞は除外、
+    // 一般的なアプリは残す、`_pubid` が無い名前も判定できる）を検証する。
     #[test]
     fn opaque_system_family_matches_guid_prefix() {
         // Both real-world examples seen on a stock Win11 image where

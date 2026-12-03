@@ -5,6 +5,18 @@
  */
 // @vitest-environment jsdom
 
+// 【補足】このファイルの役割: useReactToolScheduler.ts（LLM が要求したツール呼び出し（Tool Calling）を
+// core の CoreToolScheduler に登録・実行させ、その進行状況を React の状態として UI に渡すフック）の
+// 単体テスト。呼び出し元は ui/hooks/use-llm-stream.ts で、全ツール完了時に onComplete が呼ばれ、
+// その結果が LLM への関数応答（functionResponse）として次のリクエストに使われる。
+// 主な検証内容:
+//   - YOLO モード（全ツール自動承認）での確認スキップ、バッチ単位の完了コールバック
+//   - 「ターン全体用モデル」（schedule の第 3 引数が '\0' で終わる文字列）のランタイム解決と、
+//     解決・登録失敗時に「実行しない」側へ倒す fail-closed 動作
+//   - キュー待ち中の中断（Esc）をエラーではなく「キャンセル」として扱う分類
+//   - ツール未登録・権限判定エラー・実行エラー・複数ツール・ライブ出力・承認フロー
+//   - mapToDisplay（内部のツール呼び出し状態を画面表示用の形へ変換する関数）
+// 時間に依存する非同期処理は vi.useFakeTimers() と vi.runAllTimersAsync() で段階的に進めている。
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { Mock } from 'vitest';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -21,7 +33,7 @@ import type {
   ToolResult,
   ToolCallConfirmationDetails,
   ToolCallResponseInfo,
-  ToolCall, // Import from core
+  ToolCall, // Import from core （core からインポート）
   Status as ToolCallStatusType,
   AnyDeclarativeTool,
   AnyToolInvocation,
@@ -43,11 +55,15 @@ import {
   DEFERRED_TOOL_CALL_CANCELLATION_PREFIX,
 } from '@qwen-code/qwen-code-core/tools/tool-call.js';
 
-// Mocks
+// Mocks （モック定義）
+// 【補足】debugLoggerErrors: デバッグロガーの error 出力を蓄積する配列。vi.mock のファクトリより先に
+// 用意する必要があるので vi.hoisted() で作る。
 const { debugLoggerErrors } = vi.hoisted(() => ({
   debugLoggerErrors: [] as string[],
 }));
 
+// 【補足】core を部分モック化する。実物を importActual で読み込んだうえで、
+// ToolRegistry / Config のコンストラクタを空のモックに、createDebugLogger をエラー記録付きの版に置き換える。
 vi.mock('@qwen-code/qwen-code-core', async () => {
   const actual = await vi.importActual('@qwen-code/qwen-code-core');
   const realCreateDebugLogger = (
@@ -62,6 +78,9 @@ vi.mock('@qwen-code/qwen-code-core', async () => {
     // Delegates to the real logger and records `error` lines, so tests can
     // assert a contained failure was reported. The real logger is a no-op
     // without an active debug session, which would make it unobservable.
+    // 本物のロガーへ委譲しつつ `error` の行を記録するので、テストで「抑え込んだ失敗がログに
+    // 報告されたか」を検証できる。本物のロガーはデバッグセッションが無いと何もしないため、
+    // そのままでは観測できない。
     createDebugLogger: (tag?: string) => {
       const real = realCreateDebugLogger(tag);
       return {
@@ -75,12 +94,16 @@ vi.mock('@qwen-code/qwen-code-core', async () => {
   };
 });
 
+// 【補足】ツールレジストリ（利用可能なツールの一覧）のモック。getTool の戻り値を各テストで差し替えて、
+// どのツールが呼ばれるかを制御する。getAllToolNames は「ツールが見つからないときの候補提示」に使われる。
 const mockToolRegistry = {
   getTool: vi.fn(),
   ensureTool: vi.fn(async (name: string) => mockToolRegistry.getTool(name)),
   getAllToolNames: vi.fn(() => ['mockTool', 'anotherTool']),
 };
 
+// 【補足】CoreToolScheduler が参照する Config のメソッドだけを用意した最小モック。
+// 承認モード（getApprovalMode）や出力切り詰めの閾値、フック無効化などを固定値で返す。
 const mockConfig = {
   getToolRegistry: vi.fn(() => mockToolRegistry as unknown as ToolRegistry),
   getApprovalMode: vi.fn(() => ApprovalMode.DEFAULT),
@@ -99,7 +122,7 @@ const mockConfig = {
   }),
   getBaseLlmClient: vi.fn(),
   getUseModelRouter: () => false,
-  getLlmClient: () => null, // No client needed for these tests
+  getLlmClient: () => null, // No client needed for these tests （このテスト群では LLM クライアントは不要）
   getShellExecutionConfig: () => ({ terminalWidth: 80, terminalHeight: 24 }),
   getChatRecordingService: vi.fn(() => undefined),
   getMessageBus: vi.fn().mockReturnValue(undefined),
@@ -113,12 +136,15 @@ const mockConfig = {
   }),
 } as unknown as Config;
 
+// 【補足】確認不要で即実行される普通のツール（MockTool は core が提供するテスト用ツール実装）。
 const mockTool = new MockTool({
   name: 'mockTool',
   displayName: 'Mock Tool',
   execute: vi.fn(),
 });
 let mockOnUserConfirmForToolConfirmation: Mock;
+// 【補足】既定の権限が 'ask'（ユーザー確認が必要）になるツール。getConfirmationDetails で
+// 確認ダイアログの内容（ここでは編集差分）を返す。
 const mockToolRequiresConfirmation = new MockTool({
   name: 'mockToolRequiresConfirmation',
   displayName: 'Mock Tool Requires Confirmation',
@@ -127,6 +153,7 @@ const mockToolRequiresConfirmation = new MockTool({
   getConfirmationDetails: vi.fn(),
 });
 
+// 【補足】YOLO モード（ApprovalMode.YOLO: すべてのツールを確認なしで実行するモード）用のテスト群。
 describe('useReactToolScheduler in YOLO Mode', () => {
   let onComplete: Mock;
   let setPendingHistoryItem: Mock;
@@ -141,7 +168,7 @@ describe('useReactToolScheduler in YOLO Mode', () => {
     (mockToolRequiresConfirmation.execute as Mock).mockClear();
     (mockToolRequiresConfirmation.getConfirmationDetails as Mock).mockClear();
 
-    // IMPORTANT: Enable YOLO mode for this test suite
+    // IMPORTANT: Enable YOLO mode for this test suite （重要: このテスト群では YOLO モードを有効にする）
     (mockConfig.getApprovalMode as Mock).mockReturnValue(ApprovalMode.YOLO);
 
     vi.useFakeTimers();
@@ -150,10 +177,11 @@ describe('useReactToolScheduler in YOLO Mode', () => {
   afterEach(() => {
     vi.clearAllTimers();
     vi.useRealTimers();
-    // IMPORTANT: Disable YOLO mode after this test suite
+    // IMPORTANT: Disable YOLO mode after this test suite （重要: このテスト群の後で YOLO モードを無効に戻す）
     (mockConfig.getApprovalMode as Mock).mockReturnValue(ApprovalMode.DEFAULT);
   });
 
+  // 【補足】フックを描画するヘルパー。戻り値 result.current は [ツール呼び出し一覧, schedule 関数, ...] のタプル。
   const renderSchedulerInYoloMode = () =>
     renderHook(() =>
       useReactToolScheduler(
@@ -164,6 +192,8 @@ describe('useReactToolScheduler in YOLO Mode', () => {
       ),
     );
 
+  // 【補足】本来確認が必要なツールでも、YOLO モードなら確認 UI を出さずに即実行され、
+  // 成功結果が LLM 向けの functionResponse 形式で onComplete に渡ることを確認する。
   it('should skip confirmation and execute tool directly when yoloMode is true', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockToolRequiresConfirmation);
     const expectedOutput = 'YOLO Confirmed output';
@@ -185,21 +215,21 @@ describe('useReactToolScheduler in YOLO Mode', () => {
     });
 
     await act(async () => {
-      await vi.runAllTimersAsync(); // Process validation
+      await vi.runAllTimersAsync(); // Process validation （検証フェーズを処理）
     });
     await act(async () => {
-      await vi.runAllTimersAsync(); // Process scheduling
+      await vi.runAllTimersAsync(); // Process scheduling （スケジューリングフェーズを処理）
     });
     await act(async () => {
-      await vi.runAllTimersAsync(); // Process execution
+      await vi.runAllTimersAsync(); // Process execution （実行フェーズを処理）
     });
 
-    // Check that execute WAS called
+    // Check that execute WAS called （execute が呼ばれたことを確認）
     expect(mockToolRequiresConfirmation.execute).toHaveBeenCalledWith(
       request.args,
     );
 
-    // Check that onComplete was called with success
+    // Check that onComplete was called with success （onComplete が成功ステータスで呼ばれたことを確認）
     expect(onComplete).toHaveBeenCalledWith([
       expect.objectContaining({
         status: 'success',
@@ -219,7 +249,7 @@ describe('useReactToolScheduler in YOLO Mode', () => {
       }),
     ]);
 
-    // Ensure no confirmation UI was triggered (setPendingHistoryItem should not have been called with confirmation details)
+    // Ensure no confirmation UI was triggered (setPendingHistoryItem should not have been called with confirmation details) （確認 UI が出ていないこと（setPendingHistoryItem が確認情報付きで呼ばれていないこと）を確認）
     const setPendingHistoryItemCalls = setPendingHistoryItem.mock.calls;
     const confirmationCall = setPendingHistoryItemCalls.find((call) => {
       const item = typeof call[0] === 'function' ? call[0]({}) : call[0];
@@ -228,6 +258,8 @@ describe('useReactToolScheduler in YOLO Mode', () => {
     expect(confirmationCall).toBeUndefined();
   });
 
+  // 【補足】schedule() の第 4 引数でバッチ専用の完了コールバックを渡すと、onComplete ではなくそちらが呼ばれる。
+  // 次に専用コールバックなしで登録したバッチは、通常どおり onComplete に戻ることも確認する。
   it("hands a batch's completion to its own callback instead of onComplete", async () => {
     mockToolRegistry.getTool.mockReturnValue(mockToolRequiresConfirmation);
     (mockToolRequiresConfirmation.execute as Mock).mockResolvedValue({
@@ -263,7 +295,7 @@ describe('useReactToolScheduler in YOLO Mode', () => {
     ]);
     expect(onComplete).not.toHaveBeenCalled();
 
-    // A later batch without its own callback goes back to onComplete.
+    // A later batch without its own callback goes back to onComplete. （専用コールバックを持たない後続バッチは onComplete に戻る）
     act(() => {
       schedule(
         { ...request, callId: 'laterCall' },
@@ -284,6 +316,9 @@ describe('useReactToolScheduler in YOLO Mode', () => {
     ]);
   });
 
+  // 【補足】core の schedule() が失敗（'already running'）してバッチが完了しなかった場合も、専用コールバックが
+  // 空配列で 1 回呼ばれて解放されること。解放されないと呼び出し側が永遠に待ち続け、さらに同じ callId を
+  // 再利用した後続バッチが古いコールバックへ誤配送されてしまう。
   it("releases a batch's callback when scheduling fails without completing it", async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     (mockTool.execute as Mock).mockResolvedValue({
@@ -313,12 +348,12 @@ describe('useReactToolScheduler in YOLO Mode', () => {
       await vi.runAllTimersAsync();
     });
 
-    // The caller stops waiting, with no calls.
+    // The caller stops waiting, with no calls. （呼び出し側は、ツール呼び出し無しの結果を受け取って待機をやめる）
     expect(onBatchComplete).toHaveBeenCalledOnce();
     expect(onBatchComplete).toHaveBeenCalledWith([]);
     scheduleSpy.mockRestore();
 
-    // A later batch reusing the call id goes to onComplete, not the old one.
+    // A later batch reusing the call id goes to onComplete, not the old one. （同じ call id を再利用した後続バッチは、古いコールバックではなく onComplete へ届く）
     act(() => {
       result.current[1](request, new AbortController().signal);
     });
@@ -333,6 +368,8 @@ describe('useReactToolScheduler in YOLO Mode', () => {
     ]);
   });
 
+  // 【補足】シェル実行中に届く「経過時間だけを知らせる心拍（heartbeat）」更新（type: 'shell_progress'）は
+  // 表示用の出力（liveOutput）を上書きしないこと。上書きされると、直前に表示していたコマンド出力が消えてしまう。
   it('keeps shell heartbeats out of liveOutput while retaining display chunks', async () => {
     let resolveExecute: (result: ToolResult) => void;
     let emitUpdate: ((output: unknown) => void) | undefined;
@@ -379,7 +416,7 @@ describe('useReactToolScheduler in YOLO Mode', () => {
     const executing = result.current[0].find(
       (tc) => tc.request.callId === 'hbCall',
     ) as { liveOutput?: unknown };
-    // The display chunk is retained; the later heartbeat did not replace it.
+    // The display chunk is retained; the later heartbeat did not replace it. （表示用のチャンクは保持され、後から来た心拍で置き換えられていない）
     expect(executing?.liveOutput).toBe('streamed text');
 
     act(() => {
@@ -394,6 +431,7 @@ describe('useReactToolScheduler in YOLO Mode', () => {
   });
 });
 
+// 【補足】承認モードが DEFAULT（確認が必要なツールはユーザーに尋ねる）の通常モードのテスト群。
 describe('useReactToolScheduler', () => {
   // TODO(ntaylormullen): The following tests are skipped due to difficulties in
   // reliably testing the asynchronous state updates and interactions with timers.
@@ -401,6 +439,13 @@ describe('useReactToolScheduler', () => {
   // live output updates, and cancellations, which are challenging to assert
   // correctly with the current testing setup. Further investigation is needed
   // to find a robust way to test these scenarios.
+  //
+  // 日本語
+  // TODO(ntaylormullen): 以下のテストは、非同期の状態更新とタイマーとの相互作用を安定して検証するのが
+  // 難しいためスキップされている。確認・ライブ出力の更新・キャンセルなど複雑なイベントの連続を含み、
+  // 現在のテスト環境では正しく検証しにくい。堅牢な検証方法を見つけるにはさらなる調査が必要。
+  // 【注意: 実装との差異】このファイルには it.skip は存在せず、以下のテストはすべて実行される
+  // （【推測】過去にスキップされていたテストが修正・再有効化された後もコメントだけ残っている）。
   let onComplete: Mock;
   let setPendingHistoryItem: Mock;
 
@@ -448,11 +493,13 @@ describe('useReactToolScheduler', () => {
       ),
     );
 
+  // 【補足】フック生成直後はツール呼び出しが 1 件も無い。
   it('initial state should be empty', () => {
     const { result } = renderScheduler();
     expect(result.current[0]).toEqual([]);
   });
 
+  // 【補足】通常ツールが登録 → 実行 → 成功し、結果が onComplete に渡り、完了後は表示中の一覧が空に戻ること。
   it('should schedule and execute a tool call successfully', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     (mockTool.execute as Mock).mockResolvedValue({
@@ -503,6 +550,10 @@ describe('useReactToolScheduler', () => {
     expect(result.current[0]).toEqual([]);
   });
 
+  // 【補足】「ターン全体用モデル」の指定（第 3 引数: 'プロバイダ:モデル\0ベースURL\0' のように '\0' 区切りで、
+  // 末尾の '\0' がターン全体用の印）がある場合、末尾の印を取り除いたキーで resolveForModel を
+  // failClosed（解決できなければ失敗させる）で呼び、ツール実行中は getRuntimeContentGenerator() が
+  // そのモデルのランタイムを返すこと。ツール（サブエージェント等）が正しいモデルで LLM を呼ぶために必要。
   it('resolves full-turn tool calls against the exact model runtime', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     const runtimeView = {
@@ -549,6 +600,9 @@ describe('useReactToolScheduler', () => {
     expect(mockTool.execute).toHaveBeenCalled();
   });
 
+  // 【補足】ターン全体用モデルのランタイムが解決できない場合は、ツールを実行せず（fail-closed）エラーとして完了し、
+  // LLM には「実行されなかった」旨のエラー応答（遅延ツール呼び出し TOOL_CALL 用の接頭辞付き）を返すこと。
+  // 会話記録（recordToolResult）には書かれない。間違ったモデルで実行するより安全側に倒す設計。
   it('fails closed when the full-turn tool runtime cannot be resolved', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     const recordToolResult = vi.fn();
@@ -609,6 +663,7 @@ describe('useReactToolScheduler', () => {
     ]);
   });
 
+  // 【補足】ランタイム解決は成功したが core の schedule() 自体が失敗した場合も、同様に未実行エラーとして完了する。
   it('fails closed when full-turn tool scheduling rejects', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     const runtimeView = {
@@ -660,6 +715,8 @@ describe('useReactToolScheduler', () => {
     scheduleSpy.mockRestore();
   });
 
+  // 【補足】キュー待ち中に中断（ユーザーの Esc など）された場合は、エラーではなく「キャンセル」として
+  // 1 回だけ完了させること。キャンセルでも完了経路を通すのは、呼び出し側がバッチの登録を解放するため。
   it('keeps a full-turn cancellation when the signal aborts while the request is queued', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     const runtimeView = {
@@ -675,6 +732,8 @@ describe('useReactToolScheduler', () => {
     });
     // Mirrors the busy-scheduler branch of CoreToolScheduler.schedule: the
     // request parks in the queue and its abort listener rejects with the
+    // core の CoreToolScheduler.schedule の「実行中で忙しい」分岐を模している: リクエストはキューに
+    // 留まり、その abort リスナーがキューキャンセルのエラーで reject する。
     // queue-cancellation error.
     const scheduleSpy = vi
       .spyOn(CoreToolScheduler.prototype, 'schedule')
@@ -702,7 +761,7 @@ describe('useReactToolScheduler', () => {
       act(() => {
         result.current[1]([request], abortController.signal, 'vision-agent\0');
       });
-      // Let resolveForModel settle so the request is queued before the abort.
+      // Let resolveForModel settle so the request is queued before the abort. （resolveForModel を完了させ、中断より前にリクエストがキューに入った状態にする）
       await act(async () => {
         await vi.runAllTimersAsync();
       });
@@ -729,6 +788,8 @@ describe('useReactToolScheduler', () => {
       ).toEqual([]);
       // The cancelled call still travels the completion path so the caller
       // releases the batch and continuation ownership it registered.
+      // キャンセルされた呼び出しも完了経路を通るので、呼び出し側は登録したバッチと
+      // 継続処理の所有権を解放できる。
       expect(onComplete).toHaveBeenCalledTimes(1);
       expect(onComplete).toHaveBeenCalledWith([
         expect.objectContaining({
@@ -757,6 +818,9 @@ describe('useReactToolScheduler', () => {
     }
   });
 
+  // 【補足】schedule 前からすでに中断済みのシグナルでも、キャンセルとして扱われること。
+  // 2 件のリクエストを 1 バッチで渡し、キャンセル応答が各 callId につきちょうど 1 件ずつ作られることも確認する。
+  // 通常ツール名（mockTool）なので遅延ツール用の接頭辞は付かない。
   it('keeps a full-turn cancellation when the signal is already aborted before scheduling', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     const runtimeView = {
@@ -776,6 +840,8 @@ describe('useReactToolScheduler', () => {
     const { result } = renderScheduler();
     // Two requests in one batch pin the arity of the completion: every
     // queued callId must be completed exactly once.
+    // 1 バッチに 2 件のリクエストを入れて完了時の件数を固定する: キューに入った各 callId は
+    // ちょうど 1 回だけ完了しなければならない。
     const request = {
       callId: 'pre-aborted-full-turn-call',
       name: 'mockTool',
@@ -849,6 +915,8 @@ describe('useReactToolScheduler', () => {
     scheduleSpy.mockRestore();
   });
 
+  // 【補足】シグナルが中断済みでも、ランタイム解決の失敗（fail-closed）は「キャンセル」ではなく「エラー」として報告し、
+  // エラーログも 1 行だけ出ること。中断状態に引きずられて失敗が隠れてしまうのを防ぐ。
   it('reports a fail-closed resolution failure as an error even when the signal is aborted', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     (mockConfig.getBaseLlmClient as Mock).mockReturnValue({
@@ -876,11 +944,17 @@ describe('useReactToolScheduler', () => {
       // scheduling failure, not a cancellation: it must stay on the error
       // path (and its log line) instead of vanishing into the cancellation
       // branch, and the request must never reach the scheduler.
+      // シグナルは中断されているが、fail-closed の解決失敗はスケジューリングの失敗であってキャンセルではない。
+      // キャンセル分岐に吸い込まれて消えるのではなく、エラー経路（とそのログ行）に残らなければならず、
+      // リクエストがスケジューラに届いてもいけない。
       expect(mockTool.execute).not.toHaveBeenCalled();
       expect(scheduleSpy).not.toHaveBeenCalled();
       // The production comment promises the error path *and its log line*;
       // the user-visible message alone would survive deleting the
       // `debugLogger.error` call in `completeAsSchedulingError`, so pin it.
+      // 本番コードのコメントは「エラー経路 *とそのログ行*」を約束している。ユーザー向けメッセージだけを
+      // 見ていると、`completeAsSchedulingError` 内の `debugLogger.error` 呼び出しを消しても
+      // テストが通ってしまうので、ログ行も固定して検証する。
       expect(
         debugLoggerErrors.filter((line) =>
           line.includes('Full-turn tool scheduling failed: missing route'),
@@ -905,6 +979,8 @@ describe('useReactToolScheduler', () => {
     }
   });
 
+  // 【補足】シグナルが中断済みでも、core のキュー由来ではない reject（'already running'）はキャンセル扱いにせず
+  // エラーとして報告すること。判定は signal.aborted だけでなくエラーメッセージの一致で行っている。
   it('reports a non-queue scheduler rejection as an error even when the signal is aborted', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     const runtimeView = {
@@ -921,6 +997,9 @@ describe('useReactToolScheduler', () => {
     // Runtime resolution succeeds, so the rejection comes from the scheduler
     // itself — but it is *not* the Core queue rejection. An aborted signal
     // alone must not reclassify it as a user cancellation.
+    // ランタイム解決は成功しているので、reject はスケジューラ自身から来ている。ただし core の
+    // キューによる reject *ではない*。シグナルが中断されているというだけで、ユーザーによるキャンセルに
+    // 分類し直してはならない。
     const scheduleSpy = vi
       .spyOn(CoreToolScheduler.prototype, 'schedule')
       .mockRejectedValueOnce(new Error('already running'));
@@ -967,6 +1046,9 @@ describe('useReactToolScheduler', () => {
     }
   });
 
+  // 【補足】フック側は core が投げるエラーメッセージ文字列（'Tool call cancelled while in queue.'）との完全一致で
+  // キャンセルを判定している。他のテストはその文字列を自前でコピーしたスタブを使うため、core 側の文言が
+  // 変わっても気づけない。このテストは本物の CoreToolScheduler を使い、文言の契約を固定する。
   it('classifies the queue rejections real Core produces as cancellations', async () => {
     // Contract pin for the cancellation classifier. Every other test here
     // stubs `schedule()` with its own copy of Core's queue-rejection text, so
@@ -978,6 +1060,15 @@ describe('useReactToolScheduler', () => {
     // public behaviour: one for a signal already aborted at schedule time,
     // and one for an abort that lands while the request sits in the queue —
     // the #11148 path.
+    //
+    // 日本語
+    // キャンセル分類器の契約を固定するテスト。ここ以外のテストはどれも `schedule()` を、core の
+    // キュー reject 文言を自前でコピーしたスタブで置き換えている。そのため core がその文言を変えて
+    // フックの `error.message === …` 比較が黙って一致しなくなっても、全部緑のままになる。そうなると
+    // ユーザーの Esc がエラー経路へ流れてしまう（#11148）。このテストは決して完了しないツールでバッチを
+    // 停留させて本物のスケジューラを「実行中」にし、`CoreToolScheduler.schedule` 内の 2 か所の reject を
+    // 公開された振る舞いだけで到達させる: 1 つは schedule 時点ですでに中断済みのシグナル、もう 1 つは
+    // リクエストがキューにいる間に中断が届くケース（#11148 の経路）。
     let releaseParked: ((result: ToolResult) => void) | undefined;
     const parkedTool = new MockTool({
       name: 'mockTool',
@@ -1004,6 +1095,8 @@ describe('useReactToolScheduler', () => {
     const realSchedule = CoreToolScheduler.prototype.schedule;
     // Record what Core's own `schedule()` rejected with, so the assertions
     // below pin Core's half of the contract and not only the hook's.
+    // core 自身の `schedule()` が何で reject したかを記録し、以下の検証でフック側だけでなく
+    // core 側の契約も固定する。
     const coreRejections: string[] = [];
     const scheduleSpy = vi
       .spyOn(CoreToolScheduler.prototype, 'schedule')
@@ -1024,6 +1117,9 @@ describe('useReactToolScheduler', () => {
       // `useMemo` dependency of the scheduler, so the display update from the
       // parked batch below would swap in a fresh `CoreToolScheduler` and
       // strand the batch that is supposed to keep it busy.
+      // `renderScheduler()` を使わず直接描画する: あのヘルパーは `onEditorClose` にインラインのアロー関数を
+      // 渡しており、それはスケジューラの `useMemo` の依存値である。そのため下の停留バッチによる表示更新で
+      // 新しい `CoreToolScheduler` に差し替わり、スケジューラを忙しく保つはずのバッチが取り残されてしまう。
       const onEditorClose = () => {};
       const { result } = renderHook(() =>
         useReactToolScheduler(
@@ -1033,6 +1129,9 @@ describe('useReactToolScheduler', () => {
           onEditorClose,
         ),
       );
+      // 【補足】flush: 偽タイマーと保留中の Promise をすべて進めて状態を落ち着かせる。
+      // scheduleFullTurn: ターン全体用モデル指定付きで 1 件登録する。
+      // cancelledCallsFor / expectCancelledOnce: 指定 callId がちょうど 1 回キャンセル完了したことを検証する。
       const flush = async () => {
         await act(async () => {
           await vi.runAllTimersAsync();
@@ -1064,6 +1163,8 @@ describe('useReactToolScheduler', () => {
         expect(cancelledCallsFor(callId)).toHaveLength(1);
         // Core's own rejection was read as a user cancellation: no error
         // history item, no UNHANDLED_EXCEPTION reported back to the model.
+        // core 自身の reject がユーザーキャンセルとして解釈された: エラー履歴項目は無く、
+        // モデルにも UNHANDLED_EXCEPTION は報告されない。
         expect(onComplete).toHaveBeenCalledWith([
           expect.objectContaining({
             status: 'cancelled',
@@ -1080,6 +1181,8 @@ describe('useReactToolScheduler', () => {
 
       // Busy for real: the parked batch reaches `execute` and stays there, so
       // `isRunning()` holds without touching any private scheduler field.
+      // 本当に忙しい状態: 停留バッチは `execute` まで到達してそこで止まるので、スケジューラの
+      // private フィールドに触れずに `isRunning()` が真のままになる。
       act(() => {
         result.current[1](
           [
@@ -1096,7 +1199,7 @@ describe('useReactToolScheduler', () => {
       expect(releaseParked).toBeDefined();
       expect(coreRejections).toHaveLength(0);
 
-      // Site 1: the signal is already aborted when Core is asked to schedule.
+      // Site 1: the signal is already aborted when Core is asked to schedule. （箇所 1: core に schedule を頼んだ時点でシグナルがすでに中断済み）
       const preAbortedController = new AbortController();
       preAbortedController.abort();
       const preAbortedRequest = scheduleFullTurn(
@@ -1111,6 +1214,8 @@ describe('useReactToolScheduler', () => {
       // and only the later abort rejects it. Site 1 rejects synchronously at
       // schedule time, so a rejection that appears only after the abort
       // cannot have come from it.
+      // 箇所 2: 生きているシグナルは忙しいバッチの後ろで `requestQueue` に停留し、後の中断でのみ reject される。
+      // 箇所 1 は schedule 時点で同期的に reject するので、中断の後に初めて現れた reject は箇所 1 由来ではあり得ない。
       const queuedController = new AbortController();
       const queuedRequest = scheduleFullTurn(
         'real-core-queued-call',
@@ -1128,6 +1233,8 @@ describe('useReactToolScheduler', () => {
 
       // Only the parked tool ever ran; neither full-turn batch executed, and
       // neither was reported to the model as an unhandled failure.
+      // 実行されたのは停留ツールだけ。ターン全体用のバッチはどちらも実行されず、
+      // どちらも未処理の失敗としてモデルに報告されていない。
       expect(parkedTool.execute).toHaveBeenCalledTimes(1);
       expect(
         onComplete.mock.calls
@@ -1152,6 +1259,9 @@ describe('useReactToolScheduler', () => {
     }
   });
 
+  // 【補足】キャンセル完了を通知する onComplete 自体が reject した場合でも、その失敗はログに記録して抑え込み、
+  // 完了を 2 度呼ばず、未処理の Promise reject（unhandledRejection）も発生させないこと。
+  // unhandledRejection はプロセス全体の警告・異常終了の原因になるため、process.on で監視して確かめる。
   it('contains a rejected full-turn cancellation completion without a second completion', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     const runtimeView = {
@@ -1168,7 +1278,7 @@ describe('useReactToolScheduler', () => {
     const scheduleSpy = vi
       .spyOn(CoreToolScheduler.prototype, 'schedule')
       .mockRejectedValueOnce(new Error('Tool call cancelled while in queue.'));
-    // The caller's completion callback rejects while releasing the batch.
+    // The caller's completion callback rejects while releasing the batch. （呼び出し側の完了コールバックが、バッチ解放中に reject する）
     onComplete.mockRejectedValue(new Error('cleanup failed'));
 
     const unhandled: unknown[] = [];
@@ -1195,25 +1305,27 @@ describe('useReactToolScheduler', () => {
 
       // Give the detached task a real turn boundary so a rejection left
       // unhandled would surface.
+      // 切り離されたタスクに本物のイベントループの区切りを与え、もし未処理の reject が残っていれば表に出るようにする。
       vi.useRealTimers();
       await new Promise((resolve) => setTimeout(resolve, 0));
 
-      // The terminal handler logs the failure instead of letting it escape…
+      // The terminal handler logs the failure instead of letting it escape… （終端のハンドラーは失敗を外へ漏らさずログに書く…）
       const completionFailures = debugLoggerErrors.filter((line) =>
         line.includes('Full-turn tool completion failed'),
       );
       expect(completionFailures).toHaveLength(1);
-      // …naming the batch it failed to complete…
+      // …naming the batch it failed to complete… （…完了に失敗したバッチ名を含め…）
       expect(completionFailures[0]).toContain(
         'callIds rejected-completion-full-turn-call',
       );
       // …and keeping the stack, not just the message, so the throw site is
       // recoverable from the line alone.
+      // …メッセージだけでなくスタックトレースも残すので、ログ 1 行だけで throw 箇所を追える…
       expect(completionFailures[0]).toContain('Error: cleanup failed');
       expect(completionFailures[0]).toMatch(/\n\s+at /);
-      // …without retrying the completion a second time…
+      // …without retrying the completion a second time… （…完了を 2 回目に再試行することなく…）
       expect(onComplete).toHaveBeenCalledTimes(1);
-      // …and without an unhandled rejection.
+      // …and without an unhandled rejection. （…未処理の reject も起こさない）
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
@@ -1221,6 +1333,8 @@ describe('useReactToolScheduler', () => {
     }
   });
 
+  // 【補足】存在しないツール名を要求されたらエラー完了し、メッセージに「もしかして」の候補
+  // （登録済みツール名）が含まれること。LLM が次の試行で正しい名前を選べるようにするため。
   it('should handle tool not found', async () => {
     mockToolRegistry.getTool.mockReturnValue(undefined);
     const { result } = renderScheduler();
@@ -1261,6 +1375,8 @@ describe('useReactToolScheduler', () => {
     expect(result.current[0]).toEqual([]);
   });
 
+  // 【補足】権限判定（getDefaultPermission）が例外を投げたら、そのエラーで完了すること。
+  // 書き換えた mockTool のメソッドは最後に元へ戻している（他テストへの影響防止）。
   it('should handle error during getDefaultPermission', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     const confirmError = new Error('Confirmation check failed');
@@ -1298,6 +1414,7 @@ describe('useReactToolScheduler', () => {
     mockTool.getDefaultPermission = originalGetDefaultPermission;
   });
 
+  // 【補足】ツールの execute が reject したら、そのエラーで完了すること。
   it('should handle error during execute', async () => {
     mockToolRegistry.getTool.mockReturnValue(mockTool);
     const execError = new Error('Execution failed');
@@ -1336,6 +1453,8 @@ describe('useReactToolScheduler', () => {
     expect(result.current[0]).toEqual([]);
   });
 
+  // 【補足】1 回の schedule() に 2 つのツールを渡すと両方実行され、onComplete は 1 回だけ、
+  // 2 件分の結果をまとめて受け取ること（LLM への応答は 1 ターン分まとめて返すため）。
   it('should schedule and execute multiple tool calls', async () => {
     const tool1 = new MockTool({
       name: 'tool1',
@@ -1430,6 +1549,10 @@ describe('useReactToolScheduler', () => {
     expect(result.current[0]).toEqual([]);
   });
 
+  // 【補足】ツールが途中経過として非常に長い出力を流してきても、React の状態に保存する前に
+  // MAX_RETAINED_TOOL_RESULT_DISPLAY_CHARS 以内へ圧縮（先頭と末尾を残し「truncated from ...」を挟む）されること。
+  // 巨大な文字列を状態に抱え続けるとメモリ使用量と再描画コストが膨らむため。
+  // このテストは本物のタイマーを使い、waitFor で executing 状態になるのを待つ。
   it('compacts live output before storing it in React state', async () => {
     vi.useRealTimers();
     const longOutput = `head-${'x'.repeat(
@@ -1491,6 +1614,8 @@ describe('useReactToolScheduler', () => {
   });
 });
 
+// 【補足】mapToDisplay: core のツール呼び出し状態（ToolCall）を、画面の履歴に表示する
+// 'tool_group' 項目（ツール名・説明・状態・結果表示・確認ダイアログ情報）へ変換する関数のテスト群。
 describe('mapToDisplay', () => {
   const baseRequest: ToolCallRequestInfo = {
     callId: 'testCallId',
@@ -1519,8 +1644,10 @@ describe('mapToDisplay', () => {
     error: undefined,
   } as any;
 
-  // Define a more specific type for extraProps for these tests
-  // This helps ensure that tool and confirmationDetails are only accessed when they are expected to exist.
+  // Define a more specific type for extraProps for these tests （これらのテスト用に、extraProps のより具体的な型を定義する）
+  // This helps ensure that tool and confirmationDetails are only accessed when they are expected to exist. （tool や confirmationDetails が存在するはずの場面でだけアクセスされることを保証しやすくする）
+  // 【補足】`|` でつないだユニオン型（union type）。Java の継承階層とは違い、「このどれかの形をしたオブジェクト」
+  // という構造の候補を列挙している。
   type MapToDisplayExtraProps =
     | {
         tool?: AnyDeclarativeTool;
@@ -1547,6 +1674,12 @@ describe('mapToDisplay', () => {
         response?: ToolCallResponseInfo;
       };
 
+  // 【補足】テーブル駆動テスト（table-driven test）の入力。core の状態（validating, awaiting_approval, scheduled,
+  // executing, success, error, cancelled）ごとに、期待する表示用ステータス・結果表示・名前・説明を並べる。
+  // 例: core の 'validating' と 'executing' はどちらも UI 上は Executing、'scheduled' は Pending、
+  // 'awaiting_approval' は Confirming（確認ダイアログ表示）になる。
+  // ツール本体が解決できなかった（tool なし）エラー/キャンセルでは、名前は要求されたツール名、
+  // 説明は引数の JSON 文字列になる。
   const baseInvocation = baseTool.build(baseRequest.args);
   const testCases: Array<{
     name: string;
@@ -1659,7 +1792,7 @@ describe('mapToDisplay', () => {
       },
       expectedStatus: ToolCallStatus.Error,
       expectedResultDisplay: 'Execution failed display',
-      expectedName: baseTool.displayName, // Changed from baseTool.name
+      expectedName: baseTool.displayName, // Changed from baseTool.name （baseTool.name から変更）
       expectedDescription: JSON.stringify(baseRequest.args),
     },
     {
@@ -1694,6 +1827,8 @@ describe('mapToDisplay', () => {
     },
   ];
 
+  // 【補足】各ケースについて 1 つの it を生成し、変換結果が期待どおりかを検証する。
+  // 確認ダイアログ情報（confirmationDetails）は awaiting_approval のときだけ渡され、それ以外では undefined。
   testCases.forEach(
     ({
       name: testName,
@@ -1737,6 +1872,8 @@ describe('mapToDisplay', () => {
     },
   );
 
+  // 【補足】配列を渡すと 1 つの tool_group に複数ツールがまとめられること。Markdown 出力フラグや
+  // 実行開始時刻（executionStartTime: executing のときだけ表示用に渡す）がツールごとに正しく引き継がれるかも確認する。
   it('should map an array of ToolCalls correctly', () => {
     const toolCall1: ToolCall = {
       request: { ...baseRequest, callId: 'call1' },
@@ -1774,6 +1911,7 @@ describe('mapToDisplay', () => {
     expect(display.tools[0].executionStartTime).toBeUndefined();
   });
 
+  // 【補足】完了済みツールの巨大な結果表示（resultDisplay）も、表示履歴に保存する前に上限文字数へ圧縮されること。
   it('compacts large resultDisplay values before storing display history', () => {
     const longDisplay = `head-${'x'.repeat(
       MAX_RETAINED_TOOL_RESULT_DISPLAY_CHARS,

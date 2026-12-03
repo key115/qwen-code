@@ -22,7 +22,23 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: CsiNativeActivationProof（TypeScript の managed セッションが CSI ボリュームに書いた
+// ジャーナルを Java の Broker が再生・検証する証明器）について、テキストのみの会話 5 ターン分を通しで再生し、
+//   - 入力（submitInput）→ チェックポイント → モデル試行（attempt）→ 出力確定 → ターン確定（settleTurn）の正しい順序
+//   - 各リソース本文（入力ブロック、ルート、使用量 usage、メッセージ、チェックポイント状態）の内容検証
+//   - 終端（terminal）証明: ワーカーを止める直前に書いた「未コミットの終端候補」を、確定済みの前段（predecessor）と
+//     結び付けて検証する仕組み
+// を確認するテスト。
+// 【補足】フィクスチャ src/test/resources/csi-native-text-fixture.json の requests の並び:
+//   [0] セッション作成（genesis）、[1] アクティベーション、[2]〜[31] 5 ターン分の会話、[32] 終端候補。
+// フィクスチャは TypeScript 本番コードを動かして生成したもの（csi-native-text-turns.mjs 参照）。
+// 【補足】多くの異常系テストは「ダイジェストを正しく計算し直した上で中身だけ変える」形を取る。
+// ダイジェスト照合だけでなく、内容（意味）の検証まで行っていることを確かめるため。
+// 【補足】このディレクトリはビルド/CI 対象外の保管用ソース（README.md 参照）。
 class CsiNativeTextProofTest {
+    // 【補足】original: 期待されるテナント/ワークスペース/セッションのプロビジョニング要求、
+    // bodies/reader: リソース ID → 本文バイト列、writer: 書き手ワーカー ID、
+    // genesis/activation: requests[0] と [1] から得た起点とアクティベーション（全テスト共通の前提）。
     private static final ObjectMapper JSON = new ObjectMapper();
     private final JsonNode fixture = fixture();
     private final JsonNode expected = fixture.path("expected");
@@ -38,6 +54,9 @@ class CsiNativeTextProofTest {
     private final CsiNativeActivationProof.Activation activation = CsiNativeActivationProof.activation(
             transaction(1), request(1), original, writer, genesis.definitionDigest(), null, reader);
 
+    // 【補足】ユーザー入力ブロック（managed-input）の文法: [{"type":"text","text":"..."}] の配列のみ許可。
+    // オブジェクト/空配列/null 要素/text 以外の type/空文字/数値 text/余計なフィールド/重複キー/後続トークン、
+    // 不正 UTF-8、64 KiB 超を拒否する。
     @Test
     void sharedInputBlocksPreserveTheNativeArrayGrammar() throws Exception {
         var ref = java.util.stream.StreamSupport.stream(fixture.path("originalResources").spliterator(), false)
@@ -54,6 +73,8 @@ class CsiNativeTextProofTest {
         assertThrows(RuntimeBrokerException.class, () -> CsiNativeActivationProof.inputBlocks(new byte[65537]));
     }
 
+    // 【補足】終端候補（requests[32]、まだコミットされていない）を、確定済みの前段（prefix(32)、シーケンス 41）に対して
+    // preparedTerminal で検証すると、terminal()（レコードを直接渡す版）と同じ証明が得られることを確認する。
     @Test
     void acceptsTheOriginalUncommittedTerminalCandidateAgainstTheSettledPrefix() {
         var proof = prepared(request(32));
@@ -65,6 +86,8 @@ class CsiNativeTextProofTest {
                 request(31).path("commitDigest").textValue(), reader), proof);
     }
 
+    // 【補足】終端候補のメタデータの枠組み（期待リビジョン/シーケンス/レコード数、ダイジェスト、本文、ワークスペース ID）や、
+    // 添付リソースの改変・欠落・重複をすべて拒否する。
     @Test
     void refusesUncommittedCandidateFramingAndResourceConflicts() {
         for (String field : List.of("expectedJournalRevision", "expectedCommittedSequence", "recordCount")) {
@@ -91,11 +114,19 @@ class CsiNativeTextProofTest {
         rejected(() -> prepared(duplicate));
     }
 
+    // 【補足】前段＝prefix(32)、前段の最終シーケンス 41、前段最後のレコード UUID とコミットダイジェストを固定して
+    // preparedTerminal を呼ぶヘルパー。
     private CsiNativeActivationProof.TerminalProof prepared(JsonNode metadata) {
         return CsiNativeActivationProof.preparedTerminal(metadata, original, genesis, activation, prefix(32), 32, 41,
                 "941bb2c6-c5a2-4571-8856-6e8820365fa9", request(31).path("commitDigest").textValue());
     }
 
+    // 【補足】正常系の通し再生: requests[2]〜[31] を順に advance し、
+    //   - settleTurn のたびに入力・試行がクリアされ、最新チェックポイントが更新される（5 回）
+    //   - それ以外の操作ではチェックポイントは変わらない（index 3 は初回チェックポイント作成なので除外）
+    //   - 最後のチェックポイントは ckpt-41、再開位置はシーケンス 39
+    // フィクスチャには、モデルの拒否（refusal）、小数を含む使用量、分割（chunked）メッセージが含まれる。
+    // 終端候補 [32] は通常の advance では受け付けない（terminal 専用の経路で扱う）。
     @Test
     void acceptsUntouchedFiveTurnPrefixWithRefusalFractionalUsageAndChunkedMessage() {
         assertEquals(33, fixture.path("requests").size());
@@ -123,6 +154,10 @@ class CsiNativeTextProofTest {
         rejected(() -> advance(32, completed, reader));
     }
 
+    // 【補足】本来は別トランザクション（6: 試行の出力確定、7: アシスタントメッセージ）を 1 つにまとめた
+    // 「不可分（atomic）な最終出力」形式でも受理されることを確認する。contentDigest は TS と同じ規則
+    // （"managed-final-output/1" + 試行 ID + 各参照）で計算する。
+    // 結果として、ツール実行（Runtime の作業）をでっち上げず、tools は null、受領 receipts は 0 件のまま。
     @Test
     void acceptsAtomicFinalOutputWithoutInventingRuntimeWork() {
         var terminal = transaction(6).events().getFirst();
@@ -150,6 +185,8 @@ class CsiNativeTextProofTest {
         assertEquals(0, after.receipts().size());
     }
 
+    // 【補足】順序違反の拒否: チェックポイント前のメッセージ、出力確定前のアシスタントメッセージ、
+    // 試行開始の重複、既に処理済みのトランザクションの再適用など。
     @Test
     void refusesMessageBeforeCheckpointAssistantBeforeTerminalAndDuplicateStart() {
         rejected(() -> advance(4, prefix(3), reader));
@@ -159,6 +196,8 @@ class CsiNativeTextProofTest {
         rejected(() -> advance(9, prefix(8), reader));
     }
 
+    // 【補足】メッセージ本文（ChatRecord）の改変を拒否: プロンプト ID・親 UUID・type・セッション ID・cwd・version、
+    // ユーザー入力テキスト、モデル名、テキストのみの会話に functionCall パーツを混ぜること。
     @Test
     void refusesDifferentPromptParentRoleAndUnsupportedPartsWithMatchingBodyDigest() throws IOException {
         for (String field : List.of("daemonPromptId", "parentUuid", "type", "sessionId", "cwd", "version")) {
@@ -171,6 +210,9 @@ class CsiNativeTextProofTest {
                 .putObject("functionCall"));
     }
 
+    // 【補足】試行のルート（turnId、予算 budget）、使用量（モデル名、attempts 配列）、ターン結果（state）、
+    // チェックポイント状態（カバー済みシーケンス、前チェックポイント、入力ダイジェスト、再開用の最終 UUID、initialTurn の型）の
+    // 改変を拒否する。
     @Test
     void refusesWrongAttemptRouteUsageAndFullCheckpointStateWithMatchingBodyDigest() throws IOException {
         mutatedBody(5, "routeRef", route -> route.put("turnId", "different"));
@@ -187,6 +229,12 @@ class CsiNativeTextProofTest {
         mutatedBody(8, "stateRef", state -> ((ObjectNode) state.path("resume")).put("initialTurn", 0.0));
     }
 
+    // 【補足】以下 4 つは使用量（usage）の contextWindowSize（モデルのコンテキストウィンドウ長）の扱い:
+    //   - 旧形式（フィールドなし）は受理
+    //   - 現行形式は「JS の安全な正整数」なら受理（200000.0 や 8.192e3 のように値が整数なら表記は問わない）。
+    //     結果の Prefix は旧形式と同一（この値は証明の状態に影響しない）
+    //   - null / 0 / 負数 / 小数 / 文字列 / 2^53 は拒否
+    //   - 未知フィールドはどちらの形式でも拒否
     @Test
     void acceptsLegacyUsageWithoutContextWindowMetadata() throws IOException {
         JsonNode usageRef = transaction(6).events().getFirst().path("payload").path("usageRef");
@@ -220,6 +268,10 @@ class CsiNativeTextProofTest {
                 .put("contextWindowSize", 200000).put("unknown", 1));
     }
 
+    // 【補足】分割（chunked）メッセージ（27 件目）の検証:
+    //   1. 最初のチャンク本文が読めない（null）→ 拒否
+    //   2. マニフェスト内のチャンク順序を入れ替える → 拒否
+    //   3. チャンクを不正 UTF-8 に壊し、マニフェストと参照のダイジェストを合わせ直しても → 拒否
     @Test
     void refusesMissingOrReorderedChunkPartsAndInvalidUtf8() throws IOException {
         var tx = transaction(27);
@@ -247,6 +299,8 @@ class CsiNativeTextProofTest {
                 }));
     }
 
+    // 【補足】ターン確定（8 件目、複数イベントで 1 トランザクション）をイベント単位に分割したものや、
+    // 同じ内容を commitCheckpoint 単独操作として出したものは拒否する（確定は不可分であるべき）。
     @Test
     void refusesSplitSettlementAndStandaloneLaterCheckpoint() {
         var complete = transaction(8);
@@ -261,6 +315,13 @@ class CsiNativeTextProofTest {
                 activation, standalone.path("expectedJournalRevision").longValue(), 8, prefix(8), reader));
     }
 
+    // 【補足】終端証明（TerminalProof）の正常系と防御的コピーの検証:
+    //   1. 前段のアクティベーション/Prefix/シーケンス 41/最終 UUID/コミットダイジェストと、終端シーケンス 42 を保持する
+    //   2. boundaryRef（終端時点の境界情報）を取り出して書き換えても、証明内部の値は変わらない
+    //   3. 終端トランザクションをアクティベーションや通常の advance として扱うことはできない
+    //   4. 元の activation / Prefix の JSON を後から書き換えても、証明が保持する値は影響を受けない
+    // Jackson の JsonNode は可変（mutable）なので、record に入れても中身を書き換えられる。それを防ぐため
+    // 証明はディープコピーを保持・返却している、ということの確認。
     @Test
     void acceptsOriginalTerminalAsFactAndRetainsSettledPredecessor() {
         var settled = prefix(32);
@@ -289,6 +350,9 @@ class CsiNativeTextProofTest {
         assertEquals(savedPrefix, proof.predecessorPrefix());
     }
 
+    // 【補足】TerminalProof を直接構築した場合でも、渡した Prefix 内の入れ子の可変オブジェクト
+    // （PendingBatch、FileHistory、ToolIntent、ToolReceipt、usedIds の Set など）がすべてスナップショットとして
+    // 切り離されることを確認する。元オブジェクトや取得した値を書き換えても、証明内の値は元のまま。
     @Test
     void terminalSnapshotIsolatesConstructedHistoricalGraphWithoutGrantingHistoryAuthority() {
         ObjectNode mutable = JSON.createObjectNode().put("value", "original");
@@ -318,6 +382,10 @@ class CsiNativeTextProofTest {
         assertEquals("original", proof.boundaryRef().path("value").textValue());
     }
 
+    // 【補足】終端イベントは「閉じた（closed）」形式: event / payload / subject / boundaryRef のどのフィールドを
+    // 消しても、未知フィールドを足しても拒否。activationId・workerId・phase・epoch・期限・installRef・renewalSeq・
+    // subject の各値、kind・eventId・occurredAt、boundaryRef の kind / schemaVersion の改変も拒否する。
+    // changedTerminal がダイジェストを再計算するので、枠組み（frame）は正しいまま内容だけが違う状態になる。
     @Test
     void refusesTerminalClosedEventPayloadSubjectAndReferenceFieldsWithValidFrame() throws IOException {
         for (String section : List.of("event", "payload", "subject", "boundaryRef")) {
@@ -348,6 +416,10 @@ class CsiNativeTextProofTest {
         changedTerminal(event -> ((ObjectNode) event.path("payload").path("boundaryRef")).put("schemaVersion", 2), metadata -> { }, null);
     }
 
+    // 【補足】終端メタデータ（操作名、コマンド ID、ダイジェスト、書き手、世代、エポック、シーケンス等）の改変、
+    // 前段 Prefix が未完了（チェックポイントなし、入力/試行/ストリーム/保留バッチが残っている）、
+    // 後継アクティベーション（エポック 2）での終端、前段シーケンスや前段 UUID の食い違いを拒否する。
+    // Prefix は JSON に変換 → 1 フィールド差し替え → record に戻す、という手順で改変版を作っている。
     @Test
     void refusesTerminalMetadataAndPredecessorConflictsWithValidFrame() throws IOException {
         for (String field : List.of("operation", "commandId", "contentDigest", "writerId", "previousCommitDigest")) {
@@ -380,6 +452,8 @@ class CsiNativeTextProofTest {
                 request(31).path("commitDigest").textValue(), reader));
     }
 
+    // 【補足】boundaryRef が指す境界本文の検証: 必須フィールドの欠落/値の変更/未知フィールド、
+    // 後続 JSON、重複キー、16 KiB 超、不正 UTF-8、空バイト列、本文が読めない場合をすべて拒否する。
     @Test
     void refusesTerminalBoundaryGrammarAndBytesWithMatchingReferenceAndFrame() throws IOException {
         JsonNode ref = records(32).getFirst().path("managedSession").path("payload").path("boundaryRef");
@@ -406,6 +480,12 @@ class CsiNativeTextProofTest {
         rejected(() -> terminal(records(32), request(32), activation, prefix(32), ignored -> null));
     }
 
+    // 【補足】終端トランザクション（requests[32]）の改ざん版を作り、拒否されることを確認するヘルパー:
+    //   1. イベントレコード・マーカーレコード・メタデータをコピー
+    //   2. boundaryBytes があれば、boundaryRef の長さとダイジェストをそれに合わせる
+    //   3. changeEvent / changeMetadata で任意の改変を加える
+    //   4. eventsDigest → マーカーの全フィールド → commitDigest の順に再計算し、枠組みの整合性を回復させる
+    //   5. terminal() を呼んで csi_original_activation_unavailable になることを確認
     private void changedTerminal(java.util.function.Consumer<ObjectNode> changeEvent,
             java.util.function.Consumer<ObjectNode> changeMetadata, byte[] boundaryBytes) throws IOException {
         ObjectNode eventRecord = records(32).getFirst().deepCopy();
@@ -430,6 +510,7 @@ class CsiNativeTextProofTest {
                         ? boundaryBytes : reader.apply(ref)));
     }
 
+    // 【補足】section 名（event / payload / subject / boundaryRef）に対応する終端イベント内の JSON オブジェクトを返す。
     private static ObjectNode terminalSection(ObjectNode event, String section) {
         return (ObjectNode) switch (section) {
             case "event" -> event;
@@ -445,10 +526,17 @@ class CsiNativeTextProofTest {
                 41, records(31).getLast().path("uuid").textValue(), request(31).path("commitDigest").textValue(), resources);
     }
 
+    // 【補足】index 件目のトランザクションで、field（contentRef / routeRef / usageRef / resultRef / stateRef）が指す
+    // 本文を change で改変し、再生が拒否されることを確認する。
     private void mutatedBody(int index, String field, java.util.function.Consumer<ObjectNode> change) throws IOException {
         rejected(changedBody(index, field, change)::get);
     }
 
+    // 【補足】改変した本文で再生する処理を Supplier（遅延実行）として返す。手順:
+    //   1. 対象イベント（stateRef は 2 番目のイベント、それ以外は 1 番目）の参照を取り出す
+    //   2. 本文を改変し、参照の byteLength / digest を新しい本文に合わせる
+    //   3. routeRef / resultRef はメタデータの contentDigest にも直結するので合わせる
+    //   4. 改変した resourceId の読み出しだけ新しいバイト列を返す reader で advance する
     private Supplier<CsiNativeActivationProof.Prefix> changedBody(int index, String field,
             java.util.function.Consumer<ObjectNode> change) throws IOException {
         var tx = transaction(index);
@@ -471,6 +559,7 @@ class CsiNativeTextProofTest {
                 candidate -> changedId.equals(candidate.path("resourceId").textValue()) ? bytes : reader.apply(candidate));
     }
 
+    // 【補足】requests[2]〜[exclusive-1] を順に再生した Prefix を返す（[0] genesis と [1] activation はフィールドで処理済み）。
     private CsiNativeActivationProof.Prefix prefix(int exclusive) {
         var prefix = CsiNativeActivationProof.Prefix.empty();
         for (int index = 2; index < exclusive; index++) {
@@ -498,6 +587,8 @@ class CsiNativeTextProofTest {
         return fixture.path("requests").get(index);
     }
 
+    // 【補足】フィクスチャの originalResources を resourceId → 本文バイト列に変換する。
+    // 同時に SHA-256 と長さが参照どおりであることも確認し、フィクスチャの破損を検出する。
     private Map<String, byte[]> bodies() {
         Map<String, byte[]> result = new HashMap<>();
         for (JsonNode resource : fixture.path("originalResources")) {

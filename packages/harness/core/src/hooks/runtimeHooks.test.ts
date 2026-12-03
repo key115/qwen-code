@@ -22,7 +22,18 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 
+// 【補足】このファイルの役割: ランタイムフック（HookType.Runtime: シェルコマンドではなく、
+// プロセス内の JavaScript 関数 action として登録されるフック）を HookSystem（hooks/hookSystem.ts）で
+// 登録・発火したときの振る舞いを検証する。主な観点:
+//   - registerHook() による登録と、再初期化（initialize）後も登録が残ること
+//   - フック入力（第 1 引数）と実行コンテキスト（第 2 引数 execution）への情報の振り分け
+//   - DefaultHookCoordinator（hooks/coordinators.ts）経由の UserPromptSubmit の二重発火防止
+//   - 「全フック無効」設定でも internal フックは動くこと、フックの例外が外へ漏れないこと
+//   - SessionEnd 時のバックグラウンド継続処理（background continuation）の後始末
+// Config は実物を使い、フックの action だけを vi.fn() で記録する構成。
+
 // Mock console methods
+// console の各メソッドをモックにする（テスト出力をログで汚さないため）
 vi.stubGlobal('console', {
   log: vi.fn(),
   warn: vi.fn(),
@@ -30,6 +41,8 @@ vi.stubGlobal('console', {
   debug: vi.fn(),
 });
 
+// 【補足】ゴール機能が自動登録するフックを空にして、テストで登録したフックだけが数えられるようにする。
+// vi.mock はファイル先頭に巻き上げ（hoist）られ、import より先にモジュールを差し替える。
 vi.mock('../goal/registerGoalHooks.js', () => ({
   getGoalHooksConfiguration: vi.fn().mockReturnValue({}),
 }));
@@ -38,6 +51,8 @@ describe('Runtime Hooks', () => {
   let hookSystem: HookSystem;
   let config: Config;
 
+  // 【補足】各テストで一時ディレクトリを作業ディレクトリにした新しい Config と HookSystem を用意する。
+  // vi.resetAllMocks() で前のテストのモック呼び出し履歴・戻り値設定を消す。
   beforeEach(() => {
     vi.resetAllMocks();
     const testDir = path.join(os.tmpdir(), 'test-runtime-hooks');
@@ -54,6 +69,11 @@ describe('Runtime Hooks', () => {
     hookSystem = new HookSystem(config);
   });
 
+  // 【補足】SessionEnd 時に、このセッションの組み込みコンテキスト（owner）が登録した継続処理
+  // （'retiring'）だけを解除し、別の所有者の継続処理（'newer'）は残すことを検証する。
+  // メトリクス用プラグインが無い場合でも、さらに SessionEnd フックの発火自体が失敗した場合（fails=true）でも
+  // 後始末が必ず行われることを it.each で 2 パターン確認する。後始末漏れがあると、終了したセッションの
+  // 継続処理が残り続けてしまう。最後の discard は他テストへの影響を避けるための掃除。
   it.each([false, true])(
     'clears owned continuations on SessionEnd without a metrics plugin (dispatch fails: %s)',
     async (fails) => {
@@ -72,6 +92,9 @@ describe('Runtime Hooks', () => {
     },
   );
 
+  // 【補足】businessId・requestSetId・turnTiming（送信時刻や所要時間）といった計測用の帰属情報
+  // （attribution）は、第 2 引数の execution にだけ載り、フック入力（第 1 引数）には含まれないことを確認する。
+  // フック入力はユーザー定義のシェルフックにも JSON で渡るため、内部の計測情報を混ぜないための分離。
   it('carries explicit attribution and timing only in execution', async () => {
     await hookSystem.initialize();
     const action = vi.fn();
@@ -88,6 +111,7 @@ describe('Runtime Hooks', () => {
     expect(action.mock.calls[0][0]).not.toHaveProperty('turnTiming');
   });
 
+  // 【補足】ランタイムフックを登録すると、getAllHooks() に種別 Runtime・出所 ConfigSource.Runtime として現れる。
   it('should register a runtime hook', async () => {
     await hookSystem.initialize();
 
@@ -109,6 +133,12 @@ describe('Runtime Hooks', () => {
     expect(hooks[0].source).toBe(ConfigSource.Runtime);
   });
 
+  // 【補足】DefaultHookCoordinator.fireBefore() を同じ promptId で 2 回呼んでも UserPromptSubmit は
+  // 1 回しか発火しない（二重発火防止）ことと、入口で渡した request_set_id が UserPromptSubmit と
+  // QueryEnd の両方のフックに同じ値で届くことを検証する。これにより、1 回のユーザー入力に対応する
+  // 開始・終了イベントをフック側（計測プラグイン等）で突き合わせられる。
+  // また内部 ID の prompt_id はフック入力に出さず、画像 URL（image_urls）は有無どちらでもそのまま渡る。
+  // %j はテスト名に引数を JSON 形式で埋め込むプレースホルダー。
   it.each([undefined, ['https://example.com/prompt.png']])(
     'passes the entry request-set ID through the coordinator to runtime hooks with images %j',
     async (imageUrls) => {
@@ -162,6 +192,8 @@ describe('Runtime Hooks', () => {
     },
   );
 
+  // 【補足】setAllHooksDisabled(true)（ユーザーがフックを全無効化）しても、internal: true の
+  // フックだけは実行される。製品機能として必須の内部フックが設定で止まらないようにするため。
   it('keeps internal runtime hooks active when user hooks are disabled', async () => {
     await hookSystem.initialize();
     const ordinary = vi.fn().mockResolvedValue(undefined);
@@ -191,6 +223,8 @@ describe('Runtime Hooks', () => {
     expect(internal).toHaveBeenCalledOnce();
   });
 
+  // 【補足】PreToolUse 発火時に、ツール名・ツール引数・イベント名を含む入力で action が呼ばれ、
+  // action の戻り値（systemMessage）が集約結果 finalOutput に反映されることを確認する。
   it('should execute a runtime hook', async () => {
     await hookSystem.initialize();
 
@@ -223,6 +257,7 @@ describe('Runtime Hooks', () => {
     expect(result.finalOutput?.systemMessage).toBe('Hook ran');
   });
 
+  // 【補足】action が例外を投げても、フック発火の呼び出し元には例外が伝わらない（エージェントを止めない）。
   it('should handle runtime hook errors', async () => {
     await hookSystem.initialize();
 
@@ -238,6 +273,7 @@ describe('Runtime Hooks', () => {
       { matcher: 'TestTool' },
     );
 
+    // 例外は投げず、エラーを穏当に処理するはず
     // Should not throw, but handle error gracefully
     await hookSystem
       .getEventHandler()
@@ -246,6 +282,9 @@ describe('Runtime Hooks', () => {
     expect(action).toHaveBeenCalled();
   });
 
+  // 【補足】Stop フック（応答完了時）に、最後のアシスタント応答と親リクエストの情報
+  // （parent_request_set_id / parent_business_info）が渡ることを確認する。
+  // 親子関係（例: サブエージェントやバックグラウンド継続から見た元のリクエスト）を計測側で追跡するため。
   it('should pass lifecycle context to Stop runtime hooks', async () => {
     await hookSystem.initialize();
 
@@ -282,6 +321,8 @@ describe('Runtime Hooks', () => {
     );
   });
 
+  // 【補足】設定ファイル由来のフックは initialize() で読み直されるが、コードから登録したランタイムフックは
+  // 再初期化しても消えないことを確認する（設定リロードで内部フックが失われると機能が壊れるため）。
   it('should preserve runtime hooks across re-initialization', async () => {
     await hookSystem.initialize();
 
@@ -297,6 +338,7 @@ describe('Runtime Hooks', () => {
 
     expect(hookSystem.getAllHooks()).toHaveLength(1);
 
+    // 再初期化する
     // Re-initialize
     await hookSystem.initialize();
 

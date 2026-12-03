@@ -23,6 +23,17 @@
 //! タイトルも値もない AXStaticText は省く。
 //! 深さ優先でツリーを走査し、訪問した順に element_index を割り当てる。
 
+// 【補足】このファイルの役割: macOS のアクセシビリティ API（AX API）で対象アプリの UI 要素ツリーを
+// 深さ優先で辿り、LLM エージェントに見せるテキスト（tree_markdown）と、クリック等の操作に使う
+// 要素一覧（nodes。element_index で指定される）を作る。cua-driver の「画面を読む」機能の中核。
+// - 主な呼び出し元: tools/get_window_state.rs（walk_tree_with_context）、recording_hooks.rs
+//   （walk_tree_for_recording）、tools/page.rs・browser/consent_ui.rs（walk_tree 系）。
+// - 関連: window_scope.rs（どのウィンドウを辿るか）、projection.rs（アプリ向けの圧縮表示）、
+//   revision.rs（前回との差分）、bindings.rs（AX API の FFI ラッパー）。
+// - 出力モードは 2 系統: Legacy（従来の `- [N] AXRole "Title"` 形式）と、app_context=true の
+//   アプリ向け形式（projection.rs の format_app_body）。
+// - AX 呼び出しは他プロセスへの同期 IPC で、相手が固まると止まるため、タイムアウト・件数・深さ・
+//   時間の上限を何重にもかけている。読めなかった情報は complete=false と incomplete_notes で報告する。
 use super::bindings::*;
 use super::window_scope::{decide_window_scope, TopLevelCandidate, WindowScope};
 use core_foundation::base::{CFEqual, CFHash, CFRelease, CFRetain, CFTypeRef};
@@ -74,6 +85,9 @@ pub const DEFAULT_MAX_ELEMENTS: usize = 2_000;
 /// いつまでもワーカーを占有しないよう、AX のメッセージ送信自体にタイムアウトを設定する。
 const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 2.0;
 
+// 【補足】明示的な観測（get_window_state）用の時間予算。最初のノードを訪問した時点から 1 秒経つと
+// exhausted=true になり、以降のノードは辿らない（それまでの結果は有効なまま返す）。
+// started を Option にして初回 admit() 時に開始時刻を入れるのは、準備待ちの時間を予算に含めないため。
 #[derive(Default)]
 struct ObservationWalkBudget {
     started: Option<Instant>,
@@ -88,6 +102,8 @@ impl ObservationWalkBudget {
     }
 }
 
+// 【補足】要素ごとの AX メッセージタイムアウトを設定する。deadline（記録用の締め切り）があれば
+// 残り時間と 2 秒の小さい方（最低 1ms）、無ければ 2 秒。
 unsafe fn set_messaging_timeout(element: AXUIElementRef, deadline: Option<Instant>) {
     let timeout = deadline.map_or(AX_MESSAGING_TIMEOUT_SECONDS, |deadline| {
         deadline
@@ -99,6 +115,12 @@ unsafe fn set_messaging_timeout(element: AXUIElementRef, deadline: Option<Instan
     let _ = AXUIElementSetMessagingTimeout(element, timeout);
 }
 
+// 【補足】AX 要素の「同一性」を表す値。中身は AXUIElementRef ポインタだが、
+// - 生成時に CFRetain、Clone で CFRetain、Drop で CFRelease して参照カウントを正しく管理する
+//   （Java の GC と違い、CoreFoundation は手動の参照カウント）。
+// - 等価性（PartialEq）はポインタ値ではなく CFEqual、ハッシュは CFHash で判定する。同じ UI 要素でも
+//   問い合わせ方によって別のプロキシポインタが返るため、ポインタ比較では同一要素を見分けられない。
+// HashSet の要素や revision.rs の系列での要素対応付け（同じ要素に同じ ID を振る）に使われる。
 #[derive(Debug)]
 pub struct AXIdentity(usize);
 
@@ -115,6 +137,8 @@ impl AXIdentity {
 
 #[cfg(test)]
 mod identity_tests {
+    // 【補足】同じアプリに対して別々に作った 2 つの AX プロキシが、AXIdentity としては等しく、
+    // ハッシュ値も一致することを検証する（自プロセスを対象にするので外部アプリ不要）。
     use super::AXIdentity;
     use crate::ax::bindings::AXUIElementCreateApplication;
     use core_foundation::base::{CFRelease, CFTypeRef};
@@ -268,6 +292,8 @@ pub struct AXNode {
     pub focusable_or_selectable: bool,
 }
 
+// 【補足】コントロールの状態（値・値の説明・最小/最大・有効・選択）をまとめた一時構造体。
+// 読み取りに AX 呼び出しが何回もかかるため、必要なノードでだけ読む（下の関数参照）。
 #[derive(Default)]
 struct ControlState {
     value_state: Option<String>,
@@ -278,6 +304,8 @@ struct ControlState {
     selected: Option<bool>,
 }
 
+// 【補足】is_actionable が true のときだけ read クロージャを実行して状態を読む。表示専用ノードで
+// 余計な AX 往復をしないための関門。クロージャで渡すのはテストで呼び出し回数を数えられるようにするため。
 fn read_control_state_if_actionable<F>(is_actionable: bool, read: F) -> ControlState
 where
     F: FnOnce() -> ControlState,
@@ -289,6 +317,8 @@ where
     }
 }
 
+// 【補足】アクションが無くても「値の書き込み」で操作できる可能性のある役割の一覧。
+// これらに限って AXValue の書き込み可否を問い合わせる（全ノードに問い合わせると遅いため）。
 fn role_supports_value_addressing(role: &str) -> bool {
     matches!(
         role,
@@ -302,10 +332,16 @@ fn role_supports_value_addressing(role: &str) -> bool {
     )
 }
 
+// 【補足】element_index を割り当てる（＝エージェントが操作対象として指定できる）条件。
+// アクションがあるか値を書き込めること、かつ明示的に無効（enabled=false）ではないこと。
 fn is_addressable(actions_present: bool, value_settable: bool, enabled: Option<bool>) -> bool {
     (actions_present || value_settable) && enabled != Some(false)
 }
 
+// 【補足】走査結果。complete と read_complete の違い:
+// - read_complete: AX の読み取りがすべて成功したか（上限での打ち切りは問わない）。
+// - complete: read_complete かつ打ち切りも無かった（＝ツリー全体を完全に取得できた）。
+// revision.rs は read_complete を見て差分の基点にしてよいかを判断し、打ち切り（truncated）は別扱いにする。
 pub struct TreeWalkResult {
     pub tree_markdown: String,
     pub nodes: Vec<AXNode>,
@@ -416,6 +452,10 @@ pub fn walk_tree_bounded(
     )
 }
 
+// 【補足】走査モード。
+// - Legacy: 従来形式（レイアウト用コンテナを省略、文字列は trim）。
+// - AppWindow: アプリ向け形式でウィンドウを辿る（メニューバー項目の中は辿らない）。
+// - AppMenu: アプリ向け形式で、現在開いているメニューだけを辿る。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WalkMode {
     Legacy,
@@ -423,6 +463,8 @@ enum WalkMode {
     AppMenu,
 }
 
+// 【補足】表示用テキストの正規化。Legacy では前後の空白を除くが、アプリ向けモードでは
+// 改行・空白も含めてそのまま保つ（末尾の改行追加などの編集もリビジョン差分で検出できるように）。
 fn observation_text(value: Option<&str>, mode: WalkMode) -> String {
     let value = value.unwrap_or_default();
     if mode == WalkMode::Legacy {
@@ -432,6 +474,8 @@ fn observation_text(value: Option<&str>, mode: WalkMode) -> String {
     }
 }
 
+// 【補足】tools/get_window_state.rs から呼ばれる観測用の入口。app_context でアプリ向け形式を選び、
+// readiness_deadline まで Chromium の Web コンテンツ準備を待つ。1 秒の観測時間予算付き。
 pub(crate) fn walk_tree_with_context(
     pid: i32,
     window_id: Option<u32>,
@@ -454,6 +498,8 @@ pub(crate) fn walk_tree_with_context(
     )
 }
 
+// 【補足】recording_hooks.rs から呼ばれる、操作記録用の入口。budget の時間内で打ち切る
+// （記録処理をブロックしすぎないため）。Web コンテンツの準備は待たない。
 pub(crate) fn walk_tree_for_recording(
     pid: i32,
     window_id: u32,
@@ -472,6 +518,19 @@ pub(crate) fn walk_tree_for_recording(
     )
 }
 
+// 【補足】すべての walk_tree 系の実体。処理の流れ:
+// 1. アプリの AX 要素を作り、Chromium 系なら AX ツリー生成を有効化する（enablement.rs）。
+// 2. 'resolve ループ: トップレベル要素（AXChildren ∪ AXWindows）を集め、window_id 指定があれば
+//    decide_window_scope で辿る対象を決める。見つからなければ次の順で救済を試みる:
+//    a. AXFocusedWindow / AXMainWindow 属性から直接たどる
+//    b. ウィンドウに付属するシート（sheets.rs）を探す
+//    c. リモートウィンドウ（別プロセスで描画されるパネル等）を ID で探す（1 回だけ）
+//    d. アプリ起動直後なら少し待ってループを最初からやり直す（launch.rs の retry_pause）
+// 3. アプリ向けモードでメニューが開いていれば、ウィンドウではなくそのメニューだけを辿る。
+// 4. 各トップレベル要素から walk_element で深さ優先走査し、nodes と lines を作る。
+// 5. AX 参照を解放し、アプリ向けモードなら projection.rs で圧縮・整形し直す。
+// 6. query があれば一致行と祖先だけに絞り、打ち切り時は警告文を末尾に付ける。
+// 'resolve: loop { ... break 'resolve 値 } はラベル付きループで、break で値を返せる Rust 特有の構文。
 fn walk_tree_with_deadline(
     pid: i32,
     window_id: Option<u32>,
@@ -484,7 +543,7 @@ fn walk_tree_with_deadline(
     mut observation_budget: Option<ObservationWalkBudget>,
 ) -> TreeWalkResult {
     let mut nodes: Vec<AXNode> = Vec::new();
-    let mut lines: Vec<(usize, String)> = Vec::new(); // (depth, line)
+    let mut lines: Vec<(usize, String)> = Vec::new(); // (depth, line) （深さと表示行の組）
     let mut index_counter = 0usize;
     // Shared visited-node counter passed into walk_element to enforce the cap.
     // 訪問したノードの総数を walk_element の各呼び出しで共有し、上限を適用する。
@@ -653,6 +712,7 @@ fn walk_tree_with_deadline(
                         crate::windows::resolve_window_owner(pid, wid)
                     });
                 }
+                // 【補足】救済策: ウィンドウに付属するシート（sheets.rs）を探して候補に加え、再判定する。
                 if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
                     let (sheets, discovery_complete) =
                         super::sheets::copy_attached_sheets(&top_level);
@@ -674,6 +734,8 @@ fn walk_tree_with_deadline(
                         });
                     }
                 }
+                // 【補足】救済策: 別プロセスで描画されるリモートウィンドウを CGWindowID から直接探す。
+                // 高コストなので 'resolve ループ全体で 1 回だけ、かつここまでの読み取りが完全なときだけ行う。
                 if !remote_probe_attempted
                     && complete
                     && matches!(decision.scope, WindowScope::AxUnresolved { .. })
@@ -692,6 +754,9 @@ fn walk_tree_with_deadline(
                         }
                     }
                 }
+                // 【補足】それでも見つからない場合、アプリ起動直後でウィンドウがまだ AX に現れていない
+                // 可能性がある。launch.rs が待機時間を返せば、取得済みの参照を解放して少し待ち、
+                // 'resolve ループを最初からやり直す。期限切れなら不完全として打ち切る。
                 if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
                     if let Some(pause) =
                         super::launch::retry_pause(pid, launch_deadline, attempt_started)
@@ -733,6 +798,9 @@ fn walk_tree_with_deadline(
             break (walk_these, top_level);
         };
 
+        // 【補足】アプリ向けモードで対象ウィンドウが確定していて、かつメニューが開いている場合は、
+        // ウィンドウの代わりに開いているメニューだけを辿る（AppMenu モード）。メニュー表示中に
+        // エージェントが必要なのはメニュー項目であり、ウィンドウ全体を返すとノイズになるため。
         let mut mode = if app_context {
             WalkMode::AppWindow
         } else {
@@ -798,6 +866,8 @@ fn walk_tree_with_deadline(
         CFRelease(app_elem as CFTypeRef);
     }
 
+    // 【補足】アプリ向けモードでは、走査で得た nodes を projection.rs で圧縮し、
+    // 表示行も format_app_body の形式（操作可能なら先頭に [index]）で作り直す。
     if app_context {
         nodes = super::projection::project_app_nodes(nodes);
         lines = nodes
@@ -823,6 +893,8 @@ fn walk_tree_with_deadline(
         raw_markdown
     };
 
+    // 【補足】打ち切りの理由（観測の時間予算／記録の時間予算／件数・深さの上限）に応じて
+    // 警告文を末尾に付ける。LLM が「表示されていない要素もある」と理解し、座標クリック等に切り替えられるように。
     if observation_budget.is_some_and(|budget| budget.exhausted) {
         tree_markdown.push_str(
             "\n⚠️  AX tree truncated by the 1-second observation time budget. \
@@ -850,6 +922,10 @@ fn walk_tree_with_deadline(
     }
 }
 
+// 【補足】1 要素を訪問する前段の関門。記録の締め切り超過チェック、同一要素の二重訪問防止
+// （AXIdentity の HashSet。AX ツリーは循環や重複参照を含むことがあるため）、観測時間予算の確認を
+// 行ってから walk_element_contents に処理を渡す。走査状態は &mut 引数で共有する
+// （Rust では可変な共有状態を引数で明示的に引き回すのが一般的）。
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_element(
     element: AXUIElementRef,
@@ -912,6 +988,16 @@ unsafe fn walk_element(
     );
 }
 
+// 【補足】1 要素の属性を読み、AXNode と表示行を作り、子要素へ再帰する本体。処理の流れ:
+// 1. 深さ・件数の上限チェック（超えたら truncated）。
+// 2. AXRole を読む。役割の無い空の検索欄など特殊ケースは飛ばす。Web 文書ルート以下なら in_web_content。
+// 3. Legacy モードではレイアウト用コンテナ（AXScrollArea / AXGroup）は行を作らず、子を同じ深さで辿る。
+// 4. タイトル・値（空ならプレースホルダー）・説明・識別子・ヘルプ・アクション一覧を読む。
+// 5. 値の書き込み可否、有効/フォーカス/選択可否などを必要な範囲だけ読み、操作可能か（is_actionable）を決める。
+// 6. Legacy で操作不可かつ内容も無いノードは行を作らず、子だけを 1 段深く辿る。
+// 7. AXNode を作る。操作可能なら element_index を採番し、キャッシュ用に CFRetain する。
+// 8. 表示行を追加し、子要素へ再帰する（アプリ向けウィンドウモードではメニューバー項目の中は辿らない）。
+// 各属性の読み取り結果は *complete &= ... で集約し、どれか 1 つでも失敗すれば complete=false になる。
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_element_contents(
     element: AXUIElementRef,
@@ -1017,6 +1103,8 @@ unsafe fn walk_element_contents(
     // 引用符付きの「2」が表示され、(2) を探す _find_calc_button で見つからなくなる。
     let title_read = copy_string_attr_with_status(element, "AXTitle");
     *complete &= title_read.complete;
+    // 【補足】アプリ向けモードでは、AXTitleUIElement（別の要素がこの要素のラベルを担う関連付け）からも
+    // タイトルを補う。関連付け先の識別子は projection.rs で重複テキストの削除に使う。
     let title_relation = (mode != WalkMode::Legacy)
         .then(|| super::app_text::associated_title(element, complete))
         .flatten();
@@ -1228,6 +1316,7 @@ unsafe fn walk_element_contents(
                 selected: selected.value,
             }
         });
+    // 【補足】アプリ向けモードのみ、リッチテキスト（太字等を Markdown 化したもの）とリンクの URL を読む（app_text.rs）。
     let rich_text = (mode != WalkMode::Legacy)
         .then(|| super::app_text::read_rich_text(element, &role, value.as_deref()))
         .flatten();
@@ -1342,6 +1431,8 @@ unsafe fn walk_element_contents(
     lines.push((depth, line));
     nodes.push(node);
 
+    // 【補足】メニューバー項目の配下（閉じたメニューの中身）は巨大になりがちなので辿らない。
+    // メニューを開いた状態で再観測すると AppMenu モードで中身が得られる。
     if mode == WalkMode::AppWindow && role == "AXMenuBarItem" {
         return;
     }
@@ -1372,6 +1463,9 @@ unsafe fn walk_element_contents(
     }
 }
 
+// 【補足】Web 文書のルートを表す役割か（AXWebArea、AXDocumentWeb、document など表記揺れを
+// 英数字のみ・小文字化して吸収）。その配下は in_web_content=true となり、Web ページ由来の
+// （信頼度の低い）内容として区別される。
 fn is_web_content_role(role: &str) -> bool {
     let normalized = role
         .chars()
@@ -1383,6 +1477,8 @@ fn is_web_content_role(role: &str) -> bool {
 
 #[cfg(test)]
 mod web_content_role_tests {
+    // 【補足】Web 文書の役割だけが Web 扱いになり、ウィンドウやボタンなどアプリ本体の UI は
+    // Web 扱いにならないことを検証する。
     use super::is_web_content_role;
 
     #[test]
@@ -1400,6 +1496,9 @@ fn format_node_line(node: &AXNode) -> String {
     format_node_line_with_index(node, node.element_index)
 }
 
+// 【補足】リビジョン差分（revision.rs）用の 1 行表現（Legacy 側）。属性を決まった順序・JSON 引用で並べ、
+// 同じ状態なら必ず同じ文字列になる（正規形）ようにしている。frame（座標）も含むので、
+// 要素の移動も変化として検出される。チェックボックス等は value_state から selected を推定する。
 pub(crate) fn format_revision_body(node: &AXNode) -> String {
     let label = node
         .title
@@ -1480,6 +1579,8 @@ fn json_string(value: &str) -> String {
     serde_json::to_string(value).expect("string serializes")
 }
 
+// 【補足】Legacy 形式の 1 行を作る。例: `- [3] AXButton "Save" (保存) [id=save actions=[press]]`
+// 角括弧のメタ情報は操作可能なノード（element_index あり）にだけ付ける。
 fn format_node_line_with_index(node: &AXNode, rendered_index: Option<usize>) -> String {
     let mut parts = String::new();
 
@@ -1538,6 +1639,7 @@ fn format_node_line_with_index(node: &AXNode, rendered_index: Option<usize>) -> 
     parts
 }
 
+// 【補足】(深さ, 行) の一覧を、深さ 1 につき空白 2 個でインデントしたテキストにする。
 fn render_lines(lines: &[(usize, String)]) -> String {
     let mut out = String::new();
     for (depth, line) in lines {
@@ -1553,6 +1655,11 @@ fn render_lines(lines: &[(usize, String)]) -> String {
 /// Filter the tree markdown to lines matching `query` plus their ancestor chain.
 ///
 /// ツリーの Markdown を `query` に一致する行とその祖先の行に絞る。
+///
+/// 【補足】インデント幅から各行の深さを求め、深さごとに「現在の祖先行」を覚えておく。
+/// 一致行が見つかったら、まだ出力していない祖先行を上から順に出力してから一致行を出力する
+/// （last_emitted_at で同じ祖先の重複出力を防ぐ）。大文字小文字は区別しない。
+/// 例: query="save" なら `- AXWindow "Doc"` → `  - [2] AXButton "Save"` のように文脈付きで残る。
 fn filter_tree(markdown: &str, query: &str) -> String {
     let needle = query.to_lowercase();
     let lines: Vec<&str> = markdown.lines().collect();
@@ -1598,6 +1705,7 @@ fn filter_tree(markdown: &str, query: &str) -> String {
     result
 }
 
+// 【補足】行頭の空白数 / 2 = 深さ（render_lines のインデント規則の逆変換）。
 fn leading_indent_depth(line: &str) -> usize {
     let mut count = 0;
     for ch in line.chars() {
@@ -1612,6 +1720,7 @@ fn leading_indent_depth(line: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    // 【補足】観測時間予算（1 秒）を使い切った状態で walk_element を呼ぶと、新しいノードを追加せず truncated だけを立て、それまでの結果と読み取り成否（complete）は変えないことを検証する。開始時刻を 2 秒前にして予算切れを再現している。
     #[test]
     fn observation_deadline_preserves_completed_prefix_and_read_status() {
         use super::*;
@@ -1664,6 +1773,7 @@ mod tests {
         }
     }
 
+    // 【補足】記録の締め切りを過ぎていれば AX 呼び出しの前に停止することを検証する。要素に null ポインタを渡しているので、もし AX を呼べば異常になる＝呼ばないことの確認にもなる。
     #[test]
     fn recording_deadline_stops_before_native_read_and_preserves_partial_tree() {
         use super::*;
@@ -1707,6 +1817,7 @@ mod tests {
             .any(|note| note.contains("recording time budget exhausted")));
     }
 
+    // 【補足】深さ・件数の上限による打ち切りが、既存の読み取り失敗（complete=false）を上書きして隠さないこと、また成功を失敗に変えないことを検証する。
     #[test]
     fn traversal_limits_do_not_hide_read_failures() {
         for (depth, visited) in [(26, 0), (0, 2000)] {
@@ -1744,6 +1855,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    // 【補足】アクションが無くても値を書き込めるコントロールは操作対象になること、無効なものはならないこと、値書き込みの問い合わせ対象の役割一覧を検証する。
     #[test]
     fn writable_value_controls_are_addressable_without_actions() {
         assert!(is_addressable(false, true, Some(true)));
@@ -1767,6 +1879,7 @@ mod tests {
         }
     }
 
+    // 【補足】表示専用ノードでは状態読み取りのクロージャが呼ばれず、操作可能ノードでは 1 回だけ呼ばれることを Cell のカウンタで検証する。
     #[test]
     fn control_state_reads_are_gated_by_actionability() {
         let reads = Cell::new(0);
@@ -1791,6 +1904,7 @@ mod tests {
         assert_eq!(actionable.enabled, Some(true));
     }
 
+    // 【補足】format_revision_body の出力が決まった順序・エスケープの正規形で、値・状態・アクション・座標・Web 由来フラグを含むことを検証する。
     #[test]
     fn revision_body_is_canonical_and_includes_model_visible_state() {
         let node = AXNode {
@@ -1844,6 +1958,7 @@ mod app_text_tests {
         CapturedNode, ObservationLineage, ObservationMode,
     };
 
+    // 【補足】アプリ向けモードでは空白・改行・多言語文字をそのまま保ち、Legacy では trim することを検証する。
     #[test]
     fn app_capture_preserves_literal_whitespace_and_legacy_stays_trimmed() {
         for value in ["  indented\n", "\n", " \t", "中文_é_🙂\n"] {
@@ -1857,6 +1972,7 @@ mod app_text_tests {
         }
     }
 
+    // 【補足】末尾の改行が増えただけでもリビジョンの変化（NoChange ではない）として検出されることを検証する。
     #[test]
     fn terminal_newline_changes_are_observable_revision_changes() {
         let capture = |value| {

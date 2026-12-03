@@ -33,14 +33,35 @@ import {
 } from '../sdk-message.js';
 import { ModelUsageSchema, SDKPermissionDenialSchema } from '../common.js';
 
+// 【補足】このファイルの役割: ../sdk-message.ts（と ../common.ts）にある「SDK メッセージ」の zod スキーマの
+// テスト。SDK メッセージとは、CLI がヘッドレス/SDK モードで標準出力に NDJSON（1 行 1 JSON）として
+// 書き出す出力メッセージ（user / assistant / stream_event / result / system など）のこと。
+// IDE 拡張や SDK 利用側はこれらのスキーマで受信データを検証するため、ここで「通信上の形（wire format）」
+// を固定し、フィールドの追加・削除・型変更による互換性破壊を検出する。
+// テストの典型パターン:
+//   - 個別スキーマ（例: SDKUserMessageSchema）で parse して主要フィールドが残るか確認
+//   - 最上位の共用体 SDKMessageSchema でも同じ値で parse できるか確認（共用体への登録漏れ検出）
+//   - 必須フィールド欠落・不正値を toThrow / safeParse().success === false で拒否確認
+// 各スキーマは lazySchema() で包まれた「スキーマを返す関数」なので、Schema() と呼んでから parse する。
+// `as const` はリテラル型（'user' など）として推論させる TS の構文で、スキーマの z.literal と型を合わせるため。
+
 // ---------------------------------------------------------------------------
 // Helpers
+// （ヘルパー）
 // ---------------------------------------------------------------------------
+// 【補足】毎回新しい UUID を生成する関数と、共通で使うセッション ID。
 const uuid = () => randomUUID();
 const sessionId = 'test-session-001';
 
+// 【補足】describe 名の中国語「CodeMode 宿主消息协议」は「CodeMode のホストメッセージプロトコル」の意。
+// CodeMode では、モデルが書いたコードの中から（ホスト側で）ツールが呼ばれる。その子ツール呼び出しと結果は
+// system/host_tool_use・system/host_tool_result として出力され、どの CodeMode 実行に属するかを
+// code_mode_tool_use_id で関連付ける。
 describe('CodeMode 宿主消息协议', () => {
   const envelope = () => ({ code_mode_tool_use_id: 'exec', parent_tool_use_id: null, uuid: uuid(), session_id: sessionId });
+  // 【補足】テスト名の訳:「ホスト由来であること・関連付け ID・元の結果をそのまま保持し、モデル側の属性を
+  // でっち上げない」。host_tool_use / host_tool_result が共用体で値そのまま通ること、そして
+  // 通常の user / assistant メッセージのスキーマでは通らない（モデルの発言と混同されない）ことを確認する。
   it('保留宿主来源、关联 ID 和原生结果，不补造模型属性', () => {
     const use = { ...envelope(), type: 'system', subtype: 'host_tool_use', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'child', name: 'Read', input: { file_path: '/tmp/a' } }] } };
     const result = { ...envelope(), type: 'system', subtype: 'host_tool_result', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'child', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }] }] }, tool_use_result: { value: 1 } };
@@ -49,12 +70,15 @@ describe('CodeMode 宿主消息协议', () => {
     expect(SDKUserMessageSchema().safeParse(result).success).toBe(false);
     expect(SDKAssistantMessageSchema().safeParse(use).success).toBe(false);
   });
+  // 【補足】テスト名の訳:「CodeMode との関連付けが欠けたホストメッセージは、モデルメッセージに格下げして
+  // 受け入れてはならない」。code_mode_tool_use_id が無い host_tool_result は共用体全体で拒否される。
   it('缺失 CodeMode 关联的宿主消息不能降级成模型消息', () => {
     const invalid = { ...envelope(), code_mode_tool_use_id: undefined, type: 'system', subtype: 'host_tool_result', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'child', content: 'done' }] } };
     expect(SDKMessageSchema().safeParse(invalid).success).toBe(false);
   });
 });
 
+// 【補足】モデル 1 つ分の使用量サンプル。result メッセージの modelUsage（モデル名 → 使用量）でも再利用する。
 const sampleModelUsage = {
   inputTokens: 100,
   outputTokens: 50,
@@ -68,6 +92,7 @@ const sampleModelUsage = {
 
 // ---------------------------------------------------------------------------
 // ModelUsageSchema
+// （ModelUsageSchema（モデルごとのトークン使用量・コスト））
 // ---------------------------------------------------------------------------
 describe('ModelUsageSchema', () => {
   it('parses a valid model usage object', () => {
@@ -83,6 +108,7 @@ describe('ModelUsageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKUserMessageSchema
+// （SDKUserMessageSchema（ユーザーメッセージ））
 // ---------------------------------------------------------------------------
 describe('SDKUserMessageSchema', () => {
   it('parses a valid user message', () => {
@@ -110,6 +136,8 @@ describe('SDKUserMessageSchema', () => {
     expect(result.session_id).toBe(sessionId);
   });
 
+  // 【補足】priority（'now' | 'next' | 'later'：割り込み度合い）と shouldQuery（モデルへ問い合わせるか）は
+  // SDK からの入力で任意指定できるフィールド。
   it('parses with optional priority and shouldQuery', () => {
     const msg = {
       type: 'user' as const,
@@ -123,6 +151,9 @@ describe('SDKUserMessageSchema', () => {
     expect(result.shouldQuery).toBe(false);
   });
 
+  // 【補足】tool_result_meta は、CLI がツール結果に付ける補助情報（例: ユーザーが実行を拒否した
+  // 'user-rejected' とその理由）。tool_use_id と同じ id で tool_result に対応付けられる。
+  // これが parse 後も欠けずに残ることを確認する（SDK 側が「拒否されたのか失敗したのか」を区別できるように）。
   it('parses CLI-stamped tool result metadata', () => {
     const msg = {
       type: 'user' as const,
@@ -162,6 +193,8 @@ describe('SDKUserMessageSchema', () => {
   });
 });
 
+// 【補足】スキルの改善提案（skill evolution）結果を通知する system メッセージ。
+// 使用量 usage の中に credits があり、result 直下には credits を持たないこと（置き場所の固定）を確認する。
 describe('SDKSkillEvolutionMessageSchema', () => {
   it('parses a host-reviewable suggestion result', () => {
     const result = SDKSkillEvolutionMessageSchema().parse({
@@ -188,6 +221,8 @@ describe('SDKSkillEvolutionMessageSchema', () => {
   });
 });
 
+// 【補足】利用可能なスラッシュコマンド一覧が変わったときの通知。部分更新ではなく「全量のスナップショット」
+// （authoritative snapshot）なので commands 配列は必須。
 describe('SDKCommandsChangedMessageSchema', () => {
   it('parses an authoritative command snapshot', () => {
     const message = {
@@ -222,6 +257,7 @@ describe('SDKCommandsChangedMessageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKUserMessageReplaySchema
+// （SDKUserMessageReplaySchema（再生されたユーザーメッセージ））
 // ---------------------------------------------------------------------------
 describe('SDKUserMessageReplaySchema', () => {
   it('parses a valid replay message', () => {
@@ -237,6 +273,9 @@ describe('SDKUserMessageReplaySchema', () => {
     expect(result.isReplay).toBe(true);
   });
 
+  // 【補足】再生（replay）されるメッセージが、人間ではなく CLI が合成したもの（isSynthetic）で、
+  // バックグラウンドタスクの通知由来（origin.kind: 'task-notification'）であるという「出所情報」を
+  // 失わないことの確認。SDK 側の表示で人間の入力と区別するのに使われる【推測】。
   it('preserves synthetic task-notification provenance on a replay', () => {
     const msg = {
       type: 'user' as const,
@@ -256,6 +295,7 @@ describe('SDKUserMessageReplaySchema', () => {
     });
   });
 
+  // 【補足】isReplay は z.literal(true)。false を許すと通常メッセージと区別できなくなるので拒否する。
   it('rejects non-true isReplay', () => {
     const msg = {
       type: 'user' as const,
@@ -271,8 +311,12 @@ describe('SDKUserMessageReplaySchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKAssistantMessageSchema
+// （SDKAssistantMessageSchema（アシスタント＝モデルの応答メッセージ））
 // ---------------------------------------------------------------------------
 describe('SDKAssistantMessageSchema', () => {
+  // 【補足】isVisibleInTranscriptOnly は「会話圧縮（compaction）後に表示用として再送したが、モデルの
+  // 文脈には含めない」ことを示す目印。付いていても無くても共用体で値そのまま通り、値は true のみ許可
+  // （false は意味が曖昧になるので拒否）であることを確認する。
   it('preserves the optional compaction replay marker through the message union', () => {
     const message = {
       type: 'assistant' as const,
@@ -317,6 +361,8 @@ describe('SDKAssistantMessageSchema', () => {
     expect(result.error).toBe('rate_limit');
   });
 
+  // 【補足】parent_tool_use_id はサブエージェントの発言を、それを起動した親のツール呼び出しに紐付ける ID。
+  // メインエージェントでは null。
   it('parses with tool_use parent', () => {
     const toolUseId = 'toolu_abc123';
     const msg = {
@@ -330,6 +376,7 @@ describe('SDKAssistantMessageSchema', () => {
     expect(result.parent_tool_use_id).toBe(toolUseId);
   });
 
+  // 【補足】request_id はモデル API リクエストの識別子（障害調査で API 側のログと突き合わせる用途）。
   it('parses an optional assistant request id', () => {
     const msg = {
       type: 'assistant' as const,
@@ -348,6 +395,7 @@ describe('SDKAssistantMessageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKPartialAssistantMessageSchema (stream_event)
+// （SDKPartialAssistantMessageSchema（ストリーミング途中のイベント stream_event））
 // ---------------------------------------------------------------------------
 describe('SDKPartialAssistantMessageSchema', () => {
   it('parses a valid stream_event', () => {
@@ -362,6 +410,8 @@ describe('SDKPartialAssistantMessageSchema', () => {
     expect(result.type).toBe('stream_event');
   });
 
+  // 【補足】P0（初期段階）では stream_event の event 部分はプレースホルダーで、どんな形でも通す。
+  // プロバイダー由来の生の SSE イベントをそのまま中継するため、細かく検証していない。
   it('accepts any event shape at P0 (placeholder)', () => {
     const msg = {
       type: 'stream_event' as const,
@@ -378,6 +428,8 @@ describe('SDKPartialAssistantMessageSchema', () => {
     expect(result.event).toBeDefined();
   });
 
+  // 【補足】abandoned_blocks は「このメッセージの from_block_index 番目以降のブロックは破棄された」
+  // （例: 再試行でストリームをやり直した）ことを SDK に伝える情報。parse 後も保持されることを確認する。
   it('preserves optional abandoned_blocks on stream_event wrapper', () => {
     const msg = {
       type: 'stream_event' as const,
@@ -400,8 +452,11 @@ describe('SDKPartialAssistantMessageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKResultSuccessSchema / SDKResultErrorSchema
+// （SDKResultSuccessSchema / SDKResultErrorSchema（1 回の問い合わせの最終結果：成功 / エラー））
 // ---------------------------------------------------------------------------
 describe('SDKResultSuccessSchema', () => {
+  // 【補足】result は 1 回の問い合わせ（複数ターンのエージェントループ）が終わったときに 1 回だけ出る
+  // 最終メッセージ。所要時間・ターン数・コスト・クレジット・トークン使用量などを含む。
   it('parses a valid success result', () => {
     const msg = {
       type: 'result' as const,
@@ -452,6 +507,8 @@ describe('SDKResultSuccessSchema', () => {
     expect(result.fast_mode_state).toBe('on');
   });
 
+  // 【補足】subtype は 'success' だが is_error: true で error_code（業務上のエラーコード名）を持つケース。
+  // 例: 外部トークンのレート制限。形式上は成功結果でも、エラーコードを SDK に伝えられることの確認。
   it('accepts a named business error code on a success-shaped result', () => {
     const msg = {
       type: 'result' as const,
@@ -477,6 +534,8 @@ describe('SDKResultSuccessSchema', () => {
     );
   });
 
+  // 【補足】origin は「この結果が何をきっかけに生まれたか」。ここではバックグラウンドタスクの通知が
+  // きっかけのケース。次のテストは別エージェント（peer）からのメッセージがきっかけのケース。
   it('parses the task-notification origin', () => {
     const msg = {
       type: 'result' as const,
@@ -564,6 +623,8 @@ describe('SDKResultErrorSchema', () => {
     expect(result.errors).toHaveLength(1);
   });
 
+  // 【補足】エラー結果の種類: 実行中のエラー / 最大ターン数超過 / 予算（USD）超過 /
+  // 構造化出力の再試行回数超過。すべて受け入れられることを確認する。
   it('accepts all error subtypes', () => {
     const subtypes = [
       'error_during_execution',
@@ -620,6 +681,7 @@ describe('SDKResultErrorSchema', () => {
   });
 });
 
+// 【補足】成功・エラーを合わせた result 共用体で、どちらの形でも parse できることの確認。
 describe('SDKResultMessageSchema (union)', () => {
   it('parses success through the union', () => {
     const msg = {
@@ -666,8 +728,11 @@ describe('SDKResultMessageSchema (union)', () => {
 
 // ---------------------------------------------------------------------------
 // SDKSystemMessageSchema
+// （SDKSystemMessageSchema（セッション開始時の init システムメッセージ））
 // ---------------------------------------------------------------------------
 describe('SDKSystemMessageSchema', () => {
+  // 【補足】init はセッション開始時に 1 回出るメッセージで、作業ディレクトリ・使えるツール・MCP サーバー・
+  // モデル・権限モード・スラッシュコマンド・スキル・プラグインなど実行環境の情報を SDK に伝える。
   it('parses a valid init system message', () => {
     const msg = {
       type: 'system' as const,
@@ -692,6 +757,8 @@ describe('SDKSystemMessageSchema', () => {
   });
 
   // skip: 现存失败
+  // （スキップ：既存の失敗。現状このテストは失敗するため it.skip で無効化している）
+  // 【補足】【推測】permissionMode 'yolo' や fast_mode_state などが現行スキーマと合わないため失敗すると思われる。
   it.skip('parses with optional fields', () => {
     const msg = {
       type: 'system' as const,
@@ -721,6 +788,7 @@ describe('SDKSystemMessageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKStatusMessageSchema
+// （SDKStatusMessageSchema（状態通知：圧縮中など））
 // ---------------------------------------------------------------------------
 describe('SDKStatusMessageSchema', () => {
   it('parses a compacting status', () => {
@@ -735,6 +803,7 @@ describe('SDKStatusMessageSchema', () => {
     expect(result.status).toBe('compacting');
   });
 
+  // 【補足】status: null は「特別な処理中ではない（アイドル）」を表す。同時に現在の権限モードも通知できる。
   it('parses a null status (idle)', () => {
     const msg = {
       type: 'system' as const,
@@ -750,6 +819,8 @@ describe('SDKStatusMessageSchema', () => {
   });
 });
 
+// 【補足】制御リクエスト（例: 本筋とは別の「サイド質問」）の処理途中経過の通知。ここでは API が 429
+// （レート制限）を返して再試行待ちになっている状態（何回目か・最大回数・待ち時間）を表している。
 describe('SDKControlRequestProgressMessageSchema', () => {
   it('parses side-question retry progress through the message union', () => {
     const message = {
@@ -774,8 +845,12 @@ describe('SDKControlRequestProgressMessageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKCompactBoundaryMessageSchema
+// （SDKCompactBoundaryMessageSchema（会話圧縮の境界メッセージ））
 // ---------------------------------------------------------------------------
 describe('SDKCompactBoundaryMessageSchema', () => {
+  // 【補足】会話圧縮（compaction：古い会話を要約してコンテキストウィンドウを空ける処理）の後に出す
+  // 境界メッセージ。手動/自動のきっかけ・圧縮前後のトークン数・要約したメッセージ数・所要時間、
+  // 要約されずに残した区間（preserved_segment の先頭/基準/末尾 uuid）を持つ。
   it('parses compact metadata emitted after compaction', () => {
     const msg = {
       type: 'system' as const,
@@ -810,8 +885,11 @@ describe('SDKCompactBoundaryMessageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKPermissionDeniedMessageSchema
+// （SDKPermissionDeniedMessageSchema（ツール実行の権限拒否通知））
 // ---------------------------------------------------------------------------
 describe('SDKPermissionDeniedMessageSchema', () => {
+  // 【補足】ツール実行が権限で拒否されたときの通知。decision_reason_type は拒否理由の種類
+  // （ここでは権限モード 'mode'）、tool_denial_kind は拒否の分類（権限ルールによる拒否）。
   it('parses a permission denied system message', () => {
     const msg = {
       type: 'system' as const,
@@ -831,6 +909,8 @@ describe('SDKPermissionDeniedMessageSchema', () => {
     expect(result.tool_denial_kind).toBe('permission-rule');
   });
 
+  // 【補足】同じツール呼び出しを繰り返した（ループの疑い）ことによる拒否も、構造化された理由
+  // 'repeatedToolCall' として表現できることの確認。
   it('parses repeated tool call as a structured denial reason', () => {
     const msg = {
       type: 'system' as const,
@@ -850,8 +930,10 @@ describe('SDKPermissionDeniedMessageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKSessionStateChangedMessageSchema
+// （SDKSessionStateChangedMessageSchema（セッション状態の変化））
 // ---------------------------------------------------------------------------
 describe('SDKSessionStateChangedMessageSchema', () => {
+  // 【補足】セッション状態は idle（待機）/ running（実行中）/ requires_action（ユーザー操作待ち、例: 権限確認）の 3 つ。
   it('parses all valid states', () => {
     const states = ['idle', 'running', 'requires_action'] as const;
 
@@ -882,8 +964,11 @@ describe('SDKSessionStateChangedMessageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKPlanModeChangedMessageSchema
+// （SDKPlanModeChangedMessageSchema（Plan Mode の切り替え））
 // ---------------------------------------------------------------------------
 describe('SDKPlanModeChangedMessageSchema', () => {
+  // 【補足】Plan Mode（変更を加えず計画だけ立てるモード）の状態は差分ではなく完全なスナップショット
+  // { active } で送る。スナップショット単体・メッセージ・共用体の 3 段階で同じ値が通ることを確認する。
   it('parses a full Plan Mode snapshot through the message union', () => {
     const msg = {
       type: 'system' as const,
@@ -909,8 +994,11 @@ describe('SDKPlanModeChangedMessageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKSessionTitleChangedMessageSchema
+// （SDKSessionTitleChangedMessageSchema（セッションタイトルの変更））
 // ---------------------------------------------------------------------------
 describe('SDKSessionTitleChangedMessageSchema', () => {
+  // 【補足】source はタイトルを誰が付けたか（'ai' は自動生成）、revision は更新の版数（古い更新で上書き
+  // しないための順序番号【推測】）。
   it('parses session title updates', () => {
     const msg = {
       type: 'system' as const,
@@ -929,8 +1017,12 @@ describe('SDKSessionTitleChangedMessageSchema', () => {
 
 // ---------------------------------------------------------------------------
 // SDKMessageSchema (top-level union)
+// （SDKMessageSchema（全メッセージ型をまとめた最上位の共用体））
 // ---------------------------------------------------------------------------
 describe('SDKMessageSchema (P0 union)', () => {
+  // 【補足】artifacts_update は、エージェントが作成・変更したファイル（成果物＝artifact）の一覧通知。
+  // kind: 'changed' は変更されたファイル（追加/削除行数と新規かどうかが必須）、
+  // kind: 'presented' はユーザーに提示するだけのファイル（共通フィールドのみ）。
   const artifactUpdate = {
     type: 'system' as const,
     subtype: 'artifacts_update' as const,
@@ -967,6 +1059,9 @@ describe('SDKMessageSchema (P0 union)', () => {
     expect(SDKMessageSchema().parse(artifactUpdate)).toEqual(artifactUpdate);
   });
 
+  // 【補足】it.each は配列の各要素でテストを繰り返す vitest の機能（%s に要素が入る）。
+  // メッセージの必須フィールドを 1 つずつ削除し、個別スキーマと共用体の両方で拒否されることを確認する。
+  // Partial<T> は T の全プロパティを省略可能にした型で、delete できるようにするために使っている。
   it.each(['type', 'subtype', 'artifacts', 'uuid', 'session_id'] as const)(
     'rejects artifacts_update missing message field %s',
     (field) => {
@@ -978,6 +1073,8 @@ describe('SDKMessageSchema (P0 union)', () => {
     },
   );
 
+  // 【補足】各 artifact の共通必須フィールドを 1 つずつ欠落させて拒否を確認する。
+  // const [artifact] = ... は配列の分割代入で、先頭要素（kind: 'changed' のもの）を取り出している。
   it.each(['path', 'display_path', 'name', 'kind'] as const)(
     'rejects an Artifact missing common field %s',
     (field) => {
@@ -991,6 +1088,8 @@ describe('SDKMessageSchema (P0 union)', () => {
     },
   );
 
+  // 【補足】kind: 'changed' の artifact に固有の必須フィールドを欠落させて拒否を確認する
+  // （kind によって必須フィールドが変わる判別共用体であることの検証）。
   it.each(['additions', 'deletions', 'is_new'] as const)(
     'rejects a changed Artifact missing field %s',
     (field) => {
@@ -1004,6 +1103,8 @@ describe('SDKMessageSchema (P0 union)', () => {
     },
   );
 
+  // 【補足】available_models_update は選択可能なモデル一覧と現在のモデルの通知。
+  // source はモデルの由来（システム既定 / ユーザー / 組織 / カスタム）。
   const availableModelsUpdate = {
     type: 'system' as const,
     subtype: 'available_models_update' as const,
@@ -1035,6 +1136,7 @@ describe('SDKMessageSchema (P0 union)', () => {
     },
   );
 
+  // 【補足】source は列挙値なので、定義外の値（'unknown'）は個別スキーマ・共用体ともに拒否される。
   it('still rejects unknown model sources in available_models_update', () => {
     const update = {
       ...availableModelsUpdate,
@@ -1060,6 +1162,7 @@ describe('SDKMessageSchema (P0 union)', () => {
     },
   );
 
+  // 【補足】task_updated はバックグラウンドタスクの状態を差分（patch）で通知する。
   it('parses task_updated patches through the union', () => {
     const msg = {
       type: 'system' as const,
@@ -1078,6 +1181,7 @@ describe('SDKMessageSchema (P0 union)', () => {
     expect(() => SDKMessageSchema().parse(msg)).not.toThrow();
   });
 
+  // 【補足】background_tasks_changed はバックグラウンドタスクの一覧（roster）全体の変化通知。
   it('parses background task roster changes through the union', () => {
     const message = {
       type: 'system' as const,
@@ -1168,6 +1272,9 @@ describe('SDKMessageSchema (P0 union)', () => {
     expect(() => SDKMessageSchema().parse(msg)).toThrow();
   });
 
+  // 【補足】共用体は候補を順に試すため、通常の user スキーマが先にマッチすると isReplay が
+  // 定義外キーとして削られてしまう恐れがある。replay 用スキーマが優先され isReplay が残ること
+  // （＝共用体内の並び順が正しいこと）を確認する。
   it('preserves isReplay on user replay messages (union ordering)', () => {
     const msg = {
       type: 'user' as const,
@@ -1184,8 +1291,10 @@ describe('SDKMessageSchema (P0 union)', () => {
 
 // ---------------------------------------------------------------------------
 // SDKPermissionDenialSchema
+// （SDKPermissionDenialSchema（結果メッセージに含める権限拒否 1 件分））
 // ---------------------------------------------------------------------------
 describe('SDKPermissionDenialSchema', () => {
+  // 【補足】result メッセージの permission_denials 配列に入る 1 件分。拒否されたツールの入力（tool_input）も含む。
   it('parses a valid permission denial', () => {
     const denial = {
       tool_name: 'Bash',
@@ -1216,20 +1325,29 @@ describe('SDKPermissionDenialSchema', () => {
   });
 });
 
+// 【補足】tool_progress は実行中ツールの経過通知（例: シェルコマンドの経過時間と出力プレビュー）。
+// preview は出力プレビュー付きの完全な例。プレビューは差分ではなく「置き換え」で、毎回最新の内容全体を送る。
 describe('tool_progress preview contract', () => {
   const preview = { type: 'tool_progress', parent_tool_use_id: null, elapsed_time_seconds: 2, uuid: 'p', session_id: 's', tool_use_id: 't', tool_name: 'Bash', execution_id: 'e', progress_sequence: 1, phase: 'running', started_at_ms: 10, elapsed_ms: 2000, output: '中' };
+  // 【補足】経過時間だけのハートビート通知も有効で、parse 時に output などを勝手に補わない（値がそのまま）こと。
   it('accepts elapsed-only progress without inventing output', () => {
     const heartbeat = { type: 'tool_progress', uuid: 'h', session_id: 's', tool_use_id: 't', tool_name: 'Bash', parent_tool_use_id: null, elapsed_time_seconds: 2 };
     expect(SDKMessageSchema().parse(heartbeat)).toEqual(heartbeat);
   });
+  // 【補足】プレビュー付き通知で total_bytes 等が無くても、勝手に補完せずそのまま通ること。
   it('accepts replacement previews without inventing missing totals', () => {
     expect(SDKMessageSchema().parse(preview)).toEqual(preview);
   });
+  // 【補足】不正値の拒否: 連番は 1 以上、経過ミリ秒は有限値、output は UTF-8 で 4096 バイト以下
+  // （'中' は 3 バイトなので 2000 個 = 6000 バイトで超過）、tool_use_id は空文字不可、total_bytes は 0 以上。
+  // %j はテスト名に値を JSON 形式で埋め込む指定。
   it.each([{ progress_sequence: 0 }, { elapsed_ms: Infinity }, { output: '中'.repeat(2000) }, { tool_use_id: '' }, { total_bytes: -1 }])('rejects malformed progress %j', invalid => {
     expect(SDKMessageSchema().safeParse({ ...preview, ...invalid }).success).toBe(false);
   });
 });
 
+// 【補足】フック（Hook）設定の静的診断結果（設定ファイルの読み込み失敗など）を SDK に伝える system メッセージ。
+// read_status: 'partial' は一部の設定しか読めなかったことを表す。共用体で値そのまま通ることを確認する。
 describe('Hook static diagnostics', () => {
   it('accepts a diagnostics snapshot as an SDK message', () => {
     const message = {

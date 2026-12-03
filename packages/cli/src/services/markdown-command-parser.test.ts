@@ -10,6 +10,14 @@ import {
   MarkdownCommandDefSchema,
 } from './markdown-command-parser.js';
 
+// 【補足】このファイルの役割: Markdown 形式のカスタムスラッシュコマンド定義ファイル（.md）の解析を検証する。
+// 例えば `.qwen/commands/foo.md` の先頭に `---` で囲んだ YAML フロントマター（description 等のメタ情報）を書き、
+// その後ろにプロンプト本文を書く形式。実装本体は core の utils/markdown-command.ts で、このファイル
+// （./markdown-command-parser.ts）は再エクスポートの窓口。FileCommandLoader.ts がコマンド読込時に使う。
+
+// 【補足】parseMarkdownCommand: ファイル内容を { frontmatter, prompt } に分解する関数。
+// フロントマターの有無・空・改行コード（LF / CRLF / CR のみ）・UTF-8 BOM など、ユーザーが実際に作りがちな
+// さまざまなファイルを正しく読めることを確認する（読めないとコマンドの説明やプロンプトが壊れる）。
 describe('parseMarkdownCommand', () => {
   it('should parse markdown with YAML frontmatter', () => {
     const content = `---
@@ -78,6 +86,7 @@ Prompt content after empty frontmatter.`;
     const result = parseMarkdownCommand(content);
 
     // Empty YAML frontmatter returns undefined, not {}
+    // 空の YAML フロントマターは {} ではなく undefined を返す
     expect(result.frontmatter).toBeUndefined();
     expect(result.prompt).toBe('Prompt content after empty frontmatter.');
   });
@@ -85,6 +94,8 @@ Prompt content after empty frontmatter.`;
   it('should handle invalid YAML frontmatter gracefully', () => {
     // The YAML parser we use is quite tolerant, so most "invalid" YAML
     // actually parses successfully. This test verifies that behavior.
+    // 使っている YAML パーサーはかなり寛容なので、「不正」に見える YAML の多くも実際には正常に解析される。
+    // このテストはその挙動（例外を投げずに frontmatter が得られること）を確認する。
     const content = `---
 description: test
 ---
@@ -97,6 +108,7 @@ Prompt content.`;
     expect(result.prompt).toBe('Prompt content.');
   });
 
+  // 【補足】Windows で作成された CRLF（\r\n）改行のファイルでもフロントマターを認識できること。
   it('should parse frontmatter in CRLF files', () => {
     const content =
       '---\r\ndescription: Windows command\r\n---\r\n\r\nLine 1\r\nLine 2\r\n';
@@ -125,6 +137,7 @@ Prompt content.`;
     });
   });
 
+  // 【補足】一部のエディタが先頭に付ける BOM（\uFEFF）があっても、先頭の `---` を認識できること。
   it('should parse frontmatter when content starts with UTF-8 BOM', () => {
     const content = `\uFEFF---
 description: BOM command
@@ -143,6 +156,8 @@ Prompt from BOM file.`;
   });
 });
 
+// 【補足】MarkdownCommandDefSchema: 解析結果の形を検証する zod スキーマ（実行時の型チェック）。
+// prompt は必須の文字列、frontmatter は省略可能であることを確認する。
 describe('MarkdownCommandDefSchema', () => {
   it('should validate valid markdown command def', () => {
     const validDef = {

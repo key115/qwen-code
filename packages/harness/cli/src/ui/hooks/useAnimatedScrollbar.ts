@@ -11,6 +11,12 @@ import { useThemeRevision } from './useThemeRevision.js';
 import { interpolateColor } from '../themes/color-utils.js';
 import { debugState } from '../debug.js';
 
+// 【補足】このファイルの役割: スクロール可能な領域のスクロールバーを、スクロールやフォーカス取得のときに
+// 一時的に目立つ色にし、しばらくして元の暗い色に戻す（フェードイン → 表示維持 → フェードアウト）アニメーション用フック。
+// - 呼び出し元: components/shared/Scrollable.tsx、components/shared/ScrollableList.tsx。
+// - 戻り値: scrollbarColor（現在の色）、flashScrollbar（手動で光らせる）、scrollByWithAnimation（スクロール＋光らせる）。
+// - アニメーションは setInterval で約 33ms（約 30fps）ごとに色を補間（interpolateColor）して state を更新する方式。
+// - テスト環境や ANSI テーマ（色の補間ができない基本 16 色）ではアニメーションせず、即座に通常色にする。
 export function useAnimatedScrollbar(
   isFocused: boolean,
   scrollBy: (delta: number) => void,
@@ -20,10 +26,14 @@ export function useAnimatedScrollbar(
   const colorRef = useRef(scrollbarColor);
   colorRef.current = scrollbarColor;
 
+  // 【補足】タイマーの ID や「アニメーション中か」は描画に影響しないので ref に保持する。
+  // debugState.debugNumAnimatedComponents は、アニメーション中のコンポーネント数を数えるデバッグ用カウンター。
   const animationFrame = useRef<NodeJS.Timeout | null>(null);
   const timeout = useRef<NodeJS.Timeout | null>(null);
   const isAnimatingRef = useRef(false);
 
+  // 【補足】実行中のアニメーション（インターバル・タイムアウト）をすべて止める。新しいアニメーションを始める前や
+  // アンマウント時に呼び、タイマーが残って state 更新が続くのを防ぐ。
   const cleanup = useCallback(() => {
     if (isAnimatingRef.current) {
       debugState.debugNumAnimatedComponents--;
@@ -124,6 +134,8 @@ export function useAnimatedScrollbar(
     return cleanup;
   }, [themeRevision, cleanup]);
 
+  // 【補足】フォーカスが「外れていた → 得た」に変わった瞬間だけ光らせ、「得ていた → 外れた」ら即座に通常色に戻す。
+  // 前回の値を ref に保持して比較することで、変化のタイミングを検出している。
   const wasFocused = useRef(isFocused);
   useLayoutEffect(() => {
     if (isFocused && !wasFocused.current) {

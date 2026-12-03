@@ -2,6 +2,18 @@
 //!
 //! 短時間だけ実行する、特権を必要としないカーソルテーマ作成ツール。
 
+// 【補足】このファイルの役割: `cua-cursor-theme` バイナリ（CLI）の全実装。CUA ドライバーは
+// エージェントの操作位置を示す「アニメーション付きカーソル」を画面に重ねて描くが、その見た目（テーマ）を
+// 作成・検証・インストールするためのツール。`qwen-cua-driver cursor-theme <サブコマンド>` として
+// 呼ばれると、crates/cua-driver/src/main.rs がこのバイナリへ引数を転送して実行する。
+// 処理の中心は「ソース（.lottie = dotLottie 形式の ZIP）→ コンパイル済みテーマ（.cua-theme）」の変換:
+// 1. read_source_archive: ZIP を安全に展開（サイズ・件数・パス・ファイル種別を厳しく制限）
+// 2. compile_source: マニフェスト（cua/theme.json, manifest.json）を検証し、操作（idle, click 等）ごとに
+//    アニメーションをコンパイル
+// 3. compile_animation / compile_layer: Lottie の JSON を 1 フレームずつ評価し、ベクター描画命令の列に変換
+// テーマのエンコード・インストール・描画は cursor-overlay クレート（../cursor-overlay）側にある。
+// 信頼できない第三者のテーマファイルを扱う前提なので、入力検証が多い。
+
 use anyhow::{anyhow, bail, Context, Result};
 use cursor_overlay::{
     encode_theme, inspect_artifact, install_artifact, list_installed_themes, uninstall_theme,
@@ -20,6 +32,8 @@ use std::{
 };
 use zip::ZipArchive;
 
+// 【補足】入力制限。ZIP 爆弾（展開すると巨大になるファイル）やメモリ枯渇を防ぐ上限値と、
+// テーマ仕様 v2 で固定のキャンバス（128x128 ピクセル）・フレームレート（30fps）・最大フレーム数（4 秒分）。
 const MAX_ARCHIVE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
@@ -28,9 +42,15 @@ const CANVAS: u32 = 128;
 const FPS: f32 = 30.0;
 const MAX_FRAMES: usize = 120;
 
+// 【補足】型エイリアス。ZIP 内のパス → 中身のバイト列、および (元の ZIP 全体, 展開済みエントリ) の組。
+// BTreeMap はキー順に並ぶ Map（Java の TreeMap 相当）で、処理順を決定的にする。
 type SourceArchiveEntries = BTreeMap<String, Vec<u8>>;
 type SourceArchive = (Vec<u8>, SourceArchiveEntries);
 
+// 【補足】`cua/theme.json`（Cua 独自のマニフェスト）の構造。serde の Deserialize で JSON から直接
+// 構造体に変換する（Java の Jackson の @JsonProperty に近い）。deny_unknown_fields により未知のキーは
+// エラーにして、綴り間違いや旧仕様のフィールドを黙って無視しない。
+// actions は "idle" や "click" などの操作名 → 使うアニメーションの対応表。
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ThemeManifest {
@@ -67,6 +87,7 @@ struct Hotspot {
     y: u16,
 }
 
+// 【補足】still_frame は「動きを減らす（reduced motion）」設定時などに表示する静止フレームの番号。
 #[derive(Debug, Deserialize)]
 struct AnimationRef {
     animation: String,
@@ -74,6 +95,7 @@ struct AnimationRef {
     still_frame: u16,
 }
 
+// 【補足】dotLottie 標準の `manifest.json`。ここではアニメーション ID の一覧だけを読む。
 #[derive(Debug, Deserialize)]
 struct DotLottieManifest {
     animations: Vec<DotLottieAnimation>,
@@ -95,6 +117,7 @@ fn usage() -> &'static str {
   qwen-cua-driver cursor-theme uninstall <theme-id>"
 }
 
+// 【補足】エラーは `{error:#}` で原因の連鎖（context で付けた説明を含む）まで 1 行で表示し、終了コード 1 で終わる。
 fn main() {
     if let Err(error) = run() {
         eprintln!("qwen-cua-driver cursor-theme: {error:#}");
@@ -102,6 +125,11 @@ fn main() {
     }
 }
 
+// 【補足】サブコマンドの振り分け。
+// - validate / build: ソースをコンパイル（build はファイルに書き出す）。--development なら profile の完全一致検査を緩める。
+// - inspect: コンパイル済みテーマのメタ情報を表示。preview: 操作ごとの PNG を出力。
+// - install / list / uninstall: ユーザー環境へのテーマの導入管理（実装は cursor-overlay）。
+// `bail!` はエラーを作って即 return するマクロ（Java の throw new ... に相当）。
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(command) = args.first().map(String::as_str) else {
@@ -187,6 +215,7 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+// 【補足】位置引数のパスを取り出す。'-' で始まる値はフラグなのでパスとして受け付けない。
 fn required_path(args: &[String], index: usize, label: &str) -> Result<PathBuf> {
     args.get(index)
         .filter(|value| !value.starts_with('-'))
@@ -194,6 +223,7 @@ fn required_path(args: &[String], index: usize, label: &str) -> Result<PathBuf> 
         .ok_or_else(|| anyhow!("missing {label}"))
 }
 
+// 【補足】`--output <path>` のようなフラグの直後の値を取り出す。
 fn flag_path(args: &[String], flag: &str) -> Result<PathBuf> {
     let index = args
         .iter()
@@ -205,6 +235,15 @@ fn flag_path(args: &[String], flag: &str) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("missing value for {flag}"))
 }
 
+// 【補足】dotLottie（ZIP）を安全に読み込む。信頼できない入力への防御として次を検査する:
+// 1. ZIP 全体のサイズとエントリ数の上限
+// 2. パストラバーサル（"../" や絶対パス）と、通常でないパス要素の拒否
+// 3. シンボリックリンク等、通常ファイル以外の拒否（unix_mode の上位ビット 0o170000 がファイル種別）
+// 4. 許可リストにあるファイル名だけ受け付ける（manifest.json, cua/theme.json, a/*.json）
+// 5. 重複エントリの拒否
+// 6. 展開後サイズを 1 エントリ・合計の両方で制限。ZIP ヘッダーの申告サイズは偽装できるので、
+//    実際の読み込みも take(上限+1) で打ち切り、読めた量で再確認する
+// 戻り値の元バイト列は、コンパイル結果のハッシュ（source_hash）計算に使う。
 fn read_source_archive(path: &Path) -> Result<SourceArchive> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     if bytes.len() > MAX_ARCHIVE_BYTES {
@@ -268,11 +307,20 @@ fn read_source_archive(path: &Path) -> Result<SourceArchive> {
     Ok((bytes, entries))
 }
 
+// 【補足】UTF-8 検査付きの JSON 読み込み。`for<'de> Deserialize<'de>` は「任意のライフタイムの入力から
+// デシリアライズできる型」というジェネリクス制約（借用せず所有データを作る型、の意）。
 fn parse_json<T: for<'de> Deserialize<'de>>(bytes: &[u8], name: &str) -> Result<T> {
     let text = std::str::from_utf8(bytes).with_context(|| format!("{name} is not UTF-8"))?;
     serde_json::from_str(text).with_context(|| format!("parse {name}"))
 }
 
+// 【補足】ソースからテーマをコンパイルする本体。full=true（--development なし）なら公開用の完全検証。
+// 1. ZIP を読み、cua/theme.json を一度汎用 JSON（Value）として読んで旧 v1 スキーマを検出し、移行方法付きで拒否する
+//    （型付きで直接読むと deny_unknown_fields の分かりにくいエラーになるため、先に判定している【推測】）。
+// 2. スキーマ v2・意味バージョン 2・キャンバス 128x128@30fps・（full なら）profile 一致・variants 未使用を検査。
+// 3. 標準 manifest.json のアニメーション ID と照合し、参照される各アニメーション a/{id}.json をコンパイル。
+// 4. 操作名が CursorAction の既知の値か検査し、静止フレームを設定して actions に登録。
+// 5. 元 ZIP の SHA-256 を source_hash として記録し、validate_compiled_theme で最終検証する。
 fn compile_source(path: &Path, full: bool) -> Result<CompiledTheme> {
     let (source, entries) = read_source_archive(path)?;
     let manifest_bytes = entries
@@ -387,6 +435,7 @@ fn compile_source(path: &Path, full: bool) -> Result<CompiledTheme> {
     Ok(theme)
 }
 
+// 【補足】静止フレーム番号がフレーム数の範囲内か確認して設定する。
 fn with_still_frame(
     mut animation: CompiledAnimation,
     still_frame: u16,
@@ -398,6 +447,9 @@ fn with_still_frame(
     Ok(animation)
 }
 
+// 【補足】以下は Lottie JSON の値を読み出す小さな補助関数群。
+// Lottie のプロパティは {"a": 0 or 1, "k": 値} の形で、a=1 ならアニメーション（k はキーフレーム配列）、
+// a=0 なら固定値。NaN や無限大は描画を壊すので有限値だけを受け付ける。
 fn number(value: &Value, label: &str) -> Result<f32> {
     value
         .as_f64()
@@ -406,6 +458,7 @@ fn number(value: &Value, label: &str) -> Result<f32> {
         .ok_or_else(|| anyhow!("{label} must be a finite number"))
 }
 
+// 【補足】数値または数値配列を Vec<f32> にそろえる（スカラーは要素 1 個の配列にする）。
 fn numeric_array(value: &Value, label: &str) -> Result<Vec<f32>> {
     if let Some(values) = value.as_array() {
         return values
@@ -422,6 +475,8 @@ fn property_key<'a>(property: &'a Value, label: &str) -> Result<&'a Value> {
         .ok_or_else(|| anyhow!("{label} is missing its value"))
 }
 
+// 【補足】キーフレームのイージング用ベジェ制御点（"o"=出側, "i"=入側）の x / y 成分を読む。
+// 値は数値または配列の場合があり、読めなければ fallback（線形補間相当の値）を使う。
 fn handle_component(keyframe: &Value, side: &str, axis: &str, fallback: f32) -> f32 {
     keyframe
         .get(side)
@@ -436,11 +491,16 @@ fn handle_component(keyframe: &Value, side: &str, axis: &str, fallback: f32) -> 
         .unwrap_or(fallback)
 }
 
+// 【補足】始点 0・終点 1 の 3 次ベジェ曲線の 1 軸座標（CSS の cubic-bezier と同じ形）。
 fn cubic_coordinate(t: f32, first: f32, second: f32) -> f32 {
     let one_minus = 1.0 - t;
     3.0 * one_minus * one_minus * t * first + 3.0 * one_minus * t * t * second + t * t * t
 }
 
+// 【補足】線形の進捗（0〜1）をイージング後の進捗に変換する。
+// - "h": 1 はホールド（次のキーフレームまで値を変えない）なので常に 0。
+// - それ以外は、ベジェ曲線の x が progress になるパラメーター t を二分探索（14 回 ≒ 1/16384 の精度）で求め、
+//   その t における y を返す。CSS アニメーションの cubic-bezier と同じ考え方。
 fn eased_progress(progress: f32, current: &Value, next: &Value) -> f32 {
     if current.get("h").and_then(Value::as_i64) == Some(1) {
         return 0.0;
@@ -463,6 +523,12 @@ fn eased_progress(progress: f32, current: &Value, next: &Value) -> f32 {
     cubic_coordinate((low + high) * 0.5, y1, y2).clamp(0.0, 1.0)
 }
 
+// 【補足】あるフレーム時刻でのプロパティ値を求める（キーフレーム補間）。
+// 1. 固定値（a != 1）ならそのまま返す。
+// 2. 最初のキーフレームより前なら最初の値。
+// 3. 隣り合う 2 キーフレーム（windows(2)）の区間に入ったら、開始値 "s" と終了値（"e" か次の "s"）を
+//    イージング済みの進捗で線形補間する。次元数（例: [x, y]）が一致しなければエラー。
+// 4. 最後のキーフレームより後なら最後の値。
 fn property_value(property: &Value, frame: f32, label: &str) -> Result<Vec<f32>> {
     let animated = property.get("a").and_then(Value::as_i64).unwrap_or(0) == 1;
     let key = property_key(property, label)?;
@@ -556,6 +622,7 @@ fn property_pair(property: &Value, frame: f32, label: &str) -> Result<[f32; 2]> 
     Ok([values[0], values[1]])
 }
 
+// 【補足】変形プロパティ（2 要素）を読み、存在しなければ既定値を返す。
 fn transform_property(
     transform: &Value,
     key: &str,
@@ -569,6 +636,8 @@ fn transform_property(
         .unwrap_or(Ok(default))
 }
 
+// 【補足】Lottie の変形 "ks" を評価する。a=アンカー、p=位置、s=拡大率（%）、r=回転（度）、o=不透明度（%）。
+// 拡大率と不透明度は % から 0〜1 の比率に変換し、(変形, 不透明度) の組で返す。
 fn compile_transform(
     transform: &Value,
     frame: f32,
@@ -598,6 +667,7 @@ fn compile_transform(
     ))
 }
 
+// 【補足】0〜1 の RGB(A) を 0〜255 の [R, G, B, A] に変換する。アルファ省略時は 1（不透明）。
 fn color(property: &Value, frame: f32, label: &str) -> Result<[u8; 4]> {
     let values = property_value(property, frame, label)?;
     if values.len() < 3 {
@@ -620,6 +690,7 @@ fn color(property: &Value, frame: f32, label: &str) -> Result<[u8; 4]> {
     ])
 }
 
+// 【補足】形状の位置・サイズはアニメーション不可（仕様を小さく保つための制限）。固定値だけを受け付ける。
 fn static_pair(property: &Value, label: &str) -> Result<[f32; 2]> {
     if property.get("a").and_then(Value::as_i64).unwrap_or(0) != 0 {
         bail!("{label} geometry animation is not supported by the bounded vector profile");
@@ -627,6 +698,11 @@ fn static_pair(property: &Value, label: &str) -> Result<[f32; 2]> {
     property_pair(property, 0.0, label)
 }
 
+// 【補足】形状を変換する。対応するのは 3 種類だけ:
+// - "sh": パス（頂点 v、入側接線 i、出側接線 o、閉じるか c）
+// - "el": 楕円（中心 p、サイズ s）
+// - "rc": 角丸矩形（中心 p、サイズ s、角丸 r）
+// それ以外の Lottie 形状は「有界ベクタープロファイル」外として拒否する。
 fn compile_geometry(shape: &Value, label: &str) -> Result<CompiledGeometry> {
     match shape.get("ty").and_then(Value::as_str) {
         Some("sh") => {
@@ -696,6 +772,8 @@ fn compile_geometry(shape: &Value, label: &str) -> Result<CompiledGeometry> {
     }
 }
 
+// 【補足】レイヤー内で見つかった塗り（Fill）または線（Stroke）の一時表現。Rust の enum は各バリアントが
+// データを持てる（Java の sealed interface + record に近い）。
 enum CompiledStyle {
     Fill {
         color: [u8; 4],
@@ -707,6 +785,12 @@ enum CompiledStyle {
     },
 }
 
+// 【補足】1 レイヤーの 1 フレーム分を描画命令に変換する。
+// 1. シェイプレイヤー（ty=4）以外、3D（ddd）、親子関係（parent）、トラックマット（tt）、マスク、エフェクト（ef）は拒否。
+// 2. フレームがレイヤーの表示期間 [ip, op) の外なら何も描かない。
+// 3. レイヤーの変形と不透明度を評価する。
+// 4. shapes を走査し、形状（sh/el/rc）と塗り・線（fl/st）を集める。形状ごとの変形（tr）は恒等変換のみ許可。
+// 5. 塗り・線の 1 スタイルにつき 1 命令を作り、レイヤー内の全形状をその命令で描く。不透明度はレイヤー×スタイルの積。
 fn compile_layer(layer: &Value, frame: f32, id: &str) -> Result<Vec<CompiledDrawCommand>> {
     let label = format!("animation `{id}`");
     if layer.get("ty").and_then(Value::as_i64) != Some(4)
@@ -833,6 +917,11 @@ fn compile_layer(layer: &Value, frame: f32, id: &str) -> Result<Vec<CompiledDraw
         .collect())
 }
 
+// 【補足】1 つの Lottie アニメーション JSON をコンパイルする。
+// 128x128@30fps、外部アセットなし、フレーム数 1〜MAX_FRAMES を検査したうえで、
+// 各フレームについて全レイヤーを評価して描画命令列にする。Lottie の layers は先頭が最前面なので、
+// rev() で逆順（奥から手前）に並べ、描画順と一致させる。
+// 実行時に Lottie を解釈せず、事前に全フレームを単純な描画命令へ展開しておくのが設計の要点（実行時を軽く安全にするため【推測】）。
 fn compile_animation(bytes: &[u8], id: &str) -> Result<CompiledAnimation> {
     let text =
         std::str::from_utf8(bytes).with_context(|| format!("animation `{id}` is not UTF-8"))?;
@@ -888,6 +977,10 @@ fn compile_animation(bytes: &[u8], id: &str) -> Result<CompiledAnimation> {
     })
 }
 
+// 【補足】テーマの各操作を、動きを抑えた状態（ReducedMotion::On = 静止フレーム）で 128x128 の
+// 画像に描き、`<操作名>.png` として出力ディレクトリに保存する。描画は実行時と同じ
+// cursor_overlay::paint_compiled_theme を使うので、実際の見た目を確認できる（キャンバス中心を基準点、
+// 進行方向 heading = π/4、backing_scale = 128/48、不透明度 1.0 で描く）。
 fn preview(theme: &CompiledTheme, output: &Path) -> Result<()> {
     fs::create_dir_all(output).with_context(|| format!("create {}", output.display()))?;
     for name in theme.actions.keys() {
@@ -933,6 +1026,8 @@ fn preview(theme: &CompiledTheme, output: &Path) -> Result<()> {
     Ok(())
 }
 
+// 【補足】アルファ乗算済み（premultiplied）RGBA を通常の RGBA に戻す。各色を 255/alpha 倍し、
+// `+ alpha / 2` で四捨五入する。alpha=0 は色情報がないので 0 にする。u16 で計算して桁あふれを防ぐ。
 fn unpremultiply_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
     for pixel in pixels.chunks_exact_mut(4) {
         let alpha = u16::from(pixel[3]);
@@ -955,6 +1050,7 @@ mod tests {
     use std::io::Write;
     use zip::{write::SimpleFileOptions, ZipWriter};
 
+    // 【補足】半透明（alpha=128）の色がほぼ 2 倍に戻り、alpha=0 は全 0 になること。
     #[test]
     fn preview_unpremultiplication_is_bounded() {
         let straight = unpremultiply_rgba(vec![100, 50, 25, 128, 0, 0, 0, 0]);
@@ -964,6 +1060,7 @@ mod tests {
         assert_eq!(&straight[4..], &[0, 0, 0, 0]);
     }
 
+    // 【補足】ヘルプ文に全サブコマンドが載っていること（追加時の記載漏れ防止）。
     #[test]
     fn usage_lists_every_management_command() {
         for command in [
@@ -983,6 +1080,8 @@ mod tests {
         source_archive_with_schema(standard_id, variants, "cua.cursor-theme/2")
     }
 
+    // 【補足】最小構成の .lottie（ZIP）を一時ファイルに作るテスト用ヘルパー。標準マニフェストの ID、
+    // variants、スキーマ版を差し替えて異常系を作れる。v1 指定時は旧仕様の modifiers も付ける。
     fn source_archive_with_schema(
         standard_id: &str,
         variants: &str,
@@ -1034,6 +1133,7 @@ mod tests {
         file
     }
 
+    // 【補足】任意の名前・中身のエントリを持つ ZIP を作る（不正パスや巨大エントリのテスト用）。
     fn archive_with_entries(entries: &[(&str, &[u8])]) -> tempfile::NamedTempFile {
         let file = tempfile::Builder::new()
             .suffix(".lottie")
@@ -1049,6 +1149,8 @@ mod tests {
         file
     }
 
+    // 【補足】楕円 1 つと塗り 1 つを持つ 1 フレームのアニメーション JSON を作る。
+    // extra_layer_fields で禁止フィールドを足したり、ellipse_animated=1 で禁止されたサイズアニメーションにできる。
     fn vector_animation(extra_layer_fields: &str, ellipse_animated: u8) -> String {
         format!(
             r#"{{
@@ -1091,6 +1193,7 @@ mod tests {
         )
     }
 
+    // 【補足】正常系: 開発用プロファイルのテーマがコンパイル・エンコードできること。
     #[test]
     fn compiles_a_bounded_development_theme() {
         let source = source_archive("base", "{}");
@@ -1102,6 +1205,7 @@ mod tests {
         assert!(encode_theme(&theme).is_ok());
     }
 
+    // 【補足】楕円＋塗りが 1 フレーム・1 描画命令・楕円形状に変換されること。
     #[test]
     fn compiles_supported_geometry_into_vector_commands() {
         let animation = vector_animation("", 0);
@@ -1114,6 +1218,7 @@ mod tests {
         ));
     }
 
+    // 【補足】形状のアニメーションとマスク付きレイヤーは、プロファイル外として拒否されること。
     #[test]
     fn rejects_animated_geometry_and_masked_layers() {
         let animated = vector_animation("", 1);
@@ -1129,6 +1234,7 @@ mod tests {
             .contains("outside the bounded vector profile"));
     }
 
+    // 【補足】cua/theme.json が参照する ID が標準 manifest.json に無ければ拒否されること（2 つのマニフェストの整合性）。
     #[test]
     fn rejects_semantic_references_missing_from_standard_manifest() {
         let source = source_archive("different", "{}");
@@ -1138,6 +1244,7 @@ mod tests {
             .contains("absent from manifest.json"));
     }
 
+    // 【補足】v2 では効果のない variants 指定を、黙って無視せず拒否すること。
     #[test]
     fn rejects_noop_variants_in_profile_v2() {
         let source = source_archive("base", r#"{"dark":"dark"}"#);
@@ -1147,6 +1254,7 @@ mod tests {
             .contains("variants are not supported"));
     }
 
+    // 【補足】旧 v1 ソースは、移行方法（modifiers 削除・v2 で再ビルド）を含むメッセージで拒否されること。
     #[test]
     fn rejects_v1_sources_with_rebuild_guidance() {
         let source = source_archive_with_schema("base", "{}", "cua.cursor-theme/1");
@@ -1158,6 +1266,7 @@ mod tests {
         assert!(message.contains("cua.cursor-theme/2"));
     }
 
+    // 【補足】"../" を含むエントリ（パストラバーサル攻撃）を拒否すること。
     #[test]
     fn rejects_parent_paths() {
         let traversal = archive_with_entries(&[("../theme.json", b"{}")]);
@@ -1167,6 +1276,7 @@ mod tests {
             .contains("absolute or parent path"));
     }
 
+    // 【補足】許可リスト外のファイルと、1 エントリの上限を 1 バイト超えるファイルを拒否すること。
     #[test]
     fn rejects_unsupported_and_oversized_entries() {
         let unsupported = archive_with_entries(&[("images/pointer.png", b"not-an-image")]);

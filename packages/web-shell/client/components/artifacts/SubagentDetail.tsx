@@ -171,6 +171,11 @@ function SubagentDetailContent({
       getArtifactsByTurn(messages, artifacts, connection.workspaceCwd || ''),
     [artifacts, connection.workspaceCwd, messages],
   );
+  // 【補足】ターンごとのファイル変更を集計する。引数の意味:
+  // 1. 基準ディレクトリ: ワークスペースの cwd。プロジェクトに属さないセッションでは出力先ディレクトリを使う。
+  // 2. 所有セッション ID: fileChangeOwnerSessionId() で変換した ID（変更の帰属先の判定用）。
+  // 3. gitCwd: ワークスペースがあれば undefined（セッション状態から実行ディレクトリを問い合わせる）、
+  //    無ければ null（git ignore 判定をせず、ディレクトリ内かどうかの判定だけで絞り込む）。
   const fileChangesByTurn = useWorkspaceFileChanges(
     messages,
     artifactsByTurn,
@@ -474,6 +479,8 @@ export function SubagentDetail({
     };
   }, [availability, instance.key, rootToolCallId, sessionId, workspace.client]);
 
+  // 【補足】読み込み失敗時は再試行ボタンを出す。押すと instance.key が増え、上の effect の依存配列が
+  // 変わるので、解決処理とポーリングが最初からやり直しになる（clientId も新しく発行する）。
   if (loadError) {
     return (
       <div className={styles.state}>

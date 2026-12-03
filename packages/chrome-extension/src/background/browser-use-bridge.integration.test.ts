@@ -12,9 +12,25 @@ import { fileURLToPath } from 'node:url';
 import { test, vi } from 'vitest';
 import vm from 'node:vm';
 
+// 【補足】このファイルの役割: browser-use-bridge.js（Chrome 拡張の Service Worker 内で動く「Browser Use」ブリッジ）の
+// 結合テスト。このブリッジは Native Messaging（chrome.runtime.connectNative）で Qwen Code 側のネイティブホストと
+// 通信し、エージェントの要求（タブ一覧・タブ作成/アタッチ/解放・CDP コマンド送信・履歴検索など）を
+// chrome.tabs / chrome.debugger / chrome.history 等の拡張 API で実行する。
+// テストの手法:
+// 1. browser-use-bridge.js のソースを文字列として読み込み、node:vm の独立したコンテキスト（サンドボックス）で実行する
+// 2. そのコンテキストに偽の `chrome` オブジェクト（Map で管理する仮想タブ等）を注入し、ブラウザ無しで動作を再現する
+// 3. ソース末尾に `globalThis.__popupTest = {...}` を連結して、内部関数（dispatch 等）をテストから呼べるようにする
+// また SDK 側（packages/browser-use）の定数とブリッジのソース中の定数が一致すること、
+// カーソル表示用オーバーレイ（overlay）スクリプトの DOM 挙動も検証する。
+
 // Resolved from this module, not process.cwd(), so the suite also passes via
 // `vitest run --root packages/chrome-extension` from the repository root.
 // (String form: under jsdom the global URL is not one Node's fs accepts.)
+//
+// 日本語
+// process.cwd() ではなくこのモジュールの位置から解決するので、リポジトリのルートから
+// `vitest run --root packages/chrome-extension` で実行してもテストが通る。
+// （文字列形式にしているのは、jsdom 環境ではグローバルの URL が Node の fs が受け付ける URL ではないため。）
 const extensionRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../..',
@@ -27,6 +43,11 @@ const bridgeSource = await readFile(
 // AGENTS.md forbids relative imports between packages, so the SDK's identity
 // and protocol constants are pinned by reading their source text, the way
 // packages/live-host/src/main/__tests__/protocol.test.ts pins the live protocol.
+//
+// 日本語
+// AGENTS.md はパッケージ間の相対 import を禁じているので、SDK の識別子とプロトコル定数は
+// ソースコードの文字列を読み込んで固定（pin）する。packages/live-host/src/main/__tests__/protocol.test.ts が
+// live プロトコルを固定しているのと同じやり方。
 const sdkProtocolSource = await readFile(
   join(extensionRoot, '../browser-use/src/bridge/protocol.ts'),
   'utf8',
@@ -39,6 +60,8 @@ const sdkChunkSource = await readFile(
   'utf8',
 );
 
+// 【補足】ソース文字列から `NAME = 'xxx';` または `NAME = 123;` の形の定数宣言を正規表現で探し、値を文字列で返す。
+// 宣言の書き方が変わって見つからなければ assert で失敗させ、検証が黙って空振りしないようにする。
 function sourceConstant(source: string, name: string): string {
   const match = source.match(
     new RegExp(`\\b${name} = (?:'([^']*)'|(\\d+));`, 'u'),
@@ -63,6 +86,8 @@ const NATIVE_MESSAGE_CHUNK_TYPE = sourceConstant(
   'NATIVE_MESSAGE_CHUNK_TYPE',
 );
 
+// 【補足】拡張 ID（a〜p の 32 文字）、プロトコルバージョン、分割メッセージ種別、ネイティブホスト名が
+// SDK（packages/browser-use）とブリッジで一致することを確認する。片方だけ変更すると接続できなくなるため。
 test('bridge identity and protocol constants match the SDK source of truth', () => {
   assert.match(CHROME_EXTENSION_ID, /^[a-p]{32}$/);
   assert.ok(Number.isInteger(CHROME_BRIDGE_PROTOCOL_VERSION));
@@ -80,6 +105,12 @@ test('bridge identity and protocol constants match the SDK source of truth', () 
   );
 });
 
+// 【補足】ブラウザプロファイルごとの識別子（extensionInstanceId、UUID）の永続化を検証する。
+// - hello（接続直後の挨拶メッセージ）を送る前に chrome.storage.local へ保存済みであること（保存失敗中は接続しない）
+// - 再接続しても、Service Worker が再起動しても同じ ID を使うこと
+// - 別のプロファイル（空のストレージ）では別の ID になること
+// startWorker は vm コンテキストでブリッジを起動し、偽の Native Messaging ポートに届いた hello を記録する。
+// failSave: true なら最初の storage 書き込みだけ失敗させる。alarm リスナーを直接呼んで再接続を促している。
 test('profile identity persists before hello and survives reconnects and worker restarts', async () => {
   const source = bridgeSource;
   const startWorker = async (
@@ -90,6 +121,11 @@ test('profile identity persists before hello and survives reconnects and worker 
     // persisted at that moment; the ordering invariant is asserted on this
     // record outside the bridge, which wraps postMessage in a bare catch
     // that would swallow an assertion thrown from inside the mock.
+    //
+    // 日本語
+    // ポートが受け取った hello はすべて、その時点で永続化されていた ID と一緒に記録する。順序の不変条件
+    // （保存してから接続）はブリッジの外でこの記録に対して検証する。ブリッジは postMessage を素の catch で
+    // 包んでいるので、モックの中で assert を投げても握りつぶされてしまうため。
     const hellos: Array<{
       extensionInstanceId: string;
       protocolVersion: number;
@@ -180,6 +216,10 @@ test('profile identity persists before hello and survives reconnects and worker 
 });
 
 // The permission list itself is owned by sidepanel-assets.test.ts.
+// 権限リストそのものの検証は sidepanel-assets.test.ts が担当する。
+// 【補足】manifest.json の key（公開鍵）の SHA-256 先頭 16 バイトを 4 ビットずつ a〜p の文字に変換すると
+// Chrome の拡張 ID になる。未パッケージ（unpacked）で読み込んでも SDK が想定する ID と一致すること、
+// 最小 Chrome バージョン、optional_permissions が無いこと、ツールバーアクションを維持していることを確認する。
 test('unpacked extension has a stable id matching the SDK and asks for nothing optional', async () => {
   const manifest = JSON.parse(
     await readFile(join(extensionRoot, 'public/manifest.json'), 'utf8'),
@@ -213,6 +253,13 @@ test('unpacked extension has a stable id matching the SDK and asks for nothing o
 
 // Pins browser-use-bridge.js only: service-worker.ts legitimately opens a
 // WebSocket for the daemon ACP socket, so this must not widen to the bundle.
+//
+// 日本語
+// 固定対象は browser-use-bridge.js だけ: service-worker.ts はデーモンの ACP ソケット用に正当に WebSocket を
+// 開くので、この検証をバンドル全体に広げてはならない。
+// 【補足】ソース文字列に対する静的チェック。Native Messaging と chrome.debugger を使うこと、
+// リモートデバッグポートや WebSocket を自前で開かないこと（外部から操作される攻撃面を増やさない）、
+// 廃止したタブごとの許可状態（grantedTabs）や chrome.action の上書きが復活していないことを確認する。
 test('browser-use-bridge.js drives Chrome over Native Messaging and CDP without a debug port or socket of its own', () => {
   const source = bridgeSource;
   assert.match(
@@ -250,8 +297,18 @@ test('browser-use-bridge.js drives Chrome over Native Messaging and CDP without 
   );
 });
 
+// 【補足】ブリッジ全体の動作を一通りなぞるスモークテスト（長いので流れを示す）:
+// 1. 偽の chrome API（仮想タブ Map、tabs/tabGroups/history/debugger/storage）を組み立てて vm で起動
+// 2. hello フレームの内容、ユーザータブ一覧（http(s) のみ）、chrome:// タブへの操作拒否
+// 3. デタッチと再アタッチが競合したときのオーバーレイ後始末
+// 4. 派生タブ（ポップアップ）: 制御中タブから最近エージェント入力があった場合だけ派生タブとして追跡・グループ化
+// 5. tabs.create（背景で開く・グループ名と色）、カーソルオーバーレイのスクリプト検証
+// 6. 巨大な CDP 結果のエラー化、タブ解放時の ungroup 失敗と所有権保持、グループ編集失敗時でもタブを閉じないこと
+// 7. 履歴検索の結果整形と入力検証、Native Messaging の分割（chunk）メッセージ再構成
+// 8. ポート切断時に、進行中の処理・遅れて作られたタブ・所有権・セッションがすべて片付くこと
 test('smoke: openTabs lists eligible user tabs and derived popups need recent agent input on a controlled opener', async () => {
   const source = bridgeSource;
+  // 【補足】仮想タブ: id 1 は通常の https ページ（ユーザーのタブ）、id 9 は chrome:// の設定ページ（操作対象外）。
   const tabs = new Map<number, Record<string, unknown>>([
     [
       1,
@@ -290,6 +347,10 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
   const detachedTabIds: number[] = [];
   const debuggerAttachedTabIds = new Set<number>();
   const postedMessages: unknown[] = [];
+  // 【補足】以下の let 変数はテスト途中で挙動を切り替えるスイッチと、保留中の処理を後から完了させる関数:
+  // releaseSlowCreate（tabs.create を保留）、failUngroupTabId（指定タブの ungroup を失敗させる）、
+  // failGroupUpdateOnce（グループ名変更を 1 回失敗させる）、hangOverlayCleanup / hangCursorOverlay
+  // （オーバーレイの破棄・移動用 Runtime.evaluate を保留）、finishCdp（Runtime.callFunctionOn を保留）。
   let releaseSlowCreate: (() => void) | undefined;
   let nextTabId = 5;
   let failUngroupTabId: number | undefined;
@@ -440,6 +501,7 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
           if (failGroupUpdateOnce) {
             failGroupUpdateOnce = false;
             // Chromium's kTabStripNotEditableError, e.g. during a tab drag.
+            // Chromium の kTabStripNotEditableError（例: ユーザーがタブをドラッグ中）を模擬する。
             throw new Error(
               'Tabs cannot be edited right now (user may be dragging a tab).',
             );
@@ -467,6 +529,8 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
             {
               // Matches the 'invoice' query so the bridge, not this mock,
               // has to keep the chrome:// scheme out of the result.
+              // 'invoice' の検索に一致させてあるので、chrome:// スキームを結果から除くのは
+              // このモックではなくブリッジ側の責任になる。
               url: 'chrome://history/',
               title: 'Invoice history',
               lastVisitTime: 3_000,
@@ -478,6 +542,8 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
           );
         },
       },
+      // 【補足】偽の chrome.debugger。tabId 3 は「他のデバッガが既にアタッチ済み」で常に失敗する。
+      // sendCommand は式やメソッドに応じて、巨大な結果を返す・応答を保留する・オーバーレイ用 ID を返すなどを切り替える。
       debugger: {
         async attach({ tabId }: { tabId: number }) {
           if (tabId === 3 || debuggerAttachedTabIds.has(tabId))
@@ -537,6 +603,11 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
   vm.runInContext(
     // trackDerivedTab persists before it groups, so the barrier must cover the
     // in-flight dispatch as well as groupOperation (cleanupBackendState's shape).
+    //
+    // 日本語
+    // trackDerivedTab はグループ化の前に永続化するので、待ち合わせ（barrier）はグループ操作（groupOperation）だけでなく
+    // 進行中の dispatch もカバーしなければならない（cleanupBackendState と同じ形）。
+    // 【補足】ブリッジのソース末尾に、内部変数・関数を globalThis.__popupTest として公開するコードを連結して実行している。
     `${source}\n;globalThis.__popupTest = { attachedTabs, inFlightDispatches, dispatch: (method, params = {}) => dispatch(method, params, 'test-session'), trackDerivedTab: (tab) => trackDerivedTab({ tabId: tab.id, sourceTabId: tab.openerTabId, url: tab.url, timeStamp: Date.now() }), waitForGroups: () => Promise.all([...inFlightDispatches, ...[...sessions.values()].map(s => s.groupOperation)]).then(() => undefined) };`,
     context,
   );
@@ -581,6 +652,12 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
 
   // Installing the extension is the consent: an untouched HTTP(S) user tab is
   // already discoverable, while other URL schemes stay out of user discovery.
+  //
+  // 日本語
+  // 拡張をインストールしたこと自体が同意にあたる: ユーザーが何もしていない HTTP(S) のタブも最初から
+  // 一覧に出るが、それ以外の URL スキームはユーザータブの一覧に出さない。
+  // 【補足】chrome:// タブ（id 9）へのアタッチは拒否、所有していないタブの close は TAB_NOT_OWNED、
+  // 存在しないタブ（id 99）は STALE_TAB エラーになることも確認する。
   assert.deepEqual(await listed(), [
     {
       providerTabId: 1,
@@ -600,6 +677,8 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
     code: 'STALE_TAB',
   });
 
+  // 【補足】デタッチ中（オーバーレイ破棄が保留中）に同じタブへの cdp.send が来るケース。
+  // 両方完了した後、タブは再アタッチされた状態で、オーバーレイの登録解除と破棄も実行されていることを確認する。
   await api.dispatch('tabs.attach', { tabId: 1 });
   hangOverlayCleanup = true;
   const detaching = api.dispatch('tabs.detach', { tabId: 1 });
@@ -627,6 +706,10 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
     ),
   );
 
+  // 【補足】派生タブの判定: エージェントの入力（クリック等）が直前に無い状態で開いたポップアップは
+  // 派生タブとして扱わない（ページが勝手に開いた広告などをエージェントの管理下に入れないため）。
+  // 続いて mousePressed を送った後に開いた id 3（OAuth 画面を想定）は派生タブとして追跡され、
+  // バックエンドへ qwenBrowser.derivedTabTracked イベントが 1 回通知される。
   await api.dispatch('tabs.attach', { tabId: 1 });
   const unsolicited = {
     id: 2,
@@ -725,6 +808,7 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
 
   // about:blank stays out of ordinary user-tab discovery. Derived popups use a
   // separate internal listing.
+  // about:blank は通常のユーザータブ一覧には出さない。派生ポップアップは別の内部向け一覧を使う。
   assert.deepEqual(
     (await listed()).map((tab) => tab.providerTabId),
     [1],
@@ -734,6 +818,9 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
     [3],
   );
 
+  // 【補足】セッション名を設定してから tabs.create。新しいタブはバックグラウンドで開き（ユーザーの作業タブを奪わない）、
+  // 派生タブと新規タブはセッション名の青いタブグループに入るが、ユーザーのタブ（id 1）はグループ化しない。
+  // その後、カーソル表示オーバーレイの注入スクリプトを取り出して DOM 上での挙動を個別に検証する。
   await api.dispatch('session.name', { name: 'Research run' });
   const created = (await api.dispatch('tabs.create')) as {
     providerTabId: number;
@@ -774,6 +861,9 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
   assertOverlayLifecycle(String(overlayBootstrap.params.source), true);
   assertOverlayToleratesBareDocument(String(overlayBootstrap.params.source));
 
+  // 【補足】約 18MB（'界' は UTF-8 で 3 バイト × 6M 文字）の CDP 結果は Native Messaging の上限を超えるので、
+  // 小さな OPERATION_FAILED エラー応答に置き換えること、そしてその後もタブのアタッチが維持され次のコマンドが成功することを確認する。
+  // responseFor は postMessage された応答から指定 id のものを探すヘルパー。
   const responseFor = (id: string) =>
     postedMessages.find(
       (message) =>
@@ -811,6 +901,8 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
   assert.equal(responseFor('after-oversized-result')?.ok, true);
   assert.ok(debuggerAttachedTabIds.has(1));
 
+  // 【補足】タブ解放（tabs.release）で ungroup が失敗した場合は、所有権（agentOwnedTabs）を残して後で再試行・後始末できるようにする。
+  // 再試行が成功すると、デバッガのデタッチ・ungroup・所有権の解除がすべて行われる。
   failUngroupTabId = 5;
   const createdTab = tabs.get(5);
   assert.ok(createdTab);
@@ -842,6 +934,8 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
 
   // Grouping is cosmetic: Chrome refuses tab-strip edits while the user drags
   // a tab, and that must not close the tab tabs.create just opened.
+  // グループ化は見た目上のものにすぎない: ユーザーがタブをドラッグしている間は Chrome がタブストリップの
+  // 編集を拒否するが、それによって tabs.create が開いたばかりのタブを閉じてはならない。
   failGroupUpdateOnce = true;
   const groupUpdatesBeforeFault = groupUpdates.length;
   const survivor = (await api.dispatch('tabs.create')) as {
@@ -882,6 +976,8 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
   await api.dispatch('tabs.close', { tabId: survivor.providerTabId });
   assert.equal(tabs.has(survivor.providerTabId), false);
 
+  // 【補足】履歴検索: 日時の無い項目と chrome:// の項目を除外し、新しい順で返す。クエリ数（1〜20）、
+  // 空白だけのクエリ、不正な日付は入力エラーになる。
   assert.deepEqual(
     plain(
       await api.dispatch('history.query', { queries: ['invoice'], limit: 5 }),
@@ -912,6 +1008,8 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
     /valid date/,
   );
 
+  // 【補足】Native Messaging には 1 メッセージのサイズ上限があるため、大きな要求は base64 の断片（chunk）に分割されて届く。
+  // 2 分割したリクエストを順に渡し、ブリッジが再構成して処理・応答することを確認する。
   const chunkedRequest = Buffer.from(
     JSON.stringify({
       type: 'request',
@@ -944,6 +1042,12 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
     ),
   );
 
+  // 【補足】最後に切断時の後始末を検証する。tabs.create（保留中）と応答しない CDP コマンドが進行中の状態で
+  // ネイティブポートが切断されると:
+  // - デバッガは応答を待たずに先にデタッチされる（レンダラーの処理を止めるため）
+  // - CDP コマンドが終わってから所有者情報（tabOwners）が片付く
+  // - 切断後に作成完了したタブは所有権を得ず、グループ化もされず、ページはそのまま残る
+  // - 切断済みポートには遅れた応答を送らず、永続化した所有権・派生関係・セッションも空になる
   detachedTabIds.length = 0;
   releaseSlowCreate = () => undefined;
   const slowCreatedTabId = nextTabId;
@@ -989,6 +1093,7 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
   assert.deepEqual(detachedTabIds, [1]);
   assert.ok(ungroupCalls.some((ids) => ids.includes(3)));
   // Never grouped, so its release has nothing to ungroup.
+  // 一度もグループ化されていないので、解放時に ungroup するものは無い。
   await waitFor(
     () => !vm.runInContext(`tabOwners.has(${slowCreatedTabId})`, context),
   );
@@ -1018,6 +1123,13 @@ test('smoke: openTabs lists eligible user tabs and derived popups need recent ag
   assert.equal(api.inFlightDispatches.size, 0);
 });
 
+// 【補足】エージェントの操作位置を示すカーソルオーバーレイ（ページに注入されるスクリプト）のライフサイクルを、
+// jsdom の文書上で検証する:
+// 1. 注入しただけでは DOM を変更しない（閲覧だけのページを汚さない）。2 回注入しても同じコントローラーを再利用する
+// 2. move(x, y, pressed) で Shadow DOM を持つ要素をマウントし、位置・クリック時の色・リングを反映する
+// 3. 2.5 秒入力が無ければタイマーで DOM を完全に取り除き、次の入力で再マウントする
+// 4. destroy() で DOM・タイマー・グローバルのコントローラーをすべて片付ける
+// preplant: true なら、ページ側が同じ id の要素を先に置いていても、それを書き換えずに自前の要素を使うことを確認する。
 function assertOverlayLifecycle(source: string, preplant = false): void {
   const overlayDocument = document.implementation.createHTMLDocument('Page');
   const planted = preplant ? overlayDocument.createElement('div') : undefined;
@@ -1134,17 +1246,23 @@ function assertOverlayLifecycle(source: string, preplant = false): void {
 
 // The host is created display:none and must be shown, viewport-fixed (CDP
 // coordinates are viewport-relative) and above every page stacking context.
+//
+// 日本語
+// ホスト要素は display:none で作られるので、表示（block）にし、ビューポート固定（CDP の座標はビューポート基準のため）にし、
+// ページのどの重なり順（stacking context）よりも上（z-index 最大値）に置かなければならない。
 function assertOverlayHostVisible(root: HTMLDivElement): void {
   assert.equal(root.style.display, 'block', 'input must show the overlay host');
   assert.equal(root.style.position, 'fixed');
   assert.equal(root.style.zIndex, '2147483647');
 }
 
+// 【補足】ルート要素（<html>）が無い特殊な文書でも、オーバーレイが例外を投げず、何もマウントしないことを確認する。
 function assertOverlayToleratesBareDocument(source: string): void {
   const bareDocument = document.implementation.createHTMLDocument('Bare');
   bareDocument.removeChild(bareDocument.documentElement);
   assert.equal(bareDocument.documentElement, null);
   // Only the doctype node remains; nothing may be added beside it.
+  // doctype ノードだけが残っている状態。その横に何かを追加してはならない。
   const bareChildCount = bareDocument.childNodes.length;
   const timers: Array<() => void> = [];
   const context = vm.createContext({
@@ -1174,6 +1292,7 @@ function assertOverlayToleratesBareDocument(source: string): void {
   assert.doesNotThrow(() => controller.destroy());
 }
 
+// 【補足】条件が真になるまで 10ms 間隔で最大 100 回（約 1 秒）待つ簡易ポーリング。間に合わなければ例外。
 async function waitFor(
   predicate: () => boolean,
   message = 'Timed out waiting for Browser Use bridge cleanup',

@@ -55,6 +55,20 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 
+// 【補足】このファイルの役割: Linux（X11）上で、エージェントがマウス・キーボード入力を
+// アプリのウィンドウへ送るための中核モジュール（cua = Computer Use Agent のドライバ）。
+// 主に次の 3 系統の配送経路を持つ:
+//   1. XSendEvent による合成イベント（send_click / send_key など）: フォーカスを奪わない
+//      バックグラウンド配送。アプリによっては合成イベントを無視する。
+//   2. MPX（XInput2 の Multi-Pointer X）＋ uinput の仮想デバイス（send_virtual_pointer_* /
+//      mpx_keyboard）: セッション専用の「もう一つのマウス」を作り、実デバイスと同じ本物の
+//      イベントを送る。ユーザーの実カーソルは動かない。
+//   3. XTest 拡張（*_xtest*）: フォアグラウンド配送。フォーカスされたウィンドウへ届く。
+// 主な呼び出し元は platform-linux/src/tools/impl_.rs（click / type / key などのツール実装）で、
+// サブモジュール delivery / focus_guard / keymap_barrier / mpx_keyboard / mpx_owner /
+// user_input が配送モードやフォーカス保護、キーマップ一時変更などを分担する。
+// Java でいう static フィールドに当たるのが下の `static`（OnceLock / Mutex で遅延初期化・排他）。
+
 const CLICK_DELAY_MS: u64 = 35;
 const DOUBLE_CLICK_DELAY_MS: u64 = 50;
 const KEY_DELAY_MS: u64 = 10;
@@ -190,6 +204,15 @@ static MPX_IDLE_REAPER: std::sync::Once = std::sync::Once::new();
 /// long terminal-only stretch leaves the pointer unused far past a few minutes.
 /// The window is only a leak backstop for a client that dies without
 /// `end_session`; the startup reaper reclaims anything it misses.
+///
+/// セッションが保持しているマスターペアは、この時間（30 分）使われなければ削除する。
+/// 明示的な終了は `end_session`、プロセスがクラッシュした場合は起動時の回収処理が担当する。
+/// `XIRemoveMaster` は XInput のデバイス階層を揺さぶり、mutter 42.x はその変化を処理する際に
+/// セグメンテーション違反（segfault）を起こす（呼び出しごとに解体すると LibreOffice の VCL が
+/// 落ちるのも同じ理由）。そのため、生きているセッションの操作と操作の間の空き時間より長く
+/// ペアを残しておく必要がある。端末だけを操作する時間が長く続くと、ポインターは数分を大きく
+/// 超えて使われないことがある。この時間は `end_session` を呼ばずに終了したクライアントの
+/// リーク対策にすぎず、取りこぼしは起動時の回収処理が回収する。
 const MPX_IDLE_TTL: Duration = Duration::from_secs(1800);
 const MPX_IDLE_REAPER_PERIOD: Duration = Duration::from_secs(60);
 static MPX_NAME_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -519,6 +542,12 @@ fn x_server_exe_name() -> Option<String> {
 /// real-input path (master pointer + uinput slave + shield grab) can never
 /// work, and `ensure_master_pointer` would otherwise burn the 5 s slave-bind
 /// timeout per attempt before failing.
+///
+/// `DISPLAY` がヘッドレスの Xvfb で動いていれば true。Xvfb には udev/libinput による
+/// ホットプラグがないため、uinput デバイスが X の入力スレーブになることはない。つまり MPX の
+/// 実入力経路（マスターポインター + uinput スレーブ + シールド用グラブ）は決して動かない。
+/// ここで判定しないと、`ensure_master_pointer` が失敗するまで毎回 5 秒のスレーブ接続待ちを浪費する。
+/// 【補足】`x_server_exe_name()` はロックファイルの PID と /proc から X サーバーの実行ファイル名を調べる。
 fn is_xvfb_process_running() -> bool {
     x_server_exe_name().as_deref() == Some("Xvfb")
 }
@@ -528,6 +557,13 @@ fn is_xvfb_process_running() -> bool {
 /// click/scroll tools decide whether to attempt the MPX path or go straight to
 /// the legacy XSendEvent fallback, without paying the multi-second uinput
 /// slave-bind timeout on servers (Xvfb, Xtigervnc) where it can never succeed.
+///
+/// フォーカスを奪わない MPX 実入力ポインター経路がこの X サーバーで動きうるかを、
+/// 事前に安く調べる（デバイスは作らず、スレーブ接続も待たない）。click / scroll ツールは
+/// これを見て、MPX 経路を試すか、従来の XSendEvent フォールバックへ直行するかを決める。
+/// 成功し得ないサーバー（Xvfb、Xtigervnc）で数秒のスレーブ接続タイムアウトを払わずに済む。
+/// 【補足】引数は判定材料を外から渡す形の純粋関数で、テストから各組み合わせを検証できる。
+/// 実環境の値を集めて呼ぶのは下の `real_pointer_input_available()`。
 ///
 /// NOTE: this only rules out the servers known to lack uinput→X-slave hotplug.
 /// A `true` result means "worth attempting"; the per-action call still fails
@@ -564,6 +600,15 @@ fn desktop_value_is_kde(value: Option<&str>) -> bool {
 /// XTEST after activating the target window. Disable only the MPX/uinput
 /// capability here so callers retain their existing foreground escalation and
 /// XSendEvent fallback behavior.
+///
+/// X11 上の KDE Plasma 6 / Qt 6.11 アプリは、一時的な uinput ポインターが Xorg に
+/// ホットプラグされるとセッション全体でクラッシュすることがある。フォアグラウンド入力には
+/// そのデバイスは不要（click / drag / scroll / キーボードの各ツールは、対象ウィンドウを
+/// アクティブにした後 XTEST を使う）。そこでここでは MPX/uinput の機能だけを無効にし、
+/// 呼び出し側の既存のフォアグラウンドへの切り替えや XSendEvent フォールバックはそのまま残す。
+/// 【補足】判定は「X11 セッションか（XDG_SESSION_TYPE=x11 または DISPLAY が空でない）」かつ
+/// 「KDE か（XDG_CURRENT_DESKTOP などに kde/plasma を含む、または KDE_FULL_SESSION が真）」。
+/// 環境変数の読み取りは `kde_x11_uinput_hotplug_is_unsafe_from_env()` が行う。
 fn kde_x11_uinput_hotplug_is_unsafe(
     session_type: Option<&str>,
     current_desktop: Option<&str>,
@@ -619,6 +664,9 @@ pub fn real_pointer_input_available() -> bool {
     // Do not even probe /dev/uinput on an affected KDE/X11 session. Creating
     // the device is itself the dangerous operation; a later fallback is too
     // late once Xorg has announced the hotplug to Qt clients.
+    // 影響を受ける KDE/X11 セッションでは /dev/uinput を調べることすらしない。デバイスを
+    // 作ること自体が危険な操作であり、Xorg が Qt クライアントにホットプラグを通知した後で
+    // フォールバックしても手遅れだからだ。
     if kde_x11_uinput_hotplug_is_unsafe_from_env() {
         return false;
     }
@@ -628,6 +676,10 @@ pub fn real_pointer_input_available() -> bool {
     // path on every click/scroll would create and abandon an XInput master
     // pair until Xorg terminates the client with BadAlloc. Skip MPX entirely
     // when the required device is inaccessible.
+    // `ensure_master_pointer` は uinput スレーブを接続する前に XI2 マスターを作る。
+    // このプロセスが /dev/uinput を開けない場合、クリックやスクロールのたびにこの経路を試すと、
+    // XInput のマスターペアを作っては放置することを繰り返し、最後は Xorg が BadAlloc で
+    // クライアントを切断してしまう。必要なデバイスにアクセスできないなら MPX は丸ごと使わない。
     if !uinput_accessible() {
         return false;
     }
@@ -697,6 +749,11 @@ fn ensure_master_pointer_for_session(
         // drags too. Note this is not what makes the WM focus the dragged
         // window — XI2-aware WMs grab buttons for XIAllMasterDevices — see
         // the active-window save/restore in send_parallel_virtual_pointer_drags.
+        // コアイベント（core events）も有効にしておき、XI2 非対応のアプリ（xterm、Tk など）も
+        // ドラッグを受け取れるようにする。ただし、これがウィンドウマネージャー（WM）にドラッグ先の
+        // ウィンドウをフォーカスさせる原因ではない（XI2 対応の WM は XIAllMasterDevices に対して
+        // ボタンをグラブする）。その対策は send_parallel_virtual_pointer_drags 内の
+        // アクティブウィンドウの保存・復元を参照。
         (*add).send_core = 1;
         (*add).enable = 1;
     }
@@ -847,6 +904,9 @@ pub(crate) fn reap_orphaned_master_pointers() {
     // Prevent an ID from being removed/reused by another X client between our
     // enumeration and removal. No network or arbitrary filesystem reads occur
     // under this grab: owner checks inspect local procfs and kill(pid, 0).
+    // 列挙してから削除するまでの間に、ほかの X クライアントが ID を削除・再利用しないようにする
+    // （XGrabServer でサーバーを一時占有する）。占有中にネットワークアクセスや任意のファイル読み取りは
+    // 行わない。所有者の確認は、ローカルの procfs の参照と kill(pid, 0) だけで行う。
     unsafe {
         x11::xlib::XGrabServer(display);
     }
@@ -900,6 +960,9 @@ fn create_uinput_pointer(name: &str) -> Result<VirtualDevice> {
         // slave can also drive scroll: libinput turns these into the XI2
         // smooth-scroll events GTK consumes, where synthetic Button4-7
         // XSendEvents are dropped.
+        // REL_WHEEL（縦）と REL_HWHEEL（横）も登録し、同じ uinput スレーブでスクロールもできるようにする。
+        // libinput はこれを GTK が受け取る XI2 のスムーズスクロールイベントに変換する。合成した
+        // Button4〜7 の XSendEvent は GTK では捨てられてしまうため、この経路が必要になる。
         rel_axes.insert(RelativeAxisType::REL_WHEEL);
         rel_axes.insert(RelativeAxisType::REL_HWHEEL);
 
@@ -915,6 +978,11 @@ fn create_uinput_pointer(name: &str) -> Result<VirtualDevice> {
 /// named `device_name` as a slave of kind `use_` (`XISlavePointer` /
 /// `XISlaveKeyboard`). udev + xf86-input-libinput do the hotplug on a real
 /// Xorg; Xvfb/Xtigervnc never will, which is what the timeout covers.
+///
+/// X サーバーが `device_name` という名前の uinput デバイスを、種別 `use_`
+/// （`XISlavePointer` / `XISlaveKeyboard`）のスレーブとしてホットプラグで追加するまで、
+/// `XIQueryDevice` をポーリングする。実機の Xorg では udev + xf86-input-libinput が追加を行うが、
+/// Xvfb/Xtigervnc では決して追加されない。タイムアウトはその場合のためのもの。
 fn wait_for_slave_id(
     display: *mut x11::xlib::Display,
     device_name: &str,
@@ -960,6 +1028,10 @@ fn set_flat_pointer_accel(display: *mut x11::xlib::Display, slave_pointer_id: i3
     // cursor movement — the default adaptive profile rescales small deltas
     // and makes drag endpoints drift off-target by a few pixels.
     // Best-effort: the property only exists under xf86-input-libinput.
+    // libinput の加速プロファイル（accel profile）を flat に固定し、相対移動量がそのまま
+    // 1:1 でカーソル移動になるようにする。既定の adaptive プロファイルは小さな移動量を拡大縮小し、
+    // ドラッグの終点が数ピクセルずれる原因になる。
+    // ベストエフォート: このプロパティは xf86-input-libinput 使用時にしか存在しない。
     unsafe {
         let prop = x11::xlib::XInternAtom(
             display,
@@ -992,6 +1064,7 @@ fn set_flat_pointer_accel(display: *mut x11::xlib::Display, slave_pointer_id: i3
             return;
         }
         // Profile order is (adaptive, flat[, custom]); enable flat only.
+        // プロファイルの並びは (adaptive, flat[, custom])。flat（インデックス 1）だけを有効にする。
         if format_ret == 8 && (2..=8).contains(&num_items) {
             let mut values = vec![0u8; num_items as usize];
             values[1] = 1;
@@ -1036,6 +1109,9 @@ fn warp_master_pointer(
     // uinput on a separate kernel pipeline, and races ahead of a merely
     // queued warp request. Once XSync returns the server has executed the
     // warp, so the press lands at the warped position.
+    // XFlush ではなく XSync を使う理由: 直後のボタン押下は uinput 経由でカーネルの別経路を通るため、
+    // キューに積んだだけのワープ（ポインター移動）要求を追い越してしまう。XSync が戻った時点で
+    // サーバーはワープを実行済みなので、押下はワープ後の位置で発生する。
     unsafe { x11::xlib::XSync(display, 0) };
     if rc != 0 {
         bail!("XIWarpPointer failed with status {rc}");
@@ -1047,6 +1123,11 @@ fn warp_master_pointer(
 /// the WM does not manage. Such a window takes its own active pointer grab, so
 /// the shield-grab-and-replay dance cannot deliver into it; a plain warp+press
 /// on the virtual master is what reaches it (and there is no WM focus to steal).
+///
+/// `window` が override-redirect（WM が管理しないメニュー、ツールチップなどのポップアップ）
+/// なら true。こうしたウィンドウは自分でアクティブなポインターグラブを取るため、
+/// シールド用グラブ＋再送（replay）の手順では届かない。仮想マスター上で単純にワープして
+/// 押下すれば届く（WM のフォーカスもないので、奪う心配もない）。
 fn is_override_redirect(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> bool {
     let mut attrs: x11::xlib::XWindowAttributes = unsafe { std::mem::zeroed() };
     let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
@@ -1128,6 +1209,9 @@ pub(super) fn xi_mask_len() -> usize {
 
 /// Look up the XInputExtension major opcode so we can recognise its
 /// GenericEvent cookies on the display connection.
+///
+/// XInputExtension のメジャーオペコード（major opcode）を調べる。これにより、
+/// ディスプレイ接続上の GenericEvent クッキーが XInput 由来かどうかを判別できる。
 fn xinput_opcode(display: *mut x11::xlib::Display) -> Option<std::os::raw::c_int> {
     let name = match CString::new("XInputExtension") {
         Ok(n) => n,
@@ -1267,7 +1351,7 @@ fn release_stuck_virtual_input(
     released
 }
 
-/// Release a device frozen by a synchronous grab; harmless when not frozen.
+/// Release a device frozen by a synchronous grab; harmless when not frozen. （同期グラブで凍結されたデバイスを解放する。凍結されていなくても無害）
 fn thaw_device(display: *mut x11::xlib::Display, device_id: i32) {
     unsafe {
         let prev = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
@@ -1324,6 +1408,12 @@ fn ewmh_active_window(display: *mut x11::xlib::Display) -> Option<x11::xlib::Win
 /// Current X server time via the standard PropertyNotify round-trip.
 /// EWMH activation requests stamped CurrentTime(0) lose to the WM's
 /// focus-stealing prevention whenever any newer input exists.
+///
+/// 標準的な PropertyNotify の往復で現在の X サーバー時刻を取得する。
+/// EWMH のアクティブ化要求に CurrentTime(0) を付けると、それより新しい入力が一つでもあれば
+/// WM のフォーカス奪取防止（focus-stealing prevention）に負けてしまう。
+/// 【補足】手順: 1x1 の一時ウィンドウを作ってプロパティを書き換え、XSync 後に届いた
+/// PropertyNotify のタイムスタンプをサーバー時刻として使う（取れなければ CurrentTime のまま）。
 fn x_server_time(display: *mut x11::xlib::Display) -> x11::xlib::Time {
     unsafe {
         let root = x11::xlib::XDefaultRootWindow(display);
@@ -1372,7 +1462,7 @@ fn ewmh_activate_window(
         ev.window = window;
         ev.message_type = atom;
         ev.format = 32;
-        ev.data.set_long(0, 2); // source indication: pager/tool
+        ev.data.set_long(0, 2); // source indication: pager/tool （送信元の種別: ページャー/ツール。2 にすると WM がユーザー操作相当として扱いやすい）
         ev.data
             .set_long(1, x_server_time(display) as std::os::raw::c_long);
         ev.data.set_long(2, current_active as std::os::raw::c_long);
@@ -1429,6 +1519,23 @@ fn prepare_x11_focus(display: *mut x11::xlib::Display, target: x11::xlib::Window
 /// `settle_ms` is retained as a compatibility hint and folded into the bounded
 /// confirmation timeout; it is no longer an unconditional sleep.
 /// If the target already holds focus, keep focus changes made by the action.
+///
+/// X11 のフォアグラウンド段階（`delivery_mode:"foreground"`）: EWMH の `_NET_ACTIVE_WINDOW` で
+/// `xid` を一時的にアクティブにし、`body`（ウィンドウがフォーカスを持つ間に入力を注入する処理）を
+/// 実行してから、元のアクティブウィンドウに戻す。macOS の `with_foreground_assist` や
+/// Windows のフォアグラウンド切り替えに当たる Linux 版で、既存の [`ewmh_active_window`] /
+/// [`ewmh_activate_window`] を再利用する（`x_server_time` で正しい時刻を付けることで WM の
+/// フォーカス奪取防止を回避する）。
+///
+/// `body` を実行する前に、EWMH のアクティブウィンドウ状態と X11 コアの入力フォーカスツリーの
+/// 両方で切り替わりを確認する。一定時間待つことや `XSetInputFocus` が成功を返すことは、
+/// グローバルな XTest 入力が安全である証拠にはならない。`settle_ms` は互換性のためのヒントとして残し、
+/// 上限付きの確認タイムアウトに組み込む。無条件の sleep ではなくなった。
+/// 対象が最初からフォーカスを持っていた場合は、操作が行ったフォーカス変更をそのまま残す。
+/// 【注意: 実装との差異】この doc コメントは直後の `FOREGROUND_EPOCH`（static）に付いているが、
+/// 内容は下の `with_x11_foreground()` の説明。`FOREGROUND_EPOCH` 自体は意図的なフォアグラウンド化の
+/// 回数を数えるカウンタで、`note_intentional_foreground()` が加算する。focus_guard.rs の
+/// フォーカス保護はこの値の変化を見て「意図的な前面化」を元に戻さないようにしている。
 static FOREGROUND_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn note_intentional_foreground() {
     FOREGROUND_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1667,6 +1774,12 @@ fn x11_focus_is_within(display: *mut x11::xlib::Display, target: x11::xlib::Wind
 /// swap behind `bring_to_front`. Returns the window that was active before, so
 /// the caller can report/inspect it. Best-effort; returns `None` prior on a
 /// headless display.
+///
+/// `xid` をアクティブにし、そのまま残す（元に戻さない）。`bring_to_front` が使う
+/// 永続的なフォアグラウンド切り替え。呼び出し側が報告や確認に使えるよう、直前にアクティブだった
+/// ウィンドウを返す。ベストエフォートで、ヘッドレスのディスプレイでは直前のウィンドウとして `None` を返す。
+/// 【補足】呼び出し元は platform-linux/src/tools/impl_.rs（bring_to_front ツールなど）。
+/// `with_x11_foreground()` が操作後に元へ戻すのに対し、こちらは戻さない点が違う。
 pub fn x11_activate_window_persistent(xid: u64) -> Result<Option<u64>> {
     let display = unsafe { x11::xlib::XOpenDisplay(ptr::null()) };
     if display.is_null() {
@@ -1686,6 +1799,10 @@ pub fn x11_activate_window_persistent(xid: u64) -> Result<Option<u64>> {
         // activation must establish input focus too, just like the bounded
         // foreground rung above, or `bring_to_front` can report success while
         // keyboard focus remains on the previous window.
+        // 一部の WM は `_NET_ACTIVE_WINDOW` を「前面に出すだけ（raise-only）」として扱う。
+        // 永続的なアクティブ化では、上の一時的なフォアグラウンド段階と同じく入力フォーカスも確立しなければ
+        // ならない。そうしないと、キーボードフォーカスが前のウィンドウに残ったまま
+        // `bring_to_front` が成功を報告してしまう。
         let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
         x11::xlib::XSetInputFocus(
             display,
@@ -1811,6 +1928,10 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
     // activate the target on the press. Remember the focus state and hand it
     // back afterwards so parallel drags don't steal it (mutter grabs for the
     // Virtual Core Pointer only, so there the restore is a no-op).
+    // すべてのマスターデバイスに対してボタンをグラブする click-to-focus 型の WM では、
+    // 押下時に対象ウィンドウがアクティブになってしまう。そこでフォーカス状態を記録し、後で
+    // 元に戻すことで、並列ドラッグがフォーカスを奪わないようにする（mutter は Virtual Core Pointer に
+    // 対してしかグラブしないので、mutter では復元しても何も変わらない）。
     let mut saved_focus = save_focus_state(display);
     saved_focus.target_pids = drags
         .iter()
@@ -1860,6 +1981,9 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
         // `send_virtual_pointer_click` for why there is no XI2 shield grab:
         // on this server the grab-and-replay swallowed the press). The press
         // point must not be covered by another toplevel.
+        // 各ドラッグを、それぞれの仮想マスターから直接押下する（XI2 のシールド用グラブを使わない理由は
+        // `send_virtual_pointer_click` を参照。このサーバーではグラブ＋再送で押下が消えてしまった）。
+        // 押下地点がほかのトップレベルウィンドウに覆われていてはならない。
         for item in &active {
             let start = *item.drag.path.first().unwrap_or(&(0, 0));
             if let PointCover::Occluded(occluded) = occluding_window(
@@ -1954,6 +2078,11 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
     // hierarchy hard enough to crash fragile toolkits (LibreOffice VCL); one
     // long-lived pair per session avoids that and is cheaper. The focus is
     // still saved and restored around each gesture.
+    // セッションごとのマスターペアは再利用のため残しておく（end_session、アイドル、起動時の回収で
+    // 解体される）。呼び出しのたびに XI2 マスターを作成・破棄し uinput スレーブをホットプラグすると、
+    // XInput の階層が大きく揺さぶられ、壊れやすいツールキット（LibreOffice VCL）がクラッシュする。
+    // セッションごとに長寿命のペアを一つ持てばそれを避けられ、コストも安い。
+    // フォーカスの保存・復元は、ジェスチャーごとに引き続き行う。
     let _ = drags;
     restore_focus_state(display, &saved_focus);
     unsafe {
@@ -1980,6 +2109,22 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
 /// application) and left the device frozen. Focus is still saved and restored
 /// around the click for WMs that do grab every master device. `button` is an
 /// X button number (1=left, 2=middle, 3=right); `count` >= 1 (2 = double-click).
+///
+/// [`send_parallel_virtual_pointer_drags`] と同じ実入力パイプライン（MPX マスターポインター +
+/// uinput スレーブ）で行う、フォーカスを奪わない単発のポインタークリック。1 つの画面座標での
+/// 押下・解放（`count` > 1 なら短い押下・解放の連続）に絞ったもの。
+///
+/// XInput2 対応ツールキット（GTK3/4、VCL、Qt、Chromium）に**右・中・ダブル**クリック
+/// （および AT-SPI 経由では実行できない左クリック）を届けるのがこの仕組み。これらは合成された
+/// `XSendEvent` のポインターイベントを黙って捨てるので、それ以外の方法ではクリックが効かない。
+/// 座標は画面の絶対座標で、`target_window` は呼び出し側が狙う X11 のトップレベルウィンドウ。
+/// 押下は仮想マスターから直接送り、XI2 のシールド用グラブは使わない。GNOME（mutter）では
+/// click-to-focus 用のパッシブグラブが Virtual Core Pointer にしか設定されないため、2 つ目の
+/// マスターからの押下でウィンドウがアクティブになることはない。WM から押下を隠すつもりだった
+/// グラブ＋再送の「シールド」は、このサーバーではかえって押下を飲み込み（再送した押下がアプリに
+/// 届かなかった）、デバイスを凍結させたままにした。すべてのマスターデバイスをグラブする WM のために、
+/// クリックの前後でフォーカスの保存・復元は引き続き行う。`button` は X のボタン番号
+/// （1=左、2=中、3=右）、`count` は 1 以上（2 = ダブルクリック）。
 #[derive(Clone, Debug)]
 pub struct VirtualPointerClick {
     pub target_window: u64,
@@ -2058,7 +2203,7 @@ impl PopupWindow {
         })
     }
 
-    /// `popup window 12345678 "Edit" (220x340 at 410,220)`.
+    /// `popup window 12345678 "Edit" (220x340 at 410,220)`. （このような人間向けの説明文字列を返す）
     pub fn describe(&self) -> String {
         format!(
             "popup window {}{} ({}x{} at {},{})",
@@ -2316,6 +2461,12 @@ fn intern_atom(display: *mut x11::xlib::Display, name: &str) -> x11::xlib::Atom 
 /// any *other* master keyboard aimed at that client (`IsInterferingGrab`),
 /// so the virtual master keyboard route is silently lost while it is up.
 /// Tooltips / notifications are not grabs and do not count.
+///
+/// `pid` が所有する、マップ済みで最前面の override-redirect ポップアップ（Qt のコンボの
+/// リストや補完候補、GTK/VCL のメニュー）。その裏のツールキットはキーボードのアクティブグラブを
+/// 持っており、X サーバーはそのクライアント宛ての*ほかの*マスターキーボードからのコアキーイベントを
+/// 捨てる（`IsInterferingGrab`）。そのため、ポップアップが出ている間は仮想マスターキーボードの経路が
+/// 黙って失われる。ツールチップや通知はグラブではないので対象外。
 pub fn popup_of_pid(pid: u32) -> Option<PopupWindow> {
     let display = open_display().ok()?;
     let popup = mapped_popups(display)
@@ -2331,6 +2482,9 @@ pub fn popup_of_pid(pid: u32) -> Option<PopupWindow> {
 
 /// `_NET_WM_PID` of the window holding the core keyboard focus, walking up
 /// its X parents (the focus often sits on a child of the client toplevel).
+///
+/// コアキーボードのフォーカスを持つウィンドウの `_NET_WM_PID`。X の親ウィンドウを
+/// たどって調べる（フォーカスはクライアントのトップレベルの子ウィンドウにあることが多いため）。
 pub fn core_focus_owner_pid() -> Option<u32> {
     let display = open_display().ok()?;
     let mut focus: x11::xlib::Window = 0;
@@ -2383,11 +2537,18 @@ pub fn core_focus_owner_pid() -> Option<u32> {
 
 /// Delivery path name for keys sent on the core keyboard while the target's
 /// own popup holds the keyboard grab.
+///
+/// 対象自身のポップアップがキーボードをグラブしている間に、コアキーボードで送ったキーの
+/// 配送経路名（結果の `path` に入る）。
 pub const XTEST_CORE_GRAB_PATH: &str = "xtest_core_grab";
 
 /// A popup of the target pid holds the keyboard grab and the core focus is
 /// not the target's, so no route reaches the target without stealing input
 /// from the focused application; refused before any key was sent.
+///
+/// 対象 pid のポップアップがキーボードをグラブしていて、しかもコアフォーカスが対象のものではない。
+/// この場合、フォーカス中のアプリから入力を奪わずに対象へ届く経路はないので、キーを一つも
+/// 送る前に拒否する（このエラー型を返す）。
 #[derive(Debug, Clone)]
 pub struct PopupKeyboardGrab {
     pub pid: u32,
@@ -2418,6 +2579,14 @@ impl std::error::Error for PopupKeyboardGrab {}
 /// focus change — verified afterwards on the core focus and the active
 /// window. Refused (`PopupKeyboardGrab`) when the core focus belongs to
 /// another pid: then a missing grab would send the keys elsewhere.
+///
+/// 対象自身のポップアップ（`popup`）がキーボードをグラブしている場合のキー送信。X サーバーは
+/// *コア*キーボードをグラブの持ち主、つまり対象自身へ回すので、コアキーボードへの XTest で
+/// フォーカスを変えずに対象へ届く。送信後にコアフォーカスとアクティブウィンドウで確認する。
+/// コアフォーカスが別の pid のものなら拒否する（`PopupKeyboardGrab`）。その状態でグラブが
+/// 外れていたら、キーが別のアプリに送られてしまうからだ。
+/// 【補足】`send` は実際にキーを送るクロージャ（Java の Supplier 的な関数オブジェクト）。
+/// 【推測】現時点でリポジトリ内に直接の呼び出し元は見当たらず、公開 API として残されている。
 pub fn send_keys_under_popup_grab(
     pid: u32,
     popup: PopupWindow,
@@ -2859,6 +3028,12 @@ fn pointer_effect(
 /// Land a discrete click via the MPX real-input pipeline (see
 /// [`VirtualPointerClick`]). Refuses with [`TargetOccluded`] when another
 /// toplevel covers the point. Returns the post-checks the tool reports.
+///
+/// MPX の実入力パイプラインで単発クリックを行う（[`VirtualPointerClick`] を参照）。
+/// ほかのトップレベルウィンドウがその地点を覆っていれば [`TargetOccluded`] で拒否する。
+/// ツールが報告する事後チェックの結果を返す。
+/// 【注意: 実装との差異】この関数自体は `Result<()>` を返し事後チェック結果は捨てている。
+/// 結果（`PointerEffect`）が欲しい場合は下の `send_virtual_pointer_click_report()` を使う。
 pub fn send_virtual_pointer_click(cursor_id: &str, click: &VirtualPointerClick) -> Result<()> {
     send_virtual_pointer_click_report(cursor_id, click).map(|_| ())
 }
@@ -2898,6 +3073,8 @@ pub fn send_virtual_pointer_click_report(
         let count = click.count.max(1);
         // A device left frozen by an earlier synchronous grab (a WM that never
         // replayed) would queue this press forever.
+        // 以前の同期グラブで凍結されたままのデバイス（再送しなかった WM が原因）だと、
+        // この押下が永遠にキューに溜まってしまうので、先に解凍しておく。
         thaw_device(display, ids.pointer_id);
         warp_master_pointer(display, ids, click.x, click.y)?;
         let (press_ms, gap_ms) = click_cadence();
@@ -2928,6 +3105,9 @@ pub fn send_virtual_pointer_click_report(
         // Never leave the button held: a stuck Button1 on the virtual master
         // sets bit 8 of the core modifier state (Orca's modifier), so every
         // later virtual-keyboard chord would open Orca's preferences.
+        // ボタンを押したままにしない: 仮想マスター上で Button1 が押されたままになると、
+        // コアの修飾キー状態のビット 8（スクリーンリーダー Orca の修飾キー）が立ち、以後の仮想キーボードの
+        // 同時押し（chord）がすべて Orca の設定画面を開いてしまう。そのため、失敗時も必ず解放を試みる。
         release_button_best_effort(&device, click.button);
         train?;
         let mut effect = pointer_effect(display, &saved_focus, click.x, click.y);
@@ -2946,6 +3126,10 @@ pub fn send_virtual_pointer_click_report(
 /// `path[0]`, glide through the waypoints, release at the end. Same delivery
 /// rules as [`send_virtual_pointer_click`] (no shield grab, occlusion refusal
 /// at the press point, focus saved and restored).
+///
+/// セッションの仮想マスターポインターで行う、押したままの 1 回のドラッグ。`path[0]` で押し、
+/// 経由点をなめらかに通って、終点で離す。配送の規則は [`send_virtual_pointer_click`] と同じ
+/// （シールド用グラブなし、押下地点が覆われていれば拒否、フォーカスを保存・復元）。
 pub fn send_virtual_pointer_drag(
     cursor_id: &str,
     drag: &VirtualPointerDrag,
@@ -3052,6 +3236,13 @@ pub fn send_virtual_pointer_drag(
 /// `XSendEvent`s are dropped. `x`,`y` are the screen point to scroll over (the
 /// scroll lands on whatever window owns that pixel under our master pointer);
 /// `ticks` is a signed detent count (+up / +right per evdev convention).
+///
+/// MPX マスターポインター + uinput スレーブで行う、フォーカスを奪わない単発スクロール。
+/// クリックと違いシールド用グラブは不要（WM はホイール入力でフォーカスを移さない）。libinput は
+/// 送出した REL_WHEEL/REL_HWHEEL のノッチ（detent）を GTK が受け取る XI2 スムーズスクロールに変換する。
+/// 合成した Button4〜7 の `XSendEvent` は GTK では捨てられる。`x`,`y` はスクロールする画面上の点
+/// （マスターポインターの下でその画素を持つウィンドウにスクロールが届く）。
+/// `ticks` は符号付きのノッチ数（evdev の慣例どおり、正の値が上 / 右）。
 #[derive(Clone, Debug)]
 pub struct VirtualPointerScroll {
     pub target_window: u64,
@@ -3065,6 +3256,12 @@ pub struct VirtualPointerScroll {
 /// [`VirtualPointerScroll`]). Warps the dedicated master pointer over the target
 /// point, then emits `|ticks|` wheel detents on the uinput slave. The master is
 /// torn down and focus restored on exit, matching the click/drag paths.
+///
+/// MPX の実入力パイプラインで単発スクロールを行う（[`VirtualPointerScroll`] を参照）。
+/// 専用のマスターポインターを対象地点へワープさせ、uinput スレーブで `|ticks|` 回のホイールノッチを送る。
+/// 終了時にはクリック/ドラッグと同様、マスターを解体してフォーカスを復元する。
+/// 【注意: 実装との差異】実装ではマスターペアは解体せず再利用のため保持している
+/// （関数末尾の `let _ = cursor_id;` のコメント参照）。復元するのはフォーカスだけ。
 pub fn send_virtual_pointer_scroll(cursor_id: &str, scroll: &VirtualPointerScroll) -> Result<()> {
     let _op = mpx_op_guard(cursor_id);
     let display = open_display()?;
@@ -3311,6 +3508,9 @@ fn resolve_click_event_target(
     // example). Route the complete synthetic click to that same client-owned
     // window: splitting release onto a different geometric leaf does not form a
     // coherent toolkit click sequence.
+    // ボタンのバインドは ButtonPress だけを選択していることが多い（Tk の <Button-1> がその例）。
+    // 合成クリック全体（押下と解放）を、そのクライアントが所有する同じウィンドウへ送る。解放だけを
+    // 幾何的に別の末端ウィンドウへ分けると、ツールキットから見て一貫したクリック操作にならない。
     let target = click_event_target(&path);
     build_event_target(conn, xid, x, y, target.0, target.1, target.2)
 }
@@ -3327,6 +3527,8 @@ fn button_state_mask(button: u8) -> KeyButMask {
 }
 
 /// Open an authenticated X11 connection. XWayland X11 applications use the same path.
+///
+/// 認証済みの X11 接続を開く。XWayland 上の X11 アプリも同じ経路を使う。
 fn connect_x11_for_input() -> Result<(RustConnection, usize)> {
     crate::require_x11()?;
     RustConnection::connect(None).map_err(|e| {
@@ -3340,6 +3542,10 @@ fn connect_x11_for_input() -> Result<(RustConnection, usize)> {
 /// Send a synthetic FocusIn event to a window without changing the actual X11 input focus.
 /// This can trigger toolkit-level focus handlers (e.g., Qt5's AT-SPI bridge) without
 /// moving the window manager's active window. Use with send_focus_out to restore state.
+///
+/// 実際の X11 入力フォーカスを変えずに、合成した FocusIn イベントをウィンドウへ送る。
+/// これにより、WM のアクティブウィンドウを動かさずにツールキット側のフォーカス処理
+/// （例: Qt5 の AT-SPI ブリッジ）を起動できる。状態を戻すには send_focus_out と組み合わせて使う。
 pub fn send_focus_in(xid: u64) -> Result<()> {
     let (conn, _) = connect_x11_for_input()?;
     let window = xid as u32;
@@ -3357,7 +3563,7 @@ pub fn send_focus_in(xid: u64) -> Result<()> {
     Ok(())
 }
 
-/// Send a synthetic FocusOut event to restore focus state after send_focus_in.
+/// Send a synthetic FocusOut event to restore focus state after send_focus_in. （send_focus_in の後、合成した FocusOut イベントを送ってフォーカス状態を戻す）
 pub fn send_focus_out(xid: u64) -> Result<()> {
     let (conn, screen_num) = connect_x11_for_input()?;
     let window = xid as u32;
@@ -3389,6 +3595,12 @@ pub fn send_focus_out(xid: u64) -> Result<()> {
 /// synthetic events is dropped. A bare flush is not enough: the server may
 /// discard the tail of a client's request stream when the connection closes,
 /// which drops the last key or button event (observed under Xvfb).
+///
+/// 合成イベントを送った短命の接続を閉じる前に、X サーバーと 1 往復しておく。
+/// フラッシュだけでは不十分: 接続を閉じるとサーバーがクライアントの要求ストリームの末尾を
+/// 捨てることがあり、最後のキーやボタンのイベントが失われる（Xvfb で確認済み）。
+/// 【補足】`get_input_focus()` は副作用のない問い合わせで、その応答を待つことで、先に送った
+/// すべての要求がサーバーで処理済みになったことを保証する（同期点として使っている）。
 fn settle_synthetic_events(conn: &RustConnection) {
     if let Ok(cookie) = conn.get_input_focus() {
         let _ = cookie.reply();
@@ -3674,6 +3886,9 @@ pub fn send_type_text(xid: u64, text: &str) -> Result<()> {
 /// Type a string with an additional `inter_char_ms` delay between each character.
 ///
 /// 各文字の間に追加の `inter_char_ms` の待機を挟んで文字列を入力する。
+/// 【注意: 実装との差異】この doc コメントは `send_type_text_with_delay()` の説明だが、
+/// 実際には `keysym_for_char()` に付いている。`keysym_for_char()` は文字をキーシンボルに変換する
+/// （改行→Return 0xff0d、タブ→Tab 0xff09、Latin-1 はそのまま、それ以外の Unicode は 0x0100_0000 + コードポイント）。
 fn keysym_for_char(ch: char) -> u32 {
     match ch {
         '\n' | '\r' => 0xff0d,
@@ -3682,6 +3897,16 @@ fn keysym_for_char(ch: char) -> u32 {
         c => 0x0100_0000 | c as u32,
     }
 }
+// 【補足】テキスト入力の「事前チェック付き」共通処理。手順:
+//   1. 全文字を先にキーコード（＋Shift 要否）へ解決する。キーマップに無い文字は `remap` で
+//      空きキーコードを借りる（同じ文字は 2 回目以降再利用）。ここで 1 つでも失敗したら
+//      1 文字も送らずに "typed 0 of N characters" エラーで終わる（中途半端な入力を防ぐ）。
+//   2. 解決済みのキーを順に `send` で送る。
+//   3. 成否にかかわらず `finish`（相手クライアントがキューを処理し終えるまで待つバリア）を呼ぶ。
+//   4. 1 文字でも送った後のエラーは「配送未確認（unconfirmed）」として印を付ける。
+//   5. 借りたキーコードのガードを返し、呼び出し側が drop したときに元のキーマップへ戻る。
+// `remap` / `send` / `finish` をクロージャで受け取るのは、X サーバーなしでテストするため
+// （key_name_alias_tests を参照）。`<G>` はガードの型を呼び出し側に任せるジェネリクス。
 fn type_text_with_preflight<G>(
     text: &str,
     keymap: &GetKeyboardMappingReply,
@@ -3830,6 +4055,15 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
 /// that exposes no AT-SPI EditableText interface to fill. There is no window
 /// argument because XTest always delivers to the focused window; the caller
 /// focuses the target by clicking it first. `\n`/`\t` map to Return/Tab.
+///
+/// XTest 拡張を使い、現在 X のキーボードフォーカスを持つウィンドウへ `text` を入力する。
+/// [`send_type_text`]（合成 XSendEvent。GTK/Qt はキー入力では黙って捨てる）と違い、XTest は
+/// *本物の*入力イベントを注入するので、AT-SPI の EditableText インターフェースを持たない
+/// フォーカス中のウィジェット（表計算のセル、端末、キャンバスなど）にも実際に届く。XTest は常に
+/// フォーカス中のウィンドウへ配送するのでウィンドウ引数はない。呼び出し側が先に対象をクリックして
+/// フォーカスさせる。`\n`/`\t` は Return/Tab キーに対応させる。
+/// 【補足】`KEYMAP_LOCK` はキーマップ（キーコード⇔キーシンボル対応）を一時的に書き換える処理同士が
+/// 衝突しないよう、プロセス全体で直列化するためのロック。
 pub fn send_type_text_xtest(text: &str) -> Result<()> {
     let _keymap = KEYMAP_LOCK
         .lock()
@@ -3895,6 +4129,20 @@ pub fn send_type_text_xtest(text: &str) -> Result<()> {
 /// modifier map, so the modifier mask actually engages. Sparse/headless keymaps
 /// that lack a keysym borrow a spare keycode (xdotool-style) via
 /// [`keycode_for_keysym`]; the returned guards restore the map on drop.
+///
+/// 名前付きのキー（修飾キーは任意）を、XTest 拡張で X のキーボードフォーカスを持つウィンドウへ押す。
+/// [`send_key`] の実入力版。XTest のイベントは物理入力と区別できないため GTK/Qt/Chromium/Firefox も
+/// 受け付けるが、[`send_key`] の合成 `XSendEvent` 経路はこれらのツールキットが黙って捨てる
+/// （`send_event` フラグを確認しているため）。`foreground` 配送段階が使い、先に対象をアクティブに
+/// するので、フォーカス宛ての XTest が意図したウィジェットに届く。
+///
+/// 修飾キー（例: `["ctrl"]`、`["ctrl","shift"]`）はキーの前に押し、後に離す。修飾キー名は
+/// キーシンボル（Control_L/Shift_L/Alt_L/Super_L）に、さらにサーバーの修飾キーマップに含まれる
+/// キーコードに解決するので、修飾マスクが実際に効く。疎な（ヘッドレスなどの）キーマップに
+/// キーシンボルがなければ、[`keycode_for_keysym`] で空きキーコードを借りる（xdotool 方式）。
+/// 返されるガードが drop 時にキーマップを元に戻す。
+/// 【補足】Rust の「ガード」は Java の try-with-resources に近い。スコープを抜けて値が破棄
+/// （drop）されるときに後始末が自動で走る。
 pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     let _keymap = KEYMAP_LOCK
         .lock()
@@ -4003,6 +4251,12 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
         // deliver when the connection stays alive but vanish from this short-lived
         // one — pointer events (send_click_xtest_desktop) survive, keyboard events do
         // not. Unconditional (previously only ran for spare-keycode remaps).
+        // サーバーと 1 往復し、この関数が戻って短命の接続を閉じる前に、注入した XTEST のキーイベントを
+        // サーバーに実際に処理（配送）させる。`flush()` は要求をソケットに書き込むだけで、応答を伴う要求が
+        // 後に続かないと、サーバーが KeyPress/KeyRelease をフォーカス中のウィンドウに回す前に接続が閉じ、
+        // イベントが失われることがある。Xtigervnc で確認: 同じ `xtest_fake_input` 呼び出しでも、接続が
+        // 生きていれば届くが、この短命の接続では消える。ポインターイベント（send_click_xtest_desktop）は
+        // 残るが、キーボードイベントは残らない。無条件に実行する（以前は空きキーコードの再割り当て時のみだった）。
         conn.get_input_focus()?.reply()?;
         if let Some(barrier) = &barrier {
             barrier.wait()?;
@@ -4024,12 +4278,25 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
 /// but it is exactly what desktop scope wants: the agent has located the target
 /// by vision on the whole screen and issues a real screen-absolute pointer
 /// click. `button` is an X button number (1=left, 2=middle, 3=right).
+///
+/// XTest 拡張による画面絶対座標でのクリック。デスクトップを対象にしたフォアグラウンドクリック。
+/// 実ポインターを `(x, y)` へワープし、そこで本物のボタン押下・解放を注入するので、イベントは
+/// その画面画素を持つウィンドウに届く（Windows の `WindowFromPoint` や macOS のグローバル HID
+/// `CGEvent` によるデスクトップクリックに相当する Linux 版）。
+///
+/// XTest がフォーカス中/ポインター下のウィンドウに配送することこそ、上の*バックグラウンド*経路が
+/// 代わりに `XSendEvent` を使う理由（モジュール冒頭を参照）。しかしデスクトップ対象ではまさにそれが
+/// 望ましい。エージェントは画面全体を画像で見て対象の位置を特定し、本物の画面絶対座標の
+/// ポインタークリックを行うからだ。`button` は X のボタン番号（1=左、2=中、3=右）。
 pub fn send_click_xtest_desktop(x: i32, y: i32, button: u8, count: usize) -> Result<()> {
     send_click_xtest_desktop_with_modifiers(x, y, button, count, &[])
 }
 
 /// Real XTest click with physical modifier down/up transitions around the
 /// pointer gesture. Used only after the caller selected foreground delivery.
+///
+/// ポインター操作の前後で、修飾キーの物理的な押下/解放を伴う本物の XTest クリック。
+/// 呼び出し側がフォアグラウンド配送を選んだ後にだけ使う。
 pub fn send_click_xtest_desktop_with_modifiers(
     x: i32,
     y: i32,
@@ -4067,6 +4334,8 @@ pub fn send_click_xtest_desktop_with_modifiers(
         }
         // Absolute pointer warp (MotionNotify, detail=0 => absolute) so the
         // button events that follow are delivered at (x, y).
+        // 絶対座標でのポインターワープ（MotionNotify、detail=0 なら絶対座標）。
+        // 続くボタンイベントが (x, y) で配送されるようにする。
         conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0)?;
         let count = count.max(1);
         for click_index in 0..count {
@@ -4117,6 +4386,9 @@ pub fn send_click_xtest_desktop_with_modifiers(
     // short-lived connection drops. Pointer events happened to survive the close
     // under Xtigervnc where keyboard events did not (see send_key_xtest), but make
     // it explicit so the desktop click is reliable across X servers too.
+    // サーバーと 1 往復し、短命の接続が閉じる前にワープとボタンのイベントを処理させる。
+    // Xtigervnc ではキーボードイベントと違いポインターイベントはたまたま接続を閉じても残ったが
+    // （send_key_xtest を参照）、どの X サーバーでもデスクトップクリックが確実になるよう明示的に行う。
     let _ = conn.get_input_focus()?.reply();
     drop(guards);
     gesture_result?;
@@ -4169,6 +4441,10 @@ pub fn send_scroll_xtest_desktop(x: i32, y: i32, direction: &str, amount: usize)
 /// Screen-absolute drag via XTest. The caller activates the target first; XTest
 /// then supplies one real press, interpolated pointer motion, and one release.
 /// This is the foreground counterpart to the window-addressed XSendEvent drag.
+///
+/// XTest による画面絶対座標でのドラッグ。呼び出し側が先に対象をアクティブにし、XTest が
+/// 本物の押下 1 回、補間したポインター移動、解放 1 回を送る。ウィンドウ宛ての XSendEvent による
+/// ドラッグのフォアグラウンド版。
 pub fn send_drag_xtest_desktop(
     from_x: i32,
     from_y: i32,
@@ -4291,6 +4567,10 @@ pub fn send_key(xid: u64, key: &str, modifiers: &[&str]) -> Result<()> {
 /// activating the window. Coordinate keyboard actions use this so embedded
 /// Chromium renderers receive the event on their input surface rather than on
 /// the native top-level wrapper.
+///
+/// ウィンドウをアクティブにせず、ウィンドウ内座標にある最も深い子ウィンドウへ名前付きのキーを送る。
+/// 座標付きのキーボード操作はこれを使う。埋め込まれた Chromium のレンダラーが、ネイティブの
+/// トップレベルのラッパーではなく、自分の入力面でイベントを受け取れるようにするため。
 pub fn send_key_at(xid: u64, x: i32, y: i32, key: &str, modifiers: &[&str]) -> Result<()> {
     send_key_to_target(xid, Some((x, y)), key, modifiers)
 }
@@ -4316,6 +4596,10 @@ fn send_key_to_target(
     // — historically this failed with "Keysym 0x.. not in keyboard map".
     // `keycode_for_keysym` instead borrows a spare keycode and hands back a guard
     // that restores the original mapping once the event has been delivered.
+    // 名前付きのキーをキーシンボル（keysym）に、さらにキーコード（keycode）に解決する。疎な、または
+    // ヘッドレスのキーマップ（例: 最小構成の Xwayland :0）では、キーシンボルに対応するキーコードが
+    // まったくないことがある。以前はここで "Keysym 0x.. not in keyboard map" エラーになっていた。
+    // 代わりに `keycode_for_keysym` が空きキーコードを借り、イベント配送後に元の対応へ戻すガードを返す。
     let keysym = key_name_to_keysym(key)?;
     let mut mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
     let requested = std::iter::once(key)
@@ -4330,6 +4614,9 @@ fn send_key_to_target(
     // modifier transitions as part of the background chord so web handlers see
     // the same ordered sequence as physical input without activating the
     // target window.
+    // XSendEvent の state マスクは 1 つのキーイベントの修飾キーを表すだけで、それだけでは Chromium の
+    // 内部の修飾キー状態は更新されない。そこで修飾キーの押下/解放もバックグラウンドの同時押しの一部として
+    // 送り、Web のハンドラーが物理入力と同じ順序のイベント列を、対象ウィンドウをアクティブにせずに見られるようにする。
     let mut remap_guards = Vec::new();
     let mut modifier_keycodes = Vec::new();
     for modifier in modifiers {
@@ -4505,6 +4792,10 @@ mod key_name_alias_tests {
         GetKeyboardMappingReply,
     };
 
+    // 【補足】事前チェック（preflight）で失敗したら 1 文字も送らないことを検証する。
+    // キーマップに 'a'/'A' しかなく、空きキーコードの確保（remap クロージャ）も必ず失敗させる。
+    // 未対応文字「約」が先頭・末尾・途中のどこにあっても、イベントは 0 件、対象テキストは不変で、
+    // エラーは "typed 0 of 3 characters" で始まる。途中まで入力されて中途半端な状態になるのを防ぐための保証。
     #[test]
     fn text_preflight_failure_leaves_target_and_events_unchanged() {
         let mapping = GetKeyboardMappingReply {
@@ -4535,6 +4826,10 @@ mod key_name_alias_tests {
         }
     }
 
+    // 【補足】未対応の文字が複数種類あるとき、種類ごとに空きキーコードが 1 つずつ必要なことを検証する。
+    // 空きは 1 つ（keysyms の後半 0,0）しかないので「你」は確保できるが「好」で失敗し、
+    // エラーに「2 個の空きキーコードが必要」と失敗したキーシンボルが含まれ、何も送られないこと。
+    // remap には本物の `reserve_spare_keycode` を使い、サーバー書き込み部分（bind）だけを何もしない関数に差し替えている。
     #[test]
     fn text_preflight_requires_a_spare_for_each_distinct_unmapped_character() {
         let mapping = GetKeyboardMappingReply {
@@ -4576,6 +4871,11 @@ mod key_name_alias_tests {
 
     struct Restore<'a>(&'a std::cell::Cell<usize>);
 
+    // 【補足】途中まで送った後のエラーは「配送未確認（unconfirmed）」として区別されることを検証する。
+    // 表の各行は (何文字目の送信で失敗させるか, 終了処理 finish を失敗させるか, unconfirmed になるべきか)。
+    // 1 文字も送っていなければ通常のエラー、1 文字でも送っていれば unconfirmed。どの場合も finish
+    // （クライアントのキュー処理待ちのバリア）は必ず呼ばれる。呼び出し側はこの区別で、再試行してよいか
+    // （二重入力の恐れがないか）を判断する。
     #[test]
     fn text_preflight_marks_errors_after_a_sent_prefix_as_unconfirmed() {
         let mapping = GetKeyboardMappingReply {
@@ -4627,6 +4927,10 @@ mod key_name_alias_tests {
         }
     }
 
+    // 【補足】成功・失敗どちらでも、借りた空きキーコードがすべて元に戻されることを検証する。
+    // `Restore` は drop されると復元回数を数えるテスト用ガード（上で定義）。各ケースで復元は 2 回
+    // （空きキーコードは 2 つ）で、しかも finish（キュー処理待ち）より前に復元してはならない
+    // （finish 内で restored==0 を確認）。早く戻すと、まだ処理されていないキーが別の文字に化けるため。
     #[test]
     fn text_preflight_restores_every_remap_after_success_and_failure() {
         let mapping = GetKeyboardMappingReply {
@@ -4675,6 +4979,9 @@ mod key_name_alias_tests {
         }
     }
 
+    // 【補足】入力順と Shift の有無が保たれ、同じ文字の割り当て直しが再利用されることを検証する。
+    // "aA你好你" では a→(8,非Shift)、A→(8,Shift)、你/好 は空きキーコード 10/9 を借り（上位から使う）、
+    // 2 回目の「你」は再利用されるので remap 呼び出しは 2 回だけ。
     #[test]
     fn text_preflight_preserves_shift_order_and_reuses_remaps() {
         let mapping = GetKeyboardMappingReply {
@@ -4710,6 +5017,10 @@ mod key_name_alias_tests {
         );
     }
 
+    // 【補足】1 キーコードあたり 4 列のキーマップで、3 列目（グループ 2）にある 'b' は
+    // `char_to_keycode_shift`（1・2 列目しか見ない）では解決できず、remap に回ることを検証する。
+    // remap に渡される対応表に 'b' が残っている（3 列目に記号のあるキーを空きとして潰していない）ことも確認し、
+    // 'a'/'A' は通常どおり keycode 8 の非 Shift / Shift として送られること。
     #[test]
     fn text_preflight_preserves_keys_with_symbols_in_later_columns() {
         let mapping = GetKeyboardMappingReply {
@@ -4736,6 +5047,8 @@ mod key_name_alias_tests {
         assert_eq!(events, [(8, false), (8, true), (8, false)]);
     }
 
+    // 【補足】キーマップの 2 列目（Shift 列）にある文字は Shift 必要、1 列目の文字は不要と判定されることを検証する。
+    // US 配列風に keycode 43 = h/H、keycode 11 = 2/@ を設定して `char_to_keycode_shift` を確認する。
     #[test]
     fn shifted_column_glyphs_need_shift_and_base_glyphs_do_not() {
         let per = 2usize;
@@ -4765,6 +5078,7 @@ mod key_name_alias_tests {
         }
     }
 
+    // 【補足】LLM（エージェント）がよく使うキー名の別名表記が、期待どおりの X11 キーシンボルに解決されることを検証する。
     #[test]
     fn common_key_name_aliases_resolve_to_the_expected_keysym() {
         // Page_Up / Page_Down: the underscore form is the literal X11 keysym
@@ -4801,6 +5115,13 @@ mod key_name_alias_tests {
 /// Xwayland). On drop it reinstates the keycode's original keysyms so the
 /// server's mapping is left exactly as we found it. The remap goes through
 /// `XChangeKeyboardMapping` on a spare keycode.
+///
+/// 現在の X キーボードマップにないキーシンボルを載せるため、*一時的に*割り当て直したキーコード
+/// （最小構成の Xwayland のような疎な/ヘッドレスのキーマップで使う）。drop 時にそのキーコードの
+/// 元のキーシンボルを戻し、サーバーの対応表を見つけたときのまま残す。割り当て直しは空きキーコードに
+/// 対する `XChangeKeyboardMapping` で行う。
+/// 【補足】`<'a>` はライフタイム引数で、この構造体が借りている接続 `conn` より長生きしないことを
+/// コンパイラに保証させる（Java には無い概念。参照の有効期間を型で表す）。
 pub(crate) struct RemappedKeycode<'a> {
     conn: &'a RustConnection,
     keycode: u8,
@@ -4822,6 +5143,11 @@ impl Drop for RemappedKeycode<'_> {
 
 /// Reserve a fully unused keycode for `keysym`, calling `bind` before updating
 /// the local mapping. Returns the keycode and the value produced by `bind`.
+///
+/// `keysym` 用に完全に未使用のキーコードを確保する。ローカルの対応表を更新する前に `bind` を呼ぶ。
+/// キーコードと `bind` が返した値を返す。
+/// 【補足】`bind` を外から渡す形にしているのは、実際にサーバーへ書き込む処理（本番）と、
+/// 記録するだけの処理（テスト）を差し替えられるようにするため。
 fn reserve_spare_keycode<G>(
     mapping: &mut GetKeyboardMappingReply,
     keysym: u32,
@@ -4835,6 +5161,9 @@ fn reserve_spare_keycode<G>(
     // Find a keycode whose every keysym slot is NoSymbol (0) — i.e. completely
     // unused — so borrowing it cannot clobber a real key. Scan high-to-low:
     // high keycodes are far likelier to be free than the low, populated ones.
+    // すべてのキーシンボル欄が NoSymbol（0）、つまり完全に未使用のキーコードを探す。これなら借りても
+    // 実在のキーを上書きしない。上位から下位へ走査する: 番号の大きいキーコードの方が、割り当て済みの
+    // 小さい番号より空いている可能性がはるかに高い。
     let spare = mapping
         .keysyms
         .chunks(per)
@@ -4847,6 +5176,9 @@ fn reserve_spare_keycode<G>(
     // Snapshot the original keysyms (all NoSymbol, but capture them so restore is
     // exact regardless), then bind the requested keysym across every column of
     // the borrowed keycode so it resolves irrespective of modifier state/group.
+    // 元のキーシンボル（すべて NoSymbol だが、復元を確実に正確にするため記録しておく）を控えてから、
+    // 借りたキーコードの全列に要求されたキーシンボルを割り当てる。これで修飾キーの状態やグループに
+    // 関係なく、そのキーシンボルとして解決される。
     let idx = (spare as usize - 8) * per;
     let original_keysyms = mapping.keysyms[idx..idx + per].to_vec();
     let new_keysyms = vec![keysym; per];
@@ -4860,6 +5192,12 @@ fn reserve_spare_keycode<G>(
 /// sparse headless keymaps like a minimal Xwayland) it borrows a spare keycode
 /// and remaps it, returning a guard that restores the original mapping on drop.
 /// The guard is `None` when the keysym was already present (no cleanup needed).
+///
+/// `keysym` を合成キーイベントで使えるキーコードに解決する。まず既存のキーボード対応表を走査し、
+/// そのキーシンボルを出すキーコードがなければ（最小構成の Xwayland のような疎なヘッドレスの
+/// キーマップではよくある）空きキーコードを借りて割り当て直し、drop 時に元の対応表へ戻すガードを返す。
+/// キーシンボルが最初からあった場合、ガードは `None`（後始末不要）。
+/// 【補足】`Option<T>` は Java の Optional に相当し、`None` が「値なし」を表す。
 fn keycode_for_keysym<'a>(
     conn: &'a RustConnection,
     mapping: &mut GetKeyboardMappingReply,
@@ -4875,7 +5213,7 @@ fn keycode_for_keysym<'a>(
         }
     }
 
-    // Not in the map — fall back to remapping a spare keycode.
+    // Not in the map — fall back to remapping a spare keycode. （対応表にない。空きキーコードの割り当て直しにフォールバックする）
     let (keycode, guard) = reserve_spare_keycode(mapping, keysym, |spare, per, original, new| {
         conn.change_keyboard_mapping(1, spare, per, new)?;
         let guard = RemappedKeycode {
@@ -4912,6 +5250,11 @@ fn modifiers_to_state(modifiers: &[&str]) -> KeyButMask {
 /// app to have registered itself with a known name via `tk appname <name>`.
 /// Returns Ok(true) if text was sent, Ok(false) if the target isn't reachable
 /// (not a Tk app or `wish` unavailable), Err on a send failure.
+///
+/// Tk の `send` コマンドで Tk ウィンドウへテキストを注入する。フォーカスを使わない書き込みのための
+/// Tk 専用の手段（Tk には AT-SPI ブリッジがない）。対象アプリが `tk appname <name>` で既知の名前を
+/// 登録している必要がある。送信できれば Ok(true)、対象に届かなければ（Tk アプリでない、または
+/// `wish` がない）Ok(false)、送信に失敗したら Err を返す。
 pub fn inject_tk_send(text: &str) -> Result<bool> {
     use std::io::Write;
 
@@ -4919,6 +5262,9 @@ pub fn inject_tk_send(text: &str) -> Result<bool> {
     // Tcl's `send` command: `send <target-app-name> <tcl-command>`.
     // We target "cua-tk-target" (the name the test app registers with) and
     // insert at the entry widget's current cursor position.
+    // Tcl に安全に埋め込めるようテキストをエスケープする（リテラル文字列には波括弧を使う）。
+    // Tcl の `send` コマンドの形式: `send <対象アプリ名> <Tcl コマンド>`。
+    // 対象は "cua-tk-target"（テスト用アプリが登録する名前）で、entry ウィジェットの現在のカーソル位置に挿入する。
     let tcl_text = text
         .replace("\\", "\\\\")
         .replace("{", "\\{")
@@ -4933,6 +5279,14 @@ pub fn inject_tk_send(text: &str) -> Result<bool> {
     //      event loop stays live to fire the timer, then `vwait` on a flag.
     //   2. A Rust-level wall-clock kill below, so even a totally wedged wish
     //      (e.g. blocked before reaching the event loop) can't hang the driver.
+    // Tk の `send` は同期的で、*対象*側の Tcl イベントループが要求を処理して応答するまで送信側を
+    // ブロックする。対象が固まっていたり、X サーバーが `send` を拒否したりすると（SECURITY 拡張や
+    // xauth の不一致）、永久にブロックしうる。これを 2 つの方法で防ぐ:
+    //   1. Tcl レベルの `after` タイマー。時間内に送信が終わらなければ wish を強制終了させる。書き込みは
+    //      `send -async` で行い、ローカルのイベントループを生かしてタイマーを発火できるようにしたうえで、
+    //      フラグを `vwait` で待つ。
+    //   2. 下の Rust 側の実時間による強制終了。wish が完全に固まっていても（例: イベントループに
+    //      到達する前にブロック）ドライバーがハングしない。
     let tcl_script = format!(
         r#"set ::done 0
 set ::rc 0
@@ -4953,6 +5307,7 @@ exit 0"#,
 
     // Try to spawn wish (Tk's shell). If it's not available, this isn't a
     // Tk-based environment and we should fall back to XSendEvent.
+    // wish（Tk のシェル）の起動を試みる。使えなければ Tk ベースの環境ではないので、XSendEvent にフォールバックする。
     let mut child = match std::process::Command::new("wish")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -4974,6 +5329,9 @@ exit 0"#,
     // Wall-clock backstop: poll for exit and hard-kill if wish overruns the
     // deadline. Guarantees the driver task can never hang on a blocked Tk send,
     // regardless of whether the Tcl-level timer fired.
+    // 実時間による最後の安全策: 終了をポーリングし、wish が期限（15 秒）を超えたら強制終了する。
+    // Tcl レベルのタイマーが発火したかどうかに関係なく、ブロックした Tk の send でドライバーのタスクが
+    // ハングしないことを保証する。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         match child.try_wait()? {
@@ -4988,6 +5346,8 @@ exit 0"#,
                 }
                 // Target not registered or send timed out → not a usable Tk
                 // target; let the caller fall back to XSendEvent.
+                // 対象が登録されていない、または send がタイムアウトした → 使える Tk の対象ではない。
+                // 呼び出し側に XSendEvent へフォールバックさせる（Ok(false) を返す）。
                 if stderr.contains("application named")
                     || stderr.contains("no registered")
                     || stderr.contains("timed out")
@@ -5027,6 +5387,14 @@ mod path_tests {
     /// exclusive and not reentrant-by-accident: a second `mpx_op_guard` call
     /// blocks until the first is dropped, exactly the property the handler
     /// swap needs to be race-free.
+    ///
+    /// `XSetErrorHandler` の差し替え競合に対する回帰テスト: MPX 操作がエラーハンドラーを差し替えている
+    /// 最中に、プロセス全体で共有される X11 エラーハンドラーを差し替えうる呼び出し元
+    /// （`send_virtual_pointer_*`、`deliver`、そして新たに `x11_activate_window_persistent`）は、
+    /// すべて先に `MPX_OP_LOCK` を取らなければならない。このテストは X11 には触れない（CI に
+    /// ディスプレイがない）が、ロック自体が排他的で、うっかり再入可能になっていないことを確かめる。
+    /// つまり 2 回目の `mpx_op_guard` 呼び出しは 1 回目のガードが破棄されるまでブロックする。
+    /// これがハンドラー差し替えを競合なしにするために必要な性質。
     #[test]
     fn mpx_op_guard_is_mutually_exclusive() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -5052,6 +5420,10 @@ mod path_tests {
         assert!(entered_second.load(Ordering::SeqCst));
     }
 
+    // 【補足】以下 3 つは合成クリックの送り先選び（`click_event_target`）のテスト。path は
+    // （ウィンドウ ID, そのウィンドウ内の x, y, そのウィンドウが選択しているイベントマスク）を外側→内側の順に並べたもの。
+    // このケース: 押下だけを選択する 11 と解放だけを選択する 12 がある場合、押下を受けるウィンドウ 11 に
+    // 解放も送る（押下と解放を別ウィンドウへ分けない）。
     #[test]
     fn synthetic_click_keeps_release_on_press_recipient() {
         let path = [
@@ -5068,6 +5440,7 @@ mod path_tests {
         assert_eq!(click_event_target(&path), (11, 24, 30));
     }
 
+    // 【補足】押下・解放の両方を選択している最も深いウィンドウ（11）が選ばれ、何も選択していない 12 は無視されることを検証する。
     #[test]
     fn synthetic_click_uses_deepest_common_target_for_both_events() {
         let path = [
@@ -5089,6 +5462,8 @@ mod path_tests {
         assert_eq!(click_event_target(&path), (11, 24, 30));
     }
 
+    // 【補足】内側のウィンドウが何も選択していなければ、選択している外側（10）にフォールバックし、
+    // そのウィンドウ内の座標（394, 220）がそのまま使われることを検証する。
     #[test]
     fn synthetic_click_preserves_recipient_local_coordinates_and_event_fallback() {
         let path = [
@@ -5100,6 +5475,8 @@ mod path_tests {
         assert_eq!(click_event_target(&path), (10, 394, 220));
     }
 
+    // 【補足】修飾キー名（正式名と別名）が X のキー状態マスクへ正しく変換されることを検証する。
+    // "meta" は MOD4（Super キー）で、MOD1（Alt）ではない点に注意。
     #[test]
     fn click_modifier_state_combines_canonical_names_and_aliases() {
         let state = modifiers_to_state(&["ctrl", "shift", "meta"]);
@@ -5114,6 +5491,8 @@ mod path_tests {
         );
     }
 
+    // 【補足】アイドル回収が TTL（MPX_IDLE_TTL）を過ぎたセッションだけを選ぶことを検証する。
+    // ちょうど TTL 経過（edge）も対象に含まれ、直近に使った fresh は含まれない。空のマップなら何も選ばない。
     #[test]
     fn idle_reaper_selects_only_sessions_past_the_ttl() {
         use super::{stale_cursor_ids, MPX_IDLE_TTL};
@@ -5131,6 +5510,8 @@ mod path_tests {
         assert!(stale_cursor_ids(&std::collections::HashMap::new(), now, MPX_IDLE_TTL).is_empty());
     }
 
+    // 【補足】長い cursor_id（マルチバイト文字を含む）からでも、uinput デバイス名が evdev の上限 78 バイトに収まることを検証する。
+    // 切り詰めても一意な nonce（MPX_NAME_COUNTER の連番）が残り、同じ cursor_id から作った 2 つの名前が衝突しないことも確認する。
     #[test]
     fn slave_pointer_name_fits_evdev_uinput_limit() {
         for cursor_id in ["m".repeat(200), "cursor-鼠".repeat(50)] {
@@ -5150,6 +5531,8 @@ mod path_tests {
         assert!(second.ends_with(UINPUT_POINTER_SUFFIX));
     }
 
+    // 【補足】デバイス名の正規化の境界値テスト: ちょうど 78 バイトはそのまま、超えたら切り詰め、
+    // マルチバイト文字（"鼠" は UTF-8 で 3 バイト）の途中では切らない、制御文字（\0 や \n）は '_' に置換する。
     #[test]
     fn uinput_name_normalization_covers_byte_boundaries_and_multibyte_text() {
         let exact = "a".repeat(EVDEV_UINPUT_NAME_MAX_BYTES);
@@ -5179,6 +5562,9 @@ mod path_tests {
         );
     }
 
+    // 【補足】uinput デバイス作成中のパニック（evdev 内部の assert など）がエラーに変換され、
+    // tokio のワーカースレッドが巻き込まれずに次の処理を続けられることを検証する。
+    // デーモンとして常駐するドライバーが 1 回の失敗で使えなくなるのを防ぐための回帰テスト。
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn uinput_creation_panic_is_contained_and_daemon_worker_remains_usable() {
         let failed = tokio::task::spawn_blocking(|| {
@@ -5199,6 +5585,8 @@ mod path_tests {
         assert_eq!(subsequent, "subsequent");
     }
 
+    // 【補足】uinput 作成の通常エラーが `UinputUnavailable` 型として判別でき（`is_uinput_unavailable`）、
+    // メッセージ形式も安定していることを検証する。呼び出し側はこの型でフォールバックを判断する。
     #[test]
     fn uinput_creation_error_is_stably_typed() {
         let error =
@@ -5211,6 +5599,8 @@ mod path_tests {
         );
     }
 
+    // 【補足】実際の /dev/uinput が必要なため通常は無視（#[ignore]）されるテスト。
+    // 長すぎるマルチバイト名を正規化すれば、本物の uinput ポインターを作れることを確認する。
     #[test]
     #[ignore = "requires a writable /dev/uinput device"]
     fn real_uinput_accepts_normalized_overlong_multibyte_name() {
@@ -5220,6 +5610,8 @@ mod path_tests {
         drop(device);
     }
 
+    // 【補足】MPX 実入力が使えるのは「サーバー対応・非 Xvfb・uinput アクセス可・KDE/X11 でない」が
+    // すべて揃ったときだけであることを、各条件を 1 つずつ崩して検証する。
     #[test]
     fn real_pointer_capabilities_require_uinput_access() {
         assert!(real_pointer_capabilities_available(
@@ -5239,6 +5631,9 @@ mod path_tests {
         ));
     }
 
+    // 【補足】KDE + X11 セッションの判定と、その場合に MPX のマスター作成が X11 や uinput に触れる前に拒否されることを検証する。
+    // XDG_SESSION_TYPE が wayland でも DISPLAY があれば（XWayland 経由の X11 クライアントとして）危険側に判定する点に注意。
+    // GNOME なら無効化しない。
     #[test]
     fn kde_x11_sessions_disable_uinput_pointer_hotplug() {
         assert!(kde_x11_uinput_hotplug_is_unsafe(
@@ -5294,6 +5689,9 @@ mod path_tests {
         assert!(error.to_string().contains("delivery_mode='foreground'"));
     }
 
+    // 【補足】以下は `sample_function`（y = f(x) を経由点に変換）と、経路上の点の補間（`path_cumulative` /
+    // `point_on_path`）のテスト。関数を描くドラッグ機能の土台となる計算を検証する。
+    // このケース: y = x を 11 点でサンプリングすると、両端と中点が正しい。
     #[test]
     fn sample_linear_function() {
         let pts = sample_function("x", 0.0, 10.0, 11).unwrap();
@@ -5379,6 +5777,7 @@ mod path_tests {
         assert_eq!(point_on_path(&path, &cum, total, 2.0), (8, 8));
     }
 
+    // 【補足】全長 0 の経路（同じ点の繰り返し）でも 0 除算せず最後の点を返すことを検証する。
     #[test]
     fn degenerate_path_returns_last_point() {
         let path = [(5, 5), (5, 5)];

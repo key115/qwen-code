@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: QoderProvider（Qoder ゲートウェイ経由で LLM を呼ぶモデルプロバイダー、qoderProvider.ts）の結合テスト。
+// モックするのは「物理的なネットワーク送信」（Transport）だけで、プロバイダー・エンコーダー/デコーダー（codec）・
+// Qoder API クライアント・パイプラインのバルブ（valve: 認証ヘッダー付与や帰属情報付与を行う中間処理）はすべて本物を使う。
+// 主な検証対象は「帰属情報（attribution）」: どのセッション・どのターン（request set）・どの業務（business）・
+// どのサブタスクのリクエストかを、HTTP ヘッダー（X-Session-Id, X-Request-Set-Id, X-Request-Id）と
+// リクエストボディの metadata（business_id, business_type, sub_task, task_id, source_session_id, context_length）として
+// 正しくゲートウェイへ送ること。課金・利用統計・障害調査がこの情報に依存するため、
+// ツール呼び出しの継続・401 時のトークン再取得・切断時の再送・並行実行・呼び出し側による後からの書き換えでも崩れないことを確認する。
+// 加えて、エラー分類（クォータ不足・混雑・権限エラー）と、キャンセル時に一切送信しないことも確認する。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -25,15 +34,22 @@ import { ResponsesTransport } from '../transport/impl/responsesTransport.js';
 import { QoderProvider } from './qoderProvider.js';
 import type { QoderModelStreamRequest } from './qoderModelStreamRequest.js';
 
+// 【補足】Transport が受け取った 1 回分の物理送信の記録。logicalRequestId は論理的なリクエスト ID（再送しても同じ）で、
+// ヘッダーの X-Request-Id（物理送信ごとに変わる）と区別するために保持する。
 interface SentRequest {
   url: string;
   headers: Record<string, string>;
   body: Record<string, unknown>;
   logicalRequestId?: string;
 }
+// 【補足】キューに積む「疑似レスポンスを返す関数」。送信のたびに先頭から 1 つ取り出して使う。
 type Reply = () => Response | Promise<Response>;
 
-/** Only the physical network is replaced; provider, codecs, API and valves are real. */
+/** Only the physical network is replaced; provider, codecs, API and valves are real. （物理ネットワークだけを差し替え、プロバイダー・codec・API・valve は本物を使う） */
+// 【補足】仕組み:
+// 1. モデル一覧 API（/model/list）への要求には、'auto' モデル 1 件だけの固定カタログを返す（provider.start() 時の読み込み用）。
+// 2. それ以外（推論リクエスト）は URL・ヘッダー・JSON ボディを sends に記録し、replies キューの先頭の応答を返す。
+// 3. キューが空なら例外にして、想定外の追加送信（意図しないリトライなど）をテストで検出できるようにする。
 class RecordingTransport implements Transport {
   readonly sends: SentRequest[] = [];
   readonly replies: Reply[] = [];
@@ -71,6 +87,7 @@ class RecordingTransport implements Transport {
     response.raw = await reply();
   }
 }
+// 【補足】イベント配列を SSE（Server-Sent Events: `data: <JSON>\n\n` 形式のストリーミング応答）の Response に変換するヘルパー。
 function sse(events: unknown[]): Response {
   return new Response(
     events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''),
@@ -79,6 +96,9 @@ function sse(events: unknown[]): Response {
     },
   );
 }
+// 【補足】OpenAI Responses API 形式の「正常完了したストリーム」を作るヘルパー。
+// tool=true なら read_file のツール呼び出し（function_call）で終わる応答、false なら 'answer' というテキストで終わる応答になる。
+// イベント順は response.created → output_item.added → output_item.done → response.completed で、実際の API の流れを模している。
 function complete(tool = false): Response {
   const item = tool
     ? {
@@ -112,12 +132,20 @@ function complete(tool = false): Response {
     { type: 'response.completed', response },
   ]);
 }
+// 【補足】各テストで作った一時ディレクトリやプロバイダーの後始末関数を貯め、afterEach で作成と逆順に実行する。
+// splice(0) は配列を空にしつつ中身を取り出すイディオム。偽タイマー（fake timers）やモックも毎回元に戻す。
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
+// 【補足】テスト環境を組み立てるヘルパー。手順:
+// 1. 一時ディレクトリに資格情報ファイルを作り、有効期限内の合成トークンを QoderCredentialStore に保存する。
+// 2. RecordingTransport を差し込んだ本物の Qoder クライアントを作る（generateId で物理送信 ID を wire-1, wire-2... に固定）。
+// 3. QoderProvider を起動してカタログを読み込み、'auto' モデルを main 用途で選択（select）しておく。
+// 4. 帰属情報を指定してリクエストを作る request() 関数を返す（引数を省略すると session-1 / turn-1 / business=turn-1 / type=agent）。
+// tokens 引数でトークン取得処理を差し替えられ、401 リフレッシュのテストで使う。
 async function setup(
   tokens: QoderTokenProvider = {
     getAccessToken: async () => 'synthetic-token',
@@ -186,6 +214,7 @@ async function setup(
   }
   return { provider, wire, request, model };
 }
+// 【補足】ストリーミング応答の全イベントを for await で読み切り、最終メッセージ（completed の Promise の結果）と一緒に返す。
 async function drain(response: ModelStreamResponse) {
   const events = [];
   for await (const event of response.events) events.push(event);
@@ -193,6 +222,10 @@ async function drain(response: ModelStreamResponse) {
 }
 
 describe('QoderProvider attribution through the real Responses API chain', () => {
+  // 【補足】基本ケース: カタログの読み込み、ユーザー設定（contextWindow=100000）の反映、1 回の推論送信を確認する。
+  // 送信先 URL（AgentId クエリ付き）、認証・クライアント種別・セッション/ターンのヘッダー、
+  // ボディの metadata（business_id/type、context_length は選択したコンテキスト窓）を検証する。
+  // また Qoder ゲートウェイには prompt_cache_key を送らない（cacheKey を渡しても除去される）ことも確認。
   it('preserves catalog/preferences and sends selected context and actual business', async () => {
     const h = await setup();
     expect((await h.provider.listModels()).map((model) => model.key)).toEqual([
@@ -241,6 +274,8 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     expect(h.wire.sends[0].body).not.toHaveProperty('prompt_cache_key');
   });
 
+  // 【補足】ModelProviderManager（複数プロバイダーを束ねる管理クラス）経由でも同じ送信になること、
+  // およびカスタムプロバイダーの再読み込み（replaceCustomProviders）で製品組み込みの Qoder プロバイダーが消えないことを確認。
   it('routes through the session manager and retains the product provider on custom refresh', async () => {
     const h = await setup();
     const manager = new ModelProviderManager({
@@ -265,6 +300,9 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     });
   });
 
+  // 【補足】1 ターン内のツール呼び出し継続（tool_use → ツール結果を付けて再送信）では同じ turn/business を保ち、
+  // 新しいターン（turn-2）では値が変わることを確認。X-Request-Id は物理送信ごとに一意（3 回で 3 種類）。
+  // 2 回目の送信ボディにツール結果が function_call_output として含まれることも確認する。
   it('keeps turn/business through tool continuation and changes them for a new turn', async () => {
     const h = await setup();
     h.wire.replies.push(
@@ -326,6 +364,10 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     );
   });
 
+  // 【補足】並行して 2 つの推論を走らせても帰属情報が混ざらないこと、そして inference() 呼び出し直後に
+  // 呼び出し側が入力オブジェクトを書き換えても送信内容に影響しない（呼び出し時点のスナップショットが使われる）ことを確認。
+  // Object.assign で後から値を書き換えるのは「共有オブジェクトを参照のまま使っていないか」を炙り出すため。
+  // `a.qoder!` の `!` は非 null アサーション（「ここでは undefined ではない」とコンパイラに伝える TypeScript 構文）。
   it('isolates concurrent snapshots from each other and later caller mutations', async () => {
     const h = await setup();
     h.wire.replies.push(
@@ -377,6 +419,9 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     });
   });
 
+  // 【補足】親ターン・子エージェント（別セッション）・タイトル生成の 3 種類の実行で、
+  // それぞれ別のターン ID / セッション ID を使いつつ、親の business（id/type/model_key）を引き継いで metadata に載せることを確認。
+  // business の name のような metadata に載らない項目は送られないことも、toEqual（完全一致）で確認している。
   it('keeps parent business for distinct child/title execution IDs and sends attribution metadata', async () => {
     const h = await setup();
     const executions = [
@@ -449,6 +494,9 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
       });
   });
 
+  // 【補足】アクセストークン期限切れ（HTTP 401）時: 1 回目は古いトークン（stale）で送って 401 を受け、
+  // forceRefresh: true でトークンを再取得（fresh）して再送する。再送でも帰属情報は同一、X-Request-Id だけ新しくなることを確認。
+  // mockResolvedValueOnce の 1 個目（catalog-token）は起動時のカタログ取得で消費される。
   it('keeps attribution through 401 refresh with a new ID for each physical send', async () => {
     const getAccessToken = vi
       .fn()
@@ -488,6 +536,12 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     }
   });
 
+  // 【補足】task_id / source_session_id の決定ルールを表形式で確認する（$label はケース名に置換される）:
+  // - 明示 taskId があれば policyTaskId より優先。
+  // - 明示 taskId が無ければ policyTaskId にフォールバック。
+  // - omitTaskId: true なら task_id を送らない。
+  // - ルーティング情報が空なら既定値をでっち上げない。
+  // いずれの場合も値は metadata にだけ入り、ヘッダーやボディ直下には出ないことを確認。
   it.each([
     {
       label: 'explicit task over policy task',
@@ -552,6 +606,7 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     },
   );
 
+  // 【補足】sub_task は空文字や大文字混じりでも正規化（小文字化・除外など）せず、そのまま送ることを確認（%j は JSON 形式で埋め込み）。
   it.each(['', 'Agent_Sub_Search'])(
     'preserves the supplied string sub_task %j without normalization',
     async (subTask) => {
@@ -570,6 +625,9 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     },
   );
 
+  // 【補足】ストリームが途中で切れた（response.created だけで終わった）場合、プロバイダーが自動で再送（replay）する。
+  // その際、最初の呼び出し時点の帰属情報スナップショットを使い、途中で呼び出し側が書き換えた値（'mutated'）は使わないことを確認。
+  // vi.useFakeTimers() と runAllTimersAsync() で再送前の待機（バックオフ）を即座に進めている。
   it('keeps the snapshot on Provider replay after a truncated stream', async () => {
     const h = await setup();
     vi.useFakeTimers();
@@ -612,6 +670,8 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     ).toEqual(['turn-1', 'turn-1']);
   });
 
+  // 【補足】HTTP 402 + insufficient_quota、および HTTP 403 + 業務コード '122'（Credits 上限超過）を
+  // quota_exhausted（クォータ不足）と分類し、再送しない（送信 1 回のみ）ことを確認。403 を権限エラーと誤分類しないための検証。
   it.each([
     [402, 'insufficient_quota'],
     [403, '122'],
@@ -632,6 +692,10 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     expect(h.wire.sends).toHaveLength(1);
   });
 
+  // 【補足】混雑（キューイング）を示すコード 10605 の判定:
+  // - エラー本文の code が直接 10605、または message 内の JSON に包まれた 10605 → rate_limited（混雑）として扱う。
+  // - 平文のメッセージ中に「10605」という文字が出るだけの権限エラー → auth のまま。
+  // さらに i18n を初期化し、利用者向け表示メッセージ（resolveErrorPresentation → formatApiErrorDisplayMessage）が期待どおりになることも確認。
   it.each([
     {
       name: 'direct 10605',
@@ -681,6 +745,9 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     expect(h.wire.sends).toHaveLength(1);
   });
 
+  // 【補足】ストリーム内のエラーイベント（type: 'error'）のコード malformed_response を、
+  // カスタムプロバイダー側のコード体系に置き換えずにそのまま保持し、kind: 'protocol' と分類することを確認。
+  // completed とイベントストリームの両方が同じエラーオブジェクトで reject されることも確認する。
   it('preserves Qoder protocol error codes outside the Custom Provider range', async () => {
     const h = await setup();
     h.wire.replies.push(() =>
@@ -702,6 +769,7 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     expect(h.wire.sends).toHaveLength(1);
   });
 
+  // 【補足】呼び出し側が渡した business の id が空など不正な場合、勝手に作り直さず、送信前（before_output）に invalid_request で拒否することを確認。
   it('rejects malformed supplied business before dispatch instead of regenerating it', async () => {
     const h = await setup();
     const input = h.request();
@@ -714,6 +782,8 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     expect(h.wire.sends).toHaveLength(0);
   });
 
+  // 【補足】qoder 帰属情報を持たない単発ユーティリティ要求では、business_id などの帰属 metadata を一切付けないことを確認。
+  // `const { qoder: _qoder, ...input } = ...` は分割代入で qoder プロパティだけを除いた残りを input に入れる書き方。
   it('does not invent a shared business for standalone utility requests', async () => {
     const h = await setup();
     h.wire.replies.push(() => complete());
@@ -732,6 +802,7 @@ describe('QoderProvider attribution through the real Responses API chain', () =>
     );
   });
 
+  // 【補足】すでに中断（abort）済みの AbortSignal を渡すと、ネットワーク送信を一度も行わずに AbortError で失敗することを確認。
   it('honors cancellation before any physical send', async () => {
     const h = await setup();
     const controller = new AbortController();

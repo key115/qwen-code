@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: headless-projection.ts（内部表現 ⇔ 外部公開 SDK プロトコルの境界変換、
+// いわゆる「出口での投影（projection）」）のテスト。ヘッドレス実行（SDK / JSON 出力）で利用者に渡す
+// メッセージやストリームイベントが、どの形で出て、何が隠され、何が保持されるかを固定している。
+// 主な検証観点:
+//   1. 名前の変換: 内部の camelCase（stopReason, cacheControl 等）→ SDK の snake_case（stop_reason, cache_control 等）
+//   2. トークン数の公開ポリシー: 既定では 0 に塗りつぶし、ENV_EXPOSE_TOKEN_USAGE が真なら実数を出す。
+//      ENV_EXPOSE_REQUEST_ID が真ならトップレベルに request_id を付ける
+//   3. 内部専用フィールド（inputJson、transport、mcpToolIdentities 等）を外へ出さない
+//   4. 入力（履歴）を一切書き換えず、出力は入力と参照を共有しない新しいオブジェクトにする（structuredClone で比較）
+//   5. 1 メッセージ内の複数ブロックを、1 ブロックずつの SDK メッセージに分割する（splitAssistantForSdk / splitUserForSdk）
+// 中国語のテスト名には、直前の【補足】で日本語訳を付けている。
 import { afterEach, describe, expect, it } from 'vitest';
 import type {
   AssistantMessage,
@@ -41,11 +52,14 @@ import {
   splitUserForSdk,
 } from './headless-projection.js';
 
+// 【補足】各テストで設定した公開スイッチ用の環境変数を毎回消し、テスト間で影響しないようにする。
 afterEach(() => {
   delete process.env[ENV_EXPOSE_REQUEST_ID];
   delete process.env[ENV_EXPOSE_TOKEN_USAGE];
 });
 
+// 【補足】コンパクト（会話の圧縮）時の使用量は、トークン数の公開設定に関係なく
+// コンテキスト使用率（context_usage_ratio）とクレジット（credits）だけを出す。値が無ければ空オブジェクト。
 describe('projectCompactUsageForSdk', () => {
   it.each(['true', 'false'])('only exposes ratio and credits with token visibility %s', (visible) => {
     process.env[ENV_EXPOSE_TOKEN_USAGE] = visible;
@@ -56,7 +70,10 @@ describe('projectCompactUsageForSdk', () => {
   });
 });
 
+// 【補足】メッセージの由来（origin）情報の投影。
 describe('projectMessageOriginForSdk', () => {
+  // 【補足】ピア（別エージェント）からのメッセージは、公開してよい由来情報（from / senderTaskId / name / body）だけを残し、
+  // 通信手段の内部情報（transport: 'uds' = Unix ドメインソケット、msgId、hopChain 等）は落とす。
   it('keeps public peer provenance while omitting internal transport fields', () => {
     expect(
       projectMessageOriginForSdk({
@@ -81,11 +98,15 @@ describe('projectMessageOriginForSdk', () => {
     });
   });
 
+  // 【補足】コーディネーター由来の情報は外部に一切出さない（undefined）。
   it('does not expose coordinator provenance', () => {
     expect(projectMessageOriginForSdk({ kind: 'coordinator' })).toBeUndefined();
   });
 });
 
+// 【補足】テキストブロック 2 つを持つアシスタントメッセージを作るヘルパー。requestId は実行時のリクエスト ID、
+// nestedRequestId は usage の中に入れる request_id（既定は同じ値）。2 つを別々に指定できるのは
+// 「実行時 ID が無いとき usage 側にフォールバックする」挙動を検証するため。
 function makeAssistant(
   requestId?: string,
   nestedRequestId: unknown = requestId,
@@ -109,7 +130,12 @@ function makeAssistant(
   );
 }
 
+// 【補足】モデルのストリーミングイベント（message_start / content_block_* / message_delta 等）を
+// SDK 形式に変換する projectModelStreamEventForSdk のテスト。
 describe('projectModelStreamEventForSdk', () => {
+  // 【補足】テスト名の訳: 「出口でメッセージの外枠を生成し、スイッチに従って使用量を公開する: %s」。
+  // 内部の message_start には content や stop_reason が無いが、SDK 出力では content: [] と stop_reason: null を補う。
+  // トークン数は公開スイッチ次第で実数か 0、request_id は常に usage に入る。元のイベントは変更されない。
   it.each([false, true])(
     '在出口生成消息外壳并按开关暴露用量：%s',
     (exposed) => {
@@ -151,6 +177,9 @@ describe('projectModelStreamEventForSdk', () => {
     },
   );
 
+  // 【補足】テスト名の訳: 「未報告の使用量は出口でだけ補い、明示的な 0 と停止理由は保持する」。
+  // usage が無いイベントには 0 を補い、message_delta の stopReason は stop_reason に変換して
+  // stop_sequence / container を null で補う。
   it('仅在出口补齐未上报用量，保留明确零值和停止原因', () => {
     process.env[ENV_EXPOSE_TOKEN_USAGE] = 'true';
     expect(
@@ -179,6 +208,11 @@ describe('projectModelStreamEventForSdk', () => {
     ).toMatchObject({ usage: { input_tokens: 0, output_tokens: 0 } });
   });
 
+  // 【補足】テスト名の訳: 「ブロック出口で思考（thinking）メタデータを変換し、暗号文・元の添字・ツールの身元を保持する」。
+  //   - 内部の reasoning は SDK では reasoning_item という名前で出る
+  //   - thinking には空の signature を補い、text には citations: null を補う
+  //   - redacted_thinking（暗号化された思考）の data はそのまま
+  //   - index（2, 4, 6, 8 のように飛び番でも）は元の値のまま
   it('在块出口转换思考元数据并保留密文、原始下标和工具身份', () => {
     const reasoning: ModelReasoningMetadata = {
       id: 'reasoning-1',
@@ -263,6 +297,8 @@ describe('projectModelStreamEventForSdk', () => {
     expect(events[1]).not.toHaveProperty('content_block.reasoning_item');
   });
 
+  // 【補足】テスト名の訳: 「4 種類の差分（delta）イベントとメッセージ終了イベントはそのまま渡すが、可変な参照は共有しない」。
+  // 内容は等しい（toEqual）が同一オブジェクトではない（not.toBe）ことを確認する。
   it('原样交付四种增量与关消息事件，不共享可变引用', () => {
     const events: ModelStreamEvent[] = [
       {
@@ -296,7 +332,12 @@ describe('projectModelStreamEventForSdk', () => {
   });
 });
 
+// 【補足】完了済みのモデルメッセージ全体を SDK の message 形式に変換する projectModelMessageForSdk のテスト。
 describe('projectModelMessageForSdk', () => {
+  // 【補足】テスト名の訳: 「出口でのみ 4 種類の完了ブロックとホスト側 MCP の身元を投影し、順序を保ち、入力を変更しない」。
+  // blocks は添字 2,4,6,8 だけに値がある疎な配列（sparse array）で、出力では穴を詰めて順序どおりに並ぶ。
+  // tool_use には identities から MCP の身元（mcpInfo: サーバー名・ツール名）が付き、内部用の inputJson は除かれる。
+  // 出力のオブジェクトは入力（reasoning、toolInput、identities）と参照を共有しない。
   it('只在出口投影四种完成块及宿主 MCP 身份，保留顺序且不修改输入', () => {
     const reasoning: ModelReasoningMetadata = {
       id: 'reasoning-1',
@@ -374,6 +415,8 @@ describe('projectModelMessageForSdk', () => {
     expect(blocks[8]).not.toHaveProperty('mcpInfo');
   });
 
+  // 【補足】テスト名の訳: 「スイッチに従ってモデルのトークン数とホストのリクエスト ID を出力する: %s」。
+  // ENV_EXPOSE_REQUEST_ID が真のときだけトップレベルの request_id が付く（usage 内の request_id は常にある）。
   it.each([false, true])(
     '按开关输出模型 token 和宿主请求身份：%s',
     (exposed) => {
@@ -405,6 +448,7 @@ describe('projectModelMessageForSdk', () => {
     },
   );
 
+  // 【補足】テスト名の訳: 「既存の署名は保持し、未報告の使用量は出口でだけ 0 を補い、モデルのブロックからホストの身元は読まない」。
   it('保留已有签名，未上报用量只在出口补零，不从模型块读取宿主身份', () => {
     const message: ModelMessage = {
       messageId: 'message-1',
@@ -427,7 +471,10 @@ describe('projectModelMessageForSdk', () => {
   });
 });
 
+// 【補足】使用量（usage）の公開用コピー関数のテスト。
 describe('usage projection', () => {
+  // 【補足】リクエスト単位の出力では、トークン数は 0 に塗りつぶしても、課金情報（billable / credits / original_credits）
+  // と request_id は残す。
   it('keeps request credits while masking tokens', () => {
     delete process.env[ENV_EXPOSE_TOKEN_USAGE];
     const usage = Object.assign(cloneUsage(), {
@@ -449,6 +496,7 @@ describe('usage projection', () => {
     });
   });
 
+  // 【補足】セッション全体の結果（result メッセージ）の使用量からは、リクエスト単位の課金メタデータを取り除く。
   it('removes request credits metadata from session-level result usage', () => {
     const usage = Object.assign(cloneUsage(), {
       billable: true,
@@ -463,7 +511,13 @@ describe('usage projection', () => {
   });
 });
 
+// 【補足】アシスタントメッセージを 1 ブロックずつの SDK メッセージに分割する splitAssistantForSdk のテスト。
 describe('splitAssistantForSdk', () => {
+  // 【補足】MCP ツール呼び出し（直接名 'mcp__サーバー__ツール' と、汎用の 'mcp_call' 経由の両方）で:
+  //   - 記録時点の MCP の身元（identities）が mcpInfo として出る。記録後に identities を書き換えても影響しない
+  //   - inputJson（内部の生 JSON 文字列）や mcpToolIdentities は出力に含めない
+  //   - 永続化済みメッセージ（persisted）は変更されず、出力と参照を共有しない
+  //   - JSON にシリアライズして戻しても同じ内容になる（関数や undefined を含まない）
   it.each(['mcp__demo__u_611aec98eddc', 'mcp_call'])(
     'preserves original MCP identity in serialized %s calls',
     (name) => {
@@ -531,6 +585,10 @@ describe('splitAssistantForSdk', () => {
     },
   );
 
+  // 【補足】テスト名の訳: 「分割後も呼び出し ID で身元を関連付ける。親呼び出しは %s」。
+  // parent_tool_use_id がある（サブエージェント内の発言）場合は出力が 2 件、無い場合は 3 件になる。
+  // 【推測】サブエージェント内ではテキストブロックを外に出さないため。
+  // mcpInfo は ID 'first' の呼び出しにだけ付き、'second' には付かない。
   it.each([undefined, 'parent-call'])(
     '拆分后仍按调用 ID 关联身份，父调用为 %s',
     (parentId) => {
@@ -565,6 +623,8 @@ describe('splitAssistantForSdk', () => {
     },
   );
 
+  // 【補足】isVisibleInTranscriptOnly（会話圧縮後に再生される、transcript 上でのみ見せるメッセージの印）が
+  // 分割後の全メッセージに引き継がれ、印のない通常メッセージには付かないことを確認。
   it('preserves the compaction replay marker on every split block without changing history', () => {
     const assistant = makeAssistant();
     const before = structuredClone(assistant);
@@ -583,6 +643,8 @@ describe('splitAssistantForSdk', () => {
     expect(assistant).toEqual(before);
   });
 
+  // 【補足】既定（ENV_EXPOSE_REQUEST_ID 未設定）では、トップレベルに request_id を付けない従来の形のまま。
+  // usage 内の request_id は残る。
   it('preserves the previous shape by default', () => {
     const projected = splitAssistantForSdk(
       makeAssistant('model-request-123'),
@@ -599,6 +661,8 @@ describe('splitAssistantForSdk', () => {
     }
   });
 
+  // 【補足】スイッチを有効にすると（前後の空白・大文字小文字は無視して 'true' と解釈）、
+  // 分割された全メッセージのトップレベルに request_id が付く。
   it('adds the top-level id and keeps nested usage when enabled', () => {
     process.env[ENV_EXPOSE_REQUEST_ID] = '  TrUe  ';
     const projected = splitAssistantForSdk(
@@ -618,6 +682,7 @@ describe('splitAssistantForSdk', () => {
     }
   });
 
+  // 【補足】'false' や '1' は有効値とみなさない（'true' だけが有効）。
   it.each(['false', '1'])('does not add a top-level id for %s', (value) => {
     process.env[ENV_EXPOSE_REQUEST_ID] = value;
     const [message] = splitAssistantForSdk(
@@ -631,6 +696,7 @@ describe('splitAssistantForSdk', () => {
     );
   });
 
+  // 【補足】実行時のリクエスト ID が無ければ、usage 内の request_id にフォールバックする。
   it('falls back to nested usage when the runtime id is absent', () => {
     process.env[ENV_EXPOSE_REQUEST_ID] = 'true';
     const [message] = splitAssistantForSdk(
@@ -644,6 +710,7 @@ describe('splitAssistantForSdk', () => {
     );
   });
 
+  // 【補足】API エラーを表す合成メッセージ（実際のリクエストが無い）には、ID を捏造して付けない。
   it('does not invent an id for a synthetic API error', () => {
     process.env[ENV_EXPOSE_REQUEST_ID] = 'true';
     const [message] = splitAssistantForSdk(
@@ -657,7 +724,11 @@ describe('splitAssistantForSdk', () => {
   });
 });
 
+// 【補足】ユーザーメッセージ（テキスト・画像・ツール結果）を 1 ブロックずつの SDK メッセージに分割する splitUserForSdk のテスト。
 describe('splitUserForSdk', () => {
+  // 【補足】origin が task-notification（バックグラウンドタスクの完了通知など、システムが差し込んだメッセージ）なら、
+  // ブロック数や isMeta の値に関係なく、分割後の全メッセージに isSynthetic: true と origin が付く。
+  // `as const` でタプル要素をリテラル型に固定している。
   it.each([
     [1, undefined],
     [1, false],
@@ -696,6 +767,7 @@ describe('splitUserForSdk', () => {
     },
   );
 
+  // 【補足】本文が task-notification の XML に見えても、origin が無い／内部用 origin の場合は由来を推測して付けない。
   it.each([
     ['without an origin', undefined],
     ['with an internal origin', { kind: 'coordinator' }],
@@ -721,6 +793,9 @@ describe('splitUserForSdk', () => {
     expect(message).not.toHaveProperty('origin');
   });
 
+  // 【補足】Edit ツールの完全な結果（originalFile に巨大な元ファイル内容を含む）は、SDK ではコンパクトな形
+  // （success / file_path / additions / deletions）に投影される。6MB×3 の元ファイル内容を落とすので、
+  // 出力 JSON は 16MB 未満に収まる（巨大なメッセージで受け手が壊れるのを防ぐ）。
   it('projects full Edit results to the compact SDK shape', () => {
     const event: UserMessage = {
       type: 'user',
@@ -773,6 +848,8 @@ describe('splitUserForSdk', () => {
     );
   });
 
+  // 【補足】MCP ツールの結果が偶然 Edit の結果と同じ形をしていても、ファイルツールの結果として解釈し直さない。
+  // mcpMeta があれば MCP の結果として content と structuredContent をそのまま出す。
   it('does not reinterpret MCP results that resemble file tool results', () => {
     const fileShapedResult = {
       filePath: '/workspace/example.ts',
@@ -810,6 +887,8 @@ describe('splitUserForSdk', () => {
     });
   });
 
+  // 【補足】テスト名の訳: 「SDK 出口でセッションのメディア項目（画像の source）を保持し、履歴を変更しない」。
+  // base64 画像と URL 画像の両方がそのまま出力され、元のイベントも変わらない。
   it('在 SDK 出口保留会话媒体字段且不修改历史', () => {
     const event: UserMessage = {
       type: 'user',
@@ -860,6 +939,12 @@ describe('splitUserForSdk', () => {
     ]);
   });
 
+  // 【補足】テスト名の訳: 「テキスト・画像・ツール結果の出口でキャッシュメタデータを保持し、読み取り専用の入力を変更しない: %s」。
+  // 内部の cacheControl（プロンプトキャッシュの指定。ttl は '5m' / '1h' / 省略）が SDK の cache_control に変換される。
+  // 入力は Object.freeze で凍結してあり、変換処理が入力を書き換えようとすると例外になる＝書き換えないことの保証。
+  // ツール結果の中のブロックも同様に変換され、出力は入力と参照を共有しない。
+  // 【補足】ループ内の throw 文字列の訳: '应输出结构化 SDK 用户消息' =「構造化された SDK ユーザーメッセージを出力すべき」、
+  // '应保留图片顺序' =「画像の順序を保持すべき」（型の絞り込みのためのガード）。
   it.each([undefined, '5m', '1h'])(
     '在文本、图片和工具结果出口保留缓存元数据且不修改只读输入：%s',
     (ttl) => {
@@ -952,6 +1037,8 @@ describe('splitUserForSdk', () => {
     },
   );
 
+  // 【補足】テスト名の訳: 「SDK が対応していないキャッシュ TTL（例: 30m）を、黙って別の TTL に変えない」。
+  // 対応外の値は例外にして、誤ったキャッシュ設定で送られるのを防ぐ。
   it('不将 SDK 不支持的缓存 TTL 静默改为另一种 TTL', () => {
     const event = createUserMessage([
       {
@@ -965,6 +1052,8 @@ describe('splitUserForSdk', () => {
     );
   });
 
+  // 【補足】テスト名の訳: 「画像がテキストに格下げされてもキャッシュメタデータは保持する」。
+  // 未対応形式（SVG）の画像は説明テキストに置き換わるが、cache_control は引き継がれる。
   it('图片降级为文本时仍保留缓存元数据', () => {
     const event = createUserMessage([
       {
@@ -990,6 +1079,9 @@ describe('splitUserForSdk', () => {
     });
   });
 
+  // 【補足】ツール結果（tool_result）の中の画像が、SDK のユーザーメッセージにそのまま入ることを、出力全体の形で確認する。
+  // session_id はイベントの sessionId が優先され（引数の 'fallback-session' は使われない）、
+  // toolUseResult は tool_use_result（snake_case）として出る。
   it('preserves an image inside the tool_result user event', () => {
     const event: UserMessage = {
       type: 'user',
@@ -1064,6 +1156,8 @@ describe('splitUserForSdk', () => {
     ]);
   });
 
+  // 【補足】MCP の結果がテキスト＋画像の配列（semantic array）1 つのときは分割せずそのまま content に入れ、
+  // MCP のホスト側メタデータ（_meta の UI リソース URI、structuredContent）を併合する。
   it('keeps a single MCP semantic array intact and merges its host metadata', () => {
     const semanticResult = [
       { type: 'text' as const, text: 'app payload' },
@@ -1107,6 +1201,11 @@ describe('splitUserForSdk', () => {
     });
   });
 
+  // 【補足】1 つのユーザーメッセージに 3 つのツール結果（実行失敗・権限ルールで拒否・ユーザーが拒否）がある場合:
+  //   - 実際に実行して失敗したもの（tool-ran）には tool_result_meta を付けない（「実行されなかった」ものではないため）
+  //   - 実行されなかったもの（non-execution）には、ツール ID ごとに non_execution_kind（拒否理由の種類）を付ける
+  //   - ユーザー拒否時のフィードバック（userFeedback）は user_feedback として付く
+  // 配列 toolUseResult / toolDenialKind / userFeedback はツール結果の並びと同じ添字で対応している。
   it('projects non-execution metadata by tool id without marking execution failures', () => {
     const event: UserMessage = {
       type: 'user',

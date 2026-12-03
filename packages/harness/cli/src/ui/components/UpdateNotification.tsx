@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 新しいバージョンがあることなどを、警告色の枠線付きボックスで表示するだけのコンポーネント。
+// 表示する文言は呼び出し側が message として渡す。現在、自動更新の進捗表示は UpdateStatusBar.tsx が担っており、
+// このパッケージ内ではテスト以外からの import は見当たらない【推測: 旧来の表示方法の名残】。
 import { Box, Text } from 'ink';
 import { theme } from '../semantic-colors.js';
 import { getBorderStyle } from '../utils/borderStyles.js';

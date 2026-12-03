@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /help（または ?）で表示するヘルプ画面。
+// 「基本操作」（@ でファイルを文脈に添付、! でシェル実行、/ でコマンド）と
+// 「キーボードショートカット」一覧を 2 列（キー / 説明）で表示する。
+// ショートカットのキー表記は key/keyBindings.ts の定義から formatCommand で生成するため、
+// キー割り当てを変えるとヘルプ表示も自動で追従する。文言は i18n キー（help.*）から取得。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../semantic-colors.js';
@@ -42,6 +47,9 @@ const SectionHeading: React.FC<{ children: string }> = ({ children }) => (
 export const Help: React.FC<HelpProps> = ({ onClose }) => {
   const i18n = useI18nService();
 
+  // 【補足】JSX 内のコメント「── Basics ──」は「基本操作」セクション、
+  // 「── Keyboard Shortcuts ──」は「キーボードショートカット」セクションの見出し。
+  // タブは使わないので tabs は空配列、onTabChange は何もしない関数を渡している。
   return (
     <BaseTabDialog
       title={i18n.get('help.title')}
@@ -51,7 +59,7 @@ export const Help: React.FC<HelpProps> = ({ onClose }) => {
       onClose={onClose}
       footer={formatLocalizedShortcutHint(i18n.get, 'GO_BACK')}
     >
-      {/* ── Basics ──（基本操作） */}
+      {/* ── Basics ── */}
       <SectionHeading>{i18n.get('help.section.basics')}</SectionHeading>
       <Row label="@src/myFile.ts" desc={i18n.get('help.basics.context')} />
       <Row label="!npm run start" desc={i18n.get('help.basics.shell')} />
@@ -59,7 +67,7 @@ export const Help: React.FC<HelpProps> = ({ onClose }) => {
 
       <Box height={1} />
 
-      {/* ── Keyboard Shortcuts ──（── キーボードショートカット ──） */}
+      {/* ── Keyboard Shortcuts ── */}
       <SectionHeading>
         {i18n.get('help.section.keyboardShortcuts')}
       </SectionHeading>

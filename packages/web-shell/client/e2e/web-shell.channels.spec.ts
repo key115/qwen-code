@@ -11,12 +11,34 @@ import {
   replayCompleteEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 「チャンネル（Channel）」機能の Web Shell 画面の E2E テスト。
+// チャンネルとは、DingTalk・Feishu・WeCom・WeChat・GitHub・Email などの外部サービスと Qwen Code を
+// つなぐボットの設定（インスタンス）で、外部から届いたメッセージごとにセッションが作られる。
+// - サイドバーの Channels ビュー: チャンネル由来のセッションをプラットフォーム別に表示し、通常のタスク一覧と分ける。
+// - 設定ダイアログ: プラットフォームごとのフィールド定義（channelTypes[].fields）から動的にフォームを生成し、
+//   保存時に PUT /workspaces/:cwd/channels/:name を送る。秘密情報（secret）は replace / preserve / clear の
+//   操作として送られ、値そのものは画面に再表示しない。
+// - 楽観的排他制御: 保存/削除要求には expectedRevision（設定スナップショットのリビジョン）を付け、競合を検出する。
+// - ペアリング（pairing）: 未知の送信者からの DM/グループに承認コードを発行し、管理者が承認/取り消しする仕組み。
+// utils/mockDaemon.ts のモックデーモンがチャンネル API を模擬し、必要に応じて page.route() で個別 API を差し替える。
+
+// 【補足】サイドバーのチャンネル一覧テスト:
+// 1. ホーム（Tasks）には通常セッションだけが表示され、チャンネル由来のセッションは出ない。
+// 2. Channels ボタンでチャンネル一覧へ切り替えると、DingTalk / Feishu / sourceId 不明の "Other channels" に
+//    グループ分けして表示され、ワークスペース管理系のボタンは出ない。
+// 3. グループの折りたたみ/展開、新しいチャンネルセッションの追加（ポーリングで反映）を確認する。
+// 4. ナビゲーションレール（左端の縦アイコン列）、幅 300px の列、設定パネル（inline-panel）、
+//    セッションを開いた後の表示、Ctrl+B でのサイドバー開閉、Home への戻りを確認する。
 test('shows channel sessions in the sidebar channel catalog', async ({
   page,
 }, testInfo) => {
   const workspaceCwd = '/tmp/qwen-web-shell-e2e';
   // DaemonSessionSummary requires workspaceCwd; keep a shared base so every
   // fixture matches the shape the real daemon returns.
+  //
+  // 日本語
+  // DaemonSessionSummary は workspaceCwd が必須なので、共通のベースを用意して
+  // すべてのフィクスチャが実デーモンの返す形と一致するようにする。
   const baseSession = { workspaceCwd };
   const scenario = createWebShellDaemonScenario({
     workspaceCwd,
@@ -160,6 +182,7 @@ test('shows channel sessions in the sidebar channel catalog', async ({
   await dingTalkToggle.click();
   await expect(dingTalkToggle).toHaveAttribute('aria-expanded', 'true');
 
+  // 【補足】シナリオのセッション配列に直接追加すると、次のセッション一覧ポーリングでモックが返す内容に反映される。
   scenario.sessions.push({
     ...baseSession,
     sessionId: 'new-dingtalk-session',
@@ -210,6 +233,16 @@ test('shows channel sessions in the sidebar channel catalog', async ({
   ).toHaveCount(0);
 });
 
+// 【補足】DingTalk チャンネル設定の作成〜削除までの一連のテスト:
+// 1. 「Configure DingTalk」でダイアログを開き、保存先ワークスペースを 2 つ目に変更、名前・Client ID・Secret を入力。
+//    会話の管理単位（By user / By chat or thread / Share all）を選んで保存。
+// 2. PUT 要求の本文を検証: expectedRevision '1'、config（非秘密値。既定値の privatePolicy 等も含む）と
+//    secrets（clientSecret は operation: 'replace' で値付き）が分けて送られる。
+// 3. 編集ダイアログで保留中のペアリング要求（個人 Ada / グループ Release Team）を承認し、approve API が順に呼ばれる。
+// 4. 承認済みペアリングを確認ダイアログ経由で取り消し、DELETE .../pairing-approvals に groupId / senderId が送られる。
+// 5. DM/グループのポリシーを allowlist に変え、許可 ID をカンマ区切りで入力して保存。
+//    リスト（allowedUsers）やマップ（groups）に変換され、変更しない秘密は operation: 'preserve' で送られる。
+// 6. メニューから削除し、DELETE 要求に最新の expectedRevision '3' が付くことを確認する。
 test('creates and deletes a typed Channel configuration', async ({
   page,
 }, testInfo) => {
@@ -339,6 +372,8 @@ test('creates and deletes a typed Channel configuration', async ({
       ],
     },
   });
+  // 【補足】デーモン認証トークンを sessionStorage に入れておく。チャンネル管理 API は認証済みクライアントにだけ
+  // 許可される前提のため【推測】。以降のテストでも同じ準備をしている。
   await page.addInitScript(() => {
     window.sessionStorage.setItem('qwen-daemon-token', 'e2e-token');
   });
@@ -395,6 +430,8 @@ test('creates and deletes a typed Channel configuration', async ({
     page.getByRole('heading', { name: 'Configure DingTalk' }),
   ).toHaveCount(0);
   await expect(page.getByText('release-bot', { exact: true })).toBeVisible();
+  // 【補足】モックが記録した要求から該当 PUT を絞り込み、本文を検証する。ワークスペースのパスは
+  // URL エンコード（/ → %2F）されて URL に入る。expect.objectContaining は指定キーだけ一致すればよい部分一致。
   await expect
     .poll(() =>
       daemon.requests.filter(
@@ -564,6 +601,11 @@ test('creates and deletes a typed Channel configuration', async ({
     ]);
 });
 
+// 【補足】Qwen Live 由来（sourceType: 'qwen-live'）のセッションの扱いのテスト:
+// - ホーム（Tasks）には表示され、Channels には出ない。チャンネル由来のセッションはその逆。
+// - Qwen Live セッションには削除・アーカイブ操作が出ない（通常セッションには出る）。
+//   外部の仕組みが管理しているセッションをユーザーが消して不整合を起こさないためと考えられる【推測】。
+// locator('..') は親要素を指す XPath 風の指定で、タイトル要素の行全体を取得している。
 test('shows Qwen Live sessions in Tasks and excludes them from Channels @smoke', async ({
   page,
 }, testInfo) => {
@@ -659,6 +701,12 @@ test('shows Qwen Live sessions in Tasks and excludes them from Channels @smoke',
   ).toBeVisible();
 });
 
+// 【補足】GitHub チャンネルの「PR に紐付いたセッションへのアクションテンプレート」（boundSessionActions）編集テスト。
+// boundSessionActions は「イベント種別 → そのセッションに送るプロンプトのテンプレート」の対応表（kind: 'record'）。
+// 1. 新規作成時は候補ごとの入力欄を一斉に出さず、「追加」ピッカーから必要なキーだけ行を追加する（on-demand）。
+// 2. ダイアログの全画面トグル（aria-pressed）で幅がほぼ画面幅になり、戻せる。
+// 3. 2 つキーを追加し 1 つは空のまま保存すると、空の行は除外されて送られる。
+// 4. 再編集で保存済みテンプレートが復元され、行を削除して保存するとキー自体が送られなくなる。
 test('edits GitHub bound-session action templates on demand and toggles fullscreen @smoke', async ({
   page,
 }, testInfo) => {
@@ -772,18 +820,27 @@ test('edits GitHub bound-session action templates on demand and toggles fullscre
 
   // On-demand rows: a fresh draft shows the add picker, not one input per
   // descriptor option.
+  //
+  // 日本語
+  // 必要に応じて追加する行: 新しい下書きでは追加用ピッカーが出るだけで、
+  // 定義（descriptor）の選択肢ごとに入力欄が 1 つずつ並ぶわけではない。
   const addPicker = editor.getByLabel('Bound Session Actions');
   await expect(addPicker).toBeVisible();
   await expect(editor.locator('textarea')).toHaveCount(0);
 
   // Fullscreen toggle enlarges the dialog and back. Locate by aria-pressed:
   // the accessible name flips between Fullscreen and Exit fullscreen.
+  //
+  // 日本語
+  // 全画面トグルでダイアログが拡大し、また元に戻る。アクセシブルネームは Fullscreen と
+  // Exit fullscreen の間で切り替わるので、aria-pressed 属性でボタンを特定する。
   const fullscreenButton = editor.locator('button[aria-pressed]');
   await expect(fullscreenButton).toHaveAttribute('aria-label', 'Fullscreen');
   await fullscreenButton.click();
   await expect(fullscreenButton).toHaveAttribute('aria-pressed', 'true');
   const viewport = page.viewportSize();
   // The dialog size transitions over 100ms; poll the settled width.
+  // （日本語）ダイアログのサイズは 100ms かけてアニメーションするので、落ち着いた後の幅をポーリングで確認する。
   await expect
     .poll(async () => (await editor.boundingBox())?.width ?? 0)
     .toBeGreaterThan((viewport?.width ?? 1280) - 64);
@@ -799,6 +856,8 @@ test('edits GitHub bound-session action templates on demand and toggles fullscre
     .click();
 
   // Add two keys; leave one empty — the save must filter it out.
+  // （日本語）キーを 2 つ追加し、1 つは空のままにする。保存時には空のものを除外しなければならない。
+  // 【補足】テンプレート中の %repo% / %pr% は送信時にリポジトリ名や PR 番号に置換されるプレースホルダー【推測】。
   await addPicker.click();
   await page.getByRole('option', { name: /review:watch:ci_failure/ }).click();
   const template = 'Review CI failure on %repo%#%pr%\nRun /verify-pr';
@@ -830,6 +889,7 @@ test('edits GitHub bound-session action templates on demand and toggles fullscre
   );
 
   // Reopen: the stored row round-trips; deleting it drops the key on save.
+  // （日本語）再度開く: 保存した行がそのまま復元される。その行を削除して保存すると、キーごと送られなくなる。
   await page.getByRole('button', { name: 'Edit gh-bot' }).click();
   await expect(
     editor.getByRole('textbox', { name: 'review:watch:ci_failure' }),
@@ -846,6 +906,13 @@ test('edits GitHub bound-session action templates on demand and toggles fullscre
   expect(secondBody.config['boundSessionActions']).toBeUndefined();
 });
 
+// 【補足】WeChat（weixin）チャンネルをブラウザ内の QR コードログインで設定するテスト。
+// WeChat は Client Secret のような入力ではなく、スマホで QR を読み取ってログインしトークンを得る方式。
+// 1. /auth/weixin 系 API を page.route() で状態機械として模擬する:
+//    POST /flows でフロー開始（waiting）→ GET するたびに waiting → scanned → ready と進み、ready で configured=true。
+// 2. パネルに QR（テキストで描いた ▄▀）と状態メッセージが順に表示され、完了後は QR が消えてユーザー ID が出る。
+// 3. ログアウト（POST /revoke）で未ログインに戻る。ログインしていなくても設定は保存できる。
+// 4. 完了済みフローは、エディタを閉じても DELETE（キャンセル）されない。
 test('configures a WeChat channel with in-browser QR login', async ({
   page,
 }, testInfo) => {
@@ -923,6 +990,12 @@ test('configures a WeChat channel with in-browser QR login', async ({
   // The WeChat login routes are process-global, so the workspace mock daemon
   // does not serve them. Registered after installMockDaemon so this handler
   // takes precedence; anything else falls through to the shared mock.
+  //
+  // 日本語
+  // WeChat のログイン用ルートはプロセス全体で共通（ワークスペース単位ではない）なので、
+  // ワークスペースのモックデーモンは応答しない。installMockDaemon の後に登録するので
+  // このハンドラが優先され、それ以外の要求は共通のモックへフォールバックする。
+  // 【補足】Playwright の page.route() は後から登録したハンドラが先に評価され、route.fallback() で前のハンドラへ回せる。
   let configured = false;
   let flowStatus: 'waiting' | 'scanned' | 'ready' = 'waiting';
   let revokes = 0;
@@ -957,6 +1030,10 @@ test('configures a WeChat channel with in-browser QR login', async ({
     if (path === '/auth/weixin/flows/flow-1' && method === 'DELETE') {
       // The panel drops a live flow when the editor closes; the daemon would
       // keep polling the upstream otherwise. Answer it like the real route.
+      //
+      // 日本語
+      // パネルはエディタを閉じるときに進行中のフローを破棄する。そうしないとデーモンが
+      // 上流（WeChat 側）へのポーリングを続けてしまう。実際のルートと同じように応答する。
       cancels += 1;
       await route.fulfill({ status: 204 });
       return;
@@ -999,6 +1076,10 @@ test('configures a WeChat channel with in-browser QR login', async ({
   await page.getByRole('button', { name: 'Channels', exact: true }).click();
   // The platform must be offered at all — before this feature weixin was
   // filtered out of the Web Shell allowlist.
+  //
+  // 日本語
+  // そもそもこのプラットフォームが選択肢に出ていなければならない。この機能以前は、
+  // weixin は Web Shell の許可リスト（allowlist）で除外されていた。
   await page.getByRole('button', { name: 'Configure WeChat' }).click();
   const editor = page.getByRole('dialog');
   await expect(
@@ -1009,6 +1090,7 @@ test('configures a WeChat channel with in-browser QR login', async ({
   await expect(panel).toBeVisible();
   await expect(panel).toContainText('Not logged in');
   // No credential input: the token comes from the QR login, not the form.
+  // （日本語）資格情報の入力欄は無い。トークンはフォームではなく QR ログインから得る。
   await expect(editor.locator('input[type="password"]')).toHaveCount(0);
 
   await panel.getByRole('button', { name: 'Log in with QR code' }).click();
@@ -1019,6 +1101,7 @@ test('configures a WeChat channel with in-browser QR login', async ({
   await expect(panel).toContainText('Logged in');
   await expect(panel).toContainText('User ID: wx-user-1');
   // The QR is gone once the flow is terminal.
+  // （日本語）フローが終端状態になったら QR は消える。
   await expect(panel.locator('pre')).toHaveCount(0);
 
   await panel.getByRole('button', { name: 'Log out' }).click();
@@ -1026,6 +1109,7 @@ test('configures a WeChat channel with in-browser QR login', async ({
   await expect(panel).toContainText('Not logged in');
 
   // Saving must not require being logged in.
+  // （日本語）保存はログイン済みであることを要求してはならない。
   await editor.getByLabel('Instance name').fill('my-weixin');
   await editor.getByRole('button', { name: 'Save' }).click();
   const upserts = () =>
@@ -1045,9 +1129,17 @@ test('configures a WeChat channel with in-browser QR login', async ({
   );
   // Closing the editor drops a *live* flow, never a finished one — cancelling
   // here would delete the retained terminal view for no reason.
+  //
+  // 日本語
+  // エディタを閉じたときに破棄するのは「進行中」のフローだけで、完了済みのものは決して破棄しない。
+  // ここでキャンセルすると、保持している終端状態の表示を理由もなく消してしまう。
   expect(cancels).toBe(0);
 });
 
+// 【補足】Email チャンネルのテスト:
+// 1. 既に設定済みで稼働中の Email インスタンスが一覧に表示されること（以前は許可リストの絞り込みで消えていた不具合の回帰テスト）。
+// 2. 設定ダイアログで IMAP ホストやメールアドレス、DM ポリシーは表示されるが、
+//    Email では意味を持たないグループ関連の操作（グループポリシー・許可グループ ID 等）は表示されないこと。
 test('lists a configured Email channel and hides its inert group controls @smoke', async ({
   page,
 }, testInfo) => {
@@ -1124,6 +1216,10 @@ test('lists a configured Email channel and hides its inert group controls @smoke
           },
           // Injected by the registry because the plugin does not declare it.
           // Email builds every envelope with isGroup:false, so it is inert.
+          //
+          // 日本語
+          // プラグインが宣言していないため、レジストリが自動で注入したフィールド。
+          // Email はすべてのメッセージ封筒（envelope）を isGroup:false で作るので、この設定は何の効果も持たない。
           {
             key: 'groupPolicy',
             label: 'Group Policy',
@@ -1182,6 +1278,10 @@ test('lists a configured Email channel and hides its inert group controls @smoke
 
   // The instance list filtered on the same allowlist as the picker, so a
   // running Email channel used to be absent from the page entirely.
+  //
+  // 日本語
+  // インスタンス一覧がプラットフォーム選択と同じ許可リストで絞り込まれていたため、
+  // 稼働中の Email チャンネルがページにまったく表示されないことがあった。
   await expect(
     page.getByRole('button', { name: 'Edit agent-mail' }),
   ).toBeVisible();
@@ -1195,6 +1295,12 @@ test('lists a configured Email channel and hides its inert group controls @smoke
   // an aria-hidden "*" to every required label, so the label's text is
   // "IMAP Host*" and an exact getByLabel matches nothing. The accessible name
   // skips aria-hidden content, so an exact role name matches the control.
+  //
+  // 日本語
+  // ラベルの文字列ではなく、ロールとアクセシブルネームで要素を探す。FieldShell は必須項目の
+  // ラベルすべてに aria-hidden の "*" を付けるので、ラベル文字列は "IMAP Host*" となり、完全一致の
+  // getByLabel では何も見つからない。アクセシブルネームは aria-hidden の内容を含まないので、
+  // ロール名の完全一致なら入力欄に一致する。
   await expect(
     editor.getByRole('textbox', { name: 'IMAP Host', exact: true }),
   ).toBeVisible();
@@ -1210,6 +1316,11 @@ test('lists a configured Email channel and hides its inert group controls @smoke
   // Substring name matchers on purpose: an exact matcher would also miss a
   // rendered "Group policy*", letting this guard pass while the control it
   // forbids is on screen. Cover the whole group axis, not just the policy.
+  //
+  // 日本語
+  // 意図的に部分一致の名前指定を使っている。完全一致だと "Group policy*" と描画された場合も
+  // 見逃してしまい、禁止すべき操作が画面にあるのにこのチェックが通ってしまう。
+  // ポリシーだけでなく、グループに関する項目全体を対象にする。
   await expect(
     editor.getByRole('combobox', { name: /Group policy/ }),
   ).toHaveCount(0);
@@ -1221,6 +1332,15 @@ test('lists a configured Email channel and hides its inert group controls @smoke
   ).toHaveCount(0);
 });
 
+// 【補足】送信専用（outbound-only）の Webhook チャンネルを設定・起動・停止する共通シナリオ。
+// 下のテストから platform（dingtalk / feishu / wecom / generic）を変えて呼ばれる。
+// 1. ページエラーとコンソールエラーを収集し、最後にエラーが 0 件であることを確認する。
+// 2. 2 つ目のワークスペース（Notification workspace）を保存先に選び、Webhook URL と署名シークレット
+//    （generic は Bearer トークン、wecom は署名無し）を環境変数参照（$XXX_WEBHOOK_URL 形式）で入力して保存。
+// 3. generic の場合は「詳細設定」でプライベートネットワーク宛て送信の許可スイッチを操作できる。
+// 4. 再編集で何も変えずに保存すると秘密は preserve、Replace/Clear 操作で replace/clear が送られる。
+// 5. Start で「Ready to send」になり、Stop で「Not ready」に戻る。送信専用なのでセッションやプロンプトは作られない。
+// 6. モバイル幅（390px）でもダイアログが横にはみ出さない。各段階でスクリーンショットを保存する。
 async function configureWebhook(
   page: Page,
   testInfo: TestInfo,
@@ -1234,6 +1354,9 @@ async function configureWebhook(
   page.on('console', (message) => {
     if (message.type() === 'error') errors.push(message.text());
   });
+  // 【補足】プラットフォームごとの差分をここで決める。`$${...}` はテンプレートリテラル内でリテラルの '$' を
+  // 出力するための書き方で、結果は '$DINGTALK_WEBHOOK_URL' のような環境変数参照文字列になる。
+  // signed は署名シークレットを持つか（WeCom の Webhook は署名無し）。
   const webhookType = `${platform.type}-webhook`;
   const generic = platform.type === 'generic';
   const platformName = generic ? 'Generic Webhook' : platform.displayName;
@@ -1335,6 +1458,8 @@ async function configureWebhook(
   await page.addInitScript(() => {
     window.sessionStorage.setItem('qwen-daemon-token', 'e2e-token');
   });
+  // 【補足】プライマリワークスペースのチャンネル一覧取得を横取りして回数を数える。チャンネル画面を開いたとき
+  // プライマリ側のスナップショットも読まれていること（＝ページが初期化されたこと）の確認に使う。
   let primarySnapshotRequests = 0;
   await page.route(
     (url) =>
@@ -1349,6 +1474,8 @@ async function configureWebhook(
       await route.fulfill({ json: { revision: '1', instances: {} } });
     },
   );
+  // 【補足】Start/Stop 要求が「選択した 2 つ目のワークスペース」宛てに送られることを検証しつつ、
+  // シナリオのインスタンスの runtime 状態を connected / stopped に書き換えて応答する。
   await page.route(
     /\/workspaces\/[^/]+\/channels\/notices\/(start|stop)$/,
     async (route) => {
@@ -1395,6 +1522,8 @@ async function configureWebhook(
       exact: true,
     })
     .click();
+  // 【補足】generic 以外は、まず接続方式の選択ダイアログ（アプリボット/インテリジェントボット or Webhook 送信専用）が出る。
+  // アクセシブルネーム・説明文が正しく付いていることも確認し、Webhook を選ぶ。
   if (!generic) {
     const methodDialog = page.getByRole('dialog');
     const methodTitle = `Choose a ${platform.displayName} connection`;
@@ -1470,6 +1599,7 @@ async function configureWebhook(
   });
   await editor.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(editor).toHaveCount(0);
+  // 【補足】初回保存の PUT は選択したワークスペースのパスに送られ、秘密値は replace 操作で送られる。
   const upsert = daemon.requests.find(
     (request) =>
       request.method === 'PUT' && request.path.endsWith('/channels/notices'),
@@ -1535,6 +1665,7 @@ async function configureWebhook(
       ...(signed ? { [secretKey]: { operation: 'clear' } } : {}),
     },
   });
+  // 【補足】起動しても送信専用チャンネルなので、セッション作成やプロンプト送信の要求が発生しないことを確認する。
   await card.getByRole('button', { name: 'Start', exact: true }).click();
   await expect(card.getByText('Ready to send', { exact: true })).toBeVisible();
   expect(
@@ -1588,6 +1719,7 @@ async function configureWebhook(
   expect(errors).toEqual([]);
 }
 
+// 【補足】Generic Webhook（任意の HTTP エンドポイント）での共通シナリオ実行。
 test('configures a Generic Webhook endpoint and preserves secrets in the selected workspace @smoke', async ({
   page,
 }, testInfo) => {
@@ -1597,6 +1729,7 @@ test('configures a Generic Webhook endpoint and preserves secrets in the selecte
   });
 });
 
+// 【補足】DingTalk / Feishu / WeCom の各プラットフォームの Webhook 方式で共通シナリオを実行するパラメータ化テスト。
 for (const platform of [
   { type: 'dingtalk', displayName: 'DingTalk' },
   { type: 'feishu', displayName: 'Feishu' },

@@ -36,6 +36,19 @@ import { runLogger } from '../../utils/runLogger.js';
 import { createAttachmentMessage } from '../../attachments/factory.js';
 import { HookEventName } from '../../hooks/types.js';
 
+// 【補足】このファイルの役割: TranscriptRepository（repository.ts）が過去の transcript の意味（セマンティクス）を
+// 正しく再現できるかを網羅的に確認する互換性テスト。読み取り層を作り直した際に、旧実装のテストを
+// RepositoryCompatibilityHarness（下記）経由で新しい層に当てはめて維持している。
+// 主な検証テーマ:
+//   - 添付（attachment）やタスクリマインダーを含む会話チェーンの復元
+//   - active-leaf マーカー（現在の会話の末端）の解釈とフォールバック
+//   - compact（会話圧縮）境界をまたぐ runtime ビュー／historical ビューの投影
+//   - 未解決の tool_use の除去、並列ツール結果の復元
+//   - 旧形式（message.id を親に指す・Go 版が書いた transcript など）の正規化
+//   - 大きな行・壊れた行・末尾改行なしのファイルの読み込み
+// 「runtime ビュー」は LLM に送る実行時の会話（圧縮後）、「historical ビュー」は圧縮前も含めた完全な履歴を指す。
+//
+// 【補足】テストで作った一時ディレクトリ。afterEach で spy を戻し、ディレクトリを削除する。
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -47,6 +60,8 @@ afterEach(async () => {
   );
 });
 
+// 【補足】アシスタントメッセージを作るヘルパー。uuid と message.id は毎回ランダム。
+// stopReason を明示的に undefined にした場合は既定の 'end_turn' になる点に注意（null を渡すと未完了扱い）。
 function makeAssistantMessage(options?: {
   text?: string;
   content?: AssistantMessage['message']['content'];
@@ -82,12 +97,15 @@ function makeAssistantMessage(options?: {
   };
 }
 
+// 【補足】一時ディレクトリ内の session.jsonl のパスを返す（ファイルは未作成）。
 async function createTempFile(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'transcript-reader-'));
   tempDirs.push(dir);
   return path.join(dir, 'session.jsonl');
 }
 
+// 【補足】ランタイムの Message に transcript 保存時の付帯情報（parentUuid, sessionId など）を付けて TranscriptMessage にする。
+// writer を通さずに任意の親子関係・壊れたデータを直接ファイルに書くテストで使う。
 function toTranscriptMessage(
   message: Message,
   parentUuid: string | null,
@@ -111,6 +129,15 @@ function toTranscriptMessage(
  *
  * 这个适配器只存在于测试中，用于逐项验证历史 transcript 语义；生产代码不再
  * 提供旧测试观察面。
+ *
+ * 日本語
+ * 新しい Reader の階層型アーキテクチャを組み合わせ、旧テストが使っていた観察用インターフェースを再現する。
+ *
+ * このアダプターはテスト専用で、過去の transcript の意味を 1 項目ずつ検証するために存在する。
+ * 本番コードはもう旧テスト向けのインターフェースを提供しない。
+ * 【補足】readTranscriptForLoad は resolveSession の結果を旧形式（entries / messages / leafUuids / 各種メタデータ）に詰め替え、
+ * buildConversationChain は resolveTranscriptChain（graph-resolver.ts）を、filterUnresolvedToolUses は
+ * resume-projector.ts の同名関数を呼ぶだけの薄いラッパー。
  */
 class RepositoryCompatibilityHarness {
   private readonly repository = new TranscriptRepository();
@@ -170,6 +197,8 @@ class RepositoryCompatibilityHarness {
 }
 
 describe('transcript repository compatibility', () => {
+  // 【補足】writer で user → 添付 3 種（スキル一覧・フック出力・旧形式の dynamic_skill）→ assistant を記録し、
+  // 再読込した messages に添付が元の位置・順序のまま残ることを確認する（添付がターンの境界からずれるとモデルの文脈が変わる）。
   it('resumes all attachments at their original turn boundary', async () => {
     const filePath = await createTempFile();
     const { writer } = await createTestTranscriptWriter({
@@ -198,6 +227,7 @@ describe('transcript repository compatibility', () => {
       }),
     ) as unknown as Message;
     // Historical attachments remain readable without a runtime model.
+    // 過去の添付は、対応する実行時モデル（クラス）が無くても読み込めるままでなければならない。
     const dynamicSkill = {
       type: 'attachment',
       uuid: 'historical-dynamic-skill',
@@ -232,6 +262,8 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】途中の添付が壊れている（attachment: null）場合、その添付だけを落とし、
+  // 後続の assistant の親を壊れた添付の親（user）に繋ぎ替えて会話を保つことを確認する。
   it('drops a malformed persisted attachment without losing later conversation messages', async () => {
     const filePath = await createTempFile();
     const user = createUserMessage('continue after a damaged attachment');
@@ -275,6 +307,7 @@ describe('transcript repository compatibility', () => {
     expect(projected?.leafUuid).toBe(assistant.uuid);
   });
 
+  // 【補足】会話の途中に task_reminder（タスク一覧のリマインダー添付）が挟まっていても、チェーンが途切れずに全件復元される。
   it('keeps the complete resume chain across a durable task reminder', async () => {
     const filePath = await createTempFile();
     const { writer } = await createTestTranscriptWriter({
@@ -337,6 +370,8 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】末尾が task_reminder の場合、会話の末端（leafUuid）と次に書き込むときの親（mainParentUuid）は
+  // 直前の user に正規化される（リマインダーは会話の本体ではないため）。表示用 messages にはリマインダーも残る。
   it('normalizes a task-reminder leaf to its user ancestor', async () => {
     const filePath = await createTempFile();
     const { writer } = await createTestTranscriptWriter({
@@ -387,6 +422,9 @@ describe('transcript repository compatibility', () => {
     expect(writerState.mainParentUuid).toBe(user.uuid);
   });
 
+  // 【補足】user の子に「完了した応答」と「未完了の応答（stop_reason: null）」の 2 分岐があり、
+  // 未完了側の末尾にリマインダーが付いている。リマインダーがあるからといって未完了分岐を安定した末端とみなさず、
+  // 完了した stableAssistant を末端として選ぶことを確認する。
   it('does not let a terminal task reminder make an incomplete branch stable', async () => {
     const filePath = await createTempFile();
     const user = createUserMessage('choose the stable branch');
@@ -453,6 +491,11 @@ describe('transcript repository compatibility', () => {
     expect(writerState.mainParentUuid).toBe(stableAssistant.uuid);
   });
 
+  // 【補足】user → assistant → compact_boundary → resumedAssistant を記録し、last-prompt と workspace-directories の
+  // メタデータを追記する。期待値:
+  //   1. compact 境界の存在・最後のプロンプト・ワークスペースディレクトリがメタデータとして読める
+  //   2. 既定の会話チェーンは境界以降（boundary → resumedAssistant）だけになる（圧縮前は runtime には不要）
+  //   3. 境界の物理的な親は null に付け替えられ、logicalParentUuid に元の親（assistant）が残る
   it('reads transcript entries and rebuilds the latest conversation chain', async () => {
     const filePath = await createTempFile();
     const { writer } = await createTestTranscriptWriter({
@@ -530,6 +573,8 @@ describe('transcript repository compatibility', () => {
     expect(relinkedBoundary?.logicalParentUuid).toBe(assistant.uuid);
   });
 
+  // 【補足】runtime-config（モデル名・推論強度・コンテキストウィンドウ）を 2 回記録した場合、後から書いた値が採用される。
+  // null も「未設定に戻した」という有効な値として保持される（contextWindow: null）。
   it('keeps the latest runtime config metadata for each session', async () => {
     const filePath = await createTempFile();
     const { writer } = await createTestTranscriptWriter({
@@ -568,6 +613,8 @@ describe('transcript repository compatibility', () => {
     });
   });
 
+  // 【補足】recordMessages の第 2 引数（親 uuid）付きで同じメッセージを再記録しても重複せず、
+  // buildConversationChain に末端を明示すればその地点までのチェーンが得られることを確認する。
   it('uses explicit leafUuid when provided', async () => {
     const filePath = await createTempFile();
     const { writer } = await createTestTranscriptWriter({
@@ -604,6 +651,12 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】Rewind 後の状態を再現: 2 往復の会話の後、firstAssistant を末端とする active-leaf マーカー（rewound: true）がある。
+  // 期待値:
+  //   1. 再開時の messages はマーカーの地点（firstUser, firstAssistant）まで
+  //   2. file-history-snapshot や content-replacement も、アクティブなチェーン上のメッセージに対応するものだけが残る
+  //   3. 呼び出し側が leafUuid を明示すれば、マーカーより優先される（巻き戻された分岐も読める）
+  //   4. 次に書き込むときの親（mainParentUuid）はマーカーの地点になる
   it('resumes from the latest active leaf marker for the requested session', async () => {
     const filePath = await createTempFile();
     const firstUser = createUserMessage('first');
@@ -716,6 +769,8 @@ describe('transcript repository compatibility', () => {
     ).resolves.toMatchObject({ mainParentUuid: firstAssistant.uuid });
   });
 
+  // 【補足】leafUuid: null のマーカーは「最初まで巻き戻した」ことを表し、既存メッセージがあっても空の会話として再開する。
+  // 次の書き込みの親も null（新しい根）になる。
   it('treats an active null marker as an explicitly empty conversation', async () => {
     const filePath = await createTempFile();
     const existing = toTranscriptMessage(createUserMessage('existing'), null);
@@ -744,6 +799,8 @@ describe('transcript repository compatibility', () => {
     ).resolves.toMatchObject({ mainParentUuid: null });
   });
 
+  // 【補足】マーカーが存在しない uuid を指している場合、再開を失敗させず既定の末端にフォールバックし、
+  // 理由付きの警告ログ（reason=missing）を出す。vi.spyOn(...).mockImplementation で実際のログ出力は抑止している。
   it('records a diagnostic and falls back when the persisted active leaf is missing', async () => {
     const filePath = await createTempFile();
     const existing = toTranscriptMessage(createUserMessage('existing'), null);
@@ -780,6 +837,7 @@ describe('transcript repository compatibility', () => {
     );
   });
 
+  // 【補足】マーカーが「親が欠落した system メッセージ」を指している場合は、正常な会話の末端（existing）にフォールバックする。
   it('falls back to a healthy conversation when the active system leaf has a dangling parent', async () => {
     const filePath = await createTempFile();
     const existing = toTranscriptMessage(
@@ -824,6 +882,8 @@ describe('transcript repository compatibility', () => {
     ).resolves.toMatchObject({ mainParentUuid: existing.uuid });
   });
 
+  // 【補足】マーカーが別セッション（session-2）のメッセージを指している場合も、不正として既定の末端にフォールバックし
+  // reason=session-mismatch の警告を出す（別セッションの会話を誤って再開しないため）。
   it('records a diagnostic and falls back when the active leaf belongs to another session', async () => {
     const filePath = await createTempFile();
     const localLeaf = toTranscriptMessage(createUserMessage('local'), null, {
@@ -870,6 +930,7 @@ describe('transcript repository compatibility', () => {
     );
   });
 
+  // 【補足】active-leaf マーカーが無い古いファイルでは、従来どおり最新の末端を選ぶ（後方互換性）。
   it('preserves legacy default leaf selection when no marker exists', async () => {
     const filePath = await createTempFile();
     const first = toTranscriptMessage(createUserMessage('first'), null);
@@ -890,6 +951,8 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】最後のマーカー行が書き込み途中で切れている（クラッシュ等）場合、その行は malformed として診断に記録し、
+  // 直前の完全なマーカーを採用する。line: 6 は 1 始まりの行番号で、6 行目が途中で切れた行。
   it('honors the last complete marker when a later active leaf line is truncated', async () => {
     const filePath = await createTempFile();
     const firstUser = createUserMessage('first');
@@ -937,6 +1000,9 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】compact 処理は「境界を書く → active-leaf マーカーで確定する」の 2 段階。requiresActiveLeafCommit: true の境界が
+  // 書かれたが確定マーカーが無い（途中で中断した）場合、未確定の圧縮は無視して以前の末端（retainedUser）から再開する。
+  // 6MiB のメッセージを使うのは、大きなファイル向けの読み取り経路（圧縮前の読み飛ばし）でも同じ判断になることを確かめるため【推測】。
   it('resumes the previous active leaf when compaction stops before its commit marker', async () => {
     const filePath = await createTempFile();
     const retainedUser = createUserMessage('x'.repeat(6 * 1024 * 1024));
@@ -980,6 +1046,7 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】ユーザーが打った原文（連続空白や改行を含む humanInput）が保存→再読込で 1 文字も変わらないことを確認する（Rewind の再入力に使うため）。
   it('round-trips exact human input whitespace through transcript projection', async () => {
     const filePath = await createTempFile();
     const { writer } = await createTestTranscriptWriter({
@@ -1007,6 +1074,8 @@ describe('transcript repository compatibility', () => {
     });
   });
 
+  // 【補足】思考（thinking）ブロックだけで中断された未完了の応答は末端候補（leafUuids）には含まれるが、
+  // 再開用のチェーン選択では飛ばし、完了した stableAssistant を選ぶ（中途半端な応答から再開すると API エラーの原因になる）。
   it('skips dangling thinking-only assistant leaves when selecting resume chain', async () => {
     const filePath = await createTempFile();
     const user = createUserMessage('hello');
@@ -1057,6 +1126,7 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】テキストはあるが stop_reason が終了を示さない（途中で切れた）応答も、再開チェーンの選択では飛ばすことを確認する。
   it('skips dangling non-terminal assistant leaves when selecting resume chain', async () => {
     const filePath = await createTempFile();
     const user = createUserMessage('hello');
@@ -1098,6 +1168,11 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】5MB を超える大きなファイルで compact 境界がある場合、境界より前の古いメッセージは
+  // runtime 用の読み込みから除外（prune）して、メモリと時間を節約する。期待値:
+  //   1. 除外した件数が diagnostics（pre-compact-message-pruned）に記録される
+  //   2. タイトルやタグなどのメタデータは境界より前に書かれていても失われない
+  //   3. 古いメッセージに紐づく file-history-snapshot / content-replacement も除外され、境界以降の分だけが残る
   it('prunes pre-compact transcript messages for large resume loads', async () => {
     const filePath = await createTempFile();
     const largeText = 'x'.repeat(700 * 1024);
@@ -1227,6 +1302,10 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】圧縮が 2 回行われた履歴で、2 種類のビューを比較する:
+  //   - runtime: 最後の境界以降（secondBoundary → secondSummary → finalAssistant）だけ
+  //   - historical の chain: logicalParentUuid をたどって最初から最後まで全部つながる
+  //   - historical の messages: 境界と要約（圧縮の産物）を除いた実際の会話メッセージだけ
   it('projects runtime and historical views across multiple Compact boundaries', async () => {
     const filePath = await createTempFile();
     const oldUser = createUserMessage('old user');
@@ -1307,6 +1386,8 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】5MB 超でも historical ビューを明示した場合は、圧縮前の古いメッセージを除外せずに先頭から読むことを確認する。
+  // profile: { kind: 'compact-tail' } を指定しても、view: 'historical' が優先される。
   it('keeps pre-compact nodes in historical view for transcripts over 5 MB', async () => {
     const filePath = await createTempFile();
     const largeText = 'x'.repeat(900 * 1024);
@@ -1357,6 +1438,8 @@ describe('transcript repository compatibility', () => {
     expect(historical?.messages.at(-1)?.uuid).toBe(postAssistant.uuid);
   });
 
+  // 【補足】高速化のため境界をテキスト検索で探す実装でも、タイトルや最終プロンプトの値に 'compact_boundary' という文字列が
+  // 含まれているだけの行を境界と誤認しないこと、そうしたメタデータも失わないことを確認する。
   it('keeps pre-compact metadata whose value contains compact boundary marker', async () => {
     const filePath = await createTempFile();
     const largeText = 'x'.repeat(700 * 1024);
@@ -1419,6 +1502,7 @@ describe('transcript repository compatibility', () => {
     expect(result.lastPrompts.get('session-1')).toBe('compact_boundary');
   });
 
+  // 【補足】大きなファイルでも compact 境界が無ければ、どこも除外せず全メッセージを読む（除外してよい根拠が無いため）。
   it('keeps full transcript for large resume loads without compact boundary', async () => {
     const filePath = await createTempFile();
     const largeText = 'x'.repeat(700 * 1024);
@@ -1448,6 +1532,12 @@ describe('transcript repository compatibility', () => {
     expect(result.messages.has(lines[0].uuid)).toBe(true);
   });
 
+  // 【補足】preservedSegment（圧縮時に要約せず原文のまま残した直近のメッセージ区間）を持つ境界のケース。
+  // ファイル上では preservedUser の親は oldAssistant だが、再開時には次のように付け替える:
+  //   - preservedUser の親 → summary（anchorUuid）
+  //   - 境界の後に続く postAssistant の親 → preservedAssistant（tailUuid）
+  // 結果のチェーンは boundary → summary → preservedUser → preservedAssistant → postAssistant となり、
+  // 圧縮前の oldUser/oldAssistant とそれに紐づく content-replacement は除外される。
   it('relinks preserved segment after compact boundary on resume', async () => {
     const filePath = await createTempFile();
     const oldUser = createUserMessage('old user');
@@ -1550,8 +1640,17 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】2 回目の圧縮が preservedSegment を持つ履歴で、historical の系譜と Rewind 計画が正しく作れるかを確認する。
+  //   1. runtime は「境界 → 要約 → 保存区間 → 圧縮後の会話」
+  //   2. historical の chain は最初の境界から中断された最後の入力（abortedUser）まで全部
+  //   3. Rewind 先によって残る部分が変わる:
+  //      - 圧縮後の abortedUser へ戻す → runtime と同じ並び（compactRuntime）が残る
+  //      - 保存区間の preservedUser へ戻す → 境界と要約だけが残る
+  //      - 圧縮前の oldUser へ戻す → 1 回目の境界と要約だけが残る
+  //   4. historical の chain をそのままコピーした fork ファイルも、同じ chain として読み直せる
   it('keeps a preserved-segment boundary on the historical lineage for rewind', async () => {
     const filePath = await createTempFile();
+    // 【補足】分を指定して 2 桁ゼロ埋め（padStart）の ISO 時刻文字列を作るヘルパー。
     const at = (minute: number) =>
       `2026-05-12T00:${String(minute).padStart(2, '0')}:00.000Z`;
     const olderBoundary: SystemMessage = {
@@ -1618,6 +1717,7 @@ describe('transcript repository compatibility', () => {
       }),
       toTranscriptMessage(summary, boundary.uuid),
       // Post-compact records continue from the preserved tail on disk.
+      // ディスク上では、圧縮後のレコードは保存区間の末尾（preservedAssistant）から続く。
       toTranscriptMessage(postUser, preservedAssistant.uuid),
       toTranscriptMessage(postAssistant, postUser.uuid),
       toTranscriptMessage(abortedUser, postAssistant.uuid),
@@ -1687,6 +1787,7 @@ describe('transcript repository compatibility', () => {
     ).toEqual([olderBoundary.uuid, olderSummary.uuid]);
 
     // A forked copy already stores the relinked parents and logical parent.
+    // fork したコピーには、付け替え済みの親と論理的な親がすでに保存されている。
     const forkedPath = await createTempFile();
     await fs.writeFile(
       forkedPath,
@@ -1701,6 +1802,12 @@ describe('transcript repository compatibility', () => {
     );
   });
 
+  // 【補足】（テスト名の訳）file-history-snapshot の更新を畳み込み、最終的なスナップショット列にする。
+  // file-history-snapshot は、各ユーザー入力の時点で追跡中ファイルのバックアップ版を記録するエントリ（ファイル変更の巻き戻しに使う）。
+  // 同じ messageId に対する isSnapshotUpdate: true の更新は、別の 1 件として増やさず直前のスナップショットに上書き（畳み込み）する。
+  // 期待値:
+  //   1. ファイル上の最初のエントリには promptId / sessionId といった余分なフィールドが書かれない
+  //   2. 読み込み結果は 2 件（user の最終版 v1 と secondUser の v2）になる
   it('将 file-history-snapshot 更新折叠成最终快照链', async () => {
     const filePath = await createTempFile();
     const { writer } = await createTestTranscriptWriter({
@@ -1796,6 +1903,8 @@ describe('transcript repository compatibility', () => {
     });
   });
 
+  // 【補足】対応する tool_result が無い tool_use（ツール実行途中で中断したもの）は再開時に除去する。
+  // LLM API は tool_use の後に必ず対応する tool_result を要求するため、残したまま送るとエラーになる。
   it('filters unresolved tool_use assistant messages', () => {
     const reader = new RepositoryCompatibilityHarness();
 
@@ -1848,6 +1957,9 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】テキストと未解決 tool_use が混在する応答は、メッセージ全体を捨てずに tool_use ブロックだけを取り除く。
+  // 元のオブジェクト（mixedAssistant）は変更せず、新しいオブジェクトを返す（イミュータブル）ことも確認している。
+  // if (filtered[0]?.type === 'assistant') は型の絞り込み（narrowing）で、ブロック内では assistant 型として扱える。
   it('preserves assistant text while removing unresolved tool_use blocks', () => {
     const reader = new RepositoryCompatibilityHarness();
 
@@ -1884,6 +1996,8 @@ describe('transcript repository compatibility', () => {
     }
   });
 
+  // 【補足】並列ツール呼び出しでは、1 つの LLM 応答（同じ message.id）が tool_use ごとに別メッセージ（A, B）として記録される。
+  // 結果が B → A の順に返ってきても、チェーン再構築で取りこぼし（親から辿れない孤立した結果）が出ず、全件がつながることを確認する。
   it('recovers orphaned parallel tool results after chain reconstruction', async () => {
     const filePath = await createTempFile();
     const { writer } = await createTestTranscriptWriter({
@@ -1971,6 +2085,9 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】旧バージョン（v0.1.33）では parentUuid に親の uuid ではなく message.id を書いていた。
+  // 読み込み時に message.id → uuid の対応を引いて正しい親に付け替え、usage などの既存フィールドも保持することを確認する。
+  // parentUuid: '' は旧形式での「親なし」。
   it('normalizes legacy parentUuid links that point to message.id', async () => {
     const filePath = await createTempFile();
     const lines = [
@@ -2039,6 +2156,8 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】旧形式で並列ツール呼び出しの 2 メッセージが同じ message.id を共有している場合、message.id だけでは親を一意に決められない。
+  // tool_result の tool_use_id と、assistant 側の tool_use の id を突き合わせて、正しい親（A の結果は A、B の結果は B）に付け替える。
   it('matches legacy shared message.id parents by tool_use_id', async () => {
     const filePath = await createTempFile();
     const lines = [
@@ -2184,6 +2303,10 @@ describe('transcript repository compatibility', () => {
     );
   });
 
+  // 【補足】Go 実装の旧版（v0.1.44）が書いた transcript では、1 つの応答が複数行に分割され、各行が同じ message.id を共有し、
+  // 子は message.id を親として指している（同じ親を持つ兄弟が並ぶ形）。読み込み時に、ファイル順で兄弟を直列につなぎ直して
+  // user → tool_use A → tool_use B → result A → result B → thinking → text → ローカルコマンド の 1 本のチェーンにすることを確認する
+  // （thinking の親が、結果の最後の行 tool-result-b に付け替わる点がポイント）。
   it('rebuilds Go transcript chains split across shared message ids', async () => {
     const filePath = await createTempFile();
     const lines = [
@@ -2365,6 +2488,7 @@ describe('transcript repository compatibility', () => {
     ]);
   });
 
+  // 【補足】ファイルが存在しない場合は例外ではなく空の状態を返す（新規セッションなど、まだ何も書いていないケース）。
   it('returns empty state for missing transcript files', async () => {
     const reader = new RepositoryCompatibilityHarness();
     const filePath = path.join(await createTempFile(), '..', 'missing.jsonl');
@@ -2376,6 +2500,7 @@ describe('transcript repository compatibility', () => {
     expect(result.leafUuids.size).toBe(0);
   });
 
+  // 【補足】最終行に改行が無くても、JSON として完全なら 1 件として読み込む。
   it('loads a final JSONL entry without a trailing newline', async () => {
     const filePath = await createTempFile();
     const user = createUserMessage('hello');
@@ -2391,6 +2516,8 @@ describe('transcript repository compatibility', () => {
     });
   });
 
+  // 【補足】2MiB を超える行も読み込み、JSON として壊れた行（'not json'）はスキップしてその後ろの行の読み込みを続ける。
+  // entries は 2 件（巨大行と user）で、壊れた行は含まれない。
   it('loads JSONL entries larger than 2 MiB and continues after malformed lines', async () => {
     const filePath = await createTempFile();
     const user = createUserMessage('after large line');

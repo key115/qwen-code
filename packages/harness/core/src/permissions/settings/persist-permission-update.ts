@@ -17,7 +17,26 @@
  *
  * The transient destinations have nothing to persist, which is what
  * `supportsPersistence` answers.
+ *
+ * 日本語
+ * 記憶すべき権限変更をディスクに書き込み、それが行われたことを報告する。
+ *
+ * これは、ユーザーが「常に許可（always allow）」を選んだときに ask ハンドラが行う処理のうち
+ * 「永続化」の半分にあたる。ハンドラは二重に書き込む — ホストの設定ファイルにはここを通して、
+ * 実行中のルール集合にはモジュール自身のセッター経由で。モジュールは設定ファイルに一切触れず、
+ * このファイルは呼び出しの可否を判定しない。両者を分けておくことで、判定エンジンがディスクに
+ * ついて何も知らなくても選択を記憶できる。
+ *
+ * 一時的な保存先（session など）には永続化するものがない。それを答えるのが `supportsPersistence`。
  */
+
+// 【補足】このファイルの役割（4 つの部分）:
+//   1. ルール抽出: extractRules() / hasRules()
+//   2. 永続化: persistPermissionUpdate(s)() — permissionsLoader.ts の addPermissionRulesToSettings() で書き込む
+//   3. メモリ上のルールへの適用: applyUpdatesToRules()（純粋関数）/ applyUpdatesToModule()
+//   4. 承認スコープ → 更新内容の変換: updatesForApprovalScope()
+// 主な呼び出し元: packages/harness/core/src/permissions/ask-handler/ask-handler.ts（承認時の記憶）、
+// packages/harness/cli/src/ui/components/permissions/usePermissionRules.ts（ルール管理 UI）。
 
 import type {
   PermissionUpdate,
@@ -39,10 +58,16 @@ import {
 // ============================================================================
 // Rule Extraction
 // ============================================================================
+// ルールの抽出
 
 /**
  * Extracts all rule values from a list of permission updates.
  * Only considers 'addRules' updates — other update types are skipped.
+ *
+ * 日本語
+ * 権限更新の一覧からルール値をすべて取り出す。
+ * 'addRules' の更新だけを対象とし、他の種類はスキップする。
+ * 【補足】flatMap は各要素を配列に変換して 1 段平坦化する（Java Stream の flatMap と同じ）。
  */
 export function extractRules(
   updates: PermissionUpdate[] | undefined,
@@ -61,6 +86,9 @@ export function extractRules(
 
 /**
  * Returns whether any of the updates contain permission rules.
+ *
+ * 日本語
+ * 更新のいずれかが権限ルールを含むかどうかを返す。
  */
 export function hasRules(updates: PermissionUpdate[] | undefined): boolean {
   if (!updates) return false;
@@ -72,10 +100,15 @@ export function hasRules(updates: PermissionUpdate[] | undefined): boolean {
 // ============================================================================
 // Persistence Helpers
 // ============================================================================
+// 永続化ヘルパー
 
 /**
  * Destinations that support writing to disk (settings files).
  * Session and CLI arg rules are transient and cannot be persisted.
+ *
+ * 日本語
+ * ディスク（設定ファイル）への書き込みに対応する保存先。
+ * セッションや CLI 引数のルールは一時的なもので永続化できない。
  */
 export type PersistableDestination =
   | 'localSettings'
@@ -84,6 +117,9 @@ export type PersistableDestination =
 
 /**
  * Type guard: returns true if the destination supports persistence to disk.
+ *
+ * 日本語
+ * 型ガード: 保存先がディスクへの永続化に対応していれば true を返す。
  */
 export function supportsPersistence(
   destination: PermissionUpdateDestination,
@@ -103,8 +139,17 @@ export function supportsPersistence(
  * For 'session' destination or non-rule updates, only in-memory context
  * transformation is needed (handled by applyPermissionUpdate).
  *
- * @param update The permission update to persist
- * @param writer Optional SettingsWriter for disk I/O. When absent, persistence is skipped.
+ * 日本語
+ * 1 つの権限更新を適切な設定ソースに永続化する。
+ *
+ * 編集可能な保存先への 'addRules' 更新は、渡された SettingsWriter を通して設定 JSON ファイルに書き込む。
+ * 'session' の保存先やルール以外の更新は、メモリ上の変換だけで足りる（applyPermissionUpdate が担当）。
+ * 【補足】戻り値: 書き込み失敗時のみ false、それ以外は undefined（void）。
+ * 【注意: 実装との差異】'replaceRules' も addPermissionRulesToSettings() で処理しているため、
+ * ディスク上では既存ルールの「置き換え」ではなく「追加（重複除去）」になる。
+ *
+ * @param update The permission update to persist （永続化する権限更新）
+ * @param writer Optional SettingsWriter for disk I/O. When absent, persistence is skipped. （ディスク I/O 用の SettingsWriter。省略時は永続化をスキップ）
  */
 export function persistPermissionUpdate(
   update: PermissionUpdate,
@@ -138,18 +183,29 @@ export function persistPermissionUpdate(
       // For now, removeRules persistence is handled at the in-memory layer
       // (applyPermissionUpdate). Disk persistence requires reading the current
       // settings file, which is not yet supported by the SettingsWriter interface.
+      //
+      // ルール削除の永続化: 既存ルールを読み、削除対象を除外し、replaceRules と同じ意味で書き戻す。
+      // 現時点では removeRules の永続化はメモリ層（applyPermissionUpdate）で扱う。ディスクへの
+      // 永続化には現在の設定ファイルの読み込みが必要だが、SettingsWriter インターフェースは
+      // まだそれに対応していない。
+      // 【補足】【推測】現在の SettingsWriter には mutateSettingsForSource（読み込み込みの更新）が
+      // あるため、この説明は古い可能性がある。ルール削除は permissionsLoader.ts の
+      // deletePermissionRuleFromSettings() が別途担っている。
       break;
 
     case 'setMode':
       // setMode persistence: write the mode to the settings file.
       // Requires SettingsWriter support for mode changes — currently handled
       // at the in-memory layer (applyPermissionUpdate).
+      // モード設定の永続化: モードを設定ファイルに書き込む。SettingsWriter のモード変更対応が
+      // 必要で、現時点ではメモリ層（applyPermissionUpdate）で扱う。
       break;
 
     case 'addDirectories':
     case 'removeDirectories':
       // Directory persistence: write/remove directories in settings.
       // Currently handled at the in-memory layer (applyPermissionUpdate).
+      // ディレクトリの永続化: 設定にディレクトリを追加/削除する。現時点ではメモリ層で扱う。
       break;
 
     default:
@@ -161,8 +217,14 @@ export function persistPermissionUpdate(
  * Persists multiple permission updates, batching writes by destination and behavior
  * to minimize file I/O.
  *
- * @param updates The permission updates to persist
- * @param writer Optional SettingsWriter for disk I/O
+ * 日本語
+ * 複数の権限更新を永続化する。ファイル I/O を減らすため、保存先と振る舞いごとに書き込みをまとめる。
+ * 【補足】例: [addRules(local, allow, A), addRules(local, allow, B)] は
+ * キー "localSettings:allow" の 1 バッチになり、ファイル書き込みは 1 回で済む。
+ * 書き込み失敗は戻り値で報告されない（握りつぶされる）点に注意。
+ *
+ * @param updates The permission updates to persist （永続化する権限更新の一覧）
+ * @param writer Optional SettingsWriter for disk I/O （ディスク I/O 用の SettingsWriter。省略可）
  */
 export function persistPermissionUpdates(
   updates: PermissionUpdate[],
@@ -171,6 +233,7 @@ export function persistPermissionUpdates(
   if (!writer) return;
 
   // Group rules by (destination, behavior) to batch writes
+  // 書き込みをまとめるため、(保存先, 振る舞い) の組でルールをグループ化する
   const batches = new Map<
     string,
     {
@@ -206,6 +269,7 @@ export function persistPermissionUpdates(
       case 'addDirectories':
       case 'removeDirectories':
         // These types are persisted individually via persistPermissionUpdate
+        // これらの種類は persistPermissionUpdate で個別に永続化する
         persistPermissionUpdate(update, writer);
         break;
       default:
@@ -225,6 +289,7 @@ export function persistPermissionUpdates(
 // ============================================================================
 // Applying updates to the live rule set
 // ============================================================================
+// 実行中のルール集合への更新の適用
 
 /**
  * Fold a batch of updates into a rule set and return the result.
@@ -237,6 +302,18 @@ export function persistPermissionUpdates(
  * `setMode` and the directory updates are not rule changes, so they are reported
  * back separately rather than folded in — the caller applies those through their
  * own setters.
+ *
+ * 日本語
+ * 一連の更新をルール集合に畳み込み（fold）、結果を返す。
+ *
+ * モジュールが持つのはセッターであって更新用の言語ではない。「これらのルールを追加」や
+ * 「このディレクトリについて確認しない」はホスト側の語彙だからだ。この関数は前者を後者に翻訳する。
+ * 純粋関数なので、結果を `setRules` / `setPermissionMode` に渡すか、永続化もするかは呼び出し側が決める。
+ *
+ * `setMode` とディレクトリ更新はルール変更ではないので、畳み込まずに別途返す。
+ * 呼び出し側がそれぞれのセッターで適用する。
+ * 【補足】allow/deny/ask の各オブジェクトはスプレッドでシャローコピーしてから変更するので、
+ * 引数の rules 自体は書き換えない（イミュータブルな更新）。
  */
 export function applyUpdatesToRules(
   rules: PermissionRules,
@@ -299,7 +376,7 @@ export function applyUpdatesToRules(
   return { rules: next, mode, addedDirectories, removedDirectories };
 }
 
-/** Rules and additional-directory access shared by permission stores. */
+/** Rules and additional-directory access shared by permission stores. （権限ストアが共通で持つ、ルールと追加ディレクトリへのアクセス口） */
 export interface PermissionRuleStore {
   getRules(): PermissionRules;
   setRules(rules: PermissionRules): void;
@@ -311,6 +388,12 @@ export interface PermissionRuleStore {
  * Apply updates to a live rule store. The mode is returned, not applied:
  * callers must route it through Config so entering/leaving Auto can strip and
  * restore allow rules.
+ *
+ * 日本語
+ * 実行中のルールストアに更新を適用する。モードは適用せずに返すだけ: Auto モードへの出入りで
+ * allow ルールを一時的に外したり戻したりできるよう、呼び出し側は Config 経由でモードを設定すること。
+ * 【補足】追加ディレクトリは「削除 → 既存を残す → 重複しない追加分を末尾に」の順で再構成する。
+ * 呼び出し元: packages/harness/cli/src/ui/components/permissions/usePermissionRules.ts
  */
 export function applyUpdatesToModule(
   permission: PermissionRuleStore,
@@ -340,6 +423,7 @@ export function applyUpdatesToModule(
 // ============================================================================
 // What a prompt option means
 // ============================================================================
+// 確認プロンプトの各選択肢の意味
 
 /**
  * The rule changes an approval scope implies.
@@ -350,6 +434,20 @@ export function applyUpdatesToModule(
  * call; the scope comes from the user, who knows how long they mean it for.
  *
  * `undefined` means "grant nothing" — once-only and cancel change no rules.
+ *
+ * 日本語
+ * 承認スコープが意味するルール変更を返す。
+ *
+ * プロンプトは「今回だけ許可」「このセッション中は許可」「常に許可」を提示するが、後の 2 つの違いは
+ * ルールを「どこに」書くかだけである。提案（suggestions）はツールのチェック処理から来る（どんな
+ * ルールならこの呼び出しをカバーできるかを知っている）。スコープはユーザーから来る（どれだけの
+ * 期間その許可を有効にしたいかを知っている）。
+ *
+ * `undefined` は「何も付与しない」を意味する — 今回だけ・キャンセルはルールを変更しない。
+ * 【補足】変換例:
+ *   - 'session': すべての提案の destination を 'session' に置き換え（メモリ上のみ）
+ *   - 'persist': destination が 'session' の提案だけ 'localSettings' に置き換え（ファイルに保存）
+ * 呼び出し元: packages/harness/core/src/permissions/ask-handler/ask-handler.ts
  */
 export function updatesForApprovalScope(
   scope: 'once' | 'session' | 'persist' | 'cancel',
@@ -366,6 +464,7 @@ export function updatesForApprovalScope(
   if (scope === 'persist') {
     // A suggestion that defaults to `session` would be dropped by the persister,
     // so "always" has to name a real file to write to.
+    // `session` が既定の提案は永続化処理で捨てられてしまうので、「常に」の場合は実在の書き込み先ファイルを指定する必要がある。
     return suggestions.map((suggestion) =>
       suggestion.destination === 'session'
         ? { ...suggestion, destination: 'localSettings' as const }

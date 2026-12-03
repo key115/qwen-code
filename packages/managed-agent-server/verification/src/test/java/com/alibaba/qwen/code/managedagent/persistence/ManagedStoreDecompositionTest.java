@@ -20,7 +20,16 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: 巨大なファサード（facade、窓口クラス）ManagedAgentStore / JdbcManagedSessionStore を
+// 内部の小さな協調クラス（COMPONENTS）に分割した構造が崩れないよう、リフレクションとソース文字列で「設計ルール」を固定する
+// アーキテクチャテスト。主なルール:
+// - 協調クラスは final・非 public・インターフェース無し・Spring コンポーネントではない普通のオブジェクト
+// - フィールドはすべて final（不変）で、ファサード自身を参照しない（循環参照の禁止）
+// - @Transactional はファサードだけに付ける（協調クラスには付けない）
+// - ファサードの公開メソッド一覧とトランザクション属性を文字列で固定（意図しない追加・変更を検知）
+// - ファサードのソースに業務 SQL を書かない（SQL は協調クラス側に置く）
 class ManagedStoreDecompositionTest {
+    // 【補足】分割後の協調クラスの一覧。ManagedAgentStore の親クラス群もここに含まれている必要がある。
     private static final Set<Class<?>> COMPONENTS = Set.of(
             AgentStoreRows.class,
             AgentEventJournal.class,
@@ -46,6 +55,9 @@ class ManagedStoreDecompositionTest {
             ManagedAgentReadEntries.class,
             ManagedStoreAssembly.class);
 
+    // 【補足】各協調クラスについて上記ルールを確認し、requireAcyclic で依存関係に循環が無いことを深さ優先探索で検査する。
+    // ManagedAgentReadEntries だけは final 制約の例外（ManagedAgentStore の親クラスとして継承されるため【推測】）。
+    // 最後に、ManagedAgentStore の継承階層の祖先クラスがすべて COMPONENTS に登録されていることを確認する。
     @Test
     void collaboratorsAreImmutableOrdinaryObjectsWithAcyclicDependencies() {
         for (Class<?> component : COMPONENTS) {
@@ -69,6 +81,8 @@ class ManagedStoreDecompositionTest {
         }
     }
 
+    // 【補足】ガード関数 assertNoSpringComponent 自体のテスト。@Component だけでなく、@Component を内包する
+    // @Service / @Repository（合成アノテーション）も検出できることを確認する（ガードが常に素通りしないことの保証）。
     @Test
     void componentGuardRejectsDirectAndComposedStereotypes() {
         @Component
@@ -84,11 +98,13 @@ class ManagedStoreDecompositionTest {
         }
     }
 
+    // 【補足】AnnotationUtils.findAnnotation はメタアノテーション（アノテーションに付いたアノテーション）も辿って探す。
     private static void assertNoSpringComponent(Class<?> component) {
         assertThat(AnnotationUtils.findAnnotation(component, Component.class))
                 .as("%s must not be a Spring component", component.getSimpleName()).isNull();
     }
 
+    // 【補足】visiting は現在たどっている経路上のクラス集合。同じクラスに再び到達したら循環とみなして失敗させる。
     private static void requireAcyclic(Class<?> component, Set<Class<?>> visiting) {
         assertThat(visiting.add(component)).as("dependency cycle at %s", component.getSimpleName()).isTrue();
         for (var field : component.getDeclaredFields()) {
@@ -99,6 +115,11 @@ class ManagedStoreDecompositionTest {
         visiting.remove(component);
     }
 
+    // 【補足】ファサードの非 private メソッドを「名前/引数個数:トランザクションマネージャー名:伝播:分離レベル:readOnly」
+    // （@Transactional が無ければ "-"）の形式で列挙し、期待値と完全一致することを確認する。
+    // 例: "findMessagePage/5:managedAgentTransactionManager:REQUIRED:REPEATABLE_READ:true"。
+    // メソッドの追加・削除やトランザクション属性の変更をしたら、ここの期待値も意図的に更新する必要がある。
+    // （テキストブロック """ ... """ は Java 15+ の複数行文字列リテラル。）
     @Test
     void facadesKeepTheExistingEntryAndTransactionPopulation() {
         assertEntries(ManagedAgentStore.class, """
@@ -174,6 +195,7 @@ class ManagedStoreDecompositionTest {
                 """);
     }
 
+    // 【補足】ファサードに @Qualifier("managedAgentTransactionManager") が付いていることも併せて確認する。
     private static void assertEntries(Class<?> facade, String expected) {
         assertThat(facade.getAnnotation(Qualifier.class).value()).isEqualTo("managedAgentTransactionManager");
         // The facade may inherit an entry arm from a package-private
@@ -195,6 +217,9 @@ class ManagedStoreDecompositionTest {
         assertThat(actual).containsExactlyInAnyOrderElementsOf(List.of(expected.trim().split("\\s+")));
     }
 
+    // 【補足】ファサードの .java ソースファイルを直接読み、SELECT / INSERT INTO / UPDATE MA_ / DELETE FROM が含まれないことを確認する。
+    // パスは verification モジュールから見た相対パス（../persistence/src/main/java/...）なので、Maven がモジュールディレクトリで
+    // テストを実行する前提。
     @Test
     void facadeSourcesContainNoBusinessSql() throws Exception {
         Path sources = Path.of("..", "persistence", "src", "main", "java")
@@ -204,6 +229,7 @@ class ManagedStoreDecompositionTest {
         }
     }
 
+    // 【補足】SQL 検出ガードが小文字・大小混在の SQL も（大文字化して）検出できることを確認する。
     @Test
     void sqlGuardRejectsLowerAndMixedCaseStatements() {
         for (String sql : List.of("select * from ma_session", "iNsErT iNtO ma_session values (?)",

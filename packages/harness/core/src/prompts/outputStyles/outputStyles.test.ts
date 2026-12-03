@@ -24,6 +24,21 @@ import { CONFIG_DIR } from '../../utils/paths.js';
 import type { LoadedPlugin } from '../../plugins/types.js';
 import type { OutputStyleConfig } from './types.js';
 
+// 【補足】このファイルの役割: 出力スタイル（output style）機能の単体テスト。
+// 出力スタイルとは、システムプロンプトに追加して応答の書き方を変える指示セット
+// （例: 組み込みの Explanatory=解説多め、Learning=学習向け）。次の出所があり、名前で選択される:
+// - built-in: 組み込み（builtin.ts）。'default' は「追加指示なし」を表し値は null
+// - product: 製品側が提供する組み込み扱いのスタイル（isUserVisible=false なら一覧に出ない隠しスタイル）
+// - userSettings / projectSettings: ユーザーやプロジェクトの設定ディレクトリ配下の output-styles/*.md
+// - plugin: プラグインが提供するもの（名前は「プラグイン名:スタイル名」で名前空間付け）
+// 検証対象: loader.ts（Markdown ファイルの読み込み）と resolve.ts（一覧の合成・名前解決・強制スタイル）。
+// 解決結果は prompts/sections などでシステムプロンプトに反映される【推測】。
+
+// 【補足】以下はテスト用ヘルパー:
+// - mkTmpWorkspace(): 一時的な作業ディレクトリを作る
+// - writeStyle(): スタイル定義の Markdown（先頭に --- で囲んだ YAML フロントマター）を書き出す
+// - fakeLoadedPlugin(): output-styles ディレクトリを持つ偽のプラグイン情報を作る
+// - productStyle(): 製品提供スタイルの設定オブジェクトを作る（Partial<T> は T の全項目を省略可能にした型）
 function mkTmpWorkspace(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'outputstyle-test-'));
 }
@@ -64,6 +79,10 @@ function productStyle(
 
 // Shared fixture scaffolding: gives every test its own tmp cwd plus a
 // separate tmp home used as the "user" settings root.
+//
+// 日本語
+// 共通のテスト用足場: 各テストに専用の一時カレントディレクトリ（プロジェクト側）と、
+// 「ユーザー」設定のルートとして使う別の一時ホームディレクトリを用意する。
 interface TestFixtures {
   tmpCwd: string;
   tmpHome: string;
@@ -80,6 +99,8 @@ function teardownFixtures(f: TestFixtures): void {
   fs.rmSync(f.tmpHome, { recursive: true, force: true });
 }
 
+// 【補足】組み込みスタイルの定義そのものを確認: default は null（追加指示なし）、
+// Explanatory / Learning は built-in として正しい本文を持つ。
 describe('built-in output styles', () => {
   it('has default as null', () => {
     expect(BUILTIN_OUTPUT_STYLES[DEFAULT_OUTPUT_STYLE_NAME]).toBeNull();
@@ -99,6 +120,7 @@ describe('built-in output styles', () => {
   });
 });
 
+// 【補足】複数の出所のスタイルを 1 つの一覧に合成する際の優先順位と、名前解決の規則を検証する。
 describe('output style merging', () => {
   let tmpCwd: string;
   let fixtures: TestFixtures;
@@ -124,6 +146,7 @@ describe('output style merging', () => {
     expect(all['Mine']?.source).toBe('projectSettings');
   });
 
+  // 【補足】同名ならプロジェクト設定がユーザー設定に勝つ（より具体的な設定を優先する、という一般的な規則）。
   it('project-level styles override user-level on name collision', async () => {
     const userDir = path.join(fixtures.tmpHome, CONFIG_DIR, 'output-styles');
     writeStyle(
@@ -149,6 +172,8 @@ describe('output style merging', () => {
     expect(all['Shared']?.source).toBe('projectSettings');
   });
 
+  // 【補足】ただし「定義の一覧」（getAvailableOutputStyleDefinitions）では、同名でも両方を残す。
+  // どこに何が定義されているかを UI などで見せる用途のため、上書きで消してはいけない。
   it('preserves same-name project and user definitions for discovery', async () => {
     const userDir = path.join(fixtures.tmpHome, CONFIG_DIR, 'output-styles');
     writeStyle(
@@ -194,6 +219,8 @@ describe('output style merging', () => {
     expect(learning?.source).toBe('built-in');
   });
 
+  // 【補足】隠し製品スタイル（isUserVisible: false）は、正確な名前を指定すれば使えるが、
+  // 選択肢の一覧（available / definitions）には載らないこと。
   it('resolves a hidden product style by exact name without advertising it', async () => {
     const productOutputStyles = [
       productStyle('Product-Hidden', {
@@ -221,6 +248,8 @@ describe('output style merging', () => {
     ).toBe(false);
   });
 
+  // 【補足】プロジェクト側に同名のスタイルを置いても、隠し製品スタイルを上書きしたり一覧に露出させたりできないこと。
+  // 外部ファイルで製品の内部用スタイルを乗っ取られないようにするため。
   it('does not allow external styles to expose or replace a hidden product style', async () => {
     const productOutputStyles = [
       productStyle('Product-Hidden', {
@@ -260,6 +289,7 @@ describe('output style merging', () => {
     ).toBe(false);
   });
 
+  // 【補足】一方、表示される製品スタイルは通常の組み込みと同じ扱いで、プロジェクト側の同名定義で上書きできる。
   it('treats visible product styles as built-ins that external styles may override', async () => {
     const productOutputStyles = [
       productStyle('Product-Visible', { prompt: 'product body' }),
@@ -289,6 +319,8 @@ describe('output style merging', () => {
   });
 });
 
+// 【補足】loadOutputStylesFromDir() の名前付け規則: source が 'plugin' のときだけ
+// 「プラグイン名:スタイル名」で名前空間を付け、他プラグインや利用者のスタイルと衝突しないようにする。
 describe('extension-contributed output styles', () => {
   it('loadOutputStylesFromDir tags source=plugin and pluginName with namespace', async () => {
     const extDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ext-fixture-'));
@@ -321,6 +353,9 @@ describe('extension-contributed output styles', () => {
   });
 });
 
+// 【補足】getAllOutputStyles({ plugins }) にプラグイン情報を渡したときの読み込み:
+// outputStylesPath（ディレクトリ、サブディレクトリも再帰的に探索）と outputStylesPaths（個別ファイル）、
+// および無効化されたプラグインを読み飛ばすことを検証する。
 describe('plugin output styles via LoadedPlugin path', () => {
   let fixtures: TestFixtures;
 
@@ -401,6 +436,9 @@ describe('plugin output styles via LoadedPlugin path', () => {
   });
 });
 
+// 【補足】「強制スタイル」の解決。プラグインのスタイル定義でフロントマターに force-for-plugin: true があると、
+// ユーザーがどのスタイルを選んでいても、そのプラグインのスタイルが優先して使われる。
+// 強制スタイルが無ければ通常どおり名前で解決する。
 describe('resolveOutputStyleWithForce', () => {
   let fixtures: TestFixtures;
 
@@ -421,7 +459,7 @@ describe('resolveOutputStyleWithForce', () => {
       );
       const plugin = fakeLoadedPlugin('force-plugin', osDir);
       const resolved = await resolveOutputStyleWithForce(
-        'Learning', // user wants Learning
+        'Learning', // user wants Learning （ユーザーは Learning を選んでいる）
         { plugins: [plugin] },
       );
       expect(resolved).not.toBeNull();
@@ -467,6 +505,7 @@ describe('resolveOutputStyleWithForce', () => {
       });
       expect(resolved).not.toBeNull();
       // First plugin's forced style should win
+      // 日本語: 最初のプラグインの強制スタイルが勝つべき（複数あればプラグインの並び順で先のもの）
       expect(resolved?.name).toBe('p1:First');
     } finally {
       fs.rmSync(pluginDir1, { recursive: true, force: true });
@@ -488,6 +527,7 @@ describe('resolveOutputStyleWithForce', () => {
         plugins: [plugin],
       });
       // No forced style, and 'default' maps to null
+      // 日本語: 強制スタイルは無く、'default' は null に対応する（＝追加指示なし）
       expect(resolved).toBeNull();
     } finally {
       fs.rmSync(pluginDir, { recursive: true, force: true });

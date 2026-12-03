@@ -63,6 +63,19 @@
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
+// 【補足】このファイルの役割: エージェントがクリックや入力を行う位置を利用者に見せるため、
+// 画面全体を覆う透明なウィンドウ（オーバーレイ）に「エージェント用カーソル」を描く。
+// 全体の構成:
+//   1. lib.rs の register_tools_with_cursor_and_provider() が init()（チャネル等の準備）と
+//      run_on_thread()（描画用スレッドの起動）を呼ぶ。
+//   2. tools/impl_.rs などのツール実装は、操作の前に animate_cursor_to() でカーソルを
+//      目的地まで動かして到着を await し、send_command() でクリックの波紋などを送る。
+//   3. コマンドはチャネル（std::sync::mpsc、Java の BlockingQueue に相当）を通り、
+//      描画スレッドの wnd_proc（WM_TIMER の処理）で取り出されて RenderMap に反映される。
+//   4. WM_TIMER ごとにアニメーションを進め、変化した矩形だけを UpdateLayeredWindowIndirect で
+//      画面に転送する。静止中はタイマーを遅くして CPU 使用を抑える。
+// セッション（MCP クライアントの接続単位）ごとに別のカーソルを持てる点が特徴。
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -76,6 +89,10 @@ use indexmap::IndexMap;
 // ── Global channel ────────────────────────────────────────────────────────
 // グローバルチャネル
 
+// 【補足】CMD_TX: ツール側のスレッドがコマンドを送る送信口（容量付きチャネル）。
+// CMD_RX_CELL: init() で作った受信口を、run_on_thread() が描画スレッドへ渡すまで一時保管する場所。
+// RENDER: 全カーソルの描画状態。ツール側（状態の参照）と描画スレッド（更新）の両方から
+// Mutex（Java の synchronized に相当する排他ロック）越しにアクセスされる。
 static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<OverlayMsg>> = OnceLock::new();
 static CMD_RX_CELL: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
 static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
@@ -97,6 +114,9 @@ static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
 static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<()>>>> =
     Mutex::new(None);
 
+// 【補足】到着通知の受け口を登録する。oneshot は「1 回だけ値を送れるチャネル」で、
+// Java の CompletableFuture の complete() に近い使い方をしている。
+// 同じキーの古い待機者には即座に通知して待ちを解除する（取り残しを防ぐため）。
 fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
     let mut guard = ARRIVAL_TX.lock().unwrap();
     let map = guard.get_or_insert_with(HashMap::new);
@@ -107,6 +127,7 @@ fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
     }
 }
 
+// 【補足】描画スレッドが、カーソルが目的地に着いた時点で呼ぶ。待機中の animate_cursor_to() が再開する。
 fn arrival_fire(key: &CursorKey) {
     if let Ok(mut guard) = ARRIVAL_TX.lock() {
         if let Some(map) = guard.as_mut() {
@@ -254,6 +275,13 @@ fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
     }
 }
 
+// 【補足】オーバーレイの初期化（プロセスで 1 回だけ。2 回目以降の呼び出しは OnceLock により無視）。
+// 1. 容量 4096 のコマンドチャネルを作り、送信口を CMD_TX、受信口を CMD_RX_CELL に置く。
+// 2. "default" カーソルだけを持つ RenderMap を作る（仮想画面の寸法は後で
+//    run_overlay_thread() が実際の値に更新する。ここの 1920x1080 は仮の値）。
+// 3. OS 共通部（cua_driver_core::cursor_events）から届くイベント（セッション名の表示、
+//    操作の開始/終了、テーマ選択）を OverlayCommand に変換して send_command() へ流す受け口を登録する。
+//    【注意】この登録は OnceLock の外にあるため、init() を呼ぶたびに再登録される。
 pub fn init(cfg: CursorConfig) {
     static INITIALIZED: OnceLock<()> = OnceLock::new();
     INITIALIZED.get_or_init(|| {
@@ -327,6 +355,9 @@ pub fn init(cfg: CursorConfig) {
 /// 空のキーはセッションを宣言していない匿名の実行を表す。
 /// カーソルなしの実行で何も描かないよう、コマンドを捨てる。
 /// tools::resolve_cursor_key を参照。
+// 【補足】try_send は満杯でも待たずに失敗する送信（Java の BlockingQueue.offer に相当）。
+// ツールの処理をカーソル描画のために止めないための設計。送信後に wake_overlay() で
+// 描画タイマーを高速周期へ戻し、すぐに反映されるようにする。
 pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
     if key.is_empty() {
         return;
@@ -563,6 +594,9 @@ fn seed_start_if_sentinel(key: &CursorKey, target_x: f64, target_y: f64) -> bool
 /// 借用した RenderMap を使って初期位置を設定する独立した処理。
 /// グローバルの RENDER や Win32 ウィンドウを使わず、必要に応じた項目の
 /// 作成と画面内への座標制限を単体テストできるよう切り出してある。
+// 【補足】具体例: 目的地が (500, 400) なら開始点は (360, 260)。目的地が画面左上の隅 (5, 5) で、
+// 開始点を画面内に収めた結果ほぼ目的地と重なる場合は、反対側の (145, 145) から動かし始める。
+// `rs.core.pos.0 < -50.0` は「まだ画面外の初期位置（番兵値 -200）にある」ことの判定。
 fn seed_start_in_map(map: &mut RenderMap, key: &CursorKey, target_x: f64, target_y: f64) -> bool {
     const SEED_OFFSET: f64 = 140.0;
     let (virt_x, virt_y) = (map.virt_x as f64, map.virt_y as f64);
@@ -625,6 +659,14 @@ fn seed_start_in_map(map: &mut RenderMap, key: &CursorKey, target_x: f64, target
 /// 作成直後でまだ画面外の番兵座標にあるカーソルは、seed_start_if_sentinel で先に画面内に置く。
 /// これにより最初の操作から滑らかに移動する。
 /// platform_macos::cursor::overlay::animate_cursor_to と同じ挙動。
+// 【補足】処理手順:
+// 1. 新しいカーソルなら開始点を画面内に置く（seed_start_if_sentinel）。
+// 2. カーソルが無効/画面外なら何もせず戻る（待つ対象がないため）。
+// 3. 到着通知の受け口（oneshot）を先に登録してから MoveTo を送る。
+// 4. 描画スレッドが経路の完了時に arrival_fire() を呼ぶまで `rx.await` で待つ。
+// 呼び出し元（tools/impl_.rs のクリック系ツールなど）は、この await の後に実際の操作を送るので、
+// 「カーソルが着いてからクリックされる」見た目になる。`async fn` は Java の
+// CompletableFuture を返すメソッドに近く、await で非同期に完了を待つ。
 pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
     if key.is_empty() {
         return;
@@ -675,6 +717,8 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
 ///
 /// 専用スレッドでオーバーレイを起動する。
 /// Win32 のメッセージループは STA 上で動き、呼び出し元は起動完了を待たずに戻る。
+// 【補足】init() で保管した受信口を取り出し、"cua-overlay-win" という名前の専用スレッドで
+// run_overlay_thread() を動かす。受信口は take() で取り出すので、2 回目以降の呼び出しは何もしない。
 pub fn run_on_thread() {
     let rx = match CMD_RX_CELL.lock().unwrap().take() {
         Some(r) => r,
@@ -716,6 +760,8 @@ pub fn run_on_thread() {
 // ここに残るのは各カーソルの状態を包む部分で、仮想画面の
 // 位置・寸法と経過時間を求める時刻は RenderMap に移した。
 
+// 【補足】カーソル 1 個分の状態。実体は OS 共通の RenderStateCore（位置、移動経路、ばね、
+// クリック波紋、透明度など）で、ここでは Windows 固有の判定メソッドを足しているだけ。
 struct RenderState {
     core: RenderStateCore,
 }
@@ -823,6 +869,15 @@ fn render_map_needs_frame_tick(map: &RenderMap) -> bool {
 // ── Win32 message-loop thread ─────────────────────────────────────────────
 // Win32 のメッセージループ用スレッド
 
+// 【補足】描画スレッドの本体。処理手順:
+// 1. 全モニターを含む仮想画面の位置と大きさを取得し、RenderMap に反映する。
+// 2. ウィンドウクラスを登録し、仮想画面全体を覆うポップアップウィンドウを作る。
+//    拡張スタイルの意味: TRANSPARENT=マウス入力を下のウィンドウへ素通しする、
+//    LAYERED=ピクセル単位の透明度を使う、NOACTIVATE=クリックされてもアクティブにならない、
+//    TOOLWINDOW=タスクバーや Alt+Tab に出さない。
+// 3. 描画タイマー（SetTimer）を高速周期で開始し、hwnd と受信口をグローバル変数に保存する
+//    （wnd_proc はコールバックなので引数で状態を受け取れないため）。
+// 4. GetMessageW のループでメッセージを処理し続ける。WM_TIMER が来るたびに wnd_proc で描画する。
 #[cfg(target_os = "windows")]
 fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
     use windows::core::PCWSTR;
@@ -883,6 +938,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
       // クラスがすでに登録されている場合のエラーは無視する。
 
     // WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+    // 入力透過・レイヤード・非アクティブ・ツールウィンドウの 4 つの拡張スタイルを組み合わせる。
     let ex_style = WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     let style = WS_POPUP;
 
@@ -971,6 +1027,10 @@ fn run_overlay_thread(_cfg: CursorConfig, _rx: std::sync::mpsc::Receiver<Overlay
 // ── Win32 globals (only used on Windows) ─────────────────────────────────
 // Win32 専用のグローバル状態
 
+// 【補足】OVERLAY_HWND: オーバーレイウィンドウのハンドル（0 なら未作成）。wake_overlay() が参照する。
+// CMD_RX_WIN: 描画スレッドが WM_TIMER ごとに読むコマンド受信口。
+// LAST_ZTICK: 最後に重なり順を補正した時刻（ms）。80ms 間隔の制御に使う。
+// Z_ORDER: 重なり順を補正する WinZOrderEnforcer（ウィンドウ作成後に 1 回だけ設定）。
 static OVERLAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static CMD_RX_WIN: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
 static LAST_ZTICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1063,6 +1123,7 @@ struct DirtyRect {
     y1: i32,
 }
 
+// 【補足】union は 2 つの矩形をどちらも含む最小の矩形を返す（片方が None ならもう片方をそのまま返す）。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl DirtyRect {
     fn union(a: Option<DirtyRect>, b: Option<DirtyRect>) -> Option<DirtyRect> {
@@ -1106,6 +1167,9 @@ impl DirtyRect {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const CURSOR_PAD: i32 = cursor_overlay::session_badge::BADGE_MAX_WIDTH as i32 + 12;
 
+// 【補足】再利用する描画面。tiny-skia の pixmap（RGBA の作業用画像）に描き、変化した部分だけを
+// GDI の DIB セクション（Windows が扱える BGRA のビットマップ）へコピーして画面に送る。
+// GDI のハンドルは Drop で解放する（Java の close() を自動で呼ぶイメージ）。
 #[cfg(target_os = "windows")]
 struct WinSurface {
     pixmap: tiny_skia::Pixmap,
@@ -1228,6 +1292,9 @@ impl Drop for WinSurface {
     }
 }
 
+// 【補足】thread_local! はスレッドごとに独立した変数（Java の ThreadLocal に相当）。
+// 描画スレッドだけが使うのでロックが不要になる。RefCell/Cell は実行時に借用を検査する
+// 内部可変の入れ物で、単一スレッド内で値を書き換えるために使う。
 #[cfg(target_os = "windows")]
 thread_local! {
     /// The persistent render surface. Overlay-thread only. `None` while the
@@ -1262,6 +1329,13 @@ thread_local! {
 ///
 /// 今回のカーソルを保持中の描画面に描き、画面に転送すべきウィンドウ相対の領域を返す。
 /// 描くものも消すべき古いピクセルもなければ None とし、画面への転送を丸ごと省く。
+// 【補足】処理手順:
+// 1. 仮想画面の大きさが変わった（またはまだない）なら描画面を作り直す。
+// 2. 表示中の各カーソルの周囲 CURSOR_PAD ピクセル（カスタムテーマなら画面全体）を合わせた
+//    「今回の領域」を求める。
+// 3. 前回の領域と今回の領域を消去し、全カーソルを描き直す。
+// 4. 前回 ∪ 今回 の範囲だけ RGBA→BGRA 変換して、その範囲を返す（前回の位置に残った古い
+//    カーソルを消すため、前回分も転送対象に含める）。
 #[cfg(target_os = "windows")]
 fn composite_dirty(map: &RenderMap) -> Option<DirtyRect> {
     let (w, h) = (map.virt_w.max(1), map.virt_h.max(1));
@@ -1371,10 +1445,10 @@ unsafe fn present_surface(hwnd: windows::Win32::Foundation::HWND, dirty: DirtyRe
         };
         let pt_src = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
-            BlendOp: 0, // AC_SRC_OVER
+            BlendOp: 0, // AC_SRC_OVER （元画像を上に重ねる合成）
             BlendFlags: 0,
             SourceConstantAlpha: 255,
-            AlphaFormat: 1, // AC_SRC_ALPHA
+            AlphaFormat: 1, // AC_SRC_ALPHA （ピクセルごとのアルファ値を使う）
         };
         let rc_dirty = RECT {
             left: dirty.x0,
@@ -1453,6 +1527,17 @@ static TIMER_PERIOD_MS: std::sync::atomic::AtomicU32 =
 // ── Window procedure ──────────────────────────────────────────────────────
 // ウィンドウプロシージャー
 
+// 【補足】ウィンドウプロシージャー: Windows がこのウィンドウ宛てのメッセージごとに呼ぶコールバック
+// （Java の Swing でいうイベントリスナーに近い）。`extern "system"` は Win32 の呼び出し規約で
+// 呼べる関数にする指定。主要な処理は WM_TIMER で、1 回の呼び出しで次を行う:
+//   1. （任意）FPS 計測ファイルへの記録。
+//   2. コマンドチャネルを空になるまで読み、apply_msg() で RenderMap に反映する。
+//   3. 経過時間 dt で全カーソルのアニメーションを進め、到着したカーソルを記録する。
+//   4. 変化があり得るときだけ、重なり順の基準ウィンドウを決め、composite_dirty() で描画する。
+//   5. 描画した場合は present_surface() で画面に転送し、80ms ごとに重なり順を補正する。
+//   6. 到着したカーソルの arrival_fire() を呼び、animate_cursor_to() の待機を解除する。
+//   7. 次のタイマー周期（ACTIVE/HOVER/IDLE）を決め、IDLE に落ちたら描画面を解放する。
+// WM_DESTROY ではメッセージループを終了させ、それ以外は既定の処理（DefWindowProcW）に任せる。
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn wnd_proc(
     hwnd: windows::Win32::Foundation::HWND,
@@ -1793,6 +1878,7 @@ unsafe extern "system" fn wnd_proc(
 /// HWND は可変の生ポインターで Send でも Sync でもないため、
 /// オーバーレイの HWND は isize で保持し、reassert 内でハンドルに戻す。
 /// オーバーレイの STA スレッド上で wnd_proc の WM_TIMER 分岐から呼ぶ。
+// 【補足】hwnd_isize はオーバーレイウィンドウのハンドルを整数で持ったもの。
 struct WinZOrderEnforcer {
     hwnd_isize: isize,
 }
@@ -1803,6 +1889,8 @@ enum WinZOrderPlacement {
     ForceFrontNonTopmost,
 }
 
+// 【補足】重なり順の方針を決める純粋関数。操作対象のウィンドウが生きていれば「その直上」、
+// なければ「通常ウィンドウ群の最前面」に置く。Win32 なしでテストできるよう分離している。
 fn win_z_order_placement(has_live_target: bool) -> WinZOrderPlacement {
     if has_live_target {
         WinZOrderPlacement::AboveTarget
@@ -1974,16 +2062,22 @@ impl ZOrderEnforcer for WinZOrderEnforcer {
 // default の保護、終了後の再作成防止、番兵座標からの初期配置を検証する。
 // UpdateLayeredWindow による実画面の描画はディスプレイが必要なので別途確認する。
 
+// 【補足】ここでのテストはすべて Win32 ウィンドウを作らず、RenderMap と RenderState の
+// 純粋な状態遷移だけを検証する。そのため macOS/Linux の CI でも実行できる。
+// empty_map() で小さな仮想画面（100x100）の RenderMap を作り、move_msg() で MoveTo コマンドを作る。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】セッション用に作ったカーソルの cursor_id がセッションキーになることを確認する
+    // （cursor_id からセッションごとの色が決まるため）。
     #[test]
     fn keyed_render_state_carries_the_session_color_identity() {
         let state = render_state_for_key(&CursorConfig::default(), "session-blueprint");
         assert_eq!(state.core.cfg.cursor_id, "session-blueprint");
     }
 
+    // 【補足】対象ウィンドウの有無で重なり順の方針が切り替わることを確認する。
     #[test]
     fn windows_z_order_branch_tracks_live_target_presence() {
         assert_eq!(win_z_order_placement(true), WinZOrderPlacement::AboveTarget);
@@ -2023,6 +2117,8 @@ mod tests {
         })
     }
 
+    // 【補足】更新領域の余白 CURSOR_PAD が、画面端で片側に寄るセッションバッジまで覆えるだけの
+    // 大きさであることを確認する（足りないとバッジの描き残しが出る）。
     #[test]
     fn default_dirty_envelope_covers_edge_clamped_session_badges() {
         assert!(
@@ -2146,6 +2242,7 @@ mod tests {
         assert_eq!(map.cursors.len(), before);
     }
 
+    // 【補足】後から作られるセッションカーソルが、起動時に選ばれたテーマ設定を引き継ぐことを確認する。
     #[test]
     fn lazily_created_cursors_inherit_the_selected_theme() {
         let mut map = empty_map();
@@ -2202,6 +2299,7 @@ mod tests {
         assert_eq!(map.cursors.len(), 1);
     }
 
+    // 【補足】Revive で終了済み記録が消え、その後のコマンドでカーソルが再び作られることを確認する。
     #[test]
     fn explicit_revival_clears_tombstone_and_recreates_lazily() {
         let mut map = empty_map();
@@ -2218,6 +2316,7 @@ mod tests {
         assert!(map.cursors.contains_key("sessA"));
     }
 
+    // 【補足】"default" は Remove しても終了済み扱いにならず、以後のコマンドも受け付けることを確認する。
     #[test]
     fn default_is_never_tombstoned() {
         let mut map = empty_map();
@@ -2249,6 +2348,7 @@ mod tests {
         );
     }
 
+    // 【補足】既に画面内にいるカーソルは開始点を上書きされない（現在地から移動を始める）ことを確認する。
     #[test]
     fn seed_is_noop_when_cursor_already_on_screen() {
         let mut map = empty_map();
@@ -2263,6 +2363,7 @@ mod tests {
         );
     }
 
+    // 【補足】終了済みセッションに対して開始点設定を呼んでも、カーソルが復活しないことを確認する。
     #[test]
     fn seed_does_not_resurrect_ended_session() {
         let mut map = empty_map();
@@ -2347,6 +2448,8 @@ mod tests {
         );
     }
 
+    // 【補足】削除したセッションが「最後に操作されたキー」として残らないことを確認する
+    // （残ると、存在しないカーソルを基準に重なり順を決めてしまう）。
     #[test]
     fn remove_clears_last_active_for_that_key() {
         let mut map = empty_map();

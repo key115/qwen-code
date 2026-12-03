@@ -17,12 +17,31 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: Word 文書（.docx）のプレビュー機能を検証する E2E テスト。
+// - Web Shell は .docx をブラウザ内で HTML に変換し、サンドボックス化された iframe（[data-web-shell-docx-preview]）
+//   に表示する。対象は「送信前の添付」「送信済み添付」「ワークスペースの成果物（artifact）」「@ 参照」
+//   「ファイルブラウザ」「Sources（参照元一覧）」など、文書を開けるすべての入口。
+// - 検証の観点: 正しい経路でバイト列を読む（テキスト読み取り API を使わない）、ヘッダー/フッター/表/画像が描画される、
+//   悪意ある文書（スクリプト・外部リソース・CSS 注入・altChunk）を無害化する、壊れた文書でもダウンロードできる、
+//   旧形式 .doc/.docm はプレビューしない、ダウンロード時のファイル名、文書内ブックマークへのスクロール。
+// - テスト用の .docx は JSZip で XML を直接組み立てて生成する（documentBytes()）。
+// - ファイル系 API（/list, /stat, /file/bytes, /file, /attachments）は install() 内の page.route() でモックする。
+
+// 【補足】Service Worker を無効化する。有効だと SW がネットワーク要求を横取りし、page.route() のモックが効かなくなるため。
 test.use({ serviceWorkers: 'block' });
 const MIME =
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const documentPath = 'report.DOCX';
 const previewSelector = '[data-web-shell-docx-preview]';
 
+// 【補足】テスト用の .docx（実体は ZIP 内の XML 群）を生成して Buffer で返す。
+// 通常の内容: タイトル段落・本文・2x2 の表・埋め込み画像・外部リンク・ヘッダー/フッター。
+// hostile = true のとき、次の「攻撃的な」要素を追加する（プレビューが無害化できるかの検証用）:
+//   - altChunk: 文書内に HTML（スクリプト・全画面を赤くする CSS・外部画像）をそのまま埋め込む Word の機能
+//   - 外部 URL を参照する画像（r:link）と、javascript: スキームのハイパーリンク
+//   - フォント名に CSS を紛れ込ませたスタイル（CSS インジェクション）
+// bookmarks = true のとき、改ページの先にあるブックマークへ飛ぶ文書内リンクを追加する。
+// paragraph / relationship / image は WordprocessingML（.docx の XML 形式）の断片を作る小さなヘルパー。
 async function documentBytes(
   hostile = false,
   bookmarks = false,
@@ -81,6 +100,8 @@ async function documentBytes(
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
+// 【補足】ワークスペース上の .docx を指す成果物（artifact）のメタデータを作る。
+// toolCallId 'make-docx' により、同じ ID のツール呼び出しイベントと結び付いて会話内に表示される。
 function artifact(workspacePath = documentPath): DaemonSessionArtifact {
   return {
     id: 'docx-report',
@@ -100,6 +121,8 @@ function artifact(workspacePath = documentPath): DaemonSessionArtifact {
   };
 }
 
+// 【補足】ユーザーが入力欄で `@report.DOCX` のようにファイルを参照したメッセージのイベントを作る。
+// _meta.inputAnnotations の reference 注釈があることで、クライアントはこの文字列をクリック可能なファイル参照として表示する。
 function referenceEvent(workspacePath = documentPath): DaemonEvent {
   const text = `@${workspacePath}`;
   return {
@@ -133,6 +156,13 @@ function referenceEvent(workspacePath = documentPath): DaemonEvent {
 }
 
 // These responses exercise browser integration, not real daemon filesystem operations.
+// （訳）これらの応答はブラウザ側の統合動作を確かめるためのもので、実際のデーモンのファイルシステム操作ではない。
+// 【補足】install() はモックデーモンの登録と、ファイル系 API のモックを行う。
+// - /list: workspacePath を '/' で区切った各階層に 1 件ずつエントリーを返す（ファイルブラウザでたどれるように）。
+// - /file/bytes: offset / maxBytes に従ってバイト列を Base64 で返し、読まれたパスを byteReads に記録する。
+// - /file（テキスト読み取り）: バイナリなので 400 で失敗させ、呼ばれたら textReads に記録する（呼ばれてはいけない）。
+// - /session/:id/attachments/:id: 送信済み添付の本体を返し、attachmentReads に記録する。
+// 戻り値の open() でセッション画面を開く。各 *Reads 配列で「どの経路でファイルを読んだか」を後から検証する。
 async function install(
   page: Page,
   info: TestInfo,
@@ -220,6 +250,9 @@ async function install(
   return { open, byteReads, textReads, attachmentReads };
 }
 
+// 【補足】入力欄に .docx ファイルを貼り付け（paste イベント）し、添付一覧に出たボタンをクリックしてプレビューを開く。
+// ブラウザ内で実行される evaluate() にはバイナリを直接渡せないので、Base64 文字列で渡して File オブジェクトに戻している。
+// mimeType を変えると、ブラウザが MIME を正しく付けない場合（application/octet-stream）の挙動も試せる。
 async function pasteDocument(
   page: Page,
   bytes: Buffer,
@@ -254,6 +287,12 @@ async function pasteDocument(
     .click();
 }
 
+// 【補足】表示中の DOCX プレビューが正しく描画されたことを検証する共通ヘルパー。
+// 1. iframe が表示され、タイトル・表・ヘッダー・フッターが見え、画像の読み込みが完了している。
+// 2. フォント読み込みと 2 フレーム分の描画（requestAnimationFrame 2 回）を待ってからスクリーンショットを撮る。
+// 3. タイトル・表のセル・画像が左端で切れずに完全に見えている（toBeInViewport({ ratio: 1 })）。
+// 4. A4 幅の文書は横にはみ出すので、右端まで横スクロールでき、文書（section.docx）の右端が画面内に収まる。
+// 最後にスクロール位置を戻し、呼び出し元で使うプレビュー要素と iframe のロケーターを返す。
 async function captureDocument(page: Page, info: TestInfo, label: string) {
   const preview = page.locator(`${previewSelector}:visible`);
   const iframe = preview.locator('iframe');
@@ -337,6 +376,9 @@ async function captureDocument(page: Page, info: TestInfo, label: string) {
   return { preview, frame };
 }
 
+// 【補足】送信前の添付（貼り付けたばかりのファイル）は、ブラウザが手元に持つバイト列からプレビューする。
+// デーモンへの読み取り（byteReads / textReads / attachmentReads）が一切発生しないことを確認する。
+// MIME が汎用の application/octet-stream でも、拡張子 .DOCX（大文字）から Word 文書と判定できること。
 for (const mimeType of [MIME, 'application/octet-stream']) {
   test(`previews an unsent DOCX attachment (${mimeType}) without workspace reads`, async ({
     page,
@@ -357,6 +399,8 @@ for (const mimeType of [MIME, 'application/octet-stream']) {
   });
 }
 
+// 【補足】送信済みメッセージに付いた添付（type: 'resource' + attachmentId）をクリックすると、
+// 添付 API（/session/:id/attachments/:id）から 1 回だけ取得してプレビューする。ワークスペースのファイル API は使わない。
 test('previews persisted DOCX attachment bytes from its message', async ({
   page,
 }, info) => {
@@ -396,6 +440,9 @@ test('previews persisted DOCX attachment bytes from its message', async ({
   expect(mock.textReads).toEqual([]);
 });
 
+// 【補足】ワークスペース上の .docx を、成果物（ツール呼び出し行のファイル名ボタン）と @ 参照の両方から開く。
+// ダウンロードしたファイルが元のバイト列と完全一致すること、読み取りは /file/bytes 経由で対象パスだけ、
+// テキスト読み取り（/file）は使われないことを確認する。
 test('previews workspace DOCX artifact and @ reference and downloads original bytes', async ({
   page,
 }, info) => {
@@ -434,6 +481,11 @@ test('previews workspace DOCX artifact and @ reference and downloads original by
   expect(mock.textReads).toEqual([]);
 });
 
+// 【補足】'#' や '?' を含むパスは URL ではフラグメント/クエリの区切り記号として解釈されてしまう。
+// こうした「文字どおりの」パスでも、@ 参照・ファイルブラウザ・独立タブでのプレビュー・Sources（参照元）の
+// 4 つの入口から正しいファイルを開けることを検証する（URL エンコード漏れの回帰テスト）。
+// 'reports.xlsx#approved/report.docx' のように、ディレクトリ名に別の拡張子が含まれる紛らわしいケースも含む。
+// `.entries()` は [インデックス, 値] の組を返すので、分割代入でテスト番号とパスを取り出している。
 for (const [index, workspacePath] of [
   'reports/Q3#final.docx',
   'reports/Q3?final.docx',
@@ -504,6 +556,12 @@ for (const [index, workspacePath] of [
   });
 }
 
+// 【補足】セキュリティテスト: 悪意ある .docx（documentBytes(true)）を開いても次のことが守られるか。
+// - iframe の sandbox 属性が 'allow-same-origin' のみ（スクリプト実行・画面遷移・フォーム送信などは不可）。
+// - <script> 要素や href 付きリンクが残らず、altChunk の HTML は描画されない。
+// - リンクをクリックしても親ページも iframe も遷移しない。top.__docxAttack が設定されない（スクリプト未実行）。
+// - 親ページ（Web Shell 本体）の body のスタイルが変わらない（CSS 注入が外に漏れない）。
+// - 外部 URL（攻撃者サーバーや外部リンク先）へのリクエストが 1 件も発生しない。
 test('isolates hostile DOCX content and blocks document navigation and external resources', async ({
   page,
 }, info) => {
@@ -560,6 +618,8 @@ test('isolates hostile DOCX content and blocks document navigation and external 
   expect(mock.byteReads).toEqual([]);
 });
 
+// 【補足】ZIP ですらない壊れたファイルでは、エラー表示（alert）と再試行ボタンを出し、
+// 再試行しても失敗表示のまま、ダウンロードリンクからは元のバイト列をそのまま取得できることを確認する。
 test('keeps invalid DOCX downloadable and offers retry', async ({
   page,
 }, info) => {
@@ -579,6 +639,9 @@ test('keeps invalid DOCX downloadable and offers retry', async ({
   });
 });
 
+// 【補足】旧形式の .doc やマクロ付きの .docm は、MIME が DOCX でもプレビューせずダウンロードのみにする。
+// 【推測】.doc は形式が異なり変換できず、.docm はマクロを含みうるため、拡張子を優先して安全側に倒している。
+// プレビュー要素が無く、右パネルにダウンロードボタンだけが出て、ファイルの読み取りも発生しないことを確認する。
 for (const extension of ['doc', 'docm']) {
   test(`keeps legacy .${extension} artifacts download-only despite DOCX MIME`, async ({
     page,
@@ -620,6 +683,9 @@ for (const extension of ['doc', 'docm']) {
   });
 }
 
+// 【補足】Sources（参照元一覧）から開いた添付をダウンロードするとき、保存ファイル名が内部 ID（attachmentId）
+// ではなく参照元のタイトル（'Quarterly report.docx'）になることを検証する。
+// console.log の OBSERVATION 出力は、調査用にテストログへ実測値を残すためのもので合否には影響しない。
 test('preserves the Sources attachment download name', async ({
   page,
 }, info) => {
@@ -714,6 +780,9 @@ test('preserves the Sources attachment download name', async ({
   expect(download.suggestedFilename()).toBe(source.title);
 });
 
+// 【補足】文書内ブックマーク（w:anchor による文書内リンク）をクリックすると、iframe 内で目的位置までスクロールし、
+// 親ページ・iframe どちらの URL も変わらない（ページ遷移しない）ことを検証する。
+// サンドボックスが維持されたまま、リンク先が画面内に入り、scrollTop が増えていることを確認する。
 test('scrolls an internal DOCX bookmark without navigating either document', async ({
   page,
 }, info) => {

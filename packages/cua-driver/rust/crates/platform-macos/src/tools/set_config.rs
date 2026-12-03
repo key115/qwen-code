@@ -8,6 +8,14 @@ use std::sync::Arc;
 
 use super::{write_driver_config_key, ConfigOverrides, ToolState};
 
+// 【補足】このファイルの役割: macOS 向け CUA ドライバーの `set_config` ツール。
+// エージェントや CLI からドライバー設定を変更する。主な対象は次のとおり。
+//   - max_image_dimension: スクリーンショット縮小時の最大辺（即時反映。セッション単位の上書きも可）。
+//   - experimental_pip / experimental_pip_geometry: ピクチャーインピクチャー（PiP）プレビュー窓の設定
+//     （~/.cua-driver/config.json に保存し、デーモン再起動後に反映）。
+// tools/mod.rs のツール登録処理で SetConfigTool::new() として登録される。
+// 設定の実体は ToolState の config（全体共有、RwLock）と session_config（セッション別上書き）にある。
+
 pub struct SetConfigTool {
     state: Arc<ToolState>,
 }
@@ -18,6 +26,8 @@ impl SetConfigTool {
     }
 }
 
+// 【補足】ツール定義を一度だけ生成してキャッシュする。idempotent=true は「同じ引数で何度呼んでも
+// 結果が変わらない」ことを MCP クライアントに伝えるヒント。
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn def() -> &'static ToolDef {
@@ -75,6 +85,8 @@ impl Tool for SetConfigTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        // 【補足】廃止済みキー capture_scope を指定された場合は、黙って無視せず
+        // 代替手段（各アクションの target 指定）を structured で示すエラーを返す。
         if args.get("capture_scope").is_some()
             || args.get("key").and_then(Value::as_str) == Some("capture_scope")
         {
@@ -106,6 +118,9 @@ impl Tool for SetConfigTool {
         let kv: Option<(String, Value)> = args
             .opt_str("key")
             .and_then(|k| args.get("value").map(|v| (k, v.clone())));
+        // 【補足】kv_u64 は「{key,value} 形式で key が name と一致すれば value を u64 で返す」クロージャ。
+        // 【注意: 実装との差異】スキーマ説明では {key,value} は「フィールド直接指定と同等」とあるが、
+        // 実装で {key,value} 形式を読むのは max_image_dimension だけで、experimental_pip 系は直接指定のみ反映される。
         let kv_u64 = |name: &str| -> Option<u64> {
             kv.as_ref()
                 .filter(|(k, _)| k == name)
@@ -129,6 +144,9 @@ impl Tool for SetConfigTool {
             None => None,
         };
 
+        // 【補足】effective_dim は応答に表示する「実際に有効な値」。セッション上書きがあればその値、
+        // なければグローバル設定の値になる。config は RwLock（読み書きロック）で、
+        // read()/write() の unwrap() はロックが毒化（保持中のスレッドがパニック）した場合のみ失敗する。
         let effective_dim = if let Some(sid) = session_id.as_deref() {
             // Session-scoped override: in-memory only, no global write, no disk.
             // セッション単位の上書きはメモリに限り、グローバル設定やディスクには書き込まない。

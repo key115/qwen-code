@@ -4,11 +4,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: VS Code 拡張の Webview ヘッダーにある「履歴」ボタンで開く、
+// 過去セッション一覧のドロップダウン（モーダルダイアログ）を描画する React コンポーネント。
+// - EmbeddedApp.tsx が sessionHistoryOpen のときに描画し、一覧データ（sessions）や
+//   読み込み状態、選択/名前変更/削除/追加読み込みのコールバックを props で渡す。
+// - セッション一覧自体はデーモン（qwen serve）から DaemonClient 経由で取得され、
+//   ページング（cursor）で追加読み込みされる。このコンポーネントは表示と操作 UI だけを担当する。
+// - 機能: 日付グループ分け（今日/昨日/今週/それ以前）、名前での絞り込み、インライン名前変更、
+//   2 段階確認付き削除、スクロール末尾での自動追加読み込み、キーボード操作とフォーカス管理（アクセシビリティ）。
 import { useEffect, useRef, useState } from 'react';
 import type { DaemonSessionSummary } from '@qwen-code/sdk/daemon';
 import type { ChromeStrings } from '../strings.js';
 import { LoaderCircle, Pencil, Search, Trash2 } from 'lucide-react';
 
+// 【補足】props の定義。主なもの:
+// - sessions: 表示するセッション要約の配列（readonly = この配列を変更しないことを型で保証）。
+// - currentSessionId: 現在開いているセッション。一覧で選択状態にし、削除ボタンを出さない。
+// - searchQuery / onSearchChange: 検索文字列の状態は親（EmbeddedApp）が保持する「制御コンポーネント」方式。
+// - hasMore / onLoadMore: まだ取得していない古いセッションがあるか、追加取得の要求。
+// - onRename / onDelete: デーモンへの更新を行う非同期処理（Promise を返す）。
 interface SessionHistoryDropdownProps {
   t: ChromeStrings;
   sessions: readonly DaemonSessionSummary[];
@@ -25,6 +39,12 @@ interface SessionHistoryDropdownProps {
   onClose: () => void;
 }
 
+// 【補足】セッションを更新日時で「今日 / 昨日 / 今週 / それ以前」の 4 グループに振り分ける。
+// 1. ローカル時刻の 0 時を基準に today・yesterday・weekStart（今週の月曜 0 時）を作る。
+// 2. 各セッションの updatedAt（無ければ createdAt）の「日付部分」と比較してラベルを決める。
+//    日時が無い/不正なものは「それ以前」に入れる。
+// 3. Map は挿入順を保持するので、グループは常に today → older の順で返る。空のグループは除外。
+// ラベル文字列（翻訳済み）を Map のキーにしているのは、そのまま見出しとして表示するため。
 function groupSessions(
   sessions: readonly DaemonSessionSummary[],
   t: ChromeStrings,
@@ -36,6 +56,10 @@ function groupSessions(
   // Monday-first start of the current calendar week, derived from the same
   // local day boundary as `today`/`yesterday`. Use setDate rather than
   // millisecond arithmetic so a DST transition cannot shift the bucket edge.
+  // 日本語
+  // 月曜始まりで数えた「今週の開始日」。today / yesterday と同じローカル日付の境界から求める。
+  // ミリ秒の引き算ではなく setDate を使うのは、夏時間（DST）の切り替えで境界がずれないようにするため。
+  // 【補足】getDay() は日曜=0〜土曜=6。(getDay() + 6) % 7 で月曜=0〜日曜=6 に変換し、その日数だけ戻す。
   const weekStart = new Date(today);
   weekStart.setDate(today.getDate() - ((today.getDay() + 6) % 7));
   const groups = new Map<string, DaemonSessionSummary[]>([
@@ -68,6 +92,8 @@ function groupSessions(
   })).filter((group) => group.sessions.length > 0);
 }
 
+// 【補足】各行の右端に出す相対時刻（「今」「5m」「3h」「昨日」「4d」、7 日以上は日付）を作る。
+// 不正な日時文字列だと getTime() が NaN になり elapsed も NaN になるので、Number.isFinite で弾いて空文字を返す。
 function timeAgo(timestamp: string | undefined, t: ChromeStrings): string {
   if (!timestamp) return '';
   const elapsed = Date.now() - new Date(timestamp).getTime();
@@ -88,6 +114,14 @@ function timeAgo(timestamp: string | undefined, t: ChromeStrings): string {
  * React `hovered` flag alone left rename and delete unreachable without a
  * mouse, and unmounting the focused button on mouse-out drops focus to
  * `<body>`; CSS keeps them mounted and reachable.
+ *
+ * 日本語
+ * 行の操作ボタン（名前変更・削除）は、マウスのホバー「または」キーボードフォーカスで表示する。
+ * React の `hovered` フラグだけで出し分けると、マウスなしでは名前変更・削除に到達できず、
+ * さらにマウスが離れたときにフォーカス中のボタンがアンマウント（DOM から削除）されて
+ * フォーカスが `<body>` に落ちてしまう。CSS で visibility を切り替えれば、ボタンは常に
+ * マウントされたまま操作可能になる。
+ * 【補足】`data-confirming` 属性が付いた行（削除確認中）は、ホバーが外れても表示し続ける。
  */
 const DROPDOWN_CSS = `
   .qwen-session-row-actions { visibility: hidden; }
@@ -105,6 +139,13 @@ const DROPDOWN_CSS = `
   }
 `;
 
+// 【補足】ドロップダウン本体。状態（useState）と参照（useRef）の役割:
+// - searchRef / renameRef: 検索欄・名前変更欄の DOM 要素への参照（フォーカス制御用）。
+// - cancelRenameRef: Escape で名前変更を取り消したことを onBlur 側に伝えるフラグ。
+//   useRef は再描画を起こさない可変の箱で、イベントハンドラ間で値を共有するのに使う。
+// - hoveredId: マウスが乗っている行（背景色の強調用）。
+// - renamingId / renameValue: 名前変更中の行と入力中の文字列。
+// - confirmDeleteId: 削除ボタンを 1 回押して「削除しますか?」確認状態になっている行。
 export function SessionHistoryDropdown({
   t,
   sessions,
@@ -128,15 +169,21 @@ export function SessionHistoryDropdown({
   const [renameValue, setRenameValue] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string>();
 
+  // 【補足】開いた直後（初回マウント時のみ。依存配列が []）に検索欄へフォーカスする。
   useEffect(() => {
     searchRef.current?.focus();
   }, []);
 
   // A stale "Delete?" must not survive a change of what is on screen.
+  // 古い「削除しますか?」確認状態を、表示内容が変わった（検索文字列が変わった）後まで残してはならない。
   useEffect(() => {
     setConfirmDeleteId(undefined);
   }, [searchQuery]);
 
+  // 【補足】名前変更の開始・終了時のフォーカス制御。
+  // - 開始時（renamingId がセット）: 入力欄にフォーカスし、既存の名前を全選択する。
+  // - 終了時（renamingId が undefined に戻る）: 直前に編集していた行（lastRenamingIdRef で記憶）を
+  //   data-session-id 属性で探してフォーカスを戻す。行が消えていれば検索欄に戻す。
   const lastRenamingIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (renamingId) {
@@ -150,6 +197,8 @@ export function SessionHistoryDropdown({
     lastRenamingIdRef.current = undefined;
     // The rename input unmounts when the rename ends; without a restore,
     // focus falls to <body> and the dialog stops receiving key events.
+    // 名前変更が終わると入力欄はアンマウントされる。フォーカスを戻さないと
+    // <body> に落ちてしまい、ダイアログがキーイベントを受け取れなくなる。
     const row = Array.from(
       document.querySelectorAll<HTMLElement>(
         '#qwen-session-history [data-session-id]',
@@ -162,6 +211,13 @@ export function SessionHistoryDropdown({
   // row) or non-focusable content is clicked. Those events never pass
   // through the dialog div's onKeyDown, so guard Escape and re-trap Tab at
   // the window level while the dropdown is mounted.
+  // 日本語
+  // フォーカス中の要素がアンマウントされた場合（削除された行など）や、フォーカスできない
+  // 要素をクリックした場合にも、フォーカスが <body> に落ちることがある。そうしたキー操作は
+  // ダイアログ div の onKeyDown を通らないので、ドロップダウン表示中は window レベルで
+  // Escape を処理し、Tab をダイアログ内（検索欄）に再び閉じ込める。
+  // 【補足】ダイアログ内にフォーカスがある Tab はここでは何もしない（下の div の onKeyDown が処理）。
+  // クリーンアップ関数（return のアロー関数）でリスナーを外し、アンマウント後のリークを防ぐ。
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -183,6 +239,8 @@ export function SessionHistoryDropdown({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
+  // 【補足】検索文字列による絞り込み（大文字小文字を区別しない部分一致）。
+  // クライアント側で、既に取得済みの sessions だけを対象に絞り込む。
   const filtered = searchQuery.trim()
     ? sessions.filter((session) =>
         (session.displayName ?? 'Untitled')
@@ -191,6 +249,9 @@ export function SessionHistoryDropdown({
       )
     : sessions;
 
+  // 【補足】名前変更の確定処理。入力欄の onBlur（Enter でも blur させる）から呼ばれる。
+  // Escape で取り消された場合・空文字・変更なしの場合はデーモンに送らない。
+  // 実際の更新は親の onRename（EmbeddedApp がデーモン API を呼ぶ）に委ねる。
   const finishRename = async (session: DaemonSessionSummary) => {
     const cancelled = cancelRenameRef.current;
     cancelRenameRef.current = false;
@@ -201,6 +262,16 @@ export function SessionHistoryDropdown({
     }
   };
 
+  // 【補足】描画構造:
+  // 1. 画面全体を覆う透明ボタン（背景クリックで閉じる）。
+  // 2. role="dialog" aria-modal のダイアログ本体。クリックは stopPropagation して背景に伝えない。
+  //    onKeyDown で Escape → 閉じる、Tab → ダイアログ内でフォーカスを循環させる（フォーカストラップ）。
+  // 3. 検索欄。↓/Home で先頭行、↑/End で最終行へフォーカスを移す。
+  // 4. エラー表示、role="listbox" の一覧（日付グループ → 各行 role="option"）。
+  //    末尾から 48px 以内までスクロールし、続きがあり読み込み中でなければ onLoadMore を呼ぶ（無限スクロール）。
+  // 5. 各行: クリック/Enter/Space で選択、↑↓/Home/End で行間移動。名前変更中は入力欄を表示。
+  //    削除は 2 段階（ゴミ箱 → 「削除?」ボタン）で、現在のセッションは削除不可。
+  // 6. 空表示・読み込み中表示・「さらに読み込む」ボタン。
   return (
     <>
       <button
@@ -248,6 +319,8 @@ export function SessionHistoryDropdown({
           }
           // `aria-modal` promises the dialog contains focus; without a trap
           // Tab walks into the transcript behind the overlay.
+          // `aria-modal` は「フォーカスがダイアログ内に留まる」ことを約束する属性。トラップしないと
+          // Tab でオーバーレイの背後にある会話ログ（transcript）へフォーカスが移ってしまう。
           if (event.key !== 'Tab') return;
           const focusable = Array.from(
             event.currentTarget.querySelectorAll<HTMLElement>(
@@ -387,6 +460,7 @@ export function SessionHistoryDropdown({
                       setHoveredId(undefined);
                       // Don't leave a primed "Delete?" behind on a row the
                       // pointer has left.
+                      // ポインターが離れた行に、押す準備ができた「削除?」を残さない。
                       setConfirmDeleteId((current) =>
                         current === session.sessionId ? undefined : current,
                       );
@@ -433,6 +507,8 @@ export function SessionHistoryDropdown({
                       event.preventDefault();
                       // Groups wrap rows, so walk up to the listbox — the
                       // immediate parent only holds one date group.
+                      // 行は日付グループで包まれているので listbox まで遡る。直接の親は
+                      // 1 つの日付グループしか含まないため。
                       const rows = Array.from(
                         event.currentTarget
                           .closest('[role="listbox"]')
@@ -638,6 +714,8 @@ export function SessionHistoryDropdown({
   );
 }
 
+// 【補足】行内のアイコンボタン共通スタイル。`as const` で各値をリテラル型として固定し、
+// style prop（CSSProperties）に渡したときに 'inline-flex' などが string に広がって型エラーになるのを防ぐ。
 const iconButtonStyle = {
   display: 'inline-flex',
   width: 22,

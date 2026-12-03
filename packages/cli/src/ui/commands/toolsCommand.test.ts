@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/tools` コマンド（toolsCommand.ts）のテスト。
+// /tools は LLM が使えるツール（ファイル読み取り・シェル実行など。Tool Calling の対象）の一覧を
+// 画面履歴に TOOLS_LIST 項目として追加する。Config.getToolRegistry() をモックし、
+// 説明文の表示切替（`desc` 引数）、遅延読み込み（deferred）ツールの印、メディアポリシー用ツールの
+// fixedOnly 印などが正しく付くかを検証する。結果は戻り値ではなく ui.addItem の呼び出し引数で確認する。
 import { describe, it, expect } from 'vitest';
 import { toolsCommand } from './toolsCommand.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
@@ -11,6 +16,7 @@ import { MessageType } from '../types.js';
 import type { Tool } from '@qwen-code/qwen-code-core';
 
 // Mock tools for testing
+// テスト用のモックツール。
 const mockTools = [
   {
     name: 'file-reader',
@@ -31,6 +37,7 @@ describe('toolsCommand', () => {
     expect(toolsCommand.canRunDuringStreaming).toBe(true);
   });
 
+  // 【補足】ツールレジストリが取れない（初期化前など）場合はエラー項目を表示する。
   it('should display an error if the tool registry is unavailable', async () => {
     const mockContext = createMockCommandContext({
       services: {
@@ -77,6 +84,8 @@ describe('toolsCommand', () => {
     );
   });
 
+  // 【補足】既定では説明文なし（showDescriptions: false）で一覧を出す。
+  // mock.calls[0] は「1 回目の呼び出しの引数配列」。その先頭要素を分割代入で取り出している。
   it('should list tools without descriptions by default', async () => {
     const mockContext = createMockCommandContext({
       services: {
@@ -100,6 +109,9 @@ describe('toolsCommand', () => {
     expect(message.tools[1].displayName).toBe('Code Editor');
   });
 
+  // 【補足】deferred（遅延）ツールとは、トークン節約のため最初はモデルにスキーマを送らず、必要になってから
+  // 読み込むツール【推測】。isDeferredAndHidden が true のツールには deferred: true が付き、
+  // 設定 tools.eager（常に最初から読み込むツールの許可リスト）の効果をユーザーが一覧で確認できる。
   it('marks deferred tools so a tools.eager allowlist is visible (#10075)', async () => {
     const mockContext = createMockCommandContext({
       services: {
@@ -120,6 +132,7 @@ describe('toolsCommand', () => {
     expect(message.tools[1].deferred).toBe(true);
   });
 
+  // 【補足】`/tools desc` と引数を付けると説明文も表示する。
   it('should list tools with descriptions when "desc" arg is passed', async () => {
     const mockContext = createMockCommandContext({
       services: {
@@ -145,6 +158,9 @@ describe('toolsCommand', () => {
     expect(message.tools[1].description).toBe('Edits code files.');
   });
 
+  // 【補足】メディアポリシー用ツール（画像の縮小など、CLI 側が自動で使う処理）は、既定ではモデルに公開されない。
+  // その場合は一覧で fixedOnly（固定処理専用＝モデルからは呼べない）と表示する。
+  // 設定 modelAccess.enabled でモデルに再公開したツールや、通常ツールには fixedOnly を付けない。
   it('flags hidden media-policy tools as fixedOnly, but not model-enabled ones', async () => {
     const mediaTools = [
       {
@@ -154,6 +170,9 @@ describe('toolsCommand', () => {
         schema: {},
         // Media-policy tool with no modelAccess entry → hidden from the
         // model's declarations → must surface as fixed-only in /tools.
+        // 日本語
+        // modelAccess の設定がないメディアポリシー用ツール → モデル向けの宣言から隠される
+        // → /tools では fixed-only として表示されなければならない。
         mediaPolicyDescriptor: {
           kind: 'media_policy',
           inputMediaTypes: ['image'],
@@ -167,6 +186,9 @@ describe('toolsCommand', () => {
         schema: {},
         // Same descriptor, but modelAccess.enabled below re-exposes it to
         // the model, so it must NOT carry the fixed-only marker.
+        // 日本語
+        // 記述子は同じだが、下の modelAccess.enabled によってモデルに再公開されるので、
+        // fixed-only の印を付けてはいけない。
         mediaPolicyDescriptor: {
           kind: 'media_policy',
           inputMediaTypes: ['image'],

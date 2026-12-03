@@ -11,12 +11,28 @@ use cua_driver_core::{
 };
 use serde_json::Value;
 
+// 【補足】このファイルの役割: Linux 以外（macOS / Windows）で platform-linux クレートを
+// ビルドしたときに使う「ダミーのツール群」。
+// - tools/mod.rs の `#[cfg(not(target_os = "linux"))] mod stubs;` で、Linux 以外のときだけ組み込まれる。
+// - ツール名・説明・入力スキーマ（JSON Schema）は本物と同じにしておき、invoke（実行）だけが
+//   「Linux 専用です」というエラーを返す。これにより、ツール一覧やスキーマを見る処理は
+//   どの OS でも同じように動き、テストやドキュメント生成も壊れない。
+// - 例外として move_cursor は、オーバーレイ（画面上に描くエージェント用カーソル）への命令を実際に送る。
+
+// 【補足】未実装ツールが返す共通のエラー結果を作る。`ToolResult::error` は MCP のツール結果で
+// 「エラーとして扱う」フラグを立てたものと考えればよい。
 fn not_impl(name: &str) -> ToolResult {
     ToolResult::error(format!(
         "{name}: Linux implementation is only available when compiled for Linux (target_os = \"linux\")."
     ))
 }
 
+// 【補足】`macro_rules!` は Rust のマクロ（コンパイル時のコード生成）。Java にはない仕組みで、
+// 同じ形のコードを何十回も手書きしないために使う。このマクロ 1 回の呼び出しで次を生成する:
+// 1. `$mod_name` という名前のモジュールと、その中の空構造体 `$struct_name`。
+// 2. ツール定義 `ToolDef`（名前・説明・入力スキーマ・各種ヒント）を OnceLock で一度だけ作る `def_static()`。
+// 3. `Tool` トレイトの実装（`def()` は上の定義を返し、`invoke()` は常に not_impl を返す）。
+// 4. `pub use` で構造体をこのファイル直下へ再公開し、`ListAppsTool` のように直接参照できるようにする。
 macro_rules! stub_tool {
     ($mod_name:ident, $struct_name:ident, $tool_name:literal, $desc:expr, $schema:expr) => {
         mod $mod_name {
@@ -50,6 +66,10 @@ macro_rules! stub_tool {
     };
 }
 
+// 【補足】stub_tool! と同じだが、ツール定義を手書きせず、共通の契約定義
+// （cua_driver_contract::tool_contract）から取り出して作る版。カーソル系ツールのように
+// スキーマが全 OS で一元管理されているツールに使う。契約が見つからなければ `expect` で panic する
+// （＝定義漏れはプログラムのバグとして即座に気づけるようにしている）。
 macro_rules! contract_stub_tool {
     ($mod_name:ident, $struct_name:ident, $tool_name:literal) => {
         mod $mod_name {
@@ -222,6 +242,8 @@ contract_stub_tool!(
     SetAgentCursorThemeTool,
     "set_agent_cursor_theme"
 );
+// 【補足】invoke_menu（メニュー項目の実行）のスタブ。マクロを使わず手書きしているが、
+// 中身は contract_stub_tool! と同様に契約定義から ToolDef を組み立てている。
 pub struct InvokeMenuTool;
 #[async_trait]
 impl Tool for InvokeMenuTool {
@@ -284,6 +306,9 @@ stub_tool!(
 // move_cursor and set_agent_cursor_enabled route through the overlay channel.
 // move_cursor と set_agent_cursor_enabled はオーバーレイのチャネルを経由する。
 
+// 【補足】move_cursor はスタブではなく実際に動く。本物のマウスは動かさず、
+// crate::overlay::send_command でオーバーレイ上のエージェント用カーソル描画だけを
+// (x, y) へ移動させる。引数が欠けていれば 0.0 / "default" を使う。
 mod move_cursor_m {
     use super::*;
     pub struct MoveCursorTool;
@@ -324,6 +349,11 @@ mod move_cursor_m {
 }
 pub use move_cursor_m::MoveCursorTool;
 
+// 【補足】Linux 以外で使うツールレジストリを組み立てる。tools/mod.rs の
+// build_registry_with_provider() から呼ばれる。
+// - 登録するツールの顔ぶれは Linux 本実装（impl_.rs）とそろえ、OS によってツール一覧が変わらないようにする。
+// - VerifyStateTool（操作後の状態検証）は list_windows / get_window_state のスタブを観測元として包む。
+// - 末尾の register_recording_tools / register_session_tools は、OS 非依存の録画系・セッション系ツールを追加する。
 pub fn build_registry() -> cua_driver_core::tool::ToolRegistry {
     let mut r = cua_driver_core::tool::ToolRegistry::new();
     r.register(Box::new(ListAppsTool));
@@ -375,6 +405,7 @@ pub fn build_registry() -> cua_driver_core::tool::ToolRegistry {
     // advertised as a separate tool on any platform.
     // `type_text_chars` は呼び出し時の別名として引き続き受け付ける。
     // 独立したツールとしては、どのプラットフォームでも一覧に載せない。
+    // 【補足】次の行は登録はせず、TypeTextCharsTool を参照だけして「未使用」警告を避けている【推測】。
     let _: &TypeTextCharsTool = &TypeTextCharsTool;
     r.register_recording_tools();
     r.register_session_tools();

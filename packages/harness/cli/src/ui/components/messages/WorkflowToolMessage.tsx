@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ワークフロー（複数ステップをスクリプトで実行するツール）の呼び出しを表示する。
+// ToolMessage.tsx とほぼ同じ構成だが、見出しを「名前(説明)」の形にし、MCP 進捗バーやサブエージェント用の
+// 行数制限は持たない。結果は古い側（上）を省略し、最新の出力を残す（overflowDirection="top"）。
+// 呼び出し元: ToolGroupMessage.tsx（ワークフローツールと判定された呼び出しのとき）。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import type { IndividualToolCallDisplay } from '../../types.js';
@@ -40,6 +44,8 @@ export const WorkflowToolMessage: React.FC<WorkflowToolMessageProps> = ({
   borderDimColor,
   maxOutputLines,
 }) => {
+  // 【補足】結果がまだない（実行前・空文字）ときは ToolContainer に null を渡し、結果行を描かない。
+  // キャンセル済みは見出しに取り消し線を付ける。
   const showResult = resultDisplay !== undefined && resultDisplay !== '';
   const nameColor =
     emphasis === 'low' ? theme.text.secondary : theme.text.primary;

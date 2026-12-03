@@ -16,6 +16,14 @@
  * Rendered as a `custom_dialog` from `/keyboard-debug` and `/keyboard-contexts`.
  */
 // KeyboardDebugPanel。フェーズ 3、ステップ 3.4 のデバッグパネル。
+// キーボードコンテキストによるキー振り分けの仕組みを一覧表示する。
+// - 全 15 個のコンテキストと、それぞれの有効/無効状態とレイヤーの優先度
+// - 有効なコンテキストごとに登録されている操作ハンドラー
+// - 有効なコンテキストごとのキー割り当て（キー → アクション）
+// /keyboard-debug と /keyboard-contexts コマンドから custom_dialog として表示される。
+// 【補足】キーボードコンテキスト（Chat / Dialog / Global など）は「いまどの画面部品がキー入力を受け取るべきか」を
+// 表す仕組み（contexts/KeyboardContextRegistry.tsx）。キーが効かない・別の部品に横取りされる、といった
+// 不具合を調べるときに、どのコンテキストが有効でどのハンドラーが登録済みかをこのパネルで確認する。
 
 import type React from 'react';
 import { useMemo } from 'react';
@@ -47,12 +55,14 @@ interface KeyboardDebugPanelProps {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-// 補助関数
+// 補助となる関数
 
 /**
  * Build a sorted list of all contexts with their state and priority.
  */
 // 全コンテキストの状態と優先度を、順に並べた一覧を作る。
+// 【補足】priority は KEYBOARD_CONTEXTS の宣言順の添字（CONTEXT_DECLARATION_ORDER）。
+// 名前が use で始まるのは内部で useMemo（React フック）を使うため。フックは部品の描画中にしか呼べない。
 function useContextStates(
   activeContexts: ReadonlySet<KeyboardContextName>,
 ): Array<{ name: KeyboardContextName; active: boolean; priority: number }> {
@@ -93,6 +103,8 @@ function useRegisteredActions(
  * Build a map of context -> binding entries from defaultContextBindings.
  */
 // defaultContextBindings からコンテキストとキー割り当ての対応表を作る。
+// 【補足】action が null の割り当ては「上位レイヤーの割り当てを無効化する」指定なので一覧から除く【推測】。
+// penetrate は「下位レイヤーに隠されず常に効く」割り当てかどうか（key/contextBindings.ts）。
 function useContextBindingsMap(): Map<
   KeyboardContextName,
   Array<{ key: string; action: string; penetrate: boolean }>
@@ -172,9 +184,16 @@ export const KeyboardDebugPanel: React.FC<KeyboardDebugPanelProps> = ({
 
   const title = mode === 'full' ? 'Keyboard Debug' : 'Keyboard Contexts';
 
+  // 【補足】JSX 内のコメントの訳:
+  // - Section 1: Context states … 1 つ目の欄。全コンテキストの状態。
+  // - Section 2: Registered action handlers (full mode only) … 2 つ目の欄。登録済みの操作ハンドラー（full モードのみ）。
+  //   フォールバック（どのアクションにも一致しないキーの受け皿）を持つコンテキストも併記する。
+  // - Section 3: Context bindings (full mode only) … 3 つ目の欄。有効なコンテキストのキー割り当て（full モードのみ）。
+  // - Footer hint … フッターの操作案内。
+
   return (
     <BaseTabDialog title={title} onClose={onClose}>
-      {/* Section 1: Context states（1番目の欄はコンテキストの状態。） */}
+      {/* Section 1: Context states */}
       <Box flexDirection="column" marginBottom={1}>
         <Text bold color={theme.text.primary}>
           Keyboard Contexts ({activeContexts.size}/{KEYBOARD_CONTEXTS.length}{' '}
@@ -192,7 +211,7 @@ export const KeyboardDebugPanel: React.FC<KeyboardDebugPanelProps> = ({
         </Box>
       </Box>
 
-      {/* Section 2: Registered action handlers (full mode only)（2番目の欄は登録済みの操作ハンドラー。詳細表示時のみ。） */}
+      {/* Section 2: Registered action handlers (full mode only) */}
       {mode === 'full' && (
         <Box flexDirection="column" marginBottom={1}>
           <Text bold color={theme.text.primary}>
@@ -227,7 +246,7 @@ export const KeyboardDebugPanel: React.FC<KeyboardDebugPanelProps> = ({
         </Box>
       )}
 
-      {/* Section 3: Context bindings (full mode only)（3番目の欄はコンテキストごとのキー割り当て。詳細表示時のみ。） */}
+      {/* Section 3: Context bindings (full mode only) */}
       {mode === 'full' && (
         <Box flexDirection="column" marginBottom={1}>
           <Text bold color={theme.text.primary}>
@@ -261,7 +280,7 @@ export const KeyboardDebugPanel: React.FC<KeyboardDebugPanelProps> = ({
         </Box>
       )}
 
-      {/* Footer hint（フッターに表示する操作ヒント） */}
+      {/* Footer hint */}
       <Box marginTop={0}>
         <Text color={theme.text.secondary} dimColor>
           Press ESC to close.{' '}

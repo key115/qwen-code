@@ -15,6 +15,12 @@ import {
   RECOGNIZED_BUT_UNIMPLEMENTED_FIELDS,
 } from './schemas.js';
 
+// 【補足】このファイルの役割: schemas.ts の zod スキーマ（プラグイン関連 JSON の形の定義と検証）のテスト。
+// zod の safeParse() は例外を投げずに { success, data/error } を返し、parse() は不正なら例外を投げる。
+// Java の Bean Validation に近いが、型定義と検証ルールを 1 か所に書ける点が違う。
+
+// 【補足】プラグイン ID は「プラグイン名@マーケットプレイス名」の形式。英数字と -._ のみ許可され、
+// マーケットプレイス名に '/'（GitHub の owner/repo 形式など）は含められない。
 describe('PluginIdSchema', () => {
   it('accepts plain plugin@marketplace ids', () => {
     expect(PluginIdSchema.safeParse('my-plugin@my-marketplace').success).toBe(
@@ -39,6 +45,9 @@ describe('PluginIdSchema', () => {
   });
 });
 
+// 【補足】古いバージョンでは 'claude-mem@thedotmack/claude-mem' のように '/' を含む ID で保存されていた。
+// 新規の ID としては拒否するが、保存済みファイル（installed_plugins_v2.json）を読む時だけは受け入れ、
+// アップデート後に既存のインストール情報が読めなくなるのを防ぐ。
 describe('InstalledPluginsFileSchemaV2 legacy read compatibility', () => {
   it('accepts a source-shaped marketplace alias only in persisted state', () => {
     expect(
@@ -58,6 +67,8 @@ describe('InstalledPluginsFileSchemaV2 legacy read compatibility', () => {
   });
 });
 
+// 【補足】lspServers・channels は他製品のプラグイン形式にあるフィールドで、本製品では「認識はするが未実装」。
+// 不明なフィールドとしてエラーにせず、そのまま保持する（他製品向けプラグインを読み込めるようにするため）。
 describe('RECOGNIZED_BUT_UNIMPLEMENTED_FIELDS', () => {
   it('contains lspServers and channels', () => {
     expect(RECOGNIZED_BUT_UNIMPLEMENTED_FIELDS.has('lspServers')).toBe(true);
@@ -96,6 +107,7 @@ describe('PluginManifestSchema — recognized but unimplemented fields', () => {
     expect(parsed['channels']).toEqual([{ server: 'x' }]);
   });
 
+  // 【補足】フィールドが無いマニフェストに勝手に値（空オブジェクト等）を補わないことの確認。
   it('accepts manifests without these fields (no false positives)', () => {
     const parsed = PluginManifestSchema.parse({
       name: 'test-plugin',
@@ -106,6 +118,7 @@ describe('PluginManifestSchema — recognized but unimplemented fields', () => {
   });
 });
 
+// 【補足】マーケットプレイスの各プラグインエントリでも同じフィールドが保持されること。
 describe('PluginMarketplaceSchema — recognized but unimplemented fields in entries', () => {
   it('accepts marketplace entries containing lspServers and channels', () => {
     const parsed = PluginMarketplaceSchema.parse({
@@ -128,6 +141,8 @@ describe('PluginMarketplaceSchema — recognized but unimplemented fields in ent
   });
 });
 
+// 【補足】displayName は UI 表示用の任意の名前。マーケットプレイスのエントリはマニフェストの
+// フィールドを継承しているため、エントリ側でも displayName が使えることを確認する。
 describe('PluginManifestSchema — displayName', () => {
   it('parses displayName as an optional top-level field', () => {
     const parsed = PluginManifestSchema.parse({

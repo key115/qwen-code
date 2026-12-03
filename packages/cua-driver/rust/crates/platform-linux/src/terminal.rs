@@ -23,6 +23,14 @@
 //! 区別せず部分一致で調べる。新しい端末の文字列を [`TERMINAL_WM_CLASS_SUBSTRINGS`] に
 //! 追加し、実行ファイル名も分かっていれば [`TERMINAL_PROCESS_NAMES`] に追加する。
 
+// 【補足】このファイルの役割: 文字入力ツール `type_text` の送り先がターミナル（端末）かどうかを判定する。
+// なぜ必要か: 端末アプリは AT-SPI 上は編集可能なテキスト領域に見えるが、AT-SPI の insertText で書き込んでも
+// シェル（pty）には届かず「成功したのに何も表示されない」状態になる。そこで端末と判定したら、
+// pty（擬似端末）への直接注入や XTest のキー合成という別経路に切り替える。
+// 呼び出し元: `tools/impl_.rs` の type_text 処理で、`is_terminal_process()`（プロセス名で判定、内部で
+// `is_terminal_process_name()` を使用）と `is_terminal_window()`（WM_CLASS で判定）のどちらかが true なら端末扱い。
+// WM_CLASS は X11 ウィンドウに付く「アプリ識別名」のプロパティで、instance（インスタンス名）と class（クラス名）の 2 つを持つ。
+
 /// Substrings that, when found in a window's `WM_CLASS` instance or
 /// class field (case-insensitive), identify a terminal emulator.
 ///
@@ -56,6 +64,9 @@ pub const TERMINAL_WM_CLASS_SUBSTRINGS: &[&str] = &[
 ///
 /// `process_name(pid)` が返す既知のターミナルエミュレーターのプロセス名。
 /// この定数を正とし、`tools/impl_.rs::is_terminal_process` 内の一覧と揃える。
+/// 【注意: 実装との差異】現在の `tools/impl_.rs::is_terminal_process` は独自の一覧を持たず、
+/// `is_terminal_process_name()` 経由でこの定数を直接参照している。「揃える」必要のある別リストはもう無い。
+/// 【補足】WM_CLASS 側と違い完全一致で比較する（`gnome-terminal-server` のように実プロセス名を書く）。
 pub const TERMINAL_PROCESS_NAMES: &[&str] = &[
     "alacritty",
     "ghostty",
@@ -91,6 +102,9 @@ pub fn wm_class_matches_terminal(instance: &str, class: &str) -> bool {
         .any(|s| i.contains(s) || c.contains(s))
 }
 
+// 【補足】X11 ウィンドウ ID（xid）から WM_CLASS を取得し、端末らしい名前か判定する（Linux 版）。
+// WM_CLASS が取得できなければ（ウィンドウ消滅・X 接続失敗など）安全側として端末ではない扱い。
+// `x11::wm_class_for_window` は X サーバーへの同期通信を行うため、呼び出し元は `spawn_blocking` で別スレッド実行している。
 #[cfg(target_os = "linux")]
 pub fn is_terminal_window(xid: u64) -> bool {
     match crate::x11::wm_class_for_window(xid) {
@@ -110,10 +124,14 @@ pub fn is_terminal_window(_xid: u64) -> bool {
     false
 }
 
+// 【補足】判定関数の単体テスト。X11 不要の純粋な文字列照合なので、どの OS でも実行できる
+// （`lib.rs` でこのモジュールを cfg で除外していない理由）。
+// 端末を見逃すと入力が消え、逆にブラウザ等を端末と誤判定すると AT-SPI 経路が使われなくなるため、両方向を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】一覧に載せたプロセス名がすべて一致すること（一覧と判定関数の整合性）。
     #[test]
     fn process_names_match_documented_terminals() {
         for n in TERMINAL_PROCESS_NAMES {
@@ -124,6 +142,7 @@ mod tests {
         }
     }
 
+    // 【補足】ブラウザ・エディタ・空文字など端末でないプロセス名を弾くこと。
     #[test]
     fn rejects_non_terminal_process_names() {
         for n in ["firefox", "code", "chrome", "nautilus", "gedit", ""] {
@@ -156,6 +175,7 @@ mod tests {
         }
     }
 
+    // 【補足】部分一致は広く当たりやすいため、代表的な非端末アプリが誤一致しないことを確認する。
     #[test]
     fn wm_class_rejects_browsers_and_editors() {
         for (instance, class) in [

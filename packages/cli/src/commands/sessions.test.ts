@@ -6,6 +6,13 @@
 
 import { describe, it, expect, vi } from 'vitest';
 
+// 【補足】このファイルの役割: packages/cli/src/commands/sessions.ts の sessionsCommand
+// （`qwen sessions` 親コマンド）の yargs 定義を検証する。
+// - コマンド名・説明・builder/handler の形が正しいこと
+// - グローバルフラグ（--model など）を引き継がず help だけを持つこと
+// - list / ps / controllers の 3 サブコマンドが登録され、サブコマンドが必須であること
+// サブコマンドの中身はそれぞれ sessions/list.test.ts などでテストする。
+
 // Subcommand modules are stubbed so this file tests wiring only — loading
 // the real ones would pull the whole core barrel in behind them.
 // このファイルはサブコマンドの登録だけを検証する。
@@ -43,6 +50,8 @@ describe('sessions command', () => {
     expect(typeof sessionsCommand.handler).toBe('function');
   });
 
+  // 【補足】新しい yargs インスタンスで builder を実行し、登録されたオプションが help のみであることを確認する。
+  // 親 CLI のグローバルオプションが混ざると `qwen sessions --help` に無関係なフラグが並んでしまうため。
   it('should not inherit global flags', async () => {
     const yargsInstance = yargs();
     const builder = sessionsCommand.builder;
@@ -63,6 +72,8 @@ describe('sessions command', () => {
     expect(options.key).toHaveProperty('help');
   });
 
+  // 【補足】command / demandCommand / version だけを持つ最小の偽 yargs（mockReturnThis でメソッドチェーン可能）
+  // を builder に渡し、サブコマンドの登録数・名前と、サブコマンド未指定時のエラーメッセージを確認する。
   it('should register the list, ps and controllers subcommands', () => {
     const mockYargs = {
       command: vi.fn().mockReturnThis(),

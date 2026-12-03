@@ -22,9 +22,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: KubernetesHarnessDiscovery（Kubernetes の EndpointSlice を list/watch して、
+// Hosted Harness（エージェント実行環境）Pod の接続先一覧を発見するコンポーネント。adapters/ 配下）の単体テスト。
+// 【補足】EndpointSlice は Service の背後にある Pod の IP・ポート・Ready 状態を列挙する Kubernetes リソース。
+// ここでは slice() で JSON を手組みし、静的メソッド endpoints() による変換ルールと、
+// JDK 組み込みの HttpServer で作った偽 Kubernetes API に対する watch の挙動を確認する。
+// 設計の要点: 所有者（Service UID）が違う・Pod を指していないなど信頼できないデータは、
+// 「とりあえず使えそうなアドレスを選ぶ」のではなく例外で拒否する。
 class KubernetesHarnessDiscoveryTest {
     private final ObjectMapper json = new ObjectMapper();
 
+    // 【補足】検証内容: List API の items 内の要素は apiVersion/kind を省略してよい（Kubernetes の仕様どおり）ので、
+    // 省略されていても EndpointSlice として受け入れること。一方、kind が別の種類（Endpoints）なら拒否すること。
     @Test
     void typedListMembersMayOmitTypeMetadata() throws Exception {
         var listed = (ObjectNode) json.readTree(slice("slice", "10.0.0.2", true));
@@ -38,6 +47,12 @@ class KubernetesHarnessDiscoveryTest {
                 .hasMessageContaining("scope differs");
     }
 
+    // 【補足】検証内容:
+    // - 同じ Pod（targetRef の uid が同じ）を指す複数の slice は 1 つの接続先にまとめる（重複排除）。
+    // - Ready でない（終了処理中など）Pod も一覧からは消さず accepting=false として残す。
+    //   既存セッションの直接ルーティング（direct routing）には引き続きその Pod が必要なため。
+    // - 同じ Pod に対して Ready/非 Ready が混在すれば、安全側に倒して accepting=false。
+    // - 同じ Pod なのにポートが食い違う場合は矛盾として拒否する。
     @Test
     void deduplicatesPodIdentityAndRetainsNonReadyOwnersForDirectRouting() throws Exception {
         var settings = settings();
@@ -59,6 +74,9 @@ class KubernetesHarnessDiscoveryTest {
                 .hasMessageContaining("Conflicting Harness port");
     }
 
+    // 【補足】検証内容: 所有者 Service の UID が設定と違う slice、targetRef が Pod でない slice、
+    // 未知の apiVersion（v2）の Pod を指す slice は、いずれも例外で拒否されること。
+    // 別 Service の Pod や想定外のリソースへ通信を誤って送らないための防御。
     @Test
     void refusesForeignServiceAndMissingPodTargetRatherThanSelectingAnAddress() throws Exception {
         var foreign = json.readTree(slice("slice", "10.0.0.2", true).replace("service-uid", "foreign-uid"));
@@ -73,6 +91,13 @@ class KubernetesHarnessDiscoveryTest {
                 .hasMessageContaining("Pod target");
     }
 
+    // 【補足】検証内容（偽 Kubernetes API サーバーを使った非同期動作の確認）:
+    // 1. 最初の list で 1 件の接続先を取得し、その後の watch は 410 Gone（resourceVersion 期限切れ）を返す。
+    // 2. 410 を受けたら Service を再取得する。2 回目の Service 読み取りでは UID が変わっており
+    //    （Service が削除・再作成されたことを意味する）、スナップショットは current=false になる
+    //    ＝新規の割り当てを一時停止する。既知の接続先（endpoints）自体は保持される。
+    // 3. Service の UID が変わったため、EndpointSlice の再 list（relist）は行われず list 回数は 1 のまま。
+    // ポーリングで最大 3 秒待つのは、discovery がバックグラウンドスレッドで動作するため。
     @Test
     void expiredWatchRelistsAndServiceRecreationPausesNewAssignments(@TempDir Path directory) throws Exception {
         var settings = settings();
@@ -109,7 +134,7 @@ class KubernetesHarnessDiscoveryTest {
         });
         server.start();
         try (var discovery = new KubernetesHarnessDiscovery(settings, json,
-                URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
+                URI.create("http://127.0.0.1:" + server.getAddress().getPort()), // 【補足】偽 API サーバーの URL（ポートは OS が自動割り当て）
                 HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build())) {
             assertThat(watchStarted.await(3, TimeUnit.SECONDS)).isTrue();
             long until = System.nanoTime() + Duration.ofSeconds(3).toNanos();
@@ -125,6 +150,7 @@ class KubernetesHarnessDiscoveryTest {
         }
     }
 
+    // 【補足】Harness プールの設定: namespace "test" の Service "harness"（UID "service-uid"）を監視対象にする。
     private static ManagedAgentProperties.HarnessPool settings() {
         var properties = new ManagedAgentProperties.HarnessPool();
         properties.setNamespace("test");
@@ -133,6 +159,9 @@ class KubernetesHarnessDiscoveryTest {
         return properties;
     }
 
+    // 【補足】EndpointSlice の JSON を生成するヘルパー。id は slice 自身の UID、address は Pod の IP、
+    // ready は Ready 条件。targetRef は常に同じ Pod（uid "pod-uid"）を指す。
+    // Java 15 以降のテキストブロック（""" で囲む複数行文字列）と formatted() で値を埋め込んでいる。
     private static String slice(String id, String address, boolean ready) {
         return """
                 {"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","addressType":"IPv4",

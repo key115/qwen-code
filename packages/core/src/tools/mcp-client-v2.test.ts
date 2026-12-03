@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: mcp-client.ts の「MCP プロトコルのバージョン交渉（version negotiation）」の検証。
+// MCP には 2 世代のハンドシェイクがある:
+//   - legacy（従来）: 最初に `initialize` リクエストを送り、`notifications/initialized` で確定する。
+//   - modern（新仕様 2026-07-28 系）: `server/discover` で対応バージョンを問い合わせ、以降の各リクエストの
+//     `_meta` にプロトコルバージョン・クライアント情報・ケイパビリティを毎回付ける（initialize は送らない）。
+// 設定 `versionNegotiation: 'auto'` の stdio サーバーだけが modern を試し（probe）、失敗したら legacy にフォールバックする。
+// テストでは SdkControlClientTransport（コールバックで JSON-RPC を送るトランスポート）や本物の子プロセス・
+// ローカル HTTP サーバーを使い、送られたメソッドの順序や `_meta` の中身を確認する。
+// あわせて MCP Apps（ツールに紐づく UI リソース `ui://...`）のメタデータ解釈と、モデルへの可視性判定も検証する。
 import {
   CLIENT_CAPABILITIES_META_KEY,
   CLIENT_INFO_META_KEY,
@@ -39,6 +48,7 @@ import {
 
 type RequestMessage = JSONRPCRequest;
 
+// 【補足】リクエストの id を引き継いだ JSON-RPC 成功応答を作るヘルパー。
 function response(
   request: RequestMessage,
   result: Record<string, unknown>,
@@ -46,6 +56,7 @@ function response(
   return { jsonrpc: '2.0', id: request.id, result } as JSONRPCMessage;
 }
 
+// 【補足】接続処理が参照する WorkspaceContext の最小スタブ（ディレクトリ一覧は空、変更購読は何もしない）。
 function workspaceContext(): WorkspaceContext {
   return {
     getDirectories: vi.fn().mockReturnValue([]),
@@ -53,6 +64,8 @@ function workspaceContext(): WorkspaceContext {
   } as unknown as WorkspaceContext;
 }
 
+// 【補足】versionNegotiation: 'auto' のクライアントを作り、sendMcpMessage コールバック経由で応答する
+// トランスポートに接続する。コールバックの応答内容次第で modern / legacy どちらになるかを試せる。
 async function connectNegotiatingControl(
   serverName: string,
   sendMcpMessage: SendMcpMessageCallback,
@@ -67,7 +80,7 @@ async function connectNegotiatingControl(
   return client;
 }
 
-/** Tools discovered from an SDK-typed server without config filters. */
+/** Tools discovered from an SDK-typed server without config filters. （設定のフィルター（includeTools 等）を適用せずに、SDK 型サーバーから発見したツール一覧） */
 function discoverSdkTools(
   serverName: string,
   client: Awaited<ReturnType<typeof connectNegotiatingControl>>,
@@ -81,9 +94,13 @@ function discoverSdkTools(
   );
 }
 
+// 【補足】modern 仕様の応答に付けるキャッシュヒント（60 秒有効・このクライアント専用）。
+// これがあると、同じ list 系リクエストを繰り返してもクライアント側キャッシュが使われ、再送されない。
 const cacheHint = { ttlMs: 60_000, cacheScope: 'private' };
 
 describe('configured MCP SDK v2 negotiation', () => {
+  // 【補足】modern の試行（probe）は 5 秒で打ち切り、通常のリクエストタイムアウトより短いこと。
+  // 長いと、modern 非対応サーバーへの接続が probe 待ちで大きく遅れる。
   it('bounds the auto-negotiation probe below the inherited request timeout', () => {
     expect(MCP_VERSION_NEGOTIATION_PROBE_TIMEOUT_MS).toBe(5_000);
     expect(MCP_VERSION_NEGOTIATION_PROBE_TIMEOUT_MS).toBeLessThan(
@@ -91,6 +108,10 @@ describe('configured MCP SDK v2 negotiation', () => {
     );
   });
 
+  // 【補足】mcpVersionNegotiationFor() の判定表:
+  //   - 未指定・stdio 以外（http/sdk）・明示的 legacy → legacy
+  //   - auto でも discoveryTimeoutMs が短く、フォールバック用の余裕（headroom）を差し引くと probe 時間が残らない → legacy
+  //   - auto → probe 時間は既定 5 秒、discoveryTimeoutMs 指定時は「その値 − headroom」
   it('keeps defaults, non-stdio, and explicit legacy configs on legacy', () => {
     for (const config of [
       { httpUrl: 'https://example.com/mcp' },
@@ -98,6 +119,7 @@ describe('configured MCP SDK v2 negotiation', () => {
       { command: 'node', versionNegotiation: 'legacy' },
       { command: 'node' },
       // No probe time left once the fallback headroom is reserved.
+      // フォールバック用の余裕を確保すると、probe に使える時間が残らない。
       {
         command: 'node',
         versionNegotiation: 'auto',
@@ -131,6 +153,9 @@ describe('configured MCP SDK v2 negotiation', () => {
     });
   });
 
+  // 【補足】本物の Node 子プロセス（--eval で埋め込んだ遅い legacy サーバー）を起動し、initialize 応答に 5.1 秒かかっても
+  // discoveryTimeoutMs=8 秒の予算内で legacy として接続できることを確認する。
+  // つまり legacy 経路は probe 用の 5 秒制限ではなく、ディスカバリー全体の予算で待つべき、という回帰テスト。
   it('preserves the default discovery budget for legacy initialization', async () => {
     const config = {
       command: process.execPath,
@@ -173,6 +198,12 @@ describe('configured MCP SDK v2 negotiation', () => {
     }
   });
 
+  // 【補足】modern 専用サーバーとの通信を一通り検証する:
+  //   1. server/discover で modern と判定され、initialize は一度も送られない
+  //   2. tools/prompts/resources の list はキャッシュヒントにより 2 回呼んでも 1 回しか送信されない
+  //   3. 全リクエストの _meta にプロトコルバージョン・クライアント情報・ケイパビリティが付く
+  //   4. 最初のリクエストのケイパビリティで MCP Apps（UI 拡張）対応を宣言している
+  //   5. ツールの _meta.ui.resourceUri が appResourceUri として取り出される
   it('connects to a modern-only server and reuses cache-hinted tool lists', async () => {
     const requests: RequestMessage[] = [];
     const send = vi.fn(async (_serverName: string, message: JSONRPCMessage) => {
@@ -300,6 +331,8 @@ describe('configured MCP SDK v2 negotiation', () => {
     }
   });
 
+  // 【補足】tools/list のページング（nextCursor）を 65 ページ分すべてたどること。
+  // 途中で打ち切るとツールの一部が黙って欠落するため、多ページでも全件取得できることを確認する。
   it('lists every page of a modern tools/list instead of dropping the catalog', async () => {
     const pageCount = 65;
     const send = vi.fn(async (_serverName: string, message: JSONRPCMessage) => {
@@ -349,6 +382,8 @@ describe('configured MCP SDK v2 negotiation', () => {
     }
   });
 
+  // 【補足】リモート HTTP サーバーは auto 交渉の対象外なので、server/discover を送らず最初から initialize で接続すること。
+  // ローカル HTTP サーバーは server/discover に 500 を返す罠を仕掛けており、送ってしまうと検出できる。
   it('connects remote HTTP with the legacy initialize handshake', async () => {
     const http = await import('node:http');
     const methods: string[] = [];
@@ -447,9 +482,14 @@ describe('configured MCP SDK v2 negotiation', () => {
     }
   });
 
+  // 【補足】server/discover に「Method not found（-32601）」を返す legacy サーバーなら、initialize にフォールバックし、
+  // 以降は従来形式（_meta なし）でツール・プロンプト・リソースを扱えること。
+  // 【推測】client.listTools() が空なのは、initialize 応答の capabilities が空（tools 非宣言）なため。
+  // 一方 discoverTools() は宣言に関係なく tools/list を送り、ツールを取得できている。
   it('falls back to the legacy initialize flow', async () => {
     const requests: RequestMessage[] = [];
     const send = vi.fn(async (_serverName: string, message: JSONRPCMessage) => {
+      // 【補足】id が無いメッセージは通知（notification）。応答不要だがコールバックの型上ダミーを返す。
       if (!('id' in message)) {
         return {
           jsonrpc: '2.0',
@@ -553,6 +593,8 @@ describe('configured MCP SDK v2 negotiation', () => {
     }
   });
 
+  // 【補足】SDK 型（type: 'sdk'、ホストアプリ側に実装されたサーバー）は probe せず、
+  // initialize と initialized 通知だけで legacy 接続すること。
   it('connects SDK control-plane servers without probing them', async () => {
     const methods: string[] = [];
     const send = vi.fn(async (_serverName: string, message: JSONRPCMessage) => {
@@ -589,6 +631,8 @@ describe('configured MCP SDK v2 negotiation', () => {
     }
   });
 
+  // 【補足】MCP Apps の UI リソース URI は新形式（_meta.ui.resourceUri）と旧形式（_meta['ui/resourceUri']）の両方を受け付け、
+  // `ui://` スキーム以外（https など）は無視すること（任意の外部 URL を UI として読み込ませないため）。
   it('accepts nested and legacy MCP Apps tool metadata', () => {
     for (const [_meta, uri] of [
       [{ ui: { resourceUri: 'ui://demo/dashboard' } }, 'ui://demo/dashboard'],
@@ -599,6 +643,8 @@ describe('configured MCP SDK v2 negotiation', () => {
     }
   });
 
+  // 【補足】_meta.ui.visibility に 'model' を含まないツール（アプリ UI 専用）は LLM に見せないこと。
+  // visibility 未指定なら表示、null など不正値なら非表示（安全側）になる。
   it('hides MCP App tools whose visibility does not include model', () => {
     for (const [tool, visible] of [
       [{}, true],

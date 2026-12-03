@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Qoder アカウントの資格情報（アクセストークン・リフレッシュトークン等）を
+// グローバル設定ディレクトリ（Storage.getGlobalConfigDir()）配下の qoder_oauth_creds.json に保存・読み込みするファイルリポジトリ。
+// リージョン（global / cn）ごとに 1 件のレコードを持つ。
+// 主な利用者: auth-service.ts（ログイン・更新時の保存）、token-manager.ts（推論時の読み出し）、
+// packages/harness/cli/src/auth/qoderProviders.ts（hasQoderStoredAccount でログイン済みリージョンを判定）。
+// セキュリティ: ファイルは 0600（所有者のみ読み書き）、ディレクトリは 0700 で作成し、一時ファイル経由のアトミック書き込みで壊れを防ぐ。
+
 import * as fs from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
@@ -26,6 +33,8 @@ const CREDENTIAL_FILENAME = 'qoder_oauth_creds.json';
 const CREDENTIAL_FILE_MODE = 0o600;
 const CREDENTIAL_DIR_MODE = 0o700;
 
+// 【補足】資格情報ファイルの形式バージョンが未対応のときに投げる例外。読めないファイルを黙って空扱いにすると
+// 新しい形式のファイルを上書きして壊しかねないため、バージョン不一致だけは明示的に失敗させる【推測】。
 export class QoderCredentialError extends Error {
   readonly code: 'unsupported_version';
 
@@ -48,6 +57,12 @@ export function getQoderCredentialsPath(): string {
 /**
  * File-backed repository for Qoder accounts. One record per region; the file
  * is private to the OS user and written atomically.
+ *
+ * 日本語
+ * Qoder アカウントをファイルに保存するリポジトリ。リージョンごとに 1 レコード。
+ * ファイルは OS ユーザー専用の権限で、アトミックに書き込まれる。
+ * 【補足】メモリ上にキャッシュは持たず、毎回ファイルを読み直す。別プロセス（別の CLI インスタンス）が
+ * トークンを更新しても、次の読み取りで反映される。
  */
 export class QoderCredentialStore {
   private readonly filePath: string;
@@ -73,6 +88,7 @@ export class QoderCredentialStore {
     return snapshot.accounts[region];
   }
 
+  // 【補足】upsert = あれば更新、無ければ追加。createdAt は既存レコードの値を引き継ぎ、updatedAt は現在時刻にする。
   async upsert(input: QoderAccountInput): Promise<QoderAccountRecord> {
     const snapshot = await this.read();
     const existing = snapshot.accounts[input.region];
@@ -87,7 +103,7 @@ export class QoderCredentialStore {
     return record;
   }
 
-  /** Remove one region's account; returns whether an account existed. */
+  /** Remove one region's account; returns whether an account existed. （指定リージョンのアカウントを削除する。アカウントが存在したかどうかを返す。） */
   async clear(region: QoderAccountRecord['region']): Promise<boolean> {
     const snapshot = await this.read();
     if (!snapshot.accounts[region]) {
@@ -98,6 +114,7 @@ export class QoderCredentialStore {
     return true;
   }
 
+  // 【補足】トークンを含まない概要（QoderAccountSummary）だけをリージョンごとに返す。UI 表示用。
   async listSummaries(): Promise<
     Partial<Record<QoderAccountRecord['region'], QoderAccountSummary>>
   > {
@@ -115,6 +132,10 @@ export class QoderCredentialStore {
   }
 }
 
+// 【補足】資格情報ファイルを読み込む。
+// - ファイルが無い（ENOENT）→ 空のスナップショット（未ログイン扱い）。
+// - JSON として壊れている → 警告ログを出して空扱い。
+// - それ以外の I/O エラー → そのまま投げる。
 export async function readQoderCredentials(
   filePath: string = getQoderCredentialsPath(),
 ): Promise<QoderCredentialsSnapshot> {
@@ -144,6 +165,11 @@ export async function readQoderCredentials(
 /**
  * Synchronous presence check for provider composition: reports whether an
  * account is stored for the region without validating or refreshing it.
+ *
+ * 日本語
+ * プロバイダーの組み立て用の同期的な存在チェック: そのリージョンのアカウントが保存されているかだけを報告し、
+ * 有効性の検証やトークン更新はしない。
+ * 【補足】起動時の同期処理（プロバイダー選択）から呼ばれるため readFileSync を使う。どんな例外でも false を返す。
  */
 export function hasQoderStoredAccount(
   region: QoderAccountRecord['region'],
@@ -157,6 +183,7 @@ export function hasQoderStoredAccount(
   }
 }
 
+// 【補足】ディレクトリを 0700 で作成（既存なら何もしない）してから、整形済み JSON をアトミックに書き込む。
 export async function writeQoderCredentials(
   filePath: string,
   snapshot: QoderCredentialsSnapshot,
@@ -175,6 +202,10 @@ function emptySnapshot(): QoderCredentialsSnapshot {
   return { version: QODER_CREDENTIAL_VERSION, accounts: {} };
 }
 
+// 【補足】読み込んだ JSON を検証して正規化する。
+// 1. オブジェクトでなければ警告して空扱い。
+// 2. version が現行と違えば QoderCredentialError（unsupported_version）を投げる。
+// 3. 既知リージョンごとにレコードを検証し、不正なものは警告して捨てる（他リージョンは生かす）。
 function normalizeSnapshot(
   value: unknown,
   filePath: string,
@@ -212,6 +243,7 @@ function normalizeSnapshot(
   };
 }
 
+// 【補足】必須フィールドがすべて正しい型で揃っているかを確認する型ガード。
 function isQoderAccountRecord(value: unknown): value is QoderAccountRecord {
   if (!isRecord(value)) return false;
   return (
@@ -238,6 +270,12 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+// 【補足】アトミック書き込みの手順:
+// 1. 同じディレクトリに一意な名前の一時ファイルを作る（'wx' = 既存なら失敗する排他作成、権限 0600）。
+// 2. 内容を書き、sync() でディスクへ確実に書き出す（fsync）。
+// 3. rename で本来のファイル名へ置き換える。同一ファイルシステム内の rename はアトミックなので、
+//    読み手が書きかけのファイルを見ることはない。
+// 4. 途中で失敗したら finally で一時ファイルを削除する。
 async function atomicWriteFile(
   filePath: string,
   contents: string,

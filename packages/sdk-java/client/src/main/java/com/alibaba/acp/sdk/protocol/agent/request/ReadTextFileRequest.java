@@ -6,6 +6,11 @@ import com.alibaba.fastjson2.annotation.JSONType;
 
 import static com.alibaba.acp.sdk.protocol.agent.request.ReadTextFileRequest.ReadTextFileRequestParams;
 
+// 【補足】このファイルの役割: エージェント → クライアント方向の要求 "fs/read_text_file"（テキストファイル読み取り）。
+// ACP ではエージェントがファイルを直接読む代わりに、クライアント（エディタ等）に読ませることができる
+// （未保存のエディタバッファの内容を返せるなどの利点がある）。
+// session/Session.java が受信時に FileEventConsumer#onReadTextFileRequest へ渡し、利用者が内容を応答する。
+// 対応する応答を返さないとエージェントが待ち続けるため、タイムアウト時は onReadTextFileRequestTimeout が呼ばれる。
 @JSONType(typeName = "fs/read_text_file")
 public class ReadTextFileRequest extends Request<ReadTextFileRequestParams> {
     public ReadTextFileRequest() {
@@ -16,6 +21,8 @@ public class ReadTextFileRequest extends Request<ReadTextFileRequestParams> {
         super("fs/read_text_file", requestParams);
     }
 
+    // 【補足】要求パラメーター。path は読み取るファイルの絶対パス、line は読み始める行番号（1 始まり、任意）、
+    // limit は読む最大行数（任意）。Meta を継承しているので拡張用の _meta フィールドも持てる。
     public static class ReadTextFileRequestParams extends Meta {
         private String sessionId;
         private String path;

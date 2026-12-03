@@ -7,22 +7,35 @@
 /**
  * Factory function to create SDK-embedded MCP servers
  */
+/**
+ * 日本語
+ * SDK 内に埋め込む（SDK-embedded）MCP サーバーを作るファクトリ関数。
+ *
+ * 【補足】このファイルの役割: SDK 利用者が tool() で定義したツール群を、
+ * @modelcontextprotocol/sdk の McpServer に登録して返す。返した設定
+ * （type: 'sdk'）は query() のオプションに渡され、Query.ts が
+ * SdkControlServerTransport 経由で CLI と接続する。index.ts から公開 API として export される。
+ * serve-bridge/createServeBridgeMcpServer.ts からも利用される。
+ */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { makeListableToolSchema } from '../mcp/listable-tool-schema.js';
 import type { SdkMcpToolDefinition } from './tool.js';
 import { validateToolName } from './tool.js';
 
+/** 日本語: SDK MCP サーバーを作成するときのオプション。 */
 /**
  * Options for creating an SDK MCP server
  */
 export type CreateSdkMcpServerOptions = {
   name: string;
   version?: string;
+  // 【補足】ツールごとにスキーマ型が異なるため any で受ける（下の eslint 特殊コメントで警告を抑止）。
   /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
   tools?: Array<SdkMcpToolDefinition<any>>;
 };
 
+/** 日本語: インスタンスを含む SDK MCP サーバー設定。【補足】type: 'sdk' は「CLI がプロセスを起動するのではなく、SDK 内のインスタンスと直接やり取りする」ことを示す判別子（discriminant）。 */
 /**
  * SDK MCP Server configuration with instance
  */
@@ -34,6 +47,17 @@ export type McpSdkServerConfigWithInstance = {
 
 /**
  * Creates an MCP server instance that can be used with the SDK transport.
+ *
+ *
+ * 日本語
+ * SDK 用トランスポートで使える MCP サーバーインスタンスを作成する。
+ *
+ * 【補足】処理の流れ:
+ * 1. name / version / tools の型と値を検証する（不正なら例外）。
+ * 2. ツール名の形式チェック（validateToolName）と重複チェックを行う。
+ * 3. McpServer を生成する。tools があるときだけ capabilities.tools を宣言する。
+ * 4. 各ツールを registerTool() で登録する。入力スキーマは makeListableToolSchema() で
+ *    Zod v4 の場合だけ一覧表示（tools/list）向けの形に変換する。
  *
  * @example
  * ```typescript
@@ -57,6 +81,7 @@ export type McpSdkServerConfigWithInstance = {
 export function createSdkMcpServer(
   options: CreateSdkMcpServerOptions,
 ): McpSdkServerConfigWithInstance {
+  // 【補足】分割代入（destructuring）。version を省略したときの既定値は '1.0.0'。
   const { name, version = '1.0.0', tools } = options;
 
   if (!name || typeof name !== 'string') {
@@ -71,6 +96,8 @@ export function createSdkMcpServer(
     throw new Error('Tools must be an array');
   }
 
+  // 【補足】Set を使ってツール名の重複を検出する。重複したまま登録すると McpServer が
+  // どちらを呼ぶか曖昧になるため、ここで早めにエラーにする。
   const toolNames = new Set<string>();
   if (tools) {
     for (const t of tools) {
@@ -84,6 +111,8 @@ export function createSdkMcpServer(
     }
   }
 
+  // 【補足】maxToolInputElements は 1 回のツール呼び出し入力で受け付ける要素数の上限。
+  // 大きな配列入力も扱えるよう 100,000 に広げている【推測】。
   const server = new McpServer(
     { name, version },
     {

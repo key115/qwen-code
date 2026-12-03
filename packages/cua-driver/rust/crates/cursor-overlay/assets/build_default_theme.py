@@ -15,6 +15,31 @@ Those effects are runtime concerns because they must stay synchronized across
 all action layers. Delivery and target context is rendered by the host badge.
 """
 
+# 日本語（上の docstring の訳）
+# ``cua.default`` テーマ用の dotLottie ソースアーカイブを決定的（deterministic: 何度実行しても
+# バイト単位で同じ出力）に生成する。
+#
+# リポジトリに置かれた ``cua.default.lottie`` は、組み込みの ``cua.default.cua-theme`` を作るための
+# 正規の原本（authoring artifact）である。LottieFiles のアカウントやブラウザ上のエディタがなくても
+# 貢献者がこのアーカイブを再現できるよう、このスクリプトは意図的に Python 標準ライブラリだけを使う。
+#
+# ランタイム（Rust 側）はコンパイル済みテーマをデコードした後、範囲の限られた 2 つの効果を適用する:
+# * 承認済みの青色のティントキー（tint key: 置換対象の目印となる色）を、セッションごとに固定の色へ置き換える
+# * 全アクション共通の 4 秒周期のふわふわ浮く変形（float transform）を合成済みテーマに適用する
+#
+# これらは全アクションレイヤーで同期させる必要があるためランタイムの責務になっている。
+# 配信先（delivery）や操作対象（target）の情報は、ホスト側のバッジ（session_badge.rs）が描画する。
+#
+# 【補足】このファイルの役割:
+# - AI エージェントがデスクトップを操作する際に画面上に表示する「エージェント用カーソル」の
+#   アニメーション（Lottie 形式の JSON）を、コードで組み立てて .lottie（ZIP）に書き出す開発用ツール。
+# - 出力物 cua.default.lottie は、`cargo run -p cursor-theme-cli -- build` で実行時用の
+#   cua.default.cua-theme にコンパイルされ、それが src/theme_artifact.rs で埋め込み・デコードされる
+#   （手順は assets/README.md）。実行時にこのスクリプトや Lottie JSON が読まれることはない（手動実行用）。
+# - 使い方: `python3 build_default_theme.py [--output パス]`（省略時はこのファイルと同じフォルダに出力）。
+# - Lottie JSON のキーは 1〜3 文字の略語（"ty"=種類, "nm"=名前, "ks"=変形/形状, "ip"/"op"=開始/終了フレーム,
+#   "a"=アニメーションするか, "k"=値 など）なので、各関数のコメントで意味を補っている。
+
 from __future__ import annotations
 
 import argparse
@@ -23,20 +48,27 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+# 【補足】アニメーションのキャンバスは 128x128 ピクセル、30 フレーム/秒。
+# 色は Lottie の流儀で RGBA を 0〜1 の小数で表す。BLUE はランタイムがセッション色へ置換する
+# 「ティントキー」の色なので、値を変えると Rust 側の置換が効かなくなる点に注意。
 CANVAS = 128
 FPS = 30
 BLUE = [94 / 255, 192 / 255, 232 / 255, 1]
 WHITE = [1, 1, 1, 1]
 TRANSPARENT = [0, 0, 0, 0]
 
+# 【補足】型エイリアス。Point は (x, y)。PathPoint は (頂点, 入りハンドル, 出ハンドル) の組で、
+# ベジェ曲線の 1 頂点を表す（ハンドルは頂点からの相対座標）。
 Point = tuple[float, float]
 PathPoint = tuple[Point, Point, Point]
 
 
+# 【補足】アニメーションしない固定値プロパティ（"a": 0 = 非アニメーション、"k" = 値）を作る。
 def static(value: Any) -> dict[str, Any]:
     return {"a": 0, "k": value}
 
 
+# 【補足】キーフレーム値は常に配列で書く必要があるため、スカラー値を 1 要素リストに包む。
 def _value(value: Any) -> list[float]:
     if isinstance(value, (int, float)):
         return [value]
@@ -48,6 +80,11 @@ def animated(
     *,
     linear: bool = False,
 ) -> dict[str, Any]:
+    # 【補足】(フレーム番号, 値) の列からキーフレームアニメーション（"a": 1）を作る。
+    # 各キーフレームは "t"=時刻, "s"=開始値, "e"=次のキーフレームの値（終了値）を持ち、
+    # "i"/"o" はイージング曲線（ベジェの制御点）。最後のキーフレームには "e" やイージングを付けない。
+    # linear=True はほぼ直線的な補間、既定は出だしが速く終わりがゆっくりなイーズアウト気味の補間。
+    # 例: animated([(0, 0), (7, 100)]) → 0〜7 フレームで不透明度 0→100 に変化。
     frames: list[dict[str, Any]] = []
     for index, (frame, value) in enumerate(values):
         item: dict[str, Any] = {"t": frame, "s": _value(value)}
@@ -69,6 +106,8 @@ def path_shape(
     closed: bool = False,
     name: str = "Path",
 ) -> dict[str, Any]:
+    # 【補足】ベジェパス図形（"ty": "sh"）を作る。Lottie は頂点 "v"、入りハンドル "i"、
+    # 出ハンドル "o" を別々の配列で持つので、PathPoint の組を 3 つの配列に分解する。"c" は閉じたパスか。
     return {
         "ty": "sh",
         "nm": name,
@@ -84,6 +123,7 @@ def path_shape(
     }
 
 
+# 【補足】ハンドルなし（= 直線で結ぶ）の折れ線パスを座標列から作る簡易版。
 def points(coordinates: Sequence[Point], *, closed: bool = False, name: str = "Path") -> dict[str, Any]:
     return path_shape(
         [((x, y), (0, 0), (0, 0)) for x, y in coordinates],
@@ -92,6 +132,8 @@ def points(coordinates: Sequence[Point], *, closed: bool = False, name: str = "P
     )
 
 
+# 【補足】楕円（"ty": "el"）と角丸矩形（"ty": "rc"）の図形。"p" は中心位置、"s" はサイズ、
+# "d": 1 は描画方向（時計回り）を表す。
 def ellipse(x: float, y: float, width: float, height: float, *, name: str) -> dict[str, Any]:
     return {
         "ty": "el",
@@ -121,6 +163,9 @@ def rectangle(
     }
 
 
+# 【補足】線（stroke, "ty": "st"）と塗り（fill, "ty": "fl"）のスタイル。
+# 線は "lc": 2 = 丸い線端（round cap）、"lj": 2 = 丸い角（round join）、"ml" = マイター上限。
+# 不透明度 opacity は 0〜100 のパーセント表記。
 def stroke(color: list[float], width: float, opacity: float = 100) -> dict[str, Any]:
     return {
         "ty": "st",
@@ -137,6 +182,8 @@ def fill(color: list[float], opacity: float = 100) -> dict[str, Any]:
     return {"ty": "fl", "c": static(color), "o": static(opacity), "r": 1}
 
 
+# 【補足】図形グループの末尾に必須の恒等変換（"ty": "tr"、移動 0・拡大 100%・回転 0）。
+# 実際の動きはレイヤー側の変換（layer_transform）で付けるため、ここは常に無変換。
 def shape_transform() -> dict[str, Any]:
     return {
         "ty": "tr",
@@ -157,6 +204,9 @@ def layer_transform(
     rotation: dict[str, Any] | None = None,
     opacity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    # 【補足】レイヤーの変換（"o"=不透明度, "r"=回転, "p"=位置, "a"=アンカー点, "s"=拡大率）。
+    # 指定がなければキャンバス中央 (64, 64) を基準にした無変換になる。アンカーも中央なので、
+    # 拡大・回転はキャンバス中央を中心に行われる。
     return {
         "o": opacity or static(100),
         "r": rotation or static(0),
@@ -177,6 +227,8 @@ def shape_layer(
     rotation: dict[str, Any] | None = None,
     opacity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    # 【補足】図形レイヤー（"ty": 4）を 1 枚作る。"ind" はレイヤー番号、"ip"/"op" は表示する
+    # フレーム範囲（0〜frames で全期間表示）、"st" は開始時刻、"bm": 0 は通常の合成モード。
     return {
         "ddd": 0,
         "ind": index,
@@ -198,6 +250,8 @@ def shape_layer(
     }
 
 
+# 【補足】矢印カーソル本体の輪郭（閉じたベジェパス）。先端 (55, 30) は semantic_manifest() の
+# "hotspot"（クリック位置に相当する点）と一致させてある。
 CURSOR_PATH = path_shape(
     [
         ((55, 30), (0, 0), (-7, -2)),
@@ -220,6 +274,11 @@ def cursor_layers(
     position: dict[str, Any] | None = None,
     scale: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    # 【補足】カーソルのレイヤー群を作る。
+    # 1. 太い線から細い線へ、ごく薄い青の線を 8 枚重ねて「光彩（glow）」をぼかしのように表現する
+    #    （ぼかしフィルタを使わず線の重ね塗りで近似している）。
+    # 2. 最後に青の塗り + 白の縁取りのカーソル本体を重ねる。
+    # position/scale を渡すと全レイヤーに同じ動きを付けられる（ドラッグ・クリック時の揺れなど）。
     layers: list[dict[str, Any]] = []
     index = 1
     for width, opacity in [
@@ -268,6 +327,12 @@ def cue_layers(
     rotation: dict[str, Any] | None = None,
     opacity: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    # 【補足】カーソルの横に出す「アクションの合図（cue）」アイコン（クリックの放射線、スクロール矢印等）
+    # のレイヤー群を作る。カーソルと同じく 3 段構成:
+    # 1. 太さを広げた薄い青線 4 枚で光彩
+    # 2. 白い縁取り線
+    # 3. 一番上に青い線（本体）
+    # 同じ geometry（図形）を線幅違いで重ねることで、どんな背景でも見やすいアイコンになる。
     layers: list[dict[str, Any]] = []
     index = start_index
     for expansion, glow_opacity in [(13, 2.4), (9, 3.1), (6, 4.0), (3, 5.2)]:
@@ -312,6 +377,9 @@ def cue_layers(
     return layers
 
 
+# 【補足】Lottie アニメーション 1 本分のトップレベル JSON を作る。
+# Lottie では layers 配列の先頭が最前面になるため、「下から順に積んだ」リストを reversed() で
+# 反転している（呼び出し側はカーソル → 合図アイコンの順に渡すので、合図が上に描かれる）。
 def lottie(name: str, frames: int, layers: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return {
         "v": "5.12.2",
@@ -328,6 +396,11 @@ def lottie(name: str, frames: int, layers: Sequence[dict[str, Any]]) -> dict[str
     }
 
 
+# 【補足】以下の action_* 関数は、エージェントの操作種別（観察・クリック・ドラッグ・スクロール・
+# 文字入力・キー入力・画面遷移・アプリ起動・転送・録画・システム操作）ごとのアニメーションを作る。
+# 共通パターン: geometry で合図アイコンの形を定義し、cue_layers() に位置・拡大・不透明度の
+# キーフレームを渡し、cursor_layers() と合わせて lottie() で 1 本にまとめる。
+# idle は 1 フレームだけの静止画（何もしていない状態のカーソル）。
 def action_idle() -> dict[str, Any]:
     return lottie("action_idle", 1, cursor_layers(1))
 
@@ -584,6 +657,8 @@ def action_system() -> dict[str, Any]:
     return lottie("action_system", frames, [*cursor_layers(frames), *cue])
 
 
+# 【補足】アニメーション ID → Lottie JSON の対応表。ID はアーカイブ内のファイル名 a/<ID>.json になり、
+# semantic_manifest() の "animation" フィールドから参照される。
 def all_animations() -> dict[str, dict[str, Any]]:
     return {
         "action_idle": action_idle(),
@@ -601,6 +676,11 @@ def all_animations() -> dict[str, dict[str, Any]]:
     }
 
 
+# 【補足】Cua 独自のテーマ定義（cua/theme.json）を作る。Lottie 標準の manifest とは別物で、
+# 「どの操作種別にどのアニメーションを使うか」「静止画として使うフレーム（still_frame）」
+# 「ホットスポット（カーソルの指す点）」「キャンバス寸法」などを持つ。
+# 【推測】Rust 側 src/theme_artifact.rs がこの schema（cua.cursor-theme/2）の内容（still_frame・hotspot 等）を検証する。
+# still_frame は idle だけ 0、それ以外は 8（合図アイコンが表示されているフレーム）。
 def semantic_manifest() -> dict[str, Any]:
     actions = {
         name: {"animation": f"action_{name}", "still_frame": 0 if name == "idle" else 8}
@@ -634,10 +714,15 @@ def semantic_manifest() -> dict[str, Any]:
     }
 
 
+# 【補足】出力を決定的にするため、キーをソートし空白なしの区切りで JSON 化する
+# （dict の並び順や整形の違いで差分が出ないようにする）。
 def encoded_json(value: Any) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
+# 【補足】ZIP エントリを書き込む。タイムスタンプを 1980-01-01（ZIP 形式の最小日時）に固定し、
+# パーミッション（0644 の通常ファイル）と圧縮レベルも固定することで、いつ・誰が実行しても
+# 同一バイト列のアーカイブになる（再現可能ビルド）。
 def write_entry(archive: ZipFile, name: str, data: bytes) -> None:
     info = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
     info.compress_type = ZIP_DEFLATED
@@ -645,6 +730,10 @@ def write_entry(archive: ZipFile, name: str, data: bytes) -> None:
     archive.writestr(info, data, compresslevel=9)
 
 
+# 【補足】.lottie（dotLottie = ZIP）アーカイブを組み立てる。中身は:
+# - manifest.json: dotLottie 標準のマニフェスト（含まれるアニメーション一覧）
+# - cua/theme.json: Cua 独自のテーマ定義（semantic_manifest()）
+# - a/<アニメーションID>.json: 各アクションの Lottie JSON
 def build(output: Path) -> None:
     animations = all_animations()
     standard_manifest = {

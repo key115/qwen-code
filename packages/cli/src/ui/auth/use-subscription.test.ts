@@ -4,6 +4,17 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: use-subscription.ts の useSubscription() フックの単体テスト。
+// このフックは Qwen 購読（Plus / Pro）サインインの状態機械で、次の流れを管理する:
+//   1. デバイス認可フロー（OAuth device authorization）でユーザーコードを取得し、ブラウザで認可ページを開く
+//   2. 認可完了後のユーザー情報から会員種別を判定（有料なら ready、無料なら purchase-required）
+//   3. purchase-required なら 5 秒ごとに会員状態をポーリング（最大 120 秒）
+//   4. ready になったら onActivate（実体は activate-subscription.ts）を自動で 1 回呼ぶ
+// 画面側は SubscriptionDialog.tsx。検証の主眼は「キャンセル・アンマウント・アカウント切り替えで
+// 古い非同期処理の結果が新しい状態を壊さないこと」「勝手にサインアウトしないこと」「Retry-After を守ること」。
+// 用語: 「lifetime（試行の生存期間）」= フック内の 1 回のサインイン試行。props が変わる（rerender）か
+// アカウント切り替えで新しい lifetime が始まり、古い lifetime の AbortController は中断される。
+// vi.useFakeTimers() で時間を偽装し、advanceTimersByTimeAsync で 5 秒・120 秒などを瞬時に進めている。
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SubscriptionOAuthError } from '@qwen-code/qwen-code-core/qwen/subscription-oauth-client.js';
@@ -12,6 +23,10 @@ import {
   useSubscription,
 } from './use-subscription.js';
 
+// 【補足】外部依存の代役:
+// - QwenSubscriptionSession（core）: getUserInfo（会員情報取得）/ signIn（デバイス認可）/ signOut（資格情報削除）
+// - openBrowserSecurely: 実際にブラウザを開かず、開こうとした URL を記録する
+// - i18n の t(): 翻訳せず英語メッセージをそのまま返す（文言の検証を言語設定に依存させない）
 const mocks = vi.hoisted(() => ({
   getUserInfo: vi.fn(),
   signIn: vi.fn(),
@@ -30,12 +45,14 @@ vi.mock('@qwen-code/qwen-code-core/utils/secure-browser-launcher.js', () => ({
 }));
 vi.mock('../../i18n/index.js', () => ({ t: (message: string) => message }));
 
+// 【補足】無料会員のユーザー情報（既定値）。
 const free = {
   sub: 'user-1',
   name: 'Test',
   email: 'test@example.invalid',
   member_type: 'free',
 };
+// 【補足】会員情報（userinfo）照会のネットワークエラーを作るヘルパー。最後の引数は失敗した段階（stage）。
 const queryFailure = () =>
   new SubscriptionOAuthError(
     'network_error',
@@ -44,6 +61,7 @@ const queryFailure = () =>
     undefined,
     'userinfo',
   );
+// 【補足】デバイス認可レスポンスのサンプル。user_code をブラウザ URL に埋め込み、device_code は URL に出さない。
 const device = {
   device_code: 'synthetic-device',
   user_code: 'ABCD-EFGH',
@@ -53,12 +71,15 @@ const device = {
   interval: 5,
   expiresAt: Date.now() + 600_000,
 };
+// 【補足】signIn の振る舞いを「デバイスコードを通知（onDevice）→ 認可完了して info を返す」に設定する。
 function authorize(info = free) {
   mocks.signIn.mockImplementation(async (onDevice) => {
     onDevice(device);
     return info;
   });
 }
+// 【補足】各テストの前に偽タイマーへ切り替え、モックと環境変数を初期化する。既定は
+// 「無料会員として即座に認可完了」。DEV を消すのは開発モード専用の分岐を通らないようにするため【推測】。
 beforeEach(() => {
   vi.useFakeTimers();
   vi.resetAllMocks();
@@ -76,12 +97,15 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
 });
+// 【補足】保留中の Promise の後続処理（マイクロタスク）を 1 回流して、React の状態更新を確定させる。
 const flush = async () => {
   await act(async () => {
     await Promise.resolve();
   });
 };
 
+// 【補足】QWEN_OAUTH_BASE_URL などの環境変数が未設定でも、本番の既定値で OAuth を開始し、
+// 本番の認可 URL（client=cli 等のパラメータ付き）をブラウザで開くことを確認する。
 it('starts OAuth without environment configuration', async () => {
   vi.stubEnv('QWEN_OAUTH_BASE_URL', undefined);
   vi.stubEnv('QWEN_OAUTH_CLIENT_ID', undefined);
@@ -100,12 +124,17 @@ it('starts OAuth without environment configuration', async () => {
   unmount();
 });
 
+// 【補足】subscriptionAuthorizationUrl() が user_code だけを URL に入れ、秘密である device_code を含めないこと。
 it('uses the production browser URL without exposing the device code', () => {
   expect(subscriptionAuthorizationUrl(device)).toBe(
     'https://chat.qwen.ai/authorize?user_code=ABCD-EFGH&client=cli&entry=qwen_code&paywallScene=cli',
   );
 });
 
+// 【補足】無料・Lite・未知のプランなど有料でない会員種別では、認可ページだけを開き（プランページは自動で開かない）、
+// purchase-required（表示名は先頭大文字化）になって購入待ちポーリングを続けることを確認する。
+// 後半: openPlans() でプランページを開く → 5 秒後に 1 回照会 → アンマウントで signal が中断され、
+// 以後は時間を進めても照会が増えない（ポーリングが確実に止まる）こと。
 it.each([
   ['free', 'Free'],
   ['FREE', 'Free'],
@@ -151,6 +180,8 @@ it.each([
   },
 );
 
+// 【補足】suppressBrowserLaunch（ブラウザ自動起動の抑止。SSH 先などを想定）でも認可自体は開始し、
+// ユーザーコードを画面表示用に保持することを確認する。
 it('requests authorization even when browser auto-opening is suppressed', async () => {
   const { result, unmount } = renderHook(() =>
     useSubscription({ suppressBrowserLaunch: true }),
@@ -164,6 +195,9 @@ it('requests authorization even when browser auto-opening is suppressed', async 
   unmount();
 });
 
+// 【補足】ローカルに保存済みの資格情報があっても、それで会員状態を復元せず、毎回新しい認可を待つことを確認する。
+// 認可待ち（waiting）の間は getUserInfo も signOut も onActivate も呼ばれない。
+// 認可が完了したら、有料なら ready になって onActivate（signal と認可 URL 付き）が呼ばれる。
 it.each(['free', 'plus', 'pro'])(
   'waits for new authorization instead of restoring saved %s membership',
   async (member_type) => {
@@ -202,6 +236,7 @@ it.each(['free', 'plus', 'pro'])(
   },
 );
 
+// 【補足】ダイアログを開き直す（フックを再マウントする）たびに、新しいデバイス認可（別のユーザーコード）を始めること。
 it('opens a new device authorization on every explicit entry', async () => {
   mocks.signIn
     .mockImplementationOnce(async (onDevice) => {
@@ -227,6 +262,11 @@ it('opens a new device authorization on every explicit entry', async () => {
   second.unmount();
 });
 
+// 【補足】「別のアカウントを使う」（switchAccount）の手順を検証する:
+//   1. 連打しても signOut は 1 回だけ、古い試行の signal は中断、表示は waiting に戻りメール・コードも消える
+//   2. signOut（資格情報の削除）が終わるまでは新しい認可を始めない（古い資格情報で照会もしない）
+//   3. 削除完了後に新しいデバイス認可を始め、（抑止されていなければ）新しい URL をブラウザで開く
+//   4. 新アカウントが Pro なら ready になり、onActivate が 1 回呼ばれる
 it.each([false, true])(
   'clears credentials before authorizing another account (suppressBrowserLaunch=%s)',
   async (suppressBrowserLaunch) => {
@@ -290,6 +330,9 @@ it.each([false, true])(
   },
 );
 
+// 【補足】アカウント切り替えの資格情報削除（signOut）が終わる前に、キャンセル・アンマウント・新しい lifetime
+// （props 変更による再開始）が起きた場合、遅れて削除が完了しても、照会・ブラウザ起動・サインインを
+// 新たに始めないことを確認する（古い処理が新しい状態を乗っ取らない）。
 it.each(['cancel', 'unmount', 'new lifetime'] as const)(
   'ignores late account cleanup after %s',
   async (action) => {
@@ -324,6 +367,7 @@ it.each(['cancel', 'unmount', 'new lifetime'] as const)(
   },
 );
 
+// 【補足】切り替え処理の完了直後にキャンセルした場合も、キューに残った新しいサインインが再開されないこと。
 it('does not restart a queued account switch after cancel', async () => {
   let finish!: () => void;
   mocks.signOut.mockReturnValue(
@@ -354,6 +398,8 @@ it('does not restart a queued account switch after cancel', async () => {
   hook.unmount();
 });
 
+// 【補足】切り替え時の資格情報削除が失敗した場合（ローカル削除の失敗 / サーバー側の失効の失敗）、
+// エラーを表示したままにし、新しい認可を始めないことを確認する。
 it.each(['cleanup', 'revoke'] as const)(
   'keeps account-switch %s failures visible without starting authorization',
   async (stage) => {
@@ -385,6 +431,8 @@ it.each(['cleanup', 'revoke'] as const)(
   },
 );
 
+// 【補足】旧アカウントの会員照会が進行中にアカウントを切り替えた場合、その照会の signal は中断され、
+// 遅れて結果（pro）が返ってきても新しい試行の状態（waiting）を上書きしないこと。
 it('ignores a late old membership query after switching accounts', async () => {
   let finishQuery!: (info: typeof free) => void;
   mocks.getUserInfo
@@ -421,6 +469,8 @@ it('ignores a late old membership query after switching accounts', async () => {
   hook.unmount();
 });
 
+// 【補足】旧アカウントで 429（Retry-After 60 秒）を受けていても、切り替え（資格情報削除の成功）後は
+// その待ち時間を引き継がず、新アカウントの照会はすぐ再試行できることを確認する。
 it('discards the previous account cooldown after successful cleanup', async () => {
   mocks.signIn
     .mockImplementationOnce(async (onDevice) => {
@@ -455,6 +505,8 @@ it('discards the previous account cooldown after successful cleanup', async () =
   hook.unmount();
 });
 
+// 【補足】購入待ちの自動ポーリングは 120 秒で止まり、以後は手動の再確認（checkAgain）のみ。
+// checkAgain を連打しても照会は 1 回だけ（多重実行防止）で、結果メッセージが表示されることを確認する。
 it('stops automatic polling at 120 seconds and allows a single manual query', async () => {
   const { result, unmount } = renderHook(() =>
     useSubscription({ suppressBrowserLaunch: true }),
@@ -481,6 +533,8 @@ it('stops automatic polling at 120 seconds and allows a single manual query', as
   unmount();
 });
 
+// 【補足】ポーリング中の照会が失敗したら自動ポーリングを止めて手動再確認を促す。その後の再確認で
+// Pro を確認できたら、再認可（signIn のやり直し）なしで ready になることを確認する。
 it('stops on query failure, then can discover a purchased plan without reauthorizing', async () => {
   mocks.getUserInfo
     .mockRejectedValueOnce(queryFailure())
@@ -506,6 +560,7 @@ it('stops on query failure, then can discover a purchased plan without reauthori
   unmount();
 });
 
+// 【補足】未知の会員種別もサーバーが返した名前（先頭大文字化）で表示する。
 it('displays an unknown membership by its returned name', async () => {
   authorize({ ...free, member_type: 'unknown' });
   const { result, unmount } = renderHook(() => useSubscription());
@@ -517,6 +572,8 @@ it('displays an unknown membership by its returned name', async () => {
   unmount();
 });
 
+// 【補足】保存済みのリフレッシュトークンが失効していても（getUserInfo が invalid_grant）、
+// 明示的なサインインはその影響を受けず、新しい認可で ready になることを確認する。
 it('does not let stale saved refresh credentials block explicit authorization', async () => {
   mocks.signIn.mockImplementation(async (onDevice) => {
     onDevice(device);
@@ -545,6 +602,7 @@ it('does not let stale saved refresh credentials block explicit authorization', 
   unmount();
 });
 
+// 【補足】デバイスコードの有効期限切れ（expired_token）では画面を離れず timeout 状態を表示する。
 it('shows timeout instead of navigating away when the device code expires', async () => {
   mocks.getUserInfo.mockResolvedValue(null);
   mocks.signIn.mockRejectedValue(new SubscriptionOAuthError('expired_token'));
@@ -554,6 +612,7 @@ it('shows timeout instead of navigating away when the device code expires', asyn
   unmount();
 });
 
+// 【補足】キャンセルはポーリングを止める（signal 中断・以後照会しない）だけで、サインアウトはしない。
 it('cancels membership polling without signing out', async () => {
   const { result, unmount } = renderHook(() =>
     useSubscription({ suppressBrowserLaunch: true }),
@@ -571,6 +630,8 @@ it('cancels membership polling without signing out', async () => {
   unmount();
 });
 
+// 【補足】手動再確認の照会中にキャンセルした場合も、その照会の signal を中断し、サインアウトはしない。
+// mockImplementationOnce で「abort されたら reject する」照会を作り、中断が伝わることを確認している。
 it('cancels a pending manual membership query without signing out', async () => {
   mocks.getUserInfo.mockRejectedValueOnce(queryFailure());
   const { result, unmount } = renderHook(() =>
@@ -598,6 +659,9 @@ it('cancels a pending manual membership query without signing out', async () => 
   unmount();
 });
 
+// 【補足】認可直後の最初の会員照会が失敗した場合は query-error を表示し、ブラウザ（プランページ）は開かない。
+// 再確認で保存済み資格情報から無料会員と分かったら購入待ちに入るが、その場合もプランページを自動で開かない。
+// エラー詳細（'private detail'）を画面に出さないことも【推測】意図している。
 it('recovers a first userinfo failure using saved credentials and starts purchase waiting only after confirmation', async () => {
   mocks.getUserInfo.mockResolvedValue(free);
   mocks.signIn.mockRejectedValue(
@@ -629,6 +693,7 @@ it('recovers a first userinfo failure using saved credentials and starts purchas
   unmount();
 });
 
+// 【補足】最初の照会失敗 → 再確認で購入待ちに入っても、ブラウザで開くのは最初の認可ページ 1 回だけ。
 it('does not reopen plans when the first membership query after authorization is retried', async () => {
   mocks.getUserInfo.mockResolvedValue(free);
   mocks.signIn.mockImplementation(async (onDevice) => {
@@ -657,6 +722,8 @@ it('does not reopen plans when the first membership query after authorization is
   unmount();
 });
 
+// 【補足】トークン交換（exchange）段階の invalid_grant は「認可を完了できなかった」と表示し、
+// リフレッシュ段階の「資格情報が無効になった」とは区別する。サーバーの詳細文言（秘密を含みうる）は表示しない。
 it('keeps exchange invalid_grant distinct from refresh session expiry', async () => {
   mocks.getUserInfo.mockResolvedValue(null);
   mocks.signIn.mockRejectedValue(
@@ -683,6 +750,8 @@ it('keeps exchange invalid_grant distinct from refresh session expiry', async ()
   unmount();
 });
 
+// 【補足】429 で Retry-After（60 秒）を受けたら、その時刻までは手動再確認しても照会を送らない。
+// 60 秒経過後の再確認で Plus を確認し ready になることを確認する。
 it('does not repeat a membership request before Retry-After, then recovers', async () => {
   mocks.getUserInfo
     .mockRejectedValueOnce(
@@ -713,6 +782,8 @@ it('does not repeat a membership request before Retry-After, then recovers', asy
   unmount();
 });
 
+// 【補足】有料会員なら自動で有効化（onActivate）を呼び、失敗したらエラーを connectionError に表示、
+// connect()（Retry ボタン）で再実行して成功すればエラーが消えることを確認する。
 it('activates a paid account, displays activation errors, and permits retry', async () => {
   authorize({ ...free, member_type: 'pro' });
   const onActivate = vi
@@ -736,6 +807,8 @@ it('activates a paid account, displays activation errors, and permits retry', as
   hook.unmount();
 });
 
+// 【補足】有効化でサーバーから 429（Retry-After 30 秒）が返ったら、そのメッセージを表示し続け、
+// 30 秒経つまでは connect() しても onActivate を呼ばないことを確認する。
 it('retains backend activation errors and observes Retry-After in the CLI', async () => {
   authorize({ ...free, member_type: 'pro' });
   const onActivate = vi
@@ -765,6 +838,7 @@ it('retains backend activation errors and observes Retry-After in the CLI', asyn
   hook.unmount();
 });
 
+// 【補足】有効化中にリフレッシュトークン失効が起きたら error 状態にするが、勝手に再サインイン（signIn）はしない。
 it('leaves CLI readiness on activation refresh expiry without implicitly signing in', async () => {
   authorize({ ...free, member_type: 'pro' });
   const onActivate = vi
@@ -788,6 +862,8 @@ it('leaves CLI readiness on activation refresh expiry without implicitly signing
   hook.unmount();
 });
 
+// 【補足】新たに認可された有料会員は、会員種別の大文字小文字に関係なく自動で 1 回だけ有効化される。
+// rerender（再レンダー）しても再実行されないこと。
 it.each(['plus', 'pro', 'PLUS', 'Pro', 'pLuS'] as const)(
   'automatically activates newly authorized %s membership once',
   async (member_type) => {
@@ -807,6 +883,7 @@ it.each(['plus', 'pro', 'PLUS', 'Pro', 'pLuS'] as const)(
   },
 );
 
+// 【補足】購入待ちポーリングで有料会員を確認したら自動で有効化する。
 it('automatically activates after purchase polling confirms membership', async () => {
   mocks.getUserInfo.mockResolvedValue({ ...free, member_type: 'pro' });
   const onActivate = vi.fn().mockResolvedValue(undefined);
@@ -820,6 +897,7 @@ it('automatically activates after purchase polling confirms membership', async (
   hook.unmount();
 });
 
+// 【補足】認可直後に有料と分かった場合、ブラウザは認可ページの 1 回だけ開き、有効化は 1 回呼ばれる。
 it('automatically activates a newly authorized paid account', async () => {
   mocks.signIn.mockImplementation(async (onDevice) => {
     onDevice(device);
@@ -840,6 +918,7 @@ it('automatically activates a newly authorized paid account', async () => {
   hook.unmount();
 });
 
+// 【補足】最初の会員照会が失敗 → 手動再確認で Plus と分かった場合も、自動で有効化する。
 it('automatically activates after a failed initial membership query is retried', async () => {
   mocks.signIn.mockImplementationOnce(async (onDevice) => {
     onDevice(device);
@@ -864,6 +943,7 @@ it('automatically activates after a failed initial membership query is retried',
   hook.unmount();
 });
 
+// 【補足】ポーリング失敗後の手動再確認で Pro と分かった場合も、自動で有効化する。
 it('automatically activates when manual purchase recovery confirms Pro', async () => {
   mocks.getUserInfo
     .mockRejectedValueOnce(queryFailure())
@@ -884,6 +964,9 @@ it('automatically activates when manual purchase recovery confirms Pro', async (
   hook.unmount();
 });
 
+// 【補足】onActivate は最新の props の関数を使う（first ではなく latest が呼ばれる）。
+// 自動有効化は 1 回だけで、失敗後にコールバックが差し替わっても時間経過で勝手に再試行せず、
+// connect() で明示的に再試行したときだけ新しい retry が呼ばれることを確認する。
 it('reads the latest activation callback without retrying automatically on rerenders', async () => {
   let confirm!: (info: typeof free) => void;
   mocks.signIn.mockReturnValue(
@@ -914,6 +997,8 @@ it('reads the latest activation callback without retrying automatically on reren
   hook.unmount();
 });
 
+// 【補足】有効化の処理中にキャンセル / アンマウントすると、onActivate に渡した signal が中断される。
+// 遅れて有効化処理が戻ってきても成功扱いにせず（completed が呼ばれない）、エラー表示も出さないこと。
 it.each(['cancel', 'unmount'] as const)(
   'stops pending activation on %s and suppresses a late success',
   async (action) => {
@@ -944,6 +1029,8 @@ it.each(['cancel', 'unmount'] as const)(
   },
 );
 
+// 【補足】前の lifetime で有料確認・有効化（失敗）した後、props 変更で新しい lifetime が始まった場合、
+// 前の確認結果を使って有効化せず、新しい認可で有料が確認されたときに初めて 2 回目の有効化をする。
 it('does not activate a new lifetime from the previous paid confirmation', async () => {
   authorize({ ...free, member_type: 'pro' });
   let confirm!: (info: typeof free) => void;
@@ -969,6 +1056,8 @@ it('does not activate a new lifetime from the previous paid confirmation', async
   hook.unmount();
 });
 
+// 【補足】多重実行防止フラグ（busy）の取り扱いの回帰テスト。古い lifetime の有効化が後から終わっても、
+// 新しい lifetime で実行中の会員照会のガードを解除してはいけない（解除すると checkAgain で照会が二重に走る）。
 it('does not let an old activation release a new lifetime membership-query guard', async () => {
   let finishOldActivation!: () => void;
   let confirmNewMembership!: (info: typeof free) => void;
@@ -1009,6 +1098,8 @@ it('does not let an old activation release a new lifetime membership-query guard
   hook.unmount();
 });
 
+// 【補足】上と同様に、古い lifetime の会員照会が後から終わっても、新しい lifetime の照会ガードを解除しないこと。
+// 新しい照会の結果だけが状態（ready）に反映されることを確認する。
 it('does not let an old membership query release a new lifetime query guard', async () => {
   let confirmOld!: (info: typeof free) => void;
   let confirmNew!: (info: typeof free) => void;

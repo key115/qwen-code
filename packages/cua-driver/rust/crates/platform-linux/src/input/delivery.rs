@@ -7,6 +7,17 @@
 //!
 //! X11 のバックグラウンド配送には意味上のアクション、XSendEvent、または MPX を使う。
 //! フォアグラウンド配送では対象をアクティブにし、完了後に元のアクティブウィンドウを復元する。
+//!
+//! 【補足】このファイルの役割:
+//! - AI エージェントがクリック・キー入力などの入力ツールを呼ぶとき、引数 `delivery_mode` で
+//!   「バックグラウンド（ユーザーの作業を邪魔しない）」か「フォアグラウンド（対象を一時的に前面化）」
+//!   かを選ぶ。その解析（`DeliveryMode`）と JSON スキーマ断片をここで一元管理する。
+//! - バックグラウンド配送が技術的に不可能な場合に返す構造化エラー（`background_unavailable_error`）
+//!   もここで作る。エージェントはこのエラーの `code` / `escalation` を見て foreground で再試行できる。
+//! - 主な呼び出し元: `platform-linux/src/tools/impl_.rs`（各入力ツールの実装）。
+//! - macOS・Windows 版にも同名の型があり、エージェントから見た契約を OS 間で揃えている。
+
+// 【補足】serde_json::Value は JSON 値を表す列挙型（Java の Jackson の JsonNode に近い）。
 
 use serde_json::Value;
 
@@ -53,6 +64,7 @@ impl DeliveryMode {
         Self::parse(args.get("delivery_mode").and_then(|v| v.as_str()))
     }
 
+    // 【補足】`matches!` はパターンに一致するかを bool で返すマクロ（Java の instanceof 的な判定に近い）。
     pub fn is_foreground(self) -> bool {
         matches!(self, Self::Foreground)
     }
@@ -64,6 +76,8 @@ impl DeliveryMode {
 ///
 /// `delivery_mode` フィールドの JSON スキーマ断片。各入力ツールの
 /// `input_schema.properties.delivery_mode` に含める。macOS と Windows と同じ2モードを持つ。
+// 【補足】共通クレート（cua_driver_core）が enum ["background","foreground"] を持つ断片を作り、
+// ここでは Linux 固有の説明文と既定値 "background" を上書きしているだけ。
 pub fn delivery_mode_schema() -> Value {
     let mut v = cua_driver_core::tool_schema::delivery_mode_schema_with(
         "Input delivery mode. 'background' (default) does not activate the target. 'foreground' activates the exact X11 window for input and then restores the previous foreground.",
@@ -102,6 +116,8 @@ pub enum BackgroundUnavailable {
     WindowManagerFocus,
 }
 
+// 【補足】`code()` は機械判定用のコード（現状は全理由で同じ "background_unavailable"。
+// 呼び出し側の分岐を OS 間で揃えるため）、`detail()` は人間／LLM 向けの詳細理由文。
 impl BackgroundUnavailable {
     fn code(self) -> &'static str {
         match self {
@@ -131,6 +147,8 @@ impl BackgroundUnavailable {
     }
 }
 
+// 【補足】Display と Error を実装すると、この列挙型を Rust の標準エラー（`Box<dyn Error>` や `?` 演算子）
+// として扱える。Java で言えば Exception を継承して getMessage() を実装するのに近い。
 impl std::fmt::Display for BackgroundUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.detail())
@@ -149,6 +167,10 @@ impl std::error::Error for BackgroundUnavailable {}
 pub fn background_unavailable_error(
     reason: BackgroundUnavailable,
 ) -> cua_driver_core::protocol::ToolResult {
+    // 【補足】返す ToolResult は 2 層構造:
+    // 1. テキスト本文: LLM がそのまま読む説明文（foreground での再試行を促す）。
+    // 2. structured_content: プログラム／エージェントが機械的に判定する JSON
+    //    （`code`, `sent: false` = 入力は送られていない, `escalation.recommended` = 次に試すモード）。
     let detail = reason.detail();
     cua_driver_core::protocol::ToolResult::error(format!(
         "Background delivery is not available: {detail}. Retry this action with \
@@ -168,10 +190,13 @@ pub fn background_unavailable_error(
     }))
 }
 
+// 【補足】以下は単体テスト。`#[cfg(test)]` により `cargo test` 時のみコンパイルされる
+// （Java の src/test 配下に相当するが、Rust では同じファイル内に置くのが慣例）。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】正しい値（background / foreground、大文字混じり含む）が期待どおりに解析されることを検証。
     #[test]
     fn delivery_mode_parses_known_values() {
         let j = |s: &str| serde_json::json!({"delivery_mode": s});
@@ -215,6 +240,8 @@ mod tests {
         );
     }
 
+    // 【補足】スキーマが 2 モードのみを列挙し、既定値が background で、廃止済みの旧用語
+    // "bring_to_front" を説明文に含まないことを検証（LLM に古い使い方を教えないため）。
     #[test]
     fn delivery_mode_schema_advertises_two_modes() {
         let s = delivery_mode_schema();
@@ -232,6 +259,8 @@ mod tests {
         assert!(!description.contains("bring_to_front"));
     }
 
+    // 【補足】エラー結果が is_error=true、code="background_unavailable" を持ち、本文・suggestion・
+    // escalation のいずれも foreground での再試行を案内し、旧用語を含まないことを検証。
     #[test]
     fn background_unavailable_error_carries_code() {
         let r = background_unavailable_error(BackgroundUnavailable::FocusedInputOnly);

@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: web-fetch.ts（組み込みツール `web_fetch`）の単体テスト。
+// web_fetch は URL を取得して HTML→markdown 変換・PDF のテキスト抽出などを行い、本文とユーザーの指示（prompt）を
+// 「サイドクエリ」（runSideQuery: 高速モデルによる別の LLM 呼び出し）に渡して要約した結果を返すツール。
+// 主な検証対象:
+//   - managed モード（マネージドセッション向けの制限付き実行: https のみ・テキストのみ・結果 16KB 以内・キャッシュ無し）
+//   - URL の検証（スキーム、資格情報入り URL の拒否）、リクエストヘッダー、GitHub の blob URL の書き換え
+//   - サイドクエリ失敗時のフォールバック、大きな本文の切り詰めと全文の保存、キャッシュ、権限確認 など
+// ネットワーク取得（fetchWithPolicy）・LLM 呼び出し（generateText）・PDF 抽出はすべてモックし、外部通信はしない。
 import { convertToFunctionResponse } from '../core/coreToolScheduler.js';
 import { finalizeToolResponses } from './tool-response-finalizer.js';
 import { isPersistedOutputStub } from './truncation.js';
@@ -27,11 +35,15 @@ import type { FetchPolicyResponse } from '../utils/fetch.js';
 
 // Mocks the underlying call BaseLlmClient.generateText makes; web-fetch's
 // `runSideQuery` text-mode path lands on this mock.
+// BaseLlmClient.generateText が内部で行う呼び出しをモックする。web-fetch の `runSideQuery` の
+// テキストモードの経路はこのモックに到達する。
 const mockGenerateContent = vi.fn();
 const mockGetBaseLlmClient = vi.fn(() => ({
   generateText: mockGenerateContent,
 }));
 
+// 【補足】fetch.js は本物を残しつつ fetchWithPolicy（ポリシー付きの HTTP 取得）だけをモックに差し替える。
+// FetchError など他のエクスポートは本物を使う。
 vi.mock('../utils/fetch.js', async (importOriginal) => {
   const actual = await importOriginal<typeof fetchUtils>();
   return {
@@ -40,6 +52,8 @@ vi.mock('../utils/fetch.js', async (importOriginal) => {
   };
 });
 
+// 【補足】vi.hoisted() で作った値は vi.mock のファクトリより先に初期化されるので、ファクトリ内から参照できる
+// （vi.mock はファイル先頭へ巻き上げられるため、普通の const だと未初期化エラーになる）。
 const mockExtractPDFText = vi.hoisted(() => vi.fn());
 vi.mock('../utils/pdf.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/pdf.js')>();
@@ -49,6 +63,8 @@ vi.mock('../utils/pdf.js', async (importOriginal) => {
   };
 });
 
+// 【補足】fetchWithPolicy が返す成功レスポンス（200 OK、HTML 本文）を作る。overrides で一部を差し替えられる。
+// kind は 'response'（通常の応答）のほか 'cross-host-redirect'（別ホストへのリダイレクト）などがあるユニオン型。
 function okResponse(
   overrides: Partial<FetchPolicyResponse> = {},
 ): FetchPolicyResponse {
@@ -64,6 +80,7 @@ function okResponse(
   };
 }
 
+// 【補足】PDF のマジックナンバー（%PDF-）とバイナリ部分を持つ最小のバイト列。PDF 判定の経路に入れるために使う。
 const pdfBytes = Buffer.concat([
   Buffer.from('%PDF-1.4\n'),
   Buffer.from([0xe2, 0xe3, 0xcf, 0xd3, 0x00, 0x01, 0x02]),
@@ -72,20 +89,20 @@ const PDF = { contentType: 'application/pdf', body: pdfBytes };
 
 type Overrides = Partial<FetchPolicyResponse>;
 
-/** Every fetch resolves `okResponse(overrides)`; returns the spy. */
+/** Every fetch resolves `okResponse(overrides)`; returns the spy. （すべての取得が `okResponse(overrides)` で解決するようにし、そのスパイを返す。） */
 const stubFetch = (overrides: Overrides = {}) =>
   vi
     .spyOn(fetchUtils, 'fetchWithPolicy')
     .mockResolvedValue(okResponse(overrides));
 
-/** stubFetch plus a side query answering `{ text: 'Summary' }`. */
+/** stubFetch plus a side query answering `{ text: 'Summary' }`. （stubFetch に加えて、サイドクエリが `{ text: 'Summary' }` を返すようにする。） */
 function stubSummary(overrides: Overrides = {}) {
   const fetchSpy = stubFetch(overrides);
   mockGenerateContent.mockResolvedValue({ text: 'Summary' });
   return fetchSpy;
 }
 
-/** The first fetch fails with a FetchError, the http fallback resolves. */
+/** The first fetch fails with a FetchError, the http fallback resolves. （最初の取得は FetchError で失敗し、http へのフォールバックの取得は成功するようにする。） */
 function stubHttpFallback(message: string, code: string, finalUrl: string) {
   const fetchSpy = vi
     .spyOn(fetchUtils, 'fetchWithPolicy')
@@ -95,6 +112,7 @@ function stubHttpFallback(message: string, code: string, finalUrl: string) {
   return fetchSpy;
 }
 
+// 【補足】サイドクエリの応答として使う定型値。usage（トークン使用量）が無い場合も扱えるかを見るために 2 種類ある。
 const PROCESSED = { text: 'Processed' };
 const PROCESSED_USAGE_UNSET = { text: 'Processed', usage: undefined };
 
@@ -102,6 +120,8 @@ describe('WebFetchTool', () => {
   let mockConfig: Config;
   let toolResultsDir: string;
 
+  // 【補足】各テスト前にモックとキャッシュ（clearWebFetchCache）をリセットし、PDF 抽出は既定で失敗させ、
+  // 一時ディレクトリを全文保存先として持つ最小の Config スタブを作る。テスト後に一時ディレクトリを削除する。
   beforeEach(() => {
     vi.resetAllMocks();
     clearWebFetchCache();
@@ -133,7 +153,7 @@ describe('WebFetchTool', () => {
     fs.rmSync(toolResultsDir, { recursive: true, force: true });
   });
 
-  /** Builds and runs one call through a fresh tool. */
+  /** Builds and runs one call through a fresh tool. （新しいツールで 1 回分の呼び出しを build して実行する。） */
   const run = (
     url: string,
     prompt = 'summarize',
@@ -147,7 +167,7 @@ describe('WebFetchTool', () => {
       .build({ url, prompt, ...(opts.format && { format: opts.format }) })
       .execute(opts.signal ?? new AbortController().signal);
 
-  /** Runs one fetch; `sent` is the text the side query (answering `reply`) received. */
+  /** Runs one fetch; `sent` is the text the side query (answering `reply`) received. （1 回取得を実行する。`sent` は（`reply` を返す）サイドクエリが受け取ったテキスト。） */
   async function runCapturing(
     overrides: Overrides,
     reply: object,
@@ -164,12 +184,17 @@ describe('WebFetchTool', () => {
     return { result, sent };
   }
 
+  // 【補足】managed モード（packages/cli/src/serve/managed-runtime-tool-executor.ts で生成）のテスト。
+  // 共有サーバー上で動くので、サイドクエリ（LLM 呼び出し）・キャッシュ・ホストへのファイル書き込みを行わず、
+  // 公開ネットワークのみ（networkPolicy: 'public'）、結果は 16KB 以内に収める。
   describe('managed execution', () => {
     const managedRun = (url = 'https://example.com/docs') =>
       new WebFetchTool(mockConfig, 'managed')
         .build({ url, prompt: 'Summarize', format: 'markdown' })
         .execute(new AbortController().signal);
 
+    // 【補足】markdown に正規化した本文をそのまま返すこと、2 回実行すると毎回取得する（キャッシュしない）こと、
+    // LLM クライアントを使わずファイルも書かないことを確認する。
     it('returns normalized text without a side query, cache or host files', async () => {
       const fetch = stubFetch({
         body: Buffer.from('<h1>Docs</h1><p>Details</p>'),
@@ -197,6 +222,7 @@ describe('WebFetchTool', () => {
       expect(fs.readdirSync(toolResultsDir)).toEqual([]);
     });
 
+    // 【補足】managed では http（平文）や資格情報入り URL は build の時点で拒否し、取得自体を行わない。
     it.each(['http://example.com', 'https://user:secret@example.com'])(
       'refuses %s before fetching',
       async (url) => {
@@ -211,6 +237,7 @@ describe('WebFetchTool', () => {
       },
     );
 
+    // 【補足】PDF などのバイナリはファイル保存もテキスト抽出もせず「テキストのみ対応」のエラーにする。
     it('refuses binary downloads without writing a file', async () => {
       stubFetch(PDF);
       const result = await managedRun();
@@ -220,6 +247,8 @@ describe('WebFetchTool', () => {
       expect(mockGetBaseLlmClient).not.toHaveBeenCalled();
     });
 
+    // 【補足】マルチバイト文字（Unicode）や JSON でエスケープされて長くなる文字（制御文字・引用符）でも、
+    // JSON 化したバイト数で 16KB 以内に切り詰め、大きなページでもファイルに退避しないことを確認する。
     it.each([
       { kind: 'Unicode', content: '文档😀'.repeat(20_000) },
       { kind: 'escaped', content: '\u0001"\\'.repeat(20_000) },
@@ -238,6 +267,7 @@ describe('WebFetchTool', () => {
       },
     );
 
+    // 【補足】TLS（https）の失敗後に http へダウングレードして再試行しない（取得は 1 回だけ）ことを確認する。中間者攻撃対策。
     it('does not downgrade after a TLS failure', async () => {
       const fetch = vi
         .spyOn(fetchUtils, 'fetchWithPolicy')
@@ -248,6 +278,7 @@ describe('WebFetchTool', () => {
       expect(fetch).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】元の URL が巨大でも、別ホストへのリダイレクト先 URL は結果に必ず見えるよう残すことを確認する。
     it('keeps a redirect destination visible even with a large original URL', async () => {
       const url = `https://example.com/?q=${'x'.repeat(50_000)}`;
       vi.spyOn(fetchUtils, 'fetchWithPolicy').mockResolvedValue({
@@ -263,6 +294,7 @@ describe('WebFetchTool', () => {
       ).toBeLessThanOrEqual(16 * 1024);
     });
 
+    // 【補足】失敗時も、llmContent・エラーメッセージ・それらを包んだ関数応答全体がそれぞれ上限内に収まることを確認する。
     it('bounds failure text and error metadata within the durable result budget', async () => {
       const url = `https://example.com/?q=${'x'.repeat(33_500)}`;
       vi.spyOn(fetchUtils, 'fetchWithPolicy').mockRejectedValue(
@@ -294,6 +326,7 @@ describe('WebFetchTool', () => {
     });
   });
 
+  // 【補足】通常（local）モードの入力検証と基本的なエラー処理のテスト。
   describe('execute', () => {
     it('should throw validation error when url parameter is missing', async () => {
       const tool = new WebFetchTool(mockConfig);
@@ -314,6 +347,7 @@ describe('WebFetchTool', () => {
       },
     );
 
+    // 【補足】http/https 以外のスキームや、'http:example.com' のようにスラッシュが足りない URL、解析できない URL を拒否する。
     const notHttp =
       "The 'url' must be a valid URL starting with http:// or https://.";
     const malformed = "The 'url' is malformed and could not be parsed.";
@@ -333,6 +367,8 @@ describe('WebFetchTool', () => {
       },
     );
 
+    // 【補足】ユーザー名・パスワードを含む URL（%75 = 'u' のように URL エンコードされたものも含む）は、
+    // 資格情報の漏洩を防ぐため拒否する。
     it.each([
       'https://user:secret@example.com/page',
       'http://user@example.com/page',
@@ -345,6 +381,8 @@ describe('WebFetchTool', () => {
       );
     });
 
+    // 【補足】取得失敗・非 2xx ステータスは WEB_FETCH_FALLBACK_FAILED のエラーにする。サイドクエリだけが失敗した場合は
+    // エラーにせず、加工前の本文を返す（取得には成功しているので情報を無駄にしない）。
     it('should return WEB_FETCH_FALLBACK_FAILED on fetch failure', async () => {
       vi.spyOn(fetchUtils, 'fetchWithPolicy').mockRejectedValue(
         new Error('fetch failed'),
@@ -373,6 +411,7 @@ describe('WebFetchTool', () => {
     });
   });
 
+  // 【補足】送信するリクエストヘッダー（User-Agent、format 指定に応じた Accept）と、取得先 URL の書き換えのテスト。
   describe('request headers', () => {
     it('should send a QwenCode User-Agent alongside Accept', async () => {
       const fetchSpy = stubSummary();
@@ -411,13 +450,15 @@ describe('WebFetchTool', () => {
       },
     );
 
-    /** Runs `url` and expects the fetch to have gone to `expected`. */
+    /** Runs `url` and expects the fetch to have gone to `expected`. （`url` を実行し、取得が `expected` に対して行われたことを確認する。） */
     async function expectFetchedAs(url: string, expected: string) {
       const fetchSpy = stubSummary();
       await run(url);
       expect(fetchSpy).toHaveBeenCalledWith(expected, expect.anything());
     }
 
+    // 【補足】公開ホストへの http は https に自動で格上げ（upgrade）して取得する。盗聴・改ざんを防ぐため。
+    // ただし明示的な非標準ポートや localhost・社内ホストは https 非対応のことが多いので格上げしない。
     it.each([
       [
         'should upgrade http to https for public hosts',
@@ -426,12 +467,14 @@ describe('WebFetchTool', () => {
       ],
       // A public IPv6 literal must not be caught by the single-label
       // internal-host heuristic just because its hostname has no dots.
+      // 公開 IPv6 リテラルは、ホスト名にドットが無いというだけで「1 ラベルの社内ホスト」判定に引っかかってはならない。
       [
         'should upgrade public IPv6 literal hosts (bracketed, dot-free)',
         'http://[2606:4700:4700::1111]/x',
         'https://[2606:4700:4700::1111]/x',
       ],
       // NOT https://example.com:80/page — that would attempt TLS on port 80.
+      // https://example.com:80/page にはしない — それではポート 80 に TLS 接続を試みてしまう。
       [
         'should drop an explicit :80 when upgrading to https',
         'http://example.com:80/page',
@@ -449,6 +492,7 @@ describe('WebFetchTool', () => {
       ],
     ])('%s', (_title, url, expected) => expectFetchedAs(url, expected));
 
+    // 【補足】.internal / .local やドットの無い 1 ラベル名（intranet）は社内ホストとみなし、格上げしない。
     it.each([
       'http://dev.internal/status',
       'http://intranet/wiki',
@@ -459,7 +503,10 @@ describe('WebFetchTool', () => {
     );
   });
 
+  // 【補足】取得した本文の変換（HTML→markdown、JSON、markdown）と切り詰めのテスト。
+  // runCapturing でサイドクエリに実際に渡されたテキスト（sent）を取り出して確認する。
   describe('content handling', () => {
+    // 【補足】リンクは [テキスト](href) の markdown 形式で残る（モデルが続けてリンク先を取得できるように）。
     it('should convert HTML to markdown preserving link hrefs', async () => {
       const { sent } = await runCapturing(
         {
@@ -480,6 +527,8 @@ describe('WebFetchTool', () => {
       // appear and the needle be gone, proving truncation happened AFTER
       // conversion (raw HTML truncation at 100k would also drop the early
       // content ratio entirely).
+      // 目印（needle）は、マークアップの少ない内容の 100k 文字より後ろにある: 切り詰めマーカーが現れ、目印が消えていれば、
+      // 切り詰めが変換の「後」に行われた証明になる（生 HTML を 100k で切り詰めると、先頭側の内容の比率も丸ごと変わってしまう）。
       const para = '<p>' + 'word '.repeat(40) + '</p>';
       const html =
         '<html><body>' +
@@ -501,9 +550,14 @@ describe('WebFetchTool', () => {
       // The producer shortened this page, so it must declare its pre-reduction
       // size; without it the execution event falls back to raw == processed and
       // reports truncated: false for a page that was cut.
+      // 生成側（producer）がこのページを短くしたので、縮める前のサイズを申告しなければならない。それが無いと、
+      // 実行イベントは raw == processed にフォールバックし、切られたページについて truncated: false と報告してしまう。
       expect(result.rawOutputSize?.chars).toBeGreaterThan(100_000);
     });
 
+    // 【補足】大きな本文は全文をファイルに保存（persistedOutputFiles）し、その後の一括出力予算による最終処理
+    // （finalizeToolResponses、上限 500 文字）でも、同じ保存ファイルのパスを示すスタブになることを確認する。
+    // サイドクエリが成功した場合（要約が返る）と失敗した場合（加工前の本文が返る）の両方で検証する。
     it.each([false, true])(
       'advertises the artifact for the text actually cut (processing failure: %s)',
       async (processingFailure) => {
@@ -549,6 +603,8 @@ describe('WebFetchTool', () => {
       },
     );
 
+    // 【補足】web_fetch はツール個別の出力上限（maxOutputChars）を持たず、サイドクエリに渡す入力も縮めない
+    // （約 9 万文字以上の内容がそのまま渡る）。全文保存のバイト数はセッション予算に計上される。
     it('keeps default result budgets without shrinking side-query input', async () => {
       stubFetch({
         contentType: 'text/markdown',
@@ -574,6 +630,8 @@ describe('WebFetchTool', () => {
       // Heavy markup, light text: 150k+ of raw HTML converts to well under 100k
       // of markdown, so a needle at the very end must survive (the Gist-class
       // regression).
+      // マークアップが多くテキストが少ない: 150k 超の生 HTML は 100k を大きく下回る markdown に変換されるので、
+      // 最後尾の目印も残らなければならない（Gist のようなページで起きた退行）。
       const item =
         '<li class="item-row"><span class="meta-label">entry</span> <a href="/files/f.txt">f</a></li>';
       const html =
@@ -593,6 +651,7 @@ describe('WebFetchTool', () => {
       expect(sent).toContain('/gists/NEEDLE-TARGET-a4b16');
     });
 
+    // 【補足】画像（特に base64 の data URI）は大量の無意味な文字になるので落とし、リンクの href は残す。
     it('should drop images (incl. data URIs) but keep anchor hrefs', async () => {
       const { sent } = await runCapturing(
         {
@@ -611,6 +670,7 @@ describe('WebFetchTool', () => {
       expect(sent).not.toContain('![');
     });
 
+    // 【補足】script/style/noscript の中身（SPA のハイドレーション用データなど）は本文ではないので変換前に除去する。
     it('should strip script/style/noscript content before conversion', async () => {
       const { sent } = await runCapturing(
         {
@@ -629,6 +689,7 @@ describe('WebFetchTool', () => {
       expect(sent).not.toContain('NOSCRIPT-TEXT');
     });
 
+    // 【補足】Accept ヘッダーの交渉の結果 JSON が返ってきた場合も、中の HTML 文字列やエンティティを書き換えずにそのまま渡す。
     it('should process JSON content returned by fallback content negotiation', async () => {
       const { sent } = await runCapturing(
         {
@@ -666,6 +727,8 @@ describe('WebFetchTool', () => {
     });
   });
 
+  // 【補足】ツール結果の形: llmContent の先頭に URL・ステータス・Content-Type のメタデータヘッダーを付け、
+  // returnDisplay（UI 表示）には「受信バイト数・ステータス・ホスト・所要時間」の要約を入れる。
   describe('result shape', () => {
     it('should prefix llmContent with a metadata header and set a summary returnDisplay', async () => {
       stubFetch({
@@ -708,8 +771,10 @@ describe('WebFetchTool', () => {
     });
   });
 
+  // 【補足】サイドクエリ（取得した本文を高速モデルで要約する別の LLM 呼び出し）の制御のテスト。
+  // ストリーミング・リトライ無し（maxAttempts 1）・中断シグナルの合成・タイムアウト時のフォールバックなどを確認する。
   describe('side-query processing', () => {
-    /** Fetches example.com under a fresh controller; `answer` plays the side query. */
+    /** Fetches example.com under a fresh controller; `answer` plays the side query. （新しい AbortController の下で example.com を取得する。`answer` がサイドクエリの役を演じる。） */
     async function runAnswering(
       answer: (
         options: { abortSignal: AbortSignal; model?: string },
@@ -744,6 +809,8 @@ describe('WebFetchTool', () => {
       expect(received.model).toBe('qwen-flash');
       expect(received.maxAttempts).toBe(1);
       // Combined signal: not the tool signal itself, but aborts with it.
+      // 合成されたシグナル: ツールのシグナルそのものではないが、ツールのシグナルと一緒に中断される。
+      // 【補足】AbortSignal.any() などでユーザー中断とタイムアウトを 1 つにまとめたシグナル。
       expect(received.abortSignal).not.toBe(controller.signal);
       expect(received.abortSignal?.aborted).toBe(false);
       controller.abort();
@@ -760,6 +827,7 @@ describe('WebFetchTool', () => {
       expect(receivedModel).toBe('qwen-coder');
     });
 
+    // 【補足】PDF からテキスト抽出できた場合、サイドクエリが失敗しても抽出テキストと保存した PDF のパスを返す。
     it('should keep the persisted PDF and its extracted text when processing fails', async () => {
       stubFetch(PDF);
       mockExtractPDFText.mockResolvedValue({
@@ -784,6 +852,9 @@ describe('WebFetchTool', () => {
       vi.stubEnv('QWEN_WEB_FETCH_PROCESSING_TIMEOUT_MS', '50');
       // Hangs until the composed signal (carrying the backstop timeout) aborts
       // it — simulating a stalled provider stream.
+      // 合成されたシグナル（予備のタイムアウト backstop を含む）が中断するまで待ち続ける — 応答が止まったプロバイダーの
+      // ストリームを模擬している。
+      // 【補足】タイムアウトで中断されてもツール自体の中断シグナルは発火させず、加工前の本文で結果を返すことを確認する。
       const { result, controller } = await runAnswering(
         ({ abortSignal }) =>
           new Promise((_resolve, reject) => {
@@ -802,6 +873,9 @@ describe('WebFetchTool', () => {
     it('should not return a late side-query success after the user aborts', async () => {
       // The final stream chunk can already be queued when the user aborts:
       // the side query then resolves successfully despite the abort.
+      // ユーザーが中断した時点で、最後のストリームのチャンクがすでにキューに入っていることがある: その場合サイドクエリは
+      // 中断にもかかわらず成功で解決してしまう。
+      // 【補足】それでも中断後の成功結果は使わず AbortError として扱うことを確認する。
       await expect(
         runAnswering((_options, controller) => {
           controller.abort();
@@ -810,6 +884,9 @@ describe('WebFetchTool', () => {
       ).rejects.toMatchObject({ name: 'AbortError' });
     });
 
+    // 【補足】環境変数 QWEN_WEB_FETCH_PROCESSING_TIMEOUT_MS の解釈: 正の 10 進整数かつ setTimeout の上限
+    // （2^31-1 ミリ秒）以内のときだけ採用し、それ以外（空・小数・指数表記・16 進・0・負数・非数値・上限超え）は
+    // 既定の 300,000 ミリ秒（5 分）にする。上限を超える値を setTimeout に渡すと即座に発火してしまうため。
     it.each([
       ['unset', undefined, 300_000],
       ['empty', '', 300_000],
@@ -838,6 +915,8 @@ describe('WebFetchTool', () => {
     it('should propagate cancellation with a non-Error reason', async () => {
       // Session.ts aborts with a plain string reason; throwIfAborted rethrows
       // it as-is, so the error path must not assume an Error instance.
+      // Session.ts は中断理由として単なる文字列を渡して abort する。throwIfAborted はそれをそのまま投げ直すので、
+      // エラー処理の経路は Error インスタンスであることを前提にしてはならない。
       await expect(
         runAnswering((_options, controller) => {
           controller.abort('qwen:user-cancel');
@@ -846,6 +925,8 @@ describe('WebFetchTool', () => {
       ).rejects.toBe('qwen:user-cancel');
     });
 
+    // 【補足】ユーザーが中断した場合は、加工前の本文で結果をでっち上げず、中断エラーをそのまま呼び出し元に伝える
+    // （タイムアウトによる中断とは扱いが異なる）。
     it('should propagate a user abort instead of fabricating a raw-content result', async () => {
       await expect(
         runAnswering((_options, controller) => {
@@ -856,6 +937,8 @@ describe('WebFetchTool', () => {
     });
   });
 
+  // 【補足】別ホストへのリダイレクトは自動では追従しない。本文の代わりにリダイレクト先を示し、
+  // モデル（とユーザーの承認）に改めてその URL を取得するか判断させる。承認していないホストへの送信を防ぐため。
   describe('cross-host redirects', () => {
     it('should surface the redirect instead of content, without a side query', async () => {
       vi.spyOn(fetchUtils, 'fetchWithPolicy').mockResolvedValue({
@@ -875,6 +958,8 @@ describe('WebFetchTool', () => {
     });
   });
 
+  // 【補足】バイナリの扱いのテスト。Content-Type・拡張子・マジックバイト（ファイル先頭の識別バイト）で種類を判定し、
+  // バイナリはディスクに保存してパスを返す。PDF はテキストを抽出してサイドクエリに渡す。テキスト系は保存しない。
   describe('binary content', () => {
     it('should treat textual application types (yaml/ndjson) as text', async () => {
       const { result, sent } = await runCapturing(
@@ -888,11 +973,13 @@ describe('WebFetchTool', () => {
 
       // Regression guard: yaml endpoints must not be persisted as .bin with an
       // empty side-query.
+      // 回帰防止: yaml のエンドポイントを .bin として保存し、空のサイドクエリを送るようなことがあってはならない。
       expect(sent).toContain('fixture-yaml-value');
       expect(result.llmContent).not.toContain('[Binary content');
       expect(fs.readdirSync(toolResultsDir)).toEqual([]);
     });
 
+    // 【補足】Content-Type が無い場合は URL の拡張子で判定する（.bin はバイナリ、.svg は XML テキスト、.png は画像）。
     it('should treat a headerless recognized .bin filename as binary', async () => {
       stubFetch({
         contentType: '',
@@ -943,6 +1030,7 @@ describe('WebFetchTool', () => {
       expect(mockGenerateContent).not.toHaveBeenCalled();
     });
 
+    // 【補足】セッションのディスク予算（500MB）を使い切っていたら、バイナリを保存せずエラーにする。
     it('should refuse to persist when the session disk budget is exhausted', async () => {
       stubFetch(PDF);
       const cappedConfig = {
@@ -959,6 +1047,7 @@ describe('WebFetchTool', () => {
       expect(fs.readdirSync(toolResultsDir)).toEqual([]);
     });
 
+    // 【補足】PDF のテキスト抽出（外部コマンド pdftotext を使う）にも中断シグナルを渡し、ユーザー中断で止められるようにする。
     it('should pass the abort signal to PDF extraction', async () => {
       stubSummary(PDF);
       mockExtractPDFText.mockResolvedValue({ success: true, text: 'text' });
@@ -974,6 +1063,7 @@ describe('WebFetchTool', () => {
       );
     });
 
+    // 【補足】抽出中に中断されたら、保存した PDF を削除し、予約したディスク予算も返却（-バイト数）することを確認する。
     it('removes and refunds a PDF cancelled during text extraction', async () => {
       stubFetch(PDF);
       const controller = new AbortController();
@@ -995,6 +1085,8 @@ describe('WebFetchTool', () => {
       expect(mockGenerateContent).not.toHaveBeenCalled();
     });
 
+    // 【補足】中断時の後始末で PDF を削除できなかった場合（ここではファイルをディレクトリにすり替えて削除を失敗させる）は、
+    // ディスク上に残っているので予算の計上も取り消さない（実際の使用量と予算を一致させる）。
     it('retains the disk charge if cancellation cleanup cannot delete the PDF', async () => {
       stubFetch(PDF);
       const controller = new AbortController();
@@ -1029,6 +1121,7 @@ describe('WebFetchTool', () => {
       );
 
       // Extracted PDF text — not mojibake — reaches the side-query.
+      // 抽出された PDF のテキスト — 文字化けしたバイト列ではない — がサイドクエリに届く。
       expect(sent).toContain('$718.00');
       expect(sent).not.toContain('�');
       expect(result.llmContent).toContain('The rate is $718.00.');
@@ -1044,6 +1137,8 @@ describe('WebFetchTool', () => {
 
       // A same-session repeat is a cache hit: no second fetch, extraction, or
       // budget charge — and the persisted-file wiring survives the hit.
+      // 同じセッションでの繰り返しはキャッシュヒットになる: 2 回目の取得・抽出・予算の計上は行われない — そして
+      // 保存ファイルの紐付け（結果のファイルパス）はキャッシュヒットでも保たれる。
       const repeat = await run('https://example.com/doc.pdf', 'again?');
       expect(fetchUtils.fetchWithPolicy).toHaveBeenCalledTimes(1);
       expect(mockExtractPDFText).toHaveBeenCalledTimes(1);
@@ -1057,6 +1152,7 @@ describe('WebFetchTool', () => {
     it('should skip the side-query when PDF extraction fails, with no mojibake', async () => {
       stubFetch(PDF);
       // beforeEach default: extraction unavailable
+      // beforeEach の既定: テキスト抽出は使えない状態。
 
       const result = await run(
         'https://example.com/doc.pdf',
@@ -1072,6 +1168,7 @@ describe('WebFetchTool', () => {
       expect(result.llmContent).toContain('saved to');
     });
 
+    // 【補足】Content-Type が汎用の application/octet-stream でも、先頭の %PDF マジックバイトで PDF と判定する。
     it('should sniff mislabeled PDFs (application/octet-stream) via magic bytes', async () => {
       stubFetch({
         contentType: 'application/octet-stream',
@@ -1087,11 +1184,13 @@ describe('WebFetchTool', () => {
       const result = await run('https://example.com/download');
 
       // Saved as .pdf and reported as application/pdf despite the header.
+      // ヘッダーとは異なり、.pdf として保存され、application/pdf として報告される。
       expect(result.llmContent).toMatch(/saved to \S+\.pdf\./);
       expect(result.llmContent).toContain('(application/pdf');
       expect(mockExtractPDFText).toHaveBeenCalled();
     });
 
+    // 【補足】read_file で表示できない種類のバイナリには、read_file で読めという案内を付けない（無駄な試行を防ぐ）。
     it('should not suggest read_file for binaries it cannot display', async () => {
       stubFetch({
         contentType: 'application/octet-stream',
@@ -1107,6 +1206,7 @@ describe('WebFetchTool', () => {
 
     it('should treat printable octet-stream bodies as text, not .bin', async () => {
       // The reverse mislabel: .log/.patch text behind a misconfigured server.
+      // 逆向きの誤ラベル: 設定の誤ったサーバーの背後にある .log/.patch のテキスト。
       const { result, sent } = await runCapturing(
         {
           contentType: 'application/octet-stream',
@@ -1125,6 +1225,7 @@ describe('WebFetchTool', () => {
     it('should return an error when binary persistence fails', async () => {
       stubFetch(PDF);
       // Point the tool-results dir at an existing FILE so mkdir/write fails.
+      // tool-results ディレクトリを既存の「ファイル」に向けて、mkdir/write を失敗させる。
       const blockedPath = path.join(toolResultsDir, 'occupied');
       fs.writeFileSync(blockedPath, 'plain file');
       const brokenConfig = {
@@ -1140,6 +1241,7 @@ describe('WebFetchTool', () => {
       expect(result.llmContent).toContain('failed to save');
       expect(mockGenerateContent).not.toHaveBeenCalled();
       // Reserve, then roll back: the disk budget must net to zero on failure.
+      // 予約してから巻き戻す: 失敗時のディスク予算は差し引きゼロにならなければならない。
       expect(vi.mocked(brokenConfig.trackToolResultBytes).mock.calls).toEqual([
         [pdfBytes.length],
         [-pdfBytes.length],
@@ -1149,6 +1251,7 @@ describe('WebFetchTool', () => {
     it('should wire Content-Disposition through to the persisted extension', async () => {
       // Unit-covered in binary-content.test.ts; this locks the wiring from the
       // response header to sniffFileKind.
+      // 単体テストは binary-content.test.ts にある。こちらはレスポンスヘッダーから sniffFileKind への受け渡しを固定する。
       stubFetch({
         contentType: 'application/octet-stream',
         contentDisposition: 'attachment; filename="report.xlsx"',
@@ -1168,6 +1271,7 @@ describe('WebFetchTool', () => {
     });
   });
 
+  // 【補足】権限モデル: web_fetch は外部への送信（egress）なので、どのホストでも既定の権限は 'ask'（ユーザーに確認）。
   describe('permission model', () => {
     it('always asks — WebFetch is egress, never auto-allowed by host', async () => {
       const permissionFor = (url: string) =>
@@ -1176,21 +1280,28 @@ describe('WebFetchTool', () => {
           .getDefaultPermission();
       // A curated docs host no longer auto-allows: a GET's path/query is an
       // exfiltration channel regardless of how trusted the host is.
+      // 厳選ドキュメントホストでも自動許可はしなくなった: GET のパスやクエリは、ホストがどれほど信頼できても
+      // 情報流出（exfiltration）の経路になる。
       expect(
         await permissionFor('https://docs.python.org/3/library/json.html'),
       ).toBe('ask');
       // A directly requested curated raw URL no longer auto-allows either.
+      // 直接要求された厳選の raw URL も、もう自動許可しない。
       expect(
         await permissionFor(
           'https://raw.githubusercontent.com/QwenLM/qwen-code/main/README.md',
         ),
       ).toBe('ask');
       // An arbitrary host asks, as it always did.
+      // 任意のホストは、従来どおり確認を求める。
       expect(await permissionFor('https://example.com')).toBe('ask');
     });
   });
 
+  // 【補足】厳選リスト（web-fetch-preapproved.ts）の唯一の効果: 一覧のホストから text/markdown が返った場合だけ、
+  // サイドクエリを省略して本文をそのまま返す。判定はリダイレクト後の最終 URL で行う。
   describe('preapproved list — markdown passthrough only', () => {
+    // 【補足】github.com の blob URL を要求しても、実際の取得先（最終 URL）が厳選リストの raw URL なら素通し（要約省略）になる。
     it('should gate the raw passthrough on the final URL, not the requested one', async () => {
       stubFetch({
         contentType: 'text/markdown',
@@ -1238,6 +1349,9 @@ describe('WebFetchTool', () => {
       // The size check cannot stand in for "nothing was reduced": truncation
       // lands its stub just under the cap, so gating on length alone hands the
       // side query's job to a cut-off stub and never answers `params.prompt`.
+      // サイズのチェックは「何も削られていない」ことの代わりにはならない: 切り詰めはスタブを上限のすぐ下に収めるので、
+      // 長さだけで判定すると、サイドクエリの仕事を途中で切れたスタブに任せることになり、`params.prompt`（ユーザーの問い）に
+      // 決して答えられない。
       stubSummary({
         contentType: 'text/markdown',
         body: Buffer.from('# Docs\n' + 'word '.repeat(30_000)),
@@ -1254,6 +1368,8 @@ describe('WebFetchTool', () => {
       // A failed spill returns a bounded preview with NO outputFile, so gating
       // the passthrough on the spill path still lets a cut-off stub stand in
       // for the side query's answer.
+      // 退避（spill）の失敗は outputFile の無い上限付きプレビューを返すので、素通しの判定を退避先のパスで行っても、
+      // やはり途中で切れたスタブがサイドクエリの答えの代わりになってしまう。
       const blocker = path.join(toolResultsDir, 'blocker');
       fs.writeFileSync(blocker, 'not a directory');
       const configWithBrokenSpill = {
@@ -1280,6 +1396,8 @@ describe('WebFetchTool', () => {
     });
   });
 
+  // 【補足】キャッシュと http フォールバックのテスト。取得結果は「セッション（Storage）+ URL + format」単位で 15 分キャッシュされる。
+  // vi.useFakeTimers() は Date や setTimeout を偽の時計に差し替え、advanceTimersByTime() で時間を進められる。
   describe('cache', () => {
     it('should serve a repeat fetch from cache until the TTL expires', async () => {
       vi.useFakeTimers();
@@ -1292,9 +1410,11 @@ describe('WebFetchTool', () => {
         expect(fetchSpy).toHaveBeenCalledTimes(1);
         expect(result.error).toBeUndefined();
         // The side query still runs per-prompt; only the fetch is cached.
+        // サイドクエリはプロンプトごとに毎回実行される。キャッシュされるのは取得だけ。
         expect(mockGenerateContent).toHaveBeenCalledTimes(2);
 
         // Past the 15-minute TTL the entry is stale and must be refetched.
+        // 15 分の TTL（有効期限）を過ぎるとエントリは古くなり、再取得しなければならない。
         vi.advanceTimersByTime(15 * 60 * 1000 + 1);
         await run('https://example.com');
         expect(fetchSpy).toHaveBeenCalledTimes(2);
@@ -1311,9 +1431,12 @@ describe('WebFetchTool', () => {
 
       // Different Accept headers can produce different responses — a URL-only
       // cache key would wrongly serve the html-format entry here.
+      // Accept ヘッダーが違えば応答も違いうる — URL だけをキャッシュキーにすると、ここで html 形式のエントリを誤って返してしまう。
       expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】ここから数件は http→https の自動格上げが接続レベルで失敗した場合のフォールバックのテスト。
+    // 元の URL が http なら、接続拒否（ECONNREFUSED）・リセット（ECONNRESET）・到達不能などのときに元の http で取得し直す。
     it('should fall back to the original http URL on connection-level https failures', async () => {
       const url = 'http://wiki.corp.example.com/page';
       const fetchSpy = stubHttpFallback(
@@ -1349,6 +1472,9 @@ describe('WebFetchTool', () => {
       // with no RST for ECONNREFUSED to see — the http fallback must still
       // fire. (A silently DROPped port instead pends the connect and
       // surfaces as UND_ERR_CONNECT_TIMEOUT.)
+      // ICMP のホスト/ネットワーク到達不能（ファイアウォールの REJECT やルートの欠如）は、ハンドシェイクより前に
+      // 機会主義的な https への格上げを失敗させ、ECONNREFUSED として見える RST も返らない — それでも http へのフォールバックは
+      // 発動しなければならない。（ポートが黙って DROP される場合は、接続が保留されたまま UND_ERR_CONNECT_TIMEOUT として現れる。）
       for (const code of ['EHOSTUNREACH', 'ENETUNREACH'] as const) {
         const fetchSpy = vi
           .spyOn(fetchUtils, 'fetchWithPolicy')
@@ -1383,6 +1509,8 @@ describe('WebFetchTool', () => {
       // The old auto-allow suppressed the fallback for preapproved hosts (their
       // grant was https-only). With no auto-allow, a curated docs host is
       // user-confirmed like any host and gets the same fallback.
+      // 以前の自動許可は、厳選ホストについてフォールバックを抑止していた（その許可は https 限定だった）。自動許可が無くなった今、
+      // 厳選ドキュメントホストも他のホストと同様にユーザーが確認するので、同じフォールバックが適用される。
       const url = 'http://react.dev/learn';
       const fetchSpy = stubHttpFallback('socket hang up', 'ECONNRESET', url);
 
@@ -1405,6 +1533,7 @@ describe('WebFetchTool', () => {
       const result = await run('https://example.com/page', 'read');
 
       // No silent downgrade for explicit https URLs.
+      // 明示的な https の URL では、黙ってのダウングレードはしない。
       expect(result.error?.type).toBe(ToolErrorType.WEB_FETCH_FALLBACK_FAILED);
       expect(fetchUtils.fetchWithPolicy).toHaveBeenCalledTimes(1);
     });
@@ -1414,12 +1543,16 @@ describe('WebFetchTool', () => {
       // succeeds. That content must not be cached under the https key, or a
       // later explicit https://foo fetch would get it without contacting the
       // TLS endpoint — a silent downgrade.
+      // http://foo は https://foo に格上げされ、TLS が失敗し、平文のフォールバックが成功する。その内容を https のキーで
+      // キャッシュしてはならない。さもないと、後で明示的に https://foo を取得したとき、TLS のエンドポイントに接続せずに
+      // それを受け取ってしまう — 黙ってのダウングレードになる。
       const fetchSpy = stubHttpFallback(
         'socket hang up',
         'ECONNRESET',
         'http://legacy.example.com/page',
       )
         // A later explicit https fetch must hit the network, not the cache.
+        // 後の明示的な https の取得は、キャッシュではなくネットワークに行かなければならない。
         .mockResolvedValueOnce(
           okResponse({ finalUrl: 'https://legacy.example.com/page' }),
         );
@@ -1428,6 +1561,7 @@ describe('WebFetchTool', () => {
       await run('https://legacy.example.com/page', 'read');
 
       // 2 for the first (upgrade + fallback) + 1 for the uncached https call.
+      // 1 回目に 2 回（格上げ + フォールバック）、キャッシュされていない https 呼び出しに 1 回。
       expect(fetchSpy).toHaveBeenCalledTimes(3);
       expect(fetchSpy).toHaveBeenNthCalledWith(
         3,
@@ -1446,6 +1580,7 @@ describe('WebFetchTool', () => {
 
       await run('https://example.com', 'summarize', { config });
       // startNewSession keeps the same Config/Storage but changes the ID.
+      // startNewSession は同じ Config/Storage を保ったまま ID だけを変える。
       sessionId = 'session-b';
       await run('https://example.com', 'summarize', { config });
 
@@ -1458,12 +1593,14 @@ describe('WebFetchTool', () => {
       await run('https://example.com');
       // Simulate /cd: relocateWorkingDirectory replaces config.storage with a
       // new Storage object on the SAME Config.
+      // /cd を模擬する: relocateWorkingDirectory は「同じ」Config 上で config.storage を新しい Storage オブジェクトに置き換える。
       (mockConfig as unknown as { storage: unknown }).storage = {
         getToolResultsDir: () => toolResultsDir,
       };
       await run('https://example.com');
 
       // A stale entry (with old-workspace persisted paths) must not survive.
+      // 古いエントリ（古いワークスペースの保存パスを含む）は生き残ってはならない。
       expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
 
@@ -1471,6 +1608,7 @@ describe('WebFetchTool', () => {
       const fetchSpy = stubSummary();
 
       // A distinct session has its own Storage instance (the cache key).
+      // 別のセッションは自分の Storage インスタンス（キャッシュのキー）を持つ。
       const otherConfig = {
         ...mockConfig,
         storage: { getToolResultsDir: () => toolResultsDir },
@@ -1479,9 +1617,11 @@ describe('WebFetchTool', () => {
       await run('https://example.com', 'summarize', { config: otherConfig });
 
       // Two sessions (Configs) must not see each other's cached entries.
+      // 2 つのセッション（Config）は互いのキャッシュエントリを見てはならない。
       expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】エラー応答（500 など）はキャッシュしないので、次回は再取得して成功しうる。
     it('should not cache error responses', async () => {
       const fetchSpy = vi
         .spyOn(fetchUtils, 'fetchWithPolicy')
@@ -1502,8 +1642,9 @@ describe('WebFetchTool', () => {
     });
   });
 
+  // 【補足】ユーザーに表示する確認ダイアログの内容（取得先 URL、処理内容、許可ルール 'WebFetch(ホスト)'）のテスト。
   describe('getConfirmationDetails', () => {
-    /** Builds the call, expects 'ask', then the info confirmation for `target`. */
+    /** Builds the call, expects 'ask', then the info confirmation for `target`. （呼び出しを build し、'ask' であることと、`target` に対する info 形式の確認内容を確認する。） */
     async function expectAskThenConfirm(
       config: Config,
       params: WebFetchToolParams,
@@ -1551,11 +1692,15 @@ describe('WebFetchTool', () => {
           // The scheduler feeds invocation.params into permission-rule
           // evaluation — the normalized URL here is what makes an ask/deny
           // rule for raw.githubusercontent.com actually match.
+          // スケジューラーは invocation.params を許可ルールの評価に渡す — ここで正規化された URL になっているからこそ、
+          // raw.githubusercontent.com に対する ask/deny ルールが実際に一致する。
           expect((invocation.params as { url: string }).url).toBe(raw);
         },
       );
     });
 
+    // 【補足】承認モード（AUTO_EDIT など）による自動承認の判断はスケジューラー側で行うので、ツール自体は常に 'ask' を返し、
+    // onConfirm で承認モードを変更しないことを確認する。
     it('should return ask even if approval mode is AUTO_EDIT (approval mode handled by scheduler)', async () => {
       await expectAskThenConfirm(
         {
@@ -1593,11 +1738,15 @@ describe('WebFetchTool', () => {
       }
 
       // setApprovalMode should NOT be called — onConfirm is a no-op
+      // setApprovalMode は呼ばれてはならない — onConfirm は何もしない。
       expect(setApprovalMode).not.toHaveBeenCalled();
     });
   });
 });
 
+// 【補足】rewriteGitHubBlobUrl(): github.com の blob（HTML 表示）URL を raw.githubusercontent.com の生ファイル URL に書き換える。
+// HTML 版は UI の装飾が多いので、生ファイルを取得したほうが内容を正確・軽量に得られる。
+// 似た名前のホスト・サブドメイン・パス内の文字列では書き換えない（取得先を意図せず変えないため）。
 describe('rewriteGitHubBlobUrl', () => {
   it('rewrites github.com blob URLs to the raw host', () => {
     expect(
@@ -1638,6 +1787,7 @@ describe('rewriteGitHubBlobUrl', () => {
     const plain = 'https://github.com/owner/repo/pull/1';
     expect(rewriteGitHubBlobUrl(plain)).toBe(plain);
     // /blob/ must sit after /owner/repo/, not at the path root.
+    // /blob/ はパスの先頭ではなく /owner/repo/ の後になければならない。
     const shallow = 'https://github.com/blob/main/f.txt';
     expect(rewriteGitHubBlobUrl(shallow)).toBe(shallow);
     expect(rewriteGitHubBlobUrl('not a url')).toBe('not a url');

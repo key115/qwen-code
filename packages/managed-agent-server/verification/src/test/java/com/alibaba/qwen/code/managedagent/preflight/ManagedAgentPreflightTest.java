@@ -1,5 +1,18 @@
 package com.alibaba.qwen.code.managedagent.preflight;
 
+// 【補足】このファイルの役割: ManagedAgentPreflight（配布物のランチャーの --check で実行される
+// 読み取り専用の事前チェック）の各チェック行を個別にテストする。
+// 事前チェックは「行名・状態（PASS/WARN/FAIL/SKIP）・詳細（detail）・修正案（fix）」の Check を並べて出力し、
+// 起動時や最初の Turn で初めて失敗するような設定ミスを、サーバー起動前に運用者へ知らせる。
+// 主なテスト対象:
+//   - harness 行: JDK の HttpServer で偽の Hosted Harness を立て、/capabilities の互換性検査とネゴシエーションを検証
+//   - workers 行: /bin/sh のコピーを「node」として起動し、前回実行の取り残しワーカー検出を検証（Linux 限定）
+//   - server-port 行: ポートの使用中判定（オフライン）と待ち受け確認（--online）
+//   - credentials / config 行: 秘密を含むファイルのパーミッションとサービスアカウントからの可読性
+//   - broker-url 行、schema 行（H2 + Flyway）、auth 行、ツールパス（toolPathCheck）など
+// 共通の観点として「秘密や Harness 由来の信頼できない文字列を出力に漏らさない」「修正案が正しい設定場所を指す」を繰り返し確認している。
+
+
 import com.alibaba.qwen.code.managedagent.config.ManagedAgentProperties;
 import com.alibaba.qwen.code.runtimebroker.managedschema.ManagedSchema;
 import com.sun.net.httpserver.HttpServer;
@@ -36,8 +49,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 class ManagedAgentPreflightTest {
+    // 【補足】テスト全体で使う正しい形式の capability digest（"sha256:" + 小文字 16 進 64 桁）。
     private static final String DIGEST = "sha256:" + "a".repeat(64);
 
+    // 【補足】capability digest の書式チェック isDigest() は「sha256: + 小文字 16 進 64 桁」だけを受け入れ、
+    // 大文字や桁不足を拒否することを確認する。
     @Test
     void acceptsOnlyLowercaseSha256Digests() {
         assertTrue(ManagedAgentPreflight.isDigest(DIGEST));
@@ -46,6 +62,8 @@ class ManagedAgentPreflightTest {
         assertFalse(ManagedAgentPreflight.isDigest("sha256:abc"));
     }
 
+    // 【補足】認証情報の暗号鍵（credential key）は Base64 で 32 バイト（AES-256 相当）でなければならないことを確認する。
+    // encoded(n) は n バイトのゼロ配列を Base64 化するヘルパー。
     @Test
     void requiresA32ByteCredentialKey() {
         assertTrue(ManagedAgentPreflight.isCredentialKey(encoded(32)));
@@ -53,6 +71,10 @@ class ManagedAgentPreflightTest {
         assertFalse(ManagedAgentPreflight.isCredentialKey("not-base64"));
     }
 
+    // 【補足】capacity 行（--check の出力で DB 接続成功時に出る容量の目安）のテスト。H2 のインメモリ DB に
+    // ma_runtime_binding / ma_runtime_session / ma_operation を作り、状態ごとの件数が集計されることを確認する。
+    // あわせて、DB の論理レコードから物理プロセス数やメモリは分からないので "unknown" / "not measured" と
+    // 明示し、実リソースについて断言しないことを検証している（README の capacity 行の説明と対応）。
     @Test
     void reportsDurableCapacityStatesWithoutClaimingPhysicalResources()
             throws Exception {
@@ -86,6 +108,8 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】認証モード既定値（auto）のまま 0.0.0.0（外部公開）で待ち受ける設定は FAIL にすることを確認する。
+    // 認証なしでネットワークに公開してしまう事故を防ぐ。
     @Test
     void rejectsAutoModeOnANonLoopbackBind() {
         MockEnvironment environment = new MockEnvironment();
@@ -95,6 +119,7 @@ class ManagedAgentPreflightTest {
         assertEquals(ManagedAgentPreflight.Status.FAIL, check.status());
     }
 
+    // 【補足】signed モード（署名付きリクエストで認証）を選んだのに署名鍵が無ければ FAIL になることを確認する。
     @Test
     void requiresASigningKeyForSignedMode() {
         MockEnvironment environment = new MockEnvironment();
@@ -106,6 +131,9 @@ class ManagedAgentPreflightTest {
                         .status());
     }
 
+    // 【補足】JDK 組み込みの HttpServer で偽の Harness を立て、harnessCheck() が /capabilities を取得して
+    // プロトコル・ダイジェスト・Qwen Code バージョンが合えば PASS と、その文言を返すことを確認する。
+    // 第 2 引数 "0.26.0" は配布マニフェストが期待する Qwen Code バージョン（null ならマニフェストなし）。
     @Test
     void probesTheHarnessCapabilitiesEndpoint() throws IOException {
         HttpServer server = capabilitiesServer(capabilities(DIGEST, ""));
@@ -122,6 +150,10 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】事前チェックは「最初のセッションが行うのと同じネゴシエーション」を Harness と行う。
+    //   1. capability digest が違う Harness → FAIL。修正案は両側の環境変数名を示し、ダイジェスト値そのものは出力しない
+    //   2. 必須機能（managed_session_journal_delta_v1）を広告しない古い Harness → FAIL、修正案は期待バージョンのインストール
+    //   3. マニフェストが無い場合は具体的なバージョンを書かない修正案になる
     @Test
     void negotiatesWithTheHarnessAsTheFirstSessionDoes() throws IOException {
         String other = "sha256:" + "b".repeat(64);
@@ -162,6 +194,10 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】「Harness に互換性がない」のと「ネゴシエーションの通信自体が失敗した」のを区別して報告することを確認する。
+    // sequenceServer() で 1 回目（検査）だけ正常応答し、2 回目（ネゴシエーション）は切断（-1）または 503 を返す。
+    // 通信失敗なら「到達可能か確認して再実行」という修正案になり、相手の応答本文（偽の PASS 行や制御文字を含む）は
+    // 出力に混ぜない（端末出力の偽装防止）。URL にユーザー名・パスワードを含めた場合は秘密を出さずに FAIL にする。
     @Test
     void tellsAFailedCompatibilityRequestFromAnIncompatibleHarness() throws IOException {
         // The probe is answered; the negotiation's own request is not.
@@ -221,6 +257,9 @@ class ManagedAgentPreflightTest {
     // the next with that status and a body full of control characters.
     // 最初の /capabilities には応答し、次は切断する（-1）か、指定ステータスと制御文字の多い本文で応答
     // する。
+    // 【補足】引数 second は 2 回目以降の応答: -1 なら何も返さず閉じる（切断）、正の値ならその HTTP ステータスで
+    // 悪意ある本文（ANSI エスケープ \u001b[2J で画面消去し、"PASS harness forged" と偽装する文字列）を返す。
+    // AtomicInteger はリクエスト処理スレッドから安全に回数を数えるため。
     private static HttpServer sequenceServer(int second) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         byte[] envelope = capabilities(DIGEST, "")
@@ -243,6 +282,8 @@ class ManagedAgentPreflightTest {
         return server;
     }
 
+    // 【補足】Harness が広告する Qwen Code バージョン（0.26.0）が配布物の想定（0.27.0）と違う場合、FAIL ではなく
+    // WARN とし、想定バージョンのインストールを修正案に出すことを確認する。
     @Test
     void comparesTheHarnessVersionWithTheManifest() throws IOException {
         HttpServer server = capabilitiesServer(capabilities(DIGEST, ""));
@@ -259,6 +300,8 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】Harness がバージョンを広告しない、または改行入りの不正なバージョン文字列（出力偽装の試み）を返す場合、
+    // 比較できなかったと明示して WARN にすることを確認する。マニフェストが無ければ比較対象が無いので PASS。
     @Test
     void warnsWhenTheHarnessDoesNotAdvertiseAReadableVersion() throws IOException {
         HttpServer silent = capabilitiesServer(capabilities(DIGEST, "")
@@ -290,6 +333,9 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】配布物のレイアウト（<root>/lib/server.jar と <root>/manifest.json）を一時ディレクトリに再現し、
+    // java.class.path を書き換えて checks() 全体を実行する。harness 行が lib/ の隣のマニフェストから期待バージョンを
+    // 読み取ることを確認する。System.setProperty はグローバル状態なので finally で必ず元に戻している。
     @Test
     void comparesTheHarnessVersionWithTheManifestBesideLib(@TempDir Path directory)
             throws IOException {
@@ -326,6 +372,9 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】ロードバランサー越しなどで検査（probe）とネゴシエーションが別インスタンスに届く状況を、
+    // 1 回目と 2 回目で異なる本文を返すサーバーで再現する。バージョンは probe から、プロトコルはネゴシエーションから
+    // 読むという役割分担になっていることを確認する。
     @Test
     void readsTheVersionFromTheProbeAndTheProtocolFromTheNegotiation()
             throws IOException {
@@ -350,6 +399,13 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】有効にしたワークスペースツール（files / shell / MCP）に対応するライフサイクルプロファイルを
+    // Harness が提供しているかを検査することを確認する。
+    //   1. files 有効なのに hosted-workspace-files/1 が無い → FAIL
+    //   2. shell 有効なのに hosted-workspace-shell/1 が無い → FAIL。環境変数 QWEN_HOSTED_LIFECYCLE_V2_PROFILES は
+    //      一覧全体を置き換えるので、修正案には既存のプロファイルも含めた完全な値を示す
+    //   3. AgentDefinition が選べるプロファイル（definitionToolProfiles）に MCP があれば hosted-workspace-mcp/1 も必要
+    //   4. shell + MCP には features の workspace-shell-mcp/1 が必要で、無ければ WARN（Harness のアップグレードを案内）
     @Test
     void requiresTheLifecycleTheWorkspaceToolsNeed() throws IOException {
         // D3: ordinary files needs lifecycle v2 (external-files keeps v1).
@@ -445,6 +501,8 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】findManifest() がクラスパスの複数エントリを順に調べ、lib/ の親にある manifest.json を見つけること、
+    // manifestQwenCodeVersion() がバージョンを読み、項目が無い・ファイルが無い場合は null を返すことを確認する。
     @Test
     void readsTheQwenCodeVersionFromTheManifestBesideLib(@TempDir Path directory)
             throws IOException {
@@ -469,6 +527,10 @@ class ManagedAgentPreflightTest {
         assertNull(ManagedAgentPreflight.manifestQwenCodeVersion(manifest));
     }
 
+    // 【補足】ここから数個のテストは「前回の実行から取り残された Runtime ワーカー（ローカルプロセス）」の検出
+    // （workersCheck）を扱う。Linux の /proc を使うため @EnabledOnOs(LINUX) で Linux 限定にしている。
+    // このテストは、設定された node 実行ファイル（ここでは /bin/sh のコピー）から起動されたワーカーを検出できること、
+    // シンボリックリンク経由で設定した場合も実体パスで比較して検出できることを確認する。
     @Test
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
     void reportsAWorkerStartedFromTheConfiguredExecutable(@TempDir Path directory)
@@ -511,6 +573,13 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】ワーカー判定の条件（実行ファイル・作業ディレクトリ＝状態ディレクトリ・argv の末尾マーカー）を確認する。
+    // 状態ディレクトリ外のワーカー、マーカーの無いプロセス、マーカーを真似たプロセス、別プログラムは数えない。
+    // また修正案と判定がモードで変わること:
+    //   - 非永続 Broker: 起動前に systemctl kill で止めるよう案内
+    //   - 永続（durableLocalProcess）Broker: 再起動後に引き継ぐので kill を勧めない。オンライン時は SKIP
+    //   - オンライン（サーバー稼働中）で親プロセスが生きているワーカーはサーバーのものなので PASS
+    //   - 事前チェック自身のプロセスは除外、local-process 以外の provisioner や Broker 無効なら SKIP
     @Test
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
     void reportsRuntimeWorkersLeftFromAnEarlierRun(@TempDir Path directory)
@@ -600,6 +669,8 @@ class ManagedAgentPreflightTest {
         assertEquals("no local-process Runtime configured", disabled.detail());
     }
 
+    // 【補足】別ユーザーのワーカーのように /proc/<pid>/exe や cwd が読めないプロセスは、ワーカーでないと断定できないので
+    // WARN にし、root かサービスアカウントで再実行するよう案内することを確認する。handle() で読めない状態を模擬している。
     @Test
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
     void warnsWhenAWorkerCannotBeInspected(@TempDir Path directory)
@@ -629,6 +700,7 @@ class ManagedAgentPreflightTest {
                 .workersCheck(properties, () -> List.of(other), false).status());
     }
 
+    // 【補足】確認できたワーカーと、調べられなかったプロセスが混在する場合、両方を 1 行にまとめて報告することを確認する。
     @Test
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
     void reportsBothLeftoversAndUninspectedWorkers(@TempDir Path directory)
@@ -656,6 +728,7 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】複数のワーカーがいる場合、PID を昇順に並べてすべて列挙することを確認する（走査順に依存しない安定した出力）。
     @Test
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
     void listsEveryLeftoverWorker(@TempDir Path directory) throws Exception {
@@ -682,6 +755,8 @@ class ManagedAgentPreflightTest {
 
     // A ProcessHandle whose /proc entry this run cannot read or does not have.
     // 今回の実行では /proc のエントリがないか、読み取れない ProcessHandle。
+    // 【補足】テスト用の ProcessHandle を匿名クラスで自作するヘルパー。command（実行ファイル）や arguments（argv）を
+    // 自由に与えられるため、実際には作れない「他ユーザーのプロセス」などの状態を再現できる。
     private static ProcessHandle handle(long pid, Optional<String> command,
             Optional<String[]> arguments) {
         ProcessHandle.Info info = new ProcessHandle.Info() {
@@ -756,6 +831,10 @@ class ManagedAgentPreflightTest {
         };
     }
 
+    // 【補足】オンラインモードでも、親（サーバー）が既に終了して孤児になったワーカーは取り残しとして WARN にすることを確認する。
+    // sh -c で中継シェルからバックグラウンド起動し、echo $! で PID を受け取ることで、親が居なくなった状態を作る。
+    // exec が完了して argv がワーカーのものになるまで最大 5 秒ポーリングしてから検査する。サーバー稼働中なので
+    // 修正案はサービス全体を止める kill ではなく、サービスを止めずに回収する方法になる。
     @Test
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
     void reportsAWorkerWhoseServerIsGoneEvenOnline(@TempDir Path directory)
@@ -807,6 +886,7 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】argv の最後が "managed-runtime-worker" か（＝exec が完了しワーカーとして見える状態か）を判定する。
     private static boolean endsWithWorkerMarker(ProcessHandle handle) {
         return handle.info().arguments()
                 .map(arguments -> arguments.length > 0
@@ -815,6 +895,9 @@ class ManagedAgentPreflightTest {
                 .orElse(false);
     }
 
+    // 【補足】状態ディレクトリをシンボリックリンクで設定しても実体パスでワーカーを照合できること、
+    // 削除・再作成された同名ディレクトリを保持するワーカーも検出できることを確認する。
+    // ディレクトリがまだ無い場合は SKIP、パスがファイル配下で解決できない場合は「存在しない」と混同せず WARN にする。
     @Test
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
     void findsWorkersThroughTheStateDirectorysRealPath(@TempDir Path directory)
@@ -858,6 +941,7 @@ class ManagedAgentPreflightTest {
         assertFalse(unreadable.detail().contains("does not exist yet"), unreadable.detail());
     }
 
+    // 【補足】Broker 有効・状態ディレクトリ指定だけの最小構成を作るヘルパー（provisioner は既定の local-process）。
     private static ManagedAgentProperties workerProperties(Path state) {
         ManagedAgentProperties properties = new ManagedAgentProperties();
         properties.getRuntimeBroker().setEnabled(true);
@@ -892,6 +976,10 @@ class ManagedAgentPreflightTest {
         process.destroyForcibly().waitFor();
     }
 
+    // 【補足】ポート行の挙動を確認する。オフライン（既定）では「ポートにバインドできるか」を調べ、使用中なら FAIL で
+    // --online を案内する。オンライン（--online）ではサーバー稼働中を前提に「そのポートで待ち受けているか」を接続して調べる。
+    // 0.0.0.0 はループバックに読み替えて接続する。--online の値の解釈（true/false/不正値、最後の指定が優先）、
+    // 名前解決できないホストの報告もあわせて確認している。statuses() は "行名:状態" の一覧を返すヘルパー。
     @Test
     void checksTheListenersInsteadOfBindingThemOnline() throws IOException {
         // Nothing accepts, so the backlog holds every connect below.
@@ -956,6 +1044,7 @@ class ManagedAgentPreflightTest {
         assertEquals("no local-process Runtime configured", workers.detail());
     }
 
+    // 【補足】Broker を有効にした通常のオフライン --check で workers 行が実行され、ワーカーが無ければ PASS になることを確認する。
     @Test
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
     void runsTheWorkersRowOffline(@TempDir Path state) throws IOException {
@@ -973,6 +1062,8 @@ class ManagedAgentPreflightTest {
         assertEquals("no Runtime worker of an earlier run is alive", workers.detail());
     }
 
+    // 【補足】停止直後のサーバーのポートが TIME_WAIT 状態でも「使用中」と誤判定しないことを確認する
+    // （実際のサーバーは SO_REUSEADDR 相当でバインドできるため【推測】）。実際に待ち受け中なら FAIL。
     @Test
     void takesAPortTheStoppedServerLeftInTimeWait() throws Exception {
         int port;
@@ -997,6 +1088,7 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】0〜65535 の範囲外のポートで例外を投げず、その行だけ FAIL として報告することを確認する。
     @Test
     void rejectsAPortOutsideTheTcpRange() {
         // A bad port must fail its own row, not throw out of the report.
@@ -1014,6 +1106,8 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】checks() を実行して各行を "行名:状態"（例: "server-port:PASS"）の文字列リストに変換するヘルパー。
+    // DB 接続を試みないよう、末尾に空の spring.datasource.url を必ず付け足している。
     private static List<String> statuses(String... args) {
         String[] withDatabase = java.util.Arrays.copyOf(args, args.length + 1);
         withDatabase[args.length] = "--spring.datasource.url=";
@@ -1023,6 +1117,8 @@ class ManagedAgentPreflightTest {
 
     // The smallest envelope HostedHarnessClient accepts, as the Harness sends it.
     // Harness が送る形式で、HostedHarnessClient が受け付ける最小限のエンベロープ。
+    // 【補足】digest は capabilityDigest に入れる値、v2Profiles は lifecycleV2Profiles 配列の中身（JSON 文字列片）。
+    // テストごとに replace() で一部を書き換えて「古い Harness」「バージョン無し」などを作る土台になる。
     private static String capabilities(String digest, String v2Profiles) {
         return "{\"v\":1,\"qwenCodeVersion\":\"0.26.0\",\"transports\":[\"rest\"],"
                 + "\"features\":[\"managed_session_journal_delta_v1\",\"hosted_harness_private_v1\"],"
@@ -1032,6 +1128,8 @@ class ManagedAgentPreflightTest {
                 + v2Profiles + "]}}";
     }
 
+    // 【補足】以下 3 つの capabilitiesServer() は、ポート 0（OS が空きポートを割り当てる）で偽の Harness を起動し、
+    // /capabilities に JSON を返す。テスト側は server.getAddress().getPort() で実際のポートを取得し、finally で stop する。
     private static HttpServer capabilitiesServer(String body) throws IOException {
         return capabilitiesServer(body, new ArrayList<>());
     }
@@ -1074,6 +1172,7 @@ class ManagedAgentPreflightTest {
         return server;
     }
 
+    // 【補足】/capabilities が 503 を返す Harness は FAIL になることを確認する。
     @Test
     void failsWhenTheHarnessAnswersAnError() throws IOException {
         HttpServer server = HttpServer.create(
@@ -1093,6 +1192,7 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】検査とネゴシエーションの 2 リクエストとも、設定したトークンを Authorization: Bearer ヘッダーで送ることを確認する。
     @Test
     void sendsTheConfiguredHarnessToken() throws IOException {
         List<String> authorizations = new ArrayList<>();
@@ -1113,6 +1213,8 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】Harness が 401（認証失敗）を返したとき、修正案が「どこでトークンを設定するか」を正しく指すことを確認する。
+    // 環境変数で設定した場合は QWEN_MANAGED_AGENT_HARNESS_TOKEN、認証情報ファイルを使う場合はそのファイルの QWEN_SERVER_TOKEN。
     @Test
     void explainsARejectedHarnessToken(@TempDir Path directory)
             throws IOException {
@@ -1143,6 +1245,7 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】検査は通ったがネゴシエーションで 401 になった場合も、トークンの問題として説明することを確認する。
     @Test
     void explainsARejectedNegotiationToken() throws IOException {
         // The probe is answered; the negotiation's own request is refused.
@@ -1164,6 +1267,7 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】接続できない（ポート 1 は通常閉じている）Harness は FAIL になることを確認する。
     @Test
     void failsWhenTheHarnessIsUnreachable() {
         assertEquals(ManagedAgentPreflight.Status.FAIL,
@@ -1171,6 +1275,8 @@ class ManagedAgentPreflightTest {
                         harness("http://127.0.0.1:1"), null).status());
     }
 
+    // 【補足】Harness URL の書き間違い（スキーム漏れ、空白、不正文字など）でユーザー名・パスワードが含まれていても、
+    // 報告の detail / fix に秘密が漏れないことを確認する。--check の出力はログやチケットに貼られることがあるため。
     @Test
     void keepsCredentialsInAMistypedHarnessUrlOutOfTheReport() throws IOException {
         // The parser's own message quotes the value it rejected, so the row
@@ -1215,6 +1321,8 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】printable() は Harness 由来など信頼できない文字列を出力用に無害化する。改行・制御文字を "?" に置き換え、
+    // 200 文字を超えたら "..." で切り詰める（サロゲートペア＝絵文字などの 2 文字単位は分断しない）ことを確認する。
     @Test
     void keepsHarnessControlledTextOnOneBoundedLine() {
         assertEquals("??[2JPASS harness forged",
@@ -1228,6 +1336,8 @@ class ManagedAgentPreflightTest {
                         "x".repeat(199) + "\uD83D\uDE00y"));
     }
 
+    // 【補足】ネゴシエーションの応答が不正な JSON で、パーサーのエラーメッセージに改行や ANSI エスケープを含む本文が
+    // 引用される場合でも、報告行が 1 行に収まり制御文字を含まないことを確認する（端末表示の偽装防止）。
     @Test
     void keepsAnUnparsableCompatibilityAnswerOnOneLine() throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -1263,6 +1373,8 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】isWorkerCommand(実行ファイル, argv[1..], 設定された node パス) の判定規則を単体で確認する。
+    // argv が「エントリスクリプト + managed-runtime-worker」の形であること、実行ファイルが node 系か設定値と一致することが条件。
     @Test
     void readsTheArgvARealRuntimeWorkerHas() {
         // EmbeddedRuntimeBroker builds [node, <entry>, managed-runtime-worker],
@@ -1291,6 +1403,8 @@ class ManagedAgentPreflightTest {
                 "/usr/bin/node"));
     }
 
+    // 【補足】パッケージ更新で実行中の java バイナリが削除されると /proc 上のコマンド名に " (deleted)" が付く。
+    // それでもサーバープロセスとして認識できることを確認する。
     @Test
     void readsAReplacedServerBinaryAsTheServer() {
         assertTrue(ManagedAgentPreflight.isServerCommand("java"));
@@ -1300,6 +1414,7 @@ class ManagedAgentPreflightTest {
         assertFalse(ManagedAgentPreflight.isServerCommand("node"));
     }
 
+    // 【補足】static provisioner（固定エンドポイントに接続する方式）の必要項目をすべて設定すれば、Broker チェックに FAIL が無いことを確認する。
     @Test
     void acceptsACompleteStaticBrokerConfiguration(@TempDir Path state) {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -1321,6 +1436,7 @@ class ManagedAgentPreflightTest {
                 check.status() == ManagedAgentPreflight.Status.FAIL));
     }
 
+    // 【補足】上と同じ構成で鍵だけ 31 バイトにすると FAIL が出ることを確認する（1 項目だけ変えた対照実験）。
     @Test
     void rejectsAnUndersizedCredentialKey(@TempDir Path state) {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -1342,6 +1458,8 @@ class ManagedAgentPreflightTest {
                 check.status() == ManagedAgentPreflight.Status.FAIL));
     }
 
+    // 【補足】セッションストア行の判定を段階的に確認する: Harness 無効なら SKIP → 有効でも base URL 未設定なら FAIL →
+    // ワークスペース ID 未設定なら FAIL（修正案は WORKSPACE_CWD）→ すべて揃えば PASS → ストア無効なら SKIP。
     @Test
     void reportsTheEffectiveSessionStoreWiring() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -1368,6 +1486,8 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.sessionStoreCheck(properties).status());
     }
 
+    // 【補足】同梱の既定設定から、セッションストアの base URL がサーバー自身のポート（9090）から、
+    // ワークスペース ID が作業ディレクトリの実パスの SHA-256 先頭 16 桁から自動導出されることを確認する。
     @Test
     void derivesTheSessionStoreWiringFromTheShippedDefaults(
             @TempDir Path workspace) throws IOException {
@@ -1397,6 +1517,8 @@ class ManagedAgentPreflightTest {
                 properties.getSessionStore().getWorkspaceId());
     }
 
+    // 【補足】サーバーが TLS（server.ssl.bundle）で待ち受ける場合は http の URL を自動導出できないため、
+    // base URL が空として FAIL になることを確認する。
     @Test
     void failsTheDerivedStoreUrlOfATlsListener(@TempDir Path workspace) {
         var environment = new StandardEnvironment();
@@ -1418,6 +1540,8 @@ class ManagedAgentPreflightTest {
         assertEquals("base URL is empty", check.detail());
     }
 
+    // 【補足】Harness 認証情報ファイルのパーミッション検査。所有者のみ（600）なら PASS、グループや他者が読めると WARN で
+    // "chmod 600" を案内する。ファイルが無ければサーバー起動時に失敗するので FAIL、NUL 文字を含む不正パスでも例外で落ちず WARN。
     @Test
     void warnsWhenTheHarnessCredentialsFileIsShared(@TempDir Path directory)
             throws IOException {
@@ -1462,6 +1586,7 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.credentialsFileCheck(properties).status());
     }
 
+    // 【補足】秘密（credential-key など）を含む設定ファイルが他者から読める場合も WARN にすることを確認する。
     @Test
     void warnsWhenAConfigFileWithSecretsIsShared(@TempDir Path directory)
             throws IOException {
@@ -1480,6 +1605,8 @@ class ManagedAgentPreflightTest {
                 .configFileCheck(file, null).status());
     }
 
+    // 【補足】認証情報ファイルから読んだトークンを、起動時検証と同じ値で Harness へ送ることを確認する。
+    // ファイルと直接指定のトークンを併用すると起動時検証が FAIL になり、harness 行は SKIP してトークンを一切送らない。
     @Test
     void sendsTheTokenTheStartupValidationReadFromTheFile(
             @TempDir Path directory) throws IOException {
@@ -1531,6 +1658,8 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】checks() の出力順で credentials 行が harness 行の直後に来ること、併用エラー時に validation=FAIL・
+    // harness=SKIP・credentials=PASS（パーミッション自体は問題なし）となることを確認する。
     @Test
     void listsTheCredentialsRowAfterTheHarnessRow(@TempDir Path directory)
             throws IOException {
@@ -1558,6 +1687,7 @@ class ManagedAgentPreflightTest {
                 checks.get(harness + 1).status());
     }
 
+    // 【補足】配布テンプレートのプレースホルダートークンのままなら Harness へ接続する前に FAIL にすることを確認する。
     @Test
     void refusesTheShippedPlaceholderToken() {
         ManagedAgentProperties properties = harness("http://127.0.0.1:1");
@@ -1569,6 +1699,11 @@ class ManagedAgentPreflightTest {
                 check.detail());
     }
 
+    // 【補足】修正案（fix）が「運用者が実際に値を設定した場所」を指すことを確認する。
+    //   - 環境変数で設定する構成 → QWEN_MANAGED_AGENT_HARNESS_TOKEN などの環境変数名
+    //   - 認証情報ファイルを使う構成 → そのファイル内のキー名（QWEN_SERVER_TOKEN など）とファイルパス
+    //   - 起動時検証で読めなかったファイル → 編集を勧めず validation 行を見るよう案内
+    //   - ファイルに Broker URL が無い → Broker URL とトークンを同じファイルに書くよう案内し、WARN 行も出す
     @Test
     void pointsHarnessCredentialFixesAtTheCredentialsFile(
             @TempDir Path directory) throws IOException {
@@ -1625,6 +1760,9 @@ class ManagedAgentPreflightTest {
                 checks.get(1).detail());
     }
 
+    // 【補足】broker-url 行のテスト。Harness が接続する Broker URL（認証情報ファイルの QWEN_MANAGED_RUNTIME_BROKER_URL）と、
+    // Managed Agent サーバーの内部オリジン（セッションストアの base URL）を比較する。
+    // 一致すれば PASS、違えば（プロキシ経由の可能性があるので）WARN、リモートの平文 http は Harness が拒否するので FAIL。
     @Test
     void comparesTheHarnessBrokerUrlWithTheManagedAgentOrigin(
             @TempDir Path directory) throws IOException {
@@ -1681,6 +1819,11 @@ class ManagedAgentPreflightTest {
                 plain.fix());
     }
 
+    // 【補足】Broker URL の判定規則を網羅的に確認する（HarnessBrokerUrlTest と同じ規則を事前チェックの報告文言レベルで検証）。
+    //   1. 正規形（大文字スキーム・ホスト名、IPv6 の別表記を含む）はオリジン一致で PASS
+    //   2. 127.1 や 10 進・8 進表記の IPv4、スラッシュの過不足、範囲外ポートなど非正規表記は「有効な URL でない」で FAIL
+    //   3. ドットセグメントやパス付き、http(s) 以外は「オリジンでない」で FAIL
+    //   4. ループバック以外への平文 http は FAIL、xn-- の https ホストは IDNA 次第なので WARN
     @Test
     void readsTheBrokerUrlTheWayTheHarnessDoes() {
         String origin = "http://127.0.0.1:8080";
@@ -1752,12 +1895,14 @@ class ManagedAgentPreflightTest {
                 urlCheck("http://127.0.0.1:8081", origin).fix());
     }
 
+    // 【補足】harnessBrokerUrlCheck() の薄いラッパー。認証情報ファイル名は固定値 "f" にして修正案の文言を比較しやすくしている。
     private static ManagedAgentPreflight.Check urlCheck(String url,
             String managedAgentOrigin) {
         return ManagedAgentPreflight.harnessBrokerUrlCheck(
                 url, managedAgentOrigin, "f");
     }
 
+    // 【補足】brokerChecks() の結果から "broker-url" 行を取り出すヘルパー。
     private static ManagedAgentPreflight.Check urlRow(
             ManagedAgentProperties properties) {
         return ManagedAgentPreflight.brokerChecks(properties).stream()
@@ -1765,6 +1910,9 @@ class ManagedAgentPreflightTest {
                 .findFirst().orElseThrow();
     }
 
+    // 【補足】サービスユーザー行（serviceUserCheck）のテスト。ファイル系の行を「どのアカウントの権限で」判定するかを決める。
+    // 未設定なら実行中のユーザー（root）で判定して SKIP、自分自身なら照会不要で PASS、見つかればグループ一覧付きで報告、
+    // 存在しなければ FAIL、照会失敗（IOException）なら WARN。ユーザー照会はラムダで差し替えて OS に依存しないようにしている。
     @Test
     void resolvesTheServiceUserTheFileRowsCheckFor() {
         ManagedAgentPreflight.AccessCheck unset =
@@ -1808,6 +1956,9 @@ class ManagedAgentPreflightTest {
     @Test
     @org.junit.jupiter.api.condition.DisabledOnOs(
             org.junit.jupiter.api.condition.OS.WINDOWS)
+    // 【補足】root 等で実行していても、ファイルをサービスアカウントの立場で読めるか（所有者・モードビットから）判定することを確認する。
+    // 600 のファイルは所有者以外（stranger）には読めないので FAIL とし、chown/chmod/ディレクトリの実行権限を含む修正案を出す。
+    // POSIX パーミッションを使うので Windows では無効（@DisabledOnOs）。
     void checksTheSecretFilesAsTheServiceUser(@TempDir Path directory)
             throws IOException {
         Files.setPosixFilePermissions(directory,
@@ -1856,6 +2007,8 @@ class ManagedAgentPreflightTest {
     @Test
     @org.junit.jupiter.api.condition.DisabledOnOs(
             org.junit.jupiter.api.condition.OS.WINDOWS)
+    // 【補足】自分自身を指すシンボリックリンク（ループ）は誰にも辿れないので、別アカウントで再実行を促さず
+    // 「読めない」とだけ報告すること、hidden 行は出さないことを確認する。
     void takesALoopOfSymbolicLinksForOneTheAccountCannotFollow(@TempDir Path directory)
             throws IOException {
         // The kernel refuses the loop to the service account as to anyone, so
@@ -1880,6 +2033,11 @@ class ManagedAgentPreflightTest {
     @Test
     @org.junit.jupiter.api.condition.DisabledOnOs(
             org.junit.jupiter.api.condition.OS.WINDOWS)
+    // 【補足】事前チェックのプロセス自身がパーミッションで覗けない場所では、サービスアカウントが読めるかを推測で判定せず、
+    // 「--check をそのアカウント（または root）で実行せよ」と案内することを確認する。
+    // 各ディレクトリ・ファイルのモードを細かく設定して、様々な「覗けない」パターン（ロックされたディレクトリ、
+    // 検索のみ可能なディレクトリ、所有者が読めないファイル、秘密の値ファイル）を作っている。finally でモードを戻し、
+    // @TempDir の後片付けが失敗しないようにしている。root で実行するとディレクトリに入れてしまうので assumeFalse で途中から無効化する。
     void sendsTheCheckToTheServiceUserWhereThisProcessCannotLook(@TempDir Path directory)
             throws IOException {
         // The modes shut this process out where they let the service account
@@ -1985,6 +2143,8 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】ここから toolPathCheck()（ワークスペースツールを使うための前提構成）のテスト群。
+    // ワークスペースファイルを有効にするにはセッションストアが必須で、無効なら FAIL になることを確認する。
     @Test
     void requiresTheSessionStoreForWorkspaceFiles() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -1997,6 +2157,7 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.toolPathCheck(properties).status());
     }
 
+    // 【補足】Harness・セッションストア・Broker が有効で、作成ルートと検証付き復旧も設定された完全な構成は PASS。
     @Test
     void acceptsWorkspaceFilesWhenBothServicesAreEnabled() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -2013,6 +2174,7 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.toolPathCheck(properties).status());
     }
 
+    // 【補足】ワークスペースの置き場所（マウントか作成ルート）が無いと FAIL。
     @Test
     void rejectsWorkspaceFilesWithoutAMountOrCreationRoot() {
         ManagedAgentProperties properties = toolProperties();
@@ -2020,6 +2182,7 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.toolPathCheck(properties).status());
     }
 
+    // 【補足】作成ルートでワークスペースを作る場合は検証付き復旧（verified workspace recovery）も必須で、無ければ FAIL。
     @Test
     void rejectsWorkspaceCreationWithoutVerifiedRecovery() {
         ManagedAgentProperties properties = toolProperties();
@@ -2029,6 +2192,7 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.toolPathCheck(properties).status());
     }
 
+    // 【補足】local-process 以外（テスト用 fixture-http など）の provisioner では検証しきれないため WARN。
     @Test
     void warnsWhenTheToolPathUsesAnotherProvisioner() {
         ManagedAgentProperties properties = toolProperties();
@@ -2037,6 +2201,7 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.toolPathCheck(properties).status());
     }
 
+    // 【補足】static provisioner はワークスペースファイルに対応しないので FAIL。
     @Test
     void rejectsWorkspaceFilesWithTheStaticProvisioner() {
         ManagedAgentProperties properties = toolProperties();
@@ -2045,6 +2210,7 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.toolPathCheck(properties).status());
     }
 
+    // 【補足】SSH Runtime を有効にしてもノードが 1 つも設定されていなければ FAIL（メッセージに "SSH Runtime" を含む）。
     @Test
     void rejectsSshWithoutNodes() {
         ManagedAgentProperties properties = toolProperties();
@@ -2058,6 +2224,7 @@ class ManagedAgentPreflightTest {
         assertTrue(check.detail().contains("SSH Runtime"));
     }
 
+    // 【補足】ワークスペースファイル無効のまま作成ルートだけ設定するのは矛盾した構成なので FAIL。
     @Test
     void rejectsWorkspaceCreationWithoutWorkspaceFiles() {
         ManagedAgentProperties properties = toolProperties();
@@ -2068,6 +2235,7 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.toolPathCheck(properties).status());
     }
 
+    // 【補足】ツールパスが対応しない分離クラス（isolation class）"tenant" を指定すると FAIL。
     @Test
     void rejectsAnUnsupportedIsolationClass() {
         ManagedAgentProperties properties = toolProperties();
@@ -2080,6 +2248,8 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.toolPathCheck(properties).status());
     }
 
+    // 【補足】databaseCheck() は MySQL の performance_schema への権限を確認する。H2 にはそれが無いので
+    // "performance_schema grant missing" で FAIL になることを利用して、権限不足の報告を検証している。
     @Test
     void rejectsAMissingPerformanceSchemaGrant() {
         MockEnvironment environment = new MockEnvironment();
@@ -2093,6 +2263,8 @@ class ManagedAgentPreflightTest {
         assertTrue(check.detail().contains("performance_schema grant missing"));
     }
 
+    // 【補足】クラスパスの JAR（絶対パス・相対パスどちらでも）から配布物の manifest.json を見つけ、
+    // 期待スキーマバージョン（latestMigrationVersion）を読めることを確認する。
     @Test
     void findsTheManifestBesideTheOuterJar(@TempDir Path distribution)
             throws IOException {
@@ -2112,6 +2284,10 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.expectedSchemaVersion(manifest));
     }
 
+    // 【補足】schemaCheck(DB の現在バージョン, マニフェストの期待バージョン, 検証処理) の比較規則を確認する。
+    // 同じ・片方不明は PASS、DB が古ければ「初回起動で移行され、戻すにはバックアップが必要」と WARN、
+    // DB が新しい（ダウングレード）か数値として解釈できなければ FAIL。バージョン比較は文字列順ではなく Flyway の順序。
+    // SchemaValidation は関数型インターフェースで、ここでは何もしないラムダ () -> {} を渡している。
     @Test
     void readsAnOlderSchemaAsTheUpgradeTheFirstStartFinishes() {
         ManagedAgentPreflight.SchemaValidation valid = () -> {};
@@ -2136,6 +2312,9 @@ class ManagedAgentPreflightTest {
                 ManagedAgentPreflight.schemaCheck("2a", "2", valid).status());
     }
 
+    // 【補足】DB が期待バージョンと同じときだけ、サーバーと同じスキーマ構造の検証（SchemaValidation）を実行することを確認する。
+    // 検証が SQLException を投げれば FAIL。DB が新規（null）や移行前（古い）のときは検証を呼ばない（runs が 1 回のまま）。
+    // int[] runs は、ラムダ内から書き換え可能なカウンターとして配列を使う Java の定番テクニック。
     @Test
     void validatesASchemaAtThisReleasesVersionAsTheServerDoes() {
         int[] runs = {0};
@@ -2162,6 +2341,8 @@ class ManagedAgentPreflightTest {
         assertEquals(1, runs[0]);
     }
 
+    // 【補足】H2（MySQL 互換モード）に Flyway で実際のマイグレーションを適用し、本物のスキーマ検証が PASS することを確認する。
+    // その後で制約を 1 つ削除し、「同じバージョン番号なのに中身が違う」DB を FAIL として検出できることを確認する。
     @Test
     void holdsAMigratedDatabaseToTheBaselineThisReleaseShips() throws Exception {
         JdbcDataSource source = new JdbcDataSource();
@@ -2190,6 +2371,8 @@ class ManagedAgentPreflightTest {
         }
     }
 
+    // 【補足】ここからは authCheck()（認証設定とバインドアドレス）と startupValidationCheck() の小さなテスト群。
+    // 認証なしの open モードで外部公開（0.0.0.0）するのは FAIL。
     @Test
     void rejectsOpenModeOnANonLoopbackBind() {
         MockEnvironment environment = new MockEnvironment();
@@ -2201,6 +2384,7 @@ class ManagedAgentPreflightTest {
                         .status());
     }
 
+    // 【補足】server.servlet.context-path（URL の接頭辞）は API パスや署名の前提を崩すため未対応で FAIL【推測】。
     @Test
     void rejectsAContextPath() {
         MockEnvironment environment = new MockEnvironment();
@@ -2211,6 +2395,7 @@ class ManagedAgentPreflightTest {
                         new ManagedAgentProperties()).status());
     }
 
+    // 【補足】spring.mvc.servlet.path も同様に未対応で FAIL。
     @Test
     void rejectsAServletPath() {
         MockEnvironment environment = new MockEnvironment();
@@ -2221,6 +2406,7 @@ class ManagedAgentPreflightTest {
                         new ManagedAgentProperties()).status());
     }
 
+    // 【補足】allowInsecureBind で明示的に許可すれば、auto モードの外部公開も FAIL にはならない（運用者の明示的な選択を尊重）。
     @Test
     void acceptsAutoModeOnANonLoopbackBindWithInsecureOverride() {
         MockEnvironment environment = new MockEnvironment();
@@ -2233,6 +2419,7 @@ class ManagedAgentPreflightTest {
                         .status());
     }
 
+    // 【補足】未知の認証モード名（タイプミス）は FAIL。
     @Test
     void rejectsAnUnknownAuthMode() {
         MockEnvironment environment = new MockEnvironment();
@@ -2244,6 +2431,7 @@ class ManagedAgentPreflightTest {
                         .status());
     }
 
+    // 【補足】signed モードの署名鍵は 32 文字以上が必要で、31 文字なら FAIL。
     @Test
     void rejectsAShortSigningKey() {
         MockEnvironment environment = new MockEnvironment();
@@ -2256,6 +2444,7 @@ class ManagedAgentPreflightTest {
                         .status());
     }
 
+    // 【補足】既定値だけの ManagedAgentProperties は起動時検証を PASS する（既定構成で起動できることの保証）。
     @Test
     void acceptsTheDefaultStartupProperties() {
         assertEquals(ManagedAgentPreflight.Status.PASS,
@@ -2263,6 +2452,7 @@ class ManagedAgentPreflightTest {
                         new ManagedAgentProperties()).status());
     }
 
+    // 【補足】ツール実行承認のタイムアウトが短すぎる（500ms）と FAIL。
     @Test
     void rejectsAnOutOfRangeApprovalTimeout() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -2272,6 +2462,7 @@ class ManagedAgentPreflightTest {
                         .status());
     }
 
+    // 【補足】バウンドセッションの分離クラスに未対応の値を指定すると FAIL。
     @Test
     void rejectsAnInvalidBoundSessionIsolation() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -2281,6 +2472,7 @@ class ManagedAgentPreflightTest {
                         .status());
     }
 
+    // 【補足】SSH Runtime はワークスペースファイル機能が前提なので、単独で有効にすると FAIL。
     @Test
     void rejectsSshWithoutWorkspaceFiles() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -2290,6 +2482,8 @@ class ManagedAgentPreflightTest {
                         .status());
     }
 
+    // 【補足】ワークスペースファイル用の基本構成（Harness・セッションストア・Broker 有効、承認モード yolo）を作るヘルパー。
+    // 各テストはここから 1〜2 項目だけ変えて結果を確認する。
     private static ManagedAgentProperties toolProperties() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
         properties.getHarness().setEnabled(true);
@@ -2300,6 +2494,7 @@ class ManagedAgentPreflightTest {
         return properties;
     }
 
+    // 【補足】Harness の認証情報ファイル（KEY=VALUE 形式の .env）を一時ファイルとして作るヘルパー。
     private static Path credentialsFile(Path directory, String token,
             String digest) throws IOException {
         return Files.writeString(Files.createTempFile(directory, "harness", ".env"),
@@ -2321,6 +2516,7 @@ class ManagedAgentPreflightTest {
         return properties;
     }
 
+    // 【補足】環境変数でトークン・ダイジェストを直接設定した Harness 有効構成を作るヘルパー（baseUrl だけ差し替え可能）。
     private static ManagedAgentProperties harness(String baseUrl) {
         ManagedAgentProperties properties = new ManagedAgentProperties();
         properties.getHarness().setEnabled(true);
@@ -2330,6 +2526,7 @@ class ManagedAgentPreflightTest {
         return properties;
     }
 
+    // 【補足】指定バイト数のゼロ配列を Base64 文字列にする。鍵長の検証用ダミー値。
     private static String encoded(int bytes) {
         return Base64.getEncoder().encodeToString(new byte[bytes]);
     }

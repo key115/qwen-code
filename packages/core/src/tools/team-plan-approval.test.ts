@@ -13,6 +13,17 @@ import {
   type TeamPlanApprovalParams,
 } from './team-plan-approval.js';
 
+// 【補足】このファイルの役割: TeamPlanApprovalTool（team-plan-approval.ts）の単体テスト。
+// エージェントチームでは、プランモード必須のチームメイトは作業前に計画をリーダーへ提出する。
+// このツールはリーダーがその計画承認リクエスト（request_id）を承認（approve）/却下（reject）するためのもの。
+// 承認時は、チームメイトが計画後に切り替わる承認モード（targetMode）をリーダーの現在のモードから決める。
+// 検証観点:
+//   - 承認時の targetMode の決め方（信頼されていないフォルダや AUTO モードでは DEFAULT に格下げ）
+//   - リーダー自身がまだ plan モードなら確定させない
+//   - チームメイトやサブエージェントからは使えない（リーダー専用）
+//   - 引数バリデーション
+// TeamManager.resolvePlanApprovalRequest をモックし、どんな引数で呼ばれたかで判定する。
+
 describe('TeamPlanApprovalTool', () => {
   let approvalMode: ApprovalMode;
   let resolvePlanApprovalRequest: ReturnType<typeof vi.fn>;
@@ -48,6 +59,8 @@ describe('TeamPlanApprovalTool', () => {
     expect(result.llmContent).toContain('approved');
   });
 
+  // 【補足】信頼されていない（untrusted）ワークスペースでは、リーダーが YOLO（全自動承認）でも
+  // チームメイトには DEFAULT（都度確認）しか与えない。信頼されていない場所での権限昇格を防ぐため。
   it('downgrades approval target mode to default in untrusted workspaces', async () => {
     approvalMode = ApprovalMode.YOLO;
     vi.mocked(config.isTrustedFolder).mockReturnValue(false);
@@ -63,6 +76,8 @@ describe('TeamPlanApprovalTool', () => {
     });
   });
 
+  // 【補足】AUTO（分類器による自動判定）モードは、信頼済みワークスペースでもチームメイトへは引き継がず DEFAULT にする。
+  // 【推測】チームメイト側で分類器の判断を前提にした自動実行を広げないための安全策。
   it('downgrades auto approval target mode even in trusted workspaces', async () => {
     approvalMode = ApprovalMode.AUTO;
 
@@ -77,6 +92,8 @@ describe('TeamPlanApprovalTool', () => {
     });
   });
 
+  // 【補足】リーダー自身が plan モードのままだと「計画後のモード」が決められないため、
+  // リクエストを確定（settle）せずエラーを返す。リクエストは保留のまま残り、後で承認し直せる。
   it('does not settle the request when the leader is still in plan mode', async () => {
     approvalMode = ApprovalMode.PLAN;
 
@@ -104,6 +121,8 @@ describe('TeamPlanApprovalTool', () => {
     expect(result.llmContent).toContain('rejected');
   });
 
+  // 【補足】以下 2 つ: 実行時のコンテキスト（runWithTeammateIdentity / runWithAgentContext で設定）を見て、
+  // チームメイトやサブエージェントが呼んだ場合は拒否する。チームメイトが自分の計画を自分で承認するのを防ぐ。
   it('is unavailable to teammates at runtime', async () => {
     const result = await runWithTeammateIdentity(
       {
@@ -143,6 +162,8 @@ describe('TeamPlanApprovalTool', () => {
     expect(result.error?.message).toBe('No active team. Create a team first.');
   });
 
+  // 【補足】引数検証: request_id は空不可、action は 'approve' / 'reject' のみ、message は文字列のみ。
+  // validateToolParams はエラー時にメッセージ文字列、問題なければ null を返す。
   it('validates request parameters', () => {
     expect(
       tool.validateToolParams({ request_id: '', action: 'approve' }),

@@ -20,6 +20,15 @@ import { McpManager } from './mcpManager.js';
 import type { McpServerRegistration } from './mcpManager.js';
 import { runLogger } from '../utils/runLogger.js';
 
+// 【補足】このファイルの役割: ./mcpManager.ts の McpManager（プロセス全体で共有する MCP 接続プール）を検証する。
+// McpManager は複数セッションから使われる MCP サーバー接続を 1 か所で管理し、
+//   - 起動時のユーザーレベルサーバー事前接続（prewarm: reloadUserMcpServers / init）
+//   - セッションごとの登録と参照カウント（registerMcpServers / unregisterSession）
+//   - 同一設定の stdio サーバーの重複排除（同じプロセスを 2 回起動しない）
+//   - 認可が必要なサーバーの「待機（parking）」、設定変更時の差し替え、デーモンの所有権に基づく取り下げ
+// を担う。ここでは実接続（connectToMcpServer）とツール等の探索をモック化し、プールの判断ロジックだけを確認する。
+
+// 【補足】ネットワーク境界のモック。vi.hoisted で vi.mock より先に生成する。
 const mocks = vi.hoisted(() => ({
   connectToMcpServer: vi.fn(),
   discoverTools: vi.fn(),
@@ -57,8 +66,11 @@ vi.mock('./tools/mcp-resource.js', async (importOriginal) => {
 
 // Imported after the mock so MCPServerStatus is the real enum (spread above) and
 // the mocked connectToMcpServer binding is installed before McpClient loads it.
+// モックの後で import することで、MCPServerStatus は本物の enum（上でスプレッドしたもの）になり、
+// McpClient が読み込む前にモック版の connectToMcpServer が差し込まれた状態になる。
 const { MCPServerStatus } = await import('./client/mcpClient.js');
 
+// 【補足】接続成功時に返す MCP SDK Client の最小限の偽物。tools/prompts/resources の能力を持つと申告する。
 function createFakeClient() {
   const handlers = new Map<unknown, (n: unknown) => Promise<void>>();
   return {
@@ -77,12 +89,15 @@ function createFakeClient() {
   };
 }
 
+// 【補足】共通の stdio サーバー設定と、それを接続するダミーのコネクター（実際の接続は connectToMcpServer のモックが担う）。
 const stdioConfig = { command: 'node', args: ['s.js'] } as MCPServerConfig;
 const connector: McpConnector = {
   connect: vi.fn(async () => ({ transport: {} as never })),
 };
 const connectorMap: McpConnectorMap = new Map([['stdio', connector]]);
 
+// 【補足】サーバー登録情報を作るヘルパー。source は設定の発生源（'sdk'、'file:<パス>'、'session:<ID>' など）で、
+// 名前と組み合わせてプールキーになる。
 function reg(name: string, source: McpSourceId = 'sdk'): McpServerRegistration {
   return {
     key: mcpServerKey(source, name),
@@ -91,6 +106,7 @@ function reg(name: string, source: McpSourceId = 'sdk'): McpServerRegistration {
   };
 }
 
+// 【補足】テスト用の McpManager を作る（ResourceService はダミー、デバッグ無効、環境変数サニタイズ無効）。
 function createManager() {
   const resourceService = {} as ResourceService;
   const manager = new McpManager(
@@ -107,6 +123,7 @@ function createManager() {
   return { manager, resourceService };
 }
 
+// 【補足】既定では接続は常に成功し、ツール 't' が 1 つ見つかる状態にする。
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.connectToMcpServer.mockImplementation(async () => createFakeClient());
@@ -116,6 +133,8 @@ beforeEach(() => {
 });
 
 describe('McpManager process lifecycle', () => {
+  // 【補足】同じ設定ファイル由来で、名前だけ違い中身が同一の stdio サーバーは 1 回だけ接続し、
+  // 残りは「重複」としてスキップする（同じプロセスを何個も起動しないため）。スキップはデバッグログに残る。
   it.each([2, 3])(
     'deduplicates %i identical file-source stdio servers during prewarm and registration',
     async (count) => {
@@ -143,6 +162,7 @@ describe('McpManager process lifecycle', () => {
     },
   );
 
+  // 【補足】env のキー順が違うだけ、env/args の省略と空指定の違いだけなら同一とみなす（4 件 → 接続 2 回）。
   it('deduplicates reversed env keys and omitted versus empty env', async () => {
     const { manager } = createManager();
     try {
@@ -167,6 +187,7 @@ describe('McpManager process lifecycle', () => {
     }
   });
 
+  // 【補足】重複排除で「代表（winner）」になるサーバーは、設定変更や代表の削除のたびに選び直される。
   it('recomputes prewarm winners when configs change or the first name is removed', async () => {
     const { manager } = createManager();
     const a = reg('a', 'file:/settings');
@@ -207,6 +228,7 @@ describe('McpManager process lifecycle', () => {
     { label: 'cwd', override: { config: { ...stdioConfig, cwd: '/other' } } },
   ])(
     'keeps stdio servers with different $label independent',
+    // 【補足】source・rootsDir・command・args・env・cwd のどれかが違えば別サーバーとして両方接続する。
     async ({ override }) => {
       const { manager } = createManager();
       try {
@@ -221,6 +243,7 @@ describe('McpManager process lifecycle', () => {
     },
   );
 
+  // 【補足】マーケットプレイスのメタデータ（表示用情報）だけの違いでは、既存の接続を張り直さない。
   it('marketplace handshake metadata does not reconnect an unchanged pooled server', async () => {
     const { manager } = createManager();
     const first = { ...reg('marketplace'), config: { ...stdioConfig } };
@@ -237,6 +260,8 @@ describe('McpManager process lifecycle', () => {
     await manager.dispose();
   });
 
+  // 【補足】企業管理サーバーの設定が v1 → v2 に更新されても、まだ v1 を使っているセッション（s2）が
+  // 残る間は古い接続を残し、最後の利用者が離れたら閉じる（実行中のセッションを途中で切らない）。
   it('keeps an old managed generation until the last unreloaded session releases it', async () => {
     const { manager } = createManager();
     const first = reg('enterprise_123', 'managed:identity:connector:config-v1');
@@ -262,6 +287,7 @@ describe('McpManager process lifecycle', () => {
     }
   });
 
+  // 【補足】独立したサーバーは直列ではなく並行に接続を開始する（両方の接続が同時に保留中になることで確認）。
   it('starts independent servers in parallel', async () => {
     const releases: Array<() => void> = [];
     mocks.connectToMcpServer.mockImplementation(
@@ -285,6 +311,7 @@ describe('McpManager process lifecycle', () => {
     await manager.dispose();
   });
 
+  // 【補足】登録統計で、事前接続を再利用した数と新規接続数を区別して返すこと。
   it('separates reused prewarmed connections from session-created ones', async () => {
     const { manager } = createManager();
     const warmed = reg('warmed');
@@ -301,6 +328,7 @@ describe('McpManager process lifecycle', () => {
     await manager.dispose();
   });
 
+  // 【補足】セッションが実行時情報の scope を付け足しても、別設定とみなさず事前接続を再利用する。
   it('reuses a prewarmed connection when the session adds its runtime scope tag', async () => {
     const { manager } = createManager();
     const warmed = reg('scoped');
@@ -325,6 +353,8 @@ describe('McpManager process lifecycle', () => {
     await manager.dispose();
   });
 
+  // 【補足】事前接続では対話的な認証を行わず（allowAuthentication=false）AUTH_REQUIRED で止め、
+  // セッション登録時に認証を許可して接続し直す（起動時に勝手にブラウザーを開かないため）。
   it('prewarms without authentication and lets a session finish it', async () => {
     mocks.connectToMcpServer
       .mockRejectedValueOnce(new UnauthorizedError('needs auth'))
@@ -349,6 +379,8 @@ describe('McpManager process lifecycle', () => {
     await manager.dispose();
   });
 
+  // 【補足】接続中の同じサーバーに 2 セッションが同時に登録しても接続は 1 回だけ。参照カウントで管理し、
+  // 両方が離れたときに初めて閉じる。
   it('shares one in-flight initialization across sessions', async () => {
     const fake = createFakeClient();
     let release!: () => void;
@@ -390,16 +422,19 @@ describe('McpManager process lifecycle', () => {
     expect(client!.getDiscoveredTools()).toEqual([{ name: 't' }]);
 
     // A session registering the same key reuses the pooled connection.
+    // 同じキーを登録したセッションは、プール済みの接続を再利用する。
     await manager.registerMcpServers('s1', [reg('user-server')]);
     expect(mocks.connectToMcpServer).toHaveBeenCalledOnce();
     expect(manager.getClient(mcpServerKey('sdk', 'user-server'))).toBe(client);
 
     // The session leaving does NOT tear down a user-level connection.
+    // セッションが離れても、ユーザーレベルの接続は閉じない。
     await manager.unregisterSession('s1');
     expect(manager.getClient(mcpServerKey('sdk', 'user-server'))).toBe(client);
     await manager.dispose();
   });
 
+  // 【補足】init() は事前接続の完了を待たずに戻る（起動を遅くしない）。完了は whenPrewarmed() で待てる。
   it('does not wait for the user prewarm during init', async () => {
     let release!: () => void;
     mocks.connectToMcpServer.mockImplementation(
@@ -429,6 +464,8 @@ describe('McpManager process lifecycle', () => {
     await manager.dispose();
   });
 
+  // 【補足】事前接続が中断（AbortSignal）されたら、その後ろに並んでいたセッション登録も新たに接続し直さない
+  // （シャットダウン中に接続が増えるのを防ぐ）。
   it('does not reconnect a queued session registration after the prewarm abort', async () => {
     const controller = new AbortController();
     let attempts = 0;
@@ -470,6 +507,7 @@ describe('McpManager process lifecycle', () => {
     await manager.dispose();
   });
 
+  // 【補足】セッション登録は自分が登録したサーバーだけを待ち、遅いユーザーレベルの事前接続には引きずられない。
   it('waits only for the servers a session registers', async () => {
     const fake = createFakeClient();
     let releaseSlow!: () => void;
@@ -497,6 +535,7 @@ describe('McpManager process lifecycle', () => {
     await manager.dispose();
   });
 
+  // 【補足】ユーザー設定が変わったら新しいクライアントに差し替え、空リストで再読み込みしたら削除する。
   it('replaces and removes changed user-level registrations', async () => {
     const { manager } = createManager();
     const key = mcpServerKey('sdk', 'user-server');
@@ -528,18 +567,20 @@ describe('McpManager process lifecycle', () => {
     expect(client.getStatus()).toBe(MCPServerStatus.CONNECTED);
 
     // A second session sharing the key bumps the refcount.
+    // 同じキーを共有する 2 つ目のセッションが参照カウントを増やす。
     await manager.registerMcpServers('s2', [
       { key, config: stdioConfig, rootsDir: os.tmpdir() },
     ]);
     expect(mocks.connectToMcpServer).toHaveBeenCalledOnce();
 
     await manager.unregisterSession('s1');
-    expect(manager.getClient(key)).toBe(client); // s2 still holds it
+    expect(manager.getClient(key)).toBe(client); // s2 still holds it （s2 がまだ保持している）
     await manager.unregisterSession('s2');
-    expect(manager.getClient(key)).toBeUndefined(); // last session gone
+    expect(manager.getClient(key)).toBeUndefined(); // last session gone （最後のセッションが離れた）
     await manager.dispose();
   });
 
+  // 【補足】同じセッションが設定を変えて再登録しても、参照を二重に数えない（1 回の解除で閉じられる）。
   it('replaces a changed registration without duplicating a session reference', async () => {
     const { manager } = createManager();
     const key = mcpServerKey('session:s1', 'proj');
@@ -564,6 +605,8 @@ describe('McpManager process lifecycle', () => {
     await manager.dispose();
   });
 
+  // 【補足】elicitation（サーバーからユーザーへの追加入力要求）のハンドラーは、登録で渡された
+  // サーバーにだけ渡し、他のサーバーへ勝手に流用しない。
   it('passes only the elicitation handler a registration supplies', async () => {
     const { manager } = createManager();
     const handler = {
@@ -589,6 +632,7 @@ describe('McpManager process lifecycle', () => {
     await manager.dispose();
   });
 
+  // 【補足】同名でも設定の発生源（ユーザー設定とプロジェクトの .mcp.json）が違えば別キー・別接続。
   it('keeps two same-named servers from different sources apart', async () => {
     const { manager } = createManager();
     const a = mcpServerKey('file:/home/u/.qwen/settings.json', 'docs');
@@ -604,6 +648,7 @@ describe('McpManager process lifecycle', () => {
   });
 });
 
+// 【補足】認可が必要なサーバーは失敗扱いにせず AUTH_REQUIRED で「待機」させ、ツール探索もしない。
 describe('McpManager auth parking', () => {
   it('parks a server that needs auth instead of failing, and skips discovery', async () => {
     mocks.connectToMcpServer.mockRejectedValue(
@@ -620,6 +665,7 @@ describe('McpManager auth parking', () => {
   });
 });
 
+// 【補足】接続イベントのリスナー通知と、セッション単位のカタログ（ツール/プロンプト/リソース）集約。
 describe('McpManager listeners and catalog access', () => {
   it('fans connection events out to listeners with the server key', async () => {
     const { manager } = createManager();
@@ -652,6 +698,7 @@ describe('McpManager listeners and catalog access', () => {
     await manager.dispose();
   });
 
+  // 【補足】プールに無いキーは状態 DISCONNECTED、直接リソースを読もうとすると例外。
   it('reports DISCONNECTED for an unknown key and throws on direct read', async () => {
     const { manager } = createManager();
     expect(manager.getStatus(mcpServerKey('sdk', 'nope'))).toBe(
@@ -665,6 +712,8 @@ describe('McpManager listeners and catalog access', () => {
 });
 
 
+// 【補足】デーモンが「どのサーバーを担当するか」（reloadUserMcpServers の第 4 引数 connectOnly）を
+// 指定したときの振る舞い。対象外のサーバーを勝手に再接続せず、取り下げたサーバーは即座に外す。
 describe('targeted daemon ownership', () => {
   it('preserves a disconnected non-target without reconnecting it', async () => {
     const { manager } = createManager();
@@ -686,6 +735,8 @@ describe('targeted daemon ownership', () => {
     await manager.dispose();
   });
 
+  // 【補足】接続中・同キーの後続処理が保留中でも、取り下げ（空リスト + 空集合）は即座に反映され、
+  // 遅れて完了した接続はプールに戻ってこない。
   it('withdraws immediately while a connection and a same-key task are still pending', async () => {
     const { manager } = createManager();
     let finish!: (value: ReturnType<typeof createFakeClient>) => void;
@@ -708,6 +759,7 @@ describe('targeted daemon ownership', () => {
     expect(mocks.connectToMcpServer).toHaveBeenCalledTimes(1);
     await manager.dispose();
   });
+  // 【補足】ツール探索中に取り下げられたら、遅れて届いた探索結果をリスナーへ通知しない。
   it('does not publish a discovery result after its registration was withdrawn', async () => {
     const { manager } = createManager();
     let finish!: (tools: never[]) => void;
@@ -732,6 +784,8 @@ describe('targeted daemon ownership', () => {
     expect(tools).not.toHaveBeenCalled();
     await manager.dispose();
   });
+  // 【補足】同じキーの古い接続のクローズが終わるまで再接続を待つ（同じプロセスが二重に動かないため）が、
+  // 他のキー（b）の接続はその待ちに巻き込まれず先に進む。
   it('waits for the old same-key close before reconnecting, without blocking other keys', async () => {
     const { manager } = createManager();
     const a = reg('closing', 'managed-admin:a:1');

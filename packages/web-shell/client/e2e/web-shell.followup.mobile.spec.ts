@@ -14,6 +14,26 @@
 // textarea without submitting, matching desktop Tab. Ordinary prose keeps
 // the direct empty/prefix Send path; a model-completed slash command is first
 // filled for review and requires a second deliberate Send to submit.
+//
+// 日本語
+// タッチ操作でのフォローアップ提案（follow-up suggestion）の受け入れを検証する。
+// `mobile-chromium`（Pixel 7 エミュレーション）プロジェクトで実行され、さらに CDP による IME の
+// ケースと 5 万文字のタイミング計測ケースを除き、`@smoke` の grep で `*.mobile.spec.ts` を選ぶ
+// `mobile-webkit` プロジェクトでも実行される。
+// 入力欄（composer）はプレーンな textarea 実装（バックエンド）であり、どのバリエーションでも
+// 提案は入力欄の上に「タップできる 1 本のチップバー」として表示される。チップの内容がそのまま
+// ラベルであり、編集用キーの行にはフォローアップ専用のキーは置かれない。チップをタップすると
+// 送信はせずに textarea に提案文を入れる（デスクトップでの Tab キーと同じ）。通常の文章の提案は、
+// 入力が空または提案の先頭部分（prefix）のときに Send を押すとそのまま送信できる。一方、モデルが
+// 補完したスラッシュコマンド（/help など）はまず入力欄に入れて確認させ、もう一度意図的に Send を
+// 押して初めて実行される（誤ってコマンドを実行させないため）。
+//
+// 【補足】このファイルの役割: 上記のモバイル用フォローアップ提案 UI と、モバイル編集キー行
+// （カーソル上下左右・スラッシュ挿入・入力履歴・キーボードを閉じる・エディタ拡大）の挙動を検証する
+// Playwright E2E テスト。実アプリではなく e2e/composer-layout-harness.html（入力欄だけを描画する
+// ハーネス）を開き、daemon は ./utils/mockDaemon.ts でモックする。提案は daemon から SSE の
+// followup_suggestion イベントとして届く想定で、pushSuggestion() がそれを送り込む。
+// 多くのテストは最後に promptRequests() が 0 件であること（＝意図せず送信されていないこと）を確認する。
 
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import {
@@ -25,6 +45,8 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】テストで使う DOM セレクターと提案文の定数。data-web-shell-* 属性は Web Shell の
+// コンポーネントが E2E 用に付けている目印（CSS クラス名は変わりうるため属性で特定する）。
 const COMPOSER_TEXTAREA = 'textarea[data-web-shell-composer-editor]';
 const COMPOSER_SUBMIT = '[data-web-shell-composer-submit]';
 const FOLLOWUP_BAR = '[data-web-shell-mobile-followup]';
@@ -33,6 +55,7 @@ const FOLLOWUP_DISMISS = '[data-web-shell-mobile-followup-dismiss]';
 const SUGGESTION = 'run the tests';
 const ZH_SUGGESTION = '运行测试';
 
+// 【補足】モック daemon を baseURL 付きでインストールするだけの薄いラッパー。
 async function installScenario(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -43,6 +66,11 @@ async function installScenario(
   });
 }
 
+// 【補足】入力欄ハーネスを開き、SSE 接続が確立したら replayComplete（履歴再生完了）を送って
+// 「Loading...」が消えるまで待つ。composerVariant で入力欄の構成を切り替える:
+//   - 'simple' : 編集キー行なしの簡易構成
+//   - 'default': モバイル編集キー行（data-web-shell-mobile-editing-actions）あり
+// language に 'zh-CN' を渡すと簡体字中国語 UI で表示する。
 async function gotoHarness(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -64,6 +92,8 @@ async function gotoHarness(
   await expect(page.getByText('Loading...')).toHaveCount(0);
 }
 
+// 【補足】daemon から followup_suggestion イベントを SSE で送り、提案チップを表示させる。
+// promptId は提案がどのプロンプトに対するものかを示す ID（ここではダミー値）。
 async function pushSuggestion(
   daemon: MockDaemonController,
   sessionId: string,
@@ -80,6 +110,9 @@ async function pushSuggestion(
   });
 }
 
+// 【補足】記録された daemon へのリクエストのうち最初の 1 件の body を取り出す。
+// body はオブジェクトであることを検証した上で Record<string, unknown> として返す
+// （unknown は Java の Object に近く、使う前に型を確認する必要がある型）。
 function firstRequestBody(
   requests: readonly DaemonRequestRecord[],
 ): Record<string, unknown> {
@@ -90,6 +123,8 @@ function firstRequestBody(
   return request.body as Record<string, unknown>;
 }
 
+// 【補足】プロンプト送信リクエストの body.prompt（コンテンツブロックの配列）に、
+// { type: 'text', text } のブロックが含まれていることを検証する。
 function expectPromptBodyToContainText(
   body: Record<string, unknown>,
   text: string,
@@ -108,6 +143,8 @@ function expectPromptBodyToContainText(
   ).toBe(true);
 }
 
+// 【補足】基本動作: 提案チップをタップすると textarea に提案文が入りフォーカスされ、チップは消え、
+// この時点では送信されない。その後 Send をタップして初めて送信される。
 test('@smoke mobile suggestion bar fills the textarea without submitting', async ({
   page,
 }, testInfo) => {
@@ -126,6 +163,8 @@ test('@smoke mobile suggestion bar fills the textarea without submitting', async
   await expect(page.locator(FOLLOWUP_ACCEPT)).toHaveText(SUGGESTION);
   // Single surface: the bar carries the suggestion text; the textarea keeps
   // its ordinary placeholder instead of repeating it.
+  // 表示面は 1 つだけ: 提案文はチップバーが持ち、textarea は提案文を繰り返さずに通常の
+  // プレースホルダーのままにする。
   await expect(textarea).toHaveAttribute('placeholder', idlePlaceholder!);
   await expect(textarea).not.toHaveAttribute('placeholder', SUGGESTION);
   await expect(send).toBeEnabled();
@@ -146,6 +185,7 @@ test('@smoke mobile suggestion bar fills the textarea without submitting', async
   await expect(textarea).toHaveValue('');
 });
 
+// 【補足】提案を閉じる（dismiss）と、チップが消え、入力欄は空、Send は無効のままで送信もされない。
 test('@smoke mobile suggestion dismiss clears the placeholder and send', async ({
   page,
 }, testInfo) => {
@@ -164,6 +204,7 @@ test('@smoke mobile suggestion dismiss clears the placeholder and send', async (
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】入力が空で提案が表示されているときに Send を押すと、提案文がそのまま送信される。
 test('@smoke mobile empty send submits the visible suggestion directly', async ({
   page,
 }, testInfo) => {
@@ -181,6 +222,7 @@ test('@smoke mobile empty send submits the visible suggestion directly', async (
   await expect(page.locator(COMPOSER_TEXTAREA)).toHaveValue('');
 });
 
+// 【補足】提案と無関係な文字を入力するとチップは消え、Send では入力した文章（提案ではない）が送信される。
 test('@smoke mobile typing hides the suggestion bar and sends the draft', async ({
   page,
 }, testInfo) => {
@@ -200,6 +242,8 @@ test('@smoke mobile typing hides the suggestion bar and sends the draft', async 
   );
 });
 
+// 【補足】提案の先頭部分（'run'）を入力した場合、チップは消えるが補完は保持され、
+// Send では提案文全体（'run the tests'）が送信される。
 test('@smoke mobile prefix typing keeps the send completion without the bar', async ({
   page,
 }, testInfo) => {
@@ -219,6 +263,8 @@ test('@smoke mobile prefix typing keeps the send completion without the bar', as
   );
 });
 
+// 【補足】'default' 構成では編集キー行が表示されるが、そこに提案用の受け入れ／閉じる／「Fill in」ボタンは
+// 置かれず、提案の受け入れはチップバーだけが担うことを検証する。
 test('@smoke mobile editing row carries no follow-up key while the chip bar accepts', async ({
   page,
 }, testInfo) => {
@@ -247,6 +293,8 @@ test('@smoke mobile editing row carries no follow-up key while the chip bar acce
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】スラッシュコマンド（/help）の提案では、空の状態で Send を押してもまず入力欄に入るだけで
+// Help ダイアログは開かない。もう一度 Send を押すと実行される（2 段階の確認）。
 test('@smoke mobile slash-suggestion empty Send first fills without submitting', async ({
   page,
 }, testInfo) => {
@@ -268,6 +316,8 @@ test('@smoke mobile slash-suggestion empty Send first fills without submitting',
   await expect(page.getByRole('dialog', { name: 'Help' })).toBeVisible();
 });
 
+// 【補足】'/he' まで入力してカーソルを末尾に置いた状態で Send を押すと、'/he' の後ろに追記するのではなく
+// '/help' に置き換わる（'/he/help' のような誤入力にならない）。実行は 2 回目の Send で行う。
 test('@smoke mobile slash-prefix Send replaces the draft instead of appending', async ({
   page,
 }, testInfo) => {
@@ -291,6 +341,7 @@ test('@smoke mobile slash-prefix Send replaces the draft instead of appending', 
   await expect(page.getByRole('dialog', { name: 'Help' })).toBeVisible();
 });
 
+// 【補足】ユーザー自身が '/help' を最後まで入力した場合は確認不要で、1 回目の Send で実行される。
 test('@smoke mobile a fully typed slash command keeps direct Send', async ({
   page,
 }, testInfo) => {
@@ -307,6 +358,8 @@ test('@smoke mobile a fully typed slash command keeps direct Send', async ({
   await expect(page.getByRole('dialog', { name: 'Help' })).toBeVisible();
 });
 
+// 【補足】スラッシュコマンド提案が表示された状態で別セッションへ移動すると、提案は破棄され、
+// 入力欄は空で Send は無効、何も送信されないことを検証する（提案が他セッションに持ち越されない）。
 test('@smoke mobile switching sessions clears a pending slash suggestion without submitting', async ({
   page,
 }, testInfo) => {
@@ -332,6 +385,9 @@ test('@smoke mobile switching sessions clears a pending slash suggestion without
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】編集キー行のカーソル上下右キーで textarea のカーソル（caret）位置が動くことを検証する。
+// 'aa\nbbb\ncc'（9 文字）の末尾 9 から上へ → 5（bbb 行の同じ列）、下へ → 9 に戻る、
+// 位置 1 から右へ → 2。後半はチップ表示中の編集キー行のスクリーンショットを撮る。
 test('@smoke mobile editing-row direction keys move the caret', async ({
   page,
 }, testInfo) => {
@@ -352,11 +408,15 @@ test('@smoke mobile editing-row direction keys move the caret', async ({
   expect(await caret()).toBe(2);
   expect(daemon.promptRequests()).toHaveLength(0);
   // The chip bar only renders with an empty draft (single-surface rule).
+  // チップバーは入力が空のときだけ描画される（表示面は 1 つというルール）。
   await textarea.fill('');
   await pushSuggestion(daemon, scenario.sessionId);
   await expect(page.locator(FOLLOWUP_BAR)).toBeVisible();
   // Evidence shots share one focus state: unfocused. The hide-keyboard slot
   // remains reserved but its button is hidden and disabled, with no hover tile.
+  // 証跡用スクリーンショットはすべて同じフォーカス状態（フォーカスなし）で撮る。
+  // 「キーボードを閉じる」ボタンの枠は確保されたままだが、ボタン自体は非表示かつ無効で、
+  // ホバー時の背景タイルも出ない。
   await textarea.evaluate((el) => el.blur());
   await page.mouse.move(0, 0);
   await expect(
@@ -367,6 +427,12 @@ test('@smoke mobile editing-row direction keys move the caret', async ({
   });
 });
 
+// 【補足】画面幅 240〜390px の各サイズで、編集キー行のボタンが 1 行に収まり、末尾の「Expand editor」が
+// 右端にあり、各ボタンが最小幅・高さ 36px を満たし、上下 4px の拡張タップ領域も実際に当たることを検証する。
+// keyboardVisible=false（フォーカスなし）では「Hide keyboard」の位置に非表示・無効のプレースホルダー
+// ボタンを置いて行の高さが変わらないようにし、true（フォーカスあり）では実ボタンが表示される。
+// 横スクロールが発生していない（scrollWidth === 画面幅）ことと、同じ幅での行の高さが状態によらず
+// 一定であること（heightByWidth）も確認する。
 test('@smoke mobile editing controls keep the keyboard and expand tail right aligned', async ({
   page,
 }, testInfo) => {
@@ -397,6 +463,8 @@ test('@smoke mobile editing controls keep the keyboard and expand tail right ali
             }
             // Same floors as the composer spec: 24px at 240px, 26px through
             // the compact tier, 34px from 320px up.
+            // composer の spec と同じ最小幅: 幅 240px 以下で 24px、コンパクト段階では 26px、
+            // 320px 以上では 34px。
             const buttonMinWidth =
               window.innerWidth <= 240
                 ? 24
@@ -415,6 +483,8 @@ test('@smoke mobile editing controls keep the keyboard and expand tail right ali
             }
             // The compact row's visual height is 36px with a transparent
             // ::before extending the vertical tap target back to 44px.
+            // コンパクトな行の見た目の高さは 36px だが、透明な ::before 疑似要素で上下に広げ、
+            // タップ可能領域を 44px に戻している。
             const keyboardTarget = placeholder?.getBoundingClientRect();
             if (
               !hasKeyboard &&
@@ -443,6 +513,7 @@ test('@smoke mobile editing controls keep the keyboard and expand tail right ali
             const expand = rects.at(-1)!;
             const expandRight = expand.x + expand.width;
             // All seven stay strictly on one compact row; the tail never wraps.
+            // 7 つのボタンはすべて 1 行のコンパクトな行に収まり、末尾のボタンが折り返すことはない。
             const groupBounds = group.getBoundingClientRect();
             if (
               !rects.every(
@@ -459,6 +530,8 @@ test('@smoke mobile editing controls keep the keyboard and expand tail right ali
             }
             // Geometry declarations alone do not prove hit-testability.
             // The 4px band must resolve to the actual key above and below.
+            // 寸法の宣言だけではタップで当たる（hit-test される）ことの証明にならない。
+            // 上下 4px の帯の位置を elementFromPoint() で調べ、実際のキーに当たることを確認する。
             if (
               !buttons.every((button) => {
                 const rect = button.getBoundingClientRect();
@@ -512,6 +585,7 @@ test('@smoke mobile editing controls keep the keyboard and expand tail right ali
   ).toHaveCount(0);
 });
 
+// 【補足】提案が表示されている間は右キーのラベルが「Accept suggestion」に変わり、タップで提案を受け入れる。
 test('@smoke mobile right key accepts the visible suggestion', async ({
   page,
 }, testInfo) => {
@@ -541,6 +615,8 @@ test('@smoke mobile right key label and accept stay in sync on a typed prefix', 
   await textarea.fill('run');
   // The chip hides on a non-empty draft, but the right key still accepts the
   // completion, so its label must announce the accept, not caret movement.
+  // 入力が空でないとチップは隠れるが、右キーは引き続き補完を受け入れる。そのため右キーの
+  // ラベル（aria-label）はカーソル移動ではなく「提案を受け入れる」ことを読み上げなければならない。
   await expect(page.locator(FOLLOWUP_BAR)).toHaveCount(0);
   const rightKey = page.locator('[data-web-shell-mobile-caret-right]');
   await expect(rightKey).toHaveAttribute('aria-label', 'Accept suggestion');
@@ -549,6 +625,10 @@ test('@smoke mobile right key label and accept stay in sync on a typed prefix', 
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】右キーは書記素（grapheme、見た目上の 1 文字）単位で移動することを検証する。
+// JavaScript の文字列は UTF-16 なので、'😀' は 2 コード単位（サロゲートペア）、家族絵文字
+// '👨‍👩‍👧‍👦' は ZWJ で連結された 11 コード単位になる。途中で止まると絵文字が壊れるため、
+// 右キー後にスラッシュを挿入しても絵文字がそのまま残ることも確認する。
 test('@smoke mobile right key steps whole graphemes and slash keeps emoji intact', async ({
   page,
 }, testInfo) => {
@@ -572,6 +652,8 @@ test('@smoke mobile right key steps whole graphemes and slash keeps emoji intact
   await page.locator('[data-web-shell-mobile-insert-slash]').tap();
   await expect(textarea).toHaveValue(`A${family}/B`);
   // Native parity: ArrowRight from the same caret also lands after the pair.
+  // ネイティブとの一致: 同じカーソル位置から物理キーの ArrowRight を押しても、
+  // サロゲートペア（絵文字）の後ろに移動する。
   await textarea.fill('A😀B');
   await textarea.evaluate((el) => el.setSelectionRange(1, 1));
   await textarea.focus();
@@ -580,6 +662,8 @@ test('@smoke mobile right key steps whole graphemes and slash keeps emoji intact
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】150 文字の 1 行（画面上では自動折り返しされる）で、タッチの上下キーの移動先が
+// 物理キー ArrowUp / ArrowDown と同じ位置になることを検証する（論理行ではなく表示上の行で移動する）。
 test('@smoke mobile vertical keys follow soft-wrapped lines like the native arrows', async ({
   page,
 }, testInfo) => {
@@ -608,6 +692,9 @@ test('@smoke mobile vertical keys follow soft-wrapped lines like the native arro
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】折り返された行の末尾へ上移動するとき、カーソルが絵文字のサロゲートペアの間（位置 1）に
+// 入らず位置 2 に止まることを検証する。スラッシュ挿入後の文字列に、対になっていない上位／下位
+// サロゲート（壊れた文字）がないことを正規表現で確認している。
 test('@smoke mobile up-move to a wrapped line end keeps the emoji whole', async ({
   page,
 }, testInfo) => {
@@ -630,6 +717,7 @@ test('@smoke mobile up-move to a wrapped line end keeps the emoji whole', async 
   expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(value)).toBe(false);
   expect(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value)).toBe(false);
   // Native parity for the same up-move.
+  // 同じ上方向移動について、ネイティブの矢印キーと結果が一致することを確認する。
   await textarea.fill(draft);
   await textarea.evaluate((el) => el.setSelectionRange(6, 6));
   await textarea.focus();
@@ -640,6 +728,8 @@ test('@smoke mobile up-move to a wrapped line end keeps the emoji whole', async 
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】上下移動では「希望列（preferred column）」を覚えておくのが一般的だが、左右に移動した後は
+// その記憶をリセットすべき。位置 1 → 右で 2 → 下で 6（def 行の列 2）になり、古い列 1 に戻らないことを確認する。
 test('@smoke mobile down after a horizontal move does not restore the old column', async ({
   page,
 }, testInfo) => {
@@ -660,6 +750,10 @@ test('@smoke mobile down after a horizontal move does not restore the old column
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】5 万文字の入力でもキー操作が 200ms 未満で完了することを検証する（性能テスト）。
+// カーソルの表示位置を求めるために入力欄の「ミラー要素」（同じスタイルの不可視 div）を使うが、
+// 入力全体を毎回計測すると遅くなるため、計測範囲を限定・キャッシュしていることを確かめる。
+// タイミング依存のため @smoke ではなく mobile-chromium のみで実行される。
 test('mobile keys stay responsive on a 50k draft without full-draft measurement', async ({
   page,
 }, testInfo) => {
@@ -684,10 +778,13 @@ test('mobile keys stay responsive on a 50k draft without full-draft measurement'
   ).toBe(1);
   expect(await timeClick('[data-web-shell-mobile-caret-up]')).toBeLessThan(200);
   // Cached-mirror repeat is cheaper still.
+  // キャッシュ済みのミラー要素を使う 2 回目はさらに軽い。
   expect(await timeClick('[data-web-shell-mobile-caret-up]')).toBeLessThan(200);
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】連続した上下移動では希望列を保持する: 'cccc' の列 4 から上 → 'bb' の末尾 7（短い行なので詰まる）
+// → さらに上 → 'aaaa' の列 4（希望列に復帰）。下方向も同様に 7 → 12 と戻ることを確認する。
 test('@smoke mobile vertical run holds the preferred column through short lines', async ({
   page,
 }, testInfo) => {
@@ -712,6 +809,8 @@ test('@smoke mobile vertical run holds the preferred column through short lines'
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】40 行の長い入力で、上キーを 15 回押すとカーソル行が見える範囲に入るよう textarea が
+// スクロールすることを検証する（カーソルが画面外に消えたままにならない）。
 test('@smoke mobile caret keys scroll long drafts back into the visible window', async ({
   page,
 }, testInfo) => {
@@ -746,6 +845,8 @@ test('@smoke mobile caret keys scroll long drafts back into the visible window',
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】フォーカスのない状態で提案を閉じても入力欄にフォーカスが移らない（ソフトウェアキーボードが
+// 不意に開かない）ことを検証する。
 test('@smoke mobile dismiss does not focus the empty composer', async ({
   page,
 }, testInfo) => {
@@ -765,6 +866,8 @@ test('@smoke mobile dismiss does not focus the empty composer', async ({
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】「Expand editor」で拡大エディタ（ダイアログ）を開くと、そこでは提案文がプレースホルダーと
+// aria-label に表示される。文字を入力すると提案のプレースホルダーは消える。
 test('@smoke mobile expanded dialog keeps the suggestion on its placeholder', async ({
   page,
 }, testInfo) => {
@@ -787,6 +890,8 @@ test('@smoke mobile expanded dialog keeps the suggestion on its placeholder', as
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】カーソル位置計測用のミラー要素（data-web-shell-caret-mirror）が操作のたびに増え続けず
+// 常に 1 個で、入力を空にすると破棄される（メモリ・DOM のリーク防止）ことを検証する。
 test('@smoke mobile mirror does not accumulate and is discarded on clear', async ({
   page,
 }, testInfo) => {
@@ -810,6 +915,8 @@ test('@smoke mobile mirror does not accumulate and is discarded on clear', async
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】下の行が空行の場合、下キーでその空行（位置 5）に止まり、さらに下で次の行（位置 9）へ
+// 進めることを検証する（空行を飛ばしたり止まり続けたりしない）。
 test('@smoke mobile down lands on an empty next line and continues', async ({
   page,
 }, testInfo) => {
@@ -833,6 +940,8 @@ test('@smoke mobile down lands on an empty next line and continues', async ({
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】折り返し境界をまたぐ上キーの連打で、カーソル位置の推移がネイティブの ArrowUp と
+// 同じ（[3, 0, 0]）になることを検証する。
 test('@smoke mobile repeated up crosses a wrap boundary like native arrows', async ({
   page,
 }, testInfo) => {
@@ -862,6 +971,7 @@ test('@smoke mobile repeated up crosses a wrap boundary like native arrows', asy
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】拡大・カーソル・閉じるの各アイコン（SVG）が同じ 18px × 18px であること（見た目の統一）を検証する。
 test('@smoke mobile caret and dismiss icons share the 18px sibling geometry', async ({
   page,
 }, testInfo) => {
@@ -891,6 +1001,9 @@ test('@smoke mobile caret and dismiss icons share the 18px sibling geometry', as
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】IME（日本語・中国語入力などの変換）で未確定文字列を入力中は、カーソルキーやスラッシュ挿入が
+// 何もしない（変換中の文字列を壊さない）ことを検証する。Chrome DevTools Protocol（CDP）の
+// Input.imeSetComposition で変換中状態を作るため Chromium 専用。変換を解除した後は通常どおり動く。
 test('mobile caret keys yield to an active IME composition', async ({
   page,
 }, testInfo) => {
@@ -937,6 +1050,7 @@ test('mobile caret keys yield to an active IME composition', async ({
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】スラッシュキーは単に '/' を 1 文字挿入するだけで、コマンド実行や送信は行わない。
 test('@smoke mobile slash key inserts a literal slash', async ({
   page,
 }, testInfo) => {
@@ -949,6 +1063,8 @@ test('@smoke mobile slash key inserts a literal slash', async ({
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】簡体字中国語 UI でも提案チップが表示され、閉じるボタンの aria-label が翻訳されている
+// （'忽略建议' = 提案を無視）ことを検証する。
 test('@smoke mobile follow-up bar renders in Simplified Chinese', async ({
   page,
 }, testInfo) => {
@@ -974,6 +1090,9 @@ test('@smoke mobile follow-up bar renders in Simplified Chinese', async ({
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】簡体字中国語 UI の 'default' 構成で、編集キー行のラベルが翻訳されている
+// （'光标上移' = カーソルを上へ、'插入斜杠' = スラッシュを挿入、'收起键盘' = キーボードを閉じる）こと、
+// 提案の受け入れはチップバーで行えることを検証する。
 test('@smoke mobile chip bar accepts in Simplified Chinese with caret keys only', async ({
   page,
 }, testInfo) => {
@@ -995,6 +1114,7 @@ test('@smoke mobile chip bar accepts in Simplified Chinese with caret keys only'
   ).toHaveAttribute('aria-label', '插入斜杠');
   await expect(textarea).toHaveAttribute('placeholder', idlePlaceholder!);
   // Same unfocused evidence state as the English key-row shot.
+  // 英語版のキー行スクリーンショットと同じく、フォーカスなしの状態で撮影する。
   await expect(
     page.getByRole('button', { name: '收起键盘', exact: true }),
   ).toHaveCount(0);

@@ -10,8 +10,22 @@ import { runLogger } from '../utils/runLogger.js';
 import type { Message } from '../protocol/transcript/message.js';
 import type { SessionCreditsSnapshot } from './session-state-usage.js';
 
+// 【補足】このファイルの役割: 対話セッション中の統計（モデル別のリクエスト数・トークン数・レイテンシ、
+// ツール呼び出しの成否・承認内訳、追加/削除行数、クレジット）をメモリ上で集計し、UI に通知する。
+// - シングルトン sessionStatsService（ファイル末尾）として共有される。EventEmitter を継承しており、
+//   'update' / 'clear' イベントで購読者（packages/harness/cli/src/ui/contexts/SessionContext.tsx、
+//   packages/harness/cli/src/ui/components/StatusLineDefault.tsx など）に変化を伝える。
+// - 書き込み元: ツール完了時は packages/harness/core/src/tool-executor/streaming/streaming-tool-executor.ts、
+//   クレジットは ./session-state-usage.ts、セッション再開時は
+//   packages/harness/cli/src/ui/hooks/useSessionResume.ts が hydrateFromMessages() で再構築する。
+// - 集計は表示専用（/stats 画面など）で、課金や永続化の正本ではない。
+
 /**
  * How a tool call was resolved by the user. Kept for the session-stats views.
+ *
+ * 日本語
+ * ツール呼び出しをユーザーがどう処理したか（承認・拒否・修正・自動承認）。セッション統計の表示用に残している。
+ * 【補足】TypeScript の文字列 enum。Java の enum と違い、各メンバーは指定した文字列値そのものになる。
  */
 export enum ToolCallDecision {
   ACCEPT = 'accept',
@@ -20,7 +34,9 @@ export enum ToolCallDecision {
   AUTO_ACCEPT = 'auto_accept',
 }
 
-/** Who issued an LLM request; only used to bucket local session stats. */
+/** Who issued an LLM request; only used to bucket local session stats. （LLM リクエストの発行元。ローカルのセッション統計を分類するためだけに使う） */
+// 【補足】MAIN = メインエージェント、SUBAGENT = サブエージェント、UTILITY_* = 圧縮・要約・ループ検出など
+// 補助目的の内部呼び出し。
 export enum LlmRole {
   MAIN = 'main',
   SUBAGENT = 'subagent',
@@ -34,6 +50,7 @@ export enum LlmRole {
   UTILITY_FAST_ACK_HELPER = 'utility_fast_ack_helper',
 }
 
+// 【補足】リクエストの終了状態（文字列リテラルのユニオン型。Java なら enum で表すところ）。
 export type ModelRequestStatus = 'success' | 'error' | 'abort';
 
 export interface ModelRequestTokenUsage {
@@ -48,6 +65,7 @@ export interface ModelRequestTokenUsage {
   billable?: boolean;
 }
 
+// 【補足】1 回のモデルリクエストの結果（recordModelRequest() に渡す）。
 export interface UiModelRequestResult {
   model: string;
   durationMs: number;
@@ -68,6 +86,9 @@ export interface ToolCallStats {
   };
 }
 
+// 【補足】トークン集計のフィールドは Gemini 系の命名を引き継いでいる【推測】:
+// prompt = 入力トークン、candidates = 出力トークン、cached = キャッシュ読み込み分、thoughts = 思考（thinking）トークン、
+// input = prompt から cached を引いた「実際に新規に処理された入力」。
 export interface RoleStats {
   totalRequests: number;
   totalErrors: number;
@@ -101,6 +122,7 @@ export interface ModelStats {
   roles: Partial<Record<LlmRole, RoleStats>>;
 }
 
+// 【補足】セッション全体の統計。models はモデル名ごと、tools はツール全体＋ツール名ごと、files は行数の増減。
 export interface SessionStats {
   models: Record<string, ModelStats>;
   tools: {
@@ -161,6 +183,8 @@ const createInitialStats = (): SessionStats => ({
   },
 });
 
+// 【補足】`#stats` のような # 付きフィールドは JavaScript のネイティブ private フィールド（実行時にも
+// 外部から見えない）。TypeScript の private キーワード（コンパイル時のみのチェック）より厳格。
 export class SessionStatsService extends EventEmitter {
   #stats: SessionStats = createInitialStats();
   #lastPromptTokenCount = 0;
@@ -171,6 +195,8 @@ export class SessionStatsService extends EventEmitter {
     byModel: {},
   };
 
+  // 【補足】'update' イベントを発火する。emit() を使わず rawListeners を 1 つずつ try/catch で呼ぶのは、
+  // UI 側のリスナーが例外を投げても、統計を記録した側（エージェントループ）にエラーが伝播しないようにするため。
   private emitUpdate(): void {
     const update = {
       stats: this.#stats,
@@ -192,6 +218,7 @@ export class SessionStatsService extends EventEmitter {
       runLogger.warn('[session-stats] Update listener failed', error);
     } catch {
       // UI observers and diagnostic logging must not affect the agent loop.
+      // UI の監視者や診断ログ出力がエージェントループに影響してはならない（ログ出力の失敗も握りつぶす）。
     }
   }
 
@@ -199,6 +226,13 @@ export class SessionStatsService extends EventEmitter {
    * Records terminal model-request stats for the interactive session UI.
    * Reported separately by the model-request caller.
    * Aborted requests contribute their elapsed time, but not errors or tokens.
+   *
+   * 日本語
+   * 対話セッション UI 向けに、完了したモデルリクエストの統計を記録する。
+   * モデルリクエストの呼び出し側から別途報告される。
+   * 中断（abort）されたリクエストは経過時間には加算するが、エラー数やトークン数には加算しない。
+   *
+   * 【補足】totalTokens が無ければ 入力+出力+思考 の和で代用する。input は prompt-cached を毎回再計算する。
    */
   recordModelRequest(result: UiModelRequestResult): void {
     const modelStats = this.getOrCreateModelStats(result.model);
@@ -234,6 +268,13 @@ export class SessionStatsService extends EventEmitter {
    * Fed by the streaming executor's terminal-call observer so tool counts,
    * durations, decisions and code deltas stay live within a session. Resumed
    * sessions rebuild the same fields from transcript messages instead.
+   *
+   * 日本語
+   * 対話セッション UI 向けに、完了したツール呼び出しを記録する。
+   *
+   * ストリーミング実行器（streaming executor）の「呼び出し完了」オブザーバーから供給され、
+   * セッション中はツール回数・所要時間・承認内訳・コードの増減が随時反映される。
+   * 再開したセッションでは、代わりにトランスクリプトのメッセージから同じフィールドを再構築する。
    */
   recordToolCall(entry: {
     name: string;
@@ -284,6 +325,8 @@ export class SessionStatsService extends EventEmitter {
 
     // Live calls only: hydrateFromMessages() rebuilds counts from the
     // transcript on resume and clears first, so the two never overlap.
+    // 実行中の呼び出しのみが対象: 再開時は hydrateFromMessages() が先にクリアしてから
+    // トランスクリプトで数え直すので、二重に数えることはない。
     if (entry.linesAdded !== undefined) {
       files.totalLinesAdded += entry.linesAdded;
     }
@@ -294,6 +337,7 @@ export class SessionStatsService extends EventEmitter {
     this.emitUpdate();
   }
 
+  // 【補足】内部オブジェクトをそのまま返す（コピーしない）。呼び出し側は読み取り専用として扱う前提。
   getStats(): SessionStats {
     return this.#stats;
   }
@@ -302,6 +346,8 @@ export class SessionStatsService extends EventEmitter {
     return this.#lastPromptTokenCount;
   }
 
+  // 【補足】クレジット集計のコピーを返す。`true as const` はリテラル型 true として扱わせる指定
+  // （historyIncomplete の型が `true` 限定のため、boolean に広がらないようにする）。
   getSessionCreditsSnapshot(): SessionCreditsSnapshot {
     return {
       observed: this.#sessionCredits.observed,
@@ -322,6 +368,7 @@ export class SessionStatsService extends EventEmitter {
     return this.#sessionCreditsSessionId;
   }
 
+  // 【補足】./session-state-usage.ts から呼ばれ、どのセッションのクレジットかと値を差し替えて通知する。
   setSessionCreditsSnapshot(
     sessionId: string,
     snapshot: SessionCreditsSnapshot,
@@ -348,6 +395,8 @@ export class SessionStatsService extends EventEmitter {
     this.emitUpdate();
   }
 
+  // 【補足】統計をリセットする（新規セッション開始・セッション切り替え時）。クレジットは別セッションへ
+  // 切り替わる場合だけリセットし、同じセッションならそのまま残す（クレジットは別経路で管理されているため）。
   clear(newSessionId?: string): void {
     this.#stats = createInitialStats();
     this.#lastPromptTokenCount = 0;
@@ -363,6 +412,11 @@ export class SessionStatsService extends EventEmitter {
     this.emitUpdate();
   }
 
+  // 【補足】セッション再開時に、トランスクリプトのメッセージ列から統計を作り直す。
+  // 1. assistant メッセージ: モデル別リクエスト数・トークン数を加算し、含まれる tool_use を
+  //    「結果待ち」として id → ツール名で記録
+  // 2. user メッセージ内の tool_result: 対応する tool_use のツール名を引き、成功/失敗を加算
+  // 所要時間・承認内訳・行数の増減はトランスクリプトから復元できないので 0 のまま。
   hydrateFromMessages(sessionId: string, messages: readonly Message[]) {
     this.clear(sessionId);
 
@@ -370,6 +424,12 @@ export class SessionStatsService extends EventEmitter {
     // size, not the session-cumulative sum. Otherwise resume after several
     // turns (or after a /compact) would surface a much larger value than the
     // window actually holds, falsely tripping `atBlockingLimit`.
+    //
+    // 日本語
+    // 「現在のコンテキストウィンドウ」のサイズとしては、セッション累計ではなく最後の assistant ターンの
+    // トークン数を追跡する。そうしないと、何ターンも経た後（あるいは /compact 後）に再開した際、
+    // ウィンドウが実際に保持している量よりずっと大きな値が出てしまい、誤って `atBlockingLimit`
+    // （コンテキスト上限到達によるブロック）を発動させてしまう。
     let latestContextTokens = 0;
     const pendingToolNames = new Map<string, string>();
 
@@ -450,6 +510,9 @@ export class SessionStatsService extends EventEmitter {
     this.emitUpdate();
   }
 
+  // 【補足】モデル名ごとの統計を取得（無ければ作成）。通常の代入でなく Object.defineProperty を使うのは、
+  // モデル名が '__proto__' のような特殊なキーだった場合にプロトタイプ汚染（prototype pollution）を
+  // 起こさないため【推測】。Object.hasOwn も継承プロパティを無視して判定するため。
   private getOrCreateModelStats(modelName: string): ModelStats {
     if (!Object.hasOwn(this.#stats.models, modelName)) {
       Object.defineProperty(this.#stats.models, modelName, {
@@ -464,4 +527,5 @@ export class SessionStatsService extends EventEmitter {
 
 }
 
+// 【補足】プロセス全体で共有するシングルトンインスタンス。
 export const sessionStatsService = new SessionStatsService();

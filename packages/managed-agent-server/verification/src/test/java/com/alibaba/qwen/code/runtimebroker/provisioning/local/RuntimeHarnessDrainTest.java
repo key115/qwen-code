@@ -53,11 +53,26 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+// 【補足】このファイルの役割: Harness Session（エージェントの会話セッション）を閉じるときの「drain（排出）」処理を、
+// RuntimeBrokerService と JDBC リポジトリ（既定は H2 インメモリ DB）を組み合わせて検証するテスト。
+// drain の大まかな流れ（RuntimeBrokerService.requestHarnessDrain / drainHarnessSession / release）:
+// 1. requestHarnessDrain で「この Harness Session には新しい Runtime/Session を受け付けない」フェンス
+//    （fence: 柵）を DB に記録する（Broker 再起動後も有効）
+// 2. 元のワーカーに紐付く Runtime Session を release する。ワーカーが消えている場合は、
+//    プロビジョナーの stopDrained で「書き込みが止まった」証明（RuntimeDrainReceipt）を得てから片付ける
+// 3. binding を RELEASED にし、受領証を DB に保存する
+// 重要な原則: drain の途中で新しいワーカーを起動（provision）したり、現在の認可/マウント情報を再解決したり、
+// 不確かな証拠で Session を解放したりしてはならない（データ消失や二重書き込みにつながるため）。
+// プロビジョナーとトランスポートは下部のフェイク Provider / Transport で置き換え、呼び出し回数
+// （stops / observations / provisions / releases / acquires / attestations）で余計な操作が無いことを確認する。
+// RuntimeHarnessDrainMySqlIT がこのクラスを継承し、同じテストを実際の MySQL で実行する（createSource() を上書き）。
 public class RuntimeHarnessDrainTest {
     private final javax.sql.DataSource source;
     private final RuntimeBindingRepository bindings;
     private final RuntimeSessionRepository sessions;
     private final ToolExecutionRepository executions;
+    // 【補足】request は Session 分離（isolationKey=harness）の要求、shared は Workspace 分離で
+    // 複数の Harness Session が共有し得るワーカーの要求。
     private final RuntimeScope scope = new RuntimeScope("tenant", "workspace", "1", "/workspace",
             WorkspaceExecutionProfile.CAPABILITY_DIGEST, "session");
     private final RuntimeProvisionRequest request = new RuntimeProvisionRequest(scope, "harness", "local-process", "storage");
@@ -67,6 +82,8 @@ public class RuntimeHarnessDrainTest {
     private final Provider provisioner = new Provider();
     private final Transport transport = new Transport();
 
+    // 【補足】コンストラクタで DataSource を作る（JUnit はテストメソッドごとに新しいインスタンスを作るので、
+    // テストごとに独立した DB になる）。サブクラスは createSource() を上書きして DB を差し替えられる。
     public RuntimeHarnessDrainTest() {
         this.source = createSource();
         bindings = new JdbcRuntimeBindingRepository(source, new AesGcmSecretProtector("test", new byte[32]));
@@ -78,6 +95,9 @@ public class RuntimeHarnessDrainTest {
         return source();
     }
 
+    // 【補足】ma_session_head テーブルの upsert（無ければ挿入・あれば更新）が、値が変わったときだけ gmt_modified
+    // （更新時刻）を進めることを確認する。同じ値での再実行や重複した drain 要求で更新時刻が変わらないこと。
+    // 更新時刻を 1 に書き換えてから操作し、変化の有無で判定している。
     @Test
     void lifecycleUpsertsAdvanceModificationTimeOnlyWhenValuesChange() throws Exception {
         RuntimeBrokerTestAccess.transaction(source, connection -> {
@@ -122,6 +142,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】ストレージのフェンス（移行などのため、そのストレージへの新規受付を止める印）の upsert で:
+    // 作成時刻（gmt_create）は保たれ、実際に値が変わったときだけ更新時刻が進む。
+    // 同じ操作 ID での再要求や、別の操作 ID による競合（拒否される）では更新時刻が変わらない。
     @Test
     void storageFenceUpsertPreservesCreationTimeAndRejectedOrRepeatedModificationTime() throws Exception {
         bindings.requestStorageFence("tenant", "storage", "migration");
@@ -151,6 +174,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】binding が READY になった後でも、ストレージがフェンスされたら新しい Session の受付を
+    // 409 workspace_migrating で拒否する。既に受け付けた Session や binding の状態・世代は変えない。
     @Test
     void storageFenceBlocksLateSessionAdmissionAfterBindingReady() {
         RuntimeBindingRepository registry = bindings;
@@ -176,6 +201,9 @@ public class RuntimeHarnessDrainTest {
         assertFalse(registry.isHarnessDraining("tenant", "harness"));
     }
 
+    // 【補足】drain フェンスが DB に永続化され、新しいリポジトリ（Broker 再起動を模擬）からも見えること、
+    // テナント ID は大文字小文字を区別すること、フェンス後の binding 作成・Session 受付・warm（遅れて届いた起動要求）が
+    // runtime_admission_closed などで拒否されることを確認する。ワーカーの停止や観測は一切行わない。
     @Test
     void fenceSurvivesRestartAndBlocksLateWarmAndAdmissions() throws Exception {
         var binding = ready();
@@ -199,6 +227,11 @@ public class RuntimeHarnessDrainTest {
         assertEquals(1, restored.findByHarnessSession("tenant", "harness", null, 50).size());
     }
 
+    // 【補足】drain の正常系。2 つの Session を持つ binding を drain すると:
+    // 1. Session はすべて release され（transport.releases=2）、binding は DRAINING になる
+    // 2. stopDrained の完了（受領証）を待ってから binding を RELEASED にし、受領証を保存する（喪失証拠は無し）
+    // 3. もう一度 drain しても停止は 1 回だけ（冪等）
+    // service() はスコープ解決が必ず失敗するので、drain がスコープ（現在の認可/マウント）を解決しないことも保証される。
     @Test
     void releasesAllOriginalSessionsWithoutScopeResolutionAndPersistsStop() throws Exception {
         var binding = ready();
@@ -225,6 +258,7 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】Runtime が一度も作られていない Harness Session の drain は、何も起動・停止・解放せずに完了する。
     @Test
     void noRuntimeCloseDoesNotProvisionAnything() throws Exception {
         try (var service = service()) {
@@ -235,6 +269,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】再起動後の Broker（restoredService: スコープ解決を禁止）が、drain 中に元の生きているワーカー上の Session を
+    // release できることを確認する。ワーカーを 1 回観測して同一性を確かめるだけで、再 attest・再 acquire・
+    // 新規 provision・停止はしない。binding の識別情報も変わらない。
     @ParameterizedTest
     @ValueSource(strings = {"READY", "ACQUIRING", "RELEASING"})
     void restartedBrokerReleasesOriginalLiveSessionDuringDrain(String state) throws Exception {
@@ -255,6 +292,12 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】release の応答が失われた（1 回目は失敗）後の再試行を、release 経由（detach=true）と drain 経由の両方で確認する。
+    // 1. 1 回目: Session は RELEASING のまま、受領証なし、停止なし
+    // 2. 再試行時にワーカーが消えていた（NOT_FOUND + JOURNAL_LOST の証拠）→ 再観測し、stopDrained で停止証明を待つ
+    //    （それまで Session は RELEASING のまま）
+    // 3. 停止証明が得られたら binding を RELEASED にし、世代・seed・ハンドル・lease は元のまま保存される
+    // 4. 以降の release / drain は追加の停止・解放を行わない。ワーカーの再起動も一度もしない
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void failedAdoptedReleaseReobservesTheOriginalWorkerWithoutRestart(boolean detach) throws Exception {
@@ -312,6 +355,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】再起動後の release は、観測したワーカーが元のハンドル・Runtime ID・lease ID・epoch・エンドポイントと
+    // すべて一致し、かつ drain フェンスが立っている場合に限って許可される。どれか 1 つでも違えば失敗し、
+    // Session は READY のまま、解放・停止は行われない（別のワーカーの Session を誤って解放しないため）。
     @ParameterizedTest
     @ValueSource(strings = {"handle", "runtime", "lease", "epoch", "endpoint", "unfenced"})
     void restoredLiveReleaseRequiresTheOriginalIdentityAndDrainFence(String mismatch) throws Exception {
@@ -322,6 +368,7 @@ public class RuntimeHarnessDrainTest {
         provisioner.observation = CompletableFuture.completedFuture(RuntimeObservation.ready(
                 "handle".equals(mismatch) ? new RuntimeResourceHandle("local-process", 2, java.util.Map.of("resource", "other")) : binding.getResourceHandle(),
                 "endpoint".equals(mismatch) ? URI.create("http://127.0.0.1:9998") : lease.getEndpoint(),
+                // 【補足】↑ mismatch に応じて、観測結果の項目を 1 つだけ元と異なる値にする。
                 "runtime".equals(mismatch) ? "other-runtime" : lease.getRuntimeInstanceId(),
                 "lease".equals(mismatch) ? "other-lease" : lease.getLeaseId(),
                 "epoch".equals(mismatch) ? lease.getEpoch() + 1 : lease.getEpoch()));
@@ -338,6 +385,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】元のワーカーが消えていた（NOT_FOUND + 喪失証拠）場合、Session はワーカー経由で release できないので、
+    // stopDrained の停止証明が得られるまで Session を active のまま保つ。証明後に binding を RELEASED にし、
+    // Session も片付ける（transport.releases=0: ワーカーに解放要求は送らない）。
     @ParameterizedTest
     @ValueSource(strings = {"READY", "ACQUIRING", "RELEASING"})
     void absentOriginalWorkerReleasesSavedSessionsOnlyAfterStopProof(String state) throws Exception {
@@ -375,6 +425,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】再起動後の Broker で、1 つの Session の release（フックからの detach）が呼ばれた場合も、
+    // ワーカーが消えていれば先に binding 全体を drain（停止証明）してから Session を片付ける。
+    // 証明後は別の Session（earlier-owner）の release も追加の停止なしに成功する。
     @ParameterizedTest
     @ValueSource(strings = {"READY", "ACQUIRING", "RELEASING"})
     void restoredHookDetachDrainsTheAbsentOriginalWorkerBeforeReleasingSessions(String state) throws Exception {
@@ -410,6 +463,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】「ワーカー不在」の根拠が不十分な場合（証拠なしの NOT_FOUND、別ハンドル/別 lease の証拠、UNKNOWN）は、
+    // 停止処理に進まず drain を失敗させる。Session は active のまま、停止も解放もしない。
     @ParameterizedTest
     @ValueSource(strings = {"missing", "handle", "lease", "unknown"})
     void missingOrForeignAbsenceEvidenceCannotStopTheOriginalWorker(String mismatch) throws Exception {
@@ -435,6 +490,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】stopDrained が失敗した（rejected）、または別 binding の受領証を返した（foreign）場合、
+    // 停止が確認できていないので Session を解放せず、受領証も保存しない。
     @ParameterizedTest
     @ValueSource(strings = {"rejected", "foreign"})
     void unconfirmedOriginalStopCannotReleaseTheSavedSession(String failure) throws Exception {
@@ -456,6 +513,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】受領証を DB に保存した直後に Broker が落ちた状況を、java.lang.reflect.Proxy（動的プロキシ: インターフェースの
+    // 呼び出しを横取りできる仕組み）で再現する。completeStoppedSessionRelease だけ例外を投げ、他は本物のリポジトリに委譲する。
+    // 次の Broker は保存済みの受領証から処理を再開し、再度停止や観測をせずに Session と binding を RELEASED にする。
     @Test
     void stoppedSessionReleaseResumesFromThePersistedReceipt() throws Exception {
         var binding = ready();
@@ -489,6 +549,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】1 つ目の Broker の drain 操作が期限（600 ミリ秒の claim）切れになった後で、その停止結果が遅れて届いても
+    // 保存・反映されないことを確認する。処理は 2 つ目の Broker が引き継ぎ、自分の停止結果で完了させる。
+    // 期限切れの操作が後から結果を書き込むと、引き継いだ側の状態と食い違うため（フェンシングの考え方）。
     @Test
     void expiredDrainCannotPersistALateReceiptOrReleaseTheOriginalSession() throws Exception {
         var binding = ready();
@@ -514,6 +577,10 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】本物の永続 LocalProcessRuntimeProvisioner を使ったテスト。ハンドルが DB に保存される前（PROVISIONING /
+    // RECOVERY_BLOCKED）の binding を drain すると、ワーカーを起動せずに RELEASED にし、ローカル登録も
+    // RETIRED（PID なし）にする。登録の INTENT が既にある場合・無い場合の両方を確認する。
+    // その後、遅れて届いた provision はブロックされ、同じ要求の binding も再作成できない。
     @ParameterizedTest
     @CsvSource({"PROVISIONING,false", "PROVISIONING,true", "RECOVERY_BLOCKED,false", "RECOVERY_BLOCKED,true"})
     @DisabledOnOs(OS.WINDOWS)
@@ -561,6 +628,10 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】ローカルプロビジョナーのスレッドプールが満杯（LocalProcessExecutorTest.Saturation で再現）で warm が
+    // 503 runtime_local_capacity（再試行可能）になっても、binding を RECOVERY_BLOCKED にせず PROVISIONING のまま、
+    // 同じ seed・ハンドルで保持し、操作の所有者も解放することを確認する。満杯が解消すれば同じ binding で READY になる。
+    // 永続モードの場合は、後片付けとして stopDrained でワーカーを止める。
     @ParameterizedTest
     @CsvSource({"false,false,executor", "false,false,readers", "true,false,executor", "true,true,executor"})
     @DisabledOnOs(OS.WINDOWS)
@@ -615,6 +686,10 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】上のテストの逆側。エラーコードが runtime_local_capacity というだけ、または原因が RejectedExecutionException
+    // というだけでは「容量不足による一時的拒否」とはみなさず、通常の失敗として RECOVERY_BLOCKED（運用者対応待ち）にする。
+    // 判定は RuntimeProvisionFailureHandler.isLocalCapacityRefusal() で、local-process 種別・503・再試行可能・
+    // コード runtime_local_capacity・原因 RejectedExecutionException のすべてが揃ったときだけ容量不足として扱う。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void capacityCodeOrRejectionCauseAloneCannotBypassRecoveryBlocking(boolean matchingCode) throws Exception {
@@ -636,6 +711,12 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】drain の途中（停止・観測・解放のいずれか）で応答が返らず止まった場合のテスト。
+    // 1. 1 つ目の Broker（claim 期限 600 ミリ秒）は runtime_broker_reconcile_timeout（再試行可能）で失敗し、
+    //    操作の所有者を解放する（他の Broker が引き継げるように）。受領証は保存しない
+    // 2. 2 つ目の Broker が drain を引き継いだ後で、1 つ目の止まっていた応答が遅れて完了しても、
+    //    操作世代・状態・受領証に影響しない（遅延した完了を締め出す: フェンシング）
+    // 3. 2 つ目の Broker 自身の停止結果で RELEASED になる
     @ParameterizedTest
     @ValueSource(strings = {"stop", "reconcile", "release"})
     void stalledDrainReleasesItsClaimAndFencesLateCompletion(String step) throws Exception {
@@ -678,6 +759,11 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】同じストレージを使う binding が RECOVERY_BLOCKED / LOST（停止が証明されていない）の間は、
+    // 別の Harness Session がそのストレージに新しい配置を作ろうとしても runtime_placement_recovery_required で拒否する
+    // （古いワーカーがまだ書き込んでいるかもしれないストレージを二重に使わないため）。
+    // 別ストレージなら作成できる。drain 中の停止がブロックされた間も拒否は続き、停止が証明されて RELEASED になって
+    // 初めて同じストレージへの配置が許可される。
     @ParameterizedTest
     @ValueSource(strings = {"RECOVERY_BLOCKED", "LOST"})
     void drainingBlocksRivalStoragePlacementUntilStopIsProven(String state) throws Exception {
@@ -717,6 +803,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】同じ Broker が warm（起動準備）中に drain を呼んでも、その起動処理の操作権（claim）を横取りして使わない。
+    // drain は失敗し binding は PROVISIONING のまま。起動処理が失敗して操作権が解放された後の drain で RELEASED になる。
     @Test
     void closeDoesNotReuseTheSameBrokersProvisioningClaim() throws Exception {
         provisioner.resource = new CompletableFuture<>();
@@ -738,6 +826,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】元の Broker が起動準備中に、別の Broker が（元の操作権の期限を DB 上で過去にしてから）drain して binding を
+    // RELEASED にした場合、元の Broker に遅れて届いた ensureResource の結果ではワーカーを起動できない（provisions=0）。
+    // 946684800000 は 2000-01-01 のエポックミリ秒で、「期限切れ」を作るための値。
     @Test
     void oldProvisioningReplyCannotLaunchAfterAnotherBrokerRetiresItsIntent() throws Exception {
         provisioner.resource = new CompletableFuture<>();
@@ -763,6 +854,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】LOST（ワーカー喪失）の binding に未解放の Session が残っている場合、通常の drain では片付けられず
+    // workspace_close_execution_unsettled で失敗し、Session も binding もそのまま残る（復旧手順が必要）。
     @Test
     void lostBindingWithAnUnreleasedSessionStillRequiresRecovery() throws Exception {
         var binding = ready();
@@ -785,6 +878,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】drainHarnessResources（Harness Session の資源一括片付け。ライフサイクル操作の権限 authority が必要）の
+    // テスト。LOST の binding に所有者 Session（MCP 用・Hook 用）が残っている場合、元のワーカーの停止証明が得られるまで
+    // Session を active のまま保ち、証明後に Session と binding を片付ける。再実行しても停止は 1 回だけ。
     @Test
     void stoppedResourcesReleaseLostOwnersOnlyAfterOriginalStopProof() throws Exception {
         var binding = ready();
@@ -823,6 +919,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】ツール実行（ToolExecutionRecord）が UNKNOWN（ワーカーに送ったが結果が分からない）状態で残っている場合、
+    // 資源の片付けは workspace_close_execution_unsettled で失敗し、停止も解放もしない。
+    // 結果不明の実行を黙って消すと、副作用が実際に起きたかどうかを誰も確認できなくなるため。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void stoppedResourceRecoveryDoesNotClearUnknownExecution(boolean lost) throws Exception {
@@ -852,6 +951,10 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】資源片付けの途中で、ライフサイクル操作の claim 世代が別の操作に進められた（権限が置き換えられた）場合、
+    // 古い権限のまま Session を解放したり binding を RELEASED にしたりできないことを確認する。
+    // 動的プロキシで「停止完了の直前 / Session 解放の直前 / RELEASED 書き込みの直前」に世代を進める。
+    // 失敗後、新しい世代の権限（generation=2）で再実行すれば片付けが完了する。
     @ParameterizedTest
     @ValueSource(strings = {"stop", "release", "complete"})
     void stoppedResourceReplyCannotReleaseOwnersUnderASupersededClaim(String phase) throws Exception {
@@ -896,6 +999,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】UNKNOWN のツール実行がある間は、ワーカーが生きていても（absent=false）消えていても（true）、
+    // drain は Session の解放もワーカーの停止も行わない。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void unknownExecutionBlocksReleaseAndStop(boolean absent) throws Exception {
@@ -919,6 +1024,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】停止応答が失われた（1 回目の stopDrained が 503 unconfirmed）後、別の Broker が recoverBinding しても
+    // binding を変更せず（版・喪失証拠そのまま、観測もしない）、drain の再実行で同じ世代に対して停止を再試行する。
     @Test
     void lostStopReplyRetriesOriginalGeneration() throws Exception {
         var binding = ready();
@@ -940,6 +1047,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】Session の release 応答が失われた場合、Session は RELEASING のまま保たれ、ワーカーは停止しない
+    // （解放が確認されていない Session があるのにワーカーを止めると、その Session の後始末が不明になる）。
+    // 別の Broker の drain で release を再送し、確認できてから停止する。
     @Test
     void lostReleaseReplyPinsTheWorkerUntilTheSavedSessionIsConfirmed() throws Exception {
         var binding = ready();
@@ -961,6 +1071,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】drain 完了を DB に保存した後、操作権の解放（releaseOperation）だけが失敗しても、drain 自体は成功扱いになる。
+    // 後片付けの失敗で「完了済みの結果」を失敗と報告しないこと。再実行しても停止は 1 回だけ。
     @Test
     void claimCleanupFailureDoesNotMaskPersistedDrainCompletion() throws Exception {
         var binding = ready();
@@ -987,6 +1099,12 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】元のワーカーが使用不可（isUsable=false）だが喪失の証拠も無い場合、drain は 409
+    // workspace_close_identity_unverified（再試行不可）で止まり、Session は READY、binding は DRAINING（drain 要求済み）のまま。
+    // 動的プロキシで claimOperation / releaseOperation の回数を数え、drain が操作権を 1 回だけ取り、
+    // 自分の分だけ解放する（入れ子で取り直さない）ことを確認する。最後に別の Broker が操作権を取れることも確認。
+    // cachedContext=true は acquire 済み（メモリ上に文脈がある）ケースで、その場合は観測もしない。
+    // assertAll は複数の検証をまとめて実行し、失敗をすべて報告する JUnit 5 の機能。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void unusableOriginalWorkerBlocksCloseWithoutReenteringItsClaim(boolean cachedContext) throws Exception {
@@ -1057,6 +1175,10 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】ワーカーへの release が失敗した場合の分類:
+    // - 再試行可能（503）→ そのエラーをそのまま返し、後で再実行すれば解放・停止・RELEASED まで進む
+    // - 再試行不可（409）→ workspace_close_identity_unverified に変換して返す
+    // どちらでも Session は RELEASING・active のまま保持され、binding は DRAINING、停止はまだしない。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void classifiesReleaseFailureWithoutDroppingTheOriginalSession(boolean retryable) throws Exception {
@@ -1102,6 +1224,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】喪失証拠と停止証拠（WRITERS_STOPPED）が既に揃っている binding は、drain フェンスが立っていても
+    // recoverBinding で RELEASED まで復旧を完了できる（フェンスは新規受付を止めるもので、既存の復旧は妨げない）。
     @Test
     void closingFenceStillAllowsAlreadyProvenLossToFinishExistingRecovery() throws Exception {
         var binding = ready();
@@ -1122,6 +1246,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】ここから共有ワーカー（Workspace 分離で複数の Harness Session が同じワーカーを使う）のテスト。
+    // 閉じる Harness Session（harness）の Runtime Session（ours）だけを解放し、他の Harness Session（harness-b）の
+    // Session（theirs）や共有ワーカー自体（binding は READY のまま、停止しない）には触れない。
     @Test
     void sessionCloseReleasesOnlyTheClosingSessionsSharedRuntimeSessions() throws Exception {
         var binding = ready(bindings, shared);
@@ -1145,6 +1272,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】prepareHarnessResources（片付けの準備）では何も解放せず、drainHarnessResources で閉じる側の Session だけを
+    // 解放する。共有ワーカーは停止しない。
     @Test
     void resourceCleanupReleasesSharedRuntimeSessionsWithTheClosingSessionsClaim() throws Exception {
         var binding = ready(bindings, shared);
@@ -1170,6 +1299,7 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】DB に記録された操作 ID と異なる権限（foreign）で片付けを呼ぶと runtime_admission_closed で拒否され、何も解放しない。
     @Test
     void resourceCleanupWithAForeignClaimLeavesSharedRuntimeSessionsActive() throws Exception {
         var binding = ready(bindings, shared);
@@ -1187,6 +1317,8 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】共有ワーカーが消えた（喪失証拠あり）場合、1 つの Harness Session を閉じるために共有ワーカーの停止経路を
+    // 使ってはならないので、close は workspace_close_identity_unverified で失敗する。ストレージがフェンスされても同じ。
     @Test
     void lostSharedWorkerBlocksSessionClose() throws Exception {
         var binding = ready(bindings, shared);
@@ -1220,6 +1352,7 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】元のワーカー（seed・ハンドル）に一致する復旧証拠を作る。fact は JOURNAL_LOST（喪失）や WRITERS_STOPPED（停止）。
     private RuntimeRecoveryEvidence evidence(RuntimeProvisionSeed seed, RuntimeResourceHandle handle,
             RuntimeRecoveryEvidence.Fact fact) {
         return new RuntimeRecoveryEvidence(fact.name(), fact, "operator-attested:original", Instant.now(), "original-host",
@@ -1227,6 +1360,8 @@ public class RuntimeHarnessDrainTest {
                 seed.getLeaseId(), seed.getEpoch(), handle);
     }
 
+    // 【補足】drain フェンスを立て、ma_session_head に操作 ID "lifecycle"・claim 世代 1・期限 30 秒後を直接書き込んで、
+    // ライフサイクル操作の権限（RuntimeLifecycleAuthority）を作る。drainHarnessResources の呼び出しに必要。
     private RuntimeLifecycleAuthority resourceClaim() throws Exception {
         bindings.requestHarnessDrain("tenant", "harness");
         try (var connection = source.getConnection(); var statement = connection.prepareStatement(
@@ -1241,6 +1376,7 @@ public class RuntimeHarnessDrainTest {
         return new RuntimeLifecycleAuthority("lifecycle", 1);
     }
 
+    // 【補足】DB 上の claim_generation を直接 2 に進め、「別の Broker が資源の claim を取り直した」状況を作る。
     private void advanceResourceClaim() throws Exception {
         try (var connection = source.getConnection(); var statement = connection.prepareStatement(
                 "UPDATE ma_session_head SET claim_generation = 2")) {
@@ -1252,12 +1388,16 @@ public class RuntimeHarnessDrainTest {
         return service(Duration.ofSeconds(2));
     }
 
+    // 【補足】スコープ解決が常に失敗する Broker。drain/close が現在の認可やマウントを解決しないことを保証するために使う。
+    // Broker ID はランダムな UUID（複数 Broker の模擬）。
     private RuntimeBrokerService service(Duration leaseDuration) {
         return new RuntimeBrokerService(ignored -> CompletableFuture.failedFuture(
                 new IllegalStateException("Current authorization/mount is unavailable")), provisioner, transport,
                 bindings, sessions, executions, UUID.randomUUID().toString(), leaseDuration, leaseDuration);
     }
 
+    // 【補足】再起動後の Broker を模擬。resolve（スコープ解決）は呼ばれたらテスト失敗、テナント解決だけ許可する。
+    // HarnessSessionResolver を匿名クラスで実装している。
     private RuntimeBrokerService restoredService(RuntimeBindingRepository registry, Duration leaseDuration) {
         var resolver = new HarnessSessionResolver() {
             public java.util.concurrent.CompletionStage<RuntimeScope> resolve(String harnessSessionId) {
@@ -1271,6 +1411,7 @@ public class RuntimeHarnessDrainTest {
                 UUID.randomUUID().toString(), leaseDuration, leaseDuration);
     }
 
+    // 【補足】通常どおりスコープを解決できる Broker（warm で Runtime を準備するテスト用）。
     private RuntimeBrokerService warmingService() {
         return new RuntimeBrokerService(ignored -> CompletableFuture.completedFuture(scope), provisioner, transport,
                 bindings, sessions, executions, UUID.randomUUID().toString(), Duration.ofSeconds(30), Duration.ofSeconds(30));
@@ -1284,11 +1425,14 @@ public class RuntimeHarnessDrainTest {
         return ready(registry, request);
     }
 
+    // 【補足】DB 上に READY の binding を直接作る: findOrCreate → claimOperation（操作権の取得）→ アテステーション済みとして
+    // lease とハンドルを保存 → 操作権を解放。作った binding はフェイク Provider の original にも記録する。
     private RuntimeBindingRecord ready(RuntimeBindingRepository registry, RuntimeProvisionRequest provisionRequest) {
         var initial = registry.findOrCreate(provisionRequest);
         var claimed = registry.claimOperation(initial.getBindingId(), "setup", Duration.ofSeconds(10));
         var seed = claimed.getProvisionSeed();
         var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:9999"),
+                // 【補足】↑ 形式上のエンドポイント（Transport はフェイクなので実際には接続しない）。
                 seed.getToken(), seed.getLeaseId(), seed.getEpoch());
         var handle = handle();
         var ready = registry.compareAndSet(claimed, claimed.withAttestation(lease, handle, Instant.now(), Instant.now()));
@@ -1296,6 +1440,7 @@ public class RuntimeHarnessDrainTest {
         return registry.releaseOperation(ready.getBindingId(), "setup", ready.getOperationGeneration());
     }
 
+    // 【補足】受付前の Runtime Session（ACQUIRING 状態）。candidate は Session 分離、sharedCandidate は共有ワーカー用。
     private RuntimeSessionRecord candidate(RuntimeBindingRecord binding, String id) {
         return new RuntimeSessionRecord(new RuntimeSession("harness", id, "bootstrap", scope), binding.getBindingId(),
                 binding.getGeneration(), RuntimeSessionRecord.State.ACQUIRING, 0, Instant.now());
@@ -1306,6 +1451,7 @@ public class RuntimeHarnessDrainTest {
                 binding.getBindingId(), binding.getGeneration(), RuntimeSessionRecord.State.ACQUIRING, 0, Instant.now());
     }
 
+    // 【補足】binding に一致する停止受領証を作る（フェイクの stopDrained が返す値）。
     private RuntimeDrainReceipt receipt(RuntimeBindingRecord binding) {
         return new RuntimeDrainReceipt(binding.getBindingId(), binding.getGeneration(),
                 binding.getProvisionSeed().getProvisionRequestId(),
@@ -1316,6 +1462,12 @@ public class RuntimeHarnessDrainTest {
         return new RuntimeResourceHandle("local-process", 2, java.util.Map.of("resource", "original"));
     }
 
+    // 【補足】プロビジョナーのフェイク。drain 中に provision されたら AssertionError で即失敗させ、
+    // reconcile / stopDrained では元の binding と一致しているかを assert で確認する。
+    // - observation: reconcile の結果（null なら lease どおり READY）
+    // - stop: stopDrained の結果（null なら即座に受領証）。未完了の CompletableFuture を入れると「停止待ち」を再現できる
+    // - loseReply: 1 回目の停止応答を失わせる / usable: isUsable の戻り値 / resource: ensureResource の結果
+    // 内部クラス（static でない）なので、外側のテストの request や receipt() を参照できる。
     private class Provider implements RuntimeProvisioner {
         RuntimeBindingRecord original;
         CompletableFuture<RuntimeDrainReceipt> stop;
@@ -1364,6 +1516,9 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】ワーカーとの通信（RuntimeTransport）のフェイク。drain/close では attest・acquire・control・execute・cancel が
+    // 呼ばれてはならないので、既定ではすべて AssertionError にする（allowAcquire=true のときだけ attest/acquire を許可）。
+    // release は呼び出し回数を数え、releaseResponse / releaseFailure / loseReleaseReply で応答を操作できる。
     private static class Transport implements RuntimeTransport {
         int releases;
         int acquires;
@@ -1409,6 +1564,7 @@ public class RuntimeHarnessDrainTest {
         }
     }
 
+    // 【補足】既定の DataSource: テストごとに独立した H2 インメモリ DB（MySQL 互換モード）を作りスキーマを初期化する。
     private static JdbcDataSource source() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:close-" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE");

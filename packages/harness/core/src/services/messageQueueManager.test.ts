@@ -39,7 +39,23 @@ import {
   _resetQueueForTest,
 } from './messageQueueManager.js';
 
+// 【補足】このファイルの役割: messageQueueManager.ts（統合メッセージキュー）の単体テスト。
+// ユーザー入力・バックグラウンドタスクの完了通知・保留中の権限確認などは、すべてこの 1 本のキューを通り、
+// モデルが手すき（idle）になったときに UI 側（React の useSyncExternalStore）がまとめて取り出して処理する。
+// 主な仕様:
+//   - 優先度は 'now' > 'next' > 'later'。同じ優先度内は FIFO（先入れ先出し）
+//   - enqueue()（ユーザー入力用）の既定は 'next'、enqueuePendingNotification()（システム通知用）の既定は 'later'
+//     → システム通知のせいでユーザー入力が後回しにされ続ける（starvation）ことを防ぐ
+//   - 実際に中身が変わった操作のときだけ revision（変更番号）が増え、購読者（listener）に通知される
+//   - 取り出し後〜実行開始までの「処理中バッチ（in-flight drain batch）」もキャンセル対象として追跡する
+// キューはモジュールレベル（Java でいう static フィールド）の状態なので、
+// 各テスト前に _resetQueueForTest() で必ず初期化する。
+
 describe('messageQueueManager', () => {
+  // 【補足】バックグラウンド処理の継続 ID（continuationId）付き通知は、dequeue しただけでは
+  // 「保留中」のまま残り、キューから破棄（clearCommandQueue 等）されたときに初めて解放されることを確認する。
+  // dequeue → 再 enqueue のように一時的に取り出しても、継続情報が失われないようにするため。
+  // 【補足】beforeEach はこの it より後に書かれているが、describe 内の全テストに適用される。
   it(
     'retains continuation across dequeue and discards only on removal',
     () => {
@@ -69,6 +85,7 @@ describe('messageQueueManager', () => {
     _resetQueueForTest();
   });
 
+  // 【補足】通知用 enqueue の既定優先度が 'later' であること、明示指定が優先されることを確認。
   describe('enqueuePendingNotification', () => {
     it('should add a command to the queue with default priority "later"', () => {
       enqueuePendingNotification({
@@ -92,6 +109,9 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】revision は「キューの中身が変わった回数」。読み取り専用の操作や、何も消さなかった削除、
+  // 空のキューのクリアでは増えないことまで確認する。無駄な再描画や誤った変更検知を防ぐため。
+  // 【補足】最初のテストの最後が start + 8 から start + 10 に飛ぶのは、enqueue('last') で +1、clearCommandQueue() で +1 されるため。
   describe('command queue revision', () => {
     it('increments exactly once for every actual queue mutation', () => {
       const start = getCommandQueueRevision();
@@ -155,6 +175,7 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】ユーザー入力用 enqueue の既定優先度が 'next' であることを確認。
   describe('enqueue', () => {
     it('should add a command with default priority "next"', () => {
       enqueue({
@@ -177,6 +198,8 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】dequeue: 優先度順・同優先度内 FIFO・フィルタ（例: メインスレッド宛てのみ）で取り出せることを確認。
+  // targetAgentId 付きのコマンドはサブエージェント宛てなので、メイン側は undefined のものだけを取り出す。
   describe('dequeue', () => {
     it('should return undefined for empty queue', () => {
       expect(dequeue()).toBeUndefined();
@@ -240,6 +263,7 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】peek: 取り出さずに先頭（最優先）を覗き見るだけで、キュー長が変わらないことを確認。
   describe('peek', () => {
     it('should return undefined for empty queue', () => {
       expect(peek()).toBeUndefined();
@@ -259,7 +283,7 @@ describe('messageQueueManager', () => {
 
       const peeked = peek();
       expect(peeked?.prompt).toBe('next');
-      expect(getCommandQueueLength()).toBe(2); // not removed
+      expect(getCommandQueueLength()).toBe(2); // not removed （削除されていない）
     });
 
     it('should respect filter', () => {
@@ -275,6 +299,7 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】条件に合うものを全部まとめて取り出し、合わないものはキューに残すことを確認。
   describe('dequeueAllMatching', () => {
     it('should drain all matching commands', () => {
       enqueuePendingNotification({
@@ -306,6 +331,7 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】指定優先度「以上」（'next' なら now と next）のコマンドを、削除せずに一覧取得できることを確認。
   describe('getCommandsByMaxPriority', () => {
     it('should return commands at or above threshold without removing', () => {
       enqueuePendingNotification({
@@ -328,6 +354,7 @@ describe('messageQueueManager', () => {
       expect(nextAndAbove).toHaveLength(2);
       expect(nextAndAbove.map((c) => c.prompt)).toEqual(['now', 'next']);
       // Queue unchanged
+      // （訳）キューは変化していない。
       expect(getCommandQueueLength()).toBe(3);
     });
 
@@ -353,6 +380,7 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】remove: 中身が同じでも別オブジェクトは消さず、参照の同一性（===、Java の == と同じ）で削除することを確認。
   describe('remove', () => {
     it('should remove commands by reference identity', () => {
       enqueuePendingNotification({
@@ -365,6 +393,7 @@ describe('messageQueueManager', () => {
       });
 
       // snapshot items are copies, but getCommandsByMaxPriority returns references
+      // （訳）スナップショットの要素はコピーだが、getCommandsByMaxPriority は実体への参照を返す。
       const refs = getCommandsByMaxPriority('later');
       remove(refs.slice(0, 1));
       expect(getCommandQueueLength()).toBe(1);
@@ -381,6 +410,7 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】述語（predicate）に合うものを削除し、削除したものを戻り値で返すことを確認。
   describe('removeByFilter', () => {
     it('should remove and return commands matching predicate', () => {
       enqueue({ prompt: 'a', commandMode: 'prompt' });
@@ -410,6 +440,7 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】全削除。空のキューに対しては購読者へ通知しない（無駄な再描画を起こさない）ことも確認。
   describe('clearCommandQueue', () => {
     it('should remove all commands', () => {
       enqueue({ prompt: 'a', commandMode: 'prompt' });
@@ -426,16 +457,19 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】getCommandQueue は可変のコピーを返すので、呼び出し側が変更しても本体に影響しないことを確認。
   describe('getCommandQueue', () => {
     it('should return mutable copy', () => {
       enqueue({ prompt: 'test', commandMode: 'prompt' });
       const copy = getCommandQueue();
       expect(copy).toHaveLength(1);
-      copy.pop(); // mutate copy
-      expect(getCommandQueueLength()).toBe(1); // original unchanged
+      copy.pop(); // mutate copy （コピーを変更）
+      expect(getCommandQueueLength()).toBe(1); // original unchanged （元のキューは変わらない）
     });
   });
 
+  // 【補足】recheckCommandQueue: 非同期処理の完了後に「残っているコマンドを拾い直して」と購読者へ合図する関数。
+  // キューが空なら通知しないことも確認する。
   describe('recheckCommandQueue', () => {
     it('should notify subscribers if queue has items', () => {
       enqueue({ prompt: 'test', commandMode: 'prompt' });
@@ -453,7 +487,13 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】処理中バッチ（in-flight drain batch）: キューから取り出した後、実際にモデルへ送るまでの
+  // 非同期の隙間にあるコマンド群。ここでもキャンセル要求を受け付けられるよう別途保持している。
+  // 複数のコマンドが 1 つに結合（coalesce）された場合は、UUID を持つ最後のコマンドが「代表」になり、
+  // 代表へのキャンセルだけがバッチ全体を破棄する（他メンバーへのキャンセルは何もせず消費される）。
   describe('in-flight drain batch', () => {
+    // 【補足】clearInFlightDrainBatch は同一の配列を渡したときだけクリアする。中身が同じ別オブジェクトでは消えない。
+    // 古い処理の finally ブロックが、新しく設定されたバッチを誤って消さないための仕組み。
     it('keeps dequeued commands observable until the matching batch clears', () => {
       const command = { prompt: 'test', commandMode: 'prompt' } as const;
       const batch = [command];
@@ -472,6 +512,8 @@ describe('messageQueueManager', () => {
       expect(someInFlightDrainCommand(() => true)).toBe(false);
     });
 
+    // 【補足】'member'（代表でない）だけキャンセル → バッチは破棄されず、マーカーも消費済み。
+    // 'representative'（最後の UUID 持ち）をキャンセル → バッチ全体を破棄し、全マーカーを消費する。
     it('drops a coalesced batch only when its representative is cancelled', () => {
       const batch = [
         { prompt: 'anonymous first', commandMode: 'prompt' },
@@ -496,6 +538,8 @@ describe('messageQueueManager', () => {
       expect(consumeCancelPending('member')).toBe(false);
     });
 
+    // 【補足】割り込み（interrupt、cancel_queued:true）では、条件に合うメンバーがいればバッチ全体を無条件で破棄する。
+    // 破棄判定は 1 回だけ true になり、2 回目は false（マーカーは使い捨て）。
     it('drops the in-flight batch when an interrupt marks a UUID-bearing member', () => {
       const batch = [
         { prompt: 'anonymous first', commandMode: 'prompt' },
@@ -516,6 +560,7 @@ describe('messageQueueManager', () => {
       expect(consumeInFlightBatchCancellation(batch)).toBe(false);
     });
 
+    // 【補足】公開 UUID を持たない（匿名の）コマンドだけのバッチでも、メインスレッド宛ての割り込みなら破棄できることを確認。
     it('drops an anonymous in-flight batch when an interrupt targets the main thread', () => {
       const batch = [
         { prompt: 'anonymous command', commandMode: 'prompt' },
@@ -540,6 +585,13 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】ターン途中（モデル応答中）に割り込ませて消費してよいコマンドの判定。条件は:
+  //   - 優先度が 'next' 以上（'later' は不可）、スラッシュコマンドでない、同じセッション宛て
+  //   - メインならサブエージェント宛てでない／サブエージェントなら自分宛てのみ
+  //   - commandMode が 'prompt' か 'task-notification'（'bash' は不可）
+  // 前半は全部不適格なコマンドだけ入れて「0 件・キューは変化なし（非破壊）」を確認し、
+  // 後半で skipSlashCommands: true の '/literal'（文字列として扱うのでスラッシュコマンドではない）を足すと 1 件になることを確認。
+  // %j は it.each のパラメータを JSON 表記でテスト名に埋め込む書式。
   describe('mid-turn eligibility', () => {
     it.each([
       { isSubagent: false, sessionId: 'main' },
@@ -564,6 +616,8 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】スラッシュコマンド判定。'/Users/me/project ...' のような絶対パスで始まる普通の文章は
+  // コマンド扱いしないこと、配列（マルチパートのプロンプト）は対象外であることも確認する。
   describe('isSlashCommand', () => {
     it('should detect slash commands', () => {
       expect(isSlashCommand({ prompt: '/help', commandMode: 'prompt' })).toBe(
@@ -606,6 +660,7 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】購読（subscribe）: 変更時に listener が呼ばれ、戻り値の関数で購読解除できることを確認。
   describe('subscribe', () => {
     it('should notify listeners on enqueue', () => {
       const listener = vi.fn();
@@ -641,6 +696,8 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】スナップショットは変更のたびに新しい凍結（Object.freeze）配列になる。
+  // React の useSyncExternalStore は参照が変わったかで再描画を判断するため、この性質が必要。
   describe('snapshot', () => {
     it('should return frozen array that changes reference on mutation', () => {
       const snap1 = getCommandQueueSnapshot();
@@ -657,6 +714,7 @@ describe('messageQueueManager', () => {
     });
   });
 
+  // 【補足】キャンセル保留マーカーはちょうど 1 回だけ消費できること、テスト用リセットで消えることを確認。
   describe('pending cancellation', () => {
     it('should consume a cancellation marker exactly once', () => {
       markCancelPending('message-uuid');

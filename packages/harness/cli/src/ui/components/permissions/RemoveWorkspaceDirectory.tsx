@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 信頼済みワークスペースからディレクトリを外す前の「本当に削除しますか？」確認画面。
+// 呼び出し元: TrustTab.tsx（ディレクトリ一覧で x を押したとき）。
+// 実際の削除（権限コンテキストと settings.local.json からの除去）は親の onConfirm が行う。
 import type React from 'react';
 import { useCallback, useMemo } from 'react';
 import { Box, Text } from 'ink';
@@ -49,6 +52,8 @@ export function RemoveWorkspaceDirectory({
   onConfirm,
   onCancel,
 }: RemoveWorkspaceDirectoryProps): React.JSX.Element {
+  // 【補足】キーボードコンテキストを 'Dialog' として登録し、この画面が表示されている間は
+  // キー入力がダイアログ用の割り当てで解釈されるようにする（下の一覧画面のキー操作と混ざらないため）。
   useRegisterKeyboardContext('Dialog', true);
 
   const items = useMemo(

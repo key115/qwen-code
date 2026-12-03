@@ -3,6 +3,9 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: `/vim` コマンド（vimCommand.ts）のテスト。
+// /vim は入力欄の Vim キーバインドモードを切り替える。切り替え処理そのものは ui.toggleVimEnabled
+// （モック）に任せ、その戻り値（切り替え後に有効なら true）に応じた案内メッセージを返すことを検証する。
 
 import { describe, it, expect, vi } from 'vitest';
 import { vimCommand } from './vimCommand.js';

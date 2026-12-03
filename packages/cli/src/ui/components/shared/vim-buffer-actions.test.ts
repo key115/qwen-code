@@ -8,6 +8,16 @@ import { describe, it, expect } from 'vitest';
 import { handleVimAction } from './vim-buffer-actions.js';
 import type { TextBufferState } from './text-buffer.js';
 
+// 【補足】このファイルの役割: vim-buffer-actions.ts の handleVimAction() の単体テスト。
+// handleVimAction() は「現在のテキストバッファ状態 + Vim アクション → 新しい状態」を返す純粋関数なので、
+// UI を描画せずに状態オブジェクトを直接作って入力し、戻り値のカーソル位置（cursorRow/cursorCol）や
+// 行内容（lines）を検証する。
+// - 移動系（h/j/k/l, w/b/e, 0/$/^, gg/G）、編集系（x, dw, db, dd, D）、挿入モード系（i/a/A/I/o/O）、
+//   変更系（cw, cc, c+移動）、および結合文字・アラビア語・中国語など多言語テキストの扱いを網羅する。
+// - expect(result).toHaveOnlyValidCharacters() は packages/cli/src/test-utils/customMatchers.ts の
+//   独自マッチャーで、操作後の各行に改行・バックスペース・ANSI エスケープが混入していないことを毎回確認している。
+// - 列番号はコードポイント単位（UTF-16 のコードユニット単位ではない）。
+
 // Helper to create test state
 //
 // 日本語
@@ -66,7 +76,7 @@ describe('vim-buffer-actions', () => {
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
         expect(result.cursorRow).toBe(0);
-        expect(result.cursorCol).toBe(4); // On last character '1' of 'line1'
+        expect(result.cursorCol).toBe(4); // On last character '1' of 'line1' （「line1」の最後の文字「1」の上）
       });
 
       it('should handle multiple line wrapping', () => {
@@ -79,7 +89,7 @@ describe('vim-buffer-actions', () => {
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
         expect(result.cursorRow).toBe(0);
-        expect(result.cursorCol).toBe(1); // On 'b' after 5 left movements
+        expect(result.cursorCol).toBe(1); // On 'b' after 5 left movements （左に 5 回動いた結果、「b」の上）
       });
 
       it('should correctly handle h/l movement between lines', () => {
@@ -99,7 +109,7 @@ describe('vim-buffer-actions', () => {
         });
         expect(state).toHaveOnlyValidCharacters();
         expect(state.cursorRow).toBe(1);
-        expect(state.cursorCol).toBe(0); // Should be on 'f'
+        expect(state.cursorCol).toBe(0); // Should be on 'f' （「f」の上にあること）
 
         // Move left - should go back to end of previous line on 'd'
         //
@@ -137,11 +147,11 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(4); // Last character of 'hello'
+        expect(result.cursorCol).toBe(4); // Last character of 'hello' （「hello」の最後の文字）
       });
 
       it('should wrap to next line when at end', () => {
-        const state = createTestState(['line1', 'line2'], 0, 4); // At end of 'line1'
+        const state = createTestState(['line1', 'line2'], 0, 4); // At end of 'line1' （「line1」の末尾にいる状態）
         const action = {
           type: 'vim_move_right' as const,
           payload: { count: 1 },
@@ -156,6 +166,12 @@ describe('vim-buffer-actions', () => {
       it('should skip over combining marks to avoid cursor disappearing', () => {
         // Test case for combining character cursor disappearing bug
         // "café test" where é is represented as e + combining acute accent
+        //
+        // 日本語
+        // 結合文字（combining character）でカーソルが消えるバグの再現テスト。
+        // 「café test」の é を「e + 結合用アキュートアクセント（U+0301）」の 2 コードポイントで表現している。
+        // 【補足】結合文字の上にカーソルを置くと、端末上では前の文字に重なって描画されるため
+        // カーソルが見えなくなる。そのため右移動では結合文字を飛ばす必要がある。
         const state = createTestState(['cafe\u0301 test'], 0, 2); // Start at 'f'
         const action = {
           type: 'vim_move_right' as const,
@@ -164,7 +180,7 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(3); // Should be on 'e' of 'café'
+        expect(result.cursorCol).toBe(3); // Should be on 'e' of 'café' （「café」の「e」の上にあること）
 
         // Move right again - should skip combining mark and land on space
         //
@@ -244,7 +260,7 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(6); // Start of 'world'
+        expect(result.cursorCol).toBe(6); // Start of 'world' （「world」の先頭）
       });
 
       it('should handle multiple words', () => {
@@ -256,7 +272,7 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(12); // Start of 'test'
+        expect(result.cursorCol).toBe(12); // Start of 'test' （「test」の先頭）
       });
 
       it('should handle punctuation correctly', () => {
@@ -284,8 +300,8 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorRow).toBe(1); // Should move to empty line
-        expect(result.cursorCol).toBe(0); // Beginning of empty line
+        expect(result.cursorRow).toBe(1); // Should move to empty line （空行に移ること）
+        expect(result.cursorCol).toBe(0); // Beginning of empty line （空行の先頭）
       });
     });
 
@@ -299,7 +315,7 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(6); // Start of 'world'
+        expect(result.cursorCol).toBe(6); // Start of 'world' （「world」の先頭）
       });
 
       it('should handle multiple words', () => {
@@ -311,7 +327,7 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(0); // Start of 'hello'
+        expect(result.cursorCol).toBe(0); // Start of 'hello' （「hello」の先頭）
       });
     });
 
@@ -325,7 +341,7 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(4); // End of 'hello'
+        expect(result.cursorCol).toBe(4); // End of 'hello' （「hello」の末尾）
       });
 
       it('should move to end of next word if already at word end', () => {
@@ -337,7 +353,7 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(10); // End of 'world'
+        expect(result.cursorCol).toBe(10); // End of 'world' （「world」の末尾）
       });
 
       it('should move across empty lines when at word end', () => {
@@ -349,7 +365,7 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorRow).toBe(2); // Should move to line with 'test'
+        expect(result.cursorRow).toBe(2); // Should move to line with 'test' （「test」のある行に移ること）
         expect(result.cursorCol).toBe(3); // Should be at 't' (end of 'test')（「test」の最後の「t」にあること。）
       });
 
@@ -381,13 +397,17 @@ describe('vim-buffer-actions', () => {
           payload: { count: 1 },
         });
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorRow).toBe(1); // Should move to empty line
-        expect(result.cursorCol).toBe(0); // Empty line has col 0
+        expect(result.cursorRow).toBe(1); // Should move to empty line （空行に移ること）
+        expect(result.cursorCol).toBe(0); // Empty line has col 0 （空行の列は 0）
       });
 
       it('should handle combining characters - advance from end of base character', () => {
         // Test case for combining character word end bug
         // "café test" where é is represented as e + combining acute accent
+        //
+        // 日本語
+        // 結合文字が単語末尾（e コマンド）の判定を狂わせるバグの再現テスト。
+        // 「café test」の é を「e + 結合用アキュートアクセント」で表現している。
         const state = createTestState(['cafe\u0301 test'], 0, 0); // Start at 'c'
 
         // First 'e' command should move to the 'e' (position 3)
@@ -469,7 +489,7 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(3); // Position of 'h'
+        expect(result.cursorCol).toBe(3); // Position of 'h' （「h」の位置）
       });
 
       it('vim_move_to_first_line should move to row 0', () => {
@@ -501,7 +521,7 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorRow).toBe(1); // 0-indexed
+        expect(result.cursorRow).toBe(1); // 0-indexed （行番号は 0 始まり）
         expect(result.cursorCol).toBe(0);
       });
 
@@ -514,11 +534,12 @@ describe('vim-buffer-actions', () => {
 
         const result = handleVimAction(state, action);
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorRow).toBe(1); // Last line
+        expect(result.cursorRow).toBe(1); // Last line （範囲外の行番号は最終行に丸められる）
       });
     });
   });
 
+  // 【補足】編集系コマンド（x / dw / db / dd / D）のテスト。削除後の行内容とカーソル位置の両方を検証する。
   describe('Edit commands', () => {
     describe('vim_delete_char', () => {
       it('should delete single character', () => {
@@ -709,6 +730,8 @@ describe('vim-buffer-actions', () => {
     });
   });
 
+  // 【補足】挿入モードに入るコマンド（i / a / A / I / o / O / Esc）のテスト。
+  // モード自体の切り替えは hooks/vim.ts 側の責務なので、ここではカーソル位置と行の追加だけを確認する。
   describe('Insert mode commands', () => {
     describe('vim_insert_at_cursor', () => {
       it('should not change cursor position', () => {
@@ -820,6 +843,8 @@ describe('vim-buffer-actions', () => {
     });
   });
 
+  // 【補足】変更系コマンド（cw / cc / c+移動）のテスト。c は「削除してから挿入モードに入る」操作なので、
+  // ここでは削除結果（lines）とカーソル位置を検証する。
   describe('Change commands', () => {
     describe('vim_change_word_forward', () => {
       it('should delete from cursor to next word start', () => {
@@ -889,6 +914,10 @@ describe('vim-buffer-actions', () => {
         expect(result).toHaveOnlyValidCharacters();
         // 'j' with count 2 changes count+1 = 3 lines (current + 2 below),
         // so all 3 lines are removed, leaving an empty buffer.
+        //
+        // 日本語
+        // 回数 2 の 'j'（cj 相当）は count+1 = 3 行（現在行＋下の 2 行）を変更対象にするため、
+        // 3 行すべてが削除され、空のバッファ（[''] = 空行 1 行だけ）が残る。
         expect(result.lines).toEqual(['']);
         expect(result.cursorRow).toBe(0);
         expect(result.cursorCol).toBe(0);
@@ -947,10 +976,12 @@ describe('vim-buffer-actions', () => {
 
       const result = handleVimAction(state, action);
       expect(result).toHaveOnlyValidCharacters();
-      expect(result.undoStack).toHaveLength(2); // Original plus new snapshot
+      expect(result.undoStack).toHaveLength(2); // Original plus new snapshot （元のスナップショット＋今回の新しいスナップショット）
     });
   });
 
+  // 【補足】多言語テキストでの単語移動テスト。アラビア語（右から左に書く文字）や中国語、
+  // ブロック文字（█）などが混在しても、単語境界の判定とカーソル位置がずれないことを確認する。
   describe('UTF-32 character handling in word/line operations', () => {
     describe('Right-to-left text handling', () => {
       it('should handle Arabic text in word movements', () => {
@@ -965,7 +996,7 @@ describe('vim-buffer-actions', () => {
           payload: { count: 1 },
         });
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(4); // End of 'hello'
+        expect(result.cursorCol).toBe(4); // End of 'hello' （「hello」の末尾）
 
         // Move to end of Arabic word
         //
@@ -976,7 +1007,7 @@ describe('vim-buffer-actions', () => {
           payload: { count: 1 },
         });
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(10); // End of Arabic word 'مرحبا'
+        expect(result.cursorCol).toBe(10); // End of Arabic word 'مرحبا' （アラビア語の単語「مرحبا」の末尾）
       });
     });
 
@@ -993,7 +1024,7 @@ describe('vim-buffer-actions', () => {
           payload: { count: 1 },
         });
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(4); // End of 'hello'
+        expect(result.cursorCol).toBe(4); // End of 'hello' （「hello」の末尾）
 
         // Move forward to start of 'world'
         //
@@ -1017,9 +1048,10 @@ describe('vim-buffer-actions', () => {
           payload: { count: 1 },
         });
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(3); // End of 'test'
+        expect(result.cursorCol).toBe(3); // End of 'test' （「test」の末尾）
 
         // Second word end command should move to end of '中文'
+        // 二度目の単語末尾コマンドで「中文」の末尾に移ること。
         result = handleVimAction(result, {
           type: 'vim_move_word_end' as const,
           payload: { count: 1 },
@@ -1047,7 +1079,7 @@ describe('vim-buffer-actions', () => {
           payload: { count: 1 },
         });
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(6); // Start of final 'test'
+        expect(result.cursorCol).toBe(6); // Start of final 'test' （最後の「test」の先頭）
       });
 
       it('should handle mixed Latin and non-Latin scripts with word backward commands', () => {
@@ -1058,9 +1090,10 @@ describe('vim-buffer-actions', () => {
           payload: { count: 1 },
         });
         expect(result).toHaveOnlyValidCharacters();
-        expect(result.cursorCol).toBe(6); // Start of final 'test'
+        expect(result.cursorCol).toBe(6); // Start of final 'test' （最後の「test」の先頭）
 
         // Second word backward command should move to start of '中文'
+        // 二度目の単語単位の後退で「中文」の先頭に移ること。
         result = handleVimAction(result, {
           type: 'vim_move_word_backward' as const,
           payload: { count: 1 },
@@ -1073,6 +1106,7 @@ describe('vim-buffer-actions', () => {
         const state = createTestState(['██ █████ ██'], 0, 0);
 
         // Test w command progression
+        // w コマンドを順に実行したときの移動を検証する。
         let wResult = handleVimAction(state, {
           type: 'vim_move_word_forward' as const,
           payload: { count: 1 },
@@ -1125,7 +1159,7 @@ describe('vim-buffer-actions', () => {
           payload: { count: 1 },
         });
         expect(wResult).toHaveOnlyValidCharacters();
-        expect(wResult.cursorCol).toBe(2); // Start of 'test'
+        expect(wResult.cursorCol).toBe(2); // Start of 'test' （「test」の先頭）
 
         wResult = handleVimAction(wResult, {
           type: 'vim_move_word_forward' as const,
@@ -1134,6 +1168,7 @@ describe('vim-buffer-actions', () => {
         expect(wResult.cursorCol).toBe(6); // Start of '英文'
 
         // Test 'e' command
+        // e コマンドを検証する。
         let eResult = handleVimAction(state, {
           type: 'vim_move_word_end' as const,
           payload: { count: 1 },
@@ -1145,7 +1180,7 @@ describe('vim-buffer-actions', () => {
           type: 'vim_move_word_end' as const,
           payload: { count: 1 },
         });
-        expect(eResult.cursorCol).toBe(5); // End of test
+        expect(eResult.cursorCol).toBe(5); // End of test （test の末尾）
       });
 
       it('should handle strings starting with Arabic characters', () => {
@@ -1160,7 +1195,7 @@ describe('vim-buffer-actions', () => {
           payload: { count: 1 },
         });
         expect(wResult).toHaveOnlyValidCharacters();
-        expect(wResult.cursorCol).toBe(5); // Start of 'hello'
+        expect(wResult.cursorCol).toBe(5); // Start of 'hello' （「hello」の先頭）
 
         wResult = handleVimAction(wResult, {
           type: 'vim_move_word_forward' as const,
@@ -1169,6 +1204,7 @@ describe('vim-buffer-actions', () => {
         expect(wResult.cursorCol).toBe(10); // Start of 'سلام'
 
         // Test 'b' command from end
+        // 行末から b コマンドを実行したときの移動を検証する。
         const bState = createTestState(['مرحباhelloسلام'], 0, 13);
         let bResult = handleVimAction(bState, {
           type: 'vim_move_word_backward' as const,
@@ -1181,7 +1217,7 @@ describe('vim-buffer-actions', () => {
           type: 'vim_move_word_backward' as const,
           payload: { count: 1 },
         });
-        expect(bResult.cursorCol).toBe(5); // Start of hello
+        expect(bResult.cursorCol).toBe(5); // Start of hello （hello の先頭）
       });
     });
   });

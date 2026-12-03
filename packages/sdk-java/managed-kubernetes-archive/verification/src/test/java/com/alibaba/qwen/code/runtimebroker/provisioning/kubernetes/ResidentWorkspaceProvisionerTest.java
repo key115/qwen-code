@@ -42,6 +42,14 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ResidentWorkspaceProvisioner（runtime-kubernetes/.../ResidentWorkspaceProvisioner.java）の単体テスト。
+// ResidentWorkspaceProvisioner は設定（ManagedAgentProperties の residentWorkspaces）に列挙された常駐ワークスペースごとに
+// WorkspaceCsiRuntimeProvisioner（実際に Pod を作る委譲先）を用意し、要求をスコープで振り分けるラッパー。
+// また KubernetesRuntimeProviderFactory 経由で "kubernetes-workspace" プロバイダーとして Broker に組み込まれる。
+// モックの方針:
+// - Mockito の mockConstruction() で、テスト中に new される KubernetesHttpRuntimeClient と WorkspaceCsiRuntimeProvisioner を
+//   自動的にモックに差し替える（実ネットワークに出ない・委譲先の呼び出しを検証できる）。close() で差し替えを解除する。
+// - JdbcTemplate / DataSource / JdbcRuntimeBindingRepository もモックにし、CSI 登録情報の読み出し結果だけ固定値を返す。
 class ResidentWorkspaceProvisionerTest {
     private MockedConstruction<KubernetesHttpRuntimeClient> clients;
     private MockedConstruction<WorkspaceCsiRuntimeProvisioner> delegates;
@@ -53,6 +61,13 @@ class ResidentWorkspaceProvisionerTest {
     private final RuntimeProvisionSeed seed = new RuntimeProvisionSeed("request", "runtime", "incarnation",
             "lease", 1, "inert-test-token");
 
+    // 【補足】共通準備。手順:
+    // 1. コンストラクタのモック化を開始。
+    // 2. CSI 登録情報（PVC/PV/ディスク等）と保護 ID・イメージ・コマンドを持つ常駐ワークスペース設定（mapping）を 1 件作る。
+    // 3. Broker 設定: 分離単位 workspace、ローカル再起動復旧などは無効、Kubernetes API の URL/トークン/CA は
+    //    到達不能なダミー（.invalid ドメイン）にする（モック化されているので実際には使われない）。
+    // 4. JdbcTemplate.queryForList が登録情報の JSON を返すようにし、WorkspaceCsiReservationStore 経由で
+    //    ResidentWorkspaceProvisioner を生成する（この時点で委譲先が 1 つ new される）。
     @BeforeEach
     void setUp() throws Exception {
         clients = mockConstruction(KubernetesHttpRuntimeClient.class);
@@ -93,6 +108,8 @@ class ResidentWorkspaceProvisionerTest {
         clients.close();
     }
 
+    // 【補足】埋め込み Broker（EmbeddedBrokerFixture）にこのプロビジョナーを組み込み、ワークスペースの論理クローズ
+    // （RuntimeWarmer.supportsClose）が設定済みの常駐ワークスペースに対してだけ使え、別ワークスペースでは使えないことを検証する。
     @Test
     void logicalCloseIsAvailableOnlyForTheConfiguredResidentBinding() {
         var config = properties.getRuntimeBroker();
@@ -120,6 +137,12 @@ class ResidentWorkspaceProvisionerTest {
         }
     }
 
+    // 【補足】KubernetesRuntimeProviderFactory の検証:
+    // - validate()（設定検証）では Kubernetes クライアントを生成しない（起動時の検証で副作用を出さない）。
+    // - create() は依存ポート（RuntimeProviderDependencies）の bindings と csiReservations を使い、
+    //   両者が同じ DataSource であること・各常駐ワークスペースの CSI 登録が存在することを確認する。
+    // - プロバイダーを close すると委譲先も close される。
+    // - 依存ポートなし（NONE）では "original JDBC authority" がないとして IllegalStateException。
     @Test
     void factoryUsesOnlyOriginalCsiPortsAndDoesNotCreateClientsDuringValidation() {
         var factory = new KubernetesRuntimeProviderFactory();
@@ -146,6 +169,8 @@ class ResidentWorkspaceProvisionerTest {
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("original JDBC authority");
     }
 
+    // 【補足】常駐ワークスペースが 2 件あり、2 件目の CSI 登録確認で失敗した場合、
+    // 既に作った 1 件目の委譲先を close してから例外を投げる（リソースリークを防ぐ）ことを検証する。
     @Test
     void laterRegistrationFailureClosesEarlierDelegates() {
         var config = properties.getRuntimeBroker();
@@ -167,6 +192,9 @@ class ResidentWorkspaceProvisionerTest {
         verify(delegates.constructed().getLast()).close();
     }
 
+    // 【補足】シード（DB に永続化済みのトークン・リース ID 等）付きの provision は、同じ request と seed のインスタンスを
+    // そのまま選択された委譲先へ渡し、結果の Future も同一のものを返すことを検証する（same() で参照の同一性を確認）。
+    // シードなし版は呼ばれず、ラッパー自身は Kubernetes クライアントに触れない。
     @Test
     void forwardsTheOriginalDurableSeedToTheSelectedProvider() {
         var provider = delegates.constructed().getFirst();
@@ -179,6 +207,8 @@ class ResidentWorkspaceProvisionerTest {
         verifyNoInteractions(clients.constructed().getFirst());
     }
 
+    // 【補足】シード付きでも、テナント・ワークスペース・ストレージ・プロビジョナー種別のいずれかが設定と異なる要求は
+    // RuntimeBrokerException で拒否し、委譲先にもクライアントにも一切触れないことを検証する。
     @Test
     void seededProvisionStillRejectsUnselectedScopesAndPlacementIdentity() {
         var scope = request.getScope();
@@ -196,6 +226,9 @@ class ResidentWorkspaceProvisionerTest {
         verifyNoInteractions(delegates.constructed().getFirst(), clients.constructed().getFirst());
     }
 
+    // 【補足】シードなしの provision は、委譲先の本物の実装（thenCallRealMethod）を通っても
+    // workspace_csi_provenance_unavailable で失敗することを検証する。永続化されたシード（出所の証明）なしに
+    // Pod を作らせないための閉鎖。
     @Test
     void unseededProvisionRemainsClosed() {
         var provider = delegates.constructed().getFirst();

@@ -12,10 +12,22 @@ use crate::ax::bindings::{
 
 use super::ToolState;
 
+// 【補足】このファイルの役割: MCP ツール `double_click` の macOS 実装。登録は tools/mod.rs。
+// 対象の指定方法は 2 通り:
+//   1. AX 経路: element_index（または element_token）+ window_id で、get_window_state が返した
+//      アクセシビリティ（AX）要素を指定する。AXOpen（「開く」操作）に対応した要素ならそれを実行し、
+//      非対応なら要素の中心座標をダブルクリックする。
+//   2. ピクセル経路: x, y 座標を直接指定する（window_id があればウィンドウ内座標として扱う）。
+// app_context=true の場合は click.rs の invoke_app_click() に count=2 で丸ごと委譲する。
+// 「バックグラウンド配送」（対象アプリを最前面にせずにイベントを届ける）が既定で、届かない画面向けに
+// delivery_mode=foreground（一時的に最前面化）を選べる。多くの共通処理は click.rs と共有している。
 pub struct DoubleClickTool {
     state: Arc<ToolState>,
 }
 
+// 【補足】バックグラウンド操作の安全判定（gate_background_window_action）に渡す「操作の種類」を決める。
+// AXOpen 対応要素は AxSemantic（AX API で直接操作）、それ以外は WindowPointer（ウィンドウ宛てのマウスイベント）。
+// 種類によって事前に確認すべき条件が違うため、送信前に 1 つだけ確定させる。
 fn background_action_for_element(
     has_ax_open: bool,
 ) -> cua_driver_core::background_input::BackgroundAction {
@@ -76,6 +88,8 @@ impl Tool for DoubleClickTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        // 【補足】app_context=true なら、ボタン左・回数 2 を引数に書き足して click の
+        // アプリ単位ルーティング処理へ委譲する（ダブルクリック専用の処理はここでは行わない）。
         if args.bool_or("app_context", false) {
             let mut args = args;
             args["button"] = serde_json::json!("left");
@@ -111,6 +125,9 @@ impl Tool for DoubleClickTool {
             Ok(r) => r,
             Err(e) => return e,
         };
+        // 【補足】resolve_element_args() は element_token / element_index / snapshot_id を検証・統合し、
+        // 「要素指定なし（None）」か「どのウィンドウのどの要素か（Element）」に正規化する。
+        // 以降は (element_index, window_id) の組で AX 経路かピクセル経路かを判定する。
         let element_cache = crate::ax::cache::BoundElementCache::from_resolved(&resolved);
         let (element_index, window_id) = match resolved {
             cua_driver_core::element_token::ResolvedElement::None => (None, window_id_arg),
@@ -146,6 +163,10 @@ impl Tool for DoubleClickTool {
             // 送信前にバックグラウンドで使う操作方法を一つ選ぶ。要素が AXOpen に対応していれば、
             // その要素に直接 AX 操作を行う。それ以外ではポインターの配送先をより厳密に
             // 確認する。AXOpen の失敗から、確認を経ずにポインター操作へ移行してはならない。
+            // 【補足】AX API 呼び出しは同期処理なので spawn_blocking で実行する。失敗時は false 扱い。
+            // `_mutation_lease` は判定を通過したときに得られる利用権で、変数が生きている間（この関数の
+            // 終わりまで）同じ PID への他の変更操作と排他される。`_` 始まりの名前でも束縛は保持される点に注意
+            // （`let _ = ...` と違い即座に破棄されない）。foreground 指定時は判定を省略する。
             let has_ax_open = tokio::task::spawn_blocking(move || unsafe {
                 copy_action_names(element_ptr as AXUIElementRef)
                     .iter()
@@ -243,6 +264,8 @@ impl Tool for DoubleClickTool {
             (cx, cy, cx, cy)
         };
 
+        // 【補足】ピクセル経路のバックグラウンド判定。window_id が無い（画面座標そのまま）場合は
+        // 特定ウィンドウを対象にしないので判定しない。
         let _mutation_lease = if !delivery_mode.is_foreground() {
             if let Some(wid) = window_id {
                 match super::gate_background_window_action(
@@ -263,6 +286,7 @@ impl Tool for DoubleClickTool {
             None
         };
 
+        // 【補足】LibreOffice は座標クリックが正しく届かないため、イベント送信前に拒否する（詳細は click.rs）。
         if let Some(refusal) =
             super::click::libreoffice_pixel_refusal(crate::apps::bundle_id_for_pid(pid).as_deref())
         {
@@ -288,6 +312,10 @@ impl Tool for DoubleClickTool {
             },
         );
 
+        // 【補足】実際のイベント送信。click_at_xy_with_window_delivery の引数 2 はクリック回数、
+        // &[] は修飾キーなし。window_id があればウィンドウ宛てに、無ければ画面座標へ送る。
+        // 成功しても相手アプリが反応したかは確認できないため、結果は "verified": false /
+        // "effect": "unverifiable" と正直に報告する。
         let fg = delivery_mode.is_foreground() && window_id.is_some();
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let do_click = move || -> anyhow::Result<()> {
@@ -343,6 +371,10 @@ impl Tool for DoubleClickTool {
 // ── Blocking AX path ─────────────────────────────────────────────────────────
 // ブロッキング AX 処理。
 
+// 【補足】spawn_blocking 内（別スレッド）で実行される AX 経路の本体。
+// element_ptr は生ポインタを usize として受け取る（スレッド間で渡すため）。呼び出し側の
+// element_guard が参照を保持しているので、ここで使っている間に解放されることはない。
+// AXOpen 失敗時は座標クリックへ逃げず、「未確認」の結果を返す（上の invoke のコメント参照）。
 fn ax_double_click(
     pid: i32,
     wid: u32,
@@ -427,6 +459,8 @@ fn ax_double_click(
 mod tests {
     use super::*;
 
+    // 【補足】AXOpen の有無で操作種類が AxSemantic / WindowPointer に正しく分かれることを検証する。
+    // 取り違えると、安全判定が別条件で行われ、確認なしのポインター操作が通ってしまう恐れがある。
     #[test]
     fn background_element_route_does_not_guess_across_actuator_classes() {
         assert_eq!(

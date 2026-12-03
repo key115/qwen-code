@@ -13,6 +13,11 @@
 // @ 補完に表示するピアセッションの行。
 // docs/designs/2026-08-17-at-mention-peer-sessions.md の 6.5 節を参照。
 
+// 【補足】このファイルの役割: peerRoster.ts が持つピアセッション一覧から、`@` 補完の候補行
+// （Suggestion: 表示ラベル label・挿入値 value・説明 description）を作る純粋関数。
+// - 呼び出し元: packages/harness/cli/src/ui/hooks/useAtCompletion.ts（ファイル候補・エージェント候補と並べて表示）。
+// - 候補を選ぶと `@<ラベル>` が入力され、送信時にそのラベルがピアセッションの宛先として解決される。
+
 import {
   escapePeerLabel,
   humanizeAge,
@@ -51,6 +56,8 @@ export const MAX_PEER_SUGGESTIONS = 5;
 // キー全体との比較では空白を含むラベルを、各部分との比較ではキーの先頭がハンドルになった場合も後に続く単語を検索できる。
 // 周囲の候補源と違い、ピア行は上限 5 件を取り合う。
 // 入力ごとに関連度で候補が入れ替わる検索にする利点は乏しいため、あいまい一致は使わない。
+// 【補足】例: searchKey = "fix build bug fix build bug" のとき、partial = "fix b" は全体の前方一致で、
+// partial = "build" は空白区切りの部分（segment）の前方一致でヒットする。
 function matchesPartial(searchKey: string, partial: string): boolean {
   if (searchKey.startsWith(partial)) return true;
   return searchKey.split(' ').some((segment) => segment.startsWith(partial));
@@ -70,6 +77,8 @@ export function peerSuggestionRows(
   partial: string,
   now: number = Date.now(),
 ): Suggestion[] {
+  // 【補足】引数 now は「経過時間」表示（started 5m ago など）の基準時刻。デフォルト引数なので通常は省略され、
+  // テストでは固定値を渡して結果を安定させる。
   if (partial === '') return [];
 
   // The pattern arrives lowercased and still backslash-escaped, because the
@@ -100,6 +109,8 @@ export function peerSuggestionRows(
       .toLowerCase();
     if (!matchesPartial(searchKey, needle)) continue;
 
+    // 【補足】説明欄（description）に「session · <タイトル> · <状態> · started <経過時間>」を
+    // ` · ` 区切りで並べる。`...(条件 ? [] : [値])` は条件付きで要素を追加するスプレッド構文の定番の書き方。
     const facts = [
       'session',
       // Only when the label is not already the title, so an ordinary row does

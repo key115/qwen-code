@@ -25,7 +25,21 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: managed-csi/2（CSI Files プロトコル。CSI ボリューム上のファイル操作・
+// コンテキスト導入・ツール実行を Broker から CSI ワーカーへ HTTP で依頼する）に関する
+// HttpRuntimeTransport の単体テスト。ローカルの簡易 HTTP サーバーをワーカー役にして検証する。
+// 共通の確認ポイント:
+//   - 認証ヘッダー（Bearer トークン、リース ID / エポック）が元のシードの値どおりに付くこと
+//   - 応答ヘッダー X-Qwen-Managed-Runtime-Incarnation（ワーカーの「何代目のプロセスか」）が期待と違えば拒否
+//     （ワーカーが再起動して別物になっていたら、古い前提での操作を続けないため）
+//   - 送信前の引数チェックで弾くべきものは、サーバーへ 1 回も送らずに拒否すること（calls の回数で確認）
+// 【補足】フィクスチャや request()/seed() は ManagedCsiFilesProtocolTest（transport パッケージ）のヘルパーを再利用する。
+// 【補足】このディレクトリはビルド/CI 対象外の保管用ソース（README.md 参照）。
 class ManagedCsiFilesHttpTransportTest {
+    // 【補足】boot v5（executionBoot5）での attestCsiFiles を検証:
+    //   1. 隔離キー（isolationKey）が違う別リクエスト foreign は、I/O 前に IllegalArgumentException（calls = 0 のまま）
+    //   2. 正しいリクエストなら証明応答をそのまま返す
+    //   3. ワーカーの incarnation ヘッダーが別物になると CompletionException（失敗）になる
     @Test
     void fullBoot5AttestationBindsOriginalRequestBeforeIoAndRejectsWrongWorkerIncarnation() throws Exception {
         var fixture = ManagedCsiFilesProtocolTest.fixtures();
@@ -35,6 +49,9 @@ class ManagedCsiFilesHttpTransportTest {
         var pod = map(fixture.get("expectedPod"));
         var calls = new AtomicInteger();
         var errors = new ConcurrentLinkedQueue<Throwable>();
+        // 【補足】サーバーが返す incarnation ヘッダーの値。途中で書き換えて「別プロセスのワーカー」を模擬する。
+        // ハンドラーは別スレッドで動くので、スレッド安全な AtomicReference / AtomicInteger /
+        // ConcurrentLinkedQueue を使う。ハンドラー内の assert 失敗は errors に溜めて最後に確認する。
         var header = new AtomicReference<>(seed.getGatewayIncarnation());
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
@@ -76,6 +93,14 @@ class ManagedCsiFilesHttpTransportTest {
         }
     }
 
+    // 【補足】本番の呼び出し元（attest / attestCsi / installContext）が managed-csi/2 のパスだけを使い、
+    // 元の ID と incarnation を検証することを確認する。サーバーへの呼び出し順と期待:
+    //   0. attest        → CONTEXT_ATTEST_PATH（コンテキスト付き起動証明）、storageId が一致
+    //   1. attestCsi     → ATTEST_PATH（CSI ストレージ証明）
+    //   2. installContext → CONTEXT_PATH（ワークスペースへのコンテキスト導入）
+    //   3. attest（重複キーを含む不正 JSON を返す）→ 失敗
+    //   4. attest（incarnation が別物）→ 失敗
+    //   最後に、別セッションのレコードでの installContext は送信前に拒否（合計呼び出しは 5 回）。
     @Test
     void actualPrivateProducersUseOnlyCsi2AndVerifyOriginalIdentityAndIncarnation() throws Exception {
         var fixture = ManagedCsiFilesProtocolTest.fixtures();
@@ -94,6 +119,7 @@ class ManagedCsiFilesHttpTransportTest {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             try {
+                // 【補足】4 回目以降（index >= 3）は再び attest（操作 0）の期待値で検証する。
                 int index = calls.getAndIncrement();
                 int operation = index < 3 ? index : 0;
                 assertEquals(paths.get(operation), exchange.getRequestURI().toString());
@@ -122,6 +148,9 @@ class ManagedCsiFilesHttpTransportTest {
             var transport = new HttpRuntimeTransport();
             assertEquals(request.getStorageId(), transport.attest(lease, request, seed).toCompletableFuture().join().getStorageId());
             assertTrue(BrokerValues.sameJsonMap(replies.get(1), transport.attestCsi(lease, request, seed, storage, pod).toCompletableFuture().join()));
+            // 【補足】installContext に必要な ContextBinding（どのワークスペース・世代・設定を導入するか）、
+            // RuntimeBindingRecord（READY 状態の Runtime）、RuntimeSessionRecord（取得中 ACQUIRING のセッション）を
+            // フィクスチャの値から手で組み立てる。DB は使わない。
             var value = map(map(fixture.get("installationRequest")).get("context"));
             var context = map(value.get("binding"));
             var binding = new ContextBinding((String) context.get("tenantId"), (String) context.get("workspaceId"),
@@ -149,6 +178,12 @@ class ManagedCsiFilesHttpTransportTest {
             server.stop(0);
         }
     }
+    // 【補足】csiFileExecute（CSI ワーカー上でのツール実行結果の取得）の応答サイズ上限を検証する。
+    // 実行結果は通常の制御メッセージより大きくなり得るため、ワーカー側と同じ上限
+    // CsiNativeReadbackProtocol.EXECUTION_RESULT_LIMIT（1 MiB）を使う一方、認証情報は元のシードのままであること:
+    //   1. 「中」× 25000（UTF-8 で約 75 KB。HttpRuntimeTransport の通常の制御用上限 BODY_LIMIT_BYTES = 16 KiB なら超える）→ 受理される
+    //   2. 結果 JSON 全体がちょうど上限になる長さ → 受理される
+    //   3. さらに 1 バイト多い → CompletionException（上限超過で拒否）
     @Test
     void executionHttpUsesTheWorkerBodyLimitWhileKeepingOriginalCredentials() throws Exception {
         var fixture = ManagedCsiFilesProtocolTest.fixtures();
@@ -193,6 +228,8 @@ class ManagedCsiFilesHttpTransportTest {
                     seed.getToken(), seed.getLeaseId(), seed.getEpoch());
             assertTrue(BrokerValues.sameJsonMap(CsiNativeReadbackProtocolTest.executionResult(text.get()),
                     transport.csiFileExecute(lease, request, seed, boot, binding, "execution").toCompletableFuture().join()));
+            // 【補足】overhead は本文が空のときの結果 JSON のバイト数。上限からこれを引いた長さの本文にすると、
+            // JSON 全体がちょうど上限ぴったりになる。
             int overhead = JsonCodec.encode(CsiNativeReadbackProtocolTest.executionResult("")).length;
             text.set("x".repeat(CsiNativeReadbackProtocol.EXECUTION_RESULT_LIMIT - overhead));
             assertTrue(BrokerValues.sameJsonMap(CsiNativeReadbackProtocolTest.executionResult(text.get()),

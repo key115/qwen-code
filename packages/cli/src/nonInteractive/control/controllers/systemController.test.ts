@@ -15,6 +15,14 @@ import type { IControlContext } from '../ControlContext.js';
 import type { IPendingRequestRegistry } from './baseController.js';
 import { SystemController } from './systemController.js';
 
+// 【補足】このファイルの役割: ./systemController.ts（SDK から stdio 経由で届くシステム系の制御リクエスト
+// initialize / set_workflow_mode / set_effort / supported_commands / get_available_models など）のユニットテスト。
+// SDK（ホストアプリ）と CLI の間の制御プロトコルの応答形式と、競合状態・不正値への耐性を確認する。
+// Config は必要なメソッドだけを vi.fn() で持つモックで、実際のモデル接続や設定ファイルは使わない。
+// ファイル先頭の `@vitest-environment jsdom` はこのテストをブラウザ風の DOM 環境で実行する指定。
+
+// 【補足】デバッグロガーをモック化し、警告ログの文言を検証できるようにする。
+// vi.mock のファクトリから参照するので vi.hoisted で先に生成する。
 const { mockDebugLogger } = vi.hoisted(() => ({
   mockDebugLogger: {
     debug: vi.fn(),
@@ -24,15 +32,20 @@ const { mockDebugLogger } = vi.hoisted(() => ({
   },
 }));
 
+// 【補足】core パッケージは本物を使いつつ、createDebugLogger だけ差し替える（部分モック）。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@qwen-code/qwen-code-core')>()),
   createDebugLogger: () => mockDebugLogger,
 }));
 
+// 【補足】スラッシュコマンド一覧の取得をモック化し、supported_commands テストで戻り値を制御する。
 vi.mock('../../../nonInteractiveCliCommands.js', () => ({
   getAvailableCommands: vi.fn(),
 }));
 
+// 【補足】コントローラーに渡す制御コンテキスト（IControlContext）のテスト用ファクトリ。
+// 既定値として最小限の Config モックや出力アダプターを用意し、overrides で一部だけ差し替えられる。
+// Partial<T> は T の全プロパティを省略可能にした型（必要な項目だけ渡せる）。
 function createContext(
   overrides: Partial<IControlContext> = {},
 ): IControlContext {
@@ -69,6 +82,8 @@ function createContext(
   };
 }
 
+// 【補足】保留中リクエスト登録簿のダミー。一部のテストでは registerIncomingRequest の実装を差し替え、
+// リクエストごとの AbortController を捕まえて外から中断させる。
 function createRegistry(): IPendingRequestRegistry {
   return {
     registerIncomingRequest: vi.fn(),
@@ -79,6 +94,10 @@ function createRegistry(): IPendingRequestRegistry {
 }
 
 describe('SystemController', () => {
+  // 【補足】initialize で workflowMode: false が明示された場合、すぐに確定（setWorkflowMode）させず
+  // stageInitialWorkflowMode で「初期値として予約」するだけであること、応答には「設定可能」という能力
+  // （can_set_workflow_mode）だけを返し、適用済みのような requested フィールドを含めないことを確認する。
+  // 【推測】Workflow モードはセッション初期化の完了後に確定するため、初期化中は予約にとどめている。
   it('stages explicit false during initialize without claiming durable application', async () => {
     const context = createContext();
     context.config.stageInitialWorkflowMode = vi.fn();
@@ -103,6 +122,9 @@ describe('SystemController', () => {
     expect(response).not.toHaveProperty('requested');
   });
 
+  // 【補足】get_workflow_mode / set_workflow_mode はどちらも waitForInitialization（セッション初期化完了）を
+  // 待ってから Config を読み書きすることを確認する。await Promise.resolve() で 1 マイクロタスク進めても
+  // まだ呼ばれていないこと、ready() で初期化完了を通知した後に初めて呼ばれることで順序を検証している。
   it('waits for authoritative initialization for both read and write', async () => {
     const context = createContext();
     let ready!: () => void;
@@ -141,6 +163,7 @@ describe('SystemController', () => {
     expect(context.config.setReasoningEffort).not.toHaveBeenCalled();
   });
 
+  // 【補足】初期化自体が失敗した場合、そのエラーをそのまま返し、モードを変更しないことを確認する。
   it('propagates a rejected initialization without mutating mode', async () => {
     const context = createContext({
       waitForInitialization: async () => {
@@ -162,6 +185,8 @@ describe('SystemController', () => {
     expect(context.config.setWorkflowMode).not.toHaveBeenCalled();
   });
 
+  // 【補足】set_workflow_mode の応答は setWorkflowMode が返した「確定時点のスナップショット」であり、
+  // その後に getWorkflowMode で読み直した（別の変更が入ったかもしれない）値ではないことを確認する。
   it('returns the committed Workflow mode snapshot without reading a later mutation', async () => {
     const context = createContext();
     const committed = { requested: true, available: true, effective: true };
@@ -186,6 +211,10 @@ describe('SystemController', () => {
     expect(context.config.getWorkflowMode).not.toHaveBeenCalled();
   });
 
+  // 【補足】setWorkflowMode の確定（commit Promise の解決）後、応答を返す前にセッションが切り替わった／
+  // リクエストが中断された場合、'Session changed or request aborted' で失敗させることを確認する。
+  // 古いセッション向けの応答を新しいセッションに返してしまう競合を防ぐため。
+  // `as const` を付けると配列要素がリテラル型になり、change の型が 'session switch' | 'request cancellation' になる。
   it.each(['session switch', 'request cancellation'] as const)(
     'rejects %s after the Workflow mode setter commits but before its response resumes',
     async (change) => {
@@ -235,6 +264,8 @@ describe('SystemController', () => {
     },
   );
 
+  // 【補足】supported_commands はコマンド名の一覧だけを返すこと、getAvailableCommands にはセッションの
+  // settings が渡されること（Skill などファイルベースのコマンド登録に設定が必要なため）を確認する。
   it('loads supported commands with the session settings for Skill registration', async () => {
     const context = createContext();
     const controller = new SystemController(
@@ -267,6 +298,9 @@ describe('SystemController', () => {
     );
   });
 
+  // 【補足】initialize の timeout.canUseTool（SDK 側のツール使用許可判定を待つ時間）の検証。
+  // 1〜600,000ms（10 分）の有限の正の数だけを受け付け、上限超過・負数・0・Infinity・NaN・巨大値は
+  // 無視して未設定（undefined＝既定値を使う）にする。SDK から不正値が来ても永久待ちや即時タイムアウトを防ぐ。
   describe('initialize timeout validation', () => {
     it('accepts valid timeout within bounds', async () => {
       const context = createContext();
@@ -421,6 +455,8 @@ describe('SystemController', () => {
     });
   });
 
+  // 【補足】initialize で渡された MCP サーバー設定のうち、バージョン交渉（versionNegotiation）や
+  // MCP App リソースの上限（サイズ・タイムアウト）といった項目が欠落せず Config.addMcpServers に渡ることを確認する。
   describe('initialize MCP configuration', () => {
     it('preserves MCP negotiation and App resource limits', async () => {
       const context = createContext();
@@ -456,6 +492,8 @@ describe('SystemController', () => {
     });
   });
 
+  // 【補足】continue_last_turn（中断された直前のターンを再開する要求）は、セッション側が登録したコールバック
+  // （onContinueLastTurn）に委譲し、その結果を応答にマージする。コールバック未登録なら明示的にエラーにする。
   describe('continue_last_turn', () => {
     it('delegates to the session callback and merges its payload', async () => {
       const onContinueLastTurn = vi.fn().mockResolvedValue({
@@ -497,6 +535,10 @@ describe('SystemController', () => {
     });
   });
 
+  // 【補足】set_effort（推論の深さ reasoning effort の変更）の検証。設定後に getReasoningEffort で読み戻し、
+  // 一致すれば applied: true。一致しない（thinking 無効など）場合や、より優先度の高い設定
+  // （samplingParams.enable_thinking など）が上書きしている場合は applied: false と override 情報を返す。
+  // `as ReturnType<typeof vi.fn>` は Config 型のメソッドをモック関数として扱うためのキャスト。
   describe('set_effort', () => {
     it('sets effort and returns applied=true when read-back matches', async () => {
       const context = createContext();
@@ -611,6 +653,8 @@ describe('SystemController', () => {
     });
   });
 
+  // 【補足】利用可能なモデル一覧を返す際、baseUrl（社内プロキシ URL）や envKey（API キーの環境変数名）などの
+  // 内部情報を SDK に漏らさないこと、画像生成専用モデル（imageOnly）は一覧から除外されることを確認する。
   describe('get_available_models', () => {
     it('returns models without exposing baseUrl or envKey', async () => {
       const context = createContext();
@@ -674,6 +718,7 @@ describe('SystemController', () => {
     });
   });
 
+  // 【補足】使用量ダッシュボード情報の応答に subtype・生成時刻・サマリーが含まれることを確認する（range は任意）。
   describe('get_usage_info', () => {
     it('returns dashboard with subtype when range is provided', async () => {
       const controller = new SystemController(
@@ -709,6 +754,8 @@ describe('SystemController', () => {
     });
   });
 
+  // 【補足】initialize 時に effort を指定した場合の検証。結果は応答の effort_status に入り、適用されなかった場合は
+  // reason（理由。複数あれば '; ' で連結）付きで返し、デバッグログに警告を出す。不正値なら initialize 自体を失敗させる。
   describe('initialize with effort', () => {
     it('sets effort during initialize when provided', async () => {
       const context = createContext();

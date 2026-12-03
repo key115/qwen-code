@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: AutoDream（autoDreamService.ts）の「識別情報（identity）」に関する結合テスト。
+// AutoDream は、メインセッションのターン完了後（hooks/coordinators.ts から executeAutoDream が呼ばれる）に
+// バックグラウンドでフォークしたエージェント（runForkedAgent）を走らせ、過去のセッション記録から
+// メモリを整理・統合する「夢を見る」ような処理。ここでは次の 2 点を検証する:
+//   1. フォークに渡すツール定義（tool schema）は、起動したその瞬間の親のスナップショットに固定されること。
+//      プロンプトキャッシュ（prompt cache）を親と一致させるため、後からツールが増えても変わってはいけない。
+//   2. フォーク内で発火したフック（PostToolUse 等）が「auto_dream エージェントによるもの」として
+//      正しくタグ付けされ、その識別情報が非同期処理の境界を越えても保たれ、終了後に前景（メイン）側へ漏れないこと。
+// runForkedAgent（LLM を実際に呼ぶ部分）だけをモックし、フック実行系（HookEventHandler / HookRunner /
+// HookAggregator）は本物を使う。Storage.getGlobalConfigDir を一時ディレクトリへ向け、ディスク汚染を防ぐ。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -54,6 +64,13 @@ describe('AutoDream hook identity', () => {
   let action: ReturnType<typeof vi.fn>;
   let unsubscribe: Array<() => void>;
 
+  // 【補足】準備内容:
+  //   1. 一時ディレクトリに「過去セッションの記録（previous-session.jsonl）」を 1 件置く
+  //      （minSessions: 1 なので、AutoDream が実行条件を満たす）
+  //   2. AutoDream が参照する Config のメソッドだけを持つ偽 Config を作る（メモリ有効・信頼済みフォルダ等）
+  //   3. 常に 'visible-hook' を返す偽 HookPlanner と本物の HookRunner で HookEventHandler を組み立てる
+  //   4. coreEvents の HookStart / HookEnd イベントを購読し、starts / ends に記録する
+  //   5. initAutoDream(config) でサービスを初期化する
   beforeEach(async () => {
     vi.mocked(runForkedAgent).mockReset();
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'test-dream-identity-'));
@@ -139,6 +156,12 @@ describe('AutoDream hook identity', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】ツール定義のスナップショット固定を検証する（ツール説明文の版 full / lean と、ツール無し empty の 3 通り）。
+  //   1. executeAutoDream を呼んだ直後（await する前）に、親のツール定義が 1 回だけ取得されていること
+  //   2. その後に親側のツール一覧を書き換えても（ツール追加 → 別の内容に差し替え）、
+  //   3. フォークに渡された toolRegistry は最初のスナップショット（expected）のままであること
+  //   4. フォーク用レジストリは agentContext 側のレジストリとは別インスタンスであること
+  //   5. 起動元のリクエストセット ID（parentRequestSetId）が引き継がれること
   it.each(['full', 'lean', 'empty'] as const)(
     'binds the triggering %s tool snapshot before background work yields',
     async (bundle) => {
@@ -173,6 +196,10 @@ describe('AutoDream hook identity', () => {
       expect(getParentToolSchemas).toHaveBeenCalledTimes(1);
       // Simulate registry refresh and the next foreground request while the
       // background scan is pending. Neither may change this fork's surface.
+      //
+      // 日本語
+      // バックグラウンドのスキャンが保留中の間に、ツールレジストリの更新と次の前景リクエストが
+      // 起きた状況を再現する。どちらもこのフォークが使うツール群を変えてはならない。
       liveSchemas.push({ name: 'LaterTool', description: 'later tool' });
       liveSchemas = [
         { name: 'Edit', description: 'next request description' },
@@ -188,6 +215,16 @@ describe('AutoDream hook identity', () => {
     },
   );
 
+  // 【補足】フックの識別情報の検証（フォークが成功する場合 false / 失敗する場合 true の 2 通り）。
+  // 偽の runForkedAgent の中で:
+  //   - getAgentContext()（AsyncLocalStorage 由来の「現在のエージェント情報」）を記録
+  //   - setImmediate で一度イベントループを回して非同期境界をまたぎ、再度記録（同じ値が保たれるか）
+  //   - PostToolUse フックを発火させる
+  // 確認すること:
+  //   - フックは実行され、フック入力に agent_id / agent_type: 'auto_dream' / tool_use_id が付く
+  //   - HookStart / HookEnd イベントにも同じ agentId が付く
+  //   - AutoDream 終了後（失敗時も）は getAgentContext() が undefined に戻る（識別情報が漏れない）
+  //   - その後の前景のフック発火では agentId が付かない
   it.each([false, true])(
     'executes and tags hooks across async boundaries without leaking identity (fork fails: %s)',
     async (failFork) => {

@@ -10,7 +10,20 @@ import {
   createPermissionModes,
 } from './permission-manager.js';
 
+// 【補足】このファイルの役割: 管理ポリシー（ManagedPolicy、組織の管理者が配布する権限ポリシー）の「準備完了」待ちと、
+// SessionPermissionManager のツール判定入口（check / checkWithChecker）との順序関係を検証するテスト。
+// managedPolicy.whenReady() は「ポリシーの初回読み込みが終わるまで待つ Promise」を返す任意メソッドで、
+// session-permission-manager.ts の check()/checkWithChecker() は判定前にこれを await する。
+// 検証したいこと:
+//   1. whenReady が無い（静的なポリシー）場合は待たずに即座に判定を始める（不要な非同期待ちを増やさない）
+//   2. whenReady がある場合、初回読み込みが終わる前のツール呼び出しでも、読み込み後のポリシーで判定される
+//      （読み込み前の「空ポリシー」で許可してしまう抜け穴を防ぐ）
+// 各テストでは PermissionManager をサブクラス化し、initialize() で managedPolicy と modes を差し替える。
+
 describe('managed policy readiness at tool entry', () => {
+  // 【補足】whenReady を持たないポリシーでは、check()/checkWithChecker() を呼んだ直後（await する前）に
+  // もうモード制限の読み取り（getModeRestriction）が行われていることを検証する。
+  // async 関数は最初の await までは同期的に実行されるので、待ちが無ければ呼び出し直後に readRestriction が呼ばれている。
   it.each(['check', 'checkWithChecker'] as const)(
     'preserves immediate local checks without a dynamic policy in %s',
     async (entry) => {
@@ -45,6 +58,8 @@ describe('managed policy readiness at tool entry', () => {
           entry === 'check'
             ? session.check(request)
             : session.checkWithChecker(request, checker);
+        // 【補足】expect が先に失敗した場合でも「未処理の Promise 拒否（unhandled rejection）」にならないよう、
+        // 空の catch を付けておく。`void` は戻り値を意図的に捨てる書き方（lint 対策）。
         void decision.catch(() => {});
         expect(readRestriction).toHaveBeenCalled();
         expect(await decision).toMatchObject({ kind: 'allow' });
@@ -55,6 +70,13 @@ describe('managed policy readiness at tool entry', () => {
     },
   );
 
+  // 【補足】ポリシー読み込み中に呼ばれた Read の判定が、読み込み完了後の管理ルール（policySettings の deny: Read）で
+  // 拒否されることを検証する。ユーザー設定には allow: Read があり、モードも yolo だが、管理ルールの deny が優先される。
+  // 手順:
+  //   1. ready（未解決の Promise）を whenReady として返す → check() は待ち状態になる
+  //   2. restricted = true にしてから finish() で ready を解決 → 待っていた判定は最新のルールを読んで deny
+  //   3. restricted = false に戻すと、次の判定は allow（ルールは判定時に毎回読み直される）
+  // `let finish!: () => void` の `!` は「後で必ず代入される」と TypeScript に伝える確定代入アサーション。
   it('applies managed command rules from the first read before local allow rules', async () => {
     let finish!: () => void;
     const ready = new Promise<void>((resolve) => {
@@ -107,6 +129,10 @@ describe('managed policy readiness at tool entry', () => {
     }
   });
 
+  // 【補足】auto / yolo モードで、ポリシー読み込み前に呼ばれた判定がツールのチェッカーを実行せずに待つこと、
+  // そして読み込み後にモード制限（ここでは 'Host policy restriction'）が見つかればチェッカーを呼ばずに deny することを検証する。
+  // ordinary（通常の check）と custom（checkWithChecker）の両方の入口で whenReady が 1 回ずつ（計 2 回）呼ばれる。
+  // 制限を外した後の判定では、チェッカーがちょうど 1 回実行されて allow になる。
   it.each(['auto', 'yolo'] as const)(
     'waits for the first policy before checking tools in %s',
     async (mode) => {

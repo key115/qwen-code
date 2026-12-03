@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: classifier.ts の createClassifierSnapshot()（分類器に渡す入力一式＝スナップショットを
+// 作る関数）が、Bash ツール入力の `risk` フラグを取り除くことを検証する。
+// risk はモデル自身が「この操作は危険かも」と申告するフラグで、auto-review-policy.ts の一次審査専用。
+// 分類器（LLM/JEV 判定器）に見せると判断が引きずられかねないため、履歴・操作文・入力のすべてから外す。
+// 同時に「呼び出し元が持つ元の入力オブジェクトを書き換えない（非破壊）」ことも確認する。
+
 import { describe, expect, it, vi } from 'vitest';
 import type { Judge } from '../../../judgment/types.js';
 import { JevAutoJudge } from './auto-judge.js';
@@ -13,12 +19,20 @@ import {
   type ClassifierMessage,
 } from './classifier.js';
 
+// 【補足】スナップショット作成に必要な実行時情報の最小構成（LLM 呼び出し関数やユーザー設定は無し）。
 const runtime = {
   invokeFn: null,
   userConfig: undefined,
   userInstructions: undefined,
 };
 
+// 【補足】JEV 判定器の実行モード 'primary'（判定を実際の許可/拒否に使う）と 'shadow'
+// （【推測】記録用の影実行）の両方で、risk が true / false / 未指定のいずれでも同じく除去されることを確認する。
+// 検証の流れ:
+// 1. risk 付きの Bash 入力と、それを含む会話履歴（user → assistant の tool_use → tool_result）を用意。
+// 2. createClassifierSnapshot() でスナップショットを作り、JevAutoJudge に判定させる（judge 関数はモックで常に allow）。
+// 3. judge に渡された state.history / state.action、snapshot.input / llmAction / llmTranscript に risk が無いこと。
+// 4. structuredClone で取っておいた元データと比較し、元の input / messages が変更されていないこと。
 describe.each(['primary', 'shadow'] as const)(
   'Bash risk in %s approval',
   (executionMode) => {
@@ -46,6 +60,9 @@ describe.each(['primary', 'shadow'] as const)(
         ];
         const original = structuredClone({ input, messages });
         // An absent projector exercises the raw-input fallback as well as history.
+        // 投影関数（projector）が無い状態にすることで、履歴だけでなく生入力へのフォールバック経路も通す。
+        // 【補足】createEmptyToolLookup() はツール定義が 1 つも無い参照表。ツールごとの「分類器向け表示形式」が
+        // 得られないため、入力をそのまま JSON 化する経路になる。
         const snapshot = createClassifierSnapshot(
           runtime,
           messages,
@@ -112,6 +129,8 @@ describe.each(['primary', 'shadow'] as const)(
   },
 );
 
+// 【補足】risk の除去は Bash 専用であること。別ツール（CustomTool）が risk という名前の引数を
+// 正当に持っていても、それは消さずにそのまま分類器へ渡す（ツール固有の意味を壊さないため）。
 it('preserves another tool’s risk argument and Bash command text', () => {
   const input = { risk: true, command: 'echo risk' };
   const messages: ClassifierMessage[] = [

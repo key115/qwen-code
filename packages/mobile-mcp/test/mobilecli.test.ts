@@ -1,10 +1,16 @@
 import { test, expect } from '@playwright/test';
 import { Mobilecli } from '../src/mobilecli';
 
+// 【補足】このファイルの役割: src/mobilecli.ts の Mobilecli（外部コマンド mobilecli を呼び出すラッパー）の単体テスト。
+// - getVersion: 実際の mobilecli バイナリを呼ぶテスト（インストールされている前提）と、
+//   executeCommand を差し替えて組み立てた引数を確認するテストがある。
+// - getDevices: オプション（platform / type / includeOffline）が正しいコマンドライン引数に変換されるかを確認する。
 type ExecuteCommandCall = {
   args: string[];
 };
 
+// 【補足】executeCommand を固定応答を返す関数で上書きしたテスト用インスタンスを作るヘルパー。
+// 実プロセスを起動せず、渡された引数を calls に記録するので「どんなコマンドを組み立てたか」を検証できる。
 function createMockMobilecli(mockResponse: string): {
   mobilecli: Mobilecli;
   calls: ExecuteCommandCall[];
@@ -33,6 +39,7 @@ test.describe('mobilecli', () => {
     test('should return version in correct format', () => {
       const version = mobilecli.getVersion();
       // Version should be in format like "0.0.45" or similar
+      // バージョンは "0.0.45" のような形式（X.Y.Z）のはず
       const versionPattern = /^\d+\.\d+\.\d+/;
       expect(
         version,
@@ -40,6 +47,8 @@ test.describe('mobilecli', () => {
       ).toMatch(versionPattern);
     });
 
+    // 【補足】MOBILECLI_PATH にディレクトリ（実行できないパス）を指定すると、getVersion が例外ではなく
+    // 'failed' を含む文字列を返す（呼び出し側がエラー表示に使う）ことを確認する。finally で環境変数を戻す。
     test('should return failed when MOBILECLI_PATH points to invalid location', () => {
       try {
         process.env.MOBILECLI_PATH = '/tmp';
@@ -54,6 +63,7 @@ test.describe('mobilecli', () => {
       }
     });
 
+    // 【補足】'mobilecli version 1.0.0' という出力からバージョン番号部分だけを取り出すことも確認している。
     test('should call executeCommand with --version argument', () => {
       const { mobilecli, calls } = createMockMobilecli(
         'mobilecli version 1.0.0',
@@ -114,6 +124,7 @@ test.describe('mobilecli', () => {
       expect(calls[0].args).toEqual(['devices', '--include-offline']);
     });
 
+    // 【補足】複数オプションを指定したとき、--include-offline → --platform → --type の固定順で引数が並ぶことを確認する。
     test('should call executeCommand with combined options', () => {
       const { mobilecli, calls } = createMockMobilecli(mockDevicesResponse);
       mobilecli.getDevices({

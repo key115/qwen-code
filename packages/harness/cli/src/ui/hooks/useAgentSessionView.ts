@@ -7,6 +7,10 @@
 
 import { useReducer, useCallback } from 'react';
 
+// 【補足】このファイルの役割: 画面に並ぶ実行中のサブエージェント／ワークフローの一覧（エージェントセッションレール）の
+// 表示状態（折りたたみ／展開、選択中の行、キーボードフォーカス）を useReducer で管理するフック。
+// - 呼び出し元: packages/harness/cli/src/ui/components/AgentSessionRail.tsx。
+// - 'compact' は折りたたみ表示、'expanded' は展開表示。フォーカスを得ると展開し、外れると折りたたむ。
 export type AgentRailMode = 'compact' | 'expanded';
 
 export interface AgentSessionViewState {
@@ -15,6 +19,10 @@ export interface AgentSessionViewState {
   focused: boolean;
 }
 
+// 【補足】アクション一覧（type で判別する判別共用体）。
+// MOVE_SELECTION: 選択行を delta だけ上下に動かす（範囲外にははみ出さない）。FOCUS_AT: 指定行を選択してフォーカス。
+// EXPAND / FOCUS / BLUR: 展開・フォーカス取得・フォーカス解除。CLAMP: 行数が減ったときに選択位置を範囲内へ戻す。
+// itemCount をアクションに含めるのは、リデューサーが行の一覧そのものを知らないため。
 type AgentSessionViewAction =
   | { type: 'MOVE_SELECTION'; delta: number; itemCount: number }
   | { type: 'FOCUS_AT'; index: number; itemCount: number }
@@ -29,6 +37,8 @@ const initialState: AgentSessionViewState = {
   focused: false,
 };
 
+// 【補足】状態が変わらないときは同じ state オブジェクトをそのまま返す。React は参照が同じなら
+// 再描画を省略できるため、無駄な再描画を防げる（各 case の `? state :` の分岐はそのため）。
 function agentSessionViewReducer(
   state: AgentSessionViewState,
   action: AgentSessionViewAction,

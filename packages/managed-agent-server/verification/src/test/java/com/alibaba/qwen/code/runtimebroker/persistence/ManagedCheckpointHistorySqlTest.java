@@ -23,6 +23,15 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: ページ分割されたチェックポイント（paged checkpoint）の読み戻しを、実際の
+// セッションストア（managed session store）経由の SQL で検証するテスト。
+// 検証対象は contracts/src/main/java/.../runtimebroker/ManagedCheckpointHistory.java。
+// チェックポイントはエージェントのツール実行状態のスナップショットで、ツール実行履歴が大きくなると
+// 古い分を「履歴ページ」（kind = managed-checkpoint-history）という別リソースに切り出し、
+// ルートのチェックポイントからは previous で連結されたページへの参照（ref）だけを持つ（物理形式）。
+// readCheckpoint()/hydrate() はページを辿って結合し、元の論理形式（Harness v1 の実行状態）に復元する。
+// DB は既定で H2（MySQL 互換モード）。dataSource() を上書きするサブクラス
+// runtimebroker/ManagedCheckpointHistoryMySqlIT が同じテストを本物の MySQL で再実行する（そのため public/protected）。
 public class ManagedCheckpointHistorySqlTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String TOKEN = "a".repeat(32);
@@ -31,6 +40,7 @@ public class ManagedCheckpointHistorySqlTest {
     private String session;
     private ObjectNode pageRef;
 
+    // 【補足】テスト用 DB の差し替えポイント。MySQL 版 IT がオーバーライドする。
     protected DataSource dataSource() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:checkpoint-history-" + UUID.randomUUID()
@@ -38,6 +48,12 @@ public class ManagedCheckpointHistorySqlTest {
         return source;
     }
 
+    // 【補足】各テストの前準備。以下の順でセッションストアに「履歴ページが 1 枚コミット済み」の状態を作る:
+    //   1. スキーマを初期化し、セッションの書き込み権（writer）を TOKEN で取得する（acquireWriter）
+    //   2. ツール実行 1 件（state=settled）を含む履歴ページ JSON と、その結果本体リソース（outcome）を作る
+    //   3. ページ・outcome を resources に含めた genesis（セッション作成）トランザクションを commit する
+    //   4. 後でルートのチェックポイントから参照できるよう、ページの参照（本体 bytesBase64 を除いたもの）を pageRef に保存する
+    // contentDigest / recordDigest は records 本文の SHA-256 で、ストア側が改ざん・不整合の検出に使う。
     @BeforeEach
     public void setUp() throws Exception {
         var source = dataSource();
@@ -75,6 +91,12 @@ public class ManagedCheckpointHistorySqlTest {
         transaction.execute(status -> store.commit("tenant", session, TOKEN, request));
     }
 
+    // 【補足】コミット済みのルートチェックポイントを readCheckpoint() で読むと、履歴ページが辿られて
+    // 論理形式に復元される（hydrate）ことを確認する。具体的には:
+    //   - 物理形式専用のフィールド storageProfile / history が取り除かれている
+    //   - ルートでは空だった tools.items に、履歴ページ側のツール実行 1 件（execution / outcome 参照）が結合されている
+    //   - hydrate() を直接呼んだ結果と一致する
+    //   - contextRef が指すリソースもストアから読める
     @Test
     public void committedCheckpointHydratesItsCommittedPage() throws Exception {
         ObjectNode root = commitCheckpoint();
@@ -92,11 +114,17 @@ public class ManagedCheckpointHistorySqlTest {
         assertThat(committedResource(state.path("contextRef"))).isEqualTo("{}".getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】リソース参照（resourceId）から、セッションストアにコミット済みのバイト列を読み出すリゾルバ。
+    // ManagedCheckpointHistory の Function<JsonNode, byte[]> 引数として this::committedResource で渡す。
     private byte[] committedResource(JsonNode ref) {
         return com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(jdbc)
                 .readResource("tenant", "workspace", session, ref.path("resourceId").asText(), TOKEN).bytes();
     }
 
+    // 【補足】ページ形式（PROFILE = managed-checkpoint-paged/1）のルートチェックポイントを作り、
+    // 2 回目のトランザクション（expectedJournalRevision=1）としてイベント 1 件と一緒にコミットする。
+    // history.ref が setUp() で保存した pageRef を指し、toolCount=1 はページ側に 1 件あることを宣言する。
+    // 戻り値はコミットしたルート（物理形式）の JSON。
     private ObjectNode commitCheckpoint() throws Exception {
         ObjectNode active = resource("active", "managed-context", "{}");
         ObjectNode activeRef = active.deepCopy();
@@ -133,6 +161,8 @@ public class ManagedCheckpointHistorySqlTest {
         return root;
     }
 
+    // 【補足】ストアに保存するリソース記述子を作る。長さ・SHA-256 ダイジェスト・Base64 本文を持つ。
+    // 参照として使うときは呼び出し側で bytesBase64 を削除する（本文なしの参照になる）。
     private static ObjectNode resource(String id, String kind, String body) {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         return JSON.createObjectNode().put("resourceId", id).put("kind", kind).put("schemaVersion", 1)

@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ステータス行に「42% context used」のような
+// コンテキストウィンドウ（context window: モデルが一度に読めるトークン上限）の使用率を表示する。
+// 呼び出し元は components/StatusRow.tsx。promptTokenCount は直近の API 応答で報告された
+// プロンプトのトークン数で、それをウィンドウサイズで割って % にする。
+// 使用率が警告/エラーのしきい値を超えると黄/赤に色が変わり、自動圧縮（compression）が近いことを知らせる。
+// しきい値計算は core の calculateTokenWarningState*（StatusLineDefault.tsx も同じ基準を使う）。
 import { Text } from 'ink';
 import {
   calculateTokenWarningState,
@@ -37,6 +43,10 @@ export const ContextUsageDisplay = ({
   // 呼び出し側でウィンドウサイズを求めていない2つの経路でも、同じ Config からウィンドウサイズを取得する。
   // これがないと、モデル一覧に記載された上限に戻ってしまう。
   const config = useConfig();
+  // 【補足】listed はモデル一覧（設定）に載っているモデル情報。ウィンドウサイズの決定順は
+  // 1) 呼び出し側から渡された contextWindowSize → 2) Config が求めた実効ウィンドウ、の順（`??` は
+  // 左辺が null/undefined のときだけ右辺を使う演算子）。
+  // raw は「圧縮用の予約分などを差し引く前の生のウィンドウサイズ」で、% 表示はこれを分母にする。
   const listed = useModel(config, model);
   const resolvedContextWindow =
     contextWindowSize ??
@@ -55,6 +65,9 @@ export const ContextUsageDisplay = ({
         );
   const percentageUsed = (percentage * 100).toFixed(0);
 
+  // 【補足】文字色を決める。通常はグレー、警告しきい値超えで警告色、エラーしきい値超え
+  // またはブロック上限（これ以上送れない）で赤。ウィンドウサイズが分かる場合は実効サイズ基準で、
+  // 分からずモデル名だけある場合はモデル情報から推定して判定する。
   let textColor = theme.text.secondary;
   if (rawContextWindowSize && rawContextWindowSize > 0) {
     const warningContextWindowSize = model
@@ -82,6 +95,7 @@ export const ContextUsageDisplay = ({
     }
   }
 
+  // 【補足】端末幅が狭いときは「42%」だけの短い表記にしてステータス行のはみ出しを防ぐ。
   const label =
     terminalWidth < MIN_TERMINAL_WIDTH_FOR_FULL_LABEL
       ? `${percentageUsed}%`

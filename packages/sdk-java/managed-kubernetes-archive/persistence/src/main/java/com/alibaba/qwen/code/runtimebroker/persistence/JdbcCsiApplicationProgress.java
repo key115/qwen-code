@@ -14,10 +14,20 @@ import java.time.Instant;
 
 import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcRepositorySupport.statement;
 
+// 【補足】このファイルの役割: Workspace CSI アプリケーションの退役（CSI_RETIREMENT）処理が進行中かどうかを
+// DB（ma_operation / ma_storage / ma_storage_owner）から行ロック付きで読み取り、「元の CSI アプリケーションの
+// 続き（continuation）」として処理を進めてよいかを判定する。
+// JdbcCsiActivationAdmission、WorkspaceCsiRuntimeAccess、WorkspaceCsiReservationStore などから lock() が、
+// JdbcCsiApplicationRetirement から lockReservation() が呼ばれる。
+// 条件を満たさない場合はすべて 409（csi_application_continuation_unavailable）を投げ、処理を拒否する。
+// このディレクトリはビルド対象外のアーカイブ（managed-kubernetes-archive/README.md 参照）。
 public final class JdbcCsiApplicationProgress {
     private JdbcCsiApplicationProgress() {
     }
 
+    // 【補足】lock() の結果を表すオブジェクト。どの DB 接続（トランザクション）で取得したか、
+    // 退役の決着期限（settlementDeadlineMs、退役が始まっていなければ null）、封印済みバインディングの版を保持する。
+    // 呼び出し元はこれを使って「同じトランザクション内か」「期限前か」を検査しながら処理を進める。
     public static final class Continuation {
         private final Connection connection;
         private final Long settlementDeadlineMs;
@@ -33,6 +43,9 @@ public final class JdbcCsiApplicationProgress {
             return sealedBindingVersion;
         }
 
+        // 【補足】同じ接続（トランザクション）で呼ばれていることを確認し、DB サーバーの現在時刻を返す。
+        // アプリ側の時計ではなく DB の時刻を使うのは、複数サーバー間で時刻のずれによる判定の食い違いを防ぐため。
+        // 決着期限を過ぎていれば拒否する。
         public long requireCurrentTime(Connection target) throws SQLException {
             require(target == connection && !target.getAutoCommit());
             long now = JdbcRepositorySupport.databaseNowPrecise(target).toEpochMilli();
@@ -40,6 +53,8 @@ public final class JdbcCsiApplicationProgress {
             return now;
         }
 
+        // 【補足】リース（一定時間有効な占有権）の延長が許されるか判定する。既存・新しい有効期限がどちらも
+        // 現在より後であり、かつ退役中なら決着期限を超えないこと（期限後まで占有が残るのを防ぐ）。
         public void requireLease(Connection connection, long existingExpiryMs, long targetExpiryMs) throws SQLException {
             long now = requireCurrentTime(connection);
             require(existingExpiryMs > now && targetExpiryMs > now);
@@ -50,6 +65,13 @@ public final class JdbcCsiApplicationProgress {
         }
     }
 
+    // 【補足】処理の流れ:
+    //   1. 自動コミット無効（トランザクション内）であること、CSI ファイル退役プロファイルかつ世代 1 であることを確認。
+    //   2. lockReservation() でストレージ予約行をロック・検証し、JdbcCsiRetirementSeal.lock() で封印をロック。
+    //   3. ma_operation の CSI_RETIREMENT 行を FOR UPDATE で読む。
+    //      - 行がなければ退役は未開始 → 期限なしの Continuation を返す（封印もないことを確認）。
+    //      - 行があれば、進捗形式・版・段階（SETTLING）を検証し、決着期限 = 開始時刻 + 5 分（300_000 ms）で
+    //        あることと、凍結リクエストや最終レシートがまだ書かれていないことを確認してから、期限付きで返す。
     public static Continuation lock(Connection connection, JdbcCsiFilesRetirementGuard.Original original)
             throws SQLException {
         if (connection == null || connection.getAutoCommit() || original == null) {
@@ -93,6 +115,12 @@ public final class JdbcCsiApplicationProgress {
         }
     }
 
+    // 【補足】ストレージの予約状態をロックして検証する。
+    //   1. ma_storage からテナント・ストレージ ID に対応する登録済み CSI ストレージを FOR UPDATE で取得し、
+    //      物理キー（64 桁の 16 進）と登録リビジョンを得る。
+    //   2. ma_storage_owner（物理ストレージの所有者行）を FOR UPDATE で取得し、フェーズ（DRAINING / RESERVED）、
+    //      CSI リビジョン、登録キー/リビジョン、バインディング ID、ランタイム世代がすべて元の情報と一致することを確認。
+    // どれか 1 つでも違えば、別の処理が所有権を変えたとみなして 409 で拒否する。
     static void lockReservation(Connection connection, JdbcCsiFilesRetirementGuard.Original original)
             throws SQLException {
         String physicalKey;

@@ -19,6 +19,13 @@
 //! 終了しない場合に使う。たとえば、アプリが終了処理を受け止めて「終了前に保存し
 //! ますか？」というダイアログを表示し、エージェントからその画面を操作できない場合がある。
 
+// 【補足】このファイルの役割: 上の `//!`（モジュール doc コメント）のとおり `kill_app` ツールの macOS 実装。
+// 安全のため 2 段構えになっている:
+// 1. protected_resource_scope(): 承認時に「どのプロセスか」をフィンガープリント（pid だけでなく
+//    起動時刻などで同一プロセスかを識別する値）として取得する。
+// 2. invoke(): 実行直前にもう一度フィンガープリントを取り、承認時と違えば（pid が再利用されて
+//    別プロセスになった等）kill せずに拒否する。
+// 承認・フィンガープリントの埋め込みは cua-driver-core/src/tool.rs の権限チェック側で行われる。
 use async_trait::async_trait;
 use cua_driver_core::{
     browser::platform::BrowserPlatform,
@@ -60,6 +67,10 @@ impl Tool for KillAppTool {
         def()
     }
 
+    // 【補足】Tool トレイトの既定実装（tool.rs、既定は Ok(None)）を上書きする。
+    // adapter_id が "process_control"（プロセス操作の権限アダプター）のときだけ、対象プロセスの
+    // フィンガープリントを返す。ここで得た値が承認範囲（scope）として記録され、後で再照合される。
+    // `?` 演算子は Err ならその場で return する糖衣構文（Java の throws に近いが例外ではなく戻り値）。
     async fn protected_resource_scope(
         &self,
         adapter_id: &str,
@@ -84,6 +95,10 @@ impl Tool for KillAppTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        // 【補足】`_protected_process_fingerprint` はクライアントからは渡せない予約引数で、
+        // cua-driver-core/src/tool.rs が「このランタイムが起動したプロセス」と証明できたときだけ埋め込む。
+        // 存在する場合は今のフィンガープリントと比較し、確認から実行までの間（TOCTOU）に
+        // pid が別プロセスへ再利用されていたら kill せず拒否する。
         if let Some(expected) = args.get("_protected_process_fingerprint") {
             let current = match self
                 .protected_resource_scope("process_control", &args)
@@ -136,6 +151,9 @@ impl Tool for KillAppTool {
     }
 }
 
+// 【補足】プロセス同一性の再確認に失敗したときの拒否レスポンス。structured に
+// status="refused" と code="protected_resource_scope_stale" を入れ、呼び出し側が
+// 単なるエラーではなく「安全上の拒否」だと機械的に判別できるようにしている。
 fn stale_process_refusal(message: String) -> ToolResult {
     ToolResult::error(message.clone()).with_structured(serde_json::json!({
         "status": "refused",

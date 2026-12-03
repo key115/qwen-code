@@ -24,14 +24,26 @@ import type { Message } from '../../../protocol/transcript/message.js';
 import { evaluateAutoReview } from './auto-review-policy.js';
 import { ClassifierConversation } from './classifier-conversation.js';
 
+// 【補足】このファイルの役割: auto モードで、エージェント 1 つ分の判定窓口（ビュー）を実装する。
+// 権限マネージャー（permissions/manager/permission-manager.ts）が「本来ならユーザーに確認（ask）する」
+// ツール呼び出しについて classify() を呼び、ここで次の順に処理して allow / deny / ask を返す。
+// 1. auto-review-policy.ts の一次審査。危険でなければ LLM を呼ばずに許可。
+// 2. 分類器が使えなければユーザー確認に戻す（escalateToAsk）。
+// 3. 共有の AutoClassifier（auto-classifier.ts）で LLM/JEV 判定し、結果に応じて許可・拒否・確認。
+// 4. 拒否が続いたらサーキットブレーカー（denial-tracking.ts）でユーザー確認に切り替える。
+// 拒否は AutoClassifier の拒否ログ（denials.ts）に記録され、/permissions ダイアログに表示される。
+
+// 【補足】権限チェック結果のうち kind が 'ask'（ユーザーに確認すべき）のものだけを表す型。
 type Ask = Extract<ToolPermissionResult, { kind: 'ask' }>;
 
-/** What the registration knows about a tool that the view cannot see on the context. */
+/** What the registration knows about a tool that the view cannot see on the context. （ツール登録側が知っていて、ビューがコンテキストからは見えないツール情報） */
 export interface AutoModeToolFacts {
   toolName: string;
 }
 
-/** 每个 Agent 独立保存拒绝计数，并把模型判断转换成权限结果。 */
+/** 每个 Agent 独立保存拒绝计数，并把模型判断转换成权限结果。 （エージェントごとに拒否回数を独立して保持し、モデルの判定を権限チェック結果に変換する） */
+// 【補足】`implements AutoClassifierViewContract<…>` は manager/decision 側で定義された契約（インターフェース）。
+// tracker（拒否カウンタ）と conversation（分類器との対話履歴）はビュー＝エージェントごとに独立している。
 export class AutoClassifierView
   implements AutoClassifierViewContract<ToolPermissionReason>
 {
@@ -40,10 +52,14 @@ export class AutoClassifierView
 
   constructor(private readonly classifier: AutoClassifier) {}
 
+  // 【補足】拒否カウンタを作り直す（モード切り替え時などに呼ばれる【推測】）。
   resetTracker(): void {
     this.tracker = createDenialTracker();
   }
 
+  // 【補足】アロー関数のプロパティとして定義しているので、メソッドを取り出して単独で渡しても
+  // this が失われない（Java のメソッド参照に近い感覚で使える）。
+  // messages を省略した場合は session.getMessages() の会話履歴を使う。
   readonly classify = async (
     facts: AutoModeToolFacts,
     input: Record<string, unknown>,
@@ -55,6 +71,7 @@ export class AutoClassifierView
     const classifier = this.classifier;
     const tracker = this.tracker;
 
+    // 【補足】一次審査。結果は ask.extra.autoReview に載せ、以降のどの結果にも引き継ぐ（診断用）。
     const review = await evaluateAutoReview(facts.toolName, input, ctx, ask);
     ask = { ...ask, extra: { ...ask.extra, autoReview: review } };
     if (review.reason === 'no_match' || review.reason === 'non_shell') {
@@ -88,6 +105,9 @@ export class AutoClassifierView
 
     // Every result below preserves ask.extra, including failures and the
     // circuit breaker. Keep the guarded check on this path, never on session state.
+    // 以下のすべての結果は、失敗時やサーキットブレーカー作動時も含めて ask.extra を保持する。
+    // ガード付きのチェックはこの経路上で行い、セッション状態には決して持たせないこと。
+    // 【補足】ここでは分類器がどの経路（route: LLM/JEV 等）で判定したか、フォールバック理由を記録している。
     ask = {
       ...ask,
       extra: {
@@ -105,6 +125,10 @@ export class AutoClassifierView
       // The classifier never saw the action, so this is not a verdict about
       // it: hand it to the user and leave the denial streak alone. Checked
       // before `unavailable`, which would otherwise turn it into a deny.
+      // 分類器は操作自体を見ていない（会話が長すぎて入らなかった）ので、これは操作についての判定ではない。
+      // ユーザーに判断を委ね、連続拒否カウントには触れない。`unavailable` より先に調べるのは、
+      // そうしないと拒否扱いになってしまうため。
+      // 【補足】`...ask` で kind:'ask' のまま返すので、結果は「ユーザーに確認」になる。
       record(classifier, session, facts.toolName, input, verdict.reason);
       return {
         ...ask,
@@ -125,6 +149,7 @@ export class AutoClassifierView
       });
     }
 
+    // 【補足】分類器の応答が解釈できなかった場合は拒否（フェイルクローズ）。ただしブレーカーのカウントはしない。
     if (verdict.parsingError) {
       return denyByClassifier(
         classifier,
@@ -159,6 +184,9 @@ export class AutoClassifierView
       // Only a classifier block trips the breaker. An unavailable classifier or a
       // malformed answer is the tool failing, not the model looping, and tripping
       // on those would strand a session in a mode it cannot leave by retrying.
+      // ブレーカーを作動させるのは分類器によるブロックだけ。分類器が使えない、あるいは応答が不正なのは
+      // ツール側の故障であってモデルのループではない。それで作動させると、再試行しても抜け出せない
+      // モードにセッションを閉じ込めてしまう。
       tracker.recordDenial();
       const breaker = tracker.checkCircuitBreaker();
       if (breaker.tripped) {
@@ -168,6 +196,10 @@ export class AutoClassifierView
         // not immediately re-trip and an approve resumes cleanly. Suggestions
         // are stripped so the dialog is a plain gate, not a rule-granting
         // prompt.
+        // モードを閉じたままにするのではなく、判断をユーザーに戻す。上限に達した実行は、たいてい
+        // ユーザーが確認したいものだからである。ユーザーが引き取った時点でどちらにせよ連続カウントは
+        // リセットされるので、拒否してもすぐ再作動せず、承認すればきれいに再開できる。
+        // 提案（suggestions）は取り除き、ダイアログを「ルールを追加させるプロンプト」ではなく単なる関門にする。
         tracker.reset();
         return {
           ...ask,
@@ -187,6 +219,7 @@ export class AutoClassifierView
       return denial;
     }
 
+    // 【補足】分類器が許可した場合。連続拒否カウントをリセットして許可を返す。
     tracker.recordAllow();
     return {
       kind: 'allow',
@@ -195,6 +228,9 @@ export class AutoClassifierView
   };
 }
 
+// 【補足】分類器が使えないときに「ユーザー確認（ask）」へ切り替える。
+// denyByClassifier で拒否ログへの記録と拒否理由の生成を行い、その extra（denialReason 入り）だけを ask に流用する。
+// こうしておくと、ユーザーが応答しないまま終わった場合も「分類器が使えなかった」という本当の理由が残る。
 function escalateToAsk(
   classifier: AutoClassifier,
   session: AutoClassifierSession | undefined,
@@ -226,6 +262,7 @@ function escalateToAsk(
       denialKind: reason.denialKind,
     },
     // An unanswered ask needs the failure reason, not a fabricated user rejection.
+    // 応答されなかった ask には、でっち上げの「ユーザーが拒否した」ではなく、失敗の理由が必要。
     extra: fallback.extra,
   };
 }
@@ -245,6 +282,8 @@ function denyByClassifier(
 ): ToolPermissionResult {
   // No denial counting here: only a classifier block records the streak (the
   // breaker trips on the model looping, not on the classifier being broken).
+  // ここでは拒否回数を数えない。連続拒否を記録するのは分類器のブロックだけ
+  // （ブレーカーはモデルのループで作動するもので、分類器の故障で作動するものではない）。
   record(classifier, session, toolName, input, classifierReason);
   return refuse(ask, {
     ...refusal,
@@ -256,6 +295,8 @@ function denyByClassifier(
   });
 }
 
+// 【補足】ask を deny（拒否）の結果に変換する。拒否理由は extra.denialReason に入れ、
+// 後で permission-denied-hook.ts が attribution を見て PermissionDenied フックを発火するかを決める。
 function refuse(
   ask: Ask,
   reason: {
@@ -280,6 +321,8 @@ function refuse(
   };
 }
 
+// 【補足】拒否を AutoClassifier 経由でセッションの拒否ログ（denials.ts）に記録する。
+// display は入力 JSON の先頭 200 文字（/permissions の「最近拒否」タブに表示される）。
 function record(
   classifier: AutoClassifier,
   session: AutoClassifierSession | undefined,
@@ -296,6 +339,7 @@ function record(
   });
 }
 
+// 【補足】分類器が使えないときにモデル（とユーザー）に伝える文言。判定ではないので時間を置いて再試行するよう促す。
 function unavailableMessage(toolName: string): string {
   return (
     `Auto mode could not determine whether ${toolName} is safe right now, ` +

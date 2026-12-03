@@ -19,6 +19,14 @@ import { useKeyMatchers } from '../../hooks/useKeyMatchers.js';
 import { useRegisterActionHandlers } from '../../contexts/ActionHandlerRegistry.js';
 import { useDeclaredCursor } from '../../../ink/hooks/use-declared-cursor.js';
 
+// 【補足】このファイルの役割: ダイアログ内のテキスト入力欄の「編集動作と文字の描画」を担う部品。
+// 枠は付かず、通常は ./InputField.tsx 経由で ./InputFrame.tsx の枠と組み合わせて使われる。
+// - テキストの中身・カーソル位置・折り返し計算はすべて TextBuffer（./text-buffer.ts）が持ち、
+//   このコンポーネントはキー入力を TextBuffer に渡し、見えている行（viewportVisualLines）を描画するだけ。
+// - Enter で onSubmit、Esc で onCancel を呼ぶ。
+// - 大きな貼り付けはバッファ内でプレースホルダー（例: [Pasted Text: 6 lines]）に置き換えられているため、
+//   確定時に expandPastePlaceholders() で元の全文に戻してから onSubmit に渡す。
+
 export interface TextInputProps {
   buffer: TextBuffer;
   placeholder?: string;
@@ -64,6 +72,8 @@ export function TextInput({
   mask,
 }: TextInputProps): React.JSX.Element {
   const keyMatchers = useKeyMatchers();
+  // 【補足】visualCursor は「折り返し後の見た目上の [行, 列]」（全体での絶対位置）。
+  // viewportVisualLines は現在表示中の行だけ、visualScrollRow はその先頭が全体の何行目か。
   const {
     text,
     handleInput,
@@ -89,6 +99,10 @@ export function TextInput({
     active: Boolean(focus && text.length >= 0),
   });
 
+  // 【補足】キー処理の優先順位: (1) onKeyBeforeInput（呼び出し側の横取り）→ (2) Esc でキャンセル →
+  // (3) Enter（SUBMIT に割り当てられたキー）で確定 → (4) 貼り付けを onPaste が処理 →
+  // (5) それ以外は TextBuffer.handleInput() に渡して文字入力・カーソル移動・削除などを行う。
+  // 戻り値 true は「このキーは処理済み」を意味し、他のキー購読者には伝播しない。
   const handleKeyPress = useCallback(
     (key: Key) => {
       if (onKeyBeforeInput?.(key)) {
@@ -146,6 +160,8 @@ export function TextInput({
   // マウント時に子のハンドラーを配列内で親より先に登録する必要があるため。
   // hasContent が true になってから登録すると親の後に追加され、invokeAction が親を先に呼んでしまう。
   // hasContent はハンドラー内で ref を通して毎回確認する。
+  // 【補足】ref に毎描画で最新値を書き込むことで、ハンドラー関数を作り直さずに最新の hasContent を参照できる
+  // （useMemo の依存配列に text を入れないため、登録順序が変わらない）。
   const hasContentRef = useRef(text.length > 0);
   hasContentRef.current = text.length > 0;
   const textNavHandlers = useMemo(
@@ -167,6 +183,8 @@ export function TextInput({
     prepend: true,
   });
 
+  // 【補足】未入力ならプレースホルダーを灰色で表示する。フォーカス中かつ inverse 表示なら、
+  // 先頭 1 文字を反転表示して「ここにカーソルがある」ことを示す。
   const showPlaceholder = text.length === 0 && placeholder;
 
   if (showPlaceholder) {
@@ -186,6 +204,11 @@ export function TextInput({
     );
   }
 
+  // 【補足】入力ありの場合は表示中の各行を 1 行ずつ描画する。
+  // - mask 指定時は空白以外の文字を mask 文字に置き換える（パスワード入力などの伏せ字）。
+  // - カーソル行では、カーソル位置の 1 文字を chalk.inverse で反転表示して疑似カーソルにする。
+  // - cpSlice はコードポイント単位の切り出し。絵文字などサロゲートペアを壊さないため String.slice は使わない。
+  // - terminalCursorPosition は改造版 Ink に実カーソル位置を伝えるためのもの（IME 用）。
   return (
     <Box ref={cursorRef} flexDirection="column">
       {viewportVisualLines.map((lineText, idx) => {

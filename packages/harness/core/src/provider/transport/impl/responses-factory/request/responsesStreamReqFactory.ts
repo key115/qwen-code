@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: アプリ内部の中立リクエスト（ModelStreamRequest）を、
+// OpenAI Responses API（/v1/responses）のストリーミング要求体（ResponseCreateParamsStreaming）へ変換する。
+// - 呼び出し元: transport/impl/responsesTransport.ts の stream()（商用版の provider/qoder/qoderResponsesTransport.ts も同系統）。
+// - Responses API は会話を「item」の列（message / reasoning / function_call / function_call_output）で表すのが特徴。
+//   特に推論（reasoning）item を暗号化内容付きで再送する処理が、このファイルで最も複雑な部分。
+
 import type {
   ResponseCreateParamsStreaming,
   ResponseFunctionCallOutputItemList,
@@ -56,9 +62,46 @@ import { ModelWireUtils } from '../../../../utils/modelWireUtils.js';
  *   （显式关闭为 none，enabled 预算推导档位）；非 none 时附 summary:'auto'
  *   取回可见摘要；adaptive 且无档位时只请求摘要。
  * - prompt_cache_key：request.cacheKey 直传，缺省不落键；块级缓存断点无 wire 字段。
+ *
+ * 日本語
+ * buildResponsesStreamReq のフィールド対応表:
+ *
+ * - model: resolution.model.key をそのまま渡す。stream: 常に true。store:false +
+ *   include:['reasoning.encrypted_content']: サーバーに会話を保存させない（ステートレス）方式で毎回全履歴を再送する。
+ *   推論の暗号化内容は応答と一緒に受け取り、次のターンで reasoning item として再送する（previous_response_id は使わない）。
+ * - instructions: 先頭に連続する system メッセージを空行で連結したテキストを、トップレベルの指示欄に入れる。
+ * - input:
+ *   - 先頭以外の system → role:'system' のメッセージにし、会話途中の system も元の位置に残す。
+ *   - user → テキスト 1 つだけなら文字列にまとめ、それ以外は input_text / input_image の分割形式にする。
+ *     画像は ModelImageUtils で判定し、降格結果はテキストの分割要素にする。
+ *   - assistant: 元の順序で変換する。思考ブロックは reasoning.id ごとに 1 つの reasoning item へまとめる
+ *     （thinking のメタデータ + redacted_thinking の暗号文）。id が無いもの、または暗号文も見えるテキストも無い思考は
+ *     再送できないのでスキップする。config.reasoning.preserve が false なら思考は丸ごと捨てる。
+ *     隣接するテキストブロックは改行で連結して 1 つの assistant メッセージにする。toolCalls → function_call
+ *     （call_id には呼び出し ID を使う）。
+ *   - tool → function_call_output。テキストだけなら文字列に連結し、画像を含むなら分割形式のまま残す。
+ *     isError に対応するワイヤー上のフィールドは無い。
+ * - tools: フラットな function ツール。空ならキーごと省略する。tool_choice はツールがある場合だけ設定し、
+ *   特定ツール指定は {type:'function', name} にする。
+ * - 生成パラメーター: temperature / max_output_tokens / top_p はそのまま渡す。top_k に対応するフィールドは無いので
+ *   無視する（旧実装と同じ。プロトコル共通の設定のせいでリクエストを失敗させない）。stop も対応フィールドが無く、
+ *   指定があれば即エラーにする（旧実装と同じ）。
+ * - 思考（モデルが思考に対応する場合だけ設定）: 段階は ModelThinkingUtils.resolveEffort で決める
+ *   （明示的オフは none、enabled の予算からも段階を推定）。none 以外なら summary:'auto' を付けて見える要約を取得する。
+ *   adaptive で段階が無い場合は要約だけを要求する。
+ * - prompt_cache_key: request.cacheKey をそのまま渡し、無ければキーを含めない。ブロック単位のキャッシュ区切りに
+ *   対応するフィールドは無い。
+ *
+ * 【注意: 実装との差異】model は key を「そのまま」ではなく ModelWireUtils.modelId() で
+ * `<source>/` プレフィックスを剥がした値を送っている。
  */
 
-/** 把协议无关推理入参映射为 OpenAI Responses 流式请求体。 */
+/** 把协议无关推理入参映射为 OpenAI Responses 流式请求体。 （プロトコル非依存の推論入力を OpenAI Responses のストリーミング要求体へ変換する。） */
+// 【補足】処理の流れ:
+//   1. stop 指定があれば即エラー（Responses は非対応）。
+//   2. 先頭に連続する system メッセージを集めて instructions にする（system 以外が出た時点で打ち切り）。
+//   3. 残りのメッセージを buildResponsesInput で item 列に変換し、要求体を作る。
+//   4. ツール・サンプリング設定・推論設定を任意で追加する。
 export function buildResponsesStreamReq(
   request: ModelStreamRequest,
 ): ResponseCreateParamsStreaming {
@@ -106,7 +149,9 @@ export function buildResponsesStreamReq(
   return req;
 }
 
-/** 推理参数只发给支持思考的模型；none 档位不请求摘要。 */
+/** 推理参数只发给支持思考的模型；none 档位不请求摘要。 （推論パラメーターは思考対応モデルにだけ送る。none 段階では要約を要求しない。） */
+// 【補足】summary:'auto' を付けると、サーバーが推論内容の要約（reasoning summary）をストリームで返す。
+// それが UI の「思考中」表示に使われる（responsesStreamRespFactory.ts で thinking イベントに変換）。
 function applyReasoning(
   req: ResponseCreateParamsStreaming,
   request: ModelStreamRequest,
@@ -126,6 +171,7 @@ function applyReasoning(
   }
 }
 
+// 【補足】先頭の system（instructions に回した分）を除いたメッセージを、Responses の input item 列へ変換する。
 function buildResponsesInput(
   request: ModelStreamRequest,
   leadingSystemCount: number,
@@ -160,6 +206,7 @@ function buildResponsesInput(
         break;
       case 'tool':
         // tool 消息缺 tool_call_id 是无效请求，跳过而不是发出必被拒的报文。
+        // tool_call_id の無い tool メッセージは不正なリクエストになるので、必ず拒否される電文を送る代わりにスキップする。
         if (message.toolCallId) {
           input.push({
             type: 'function_call_output',
@@ -175,7 +222,7 @@ function buildResponsesInput(
   return input;
 }
 
-/** 用户输入的分片投影；字符串内容落单个文本分片。 */
+/** 用户输入的分片投影；字符串内容落单个文本分片。 （ユーザー入力を分割要素（content part）に変換する。文字列の内容は 1 つのテキスト要素にする。） */
 function projectInputParts(
   content: string | readonly ModelInputContentBlock[],
   supportsVision: boolean,
@@ -201,7 +248,7 @@ function projectInputParts(
   return parts;
 }
 
-/** 工具结果：纯文本拼为字符串，含图片时保留分片。 */
+/** 工具结果：纯文本拼为字符串，含图片时保留分片。 （ツール結果: テキストだけなら文字列に連結し、画像を含むなら分割要素のまま残す。） */
 function projectToolOutput(
   content: string | readonly ModelInputContentBlock[],
   supportsVision: boolean,
@@ -225,6 +272,7 @@ function projectToolOutput(
     : parts;
 }
 
+// 【補足】画像ブロックなら ModelImageUtils で判定した結果を返し、テキストブロックなら undefined を返す。
 function resolveImage(
   block: ModelInputContentBlock,
   supportsVision: boolean,
@@ -234,7 +282,7 @@ function resolveImage(
     : undefined;
 }
 
-/** 可回放的思考记录：同一 reasoning.id 的可见部分与密文合并为一项。 */
+/** 可回放的思考记录：同一 reasoning.id 的可见部分与密文合并为一项。 （再送可能な思考レコード: 同じ reasoning.id の見える部分と暗号文を 1 項目にまとめたもの。） */
 interface ReasoningDraft {
   readonly id: string;
   thinking: string;
@@ -242,7 +290,16 @@ interface ReasoningDraft {
   encrypted?: string;
 }
 
-/** 思考、正文按原顺序投影，toolCalls 追加在末尾。 */
+/** 思考、正文按原顺序投影，toolCalls 追加在末尾。 （思考と本文を元の順序で変換し、toolCalls は末尾に追加する。） */
+// 【補足】アルゴリズム:
+//   1. content を先頭から走査。テキストは pendingText に溜める。
+//   2. 思考ブロック（thinking / redacted_thinking）が来たら reasoning.id で ReasoningDraft を探し、
+//      初出なら溜めたテキストを確定（flushText）してから新しい draft を ordered に追加する。
+//      同じ id の後続ブロックは既存 draft に合流させる（thinking は文字列を連結、redacted は暗号文を設定）。
+//   3. 最後に ordered（テキスト文字列と draft が出現順に並んだ配列）を item に変換し、function_call を末尾に足す。
+// 例: [thinking(id=r1), redacted(id=r1), text 'A', text 'B'] → [reasoning(r1, 要約+暗号文), message('A\nB')]
+// メタデータのマージ順が thinking と redacted で逆なのは、thinking 側の値を優先させるため。
+// `??=` は「左辺が null/undefined のときだけ代入」する演算子（最初に見つかった暗号文を保持）。
 function projectAssistantItems(
   message: ModelStreamAssistantMessage,
   preserveThinking: boolean,
@@ -301,6 +358,12 @@ function projectAssistantItems(
 /**
  * 摘要优先取元数据里的原始分段，缺省时以可见思考文本兜底；既无密文又无可见
  * 文本的记录不回放。
+ *
+ * 日本語
+ * 要約（summary）はメタデータ内の元の分割を優先し、無ければ見える思考テキストで代用する。
+ * 暗号文も見えるテキストも無いレコードは再送しない（undefined を返す）。
+ *
+ * 【補足】metadata.content（reasoning_text、推論本文）がある場合は思考テキストを要約として重複させない。
  */
 function projectReasoningItem(
   draft: ReasoningDraft,
@@ -342,6 +405,7 @@ function assistantText(text: string): ResponseInputItem {
   return { type: 'message', role: 'assistant', content: text };
 }
 
+// 【補足】ツール呼び出しを function_call item に変換する。引数が空文字なら '{}' にして不正な JSON を送らないようにする。
 function projectFunctionCalls(
   message: ModelStreamAssistantMessage,
 ): ResponseInputItem[] {
@@ -354,7 +418,9 @@ function projectFunctionCalls(
 }
 
 /** 工具声明映射为 Responses 扁平 function 工具；wire 的 parameters 必填，
- * 缺省落空对象；description 缺省不落键。 */
+ * 缺省落空对象；description 缺省不落键。 （ツール宣言を Responses のフラットな function ツールに変換する。wire の parameters は必須なので無ければ空オブジェクトのスキーマを入れ、description が無ければキーを省略する。） */
+// 【補足】strict:false はスキーマへの厳密準拠モード（Structured Outputs）を使わない指定。
+// strict:true だと全プロパティ required などの制約があり、MCP 等の任意スキーマが通らなくなる。
 function buildResponsesTools(
   tools: readonly ModelStreamTool[] | undefined,
 ): NonNullable<ResponseCreateParamsStreaming['tools']> {
@@ -367,6 +433,7 @@ function buildResponsesTools(
   }));
 }
 
+// 【補足】'auto' / 'none' / 'required' はそのまま渡し、特定ツール指定は { type:'function', name } にする。
 function projectToolChoice(
   toolChoice: ModelToolChoice,
 ): ToolChoiceOptions | ToolChoiceFunction {

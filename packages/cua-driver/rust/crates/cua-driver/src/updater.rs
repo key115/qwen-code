@@ -41,6 +41,13 @@
 //! `CUA_DRIVER_RS_VERSION` でバージョンを固定した再インストールとして
 //! 更新を扱い、インストールと更新の実装を一元化する。
 //! ディスク上の構成をスクリプトで改善すれば、両方に反映される。
+//!
+//! 【補足】このファイルの役割: `update --apply` で実際に更新を適用する部分だけを担う小さなモジュール。
+//! 呼び出し元は `cli.rs` の update サブコマンド処理（`run_install_script` / `daemon_is_running` /
+//! `manual_install_one_liner` を使う）。新しいバージョンがあるかどうかの判定は `version_check.rs`
+//! 側の責務で、このファイルは「決まったバージョンをインストーラースクリプトで入れ直す」ことしかしない。
+//! 流れ: (1) cli.rs が更新前にデーモン稼働を確認 → (2) `run_install_script` でスクリプトを実行
+//! → (3) 失敗時は `manual_install_one_liner` の手動コマンドを案内、成功時でデーモン稼働中なら再起動を案内。
 
 use std::process::{Command, ExitStatus};
 
@@ -68,6 +75,9 @@ const CANONICAL_INSTALL_PS1: &str =
 /// `cua-driver-rs-v` の接頭辞を付けず、`"0.2.18"` のようにバージョンだけ指定する。
 /// `packages/cua-driver/scripts/_install-rust.sh` と `install.ps1` を参照。
 const VERSION_PIN_ENV: &str = "CUA_DRIVER_RS_VERSION";
+// 【補足】以下 2 つはスクリプトへ「どの経路でインストールされたか（ここでは update_apply）」と
+// 「インストールするリリースのバージョン」を伝える環境変数。【推測】スクリプト側でのインストール
+// テレメトリや記録用に使われ、通常の 1 行インストールと区別するためのもの。
 const INSTALL_CHANNEL_ENV: &str = "CUA_DRIVER_INSTALL_CHANNEL";
 const RELEASE_VERSION_ENV: &str = "CUA_DRIVER_RELEASE_VERSION";
 
@@ -85,6 +95,15 @@ pub fn run_install_script(version: &str) -> std::io::Result<ExitStatus> {
         // machines with the default restricted policy without requiring
         // the user to Set-ExecutionPolicy first. -NoProfile keeps any
         // user profile script from racing the install.
+        // ドキュメントに載っている Windows 用 1 行コマンド `irm <url> | iex` に合わせる。
+        // -ExecutionPolicy Bypass を付けると、既定の制限付き実行ポリシーのマシンでも、
+        // 利用者に事前の Set-ExecutionPolicy を求めずにダウンロードしたスクリプトを実行できる。
+        // -NoProfile は利用者のプロファイルスクリプトがインストールと競合しないようにする。
+        // 【注意: 実装との差異】コメントは `irm` と書いているが、実際のコマンドは
+        // `iwr -useb`（Invoke-WebRequest -UseBasicParsing）。`iwr` の結果を `iex` に渡すと
+        // レスポンスオブジェクトが文字列化されて実行される。手動用の `manual_install_one_liner` は `irm`。
+        // 【補足】`.status()` は子プロセスの終了を待って終了状態を返す（Java の Process.waitFor() 相当）。
+        // 標準入出力は親から継承されるので、スクリプトの進捗はそのまま端末に表示される。
         let pwsh_cmd = format!("iwr -useb {CANONICAL_INSTALL_PS1} | iex");
         Command::new("powershell.exe")
             .env(VERSION_PIN_ENV, version)

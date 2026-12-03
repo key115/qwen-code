@@ -2,6 +2,17 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Message } from '../adapters/types';
 import { copyFromLastAssistantMessage } from './copyCommand';
 
+// 【補足】このファイルの役割: utils/copyCommand.ts の copyFromLastAssistantMessage() の単体テスト。
+// Web Shell の `/copy` スラッシュコマンドの本体で、直近の AI 回答（assistant メッセージ）から
+// 次のいずれかをクリップボードにコピーする:
+//   - 引数なし: 回答全文 / `code [n]` または `n`: n 番目（省略時は最後）のコードブロック
+//   - `<言語名> [n]`（例: `mermaid 1`）: その言語のコードブロック
+//   - `latex [n]`: `$$...$$` の数式ブロック / `inline-latex [n]`: `$...$` のインライン数式
+// 第 3 引数 writeText はクリップボード書き込み関数で、テストではモック（vi.fn）を渡して
+// 「何がコピーされたか」を検証する（依存性注入: 本番では utils/clipboard.ts の関数が既定値）。
+// Markdown のコードフェンス（``` や ~~~）の開始/終了判定が CommonMark 仕様どおりかを細かく確認している。
+
+// 【補足】テスト用の assistant / user メッセージを作るヘルパー。
 function assistant(content: string): Message {
   return {
     id: `assistant-${content.length}`,
@@ -51,6 +62,7 @@ describe('copyFromLastAssistantMessage', () => {
     });
   });
 
+  // 【補足】番号を省略した `/copy code` は最後のコードブロック（ここでは 2 番目の mermaid）をコピーする。
   it('copies the last fenced code block with /copy code', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const content = [
@@ -77,6 +89,9 @@ describe('copyFromLastAssistantMessage', () => {
     });
   });
 
+  // 【補足】フェンスに見えるが閉じフェンスではない行（後ろに文字が続く、記号の種類が違う、
+  // ノーブレークスペース   が続く）は、コードブロックの中身として残ることを確認する。
+  // CommonMark では閉じフェンスの後ろに書けるのは空白（スペース/タブ）だけ。
   it.each([
     ['```', '```not-a-close'],
     ['~~~', '~~~~ still-code'],
@@ -105,6 +120,7 @@ describe('copyFromLastAssistantMessage', () => {
     },
   );
 
+  // 【補足】開始より長い閉じフェンス（```` など）と末尾の空白・タブ、CRLF 改行も正しく扱えるか。
   it.each(['```', '~~~'])(
     'accepts a longer %s closing fence followed by spaces and tabs',
     async (fence) => {
@@ -123,6 +139,8 @@ describe('copyFromLastAssistantMessage', () => {
     },
   );
 
+  // 【補足】コードブロック内の `$$` や `$...$` は数式として拾わない。正しい閉じフェンスより後ろの
+  // 数式だけが `latex 1` / `inline-latex 1` の対象になる。
   it.each(['```', '~~~'])(
     'keeps LaTeX inside %s code until a valid closing fence',
     async (fence) => {
@@ -156,6 +174,7 @@ describe('copyFromLastAssistantMessage', () => {
     },
   );
 
+  // 【補足】閉じていない（未完了の）コードブロックはコピー対象にしない。
   it('does not copy an unfinished block closed only by a fence with text', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const content = '```text\nalpha\n```still-code';
@@ -195,6 +214,8 @@ describe('copyFromLastAssistantMessage', () => {
 
   // The argument hint is `[code|<lang>|latex|inline-latex] [index]`, both
   // groups optional, so a bare index is a documented form.
+  // （訳）引数のヒント表示は `[code|<lang>|latex|inline-latex] [index]` で、どちらのグループも省略可能。
+  // したがって番号だけ（例: `/copy 2`）も仕様として明記された書き方である。
   it('copies a numbered fenced code block with a bare index', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const content = [
@@ -232,6 +253,8 @@ describe('copyFromLastAssistantMessage', () => {
     );
   });
 
+  // 【補足】`code mermaid` は言語が mermaid のブロックだけを対象にし、その最後を選ぶ。
+  // 情報文字列（info string）に `title="First"` のような属性があっても言語名は先頭の語で判定する。
   it('copies the last matching language code block', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const content = [
@@ -358,6 +381,8 @@ describe('copyFromLastAssistantMessage', () => {
     expect(writeText).not.toHaveBeenCalled();
   });
 
+  // 【補足】クリップボード書き込みが例外（reject）になっても例外を外へ投げず、
+  // 理由付きの status: 'error' 結果に変換して返すことを確認する（UI はそれを表示するだけでよい）。
   it('reports clipboard copy failures', async () => {
     const writeText = vi.fn().mockRejectedValue(new Error('denied'));
 

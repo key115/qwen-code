@@ -6,6 +6,13 @@ import java.util.Map;
 import com.alibaba.qwen.code.cli.protocol.data.PermissionMode;
 import com.alibaba.qwen.code.cli.utils.Timeout;
 
+// 【補足】このファイルの役割:
+// Java SDK が Qwen Code CLI を起動するときの設定値を保持するだけのデータクラス（JavaBean）。
+// setter が this を返すので new TransportOptions().setModel("...").setCwd("...") とチェーンで書ける。
+// 実際に CLI のコマンドライン引数・環境変数・タイムアウトへ変換するのは
+// transport/process/TransportOptionsAdapter.java で、ProcessTransport.start() から使われる。
+// Adapter は clone() したコピーに既定値を補完するため、利用者が渡したインスタンス自体は書き換えられない。
+
 /**
  * Configuration options for the transport layer.
  *
@@ -21,6 +28,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * Qwen 実行ファイルのパス。
+     * 【補足】未指定なら "qwen"（PATH 上のコマンド）が使われる（TransportOptionsAdapter で補完）。
      */
     private String pathToQwenExecutable;
     /**
@@ -28,6 +36,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * CLI プロセスの作業ディレクトリ。
+     * 【補足】未指定なら JVM の現在ディレクトリ。CLI はこのディレクトリをワークスペースとしてファイル操作する。
      */
     private String cwd;
     /**
@@ -35,6 +44,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * セッションで使用するモデル。
+     * 【補足】CLI の --model 引数になる。
      */
     private String model;
     /**
@@ -42,6 +52,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * セッションの権限モード。
+     * 【補足】CLI の --approval-mode 引数になる。ツール実行時に確認を求めるかどうかを決める。
      */
     private PermissionMode permissionMode;
     /**
@@ -49,6 +60,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * CLI プロセスに渡す環境変数。
+     * 【補足】親 JVM の環境変数に上書き合成されて子プロセスに渡る（API キー等の受け渡しに使える）。
      */
     private Map<String, String> env;
     /**
@@ -56,6 +68,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * セッションの最大ターン数。
+     * 【補足】CLI の --max-session-turns 引数になる。エージェントの無限ループ防止の上限。
      */
     private Integer maxSessionTurns;
     /**
@@ -63,6 +76,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * 有効にするコアツールの一覧。
+     * 【補足】CLI の --core-tools 引数（カンマ区切り）になる。
      */
     private List<String> coreTools;
     /**
@@ -70,6 +84,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * 除外するツールの一覧。
+     * 【補足】CLI の --exclude-tools 引数（カンマ区切り）になる。
      */
     private List<String> excludeTools;
     /**
@@ -77,6 +92,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * 使用を許可するツールの一覧。
+     * 【補足】CLI の --allowed-tools 引数（カンマ区切り）になる。ここに挙げたツールは確認なしで実行される。
      */
     private List<String> allowedTools;
     /**
@@ -84,6 +100,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * 使用する認証方式。
+     * 【補足】CLI の --auth-type 引数になる。
      */
     private String authType;
     /**
@@ -91,6 +108,8 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * 応答に部分メッセージを含めるかどうか。
+     * 【補足】true なら CLI に --include-partial-messages を付け、トークン単位の差分（stream_event）も受け取る。
+     * Session.isStreaming() もこの値を見て、完結メッセージとの二重通知を避けている。
      */
     private Boolean includePartialMessages;
     /**
@@ -98,6 +117,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * 各ターンのタイムアウト。
+     * 【補足】1 回のプロンプト送信から応答完了までの上限。未指定なら 30 分。
      */
     private Timeout turnTimeout;
     /**
@@ -105,6 +125,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * メッセージのタイムアウト。
+     * 【補足】個々のメッセージ読み取りやコールバック処理の上限。未指定なら 3 分。
      */
     private Timeout messageTimeout;
     /**
@@ -112,6 +133,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * 再開するセッションの ID。
+     * 【補足】CLI の --resume 引数になり、過去の会話履歴を引き継いで再開する。
      */
     private String resumeSessionId;
     /**
@@ -119,6 +141,7 @@ public class TransportOptions implements Cloneable {
      *
      * 日本語
      * CLI に渡す追加オプション。
+     * 【補足】上記で表現できない CLI 引数を、そのままコマンドラインの末尾に追加する。
      */
     private List<String> otherOptions;
 
@@ -602,7 +625,10 @@ public class TransportOptions implements Cloneable {
         return this;
     }
 
-    /** {@inheritDoc} */
+    /** {@inheritDoc} （このオブジェクトの浅いコピーを返す） */
+    // 【補足】super.clone() はフィールドをそのままコピーする浅いコピー（shallow copy）。
+    // env や List 系フィールドは元と同じインスタンスを共有する点に注意。
+    // Cloneable を実装しているので CloneNotSupportedException は起こり得ず、AssertionError は到達しない想定。
     @Override
     public TransportOptions clone() {
         try {

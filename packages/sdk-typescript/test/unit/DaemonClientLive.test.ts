@@ -7,6 +7,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DaemonClient } from '../../src/daemon/DaemonClient.js';
 
+// 【補足】このファイルの役割: DaemonClient の Live Voice（リアルタイム音声対話）関連ヘルパーの
+// ユニットテスト。liveStatus / startLive / stopLive / setLiveMute / setLiveShortcut と、
+// セットアップ系（liveSetupStatus / updateLiveSetup / retryLiveHostInstall / launchLiveHost）を対象とする。
+// - 確認ポイント: 送信先 URL と HTTP メソッド、Bearer トークン、クライアント識別ヘッダー
+//   `X-Qwen-Client-Id`、リクエストボディ。
+// - Live はデーモンプロセス全体で 1 つの機能（process-global）なので、ワークスペース限定クライアント
+//   （workspaceByCwd()）から呼んでも URL にワークスペース情報が付かないことも確認する。
+// - 実装: packages/sdk-typescript/src/daemon/DaemonClient.ts（DaemonClient / WorkspaceDaemonClient）。
+
+// 【補足】fetch が受け取ったリクエストを記録するための型。ヘッダー名は小文字に正規化して保存する。
+
 interface CapturedRequest {
   url: string;
   method: string;
@@ -14,6 +25,10 @@ interface CapturedRequest {
   body?: BodyInit | null;
 }
 
+// 【補足】呼ばれるたびにリクエスト内容を calls に記録し、常に body を 200 の JSON で返す fetch モック。
+// - input は string / URL / Request のいずれもあり得るので、三項演算子で URL 文字列に揃えている。
+// - `as unknown as typeof globalThis.fetch` は vi.fn の型を fetch 型に合わせるための二段キャスト
+//   （TypeScript では無関係な型への直接キャストが許されないため、一度 unknown を経由する）。
 function recordingFetch(body: unknown): {
   fetch: typeof globalThis.fetch;
   calls: CapturedRequest[];
@@ -43,6 +58,9 @@ function recordingFetch(body: unknown): {
   return { fetch, calls };
 }
 
+// 【補足】GET /live/status が返す「準備完了」状態のサンプル。
+// `as const` はその値をリテラル型（例: 'idle'）に固定し、ユニオン型のフィールドに代入できるようにする。
+// requirements はホストアプリ・マイク・アクセシビリティ・画面収録・音声プロバイダーの各前提条件。
 const readyStatus = {
   v: 1 as const,
   available: true,
@@ -57,6 +75,8 @@ const readyStatus = {
   },
 };
 
+// 【補足】GET /live/setup が返すセットアップ状態のサンプル。API キー未設定・ホスト未インストールの状態。
+// レスポンスには keyConfigured（設定済みか）だけが入り、キーの値そのものは返らない。
 const setupStatus = {
   v: 1 as const,
   enabled: false,
@@ -68,6 +88,10 @@ const setupStatus = {
 };
 
 describe('DaemonClient Live Voice helpers', () => {
+  // 【補足】各 Live API が正しい URL/メソッドに対応付けられ、全リクエストに Bearer トークンと
+  // 呼び出しごとに指定したクライアント ID が付くことを確認する。
+  // startLive('resume') は /live/start、startLive('new') は /live/new に振り分けられる点に注意。
+  // baseUrl 末尾の '/' が二重スラッシュにならないこともここで暗黙に検証している。
   it('uses process-global Live routes with bearer and client identity', async () => {
     const { fetch, calls } = recordingFetch(readyStatus);
     const client = new DaemonClient({
@@ -114,6 +138,9 @@ describe('DaemonClient Live Voice helpers', () => {
     });
   });
 
+  // 【補足】ワークスペース限定クライアントから呼んでも、Live のルートはワークスペースに依存しない
+  // （cwd がクエリやパスに混ざらない）ことを確認する。空白入りパスを使うのは、もしエンコードされて
+  // URL に混入したら検出しやすくするため【推測】。
   it('keeps Live process-global through a workspace client', async () => {
     const { fetch, calls } = recordingFetch(readyStatus);
     const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -130,6 +157,9 @@ describe('DaemonClient Live Voice helpers', () => {
     ]);
   });
 
+  // 【補足】セットアップ用の専用ルート（/live/setup 系）が使われることを確認する。
+  // テスト名の「without reading a key」は、API キーを書き込み（operation: 'replace'）はするが
+  // 読み出す API は存在しない、という秘密情報の扱いの方針を表す。
   it('uses the dedicated process-global setup routes without reading a key', async () => {
     const { fetch, calls } = recordingFetch(setupStatus);
     const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });

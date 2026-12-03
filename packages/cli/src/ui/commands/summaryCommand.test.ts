@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/summary` スラッシュコマンド（summaryCommand.ts）のテスト。
+// /summary は会話履歴を LLM に渡してプロジェクト要約を生成し、Markdown ファイルとして書き出す。
+// ここでは主に「出力先パス（引数）の扱い」を検証する:
+//   - 既定パス .qwen/PROJECT_SUMMARY.md、相対/絶対パス、末尾 `/` 付きのディレクトリ指定
+//   - プロジェクトルート外への書き込み禁止（`..`、絶対パス、シンボリックリンク経由の脱出、`~` 展開）
+//   - 手書きファイルの誤上書き防止（「生成済み要約」のフッターを持つファイルだけ上書きする）
+//   - 生成中にファイルが差し替えられる競合（TOCTOU）への対策、パーミッション（0o600/0o700）
+// 実ファイルシステム上の一時ディレクトリ（os.tmpdir()）を使うため、fs はモックしていない。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -15,6 +23,10 @@ import { runSideQuery } from '@qwen-code/qwen-code-core';
 import type { Content } from '@google/genai';
 import { getAutoMemorySnapshot } from '@qwen-code/qwen-code-core/memory/request-context.js';
 
+// 【補足】コアパッケージのうち LLM 呼び出し部分だけをモックに差し替える。
+// importOriginal で本物のモジュールを読み込み、スプレッド（...actual）で残りの関数は本物のまま使う。
+// runSideQuery（メイン会話とは別に LLM へ単発の問い合わせをする関数）は常に 'SUMMARY BODY' を返すので、
+// 実際の API 通信なしで「要約本文がファイルに書かれたか」を確認できる。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -25,6 +37,9 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   };
 });
 
+// 【補足】テスト用の CommandContext（コマンド実行時に渡される環境一式）を作るヘルパー。
+// 本物の Config の代わりに、要約生成で使われるメソッドだけを持つ最小限のオブジェクトを渡す。
+// executionMode: 'non_interactive' なので、結果はメッセージとして戻り値に返される（UI へは描画しない）。
 const makeContext = (projectRoot: string): CommandContext => {
   const chat = {
     getHistoryShallow: () => [
@@ -52,6 +67,8 @@ const makeContext = (projectRoot: string): CommandContext => {
 describe('summaryCommand custom export path', () => {
   let projectRoot: string;
 
+  // 【補足】テストごとに新しい一時ディレクトリをプロジェクトルートとして作り、終了後に削除する。
+  // テスト同士がファイルを共有しないようにするため。
   beforeEach(async () => {
     vi.mocked(runSideQuery).mockClear();
     projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'summary-cmd-'));
@@ -67,6 +84,8 @@ describe('summaryCommand custom export path', () => {
     content: string;
   }
 
+  // 【補足】`/summary <args>` を実行して戻り値（メッセージ）を返す短縮ヘルパー。
+  // action は省略可能なプロパティなので `?.`（オプショナルチェーン）で呼んでいる。
   const run = async (args: string): Promise<MessageResult> =>
     (await summaryCommand.action?.(
       makeContext(projectRoot),
@@ -89,6 +108,8 @@ describe('summaryCommand custom export path', () => {
     }
   };
 
+  // 【補足】引数なしなら .qwen/PROJECT_SUMMARY.md に書き、本文と「## Summary Metadata」フッターが入ること、
+  // さらに .qwen ディレクトリが所有者のみアクセス可（0o700）で作られることを確認する（Windows は権限モデルが違うので除外）。
   it('defaults to .qwen/PROJECT_SUMMARY.md with no argument', async () => {
     const result = await run('');
     const fullPath = path.join(projectRoot, '.qwen', 'PROJECT_SUMMARY.md');
@@ -104,6 +125,10 @@ describe('summaryCommand custom export path', () => {
     }
   });
 
+  // 【補足】過去ターンに埋め込まれた「メモリカタログのスナップショット」（自動メモリ機能が履歴に挿入する情報）
+  // を要約用の履歴から取り除き、現在のカタログだけを最後に 1 回付けることを検証する。
+  // it.each で「カタログあり」「カタログ空」の 2 パターンを実行し、空なら何も付けないことも確認する。
+  // 最後の expect(history).toEqual(original) は、元の会話履歴オブジェクトを書き換えていない（コピーして加工している）ことの確認。
   it.each(['CURRENT_CATALOG', ''])(
     'projects retained snapshots before appending the current catalog %j',
     async (catalog) => {
@@ -149,6 +174,7 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】メモリカタログが要約プロンプトの「後ろ」に同じ user メッセージの parts として付くことを確認する。
   it('appends the memory catalog after the summary prompt', async () => {
     const context = makeContext(projectRoot);
     (
@@ -165,6 +191,7 @@ describe('summaryCommand custom export path', () => {
     ]);
   });
 
+  // 【補足】既定パスは /summary 専用の置き場なので、手書きファイルがあっても上書きしてよい仕様。
   it('overwrites a hand-written file at the default path', async () => {
     const qwenDir = path.join(projectRoot, '.qwen');
     await fs.mkdir(qwenDir, { recursive: true });
@@ -183,6 +210,7 @@ describe('summaryCommand custom export path', () => {
     expect(written).not.toContain('hand-written notes');
   });
 
+  // 【補足】相対パスはプロジェクトルート基準で解決し、結果メッセージにも相対表記のまま出す（絶対パスを漏らさない）。
   it('writes a relative file path as-is', async () => {
     const result = await run('notes.md');
     expect(await fileExists(path.join(projectRoot, 'notes.md'))).toBe(true);
@@ -193,6 +221,8 @@ describe('summaryCommand custom export path', () => {
   it('treats a relative path with a trailing separator as a directory', async () => {
     // Regression: path.resolve strips the trailing separator, so the directory
     // must be detected from the raw argument, not the resolved path.
+    // 回帰テスト: path.resolve は末尾の区切り文字を取り除いてしまうため、ディレクトリ指定かどうかは
+    // 解決後のパスではなく、元の引数文字列から判定しなければならない。
     const result = await run('docs/');
     expect(
       await fileExists(path.join(projectRoot, 'docs', 'PROJECT_SUMMARY.md')),
@@ -202,6 +232,7 @@ describe('summaryCommand custom export path', () => {
     expect(result.content).not.toContain(projectRoot);
   });
 
+  // 【補足】既存ディレクトリ名だけを渡した場合は、その中に既定ファイル名 PROJECT_SUMMARY.md を付けて書く。
   it('appends the default filename for an existing directory', async () => {
     await fs.mkdir(path.join(projectRoot, 'existingdir'));
     const result = await run('existingdir');
@@ -214,6 +245,7 @@ describe('summaryCommand custom export path', () => {
     expect(result.content).not.toContain(projectRoot);
   });
 
+  // 【補足】絶対パス指定はそのまま書き、メッセージも絶対パスで返す（Windows でも `/` 区切りに揃える）。
   it('writes an absolute path as-is and reports it absolutely', async () => {
     const target = path.join(projectRoot, 'abs', 'out.md');
     const result = await run(target);
@@ -221,6 +253,9 @@ describe('summaryCommand custom export path', () => {
     expect(result.content).toContain(target.replaceAll(path.sep, '/'));
   });
 
+  // 【補足】ここから下はセキュリティ（パス・トラバーサル対策）のテスト。
+  // プロジェクトルート外を指すパスはエラーにし、LLM 呼び出し（runSideQuery）すら行わないことを確認する。
+  // 生成前に弾くことで、無駄な API コストや外部への書き込みを防ぐ。
   it('rejects a relative path that escapes the project root', async () => {
     const result = await run('../outside/leak.md');
     expect(result).toMatchObject({ type: 'message', messageType: 'error' });
@@ -235,6 +270,8 @@ describe('summaryCommand custom export path', () => {
     expect(runSideQuery).not.toHaveBeenCalled();
   });
 
+  // 【補足】シンボリックリンクでも、実体がルート内ならば許可する（過剰に拒否しないことの確認）。
+  // it.skipIf で Windows を除外しているのは、Windows ではシンボリックリンク作成に権限が要るため【推測】。
   it.skipIf(process.platform === 'win32')(
     'allows a symlink that resolves inside the project root',
     async () => {
@@ -251,6 +288,7 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】ルート内のリンク経由でルート外に書き込もうとするケースを拒否する。
   it.skipIf(process.platform === 'win32')(
     'rejects a path that escapes the project root via a symlink',
     async () => {
@@ -273,6 +311,8 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】リンク先が存在しない（壊れた）シンボリックリンクでも、リンク先がルート外なら拒否する。
+  // 存在しないファイルは realpath で解決できないため、リンクを自前でたどる必要がある。
   it.skipIf(process.platform === 'win32')(
     'rejects a broken symlink whose target is outside the project root',
     async () => {
@@ -301,6 +341,10 @@ describe('summaryCommand custom export path', () => {
       // link1 -> link2 (relative, inside root), link2 -> outside (absolute,
       // broken). The old single-readlink check saw only the inside-root link2
       // and passed containment; the full-chain walk reaches the outside target.
+      // 日本語
+      // link1 -> link2（相対パス、ルート内）、link2 -> ルート外（絶対パス、壊れたリンク）。
+      // 以前の「readlink を 1 回だけ行う」チェックはルート内の link2 しか見ずに通してしまっていたが、
+      // リンクの連鎖をすべてたどる現在の実装ではルート外のターゲットまで到達して拒否できる。
       await fs.symlink('link2', path.join(projectRoot, 'link1'));
       await fs.symlink(outsideTarget, path.join(projectRoot, 'link2'));
       const result = await run('link1');
@@ -320,6 +364,10 @@ describe('summaryCommand custom export path', () => {
       try {
         // Git stores symlink targets verbatim, so a committed
         // `ln -s ../outside/leak.md` recreates a relative target on checkout.
+        // 日本語
+        // Git はシンボリックリンクのターゲットをそのまま保存するので、コミットされた
+        // `ln -s ../outside/leak.md` はチェックアウト時に相対ターゲットのリンクとして再現される。
+        // 【補足】つまり悪意あるリポジトリを clone しただけで、この種のリンクが存在しうる。
         await fs.symlink(
           path.join('..', path.basename(outsideDir), 'leak.md'),
           path.join(projectRoot, 'rel-link'),
@@ -337,6 +385,8 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】ディレクトリ指定時に自動で付ける既定ファイル名（PROJECT_SUMMARY.md）自体が
+  // ルート外を指すリンクだった場合も拒否する。ファイル名を付けた後のパスも検査しているかの確認。
   it.skipIf(process.platform === 'win32')(
     'rejects a directory whose appended default filename is a symlink escaping the project root',
     async () => {
@@ -366,6 +416,7 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】a -> b -> a のような循環リンクで無限ループせず、エラーとして扱うことを確認する。
   it.skipIf(process.platform === 'win32')(
     'rejects a symlink cycle',
     async () => {
@@ -378,6 +429,8 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】LLM 呼び出しが失敗した（例: レート制限）場合、出力先ディレクトリを先に作ってしまわないこと。
+  // ディレクトリ作成は生成成功後に行う設計で、失敗時にゴミのディレクトリが残らない。
   it('does not create the target directory when generation fails', async () => {
     vi.mocked(runSideQuery).mockRejectedValueOnce(new Error('rate limit'));
     const result = await run('reports/2026/summary.md');
@@ -385,15 +438,21 @@ describe('summaryCommand custom export path', () => {
     expect(await dirExists(path.join(projectRoot, 'reports'))).toBe(false);
   });
 
+  // 【補足】先頭の `~` はホームディレクトリに展開され、ホームはルート外なので拒否される。
   it('expands a leading ~ and rejects it when outside the project root', async () => {
     const result = await run('~/summary-tilde-leak.md');
     expect(result).toMatchObject({ type: 'message', messageType: 'error' });
     expect(result.content).toContain('within the project root');
     expect(runSideQuery).not.toHaveBeenCalled();
     // The unexpanded argument must not create a literal "~" directory.
+    // 展開前の引数のまま「~」という名前のディレクトリを作ってしまってはいけない。
     expect(await dirExists(path.join(projectRoot, '~'))).toBe(false);
   });
 
+  // 【補足】ここから下は「誤上書き防止」のテスト。
+  // 既定パス以外では、既存ファイルが /summary の生成物（末尾に `## Summary Metadata` と
+  // `**Update time**:` を含むフッター）である場合だけ上書きを許す。
+  // 単に本文中で「Summary Metadata」に言及しているだけの文書や、見出しだけある文書は上書きしない。
   it('refuses to overwrite an existing file that is not a generated summary', async () => {
     const target = path.join(projectRoot, 'IMPORTANT.md');
     await fs.writeFile(target, 'precious content', 'utf8');
@@ -433,6 +492,7 @@ describe('summaryCommand custom export path', () => {
     expect(runSideQuery).not.toHaveBeenCalled();
   });
 
+  // 【補足】正しいフッターを持つ過去の生成物は上書きできる。
   it('overwrites a previously generated summary', async () => {
     const target = path.join(projectRoot, 'summary.md');
     await fs.writeFile(
@@ -447,6 +507,7 @@ describe('summaryCommand custom export path', () => {
     expect(written).not.toContain('old body');
   });
 
+  // 【補足】任意パスに新規作成する要約ファイルは所有者のみ読み書き可（0o600）。会話内容を含むため。
   it.skipIf(process.platform === 'win32')(
     'creates a custom-path summary with mode 0o600',
     async () => {
@@ -456,6 +517,7 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】Windows で編集されて改行が CRLF になった生成物も、フッターを正しく認識できること。
   it('overwrites a previously generated summary with CRLF line endings', async () => {
     const target = path.join(projectRoot, 'crlf-summary.md');
     await fs.writeFile(
@@ -470,6 +532,7 @@ describe('summaryCommand custom export path', () => {
     expect(written).not.toContain('old body');
   });
 
+  // 【補足】空ファイル（例: 事前に touch したもの）は失うものがないので上書きを許す。
   it('overwrites an empty pre-created file', async () => {
     const target = path.join(projectRoot, 'empty.md');
     await fs.writeFile(target, '', 'utf8');
@@ -479,6 +542,7 @@ describe('summaryCommand custom export path', () => {
     expect(written).toContain('SUMMARY BODY');
   });
 
+  // 【補足】既存の「ファイル」に末尾 `/` を付けた指定はディレクトリ扱いできないのでエラー。
   it('rejects a trailing separator on an existing file', async () => {
     await fs.writeFile(path.join(projectRoot, 'notes.md'), 'content', 'utf8');
     const result = await run('notes.md/');
@@ -487,6 +551,7 @@ describe('summaryCommand custom export path', () => {
     expect(runSideQuery).not.toHaveBeenCalled();
   });
 
+  // 【補足】.qwen 自体がルート外へのシンボリックリンク（共有設定などの運用）でも、既定パスへの書き込みは許可する。
   it.skipIf(process.platform === 'win32')(
     'allows the default target when .qwen is a symlink',
     async () => {
@@ -509,6 +574,9 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】競合状態（race condition）のテスト。LLM 生成中（runSideQuery の実行中）に
+  // 別プロセスが同名の手書きファイルを作った場合でも、書き込み直前に再チェックして上書きしないことを確認する。
+  // mockImplementationOnce で「生成中にファイルを作る」状況を再現している。
   it('rejects a non-summary file created during generation', async () => {
     vi.mocked(runSideQuery).mockImplementationOnce(async () => {
       await fs.writeFile(
@@ -526,6 +594,7 @@ describe('summaryCommand custom export path', () => {
     );
   });
 
+  // 【補足】TOCTOU（チェックした時点と使う時点のずれ）攻撃の再現: 生成中に出力先へシンボリックリンクを仕込まれても拒否する。
   it.skipIf(process.platform === 'win32')(
     'rejects a symlink planted at the target during generation',
     async () => {
@@ -549,6 +618,7 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】`.qwen/` を明示的に指定した場合も既定時と同じく 0o700 を適用する。
   it.skipIf(process.platform === 'win32')(
     'applies 0o700 to .qwen/ when spelled explicitly',
     async () => {
@@ -559,6 +629,7 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】既存の生成物を再生成するときは、ユーザーが設定したパーミッション（ここでは 0o644）を変えない。
   it.skipIf(process.platform === 'win32')(
     'preserves existing file permissions on regeneration',
     async () => {
@@ -575,6 +646,7 @@ describe('summaryCommand custom export path', () => {
     },
   );
 
+  // 【補足】既定パスを明示的に書いた場合も、既定扱い（手書きでも上書き可）になること。
   it('overwrites a hand-written file when the default path is spelled explicitly', async () => {
     const qwenDir = path.join(projectRoot, '.qwen');
     await fs.mkdir(qwenDir, { recursive: true });
@@ -593,6 +665,7 @@ describe('summaryCommand custom export path', () => {
     expect(written).not.toContain('hand-written notes');
   });
 
+  // 【補足】書き込み先がディレクトリとして既に存在する場合は、LLM を呼ぶ前にエラーにする。
   it('rejects an existing directory at the leaf before generating', async () => {
     await fs.mkdir(path.join(projectRoot, 'docs', 'PROJECT_SUMMARY.md'), {
       recursive: true,
@@ -603,6 +676,7 @@ describe('summaryCommand custom export path', () => {
     expect(runSideQuery).not.toHaveBeenCalled();
   });
 
+  // 【補足】フッターがファイルの「末尾」にあるときだけ生成物とみなす。途中に埋め込まれているだけなら拒否。
   it('refuses to overwrite a file that embeds a full footer mid-document', async () => {
     const target = path.join(projectRoot, 'ARCHIVE.md');
     await fs.writeFile(
@@ -616,6 +690,8 @@ describe('summaryCommand custom export path', () => {
     expect(runSideQuery).not.toHaveBeenCalled();
   });
 
+  // 【補足】フッター判定はファイル末尾の一定サイズ（tail window）だけを読む実装。
+  // 8KB 超のファイルでも末尾のフッターを見つけられることを確認する。
   it('detects the footer in a file larger than the tail window', async () => {
     const target = path.join(projectRoot, 'big-summary.md');
     const padding = 'x'.repeat(8192);
@@ -631,6 +707,8 @@ describe('summaryCommand custom export path', () => {
     expect(written).not.toContain(padding);
   });
 
+  // 【補足】対話モード（interactive）では、エラーは ui.addItem で画面履歴に直接追加され、
+  // 戻り値の content は空文字になる。両方に出すと同じエラーが二重に表示されるため。
   it('returns empty content in interactive mode errors to avoid double rendering', async () => {
     const chat = {
       getHistoryShallow: () => [

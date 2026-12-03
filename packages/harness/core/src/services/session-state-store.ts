@@ -21,8 +21,26 @@ import {
 import { ENV_SESSION_STATE_PLAINTEXT } from '../config/brand.js';
 import { runLogger } from '../utils/runLogger.js';
 
+// 【補足】このファイルの役割: セッションごとの状態ファイル（<設定ホーム>/.../<sessionId>/state.json）を
+// 読み書きするストア。トークン使用量のキャッシュ（セグメント 's0'。./session-state-usage.ts が管理）や
+// ワークスペースのディレクトリ一覧などを保存し、セッション再開（resume）時に復元できるようにする。
+// - 「セグメント（segment）」= キーごとに区切られた保存単位。秘匿したいセグメントは
+//   ./session-state-crypto.ts で暗号化して items に、そうでないものは平文のまま data に入れる。
+// - 主な利用者: packages/harness/cli/src/thread-manager/thread-session/query/sessionQueryRunner.ts、
+//   packages/harness/cli/src/services/contextUsage/contextUsageCollector.ts、
+//   packages/harness/cli/src/ui/hooks/useLocalTuiSessionOrchestrator.ts など。
+// - 安全性への配慮:
+//   1. 同じファイルへの操作はファイルパス単位の Promise チェーンで直列化（同時書き込みで壊れないように）
+//   2. 書き込みは一時ファイル → rename の原子的置換（途中でクラッシュしても半端なファイルが残らない）
+//   3. ファイル/ディレクトリの権限を 0600/0700 に絞る（他ユーザーから読めないように）
+//   4. persist=false の場合はディスクに書かずメモリ上だけで状態を持つ
+
+// 【補足】セグメント名 → 値（復号済み・平文）の辞書。Record<K, V> は Java の Map<K, V> 相当の型。
+
 export type SessionStateSegments = Record<string, unknown>;
 
+// 【補足】プログラム内で扱う「復号済み」の状態。revision は更新のたびに 1 増える版数、
+// encryptedSegmentKeys は保存時に暗号化すべきセグメント名の一覧。
 export interface SessionStatePayload {
   sessionId: string;
   revision: number;
@@ -33,6 +51,8 @@ export interface SessionStatePayload {
   encryptedSegmentKeys: string[];
 }
 
+// 【補足】ディスク上の state.json の形。data は平文セグメント、items は暗号化済みセグメント。
+// SessionStatePayload との相互変換は writePayload() / parseSessionStateFile() が行う。
 export interface SessionStateFile {
   sessionId: string;
   revision: number;
@@ -43,6 +63,9 @@ export interface SessionStateFile {
   items: Record<string, SessionStateSealedRecord>;
 }
 
+// 【補足】コンストラクタのオプション。configHomeDir / keyProvider / now はテストで差し替えるための注入口
+// （now を固定すれば日時に依存するテストが安定する）。encryptPrivateSegments を省略すると
+// 環境変数 ENV_SESSION_STATE_PLAINTEXT（デバッグ用に平文保存したい時に使う）で決まる。
 export interface SessionStateStoreOptions {
   projectRoot: string;
   sessionId: string;
@@ -55,10 +78,19 @@ export interface SessionStateStoreOptions {
    *
    * When disabled, an existing state file is loaded once so a resumed session
    * can restore its runtime state, then all changes remain in memory.
+   *
+   * 日本語
+   * 状態の変更をディスクに書き込むかどうか。
+   *
+   * 無効にした場合、既存の状態ファイルは 1 回だけ読み込まれ（再開したセッションが実行時の状態を
+   * 復元できるように）、以降の変更はすべてメモリ上にだけ保持される。
    */
   persist?: boolean;
 }
 
+// 【補足】ファイルパスごとの「直前の操作の Promise」。モジュール全体で共有するため、同じファイルを
+// 指す SessionStateStore インスタンスが複数あっても操作が直列化される（Java の synchronized の代わり。
+// Node.js はシングルスレッドだが、await を挟むと処理が交互に進むので順序制御が必要）。
 const operationChainsByFilePath = new Map<string, Promise<void>>();
 
 export class SessionStateStore {
@@ -69,7 +101,10 @@ export class SessionStateStore {
   private readonly now: () => Date;
   private readonly encryptPrivateSegments: boolean;
   private readonly persist: boolean;
+  // 【補足】persist=false 時のメモリ上の状態。undefined = まだ読み込んでいない、
+  // null = 読み込んだがファイルが無かった/削除済み、と意味を区別している。
   private inMemoryPayload: SessionStatePayload | null | undefined;
+  // 【補足】既にバックアップを取った壊れた状態ファイルのハッシュ集合（同じ内容で何度も警告/バックアップしないため）。
   private readonly recoveredStateBackups = new Set<string>();
 
   constructor(options: SessionStateStoreOptions) {
@@ -93,6 +128,9 @@ export class SessionStateStore {
     return this.filePath;
   }
 
+  // 【補足】状態を読み込み、暗号化セグメントも復号した SessionStatePayload を返す。ファイルが無ければ null。
+  // persist=false の場合は初回だけファイルを読み、以後はメモリのコピーを返す（呼び出し側が戻り値を
+  // 書き換えても内部状態が壊れないよう structuredClone で複製して渡す）。
   async load(): Promise<SessionStatePayload | null> {
     if (!this.persist && this.inMemoryPayload !== undefined) {
       return cloneSessionStatePayload(this.inMemoryPayload);
@@ -122,12 +160,15 @@ export class SessionStateStore {
     return (await this.load()) ?? this.createEmptyPayload();
   }
 
+  // 【補足】渡された状態をそのまま保存する（版数の更新はしない。読み-変更-書きには update() を使う）。
   async save(payload: SessionStatePayload): Promise<void> {
     await this.enqueueOperation(async () => {
       await this.writePayload(payload);
     });
   }
 
+  // 【補足】読み込み → updater で変更 → revision+1・updatedAt 更新 → 保存、を 1 つの直列化された
+  // 操作として行う（途中で他の書き込みが割り込まない）。更新後の状態を返す。
   async update(
     updater: (payload: SessionStatePayload) => void | Promise<void>,
   ): Promise<SessionStatePayload> {
@@ -155,6 +196,8 @@ export class SessionStateStore {
     return updatedPayload;
   }
 
+  // 【補足】1 つのセグメントだけを読む。全体を復号する load() より軽い（必要な 1 件だけ復号する）。
+  // ジェネリクス T は呼び出し側が期待する型だが、実行時の検証はしない（as T はキャストに過ぎない）。
   async getSegment<T = unknown>(segmentKey: string): Promise<T | undefined> {
     if (!this.persist) {
       const payload = await this.load();
@@ -178,6 +221,11 @@ export class SessionStateStore {
     return stateFile.data[segmentKey] as T | undefined;
   }
 
+  // 【補足】1 セグメントを復号して JSON として解析する。
+  // 例外的に、使用量キャッシュ 's0' が認証失敗（改ざん/鍵違い等）した場合だけは回復を試みる:
+  // 1. 証拠として元ファイルの内容を <state.json>.s0-<sha256>.bak に退避する（persist 時のみ）
+  // 2. 警告ログを 1 回だけ出す
+  // 3. 「履歴が不完全」を示すマーカー値を返し、セッション自体は継続できるようにする
   private async decryptSegment(
     stateFile: SessionStateFile,
     segmentKey: string,
@@ -193,6 +241,10 @@ export class SessionStateStore {
     } catch (error) {
       // Only the disposable usage cache may recover. Format/JSON errors and
       // other private segments remain strict failures.
+      //
+      // 日本語
+      // 回復を許すのは使い捨て可能な使用量キャッシュだけ。形式/JSON のエラーや
+      // その他の秘匿セグメントは厳格に失敗として扱う。
       if (
         segmentKey !== 's0' ||
         !(error instanceof SessionStateDecryptionError)
@@ -205,6 +257,10 @@ export class SessionStateStore {
       if (!this.recoveredStateBackups.has(digest)) {
         // Do not change state if preserving the evidence fails. Ephemeral
         // sessions keep the original file untouched and must not write backups.
+        //
+        // 日本語
+        // 証拠の保存に失敗したら状態を変えない（例外がそのまま伝播する）。一時的な（ephemeral）
+        // セッションは元ファイルに手を付けず、バックアップも書いてはならない。
         if (this.persist) await atomicWriteFile(backupPath, contents);
         this.recoveredStateBackups.add(digest);
         runLogger.warn(
@@ -218,6 +274,12 @@ export class SessionStateStore {
       }
       // Keep a marker rather than zero usage: credits-only flushes must not
       // manufacture a token anchor, and new charges cannot restore old totals.
+      //
+      // 日本語
+      // 使用量ゼロではなくマーカーを残す: クレジットだけの書き出し（flush）がトークンの基準点
+      // （anchor）をでっち上げてはならず、また新たな課金を足しても過去の合計は復元できないため。
+      // 【補足】ゼロを返すと「このセッションはまだ 0 トークン」と誤認され、コンテキスト使用量表示や
+      // 累計が誤った値になる。historyIncomplete: true で「過去分は不明」と後段に伝える。
       return {
         updatedAt: stateFile.updatedAt,
         historyIncomplete: true,
@@ -225,6 +287,7 @@ export class SessionStateStore {
     }
   }
 
+  // 【補足】セッションに追加されたワークスペースディレクトリ一覧（/directory add 等で増える）を読む。
   async getWorkspaceDirectories(): Promise<string[] | undefined> {
     if (!this.persist) {
       const payload = await this.load();
@@ -241,6 +304,8 @@ export class SessionStateStore {
     return parseStringArray(stateFile.workspaceDirectories);
   }
 
+  // 【補足】ワークスペースディレクトリ一覧を書き込む。persist 時は暗号化セグメントを復号せずに
+  // ファイルのトップレベル項目だけを書き換える（全体を復号→再暗号化するより軽く、復号失敗の影響も受けない）。
   async setWorkspaceDirectories(directories: readonly string[]): Promise<void> {
     if (!this.persist) {
       await this.update((payload) => {
@@ -271,7 +336,10 @@ export class SessionStateStore {
     });
   }
 
-  /** Creates and owns a new state file without replacing existing session state. */
+  /** Creates and owns a new state file without replacing existing session state. （既存のセッション状態を置き換えずに、新しい状態ファイルを作成して所有する） */
+  // 【補足】'wx' フラグ（存在すれば失敗する排他的作成）で開くので、同じ sessionId のファイルが既にあると
+  // EEXIST エラーになる。新規セッション作成時に、既存セッションの状態を誤って上書きしないための仕組み。
+  // 途中で失敗したら、自分が作ったファイルだけを削除して後始末する。
   async createExclusive(
     workspaceDirectories?: readonly string[],
   ): Promise<void> {
@@ -327,6 +395,8 @@ export class SessionStateStore {
     });
   }
 
+  // 【補足】セグメントを 1 件設定する。暗号化するかは options.encrypted で指定でき、省略時は
+  // 既存セグメントならその設定を引き継ぎ、新規セグメントなら暗号化する（安全側の既定値）。
   async setSegment(
     segmentKey: string,
     value: unknown,
@@ -382,6 +452,8 @@ export class SessionStateStore {
     };
   }
 
+  // 【補足】state.json を読んで JSON 解析する。ファイルが無い（ENOENT）なら null、
+  // JSON が壊れていれば SessionStateCryptoError に変換して投げる。
   private async readStateFile(): Promise<SessionStateFile | null> {
     try {
       const raw = await fs.readFile(this.filePath, 'utf8');
@@ -399,6 +471,9 @@ export class SessionStateStore {
     }
   }
 
+  // 【補足】SessionStatePayload をディスク形式（SessionStateFile）に変換して原子的に書き込む。
+  // 暗号化対象のセグメントは items に暗号化して入れ、それ以外は data に平文で入れる。
+  // 作成日時（createdAt）は既存ファイルの値を引き継ぐ。
   private async writePayload(payload: SessionStatePayload): Promise<void> {
     if (payload.sessionId !== this.sessionId) {
       throw new Error('Session state payload sessionId does not match store.');
@@ -464,6 +539,11 @@ function cloneSessionStatePayload(
   return payload === null ? null : structuredClone(payload);
 }
 
+// 【補足】同じファイルパスへの操作を順番に実行するための簡易キュー。
+// 1. 直前の操作の Promise を取り出し、その完了（成否問わず: catch で失敗を握りつぶす）後に operation を実行
+// 2. 「次の操作が待つべき Promise」として、結果を捨てた next を登録
+// 3. 自分が最後の操作なら、完了後に Map から削除（メモリリーク防止）
+// 呼び出し元には operation 自身の結果（run）を返すので、エラーは呼び出し元に正しく伝わる。
 function enqueueStateFileOperation<T>(
   filePath: string,
   operation: () => Promise<T>,
@@ -491,6 +571,7 @@ function isTruthyEnv(value: string | undefined): boolean {
   return value === '1' || value === 'true' || value === 'yes';
 }
 
+// 【補足】ディスク形式（SessionStateFile）を検証し、暗号化セグメントを復号して SessionStatePayload に変換する。
 async function parseSessionStateFile(
   stateFile: SessionStateFile,
   expectedSessionId: string,
@@ -524,6 +605,7 @@ async function parseSessionStateFile(
   };
 }
 
+// 【補足】読み込んだファイルが期待するセッションのものか・形が正しいかを実行時に検証する。
 function validateSessionStateFile(
   stateFile: SessionStateFile,
   expectedSessionId: string,
@@ -544,6 +626,8 @@ function validateSessionStateFile(
   }
 }
 
+// 【補足】すべての要素が文字列の配列ならそれを返し、そうでなければ undefined（部分的に壊れた値は採用しない）。
+// `item is string` は型ガード（type predicate）で、filter の結果の型を string[] に絞り込む。
 function parseStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) {
     return undefined;
@@ -561,6 +645,12 @@ async function atomicWriteStateFile(
   await atomicWriteFile(filePath, `${JSON.stringify(stateFile, null, 2)}\n`);
 }
 
+// 【補足】原子的な書き込み:
+// 1. 同じディレクトリに一意な名前の一時ファイルを作成（'wx' で排他作成、権限 0600）
+// 2. 内容を書き、sync() でディスクへ確実に反映
+// 3. rename で本来のファイル名に置き換え（同一ファイルシステム内の rename は原子的）
+// 4. ディレクトリも fsync して rename 自体を永続化
+// 途中で失敗した場合は finally で一時ファイルを削除する。
 async function atomicWriteFile(
   filePath: string,
   contents: string,
@@ -591,6 +681,7 @@ async function atomicWriteFile(
   }
 }
 
+// 【補足】権限変更。chmod をサポートしない環境（ENOSYS）や Windows の EPERM は無視する。
 async function chmodIfSupported(
   targetPath: string,
   mode: number,
@@ -608,6 +699,8 @@ async function chmodIfSupported(
   }
 }
 
+// 【補足】ディレクトリの fsync。OS/ファイルシステムによってはディレクトリを開けない・sync できないので、
+// その種のエラーは無視する（Windows では EISDIR/EPERM 等になる）。
 async function fsyncDirectoryIfSupported(directory: string): Promise<void> {
   let handle: fs.FileHandle | undefined;
   try {

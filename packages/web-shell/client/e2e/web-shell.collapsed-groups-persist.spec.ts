@@ -14,9 +14,22 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: サイドバーのセッション一覧に関する E2E テスト。
+// 1. セッショングループ（例: "Backend"）を折りたたんだ状態が localStorage に保存され、
+//    リロード後も復元されること（保存キーは components/sidebar/collapsedSessionSections.ts の
+//    COLLAPSED_SESSION_SECTIONS_STORAGE_KEY）。
+// 2. 非常に長いタイトル・パス・ID・ブランチ名を持つセッションの詳細ポップオーバーが、
+//    狭い Web Shell の枠からはみ出さず、折り返して全文表示されること。
+// utils/mockDaemon.ts のモックデーモンでセッション一覧/グループ情報を返し、実デーモン無しで動かす。
+
+// 【補足】折り返し確認用の長いブランチ名。createOrganizedScenario() の現在セッションに設定される。
 const longBranch =
   'feature/session-details-with-a-very-long-branch-name-for-constrained-viewports';
 
+// 【補足】折りたたみ状態の永続化テスト:
+// グループ見出しボタンの aria-expanded が true → クリックで false になり、中のセッションが隠れる。
+// localStorage には ['group:<グループID>'] の JSON 配列が書かれ、リロード後も折りたたまれたまま。
+// グループに属さない "Ungrouped" セクションは影響を受けないことも確認する。
 test('persists collapsed session groups across reload @smoke', async ({
   page,
 }, testInfo) => {
@@ -35,6 +48,8 @@ test('persists collapsed session groups across reload @smoke', async ({
   await backendHeader.click();
   await expect(backendHeader).toHaveAttribute('aria-expanded', 'false');
   await expect(backendSection).not.toContainText('API review');
+  // 【補足】expect.poll() は値が期待どおりになるまで関数を繰り返し呼ぶ（非同期な保存処理を待つため）。
+  // page.evaluate() の第 2 引数はブラウザ側コールバックの引数として渡される。
   await expect
     .poll(async () =>
       page.evaluate(
@@ -44,6 +59,8 @@ test('persists collapsed session groups across reload @smoke', async ({
     )
     .toBe(JSON.stringify(['group:group-backend']));
 
+  // 【補足】リロードで React の状態は消えるので、ここで折りたたまれていれば localStorage から復元されたと言える。
+  // リロード後は SSE 接続が張り直されるので、もう一度 replay 完了イベントを送る必要がある。
   await page.reload();
   await expect(
     page.locator('[data-web-shell-root]:not([data-web-shell-gate])'),
@@ -69,6 +86,13 @@ test('persists collapsed session groups across reload @smoke', async ({
   );
 });
 
+// 【補足】長いセッション詳細のレイアウトテスト:
+// 1. 700x500 で開き、メニューを開いてセッションタイトルにホバーし、詳細ダイアログを表示する。
+// 2. ダイアログが Web Shell ルート要素の矩形内に収まることを確認（expectDetailsInsideRoot）。
+// 3. さらに狭い 620x400、520x320 でも収まり、「Copy session ID」ボタンへスクロールで到達できること。
+// 4. タイトル/ワークスペース/セッション ID/ブランチの各要素が複数行に折り返し、縦横とも切れていないこと。
+// 5. ダイアログのスクロール要素に overscroll-behavior-y: contain が付き、スクロールが背面に連鎖しないこと。
+// 6. コピー操作後に "Session ID copied" が表示され、その後もはみ出さないこと。
 test('keeps long session details inside a constrained WebShell @smoke', async ({
   page,
 }, testInfo) => {
@@ -108,6 +132,10 @@ test('keeps long session details inside a constrained WebShell @smoke', async ({
     await page.setViewportSize(size);
     // Close the details popover before re-hovering: at constrained sizes it
     // can flip to cover its own anchor row and intercept the hover.
+    //
+    // 日本語
+    // 再ホバーの前に詳細ポップオーバーを閉じる。狭いサイズではポップオーバーが反転して
+    // 自分のアンカー行（ホバー元の行）を覆い、ホバーを横取りしてしまうことがある。
     await page.mouse.move(0, 0);
     await expect(details).toBeHidden();
     await sessionTitle.hover();
@@ -118,6 +146,9 @@ test('keeps long session details inside a constrained WebShell @smoke', async ({
     await expect(copyAction).toBeVisible();
   }
 
+  // 【補足】Object.entries() でラベルと Locator の組を回し、test.step() でレポート上のステップに分ける。
+  // 判定基準: clientHeight > lineHeight なら 2 行以上に折り返している。
+  // scrollHeight/scrollWidth が client* 以下（+1px の誤差許容）なら内容が切れていない。
   for (const [name, value] of Object.entries({
     title,
     workspace: details.getByTitle(scenario.workspaceCwd, { exact: true }),
@@ -155,6 +186,9 @@ test('keeps long session details inside a constrained WebShell @smoke', async ({
   await expectDetailsInsideRoot(webShellRoot, details);
 });
 
+// 【補足】詳細ダイアログの矩形（boundingBox）が Web Shell ルートの矩形内に収まっているかを、
+// 1px の誤差を許して判定する。ポップオーバーの位置計算は非同期に落ち着くので expect.poll で待つ。
+// Promise.all は 2 つの非同期取得を並行に待つ（Java の CompletableFuture.allOf に近い）。
 async function expectDetailsInsideRoot(
   root: Locator,
   details: Locator,
@@ -179,6 +213,10 @@ async function expectDetailsInsideRoot(
     .toBe(true);
 }
 
+// 【補足】テスト用シナリオを作る。session_organization 機能（グループ分け）を有効にし、
+// "Backend" グループ 1 つと、セッション 3 件（現在のセッション=未所属、"API review"=Backend 所属、
+// "Release notes"=未所属）を用意する。ワークスペースパスとセッション ID は折り返し確認のため意図的に長い。
+// 引数のデフォルト値は、長いタイトルのテストだけが上書きする。
 function createOrganizedScenario(
   currentSessionDisplayName = 'E2E Harness Session',
 ): WebShellDaemonScenario {
@@ -252,6 +290,8 @@ function createOrganizedScenario(
   });
 }
 
+// 【補足】以下はこのファイル内の共通ヘルパー。installScenario はモックデーモンを登録し（page.goto より前に呼ぶ）、
+// gotoSession はセッション画面を開いて履歴再生完了まで待つ。
 async function installScenario(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -279,6 +319,8 @@ async function gotoSession(
   );
 }
 
+// 【補足】SSE 接続を待ってから replay 完了イベントを送り、"Loading..." 表示が消えるまで待つ。
+// sessionId?: string の `?` は省略可能な引数（undefined になりうる）を表す。
 async function completeReplay(
   page: Page,
   daemon: MockDaemonController,

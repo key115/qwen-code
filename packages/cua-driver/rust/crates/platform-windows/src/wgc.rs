@@ -35,6 +35,12 @@
 //! 検索に約50ミリ秒かかる。その後の呼び出しでもデバイスはキャッシュしない。
 //! 将来の最適化は可能だが、単発のスクリーンショットツールで扱う課題ではない。
 
+// 【補足】このファイルの役割: WGC（Windows.Graphics.Capture）による 1 枚撮りのウィンドウキャプチャ。
+// 呼び出し元: platform-windows/src/capture.rs（PrintWindow が黒画像になる場合や隠れたウィンドウの撮影時の経路）。
+// 処理の全体像: D3D11 デバイス作成 → WinRT 用デバイスに変換 → 対象 HWND の GraphicsCaptureItem 作成 →
+// フレームプールとセッション作成 → 撮影開始してフレームをポーリング → GPU テクスチャを CPU 読み取り用に
+// コピー → 行単位で BGRA バイト列に詰め直して返す。
+// unsafe が多いのは、COM/WinRT/D3D11 の API 呼び出しと生ポインタからのメモリコピーを含むため。
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
 
@@ -74,6 +80,8 @@ pub fn screenshot_window_via_wgc(hwnd: u64) -> Result<(Vec<u8>, u32, u32)> {
     unsafe { wgc_capture_impl(HWND(hwnd as *mut _)) }
 }
 
+// 【補足】最小化（IsIconic）されたウィンドウは描画内容がなく WGC で撮れないので、最初に弾いて
+// 呼び出し元（エージェント）が次に取るべき行動（bring_to_front）をエラーメッセージで伝える。
 unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
     if IsIconic(hwnd).as_bool() {
         bail!(
@@ -159,6 +167,10 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
     // フレーム数は2。直前のフレームを読み取る間の GPU の停止を
     // 避けるため、WGC のドキュメントは2以上を推奨している。ここで
     // 使うのは1フレームだけだが、GPU 側には余裕があった方がよい。
+    // 【補足】【注意: 実装との差異】上の英語コメントは FrameArrived イベントと mpsc チャネルのハンドラーを
+    // 前提に書かれているが、現在の実装はイベントを使わず、手順 6 の TryGetNextFrame ポーリングで取得している
+    // （mpsc チャネルも使っていない）。CreateFreeThreaded を使い続けている理由は、呼び出しスレッドに
+    // イベントループが無くても動く方式だからと考えられる【推測】。
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &direct3d_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -173,6 +185,10 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
     // 5. Hide the WGC capture indicator (yellow border) if the build
     //    supports it. Available since Win11 (IsBorderRequired property).
     //    Best-effort — older Win10 won't have the setter; ignore failure.
+    // 5. ビルドが対応していれば、WGC のキャプチャ中表示（黄色い枠）を消す。
+    // Windows 11 以降で使える（IsBorderRequired プロパティ）。
+    // できる範囲で行う処理で、古い Windows 10 にはこの設定がないため失敗は無視する。
+    // 【補足】次の行ではマウスカーソルもスクリーンショットに写り込まないようにしている。
     let _ = session.SetIsBorderRequired(false);
     let _ = session.SetIsCursorCaptureEnabled(false);
 
@@ -198,6 +214,9 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
         .StartCapture()
         .context("GraphicsCaptureSession::StartCapture")?;
 
+    // 【補足】最大 1500ms、50ms 間隔でフレームを待つ。取れなければエラーにし、呼び出し元（capture.rs）が
+    // 画面領域の BitBlt など別の方法にフォールバックする。
+    // 【注意: 実装との差異】手順番号は 6 の次が 8 になっており、7 は欠番。
     let deadline = std::time::Instant::now() + Duration::from_millis(1500);
     let mut frame_opt = None;
     while std::time::Instant::now() < deadline {
@@ -239,6 +258,8 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
     // ステージングテクスチャを作り、フレームをコピーする。
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     frame_texture.GetDesc(&mut desc);
+    // 【補足】GPU 上のフレームテクスチャは CPU から直接読めない。同じ寸法・形式で、用途を STAGING
+    // （CPU 読み取り可能）に変えたテクスチャを作り、CopyResource で GPU 側でコピーしてから読み出す。
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -264,6 +285,8 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
     let stride = mapped.RowPitch as usize;
     let mut bgra = vec![0u8; width * height * 4];
     let src_base = mapped.pData as *const u8;
+    // 【補足】copy_nonoverlapping は C の memcpy 相当。1 行ごとに RowPitch（パディング込みの行幅）単位で
+    // 読み、width*4 バイトだけを詰めて書き込む。
     for row in 0..height {
         std::ptr::copy_nonoverlapping(
             src_base.add(row * stride),

@@ -19,6 +19,19 @@ import {
 } from '@opentelemetry/api';
 import { W3CTraceContextPropagator } from '@opentelemetry/core';
 
+// 【補足】このファイルの役割: daemon-tracing.ts（`qwen serve` デーモンの分散トレーシング）の単体テスト。
+// 分散トレーシングでは、処理全体を 1 つの trace ID でつなぎ、各処理単位を span として記録する。
+// プロセスをまたいで trace を引き継ぐため、W3C Trace Context 形式の traceparent
+// （"バージョン-traceId(32桁)-spanId(16桁)-flags" の文字列）を受け渡す。主な検証対象:
+// 1. 受信: HTTP ヘッダーの traceparent や、プロンプトの `_meta` 内の予約キー
+//    （'qwen.telemetry.traceparent' / 'qwen.telemetry.tracestate'）から親コンテキストを取り出す。
+// 2. 送信: デーモンから ACP エージェント（子プロセス）へ渡すプロンプトの `_meta` に、
+//    現在のスパンの traceparent を書き込む。クライアントが偽装した値は上書き・除去する。
+// 3. デーモンのリクエストスパン／ブリッジスパンの属性、サンプリングフラグの扱い、ワークスペースパスのハッシュ化。
+// 呼び出し元: packages/cli/src/serve/server/telemetry.ts, packages/cli/src/serve/core-runtime.ts,
+// packages/cli/src/acp-integration/acpAgent.ts など。
+
+// 【補足】SDK 初期化済みとみなすようにモックする（未初期化だとトレース処理が何もしないため）。
 vi.mock('./sdk.js', () => ({
   isTelemetrySdkInitialized: () => true,
 }));
@@ -45,16 +58,30 @@ import { getSessionIdFromContext } from './session-context.js';
 // propagator once the lazy SDK chunk assembles successfully (this suite
 // mocks `isTelemetrySdkInitialized` as true above, so the holder must be
 // populated the same way the real SDK would).
+//
+// 日本語
+// 初期化後の状態を再現する。本番では、遅延読み込み（lazy）される SDK のチャンクが正常に組み立てられた時点で
+// `sdk-impl.ts` が W3C 形式の予備（fallback）プロパゲーターを注入する。このテストは上で
+// `isTelemetrySdkInitialized` を true にモックしているので、その保持先も本物の SDK と同じように埋めておく必要がある。
+// 【補足】プロパゲーター（propagator）は、トレースコンテキストを文字列ヘッダーへ書き出す/読み込む部品。
 setDaemonFallbackPropagator(new W3CTraceContextPropagator());
 
 // vitest transpiles without type-checking: this compile-time assertion keeps
 // the optional parentContext field from silently disappearing (only `tsc`
 // would notice), while the runtime suite guards the behavior it enables.
+//
+// 日本語
+// vitest は型チェックをせずにトランスパイルだけ行う。このコンパイル時アサーションは、省略可能な
+// parentContext フィールドが黙って消えるのを防ぐ（気付けるのは `tsc` だけ）。そのフィールドで
+// 可能になる振る舞い自体は、実行時のテスト群が守る。
+// 【補足】`A extends B ? true : false` は条件型（conditional type）。型 A が B に代入可能なら true 型になる。
+// parentContext が無くなると型が false になり、`= true` の代入が型エラーになる仕組み。
 type DaemonRequestSpanOptionsExposesParentContext =
   DaemonRequestSpanOptions extends { parentContext?: Context } ? true : false;
 const daemonRequestSpanOptionsExposesParentContext: DaemonRequestSpanOptionsExposesParentContext = true;
 
-/** W3C traceparent header; ids default to all-3s / all-4s. */
+/** W3C traceparent header; ids default to all-3s / all-4s. （W3C の traceparent ヘッダー値を作る。ID の既定値は '3' の連続 / '4' の連続） */
+// 【補足】引数は分割代入＋既定値付きのオブジェクト（`= {}` で引数省略も可）。上書きしたい部分だけ指定できる。
 const traceparent = ({
   version = '00',
   traceId = '3'.repeat(32),
@@ -62,7 +89,7 @@ const traceparent = ({
   flags = '01',
 } = {}) => `${version}-${traceId}-${spanId}-${flags}`;
 
-/** Prompt `_meta` carrying a daemon traceparent with 1s / 2s ids. */
+/** Prompt `_meta` carrying a daemon traceparent with 1s / 2s ids. （ID が '1' の連続 / '2' の連続の traceparent を載せたプロンプトの `_meta`） */
 const metaWithParent = (flags = '01') => ({
   _meta: {
     [DAEMON_TRACEPARENT_META_KEY]: traceparent({
@@ -73,6 +100,8 @@ const metaWithParent = (flags = '01') => ({
   },
 });
 
+// 【補足】以下はスパン・トレーサーのモック用ヘルパー。spanMethods は Span の主要メソッドを vi.fn() で用意し、
+// mockTracer / mockCurrentSpan は vi.spyOn で OTel API の trace.getTracer / trace.getSpan の戻り値を差し替える。
 const spanMethods = () => ({
   setStatus: vi.fn(),
   end: vi.fn(),
@@ -88,11 +117,15 @@ const mockCurrentSpan = (span: object | undefined) =>
   vi.spyOn(trace, 'getSpan').mockReturnValue(span as Span | undefined);
 
 describe('daemon-tracing', () => {
+  // 【補足】spyOn による差し替えと、vi.stubEnv で設定した環境変数をテストごとに元へ戻す。
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
 
+  // 【補足】送信側: アクティブなスパンの ID から traceparent を直接組み立てて `_meta` に書き込む
+  // （グローバルなプロパゲーターに依存しない）。クライアントが送ってきた偽の traceparent/tracestate は
+  // 上書き・削除され、無関係なキー（keep）は残ることを確認する。
   it('injects traceparent from the active span without the global propagator', () => {
     const traceId = '1234567890abcdef1234567890abcdef';
     const spanId = 'abcdef1234567890';
@@ -124,6 +157,11 @@ describe('daemon-tracing', () => {
     expect(meta[DAEMON_TRACESTATE_META_KEY]).toBeUndefined();
   });
 
+  // 【補足】ブリッジ用テレメトリ（createDaemonBridgeTelemetry）経由の流れを検証する。
+  // 1. captureContext() で現在のコンテキストを保存 → 2. runWithContext() でそのコンテキストに戻して実行
+  // → 3. withSpan() で 'qwen-code.daemon.bridge' スパンを開始 → 4. その中で injectPromptContext() すると、
+  // デーモン側スパンではなく内側のブリッジスパン（spanId 2222...）が親として書き込まれること。
+  // startActiveSpan のモックは、コールバック実行中だけ activeSpan を差し替えて「アクティブなスパン」を再現している。
   it('injects the active bridge span context through the bridge telemetry seam', async () => {
     const traceId = 'fedcba0987654321fedcba0987654321';
     const daemonSpan = {
@@ -190,6 +228,7 @@ describe('daemon-tracing', () => {
     );
   });
 
+  // 【補足】受信側（ACP エージェント側）: `_meta` の予約キーから traceId・spanId・tracestate を復元できること。
   it('extracts daemon trace context from reserved prompt metadata keys', () => {
     const traceId = '1'.repeat(32);
     const spanId = '2'.repeat(16);
@@ -207,6 +246,8 @@ describe('daemon-tracing', () => {
     expect(spanContext?.traceState?.get('vendor')).toBe('value');
   });
 
+  // 【補足】HTTP クライアントが送った traceparent ヘッダーから親コンテキストを取り出す。
+  // isRemote=true は「別プロセスから来たスパン」という印。
   it('extracts trace context from inbound HTTP traceparent headers', () => {
     const extracted = extractDaemonHttpTraceContext({
       traceparent: traceparent(),
@@ -219,6 +260,7 @@ describe('daemon-tracing', () => {
     expect(spanContext?.isRemote).toBe(true);
   });
 
+  // 【補足】ヘッダー無し・形式不正・全 0 の traceId（W3C で無効）・配列（同名ヘッダーが複数）はすべて無視する。
   it('rejects invalid inbound HTTP traceparent headers', () => {
     for (const headers of [
       undefined,
@@ -234,8 +276,10 @@ describe('daemon-tracing', () => {
   it('rejects traceparent headers the W3C propagator rejects', () => {
     for (const header of [
       // version ff is reserved for future use and always invalid
+      // バージョン ff は将来用に予約されており、常に無効
       traceparent({ version: 'ff' }),
       // version 00 must not carry the optional future-extension field
+      // バージョン 00 には、将来拡張用の追加フィールドを付けてはならない
       `${traceparent()}-extra`,
     ]) {
       expect(
@@ -244,6 +288,9 @@ describe('daemon-tracing', () => {
     }
   });
 
+  // 【補足】テレメトリ無効時でも、ログに trace ID を書いて外部のトレースと突き合わせ（join）できるよう、
+  // 正規表現だけで trace ID を取り出す経路（extractInboundTraceId）がある。
+  // その受理条件がプロパゲーター経路と完全に一致すること（片方だけ受理するヘッダーが無いこと）を確認する。
   it('extracts only the trace id for the telemetry-off log join', () => {
     for (const header of [
       traceparent(),
@@ -251,6 +298,11 @@ describe('daemon-tracing', () => {
       // Acceptance mirrors the vendored W3C propagator: a single optional
       // whitespace on either edge, and trailing extension fields above
       // version 00 — so a header joins on both paths or neither.
+      //
+      // 日本語
+      // 受理条件は同梱（vendored）している W3C プロパゲーターと同じ: 両端にそれぞれ 1 つまで空白を許し、
+      // バージョン 00 より新しいものは末尾の拡張フィールドを許す。こうすることで、あるヘッダーは
+      // 両方の経路で突き合わせられるか、どちらでも突き合わせられないかのどちらかになる。
       ` ${traceparent()} `,
       `${traceparent({ version: '01' })}-future-field`,
     ]) {
@@ -269,6 +321,7 @@ describe('daemon-tracing', () => {
       { traceparent: traceparent({ spanId: '0'.repeat(16) }) },
       { traceparent: traceparent({ version: 'ff' }) },
       // version 00 must not carry extension fields — same as the propagator
+      // バージョン 00 は拡張フィールドを持ってはならない（プロパゲーターと同じ）
       { traceparent: `${traceparent()}-extra` },
       { traceparent: [traceparent()] },
     ]) {
@@ -281,6 +334,12 @@ describe('daemon-tracing', () => {
     // The global propagator stays a no-op in tests (nothing registers one),
     // so a valid traceparent resolves to nothing while the fallback holder
     // is empty — the telemetry-off / SDK-chunk-not-loaded state.
+    //
+    // 日本語
+    // モジュールの登録を作り直し、sdk-impl による注入が無い状態の daemon-tracing を読み込む。
+    // テストでは誰もグローバルなプロパゲーターを登録しないので何もしない（no-op）ままであり、
+    // 予備プロパゲーターの保持先も空なので、正しい traceparent でも何も得られない。
+    // これはテレメトリ無効、または SDK チャンクが未読み込みの状態に相当する。
     vi.resetModules();
     const fresh = await import('./daemon-tracing.js');
 
@@ -289,12 +348,14 @@ describe('daemon-tracing', () => {
     ).toBeUndefined();
     // The telemetry-off trace id path needs no propagator — that is the
     // whole point of the plain regex parse.
+    // テレメトリ無効時の trace ID 経路はプロパゲーターを必要としない。単純な正規表現で解析する理由はまさにそこにある。
     expect(fresh.extractInboundTraceId({ traceparent: traceparent() })).toBe(
       '3'.repeat(32),
     );
     expect(fresh.extractDaemonTraceContext(metaWithParent())).toBeUndefined();
   });
 
+  // 【補足】W3C 仕様どおり、未知の将来バージョン（01）も 00 と同じ形として受け付ける（前方互換）。
   it('accepts future traceparent versions like the registered W3C propagator', () => {
     const extracted = extractDaemonHttpTraceContext({
       traceparent: traceparent({ version: '01' }),
@@ -317,6 +378,10 @@ describe('daemon-tracing', () => {
     );
   });
 
+  // 【補足】flags の最下位ビットは「サンプリング（記録）対象か」を表す。既定のサンプラー
+  // （ParentBased: 親の判断に従う）のままだと、呼び出し元が 00（記録しない）を送ってきた場合に
+  // デーモン側のスパンも全部捨てられてしまう。そのため既定設定時はサンプリングフラグを強制的に立てる。
+  // vi.stubEnv で環境変数 OTEL_TRACES_SAMPLER を一時的に設定している。
   it('forces the sampled flag on inbound HTTP parents under the default sampler', () => {
     vi.stubEnv('OTEL_TRACES_SAMPLER', '');
     const forced = extractDaemonHttpTraceContext({
@@ -329,6 +394,7 @@ describe('daemon-tracing', () => {
     );
     expect(forcedContext?.isRemote).toBe(true);
     // already-sampled parents keep their flags
+    // 既にサンプリング対象の親はフラグをそのまま保つ
     const sampled = extractDaemonHttpTraceContext({
       traceparent: traceparent({
         traceId: '5'.repeat(32),
@@ -339,6 +405,7 @@ describe('daemon-tracing', () => {
     expect(sampledFlags & TraceFlags.SAMPLED).toBe(TraceFlags.SAMPLED);
   });
 
+  // 【補足】ユーザーが明示的にサンプラーを設定した場合は、その意図を尊重して強制しない。
   it('keeps the caller flags when the sampler config opts out of forcing', () => {
     for (const sampler of ['parentbased_always_off', 'traceidratio']) {
       vi.stubEnv('OTEL_TRACES_SAMPLER', sampler);
@@ -349,6 +416,7 @@ describe('daemon-tracing', () => {
     }
   });
 
+  // 【補足】上の 2 つと同じ規則が、HTTP ヘッダー経路だけでなく `_meta` 経路にも適用されることの確認。
   it('forces the sampled flag on _meta parents under the default sampler', () => {
     vi.stubEnv('OTEL_TRACES_SAMPLER', '');
     const extracted = extractDaemonTraceContext(metaWithParent('00'));
@@ -368,6 +436,8 @@ describe('daemon-tracing', () => {
   });
 
   // Tracer whose startActiveSpan takes the parent context as its third argument.
+  // startActiveSpan の第 3 引数に親コンテキストを受け取るトレーサーのモック。
+  // 【補足】OTel の startActiveSpan は (名前, オプション, [親コンテキスト], コールバック) とオーバーロードされている。
   const mockParentedTracer = () => {
     const span = spanMethods() as unknown as Span;
     const startActiveSpan = vi.fn(
@@ -382,6 +452,7 @@ describe('daemon-tracing', () => {
     return { span, startActiveSpan };
   };
 
+  // 【補足】parentContext を指定すると、それが startActiveSpan にそのまま渡り、スパンが必ず end() されることを確認する。
   it('starts a daemon span under an explicit remote parent context', async () => {
     const parentContext = extractDaemonTraceContext(metaWithParent());
     const { span, startActiveSpan } = mockParentedTracer();
@@ -434,6 +505,8 @@ describe('daemon-tracing', () => {
     expect(span.end).toHaveBeenCalledOnce();
   });
 
+  // 【補足】'session.id' 属性を渡すと、コールバック実行中の OTel コンテキストにもセッション ID が載ること。
+  // これにより、コールバック内で作られる子スパンやログが同じセッション ID を参照できる（session-context.ts）。
   it('binds an explicit daemon session to the callback context', async () => {
     const span = {
       setStatus: vi.fn(),
@@ -465,6 +538,7 @@ describe('daemon-tracing', () => {
     expect(scopedSessionId).toBe('daemon-session-B');
   });
 
+  // 【補足】アクティブなスパンが無い場合も、クライアントが偽装した予約キーは必ず削除する（なりすまし防止）。
   it('strips reserved metadata when no active daemon span exists', () => {
     const injected = injectDaemonTraceContext({
       prompt: [],
@@ -481,6 +555,7 @@ describe('daemon-tracing', () => {
     expect(extractDaemonTraceContext(injected)).toBeUndefined();
   });
 
+  // 【補足】ワークスペースのパスはユーザー名やプロジェクト名を含みうる個人情報なので、16 桁の 16 進ハッシュにして出す。
   it('hashes workspace paths without exposing the raw path', () => {
     const hash = hashDaemonWorkspace('/tmp/project');
 
@@ -488,6 +563,8 @@ describe('daemon-tracing', () => {
     expect(hash).not.toContain('project');
   });
 
+  // 【補足】親になるスパンが無いときにブリッジのイベント（例: チャネル終了）が発生した場合は、
+  // イベント 1 つだけを持つ独立したスパンを作ってすぐ終了する（イベントを捨てないため）。
   it('emits bridge events as standalone spans without an active span', () => {
     const addEvent = vi.fn();
     const setStatus = vi.fn();
@@ -528,6 +605,8 @@ describe('daemon-tracing', () => {
     return startActiveSpan;
   }
 
+  // 【補足】リクエストスパンに付く属性名の対応を固定する（clientId → 'qwen-code.client_id' など）。
+  // startTime を渡すと、実際のリクエスト受信時刻からスパンを開始できる。
   it('includes clientId and permissionRequestId in request span attributes', async () => {
     const startActiveSpan = mockTracerStartActiveSpan();
     const startTime = new Date('2026-07-15T00:00:00.000Z');
@@ -565,6 +644,7 @@ describe('daemon-tracing', () => {
     );
   });
 
+  // 【補足】未指定の項目は undefined の属性として付けるのではなく、キー自体を付けないことを確認する。
   it('omits clientId and permissionRequestId when not provided', async () => {
     const startActiveSpan = mockTracerStartActiveSpan();
 
@@ -588,6 +668,7 @@ describe('daemon-tracing', () => {
     }
   });
 
+  // 【補足】処理の途中で判明した情報（例: プロンプト ID）を、現在のリクエストスパンに後から追加する関数。
   it('addDaemonRequestAttribute sets attribute on the active span', () => {
     const setAttribute = vi.fn();
     mockCurrentSpan({
@@ -609,6 +690,10 @@ describe('daemon-tracing', () => {
     ).not.toThrow();
   });
 
+  // 【補足】SSE（Server-Sent Events）配信のように、リクエスト処理の後で別の場所（publisher）から非同期に
+  // 実行される処理でも、元のリクエストのコンテキストで実行されることを確認する。
+  // capture 時のコンテキスト（requestContext）が、実行時点のアクティブなコンテキスト（publisherContext）ではなく
+  // otelContext.with() に渡されれば OK。Node.js の非同期処理ではコンテキストが自動では引き継がれない場面があるため。
   it('runs deferred telemetry under the context captured by the request', async () => {
     const requestContext = ROOT_CONTEXT.setValue(
       createContextKey('daemon-sse-request'),
@@ -629,6 +714,7 @@ describe('daemon-tracing', () => {
     expect(withSpy).toHaveBeenCalledWith(requestContext, expect.any(Function));
   });
 
+  // 【補足】setActiveSpanAttributes は省略可能なメソッド（`?.()` は存在するときだけ呼ぶオプショナル呼び出し）。
   it('bridge telemetry sets attributes on the active span', () => {
     const setAttributes = vi.fn();
     mockCurrentSpan({

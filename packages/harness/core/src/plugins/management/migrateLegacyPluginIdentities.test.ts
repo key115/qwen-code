@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: migrateLegacyPluginIdentities.ts（旧形式のマーケットプレイス名の移行）のテスト。
+// 背景: 昔はマーケットプレイス名に取得元文字列（例: "thedotmack/claude-mem"）をそのまま使っていたため、
+// プラグイン ID が "claude-mem@thedotmack/claude-mem" のような形になっていた。これを正式名
+// （"claude-mem@thedotmack"）に移行する際、settings 内の参照（enabledPlugins / pluginConfigs /
+// extraKnownMarketplaces / blockedMarketplaces）も書き換える必要がある。
+// 低レベル処理（別名の発見・インストール台帳の移行・登録一覧の確定）はモックし、settings の書き換えと
+// 処理順序（台帳移行 → settings 書き換え → 登録一覧の確定）だけを検証する。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   commitLegacyMarketplaceAliases,
@@ -19,6 +26,7 @@ import {
 } from '@qwen-code/resource';
 import { migrateLegacyPluginIdentities } from './migrateLegacyPluginIdentities.js';
 
+// 【補足】本物のモジュールを読み込み（importOriginal）、副作用を伴う 3 関数だけをモックに差し替える部分モック。
 vi.mock('../legacyPluginIdentityMigration.js', async (importOriginal) => {
   const actual =
     await importOriginal<
@@ -32,11 +40,13 @@ vi.mock('../legacyPluginIdentityMigration.js', async (importOriginal) => {
   };
 });
 
+// 【補足】旧名 → 正式名の対応表（discoverLegacyMarketplaceAliases が返す想定の値）。
 const aliases = {
   'thedotmack/claude-mem': 'thedotmack',
 };
 
 describe('migrateLegacyPluginIdentities', () => {
+  // 【補足】既定では、別名が見つかり、台帳の移行・登録一覧の確定ともに成功するようにしておく。
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(discoverLegacyMarketplaceAliases).mockResolvedValue(aliases);
@@ -50,6 +60,9 @@ describe('migrateLegacyPluginIdentities', () => {
     });
   });
 
+  // 【補足】settings 内の 4 種類の参照すべてで旧名が正式名へ置き換わり、無関係なエントリ（kept@market、
+  // safe-market）は残ることを確認。最後に commitLegacyMarketplaceAliases（登録一覧のキー確定）が呼ばれる。
+  // settings を先に書き換えてから登録一覧を確定することで、途中で失敗しても旧名から再試行できる【推測】。
   it('migrates every persisted settings reference before committing the marketplace key', async () => {
     const settings = createSettings({
       enabledPlugins: {
@@ -94,6 +107,8 @@ describe('migrateLegacyPluginIdentities', () => {
     expect(commitLegacyMarketplaceAliases).toHaveBeenCalledWith(aliases);
   });
 
+  // 【補足】旧名と正式名の両方のキーが既に存在して衝突した場合は、正式名側の値を優先して残す
+  // （正式名側の方が新しい利用者の意思を表しているため）。旧名のキーは削除される。
   it('keeps canonical settings values when legacy and canonical keys collide', async () => {
     const settings = createSettings({
       enabledPlugins: {
@@ -122,6 +137,8 @@ describe('migrateLegacyPluginIdentities', () => {
     });
   });
 
+  // 【補足】インストール台帳の移行に失敗したら、settings も書き換えず登録一覧も確定せず、例外を投げる。
+  // 台帳だけ旧名・settings だけ新名、のような不整合状態を作らないための検証。
   it('does not rewrite settings or commit the marketplace if installed state cannot migrate', async () => {
     vi.mocked(migrateInstalledPluginIds).mockReturnValue({
       changed: false,
@@ -143,6 +160,11 @@ describe('migrateLegacyPluginIdentities', () => {
   });
 });
 
+// 【補足】テスト用の簡易 LoadedSettings。user スコープにだけ値を持ち、merged（全スコープを合成した設定）も
+// user の内容をそのまま返す。mutateScope() は本物と同じ get/set/delete のインターフェースを持つ書き換え口で、
+// 移行処理はこれを通して設定を変更する。スコープ名 'user' → 'User' のように先頭を大文字にして
+// SettingScope の値へ対応させている。最後の `as LoadedSettings` は、必要なメソッドだけ実装した
+// オブジェクトを型として扱うためのキャスト。
 function createSettings(userSettings: Settings): LoadedSettings {
   const scoped = {
     [SettingScope.User]: structuredClone(userSettings),

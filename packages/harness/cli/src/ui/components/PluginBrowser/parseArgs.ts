@@ -24,6 +24,17 @@ export type ParsedCommand =
       target?: string;
     };
 
+// 【補足】このファイルの役割: `/plugins <サブコマンド> ...` の引数文字列を解析し、プラグイン画面
+// （PluginSettings.tsx の useMemo(() => parsePluginArgs(args))）がどの画面を最初に開くかを決める。
+// ParsedCommand は `type` の値で種類を見分ける判別共用体（discriminated union）で、Java なら
+// sealed interface + record 群に相当する。
+// 例:
+//   ""                          → { type: 'menu' }
+//   "install foo@official"      → { type: 'install', plugin: 'foo', marketplace: 'official' }
+//   "install https://x/y.git"   → { type: 'install', marketplace: 'https://x/y.git' }
+//   "marketplace rm acme"       → { type: 'marketplace', action: 'remove', target: 'acme' }
+// 未知のコマンドはエラーにせずメニューを表示する（寛容な解析）。
+// 注意: ui/commands/pluginsCommand.ts が import している同名の parsePluginArgs は別モジュールのもの。
 export function parsePluginArgs(args?: string): ParsedCommand {
   if (!args) {
     return { type: 'menu' };
@@ -82,6 +93,7 @@ export function parsePluginArgs(args?: string): ParsedCommand {
     case 'disable':
       return { type: 'disable', plugin: parts[1] };
 
+    // 【補足】パスに空白が含まれる場合に備え、2 語目以降をすべて連結してパスとする。
     case 'validate': {
       const target = parts.slice(1).join(' ').trim();
       return { type: 'validate', path: target || undefined };

@@ -21,6 +21,21 @@ import {
 
 import { executeAutoDream } from '../services/autoDream/index.js';
 
+// 【補足】このファイルの役割:
+// - core/hook-coordinator-types.ts で定義された HookCoordinatorAdapter の実装クラス群。
+//   エージェントループ（query）は「プロンプト送信前（fireBefore）」「応答完了後（fireAfter）」
+//   「エラー停止時（fireStopFailure）」にこのアダプター経由でフックを発火する。
+// - 3 種類の実装:
+//   1. NoopHookCoordinator: フック無効時に使う「何もしない」実装（Null Object パターン）。
+//   2. DefaultHookCoordinator: メインエージェント用。UserPromptSubmit / Stop フックを発火する。
+//      packages/harness/cli/src/thread-manager/thread-session/threadSession.ts や
+//      packages/harness/cli/src/ui/hooks/useLocalTuiSessionOrchestrator.ts で生成される。
+//   3. SubagentHookCoordinator: サブエージェント用。完了時に SubagentStop フックを発火する
+//      （agents/run-agent.ts で生成）。
+// - 実際のフック実行は HookSystem（hookSystem.ts）に委譲し、ここでは結果を
+//   HookBeforeResult / HookAfterResult に変換する役割を担う。
+
+// 【補足】フックが無効な場合の実装。すべて「結果なし」を返すので、呼び出し側は null チェックだけで済む。
 export class NoopHookCoordinator implements HookCoordinatorAdapter {
   async fireBefore(): Promise<HookBeforeResult | null> {
     return null;
@@ -39,6 +54,10 @@ export class NoopHookCoordinator implements HookCoordinatorAdapter {
   dispose(): void {}
 }
 
+// 【補足】Stop / SubagentStop フックの集約済み出力（DefaultHookOutput 系クラス）のうち、
+// processAfterHookOutput() が使うメソッド・プロパティだけを抜き出した構造的な型。
+// TypeScript は構造的型付け（structural typing）なので、implements を宣言しなくても
+// この形を満たすオブジェクトなら渡せる（Java の名前的型付けとの違い）。
 interface HookOutputLike {
   shouldStopExecution(): boolean;
   shouldClearContext(): boolean;
@@ -50,6 +69,13 @@ interface HookOutputLike {
   suppressOutput?: boolean;
 }
 
+// 【補足】Stop / SubagentStop フックの出力を HookAfterResult に変換する共通処理。
+// 判定の優先順位:
+//   1. shouldStopExecution()（continue: false）→ stopped: true。会話をそこで終了させる。
+//   2. isBlockingDecision()（decision が deny。フック JSON の "block" も deny に正規化される）→ blocked: true + inject。
+//      「まだ止まるな」という意味で、inject の文字列を次のプロンプトとしてモデルに渡し、会話を継続させる。
+//   3. それ以外 → systemMessage などの付随情報だけ返す。何もなければ null（＝フックの影響なし）。
+// pendingAttachments はフックが添付した追加情報（hookAttachmentHelpers.ts 参照）で、空配列は undefined に揃える。
 function processAfterHookOutput(
   hookOutput: HookOutputLike,
   pendingAttachments?: Array<import('../attachments/types.js').HookAttachment>,
@@ -69,6 +95,8 @@ function processAfterHookOutput(
   if (hookOutput.isBlockingDecision()) {
     // Use modelInjection (explicitly for LLM) over reason (human-readable text).
     // Do NOT use systemMessage here — it is UI-only for JSON hooks.
+    // モデルに渡す文字列は、人間向けテキストの reason より、LLM 専用に明示された modelInjection を優先する。
+    // ここで systemMessage は使わないこと（JSON フックにおいては UI 表示専用のため）。
     const inject = hookOutput.modelInjection || hookOutput.getEffectiveReason();
 
     return {
@@ -101,6 +129,8 @@ function processAfterHookOutput(
   return null;
 }
 
+// 【補足】API エラー等でターンが失敗終了したときに StopFailure フックを発火する共通処理。
+// 即時実行の async アロー関数で包んでいるが、実質的には fireStopFailureEvent を await しているだけ。
 async function fireStopFailureImpl(
   hookSystem: HookSystem,
   error: StopFailureErrorType,
@@ -113,15 +143,24 @@ async function fireStopFailureImpl(
   })();
 }
 
+// 【補足】promptId（ユーザー 1 回の入力に対応する ID）ごとの状態。
+// - hasFiredBefore: UserPromptSubmit フックを発火済みか（同じプロンプトで二重発火させないため）。
+// - cumulativeResponse: Stop フックがブロックして会話が継続した場合など、同一 promptId の応答を
+//   改行で連結して蓄積し、Stop フックに「これまでの応答全体」を渡すためのもの。
 interface PromptHookState {
   hasFiredBefore: boolean;
   cumulativeResponse: string;
 }
 
+// 【補足】メインエージェント用のフックコーディネーター。
+// fireBefore → UserPromptSubmit フック、fireAfter → Stop フック（＋ autoDream のバックグラウンド起動）。
 export class DefaultHookCoordinator implements HookCoordinatorAdapter {
   private readonly stateMap = new Map<string, PromptHookState>();
   private readonly config: Config | undefined;
 
+  // 【補足】`private readonly hookSystem` はコンストラクタ引数をそのままフィールドにする TypeScript の
+  // 省略記法（parameter property）。getConfig はテスト用モックなどで存在しない可能性があるため、
+  // 型を広げてオプショナル呼び出し `?.()` で安全に取得している。
   constructor(private readonly hookSystem: HookSystem) {
     this.config = (
       hookSystem as HookSystem & {
@@ -138,6 +177,13 @@ export class DefaultHookCoordinator implements HookCoordinatorAdapter {
     signal?: AbortSignal,
     attribution?: import('./types.js').HookRequestAttribution,
   ): Promise<HookBeforeResult | null> {
+    // 【補足】UserPromptSubmit フックを発火し、その結果をエージェントループ向けに変換する。
+    // 手順:
+    //   1. promptId の状態を取得（なければ作成）し、発火済みなら null を返して二重発火を防ぐ。
+    //   2. HookSystem.fireUserPromptSubmitEvent() で全フックを実行・集約する。
+    //   3. continue: false → stopped（プロンプト処理を中止。stopReason はユーザー表示用）。
+    //      decision が deny（"block"）→ blocked（プロンプトをモデルに送らない）。
+    //   4. それ以外は additionalContext / stdout / セッションタイトル等を詰めて返す。何もなければ null。
     return (async () => {
       let state = this.stateMap.get(promptId);
       if (!state) {
@@ -197,6 +243,8 @@ export class DefaultHookCoordinator implements HookCoordinatorAdapter {
         result.stdoutForModel = stdoutForModel;
       }
 
+      // 【補足】セッションタイトルの設定は UserPromptSubmit 専用の出力クラスだけが持つ機能なので、
+      // instanceof で型を絞り込んで（型ガード）から呼んでいる。
       if (hookOutput instanceof UserPromptSubmitHookOutput) {
         const sessionTitle = hookOutput.getSessionTitle();
         if (sessionTitle) {
@@ -244,6 +292,13 @@ export class DefaultHookCoordinator implements HookCoordinatorAdapter {
       model?: string;
     },
   ): Promise<HookAfterResult | null> {
+    // 【補足】Stop フックを発火する。手順:
+    //   1. customContext を浅いコピー＋ Object.freeze で不変化（後で呼び出し元が変更しても影響しないように）。
+    //   2. 同一 promptId の応答を cumulativeResponse に連結し、全体を Stop フックに渡す。
+    //   3. fireStopEvent() でフックを実行。完了後 promptId の状態を削除する。
+    //   4. Config があれば executeAutoDream()（会話から記憶を整理するバックグラウンド処理）を起動する。
+    //      `void` を付けて Promise を待たずに投げっぱなし（fire-and-forget）にしている。
+    //   5. 結果を processAfterHookOutput() で HookAfterResult に変換して返す。
     const customContext =
       options?.customContext === undefined
         ? undefined
@@ -294,6 +349,8 @@ export class DefaultHookCoordinator implements HookCoordinatorAdapter {
     })();
   }
 
+  // 【補足】バックグラウンドで完了した非同期フック（async: true のフック）の出力を取り出して空にする。
+  // エージェントループが次のターンの前に呼び、モデルへの追加文脈として差し込む。
   drainPendingAsyncContext(): string | undefined {
     return this.hookSystem.drainPendingAsyncContext();
   }
@@ -312,6 +369,10 @@ export class DefaultHookCoordinator implements HookCoordinatorAdapter {
   }
 }
 
+// 【補足】サブエージェント（Task ツール等で起動される子エージェント）用のコーディネーター。
+// サブエージェントでは UserPromptSubmit は発火しない（fireBefore は常に null）。
+// 完了時は Stop ではなく SubagentStop フックを、エージェント ID・種別・トランスクリプトのパス付きで発火する。
+// agents/run-agent.ts で生成される。
 export class SubagentHookCoordinator implements HookCoordinatorAdapter {
   constructor(
     private readonly hookSystem: HookSystem,

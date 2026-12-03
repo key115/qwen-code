@@ -57,8 +57,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 回復経路はその登録に対応し続け、不一致はすべて恒久的なコードで安全側に倒して拒否する。
  * 保存済みバインディングのドレイン操作は、無条件のクローズ対応を表明せず、Hosted セッションも
  * 受け付けない。
+ *
+ * 【補足】このファイルの役割: ExternalWorkspaceProvisioner（runtime-external/.../ExternalWorkspaceProvisioner.java）の
+ * テスト。ExternalRuntimeProvisioner（external-scratch）を継承し、「登録済みの外部ストレージ
+ * （ExternalStorageRegistry に永続化された Workspace の実体）」をマウントしたワーカーを外部プロバイダーに
+ * 作らせる種別 external-workspace を担う。
+ * 検証の観点:
+ * 1. 受付条件: 能力ダイジェスト・storageId・登録の有無・プロバイダー・マウントルートが合わなければ、
+ *    プロバイダーを呼ぶ前に恒久的なエラーコードで拒否する（client.provisions が空のまま）
+ * 2. 起動文書（boot）: managed-context/1 の項目に storage メンバーを加えた 17 項目になる
+ * 3. 復旧（reconcile / reattach）: 登録リビジョンや storage 証拠（evidence）が食い違えば CONFLICT
+ * 4. drain（保存済み binding の排出・停止）: 証明（proof）を厳密に検証する
+ * 外部プロバイダーは下部の RecordingClient（呼び出しを記録するフェイク）で、ワーカーの attest/drain 応答は
+ * テスト内で立てる HttpServer で代用する。
  */
 class ExternalWorkspaceProvisionerTest {
+    // 【補足】テスト全体で使う固定値。ALIAS は利用者から見た Workspace 名（storageId）、
+    // PHYSICAL はプロバイダー側の実体キー、MOUNT はワーカー内でストレージをマウントするパス。
     private static final String TENANT = "tenant-a";
     private static final String ALIAS = "workspace-a";
     private static final String PROVIDER = "provider-a";
@@ -70,6 +85,7 @@ class ExternalWorkspaceProvisionerTest {
     private final RecordingClient client = new RecordingClient();
     private ExternalWorkspaceProvisioner provisioner;
 
+    // 【補足】@AfterEach は各テスト後に実行される（JUnit 5）。内部のスレッドプールを確実に止める。
     @AfterEach
     void close() {
         if (provisioner != null) {
@@ -77,6 +93,9 @@ class ExternalWorkspaceProvisionerTest {
         }
     }
 
+    // 【補足】レジストリ（ExternalStorageRegistry）をラムダで差し替え、どのテナント・エイリアスで引いても
+    // 引数の登録（null なら「未登録」）を返すプロビジョナーを作る。ExternalStorageRegistry は
+    // 抽象メソッドが 1 つの関数型インターフェースなので、ラムダで実装できる。
     private ExternalWorkspaceProvisioner provisioner(
             ExternalStorageRegistry.RegisteredExternalStorage registration) {
         ExternalStorageRegistry registry = (tenant, alias) -> Optional.ofNullable(registration);
@@ -84,16 +103,19 @@ class ExternalWorkspaceProvisionerTest {
         return provisioner;
     }
 
+    // 【補足】登録レコードを作る。引数はプロバイダー ID・登録リビジョン（更新ごとに増える版番号）・マウントルート。
     private static ExternalStorageRegistry.RegisteredExternalStorage registration(
             String provider, long revision, String mountRoot) {
         return new ExternalStorageRegistry.RegisteredExternalStorage(provider, PHYSICAL,
                 revision, ALIAS, ALIAS_PATH, mountRoot);
     }
 
+    // 【補足】Session 分離（isolationClass=session）のスコープ。能力ダイジェストだけ差し替えられる。
     private static RuntimeScope scope(String capability) {
         return new RuntimeScope(TENANT, ALIAS, "1", MOUNT, capability, "session");
     }
 
+    // 【補足】正常系の要求: Workspace 用能力ダイジェスト + external-workspace 種別 + storageId=ALIAS。
     private static RuntimeProvisionRequest request() {
         return new RuntimeProvisionRequest(scope(CAPABILITY), "isolation-a",
                 com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds.EXTERNAL_WORKSPACE, ALIAS);
@@ -104,10 +126,13 @@ class ExternalWorkspaceProvisionerTest {
                 "lease-" + name, 1, "token-" + name);
     }
 
+    // 【補足】非同期結果を最大 20 秒待つ（ハングしたテストが永遠に止まらないようにするため）。
     private static <T> T join(CompletionStage<T> stage) throws Exception {
         return stage.toCompletableFuture().get(20, TimeUnit.SECONDS);
     }
 
+    // 【補足】非同期処理が失敗することを確認し、原因の RuntimeBrokerException を取り出して返す。
+    // get() は失敗を ExecutionException で包むので、getCause() で中身を取り出す。
     private static RuntimeBrokerException failure(CompletionStage<?> stage) {
         ExecutionException failure = org.junit.jupiter.api.Assertions.assertThrows(
                 ExecutionException.class, () -> stage.toCompletableFuture().get(20, TimeUnit.SECONDS));
@@ -128,6 +153,8 @@ class ExternalWorkspaceProvisionerTest {
                 com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds.EXTERNAL_WORKSPACE, ALIAS);
     }
 
+    // 【補足】配置の正常手順: ensureResource でハンドル作成 → フェイクのプロバイダー応答を「同じハンドル・RUNNING」に
+    // 設定 → provision で lease を得る。結果を Placement（record: Java 16+ の不変データクラス）にまとめて返す。
     private Placement place(ExternalWorkspaceProvisioner subject, String name,
             RuntimeProvisionRequest request) throws Exception {
         RuntimeProvisionSeed seed = seed(name);
@@ -149,6 +176,8 @@ class ExternalWorkspaceProvisionerTest {
         // profile then fails closed instead of inventing a storage binding.
         // 委譲処理は Workspace 以外のスコープについて元の要求形式を維持する。その後プロファイルは、
         // 存在しないストレージの関連付けを作らず安全側に倒して拒否する。
+        // 【補足】Workspace 以外の能力ダイジェスト（任意値・Linux 拡張用・Developer 拡張用）で要求を作ると、
+        // managed context にならず、ensureResource で external_workspace_storage_required（恒久的）になる。
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
         for (String capability : List.of("sha256:" + "c".repeat(64),
                 ManagedExtensionExecutionProfile.LINUX_CAPABILITY_DIGEST,
@@ -164,6 +193,8 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(client.provisions.isEmpty());
     }
 
+    // 【補足】レジストリ（DB）の読み取り自体が失敗したら「未登録」と区別し、再試行可能な
+    // runtime_external_unavailable にすることを確認する。恒久的失敗にすると一時的な DB 障害で配置が永久に諦められてしまう。
     @Test
     void registryReadFailuresStayRetryable() {
         provisioner = new ExternalWorkspaceProvisioner(client, (tenant, alias) -> {
@@ -175,6 +206,8 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(client.provisions.isEmpty());
     }
 
+    // 【補足】Workspace 用能力ダイジェストのスコープから createRequest すると、スコープの Workspace ID（ALIAS）が
+    // storageId として選ばれ、managed context の要求になることを確認する。
     @Test
     void theSelectedAliasMakesTheRequestManagedContext() {
         RuntimeProvisionRequest request = provisioner(null).createRequest(scope(CAPABILITY), "isolation-a");
@@ -183,6 +216,8 @@ class ExternalWorkspaceProvisionerTest {
         assertEquals(ALIAS, request.getStorageId());
     }
 
+    // 【補足】Workspace 用の別の能力ダイジェスト（MEASURED_CAPABILITY_DIGEST: 計測付きプロファイル）でも、
+    // storage の紐付けが維持され、boot 文書にその能力ダイジェストと登録済み storage 情報（リビジョン 3）が入ることを確認する。
     @Test
     void measuredWorkspaceScopeKeepsItsRegisteredStorageBindingAndBootCapability() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 3, MOUNT));
@@ -218,6 +253,7 @@ class ExternalWorkspaceProvisionerTest {
         // storage-bound placement invented for it.
         // ストレージを解決できなかった Harness セッションの呼び出し元に対し、ストレージにひも付いた配置
         // を作り出してはならない。
+        // 【補足】storageId 引数なしのコンストラクタで作った要求は、登録があっても拒否される。
         RuntimeProvisionRequest plain = new RuntimeProvisionRequest(scope(CAPABILITY),
                 "isolation-a", com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds.EXTERNAL_WORKSPACE);
         RuntimeBrokerException refused = failure(
@@ -227,6 +263,10 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(client.provisions.isEmpty());
     }
 
+    // 【補足】以下 4 つは受付時の不一致テスト。いずれもプロバイダーを呼ばずに恒久的コードで拒否する。
+    // - 登録なし → external_storage_registration_not_found
+    // - 別プロバイダーの登録 / 別マウントルートの登録 / Workspace 以外の能力ダイジェスト
+    //   → external_storage_registration_mismatch
     @Test
     void aMissingRegistrationFailsClosedWithoutCallingTheProvider() {
         ExternalStorageRegistry empty = (tenant, alias) -> Optional.empty();
@@ -265,6 +305,10 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(client.provisions.isEmpty());
     }
 
+    // 【補足】provision 時にプロバイダーへ送る boot 文書と本文を詳細に検証する。
+    // - boot は managed-context/1 の 16 項目 + storage の計 17 項目（項目が増減すると Worker 側の検証が壊れる）
+    // - storage にはプロバイダー側の実体キー・エイリアスパス・マウントルート・登録リビジョンが入る
+    // - identity（識別情報）はダイジェストであり、トークンや physicalKey そのものを含まない（秘密・内部情報の露出防止）
     @Test
     void provisionMintsTheShippedBootWithTheRegisteredStorage() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 3, MOUNT));
@@ -302,6 +346,8 @@ class ExternalWorkspaceProvisionerTest {
         assertEquals(RecordingClient.ENDPOINT + "/", placement.lease().getEndpoint().toString());
     }
 
+    // 【補足】登録リビジョンが 1 → 2 に変わった後（ストレージ登録が更新された）に Broker が再起動した想定。
+    // 古いリビジョンから作ったハンドルは識別情報が一致しないため、reconcile で CONFLICT（引き継ぎ不可）になる。
     @Test
     void revisionDriftMakesTheOriginalHandleUnadoptable() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -317,6 +363,8 @@ class ExternalWorkspaceProvisionerTest {
         assertEquals(RuntimeObservation.Outcome.CONFLICT, observed.getOutcome());
     }
 
+    // 【補足】プロバイダーの observe 応答に storage 証拠が無い場合でも、従来（フェーズ 1）と同じく READY と判定する
+    // （証拠の提出は任意で、提出された場合だけ厳密に照合する）。
     @Test
     void observeWithoutStorageEvidenceKeepsPhaseOneParity() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -325,6 +373,13 @@ class ExternalWorkspaceProvisionerTest {
                 placement.seed(), placement.handle(), placement.lease())).getOutcome());
     }
 
+    // 【補足】ここから storage 証拠（evidence）の判定テスト。プロバイダーは observe 応答で
+    // 「このワーカーには登録どおりのストレージが継続してマウントされているか（continuity）」を
+    // confirms / unknown / denies のいずれかで報告できる。各値の扱い:
+    // - confirms: 登録と一致すれば READY として採用
+    // - unknown: 所有は保つが READY にはしない（UNKNOWN）。ただしワーカーが GONE なら CONFLICT
+    // - denies: 恒久的な拒否（external_storage_continuity_denied）
+    // - storageRef が別リビジョン・未知のメンバー・不正な値: CONFLICT（信用しない）
     @Test
     void confirmingContinuityIsAdopted() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -334,6 +389,7 @@ class ExternalWorkspaceProvisionerTest {
                 placement.seed(), placement.handle(), placement.lease())).getOutcome());
     }
 
+    // 【補足】continuity=unknown なら UNKNOWN（判断保留）とし、lease は使える状態のまま保つ。
     @Test
     void indeterminateContinuityKeepsOwnershipButNeverReadiness() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -361,6 +417,8 @@ class ExternalWorkspaceProvisionerTest {
         assertEquals(0, client.reattaches.size());
     }
 
+    // 【補足】ワーカーが GONE なら、storage 証拠が unknown でも CONFLICT が優先され、lease は使用不可になる。
+    // 代わりのワーカーは作らない（provisions=1 のまま）。
     @Test
     void unknownStorageContinuityCannotOverrideAGoneWorker() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -373,6 +431,8 @@ class ExternalWorkspaceProvisionerTest {
         assertEquals(1, client.provisions.size());
     }
 
+    // 【補足】provision 中のポーリングで continuity=denies が返れば、恒久的な
+    // external_storage_continuity_denied で失敗する（place() を使わず手順を展開しているのはこの失敗を捕まえるため）。
     @Test
     void deniedContinuityIsAPermanentRefusal() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -388,6 +448,7 @@ class ExternalWorkspaceProvisionerTest {
         assertFalse(refused.isRetryable());
     }
 
+    // 【補足】登録はリビジョン 1 なのに、証拠の storageRef がリビジョン 2 のもの → 別ストレージの証拠として信用せず CONFLICT。
     @Test
     void evidenceForAnotherStorageIdentityIsNeverBelieved() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -415,6 +476,8 @@ class ExternalWorkspaceProvisionerTest {
                 placement.seed(), placement.handle(), placement.lease())).getOutcome());
     }
 
+    // 【補足】storageRef（ストレージ識別子のダイジェスト）の計算方法を固定値で固定するテスト。
+    // プロバイダー側も同じ方法で計算して証拠に入れるため、計算方法が変わると互換性が壊れる。
     @Test
     void theStorageRefIsTheDocumentedIdentityTuple() {
         // Pinned fixture: canonical JSON of exactly {providerId, physicalKey,
@@ -427,6 +490,8 @@ class ExternalWorkspaceProvisionerTest {
                 ExternalWorkspaceProvisioner.storageRef(registration(PROVIDER, 3, MOUNT)));
     }
 
+    // 【補足】証拠に未知のメンバー（unexpected）がある、または continuity が想定外の値（maybe）なら CONFLICT。
+    // 不明な項目を黙って無視すると、検証していない主張を受け入れることになるため。
     @Test
     void malformedStorageEvidenceIsAPermanentRefusal() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -443,6 +508,7 @@ class ExternalWorkspaceProvisionerTest {
         }
     }
 
+    // 【補足】STARTING / UNKNOWN は一時的な状態なので lease を使える状態のまま保ち、GONE になって初めて CONFLICT とする。
     @Test
     void transientStatesStayRetryableAndGoneNeverReplacesTheWorker() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -460,6 +526,8 @@ class ExternalWorkspaceProvisionerTest {
                 placement.seed(), placement.handle(), placement.lease())).getOutcome());
     }
 
+    // 【補足】release() は何もしない（ワーカーを止めず、プロバイダーにも問い合わせない）ことと、
+    // 引数なしの supportsDrainedStop() が false（すべての Session を確実に閉じられるとは表明しない）ことを確認する。
     @Test
     void releaseIsANoOpAndNoCloseProofIsClaimed() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -472,6 +540,8 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(subject.isUsable(placement.lease()));
     }
 
+    // 【補足】外部種別の一覧が ExternalRuntimeKinds の 1 か所で定義されていることを確認する。
+    // 似た名前（external-workspace-typo）や local-process を外部種別と誤判定しないこと。
     @Test
     void theFamilyIsNamedOnce() {
         assertTrue(ExternalRuntimeKinds.isExternal(com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds.EXTERNAL_SCRATCH));
@@ -484,6 +554,8 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(ExternalRuntimeKinds.supported().contains(com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds.EXTERNAL_WORKSPACE));
     }
 
+    // 【補足】中身が同じでも種別が external-scratch のハンドルは、Workspace 用プロビジョナーの起動時復旧対象にしない。
+    // 一時ワーカーを Workspace 付きワーカーと取り違えるのを防ぐため。
     @Test
     void theEphemeralScratchHandleIsNeverReinterpretedAsAWorkspace() throws Exception {
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -497,11 +569,20 @@ class ExternalWorkspaceProvisionerTest {
 
     private static RuntimeBindingRecord draining(RuntimeProvisionRequest request, RuntimeProvisionSeed seed,
             RuntimeResourceHandle handle, RuntimeLease lease, boolean drainRequested) {
+        // 【補足】DRAINING（排出中）状態の保存済み binding を作る。drainRequested は「drain が要求済みか」。
+        // 各引数に null や別の値を入れて、不完全・変更済みの binding を作るのにも使う。
         Instant now = Instant.now();
         return new RuntimeBindingRecord("binding-a", request, seed, 1, RuntimeBindingRecord.State.DRAINING,
                 lease, handle, 1, drainRequested, "broker-a", now.plusSeconds(60), 1, 1, now, now, now);
     }
 
+    // 【補足】保存済みの DRAINING binding を、プロビジョナー再起動後（メモリ上の配置情報なし）でも停止できることを確認する。
+    // 手順:
+    // 1. ensureResource でハンドルだけ作り、プロビジョナーを作り直す（再起動の模擬）
+    // 2. フェイクのワーカーを立てる: attest は正しいトークンのときだけ応答、stop-drained は drained と proof を返す
+    // 3. stopDrained を呼び、受領証（RuntimeDrainReceipt）が binding と一致し、停止時刻が妥当であることを確認
+    // 4. attest と stop がそれぞれ 1 回、停止要求本文・storage リビジョンのヘッダーが期待どおり
+    // 5. プロバイダーへの provision / observe は一度も呼ばれない（停止のために新しい資源を確保しない）
     @Test
     void savedOriginalDrainsAfterAdapterRestartWithoutObservingOrAllocating() throws Exception {
         var subject = provisioner(registration(PROVIDER, 3, MOUNT));
@@ -537,6 +618,7 @@ class ExternalWorkspaceProvisionerTest {
             byte[] bytes = JsonCodec.encode(Map.of("protocolVersion", 2, "state", "drained", "receipts", List.of(),
                     "proof", Map.of("resourceId", "f120dc54-3d91-4dbb-84e3-3ca1127a883c", "kind", "external-publication",
                             "schemaVersion", 1, "byteLength", 231, "digest", "a".repeat(64))));
+            // 【補足】応答は state=drained と、排出済みデータの証明（proof: リソース ID・種別・長さ・ダイジェスト）。
             exchange.getResponseHeaders().set("Cache-Control", "no-store");
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, bytes.length);
@@ -546,8 +628,10 @@ class ExternalWorkspaceProvisionerTest {
         worker.start();
         try {
             var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:" + worker.getAddress().getPort()),
+                    // 【補足】↑ 保存済み lease のエンドポイントは、上で立てたフェイクワーカーを指す。
                     seed.getToken(), seed.getLeaseId(), seed.getEpoch());
             var binding = draining(request, seed, handle, lease, true);
+            // 【補足】汎用的な停止対応は表明しないが、この保存済み binding に限っては停止できる。
             assertFalse(subject.supportsDrainedStop());
             assertTrue(subject.supportsDrainedStop(binding));
             Instant before = Instant.now();
@@ -572,6 +656,13 @@ class ExternalWorkspaceProvisionerTest {
         }
     }
 
+    // 【補足】停止対象の binding が不完全または元の配置と食い違う場合、ネットワーク通信やプロバイダー呼び出しの前に
+    // 拒否することを確認する。拒否対象（すべて 409 runtime_broker_resource_conflict・再試行不可）:
+    // - seed / ハンドル / lease が null
+    // - 世代が 2 に変わった要求、incarnation が変わった seed、トークンが変わった seed+lease、エンドポイントが変わった lease
+    // drain 未要求（drainRequested=false）なら workspace_close_identity_unverified。
+    // さらに、登録リビジョンが変わった場合は汎用 conflict、プロバイダーが変わった場合は
+    // external_storage_registration_mismatch で拒否する。どの場合も observe / provision の回数は増えない。
     @Test
     void drainRefusesIncompleteAndChangedOriginalsBeforeNetworkOrProviderCalls() throws Exception {
         var subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -586,7 +677,9 @@ class ExternalWorkspaceProvisionerTest {
         var tokenLease = new RuntimeLease("runtime-a", original.lease().getEndpoint(), changedToken.getToken(),
                 changedToken.getLeaseId(), changedToken.getEpoch());
         var changedEndpoint = new RuntimeLease("runtime-a", URI.create("http://127.0.0.1:1"), original.seed().getToken(),
+                // 【補足】↑ エンドポイントだけ元と異なる lease（ポート 1 には何も無いので、通信すれば失敗するはず）。
                 original.seed().getLeaseId(), original.seed().getEpoch());
+        // 【補足】上で作った「一部だけ変えた」部品を組み合わせ、不正な binding を 7 通り用意して順に検証する。
         for (RuntimeBindingRecord invalid : List.of(
                 draining(original.request(), null, original.handle(), original.lease(), true),
                 draining(original.request(), original.seed(), null, original.lease(), true),
@@ -631,6 +724,8 @@ class ExternalWorkspaceProvisionerTest {
         assertEquals(1, client.provisions.size());
     }
 
+    // 【補足】drain 可否の判定中にレジストリ読み取りが失敗した場合、その再試行可能な例外を別物に変換せず、
+    // 同一インスタンス（assertSame）のまま supportsDrainedStop / stopDrained の両方から伝えることを確認する。
     @Test
     void drainCapabilityPreservesRetryableRegistryFailure() throws Exception {
         var subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -649,6 +744,8 @@ class ExternalWorkspaceProvisionerTest {
         org.junit.jupiter.api.Assertions.assertSame(unavailable, failure(provisioner.stopDrained(saved)));
     }
 
+    // 【補足】close 済みのプロビジョナーで drain 判定・停止を呼ぶと、恒久的な conflict ではなく
+    // 503 runtime_external_unavailable（再試行可能）になることを確認する。停止中の失敗で binding を諦めないため。
     @Test
     void shutdownMakesSavedDrainChecksRetryableInsteadOfPermanent() throws Exception {
         var subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -668,6 +765,12 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(stop.isRetryable());
     }
 
+    // 【補足】ここから reattach（再接続）のテスト。いずれも residentRequest()（Workspace 分離の常駐ワーカー）で配置し、
+    // プロビジョナーを作り直して（Broker 再起動の模擬）、observe が UNKNOWN を返す状況から始める。
+    // observe で判断がつかないとき、常駐プロファイルは reattach で「元のワーカーにつなぎ直せるか」をプロバイダーに問い合わせる。
+    // このテスト: reattach が RUNNING・同じエンドポイント・storage 確認済みなら READY になり、
+    // 代わりのワーカーは作らない。reattach 要求には元の識別情報・ハンドル・エンドポイント、
+    // および storage を含む boot 文書（base の boot ではない）が入っていることも確認する。
     @Test
     void freshProvisionerReattachesAnUnknownOldBindingWithoutProvisioning() throws Exception {
         var first = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -707,6 +810,7 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(subject.isUsable(original.lease()));
     }
 
+    // 【補足】reattach が別のエンドポイント（ポート 43191）を報告したら、別のワーカーとみなして CONFLICT・lease 使用不可。
     @Test
     void reattachEndpointDriftFailsClosedWithoutProvisioning() throws Exception {
         var first = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -717,6 +821,7 @@ class ExternalWorkspaceProvisionerTest {
         client.observeState = "UNKNOWN";
         client.reattachState = "RUNNING";
         client.reattachEndpoint = "http://127.0.0.1:43191";
+        // 【補足】元の ENDPOINT（43190）と異なるポートを reattach 応答に設定している。
         client.reattachStorage = evidence("confirms", 1);
         int provisions = client.provisions.size();
 
@@ -727,6 +832,7 @@ class ExternalWorkspaceProvisionerTest {
         assertFalse(subject.isUsable(original.lease()));
     }
 
+    // 【補足】reattach も UNKNOWN なら結果は UNKNOWN のまま（lease は使用可能、後で再試行できる）。
     @Test
     void reattachUnknownRemainsUnknownAndRetryable() throws Exception {
         var first = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -745,6 +851,7 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(subject.isUsable(original.lease()));
     }
 
+    // 【補足】reattach 呼び出しが再試行可能な失敗（503 タイムアウト）なら UNKNOWN 扱いで配置を保つ。
     @Test
     void retryableReattachFailureKeepsThePlacementUsableAsUnknown() throws Exception {
         var first = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -762,6 +869,7 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(subject.isUsable(original.lease()));
     }
 
+    // 【補足】reattach が再試行不可の失敗（409 continuity_lost: ストレージの継続性が失われた）なら CONFLICT・lease 使用不可。
     @Test
     void nonRetryableReattachEvidenceFailureStaysPermanent() throws Exception {
         var first = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -779,6 +887,7 @@ class ExternalWorkspaceProvisionerTest {
         assertFalse(subject.isUsable(original.lease()));
     }
 
+    // 【補足】reattach が GONE（ワーカー消滅）を返したら CONFLICT とし、代わりのワーカーも作らない。
     @Test
     void reattachGoneIsPermanentAndCreatesNothing() throws Exception {
         var first = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -797,6 +906,12 @@ class ExternalWorkspaceProvisionerTest {
         assertFalse(subject.isUsable(original.lease()));
     }
 
+    // 【補足】verifyAcquisition()（READY の binding を新たに引き受けて使い始める前の検証）のテスト。
+    // provision や reconcile では storage 証拠が無くても READY になれる（フェーズ 1 互換）が、
+    // 引き受け（acquisition）では continuity=confirms という「肯定的な証拠」が必須であることを確認する。
+    // 1. 証拠なし → runtime_external_unavailable（再試行可能）。observe は 1 回だけで、配置は保持
+    // 2. drain 要求済みの binding は、observe する前に引き受けを拒否
+    // 3. isWorkspaceRequest() は external-workspace 種別の要求だけを true と判定
     @Test
     void acquisitionRequiresPositiveContinuityButProvisionOnlyParityDoesNot() throws Exception {
         var subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -816,6 +931,12 @@ class ExternalWorkspaceProvisionerTest {
                 "isolation-a", ExternalRuntimeProvisioner.KIND, ALIAS)));
     }
 
+    // 【補足】再起動後の引き受け検証の手順を確認する:
+    // 1. プロバイダーに元のハンドルで 1 回だけ observe する（要求本文は元の識別情報とハンドルのみ）
+    // 2. その後、ワーカー自身に attest して起動情報が一致するかを独立に確かめる
+    // 3. ワーカーの runtimeIncarnation が変わっていれば、プロバイダーが RUNNING と言っても失敗
+    //    （プロバイダーの報告だけではワーカーの同一性を確定できない）
+    // 4. continuity=unknown なら attest する前に失敗する
     @Test
     void acquisitionAfterRestartObservesOriginalOnceThenIndependentlyAttests() throws Exception {
         var subject = provisioner(registration(PROVIDER, 1, MOUNT));
@@ -841,6 +962,7 @@ class ExternalWorkspaceProvisionerTest {
         worker.start();
         try {
             client.endpoint = "http://127.0.0.1:" + worker.getAddress().getPort();
+            // 【補足】プロバイダーはフェイクワーカーの URL を RUNNING・storage 確認済みとして報告する。
             client.observeState = "RUNNING";
             client.storage = evidence("confirms", 1);
             var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create(client.endpoint), seed.getToken(), seed.getLeaseId(), seed.getEpoch());
@@ -864,6 +986,8 @@ class ExternalWorkspaceProvisionerTest {
         }
     }
 
+    // 【補足】プロバイダーが observe/reattach 応答に入れる storage 証拠を作る。
+    // storageRef は指定リビジョンの登録から計算するので、revision を変えると「別ストレージの証拠」になる。
     private Map<String, Object> evidence(String continuity, long revision) {
         ExternalStorageRegistry.RegisteredExternalStorage storage =
                 registration(PROVIDER, revision, MOUNT);
@@ -872,8 +996,15 @@ class ExternalWorkspaceProvisionerTest {
     }
 
     /** Records provider traffic and answers from mutable per-test state. （プロバイダーとの通信を記録し、テストごとに変更可能な状態に基づいて応答する。） */
+    // 【補足】フィールドの意味:
+    // - provisions / observes / reattaches: 受け取った要求の記録（呼び出し回数と内容の検証用）
+    // - provisionResponse: provision の応答（place() が正しいハンドルに差し替える）
+    // - observeState / reattachState: 返す状態（既定は STARTING / UNKNOWN）。RUNNING のときだけ endpoint を含める
+    // - storage / reattachStorage: 応答に含める storage 証拠（null なら含めない）
+    // - reattachFailure: reattach を失敗させる例外
     private static final class RecordingClient implements ExternalRuntimeClient {
         private static final String ENDPOINT = "http://127.0.0.1:43190";
+        // 【補足】上の ENDPOINT は既定のワーカーエンドポイント（実際には接続しない固定値）。
         private final List<Map<String, Object>> provisions = new ArrayList<>();
         private final List<Map<String, Object>> observes = new ArrayList<>();
         private final List<Map<String, Object>> reattaches = new ArrayList<>();
@@ -926,6 +1057,7 @@ class ExternalWorkspaceProvisionerTest {
             return CompletableFuture.completedFuture(Map.copyOf(response));
         }
 
+        // 【補足】最初の provision 要求に含まれていた boot 文書を取り出す（検証用）。
         @SuppressWarnings("unchecked")
         private Map<String, Object> boot() {
             return (Map<String, Object>) provisions.get(0).get("boot");

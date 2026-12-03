@@ -16,6 +16,12 @@ import {
 } from '../shared/SettingsListPanel.js';
 import { type ToolDefinition } from '../../types.js';
 
+// 【補足】このファイルの役割: `/tools` コマンドで開く「利用可能なツール一覧」ダイアログ。
+// ここでいうツールは、LLM が Tool Calling で呼び出せる機能（ファイル読み書き、シェル実行、MCP サーバー提供のツールなど）。
+// 呼び出し元: packages/harness/cli/src/ui/commands/toolsCommand.tsx が tools 配列を渡して描画する。
+// 構造は CommandsList.tsx とほぼ同じで、SettingsListPanel を読み取り専用で使い、
+// 組み込み（Built-in）と MCP の 2 タブに分けて検索付きで表示する。
+
 interface ToolsListProps {
   tools: readonly ToolDefinition[];
   onClose?: () => void;
@@ -36,6 +42,7 @@ const CATEGORY_LABELS: Record<ToolCategory, string> = {
 // 分類の表示順。
 const ORDERED_CATEGORIES: ToolCategory[] = ['builtin', 'mcp'];
 
+// 【補足】onTabChange から来る string が有効な分類かを確かめるための集合。
 const ALL_CATEGORY_VALUES = new Set<string>(ORDERED_CATEGORIES);
 
 const MAX_ITEMS_TO_SHOW = 10;
@@ -62,6 +69,7 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
       counts.set(cat, 0);
     }
     for (const tool of tools) {
+      // 【補足】serverName（提供元の MCP サーバー名）を持つツールは MCP、持たないものは組み込みと判定する。
       const cat: ToolCategory = tool.serverName ? 'mcp' : 'builtin';
       counts.set(cat, (counts.get(cat) ?? 0) + 1);
     }
@@ -102,6 +110,8 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
           const cat: ToolCategory = tool.serverName ? 'mcp' : 'builtin';
           return cat === activeTab;
         })
+        // 【補足】props の tools は readonly 配列なので、その場で並べ替える sort() の前に slice() でコピーする。
+        // （filter() がすでに新しい配列を返すため、念のための防御的コピーでもある）
         .slice()
         .sort((a, b) => a.displayName.localeCompare(b.displayName)),
     [tools, activeTab],
@@ -126,6 +136,7 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
         label: tool.displayName,
         description: tool.description || undefined,
         type: 'string' as const,
+        // 【補足】右側の値欄に内部名を表示する。MCP ツールは「[サーバー名] ツール名」の形で提供元が分かるようにする。
         displayValue: tool.serverName
           ? `[${tool.serverName}] ${tool.name}`
           : tool.name,
@@ -146,6 +157,7 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
   ) => {};
   const noopClear = (_key: string, _item: SettingsDialogItem) => {};
 
+  // 【補足】ツールが 1 つも無い場合はタブを出さず、案内文だけを表示する。
   if (tools.length === 0) {
     return (
       <BaseTabDialog title="Tools" onClose={handleClose}>
@@ -154,6 +166,7 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
     );
   }
 
+  // 【補足】通常表示。1 項目 2 行（名前＋説明）で、全タブ中の最大件数ぶんの高さを確保してタブ切り替え時のちらつきを防ぐ。
   return (
     <BaseTabDialog
       title="Tools"

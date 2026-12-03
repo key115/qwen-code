@@ -9,6 +9,20 @@ import { renameCommand } from './renameCommand.js';
 import { type CommandContext } from './types.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 
+// 【補足】このファイルの役割: `/rename` スラッシュコマンド（renameCommand.ts）の単体テスト。
+// 現在の会話セッションに名前（タイトル）を付けるコマンドで、
+//   - `/rename <名前>`: ユーザー指定の名前を source: 'manual' で保存
+//   - `/rename` または `/rename --auto`: 高速モデル（fast model: 小さく安いモデル）に会話内容から
+//     タイトルを生成させ、source: 'auto' で保存（どちらも tryGenerateSessionTitle を共有）
+// 保存は ChatRecordingService（会話記録サービス）を優先し、使えなければ SessionService に
+// フォールバックする。入力補完（completion）、失敗理由ごとのメッセージ、永続化を待ってから
+// UI を更新することなども検証する。
+
+// 【補足】core パッケージの tryGenerateSessionTitle（LLM でタイトルを生成する関数）だけを
+// モックに差し替える。実物は LLM API を呼ぶため、テストでは結果（ok/理由）を直接指定する。
+// importOriginal() で本物のモジュールを読み、`...original` で他のエクスポートはそのまま残す。
+// ラッパー関数経由で tryGenerateSessionTitleMock を呼ぶのは、vi.mock の巻き上げ時点では
+// まだ変数が初期化されていないため、呼び出し時に遅延参照させる工夫。
 const tryGenerateSessionTitleMock = vi.fn();
 
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
@@ -40,9 +54,14 @@ describe('renameCommand', () => {
     // The completion menu reads argumentHint when the user types
     // `/rename` and hovers — this is the primary discoverability
     // affordance, so pin its shape.
+    // ユーザーが `/rename` と入力して候補にカーソルを合わせると、補完メニューは argumentHint を
+    // 表示する。これが機能を知ってもらう主な手がかりなので、形を固定して検証する。
     expect(renameCommand.argumentHint).toBe('[--auto] [<name>]');
   });
 
+  // 【補足】引数の入力補完（completion 関数）の検証。入力途中の文字列（partial）に対して
+  // 補完候補の配列、または「メニューを出さない」を意味する null を返す。
+  // `completion!` の `!` は「undefined ではない」と型チェッカーに断言する非 null アサーション。
   describe('completion', () => {
     const run = (partial: string) =>
       renameCommand.completion!(mockContext, partial);
@@ -51,6 +70,8 @@ describe('renameCommand', () => {
       // Match /model's contract: don't pop the menu for free-text titles.
       // The user opting into a name shouldn't be shadowed by the lone
       // --auto suggestion.
+      // /model の仕様に合わせる: 自由入力のタイトルに対して補完メニューを出さない。
+      // 名前を入力しようとしているユーザーの邪魔を、--auto だけの候補でしないため。
       expect(await run('')).toBeNull();
       expect(await run('   ')).toBeNull();
     });
@@ -58,6 +79,8 @@ describe('renameCommand', () => {
     it('suggests --auto when the partial argument is a prefix of it', async () => {
       // Covers the discovery path: typing `--`, `--a`, `--au`, `--auto`
       // all match — same shape as /model's --fast handling.
+      // 機能を発見する経路の確認: `--`、`--a`、`--au`、`--auto` のどれを入力しても候補に出る。
+      // /model の --fast の扱いと同じ形。
       for (const partial of ['-', '--', '--a', '--au', '--auto']) {
         const result = await run(partial);
         expect(result).toEqual([
@@ -73,9 +96,11 @@ describe('renameCommand', () => {
       // Anything that isn't a prefix of --auto is treated as the user
       // typing the title itself; we don't want to offer --auto in that
       // case (would feel like noise on `/rename my-feature`).
+      // --auto の接頭辞でない入力は、ユーザーがタイトルそのものを入力していると見なす。
+      // その場合に --auto を勧めると（`/rename my-feature` などで）邪魔なだけなので出さない。
       expect(await run('my-feature')).toBeNull();
       expect(await run('fix bug')).toBeNull();
-      expect(await run('-x')).toBeNull(); // not a --auto prefix
+      expect(await run('-x')).toBeNull(); // not a --auto prefix （--auto の接頭辞ではない）
     });
   });
 
@@ -95,6 +120,9 @@ describe('renameCommand', () => {
     // Bare `/rename` now shares the `tryGenerateSessionTitle` pipeline with
     // `--auto`, so an empty-history failure is surfaced via the same
     // discriminated outcome.
+    // 引数なしの `/rename` は現在 `--auto` と同じ tryGenerateSessionTitle の処理経路を通るため、
+    // 履歴が空での失敗も、同じ判別可能な結果（discriminated outcome: ok と reason で分岐する
+    // ユニオン型の戻り値）として表面化する。
     tryGenerateSessionTitleMock.mockResolvedValue({
       ok: false,
       reason: 'empty_history',
@@ -121,6 +149,11 @@ describe('renameCommand', () => {
     expect(tryGenerateSessionTitleMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】タイトル生成の材料として、会話記録サービスが持つ「ユーザーに表示された入力文」
+  // （channel display projections: チャネル経由の入力を表示用に変換したもの）を渡すことを確認する。
+  // 末尾の '/rename   --auto' はこのコマンド自身の入力なので材料から除外され、'你好' だけが渡る。
+  // modPromptKeys（Mod が送信したメッセージのキー。タイトル生成の材料から除外される）も
+  // そのまま受け渡される。
   it('passes channel display projections to automatic title generation', async () => {
     tryGenerateSessionTitleMock.mockResolvedValue({
       ok: false,
@@ -174,6 +207,9 @@ describe('renameCommand', () => {
     });
   });
 
+  // 【補足】手動指定の名前は ChatRecordingService.recordCustomTitle(名前, 'manual') で
+  // 会話記録に書き込む。'manual' はユーザーが付けた名前であることを示し、
+  // セッション選択画面で自動生成タイトルと区別して表示するのに使われる。
   it('should rename via ChatRecordingService when available', async () => {
     const mockRecordCustomTitle = vi.fn().mockResolvedValue(true);
     const mockConfig = {
@@ -200,6 +236,13 @@ describe('renameCommand', () => {
     });
   });
 
+  // 【補足】保存（ディスクへの永続化）が終わるまで UI のセッション名を更新しないことを確認する。
+  // 手順:
+  //   1. recordCustomTitle を「外から resolveTitle を呼ぶまで終わらない Promise」にする
+  //   2. action を await せずに開始し、vi.waitFor で recordCustomTitle が呼ばれるまで待つ
+  //   3. この時点では setSessionName（画面上の名前更新）がまだ呼ばれていないこと
+  //   4. resolveTitle(true) で保存完了 → 成功メッセージと名前更新が行われること
+  // 先に UI を更新すると、保存失敗時に「画面上は改名済みなのに実際は未保存」という不整合が起きる。
   it('waits for durable title persistence before reporting success', async () => {
     let resolveTitle!: (value: boolean) => void;
     const recordCustomTitle = vi.fn(
@@ -248,6 +291,8 @@ describe('renameCommand', () => {
     expect(setSessionName).not.toHaveBeenCalled();
   });
 
+  // 【補足】会話記録サービスが無い場合（記録無効時など）は、SessionService.renameSession
+  // （セッション ID を指定してファイル側のタイトルを更新する）にフォールバックする。
   it('should fall back to SessionService when ChatRecordingService is unavailable', async () => {
     const mockRenameSession = vi.fn().mockResolvedValue(true);
     const mockConfig = {
@@ -303,6 +348,9 @@ describe('renameCommand', () => {
     // through the same fast-model `tryGenerateSessionTitle` pipeline as
     // `--auto`, with no semantic divergence. Source is always 'auto' when
     // the LLM produced it.
+    // 統一された処理経路の仕様を固定する: 引数なしの `/rename` は `--auto` と同じく、
+    // 高速モデルを使う `tryGenerateSessionTitle` を通り、意味的な違いは無い。
+    // LLM が生成したタイトルの source は常に 'auto'。
     it('routes through tryGenerateSessionTitle on bare /rename', async () => {
       tryGenerateSessionTitleMock.mockResolvedValue({
         ok: true,
@@ -326,6 +374,8 @@ describe('renameCommand', () => {
     it('records bare /rename success as auto-sourced', async () => {
       // The LLM produced the title, not the user — picker should be able
       // to dim it the same way it dims --auto results.
+      // タイトルを作ったのはユーザーではなく LLM なので、セッション選択画面（picker）が
+      // --auto の結果と同じように薄く表示できるようにする（source を 'auto' にする）。
       tryGenerateSessionTitleMock.mockResolvedValue({
         ok: true,
         title: 'Refactor auth middleware',
@@ -354,6 +404,9 @@ describe('renameCommand', () => {
       // failure reason flows out via the discriminated outcome rather
       // than a pre-flight check, so the user sees a single consistent
       // message regardless of which form they typed.
+      // 引数なしの /rename も --auto も高速モデルの設定が必須になった。失敗理由は事前チェックではなく
+      // 判別可能な結果（reason: 'no_fast_model'）として返るので、どちらの書き方でも
+      // ユーザーには同じ一貫したメッセージが表示される。
       tryGenerateSessionTitleMock.mockResolvedValue({
         ok: false,
         reason: 'no_fast_model',
@@ -376,12 +429,17 @@ describe('renameCommand', () => {
     });
   });
 
+  // 【補足】`--auto` フラグ指定時の振る舞い。失敗理由（no_fast_model / empty_history /
+  // model_error / aborted）ごとに区別できるメッセージを返すこと、フラグと名前の併用や
+  // 未知のフラグを拒否すること、成功時に source: 'auto' で保存することを検証する。
   describe('--auto flag', () => {
     it('surfaces no_fast_model on --auto via the shared pipeline', async () => {
       // Pre-flight `getFastModel()` check was removed in the unification —
       // both bare /rename and --auto now rely on tryGenerateSessionTitle
       // to return the `no_fast_model` reason, which keeps the failure
       // mode in one place.
+      // 統一化の際、事前の `getFastModel()` チェックは削除された。引数なしの /rename も --auto も、
+      // tryGenerateSessionTitle が返す `no_fast_model` 理由に頼るので、失敗の扱いが 1 か所にまとまる。
       tryGenerateSessionTitleMock.mockResolvedValue({
         ok: false,
         reason: 'no_fast_model',
@@ -506,6 +564,9 @@ describe('renameCommand', () => {
       );
     });
 
+    // 【補足】`--` で始まる未知のフラグはエラーにし、「本当にその文字列を名前にしたいなら
+    // `/rename -- --my-label-with-dashes` と書く」というヒント（`--` はフラグ解釈を終える区切り記号）を示す。
+    // タイパミスしたフラグがそのまま名前として保存されるのを防ぐため。
     it('rejects unknown flag with sentinel hint', async () => {
       const mockConfig = {
         getChatRecordingService: vi.fn().mockReturnValue({

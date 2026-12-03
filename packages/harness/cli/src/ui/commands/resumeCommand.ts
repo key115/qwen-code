@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /resume スラッシュコマンドの定義。
+// 過去のセッションを再開するためのセッションブラウザー（dialog: 'sessionBrowser'）を開く。
+// 引数（例: /resume <セッションID やタイトル>）があれば resumeTarget としてダイアログに渡し、
+// 該当セッションの直接再開に使う。実際のダイアログ処理は ui/hooks/slashCommandProcessor.ts の
+// 'sessionBrowser' 分岐と ui/hooks/useSessionBrowser.ts が担当する。
+
 import type {
   OpenDialogActionReturn,
   CommandContext,
@@ -25,6 +31,7 @@ export const resumeCommand: SlashCommand = {
     type: 'dialog',
     dialog: 'sessionBrowser',
     props: {
+      // 【補足】空文字なら || により undefined にして「指定なし（一覧を開くだけ）」を表す。
       resumeTarget: args.trim() || undefined,
     },
   }),

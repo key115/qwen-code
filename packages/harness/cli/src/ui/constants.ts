@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: TUI（Ink で描く端末 UI）全体で共有する定数をまとめたファイル。
+// 表示行数の上限、トーストの表示時間、背景の透明度、テキストバッファのキャッシュ上限など、
+// 「調整用の数値」を一か所に集めて、各コンポーネントからは名前で参照する。
+// 例: SHELL_COMMAND_NAME / SHELL_NAME は components/messages/ToolShared.tsx で、
+// ツール名がシェル実行ツールかどうかを判定するのに使われる。
 export const SHELL_COMMAND_NAME = 'Shell Command';
 
 export const SHELL_NAME = 'Shell';
@@ -23,6 +28,10 @@ export const MAX_MODEL_MESSAGE_LINES = 65536;
 // メイン画面のスクロール履歴は、セッション履歴の一部を描くための表示範囲。
 // 小さな表示範囲に絞る前に生データの正規化量にも上限を設ける。
 // どちらの範囲も元の履歴やセッションには変更を加えない。
+// 【補足】RAW_HISTORY_ITEMS は正規化前に読む生の履歴件数、HISTORY_ITEMS は実際に描画する件数の上限。
+// WINDOW_STEP は表示範囲を広げる刻み幅、ITEM_HEIGHT / MODEL_MESSAGE_LINES は 1 項目あたりの行数上限。
+// 長時間のセッションでも描画コストが履歴の長さに比例して増えないようにするための値
+// （例: components/TranscriptHistoryView.tsx で使用）。
 export const MAX_MAIN_SCREEN_RAW_HISTORY_ITEMS = 400;
 export const MAX_MAIN_SCREEN_HISTORY_ITEMS = 200;
 export const MAIN_SCREEN_HISTORY_WINDOW_STEP = 50;
@@ -35,15 +44,21 @@ export const MAX_MAIN_SCREEN_MODEL_MESSAGE_LINES = 200;
 // サーバーごとに、省略せず表示する MCP リソース数の上限。
 export const MAX_MCP_RESOURCES_TO_SHOW = 10;
 
+// 【補足】一時メッセージを表示しておく時間（ミリ秒）。警告（例: hooks/useSuspend.ts）、
+// キュー投入エラー、「Ctrl+O で展開できます」ヒントの表示時間。
 export const WARNING_PROMPT_DURATION_MS = 3000;
 export const QUEUE_ERROR_DISPLAY_DURATION_MS = 3000;
 export const EXPAND_HINT_DURATION_MS = 5000;
 
+// 【補足】テーマで背景色・入力欄・選択範囲・枠線を描くときの既定の不透明度（0〜1）。
+// 前景色を背景に薄く混ぜて色を作る用途【推測】。themes/builtin 配下のテーマ定義から参照される。
 export const DEFAULT_BACKGROUND_OPACITY = 0.16;
 export const DEFAULT_INPUT_BACKGROUND_OPACITY = 0.24;
 export const DEFAULT_SELECTION_OPACITY = 0.2;
 export const DEFAULT_BORDER_OPACITY = 0.4;
 
+// 【補足】入力欄のテキストバッファ（components/shared/text-buffer.ts）が使う LRU キャッシュの最大件数。
+// LRU（Least Recently Used）は最も長く使われていないものから捨てる方式で、折り返し計算などの結果を再利用して高速化する。
 export const LRU_BUFFER_PERF_CACHE_LIMIT = 20000;
 
 // Max lines to show for active shell output when not focused

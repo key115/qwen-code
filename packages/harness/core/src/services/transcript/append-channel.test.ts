@@ -18,6 +18,19 @@ import {
   type TranscriptFileSystem,
 } from './append-channel.js';
 
+// 【補足】このファイルの役割: AppendChannel（append-channel.ts）の単体テスト。
+// AppendChannel は「1 つの transcript ファイル（JSONL）への追記を、受け付け順どおりに直列化して書く」低レベル部品。
+// セッション管理や重複排除は持たず、上位の WriterCoordinator（append-coordinator.ts）/ TranscriptStore（store.ts）から使われる。
+// 主な仕組み:
+//   - append(): エントリを待ち行列に積み、flushIntervalMs ごと（0 なら即時）にまとめて（バッチで）書く
+//   - barrier(): それまでに受け付けた追記がすべて完了するまで待つ
+//   - withExclusiveRead(): 追記の順番の中に「読み取り検証」を割り込ませる（resume 時の最終確認用）
+//   - 書き込み失敗時は、途中まで書いたバイトを truncate で巻き戻し（rollback）、次の追記をきれいにやり直せるようにする
+//   - commitObserver: 物理書き込みが成功したエントリだけを通知する（ミラー出力などに使う）
+// テストでは実ファイルシステム（一時ディレクトリ）を使い、fileSystem オプションで appendFile/open/mkdir を差し替えて
+// ディスクフル（ENOSPC）や権限エラーなどの障害を注入する。
+//
+// 【補足】テストごとに作る一時ディレクトリ。afterEach でまとめて削除する。
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -28,6 +41,8 @@ afterEach(async () => {
   );
 });
 
+// 【補足】一時ディレクトリ配下の nested/session.jsonl のパスを返す。nested ディレクトリは未作成のままにして、
+// AppendChannel が親ディレクトリを自動作成（mkdir）することも併せて確認できるようにしている。
 async function createFilePath(): Promise<string> {
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), 'transcript-append-channel-'),
@@ -36,6 +51,7 @@ async function createFilePath(): Promise<string> {
   return path.join(directory, 'nested', 'session.jsonl');
 }
 
+// 【補足】最小のエントリ（セッションのカスタムタイトル）を作るヘルパー。値だけ変えて順序確認の目印に使う。
 function title(value: string): Entry {
   return {
     type: 'custom-title',
@@ -44,6 +60,7 @@ function title(value: string): Entry {
   };
 }
 
+// 【補足】ファイルを読んで JSONL を Entry 配列に戻す検証用ヘルパー（空行は除外）。
 async function readEntries(filePath: string): Promise<Entry[]> {
   const content = await fs.readFile(filePath, 'utf8');
   return content
@@ -53,6 +70,10 @@ async function readEntries(filePath: string): Promise<Entry[]> {
 }
 
 describe('AppendChannel', () => {
+  // 【補足】withExclusiveRead の順序保証: 先に受け付けた 'before' の書き込み完了後に検証コールバックが走り、
+  // コールバック実行中は後から受け付けた 'after' が書かれないことを確認する。
+  // gate（手動で resolve する Promise）でコールバックを途中で止め、その間のファイル内容を観察するのがポイント。
+  // flushIntervalMs を 60 秒にしてタイマーによる自動フラッシュを起こさず、順序を明示的に制御している。
   it('orders final resume validation after prior appends and before later appends', async () => {
     const filePath = await createFilePath();
     const channel = new AppendChannel({ filePath, flushIntervalMs: 60_000 });
@@ -85,6 +106,9 @@ describe('AppendChannel', () => {
     await channel.close();
   });
 
+  // 【補足】先行する追記が失敗した場合、検証コールバックはそれを飛び越えて実行されず、同じエラーで reject される
+  // （失敗した書き込みを無視して resume を成立させると、履歴が欠けたまま再開してしまうため）。
+  // ただしチャネル自体は壊れたままにならず、障害が解消すれば後続の追記は成功することも確認する。
   it('does not accept resume past a failed prior append and permits later writes', async () => {
     const filePath = await createFilePath();
     const failure = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
@@ -116,6 +140,7 @@ describe('AppendChannel', () => {
     expect(await readEntries(filePath)).toEqual([title('retry')]);
   });
 
+  // 【補足】検証コールバック側が失敗しても、チャネルは「失敗状態（poisoned）」にならず、前後の追記は普通に書けることを確認する。
   it('does not poison the append domain when final resume validation fails', async () => {
     const filePath = await createFilePath();
     const channel = new AppendChannel({ filePath, flushIntervalMs: 60_000 });
@@ -137,6 +162,7 @@ describe('AppendChannel', () => {
     await channel.close();
   });
 
+  // 【補足】複数回の append がまとめて書かれても、受け付け順（first → second → third）が保たれることを確認する。
   it('batches accepted entries and preserves submission order', async () => {
     const filePath = await createFilePath();
     const channel = new AppendChannel({ filePath, flushIntervalMs: 60_000 });
@@ -153,6 +179,7 @@ describe('AppendChannel', () => {
     ]);
   });
 
+  // 【補足】既存ファイルの最終行に改行が無い場合、追記前に改行を補い、2 つのレコードが 1 行に連結されないことを確認する。
   it('repairs a missing LF before appending a new complete record', async () => {
     const filePath = await createFilePath();
     await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -168,6 +195,8 @@ describe('AppendChannel', () => {
     ]);
   });
 
+  // 【補足】mkdir 直後に（他プロセスなどで）ディレクトリが消える競合を模擬する。
+  // 初回作成時の ENOENT は 1 回だけ再試行して成功すること（mkdir が 2 回呼ばれる）を確認する。
   it('retries first creation once when the directory disappears after mkdir', async () => {
     const filePath = await createFilePath();
     let mkdirCalls = 0;
@@ -192,6 +221,8 @@ describe('AppendChannel', () => {
     expect(await readEntries(filePath)).toEqual([title('first')]);
   });
 
+  // 【補足】ディレクトリが毎回消える場合、再試行は上限（2 回）で打ち切って ENOENT で失敗させる（無限ループ防止）。
+  // その後、状況が回復すれば同じチャネルで新しい追記ができることも確認する。
   it('bounds first-creation ENOENT retries and permits a later submission', async () => {
     const filePath = await createFilePath();
     let removeDirectory = true;
@@ -225,6 +256,9 @@ describe('AppendChannel', () => {
     expect(await readEntries(filePath)).toEqual([title('retry')]);
   });
 
+  // 【補足】書き込み途中でディレクトリが一時的にリネーム（退避）されたケース。
+  // 失敗中に勝手にディレクトリを作り直して空のファイルを作ってはいけない（既存履歴が別の場所に残っているため）。
+  // ディレクトリが戻った後は、既存の履歴の続きに追記されることを確認する。
   it('preserves history and submission order after the original directory is restored', async () => {
     const filePath = await createFilePath();
     const channel = new AppendChannel({ filePath, flushIntervalMs: 60_000 });
@@ -257,6 +291,7 @@ describe('AppendChannel', () => {
     ]);
   });
 
+  // 【補足】ファイル自体が削除された場合は、新しく追記したレコードだけで作り直す（ディレクトリは存在するので再作成してよい）。
   it('recreates a missing transcript with only newly appended records', async () => {
     const filePath = await createFilePath();
     const channel = new AppendChannel({ filePath, flushIntervalMs: 0 });
@@ -272,6 +307,8 @@ describe('AppendChannel', () => {
     ]);
   });
 
+  // 【補足】ファイルを open した後、追記直前にファイルが消えた場合はそのバッチを ENOENT で失敗させ、
+  // commitObserver にも通知しない（実際に永続化されていないため）。次の追記では作り直されて成功する。
   it('rejects a batch if its transcript disappears after opening and permits a later append', async () => {
     const filePath = await createFilePath();
     let removeBeforeAppend = false;
@@ -308,6 +345,8 @@ describe('AppendChannel', () => {
     expect(committed).toEqual([title('existing'), title('retry')]);
   });
 
+  // 【補足】maxBatchBytes（1 回の書き込みのサイズ上限）より大きい 1 エントリ（3MB の summary）も分割せず
+  // 単独のバッチとして丸ごと書く。1 行の JSON を途中で分割すると壊れたレコードになるため。
   it('writes an entry larger than maxBatchBytes as its own complete batch', async () => {
     const filePath = await createFilePath();
     const channel = new AppendChannel({
@@ -329,6 +368,8 @@ describe('AppendChannel', () => {
     expect(entries[1]).toEqual(largeSummary);
   });
 
+  // 【補足】maxBatchBytes=1 で 1 エントリごとに物理書き込みが分かれても、commitObserver への通知は
+  // 1 回の append 呼び出し単位（全チャンク成功後にまとめて 1 回）であることを確認する。
   it('publishes the whole append batch only after every chunk succeeds', async () => {
     const filePath = await createFilePath();
     const commits: Array<{
@@ -351,6 +392,9 @@ describe('AppendChannel', () => {
     expect(commits).toEqual([{ filePath, entries }]);
   });
 
+  // 【補足】3 エントリの append のうち 2 回目の物理書き込みで失敗した場合、1 つ目（書けていた分）も含めて
+  // バッチ全体を巻き戻す（all-or-nothing）。ファイルは空、commitObserver も未通知のまま。
+  // 呼び出し元は同じ 3 件で再試行でき、重複なく書けることを確認する。
   it('rolls back the entire failed batch and permits a clean retry', async () => {
     const filePath = await createFilePath();
     let appendCalls = 0;
@@ -414,6 +458,10 @@ describe('AppendChannel', () => {
     'ETXTBSY',
     'EBADF',
   ])(
+    // 【補足】it.each: 配列の各エラーコードごとに同じテストを繰り返す（%s にコードが入る）。
+    // 容量不足・権限・ビジー系の「回復可能なストレージ障害」で、末尾 9 バイトを欠いた中途半端な書き込みが起きた場合に、
+    // その部分を truncate で消して元の内容に戻すこと、2 回連続で失敗しても既存履歴が壊れないこと、
+    // 回復後は正しく追記・通知されることを確認する。
     'removes a partially written batch on %s and preserves prior history',
     async (code) => {
       const filePath = await createFilePath();
@@ -461,6 +509,11 @@ describe('AppendChannel', () => {
     },
   );
 
+  // 【補足】（テスト名の訳）EBADF でファイルクローズが失敗した後も同じチャネルで再試行でき、履歴を保持し、バッチを二重に確定しない。
+  // データ自体は書けたがクローズで失敗するケース。Proxy でファイルハンドルの close だけを差し替えて失敗を注入している
+  // （Proxy は Java の動的プロキシに近く、プロパティ取得 get を横取りできる）。
+  // 失敗した append は reject され commitObserver にも通知されないが、ファイルには 'retry' が既に残る。
+  // 再試行した 'retry' は重複して書かれず、このとき初めて通知されることを確認する。
   it('EBADF 关闭失败后允许同通道重试，保留历史且不重复确认批次', async () => {
     const filePath = await createFilePath();
     const committed: TranscriptCommitEntry[] = [];
@@ -519,6 +572,9 @@ describe('AppendChannel', () => {
   });
 
   it.each(['ENOSPC', 'EPERM', 'EBUSY', 'ETXTBSY'])(
+    // 【補足】書き込み失敗後の巻き戻し（ftruncate）自体も失敗したケース。巻き戻し未完了のまま次の書き込みをすると
+    // 壊れた行の後ろに追記してしまうため、次の append はまず巻き戻しを再試行し、それも失敗すれば新しい書き込みをせず
+    // 巻き戻しのエラーで reject する（appendCalls が 1 のまま）。障害解消後は巻き戻し → 追記の順で回復する。
     'retries a %s rollback failure before new writes or commit notifications',
     async (code) => {
       const filePath = await createFilePath();
@@ -588,11 +644,14 @@ describe('AppendChannel', () => {
     },
   );
 
+  // 【補足】前回のプロセスが途中で落ちて、最終行が不完全（JSON が閉じていない・UTF-8 の多バイト文字が途中で切れている）な
+  // ファイルを開き直した場合、完全な行（original）は残し、不完全な末尾だけを削ってから追記することを確認する。
   it('repairs only an incomplete final record after reopening', async () => {
     const filePath = await createFilePath();
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     const original = `${JSON.stringify(title('original'))}\n`;
     // Include a multi-byte character split halfway through its encoding.
+    // 多バイト文字（'中' は UTF-8 で 3 バイト）をエンコードの途中で切った状態を含める。
     await fs.writeFile(
       filePath,
       Buffer.concat([
@@ -609,6 +668,9 @@ describe('AppendChannel', () => {
   });
 
   it.each(['{"customTitle":"partial', '\u0000\u0000'])(
+    // 【補足】Windows では追記モード（O_APPEND）で開いたハンドルは truncate できない（EPERM）。
+    // その制約を Proxy で再現し、不完全な末尾（途中までの JSON や NUL バイト）がある場合でも、
+    // 別の方法（書き込み可能なハンドルを開き直す等）で修復して追記できることを確認する。%j は値を JSON 形式でテスト名に埋め込む書式。
     'recovers an incomplete tail with Windows append-handle permissions (%j)',
     async (suffix) => {
       const filePath = await createFilePath();
@@ -627,6 +689,7 @@ describe('AppendChannel', () => {
               mode,
             );
             // Windows append handles lack FILE_WRITE_DATA, even with read access.
+            // Windows の追記ハンドルは、読み取り権限があっても FILE_WRITE_DATA 権限を持たない（＝truncate できない）。
             const appendOnly =
               typeof flags === 'number'
                 ? (flags & fsConstants.O_APPEND) !== 0
@@ -667,6 +730,8 @@ describe('AppendChannel', () => {
     },
   );
 
+  // 【補足】失敗した書き込みの間に別の書き手（他プロセス）がデータを追記していた場合、巻き戻しでそれを消してはいけない。
+  // 「自分が書こうとした分」と一致しないので巻き戻しを拒否し、'refusing to discard unrelated data' エラーで次の追記を止める。
   it('does not roll back bytes appended by another writer', async () => {
     const filePath = await createFilePath();
     const foreign = `${JSON.stringify(title('other writer'))}\n`;
@@ -689,6 +754,8 @@ describe('AppendChannel', () => {
     expect(await fs.readFile(filePath, 'utf8')).toBe(foreign);
   });
 
+  // 【補足】EIO（I/O エラー）のような回復不能な障害ではチャネルを失敗状態にし、以降の append は即座に（同期的に）throw する（fail-stop）。
+  // 原因不明の障害で書き続けるとファイルを壊しかねないため。
   it('keeps non-storage failures fail-stop', async () => {
     const filePath = await createFilePath();
     const failure = Object.assign(new Error('I/O failure'), { code: 'EIO' });
@@ -711,6 +778,10 @@ describe('AppendChannel', () => {
       [false, true].map((existing) => ({ code, existing })),
     ),
   )(
+    // 【補足】ファイルを open する段階で権限・ビジー系のエラーが続いた場合のテスト。$code / $existing はオブジェクト引数の値がテスト名に入る書式。
+    // flatMap でエラーコード × 既存ファイルの有無 の全組み合わせを生成している。
+    // open で失敗した場合は何も書いていないので、既存ファイルは不変・新規ならファイルは作られないこと、
+    // 連続で失敗しても同じチャネルで回復後に順序どおり書けることを確認する。
     'retries consecutive $code denials on the same channel (existing=$existing)',
     async ({ code, existing }) => {
       const filePath = await createFilePath();
@@ -770,6 +841,8 @@ describe('AppendChannel', () => {
     },
   );
 
+  // 【補足】commitObserver（外部へのミラー出力など）が例外を投げても、ローカルのファイル書き込みは失敗扱いにしない。
+  // 通知先の不具合で会話履歴の保存が止まるのを防ぐため。
   it('does not poison local writes when the observer fails', async () => {
     const filePath = await createFilePath();
     const observerFailure = new Error('mirror output closed');
@@ -794,6 +867,8 @@ describe('AppendChannel', () => {
     ]);
   });
 
+  // 【補足】createExclusive（既存ファイルがあれば失敗する排他的新規作成。セッションの fork などで使う）でも、
+  // 永続化が完了した後に commitObserver へ通知されることを確認する。
   it('notifies the observer after an exclusive transcript is durable', async () => {
     const filePath = await createFilePath();
     const commits: TranscriptCommitEntry[][] = [];
@@ -812,6 +887,8 @@ describe('AppendChannel', () => {
     expect(await readEntries(filePath)).toEqual(entries);
   });
 
+  // 【補足】排他作成でファイルは作れたが最初の書き込みに失敗した場合、空や半端なファイルを残さず削除する。
+  // 失敗は createExclusive の呼び出し元だけに返し、barrier は成功する（チャネルは失敗状態にならない）。
   it('removes an exclusively created transcript when its first write fails', async () => {
     const filePath = await createFilePath();
     const writeError = Object.assign(new Error('no space left on device'), {
@@ -847,6 +924,7 @@ describe('AppendChannel', () => {
     await expect(channel.barrier()).resolves.toBeUndefined();
   });
 
+  // 【補足】deleteFile は受け付け済みの追記を書き終えてからファイルを削除し、以降の append は 'AppendChannel is closed' で拒否する。
   it('orders delete after accepted appends and rejects later appends', async () => {
     const filePath = await createFilePath();
     const channel = new AppendChannel({
@@ -864,6 +942,7 @@ describe('AppendChannel', () => {
     );
   });
 
+  // 【補足】createExclusive が既存ファイルと衝突（EEXIST）しても、そのチャネルで barrier / deleteFile / close が普通に使えることを確認する。
   it('keeps barriers and terminal operations usable after an exclusive-create collision', async () => {
     const barrierPath = await createFilePath();
     await fs.mkdir(path.dirname(barrierPath), { recursive: true });
@@ -890,6 +969,8 @@ describe('AppendChannel', () => {
     await expect(closeChannel.close()).resolves.toBeUndefined();
   });
 
+  // 【補足】close 開始前に受け付けた追記は書き切るが、close 中（closing 状態）に来た追記は 'AppendChannel is closing' で拒否する。
+  // appendGate で物理書き込みを止めて、close が「進行中」の状態を作っている。
   it('rejects appends accepted after close begins', async () => {
     const filePath = await createFilePath();
     let allowAppend: (() => void) | undefined;

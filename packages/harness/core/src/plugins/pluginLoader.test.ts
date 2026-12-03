@@ -20,6 +20,16 @@ import {
 import { createHookConfigurationRef, getPluginHookRef } from '../hooks/hookConfigurationRef.js';
 import { runLogger } from '../utils/runLogger.js';
 
+// 【補足】このファイルの役割: pluginLoader.ts（プラグインのディレクトリを読み、マニフェスト plugin.json と
+// 規約ディレクトリ commands/・skills/・agents/・hooks/・.mcp.json などから LoadedPlugin を組み立てる処理）の
+// 単体テスト。実際の一時ディレクトリにプラグイン構成を作って読み込ませる。
+// 主な仕様:
+// 1. マニフェストは .qwen-plugin/ を優先し、互換用に .claude-plugin/ も読む
+// 2. マニフェストで宣言した項目は規約ディレクトリより優先（同じ項目は排他的。混ぜない）
+// 3. 宣言パスがプラグイン外を指す・存在しない場合は読み込み自体は成功させ、警告（warnings）を付ける
+// 4. 名前の優先順位: nameOverride > manifest.name > フォルダ名
+// loadPluginFromDirectory() は 1 ディレクトリ、loadAllPlugins() は複数をまとめて読み、警告も errors に集約する。
+
 describe('pluginLoader', () => {
   let tmpDir: string;
 
@@ -31,6 +41,8 @@ describe('pluginLoader', () => {
     await rm(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】2 種類のメタディレクトリそれぞれでマニフェストが見つかり、名前と宣言内容が読まれること。
+  // パスに日本語（中国語）や空白を含めて、パス処理の頑健さも確認している。
   it.each(['.qwen-plugin', '.claude-plugin'])(
     'loads identity and declared resources from %s/plugin.json',
     async (metaDir) => {
@@ -55,6 +67,7 @@ describe('pluginLoader', () => {
     },
   );
 
+  // 【補足】.qwen-plugin と .claude-plugin の両方がある場合は .qwen-plugin 側を使う。
   it('prefers the Qwen manifest when compatibility manifests also exist', async () => {
     const dir = await createPlugin('test-plugin');
     await mkdir(join(dir, '.claude-plugin'));
@@ -74,6 +87,8 @@ describe('pluginLoader', () => {
     expect(loaded.plugin.manifest.version).toBe('1.0.0');
   });
 
+  // 【補足】.qwen-plugin のマニフェストが壊れている場合、.claude-plugin に黙って切り替えず
+  // manifest-parse-error を返す。黙って切り替えると作者が壊れていることに気づけないため。
   it('reports a malformed Qwen manifest instead of falling back', async () => {
     const dir = await createPlugin('test-plugin', {
       dirs: ['skills'],
@@ -95,6 +110,9 @@ describe('pluginLoader', () => {
     });
   });
 
+  // 【補足】マニフェストの hooks に「ファイル 2 つ＋インライン定義 1 つ」を並べると、3 つのフックグループに
+  // マージされる。各グループには「どこで宣言されたか」を示す参照（ファイルパスや #manifest.hooks[2]）が
+  // 残っていることを確認する。フックの診断表示や重複判定でこの出所情報が使われる。
   it('preserves declaration positions across merged hook files and inline declarations', async () => {
     const hook = { type: 'command', command: '' };
     const config = { PreToolUse: [{ hooks: [hook] }] };
@@ -111,6 +129,8 @@ describe('pluginLoader', () => {
   });
 
   // Helper to create a plugin directory with optional manifest and convention dirs
+  // （任意のマニフェストと規約ディレクトリを持つプラグインディレクトリを作るヘルパー）
+  // 【補足】関数宣言は巻き上げ（hoisting）されるため、上の it から呼んでも問題ない。
   async function createPlugin(
     name: string,
     opts: {
@@ -119,8 +139,10 @@ describe('pluginLoader', () => {
       hooksJson?: Record<string, unknown>;
       mcpJson?: Record<string, unknown>;
       /** Same shape as `mcpJson` but written to `mcp.json` (no leading dot). */
+      // 日本語: `mcpJson` と同じ形だが、先頭にドットの無い `mcp.json` に書き込む。
       mcpJsonFlat?: Record<string, unknown>;
       /** Raw string overrides — useful for testing malformed JSON. */
+      // 日本語: 生の文字列で上書きする。壊れた JSON のテストに便利。
       mcpJsonRaw?: string;
       mcpJsonFlatRaw?: string;
     } = {},
@@ -169,6 +191,8 @@ describe('pluginLoader', () => {
     return pluginDir;
   }
 
+  // 【補足】マニフェストと規約ディレクトリの排他関係。
+  // *Path（単数）は規約ディレクトリ由来、*Paths（複数・配列）はマニフェスト宣言由来のパス。
   describe('manifest vs convention mutual exclusion', () => {
     it('uses convention dirs when no manifest exists', async () => {
       const dir = await createPlugin('my-plugin', {
@@ -194,6 +218,7 @@ describe('pluginLoader', () => {
       expect(result.plugin.workflowsPath).toBe(join(dir, 'workflows'));
       expect(result.plugin.binPath).toBe(join(dir, 'bin'));
       // No manifest-declared paths
+      // マニフェストで宣言されたパスは無い
       expect(result.plugin.commandsPaths).toBeUndefined();
       expect(result.plugin.agentsPaths).toBeUndefined();
       expect(result.plugin.skillsPaths).toBeUndefined();
@@ -203,6 +228,7 @@ describe('pluginLoader', () => {
 
     it('skips convention dir when manifest declares the field', async () => {
       // Create skills/ convention dir AND declare skills in manifest
+      // 規約ディレクトリ skills/ を作り、さらにマニフェストでも skills を宣言する
       const skillsExtra = join(tmpDir, 'extra-skills');
       await mkdir(skillsExtra, { recursive: true });
 
@@ -211,14 +237,16 @@ describe('pluginLoader', () => {
           name: 'my-plugin',
           skills: [`./${skillsExtra.split('/').pop()}`],
         },
-        dirs: ['skills', 'commands'], // both exist on disk
+        dirs: ['skills', 'commands'], // both exist on disk （両方ともディスク上に存在する）
       });
 
       // Create the manifest-declared skills path relative to plugin dir
+      // マニフェストで宣言する skills のパスを、プラグインディレクトリからの相対で作る
       const manifestSkillsDir = join(dir, 'manifest-skills');
       await mkdir(manifestSkillsDir, { recursive: true });
 
       // Re-create with correct relative path
+      // 正しい相対パスでマニフェストを書き直す
       await writeFile(
         join(dir, BRAND_PLUGIN_META_DIR, 'plugin.json'),
         JSON.stringify({
@@ -232,10 +260,13 @@ describe('pluginLoader', () => {
       if (!result.ok) return;
 
       // skills/ convention dir should be ignored (manifest declares skills)
+      // 規約ディレクトリ skills/ は無視されるべき（マニフェストが skills を宣言しているため）
       expect(result.plugin.skillsPath).toBeUndefined();
       // Manifest-declared path should be used
+      // マニフェストで宣言されたパスが使われるべき
       expect(result.plugin.skillsPaths).toEqual([manifestSkillsDir]);
       // commands/ convention dir should still work (manifest doesn't declare commands)
+      // 規約ディレクトリ commands/ は引き続き有効（マニフェストは commands を宣言していない）
       expect(result.plugin.commandsPath).toBe(join(dir, 'commands'));
     });
 
@@ -253,14 +284,18 @@ describe('pluginLoader', () => {
       if (!result.ok) return;
 
       // commands: convention used (not declared in manifest)
+      // commands: 規約ディレクトリを使う（マニフェストで宣言されていない）
       expect(result.plugin.commandsPath).toBe(join(dir, 'commands'));
       expect(result.plugin.commandsPaths).toBeUndefined();
       // skills: manifest used (declared in manifest)
+      // skills: マニフェストを使う（マニフェストで宣言されている）
       expect(result.plugin.skillsPath).toBeUndefined();
       expect(result.plugin.skillsPaths).toEqual([join(dir, 'manifest-skills')]);
     });
   });
 
+  // 【補足】bin/ はプラグインが提供する実行ファイル置き場。存在すれば binPath に設定される
+  // （マニフェストに対応する項目が無いため、マニフェストの有無に関係なく規約で検出する）。
   describe('bin/ convention directory', () => {
     it('leaves binPath undefined when bin/ does not exist', async () => {
       const dir = await createPlugin('my-plugin', { dirs: ['skills'] });
@@ -284,6 +319,7 @@ describe('pluginLoader', () => {
 
     it('detects bin/ even when manifest declares other component fields', async () => {
       // Manifest declares `skills` but bin/ has no manifest field — should still be detected.
+      // マニフェストは `skills` を宣言しているが、bin/ に対応するマニフェスト項目は無いので、それでも検出されるべき。
       const skillsExtra = join(tmpDir, 'extra-skills');
       await mkdir(skillsExtra, { recursive: true });
       const dir = await createPlugin('my-plugin', {
@@ -302,6 +338,7 @@ describe('pluginLoader', () => {
     });
   });
 
+  // 【補足】プラグイン名の決定。機能フラグ無しで manifest.name が有効になっていることと、優先順位を確認する。
   describe('manifest.name takes effect without feature flag', () => {
     it('uses manifest.name when manifest exists', async () => {
       const dir = await createPlugin('folder-name', {
@@ -344,6 +381,9 @@ describe('pluginLoader', () => {
     });
   });
 
+  // 【補足】hooks.json が壊れていてもプラグイン自体は有効のまま読み込まれ、hook-load-failed エラーが記録される。
+  // ファイルを直して再読み込みすればエラーは消える（前回のエラーが残り続けない）。
+  // フックを規約（hooks/hooks.json）で読む場合とマニフェストで宣言した場合の両方で確認する。
   it.each([false, true])('preserves Hook parser errors and clears them after repair (manifest=%s)', async (manifestHooks) => {
     const dir = await createPlugin('hook-errors', {
       manifest: {
@@ -365,6 +405,8 @@ describe('pluginLoader', () => {
     expect(repaired.errors).toEqual([]);
   });
 
+  // 【補足】マニフェストが存在しないパスを宣言した場合、読み込みは成功させつつ path-not-found 警告を付ける。
+  // loadAllPlugins では各プラグインの警告が errors 配列にまとめて出てくる。
   describe('path-not-found warnings', () => {
     it('reports path-not-found when manifest declares non-existent path', async () => {
       const dir = await createPlugin('warn-plugin', {
@@ -386,6 +428,7 @@ describe('pluginLoader', () => {
         component: 'skills',
       });
       // Plugin still loads successfully
+      // プラグイン自体は問題なく読み込まれる
       expect(result.plugin.skillsPaths).toBeUndefined();
     });
 
@@ -407,6 +450,9 @@ describe('pluginLoader', () => {
     });
   });
 
+  // 【補足】宣言パスがプラグインのルート外に出ないかの検査（パストラバーサル対策）。
+  // './../outside-skills' のように文字列上で外へ出るパスは拒否して警告を付ける。
+  // 一方、プラグイン内に置かれたシンボリックリンク（の先が外）は許可される。判定はパス文字列に対して行うため。
   describe('manifest path containment', () => {
     it('rejects an existing manifest path outside the plugin root', async () => {
       const outsideSkills = join(tmpDir, 'outside-skills');
@@ -452,6 +498,9 @@ describe('pluginLoader', () => {
     });
   });
 
+  // 【補足】宣言パスは「存在するか」だけを検証し、ディレクトリである必要はない。
+  // 単一の .md ファイルや .js ファイルを直接指定してもよい。
+  // workflowsPath と workflowsPaths の両方を宣言した場合は、まとめて workflowsPaths に入り、規約の workflows/ は使われない。
   describe('manifest path existence-only validation', () => {
     it('accepts a single .md file declared in commands', async () => {
       const dir = await createPlugin('single-file-cmd', {
@@ -523,6 +572,8 @@ describe('pluginLoader', () => {
     });
   });
 
+  // 【補足】マニフェストの settings からは許可リストにあるキー（ここでは agent）だけを取り込む。
+  // プラグインがユーザー設定を任意に書き換えられないようにするための安全策。許可キーが無ければ undefined。
   describe('settings allowlist', () => {
     it('only keeps allowlisted keys from manifest.settings', async () => {
       const dir = await createPlugin('settings-plugin', {
@@ -559,6 +610,9 @@ describe('pluginLoader', () => {
     });
   });
 
+  // 【補足】フック定義も排他的: マニフェストに hooks があれば hooks/hooks.json は読まない。
+  // また { command, args } の exec 形式（シェルを介さず引数配列で実行する形式）がそのまま保持されることも確認する。
+  // '${QWEN_PLUGIN_ROOT}' は実行時に展開されるプレースホルダで、読み込み時点では文字列のまま残る。
   describe('hooks mutual exclusion', () => {
     it('loads convention hooks/hooks.json when manifest does not declare hooks', async () => {
       const dir = await createPlugin('hook-convention', {
@@ -615,8 +669,10 @@ describe('pluginLoader', () => {
       if (!result.ok) return;
 
       // Convention hooks (PreToolUse) should NOT be loaded
+      // 規約側のフック（PreToolUse）は読み込まれてはいけない
       expect(result.plugin.hooksConfig?.['PreToolUse']).toBeUndefined();
       // Manifest hooks (PostToolUse) should be loaded
+      // マニフェスト側のフック（PostToolUse）は読み込まれるべき
       expect(result.plugin.hooksConfig?.['PostToolUse']).toHaveLength(1);
     });
 
@@ -660,6 +716,8 @@ describe('pluginLoader', () => {
     });
   });
 
+  // 【補足】マニフェストの commands はファイルパスだけでなく「コマンド名 → { content, description }」の
+  // オブジェクト形式でも書け、その場合はコマンド本文がメタデータとして直接取り込まれる。
   describe('commandsMetadata from manifest', () => {
     it('extracts command metadata from object-mapping format', async () => {
       const dir = await createPlugin('cmd-plugin', {
@@ -684,10 +742,12 @@ describe('pluginLoader', () => {
         description: 'Deploy',
       });
       // Convention commands/ should be skipped since manifest declares commands
+      // マニフェストが commands を宣言しているので、規約の commands/ はスキップされるべき
       expect(result.plugin.commandsPath).toBeUndefined();
     });
   });
 
+  // 【補足】JSON として壊れている場合も、必須の name が無い場合も manifest-parse-error で読み込み失敗になる。
   describe('manifest parse error', () => {
     it('returns error for invalid manifest', async () => {
       const dir = await createPlugin('bad-manifest', {});
@@ -720,11 +780,17 @@ describe('pluginLoader', () => {
     });
   });
 
+  // 【補足】MCP サーバー定義ファイルは .mcp.json が基本だが、ドット無しの mcp.json も規約として認める。
+  // 両方ある場合は .mcp.json だけを使う（マージしない）。マニフェストの mcpServers とは
+  // キー単位でマージされ、同名キーはマニフェスト側が勝つ。
   describe('mcp.json convention fallback (no leading dot)', () => {
     it('a flat plugin whose only convention file is `mcp.json` is recognized and loads its servers', async () => {
       // No manifest, no commands/, no .mcp.json — only `mcp.json`. The
       // PLUGIN_CONVENTION_ENTRIES entry must make this dir count as a plugin
       // so loadAllPlugins's discovery logic picks it up.
+      // マニフェストも commands/ も .mcp.json も無く、`mcp.json` だけがある状態。
+      // PLUGIN_CONVENTION_ENTRIES の登録によってこのディレクトリがプラグインとみなされ、
+      // loadAllPlugins の検出ロジックに拾われなければならない。
       const dir = await createPlugin('mcp-only', {
         mcpJsonFlat: { mcpServers: { foo: { command: 'foo-cmd' } } },
       });
@@ -755,6 +821,8 @@ describe('pluginLoader', () => {
     it('manifest.mcpServers still takes precedence over convention on key conflict', async () => {
       // Both files declare a server named `s`; manifest's wins. Convention's
       // unique-key servers should still be retained (existing merge semantics).
+      // 両方が `s` という名前のサーバーを宣言しており、マニフェスト側が勝つ。規約側にしか無い
+      // キーのサーバーはそのまま残るべき（既存のマージの意味論どおり）。
       const dir = await createPlugin('manifest-wins', {
         manifest: {
           name: 'manifest-wins',
@@ -781,6 +849,8 @@ describe('pluginLoader', () => {
       expect(servers['conv']).toMatchObject({ command: 'convention-only' });
     });
 
+    // 【補足】壊れた mcp.json があってもプラグインは読み込まれ、マニフェストの MCP サーバーだけが使われる。
+    // 通常の読み込みでは警告を出さず、検証モード（collectValidationWarnings: true）のときだけ警告を返す。
     it('malformed `mcp.json` does NOT block plugin load (servers fall back to manifest only)', async () => {
       const dir = await createPlugin('malformed', {
         manifest: {
@@ -816,6 +886,8 @@ describe('pluginLoader', () => {
     });
   });
 
+  // 【補足】lspServers・channels（他製品のプラグイン形式にある未実装フィールド）があっても読み込みは成功し、
+  // 「この機能は未対応」という警告を 1 回だけログに出す。runLogger.warn をスパイして呼び出しを数えている。
   describe('recognized-but-unimplemented manifest fields', () => {
     let warnSpy: ReturnType<typeof vi.spyOn>;
 
@@ -881,12 +953,14 @@ describe('pluginLoader', () => {
       expect(result.ok).toBe(true);
       if (!result.ok) return;
       // Guard against future refactors that spread `manifest` into the plugin object
+      // 将来のリファクタリングで `manifest` をプラグインオブジェクトへスプレッド展開してしまうのを防ぐためのガード
       const asRecord = result.plugin as unknown as Record<string, unknown>;
       expect(asRecord['lspServers']).toBeUndefined();
       expect(asRecord['channels']).toBeUndefined();
     });
   });
 
+  // 【補足】マニフェストの displayName（UI 表示名）が LoadedPlugin にコピーされること。
   describe('manifest displayName field', () => {
     it('copies displayName from manifest to LoadedPlugin', async () => {
       const dir = await createPlugin('with-display', {

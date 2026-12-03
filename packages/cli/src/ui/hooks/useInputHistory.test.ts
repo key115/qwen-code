@@ -8,6 +8,12 @@
 import { act, renderHook } from '@testing-library/react';
 import { useInputHistory } from './useInputHistory.js';
 
+// 【補足】このファイルの役割: useInputHistory.ts（入力欄で ↑/↓ キーを押して過去のプロンプトを呼び出す
+// 入力履歴ナビゲーションのフック。呼び出し元は ui/components/InputPrompt.tsx）のテスト。
+// onChange は「入力欄の内容をこの文字列に置き換えて」という依頼、onSubmit は送信処理。
+// どちらもモック関数にして、どの値で呼ばれたかで内部状態（historyIndex など）の変化を間接的に確かめる。
+// userMessages は古い順なので、最初の ↑ では最後の要素（'message 3'）が出る。
+
 describe('useInputHistory', () => {
   const mockOnSubmit = vi.fn();
   const mockOnChange = vi.fn();
@@ -31,12 +37,17 @@ describe('useInputHistory', () => {
 
     // Internal state is not directly testable, but we can infer from behavior.
     // Attempting to navigate down should do nothing if historyIndex is -1.
+    //
+    // 日本語
+    // 内部状態は直接テストできないが、振る舞いから推測できる。
+    // historyIndex が -1（履歴をたどっていない状態）なら、↓ への移動は何もしないはず。
     act(() => {
       result.current.navigateDown();
     });
     expect(mockOnChange).not.toHaveBeenCalled();
   });
 
+  // 【補足】送信時は前後の空白を除いて onSubmit を呼び、履歴の位置をリセットする。空白だけなら送信しない。
   describe('handleSubmit', () => {
     it('should call onSubmit with trimmed value and reset history', () => {
       const { result } = renderHook(() =>
@@ -83,6 +94,9 @@ describe('useInputHistory', () => {
     });
   });
 
+  // 【補足】↑ キーの処理。無効時（isActive=false、他のダイアログが入力を握っている場合など）や
+  // 履歴が空のときは false を返して何もしない。戻り値 false は「このキーを処理しなかった」の意味で、
+  // 呼び出し側はその場合に別の処理（カーソル移動など）を行う。
   describe('navigateUp', () => {
     it('should not navigate if isActive is false', () => {
       const { result } = renderHook(() =>
@@ -134,7 +148,7 @@ describe('useInputHistory', () => {
         result.current.navigateUp();
       });
 
-      expect(mockOnChange).toHaveBeenCalledWith(userMessages[2]); // Last message
+      expect(mockOnChange).toHaveBeenCalledWith(userMessages[2]); // Last message （最新のメッセージ）
     });
 
     it('should store currentQuery as originalQueryBeforeNav on first navigateUp', () => {
@@ -150,13 +164,14 @@ describe('useInputHistory', () => {
       );
 
       act(() => {
-        result.current.navigateUp(); // historyIndex becomes 0
+        result.current.navigateUp(); // historyIndex becomes 0 （historyIndex は 0 になる）
       });
       expect(mockOnChange).toHaveBeenCalledWith(userMessages[2]);
 
       // Navigate down to restore original query
+      // ↓ で移動して元の入力内容を復元する。
       act(() => {
-        result.current.navigateDown(); // historyIndex becomes -1
+        result.current.navigateDown(); // historyIndex becomes -1 （historyIndex は -1 に戻る）
       });
       expect(mockOnChange).toHaveBeenCalledWith(currentQuery);
     });
@@ -173,22 +188,24 @@ describe('useInputHistory', () => {
       );
 
       act(() => {
-        result.current.navigateUp(); // Navigates to 'message 3'
+        result.current.navigateUp(); // Navigates to 'message 3' （'message 3' へ移動）
       });
       expect(mockOnChange).toHaveBeenCalledWith(userMessages[2]);
 
       act(() => {
-        result.current.navigateUp(); // Navigates to 'message 2'
+        result.current.navigateUp(); // Navigates to 'message 2' （'message 2' へ移動）
       });
       expect(mockOnChange).toHaveBeenCalledWith(userMessages[1]);
 
       act(() => {
-        result.current.navigateUp(); // Navigates to 'message 1'
+        result.current.navigateUp(); // Navigates to 'message 1' （'message 1' へ移動）
       });
       expect(mockOnChange).toHaveBeenCalledWith(userMessages[0]);
     });
   });
 
+  // 【補足】↓ キーの処理。履歴をたどっていない状態や無効時は何もしない。
+  // 最新側の端まで戻ると、↑ を押し始める前の入力内容（originalQueryBeforeNav）を復元する。
   describe('navigateDown', () => {
     it('should not navigate if isActive is false', () => {
       const initialProps = {
@@ -212,7 +229,7 @@ describe('useInputHistory', () => {
       act(() => {
         result.current.navigateUp();
       });
-      mockOnChange.mockClear(); // Clear calls from setup
+      mockOnChange.mockClear(); // Clear calls from setup （準備段階での呼び出し記録を消す）
 
       // Set isActive to false for the actual test
       //
@@ -257,13 +274,13 @@ describe('useInputHistory', () => {
       );
 
       act(() => {
-        result.current.navigateUp(); // Navigates to 'message 3', stores 'originalQuery'
+        result.current.navigateUp(); // Navigates to 'message 3', stores 'originalQuery' （'message 3' へ移動し、元の入力を退避）
       });
       expect(mockOnChange).toHaveBeenCalledWith(userMessages[2]);
       mockOnChange.mockClear();
 
       act(() => {
-        result.current.navigateDown(); // Navigates back to original query
+        result.current.navigateDown(); // Navigates back to original query （元の入力内容へ戻る）
       });
       expect(mockOnChange).toHaveBeenCalledWith(originalQuery);
     });

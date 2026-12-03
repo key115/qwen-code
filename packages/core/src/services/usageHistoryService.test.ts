@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: packages/core/src/services/usageHistoryService.ts（利用量履歴サービス）の単体テスト。
+// 検証対象は大きく次のとおり:
+//   1. metricsToUsageRecord: メモリ上の SessionMetrics → usage_record.jsonl に書く UsageSummaryRecord への変換
+//   2. aggregateUsage: レコード群を期間（today/week/month/all）ごとに集計したレポート
+//   3. loadUsageHistory + persistSessionUsage: 実ファイル（一時ディレクトリの ~/.qwen 相当）を使った
+//      書き込み・読み込み・重複排除（issue #4994 の二重計上バグの回帰テストが中心）
+//   4. loadUsageHistoryWithLive: デーモン / Web Shell の未永続化セッションをトランスクリプト（セッション JSONL）
+//      から再生（replay）する処理と、そのキャッシュ・選択的スキャン
+//   5. persistUsageBeforeTranscriptDeletion: セッション削除前に利用量を救済保存する処理（issue #7384）
+//   6. skills 集計と getTimeRangeBounds（ローカル暦日の期間境界）
+// テストは実際のファイルシステム（os.tmpdir() 配下）を使うものが多く、HOME 等を差し替えて
+// 本物のユーザーデータを汚さないようにしている。
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -11,6 +23,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される値を作るための仕組み。
+// vi.mock() はファイル先頭に巻き上げ（hoist）られるため、通常の const をファクトリ内で参照できない。
+// debugMock は「デバッグログが出たか」をテストから検証するために共有している。
 const { debugMock } = vi.hoisted(() => ({ debugMock: vi.fn() }));
 
 // The factory intercepts every `createDebugLogger` caller in this module
@@ -18,6 +33,12 @@ const { debugMock } = vi.hoisted(() => ({ debugMock: vi.fn() }));
 // calls warn/error on the tolerant-parse and read paths. A partial mock turns
 // those into `TypeError: ... is not a function`, so the whole DebugLogger
 // interface has to be here.
+//
+// 日本語
+// このモックのファクトリは usageHistoryService だけでなく、このモジュールグラフ内で
+// `createDebugLogger` を呼ぶすべての箇所に効く。jsonl-utils も独自のロガーを作り、
+// 寛容パース（tolerant-parse）や読み込みの経路で warn/error を呼ぶ。部分的なモックにすると
+// それらが `TypeError: ... is not a function` になるため、DebugLogger インターフェース全体をここに用意する必要がある。
 vi.mock('../utils/debugLogger.js', () => ({
   createDebugLogger: () => ({
     isEnabled: () => false,
@@ -56,7 +77,7 @@ import { UiTelemetryService } from '../telemetry/uiTelemetry.js';
 import type { SessionMetrics, UiEvent } from '../telemetry/uiTelemetry.js';
 import type { UsageSummaryRecord } from './usageHistoryService.js';
 
-/** ToolCallDecision counts: accept, reject, modify, auto-accept. */
+/** ToolCallDecision counts: accept, reject, modify, auto-accept. （ToolCallDecision ごとの件数: accept（承認）、reject（拒否）、modify（修正）、auto-accept（自動承認）の順） */
 const decisions = (
   accept: number,
   reject: number,
@@ -71,6 +92,9 @@ const decisions = (
 
 // SessionMetrics model entry: api [requests, errors, latencyMs], tokens
 // [prompt, candidates, total, cached, thoughts].
+// SessionMetrics のモデル別エントリを作るヘルパー: api は [リクエスト数, エラー数, レイテンシ(ms)]、
+// tokens は [プロンプト, 生成（candidates）, 合計, キャッシュ, 思考（thoughts）] の順で渡す。
+// 【補足】引数の配列分割代入（[a, b] = 配列）で位置引数をまとめ、テストデータを短く書けるようにしている。
 const modelMetrics = (
   [totalRequests, totalErrors, totalLatencyMs]: number[],
   [prompt, candidates, total, cached, thoughts]: number[],
@@ -80,6 +104,9 @@ const modelMetrics = (
   bySource: {},
 });
 
+// 【補足】テスト用の SessionMetrics（UiTelemetryService が持つセッション中の集計値）を作る。
+// 既定値は qwen-max 1 モデル・edit/bash の 2 ツールで、overrides（Partial<SessionMetrics>＝全項目が任意の型）で
+// 一部だけ差し替えられる。`...overrides` のスプレッド構文で後勝ち上書きになる。
 function makeMetrics(overrides?: Partial<SessionMetrics>): SessionMetrics {
   return {
     models: {
@@ -116,7 +143,10 @@ function makeMetrics(overrides?: Partial<SessionMetrics>): SessionMetrics {
   };
 }
 
+// 【補足】metricsToUsageRecord（ここでは toRecord という別名で import）が、メモリ上の SessionMetrics を
+// 永続化用の UsageSummaryRecord に正しく写すかを検証する。ここで値が欠けると /stats やダッシュボードの数値がずれる。
 describe('metricsToUsageRecord', () => {
+  // 【補足】レコード全体のレイテンシ合計が、全モデルの api.totalLatencyMs の和になること。
   it('populates totalLatencyMs from sum of model api.totalLatencyMs', () => {
     const metrics = makeMetrics({
       models: {
@@ -130,6 +160,7 @@ describe('metricsToUsageRecord', () => {
     expect(record.totalLatencyMs).toBe(3500); // 2000 + 1500
   });
 
+  // 【補足】ツール別（byName）の集計に実行時間合計 totalDurationMs が入ること。decisions は永続化しない点も toEqual で確認している。
   it('populates totalDurationMs for each tool in byName', () => {
     const metrics = makeMetrics();
 
@@ -149,6 +180,7 @@ describe('metricsToUsageRecord', () => {
     });
   });
 
+  // 【補足】モデルが 1 つもない場合でもレイテンシは undefined ではなく 0 になること。
   it('sets totalLatencyMs to 0 when no models present', () => {
     const metrics = makeMetrics({ models: {} });
 
@@ -157,6 +189,7 @@ describe('metricsToUsageRecord', () => {
     expect(record.totalLatencyMs).toBe(0);
   });
 
+  // 【補足】既存フィールド（version, sessionId, durationMs = endTime - startTime など）が新フィールド追加後も正しいこと。
   it('preserves existing fields correctly alongside new fields', () => {
     const metrics = makeMetrics();
 
@@ -174,6 +207,7 @@ describe('metricsToUsageRecord', () => {
     expect(record.files.linesRemoved).toBe(10);
   });
 
+  // 【補足】スキル（skills）の利用統計がそのままレコードにコピーされること。
   it('copies SessionMetrics.skills into the persisted record', () => {
     const skills = {
       totalCalls: 3,
@@ -185,16 +219,23 @@ describe('metricsToUsageRecord', () => {
       },
     };
     // A clone, so the expectation cannot share a reference with the input.
+    // 複製（clone）を渡すことで、期待値が入力と同じ参照を共有しないようにする。
+    // 【補足】structuredClone は Node.js 組み込みのディープコピー。同一参照だと実装が入力をそのまま返しても toEqual が通ってしまうため。
     const metrics = makeMetrics({ skills: structuredClone(skills) });
     const record = toRecord('s', '/p', 0, 1000, metrics);
     expect(record.skills).toEqual(skills);
   });
 
+  // 【補足】スキル情報がないメトリクスからは skills フィールド自体を作らないこと（古いレコードとの互換を保つ）。
   it('omits skills when SessionMetrics has none', () => {
     const record = toRecord('s', '/p', 0, 1000, makeMetrics());
     expect(record.skills).toBeUndefined();
   });
 
+  // 【補足】成功したリクエストの実行 ID（execution_id）を、失敗分とは別の配列に保存すること。
+  // 後段の重複排除で「同じ API 呼び出しを二重に数えない」ための識別子として使われる。
+  // UiTelemetryService に api_response（成功）と api_error（失敗）のイベントを流し、
+  // requestExecutionIds は両方、successfulRequestExecutionIds は成功分だけになることを確かめる。
   it('persists successful request identities separately from failures', () => {
     const telemetry = new UiTelemetryService();
     telemetry.addEvent({
@@ -227,6 +268,7 @@ describe('metricsToUsageRecord', () => {
   });
 });
 
+// 【補足】aggregateUsage テスト用の UsageSummaryRecord（永続化レコード）を作るヘルパー。overrides で一部を上書きできる。
 function makeRecord(
   overrides?: Partial<UsageSummaryRecord>,
 ): UsageSummaryRecord {
@@ -265,7 +307,7 @@ function makeRecord(
   };
 }
 
-/** A per-model usage entry with no cached tokens. */
+/** A per-model usage entry with no cached tokens. （キャッシュトークンが 0 のモデル別利用量エントリを作るヘルパー） */
 const modelUsage = (
   requests: number,
   inputTokens: number,
@@ -281,9 +323,13 @@ const modelUsage = (
   totalTokens,
 });
 
+// 【補足】集計レポートの全モデルの totalTokens 合計を返すヘルパー。
+// `ReturnType<typeof aggregateUsage>` は「関数の戻り値の型」を取り出す TypeScript の型演算。
 const totalTokensOf = (report: ReturnType<typeof aggregateUsage>) =>
   Object.values(report.models).reduce((sum, m) => sum + m.totalTokens, 0);
 
+// 【補足】aggregateUsage: 永続化レコードの配列を、指定期間（ここでは 'all'）について 1 つのレポートに集計する関数。
+// /stats 画面やダッシュボードに表示される合計値の正しさ、および古い形式のレコード（新フィールドなし）への後方互換を検証する。
 describe('aggregateUsage', () => {
   it('accumulates totalLatencyMs from records', () => {
     const records = [
@@ -296,6 +342,7 @@ describe('aggregateUsage', () => {
     expect(report.totalLatencyMs).toBe(5000);
   });
 
+  // 【補足】totalLatencyMs を持たない古いレコードは 0 として扱い、NaN にならないこと（後方互換）。
   it('handles records without totalLatencyMs (backward compat)', () => {
     const r1 = makeRecord({ totalLatencyMs: 1500 });
     const r2 = makeRecord({ totalLatencyMs: undefined });
@@ -305,6 +352,7 @@ describe('aggregateUsage', () => {
     expect(report.totalLatencyMs).toBe(1500);
   });
 
+  // 【補足】総リクエスト数は全レコード・全モデルの requests の合計になること。
   it('accumulates totalRequests by summing model requests', () => {
     const records = [
       makeRecord({
@@ -318,13 +366,15 @@ describe('aggregateUsage', () => {
 
     const report = aggregateUsage(records, 'all');
 
+    // 【補足】3 + 2 + 4 = 9 の計算。
     // 3 + 2 + 4 = 9
     expect(report.totalRequests).toBe(9);
   });
 
+  // 【補足】ツール別ランキング（topTools）に、同名ツールの実行時間を合算した totalDurationMs が入ること。
   it('includes totalDurationMs in topTools', () => {
     const records = [
-      makeRecord(), // default tools: edit 1500 ms, bash 800 ms
+      makeRecord(), // default tools: edit 1500 ms, bash 800 ms （既定のツール: edit 1500 ms、bash 800 ms）
       makeRecord({
         tools: {
           totalCalls: 3,
@@ -341,6 +391,7 @@ describe('aggregateUsage', () => {
     const report = aggregateUsage(records, 'all');
 
     // edit: 1500 + 1000
+    // edit: 1500 + 1000（2 レコード分の合算）
     for (const [name, ms] of [
       ['edit', 2500],
       ['bash', 800],
@@ -352,6 +403,7 @@ describe('aggregateUsage', () => {
     }
   });
 
+  // 【補足】totalDurationMs のない古いツール集計は 0 として扱うこと（後方互換）。
   it('handles tools without totalDurationMs (backward compat)', () => {
     const records = [
       makeRecord({
@@ -373,6 +425,7 @@ describe('aggregateUsage', () => {
     expect(editTool!.totalDurationMs).toBe(0);
   });
 
+  // 【補足】レコードが 0 件でも新しいフィールドが undefined ではなく 0 / 空配列になること。
   it('returns zero for all new fields when no records match', () => {
     const report = aggregateUsage([], 'all');
 
@@ -382,7 +435,11 @@ describe('aggregateUsage', () => {
   });
 });
 
-/** Points QWEN_HOME at a fresh temp dir for each case; returns its getter. */
+/** Points QWEN_HOME at a fresh temp dir for each case; returns its getter. （各テストケースごとに QWEN_HOME を新しい一時ディレクトリへ向け、そのパスを返すゲッターを返す） */
+// 【補足】QWEN_HOME は Storage（packages/core/src/config/storage.ts）が ~/.qwen の代わりに参照する環境変数。
+// describe ブロック内で呼ぶと beforeEach/afterEach が登録され、テストごとに独立した ~/.qwen 相当を用意・削除する。
+// これにより本物の ~/.qwen/usage_record.jsonl を汚さず、テスト間の状態の持ち越しも防ぐ。
+// 戻り値を関数（ゲッター）にしているのは、tmpHome が beforeEach の実行時に初めて決まるため。
 function useTempQwenHome(prefix: string) {
   let tmpHome: string;
   let originalQwenHome: string | undefined;
@@ -403,6 +460,7 @@ function useTempQwenHome(prefix: string) {
   return () => tmpHome;
 }
 
+// 【補足】usagePath: テスト中の usage_record.jsonl のパス。usageLines: その中身を 1 行 = 1 レコードの配列で返す。
 const usagePath = () =>
   path.join(process.env['QWEN_HOME']!, 'usage_record.jsonl');
 const usageLines = () =>
@@ -411,6 +469,13 @@ const usageLines = () =>
 // Writes $QWEN_HOME/projects/<project>/chats/<sessionId>.jsonl: a user turn
 // at 00:00 of `day`, an api_response telemetry event worth `tokens` at 00:01
 // (when given), and an assistant turn at 00:02 (when `assistant`).
+//
+// 日本語
+// $QWEN_HOME/projects/<project>/chats/<sessionId>.jsonl（セッションのトランスクリプト）を書き出す:
+// `day` の 00:00 にユーザー発話、（tokens 指定時）00:01 に `tokens` 分の api_response テレメトリイベント、
+// （assistant 指定時）00:02 にアシスタント応答を置く。
+// 【補足】ui_telemetry サブタイプの system レコードは、デーモン / Web Shell セッションの利用量を
+// 後から再構築（rebuild / replay）するための元データ。トークンは入力 60%・出力 30%・思考 10% に配分する。
 function writeTranscript(
   project: string,
   sessionId: string,
@@ -487,6 +552,9 @@ function writeTranscript(
   return filePath;
 }
 
+// 【補足】SessionService が実際に使うトランスクリプトのパス（cwd から算出されるプロジェクトディレクトリ名）に
+// 合わせて writeTranscript を呼ぶラッパー。本番と同じパス規則でファイルを置くために使う。
+// `Omit<型, 'cwd'>` は指定キーを除いた型を作る TypeScript のユーティリティ型。
 function writeSessionTranscript(
   cwd: string,
   sessionId: string,
@@ -502,6 +570,9 @@ function writeSessionTranscript(
   );
 }
 
+// 【補足】既存のトランスクリプトに api_response（成功した API 応答）のテレメトリ行を 1 行追記するヘルパー。
+// executionId はリクエスト単位の識別子で、重複排除のキーとして使われる。戻り値は追記したイベント
+// （UiTelemetryService に同じイベントを流して「ライブ側」の数値と比較するためなどに使う）。
 function appendNativeResponse(
   filePath: string,
   sessionId: string,
@@ -539,6 +610,10 @@ function appendNativeResponse(
   return event;
 }
 
+// 【補足】既存のトランスクリプトに tool_call（edit ツール呼び出し）のテレメトリ行を追記するヘルパー。
+// metadata の model_added_lines / model_removed_lines が「変更行数」の集計元になる。
+// outerTimestamp でレコード外側の timestamp とイベント内の event.timestamp をずらせるのは、
+// どちらの時刻で期間判定するかを検証するため。
 function appendNativeToolCall(
   filePath: string,
   sessionId: string,
@@ -577,12 +652,24 @@ function appendNativeToolCall(
 // Regression coverage for issue #4994: opening /stats during the first-ever
 // turn followed by /clear or process exit used to write the same sessionId
 // twice into usage_record.jsonl, permanently inflating every aggregate 2x.
+//
+// 日本語
+// issue #4994 の回帰テスト: 初めてのターン中に /stats を開き、その後 /clear またはプロセス終了をすると、
+// 同じ sessionId が usage_record.jsonl に 2 回書かれ、すべての集計値が恒久的に 2 倍になっていた。
+// 【補足】原因は「/stats を開いたときのトランスクリプトからの再構築結果の書き込み」と
+// 「セッション終了時の persistSessionUsage による書き込み」の両方が同じセッションを記録したこと。
+// この describe はそれ以降に追加された多数の重複排除ルール（実行 ID・出自（provenance）・時間窓など）の
+// テストもまとめて含む、このファイルで最大のブロック。
 describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () => {
+  // 【補足】useTempQwenHome により、各 it ごとに空の一時 ~/.qwen が用意される。
+  // debugMock はテストごとにリセットし、特定のデバッグログが出たかを個別に検証できるようにする。
   useTempQwenHome('qwen-usage-history-');
   beforeEach(() => {
     debugMock.mockClear();
   });
 
+  // 【補足】repro-project 用のトランスクリプト（2026-06-11 の 1 ターン + 指定トークンの API 応答）を置くヘルパー。
+  // 「/stats を開いたときにトランスクリプトから再構築される」セッションを模擬する。
   const plantChatJsonl = (sessionId: string, tokens: number) =>
     writeTranscript('repro-project', sessionId, {
       cwd: '/repro/project',
@@ -593,6 +680,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     });
 
   // What /clear or process exit writes for the planted 1600-token session.
+  // /clear またはプロセス終了時に、上で仕込んだ 1600 トークンのセッションについて書き込まれる内容。
+  // 【補足】本番では packages/cli/src/utils/usage-persistence.ts がセッション終了時に persistSessionUsage を呼ぶ。
   const persistLive = (sessionId: string, tokens = 1600) =>
     persistSessionUsage({
       sessionId,
@@ -618,8 +707,10 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       },
     });
 
+  // 【補足】読み込み側の防御: 修正前のバグで既に重複行が入ったファイルでも、同じ sessionId は 1 件にまとめる（後勝ち）。
   it('read-side: dedups duplicate sessionId records already on disk (last-wins)', async () => {
     // A usage_record.jsonl already corrupted by the pre-fix bug.
+    // 修正前のバグで既に壊れてしまった usage_record.jsonl を再現する。
     seedPersisted([
       persistedRec('sess-dup-1', 1000, true),
       persistedRec('sess-dup-1', 1600, true),
@@ -629,27 +720,34 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
 
     expect(records).toHaveLength(1);
     // Last-wins: the second record (1600 tokens) survives.
+    // 後勝ち（last-wins）: 2 番目のレコード（1600 トークン）が残る。
     expect(records[0]!.models['qwen-max']!.totalTokens).toBe(1600);
 
     const report = aggregateUsage(records, 'all');
     expect(report.sessionCount).toBe(1);
   });
 
+  // 【補足】書き込み側の修正: /stats を開いたとき、実行中セッション（skipSessionInRebuild として sessionId を渡す）は
+  // 再構築結果を表示には使っても usage_record.jsonl には書かないこと。書くと終了時の書き込みと二重になる。
   it('write-side: rebuildFromSessionJsonl skips the in-progress session when skipSessionInRebuild is passed', async () => {
     const sessionId = 'sess-in-progress';
     plantChatJsonl(sessionId, 1600);
 
     // First /stats open during the live session.
+    // ライブセッション中に初めて /stats を開く。
     const first = await loadUsageHistory(sessionId);
     expect(first).toHaveLength(1);
     // Critically: the file must NOT contain the in-progress session.
+    // 重要: ファイルには実行中のセッションが含まれていてはならない。
     expect(fs.existsSync(usagePath())).toBe(false);
 
     // /clear or process exit writes the authoritative record exactly once.
+    // /clear またはプロセス終了で、正式な（authoritative）レコードがちょうど 1 回書かれる。
     persistLive(sessionId);
     expect(usageLines()).toHaveLength(1);
 
     // Subsequent /stats open after session end aggregates exactly one record.
+    // セッション終了後に再度 /stats を開くと、ちょうど 1 レコードとして集計される。
     const second = await loadUsageHistory();
     expect(second).toHaveLength(1);
     const report = aggregateUsage(second, 'all');
@@ -657,12 +755,15 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(report)).toBe(1600);
   });
 
+  // 【補足】persistRebuild: false（読み取り専用モード）では再構築しても usage_record.jsonl を書かないこと。
   it('read-only: persistRebuild:false rebuilds without writing usage_record.jsonl', async () => {
     const sessionId = 'sess-readonly';
     plantChatJsonl(sessionId, 1600);
 
     // The daemon dashboard loads read-only: it rebuilds + returns data but must
     // not write to ~/.qwen on a GET.
+    // デーモンのダッシュボードは読み取り専用で読み込む: 再構築してデータは返すが、
+    // GET リクエストで ~/.qwen に書き込んではならない。
     const records = await loadUsageHistory(undefined, {
       persistRebuild: false,
     });
@@ -671,15 +772,20 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(fs.existsSync(usagePath())).toBe(false);
 
     // The default (persisting) load still migrates the rebuilt records to disk.
+    // 既定（永続化あり）の読み込みでは、再構築したレコードを従来どおりディスクへ移行（書き込み）する。
     await loadUsageHistory();
     expect(fs.existsSync(usagePath())).toBe(true);
   });
 
+  // 【補足】chats ディレクトリにある `<id>.ledger.jsonl`（プロンプト台帳のサイドカーファイル）を
+  // トランスクリプトとして数えないこと。数えると存在しないセッションが 1 件増えてしまう。
   it('rebuild excludes the prompt ledger sidecar from transcript enumeration', async () => {
     plantChatJsonl('sess-real', 1600);
     // The ledger sidecar shares the chats dir and ends in `.jsonl`; a
     // summarizable transcript renamed to the sidecar name would surface as a
     // second session if it were ingested.
+    // 台帳のサイドカーは chats ディレクトリを共有し、拡張子も `.jsonl` で終わる。要約可能なトランスクリプトを
+    // サイドカー名にリネームしたものが取り込まれると、2 つ目のセッションとして現れてしまう。
     fs.renameSync(
       plantChatJsonl('sess-ghost', 800),
       planted('sess-real.ledger'),
@@ -692,17 +798,21 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.sessionId).toBe('sess-real');
   });
 
+  // 【補足】issue #4994 の再現手順そのもの（/stats → /clear → /stats）を通しで実行し、セッション数 1・トークン 1600 を確認する E2E 的テスト。
   it('end-to-end: /stats during first turn + /clear must not 2x the session', async () => {
     const sessionId = 'sess-e2e';
     plantChatJsonl(sessionId, 1600);
 
     // Step 1: open /stats (first time) during the live session.
+    // 手順 1: ライブセッション中に（初めて）/stats を開く。
     await loadUsageHistory(sessionId);
 
     // Step 2: /clear or exit.
+    // 手順 2: /clear または終了。
     persistLive(sessionId);
 
     // Step 3: re-open /stats.
+    // 手順 3: /stats を再度開く。
     const records = await loadUsageHistory();
     const report = aggregateUsage(records, 'all');
 
@@ -715,6 +825,15 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
   // persisted history with a replay of recent transcripts so daemon / Web Shell
   // and in-progress sessions — which only the TUI /clear path ever persists —
   // are counted. See issue: Web Shell "today" undercounted ~20x.
+  //
+  // 日本語
+  // loadUsageHistoryWithLive: デーモンの利用量ダッシュボード用ローダー。loadUsageHistory
+  // （永続化ファイルが空でなければその内容をそのまま使う）と違い、永続化済みの履歴と直近のトランスクリプトの
+  // 再生結果を結合（union）する。これにより、TUI の /clear 経路でしか永続化されないデーモン / Web Shell の
+  // セッションや実行中のセッションも数えられる。関連 issue: Web Shell の「today」が約 20 分の 1 に過少計上されていた。
+  // 【補足】以下は、この describe 内で共有するヘルパー関数群:
+  //   planted: repro-project のトランスクリプトのパス / seedPersisted: usage_record.jsonl を指定レコードで初期化
+  //   persistedRec: 永続化済みレコードを作る / ageTranscript: トランスクリプトの mtime を 100 日前にする
   function planted(sessionId: string): string {
     return path.join(
       process.env['QWEN_HOME']!,
@@ -732,6 +851,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
   }
   // `split` spreads the tokens 60/30/10 over input/output/thoughts instead of
   // all to input.
+  // `split` を指定すると、トークンをすべて入力に入れる代わりに入力/出力/思考へ 60/30/10 で配分する。
   function persistedRec(sessionId: string, totalTokens: number, split = false) {
     const [input, output, thoughts] = split
       ? [totalTokens * 0.6, totalTokens * 0.3, totalTokens * 0.1]
@@ -751,15 +871,21 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       files: { linesAdded: 0, linesRemoved: 0 },
     };
   }
-  /** Ages a planted transcript well past the default trailing window. */
+  /** Ages a planted transcript well past the default trailing window. （仕込んだトランスクリプトの更新時刻を、既定の直近窓（trailing window）よりずっと古くする） */
+  // 【補足】fs.utimesSync で mtime（更新時刻、秒単位）を書き換える。再生対象はファイルの mtime で絞り込まれるため、
+  // 「窓の外の古いトランスクリプト」を作るのに使う。
   function ageTranscript(sessionId: string) {
     const stale = Date.now() - 100 * 24 * 60 * 60 * 1000;
     fs.utimesSync(planted(sessionId), stale / 1000, stale / 1000);
   }
 
+  // 【補足】ダッシュボード用ローダーが、永続化済みレコードと「一度も永続化されていない」デーモンセッションの両方を返すこと。
+  // また読み取り専用なので usage_record.jsonl は変わらないこと。
   it('withLive: unions a never-persisted (daemon) session with the persisted history', async () => {
     // Persisted: a finalized TUI session. Transcript-only: a daemon / Web Shell
     // session that /clear never wrote to usage_record.jsonl.
+    // 永続化済み: 終了済みの TUI セッション。トランスクリプトのみ: /clear が一度も usage_record.jsonl に
+    // 書かなかったデーモン / Web Shell のセッション。
     seedPersisted([persistedRec('sess-persisted', 1000)]);
     plantChatJsonl('sess-daemon', 1600);
 
@@ -768,14 +894,18 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(ids).toEqual(['sess-daemon', 'sess-persisted']);
 
     // 1000 persisted + 1600 replayed from the daemon transcript.
+    // 永続化分 1000 + デーモンのトランスクリプトから再生した 1600。
     expect(totalTokensOf(aggregateUsage(merged, 'all'))).toBe(2600);
 
     // Read-only: the persisted file must still hold only the original record.
+    // 読み取り専用: 永続化ファイルは元のレコードだけを保持していなければならない。
     expect(usageLines()).toHaveLength(1);
   });
 
+  // 【補足】同じセッションが永続化レコードとトランスクリプトの両方にある場合、二重計上せず永続化側（1000）を採用すること。
   it('withLive: a persisted session with a live transcript is not double-counted (persisted wins)', async () => {
     // Same project and sessionId in both sources must keep the persisted value.
+    // 同じプロジェクト・同じ sessionId が両方のソースにあるなら、永続化された値を残さなければならない。
     seedPersisted([
       { ...persistedRec('sess-both', 1000), project: '/repro/project' },
     ]);
@@ -787,6 +917,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(merged[0]!.models['qwen-max']!.totalTokens).toBe(1000);
   });
 
+  // 【補足】実行単位（runScoped）レコードが、トランスクリプトの期間と重ならない後の実行だけを表す場合、
+  // それ以前のトランスクリプト分（再構築レコード）も捨てずに両方数えること（1000 + 200）。
   it('withLive: preserves a prior transcript beside a disjoint run-scoped record', async () => {
     const sessionId = 'sess-transcript-and-later-run';
     plantChatJsonl(sessionId, 1000);
@@ -800,6 +932,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(merged, 'all'))).toBe(1200);
   });
 
+  // 【補足】既知プロジェクトの runScoped レコードがあっても、別プロジェクトにある未永続化のデーモンセッションを
+  // 見落とさずに探索（discover）すること。結果は 3 レコード・合計 1700 トークン。
   it('discovers never-persisted daemon usage beyond a known run project', async () => {
     const knownSession = 'known-project-session';
     const daemonSession = 'other-project-daemon';
@@ -848,6 +982,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(usageLines()).toHaveLength(1);
   });
 
+  // 【補足】loadUsageHistory（/stats 用）は、runScoped レコードを持つ既知セッションのトランスクリプトだけを
+  // 再構築し、他の未永続化セッション（ここでは 777 トークン分）を勝手に探索しないこと。
   it('loadUsageHistory: rebuilds only known run-scoped transcripts without discovering other sessions', async () => {
     const sessionId = 'sess-known-run-history';
     plantChatJsonl(sessionId, 1000);
@@ -863,9 +999,14 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(1200);
     // A boundary-limited supplement is in-memory, not another authoritative
     // full-session snapshot to append on disk.
+    // 境界で制限された補完分（supplement）はメモリ上のものであり、ディスクに追記すべき
+    // もう 1 つの正式な「セッション全体のスナップショット」ではない。
     expect(usageLines()).toHaveLength(1);
   });
 
+  // 【補足】レコードの project パスから SessionService で算出した「検証済みのトランスクリプトパス」を直接開き、
+  // projects ディレクトリ全体の列挙（readdirSync）をしないこと。2 回読んでもファイルを開くのは 1 回（キャッシュが効く）であることも確認する。
+  // 【補足】vi.spyOn は本物の関数を呼びつつ呼び出しを記録するスパイ。finally で mockRestore して他テストへ影響させない。
   it('uses verified project paths for scoped reads without discovering other sessions', async () => {
     const sessionId = 'known-project-run';
     const project = process.cwd();
@@ -902,6 +1043,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       ).toHaveLength(1);
       expect(directorySpy).not.toHaveBeenCalledWith(projectsDir);
       // A different caller root does not disqualify durable metadata paths.
+      // 呼び出し側のルート（projectRoot）が違っても、永続化されたメタデータ由来のパスは無効にならない。
       const mismatch = await loadUsageHistory(undefined, {
         projectRoot: path.join(project, 'another-workspace'),
       });
@@ -917,6 +1059,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(usageLines()).toHaveLength(1);
   });
 
+  // 【補足】複数プロジェクトの runScoped レコードがある場合も、各プロジェクトの検証済みパスをすべて使い、
+  // 一覧にないプロジェクト（unlisted）のトランスクリプトは読まないこと。
   it('uses every verified project path for multi-project scoped reads', async () => {
     const start = Date.parse('2026-06-12T00:00:00Z');
     const fixtures = [
@@ -980,6 +1124,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(usageLines()).toHaveLength(2);
   });
 
+  // 【補足】loadUsageHistory に実行中 sessionId を渡した場合、検証済みパスにないその「未マップの」セッションも
+  // 探索で見つけて含めること（この場合は projects ディレクトリの列挙が必要になる）。一覧にない別セッションは含めない。
   it('discovers an unmapped session beside a verified project path', async () => {
     const start = Date.parse('2026-06-12T00:00:00Z');
     const resolvedProject = '/resolved/project';
@@ -1055,6 +1201,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(usageLines()).toHaveLength(1);
   });
 
+  // 【補足】同じ sessionId が複数プロジェクトに存在する（曖昧な）場合、パスを 1 つに決められないので探索に戻り、
+  // プロジェクトごとに別レコードとして数えること（1000 + 2000 + 200×2 = 3400）。
   it('retains discovery and distinct project records for ambiguous ids', async () => {
     const sessionId = 'ambiguous-scoped-session';
     const start = Date.parse('2026-06-12T00:00:00Z');
@@ -1093,6 +1241,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】同じ sessionId でもプロジェクトが異なれば別セッションとして両方残すこと（project + sessionId がキー）。
+  // 【補足】`as const` で配列をタプル（各要素の型が固定された読み取り専用配列）として扱い、分割代入の型を保つ。
   it('withLive preserves equal session ids belonging to distinct projects', async () => {
     const sessionId = '11111111-1111-4111-8111-111111111111';
     for (const [project, tokens, executionId] of [
@@ -1128,6 +1278,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(300);
   });
 
+  // 【補足】再利用された sessionId で、runScoped レコードが覆う時間窓はプロジェクトごとに判定すること。
+  // プロジェクト a の実行窓（00:10〜00:20）の外にある 00:30 の応答は「補完分（transcriptSupplement）」として a に計上される。
   it('withLive scopes replay windows by project for a reused session id', async () => {
     const sessionId = '11111111-1111-4111-8111-111111111111';
     const at = (time: string) => Date.parse(`2026-06-11T${time}:00.000Z`);
@@ -1170,6 +1322,9 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(800);
   });
 
+  // 【補足】永続化レコードで既にカバー済みのトランスクリプトは、初回に 1 度だけ開いて検証し、以後は stat（サイズ・更新時刻）
+  // だけでキャッシュを再利用すること。追記されたら再度開いて差分を反映する（open 回数 1 → 2）。
+  // getTranscriptScope は読み込み結果に付随する「どのトランスクリプトパスを参照したか」のメタデータを返す。
   it('withLive validates covered transcripts once before reusing metadata', async () => {
     const sessionId = 'covered-transcript';
     const project = '/repro/project';
@@ -1240,6 +1395,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】カバー済みトランスクリプトのキャッシュが、繰り返し読み込みで「有効→無効→有効…」と振動せず温まったままであること（open は 1 回）。
   it('keeps covered transcript cache warm across repeated loads without oscillating', async () => {
     const sessionId = 'covered-no-oscillation';
     const project = '/repro/oscillation';
@@ -1286,6 +1442,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】プロジェクトパスをディレクトリ名に変換（サニタイズ）すると '/work/a_b' と '/work/a-b' が衝突しうる。
+  // その場合でも窓内の別プロジェクトのトランスクリプトを捨てず、またキャッシュを汚染しないこと。
   it('does not discard an in-window sibling project or poison cache on sanitized dir collisions', async () => {
     const sessionId = 'sanitized-collision';
     const persistedProject = '/work/a_b';
@@ -1315,6 +1473,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ]);
 
     // In-window active transcript belongs to /work/a-b and must not be dropped.
+    // 窓内のアクティブなトランスクリプトは /work/a-b に属し、捨ててはならない。
     const inWindow = await loadUsageHistoryWithLive();
     expect(
       inWindow.find((record) => record.project === liveProject),
@@ -1323,6 +1482,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
 
     // When aged outside the trailing window, a rejected supplemental exemption
     // must not poison a subsequent unbounded (sinceMs: 0) read.
+    // 直近窓の外まで古くなったとき、補完としての例外扱いが却下されたことが、続く無制限（sinceMs: 0）の
+    // 読み込みを汚染（キャッシュに誤った結果を残す）してはならない。
     _resetReplayCacheForTest();
     const oldTime = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
     fs.utimesSync(filePath, oldTime, oldTime);
@@ -1337,6 +1498,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(unbounded, 'all'))).toBe(600);
   });
 
+  // 【補足】tools / files / skills.byName が欠けた壊れた重複レコードでも、重複排除が例外を投げず、空の値で補完すること。
+  // 【補足】`as unknown as 型` は型チェックを強制的に通す二段キャスト（Java の無検査キャストに近い）。壊れたデータの再現に使う。
   it('handles duplicate identified records missing tools, files, or skills.byName without throwing', () => {
     const corrupt = {
       ...persistedRec('corrupt-dup', 100),
@@ -1363,6 +1526,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(history[0]?.files).toEqual({ linesAdded: 0, linesRemoved: 0 });
   });
 
+  // 【補足】内部関数 rebuildCoversRun（再構築が実行レコードを包含するかの判定）で、どちらかに models がなくても例外を投げないこと。
   it('does not throw in rebuildCoversRun when either a run or rebuild omits models', () => {
     const base = persistedRec('missing-models-cover', 100);
     const runWithoutModels = {
@@ -1399,6 +1563,9 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     );
   });
 
+  // 【補足】beforeMs（この時刻より前だけを数える打ち切り）で作られた「途中までの」キャッシュを、後の無制限の読み込みが
+  // 「ファイル全体をカバー済み」と誤解して新しい活動（00:05 の 500 トークン）を読み飛ばさないこと。
+  // Phase 1.5 は rebuildFromSessionJsonl 内の、永続化済みレコードでカバー済みのファイルを省く段階。
   it('does not let a beforeMs-truncated cache entry cause Phase 1.5 to skip newer transcript activity', async () => {
     const sessionId = 'truncated-cache-no-skip';
     const project = '/repro/truncated-cache';
@@ -1433,6 +1600,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ]);
 
     // Step 1: bounded load populates the shared cache with a beforeMs-truncated summary.
+    // 手順 1: 範囲を限定した読み込みが、beforeMs で打ち切った要約を共有キャッシュに入れる。
     await loadUsageHistory(sessionId, {
       projectRoot: project,
       beforeMsBySession: new Map([
@@ -1441,10 +1609,13 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     });
 
     // Step 2: unbounded live load must not treat the truncated cache as covering the file.
+    // 手順 2: 無制限のライブ読み込みは、打ち切られたキャッシュをファイル全体をカバーするものとして扱ってはならない。
     const live = await loadUsageHistoryWithLive({ sinceMs: 0 });
     expect(totalTokensOf(aggregateUsage(live, 'all'))).toBe(600);
   });
 
+  // 【補足】行の並び順と時刻が逆転している（末尾行 00:02 より前の行に 00:05 のイベントがある）トランスクリプトでは、
+  // 末尾行の時刻だけを見て「無制限キャッシュを beforeMs 用に流用できる」と判断せず、ファイルを読み直して正しく 0 にすること。
   it('does not reuse an unbounded cache for beforeMs when an inner event is later than the tail row', async () => {
     const sessionId = 'out-of-order-before-ms';
     const project = '/repro/out-of-order';
@@ -1503,6 +1674,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
 
     // Seed an unrelated persisted record so loadUsageHistory runs in scoped
     // (useCache = true) mode and actually exercises the replay cache guard.
+    // 無関係な永続化レコードを置いて、loadUsageHistory をスコープ限定（useCache = true）モードで動かし、
+    // 再生キャッシュのガード処理を実際に通るようにする。
     seedPersisted([persistedRec('unrelated-cache-base', 10)]);
     const openSpy = vi.spyOn(fs.promises, 'open');
     try {
@@ -1522,16 +1695,21 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】永続化済みのベースがある場合は直近窓（35 日）が有効になり、古い未永続化トランスクリプトは再生しない。
+  // sinceMs: 0（無制限）を指定すれば含まれる。
   it('withLive: with a persisted base, the trailing window excludes stale transcripts (sinceMs:0 includes them)', async () => {
     // A persisted base means the window engages (old days come from the file).
+    // 永続化済みのベースがあるということは窓が有効になる（古い日付の分はファイルから得られる）ということ。
     seedPersisted([persistedRec('sess-persisted', 500)]);
     plantChatJsonl('sess-old', 1600);
     ageTranscript('sess-old');
 
     // Default window: the stale, never-persisted transcript is not replayed.
+    // 既定の窓: 古くて一度も永続化されていないトランスクリプトは再生されない。
     const windowed = await loadUsageHistoryWithLive();
     expect(windowed.map((r) => r.sessionId)).toEqual(['sess-persisted']);
     // An unbounded window picks it back up alongside the persisted record.
+    // 無制限の窓なら、永続化レコードと並んで再び拾われる。
     const all = await loadUsageHistoryWithLive({ sinceMs: 0 });
     expect(all.map((r) => r.sessionId).sort()).toEqual([
       'sess-old',
@@ -1539,9 +1717,11 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ]);
   });
 
+  // 【補足】永続化ファイルがない場合は窓で切り捨てると古い履歴が丸ごと消えるため、全履歴を再生すること。
   it('withLive: with no persisted base, replays full history (no silent trailing-window truncation)', async () => {
     // No usage_record.jsonl: nothing else covers old history, so an old
     // transcript must still be replayed rather than truncated by the window.
+    // usage_record.jsonl がない: 古い履歴を補うものが他にないので、古いトランスクリプトも窓で切り捨てず再生しなければならない。
     plantChatJsonl('sess-old', 1600);
     ageTranscript('sess-old');
 
@@ -1549,6 +1729,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(merged.map((r) => r.sessionId)).toEqual(['sess-old']);
   });
 
+  // 【補足】ダッシュボード用ローダーはどんな場合も usage_record.jsonl を作成・書き込みしないこと。
   it('withLive: read-only rebuild — never writes usage_record.jsonl', async () => {
     plantChatJsonl('sess-daemon-only', 1600);
 
@@ -1557,8 +1738,10 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(fs.existsSync(usagePath())).toBe(false);
   });
 
+  // 【補足】トランスクリプトが何もないときは永続化レコードをそのまま返すこと。
   it('withLive: all sessions persisted (empty rebuild) returns the persisted records as-is', async () => {
     // Common case: no live transcripts at all, only the persisted file.
+    // よくあるケース: ライブのトランスクリプトはなく、永続化ファイルだけがある。
     seedPersisted([persistedRec('sess-only', 500)]);
 
     const merged = await loadUsageHistoryWithLive();
@@ -1567,9 +1750,12 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(merged[0]!.models['qwen-max']!.totalTokens).toBe(500);
   });
 
+  // 【補足】usage_record.jsonl が壊れていても、トランスクリプトの全再生にフォールバックしてデーモンのセッションを返すこと。
   it('withLive: a corrupt usage_record.jsonl falls back to a full transcript replay', async () => {
     // No usable persisted base (garbage file) — the loader must still surface
     // the daemon transcript rather than returning nothing.
+    // 使える永続化ベースがない（中身がゴミのファイル）場合でも、ローダーは何も返さないのではなく
+    // デーモンのトランスクリプトを表に出さなければならない。
     fs.writeFileSync(usagePath(), '{ this is not valid json\nalso broken}\n');
     plantChatJsonl('sess-daemon', 1600);
 
@@ -1578,11 +1764,16 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     // The garbage lines must be recovered by the tolerant JSONL parse, not by
     // loadUsageHistoryWithLive's catch-all: a throwing `jsonl.read` would reach
     // that catch and log here, hiding the regression behind a green test.
+    // ゴミ行は loadUsageHistoryWithLive の包括的 catch ではなく、寛容な JSONL パースで回復されなければならない:
+    // `jsonl.read` が例外を投げるとその catch に到達してここでログを出すので、テストが緑のまま回帰を隠してしまう。
     expect(debugMock).not.toHaveBeenCalledWith(
       expect.stringContaining('failed to read usage file'),
     );
   });
 
+  // 【補足】FIFO（名前付きパイプ）や壊れたシンボリックリンクのような通常ファイル以外のエントリは、読まずにスキップしてログを出すこと。
+  // FIFO を open すると書き手が現れるまでブロックしてしまうため、事前の stat で弾く必要がある。
+  // it.skipIf(条件) は条件が真のとき（ここでは Windows）テストをスキップする vitest の機能。
   it.skipIf(process.platform === 'win32')(
     'withLive: skips and logs non-regular transcript entries',
     async () => {
@@ -1592,6 +1783,12 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       // Phase 1 — see 'settles and skips a FIFO swapped in after the Phase-1
       // stat'. Observed in the wild from a test-suite leftover. The mkfifo call
       // is skipped on Windows, matching storage.test.ts.
+      //
+      // 日本語
+      // Phase 1 の statSync が、読み込み前にこの FIFO を拒否する。下で検証するログがそのスキップを固定する。
+      // ここでは statSync をモックしていないので、open には到達しない。fd（ファイルディスクリプタ）レベルの isFile() 再確認は、
+      // Phase 1 の「後で」すり替えられたファイルを扱う — 'settles and skips a FIFO swapped in after the Phase-1 stat' を参照。
+      // 実際にテストスイートの残骸として観測されたケース。mkfifo の呼び出しは storage.test.ts と同様に Windows ではスキップする。
       plantChatJsonl('sess-real', 1600);
       const fifoPath = planted('sess-fifo');
       const mkfifo = spawnSync('mkfifo', [fifoPath], { stdio: 'inherit' });
@@ -1615,7 +1812,10 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     },
   );
 
-  /** A run-scoped record covering [startMs, endMs]. */
+  /** A run-scoped record covering [startMs, endMs]. （[startMs, endMs] の期間をカバーする実行単位（run-scoped）のレコード） */
+  // 【補足】runScoped: true のレコードは「セッション全体の累積」ではなく「1 回の実行（プロセス起動〜終了）分」の利用量を表す。
+  // 同じセッションの複数実行分は合算され、トランスクリプト再構築分とは時間窓で重複を判定する。
+  // 【補足】const の関数だが、前の it から参照しても問題ない（it のコールバックは describe 本体の評価後に実行されるため）。
   const runRec = (
     sessionId: string,
     totalTokens: number,
@@ -1629,9 +1829,12 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     runScoped: true,
   });
 
+  // 【補足】以下のテストで使う時刻定数: DAY は 1 日のミリ秒、t0 は基準日時（2026-06-01 UTC）。
   const DAY = 24 * 60 * 60 * 1000;
   const t0 = Date.parse('2026-06-01T00:00:00Z');
 
+  // 【補足】loadUsageHistory に現在の sessionId を渡すと、それ以外の古いセッションは再構築して永続化（移行）し、
+  // 現在のセッションだけは永続化対象から外すこと。
   it('migrates older sessions before excluding the current session from durable writes', async () => {
     plantChatJsonl('older-session', 1000);
 
@@ -1644,6 +1847,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(usageLines()).toHaveLength(1);
   });
 
+  // 【補足】同じ sessionId の runScoped レコードがプロジェクト A にしかなくても、トランスクリプトのヘッダーに書かれた実際の
+  // プロジェクト（B）で判定し、A の実行窓で B のトランスクリプトを除外しないこと（200 + 300 = 500）。
   it('uses actual header projects before applying cold candidate windows', async () => {
     const sessionId = 'cold-candidate-two-projects';
     const projectA = '/cold-candidate/project-a';
@@ -1675,6 +1880,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).toBe(300);
   });
 
+  // 【補足】qwenHomeDir で明示的に指定したランタイムルートの usage_record.jsonl だけを読み、環境変数 QWEN_HOME 側は読まないこと。
+  // デーモンが複数ランタイムを扱うとき、選択中のランタイムのデータだけを返すために必要。
   it('loads persisted usage from the explicitly selected runtime root', async () => {
     seedPersisted([persistedRec('ambient-only', 100)]);
     const explicitRoot = path.join(
@@ -1695,6 +1902,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ]);
   });
 
+  // 【補足】永続化レコードの時刻が非有限値（NaN など）の場合、そのレコードを「未来の実行が所有する」とみなして
+  // トランスクリプト側の利用量を除外してはならないこと。readAt は「読み取り時刻（現在時刻の代わり）」を固定するオプション。
   it('does not assign future ownership to a non-finite persisted clock', async () => {
     const sessionId = 'malformed-future-clock';
     const project = '/malformed/future-clock';
@@ -1738,6 +1947,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】sessionId や project が文字列でない（toString/valueOf が null の悪意あるオブジェクト等）壊れたレコードがあっても、
+  // 例外で全体が失敗せず、正常なレコードだけが履歴・ダッシュボードに出ること（usage-dashboard-service.ts の経路も含む）。
   it('isolates malformed persisted owner identities from valid history', async () => {
     const valid = { ...persistedRec('valid-owner', 100), project: '/valid' };
     const malformedOwner = { toString: null, valueOf: null };
@@ -1766,6 +1977,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).toMatchObject({ totalTokens: 100, requests: 1 });
   });
 
+  // 【補足】timestamp が読み取り時刻より未来の累積スナップショット（ended/future の境界をまたぐ）でも、最新のもの（1600）を 1 件だけ残すこと。
+  // vi.useFakeTimers({ toFake: ['Date'] }) で Date だけを偽の時刻にし、集計時の「現在」を制御している。
   it('keeps the latest cumulative snapshot across the ended/future partition', async () => {
     const now = Date.now();
     seedPersisted([
@@ -1798,6 +2011,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】モデル別メトリクスが null のレコードは同一性の証拠として不完全なので、identifiedConsumptionKey が undefined を返すこと。
   it('treats null model metrics as incomplete identity evidence', () => {
     const malformed = {
       ...persistedRec('null-model-metrics', 100),
@@ -1807,6 +2021,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(identifiedConsumptionKey(malformed)).toBeUndefined();
   });
 
+  // 【補足】project を持たない古いレコードがあっても、トランスクリプトの索引付けをスキップするだけで、他の正常なレコードは読めること。
   it('skips transcript indexing when a legacy record has no project', async () => {
     seedPersisted([
       {
@@ -1828,6 +2043,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).toMatchObject({ models: { 'qwen-max': { totalTokens: 200 } } });
   });
 
+  // 【補足】読み込み処理の途中で現在時刻（Date.now）がレコードの timestamp をまたいでも、「終了済み / 未来」の分類が
+  // 途中で変わらず 1 回の判定で一貫すること（Date.now をスパイして呼び出しごとに戻り値を変えている）。
   it('keeps a single ended/future partition when the clock crosses the record', async () => {
     const timestamp = Date.now() + 120_000;
     const record = {
@@ -1873,6 +2090,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     },
   );
 
+  // 【補足】同じ消費（同じリクエスト ID）のコピーが複数のルート（履歴配列）にある場合、どちらの順で渡しても
+  // より情報量の多いファイル変更行数（追加 5 + 削除 20 の方）を残して 1 件に統合すること。
   it('retains the richer complete file payload in either root order', () => {
     const makeRecord = (files: { linesAdded: number; linesRemoved: number }) =>
       ({
@@ -1910,6 +2129,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】敵対的ケース: 純粋な永続化コピー同士では、渡す順序に関係なく後の時刻（late）の時刻情報を採用すること。
+  // structuredClone で毎回複製し、前のループでの破壊的変更（splice）の影響を受けないようにしている。
   it('adversarial: pure durable copies retain the selected later clock in either root order', () => {
     const sessionId = 'durable-copy-clock';
     const project = '/durable/copy-clock';
@@ -1954,6 +2175,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】トランスクリプト由来（native）のコピー同士では、渡す順序に関係なく「すべての時刻値が有効な」中で最新の時刻を採用すること。
   it('adversarial: native copies use the newest fully valid clock in either root order', () => {
     const sessionId = 'native-copy-clock';
     const project = '/native/copy-clock';
@@ -1994,6 +2216,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】時刻が同じ（tie）コピー同士では、ツール・スキルの詳細をより多く記録している方を順序に関係なく残すこと。
   it('adversarial: tied copies retain the richer tool and skill details in either root order', () => {
     const sessionId = 'identified-rich-details';
     const project = '/identified/rich-details';
@@ -2066,6 +2289,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】成功リクエスト ID の集合が食い違うコピー（['a','b'] と ['b','c']）を統合するとき、どちらか一方の
+  // 成功情報を勝手に引き継がず、successfulRequestExecutionIds をプロパティごと持たないこと（誤った成功判定を防ぐ）。
   it('does not inherit success evidence from conflicting copies', () => {
     const makeRecord = (
       sessionId: string,
@@ -2113,6 +2338,9 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】timestamp が現在より未来の runScoped レコード（実行中の実行）が重複して保存されていても 1 件にまとめ、
+  // それより前に終わった別セッションのレコードは残すこと。/stats 用・ダッシュボード用の両ローダーで確認する。
+  // 【補足】ここでいう「future（未来）」は、読み取り時刻より後に終わる＝まだ実行中とみなされる実行を指す。
   it('deduplicates future persisted runs while preserving an earlier run', async () => {
     const now = Date.now();
     const future = {
@@ -2143,6 +2371,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】実行中（未来所有）の run がツール呼び出し分も記録済みの場合、その run が終わった後のトランスクリプト再生で
+  // 同じツール呼び出しだけのレコードを重ねて数えないこと（変更行数 7/3 が二重にならない）。
   it('suppresses a future-owned tool-only replay after the run ends', async () => {
     const now = Date.parse('2026-07-02T00:02:20.000Z');
     vi.useFakeTimers({ toFake: ['Date'] });
@@ -2232,6 +2462,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】未来所有の run と並んで、その run に属さない独立した過去の応答だけはトランスクリプトから残すこと。
   it('retains only the independent past response beside a future-owned run', async () => {
     const sessionId = 'future-mixed-history';
     const project = '/future/mixed-history';
@@ -2298,6 +2529,9 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】it.each で 3 パターン（リクエスト ID あり / 成功 ID あり / 再構築の出自あり）を同じ検証にかける。
+  // 未来側のスナップショットがこれらを持っていても、累積レコードとして後勝ち（2000 トークンの方）で扱うこと。
+  // `satisfies` は「この型に適合するか」だけを検査し、推論された具体的な型はそのまま保つ TypeScript の演算子。
   it.each([
     ['request identity', { requestExecutionIds: ['future-response'] }],
     [
@@ -2342,6 +2576,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     },
   );
 
+  // 【補足】高速経路（fast path）でも、未来のレコードが「終了済みの run の分類」処理を素通りしないこと。
+  // readAt=1500 の時点で 3 レコード（合計 6 トークン）がすべて正しく残る。
   it('does not let a future record bypass ended-run partitioning in the fast path', async () => {
     seedPersisted([
       {
@@ -2375,6 +2611,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records.find((record) => record.timestamp === 1200)).toBeDefined();
   });
 
+  // 【補足】includePersistedRecords: false（トランスクリプト再生分だけ欲しい読み込み）では、永続化済みの未来スナップショットを混ぜないこと。
   it('keeps replay-only reads free of durable future snapshots', async () => {
     seedPersisted([
       {
@@ -2394,6 +2631,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).resolves.toHaveLength(1);
   });
 
+  // 【補足】敵対的ケース: リクエスト ID 付きの未来の累積スナップショット（a, b）が、より古い run の差分（a）を包含しているなら、差分を二重に数えないこと。
   it('adversarial: an identified future cumulative snapshot covers its older run delta', async () => {
     const sessionId = 'identified-future-cumulative';
     const project = '/future/identified-cumulative';
@@ -2474,6 +2712,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     });
   });
 
+  // 【補足】ID を持たない新しい未来の累積スナップショットがあれば、より古いトランスクリプト由来のスナップショットよりそちらを採用すること。
   it('uses a newer unidentified cumulative future over an older native snapshot', async () => {
     const sessionId = 'ended-native-then-future-snapshot';
     const project = '/future/ended-native-then-future-snapshot';
@@ -2511,6 +2750,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】未来のトランスクリプト由来スナップショットと、それに一致する run 差分は 1 回だけ数えるよう縮約すること。
   it('reduces future native snapshots with matching run deltas once', async () => {
     const project = '/future/native-and-delta';
     const base = {
@@ -2568,6 +2808,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(distinct, 'all'))).toBe(200);
   });
 
+  // 【補足】未来の累積スナップショットがあっても run 差分を保持し、それ以前の古い run も失わないこと。
   it('retains a run delta over a future cumulative snapshot without losing older runs', async () => {
     const project = '/future/cumulative-with-delta';
     seedPersisted([
@@ -2636,6 +2877,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】トランスクリプトのヘッダー行（先頭行）の時刻がイベントより後という順序の狂ったファイルでは、
+  // 開始時刻を実際のイベント時刻に合わせ、継続時間を負にせず 0 に丸める（clamp）こと。
   it('clamps an out-of-order transcript header to a zero duration', async () => {
     const sessionId = 'out-of-order-native-header';
     const project = '/repro/project';
@@ -2665,6 +2908,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     });
   });
 
+  // 【補足】敵対的ケース: ヘッダーの時刻が不正でも、数えたトランスクリプト内イベントの時刻から開始・終了時刻を回復すること。
   it('adversarial: recovers an invalid header clock from counted native events', async () => {
     const sessionId = 'invalid-header-event-clock';
     const project = '/repro/project';
@@ -2710,6 +2954,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】末尾行の timestamp が不正でも、それ以前に記録されたツール呼び出しの観測結果を失わないこと。
   it('retains tool observations after an invalid trailing timestamp', async () => {
     const sessionId = 'invalid-tail-with-tools';
     const project = '/repro/project';
@@ -2743,6 +2988,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     });
   });
 
+  // 【補足】永続化された run の終了時刻が壊れている場合でも、従来の補完分（supplement）を捨てずに残すこと。
   it('preserves a legacy supplement when the persisted run end is corrupt', async () => {
     const sessionId = 'legacy-corrupt-end-supplement';
     const project = '/legacy/corrupt-end-supplement';
@@ -2790,6 +3036,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(usageLines()).toHaveLength(1);
   });
 
+  // 【補足】JSON 内の timestamp が非有限値でも、それを理由に「未来の run が所有する」と判定して利用量を除外しないこと。
   it('does not assign future ownership to a non-finite JSON timestamp', async () => {
     const sessionId = 'non-finite-json-clock';
     const project = '/repro/project';
@@ -2836,6 +3083,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(fs.readFileSync(usagePath(), 'utf8')).toBe(corrupted);
   });
 
+  // 【補足】トランスクリプトがなくても、timestamp が壊れた永続化レコードを捨てずに残すこと（データを失うよりは表示する方針）。
   it('retains corrupted persisted timestamps without a transcript', async () => {
     const sessionId = 'durable-corrupt-clock';
     const readAt = Date.parse('2026-07-02T00:02:20.000Z');
@@ -2872,6 +3120,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】未来所有の、順序の狂った応答の横にある、より早い時刻のツール呼び出しは残すこと。
   it('keeps an earlier tool beside a future-owned out-of-order response', async () => {
     const sessionId = 'out-of-order-future-owned-tool';
     const startTime = Date.parse('2026-07-02T00:02:20.000Z');
@@ -2924,6 +3173,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】「ツール呼び出しを記録済みの未来所有 run」と「それより古い履歴を含むトランスクリプト」の組み合わせを検証するグループ。
+  // readAt（読み取り時刻）の 20 秒前に始まり 40 秒後に終わる run を futureWithOneTool で作る。
   describe('future-owned tools with older history', () => {
     const project = '/repro/project';
     const readAt = Date.parse('2026-07-02T00:02:20.000Z');
@@ -2952,6 +3203,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       };
     }
 
+    // 【補足】イベント内の有効な時刻（event.timestamp）を使って、未来 run の窓に入る応答を除外すること。
     it('uses a valid inner timestamp to exclude a future response', async () => {
       const sessionId = 'future-inner-timestamp-boundary';
       const file = writeSessionTranscript(project, sessionId, {
@@ -2999,6 +3251,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       ]);
     });
 
+    // 【補足】未来所有の応答が読めない（壊れている）場合でも、それより前のツール呼び出しは残すこと。
     it('retains earlier tools beside an unreadable future-owned response', async () => {
       const sessionId = 'future-unreadable-owned-response';
       const responseId = 'unreadable-future-owned-response';
@@ -3039,6 +3292,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       }
     });
 
+    // 【補足】未来 run の開始時刻が負の値でも、それより古い独立した利用量を消さないこと（窓が過去全体に広がるのを防ぐ）。
     it('does not let a negative future start erase older independent usage', async () => {
       const sessionId = 'future-negative-start';
       seedPersisted([
@@ -3074,6 +3328,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       }
     });
 
+    // 【補足】時刻を確定できない独立したツール呼び出しは、所有を推定せず残すこと（消すよりは数える保守的な方針）。
     it('keeps independent tools whose timestamps cannot be established', async () => {
       const sessionId = 'future-tool-unknown-timestamp';
       const readAt = Date.parse('2026-07-02T00:02:20.000Z');
@@ -3112,6 +3367,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       }
     });
 
+    // 【補足】古い API 応答は残し、未来 run が既に記録しているツール呼び出しは重複させないこと。
     it('keeps an older API response without duplicating future tools', async () => {
       const sessionId = 'future-mixed-owned-tools';
       seedPersisted([futureWithOneTool(sessionId)]);
@@ -3156,6 +3412,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       }
     });
 
+    // 【補足】古いツール呼び出しは残し、未来 run と重複するツール呼び出しだけを除外すること。
     it('retains older tools while excluding duplicate future tools', async () => {
       const sessionId = 'future-owned-tools-older-tools';
       seedPersisted([futureWithOneTool(sessionId)]);
@@ -3202,6 +3459,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
         vi.useRealTimers();
       }
     });
+    // 【補足】startTime が不正でも、有効な durationMs（終了時刻 − 継続時間）から未来 run の窓を求めてツールを区切ること。
     it('uses a valid duration to bound future tools when startTime is invalid', async () => {
       const sessionId = 'future-tool-derived-clock';
       seedPersisted([{ ...futureWithOneTool(sessionId), startTime: NaN }]);
@@ -3243,6 +3501,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       }
     });
 
+    // 【補足】有効な時間窓がない未来 run については、ツール呼び出しの所有を推定しない（除外しない）こと。
     it('does not infer tool ownership without a valid future time window', async () => {
       const sessionId = 'future-tool-no-valid-clock';
       seedPersisted([
@@ -3282,6 +3541,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     });
   });
 
+  // 【補足】古い補完用の再生（supplemental replay）は、検証済みのプロジェクトパスにあるトランスクリプトだけに限定すること。
+  // 同じ sessionId の別プロジェクトのトランスクリプトを補完分として取り込まない。
   it('restricts old supplemental replay to the verified project path', async () => {
     const sessionId = 'supplemental-same-session-other-project';
     const project = '/supplemental/session-a';
@@ -3331,6 +3592,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】補完対象のトランスクリプトでも、実際のヘッダーが別プロジェクトを示すなら拒否すること。
   it('rejects a supplemental transcript whose real header owns another project', async () => {
     const sessionId = 'supplemental-header-project-mismatch';
     const project = '/supplemental/header-a';
@@ -3376,6 +3638,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】サニタイズ後のパスが共有される（衝突する）場合、どちらのプロジェクトかを推測で選ばないこと。
   it('does not select between projects on a shared sanitized supplemental path', async () => {
     const sessionId = 'supplemental-colliding-path';
     const projectA = '/supplemental/project!same';
@@ -3429,6 +3692,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】サニタイズ後のパスが衝突するとき、キャッシュにある未検証のプロジェクト情報を信用しないこと。
   it('does not trust an unverified cached project when sanitized paths collide', async () => {
     const sessionId = 'cold-cache-sanitized-project-collision';
     const projectA = '/supplemental/cold!project';
@@ -3482,6 +3746,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】2 つの未来所有 run の間（どちらの窓にも入らない時間帯）にある独立した活動は残すこと。
   it('retains independent activity between two future-owned runs', async () => {
     const sessionId = 'future-owned-run-gaps';
     const project = '/future/owned-run-gaps';
@@ -3597,6 +3862,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】順序の狂った所有済み応答の横にある、窓の隙間（gap）の独立したツール呼び出しは残すこと。
   it('keeps an independent gap tool beside an out-of-order owned response', async () => {
     const sessionId = 'future-out-of-order-gap-tool';
     const project = '/future/out-of-order-gap-tool';
@@ -3658,6 +3924,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】入れ子になった未来 run の窓の中でも、どの run の ID にも属さない独立した応答は残すこと。
   it('keeps an independent response inside nested future windows', async () => {
     const sessionId = 'nested-future-owned-windows';
     const project = '/future/nested-windows';
@@ -3723,6 +3990,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     });
   });
 
+  // 【補足】終了時刻が無制限（unbounded）の未来 run より後にある独立した応答も残すこと。
   it('keeps an independent response past an unbounded future run', async () => {
     const sessionId = 'unbounded-future-window';
     const project = '/future/unbounded-window';
@@ -3798,6 +4066,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     });
   });
 
+  // 【補足】it.each でオブジェクト配列を渡し、タイトルの $includeIndependent / $reverse にその値が埋め込まれる。
+  // 所有済みの応答は 1 回だけ数え、遅れて来た独立応答は（入力順を逆にしても）残すことを検証する。
   it.each([
     { includeIndependent: true, reverse: false },
     { includeIndependent: true, reverse: true },
@@ -3913,6 +4183,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     },
   );
 
+  // 【補足】トランスクリプト全体の再構築スナップショット（whole）が、別 ID を持つ独立した末尾の補完分（tail）を消さないこと。
+  // dedupBySessionId は同一セッションの重複を除く関数で、ここでは結果が [independentTail] になることを固定している。
   it('does not let a whole replay snapshot erase an independent tail', () => {
     const whole = {
       ...persistedRec('whole-tail-coverage', 200),
@@ -3932,6 +4204,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).toEqual([independentTail]);
   });
 
+  // 【補足】実行 ID が配列でない（文字列・配列風オブジェクト）・重複を含むなど不正な形でも、
+  // 「同じ ID だから重複」と楽観的に判断せず保守的に扱うこと（結果は tail のみ）。
   it.each([
     ['string tail', 'whole-response', false],
     ['array-like tail', { 0: 'whole-response', length: 1 }, false],
@@ -3959,6 +4233,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     },
   );
 
+  // 【補足】応答を所有していた未来スナップショットが削除された後は、その応答をトランスクリプトから再生して数えること。
   it('replays a response after its future-owner snapshot is removed', async () => {
     const sessionId = 'future-owner-cache-removal';
     const project = '/future/owner-cache-removal';
@@ -3996,6 +4271,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ]);
   });
 
+  // 【補足】未来に終わる run の再生所有関係（どの応答をどの run が持つか）を保持すること。
   it('preserves replay ownership for a future-ended run', async () => {
     const sessionId = 'future-ended-owned-session';
     const project = '/repro/project';
@@ -4058,6 +4334,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       });
       // Explicit unbounded discovery still finds unrelated daemon history,
       // but does not resurrect the future-owned response.
+      // 明示的な無制限の探索は、無関係なデーモンの履歴は引き続き見つけるが、
+      // 未来所有の応答を復活（二重計上）させはしない。
       const unbounded = await loadUsageHistoryWithLive({ sinceMs: 0 });
       expect(unbounded).toHaveLength(2);
       expect(
@@ -4077,6 +4355,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】未来所有の再生があっても、無関係なトランスクリプトのキャッシュは温かいまま（再読み込みされない）であること。
   it('keeps unrelated transcript caches warm beside a future-owned replay', async () => {
     const futureSession = 'cache-future-owner';
     const otherSession = 'cache-future-unrelated';
@@ -4128,6 +4407,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】永続化レコードのないプロジェクトのトランスクリプトも、ライブ読み込みをまたいでキャッシュが効き続けること。
   it('keeps an unrecorded project transcript warm across live reads', async () => {
     const sessionId = 'unrecorded-project-cache';
     const persisted = {
@@ -4173,6 +4453,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】以前の再構築の後に追加された、デーモンの実際の活動（新しい応答）も取りこぼさず数えること。
   it('keeps later real daemon activity after an earlier reconstruction', async () => {
     const sessionId = '77777777-7777-4777-8777-777777777777';
     const project = '/live/project';
@@ -4271,6 +4552,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).toBe(1500);
   });
 
+  // 【補足】呼び出し側が beforeMs で途中までに切り詰めたトランスクリプトの再構築結果を、正式なレコードとして永続化しないこと。
+  // 永続化すると切り捨てた後半（500 トークン）が以後永久に数えられなくなる。
   it('does not persist a caller-truncated transcript as authoritative', async () => {
     const sessionId = 'caller-cutoff-must-not-persist';
     const file = writeTranscript('caller-cutoff', sessionId, {
@@ -4297,6 +4580,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(second, 'all'))).toBe(600);
   });
 
+  // 【補足】未検証のプロジェクトでも、一意に特定できるトランスクリプトパスは読み飛ばさないこと。
   it('does not skip a unique transcript path for an unverified project', async () => {
     const sessionId = 'single-path-needs-project-proof';
     seedPersisted([
@@ -4319,6 +4603,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).toBeDefined();
   });
 
+  // 【補足】projectRoot を指定せずに繰り返し読み込んでも、実行中セッションの利用量が消えないこと。
   it('preserves the active session on repeat reads without a project root', async () => {
     const oldSession = 'prior-authoritative-session';
     const activeSession = 'active-session-without-project-root';
@@ -4346,6 +4631,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(usageLines()).toHaveLength(1);
   });
 
+  // 【補足】敵対的ケース: 未来 run を含むカバー済み履歴で、既定の（永続化ありの）読み込みを繰り返しても
+  // usage_record.jsonl（台帳）の行が増え続けないこと。
   it('adversarial: covered history with a future run does not grow the ledger on repeat default loads', async () => {
     const sessionId = 'covered-history-future-repeat';
     const projectA = '/repeat/project-a';
@@ -4422,6 +4709,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(usageLines()).toEqual(afterFirstDiscovery);
   });
 
+  // 【補足】遅れて記録されたトランスクリプト由来の活動は残しつつ、共有された呼び出しや内部呼び出しを二重に課金しないこと。
   it('retains late native activity without charging shared and internal calls again', async () => {
     const sessionId = 'sess-internal-and-late';
     const filePath = writeTranscript('repro-project', sessionId, {
@@ -4461,6 +4749,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(supplement?.models['qwen-max']?.totalTokens).toBe(500);
   });
 
+  // 【補足】ID を持たない古い形式の run の後にある、ID 付きの活動を残すこと。
   it('retains identified activity after a legacy run without identities', async () => {
     const sessionId = 'sess-legacy-and-late';
     const filePath = writeTranscript('repro-project', sessionId, {
@@ -4497,6 +4786,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(supplement?.models['qwen-max']?.totalTokens).toBe(500);
   });
 
+  // 【補足】会話の時刻が解析できない場合でも、それ以前の利用量と ID 付きの補完分を残すこと。
   it('retains earlier usage and identified supplements when the conversation clock is unparseable', async () => {
     const sessionId = 'sess-corrupt-clock-and-late';
     const filePath = writeTranscript('repro-project', sessionId, {
@@ -4554,6 +4844,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(supplement?.models['qwen-max']?.totalTokens).toBe(500);
   });
 
+  // 【補足】ID 付き run の後に来たトランスクリプト内の呼び出しは、切り捨てたり古いスナップショットを選んだりせず並べて残すこと。
   it('keeps a later native call beside an identified run instead of truncating or choosing the old snapshot', async () => {
     const sessionId = 'sess-native-after-run';
     const filePath = writeTranscript('repro-project', sessionId, {
@@ -4617,6 +4908,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(1500);
   });
 
+  // 【補足】別 ID の遅れたデーモン応答は現在のライブ利用量と並べて残しつつ、run の件数（リクエスト数）を水増ししないこと。
   it('keeps different late daemon ids beside current live usage without inflating run counts', async () => {
     const sessionId = 'sess-live-and-daemon-tails';
     const filePath = writeTranscript('repro-project', sessionId, {
@@ -4687,6 +4979,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).toEqual(['other-daemon-call']);
   });
 
+  // 【補足】遅れて届いたツールのテレメトリが、既知の run のツール・ファイル変更の集計を上書きしないこと。
   it('does not let late tool telemetry overwrite the known run tools or files', async () => {
     const sessionId = 'sess-late-tool-boundary';
     const filePath = writeTranscript('repro-project', sessionId, {
@@ -4764,6 +5057,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(report.totalDurationMs).toBe(240_000);
   });
 
+  // 【補足】正式なレコードを持つ兄弟プロジェクトがあっても、それを理由に run-scoped のトランスクリプトの読み込みを省略しないこと。
   it('does not let an authoritative sibling project skip a run-scoped transcript', async () => {
     const sessionId = 'same-session-two-project-early-return';
     const projectA = path.resolve('/early-return/project-a');
@@ -4807,6 +5101,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).toBe(300);
   });
 
+  // 【補足】以前の再構築結果は 1 度だけ再検証し、その後の run 更新ではキャッシュから返すこと（ファイル再読み込みを避ける）。
   it('revalidates a prior rebuild once and serves its later run refreshes from cache', async () => {
     const authoritativePath = plantChatJsonl('authoritative-session', 1000);
     await loadUsageHistory();
@@ -4851,6 +5146,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】時間窓のマップ（temporal maps）を持たない単一プロジェクトの実行中セッションも、キャッシュが温かいままであること。
   it('keeps an active single-project session warm without temporal maps', async () => {
     const sessionId = 'active-session-without-temporal-maps';
     const project = '/warm/project';
@@ -4886,6 +5182,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】既知の run を確認しながらでも、通常のトランスクリプトのキャッシュは温かいまま保つこと。
   it('keeps ordinary transcripts warm while checking its known runs', async () => {
     seedPersisted([
       runRec(
@@ -4920,6 +5217,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】ディレクトリ列挙順で先に見つかった重複が、キャッシュをリセットしても同じプロジェクト内で安定して選ばれること。
   it('keeps directory-first duplicates stable within one project across cache resets', async () => {
     const sessionId = 'duplicate-session';
     const start = Date.parse('2026-06-12T00:00:00Z');
@@ -4960,6 +5258,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     assertDirectoryFirst(await loadUsageHistoryWithLive({ sinceMs: 0 }));
   });
 
+  // 【補足】変更されていないトランスクリプトについて、beforeMs の境界値ごとに別々にキャッシュすること（境界が違えば結果も違うため）。
   it('caches each exact beforeMs boundary of an unchanged transcript', async () => {
     const sessionId = 'boundary-session';
     const filePath = writeTranscript('repro-project', sessionId, {
@@ -5047,6 +5346,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】run-scoped の履歴があっても、mtime（更新時刻）による直近窓の絞り込みは適用されること。
   it('applies the trailing mtime window even with run-scoped history', async () => {
     const now = Date.now();
     const transcriptStart = Date.parse('2026-06-11T00:00:00Z');
@@ -5122,6 +5422,9 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】セッションを分岐（fork）すると親のトランスクリプト内容が子ファイルにコピーされる。その継承分を
+  // 子セッションの追加利用量として数えないこと（合計は親 1000 + 子 run 100 = 1100 のまま）。
+  // SessionService.forkSession（packages/core/src/services/sessionService.ts）を実際に呼んで再現している。
   it('does not count a forked parent transcript as additional branch usage', async () => {
     const projectRoot = process.cwd();
     const parentId = '11111111-1111-4111-8111-111111111111';
@@ -5165,6 +5468,8 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).toBe(true);
   });
 
+  // 【補足】分岐後に子トランスクリプトへ直接追記された活動は数え、継承された行は除外すること。
+  // 区切りが改行のケースと、追記の中断で改行が失われ JSON が `}{` で連結されたケースの 2 パターンを検証する。
   it.each([
     ['line-delimited records', '\n'],
     ['small glued records', ''],
@@ -5239,6 +5544,10 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
       // No child run record: deriving this activity from the daemon transcript
       // is the only way it can be counted. An interrupted append may also lose
       // the inherited file's final newline, gluing it to the next JSON object.
+      //
+      // 日本語
+      // 子の run レコードがない: この活動を数えられるのは、デーモンのトランスクリプトから導出する場合だけ。
+      // 追記が中断されると、継承したファイル末尾の改行が失われ、次の JSON オブジェクトとくっついてしまうこともある。
       if (separator === '') {
         fs.writeFileSync(
           forked.filePath,
@@ -5269,6 +5578,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     },
   );
 
+  // 【補足】/clear や終了時に書かれるレコードには runScoped: true が付くこと（以後の重複排除の前提）。
   it('marks what /clear and exit write as run-scoped', async () => {
     persistLive('sess-marker');
 
@@ -5279,6 +5589,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(written[0]!.runScoped).toBe(true);
   });
 
+  // 【補足】同じセッションでも期間が重ならない run は差分（delta）なので、すべて残して合算すること（1000 + 2000）。
   it('keeps every disjoint run of one session (run-scoped records are deltas)', async () => {
     seedPersisted([
       runRec('sess-runs', 1000, t0, t0 + 60_000),
@@ -5291,6 +5602,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(3000);
   });
 
+  // 【補足】隣接する（前の終了 = 次の開始）run も重なりとはみなさず両方残すこと。同一ミリ秒での再開（resume）を想定。
   it('keeps adjacent runs, including a same-session resume in one millisecond', async () => {
     seedPersisted([
       runRec('sess-adjacent', 1000, t0, t0 + 60_000),
@@ -5303,6 +5615,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(3000);
   });
 
+  // 【補足】部分的に重なる同一セッションの run は「同じ run の二重書き込み」とみなして 1 件にまとめる（後勝ち）。
   it('still collapses a run written twice (partially overlapping windows, last wins)', async () => {
     seedPersisted([
       runRec('sess-twice', 1000, t0, t0 + 60_000),
@@ -5315,6 +5628,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.models['qwen-max']!.totalTokens).toBe(1600);
   });
 
+  // 【補足】期間が完全に一致する run（長さ 0 のコピーを含む）は 1 件にまとめること。
   it('collapses exactly identical runs, including zero-length copies', async () => {
     seedPersisted([
       runRec('sess-equal', 1000, t0, t0 + 60_000),
@@ -5330,6 +5644,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[1]!.models['qwen-max']!.totalTokens).toBe(3000);
   });
 
+  // 【補足】長さ 0 の同一窓を持つ run と再構築レコードも 1 件にまとめること。
   it('collapses a run and rebuild over exactly the same zero-length window', () => {
     const records = dedupBySessionId([
       { ...runRec('sess-zero-mixed', 10, t0, t0) },
@@ -5344,6 +5659,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.models['qwen-max']!.totalTokens).toBe(10);
   });
 
+  // 【補足】run を包含する再構築レコードを残し、その run が持っていたスキル情報も保持すること。
   it('preserves a covering rebuild and its known run skills', () => {
     const records = dedupBySessionId([
       {
@@ -5377,6 +5693,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.skills?.byName['__proto__']?.count).toBe(1);
   });
 
+  // 【補足】終了時の永続化で生じる時刻のずれ（clock gap）があっても、run を包含する再構築レコードとして残すこと。
   it('preserves a covering rebuild across the exit-persist clock gap', () => {
     const records = dedupBySessionId([
       {
@@ -5397,6 +5714,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.models['qwen-max']!.totalTokens).toBe(1000);
   });
 
+  // 【補足】リクエスト ID がなくても、プロジェクトが異なれば同じ時間窓の run を別物として両方残すこと。
   it('keeps same-window runs for distinct projects without request ids', () => {
     const records = dedupBySessionId([
       {
@@ -5413,6 +5731,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(300);
   });
 
+  // 【補足】カウンター値がまったく同じでも、実行 ID が違えば独立した 2 回の呼び出しとして両方残すこと。
   it('keeps two independent calls with equal counters but different execution ids', () => {
     const records = dedupBySessionId([
       {
@@ -5430,6 +5749,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(200);
   });
 
+  // 【補足】同じ時間窓の run でも、リクエスト ID が独立していれば両方残すこと（ID は時間窓より強い同一性の証拠）。
   it('keeps same-window runs with independent request identities', () => {
     const records = dedupBySessionId([
       {
@@ -5446,6 +5766,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(200);
   });
 
+  // 【補足】ID が部分的に重なる 2 つの run では、重ならない側の既知の呼び出しを両側とも失わないこと。
   it('retains distinct known calls on both sides of a partial ID overlap', () => {
     const shared = modelUsage(1, 100, 0, 100);
     const records = dedupBySessionId([
@@ -5537,6 +5858,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】3 つの run が順に包含し合う連鎖では、すべてを包含する完全な勝者 1 件だけを残すこと。
   it('retains only the complete winner of a three-run covering chain', () => {
     const first = {
       ...runRec('three-run-chain', 300, t0, t0 + 100),
@@ -5574,6 +5896,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     }
   });
 
+  // 【補足】ID が部分的に重なるだけのものを、独立した利用量として追加計上しないこと。
   it('does not count a partial identity overlap as independent usage', () => {
     const records = dedupBySessionId([
       {
@@ -5594,6 +5917,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(200);
   });
 
+  // 【補足】ID で識別できないツール詳細が食い違う場合は、run を捨てずに残すこと。
   it('keeps the run when unidentifiable tool details disagree', () => {
     const records = dedupBySessionId([
       {
@@ -5629,6 +5953,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.tools.totalFail).toBe(0);
   });
 
+  // 【補足】ユーザーが読み込み（閲覧）でしばらく止まってから終了しても、run を包含する再構築レコードを残すこと。
   it('preserves a covering rebuild when the user exits after a reading pause', () => {
     const records = dedupBySessionId([
       {
@@ -5645,6 +5970,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.models['qwen-max']!.totalTokens).toBe(1000);
   });
 
+  // 【補足】時間窓とカウンターの両方でライブ run を包含する再構築レコードは残すこと（run 側が除かれる）。
   it('keeps a rebuild whose window and counters cover the live run', () => {
     const records = dedupBySessionId([
       {
@@ -5665,6 +5991,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.models['qwen-max']!.totalTokens).toBe(1000);
   });
 
+  // 【補足】部分的に重なるだけの再構築レコードを、別の離れた run があるという理由だけで残さないこと。
   it('does not retain a partial-overlap rebuild merely for another disjoint run', () => {
     const records = dedupBySessionId([
       runRec('sess-mixed', 200, t0 + 10_000, t0 + 30_000),
@@ -5681,6 +6008,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records.every((record) => !record.transcriptRebuild)).toBe(true);
   });
 
+  // 【補足】再構築レコードが ID を持っているというだけで、ID のない run を置き換えないこと。
   it('does not replace an identityless run merely because a rebuild has identities', () => {
     const records = dedupBySessionId([
       {
@@ -5698,6 +6026,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.models['qwen-max']!.totalTokens).toBe(500);
   });
 
+  // 【補足】モデル別カウンターが run より小さい再構築レコードは、古い形式の run を包含しているとはみなさないこと。
   it('does not cover a legacy run with lower per-model counters', () => {
     const records = dedupBySessionId([
       {
@@ -5724,6 +6053,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.models['qwen-max']!.totalTokens).toBe(500);
   });
 
+  // 【補足】再構築レコードにツールのテレメトリが欠けている場合は、既知の run を残すこと（ツール情報を失わないため）。
   it('retains a known run when a rebuilt record lacks tool telemetry', () => {
     const run = runRec('sess-missing-tools', 500, t0 + 10_000, t0 + 20_000);
     const records = dedupBySessionId([
@@ -5740,9 +6070,12 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records).toEqual([run]);
   });
 
+  // 【補足】runScoped のない累積レコードは「差分」ではなく「同じ会話のコピー」なので、期間が離れていても後勝ちで 1 件にまとめること。
   it('keeps last-wins for cumulative records, which are copies not runs', async () => {
     // Pre-run-scoped history: a resume replayed the conversation's history into
     // each record, so disjoint windows still describe the same spend.
+    // run-scoped 導入前の履歴: 再開（resume）時に会話の履歴が各レコードへ再生されていたので、
+    // 期間が離れていても同じ消費量を表している。
     const legacy = (tokens: number, startMs: number, endMs: number) => ({
       ...persistedRec('sess-legacy', tokens),
       startTime: startMs,
@@ -5759,6 +6092,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.models['qwen-max']!.totalTokens).toBe(1600);
   });
 
+  // 【補足】実際のトランスクリプトからの移行（再構築）レコードは、後の離れた run と並べて両方残すこと。
   it('keeps a real transcript migration beside a later disjoint run', async () => {
     writeTranscript('repro-migration', 'sess-migration', {
       cwd: '/repro/migration',
@@ -5791,6 +6125,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(kept, 'all'))).toBe(1200);
   });
 
+  // 【補足】古い移行レコードを run と並べて残しつつ、その後のトランスクリプト上の活動を二重に数えないこと。
   it('preserves an old migration beside a run without double-counting its later transcript activity', async () => {
     const sessionId = 'sess-legacy-with-later-run';
     const filePath = plantChatJsonl(sessionId, 1000);
@@ -5847,6 +6182,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(usageLines()).toHaveLength(2);
   });
 
+  // 【補足】1 プロジェクトのトランスクリプト全体の再構築は累積として扱い、そのコピーは 1 件にまとめること。
   it('keeps whole-transcript rebuilds cumulative for one project and collapses copies', async () => {
     writeTranscript('repro-project', 'sess-rebuilt', {
       cwd: '/repro/project',
@@ -5871,11 +6207,17 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(totalTokensOf(aggregateUsage(records, 'all'))).toBe(1000);
   });
 
+  // 【補足】同一セッションに run-scoped の run と累積レコードがある場合は run を優先し、累積レコードは捨てること。
   it('prefers run-scoped runs over a cumulative record for the same session', async () => {
     // A conversation that spans the upgrade: one trustworthy run delta plus a
     // pre-upgrade cumulative record. The cumulative one may itself be inflated
     // by a replay, so it is dropped rather than added — undercounting an
     // ambiguous legacy overlap is the safe direction, double counting is not.
+    //
+    // 日本語
+    // アップグレードをまたぐ会話: 信頼できる run 差分 1 件と、アップグレード前の累積レコード 1 件がある。
+    // 累積レコード自体が再生によって水増しされている可能性があるので、加算せずに捨てる —
+    // 曖昧な古い重なりを過少に数えるのは安全な方向だが、二重計上はそうではない。
     seedPersisted([
       runRec('sess-upgrade', 1000, t0, t0 + 60_000),
       {
@@ -5891,6 +6233,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(records[0]!.models['qwen-max']!.totalTokens).toBe(1000);
   });
 
+  // 【補足】別プロジェクトにある同じ ID のトランスクリプトは移行（永続化）するが、実行中のプロジェクト側は永続化しないこと。
   it('migrates a same-id transcript from another project without persisting the active project', async () => {
     const sessionId = 'shared-across-projects';
     const projectA = path.resolve('/migration/project-a');
@@ -5949,6 +6292,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     ).toBe(250);
   });
 
+  // 【補足】projectRoot がなくても、セッション全体を移行対象から除外する指定（実行中セッション）が保たれること。
   it('retains whole-session migration exclusion without a project root', async () => {
     const sessionId = 'legacy-shared-session';
     writeTranscript('legacy-a', sessionId, {
@@ -5972,6 +6316,7 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
     expect(fs.existsSync(usagePath())).toBe(false);
   });
 
+  // 【補足】ダッシュボード用ローダーで、累積コピーを永続化済みの run の上に加算しないこと。
   it('withLive: a cumulative copy does not add on top of persisted runs', async () => {
     seedPersisted([
       runRec('sess-mixed', 1000, t0, t0 + 60_000),
@@ -5993,7 +6338,14 @@ describe('loadUsageHistory + persistSessionUsage (issue #4994 regression)', () =
 // The live merge rescans only transcripts whose mtime/size changed and serves
 // the rest from an in-process replay cache; the scan itself JSON-parses just
 // the header and telemetry lines, skipping the large tool-result payloads.
+//
+// 日本語
+// ライブマージは mtime/サイズが変わったトランスクリプトだけを再スキャンし、残りはプロセス内の再生キャッシュから返す。
+// スキャン自体もヘッダー行とテレメトリ行だけを JSON パースし、大きなツール結果のペイロードは読み飛ばす。
+// 【補足】Web Shell のヘビーユーザーは数千のトランスクリプトを持つため、毎回全ファイルを読むとダッシュボードが遅くなる。
+// この describe は、キャッシュが正しく効くこと・変更時に正しく無効化されること・失敗をキャッシュしないことを検証する。
 describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
+  // 【補足】再生キャッシュはモジュール内の変数（プロセス内で共有）なので、テスト間で持ち越さないよう毎回リセットする。
   useTempQwenHome('qwen-usage-replay-cache-');
   beforeEach(() => {
     _resetReplayCacheForTest();
@@ -6008,6 +6360,7 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
       assistant: true,
     });
 
+  // 【補足】記録群から指定セッションの合計トークンを求めるヘルパー（見つからなければ undefined）。
   const tokensOf = (records: UsageSummaryRecord[], sessionId: string) => {
     const r = records.find((x) => x.sessionId === sessionId);
     return r
@@ -6015,6 +6368,7 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
       : undefined;
   };
 
+  // 【補足】変更のないトランスクリプトを 2 回読み込んで、まったく同じ結果になること（キャッシュが結果を変えない）。
   it('returns identical records on a repeated load of unchanged transcripts', async () => {
     plant('sess-stable', 1000);
     const first = await loadUsageHistoryWithLive();
@@ -6023,6 +6377,8 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     expect(tokensOf(second, 'sess-stable')).toBe(1000);
   });
 
+  // 【補足】beforeMs はその時刻を含まない（排他的な）境界。応答がちょうど境界時刻にある場合、
+  // 以前の無制限キャッシュの応答全体を流用せず、正しく 0 件にすること。
   it('does not reuse a whole cached response at an exclusive timestamp boundary', async () => {
     const sessionId = 'sess-exclusive-boundary';
     writeTranscript('cache-project', sessionId, {
@@ -6043,12 +6399,14 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     expect(records).toEqual([]);
   });
 
+  // 【補足】実行中セッションのトランスクリプトが伸びた（追記された）ら、再スキャンして最新値を反映すること。
   it('rescans a transcript when it grows so active sessions stay current', async () => {
     const filePath = plant('sess-grow', 1000);
     const before = await loadUsageHistoryWithLive();
     expect(tokensOf(before, 'sess-grow')).toBe(1000);
 
     // Append a second api_response worth 500 tokens (size + mtime change).
+    // 500 トークン分の 2 つ目の api_response を追記する（サイズと mtime が変わる）。
     fs.appendFileSync(
       filePath,
       JSON.stringify({
@@ -6081,6 +6439,7 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     expect(tokensOf(after, 'sess-grow')).toBe(1500);
   });
 
+  // 【補足】トランスクリプトが削除されたら、キャッシュからも外して結果に出さないこと（古いキャッシュが残り続けるのを防ぐ）。
   it('drops a transcript from the cache once the file is deleted', async () => {
     plant('sess-keep', 1000);
     const removed = plant('sess-remove', 500);
@@ -6095,6 +6454,8 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     expect(after.map((r) => r.sessionId)).toEqual(['sess-keep']);
   });
 
+  // 【補足】スキャンを速くするため、まず文字列 "ui_telemetry" を含む行だけを候補にする安価な前処理（部分文字列フィルタ）がある。
+  // その後の `type === 'system'` チェックで、ツール結果など system 以外のレコードを確実に除外できていることを検証する。
   it('skips large non-telemetry payloads, even ones whose text mentions ui_telemetry', async () => {
     const sessionId = 'sess-bigline';
     const dir = path.join(
@@ -6110,6 +6471,12 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     // distinct response/prompt ids. Only the `type === 'system'` guard keeps it
     // out: deleting that guard lets this non-system record inflate the total to
     // 6000. A fixture without a uiEvent could not discriminate the guard.
+    //
+    // 日本語
+    // 約 1MB の tool_result で、`subtype:"ui_telemetry"` タグ付き（つまり安価な部分文字列の事前フィルタに引っかかる）、
+    // かつ独自の response/prompt id を持つ 5000 トークン分の uiEvent を自前で含むレコード。これを除外できるのは
+    // `type === 'system'` のガードだけ: そのガードを消すと、この system 以外のレコードが合計を 6000 に水増しする。
+    // uiEvent を持たないテストデータでは、ガードの有無を判別できない。
     const bigText = 'x'.repeat(1024 * 1024);
     const records = [
       {
@@ -6177,9 +6544,14 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     // Only the real system telemetry counts (1000). The embedded uiEvent on the
     // non-system tool_result (5000) must be rejected by the type guard — without
     // the guard this total would be 6000.
+    //
+    // 日本語
+    // 実際の system テレメトリ（1000）だけが数えられる。system 以外の tool_result に埋め込まれた uiEvent（5000）は
+    // type ガードで拒否されなければならない — ガードがなければこの合計は 6000 になる。
     expect(tokensOf(merged, sessionId)).toBe(1000);
   });
 
+  // 【補足】追記途中で切れた（壊れた）末尾行があっても、正規表現で抜き出したその行の timestamp を終了時刻として使うこと。
   it('uses the regex-extracted timestamp when the trailing line is corrupt', async () => {
     const sessionId = 'sess-corrupt-tail';
     const dir = path.join(
@@ -6226,6 +6598,10 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     // A truncated append: the final physical line is unparseable but still
     // carries its own timestamp. The scan must keep the session and use that
     // trailing timestamp (not drop the record, not reuse the earlier one).
+    //
+    // 日本語
+    // 途中で切れた追記: 最後の物理行はパースできないが、自分の timestamp は持っている。スキャンはセッションを保持し、
+    // その末尾の timestamp を使わなければならない（レコードを捨てたり、それより前の timestamp を流用したりしない）。
     const body =
       records.map((r) => JSON.stringify(r)).join('\n') +
       '\n' +
@@ -6239,9 +6615,12 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     expect(r!.timestamp).toBe(new Date('2026-06-11T00:02:00.000Z').getTime());
   });
 
+  // 【補足】並列スキャンの worker プールで、ファイル数が同時実行数より多くても漏れ・重複なく全セッションを返すこと。
   it('returns every session when candidates exceed the scan concurrency', async () => {
     // More transcripts than REBUILD_CONCURRENCY (8) so the worker pool must
     // hand off indices; none may be lost or duplicated by the parallel pass.
+    // REBUILD_CONCURRENCY（8）より多いトランスクリプトを用意し、worker プールがインデックスを受け渡す必要がある状況にする。
+    // 並列処理でどれも失われたり重複したりしてはならない。
     const n = 12;
     const expected = new Map<string, number>();
     for (let i = 0; i < n; i++) {
@@ -6257,6 +6636,8 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     }
   });
 
+  // 【補足】一時的な open 失敗（EACCES 相当）を「利用量なし」としてキャッシュしないこと。キャッシュすると
+  // そのセッションがファイルが変わるまでずっとダッシュボードから消えてしまう。fs.promises.open をモックして初回だけ失敗させる。
   it('does not cache a failed scan: a transient open failure recovers on the next load', async () => {
     const filePath = plant('sess-transient', 1000);
     const orig = fs.promises.open;
@@ -6270,6 +6651,8 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
         failedOnce = true;
         // An asynchronous open failure (EACCES-like), not a sync throw: this is
         // the path that must NOT be memoized as "no usage".
+        // 同期的な throw ではなく非同期の open 失敗（EACCES 相当）: これが「利用量なし」としてメモ化（キャッシュ）しては
+        // ならない経路である。
         return Promise.reject(
           Object.assign(new Error('EACCES: simulated'), { code: 'EACCES' }),
         );
@@ -6282,6 +6665,7 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
         first.find((r) => r.sessionId === 'sess-transient'),
       ).toBeUndefined();
       // The failure was not cached, so the next load rescans and recovers.
+      // 失敗はキャッシュされていないので、次の読み込みで再スキャンして回復する。
       const second = await loadUsageHistoryWithLive();
       expect(tokensOf(second, 'sess-transient')).toBe(1000);
     } finally {
@@ -6292,12 +6676,19 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
   // POSIX-only: the fake handle witnesses the fd-level read/close semantics;
   // openNoFollow's Windows fallback inserts an lstat/fstat identity step that a
   // bare fake handle cannot satisfy (the helper's own tests cover that path).
+  //
+  // 日本語
+  // POSIX 限定: 偽のファイルハンドル（fake handle）が fd レベルの read/close の動作を確認する役目を持つ。
+  // openNoFollow の Windows 向けフォールバックは lstat/fstat による同一性確認の手順を挟むが、
+  // 素の偽ハンドルではそれを満たせない（その経路はヘルパー自身のテストがカバーしている）。
   it.skipIf(process.platform === 'win32')(
     'does not cache a failed scan: a read error after a successful open recovers on the next load',
     async () => {
       // The open succeeds and the fd recheck passes; the failure lands mid-read
       // (the `for await` catch -> rethrow branch), which an open-time rejection
       // never exercises. A failed scan must not be memoized as "no usage".
+      // open は成功し fd の再確認も通る。失敗は読み込み途中で起きる（`for await` の catch → 再 throw の分岐）。
+      // open 時の reject ではこの分岐は通らない。失敗したスキャンは「利用量なし」としてメモ化してはならない。
       const filePath = plant('sess-read-err', 1000);
       const orig = fs.promises.open;
       let failedOnce = false;
@@ -6335,8 +6726,10 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
           first.find((r) => r.sessionId === 'sess-read-err'),
         ).toBeUndefined();
         // The fd is owned explicitly, so it is closed even on the read-error path.
+        // fd は明示的に所有されているので、読み込みエラーの経路でも close される。
         expect(closeCalls).toBe(1);
         // The failure was not cached, so the next load rescans and recovers.
+        // 失敗はキャッシュされていないので、次の読み込みで再スキャンして回復する。
         const second = await loadUsageHistoryWithLive();
         expect(tokensOf(second, 'sess-read-err')).toBe(1000);
       } finally {
@@ -6346,12 +6739,15 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
   );
 
   // POSIX-only for the same reason as the read-error companion above.
+  // 上の読み込みエラー版と同じ理由で POSIX 限定。
   it.skipIf(process.platform === 'win32')(
     'closes the handle when stat() rejects before a stream exists, and does not cache the failure',
     async () => {
       // stat() can reject (EIO/ESTALE on a network- or FUSE-backed home) after a
       // successful open but before any stream exists to inherit the fd. The
       // handle must still be closed, and the failed scan must not be memoized.
+      // stat() は、open が成功した後でストリームが fd を引き継ぐ前に reject しうる（ネットワークや FUSE 上の
+      // ホームディレクトリでの EIO/ESTALE）。それでもハンドルは close されなければならず、失敗したスキャンはメモ化してはならない。
       const filePath = plant('sess-stat-err', 1000);
       const orig = fs.promises.open;
       let failedOnce = false;
@@ -6391,6 +6787,8 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
         // The recheck must refuse before any stream is created: counting is
         // discriminating (a createReadStream that throws would be swallowed by
         // the inner catch and produce the same observables).
+        // 再確認はストリームを作る前に拒否しなければならない: 呼び出し回数を数えることで判別できる
+        // （createReadStream が throw しても内側の catch に握りつぶされ、同じ観測結果になってしまうため）。
         expect(readStreamCalls).toBe(0);
         const second = await loadUsageHistoryWithLive();
         expect(tokensOf(second, 'sess-stat-err')).toBe(1000);
@@ -6401,11 +6799,14 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
   );
 
   // POSIX-only: fake-handle fd semantics, like the companions above.
+  // POSIX 限定: 上の兄弟テストと同様、偽ハンドルの fd の動作に依存する。
   it.skipIf(process.platform === 'win32')(
     'a close() failure after a complete read does not discard the scan',
     async () => {
       // The bytes are fully read; a best-effort close() that rejects must not
       // replace the success (nor, on the read-error path, mask the read error).
+      // バイトはすべて読み終えている。ベストエフォートの close() が reject しても、成功結果を置き換えてはならない
+      // （読み込みエラー経路では、読み込みエラーを覆い隠してもならない）。
       const filePath = plant('sess-close-err', 1000);
       const orig = fs.promises.open;
       let failedOnce = false;
@@ -6453,6 +6854,14 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     // must degrade to the plain non-blocking open and still read the transcript
     // (the gitDiff.ts posture). Force the fallback: hide O_NOFOLLOW and report
     // ino 0 from the pre-open lstat, then load through a freshly imported module.
+    //
+    // 日本語
+    // openNoFollow の O_NOFOLLOW なしフォールバックは、inode 0 のボリューム（FAT/exFAT、一部の SMB）を検証不能として拒否する。
+    // 利用量の再生はファイルの同一性に敏感な処理ではないので、通常のノンブロッキング open に格下げして
+    // トランスクリプトを読み続けなければならない（gitDiff.ts と同じ方針）。O_NOFOLLOW を隠し、open 前の lstat で
+    // ino 0 を返すことでフォールバックを強制し、新たに import し直したモジュール経由で読み込む。
+    // 【補足】vi.resetModules() でモジュールキャッシュを捨て、vi.doMock('node:fs') で差し替えた fs を使う新しいインスタンスを
+    // 動的 import する。O_NOFOLLOW はシンボリックリンクを辿らずに開く OS フラグ（シンボリックリンク攻撃対策）。
     const filePath = plant('sess-eunv', 1000);
     vi.resetModules();
     vi.doMock('node:fs', async (importOriginal) => {
@@ -6488,6 +6897,7 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     }
   });
 
+  // 【補足】ランタイムルートごとのキャッシュは保持数に上限があり（メモリ肥大化を防ぐ）、上限を超えても直近に読んだものは失わないこと。
   it('limits retained runtime root caches without losing recent reads', async () => {
     const originalQwenHome = process.env['QWEN_HOME'];
     const base = process.env['QWEN_HOME']!;
@@ -6545,6 +6955,7 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     }
   });
 
+  // 【補足】変更のないトランスクリプトは 2 回目以降ファイルを開かずキャッシュから返し、伸びたファイルだけを読み直すこと。
   it('serves unchanged transcripts from the replay cache without re-reading them', async () => {
     const paths = [
       plant('sess-cache-a', 100),
@@ -6565,13 +6976,14 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
       opened.filter((p) => paths.includes(p)).length;
     try {
       await loadUsageHistoryWithLive();
-      expect(transcriptOpens()).toBe(3); // cold: every transcript read
+      expect(transcriptOpens()).toBe(3); // cold: every transcript read （コールド: すべてのトランスクリプトを読む）
 
       opened.length = 0;
       await loadUsageHistoryWithLive();
-      expect(transcriptOpens()).toBe(0); // warm: no transcript re-read
+      expect(transcriptOpens()).toBe(0); // warm: no transcript re-read （ウォーム: トランスクリプトの再読み込みなし）
 
       // Grow one transcript; only it may be re-read on the next load.
+      // 1 つのトランスクリプトを伸ばす。次の読み込みで読み直してよいのはそのファイルだけ。
       fs.appendFileSync(
         paths[0]!,
         JSON.stringify({
@@ -6601,13 +7013,15 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
       );
       opened.length = 0;
       const third = await loadUsageHistoryWithLive();
-      expect(transcriptOpens()).toBe(1); // only the grown transcript
+      expect(transcriptOpens()).toBe(1); // only the grown transcript （伸びたトランスクリプトだけ）
       expect(tokensOf(third, 'sess-cache-a')).toBe(200);
     } finally {
       spy.mockRestore();
     }
   });
 
+  // 【補足】末尾にある巨大な tool_result 行（約 1MB）を JSON.parse しないこと。性能対策の検証で、JSON.parse をスパイして
+  // パース対象の文字列長を確認している。
   it('does not JSON-parse a large trailing tool_result line', async () => {
     const sessionId = 'sess-bigtail';
     const dir = path.join(
@@ -6620,6 +7034,8 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     const base = { sessionId, cwd: '/cache/project' };
     // The FINAL record is a ~1MB tool_result — the shape a session idles on
     // right after a big tool call. It must not be parsed after the loop.
+    // 最後のレコードは約 1MB の tool_result — 大きなツール呼び出しの直後にセッションが待機しているときの形。
+    // ループの後でこれをパースしてはならない。
     const records = [
       {
         ...base,
@@ -6677,12 +7093,15 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
       expect(tokensOf(merged, sessionId)).toBe(1000);
       // No parse may touch the megabyte trailing payload; header + telemetry
       // lines are a few hundred chars each.
+      // メガバイト級の末尾ペイロードには一切パースが触れてはならない。ヘッダー行とテレメトリ行はそれぞれ数百文字程度。
       expect(Math.max(...parseInputLengths)).toBeLessThan(10_000);
     } finally {
       spy.mockRestore();
     }
   });
 
+  // 【補足】fork（分岐）由来の行を示すマーカーをトップレベルでだけ検出し、大きなペイロード内に入れ子になったマーカーは
+  // パースせずに無視すること（継承行を正しく除外するため）。
   it('detects root fork markers without parsing nested markers in large payloads', async () => {
     const sessionId = 'sess-nested-fork';
     const filePath = plant(sessionId, 1000);
@@ -6694,6 +7113,10 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     // Put the marker last and add whitespace outside the key/value compact
     // shape. A >64 KiB inherited row is glued to the next native telemetry
     // record: only the inherited object may be discarded, without parsing it.
+    //
+    // 日本語
+    // マーカーを最後に置き、キーと値の詰まった形の外側に空白を入れる。64 KiB を超える継承行が、
+    // 次のトランスクリプト由来テレメトリレコードとくっついている: 継承されたオブジェクトだけを、パースせずに捨てなければならない。
     records[0]!['content'] = 'y'.repeat(70 * 1024);
     records[0]!['forkedFrom'] = {
       sessionId: 'parent-session',
@@ -6742,6 +7165,7 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     }
   });
 
+  // 【補足】末尾の小さな行に 2 レコードがくっついている場合、後ろのレコードの（より遅い）timestamp を採用すること。
   it('recovers the later timestamp from a small glued trailing line', async () => {
     const sessionId = 'sess-glued-small';
     const dir = path.join(
@@ -6786,6 +7210,10 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     // Two records fused on the final physical line (interrupted append); the
     // second carries a much later timestamp. The small-tail parse must take the
     // LAST recovered record, not the first.
+    //
+    // 日本語
+    // 最後の物理行に 2 つのレコードが融合している（追記の中断）。2 つ目の方がずっと遅い timestamp を持つ。
+    // 小さな末尾用のパース処理は、回復したレコードの最初ではなく「最後」のものを採らなければならない。
     const recA = {
       ...base,
       uuid: 'u3',
@@ -6817,6 +7245,7 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     expect(r!.timestamp).toBe(new Date('2026-06-11T23:59:00.000Z').getTime());
   });
 
+  // 【補足】64KB を超える末尾行にレコードがくっついている場合も、パースせずに最後のトップレベル timestamp を採用すること。
   it('takes the later timestamp from a large glued trailing line without parsing it', async () => {
     const sessionId = 'sess-glued-large';
     const dir = path.join(
@@ -6861,6 +7290,11 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     // A >64KB final line: a megabyte tool_result fused to a later record. The
     // large-tail branch must take the LAST top-level timestamp as raw text
     // (first-match would pick the earlier one) and must not JSON-parse the line.
+    //
+    // 日本語
+    // 64KB を超える最終行: メガバイト級の tool_result が、より遅いレコードと融合している。大きな末尾用の分岐は、
+    // 最後のトップレベルの timestamp を生テキストとして取り出さなければならず（最初の一致だと早い方を拾ってしまう）、
+    // 行を JSON パースしてもならない。
     const recA = {
       ...base,
       uuid: 'u3',
@@ -6903,6 +7337,7 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     }
   });
 
+  // 【補足】大きな末尾 tool_result のペイロード内部に入れ子の timestamp があっても、それに惑わされずレコード自身の timestamp を使うこと。
   it('ignores a nested payload timestamp on a large trailing tool_result', async () => {
     const sessionId = 'sess-nested-ts';
     const dir = path.join(
@@ -6947,6 +7382,11 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     // A >64KB final tool_result whose own timestamp is 00:05 but whose payload
     // (functionResponse.response) carries a much LATER nested timestamp. The
     // depth-aware scan must keep the record's own 00:05, not the nested 2035.
+    //
+    // 日本語
+    // 64KB を超える最終 tool_result で、自身の timestamp は 00:05 だが、ペイロード（functionResponse.response）は
+    // それよりずっと「後」の入れ子の timestamp を持つ。ネストの深さを考慮したスキャンは、入れ子の 2035 年ではなく
+    // レコード自身の 00:05 を保たなければならない。
     const recA = {
       ...base,
       uuid: 'u3',
@@ -6993,6 +7433,8 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     }
   });
 
+  // 【補足】再生スキャンの同時実行数が、候補ファイル数ぶんの worker を作らず REBUILD_CONCURRENCY（8）以下に制限されること。
+  // open を保留状態（pending の Promise）でブロックさせ、その間に何回 open が呼ばれたかを数えて検証している。
   it('bounds the replay scan concurrency instead of one worker per candidate', async () => {
     const paths: string[] = [];
     for (let i = 0; i < 12; i++) paths.push(plant(`sess-conc-${i}`, 100));
@@ -7011,6 +7453,7 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
       if (gating && paths.includes(String(p))) {
         opens++;
         // A pending open: the worker blocks here, so no further opens occur.
+        // 保留中の open: worker はここでブロックするので、それ以上の open は起きない。
         return new Promise<fs.promises.FileHandle>((resolve) => {
           gated.push({ path: String(p), resolve });
         });
@@ -7021,10 +7464,13 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
       const pending = loadUsageHistoryWithLive();
       // Let the persisted-file read settle and the pool start: each worker
       // blocks on its gated open, so no further opens can occur.
+      // 永続化ファイルの読み込みを完了させてプールを開始させる: 各 worker はゲート付きの open でブロックするので、
+      // それ以上の open は起こりえない。
       await new Promise((r) => setTimeout(r, 150));
       expect(opens).toBeGreaterThan(0);
-      expect(opens).toBeLessThanOrEqual(8); // REBUILD_CONCURRENCY
+      expect(opens).toBeLessThanOrEqual(8); // REBUILD_CONCURRENCY （REBUILD_CONCURRENCY の値）
       // Release the gates with real handles and stop gating so the load finishes.
+      // 本物のハンドルでゲートを解放し、以後はゲートをやめて読み込みを完了させる。
       gating = false;
       for (const g of gated) {
         g.resolve(
@@ -7037,6 +7483,8 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     }
   });
 
+  // 【補足】Phase 1 の stat の後で FIFO にすり替えられたファイルも、ハングせずに処理を終え（settle）、スキップすること。
+  // TOCTOU（チェック時点と使用時点のずれ）対策として、open 後の fd に対する isFile() 再確認が働くことを検証する。
   it.skipIf(process.platform === 'win32')(
     'settles and skips a FIFO swapped in after the Phase-1 stat',
     async () => {
@@ -7046,6 +7494,12 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
       // blocking (a writerless FIFO then reads as an empty stream), so the
       // settle alone does not witness the recheck; the isFile() check is what
       // refuses a non-regular file, and only its throw logs the message below.
+      //
+      // 日本語
+      // 本物のトランスクリプトと本物の FIFO を用意する。statSync をだまして FIFO を通常ファイルと報告させる（Phase 1）ので、
+      // FIFO を拒否できるのは summarizeTranscriptFile 内の fd レベルの再確認だけになる。O_NONBLOCK により open はブロックしない
+      // （書き手のいない FIFO は空ストリームとして読める）ので、処理が終わる（settle）ことだけでは再確認の存在を証明できない。
+      // 通常ファイル以外を拒否するのは isFile() チェックであり、その throw だけが下記のメッセージをログに出す。
       const real = plant('sess-real', 1000);
       const fifoPath = path.join(path.dirname(real), 'sess-fifo.jsonl');
       const mkfifo = spawnSync('mkfifo', [fifoPath]);
@@ -7071,6 +7525,11 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
         // recheck throws "non-regular transcript", which the worker logs. With
         // the recheck deleted the FIFO reads as an empty transcript and this
         // message never appears.
+        //
+        // 日本語
+        // 処理が終わることだけでなく、拒否されたことを固定する: "non-regular transcript" を throw するのは fd レベルの
+        // isFile() 再確認だけで、worker がそれをログに出す。再確認を削除すると FIFO は空のトランスクリプトとして読まれ、
+        // このメッセージは決して現れない。
         expect(debugMock).toHaveBeenCalledWith(
           expect.stringContaining(`non-regular transcript: ${fifoPath}`),
         );
@@ -7081,6 +7540,8 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
     },
   );
 
+  // 【補足】chats ディレクトリに置かれたシンボリックリンクを辿らず（no-follow）、リンク先の利用量を再生しないこと。
+  // 悪意あるリンクで他のファイルを読ませる攻撃や、二重計上を防ぐためのセキュリティ上の検証。
   it.skipIf(process.platform === 'win32')(
     'refuses a symlinked transcript rather than replaying its target (no-follow open)',
     async () => {
@@ -7088,11 +7549,21 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
       // planted in chats must not replay its target's usage. The target lives
       // outside the chats enumeration with a distinct sessionId: if the open
       // followed symlinks, that session would appear; refused, it must not.
+      //
+      // 日本語
+      // no-follow の open は、パスの最後の要素がシンボリックリンクなら拒否するので、chats に仕込まれたシンボリックリンクは
+      // リンク先の利用量を再生してはならない。リンク先は chats の列挙対象外にあり、別の sessionId を持つ:
+      // open がシンボリックリンクを辿ればそのセッションが現れ、拒否されれば現れてはならない。
       const real = plant('sess-real', 1000);
       // Reuse the same fixture as the real transcripts (no hand-copied records
       // that could drift and make this negative assertion vacuous), then move
       // the target out of the chats enumeration so it is reachable only through
       // the symlink.
+      //
+      // 日本語
+      // 本物のトランスクリプトと同じテストデータ作成処理を再利用し（手でコピーしたレコードはずれていき、
+      // この否定のアサーションを無意味にしかねないため）、その後リンク先を chats の列挙対象外へ移して、
+      // シンボリックリンク経由でしか到達できないようにする。
       const targetInChats = plant('sess-link-target', 2000);
       const targetPath = path.join(
         process.env['QWEN_HOME']!,
@@ -7115,9 +7586,16 @@ describe('loadUsageHistoryWithLive — replay cache + selective scan', () => {
 // Regression for #7384: deleting a session erased its usage from the
 // rebuild-from-transcript fallback forever. The salvage runs right before
 // transcript deletion.
+//
+// 日本語
+// #7384 の回帰テスト: セッションを削除すると、その利用量が「トランスクリプトからの再構築」によるフォールバックから
+// 永久に消えていた。救済（salvage）処理はトランスクリプト削除の直前に実行される。
+// 【補足】本番では packages/core/src/services/sessionService.ts がセッション削除前に
+// prepare/commitUsageBeforeTranscriptDeletion（またはまとめた persistUsageBeforeTranscriptDeletion）を呼ぶ。
 describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
   const tmpHome = useTempQwenHome('qwen-usage-salvage-');
 
+  // 【補足】救済テスト用に、salvage-project 配下へトランスクリプトを置くヘルパー。withTelemetry=false ならトークンなし。
   const plantTranscript = (sessionId: string, withTelemetry: boolean) =>
     writeTranscript('salvage-project', sessionId, {
       cwd: '/salvage/project',
@@ -7126,6 +7604,7 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
       ...(withTelemetry ? { tokens: 1000 } : {}),
     });
 
+  // 【補足】削除前の救済で、トランスクリプトの要約が usage_record.jsonl に書かれること。
   it('writes the session summary before the transcript disappears', async () => {
     const filePath = plantTranscript('sess-salvage-1', true);
     await expect(persistUsageBeforeTranscriptDeletion(filePath)).resolves.toBe(
@@ -7138,6 +7617,7 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
     expect(lines[0].project).toBe('/salvage/project');
   });
 
+  // 【補足】履歴に既に同じセッションがあれば書き込みを省略すること（#4994 のような重複行を作らない）。
   it('skips the write when the history already has the session (no #4994 duplicates)', async () => {
     const filePath = plantTranscript('sess-salvage-2', true);
     await persistUsageBeforeTranscriptDeletion(filePath);
@@ -7147,6 +7627,7 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
     expect(usageLines()).toHaveLength(1);
   });
 
+  // 【補足】プロジェクト単位の削除救済が、別プロジェクトのレコードを消したり壊したりしないこと。
   it('project-scoped deletion salvage preserves another project', async () => {
     const sessionId = 'sess-salvage-other-project';
     const filePath = writeTranscript('salvage-other-project', sessionId, {
@@ -7174,6 +7655,7 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
     expect(lines[1].models['qwen-max'].totalTokens).toBe(200);
   });
 
+  // 【補足】救済中に別プロジェクトの書き込みが同時に発生しても、その書き込みが失われないこと。
   it('project-scoped deletion salvage survives a concurrent other-project write', async () => {
     const sessionId = 'sess-salvage-concurrent-project';
     const filePath = writeTranscript('salvage-concurrent-project', sessionId, {
@@ -7198,6 +7680,7 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
     ]);
   });
 
+  // 【補足】正式な利用量が永続化された後で、古い救済結果を追記しないこと（二重計上防止）。
   it('does not append stale salvage after authoritative usage is persisted', async () => {
     const sessionId = 'sess-salvage-race';
     const filePath = plantTranscript(sessionId, true);
@@ -7215,6 +7698,7 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
     expect(usageLines()).toHaveLength(1);
   });
 
+  // 【補足】後の run-scoped レコードと期間が重ならないトランスクリプトの履歴は、救済して並べて残すこと。
   it('salvages disjoint transcript history beside a later run-scoped record', async () => {
     const sessionId = 'sess-salvage-disjoint';
     const filePath = plantTranscript(sessionId, true);
@@ -7235,6 +7719,7 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
     expect(lines.at(-1)?.transcriptRebuild).toBe(true);
   });
 
+  // 【補足】テレメトリを含まないトランスクリプトでは false を返し、何も書かないこと。
   it('returns false for a transcript with no telemetry and writes nothing', async () => {
     const filePath = plantTranscript('sess-salvage-3', false);
     await expect(persistUsageBeforeTranscriptDeletion(filePath)).resolves.toBe(
@@ -7250,6 +7735,10 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
       // a symlinked transcript is refused (the salvage never throws) and nothing
       // is written. If the open followed the link, the target's usage would be
       // persisted instead.
+      //
+      // 日本語
+      // 共有の読み込み処理は救済も含めすべての呼び出し元で no-follow: シンボリックリンクのトランスクリプトは拒否され
+      // （救済は決して throw しない）、何も書かれない。open がリンクを辿っていたら、代わりにリンク先の利用量が永続化されてしまう。
       const target = plantTranscript('sess-salvage-link-target', true);
       const linkPath = path.join(
         path.dirname(target),
@@ -7267,6 +7756,8 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
     },
   );
 
+  // 【補足】request/tool/hook の lifecycle イベント（処理の開始・終了を知らせるフレーム）は利用量ではないので、
+  // 再構築・救済の両方で無視すること。メトリクスの有無 × イベント種別の 6 パターンを it.each で検証する。
   it.each([
     [false, 'request_lifecycle'],
     [true, 'request_lifecycle'],
@@ -7347,6 +7838,7 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
     },
   );
 
+  // 【補足】トランスクリプトが存在しなくても救済処理が例外を投げないこと（削除処理自体を止めないため）。
   it('never throws for a missing transcript', async () => {
     await expect(
       persistUsageBeforeTranscriptDeletion(
@@ -7356,6 +7848,7 @@ describe('persistUsageBeforeTranscriptDeletion (issue #7384)', () => {
   });
 });
 
+// 【補足】スキル（skills）の利用回数集計を検証する。skills を持つ / 持たないレコードを skillRecord で作る。
 describe('aggregateUsage — skills', () => {
   function skillRecord(
     sessionId: string,
@@ -7376,6 +7869,7 @@ describe('aggregateUsage — skills', () => {
     };
   }
 
+  // 【補足】複数セッションのスキル回数を合算し、回数の多い順に並べること。
   it('sums skill counts across sessions, sorted by count desc', () => {
     const report = aggregateUsage(
       [
@@ -7404,6 +7898,7 @@ describe('aggregateUsage — skills', () => {
     ]);
   });
 
+  // 【補足】topSkills は上位 25 件に制限され、回数の多いスキルが残ること。
   it('caps topSkills at 25, keeping the highest-count skills', () => {
     const byName: NonNullable<UsageSummaryRecord['skills']>['byName'] = {};
     for (let i = 0; i < 40; i++) {
@@ -7424,6 +7919,7 @@ describe('aggregateUsage — skills', () => {
     expect(report.skills.topSkills[0]!.name).toBe('skill-39');
   });
 
+  // 【補足】skills フィールドのない古いレコードは集計に影響しないこと。
   it('is inert for records without a skills field', () => {
     const report = aggregateUsage([skillRecord('a')], 'all');
     expect(report.skills.totalCalls).toBe(0);
@@ -7431,6 +7927,8 @@ describe('aggregateUsage — skills', () => {
   });
 });
 
+// 【補足】getTimeRangeBounds（'week' / 'month' 等の期間の開始時刻）が、ローカルタイムゾーンの暦日で計算されることを検証する。
+// process.env.TZ を書き換えてタイムゾーンを固定し、afterEach で元に戻す。
 describe('getTimeRangeBounds — local calendar-day windows', () => {
   const originalTimeZone = process.env['TZ'];
   afterEach(() => {
@@ -7439,6 +7937,8 @@ describe('getTimeRangeBounds — local calendar-day windows', () => {
     else process.env['TZ'] = originalTimeZone;
   });
 
+  // 【補足】夏時間（DST）の切り替えをまたいでも、期間に余分な境界日が加わらないこと。
+  // ニューヨークでは 2026-03-08 に夏時間が始まる（1 日が 23 時間になる）ため、ミリ秒で日数を引くと 1 日ずれうる。
   it('does not add a boundary day across a DST transition', () => {
     process.env['TZ'] = 'America/New_York';
     vi.useFakeTimers();

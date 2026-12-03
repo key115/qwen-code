@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: 会話中に表示される成果物（artifact）カードのレイアウト E2E テスト。
+// artifact はツール実行でエージェントが作成/変更したファイル等で、メッセージ一覧にカードとして並び、
+// 右側に操作ボタン（2 個）がある。長いファイル名でも文字がボタンに重ならず、省略記号（…）で
+// 切り詰められることを、英語/中国語 UI と 320px〜1280px の複数の画面幅で検証する。
 import { expect, test } from '@playwright/test';
 import {
   assistantTextEvent,
@@ -12,6 +16,8 @@ for (const language of ['en', 'zh-CN']) {
   test(`artifact text stays clear of its actions on narrow screens (${language})`, async ({
     page,
   }, testInfo) => {
+    // 【補足】会話履歴（ユーザー発言 → Artifact ツール呼び出し → 応答 → ターン完了）と、
+    // 通常・非常に長い・短いファイル名の 3 つの artifact を持つシナリオを作る。
     const scenario = createWebShellDaemonScenario({
       capabilities: { features: ['session_events', 'session_artifacts'] },
       events: [
@@ -51,6 +57,10 @@ for (const language of ['en', 'zh-CN']) {
     );
     await expect(infos).toHaveCount(3);
 
+    // 【補足】各画面幅・各カードについて次を確認する:
+    // 1. 操作ボタン群がカードの右端からはみ出さない
+    // 2. テキスト（タイトル行・説明行）はボタン領域の左側か上側に収まる（重ならない）
+    // 3. テキストは overflow-x: hidden と text-overflow: ellipsis で省略表示される
     for (const width of [320, 375, 390, 768, 1280]) {
       await page.setViewportSize({ width, height: 900 });
       for (const info of await infos.all()) {

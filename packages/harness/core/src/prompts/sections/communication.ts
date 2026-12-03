@@ -11,7 +11,17 @@ import type {
   PromptSectionDescriptor,
 } from '../types.js';
 
+// 【補足】このファイルの役割: 「ユーザーへの伝え方」に関する節を定義する。
+// order=100 の位置には次の 4 つの変体（variant）のうちちょうど 1 つが入る:
+// - standard      : ../snippets.ts の renderOutputEfficiencySection（full bundle の既定）
+// - turn_updates  : 作業前に一言、途中で短い進捗、最後に自己完結した要約（TURN_UPDATES）
+// - outcome_first : 結論を先に書く。最終メッセージにすべてを含める必要があるかで文面が変わる
+// - code_style    : 周囲のコードに合わせて書く、の一文だけ（lean bundle の既定）
+// 選択は selectCommunicationVariant()（下記）で行い、./index.ts の definePromptSectionDescriptors() が呼ぶ。
+// 加えて order=105 の PRONOUNS 節（代名詞が不明なら they/them を使う）は常に出力される。
 const TURN_UPDATES = `Before you start, say in a line what you're about to do; brief updates while you work help the user follow along. Close with a short recap that stands on its own — what you found, what you did, and what's next — so a reader who only sees the last message has the full picture.`;
+// 【補足】outcome_first 変体の本文を作る。finalMessageRequired=true（ツール呼び出し間のテキストが
+// ユーザーに表示されない可能性がある環境）では「必要な情報はすべて最終メッセージに書け」という段落を追加する。
 function renderOutcomeFirstCommunication(
   finalMessageRequired: boolean,
 ): string {
@@ -79,6 +89,11 @@ const CODE_STYLE_DESCRIPTOR: PromptSectionDescriptor = {
 /**
  * order 100 上的四个互斥变体：任一 context 只会命中一个。同组只能由
  * selectCommunicationVariant() 选出，因此它们不进静态 section 表。
+ *
+ * 日本語
+ * order 100 に置かれる互いに排他な 4 つの変体。どの context でも 1 つだけが該当する。
+ * このグループからは selectCommunicationVariant() だけが選ぶので、静的な section 表には入れない。
+ * 【補足】この配列はモジュール読み込み時の一括検証（./index.ts の ALL_PROMPT_SECTION_DESCRIPTORS）用。
  */
 export const COMMUNICATION_VARIANT_DESCRIPTORS: readonly PromptSectionDescriptor[] =
   Object.freeze([
@@ -96,6 +111,12 @@ export const PRONOUNS_DESCRIPTOR: PromptSectionDescriptor = {
   render: () => PRONOUNS,
 };
 
+// 【補足】communication 変体の選択規則（上から優先）:
+// 1. ポリシー解決結果 context.communication.variant が指定されていればそれ（モデル別設定）
+// 2. リモートゲート 'communication.turn_updates' が有効なら turn_updates
+// 3. bundle が lean なら code_style
+// 4. それ以外は standard
+// 最後のオブジェクトリテラル `{...}[variant]` は、variant 名から descriptor を引く簡易的な対応表（switch の代わり）。
 export function selectCommunicationVariant(
   context: PromptAssemblyContext,
 ): PromptSectionDescriptor {

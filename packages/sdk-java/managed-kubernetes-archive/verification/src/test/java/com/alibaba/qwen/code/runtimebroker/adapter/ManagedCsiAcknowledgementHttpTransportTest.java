@@ -45,7 +45,24 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: HttpRuntimeTransport.acknowledgeCsi()（Broker → Runtime Pod への
+// 「managed-csi/1」ACK 要求 = POST /internal/managed-runtime/csi/v1/acknowledge）の HTTP 層を検証する単体テスト。
+// - JDK 内蔵の com.sun.net.httpserver.HttpServer をローカルに立て、Runtime 側の偽エンドポイント（モック）にする。
+// - 送信ヘッダー（Bearer トークン・リース ID/世代・no-store）、本文の厳密な一致、再試行時の不変性、
+//   応答の厳格な検証（未知値・重複キー・不正 UTF-8・サイズ超過・gzip・エラー応答）、
+//   全体期限（deadline）とキャンセルの挙動を確認する。
+// - 本番の呼び出し元: persistence/.../WorkspaceCsiWorkerAckStore.java（ワーカー ACK の保存処理）。
+// - フィクスチャ（boot/request/response 等）は ManagedCsiAcknowledgementProtocolTest.fixtures() の共有データ。
+// - このディレクトリは Maven/CI に組み込まれていないアーカイブ（README.md 参照）なので、実行環境の復元が必要。
 class ManagedCsiAcknowledgementHttpTransportTest {
+    // 【補足】正常系の総合テスト。次を順に確認する:
+    // 1. リクエストのパス・メソッド・Authorization/リースヘッダー・Cache-Control と本文がフィクスチャどおり。
+    // 2. 同じ ACK を 2 回送っても同じ応答（再試行しても汎用 ACK の内容が変わらない＝冪等）。
+    // 3. 3 回目は送信後に呼び出し側の Map を書き換えても、送られる本文・応答検証に影響しない
+    //    （transport が呼び出し時点の値をコピーしていること）。CountDownLatch でサーバー側を待たせて競合を作る。
+    // 4. 他リースの session、改ざんした reference、リダイレクト追従設定の HttpClient、
+    //    protocolVersion を 1.0（BigDecimal）にした要求は送信前に IllegalArgumentException で拒否（通信回数は 3 のまま）。
+    // 5. RuntimeTransport の既定実装（acknowledgeCsi 未実装）は 501 workspace_csi_acknowledgement_unavailable を返す。
     @Test
     void componentMockVerifiesOriginalHeadersExactWireAndRetryWithoutChangingGenericAck() throws Exception {
         var fixture = fixtures();
@@ -53,6 +70,7 @@ class ManagedCsiAcknowledgementHttpTransportTest {
         var request = map(fixture.get("request"));
         var response = map(fixture.get("response"));
         var capture = map(response.get("captureIdentity"));
+        // 【補足】サーバースレッド内の assert 失敗はテストスレッドに伝わらないため、errors に溜めて最後に空であることを確認する。
         var errors = new ConcurrentLinkedQueue<Throwable>();
         var calls = new AtomicInteger();
         var allowMutableReply = new CountDownLatch(1);
@@ -118,6 +136,12 @@ class ManagedCsiAcknowledgementHttpTransportTest {
         }
     }
 
+    // 【補足】異常応答の分類テスト。replies キューの応答を 1 件ずつ返し、statuses の期待ステータスと対応させる:
+    //  0: state が想定外（settled）→ 409 / 1: captureIdentity の bindingGeneration 不一致 → 409
+    //  2: JSON の後ろに余計なトークン → 409 / 3: 重複キー "state" → 409 / 4: 不正な UTF-8 バイト列 → 409
+    //  5: 16 KiB + 1 バイトの本文（サイズ上限超過）→ 413 / 6: no-store・Content-Type ヘッダーなし → 400
+    //  7: Content-Encoding: gzip（圧縮応答は不許可）→ 400 / 8〜10: サーバーのエラー応答 409/401/501 はそのまま伝える
+    // 応答を寛容に受け入れると、改ざん・取り違えた ACK を正規の確認として保存してしまうため厳格に検証する。
     @Test
     void rejectsStrictBodyFailuresIdentityConflictsHeadersLimitsAndErrorBodies() throws Exception {
         var fixture = fixtures();
@@ -176,6 +200,10 @@ class ManagedCsiAcknowledgementHttpTransportTest {
         }
     }
 
+    // 【補足】期限（500ms）は「ヘッダー受信まで」ではなく「本文を読み終えるまで」を含むことを検証する。
+    // サーバーは 200 とヘッダー、本文の先頭 '{' だけを送って止まる。transport が期限切れで
+    // managed_runtime_unavailable を返し、3 秒以内に戻れば OK。期限が本文読み取りを含まないと、
+    // 応答の遅い Runtime によって呼び出し側が無期限にブロックされてしまう。
     @Test
     void totalDeadlineIncludesAResponseBodyThatNeverFinishes() throws Exception {
         var fixture = fixtures();
@@ -219,6 +247,10 @@ class ManagedCsiAcknowledgementHttpTransportTest {
         }
     }
 
+    // 【補足】期限切れ時、transport は HTTP 通信のキャンセル（CompletableFuture.cancel）の完了を待たずに
+    // 失敗を返すことを検証する。StalledExchangeClient の cancel 内で「呼び出し側が戻ったか」を最大 5 秒待ち、
+    // 戻っていれば cancelSawCallerReturn=true。もし transport が cancel を同期的に待っていると、
+    // 互いに待ち合うため false になる（＝キャンセル処理が遅い HTTP 実装で呼び出し側が巻き込まれる不具合）。
     @Test
     void deadlineFailureDoesNotWaitForTheExchangeCancel() throws Exception {
         var fixture = fixtures();
@@ -249,15 +281,22 @@ class ManagedCsiAcknowledgementHttpTransportTest {
         assertTrue(cancelSawCallerReturn.get(), "the deadline failure waited for the exchange cancel");
     }
 
+    // 【補足】非同期呼び出し（CompletionStage）を join し、CompletionException に包まれた原因が
+    // RuntimeBrokerException であることを確認して取り出すヘルパー。同期的に投げられる例外は対象外。
     private static RuntimeBrokerException failure(java.util.function.Supplier<CompletionStage<Map<String, Object>>> call) {
         return assertInstanceOf(RuntimeBrokerException.class,
                 assertThrows(CompletionException.class, () -> call.get().toCompletableFuture().join()).getCause());
     }
 
+    // 【補足】偽サーバーが返す 1 件分の応答定義。headers=true なら no-store/JSON ヘッダーを付け、
+    // encoded=true なら Content-Encoding: gzip を付ける（本文は実際には圧縮しない）。
     private record Reply(int status, byte[] body, boolean headers, boolean encoded) {
     }
 
     /** Never answers a request; runs {@code onCancel} inside the exchange cancel, on the cancelling thread. （リクエストには一切応答しない。通信のキャンセル処理中に、キャンセルしたスレッド上で onCancel を実行する。） */
+    // 【補足】java.net.http.HttpClient の最小限のスタブ。sendAsync は永遠に完了しない Future を返し、
+    // cancel() が呼ばれたときだけ onCancel を実行する。ネットワークに一切触れずに期限切れの経路を再現できる。
+    // それ以外の抽象メソッドは transport が使わないため、空値か UnsupportedOperationException で埋めている。
     private static final class StalledExchangeClient extends HttpClient {
         private final Runnable onCancel;
 
@@ -334,6 +373,10 @@ class ManagedCsiAcknowledgementHttpTransportTest {
         }
     }
 
+    // 【補足】acknowledgeCsi をオーバーライドしない RuntimeTransport 実装。インターフェースの default 実装が
+    // 501（workspace_csi_acknowledgement_unavailable）を返すことを確かめるためだけに使う。
+    // （現在の packages/managed-agent-server 側の RuntimeTransport からは acknowledgeCsi が削除済みで、
+    //  このテストはアーカイブ前のインターフェースを前提にしている。）
     private static final class UnsupportedTransport implements RuntimeTransport {
         @Override
         public CompletionStage<Void> acquire(RuntimeLease lease, RuntimeSession session) {

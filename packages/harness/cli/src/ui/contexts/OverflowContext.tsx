@@ -16,6 +16,12 @@ import {
   useEffect,
 } from 'react';
 
+// 【補足】このファイルの役割: 「表示しきれず切り詰められた（オーバーフローした）領域」の ID 集合を共有する Context。
+// MaxSizedBox.tsx などが内容が収まらないときに addOverflowingId() で登録し、
+// ShowMoreLines.tsx などがその集合を見て「Ctrl+O で全文表示」といった案内を出す。
+// Provider は interactiveCli.tsx で配置される。
+// 状態（State）と操作（Actions）を別の Context に分けているのは、操作だけ使うコンポーネントが
+// 集合の変化のたびに再描画されないようにするため。どちらも Provider 外では undefined を返す。
 export interface OverflowState {
   overflowingIds: ReadonlySet<string>;
 }
@@ -63,6 +69,10 @@ export const OverflowProvider: React.FC<{ children: React.ReactNode }> = ({
     // This prevents "Maximum update depth exceeded" errors during layout shifts.
     // マイクロタスクで更新をまとめ、同期的な再帰を断ち切る。
     // レイアウトがずれた際の「Maximum update depth exceeded」エラーを防ぐ。
+    // 【注意: 実装との差異】上のコメントは「マイクロタスク（microtask）」と書いているが、実装は setTimeout(…, 0) で、
+    // これはマイクロタスクではなくマクロタスク（タイマー）として次のイベントループ周回で実行される。
+    // いずれにせよ「同期的な再帰を断ち切り、複数の更新を 1 回にまとめる」という目的は果たしている。
+    // timeoutRef が null でない間（予約済みの間）は新たに予約しないので、短時間の追加・削除は 1 回の state 更新になる。
     timeoutRef.current = setTimeout(() => {
       timeoutRef.current = null;
       setOverflowingIds((prevIds) => {
@@ -79,6 +89,7 @@ export const OverflowProvider: React.FC<{ children: React.ReactNode }> = ({
     }, 0);
   }, []);
 
+  // 【補足】アンマウント時に予約済みのタイマーを取り消す（消えたコンポーネントの state 更新を防ぐ）。
   useEffect(
     () => () => {
       if (timeoutRef.current) {

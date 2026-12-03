@@ -36,6 +36,18 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// 【補足】このファイルの役割: 外部ストレージ（external storage。クラウドのボリューム等、managed-agent の
+// ホスト外にある永続ディスク）を「ワークスペースの別名（alias）」として登録する機能のテスト。
+// 対象: ExternalStorageRegistrationStore（DB への登録）と ExternalStorageRegistrationController
+// （運用者向け内部 API POST /internal/managed-workspaces/v1/storage:register-external）。
+// 用語:
+// - identity: (providerId, physicalKey, registrationRevision) = どのプロバイダーのどの物理ボリュームか。
+//   ma_storage_owner（物理所有者行）に対応する。
+// - alias: (tenantWorkspaceId, aliasPath, mountRoot) = テナントから見えるワークスペース名とマウント先。ma_storage に対応。
+// - 冪等キー（idempotency key）: 同じキーでの再送は同じ結果を返し、内容が違えば idempotency_conflict。
+// 検証観点: 再起動後も登録が再現されること、既存の所有関係を書き換えないこと、運用者（ループバック +
+// トークン）以外は登録できないこと、入力検証、読み取り経路の分離と破損データへの耐性。
+// ExternalWorkspaceMaterializationTest など他の外部ワークスペース系テストもこの API の前提に依存する。
 public class ExternalStorageRegistrationTest {
     private static final String ROUTE = "/internal/managed-workspaces/v1/storage:register-external";
     private final ObjectMapper json = new ObjectMapper();
@@ -46,11 +58,15 @@ public class ExternalStorageRegistrationTest {
     private ServerProperties server;
     private MockMvc mvc;
 
+    // 【補足】DB の取得フック。既定は H2 インメモリだが、サブクラスで実 MySQL に差し替えられるよう public にしている。
     public DataSource source() {
         return new DriverManagerDataSource("jdbc:h2:mem:external-storage-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】準備: スキーマ作成、ストアと設定（運用者トークン operator-secret、サーバーの待受アドレス 127.0.0.1）を用意し、
+    // MockMvc（サーブレットコンテナを起動せずにコントローラーを HTTP 風に呼べる Spring のテスト道具）を組み立てる。
+    // 本番と同じフィルター（リクエスト ID、テナント文脈）と例外ハンドラーも付ける。
     @BeforeEach
     public void setUp() throws Exception {
         var source = source();
@@ -68,6 +84,11 @@ public class ExternalStorageRegistrationTest {
                 .addFilters(new RequestIdFilter(), new TenantContextFilter(json)).build();
     }
 
+    // 【補足】手順:
+    // 1. API で登録 → 200、種別 EXTERNAL。物理所有者行はマウント未確認（UNVERIFIED）で保持者なし、ランタイム紐付けもまだ無い。
+    // 2. スキーマ初期化を再実行し新しいストアを作る（＝再起動を模擬）→ 同じキーの再登録は同じ registrationId と登録時刻を返す。
+    // 3. 別のリクエスト ID（相関 ID）で再送しても結果は同じで、応答ヘッダーには新しいリクエスト ID が載る。
+    // 4. 所有者行は変わらず、受付票は 1 件だけ。受付票の結果 JSON にリクエスト ID やトークンが含まれない（秘密の漏えい防止）。
     @Test
     public void registrationSurvivesRestartAndCorrelationChangesWithoutMutatingOwnership()
             throws Exception {
@@ -96,6 +117,10 @@ public class ExternalStorageRegistrationTest {
                 .doesNotContain("request-one", "request-two", "operator-secret");
     }
 
+    // 【補足】一度登録した後、物理キー・プロバイダー・リビジョン・別名を 1 つずつ変えた登録を試す。
+    // 同じ冪等キーなら idempotency_conflict、別キーなら alias_conflict（既存の所有関係と衝突）となり、
+    // DB は一切変わらないこと。別テナントでも同じ物理ボリュームや別名パスは奪えない。
+    // 最後に、衝突しない組み合わせなら別テナントでも登録できることを確認する。
     @Test
     public void conflictsNeverRebindAliasesPhysicalOwnersOrIdempotencyKeys() {
         var original = registration("provider", "volume", "workspace", "/aliases/one");
@@ -122,6 +147,8 @@ public class ExternalStorageRegistrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage_owner", Integer.class)).isEqualTo(2);
     }
 
+    // 【補足】2 テナントが同時に同じ別名パス "/shared" を登録しようとしたら、勝者は必ず 1 人だけ（もう一方は alias_conflict）。
+    // ExecutorService を try-with-resources で使うと、ブロック終了時に全タスクの完了を待って閉じる（Java 19+）。
     @Test
     public void concurrentCrossTenantAliasRegistrationHasExactlyOneWinner() throws Exception {
         var start = new CountDownLatch(1);
@@ -144,6 +171,9 @@ public class ExternalStorageRegistrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】既存のローカル（LOCAL / UNREGISTERED）別名を外部登録で乗っ取ることはできない（alias_conflict）。
+    // 逆に、外部登録した別名は「ローカル実行用の別名」を要求するガード（WorkspaceStorageKindGuard 等）を通過できない。
+    // ローカルと外部でストレージの扱いが混ざると、別ホストのディスクをローカルとして書き換える事故が起き得るため。
     @Test
     public void externalRegistrationCannotEnterLocalExecutionAndCannotAdoptLegacyAliases() {
         for (String kind : List.of("LOCAL", "UNREGISTERED")) {
@@ -165,6 +195,12 @@ public class ExternalStorageRegistrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage_owner", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】アクセス制御: 次のいずれも 403 になり、DB に何も書かれないこと。
+    // - Authorization ヘッダー（運用者トークン）が無い。
+    // - 接続元がループバック以外（X-Forwarded-For で 127.0.0.1 を偽装しても無効）。
+    // - 内部用サーバーのポートが別に設定されている（このポートでの受付は不可）。
+    // - サーバーが 0.0.0.0（全インターフェース）で待ち受けている。
+    // - 運用者トークンが未設定（空文字）。
     @Test
     public void onlyLoopbackOperatorCanRegisterAndForwardedHeadersGrantNoAccess()
             throws Exception {
@@ -188,11 +224,14 @@ public class ExternalStorageRegistrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt", Integer.class)).isZero();
     }
 
+    // 【補足】入力検証: 危険なマウントパス（ルート、".." を含む、"//"、末尾 "/"、相対パス、Windows パス）や、
+    // 小数のリビジョン、"/" を含む物理キー、JSON キーの重複は 400 で拒否する。エラーメッセージは固定文言で、
+    // 入力値をそのまま返さない（攻撃者への情報漏えいを防ぐ）。
     @Test
     public void unsafePathsAndNonStorageIdentitiesAreRejectedWithoutLeakingInput()
             throws Exception {
         String valid = body(registration("provider", "volume", "workspace", "/aliases/one"), "key", "request");
-        for (String invalid : List.of("/", "/a/../b", "/a//b", "/a/", "relative", "C:\\private")) {
+        for (String invalid : List.of("/", "/a/../b", "/a//b", "/a/", "relative", "C:\\private")) { // 不正なマウントパスの例
             var document = json.readTree(valid);
             ((com.fasterxml.jackson.databind.node.ObjectNode) document.path("alias")).put("mountRoot", invalid);
             mvc.perform(operator().content(document.toString())).andExpect(status().isBadRequest())
@@ -208,6 +247,9 @@ public class ExternalStorageRegistrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage", Integer.class)).isZero();
     }
 
+    // 【補足】プロビジョナー（ワークスペースの実行環境を用意する側）が使う読み取り API find() の検証。
+    // 登録内容をすべて取り出せること、toString() が中身を出さない（ログへの漏えい防止）こと、別テナント・
+    // 別名では見つからないこと、読み取りで DB を書き換えないこと、テナント null は 400 になること。
     @Test
     public void theProvisionerReadPathResolvesOnlyTheTenantBoundAlias() {
         var registration = registration("provider", "volume", "workspace", "/aliases/one");
@@ -240,6 +282,8 @@ public class ExternalStorageRegistrationTest {
                 });
     }
 
+    // 【補足】複数別名の登録状態をまとめて取得する states()。空入力では SQL を発行しない、重複や存在しない ID は無視、
+    // テナントごとに分離される。発行 SQL は常にテナント条件と IN 句付きであることを StoreLockTrace で確認する。
     @Test
     public void batchStatesUseCanonicalAliasesForEachPageAndIgnoreDuplicateInputs() {
         store.registerExternalStorage("tenant", "one", registration("provider", "one", "one", "/aliases/one"));
@@ -263,6 +307,9 @@ public class ExternalStorageRegistrationTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"alias", "tenant", "storage", "json", "revision", "owner", "mount", "retired"})
+    // 【補足】"bad" 側の行を 8 通りの方法で DB 上で直接壊し（物理対応の不整合・テナント/ID の変更・JSON 破損・
+    // リビジョン不一致・他の所有者を指す・マウント先の変更・退役済み）、壊れた行だけが結果から除外され、
+    // 正常な "good" は引き続き返ることを確認する。1 件の破損で一覧全体が失敗しないようにするため。
     public void batchStatesIsolateCorruptOrMismatchedRegistrations(String corruption) {
         store.registerExternalStorage("tenant", "good", registration("provider", "good", "good", "/aliases/good"));
         store.registerExternalStorage("tenant", "bad", registration("provider", "bad", "bad", "/aliases/bad"));
@@ -289,6 +336,7 @@ public class ExternalStorageRegistrationTest {
         assertThat(store.states("tenant", List.of("bad"))).isEmpty();
     }
 
+    // 【補足】DB の列と保存済み JSON が食い違っていたら、409 external_storage_registration_mismatch で拒否する。
     @Test
     public void theProvisionerReadPathRefusesADurableRowThatDisagreesWithItself() {
         store.registerExternalStorage("tenant", "key",
@@ -303,6 +351,7 @@ public class ExternalStorageRegistrationTest {
         assertReadPathMismatch();
     }
 
+    // 【補足】退役処理中（RETIRING）・退役済み（RETIRED）の登録は「存在しない」扱い。REGISTERED に戻せば再び見える。
     @Test
     public void aRetiredOrRetiringRegistrationResolvesEmpty() {
         store.registerExternalStorage("tenant", "key",
@@ -317,6 +366,8 @@ public class ExternalStorageRegistrationTest {
         assertThat(store.find("tenant", "workspace")).isPresent();
     }
 
+    // 【補足】リビジョンの上限は 2^53-1（9007199254740991）。JSON の数値は多くの実装（JavaScript など）で倍精度浮動小数点
+    // として扱われ、これを超えると整数を正確に表せないため。DTO と runtime-broker 側のレジストリ記録の両方で同じ上限を確認する。
     @Test
     public void aRegistrationRevisionMustStayInsideTheExactJsonRange() {
         long max = ExternalStorageRegistration.ExternalStorageIdentity
@@ -337,6 +388,7 @@ public class ExternalStorageRegistrationTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    // 【補足】保存済み JSON が読めない場合は恒久的エラーではなく、再試行可能な 503 runtime_external_unavailable にする。
     @Test
     public void anUnreadableRegistrationIsRetryableInsteadOfPermanent() {
         store.registerExternalStorage("tenant", "key",
@@ -359,6 +411,7 @@ public class ExternalStorageRegistrationTest {
                 });
     }
 
+    // 【補足】正規の運用者リクエスト（ループバック接続 + 正しい Bearer トークン + テナントヘッダー）を組み立てるヘルパー。
     private MockHttpServletRequestBuilder operator() {
         return post(ROUTE).contentType("application/json").header("X-Qwen-Tenant-Id", "tenant")
                 .header("Authorization", "Bearer operator-secret").with(request -> {

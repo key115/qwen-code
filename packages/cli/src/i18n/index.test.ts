@@ -4,12 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: packages/cli/src/i18n/index.ts（CLI の多言語化の中核）のテスト。
+// 1) 辞書ファイルの読み込みとフォールバック（ユーザー辞書 ~/.qwen/locales → 同梱辞書 → 相対 import）
+// 2) 言語コードの正規化（zh-CN → zh、pt_BR.UTF-8 → pt など）
+// 3) ツール名バッジの翻訳（localizeToolDisplayName）と翻訳漏れの検出
+// 4) 言語切り替え中も旧言語を保つこと
+// を検証する。index.ts はモジュールレベルの状態（現在の言語・読み込み済み辞書）を持つため、
+// 多くの describe で vi.resetModules() を呼び、各テストで `await import('./index.js')` し直して
+// 新しいモジュールインスタンス（初期状態）から始めている。
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Storage } from '@qwen-code/qwen-code-core';
 
+// 【補足】ディスク上の辞書ファイルが無い・壊れている場合に、ビルドに同梱された（bundled）組み込み辞書へ
+// フォールバックできることの検証。
 describe('bundled locale fallback', () => {
   beforeEach(() => {
     vi.resetModules();
@@ -20,6 +31,10 @@ describe('bundled locale fallback', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】node:fs の existsSync を vi.doMock で部分的に差し替え、`.qwen/locales` や `i18n/locales` 配下の
+  // パスはすべて「存在しない」と答えさせる。それでも組み込み辞書から中国語訳が得られ、/language コマンドの
+  // 説明文も翻訳済みになっていることを確認する。vi.doMock は vi.mock と違い巻き上げ（hoist）されないので、
+  // その後の動的 import にだけ効く。タイムアウトは 20 秒（辞書の読み込みが重いため）。
   it('loads bundled builtin translations when locale files are absent on disk', async () => {
     const qwenLocalePathPattern =
       /([\\/]\.qwen|[\\/]i18n)[\\/]locales([\\/]|$)/;
@@ -50,6 +65,8 @@ describe('bundled locale fallback', () => {
     );
   }, 20000);
 
+  // 【補足】ユーザー辞書（一時ディレクトリを ~/.qwen とみなすよう Storage.getGlobalQwenDir をスパイ）の
+  // default export が null の場合、不正な辞書として無視し同梱辞書を使うこと。
   it('falls back to bundled translations when a user locale default export is null', async () => {
     const tempDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-i18n-null-locale-'),
@@ -72,6 +89,8 @@ describe('bundled locale fallback', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   }, 20000);
 
+  // 【補足】default export が配列（オブジェクトではない）場合も不正な辞書として無視すること。
+  // typeof [] === 'object' なので、配列を明示的に弾く検証が必要になる。
   it('falls back to bundled translations when a user locale default export is an array', async () => {
     const tempDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-i18n-array-locale-'),
@@ -95,6 +114,7 @@ describe('bundled locale fallback', () => {
   }, 20000);
 });
 
+// 【補足】index.ts が対応言語一覧と必須翻訳キー一覧を再エクスポートしていることの確認。
 describe('public i18n exports', () => {
   it('re-exports supported languages and required translation keys', async () => {
     const i18n = await import('./index.js');
@@ -104,6 +124,7 @@ describe('public i18n exports', () => {
   });
 });
 
+// 【補足】ロケール文字列を、辞書を読み込む前に対応言語コードへ正規化することの検証。
 describe('language normalization', () => {
   beforeEach(() => {
     vi.resetModules();
@@ -114,6 +135,7 @@ describe('language normalization', () => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】'zh-CN'（BCP 47 形式）は 'zh' に正規化され、中国語（簡体字）の辞書が使われること。
   it('normalizes explicit locale IDs before loading translations', async () => {
     const { setLanguageAsync, getCurrentLanguage, t } = await import(
       './index.js'
@@ -125,6 +147,7 @@ describe('language normalization', () => {
     expect(t('show version info')).toBe('显示版本信息');
   });
 
+  // 【補足】'pt_BR.UTF-8'（POSIX の LANG 形式）は 'pt' に正規化され、ポルトガル語の辞書が使われること。
   it('normalizes explicit POSIX locale strings before loading translations', async () => {
     const { initializeI18n, getCurrentLanguage, t } = await import(
       './index.js'
@@ -137,7 +160,9 @@ describe('language normalization', () => {
   });
 });
 
+// 【補足】languages.ts の resolveSupportedLanguage(): 対応言語の中から最も長く一致するものを選ぶ処理の検証。
 describe('supported language resolution', () => {
+  // 【補足】zh-TW（繁体字）は対応言語にあるので、'zh' ではなく 'zh-TW' を選ぶこと（区切りや .UTF-8 も許容）。
   it('prefers the longest supported locale match', async () => {
     const { resolveSupportedLanguage } = await import('./languages.js');
 
@@ -146,6 +171,7 @@ describe('supported language resolution', () => {
     expect(resolveSupportedLanguage('zh-TW.UTF-8')).toBe('zh-TW');
   });
 
+  // 【補足】zh-CN や zh-HK のように専用辞書が無い中国語ロケールは、従来どおり 'zh' にフォールバックすること。
   it('keeps existing fallback behavior for generic Chinese locales', async () => {
     const { resolveSupportedLanguage } = await import('./languages.js');
 
@@ -154,11 +180,14 @@ describe('supported language resolution', () => {
   });
 });
 
+// 【補足】ツール呼び出しの表示バッジ（'Shell' など）を翻訳する localizeToolDisplayName() の検証。
+// 翻訳キーは `toolDisplayName.<名前>` という名前空間付きで、同じ綴りの一般 UI 文字列と衝突しない。
 describe('localizeToolDisplayName', () => {
   beforeEach(() => {
     vi.resetModules();
   });
 
+  // 【補足】中国語でツールバッジが翻訳される一方、同じ綴りの一般 UI 文字列 'Shell' は別扱いになること。
   it('translates tool badges without colliding with generic UI strings', async () => {
     const { setLanguageAsync, localizeToolDisplayName, t } = await import(
       './index.js'
@@ -186,6 +215,7 @@ describe('localizeToolDisplayName', () => {
     expect(t('Shell')).toBe('Shell');
   });
 
+  // 【補足】英語設定や未登録ツールでは、英語の表示名をそのまま返すこと。
   it('falls back to the English display name for untranslated tools', async () => {
     const { setLanguageAsync, localizeToolDisplayName } = await import(
       './index.js'
@@ -201,6 +231,7 @@ describe('localizeToolDisplayName', () => {
     expect(localizeToolDisplayName('MysteryTool')).toBe('MysteryTool');
   });
 
+  // 【補足】ロシア語で TodoList（セッションのタスク一覧）と TaskList（チームのタスク一覧）が別の訳になること。
   it('distinguishes the Russian session and team task lists', async () => {
     const { setLanguageAsync, localizeToolDisplayName } = await import(
       './index.js'
@@ -237,6 +268,7 @@ describe('localizeToolDisplayName', () => {
     },
   );
 
+  // 【補足】上の it.each と同じ内容を zh について単独でも確認するテスト（重複しているが既存のもの）。
   it('has a zh translation for every core tool display name', async () => {
     const { setLanguageAsync, localizeToolDisplayName } = await import(
       './index.js'
@@ -265,11 +297,14 @@ describe('localizeToolDisplayName', () => {
   });
 });
 
+// 【補足】非同期の言語切り替え setLanguageAsync() の検証。
 describe('setLanguageAsync', () => {
   beforeEach(() => {
     vi.resetModules();
   });
 
+  // 【補足】新しい辞書の読み込みが完了するまでは getCurrentLanguage() が旧言語を返し、
+  // 完了後に初めて新言語へ切り替わること（言語と辞書の不整合な中間状態を見せない）。
   it('keeps the previous language until the new dictionary has loaded', async () => {
     const { setLanguageAsync, getCurrentLanguage } = await import('./index.js');
     await setLanguageAsync('en');

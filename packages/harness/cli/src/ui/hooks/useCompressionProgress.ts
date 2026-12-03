@@ -14,6 +14,18 @@ import {
 import type { CompressionProgressView } from '../contexts/UIStateContext.js';
 import { getCompressionModelRequestFailureText } from '../../utils/compressionFailureText.js';
 
+// 【補足】このファイルの役割: 会話履歴の圧縮（compaction: 長くなった会話を LLM に要約させてトークン数を減らす処理）の
+// 進捗を、画面に表示する進捗バー用の状態（CompressionProgressView: 段階・ラベル・パーセント・色調）に変換するフック。
+// - core が発行する CoreEvent.CompressionProgress イベント（starting → summarizing → post_processing → done / failed）を購読する。
+// - 呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx（useCompressionProgress(config.getSessionId())）。
+// - 表示上の工夫:
+//   1. すぐ終わる圧縮で一瞬だけバーが出てちらつかないよう、SHOW_DELAY_MS（200ms）待ってから表示する。
+//   2. 要約中は進み具合が分からないので、時間経過で上限（75%）にゆっくり近づく曲線で疑似的に進める。
+//   3. 後処理・完了の段階では、目標値まで一定時間かけて滑らかに増やす（tween）。
+//   4. パーセントは後戻りさせない。完了後は少し表示を維持してから消す。
+
+// 【補足】各種の時間（ms）とパーセントの定数。SUMMARIZING_TIME_CONSTANT_SECONDS は要約中の疑似進捗曲線の時定数
+// （約 35 秒で 8%→75% の約 63% 地点まで進む）。
 const SHOW_DELAY_MS = 200;
 const COMPLETE_HOLD_MS = 400;
 const FAILURE_HOLD_MS = 1_500;
@@ -25,6 +37,8 @@ const SUMMARIZING_START = 8;
 const SUMMARIZING_SOFT_CEILING = 75;
 const SUMMARIZING_TIME_CONSTANT_SECONDS = 35;
 
+// 【補足】段階ごとの既定の表示内容。`Record<K, V>` はキー K から値 V への対応表の型（Java の Map<K, V> を
+// オブジェクトリテラルで書くイメージ）。`Omit<T, 'stage'>` は T から stage プロパティを除いた型。
 const STAGE_VIEWS: Record<
   CompressionProgressPayload['stage'],
   Omit<CompressionProgressView, 'stage'>
@@ -79,6 +93,9 @@ export function useCompressionProgress(
   const showTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // 【補足】イベント購読のエフェクト。セッション（sessionScopeId）が変わったら状態をリセットして購読し直す。
+  // ref の役割: latestViewRef = 最新の表示内容（タイマーのコールバックから参照するため）、
+  // visibleRef = すでに画面に表示しているか、showTimerRef / clearTimerRef = 表示開始・消去の遅延タイマー。
   useEffect(() => {
     latestViewRef.current = null;
     visibleRef.current = false;
@@ -102,6 +119,9 @@ export function useCompressionProgress(
       setView(null);
     };
 
+    // 【補足】進捗イベントの処理。他のセッションやサブエージェント側（target !== 'main'）の圧縮は無視する。
+    // 段階ごとの分岐: 取り消し → 即消去、done → 表示中なら 100% まで滑らかに進めて少し後に消す、
+    // failed → 即表示して 1.5 秒後に消す、それ以外 → 表示中なら更新、未表示なら遅延表示タイマーを仕掛ける。
     const handleProgress = (payload: CompressionProgressPayload) => {
       if (
         payload.sessionScopeId !== sessionScopeId ||
@@ -223,6 +243,8 @@ export function useCompressionProgress(
     // プロバイダーからは要約の進み具合を割合で得られないため、ゆっくり上限に近づく曲線を使う。
     // 短時間でも表示が進み、長時間かかっても後処理との境界に早く到達しすぎない。
     // 丸めた割合が数秒変わらない間はスピナーで処理中と伝える。
+    // 【補足】疑似進捗の式: percent = 8 + (75 - 8) * (1 - e^(-t/35))。t は経過秒数。
+    // 例: 10 秒で約 25%、35 秒で約 50%、2 分で約 73% と、75% に漸近して超えない。
     const startedAt = Date.now();
 
     const interval = setInterval(() => {
@@ -260,6 +282,7 @@ export function useCompressionProgress(
     return () => clearInterval(interval);
   }, [view?.stage]);
 
+  // 【補足】post_processing（目標 90%）と done（目標 100%）の段階で、現在値から目標値まで一定時間で線形に増やすアニメーション。
   useEffect(() => {
     const stage = view?.stage;
     if (stage !== 'post_processing' && stage !== 'done') return;

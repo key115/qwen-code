@@ -16,6 +16,14 @@
 //! `get_window_state` の戻り値と同じ座標系。`from_zoom=true` の場合
 //! は click や double_click と同様に、直近に拡大表示した切り抜き領域から変換する。
 
+// 【補足】このファイルの役割: MCP ツール `drag` の macOS 実装。登録は tools/mod.rs。
+// 範囲選択・ドラッグ＆ドロップ・スライダー操作などに使う。経路は 2 つ:
+//   1. scope="desktop"（pid/window_id なし）: get_desktop_state の画面全体スクリーンショット座標で、
+//      グローバル HID（実際のマウス操作と同じイベント）としてドラッグする。
+//   2. ウィンドウ指定: ウィンドウ内スクリーンショット座標を画面座標に変換してドラッグする。
+//      macOS ではバックグラウンド（最前面にしない）ドラッグは非対応で、delivery_mode=foreground が必須。
+// ドラッグ中はエージェントカーソル（オーバーレイ）を押下状態にして軌跡に追従させる。
+
 use async_trait::async_trait;
 use cua_driver_contract::{ClickButton, DragInput};
 use cua_driver_core::{
@@ -42,6 +50,14 @@ impl DragTool {
     }
 }
 
+// 【補足】フォアグラウンドドラッグ開始前の安全確認。グローバル HID のイベントは「その座標に見えている
+// ウィンドウ」に届くため、別ウィンドウが上に重なっていると誤った相手をドラッグしてしまう。手順:
+//   1. 対象ウィンドウを前面に出す（raise_exact_ax_window）。
+//   2. 最大 900ms の間 20ms 間隔で、開始座標 (x, y) にある AX 要素が対象 pid・対象 window_id のものか、
+//      かつ最前面プロセスが対象かを調べる。
+//   3. その状態が 100ms 連続で安定したら OK。期限切れなら入力を一切送らずエラーにする。
+// AX の問い合わせはタイムアウト 0.1 秒に設定し、応答しないアプリで固まらないようにしている。
+// CFRelease は Core Foundation オブジェクトの手動解放（Rust の所有権管理外なので明示的に呼ぶ）。
 fn prepare_foreground_drag(pid: i32, window_id: u32, x: f64, y: f64) -> anyhow::Result<()> {
     use crate::ax::bindings::*;
     use core_foundation::base::{CFRelease, CFTypeRef};
@@ -176,6 +192,10 @@ impl Tool for DragTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        // 【補足】デスクトップ経路: 型付き入力（DragInput）として検証し、スクリーンショット座標を画面座標に変換。
+        // 既定値の補完と範囲の丸め（duration_ms は最大 10 秒、steps は 1〜200）を行ってからドラッグする。
+        // ドラッグ前後で SetPressed(true/false) を送り、オーバーレイのカーソルを「押下中」の見た目にする。
+        // 成功時のみレジストリにカーソルの最終位置（終点）を記録する。
         let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
@@ -256,6 +276,8 @@ impl Tool for DragTool {
         // 受け付けない画面で明示的に選ぶ最後の手段で、click と同じ skylight の
         // 補助処理を使う。前面に出すウィンドウを特定するため、window_id が必須となる。
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
+        // 【補足】macOS ではバックグラウンドのドラッグイベントを確実に届けられないため、明示的に拒否し、
+        // "sent": false（何も送っていない）を構造化結果で伝える。エージェントは set_value 等の代替手段を選べる。
         if !delivery_mode.is_foreground() {
             return ToolResult::error(
                 "Background drag is unavailable on macOS; use set_value for a slider or another semantic action."
@@ -305,6 +327,10 @@ impl Tool for DragTool {
             }
         };
 
+        // 【補足】座標変換は 2 通りのどちらか一方:
+        // - from_zoom=true: zoom ツールで拡大した画像上の座標 → ウィンドウ座標（zoom_registry の情報を使う）。
+        // - それ以外: get_window_state が縮小したスクリーンショットを返していた場合、その縮小率（ratio）で
+        //   元のピクセル座標に戻す（例: 半分に縮小なら ratio=2 を掛ける）。
         // from_zoom: translate from last zoom crop context.
         // from_zoom は直近の拡大用切り抜き領域を基準に座標を変換する。
         if from_zoom {
@@ -370,6 +396,8 @@ impl Tool for DragTool {
         // Dock や背面のアプリのアイコンにドロップすると、ドラッグ＆ドロップの副作用で
         // 補助ウィンドウが開くことがある。一部の Chromium ビルドでは mouseDown だけで
         // 対象アプリがアクティブになる。両方を検出して報告するため、操作全体を囲む。
+        // 【補足】操作前の最前面アプリとウィンドウ構成を記録（snapshot）しておき、操作後に
+        // finish_window_observation() で比較して、新しいウィンドウ出現やフォーカス移動を結果に付記する。
         let prior_front = apps::frontmost_pid();
         let fg = delivery_mode.is_foreground() && window_id.is_some();
         let snapshot = if fg {
@@ -386,6 +414,11 @@ impl Tool for DragTool {
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::SetPressed(true),
         );
+        // 【補足】with_focus_suppressed(対象pid or None, 元の最前面, ラベル, 非同期処理):
+        // 処理中に対象アプリが勝手に前面化した場合に元へ戻す仕組み。fg（フォアグラウンド）時は
+        // 意図的に前面化するので None を渡して抑制を無効にする。
+        // 内側では spawn_blocking でドラッグ（mouseDown → 補間した mouseDragged を steps 回 → mouseUp）を
+        // 同期的に合成し、各点でオーバーレイのカーソルを追従させるコールバックを呼ぶ。
         let drag_input = focus_guard::with_focus_suppressed(
             // Foreground drag deliberately activates the target so the global
             // HID stream carries the pressed-button state. A suppression lease
@@ -499,6 +532,10 @@ impl Tool for DragTool {
         } else {
             ""
         };
+        // 【補足】イベントを送れたことは分かるが、アプリ側で意図どおり動いたかはドライバーでは確認できないため
+        // "verified": false とし、スクリーンショットで確認するよう LLM に促す文言を付けている。
+        // 【注意: 実装との差異】この時点まで来るのは delivery_mode=foreground の場合だけだが、
+        // 文言は "(background CGEvent; ...)" のままになっている。
         match result {
             Ok(Ok(())) => ToolResult::text(format!(
                 "✅ Posted drag{btn_suffix}{mod_suffix} to pid {pid} \

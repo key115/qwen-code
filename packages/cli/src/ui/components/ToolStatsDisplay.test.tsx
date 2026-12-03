@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /stats tools で表示されるツール使用統計（ToolStatsDisplay.tsx）のテスト。
+// ツールごとの呼び出し回数・成功/失敗数・所要時間と、ユーザーによる承認判断（accept / reject / modify）の集計を描画する。
+// 統計は useSessionStats()（../contexts/SessionContext.tsx）から取得するので、その Hook をモックして値を注入し、
+// 描画結果をスナップショット（__snapshots__ に保存）と比較する。
 import { render } from 'ink-testing-library';
 import { describe, it, expect, vi } from 'vitest';
 import { ToolStatsDisplay } from './ToolStatsDisplay.js';
@@ -11,6 +15,8 @@ import * as SessionContext from '../contexts/SessionContext.js';
 import type { SessionMetrics } from '../contexts/SessionContext.js';
 
 // Mock the context to provide controlled data for testing
+// 訳: テスト用に値を制御できるよう、Context（SessionContext）をモックする。
+// 【補足】importOriginal で本物のモジュールを取り込み、useSessionStats だけを差し替える部分モック。
 vi.mock('../contexts/SessionContext.js', async (importOriginal) => {
   const actual = await importOriginal<typeof SessionContext>();
   return {
@@ -21,6 +27,7 @@ vi.mock('../contexts/SessionContext.js', async (importOriginal) => {
 
 const useSessionStatsMock = vi.mocked(SessionContext.useSessionStats);
 
+// 【補足】指定した metrics を返すよう Hook をモックし、ToolStatsDisplay を描画するヘルパー。
 const renderWithMockedStats = (metrics: SessionMetrics) => {
   useSessionStatsMock.mockReturnValue({
     stats: {
@@ -38,6 +45,7 @@ const renderWithMockedStats = (metrics: SessionMetrics) => {
 };
 
 describe('<ToolStatsDisplay />', () => {
+  // 【補足】ツール呼び出しが 0 件なら「ツール呼び出しはありません」というメッセージを表示することを確認。
   it('should render "no tool calls" message when there are no active tools', () => {
     const { lastFrame } = renderWithMockedStats({
       models: {},
@@ -57,6 +65,7 @@ describe('<ToolStatsDisplay />', () => {
     expect(lastFrame()).toMatchSnapshot();
   });
 
+  // 【補足】ツール 1 種類の統計が正しく表示されることを確認。
   it('should display stats for a single tool correctly', () => {
     const { lastFrame } = renderWithMockedStats({
       models: {},
@@ -83,6 +92,7 @@ describe('<ToolStatsDisplay />', () => {
     expect(output).toMatchSnapshot();
   });
 
+  // 【補足】複数ツール（失敗や reject / modify を含む）の統計が並んで表示されることを確認。
   it('should display stats for multiple tools correctly', () => {
     const { lastFrame } = renderWithMockedStats({
       models: {},
@@ -117,6 +127,7 @@ describe('<ToolStatsDisplay />', () => {
     expect(output).toMatchSnapshot();
   });
 
+  // 【補足】9 桁の巨大な値や長いツール名でも、列が折り返したり重なったりしないことをスナップショットで確認。
   it('should handle large values without wrapping or overlapping', () => {
     const { lastFrame } = renderWithMockedStats({
       models: {},
@@ -149,6 +160,7 @@ describe('<ToolStatsDisplay />', () => {
     expect(lastFrame()).toMatchSnapshot();
   });
 
+  // 【補足】承認判断が 0 件のとき、合意率（Overall Agreement Rate）を 0 除算せず「--」と表示することを確認。
   it('should handle zero decisions gracefully', () => {
     const { lastFrame } = renderWithMockedStats({
       models: {},

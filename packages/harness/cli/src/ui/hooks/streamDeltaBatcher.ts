@@ -27,7 +27,28 @@
  * - The trailing delay is clamped to [0, windowMs]: a backwards clock step
  *   degrades to debounce instead of freezing buffered content.
  */
-// 規則
+// ストリーミングで届くコンテンツの差分（delta）に対する、先頭＋末尾（leading+trailing）型の頻度制限（throttle）。
+//
+// ストリーミングでは差分イベント 1 件ごとに状態更新が 1 回まとめて行われ、React のコミットのたびに
+// yoga による全体のレイアウト計算（ink.tsx の onComputeLayout）が走る。そのため差分が溜まると、
+// 遅れて届いた差分 1 件ごとにレイアウト計算 1 回分のコストがかかる。このバッチャーは、連続する同じ種類の
+// 差分を時間幅（window）ごとに最大 1 回の反映へまとめつつ、しばらく何も来ていなかった後の最初の差分は即座に反映する。
+//
+// 規則:
+// - バッファー中のものと異なる種類の差分が来たら、順序を保つためにまずバッファーを反映し、続けて新しい差分を
+//   即座に反映する。種類の切り替わりはコンテンツブロック単位で起きる程度のまれな出来事で、同期的に行う必要がある
+//   （例: テキストが始まった瞬間に「考え中」表示を消すため）。
+// - `lastApplyAt === null` は「discard 以降まだ一度も反映していない」ことを表し、次の差分は先頭（leading edge）
+//   として即反映される。0 を番兵値に使わないのは、0 から始まる模擬時計（テスト）でも正しく動かすため。
+// - バッファーが空のときの反映は完全に何もしない（時計にも触れない）。区切りでの flush が次の先頭反映を遅らせないようにするため。
+// - 末尾（trailing）の待ち時間は [0, windowMs] の範囲に収める。時計が巻き戻っても、バッファーの内容が固まって
+//   表示されなくなるのではなく、単なるデバウンス（debounce）として振る舞うようにするため。
+//
+// 【補足】このファイルの役割と利用元:
+// - packages/harness/cli/src/ui/hooks/useRuntimeProjection.ts が、LLM のテキスト／思考（thinking）の差分を
+//   画面に反映する前にここで間引く（windowMs は FRAME_INTERVAL_MS / 2）。
+// - packages/harness/cli/src/ui/session/cliSessionBridge.ts でも同様に使われる。
+// - これがないと、高速なストリーミング時に差分ごとに再描画・レイアウト計算が走り、ターミナル描画が重くなる。
 
 export type StreamDeltaKind = 'text' | 'thinking';
 
@@ -97,6 +118,12 @@ export function createStreamDeltaBatcher(
   };
 
   return {
+    // 【補足】push の流れ:
+    // 1. 種類が切り替わったら、先に古い種類のバッファーを反映する。
+    // 2. 新しい差分をバッファーへ追記する。
+    // 3. 「初回」「直前に反映した種類と違う」「前回反映から windowMs 以上経過」のいずれかなら即反映（leading edge）。
+    // 4. そうでなければ、前回反映から windowMs 経過する時刻にタイマーを 1 つだけ仕掛け、そこでまとめて反映（trailing edge）。
+    // 例: windowMs=8 で 0,2,4,6ms に差分が来ると、0ms は即反映、2〜6ms の分は 8ms 時点で 1 回にまとめて反映される。
     push(kind, text) {
       if (bufferKind !== null && bufferKind !== kind) {
         applyNow();
@@ -114,6 +141,7 @@ export function createStreamDeltaBatcher(
         return;
       }
       if (timer === null) {
+        // 【補足】待ち時間 = 「前回反映 + windowMs」までの残り時間。Math.max/min で [0, windowMs] に制限する。
         const delay = Math.min(
           Math.max(lastApplyAt + windowMs - t, 0),
           windowMs,

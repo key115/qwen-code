@@ -12,6 +12,16 @@ import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import express from 'express';
 
+// 【補足】このファイルの役割: Java の HttpRuntimeTransportTest（exchangesToolV3WithTheRealTypeScriptHandler）から
+// node の子プロセスとして起動される相互運用（interop）テスト用サーバー。
+// 本物の TypeScript 実装（packages/cli の managed-runtime-tool-v3-routes / managed-runtime-tool-executor）で
+// Tool v3 の HTTP ルートを立て、Java の HttpRuntimeTransport と実際に通信させて形式のずれを検出する。
+// 起動後 stdout に「READY:<port>」を 1 行出し、Java 側はこれを読んで接続先を知る。
+// SIGTERM を受けると executor・サーバー・ストア・リースを順に閉じ、一時ディレクトリを削除して終了する。
+// 前提: packages/core と packages/cli をビルド済み（dist/ を import するため）。cwd はリポジトリルート。
+
+// 【補足】リポジトリルートからの相対パスで、ビルド済み JS を動的 import するヘルパー。
+
 const repository = process.cwd();
 const fromBuild = (location) =>
   import(pathToFileURL(path.join(repository, location)).href);
@@ -34,6 +44,8 @@ const { registerManagedRuntimeToolV3Routes } = await fromBuild(
   'packages/cli/dist/src/serve/managed-runtime-tool-v3-routes.js',
 );
 
+// 【補足】一時ディレクトリにセッションのトランスクリプトを置き、書き込みリース（SessionWriterLease）を取得して
+// ツール結果のセグメントストアとリソースストアを開く。ID 類は Java 側テストの期待値と揃えた固定値。
 const root = await mkdtemp(path.join(tmpdir(), 'qwen-java-tool-v3-'));
 const runtimeBaseDir = path.join(root, 'runtime');
 const sessionKey = {
@@ -72,6 +84,9 @@ const identity = {
   captureId: 'capture-a',
   revision: 1,
 };
+// 【補足】Shell 結果の公開者（publisher）のスタブ。prepare() は本物の LocalShellResultCapture を返して
+// 出力キャプチャを実際に行わせ、accept() は Broker 側の受理を模して固定の受領情報
+// （deliveryStatus=committed、historyRevision=7、outcomeRef）を返す。
 const publisher = {
   async prepare() {
     return {
@@ -97,6 +112,8 @@ const publisher = {
 };
 const toolSet = createManagedToolSet(root, 'runtime-session-01');
 const executor = new ManagedToolExecutor(async () => toolSet, publisher);
+// 【補足】Express アプリに Tool v3 ルートを登録する。第 2 引数は Worker の認証情報
+// （Broker が送るトークン・リース ID・エポック）で、Java 側はこれと同じ値をヘッダーに付けて要求する。
 const app = express();
 registerManagedRuntimeToolV3Routes(
   app,

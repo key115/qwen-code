@@ -23,9 +23,23 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: マネージド拡張機能（extensions / skills）を管理する REST API のクライアント
+// ManagedExtensionsClient のテスト。パッケージの公開（publish）、設定保存、セッションへの適用（apply）、
+// 操作の継続・復旧、ソースからの取り込み（import）といった各 API について、
+//   - 正しい HTTP メソッドとパスで呼んでいるか
+//   - 全リクエストに HMAC-SHA256 の署名ヘッダー（X-Qwen-Signature）とテナント・アクターヘッダーが付くか
+// を偽 HttpServer 側で検証する。偽サーバーのハンドラー内で起きた assert 失敗は別スレッドなので
+// テストに伝わらない。そのため errors リストに集め、最後にメインスレッドで空であることを確認している。
 class ManagedExtensionsClientTest {
+    // 【補足】JUnit 5 が各テストごとに作って後で削除する一時ディレクトリ。
     @TempDir Path directory;
 
+    // 【補足】署名の正しさと API 呼び出し順を一括検証する。サーバー側で次の正規化文字列（canonical string）
+    // を自前で組み立て、同じ鍵で HMAC を計算してクライアントの署名と比較する:
+    //   "qwen-broker-auth-v1" / メソッド / 生パス / 生クエリ / テナント / アクター / タイムスタンプ /
+    //   本文の SHA-256 / Idempotency-Key（各要素を改行区切り）
+    // バイナリのアーカイブ（0,1,2,255）が改変されずにそのまま送られること、マニフェストが base64url で
+    // クエリに載ることも確認する。署名鍵に改行を含めているのは、鍵をテキストとして扱って壊さないかを見るため。
     @Test
     void streamsAndSignsArchiveBytesAndKeepsConfigurationRecoveryOnTheOriginalOperation() throws Exception {
         byte[] signingKey = "fixture-key-with-newline\n".getBytes(StandardCharsets.UTF_8);
@@ -94,6 +108,11 @@ class ManagedExtensionsClientTest {
         }
     }
 
+    // 【補足】取り込み（import）系 API の検証:
+    //   1. preview と本番 import の両方で、クエリ metadata に入力ファイルの SHA-256（sourceDigest）が入り、
+    //      実際に送った本文のハッシュと一致する（＝プレビューした入力と同一物を取り込んだと保証できる）
+    //   2. preview と import の metadata が同一
+    //   3. apply の本文に expectedConfigRevision（楽観的排他制御のための期待リビジョン）が入る
     @Test
     void importsSignTheFrozenInputDigestAndKeepVersionedSelections() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -141,6 +160,9 @@ class ManagedExtensionsClientTest {
         } finally { server.stop(0); }
     }
 
+    // 【補足】100MiB + 1 バイトのファイル（setLength で中身を書かずに作る疎ファイル）を publish しようとすると、
+    // 通信を始める前に IllegalArgumentException になることを検証する。接続先はポート 1（誰も待ち受けていない）
+    // なので、もしリクエストを送ろうとすれば別の例外になり、事前チェックが効いていることが分かる。
     @Test
     void refusesOversizedArchivesBeforeMakingAnyRequest() throws Exception {
         Path archive = directory.resolve("large");
@@ -151,6 +173,7 @@ class ManagedExtensionsClientTest {
         assertThrows(IllegalArgumentException.class, () -> client.publish("workspace", null, archive, Map.of(), "key"));
     }
 
+    // 【補足】バイト列を小文字 16 進文字列に変換するヘルパー（署名・digest の比較用）。
     private static String hex(byte[] bytes) {
         StringBuilder value = new StringBuilder();
         for (byte item : bytes) {

@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /hooks スラッシュコマンドの定義。
+// フック（ツール実行前後などに外部コマンドを走らせる仕組み）の管理パネル 'hookBrowser' ダイアログを開くだけの薄いコマンド。
+// ダイアログの実処理は ui/hooks/slashCommandProcessor.ts の 'hookBrowser' 分岐から表示される。
+
 import type {
   SlashCommand,
   CommandContext,
@@ -22,6 +26,7 @@ function panelAction(
 ): MessageActionReturn | OpenDialogActionReturn {
   const agentContext = context.services.agentContext;
   const config = agentContext?.config;
+  // 【補足】設定（Config）の読み込み前に呼ばれた場合はパネルを開けないため、エラーメッセージを返す。
   if (!config) {
     return {
       type: 'message',
@@ -37,6 +42,7 @@ export const hooksCommand: SlashCommand = {
   name: 'hooks',
   description: 'Open hooks management panel',
   kind: CommandKind.BUILT_IN,
+  // 【補足】パネルを開くだけで会話状態を変えないので、応答ストリーミング中でも実行できる。
   isSafeConcurrent: true,
   autoExecute: true,
   action: panelAction,

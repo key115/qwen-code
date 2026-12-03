@@ -20,6 +20,12 @@ import { readCache, writeCache, isCacheFresh } from './cache.js';
 import type { SessionMeta } from './types.js';
 import { runLogger } from '../utils/runLogger.js';
 
+// 【補足】このファイルの役割: /insights パイプラインの Phase 1。
+// 現在のプロジェクト（cwd）に対応するトランスクリプト保存ディレクトリ
+// （services/transcript-paths.ts の getTranscriptProjectDir()）にある `<sessionId>.jsonl` を列挙し、
+// 対象期間内のセッションについて SessionMeta（件数・開始時刻・最初の発言など）を作る。
+// 作った SessionMeta は cache.ts で meta キャッシュに保存し、ファイルが更新されていなければ再利用する。
+// pipeline.ts の generateInsights() から呼ばれる。
 export interface ScanOptions {
   config: Config;
   cwd: string;
@@ -30,6 +36,18 @@ export interface ScanOptions {
 /**
  * Scans the current project's transcript directory and loads session metadata.
  * Results are cached; stale entries are refreshed automatically.
+ *
+ * 日本語
+ * 現在のプロジェクトのトランスクリプトディレクトリを走査し、セッションのメタデータを読み込む。
+ * 結果はキャッシュされ、古くなったエントリは自動的に更新される。
+ *
+ * 【補足】処理の流れ:
+ *   1. ディレクトリ内の `.jsonl` を列挙（ディレクトリが無ければ空配列 = セッションなし）
+ *   2. 各ファイルの mtime が lookbackDays より古ければスキップ
+ *   3. meta キャッシュが mtime 以降に作られていればそれを使う
+ *   4. 無ければトランスクリプトを読み込んで SessionMeta を作り、キャッシュに書く
+ *   5. 最後に更新日時の新しい順に並べて返す
+ * 1 ファイルの読み込み失敗はデバッグログに残すだけで、全体の処理は続行する。
  */
 export async function scanProjectSessions(
   options: ScanOptions,
@@ -42,6 +60,9 @@ export async function scanProjectSessions(
   try {
     fileNames = await fs.readdir(projectDir);
   } catch (error) {
+    // 【補足】ENOENT = ファイル/ディレクトリが存在しない。まだ一度もセッションを記録していない
+    // プロジェクトでは正常なケースなので、エラーにせず空配列を返す。
+    // `'code' in error` はプロパティの存在で型を絞り込む型ガード（type guard）。
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
       return [];
     }
@@ -70,11 +91,13 @@ export async function scanProjectSessions(
       const lastUpdated = stat.mtime.getTime();
 
       // Skip sessions older than the lookback window
+      // 対象期間（lookback window）より古いセッションはスキップする
       if (lastUpdated < cutoffTime) {
         continue;
       }
 
       // Check cache freshness
+      // キャッシュが新しいか（ファイル更新後に作られたか）を確認する
       const cacheKey = sessionId;
       const cacheFresh = await isCacheFresh('meta', cacheKey, lastUpdated);
       if (cacheFresh) {
@@ -86,6 +109,7 @@ export async function scanProjectSessions(
       }
 
       // Cache miss — load transcript metadata
+      // キャッシュミス — トランスクリプトからメタデータを読み込む
       const meta = await loadSessionMeta(sessionId, filePath, cwd, lastUpdated);
       if (meta) {
         await writeCache('meta', cacheKey, meta);
@@ -99,11 +123,19 @@ export async function scanProjectSessions(
   }
 
   // Sort by lastUpdated descending (most recent first)
+  // lastUpdated の降順（新しい順）に並べる
+  // 【補足】pipeline.ts は先頭から最大 50 件だけを LLM 解析するため、この並び順が対象選択に影響する。
   results.sort((a, b) => b.lastUpdated - a.lastUpdated);
 
   return results;
 }
 
+// 【補足】1 つのトランスクリプトファイルを読み込み、SessionMeta を組み立てる。
+// 次の場合は null（＝集計対象外）を返す:
+//   - メッセージが 1 件もない
+//   - 実際のユーザー発言が 1 件もない（UI 非表示のメタメッセージや、
+//     コンテキスト圧縮で生成された要約メッセージ isCompactSummary は数えない）
+// startTime は最初のメッセージのタイムスタンプ（無ければファイル更新時刻で代用）。
 async function loadSessionMeta(
   sessionId: string,
   filePath: string,
@@ -148,6 +180,10 @@ async function loadSessionMeta(
   };
 }
 
+// 【補足】レポートの表示名に使う「最初のユーザー発言」を先頭 200 文字で取り出す。
+// 本物のプロンプト（getRealUserPromptText）を優先し、見つからなければ最初に得られた
+// 代替テキスト（getUserPromptFallbackText、例: スラッシュコマンドなど【推測】）を使う。
+// `fallback ??= x` は fallback が null/undefined のときだけ代入する（最初の 1 件を保持する）。
 function getFirstUserMessage(messages: readonly Message[]): string {
   let fallback: string | null = null;
 

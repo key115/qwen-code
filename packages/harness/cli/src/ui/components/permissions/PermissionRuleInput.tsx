@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /permissions 画面で「ルールを追加」を選んだときの、ルール文字列の入力サブ画面。
+// ルールの書式は「ツール名」または「ツール名(条件)」。例: WebFetch、Bash(npm install:*)、Read(./src/**)。
+// 入力中はツールレジストリに登録されたツール名を候補表示し、確定時に既存ルールとの重複を確認してから
+// permissionRuleValueFromString で { toolName, ruleContent } に解析して親へ渡す。
+// 呼び出し元: PermissionRuleList.tsx。次の画面は AddPermissionRules.tsx（保存先の選択）。
 import type React from 'react';
 import { useCallback, useMemo, useEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
@@ -72,6 +77,8 @@ export function PermissionRuleInput({
 
   // Existing rules for duplicate detection
   // 重複を検出するための既存ルール。
+  // 【補足】ruleBehavior（allow / deny / ask）に対応する既存ルールだけを文字列化して Set にする。
+  // 同じルールを別の種類（例: allow と deny）に追加するのは重複扱いにしない。
   const existingRuleStrings = useMemo(() => {
     if (!rules) return new Set<string>();
     const getRules =
@@ -102,6 +109,8 @@ export function PermissionRuleInput({
   // write the fragment "web" as the rule.
   // 子の TextInput が先に Enter を受け取るため、選択中の候補を送信コールバック内で確定する。
   // そうしないと「web」と入力して「webSearch」を選んでも、未補完の「web」がルールとして保存される。
+  // 【補足】useRef に毎回最新の completion を入れ、handleSubmit からは ref 経由で読む。
+  // こうすると handleSubmit の依存配列に completion を入れずに済み、かつ古い値（stale closure）を読まない。
   const completionRef = useRef(completion);
   completionRef.current = completion;
 
@@ -143,6 +152,8 @@ export function PermissionRuleInput({
     }
 
     const lower = input.toLowerCase();
+    // 【補足】候補の絞り込み条件（いずれかに当てはまれば候補）: 前方一致 / 大文字の頭文字一致 / 部分一致。
+    // アルファベット順に並べて最大 8 件まで表示する。
     const filtered: Suggestion[] = allToolNames
       .filter((name) => {
         // Case-insensitive prefix match

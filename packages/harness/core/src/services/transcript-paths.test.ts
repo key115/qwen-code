@@ -14,6 +14,11 @@ import {
 } from './transcript-paths.js';
 import { CONFIG_DIR } from '../utils/paths.js';
 
+// 【補足】このファイルの役割: transcript-paths.ts のパス組み立て関数の単体テスト。
+// 会話履歴は「<設定ホーム>/projects/<サニタイズしたプロジェクトパス>/<sessionId>.jsonl」に保存される。
+// プロジェクトのパスはそのままディレクトリ名に使えないため、sanitizePath で区切り文字などを '-' に置き換える
+// （例: '/workspace/demo' → '-workspace-demo'）。configHome を明示的に渡し、実際のホームディレクトリに依存しないようにしている。
+
 describe('transcript path helpers', () => {
   it('builds projects and project directories under config home', () => {
     const configHome = `/tmp/${CONFIG_DIR}`;

@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: アプリ内部の中立リクエスト（ModelStreamRequest）を、
+// Anthropic Messages API（Claude 系）のストリーミング要求体（MessageCreateParamsStreaming）へ変換する。
+// - 呼び出し元: transport/impl/messagesTransport.ts の stream()。
+// - Anthropic 固有の要件（max_tokens 必須、ロールは user/assistant のみ、同じロールの連続禁止、
+//   空テキストブロック禁止、プロンプトキャッシュ用 cache_control、思考ブロックの署名付き再送）への対応がここに集まっている。
+
 import type {
   CacheControlEphemeral,
   ContentBlockParam,
@@ -61,19 +67,53 @@ import { parseToolInput } from '../../../../../protocol/provider/tool-input.js';
  * - 思考（仅模型支持思考时落键）：显式关闭 → thinking:{type:'disabled'}；
  *   enabled → {type:'enabled', budget_tokens}；adaptive → {type:'adaptive'}；
  *   reasoning.effort（非 none）→ output_config.effort，不由预算推导档位。
+ *
+ * 日本語
+ * buildMessagesStreamReq のフィールド対応表:
+ *
+ * - model: resolution.model.key をそのまま渡す。stream: 常に true。
+ * - max_tokens: Anthropic のワイヤー形式では必須。config.maxOutputTokens ?? model.limits.maxOutputTokens を使い、
+ *   両方とも無ければ 8192 を既定値にする。
+ * - system: prompt.system が文字列ならそのまま渡し、ブロック配列ならテキストブロックに変換して cache_control を保持する。
+ *   履歴の先頭にある system メッセージは system に統合し、会話の途中にある system メッセージはスキップする
+ *   （ワイヤー形式は user/assistant しか受け付けない。旧実装はここで例外を投げていたが、本実装はスキップに降格した）。
+ * - messages:
+ *   - user: テキスト / 画像ブロック。画像は ModelImageUtils で判定し、base64 → base64 ソース、
+ *     URL → url ソース、降格結果はテキストブロックにする。
+ *   - assistant: thinking（署名が無ければ '' にする。旧実装と同じ）/ redacted_thinking / テキストブロックを
+ *     元の順序で再送する。config.reasoning.preserve が false なら思考は捨てる。
+ *     その後に toolCalls を tool_use として追加し、arguments は parseToolInput でパースする。
+ *   - tool: user メッセージ内の tool_result に変換し、isError → is_error とする。
+ *   - 同じロールが連続するメッセージは結合する（tool_result とその後の user 入力はどちらも user ロール）。
+ *     内容が空のメッセージはスキップし、空のテキストブロックも送らない（ワイヤー形式が空テキストブロックを拒否するため）。
+ *   - cacheControl → cache_control。ttl はワイヤー形式が認める '5m' / '1h' だけを通す。
+ * - tools: 中立形式の宣言を Anthropic 形式へ変換する（input_schema に JSON Schema を入れる）。
+ *   空ならキーごと省略する。tool_choice はツールがある場合だけ設定する: required → any、特定ツール名 → tool。
+ * - 生成パラメーター（config.sampling）: stop → stop_sequences。temperature / top_p / top_k はそのまま渡す。
+ * - 思考（モデルが思考に対応する場合だけ設定）: 明示的にオフ → thinking:{type:'disabled'}、
+ *   enabled → {type:'enabled', budget_tokens}、adaptive → {type:'adaptive'}、
+ *   reasoning.effort（none 以外）→ output_config.effort。予算から段階を推定することはしない。
+ *
+ * 【注意: 実装との差異】model は key を「そのまま」ではなく ModelWireUtils.modelId() で
+ * `<source>/` プレフィックスを剥がした値を送っている。また max_tokens の参照先は
+ * config.maxOutputTokens ではなく config.context.maxOutputTokens。
  */
 
-/** Anthropic wire 必填 max_tokens 的兜底值；待 Model 契约扩展后移除。 */
+/** Anthropic wire 必填 max_tokens 的兜底值；待 Model 契约扩展后移除。 （Anthropic のワイヤー形式で必須の max_tokens の既定値。Model の契約（型）が拡張されたら削除予定。） */
 const DEFAULT_MAX_TOKENS = 8192;
 
-/** SDK 的 effort 尚未收录 xhigh，档位按中立值域原样透传给服务端校验。 */
+/** SDK 的 effort 尚未收录 xhigh，档位按中立值域原样透传给服务端校验。 （SDK の effort 型にはまだ xhigh が無いので、中立形式の段階をそのまま渡し、検証はサーバーに任せる。） */
+// 【補足】SDK の型から output_config を除き（Omit）、独自の output_config を交差（&）させて差し替えた型。
+// 組み立て中はこの型を使い、最後に `as MessageCreateParamsStreaming` で SDK の型へ戻している。
 type MessagesStreamParams = Omit<MessageCreateParamsStreaming, 'output_config'> & {
   output_config?: { effort?: Exclude<ReasoningEffortLevel, 'none'> };
 };
 
 type MessagesRole = MessageParam['role'];
 
-/** 把协议无关推理入参映射为 Anthropic Messages 流式请求体。 */
+/** 把协议无关推理入参映射为 Anthropic Messages 流式请求体。 （プロトコル非依存の推論入力を Anthropic Messages のストリーミング要求体へ変換する。） */
+// 【補足】処理の流れ: ①メッセージ列と system を変換（buildMessagesParamList）→ ②必須項目で要求体を作成 →
+// ③ツール・サンプリング設定を任意で追加 → ④思考設定を追加（applyThinking）。
 export function buildMessagesStreamReq(
   request: ModelStreamRequest,
 ): MessageCreateParamsStreaming {
@@ -116,7 +156,8 @@ export function buildMessagesStreamReq(
   return req as MessageCreateParamsStreaming;
 }
 
-/** 思考参数只发给支持思考的模型；关闭优先于档位与思考模式。 */
+/** 思考参数只发给支持思考的模型；关闭优先于档位与思考模式。 （思考パラメーターは思考対応モデルにだけ送る。オフ指定は段階・思考モードより優先する。） */
+// 【補足】引数 req を直接書き換える（戻り値なし）。思考非対応モデルに thinking を送ると API エラーになるため最初に除外する。
 function applyThinking(
   req: MessagesStreamParams,
   request: ModelStreamRequest,
@@ -139,6 +180,8 @@ function applyThinking(
   }
 }
 
+// 【補足】中立形式の thinking 設定を Anthropic の ThinkingConfigParam へ変換する。
+// 'adaptive' はモデル自身が思考量を決めるモード。disabled や未指定は undefined（キーを送らない）。
 function projectThinkingConfig(
   thinking: ModelThinkingConfig | undefined,
 ): ThinkingConfigParam | undefined {
@@ -152,7 +195,7 @@ function projectThinkingConfig(
   }
 }
 
-/** 消息投影：开头的 system 消息并入 system，其余按角色投影后合并同角色。 */
+/** 消息投影：开头的 system 消息并入 system，其余按角色投影后合并同角色。 （メッセージ変換: 先頭の system メッセージは system に統合し、残りはロールごとに変換してから同じロールを結合する。） */
 function buildMessagesParamList(request: ModelStreamRequest): {
   system: MessageCreateParamsStreaming['system'];
   messages: MessageParam[];
@@ -163,6 +206,10 @@ function buildMessagesParamList(request: ModelStreamRequest): {
   const leadingSystem: ModelStreamSystemContent[] = [];
   const messages: Array<{ role: MessagesRole; content: ContentBlockParam[] }> =
     [];
+  // 【補足】Anthropic は user と assistant が交互に並ぶことを要求する。直前と同じロールなら
+  // 新しいメッセージを作らず直前メッセージの content に追加する。
+  // 例: [tool_result(user), 新しいユーザー入力(user)] → 1 つの user メッセージにまとめる。
+  // `messages.at(-1)` は配列の最後の要素（Java の list.get(list.size()-1)）。
   const pushMerged = (role: MessagesRole, content: ContentBlockParam[]) => {
     if (content.length === 0) return;
     const previous = messages.at(-1);
@@ -188,6 +235,7 @@ function buildMessagesParamList(request: ModelStreamRequest): {
         break;
       case 'tool':
         // tool 消息缺 tool_call_id 是无效请求，跳过而不是发出必被拒的报文。
+        // tool_call_id の無い tool メッセージは不正なリクエストになるので、必ず拒否される電文を送る代わりにスキップする。
         if (message.toolCallId) {
           pushMerged('user', [projectToolResult(message, supportsVision)]);
         }
@@ -202,7 +250,9 @@ function buildMessagesParamList(request: ModelStreamRequest): {
   };
 }
 
-/** 纯字符串 systemPrompt 且无历史 system 时保持字符串形态，其余收敛为块数组。 */
+/** 纯字符串 systemPrompt 且无历史 system 时保持字符串形态，其余收敛为块数组。 （system が文字列 1 つだけならそのまま文字列で送り、それ以外はブロック配列にまとめる。） */
+// 【補足】ブロック配列にすると各ブロックに cache_control（プロンプトキャッシュの区切り）を付けられる。
+// 空になった場合は undefined を返し、要求体に system キーを含めない。
 function mergeSystem(
   leadingSystem: ModelStreamSystemContent[],
 ): MessageCreateParamsStreaming['system'] {
@@ -225,7 +275,7 @@ function projectSystemBlocks(
     .map((block) => projectTextBlock(block.text, block.cacheControl));
 }
 
-/** 用户输入与工具结果共用的块投影；字符串内容落单个文本块。 */
+/** 用户输入与工具结果共用的块投影；字符串内容落单个文本块。 （ユーザー入力とツール結果で共用するブロック変換。文字列の内容は 1 つのテキストブロックにする。） */
 function projectInputBlocks(
   content: string | readonly ModelInputContentBlock[],
   supportsVision: boolean,
@@ -260,7 +310,9 @@ function projectInputBlocks(
   return blocks;
 }
 
-/** 思考与正文按原顺序回放，toolCalls 追加在末尾。 */
+/** 思考与正文按原顺序回放，toolCalls 追加在末尾。 （思考と本文は元の順序で再送し、toolCalls は末尾に追加する。） */
+// 【補足】Anthropic では、ツール呼び出しを含む assistant の思考ブロックを署名付きで再送しないと
+// 次のリクエストがエラーになることがあるため、preserveThinking が既定で true になっている。
 function projectAssistantBlocks(
   message: ModelStreamAssistantMessage,
   preserveThinking: boolean,
@@ -280,6 +332,7 @@ function projectAssistantBlocks(
           break;
         case 'thinking':
           // 部分兼容服务端只给可见思考不给签名，空签名同样可被回放（对齐旧栈）。
+          // 一部の互換サーバーは見える思考内容だけを返し署名を返さない。空の署名でも再送できるようにする（旧実装と同じ）。
           if (preserveThinking && (block.thinking || block.signature)) {
             blocks.push({
               type: 'thinking',
@@ -309,7 +362,8 @@ function projectAssistantBlocks(
   return blocks;
 }
 
-/** 工具正文保留字符串／数组形态，结果整体的缓存断点放在外层 tool_result。 */
+/** 工具正文保留字符串／数组形态，结果整体的缓存断点放在外层 tool_result。 （ツール結果の本文は文字列/配列の形をそのまま保ち、結果全体のキャッシュ区切りは外側の tool_result に付ける。） */
+// 【補足】tool_use_id で、どの tool_use（assistant 側のツール呼び出し）に対する結果かを紐付ける。
 function projectToolResult(
   message: ModelStreamToolResultMessage,
   supportsVision: boolean,
@@ -340,6 +394,9 @@ function projectTextBlock(
   };
 }
 
+// 【補足】中立形式のキャッシュ指定を Anthropic の cache_control（type: 'ephemeral'）へ変換する。
+// cache_control を付けた位置までのプロンプトがサーバー側でキャッシュされ、次回以降の入力トークン料金と遅延が下がる。
+// 未知の ttl は送らず、サーバー既定（5 分）に任せる。
 function projectCacheControl(
   cacheControl: ModelCacheControl | undefined,
 ): CacheControlEphemeral | undefined {
@@ -350,7 +407,7 @@ function projectCacheControl(
     : { type: 'ephemeral' };
 }
 
-/** 工具声明映射为 Anthropic 形状；description 缺省不落键。 */
+/** 工具声明映射为 Anthropic 形状；description 缺省不落键。 （ツール宣言を Anthropic の形に変換する。description が無ければキー自体を省略する。） */
 function buildMessagesTools(
   tools: readonly ModelStreamTool[] | undefined,
 ): Tool[] {
@@ -359,12 +416,16 @@ function buildMessagesTools(
     ...(tool.description ? { description: tool.description } : {}),
     input_schema: {
       // JSON Schema 整体透传，wire 的 type:object 缺省兜底。
+      // JSON Schema は丸ごとそのまま渡す。ワイヤー形式で必須の type:'object' は既定値として先に置き、
+      // parameters 側に type があれば後のスプレッドで上書きされる。
       type: 'object' as const,
       ...(tool.parameters ?? {}),
     },
   }));
 }
 
+// 【補足】ツール選択方針の変換: { name } → { type:'tool', name }（指定ツールを強制）、
+// 'required' → { type:'any' }（いずれかのツールを強制）、'auto' / 'none' → 同名の type をそのまま使う。
 function projectToolChoice(toolChoice: ModelToolChoice): ToolChoice {
   if (typeof toolChoice !== 'string') {
     return { type: 'tool', name: toolChoice.name };

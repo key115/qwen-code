@@ -25,6 +25,29 @@
  * `PeerEndpoint` is the whole of what most programs need. The pieces it is
  * built from are exported too, for a program that wants to hold its own
  * record or socket.
+ *
+ * 日本語
+ * `@qwen-code/sdk/peer`: 同じユーザーで動いている Qwen Code セッション群に参加するためのモジュール。
+ *
+ * Qwen Code セッションそのものではないプログラム（音声フロントエンド、リレー、ビルド監視ツールなど）
+ * のための、セッション間通信プロトコル（cross-session protocol）の実装。Node 専用で、
+ * Node 標準モジュールだけで作られている（外部依存なし）。
+ *
+ * （上のコード例: エンドポイントを起動し、受信メッセージをログに出し、セッション一覧の先頭に送信する）
+ *
+ * ほとんどのプログラムに必要なのは `PeerEndpoint` だけ。自前でセッションレコードやソケットを
+ * 扱いたいプログラム向けに、その構成部品も合わせて export している。
+ *
+ * 【補足】このファイルの役割: SDK のサブパス `@qwen-code/sdk/peer` の公開 API を集めた
+ * バレル（barrel）ファイル。Java でいうと公開パッケージの API 一覧にあたる。
+ * 構成部品の関係:
+ *   - endpoint.ts: 全体をまとめる高水準 API（PeerEndpoint）
+ *   - registry.ts / identity.ts: ~/.qwen 配下のセッション登録簿（どのセッションがどのソケットで待っているか）
+ *   - inbox.ts: 受信用 UNIX ドメインソケットサーバー、client.ts: 送信側
+ *   - frames.ts: ソケット上でやり取りする 1 行 JSON フレームの組み立て・解析
+ *   - directory.ts: 宛先名の解決、label.ts: 表示名の正規化
+ * Qwen Code 本体側の対応実装は packages/harness/core/src/messaging/（uds-server.ts, session-registry.ts 等）。
+ * `type Foo` 付きの export は型のみの再 export で、実行時コードには残らない。
  */
 
 export {

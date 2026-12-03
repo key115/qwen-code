@@ -9,9 +9,21 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 
+// 【補足】このファイルの役割: UIAccess ワーカー（qwen-cua-driver-uia.exe）へのツール呼び出し転送。
+// Windows では、管理者権限で動くアプリや UAC ダイアログなどへの入力は、通常のプロセスからは拒否される
+// （UIPI: User Interface Privilege Isolation）。UIAccess 権限付きで署名された別の実行ファイルを起動し、
+// 名前付きパイプ（named pipe）経由で get_window_state / click / type_text などの処理を代わりに実行させる。
+// 環境変数 CUA_DRIVER_USE_UIACCESS=1 のときだけ有効（forward_required を参照）。
+// 呼び出し元: platform-windows/src/tools/impl_.rs の get_window_state・click・type_text 実装の先頭。
+// 通信形式: 1 行 1 JSON（改行区切り）。要求 {"method":"call","name":...,"args":...}、応答は PipeResponse。
+
+// 【補足】STARTUP_TIMEOUT はワーカー起動後にパイプが開けるまで待つ最大時間。
+// WORKER_PATH_ENV は開発用（local ビルド）でワーカーの場所を上書きする環境変数。
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_PATH_ENV: &str = "QWEN_CUA_UIACCESS_WORKER_PATH";
 
+// 【補足】ワーカーからの応答 1 行分（serde で JSON から自動変換）。ok=false なら error にメッセージ。
+// restart_required=true は「ワーカーの UIA が劣化した（プロバイダーのタイムアウト等）ので、応答後に作り直してほしい」という合図。
 #[derive(Deserialize)]
 struct PipeResponse {
     ok: bool,
@@ -21,6 +33,9 @@ struct PipeResponse {
     restart_required: bool,
 }
 
+// 【補足】パイプの相手（サーバー側＝ワーカー）のプロセス ID を OS に問い合わせる。
+// 後でワーカーを終了させる（再起動させる）ときに使う。
+// `extern "system"` ブロックは Win32 API の直接宣言（Java の JNI/JNA に相当する FFI）。
 fn pipe_server_process_id(pipe: std::os::windows::io::RawHandle) -> std::io::Result<u32> {
     #[link(name = "kernel32")]
     extern "system" {
@@ -35,6 +50,8 @@ fn pipe_server_process_id(pipe: std::os::windows::io::RawHandle) -> std::io::Res
     }
 }
 
+// 【補足】restart_required の応答を受けたとき、劣化したワーカーを強制終了する。
+// 終了コード 75 で TerminateProcess し、最大 5 秒終了を待つ。次回の呼び出しで ensure_pipe が新しいワーカーを起動する。
 fn terminate_worker_process(process_id: u32) -> std::io::Result<()> {
     #[link(name = "kernel32")]
     extern "system" {
@@ -75,11 +92,16 @@ fn terminate_worker_process(process_id: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+// 【補足】ワーカー起動を直列化する非同期ロック（tokio::sync::Mutex は await 中も保持できる）。
+// 複数のツール呼び出しが同時にワーカー不在を検知しても、起動は 1 回にするため。
 fn launch_gate() -> &'static tokio::sync::Mutex<()> {
     static GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     GATE.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+// 【補足】このコードを含むモジュール（exe または DLL）自身のファイルパスを取得する。
+// 自分の関数のアドレスを渡して GetModuleHandleExW で所属モジュールを特定し、GetModuleFileNameW でパスを得る。
+// 実行ファイル名で「ワーカー自身か」「local インストールか」を判定するために使う。
 fn module_path() -> anyhow::Result<PathBuf> {
     #[link(name = "kernel32")]
     extern "system" {
@@ -107,6 +129,8 @@ fn module_path() -> anyhow::Result<PathBuf> {
     )))
 }
 
+// 【補足】自分がワーカー（ファイル名に "cua-driver-uia" を含む）なら true。ワーカーが自分自身へ転送して
+// 無限ループにならないようにするための判定。テストビルドでは常に true にして転送を無効化している。
 pub(crate) fn is_worker_process() -> bool {
     if cfg!(test) {
         return true;
@@ -120,6 +144,10 @@ pub(crate) fn is_worker_process() -> bool {
         .is_some_and(|name| name.to_ascii_lowercase().contains("cua-driver-uia"))
 }
 
+// 【補足】起動するワーカー exe の場所を決める。
+// - local ビルド（ファイル名に "local"）: 環境変数で指定があればそれ、なければ同じフォルダの qwen-cua-driver-uia-local.exe。
+// - 通常インストール: %ProgramFiles%\Qwen\CuaDriver\<バージョン>\qwen-cua-driver-uia.exe。
+//   UIAccess は署名済みで保護された場所（Program Files 等）にある exe にしか許可されないため、固定パスにしている。
 fn worker_path(module: &Path) -> anyhow::Result<PathBuf> {
     let local = module
         .file_name()
@@ -147,6 +175,7 @@ fn worker_path(module: &Path) -> anyhow::Result<PathBuf> {
         .join("qwen-cua-driver-uia.exe"))
 }
 
+// 【補足】接続先パイプ名。親（このドライバー）の PID を名前に含め、ドライバープロセスごとに専用のワーカーと通信する。
 fn pipe_path(module: &Path, parent_pid: u32) -> String {
     let local = module
         .file_name()
@@ -163,6 +192,9 @@ fn pipe_path(module: &Path, parent_pid: u32) -> String {
     }
 }
 
+// 【補足】ShellExecuteW でワーカーを起動する（UIAccess 付き exe の起動には ShellExecute を使う必要がある【推測】）。
+// 引数 --authorized-parent-pid で自分の PID を渡し、ワーカーはその親からの接続だけを受け付ける【推測】。
+// 文字列は Win32 API 用に UTF-16 + 末尾 0 に変換する。ShellExecuteW は 32 以下の戻り値でエラーを表す。
 fn launch_worker(path: &Path) -> anyhow::Result<()> {
     #[link(name = "shell32")]
     extern "system" {
@@ -212,6 +244,10 @@ async fn open_pipe(
     ClientOptions::new().open(path)
 }
 
+// 【補足】ワーカーへのパイプ接続を確保する。手順:
+// 1. まず接続を試す（ワーカーが既に動いていれば成功）。
+// 2. 失敗したら起動ロックを取り、もう一度接続を試す（ロック待ちの間に他の呼び出しが起動済みかもしれない）。
+// 3. それでも失敗ならワーカーを起動し、最大 5 秒間 50ms 間隔で接続を再試行する。
 async fn ensure_pipe(
     module: &Path,
 ) -> anyhow::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
@@ -237,6 +273,8 @@ async fn ensure_pipe(
     }
 }
 
+// 【補足】ワーカーが返した JSON（MCP の ToolResult 形式）を Rust の ToolResult 構造体に戻す。
+// content の text/image を復元し、非公開フィールド _uiaccessActionRecord（操作の実行記録）も引き継ぐ。
 fn decode_tool_result(value: Value) -> anyhow::Result<ToolResult> {
     let mut content = Vec::new();
     for item in value
@@ -278,6 +316,9 @@ fn decode_tool_result(value: Value) -> anyhow::Result<ToolResult> {
     })
 }
 
+// 【補足】応答を ToolResult に変換し、restart_required ならワーカーを退役（終了）させる。
+// 重要なのは順序: 先に結果をデコードしてから退役させるので、劣化していても部分的な結果は呼び出し元に返る。
+// retire_worker をクロージャで受け取るのは、テストで実プロセスを終了させずに検証するため。
 fn finish_response<F>(
     name: &str,
     response: PipeResponse,
@@ -307,6 +348,9 @@ where
     result
 }
 
+// 【補足】ワーカーへ 1 回のツール呼び出しを行う。要求を 1 行 JSON で書き込み、応答 1 行を最大 20 秒待つ。
+// タイムアウト時は「入力が送られた可能性がある」と明示する（再試行で二重入力にならないよう、まず観測を促す）。
+// block_in_place は、非同期ランタイム上でブロッキング処理（プロセス終了待ち）を安全に実行するための tokio の関数。
 async fn call_worker(name: &str, args: Value) -> anyhow::Result<ToolResult> {
     let module = module_path()?;
     let mut client = ensure_pipe(&module).await?;
@@ -342,6 +386,8 @@ async fn call_worker(name: &str, args: Value) -> anyhow::Result<ToolResult> {
 /// UIAccess は呼び出し元が明示的に選ぶ任意の経路。
 /// 一度選んだ後は、失敗してもほかの経路には切り替えない。
 pub(crate) async fn forward_required(name: &str, args: Value) -> Option<ToolResult> {
+    // 【補足】None を返すと呼び出し元は通常（このプロセス内）の処理を続ける。
+    // Some を返すとワーカーの結果（失敗時もエラー結果）をそのまま使い、通常経路にはフォールバックしない。
     if is_worker_process() || std::env::var("CUA_DRIVER_USE_UIACCESS").as_deref() != Ok("1") {
         return None;
     }
@@ -362,6 +408,8 @@ mod tests {
     use super::*;
 
     #[test]
+    // 【補足】restart_required 付きの劣化応答でも、内容（テキスト・degraded フラグ）が正しくデコードされて返り、
+    // かつワーカー退役処理が呼ばれることを検証する。
     fn degraded_response_is_decoded_before_worker_retirement() {
         let retired = AtomicBool::new(false);
         let response: PipeResponse = serde_json::from_value(json!({
@@ -402,6 +450,7 @@ mod tests {
     }
 
     #[test]
+    // 【補足】通常の応答ではワーカーを終了させない（不要な再起動をしない）ことを検証する。
     fn ordinary_response_does_not_retire_worker() {
         let retired = AtomicBool::new(false);
         let response: PipeResponse = serde_json::from_value(json!({

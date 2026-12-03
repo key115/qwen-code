@@ -24,6 +24,17 @@ use tiny_skia::{
     Rect, SpreadMode, Stroke, Transform,
 };
 
+// 【補足】このファイルの役割:
+// - エージェント用カーソルの下に出る「セッションバッジ」（角丸の札。セッション名ラベルと、
+//   badge_glyphs.rs の小アイコン 2 個を横に並べる）のレイアウト計算と描画を行う。
+// - 呼び出し元: src/render_state.rs（SetSessionLabel 受信時に sanitize_session_label() で整形し、
+//   毎フレーム session_badge_layout() → paint_session_badge() の順に呼ぶ）。
+//   platform-linux/src/overlay.rs は session_badge_extents() でウィンドウの余白サイズを見積もる。
+// - レイアウト（位置・サイズ計算）と描画（ピクセルを塗る）を分離しているので、テストでは
+//   レイアウトだけを検証できる。
+//
+// 【補足】以下の定数は論理ピクセル（倍率 1 のとき）での寸法。実際の描画では backing_scale 倍される。
+// ラベルは最大 28 文字、バッジは最大幅 188・高さ 28、カーソルからの縦の間隔 25、アイコンは 18 角。
 pub const MAX_SESSION_LABEL_CHARS: usize = 28;
 pub const BADGE_MAX_WIDTH: f32 = 188.0;
 pub const BADGE_HEIGHT: f32 = 28.0;
@@ -32,11 +43,15 @@ pub const BADGE_CHIP_SIZE: f32 = 18.0;
 pub const BADGE_CHIP_GAP: f32 = 4.0;
 pub const BADGE_CHIP_GROUP_GAP: f32 = 7.0;
 
+// 【補足】フォント（Inter）はバイナリに埋め込む（include_bytes! はコンパイル時にファイル内容を
+// バイト配列として取り込むマクロ）。実行環境のフォントに依存せず、どの OS でも同じ見た目にするため。
 const FONT_BYTES: &[u8] = include_bytes!("../assets/Inter.ttf");
 const FONT_SIZE: f32 = 11.5;
 const HORIZONTAL_PADDING: f32 = 10.0;
 const TEXT_OPTICAL_Y_OFFSET: f32 = 1.0;
 
+// 【補足】バッジが描画される可能性のある範囲を、カーソル位置からの距離で表す（左右・上・下）。
+// オーバーレイウィンドウや再描画範囲を確保する際に使う。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BadgeExtents {
     pub horizontal: f32,
@@ -44,12 +59,16 @@ pub struct BadgeExtents {
     pub below: f32,
 }
 
+// 【補足】ラベル文字列（必要なら末尾を「…」に省略済み）と、その描画原点。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BadgeLabelLayout {
     pub text: String,
     pub origin: (f32, f32),
 }
 
+// 【補足】session_badge_layout() の計算結果。バッジの矩形、角丸の半径、ラベル、2 つのチップ、
+// 各要素の不透明度（ラベルとチップは別々にフェードできる）、倍率 scale を持つ。
+// pill_alpha は札本体の不透明度で、ラベルとチップの大きい方に合わせる。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionBadgeLayout {
     pub rect: Rect,
@@ -63,6 +82,10 @@ pub struct SessionBadgeLayout {
     pub scale: f32,
 }
 
+// 【補足】レイアウト計算への入力。<'a> はライフタイム引数で、label が借用している文字列より
+// この構造体が長生きしないことをコンパイラに保証させる（Java には無い Rust 固有の仕組み）。
+// cursor = カーソル位置、backing_scale = 画面の拡大率（Retina なら 2）、
+// clip = 描画先の幅・高さ（Some なら画面外にはみ出さないよう位置を押し戻す）。
 #[derive(Debug, Clone, Copy)]
 pub struct SessionBadgeInput<'a> {
     pub label: Option<&'a str>,
@@ -84,6 +107,9 @@ pub const fn session_badge_extents() -> BadgeExtents {
     }
 }
 
+// 【補足】埋め込みフォントを初回呼び出し時に 1 回だけ解析してキャッシュする（OnceLock は
+// スレッド安全な遅延初期化。Java の「Holder クラスによる遅延初期化」に近い）。
+// 解析に失敗した場合は None がキャッシュされ、バッジは描かれなくなる。
 fn font() -> Option<&'static fontdue::Font> {
     static FONT: OnceLock<Option<fontdue::Font>> = OnceLock::new();
     FONT.get_or_init(|| {
@@ -107,6 +133,7 @@ struct TextBounds {
     height: f32,
 }
 
+// 【補足】fontdue で文字列を 1 行にレイアウトし、各グリフ（文字の形）の位置を求める。
 fn text_layout(font: &fontdue::Font, text: &str, font_size: f32) -> Layout {
     let mut layout = Layout::new(CoordinateSystem::PositiveYDown);
     layout.reset(&LayoutSettings::default());
@@ -114,6 +141,7 @@ fn text_layout(font: &fontdue::Font, text: &str, font_size: f32) -> Layout {
     layout
 }
 
+// 【補足】全グリフを包む外接矩形を求める（fold は Java Stream の reduce に相当）。空文字なら None。
 fn text_bounds(layout: &Layout) -> Option<TextBounds> {
     let glyphs = layout.glyphs();
     if glyphs.is_empty() {
@@ -143,6 +171,8 @@ fn text_bounds(layout: &Layout) -> Option<TextBounds> {
     })
 }
 
+// 【補足】ラベルが max_width に収まらなければ、末尾から 1 文字ずつ削って「…」を付け、収まるまで
+// 繰り返す（例: "Research run" → "Research r…"）。最後まで収まらなければ「…」だけを返す。
 fn ellipsize_to_width(
     font: &fontdue::Font,
     label: &str,
@@ -183,6 +213,11 @@ fn ellipsize_to_width(
 /// 制御文字を取り除き、連続する空白を ASCII のスペース一つに
 /// まとめ、長さに Unicode スカラー値の個数で上限を設ける。
 /// ランタイムキーや通信の識別子をこの関数に渡してはならない。
+// 【補足】例: "  Research\n\t run \u{0007} " → "Research run"。
+// 1. 制御文字（ベル文字等）は削除、空白類（改行・タブ含む）は 1 個のスペースに畳む
+// 2. 前後の空白を除き、空なら None（ラベルなし）
+// 3. 28 文字を超えたら 27 文字 + 「…」にする
+// ラベルは外部（MCP クライアント）由来の信頼できない文字列なので、表示崩れを防ぐために整形する。
 pub fn sanitize_session_label(input: &str) -> Option<String> {
     let mut normalized = String::new();
     let mut pending_space = false;
@@ -263,6 +298,8 @@ fn rounded_rect(rect: Rect, radius: f32) -> Option<Path> {
     builder.finish()
 }
 
+// 【補足】色の 1 チャンネルを base と accent（セッション色）で線形に混ぜる（weight=0 で base のまま）。
+// session_tinted_color() はこれを RGB 各チャンネルに適用し、ベース色をセッション色寄りに染める。
 fn mixed_channel(base: u8, accent: u8, accent_weight: f32) -> u8 {
     let weight = accent_weight.clamp(0.0, 1.0);
     ((base as f32 * (1.0 - weight)) + (accent as f32 * weight)).round() as u8
@@ -282,6 +319,8 @@ fn session_tinted_color(
     )
 }
 
+// 【補足】バッジの周りのぼんやりした影/光彩を描く。少しずつ大きさを変えた半透明の角丸矩形を
+// 外側（大きい）から内側へ 8 枚重ね塗りし、ぼかし（blur）フィルタなしで柔らかい広がりを近似する。
 fn paint_diffuse_glow(
     pixmap: &mut Pixmap,
     rect: Rect,
@@ -325,6 +364,14 @@ fn paint_diffuse_glow(
     }
 }
 
+// 【補足】バッジの位置とサイズ、中身の配置を計算する。何も表示しない場合は None。
+// 手順:
+// 1. ラベル・チップの不透明度がほぼ 0 なら非表示扱いにし、両方なければ None
+//    （`(条件).then_some(x).flatten()` は「条件が真なら x、偽なら None」という書き方）
+// 2. 固定幅（左右の余白 + チップ幅 + ラベルとチップの間隔）を求め、残りをラベルの最大幅にする
+// 3. ラベルを省略記号付きで幅に収め、バッジ幅 = 固定幅 + 文字幅（最大 188、ラベルありなら最小 55）
+// 4. カーソルの真下（中央揃え、25 下）に配置。clip があれば画面端から 2px 内側に押し戻す
+// 5. 左から順に ラベル → 配信方法チップ（塗りつぶし）→ 対象チップ（枠のみ）を並べる
 pub fn session_badge_layout(input: SessionBadgeInput<'_>) -> Option<SessionBadgeLayout> {
     let Some(font) = font() else {
         return None;
@@ -444,6 +491,14 @@ pub fn session_badge_layout(input: SessionBadgeInput<'_>) -> Option<SessionBadge
 /// Paint the badge below the cursor without rotating it with cursor heading.
 ///
 /// カーソルの下にバッジを描く。カーソルの向きが変わってもバッジは回転させない。
+// 【補足】session_badge_layout() の結果を実際に pixmap に描く。描画順（後ほど手前）:
+// 1. 黒い影（少し下にずらす）とセッション色の光彩
+// 2. セッション色に染めた斜めグラデーションの背景（作成失敗時は暗い単色）
+// 3. セッション色寄りの白い縁取り
+// 4. ラベル文字: fontdue でグリフごとにラスタライズした濃淡（coverage）を白の
+//    乗算済みアルファ画素として小さな pixmap に作り、所定位置に貼り付ける
+// 5. 2 つのチップ（badge_glyphs::paint_badge_chip）
+// alpha_scale はフェード用の全体不透明度で、0 なら何も描かない。
 pub fn paint_session_badge(
     pixmap: &mut Pixmap,
     layout: &SessionBadgeLayout,
@@ -584,10 +639,12 @@ pub fn paint_session_badge(
     }
 }
 
+// 【補足】テスト: ラベル整形と、バッジのレイアウト・描画結果を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】制御文字の除去・空白の畳み込み、空白だけなら None、28 文字超は「…」で切り詰め、を確認。
     #[test]
     fn sanitizes_public_labels() {
         assert_eq!(
@@ -600,6 +657,7 @@ mod tests {
         assert!(long.ends_with('…'));
     }
 
+    // 【補足】等倍と 2 倍（Retina）の両方で、レイアウトが求まり実際に何かしらの画素が塗られることを確認。
     #[test]
     fn badge_paints_at_one_and_two_x_backing_scales() {
         for scale in [1.0, 2.0] {
@@ -620,6 +678,8 @@ mod tests {
         }
     }
 
+    // 【補足】セッション色が違えば描画結果も変わること（色で区別できる）と、
+    // alpha_scale=0 では完全に透明のまま（何も描かない）ことを確認。
     #[test]
     fn badge_gradient_tracks_session_color_and_zero_alpha_paints_nothing() {
         let mut blue = Pixmap::new(240, 160).unwrap();
@@ -643,6 +703,8 @@ mod tests {
         assert!(hidden.data().chunks_exact(4).all(|pixel| pixel[3] == 0));
     }
 
+    // 【補足】ラベルなし・チップだけのバッジは小さく（幅 80 未満）、配信方法チップ（塗り）が
+    // 対象チップ（枠）より左に並ぶことを確認。
     #[test]
     fn modifier_only_badge_is_compact_and_keeps_delivery_before_target() {
         let layout = session_badge_layout(SessionBadgeInput {
@@ -665,6 +727,7 @@ mod tests {
         assert!(delivery.rect.x() < target.rect.x());
     }
 
+    // 【補足】ラベルが左余白の直後から始まる（以前あった丸いマーク用の場所を空けていない）ことを確認。
     #[test]
     fn label_starts_at_the_leading_padding_with_no_reserved_marker() {
         let layout = session_badge_layout(SessionBadgeInput {
@@ -682,6 +745,7 @@ mod tests {
         assert!((label.origin.0 - (layout.rect.x() + HORIZONTAL_PADDING)).abs() < 1.5);
     }
 
+    // 【補足】長いラベルでもバッジが最大幅を超えず、ラベル末尾が「…」で省略されることを確認。
     #[test]
     fn long_label_stays_inside_the_bounded_badge() {
         let layout = session_badge_layout(SessionBadgeInput {

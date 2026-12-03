@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Live Voice（リアルタイム音声会話）の起動ボタンと通話ダイアログの UI。
+// - 呼び出し元: components/ChatEditor.tsx（入力欄ツールバー）。portalContainer を渡すとサイドバー等の
+//   別の場所にトリガーボタンを描画する。
+// - 状態とロジックは live/useLiveVoice.ts（通話状態・開始/終了/ミュート）と、その中の
+//   live/useLiveBrowserHost.ts（このタブを音声端末にする処理）が担う。このファイルは主に表示と自動開始の制御。
+// - ダイアログを開くと、可能なら自動でブラウザホストに接続し（autoConnect）、接続できたら自動で通話を開始する（autoStart）。
 import {
   MicIcon,
   MicOffIcon,
@@ -37,12 +43,19 @@ import styles from './LiveVoiceButton.module.css';
  * `native`: the macOS Host — this dialog is its remote control, as before.
  * `self`: this page is the audio endpoint. `other-tab`: another Web Shell page
  * is. `none`: nobody yet.
+ *
+ * 日本語
+ * このページから見て、デーモンの唯一のホスト貸与権（Host lease）を誰が持っているか。
+ * `native`: macOS ホストアプリ。このダイアログは従来どおりそのリモコンとして働く。
+ * `self`: このページが音声エンドポイント。`other-tab`: 別の Web Shell ページがエンドポイント。
+ * `none`: まだ誰も持っていない。
  */
 type LiveHostMode = 'native' | 'self' | 'other-tab' | 'none';
 
-/** How long "Qwen looked at your screen" stays on screen. */
+/** How long "Qwen looked at your screen" stays on screen. （「Qwen があなたの画面を見ました」の表示を残す時間） */
 const LOOK_NOTICE_MS = 4_000;
 
+// 【補足】ブラウザホスト接続が閉じた理由 → 表示する文言の i18n キー（live/messages.ts）の対応表。
 const CLOSE_REASON_MESSAGES: Record<LiveBrowserHostCloseReason, string> = {
   occupied: 'live.browser.closed.occupied',
   'superseded-native': 'live.browser.closed.supersededNative',
@@ -73,6 +86,7 @@ function LiveIcon(): React.JSX.Element {
   );
 }
 
+// 【補足】通話が進行中（開始中〜終了処理中）かどうか。
 function isActive(status: DaemonLiveStatus | undefined): boolean {
   return Boolean(
     status &&
@@ -82,6 +96,7 @@ function isActive(status: DaemonLiveStatus | undefined): boolean {
   );
 }
 
+// 【補足】状態表示ラベル。デーモンが statusText を返していればそれを優先し、なければ状態名から翻訳する。
 function liveStateLabel(
   status: DaemonLiveStatus | undefined,
   t: ReturnType<typeof useI18n>['t'],
@@ -90,6 +105,12 @@ function liveStateLabel(
   return t(`live.state.${status?.state ?? 'unavailable'}`);
 }
 
+// 【補足】props:
+// - hideInactiveTrigger: 通話中でないときはトリガーボタンを隠す。
+// - portalContainer: トリガーボタンをこの要素の中に描画する（createPortal）。
+// - open / onOpenChange: ダイアログの開閉を親が制御する場合に使う（制御コンポーネント）。未指定なら内部 state で管理。
+// - onSupportedChange: Live Voice が使えるかどうかを親に通知する。
+// - onRequestFocusFallback: ダイアログを閉じた後に戻すフォーカス先が無いとき、親にフォーカス移動を依頼する。
 export function LiveVoiceButton({
   hideInactiveTrigger = false,
   portalContainer,
@@ -122,9 +143,16 @@ export function LiveVoiceButton({
   } = useLiveVoice();
   // Flips a couple of times a second at most (the hook holds it), so state is
   // fine here; the level itself never goes through React.
+  // 変化は多くても毎秒 2 回程度（フック側で保持している）なので、ここで state にしても問題ない。
+  // レベル値そのものは React を一切経由しない。
   const [inputDropping, setInputDropping] = useState(false);
   const [internalOpen, setInternalOpen] = useState(false);
   const [starting, setStarting] = useState(false);
+  // 【補足】自動開始の制御フラグ（ref なので変更しても再描画されない）:
+  // - wasDialogOpen: 直前にダイアログが開いていたか（開いた瞬間を検出するため）。
+  // - autoStartPending: 接続が整ったら自動で通話を開始すべきか。
+  // - autoConnectRequested: ブラウザホストへの自動接続を要求済みか（二重接続防止）。
+  // - reconnectOwnHost: このタブがホストのまま通話を切った後、次に開いたとき自分で再接続すべきか。
   const wasDialogOpen = useRef(false);
   const autoStartPending = useRef(false);
   const autoConnectRequested = useRef(false);
@@ -134,6 +162,8 @@ export function LiveVoiceButton({
   // Held briefly so a look is legible, then cleared so the region is empty
   // again and the next look announces as a change rather than as more of the
   // same text.
+  // 「画面を見た」通知は少しの間だけ表示して読めるようにし、その後消して領域を空に戻す。
+  // そうすれば次に見たときの通知は「同じ文が続いている」ではなく「変化」として読み上げられる。
   const [looked, setLooked] = useState(false);
   const lastLookAt = browserHost.screenShare.lastLookAt;
   useEffect(() => {
@@ -156,6 +186,11 @@ export function LiveVoiceButton({
   useEffect(() => {
     if (dialogOpen && supported) void refresh();
   }, [dialogOpen, supported, refresh]);
+  // 【補足】ダイアログを開いたときの自動処理:
+  // 1. 開いた瞬間に、通話中でなければ autoStartPending を立てる。親が開閉を制御している場合は
+  //    ここで 'connecting' 表示（begin）も出す（changeOpen を経由しないため）。
+  // 2. ブラウザホスト対応で未接続、かつ他のホストがいない（または自タブの再接続）なら、ブラウザホストに接続する。
+  // 閉じたらフラグをすべてリセットする。
   useEffect(() => {
     if (!dialogOpen) {
       wasDialogOpen.current = false;
@@ -200,6 +235,8 @@ export function LiveVoiceButton({
     status?.state,
     statusActive,
   ]);
+  // 【補足】自動開始の最終段: 準備（利用可能、取得/更新処理中でない、ブラウザホストなら接続完了）が
+  // 整った時点で、新しい通話（'new'）を 1 回だけ開始する。
   useEffect(() => {
     if (
       !dialogOpen ||
@@ -231,6 +268,7 @@ export function LiveVoiceButton({
   const active = statusActive;
   const busy = loading || mutating;
   const label = active ? t('live.manage') : t('live.open');
+  // 【補足】ホストの種類（kind）と、このタブのブラウザホスト接続状態から LiveHostMode を決める。
   const mode: LiveHostMode = !status?.host
     ? 'none'
     : status.host.kind !== 'browser'
@@ -239,6 +277,7 @@ export function LiveVoiceButton({
         ? 'self'
         : 'other-tab';
   const connecting = browserHost.phase === 'connecting';
+  // 【補足】establishing: 接続・開始処理中で、ダイアログに「開始中」だけを表示する状態。
   const establishing =
     dialogOpen &&
     (status?.state === 'starting' ||
@@ -249,15 +288,22 @@ export function LiveVoiceButton({
         !status?.message &&
         !browserHost.closeReason));
   // Offer this page as the audio endpoint whenever no native Host is attached.
+  // ネイティブホストが接続されていないときは、このページを音声エンドポイントとして使う選択肢を出す。
   const canUseBrowser =
     browserSupported && mode !== 'native' && mode !== 'self';
   const browserForm = browserSupported && mode !== 'native';
   // "Qwen Live Host is not connected" is the daemon's wording for the native
   // app. Here the missing Host is this very tab, one click away.
+  // 「Qwen Live Host が接続されていません」はデーモンがネイティブアプリ向けに使う文言。
+  // ここで足りないホストはこのタブ自身で、クリック 1 回で済むので、そのメッセージは表示しない。
   const hostMissingInBrowserForm =
     browserForm &&
     (status?.blocker === 'host_missing' ||
       status?.blocker === 'host_disconnected');
+  // 【補足】ダイアログの開閉時の処理（ユーザー操作による開閉）。
+  // - 開始中に閉じたら、ブラウザホストを切断して 'connecting' 表示を取り消す。
+  // - 開いたら自動開始フラグを立て、必要ならブラウザホストへ接続する。
+  //   接続（マイク許可）はユーザー操作の中で行う必要があるため、useEffect ではなくここで直接 connect() を呼ぶ。
   const changeOpen = (nextOpen: boolean) => {
     if (!nextOpen && starting && !active) {
       browserHost.disconnect();
@@ -283,6 +329,18 @@ export function LiveVoiceButton({
     }
   };
 
+  // 【補足】JSX 内の既存英語コメントの訳（JSX 内には書き足せないためここに置く）:
+  // - data-live-capture 属性: 現在どちらの取り込み経路が動いているか（オーディオスレッドの worklet か、
+  //   メインスレッドのフォールバックか）。画面には表示しない。サポートとテストのために付けている。
+  // - 破棄状態の <p role="status">: このタブがエンドポイントの間は常にマウントしておく。ライブリージョンは
+  //   文言が変わる前から存在していないと、変化が読み上げられないため。バーは同じことを色で示しているが、
+  //   それはスクリーンリーダーにも、タッチ操作や色覚に特性のある利用者にも届かない。
+  // - 画面共有ボタンの onClick: クリック処理の中で呼ぶこと。getDisplayMedia はユーザー操作を必要とする。
+  // - 「画面を見た」の <p role="status">: このタブが共有できる間は常にマウントしておき、「見た」ことの通知が
+  //   既存リージョン内の文言変化になるようにする。画面を一瞥しても他には何の痕跡も残らない（会話履歴には
+  //   返答が出るだけで、それを作るために何を読んだかは出ない）。
+  // 【補足】画面構成: トリガーボタン（ポータル先 or 通常位置）→ ダイアログ（状態表示とレベルメーター、エラー、
+  // 画面共有、ブラウザ接続ボタン、ミュート/終了ボタン）。
   return (
     <Dialog open={dialogOpen} onOpenChange={changeOpen}>
       {portalContainer
@@ -363,6 +421,7 @@ export function LiveVoiceButton({
                 className={styles.liveStateGroup}
                 // Which capture path is live: the audio-thread worklet, or the
                 // main-thread fallback. Not shown; here for support and tests.
+                // 動作中の取り込み経路（worklet かメインスレッドのフォールバックか）。表示はせず、サポートとテスト用。
                 data-live-capture={
                   mode === 'self' ? browserHost.captureMode : undefined
                 }
@@ -425,6 +484,7 @@ export function LiveVoiceButton({
                       return;
                     }
                     // Inside the click: getDisplayMedia needs the gesture.
+                    // クリック処理の中で呼ぶ。getDisplayMedia はユーザー操作を必要とするため。
                     void browserHost.startSharingScreen();
                   }}
                 >

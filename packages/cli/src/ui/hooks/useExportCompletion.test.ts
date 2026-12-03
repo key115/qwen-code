@@ -21,6 +21,15 @@ import {
   useExportCompletion,
 } from './useExportCompletion.js';
 
+// 【補足】このファイルの役割: `/export <形式>` 専用の補完フック useExportCompletion
+// （./useExportCompletion.ts、呼び出し元は components/InputPrompt.tsx）と、その補助関数
+// getExportFormatFromInput / getNextExportCompletionIndex の単体テスト。
+// 【補足】用語: 「サイクル（cycling）」とは、入力が "/export md" のときに ↑↓ キーで
+// md → json → jsonl → html … と形式を順送りに切り替える動作のこと（Phase 2）。
+// Phase 1 は "/export" だけ入力して補完候補から形式を選ぶ段階。
+
+// 【補足】テスト用の形式一覧。`as const` で readonly なリテラル型のタプルになる
+// （Java の enum ほど厳密ではないが、値が書き換えられないことを型で保証する）。
 const EXPORT_FORMATS = ['html', 'md', 'json', 'jsonl'] as const;
 
 const exportSlashCommands: readonly SlashCommand[] = [
@@ -36,6 +45,9 @@ const exportSlashCommands: readonly SlashCommand[] = [
   },
 ];
 
+// 【補足】本物の TextBuffer（入力欄の編集バッファ）の代わりに、text/lines/cursor と
+// setText だけを持つ簡易スタブを作る。setText は vi.fn() なので呼び出しを検証でき、
+// クロージャ変数 text を書き換えるため getter から最新値が読める。
 function createTextBuffer(initialText: string): TextBuffer {
   let text = initialText;
   const buffer = {
@@ -56,6 +68,7 @@ function createTextBuffer(initialText: string): TextBuffer {
   return buffer as unknown as TextBuffer;
 }
 
+// 【補足】修飾キーなしの単純なキー入力イベントを作るヘルパー。
 function createKey(name: string): Key {
   return {
     name,
@@ -67,6 +80,9 @@ function createKey(name: string): Key {
   };
 }
 
+// 【補足】汎用補完フック useCommandCompletion の戻り値を模したスタブを作る。
+// 既定値を並べたうえで、`...overrides`（スプレッド構文）でテストごとに一部だけ上書きする。
+// Partial<T> は「T の全プロパティを省略可能にした型」。
 function createCompletion(
   overrides: Partial<UseCommandCompletionReturn> = {},
 ): UseCommandCompletionReturn {
@@ -97,6 +113,9 @@ function createCompletion(
   };
 }
 
+// 【補足】入力文字列から形式名を取り出す関数のテスト。"/export <有効な形式>" ちょうどの
+// 場合だけ形式名を返し、引数なし・未知の形式・余分な語・別コマンドは null になることを確認する。
+// it.each は表形式のパラメータ化テスト（JUnit の @ParameterizedTest に相当）。%j は JSON 表記で埋め込む。
 describe('getExportFormatFromInput', () => {
   it.each([
     ['', null],
@@ -116,6 +135,8 @@ describe('getExportFormatFromInput', () => {
   });
 });
 
+// 【補足】↑↓ で次に選ぶ形式のインデックスを計算する関数のテスト。
+// 末尾→先頭・先頭→末尾の折り返し（ラップ）や、範囲外インデックスからの復帰を確認する。
 describe('getNextExportCompletionIndex', () => {
   it('returns the current index for an empty format list', () => {
     expect(getNextExportCompletionIndex([], 3, 'down')).toBe(3);
@@ -152,6 +173,8 @@ describe('useExportCompletion', () => {
     expect(result.current.suggestionDisplayProps).toBeNull();
   });
 
+  // 【補足】バッファに "/export md" があるだけではサイクルを開始しない（キーを消費しない）こと。
+  // 履歴呼び出しなどで偶然その文字列になった場合に、↑↓ キーを奪ってしまわないため。
   it('does not seed cycling state from buffer text alone', () => {
     const buffer = createTextBuffer('/export md');
     const completion = createCompletion();
@@ -171,6 +194,9 @@ describe('useExportCompletion', () => {
     expect(buffer.setText).not.toHaveBeenCalled();
   });
 
+  // 【補足】markNextTextChangeAsUserInput() で「次のテキスト変更はユーザー入力」と印を付けて
+  // から "/export md" にすると、サイクルが有効になる。↓ で "/export json" に書き換わり、
+  // その際 onBufferReplace コールバックが 1 回呼ばれることを確認する。
   it('reports the buffer replacement a format cycle performs', () => {
     const buffer = createTextBuffer('');
     const completion = createCompletion();
@@ -199,6 +225,7 @@ describe('useExportCompletion', () => {
     expect(consumed).toBe(true);
     expect(buffer.setText).toHaveBeenLastCalledWith('/export json');
     // The caller supersedes an in-flight clipboard read on this signal.
+    // （呼び出し側はこの通知を受けて、実行中のクリップボード読み取りを無効化（上書き）する）
     expect(onBufferReplace).toHaveBeenCalledTimes(1);
   });
 
@@ -229,6 +256,8 @@ describe('useExportCompletion', () => {
     expect(buffer.setText).toHaveBeenLastCalledWith('/export json');
   });
 
+  // 【補足】reset() で ref（再描画をまたいで保持する可変値）とサイクル状態が初期化され、
+  // 以降の ↓ キーが消費されないことを確認する。
   it('clears refs and cycling state on reset', () => {
     const buffer = createTextBuffer('/export md');
     const completion = createCompletion();
@@ -257,6 +286,8 @@ describe('useExportCompletion', () => {
     expect(buffer.setText).not.toHaveBeenCalled();
   });
 
+  // 【補足】Phase 1（"/export" の状態で補完候補が完全一致表示中）で ↓ を押した後、
+  // export 専用の候補表示（形式一覧、選択位置 1）が出ることを確認する。
   it('shows export suggestions after phase-1 cycling updates the buffer', () => {
     const buffer = createTextBuffer('/export');
     const completion = createCompletion({
@@ -284,6 +315,8 @@ describe('useExportCompletion', () => {
     ).toEqual(['html', 'md', 'json', 'jsonl']);
   });
 
+  // 【補足】依存値が変わらなければ戻り値オブジェクトが同一参照（useMemo）であること。
+  // 参照が変わると、これを受け取るコンポーネントが不要に再描画される。
   it('keeps the returned object stable when dependencies do not change', () => {
     const buffer = createTextBuffer('');
     const { result, rerender } = renderHook(

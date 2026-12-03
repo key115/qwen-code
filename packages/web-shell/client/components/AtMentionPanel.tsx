@@ -21,6 +21,17 @@ import { POPOVER_MIN_HEIGHT, readPopoverSafeTop } from '../utils/popoverRoom';
 import styles from './ChatEditor.module.css';
 import { isSafeImageSrc } from './messages/Markdown';
 
+// 【補足】このファイルの役割:
+// 入力欄で `@` を打ったときに出る「@ メンション」メニュー（ファイル・MCP リソース等を参照として挿入する）の
+// 描画コンポーネント。状態とキー操作のロジックは hooks/useAtMentionMenu.ts が持ち、
+// components/ChatEditor.tsx がその状態（menu）とコールバックを渡してこのパネルを表示する。
+// - 2 階層: level === 'categories'（プロバイダー＝「ファイル」「MCP」などの分類一覧）→
+//   level === 'items'（選んだプロバイダーの項目一覧。検索欄とタブ付き）。
+// - createPortal で Web Shell のポータルルート（無ければ document.body）に描画し、入力欄の上に浮かせる。
+// - ARIA の listbox / option / aria-activedescendant を使い、スクリーンリーダーでも選択項目が分かるようにする。
+
+// 【補足】ポータル先は入力欄とは別の DOM 位置になるため、入力欄の CSS 変数（テーマ色・フォント）が継承されない。
+// そこでアンカー要素から読み取ってパネルにコピーする変数の一覧。
 const AT_PANEL_THEME_VARS = [
   '--chat-editor-accent-color',
   '--chat-editor-text-primary',
@@ -32,6 +43,12 @@ const AT_PANEL_THEME_VARS = [
   '--font-sans',
 ];
 
+// 【補足】props:
+// - menu: useAtMentionMenu が管理するメニュー状態（階層・候補・選択位置・検索語など）。
+// - anchorRef: 位置合わせの基準となる要素（入力欄）。panelRef: パネル自身（幅の計測や外側クリック判定用）。
+// - compact: 狭い画面向けの余白。
+// - onSelect / onAccept / onBack / onSearch / onSelectTab: 選択移動・確定・戻る・検索・タブ切替。
+//   いずれも処理したかどうかを boolean で返す。
 export function AtMentionPanel({
   menu,
   anchorRef,
@@ -66,12 +83,15 @@ export function AtMentionPanel({
   } | null>(null);
   const [themeVars, setThemeVars] = useState<CSSProperties>({});
 
+  // 【補足】選択中の行が見えるよう、必要なときだけスクロールする（block: 'nearest'）。
   useEffect(() => {
     itemRefs.current[menu.selectedIndex]?.scrollIntoView({
       block: 'nearest',
     });
   }, [menu.level, menu.selectedIndex]);
 
+  // 【補足】項目一覧で検索モードになったら検索欄にフォーカスを移す。描画直後はフォーカスできないことが
+  // あるため、requestAnimationFrame と setTimeout(0) の両方で試み、クリーンアップで両方取り消す。
   useEffect(() => {
     if (
       menu.level !== 'items' ||
@@ -89,6 +109,7 @@ export function AtMentionPanel({
     };
   }, [menu.inputMode, menu.level, menu.selectedProviderId]);
 
+  // 【補足】アンカーの計算済みスタイルからテーマ用 CSS 変数を読み取り、パネルに適用する値として保持する。
   useLayoutEffect(() => {
     const anchor = anchorRef.current;
     if (!anchor) return undefined;
@@ -104,6 +125,12 @@ export function AtMentionPanel({
     );
   }, [anchorRef]);
 
+  // 【補足】パネルの位置計算。アンカー（入力欄）の上側に、画面からはみ出さないよう配置する。
+  // - left: 画面の左右端から余白を残して収まるよう丸める。
+  // - bottom: アンカーの上端から 8px 上にパネルの下端を置く（position: fixed 想定の、画面下からの距離）。
+  // - maxHeight: アンカーより上の空き（安全領域の上端 safeTop まで）に収まる高さ。最小値・最大 300px。
+  // サイズ変更・リサイズ・スクロール（capture: true で全スクロール要素を捕捉）のたびに再計算するが、
+  // requestAnimationFrame で 1 フレーム 1 回にまとめ、値が変わらなければ同じオブジェクトを返して再描画を避ける。
   useLayoutEffect(() => {
     const anchor = anchorRef.current;
     if (!anchor) return undefined;
@@ -165,6 +192,11 @@ export function AtMentionPanel({
     };
   }, [anchorRef, compact, panelRef]);
 
+  // 【補足】表示行の組み立て。階層によって元データが違うので、共通の形に変換する。
+  // - categories: プロバイダーごとの行（右端に「›」＝下の階層へ進める印）。
+  // - items: 項目ごとの行。ファイルプロバイダーではアップロード以外の説明文を出さない。
+  //   ディレクトリと MCP サーバーは下の階層を持つので「›」を付ける。
+  // 行に `provider` / `item` のどちらがあるかで、後段の `'item' in row` による種類判定（型の絞り込み）をする。
   const rows =
     menu.level === 'categories'
       ? menu.providers.map((provider) => ({
@@ -195,11 +227,16 @@ export function AtMentionPanel({
           item,
         }));
 
+  // 【補足】行数が減ったときに、古い行のボタン参照を配列から切り捨てる。
   useEffect(() => {
     itemRefs.current.length = rows.length;
   }, [rows.length]);
 
+  // 【補足】位置がまだ計算されていなければ描画しない（初回の一瞬に変な位置へ出るのを防ぐ）。
   if (!anchorRect) return null;
+
+  // 【補足】ヘッダーのタイトル。MCP リソース一覧のときはサーバー名（表示用に無害化した文字列）、
+  // それ以外は選択中プロバイダーのラベル。listboxLabel / activeOptionId はアクセシビリティ属性用。
 
   const selectedProvider = menu.providers.find(
     (provider) => provider.id === menu.selectedProviderId,
@@ -222,6 +259,13 @@ export function AtMentionPanel({
       ? `at-mention-option-${menu.selectedIndex}`
       : undefined;
 
+  // 【補足】描画の要点（JSX 内にはコメントを書けないためここで説明）:
+  // - パネル上の mousedown は preventDefault して、入力欄からフォーカスが外れないようにする（検索欄は除く）。
+  // - 検索欄のキー操作: IME 変換中（isComposing / keyCode 229）は無視。Escape=戻る、Enter/Tab=確定、
+  //   ↑↓=選択移動。stopPropagation で入力欄側のキー処理に伝わらないようにする。
+  // - タブが複数ある場合は左右のスクロールボタン付きのタブ列を出す。
+  // - プロバイダーが renderItem を持つ場合は独自描画を使い、例外が出たら警告して標準の描画に戻す。
+  // - アイコン画像は isSafeImageSrc で安全な URL か確認してから使う（javascript: 等の不正な URL を防ぐ）。
   return createPortal(
     <div className={styles.atPortalLayer} style={themeVars}>
       <div
@@ -523,6 +567,7 @@ export function AtMentionPanel({
   );
 }
 
+// 【補足】タブ列を左右にスクロールする。表示幅の 75%（最低 96px）ずつ滑らかに動かす。
 function scrollTabs(
   element: HTMLDivElement | null,
   direction: 'previous' | 'next',
@@ -535,6 +580,8 @@ function scrollTabs(
   });
 }
 
+// 【補足】行の「ラベル／サブタイトル」2 列の CSS grid テンプレートを、文字の表示幅に応じて選ぶ。
+// サブタイトルが短ければラベル優先、ラベルが短ければサブタイトルに残りを、両方長ければ 3:2 で分ける。
 function getAtItemMainTemplate(
   label: string,
   subtitle: string | undefined,
@@ -547,6 +594,7 @@ function getAtItemMainTemplate(
   return 'minmax(0, 3fr) minmax(0, 2fr)';
 }
 
+// 【補足】ラベル（ReactNode）から幅計算用の文字列を取り出す。要素の場合は fallback（テキスト値）を使う。
 function getRowTextValue(
   label: ReactNode,
   fallback: string | undefined,
@@ -556,6 +604,7 @@ function getRowTextValue(
   return fallback || '';
 }
 
+// 【補足】おおよその表示幅。コード 255 を超える文字（日本語・中国語など全角相当）を幅 2 として数える。
 function getDisplayLength(value: string): number {
   return Array.from(value).reduce((total, char) => {
     return total + (char.charCodeAt(0) > 255 ? 2 : 1);

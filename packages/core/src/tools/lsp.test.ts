@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: LspTool（lsp.ts、LLM 向けツール `lsp`）の単体テスト。
+// LSP（Language Server Protocol）は、エディタと言語サーバー（tsserver、pylsp など）がやり取りする標準プロトコルで、
+// 「定義へ移動」「参照検索」「ホバー情報」「シンボル一覧」「呼び出し階層」などを提供する。
+// LspTool はそれを LLM から使えるようにするラッパーで、実際の通信は Config.getLspClient() が返す LspClient
+// （packages/core/src/lsp/ 配下）が担う。テストでは LspClient の全メソッドをモックし、
+//   - パラメータ検証、1 始まり（LLM 向け）→ 0 始まり（LSP 仕様）の位置変換、既定の件数上限
+//   - 結果の整形（llmContent / returnDisplay）、エラー・キャンセル時の挙動
+//   - Claude Code の LSP ツールとのスキーマ互換性
+// を検証する。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
@@ -16,6 +25,8 @@ import type {
 } from '../lsp/types.js';
 import { LspTool, type LspToolParams, type LspOperation } from './lsp.js';
 
+// 【補足】共通のテスト用定数とデータ生成ヘルパー。ワークスペースルートは架空のパス（実ファイルは読まない）。
+// toUri は 'file:///...' 形式の URI に変換する（LSP はファイルを URI で識別する）。
 const abortSignal = new AbortController().signal;
 const workspaceRoot = '/test/workspace';
 
@@ -24,11 +35,12 @@ const resolvePath = (...segments: string[]) =>
 const toUri = (filePath: string) => pathToFileURL(filePath).toString();
 const appPath = resolvePath('src', 'app.ts');
 
+// 【補足】同じ行の from〜to 文字目を表す LSP の Range（開始・終了位置）を作る。
 const lineSpan = (line: number, from: number, to: number) => ({
   start: { line, character: from },
   end: { line, character: to },
 });
-/** Zero-width location at the given 0-based position. */
+/** Zero-width location at the given 0-based position. （指定した 0 始まりの位置にある幅 0 の Location） */
 const createLocation = (
   filePath: string,
   line: number,
@@ -37,7 +49,7 @@ const createLocation = (
   uri: toUri(filePath),
   range: lineSpan(line, character, character),
 });
-/** Symbol in src/app.ts at 0-based line:0. */
+/** Symbol in src/app.ts at 0-based line:0. （src/app.ts の 0 始まり「line 行 0 文字目」にあるシンボル） */
 const symbol = (
   name: string,
   kind: string,
@@ -49,7 +61,7 @@ const symbol = (
   location: createLocation(appPath, line, 0),
   ...extra,
 });
-/** Item in src/<file> spanning lines start..end, named at start:9-19. */
+/** Item in src/<file> spanning lines start..end, named at start:9-19. （src/<file> の start〜end 行にまたがる呼び出し階層アイテム。名前の位置 selectionRange は start 行の 9〜19 文字目） */
 const callItem = (
   name: string,
   file: string,
@@ -66,6 +78,7 @@ const callItem = (
   selectionRange: lineSpan(start, 9, 19),
   ...extra,
 });
+// 【補足】検証テスト用の最小限の呼び出し階層アイテム。
 const testItem = (): LspCallHierarchyItem => ({
   name: 'testFunc',
   uri: 'file:///test.ts',
@@ -73,7 +86,7 @@ const testItem = (): LspCallHierarchyItem => ({
   selectionRange: lineSpan(0, 0, 10),
 });
 
-/** LspClient whose methods are all mocks resolving to empty results. */
+/** LspClient whose methods are all mocks resolving to empty results. （全メソッドが空の結果を返すモックの LspClient） */
 const createMockClient = () => ({
   workspaceSymbols: vi.fn().mockResolvedValue([]),
   hover: vi.fn().mockResolvedValue(null),
@@ -85,8 +98,12 @@ const createMockClient = () => ({
   incomingCalls: vi.fn().mockResolvedValue([]),
   outgoingCalls: vi.fn().mockResolvedValue([]),
 });
+// 【補足】`ReturnType<typeof createMockClient>` は「その関数の戻り値の型」を取り出す TypeScript の型演算。
+// モッククライアントの型を手で書かずに済む。
 type MockClient = ReturnType<typeof createMockClient>;
 
+// 【補足】モッククライアントと LSP 有効フラグを持つ最小の Config で LspTool を作る。
+// client を undefined にすると「LSP クライアントが未初期化」の状態を再現できる。
 const createTool = (client?: MockClient, enabled = true) =>
   new LspTool({
     getLspClient: () => client,
@@ -94,7 +111,7 @@ const createTool = (client?: MockClient, enabled = true) =>
     getProjectRoot: () => workspaceRoot,
   } as unknown as Config);
 
-/** Location params: src/app.ts at 1-based 5:10 unless overridden. */
+/** Location params: src/app.ts at 1-based 5:10 unless overridden. （位置パラメータ: 上書きしなければ src/app.ts の 1 始まり 5 行 10 文字目） */
 const at = (
   operation: LspOperation,
   extra: Partial<LspToolParams> = {},
@@ -105,9 +122,10 @@ const at = (
   character: 10,
   ...extra,
 });
+// 【補足】hover 用のパラメータ（10 行目 5 文字目）。
 const hoverParams = () => at('hover', { line: 10, character: 5 });
 
-/** Fresh client, optional mock setup, then one execute. */
+/** Fresh client, optional mock setup, then one execute. （新しいクライアントを作り、必要ならモックを設定して、1 回 execute する） */
 const run = async (
   params: LspToolParams,
   configure?: (client: MockClient) => void,
@@ -117,11 +135,15 @@ const run = async (
   const result = await createTool(client).build(params).execute(abortSignal);
   return { client, result };
 };
+// 【補足】text に各文字列が含まれることを確認するヘルパー。
 const expectContains = (text: unknown, ...parts: string[]) => {
   for (const part of parts) expect(text).toContain(part);
 };
 
 describe('LspTool', () => {
+  // 【補足】validateToolParams: 操作（operation）ごとに必須パラメータが揃っているかを検証する。
+  // 例: 位置ベースの操作は filePath と line が必須、workspaceSymbol は query が必須、
+  // incomingCalls / outgoingCalls は callHierarchyItem（prepareCallHierarchy の結果）が必須。
   describe('validateToolParams', () => {
     let tool: LspTool;
 
@@ -131,7 +153,7 @@ describe('LspTool', () => {
 
     const validate = (params: Partial<LspToolParams>) =>
       tool.validateToolParams(params as LspToolParams);
-    /** One test per [title, params, expected error or null] row. */
+    /** One test per [title, params, expected error or null] row. （[タイトル, パラメータ, 期待エラー or null] の各行を 1 テストにする） */
     const cases = (
       rows: Array<[string, Partial<LspToolParams>, string | null]>,
     ) =>
@@ -139,6 +161,7 @@ describe('LspTool', () => {
         expect(validate(params)).toBe(expected);
       });
 
+    // 【補足】ファイル内の位置を指定する操作群。filePath → line の順に不足を報告し、揃えば null（エラーなし）を返す。
     describe('location-based operations', () => {
       const locationOperations: LspOperation[] = [
         'goToDefinition',
@@ -236,6 +259,7 @@ describe('LspTool', () => {
       ]);
     });
 
+    // 【補足】line / character は 1 以上（LLM には 1 始まりで指定させる）。limit は 1 以上の整数（JSON Schema による検証）。
     describe('numeric parameter validation', () => {
       const def = (extra: Partial<LspToolParams>) => ({
         operation: 'goToDefinition' as const,
@@ -266,6 +290,7 @@ describe('LspTool', () => {
       ]);
     });
 
+    // 【補足】空文字や空白だけの filePath / query は「未指定」とみなす。
     describe('edge case validation', () => {
       cases([
         [
@@ -285,6 +310,7 @@ describe('LspTool', () => {
         ],
       ]);
 
+      // 【補足】シェル風にエスケープされたパス（`app\ file.ts`）を解除し、params.filePath を書き換えることを確認する。
       it.skipIf(process.platform === 'win32')(
         'should unescape shell-escaped filePath',
         () => {
@@ -300,7 +326,9 @@ describe('LspTool', () => {
     });
   });
 
+  // 【補足】execute: 各操作が正しい LspClient メソッドに正しい引数で振り分けられ（dispatch）、結果が整形されることを検証する。
   describe('execute', () => {
+    // 【補足】LSP が無効、またはクライアントが無い場合は例外ではなく「利用できない」旨のメッセージを返す。
     describe('LSP disabled or unavailable', () => {
       it('returns unavailable message when LSP is disabled', async () => {
         const result = await createTool(undefined, false)
@@ -318,6 +346,7 @@ describe('LspTool', () => {
           .build(at('goToDefinition', { line: 1, character: 1 }))
           .execute(abortSignal);
         // Note: operation labels are formatted (e.g., "go-to-definition")
+        // 注: 操作ラベルは整形される（例: "go-to-definition"）
         expect(result.llmContent).toContain(
           'LSP go-to-definition is unavailable',
         );
@@ -325,6 +354,8 @@ describe('LspTool', () => {
     });
 
     describe('goToDefinition operation', () => {
+      // 【補足】LLM が渡した 1 始まりの位置（5 行 10 文字目）が、LSP 仕様の 0 始まり（4 行 9 文字目）に変換されて渡ることを確認する。
+      // 第 2 引数 undefined は serverName 未指定（全サーバー対象）、第 3 引数 20 は定義検索の既定件数上限。
       it('dispatches to definitions and formats results', async () => {
         const { client, result } = await run(at('goToDefinition'), (c) =>
           c.definitions.mockResolvedValue([
@@ -336,7 +367,7 @@ describe('LspTool', () => {
           expect.objectContaining({
             uri: toUri(appPath),
             range: expect.objectContaining({
-              start: { line: 4, character: 9 }, // 1-based to 0-based conversion
+              start: { line: 4, character: 9 }, // 1-based to 0-based conversion （1 始まり→0 始まりの変換）
             }),
           }),
           undefined,
@@ -365,6 +396,8 @@ describe('LspTool', () => {
         );
 
         // Default limit for references is 50
+        // references の既定の件数上限は 50
+        // 【補足】第 3 引数 true は includeDeclaration（宣言箇所も参照に含めるか）。
         expect(client.references).toHaveBeenCalledWith(
           expect.objectContaining({ uri: toUri(appPath) }),
           undefined,
@@ -376,6 +409,7 @@ describe('LspTool', () => {
     });
 
     describe('hover operation', () => {
+      // 【補足】既に中断されたシグナルなら、言語サーバーへの問い合わせ自体を始めずに reject する。
       it('does not start a query if the invocation was cancelled', async () => {
         const client = createMockClient();
         const reason = new Error('Turn cancelled');
@@ -388,6 +422,9 @@ describe('LspTool', () => {
         expect(client.hover).not.toHaveBeenCalled();
       });
 
+      // 【補足】サーバーの応答待ちの最中に中断されたら、応答を待たずにすぐ reject することを確認する。
+      // hover が手動で解決する Promise を返すようにして応答を保留し、abort 後に Promise.race で
+      // 次のイベントループ周回（setImmediate）より先に reject されることを検証する。finally で保留中の応答を解放する。
       it('cancels the invocation while the server reply is pending', async () => {
         const client = createMockClient();
         let reply = () => {};
@@ -423,6 +460,7 @@ describe('LspTool', () => {
         expectContains(result.llmContent, 'Hover for', 'Type');
       });
 
+      // 【補足】hover が null（情報なし）なら「見つからない」旨を返す。
       it('handles null hover result', async () => {
         const { result } = await run(hoverParams(), (c) =>
           c.hover.mockResolvedValue(null),
@@ -446,6 +484,7 @@ describe('LspTool', () => {
         );
 
         // Default limit for documentSymbols is 50
+        // documentSymbols の既定の件数上限は 50
         expect(client.documentSymbols).toHaveBeenCalledWith(
           toUri(appPath),
           undefined,
@@ -461,6 +500,8 @@ describe('LspTool', () => {
     });
 
     describe('workspaceSymbol operation', () => {
+      // 【補足】ワークスペース全体のシンボル検索。指定した limit（10）がそのまま渡る。
+      // references もモックしているのは、workspaceSymbol が最上位の一致について参照も追加取得するため（後述のテスト参照）。
       it('dispatches to workspaceSymbols and formats results', async () => {
         const { client, result } = await run(
           { operation: 'workspaceSymbol', query: 'Widget', limit: 10 },
@@ -498,6 +539,8 @@ describe('LspTool', () => {
     });
 
     describe('prepareCallHierarchy operation', () => {
+      // 【補足】呼び出し階層の準備結果は、人が読む形式に加えて JSON も出力する。
+      // LLM がその JSON をそのまま incomingCalls / outgoingCalls の callHierarchyItem に渡せるようにするため。
       it('dispatches to prepareCallHierarchy and formats results with JSON', async () => {
         const item = callItem('myFunction', 'app.ts', 10, 20, {
           kind: 'Function',
@@ -521,6 +564,7 @@ describe('LspTool', () => {
     });
 
     describe('incomingCalls operation', () => {
+      // 【補足】incomingCalls（この関数を呼んでいる側）: アイテムに付いた serverName（'tsserver'）と既定上限 20 で問い合わせる。
       it('dispatches to incomingCalls and formats results', async () => {
         const targetItem = callItem('targetFunc', 'target.ts', 5, 10, {
           serverName: 'tsserver',
@@ -551,6 +595,7 @@ describe('LspTool', () => {
     });
 
     describe('outgoingCalls operation', () => {
+      // 【補足】outgoingCalls（この関数が呼んでいる先）の結果整形を確認する。
       it('dispatches to outgoingCalls and formats results', async () => {
         const sourceItem = callItem('sourceFunc', 'source.ts', 5, 15);
         const targetItem = callItem('targetFunc', 'target.ts', 20, 30, {
@@ -575,6 +620,8 @@ describe('LspTool', () => {
       });
     });
 
+    // 【補足】LspClient が例外を投げても、ツールは例外を外に出さず「failed」とエラー内容を含む結果を返す。
+    // `as const` は配列をリテラル型の読み取り専用タプルとして扱わせ、method をクライアントのメソッド名として型安全に使えるようにする。
     describe('error handling', () => {
       it.each([
         [
@@ -616,6 +663,8 @@ describe('LspTool', () => {
         );
 
         // Should fetch references for top match
+        // 最上位の一致について参照を取得するはず
+        // 【補足】第 3 引数 false は includeDeclaration=false（宣言箇所は含めない）。
         expect(client.references).toHaveBeenCalledWith(
           top.location,
           'tsserver',
@@ -643,6 +692,7 @@ describe('LspTool', () => {
         );
 
         // Should still return symbols even if references fail
+        // 参照の取得に失敗しても、シンボルは返すべき
         expectContains(result.llmContent, 'Widget', 'References lookup failed');
       });
     });
@@ -656,6 +706,8 @@ describe('LspTool', () => {
         );
 
         // returnDisplay should be concise (without heading)
+        // returnDisplay は簡潔であるべき（見出しなし）
+        // 【補足】returnDisplay は UI 表示用、llmContent は LLM 向けで、内容が異なる。
         expect(result.returnDisplay).toBeDefined();
         expectContains(result.returnDisplay, '1.', '[tsserver]');
       });
@@ -665,10 +717,12 @@ describe('LspTool', () => {
           c.hover.mockResolvedValue({ contents: '  \n  Type: string  \n  ' }),
         );
         // returnDisplay should be trimmed
+        // returnDisplay は前後の空白が除去されているべき
         expect(result.returnDisplay).toBe('Type: string');
       });
     });
 
+    // 【補足】serverName（特定の言語サーバーに限定）と limit パラメータがクライアントメソッドへそのまま渡ることを確認する。
     describe('serverName and limit parameter passing', () => {
       it.each([
         [
@@ -696,6 +750,14 @@ describe('LspTool', () => {
     // an object whose only required field is "operation" (string enum), with
     // filePath (string), line and character (number), includeDeclaration
     // (boolean), query (string) and callHierarchyItem.
+    //
+    // 日本語
+    // 参考: Claude Code の LSP ツールは "lsp" という名前で、その input_schema は唯一の必須フィールドが
+    // "operation"（文字列の enum）のオブジェクトであり、filePath（文字列）、line と character（数値）、
+    // includeDeclaration（真偽値）、query（文字列）、callHierarchyItem を持つ。
+    // 【補足】Claude Code 向けに学習・調整されたモデルがそのままの呼び方で使えるよう、スキーマを互換に保つ。
+    // SchemaNode / SchemaProp は検証用に JSON Schema の必要部分だけを表した型。
+    // `{ [K in SchemaProp]?: SchemaNode }` はマップ型（mapped type）で、SchemaProp の各名前をキーに持つオブジェクト型を作る。
     type SchemaNode = {
       type?: string;
       minimum?: number;
@@ -722,6 +784,7 @@ describe('LspTool', () => {
       | 'selectionRange';
     const schema = () => createTool().schema.parametersJsonSchema as SchemaNode;
     // Core properties that must match Claude Code
+    // Claude Code と一致しなければならないコアプロパティ
     const coreProperties = [
       'operation',
       'filePath',
@@ -766,6 +829,7 @@ describe('LspTool', () => {
 
     it('extension properties are documented', () => {
       // Every property is either core or one of our documented extensions.
+      // すべてのプロパティは、コアか、文書化済みの独自拡張のいずれかである。
       const knownProperties = [
         ...coreProperties,
         'serverName',
@@ -814,11 +878,13 @@ describe('LspTool', () => {
       }
     });
 
+    // 【補足】rawKind は LSP の SymbolKind（数値）を失わずに保持するための拡張フィールド。
     it('supports rawKind for SymbolKind numeric preservation', () => {
       const itemDef = schema().definitions?.LspCallHierarchyItem;
       expect(itemDef?.properties?.rawKind?.type).toBe('number');
     });
 
+    // 【補足】$ref（JSON Schema の参照）で共通定義（LspPosition / LspRange 等）を再利用する構造になっているかを検証する。
     describe('schema definitions deep validation', () => {
       it('has LspPosition definition with correct structure', () => {
         const posDef = schema().definitions?.LspPosition;
@@ -845,10 +911,12 @@ describe('LspTool', () => {
       it('callHierarchyItem uses $ref for range fields', () => {
         const { properties, definitions } = schema();
         // callHierarchyItem property should reference the definition
+        // callHierarchyItem プロパティは定義を参照するべき
         expect(properties?.callHierarchyItem?.$ref).toBe(
           '#/definitions/LspCallHierarchyItem',
         );
         // range and selectionRange should use LspRange $ref
+        // range と selectionRange は LspRange の $ref を使うべき
         const itemDef = definitions?.LspCallHierarchyItem;
         expect(itemDef?.properties?.range?.$ref).toBe('#/definitions/LspRange');
         expect(itemDef?.properties?.selectionRange?.$ref).toBe(
@@ -858,6 +926,7 @@ describe('LspTool', () => {
 
       it('all definitions are present and accounted for', () => {
         // Should include at least these definitions
+        // 少なくとも以下の定義を含むべき
         expect(Object.keys(schema().definitions ?? {})).toEqual(
           expect.arrayContaining([
             'LspCallHierarchyItem',
@@ -873,6 +942,9 @@ describe('LspTool', () => {
   describe('invocation description', () => {
     // Each description uses the formatted operation label
     // ("go-to-definition", "workspace symbol search", "incoming calls").
+    //
+    // 日本語
+    // 各説明文は整形済みの操作ラベル（"go-to-definition"、"workspace symbol search"、"incoming calls"）を使う。
     it.each<[string, LspToolParams, string[]]>([
       [
         'describes goToDefinition correctly',

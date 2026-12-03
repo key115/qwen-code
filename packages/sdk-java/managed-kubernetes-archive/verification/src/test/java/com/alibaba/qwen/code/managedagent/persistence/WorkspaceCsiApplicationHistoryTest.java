@@ -21,7 +21,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 
+// 【補足】このファイルの役割: WorkspaceCsiApplicationHistory（CSI アプリケーション処理の履歴を読み出す
+// 読み取り専用リーダー）の安全装置を確認する単体テスト。確認するのは次の 3 点:
+// 1. 渡された各リポジトリが同じ DataSource を使っているか（別 DB を混ぜると整合性が保証できない）。
+// 2. 呼び出し元のトランザクション（ambient transaction）内で呼ばれたら拒否すること。
+// 3. 新しい接続を読み取り専用（read-only）＋ REPEATABLE READ 分離レベルで開き、
+//    ドライバーが read-only を無視する場合は SQL を 1 本も実行せずに拒否すること。
 class WorkspaceCsiApplicationHistoryTest {
+    // 【補足】検証内容: セッションストアまたはバインディングリポジトリが別の DataSource を使っている場合、
+    // コンストラクタで IllegalArgumentException になり、トランザクションマネージャーには一切触れないこと。
     @Test
     void rejectsRepositoriesFromAnotherDataSource() {
         var first = new JdbcDataSource();
@@ -37,6 +45,10 @@ class WorkspaceCsiApplicationHistoryTest {
         verifyNoInteractions(manager);
     }
 
+    // 【補足】検証内容: 既にトランザクションが有効な状態（setActualTransactionActive(true) で模擬）で読み出すと、
+    // 別の接続を取りに行く前に拒否されること。外側のトランザクションと別接続の読み取りが混ざると、
+    // 一貫性のない結果を返したりデッドロックを招いたりする恐れがあるため。
+    // finally で元の値に戻し、スレッドローカルな状態が他のテストへ漏れないようにしている。
     @Test
     void refusesAmbientTransactionsBeforeObtainingAnotherConnection() {
         var source = new JdbcDataSource();
@@ -56,6 +68,10 @@ class WorkspaceCsiApplicationHistoryTest {
         }
     }
 
+    // 【補足】検証内容: 本物の H2 接続を java.lang.reflect.Proxy（動的プロキシ）で包み、
+    // setReadOnly / setTransactionIsolation / prepareStatement / close の呼び出し回数を数える。
+    // 期待値: 接続を 1 回開いて 1 回閉じ、read-only と REPEATABLE READ をそれぞれ 1 回要求し、
+    // SQL（prepareStatement）は 0 回。かつトランザクションの後片付け（リソース解放）が済んでいること。
     @Test
     void requestsFreshReadOnlyRepeatableReadAndRefusesADriverIgnoringReadOnly() {
         var h2 = new JdbcDataSource();
@@ -85,6 +101,8 @@ class WorkspaceCsiApplicationHistoryTest {
                             if (method.getName().equals("close")) {
                                 closes.incrementAndGet();
                             }
+                            // 【補足】数えた後は本物の接続に処理を委譲する。リフレクション呼び出しの例外は
+                            // InvocationTargetException に包まれるので、元の例外を取り出して投げ直す。
                             try {
                                 return method.invoke(delegate, arguments);
                             } catch (InvocationTargetException failure) {

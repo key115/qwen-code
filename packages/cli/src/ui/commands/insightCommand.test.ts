@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /insight コマンド（insightCommand.ts）の単体テスト。
+// /insight は過去のセッション記録（<実行時ベースディレクトリ>/projects 配下）を分析し、
+// HTML のレポートを生成してブラウザで開くコマンド。実行モードごとに振る舞いが異なる:
+// - 対話モード: 生成先パスを表示してからブラウザで開く
+// - ACP モード: 進捗を stream_messages（非同期イテレータ）で逐次返す
+// - 非対話モード: 生成先パスを含むメッセージを返すだけでブラウザは開かない
+// レポート生成器（StaticInsightGenerator）とブラウザ起動（openBrowserSecurely）はモック。
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import path from 'path';
 import { pathToFileURL } from 'node:url';
@@ -12,9 +19,12 @@ import { insightCommand } from './insightCommand.js';
 import type { CommandContext } from './types.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 
+// 【補足】mockGenerateStaticInsight は vi.mock のファクトリ内で「呼ばれた時点」で参照されるだけなので通常の const でよいが、
+// mockOpenBrowserSecurely はファクトリ実行時（巻き上げ後のモジュール読み込み時）に値が必要なので vi.hoisted() で作る。
 const mockGenerateStaticInsight = vi.fn();
 const mockOpenBrowserSecurely = vi.hoisted(() => vi.fn());
 
+// 【補足】core はほぼ本物を使い、外部ブラウザを開く openBrowserSecurely だけを差し替える。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -24,6 +34,7 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   };
 });
 
+// 【補足】レポート生成器クラスをモックし、generateStaticInsight() が生成済み HTML のパスを返すようにする。
 vi.mock('../../services/insight/generators/StaticInsightGenerator.js', () => ({
   StaticInsightGenerator: vi.fn(() => ({
     generateStaticInsight: mockGenerateStaticInsight,
@@ -33,6 +44,7 @@ vi.mock('../../services/insight/generators/StaticInsightGenerator.js', () => ({
 describe('insightCommand', () => {
   let mockContext: CommandContext;
 
+  // 【補足】実行時ベースディレクトリ（通常 ~/.qwen）をテスト用の runtime-output に向け、afterEach で元に戻す。
   beforeEach(() => {
     Storage.setRuntimeBaseDir(path.resolve('runtime-output'));
     mockGenerateStaticInsight.mockResolvedValue(
@@ -58,6 +70,8 @@ describe('insightCommand', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】分析対象として実行時ベースディレクトリ配下の projects を渡し、生成された HTML を
+  // file:// URL で開くこと。allowedFilePaths で開いてよいファイルをそのレポート 1 つに限定している（安全なブラウザ起動）。
   it('uses runtime base dir to locate projects directory', async () => {
     if (!insightCommand.action) {
       throw new Error('insight command must have action');
@@ -82,6 +96,7 @@ describe('insightCommand', () => {
     );
   });
 
+  // 【補足】ブラウザが自動で開かない場合に備え、先に生成先パスを案内すること（「Opening insights」は表示しない）。
   it('shows the generated file path before attempting to open the browser', async () => {
     if (!insightCommand.action) {
       throw new Error('insight command must have action');
@@ -106,6 +121,13 @@ describe('insightCommand', () => {
     ).toBe(false);
   });
 
+  // 【補足】ACP モードでは、生成の完了を待たずにすぐ stream_messages を返し、進捗を順次流すこと。
+  // 手順:
+  // 1. 生成器のモックは進捗コールバックを保存し、resolveInsight を呼ぶまで完了しない Promise を返す
+  // 2. Promise.race で「アクションの結果」と「次のタイマーで 'pending' になる Promise」を競わせ、即座に返ることを確認
+  // 3. for await でメッセージを集めつつ、進捗コールバックを 1 回呼んでから生成を完了させる
+  // 4. 集めたメッセージが「案内 → 開始（0%）→ 分析中（42%）→ 完了（パス）」の順であることを確認
+  // 進捗メッセージは parseInsightMessage() で解釈できる形式（ACP クライアントが解析する）で送られる。
   it('streams ACP progress messages without waiting for generation to finish', async () => {
     let resolveInsight: ((outputPath: string) => void) | null = null;
     let progressCallback:
@@ -171,6 +193,7 @@ describe('insightCommand', () => {
       return messages;
     })();
 
+    // 【補足】TypeScript の制御フロー解析では、コールバック内で代入した変数が null のままと推論されるため、型アサーションで型を戻している。
     const emitProgress = progressCallback as
       | ((stage: string, progress: number, detail?: string) => void)
       | null;
@@ -214,6 +237,7 @@ describe('insightCommand', () => {
     });
   });
 
+  // 非対話モードでは生成先パスを含む info を返し、ブラウザは開かないこと。
   it('non_interactive: returns message with output path and does not open browser', async () => {
     const nonInteractiveContext = createMockCommandContext({
       executionMode: 'non_interactive',
@@ -243,6 +267,7 @@ describe('insightCommand', () => {
     expect(mockOpenBrowserSecurely).not.toHaveBeenCalled();
   });
 
+  // 非対話モードで生成に失敗したら、原因を含むエラーメッセージを返すこと。
   it('non_interactive: returns error message when generation fails', async () => {
     mockGenerateStaticInsight.mockRejectedValue(new Error('disk full'));
 

@@ -4,14 +4,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Generated UI の表示面 ViewSurface
+// （integrations/generated-ui/src/app/surface.ts）を、Web Shell 本体を介さず単体で E2E 検証する。
+// surface.ts を esbuild でブラウザー用 IIFE（即時実行関数）にバンドルし、空のページへ
+// <script> として注入して動かす。主な検証点:
+// - mount() 時の radio の初期チェック状態がサニタイズ（DOMPurify）後も保たれる
+// - script 要素や onclick 属性はサニタイズで除去される（XSS 対策）
+// - apply()（Worker からのパッチ適用）がユーザーの新しい入力を上書きしない
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { expect, test } from '@playwright/test';
 
+// 【補足】beforeAll でバンドルした 3 種類のテスト用スクリプト（テストごとに 1 つ使う）。
 let script: string;
 let selectionScript: string;
 let radioScript: string;
 
+// 【補足】contents（ESM ソース文字列）を surface.ts のあるディレクトリ基準で解決・バンドルし、
+// ページへそのまま注入できる JS 文字列を返す。write: false でファイルに書かずメモリ上で受け取る。
 async function bundleSurface(contents: string): Promise<string> {
   const result = await build({
     stdin: {
@@ -31,6 +41,12 @@ async function bundleSurface(contents: string): Promise<string> {
   return result.outputFiles[0].text;
 }
 
+// 【補足】各スクリプトの内容:
+// - script: radio を含む HTML を mount し、ボタンで text 更新 / radio を含む HTML 挿入のパッチを適用する
+// - selectionScript: select の option を作り直すパッチを、capture 時点の入力（inputs）付きで適用する
+// - radioScript: 同じ name の radio グループへ checked な radio を挿入するパッチを、capture 時点の入力付きで適用する
+// apply() の第 2 引数（inflightInputs）は「Worker へ送った時点の入力」。適用時の入力と違えば
+// ユーザーが後から編集したとみなし、パッチ全体を破棄（superseded）する。
 test.beforeAll(async () => {
   script = await bundleSurface(`
         import { ViewSurface } from './surface.ts';
@@ -98,6 +114,11 @@ test.beforeAll(async () => {
   `);
 });
 
+// 【補足】radio の既定値とユーザー編集が、サニタイズ付きの更新を経ても保たれることを検証する。
+// 1. 初期表示: HTML の checked 属性どおりにチェックされ、script/onclick は除去されている
+// 2. ユーザーが plan-a を選んだ後に text 更新パッチを当てても、選択は plan-a のまま
+// 3. 別グループの radio を挿入しても、既存グループの選択は変わらず、挿入分の checked も反映される
+// pageerror を集めて、最後にページ内エラーが無いことも確認する。
 test('generated radio defaults and user edits survive sanitized updates @smoke', async ({
   page,
 }) => {
@@ -144,6 +165,9 @@ test('generated radio defaults and user edits survive sanitized updates @smoke',
   expect(errors).toEqual([]);
 });
 
+// 【補足】select の option を作り直すパッチについて:
+// 1 回目は「ラウンド開始（capture）後にユーザーが 2 を選んだ」ので、パッチは破棄され値 2・表示 Initial のまま。
+// 2 回目は編集なしの新しいラウンドなので、パッチが適用され値は先頭の 1 に戻り、表示は Rebuilt になる。
 test('generated dropdown rebuilding preserves newer edits and accepts a fresh round @smoke', async ({
   page,
 }) => {
@@ -169,6 +193,9 @@ test('generated dropdown rebuilding preserves newer edits and accepts a fresh ro
   expect(errors).toEqual([]);
 });
 
+// 【補足】同じ radio グループへ checked な radio を挿入するパッチについて:
+// 1 回目はラウンド開始後にユーザーが plan-b を選んだので、挿入は破棄（plan-c は作られない）。
+// 2 回目は編集なしなので挿入が適用され、グループの選択は plan-c に移る。
 test('generated radio insertion preserves newer group selections and accepts a fresh round @smoke', async ({
   page,
 }) => {

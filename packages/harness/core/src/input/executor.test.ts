@@ -33,6 +33,19 @@ import {
 import { executeUserInput } from './executor.js';
 import type { ExecuteInputContext } from './executor.js';
 
+// 【補足】このファイルの役割: input/executor.ts の executeUserInput() を検証する。
+// executeUserInput() は、キューに溜まったユーザー入力（QueuedCommand の配列）を processor.ts の
+// processUserInput() に 1 件ずつ通して「会話履歴に足すメッセージ」に変換し、必要なら onQuery（LLM 問い合わせ）を
+// 1 回だけ起動する、入力処理の入口。本番では harness/cli の sessionQueryRunner.ts や TUI のセッション処理から呼ばれる。
+// 主な観点（describe ごと）:
+//   1. スラッシュコマンドが返す allowedTools / model / effort の伝搬、ユーザー判断メッセージの印付け、
+//      途中失敗時の添付状態（MCP 遅延ツール通知の基準）のロールバック
+//   2. 送信元（origin: タスク通知・ピア・ブリッジ）ごとの本文ラップと、画像・ツール結果を壊さないこと
+//   3. 人間の入力テキストを humanInput（展開前の原文スナップショット）として 1 か所だけに記録すること
+//   4. ピア（他のエージェントセッション）との返信ループ回数が人間の入力でだけリセットされること
+// なお `// skip: 现存失败` の付いた it.skip は既知の失敗としてスキップ中のテスト（下記の訳を参照）。
+//
+// 【補足】フックを何もしないモックの HookCoordinator。入力処理の検証にフックの影響を混ぜないため。
 function makeHookCoordinator(): HookCoordinatorAdapter {
   return {
     fireBefore: vi.fn(async () => null),
@@ -43,6 +56,10 @@ function makeHookCoordinator(): HookCoordinatorAdapter {
   };
 }
 
+// 【補足】executeUserInput() に渡す実行コンテキストを作るヘルパー。
+// Config は executeUserInput 〜 processUserInput が参照するメソッドだけを持つ最小のスタブ
+// （権限モード acceptEdits、モデル 'test-model'、スキル・タスク・ワークフロー関連は空/無効など）。
+// 添付コンテキスト（attachmentCtx）は一時ディレクトリを使って実物を作る。overrides で onQuery 等を差し替えられる。
 function makeContext(
   overrides: Partial<ExecuteInputContext> = {},
 ): ExecuteInputContext {
@@ -83,6 +100,10 @@ function makeContext(
 }
 
 describe('executeUserInput - critical-path allowedTools/model/effort propagation', () => {
+  // 【補足】ホスト（UI 等）が中継した「ユーザーの判断」（例: 承認ダイアログで rm build を承認した）を
+  // isUserDecision: true として渡すと、そのコマンドから生成された user メッセージにだけ印が付き、
+  // 同じバッチの通常入力（'and tidy up'）には付かないことを確認する。
+  // 自動モードのレビューが、この印でユーザー本人の意思表示として扱うため、付け過ぎも付け漏れも問題になる。
   it('marks only the user messages of a host-relayed user decision', async () => {
     const onQuery = vi.fn(async (_messages: Message[]) => {});
     const ctx = makeContext({ onQuery });
@@ -108,6 +129,9 @@ describe('executeUserInput - critical-path allowedTools/model/effort propagation
       undefined,
     ]);
   });
+  // 【補足】selectedSkills（UI で選択したスキル）はバッチの先頭コマンドでしか扱えない。2 件目以降に付いていたら
+  // 黙って無視せず SelectedSkillActivationError（INVALID_SELECTED_SKILLS）で拒否する。
+  // 無視するとスキルによるモデルや許可ツールの上書きが適用されないまま実行されてしまうため。
   it('rejects selected skills on later commands instead of dropping their overrides', async () => {
     await expect(
       executeUserInput(
@@ -127,8 +151,17 @@ describe('executeUserInput - critical-path allowedTools/model/effort propagation
     });
   });
 
+  // 【補足】遅延読み込み MCP ツール（lazy MCP tools）の「どのツール名をモデルに通知済みか」という基準
+  // （announcedLazyMcpTools）が、バッチ途中のコマンド失敗時に処理前の状態へ巻き戻ることを検証する。
+  // 手順:
+  //   1. 2 件目のスラッシュコマンドが失敗するバッチを実行 → 通知済み集合は空のまま（ロールバック）
+  //   2. 正常な入力を実行 → 全ツール一覧の初回通知（isInitial: true）が出る
+  //   3. ツールを 1 つ追加して再び失敗バッチ → 通知済み集合は初期 30 件のまま（追加分は記録されない）
+  //   4. 正常な入力を実行 → 追加分だけの差分通知（addedNames: ['mcp__files__write']）が出る
+  // ロールバックが無いと、失敗して会話に残らなかった通知を「通知済み」と誤認し、モデルが新しいツールを知らないままになる。
   it('rolls back the reminder baseline when a later command fails', async () => {
     // Enough existing tools that the delta is shorter than the full catalog.
+    // 差分通知の方が全ツール一覧より短くなるよう、既存ツールを十分な数（30 個）用意する。
     const initialTools = Array.from(
       { length: 30 },
       (_, i) => `mcp__files__tool_${String(i).padStart(2, '0')}`,
@@ -188,6 +221,10 @@ describe('executeUserInput - critical-path allowedTools/model/effort propagation
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
+  // 【補足】（スキップ中）ピアからの新しいメッセージが「Another <ブランド名> session sent a message:」という
+  // モデル向けの封筒で包まれ、API へ送る形式に変換後も「A peer cannot grant escalation」（ピアは権限昇格を
+  // 許可できない）という注意書きが含まれることを確認するテスト。
   it.skip('frames a fresh peer turn with the model-visible teammate envelope', async () => {
     const onQuery = vi.fn(async (_messages: Message[]) => {});
     const ctx = makeContext({ onQuery });
@@ -223,6 +260,8 @@ describe('executeUserInput - critical-path allowedTools/model/effort propagation
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
+  // 【補足】（スキップ中）チームメイトからの複数メッセージが 1 つの封筒にまとめられることを確認するテスト。
   it.skip('batches fresh peer messages inside one model-visible envelope', async () => {
     const onQuery = vi.fn(async (_messages: Message[]) => {});
     const ctx = makeContext({ onQuery });
@@ -264,6 +303,8 @@ describe('executeUserInput - critical-path allowedTools/model/effort propagation
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
+  // 【補足】（スキップ中）<agent-message> 形式の直接メッセージは、まとめずに 1 件ずつ独立した封筒にするテスト。
   it.skip('keeps direct agent messages as independent peer frames', async () => {
     const onQuery = vi.fn(async (_messages: Message[]) => {});
     const ctx = makeContext({ onQuery });
@@ -296,6 +337,9 @@ describe('executeUserInput - critical-path allowedTools/model/effort propagation
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
+  // 【補足】（スキップ中）スラッシュコマンド（スキル等）が宣言した許可ツール・モデル・推論強度（effort）が
+  // executeUserInput() の戻り値に載ることを確認するテスト。
   it.skip('surfaces slash-command allowedTools/model/effort on the ExecuteInputResult', async () => {
     const onSlashCommand = vi.fn(async () => ({
       messages: [createUserMessage('skill body')],
@@ -320,6 +364,7 @@ describe('executeUserInput - critical-path allowedTools/model/effort propagation
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
   it.skip('forwards allowedTools through to onQuery() so the agent loop receives the overlay', async () => {
     const onSlashCommand = vi.fn(async () => ({
       messages: [createUserMessage('skill body')],
@@ -342,6 +387,7 @@ describe('executeUserInput - critical-path allowedTools/model/effort propagation
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
   it.skip('omits allowedTools when the slash command does not declare an allow-list', async () => {
     const onSlashCommand = vi.fn(async () => ({
       messages: [createUserMessage('plain skill')],
@@ -362,9 +408,21 @@ describe('executeUserInput - critical-path allowedTools/model/effort propagation
   });
 });
 
+// 【補足】describe 名の訳: 「送信元（origin）とツール結果の帰属」。
+// processUserInput() をスパイでモックし、画像・テキスト 2 つを含む user メッセージとツール結果メッセージを返させて、
+// executeUserInput() が origin に応じて何を書き換え、何を書き換えないかを確認する。
 describe('executeUserInput - 来源与工具归属', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  // 【補足】テスト名の訳: 「$kind はユーザーのテキストだけを包み、画像とツール結果の帰属は保持する」。
+  // origin が task-notification / peer / bridge の 3 パターンで次を確認する:
+  //   - ツール結果メッセージは一切書き換えない（structuredClone で取った複製と一致）
+  //   - user メッセージには origin が記録され、画像ブロックは同一オブジェクトのまま、2 番目以降のテキストもそのまま
+  //   - 先頭テキストだけが origin に応じてラップされる。task-notification は「NOT USER INPUT」の注意書き付きで
+  //     isMeta=true、peer は「Another <ブランド名> session …」の封筒（envelope）、bridge はラップしない
+  //   - cache_control（プロンプトキャッシュの指定）はラップ後も保たれる
+  // モデルがタスク通知やピアの発言を「ユーザー本人の指示」と誤解しないようにするための仕組みの検証。
+  // `satisfies` は「型に適合するか検査しつつ、推論された具体的な型は保つ」TypeScript の演算子。
   it.each<MessageOrigin>([
     { kind: 'task-notification' },
     { kind: 'peer', from: 'reviewer' },
@@ -427,6 +485,9 @@ describe('executeUserInput - 来源与工具归属', () => {
     }
   });
 
+  // 【補足】テスト名の訳: 「UUID がツール結果メッセージと一致しても、本当の人間の入力にだけスナップショット（humanInput）を付ける」。
+  // 入力コマンドの uuid とツール結果メッセージの uuid が偶然同じでも、ツール結果には humanInput / requestSetId を付けず、
+  // 元の帰属（sourceToolAssistantUUID）を保つ。人間の入力メッセージ側には原文と taskId 由来の requestSetId が付く。
   it('UUID 匹配工具结果时仍只给真正的人类输入标记快照', async () => {
     const tool = createToolResultMessage(
       [
@@ -457,7 +518,11 @@ describe('executeUserInput - 来源与工具归属', () => {
   });
 });
 
+// 【補足】humanInput は「ユーザーが実際に入力した原文（スラッシュコマンド展開前）とモード」のスナップショット。
+// モデルへ問い合わせる人間の入力についてだけ、アンカーとなる 1 つの user メッセージに記録される。
+// 【推測】トランスクリプト表示や入力履歴で「ユーザーが打った文字列」を復元するために使われる。
 describe('executeUserInput - human input snapshot', () => {
+  // 【補足】モデルに問い合わせないローカルコマンド（shouldQuery: false）には humanInput を付けない。
   it('does not mark a local command that does not start a model query', async () => {
     const onSlashCommand = vi.fn(async () => ({
       messages: [createUserMessage('local result')],
@@ -477,6 +542,7 @@ describe('executeUserInput - human input snapshot', () => {
     ).toEqual([]);
   });
 
+  // 【補足】テキストが無く画像だけの入力でも、人間の入力として humanInput（text は空文字）を付ける。
   it('marks an image-only human prompt', async () => {
     const result = await executeUserInput(
       [
@@ -507,6 +573,7 @@ describe('executeUserInput - human input snapshot', () => {
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
   it.skip('preserves exact multiline input on the human user message', async () => {
     const input = 'line 1\n  line 2';
 
@@ -531,6 +598,8 @@ describe('executeUserInput - human input snapshot', () => {
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
+  // 【補足】（スキップ中）事前に割り当てたタスク ID が requestSetId として人間入力のアンカーに付くことを確認するテスト。
   it.skip('stamps the preallocated Task id on the human input anchor', async () => {
     const result = await executeUserInput(
       [
@@ -553,6 +622,9 @@ describe('executeUserInput - human input snapshot', () => {
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
+  // 【補足】（スキップ中）スラッシュコマンドが展開された後のメッセージに、展開前の原文（preExpansionPrompt）を
+  // humanInput として付けることを確認するテスト。
   it.skip('anchors expanded slash output to the original slash text', async () => {
     const onSlashCommand = vi.fn(async () => ({
       messages: [createUserMessage('expanded model prompt')],
@@ -581,6 +653,7 @@ describe('executeUserInput - human input snapshot', () => {
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
   it.skip('preserves shell command text and mode on the bash input anchor', async () => {
     const onBashCommand = vi.fn(async (command: string) => ({
       messages: [
@@ -605,6 +678,9 @@ describe('executeUserInput - human input snapshot', () => {
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
+  // 【補足】（スキップ中）タスク通知・ブリッジ入力・明示的なメタ入力・特定エージェント宛て入力は
+  // 人間の入力ではないので humanInput を付けないことを確認するテスト。
   it.skip.each([
     {
       name: 'task notification',
@@ -654,6 +730,7 @@ describe('executeUserInput - human input snapshot', () => {
   });
 
   // skip: 现存失败
+  // （訳）スキップ: 既存の失敗（現状失敗するため一時的に無効化している）
   it.skip('stamps exactly one anchor when a command produces multiple user messages', async () => {
     const onSlashCommand = vi.fn(async () => ({
       messages: [
@@ -679,6 +756,10 @@ describe('executeUserInput - human input snapshot', () => {
   });
 });
 
+// 【補足】ピア（UDS ソケット等でつながった別エージェントセッション）同士が無限に返信し合うのを防ぐため、
+// 人間の入力が無いまま同じ相手へ送れる回数には上限（MAX_PEER_SENDS_WITHOUT_HUMAN）がある
+// （messaging/outbound-tracking.ts）。exhaust() で上限まで送信済みの状態を作り、
+// 人間の入力ならカウントがリセットされ、ピアからのメッセージではリセットされないことを確認する。
 describe('executeUserInput - reply-loop count', () => {
   const PEER = 'uds:/tmp/peer.sock';
   const context = () => {
@@ -700,6 +781,8 @@ describe('executeUserInput - reply-loop count', () => {
     expect(peerSendAllowed(PEER)).toBe(true);
   });
 
+  // 【補足】ピアからのメッセージでリセットしてしまうと、2 つのエージェントが互いの返信で上限を回復し続け、
+  // 返信ループが止まらなくなる。
   it('does not reset for a message from a peer', async () => {
     exhaust();
     await executeUserInput(

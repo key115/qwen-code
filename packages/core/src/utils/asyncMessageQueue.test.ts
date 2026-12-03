@@ -7,6 +7,12 @@
 import { describe, it, expect } from 'vitest';
 import { AsyncMessageQueue } from './asyncMessageQueue.js';
 
+// 【補足】このファイルの役割: asyncMessageQueue.ts の AsyncMessageQueue（同期的な FIFO キュー）の単体テスト。
+// このキューは packages/core/src/agents/runtime/agent-interactive.ts で、対話型サブエージェントへ届いた
+// メッセージを溜めておき、エージェントのループ側で取り出すために使われる。
+// 検証している契約: FIFO 順序 / 空なら null（ブロックしない）/ drain() 後の追加は黙って破棄 /
+// drain() 前に積まれた要素は drain() 後も取り出せる / size・isDrained の値。
+
 describe('AsyncMessageQueue', () => {
   it('should dequeue items in FIFO order', () => {
     const queue = new AsyncMessageQueue<string>();
@@ -24,6 +30,8 @@ describe('AsyncMessageQueue', () => {
     expect(queue.dequeue()).toBeNull();
   });
 
+  // 【補足】drain() は「これ以上追加しない」宣言であって、既存要素の破棄ではない。
+  // 終了時に溜まっていたメッセージを取りこぼさないために、この挙動が重要。
   it('should return remaining items then null after drain()', () => {
     const queue = new AsyncMessageQueue<string>();
     queue.enqueue('x');

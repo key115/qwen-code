@@ -29,6 +29,16 @@ import {
   recordSessionUsageInMemory,
 } from './session-state-usage.js';
 
+// 【補足】このファイルの役割: session-state-usage.ts の単体テスト。
+// このモジュールは LLM 呼び出しごとのトークン使用量（usage）とクレジット（課金額）を
+// 1. メモリ上に集計し（recordSessionUsageInMemory / recordCompletedRequest）、
+// 2. まとめてセッション状態ファイルの暗号化セグメント 's0' に書き出し（flushSessionUsage）、
+// 3. セッション再開時に読み戻す（loadLatestSessionUsage / bindSessionCreditsPersistence）。
+// 'latest'（直近 1 リクエストの使用量）は再開後のコンテキスト長計算の基準（anchor）に、
+// 'total' は累計表示に使われる。ここでは集計値・重複排除・失敗時の再試行・
+// ディスク上に中身が漏れないことなどを検証する。
+//
+// 【補足】テスト用の固定鍵プロバイダー（環境に依存しない 32 バイト鍵を返す）。
 class StaticSessionStateKeyProvider implements SessionStateKeyProvider {
   async getMasterKey(): Promise<Buffer> {
     return Buffer.alloc(32, 9);
@@ -36,6 +46,7 @@ class StaticSessionStateKeyProvider implements SessionStateKeyProvider {
 }
 
 describe('session state usage', () => {
+  // 【補足】tempDir は一時的な設定ホーム。実ユーザーのディレクトリを汚さないため毎回作り直す。
   let tempDir: string;
 
   beforeEach(async () => {
@@ -48,6 +59,8 @@ describe('session state usage', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】同じセッションを指す新しいストアを作る。別インスタンスで読み直すと
+  // 「ディスクに保存された内容」だけを検証できる。
   function createStore(): SessionStateStore {
     return new SessionStateStore({
       projectRoot: '/workspace/demo',
@@ -57,6 +70,10 @@ describe('session state usage', () => {
     });
   }
 
+  // 【補足】2 回の使用量を記録したとき、's0' には直近値 latest（150/30/7）と累計 total（250/50/7）
+  // だけが保存され、旧形式の cumulative は持たないことを確認する。
+  // 【推測】会話ログ（transcript）から usage を取り除いても、再開時のトークン数計算に必要な
+  // 最小限の基準値だけを残す設計。
   it('stores only the latest usage anchor needed after transcript redaction', async () => {
     const firstUsage = cloneUsage();
     firstUsage.input_tokens = 100;
@@ -101,6 +118,9 @@ describe('session state usage', () => {
     expect(segment).not.toHaveProperty('cumulative');
   });
 
+  // 【補足】latest に紐づくリクエスト ID（request_id）が保存・読み戻しで保持され、
+  // メモリ記録 → flush 後は新しい ID に更新されることを確認する。
+  // 再開時に「どの応答の使用量か」を照合するために使われる。
   it('preserves the latest response ID through private usage persistence', async () => {
     const store = createStore();
     const usage = {
@@ -123,6 +143,9 @@ describe('session state usage', () => {
     );
   });
 
+  // 【補足】暗号化有効時は、ファイル本文に 'usage' や 'input_tokens' などのフィールド名すら
+  // 平文で出ないこと（セグメントキーは 's0' という意味の分からない短い名前）。
+  // 旧形式の暗号化フィールド名（ciphertext 等）も使わないことを確認する。
   it('does not expose metering field names on disk', async () => {
     const usage = cloneUsage();
     usage.input_tokens = 100;
@@ -142,6 +165,8 @@ describe('session state usage', () => {
     expect(raw).not.toContain('"aad"');
   });
 
+  // 【補足】暗号化を無効にした場合は平文で保存されるが、保存対象はトークン数カウンター等に
+  // 限られ、service_tier や request_id などの余計なフィールドは書き出さないことを確認する。
   it('can expose metering fields on disk when private segment encryption is disabled', async () => {
     const usage = cloneUsage();
     usage.input_tokens = 100;
@@ -170,6 +195,8 @@ describe('session state usage', () => {
     expect(raw).toContain('"items": {}');
   });
 
+  // 【補足】メモリに 3 回記録してから 1 回だけ flush した場合、latest は最後の 1 件、
+  // total は 3 件の合計になること。毎リクエストでディスクに書かずにまとめて書く設計の確認。
   it('multi-record + flush persists latest as last event and total as sum', async () => {
     const store = createStore();
 
@@ -210,6 +237,8 @@ describe('session state usage', () => {
     });
   });
 
+  // 【補足】未保存の変更がない（clean）状態で再度 flush しても store.update が呼ばれない
+  // （無駄なディスク書き込みをしない）ことを vi.spyOn で確認する。
   it('idempotent flush does not write when cache is clean', async () => {
     const store = createStore();
 
@@ -226,6 +255,8 @@ describe('session state usage', () => {
     updateSpy.mockRestore();
   });
 
+  // 【補足】latest は「最後のリクエスト単体の値」であり、未保存分の合計（差分の累積）ではないこと。
+  // 合計を返してしまうと再開時のコンテキスト長が過大に見積もられる。
   it('loadLatestSessionUsage returns last individual usage after flush (not cumulative delta)', async () => {
     const store = createStore();
 
@@ -248,6 +279,9 @@ describe('session state usage', () => {
     expect(latest?.cache_read_input_tokens).toBe(7);
   });
 
+  // 【補足】flush の書き込みが失敗（例: ディスクフル）しても、メモリ上の未保存累計は捨てずに保持され、
+  // 次のターンの flush で合わせて書き込まれる（100+200+50=350）ことを確認する。
+  // mockRejectedValueOnce で 1 回だけ update を失敗させている。
   it('flush failure preserves totalDelta for retry on next turn', async () => {
     const store = createStore();
 
@@ -289,6 +323,8 @@ describe('session state usage', () => {
     });
   });
 
+  // 【補足】既にディスクに保存済みの total（500/100）に、新しい差分（80/15）が加算されること。
+  // 上書きしてしまうと再開前の累計が失われる。
   it('flushSessionUsage accumulates onto existing persisted total', async () => {
     const store = createStore();
 
@@ -317,6 +353,7 @@ describe('session state usage', () => {
     });
   });
 
+  // 【補足】一度も記録していないストアの flush は何も書かない（早期 return の高速経路）。
   it('empty cache fast-path does not call store.update', async () => {
     const store = createStore();
     const updateSpy = vi.spyOn(store, 'update');
@@ -327,6 +364,11 @@ describe('session state usage', () => {
     updateSpy.mockRestore();
   });
 
+  // 【補足】クレジット集計の規則を検証する。
+  // - 同じ requestId の 2 回目は false を返し、金額（100）も加算しない（重複排除）。
+  // - billable: false のリクエストは記録自体は成功（true）するが、クレジットは 0 として扱う。
+  //   「課金対象か」はサーバーが返す billable が最終判断（authoritative）であるため。
+  // - getRequestCredits() はセッション ID ごとに分離され、他セッションや未知 ID では undefined。
   it('uses billable as the authoritative credits gate and deduplicates request IDs', () => {
     const sessionId = 'credits-billable';
     clearSessionCredits(sessionId);
@@ -378,6 +420,12 @@ describe('session state usage', () => {
     expect(getRequestCredits('other-session', 'request-1')).toBeUndefined();
   });
 
+  // 【補足】論理リクエスト ID と物理リクエスト ID の対応付けを検証する。
+  // キューイングやリトライで実際に送信されたリクエスト（物理 ID）が変わることがあるため、
+  // linkRequestMeteringId() で「論理 ID → 最終的に確定した物理 ID」を結び、
+  // どちらの ID からでも同じ課金情報（credits / original_credits / billable）を引けるようにする。
+  // attachRequestUsageBilling() はその情報を usage オブジェクトに書き込む。
+  // NaN や Infinity のような有限でない金額は保存せず捨てることも確認している。
   it('retains full request billing and follows the settled physical request id', () => {
     const sessionId = 'credits-transcript';
     clearSessionCredits(sessionId);
@@ -428,6 +476,9 @@ describe('session state usage', () => {
     });
   });
 
+  // 【補足】billable と credits の両方がそろっていない不完全な課金情報は、
+  // クレジット合計に推測で加算しない（false を返し observed も false のまま）。
+  // ただし受け取った個々のフィールドはリクエスト単位の課金情報としては保持される。
   it('does not estimate incomplete billing usage', () => {
     const sessionId = 'credits-incomplete';
     clearSessionCredits(sessionId);
@@ -479,6 +530,8 @@ describe('session state usage', () => {
     });
   });
 
+  // 【補足】リトライで別 ID になった各試行は、それぞれ完全な課金情報があれば別々に計上される
+  // （0.4 + 0.6 = 1）。失敗した試行でも実際に課金されていれば数える必要があるため。
   it('counts retry attempts independently only when each has complete billing usage', () => {
     const sessionId = 'credits-retry';
     clearSessionCredits(sessionId);
@@ -505,6 +558,9 @@ describe('session state usage', () => {
     expect(getSessionCreditsSnapshot(sessionId).totalCredits).toBe(1);
   });
 
+  // 【補足】bindSessionCreditsPersistence() でストアに結びつけ、記録→flush→解除した後、
+  // メモリを消して新しいストアで再バインドすると、ディスクの 's0' からクレジットが
+  // 復元（hydrate）されることを確認する。セッション再開（/resume）時の動作に相当する。
   it('persists and hydrates session credits through the encrypted s0 segment', async () => {
     const sessionId = 'session-private';
     clearSessionCredits(sessionId);
@@ -540,6 +596,11 @@ describe('session state usage', () => {
     await disposeResumed();
   });
 
+  // 【補足】loadSessionCreditsSnapshot() は保存済みクレジットを読むだけの関数で、
+  // 1. ストアが null なら「未観測・0」を返す。
+  // 2. 's0' にクレジットがあれば historyIncomplete も含めてそのまま返す。
+  // 3. メモリ上のグローバル集計（getSessionCreditsSnapshot）は変更しない。
+  // 【推測】セッション一覧表示など、現在のセッションに影響を与えずに過去セッションを覗く用途。
   it('loads persisted session credits read-only via loadSessionCreditsSnapshot without mutating memory', async () => {
     const sessionId = 'credits-readonly-load';
     clearSessionCredits(sessionId);

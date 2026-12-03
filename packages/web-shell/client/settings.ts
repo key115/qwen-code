@@ -1,6 +1,16 @@
 /** Stable presentation aliases; schema paths are private implementation details. */
+// 日本語: 表示用の安定した別名（エイリアス）。設定スキーマのパスは内部実装の詳細であり公開しない。
+//
+// 【補足】このファイルの役割: Web Shell を他アプリに埋め込む「ホスト」が、設定パネルに
+// どの項目を表示するかを絞り込むための公開 API（WebShellSettingsOptions）と判定関数を提供する。
+// - ホストは 'setting:theme' のような安定 ID を指定し、内部の設定キー（'ui.theme' 等）は知らなくてよい。
+// - components/messages/SettingsMessage.tsx が各行の描画時に isSettingVisible() / isItemVisible() を呼ぶ。
+// - 絞り込みは「見た目」だけ。コマンドや API からの設定変更は引き続き可能（セキュリティ境界ではない）。
 export const OUTPUT_LANGUAGE_SETTING_KEY = 'general.outputLanguage';
 
+// 【補足】公開 ID（'setting:...'）→ 内部の設定スキーマパスの対応表。
+// 末尾の `as const` によって値がリテラル型として固定され、`keyof typeof SETTING_KEYS` で
+// ID のユニオン型を自動生成できる（Java の enum を定数マップから作るイメージ）。
 const SETTING_KEYS = {
   'setting:auto-update': 'general.enableAutoUpdate',
   'setting:session-recap': 'general.showSessionRecap',
@@ -80,6 +90,7 @@ const SETTING_KEYS = {
   'setting:image-model': 'imageModel',
 } as const;
 
+// 【補足】設定スキーマに対応しない、Web Shell 独自の組み込み項目（チャット幅・接続管理など）の ID。
 const BUILTIN_IDS = [
   'builtin:chat-width',
   'builtin:arrow-key-history',
@@ -92,6 +103,7 @@ const BUILTIN_IDS = [
   'builtin:model-management',
 ] as const;
 
+// 【補足】`(typeof BUILTIN_IDS)[number]` は「配列要素の型」= 各 ID 文字列リテラルのユニオン型。
 export type WebShellSettingItemId =
   | keyof typeof SETTING_KEYS
   | (typeof BUILTIN_IDS)[number];
@@ -102,15 +114,20 @@ export const WEB_SHELL_SETTING_ITEM_IDS: readonly WebShellSettingItemId[] = [
 ];
 
 export interface WebShellSettingsOptions {
-  /** Show only these eligible native items; an empty list hides all. Presentation only. */
+  /** Show only these eligible native items; an empty list hides all. Presentation only. （ここに挙げた項目だけを表示する。空配列なら全部隠す。見た目上の絞り込みのみ） */
   includeItems?: readonly WebShellSettingItemId[];
-  /** Hide native items, taking precedence over includeItems. Other commands/APIs remain available. */
+  /** Hide native items, taking precedence over includeItems. Other commands/APIs remain available. （指定項目を隠す。includeItems より優先される。他のコマンドや API からは引き続き利用可能） */
   excludeItems?: readonly WebShellSettingItemId[];
 }
 
 // Predicates run once per rendered row, so each unknown id warns once. The
 // library build folds import.meta.env.DEV to false, so gating on it would
 // dead-code the diagnostic out of the only artifact hosts install.
+//
+// 日本語
+// 判定関数は描画される行ごとに呼ばれるので、未知の ID の警告は ID ごとに 1 回だけ出す。
+// ライブラリビルドでは import.meta.env.DEV が false に畳み込まれるため、これで条件分岐すると
+// ホストが実際にインストールする唯一の成果物から診断コードが消えてしまう（だから DEV で囲まない）。
 const warnedUnknownItemIds = new Set<string>();
 
 function warnUnknownItemIds(options?: WebShellSettingsOptions): void {
@@ -128,6 +145,8 @@ function warnUnknownItemIds(options?: WebShellSettingsOptions): void {
   }
 }
 
+// 【補足】組み込み項目（ID 指定）が表示対象かを判定する。
+// includeItems 未指定なら true（`?.` と `??` で「未指定 = 全表示」を表現）、excludeItems に含まれれば false。
 export function isItemVisible(
   id: WebShellSettingItemId,
   options?: WebShellSettingsOptions,
@@ -146,6 +165,14 @@ export function isSettingVisible(
   warnUnknownItemIds(options);
   // Aliases stay stable across schema renames, so a key may gain a second
   // alias: match every alias, with exclusion winning over inclusion.
+  // 日本語
+  // 別名（エイリアス）はスキーマ名の変更をまたいで不変に保たれるため、1 つのキーに
+  // 2 つ目の別名が付くことがある。すべての別名を照合し、除外指定を表示指定より優先する。
+  // 【補足】判定手順:
+  //   1. 内部キーに対応する公開 ID を全部集める。
+  //   2. 対応 ID が無い（公開されていない）キーは、includeItems 未指定時のみ表示する。
+  //   3. どれか 1 つでも excludeItems にあれば非表示。
+  //   4. includeItems 未指定なら表示、指定があればどれか 1 つが含まれていれば表示。
   const ids = (
     Object.keys(SETTING_KEYS) as Array<keyof typeof SETTING_KEYS>
   ).filter((id) => SETTING_KEYS[id] === key);

@@ -6,6 +6,16 @@
 //! 一覧は弱参照を保持し、現在のトークンと解決済みのアクションだけが実体の寿命を延ばす。
 //! ツリーの走査時にポインターへ追加した CFRetain の所有権は CachedSnapshot に移る。
 
+// 【補足】このファイルの役割: get_window_state で走査した AX 要素（element_index → AXUIElementRef）を保持し、
+// 後続の click / set_value / type_text などのツールが「トークン」から実際の AX 要素を取り出せるようにする。
+// - 生成側: tools/get_window_state.rs が ElementCache::prepare() → publish_for_session() で登録する
+// - 利用側: tools/set_value.rs や tools/perform_secondary_action.rs が BoundElementCache 経由で
+//   get_element_retained() を呼び、要素を参照保持（CFRetain）したまま操作する
+// 実体の所有権は cua-driver-core の element_token レジストリ（トークン→スナップショット）が持ち、
+// このキャッシュは Weak（弱参照）だけを持つ。Weak は Java の WeakReference に近く、
+// 他に強い参照（Arc）が残っていなければ実体は解放される。
+// CF オブジェクトの参照カウントを手動で管理するため、解放漏れ・解放済み参照（use-after-free）を
+// 防ぐ設計が中心になっている。
 use super::bindings::AXUIElementRef;
 use super::tree::AXNode;
 use core_foundation::base::{CFRelease, CFRetain, CFTypeRef};
@@ -33,6 +43,8 @@ impl RetainedElement {
 // 生の AXUIElementRef はすでに `usize` としてスレッドをまたいで `spawn_blocking` に
 // 渡している。参照を保持するガードで包んでもその性質は変わらず、CF の
 // 参照カウントはスレッドセーフなので、ガードを安全に Send として扱える。
+// 【補足】Send は「別スレッドへ移動してよい」ことを示す Rust のマーカートレイト。コンパイラが自動で
+// 判断できない場合に `unsafe impl` で開発者が安全性を宣言する。
 unsafe impl Send for RetainedElement {}
 
 impl Drop for RetainedElement {
@@ -97,6 +109,8 @@ impl ElementCache {
         self.publish(pid, window_id, Self::prepare(nodes))
     }
 
+    // 【補足】走査結果のうち element_index を持つ（操作可能な）ノードのポインタだけを、インデックス順に
+    // 並べたスナップショットを作る。まだ登録はしないので、後で publish するか破棄（drop）するかを選べる。
     pub fn prepare(nodes: &[AXNode]) -> Arc<CachedSnapshot> {
         let elements: Vec<usize> = nodes
             .iter()
@@ -110,6 +124,9 @@ impl ElementCache {
         self.publish_for_session(pid, window_id, snapshot, None)
     }
 
+    // 【補足】スナップショットをトークンレジストリに登録し（強参照はレジストリ側が持つ）、
+    // このキャッシュには弱参照を入れる。戻り値はスナップショット ID で、token_for(id, index) で
+    // 各要素のトークン文字列を作るのに使う。session を渡すとセッション終了時にまとめて破棄される。
     pub fn publish_for_session(
         &self,
         pid: i32,
@@ -140,12 +157,17 @@ impl ElementCache {
             .unwrap_or(0)
     }
 
+    // 【補足】対象ウィンドウのトークンを失効させ、キャッシュからも外す。強参照がなくなれば
+    // CachedSnapshot の Drop で AX 要素の参照も解放される。
     pub fn clear_target(&self, pid: i32, window_id: u32) {
         cua_driver_core::element_token::global().clear_current_target(pid, window_id);
         self.core.remove(&CacheKey { pid, window_id });
     }
 }
 
+// 【補足】トークン解決時に得た「特定のスナップショットへの結び付き（SnapshotBinding）」を保持する。
+// 解決後に新しい get_window_state でスナップショットが差し替わっても、操作は解決時のスナップショットの
+// 要素を対象にできる（別の要素を誤って操作しないため）。
 #[derive(Clone)]
 pub struct BoundElementCache {
     binding: Option<SnapshotBinding>,
@@ -212,6 +234,12 @@ mod tests {
     // An AXNode carrying a raw CFTypeRef pointer as if it were an element.
     // A long, dynamic string is heap-allocated (not a tagged-pointer CFString),
     // so CFGetRetainCount is reliable.
+    //
+    // 日本語
+    // 生の CFTypeRef ポインタを AX 要素の代わりに持たせた AXNode を作る。
+    // 長い動的文字列はヒープに確保される（短い文字列のようにポインタ自体に値を埋め込む
+    // tagged-pointer の CFString にならない）ので、CFGetRetainCount で参照カウントを正しく測れる。
+    // 【補足】実際の AX 要素は macOS の画面がないと作れないため、CFString を代用品にしている。
     fn node_with_ptr(ptr: usize) -> AXNode {
         AXNode {
             element_index: Some(0),
@@ -250,6 +278,14 @@ mod tests {
     /// (use-after-free → `EXC_BREAKPOINT` in `AXUIElementCopyActionNames`).
     /// `get_element_retained` takes an extra retain from the bound snapshot so
     /// the element outlives both snapshot replacement and the binding itself.
+    ///
+    /// 日本語
+    /// このテストが防ぐクラッシュ: click が要素ポインタを使っている最中に、並行する
+    /// `get_window_state` がスナップショットを差し替え、その `Drop` が `CFRelease` で要素の参照カウントを
+    /// 0 にしてしまう。実行中の click の下で要素が解放され、解放済みメモリの使用（use-after-free）となり
+    /// `AXUIElementCopyActionNames` 内で `EXC_BREAKPOINT` が発生する。
+    /// `get_element_retained` は結び付いたスナップショットから参照を 1 つ追加で保持するので、
+    /// 要素はスナップショットの差し替えよりも、バインディング自体よりも長く生存する。
     #[test]
     fn retained_element_survives_concurrent_snapshot_replace() {
         let s = CFString::new("cua-driver-uaf-test-element-placeholder");
@@ -306,6 +342,10 @@ mod tests {
         );
     }
 
+    // 【補足】prepare 済み（未登録）のスナップショットを後から publish すると、先に登録された別の
+    // スナップショットのトークンは無効になり、解決したトークンは prepare 時の要素（a）を指し続けることを確認する。
+    // 違うウィンドウ ID では取り出せないこと、各段階での参照カウント（解放漏れがないこと）、
+    // publish せずに破棄した prepare 結果も参照を解放することも確かめている。
     #[test]
     fn prepared_and_resolved_snapshots_keep_their_native_identity() {
         let first = CFString::new("first-native-snapshot-object-with-a-heap-allocation");
@@ -349,6 +389,7 @@ mod tests {
         assert_eq!(unsafe { CFGetRetainCount(a as CFTypeRef) }, baseline);
     }
 
+    // 【補足】clear_target でトークンが失効し、要素数が 0 になり、AX 要素の参照も解放されることを確認する。
     #[test]
     fn clearing_unresolved_target_revokes_token_and_releases_native_payload() {
         let value = CFString::new("unresolved-window-owned-native-object-heap-allocation");
@@ -367,6 +408,7 @@ mod tests {
         assert_eq!(unsafe { CFGetRetainCount(ptr as CFTypeRef) }, baseline);
     }
 
+    // 【補足】バインディングがない場合や、存在しないインデックスを指定した場合に None が返ることを確認する。
     #[test]
     fn missing_index_returns_none() {
         let cache = ElementCache::new();

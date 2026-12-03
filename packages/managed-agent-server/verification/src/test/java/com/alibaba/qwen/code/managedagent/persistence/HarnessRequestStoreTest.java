@@ -34,6 +34,15 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: JdbcHarnessRequestStore（プル型で保持されたセッション宛ての HTTP 要求を
+// DB 上のキュー ma_harness_request で中継するストア）の振る舞いを H2（MySQL 互換モード）で検証する単体テスト。
+// 検証する主な契約:
+//   1. 要求は「現在の配置（placement）の保有者 boot」にだけ、1 回のポーリングにだけ配送される
+//   2. 応答は保有者 boot の最初の 1 回だけが記録される
+//   3. 保有者交代（takeover/claim）・期限切れ・close・保持期間後の sweep・セッション退役で正しく失効/削除される
+// source() を protected にしているのは、MySQL 版の IT サブクラスが実 DB の DataSource に差し替えるため
+// （HarnessRequestStoreMySqlIT が継承している）。
+// 本体の契約は repository/HarnessRequestStore.java、実装は persistence/JdbcHarnessRequestStore.java を参照。
 public class HarnessRequestStoreTest {
     private static final String TENANT = "tenant";
     private static final String SESSION = "session";
@@ -51,6 +60,9 @@ public class HarnessRequestStoreTest {
         return h2;
     }
 
+    // 【補足】テストごとに新しい DB を作り、スキーマ初期化 → ストア生成 → セッション行の作成を行う。
+    // otherReplica は同じ DB を共有する別インスタンスで、「複数レプリカ（Java サーバーの複数台）から
+    // 同じキューを読み書きしても整合する」ことを確かめるために使う。
     @BeforeEach
     void setup() {
         source = source();
@@ -63,6 +75,9 @@ public class HarnessRequestStoreTest {
         session(SESSION);
     }
 
+    // 【補足】基本シナリオ。別レプリカ経由でも、保有者 boot（boot-a）にだけ 1 回配送され、
+    // 他の boot（boot-b）の応答や 2 回目の応答は拒否されること、テナントが違えば見えないことを確認する。
+    // 手順: enqueue → 別 boot では受け取れない → boot-a で受け取る → 再ポーリングでは空 → 応答は最初の 1 回だけ有効。
     @Test
     void anotherReplicaDeliversTheItemOnceAndAcceptsOnlyTheHolderBootsFirstReply() {
         var owner = assign(SESSION, "pod-a", "boot-a");
@@ -100,6 +115,9 @@ public class HarnessRequestStoreTest {
         assertThat(requests.find("other-tenant", "request-1")).isNull();
     }
 
+    // 【補足】同じ boot のポーリングが 2 つのレプリカから同時に来ても、20 件すべてがちょうど 1 回ずつ
+    // 配られる（重複も欠落もない）ことを検証する。CountDownLatch で 2 スレッドの開始を揃えて競合を起こしている。
+    // 行ロック等の排他が壊れると同じ要求が二重実行されるため重要。
     @Test
     void concurrentPollsOfOneBootReceiveEveryItemExactlyOnce() throws Exception {
         var owner = assign(SESSION, "pod-a", "boot-a");
@@ -126,6 +144,11 @@ public class HarnessRequestStoreTest {
         assertThat(deliver(requests, "boot-a")).isEmpty();
     }
 
+    // 【補足】本文サイズ上限（maxBodyBytes）と undeliver の検証。各本文は 10 バイト。
+    //   - 上限 0 でも先頭 1 件は必ず渡す（大きな項目で詰まらないため）
+    //   - 上限 15 なら 10 バイトの 1 件だけ、上限 20 なら 2 件
+    //   - undeliver は保有者 boot 本人からのものだけ有効で、PENDING に戻り次のポーリングで再取得できる
+    //   - 失効（close 済み）の項目は undeliver されても EXPIRED のまま
     @Test
     void deliveryStaysWithinTheBodyBudgetAndTakesBackWhatAPollCouldNotCarry() {
         var owner = assign(SESSION, "pod-a", "boot-a");
@@ -151,6 +174,10 @@ public class HarnessRequestStoreTest {
         assertThat(requests.find(TENANT, "third")).isEqualTo(new Outcome(State.EXPIRED, true, null));
     }
 
+    // 【補足】保有者交代（claim / takeover の両方をパラメータで試す）が起きると、旧保有者宛ての項目は
+    // すべて EXPIRED になり、配送済みかどうか（delivered フラグ）は残ること、旧保有者は配送も応答もできず、
+    // 旧 placement で enqueue すると harness_placement_changed で拒否されることを確認する。
+    // delivered が残るので、送信側は「旧保有者で実行されたかもしれない」かどうかを判断できる。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void takeoverExpiresTheOlderHolderItemsAndKeepsTheirDeliveryVisible(boolean claim) {
@@ -175,6 +202,9 @@ public class HarnessRequestStoreTest {
         assertThat(reply(requests, "next", "boot-b", new Reply(200, Map.of(), null))).isTrue();
     }
 
+    // 【補足】takeover のトランザクションがまだコミットされていない間に、別スレッドが旧 placement で enqueue すると、
+    // その enqueue はロック待ちでブロックされ（200ms 後も未完了であることを確認）、takeover コミット後に
+    // harness_placement_changed で拒否されることを検証する。ロックが無いと旧保有者宛ての要求が紛れ込む。
     @Test
     void anEnqueueRacingATakeoverWaitsForItAndIsRefused() throws Exception {
         var owner = assign(SESSION, "pod-a", "boot-a");
@@ -207,6 +237,11 @@ public class HarnessRequestStoreTest {
         assertThat(requests.find(TENANT, "racing")).isNull();
     }
 
+    // 【補足】enqueue の前提条件の検証。
+    //   - boot ID が違う placement → harness_placement_changed
+    //   - timeout 0 → IllegalArgumentException
+    //   - quiesce（停止準備・ドレイン中）の placement には cancel などを積めて配送もされる
+    //   - RELEASED（解放済み）の placement → harness_placement_released
     @Test
     void enqueueFollowsOnlyTheCurrentUnreleasedPlacement() {
         var owner = assign(SESSION, "pod-a", "boot-a");
@@ -226,6 +261,9 @@ public class HarnessRequestStoreTest {
                 .isInstanceOf(ManagedAgentException.class).extracting("code").isEqualTo("harness_placement_released");
     }
 
+    // 【補足】期限（deadline）を過ぎると配送も応答記録もできなくなること、close の結果で
+    // 「配送済みで失効（delivered=true）」と「未配送で失効（delivered=false、つまり未実行が確定）」が区別されることを確認する。
+    // deadline は SQL で直接過去に書き換えて期限切れを再現している（実時間を待たないため）。
     @Test
     void theDeadlineEndsDeliveryAndRepliesAndCloseSeparatesUndeliveredItems() {
         var owner = assign(SESSION, "pod-a", "boot-a");
@@ -243,6 +281,8 @@ public class HarnessRequestStoreTest {
         assertThat(close("undelivered")).isEqualTo(new Outcome(State.EXPIRED, false, null));
     }
 
+    // 【補足】sweep は「期限 + 保持期間（RETENTION_MILLIS）」を過ぎた行だけを消し、期限切れ直後の行は残すことを検証する。
+    // 期限切れ直後に消すと、送信側が close/find で結果を確認する前に行が無くなってしまうため保持期間がある。
     @Test
     void sweepDeletesItemsOnlyOnceTheirRetentionHasPassed() {
         session("second");
@@ -265,6 +305,9 @@ public class HarnessRequestStoreTest {
         assertThat(sweep()).isZero();
     }
 
+    // 【補足】セッションの恒久退役（retired_at 設定）後、ManagedSessionRetirementStore.deleteOwnerBatch を
+    // バッチサイズ 2 で「消すものが無くなる（false が返る）まで」繰り返すと、退役セッションの要求だけが消え、
+    // 他セッション（kept）の要求は残ることを確認する。少しずつ消すのは大量削除で DB を長時間ロックしないため【推測】。
     @Test
     void permanentRetirementDeletesOnlyTheRetiredSessionsItems() {
         var sessions = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(jdbc);
@@ -288,6 +331,8 @@ public class HarnessRequestStoreTest {
                 .containsExactly("kept-0", "kept-1", "kept-2");
     }
 
+    // 【補足】以下はテスト用ヘルパー。ストア操作は実運用と同じくトランザクション（tx）内で実行する。
+    // deliver の既定は上限 100 件・本文 16MiB（16L << 20）。
     private void session(String session) {
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, gmt_create, gmt_modified)"
                 + " VALUES (?, ?, 'qwen-code', 1, 1)", TENANT, session);

@@ -30,6 +30,12 @@
 //! 新しい端末に対応するには、バンドル ID を [`TERMINAL_BUNDLE_IDS`] に
 //! 追加し、下の単体テストに確認用の例を加える。
 
+// 【補足】このファイルの役割:
+// - 文字入力ツール type_text が「対象アプリはターミナルか」を判定するための一覧と関数。
+// - ターミナルなら AX（アクセシビリティ API）で値を書き込む方法は効かないので、
+//   代わりにキーボード操作をそのまま模倣（CGEvent でキー押下イベントを合成）して入力する。
+// - 呼び出し元: platform-macos/src/tools/type_text.rs（is_terminal_pid() を使用）。
+
 /// Bundle identifiers of macOS terminal emulators where AX value-set is
 /// known to be silently dropped — `type_text` skips the AX path and
 /// goes straight to CGEvent key-event synthesis when the target pid's
@@ -44,15 +50,15 @@
 /// 新しい端末を追加する場所。差分を読みやすくするためアルファベット順を保つ。
 pub const TERMINAL_BUNDLE_IDS: &[&str] = &[
     "co.zeit.hyper",          // Hyper
-    "com.apple.Terminal",     // Apple Terminal.app
-    "com.github.wez.wezterm", // WezTerm
+    "com.apple.Terminal",     // Apple Terminal.app （Apple 標準のターミナル）
+    "com.github.wez.wezterm", // WezTerm （WezTerm というターミナル）
     "com.googlecode.iterm2",  // iTerm2
-    "com.mitchellh.ghostty",  // Ghostty
+    "com.mitchellh.ghostty",  // Ghostty （Ghostty というターミナル）
     "dev.warp.Warp-Stable",   // Warp
-    "dev.zed.Zed.Helper",     // Zed's embedded terminal helper
-    "io.alacritty",           // Alacritty (newer bundle id)
+    "dev.zed.Zed.Helper",     // Zed's embedded terminal helper （Zed の組み込み端末用ヘルパー）
+    "io.alacritty",           // Alacritty (newer bundle id) （Alacritty の新しいバンドル ID）
     "net.kovidgoyal.kitty",   // kitty
-    "org.alacritty",          // Alacritty (older bundle id)
+    "org.alacritty",          // Alacritty (older bundle id) （Alacritty の古いバンドル ID）
 ];
 // dev.zed.Zed.Helper は Zed の組み込み端末用ヘルパー。
 // io.alacritty は Alacritty の新しい方のバンドル ID。
@@ -88,6 +94,7 @@ pub fn is_terminal_pid(pid: i32) -> bool {
 mod tests {
     use super::*;
 
+    // 【補足】一覧に載せたすべての ID が判定に一致することを検証する。
     #[test]
     fn matches_documented_terminals() {
         for bid in TERMINAL_BUNDLE_IDS {
@@ -98,6 +105,8 @@ mod tests {
         }
     }
 
+    // 【補足】ブラウザやエディタなど非ターミナルのアプリ（と空文字）は一致しないことを検証する。
+    // 誤判定すると、AX で正しく入力できるアプリまでキーイベント経由になってしまう。
     #[test]
     fn rejects_non_terminal_bundles() {
         for bid in [

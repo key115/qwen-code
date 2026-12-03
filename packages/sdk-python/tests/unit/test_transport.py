@@ -16,9 +16,23 @@ from qwen_code_sdk.transport import (
 )
 from qwen_code_sdk.types import QueryOptions, TimeoutOptions
 
+# 【補足】このファイルの役割: Python SDK のトランスポート層
+# (src/qwen_code_sdk/transport.py)の単体テスト。 ProcessTransport は qwen CLI を子プロセ
+# スとして起動し、stdin へ NDJSON(1 行 1 JSON)を書き込み、 stdout から 1 行ずつ JSON を
+# 読む通信路。Query(query.py)はこの上で制御プロトコルを組み立てる。検証している主な観点:
+#  - Windows でのコマンド探索(_resolve_windows_command):カレントディレクトリの偽物を拾わ
+#    ない等のセキュリティ
+#  - 子プロセスへの環境変数の継承・上書き(Windows では大文字小文字を区別しない)
+#  - close() 時のプロセス停止・stderr 読み取りタスクの後片付けが、ハングせず時間内に終わ
+#    ること
+#  - QueryOptions → CLI 引数(build_cli_arguments)の変換
+#  - 起動方法の決定(prepare_spawn_info: .py は Python、.js/.mjs/.cjs は node で起動)
+#  - stdout の読み取り(64 KiB 超の巨大な行、不正な JSON 行のスキップ)
 VALID_UUID = "123e4567-e89b-12d3-a456-426614174000"
 
 
+# 【補足】asyncio.create_subprocess_exec の戻り値(asyncio.subprocess.Process)の代用品。
+# 実際にプロセスを起動せずに start()/close() の流れだけを確認したいテストで使う。
 class DummyProcess:
     def __init__(self) -> None:
         self.stdin = None
@@ -27,6 +41,10 @@ class DummyProcess:
         self.returncode = 0
 
 
+# 【補足】Windows の cmd.exe は伝統的に「カレントディレクトリ」を PATH より先に探すが、
+# SDK はそれをしないことを確認する。カレントに置かれた偽の qwen.CMD(decoy)を実行してしま
+# うと、悪意あるリポジトリを開いただけで任意コードが動く危険があるため。 PATH に見つから
+# なければ FileNotFoundError になる。
 @pytest.mark.parametrize("command", ["qwen", "qwen.CMD"])
 def test_windows_lookup_ignores_implicit_current_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
@@ -43,6 +61,9 @@ def test_windows_lookup_ignores_implicit_current_directory(
         _resolve_windows_command(command, {"PATH": str(tmp_path / "missing")})
 
 
+# 【補足】拡張子なしの "qwen"(Unix 用シェルスクリプト)や、PATHEXT に含まれていても
+# Windows で直接実行できない.JS は候補から外し、.COM/.EXE/.BAT/.CMD のみを対象に PATH を
+# 順に探すことを確認する。
 def test_windows_lookup_skips_shell_twins_and_unsupported_pathext(
     tmp_path: Path,
 ) -> None:
@@ -60,6 +81,8 @@ def test_windows_lookup_skips_shell_twins_and_unsupported_pathext(
     ) == str(shim)
 
 
+# 【補足】"qwen.custom" のようにドットを含む名前でも、".custom" を拡張子と誤解せず
+# PATHEXT を付けて探すことを確認する。
 def test_windows_lookup_supports_dotted_command_names(tmp_path: Path) -> None:
     shim = tmp_path / "qwen.custom.CMD"
     shim.write_text("@echo trusted\n", encoding="utf-8")
@@ -67,6 +90,9 @@ def test_windows_lookup_supports_dotted_command_names(tmp_path: Path) -> None:
     assert _resolve_windows_command("qwen.custom", {"PATH": str(tmp_path)}) == str(shim)
 
 
+# 【補足】PATH が未設定・空・区切り文字だけ・空の引用符といった場合でも、カレントディレ
+# クトリへフォールバックしないことを確認する。(空文字列のディレクトリを os.path.join す
+# るとカレントを指してしまうため、それを防いでいるかの検証)
 @pytest.mark.parametrize("path", [None, "", ";", '""'])
 def test_windows_lookup_does_not_fall_back_to_current_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str | None
@@ -78,6 +104,11 @@ def test_windows_lookup_does_not_fall_back_to_current_directory(
         _resolve_windows_command("qwen", {} if path is None else {"PATH": path})
 
 
+# 【補足】Windows では環境変数名の大文字小文字を区別しない。sys.platform を "win32" に偽
+# 装し、利用者が env に "Path"/"path" など表記ゆれのキーを渡しても、子プロセスの環境は大
+# 文字キーに正規化され、後に指定した値で親の値が上書きされること、コマンド探索もその
+# PATH で行われることを確認する。 create_subprocess_exec は偽物に差し替え、渡された引数
+# を captured に記録している。
 @pytest.mark.asyncio
 async def test_windows_child_environment_is_case_insensitive(
     tmp_path: Path,
@@ -108,6 +139,9 @@ async def test_windows_child_environment_is_case_insensitive(
     assert all(key == key.upper() for key in captured["env"])
 
 
+# 【補足】子プロセスの環境変数は「親プロセスの環境を継承 + options.env で追加・上書き」
+# になることを、環境変数を JSON で出力する小さな Python スクリプトを実際に起動して確認す
+# る。親プロセス自身の os.environ は変わらないことも確認。
 @pytest.mark.asyncio
 async def test_child_environment_inherits_parent_and_applies_overrides(
     tmp_path: Path,
@@ -149,6 +183,11 @@ async def test_child_environment_inherits_parent_and_applies_overrides(
     assert os.environ["QWEN_TEST_OVERRIDE"] == "parent"
 
 
+# 【補足】(Windows 専用)qwen.cmd シム → Python 製 CLI → 孫プロセス という 3 段のプロセス
+# ツリーを作り、 close() がツリー全体(孫まで)を停止させることを Win32 API(OpenProcess /
+# WaitForSingleObject)で確認する。 Windows ではシムの cmd.exe だけを終了しても子孫が残り
+# がちなため、プロセスツリー単位の停止が必要になる。 finally ではテスト失敗時の取りこぼ
+# しを taskkill /T /F で強制終了している(258 = WAIT_TIMEOUT=まだ生きている)。
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows process tree cleanup")
 @pytest.mark.parametrize("debug", [False, True])
 @pytest.mark.asyncio
@@ -214,6 +253,9 @@ async def test_windows_close_stops_shim_cli_and_grandchild(
                 kernel32.CloseHandle(handle)
 
 
+# 【補足】close() 時、stderr 読み取りタスクの終了待ちは 5 秒で打ち切られ、打ち切ったらタ
+# スクをキャンセルして参照を外す(_stderr_task = None)ことを確認する。asyncio.wait_for を
+# 差し替えて実時間 0.01 秒で打ち切らせている。
 @pytest.mark.asyncio
 async def test_stderr_join_is_bounded_and_cancels_reader(
     monkeypatch: pytest.MonkeyPatch,
@@ -236,6 +278,9 @@ async def test_stderr_join_is_bounded_and_cancels_reader(
     assert transport._stderr_task is None
 
 
+# 【補足】terminate() にも kill() にも反応しない(wait() が返らない)プロセスに対しても、
+# close() が無限に待たずタイムアウト(asyncio.TimeoutError)で返り、kill を試み、stderr 読
+# み取りタスクもキャンセルすることを確認する。
 @pytest.mark.asyncio
 async def test_close_bounds_wait_after_kill(monkeypatch: pytest.MonkeyPatch) -> None:
     wait_for = asyncio.wait_for
@@ -277,6 +322,10 @@ async def test_close_bounds_wait_after_kill(monkeypatch: pytest.MonkeyPatch) -> 
     assert reader.cancelled()
 
 
+# 【補足】QueryOptions の各項目が、CLI のコマンドライン引数へ正しい順序・形式で変換され
+# ることを確認する。先頭の --input-format/--output-format stream-json と --channel=SDK
+# は常に付く(SDK との NDJSON 通信モードを指定)。リスト値(core_tools 等)はカンマ区切りの
+# 1 引数になる。
 def test_build_cli_arguments_maps_supported_options() -> None:
     args = build_cli_arguments(
         QueryOptions(
@@ -324,6 +373,9 @@ def test_build_cli_arguments_maps_supported_options() -> None:
     ]
 
 
+# 【補足】セッション指定が複数与えられたときの優先順位: resume > continue_session >
+# session_id。上位が指定されていれば下位の引数は付けない(CLI 側で矛盾した指定にならない
+# ように)。
 def test_cli_argument_precedence_prefers_resume_then_continue_then_session_id() -> None:
     args = build_cli_arguments(
         QueryOptions(
@@ -338,6 +390,9 @@ def test_cli_argument_precedence_prefers_resume_then_continue_then_session_id() 
     assert "--session-id" not in args
 
 
+# 【補足】その他のオプション(fork_session、上限値、ディレクトリ・拡張機能・MCP サーバー
+# 名の指定、フォールバックモデル、 proxy、sandbox、safe_mode、insecure、worktree、無効化
+# スラッシュコマンド、extra_args)が対応する CLI 引数になることを確認する。
 def test_build_cli_arguments_maps_all_consolidated_options() -> None:
     args = build_cli_arguments(
         QueryOptions(
@@ -383,6 +438,9 @@ def test_build_cli_arguments_maps_all_consolidated_options() -> None:
     assert args[args.index("--custom-flag") + 1] == "value"
 
 
+# 【補足】sandbox=True は "--sandbox=true" の 1 トークンで渡す。もし "--sandbox" と値を
+# 分けると、直後の extra_args(例: プロンプト文字列)がサンドボックスの値として誤って解釈
+# されうるため、それを防いでいることを確認する。
 def test_automatic_sandbox_keeps_text_extra_args_separate() -> None:
     args = build_cli_arguments(
         QueryOptions(sandbox=True, extra_args=["explain the parser"])
@@ -391,6 +449,8 @@ def test_automatic_sandbox_keeps_text_extra_args_separate() -> None:
     assert args[-2:] == ["--sandbox=true", "explain the parser"]
 
 
+# 【補足】.py ファイルを指定した場合は、現在の Python インタープリター(sys.executable)で
+# スクリプトを起動することを確認する。(統合テストの偽 CLI もこの経路で起動される)
 def test_prepare_spawn_info_uses_runtime_for_python_scripts(tmp_path: Path) -> None:
     script_path = tmp_path / "fake-qwen.py"
     script_path.write_text("print('ok')\n", encoding="utf-8")
@@ -401,6 +461,7 @@ def test_prepare_spawn_info_uses_runtime_for_python_scripts(tmp_path: Path) -> N
     assert spawn_info.args == [str(script_path.resolve())]
 
 
+# 【補足】.js ファイルは node コマンドで起動することを確認する。
 def test_prepare_spawn_info_uses_node_for_javascript_files(tmp_path: Path) -> None:
     script_path = tmp_path / "fake-qwen.js"
     script_path.write_text("console.log('ok');\n", encoding="utf-8")
@@ -416,6 +477,11 @@ def test_prepare_spawn_info_uses_node_for_javascript_files(tmp_path: Path) -> No
 @pytest.mark.parametrize(
     "path_source", ["inherited", "PATH", "Path", "path", "PATH+Path", "Path+PATH"]
 )
+# 【補足】(Windows 専用)npm がグローバルインストール時に作る qwen.cmd シム(空白を含むデ
+# ィレクトリ上)を、 PATH の与え方(親から継承 / env で PATH・Path・path・両方指定)と実行
+# ファイル指定の組み合わせで起動できることを確認する。シム経由でも CLI 引数("model
+# name" のような空白入り値を含む)が崩れずに渡り、子プロセスの PATH が期待通りであること
+# も検証する。
 @pytest.mark.asyncio
 async def test_transport_starts_windows_command_shim_on_path(
     tmp_path: Path,
@@ -469,10 +535,14 @@ async def test_transport_starts_windows_command_shim_on_path(
     ]
 
 
+# 【補足】トランスポートの read_messages() を最後まで読み、受信メッセージをリストで返す
+# 補助関数。
 async def _collect_transport_messages(transport: ProcessTransport) -> list[Any]:
     return [message async for message in transport.read_messages()]
 
 
+# 【補足】存在しない実行ファイルを指定した場合、FileNotFoundError が(別の例外に包まれず)
+# そのまま利用者に届くことを確認する。
 @pytest.mark.asyncio
 async def test_transport_preserves_missing_executable_error(tmp_path: Path) -> None:
     transport = ProcessTransport(
@@ -483,6 +553,9 @@ async def test_transport_preserves_missing_executable_error(tmp_path: Path) -> N
         await transport.start()
 
 
+# 【補足】asyncio のストリームは既定で 1 行 64 KiB までしか読めない。ツール結果などで
+# 128 KiB の巨大な 1 行が来ても、トランスポートが(読み取り上限を引き上げているため)正し
+# く読めることを、実際にその行を出力するスクリプトで確認する。
 @pytest.mark.asyncio
 async def test_transport_reads_stream_json_lines_larger_than_64_kib(
     tmp_path: Path,
@@ -533,6 +606,8 @@ async def test_transport_reads_stream_json_lines_larger_than_64_kib(
     assert tool_result["content"] == "x" * (128 * 1024)
 
 
+# 【補足】パス区切りを含まない名前は、PATH から探すコマンド名としてそのまま使うことを確
+# 認する。
 def test_prepare_spawn_info_keeps_plain_command_names() -> None:
     spawn_info = prepare_spawn_info("qwen-custom")
 
@@ -540,6 +615,9 @@ def test_prepare_spawn_info_keeps_plain_command_names() -> None:
     assert spawn_info.args == []
 
 
+# 【補足】debug が無効かつ stderr コールバックも無い場合、子プロセスの stderr は
+# DEVNULL に捨てる。 PIPE にして誰も読まないと、パイプのバッファが一杯になって CLI がブ
+# ロックするおそれがあるため。
 @pytest.mark.asyncio
 async def test_transport_discards_stderr_when_debug_is_disabled(
     monkeypatch: pytest.MonkeyPatch,
@@ -570,6 +648,7 @@ async def test_transport_discards_stderr_when_debug_is_disabled(
     assert captured["kwargs"]["stderr"] is subprocess.DEVNULL
 
 
+# 【補足】実行ファイル未指定(None)なら PATH 上の "qwen" を使うことを確認する。
 def test_prepare_spawn_info_defaults_to_qwen_when_none() -> None:
     spawn_info = prepare_spawn_info(None)
 
@@ -577,6 +656,7 @@ def test_prepare_spawn_info_defaults_to_qwen_when_none() -> None:
     assert spawn_info.args == []
 
 
+# 【補足】ES モジュール形式の .mjs も node で起動することを確認する。
 def test_prepare_spawn_info_uses_node_for_mjs_files(tmp_path: Path) -> None:
     script_path = tmp_path / "cli.mjs"
     script_path.write_text("export default {};\n", encoding="utf-8")
@@ -587,6 +667,7 @@ def test_prepare_spawn_info_uses_node_for_mjs_files(tmp_path: Path) -> None:
     assert spawn_info.args == [str(script_path.resolve())]
 
 
+# 【補足】CommonJS 形式の .cjs も node で起動することを確認する。
 def test_prepare_spawn_info_uses_node_for_cjs_files(tmp_path: Path) -> None:
     script_path = tmp_path / "cli.cjs"
     script_path.write_text("module.exports = {};\n", encoding="utf-8")
@@ -597,6 +678,8 @@ def test_prepare_spawn_info_uses_node_for_cjs_files(tmp_path: Path) -> None:
     assert spawn_info.args == [str(script_path.resolve())]
 
 
+# 【補足】閉じたトランスポートを start() すると「Transport is closed」の RuntimeError に
+# なることを確認する。
 @pytest.mark.asyncio
 async def test_transport_start_raises_after_close(
     monkeypatch: pytest.MonkeyPatch,
@@ -623,9 +706,13 @@ async def test_transport_start_raises_after_close(
         await transport.start()
 
 
+# 【補足】CLI の stdout に JSON でない行(ログの混入など)があっても、ストリーム全体を落と
+# さずその行だけ読み飛ばすことを確認する。 stdout を readline() だけ持つ偽オブジェクトに
+# 差し替えている(b"" は EOF を表す)。
 @pytest.mark.asyncio
 async def test_read_messages_skips_malformed_json_lines() -> None:
     """Malformed JSON lines should be skipped, not crash the stream."""
+    # 不正な JSON 行はストリームを落とさずに読み飛ばすべき。
 
     class FakeStdout:
         def __init__(self, lines: list[bytes]) -> None:
@@ -670,6 +757,9 @@ async def test_read_messages_skips_malformed_json_lines() -> None:
     assert messages[0]["type"] == "system"
 
 
+# 【補足】利用者が渡した stderr コールバックが例外を投げても、トランスポート(stderr 転送
+# タスクやプロセス終了待ち)は失敗しないことを確認する。利用者側のログ出力処理の不具合で
+# SDK 全体が止まらないようにするため。
 @pytest.mark.asyncio
 async def test_stderr_callback_exceptions_do_not_fail_transport() -> None:
     class FakeStdout:

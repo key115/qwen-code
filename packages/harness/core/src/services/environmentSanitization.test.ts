@@ -5,6 +5,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 環境変数のサニタイズ（秘密情報の除去）を行う ./environmentSanitization.ts のテスト。
+// シェルコマンド（services/shellSpawnPreparation.ts、utils/shell-utils.ts）、フック（hooks/hookRunner.ts）、
+// MCP の stdio サーバー（mcp/connector/stdioConnector.ts）など、子プロセスを起動する際に
+// 親の環境変数をそのまま渡すと、API キーやトークンが LLM が実行するコマンドや外部プログラムに漏れてしまう。
+// sanitizeEnvironment は変数ごとに次の順で「除去するか」を判定する（shouldRedactEnvironmentVariable）:
+//   1. 名前が `<ブランド接頭辞>CLI_` で始まる → 常に残す（CLI 自身の変数として完全に信頼）
+//   2. 値が秘密情報のパターン（秘密鍵、GitHub/AWS/Slack トークン、JWT、認証情報付き URL 等）に一致 → 除去
+//      （ただしループバック 127.0.0.1 / localhost への認証付き URL はローカルプロキシ用として残す）
+//   3. GIT_CONFIG_ で始まる → 残す
+//   4. ユーザー指定の許可リスト → 残す / 拒否リスト → 除去（許可が優先）
+//   5. 常に許可する変数（PATH, HOME 等）→ 残す / 常に禁止する変数 → 除去
+//   6. 厳格モード（GitHub Actions 上: GITHUB_SHA がある等）→ ここまでで許可されなかったものは全部除去
+//   7. 名前が秘密っぽいパターン（TOKEN, SECRET, PASSWORD, KEY 等）に一致 → 除去
+// enableEnvironmentVariableRedaction が false かつ厳格モードでなければ何も除去しない。
 import { ENV_AGENT_SDK_ENTRYPOINT, ENV_SECURITY_SCAN_SETTINGS_JSON, ENV_SECURITY_SCAN_RULES_FILE } from "../config/brand.js";
 
 import { describe, expect, it } from 'vitest';
@@ -18,6 +32,7 @@ import {
   getSecureSanitizationConfig,
 } from './environmentSanitization.js';
 
+// 【補足】ユーザー指定の許可/拒否リストは空、サニタイズは有効、という標準的な設定。
 const EMPTY_OPTIONS = {
   allowedEnvironmentVariables: [],
   blockedEnvironmentVariables: [],
@@ -46,6 +61,8 @@ describe('sanitizeEnvironment', () => {
     expect(sanitized).toEqual(env);
   });
 
+  // 【補足】GITHUB_SHA があると厳格モード（CI 上）になり、常時許可リスト以外は SOME_OTHER_VAR のような
+  // 無害な変数も含めてすべて除去される。端末の色表示に必要な TERM / COLORTERM は残ることを確認する。
   it('should preserve TERM and COLORTERM even in strict sanitization mode', () => {
     const env = {
       GITHUB_SHA: 'abc123',
@@ -60,6 +77,8 @@ describe('sanitizeEnvironment', () => {
     });
   });
 
+  // 【補足】厳格モードでも、SDK の入口種別やセキュリティスキャン設定（秘密ではない情報）を表す変数は
+  // 子プロセスで必要なので残す。一方 API_TOKEN は除去される。
   it('should preserve non-secret SDK security context in strict sanitization mode', () => {
     const env = {
       GITHUB_SHA: 'abc123',
@@ -92,6 +111,7 @@ describe('sanitizeEnvironment', () => {
     expect(sanitized).toEqual(env);
   });
 
+  // 【補足】名前が「常に禁止する変数」リスト（denylist）に載っているもの（CLIENT_ID, DB_URI, DATABASE_URL 等）は除去される。
   it('should redact variables with sensitive names from the denylist', () => {
     const env = {
       CLIENT_ID: 'sensitive-id',
@@ -106,8 +126,11 @@ describe('sanitizeEnvironment', () => {
   });
 
   it('should redact variables with names matching all sensitive patterns (case-insensitive)', () => {
+    // 【補足】名前のパターン（TOKEN / SECRET / PASSWORD / PASSWD / KEY / AUTH / CREDENTIAL / CREDS / PRIVATE / CERT）に
+    // 大文字小文字を問わず一致すれば、値が何であっても除去されることを確認する。
     const env = {
       // Patterns
+      // 名前のパターンに一致する変数
       MY_API_TOKEN: 'token-value',
       AppSecret: 'secret-value',
       db_password: 'password-value',
@@ -119,6 +142,7 @@ describe('sanitizeEnvironment', () => {
       PRIVATE_STUFF: 'private-value',
       SSL_CERT: 'cert-value',
       // Safe variable
+      // 安全な変数
       USEFUL_INFO: 'is-ok',
     };
     const sanitized = sanitizeEnvironment(env, EMPTY_OPTIONS);
@@ -127,6 +151,7 @@ describe('sanitizeEnvironment', () => {
     });
   });
 
+  // 【補足】値が PEM 形式の秘密鍵・証明書（-----BEGIN ... -----）で始まるものは、名前に関係なく除去される。
   it('should redact variables with values matching all private key patterns', () => {
     const env = {
       RSA_KEY: '-----BEGIN RSA PRIVATE KEY-----...',
@@ -142,9 +167,12 @@ describe('sanitizeEnvironment', () => {
     });
   });
 
+  // 【補足】値の形式から各サービスのトークンを検出して除去することを網羅的に確認する。
+  // （GitHub の ghp_ 等、Google の AIza、AWS の AKIA、JWT、Stripe の sk_live_ 等、Slack の xox?-、URL 内の user:password@）
   it('should redact variables with values matching all token and credential patterns', () => {
     const env = {
       // GitHub
+      // GitHub のトークン各種
       GITHUB_TOKEN_GHP: 'ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
       GITHUB_TOKEN_GHO: 'gho_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
       GITHUB_TOKEN_GHU: 'ghu_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
@@ -152,6 +180,7 @@ describe('sanitizeEnvironment', () => {
       GITHUB_TOKEN_GHR: 'ghr_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
       GITHUB_PAT: 'github_pat_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
       // Google
+      // Google の API キー
       GOOGLE_KEY: 'AIzaSyxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
       // AWS
       AWS_KEY: 'AKIAxxxxxxxxxxxxxxxx',
@@ -159,6 +188,8 @@ describe('sanitizeEnvironment', () => {
       JWT_TOKEN: 'eyJhbGciOiJIUzI1NiJ9.e30.ZRrHA157xAA_7962-a_3rA',
       // Stripe. Assembled at runtime: GitHub push protection rejects these
       // prefixes followed by a key-length literal, placeholders included.
+      // Stripe のキー。実行時に組み立てている: GitHub のプッシュ保護（push protection）は、
+      // これらの接頭辞の後にキー長分の文字列リテラルが続くと、ダミー値であってもプッシュを拒否するため。
       STRIPE_SK_LIVE: `sk_live_${'x'.repeat(24)}`,
       STRIPE_RK_LIVE: `rk_live_${'x'.repeat(24)}`,
       STRIPE_SK_TEST: `sk_test_${'x'.repeat(24)}`,
@@ -169,11 +200,13 @@ describe('sanitizeEnvironment', () => {
       SLACK_XOXP: 'xoxp-xxxxxxxxxxxx-xxxxxxxxxxxx-xxxxxxxx',
       SLACK_XOXB_2: 'xoxr-xxxxxxxxxxxx-xxxxxxxxxxxx-xxxxxxxx',
       // URL Credentials
+      // URL に埋め込まれた認証情報
       CREDS_IN_HTTPS_URL: 'https://user:password@example.com',
       CREDS_IN_HTTP_URL: 'http://user:password@example.com',
       CREDS_IN_FTP_URL: 'ftp://user:password@example.com',
       CREDS_IN_SMTP_URL: 'smtp://user:password@example.com',
       // Safe variable
+      // 安全な変数
       SAFE_VAR: 'is-safe',
     };
     const sanitized = sanitizeEnvironment(env, EMPTY_OPTIONS);
@@ -182,6 +215,9 @@ describe('sanitizeEnvironment', () => {
     });
   });
 
+  // 【補足】ホスト側が子プロセス向けに立てるローカルプロキシ（127.0.0.1 / localhost）は、URL に一時トークンを含む。
+  // これを除去すると子プロセスがネットワークに出られなくなるため、ループバック宛ての認証付き URL は例外的に残す。
+  // 外部ホスト（example.com）宛ての REMOTE_RELAY は通常どおり除去される。
   it('should keep credentialed loopback URLs used by host proxies', () => {
     const env = {
       HTTP_PROXY: 'http://qoder:runtime-token@127.0.0.1:41234',
@@ -202,17 +238,26 @@ describe('sanitizeEnvironment', () => {
     });
   });
 
+  // 【補足】【注意: 実装との差異】テスト名は「似ているだけの変数は除去しない」だが、期待値で残るのは
+  // SAFE_URL と NOT_A_JWT の 2 つだけ。ALMOST_A_TOKEN（名前に TOKEN）、PUBLIC_KEY_INFO / KEYNOTE_SPEAKER（KEY）、
+  // CERTIFIED_DIVER（CERT）、AUTHENTICATION_FLOW（AUTH）、PRIVATE_JET_OWNER（PRIVATE）は名前のパターンに
+  // 一致して除去される。つまり「値のパターンでは誤検出しないが、名前のパターンは安全側に倒して広く除去する」ことを固定している。
   it('should not redact variables that look similar to sensitive patterns', () => {
     const env = {
       // Not a credential in URL
+      // URL だが認証情報は含まない
       SAFE_URL: 'https://example.com/foo/bar',
       // Not a real JWT
+      // 本物の JWT ではない
       NOT_A_JWT: 'this.is.not.a.jwt',
       // Too short to be a token
+      // トークンとしては短すぎる
       ALMOST_A_TOKEN: 'ghp_12345',
       // Contains a sensitive word, but in a safe context in the value
+      // 値に機密っぽい単語を含むが、文脈上は安全
       PUBLIC_KEY_INFO: 'This value describes a public key',
       // Variable names that could be false positives
+      // 誤検出になり得る変数名
       KEYNOTE_SPEAKER: 'Dr. Jane Goodall',
       CERTIFIED_DIVER: 'true',
       AUTHENTICATION_FLOW: 'oauth',
@@ -225,6 +270,7 @@ describe('sanitizeEnvironment', () => {
     });
   });
 
+  // 【補足】空文字の値は残し、undefined の値は結果に含まれない（toEqual は undefined のプロパティを無視して比較する）。
   it('should not redact variables with undefined or empty values if name is safe', () => {
     const env: NodeJS.ProcessEnv = {
       EMPTY_VAR: '',
@@ -257,17 +303,21 @@ describe('sanitizeEnvironment', () => {
     const cliVersion = `${BRAND_ENV_PREFIX}CLI_VERSION`;
     const env = {
       // Allowed
+      // 残る変数
       PATH: '/usr/bin',
       HOME: '/home/user',
       [cliVersion]: '1.2.3',
       NODE_ENV: 'production',
       // Redacted by name
+      // 名前で除去される変数
       API_KEY: 'should-be-redacted',
       MY_SECRET: 'super-secret',
       // Redacted by value
+      // 値で除去される変数
       GH_TOKEN: 'ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
       JWT: 'eyJhbGciOiJIUzI1NiJ9.e30.ZRrHA157xAA_7962-a_3rA',
       // Allowed by name but redacted by value
+      // 名前では許可されるが、値で除去される変数
       RANDOM_VAR: '-----BEGIN CERTIFICATE-----...',
     };
     const sanitized = sanitizeEnvironment(env, EMPTY_OPTIONS);
@@ -279,6 +329,9 @@ describe('sanitizeEnvironment', () => {
     });
   });
 
+  // 【補足】「値を先に検査する」方針の検証: PATH / HOME のような常時許可の名前や、ユーザーが許可リストに入れた名前でも、
+  // 値が秘密情報なら除去する（名前による許可で秘密の値が素通りしないように）。
+  // 唯一の例外はブランド CLI 接頭辞の変数で、CLI 自身が設定するものとして完全に信頼する。
   describe('value-first security: secret values must be caught even for allowed variable names', () => {
     it('should redact ALWAYS_ALLOWED variables whose values contain a GitHub token', () => {
       const env = {
@@ -322,6 +375,9 @@ describe('sanitizeEnvironment', () => {
     });
   });
 
+  // 【補足】判定時に変数名を大文字化して比較するため、定義済みリストの名前もすべて大文字である必要がある。
+  // 正規表現にも i フラグ（大文字小文字を区別しない）が付いていることを次のテストで保証する。
+  // どちらも将来リストを編集したときの書き間違いを検出するための「定義の検査」テスト。
   it('should ensure all names in the sets are capitalized', () => {
     for (const name of ALWAYS_ALLOWED_ENVIRONMENT_VARIABLES) {
       expect(name).toBe(name.toUpperCase());
@@ -340,6 +396,9 @@ describe('sanitizeEnvironment', () => {
     }
   });
 
+  // 【補足】以下はユーザー設定の許可/拒否リストの検証。許可リストに入れた MY_TOKEN は（値が秘密パターンに
+  // 一致しない限り）名前のパターンに一致しても残る。拒否リストの変数は無害でも除去。両方にあれば許可が優先。
+  // リストの指定は大文字小文字を区別しない。
   it('should allow variables specified in allowedEnvironmentVariables', () => {
     const env = {
       MY_TOKEN: 'secret-token',
@@ -405,6 +464,7 @@ describe('sanitizeEnvironment', () => {
     });
   });
 
+  // 【補足】サニタイズ無効（かつ GITHUB_SHA 等が無く厳格モードでもない）なら、秘密情報を含めて全変数をそのまま返す。
   it('should not perform any redaction if enableEnvironmentVariableRedaction is false', () => {
     const env = {
       MY_API_TOKEN: 'token-value',
@@ -424,7 +484,14 @@ describe('sanitizeEnvironment', () => {
   });
 });
 
+// 【補足】getSecureSanitizationConfig は、基本設定（baseConfig: ユーザー設定など）と
+// リクエストで渡された設定（requestedConfig: 外部から来る可能性がある）を安全に合成する。
+// 許可リストは両者を結合した上で、常時禁止の名前や秘密っぽい名前のパターンに一致するものを取り除き、
+// 外部からの設定で機密変数の除去をすり抜けられないようにする。重複は Set で取り除く。
 describe('getSecureSanitizationConfig', () => {
+  // 【補足】何も指定しなければサニタイズは無効（false）が既定。
+  // 【注意: 実装との差異】実装側（environmentSanitization.ts）には「Redaction must be enabled for secure
+  // configurations」というコメントがあるが、実際の既定値は false で、このテストもそれを固定している。
   it('should default enableEnvironmentVariableRedaction to false', () => {
     const config = getSecureSanitizationConfig();
     expect(config.enableEnvironmentVariableRedaction).toBe(false);

@@ -8,10 +8,21 @@ import javax.sql.DataSource;
 
 import java.util.UUID;
 
+// 【補足】このファイルの役割: WorkspaceFileUploadStoreTest（ワークスペースへのファイルアップロード状態を
+// DB に保存するストアのテスト）の全ケースを、H2 ではなく実 MySQL 上で再実行する結合テスト（*IT）。
+// - テスト本体は親クラスにあり、ここでは source()（DataSource の生成）と後片付けだけを差し替える。
+// - maven-failsafe-plugin の mysql-integration プロファイル（verification/pom.xml）で実行される。
 class WorkspaceFileUploadMySqlIT extends WorkspaceFileUploadStoreTest {
     private JdbcTemplate admin;
     private String schema;
 
+    // 【補足】親クラスの抽象メソッドを上書きし、テスト用 DataSource を実 MySQL 上の新しいスキーマに向ける。
+    // 手順:
+    //   1. システムプロパティ mysql.url（例: jdbc:mysql://localhost:3306/test?useSSL=false）を検証する。
+    //   2. 元の URL に管理者（admin）接続して、UUID 入りのランダム名データベースを CREATE する。
+    //   3. URL のデータベース名部分だけを正規表現で新スキーマ名に置き換えた DataSource を返す
+    //      （?以降の接続オプションはそのまま残る）。
+    // こうしてテストごとに空のデータベースを用意し、他のテストや既存データと干渉しないようにしている。
     @Override
     protected DataSource source() {
         String url = System.getProperty("mysql.url");
@@ -26,6 +37,7 @@ class WorkspaceFileUploadMySqlIT extends WorkspaceFileUploadStoreTest {
         return new DriverManagerDataSource(url.replaceFirst("/[^/?]+(?=\\?|$)", "/" + schema), user, password);
     }
 
+    // 【補足】各テストの後（@AfterEach）に、このテスト用に作ったスキーマを DROP する。
     @AfterEach
     void dropSchema() {
         if (admin != null && schema != null) {

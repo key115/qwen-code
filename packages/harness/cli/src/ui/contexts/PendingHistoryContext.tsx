@@ -9,6 +9,12 @@ import { createContext, useContext } from 'react';
 import type { ThoughtSummary } from '@qwen-code/core';
 import type { HistoryItemWithoutId } from '../types.js';
 
+// 【補足】このファイルの役割: モデル応答のストリーミング中に「まだ確定していない履歴項目」と
+// 「モデルの思考（thought）」を配る Context。
+// 値は ui/AppContainer.tsx が `<PendingHistoryContext.Provider value={pendingHistoryValue}>` で渡し、
+// 応答表示部分（MainContent など）が usePendingHistory() で読む。
+// 応答が完了すると項目は確定した履歴（UIState の history）に移る。
+
 /**
  * Per-delta streaming state, deliberately kept out of `UIState`.
  *
@@ -29,6 +35,8 @@ export interface PendingHistoryValue {
   thought: ThoughtSummary | null;
 }
 
+// 【補足】Provider が無い場合の既定値（空）。createContext に既定値を渡しているので、
+// usePendingHistory() は例外を投げず、テストなどでも空の状態として動く。
 const EMPTY_PENDING: PendingHistoryValue = {
   pendingHistoryItems: [],
   pendingGeminiHistoryItems: [],

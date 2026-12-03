@@ -28,16 +28,33 @@ import {
 import { MemoryStore } from './store.js';
 import { displayLiveMessage, liveMessage } from '../i18n/messages.js';
 
+// 【補足】このファイルの役割: 記憶機能の窓口 MemoryService と、UI からの設定変更を config.json に保存する
+// persistMemoryPreferences()（memory/service.ts）のテスト。
+// MemoryService は daemon.ts で 1 プロセスに 1 つ作られ、通話ごとに attach() で MemorySession を渡し、
+// 通話終了時に finish() で受け取って LTM/STM への統合（consolidation）をキューに積む。close() は終了処理。
+// ここでは設定ファイルのアトミック更新、UI 操作（ライブラリの選択・作成・名前変更、有効/無効）、
+// 通話中のロック、終了時の統合・中断・再試行を検証する。実ディスクの一時ディレクトリと実 SQLite を使い、
+// LLM 呼び出しは fetch を差し替えて再現する。
+
+// 【補足】node:fs の renameSync だけを vi.fn で包む（既定は本物）。特定のテストで rename 失敗を注入するため。
 vi.mock('node:fs', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs')>();
   return { ...original, renameSync: vi.fn(original.renameSync) };
 });
 
+// 【補足】テストごとに作ったディレクトリ・サービス・セッションを記録し、afterEach でまとめて後始末する。
 const fixtures: Array<{
   root: string;
   services: MemoryService[];
   sessions: MemorySession[];
 }> = [];
+// 【補足】テスト用の環境を組み立てるヘルパー。
+// - rawMemory: config.json の memory セクションに足す設定（ベクトル検索は既定で無効にして外部通信を避ける）
+// - persist: false なら config.json を作らない（データディレクトリが無い状態を再現）
+// - extras: MemoryService に渡す追加オプション（fetch の差し替えや接続先など）
+// 返り値の create() は「その時点の config.json」を読んでサービスを作るので、再起動の再現にも使える。
+// attach() は通話開始に相当し、セッション ID とカメラ画像の取得関数を渡して MemorySession を得る。
+// config.json には API キーや無関係なキー（customTopLevel）を入れ、保存時に壊さないかを確認できるようにしている。
 function fixture(
   rawMemory: Record<string, unknown> = {},
   persist = true,
@@ -95,6 +112,8 @@ function fixture(
   return { root, dataDir, configPath, raw, create, attach };
 }
 
+// 【補足】タイマーを本物に戻し、セッション → サービスの順に閉じてから一時ディレクトリを削除する
+// （SQLite ファイルを開いたまま削除しないように）。renameSync モックの呼び出し履歴も消す。
 afterEach(async () => {
   vi.useRealTimers();
   for (const owned of fixtures.splice(0)) {
@@ -106,6 +125,10 @@ afterEach(async () => {
 });
 
 describe('persistMemoryPreferences', () => {
+  // 【補足】Windows のエディタ等で保存されると、ファイル先頭に UTF-8 の BOM（\uFEFF）が付くことがある。
+  // BOM 付きでも読めて、UI の 4 項目（有効/無効・ライブラリ・統合モデル・視覚記憶）だけを書き換え、
+  // API キー・無関係なキー・他の記憶設定（timeoutMs、intervalSec、useVector）を保持することを確認する。
+  // 権限は 0o600、一時ファイルが残らないことも確認する。
   it('updates UTF-8 BOM configurations while retaining unrelated fields', () => {
     const { dataDir, configPath, raw } = fixture({
       updater: { timeoutMs: 4567 },
@@ -135,6 +158,12 @@ describe('persistMemoryPreferences', () => {
     expect(readdirSync(dataDir)).toEqual(['config.json']);
   });
 
+  // 【補足】通話終了時のセッション保存（session.close）が失敗した場合の挙動:
+  // 1. 失敗したセッションは保持され、その間は新しい attach を拒否する（同じライブラリへの二重書き込みを防ぐ）
+  // 2. service.close() は失敗を報告し、記憶ストア（DB）は閉じない（保存をやり直せるように）
+  // 3. state().error に storage 関連のエラーが出る（UI で利用者に知らせる）
+  // 4. 障害が直った後の close() では保存に成功し、ストアを 1 回だけ閉じる
+  // vi.spyOn(...).mockImplementation は既存メソッドを一時的に差し替え、mockRestore で元に戻す。
   it('retains a failed session finish and blocks duplicate attachment until its persistence recovers', async () => {
     const { create, attach } = fixture();
     const service = create();
@@ -154,6 +183,8 @@ describe('persistMemoryPreferences', () => {
     closeStore.mockRestore();
   });
 
+  // 【補足】BOM なしの通常ケースで同様のマージを確認する。加えて、統合モデルを変えても
+  // observer.model は書き込まず（省略したまま）、解決後の設定では observer が updater のモデルを引き継ぐことを確認する。
   it('atomically merges only UI preferences while preserving credentials and unrelated config', () => {
     const { dataDir, configPath, raw } = fixture({
       updater: { timeoutMs: 4567 },
@@ -183,6 +214,8 @@ describe('persistMemoryPreferences', () => {
     expect(readdirSync(dataDir)).toEqual(['config.json']);
   });
 
+  // 【補足】一時ファイルから config.json への rename が失敗しても、元のファイルは無傷で、
+  // 一時ファイルも削除されることを確認する（アトミック書き込みの失敗経路）。
   it('leaves the original file untouched and cleans its temporary file when replacement fails', () => {
     const { dataDir, configPath } = fixture();
     const before = readFileSync(configPath, 'utf8');
@@ -196,6 +229,7 @@ describe('persistMemoryPreferences', () => {
     expect(readdirSync(dataDir)).toEqual(['config.json']);
   });
 
+  // 【補足】不正なライブラリ ID（パストラバーサル '../escape'）は書き込み前の検証で拒否され、ファイルは変わらない。
   it('rejects an invalid UI preference before writing any bytes', () => {
     const { dataDir, configPath } = fixture();
     const before = readFileSync(configPath, 'utf8');
@@ -205,6 +239,9 @@ describe('persistMemoryPreferences', () => {
     expect(readFileSync(configPath, 'utf8')).toBe(before);
   });
 
+  // 【補足】ユーザーが手で編集して壊した memory 設定（配列、null、不正な updater/observer）があるとき、
+  // UI 操作でそれを黙って正しい値に置き換えず、例外にしてファイルを元のまま残すことを確認する
+  // （ユーザーの意図した設定を勝手に消さないため。修正はユーザーに任せる）。
   it.each([
     { memory: ['user-edited-invalid-value'], patch: { enabled: false } },
     { memory: null, patch: { enabled: false } },
@@ -228,7 +265,10 @@ describe('persistMemoryPreferences', () => {
   );
 });
 
+// 【補足】UI からの操作（applyAction）と、UI に返す状態（state()）に関するテスト群。
 describe('MemoryService UI preferences', () => {
+  // 【補足】記憶が無効なら、ライブラリもデータディレクトリも作らない（使っていない機能のファイルを残さない）。
+  // attach しても undefined（記憶なしで通話する）。
   it('does not create a library or data directory while memory is disabled', () => {
     const { dataDir, create, attach } = fixture({ enabled: false }, false);
     const service = create();
@@ -242,6 +282,9 @@ describe('MemoryService UI preferences', () => {
     expect(existsSync(dataDir)).toBe(false);
   });
 
+  // 【補足】設定で選択されたライブラリ（'missing-library'）が存在しない場合:
+  // 既定ライブラリ 'default' を作ってそれを使い、「選択した記憶が利用できない」エラーを state に出す。
+  // 存在しない ID のライブラリを勝手に作る（幻のライブラリ）ことはしない。
   it('creates a default library when enabled and resolves a missing selection without creating a phantom library', () => {
     const { create, attach } = fixture({ defaultId: 'missing-library' });
     const service = create();
@@ -261,6 +304,8 @@ describe('MemoryService UI preferences', () => {
     ).toBe(false);
   });
 
+  // 【補足】ライブラリ選択が、記憶を無効にしている間の変更やサービスの再起動（close → create）をまたいで保持されることを確認する。
+  // 無効中は attach できず、再度有効にすると選んだライブラリ（workId）で attach される。
   it('retains selection across a disabled period and restart, and enables the chosen library', async () => {
     const { create, attach } = fixture();
     const first = create();
@@ -279,6 +324,10 @@ describe('MemoryService UI preferences', () => {
     expect(attach(second)?.libraryId).toBe(workId);
   });
 
+  // 【補足】通話中（setLocked(true)）は、ライブラリの選択・作成とモデル変更を 'memoryUI.locked' エラーで拒否する
+  // （通話の途中で記憶の書き込み先が変わると、記録が別ライブラリに分かれてしまうため）。
+  // 一方、名前変更（ID は変わらない）と有効/無効・視覚記憶のトグルは通話中でも許可する。
+  // `as const` は配列要素の型をリテラル型に固定する指定（action の値が string に広がらないように）。
   it('locks library/model changes during a call while allowing toggles and rename without changing identity', () => {
     const { create } = fixture();
     const service = create();
@@ -308,6 +357,8 @@ describe('MemoryService UI preferences', () => {
     });
   });
 
+  // 【補足】set_model は updater のモデルを変えるが、明示的に設定された observer のモデルは上書きしない。
+  // また settings / state() はコピーを返すので、戻り値を書き換えてもサービス内部の状態は変わらないことを確認する。
   it('changes the shared memory model when idle and preserves an explicit observer model', () => {
     const { create } = fixture({ observer: { model: 'explicit-observer' } });
     const service = create();
@@ -322,6 +373,7 @@ describe('MemoryService UI preferences', () => {
     expect(service.state().libraries[0]?.name).toBe('Default Memory');
   });
 
+  // 【補足】存在しないライブラリの選択や空の名前への変更は例外になり、config.json も選択状態も変わらない。
   it('rejects a nonexistent library and invalid rename without persisting an unrelated change', () => {
     const { create, configPath } = fixture();
     const service = create();
@@ -337,7 +389,11 @@ describe('MemoryService UI preferences', () => {
   });
 });
 
+// 【補足】通話との接続（attach / finish）と、サービス終了（close）時の後処理に関するテスト群。
 describe('MemoryService attachment and shutdown', () => {
+  // 【補足】通話中のまま service.close() されても（アプリ終了時など）、セッションの最終保存を終えてから
+  // LTM/STM への統合を 1 回だけ実行し（LLM 呼び出し 1 回）、updater_log に結果が記録されることを確認する。
+  // LLM の応答はモック（ltm_patch で name を 'Ada' に設定する JSON）。
   it('consolidates an active attachment once when shutdown finishes its final persistence', async () => {
     const fetcher = vi.fn<typeof fetch>(
       async () =>
@@ -377,6 +433,12 @@ describe('MemoryService attachment and shutdown', () => {
     }
   });
 
+  // 【補足】通話中に記憶を OFF → ON した場合の挙動:
+  // 1. OFF にして finish（2 回呼んでも 1 回扱い）すると、その時点のワーキングメモリ（WM）の版で統合が 1 回走る
+  // 2. ON にして同じ通話で再 attach すると、WM（'用户叫小王。'）が復元される
+  // 3. 追加した WM で再度 finish → close すると 2 版目として統合される（合計 2 回）
+  // updater_log の session_id は '通話 ID#wm_版番号' になり、同じ版を二重に統合しない。
+  // 会話ターン（turns）は 1 件だけ記録される。
   it('restores WM after off/on reattach and consolidates each version once', async () => {
     const fetcher = vi.fn<typeof fetch>(
       async () =>
@@ -431,6 +493,12 @@ describe('MemoryService attachment and shutdown', () => {
     }
   });
 
+  // 【補足】終了時の待ち時間 shutdownWaitSec=0 の場合、統合の LLM 応答を待たずに close する。
+  // 1. 保留中の fetch は AbortSignal で中断される
+  // 2. close 後に遅れて応答が届いても、その内容（ltm_patch）は DB に書かれない（ltm_entries は 0 件）
+  // 3. WM のスナップショットは保存済み（wm_snapshots は 1 件）なので、次回起動時に統合をやり直せる【推測】
+  // 4. 'memory.updater.shutdown_abandoned' ログを残す
+  // finish! の `!` は「後で必ず代入される」と TypeScript に伝える確定代入アサーション。
   it('aborts a late updater response before closing storage and never writes the late patch', async () => {
     let finish!: (response: Response) => void;
     const fetcher = vi.fn<typeof fetch>(
@@ -496,6 +564,9 @@ describe('MemoryService attachment and shutdown', () => {
     expect(logs).toHaveBeenCalledWith('memory.updater.shutdown_abandoned');
   });
 
+  // 【補足】視覚観察（observer）のループが動いている通話中にサービスを閉じると、セッションも閉じられ、
+  // その後 60 秒時間を進めても画像取得（capture）が再び呼ばれないことを確認する（タイマーの止め忘れ防止）。
+  // フェイクタイマーで時間を進めるので、実際には待たない。
   it('closes attached sessions and stops their observation loops during service shutdown', async () => {
     vi.useFakeTimers();
     const fetcher = vi.fn<typeof fetch>(
@@ -528,6 +599,10 @@ describe('MemoryService attachment and shutdown', () => {
     expect(session.closed).toBe(true);
   });
 
+  // 【補足】DB のクローズが 1 回目に失敗した場合（'Store is busy'）:
+  // 1. close() は同じ Promise を返す（同時に何度呼んでも処理は 1 回）
+  // 2. 失敗してもセッションは閉じられ、サービスは「閉じた」状態のまま（新しい attach や設定変更は拒否）
+  // 3. 再度 close() すると DB のクローズだけを再試行する（ストアの close は合計 2 回、セッションの close は 1 回）
   it('retries database closure without reopening a closed Memory service or its sessions', async () => {
     const { create, attach } = fixture();
     const service = create();

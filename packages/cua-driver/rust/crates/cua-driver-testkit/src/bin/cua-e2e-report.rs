@@ -5,12 +5,24 @@ use cua_driver_testkit::e2e::{
     EnvironmentRecord, EnvironmentStatus, DECLARATION_SCHEMA,
 };
 
+// 【補足】このファイルの役割:
+// E2E テスト結果のレポートを Markdown で出力する CLI ツール（バイナリ名 cua-e2e-report）。
+// 入力は JSON Lines（1 行 1 JSON）形式の 3 種類のファイル:
+// - --declarations: 実行予定のテストケース宣言（CaseDeclaration）
+// - --results: 各ケースの実行結果（CaseResult）
+// - --environment（任意）: テストを実行した環境の記録（EnvironmentRecord）
+// 検証・集計ロジックは cua_driver_testkit::e2e（src/e2e.rs）の validate_catalog() などにあり、
+// このファイルは引数解析と入出力のみを担当する。不正な入力は panic で異常終了させる（CI で失敗扱いにするため）。
+
+// 【補足】`--name value` 形式の引数の値を取り出す簡易パーサー。windows(2) は隣り合う 2 要素ずつの
+// スライドウィンドウで、[--name, value] の組を探す。
 fn value(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
         .find(|pair| pair[0] == name)
         .map(|pair| pair[1].clone())
 }
 
+// 【補足】Markdown を --output のファイルへ、未指定なら標準出力へ書き出す。
 fn emit(markdown: String, output: Option<&PathBuf>) {
     if let Some(path) = output {
         std::fs::write(path, markdown)
@@ -28,6 +40,8 @@ Options:\n  --artifact-root <dir>  Resolve and validate linked evidence artifact
     );
 }
 
+// 【補足】環境記録が複数行あっても内容がすべて同一なら 1 つにまとめる。食い違いがあれば
+// 1 つのレポートに異なる環境の結果が混ざっているので panic する。空なら expect で panic。
 fn canonical_environment(records: Vec<EnvironmentRecord>) -> EnvironmentRecord {
     let mut records = records.into_iter();
     let first = records.next().expect("expected an environment record");
@@ -40,6 +54,14 @@ fn canonical_environment(records: Vec<EnvironmentRecord>) -> EnvironmentRecord {
     first
 }
 
+// 【補足】処理の流れ:
+// 1. 引数を解析（--declarations と --results は必須）。
+// 2. 宣言を読み込み、スキーマが DECLARATION_SCHEMA であることを確認してケース本体だけを取り出す。
+// 3. 結果を読み込む。
+// 4. 環境記録があれば読み込み、スキーマ確認・1 件への集約を行う。環境が Error なら
+//    その旨のレポートだけを出して終了コード 2 で終わる（テスト失敗ではなく環境不備として区別する）。
+// 5. validate_catalog() で宣言と結果の整合性（全ケースの結果があるか、証跡ファイルが存在するか、
+//    --require-video 時は動画があるか等）を検証し、Markdown を生成して出力する。
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -120,6 +142,7 @@ mod tests {
     use cua_driver_testkit::e2e::EnvironmentRecord;
     use std::time::Duration;
 
+    // 【補足】同一の環境記録が重複していても 1 件に集約されることを検証する。
     #[test]
     fn identical_environment_records_collapse_to_one() {
         let record = EnvironmentRecord::ready(Duration::ZERO);
@@ -129,6 +152,8 @@ mod tests {
         );
     }
 
+    // 【補足】ready と error のように食い違う環境記録が混ざると panic することを検証する
+    // （#[should_panic] は「panic すれば成功」というテスト。JUnit の assertThrows に近い）。
     #[test]
     #[should_panic(expected = "conflicting environment records")]
     fn conflicting_environment_records_are_rejected() {

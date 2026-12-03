@@ -20,14 +20,26 @@ import { ToolErrorType } from './tool-error.js';
 import * as glob from 'glob';
 import type { Path as GlobResultPath } from 'glob';
 
+// 【補足】このファイルの役割: glob ツール（glob.ts）の単体テスト。glob ツールはモデルがファイル名パターン
+// （例: `**/*.ts`）でファイルを探すためのツールで、結果を更新日時の新しい順に並べて返す。検証する観点:
+//  - パターン一致（大文字小文字無視、サブディレクトリ、特殊文字を含むパス）と並び順
+//  - パラメータ検証（pattern 必須・空不可、path の型）
+//  - .gitignore / .qwenignore の尊重、ワークスペース外パスの扱い
+//  - 結果件数が多い場合のストリーム打ち切り（上限）と出力の切り詰め
+//  - sortFileEntries（並べ替え関数）の単体動作
+// 実ファイルは一時ディレクトリに作る。glob ライブラリは spy モードでモックし、必要なテストだけ
+// globStream の戻り値を差し替える。
+
+// 【補足】{ spy: true } は、本物の実装を保ったまま各関数を監視可能（vi.mocked で戻り値を差し替え可能）にする指定。
 vi.mock('glob', { spy: true });
 
 describe('GlobTool', () => {
-  let tempRootDir: string; // This will be the rootDirectory for the GlobTool instance
+  let tempRootDir: string; // This will be the rootDirectory for the GlobTool instance （GlobTool インスタンスのルートディレクトリになる）
   let globTool: GlobTool;
   const abortSignal = new AbortController().signal;
 
   // Mock config for testing
+  // テスト用の Config モック（ignore 設定やワークスペース情報を一時ディレクトリに向ける）
   const mockConfig = {
     getFileService: () => new FileDiscoveryService(tempRootDir),
     getFileFilteringRespectGitIgnore: () => true,
@@ -43,7 +55,7 @@ describe('GlobTool', () => {
     getTruncateToolOutputLines: () => 1000,
   } as unknown as Config;
 
-  /** A GlobTool over `mockConfig` with some getters overridden. */
+  /** A GlobTool over `mockConfig` with some getters overridden. （mockConfig の一部のゲッターを上書きした GlobTool） */
   const toolWith = (overrides: Record<string, unknown>) =>
     new GlobTool({ ...mockConfig, ...overrides } as unknown as Config);
   const workspaceTool = (extraDirs: string[]) =>
@@ -53,16 +65,17 @@ describe('GlobTool', () => {
     });
   const run = (params: GlobToolParams, tool: GlobTool = globTool) =>
     tool.build(params).execute(abortSignal);
-  /** Runs on a tool built now, so it sees ignore files the test just wrote. */
+  /** Runs on a tool built now, so it sees ignore files the test just wrote. （今作ったツールで実行するので、テストが直前に書いた ignore ファイルが反映される） */
   const runFresh = (params: GlobToolParams) =>
     run(params, new GlobTool(mockConfig));
   const validate = (params: GlobToolParams) =>
     globTool.validateToolParams(params);
-  /** Writes a file under the root; `rel` may contain `/`. */
+  /** Writes a file under the root; `rel` may contain `/`. （ルート配下にファイルを書く。`rel` には `/` を含めてよい） */
   const put = (rel: string, content = 'x') =>
     fs.writeFile(path.join(tempRootDir, rel), content);
   const mkdirp = (rel: string) =>
     fs.mkdir(path.join(tempRootDir, rel), { recursive: true });
+  // 【補足】結果に「Found N file(s)」と、指定したファイルの絶対パスがすべて含まれることを検証するヘルパー。
   const expectFound = (
     result: ToolResult,
     count: number,
@@ -76,11 +89,13 @@ describe('GlobTool', () => {
 
   beforeEach(async () => {
     // Create a unique root directory for each test run
+    // テストごとに専用のルートディレクトリを作る
     tempRootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'glob-tool-root-'));
-    await put('.git', ''); // Fake git repo
+    await put('.git', ''); // Fake git repo （偽の git リポジトリ。.gitignore を有効にするため）
     globTool = new GlobTool(mockConfig);
 
     // Top-level files; FileB.TXT and FileD.MD differ in case for testing
+    // 最上位のファイル。FileB.TXT と FileD.MD は大文字小文字の違いをテストするため
     await put('fileA.txt', 'contentA');
     await put('FileB.TXT', 'contentB');
     await fs.mkdir(path.join(tempRootDir, 'sub'));
@@ -90,11 +105,13 @@ describe('GlobTool', () => {
     await put('sub/deep/fileE.log', 'contentE');
 
     // Files for mtime sorting test, with a noticeable mtime difference
+    // 更新日時ソートのテスト用ファイル。50ms 空けて、更新日時にはっきり差を付ける
     await put('older.sortme', 'older_content');
     await new Promise((resolve) => setTimeout(resolve, 50));
     await put('newer.sortme', 'newer_content');
 
     // For type coercion testing
+    // 型変換（数値っぽいディレクトリ名）のテスト用
     await fs.mkdir(path.join(tempRootDir, '123'));
   });
 
@@ -102,6 +119,11 @@ describe('GlobTool', () => {
     await fs.rm(tempRootDir, { recursive: true, force: true });
   });
 
+  // 【補足】glob.globStream（非同期イテレータでファイルを 1 件ずつ返すストリーム）の戻り値を、
+  // count 件の偽エントリを返すストリームに 1 回だけ差し替える。
+  //  - getYielded(): 実際に何件まで読み出されたか（上限で打ち切られたかの確認用）
+  //  - destroy: ストリームが途中で破棄されたかの確認用モック
+  // async function* は非同期ジェネレーター（for await で 1 件ずつ値を取り出せる関数）。
   const mockGlobStreamResults = (
     prefix: string,
     count: number,
@@ -141,6 +163,7 @@ describe('GlobTool', () => {
     mockGlobStreamResults(prefix, count, 'trunctest');
   };
 
+  // 【補足】execute(): 実際の検索結果の内容・件数・並び順・エラー処理を検証する。
   describe('execute', () => {
     it('should find files matching a simple pattern in the root', async () => {
       const result = await run({ pattern: '*.txt' });
@@ -197,6 +220,8 @@ describe('GlobTool', () => {
 
       expect(llmContent).toContain('Found 2 file(s)');
       // Ensure llmContent is a string for TypeScript type checking
+      // TypeScript の型チェック上、llmContent が文字列であることを確認しておく
+      // 【補足】先頭 2 行（件数の見出し等）を除いた残りがファイル一覧。新しい newer.sortme が先頭に来るはず。
       expect(typeof llmContent).toBe('string');
 
       const filesListed = llmContent
@@ -217,6 +242,7 @@ describe('GlobTool', () => {
 
     it('should find files even if workspace path casing differs from glob results (Windows/macOS)', async () => {
       // Only relevant for Windows and macOS
+      // Windows と macOS（ファイル名の大文字小文字を区別しない OS）でのみ意味があるテスト
       if (process.platform !== 'win32' && process.platform !== 'darwin') {
         return;
       }
@@ -225,15 +251,18 @@ describe('GlobTool', () => {
 
       if (process.platform === 'win32') {
         // Lower-case the drive letter, e.g. "C:\Users\..." -> "c:\Users\..."
+        // ドライブ文字を小文字にする（例: "C:\Users\..." → "c:\Users\..."）
         const drive = path.parse(tempRootDir).root;
         if (!drive || !drive.match(/^[A-Z]:\\/)) {
           // Skip if we can't determine/manipulate the drive letter easily
+          // ドライブ文字を簡単に特定・加工できなければスキップ
           return;
         }
         mismatchedRootDir =
           drive.toLowerCase() + tempRootDir.substring(drive.length);
       } else {
         // macOS: change the casing of the path
+        // macOS: パスの大文字小文字を変える
         mismatchedRootDir =
           tempRootDir === tempRootDir.toLowerCase()
             ? tempRootDir.toUpperCase()
@@ -255,12 +284,18 @@ describe('GlobTool', () => {
       // dir dedicated. Seed a real file: with an EMPTY dir the assertions
       // below were vacuous — any outcome, including "found nothing at
       // all", passed them.
+      //
+      // 日本語
+      // 共有の /tmp を走査すると負荷の高い CI ランナーでタイムアウトしたので、専用ディレクトリを使う。
+      // 実ファイルも 1 つ置く: 空のディレクトリだと以下の検証は無意味で、「何も見つからない」を含む
+      // どんな結果でも通ってしまっていた。
       const outside = await fs.mkdtemp(
         path.join(os.tmpdir(), 'glob-external-'),
       );
       await fs.writeFile(path.join(outside, 'external.txt'), 'x');
       try {
         // External path is now allowed - it should not return a workspace error
+        // ワークスペース外のパスも現在は許可されている。ワークスペース外エラーを返してはいけない
         const result = await run({ pattern: '*.txt', path: outside });
         expect(result.error).toBeUndefined();
         expect(result.returnDisplay).not.toContain(
@@ -270,6 +305,10 @@ describe('GlobTool', () => {
         // back (a regression to "nothing found" now fails, not passes).
         // Count AND identity: a walk redirected to any OTHER single *.txt
         // satisfies the count alone.
+        //
+        // 日本語
+        // glob が本当に外部パスを走査したこと: 置いたファイルが返ってくる（「何も見つからない」への回帰は失敗になる）。
+        // 件数とファイルの同一性の両方を確認する。件数だけだと、別の場所の *.txt 1 件に走査がずれても通ってしまう。
         expect(result.llmContent).toContain('Found 1 file(s)');
         expect(result.llmContent).toContain(path.join(outside, 'external.txt'));
       } finally {
@@ -277,6 +316,7 @@ describe('GlobTool', () => {
       }
     });
 
+    // 【補足】ストリームの読み出しで例外が起きた場合、ツールはクラッシュせず GLOB_EXECUTION_ERROR を返す。
     it('should return a GLOB_EXECUTION_ERROR on glob failure', async () => {
       vi.mocked(glob.globStream).mockReturnValueOnce({
         [Symbol.asyncIterator]: () => ({
@@ -293,6 +333,7 @@ describe('GlobTool', () => {
     });
   });
 
+  // 【補足】validateToolParams(): JSON スキーマ検証と独自検証（空パターン禁止など）のエラーメッセージを検証する。
   describe('validateToolParams', () => {
     it('should return null for valid parameters (pattern only)', () => {
       expect(validate({ pattern: '*.js' })).toBeNull();
@@ -326,19 +367,23 @@ describe('GlobTool', () => {
       const params = {
         pattern: '*.ts',
         path: {},
-      } as unknown as GlobToolParams; // Force incorrect type (object, not coercible)
+      } as unknown as GlobToolParams; // Force incorrect type (object, not coercible) （誤った型を強制。文字列に変換できないオブジェクト）
       expect(validate(params)).toBe('params/path must be string');
     });
 
+    // 【補足】【注意: 実装との差異】テスト名は「エラーを返すべき」だが、ワークスペース外パスが許可されるようになった
+    // ため、実際には null（エラーなし）を期待している。名前が古い仕様のまま残っている。
     it("should return error if search path resolves outside the tool's root directory", () => {
       // A tool with a deeper root, and a path that climbs far above it
+      // ルートを一段深くしたツールと、そのはるか上までさかのぼるパス
       tempRootDir = path.join(tempRootDir, 'sub');
       const specificGlobTool = new GlobTool(mockConfig);
       const paramsOutside: GlobToolParams = {
         pattern: '*.txt',
-        path: '../../../../../../../../../../tmp', // Definitely outside
+        path: '../../../../../../../../../../tmp', // Definitely outside （確実にルートの外）
       };
       // External paths are now allowed (permission handled at runtime)
+      // ワークスペース外のパスも現在は許可（権限確認は実行時に行う）
       expect(specificGlobTool.validateToolParams(paramsOutside)).toBeNull();
     });
 
@@ -361,6 +406,8 @@ describe('GlobTool', () => {
       'should unescape shell-escaped path',
       async () => {
         // Create a directory with a space so the unescaped path exists
+        // エスケープを外したパスが実在するよう、空白を含むディレクトリを作る
+        // 【補足】モデルがシェル風に `sub\ dir` と書いても、検証時に `sub dir` へ直すことを確認する。
         const dirWithSpace = path.join(tempRootDir, 'sub dir');
         await fs.mkdir(dirWithSpace);
         const params: GlobToolParams = {
@@ -369,11 +416,13 @@ describe('GlobTool', () => {
         };
         expect(validate(params)).toBeNull();
         // Path should be normalized in place
+        // params.path がその場で正規化（書き換え）されているはず
         expect(params.path).toBe(dirWithSpace);
       },
     );
   });
 
+  // 【補足】ワークスペース境界: 以前はワークスペース外を検証で拒否していたが、現在は許可し、権限確認は実行時に行う。
   describe('workspace boundary validation', () => {
     it('should validate search paths are within workspace boundaries', () => {
       const validPath = { pattern: '*.ts', path: 'sub' };
@@ -381,6 +430,7 @@ describe('GlobTool', () => {
 
       expect(validate(validPath)).toBeNull();
       // External paths are now allowed (permission handled at runtime)
+      // ワークスペース外のパスも現在は許可（権限確認は実行時に行う）
       expect(validate(invalidPath)).toBeNull();
     });
 
@@ -393,8 +443,9 @@ describe('GlobTool', () => {
     });
   });
 
+  // 【補足】複数ディレクトリのワークスペース（--include-directories 等で追加したディレクトリ）での検索。
   describe('multi-directory workspace', () => {
-    /** A second workspace dir holding a fake git repo plus `files`. */
+    /** A second workspace dir holding a fake git repo plus `files`. （偽の git リポジトリと `files` を持つ 2 つ目のワークスペースディレクトリを作る） */
     const makeSecondDir = async (files: Record<string, string> = {}) => {
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'glob-tool-second-'));
       await fs.writeFile(path.join(dir, '.git'), '');
@@ -416,6 +467,7 @@ describe('GlobTool', () => {
       );
 
       // Should find files from both directories
+      // 両方のディレクトリのファイルが見つかるはず
       expect(result.llmContent).toContain(path.join(tempRootDir, 'fileA.txt'));
       expect(result.llmContent).toContain(path.join(secondDir, 'extra.txt'));
       expect(result.llmContent).toContain(path.join(secondDir, 'bonus.txt'));
@@ -427,6 +479,7 @@ describe('GlobTool', () => {
     it('should deduplicate entries across overlapping directories', async () => {
       // The same directory twice: still only 2 txt files (fileA.txt,
       // FileB.TXT), not doubled
+      // 同じディレクトリを 2 回指定しても txt は 2 件（fileA.txt, FileB.TXT）のままで、二重に数えない
       const result = await run(
         { pattern: '*.txt' },
         workspaceTool([tempRootDir]),
@@ -434,6 +487,8 @@ describe('GlobTool', () => {
       expect(result.llmContent).toContain('Found 2 file(s)');
     });
 
+    // 【補足】1 つ目のディレクトリで収集上限（約 1 万件）に達したら、2 つ目以降のディレクトリは走査しない
+    // （globStream の呼び出しが 1 回だけ）。巨大なワークスペースで延々と走査し続けないため。
     it('should not scan later workspace directories after hitting the collection limit', async () => {
       const secondDir = await makeSecondDir();
       const globStreamCallsBefore = vi.mocked(glob.globStream).mock.calls
@@ -472,14 +527,17 @@ describe('GlobTool', () => {
       );
 
       // Should NOT find files from secondDir
+      // secondDir のファイルは見つからないはず（path 指定時はそのパスだけを検索）
       expect(result.llmContent).not.toContain('other.txt');
 
       await fs.rm(secondDir, { recursive: true, force: true });
     });
   });
 
+  // 【補足】ignore ファイル（.gitignore / .qwenignore / .agentignore / .aiignore / カスタム）の扱い。
+  // 除外対象はモデルに見せないことで、不要なファイル（依存ライブラリ等）や秘匿したいファイルを結果から外す。
   describe('ignore file handling', () => {
-    /** Writes node_modules/pkg/dep.keep (gitignored) and app/main.keep. */
+    /** Writes node_modules/pkg/dep.keep (gitignored) and app/main.keep. （gitignore 対象の node_modules/pkg/dep.keep と、app/main.keep を書く） */
     const writeNodeModulesTree = async () => {
       await put('.gitignore', 'node_modules/\n');
       await mkdirp('node_modules/pkg');
@@ -495,7 +553,7 @@ describe('GlobTool', () => {
 
       const result = await run({ pattern: '*.txt' });
 
-      expect(result.llmContent).toContain('Found 3 file(s)'); // fileA.txt, FileB.TXT, b.notignored.txt
+      expect(result.llmContent).toContain('Found 3 file(s)'); // fileA.txt, FileB.TXT, b.notignored.txt （この 3 件）
       expect(result.llmContent).not.toContain('a.ignored.txt');
     });
 
@@ -505,11 +563,12 @@ describe('GlobTool', () => {
       await put('b.notignored.txt', 'not ignored content');
 
       // Recreate the tool to pick up the new .qwenignore file
+      // 新しい .qwenignore を読み込ませるためツールを作り直す
       globTool = new GlobTool(mockConfig);
 
       const result = await run({ pattern: '*.txt' });
 
-      expect(result.llmContent).toContain('Found 3 file(s)'); // fileA.txt, FileB.TXT, b.notignored.txt
+      expect(result.llmContent).toContain('Found 3 file(s)'); // fileA.txt, FileB.TXT, b.notignored.txt （この 3 件）
       expect(result.llmContent).not.toContain('a.qwenignored.txt');
     });
 
@@ -527,6 +586,7 @@ describe('GlobTool', () => {
       expect(result.llmContent).not.toContain('b.aiignored.txt');
     });
 
+    // 【補足】customIgnoreFiles で .cursorignore を指定した場合、それが効き、指定していない .agentignore は効かない。
     it('should respect configured custom qwen ignore files', async () => {
       await put('.cursorignore', '*.cursorignored.txt');
       await put('.agentignore', '*.agentignored.txt');
@@ -555,6 +615,11 @@ describe('GlobTool', () => {
       // Regression fix: relativePaths must be computed relative to
       // projectRoot, not searchDir, so that gitignore rules rooted at
       // projectRoot are evaluated against the correct paths.
+      //
+      // 日本語
+      // 回帰の修正: 相対パス（relativePaths）は検索ディレクトリ searchDir ではなくプロジェクトルート projectRoot
+      // からの相対で計算しなければならない。そうしないと、プロジェクトルート基準の gitignore ルールが
+      // 誤ったパスに対して評価されてしまう。
       await put('.gitignore', '*.secret');
       await put('sub/visible.txt', 'ok');
       await put('sub/hidden.secret', 'should be ignored');
@@ -571,6 +636,7 @@ describe('GlobTool', () => {
       await put('sub/hidden.secret', 'should be ignored');
 
       // Recreate to pick up .qwenignore
+      // .qwenignore を反映させるため作り直す（runFresh は新しいツールで実行する）
       const result = await runFresh({ pattern: '*', path: 'sub' });
 
       expect(result.llmContent).toContain('visible.txt');
@@ -582,6 +648,11 @@ describe('GlobTool', () => {
       // a nested `src/dist`. Traversal pruning delegates to the real gitignore
       // logic, so anchoring is preserved (a lossy `/dist` -> `**/dist/**`
       // conversion would wrongly prune src/dist while walking).
+      //
+      // 日本語
+      // 回帰防止: `/dist` はリポジトリルートに固定（anchor）されたパターンなので、入れ子の `src/dist` を除外してはいけない。
+      // 走査中の枝刈り（pruning）は本物の gitignore 判定ロジックに委ねているので、固定の意味が保たれる
+      // （`/dist` を `**/dist/**` に変換するような情報を落とす変換だと、走査中に src/dist まで誤って刈ってしまう）。
       await put('.gitignore', '/dist\n');
       await mkdirp('dist');
       await put('dist/root.keep');
@@ -594,6 +665,7 @@ describe('GlobTool', () => {
       expect(result.llmContent).not.toContain('root.keep');
     });
 
+    // 【補足】gitignore 対象のディレクトリ（node_modules 等）は、結果から除くだけでなく走査自体を省略する（性能のため）。
     it('prunes a gitignored directory (e.g. node_modules) during traversal', async () => {
       await writeNodeModulesTree();
 
@@ -603,6 +675,8 @@ describe('GlobTool', () => {
       expect(result.llmContent).not.toContain('dep.keep');
     });
 
+    // 【補足】枝刈りの仕組みとして、glob ライブラリの ignore オプションに ignored（このパスを除外するか）と
+    // childrenIgnored（この配下を丸ごと走査しないか）の 2 つのコールバック関数を渡していることを確認する。
     it('passes ignore callbacks to glob for traversal pruning', async () => {
       await put('.gitignore', 'node_modules/\n');
       await mkdirp('node_modules');
@@ -632,6 +706,7 @@ describe('GlobTool', () => {
       const result = await run({ pattern: '**/*.keep' }, noGitIgnoreTool);
 
       // gitignore disabled → the gitignored dir is not pruned; its file appears.
+      // gitignore が無効なら、対象ディレクトリは刈られず、その中のファイルも結果に出る。
       expect(result.llmContent).toContain('dep.keep');
       expect(result.llmContent).toContain('main.keep');
     });
@@ -639,6 +714,8 @@ describe('GlobTool', () => {
     it('does not prune entries outside the project root during traversal', async () => {
       // Root gitignores *.log; an external search dir containing a matching
       // file must NOT be pruned — ignore rules only apply within the root.
+      // ルートの gitignore は *.log を除外するが、ルート外の検索ディレクトリ内の一致ファイルは刈ってはいけない。
+      // ignore ルールはルートの内側にだけ適用される。
       await put('.gitignore', '*.log\n');
       const externalDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'glob-external-'),
@@ -658,6 +735,11 @@ describe('GlobTool', () => {
       // `!build/keep.keep` re-includes a file under an otherwise-ignored path.
       // Dropping negations (as a pattern conversion must) would wrongly prune
       // it; delegating to the real ignore logic preserves re-inclusion.
+      //
+      // 日本語
+      // `!build/keep.keep` は、本来除外されるパス配下のファイルを再び含める（否定パターン）。
+      // glob パターンへ変換する方式では否定を落とすしかなく、このファイルを誤って刈ってしまう。
+      // 本物の ignore 判定に委ねることで、再包含が正しく保たれる。
       await put('.gitignore', 'build/**\n!build/keep.keep\n');
       await mkdirp('build');
       await put('build/keep.keep');
@@ -670,6 +752,10 @@ describe('GlobTool', () => {
     });
   });
 
+  // 【補足】件数が多い場合の扱い。2 段階ある:
+  //  1. 走査上限（約 1 万件）: それ以上はストリームを破棄して読むのをやめ、「Found at least（少なくとも）」と伝える
+  //  2. 表示上限（100 件）: 総数は報告しつつ、一覧は 100 件に切り詰めて「[N files truncated]」と付ける
+  // どちらもモデルのコンテキストを大量のファイル一覧で埋めないための対策。
   describe('file count truncation', () => {
     it('stops collecting glob results at a bounded scan limit', async () => {
       const totalResults = 10_005;
@@ -692,10 +778,12 @@ describe('GlobTool', () => {
       const llmContent = partListUnionToString(result.llmContent);
 
       // Reports all 150 files found, with a truncation notice
+      // 150 件すべてが見つかったことを、切り詰めの注記付きで報告する
       expect(llmContent).toContain('Found 150 file(s)');
       expect(llmContent).toContain('[50 files truncated] ...');
 
       // Only 100 .trunctest files are listed
+      // 一覧に載るのは 100 件だけ
       const fileMatches = llmContent.match(/file\d+\.trunctest/g);
       expect(fileMatches).toBeDefined();
       expect(fileMatches?.length).toBe(100);
@@ -713,6 +801,7 @@ describe('GlobTool', () => {
       expect(result.llmContent).toContain('Found 100 file(s)');
       expect(result.llmContent).not.toContain('truncated');
       // Should show all 100 files
+      // ちょうど 100 件なら全件表示する（境界値の確認）
       expect(result.llmContent).toContain('exact1.trunctest');
       expect(result.llmContent).toContain('exact100.trunctest');
       expect(result.returnDisplay).toBe('Found 100 matching file(s)');
@@ -734,6 +823,7 @@ describe('GlobTool', () => {
       const result = await run({ pattern: '*.trunctest' });
 
       // Should use singular "file" for 1 truncated file
+      // 切り詰めが 1 件なら単数形 "file" を使う
       expect(result.llmContent).toContain('[1 file truncated] ...');
       expect(result.llmContent).not.toContain('[1 files truncated]');
     });
@@ -744,10 +834,15 @@ describe('GlobTool', () => {
       const result = await run({ pattern: '*.trunctest' });
 
       // Should use plural "files" for multiple truncated files
+      // 複数件なら複数形 "files" を使う
       expect(result.llmContent).toContain('[5 files truncated] ...');
     });
   });
 
+  // 【補足】containmentRoot（封じ込めルート）オプション: 指定すると、検索がこのディレクトリの外へ出ない。
+  // createManagedToolSet（管理されたツールセット。外部に公開するサンドボックス的な用途）で使われる。
+  // 準備: session/ をルートとし、隣の web/secret.txt（外部の秘密）と、session/peek → ../web のリンクを置く。
+  // `[.][.]`（文字クラスで書いた ..）や `\.\.`、ブレース展開、リンク経由など、あらゆる書き方で外へ出られないことを確認する。
   describe('containmentRoot', () => {
     let session: string;
 
@@ -777,11 +872,17 @@ describe('GlobTool', () => {
       // The no-match message quotes the caller's own pattern back, so a leak
       // has to be judged by the paths a walk would have reported — matching on
       // the pattern's spelling of them fails on the pattern itself.
+      //
+      // 日本語
+      // 「見つからない」メッセージには呼び出し側のパターンがそのまま引用されるので、漏えいの判定は
+      // 走査で報告されたはずの絶対パスで行う必要がある。パターン内の表記で照合すると、パターン自体に一致して誤判定になる。
       const reported = String(result.llmContent);
       expect(reported).not.toContain(path.join(tempRootDir, 'web'));
       expect(reported).not.toContain(path.join(session, 'peek', 'secret.txt'));
     });
 
+    // 【補足】ルート外のファイルが存在してもしなくても同じ応答（No files found）を返す。
+    // 応答が違うと、それ自体が外部ファイルの存在を探る手段（情報漏えい）になるため。
     it('answers an existing and a missing outside file alike', async () => {
       const existing = await run(
         { pattern: '[.][.]/web/secret.txt', path: session },
@@ -801,9 +902,11 @@ describe('GlobTool', () => {
         path.join(session, 'src', 'index.ts'),
       );
       // A merely listed outward symlink keeps its in-root name.
+      // 外を指すリンクでも、一覧に名前が出るだけならルート内の名前（session/peek）のまま表示してよい（中身はたどらない）。
       expect(result.llmContent).toContain(path.join(session, 'peek'));
     });
 
+    // 【補足】ルート自体がシンボリックリンク（別名 alias）でも、path 指定の有無に関わらず中のファイルを見つけられる。
     it.each([false, true])(
       'finds files with a symlinked root (explicit path: %s)',
       async (explicitPath) => {
@@ -832,6 +935,10 @@ describe('GlobTool', () => {
       },
     );
 
+    // 【補足】ルート内を指すリンク（session/link → session/deep/real）を検索起点にした場合、`[.][.]` で上にたどっても
+    // 行き先がルート内なら正しく一致させ、報告するパスも「リンクを解決した実際の位置」（例: deep/x.ts）にする。
+    // 文字列上の親（session/x.ts、おとり decoy）と取り違えないことを、内容の読み取りで確認する。
+    // ルート自体がリンクの場合（linkedRoot=true）も同様に動くこと。
     it.each([false, true])(
       'reports the matched files when climbing an inward link (linked root: %s)',
       async (linkedRoot) => {
@@ -885,6 +992,11 @@ describe('GlobTool', () => {
       // one directory reaches the walk under two spellings. Judging walked
       // entries only against the raw spelling prunes the whole walk and
       // answers "No files found" with no error.
+      //
+      // 日本語
+      // createManagedToolSet は封じ込めルートとして生の（正規化していない）対象ディレクトリを渡す一方、
+      // 検索ディレクトリは正規化（realpath）される。そのため同じディレクトリが 2 通りの表記で走査に届く。
+      // 走査したエントリを生の表記だけで判定すると、走査全体が刈られて、エラーも無く「No files found」になってしまう。
       await fs.symlink('session', path.join(tempRootDir, 'link'));
       const linked = path.join(tempRootDir, 'link');
       const containedByLink = () =>
@@ -899,6 +1011,7 @@ describe('GlobTool', () => {
       );
 
       // The realpath arm still holds under the linked spelling.
+      // リンク表記のルートでも、実パスによる封じ込め判定は引き続き効いている（外部の secret は出ない）。
       const escaping = await run(
         { pattern: 'peek/**/*', path: session },
         containedByLink(),
@@ -909,6 +1022,7 @@ describe('GlobTool', () => {
       expect(String(escaping.llmContent)).not.toContain('sibling');
     });
 
+    // 【補足】containmentRoot を指定しない通常のツールは、従来どおりルート外も検索できる（封じ込めはオプトイン）。
     it('leaves the ordinary tool able to search outside', async () => {
       const result = await run({
         pattern: '[.][.]/web/secret.txt',
@@ -920,6 +1034,7 @@ describe('GlobTool', () => {
     });
   });
 
+  // 【補足】getDescription(): UI に表示する短い説明。プロジェクト内は相対パス、外は ~ 表記の絶対パス。
   describe('getDescription', () => {
     const descriptionOf = (params: GlobToolParams) =>
       globTool.build(params).getDescription();
@@ -946,6 +1061,7 @@ describe('GlobTool', () => {
     });
   });
 
+  // 【補足】既定の権限: ワークスペース内の検索は確認なし（allow）、ホーム配下などワークスペース外はユーザー確認（ask）。
   describe('getDefaultPermission', () => {
     it('should return allow for paths within workspace', async () => {
       const permission = await globTool
@@ -963,12 +1079,16 @@ describe('GlobTool', () => {
   });
 });
 
+// 【補足】sortFileEntries(entries, now, recencyThresholdMs) の単体テスト。並べ方の規則:
+//  1. 更新が閾値（既定 24 時間）以内の「最近のファイル」を先に、更新日時の新しい順で並べる
+//  2. それより古いファイルはその後ろに、パスのアルファベット順で並べる
+// 最近触ったファイルほどモデルが関心を持つ可能性が高く、古いものは安定した順序にするための設計【推測】。
 describe('sortFileEntries', () => {
   const nowTimestamp = new Date('2024-01-15T12:00:00.000Z').getTime();
   const oneDayInMs = 24 * 60 * 60 * 1000;
   const hourMs = 60 * 60 * 1000;
 
-  /** An entry last modified `agoMs` before `nowTimestamp`. */
+  /** An entry last modified `agoMs` before `nowTimestamp`. （nowTimestamp の `agoMs` ミリ秒前に更新されたエントリ） */
   const entry = (fullpath: string, agoMs: number): GlobPath => ({
     fullpath: () => fullpath,
     mtimeMs: nowTimestamp - agoMs,
@@ -979,8 +1099,8 @@ describe('sortFileEntries', () => {
     );
 
   it('should sort a mix of recent and older files correctly', () => {
-    const older1 = oneDayInMs + hourMs; // 25 hours ago
-    const older2 = oneDayInMs + 2 * hourMs; // 26 hours ago
+    const older1 = oneDayInMs + hourMs; // 25 hours ago （25 時間前なので古い扱い）
+    const older2 = oneDayInMs + 2 * hourMs; // 26 hours ago （26 時間前なので古い扱い）
 
     expect(
       sortedPaths([
@@ -988,19 +1108,20 @@ describe('sortFileEntries', () => {
         entry('recent_alpha.txt', hourMs),
         entry('older_apple.txt', older1),
         entry('recent_beta.txt', 2 * hourMs),
-        entry('older_banana.txt', older1), // Same mtime as apple
+        entry('older_banana.txt', older1), // Same mtime as apple （apple と同じ更新日時）
       ]),
     ).toEqual([
-      'recent_alpha.txt', // Recent, newest
-      'recent_beta.txt', // Recent, older
-      'older_apple.txt', // Older, alphabetical
-      'older_banana.txt', // Older, alphabetical
-      'older_zebra.txt', // Older, alphabetical
+      'recent_alpha.txt', // Recent, newest （最近・最も新しい）
+      'recent_beta.txt', // Recent, older （最近・それより古い）
+      'older_apple.txt', // Older, alphabetical （古い・アルファベット順）
+      'older_banana.txt', // Older, alphabetical （古い・アルファベット順）
+      'older_zebra.txt', // Older, alphabetical （古い・アルファベット順）
     ]);
   });
 
   it('should sort only recent files by mtime descending', () => {
     // b is the newest, a the oldest recent
+    // b が最も新しく、a は「最近」の中で最も古い
     expect(
       sortedPaths([
         entry('c.txt', 2000),
@@ -1011,7 +1132,7 @@ describe('sortFileEntries', () => {
   });
 
   it('should sort only older files alphabetically by path', () => {
-    const olderMs = 2 * oneDayInMs; // All equally old
+    const olderMs = 2 * oneDayInMs; // All equally old （すべて同じだけ古い）
     expect(
       sortedPaths([
         entry('zebra.txt', olderMs),
@@ -1032,6 +1153,7 @@ describe('sortFileEntries', () => {
     ).toEqual(['a.txt', 'b.txt']);
   });
 
+  // 【補足】最近のファイルで更新日時が同じ場合は順序を規定しない（両方含まれることだけを確認）。
   it('should correctly sort files when mtimes are identical for recent files (maintaining mtime sort)', () => {
     const paths = sortedPaths([entry('b.txt', 1000), entry('a.txt', 1000)]);
     expect(paths).toContain('a.txt');
@@ -1040,12 +1162,12 @@ describe('sortFileEntries', () => {
   });
 
   it('should use recencyThresholdMs parameter correctly', () => {
-    const customThresholdMs = 1000; // 1 second
+    const customThresholdMs = 1000; // 1 second （閾値を 1 秒にする）
     expect(
       sortedPaths(
         [
-          entry('older_file.txt', 1000 + 1), // Barely older
-          entry('recent_file.txt', 1000 - 1), // Barely recent
+          entry('older_file.txt', 1000 + 1), // Barely older （閾値をわずかに超えて古い）
+          entry('recent_file.txt', 1000 - 1), // Barely recent （閾値をわずかに下回って最近）
         ],
         customThresholdMs,
       ),

@@ -14,6 +14,15 @@ import type { SlashCommand } from '../commands/types.js';
 import { CommandKind } from '../commands/types.js';
 import type { HelpTab } from '../contexts/UIActionsContext.js';
 
+// 【補足】このファイルの役割: Help コンポーネント（/help や「?」で開くヘルプ画面）の単体テスト。
+// ヘルプは general（一般・ショートカット）/ commands（組み込みコマンド）/ custom-commands
+// （スキル・カスタム・プラグイン・MCP 由来のコマンド）の 3 タブ構成で、
+// Tab/Shift+Tab でのタブ切り替え、↑↓/PageUp/PageDown でのスクロール、Esc での終了を持つ。
+// テストでは各タブの表示内容（隠しコマンドの除外、出所ラベル、並び順）とキー操作を検証する。
+
+// 【補足】テスト用のスラッシュコマンド一覧。出所（source）と種別（kind）を一通り揃え、
+// どのタブに振り分けられるかを確認できるようにしている。hidden: true のコマンドや
+// 隠しサブコマンド（hidden-child）はヘルプに出てはいけない。
 const mockCommands: readonly SlashCommand[] = [
   {
     name: 'test',
@@ -86,6 +95,9 @@ const mockCommands: readonly SlashCommand[] = [
   },
 ];
 
+// 【補足】キー入力の購読者を保持する集合。下の vi.mock で KeypressContext を差し替え、
+// Help が subscribe したハンドラーをここに溜める。sendKey() で全ハンドラーへ疑似キーを配る。
+// 本物の KeypressContext は stdin の生バイト列を解析するが、テストではキー名を直接渡せて簡単になる。
 const keypressSubscribers = new Set<(key: KeypressTestKey) => void>();
 type KeypressTestKey = {
   name: string;
@@ -103,6 +115,8 @@ vi.mock('../contexts/KeypressContext.js', () => ({
   }),
 }));
 
+// 【補足】疑似キー入力を送るヘルパー。act() で包むのは、ハンドラー内で起きる React の状態更新を
+// 確実に画面へ反映させてから次のアサーションに進むため。
 function sendKey(key: KeypressTestKey) {
   act(() => {
     for (const handler of keypressSubscribers) {
@@ -111,6 +125,9 @@ function sendKey(key: KeypressTestKey) {
   });
 }
 
+// 【補足】対話モードの Help を動かすためのテスト用ラッパー（ハーネス）。Help 自体は
+// activeTab を外から受け取る「制御されたコンポーネント（controlled component）」なので、
+// useState でタブ状態を持ち、onTabChange で更新する親の役を演じる。
 const InteractiveHelpHarness = ({
   onClose,
   commands = mockCommands,
@@ -134,6 +151,8 @@ const InteractiveHelpHarness = ({
 };
 
 describe('Help Component', () => {
+  // 【補足】既定では general タブが開き、3 つのタブ名・ショートカット一覧・
+  // 「Esc to cancel」が表示されることを確認する。
   it('renders Claude Code style tabs and the general page by default', () => {
     const { lastFrame } = render(<Help commands={mockCommands} width={100} />);
     const output = lastFrame();
@@ -147,6 +166,8 @@ describe('Help Component', () => {
     expect(output).not.toContain('/help commands');
   });
 
+  // 【補足】commands タブには組み込みコマンドだけを出す（引数ヒント・対応モード・
+  // 表示可能なサブコマンド付き）。隠しコマンドやカスタムコマンドは出さない。
   it('renders built-in commands in the commands tab without custom command clutter', () => {
     const { lastFrame } = render(
       <Help commands={mockCommands} width={110} activeTab="commands" />,
@@ -163,6 +184,9 @@ describe('Help Component', () => {
     expect(output).not.toContain('/custom');
   });
 
+  // 【補足】custom-commands タブには、同梱スキル・カスタム・プラグイン・MCP 由来のコマンドを
+  // 見出し別に出し、出所ラベル（[Skill] 等）、全モード対応（[all]）、モデルからも呼べる
+  // （[model]: modelInvocable）印を付ける。組み込みコマンドは出さない。
   it('renders custom, skill, plugin, and MCP commands in the custom tab', () => {
     const { lastFrame } = render(
       <Help commands={mockCommands} width={130} activeTab="custom-commands" />,
@@ -190,6 +214,9 @@ describe('Help Component', () => {
     // Skill priority is scoped to the /skills listing; /help intentionally
     // stays alphabetical so a high-priority skill can't push a built-in
     // command around in the help view.
+    // スキルの優先度（completionPriority）は /skills 一覧の中だけで効く。/help は意図的に
+    // アルファベット順のままにし、優先度の高いスキルがヘルプ画面で組み込みコマンドの
+    // 位置を動かせないようにしている。
     const commands: SlashCommand[] = [
       {
         name: 'alpha',
@@ -224,6 +251,7 @@ describe('Help Component', () => {
     expect(output.indexOf('/beta')).toBeLessThan(output.indexOf('/zeta'));
   });
 
+  // 【補足】Tab で次のタブ、Shift+Tab で前のタブに移ることを確認する。
   it('switches tabs with Tab and Shift+Tab when interactive', () => {
     const onClose = vi.fn();
     const { lastFrame } = render(<InteractiveHelpHarness onClose={onClose} />);
@@ -240,6 +268,8 @@ describe('Help Component', () => {
     expect(lastFrame()).toContain('Built-in Commands');
   });
 
+  // 【補足】画面に収まらない長い一覧（12 件）は、↓ で 1 行ずつ、PageDown/PageUp で
+  // ページ単位にスクロールできること。最初は末尾（cmd-11）が見えず、スクロール案内が出る。
   it('scrolls long command lists with the up and down keys', () => {
     const manyCommands: SlashCommand[] = Array.from(
       { length: 12 },
@@ -274,6 +304,8 @@ describe('Help Component', () => {
     expect(lastFrame()).toContain('/cmd-00');
   });
 
+  // 【補足】タブを切り替えたらスクロール位置を先頭に戻すこと。戻さないと、
+  // 新しいタブの先頭（skill-00）が見えない状態で開いてしまう。
   it('resets scroll position when switching command tabs', () => {
     const mixedCommands: SlashCommand[] = [
       ...Array.from(
@@ -312,6 +344,7 @@ describe('Help Component', () => {
     expect(lastFrame()).toContain('/skill-00');
   });
 
+  // 【補足】Esc で onClose が 1 回だけ呼ばれ、ヘルプが閉じられること。
   it('closes with Escape when interactive', () => {
     const onClose = vi.fn();
     render(<InteractiveHelpHarness onClose={onClose} />);

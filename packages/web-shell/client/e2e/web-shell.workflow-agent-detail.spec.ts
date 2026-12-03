@@ -9,12 +9,27 @@ import {
   turnCompleteEvent,
   replayCompleteEvent,
 } from './utils/mockDaemon';
+// 【補足】このファイルの役割: ワークフロー（workflow ツールで起動される多段タスク）の中で
+// 派遣（dispatch）されたサブエージェントのノードをクリックすると、右パネルにその実際の
+// サブエージェント（子セッション）の詳細が開くことを検証する Playwright E2E テスト。
+// 3 つの入口（surface）で同じ検証を行う:
+// - inline: 会話中のワークフローカード / - workflows: 「Workflows」パネルの Running タブ /
+// - history: 同パネルの History タブ（過去の完了済みワークフロー。親セッションは別の会話）
+// 主な検証点:
+// 1. 子セッションの解決 API（/session/<親>/subagents/<id>）が正しい親セッション ID で呼ばれる。
+// 2. 子セッションを load し、その履歴（compactedReplay）が右パネルに表示される。
+// 3. 実行中なら子セッションの SSE からストリーミングされた文が右パネルに 1 回だけ表示される。
+// 4. まだ開始していない（queued）ノードをクリックしても API を呼ばない。
 test.use({ viewport: { width: 1600, height: 1000 } });
 for (const surface of ['inline', 'workflows', 'history'] as const) {
   test(`workflow dispatch opens actual Agent detail from ${surface}`, async ({
     page,
   }, testInfo) => {
     const now = Date.now();
+    // 【補足】ワークフローの状態（デーモンが返す形）。3 つの派遣先 lvshi（律詩, 実行中）、
+    // modern（完了）、ci（詞, 待機中で subagentId なし）を持つ。
+    // `[...] as const).map(([id, status, subagentId]) => ...)` はタプル配列を分割代入で受けて
+    // dispatch オブジェクトに変換している。
     const task: DaemonSessionWorkflowTaskStatus = {
       kind: 'workflow',
       id: 'workflow-poem',
@@ -59,6 +74,8 @@ for (const surface of ['inline', 'workflows', 'history'] as const) {
       pendingApprovalCount: 0,
       pendingApprovals: [],
     };
+    // 【補足】history の場合は「別の会話（original-chat-a）で過去に完了したワークフロー」に書き換える。
+    // 子セッションの解決には、表示中のセッションではなくこの元の親セッション ID を使う必要がある。
     const historicalParent = 'original-chat-a';
     if (surface === 'history') {
       task.parentSessionId = historicalParent;
@@ -89,6 +106,12 @@ for (const surface of ['inline', 'workflows', 'history'] as const) {
     const daemon = await installMockDaemon(page, scenario, {
       baseURL: String(testInfo.project.use.baseURL),
     });
+    // 【補足】子セッション（child-*）の SSE（/session/child-xxx/events）だけを横取りする fetch の差し替え。
+    // 1. 該当 URL への fetch には ReadableStream を本体とする text/event-stream 応答を返す。
+    // 2. ストリームのコントローラーを children に保存し、window.workflowSendChild() で
+    //    テスト側から任意のイベントを `data: ...\n\n`（SSE の書式）で流し込めるようにする。
+    // 3. window.workflowHasChild() で接続済みかを確認できる。
+    // モックデーモンの SSE は親セッション用なので、子セッション用の流路を別に用意している。
     await page.addInitScript(() => {
       const originalFetch = window.fetch.bind(window);
       const children = new Map<
@@ -134,6 +157,8 @@ for (const surface of ['inline', 'workflows', 'history'] as const) {
       surface === 'history' ? historicalParent : scenario.sessionId;
     const refs: string[] = [];
     const childLoadBodies: unknown[] = [];
+    // 【補足】サブエージェント ID → 子セッション ID の解決 API。期待する親以外の経路で呼ばれたら
+    // 404 を返し、UI が誤った親セッションを使った場合にテストが失敗するようにする。
     await page.route('**/session/**/subagents/*', async (route) => {
       const path = new URL(route.request().url()).pathname;
       refs.push(path);
@@ -158,6 +183,8 @@ for (const surface of ['inline', 'workflows', 'history'] as const) {
         },
       });
     });
+    // 【補足】子セッションの load API。要求本文（cwd を含むはず）を記録し、ファイル読み込みと
+    // 応答文を含む履歴（compactedReplay）を返す。
     await page.route('**/session/child-*/load', async (route) => {
       childLoadBodies.push(route.request().postDataJSON());
       const id = new URL(route.request().url()).pathname.split('/')[2];
@@ -201,6 +228,8 @@ for (const surface of ['inline', 'workflows', 'history'] as const) {
     await daemon.sendEvent(
       replayCompleteEvent({ sessionId: scenario.sessionId, replayedCount: 3 }),
     );
+    // 【補足】surface に応じて lvshi ノードが見える場所まで UI を操作する。
+    // inline でカードが折りたたまれていれば「Workflow」ボタンで展開する。
     const node = page.locator('[data-workflow-dispatch="lvshi"]');
     if (surface !== 'inline') {
       await page
@@ -223,6 +252,8 @@ for (const surface of ['inline', 'workflows', 'history'] as const) {
         .getByRole('button', { name: 'Workflow', exact: true })
         .first()
         .click();
+    // 【補足】フォーカスしただけではエージェント詳細タブは開かず、クリックで初めて開くことを確認する。
+    // 右パネルには説明・タブが出て、詳細表示なので Stop ボタンは無い。
     await expect(node).toBeVisible();
     await node.focus();
     await expect(
@@ -253,6 +284,9 @@ for (const surface of ['inline', 'workflows', 'history'] as const) {
       panel.getByRole('button', { name: 'Stop', exact: true }),
     ).toHaveCount(0);
     expect(childLoadBodies[0]).toMatchObject({ cwd: scenario.workspaceCwd });
+    // 【補足】実行中（history 以外）の場合、子セッションの SSE が接続されるのを待ってから
+    // 追記の応答テキストを流し、右パネルに表示され、ページ全体でも 1 回だけ（重複描画なし）であることを確認する。
+    // `window as unknown as {...}` は window に後付けした関数を型付きで呼ぶための二段キャスト。
     if (surface !== 'history') {
       const streamedText =
         'The next line now has the correct seven-syllable meter.';
@@ -292,6 +326,8 @@ for (const surface of ['inline', 'workflows', 'history'] as const) {
       path: testInfo.outputPath(`workflow-agent-${surface}.png`),
       animations: 'disabled',
     });
+    // 【補足】同じノードを再クリックしてもタブが重複しないこと、キーボード（Enter）で別ノード modern の
+    // 詳細も開けること、待機中の ci ノードはクリックしても解決 API を呼ばない（refs が増えない）ことを確認する。
     await node.click();
     await expect(
       page.getByRole('tab', { name: 'Agent: poet: lvshi', exact: true }),

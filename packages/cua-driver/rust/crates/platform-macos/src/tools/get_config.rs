@@ -8,6 +8,10 @@ use std::sync::Arc;
 
 use super::ToolState;
 
+// 【補足】このファイルの役割: MCP ツール `get_config` の macOS 実装。cua-driver の現在の設定
+// （バージョン、画像の最大サイズ、エージェントカーソル有効状態、実験的 PiP プレビュー設定）を返す。
+// 設定の変更は対になる set_config ツール（同じ tools/ ディレクトリ）が行う。登録は tools/mod.rs。
+// 呼び出し元のセッションごとに「実効値」（グローバル設定 + セッション別上書き）を返す点が特徴。
 pub struct GetConfigTool {
     state: Arc<ToolState>,
 }
@@ -47,6 +51,8 @@ impl Tool for GetConfigTool {
         // グローバル設定に自身の上書きを重ね、匿名セッション
         // （`_session_id` なし）では従来どおりグローバル値そのものを返す。
         let session_id = args.opt_str("_session_id");
+        // 【補足】config は RwLock（読み取りは並行可・書き込みは排他のロック）で守られている。
+        // ブロック `{ ... }` で囲むことで、値を計算したらすぐ読み取りロックを解放する。
         let max_image_dimension = {
             let cfg = self.state.config.read().unwrap();
             self.state
@@ -61,6 +67,9 @@ impl Tool for GetConfigTool {
         // 呼び出し元のセッション自身のカーソルの有効状態を返す。HashMap.first() では
         // どれになるか決まらないので、クリックやカーソルツールと同じキーの
         // 優先順位（cursor_id、_session_id、「default」の順）で解決する。
+        // 【注意: 実装との差異】実際の resolve_cursor_key()（cursor_tools.rs）は
+        // "session" > "_session_id" > プロセス単位の "auto-<pid>" の順で、cursor_id は廃止済み。
+        // "default" へのフォールバックはその後の or_else で別途行っている。
         // セッション独自のカーソルがまだなければ初期登録の「default」を
         // 使い、それもなければオーバーレイの既定値 `true` を使う。
         let cursor_key = super::cursor_tools::resolve_cursor_key(&args);

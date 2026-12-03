@@ -10,6 +10,11 @@ import java.time.Duration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
+// 【補足】このファイルの役割: ManagedAgentEventSequenceConcurrencyTest（H2 版）を継承し、実 MySQL（または MariaDB）で
+// 同じ並行テストを実行する IT。H2 と MySQL ではロック待ちの観測方法が違うので、次の 2 つのフックを上書きしている。
+//   - currentSessionId(): 接続 ID（CONNECTION_ID()）を取得する
+//   - awaitSessionLockWait(): MySQL は performance_schema.data_lock_waits、MariaDB は information_schema.INNODB_LOCK_WAITS を見て、
+//     指定接続が ma_session の行ロックで他のトランザクションをブロックしている状態になるまで最大 5 秒待つ
 class ManagedAgentEventSequenceConcurrencyMySqlIT extends ManagedAgentEventSequenceConcurrencyTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 

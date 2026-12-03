@@ -14,6 +14,15 @@
 //! 意味を維持しつつ、受信からネイティブ配送までの処理を最小限にすること。この
 //! モジュールは既存の単発ツールを変えずに、そのための低レベルの経路を提供する。
 
+// 【補足】このファイルの役割: リモートデスクトップのように「人が操作する入力を逐次そのまま流す」用途向けの
+// 入力セッション。InteractiveInputSession::open で 1 ウィンドウ専用のワーカースレッドを起動し、
+// dispatch でイベントのバッチ（順序番号付き）をキュー経由で渡すと、ワーカーが CGEvent に変換して送信する。
+// 座標は 0〜1 に正規化された値で受け取り、ワーカー側で対象ウィンドウの実座標に変換する。
+// 公開 API は input/mod.rs で再エクスポートされている（このリポジトリ内の Rust 側に直接の利用箇所は
+// 見当たらない【推測: 外部の上位層やバインディングから使われる】）。
+// 構造: 呼び出しスレッド →（有界チャネル mpsc::sync_channel）→ ワーカースレッド（NativeInputState を所有）。
+// CGEventSource などのネイティブオブジェクトをワーカーに閉じ込め、スレッド間で共有しない設計。
+
 use std::{
     sync::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
@@ -33,8 +42,13 @@ use core_graphics::{
 };
 use foreign_types::ForeignType;
 
+// 【補足】1 バッチに含められるイベント数の上限。
 const MAX_BATCH_EVENTS: usize = 256;
+// 【補足】1 つのキーイベントに載せる文字列の最大長（UTF-16 単位）。macOS のキーイベントは
+// 長い文字列を 1 イベントに載せられないため、テキストはこの長さで分割して送る。
 const TEXT_EVENT_UTF16_UNITS: usize = 20;
+// 【補足】CGEvent のスクロールフェーズ（kCGScrollWheelEventScrollPhase）と
+// 慣性フェーズ（kCGScrollWheelEventMomentumPhase）のフィールド番号。
 const SCROLL_PHASE_FIELD: u32 = 99;
 const SCROLL_MOMENTUM_PHASE_FIELD: u32 = 123;
 
@@ -43,6 +57,7 @@ const SCROLL_MOMENTUM_PHASE_FIELD: u32 = 123;
 /// イベントを PID 宛てのまま送るか、フォアグラウンド HID キューを使うかを選ぶ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractiveDeliveryMode {
+    // 【補足】Background: 前面に出さず、対象 PID 宛てにイベントを直接送る。
     Background,
     /// Keep the target frontmost for the lifetime of the input session and
     /// deliver through the same global HID queue as physical input.
@@ -52,6 +67,7 @@ pub enum InteractiveDeliveryMode {
     PersistentForeground,
 }
 
+// 【補足】セッションの設定。対象プロセス（pid）とウィンドウ（window_id）、配送方式、キュー容量。
 #[derive(Debug, Clone)]
 pub struct InteractiveInputConfig {
     pub pid: i32,
@@ -76,6 +92,8 @@ impl InteractiveInputConfig {
     }
 }
 
+// 【補足】以下の Modifier / KeyState / PointerButton / PointerPhase は入力イベントを表す単純な列挙型。
+// PointerPhase::Cancel はボタン解放として扱われる（pointer_event_type 参照）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modifier {
     Command,
@@ -121,6 +139,8 @@ pub enum GesturePhase {
     Cancelled,
 }
 
+// 【補足】Rust の enum は各バリアントがフィールドを持てる（Java の sealed interface ＋ record 群に近い）。
+// Key はキー名・押下/解放・修飾キー・オートリピート、Pointer/Scroll は 0〜1 の正規化座標を持つ。
 #[derive(Debug, Clone, PartialEq)]
 pub enum InteractiveInputEvent {
     /// Commit already-composed Unicode text. This is intentionally distinct
@@ -153,12 +173,15 @@ pub enum InteractiveInputEvent {
     },
 }
 
+// 【補足】順序付きのイベント列。first_sequence は先頭イベントの通し番号で、
+// 受領通知（InteractiveInputReceipt.through_sequence）でどこまで処理したかを呼び出し元に伝える。
 #[derive(Debug, Clone, PartialEq)]
 pub struct InteractiveInputBatch {
     pub first_sequence: u64,
     pub events: Vec<InteractiveInputEvent>,
 }
 
+// 【補足】バッチ処理後の受領通知。処理済みの最終番号、件数、配送にかかった時間（マイクロ秒）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InteractiveInputReceipt {
     pub through_sequence: u64,
@@ -166,6 +189,8 @@ pub struct InteractiveInputReceipt {
     pub dispatch_micros: u64,
 }
 
+// 【補足】thiserror の derive で、#[error(...)] の文言から Display 実装を自動生成するエラー型。
+// Backpressure はキュー満杯（呼び出し元は送信を遅らせる必要がある）、Closed はワーカー終了済み。
 #[derive(Debug, thiserror::Error)]
 pub enum InteractiveInputError {
     #[error("interactive input target is invalid: {0}")]
@@ -182,6 +207,7 @@ pub enum InteractiveInputError {
 
 type Result<T> = std::result::Result<T, InteractiveInputError>;
 
+// 【補足】ワーカーへ渡す作業単位。reply は結果を返すための一回限りのチャネル（Java の CompletableFuture 的な使い方）。
 struct WorkItem {
     batch: InteractiveInputBatch,
     reply: mpsc::Sender<Result<InteractiveInputReceipt>>,
@@ -205,6 +231,11 @@ pub struct InteractiveInputSession {
 }
 
 impl InteractiveInputSession {
+    // 【補足】セッションを開く手順:
+    // 1. 設定を検証（pid>0、window_id≠0、そのウィンドウが本当にその pid のものか）。
+    // 2. 有界チャネルとワーカースレッドを作る。
+    // 3. ワーカーがイベントソース作成・前面化などの準備を終えるまで ready チャネルで待ち、
+    //    失敗ならスレッドを join してエラーを返す。
     pub fn open(config: InteractiveInputConfig) -> Result<Self> {
         validate_config(&config)?;
         let capacity = config.queue_capacity.max(1);
@@ -238,6 +269,8 @@ impl InteractiveInputSession {
     /// 順序を保った1バッチを配送し、CoreGraphics が全イベントを受理するまで待つ。
     /// これはネイティブ配送の受理通知であり、アプリの状態変化を検証する処理は含まない。
     pub fn dispatch(&self, batch: InteractiveInputBatch) -> Result<InteractiveInputReceipt> {
+        // 【補足】try_send はキューが満杯なら待たずに Full を返す。入力を黙って捨てたり
+        // 呼び出しを無期限にブロックしたりせず、Backpressure として呼び出し元に知らせる。
         validate_batch(&batch)?;
         let (reply, receipt) = mpsc::channel();
         let item = WorkItem { batch, reply };
@@ -293,6 +326,9 @@ fn target_window_bounds(config: &InteractiveInputConfig) -> Result<crate::window
         })
 }
 
+// 【補足】バッチの妥当性検査: 空でない・上限以内・通し番号が u64 をあふれない・
+// テキストが空でない・座標が有限かつ 0〜1・スクロール量が有限。
+// `if` 付きの match アーム（ガード）で条件に合うバリアントだけをエラーにしている。
 fn validate_batch(batch: &InteractiveInputBatch) -> Result<()> {
     if batch.events.is_empty() {
         return Err(InteractiveInputError::InvalidBatch(
@@ -347,6 +383,8 @@ fn normalized(value: f64) -> bool {
     value.is_finite() && (0.0..=1.0).contains(&value)
 }
 
+// 【補足】ワーカースレッド本体。準備に成功したら ready で通知し、チャネルが閉じる（セッションの Drop）まで
+// WorkItem を順に処理して結果を reply で返す。`for item in receiver` は送信側が全て閉じると終了する。
 fn run_worker(
     config: InteractiveInputConfig,
     receiver: Receiver<WorkItem>,
@@ -390,6 +428,9 @@ fn run_worker(
     }
 }
 
+// 【補足】ワーカーが所有する可変状態。pressed_button は押下中のボタン（ドラッグ判定用）、
+// click_group_id は押下〜解放を同じクリックとしてまとめる番号、scroll_residual_* はスクロール量の端数、
+// bounds はウィンドウの位置と大きさ（100ms ごとに更新）。
 struct NativeInputState {
     config: InteractiveInputConfig,
     source: CGEventSource,
@@ -419,6 +460,8 @@ impl NativeInputState {
         }
     }
 
+    // 【補足】PersistentForeground の場合だけ、対象が最前面でなければ最前面にする
+    // （非公開 API が失敗したら通常のアクティブ化にフォールバック）。Background では何もしない。
     fn prepare_target(&self) -> Result<()> {
         if self.config.delivery_mode == InteractiveDeliveryMode::PersistentForeground
             && crate::apps::frontmost_pid() != Some(self.config.pid)
@@ -485,6 +528,8 @@ impl NativeInputState {
         }
     }
 
+    // 【補足】確定済みテキストを、キーコード 0 のキーイベントに Unicode 文字列を載せて送る
+    // （押下・解放の 2 イベントずつ）。物理キーではないので IME の変換は介さない。
     fn commit_text(&self, text: &str) -> Result<()> {
         for chunk in text_event_chunks(text) {
             let down = CGEvent::new_keyboard_event(self.source.clone(), 0, true)
@@ -522,6 +567,8 @@ impl NativeInputState {
         y_normalized: f64,
         modifiers: &[Modifier],
     ) -> Result<()> {
+        // 【補足】ボタン指定がなければ押下中のボタン、それもなければ左ボタンとみなす。
+        // ボタンを押していない Move は単なるマウス移動、押している Move はドラッグになる。
         let (point, window_local) = self.resolve_point(x_normalized, y_normalized)?;
         let effective_button = button
             .or(self.pressed_button)
@@ -563,6 +610,8 @@ impl NativeInputState {
         momentum_phase: GesturePhase,
         precise: bool,
     ) -> Result<()> {
+        // 【補足】小数のスクロール量は端数として蓄積し、整数分だけを送る（extract_integral）。
+        // 例: 0.4 → 送らない、次に 0.8 → 合計 1.2 なので 1 を送り 0.2 を残す。
         let (point, window_local) = self.resolve_point(x_normalized, y_normalized)?;
         self.scroll_residual_x += delta_x;
         self.scroll_residual_y += delta_y;
@@ -617,6 +666,7 @@ impl NativeInputState {
         Ok(())
     }
 
+    // 【補足】正規化座標 (0〜1) を、ウィンドウ内座標と画面座標の組に変換する。
     fn resolve_point(&self, x: f64, y: f64) -> Result<(CGPoint, (f64, f64))> {
         let local = (x * self.bounds.width, y * self.bounds.height);
         Ok((
@@ -638,6 +688,8 @@ impl NativeInputState {
         Ok(())
     }
 
+    // 【補足】post_keyboard / post_pointer は配送方式で送り先を切り替える。前面モードは物理入力と同じ
+    // HID レベルへ、バックグラウンドは keyboard.rs / mouse.rs の PID 宛て送信関数へ。
     fn post_keyboard(&self, event: &CGEvent) {
         if self.is_foreground() {
             event.post(CGEventTapLocation::HID);
@@ -729,12 +781,15 @@ fn pointer_button_number(button: PointerButton) -> i64 {
     }
 }
 
+// 【補足】端数から整数部分（0 方向への切り捨て）を取り出し、残りを residual に戻す。
 fn extract_integral(residual: &mut f64) -> i32 {
     let value = residual.trunc().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
     *residual -= f64::from(value);
     value
 }
 
+// 【補足】テキストを最大 20 UTF-16 単位ずつに分割する。絵文字などのサロゲートペア（2 単位で 1 文字）を
+// 途中で切らないよう、文字（char）単位で詰めていく。
 fn text_event_chunks(text: &str) -> Vec<Vec<u16>> {
     let mut chunks = Vec::new();
     let mut current = Vec::with_capacity(TEXT_EVENT_UTF16_UNITS);
@@ -753,6 +808,7 @@ fn text_event_chunks(text: &str) -> Vec<Vec<u16>> {
     chunks
 }
 
+// 【補足】GesturePhase を macOS のスクロールフェーズのビット値（NSEventPhase 相当）に変換する。
 fn scroll_phase_value(phase: GesturePhase) -> i64 {
     match phase {
         GesturePhase::None => 0,
@@ -764,6 +820,7 @@ fn scroll_phase_value(phase: GesturePhase) -> i64 {
     }
 }
 
+// 【補足】慣性フェーズの値（CGMomentumScrollPhase 相当: 0=なし, 1=開始, 2=継続, 3=終了）。
 fn momentum_phase_value(phase: GesturePhase) -> i64 {
     match phase {
         GesturePhase::None => 0,
@@ -785,6 +842,7 @@ extern "C" {
 mod tests {
     use super::*;
 
+    // 【補足】スクロールの端数が整数になるまで蓄積され、取り出した残りが保持されることを確認する。
     #[test]
     fn preserves_fractional_scroll_until_it_forms_pixels() {
         let mut residual = 0.0;
@@ -795,6 +853,7 @@ mod tests {
         assert!((residual - 0.2).abs() < f64::EPSILON * 4.0);
     }
 
+    // 【補足】ジェスチャーフェーズが macOS ネイティブの値へ正しく対応付けられることを確認する。
     #[test]
     fn maps_native_scroll_phases() {
         assert_eq!(scroll_phase_value(GesturePhase::MayBegin), 128);
@@ -805,6 +864,7 @@ mod tests {
         assert_eq!(momentum_phase_value(GesturePhase::Ended), 3);
     }
 
+    // 【補足】NaN・無限大・範囲外の座標を拒否し、境界値 0 と 1 は許可することを確認する。
     #[test]
     fn rejects_non_finite_or_out_of_range_coordinates() {
         for value in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
@@ -814,6 +874,7 @@ mod tests {
         assert!(normalized(1.0));
     }
 
+    // 【補足】19 文字＋絵文字（2 単位）で上限 20 を超える場合、絵文字を分割せず次のチャンクへ送ることを確認する。
     #[test]
     fn text_chunks_do_not_split_surrogate_pairs() {
         let chunks = text_event_chunks(&format!("{}😀", "a".repeat(19)));

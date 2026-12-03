@@ -11,8 +11,18 @@ import {
   parseStackedSlashCommands,
 } from './commands.js';
 import { CommandKind, type SlashCommand } from './types.js';
+// 【補足】このファイルの役割: スラッシュコマンドの文字列解析（commands.ts）のテスト。
+// - parseSlashCommand(): `/config set theme dark` を「実行するコマンド（set）」「引数（theme dark）」
+//   「正式名での経路（['config', 'set']）」に分解する。別名・サブコマンド・未知コマンド・空白の扱いを検証。
+// - isValidStackedSkillPrefix(): 入力補完で「2 つ目以降のスキル候補を出してよい入力か」を判定する。
+// - parseStackedSlashCommands(): `/feat-dev /e2e-testing 本文` のように複数のスキルを重ねた入力から、
+//   スキル一覧（最大 5 個）と残りの本文を取り出す。1 個だけなら「重ねていない」扱いで空を返す点に注意。
+// どれも純粋関数（副作用なし）なので、モックのコマンド定義を渡して戻り値を確認するだけのテストになっている。
 
 // Mock command structure for testing
+// テスト用のモックのコマンド構成。
+// 【補足】組み込みの help、ファイル由来の commit、別名 cfg とサブコマンド set / reset（別名 r）を持つ config。
+// `readonly SlashCommand[]` は読み取り専用配列型で、テスト内で誤って書き換えるのを防ぐ。
 const mockCommands: readonly SlashCommand[] = [
   {
     name: 'help',
@@ -49,6 +59,8 @@ const mockCommands: readonly SlashCommand[] = [
   },
 ];
 
+// 【補足】parseSlashCommand() の検証。commandToExecute は実行対象（見つからなければ undefined）、
+// args はコマンド名の後ろの引数文字列、canonicalPath は別名を正式名に直した経路。
 describe('parseSlashCommand', () => {
   it('should parse a simple command without arguments', () => {
     const result = parseSlashCommand('/help', mockCommands);
@@ -95,6 +107,7 @@ describe('parseSlashCommand', () => {
     expect(result.canonicalPath).toEqual(['config', 'reset']);
   });
 
+  // 【補足】未知のコマンドでは実行対象は undefined、経路は空になる。
   it('should return undefined for an unknown command', () => {
     const result = parseSlashCommand('/unknown', mockCommands);
     expect(result.commandToExecute).toBeUndefined();
@@ -102,6 +115,7 @@ describe('parseSlashCommand', () => {
     expect(result.canonicalPath).toEqual([]);
   });
 
+  // 【補足】サブコマンド名が未知なら親コマンド（config）を実行対象とし、残りはすべて引数として渡す。
   it('should return the parent command if subcommand is unknown', () => {
     const result = parseSlashCommand(
       '/config unknownsub some args',
@@ -122,6 +136,7 @@ describe('parseSlashCommand', () => {
     expect(result.canonicalPath).toEqual(['config', 'set']);
   });
 
+  // 【補足】引数内部の連続空白は保持される（引数の意味を変えないため）。
   it('should preserve whitespace inside command arguments', () => {
     const result = parseSlashCommand('/commit foo  bar', mockCommands);
     expect(result.commandToExecute?.name).toBe('commit');
@@ -148,6 +163,8 @@ describe('parseSlashCommand', () => {
 });
 
 // Mock commands that include skill-type entries for stacked-skill tests
+// 重ねたスキル（stacked skill）のテスト用に、スキル型の項目を含むモックのコマンド。
+// 【補足】スキル 6 個（うち structured-debugging は別名 debug を持つ）を追加し、上限 5 個の超過も試せるようにしている。
 const mockCommandsWithSkills: readonly SlashCommand[] = [
   ...mockCommands,
   {
@@ -189,6 +206,8 @@ const mockCommandsWithSkills: readonly SlashCommand[] = [
   },
 ];
 
+// 【補足】isValidStackedSkillPrefix() の検証。入力の先頭が「スキル名（または別名）と空白・改行の並びだけ」で、
+// まだ上限に達していなければ true（＝次のスキル候補を補完で出してよい）。
 describe('isValidStackedSkillPrefix', () => {
   it('accepts one or more leading skills and aliases', () => {
     expect(
@@ -199,6 +218,7 @@ describe('isValidStackedSkillPrefix', () => {
     ).toBe(true);
   });
 
+  // 【補足】スキル以外のコマンド、未知のコマンド、スキルの後に本文が始まっている入力では false。
   it('rejects non-skill, unknown, and prompt-text prefixes', () => {
     expect(isValidStackedSkillPrefix('/help ', mockCommandsWithSkills)).toBe(
       false,
@@ -211,6 +231,7 @@ describe('isValidStackedSkillPrefix', () => {
     ).toBe(false);
   });
 
+  // 【補足】モデル専用（userInvocable: false）や非表示（hidden）のスキルはユーザーが重ねられないので false。
   it('rejects non-user-invocable and hidden skills', () => {
     const restrictedSkills: readonly SlashCommand[] = [
       ...mockCommandsWithSkills,
@@ -236,6 +257,7 @@ describe('isValidStackedSkillPrefix', () => {
     );
   });
 
+  // 【補足】すでに上限の 5 個が並んでいる場合は、これ以上補完できないので false。
   it('rejects a prefix that already contains the maximum skill count', () => {
     expect(
       isValidStackedSkillPrefix(
@@ -246,7 +268,11 @@ describe('isValidStackedSkillPrefix', () => {
   });
 });
 
+// 【補足】parseStackedSlashCommands() の検証。skills は検出したスキル、remainingText は残りの本文、
+// exceededMax は 5 個を超えて指定されたかどうか。
 describe('parseStackedSlashCommands', () => {
+  // 【補足】スキルが 1 個だけなら「重ねていない」ので空を返し、入力全体を remainingText に残す
+  // （通常のスラッシュコマンド処理に任せるため）。
   it('should return empty for a single skill (not stacked)', () => {
     const result = parseStackedSlashCommands(
       '/feat-dev implement X',
@@ -291,6 +317,7 @@ describe('parseStackedSlashCommands', () => {
     expect(result.exceededMax).toBe(false);
   });
 
+  // 【補足】6 個目以降はスキルとして扱わず、exceededMax を立てて remainingText に残す。
   it('should cap at five skills and set exceededMax when six are given', () => {
     const result = parseStackedSlashCommands(
       '/feat-dev /e2e-testing /bugfix /review /simplify /structured-debugging do it',
@@ -307,6 +334,7 @@ describe('parseStackedSlashCommands', () => {
       mockCommandsWithSkills,
     );
     // Only feat-dev is a skill before /help (which is BUILT_IN), so only 1 skill → not stacked
+    // /help（BUILT_IN）の前にあるスキルは feat-dev の 1 個だけなので、重ねた扱いにならない。
     expect(result.skills).toHaveLength(0);
   });
 
@@ -364,10 +392,11 @@ describe('parseStackedSlashCommands', () => {
     expect(result.remainingText).toBe('implement X');
   });
 
+  // 【補足】コマンド一覧にスキルが 1 つもなければ、重ねたスキルとしては何も検出しない。
   it('should return empty when the command list has no skills', () => {
     const result = parseStackedSlashCommands(
       '/help /commit',
-      mockCommands, // only BUILT_IN and FILE commands, no SKILL
+      mockCommands, // only BUILT_IN and FILE commands, no SKILL （BUILT_IN と FILE のコマンドだけで、SKILL はない）
     );
     expect(result.skills).toHaveLength(0);
     expect(result.remainingText).toBe('/help /commit');
@@ -379,6 +408,7 @@ describe('parseStackedSlashCommands', () => {
       mockCommandsWithSkills,
     );
     // Only one skill (feat-dev), "implement" is not a skill → not stacked
+    // スキルは feat-dev の 1 個だけ。"implement" はスキルではないので重ねた扱いにならない。
     expect(result.skills).toHaveLength(0);
   });
 
@@ -414,16 +444,19 @@ describe('parseStackedSlashCommands', () => {
 
   it('should break on empty token after slash in stacked position', () => {
     // e.g. "/feat-dev / something" — the "/" token has no name
+    // 例: "/feat-dev / something" — "/" のトークンには名前がない。
     const result = parseStackedSlashCommands(
       '/feat-dev / something',
       mockCommandsWithSkills,
     );
     // Only one skill before the bare "/" → not stacked
+    // 名前のない "/" より前にスキルは 1 個だけなので、重ねた扱いにならない。
     expect(result.skills).toHaveLength(0);
   });
 
   it('should handle exactly MAX_STACKED_SKILLS without exceededMax', () => {
     // 5 skills = exactly the limit
+    // スキル 5 個 = ちょうど上限。
     const result = parseStackedSlashCommands(
       '/feat-dev /e2e-testing /bugfix /review /simplify',
       mockCommandsWithSkills,

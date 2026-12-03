@@ -4,8 +4,18 @@ import {
   installMockDaemon,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: ホストアプリが web-shell を「Home だけ」の最小ナビゲーション構成
+// （navigation-rail-harness.html の ?minimal）で埋め込んだときのサイドバーの振る舞いを確かめる
+// Playwright E2E テスト。ナビゲーションレール（画面左端の縦アイコン列）を出さずに、
+// 折りたたみ・設定・テーマ切り替えなどのユーティリティが使えること、ワークスペース UI を隠せることを検証する。
+// デーモンは utils/mockDaemon.ts の installMockDaemon() によるモック。
+// ハーネスのクエリ（minimal / narrow / plugin-only / hide-workspace-ui 等）の意味は
+// navigation-rail-harness.tsx 冒頭のコメントを参照。
+
+// 【補足】ナビゲーションレール本体を示す data 属性。「レールが無い」ことの確認に繰り返し使う。
 const railSelector = '[data-web-shell-navigation-rail]';
 
+// 【補足】dark / light の両テーマで同じシナリオを実行する（テーマごとに 1 テストを登録）。
 for (const theme of ['dark', 'light']) {
   test(`Home-only embedding keeps utilities and collapse without a rail in ${theme} @smoke`, async ({
     page,
@@ -31,6 +41,8 @@ for (const theme of ['dark', 'light']) {
     });
     await expect(collapse).toBeVisible();
     const sidebarBounds = (await sidebar.boundingBox())!;
+    // 【補足】boundingBox() は要素が非表示だと null を返すため、末尾の `!`（非 null アサーション）で
+    // 型から null を外している。Collapse ボタンがサイドバーの右下付近に配置されていることを座標で確認する。
     const collapseBounds = (await collapse.boundingBox())!;
     expect(collapseBounds.x).toBeGreaterThan(
       sidebarBounds.x + sidebarBounds.width / 2,
@@ -38,6 +50,8 @@ for (const theme of ['dark', 'light']) {
     expect(collapseBounds.y).toBeGreaterThan(
       sidebarBounds.y + sidebarBounds.height - 60,
     );
+    // 【補足】下書きを入れてから折りたたみ→展開・設定パネル往復を行い、どの操作でも下書きが消えないことを確認する。
+    // 折りたたみ時の幅 56px / 展開時 300px は CSS の値をそのまま検証している。
     await editor.fill('Keep the minimal host draft');
     await collapse.click();
     await expect(sidebar).toHaveCSS('width', '56px');
@@ -68,6 +82,7 @@ for (const theme of ['dark', 'light']) {
         exact: true,
       }),
     ).toBeVisible();
+    // 【補足】折りたたんだ状態でリロードしても 56px のまま＝折りたたみ状態が永続化されていることの確認。
     await collapse.click();
     await page.reload();
     await expect(sidebar).toHaveCSS('width', '56px');
@@ -78,6 +93,8 @@ for (const theme of ['dark', 'light']) {
   });
 }
 
+// 【補足】対照実験: Home 以外の主要ページ（Plugins）を持つ構成ではレールが残り、そこから
+// Plugins パネルを開けることを確認する。「minimal ではレール無し」が全構成に波及していないことを担保する。
 test('another primary page retains the navigation rail', async ({
   page,
   baseURL,
@@ -93,6 +110,11 @@ test('another primary page retains the navigation rail', async ({
   );
 });
 
+// 【補足】ワークスペースが 1 つも登録されていないデーモン（standalone セッションのみ）で、
+// 1. 既定ではワークスペース関連の見出し・ボタンが出ること
+// 2. ホストが hide-workspace-ui / hide-source-switch を指定すると、それらが全部消えること
+// 3. その間に POST リクエストや /hooks 取得が一切発生しないこと（ワークスペース前提の API を叩かない）
+// を検証する。delete は JavaScript の演算子で、オブジェクトからプロパティ自体を取り除く。
 test('hosts can hide workspace chrome when no workspaces are registered', async ({
   page,
   baseURL,
@@ -144,6 +166,8 @@ test('hosts can hide workspace chrome when no workspaces are registered', async 
   await page.screenshot({ path: info.outputPath('no-workspace-ui.png') });
 });
 
+// 【補足】対照実験: ワークスペースがある通常構成では、プロジェクトの hooks 設定確認（/hooks への GET）が
+// 行われることを確認する。上のテストの「/hooks を呼ばない」が過剰な抑止になっていないことを担保する。
 test('workspace-backed hosts retain project hooks checks', async ({
   page,
   baseURL,
@@ -164,6 +188,8 @@ test('workspace-backed hosts retain project hooks checks', async ({
     .toBeGreaterThan(0);
 });
 
+// 【補足】ホストコンテナが狭い（?narrow、560px）とサイドバーはドロワー（dialog）として開閉する。
+// minimal 構成でもドロワー内に New session / Settings があり、Collapse で閉じて再度開けることを検証する。
 test('minimal navigation keeps the narrow drawer usable @smoke', async ({
   page,
   baseURL,

@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: Managed モード（ManagedAgentWebShell）の「Local files（ローカルファイル）」
+// 機能を E2E 検証する。これはブラウザーの File System Access API（showDirectoryPicker）で選んだ
+// ローカルディレクトリを、サーバー経由（relay）でエージェントの MCP ツールとして公開する仕組み。
+// 1. ブラウザーが /client-files/register で登録し、/client-files/requests/stream（SSE）で
+//    エージェントからの JSON-RPC 要求（例: tools/list）を受け取る
+// 2. ブラウザーがローカルファイルを読んで処理し、結果を /client-files/responses へ返す
+// SSE を開いたままにする必要があるため、page.route() ではなく本物の Node HTTP サーバー（peer）を
+// テスト内で起動する。フィクスチャは fixtures/managed-local-files.html（?api= で API の接続先を指定）。
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { expect, test } from '@playwright/test';
@@ -5,6 +13,10 @@ import { expect, test } from '@playwright/test';
 // The disposable peer lives on its own loopback port; headless Chromium
 // auto-denies the Local Network Access permission prompt, so disable the
 // check for this suite (the peer still answers the LNA preflight header).
+// 日本語
+// 使い捨ての peer（相手役サーバー）は専用のループバックポートで動く。ヘッドレス Chromium は
+// Local Network Access（LNA）の許可プロンプトを自動で拒否するので、このスイートではそのチェックを
+// 無効にする（peer は LNA のプリフライト用ヘッダーにも応答はする）。
 test.use({
   launchOptions: {
     args: [
@@ -17,6 +29,17 @@ test.use({
  * A disposable control-plane peer with a real, kept-open SSE downlink —
  * Playwright's route.fulfill cannot hold a stream open, so the browser
  * talks to this node server directly (the fixture takes ?api=<origin>).
+ *
+ * 日本語
+ * 本物の、開いたまま保たれる SSE ダウンリンクを持つ使い捨てのコントロールプレーン peer。
+ * Playwright の route.fulfill はストリームを開いたままにできないので、ブラウザーはこの
+ * Node サーバーと直接通信する（フィクスチャは ?api=<origin> を受け取る）。
+ *
+ * 【補足】clientFilesEnabled はセッションの capabilities.clientFiles を立てるかどうか。
+ * 戻り値の registered/responses/unregistered はブラウザーから届いた要求の記録で、
+ * summaryReads はセッション情報が読まれた回数（getter なので常に最新値を返す）。
+ * /client-files/requests/stream に接続されると、すぐに tools/list 要求（id: d1）を 1 件送る。
+ * 1 秒ごとの「: hb」はハートビート（SSE のコメント行）で、接続が切れたらタイマーを止める。
  */
 function startPeer(clientFilesEnabled: boolean): Promise<{
   server: Server;
@@ -52,6 +75,8 @@ function startPeer(clientFilesEnabled: boolean): Promise<{
       ...(clientFilesEnabled ? { clientFiles: true } : {}),
     },
   };
+  // 【補足】ブラウザーはフィクスチャページ（Vite 開発サーバー）と別オリジンからこの peer を呼ぶので、
+  // CORS ヘッダーを毎回付け、OPTIONS（プリフライト）には 204 で応える。
   const server = createServer((req, res) => {
     const origin = req.headers.origin ?? '*';
     const cors = {
@@ -61,6 +86,9 @@ function startPeer(clientFilesEnabled: boolean): Promise<{
       'Access-Control-Allow-Methods': 'POST, OPTIONS',
       // Chrome's Local Network Access check gates cross-port loopback
       // fetches; the preflight must acknowledge the private address space.
+      // 日本語
+      // Chrome の Local Network Access チェックは、ループバック上の別ポートへの fetch を制限する。
+      // プリフライトでプライベートアドレス空間へのアクセスを許可すると明示しなければならない。
       'Access-Control-Allow-Private-Network': 'true',
     };
     if (req.method === 'OPTIONS') {
@@ -123,6 +151,9 @@ function startPeer(clientFilesEnabled: boolean): Promise<{
       if (path.endsWith('/client-files/status')) {
         // Mirror the server's ownership gate: the generation/identity is echoed
         // only to a caller that proves it knows the registration identity.
+        // 日本語
+        // サーバーの所有権チェックを再現する: generation（世代）や識別情報は、登録時の識別子
+        // （connectionId）を知っていると証明した呼び出し元にだけ返す。
         const owned =
           parsed.connectionId !== undefined &&
           parsed.connectionId === relayConnectionId;
@@ -221,6 +252,11 @@ function startPeer(clientFilesEnabled: boolean): Promise<{
 /**
  * The dev server ships a connect-src 'self' CSP; the disposable peer lives
  * on its own origin, so relax the policy for this fixture document only.
+ *
+ * 日本語
+ * 開発サーバーは connect-src 'self' の CSP（Content Security Policy）を返す。使い捨ての peer は
+ * 別オリジンにあるので、このフィクスチャ文書に限ってポリシーを緩める。
+ * 【補足】route.fetch() で本物の応答を取得し、content-security-policy ヘッダーだけを消して返す。
  */
 async function relaxFixtureCsp(page: import('@playwright/test').Page) {
   await page.route(
@@ -234,6 +270,8 @@ async function relaxFixtureCsp(page: import('@playwright/test').Page) {
   );
 }
 
+// 【補足】peer を停止する。SSE 接続は開きっぱなしなので closeAllConnections() で強制切断しないと
+// close() のコールバックがいつまでも呼ばれない。
 async function stopPeer(peer: { server: Server }) {
   await new Promise<void>((resolve) => {
     peer.server.close(() => resolve());
@@ -241,7 +279,11 @@ async function stopPeer(peer: { server: Server }) {
   });
 }
 
-/** A granted directory grant with one file, standing in for the picker. */
+/** A granted directory grant with one file, standing in for the picker. （ピッカーの代わりに、ファイルを 1 つ含む許可済みディレクトリを返す。） */
+// 【補足】addInitScript に渡す JS 文字列を返す。window.showDirectoryPicker を偽物に置き換え、
+// a.txt を 1 つだけ含む「my-dir」ディレクトリのハンドルを返す（ヘッドレスではネイティブの
+// フォルダ選択ダイアログを操作できないため）。values() は非同期イテレーター
+// （Symbol.asyncIterator、for await で回せるオブジェクト）としてファイル一覧を返す。
 function installPickerStub() {
   return `
     window.showDirectoryPicker = async () => {
@@ -280,6 +322,12 @@ function installPickerStub() {
   `;
 }
 
+// 【補足】接続から切断までの一連の流れを検証する:
+// 1. 「Local files」→「Connect a directory…」で偽のピッカーからディレクトリを選ぶ
+// 2. パネルにディレクトリ名・ツール数・紐づいたセッション名・Disconnect/Change directory が出る
+// 3. peer に register（sessionId: s1）が届き、tools/list への応答（responses）が返ってくる
+// 4. Disconnect で unregister が届き、接続ボタンに戻る
+// finally で必ず peer を止める（ポートと接続のリークを防ぐ）。
 test('Managed local files entry connects a directory through the relay peer @smoke', async ({
   page,
 }) => {
@@ -302,6 +350,9 @@ test('Managed local files entry connects a directory through the relay peer @smo
     // Exact match: the trigger's sr-only state description also names the
     // directory ("Local files — Connected (my-dir)"), so a substring match
     // resolves to two elements.
+    // 日本語
+    // 完全一致で探す: トリガーボタンのスクリーンリーダー専用（sr-only）の状態説明にもディレクトリ名が
+    // 含まれる（"Local files — Connected (my-dir)"）ので、部分一致だと 2 要素に解決されてしまう。
     await expect(page.getByText('my-dir', { exact: true })).toBeVisible();
     await expect(page.getByText('1 tools')).toBeVisible();
     await expect(
@@ -309,6 +360,8 @@ test('Managed local files entry connects a directory through the relay peer @smo
     ).toBeVisible();
     // Usability: the connected panel names the bound session and offers a
     // one-step change-directory affordance.
+    // 日本語
+    // 使い勝手: 接続中のパネルは紐づいたセッションを表示し、ワンステップでディレクトリを変更できる操作を提供する。
     const panel = page.locator('[data-web-shell-local-files-panel]');
     await expect(panel.getByText('Local files task')).toBeVisible();
     await expect(
@@ -339,6 +392,8 @@ test('Managed local files entry connects a directory through the relay peer @smo
   }
 });
 
+// 【補足】セッションに clientFiles 機能が無いとき、「Local files」ボタンが表示されず、
+// 登録要求も飛ばないことを検証する。
 test('Managed local files entry is withheld without the capability', async ({
   page,
 }) => {
@@ -353,6 +408,9 @@ test('Managed local files entry is withheld without the capability', async ({
     // Anchor past mount: the session summary (which carries the capability)
     // must actually have been served before asserting the entry is absent, or
     // the count-0 check would pass even if the gate never ran.
+    // 日本語
+    // マウント後まで待つ: 機能フラグを含むセッション情報が実際に返された後で、入口が無いことを確認する。
+    // そうしないと、判定処理が一度も走っていなくても件数 0 のチェックが合格してしまう。
     await expect
       .poll(() => peer.summaryReads, { timeout: 10_000 })
       .toBeGreaterThanOrEqual(1);

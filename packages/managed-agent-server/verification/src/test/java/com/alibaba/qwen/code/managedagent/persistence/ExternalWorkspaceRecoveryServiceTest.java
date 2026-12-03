@@ -36,6 +36,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ExternalWorkspaceRecoveryService（外部ワークスペースのランタイム紐付け
+// （runtime binding。ワークスペースとそれを実行するランタイム（コンテナ等）の対応）を、運用者が
+// 確認・復旧するためのサービス）と、その下で動く RuntimeBrokerService.recoverExternalWorkspaceBinding()
+// の「フェンス（fence）」処理を検証する。
+// 復旧の流れ（概略）:
+// 1. 操作権（operation claim）を取得 → 2. 行を RECOVERY_BLOCKED にして新規ツール実行の受付を止める（フェンス）
+// 3. 実行中のツールが無いか確認 → 4. プロビジョナーにランタイムの実態を観測（reconcile）させる
+// 5. 観測結果が「判定あり」（識別できた/競合）ならフェンスを維持、「判定なし」（空/STARTING/UNKNOWN）なら READY に戻す。
+// DB やブローカーはすべて Mockito のモックで、RuntimeBindingRecord の各バージョンをモックの連鎖で表現している。
 class ExternalWorkspaceRecoveryServiceTest {
     private final ManagedWorkspaceRegistry registry = mock(ManagedWorkspaceRegistry.class);
     private final RuntimeBindingRepository bindings = mock(RuntimeBindingRepository.class);
@@ -46,6 +55,9 @@ class ExternalWorkspaceRecoveryServiceTest {
     private final RuntimeBindingRecord binding = mock(RuntimeBindingRecord.class);
     private ExternalWorkspaceRecoveryService service;
 
+    // 【補足】準備: DB 製品名を MySQL と答えるモックの DataSource（H2 だと復旧の情報源として不適格で拒否されるため）。
+    // owner は OWNER 権限、紐付け "binding" は世代 1・バージョン 7・READY で、リース（接続先 URL）と
+    // プロビジョニングの種（seed）が一致している健全な状態にする。ブローカーが返す起動情報には秘密のトークンを含める。
     @BeforeEach
     void setUp() throws Exception {
         Connection connection = mock(Connection.class);
@@ -75,6 +87,7 @@ class ExternalWorkspaceRecoveryServiceTest {
         when(broker.externalRecoveryProviderRequest(binding)).thenReturn(Map.of("boot", Map.of("token", "private-token")));
     }
 
+    // 【補足】READER 権限では復旧候補の一覧すら取得できず、下位のリポジトリやブローカーに一切触れない。
     @Test
     void nonOwnerCannotDiscoverBindings() {
         when(registry.accessOf("tenant", "reader", "workspace")).thenReturn(WorkspaceAccess.READER);
@@ -83,6 +96,8 @@ class ExternalWorkspaceRecoveryServiceTest {
         verifyNoInteractions(bindings, broker, executions);
     }
 
+    // 【補足】リースが無い、または実行中のツールがある場合はスナップショット取得を拒否し、
+    // ブローカーに起動情報（boot。秘密を含む）を問い合わせない。
     @Test
     void missingLeaseAndUnknownExecutionNeverExportBoot() {
         RuntimeLease lease = binding.getLease();
@@ -96,6 +111,9 @@ class ExternalWorkspaceRecoveryServiceTest {
         verifyNoInteractions(broker);
     }
 
+    // 【補足】読み取り専用スナップショットは元の接続先を含むが、JSON 化しても toString() しても秘密トークンを出さない。
+    // スナップショット取得後に紐付けのバージョンが 7 → 8 に変わったら、そのスナップショットでの復旧は拒否され、
+    // ブローカーの復旧処理は呼ばれない（古い情報に基づく復旧の防止）。
     @Test
     void readOnlySnapshotRejectsChangedVersionAndDoesNotSerializeCredentials() throws Exception {
         var snapshot = service.requireSnapshot("tenant", "owner", "workspace", "binding", 1, 7);
@@ -109,12 +127,19 @@ class ExternalWorkspaceRecoveryServiceTest {
                 () -> service.recoverSnapshot("tenant", "owner", "workspace", snapshot));
         // 版本漂移后 recoverSnapshot 在到达宿主前就被 blocked() 拒绝；
         // 但 requireSnapshot 已经向 broker 取过一次只读 boot 回执，不能断言零交互。
+        // （訳）バージョンがずれた後の recoverSnapshot は、ホストに到達する前に blocked() で拒否される。
+        // ただし requireSnapshot が既にブローカーから読み取り専用の boot 応答を 1 回取得しているため、
+        // 「ブローカーとのやり取りがゼロ」とは検証できない（復旧メソッドが呼ばれないことだけを確認する）。
         verify(broker, never()).recoverExternalWorkspaceBinding(
                 org.mockito.ArgumentMatchers.anyString(),
                 org.mockito.ArgumentMatchers.anyLong(),
                 org.mockito.ArgumentMatchers.anyLong());
     }
 
+    // 【補足】フェンスを張った後で「実は直前にツールが受け付けられていた」と判明するケース。
+    // 復旧は失敗するが、張ったフェンスは自分のバージョンに対して補償（READY に戻す CAS）しなければならない。
+    // さもないと健全な紐付けが RECOVERY_BLOCKED のまま残り、そのツールが永遠に完了できなくなる。
+    // claimed（操作権取得後）→ fenced（RECOVERY_BLOCKED）→ restored（READY に戻した行）という状態の連鎖をモックで作る。
     @Test
     void brokerFencesAdmissionBeforeCheckingConcurrentTools() {
         var provisioner = mock(com.alibaba.qwen.code.runtimebroker.RuntimeProvisioner.class);
@@ -128,6 +153,8 @@ class ExternalWorkspaceRecoveryServiceTest {
         when(claimed.getVersion()).thenReturn(8L);
         // 提前取出 binding 的 mock 返回值，避免在 stubbing claimed 时再次触发 binding
         // 的 stubbed 调用，造成 UnfinishedStubbingException。
+        // （訳）binding モックの戻り値を先に取り出しておく。claimed の when(...) 設定の途中で binding の
+        // スタブ呼び出しが走ると、Mockito の UnfinishedStubbingException（スタブ設定の入れ子エラー）になるため。
         var claimedRequest = binding.getRequest();
         var claimedLease = binding.getLease();
         var claimedSeed = binding.getProvisionSeed();
@@ -167,6 +194,8 @@ class ExternalWorkspaceRecoveryServiceTest {
                 org.mockito.ArgumentMatchers.eq(claimedLease), org.mockito.ArgumentMatchers.any())).thenReturn(fenced);
         when(bindings.compareAndSet(claimed, fenced)).thenReturn(fenced);
         // 最后一次读取模拟工具在初始检查与关闭准入之间成功抢先进入。
+        // （訳）3 回目（最後）の読み取りで「実行中あり」を返し、最初の確認から受付停止（フェンス）までの間に
+        // ツールが割り込んで受け付けられた状況を模擬する。
         when(executions.hasActiveByBinding("binding", 1)).thenReturn(false, false, true);
         var nativeBroker = new com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerService(
                 mock(com.alibaba.qwen.code.runtimebroker.HarnessSessionResolver.class), provisioner,
@@ -193,6 +222,7 @@ class ExternalWorkspaceRecoveryServiceTest {
         }
     }
 
+    // 【補足】観測結果が null（何も分からなかった）の場合はフェンスを戻して READY にすることを、共通ヘルパーで確認する。
     @Test
     void anEmptyObservationRestoresTheAttemptsFence() {
         // R4-1: an observation that answers nothing is not a verdict. The
@@ -269,6 +299,9 @@ class ExternalWorkspaceRecoveryServiceTest {
         }
     }
 
+    // 【補足】「判定なし」の観測結果を与えて復旧を実行し、最終状態が READY で、元に戻す CAS が
+    // 最新の操作権更新後の行（renewed, バージョン 10）を基準に行われたことを確認する共通ヘルパー。
+    // バージョンは claimed=8 → fenced=9 → renewed=10 → restored=11 と進む。
     private void assertFenceRestored(
             com.alibaba.qwen.code.runtimebroker.RuntimeObservation observed) {
         var provisioner = mock(com.alibaba.qwen.code.runtimebroker.RuntimeProvisioner.class);
@@ -317,6 +350,7 @@ class ExternalWorkspaceRecoveryServiceTest {
         }
     }
 
+    // 【補足】指定した状態とバージョンを持つ紐付け行のモックを作るヘルパー（他の属性は共通）。
     private RuntimeBindingRecord recoveryRow(RuntimeProvisionRequest request, RuntimeLease lease,
             RuntimeProvisionSeed seed, RuntimeResourceHandle handle,
             RuntimeBindingRecord.State state, long version) {
@@ -334,6 +368,8 @@ class ExternalWorkspaceRecoveryServiceTest {
         return row;
     }
 
+    // 【補足】揮発性の DB（H2 インメモリ等）は再起動で消えるため、復旧の根拠となる台帳として使えない。
+    // コンストラクタの時点で IllegalStateException にする。
     @Test
     void volatileCatalogIsNotARecoverySource() throws Exception {
         when(dataSource.getConnection().getMetaData().getDatabaseProductName()).thenReturn("H2");

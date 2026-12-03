@@ -17,6 +17,18 @@ import {
   type RuntimeHookConfig,
 } from './types.js';
 
+// 【補足】このファイルの役割: HookRunner（hookRunner.ts）の Runtime フック実行部分のうち、
+// フック関数 action(input, { signal, execution }) に渡される「実行コンテキスト（execution）」の配線と、
+// 中断（AbortSignal）済みのときの実行可否を検証する単体テスト。
+// Runtime フックは外部プロセスではなく同一プロセス内の JS 関数（組み込みプラグイン等）として動くフック。
+// 計測用の属性情報（requestAttribution）はユーザーのフックからも見える input には混ぜず、
+// execution 側だけで渡す設計なので、その「漏れていないこと」を重点的に確認している。
+// 関連: hookRunner.ts の executeHookImpl() / executeRuntimeHook() / shouldRunCompletedWriteAfterCancellation()。
+
+// 【補足】テスト用の最小限の Config を作るヘルパー。HookRunner が実際に呼ぶメソッドだけを持つ偽オブジェクトを
+// `as unknown as Config` で Config 型として扱う（TypeScript の構造的型付けを二重キャストで回避するテスト用の常套手段）。
+// isInteractive/isTrustedFolder を true にしているのは、信頼されていないフォルダーではフックがブロックされるため。
+// overrides で個々のメソッドを差し替えられる（Partial<Record<keyof Config, unknown>> は「Config の任意のキーに任意の値」の意味）。
 function makeConfig(
   overrides: Partial<Record<keyof Config, unknown>> = {},
 ): Config {
@@ -39,6 +51,13 @@ function makeConfig(
 }
 
 describe('HookRunner runtime execution context wiring', () => {
+  // 【補足】it.each で PostToolUse / PostToolUseFailure の 2 イベントについて同じ検証を行う（%s にイベント名が入る）。
+  // 検証内容:
+  // 1. requestAttribution で渡した拡張機能の計測情報（extensionFeatures / extensionExecution）が、
+  //    action の第 2 引数 execution に同じオブジェクトとして届くこと。
+  // 2. それらが第 1 引数 input には混入しないこと（input はユーザーのフックにも見えるため、内部計測値を漏らさない）。
+  // 3. 2 回目の呼び出しで requestAttribution を渡さなければ execution.extensionFeatures は undefined になること
+  //    （前回の値が HookRunner 内に残って次の呼び出しへ紛れ込まないこと）。
   it.each([HookEventName.PostToolUse, HookEventName.PostToolUseFailure])(
     'carries features privately for %s without retaining the previous call',
     async (event) => {
@@ -107,6 +126,11 @@ describe('HookRunner runtime execution context wiring', () => {
       ).toBeUndefined();
     },
   );
+
+  // 【補足】execution に「その時点の状態を取りに行く関数」が入っていることを確認する。
+  // getSessionContext() は Config.getBuiltinSessionContext() の戻り値をそのまま返し、
+  // getSetting(section) は Config.getSetting() に委譲され、未知のセクションでは undefined になる。
+  // isSdkMode は boolean であることだけを見る（環境依存の値なので中身は固定しない）。
   it('passes a live execution context to the runtime action', async () => {
     const owner = { sessionId: 'session-execution' };
     const config = makeConfig({ getBuiltinSessionContext: () => owner });
@@ -141,6 +165,11 @@ describe('HookRunner runtime execution context wiring', () => {
     expect(options?.execution?.getSetting('unknownSection')).toBeUndefined();
   });
 
+  // 【補足】親の処理が既に中断（controller.abort()）されていても、runAfterCancellation: 'completed-file-write'
+  // を明示した Runtime フックは、PostToolUse でファイル書き込み（file_write）が完了していれば実行されることを確認する。
+  // 書き込みは既にディスクに反映済みなので、変更記録用のフックがスキップされると記録漏れになるため。
+  // また action 内で options.signal.aborted が false であることも確認している。
+  // 実装は親の中断シグナルを渡さず（タイムアウト用のシグナルだけを使う）、記録処理が即座に打ち切られないようにしている。
   it('starts explicitly opted-in completed-write PostToolUse after parent cancellation', async () => {
     const runner = new HookRunner(makeConfig());
     const action: HookAction = vi.fn(async (_input, options) => {
@@ -184,6 +213,8 @@ describe('HookRunner runtime execution context wiring', () => {
     expect(action).toHaveBeenCalledOnce();
   });
 
+  // 【補足】上のテストの対照ケース。runAfterCancellation を指定していない Runtime フックは、
+  // 同じ入力でも中断済みなら従来どおり実行されず（action が呼ばれず）、success: false の結果になることを確認する。
   it('still skips internal Runtime Hooks without the cancellation capability', async () => {
     const runner = new HookRunner(makeConfig());
     const action: HookAction = vi.fn(async () => undefined);
@@ -223,6 +254,8 @@ describe('HookRunner runtime execution context wiring', () => {
     expect(action).not.toHaveBeenCalled();
   });
 
+  // 【補足】execution.getSetting() が特定のセクション名に限定されず、任意のセクション名をそのまま
+  // Config.getSetting() へ渡して結果を返すこと（単なる委譲であること）を vi.fn のスパイで確認する。
   it('delegates getSetting to Config.getSetting for arbitrary sections', async () => {
     const getSetting = vi.fn((section: string) =>
       section === 'otherSection' ? { nested: false } : undefined,

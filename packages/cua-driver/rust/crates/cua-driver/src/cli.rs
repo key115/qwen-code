@@ -11,27 +11,72 @@
 //!
 //! Cursor-overlay flags (--cursor-theme, --no-overlay, etc.) are consumed by
 //! `CursorConfig::from_args()` and are ignored here.
+//!
+//! 日本語
+//! CLI のサブコマンドを解析して実行するモジュール。
+//!
+//! サブコマンドの振り分け（上流の Swift 版 Cua Driver CLI と同じ構成）:
+//!
+//!   qwen-cua-driver                         → MCP サーバー（既定）
+//!   qwen-cua-driver mcp                     → MCP サーバー（明示指定）
+//!   qwen-cua-driver list-tools              → 全ツールの名前と説明を表示
+//!   qwen-cua-driver describe <tool>         → ツールのスキーマを表示
+//!   qwen-cua-driver call <tool> [json-args] → ツールを呼び出して結果を表示
+//!   qwen-cua-driver <tool> [json-args]      → call の省略形（snake_case のツール名）
+//!
+//! カーソルオーバーレイ用のフラグ（--cursor-theme、--no-overlay など）は
+//! `CursorConfig::from_args()` が処理するので、ここでは無視する。
+//!
+//! 【補足】このファイルの役割:
+//! - `parse_command()` が argv を `Command` 列挙型に変換し、`main.rs` の main() がその値で
+//!   各処理（MCP サーバー起動、デーモン serve、ツール単発呼び出し、設定・更新・診断など）へ振り分ける。
+//! - `finite_*_from_argv()` 群は、`main.rs` の maybe_wrap_finite_command() から呼ばれ、
+//!   テレメトリ（利用統計）用に「どのコマンドが実行されたか」を固定の分類値だけで返す。
+//!   任意の引数値を外部に漏らさないことが設計上の要点。
+//! - 後半の `run_*` 関数群は各サブコマンドの実装本体（デーモンへのソケット接続、
+//!   デーモンの自動起動 `launch_daemon_and_wait`、権限確認、MCP 設定スニペット出力など）。
+//! - Java で例えるなら、`Command` は各サブコマンドのフィールドを持つ sealed クラス階層、
+//!   `match` は網羅性チェック付きの switch に相当する。
 
 use std::process;
 
 /// Which CLI command was requested.
+/// （要求された CLI コマンドの種類）
+///
+/// 【補足】Rust の enum は各バリアントがフィールドを持てる「直和型」で、Java の
+/// sealed interface + record の組み合わせに近い。`parse_command()` が生成し、
+/// `main.rs` の main() が `match` で受けて処理を振り分ける。
 pub enum Command {
     Mcp {
         /// Select an explicit daemon socket/pipe path. Without one, Windows
         /// and Linux own a direct runtime while macOS uses the default app
         /// daemon to preserve TCC attribution.
+        ///
+        /// 日本語
+        /// 接続するデーモンのソケット/名前付きパイプのパスを明示する。未指定なら Windows と
+        /// Linux はこのプロセス内でランタイムを直接持ち、macOS は TCC（プライバシー権限）の
+        /// 帰属先を保つため既定のアプリ側デーモンを使う。
         socket: Option<String>,
         /// Own the runtime in this MCP process. On macOS this is an explicit
         /// TCC-attribution choice; it is mutually exclusive with `--socket`.
+        /// （この MCP プロセス自身がランタイムを持つ。macOS では TCC の帰属先を明示的に
+        /// 選ぶことを意味し、`--socket` とは同時に指定できない）
         direct: bool,
         /// `--claude-code-computer-use-compat`: register the compat
         /// `screenshot` tool (window-scoped, JPEG @ 85%, pid + window_id
         /// both required) instead of the full-featured one. Used when
         /// the MCP server is wired up as `cua-computer-use` in Claude
         /// Code, where this is the documented best-practice install.
+        ///
+        /// 日本語
+        /// 高機能版の代わりに互換版の `screenshot` ツール（ウィンドウ単位、JPEG 品質 85%、
+        /// pid と window_id の両方が必須）を登録する。Claude Code に `cua-computer-use` として
+        /// 組み込む場合に使い、そこではこれが推奨の導入方法として文書化されている。
         claude_code_compat: bool,
         /// Repeatable trusted launch grants for residual standard-mode
         /// boundaries, for example `--grant existing-profile`.
+        /// （standard モードで残る制限を解除するための、起動時に与える信頼済みの許可。
+        /// 複数回指定できる。例: `--grant existing-profile`）
         grants: Vec<String>,
     },
     ListTools,
@@ -43,6 +88,8 @@ pub enum Command {
         /// Override the required daemon socket/pipe path (matches `--socket`
         /// semantics for `serve` / `status` / `stop`). Defaults to
         /// `serve::default_socket_path()` when None.
+        /// （接続先デーモンのソケット/パイプのパスを上書きする。意味は `serve` / `status` /
+        /// `stop` の `--socket` と同じ。None なら `serve::default_socket_path()` を使う）
         socket: Option<String>,
     },
     McpConfig {
@@ -52,25 +99,42 @@ pub enum Command {
         socket: Option<String>,
         /// Immutable agent-authorization mode selected at trusted daemon
         /// startup. This is distinct from the macOS OS-permissions gate.
+        /// （信頼された起動元がデーモン起動時に選ぶ、エージェント認可モード。起動後は変更できない。
+        /// macOS の OS 権限ゲートとは別物）
         permission_mode: Option<String>,
         /// Deliberate unrestricted-mode selector and risk acknowledgement.
+        /// （制限なしモードを意図的に選び、そのリスクを了承したことを示す）
         dangerously_bypass_approvals: bool,
         /// Immutable narrow-only capability manifest selected by the trusted
         /// launcher. Required in bounded mode and optional in other profiles.
+        /// （信頼された起動元が選ぶ、権限を絞る方向にしか働かない能力マニフェスト。起動後は不変。
+        /// bounded モードでは必須、他のプロファイルでは任意）
         capability_manifest: Option<String>,
         /// Deliberate launch-time confirmation that the manifest was reviewed.
+        /// （マニフェストを確認済みであることを起動時に明示的に表明する）
         approve_capability_manifest: bool,
         /// True when `--no-permissions-gate` is on argv.  The env-var
         /// `CUA_DRIVER_RS_PERMISSIONS_GATE=0` short-circuits the gate too
         /// (checked inside the gate itself), so the flag is only one of
         /// two opt-out signals.
+        ///
+        /// 日本語
+        /// argv に `--no-permissions-gate` があれば true。環境変数
+        /// `CUA_DRIVER_RS_PERMISSIONS_GATE=0` でもゲートは省略される（判定はゲート自身の中で行う）
+        /// ため、このフラグは 2 つある無効化手段の片方にすぎない。
         no_permissions_gate: bool,
         /// True when `--claude-code-computer-use-compat` is on argv. The MCP
         /// proxy forwards this flag to a daemon it auto-launches (see
         /// `launch_daemon_and_wait`) so that daemon registers the requested
         /// compatibility surface.
+        ///
+        /// 日本語
+        /// argv に `--claude-code-computer-use-compat` があれば true。MCP プロキシは自動起動する
+        /// デーモンにこのフラグを引き継ぎ（`launch_daemon_and_wait` を参照）、デーモン側でも
+        /// 要求された互換ツール群が登録されるようにする。
         claude_code_compat: bool,
         /// Repeatable trusted launch grants.
+        /// （複数回指定できる、起動時の信頼済み許可）
         grants: Vec<String>,
     },
     Stop {
@@ -86,6 +150,7 @@ pub enum Command {
     },
     /// `qwen-cua-driver sessions list [--json]` — content-free operator view of
     /// the live sessions owned by the selected daemon runtime.
+    /// （選択したデーモンランタイムが持つ稼働中セッションを、中身を含めずに運用者向けに一覧する）
     Sessions {
         json: bool,
         socket: Option<String>,
@@ -108,11 +173,18 @@ pub enum Command {
     /// "did anything change on disk?" question is unambiguous from argv.
     /// Mirror of the `check_for_update` MCP tool — both routes share
     /// `crate::version_check::check_update_state`.
+    ///
+    /// 日本語
+    /// 更新の有無を確認するだけのコマンド。インストールは一切せず、適用は `update --apply` に
+    /// 分けてあるので、argv を見れば「ディスク上で何か変わったか」が一目で分かる。
+    /// MCP ツール `check_for_update` と対になり、両者は
+    /// `crate::version_check::check_update_state` を共有する。
     CheckUpdate {
         json: bool,
         no_cache: bool,
     },
     /// Persist or inspect the stable/nightly release preference.
+    /// （stable / nightly のどちらのリリースを使うかの設定を保存・確認する）
     Channel {
         subcommand: String,
         value: Option<String>,
@@ -125,20 +197,29 @@ pub enum Command {
     /// `qwen-cua-driver permissions status|grant [--json]` — report TCC status
     /// (with source attribution + a live capture probe) or raise the
     /// correctly-attributed grant by launching CuaDriver via LaunchServices.
+    ///
+    /// 日本語
+    /// macOS の TCC 権限の状態（どこに帰属しているかと、実際に画面キャプチャを試した結果）を
+    /// 報告するか、LaunchServices 経由で CuaDriver アプリを起動して正しい帰属先で権限付与を
+    /// 求める。
     Permissions {
         subcommand: String,
         json: bool,
     },
     Config {
         /// `show` | `get` | `set` | `reset` (None → show)
+        /// （サブコマンド。None なら show）
         subcommand: Option<String>,
         /// key arg for `get`/`set`
+        /// （`get`/`set` のキー引数）
         key: Option<String>,
         /// value arg for `set`
+        /// （`set` の値引数）
         value: Option<String>,
         socket: Option<String>,
     },
     /// Content-free telemetry preference, inspection, and installer hooks.
+    /// （内容を含まないテレメトリの有効/無効設定、送信内容の確認、インストーラー用フック）
     Telemetry(TelemetryCommand),
     /// `qwen-cua-driver autostart {enable|disable|status|kick}` —
     /// platform-native auto-start so `qwen-cua-driver serve` comes up on
@@ -146,6 +227,12 @@ pub enum Command {
     /// (lands in Session 1+). macOS / Linux: not yet implemented; the
     /// stub returns a helpful "use install-local.sh --autostart"
     /// message. See `crates/cua-driver/src/autostart.rs`.
+    ///
+    /// 日本語
+    /// OS 標準の自動起動を設定し、ログオンのたびに `qwen-cua-driver serve` が立ち上がるように
+    /// する。Windows では LogonType=Interactive のスケジュールタスク（Session 1 以降で動く）。
+    /// macOS / Linux は未実装で、スタブが「install-local.sh --autostart を使ってほしい」という
+    /// 案内を返す。`crates/cua-driver/src/autostart.rs` を参照。
     Autostart {
         subcommand: String,
     },
@@ -161,6 +248,16 @@ pub enum Command {
     /// Mirrors the existing `dump-docs` shape (read-only inspection
     /// subcommand) and is purely additive: never removes a field,
     /// never renames an existing one.
+    ///
+    /// 日本語
+    /// CLI の外部仕様（サブコマンド、引数、MCP の起動方法、バージョン）を安定した JSON で出力する。
+    ///
+    /// 下流の利用者（Hermes、Claude Code、今後の SDK）が `_CUA_DRIVER_ARGS = ["mcp"]` のような
+    /// 起動引数のハードコードをやめ、正式な起動方法をバイナリ自身から読めるようにするためのもの。
+    /// `schema_version` でマニフェストの形を識別し、利用者は追加的な変更に応じて分岐できる。
+    ///
+    /// 既存の `dump-docs`（読み取り専用の確認用サブコマンド）と同じ位置づけで、変更は追加のみ。
+    /// フィールドの削除や既存フィールドの改名は決して行わない。
     Manifest {
         pretty: bool,
     },
@@ -175,6 +272,15 @@ pub enum Command {
     /// GitHub, places it under `<HomeDir>/skills/cua-driver/`, and
     /// symlinks into each detected agent's `skills/` dir. See
     /// `crates/cua-driver/src/skills.rs`.
+    ///
+    /// 日本語
+    /// エージェント向けスキルパックの管理。ユーザーが qwen-cua-driver のスキルパックを各エージェント
+    /// （Claude Code / Codex / Prime Agent / OpenClaw / OpenCode）のディレクトリに導入・更新する
+    /// 唯一の手段で、インストールスクリプトが ~/.claude/skills/ などを直接触ることはない。
+    /// `install` はバージョンに対応するリリース資産（`cua-driver-rs-v<v>-skills.tar.gz`。固定 URL
+    /// との後方互換のため資産名には旧来の `-rs` が残る）を GitHub から取得し、
+    /// `<HomeDir>/skills/cua-driver/` に配置して、検出した各エージェントの `skills/` ディレクトリへ
+    /// シンボリックリンクを張る。`crates/cua-driver/src/skills.rs` を参照。
     Skills {
         subcommand: String,
         flags: Vec<String>,
@@ -182,11 +288,18 @@ pub enum Command {
     /// Trusted local cursor-theme authoring and installation workflow. The
     /// actual parser/compiler is a separate short-lived executable so Lottie,
     /// ZIP, and JSON are not linked into the privileged daemon.
+    ///
+    /// 日本語
+    /// ローカルでカーソルテーマを作成・インストールするための信頼済みワークフロー。実際の解析・
+    /// コンパイルは短時間だけ動く別の実行ファイルが行い、Lottie・ZIP・JSON の処理コードを
+    /// 権限を持つデーモンに組み込まないようにしている（攻撃対象面を減らすため）。
     CursorTheme {
         args: Vec<String>,
     },
 }
 
+// 【補足】`qwen-cua-driver telemetry <サブコマンド>` の種類。main.rs の
+// run_telemetry_command() が受け取り、telemetry.rs の各関数に振り分ける。
 pub enum TelemetryCommand {
     InstallEvent,
     Enable,
@@ -198,6 +311,13 @@ pub enum TelemetryCommand {
 
 /// Flags whose next token is a value (not a subcommand).
 /// We skip both the flag and its value when scanning for the subcommand.
+///
+/// 日本語
+/// 次のトークンを値として取るフラグ（その値はサブコマンドではない）。
+/// サブコマンドを探すときは、フラグとその値の両方を読み飛ばす。
+///
+/// 【補足】ここに無い値付きフラグを追加すると、その値がサブコマンドやツール名と誤認される
+/// （例: `--foo bar list-tools` の bar がツール名扱いになる）。新しい値付きフラグは必ずここに足す。
 const VALUE_FLAGS: &[&str] = &[
     "--cursor-theme",
     "--cursor-reduced-motion",
@@ -223,6 +343,8 @@ const VALUE_FLAGS: &[&str] = &[
     // Experimental PiP preview — value flag for the optional geometry
     // override (--experimental-pip itself is a bare flag and doesn't
     // need to be listed here).
+    // 実験的な PiP（ピクチャー・イン・ピクチャー）プレビューの、任意の位置・サイズ上書き用の値付きフラグ
+    // （--experimental-pip 自体は値を取らないので、ここに並べる必要はない）。
     "--experimental-pip-geometry",
 ];
 
@@ -231,6 +353,12 @@ const VALUE_FLAGS: &[&str] = &[
 /// client inherits the already-fixed profile through `--socket`. Silently
 /// consuming these flags on `mcp` would leave the default profile active while
 /// telling the operator nothing.
+///
+/// 日本語
+/// 認可の選択フラグは、信頼されたデーモンの起動時にだけ与える入力である。直接実行の MCP は
+/// 同等の環境変数を受け付け、デーモン経由の MCP クライアントは `--socket` 先で既に確定した
+/// プロファイルを引き継ぐ。`mcp` でこれらを黙って読み捨てると、既定のプロファイルのまま動くのに
+/// 運用者には何も伝わらない（だから検出してエラーにする）。
 const SERVE_ONLY_AUTHORIZATION_FLAGS: &[&str] = &[
     "--permission-mode",
     "--capability-manifest",
@@ -241,6 +369,8 @@ const SERVE_ONLY_AUTHORIZATION_FLAGS: &[&str] = &[
     "--no-permissions-gate",
 ];
 
+// 【補足】argv に serve 専用の認可フラグ（`--flag` 形式または `--flag=値` 形式）が含まれていれば、
+// 最初に見つかったフラグ名を返す。parse_command() の `mcp` 分岐でエラー表示に使う。
 fn serve_only_authorization_flag(args: &[String]) -> Option<&'static str> {
     SERVE_ONLY_AUTHORIZATION_FLAGS.iter().copied().find(|flag| {
         args.iter().any(|arg| {
@@ -255,11 +385,22 @@ fn serve_only_authorization_flag(args: &[String]) -> Option<&'static str> {
 /// Classify the requested finite command without parsing its arguments. The
 /// parent process uses this before `parse_command` so invalid JSON and other
 /// parser exits are still observed as completed failures.
+///
+/// 日本語
+/// 要求された「終了するコマンド」（常駐しないコマンド）を、引数を解析せずに分類する。
+/// 親プロセスは `parse_command` より前にこれを呼ぶので、JSON 不正などパーサー内での終了も
+/// 「完了した失敗」として観測できる。
+///
+/// 【補足】main.rs の maybe_wrap_finite_command() から呼ばれる。None を返すと
+/// （mcp / serve のような常駐系、--help/--version、telemetry 自体）テレメトリ用の子プロセス
+/// ラップは行われない。
 pub fn finite_command_name_from_argv() -> Option<&'static str> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     finite_command_name_from_args(&args)
 }
 
+// 【補足】argv からフラグ（と VALUE_FLAGS の値）を除いた位置引数だけを順に返す。
+// parse_command() 内の同等ループと同じ規則で、テレメトリ用の分類関数が共有する。
 fn positional_args(args: &[String]) -> Vec<&str> {
     let mut positionals = Vec::new();
     let mut index = 0;
@@ -277,6 +418,8 @@ fn positional_args(args: &[String]) -> Vec<&str> {
     positionals
 }
 
+// 【補足】戻り値は `&'static str`（プログラム中に埋め込まれた固定文字列）なので、ユーザー入力が
+// そのままテレメトリに流れることはない。未知の先頭引数は暗黙の call（ツール呼び出し）とみなす。
 fn finite_command_name_from_args(args: &[String]) -> Option<&'static str> {
     if args
         .iter()
@@ -314,6 +457,8 @@ fn finite_command_name_from_args(args: &[String]) -> Option<&'static str> {
 
 /// Return the candidate tool for a finite `call` command. The telemetry layer
 /// maps this through its fixed registry allowlist before anything is emitted.
+/// （終了するコマンドが `call` のとき、対象ツール名の候補を返す。テレメトリ層は送信前に
+/// 固定のツール登録一覧（許可リスト）と照合するので、任意の文字列がそのまま送られることはない）
 pub fn finite_tool_name_from_argv() -> Option<String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     finite_tool_name_from_args(&args)
@@ -322,11 +467,19 @@ pub fn finite_tool_name_from_argv() -> Option<String> {
 /// Return whether a finite `call` targets a fixed computer-action category.
 /// JSON is inspected only long enough to classify the closed `page.action`
 /// vocabulary and is never retained or passed to telemetry.
+///
+/// 日本語
+/// 終了する `call` が、固定の「コンピューター操作」カテゴリ（クリックや入力など）に当たるかを返す。
+/// JSON は閉じた語彙である `page.action` を分類するのに必要な間だけ調べ、保持したり
+/// テレメトリに渡したりすることはない。
 pub fn finite_computer_action_from_argv() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
     finite_computer_action_from_args(&args)
 }
 
+// 【補足】`call <tool> <json>` と省略形 `<tool> <json>` の両方から JSON 引数を取り出し、
+// cua_driver_core の tool_operation() / is_computer_action() に判定を委ねる。
+// スライスパターン `["call", _, json, ..]` は「先頭が "call" で 3 要素以上」に一致する Rust の構文。
 fn finite_computer_action_from_args(args: &[String]) -> bool {
     let Some(tool_name) = finite_tool_name_from_args(args) else {
         return false;
@@ -344,6 +497,13 @@ fn finite_computer_action_from_args(args: &[String]) -> bool {
 /// Return the bounded sub-operation for a finite command. This classifier
 /// reads only the command verb, a reviewed subcommand, and the presence of
 /// `--apply`; arbitrary values never leave this function.
+///
+/// 日本語
+/// 終了するコマンドについて、範囲の決まったサブ操作名を返す。この分類は、コマンド名、
+/// 確認済みのサブコマンド、`--apply` の有無だけを読み、任意の値はこの関数の外に出ない。
+///
+/// 【補足】未知のサブコマンドはすべて "other"、サブ操作を持たないコマンドは "not_applicable" に
+/// まとめる。サブコマンド省略時の既定値（例: recording → status）は parse_command() の既定と合わせてある。
 pub fn finite_operation_from_argv() -> &'static str {
     let args: Vec<String> = std::env::args().skip(1).collect();
     finite_operation_from_args(&args)
@@ -405,6 +565,8 @@ fn finite_operation_from_args(args: &[String]) -> &'static str {
 
 /// Return the configured MCP client as a closed category. Raw `--client`
 /// values are mapped to `other` before the detached worker is spawned.
+/// （設定対象の MCP クライアントを閉じたカテゴリで返す。`--client` の生の値は、独立した
+/// 送信ワーカーを起動する前に、既知の名前以外を `other` へ変換する）
 pub fn finite_client_kind_from_argv() -> &'static str {
     let args: Vec<String> = std::env::args().skip(1).collect();
     finite_client_kind_from_args(&args)
@@ -453,6 +615,17 @@ fn finite_tool_name_from_args(args: &[String]) -> Option<String> {
 /// Parse the first non-flag positional argument from argv to determine which
 /// subcommand to run.  Cursor-overlay flags are consumed by `CursorConfig`
 /// independently; we only care about the first non-`--` arg here.
+///
+/// 日本語
+/// argv から最初のフラグでない位置引数を取り出し、どのサブコマンドを実行するかを決める。
+/// カーソルオーバーレイ用のフラグは `CursorConfig` が別途処理するので、ここでは `--` で始まらない
+/// 最初の引数だけを見る。
+///
+/// 【補足】main.rs の main() から呼ばれる。処理の流れ:
+/// 1. --version / --help を最優先で処理して即終了する。
+/// 2. --socket など必要な名前付きフラグの値を集める。
+/// 3. フラグを除いた位置引数を作り、先頭でサブコマンドを判定して `Command` を組み立てる。
+/// 4. 引数エラーはここで標準エラーにメッセージを出して `process::exit` する（Result は返さない）。
 pub fn parse_command() -> Command {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli_name = crate::bundle::cli_name();
@@ -641,6 +814,8 @@ pub fn parse_command() -> Command {
     // `--embedded` / `--host-bundle-id` export to the environment rather
     // than threading through `Command`: all consumers read
     // `cua_driver_core::embedded_mode()` and children inherit the mode.
+    // `--embedded` と `--host-bundle-id` は `Command` に通さず環境変数に書き出す。
+    // 利用側はすべて `cua_driver_core::embedded_mode()` を読み、子プロセスもこのモードを引き継ぐ。
     if args.iter().any(|a| a == "--embedded") {
         std::env::set_var(cua_driver_core::EMBEDDED_ENV, "1");
     }
@@ -651,6 +826,10 @@ pub fn parse_command() -> Command {
     // dedicated inherited stdin pipe and shuts down on EOF. The core helper
     // additionally requires embedded mode, so this can never reinterpret an
     // ordinary MCP proxy's JSON-RPC stdin.
+    // ホスト（組み込み元）とデーモンの寿命を結び付ける内部的な取り決め。デーモンは引き継いだ専用の
+    // 標準入力パイプを読み、EOF（ホスト側が閉じた/終了した）で終了する。core 側の処理は
+    // embedded モードであることも条件にしているので、通常の MCP プロキシの JSON-RPC 用標準入力を
+    // 誤ってこの用途と解釈することはない。
     if args.iter().any(|a| a == "--parent-liveness-stdio") {
         std::env::set_var(cua_driver_core::PARENT_LIVENESS_STDIN_ENV, "1");
     }
@@ -662,17 +841,17 @@ pub fn parse_command() -> Command {
     while i < args.len() {
         let a = args[i].as_str();
         if VALUE_FLAGS.contains(&a) {
-            i += 2; // skip flag + value
-                    // フラグと値の両方を読み飛ばす。
+            i += 2; // skip flag + value （フラグと値の両方を読み飛ばす）
         } else if a.starts_with('-') {
-            i += 1; // skip bare flag
-                    // 値を取らないフラグを読み飛ばす。
+            i += 1; // skip bare flag （値を取らないフラグを読み飛ばす）
         } else {
             positionals.push(a);
             i += 1;
         }
     }
 
+    // 【補足】MCP 起動（引数なし or `mcp`）に serve 専用の認可フラグが付いていたら、黙って無視せず
+    // 終了コード 64（EX_USAGE: 使い方の誤り）で止める。理由は SERVE_ONLY_AUTHORIZATION_FLAGS の説明を参照。
     if matches!(positionals.first().copied(), None | Some("mcp")) {
         if let Some(flag) = serve_only_authorization_flag(&args) {
             eprintln!("qwen-cua-driver mcp does not accept {flag}; authorization flags belong to `qwen-cua-driver serve`.");
@@ -753,12 +932,15 @@ pub fn parse_command() -> Command {
                 .iter()
                 .any(|a| a == "--approve-capability-manifest" || a == "--approve-session-policy"),
             // Bare flag — present anywhere on argv counts as "skip the gate".
+            // 値を取らないフラグで、argv のどこにあっても「ゲートを省略する」とみなす。
             no_permissions_gate: args.iter().any(|a| a == "--no-permissions-gate"),
             claude_code_compat,
             grants,
         },
         Some("stop") => Command::Stop { socket },
         Some("revoke") => {
+            // 【補足】`all == approval_session.is_some()` は「両方指定」か「両方未指定」のときに真になる。
+            // --session と --all のちょうど片方だけを要求するための排他チェック。
             let all = args.iter().any(|a| a == "--all");
             if all == approval_session.is_some() {
                 eprintln!("revoke requires exactly one of --session <id> or --all");
@@ -969,6 +1151,8 @@ pub fn parse_command() -> Command {
             Command::Skills { subcommand, flags }
         }
         Some("cursor-theme") => {
+            // 【補足】cursor-theme は独自の引数体系（--output など）を持つ別実行ファイルに処理を任せるため、
+            // フラグを除いた位置引数ではなく、元の argv の "cursor-theme" より後ろを丸ごと渡す。
             let index = args
                 .iter()
                 .position(|value| value == "cursor-theme")
@@ -1017,6 +1201,7 @@ pub fn parse_command() -> Command {
 }
 
 /// Return the value of `--flag value` from argv, or `None`.
+/// （argv から `--flag value` の値を返す。無ければ `None`。同じフラグが複数あれば最初の値）
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1034,6 +1219,9 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
+// 【補足】新名フラグ（preferred）と非推奨の旧名フラグ（deprecated）の両方を受け付ける。
+// 両方が異なる値で指定されたら曖昧なので終了コード 64 で止め、それ以外は新名を優先して返す。
+// 例: --capability-manifest と旧名 --session-policy。
 fn aliased_flag_value(args: &[String], preferred: &str, deprecated: &str) -> Option<String> {
     let preferred_value = flag_value(args, preferred);
     let deprecated_value = flag_value(args, deprecated);
@@ -1048,6 +1236,7 @@ fn aliased_flag_value(args: &[String], preferred: &str, deprecated: &str) -> Opt
 }
 
 /// Return every value of a repeatable `--flag value` or `--flag=value`.
+/// （複数回指定できる `--flag value` / `--flag=value` の値をすべて返す。`--grant` で使う）
 fn flag_values(args: &[String], flag: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut index = 0;
@@ -1072,6 +1261,10 @@ fn flag_values(args: &[String], flag: &str) -> Vec<String> {
 }
 
 /// Print all tools in the registry, one per line: `name: first sentence`.
+/// （登録済みの全ツールを 1 行 1 件、`名前: 説明の最初の 1 文` の形式で表示する）
+///
+/// 【補足】`tools_list` は MCP の tools/list 応答と同じ形の JSON（`{"tools":[{name, description, ...}]}`）。
+/// main.rs の `Command::ListTools` 分岐から呼ばれる。
 pub fn run_list_tools(tools_list: &serde_json::Value) {
     // Sort alphabetically by name to match Swift's
     // `ListToolsCommand.run()` `tools.sorted(by: { $0.name < $1.name })`.
@@ -1102,6 +1295,8 @@ pub fn run_list_tools(tools_list: &serde_json::Value) {
 
 /// Print a tool's full description and JSON input schema.
 /// Exits 64 (EX_USAGE) if the tool is unknown.
+/// （ツールの説明全文と JSON 入力スキーマを表示する。未知のツールなら利用可能な一覧を出して
+/// 終了コード 64（EX_USAGE）で終了する）
 pub fn run_describe(tools_list: &serde_json::Value, name: &str) {
     let tools = tools_list
         .get("tools")
@@ -1162,6 +1357,20 @@ pub fn run_describe(tools_list: &serde_json::Value, name: &str) {
 /// Mirror of Swift `MCPCommand.launchDaemonViaOpen` +
 /// `waitForDaemon`. Split into one Rust function because we don't
 /// need the post-launch probe separation Swift has.
+///
+/// 日本語
+/// リリース版またはローカル版のアプリを LaunchServices 経由で起動し、デーモンが対応する
+/// TCC の識別情報と名前空間を使うようにする。デーモンを `LaunchServices` の下で起動し
+/// （アプリバンドルの TCC 帰属を引き継ぐため）、その後最大 `timeout_secs` 秒ソケットを
+/// ポーリングする。`open` が失敗した場合やデーモンが立ち上がらなかった場合は、診断メッセージ付きの
+/// Err を返す。
+///
+/// Swift の `MCPCommand.launchDaemonViaOpen` + `waitForDaemon` に相当する。Swift のように
+/// 起動後の確認処理を分ける必要がないので、Rust では 1 つの関数にまとめている。
+///
+/// 【注意: 実装との差異】この説明は内容から見て下の `launch_daemon_and_wait()` のためのもので、
+/// 直後の `LaunchDaemonErrorKind` の説明ではない（位置がずれている）。また 2 文目の冒頭は
+/// 文が途中から始まっており、編集の名残と思われる。
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchDaemonErrorKind {
@@ -1186,6 +1395,10 @@ impl std::fmt::Display for LaunchDaemonError {
 #[cfg(target_os = "macos")]
 impl std::error::Error for LaunchDaemonError {}
 
+// 【補足】自プロセスの argv から、ネイティブ UI（カーソルオーバーレイ、PiP プレビュー）に関わる
+// フラグだけを抜き出す。launch_daemon_and_wait() が `open ... --args serve` に付け足し、
+// MCP 側で指定した UI 設定を自動起動するデーモンへ引き継ぐために使う。
+// `#[cfg(any(target_os = "macos", test))]` は「macOS 向けビルドかテスト時だけコンパイルする」という条件付きコンパイル。
 #[cfg(any(target_os = "macos", test))]
 fn native_ui_args(args: impl Iterator<Item = String>) -> Vec<String> {
     let mut args = args;
@@ -1224,6 +1437,11 @@ pub fn launch_daemon_and_wait(
     // user-supplied path that never comes up. Only added when the path
     // actually differs from the default, so the common case keeps the
     // shorter `open` argv (and matches Swift's invocation byte-for-byte).
+    // 呼び出し元が `qwen-cua-driver mcp --socket /path` で既定以外のソケットを指定した場合は、
+    // 起動し直すデーモンにも `--socket <path>` を渡す。これがないとデーモンは
+    // `default_socket_path()` で待ち受け、プロキシはユーザー指定のパスに現れないデーモンを
+    // 永遠に待ち続けてしまう。既定と異なる場合だけ追加するので、通常は `open` の引数が短いまま
+    // （Swift 版の呼び出しとバイト単位で一致する）。
     let pass_socket = socket_path != crate::serve::default_socket_path();
     let app_name = crate::bundle::app_name();
     let app_path = crate::bundle::app_bundle_path();
@@ -1243,6 +1461,14 @@ pub fn launch_daemon_and_wait(
     // re-introduced the proxy path would not honour it. This makes the flag
     // travel end-to-end. Only honoured on a freshly-launched daemon — a
     // pre-existing daemon keeps whatever surface it launched with.
+    // Claude Code 互換フラグをデーモンまで通す。以前はこれがなく、プロキシが起動したデーモンは
+    // 常に build_macos_registry() を（compat=false 固定で）呼んでいたため、
+    // `qwen-cua-driver mcp --claude-code-computer-use-compat` のフラグはプロキシ経路
+    // （インストール済みバンドルで実際に使われる経路）で黙って失われていた。現状は表に出ない問題で、
+    // 互換版 screenshot ツールは #1692 で削除済みのため `register_all(compat)` はフラグを無視し、
+    // どちらでも提供されるツール群は同じ。ただしフラグがデーモンに届いていなかったので、互換モード
+    // 限定のツールが再導入されるとプロキシ経路では反映されない。この処理でフラグが端から端まで
+    // 届くようにする。反映されるのは新しく起動したデーモンだけで、既存のデーモンは起動時の構成のまま。
     if claude_code_compat {
         open_args.push("--claude-code-computer-use-compat");
     }
@@ -1262,6 +1488,10 @@ pub fn launch_daemon_and_wait(
         // daemon up. `-g` keeps the new instance backgrounded —
         // LSUIElement=true in Info.plist already does this but the
         // flag makes it explicit and matches Swift's invocation.
+        // `-n` は新しいインスタンスを強制する。前回の MCP セッションから QwenCuaDriver.app が
+        // 動いている可能性があり、`-n` がないと `open -a` は既存のものを再利用して `--args serve` を
+        // 捨ててしまい、デーモンが起動しない。`-g` は新しいインスタンスをバックグラウンドのままにする。
+        // Info.plist の LSUIElement=true で既にそうなるが、フラグで明示し Swift 版の呼び出しとそろえる。
         .args(&open_args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1290,6 +1520,8 @@ pub fn launch_daemon_and_wait(
 
     // Poll the UDS until the daemon answers a probe or we time out.
     // 100ms tick matches Swift's `usleep(100_000)`.
+    // デーモンが確認要求に応答するか、タイムアウトするまで UDS（Unix ドメインソケット）をポーリングする。
+    // 100ms 間隔は Swift 版の `usleep(100_000)` と同じ。
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     while Instant::now() < deadline {
         if crate::serve::is_daemon_listening(socket_path) {
@@ -1312,9 +1544,16 @@ pub fn launch_daemon_and_wait(
 /// `open` if needed), then `crate::proxy::run_proxy` against its
 /// socket. Builds its own tokio runtime — same shape as the other
 /// `run_*` helpers in this file that own their event loop.
+///
+/// 日本語
+/// MCP をプロキシ経由で動かす。デーモンが起動していることを確認し（必要なら `open` で起動）、
+/// そのソケットに対して `crate::proxy::run_proxy` を実行する。このファイルの他の `run_*` と同様、
+/// 自前の tokio ランタイム（非同期処理の実行基盤）を作る。
+///
+/// 【注意: 実装との差異】この説明は下の `run_mcp_via_daemon_proxy()` のためのもので、直後の
+/// `McpDaemonStartup`（デーモン起動結果の分類。テレメトリ用）の説明ではない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Some outcomes are platform-specific.
-                    // プラットフォーム固有の結果もある。
+#[allow(dead_code)] // Some outcomes are platform-specific. （プラットフォーム固有の結果もある）
 pub enum McpDaemonStartup {
     AlreadyRunning,
     Launched,
@@ -1337,6 +1576,15 @@ impl McpDaemonStartup {
     }
 }
 
+// 【補足】main.rs の `Command::Mcp` 分岐から呼ばれる（macOS 既定、または --socket 指定時）。
+// `on_startup` はデーモンの起動結果を一度だけ受け取るコールバック（Java の Consumer に近い）で、
+// 第 2 引数は「プロキシに進めたか」。`Option` に入れて `take()` することで、どの経路でも
+// 最大 1 回しか呼ばれないことを型で保証している（FnOnce は 1 回しか呼べないクロージャ型）。
+// 処理の流れ:
+// 1. 既にデーモンが待ち受けていれば、それに接続する（ただし --grant は新規起動時にしか効かないのでエラー）。
+// 2. 待ち受けていなければ、embedded モードではエラー（ホストの TCC 識別を奪わないため）。
+// 3. macOS なら launch_daemon_and_wait() でアプリ経由のデーモンを起動、他 OS ではエラーで案内を出す。
+// 4. tokio ランタイム上で proxy::run_proxy() を動かし、stdio の MCP をソケットへ中継する。
 pub fn run_mcp_via_daemon_proxy<F>(
     socket: Option<String>,
     claude_code_compat: bool,
@@ -1350,6 +1598,9 @@ where
     // The UIAccess helper is a daemon-internal privilege boundary. Public MCP
     // clients always enter through the canonical service authorization path;
     // they must never select the helper merely because its pipe exists.
+    // UIAccess ヘルパー（Windows の UI 操作用の特権プロセス）は、デーモン内部の権限境界である。
+    // 公開の MCP クライアントは常に正規のサービス認可経路から入り、パイプが存在するというだけで
+    // ヘルパーを選んではならない（だから既定のソケットパスだけを使う）。
     let socket_path = socket.unwrap_or_else(crate::serve::default_socket_path);
 
     let already_running = crate::serve::is_daemon_listening(&socket_path);
@@ -1365,6 +1616,7 @@ where
     if !already_running {
         // Never replace an embedded host's TCC identity by launching the
         // standalone QwenCuaDriver.app daemon.
+        // 単体の QwenCuaDriver.app デーモンを起動して、組み込み元ホストの TCC 識別を置き換えることは決してしない。
         if cua_driver_core::embedded_mode() {
             if let Some(on_startup) = on_startup.take() {
                 on_startup(McpDaemonStartup::Unreachable, false);
@@ -1411,6 +1663,9 @@ where
         // mechanism to spawn a daemon attributed to the user's
         // interactive session. The caller is expected to have one running
         // already (e.g. via `qwen-cua-driver autostart enable && kick` on Windows).
+        // Linux / Windows には、ユーザーの対話セッションに帰属するデーモンを起動する
+        // `open -a QwenCuaDriver` に相当する仕組みがない。呼び出し側で事前にデーモンを動かしておく
+        // 前提である（例: Windows なら `qwen-cua-driver autostart enable && kick`）。
         #[cfg(not(target_os = "macos"))]
         {
             if let Some(on_startup) = on_startup.take() {
@@ -1447,6 +1702,17 @@ where
 /// binary itself.
 ///
 /// Mirrors the read-only inspection shape of `dump-docs` and `mcp-config`.
+///
+/// 日本語
+/// qwen-cua-driver CLI の外部仕様（サブコマンド、その引数、正式な MCP 起動方法、バージョン）を、
+/// 安定した機械可読の JSON で出力する。
+///
+/// 形式は追加のみで変化し、互換性を壊す変更のときだけ `schema_version` を上げる。新しい
+/// フィールドは番号を上げずに追加される。下流の利用者（Hermes、Claude Code、今後の SDK）が
+/// ハードコードした `_CUA_DRIVER_ARGS = ["mcp"]` をやめ、正式な起動方法をバイナリ自身から
+/// 読めるようにするためのもの。
+///
+/// `dump-docs` や `mcp-config` と同じく、読み取り専用の確認用コマンドの形をとる。
 pub fn run_manifest(pretty: bool) {
     let manifest = build_manifest();
     let out = if pretty {
@@ -1460,6 +1726,8 @@ pub fn run_manifest(pretty: bool) {
 /// Build the JSON manifest document. Pure function — surfaced separately
 /// from `run_manifest` so tests can introspect the shape without going
 /// through stdout.
+/// （マニフェストの JSON 文書を組み立てる。副作用のない純粋関数で、テストが標準出力を経由せずに
+/// 形を検査できるよう `run_manifest` から分けてある）
 pub fn build_manifest() -> serde_json::Value {
     // Resolve the binary path the way `run_mcp_config` already does so the
     // emitted `mcp_invocation.command` is the actually-runnable path, not
@@ -1633,6 +1901,16 @@ pub fn build_manifest() -> serde_json::Value {
 /// `--client <name>` selects one of: claude, codex, cursor, hermes,
 /// antigravity, openclaw, opencode, pi, prime-agent, qwen, droid, zcode.
 /// Omit for the generic JSON snippet.
+///
+/// 日本語
+/// クライアント別の接続手順（対応していれば MCP 設定）を表示する。
+///
+/// `--client <name>` で claude、codex、cursor、hermes、antigravity、openclaw、opencode、pi、
+/// prime-agent、qwen、droid、zcode のいずれかを選ぶ。省略すると汎用の JSON 断片を出す。
+///
+/// 【補足】ここは設定を「表示する」だけで、各クライアントの設定ファイルを書き換えはしない。
+/// ユーザーが出力されたコマンドを実行するか、JSON を貼り付けて登録する。どの例でも MCP の
+/// 起動コマンドは `<このバイナリの絶対パス> mcp` になる。
 pub fn run_mcp_config(client: Option<&str>) {
     let binary = std::env::current_exe()
         .ok()
@@ -1688,6 +1966,32 @@ pub fn run_mcp_config(client: Option<&str>) {
             //
             // Forward slashes in the binary path because Windows accepts
             // them and avoid backslash-soup inside the JSON literal.
+            //
+            // 日本語
+            // Claude Code では MCP サーバーを `cua-computer-use` という名前で登録する。素の
+            // "computer-use" は予約済みなので、外部の stdio 登録には別のキーを使う。
+            // `--scope user` を付けてエントリを `~/.claude.json` に入れ、カレントディレクトリに
+            // 関係なくすべての Claude Code セッションから見えるようにする。付けないと `claude mcp add`
+            // はプロジェクト単位の設定（`<cwd>/.claude.json`）に書き込み、「登録したのに Claude Code
+            // から見えない」という、ユーザーがよく遭遇する混乱の原因になる。
+            //
+            // `--claude-code-computer-use-compat` フラグは出力しない。このフラグが制御していた唯一の
+            // ツール（互換版 screenshot）は #1692 で削除され、現在はどの経路でも効果がない。付けると
+            // 実際のセッションで Claude Code のツール索引処理が混乱したため、外して `--client codex`
+            // や `--client cursor` などと同じ登録形にそろえた。
+            //
+            // なぜ `add -- BIN --flag` ではなく `add-json` を使うのか。PowerShell のネイティブコマンド
+            // 引数パーサーは単独の `--` の後ろにある長いフラグを壊すので、正式な
+            // `claude mcp add NAME -- BIN mcp --extra-flag` 形式は Windows で "unknown option …" の
+            // エラーになる。`add-json` は設定全体を 1 つの JSON 文字列で受け取るため、この問題を避けられる。
+            //
+            // なぜ JSON リテラルのエスケープを OS ごとに変えるのか。PowerShell 5.1 は PS → exe の
+            // 境界を越えるとき、単一引用符リテラル内の `"` をバックスラッシュでエスケープしていないと
+            // 取り除いてしまう。bash 形式では生の引用符のままにする。2 つのエスケープ方法は両立しない
+            // （それぞれを他方のシェルに流して確認済み）ので、ホストごとに出し分ける。
+            //
+            // バイナリのパスをスラッシュ区切りにするのは、Windows でも受け付けられ、JSON リテラル内が
+            // バックスラッシュだらけになるのを避けられるから。
             let normalised = binary.replace('\\', "/");
             let cfg = serde_json::json!({
                 "command": normalised,
@@ -1769,11 +2073,34 @@ pub fn run_mcp_config(client: Option<&str>) {
             // The `gemini` client alias points at the same instructions
             // so anyone with old muscle memory typing `--client gemini`
             // gets the right (forward-compatible) config.
+            //
+            // 日本語
+            // Google Antigravity CLI（`agy` バイナリ。2026 年 5 月時点で Gemini CLI の後継。
+            // developers.googleblog.com の移行告知によると、一般向けの Gemini CLI サポートは
+            // 2026-06-18 に終了）には `agy mcp add` サブコマンドがなく、MCP サーバーは JSON を直接
+            // 編集して登録する。Antigravity CLI と Antigravity IDE はどちらも同じ mcp_config.json を読む:
+            //
+            //   Unix:    ~/.gemini/config/mcp_config.json
+            //   Windows: %USERPROFILE%\.gemini\config\mcp_config.json
+            //
+            // （Antigravity は旧 Gemini CLI のインストール先 `.gemini` ディレクトリ構成を意図的に
+            // 引き継いでおり、同じ設定がそのまま使える。）CLI 専用の
+            // ~/.gemini/antigravity-cli/mcp_config.json があれば CLI ではそちらが優先されるが、
+            // IDE からも同じサーバーが見えるよう共有パスに登録する。
+            //
+            // 編集後の再読み込み: `agy` を再起動する（Antigravity CLI にはセッション中に設定を
+            // 再読み込みする仕組みがない）。
+            //
+            // `gemini` という別名も同じ案内を指すので、習慣で `--client gemini` と打っても
+            // 正しい（今後も使える）設定が得られる。
             let normalised = binary.replace('\\', "/");
             // Emit the full mcp_config.json envelope so the user can paste
             // it verbatim into a fresh file (or merge under "mcpServers" in
             // an existing one). Single pretty-printed JSON object keeps
             // both shapes — full file and merge fragment — useful.
+            // mcp_config.json 全体の形で出力し、新規ファイルにそのまま貼るか、既存ファイルなら
+            // "mcpServers" の下にマージできるようにする。整形済みの 1 つの JSON オブジェクトなら、
+            // ファイル全体としてもマージ用の断片としても使える。
             let full = serde_json::json!({
                 "mcpServers": {
                     "cua-driver": {
@@ -1825,12 +2152,19 @@ pub fn run_mcp_config(client: Option<&str>) {
             // Config: ~/.qwen/settings.json (user) or .qwen/settings.json
             // (project), top-level "mcpServers" keyed by name. It also ships a
             // CLI: `qwen mcp add <name> <command> [args...]`.
+            // Qwen Code（Alibaba のオープンソースのコーディング CLI。Gemini CLI からのフォーク）。
+            // 設定は ~/.qwen/settings.json（ユーザー）または .qwen/settings.json（プロジェクト）の
+            // トップレベル "mcpServers" に名前をキーとして書く。CLI の
+            // `qwen mcp add <name> <command> [args...]` も用意されている。
             println!("qwen mcp add qwen-cua-driver {binary} mcp");
         }
         Some("droid") | Some("factory") => {
             // Factory Droid CLI. Config: ~/.factory/mcp.json (user) or
             // .factory/mcp.json (folder/project), top-level "mcpServers" with
             // "type":"stdio". The CLI takes command+args as one quoted string.
+            // Factory Droid CLI。設定は ~/.factory/mcp.json（ユーザー）または .factory/mcp.json
+            // （フォルダ/プロジェクト）のトップレベル "mcpServers" に "type":"stdio" で書く。
+            // CLI はコマンドと引数を引用符で囲んだ 1 つの文字列として受け取る。
             println!("droid mcp add qwen-cua-driver \"{binary} mcp\"");
         }
         Some("zcode") => {
@@ -1839,6 +2173,11 @@ pub fn run_mcp_config(client: Option<&str>) {
             // or by pasting JSON under "Full configuration". No CLI and no
             // documented config-file path, so emit the JSON to paste. (Z.ai's
             // separate `zai` CLI does have `zai mcp add` — noted below.)
+            // Z.ai の ZCode（GLM 向けコーディング環境）は GUI アプリ。MCP サーバーは
+            // Settings -> MCP Servers -> New MCP Server（type: stdio）で追加するか、
+            // "Full configuration" に JSON を貼り付けて追加する。CLI も文書化された設定ファイルの
+            // パスもないので、貼り付け用の JSON を出す。（Z.ai の別ツール `zai` CLI には
+            // `zai mcp add` があるので、出力の中で併記する。）
             let normalised = binary.replace('\\', "/");
             let full = serde_json::json!({
                 "mcpServers": {
@@ -1872,6 +2211,17 @@ pub fn run_mcp_config(client: Option<&str>) {
 /// instead of emitted as base64 on stdout.
 ///
 /// `socket` — override the daemon socket path (from --socket flag).
+///
+/// 日本語
+/// 起動済みである必要のあるデーモンを通じてツールを呼び出す。成功時は結果を標準出力に、失敗時は
+/// 標準エラーに出す。デーモンが無い、接続できない、またはツールがエラーを返した場合は 0 以外で終了する。
+/// `screenshot_out_file` を指定すると、画像は base64 で標準出力に出す代わりにそのファイルへ書き込む。
+///
+/// `socket` — デーモンのソケットパスを上書きする（--socket フラグ由来）。
+///
+/// 【注意: 実装との差異】この説明は後方の `run_call()` のためのもので、直後の
+/// `ensure_compatible_daemon()` の説明ではない。`ensure_compatible_daemon()` 自体は、SDK で
+/// デーモンに接続して metadata を取得し、プロトコル互換性を確かめるだけの関数。
 fn ensure_compatible_daemon(socket_path: &str) -> Result<(), String> {
     let driver = cua_driver_sdk::CuaDriver::connect(Some(socket_path.to_owned()))
         .map_err(|error| error.to_string())?;
@@ -1885,6 +2235,8 @@ fn ensure_compatible_daemon(socket_path: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+// 【補足】互換性チェックに失敗したら、メッセージを出して終了コード 1 でプロセスを終える版。
+// 古い/新しすぎるデーモンに対して意味の通らない要求を送るのを防ぐ。
 fn require_compatible_daemon(socket_path: &str) {
     if let Err(error) = ensure_compatible_daemon(socket_path) {
         eprintln!("Qwen Cua Driver daemon on {socket_path} is incompatible: {error}");
@@ -1894,6 +2246,9 @@ fn require_compatible_daemon(socket_path: &str) {
 
 #[cfg(all(test, unix))]
 mod daemon_compatibility_tests {
+    // 【補足】ensure_compatible_daemon() のテスト（Unix のみ）。一時ディレクトリに UnixListener で
+    // 偽デーモンを立て、metadata 要求に「互換性のない契約バージョン」を返させる。CLI のツール呼び出しが
+    // 送られる前に、互換性チェックの段階でエラーになることを確認する。
     use super::ensure_compatible_daemon;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
@@ -1929,6 +2284,14 @@ mod daemon_compatibility_tests {
     }
 }
 
+// 【補足】`qwen-cua-driver call <tool> [json]`（と省略形 `<tool> [json]`）の実装。main.rs の
+// `Command::Call` 分岐から呼ばれる。処理の流れ:
+// 1. ソケット先でデーモンが待ち受けているか、互換性があるかを確認する（無ければ終了コード 1）。
+// 2. 引数 JSON から予約済みの引数を取り除き（sanitize_reserved_args）、"call" 要求を送る。
+// 3. 名前付きセッションでなければ、使い捨てセッションを "session_end" で後片付けする。
+// 4. 応答の content から画像を拾い、ファイルに保存するか structuredContent に統合して表示する。
+//    structuredContent が無ければ text 要素をそのまま表示する。
+// 5. ツールがエラーを返したら、デーモンが指定した終了コード（無ければ 1）で終了する。
 pub fn run_call(
     tool: &str,
     json_args: Option<serde_json::Value>,
@@ -1939,6 +2302,10 @@ pub fn run_call(
     // AppStateEngine caches, and platform identity have one enforcement point.
     // The Windows UIAccess helper is daemon-internal: routing an untrusted CLI
     // directly to it would bypass this authorization path.
+    // 単発の公開呼び出しも必ずサービス（デーモン）を経由させ、ポリシー、セッション状態、
+    // AppStateEngine のキャッシュ、プラットフォーム上の識別情報を一か所で強制できるようにする。
+    // Windows の UIAccess ヘルパーはデーモン内部専用で、信頼できない CLI を直接そこへ送ると
+    // この認可経路を迂回してしまう。
     //
     // When `socket_override` is Some (i.e. caller passed `--socket <path>`),
     // route directly to that path and skip the platform default. Used by
@@ -1969,6 +2336,10 @@ pub fn run_call(
         // for explicit public labels. The daemon adds its runtime prefix, so
         // this cannot attach to another daemon generation or transport kind.
         // Anonymous calls keep their disposable per-process lease below.
+        // 単発の CLI プロセス同士は、明示的な公開ラベル（"default" 以外の session 名）について、
+        // デーモン単位の所有名前空間を 1 つ共有する。デーモンが自分のランタイム接頭辞を付けるので、
+        // 別世代のデーモンや別の通信方式のセッションに紐付くことはない。名前のない呼び出しは、
+        // 下で作るプロセスごとの使い捨てセッション（UUID 付き）を使う。
         let transport_session = if named_session {
             "cli-explicit".to_owned()
         } else {
@@ -2114,6 +2485,14 @@ pub fn run_call(
 ///
 /// Requires a running daemon (`qwen-cua-driver serve`) because recording
 /// state lives in the daemon.
+///
+/// 日本語
+/// 起動中デーモンの `start_recording` / `stop_recording` / `get_recording_state` ツールを
+/// 呼び出すラッパー。録画状態はデーモン内にあるので、デーモン（`qwen-cua-driver serve`）の
+/// 起動が必要（ただし render だけはデーモン不要）。
+///
+/// 【補足】ここでの「録画」は、エージェントの操作の各ターン（スクリーンショットや操作ログ）を
+/// 出力ディレクトリに連番で保存する機能。`next_turn` は次に書き込むターン番号。
 pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>) {
     // `render` is pure file-to-file work that doesn't need the daemon;
     // dispatch it before the daemon-running check so it works without
@@ -2303,6 +2682,20 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
 /// would consume and lose) we accept the output path as the second
 /// positional. `--no-zoom` and `--scale N` survive because their
 /// values are inline (no separate value token).
+///
+/// 日本語
+/// 録画ディレクトリを MP4 動画に変換する。ファイルからファイルへの処理だけで、デーモンは経由しない。
+///
+/// フラグ解析についての注意: qwen-cua-driver 全体の CLI パーサーは、このサブコマンドに渡す前に
+/// 認識したフラグを取り除き、位置引数だけを残す。そのため（パーサーに消費されて失われる）
+/// `--output <out>` ではなく、出力パスを 2 番目の位置引数として受け取る。`--no-zoom` と
+/// `--scale N` は値が同じトークン内にある（別の値トークンを持たない）ので残る。
+///
+/// 【注意: 実装との差異】parse_command() は `-` で始まる引数をすべて位置引数から除き、
+/// main.rs は位置引数の残りだけを `args` として渡すため、`--no-zoom` や `--scale` はここまで
+/// 届かないように見える（`--scale 3` の `3` は 3 番目の位置引数として残るだけ）。
+/// また下のコードは `--scale` の値を次のトークンから読んでおり、「値が同じトークン内」という
+/// 説明とも一致しない。【推測】現状これらのオプションは CLI からは効かない。
 fn run_recording_render(args: &[String]) {
     // First positional = input dir, second positional = output mp4.
     // 1番目の位置引数が入力ディレクトリ、2番目が出力先の MP4。
@@ -2373,6 +2766,18 @@ fn run_recording_render(args: &[String]) {
 /// tag filtering and HTTP semantics. `--apply` delegates to the canonical
 /// installer script — see [`crate::updater`] for why we go through the script
 /// instead of re-implementing the asset resolution + atomic swap + GC in Rust.
+///
+/// 日本語
+/// 新しいリリースがあるか確認し、必要なら適用する。
+///
+/// GitHub Releases からの取得処理は起動時バナーと [`crate::version_check::fetch_latest_version`]
+/// を共有し、タグの絞り込みや HTTP の扱いが両経路で一致するようにしている。`--apply` は正式な
+/// インストーラースクリプトに処理を任せる。資産の特定、アトミックな入れ替え、古いファイルの掃除を
+/// Rust で作り直さずスクリプト経由にする理由は [`crate::updater`] を参照。
+///
+/// 【補足】ローカル開発版（install-local で入れたもの）では、リリース版インストーラーで上書きしない
+/// よう `--apply` を拒否する。適用前にデーモンが動いていたかを記録し、インストール後の
+/// 「デーモンを再起動して」という案内の表示とテレメトリに使う。
 pub fn run_update_cmd(apply: bool, json: bool) {
     if apply && crate::bundle::is_local_installation() {
         eprintln!(
@@ -2524,6 +2929,8 @@ pub fn run_update_cmd(apply: bool, json: bool) {
                         // The atomic swap (symlink retarget / junction flip)
                         // means the running daemon kept executing the old
                         // binary — restart picks up the new one.
+                        // アトミックな入れ替え（シンボリックリンクの付け替え / ジャンクションの切り替え）
+                        // なので、稼働中のデーモンは古いバイナリのまま動き続ける。再起動すれば新しい方が使われる。
                         println!();
                         println!("A daemon was running before the install. Restart it to pick up the new binary:");
                         println!("  qwen-cua-driver stop && qwen-cua-driver serve");
@@ -2565,6 +2972,7 @@ pub fn run_update_cmd(apply: bool, json: bool) {
 }
 
 /// `qwen-cua-driver permissions status|grant`.
+/// （permissions サブコマンドの振り分け。main.rs の `Command::Permissions` 分岐から呼ばれる）
 pub fn run_permissions_cmd(subcommand: &str, json: bool) {
     match subcommand {
         "status" => run_permissions_status(json),
@@ -2588,6 +2996,18 @@ pub fn run_permissions_cmd(subcommand: &str, json: bool) {
 /// `✅ granted` while the driver itself has none. An honest "unknown" beats a
 /// confident lie. To grant + verify, use `qwen-cua-driver permissions grant`.
 /// Never raises a prompt.
+///
+/// 日本語
+/// CuaDriver デーモンの TCC（macOS のプライバシー権限）状態を報告する。確実に分かる場合だけ報告し、
+/// 分からなければ報告しない。
+///
+/// macOS はアクセシビリティ / 画面収録の権限を「責任プロセス（responsible process）」に帰属させる。
+/// そのため Qwen アプリの本当の許可状態を読めるのは、自分自身が責任プロセスとして動いている
+/// デーモンだけである。デーモンが起動していれば問い合わせて、`driver-daemon` に帰属した回答を
+/// 報告する。起動していなければ、プロセス内での確認にフォールバックせず、あえて `unknown` を返す。
+/// フォールバックすると「呼び出した端末」の許可状態を報告してしまい、ドライバー自体には権限が
+/// 無いのに `✅ granted` と表示しかねない。自信満々の嘘より正直な「不明」の方がよい。
+/// 許可の付与と確認には `qwen-cua-driver permissions grant` を使う。このコマンドは許可ダイアログを出さない。
 fn run_permissions_status(json: bool) {
     let socket = crate::serve::default_socket_path();
     let cli_name = crate::bundle::cli_name();
@@ -2597,6 +3017,8 @@ fn run_permissions_status(json: bool) {
     // Only a listening daemon can answer for the Qwen app identity. A failed/!ok
     // response (e.g. daemon mid-re-exec during the gate's recheck window) is
     // treated the same as "no daemon" → unknown.
+    // Qwen アプリの識別情報で答えられるのは、待ち受け中のデーモンだけ。失敗または ok でない応答
+    // （例: 権限ゲートの再確認中にデーモンが自身を再実行している最中）は「デーモンなし」と同じく unknown 扱い。
     let daemon_status: Option<serde_json::Value> = if crate::serve::is_daemon_listening(&socket) {
         let req = crate::serve::DaemonRequest {
             method: "call".into(),
@@ -2616,6 +3038,9 @@ fn run_permissions_status(json: bool) {
             // belong to the launching app, so we discard them and fall through
             // to `unknown`. A missing `source` (non-macOS, no TCC) is trusted
             // as-is.
+            // 応答したデーモン自身が責任プロセス（`driver-daemon`）である場合だけ真偽値を信用する。
+            // そうでなければその許可は起動元アプリのものなので捨てて `unknown` に進む。
+            // `source` が無い場合（macOS 以外で TCC がない）はそのまま信用する。
             .filter(|s| {
                 s.get("source")
                     .and_then(|src| src.get("attribution"))
@@ -2630,6 +3055,8 @@ fn run_permissions_status(json: bool) {
     let Some(structured) = daemon_status else {
         // No reliable answer. Emit NO accessibility/screen_recording booleans —
         // nothing downstream can misread a false `granted: true`.
+        // 信頼できる回答がない。accessibility/screen_recording の真偽値は一切出さず、
+        // 後続の処理が誤った `granted: true` を読み取ってしまう余地をなくす。
         if json {
             let payload = serde_json::json!({
                 "daemon_running": false,
@@ -2707,6 +3134,10 @@ fn run_permissions_status(json: bool) {
     }
 }
 
+// 【補足】以下 4 つは permissions grant 用の小さなヘルパー。check_permissions ツールの
+// structuredContent（JSON）から真偽値を読む（無ければ false）、全権限が揃ったかの判定、
+// 「画面収録は許可済みだが直接キャプチャ（Tahoe の追加同意）が未完了」の判定、
+// プロンプトを出さない状態確認リクエストの生成を行う。
 fn permission_flag(structured: &serde_json::Value, key: &str) -> bool {
     structured
         .get(key)
@@ -2744,6 +3175,19 @@ fn permission_status_request() -> crate::serve::DaemonRequest {
 /// This runs before ordinary CLI wrapping and never opens a daemon socket. The
 /// app bundle asks macOS for the grants under its own responsible-process
 /// identity, and macOS remains the only surface that can approve them.
+///
+/// 日本語
+/// `permissions grant` が使う、LaunchServices 経由で起動される非公開の子プロセスとしての処理を行う。
+///
+/// これは通常の CLI ラップより前に実行され、デーモンのソケットは一切開かない。アプリバンドル自身が
+/// 責任プロセスとしての識別情報で macOS に権限を要求し、承認できるのは引き続き macOS の UI だけである。
+///
+/// 【補足】main.rs の main() 冒頭から呼ばれ、argv の先頭が専用の引数でなければ None（通常の CLI 処理へ）。
+/// 該当すれば権限要求を行い、結果を `--result-file` の JSON に書いて終了コードを Some で返す。
+/// 結果ファイルの安全対策:
+/// 1. 名前が `cua-driver-permissions-*.json` で、親ディレクトリが OS の一時ディレクトリであることを確認。
+/// 2. `O_NOFOLLOW` でシンボリックリンクを辿らずに開き（リンクを使った別ファイル上書き攻撃を防ぐ）、権限を 0600 にする。
+/// 終了コードは sysexits 慣例（64=使い方誤り、70=内部エラー、74=I/O エラー、77=権限なし）。
 #[cfg(target_os = "macos")]
 pub fn run_permissions_host_request_if_requested() -> Option<i32> {
     use std::io::Write as _;
@@ -2820,6 +3264,11 @@ pub fn run_permissions_host_request_if_requested() -> Option<i32> {
     }
 }
 
+// 【補足】run_permissions_host_request_if_requested() の「親」側。処理の流れ:
+// 1. 一時ディレクトリに推測しにくい名前（PID + ナノ秒）の結果ファイルを create_new + 0600 で作る。
+// 2. `/usr/bin/open -n -W -g <アプリ> --args <専用引数> --result-file <パス>` でアプリを起動する
+//    （-W はアプリ終了まで待つ指定。ユーザーがダイアログを操作する時間を見込み、最大 180 秒）。
+// 3. 子が成功したら結果ファイルを読み、必ず削除してから JSON の structuredContent を返す。
 #[cfg(target_os = "macos")]
 fn request_permissions_via_launchservices(
     probe_direct_capture: bool,
@@ -2909,6 +3358,20 @@ fn request_permissions_via_launchservices(
 /// to the Qwen bundle id, wait (user-paced) for the daemon to come up — its socket
 /// only appears once the permissions gate passes, i.e. the grant was given —
 /// then report the driver's own status.
+///
+/// 日本語
+/// LaunchServices 経由で QwenCuaDriver を起動して権限ダイアログが Qwen のバンドル ID に帰属する
+/// ようにし、デーモンが立ち上がるまで（ユーザーの操作ペースで）待つ。デーモンのソケットは権限ゲートを
+/// 通過した後、つまり許可が与えられた後にだけ現れる。その後ドライバー自身の状態を報告する。
+///
+/// 【補足】大まかな手順:
+/// 1. デーモンが無ければ launch_daemon_and_wait() で起動（最大 180 秒）。
+/// 2. 専用の子プロセスでアクセシビリティ / 画面収録を要求し、デーモンに 2 秒間隔で状態を問い合わせる。
+/// 3. 両方揃ったら、直接キャプチャ（macOS Tahoe の追加同意）を説明したうえで要求・検証する。
+/// 4. どこかで不足すれば、設定画面での操作や `tccutil reset` の手順を案内して終了コード 1。
+///
+/// 【注意: 実装との差異】説明では「ソケットは許可後にだけ現れる」とあるが、下のコメントにある
+/// とおり #1761 以降デーモンは権限ゲート完了前にソケットを開くため、実際には状態をポーリングして判定している。
 fn run_permissions_grant() {
     #[cfg(target_os = "macos")]
     {
@@ -2931,6 +3394,7 @@ fn run_permissions_grant() {
                  and Screen Recording in System Settings, then this command continues."
             );
             // Permissions-grant launch never needs the compat screenshot surface.
+            // 権限付与のための起動では、互換版 screenshot ツールは不要（compat=false で起動する）。
             if let Err(e) = launch_daemon_and_wait(&socket, 180, false, &[]) {
                 eprintln!("\nDidn't detect the {app_name} daemon: {e}");
                 eprintln!(
@@ -2952,10 +3416,24 @@ fn run_permissions_grant() {
         // and only a fresh process image sees a later grant. During each
         // restart the socket briefly disappears, so tolerate transient
         // connection failures rather than bailing on the first one.
+        //
+        // 日本語
+        // #1761 以降、デーモンは権限ゲートの完了前にすぐソケットを開くので、許可がまだ無い間の
+        // 最初の `check_permissions` 問い合わせは "pending" を返す。最初はプロンプトを出さない
+        // TCC の事前確認（preflight）の真偽値だけをポーリングする。ScreenCaptureKit による直接アクセスには
+        // Tahoe 独自の同意が別に必要で、システムのダイアログについて説明した後、下で明示的に要求する。
+        //
+        // 権限ゲートはアクセシビリティの許可を反映するため、デーモンを（約 25 秒ごとに）再実行する。
+        // `AXIsProcessTrusted` の結果はプロセスごとにキャッシュされ、後から与えた許可は新しい
+        // プロセスイメージでないと見えないため。再起動のたびにソケットが一瞬消えるので、一時的な
+        // 接続失敗で即座に諦めず、許容して続ける。
         let req = permission_status_request();
         // A dedicated LaunchServices child requests the grants under the
         // CuaDriver app identity. No prompt-capable method exists on the
         // agent-reachable daemon socket.
+        // 専用の LaunchServices 子プロセスが、CuaDriver アプリの識別情報で権限を要求する。
+        // エージェントから届くデーモンのソケットには、プロンプトを出せるメソッドは存在しない
+        // （エージェントが勝手に権限ダイアログを出せないようにするため）。
         let staged_status = request_permissions_via_launchservices(false).ok();
         let poll_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let mut ax = staged_status
@@ -2979,6 +3457,8 @@ fn run_permissions_grant() {
             }
             // `send_request` failing (None / !ok) means the daemon is
             // mid-restart (re-exec) or briefly down — keep polling.
+            // `send_request` の失敗（None / ok でない）は、デーモンが再起動（再実行）中か一時的に
+            // 落ちていることを意味するので、ポーリングを続ける。
             if std::time::Instant::now() >= poll_deadline {
                 break;
             }
@@ -3067,6 +3547,21 @@ fn run_permissions_grant() {
 /// would conflict with every shell script's "non-zero means error"
 /// assumption. Hermes parses JSON; humans read text; the signal lives in
 /// the payload.
+///
+/// 日本語
+/// 更新の確認だけを行い、インストールは決してしない。
+///
+/// MCP ツール `check_for_update` と対になり、両方とも
+/// [`crate::version_check::check_update_state`] を呼ぶので、CLI と MCP で「最新」のリリースの
+/// 判断が食い違うことはない。
+///
+/// 終了コード（`brew outdated` / `npm outdated` にならう）:
+///   * `0` — 確認自体が成功した（`update_available` の値には関係しない）
+///   * `1` — 確認に失敗した（ネットワーク断、解析エラー、GitHub の 5xx）
+///
+/// 「古い」ことを 0 以外の終了コードで表すことは意図的にしない。シェルスクリプトの「0 以外は
+/// エラー」という前提と衝突するため。Hermes は JSON を解析し、人はテキストを読む。判断材料は
+/// 出力内容の中にある。
 pub fn run_check_update_cmd(json: bool, no_cache: bool) {
     let state = crate::version_check::check_update_state(no_cache);
     crate::version_check::capture_update_state(&state, crate::telemetry::UpdateCheckSource::Cli);
@@ -3113,6 +3608,11 @@ pub fn run_check_update_cmd(json: bool, no_cache: bool) {
 
 /// Inspect or persist the release channel. Selection never installs by itself;
 /// replacement remains explicit through `qwen-cua-driver update --apply`.
+/// （リリースチャンネルを確認・保存する。選ぶだけではインストールは行わず、バイナリの入れ替えは
+/// 引き続き `qwen-cua-driver update --apply` で明示的に行う）
+///
+/// 【補足】`current_channel` は実行中バイナリのバージョン文字列から推定したチャンネル（判定できなければ
+/// development）。保存したチャンネルと異なれば update --apply を促す。
 pub fn run_channel_cmd(subcommand: &str, value: Option<&str>, json: bool) {
     let result = match subcommand {
         "status" => crate::release_channel::selected(),
@@ -3165,6 +3665,8 @@ pub fn run_channel_cmd(subcommand: &str, value: Option<&str>, json: bool) {
     }
 }
 
+// 【補足】`dump-docs` 用に、CLI の全サブコマンドの説明・引数・オプションを JSON 文書として組み立てる。
+// run_dump_docs_with_type() から呼ばれる。--help の文面と内容をそろえておく必要がある。
 fn cli_docs_json() -> serde_json::Value {
     let cli_name = crate::bundle::cli_name();
     let app_name = crate::bundle::app_name();
@@ -3503,6 +4005,12 @@ fn cli_docs_json() -> serde_json::Value {
 /// - `"mcp"` — only MCP tool docs (`{version, tools: [...]}`)
 /// - `"cli"` — CLI docs
 /// - `"all"` — `{cli, mcp}` matching Swift `CombinedDocs`
+///
+/// 日本語
+/// ドキュメントを JSON で出力する。`doc_type` は次のいずれか:
+/// - `"mcp"` — MCP ツールのドキュメントのみ（`{version, tools: [...]}`）
+/// - `"cli"` — CLI のドキュメント
+/// - `"all"` — Swift の `CombinedDocs` と同じ `{cli, mcp}`（未知の値もこれとして扱う）
 pub fn run_dump_docs_with_type(tools_list: &serde_json::Value, pretty: bool, doc_type: &str) {
     // Each MCP tool: `{name, description, input_schema}` (Swift's MCPToolDoc
     // shape — Rust adds read_only/destructive/idempotent as intentional
@@ -3555,6 +4063,20 @@ pub fn run_dump_docs_with_type(tools_list: &serde_json::Value, pretty: bool, doc
 ///   - install layout (/Applications/QwenCuaDriver.app, ~/.local/bin/qwen-cua-driver)
 ///   - TCC DB rows for the Qwen bundle id (sqlite3, best-effort)
 ///   - config + state paths with existence booleans
+///
+/// 日本語
+/// バンドルのパス、インストール構成、TCC の状態を、そのまま貼り付けられるレポートとして出力する
+/// （不具合報告に添付する用途）。
+///
+/// Swift の `DiagnoseCommand` に相当する。含める内容:
+///   - 実行中プロセスの識別情報（パス、pid、バージョン）
+///   - `codesign -dvvv` による署名情報（cdhash、team-id、authority）
+///   - アクセシビリティと画面収録の TCC 状態（check_permissions ツール）
+///   - インストール構成（/Applications/QwenCuaDriver.app、~/.local/bin/qwen-cua-driver）
+///   - Qwen のバンドル ID に対する TCC データベースの行（sqlite3 を使用、可能な範囲で）
+///   - 設定と状態のパス、およびそれぞれ存在するかの真偽値
+///
+/// 【補足】各セクションは下の `diagnose_*_section()` が文字列で返し、空行区切りで連結して表示する。
 pub fn run_diagnose_cmd() {
     let sections = [
         diagnose_runtime_section(),
@@ -3627,6 +4149,8 @@ fn diagnose_signature_section() -> String {
     )
 }
 
+// 【補足】TCC の状態はデーモン経由でのみ問い合わせる（理由は run_permissions_status() の説明と同じで、
+// この CLI プロセス自身で調べると端末側の権限が出てしまうため）。デーモンが無ければ unknown と表示する。
 fn diagnose_tcc_section() -> String {
     let socket = crate::serve::default_socket_path();
     let status = crate::serve::is_daemon_listening(&socket)
@@ -3732,6 +4256,9 @@ fn diagnose_install_layout_section() -> String {
     lines.join("\n")
 }
 
+// 【補足】ユーザー領域の TCC.db（macOS の権限付与記録の SQLite DB）を sqlite3 コマンドで直接読む。
+// bundle_id はビルド時に決まる固定値なので SQL に埋め込んでも注入の心配はない。システム側の DB は
+// フルディスクアクセス（FDA）が無いと読めないため、「可能な範囲で」の診断情報にとどまる。
 fn diagnose_tcc_db_section() -> String {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let db = format!("{home}/Library/Application Support/com.apple.TCC/TCC.db");
@@ -3813,6 +4340,7 @@ fn diagnose_config_paths_section() -> String {
 /// `qwen-cua-driver config [show|get|set|reset] [key] [value]`
 ///
 /// Thin daemon-only wrapper around the `get_config` / `set_config` tools.
+/// （`get_config` / `set_config` ツールを呼ぶだけの薄いラッパー。デーモンが必要）
 pub fn run_config_cmd(
     subcommand: Option<&str>,
     key: Option<&str>,
@@ -3988,6 +4516,13 @@ pub fn run_config_cmd(
 /// Exit code is `0` when every probe is `[ok]` or `[warn]`, non-zero when
 /// at least one `[err]` probe failed (e.g. the binary cannot resolve its
 /// own install dir).
+///
+/// 日本語
+/// プラットフォームに応じた診断プローブを実行し、構造化したレポートを出力する。
+///
+/// プローブの一覧は [`crate::doctor`] を参照。既定の出力はプレーンテキストで、`--json` で
+/// スクリプト向けの機械可読な形に切り替わる。すべてのプローブが `[ok]` か `[warn]` なら終了コード `0`、
+/// `[err]` のプローブが 1 つでもあれば 0 以外（例: バイナリが自分のインストール先を特定できない）。
 pub fn run_doctor_cmd(json: bool) {
     let report = crate::doctor::run();
 
@@ -4005,7 +4540,7 @@ pub fn run_doctor_cmd(json: bool) {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
-// 補助処理。
+// 補助処理（ヘルパー関数）をまとめた区画。
 
 /// Read JSON from stdin when stdin is a pipe (non-interactive). Returns `None`
 /// when stdin is a terminal or the input isn't valid JSON.
@@ -4017,6 +4552,18 @@ pub fn run_doctor_cmd(json: bool) {
 /// invalid JSON and the call falls through to default-args, producing
 /// confusing "Missing required integer field" errors despite the caller
 /// having sent a valid-looking payload. See the 2026-05-23 dogfood journal.
+///
+/// 日本語
+/// 標準入力がパイプ（非対話）なら、そこから JSON を読む。標準入力が端末の場合や、入力が正しい JSON で
+/// ない場合は `None` を返す。Swift 版の「省略した場合、標準入力がパイプならそこから読む」と同じ動作。
+///
+/// 解析前に先頭の UTF-8 BOM（`U+FEFF`、バイト列 `EF BB BF`）を取り除く。これがないと、
+/// PowerShell 5.1 の `Set-Content -Encoding utf8`（黙って BOM を付ける）で書いたデータが不正な
+/// JSON とみなされ、呼び出しが既定の引数で進んでしまう。その結果、呼び出し側は正しそうなデータを
+/// 送ったのに「Missing required integer field」という紛らわしいエラーが出る。2026-05-23 の
+/// 社内試用記録（dogfood journal）を参照。
+///
+/// 【補足】parse_command() の `call` / 暗黙 call 分岐で、位置引数の JSON が省略されたときに呼ばれる。
 fn read_stdin_json() -> Option<serde_json::Value> {
     use std::io::{self, IsTerminal, Read};
     let stdin = io::stdin();
@@ -4038,6 +4585,9 @@ fn read_stdin_json() -> Option<serde_json::Value> {
 mod stdin_bom_tests {
     /// Manual cross-check that the BOM-stripping logic round-trips correctly
     /// without needing a real stdin pipe.
+    /// （本物の標準入力パイプを使わずに、BOM 除去の処理が正しく機能するかを手作業で照合する。
+    /// read_stdin_json() と同じ strip_prefix 式を再現し、BOM 付き JSON が解析できることを確かめる。
+    /// 次のテストは BOM が無い場合に何も変わらないことを確認する）
     #[test]
     fn strip_prefix_handles_utf8_bom() {
         let with_bom = "\u{feff}{\"pid\":42}";
@@ -4067,6 +4617,22 @@ mod stdin_bom_tests {
 /// 4. Fall back to `"unknown"` when the result is empty (e.g. all non-ASCII
 ///    input), so we still record *that* a call happened without inventing
 ///    a per-payload event name.
+///
+/// 日本語
+/// ユーザーが指定したツール名を、PostHog（テレメトリ収集サービス）のイベント名の接尾辞として
+/// 安全な形に正規化する。
+///
+/// ツール名は `cua_driver_api_` の後ろに連結され、ツールごとのテレメトリイベント名になる。元の文字列は
+/// ユーザーが自由に指定できる（任意の CLI 引数や MCP 要求で指定可能）ので、次の処理をする:
+///
+/// 1. ASCII の小文字にする
+/// 2. `[a-z0-9_]` だけを残す（句読点、スラッシュ、ドットなどはすべて捨てる）
+/// 3. 64 文字で切り詰める（イベント名はダッシュボードの集計軸であり、自由記述ではない）
+/// 4. 結果が空なら（例: すべて非 ASCII の入力）`"unknown"` にする。呼び出しがあったこと自体は記録しつつ、
+///    データごとにイベント名を作り出すことはしない。
+///
+/// 【補足】`#[cfg(test)]` が付いているので、現在はテストビルドでのみコンパイルされる。本番のテレメトリは
+/// finite_tool_name_from_argv() の説明にあるとおり、固定の登録一覧（許可リスト）との照合で安全性を確保している。
 #[cfg(test)]
 fn sanitize_tool_name(name: &str) -> String {
     const MAX_LEN: usize = 64;
@@ -4096,10 +4662,15 @@ fn sanitize_tool_name(name: &str) -> String {
 mod tests {
     use super::*;
 
+    // 【補足】このテストモジュールは argv 解析・テレメトリ分類・権限判定・マニフェスト形式を検証する。
+    // `args()` は &str の配列を argv と同じ Vec<String> に変換するテスト用ヘルパー。
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
+    // 【補足】native_ui_args() が UI 系フラグだけを順序どおり抜き出し、--experimental-pip-geometry の値
+    // （負の座標を含む）も一緒に引き継ぐこと、--socket など無関係なフラグは渡さないことを確認する。
+    // これが崩れると、MCP 側で指定した PiP/オーバーレイ設定が自動起動デーモンに届かない。
     #[test]
     fn native_ui_arguments_preserve_geometry_and_toggle_order() {
         let argv = args(&[
@@ -4124,6 +4695,8 @@ mod tests {
         );
     }
 
+    // 【補足】旧名 --session-policy が --capability-manifest の別名として引き続き使えること、
+    // 両方に同じ値を（=形式と空白区切りで）指定しても衝突エラーにならないことを確認する（後方互換）。
     #[test]
     fn deprecated_session_policy_flag_remains_a_capability_manifest_alias() {
         let argv = args(&["serve", "--session-policy", "/tmp/legacy.yaml"]);
@@ -4144,6 +4717,8 @@ mod tests {
         );
     }
 
+    // 【補足】テレメトリ用のツール名抽出が、`call <tool>` 形式と省略形 `<tool>` 形式（値付きフラグを
+    // 読み飛ばした後）の両方で動くことを確認する。
     #[test]
     fn finite_call_tool_extraction_supports_subcommand_and_legacy_forms() {
         assert_eq!(
@@ -4156,6 +4731,7 @@ mod tests {
         );
     }
 
+    // 【補足】describe や mcp のような call 以外のコマンドでは、ツール名を返さない（誤計上しない）ことを確認する。
     #[test]
     fn finite_call_tool_extraction_ignores_non_call_commands() {
         assert_eq!(
@@ -4165,6 +4741,8 @@ mod tests {
         assert_eq!(finite_tool_name_from_args(&args(&["mcp"])), None);
     }
 
+    // 【補足】「コンピューター操作」判定が、click や page の insert_text は真、page の query_dom は偽、
+    // 不正 JSON は偽となることを確認する。"private" という値は分類にだけ使われ外に出ないことを想定したデータ。
     #[test]
     fn finite_computer_action_discards_arguments_after_fixed_classification() {
         assert!(finite_computer_action_from_args(&args(&[
@@ -4187,6 +4765,9 @@ mod tests {
         ])));
     }
 
+    // 【補足】サブ操作の分類が閉じた語彙だけを返し、パスや設定キーなど任意の値（"private-..."）を
+    // 決して返さないこと、省略時の既定値（skills→status、sessions→list など）が正しいことを確認する。
+    // テレメトリで個人情報を送らないためのプライバシー上の回帰テスト。
     #[test]
     fn finite_operations_are_closed_and_ignore_values() {
         assert_eq!(
@@ -4223,6 +4804,8 @@ mod tests {
         );
     }
 
+    // 【補足】--client の値が既知の分類名に変換され、未知の値（パス風の文字列など）は "other" になること、
+    // mcp-config 以外のコマンドでは "not_applicable" になることを確認する。
     #[test]
     fn finite_mcp_config_clients_are_closed_before_worker_handoff() {
         assert_eq!(
@@ -4251,6 +4834,9 @@ mod tests {
         );
     }
 
+    // 【補足】以下 3 つは権限判定ヘルパーのテスト。TCC の事前確認では許可済みでも、実際のキャプチャ確認
+    // （screen_recording_capturable）が失敗・欠落していれば「準備完了」とみなさないことを確認する。
+    // 古い許可情報を信じて「✅」と表示してしまう誤りを防ぐため。
     #[test]
     fn permission_grant_requires_live_capture_probe() {
         let stale = serde_json::json!({
@@ -4285,6 +4871,8 @@ mod tests {
         assert!(!permission_grant_is_ready(&incomplete));
     }
 
+    // 【補足】状態確認リクエストが prompt=false・probe_direct_capture=false（ダイアログを出さない読み取り専用）で、
+    // 公開ツール check_permissions を "call" で呼ぶ形になっていることを確認する。
     #[test]
     fn permission_status_request_is_read_only_and_uses_the_public_tool_route() {
         let status = permission_status_request();
@@ -4298,6 +4886,8 @@ mod tests {
         );
     }
 
+    // 【補足】以下 5 つは sanitize_tool_name() のテスト。正規の名前はそのまま（大文字は小文字化）、記号やパス区切りは除去、
+    // 非 ASCII や空になる入力は "unknown"、長さは 64 文字で打ち切ることをそれぞれ確認する。
     #[test]
     fn sanitize_tool_name_passes_through_canonical_names() {
         assert_eq!(sanitize_tool_name("click"), "click");
@@ -4346,9 +4936,12 @@ mod tests {
     // ── Surface 8: manifest shape ───────────────────────────────────────────
     // Surface 8 のマニフェストの構造。
 
+    // 【補足】以下 3 つはマニフェストの形式（外部ツールが依存する公開仕様）が壊れていないことを守る回帰テスト。
     /// The manifest must carry the four documented top-level keys so a
     /// consumer can branch on `schema_version` and read the canonical
     /// MCP invocation without sniffing argv defaults.
+    /// （マニフェストは文書化された 4 つのトップレベルキーを持たなければならない。利用側は
+    /// `schema_version` で分岐し、argv の既定値を推測せずに正式な MCP 起動方法を読めるようにするため）
     #[test]
     fn manifest_has_documented_top_level_shape() {
         let m = build_manifest();
@@ -4416,6 +5009,8 @@ mod tests {
     /// + args[] — so consumers can render the catalog uniformly without
     ///
     /// per-subcommand branching.
+    /// （どのサブコマンドの項目も name + description + args[] という同じ JSON 形を持つので、利用側は
+    /// サブコマンドごとに分岐せず一様に一覧を表示できる）
     #[test]
     fn manifest_subcommands_have_uniform_shape() {
         let m = build_manifest();
@@ -4444,6 +5039,9 @@ mod tests {
     /// their hardcoded `["mcp"]` defaults. The invocation must point at
     /// an executable path, and the `args` array MUST be `["mcp"]` — no
     /// `--something` flag drift, no rename, no removal.
+    /// （Hermes / Codex / Claude Code は `mcp_invocation` を読んで、ハードコードした `["mcp"]` を
+    /// やめられる。起動方法は実行ファイルのパスを指し、`args` 配列は必ず `["mcp"]` でなければならない。
+    /// フラグの追加、改名、削除は許されない）
     #[test]
     fn manifest_mcp_invocation_is_stable() {
         let m = build_manifest();
@@ -4459,6 +5057,10 @@ mod tests {
     }
 }
 
+// 【補足】ツール説明文から最初の 1 文を取り出す（run_list_tools() の 1 行表示用）。手順:
+// 1. 最初の段落（空行まで）だけを取り、改行を空白に置き換えて 1 行にする。
+// 2. 「. / ? / !」の直後に空白が来た位置で切る（"e.g. foo" のような略語でも切れる簡易判定）。
+// 3. 末尾のピリオドを 1 つ取り除く。例: "Click a point. Returns ok." → "Click a point"
 fn first_sentence(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {

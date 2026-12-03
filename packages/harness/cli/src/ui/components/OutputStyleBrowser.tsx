@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /output-style コマンドで開く「出力スタイル」選択画面。
+// 出力スタイル（output style）は、システムプロンプトに追加される「応答の書き方」の指示
+// （例: 説明重視の Explanatory、学習用の Learning など）。core の prompts/outputStyles/ で定義・解決される。
+// 定義元（Project / User / Built-in / Plugin）ごとにタブで分けて一覧表示し、Enter で選択する。
+// 呼び出し元は commands/outputStyleCommand.tsx（onSelect でプロジェクト設定に保存）。
+// 選択は即時ではなく /clear か /new の後の新しい会話から適用される（フッターの案内文のとおり）。
 import {
   DEFAULT_OUTPUT_STYLE_NAME,
   getErrorMessage,
@@ -46,6 +52,7 @@ export interface OutputStyleBrowserProps {
 
 const MAX_ITEMS_TO_SHOW = 8;
 
+// 【補足】Record<K, V> は「K の全キーに V を対応させたオブジェクト」の型。キーの書き漏れはコンパイルエラーになる。
 const SOURCE_TO_TAB: Record<OutputStyleSource, OutputStyleTabKey> = {
   projectSettings: 'project',
   userSettings: 'user',
@@ -60,6 +67,8 @@ const SOURCE_LABELS: Record<OutputStyleSource, string> = {
   plugin: 'Plugin',
 };
 
+// 【補足】一覧の 1 項目。shadowedBy は「同名のスタイルが優先度の高い定義元にもあるため、この定義は
+// 隠されて（shadowed）使われない」場合に、その優先される側の定義元を持つ。
 interface OutputStyleEntry {
   key: string;
   name: string;
@@ -69,6 +78,8 @@ interface OutputStyleEntry {
   shadowedBy?: OutputStyleSource;
 }
 
+// 【補足】definitions の 1 件が、名前解決後に実際に有効なスタイル（effective）と同一の定義かを全項目で比較する。
+// 同一でなければ、その定義は別の定義元に隠されている（shadowed）と判断する。
 function isSameDefinition(
   definition: OutputStyleConfig,
   effective: OutputStyleConfig,
@@ -93,8 +104,12 @@ export function OutputStyleBrowser({
   onExit,
 }: OutputStyleBrowserProps): React.JSX.Element {
   const keyMatchers = useKeyMatchers();
+  // 【補足】activeStyleName＝現在の会話で有効なスタイル、configuredStyleName＝プロジェクト設定に保存済みのスタイル
+  // （次の会話から有効）。初期カーソルは保存済みを優先する。
   const focusedStyleName = configuredStyleName ?? activeStyleName;
 
+  // 【補足】一覧データ。先頭に「既定（default）」の疑似エントリーを置き（style: null で追加指示なし）、
+  // 続けて全定義を並べる。key は同名・同定義元が複数あっても一意になるよう添字まで含める。
   const styleEntries = useMemo<OutputStyleEntry[]>(
     () => [
       {
@@ -133,6 +148,8 @@ export function OutputStyleBrowser({
     useState<OutputStyleTabKey>(initialTab);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
+  // 【補足】プラグインが forceForPlugin で強制しているスタイル。これが有効な間は他のスタイルを選べない
+  // （選ぼうとすると「先にプラグインを無効化して」と案内する）。
   const forcedEntry = useMemo(
     () =>
       styleEntries.find(
@@ -145,6 +162,9 @@ export function OutputStyleBrowser({
     [activeStyleName, styleEntries],
   );
 
+  // 【補足】タブごとの件数を数えつつ、選択中タブの項目だけを抜き出す。Plugin タブは該当が 1 件以上のときだけ出す。
+  // maxEntriesAcrossTabs は全タブの最大件数で、タブを切り替えてもリストの高さが変わらない（画面がガタつかない）
+  // よう、最小の行数として使う。
   const { tabs, entries, maxEntriesAcrossTabs } = useMemo(() => {
     const counts: Record<OutputStyleTabKey, number> = {
       project: 0,
@@ -181,6 +201,10 @@ export function OutputStyleBrowser({
     };
   }, [activeSourceTab, styleEntries]);
 
+  // 【補足】SettingsListPanel 用の表示項目に変換する。右側の状態表示（displayValue）には
+  // current（現在有効）/ configured for project（保存済み）/ non-coding（コーディング用の標準指示を外す）/
+  // forced by …（プラグインが強制）を「 · 」でつないで出す。隠された定義はグレー表示。
+  // rawValue はチェックマーク表示用で、保存済みの設定があればそれ、無ければ現在有効なものに付く。
   const items = useMemo(
     (): SettingsDialogItem[] =>
       entries.map((entry) => {
@@ -232,6 +256,11 @@ export function OutputStyleBrowser({
     [focusedStyleName, entries],
   );
 
+  // 【補足】選択処理の流れ:
+  // 1. 隠された定義なら選べない旨を表示して終了。
+  // 2. プラグインに強制されている間に別のスタイルを選ぼうとしたら、案内を表示して終了。
+  // 3. onSelect（設定への保存）を await。失敗したらエラーを表示し、ダイアログは開いたままにする。
+  // 4. 成功したら onExit で閉じる（閉じる処理の失敗も個別に表示する）。
   const selectEntry = useCallback(
     async (key: string) => {
       const entry = styleEntries.find((candidate) => candidate.key === key);
@@ -274,6 +303,8 @@ export function OutputStyleBrowser({
     [forcedEntry, onExit, onSelect, styleEntries],
   );
 
+  // 【補足】SettingsListPanel は readOnly（値の切り替え・編集なし）で使い、Enter だけをここで拾って選択に使う。
+  // false を返したキーは SettingsListPanel 側の既定処理（上下移動・検索入力など）に任される。
   const handleKeyPress = useCallback(
     (key: Key, currentItem: SettingsDialogItem | undefined): boolean => {
       if (!keyMatchers[Command.RETURN](key) || !currentItem) {

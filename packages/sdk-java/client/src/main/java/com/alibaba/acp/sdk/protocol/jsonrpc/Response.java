@@ -1,5 +1,8 @@
 package com.alibaba.acp.sdk.protocol.jsonrpc;
 
+// 【補足】このファイルの役割: JSON-RPC 応答の基底クラス（R は result の型）。
+// JSON-RPC 2.0 では成功時は result、失敗時は error のどちらか一方だけを持つ。
+// id は対応するリクエストの id と同じ値にする（これで呼び出し元が応答を特定する）。
 public class Response<R> extends Message {
     R result;
     Error error;

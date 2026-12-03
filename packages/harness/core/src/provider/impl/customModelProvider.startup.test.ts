@@ -16,6 +16,18 @@ import { MessagesTransport } from '../transport/impl/messagesTransport.js';
 import { ResponsesTransport } from '../transport/impl/responsesTransport.js';
 import { createCustomModelProviders } from './customModelProviderFactory.js';
 
+// 【補足】このファイルの役割:
+// カスタムプロバイダーの「最初の有効なペイロード（first effective payload）までのタイムアウト予算」を検証する。
+// LLM API はリクエスト後、実際のテキスト等を返し始めるまで時間がかかることがある。応答が全く来ない
+// （ハングした）接続をいつまでも待たないよう、最初の「意味のある出力」までに制限時間を設け、超えたら
+// 中断（abort）して再試行する。一方、出力が始まった後の長い生成は打ち切らない。
+// 設定 → customModelProviderFactory.ts → Provider → 実際のプロトコル変換/クライアント/パイプラインを通し、
+// HTTP 送信（HttpTransport.invoke）だけを差し替えて検証する。
+
+// 【補足】プロトコルごとの SSE フレームを 3 種類に分けて定義:
+// - metadata: 応答の開始を示すだけで中身の無いフレーム（タイムアウト予算をリセットしてはいけない）
+// - payload: 実際の出力テキストを含むフレーム（これが届いたら「有効な出力あり」とみなす）
+// - terminal: ストリームの終了を示すフレーム
 const protocols = [
   {
     name: 'openai',
@@ -74,10 +86,14 @@ const protocols = [
     ],
   },
 ];
+// 【補足】`(typeof protocols)[number]` は「配列 protocols の要素の型」を取り出す TypeScript の型演算。
+// active はテスト中に作った provider と完了 Promise を保持し、afterEach で確実に停止させるためのリスト。
 type Protocol = (typeof protocols)[number];
 const active: Array<{ provider: ModelProvider; completed: Promise<unknown> }> =
   [];
 
+// 【補足】タイマーを偽物（fake timers）にして、120 秒などの待ち時間を実時間を使わず進められるようにする。
+// afterEach では provider を停止し、残ったタイマーが 0 であること（タイマーのリーク無し）を確認する。
 beforeEach(() => vi.useFakeTimers());
 afterEach(async () => {
   for (const h of active.splice(0)) {
@@ -92,7 +108,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/** Exercise settings → factory → Provider → real protocol/client/pipeline; replace only HTTP. */
+/** Exercise settings → factory → Provider → real protocol/client/pipeline; replace only HTTP. （設定 → ファクトリー → Provider → 実際のプロトコル/クライアント/パイプラインを通して動かし、HTTP だけを差し替える） */
 async function setup(
   protocol: Protocol,
   options: {
@@ -102,6 +118,13 @@ async function setup(
     skipMetadata?: boolean;
   } = {},
 ) {
+  // 【補足】options の意味:
+  // - firstPayloadTimeoutMs: プロバイダー設定に書くタイムアウト予算（未指定なら既定値）
+  // - type: プロバイダー種別（'alibaba' など。種別によって既定予算が変わるかを見る）
+  // - stalledHeaders: HTTP レスポンスヘッダーすら返ってこない状況を再現する
+  // - skipMetadata: 送信直後の metadata フレームを書かない
+  // sends には HTTP 送信 1 回ごとの中断シグナル・ボディへの書き込み口・cancel のスパイを記録する
+  // （再試行されると要素が増えるので、送信回数の検証にも使う）。
   const sends: Array<{
     signal: AbortSignal;
     body: ReadableStreamDefaultController<Uint8Array>;
@@ -115,6 +138,9 @@ async function setup(
           frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(''),
         ),
       );
+  // 【補足】HttpTransport.prototype.invoke（全インスタンス共通のメソッド）をスパイで差し替え、
+  // 実ネットワークの代わりに ReadableStream を応答ボディとして返す。テストから write() で任意の
+  // SSE フレームを流し込める。stalledHeaders の場合は abort されるまで resolve しない Promise で待つ。
   vi.spyOn(HttpTransport.prototype, 'invoke').mockImplementation(
     async (request, response) => {
       const cancel = vi.fn();
@@ -161,6 +187,8 @@ async function setup(
     'user',
   )[0]!;
   const model = (await provider.getModel('gateway/m'))!;
+  // 【補足】caller は呼び出し元（ユーザー操作など）による中断を表す AbortController。
+  // completed は失敗時も reject させずエラー値を返す Promise にしておき、後で中身を検証する。
   const caller = new AbortController();
   const response = await provider.inference({
     resolution: { model, config: {} },
@@ -178,6 +206,8 @@ async function setup(
 }
 
 describe('Custom Provider first effective payload budget', () => {
+  // 【補足】予算の決まり方: 設定値があればそれ（120 秒）、無ければ既定の 180 秒（type='alibaba' でも同じ）。
+  // 予算の 1ms 前までは中断されず、ちょうど予算に達した時点で中断されることを確認する。
   it.each([
     { firstPayloadTimeoutMs: 120_000, type: undefined, budget: 120_000 },
     { firstPayloadTimeoutMs: undefined, type: 'alibaba', budget: 180_000 },
@@ -198,6 +228,10 @@ describe('Custom Provider first effective payload budget', () => {
     },
   );
 
+  // 【補足】metadata フレームや SSE のコメント行（':keepalive'）は「有効な出力」ではないので、
+  // 届いても予算はリセットされない。40 秒 + 20 秒で 60 秒の予算を使い切ると中断される。
+  // その後は再試行され、最終的に送信 5 回（【推測】初回 + 再試行 4 回）で network_failure
+  // （phase='before_output'＝出力前の失敗）になる。events ストリームを読んでも同じエラーが投げられる。
   it.each(protocols)(
     'does not reset the budget for $name metadata or keepalives',
     async (protocol) => {
@@ -220,6 +254,7 @@ describe('Custom Provider first effective payload budget', () => {
         try {
           for await (const _event of h.response.events) {
             // Drain buffered events before observing the terminal failure.
+            // バッファ済みのイベントを読み捨ててから、最終的な失敗を観測する。
           }
         } catch (failure) {
           return failure;
@@ -230,6 +265,8 @@ describe('Custom Provider first effective payload budget', () => {
     },
   );
 
+  // 【補足】予算内（40ms）に payload が届けば、その後 100 秒かかっても中断されない
+  // （予算は「出力開始まで」にだけ適用される）。
   it.each(protocols)(
     'allows $name generation beyond the startup budget after output',
     async (protocol) => {
@@ -259,6 +296,8 @@ describe('Custom Provider first effective payload budget', () => {
       ],
     },
   ])('accepts reasoning and tool payloads', async (delta) => {
+    // 【補足】テキスト以外の思考（reasoning_content）やツール呼び出し（tool_calls）も
+    // 「有効な出力」として扱われ、予算を満たしたとみなされることを確認する。
     const h = await setup(protocols[0], { firstPayloadTimeoutMs: 50 });
     h.write([
       {
@@ -277,6 +316,8 @@ describe('Custom Provider first effective payload budget', () => {
     });
   });
 
+  // 【補足】レスポンスヘッダーが返ってこない段階でも予算が効くこと、また内部的には AbortError で
+  // 中断されても「ユーザーの中断」ではなくタイムアウト（network_failure）として分類されることを確認。
   it('bounds response-header waits and preserves timeout classification through AbortError', async () => {
     const h = await setup(protocols[0], {
       firstPayloadTimeoutMs: 50,
@@ -290,6 +331,8 @@ describe('Custom Provider first effective payload budget', () => {
     expect(h.sends).toHaveLength(5);
   });
 
+  // 【補足】呼び出し元が中断した場合は、そのエラーがそのまま返り、再試行もされない（送信 1 回のみ）。
+  // ユーザーがキャンセルしたのに勝手に再送されると困るため。
   it('keeps caller cancellation ahead of the timeout and prevents retries', async () => {
     const h = await setup(protocols[0], { firstPayloadTimeoutMs: 50 });
     const error = new DOMException('User cancelled', 'AbortError');
@@ -299,6 +342,9 @@ describe('Custom Provider first effective payload budget', () => {
     expect(h.sends).toHaveLength(1);
   });
 
+  // 【補足】実際の HTTP サーバーを使い、予算切れの中断で本当に TCP 接続が閉じられることを確認する。
+  // headers=false はヘッダー未送信、true はヘッダーと metadata だけ送って止まる状況。
+  // サーバー側でレスポンスの 'close' を検知したら disconnected が resolve する。
   it.each([false, true])(
     'cancels real HTTP before effective output (headers=%s)',
     async (headers) => {

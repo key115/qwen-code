@@ -9,6 +9,17 @@
 // broker, the event-transport-broker-gates Maven profile, and the gate class
 // with the server's property defaults. A name or budget that drifts in one of
 // them fails the gate only on CI, after a broker boot, or not at all.
+//
+// 日本語
+// MQ2d の EventTransport ブローカーゲート（RocketMQ を実際に起動して行う結合検証）は、互いに整合して
+// いなければならない 4 つのファイルにまたがる: SDK Java ワークフローのジョブ、ブローカーを用意する
+// scripts/rocketmq-lite-broker.sh、Maven プロファイル event-transport-broker-gates、そしてゲートクラスと
+// サーバー側プロパティの既定値。どれか 1 つで名前や時間予算がずれると、ゲートは CI 上で、
+// しかもブローカー起動後にしか失敗しないか、まったく失敗しない（＝気付けない）。
+// 【補足】このファイルの役割: 上記 4 ファイルを文字列・YAML として読み、値が一致していることを
+// ブローカーを起動せずに（ポート選択スクリプトだけは実際に実行して）検証するメタテスト。
+// 関連: .github/workflows/sdk-java.yml、.github/scripts/choose-rocketmq-ports.mjs、
+// packages/managed-agent-server（Java。EventTransportBrokerGate.java）、ci-runner-routing.test.mjs。
 
 import { spawnSync } from 'node:child_process';
 import {
@@ -27,6 +38,7 @@ import { describe, expect, it } from 'vitest';
 
 const workflow = parse(readFileSync('.github/workflows/sdk-java.yml', 'utf8'));
 const job = workflow.jobs['event-transport-broker'];
+// 【補足】ジョブ内のステップを名前で引く。見つからなければ例外にし、ステップ名の変更にも気付けるようにする。
 const step = (name) => {
   const found = job.steps.find((candidate) => candidate.name === name);
   if (!found) throw new Error(`Missing workflow step: ${name}`);
@@ -37,6 +49,7 @@ const pom = readFileSync(
   'packages/managed-agent-server/verification/pom.xml',
   'utf8',
 );
+// 【補足】pom.xml から event-transport-broker-gates プロファイルの部分だけを文字列で切り出す。
 const profile = pom
   .split('<id>event-transport-broker-gates</id>')[1]
   .split('</profile>')[0];
@@ -50,6 +63,11 @@ const gate = readFileSync(
   'utf8',
 );
 
+// 【補足】以下 3 つは各ファイルから既定値を正規表現で抜き出すヘルパー:
+//   scriptDefault  : シェルスクリプトの `NAME="${NAME:-既定値}"` の既定値
+//   propertyDefault: Java の `private String field = "値";` の値
+//   gateConstant   : Java の `static final String NAME = "値";` の値
+// 一致しなければ `?.[1]` により undefined を返す。
 const scriptDefault = (name) =>
   new RegExp(`^${name}="\\$\\{${name}:-([^}]*)\\}"$`, 'm').exec(script)?.[1];
 const propertyDefault = (field) =>
@@ -80,6 +98,9 @@ describe('EventTransport broker gates CI', () => {
     );
   });
 
+  // 【補足】タイムアウトの入れ子関係を確認する: Maven failsafe のフォークのタイムアウト < ゲートステップの
+  // timeout-minutes、かつ各ステップの timeout-minutes の合計 < ジョブの timeout-minutes。
+  // 外側が先に切れると、どこで止まったのかの証拠（レポート）が残らないため。
   it('lets the gate step outlive its failsafe fork, and the job its steps', () => {
     const fork = Number(
       /<forkedProcessTimeoutInSeconds>(\d+)</.exec(profile)[1],
@@ -92,6 +113,8 @@ describe('EventTransport broker gates CI', () => {
     expect(job['timeout-minutes']).toBeGreaterThan(capped);
   });
 
+  // 【補足】ゲートが失敗してもブローカー停止とレポートのアップロードは always() で必ず実行されること、
+  // ただしブローカー起動ステップ自体がスキップされた場合は実行しないことを確認する。
   it('always stops the broker it started and keeps its evidence', () => {
     for (const name of [
       'Upload broker gate reports',
@@ -110,6 +133,8 @@ describe('EventTransport broker gates CI', () => {
 
   it('routes like the non-Hosted MySQL lane, with the JDK 17 the broker needs', () => {
     // The evaluated routing matrix lives in ci-runner-routing.test.mjs.
+    // ルーティング式を実際に評価する網羅的な検証は ci-runner-routing.test.mjs にある。
+    // 【補足】ここでは mysql-integration ジョブと同じ runs-on であることと、JDK 17/21 の両方を用意することだけを確認する。
     expect(job['runs-on']).toBe(workflow.jobs['mysql-integration']['runs-on']);
     const java = step('Set up Java').with['java-version'];
     expect(String(java).split('\n')).toEqual(['17', '21']);
@@ -118,6 +143,10 @@ describe('EventTransport broker gates CI', () => {
   it('boots the cluster on free ports chosen for this job', () => {
     // A pool host runs many jobs at once: the script's fixed defaults would
     // collide between them, so every port it binds comes from the job env.
+    // プールのホストは多数のジョブを同時に動かす: スクリプトの固定の既定ポートではジョブ間で衝突するため、
+    // バインドするポートはすべてジョブの環境変数から与える。
+    // 【補足】このテストは 'Choose RocketMQ ports' ステップの run スクリプトを bash で実際に実行し、
+    // GITHUB_ENV ファイルに書かれた NAME=PORT を読み取って検証する。
     const names = [
       'RMQ_NAMESRV_PORT',
       'RMQ_BROKER_PORT',
@@ -152,12 +181,17 @@ describe('EventTransport broker gates CI', () => {
       const ports = names.map((name) => Number(chosen[name]));
       expect(new Set(ports).size).toBe(names.length);
       // The broker also binds listenPort - 2 (fast channel) and + 1 (HA).
+      // ブローカーは listenPort - 2（fast channel）と + 1（HA: 高可用性レプリケーション用）にもバインドする。
       const broker = Number(chosen.RMQ_BROKER_PORT);
       expect(ports).not.toContain(broker - 2);
       expect(ports).not.toContain(broker + 1);
       // Every chosen port (and the broker companions) stays parked behind a
       // live holder process until the broker script takes it over, so a
       // sibling job cannot steal the port in between.
+      // 選ばれた各ポート（とブローカーの付随ポート）は、ブローカースクリプトが引き継ぐまで、生きている
+      // 保持プロセス（holder process）の後ろに確保され続ける。そのため間に隣のジョブがポートを奪えない。
+      // 【補足】4 ポート + 付随 2 ポート = 6 個の pid ファイルがあり、各 pid のプロセスが生存していること
+      // （process.kill(pid, 0) はシグナルを送らず存在確認だけ行う）を確認する。
       holderDir = chosen.RMQ_HOLDER_DIR;
       const held = readdirSync(holderDir).sort();
       expect(held).toHaveLength(6);
@@ -178,6 +212,7 @@ describe('EventTransport broker gates CI', () => {
             process.kill(Number(readFileSync(join(holderDir, file), 'utf8')));
           } catch {
             // Holder already gone.
+            // 保持プロセスはすでに終了している。
           }
         }
         rmSync(holderDir, { recursive: true, force: true });
@@ -194,6 +229,13 @@ describe('EventTransport broker gates CI', () => {
     }
   });
 
+  // 【補足】境界条件のテスト: ブローカー候補ポートが 65535 だと HA 用の +1 が 65536（TCP の範囲外）になる。
+  // その場合はそのポートを捨てて選び直すことを確認する。
+  // 仕組み: --import で先に読み込む preload スクリプト（boundary.mjs）が net.createServer・child_process.spawn・
+  // process.kill を偽物に差し替え、空きポート要求（port 0）に対して 41000, 42000, 43000, 65535, 44000 を
+  // 順に返す。syncBuiltinESMExports() は、書き換えた CommonJS 側の値を ESM の named export にも反映させる Node の API。
+  // 終了時に「割り当てたポート・保持を試みたポート・保持中のポート」をファイルに書き出し、テスト側で検証する。
+  // 期待: ブローカーは 44000 になり、付随ポート 43998（-2）と 44001（+1）も保持され、65536 は試されない。
   it('reselects a broker port when its HA companion exceeds the TCP range', () => {
     const dir = mkdtempSync(join(tmpdir(), 'rmq-port-boundary-'));
     let holderDir;
@@ -318,6 +360,7 @@ process.on('exit', () => writeFileSync(${JSON.stringify(observed)}, JSON.stringi
 
   it('still runs the gate on its only live triggers', () => {
     // Keep both daily coverage and the release caller after leaving PR CI.
+    // PR の CI から外れた後も、毎日の定期実行（schedule）とリリースからの呼び出し（workflow_call）の両方を残す。
     expect(Object.keys(workflow.on).sort()).toEqual([
       'schedule',
       'workflow_call',
@@ -326,6 +369,9 @@ process.on('exit', () => writeFileSync(${JSON.stringify(observed)}, JSON.stringi
     expect(workflow.on.schedule).toContainEqual({ cron: expect.any(String) });
   });
 
+  // 【補足】ブローカー起動時に作成するコンシューマーグループ・トピックが、サーバーの既定値
+  // （ManagedAgentProperties.java）とゲートクラスの定数のすべてを含むことを確認する。
+  // 1 つでも欠けると、購読に失敗してゲートが CI 上でのみ失敗する。
   it('provisions every group the server and the gate subscribe in', () => {
     const groups = scriptDefault('RMQ_GROUPS').split(' ');
     for (const field of [
@@ -352,6 +398,8 @@ process.on('exit', () => writeFileSync(${JSON.stringify(observed)}, JSON.stringi
 
   // The proxy refuses a lite topic name outside this pattern (code 40020);
   // Session ids are UUIDs and pass it, and so must the fixed names.
+  // プロキシはこのパターンから外れた lite topic 名を拒否する（コード 40020）。
+  // セッション ID は UUID なので通るが、固定で決めている名前も同様に通らなければならない。
   it('keeps the fixed lite topic names within the proxy rule', () => {
     for (const name of [
       propertyDefault('wakeBootstrapLiteTopic'),

@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 同梱スキル autofix-pr（PR の CI 失敗やレビューコメントを自動修正し、
+// 監視（watch）を続ける /autofix-pr コマンド）の SKILL.md を検証するテスト。主に 2 種類の検証がある:
+// 1. 権限: SKILL.md の allowedTools を PermissionManager に適用し、どのツール呼び出しが自動許可
+//    （'allow'）され、どれがユーザー確認（'ask'）に残るかを、本物の権限評価ロジックで確かめる。
+// 2. 手順書の文言: SKILL.md 本文はモデルが従う手順書（プロンプト）なので、安全上重要な文言
+//    （PR への書き込みは必ずヘルパー経由、PR の内容はデータとして扱う等）が消えていないことを固定する。
+// 関連: packages/core/src/tools/autofix-pr.ts（autofix_pr ツール）、
+// packages/cli/src/commands/autofix-pr/（ヘルパー CLI 実装）。
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +31,7 @@ import { parseSkillContent } from '../../skill-load.js';
 import { BuiltinAgentRegistry } from '../../../subagents/builtin-agents.js';
 import { BackgroundFix } from '../../../tools/autofix-pr-grants.js';
 
+// 【補足】テスト用の仮のプロジェクトルート。ファイルパス系の権限判定はこのルート基準で行われる。
 const PROJECT = '/work/repo';
 
 function loadSkill() {
@@ -37,6 +46,9 @@ function loadSkill() {
   return { config, body: config.body };
 }
 
+// 【補足】設定由来の allow/ask/deny ルールが何も無い PermissionManager を作り、スキルの allowedTools
+// だけを適用する。つまり「このスキルを実行中に、スキル自身が付与する権限だけで何が通るか」を再現する。
+// applySkillAllowedTools() はスキル起動時に Skill ツールから呼ばれるのと同じ関数。
 function grantedManager(): PermissionManager {
   const pm = new PermissionManager({
     getPermissionsAllow: () => undefined,
@@ -50,6 +62,8 @@ function grantedManager(): PermissionManager {
   return pm;
 }
 
+// 【補足】1 回のツール呼び出しについて最終的な権限判定（'allow' / 'ask' / 'deny'）を返す。
+// 既定値を 'ask'（承認モードに従う）として evaluatePermissionRules() にルールを評価させる。
 async function decide(
   pm: PermissionManager,
   tool: string,
@@ -60,6 +74,8 @@ async function decide(
 }
 
 describe('bundled autofix-pr skill', () => {
+  // 【補足】シェルコマンドは一切自動許可しないことの確認。読み取り専用に見えるコマンドでも、
+  // コマンド置換やリダイレクトで任意の書き込みができてしまうため。
   it('grants no shell command: every one follows the approval mode', async () => {
     const pm = grantedManager();
     const shell = (command: string) =>
@@ -69,6 +85,9 @@ describe('bundled autofix-pr skill', () => {
     // `"${QWEN_CODE_CLI:-qwen}"` as an empty word), and an allow rule for
     // a read-only command such as `gh pr view *` would also admit command
     // substitution, redirections and environment prefixes behind it.
+    // ヘルパーは単独で名指しできない（マッチャーは先頭の `"${QWEN_CODE_CLI:-qwen}"` を空の単語として
+    // 読む）。また `gh pr view *` のような読み取り専用コマンドの allow ルールでも、その後ろに続く
+    // コマンド置換、リダイレクト、環境変数プレフィックスまで通してしまう。
     for (const command of [
       `"\${QWEN_CODE_CLI:-qwen}" autofix-pr push 7`,
       'gh pr view 7 --json number,url',
@@ -87,6 +106,10 @@ describe('bundled autofix-pr skill', () => {
     const pm = grantedManager();
     // As the tool presents a call: `confirmed` when this session prepared
     // the PR's watch through it and status still lists it so.
+    // ツールが呼び出しを提示するときと同じ形: このセッションがツール経由で PR の監視（watch）を準備し、
+    // status がまだそう示している場合に `confirmed` となる。
+    // 【補足】autofixPrWatchMatch() が params に watch 一致情報を付け、権限ルールはそれを見て
+    // 「自分が始めた監視のラウンド内のヘルパー」だけを自動許可する。
     const helper = (params: AutofixPrParams, confirmed = true) =>
       decide(pm, 'autofix_pr', {
         ...params,
@@ -107,6 +130,8 @@ describe('bundled autofix-pr skill', () => {
     }
     // A watch this session did not start or resume asks, as the start, a
     // re-schedule, a take-over and unattended do.
+    // このセッションが開始・再開していない監視ではヘルパーも確認を求める。開始、再スケジュール、
+    // 乗っ取り（take-over）、無人実行（unattended）が確認を求めるのと同じ。
     for (const command of [
       'push',
       'reply',
@@ -127,6 +152,8 @@ describe('bundled autofix-pr skill', () => {
     }
   });
 
+  // 【補足】書き込み許可は .qwen/tmp 配下の brief / plan / instructions の 3 種類だけ。状態ファイルや
+  // ソースコード、パストラバーサル（../）で外へ出るパスは 'ask' に残ることを確認する。
   it('may write its brief, plan and instructions only, and leaves the dialogs alone', async () => {
     const pm = grantedManager();
     const write = (file: string) =>
@@ -141,6 +168,7 @@ describe('bundled autofix-pr skill', () => {
       write('.qwen/tmp/autofix-pr-7-instructions.txt'),
     ).resolves.toBe('allow');
     // The helpers' own files decide where a push goes and what was handled.
+    // ヘルパー自身のファイルは、push 先や処理済みの項目を決めるので書き込みを許可しない。
     for (const file of [
       '.qwen/tmp/autofix-pr-7-state.json',
       '.qwen/tmp/autofix-pr-7-gate.json',
@@ -160,8 +188,10 @@ describe('bundled autofix-pr skill', () => {
     const { config } = loadSkill();
     // The start confirmation must show: a session allow rule would answer
     // ask_user_question without its dialog.
+    // 開始時の確認は必ず表示されなければならない: セッションの allow ルールがあると、ask_user_question がダイアログ無しで応答されてしまう。
     expect(config.allowedTools).not.toContain('ask_user_question');
     // Creating and deleting scheduled tasks stays confirmed.
+    // スケジュールタスクの作成・削除は確認ありのまま残す。
     expect(config.allowedTools).not.toContain('cron_create');
     expect(config.allowedTools).not.toContain('cron_delete');
     expect(config.allowedTools).not.toContain('agent');
@@ -170,6 +200,8 @@ describe('bundled autofix-pr skill', () => {
     ).toBe(false);
   });
 
+  // 【補足】ここから下の多くのテストは SKILL.md 本文（モデルへの手順書）の文言を固定するもの。
+  // 手順書の 1 文が消えるとモデルの挙動が変わり、安全性や監視の整合性が崩れるため、重要な文を個別に検証している。
   it('routes every PR write through a helper and keeps PR text as data', () => {
     const { config, body } = loadSkill();
     expect(config.name).toBe('autofix-pr');
@@ -196,6 +228,7 @@ describe('bundled autofix-pr skill', () => {
     expect(body).toContain('merge, never rebase');
     // A failed check on a branch behind its base: the round snapshot says
     // so, and the brief merges the base before fixing anything else.
+    // ベースブランチより遅れたブランチでチェックが失敗した場合: ラウンドのスナップショットがそれを示し、brief は他を直す前にまずベースをマージする。
     expect(body).toContain(
       '`baseBehind: true` means a check fails while the branch is behind its base',
     );
@@ -203,21 +236,25 @@ describe('bundled autofix-pr skill', () => {
     expect(body).toContain('already fixed needs no code change');
     // A failure that survives the merge is not presumed the PR's defect:
     // it goes through the same classification as any failed check.
+    // マージ後も残る失敗を PR の欠陥と決めつけない: 他の失敗チェックと同じ分類を通す。
     expect(body).toContain('handle the rest as failed checks');
     expect(body).toContain(
       'the base merged when the snapshot said `baseBehind: true`',
     );
     expect(body).toContain('Never list an `untrusted_comment` id');
     // A bot's PR conversation comment is dropped, not listed as untrusted.
+    // bot による PR 会話コメントは「信頼できないコメント」として列挙せず、捨てる。
     expect(body).toContain(
       "a bot's `issue_comment` (a report, not a request) is dropped",
     );
     // A round of a watch whose fix is still running says so and ends.
+    // 修正がまだ実行中の監視のラウンドは、そう伝えて終了する。
     expect(body).toContain(
       "For `fix_in_flight` (a fix agent is working in the PR's worktree) nothing was read or written",
     );
     // Work in the user's own copy of the head branch keeps a start from
     // racing the user's push to that branch.
+    // ユーザー自身の head ブランチのコピーにある作業を考慮し、開始処理がそのブランチへのユーザーの push と競合しないようにする。
     expect(body).toContain(
       "the user's own copy of the head branch could not be squared with the PR",
     );
@@ -225,39 +262,49 @@ describe('bundled autofix-pr skill', () => {
     expect(body).toContain('`localWorkUnknown` is true');
     expect(body).toContain('have them fetch the branch or fix the checkout');
     // A --once round of a watch this session already runs spends its budget.
+    // このセッションが既に実行中の監視に対する --once ラウンドは、その監視の予算（push 回数）を消費する。
     expect(body).toContain("its push counts against that watch's budget");
     expect(body).toContain('`--no-work` skips its git scan');
     // One task drives a watch: each schedule mints its id, every other task
     // of the PR — from before a take-over, a /clear or a later start — is
     // deleted before the new one is made, and a round woken by one deletes it.
+    // 1 つの監視を動かすタスクは 1 つだけ: スケジュールのたびに ID を発行し、その PR の他のタスク —
+    // 乗っ取り前、/clear 前、後の開始から残ったもの — は新しいタスクを作る前に削除され、
+    // それらに起こされたラウンドはそのタスクを削除する。
     expect(body).toContain('`--task <gateTask>`');
     // Resume stops every other task of the watch before its round, and the
     // round is that task's.
+    // 再開（resume）はラウンドの前にその監視の他のタスクをすべて止め、ラウンドはそのタスクのものになる。
     expect(body).toContain(
       'autofix-pr schedule <pr> --again` and keep what it prints',
     );
     expect(body).toContain('with `--task <task>`');
     // Every helper of a round checks that its task still drives the watch.
+    // ラウンド内のすべてのヘルパーは、自分のタスクがまだその監視を動かしていることを確認する。
     expect(body).toContain(
       'as to every helper call of the round (`sync`, `snapshot`, `ci-log`, `push`, `reply`, `rerun`)',
     );
     // Only the user's own stop takes a watch from another session.
+    // 他セッションの監視を奪えるのは、ユーザー自身の stop 指示があった場合だけ。
     expect(body).toContain(
       "adding `--take-over` for a PR the user's `stop` named",
     );
     // A PR whose author cannot push is never watched: its tasks go, and a
     // cancelled or --once start ends the watch.
+    // 作者が push できない PR は監視しない: そのタスクは削除され、キャンセルされた開始や --once の開始は監視を終了する。
     expect(body).toContain('Such a PR is never watched: first delete');
     expect(body).toContain(
       'or `authorCanPush` is false (such a PR is never watched',
     );
     expect(body).toContain('or `wasEnded`, or `authorCanPush: false`, run');
     // A start that cannot record the user's instructions does not run on.
+    // ユーザーの指示を記録できなかった開始は、そのまま続行しない。
     expect(body).toContain(
       'if that write is refused or fails, the watch cannot carry them',
     );
     // Fixes run unattended only on the user's own answer, confirmed by the
     // tool's dialog; --yes never makes that choice.
+    // 修正を無人実行（確認なし）にするのは、ツールのダイアログで確認されたユーザー自身の回答があるときだけ。--yes はその選択をしない。
     expect(body).toContain('"Start, fixes run without asking"');
     expect(body).toContain('"Resume, fixes run without asking"');
     expect(body).toContain(
@@ -270,6 +317,7 @@ describe('bundled autofix-pr skill', () => {
       'On plain "Resume": `autofix_pr` with `command: "attended"` and `pr`.',
     );
     // A durable task a daemon restart brought back is resumed, not skipped.
+    // デーモンの再起動で戻ってきた永続（durable）タスクは、飛ばさずに再開する。
     expect(body).toContain(
       'unless `status` came through the `autofix_pr` tool with `preparedHere` false',
     );
@@ -277,6 +325,9 @@ describe('bundled autofix-pr skill', () => {
     // /clear) ends at the status that never asks, not at a helper that
     // would; one this process has not confirmed (a daemon restart) goes on
     // under the approval mode.
+    // もうこのセッションのものではない監視のラウンド（/clear 後に残ったタスク）は、確認を求めない status の
+    // 時点で終わり、確認を求めるヘルパーまで進まない。このプロセスで未確認のもの（デーモン再起動後）は
+    // 承認モードに従って続行する。
     expect(body).toContain(
       'Unless it lists the watch with `thisSession` true and `ended` null, delete (`cron_delete`) this task and end',
     );
@@ -284,16 +335,21 @@ describe('bundled autofix-pr skill', () => {
       'go on with the round, whose helpers and fix follow the approval mode',
     );
     // A round's push goes through the tool, never the shell, when it can.
+    // ラウンドの push は、可能な限りシェルではなくツール経由で行う。
     expect(body).toContain(
       'when it has to run through the shell, with no `autofix_pr` tool, set the shell tool',
     );
     // The start reports a watch only when its task exists.
+    // 開始処理は、タスクが実際に存在するときだけ監視中と報告する。
     expect(body).toContain('When step 8 created the task, tell the user');
     // Whether another session still runs a watch is the helper's to say.
+    // 他セッションがまだ監視を実行中かどうかは、ヘルパーが判断する。
     expect(body).toContain('`checkedRecently` true and no task of the PR');
     // The scheduled task — its gate the probe, run outside the model — is
     // made from what schedule printed before the round, which nothing the
     // round's fix agent did can change.
+    // スケジュールタスク — そのゲート（gate）はモデルの外で動くプローブ — は、ラウンド前に schedule が
+    // 出力した内容から作られる。そのため、ラウンドの修正エージェントが何をしても変えられない。
     expect(body).toContain(
       "They were printed before the round, so nothing the round's fix agent did can change them.",
     );
@@ -302,18 +358,25 @@ describe('bundled autofix-pr skill', () => {
     );
     // A daemon session reclaims an idle one, which would stop a session-only
     // watch with no report: the task it prints is durable and bound there.
+    // デーモンのセッションはアイドルなセッションを回収するので、セッション限定の監視が報告なしに止まって
+    // しまう。そのため出力されるタスクは永続（durable）で、そのセッションに紐付けられる。
     expect(body).toContain(
       'prints `durable: true` with `sessionMode: "current"`',
     );
     // A daemon conversation binds one task, so a second watch says so.
+    // デーモンの会話は 1 つのタスクしか紐付けられないので、2 つ目の監視はそう伝える。
     expect(body).toContain('`session_already_bound`');
     // A durable task of another session is project-visible: a bare stop must
     // leave it, and resume must warn about it, before anything is deleted.
+    // 他セッションの永続タスクはプロジェクト全体から見えるので、引数なしの stop はそれを残し、resume は何かを削除する前に警告しなければならない。
     expect(body).toContain('A task whose watch another session still runs');
     expect(body).toContain('delete no task of that PR');
     expect(body).toContain("whose gate names the watch's session");
   });
 
+  // 【補足】ヘルパーが拒否（refusal）時に返す「次の手順（next step）」と拒否コードを、CLI 側の
+  // refusal.ts のソースから正規表現で抜き出し、SKILL.md の「## Refusals」節にそれぞれの対応手順が
+  // 書かれていることを確認する。CLI 側に手順を追加したのに手順書を更新し忘れる、というずれを検出する。
   it('answers every step the helpers can name, each with what that step does', () => {
     const { body } = loadSkill();
     const section = body.slice(
@@ -322,6 +385,7 @@ describe('bundled autofix-pr skill', () => {
     );
     // The steps and codes as the helpers define them: read from their source,
     // as core does not import the CLI.
+    // ヘルパーが定義する手順とコード: core は CLI を import しないので、ソースファイルから読み取る。
     const source = fs.readFileSync(
       path.join(
         path.dirname(fileURLToPath(import.meta.url)),
@@ -349,6 +413,7 @@ describe('bundled autofix-pr skill', () => {
       expect(bullet(step), `no bullet for ${step}`).toBeDefined();
     }
     // What each step does, so two bodies cannot trade places unnoticed.
+    // 各手順が何をするか。2 つの項目の本文が入れ替わっても気付かれない、ということを防ぐ。
     const does: Record<string, string> = {
       retry: 'run the same call again',
       stop: 'Section "Stop"',
@@ -366,6 +431,7 @@ describe('bundled autofix-pr skill', () => {
       expect(bullet(step)).toContain(phrase);
     }
     // The codes whose line the section gives apart.
+    // この節が個別の行で扱っているコード。
     for (const code of [
       'busy',
       'partial',
@@ -380,15 +446,19 @@ describe('bundled autofix-pr skill', () => {
     }
     // `prepare` gives `pr_closed` the step `report` (a start has no watch to
     // stop): a resume, which has one, keys on the code instead.
+    // `prepare` は `pr_closed` に手順 `report` を与える（開始時には止めるべき監視が無いため）。監視を持つ resume はコードの方で判断する。
     expect(body).toContain(
       'A refusal with `refused: "pr_closed"` (the PR is merged or closed) → Section "Stop" for this PR',
     );
     // Nothing matches a refusal by its wording any more.
+    // 拒否をメッセージの文言で判定する記述はもう存在しない。
     expect(body).not.toContain('another autofix-pr helper is working');
     expect(body).not.toContain('fails saying');
     expect(body).not.toContain('refusal saying');
   });
 
+  // 【補足】修正エージェント（サブエージェント）向け brief の「## Never」節に、GitHub への書き込み系
+  // コマンドがすべて禁止として列挙されていることを確認する。GitHub への書き込みはメインセッションだけが行う。
   it("forbids the fix agent's brief every write to GitHub, which only the main session makes", () => {
     const { body } = loadSkill();
     const never = /## Never([\s\S]*?)## Verify/.exec(body)?.[1] ?? '';
@@ -405,6 +475,7 @@ describe('bundled autofix-pr skill', () => {
       expect(never).toContain(write);
     }
     // The merge a later push needs is made by a second call, held to it too.
+    // 後の push に必要なマージは 2 回目の呼び出しで行い、そちらにも同じ制約を課す。
     expect(body).toContain('whose `## Never` it is told to follow too');
   });
 
@@ -420,6 +491,7 @@ describe('bundled autofix-pr skill', () => {
       "It combines with the repository's auto-merge, which merges once those requirements are met.",
     );
     // The start confirmation says it too, not the opening paragraph alone.
+    // 開始時の確認文でも同じことを述べる（冒頭の段落だけでなく）。
     const confirm =
       /\n5\. \*\*Confirm\*\*([\s\S]*?)\n6\. /.exec(body)?.[1] ?? '';
     expect(confirm).toContain('it gets the PR ready to merge, and no further');
@@ -432,10 +504,12 @@ describe('bundled autofix-pr skill', () => {
       'With nothing pushed, post one anyway when `needsHuman` is not empty',
     );
     // What keeps the report from repeating is the helper's, not the round's.
+    // 報告が重複しないようにするのはラウンドではなくヘルパーの責任。
     expect(body).toContain(
       'a summary that answers no comments goes out once per head, and a later round posts one again only when it leaves something new for a person',
     );
     // A report that never reached the PR is not spent: the round runs again.
+    // PR に届かなかった報告は「済み」にならない: ラウンドが再実行する。
     expect(body).toContain(
       'One that never reached the PR is still owed, so a failed `reply` is run again with the same plan.',
     );
@@ -449,18 +523,21 @@ describe('bundled autofix-pr skill', () => {
     const { body } = loadSkill();
     const ciLogs = /3\. \*\*CI logs\.\*\*([^\n]*)/.exec(body)?.[1] ?? '';
     // A workflow that could not start, a run with no log, a log unavailable.
+    // 開始できなかったワークフロー、ログの無い実行、取得できないログ。
     expect(
       ciLogs.match(
         /out of the brief's events, list (?:it|them) under `## The round's own items`/g,
       ),
     ).toHaveLength(2);
     // A workflow that could not start, and a check its fix pushes left red.
+    // 開始できなかったワークフローと、修正の push 後も赤のままのチェック。
     expect(
       ciLogs.match(
         /never goes into the brief's events — only under `## The round's own items`/g,
       ),
     ).toHaveLength(2);
     // A spent check gets no log and no fix: a person's, recorded as handled.
+    // 試行回数を使い切ったチェックはログ取得も修正もしない: 人間の対応待ちとし、処理済みとして記録する。
     expect(ciLogs).toContain('with a `runId` and no `exhausted`, run');
     expect(ciLogs).toMatch(
       /`exhausted: true`[^]*?it is not fixed again\. It is `needs_human`[^]*?its `key` goes into `handledChecks`/,
@@ -493,6 +570,9 @@ describe('bundled autofix-pr skill', () => {
       'autofix-pr fix-end <n> --task <task> --attempt <attempt>',
     );
     // What the session writes into the notification has that shape.
+    // セッションが通知に書き込む内容がその形であること。
+    // 【補足】BackgroundFix はバックグラウンド修正の完了時にフォローアップ（`after-fix ...` 行）を生成する。
+    // SKILL.md に書かれた形式と実装の出力形式が一致することをここで突き合わせている。
     const fix = new BackgroundFix(
       'session-a',
       12,
@@ -521,6 +601,7 @@ describe('bundled autofix-pr skill', () => {
   it("keeps the brief's Events scoping consistent with the fields its instructions name", () => {
     const { body } = loadSkill();
     // The brief is the skill's only ```markdown block.
+    // brief はスキル内で唯一の ```markdown ブロック。
     const template = body.split('```markdown')[1]?.split('```')[0] ?? '';
     const named = [
       ...template.matchAll(/the snapshot says `(\w+): true`/g),
@@ -528,6 +609,8 @@ describe('bundled autofix-pr skill', () => {
     // The stale-base hint is a top-level snapshot field, not an event: the
     // scoping sentence must exempt the fields the instructions name, or the
     // brief forbids the very merge it commands.
+    // ベースが古いことを示すヒントはイベントではなくスナップショットのトップレベルのフィールド: 範囲を限定する文は
+    // 指示が名指しするフィールドを除外しなければならない。さもないと brief が、自ら命じたマージそのものを禁じてしまう。
     expect(named).toContain('baseBehind');
     const scoping = /Nothing else in that file is yours to act on([^\n]*)/.exec(
       template,
@@ -536,6 +619,8 @@ describe('bundled autofix-pr skill', () => {
     expect(scoping![1]).toContain('beyond the fields these instructions name');
   });
 
+  // 【補足】--in-place（ユーザーの作業ツリーで直接修正）と --watch の組み合わせでは、ラウンドごとに
+  // ユーザー承認を求め、無人実行や変更破棄（sync --discard）をしないことを手順書の文言で確認する。
   it('supports --watch and scheduled --in-place --watch with per-round approval and no unattended/discard', () => {
     const { config, body } = loadSkill();
     expect(config.description).toContain('[--watch]');
@@ -565,16 +650,19 @@ describe('bundled autofix-pr skill', () => {
       'prepare <pr> --repo <repo> --host <host> --in-place --take-over',
     );
     // Resume passes --in-place for in-place watches and never grants unattended to them.
+    // Resume は in-place の監視に --in-place を渡し、それらに無人実行を与えることはない。
     const resume = /\n## Resume\n([\s\S]*)$/.exec(body)?.[1] ?? '';
     expect(resume).toContain(
       'adding `--in-place` when the watch has `inPlace` true',
     );
     expect(resume).toContain('never for an `inPlace` watch');
     // Step-3 take-over explicitly skips step 5's cancel cleanup.
+    // 手順 3 の乗っ取りは、手順 5 のキャンセル時の後始末を明示的に飛ばす。
     expect(body).toContain(
       "skipping step 5's question and cancel cleanup and running only its last paragraph",
     );
     // R1-1: Start step 3 carves out --in-place for localUnpushedCommits/localUncommittedChanges.
+    // R1-1: 開始手順 3 は localUnpushedCommits / localUncommittedChanges について --in-place を例外扱いにする。
     expect(body).toContain(
       "for a worktree start (not `--in-place`), the user's own copy of the head branch could not be squared with the PR",
     );
@@ -582,6 +670,7 @@ describe('bundled autofix-pr skill', () => {
       "otherwise mention what the checkout holds as the user's own work (never discarded",
     );
     // R1-3: Round step 1 and In-place preserve clean unpushed commits on --in-place instead of discarding.
+    // R1-3: ラウンド手順 1 と In-place 節は、--in-place ではきれいな未 push コミットを捨てずに残す。
     expect(body).toContain(
       "For an `--in-place` watch, `synced: true` with `unpushed` commits means the user's own local commits sit cleanly on top of the PR head: do not run `sync --discard` and do not stop",
     );
@@ -589,14 +678,17 @@ describe('bundled autofix-pr skill', () => {
       '`sync` answering `synced: true` with `unpushed` commits on a clean checkout is **not** discarded and does **not** stop the round',
     );
     // R1-4: prepare takes --watch with --in-place only for scheduled starts.
+    // R1-4: prepare が --in-place と一緒に --watch を受け取るのはスケジュールされた開始のときだけ。
     expect(body).toContain(
       'adding `--in-place` when the start gave it — and also `--watch` when starting a scheduled `--in-place --watch` or `--in-place --every <n>`',
     );
     // R1-8: One-shot start on an already-running watch reports that the existing watch continues running.
+    // R1-8: 既に実行中の監視に対する 1 回限りの開始は、既存の監視が継続していると報告する。
     expect(body).toContain(
       'say that the existing watch continues running and `/autofix-pr stop <n>` ends it',
     );
     // R1-8 (PR #18546): Per-round proposal includes unpushed local commits count.
+    // R1-8（PR #18546）: ラウンドごとの提案に未 push のローカルコミット数を含める。
     expect(inPlace).toContain(
       'and when `sync` reported `unpushed` commits, that count (noting that approving "Fix it" pushes those local commits on top of the PR head too)',
     );
@@ -610,6 +702,8 @@ describe('bundled autofix-pr skill', () => {
     const raw = fs.readFileSync(skillPath, 'utf8');
     // Strict YAML frontmatter check (R2-9): unquoted `: ` in description would
     // fail yaml.parse and leak single quotes into argumentHint via fallback.
+    // 厳密な YAML フロントマター検査（R2-9）: description に引用符なしの `: ` があると yaml.parse が失敗し、
+    // フォールバック処理経由で argumentHint にシングルクォートが漏れ込む。
     const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
     expect(fmMatch).not.toBeNull();
     const doc = yaml.parseDocument(fmMatch![1]!);
@@ -648,6 +742,7 @@ describe('bundled autofix-pr skill', () => {
     expect(brief).toMatch(/`review` body/);
 
     // Section-sliced assertions for Start, Round, After a background fix, and Resume.
+    // Start、Round、After a background fix、Resume の各節を切り出して検証する。
     const startSection = body.split('## Start')[1]?.split('## Round')[0] ?? '';
     expect(startSection).toContain(
       'adding `--no-reply` if given, `--no-resolve` if given',

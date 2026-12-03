@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 処理中表示の先頭に置くスピナーアイコンを、状態に応じて出し分ける部品。
+// 判定は次の順:
+// 1. モデル応答中（Responding）または forceSpinner、かつフック実行中でない → 虹色のアニメーション
+//    スピナー（ModelSpinner）。スクリーンリーダー向けには代替テキストを渡す。
+// 2. それ以外で nonRespondingDisplay（確認待ちの「⠏」やフックのアイコン等）が指定されている → その文字を表示。
+//    スクリーンリーダー有効時は記号の代わりに読み上げ用の文言を出す（アクセシビリティ対応）。
+// 3. どちらでもない → 何も描画しない。
+// 主な呼び出し元は components/LoadingIndicator.tsx。
 import type React from 'react';
 import { Text, useIsScreenReaderEnabled } from 'ink';
 import type { SpinnerName } from 'cli-spinners';

@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /model スラッシュコマンドの定義（使用する LLM モデルの切り替え）。
+//   - /model <モデル名> [推論強度] [--session-only] … 指定モデルへ直接切り替える（既定では設定に保存）
+//   - /model（引数なし）                             … ModelSelector（components/ModelSelector.tsx）ダイアログを開く
+// モデル一覧は Config.getModelProviderManager().listModels() から取得し、推論強度・コンテキストウィンドウの
+// モデル別設定は utils/modelPreference.ts の setModelPreference() で保存する。
+// 非同期処理の途中で状況（セッション・モデル・別の /model 操作）が変わった場合に古い操作を破棄する
+// 「リビジョン番号」による競合対策が随所にある（modelChangeRevisions 参照）。
+// BuiltinCommandLoader.ts で組み込みコマンドとして登録される。
+
 import React from 'react';
 import {
   getDisplayString,
@@ -42,8 +51,15 @@ import {
 } from '../utils/reasoningEffort.js';
 import { formatContextWindowCommandSuffix } from '../utils/contextWindow.js';
 
+// 【補足】Config ごとの「モデル変更操作の通し番号」。/model を実行するたびに +1 し、
+// 非同期処理の完了時に自分の番号がまだ最新かを確かめる。後から別の /model が走っていれば古い方は結果を捨てる。
+// WeakMap はキー（Config）が他から参照されなくなると自動で GC される Map（Java の WeakHashMap に相当）。
 const modelChangeRevisions = new WeakMap<Config, number>();
 
+// 【補足】モデル切り替えの本体。config.setModel() で切り替え（第 2 引数は「セッションのみか」）、
+// 推論強度・コンテキストウィンドウが明示されていれば追加で保存する。
+// 戻り値は保存に成功したか（false なら切り替え自体はできたが、設定ファイルへの保存に失敗）。
+// 各 await の後で assertCurrent() を呼び、状況が変わっていれば例外を投げて以降の更新を中止する。
 async function applyModelSelection(
   context: CommandContext,
   config: Config,
@@ -64,7 +80,7 @@ async function applyModelSelection(
       config.getModelRequestIdentity() !== identity ||
       config.getSessionId() !== sessionId
     )
-      throw new Error('会话目标已变化，模型更新已取消。');
+      throw new Error('会话目标已变化，模型更新已取消。'); // （会話の対象が変わったため、モデルの更新を取り消した）
   };
   const saved = await config.setModel(modelId, !persist);
   assertCurrent();
@@ -102,6 +118,8 @@ function parseEffortArg(
   return effortArg ? parseReasoningEffortLevel(effortArg) : undefined;
 }
 
+// 【補足】Pick<T, K> は型 T から K のプロパティだけを抜き出した型を作るユーティリティ型。
+// 推論強度が未指定（undefined）なら検査不要で null、指定がモデル非対応ならエラーメッセージを返す。
 function validateModelEffort(
   entry: Pick<
     EffortCapableModel,
@@ -120,7 +138,11 @@ function validateModelEffort(
   return null;
 }
 
+// 【補足】& は交差型（intersection type）。EffortCapableModel のプロパティに display_name: string を必須で加えた型。
 type LocalModel = EffortCapableModel & { display_name: string };
+
+// 【補足】カスタムプロバイダー（設定ファイルで定義したモデル）だけを、/model の名前指定で使う形に変換する。
+// 推論強度の候補から 'none' を除き、'none' に対応しているかは supportsDisabled として別に持つ。
 
 async function getLocalModels(config: Config): Promise<LocalModel[]> {
   return (await config.getModelProviderManager().listModels())
@@ -147,6 +169,7 @@ async function getCompletionModels(
   }));
 }
 
+// 【補足】キー（ID）または表示名で、大文字小文字を区別せずにモデルを探す。
 function findLocalModel(
   models: readonly LocalModel[],
   modelName: string,
@@ -186,6 +209,8 @@ export const modelCommand: SlashCommand = {
       sessionId !== config.getSessionId()
     )
       return [];
+    // 【補足】補完候補のラベルには表示名を使うが、同じ表示名のモデルが複数ある場合（別プロバイダーの同名モデルなど）は
+    // 区別できるよう description にキーを添える。そのため先に表示名ごとの件数を数えている。
     const labelCounts = new Map<string, number>();
     for (const model of models) {
       const label = model.display_name || model.key;
@@ -214,6 +239,11 @@ export const modelCommand: SlashCommand = {
     const parts = args.trim().split(/\s+/).filter(Boolean);
     const positionalParts = parts.filter((part) => !part.startsWith('--'));
 
+    // 【補足】引数ありの場合（/model <名前> [強度]）。モデルの探索順:
+    //   1. カスタムプロバイダーのモデルから、位置引数全体を名前として探す
+    //   2. 見つからず単語が 2 つ以上あれば、最後の単語を推論強度、残りを名前として再検索
+    //   3. それでもなければ、アカウント系も含む全プロバイダーのモデルで 1・2 と同じ探索
+    // 例: "/model qwen3 coder high" → 「qwen3 coder high」が無ければ「qwen3 coder」＋強度 high と解釈する。
     if (positionalParts.length > 0) {
       const suppliedName = positionalParts.join(' ');
       // Default to persisting the selection so the choice survives restarts.
@@ -239,6 +269,7 @@ export const modelCommand: SlashCommand = {
       const previousModel = gcConfig.getModel();
       const revision = (modelChangeRevisions.get(gcConfig) ?? 0) + 1;
       modelChangeRevisions.set(gcConfig, revision);
+      // 【補足】一覧取得（await）の間に状況が変わっていたら、何も表示せずに終了する。
       const models = await getLocalModels(gcConfig);
       if (
         context.services.agentContext?.config !== gcConfig ||
@@ -300,6 +331,8 @@ export const modelCommand: SlashCommand = {
         );
         return;
       }
+      // 【補足】?? は Null 合体演算子（nullish coalescing）。entry が null/undefined のときだけ右辺を使う。
+      // providerModel! の ! は「ここでは必ず値がある」というコンパイラー向けの宣言（直前のチェックで保証済み）。
       const effortEntry = entry ?? {
         display_name: providerModel!.displayName,
         efforts: providerModel!.capabilities.reasoning.supportedEfforts,
@@ -365,6 +398,8 @@ export const modelCommand: SlashCommand = {
       return;
     }
 
+    // 【補足】ダイアログ表示中に状況が変わった、またはダイアログが閉じられた場合、isCurrent() は false になる。
+    // ダイアログからの選択（onSelect）もこれで検査し、古いダイアログからの適用を防ぐ。
     const identity = gcConfig.getModelRequestIdentity();
     const sessionId = gcConfig.getSessionId();
     const revision = (modelChangeRevisions.get(gcConfig) ?? 0) + 1;
@@ -437,6 +472,7 @@ export const modelCommand: SlashCommand = {
           // to this session only.
           // Enter は再起動後も使えるよう選択を保存し、s は現在のセッションだけに適用する。
           const persist = options?.persist ?? true;
+          // 【補足】選択の適用自体も新しいリビジョンとして登録し、適用中に別の操作が始まれば途中で打ち切る。
           const selectionRevision = revision + 1;
           modelChangeRevisions.set(gcConfig, selectionRevision);
           // Other rows the user tuned in the picker, written before the switch.

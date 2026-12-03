@@ -41,15 +41,25 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 
+// 【補足】このファイルの役割: ワークスペースのファイル読み取り系 API（ファイル一覧 query / ファイル読み込み read / スコープ取得 /
+// ディレクトリ一覧 / ワークツリー元情報）が、権限・メタデータの確認でどのように DB を読むかを MySQL 上で検証する結合テスト（IT）。
+// 親クラス WorkspaceFileStoreTest（H2 版）を継承し、source() を使い捨て MySQL データベースに差し替えて親のテストも MySQL で再実行する。
+// 主な検証観点:
+// - 読み取りの事前確認（preflight）は、メタデータを更新中の未コミットトランザクションの行ロックを待たない（読み取りの応答性）。
+// - 古いスナップショットを持つトランザクション内から呼ばれたら、ファイル I/O の前に拒否する（古い権限で読ませない）。
+// - 最終的な受付判定（ディレクトリ列挙後の再確認、所有者判定、アップロード）は、ロック付き読み取りで最新の権限を使う。
+// WorkspaceFileProcess（実際にファイル操作を行う外部プロセス呼び出し）は Mockito の mockStatic で static メソッドごと差し替えている。
 class WorkspaceReadScopeMySqlIT extends WorkspaceFileStoreTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 
+    // 【補足】親クラスのセットアップから呼ばれ、テスト用の使い捨て MySQL データベースのデータソースを返す。
     @Override
     protected DataSource source() {
         database = new IsolatedManagedSchemaMySqlTestDatabase();
         return database.source();
     }
 
+    // 【補足】使い捨てデータベースを削除する。
     @AfterEach
     void closeDatabase() {
         if (database != null) {
@@ -60,6 +70,10 @@ class WorkspaceReadScopeMySqlIT extends WorkspaceFileStoreTest {
     @ParameterizedTest
     @CsvSource({"query, workspace", "query, grant", "read, workspace", "read, grant",
         "directory, workspace", "directory, grant", "worktree, workspace", "worktree, grant"})
+    // 【補足】別接続でワークスペース行（表示名）またはアクセス権行（ロール）を更新したまま未コミットにしておき、
+    // 各読み取り経路を別スレッドで実行する。sys.innodb_lock_waits で ma_workspace 系のロック待ちが発生していないことを確認する。
+    // 読み取りがロック待ちをすると、メタデータ更新中は全員のファイル閲覧が止まってしまう。
+    // System.out の WORKSPACE_READ_PROBE 行は、CI ログで経路ごとの結果を確認するための診断出力。
     @Timeout(30)
     void readPreflightDoesNotWaitForMetadataWriter(String route, String metadata) throws Exception {
         try (var writer = database.source().getConnection(); var pool = Executors.newSingleThreadExecutor()) {
@@ -88,6 +102,9 @@ class WorkspaceReadScopeMySqlIT extends WorkspaceFileStoreTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"query", "read", "scope", "directory", "worktree"})
+    // 【補足】呼び出し元がすでに REPEATABLE READ トランザクションを開いている（ambient = 周囲にある）状態で各読み取り API を呼ぶと、
+    // 古いスナップショットで権限判定しないよう workspace_unavailable で拒否し、ファイル操作プロセスを一切呼ばない
+    // （process.verifyNoInteractions）ことを確認する。
     void readEntryPointsRejectAnAmbientOldSnapshotBeforeIo(String route) {
         var transaction = new TransactionTemplate(new DataSourceTransactionManager(database.source()));
         transaction.setIsolationLevel(java.sql.Connection.TRANSACTION_REPEATABLE_READ);
@@ -113,6 +130,10 @@ class WorkspaceReadScopeMySqlIT extends WorkspaceFileStoreTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"revoke", "operator", "generation", "config", "kind", "fence"})
+    // 【補足】ディレクトリ一覧の取得中（実ディレクトリの確認 verifiedRoot の直後）に権限やワークスペース設定が変わった場合、
+    // 列挙後の再確認（postcheck）で検出して拒否することを検証する。
+    // spy（本物のオブジェクトを部分的に差し替える Mockito 機能）で guard.verifiedRoot をフックし、トランザクション外で 1 回だけ変更を加える。
+    // 権限剥奪・ロール変更・種別変更は workspace_not_found（存在を隠す）、世代・設定・フェンスの変更は workspace_unavailable になる。
     void directoryPostcheckRejectsChangesAcrossEnumeration(String change) {
         var observedGuard = spy(guard);
         var changed = new AtomicBoolean();
@@ -146,6 +167,9 @@ class WorkspaceReadScopeMySqlIT extends WorkspaceFileStoreTest {
 
     @ParameterizedTest
     @CsvSource({"OWNER, OPERATOR, false", "OPERATOR, OWNER, true"})
+    // 【補足】トランザクション内で古いロールを読んだ後、別スレッドがロールを変更・コミットしても、
+    // 所有者向けディレクトリ解決（resolveOwnedDirectory）はロック付き読み取りで最新のロールを使って判定することを検証する。
+    // OWNER → OPERATOR に降格されたら拒否、OPERATOR → OWNER に昇格されたら許可。
     void ownerAdmissionUsesTheLockedGrantAfterAnOlderOrdinaryView(String before, String after, boolean allowed) {
         jdbc.update("UPDATE ma_workspace_access SET role = ?", before);
         var transaction = new TransactionTemplate(new DataSourceTransactionManager(database.source()));
@@ -166,6 +190,8 @@ class WorkspaceReadScopeMySqlIT extends WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】上と同様に、ワークスペース種別が ROOT から CHILD_GIT（子ワークスペース）に変わった後は、古い読み取り結果ではなく
+    // 最新の種別で判定し、workspace_not_found で拒否することを確認する。
     @Test
     void ownerAdmissionUsesTheLockedKindAfterAnOlderOrdinaryView() {
         var transaction = new TransactionTemplate(new DataSourceTransactionManager(database.source()));
@@ -185,6 +211,12 @@ class WorkspaceReadScopeMySqlIT extends WorkspaceFileStoreTest {
     @ParameterizedTest
     @ValueSource(strings = {"workspace", "grant"})
     @Timeout(30)
+    // 【補足】ファイルアップロードの 2 段階を検証する。
+    // 1. 事前確認（preflight）はメタデータ更新中でも待たずに通り、トランザクション外でリクエスト本文を読む
+    //    （本文の受信は遅くなり得るので、DB ロックを持ったまま読まない）。
+    // 2. 最終受付はメタデータ行のロックを待ち、更新がコミットされたら最新状態で判定する:
+    //    世代変更 → workspace_file_scope_changed、ロールを READER に → workspace_forbidden。
+    // 3. 拒否はファイル I/O の前に起き（upload が呼ばれたら AssertionError）、アップロード操作行も作られない。
     void uploadPreflightReadsTheBodyButFinalAdmissionWaitsForMetadata(String metadata) throws Exception {
         var uploads = com.alibaba.qwen.code.managedagent.VerificationFixtures.configure(new WorkspaceFileUploadStore(
                 files, registry, guard, ssh, properties, jdbc, new DataSourceTransactionManager(database.source()),
@@ -235,6 +267,7 @@ class WorkspaceReadScopeMySqlIT extends WorkspaceFileStoreTest {
 
     @Test
     @Timeout(30)
+    // 【補足】別接続がテナントの配置ロック（placement guard）を持っていても、ワークツリーの元情報取得は待たずに 5 秒以内に返ることを確認する。
     void worktreeSourceDoesNotWaitForThePlacementGuard() throws Exception {
         try (var writer = database.source().getConnection(); var pool = Executors.newSingleThreadExecutor()) {
             writer.setAutoCommit(false);
@@ -249,6 +282,8 @@ class WorkspaceReadScopeMySqlIT extends WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】route に応じた読み取り API を 1 回実行し、結果を確認する補助メソッド。ファイル系はプロセス呼び出しをモックし、
+    // その呼び出しがトランザクション外で行われること（DB ロックを持ったまま外部 I/O をしない）も確認する。
     private void readRoute(String route) {
         if ("directory".equals(route)) {
             assertThat(creation().directories("tenant", "actor", workspace, ".").directories())
@@ -278,6 +313,7 @@ class WorkspaceReadScopeMySqlIT extends WorkspaceFileStoreTest {
                 guard, registry, properties, new ObjectMapper(), Clock.systemUTC());
     }
 
+    // 【補足】現在の DB で ma_workspace 系テーブルに対する InnoDB のロック待ちが何件あるかを sys スキーマから数える。
     private long metadataWaits() {
         return jdbc.queryForObject("SELECT COUNT(*) FROM sys.innodb_lock_waits"
                 + " WHERE locked_table LIKE CONCAT('%', DATABASE(), '%') AND locked_table LIKE '%ma_workspace%'", Long.class);

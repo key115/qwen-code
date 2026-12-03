@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./sdkMcpController.ts のユニットテスト。
+// SDK MCP サーバー（SDK を使うホストアプリ側で動く MCP サーバー）へ CLI から送る MCP リクエストが、
+// 「それを発行したターン（1 回のユーザー入力〜応答の単位）」の中断シグナルに結び付けられることを検証する。
+// ターンが中断されたら、そのターンで発行した MCP リクエストだけが中断され、次のターンやセッション全体は
+// 巻き込まれないこと、セッションが中断されたら進行中のリクエストも中断されることが確認ポイント。
 import { describe, expect, it, vi } from 'vitest';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { createMinimalSettings } from '../../../config/settings.js';
@@ -12,6 +17,8 @@ import type { IControlContext } from '../ControlContext.js';
 import type { IPendingRequestRegistry } from './baseController.js';
 import { SdkMcpController } from './sdkMcpController.js';
 
+// 【補足】保留中リクエストの登録簿（ControlDispatcher が実装）をすべて空のモック関数で置き換える。
+// このテストでは登録の中身は検証しないので、呼ばれても何もしないダミーで十分。
 function createRegistry(): IPendingRequestRegistry {
   return {
     registerIncomingRequest: vi.fn(),
@@ -22,6 +29,17 @@ function createRegistry(): IPendingRequestRegistry {
 }
 
 describe('SdkMcpController', () => {
+  // 【補足】手順:
+  //   1. session / firstTurn / secondTurn の 3 つの AbortController を用意し、getActiveTurnAbortSignal は
+  //      変数 activeTurnSignal（最初は firstTurn）を返すようにする
+  //   2. sendControlRequest をスパイし、渡された signal を記録して、abort されたら reject する Promise を返す
+  //      （SDK への実通信はせず、中断の伝搬だけを観察する）
+  //   3. 1 件目のリクエスト送信後、アクティブなターンを secondTurn に切り替えてから firstTurn を中断
+  //      → 1 件目は 'Request aborted' で失敗し、セッションと secondTurn は中断されない
+  //      （送信時点のターンに結び付いており、「現在の」ターンを後から参照していないことの確認）
+  //   4. 2 件目送信後にセッション自体を中断 → 2 件目も中断され、secondTurn は影響を受けない
+  // request.then(成功, 失敗) で結果を { status } オブジェクトに変換しているのは、未処理の Promise 拒否
+  // （unhandled rejection）警告を避けつつ、後で結果を検証するため。
   it('binds an SDK MCP request to the turn that created it', async () => {
     const session = new AbortController();
     const firstTurn = new AbortController();

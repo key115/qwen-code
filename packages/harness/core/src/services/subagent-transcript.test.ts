@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: subagent-transcript.ts の主要機能を、一時ディレクトリ上の実ファイルで検証するテスト。
+// サブエージェントの会話（親会話から分岐した sidechain）は <セッション>/subagents/agent-<agentId>.jsonl に、
+// 付随情報（エージェント種別・起動元ツール呼び出し ID）は agent-<agentId>.meta.json に保存される。
+// - writeSubagentMetadata(): メタデータを一時ファイル経由で原子的に書き、確定後に履歴へも公開する。
+// - createSubagentTranscriptRecorder(): サブエージェントのメッセージを記録するレコーダーを作る（agents/run-agent.ts 等から使用）。
+// - readSubagentTranscript(): 保存済みの会話を読み戻す（サブエージェントの再開・表示に使う）。
+// setConfigHomeDirOverride() で設定ホーム（保存先の基点）を一時ディレクトリに向け、実ユーザー環境を汚さないようにしている。
 import { getSessionTranscriptPath } from './transcript-paths.js';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -28,11 +35,14 @@ import {
 } from './subagent-transcript.js';
 import { TranscriptStore } from './transcript/store.js';
 
+// 【補足】fs/promises は本物を使いつつ、rename だけを「本物を呼ぶスパイ」に置き換える。
+// 特定のテストで rename を一度だけ失敗させ、書き込み途中で失敗したときの挙動を確認するため。
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return { ...actual, rename: vi.fn(actual.rename) };
 });
 
+// 【補足】作成した一時ディレクトリ。afterEach で削除し、設定ホームの上書きも解除する。
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -45,6 +55,12 @@ afterEach(async () => {
 });
 
 describe('writeSubagentMetadata', () => {
+  // 【補足】メタデータの書き込み順序の検証:
+  // 1. .meta.json（サイドカーファイル）がディスク上に確定してから、publishCommittedEntries で履歴に agent_metadata を公開する。
+  //    （公開コールバックの中でファイルを読み、既に内容があることを確認している）
+  // 2. 後半: rename（一時ファイル → 本番ファイルの置き換え）を失敗させると例外になり、既存の .meta.json は古い内容のまま、
+  //    .tmp の残骸も残らず、履歴への公開も追加で行われない。中途半端な状態を作らないことの確認。
+  // createAgentId() は 'a' + 16 桁の 16 進数の ID を作る。
   it('publishes agent metadata only after the sidecar is durable', async () => {
     const configRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), 'subagent-metadata-'),
@@ -117,6 +133,8 @@ describe('writeSubagentMetadata', () => {
 });
 
 describe('createSubagentTranscriptRecorder', () => {
+  // 【補足】サブエージェントが別の git worktree（作業ツリー）で動く場合、記録されるメッセージには
+  // 親の作業ディレクトリではなく、子の worktree の cwd とブランチ名が付くことを確認する。
   it('stamps sidechain messages with the child worktree cwd and branch', async () => {
     const configRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), 'subagent-worktree-transcript-'),
@@ -180,6 +198,9 @@ describe('createSubagentTranscriptRecorder', () => {
     });
   });
 
+  // 【補足】メインエージェントが途中で EnterWorktree（別 worktree への移動）をしても、サブエージェントの記録は
+  // セッション開始時の元のプロジェクト（getSessionArtifactProjectRoot）配下に保存され、移動先側には作られない。
+  // 保存場所がぶれると、後で同じセッションのサブエージェント履歴を見つけられなくなるため。
   it('keeps child artifacts in the original session bucket after main EnterWorktree', async () => {
     const configRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), 'subagent-stable-session-bucket-'),
@@ -253,6 +274,7 @@ describe('createSubagentTranscriptRecorder', () => {
   });
 });
 
+// 【補足】テスト用のユーザーメッセージ / アシスタントメッセージを作るヘルパー。
 function userMessage(
   uuid: string,
   content: string,
@@ -291,6 +313,8 @@ function assistantMessage(
 }
 
 describe('readSubagentTranscript', () => {
+  // 【補足】旧形式のエージェント ID（エージェント種別名を含む長い ID）で保存された履歴とメタデータも、保存時の ID のまま読めること。
+  // コロン ':' を含む ID は Windows ではファイル名に使えないため、win32 以外でのみ検証する。
   it.each([
     'adeep-research_research_subagent-0123456789abcdef',
     ...(process.platform === 'win32'
@@ -338,6 +362,8 @@ describe('readSubagentTranscript', () => {
     });
   });
 
+  // 【補足】同じファイルに別エージェント（worker-2）のより新しいメッセージが混ざっていても、
+  // 指定したエージェント（worker-1）の最新の末端（leaf）を選び、そこまでの会話だけを返す。メタデータが無ければ null。
   it('resolves the latest sidechain leaf for the requested agent', async () => {
     const configRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), 'subagent-transcript-read-'),
@@ -420,6 +446,8 @@ describe('readSubagentTranscript', () => {
     ]);
   });
 
+  // 【補足】親チェーン（parentUuid をたどった連なり）を最後までたどった後で、他エージェントのメッセージを除外する。
+  // 対象エージェントの最初のメッセージの親が別エージェントのものでも、途中でたどるのをやめずに処理し、結果からは除く。
   it('removes other agents after walking the complete parent chain', async () => {
     const configRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), 'subagent-transcript-parent-scope-'),
@@ -497,6 +525,9 @@ describe('readSubagentTranscript', () => {
     ]);
   });
 
+  // 【補足】ファイル内の active-leaf レコード（現在の末端の記録）が別エージェントを指していても無視し、
+  // 対象エージェントの中で最も新しい分岐（未完了で stop_reason が null の応答でも、より新しいもの）から再開する。
+  // 古い完了済み応答（oldStableUuid）は別分岐なので結果に含まれない。
   it('ignores another agent active leaf and resumes the latest target branch', async () => {
     const configRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), 'subagent-transcript-latest-branch-'),
@@ -601,6 +632,9 @@ describe('readSubagentTranscript', () => {
     ]);
   });
 
+  // 【補足】一度閉じたサブエージェントの会話を読み戻し、復元した leaf を親として続きを書き込めることを確認する。
+  // 結果として親（parentUuid）が null のルートは 1 つだけで、3 件目は 2 件目（前回の最後の応答）につながる＝
+  // 会話が 2 本に分裂せず 1 本の連続した履歴になる。'AT-MEM-7319' は記憶が引き継がれたことを示す目印の文字列。
   it('continues a reopened sidechain from the restored leaf', async () => {
     const configRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), 'subagent-transcript-resume-'),
@@ -687,6 +721,9 @@ describe('readSubagentTranscript', () => {
     });
   });
 
+  // 【補足】会話圧縮（compaction: 長くなった履歴を要約に置き換えてコンテキストウィンドウを節約する処理）の後は、
+  // 圧縮境界（compact_boundary）・要約・その後の応答だけを復元し、圧縮前の古いメッセージは読み戻さない。
+  // 古い履歴まで戻すと、圧縮した意味がなくなりトークン上限を超えてしまうため。
   it('restores the post-compression state instead of the pre-compression events', async () => {
     const configRoot = await fs.mkdtemp(
       path.join(os.tmpdir(), 'subagent-transcript-compact-'),

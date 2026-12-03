@@ -21,6 +21,12 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: 拡張機能（extension）のエージェントを親セッションのランタイム上で起動する前に呼ばれる
+// ManagedExtensionAgentLaunch.requireRuntimeOwner()（起動要求に書かれた「ランタイム所有者」が、親セッションの
+// 現在有効なランタイムと完全に一致するかを確認するチェック）を H2 で検証する単体テスト。
+// setup では、親セッション用のランタイムスロット（ma_runtime_slot）と READY のバインディング（ma_runtime_binding）を作り、
+// それを指す owner JSON（実行モード developer-process-group、bindingId/generation/workspaceGeneration）を用意する。
+// 一致しない所有者を受け入れると、別セッションや古いランタイムの権限を「借りて」エージェントが起動してしまう。
 class ManagedExtensionAgentLaunchTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final SessionRecord parent = new SessionRecord("tenant", "parent", "agent", null, "Parent", "ACTIVE",
@@ -53,6 +59,8 @@ class ManagedExtensionAgentLaunchTest {
         owner.putObject("runtime").put("bindingId", "binding").put("generation", "1").put("workspaceGeneration", "1");
     }
 
+    // 【補足】元の状態なら通る。スロットの有効バインディングが別物に替わった、ドレイン（停止準備）要求中、
+    // 世代（generation）が進んだ、のいずれでも拒否されることを確認する。
     @Test
     void onlyTheOriginalReadyParentOwnerCanLaunchFromTheActivePackageSnapshot() {
         verify();
@@ -66,6 +74,8 @@ class ManagedExtensionAgentLaunchTest {
         assertThrows(ManagedAgentException.class, this::verify);
     }
 
+    // 【補足】分離キー（別の子セッション用）、ストレージ、能力ダイジェスト（通常ワークスペース用プロファイル）、
+    // 実行モード（linux-cgroup）、ワークスペース世代のどれか 1 つでも食い違えば拒否されることを、1 項目ずつ変えて確認する。
     @Test
     void rejectsAnotherHarnessStorageOrExecutionProfileWithoutBorrowingItsOwner() {
         jdbc.update("UPDATE ma_runtime_binding SET isolation_key='child'");

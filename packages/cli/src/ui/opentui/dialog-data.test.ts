@@ -8,12 +8,30 @@
  * Backend-facing integration tests for the dialog data/result wiring (R2):
  * model entries + selection persistence, theme application, permissions data
  * + mutations, and the MCP/extension feeds for the mounted dialogs.
+ *
+ * 日本語
+ * ダイアログのデータ供給・結果処理の配線（R2）に対する、バックエンド寄りの結合テスト:
+ * モデル一覧のエントリと選択結果の永続化、テーマの適用、権限データとその変更、
+ * そしてマウントされたダイアログ向けの MCP / 拡張機能（extension）の一覧データを検証する。
  */
+
+// 【補足】このファイルの役割:
+// dialog-data.ts（OpenTUI ダイアログの「データ組み立て」と「選択結果の反映」を担う関数群）のテスト。
+// ダイアログの見た目は描画せず、関数に Config / LoadedSettings のスタブを渡して、
+//  - 一覧に何が並ぶか（buildModelEntries / buildMcpServers / buildExtensionRows など）
+//  - ユーザーの選択で Config のどのメソッドが呼ばれ、settings のどのキー・スコープに何が書かれるか
+//    （applyModelSelection / applyThemeSelection / addPermissionRule など）
+// を確認する。実際の呼び出し元は opentui-dialog-mount.tsx。
+// 多くのテストは「ink 版（ModelDialog.tsx など）と同じ挙動か」を基準にしている。
+// 共通パターン: Config は必要なメソッドだけを持つオブジェクトを型キャストして作り（stubConfig）、
+// 呼び出しは vi.fn()（Mockito の mock に近い呼び出し記録付き関数）で検証する。
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { SubscriptionOAuthError } from '@qwen-code/qwen-code-core/qwen/subscription-oauth-client.js';
 
+// 【補足】サブスクリプションのセッションを常に「サインイン済み」とみなすモック。
+// vi.mock はファイル先頭に巻き上げ（hoist）られ、import より先に適用される。
 vi.mock('@qwen-code/qwen-code-core/qwen/subscription-session.js', () => ({
   QwenSubscriptionSession: class {
     isSignedIn = () => true;
@@ -23,6 +41,9 @@ vi.mock('@qwen-code/qwen-code-core/qwen/subscription-session.js', () => ({
 // theme.ts (via the dialog modules) builds a SyntaxStyle at module scope,
 // which needs the OpenTUI native FFI — unavailable in the test runtime. Stub
 // the graphics surface like the other dialog tests do.
+// theme.ts（ダイアログモジュール経由で読み込まれる）はモジュール読み込み時に SyntaxStyle を生成し、
+// それには OpenTUI のネイティブ FFI（Foreign Function Interface: ネイティブライブラリ呼び出し）が必要だが、
+// テスト実行環境では使えない。他のダイアログテストと同様に描画まわりをスタブ化する。
 vi.mock('@opentui/core', () => ({
   SyntaxStyle: { fromStyles: () => ({}) },
   MouseButton: { LEFT: 0 },
@@ -64,6 +85,8 @@ import {
   type OpenTuiModelEntry,
 } from './dialogs-model.js';
 
+// 【補足】settings.setValue で書き込まれた 1 件分の記録（どのスコープの、どのキーに、何を書いたか）。
+// テストはこの配列を見て「どこへ永続化されたか」を検証する。
 interface WrittenValue {
   scope: SettingScope;
   key: string;
@@ -75,6 +98,13 @@ interface FakeSettings {
   written: WrittenValue[];
 }
 
+// 【補足】LoadedSettings（ユーザー設定/ワークスペース設定/マージ結果を束ねるクラス）の偽物を作る。
+//  - user / workspace: スコープごとの生の設定オブジェクト
+//  - merged: 実際のコードが読む「マージ後のビュー」。getter にして毎回最新を返す
+//  - setValue: 書き込みを written に記録し、テーマ（ui.theme）と権限（permissions.*）だけは
+//    merged と各スコープにも反映して、本物の LoadedSettings の挙動を最小限に再現する
+//  - isTrusted: ワークスペースが信頼済みか（未信頼なら workspace スコープへ書けない）
+// 戻り値の written を使って、テスト側で書き込み内容を検証できる。
 function createFakeSettings(options?: {
   isTrusted?: boolean;
   user?: Settings;
@@ -135,11 +165,18 @@ function createFakeSettings(options?: {
   return { settings, written };
 }
 
+// 【補足】Partial<Config>（全プロパティを省略可能にした型）を Config として扱う簡易スタブ生成。
+// テストで必要なメソッドだけを渡せばよい。未定義メソッドが呼ばれると実行時エラーになる。
 function stubConfig(overrides: Partial<Config>): Config {
   return overrides as Config;
 }
 
+// 【補足】モデル選択ダイアログに並べる行（エントリ）の組み立てを検証する。
+// モード（primary=メインモデル / fast / image / vision など）ごとに表示対象のモデルが絞り込まれる。
 describe('buildModelEntries', () => {
+  // 【補足】メインモデル選択（primary）では、サブスクリプション（QWEN_SUBSCRIPTION）のモデルが
+  // ゲートウェイの返した順序のまま先頭に並び、その後に他プロバイダーのモデルが続くことを確認。
+  // fast モードでは並び替えず、カタログ順のままであることも確認している。
   it('keeps subscription models in gateway order in the primary picker', () => {
     const catalog = [
       { id: 'api', label: 'API', authType: AuthType.USE_OPENAI },
@@ -164,6 +201,9 @@ describe('buildModelEntries', () => {
     );
   });
 
+  // 【補足】以降のテストで共有するモデルカタログ。各フラグの意味:
+  //  fastOnly=fast モード専用 / imageOnly=画像生成専用 / visionOnly=画像理解専用 /
+  //  supportsImageGeneration=画像生成も可能 / isRuntimeModel=実行時に追加されたモデル（runtimeSnapshotId で識別）
   const models = [
     {
       id: 'm1',
@@ -205,6 +245,9 @@ describe('buildModelEntries', () => {
     },
   ];
 
+  // 【補足】primary モードでは fast 専用・画像専用・vision 専用・（現在の認証方式と異なる）OAuth モデルが除外され、
+  // 通常モデル m1 と実行時モデル rt1 だけが残ることを確認。行のキーは「認証方式 + モデル ID + baseUrl」で作られる。
+  // `(() => models) as Config['getAllConfiguredModels']` は、関数の型を Config 側の宣言に合わせるためのキャスト。
   it('lists registry + runtime models for the primary selector', () => {
     const config = stubConfig({
       getAllConfiguredModels: (() =>
@@ -223,6 +266,7 @@ describe('buildModelEntries', () => {
     );
   });
 
+  // 【補足】fast 専用モデル（fast1）は fast モードの一覧にだけ現れることを確認。
   it('includes fast-only entries only in fast mode', () => {
     const config = stubConfig({
       getAllConfiguredModels: (() =>
@@ -234,6 +278,8 @@ describe('buildModelEntries', () => {
     ).toEqual(['m1', 'fast1', 'rt1']);
   });
 
+  // 【補足】image モードでは画像生成モデルだけが並ぶ。resolveImageGenerationModel が
+  // 解決できたモデル（img1 / dual1）だけが残る点もあわせて検証している。
   it('lists only image models in image mode', () => {
     const config = stubConfig({
       getAllConfiguredModels: (() =>
@@ -246,11 +292,14 @@ describe('buildModelEntries', () => {
     } as Partial<Config>);
     // dual1 is visionOnly AND image-capable: ink keeps it in the image
     // selector (isVisionModelMode || isImageModelMode || !m.visionOnly).
+    // dual1 は visionOnly かつ画像生成も可能: ink 版は画像モデル選択にこれを残す
+    // （条件式 isVisionModelMode || isImageModelMode || !m.visionOnly のとおり）。
     expect(
       buildModelEntries(config, 'image').map((entry) => entry.modelId),
     ).toEqual(['img1', 'dual1']);
   });
 
+  // 【補足】QWEN_OAUTH（旧 Qwen OAuth 認証）のモデルは、現在の認証方式が QWEN_OAUTH のときだけ表示されることを確認。
   it('shows QWEN_OAUTH models only under that auth type', () => {
     const config = stubConfig({
       getAllConfiguredModels: (() =>
@@ -262,6 +311,7 @@ describe('buildModelEntries', () => {
     ).toContain('oauth1');
   });
 
+  // 【補足】実行時モデルの行は runtimeSnapshotId をキーとし、選択処理で使う元のモデル情報（model）を保持していることを確認。
   it('keys runtime rows by their snapshot id and carries the raw model', () => {
     const config = stubConfig({
       getAllConfiguredModels: (() =>
@@ -274,6 +324,8 @@ describe('buildModelEntries', () => {
     expect(runtime?.model?.id).toBe('rt1');
   });
 
+  // 【補足】行タイトルの下に出す説明文（description）が ink 版と同じルールで合成されることを確認。
+  // 実行時モデルには「Runtime」表記、OAuth モデルには提供終了の案内が付く。
   it('synthesizes the row description ink folds the markers into', () => {
     const config = stubConfig({
       getAllConfiguredModels: (() => [
@@ -303,8 +355,10 @@ describe('buildModelEntries', () => {
         entry.description,
       ]),
     );
+    // 通常の行はタイトルの下に説明行を持たない…
     // A plain row keeps no line under its title…
     expect(byId.get('bare')).toBeUndefined();
+    // …実行時モデルの行には必ず説明が付き、OAuth の行には「乗り換えてください」という案内が付く。
     // …a runtime row always gets one, and an OAuth row the switch-away notice.
     expect(byId.get('rt')).toBe('Runtime model');
     expect(byId.get('rt2')).toBe('Served live (Runtime)');
@@ -313,6 +367,8 @@ describe('buildModelEntries', () => {
     );
   });
 
+  // 【補足】画像生成モデルの解決関数が無い、または解決に失敗する場合は、選べない行を出さず空一覧になることを確認。
+  // 選択後にエラーになる行を見せないための安全策。
   it('drops image rows the runtime cannot resolve', () => {
     const noResolver = stubConfig({
       getAllConfiguredModels: (() =>
@@ -331,12 +387,21 @@ describe('buildModelEntries', () => {
     expect(buildModelEntries(rejectingResolver, 'image')).toEqual([]);
   });
 
+  // 【補足】Config がまだ無い（起動途中など）場合でも例外にせず空配列を返すことを確認。
   it('returns no entries without a config', () => {
     expect(buildModelEntries(undefined, 'primary')).toEqual([]);
   });
 });
 
+// 【補足】モデル選択ダイアログで行を選んだ後の処理（applyModelSelection）を検証する。
+// 処理の流れ（dialog-data.ts 側）:
+//   1. selectionKey から選ばれた行を特定し、モードごとの妥当性チェック（提供終了・画像生成可否など）を行う
+//   2. ランタイム（実行中の Config）へ反映する（primary は switchModel、他は setFastModel などの setter）
+//   3. ランタイム反映が成功した場合のみ settings へ永続化する（失敗時は何も書かない）
+//   4. { ok: true, message } または { ok: false, error } を返し、ダイアログ側が表示や閉じる判断に使う
 describe('applyModelSelection', () => {
+  // 【補足】テスト用にモデル選択ダイアログの 1 行（OpenTuiModelEntry）を作るヘルパー。
+  // キーは本物と同じ buildModelSelectionKey（認証方式 + ID + baseUrl）で生成し、実装との整合を保つ。
   function modelRow(
     model: Partial<AvailableModel> & { id: string },
   ): OpenTuiModelEntry {
@@ -360,6 +425,8 @@ describe('applyModelSelection', () => {
     };
   }
 
+  // 【補足】現在の接続先（OpenAI 互換・モデル m2）が解決済みの Config スタブ。
+  // テストごとに switchModel や setFastModel などを overrides で差し替える（後勝ちのスプレッド）。
   function resolvedConfig(overrides: Partial<Config>): Config {
     return stubConfig({
       getAuthType: () => AuthType.USE_OPENAI,
@@ -375,6 +442,9 @@ describe('applyModelSelection', () => {
     } as Partial<Config>);
   }
 
+  // 【補足】buildModelEntries の第 3 引数（サブスクリプションにサインイン済みか）が false のとき、
+  // サブスクリプションのモデルだけを隠し、同じ ID の API キー版モデルは残すことを確認。
+  // 一覧の組み立てが Config の現在値（getModel / getAuthType）を書き換えない副作用なしの処理であることも確認している。
   it('hides signed-out subscription entries while retaining an API-key model with the same id', () => {
     const config = resolvedConfig({
       getAuthType: () => AuthType.QWEN_SUBSCRIPTION,
@@ -406,7 +476,11 @@ describe('applyModelSelection', () => {
     expect(config.getAuthType()).toBe(AuthType.QWEN_SUBSCRIPTION);
   });
 
+  // 【補足】メインモデル（primary）の選択。switchModel でランタイムを切り替え、model.name 等を永続化する。
   describe('primary mode (default selection)', () => {
+    // 【補足】it.each は同じテストを引数を変えて繰り返す（JUnit の @ParameterizedTest 相当）。%s に引数が入る。
+    // 保存スコープ未指定/workspace/user それぞれで、メッセージの接尾辞と書き込み先スコープが正しいことを確認。
+    // 未指定のときは user スコープ（グローバル設定）に保存される。
     it.each([undefined, 'workspace', 'user'] as const)(
       'shows only the subscription model selection with scope %s',
       async (persistScope) => {
@@ -456,6 +530,9 @@ describe('applyModelSelection', () => {
       },
     );
 
+    // 【補足】switchModel が正しい引数（認証方式・モデル ID・baseUrl・初期化フラグ）で呼ばれ、
+    // その後 model.name / model.baseUrl / security.auth.selectedType の 3 キーが保存されることを確認。
+    // expect.objectContaining は「少なくともこのプロパティを含む」部分一致のマッチャー。
     it('switches the runtime model before persisting model.name', async () => {
       const switchModel = vi.fn(async () => {});
       const config = resolvedConfig({
@@ -497,6 +574,7 @@ describe('applyModelSelection', () => {
         key: 'security.auth.selectedType',
         value: AuthType.USE_OPENAI,
       });
+      // ランタイムの切り替えが完了した後にのみ永続化され、その結果が返ることを確認する。
       // Persisted only after the runtime switch resolved, with its outcome.
       expect(
         written.findIndex((write) => write.key === 'model.name'),
@@ -507,6 +585,8 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】switchModel 実行中の時点で書き込み件数が 0 件だったことを記録して、「切り替え完了前に保存しない」順序を保証する。
+    // 先に保存してから切り替えに失敗すると、次回起動時に使えないモデルが設定に残ってしまうため。
     it('does not persist before the switch resolves', async () => {
       const writesSeenDuringSwitch: number[] = [];
       const { settings, written } = createFakeSettings();
@@ -530,6 +610,9 @@ describe('applyModelSelection', () => {
       expect(writesSeenDuringSwitch).toEqual([0]);
     });
 
+    // 【補足】切り替え失敗（ネットワーク断など）では設定を一切書かず、ok:false とエラー文を返すことを確認。
+    // ok:false の場合はダイアログを閉じずにエラーを表示する。
+    // `if (!outcome.ok)` は判別可能ユニオンの型の絞り込みで、この中では outcome.error にアクセスできる。
     it('keeps the dialog open and settings untouched when switchModel fails', async () => {
       const switchModel = vi.fn(async () => {
         throw new Error('network down');
@@ -557,6 +640,8 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】サブスクリプションの認証が失効（SubscriptionOAuthError）した場合、/auth での再ログインを促す
+    // 分かりやすいメッセージを返し、それでも別プロバイダーのモデルには切り替えられることを確認。
     it('explains expired subscription selection and still permits another provider', async () => {
       const config = resolvedConfig({
         getAuthType: () => AuthType.QWEN_SUBSCRIPTION,
@@ -598,6 +683,9 @@ describe('applyModelSelection', () => {
       });
     });
 
+    // 【補足】workspace スコープ指定は、ワークスペースが信頼済み（isTrusted）なら workspace へ保存し、
+    // 未信頼なら user スコープへフォールバックすることを確認。
+    // 未信頼のフォルダ（例: 第三者のリポジトリ）の設定ファイルに書き込まないためのセキュリティ上の配慮。
     it('honors an explicit persist scope and falls back for untrusted workspaces', async () => {
       const trusted = createFakeSettings({ isTrusted: true });
       await applyModelSelection({
@@ -632,6 +720,7 @@ describe('applyModelSelection', () => {
       ).toBe(true);
     });
 
+    // 【補足】提供終了した QWEN_OAUTH のモデルを選ぶと、切り替えも保存もせずにエラーを返すことを確認。
     it('blocks discontinued qwen-oauth selections without switching', async () => {
       const switchModel = vi.fn(async () => {});
       const config = resolvedConfig({
@@ -658,6 +747,8 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】実行時モデルの選択キー（$runtime|<認証方式>|<モデル>）は、一覧に行が無くても
+    // そのまま switchModel にモデル指定として渡されることを確認。
     it('passes runtime snapshot ids straight to switchModel', async () => {
       const switchModel = vi.fn(async () => {});
       const config = resolvedConfig({
@@ -683,7 +774,12 @@ describe('applyModelSelection', () => {
     });
   });
 
+  // 【補足】メイン以外の補助モデル（fast / vision / compaction / image / voice）の選択。
+  // これらは switchModel を呼ばず、専用 setter でランタイムに反映し、専用キー（fastModel など）へ保存する。
+  // 保存値は "認証方式:モデルID" 形式のセレクターで、同じ ID が複数エンドポイントにある場合は
+  // "\0"（NUL 文字）区切りで baseUrl を付けて区別する（disambiguator: 曖昧さ回避子）。
   describe('mode-specific selections', () => {
+    // 【補足】fast モデル選択で setFastModel と fastModel キーへの保存が行われ、メインモデルは変わらないことを確認。
     it('fast mode writes fastModel and syncs Config.setFastModel', async () => {
       const setFastModel = vi.fn();
       const switchModel = vi.fn(async () => {});
@@ -718,6 +814,8 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】同じ ID が 2 つのエンドポイントにある場合、選んだ方の baseUrl を "\0" 付きで保存することを確認（Issue #12760）。
+    // ユーザー向けメッセージには内部区切りの "\0" を出さないことも検証している。
     it('fast mode keeps the endpoint disambiguator in the persisted selector (#12760)', async () => {
       const setFastModel = vi.fn();
       const config = resolvedConfig({
@@ -752,6 +850,9 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】baseUrl に認証情報（user:token@）が含まれる場合、共有されうるワークスペース設定には
+    // baseUrl を保存せず、素のセレクターだけを書く。秘密情報の漏えい防止のため。
+    // ただし現在のセッション内（メモリ上）では選んだエンドポイントを使い続ける。
     it('fast mode keeps a credential endpoint out of workspace-scope settings', async () => {
       const setFastModel = vi.fn();
       const config = resolvedConfig({
@@ -775,6 +876,7 @@ describe('applyModelSelection', () => {
         persistScope: 'workspace',
       });
 
+      // 共有可能な .qwen/settings.json には、エンドポイントなしの素のセレクターだけが書かれる。
       // The shareable .qwen/settings.json only gets the bare selector.
       expect(written).toContainEqual({
         scope: SettingScope.Workspace,
@@ -784,6 +886,7 @@ describe('applyModelSelection', () => {
       expect(
         written.find((write) => write.key === 'fastModel')?.value,
       ).not.toContain('\0');
+      // このセッションのメモリ上の固定指定（pin）は、引き続きユーザーが選んだ行に紐づいている。
       // This session's in-memory pin still binds the row the user picked.
       expect(setFastModel).toHaveBeenCalledWith(
         'openai:shared-fast\0https://user:tok3n@proxy.corp.example/v1',
@@ -796,6 +899,7 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】認証情報を含まない公開 URL なら、ワークスペース設定にもエンドポイント付きで保存してよいことを確認。
     it('fast mode keeps a public endpoint disambiguator in workspace-scope settings', async () => {
       const config = resolvedConfig({
         setFastModel: vi.fn() as Config['setFastModel'],
@@ -828,6 +932,7 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】クエリ文字列に秘密情報（?key=...）を含む URL も、ワークスペース設定へは保存しないことを確認。
     it('fast mode keeps a query-secret endpoint out of workspace-scope settings', async () => {
       const config = resolvedConfig({
         setFastModel: vi.fn() as Config['setFastModel'],
@@ -851,6 +956,8 @@ describe('applyModelSelection', () => {
 
       // Fail closed: the userinfo-stripping predicate alone would call this URL
       // clean and copy the query secret into the shared file.
+      // 安全側に倒す（fail closed）: userinfo（user:pass@）を除去するだけの判定では、この URL を
+      // 「安全」とみなしてしまい、クエリ内の秘密情報を共有ファイルへコピーしてしまう。
       expect(written).toContainEqual({
         scope: SettingScope.Workspace,
         key: 'fastModel',
@@ -859,6 +966,7 @@ describe('applyModelSelection', () => {
       expect(outcome.ok).toBe(true);
     });
 
+    // 【補足】個人用の user スコープなら、認証情報入りの URL もそのまま（1 バイトも変えずに）保存することを確認。
     it('fast mode keeps a credential endpoint byte-identical at user scope', async () => {
       const setFastModel = vi.fn();
       const config = resolvedConfig({
@@ -883,6 +991,8 @@ describe('applyModelSelection', () => {
 
       // Config.pinnedAuxEndpoint resolves the pin by exact compare, so the
       // private user file keeps the suffix untouched.
+      // Config.pinnedAuxEndpoint は完全一致比較で固定指定を解決するため、
+      // 個人用の user 設定ファイルでは接尾辞（エンドポイント部分）を手を加えずに保持する。
       expect(written).toContainEqual({
         scope: SettingScope.User,
         key: 'fastModel',
@@ -897,6 +1007,7 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】compaction（会話履歴の圧縮に使うモデル）でも fast と同じ秘密情報保護ルールが適用されることを確認。
     it('compaction mode keeps a credential endpoint out of workspace-scope settings', async () => {
       const setCompactionModel = vi.fn();
       const config = resolvedConfig({
@@ -935,6 +1046,7 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】vision（画像理解）モデル選択で setVisionModel と visionModel キーへの保存が行われることを確認。
     it('vision mode writes visionModel and syncs Config.setVisionModel', async () => {
       const setVisionModel = vi.fn();
       const switchModel = vi.fn(async () => {});
@@ -975,6 +1087,7 @@ describe('applyModelSelection', () => {
       expect(outcome.ok).toBe(true);
     });
 
+    // 【補足】現在のメインモデルを vision モデルに指定することは拒否されることを確認（無意味な重複設定の防止）。
     it('vision mode rejects pinning the current primary model', async () => {
       const setVisionModel = vi.fn();
       const config = resolvedConfig({
@@ -1000,6 +1113,7 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】compaction モデル選択で setCompactionModel と compactionModel キーへの保存が行われることを確認。
     it('compaction mode writes compactionModel and syncs Config.setCompactionModel', async () => {
       const setCompactionModel = vi.fn();
       const switchModel = vi.fn(async () => {});
@@ -1031,6 +1145,8 @@ describe('applyModelSelection', () => {
       expect(outcome.ok).toBe(true);
     });
 
+    // 【補足】画像生成モデルは resolveImageGenerationModel で解決できることを確認した上で setImageModel を呼び、
+    // その後 imageModel キーへ保存することを確認。
     it('image mode applies the runtime image model before persisting imageModel', async () => {
       const setImageModel = vi.fn(async () => {});
       const switchModel = vi.fn(async () => {});
@@ -1068,6 +1184,7 @@ describe('applyModelSelection', () => {
       expect(outcome.ok).toBe(true);
     });
 
+    // 【補足】解決できない（有効な HTTPS baseUrl が無いなど）画像モデルは拒否し、何も保存しないことを確認。
     it('image mode rejects models the runtime cannot resolve', async () => {
       const setImageModel = vi.fn(async () => {});
       const config = resolvedConfig({
@@ -1094,6 +1211,8 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】音声入力用の ASR（自動音声認識）モデルを選ぶと voiceModel キーにモデル ID が保存され、
+    // メインモデルや fast モデルには影響しないことを確認。
     it('voice mode writes voiceModel for a selectable ASR model', async () => {
       const setFastModel = vi.fn();
       const switchModel = vi.fn(async () => {});
@@ -1130,6 +1249,7 @@ describe('applyModelSelection', () => {
       expect(outcome.ok).toBe(true);
     });
 
+    // 【補足】文字起こし（transcription）に対応しないモデルは voice モデルに選べないことを確認。
     it('voice mode rejects models without transcription support', async () => {
       const config = resolvedConfig({});
       const { settings, written } = createFakeSettings();
@@ -1150,6 +1270,7 @@ describe('applyModelSelection', () => {
       }
     });
 
+    // 【補足】voiceModel はモデル ID だけで保存するため、同じ ID が複数プロバイダーにあると特定できず拒否されることを確認。
     it('voice mode rejects duplicate model ids across providers', async () => {
       const config = resolvedConfig({});
       const { settings, written } = createFakeSettings();
@@ -1181,11 +1302,15 @@ describe('applyModelSelection', () => {
   });
 });
 
+// 【補足】テーマ選択ダイアログの結果反映（applyThemeSelection）を検証する。ink 版 useThemeCommand と同等の挙動。
+// themeManager はアプリ全体で共有されるシングルトンなので、vi.spyOn で一時的に差し替え、
+// afterEach の vi.restoreAllMocks() で元に戻してテスト間の影響を防いでいる。
 describe('applyThemeSelection', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】テーマ未選択（Esc でキャンセル等）は何も書かず、空オブジェクトを返すことを確認。
   it('cancels silently for an undefined theme', () => {
     const { settings, written } = createFakeSettings();
     expect(applyThemeSelection(settings, undefined, SettingScope.User)).toEqual(
@@ -1194,6 +1319,7 @@ describe('applyThemeSelection', () => {
     expect(written).toEqual([]);
   });
 
+  // 【補足】有効なテーマは ui.theme に保存され、themeManager.setActiveTheme で即座に画面へ適用されることを確認。
   it('persists and applies a valid theme', () => {
     const setActiveTheme = vi
       .spyOn(themeManager, 'setActiveTheme')
@@ -1209,6 +1335,7 @@ describe('applyThemeSelection', () => {
     expect(setActiveTheme).toHaveBeenCalledWith('Default');
   });
 
+  // 【補足】設定ファイルに定義されたカスタムテーマは、まず loadCustomThemes で読み込まれてから適用されることを確認。
   it('applies a scope-local custom theme', () => {
     const setActiveTheme = vi
       .spyOn(themeManager, 'setActiveTheme')
@@ -1227,6 +1354,7 @@ describe('applyThemeSelection', () => {
     expect(setActiveTheme).toHaveBeenCalledWith('mytheme');
   });
 
+  // 【補足】存在しないテーマ名は適用されず、テーマ名入りのエラーメッセージを返すことを確認。
   it('rejects themes unknown to the selected scope', () => {
     vi.spyOn(themeManager, 'setActiveTheme').mockReturnValue(false);
     const { settings } = createFakeSettings();
@@ -1240,6 +1368,9 @@ describe('applyThemeSelection', () => {
   });
 });
 
+// 【補足】権限ダイアログ（/permissions）向けのデータ取得とルール追加・削除を検証する。
+// 権限ルールは「Bash(git *)」のような形式で、ツール実行を allow（許可）/ deny（拒否）する設定。
+// PermissionManager（実行時のルール管理）とワークスペースのディレクトリ一覧をスタブにしている。
 describe('permissions data and mutations', () => {
   const addPersistentRule = vi.fn();
   const removePersistentRule = vi.fn();
@@ -1266,11 +1397,13 @@ describe('permissions data and mutations', () => {
     })) as unknown as Config['getWorkspaceContext'],
   } as Partial<Config>);
 
+  // 【補足】モック関数はこの describe 内で共有しているため、呼び出し履歴をテストごとにリセットする。
   afterEach(() => {
     addPersistentRule.mockClear();
     removePersistentRule.mockClear();
   });
 
+  // 【補足】PermissionManager のルール（ネストした rule.raw など）を、ダイアログ表示用の平らな形に変換できることを確認。
   it('maps PermissionManager rules and workspace directories', () => {
     const data = buildPermissionsData(config);
     expect(data.rules).toEqual([
@@ -1281,6 +1414,7 @@ describe('permissions data and mutations', () => {
     expect(data.initialDirectories).toEqual(['/workspace/a']);
   });
 
+  // 【補足】ルール追加は「実行時のマネージャーへの反映」と「選んだスコープの設定ファイルへの保存」の両方を行うことを確認。
   it('adds a rule to the manager and persists it to the chosen scope', () => {
     const { settings, written } = createFakeSettings();
     addPermissionRule(
@@ -1298,10 +1432,12 @@ describe('permissions data and mutations', () => {
     });
   });
 
+  // 【補足】既に存在するルールを追加しても、設定を書き換えない（重複させない）ことを確認。
   it('does not duplicate an already-present rule', () => {
     const { settings, written } = createFakeSettings({
       user: { permissions: { allow: ['Bash(git *)'] } } as Settings,
     });
+    // 実装が読むマージ後のビュー（merged）にも既存ルールを反映しておく。
     // Reflect the existing rule in the merged view the code reads.
     (settings.merged as Record<string, unknown>)['permissions'] = {
       allow: ['Bash(git *)'],
@@ -1316,6 +1452,7 @@ describe('permissions data and mutations', () => {
     expect(written).toEqual([]);
   });
 
+  // 【補足】ルール削除は、マネージャーから外し、そのルールを保存しているスコープ（ここでは user）からも取り除くことを確認。
   it('deletes a rule from the manager and the persisting scope', () => {
     const { settings, written } = createFakeSettings({
       user: { permissions: { allow: ['Bash(git *)'] } } as Settings,
@@ -1330,6 +1467,9 @@ describe('permissions data and mutations', () => {
   });
 });
 
+// 【補足】MCP（Model Context Protocol: 外部ツールサーバーを LLM に接続する仕組み）ダイアログと
+// 拡張機能（extension）ダイアログに渡す一覧データの組み立てを検証する。
+// Config のスタブには、MCP サーバー設定・ツール/プロンプト/リソースのレジストリ（登録簿）を持たせている。
 describe('mcp and extension feeds', () => {
   const config = stubConfig({
     getMcpServers: (() => ({
@@ -1359,6 +1499,8 @@ describe('mcp and extension feeds', () => {
       name === 'legacy') as Config['isMcpServerDisabled'],
   } as Partial<Config>);
 
+  // 【補足】サーバー一覧に、提供元（project/user）、ツール数、説明の無い無効ツール数、無効化状態などが入ることを確認。
+  // scope 指定の無いサーバー（legacy）は user 扱いになる。toMatchObject は指定プロパティだけの部分一致比較。
   it('builds the MCP server inventory from config + registries', () => {
     const servers = buildMcpServers(config);
     expect(servers).toHaveLength(2);
@@ -1375,6 +1517,8 @@ describe('mcp and extension feeds', () => {
     expect(legacy).toMatchObject({ source: 'user', isDisabled: true });
   });
 
+  // 【補足】指定サーバーのツールだけを抽出し、説明が無いツールは isValid:false と理由付きになることを確認。
+  // annotations（readOnlyHint など、ツールの性質を示すメタ情報）も引き継がれる。
   it('feeds the tool list with validity, invalidReason and annotations', () => {
     const tools = getMcpServerTools(config, 'docs');
     expect(tools).toEqual([
@@ -1393,6 +1537,7 @@ describe('mcp and extension feeds', () => {
     ]);
   });
 
+  // 【補足】読み込み済み拡張機能から、名前・パス・有効状態を持つ表示行が作られることを確認。
   it('builds extension rows from the loaded extensions', () => {
     const rows = buildExtensionRows(
       stubConfig({
@@ -1408,6 +1553,8 @@ describe('mcp and extension feeds', () => {
     ]);
   });
 
+  // 【補足】拡張機能マネージャーがあれば、お気に入り・スコープ・バージョン・入手元・同梱物（MCP/スキル/ワークフロー数）を
+  // 行に付け加えることを確認。同梱物が無ければ 'None' と表示される。
   it('enriches extension rows with favorites, scopes and components', () => {
     const manager = {
       getFavorites: () => ['fav-ext'],
@@ -1454,6 +1601,7 @@ describe('mcp and extension feeds', () => {
     });
   });
 
+  // 【補足】MCP リソース（サーバーが公開するファイル等のデータ）を、指定サーバー分だけ返すことを確認。
   it('feeds the resource list for one server', () => {
     const config = stubConfig({
       getResourceRegistry: (() => ({
@@ -1470,6 +1618,9 @@ describe('mcp and extension feeds', () => {
   });
 });
 
+// 【補足】MCP サーバー一覧に OAuth 認証の状態を付け加える処理（enrichMcpOAuthState）を検証する。
+// トークン保存先（MCPOAuthTokenStorage）は本物のクラスのプロトタイプを vi.spyOn で差し替え、
+// 実際のファイルやキーチェーンにはアクセスしない。
 describe('MCP OAuth enrichment (real token state)', () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -1490,6 +1641,11 @@ describe('MCP OAuth enrichment (real token state)', () => {
     };
   }
 
+  // 【補足】3 パターンを確認:
+  //   1. OAuth 有効 + トークンあり → hasOAuthTokens:true, requiresAuth:false
+  //   2. OAuth 有効 + トークンなし → requiresAuth:true（ダイアログで「認証が必要」と表示される）
+  //   3. OAuth 設定なし → どちらも false
+  // `await import(...)` は動的 import。ここではモック適用後の同じモジュールインスタンスを取り出すために使っている。
   it('reads hasOAuthTokens from the token storage and derives requiresAuth', async () => {
     const { MCPOAuthTokenStorage } = await import('@qwen-code/qwen-code-core');
     vi.spyOn(
@@ -1524,6 +1680,9 @@ describe('MCP OAuth enrichment (real token state)', () => {
     });
   });
 
+  // 【補足】プロジェクト設定由来の MCP サーバーは、ユーザーの承認が必要（gated）なので承認状態（approvalState）を持ち、
+  // ユーザー設定のサーバーは承認不要なので approvalState が付かないことを確認。
+  // 'pending' という値は、下の vi.mock で mcpApprovals.js をモックしていることによる。
   it('carries approvalState for gated scopes, unset otherwise', async () => {
     const { MCPOAuthTokenStorage } = await import('@qwen-code/qwen-code-core');
     vi.spyOn(
@@ -1546,6 +1705,9 @@ describe('MCP OAuth enrichment (real token state)', () => {
   });
 });
 
+// 【補足】MCP サーバーの承認状態ストアのモック。常に 'pending'（承認待ち）を返す。
+// vi.mock はファイルのどこに書いても先頭へ巻き上げられるため、上の describe でも有効になる。
+// 承認状態は、他人が用意したプロジェクトの MCP サーバーを勝手に起動しないためのセキュリティ機構。
 vi.mock('../../config/mcpApprovals.js', () => ({
   loadMcpApprovals: () => ({
     setState: vi.fn(),
@@ -1553,6 +1715,8 @@ vi.mock('../../config/mcpApprovals.js', () => ({
   }),
 }));
 
+// 【補足】MCP ダイアログでの操作（再接続・無効化/有効化・認証・認証解除）が、
+// ツールレジストリや設定に正しく反映されることを検証する。
 describe('applyMcpServerAction (real server actions)', () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -1574,6 +1738,7 @@ describe('applyMcpServerAction (real server actions)', () => {
     };
   }
 
+  // 【補足】再接続はツールの再検出（discoverToolsForServer）として実装されていることを確認。
   it('reconnect rediscovers the server tools', async () => {
     const discoverToolsForServer = vi.fn(async () => {});
     const config = stubConfig({
@@ -1592,6 +1757,8 @@ describe('applyMcpServerAction (real server actions)', () => {
     expect(result.changed).toBe(true);
   });
 
+  // 【補足】無効化は、設定の除外リスト mcp.excluded にサーバー名を追加し（次回起動時にも効くよう永続化）、
+  // 実行中のサーバーも停止することを確認。
   it('disable writes mcp.excluded to the user scope and disables the server', async () => {
     const disableMcpServer = vi.fn(async () => {});
     const config = stubConfig({
@@ -1618,6 +1785,7 @@ describe('applyMcpServerAction (real server actions)', () => {
     expect(result.message).toContain('Disabled');
   });
 
+  // 【補足】プロジェクト由来のサーバーの無効化は、ワークスペース設定（.qwen/settings.json）に保存されることを確認。
   it('project-scoped servers disable into the workspace scope', async () => {
     const disableMcpServer = vi.fn(async () => {});
     const config = stubConfig({
@@ -1642,6 +1810,7 @@ describe('applyMcpServerAction (real server actions)', () => {
     ).toBe(true);
   });
 
+  // 【補足】有効化は、除外リストからサーバー名を取り除いて保存し、Config の実行時除外リストも更新し、ツールを再検出することを確認。
   it('enable removes the exclusion and rediscovers', async () => {
     const discoverToolsForServer = vi.fn(async () => {});
     const setExcludedMcpServers = vi.fn();
@@ -1676,6 +1845,7 @@ describe('applyMcpServerAction (real server actions)', () => {
     expect(result.message).toContain('Enabled');
   });
 
+  // 【補足】認証解除は、保存済み OAuth トークンを削除し、サーバーとの接続を切ることを確認。
   it('clear-auth deletes stored tokens and disconnects', async () => {
     const { MCPOAuthTokenStorage } = await import('@qwen-code/qwen-code-core');
     const deleteCredentials = vi
@@ -1699,6 +1869,8 @@ describe('applyMcpServerAction (real server actions)', () => {
     expect(result.changed).toBe(true);
   });
 
+  // 【補足】OAuth 認証時の接続先 URL は、Streamable HTTP の httpUrl があればそれを、無ければ SSE の url を使うことを確認。
+  // OAuth 設定の無いサーバーには { enabled: false } が渡される。EventEmitter は認証の進行状況通知用。
   it('authenticate passes httpUrl ahead of the SSE url', async () => {
     const { MCPOAuthProvider } = await import('@qwen-code/qwen-code-core');
     const authenticate = vi
@@ -1744,6 +1916,7 @@ describe('applyMcpServerAction (real server actions)', () => {
     );
   });
 
+  // 【補足】操作が失敗しても例外を投げず、エラー内容をメッセージとして返すことを確認（ダイアログを落とさないため）。
   it('reports failures instead of throwing', async () => {
     const config = stubConfig({
       getToolRegistry: (() => ({
@@ -1763,6 +1936,8 @@ describe('applyMcpServerAction (real server actions)', () => {
   });
 });
 
+// 【補足】/model ダイアログを開いたとき、どの行にカーソルを合わせておくか（現在使用中のモデルの行）を決める処理を検証する。
+// 優先順位: 実行時モデルのスナップショット ID → 認証方式+モデル ID+baseUrl の完全一致 → 同じモデル ID の行 → 見つからなければ undefined。
 describe('computeModelDialogInitialKey (/model opens on the current model)', () => {
   function entry(overrides: Partial<OpenTuiModelEntry>): OpenTuiModelEntry {
     return {
@@ -1792,6 +1967,7 @@ describe('computeModelDialogInitialKey (/model opens on the current model)', () 
     }),
   ];
 
+  // 【補足】認証方式・モデル ID・baseUrl がすべて一致する行が選ばれることを確認。
   it('highlights the exact current auth/model/baseUrl row in primary mode', () => {
     const { settings } = createFakeSettings();
     const key = computeModelDialogInitialKey({
@@ -1809,6 +1985,7 @@ describe('computeModelDialogInitialKey (/model opens on the current model)', () 
     expect(key).toBe(baseEntries[0].key);
   });
 
+  // 【補足】baseUrl が変わっていて完全一致しない場合でも、同じモデル ID の行にフォールバックすることを確認。
   it('falls back to the same-id row when the baseUrl drifted', () => {
     const { settings } = createFakeSettings();
     const key = computeModelDialogInitialKey({
@@ -1826,6 +2003,7 @@ describe('computeModelDialogInitialKey (/model opens on the current model)', () 
     expect(key).toBe(baseEntries[1].key);
   });
 
+  // 【補足】実行時モデルが有効な場合、getModel の値より実行時スナップショット ID の行を優先することを確認。
   it('prefers the active runtime snapshot id when present', () => {
     const { settings } = createFakeSettings();
     const snapshotEntry = entry({ key: '$runtime|api_key|m1', modelId: 'm1' });
@@ -1844,6 +2022,7 @@ describe('computeModelDialogInitialKey (/model opens on the current model)', () 
     expect(key).toBe('$runtime|api_key|m1');
   });
 
+  // 【補足】fast などの補助モデルモードでは、設定に保存されたセレクター（"openai:m1"）を持つ行が選ばれることを確認。
   it('highlights the entry owning the persisted aux selector', () => {
     const settings = {
       merged: { fastModel: `${AuthType.USE_OPENAI}:m1` },
@@ -1857,6 +2036,7 @@ describe('computeModelDialogInitialKey (/model opens on the current model)', () 
     expect(key).toBe(baseEntries[0].key);
   });
 
+  // 【補足】"gpt-4o:online" のようにモデル ID 自体にコロンを含む場合、"gpt-4o" を認証方式と誤解して分割しないことを確認。
   it('does not split a colon-bearing model id that is not an authType prefix', () => {
     const settings = {
       merged: { fastModel: 'gpt-4o:online' },
@@ -1875,6 +2055,7 @@ describe('computeModelDialogInitialKey (/model opens on the current model)', () 
     expect(key).toBe(colonEntry.key);
   });
 
+  // 【補足】一致する行が無い・一覧が空の場合は undefined を返し、ダイアログは先頭行から始まることを確認。
   it('returns undefined without a current model (dialog starts on row 1)', () => {
     const { settings } = createFakeSettings();
     const key = computeModelDialogInitialKey({
@@ -1895,7 +2076,12 @@ describe('computeModelDialogInitialKey (/model opens on the current model)', () 
   });
 });
 
+// 【補足】拡張機能ダイアログでの操作（有効/無効切り替え・お気に入り・アンインストール・スコープ変更・更新確認）を検証する。
+// "audit 01 G-4" は社内の機能差分監査項目の番号【推測】。
+// 各操作は例外を投げず { message, changed, level } を返し、ダイアログはそれを通知表示に使う。
 describe('extension management actions (audit 01 G-4)', () => {
+  // 【補足】ExtensionManager（拡張機能の導入・有効化・設定を管理するクラス）の偽物。
+  // 全メソッドを vi.fn で用意し、overrides で特定メソッドだけ失敗・警告させられるようにしている。
   function createFakeManager(overrides: Record<string, unknown> = {}) {
     return {
       getExtensionScope: vi.fn(() => 'user' as const),
@@ -1913,6 +2099,7 @@ describe('extension management actions (audit 01 G-4)', () => {
     };
   }
 
+  // 【補足】上の偽マネージャーと拡張機能一覧（既定は有効な ext-a 1 件）を返す Config スタブ。
   function extensionConfig(
     manager: unknown,
     extensions: Array<Record<string, unknown>> = [
@@ -1926,6 +2113,7 @@ describe('extension management actions (audit 01 G-4)', () => {
     } as Partial<Config>);
   }
 
+  // 【補足】有効な拡張機能を切り替えると、そのスコープ（User）で disableExtension が呼ばれ、キャッシュが再読み込みされることを確認。
   it('toggles an active extension off through disableExtension', async () => {
     const manager = createFakeManager();
     const result = await applyExtensionToggle(
@@ -1942,6 +2130,7 @@ describe('extension management actions (audit 01 G-4)', () => {
     });
   });
 
+  // 【補足】プロジェクトスコープの拡張機能は、Workspace スコープで有効化されることを確認（スコープ名の変換 project → Workspace）。
   it('toggles a project-scoped extension on through enableExtension(Workspace)', async () => {
     const manager = createFakeManager({
       getExtensionScope: vi.fn(() => 'project' as const),
@@ -1956,6 +2145,7 @@ describe('extension management actions (audit 01 G-4)', () => {
     expect(result.message).toContain('enabled');
   });
 
+  // 【補足】マネージャーが返した警告は level:'warning' で、例外は level:'error'（changed:false）でメッセージに表れることを確認。
   it('surfaces manager warnings and failures on toggle', async () => {
     const warnManager = createFakeManager({
       disableExtension: vi.fn(async () => ({
@@ -1984,6 +2174,7 @@ describe('extension management actions (audit 01 G-4)', () => {
     expect(errored.message).toContain('boom');
   });
 
+  // 【補足】お気に入りの切り替え結果（ここでは解除）に応じたメッセージを返すことを確認。
   it('toggles the favorite preference and reports the new state', () => {
     const manager = createFakeManager({
       toggleFavorite: vi.fn(() => false),
@@ -1997,6 +2188,7 @@ describe('extension management actions (audit 01 G-4)', () => {
     });
   });
 
+  // 【補足】アンインストール後にキャッシュを再読み込みし、一覧が更新されることを確認。
   it('uninstalls an extension and reloads the cache', async () => {
     const manager = createFakeManager();
     const result = await applyExtensionUninstall(
@@ -2009,6 +2201,8 @@ describe('extension management actions (audit 01 G-4)', () => {
     expect(result.message).toContain('Uninstalled');
   });
 
+  // 【補足】スコープ変更では、拡張機能の有効化スコープ（id と現在のワークスペースパスで指定）と、
+  // 表示用のスコープ設定の 2 か所を更新することを確認。process.cwd() は現在の作業ディレクトリ。
   it('changes the scope with both activation-scope and preference writes', async () => {
     const manager = createFakeManager();
     const result = await applyExtensionScopeChange(
@@ -2025,6 +2219,7 @@ describe('extension management actions (audit 01 G-4)', () => {
     expect(result.message).toContain('Project');
   });
 
+  // 【補足】スコープ設定の書き込みに失敗しても致命的エラーにせず、警告として報告することを確認。
   it('reports a preference-write failure as a scope warning', async () => {
     const manager = createFakeManager({
       setExtensionScope: vi.fn(() => {
@@ -2040,6 +2235,7 @@ describe('extension management actions (audit 01 G-4)', () => {
     expect(result.message).toContain('pref locked');
   });
 
+  // 【補足】ローカルからアップロードされた拡張機能は更新確認ができないため、'not-updatable' 状態と説明文を返すことを確認。
   it('maps the update check onto dialog states (not updatable path)', async () => {
     const config = extensionConfig(createFakeManager(), [
       {
@@ -2055,6 +2251,7 @@ describe('extension management actions (audit 01 G-4)', () => {
     expect(result.message).toContain('does not support update checks');
   });
 
+  // 【補足】拡張機能マネージャーが無い環境では、成功したふりをせず error を返すことを確認（"honestly" の意味）。
   it('degrades honestly without an extension manager', async () => {
     const config = stubConfig({} as Partial<Config>);
     expect(await applyExtensionToggle(config, 'ext-a', true)).toMatchObject({
@@ -2072,7 +2269,11 @@ describe('extension management actions (audit 01 G-4)', () => {
   });
 });
 
+// 【補足】Advisor（実行役モデルとは別に助言を返す補助モデル）の選択を検証する。
+// advisor モードの一覧は先頭に「Off（無効）」行（キー '$advisor-off'）が必ず入る。
+// メインモデルは切り替えないので switchModel は呼ばれない。
 describe('Advisor model selection', () => {
+  // 【補足】モデルが 1 つも無くても Off 行は選べ、Off を選ぶと setAdvisorModel(undefined) と advisorModel='' の保存が行われることを確認。
   it('keeps Off available without models and disables without switching the executor', async () => {
     const setAdvisorModel = vi.fn().mockResolvedValue(true);
     const switchModel = vi.fn();
@@ -2100,6 +2301,12 @@ describe('Advisor model selection', () => {
     expect(switchModel).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じ ID のモデルがあっても、レジストリ上の baseUrl（registryBaseUrl）を "\0" 付きで含めたキーで区別することを確認。
+  // 手順:
+  //   1. 一覧は Off・registryBaseUrl なし・registryBaseUrl ありの 3 行（visionOnly は除外）
+  //   2. 現在の advisor 設定に一致する行が初期選択される
+  //   3. setAdvisorModel が false（拒否）を返すと ok:false で何も保存しない
+  //   4. true（受理）を返したときだけ advisorModel に保存する
   it('pins and highlights the selected registry endpoint, persisting only after acceptance', async () => {
     const models: AvailableModel[] = [
       {

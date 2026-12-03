@@ -41,6 +41,13 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: 常駐ワークスペース（Resident Workspace）の退役・回収テスト用の共通フィクスチャ。
+// コンストラクタで DB スキーマ初期化・ワークスペース登録・CSI ストレージ登録を行い、
+// ready() で「ランタイムが稼働中で、ストレージが予約済み、Pod/Node が Running」という状態を作る。
+// Kubernetes API は KubernetesHttpRuntimeClient を Mockito でモック化し、objects マップ
+// （リソース種別名 → JSON 相当の Map）をメモリ上の疑似クラスタとして読み書きする。
+// 主な利用元: ResidentWorkspaceGraceDeadlineTest、ResidentWorkspaceRetirementStoreTest、
+// ResidentWorkspaceRetirementMainMySqlIT、ResidentWorkspaceReclamationProcessMySqlIT など。
 public final class ResidentRetirementFixture {
     private static final String UID = "11111111-1111-4111-8111-111111111111";
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -52,7 +59,10 @@ public final class ResidentRetirementFixture {
     public final ResidentWorkspace mapping;
     public final ResidentWorkspaceRetirementStore.Request request;
     public final RuntimeProvisionRequest runtimeRequest;
+    // 【補足】疑似 Kubernetes クラスタ。キーは "pods" / "nodes" / "leases" / "persistentvolumes" などのリソース名。
+    // テストからこの Map を直接書き換えることで、API が返す状態を自由に変えられる。
     public final Map<String, Map<String, Object>> objects = new LinkedHashMap<>();
+    // 【補足】VolumeAttachment（ボリュームがノードにアタッチされていることを示すリソース）の一覧。
     public final List<Map<String, Object>> attachments = new java.util.ArrayList<>();
     public RuntimeBindingRecord original;
     private final ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -85,10 +95,13 @@ public final class ResidentRetirementFixture {
                 + " VALUES ('tenant', ?, ?, 'OWNER')", workspaceId, ManagedWorkspaceRegistry.actorKey("tenant", "owner"));
     }
 
+    // 【補足】テスト対象の退役ストア。呼ぶたびに新しいインスタンスを作るが、DB 上の状態は共有される。
     public ResidentWorkspaceRetirementStore store() {
         return new ResidentWorkspaceRetirementStore(jdbc, manager, bindings, List.of(mapping), JSON);
     }
 
+    // 【補足】このワークスペース上に通常のセッションを 1 件作成する（冪等キー key 付き）。
+    // 退役中に新規セッション作成が拒否されるか、などを確認するテストで使う。
     public StoreModels.Admission create(String key) {
         var store = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedAgentStore(jdbc, JSON, Clock.systemUTC(), mock(CommittedEventPublisher.class),
                 new JdbcManagedWorkspaceRegistry(jdbc), properties, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
@@ -103,6 +116,13 @@ public final class ResidentRetirementFixture {
                 .build()));
     }
 
+    // 【補足】稼働中ランタイムの状態を作る（2 回目以降は同じ結果を返す）。手順:
+    // 1. runtime binding（セッションとランタイムの結び付け）を作成し、"setup" 操作を claim（排他取得）する。
+    // 2. CSI ストレージを予約（reserve）する。
+    // 3. ストレージ情報（tuple）・配置情報（placement）・保護ポリシー（protection）・Pod spec から
+    //    ランタイムの識別情報（identity）を組み立て、ダイジェストを付けて binding に attestation（証明）として保存する。
+    // 4. "setup" 操作を解放し、識別情報が整合しているか verify する。
+    // 5. 疑似クラスタに Running 状態の Pod と Ready の Node、関連リソースを登録する。
     public RuntimeBindingRecord ready() {
         if (original != null) {
             return original;
@@ -124,7 +144,8 @@ public final class ResidentRetirementFixture {
         var placement = new LinkedHashMap<String, Object>();
         placement.putAll(Map.of("clusterDomain", "cluster", "namespace", "runtime", "namespaceUid", UID,
                 "podName", name, "podUid", podUid, "nodeName", "node-a", "nodeUid", UID));
-        placement.putAll(Map.of("containerName", "runtime", "containerId", "containerd://" + "b".repeat(64),
+        // 【補足】containerd のコンテナ ID 形式やイメージ ID は、形式を満たすダミー値（64 桁の固定文字）。
+        placement.putAll(Map.of("containerName", "runtime", "containerId", "containerd://" + "b".repeat(64), // 【補足】containerd 形式のダミー ID
                 "image", mapping.image(), "imageId", "sha256:" + "a".repeat(64), "podIp", "10.4.0.8",
                 "secretName", name, "secretUid", UID));
         var protection = Map.<String, Object>of("namespaceUid", UID, "policyName", "protect", "policyUid", UID,
@@ -155,6 +176,8 @@ public final class ResidentRetirementFixture {
         return original;
     }
 
+    // 【補足】モックのうち、保護ポリシー検証や回収の基準値/受領記録を計算するメソッドだけは
+    // 実装（real method）を呼ぶように設定する。純粋な計算ロジックはテストでも本物を使いたいため。
     public static KubernetesHttpRuntimeClient maintenanceMethods(KubernetesHttpRuntimeClient api) {
         org.mockito.Mockito.doCallRealMethod().when(api).verifyProtection(any(), any());
         org.mockito.Mockito.doCallRealMethod().when(api).reclamationBaseline(any(), any(), anyString(), any());
@@ -162,6 +185,10 @@ public final class ResidentRetirementFixture {
         return api;
     }
 
+    // 【補足】objects / attachments を参照して応答する Kubernetes API モックを作る。
+    // patchPodFinalizers は JSON Patch の先頭 2 要素（uid と resourceVersion の test 操作）を検証し、
+    // 一致しなければ 409 Conflict を返す（楽観的排他制御の再現）。一致すれば finalizer を更新し、
+    // 削除中かつ finalizer が空になれば Pod を消す（実際の Kubernetes の挙動を模擬）。
     public KubernetesHttpRuntimeClient api() {
         var api = ResidentRetirementFixture.maintenanceMethods(mock(KubernetesHttpRuntimeClient.class));
         when(api.get(anyString(), anyString(), anyString())).thenAnswer(call ->
@@ -194,6 +221,7 @@ public final class ResidentRetirementFixture {
         return api;
     }
 
+    // 【補足】回収前の状態を作る: ノードがボリュームを使用中・アタッチ中で、ノードの Lease も新しい（ノード生存中）。
     public void preparePlatform() {
         var now = Instant.now();
         String volume = "kubernetes.io/csi/" + mapping.registration().driver() + "^handle";
@@ -209,6 +237,8 @@ public final class ResidentRetirementFixture {
         attachments.add(attachment);
     }
 
+    // 【補足】後始末完了後の状態を作る: Pod は削除中かつコンテナ終了済み（Failed / exitCode 143 = SIGTERM）、
+    // ノードはボリュームを使っておらずアタッチもなし、Lease は最近更新済み。
     public void completePlatform() {
         var now = Instant.now();
         var pod = objects.get("pods");
@@ -233,11 +263,14 @@ public final class ResidentRetirementFixture {
         map(objects.get("pods").get("metadata")).put("resourceVersion", version);
     }
 
+    // 【補足】記録された Pod 削除試行（POD_DELETE_ATTEMPT）の一覧を DB から読む。
     public List<Map<String, Object>> attempts() {
         return jdbc.query("SELECT * FROM ma_operation_work WHERE work_kind = 'POD_DELETE_ATTEMPT' ORDER BY target_key",
                 (row, index) -> WorkspaceOperations.work(row));
     }
 
+    // 【補足】PVC/PV/Namespace と、CSI ボリュームを保護する ValidatingAdmissionPolicy とそのバインディングを
+    // 疑似クラスタに登録する。Namespace には Pod Security の restricted ラベルを付けている。
     private void resources() {
         var registration = mapping.registration();
         objects.put("persistentvolumeclaims", object("PersistentVolumeClaim", "claim", "runtime", "pvc-uid",
@@ -267,6 +300,7 @@ public final class ResidentRetirementFixture {
         return copy(Map.of("apiVersion", "v1", "kind", kind, "metadata", metadata, "spec", spec, "status", Map.of("phase", "Bound")));
     }
 
+    // 【補足】Map.of() は不変（immutable）なので、Jackson で変換し直して変更可能な Map にする（ディープコピー）。
     private static Map<String, Object> copy(Map<String, Object> value) {
         return JSON.convertValue(value, new TypeReference<>() { });
     }

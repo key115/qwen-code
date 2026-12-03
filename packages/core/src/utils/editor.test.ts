@@ -26,6 +26,19 @@ import {
 import { execSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 
+// 【補足】このファイルの役割: editor.ts（外部エディタ連携）の単体テスト。Qwen Code はツールによる
+// ファイル変更の差分（diff）をユーザーに確認・修正してもらうため、VS Code / Cursor / Zed などの GUI エディタや
+// vim / neovim / emacs などの端末エディタを起動する。このテストでは次を検証する:
+// - checkHasEditorType: エディタのコマンドが PATH 上にあるか（OS ごとに `command -v` / `where.exe` で探す）
+// - getDiffCommand / openDiff: 差分表示用のコマンドと引数を組み立て、子プロセスとして起動する
+// - allowEditorTypeInSandbox / isEditorAvailable: サンドボックス内では GUI エディタを使えない制約
+// - getExternalEditorCommand: 単一ファイルを外部エディタで開く（Windows の .cmd/.bat はシェル経由が必要）
+// - Zed の macOS アプリ（Zed.app 内の CLI）検出
+// 実際にプロセスを起動しないよう、child_process と fs をモックに差し替えている。
+
+// 【補足】child_process（execSync / spawn / spawnSync）と fs.existsSync をモック化する。
+// vi.mock はファイル先頭に巻き上げられるので、下の import は自動的にモック版を受け取る。
+// spawnSync の既定値は「エラーなし・終了コード 0」（端末エディタが正常終了した扱い）。
 vi.mock('child_process', () => ({
   execSync: vi.fn(),
   spawn: vi.fn(),
@@ -38,28 +51,36 @@ vi.mock('fs', () => ({
 
 const originalPlatform = process.platform;
 
+// 【補足】以下はテストを簡潔に書くためのヘルパー群:
+// - setPlatform: process.platform を差し替えて OS を模擬する
+// - found / notFound / foundSecond: execSync（コマンド存在確認）の結果を「見つかった / 見つからない /
+//   1 つ目は失敗し 2 つ目で見つかった」に設定する
+// - hasApp / hasZedApp: existsSync（macOS の .app バンドル存在確認）の結果を設定する
+// - mockSpawn: spawn した子プロセスが指定イベント（close / error）を即座に発火するようにする
+// - diff / open: old.txt と new.txt の差分コマンド取得・起動の省略形
 const setPlatform = (value: string) =>
   Object.defineProperty(process, 'platform', { value });
 const found = (path: string) =>
   (execSync as Mock).mockReturnValue(Buffer.from(path));
 const notFound = () =>
   (execSync as Mock).mockImplementation(() => {
-    throw new Error(); // no command found
+    throw new Error(); // no command found （コマンドが見つからない）
   });
 const foundSecond = (path: string) =>
   (execSync as Mock)
     .mockImplementationOnce(() => {
-      throw new Error(); // first command not found
+      throw new Error(); // first command not found （1 つ目のコマンドは見つからない）
     })
     .mockReturnValueOnce(Buffer.from(path));
 const hasApp = (exists: boolean) =>
   (existsSync as Mock).mockReturnValue(exists);
 // Accept any path containing Zed.app (the check is for Contents/MacOS/cli).
+// （Zed.app を含むパスならすべて「存在する」とみなす。実装が確認するのは Contents/MacOS/cli。）
 const hasZedApp = () =>
   (existsSync as Mock).mockImplementation((path: string) =>
     path.includes('Zed.app'),
   );
-/** Stubs spawn() so its child fires `event` with `arg`; returns the `on` mock. */
+/** Stubs spawn() so its child fires `event` with `arg`; returns the `on` mock. （spawn() をスタブ化し、子プロセスが `event` を `arg` 付きで発火するようにする。戻り値は `on` のモック。） */
 const mockSpawn = (event: 'close' | 'error', arg: unknown) => {
   const on = vi.fn((e, cb) => {
     if (e === event) cb(arg);
@@ -71,6 +92,8 @@ const diff = (editor: EditorType) =>
   getDiffCommand('old.txt', 'new.txt', editor);
 const open = (editor: EditorType, onEditorClose: () => void = () => {}) =>
   openDiff('old.txt', 'new.txt', editor, onEditorClose);
+// 【補足】GUI エディタの差分表示引数。--wait はエディタのタブが閉じられるまでコマンドを終了させない指定で、
+// これにより Qwen Code はユーザーが差分の確認を終えるまで待てる。
 const GUI_DIFF_ARGS = ['--wait', '--diff', 'old.txt', 'new.txt'];
 const GUI_EDITORS: EditorType[] = [
   'vscode',
@@ -81,6 +104,10 @@ const GUI_EDITORS: EditorType[] = [
 ];
 const TERMINAL_EDITORS: EditorType[] = ['vim', 'neovim', 'emacs'];
 
+// 【補足】エディタごとの候補コマンド（先頭から順に存在確認する）。Windows では npm 系のラッパーが
+// code.cmd のような .cmd ファイルになるため別リストを持つ。
+// PLATFORMS は OS ごとの想定パスと、存在確認に使うコマンド（probe）を表すテスト用の表。
+// `as const` により key が 'commands' | 'win32Commands' のリテラル型になり、entry[key] で型安全に参照できる。
 const EDITOR_COMMANDS: Array<{
   editor: EditorType;
   commands: string[];
@@ -132,6 +159,9 @@ describe('editor utils', () => {
     });
   });
 
+  // 【補足】エディタ × OS の全組み合わせについて、for ループで it を動的に生成している。
+  // 1 つ目の候補が見つかれば true、1 つ目がなく 2 つ目があれば true（execSync 2 回）、
+  // どれもなければ false（候補数ぶん execSync が呼ばれる）ことを確認する。
   describe('checkHasEditorType', () => {
     for (const entry of EDITOR_COMMANDS) {
       const { editor } = entry;
@@ -167,6 +197,9 @@ describe('editor utils', () => {
     }
   });
 
+  // 【補足】getDiffCommand は「起動するコマンド名と引数」を返す。GUI エディタは見つかった候補を使い、
+  // どれも見つからなければ最後の候補にフォールバックする。vim/neovim は読み取り専用の旧ファイルと
+  // 編集可能な新ファイルを左右に並べ、保存で全終了する設定を -c で多数渡す。
   describe('getDiffCommand', () => {
     const guiEntries = EDITOR_COMMANDS.filter((e) =>
       GUI_EDITORS.includes(e.editor),
@@ -240,6 +273,9 @@ describe('editor utils', () => {
       // Backslashes (Windows separators) and double quotes are Elisp string
       // metacharacters: unescaped, a quote ends the (ediff ...) string early
       // and a backslash swallows the following path character.
+      // （バックスラッシュ（Windows のパス区切り）とダブルクォートは Elisp 文字列のメタ文字である。
+      // エスケープしないと、クォートは (ediff ...) の文字列を途中で終わらせ、バックスラッシュは
+      // 直後のパスの文字を飲み込んでしまう。）
       const command = getDiffCommand(
         'C:\\tmp\\a"b.txt',
         '/tmp/new.txt',
@@ -257,6 +293,7 @@ describe('editor utils', () => {
     });
 
     // Zed is handled specially for macOS app detection.
+    // （Zed は macOS のアプリ検出があるため特別扱いされる。Linux では zed → zeditor の順で探す。）
     describe('Zed', () => {
       it('should use CLI command "zed" when it exists on Linux', () => {
         setPlatform('linux');
@@ -288,6 +325,9 @@ describe('editor utils', () => {
     });
   });
 
+  // 【補足】openDiff は実際にエディタを起動する。GUI エディタは spawn（非同期）で起動し、close イベントで
+  // 終了コードを確認する（0 以外・起動失敗なら Promise を reject）。Windows では shell: true が必要。
+  // 端末エディタは spawnSync（同期）で起動する。端末を占有するため、終了まで Node 側の処理を止める必要があるから。
   describe('openDiff', () => {
     for (const editor of GUI_EDITORS) {
       it(`should call spawn for ${editor}`, async () => {
@@ -337,6 +377,7 @@ describe('editor utils', () => {
         await open('zed');
         expect(spawn).toHaveBeenCalled();
         // The command is the app bundle's CLI tool, not the GUI binary.
+        // （起動されるのはアプリバンドル内の CLI ツールであり、GUI 本体のバイナリではない。）
         expect((spawn as Mock).mock.calls[0][0]).toMatch(/MacOS[/\\]cli$/);
       });
 
@@ -345,6 +386,8 @@ describe('editor utils', () => {
         notFound();
         hasApp(false);
         // Completes without throwing (logs the error to debugLogger).
+        // （例外を投げずに完了する（エラーは debugLogger に記録される）。
+        // 【補足】テスト名は "should reject" だが、実際には reject せず正常終了することを確認している。）
         await open('zed');
       });
     });
@@ -363,10 +406,14 @@ describe('editor utils', () => {
 
     it('should handle unsupported editor gracefully', async () => {
       // Completes without throwing (logs the error to debugLogger).
+      // （例外を投げずに完了する（エラーは debugLogger に記録される）。）
       // @ts-expect-error Testing unsupported editor
       await open('foobar');
     });
 
+    // 【補足】onEditorClose は端末エディタ終了後に呼ばれるコールバック。端末エディタは Ink の TUI 画面を
+    // 一時的に乗っ取るので、終了後（エラー時も）に画面を再描画するために必要【推測】。
+    // GUI エディタや Zed は端末を使わないので呼ばれない。
     describe('onEditorClose callback', () => {
       for (const editor of TERMINAL_EDITORS) {
         it(`should call onEditorClose for ${editor} on close`, async () => {
@@ -408,6 +455,8 @@ describe('editor utils', () => {
     });
   });
 
+  // 【補足】環境変数 SANDBOX が設定されている（Docker 等のサンドボックス内で動作中）場合、ホストの GUI を
+  // 開けないので GUI エディタは不可、端末エディタのみ可。vi.stubEnv は環境変数を一時的に差し替える。
   describe('allowEditorTypeInSandbox', () => {
     for (const editor of ['vim', 'emacs', 'neovim'] as const) {
       it(`should allow ${editor} in sandbox mode`, () => {
@@ -440,6 +489,8 @@ describe('editor utils', () => {
     }
   });
 
+  // 【補足】isEditorAvailable は「有効なエディタ名 かつ インストール済み かつ サンドボックス制約を満たす」かを判定する。
+  // 設定画面などで選択可能なエディタを決めるのに使われる。
   describe('isEditorAvailable', () => {
     it.each([
       ['should return false for undefined editor', undefined],
@@ -474,6 +525,8 @@ describe('editor utils', () => {
     );
   });
 
+  // 【補足】macOS では Zed の CLI が PATH になくても、/Applications（またはユーザーの ~/Applications）の
+  // Zed.app 内の CLI を使える。PATH 上の CLI を優先し、Linux ではアプリ検出を行わないことを確認する。
   describe('Zed macOS app detection', () => {
     describe('checkHasEditorType for Zed', () => {
       it('should return true on macOS when Zed.app exists even if CLI is not in PATH', () => {
@@ -499,7 +552,7 @@ describe('editor utils', () => {
       it('should not check for Zed.app on non-macOS platforms', () => {
         setPlatform('linux');
         notFound();
-        hasApp(true); // ignored on Linux
+        hasApp(true); // ignored on Linux （Linux では無視される）
         expect(checkHasEditorType('zed')).toBe(false);
       });
     });
@@ -512,6 +565,7 @@ describe('editor utils', () => {
         const diffCommand = diff('zed');
         expect(diffCommand).not.toBeNull();
         // The command is the CLI tool (…/MacOS/cli), not the GUI binary zed.
+        // （コマンドは CLI ツール（…/MacOS/cli）であり、GUI 本体のバイナリ zed ではない。）
         expect(diffCommand!.command).toMatch(/MacOS[/\\]cli$/);
         expect(diffCommand!.args).toEqual(GUI_DIFF_ARGS);
       });
@@ -519,7 +573,7 @@ describe('editor utils', () => {
       it('should prefer CLI in PATH over app bundle', () => {
         setPlatform('darwin');
         found('/usr/local/bin/zed');
-        hasApp(true); // app also exists
+        hasApp(true); // app also exists （アプリも存在する）
         expect(diff('zed')).toEqual({ command: 'zed', args: GUI_DIFF_ARGS });
       });
 
@@ -558,8 +612,12 @@ describe('editor utils', () => {
     });
   });
 
+  // 【補足】getExternalEditorCommand は、差分ではなく 1 つのファイル（例: プロンプト編集用の一時ファイル）を
+  // 外部エディタで開くためのコマンドを返す。GUI エディタには --wait を付け、端末エディタはファイルパスのみ。
+  // needsShell は Windows の .cmd / .bat を起動する際に shell: true が必要かどうか
+  // （Node.js はセキュリティ上の理由で .cmd/.bat をシェルなしで直接 spawn できない）。
   describe('getExternalEditorCommand', () => {
-    /** Resolves `editor` for /tmp/file.txt and asserts a command was found. */
+    /** Resolves `editor` for /tmp/file.txt and asserts a command was found. （/tmp/file.txt 用に `editor` のコマンドを解決し、見つかったことを検証する。） */
     const external = (editor: EditorType) => {
       const result = getExternalEditorCommand(editor, '/tmp/file.txt');
       expect(result).not.toBeNull();
@@ -574,7 +632,7 @@ describe('editor utils', () => {
       expect(getExternalEditorCommand('vscode', '/tmp/file.txt')).toBeNull();
     });
 
-    /** Resolves `editor` on Linux with its binary at /usr/bin/`bin`. */
+    /** Resolves `editor` on Linux with its binary at /usr/bin/`bin`. （Linux 上で、バイナリが /usr/bin/`bin` にあるものとして `editor` を解決する。） */
     const onLinux = (editor: EditorType, bin: string) => {
       setPlatform('linux');
       found(`/usr/bin/${bin}`);
@@ -582,6 +640,7 @@ describe('editor utils', () => {
     };
 
     // `command` null: the original case did not check the resolved command.
+    // （`command` が null の行: 元のテストケースは解決されたコマンドを検証していなかったため、ここでも検証しない。）
     it.each([
       ['vscode', 'code', 'code'],
       ['vscodium', 'codium', 'codium'],

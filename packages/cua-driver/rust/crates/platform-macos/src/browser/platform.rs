@@ -24,18 +24,37 @@ use cua_driver_core::browser::types::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+// 【補足】このファイルの役割: cua-driver-core のブラウザーエンジン（crates/cua-driver-core/src/browser/engine.rs、
+// prepare.rs）が OS に依存する部分を問い合わせるための BrowserPlatform トレイトの macOS 実装。
+// - 生成: src/tools/mod.rs で `MacOsBrowserPlatform::new(state.cursor_registry.clone())` として作られ、
+//   BrowserEngine に渡される。src/tools/kill_app.rs もプロセス指紋（process_fingerprint）のために使う。
+// - 主な責務:
+//   1. プロセスがブラウザーか・どのエンジンか（classify_browser）
+//   2. ウィンドウの所有者確認（native_window / is_only_exact_native_window）
+//   3. そのプロセスが所有するループバック（127.0.0.1）の DevTools（CDP）エンドポイントの発見と
+//      「本当にそのプロセスのものか」の根拠（OwnershipProof）付き報告
+//   4. 既存の Chrome プロファイルでリモートデバッグを有効化する UI 操作（setup_ui.rs）と同意シート処理（consent_ui.rs）
+//   5. ブラウザー操作時のエージェントカーソル表示（visualize_browser_action）
+// - 根拠の取り方: `lsof` で PID が待ち受けているポート、`/json/version` の webSocketDebuggerUrl、
+//   Chrome がプロファイルに書く DevToolsActivePort ファイル、などを組み合わせる。
+//   別プロセスのデバッグポートに誤って接続すると他人のブラウザーを操作してしまうため、厳格に照合している。
+
+// 【補足】`#[derive(Clone)]` だが中身は Arc なので、clone しても状態（カーソル登録・対応表）は共有される。
 #[derive(Clone)]
 pub struct MacOsBrowserPlatform {
     cursor_registry: Arc<crate::cursor::CursorRegistry>,
     browser_cursors: Arc<Mutex<BrowserCursorTracker>>,
 }
 
+// 【補足】あるエージェントセッションが、どのネイティブウィンドウのどのタブ（CDP ターゲット）を操作しているか。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BrowserCursorBinding {
     window_id: u64,
     cdp_target_id: String,
 }
 
+// 【補足】セッション名 → BrowserCursorBinding の表。同じウィンドウを複数セッションが操作するとき、
+// カーソルを 1 つだけ表示するための状態。
 #[derive(Debug, Default)]
 struct BrowserCursorTracker {
     bindings: HashMap<String, BrowserCursorBinding>,
@@ -57,6 +76,8 @@ impl BrowserCursorTracker {
         cdp_target_id: &str,
         tab_is_active: bool,
     ) -> Vec<(String, bool)> {
+        // 【補足】戻り値は (セッション名, 表示するか) の一覧。例: 同じウィンドウ 77 で session-red（tab-A）が
+        // 表示中のとき session-blue（tab-B）がアクティブタブを操作すると、[(red,false),(blue,true)] になる。
         self.bindings.insert(
             session.to_owned(),
             BrowserCursorBinding {
@@ -97,10 +118,13 @@ impl Default for MacOsBrowserPlatform {
     }
 }
 
+// 【補足】拒否結果を作る短縮ヘルパー。
 fn refusal(code: BrowserRefusalCode, message: impl Into<String>) -> BrowserRefusal {
     BrowserRefusal::new(code, message)
 }
 
+// 【補足】アプリ名とバンドル ID を英数字以外で区切った「単語」に、既知の Chromium 系製品名があるか。
+// 部分一致ではなく単語一致にしているので、"Operator" が opera と、"Search" が arc と誤判定されない。
 fn is_chromium(name: &str, bundle_id: &str) -> bool {
     let value = format!("{name} {bundle_id}").to_ascii_lowercase();
     let products = [
@@ -112,6 +136,7 @@ fn is_chromium(name: &str, bundle_id: &str) -> bool {
         .any(|token| products.contains(&token))
 }
 
+// 【補足】is_chromium と同じく単語一致で "firefox" を探す（"FirefoxHelper" や "Waterfox" は除外される）。
 fn is_firefox(name: &str, bundle_id: &str) -> bool {
     format!("{name} {bundle_id}")
         .to_ascii_lowercase()
@@ -119,6 +144,8 @@ fn is_firefox(name: &str, bundle_id: &str) -> bool {
         .any(|token| token == "firefox")
 }
 
+// 【補足】バンドル ID の接頭辞またはアプリ名の完全一致から、具体的な製品（Chrome、Edge など）を決める。
+// 製品によって DevToolsActivePort の場所や、既存プロファイルのセットアップ手順が変わるため必要。
 fn browser_product(name: &str, bundle_id: &str) -> BrowserProduct {
     let name = name.to_ascii_lowercase();
     let bundle_id = bundle_id.to_ascii_lowercase();
@@ -147,8 +174,10 @@ fn browser_product(name: &str, bundle_id: &str) -> BrowserProduct {
     }
 }
 
+// 【補足】WebSocket URL がループバック（自分のマシン内）宛てなら、そのポート番号を返す。それ以外は None。
+// 外部ホスト宛ての URL を報告されても受け入れないための検査。
 fn loopback_websocket_port(url: &str) -> Option<u16> {
-    ["ws://127.0.0.1:", "ws://localhost:", "ws://[::1]:"]
+    ["ws://127.0.0.1:", "ws://localhost:", "ws://[::1]:"] // ループバックのみ許可
         .iter()
         .find_map(|prefix| {
             url.strip_prefix(prefix)?
@@ -159,12 +188,16 @@ fn loopback_websocket_port(url: &str) -> Option<u16> {
         })
 }
 
+// 【補足】文字列のハッシュ値。プロセスの開始時刻文字列を数値化し、PID 再利用（同じ PID の別プロセス）を
+// 見分ける指紋（ProcessFingerprint.start_time）に使う。
+// 【推測】DefaultHasher のアルゴリズムは Rust のバージョンで変わり得るため、同一プロセス内での比較用と思われる。
 fn stable_hash(value: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
 }
 
+// 【補足】製品ごとの既定のプロファイル（user data dir）の場所。Chrome・Edge・Chromium 以外は None。
 fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let relative = match product {
@@ -176,6 +209,11 @@ fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
     Some(home.join(relative))
 }
 
+// 【補足】Chrome が起動時に書く DevToolsActivePort ファイルを解析する。中身は 2 行:
+//   1 行目: ポート番号（例: 9222）
+//   2 行目: ブラウザーの WebSocket パス（例: /devtools/browser/<UUID>）
+// 3 行目がある、パスが /devtools/browser/ で始まらない、ID に英数字・'-'・'_' 以外（"../" など）が含まれる
+// 場合は None にして、想定外の内容を信用しない。
 fn parse_devtools_active_port(text: &str) -> Option<(u16, &str)> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let port = lines.next()?.parse::<u16>().ok()?;
@@ -191,6 +229,9 @@ fn parse_devtools_active_port(text: &str) -> Option<(u16, &str)> {
     .then_some((port, path))
 }
 
+// 【補足】`ps -o command=` でプロセスの起動引数を読み、`--user-data-dir` 指定があるか調べる。
+// 指定があれば既定プロファイルの DevToolsActivePort はこのプロセスのものではないので使えない。
+// ps が失敗した（プロセスが終了済み）場合は BrowserBindingStale で拒否する。
 async fn process_uses_custom_user_data_dir(pid: i64) -> Result<bool, BrowserRefusal> {
     let output = tokio::process::Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "command="])
@@ -213,6 +254,8 @@ async fn process_uses_custom_user_data_dir(pid: i64) -> Result<bool, BrowserRefu
     Ok(String::from_utf8_lossy(&output.stdout).contains("--user-data-dir"))
 }
 
+// 【補足】PID が所有する「実体のある」ウィンドウ ID 一覧。タイトルが空・大きさ 0 のウィンドウ
+// （WindowServer 上の補助的なウィンドウ）は数えない。is_only_exact_native_window() が使う。
 fn exact_browser_surface_ids(
     windows: impl IntoIterator<Item = crate::windows::WindowInfo>,
     pid: i64,
@@ -229,6 +272,8 @@ fn exact_browser_surface_ids(
         .collect()
 }
 
+// 【補足】`ps -o lstart= -o comm=` で (開始時刻, 実行ファイルパス) を得る。lstart は
+// "Mon Jan  1 12:34:56 2026" のような固定幅 24 文字なので、先頭 24 文字で分割している。
 async fn process_details(pid: i64) -> Result<(String, String), BrowserRefusal> {
     let output = tokio::process::Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "lstart=", "-o", "comm="])
@@ -264,6 +309,9 @@ async fn process_details(pid: i64) -> Result<(String, String), BrowserRefusal> {
     Ok((started.trim().to_owned(), executable.trim().to_owned()))
 }
 
+// 【補足】lsof の `-Fn` 出力（n<host>:<port> の行）から、ホストがループバックのポートだけを取り出す。
+// `*:9333`（全インターフェース）や `0.0.0.0` で待ち受けているものは、外部公開されている可能性があり除外する。
+// 結果は昇順・重複なし。
 fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
     let mut ports = text
         .lines()
@@ -281,6 +329,8 @@ fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
     ports
 }
 
+// 【補足】指定 PID が TCP で待ち受けているループバックのポート一覧（lsof のオプションの意味は
+// cdp_client.rs の listening_ports() と同じ）。lsof 自体を起動できなければ拒否を返す。
 async fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
     let output = tokio::process::Command::new("lsof")
         .args([
@@ -316,6 +366,17 @@ async fn active_port_endpoint(
     // published in the default profile's DevToolsActivePort file. Custom
     // user-data dirs remain on the launch/HTTP discovery paths because this
     // adapter cannot safely recover an arbitrary argv path from `ps` text.
+    //
+    // 日本語
+    // Chrome 144 以降の既存プロファイル用の橋渡しは、従来の /json 検出に意図的に 404 を返す。
+    // 代わりに、正確なブラウザー WebSocket パスを既定プロファイルの DevToolsActivePort ファイルに書き出す。
+    // 独自の user-data-dir を使う場合は起動時/HTTP 検出の経路のままにする。この実装は `ps` の出力テキストから
+    // 任意の引数パスを安全に復元できないため。
+    //
+    // 【補足】手順: 1) 独自プロファイルなら対象外（None）→ 2) 製品の既定プロファイルの場所を決める →
+    // 3) DevToolsActivePort を読む（なければ None）→ 4) 内容を厳格に解析（不正なら拒否）→
+    // 5) そのポートを本当にこの PID が待ち受けているか lsof で確認（していなければ None）→
+    // 6) 所有の根拠（DevtoolsActivePortsFile）付きでエンドポイントを返す。
     if process_uses_custom_user_data_dir(pid).await? {
         return Ok(None);
     }
@@ -342,7 +403,7 @@ async fn active_port_endpoint(
         return Ok(None);
     }
     Ok(Some(OwnedEndpoint {
-        ws_url: format!("ws://127.0.0.1:{port}{path}"),
+        ws_url: format!("ws://127.0.0.1:{port}{path}"), // ブラウザー全体の WebSocket URL
         http_port: Some(port),
         ownership: EndpointOwnershipProof {
             method: EndpointOwnershipMethod::DevtoolsActivePortsFile,
@@ -356,6 +417,10 @@ async fn active_port_endpoint(
     }))
 }
 
+// 【補足】`127.0.0.1:{port}/json/version` に HTTP GET し、応答 JSON の webSocketDebuggerUrl を返す。
+// 2 秒でタイムアウト、応答が 256KB を超えたら打ち切り（無関係なサーバーへの防御）。
+// Content-Length 分の本文が揃うか、接続が閉じられるまで読む（cdp_client.rs の http_get_json と同じ理由）。
+// 返す URL のポートが問い合わせたポートと一致しない（別の場所を指している）場合は None にする。
 async fn browser_websocket_url(port: u16) -> Option<String> {
     tokio::time::timeout(Duration::from_secs(2), async move {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -400,12 +465,24 @@ async fn browser_websocket_url(port: u16) -> Option<String> {
     .flatten()
 }
 
+// 【補足】`#[async_trait]` はトレイトの async fn を使えるようにするマクロ（コア側の定義と対になる）。
+// 各メソッドの契約（何を返すべきか、副作用の可否）は crates/cua-driver-core/src/browser/platform.rs の
+// トレイト定義のドキュメントを参照。
 #[async_trait]
 impl BrowserPlatform for MacOsBrowserPlatform {
+    // 【補足】macOS では、単独ブラウザーへの CDP Input（信頼された入力）を使うとブラウザーウィンドウが
+    // アクティブになってしまう、という制約をコアに伝える（バックグラウンド操作を保証できない理由）。
     fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {
         Some("Chromium's trusted CDP Input route activates its standalone browser window on macOS")
     }
 
+    // 【補足】ブラウザー操作をエージェントカーソル（画面上のオーバーレイ）で見せる。表示専用で、入力や
+    // フォーカスには一切影響しない。手順:
+    // 1. セッション名や CDP ターゲットが空、またはセッション終了済みなら何もしない。
+    // 2. BrowserCursorTracker で、同じウィンドウ内のどのセッションのカーソルを表示/非表示にするか決めて反映する。
+    // 3. 非アクティブタブの操作やカーソル無効時はここで終わり（見えていないタブの操作でカーソルを動かさない）。
+    // 4. 座標があれば、カーソルを対象ウィンドウの上に固定し、その位置までアニメーションさせて位置を記録する。
+    // 5. クリック・入力・ドラッグ系の操作なら、その位置で波紋（ClickPulse）を表示する。
     async fn visualize_browser_action(&self, action: BrowserVisualAction) {
         if action.session.is_empty()
             || action.cdp_target_id.is_empty()
@@ -476,6 +553,9 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         }
     }
 
+    // 【補足】PID のアプリ名・バンドル ID を取得し（起動中アプリ一覧 → 見つからなければ PID から直接取得）、
+    // エンジン系統（Chromium/WebKit/Gecko）・製品・CDP 対応可否を判定する。CDP に対応するのは Chromium 系だけ。
+    // アプリ一覧取得は同期 API なので spawn_blocking で実行する。
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal> {
         let (app, fallback_name, fallback_bundle_id) = tokio::task::spawn_blocking(move || {
             let app = crate::apps::list_running_apps()
@@ -519,6 +599,9 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         })
     }
 
+    // 【補足】window_id のウィンドウを WindowServer の一覧から探し、所有 PID が一致することを確認して
+    // タイトル・位置・大きさと所有の根拠（CGWindow の所有 PID）を返す。見つからなければ BindingStale、
+    // 別プロセスのものなら WrongTargetRefused で拒否する。
     async fn native_window(
         &self,
         pid: i64,
@@ -569,6 +652,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         })
     }
 
+    // 【補足】PID が持つ実体のあるウィンドウが、指定の window_id ただ 1 つかどうか。
+    // macOS では WindowServer で数えられるので常に Some(true/false) を返す（None にはしない）。
     async fn is_only_exact_native_window(
         &self,
         pid: i64,
@@ -587,6 +672,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         Ok(Some(windows.len() == 1 && windows[0] == window_id))
     }
 
+    // 【補足】PID が待ち受けるループバックポートを順に調べ、`/json/version` に応答する最初のものを、
+    // 「lsof で確認した待ち受けプロセス」を根拠として返す。副作用はない（何も起動しない）。
     async fn discover_owned_endpoint(
         &self,
         pid: i64,
@@ -608,6 +695,10 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         Ok(None)
     }
 
+    // 【補足】既存プロファイルの利用が承認された要求でのエンドポイント探索。順に:
+    // 1. DevToolsActivePort ファイル経由（Chrome 144 以降の既定プロファイル）。
+    // 2. `/json/version` に応答するポートがちょうど 1 つならそれ。複数なら曖昧として拒否。
+    // 3. どちらもなければ None（下のコメントのとおり、単なる待ち受けポートは DevTools とみなさない）。
     async fn discover_existing_profile_endpoint(
         &self,
         pid: i64,
@@ -653,6 +744,10 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         Ok(None)
     }
 
+    // 【補足】承認済みセットアップ時に記録した WebSocket URL（expected_ws_url）が今も同じプロセスのものか再確認する。
+    // 1. URL がループバックでなければ拒否。 2. そのポートを PID が待ち受けていなければ None（ブラウザー終了など）。
+    // 3. DevToolsActivePort から URL が取れれば、承認時と一致するか照合（違えば拒否）。
+    // 4. 取れなければ、lsof でポート所有を確認したことを根拠に、承認済み URL をそのまま返す。
     async fn reprove_existing_profile_endpoint(
         &self,
         pid: i64,
@@ -689,6 +784,15 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         }))
     }
 
+    // 【補足】既存の Chrome プロファイルでリモートデバッグを有効化し、新しく現れたエンドポイントを特定する。
+    // 1. 製品に対応したセットアップ手順（descriptor）がなければ拒否。PID/ウィンドウ ID を macOS の型に変換。
+    // 2. 事前の待ち受けポート一覧を記録する（後で「新しく増えたポート」を見分けるため）。
+    // 3. フォーカス抑制下で setup_ui::enable() を実行し、chrome://inspect のリモートデバッグ設定を UI 操作で有効化。
+    // 4. 最大 5 秒、100ms 間隔で: DevToolsActivePort → `/json/version` 応答ポート → 新規に増えた唯一のポート、
+    //    の順にエンドポイントを探す。候補が複数なら曖昧として拒否、期限切れなら BrowserRequiresSetup。
+    // 5. 失敗時は handle.abort() で UI 操作をロールバックしてエラーを返す。
+    // 6. 成功時は handle を setup_ui に保留（retain_pending）し、後で commit/abort できるようにする。
+    //    戻り値には「ウィンドウを前面に出したか」「グローバル入力を注入したか」などの副作用の記録も含める。
     async fn setup_existing_profile_endpoint(
         &self,
         request: ExistingProfileSetupRequest,
@@ -768,7 +872,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 if let [port] = correlated.as_slice() {
                     endpoints.push((
                         *port,
-                        format!("ws://127.0.0.1:{port}/devtools/browser"),
+                        format!("ws://127.0.0.1:{port}/devtools/browser"), // 推定したブラウザー WS URL
                         "new PID-owned listener correlated with exact approved setup",
                     ));
                 } else if correlated.len() > 1 {
@@ -846,6 +950,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         })
     }
 
+    // 【補足】setup で保留したセットアップを確定し、後片付け（設定ページを閉じる等）を行う（setup_ui::commit_pending）。
+    // 【推測】戻り値の bool は後片付けを実際に行ったかどうか。
     async fn commit_existing_profile_setup(
         &self,
         request: ExistingProfileSetupRequest,
@@ -872,6 +978,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
             })?
     }
 
+    // 【補足】保留中のセットアップを取り消して元の状態に戻す（setup_ui::abort_pending）。
+    // 戻り値は呼び出し元に返すべき拒否（ロールバック失敗時はその旨の拒否に置き換わる）。
     async fn abort_existing_profile_setup(
         &self,
         request: ExistingProfileSetupRequest,
@@ -893,6 +1001,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
             })
     }
 
+    // 【補足】Chrome の「リモートデバッグを許可しますか？」シートの処理を consent_ui.rs に委譲する。
     async fn handle_existing_profile_consent(
         &self,
         request: BrowserConsentRequest,
@@ -900,6 +1009,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         super::consent_ui::handle(request).await
     }
 
+    // 【補足】PID 再利用を見抜くためのプロセス指紋（開始時刻のハッシュ＋実行ファイルパス）を返す。
     async fn process_fingerprint(&self, pid: i64) -> Result<ProcessFingerprint, BrowserRefusal> {
         let (started, executable) = process_details(pid).await?;
         Ok(ProcessFingerprint {
@@ -909,6 +1019,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         })
     }
 
+    // 【補足】macOS 側では「既にあるエンドポイントを報告する」ことだけを行い、無ければ BrowserRequiresSetup で拒否する。
+    // ブラウザーの起動など能動的な準備は、検証済みの専用プロファイルに限ってコア側が担当する。
     async fn prepare_endpoint(
         &self,
         request: PrepareRequest,
@@ -930,10 +1042,12 @@ impl BrowserPlatform for MacOsBrowserPlatform {
     }
 }
 
+// 【補足】単体テスト。実ブラウザーや lsof は使わず、純粋な判定関数とカーソル表示ロジックを検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】テスト用の WindowInfo を作るヘルパー（大きさ 940x780 の通常ウィンドウ）。
     fn window(window_id: u32, pid: i32, title: &str) -> crate::windows::WindowInfo {
         crate::windows::WindowInfo {
             window_id,
@@ -955,6 +1069,7 @@ mod tests {
         }
     }
 
+    // 【補足】アクティブタブでのクリックで、そのセッションのカーソルが作られ、指定座標に移動することを確認する。
     #[tokio::test]
     async fn browser_visual_feedback_updates_the_declared_session_cursor() {
         let registry = Arc::new(crate::cursor::CursorRegistry::new());
@@ -978,6 +1093,8 @@ mod tests {
         assert_eq!((position.x, position.y), (321.0, 456.0));
     }
 
+    // 【補足】非アクティブタブの操作では、セッションのカーソル状態は作られるが位置は動かないことを確認する
+    // （見えていないタブの操作で画面上のカーソルが飛び回らないように）。
     #[tokio::test]
     async fn inactive_tab_feedback_materializes_but_does_not_move_its_cursor() {
         let registry = Arc::new(crate::cursor::CursorRegistry::new());
@@ -1003,6 +1120,8 @@ mod tests {
         );
     }
 
+    // 【補足】BrowserCursorTracker の表示切り替え規則: 非アクティブなら自分だけ非表示、同じウィンドウで別セッションが
+    // アクティブになると前のセッションは非表示、別ウィンドウのセッションには影響しない。
     #[test]
     fn browser_cursor_tracker_shows_only_the_active_tabs_session_per_window() {
         let mut tracker = BrowserCursorTracker::default();
@@ -1029,12 +1148,15 @@ mod tests {
         );
     }
 
+    // 【補足】127.0.0.1 と [::1] のポートだけを採用し、* や 0.0.0.0（外部公開の可能性）は捨てることを確認する。
     #[test]
     fn lsof_parser_accepts_only_loopback_listeners() {
         let input = "n127.0.0.1:9222\nn*:9333\nn[::1]:9444\nn0.0.0.0:9555\n";
         assert_eq!(parse_loopback_lsof_ports(input), vec![9222, 9444]);
     }
 
+    // 【補足】Electron・Chrome は Chromium と判定し、Safari や "Search"（arc を含む）・"Operator"（opera を含む）は
+    // 単語一致なので誤判定しないことを確認する。
     #[test]
     fn browser_classifier_covers_embedded_and_standalone_chromium() {
         assert!(is_chromium("Electron", "com.example.fixture"));
@@ -1044,6 +1166,7 @@ mod tests {
         assert!(!is_chromium("Operator", "com.example.Operator"));
     }
 
+    // 【補足】Firefox の判定も単語一致で、"FirefoxHelper" や "Waterfox" を含めないことを確認する。
     #[test]
     fn firefox_classifier_uses_product_tokens() {
         assert!(is_firefox("Firefox", "org.mozilla.firefox"));
@@ -1052,22 +1175,26 @@ mod tests {
         assert!(!is_firefox("Waterfox", "net.waterfox.current"));
     }
 
+    // 【補足】WebSocket URL からループバックのポートを正しく取り出し、別ポートや外部ホスト（192.0.2.1）を
+    // 受け入れないことを確認する（確認済みの待ち受けポートと違う場所へ接続させないため）。
     #[test]
     fn websocket_url_must_keep_the_attested_listener_port() {
         assert_eq!(
-            loopback_websocket_port("ws://127.0.0.1:9222/devtools/browser/id"),
+            loopback_websocket_port("ws://127.0.0.1:9222/devtools/browser/id"), // 正常なケース
             Some(9222)
         );
         assert_ne!(
-            loopback_websocket_port("ws://localhost:9333/devtools/browser/foreign"),
+            loopback_websocket_port("ws://localhost:9333/devtools/browser/foreign"), // 別ポート
             Some(9222)
         );
         assert_eq!(
-            loopback_websocket_port("ws://192.0.2.1:9222/devtools"),
+            loopback_websocket_port("ws://192.0.2.1:9222/devtools"), // 外部ホスト
             None
         );
     }
 
+    // 【補足】DevToolsActivePort の解析: 正しい 2 行だけを受け入れ、page 用パス・余分な 3 行目・
+    // パストラバーサル（../）を含む ID は拒否することを確認する。
     #[test]
     fn active_port_parser_requires_one_exact_browser_path() {
         assert_eq!(
@@ -1093,6 +1220,7 @@ mod tests {
         );
     }
 
+    // 【補足】タイトルのない補助ウィンドウは数えず、実体のあるウィンドウ 7 だけが残ることを確認する。
     #[test]
     fn embedded_window_proof_ignores_untitled_window_server_helpers() {
         let mut helper = window(8, 42, "");
@@ -1101,6 +1229,7 @@ mod tests {
         assert_eq!(ids, vec![7]);
     }
 
+    // 【補足】タイトル付きウィンドウが複数あれば全部残す（＝「唯一のウィンドウ」とは判定されない）ことを確認する。
     #[test]
     fn embedded_window_proof_retains_multiple_titled_browser_surfaces() {
         let ids = exact_browser_surface_ids(

@@ -14,7 +14,17 @@ import { useStdin } from 'ink';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
+// 【補足】このファイルの役割: useKeypress.ts（stdin のキー入力を購読する、UI 全体で最も多用される基本フック）と、
+// キー入力を配信する KeypressProvider（ui/contexts/KeypressContext.tsx）の組み合わせのテスト。
+// 検証する主な仕様:
+//   1. isActive=false なら呼ばれない、アンマウント後も呼ばれない、raw モードの設定と解除。
+//   2. 貼り付け（bracketed paste: 端末が ESC[200~ と ESC[201~ で貼り付け内容を囲んで送る仕組み）を
+//      1 文字ずつではなく 1 つのイベント（paste: true）として通知する。
+//   3. Windows 等向けの pasteWorkaround（パススルーモード）でも同じ挙動になる。
+// 貼り付けが 1 文字ずつ届くと、改行で途中送信されるなど入力欄が誤動作するため重要。
+
 // Mock the 'ink' module to control stdin
+// stdin を制御するために 'ink' モジュールをモックする。
 vi.mock('ink', async (importOriginal) => {
   const original = await importOriginal<typeof import('ink')>();
   return {
@@ -24,12 +34,19 @@ vi.mock('ink', async (importOriginal) => {
 });
 
 // Mock the 'readline' module
+// 'readline' モジュールをモックする。
 vi.mock('readline', () => {
   const mockedReadline = {
     createInterface: vi.fn().mockReturnValue({ close: vi.fn() }),
     // The paste workaround involves replacing stdin with a PassThrough stream.
     // This mock ensures that when emitKeypressEvents is called on that
     // stream, we simulate the 'keypress' events that the hook expects.
+    //
+    // 日本語
+    // 貼り付けの回避策（paste workaround）では stdin を PassThrough ストリームに差し替える。
+    // このモックは、そのストリームに対して emitKeypressEvents が呼ばれたとき、
+    // フックが期待する 'keypress' イベントを（1 文字ごとに）疑似的に発生させる。
+    // 【補足】本物の readline.emitKeypressEvents は、ストリームの 'data' を解析して 'keypress' イベントを発行する Node 標準機能。
     emitKeypressEvents: vi.fn((stream: EventEmitter) => {
       if (stream instanceof PassThrough) {
         stream.on('data', (data) => {
@@ -53,6 +70,9 @@ vi.mock('readline', () => {
   };
 });
 
+// 【補足】Ink の stdin の代わりに使う偽オブジェクト。
+// isLegacy=true（パススルーモード）なら端末から届く生バイト列を 'data' で、
+// false なら readline が解析済みの 'keypress' イベントを直接送る。
 class MockStdin extends EventEmitter {
   isTTY = true;
   isRaw = false;
@@ -69,6 +89,7 @@ class MockStdin extends EventEmitter {
   }
 
   // Helper to simulate a full paste event.
+  // 貼り付けイベント全体（開始〜内容〜終了）を疑似的に発生させるヘルパー。
   paste(text: string) {
     if (this.isLegacy) {
       const PASTE_START = '\x1B[200~';
@@ -82,6 +103,7 @@ class MockStdin extends EventEmitter {
   }
 
   // Helper to simulate the start of a paste, without the end.
+  // 貼り付けの開始だけを（終了なしで）疑似的に発生させるヘルパー。
   startPaste(text: string) {
     if (this.isLegacy) {
       this.emit('data', Buffer.from('\x1B[200~' + text));
@@ -92,6 +114,7 @@ class MockStdin extends EventEmitter {
   }
 
   // Helper to simulate a single keypress event.
+  // 1 回のキー押下イベントを疑似的に発生させるヘルパー。
   pressKey(key: Partial<Key>) {
     if (this.isLegacy) {
       this.emit('data', Buffer.from(key.sequence ?? ''));
@@ -117,6 +140,7 @@ describe('useKeypress', () => {
       children,
     );
 
+  // 【補足】wrapper は通常モード、こちらは pasteWorkaround=true（Windows や古い Node 向けのパススルーモード）の Provider。
   const wrapperWithWindowsWorkaround = ({
     children,
   }: {
@@ -150,6 +174,7 @@ describe('useKeypress', () => {
     });
   });
 
+  // 【補足】process.versions.node は読み取り専用なので Object.defineProperty で上書きする（afterEach で元に戻す）。
   const setNodeVersion = (version: string) => {
     Object.defineProperty(process.versions, 'node', {
       value: version,
@@ -197,6 +222,7 @@ describe('useKeypress', () => {
     expect(onKeypress).not.toHaveBeenCalled();
   });
 
+  // 【補足】ESC + Enter（\x1B\r）は Alt+Enter として meta: true に解釈されること（複数行入力の改行などに使う）。
   it('should correctly identify alt+enter (meta key)', () => {
     renderHook(() => useKeypress(onKeypress, { isActive: true }), { wrapper });
     const key = { name: 'return', sequence: '\x1B\r' };
@@ -206,6 +232,7 @@ describe('useKeypress', () => {
     );
   });
 
+  // 【補足】describe.each で、通常モードとパススルーモードの 2 環境に対して同じ貼り付けテストを実行する。
   describe.each([
     {
       description: 'Modern Node (>= v20)',
@@ -221,6 +248,11 @@ describe('useKeypress', () => {
       // The paste workaround puts KeypressProvider into passthrough mode,
       // which reads raw `data` from stdin (not 'keypress' events). The mock
       // must emit raw data for this path to be exercised at all.
+      //
+      // 日本語
+      // 貼り付けの回避策は KeypressProvider をパススルーモードにし、stdin から
+      // （'keypress' イベントではなく）生の `data` を読む。この経路を実際に通すには、
+      // モックも生データを送る必要がある。
       isLegacy: true,
       pasteWorkaround: true,
     },
@@ -298,12 +330,16 @@ describe('useKeypress', () => {
       act(() => stdin.startPaste(pasteText));
 
       // No event should be fired yet for incomplete paste
+      // 未完了の貼り付けに対しては、まだイベントが発生しないはず。
       expect(onKeypress).not.toHaveBeenCalled();
 
       // Unmounting should trigger the flush
+      // アンマウントで溜まっていた内容の吐き出し（flush）が起きるはず。
       unmount();
 
       // Both legacy and modern modes now flush partial paste content on unmount
+      // 現在はレガシー・モダンどちらのモードでも、アンマウント時に途中までの貼り付け内容を吐き出す。
+      // 【補足】終了マーカーが届かないまま貼り付け内容が失われないようにするための仕様。
       expect(onKeypress).toHaveBeenCalledTimes(1);
       expect(onKeypress).toHaveBeenCalledWith({
         name: '',

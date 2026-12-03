@@ -17,6 +17,26 @@
  * `satisfies z.ZodType<X>`. CLI-owned
  * protocol additions are declared locally so the CLI can ship them independently of an SDK
  * release.
+ *
+ * 日本語
+ * SDKMessage — CLI が stdout に書き出す JSONL のワイヤープロトコル（wire protocol）メッセージ型。
+ *
+ * SDK の利用側（`QueryRunner`）はこれらを 1 行ずつ読み、種類ごとに振り分ける。
+ * 各スキーマのフィールド名・省略可否・判別子（`type` / `subtype`）は、すべて SDK のプロトコルと一致させなければならない。
+ *
+ * ほとんどのメッセージ型は `../wire/messages.ts` 由来。ここで対応するスキーマは
+ * `satisfies z.ZodType<X>` によってそのプロトコル型に制約される。CLI 独自のプロトコル追加分はこのファイル内で
+ * 宣言しているので、SDK のリリースを待たずに CLI だけで出荷できる。
+ *
+ * 【補足】このファイルの役割: CLI を SDK（親プロセス、IDE 拡張、Web UI など）から使うときの「出力メッセージ」の
+ * 型と Zod スキーマを一か所に集めたもの。メッセージは大きく次の種類がある:
+ * - user / assistant: 会話のメッセージ（assistant は 1 ターン分の完成した応答）
+ * - stream_event: ストリーミング中の差分（includePartialMessages 有効時のみ）
+ * - result: エージェントループ終了時の最終結果（成功/失敗、トークン数、費用）
+ * - system: 各種イベント（init、圧縮境界、フック、タスク、権限拒否、モデル一覧更新など、subtype で区別）
+ * 型定義（export type/interface）はコンパイル時の型チェック用、`...Schema` は実行時の検証や JSON Schema 化用。
+ * 主な利用箇所: core/src/engine/headless-projection.ts（内部イベント → SDK メッセージへの変換）、
+ * core/src/protocol/index.ts（再エクスポート）。
  */
 
 import { z } from 'zod';
@@ -80,6 +100,7 @@ import {
 // ---------------------------------------------------------------------------
 // Re-export wire-protocol message types — single source `../wire/messages.ts`.
 // ---------------------------------------------------------------------------
+// wire プロトコルのメッセージ型を再エクスポートする。定義元は `../wire/messages.ts` の 1 か所。
 export type {
   SDKSystemMessage,
   SDKPartialAssistantMessage,
@@ -99,6 +120,9 @@ export type {
   SDKPromptSuggestionMessage,
 } from '../wire/index.js';
 
+// 【補足】以下はいずれも wire の型に CLI 独自のフィールドを足した拡張型（交差型 `&` で追加）。
+// tool_result_meta: ツールが実行されなかった理由などの表示用メタ（common.ts の SDKToolResultMeta）、
+// origin: 入力の発生元、selected_skills: ユーザーが選んだスキル。
 export type SDKUserMessage = ProtoSDKUserMessage & {
   tool_result_meta?: SDKToolResultMeta[];
   origin?: SDKMessageOrigin;
@@ -115,12 +139,18 @@ export type SDKAssistantMessage = ProtoSDKAssistantMessage & {
   request_id?: string;
 };
 
+// 【補足】`z.infer<...>` は Zod スキーマから TypeScript の型を自動生成する。`ReturnType<typeof f>` は関数 f の戻り値型。
+// lazySchema は「スキーマを返す関数」なので、ReturnType でスキーマ本体の型を取り出してから infer している。
+// host_tool_use / host_tool_result は「コードモード（code mode）」でホスト側にツール実行を依頼・回答するメッセージ【推測】。
 export type SDKHostToolUseMessage = z.infer<ReturnType<typeof SDKHostToolUseMessageSchema>>;
 export type SDKHostToolResultMessage = z.infer<ReturnType<typeof SDKHostToolResultMessageSchema>>;
 export type SDKCodeModeHostResult =
   Pick<SDKHostToolResultMessage['message']['content'][0], 'content' | 'is_error'> &
   Pick<SDKHostToolResultMessage, 'tool_use_result' | 'tool_result_meta'>;
 
+// 【補足】host_tool_use / host_tool_result で共通のフィールド群。オブジェクトを返す関数にして、
+// 各スキーマで `...HostToolEnvelopeSchema()` と展開して使う。`z.tuple([...])` は要素数と各要素の型が固定の配列
+// （ここでは content ブロックがちょうど 1 個であることを強制）。
 const HostToolEnvelopeSchema = () => ({
   type: z.literal('system'),
   code_mode_tool_use_id: z.string().min(1),
@@ -170,13 +200,15 @@ export const SDKHostToolResultMessageSchema = lazySchema(() =>
   }),
 );
 
+// 【補足】result メッセージの型。wire の型から 3 つのフィールドを Omit で外し、CLI 版の型で付け直している
+// （拡張された権限拒否情報、クレジット付きのモデル別使用量、数値または文字列のエラーコード）。
 export type SDKResultSuccess = Omit<
   ProtoSDKResultSuccess,
   'permission_denials' | 'modelUsage' | 'error_code'
 > & {
   permission_denials: SDKPermissionDenial[];
   total_credits: number;
-  /** When true, total_credits is only the known subtotal, not full history. */
+  /** When true, total_credits is only the known subtotal, not full history. （true のとき、total_credits は判明している分の小計であり、履歴全体の合計ではない） */
   credits_history_incomplete?: true;
   modelUsage: Record<string, ModelUsage>;
   origin?: SDKMessageOrigin;
@@ -189,16 +221,18 @@ export type SDKResultError = Omit<
 > & {
   permission_denials: SDKPermissionDenial[];
   total_credits: number;
-  /** When true, total_credits is only the known subtotal, not full history. */
+  /** When true, total_credits is only the known subtotal, not full history. （true のとき、total_credits は判明している分の小計であり、履歴全体の合計ではない） */
   credits_history_incomplete?: true;
   modelUsage: Record<string, ModelUsage>;
   origin?: SDKMessageOrigin;
   error_code?: number | string;
-  /** 服务端业务说明，仅做必要脱敏；不替换 errors 展示文案。 */
+  /** 服务端业务说明，仅做必要脱敏；不替换 errors 展示文案。 （サーバー側の業務上の説明文。必要最小限の機密情報除去（マスキング）だけを行う。errors の表示文言を置き換えるものではない） */
   error_message?: string;
 };
 
-/** 当前轮输入的来源。 */
+/** 当前轮输入的来源。 （現在のターンの入力の発生元） */
+// 【補足】kind で区別するユニオン型: task-notification（バックグラウンドタスクの通知）、peer（他のエージェント/セッションから
+// のメッセージ。from・name・body で送信元と内容を表す）、human（人間の入力）、bridge（ブリッジ経由の別セッション）。
 export type SDKMessageOrigin =
   | { kind: 'task-notification' }
   | {
@@ -211,7 +245,7 @@ export type SDKMessageOrigin =
   | { kind: 'human' }
   | { kind: 'bridge'; sessionId?: string };
 
-/** @deprecated 请使用 SDKMessageOrigin。 */
+/** @deprecated 请使用 SDKMessageOrigin。 （非推奨。SDKMessageOrigin を使うこと） */
 export type SDKResultOrigin = SDKMessageOrigin;
 
 const SDKMessageOriginSchema = () =>
@@ -233,6 +267,9 @@ const SDKMessageOriginSchema = () =>
 
 export type SDKResultMessage = SDKResultSuccess | SDKResultError;
 
+// 【補足】ホスト UI 上でユーザーが応答に対して行う操作（コピー、役に立った/立たなかった、ブランチタスク作成など）。
+// `as const` を付けると配列が readonly のリテラル型タプルになり、下の `(typeof HOST_ACTIONS)[number]` で
+// 'copy_text' | 'helpful' | ... というユニオン型を配列から自動生成できる（値と型を一か所で管理する定番の書き方）。
 export const HOST_ACTIONS = [
   'copy_text',
   'helpful',
@@ -253,6 +290,7 @@ export type HostActionEvent = {
   parent_result_uuid: string;
 };
 
+// 【補足】バックグラウンドタスク（サブエージェントやシェル）の状態変化を差分（patch）で通知するメッセージ。
 export interface SDKTaskUpdatedMessage {
   type: 'system';
   subtype: 'task_updated';
@@ -287,6 +325,7 @@ export interface SDKBackgroundTasksChangedMessage {
   session_id: string;
 }
 
+// 【補足】圧縮境界・状態メッセージの usage を CLI 独自の形（コンテキスト使用率とクレジット）に差し替えた拡張型。
 export type SDKCompactBoundaryMessage = Omit<ProtoSDKCompactBoundaryMessage, 'usage'> & {
   usage?: { context_usage_ratio?: number; credits?: number };
   modelRequestIds?: string[];
@@ -299,6 +338,8 @@ export type SDKStatusMessage = Omit<ProtoSDKStatusMessage, 'usage'> & {
   agent_id?: string;
 };
 
+// 【補足】ターン完了後にスキル（再利用可能な手順書）の作成・更新を提案する「スキル進化」機能の結果通知。
+// status: suggested（提案あり）/ no_change / skipped / failed。suggestions に提案内容と確信度が入る。
 export interface SDKSkillEvolutionMessage {
   type: 'system';
   subtype: 'skill_evolution';
@@ -356,6 +397,13 @@ export const SDKSkillEvolutionMessageSchema = lazySchema(() =>
  *
  * This output is advertised with the `msg_lifecycle_v1` capability.
  * It is intentionally separate from the public Agent SDK message union.
+ *
+ * 日本語
+ * UUID が付いたキュー投入済みコマンドの、stream-json 内部での配信状態。
+ *
+ * この出力は `msg_lifecycle_v1` ケイパビリティ（capability）を通知した場合に出る。
+ * 公開されている Agent SDK のメッセージユニオンとは意図的に分けている。
+ * 【補足】state: queued（キュー待ち）→ started → completed / cancelled / discarded（破棄）。
  */
 export interface SDKCommandLifecycleMessage {
   type: 'command_lifecycle';
@@ -365,7 +413,7 @@ export interface SDKCommandLifecycleMessage {
   session_id: string;
 }
 
-/** Progress for an SDK control request that runs outside the main turn. */
+/** Progress for an SDK control request that runs outside the main turn. （メインのターンの外で実行される SDK 制御リクエストの進捗。API 再試行中なら attempt 等が入る） */
 export interface SDKControlRequestProgressMessage {
   type: 'system';
   subtype: 'control_request_progress';
@@ -387,6 +435,8 @@ export type SDKPermissionDeniedMessage = Omit<
   tool_denial_kind?: import('./common.js').SDKToolDenialKind;
 };
 
+// 【補足】セッション中に変更・提示されたファイル（成果物＝artifact）の情報。`{共通部分} & (A | B)` の形で、
+// kind が 'changed'（変更されたファイル。追加/削除行数あり）か 'presented'（ユーザーに提示しただけ）かで追加フィールドが変わる。
 export type SDKArtifactInfo = {
   path: string;
   display_path: string;
@@ -448,6 +498,8 @@ export type SDKCommandsChangedMessage = {
   session_id: string;
 };
 
+// 【補足】AGENTS.md（プロジェクト向けの指示ファイル）の合計サイズが閾値を超えたときの警告。
+// threshold_source はサーバー設定（qcs【推測】）由来か既定値か、load_status は全部読めたか一部だけか。
 export interface SDKAgentsMdSizeWarningMessage {
   type: 'system';
   subtype: 'agents_md_size_warning';
@@ -463,7 +515,7 @@ export interface SDKAgentsMdSizeWarningMessage {
   session_id: string;
 }
 
-/** CLI-owned until the matching SDK protocol addition is published. */
+/** CLI-owned until the matching SDK protocol addition is published. （対応する SDK プロトコルの追加が公開されるまでは CLI 側で定義する。フック設定の診断結果を通知する） */
 export interface SDKHookDiagnosticsMessage {
   type: 'system';
   subtype: 'hook_diagnostics';
@@ -474,6 +526,9 @@ export interface SDKHookDiagnosticsMessage {
   session_id: string;
 }
 
+// 【補足】CLI が出力しうる全メッセージのユニオン型。
+// `Exclude<ProtoSDKMessage, ...>` で wire 側の元の型のうち CLI が拡張版で置き換えるものを除き、
+// 代わりに拡張版（SDKAssistantMessage など）と CLI 独自メッセージを加えている。
 export type SDKMessage =
   | SDKHostToolUseMessage
   | SDKHostToolResultMessage
@@ -513,12 +568,21 @@ export type SDKMessage =
 // ============================================================================
 // SDKUserMessage (type: 'user')
 // ============================================================================
+// SDKUserMessage（ユーザーメッセージ）
 
 /**
  * 用户消息。
  *
  * `uuid` / `session_id` 可选——SDK consumer 向 CLI 发消息时可以不带，
  * 但 CLI 回放历史时一定会带上。
+ *
+ * 日本語
+ * ユーザーメッセージ。
+ *
+ * `uuid` / `session_id` は省略可能。SDK 利用側が CLI へメッセージを送るときは付けなくてよいが、
+ * CLI が履歴を再生（replay）するときは必ず付ける。
+ * 【補足】このスキーマは入力（SDK → CLI の stdin）でも使われる。priority はキュー投入時の優先度
+ * （now=割り込み / next / later）、shouldQuery は false ならモデル呼び出しをせず履歴に積むだけ【推測】。
  */
 const SDKUserMessageContentSchema = lazySchema(() =>
   z.object({
@@ -557,6 +621,14 @@ export const SDKUserMessageSchema = lazySchema(
  *
  * 注意：在 z.union 里必须排在 SDKUserMessage 前面，
  * 否则 base schema 的 optional uuid/session_id 会先匹配，`isReplay` 会被吞掉。
+ *
+ * 日本語
+ * 再生（replay）用の変種。セッション再開や履歴の再生時に使う。
+ * 内容のフィールドは SDKUserMessage と同じだが、`uuid`・`session_id`・`isReplay` がすべて必須。
+ *
+ * 注意: z.union の中では SDKUserMessage より前に置かなければならない。
+ * そうしないと、基本スキーマ（uuid/session_id が省略可能）の方が先に一致してしまい、`isReplay` が捨てられる。
+ * 【補足】z.union は先頭から順に試して最初に通ったスキーマを採用し、z.object は未知のキーを除去するため。
  */
 export const SDKUserMessageReplaySchema = lazySchema(
   () =>
@@ -570,11 +642,17 @@ export const SDKUserMessageReplaySchema = lazySchema(
 // ============================================================================
 // SDKAssistantMessage (type: 'assistant')
 // ============================================================================
+// SDKAssistantMessage（アシスタントの完成した応答）
 
 /**
  * 一个完整的 assistant 回复（单 turn）。
  * `message` 是完整的 Anthropic `BetaMessage`，包含所有 content blocks
  * （text / thinking / tool_use 等）。流式传输结束后才发射。
+ *
+ * 日本語
+ * 完成したアシスタントの応答 1 つ（1 ターン分）。
+ * `message` は完全な Anthropic の `BetaMessage` で、すべてのコンテンツブロック（text / thinking / tool_use など）を含む。
+ * ストリーミングが終わってから初めて送出される。
  */
 export const SDKAssistantMessageSchema = lazySchema(
   () =>
@@ -594,11 +672,20 @@ export const SDKAssistantMessageSchema = lazySchema(
 // ============================================================================
 // SDKPartialAssistantMessage (type: 'stream_event')
 // ============================================================================
+// SDKPartialAssistantMessage（ストリーミング中の部分イベント）
 
 /**
  * 流式 SSE 事件（text delta / thinking delta 等），原样透传。
  * 只在 SDK 选项 `includePartialMessages` 开启时才会发射。
  * 主 Agent 的 `parent_tool_use_id` 为 null；Subagent 事件通过非空值关联到父级 Agent 工具调用。
+ *
+ * 日本語
+ * ストリーミングの SSE イベント（text delta / thinking delta など）をそのまま中継する。
+ * SDK のオプション `includePartialMessages` が有効なときだけ送出される。
+ * メインエージェントの `parent_tool_use_id` は null。サブエージェントのイベントは null でない値で、
+ * 親エージェントのツール呼び出しに関連付けられる。
+ * 【補足】このコメントは直後の SDKAbandonedBlocksSchema ではなく、その下の SDKPartialAssistantMessageSchema の説明。
+ * abandoned_blocks は「このメッセージ ID のこのブロック番号以降は破棄された（再試行などで無効）」ことを UI に伝える【推測】。
  */
 export const SDKAbandonedBlocksSchema = lazySchema(() =>
   z.object({
@@ -622,8 +709,9 @@ export const SDKPartialAssistantMessageSchema = lazySchema(
 // ============================================================================
 // SDKResultMessage (type: 'result')
 // ============================================================================
+// SDKResultMessage（エージェントループの最終結果）
 
-/** agentic loop 成功完成。包含最终文本、累计 token 用量、花费和可选的 structured output。 */
+/** agentic loop 成功完成。包含最终文本、累计 token 用量、花费和可选的 structured output。 （エージェントループが正常に完了した。最終テキスト、累計トークン使用量、費用、任意の構造化出力を含む） */
 export const SDKResultSuccessSchema = lazySchema(
   () =>
     z.object({
@@ -652,7 +740,7 @@ export const SDKResultSuccessSchema = lazySchema(
     }) satisfies z.ZodType<SDKResultSuccess>,
 );
 
-/** agentic loop 异常终止。`subtype` 区分原因：运行时错误 / 超轮次 / 超预算 / structured output 重试超限。 */
+/** agentic loop 异常终止。`subtype` 区分原因：运行时错误 / 超轮次 / 超预算 / structured output 重试超限。 （エージェントループが異常終了した。`subtype` で原因を区別する: 実行時エラー / ターン数上限超過 / 予算超過 / 構造化出力の再試行上限超過） */
 export const SDKResultErrorSchema = lazySchema(
   () =>
     z.object({
@@ -685,7 +773,7 @@ export const SDKResultErrorSchema = lazySchema(
     }) satisfies z.ZodType<SDKResultError>,
 );
 
-/** 成功或失败，按 `subtype` 区分。 */
+/** 成功或失败，按 `subtype` 区分。 （成功か失敗か。`subtype` で区別する） */
 export const SDKResultMessageSchema = lazySchema(
   () =>
     z.union([
@@ -694,6 +782,8 @@ export const SDKResultMessageSchema = lazySchema(
     ]) satisfies z.ZodType<SDKResultMessage>,
 );
 
+// 【補足】ホスト UI からの操作イベント（SDK → CLI 方向の入力）を厳密に検証するスキーマ。
+// z.guid() は GUID/UUID 形式の文字列であることを検証する。.strict() で余計なキーを拒否する。
 export const HostActionEventSchema = lazySchema(
   () =>
     z
@@ -711,11 +801,17 @@ export const HostActionEventSchema = lazySchema(
 // ============================================================================
 // SDKSystemMessage (type: 'system', subtype: 'init')
 // ============================================================================
+// SDKSystemMessage（初期化メッセージ）
 
 /**
  * 初始化握手，session 开始时发射一次。
  * 上报运行环境信息（model / tools / MCP servers / plugins / permissionMode 等），
  * SDK consumer 据此填充 `initializationResult()`。
+ *
+ * 日本語
+ * 初期化のハンドシェイク。セッション開始時に 1 回だけ送出される。
+ * 実行環境の情報（model / tools / MCP サーバー / プラグイン / permissionMode など）を報告し、
+ * SDK の利用側はこれを元に `initializationResult()` の結果を埋める。
  */
 export const SDKSystemMessageSchema = lazySchema(
   () =>
@@ -749,6 +845,9 @@ export const SDKSystemMessageSchema = lazySchema(
 // ============================================================================
 // SDKArtifactUpdateMessage (type: 'system', subtype: 'artifacts_update')
 // ============================================================================
+// SDKArtifactUpdateMessage（成果物ファイル一覧の更新通知）
+// 【補足】SDKArtifactInfo 型の「共通部分 & (changed | presented)」を、Zod では共通フィールドを
+// 両方のオブジェクトに書き下した z.union で表現している。
 
 const SDKArtifactInfoSchema = () =>
   z.union([
@@ -803,6 +902,7 @@ export const SDKArtifactUpdateMessageSchema = lazySchema(
 // ============================================================================
 // SDKAvailableModelsUpdateMessage (type: 'system', subtype: 'available_models_update')
 // ============================================================================
+// SDKAvailableModelsUpdateMessage（選択可能なモデル一覧と現在のモデルの通知）
 
 const SDKAvailableModelInfoSchema = () =>
   z
@@ -831,6 +931,7 @@ export const SDKAvailableModelsUpdateMessageSchema = lazySchema(
 // ============================================================================
 // SDKCommandsChangedMessage (type: 'system', subtype: 'commands_changed')
 // ============================================================================
+// SDKCommandsChangedMessage（利用可能なスラッシュコマンド一覧の変更通知）
 
 export const SDKCommandsChangedMessageSchema = lazySchema(
   () =>
@@ -852,8 +953,9 @@ export const SDKCommandsChangedMessageSchema = lazySchema(
 // ============================================================================
 // SDKStatusMessage (type: 'system', subtype: 'status')
 // ============================================================================
+// SDKStatusMessage（一時的な状態の通知）
 
-/** 瞬态状态变更。`status` 为 `'compacting'` 表示正在压缩上下文，`null` 表示空闲。 */
+/** 瞬态状态变更。`status` 为 `'compacting'` 表示正在压缩上下文，`null` 表示空闲。 （一時的な状態の変化。`status` が `'compacting'` ならコンテキストを圧縮中、`null` なら特に何もしていない） */
 export const SDKStatusMessageSchema = lazySchema(
   () =>
     z.object({
@@ -875,6 +977,7 @@ export const SDKStatusMessageSchema = lazySchema(
 // ============================================================================
 // SDKPermissionDeniedMessage (type: 'system', subtype: 'permission_denied')
 // ============================================================================
+// SDKPermissionDeniedMessage（ツール呼び出しが権限で拒否されたことの通知）
 
 export const SDKPermissionDeniedMessageSchema = lazySchema(
   () =>
@@ -896,12 +999,19 @@ export const SDKPermissionDeniedMessageSchema = lazySchema(
 // ============================================================================
 // SDKSessionStateChangedMessage (type: 'system', subtype: 'session_state_changed')
 // ============================================================================
+// SDKSessionStateChangedMessage（セッション状態の変化）
 
 /**
  * Session 生命周期变更。
  * - `idle` — turn 结束，等待新输入
  * - `running` — 模型/工具执行中
  * - `requires_action` — 等待用户操作（如权限确认）
+ *
+ * 日本語
+ * セッションのライフサイクルの変化。
+ * - `idle` — ターンが終わり、新しい入力を待っている
+ * - `running` — モデル/ツールを実行中
+ * - `requires_action` — ユーザーの操作待ち（権限確認など）
  */
 export const SDKSessionStateChangedMessageSchema = lazySchema(
   () =>
@@ -917,13 +1027,15 @@ export const SDKSessionStateChangedMessageSchema = lazySchema(
 // ============================================================================
 // Plan Mode messages (type: 'system', subtype: 'plan_mode_changed')
 // ============================================================================
+// Plan Mode（計画モード）関連のメッセージ
+// 【補足】Plan Mode は、ファイル変更などを行わずに作業計画だけを立てるモード。
 
-/** Structured snapshot of the main session's independent Plan Mode state. */
+/** Structured snapshot of the main session's independent Plan Mode state. （メインセッションの、権限モードとは独立した Plan Mode 状態の構造化スナップショット） */
 export interface SDKPlanModeSnapshot {
   active: boolean;
 }
 
-/** The main session entered or left Plan Mode. */
+/** The main session entered or left Plan Mode. （メインセッションが Plan Mode に入った、または抜けた） */
 export interface SDKPlanModeChangedMessage {
   type: 'system';
   subtype: 'plan_mode_changed';
@@ -957,8 +1069,14 @@ export const SDKPlanModeChangedMessageSchema = lazySchema(
 // SDKs mirror this shape by convention, like the Python SDK does for the rest
 // of the protocol.
 // ============================================================================
+// Goal（セッションの目標）関連のメッセージ
+//
+// wire の型はこのファイル内で定義している（goal 制御のプロトコルは CLI が所有者）。各 SDK は慣例としてこの形を
+// 真似る。Python SDK がプロトコルの他の部分について行っているのと同じやり方。
+// 【補足】goal は「この目標を達成するまで自律的に作業を続ける」機能の状態（ターン数・時間・クレジット予算付き）【推測】。
 
-/** Lifecycle status values of the session goal on the wire. Single source of truth. */
+/** Lifecycle status values of the session goal on the wire. Single source of truth. （wire 上のセッション目標のライフサイクル状態の値一覧。唯一の定義元） */
+// 【補足】active=進行中 / paused=一時停止 / blocked=障害で停止 / usage_limited=利用上限 / budget_limited=予算上限 / complete=完了。
 export const SDK_GOAL_STATUSES = [
   'active',
   'paused',
@@ -968,10 +1086,10 @@ export const SDK_GOAL_STATUSES = [
   'complete',
 ] as const;
 
-/** Lifecycle status of the session goal on the wire. */
+/** Lifecycle status of the session goal on the wire. （wire 上のセッション目標のライフサイクル状態） */
 export type SDKGoalStatus = (typeof SDK_GOAL_STATUSES)[number];
 
-/** Structured snapshot of the session goal (wire shape). */
+/** Structured snapshot of the session goal (wire shape). （セッション目標の構造化スナップショット（wire 上の形）） */
 export interface SDKGoalSnapshot {
   id: string;
   objective: string;
@@ -985,7 +1103,7 @@ export interface SDKGoalSnapshot {
   updated_at: number;
 }
 
-/** Goal created / redirected / transitioned / budget changed. */
+/** Goal created / redirected / transitioned / budget changed. （目標が作成された／方向転換された／状態遷移した／予算が変わった） */
 export interface SDKGoalUpdatedMessage {
   type: 'system';
   subtype: 'goal_updated';
@@ -995,7 +1113,7 @@ export interface SDKGoalUpdatedMessage {
   session_id: string;
 }
 
-/** Goal was cleared. */
+/** Goal was cleared. （目標が解除された） */
 export interface SDKGoalClearedMessage {
   type: 'system';
   subtype: 'goal_cleared';
@@ -1007,7 +1125,8 @@ export interface SDKGoalClearedMessage {
 
 
 
-/** Structured snapshot of the session goal (wire shape shared by all goal messages). */
+/** Structured snapshot of the session goal (wire shape shared by all goal messages). （セッション目標の構造化スナップショット。すべての goal メッセージで共通の wire 形式） */
+// 【補足】z.enum(SDK_GOAL_STATUSES) で、上の `as const` 配列をそのまま列挙値として再利用している。
 export const SDKGoalSnapshotSchema = lazySchema(
   () =>
     z.object({
@@ -1024,7 +1143,7 @@ export const SDKGoalSnapshotSchema = lazySchema(
     }) satisfies z.ZodType<SDKGoalSnapshot>,
 );
 
-/** Goal created / redirected / transitioned / budget changed. */
+/** Goal created / redirected / transitioned / budget changed. （目標が作成された／方向転換された／状態遷移した／予算が変わった） */
 export const SDKGoalUpdatedMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1037,7 +1156,7 @@ export const SDKGoalUpdatedMessageSchema = lazySchema(
     }) satisfies z.ZodType<SDKGoalUpdatedMessage>,
 );
 
-/** Goal cleared. */
+/** Goal cleared. （目標が解除された） */
 export const SDKGoalClearedMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1053,8 +1172,10 @@ export const SDKGoalClearedMessageSchema = lazySchema(
 // ============================================================================
 // SDKSessionTitleChangedMessage (type: 'system', subtype: 'session_title_changed')
 // ============================================================================
+// SDKSessionTitleChangedMessage（セッションタイトルの変更）
 
-/** Session title update. Emitted only when the host negotiated support. */
+/** Session title update. Emitted only when the host negotiated support. （セッションタイトルの更新。ホストが対応していると取り決めた（ネゴシエーションした）場合にのみ送出される） */
+// 【補足】source は AI 生成か手動指定か、revision は更新ごとに増える版番号（古い通知を無視するため【推測】）。
 export const SDKSessionTitleChangedMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1071,8 +1192,10 @@ export const SDKSessionTitleChangedMessageSchema = lazySchema(
 // ============================================================================
 // SDKCompactBoundaryMessage (type: 'system', subtype: 'compact_boundary')
 // ============================================================================
+// SDKCompactBoundaryMessage（コンテキスト圧縮の境界）
 
-/** 上下文压缩边界标记。记录压缩触发方式和保留片段信息。 */
+/** 上下文压缩边界标记。记录压缩触发方式和保留片段信息。 （コンテキスト圧縮の境界マーカー。圧縮のきっかけと、残した区間の情報を記録する） */
+// 【補足】transcript/message.ts の CompactMetadata（camelCase）の wire 版（snake_case）。
 export const SDKCompactBoundaryMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1106,8 +1229,9 @@ export const SDKCompactBoundaryMessageSchema = lazySchema(
 // ============================================================================
 // SDKAPIRetryMessage (type: 'system', subtype: 'api_retry')
 // ============================================================================
+// SDKAPIRetryMessage（API 再試行の通知）
 
-/** API 请求重试通知。包含重试次数、延迟和错误信息。 */
+/** API 请求重试通知。包含重试次数、延迟和错误信息。 （API リクエストの再試行通知。試行回数、待ち時間、エラー情報を含む） */
 export const SDKAPIRetryMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1126,8 +1250,9 @@ export const SDKAPIRetryMessageSchema = lazySchema(
 // ============================================================================
 // SDKLocalCommandOutputMessage (type: 'system', subtype: 'local_command_output')
 // ============================================================================
+// SDKLocalCommandOutputMessage（ローカルコマンドの出力）
 
-/** 本地命令（如 slash command）的文本输出。 */
+/** 本地命令（如 slash command）的文本输出。 （ローカルコマンド（スラッシュコマンドなど）のテキスト出力） */
 export const SDKLocalCommandOutputMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1142,8 +1267,11 @@ export const SDKLocalCommandOutputMessageSchema = lazySchema(
 // ============================================================================
 // SDKHookStartedMessage (type: 'system', subtype: 'hook_started')
 // ============================================================================
+// SDKHookStartedMessage（フック実行の開始）
+// 【補足】この見出しの直後には hook_diagnostics のスキーマが置かれており、hook_started のスキーマはその後に続く。
 
-/** Existing static configuration diagnostics, independent of execution events. */
+/** Existing static configuration diagnostics, independent of execution events. （既存の静的な設定診断。実行イベントとは独立している） */
+// 【補足】フック設定の読み込み・検証時に見つかった問題（検証エラー、設定ファイル読み込みエラーなど）の一覧を通知する。
 export const SDKHookDiagnosticsMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1170,7 +1298,7 @@ export const SDKHookDiagnosticsMessageSchema = lazySchema(
     }) satisfies z.ZodType<SDKHookDiagnosticsMessage>,
 );
 
-/** Hook 开始执行通知。 */
+/** Hook 开始执行通知。 （フックの実行開始通知） */
 export const SDKHookStartedMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1187,8 +1315,9 @@ export const SDKHookStartedMessageSchema = lazySchema(
 // ============================================================================
 // SDKHookProgressMessage (type: 'system', subtype: 'hook_progress')
 // ============================================================================
+// SDKHookProgressMessage（フック実行の途中経過）
 
-/** Hook 执行中间输出。 */
+/** Hook 执行中间输出。 （フック実行中の途中出力） */
 export const SDKHookProgressMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1208,8 +1337,9 @@ export const SDKHookProgressMessageSchema = lazySchema(
 // ============================================================================
 // SDKHookResponseMessage (type: 'system', subtype: 'hook_response')
 // ============================================================================
+// SDKHookResponseMessage（フック実行の完了）
 
-/** Hook 执行完成响应，包含退出码和结果。 */
+/** Hook 执行完成响应，包含退出码和结果。 （フック実行完了の応答。終了コードと結果を含む） */
 export const SDKHookResponseMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1231,8 +1361,9 @@ export const SDKHookResponseMessageSchema = lazySchema(
 // ============================================================================
 // SDKTaskNotificationMessage (type: 'system', subtype: 'task_notification')
 // ============================================================================
+// SDKTaskNotificationMessage（子タスクの終了通知）
 
-/** 子任务完成/失败/停止通知。 */
+/** 子任务完成/失败/停止通知。 （子タスク（サブエージェント等）の完了／失敗／停止の通知） */
 export const SDKTaskNotificationMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1258,8 +1389,9 @@ export const SDKTaskNotificationMessageSchema = lazySchema(
 // ============================================================================
 // SDKTaskStartedMessage (type: 'system', subtype: 'task_started')
 // ============================================================================
+// SDKTaskStartedMessage（子タスクの開始通知）
 
-/** 子任务启动通知。 */
+/** 子任务启动通知。 （子タスクの開始通知） */
 export const SDKTaskStartedMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1281,8 +1413,9 @@ export const SDKTaskStartedMessageSchema = lazySchema(
 // ============================================================================
 // SDKTaskProgressMessage (type: 'system', subtype: 'task_progress')
 // ============================================================================
+// SDKTaskProgressMessage（子タスクの進捗）
 
-/** 子任务执行进度更新。 */
+/** 子任务执行进度更新。 （子タスクの実行進捗の更新） */
 export const SDKTaskProgressMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1306,6 +1439,8 @@ export const SDKTaskProgressMessageSchema = lazySchema(
     }) satisfies z.ZodType<ProtoSDKTaskProgressMessage>,
 );
 
+// 【補足】以下の 2 つは CLI 独自メッセージ（task_updated / background_tasks_changed）のスキーマ。
+// 他と違い `satisfies` による型の結び付けが無いため、上の interface とのずれはコンパイルで検出されない点に注意。
 export const SDKTaskUpdatedMessageSchema = lazySchema(() =>
   z.object({
     type: z.literal('system'),
@@ -1345,8 +1480,9 @@ export const SDKBackgroundTasksChangedMessageSchema = lazySchema(() =>
 // ============================================================================
 // SDKBridgeStateMessage (type: 'system', subtype: 'bridge_state')
 // ============================================================================
+// SDKBridgeStateMessage（ブリッジ接続の状態）
 
-/** Bridge 状态变更通知。 */
+/** Bridge 状态变更通知。 （ブリッジの状態変化の通知） */
 export const SDKBridgeStateMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1362,8 +1498,9 @@ export const SDKBridgeStateMessageSchema = lazySchema(
 // ============================================================================
 // SDKFilesPersistedEvent (type: 'system', subtype: 'files_persisted')
 // ============================================================================
+// SDKFilesPersistedEvent（ファイル永続化の完了）
 
-/** 文件持久化完成事件。报告成功和失败的文件列表。 */
+/** 文件持久化完成事件。报告成功和失败的文件列表。 （ファイルの永続化完了イベント。成功したファイルと失敗したファイルの一覧を報告する） */
 export const SDKFilesPersistedEventSchema = lazySchema(
   () =>
     z.object({
@@ -1390,8 +1527,9 @@ export const SDKFilesPersistedEventSchema = lazySchema(
 // ============================================================================
 // SDKElicitationCompleteMessage (type: 'system', subtype: 'elicitation_complete')
 // ============================================================================
+// SDKElicitationCompleteMessage（MCP の情報要求の完了）
 
-/** MCP elicitation 完成通知。 */
+/** MCP elicitation 完成通知。 （MCP の elicitation（サーバーがユーザーに追加入力を求める仕組み）の完了通知） */
 export const SDKElicitationCompleteMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1407,8 +1545,9 @@ export const SDKElicitationCompleteMessageSchema = lazySchema(
 // ============================================================================
 // SDKPromptSuggestionMessage (type: 'prompt_suggestion')
 // ============================================================================
+// SDKPromptSuggestionMessage（次の入力候補の提案）
 
-/** 提示建议消息。 */
+/** 提示建议消息。 （プロンプトの提案メッセージ。ユーザーが次に入力しそうな文の候補【推測】） */
 export const SDKPromptSuggestionMessageSchema = lazySchema(
   () =>
     z.object({
@@ -1422,6 +1561,7 @@ export const SDKPromptSuggestionMessageSchema = lazySchema(
 // ============================================================================
 // SDKCommandLifecycleMessage (type: 'command_lifecycle')
 // ============================================================================
+// SDKCommandLifecycleMessage（キュー投入コマンドの配信状態）。直後には制御リクエスト進捗のスキーマも置かれている
 
 export const SDKCommandLifecycleMessageSchema = lazySchema(
   () =>
@@ -1459,17 +1599,29 @@ export const SDKControlRequestProgressMessageSchema = lazySchema(
 // ============================================================================
 // SDKMessage — 顶层 union
 // ============================================================================
+// SDKMessage — 最上位のユニオン
 
 /**
  * 所有 SDK 线协议消息的联合类型，按 `type`（+ `subtype`）区分。
  * z.union 的顺序有讲究——更严格的 schema 要排前面（如 Replay 在 User 前）。
  *
  * 完整对齐 `../wire/messages.ts` 的 `SDKMessage`。
+ *
+ * 日本語
+ * すべての SDK ワイヤープロトコルメッセージのユニオン型。`type`（＋ `subtype`）で区別する。
+ * z.union の並び順には意味がある。より厳しいスキーマを前に置く必要がある（例: Replay を User より前に）。
+ *
+ * `../wire/messages.ts` の `SDKMessage` と完全に対応させている。
+ *
+ * 【補足】z.union は各候補を先頭から順に試すため、メッセージ種別が多いと検証コストがかかる。
+ * 下の SDKAgentsMdSizeWarningMessageSchema や SDKToolProgressMessageSchema はこの定義より後ろで宣言されているが、
+ * lazySchema の関数内で参照しているので、実際に呼ばれる時点では定義済みになっており問題ない。
  */
 export const SDKMessageSchema = lazySchema(
   () =>
     z.union([
       // --- Core agentic loop messages ---
+      // --- エージェントループの中核メッセージ ---
       SDKHostToolUseMessageSchema(),
       SDKHostToolResultMessageSchema(),
       SDKAssistantMessageSchema(),
@@ -1478,6 +1630,7 @@ export const SDKMessageSchema = lazySchema(
       SDKResultMessageSchema(),
       SDKPartialAssistantMessageSchema(),
       // --- System messages (type: 'system', discriminated by subtype) ---
+      // --- system メッセージ（type: 'system'、subtype で区別） ---
       SDKSystemMessageSchema(),
       SDKArtifactUpdateMessageSchema(),
       SDKAvailableModelsUpdateMessageSchema(),
@@ -1533,7 +1686,10 @@ export const SDKAgentsMdSizeWarningMessageSchema = lazySchema(
     }) satisfies z.ZodType<SDKAgentsMdSizeWarningMessage>,
 );
 
-/** 工具耗时通知；显式订阅时可附带前台命令的有界替换预览。 */
+/** 工具耗时通知；显式订阅时可附带前台命令的有界替换预览。 （ツールの経過時間の通知。明示的に購読している場合は、フォアグラウンドのコマンド出力の、サイズ上限付きの置き換えプレビューを添付できる） */
+// 【補足】長時間かかるツール（シェルコマンドや MCP ツール）の実行中に定期的に送られる進捗。
+// output は SHELL_OUTPUT_PREVIEW_MAX_BYTES 以下のバイト数（UTF-8）であることを refine で検証している。
+// mcp は MCP サーバーから届いた進捗（progress / total）を中継する。
 export const SDKToolProgressMessageSchema = lazySchema(() => z.object({
   type: z.literal('tool_progress'),
   parent_tool_use_id: z.string().nullable(),

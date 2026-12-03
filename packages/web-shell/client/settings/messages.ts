@@ -10,7 +10,23 @@
  * settings panel, yet every reader of an exported file downloads the whole
  * dictionary. `vite.lib.config.ts` resolves this module to
  * `messages.transcript-stub.ts` in `--mode transcript`.
+ *
+ * 日本語
+ * 設定パネル用の表示文字列（i18n 辞書）。メイン辞書から切り離してあるのは、
+ * 読み取り専用のトランスクリプト（会話記録）ビルドでこれらを捨てられるようにするため。
+ * エクスポートされたトランスクリプトは設定パネルを描画しないのに、エクスポートファイルを
+ * 開く人は辞書全体をダウンロードすることになる。`vite.lib.config.ts` は
+ * `--mode transcript` のとき、このモジュールを `messages.transcript-stub.ts` に差し替える。
+ *
+ * 【補足】このファイルの役割: 設定パネルの英語/中国語/ロシア語の文言を 3 つの定数で提供する。
+ * - client/i18n.tsx が SETTINGS_MESSAGES_EN、i18n-zh-cn.ts が SETTINGS_MESSAGES_ZH、
+ *   i18n-ru.ts が SETTINGS_MESSAGES_RU をスプレッド（`...`）でメイン辞書に合成する。
+ * - キーは 'settings.label.<設定スキーマのパス>' のような文字列で、値は固定文字列か、
+ *   変数を受け取って文字列を返す関数（テンプレート）のどちらか。
+ * - 英語にないキーが ZH/RU に無い場合は、i18n 側で英語にフォールバックする【推測】。
  */
+// 【補足】メッセージの型。ユニオン型（`|`）で「文字列」または「変数マップを受け取る関数」を表す。
+// Java でいえば String と Function<Map<String,Object>,String> のどちらかを許すイメージ。
 type SettingsMessage =
   | string
   | ((vars?: Record<string, string | number>) => string);
@@ -152,6 +168,9 @@ export const SETTINGS_MESSAGES_EN: Record<string, SettingsMessage> = {
     'Image-capable model used as the vision bridge. Leave empty to auto-select.',
   // `/model --vision --timeout` writes this setting; kept here with the
   // settings strings so the transcript export drops them.
+  // 日本語
+  // `/model --vision --timeout` コマンドがこの設定を書き込む。トランスクリプトの
+  // エクスポートから除外されるよう、設定用文字列と一緒にここへ置いている。
   'model.setVisionTimeout': 'Set Vision Bridge Timeout',
   'model.invalidOption': (v) => `Invalid /model option "${v?.option ?? ''}".`,
   'model.invalidVisionTimeout': (v) =>

@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Qoder サーバーが返すモデル一覧 JSON（snake_case の生レスポンス）を
+// アプリ内部のモデル定義（camelCase）へ変換する mapQoderModelCatalog（./model-catalog.ts）のテスト。
+// 本番では qoder/api/client/impl/models/models.ts がモデル一覧 API の応答をこの関数に渡す。
+// 変換結果はモデル選択 UI、コンテキストウィンドウ（扱える最大トークン数）、
+// 推論（reasoning）努力度の選択肢などに使われるため、マッピングの正確さが重要。
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -12,6 +17,16 @@ import {
 } from './model-catalog.js';
 
 describe('mapQoderModelCatalog', () => {
+  // 【補足】入力の qcode 配列には 4 件あるが、
+  //   - enable: false のモデル（disabled-model）は除外
+  //   - key が無いエントリ（'no key'）は除外
+  // されて、結果は 2 件になることを確認する。さらに qwen-max について:
+  //   1. is_vl（Vision-Language、画像入力対応）→ isVision、is_reasoning → isReasoning
+  //   2. context_config の各段階（200K / 1M）→ contextWindows 配列、is_default の段階 → defaultContextWindow
+  //   3. thinking_config.enabled.efforts → reasoning.efforts、is_default の努力度 → defaultEffort
+  //   4. thinking_config.disabled が存在 → canDisable: true（思考をオフにできる）
+  // のように変換されることを toEqual（完全一致）で検証する。
+  // auto モデルは toMatchObject（部分一致）で、省略された項目の既定値（false / 空配列）を確認する。
   it('maps capabilities, context tiers, and defaults', () => {
     const models = mapQoderModelCatalog({
       qcode: [
@@ -74,6 +89,8 @@ describe('mapQoderModelCatalog', () => {
     });
   });
 
+  // 【補足】期待するトップレベルキー（qcode）が無い応答は API 仕様変更などの異常とみなし、
+  // 黙って空リストを返すのではなく QoderModelCatalogError を投げることを確認する。
   it('throws on an invalid response shape', () => {
     expect(() => mapQoderModelCatalog({ models: [] })).toThrow(
       QoderModelCatalogError,

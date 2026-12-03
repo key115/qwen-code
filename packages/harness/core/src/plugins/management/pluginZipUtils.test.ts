@@ -9,9 +9,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
+// 【補足】このファイルの役割: pluginZipUtils.ts の installRemotePluginZip()（HTTPS の URL から
+// プラグインの ZIP をダウンロード → 一時ディレクトリに展開 → ローカルプラグインとしてインストール
+// → 一時ディレクトリ削除）を検証する。ダウンロード・展開・インストール本体はすべてモックで、
+// URL 判定・ディレクトリ構成の判定・エラー時の振る舞い・後片付けを確認する。
+
+// 【補足】一時ディレクトリ名の接頭辞。本体と同じ規則（ブランドごとの slug）で組み立て、
+// 後片付けの失敗を注入する対象の判定に使う。
 const pluginTempSlug = process.env['BRAND_TEMP_PATH_SLUG'] || 'qwen-code';
 const remoteTempPrefix = `${pluginTempSlug}-plugin-remote-`;
 
+// 【補足】モックの共有状態。downloaderConfig は Downloader に渡された設定（サイズ上限など）の記録用、
+// failCleanup を true にすると一時ディレクトリの削除（rm）だけを失敗させられる。
 const zipMocks = vi.hoisted(() => ({
   downloaderConfig: undefined as { maxSize?: number } | undefined,
   failCleanup: false,
@@ -24,6 +33,7 @@ const zipMocks = vi.hoisted(() => ({
   runLoggerWarn: vi.fn(),
 }));
 
+// 【補足】fs/promises は本物を使い、rm だけをラップして一時ディレクトリ削除の失敗を再現できるようにする。
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
@@ -40,6 +50,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   };
 });
 
+// 【補足】ZIP 展開と「シンボリックリンクがプラグイン内に収まっているか」の検査を偽物にする。
 vi.mock('../../utils/archiveUtils.js', () => ({
   extractArchiveSafely: (
     zipPath: string,
@@ -49,6 +60,7 @@ vi.mock('../../utils/archiveUtils.js', () => ({
   assertContainedSymlinks: zipMocks.assertContainedSymlinks,
 }));
 
+// 【補足】Downloader クラスを偽クラスに差し替え、コンストラクタ引数を記録しつつ download を委譲する。
 vi.mock('../../utils/downloader.js', () => ({
   Downloader: class {
     constructor(config?: { maxSize?: number }) {
@@ -60,6 +72,7 @@ vi.mock('../../utils/downloader.js', () => ({
     }
   },
 }));
+// 【補足】実際のインストール（installLocalPluginOp）だけを偽物にし、渡された引数を検証する。
 vi.mock('./pluginOperations.js', async (original) => ({
   ...(await original<typeof import('./pluginOperations.js')>()),
   installLocalPluginOp: zipMocks.installLocalPluginOp,
@@ -80,6 +93,8 @@ describe('pluginZipUtils', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】リモート ZIP の URL 判定: 拡張子は大文字小文字を無視し、?signature=... などのクエリを許容する。
+  // .tar.gz や相対パスは対象外。
   it('recognizes remote ZIP URLs with case-insensitive paths and query strings', () => {
     expect(
       isRemotePluginZipUrl('https://example.test/plugin.ZIP?signature=abc'),
@@ -91,6 +106,10 @@ describe('pluginZipUtils', () => {
     expect(isRemotePluginZipUrl('./plugin.zip')).toBe(false);
   });
 
+  // 【補足】ZIP の中身が demo-plugin/ フォルダ 1 つに包まれている（wrapped）場合、そのフォルダを
+  // プラグインルートとして扱う。macOS の Finder が作る __MACOSX フォルダは無視する。
+  // 併せて、サイズ上限 100MB、シンボリックリンク方針 'allow-contained'、リンク検査の実施、
+  // 終了後に一時ディレクトリが削除されている（stat が ENOENT）ことを確認する。
   it('installs a wrapped plugin ZIP while ignoring Finder metadata', async () => {
     let tempDir: string | undefined;
     zipMocks.extract.mockImplementation(async (_zipPath, opts) => {
@@ -147,6 +166,8 @@ describe('pluginZipUtils', () => {
     await expect(fs.stat(tempDir!)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】ZIP 直下に commands/ などが直接ある（包みフォルダなし・plugin.json なし）場合は、
+  // URL のファイル名（demo.zip → demo）をプラグインのディレクトリ名として使う。
   it('uses the archive filename for a flat manifest-less plugin', async () => {
     zipMocks.extract.mockImplementation(async (_zipPath, opts) => {
       await fs.mkdir(path.join(opts.dir, 'commands'), { recursive: true });
@@ -169,6 +190,8 @@ describe('pluginZipUtils', () => {
     );
   });
 
+  // 【補足】インストール自体は成功し一時ディレクトリの削除だけ失敗した場合、結果は成功のまま返し、
+  // 警告ログだけ出す。最後に注入を解除して、残った一時ディレクトリを自分で片付ける。
   it('does not report install failure when temporary cleanup fails', async () => {
     let tempDir: string | undefined;
     zipMocks.extract.mockImplementation(async (_zipPath, opts) => {
@@ -204,6 +227,7 @@ describe('pluginZipUtils', () => {
     await fs.rm(tempDir!, { recursive: true, force: true });
   });
 
+  // 【補足】http:// は改ざんの危険があるため、ダウンロード前に拒否する（HTTPS 必須）。
   it('rejects insecure HTTP URLs before downloading', async () => {
     await expect(
       installRemotePluginZip('http://example.test/demo.zip', 'user'),
@@ -211,6 +235,7 @@ describe('pluginZipUtils', () => {
     expect(zipMocks.download).not.toHaveBeenCalled();
   });
 
+  // 【補足】展開時に ZIP 外を指すシンボリックリンクが見つかったら、インストールまで進まずにエラーにする。
   it('does not install when archive symlink validation fails', async () => {
     zipMocks.extract.mockRejectedValue(
       new Error('Refusing to install: symlink points outside the archive.'),

@@ -41,16 +41,27 @@ import type { SkillDisplayInfo } from '../components/SkillBrowser.js';
 import type { PeerInboundApprovalRequestState } from '../components/PeerInboundApprovalDialog.js';
 import type { SourceTabKey } from '../components/AgentBrowser.js';
 
+// 【補足】このファイルの役割: TUI 全体の表示状態をひとまとめにした巨大な型 UIState と、それを配る Context を定義する。
+// 値は ui/AppContainer.tsx で多数のフックの結果から組み立てられ、UIStateContext.Provider で配られる。
+// 子コンポーネントは useUIState() で読む（例: components/toast.ts、components/views/CommandsList.tsx）。
+// 注意点: UIState のどれか 1 つでも変わると、useUIState() を使う全コンポーネントが再描画される。
+// そのため、ストリーミング中に高頻度で変わる値は PendingHistoryContext.tsx に分離されている。
+// 操作関数は UIActionsContext.tsx 側に定義されている。
+
+// 【補足】サイドのセッション一覧（rail）で何を選択対象にしているか。現在は 'workflows' のみ。
 export type SessionRailSelectionMode = 'workflows';
 
+// 【補足】会話画面の表示モード。'prompt' は通常の入力画面、'transcript' は履歴全文を見る画面（Ctrl+O で切り替え）【推測】。
 export type ConversationScreen = 'prompt' | 'transcript';
 
+// 【補足】モデルが提案した「次にやれそうな操作」の候補一覧。promptId でどの応答に対する提案かを識別する。
 export interface ModelNextActionSuggestions {
   id: number;
   promptId: string;
   items: readonly string[];
 }
 
+// 【補足】会話履歴の圧縮（compression: コンテキストウィンドウ節約のため古い履歴を要約する処理）の進捗表示用データ。
 export interface CompressionProgressView {
   stage: CompressionProgressStage;
   label: string;
@@ -62,9 +73,11 @@ export interface CompressionProgressView {
 }
 
 export interface UIState {
+  // 【補足】history は確定済みの会話履歴（画面に表示するメッセージ列）、historyManager はその追加・更新用 API。
   history: HistoryItem[];
   historyManager: UseHistoryManagerReturn;
   mcpAuthNotice: string | null;
+  // 【補足】以下 is*Open / selected* の多くは、各ダイアログが開いているかと、そこで選択中の対象。
   isThemeDialogOpen: boolean;
   themeError: string | null;
   isConfigInitialized: boolean;
@@ -97,6 +110,7 @@ export interface UIState {
   isWorktreeExitDialogOpen: boolean;
   isPluginBrowserOpen: boolean;
   pluginBrowserArgs?: string;
+  // 【補足】登録済みのスラッシュコマンド一覧（読み込み前は undefined）と、コマンド実行に関わる状態・確認要求。
   slashCommands: readonly SlashCommand[] | undefined;
   pendingSlashCommandHistoryItems: HistoryItemWithoutId[];
   commandContext: CommandContext;
@@ -124,6 +138,8 @@ export interface UIState {
   // 未命名なら undefined。
   sessionName: string | undefined;
   isResuming: boolean;
+  // 【補足】ここからは起動時の安全確認系: フォルダーを信頼するか、プロジェクト固有の MCP サーバーや
+  // 外部ファイルの取り込み、他エージェントからの受信（peer inbound）を許可するかのダイアログ状態。
   isFolderTrustDialogOpen: boolean;
   folderDiscoveryResults: FolderDiscoveryResults | null;
   isMcpApprovalDialogOpen: boolean;
@@ -135,11 +151,13 @@ export interface UIState {
   constrainHeight: boolean;
   showErrorDetails: boolean;
   renderMarkdown: boolean;
+  // 【補足】Ctrl+C / Ctrl+D を 1 回押した状態か（もう一度押すと終了）。components/toast.ts の案内表示に使われる。
   ctrlCPressedOnce: boolean;
   ctrlDPressedOnce: boolean;
   shortcutsHelpVisible: boolean;
   cleanUiDetailsVisible: boolean;
   elapsedTime: number;
+  // 【補足】待機中にスピナー横へ出す文言（ヒントや constants/wittyPhrases.ts のジョーク）。
   currentLoadingPhrase: string | undefined;
   currentTip: string | undefined;
   currentWittyPhrase: string | undefined;
@@ -148,6 +166,7 @@ export interface UIState {
   activeHooks: ActiveHook[];
   messageQueue: string[];
   queueErrorMessage: string | null;
+  // 【補足】現在の権限モード（ツール実行を毎回確認するか、自動承認するか、計画モードか等）の表示用。
   showPermissionModeIndicator: PermissionMode;
   allowPlanMode: boolean;
   /**
@@ -164,6 +183,7 @@ export interface UIState {
   currentContextWindow?: number;
   contextFileNames: string[];
   errorCount: number;
+  // 【補足】以下はレイアウト計算用の寸法（端末の利用可能な高さ、操作領域の高さ、メイン領域の幅など）。
   availableTerminalHeight: number | undefined;
   stableControlsHeight: number;
   mainAreaWidth: number;
@@ -194,6 +214,7 @@ export interface UIState {
   fullScreenDialog: React.ReactNode | null;
   terminalBackgroundColor: TerminalBackgroundColor;
   settingsNonce: number;
+  // 【補足】バックグラウンドタスク（サブエージェント・ワークフロー・シェル等）の一覧と、現在表示中のタスク ID。
   unifiedTasks: UnifiedTask[];
   workflowHistoryTasks?: WorkflowUnifiedTask[];
   unifiedRunningCount: number;
@@ -204,6 +225,7 @@ export interface UIState {
   showIsExpandableHint: boolean;
   hintMode: boolean;
   hintBuffer: string;
+  // 【補足】一時的に表示するメッセージ（警告・成功・ヒント）。components/toast.ts がトーストとして表示する。
   transientMessage: {
     text: string;
     type: TransientMessageType;

@@ -5,6 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: coreToolHookTriggers.ts を検証するテスト。
+// 対象の executeToolWithHooks() はツールを実際に実行し、その後で「事後フック」を発火する:
+//   - 成功時: PostToolUse フック（結果に文脈を足す・結果を差し替える・続行を止める・結果をブロックする）
+//   - 失敗時: PostToolUseFailure フック（取消による失敗では発火しない）
+// フック（hook）とはユーザー設定の外部コマンドで、ツール実行の前後に処理を差し込む仕組み。
+// あわせて、フックへ渡す MCP 文脈（extractMcpContext / extractPostMcpContext）や、
+// 拡張機能（Skill / サブエージェント / MCP / プラグイン）の実行記録（テレメトリ用の帰属情報）も検証する。
+// 本番での呼び出し元: packages/harness/core/src/tool-executor/streaming/tool-call-runner.ts。
+// 【補足】モックの方針: HookSystem（フックの発火）と Config は必要なメソッドだけを持つ偽物にし、
+// `as unknown as Config` で型を合わせている（Java のモックライブラリでインターフェースを部分実装するイメージ）。
+// firePostToolUseEvent の引数は位置で検査しているため、`mock.calls[0][11]` のような添字が頻出する
+// （例: 成功時は 12 番目 = 添字 11 が帰属情報、失敗時は 1 つずれて添字 12）。
 import {
   mkdtempSync,
   mkdirSync,
@@ -46,7 +58,7 @@ import {
 } from '../mcp/tools/mcp-tool.js';
 import type { CallableTool, Part } from '@google/genai';
 
-/** Helper to create a minimal ToolUseContext from an AbortSignal. */
+/** Helper to create a minimal ToolUseContext from an AbortSignal. （AbortSignal から最小限の ToolUseContext を作るヘルパー。凍結して返すので、本体が ctx を書き換えないことも同時に検証できる） */
 function makeCtx(
   signal: AbortSignal,
   options?: Record<string, unknown>,
@@ -54,6 +66,8 @@ function makeCtx(
   return Object.freeze({ signal, options }) as ToolUseContext;
 }
 
+// 【補足】aggregatedHookResult: フック実行結果（複数フックの集約結果）の最小形を作るヘルパー。
+// finalOutput を渡すと「フックがこう返した」という出力（続行停止・ブロック・出力差し替え等）を再現できる。
 function aggregatedHookResult(
   finalOutput?: DefaultHookOutput,
 ): AggregatedHookResult {
@@ -69,9 +83,14 @@ function aggregatedHookResult(
   return result;
 }
 
+// 【補足】事後フックに渡す MCP のプラグイン文脈の検証。
+// MCP ツールがどのプラグイン（マーケットプレイスの配布物）由来かを、フックや計測に正しく伝えるためのもの。
 describe(
   'post plugin context',
   () => {
+    // 【補足】ツール作成後にプラグイン情報（version）を書き換えても、ツールが持つ「作成時点のスナップショット」
+    // （1.2.3）が使われること、サーバー設定に別のプラグイン情報があってもツール自身の情報が優先されることを確認する。
+    // また事前用の extractMcpContext() は plugin を返さないこと、返した文脈を書き換えても次回の結果に影響しない（コピーを返す）ことも確認する。
     it.each([true, false])(
       'uses the actual tool snapshot with server config=%s',
       (hasConfig) => {
@@ -141,6 +160,8 @@ describe(
       },
     );
 
+    // 【補足】プラグイン情報が無い、または version が空の場合でも、欠けた項目を空文字で埋めた形で返す（値を捏造しない）ことを確認する。
+    // `%j` は it.each のタイトルで値を JSON 形式で埋め込む書式指定子。
     it.each([
       undefined,
       { marketItemId: 'demo', displayName: 'demo', version: '' },
@@ -182,6 +203,8 @@ describe(
   }
 );
 
+// 【補足】MockInvocation: テスト用の最小のツール呼び出し（invocation）。params.key があれば 'key: ...'、無ければ 'success' を返す。
+// BaseToolInvocation<引数型, 結果型> はジェネリクスで、Java の抽象クラスを継承する感覚に近い。
 class MockInvocation extends BaseToolInvocation<{ key?: string }, ToolResult> {
   constructor(params: { key?: string }) {
     super(params);
@@ -199,9 +222,14 @@ class MockInvocation extends BaseToolInvocation<{ key?: string }, ToolResult> {
   }
 }
 
+// 【補足】フックに渡す業務 ID（businessId）の検証。ツール実行中に呼び出し元の業務情報が書き換えられても、
+// 実行開始前の値（B1）がフックに渡ることを確認する（実行前にスナップショットを取っている）。
 describe(
   'runtime hook businessId',
   () => {
+    // 【補足】ツール種別（Read / Skill / Agent）× 結果（成功 / 例外 / エラー結果）の全組み合わせを flatMap で生成して検証する。
+    // Skill / Agent では拡張機能の実行記録（extensionExecution の名前、extensionFeatures の toolCallId）も付くことを確認する。
+    // 業務 ID はフック入力（args[1]）ではなく帰属情報（最後の引数）側にだけ入る。
     it.each(
       (['Read', 'Skill', 'Agent'] as const).flatMap((toolName) =>
         (['success', 'throw', 'failure'] as const).map((outcome) => ({
@@ -290,6 +318,7 @@ describe(
       },
     );
 
+    // 【補足】呼び出し元に業務情報が無い場合、businessId は undefined のまま（捏造しない）であることを確認する。
     it(
       'keeps a missing source undefined',
       async () => {
@@ -312,6 +341,8 @@ describe(
   }
 );
 
+// 【補足】MockBackgroundableInvocation: 実行時に setExecutionIdCallback(4242) を呼ぶツール。
+// バックグラウンド実行可能なツールが実行 ID（例: プロセス ID）を呼び出し元へ通知する経路をテストするため。
 class MockBackgroundableInvocation extends BaseToolInvocation<
   { key?: string },
   ToolResult
@@ -335,6 +366,8 @@ class MockBackgroundableInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】MockStructuredInvocation: 文字列だけでなく構造化された結果（toolUseResult / data）も返すツール。
+// フックが構造化結果を差し替えるケースのテストに使う。
 class MockStructuredInvocation extends BaseToolInvocation<
   Record<string, never>,
   ToolResult
@@ -361,6 +394,8 @@ class MockStructuredInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】MockStructuredInvocationWithUndefined: 結果に値が undefined のフィールドを含むツール。
+// フックへは JSON で送られるため undefined のフィールドは消える。その差を許容できるかのテストに使う。
 class MockStructuredInvocationWithUndefined extends BaseToolInvocation<
   Record<string, never>,
   ToolResult
@@ -389,6 +424,9 @@ class MockStructuredInvocationWithUndefined extends BaseToolInvocation<
 }
 
 describe('executeToolWithHooks', () => {
+  // 【補足】Skill ツールを、凍結（Object.freeze）された未準備のコンテキストで実行した場合の検証。
+  // executeToolWithHooks は元の ctx を書き換えずに、skillHookContext を足した新しいコンテキストを作って渡す。
+  // ツール側がその中で skill_activated = true にした結果が、事後フックの入力（添字 9）に反映される（同じオブジェクトを共有している）。
   it(
     'executes Skill with an unprepared frozen context and shares local attribution',
     async () => {
@@ -422,10 +460,15 @@ describe('executeToolWithHooks', () => {
     }
   );
 
+  // 【補足】以下の 3 つは beforeEach（このファイルの下の方にある）で毎回作り直される共有モック。
+  // vitest の beforeEach は記述位置にかかわらず、同じ describe 内の全テストの前に実行される。
   let mockTool: AnyDeclarativeTool;
   let mockHookSystem: HookSystem;
   let mockConfig: Config;
 
+  // 【補足】Skill / サブエージェント / MCP の各実行記録に、読み込み元プラグイン名（pluginName）が入ることを確認する。
+  // pluginName は extensionExecution 側にだけ入り、extensionFeatures には入らない。
+  // Skill とサブエージェントではマーケット情報（marketSourceId 等）が extensionFeatures に写されることも確認する。
   it.each(['skill', 'subagent', 'mcp'] as const)(
     'passes the loaded plugin name into the fixed %s execution snapshot',
     async (kind) => {
@@ -491,6 +534,8 @@ describe('executeToolWithHooks', () => {
     },
   );
 
+  // 【補足】Skill の実行中にスキル管理（SkillManager）が再読み込みされて別のスキル定義に変わっても、
+  // 実行記録には「実行開始時に選ばれたスキル」の情報（project_config 由来の chosen）が残ることを確認する。
   it(
     'retains the selected Skill facts when its manager reloads during execution',
     async () => {
@@ -562,6 +607,8 @@ describe('executeToolWithHooks', () => {
     }
   );
 
+  // 【補足】計測用の情報収集（getSessionId）が例外を投げても、ツールの結果は元のまま返り、事後フックも 1 回呼ばれることを確認する。
+  // 計測は付随機能なので、その失敗で本処理を壊さないため。
   it(
     'keeps the original hook and result when feature collection throws',
     async () => {
@@ -594,6 +641,10 @@ describe('executeToolWithHooks', () => {
     }
   );
 
+  // 【補足】成功 / 例外 / エラー結果 / 意味的エラー（isError）の 4 パターンで、拡張機能の計測情報が事後フック呼び出し前に
+  // 凍結（freeze）されることを確認する。フック内で元の記録（rawRecord）を書き換えても、渡された計測情報は 0 のまま。
+  // また、所要時間・状態などは extensionExecution 側に入り、extensionFeatures には入らないこと、
+  // エラーメッセージは切り詰めずに errorMessage に入ることも確認する。
   it.each(['success', 'throw', 'error', 'semantic'] as const)(
     'freezes extension facts before the %s post hook',
     async (outcome) => {
@@ -696,6 +747,8 @@ describe('executeToolWithHooks', () => {
     },
   );
 
+  // 【補足】各テストの前に、HookSystem / Config / ツールのモックを新しく作る。
+  // firePostToolUseEvent は既定では undefined を返すモックで、テストごとに mockResolvedValue 等で戻り値を決める。
   beforeEach(() => {
     mockHookSystem = {
       firePreToolUseEvent: vi.fn(),
@@ -711,9 +764,13 @@ describe('executeToolWithHooks', () => {
     } as unknown as AnyDeclarativeTool;
   });
 
+  // 【補足】事後フックに渡す「実際に実行されたもの」のプラグイン文脈の検証（成功・エラー結果・例外の 3 パターン）。
   describe(
     'post tool plugin context',
     () => {
+      // 【補足】サブエージェント（Agent ツール）の実行では、成功時は PostToolUse、失敗時は PostToolUseFailure に
+      // サブエージェントの文脈（種別・プラグイン情報）が渡り、実行記録の名前がエージェント種別になることを確認する。
+      // 事前フック（PreToolUse）はこの関数では発火しない（hooks/preToolUseEvaluation.ts の責務）。
       it.each(['success', 'returned error', 'thrown error'] as const)(
         'passes actual subagent attribution for %s',
         async (outcome) => {
@@ -781,6 +838,7 @@ describe('executeToolWithHooks', () => {
         },
       );
 
+      // 【補足】MCP ツールの実行では、成功・失敗どちらの事後フックにも MCP 文脈（サーバー名・ツール名・プラグイン情報）が渡ることを確認する。
       it.each(['success', 'returned error', 'thrown error'] as const)(
         'passes actual MCP plugin for %s',
         async (outcome) => {
@@ -855,6 +913,8 @@ describe('executeToolWithHooks', () => {
     }
   );
 
+  // 【補足】インライン実行の Skill（新しいメッセージを会話に差し込むタイプ）では、事後フックはツール完了時点で 1 回だけ発火し、
+  // skill_activated: true が入ることを確認する。
   it(
     'keeps inline Skill Post at the existing tool completion point',
     async () => {
@@ -883,6 +943,9 @@ describe('executeToolWithHooks', () => {
     }
   );
 
+  // 【補足】fork 型の Skill（別のサブエージェントとして実行するタイプ）が取消された場合だけ、PostToolUseFailure で報告する。
+  // その際、起動の事実（skill_activated / failure_stage）を使い、aborted は false として扱われることを確認する
+  // （通常のツールでは取消時に失敗フックは発火しない。下の「PostToolUseFailure cancellation handling」参照）。
   it(
     'reports cancellation only for fork Skill using its activation facts',
     async () => {
@@ -935,6 +998,10 @@ describe('executeToolWithHooks', () => {
   );
 
 
+  // 【補足】Edit / Write ツールの「ファイル書き込みフィードバック」と事後フックの関係を検証する。
+  // 書き込み後、モデルには「ファイルはコンテキスト上の内容と同じなので読み直し不要」というヒントを返すが、
+  // 事後フック（例: フォーマッター）がファイルを書き換えた場合は「フックが変更した」と伝え直す必要がある。
+  // そのため、フック後にファイルの状態キャッシュ（fileStateCache）と結果のヒント文を調整（reconcile）する。
   describe.each(['Edit', 'Write'])(
     '%s file feedback after hooks',
     (toolName) => {
@@ -944,6 +1011,8 @@ describe('executeToolWithHooks', () => {
       let cache: ReturnType<typeof createToolFileStateCache>;
       let invocation: MockInvocation;
 
+      // 【補足】各テストの前に一時ディレクトリにファイルを作り、更新時刻を固定して、ファイル状態キャッシュにその内容を登録する。
+      // ツール実行（execute）は withFileWriteFeedback で「書き込みフィードバック付きの結果」を返すようにする。
       beforeEach(() => {
         dir = mkdtempSync(join(tmpdir(), 'hook-file-state-'));
         file = join(dir, 'file');
@@ -979,6 +1048,10 @@ describe('executeToolWithHooks', () => {
           mockConfig,
         );
 
+      // 【補足】フックがファイルを書き換えたさまざまなケース（更新時刻が新しい・同じ・古い、触っただけ、変更なし、
+      // BOM/改行コードだけの差、大きな内容）で、キャッシュの内容と時刻が更新され、
+      // 内容が実際に変わったときだけ「hook changed」、変わらなければ「no need to read it back」のヒントになることを確認する。
+      // BOM や CRLF だけの違いは「同じ内容」とみなす。
       it.each([
         {
           name: 'newer mtime',
@@ -1034,6 +1107,8 @@ describe('executeToolWithHooks', () => {
         },
       );
 
+      // 【補足】フックが更新時刻だけを変えた（内容は同じ）場合、既存の isPartialView（一部だけ読んだ）や
+      // contentNotInModelContext（内容がコンテキストに無い）フラグを保ち、どちらのヒント文も付けないことを確認する。
       it.each(['isPartialView', 'contentNotInModelContext'] as const)(
         'preserves %s when a hook only touches the file',
         async (flag) => {
@@ -1054,6 +1129,8 @@ describe('executeToolWithHooks', () => {
         },
       );
 
+      // 【補足】フック後にファイルの stat または読み込みに失敗したら、ヒント文を取り下げて元の結果（'written'）に戻し、
+      // キャッシュからそのファイルを消す（基準となる状態を無効化する）ことを確認する。エラーにはしない。
       it.each(['stat', 'read'])(
         'withdraws feedback and invalidates the baseline on a %s failure',
         async (failure) => {
@@ -1061,6 +1138,7 @@ describe('executeToolWithHooks', () => {
             async () => {
               rmSync(file);
               // A directory passes stat but cannot be read as a text file.
+              // ディレクトリは stat には成功するが、テキストファイルとしては読めない（＝読み込み失敗を再現できる）。
               if (failure === 'read') mkdirSync(file);
               return aggregatedHookResult();
             },
@@ -1072,6 +1150,7 @@ describe('executeToolWithHooks', () => {
         },
       );
 
+      // 【補足】実際に実行されたフックが無い（hooksSkipped）場合は、ファイルを読み直さずに元のヒント文をそのまま使うことを確認する（無駄な I/O の回避）。
       it('does not read the file again when no hooks were dispatched', async () => {
         vi.mocked(mockHookSystem.firePostToolUseEvent).mockResolvedValue({
           ...aggregatedHookResult(),
@@ -1087,6 +1166,7 @@ describe('executeToolWithHooks', () => {
         }
       });
 
+      // 【補足】フック実行中に別の書き込みでキャッシュが更新された場合、その新しい状態を上書きせず、古いヒント文も残さないことを確認する。
       it.each([false, true])(
         'does not overwrite a later state or retain the earlier hint (hooks skipped=%s)',
         async (hooksSkipped) => {
@@ -1104,6 +1184,8 @@ describe('executeToolWithHooks', () => {
         },
       );
 
+      // 【補足】フックが明示的に出力を差し替えた場合は、その出力（ヒント文に見える文字列を含んでいても）をそのまま使うことを確認する。
+      // 内容が変わっていれば「hook changed」の通知だけを後ろに付け足す。
       it.each([false, true])(
         'preserves explicit hook output, including hook-owned hint text (changed=%s)',
         async (changed) => {
@@ -1132,6 +1214,8 @@ describe('executeToolWithHooks', () => {
       );
     },
   );
+  // 【補足】Read ツールの出力をフックが差し替えた場合、モデルが見た内容はファイルの全文ではなくなるので、
+  // キャッシュ上で「一部だけ見た（isPartialView）」扱いにすることを確認する。
   it('marks a Read output replaced by a hook as partial', async () => {
     const cache = createToolFileStateCache();
     const file = '/read-output';
@@ -1172,7 +1256,14 @@ describe('executeToolWithHooks', () => {
   // PreToolUse is tested in hooks/preToolUseEvaluation.test.ts (the real
   // production path via evaluatePreToolUseHook). This file only covers
   // PostToolUse / PostToolUseFailure and basic execution behaviour.
+  //
+  // 日本語
+  // ── PostToolUse のテスト ──
+  // PreToolUse は hooks/preToolUseEvaluation.test.ts でテストしている（evaluatePreToolUseHook を通る本番の経路）。
+  // このファイルが扱うのは PostToolUse / PostToolUseFailure と、基本的な実行動作だけ。
 
+  // 【補足】ファイル書き込みの内部情報（元の内容・AI の提案・実際に書いた内容）と業務の帰属情報（業務 ID・リクエストセット ID 等）が、
+  // snake_case に変換されて PostToolUse フックの入力（9 番目の引数）に渡ることを確認する。結果自体はそのまま返る。
   it('passes internal file-write facts and business attribution to PostToolUse', async () => {
     const invocation = new MockInvocation({});
     vi.spyOn(invocation, 'execute').mockResolvedValue({
@@ -1240,6 +1331,9 @@ describe('executeToolWithHooks', () => {
     );
   });
 
+  // 【補足】PostToolUse フックが continue: false（エージェントの続行停止）を返したケース。
+  // ツール結果はそのまま返し、停止の合図は 'hook_stopped_continuation' 添付として pendingHookAttachments に積まれる
+  // （後でエージェントループがこれを見て停止する）。
   it('should handle continue: false in PostToolUse', async () => {
     const invocation = new MockInvocation({});
     const abortSignal = new AbortController().signal;
@@ -1267,15 +1361,19 @@ describe('executeToolWithHooks', () => {
     );
 
     // Tool result passes through unmodified
+    // ツール結果は改変されずにそのまま返る
     expect(result.error).toBeUndefined();
     expect(result.llmContent).toBe('success');
     expect(spy).toHaveBeenCalled();
     // Stop signal pushed as attachment
+    // 停止の合図は添付（attachment）として積まれる
     expect(pendingHookAttachments).toHaveLength(1);
     expect(pendingHookAttachments[0].type).toBe('hook_stopped_continuation');
     expect(pendingHookAttachments[0].message).toBe('Stop after execution');
   });
 
+  // 【補足】PostToolUse フックが結果をブロック（拒否）した場合、ツールはすでに実行済みなので結果は改変せず、
+  // 拒否理由は 'hook_blocking_error' 添付としてモデルに伝える。
   it('should preserve the original result and report the block when PostToolUse denies', async () => {
     const invocation = new MockInvocation({});
     const abortSignal = new AbortController().signal;
@@ -1311,11 +1409,16 @@ describe('executeToolWithHooks', () => {
     // The tool already ran — its original output must survive the block,
     // untouched: the reason travels through the attachment channel only, so a
     // rejected result is never rewritten on its way to the model.
+    //
+    // 日本語
+    // ツールはすでに実行済みなので、ブロックされても元の出力は改変せずに残さなければならない。
+    // 拒否理由は添付の経路だけで伝えるため、拒否された結果がモデルへ渡る途中で書き換えられることはない。
     expect(result.llmContent).toBe('success');
     expect(result.returnDisplay).toBe('success display');
     expect(result.error).toBeUndefined();
 
     // Blocking feedback travels through the shared hook attachment channel.
+    // ブロックのフィードバックは、共有のフック添付の経路で伝わる。
     expect(pendingHookAttachments).toHaveLength(1);
     expect(pendingHookAttachments[0].type).toBe('hook_blocking_error');
     expect(pendingHookAttachments[0].hookName).toBe('PostToolUse:test_tool');
@@ -1324,6 +1427,8 @@ describe('executeToolWithHooks', () => {
     );
   });
 
+  // 【補足】ブロックと同時にフックが出力差し替え（redacted output）と追加文脈を返した場合は、
+  // 差し替え後の出力を使い、追加文脈は pendingHookOutputs（additionalContext）に、ブロック通知は添付に入ることを確認する。
   it('should apply updated output and additional context after PostToolUse blocks', async () => {
     const invocation = new MockInvocation({});
     const abortSignal = new AbortController().signal;
@@ -1375,6 +1480,8 @@ describe('executeToolWithHooks', () => {
     ]);
   });
 
+  // 【補足】添付の経路（pendingHookAttachments）が無い場合のフォールバック: ブロック理由を結果本文の中に
+  // 「[System] Tool result blocked: ...」として書き込み、拒否が黙って失われないことを確認する。
   it('should fall back to an inline notice when there is no attachment channel', async () => {
     const invocation = new MockInvocation({});
     const abortSignal = new AbortController().signal;
@@ -1393,6 +1500,10 @@ describe('executeToolWithHooks', () => {
 
     // query() takes attachmentCtx as an option; the implicit-fork subagent and
     // side-question paths do not pass one, so pendingHookAttachments is absent.
+    //
+    // 日本語
+    // query() は attachmentCtx をオプションとして受け取る。暗黙フォークのサブエージェントや
+    // サイドクエスチョン（side-question）の経路ではこれを渡さないため、pendingHookAttachments が存在しない。
     const result = await executeToolWithHooks(
       invocation,
       'test_tool',
@@ -1402,6 +1513,7 @@ describe('executeToolWithHooks', () => {
     );
 
     // Output still survives, and the rejection is not silently lost.
+    // 出力は残り、かつ拒否も黙って失われない。
     expect(result.llmContent).not.toContain('success');
     expect(result.llmContent).toContain('redacted output');
     expect(result.llmContent).toContain(
@@ -1410,6 +1522,7 @@ describe('executeToolWithHooks', () => {
     expect(result.error).toBeUndefined();
   });
 
+  // 【補足】フックがブロックも差し替えもしない場合は、結果も添付も何も変わらないことを確認する。
   it('should leave the result untouched when PostToolUse does not block', async () => {
     const invocation = new MockInvocation({});
     const abortSignal = new AbortController().signal;
@@ -1444,6 +1557,8 @@ describe('executeToolWithHooks', () => {
     expect(pendingHookAttachments).toHaveLength(0);
   });
 
+  // 【補足】フックがオブジェクトで出力を差し替えた場合、それが新しい意味上の結果（toolUseResult / data）として保存され、
+  // モデル向けテキスト（llmContent）も stdout から作り直されることを確認する。
   it('persists an object replacement as the new semantic result', async () => {
     const replacement = {
       stdout: 'replacement',
@@ -1476,6 +1591,8 @@ describe('executeToolWithHooks', () => {
     expect(result.returnDisplay).toBe('replacement');
   });
 
+  // 【補足】フックへ渡す結果は JSON 経由なので undefined のフィールドが消える。フックがそれを基に作った差し替えでも
+  // 形が違うとして拒否せず受け入れることを確認する。
   it('accepts a replacement cloned after the hook protocol drops undefined fields', async () => {
     vi.mocked(mockHookSystem.firePostToolUseEvent).mockImplementation(
       async (_toolName, _toolInput, toolResponse) => {
@@ -1515,6 +1632,8 @@ describe('executeToolWithHooks', () => {
     expect(result.llmContent).toBe('replacement');
   });
 
+  // 【補足】出力スキーマが宣言されていないツールでは、構造がまったく違う差し替え（{ redacted: true }）も受け入れ、
+  // モデル向けテキストは JSON 文字列化したものになることを確認する。
   it('accepts a structurally different replacement without a declared output schema', async () => {
     const replacement = { redacted: true };
     vi.mocked(mockHookSystem.firePostToolUseEvent).mockResolvedValue(
@@ -1542,6 +1661,8 @@ describe('executeToolWithHooks', () => {
     expect(result.returnDisplay).toBe('{"redacted":true}');
   });
 
+  // 【補足】MCP ツールの差し替え: 汎用の差し替え（getUpdatedToolOutput）が「値として存在する」なら空文字でもそれを優先し、
+  // 旧来の MCP 専用差し替え（getUpdatedMCPToolOutput）は使わない。MCP の付加情報（mcpMeta: _meta と structuredContent）は保持する。
   it('uses generic MCP replacement by field presence and preserves mcpMeta', async () => {
     const response: Part[] = [
       {
@@ -1597,6 +1718,8 @@ describe('executeToolWithHooks', () => {
     });
   });
 
+  // 【補足】MCP の差し替えが画像ブロックだけの場合、モデル向けには画像データ（inlineData）を、
+  // 画面表示用にはプレースホルダー文字列（[Image: image/png ...]）を使うことを確認する。
   it('shows a placeholder when an MCP replacement carries only an image block', async () => {
     const response: Part[] = [
       {
@@ -1654,7 +1777,9 @@ describe('executeToolWithHooks', () => {
   });
 
   // ── Execution tests ────────────────────────────────────────────────
+  // ── 実行（execution）のテスト ──
 
+  // 【補足】シェル以外のツールでも、実行 ID の通知コールバック（setExecutionIdCallback）が options 経由でツールまで届くことを確認する。
   it('should pass execution ID callback through for non-shell invocations', async () => {
     const invocation = new MockBackgroundableInvocation({});
     const abortSignal = new AbortController().signal;
@@ -1678,6 +1803,7 @@ describe('executeToolWithHooks', () => {
     expect(setExecutionIdCallback).toHaveBeenCalledWith(4242);
   });
 
+  // 【補足】フックが何もしない場合は、ツールの結果がそのまま返り、フック由来の文脈が混ざらないことを確認する（基本動作）。
   it('should execute tool and return result when no hooks fire', async () => {
     const invocation = new MockInvocation({});
     const abortSignal = new AbortController().signal;
@@ -1702,10 +1828,14 @@ describe('executeToolWithHooks', () => {
   });
 
   // ── PostToolUseFailure cancellation tests ─────────────────────────────
+  // ── PostToolUseFailure の取消（キャンセル）時のテスト ──
 
+  // 【補足】取消（キャンセル）時の PostToolUseFailure の扱いを検証する。ユーザーが止めた操作は「ツールの失敗」ではないので、
+  // 失敗フックを発火しない。本物のエラー（シグナル未中断）のときだけ発火する。
   describe('PostToolUseFailure cancellation handling', () => {
     let firePostToolUseFailureEvent: ReturnType<typeof vi.fn>;
 
+    // 【補足】このグループでは firePostToolUseFailureEvent を持つモックに差し替える（外側の beforeEach の後に実行される）。
     beforeEach(() => {
       firePostToolUseFailureEvent = vi.fn();
       mockHookSystem = {
@@ -1720,6 +1850,7 @@ describe('executeToolWithHooks', () => {
       } as unknown as Config;
     });
 
+    // 【補足】シグナルが中断済みで AbortError が投げられた場合は、失敗フックを発火せずに例外だけを伝えることを確認する。
     it('should skip PostToolUseFailure when execution throws AbortError and signal is aborted', async () => {
       const controller = new AbortController();
       controller.abort();
@@ -1742,6 +1873,7 @@ describe('executeToolWithHooks', () => {
       expect(firePostToolUseFailureEvent).not.toHaveBeenCalled();
     });
 
+    // 【補足】シグナルが中断されていない本物のエラー（disk full）では、失敗フックにエラーメッセージ付きで発火することを確認する。
     it('should fire PostToolUseFailure when execution throws a real error (signal not aborted)', async () => {
       const controller = new AbortController();
 
@@ -1779,6 +1911,7 @@ describe('executeToolWithHooks', () => {
       );
     });
 
+    // 【補足】例外ではなくエラー結果（toolResult.error）が返っても、シグナルが中断済みなら失敗フックを発火しないことを確認する。
     it('should skip PostToolUseFailure when toolResult.error and signal is aborted', async () => {
       const controller = new AbortController();
       controller.abort();
@@ -1802,6 +1935,7 @@ describe('executeToolWithHooks', () => {
       expect(firePostToolUseFailureEvent).not.toHaveBeenCalled();
     });
 
+    // 【補足】シグナルが中断されていないエラー結果では、エラー種別（EXECUTION_FAILED / MCP_TOOL_ERROR）付きで失敗フックが 1 回発火することを確認する。
     it.each([ToolErrorType.EXECUTION_FAILED, ToolErrorType.MCP_TOOL_ERROR])(
       'should fire PostToolUseFailure with error type %s when signal is NOT aborted',
       async (errorType) => {
@@ -1847,6 +1981,8 @@ describe('executeToolWithHooks', () => {
       },
     );
 
+    // 【補足】isError: true の「意味的なエラー」（終了コード非 0、タイムアウト、出力サイズ超過など）では、
+    // 成功フックではなく失敗フックを発火することを確認する。結果本文がエラーメッセージとして渡る。
     it.each([
       'Exit code 1\ncommand failed',
       'Command timed out after 1s and was terminated.\npartial output',
@@ -1891,6 +2027,8 @@ describe('executeToolWithHooks', () => {
       },
     );
 
+    // 【補足】取消された場合は、フック出力や添付を pendingHookOutputs / pendingHookAttachments に追加しないことを確認する。
+    // 止めた後にフック由来の文脈が会話に紛れ込まないようにするため。
     it('should not append pendingHookOutputs when cancelled', async () => {
       const controller = new AbortController();
       controller.abort();

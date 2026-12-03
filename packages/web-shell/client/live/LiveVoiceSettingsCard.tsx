@@ -42,12 +42,24 @@ import {
   type UseLiveVoiceSetupResult,
 } from './useLiveVoiceSetup';
 
+// 【補足】このファイルの役割: 設定画面の「Live Voice セットアップ」カード。Live Voice の有効化、
+// モデル・音声（voice）・エンドポイント・API キー・グローバルショートカットの編集、Qwen Live Host の
+// インストール/起動状況と権限状態の表示を行う。
+// - 呼び出し元: client/App.tsx と components/messages/SettingsMessage.tsx（setup に useLiveVoiceSetup() の結果を渡す）。
+// - 編集内容はまず draft（下書き）に溜め、「保存」でまとめて setup.update()（デーモンの updateLiveSetup）に送る。
+// - 衝突検出（conflict）: 編集開始時点の保存値を draftBaseline に記録し、保存時点のデーモン側の値と違えば
+//   「他所で変更された」とみなして保存を止める（楽観的ロックに近い考え方）。
+
 // The Select value for "type another id". Stored model ids are trimmed, so
 // none can start with a space.
+// セレクトボックスで「別の ID を入力」を表す値。保存されるモデル ID は前後の空白が除去されるので、
+// 空白で始まる ID は存在しない（＝実在の ID と衝突しない）。
 const CUSTOM_MODEL = ' custom';
 
+// 【補足】エンドポイント入力欄の既定値（プレースホルダ等）として使う DashScope（Alibaba Cloud）の OpenAI 互換 URL【推測】。
 const DEFAULT_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
 
+// 【補足】権限・前提条件（マイク、画面収録、ホスト等）の状態をバッジで表示する。未取得なら 'checking' 扱い。
 function RequirementBadge({
   state,
 }: {
@@ -81,6 +93,7 @@ export function LiveVoiceSettingsCard({
   const [customModel, setCustomModel] = useState(false);
   const [saving, setSaving] = useState(false);
   const status = setup.status;
+  // 【補足】draftBaseline: 各項目を編集し始めた時点の「保存済みの値」。保存時の衝突検出に使う。
   const draftBaseline = useRef(new Map<keyof DaemonLiveSetupUpdate, unknown>());
   const savedEnabled = status?.enabled === true;
   const enabled = draft.enabled ?? savedEnabled;
@@ -92,10 +105,14 @@ export function LiveVoiceSettingsCard({
   const model = draft.model ?? savedModel;
   const modelChanged = model.trim() !== savedModel;
   // Older daemons omit these fields and refuse updates to them.
+  // 古いデーモンはこれらのフィールドを返さず、更新も拒否する。
+  // 【補足】そのため models が無ければモデル選択 UI を出さず、update にも model を含めない。
   const modelChoices =
     status?.models !== undefined ? liveModelOptions(status) : undefined;
   const candidateModel =
     status && liveModelOptions({ ...status, model: model.trim() });
+  // 【補足】keyFromRoute: 選択中のモデルが設定済みのルート（プロバイダー設定）由来で、API キーもそこから取る場合 true。
+  // そのときは API キーとエンドポイントを個別に編集させない（keyEditable = false）。
   const keyFromRoute = modelChanged
     ? candidateModel?.options.find(
         (option) => option.value === candidateModel.selected,
@@ -123,6 +140,8 @@ export function LiveVoiceSettingsCard({
   const nativeHost = status?.nativeHost !== false;
   const shortcut = draft.shortcut ?? status?.shortcut ?? 'Command+E';
 
+  // 【補足】項目ごとの「保存済みの値」を比較用に取り出す。apiKey と endpoint は値そのものを返せない/
+  // 単独では判定できないため、関連する状態をまとめて JSON 文字列化したものを比較キーにする。
   const savedValue = useCallback(
     (key: keyof DaemonLiveSetupUpdate) =>
       key === 'apiKey'
@@ -137,6 +156,9 @@ export function LiveVoiceSettingsCard({
           : status?.[key],
     [savedEndpoint, status],
   );
+  // 【補足】1 項目の編集を下書きに記録する。初めて編集する項目なら、その時点の保存値を baseline に記録する。
+  // 保存値と同じ値に戻した場合は下書きから消す（settles）。
+  // <K extends keyof ...> はジェネリクスで、key と value の型を対応させる（Java の <K extends ...> と同様）。
   const stage = <K extends keyof DaemonLiveSetupUpdate>(
     key: K,
     value: DaemonLiveSetupUpdate[K],
@@ -145,6 +167,8 @@ export function LiveVoiceSettingsCard({
       draftBaseline.current.set(key, savedValue(key));
     // Route status does not expose the saved independent endpoint. An
     // explicitly cleared endpoint must still be sent when leaving a route.
+    // ルート利用中の状態は、保存されている独立エンドポイントを公開しない。ルートから離れるときに
+    // 明示的に空にしたエンドポイントは、それでも送信しなければならない。
     const settles =
       value === undefined ||
       (key !== 'apiKey' &&
@@ -152,6 +176,8 @@ export function LiveVoiceSettingsCard({
         value === (key === 'endpoint' ? savedEndpoint : savedValue(key)));
     // The edit settled back onto the saved value: forget the baseline so a
     // later refresh cannot compare against a value the user never saw.
+    // 編集が保存済みの値に戻った: baseline を忘れる。そうしないと、後の再取得でユーザーが
+    // 見たこともない値と比較されてしまう。
     if (settles) draftBaseline.current.delete(key);
     setDraft((current) => {
       const next = { ...current, [key]: value };
@@ -169,6 +195,14 @@ export function LiveVoiceSettingsCard({
   // the daemon SDK returns a fresh object per fetch, so "genuine" means a
   // changed saved value, not a changed object identity; a 1s install poll
   // returning unchanged data must not converge a draft mid-typing either.
+  // 最新の状態が下書きの値をそのまま保存済みにしているなら、その下書き項目は決着済み（settled）なので、
+  // 項目と衝突判定用の baseline を捨てる。そうしないと、ステージした値に収束した再取得の後も古い baseline が
+  // 残り、その項目を次に編集するとユーザーが見たこともない衝突でブロックされてしまう。
+  // 下書きだけが変わった再描画では決着させてはならない。前後に空白のある下書きが trim すると保存値と
+  // 一致する場合でも、まだ入力途中だからだ。収束させてよいのは状態が本当に変わったときだけである。
+  // デーモン SDK は取得のたびに新しいオブジェクトを返すので、「本当に変わった」とはオブジェクトの同一性ではなく
+  // 保存値が変わったことを意味する。1 秒ごとのインストール状況ポーリングが同じデータを返しても、
+  // 入力途中の下書きを収束させてはならない。
   const lastSettleStatus = useRef<UseLiveVoiceSetupResult['status']>(undefined);
   // A rejected save may still have landed partially on the daemon: its
   // settings writes persist before setEnabled is attempted, and only
@@ -178,6 +212,12 @@ export function LiveVoiceSettingsCard({
   // effect below never converges the apiKey baseline, Save would stay
   // blocked until the whole typed draft is discarded. Held in state (not a
   // ref) so the re-baseline provokes the render that clears the conflict.
+  // 拒否された保存でも、デーモン側には部分的に反映されている可能性がある。設定の書き込みは setEnabled を
+  // 試す前に永続化され、その呼び出しが失敗したときに巻き戻されるのは `enabled` だけだからだ。
+  // 次の状態再取得で、そのリクエストが運んだ項目の baseline を取り直さなければならない。さもないと
+  // カード自身の書き込みが settings.liveSetup.conflict として報告され、しかも下の決着処理は apiKey の
+  // baseline を決して収束させないので、入力した下書き全体を破棄するまで保存がブロックされたままになる。
+  // ref ではなく state に持つのは、baseline の取り直しが衝突表示を消す再描画を引き起こすようにするため。
   const [rebaselineAfterFailedSave, setRebaselineAfterFailedSave] = useState<{
     keys: Set<keyof DaemonLiveSetupUpdate>;
     at: UseLiveVoiceSetupResult['status'];
@@ -203,6 +243,8 @@ export function LiveVoiceSettingsCard({
       if (key === 'endpoint' && status.keySource === 'route') return false;
       // Submit paths trim text fields, so a refresh that converges on the
       // trimmed form of a padded draft has still converged on the saved value.
+      // 送信処理はテキスト項目を trim するので、空白付きの下書きを trim した形に再取得が収束したなら、
+      // それは保存値に収束したと見なせる。
       if (key === 'model' || key === 'voice' || key === 'endpoint') {
         return (
           typeof draftValue === 'string' && draftValue.trim() === status[key]
@@ -221,6 +263,7 @@ export function LiveVoiceSettingsCard({
 
   // Runs only once a refresh actually lands a new status identity after a
   // failed save — never against the pre-refresh values.
+  // 保存失敗の後、再取得で実際に新しい状態オブジェクトが届いたときだけ動く。再取得前の値に対しては決して動かない。
   useEffect(() => {
     if (rebaselineAfterFailedSave === null) return;
     if (!status || status === rebaselineAfterFailedSave.at) return;
@@ -229,6 +272,7 @@ export function LiveVoiceSettingsCard({
     setRebaselineAfterFailedSave(null);
   }, [rebaselineAfterFailedSave, savedValue, status]);
 
+  // 【補足】状態が無くなった（ワークスペース切替やデーモン切断）ら、下書きや確認ダイアログをすべてリセットする。
   useEffect(() => {
     if (!status) {
       setDraft({});
@@ -238,6 +282,8 @@ export function LiveVoiceSettingsCard({
     }
   }, [status]);
 
+  // 【補足】下書きから、実際に保存値と異なる項目だけを集めて送信用の update オブジェクトを組み立てる（毎描画で再計算）。
+  // dirty: 送るべき変更があるか。invalid: モデルや音声を空にしようとしているか。conflict: 衝突があるか。
   const update: DaemonLiveSetupUpdate = {};
   if (enabled !== savedEnabled) update.enabled = enabled;
   if (modelChoices && modelChanged) update.model = model.trim();
@@ -247,6 +293,7 @@ export function LiveVoiceSettingsCard({
     keyEditable &&
     draft.endpoint !== undefined &&
     // Route status exposes its URL, not the saved independent endpoint.
+    // ルート利用中の状態が公開するのはルートの URL であり、保存されている独立エンドポイントではない。
     (endpointDraft.trim() !== savedEndpoint || status?.keySource === 'route')
   ) {
     update.endpoint = endpointDraft.trim();
@@ -266,6 +313,8 @@ export function LiveVoiceSettingsCard({
   // Keys queued for a failed-save re-baseline cannot conflict yet: their
   // baseline predates a write the card itself made, and the refresh that
   // re-anchors them is the one that failed save just triggered.
+  // 失敗した保存の baseline 取り直し待ちの項目は、まだ衝突とは判定しない。その baseline はカード自身が行った
+  // 書き込みより前のもので、それを付け直す再取得は、失敗した保存がたった今起こしたものだからだ。
   const conflict = (
     Object.keys(update) as Array<keyof DaemonLiveSetupUpdate>
   ).some(
@@ -276,6 +325,7 @@ export function LiveVoiceSettingsCard({
 
   // Validate the entire candidate configuration in one daemon request; retain
   // the draft on failure so a rejected field can be corrected and retried.
+  // 候補の設定全体を 1 回のデーモンリクエストで検証する。失敗時は下書きを残し、拒否された項目を直して再試行できるようにする。
   const save = async () => {
     if (busy || !status || !dirty || invalid || conflict) return;
     setSaving(true);
@@ -289,6 +339,10 @@ export function LiveVoiceSettingsCard({
       // `enabled` when that fails, so part of this save may have landed:
       // queue a re-baseline of the keys it carried, then refresh — the card's
       // own write must never be the elsewhere a conflict is reported against.
+      // フックがサニタイズ済みのデーモンエラーをカードに表示する。デーモンはリクエストの書き込みを setEnabled より
+      // 前に適用し、それが失敗したら `enabled` だけを巻き戻すので、この保存の一部は反映されているかもしれない。
+      // そこで、送った項目の baseline 取り直しを予約してから再取得する。カード自身の書き込みが、
+      // 「他所での変更」として衝突扱いされてはならない。
       setRebaselineAfterFailedSave({
         keys: new Set(
           Object.keys(update) as Array<keyof DaemonLiveSetupUpdate>,
@@ -300,6 +354,7 @@ export function LiveVoiceSettingsCard({
       setSaving(false);
     }
   };
+  // 【補足】保存ボタン。ネイティブホスト利用環境で新たに有効化する場合は、先に確認ダイアログ（AlertDialog）を出す。
   const requestSave = () => {
     if (busy || !status || !dirty || invalid || conflict) return;
     if (enabled && !savedEnabled && nativeHost) setConfirmOpen(true);
@@ -312,6 +367,8 @@ export function LiveVoiceSettingsCard({
     }
   };
 
+  // 【補足】ホストのインストールがエラーなら再インストール、そうでなければホストアプリを起動する。
+  // エラーは useLiveVoiceSetup 側で state に入って表示されるので、ここでは握りつぶす。
   const launchOrRetry = () => {
     const operation =
       status?.install.state === 'error'

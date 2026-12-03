@@ -20,6 +20,14 @@ import {
 } from '../realtime/realtime-session.js';
 import { PROACTIVE_SESSION_TOOLS } from '../tools/definitions.js';
 import { LiveSession, type LiveHostControl } from './live-session.js';
+// 【補足】このファイルの役割: PR #11369 レビューで指摘された Proactive（能動通知）ツールの診断まわりの再現テスト。
+// LiveSession（live-session.ts、音声通話 1 本分の司令塔）を実物のまま使い、Realtime 接続と Host（クライアント）だけを
+// モックに差し替えて、「モデルのツール呼び出し → ディスパッチャー → ツール結果（受領 receipt）」の経路を通す。
+// 検証の観点:
+// - 引数エラー時に、汎用メッセージではなくモデルが自己修正できる具体的なヒントがツール結果に入るか（R2-5, R1-29）
+// - 指示文が大きすぎる設定エラーを「設定（configuration）エラー」として正しく分類・表示するか（R1-22）
+// - ツール定義のスキーマのキーと、ディスパッチャーが受け付ける引数キーが一致しているか（R1-23）
+// 【補足】テスト中に作った LiveSession を記録し、afterEach で必ず dispose（タイマー・接続の後始末）する。
 
 const active: LiveSession[] = [];
 
@@ -27,7 +35,13 @@ afterEach(() => {
   for (const session of active.splice(0)) session.dispose();
 });
 
+// 【補足】テスト用の組み立てヘルパー（harness）。openOverride を渡すと Realtime 接続の開設処理を差し替えられる。
+// 戻り値は、セッション本体・モック・観測用配列と、Realtime からのイベントを擬似的に起こす関数群
+// （begin = 応答開始、done = 応答完了、call = モデルのツール呼び出し）。
 function harness(openOverride?: typeof openQwenRealtimeSession) {
+  // 【補足】Host 側（音声の再生や字幕表示を担うクライアント）のモック。`satisfies LiveHostControl` は
+  // 「型に適合するかだけ検査し、変数の型自体は推論結果（vi.fn のモック型）のまま残す」TypeScript の構文。
+  // これにより mock.lastCall などモック固有の API をそのまま使える。実画面キャプチャは禁止して例外にしている。
   const host = {
     setCallState: vi.fn(() => true),
     setCoordinator: vi.fn(() => true),
@@ -42,7 +56,10 @@ function harness(openOverride?: typeof openQwenRealtimeSession) {
       throw new Error('No real capture is allowed in review reproduction.');
     }),
   } satisfies LiveHostControl;
+  // 【補足】モデルへ返したツール結果（submitFunctionOutput の output）を時系列で溜める。検証の主対象。
   const outputs: string[] = [];
+  // 【補足】Realtime セッション（音声 LLM への WebSocket 接続）のモック。closed は決して解決しない Promise で
+  // 「接続が切れない」状態を表す。
   const realtime = {
     callEpoch: 1,
     closed: new Promise<RealtimeCloseInfo>(() => {}),
@@ -66,12 +83,16 @@ function harness(openOverride?: typeof openQwenRealtimeSession) {
     takeTranscriptTail: vi.fn(() => []),
     close: vi.fn(),
   } satisfies QwenRealtimeSession;
+  // 【補足】openRealtime に渡されたイベントコールバックを捕まえておき、begin/done/call から呼んでモデル側の動きを再現する。
   let callbacks: QwenRealtimeCallbacks = {};
   let scheduler: ProactiveScheduler | undefined;
   let nextCallId = 0;
   const log = { write: vi.fn() };
   // Only registry names are used: no backend session or external process runs.
+  // レジストリ上の名前だけを使う。バックエンドのセッションや外部プロセスは一切起動しない。
   const adaptor = { name: 'synthetic-review-backend' } as BackendAdaptor;
+  // 【補足】ここで生成される LiveSession が検証対象の実物。createProactiveScheduler で本物の ProactiveScheduler を作り、
+  // 監視モデル（createMonitor）と映像取得（captureVision）だけをスタブにする。
   const session = new LiveSession({
     host,
     registry: new BackendRegistry([{ adaptor, isDefault: true }]),
@@ -110,6 +131,7 @@ function harness(openOverride?: typeof openQwenRealtimeSession) {
       if (!scheduler) throw new Error('Expected the scheduler to start.');
       return scheduler;
     },
+    // 【補足】通話開始（画面共有を on-demand、1fps で使う設定）。
     start: () =>
       session.start({
         epoch: 1,
@@ -137,6 +159,8 @@ function harness(openOverride?: typeof openQwenRealtimeSession) {
         authority: 'direct',
         status: 'completed',
       }),
+    // 【補足】モデルのツール呼び出し（function call）を擬似的に発生させる。args が文字列ならそのまま渡すので、
+    // 壊れた JSON を送るケースも作れる。callId は呼び出しごとに一意に採番する。
     call: (
       responseId: string,
       name: string,
@@ -154,6 +178,15 @@ function harness(openOverride?: typeof openQwenRealtimeSession) {
 }
 
 describe('PR #11369 proactive diagnostics review reproduction', () => {
+  // 【補足】R2-5: 引数が不正なとき、ツール結果に「どう直せばよいか」のヒントが残ること。
+  // 各行は [ラベル, ツール名, 引数, 期待するヒント（中国語、実行時のメッセージ）]:
+  // - 不正な JSON / JSON がオブジェクトでない → 「有効な JSON」「JSON オブジェクト」を求めるヒント
+  // - 対象指定なし（selector-less）の update で repeat 以外を変えようとした → 「直前に作ったタスクに repeat=true を設定する場合のみ省略可」
+  // - 直前に作ったタスクがないのに対象指定なしで update/cancel → 「target_title か target_title_contains を指定せよ（全停止は all=true）」
+  // - 対象指定なし cancel に余計な引数 → 「対象なしの取消は空の引数オブジェクトを使え」
+  // 汎用の「入力が検証を通らなかった」だけではモデルが自己修正できないため、具体的ヒントを残すことが重要。
+  // どのケースでもタスクは作られない（listTasks() が空）ことも確認する。
+  // 【補足】`as const` で配列をリテラル型の読み取り専用タプルとして固定し、各要素の型を正確に推論させている。
   it.each([
     ['invalid JSON', 'update_proactive_task', '{oops', '有效的 JSON'],
     ['non-object JSON', 'update_proactive_task', '[]', 'JSON 对象'],
@@ -195,6 +228,10 @@ describe('PR #11369 proactive diagnostics review reproduction', () => {
     },
   );
 
+  // 【補足】R1-22: 指示文（instructions）が 100,000 文字を超える場合、WebSocket を作る前にガードで止まり、
+  // そのエラーが kind='configuration'（設定エラー）に分類されること。さらにユーザー向けメッセージが
+  // 「Realtime configuration failed:」となり、到達性（reachability）が blocker='provider_config' で unavailable になること。
+  // ネットワーク障害と誤分類すると、ユーザーに的外れな対処（再接続など）を促してしまうため。
   it('R1-22: classifies the actual oversized-instruction guard as configuration', async () => {
     const createWebSocket = vi.fn(() => {
       throw new Error('Oversized instructions must not create a socket.');
@@ -224,6 +261,9 @@ describe('PR #11369 proactive diagnostics review reproduction', () => {
     );
   });
 
+  // 【補足】R1-29: 作成直後のタスクに対し、対象指定なしで title を変えようとすると失敗し、
+  // その失敗の受領（ツール結果）に「repeat=true のみ可」というルールが書かれていること。ログにも理由が残り、
+  // タスク名は変わらない。続けて target_title を指定すれば改名に成功する（モデルが正しく自己修正できる道筋の確認）。
   it('R1-29: exposes the selector-less-update rule in its failure receipt', async () => {
     const observed = harness();
     await observed.start();
@@ -255,11 +295,15 @@ describe('PR #11369 proactive diagnostics review reproduction', () => {
     expect(failureReceipt).toContain('repeat=true');
   });
 
+  // 【補足】R1-23: モデルに公開しているツール定義（PROACTIVE_SESSION_TOOLS）の全スキーマキー（合計 26 個）を
+  // 値 null で送っても「未知の引数」とされず、逆にスキーマにないキー（extra_review_key）は「未知の引数」として拒否されること。
+  // スキーマとディスパッチャーの許可リストがずれると、正しい呼び出しが拒否されたり不正なキーが素通りしたりする。
   it('R1-23 location 2: accepts all 26 current schema keys and rejects extra keys', async () => {
     const observed = harness();
     await observed.start();
     let properties = 0;
     for (const tool of PROACTIVE_SESSION_TOOLS) {
+      // 【補足】parameters['properties'] は unknown 扱いのため、Record<string, unknown>（Java の Map<String, Object> 相当）へ型アサーションしている。
       const schema = tool.function.parameters['properties'] as Record<
         string,
         unknown

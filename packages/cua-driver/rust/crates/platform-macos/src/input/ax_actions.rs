@@ -2,15 +2,28 @@
 //!
 //! インデックスで指定した要素のクリックや対話操作では、AX アクションの実行を優先する。
 
+// 【補足】このファイルの役割: macOS のアクセシビリティ API（AX）を使い、座標クリックではなく
+// 「要素に対する意味上の操作」（AXPress などのアクション実行、選択・フォーカス・値の設定）を行う。
+// エージェントが UI ツリーのインデックスで要素を指定した場合、まずこの経路を使う（座標がずれない・
+// 前面に出さなくてよいため）。主な呼び出し元は tools/click.rs（クリック・選択）、
+// document_edit.rs（focus_element / is_element_focused）、input/mod.rs が perform_ax_action を再公開。
+// 【補足】element_ptr: usize は AXUIElementRef（C ポインタ）を整数として受け渡したもの。
+// キャッシュ（ax/cache.rs 等）に保持された要素を指し、呼び出し側が有効性を保証する。
+
 use crate::ax::bindings::*;
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 
+// 【補足】選択可能なコンテナを探して親方向へたどる最大段数。無限ループや深すぎる探索を防ぐ上限。
 const MAX_SELECTION_ANCESTORS: usize = 8;
 
 fn is_selectable_container_role(role: &str) -> bool {
     matches!(role, "AXRow" | "AXCell" | "AXListItem" | "AXImage")
 }
 
+// 【補足】AXSelected 書き込みの結果を 3 通りに分類する。
+// - 属性が未対応 → Ok(None): 呼び出し元はポインター（座標クリック）での代替を試してよい。
+// - 成功かつ読み戻しで true → Ok(Some(role)): 選択成功。
+// - それ以外（成否不明）→ Err: 二重操作を避けるため代替も行わず、LLM に再観察を促す。
 fn selection_write_result(
     role: String,
     status: AXError,
@@ -60,6 +73,9 @@ fn selection_write_result(
 /// ポインターによる代替操作を許すのは、選択を書き込んでいないか、その属性が未対応の
 /// 場合だけ。書き込み成否が不明なら、祖先の探索も呼び出し元の代替経路もそこで止める。
 pub fn select_nearest_container(element_ptr: usize) -> anyhow::Result<Option<String>> {
+    // 【補足】owns_current は「current を自分で取得した（CFRelease する責任がある）か」。
+    // 最初の要素は呼び出し元の所有物なので解放せず、AXParent で得た親は解放する。
+    // Core Foundation の参照カウントを手動管理するための旗で、以下の 3 関数で共通のパターン。
     let mut current = element_ptr as AXUIElementRef;
     let mut owns_current = false;
 
@@ -162,6 +178,9 @@ pub struct SelectionReadback {
     previously_selected_peers: Vec<AXUIElementRef>,
 }
 
+// 【補足】observe() は (対象が選択されているか, 以前選択されていた兄弟要素が全て選択を維持しているか)
+// を返す。peer_model_observed が false（親の子一覧に対象が見つからなかった）なら、
+// 兄弟の維持は証明できないので常に false とする。
 impl SelectionReadback {
     pub fn role(&self) -> &str {
         &self.role
@@ -178,6 +197,7 @@ impl SelectionReadback {
     }
 }
 
+// 【補足】保持していた対象・兄弟要素の参照を解放する（CFRetain / copy で取得した分）。
 impl Drop for SelectionReadback {
     fn drop(&mut self) {
         unsafe {
@@ -250,6 +270,8 @@ pub fn capture_nearest_container_selection(element_ptr: usize) -> Option<Selecti
     None
 }
 
+// 【補足】AXEnabled が明示的に false のときだけ拒否する（None=報告なし は許可）。
+// エラーメッセージは LLM が読むので、前面配送や bring_to_front という次の手を示している。
 fn ensure_ax_enabled(enabled: Option<bool>, action: &str) -> anyhow::Result<()> {
     if enabled == Some(false) {
         anyhow::bail!(
@@ -291,6 +313,8 @@ pub fn perform_ax_action(element_ptr: usize, action: &str) -> anyhow::Result<()>
     }
 }
 
+// 【補足】ツール引数のアクション名（小文字の別名を含む）を AX のアクション名に変換する。
+// 未知の名前は AXPress（既定のクリック相当）に倒す。
 fn map_action(action: &str) -> &'static str {
     match action.to_lowercase().as_str() {
         "press" | "click" => "AXPress",
@@ -307,6 +331,8 @@ fn map_action(action: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    // 【補足】書き込み成否が不明なケース（読み戻し false/取得不可、各種 AX エラー）はすべて Err になり、
+    // ポインターでの代替操作に進まないことを確認する（二重選択・誤操作の防止）。
     #[test]
     fn uncertain_selection_write_cannot_reach_a_pointer_alternative() {
         for (status, selected) in [
@@ -327,6 +353,7 @@ mod tests {
         }
     }
 
+    // 【補足】確認済み成功（Some(role)）と未対応（None=代替可）が区別されることを確認する。
     #[test]
     fn confirmed_and_unsupported_selection_writes_keep_distinct_outcomes() {
         assert_eq!(
@@ -340,6 +367,7 @@ mod tests {
         );
     }
 
+    // 【補足】無効な要素は実行前に拒否され、メッセージに次の手（foreground 配送 / bring_to_front）が含まれること。
     #[test]
     fn disabled_elements_are_refused_before_dispatch() {
         let error = ensure_ax_enabled(Some(false), "AXPick").unwrap_err();
@@ -349,12 +377,14 @@ mod tests {
         assert!(message.contains("bring_to_front"));
     }
 
+    // 【補足】有効、または AXEnabled を報告しない要素は許可されること。
     #[test]
     fn enabled_or_unreported_state_is_allowed() {
         assert!(ensure_ax_enabled(Some(true), "AXPress").is_ok());
         assert!(ensure_ax_enabled(None, "AXPress").is_ok());
     }
 
+    // 【補足】選択の代替経路が対象とするロールが、行・セル・リスト項目・画像に限られることを確認する。
     #[test]
     fn selection_fallback_is_limited_to_collection_item_roles() {
         for role in ["AXRow", "AXCell", "AXListItem", "AXImage"] {

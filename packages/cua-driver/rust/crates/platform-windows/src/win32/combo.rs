@@ -37,6 +37,15 @@
 //!
 //! これらのコントロールクラスでは、文字列メッセージ（`CB_FINDSTRINGEXACT`、
 //! `CB_GETLBTEXT`、`EM_REPLACESEL`、`WM_GETTEXT`）のプロセス間の受け渡しを OS が処理する。
+//!
+//! 【補足】このファイルの役割: AI エージェントが「このコンボボックスに値 X を設定して」と
+//! 指示したとき、Windows のネイティブ COMBOBOX に対して正しく値を反映させるための専用処理。
+//! - 呼び出し元: `tools/impl_.rs` の set_value ツール実装。UIA 要素のネイティブウィンドウハンドルを
+//!   `combo_for_window` に渡し、コンボなら `set_value` → `write_verified` で結果を検証する。
+//!   コンボでなければ通常の UIA ValuePattern 経路に進む。
+//! - Win32 の「メッセージ」は、ウィンドウ（コントロール）に対する Java のメソッド呼び出しに近いもので、
+//!   `SendMessageTimeoutW` で番号（CB_SETCURSEL など）と引数 2 つ（wParam/lParam）を送る。
+//! - 別プロセスのアプリを操作するので、相手がハングしても止まらないようタイムアウト付きで送る。
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -45,6 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, SMTO_ABORTIFHUNG,
 };
 
+// 【補足】以下は Win32 SDK のヘッダー（winuser.h）で定義されているメッセージ番号・通知コード・
+// スタイルビット。windows クレートに無い／型が合わないものをここで直接定義している。
 const CB_ERR: isize = -1;
 const CB_GETCOUNT: u32 = 0x0146;
 const CB_GETCURSEL: u32 = 0x0147;
@@ -164,6 +175,8 @@ pub fn write_verified(write: &ComboWrite, value: &str) -> bool {
     }
 }
 
+// 【補足】以下は内部ヘルパー。ウィンドウハンドルは呼び出し元とのやり取りを簡単にするため
+// isize（整数）で受け渡し、Win32 API を呼ぶ直前に HWND 型へ変換している。
 fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut _)
 }
@@ -174,6 +187,9 @@ fn class_name(raw: isize) -> String {
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
+// 【補足】SendMessageTimeoutW のラッパー。相手のアプリが応答しない（ハング中、またはタイムアウト）
+// 場合は None、成功すればメッセージの戻り値を Some で返す。SMTO_ABORTIFHUNG により、
+// ハング中と判定されたウィンドウには待たずに失敗する。
 fn send(raw: isize, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
     let mut result = 0usize;
     let ok = unsafe {
@@ -190,6 +206,8 @@ fn send(raw: isize, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
     (ok.0 != 0).then_some(result as isize)
 }
 
+// 【補足】Rust の文字列（UTF-8）を Win32 API が受け付ける NUL 終端の UTF-16 配列に変換する。
+// 戻り値の Vec が生きている間だけ、そのポインタ（as_ptr）を API に渡してよい。
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -227,6 +245,8 @@ fn options(combo: isize) -> Vec<String> {
         .collect()
 }
 
+// 【補足】編集可能コンボの内部にある子ウィンドウ「Edit」（テキスト入力欄）を探す。
+// 見つからなければ None（ドロップダウンリスト型など）。
 fn edit_child(combo: isize) -> Option<isize> {
     let class = wide("Edit");
     unsafe {
@@ -295,6 +315,18 @@ pub fn combo_for_window(raw: isize) -> Option<Combo> {
 ///
 /// モジュールの説明に従い、コンボの選択肢から `value` を
 /// 選ぶか、編集可能なら入力してアプリに通知する。
+///
+/// 【補足】処理の流れ:
+/// 1. `CB_FINDSTRINGEXACT` で `value` と一致する選択肢の添字を探す（wParam=usize::MAX は「先頭から全体を検索」の意味。
+///    Win32 の仕様上、大文字小文字は区別しない）。
+/// 2. 編集不可（ドロップダウンリスト）の場合: 選択肢が無ければ `NoSuchOption`（候補一覧付き）を返す。
+///    あれば、既に選択中でない限り `CB_SETCURSEL` で選び、親へ CBN_SELENDOK → CBN_SELCHANGE を通知する。
+/// 3. 編集可能の場合: 現在のテキストが同じなら何もしない。違えば Edit 子に入力相当の置換を行う
+///    （Edit 子が無い場合は WM_SETTEXT＋手動通知）。一致する選択肢があれば選択状態も合わせる。
+/// 4. 最後にテキストと選択添字を読み戻して `Applied` に詰める。成否の判定は呼び出し元が
+///    `write_verified` で行う。
+/// `anyhow::Result` は「任意のエラーを包めるResult型」で、Java の `throws Exception` に近い使い方。
+/// `?` 演算子はエラーなら即座に呼び出し元へ返す（例外の再送出に相当）。
 pub fn set_value(combo: Combo, value: &str) -> anyhow::Result<ComboWrite> {
     let text = wide(value);
     let found = send(
@@ -367,6 +399,8 @@ pub fn set_value(combo: Combo, value: &str) -> anyhow::Result<ComboWrite> {
 mod tests {
     use super::*;
 
+    // 【補足】以下のテストは Win32 API を呼ばない純粋関数だけを検証する（どの OS の CI でも実行可能）。
+    // クラス名判定: WinForms のサブクラス名は含み、通知仕様の異なる ComboBoxEx32 や内部リストは除外されること。
     #[test]
     fn combo_classes_include_subclasses_but_not_ex_or_list() {
         assert!(is_combo_class("ComboBox"));
@@ -378,21 +412,26 @@ mod tests {
         assert!(!is_combo_class("Edit"));
     }
 
+    // 【補足】スタイル値の下位 2 ビットで編集可否を正しく判定できること（0x3=DROPDOWNLIST は編集不可）。
     #[test]
     fn style_bits_tell_editable_from_drop_down_list() {
         // Styles observed on WinForms combos (WS_* bits plus CBS_*).
         // WinForms のコンボで観測したスタイル（WS_* ビットと CBS_* の組み合わせ）。
         assert!(!style_is_editable(0x5601_0243));
         assert!(style_is_editable(0x5601_0242));
-        assert!(style_is_editable(0x1)); // CBS_SIMPLE
+        assert!(style_is_editable(0x1)); // CBS_SIMPLE （単純形式。一覧と編集欄を常に表示する編集可能コンボ）
     }
 
+    // 【補足】WM_COMMAND の wParam が「下位 16 ビット=コントロール ID、上位 16 ビット=通知コード」に
+    // 詰められること。ID が 16 ビットを超える場合（66056）も下位 16 ビットに切り詰められることを確認。
     #[test]
     fn command_wparam_packs_id_and_code() {
         assert_eq!(command_wparam(66056, 1), (66056 & 0xFFFF) | (1 << 16));
         assert_eq!(command_wparam(1001, 9), 1001 | (9 << 16));
     }
 
+    // 【補足】書き込み検証のルール: 選択肢一致なら添字の一致だけを見る（"blue" と "Blue" の表記差は許容）、
+    // 自由入力ならテキスト完全一致を要求し、NoSuchOption は常に失敗扱いになること。
     #[test]
     fn verification_needs_the_selected_index_or_the_text() {
         let applied = |selected, text: Option<&str>, index| ComboWrite::Applied {

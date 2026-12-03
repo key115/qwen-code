@@ -21,6 +21,21 @@ import {
   type InteractiveCompletedToolCall,
 } from './interactive-mod-tool-scheduler.js';
 
+// 【補足】このファイルの役割: InteractiveModToolScheduler（./interactive-mod-tool-scheduler.ts）の単体テスト。
+// このスケジューラは core の CoreToolScheduler（ツールの実行・承認・キャンセルを管理）を包み、Mod の
+// tool.call ミドルウェアがあるときだけ、LLM が要求したツール呼び出し（論理的な呼び出し）を Mod に通す。
+// Mod は next() を呼ぶたびに本物のツールを 1 回実行（native attempt＝実試行）でき、結果を書き換えたり、
+// 実行せずに拒否（deny）・合成結果（synthetic result）を返したりできる。
+// 呼び出し元: packages/cli/src/ui/hooks/useReactToolScheduler.ts、ui/opentui/live-session.ts など。
+//
+// 【補足】モックの方針:
+// - getInteractiveModSession を差し替え、Mod セッション（起動完了 ready、ミドルウェア toolCall、
+//   セッション世代の AbortSignal）を自由に設定できるようにする
+// - CoreToolScheduler を偽クラスに置き換え、schedule() の呼び出しを mocks.schedule に流す。
+//   第 1 引数 options は「どの CoreToolScheduler インスタンス（の設定）か」を見分けるのに使う
+//   （実試行ごとに使い捨てのインスタンスが作られることの検証に使う）
+// importOriginal で本物のモジュールを読み、CoreToolScheduler 以外はそのまま使う（部分モック）。
+
 const mocks = vi.hoisted(() => ({ session: vi.fn(), schedule: vi.fn() }));
 vi.mock('./interactive-mod-session.js', () => ({
   getInteractiveModSession: mocks.session,
@@ -48,6 +63,8 @@ vi.mock(
   },
 );
 
+// 【補足】外から resolve/reject できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+// 「起動完了」「実ツールの完了」「Mod の後処理完了」などのタイミングをテスト側で制御するのに使う。
 function deferred() {
   let resolve!: () => void;
   let reject!: (error: unknown) => void;
@@ -58,6 +75,12 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+// 【補足】テストの共通準備。middleware は Mod の tool.call ミドルウェア（無ければ Mod を通さない）、
+// ready は Mod セッションの起動完了を表す Promise。戻り値の各モック:
+// - complete: 論理的な呼び出しがすべて完了したときのコールバック（モデルへ結果を返す続きの処理）
+// - update: 表示用のツール呼び出し一覧の更新コールバック
+// - observe: 実試行 1 回ごとの観察コールバック（interactive-mod-tool-observer.ts の役割）
+// - finish: 偽の CoreToolScheduler で、渡されたリクエストを「成功（output = file_path）」として完了させる関数
 function setup(middleware?: ModToolCall, ready = Promise.resolve()) {
   const generation = new AbortController();
   mocks.session.mockReturnValue({
@@ -140,6 +163,8 @@ function setup(middleware?: ModToolCall, ready = Promise.resolve()) {
   };
 }
 const signal = () => new AbortController().signal;
+// 【補足】next() の第 3 引数として渡す検査関数。実試行の判定（verdict）をそのまま通すだけのもの。
+// 型は「ModToolCall の第 2 引数（next）の第 3 引数」を Parameters<> で取り出している（型の再利用）。
 const check: Parameters<Parameters<ModToolCall>[1]>[2] = async (
   _input,
   verdict,
@@ -147,6 +172,9 @@ const check: Parameters<Parameters<ModToolCall>[1]>[2] = async (
 beforeEach(() => vi.resetAllMocks());
 
 describe('interactive Mod logical scheduler', () => {
+  // 【補足】Mod が実ツールを呼ばずに拒否（deny）または合成結果を返した場合、本物のスケジューラは呼ばれず、
+  // 観察も行われない。完了通知は 1 回で、実行されていないので executionStatus は 'not_started'、
+  // tool / invocation（実ツールの実体）を勝手に作らないこと。
   it.each([false, true])(
     'settles synthetic/deny without inventing invocation (deny=%s)',
     async (deny) => {
@@ -164,6 +192,10 @@ describe('interactive Mod logical scheduler', () => {
       expect(call.invocation).toBeUndefined();
     },
   );
+  // 【補足】完了通知（complete）が出るまでに、次の 3 段階をすべて待つこと:
+  // 1. Mod セッションの起動完了（ready）まで実ツールを始めない
+  // 2. 実ツールが完了したら観察（observe）するが、まだ complete しない（表示は 'scheduled' のまま）
+  // 3. Mod のミドルウェアが next() の後の処理を終えて戻った（unwind）ところで、初めて complete する
   it('waits for ready, real completion and Mod unwind', async () => {
     const startup = deferred();
     const native = deferred();
@@ -190,6 +222,9 @@ describe('interactive Mod logical scheduler', () => {
     await run;
     expect(test.complete).toHaveBeenCalledOnce();
   });
+  // 【補足】Mod が next() を 2 回呼んで（A と B）1 回目の結果を採用した場合でも、実試行は 2 回とも観察する
+  // （B のファイル書き込み等の副作用は実際に起きているため）。実試行ごとに別の CoreToolScheduler を使い、
+  // モデルに返す結果は Mod が選んだ A になる。
   it('observes every attempt even when selecting an earlier result', async () => {
     const test = setup(async (input, next, active) => {
       const first = await next(input, active, check);
@@ -210,6 +245,8 @@ describe('interactive Mod logical scheduler', () => {
         .functionResponse?.response,
     ).toEqual({ output: 'A' });
   });
+  // 【補足】Mod セッションの起動待ちの間にターンが中断（abort）されるか、起動に失敗（reject）した場合、
+  // 実ツールは呼ばずに、それぞれ 'cancelled' / 'error' として完了させる（UI が待ちっぱなしにならないように）。
   it.each(['abort', 'reject'])(
     'settles pending startup on %s',
     async (kind) => {
@@ -228,6 +265,8 @@ describe('interactive Mod logical scheduler', () => {
       );
     },
   );
+  // 【補足】Mod のミドルウェアは 1 件ずつ順番に処理される。1 件目の処理中に待ち行列に入った 2 件目が
+  // キャンセルされたら、2 件目のミドルウェアは起動せずに 'cancelled' として片付けること。
   it('drains a queued cancellation without starting its middleware', async () => {
     const unwind = deferred();
     let count = 0;
@@ -250,6 +289,12 @@ describe('interactive Mod logical scheduler', () => {
     expect(test.complete.mock.calls[1][0][0].status).toBe('cancelled');
   });
 
+  // 【補足】ミドルウェア側で順番待ちの行列（toolQueue）を作っている Mod の場合。1 件目の実試行がいつまでも
+  // 終わらないまま、そのターンが中断され、実試行も放棄（abandoned シグナル）されたとき:
+  // - 放棄された実試行の完了を待たずに行列を解放し、2 件目（callId: 'second'）が先に完了できること
+  // - 放棄された 1 件目が後から終わっても、完了通知や観察は行わないこと
+  // - 最終的に表示一覧は空になること
+  // これが無いと、止まった 1 件目のせいで後続のツール呼び出しがすべて詰まってしまう。
   it('releases the middleware queue before an abandoned native attempt returns', async () => {
     const unwind = deferred();
     const started = deferred();
@@ -311,6 +356,10 @@ describe('interactive Mod logical scheduler', () => {
     expect(test.update.mock.lastCall?.[0]).toEqual([]);
   });
 
+  // 【補足】Mod セッションの世代（generation）が中断された場合（例: Mod の再読み込みでセッションが置き換わる）:
+  // - 表示一覧はすぐに空にする
+  // - ただし実行中の実ツールの後始末（drained）が終わるまでは schedule() を終わらせない
+  // - 終わったら世代の中断理由で reject し、新しいセッションには完了通知も観察も届けない
   it('waits for old native cleanup but never delivers to a replacement session', async () => {
     const drained = deferred();
     const test = setup(async (input, next, active) =>
@@ -341,6 +390,10 @@ describe('interactive Mod logical scheduler', () => {
     expect(test.complete).not.toHaveBeenCalled();
     expect(test.observe).not.toHaveBeenCalled();
   });
+  // 【補足】フックの実行主体（hook execution owner。どのランタイム/セッション/エージェントのフックか）は
+  // AsyncLocalStorage のような非同期コンテキストで受け渡される。Mod のミドルウェアがワーカー側の
+  // AsyncResource のスコープ（別の非同期コンテキスト）に移ってから next() を呼んでも、実ツールを動かす
+  // 境界では、schedule() 呼び出し時に捕捉した owner に入り直していること（フックが正しい主体で動くため）。
   it('re-enters the captured hook owner at the native boundary after a worker-context hop', async () => {
     const hostOperation = new AsyncResource('Mod worker host operation');
     const owner = Object.freeze({
@@ -370,6 +423,8 @@ describe('interactive Mod logical scheduler', () => {
     }
   });
 
+  // 【補足】観察コールバック（メモリ再読込など）が失敗しても、実ツールが成功したという事実
+  // （executionStatus: 'success'）は失わずにモデルへ返すこと。
   it('retains real execution facts if a physical observer fails', async () => {
     const test = setup(async (input, next, active) =>
       next(input, active, check),
@@ -382,6 +437,8 @@ describe('interactive Mod logical scheduler', () => {
     );
   });
 
+  // 【補足】完了通知（モデルへの続きの送信）を待つ前に表示一覧を空にすること。
+  // 先に空にしないと、モデルの応答が終わるまで完了済みのツールが「実行中」のように表示され続ける。
   it('clears the display before awaiting the model continuation callback', async () => {
     const continuation = deferred();
     const test = setup(async () => ({ result: { output: 'synthetic' } }));
@@ -395,6 +452,9 @@ describe('interactive Mod logical scheduler', () => {
     await run;
   });
 
+  // 【補足】Mod を通さない経路（ミドルウェアが無い＝コマンドだけの Mod、クライアント起点の呼び出し、
+  // Mods が無効）では、従来どおり 1 つの CoreToolScheduler を共有して直接実行し、観察も行わないこと
+  // （観察は通常の完了処理側で行われるため、ここで行うと二重になる）。
   it('preserves one native scheduler for command-only, client and disabled paths', async () => {
     const test = setup();
     await test.scheduler.schedule(test.request, signal());

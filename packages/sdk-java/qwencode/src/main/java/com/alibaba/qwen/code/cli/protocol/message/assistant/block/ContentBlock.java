@@ -1,5 +1,10 @@
 package com.alibaba.qwen.code.cli.protocol.message.assistant.block;
 
+// 【補足】このファイルの役割: アシスタント応答の content 配列に入る各要素（ブロック）の抽象基底クラス。
+// JSON の "type" 値（text / thinking / tool_use / tool_result）に応じて、fastjson2 が
+// seeAlso に列挙したサブクラス（TextBlock など）を自動的に選んでデシリアライズする（多態デシリアライズ）。
+// 型パラメータ <C> は getContentOfAssistant() が返すコンテンツの型（Java のジェネリクスと同じ）。
+
 import java.util.List;
 
 import com.alibaba.fastjson2.JSON;
@@ -42,7 +47,7 @@ public abstract class ContentBlock<C> implements AssistantContent<C> {
      */
     protected String messageId;
 
-    /** {@inheritDoc} */
+    /** {@inheritDoc} （親クラス/インターフェースの説明を継承する） */
     @Override
     public String getType() {
         return type;
@@ -90,7 +95,7 @@ public abstract class ContentBlock<C> implements AssistantContent<C> {
         this.annotations = annotations;
     }
 
-    /** {@inheritDoc} */
+    /** {@inheritDoc} （親クラス/インターフェースの説明を継承する） */
     @Override
     public String getMessageId() {
         return messageId;

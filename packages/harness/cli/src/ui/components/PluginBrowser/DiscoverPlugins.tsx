@@ -18,7 +18,18 @@
  * - Enter opens plugin details (scope selection, install, homepage links)
  * - Esc returns from details to list (or closes dialog from list)
  */
-// 主な機能
+// プラグイン画面（PluginBrowser）の「Discover（探す）」タブの中身。
+// 設定済みのマーケットプレイスから入手可能なプラグインをすべて読み込み、インストール済みのものと
+// ポリシーでブロックされたものを除いて、検索とキーボード操作ができる一覧として表示する。
+// 主な機能:
+// - 名前・説明・マーケットプレイス名での検索/絞り込み
+// - 利用可能ならインストール数（人気順）で並べる
+// - Enter でプラグイン詳細を開く（スコープ選択、インストール、ホームページへのリンク）
+// - Esc で詳細から一覧へ戻る（一覧ではダイアログを閉じる）
+// 【注意: 実装との差異】現在の実装は人気順ではなく名前のアルファベット順（localeCompare）で並べている。
+// 【補足】呼び出し元: PluginSettings.tsx のタブ切り替え。/plugins install <name> で開かれた場合は
+// targetPlugin が渡され、読み込み完了後に直接その詳細画面を開く。
+// 画面遷移: list（一覧）→ Enter → detail（詳細）→ インストール選択 → installing（処理中）→ list
 
 import type React from 'react';
 import { useState, useCallback, useMemo, useEffect } from 'react';
@@ -51,12 +62,14 @@ import type { z } from 'zod';
 import { getPluginBrowserCwd } from './pluginBrowserCwd.js';
 import { usePluginManager } from './usePluginManager.js';
 
+// 【補足】z.infer は zod（実行時バリデーションライブラリ）のスキーマ定義から TypeScript の型を自動生成する。
+// スキーマと型を二重に書かずに済む（Java で言えば Bean Validation の定義から DTO 型を導くイメージ）。
 type PluginMarketplaceEntry = z.infer<typeof PluginMarketplaceEntrySchema>;
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-// 定数
+// 定数の定義（一覧に一度に表示する最大件数など）
 
 const MAX_ITEMS_TO_SHOW = 8;
 const noop = () => {};
@@ -64,7 +77,7 @@ const noop = () => {};
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
-// 型
+// 型の定義
 
 export interface InstallablePlugin {
   entry: PluginMarketplaceEntry;
@@ -102,6 +115,8 @@ interface DetailMenuItem {
   disabled?: boolean;
 }
 
+// 【補足】詳細画面のメニュー行を組み立てる。未インストールなら 3 つのスコープへのインストール行、
+// ホームページ・リポジトリがあればそのリンク行、最後に「戻る」行を並べる。
 function buildDetailMenuItems(plugin: InstallablePlugin): DetailMenuItem[] {
   const items: DetailMenuItem[] = [];
 
@@ -201,6 +216,8 @@ export function DiscoverPlugins({
     useState<InstallablePlugin | null>(null);
   const [detailMenuIndex, setDetailMenuIndex] = useState(0);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  // 【補足】ブロック対象のマーケットプレイス名の集合（設定値 + 組み込みのポリシーを合成したもの）。
+  // Set にしておくと has() で高速に判定できる。名前は小文字で比較する。
   const blockedMarketplaceSet = useMemo(
     () =>
       new Set(
@@ -214,6 +231,13 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // すべてのマーケットプレイスのプラグインを読み込む。
 
+  // 【補足】読み込み手順:
+  //   1. 既知のマーケットプレイス設定を読み、ブロック対象を除く（なければ空一覧で終了）
+  //   2. 各マーケットプレイスのプラグイン一覧を順に取得する（失敗した名前は failures に記録して続行）
+  //   3. 現在のプロジェクト（cwd）でインストール済みのものを除き、名前順に並べる
+  //   4. 一部失敗なら警告メッセージ、全滅かつ候補 0 件ならエラー画面にする
+  //   5. targetPlugin 指定があれば詳細画面を直接開く
+  // cancelled フラグは、読み込み中に画面が閉じられた/依存値が変わった場合に古い結果で setState しないため。
   useEffect(() => {
     let cancelled = false;
 
@@ -319,6 +343,8 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // 一覧パネル用の SettingsDialogItem に変換する。
 
+  // 【補足】共通の一覧部品 SettingsListPanel が要求する形式に変換する。右側には
+  // 「マーケットプレイス名 · v1.2.3」を表示する。`'string' as const` はリテラル型として固定する指定。
   const pluginItems: SettingsDialogItem[] = useMemo(
     () =>
       availablePlugins.map((plugin) => {
@@ -370,6 +396,11 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // インストール操作
 
+  // 【補足】1 件インストールの流れ:
+  //   1. installing 画面に切り替え、core の installPluginForCommand で実際にインストール（失敗なら詳細画面に戻す）
+  //   2. config.reloadPlugins() でディスクから読み直し、インストール済みタブに反映させる（失敗しても警告のみ）
+  //   3. 親へ onPluginsChanged で通知し、この一覧から該当プラグインを除いて一覧画面に戻る
+  // 実際に AI セッションで使えるようになるには /plugins reload が必要な旨をメッセージで案内する。
   const handleSingleInstall = useCallback(
     async (plugin: InstallablePlugin, scope: 'user' | 'project' | 'local') => {
       setViewMode('installing');
@@ -420,6 +451,8 @@ export function DiscoverPlugins({
     [onPluginsChanged, config, settings],
   );
 
+  // 【補足】一覧で Enter が押されたら詳細を開く。true を返すと「このキーは処理済み」となり、
+  // SettingsListPanel 側の既定処理は行われない。
   const handleListKeyPress = useCallback(
     (key: Key, currentItem: SettingsDialogItem | undefined): boolean => {
       if (keyMatchers[Command.RETURN](key) && currentItem) {
@@ -434,7 +467,7 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // Detail view
   // ---------------------------------------------------------------------------
-  // 詳細画面
+  // 詳細画面の処理
 
   const detailMenuItems = useMemo(
     () => (selectedPlugin ? buildDetailMenuItems(selectedPlugin) : []),
@@ -477,6 +510,9 @@ export function DiscoverPlugins({
 
   // Detail view keyboard handling
   // 詳細画面のキー入力処理
+  // 【補足】キー操作は ActionHandlerRegistry に「アクション名 → 処理」の形で登録する仕組み。
+  // 第 3 引数 viewMode === 'detail' のときだけ有効になるので、一覧表示中は登録されない。
+  // ホームページ等を開く openBrowserSecurely は URL を安全に検証してからブラウザを起動する。
   const detailActionHandlers = useMemo(
     () => ({
       'dialog:navigate:up': () => {
@@ -511,7 +547,7 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------------
-  // 描画
+  // 描画の処理（状態ごとに画面を切り替える）
 
   // Loading state
   // 読み込み中の表示
@@ -580,7 +616,9 @@ export function DiscoverPlugins({
   }
 
   // --- Detail View ---
-  // 詳細画面
+  // 詳細画面の表示
+  // 【補足】下の JSX 内コメントの訳: Plugin info = プラグイン情報の行、Trust warning = 信頼性の警告バナー、
+  // Menu options = インストール等のメニュー行。
   if (viewMode === 'detail' && selectedPlugin) {
     const entry = selectedPlugin.entry;
     return (
@@ -592,7 +630,7 @@ export function DiscoverPlugins({
           {entry.version && <Text dimColor> v{entry.version}</Text>}
         </Box>
 
-        {/* Plugin info（プラグイン情報） */}
+        {/* Plugin info */}
         <DetailRow label="Marketplace" value={selectedPlugin.marketplaceName} />
         {entry.description && (
           <DetailRow label="Description" value={entry.description} />
@@ -613,7 +651,7 @@ export function DiscoverPlugins({
           <DetailRow label="Tags" value={entry.tags.join(', ')} />
         )}
 
-        {/* Trust warning（プラグインを信頼してよいかを確認する警告） */}
+        {/* Trust warning */}
         <Box marginY={1}>
           <PluginTrustWarning
             pluginName={entry.name}
@@ -621,7 +659,7 @@ export function DiscoverPlugins({
           />
         </Box>
 
-        {/* Menu options（メニューの選択肢） */}
+        {/* Menu options */}
         {detailMenuItems.map((item, idx) => {
           const isActive = idx === detailMenuIndex;
           const prefix = isActive ? '❯ ' : '  ';
@@ -652,7 +690,8 @@ export function DiscoverPlugins({
   }
 
   // --- List View ---
-  // --- 一覧表示 ---
+  // --- 一覧の表示 ---
+  // 【補足】一覧は読み取り専用（readOnly）の SettingsListPanel を流用する。値の編集系コールバックは noop（何もしない関数）。
   return (
     <Box flexDirection="column">
       <SettingsListPanel

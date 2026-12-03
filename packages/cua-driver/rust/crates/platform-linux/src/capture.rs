@@ -33,6 +33,21 @@
 //! 呼んで `OwnedFd` を得る。FD をマップし、`shm_get_image(..., seg, 0).reply()` で
 //! マップ領域へ書き込む。置換時または破棄時に `shm_detach(seg)` を呼ぶ。
 
+// 【補足】このファイルの役割:
+// AI エージェントが「画面を見る」ためのスクリーンショット取得を Linux（X11）で行う。
+// - 主な呼び出し元: platform-linux/src/tools/impl_.rs の GetWindowStateTool（ウィンドウ単位、
+//   screenshot_window_bytes）と GetDesktopStateTool（画面全体、screenshot_display_bytes）、
+//   platform-linux/src/recording_hooks.rs（操作録画時のフレーム取得）。
+// - 取得した画像は PNG バイト列で返し、LLM に送る前に resize_png_if_needed で縮小される。
+// 【補足】用語:
+// - X11: Linux の伝統的なウィンドウシステム。アプリ（クライアント）と X サーバーがソケットで通信する。
+//   DISPLAY 環境変数（例 ":0"）で接続先サーバーを選ぶ。XID はウィンドウの識別番号。
+// - MIT-SHM: X サーバーとクライアントが共有メモリ（Shared Memory）で画像を受け渡す拡張。
+//   ソケット経由でピクセルを転送する通常の XGetImage より高速。
+// - ZPixmap: ピクセルを行ごとに詰めて並べた画像形式。1 行の長さ（stride）には行末パディングが入る。
+// - Visual: ピクセル値をどう色に解釈するかの定義（RGB マスクや TrueColor/DirectColor などのクラス）。
+// 【補足】接続（セッション）はグローバルな Mutex 付き静的変数にキャッシュし、毎回の接続コストを避けている。
+
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use std::io::Read;
@@ -56,6 +71,7 @@ const MAX_CAPTURE_BYTES: usize = 1 << 30;
 /// MIT-SHM の初期化または拡張機能の検査に失敗したら、この待機時間が経過するまで
 /// 同じ DISPLAY を調べ直さない。要求やキャプチャー自体の失敗には適用しない。
 const XSHM_INIT_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+// 【補足】ImageMagick の import コマンドの実行時間上限。超えたら強制終了する（capture_import_target 参照）。
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Capture a window by X11 XID. Returns raw PNG bytes.
@@ -121,10 +137,20 @@ fn capture_window_with_backends(
     ))
 }
 
+// 【補足】最後の手段: ImageMagick の import コマンドでウィンドウを PNG 化する。
 fn capture_via_import(xid: u64) -> Result<Vec<u8>> {
     capture_import_target(&xid.to_string())
 }
 
+// 【補足】`import -window <target> png:-` を子プロセスとして起動し、標準出力の PNG を受け取る。
+// target はウィンドウ ID か "root"（画面全体）。
+// 1. stdout/stderr をパイプにして起動
+// 2. std::thread::scope で読み取りスレッドを 2 本立て、両パイプを並行して読み切る
+//    （親が wait だけしていると、パイプのバッファが満杯になった子が書き込みで止まりデッドロックする）
+// 3. 10ms 間隔で終了を確認し、IMPORT_TIMEOUT を超えたら kill して回収（ゾンビ化防止）
+// 4. 終了コードが失敗なら stderr の先頭 512 文字をエラーに含め、空出力もエラーにする
+// 【補足】std::thread::scope は、スコープ内で作ったスレッドがスコープ終了までに必ず join されることを
+// 保証する仕組み。そのため外側の変数（child など）をスレッドから安全に借用できる。
 fn capture_import_target(target: &str) -> Result<Vec<u8>> {
     let mut child = Command::new("import")
         .args(["-window", target, "png:-"])
@@ -191,6 +217,10 @@ fn capture_import_target(target: &str) -> Result<Vec<u8>> {
 // ── shared pixel conversion ───────────────────────────────────────────────
 // ── 共通のピクセル変換 ───────────────────────────────────────────────
 
+// 【補足】X サーバー接続時に受け取る Setup 情報のうち、ピクセル解釈に必要な部分を保持する。
+// - image_byte_order: ピクセル内のバイト順（リトルエンディアン/ビッグエンディアン）
+// - formats: 色深度（depth）ごとの 1 ピクセルのビット数と行パディング
+// - visuals: 全画面・全深度の Visual 一覧（RGB マスクやクラス）
 #[derive(Clone)]
 struct PixelCatalog {
     image_byte_order: ImageOrder,
@@ -198,6 +228,7 @@ struct PixelCatalog {
     visuals: Vec<Visualtype>,
 }
 
+// 【補足】ZPixmap 画像バッファのメモリ配置。stride は 1 行のバイト数（パディング込み）、len は全体のバイト数。
 #[derive(Clone, Copy)]
 struct PackedLayout {
     byte_order: ImageOrder,
@@ -206,6 +237,8 @@ struct PackedLayout {
     len: usize,
 }
 
+// 【補足】1 枚の画像をピクセル値 → RGB に変換するための情報一式。
+// direct_colors は DirectColor 方式のときだけ Some で、成分値をカラーマップで引いた実際の RGB 表。
 #[derive(Clone)]
 struct PixelDecoder {
     layout: PackedLayout,
@@ -229,6 +262,9 @@ impl PixelCatalog {
         }
     }
 
+    // 【補足】幅 w・高さ h・色深度 depth の画像が何バイトになるかを、サーバーの形式情報から計算する。
+    // 例: 幅 3、24bpp、行パディング 32 ビットなら 1 行 72 ビット → 32 の倍数に切り上げて 96 ビット = 12 バイト。
+    // 掛け算のオーバーフローは checked_* で検出し、巨大な値で過大なメモリ確保をしないよう上限も確認する。
     fn packed_layout(&self, w: u32, h: u32, depth: u8) -> Result<PackedLayout> {
         checked_capture_dimensions(w, h)?;
         let format = self
@@ -273,6 +309,11 @@ impl PixelCatalog {
         })
     }
 
+    // 【補足】キャプチャー結果の depth と visual_id から PixelDecoder を組み立てる。
+    // TrueColor（ピクセル値の各ビット範囲がそのまま RGB 強度）と DirectColor（ビット範囲がカラーマップの番号）
+    // のみ対応し、パレット方式（PseudoColor 等）は拒否する。RGB マスクが連続したビットで重なっていないことも検証する。
+    // query_colormap はクロージャー（Java のラムダに相当）として外から渡し、DirectColor のときだけ呼ぶ。
+    // こうすることでテストでは X サーバー無しで差し替えられる。
     fn decoder(
         &self,
         w: u32,
@@ -331,6 +372,12 @@ impl PixelCatalog {
 /// DirectColor のマスクは RGB の強度そのものではなく、成分別のカラーマップを
 /// 参照する。アプリケーションはピクセル値やビジュアルを変えずに
 /// カラーマップを交換・更新できるため、フレームごとにウィンドウから取得する。
+///
+/// 【補足】処理の流れ:
+/// 1. 各マスクの幅から必要なエントリ数を求める（例: 8 ビット幅なら 256）
+/// 2. ウィンドウの属性から実際のカラーマップを得て、Visual が一致することを確認
+/// 3. 番号 i を全成分の位置に配置したピクセル値を作り、QueryColors で 1024 件ずつ RGB を問い合わせる
+/// 4. X11 の 16 ビット色値（0〜65535）を 8 ビット（0〜255）に丸めて変換（÷257）
 fn query_direct_colors(
     conn: &x11rb::rust_connection::RustConnection,
     window: u32,
@@ -373,6 +420,7 @@ fn query_direct_colors(
     Ok(colors)
 }
 
+// 【補足】寸法が 0 または上限（MAX_CAPTURE_DIM）超えならエラー。
 fn checked_capture_dimensions(w: u32, h: u32) -> Result<()> {
     if w == 0 || h == 0 {
         bail!("window geometry is 0x0");
@@ -383,6 +431,9 @@ fn checked_capture_dimensions(w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
+// 【補足】色成分マスクが「0 でない」かつ「1 のビットが連続している」ことを検証する。
+// 末尾の 0 を取り除いた値に 1 を足すと、連続した 1 なら 2 のべき乗（例 0b111 + 1 = 0b1000）になり、
+// 元の値との AND が 0 になる性質を使っている。
 fn validate_component_mask(name: &str, mask: u32) -> Result<()> {
     if mask == 0 {
         bail!("X11 {name} mask is zero");
@@ -394,12 +445,20 @@ fn validate_component_mask(name: &str, mask: u32) -> Result<()> {
     Ok(())
 }
 
+// 【補足】ピクセル値からマスク部分を取り出し、0〜255 に四捨五入でスケーリングする。
+// 例: RGB565 の赤（5 ビット、最大 31）の 31 は 255 に、緑（6 ビット、最大 63）の 63 も 255 になる。
 fn component_to_u8(pixel: u32, mask: u32) -> u8 {
     let shifted_mask = mask >> mask.trailing_zeros();
     let value = (pixel & mask) >> mask.trailing_zeros();
     ((u64::from(value) * 255 + u64::from(shifted_mask) / 2) / u64::from(shifted_mask)) as u8
 }
 
+// 【補足】X サーバーから受け取った生の ZPixmap バッファを RGBA に変換し、PNG にエンコードする。
+// 1. バッファ長がレイアウトの想定と一致するか確認
+// 2. 行ごとに stride 分を切り出し（行末パディングは読み飛ばす）、各ピクセルのバイトを
+//    バイト順（LSB_FIRST / MSB_FIRST）に従って 32 ビット整数に組み立てる
+// 3. 各成分を TrueColor ならマスクからスケーリング、DirectColor ならカラーマップ表で引いて RGBA に詰める（A は常に 255）
+// 4. 共通モジュールの encode_rgba_to_png で PNG 化
 fn packed_zpixmap_to_png(data: &[u8], w: u32, h: u32, decoder: PixelDecoder) -> Result<Vec<u8>> {
     if data.len() != decoder.layout.len {
         bail!(
@@ -447,6 +506,7 @@ fn packed_zpixmap_to_png(data: &[u8], w: u32, h: u32, decoder: PixelDecoder) -> 
     cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)
 }
 
+// 【補足】ドライバー全体では XID を u64 で扱うが、X11 プロトコル上は 32 ビットなので範囲を確認して変換する。
 fn xid_to_window(xid: u64) -> Result<u32> {
     u32::try_from(xid).map_err(|_| anyhow!("X11 window id {xid} does not fit u32"))
 }
@@ -455,6 +515,8 @@ fn current_display() -> String {
     std::env::var("DISPLAY").unwrap_or_default()
 }
 
+// 【補足】Mutex をロックする。以前の保持者がパニックしてロックが「汚染（poisoned）」されていても、
+// 中身を取り出して処理を続ける（キャプチャー状態は次回の呼び出しで回復できるため、止めるより続ける方を選んでいる）。
 fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -462,12 +524,15 @@ fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // ── persistent MIT-SHM session ────────────────────────────────────────────
 // ── MIT-SHM の永続セッション ────────────────────────────────────────────
 
+// 【補足】X サーバーと共有しているメモリ領域。seg はサーバー側のセグメント ID、map はこのプロセスに
+// マップ（mmap）したメモリ、capacity はそのサイズ。大きな画像が来たときだけ作り直し、それ以外は再利用する。
 struct ShmBuffer {
     seg: u32,
     map: memmap2::MmapMut,
     capacity: usize,
 }
 
+// 【補足】1 つの DISPLAY に対する MIT-SHM キャプチャー用の永続接続。
 struct XShmSession {
     display: String,
     conn: x11rb::rust_connection::RustConnection,
@@ -477,6 +542,9 @@ struct XShmSession {
     buffer: Option<ShmBuffer>,
 }
 
+// 【補足】MIT-SHM キャプチャーの状態機械。Rust の enum は各状態がデータを持てる（Java の sealed クラス階層に近い）。
+// 遷移: Uninit --接続成功--> Ready / Uninit --初期化失敗--> Unsupported（30 秒間は再試行しない）
+//       Ready --キャプチャー失敗（再接続しても失敗）--> Uninit / Unsupported --期限切れ or DISPLAY 変更--> Uninit
 enum XShmState {
     /// No live session yet (or after a full reset).
     ///
@@ -494,6 +562,7 @@ enum XShmState {
         reason: String,
         retry_after: Instant,
     },
+    // 【補足】接続済みで、すぐにキャプチャーできる状態。
     Ready(XShmSession),
 }
 
@@ -562,6 +631,8 @@ impl XShmState {
     }
 }
 
+// 【補足】Drop は Rust のデストラクター（Java の close() を自動で呼ぶイメージ）。
+// セッションが破棄されるとき、サーバー側の共有メモリセグメントを切り離してリークを防ぐ。
 impl Drop for XShmSession {
     fn drop(&mut self) {
         self.detach_buffer_best_effort();
@@ -589,6 +660,8 @@ fn map_created_segment_with_cleanup<T>(
 }
 
 impl XShmSession {
+    // 【補足】X サーバーに接続し、MIT-SHM 1.2 以上（FD 渡しの CreateSegment が使える版）であることを確認する。
+    // 共有メモリのバッファはここでは作らず、最初のキャプチャー時に ensure_buffer で作る。
     fn connect(display: String) -> Result<Self> {
         use x11rb::protocol::shm::ConnectionExt as _;
 
@@ -627,6 +700,8 @@ impl XShmSession {
         let _ = self.detach_buffer();
     }
 
+    // 【補足】現在の共有メモリバッファをサーバーから切り離し（shm_detach）、ローカルのマッピングも解放する。
+    // take() で self.buffer を None にしつつ中身を取り出すので、二重解放にならない。
     fn detach_buffer(&mut self) -> Result<()> {
         use x11rb::protocol::shm::ConnectionExt as _;
         if let Some(buf) = self.buffer.take() {
@@ -645,6 +720,9 @@ impl XShmSession {
         Ok(())
     }
 
+    // 【補足】need バイト以上の共有メモリバッファを用意する。既存バッファが十分大きければ再利用（warm path）。
+    // 足りなければ古いものを切り離し、サーバーに新しいセグメントを作らせ（shm_create_segment）、
+    // 返ってきたファイルディスクリプタ（FD）を mmap して自プロセスから読めるようにする。
     fn ensure_buffer(&mut self, need: usize) -> Result<()> {
         use x11rb::connection::Connection;
         use x11rb::protocol::shm::ConnectionExt as _;
@@ -717,6 +795,10 @@ impl XShmSession {
     /// Geometry + SHM request/reply + copy into owned Vec. Caller encodes off-lock.
     ///
     /// 寸法の取得、SHM の要求と応答、所有する Vec へのコピーまでを行う。エンコードは呼び出し元がロックの外で行う。
+    // 【補足】手順: 1. ウィンドウの寸法と深度を取得 2. 必要バイト数を計算しバッファを確保
+    // 3. shm_get_image でサーバーに共有メモリへ画像を書かせる（!0u32 は全ビットプレーン取得の意）
+    // 4. 返ってきたサイズが計算値と一致するか検証 5. 共有メモリから Vec にコピー
+    // （共有メモリは次のキャプチャーで上書きされるため、ロック解放前にコピーしておく必要がある）
     fn capture_raw(&mut self, xid: u64) -> Result<RawFrame> {
         use x11rb::protocol::shm::ConnectionExt as _;
         use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
@@ -801,6 +883,8 @@ impl XShmSession {
     }
 }
 
+// 【補足】サーバーから取り出したままの画像データと、それを解釈するための寸法・デコーダー。
+// PNG 化（重い処理）はロックの外で行うため、いったんこの形で受け渡す。
 struct RawFrame {
     data: Vec<u8>,
     w: u32,
@@ -808,6 +892,7 @@ struct RawFrame {
     decoder: PixelDecoder,
 }
 
+// 【補足】プロセス全体で 1 つの MIT-SHM 状態。OnceLock で初回アクセス時に Uninit で初期化される。
 fn xshm_state() -> &'static Mutex<XShmState> {
     static STATE: OnceLock<Mutex<XShmState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(XShmState::Uninit))
@@ -824,6 +909,11 @@ fn capture_via_xshm(xid: u64) -> Result<Vec<u8>> {
     packed_zpixmap_to_png(&frame.data, frame.w, frame.h, frame.decoder)
 }
 
+// 【補足】MIT-SHM キャプチャーの本体（状態を引数で受け取るのでテストからも直接呼べる）。
+// 1. 初期化失敗のバックオフ中ならすぐ失敗（次のバックエンドへ）
+// 2. セッションを Ready にする。初期化に失敗したら Unsupported にして 30 秒間は試さない
+// 3. キャプチャーを試す。失敗したら接続を作り直して 1 回だけ再試行
+// 4. 再試行も失敗したら Uninit に戻す（ウィンドウ消滅などの一時的な失敗で SHM 自体を無効化しないため）
 fn capture_raw_via_xshm_state(guard: &mut XShmState, display: &str, xid: u64) -> Result<RawFrame> {
     // Init backoff for this DISPLAY — no per-frame reprobe while active.
     // Expired same-DISPLAY / different-DISPLAY Unsupported → Uninit (probeable).
@@ -893,6 +983,7 @@ fn capture_raw_via_xshm_state(guard: &mut XShmState, display: &str, xid: u64) ->
     }
 }
 
+// 【補足】現在の DISPLAY 用の Ready セッションがあれば何もせず、なければ（DISPLAY が変わった場合も）接続し直す。
 fn ensure_xshm_ready(guard: &mut XShmState, display: &str) -> Result<()> {
     match guard {
         XShmState::Ready(session) if session.display == display => Ok(()),
@@ -917,6 +1008,8 @@ fn ensure_xshm_ready(guard: &mut XShmState, display: &str) -> Result<()> {
 // ── persistent plain XGetImage session ────────────────────────────────────
 // ── 通常の XGetImage の永続セッション ────────────────────────────────────
 
+// 【補足】MIT-SHM が使えないとき（リモート X など共有メモリが使えない環境）の 2 番手。
+// 画像データを X11 ソケット経由で受け取る。接続は MIT-SHM と同様にグローバルにキャッシュする。
 struct XGetImageSession {
     display: String,
     conn: x11rb::rust_connection::RustConnection,
@@ -928,6 +1021,8 @@ fn xgetimage_state() -> &'static Mutex<Option<XGetImageSession>> {
     STATE.get_or_init(|| Mutex::new(None))
 }
 
+// 【補足】キャッシュ済み接続でキャプチャーし、失敗したら 1 回だけ再接続して再試行する。
+// PNG 化はロック解放（drop(guard)）後に行い、他スレッドの待ち時間を短くする。
 fn capture_via_persistent_xgetimage(xid: u64) -> Result<Vec<u8>> {
     let display = current_display();
     let mut guard = lock_mutex(xgetimage_state());
@@ -1068,6 +1163,10 @@ pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
     screenshot_display_bytes_x11()
 }
 
+// 【補足】画面全体のキャプチャー。ウィンドウ単位と違い MIT-SHM は使わず、
+// ImageMagick → ルートウィンドウの XGetImage の順に試す。
+// 【補足】XGetImage 経路は、深度 24/32 かつ 1 ピクセル 4 バイトの BGRX 並び（一般的なリトルエンディアン環境）を
+// 前提にした簡易変換で、ウィンドウ用の PixelDecoder は使っていない。
 pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
     // Try `import -window root png:-` (ImageMagick).
     // `import -window root png:-`（ImageMagick）を試す。
@@ -1173,6 +1272,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
+    // 【補足】テスト用: 生成された PNG を image クレートで復号し、RGBA のバイト列に戻して比較できるようにする。
     fn decode_png_rgba(png: &[u8]) -> Vec<u8> {
         image::load_from_memory_with_format(png, image::ImageFormat::Png)
             .expect("decode PNG")
@@ -1180,6 +1280,8 @@ mod tests {
             .into_raw()
     }
 
+    // 【補足】リトルエンディアン・1 ピクセル 3 バイト・行パディングありの画像が、パディングを読み飛ばして
+    // 正しい RGB に変換されることを検証する（バイト列 33 22 11 → RGB 11 22 33）。
     #[test]
     fn zpixmap_decoder_honors_little_endian_24bpp_stride_and_masks() {
         let decoder = PixelDecoder {
@@ -1212,6 +1314,8 @@ mod tests {
         );
     }
 
+    // 【補足】ビッグエンディアンの 16 ビット RGB565 形式で、純赤（0xf800）・純緑（0x07e0）が
+    // それぞれ 255 に正しくスケーリングされることを検証する。
     #[test]
     fn zpixmap_decoder_honors_big_endian_rgb565_masks() {
         let decoder = PixelDecoder {
@@ -1231,6 +1335,9 @@ mod tests {
         assert_eq!(decode_png_rgba(&png), vec![255, 0, 0, 255, 0, 255, 0, 255]);
     }
 
+    // 【補足】サーバーの形式情報（24bpp, 32 ビットパディング）から stride=12・len=24 が計算されること、
+    // TrueColor ではカラーマップ問い合わせが呼ばれない（呼ばれたら panic）こと、
+    // ビットが不連続なマスク（0x00f0_f000）は拒否されることを検証する。
     #[test]
     fn pixel_catalog_uses_server_bpp_padding_and_rejects_bad_masks() {
         let valid = Visualtype {
@@ -1270,6 +1377,8 @@ mod tests {
         assert!(format!("{err:#}").contains("not contiguous"));
     }
 
+    // 【補足】DirectColor では、各成分のビット値を「カラーマップの番号」として別々に引くことを検証する。
+    // ピクセル 0x0843 は赤 1・緑 2・青 3 番 → 表から (101, 198, 6)。残り 2 バイトは行パディングで読み飛ばす。
     #[test]
     fn directcolor_decoder_uses_independent_rgb565_indices() {
         let catalog = PixelCatalog {
@@ -1301,6 +1410,7 @@ mod tests {
         assert_eq!(decode_png_rgba(&png), vec![101, 198, 6, 255]);
     }
 
+    // 【補足】u32 の最大値までは変換でき、それを超える XID はエラーになることを検証する。
     #[test]
     fn xid_narrowing_rejects_values_above_x11_range() {
         assert_eq!(xid_to_window(u64::from(u32::MAX)).unwrap(), u32::MAX);
@@ -1338,6 +1448,9 @@ mod tests {
         );
     }
 
+    // 【補足】以下 4 つは XShmState のバックオフ判定のテスト。now を引数で渡せる設計なので、
+    // 実際に 30 秒待たずに時刻を指定して検証できる。
+    // ここでは、同じ DISPLAY で期限前（29 秒後）なら状態はそのままで、失敗理由が返ることを検証する。
     #[test]
     fn xshm_same_display_unsupported_blocked_before_retry_deadline() {
         let t0 = Instant::now();
@@ -1364,6 +1477,7 @@ mod tests {
         }
     }
 
+    // 【補足】期限ちょうどの時刻で Uninit に戻り、再検査できるようになることを検証する（境界値テスト）。
     #[test]
     fn xshm_same_display_unsupported_becomes_uninit_at_retry_deadline() {
         let t0 = Instant::now();
@@ -1382,6 +1496,7 @@ mod tests {
         );
     }
 
+    // 【補足】期限を 1ms 過ぎた時刻でも Uninit に戻ることを検証する。
     #[test]
     fn xshm_same_display_unsupported_becomes_uninit_after_retry_deadline() {
         let t0 = Instant::now();
@@ -1394,6 +1509,7 @@ mod tests {
         assert!(matches!(state, XShmState::Uninit));
     }
 
+    // 【補足】別の DISPLAY（:1）に切り替わった場合は、:0 のバックオフ中でもすぐ再検査できることを検証する。
     #[test]
     fn xshm_different_display_unsupported_is_immediately_probeable() {
         let t0 = Instant::now();
@@ -1411,6 +1527,7 @@ mod tests {
         );
     }
 
+    // 【補足】キャプチャー失敗後は Uninit（次回すぐ再試行可）になり、Unsupported（30 秒停止）にはならないことを検証する。
     #[test]
     fn xshm_capture_retry_failure_yields_uninit_not_unsupported() {
         let state = XShmState::after_capture_retry_failure();
@@ -1431,6 +1548,9 @@ mod tests {
         ));
     }
 
+    // 【補足】以下 3 つはバックエンドの切り替え（カスケード）のテスト。各バックエンドをクロージャーで差し替える。
+    // Rc<Cell<u32>> は「複数のクロージャーから共有して書き換えられるカウンター」（単一スレッド用）。
+    // ここでは、XShm が成功したら XGetImage・ImageMagick は一度も呼ばれないことを検証する。
     #[test]
     fn xshm_success_short_circuits_other_linux_capture_backends() {
         use std::rc::Rc;
@@ -1471,6 +1591,7 @@ mod tests {
         assert_eq!(imagemagick_calls.get(), 0);
     }
 
+    // 【補足】全バックエンドが失敗した場合、最終エラーに 3 つすべての失敗理由が含まれることを検証する（原因調査のため）。
     #[test]
     fn capture_cascade_preserves_every_backend_error() {
         let err = capture_window_with_backends(
@@ -1486,6 +1607,7 @@ mod tests {
         assert!(message.contains("import executable unavailable"));
     }
 
+    // 【補足】高速経路が「成功だが空の画像」を返した場合も失敗とみなし、ImageMagick まで進むことを検証する。
     #[test]
     fn empty_fast_paths_fall_through_to_imagemagick() {
         let png = vec![1, 2, 3];
@@ -1499,11 +1621,16 @@ mod tests {
         assert_eq!(result, png);
     }
 
+    // 【補足】ここから下は実際の X サーバーを使う統合テスト用の道具と、#[ignore] 付きのテスト
+    // （通常の cargo test では実行されず、`--ignored` 指定時のみ実行）。
+    // LiveFixture はテスト用に作ったウィンドウとその接続。
     struct LiveFixture {
         conn: x11rb::rust_connection::RustConnection,
         window: u32,
     }
 
+    // 【補足】Xvfb（画面を持たない仮想 X サーバー）を子プロセスとして起動・停止するヘルパー。
+    // Drop で自動停止するので、テストが panic しても Xvfb が残らない。
     struct XvfbServer {
         child: Option<std::process::Child>,
     }
@@ -1552,6 +1679,7 @@ mod tests {
         }
     }
 
+    // 【補足】指定サイズのウィンドウを作って表示（map）し、3 色の縦帯で塗る。
     fn create_live_fixture(display: &str, width: u16, height: u16) -> LiveFixture {
         use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
         use x11rb::rust_connection::RustConnection;
@@ -1584,6 +1712,8 @@ mod tests {
         fixture
     }
 
+    // 【補足】ウィンドウを 3 等分し、それぞれ異なる色で塗りつぶす。最後に get_input_focus の往復で
+    // サーバー側の描画完了を待つ（同期をとる）ので、直後のキャプチャーに描画結果が確実に反映される。
     fn paint_live_fixture(fixture: &LiveFixture, width: u16, height: u16) {
         use x11rb::protocol::xproto::{ConnectionExt as _, CreateGCAux, Rectangle};
 
@@ -1761,16 +1891,22 @@ mod tests {
             .unwrap();
     }
 
+    // 【補足】RawFrame を PNG に変換するテスト用ヘルパー。
     fn raw_frame_png(frame: RawFrame) -> Vec<u8> {
         packed_zpixmap_to_png(&frame.data, frame.w, frame.h, frame.decoder)
             .expect("encode raw frame")
     }
 
+    // 【補足】性能測定用: マイクロ秒の計測値を並べ替えて指定パーセンタイル（例 50 = 中央値）を返す。
     fn percentile_micros(samples: &mut [u128], percentile: usize) -> u128 {
         samples.sort_unstable();
         samples[(samples.len() - 1) * percentile / 100]
     }
 
+    // 【補足】ImageMagick 経路の堅牢性を検証する実サーバーテスト:
+    // 1. 64KiB を超える大きな PNG（乱数画素）でも、パイプを並行して読み切るため詰まらずに取得できる
+    // 2. 破棄済みウィンドウのキャプチャーはタイムアウト程度で失敗して返る
+    // 3. その後 X サーバーのグラブが解放され、別のウィンドウを正常にキャプチャーできる
     #[test]
     #[ignore = "requires an isolated X11 display and ImageMagick import"]
     fn live_destroyed_window_capture_releases_server_and_recovers() {

@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /statusline コマンドで開くステータスライン設定ダイアログ（StatusLineDialog.tsx）のテスト。
+// ダイアログではプリセット項目（モデル名・git ブランチ・コンテキスト使用率など。statusLinePresets.ts の
+// STATUS_LINE_PRESET_ITEMS）を検索・複数選択し、Enter で settings.json の ui.statusLine に保存する。
+// 検証観点: (1) 一覧とプレビューの描画、(2) 保存先スコープ（user / workspace）の決定、
+// (3) 既存設定の保持、(4) 検索入力とキー操作、(5) 端末の高さ・幅に応じたレイアウト切り替え。
 import { act, type ComponentProps } from 'react';
 import { render } from 'ink-testing-library';
 import { describe, expect, it, vi } from 'vitest';
@@ -18,6 +23,8 @@ import { MessageType, StreamingState } from '../types.js';
 import { STATUS_LINE_PRESET_ITEMS } from '../statusLinePresets.js';
 import { StatusLineDialog } from './StatusLineDialog.js';
 
+// 【補足】一時ディレクトリに 4 層（system / system-defaults / user / workspace）の空設定を持つ LoadedSettings を作る。
+// 実ファイルパスを持たせることで、保存処理（setValue → ファイル書き込み）を実際に動かしても他テストに影響しない。
 function createSettings(): LoadedSettings {
   const dir = mkdtempSync(path.join(tmpdir(), 'qwen-statusline-'));
   return new LoadedSettings(
@@ -46,6 +53,8 @@ function createSettings(): LoadedSettings {
   );
 }
 
+// 【補足】プレビュー表示に必要な Config のメソッドだけを持つ最小スタブ。`as Config` で型を合わせている
+// （TypeScript の型アサーション。Java のキャストと違い実行時チェックは行われない）。
 const config = {
   getCliVersion: () => '1.2.3',
   getModel: () => 'qwen3-code-plus',
@@ -57,6 +66,7 @@ const config = {
   }),
 } as Config;
 
+// 【補足】プレビュー描画に使う UI 状態のスタブ。コンテキスト使用量 250 / ウィンドウ 1000 = 25% 使用、などの計算元になる。
 const uiState = {
   currentModel: 'qwen3-code-plus',
   branchName: 'feature/pr-4087-statusline',
@@ -71,8 +81,10 @@ const uiState = {
   },
 } as UIState;
 
+// 【補足】ComponentProps<typeof X> で、コンポーネント X が受け取る props の型を取り出す TypeScript の型ユーティリティ。
 type DialogProps = ComponentProps<typeof StatusLineDialog>;
 
+// 【補足】キー入力を処理するため KeypressProvider で包んだダイアログ要素を作る。overrides で任意の props を上書きできる。
 function dialog(overrides: Partial<DialogProps> = {}) {
   return (
     <KeypressProvider kittyProtocolEnabled={false}>
@@ -89,6 +101,7 @@ function dialog(overrides: Partial<DialogProps> = {}) {
   );
 }
 
+// 【補足】ダイアログを描画する。columns を指定した場合は仮想 stdout の列数を書き換えて再描画し、狭い端末幅を再現する。
 function renderDialog(overrides: Partial<DialogProps> = {}, columns?: number) {
   const ui = dialog(overrides);
   const result = render(ui);
@@ -100,6 +113,7 @@ function renderDialog(overrides: Partial<DialogProps> = {}, columns?: number) {
 }
 
 describe('StatusLineDialog', () => {
+  // 【補足】初期表示: タイトル・検索欄・全プリセット項目が優先度順に並び、プレビューにモデル名と推論レベルが出ることを確認。
   it('renders a searchable preset picker with preview', () => {
     const { lastFrame } = renderDialog({ availableTerminalHeight: 25 });
 
@@ -130,6 +144,9 @@ describe('StatusLineDialog', () => {
     expect(lastFrame()).toContain('Qwen3 Code Plus high');
   });
 
+  // 【補足】Enter（'\r'）で保存すると、(1) user スコープの設定に書き込まれ、(2) INFO メッセージが履歴に追加され、
+  // (3) チャット記録サービスに /statusline の結果として記録され、(4) onSaved/onClose が呼ばれることを確認する。
+  // stdin.write の後の setTimeout(0) 待ちは、React の状態更新と Ink の再描画を 1 ティック進めるため。
   it('persists selected presets on enter', async () => {
     const settings = createSettings();
     const addItem = vi.fn();
@@ -187,6 +204,8 @@ describe('StatusLineDialog', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  // 【補足】項目のチェックを外して付け直しても、保存される順序は選択した順ではなくプリセットの優先度順になることを確認。
+  // （'j' で 3 つ下へ移動し、スペースで 2 回トグル = 外して付け直す）
   it('keeps preset priority order after an item is toggled off and on', async () => {
     const settings = createSettings();
     const { stdin, lastFrame } = renderDialog({ settings });
@@ -222,6 +241,9 @@ describe('StatusLineDialog', () => {
     });
   });
 
+  // 【補足】既存設定が workspace スコープにある場合、保存先も workspace になり（user 側には書かない）、
+  // hideContextIndicator（コンテキスト使用率表示を隠すか）の値が true/false どちらでも引き継がれることを確認。
+  // it.each は引数配列の各要素でテストを繰り返す（JUnit の @ParameterizedTest に相当）。%s は引数で置換される。
   it.each([false, true])(
     'saves hideContextIndicator=%s back to the effective workspace scope',
     async (hideContextIndicator) => {
@@ -263,6 +285,8 @@ describe('StatusLineDialog', () => {
     },
   );
 
+  // 【補足】type: 'command'（外部コマンドで表示を作るモード）から preset に切り替えて保存しても、
+  // 明示的に設定されていた hideContextIndicator: false が失われないことを確認。
   it('preserves an explicit command indicator setting when saving a preset', async () => {
     const settings = createSettings();
     settings.workspace.settings.ui = {
@@ -286,6 +310,8 @@ describe('StatusLineDialog', () => {
     ).toHaveProperty('hideContextIndicator', false);
   });
 
+  // 【補足】user スコープにだけある設定（hideContextIndicator: true）が、workspace への保存時に
+  // workspace 側へコピーされないこと（スコープ間の値の漏れ防止）を確認。
   it('does not copy a user override into workspace settings', async () => {
     const settings = createSettings();
     settings.user.settings.ui = {
@@ -317,6 +343,7 @@ describe('StatusLineDialog', () => {
     ).toHaveProperty('hideContextIndicator', true);
   });
 
+  // 【補足】検索欄に文字を入力中でも、'j'/'k' はカーソル移動キーとして扱われ検索文字列に追加されないことを確認。
   it('does not append navigation keys to the search query', async () => {
     const { stdin, lastFrame } = renderDialog();
 
@@ -332,6 +359,8 @@ describe('StatusLineDialog', () => {
     expect(lastFrame()).not.toContain('> mk');
   });
 
+  // 【補足】区切り線（separator）は選択対象ではないので、検索結果に出てこない（「No preset items match.」になる）ことを確認。
+  // vi.waitFor は条件が満たされるまでリトライする非同期待機ヘルパー。
   it('excludes the separator from search results', async () => {
     const { stdin, lastFrame } = renderDialog();
 
@@ -343,6 +372,8 @@ describe('StatusLineDialog', () => {
     expect(lastFrame()).not.toMatch(/›\s+─/);
   });
 
+  // 【補足】端末の高さ 16 行以上ならタイトル付きのフルレイアウト、15 行以下ならコンパクトレイアウトになる境界値テスト。
+  // どちらの場合も描画行数が利用可能な高さを超えないことも確認する。
   it.each([
     [16, true],
     [15, false],
@@ -359,6 +390,7 @@ describe('StatusLineDialog', () => {
     },
   );
 
+  // 【補足】高さ 5 行のような中間的な狭さでも、行数を超えずに項目一覧を表示することを確認。
   it('uses every available row in an intermediate compact layout', () => {
     const { lastFrame } = renderDialog({ availableTerminalHeight: 5 });
 
@@ -366,6 +398,7 @@ describe('StatusLineDialog', () => {
     expect(lastFrame()).toContain('model-with-reasoning');
   });
 
+  // 【補足】高さ 1 行の極端なレイアウトでも、'j' を項目数ぶん押せば最後の項目（session-id）までたどり着けることを確認。
   it('keeps every option reachable in a one-line layout', async () => {
     const { stdin, lastFrame } = renderDialog({ availableTerminalHeight: 1 });
 
@@ -381,6 +414,8 @@ describe('StatusLineDialog', () => {
     expect(lastFrame()).toMatch(/›.*session-id/);
   });
 
+  // 【補足】フルレイアウトで検索文字列を入力した後にコンパクトレイアウトへ縮むと、検索欄が見えないので
+  // 絞り込みを一時的に無効化して全項目を表示し、再びフルレイアウトに戻ると検索文字列と絞り込みが復元されることを確認。
   it('bypasses a hidden query in compact mode and restores it', async () => {
     const settings = createSettings();
     const renderAt = (availableTerminalHeight: number) =>
@@ -403,10 +438,15 @@ describe('StatusLineDialog', () => {
     expect(lastFrame()).not.toContain('project-name');
   });
 
+  // 【補足】コンパクトレイアウトでも Escape（'\u001b'）でダイアログを閉じられることを確認する。
   it('closes on escape in the compact layout', async () => {
     // Below the full-layout threshold, query input and backspace are gated
     // off and MultiSelect has no escape handling of its own — the
     // fall-through to onClose() is the dialog's only dismissal path.
+    //
+    // 日本語
+    // フルレイアウトの閾値未満では、検索入力とバックスペースは無効化されており、MultiSelect 自体も
+    // Escape を処理しない。そのため onClose() へのフォールスルーがダイアログを閉じる唯一の手段になる。
     const onClose = vi.fn();
     const { stdin } = renderDialog({
       onClose,
@@ -421,6 +461,7 @@ describe('StatusLineDialog', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  // 【補足】端末幅 10 列という極端に狭い状態でも、高さの予算（20 行）を超えて折り返さないことを確認。
   it('stays within the height budget at 10 columns', () => {
     const { lastFrame, unmount } = renderDialog(
       { availableTerminalHeight: 20 },
@@ -434,9 +475,14 @@ describe('StatusLineDialog', () => {
     }
   });
 
+  // 【補足】空プレビュー時の代替テキストが狭い幅で折り返されず切り詰められることを確認（行数が増えてレイアウトが崩れるのを防ぐ）。
   it('truncates the empty-preview fallback at narrow widths', () => {
     // With nothing selected the preview renders a 48-cell fallback text;
     // at 50 columns (46-cell content area) it must truncate, not wrap.
+    //
+    // 日本語
+    // 何も選択していないとプレビューには 48 セル幅の代替テキストが表示される。
+    // 50 列（内容領域は 46 セル）ではそれが折り返さず、切り詰められなければならない。
     const settings = createSettings();
     settings.user.settings.ui = {
       statusLine: { type: 'preset', useThemeColors: false, items: [] },

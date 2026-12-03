@@ -16,6 +16,11 @@ import { INDENT } from '../../constants/messageLayout.js';
 import { FEED_MARKER } from '../../constants/feedGrammar.js';
 import { CliSpinner } from '../CliSpinner.js';
 
+// 【補足】このファイルの役割: 会話履歴に情報メッセージ（type:'info'）を表示する汎用コンポーネント。
+// スラッシュコマンドの結果や状態通知など多くの場所から使われる。呼び出し元: HistoryItemDisplay.tsx。
+// 機能: アイコン/色の指定、キャンセル通知の専用表示、本文中の文字列をクリック可能なリンク（OSC 8 ハイパーリンク）にする、
+// 末尾の補足文（secondaryText）と出所（[source]）の表示、activity=true のときのスピナー表示。
+
 interface InfoMessageProps {
   text: string;
   links?: HistoryItemInlineLink[];
@@ -26,6 +31,7 @@ interface InfoMessageProps {
   activity?: boolean;
 }
 
+// 【補足】これらの文言と完全一致する情報メッセージは「キャンセルされた」通知として、警告色ではなく控えめな色で表示する。
 const CANCELLATION_NOTICE_TEXTS = new Set([
   'Request cancelled.',
   'User cancelled.',
@@ -39,6 +45,7 @@ interface InfoPresentation {
   bold: boolean;
 }
 
+// 【補足】先頭記号と色を決める。優先順位: 呼び出し側の明示指定（icon/color）> キャンセル通知 > 既定（情報マーカー＋警告色）。
 function getInfoPresentation(
   text: string,
   icon: string | undefined,
@@ -71,6 +78,14 @@ function getInfoPresentation(
   };
 }
 
+// 【補足】1 行の本文を、リンク部分とそれ以外に分けて描画する。
+// 手順:
+// 1. cursor 位置以降で、いずれかのリンク文字列（link.text）が最も早く現れる位置を探す
+// 2. その手前の普通の文字列は pushText() でインライン Markdown として描画する
+//    （前後の空白は RenderInline が詰めてしまわないよう別の <Text> に分けて保持する【推測】）
+// 3. リンク部分は <ink-link>（端末のハイパーリンク）で包み、cursor をリンクの後ろへ進める
+// 4. リンクが見つからなくなったら残りを普通の文字列として出して終了
+// 例: line="See docs here", links=[{text:'docs', href:'https://...'}] → "See " + [docs](リンク) + " here"
 function renderLinkedInline(
   line: string,
   links: HistoryItemInlineLink[] | undefined,
@@ -179,6 +194,7 @@ export const InfoMessage: React.FC<InfoMessageProps> = ({
   activity = false,
 }) => {
   const presentation = getInfoPresentation(text, icon, color);
+  // 【補足】補足文と出所は最後の行の末尾にだけ付ける。
   const prefixWidth = Math.max(
     presentation.prefix.length,
     INDENT.PREFIX_WIDTH_STANDARD,

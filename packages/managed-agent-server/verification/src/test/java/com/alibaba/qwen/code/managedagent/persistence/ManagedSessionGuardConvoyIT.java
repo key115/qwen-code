@@ -1,5 +1,16 @@
 package com.alibaba.qwen.code.managedagent.persistence;
 
+// 【補足】このファイルの役割: 「テナントガード（tenant guard）」による渋滞（convoy）・デッドロックが起きないことを、
+// 実 MySQL（システムプロパティ mysql.url）で確認する結合テスト。
+// 用語:
+// - テナントガード: ma_tenant_guard テーブルの行ロック。テナント単位で排他が必要な処理（配置 placement、公開 publication）が取る。
+// - セッションルート: ma_session の行。セッション単位の処理はまずここをロックして順序付ける。
+// - convoy: 1 つの重いトランザクションがテナント全体のロックを握り続け、無関係なセッションの通常処理まで行列で待たされる現象（#13800）。
+// 方針: 通常の処理（ライター更新、ジャーナル commit、ターン投入、ツール結果公開など）はテナントガードを取らずセッション行で順序付け、
+// 本当にテナント排他が必要な受付だけがガードを取る。その場合も 5 秒の上限付きで待ち、503 tenant_guard_contended で素早く失敗する。
+// 各テストは「ガードを外部で保持したまま（コミットしないトランザクション）」別スレッドで処理を走らせ、時間内に終わるか、
+// 名前付きエラーで素早く失敗するかを確認する。InnoDB のギャップロックによるデッドロックは H2 では再現しないので MySQL 専用。
+
 import com.alibaba.druid.pool.DruidDataSource;
 import com.alibaba.qwen.code.managedagent.ExtensionRecordJournal;
 import com.alibaba.qwen.code.managedagent.ManagedHookRecordContractTest;
@@ -90,6 +101,7 @@ class ManagedSessionGuardConvoyIT {
     private JdbcTemplate admin;
     private String schema;
 
+    // 【補足】テストごとに gc_<UUID> という専用データベースを作り、URL の DB 名部分を差し替えて接続、スキーマを初期化する。
     @BeforeEach
     void openSchema() {
         String url = System.getProperty("mysql.url");
@@ -105,6 +117,7 @@ class ManagedSessionGuardConvoyIT {
         ManagedSchema.initialize(source);
     }
 
+    // 【補足】専用データベースを DROP する。トランザクションが漏れているとメタデータロック（MDL）待ちで止まるので、各テストは finally で必ずロールバックする。
     @AfterEach
     void removeSchema() {
         if (admin != null && schema != null) {
@@ -119,6 +132,14 @@ class ManagedSessionGuardConvoyIT {
     // acquires at once reproduces the old shape: every transaction waits on
     // its second borrow until the pool wait budget lapses. On the caller's
     // own connection the probe costs nothing.
+    //
+    // 日本語
+    // v2 の確認処理（probe）は、すでに接続を 1 本持っているトランザクションの中から、プールの 2 本目の接続を
+    // 借りてはならない。プールが満杯になると、DB のロック競合がまったく無い別テナント同士でもプール自体が
+    // デッドロックする。プール上限を 2 にして 4 つのライター取得を同時に走らせると以前の問題が再現する:
+    // どのトランザクションも 2 本目の借用を待ち続け、プールの待ち時間（maxWait）切れで失敗する。
+    // 呼び出し元自身の接続で確認すれば追加コストはかからない。
+    // 【補足】Druid プールの上限 2・待ち 3 秒で 4 テナントが同時に acquireWriter し、30 秒以内に全員が例外なく終わることを確認する。
     @Test
     void poolSaturationDoesNotDeadlockConcurrentAcquiresAcrossTenants() throws Exception {
         String url = System.getProperty("mysql.url");
@@ -161,6 +182,13 @@ class ManagedSessionGuardConvoyIT {
         }
     }
 
+    // 【補足】このファイルの中心となるシナリオ。手順:
+    // 1. victim / blocked の 2 セッションのライターを取り、blocked は復旧ブロック状態にする。ターン投入用セッションも作る。
+    // 2. コミットしないトランザクションで、テナント全体の 2 つのガード（公開ガード lockTenant・配置ガード lockPlacement）を保持する。
+    // 3. その間に別スレッドで、ライター更新・通常認可・フック登録の commit・blockRecovery を実行 → すべて完了する（待たされない）。
+    // 4. 新しいライター取得（late）とライフサイクル認可は、ガードが必要なので 503 tenant_guard_contended で、上限時間内に失敗する。
+    // 5. ターン投入はセッション行とフェンス行で順序付けるので成功する。
+    // 6. 保持を解放すると late のライター取得が成功し、blocked の状態は変わっていない。
     @Test
     void heldTenantGuardsDoNotWedgeUnrelatedSessions() throws Exception {
         var jdbc = new ManagedSchemaJdbcTemplate(source);
@@ -305,6 +333,7 @@ class ManagedSessionGuardConvoyIT {
                 String.class, tenant, "blocked")).isEqualTo("BLOCKED_RESOURCE:a2-witness");
     }
 
+    // 【補足】文字列の SHA-256 を 16 進で返す（CommitResource のダイジェスト用）。
     private static String sha256(String value) throws NoSuchAlgorithmException {
         return HexFormat.of().formatHex(
                 MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
@@ -324,6 +353,9 @@ class ManagedSessionGuardConvoyIT {
      * 重複要求に 409 を返してしまう（#13800 R1）。重複側が待つのはコミット最初の文が取るセッション行
      * で、テナントガードではない。その後の通常の再送検索は待機後のスナップショットを読む。
      */
+    // 【補足】手順: 先行側（winner）が同じ commit をトランザクション内で実行して未コミットのまま保持 → 別スレッドで同じ要求を再送
+    // → 再送側がテナントガードではなくセッション行（`ma_session`）で待っていることを sys.innodb_lock_waits で確認
+    // → winner をコミット → 再送は replayed=true で同じ journalRevision を返す。最後に commitMcpRecord の記録が 1 件だけであることも確認。
     @Test
     void duplicateCommitReplaysOnceTheWinnerReleasesItsGuards() throws Exception {
         var jdbc = new ManagedSchemaJdbcTemplate(source);
@@ -381,6 +413,16 @@ class ManagedSessionGuardConvoyIT {
      * and its creation-mode claim into indexes those Workspaces share; a
      * locking probe of a missing key there would deadlock two of them
      * (InnoDB 1213). H2 takes no gap locks, so only MySQL shows it.
+     *
+     * 日本語
+     * Workspace 上でのセッション作成は、テナントガードではなく選択した Workspace の行で順序付けるので、
+     * 同じテナントでも別々の Workspace での作成は同時に進む。各作成はセッション本体・イベントストリーム・
+     * コマンド受領証・作成モードの確保行を、それらの Workspace が共有するインデックスへ挿入する。
+     * そこで「存在しないキーをロック付きで確認する」と、2 つの作成がデッドロックする（InnoDB エラー 1213）。
+     * H2 はギャップロック（gap lock）を取らないので、この問題は MySQL でしか再現しない。
+     *
+     * 【補足】4 スレッド × 10 件ずつ同時にセッションを作成し、全件成功・件数一致を確認する。CsvSource の 2 引数は
+     * (defaultSelection: Workspace を指定せず既定の ws-0 に作るか, sharedStorage: 全 Workspace が同じストレージを共有するか)。
      */
     @ParameterizedTest
     @CsvSource({"false, false", "false, true", "true, false", "true, true"})
@@ -454,6 +496,15 @@ class ManagedSessionGuardConvoyIT {
      * would gap-lock the tenant-shared resource index, and two Sessions
      * inserting into one gap would deadlock (InnoDB 1213). The probe-first
      * write keeps them apart. H2 takes no gap locks, so only MySQL shows it.
+     *
+     * 日本語
+     * 同じテナント内の別々のセッションのコミットは、現在は同時に実行される。各リビジョンは新しいリソースを公開する。
+     * 存在しないキーをそれぞれロック付きで確認すると、テナント共有のリソースインデックスにギャップロックがかかり、
+     * 同じギャップへ挿入する 2 セッションがデッドロックする（InnoDB 1213）。先にロックなしで確認してから書き込む
+     * 方式（probe-first write）で両者を分離している。H2 はギャップロックを取らないので MySQL でしか再現しない。
+     *
+     * 【補足】4 スレッドがそれぞれ別セッションでモニター記録のチェーン（フィクスチャ monitorChainCases）を次々コミットし、
+     * すべて 120 秒以内に完了する（デッドロックで失敗しない）ことを確認する。
      */
     @Test
     void concurrentCommitsOfOneTenantDoNotDeadlock() throws Exception {
@@ -509,6 +560,10 @@ class ManagedSessionGuardConvoyIT {
      * 取らないことが分かる（設計 2026-11-04-managed-publication-tenant-guards、
      * 2026-11-04-managed-publication-placement）。
      */
+    // 【補足】ツール出力公開（publication）の各段階 reserve → verifyDispatch → finish → prepareAdmission → commitReceipt を、
+    // 両テナントガードを保持した状態で 1 段階ずつ実行し、いずれも completesWhileHeld（上限時間内に完了）を満たすことを確認する。
+    // sessionIsolated で、Workspace 共有のバインディングとセッション分離のバインディングの両方を試す。
+    // objects はインライン保存しか使わない前提のダミー実装（外部ストレージに触れたら AssertionError）。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void heldTenantGuardsBoundPublicationLaneEntries(boolean sessionIsolated) throws Exception {
@@ -627,6 +682,7 @@ class ManagedSessionGuardConvoyIT {
         }
     }
 
+    // 【補足】通常（インライン）のツール結果公開 publishToolResult は、両テナントガードが保持されていても 10 秒以内に成功する。
     @Test
     void ordinaryToolResultPublishesWhileBothTenantGuardsAreHeld() throws Exception {
         var jdbc = new ManagedSchemaJdbcTemplate(source);
@@ -650,6 +706,9 @@ class ManagedSessionGuardConvoyIT {
         }
     }
 
+    // 【補足】セッション inline-one の公開処理を「新規リソースの存在確認 SELECT」の直後で一時停止させ（PauseAfterDataSource）、
+    // その間に別セッション inline-two の公開が完了できることを確認する。存在確認がテナント共有インデックスをロックしていないことの検証。
+    // 最後に一時停止を解除し、両方の公開が成功してリソースが 2 件になる。
     @Test
     void toolResultPublishesToAnotherSessionWhileNewResourceIsProbed() throws Exception {
         var pausing = new PauseAfterDataSource(source, "SELECT " + ManagedSchemaProjection.RESOURCE.columns()
@@ -681,6 +740,7 @@ class ManagedSessionGuardConvoyIT {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource", Integer.class)).isEqualTo(2);
     }
 
+    // 【補足】"tool output" という小さなインラインのツール結果を公開する要求を作る。
     private static ManagedSessionStoreModels.PublishToolResultRequest inlineToolResult() {
         byte[] bytes = "tool output".getBytes(StandardCharsets.UTF_8);
         return new ManagedSessionStoreModels.PublishToolResultRequest(WORKSPACE, "writer-inline", 1,
@@ -688,6 +748,8 @@ class ManagedSessionGuardConvoyIT {
                 ToolPublicationContract.sha256(bytes), Base64.getEncoder().encodeToString(bytes));
     }
 
+    // 【補足】公開ガード保持中でも、ツール出力の読み取りリース（ma_read_lease）の延長は完了する。
+    // innodb_lock_wait_timeout を 5 秒にして、もしロック待ちに入ればすぐ失敗するようにしている。
     @Test
     void readLeaseRenewalCompletesWhileTenantGuardIsHeld() throws Exception {
         var journal = PublicationJournalFixture.create(source);
@@ -715,6 +777,8 @@ class ManagedSessionGuardConvoyIT {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_read_lease", Integer.class)).isZero();
     }
 
+    // 【補足】期限切れの出力捕捉（ma_output_capture）行をフェンスする処理は、テナントガードと対象行が保持されていると
+    // 上限時間内に tenant_guard_contended で失敗する（DB の lock wait timeout 20 秒まで待たない）。解放後は成功し、状態は FENCED になる。
     @Test
     void expiredReservationFenceHasABoundedNamedWait() throws Exception {
         var journal = PublicationJournalFixture.create(source);
@@ -743,6 +807,8 @@ class ManagedSessionGuardConvoyIT {
                 .isEqualTo("FENCED");
     }
 
+    // 【補足】壊れたリソースの隔離（quarantine）はセッションルートの下で処理されるので、テナントガード保持中でも完了し、
+    // リソースは QUARANTINED、捕捉行には隔離フラグが立つ。
     @Test
     void quarantineUnderASessionRootCompletesWhileTenantGuardIsHeld() throws Exception {
         var journal = PublicationJournalFixture.create(source);
@@ -778,6 +844,8 @@ class ManagedSessionGuardConvoyIT {
                 Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】ma_session（ライター更新で）または ma_session_head（FOR UPDATE で）の行が保持されていると、読み取りリースの取得は
+    // 上限時間内に tenant_guard_contended で失敗し、解放後は成功する。リースは使い終わると残らない。
     @Test
     void heldSessionRowsBoundRetentionReads() throws Exception {
         var journal = PublicationJournalFixture.create(source);
@@ -815,7 +883,17 @@ class ManagedSessionGuardConvoyIT {
      * deadlock with a lifecycle holding placement. Now the lifecycle side
      * always completes, the writer fails with the named fence conflict, and
      * an unrelated Session of the same tenant still acquires (#13800 R1).
+     *
+     * 日本語
+     * ライター取得の経路は、ドレイン（drain、セッションを閉じる準備で新規書き込みを止める状態）のフェンスを読む前に
+     * 配置ガード（placement guard）を取る。開始経路は配置をロックしてからドレイン行を挿入するため、以前のように
+     * ドレインを先に確認するとそのギャップロックを保持したまま、配置を持つライフサイクル側とデッドロックしていた。
+     * 現在はライフサイクル側が必ず完了し、ライターは名前付きのフェンス競合エラーで失敗し、同じテナントの無関係な
+     * セッションは引き続きライターを取得できる（#13800 R1）。
      */
+    // 【補足】手順: 配置ガードを保持 → 別スレッドでライター取得（ma_tenant_guard 待ちになるのを確認）→ 保持側でドレイン行を挿入
+    // → ロールバック → ライター取得が例外なく終わり、InnoDB のデッドロック件数が増えていないことを確認。
+    // その後ドレインをコミットした状態を再現すると、victim のライター取得は 409 managed_session_lifecycle_active、無関係な neighbor は成功する。
     @Test
     void writerAcquisitionOrdersPlacementBeforeTheDrainFence() throws Exception {
         var jdbc = new ManagedSchemaJdbcTemplate(source);
@@ -844,6 +922,8 @@ class ManagedSessionGuardConvoyIT {
                 // The begin path's drain insert must complete inside the same
                 // transaction window: a drain-first writer order would have the
                 // writer holding this gap and deadlock the pair.
+                // 開始経路のドレイン行挿入は、同じトランザクションの時間枠内で完了しなければならない。
+                // ライターが「ドレイン確認を先に行う」順序だと、ライターがこのギャップを保持してしまい両者がデッドロックする。
                 jdbc.update("INSERT INTO ma_session_head (tenant_id,"
                                 + " harness_session_id, session_id, head_kind, phase, gmt_create, gmt_modified)"
                                 + " VALUES (?, ?, ?, 'HARNESS', 'DRAINING', " + ManagedSchemaTime.SQL_NOW + ", "
@@ -894,7 +974,13 @@ class ManagedSessionGuardConvoyIT {
      * the acquisition's first root UPSERT, then an ordinary blockRecovery of the
      * same Session queues on the root; releasing the pause must let both
      * complete without an InnoDB deadlock.
+     *
+     * 日本語
+     * ライター取得は、通常のライターがセッションルート（ma_session 行）に並ぶ前に、そのルートを排他的に確保しなければ
+     * ならない。テストではライター取得をルートへの最初の UPSERT 直後で一時停止させ、その間に同じセッションの通常の
+     * blockRecovery をルートに並ばせる。一時停止を解除したとき、両方が InnoDB デッドロックなしに完了する必要がある。
      */
+    // 【補足】一時停止のきっかけは "INSERT INTO ma_session (" で始まる SQL（ルートへの UPSERT）。
     @Test
     void writerAcquisitionHoldsTheSessionRootExclusivelyAgainstOrdinaryWriters() throws Exception {
         assertNoDeadlockAgainstOrdinaryWriter("INSERT INTO ma_session (",
@@ -912,6 +998,7 @@ class ManagedSessionGuardConvoyIT {
      * しないと、先頭行を保持してルートを待つ側と、ルートを保持して先頭行を待つ通常の書き込み側が競合
      * する（#13800）。
      */
+    // 【補足】一時停止のきっかけはドレイン受付状態を読む SQL。ここで止めても通常ライターとデッドロックしないことを確認する。
     @Test
     void ordinaryAuthorizationLocksTheSessionRootBeforeTheHead() throws Exception {
         assertNoDeadlockAgainstOrdinaryWriter("SELECT phase FROM ma_session_head WHERE phase <> 'OPEN'",
@@ -922,6 +1009,9 @@ class ManagedSessionGuardConvoyIT {
                 });
     }
 
+    // 【補足】ワークスペースのライフサイクル操作（CLOSE）の完了処理は公開ガードを必要とする。ガード保持中は上限時間内に
+    // tenant_guard_contended で失敗し、操作行は変化せずセッションは CLOSING のまま。解放後に完了すると CLOSED・COMPLETED・CONFIRMED になり、
+    // session.closed イベントが 1 件だけ出ることを確認する。
     @Test
     void heldPublicationGuardBoundsLifecycleCompletion() throws Exception {
         var fixture = new WorkspaceLifecycleStoreTest.Fixture(source);
@@ -961,10 +1051,13 @@ class ManagedSessionGuardConvoyIT {
     private static final String WORKSPACE = "workspace-a";
     private static final String TOKEN = "w".repeat(32);
 
+    // 【補足】一時停止させる側の処理（ストアとライター付与情報を受け取る関数型インターフェース）。
     private interface PausedCall {
         Object run(JdbcManagedSessionStore store, ManagedSessionStoreModels.WriterGrant grant);
     }
 
+    // 【補足】共通手順: "paused" スレッドで処理を実行し trigger の SQL 直後で停止 → 別スレッドで通常の blockRecovery を実行し、
+    // ロック待ちに入ったことを確認 → 停止を解除 → 両方が例外なく完了し、InnoDB のデッドロック件数が増えていないこと。
     private void assertNoDeadlockAgainstOrdinaryWriter(String trigger, PausedCall paused) throws Exception {
         var pausing = new PauseAfterDataSource(source, trigger);
         var jdbc = new ManagedSchemaJdbcTemplate(pausing);
@@ -997,6 +1090,9 @@ class ManagedSessionGuardConvoyIT {
      * スレッド名が paused の処理を、指定した文字列で始まる最初の SQL 文を実行した直後に一時停止
      * する。
      */
+    // 【補足】Connection と PreparedStatement を java.lang.reflect.Proxy（動的プロキシ）で包み、SQL 実行後に条件に合えば
+    // CountDownLatch で待たせる仕掛け。条件: enabled が true、実行系メソッド（execute*）、スレッド名が "paused"、SQL が trigger で始まる、
+    // まだ一度も止めていない（fired の CAS）。reached で「止まった」ことを通知し、release が来るまで最大 30 秒待つ。
     private static final class PauseAfterDataSource extends DelegatingDataSource {
         private final String trigger;
         private final CountDownLatch reached = new CountDownLatch(1);
@@ -1053,6 +1149,8 @@ class ManagedSessionGuardConvoyIT {
         }
     }
 
+    // 【補足】sys.innodb_lock_waits（MySQL の sys スキーマのロック待ち一覧）を 100ms 間隔で最大 10 秒ポーリングし、
+    // 指定テーブルでロック待ちが発生するまで待つ。
     private static void awaitWaitingLock(JdbcTemplate jdbc, String table)
             throws InterruptedException {
         for (int attempt = 0; attempt < 100; attempt++) {
@@ -1071,6 +1169,10 @@ class ManagedSessionGuardConvoyIT {
     // transaction, and requires it to finish within the hot-path bound.
     // 保持側のトランザクションに参加しないよう別スレッドで処理を実行し、高頻度経路の時間上限内に完了
     // することを確認する。
+    // 【注意: 実装との差異】このコメントの内容は直後の holdBothTenantGuards ではなく、その下の
+    // completesWhileHeld() の説明になっている。holdBothTenantGuards 自体は「コミットしないトランザクションを開き、
+    // 配置ガードと公開（テナント）ガードの両方をロックしたまま、その TransactionStatus を返す」処理。
+    // 呼び出し側は finally で manager.rollback(hold) してロックを解放する。
     private static org.springframework.transaction.TransactionStatus holdBothTenantGuards(JdbcTemplate jdbc,
             DataSourceTransactionManager manager, String tenant) {
         var hold = manager.getTransaction(new DefaultTransactionDefinition());
@@ -1079,6 +1181,7 @@ class ManagedSessionGuardConvoyIT {
         return hold;
     }
 
+    // 【補足】処理を新しいスレッドで実行し（保持側のトランザクションに参加させないため）、上限時間内に完了したことを確認して結果を返す。
     private static <T> T completesWhileHeld(Callable<T> action) throws Exception {
         long before = System.nanoTime();
         try (var pool = Executors.newSingleThreadExecutor()) {
@@ -1088,6 +1191,7 @@ class ManagedSessionGuardConvoyIT {
         }
     }
 
+    // 【補足】処理を新しいスレッドで実行し、503 tenant_guard_contended で失敗すること、しかも上限時間内に失敗したことを確認する。
     private static void assertFastGuardFailure(Callable<Object> action) throws Exception {
         long before = System.nanoTime();
         try (var pool = Executors.newSingleThreadExecutor()) {

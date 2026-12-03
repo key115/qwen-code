@@ -4,11 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: turn-factory.ts の buildTurn()（スタンプから Turn を作る）と
+// groupMessagesIntoTurns()（メッセージ列を promptId ごとのターンに分割する）のテスト。
+// ターンは「ユーザーの 1 回の入力とそれへの応答」のまとまりで、巻き戻しや一覧表示の単位になる。
 import { describe, expect, it } from 'vitest';
 import { buildTurn, groupMessagesIntoTurns } from './turn-factory.js';
 import { buildMessage } from './message-factory.js';
 
 describe('buildTurn', () => {
+  // 【補足】明示した promptText / inputMode やメッセージ群がそのままターンに反映されること。
   it('builds a turn from a stamp', () => {
     const turn = buildTurn({
       promptId: 'p1',
@@ -28,6 +32,7 @@ describe('buildTurn', () => {
     expect(turn.getMessages()).toHaveLength(2);
   });
 
+  // 【補足】promptText を省略した場合、ユーザーメッセージの payload.humanInput から本文と入力モードを導く。
   it('derives prompt text from humanInput payload', () => {
     const turn = buildTurn({
       promptId: 'p1',
@@ -46,6 +51,7 @@ describe('buildTurn', () => {
 });
 
 describe('groupMessagesIntoTurns', () => {
+  // 【補足】同じ promptId が連続するメッセージを 1 ターンにまとめる（p1 が 2 件、p2 が 1 件）。
   it('groups by promptId', () => {
     const turns = groupMessagesIntoTurns([
       buildMessage({ uuid: 'u1', role: 'user', promptId: 'p1' }),

@@ -5,11 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: modelClassification.ts の isGenerationModelId() を検証するユニットテスト。
+// プロバイダーの /models API が返すモデル一覧には、チャット用 LLM 以外に画像・動画・音声生成、音声認識、
+// 埋め込み（embedding）などのモデルも混ざっている。/models は能力情報を返さないため、モデル ID の名前パターン
+// （ファミリー名や -image / -tts / t2v などの接尾辞）でヒューリスティック（経験則）に判定する。
+// true になったモデルはモデル選択肢から除外される（harness/cli/src/ui/auth/AuthDialog.tsx で、modelDiscovery.ts の取得結果に適用）。チャットに使えないモデルを選ぶと
+// 会話が必ず失敗するため、この判定が必要。逆にチャットモデルを誤って除外しないことも重要。
 import { describe, expect, it } from 'vitest';
 
 import { isGenerationModelId } from './modelClassification.js';
 
 describe('isGenerationModelId', () => {
+  // 【補足】生成系・サービス系と判定されるべき ID の一覧（画像/動画/音声/OCR/埋め込み等）。
+  // 'openai/gpt-4o-mini-tts' のようにプロバイダー接頭辞付きの ID でも判定できることを確認。
   it.each([
     'wan2.7-image',
     'wan2.7-image-pro',
@@ -37,6 +45,8 @@ describe('isGenerationModelId', () => {
     expect(isGenerationModelId(id)).toBe(true);
   });
 
+  // 【補足】チャットモデルとして選択可能なままにすべき ID の一覧。
+  // 'gpt-4o'（vision 対応だが生成モデルではない）や 'decision-model-preview'（'-model-' を含むが対象外）を誤判定しないことを確認。
   it.each([
     'qwen3.5-plus',
     'qwen3-coder-plus',

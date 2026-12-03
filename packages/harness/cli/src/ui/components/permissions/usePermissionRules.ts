@@ -25,6 +25,14 @@
 // 保留中の呼び出しの再判定だけが通知され、ルール変更の通知はないため、書き込み側がバージョンを進め、その値に従って読み直す。
 // 管理元はダイアログごとに1つにして子へ渡し、互いの書き込みを見落とさないようにする。
 
+// 【補足】このファイルの役割: /permissions 画面（PermissionRuleList.tsx）が、実行中の権限マネージャー
+// （SessionPermissionManager）からルール一覧と追加信頼ディレクトリを読み、変更を書き込むためのカスタムフック。
+// 仕組み（バージョンカウンター方式）:
+// 1. version という数値の状態を持つ。
+// 2. rules / directories は [permission, version] を依存にした useMemo で、権限マネージャーから毎回取り直す。
+// 3. apply() で applyUpdatesToModule により権限マネージャーを更新し、version を +1 する。
+// 4. version が変わると React が再描画し、useMemo が再計算されて最新のルールが表示される。
+// 権限マネージャー自体は React の状態ではないので、こうして「変わった」ことを React に知らせる必要がある。
 import { useCallback, useMemo, useState } from 'react';
 import {
   applyUpdatesToModule,

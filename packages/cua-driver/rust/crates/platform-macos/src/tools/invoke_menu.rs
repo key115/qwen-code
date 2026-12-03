@@ -18,8 +18,19 @@ use crate::ax::bindings::{
     AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
 
+// 【補足】このファイルの役割: MCP ツール `invoke_menu` の macOS 実装。
+// ["Window", "Move & Resize", "Left"] のようなメニューの表示ラベル列（path）を受け取り、
+// アプリのメニューバーを AX（Accessibility）API でたどって最後の項目を実行（AXPress 等）する。
+// 処理の全体像:
+// 1. 入力検証（path の正規化、pid/window_id の範囲、window_id がその pid のものか）。
+// 2. focus_exact_window で指定ウィンドウを確実にキーウィンドウ・最前面にする（文脈依存メニューのため）。
+// 3. invoke_path でメニューを 1 段ずつ開きながら実行する。
+// 4. 元々最前面だったアプリ/ウィンドウにフォーカスを戻す。
+// resolve_exact_prefix_matching は menu_equivalent.rs（hotkey のメニュー代替経路）からも再利用される。
+// ツール定義（説明文・入力スキーマ）は cua_driver_contract クレートの共通契約から読み込む。
 pub struct InvokeMenuTool;
 
+// 【補足】AX API 呼び出しの応答待ち上限（秒）。応答しないアプリでツール全体が固まるのを防ぐ。
 const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 2.0;
 
 unsafe fn set_messaging_timeout(element: AXUIElementRef) {
@@ -44,6 +55,8 @@ fn def() -> &'static ToolDef {
     })
 }
 
+// 【補足】path の各要素を前後空白除去し、空要素や 1〜16 段の範囲外を拒否する。
+// `collect()` で Iterator<Result<T,E>> を Result<Vec<T>,E> に変換しており、1 つでも Err があればその Err が返る。
 fn normalized_path(path: Vec<String>) -> Result<Vec<String>, String> {
     if path.is_empty() || path.len() > 16 {
         return Err("invoke_menu: path must contain between 1 and 16 segments".into());
@@ -88,6 +101,11 @@ pub(super) unsafe fn resolve_exact_prefix(
     resolve_exact_prefix_matching(menu_bar, prefix, |_| true)
 }
 
+// 【補足】メニューバーから prefix（ラベル列）を 1 段ずつたどり、最後の要素の AX 参照を返す。
+// - 各段でタイトルが完全一致する子が「ちょうど 1 つ」でなければエラー（0 件=見つからない、2 件以上=曖昧）。
+//   推測で選ばないことで、同名項目の誤実行を防ぐ。
+// - 最終段だけ matches_leaf（呼び出し側の追加条件。例: ショートカットが一致し有効）で絞り込む。
+// - 戻り値の AX 参照は呼び出し側が CFRelease する責任を持つ（owns_current で途中の参照も解放管理している）。
 pub(super) unsafe fn resolve_exact_prefix_matching(
     menu_bar: AXUIElementRef,
     prefix: &[String],
@@ -134,6 +152,9 @@ pub(super) unsafe fn resolve_exact_prefix_matching(
     }
 }
 
+// 【補足】要素がサポートする AX アクションから実行するものを優先順に選ぶ。
+// 最終段は「実行」系（AXPress/AXPick/AXConfirm）、途中段は「サブメニューを開く」系（AXShowMenu/AXOpen）も許す。
+// どれも無ければ None（推測で別のアクションを試さない）。
 fn choose_action(actions: &[String], final_segment: bool) -> Option<&'static str> {
     let supports = |name: &str| actions.iter().any(|action| action == name);
     let order: &[&str] = if final_segment {
@@ -144,6 +165,10 @@ fn choose_action(actions: &[String], final_segment: bool) -> Option<&'static str
     order.iter().copied().find(|action| supports(action))
 }
 
+// 【補足】メニュー path を先頭から順に実行する。段ごとにメニューバーから解決し直し、
+// 無効（AXEnabled=false）なら拒否、アクションを実行し、途中段の後は 80ms 待ってサブメニューの描画を待つ。
+// `(|| { ... })()` は即時実行クロージャで、途中の `?` / return をクロージャ内に閉じ込め、
+// どの経路でも最後に app を CFRelease できるようにしている（Java の try-finally の代わり）。
 unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
@@ -300,6 +325,8 @@ fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
     }
 }
 
+// 【補足】「最前面アプリが対象 pid」かつ「そのアプリのフォーカスウィンドウが対象 window_id」なら true。
+// focus_exact_window の安定待ちループで、120ms 連続で true が続くかを判定するのに使う。
 fn exact_window_is_ready(
     frontmost_pid: Option<i32>,
     target_pid: i32,
@@ -309,6 +336,7 @@ fn exact_window_is_ready(
     frontmost_pid == Some(target_pid) && focused_window_id == Some(target_window_id)
 }
 
+// 【補足】invoke_menu の失敗はすべて status="refused"・code="menu_path_unavailable" の構造化拒否として返す。
 fn refusal(message: String) -> ToolResult {
     ToolResult::error(message.clone()).with_structured(serde_json::json!({
         "status": "refused",
@@ -347,6 +375,8 @@ impl Tool for InvokeMenuTool {
             return refusal("invoke_menu: window_id does not belong to pid".into());
         }
 
+        // 【補足】フォーカス操作・AX 呼び出し・sleep を含む同期処理なので spawn_blocking で実行する。
+        // 実行前の最前面アプリとそのウィンドウを記録しておき、成否にかかわらず最後に元へ戻す。
         let outcome = tokio::task::spawn_blocking(move || {
             let prior_frontmost = crate::apps::frontmost_pid();
             let prior_frontmost_window =
@@ -379,6 +409,9 @@ impl Tool for InvokeMenuTool {
         .await;
 
         match outcome {
+            // 【補足】外側の Ok/Err は spawn_blocking のスレッド結果、内側は invoke_path の結果。
+            // 成功しても「コマンドの効果」は確認できないため ActionEffect::Unverifiable として記録し、
+            // LLM には新しい状態を取得して効果を確認するよう促している。
             Ok(Ok(())) => ToolResult::text(
                 "Resolved the live native menu path and dispatched its final accessibility action; verify the command's semantic effect from fresh state.",
             )
@@ -406,6 +439,7 @@ impl Tool for InvokeMenuTool {
 mod tests {
     use super::*;
 
+    // 【補足】テスト: path の前後空白は除去され、空白だけの段は拒否されること。
     #[test]
     fn path_normalization_rejects_empty_segments() {
         assert_eq!(
@@ -415,6 +449,7 @@ mod tests {
         assert!(normalized_path(vec!["Window".into(), "  ".into()]).is_err());
     }
 
+    // 【補足】テスト: AXPress が優先されること、最終段では AXShowMenu（メニューを開くだけ）を実行扱いにしないこと。
     #[test]
     fn action_selection_is_explicit_and_ordered() {
         let actions = vec!["AXShowMenu".into(), "AXPress".into()];
@@ -423,6 +458,7 @@ mod tests {
         assert_eq!(choose_action(&["AXShowMenu".into()], true), None);
     }
 
+    // 【補足】テスト: 最前面アプリとフォーカスウィンドウの両方が一致した場合だけ準備完了とみなすこと。
     #[test]
     fn menu_focus_requires_the_exact_frontmost_app_and_window() {
         assert!(exact_window_is_ready(Some(7), 7, Some(42), 42));

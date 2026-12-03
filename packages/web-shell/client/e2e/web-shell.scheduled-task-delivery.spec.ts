@@ -11,6 +11,18 @@ import {
   installMockDaemon,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 「スケジュールタスク（Scheduled tasks、cron で定期実行するプロンプト）」の
+// 編集フォームにある「配信（Delivery）」設定、つまり実行結果を DingTalk 等のチャット Channel に
+// 送る宛先の作成・保持・変更・解除を検証する Playwright E2E テスト。
+// 仕組み:
+// - ./utils/mockDaemon.ts で基本のデーモンを仕込み、その上に install() 内の page.route('**/*') で
+//   /channels（Channel 一覧）、/channel/observed-contacts（最近観測した宛先候補）、
+//   /scheduled-tasks（タスクの一覧・作成・更新）だけをこのテスト専用に差し替える。
+// - 書き込み要求は writes、読み取り要求は reads に記録し、送られた JSON ボディを検証する。
+// 重要な仕様: 保存時に配信設定を変えていなければボディに delivery を含めない（既存値を保持）、
+// 明示的に「配信なし」にしたときだけ delivery: null を送る。
+// 型 DaemonScheduledTask は ../daemon/workspace/types.ts の定義（デーモン API の形）。
+
 const primaryCwd = '/tmp/qwen-delivery-primary';
 const secondaryCwd = '/tmp/qwen-delivery-secondary';
 const target = {
@@ -18,8 +30,12 @@ const target = {
   type: 'chat' as const,
   id: 'chat-1',
 };
+// 【補足】`as const` はリテラル型（'channel' という文字列そのもの）として固定する指定。
+// これが無いと型が string に広がり、ユニオン型（'channel' | ...）を要求する型に代入できない。
 const delivery = { kind: 'channel' as const, target };
 
+// 【補足】既定値で埋めたスケジュールタスクを作り、overrides で一部だけ上書きするファクトリー。
+// Partial<T> は「T の全プロパティを省略可能にした型」（Java のビルダーで一部だけ設定するイメージ）。
 function task(
   overrides: Partial<DaemonScheduledTask> = {},
 ): DaemonScheduledTask {
@@ -40,6 +56,15 @@ function task(
   };
 }
 
+// 【補足】各テスト共通の準備。モックデーモンと追加の route を仕込み、/scheduled-tasks 画面を開く。
+// options でシナリオを切り替える:
+// - capable=false: 'channel_delivery' 機能を広告しない（配信非対応のデーモン）
+// - multiWorkspace: 2 つ目のワークスペース（secondary）を追加
+// - omitWorkspaces: capabilities から workspaces を消す（古いデーモンの起動時応答を再現）
+// - channelsFail / contactsFail: 各 API を 500 エラーにする
+// - deferPrimaryContacts: primary の宛先候補の応答を保留し、releaseContacts() で後から返す（遅延応答の再現）
+// - configuredWebhook: 宛先が Channel 側で固定設定された送信専用 Webhook 型を ops-bot に割り当てる
+// 戻り値は記録用配列と、保留応答の解放・宛先候補を空にする操作関数。
 async function install(
   page: Page,
   baseURL: string,
@@ -140,6 +165,9 @@ async function install(
   const reads: string[] = [];
   const pendingContacts: Array<() => Promise<void>> = [];
   let contactsVisible = true;
+  // 【補足】全リクエストを見る route。ページ遷移はそのまま通し、パスに 'secondary'（または
+  // secondary の cwd）を含むかでどちらのワークスペース宛ての要求かを判定する。
+  // 該当しない要求は route.fallback() で先に登録したモックデーモンへ回す。
   await page.route('**/*', async (route) => {
     if (route.request().isNavigationRequest()) return route.continue();
     const path = new URL(route.request().url()).pathname;
@@ -218,12 +246,16 @@ async function install(
               : [],
           },
         });
+      // 【補足】応答関数を配列に溜めて返さずにおくと、ブラウザー側では要求が「処理中」のまま残る。
+      // これで「ワークスペース切り替え後に古い応答が遅れて届く」競合状態を再現できる。
       if (options.deferPrimaryContacts && !secondary) {
         pendingContacts.push(respond);
         return;
       }
       return respond();
     }
+    // 【補足】/scheduled-tasks（一覧・作成）と /scheduled-tasks/:id（更新）を扱う簡易インメモリ実装。
+    // GET は一覧を返し、POST は新規タスクを追加、それ以外（PATCH 等）は既存タスクにボディをマージする。
     const match = path.match(/\/scheduled-tasks(?:\/([^/]+))?$/);
     if (!match) return route.fallback();
     if (method === 'GET')
@@ -261,6 +293,8 @@ async function install(
   };
 }
 
+// 【補足】新規作成フォームを開いてプロンプトを入力し、実行方式（Run in）を 'dedicated'
+// （専用の永続セッションで実行）にする。'per_run'（毎回新規セッション）は Channel 配信と両立しないため。
 async function createForm(page: Page) {
   await page
     .getByRole('button', { name: 'New scheduled task', exact: true })
@@ -273,6 +307,8 @@ async function createForm(page: Page) {
     .selectOption('dedicated');
 }
 
+// 【補足】配信 Channel に release-bot を選び、宛先候補から chat-1 を選ぶ。候補の option の値は
+// 宛先オブジェクトを JSON 文字列にしたものなので JSON.stringify(target) で指定する。
 async function selectDelivery(page: Page) {
   await page
     .getByRole('combobox', { name: 'Delivery Channel', exact: true })
@@ -282,6 +318,14 @@ async function selectDelivery(page: Page) {
     .selectOption(JSON.stringify(target));
 }
 
+// 【補足】宛先が Channel 側で固定設定された Webhook 型（configuredWebhook）の共通検証シナリオ。手順:
+// 1. ops-bot を選ぶと「設定済みの宛先に送る」旨のヒントが出て、宛先 ID 入力や候補は表示されず、
+//    宛先候補 API（observed-contacts）も呼ばれない。
+// 2. 通常の release-bot に切り替えると手入力欄が戻り、再び ops-bot にすると消える。
+// 3. モバイル幅（390px）でダイアログが横にはみ出さないこと（scrollWidth <= clientWidth）を確認。
+// 4. 作成時は宛先 id: 'default' が送られ、編集で変更しなければ delivery を送らず、
+//    Channel を空にして保存すると delivery: null が送られる。
+// 最後に、ページで JS エラーやコンソールエラーが発生していないことを確認する。
 async function useConfiguredDestination(
   page: Page,
   baseURL: string,
@@ -376,6 +420,7 @@ async function useConfiguredDestination(
   expect(errors).toEqual([]);
 }
 
+// 【補足】4 種類の Webhook 型それぞれについて同じシナリオを test として生成する（パラメーター化テスト）。
 for (const type of [
   'dingtalk-webhook',
   'feishu-webhook',
@@ -390,6 +435,9 @@ for (const type of [
   });
 }
 
+// 【補足】固定宛先型の Channel に、本来あり得ない宛先（type: 'user'、前後空白付きの id）が
+// 保存済みだった場合、編集画面でもその値を勝手に書き換えずに保持し（名前変更だけなら delivery を送らない）、
+// ユーザーが「Use configured destination」を押したときだけ既定宛先に修復することを検証する。
 test('preserves an unsupported saved configured target until explicit repair @smoke', async ({
   page,
   baseURL,
@@ -444,6 +492,13 @@ test('preserves an unsupported saved configured target until explicit repair @sm
   });
 });
 
+// 【補足】配信設定のライフサイクル全体を 1 本で通す主要テスト:
+// 1. 作成: 宛先候補は選んだ Channel のものだけ。Channel を切り替えると入力済みの宛先がリセットされる。
+//    宛先 ID 未入力で Create するとエラー表示（alert）になり、要求は送られない。
+// 2. 保持: 候補一覧から宛先が消えても（hideContacts）、保存済み ID は保持され注意書きが出る。
+//    名前だけ変えて保存すると delivery を送らない。
+// 3. 変更: 前後に空白がある ID には警告と「空白を除去」ボタンが出て、除去後の値で保存される。
+// 4. 解除: Channel を空にして保存すると delivery: null が送られ、カードから配信表示が消える。
 test('creates, preserves, changes and explicitly clears scheduled delivery @smoke', async ({
   page,
   baseURL,
@@ -510,6 +565,8 @@ test('creates, preserves, changes and explicitly clears scheduled delivery @smok
     'chat-1',
   );
   await page.screenshot({ path: info.outputPath('delivery-saved-card.png') });
+  // 【補足】宛先候補を空にしてから編集を開く。waitForResponse はクリック前に仕掛けておかないと
+  // 応答を取り逃すため、Promise を先に作ってからクリックし、その後 await する。
   state.hideContacts();
   const refreshedContacts = page.waitForResponse(
     (response) =>
@@ -589,6 +646,8 @@ test('creates, preserves, changes and explicitly clears scheduled delivery @smok
   expect(errors).toEqual([]);
 });
 
+// 【補足】起動時の capabilities に workspaces が無い（古い／簡易なデーモン）場合でも、
+// primary の cwd を使って Channel 一覧を /workspaces/<cwd>/channels から読み、配信付きタスクを作れることを検証する。
 test('uses the primary cwd when bootstrap capabilities omit workspaces @smoke', async ({
   page,
   baseURL,
@@ -615,6 +674,10 @@ test('uses the primary cwd when bootstrap capabilities omit workspaces @smoke', 
   });
 });
 
+// 【補足】新規作成の既定の実行方式は 'per_run'（毎回新しいセッション）で、これは Channel 配信と両立しない。
+// 配信を選ぶと競合のヒントが表示され、そのまま Create しても保存されず（実行方式を勝手に変えない）、
+// ユーザーが配信をオフにして初めて保存されることを検証する。あわせて、モバイル幅で 200 文字の ID を
+// 入れてもダイアログや宛先表示が横にはみ出さないことも確認する。
 test('requires explicit per-run delivery resolution in a narrow Chromium viewport @smoke', async ({
   page,
   baseURL,
@@ -681,6 +744,9 @@ test('requires explicit per-run delivery resolution in a narrow Chromium viewpor
   expect(state.writes[0]!.body).not.toHaveProperty('delivery');
 });
 
+// 【補足】デーモンが 'channel_delivery' 機能を持たない場合: 保存済みの宛先は表示されるが編集不可（disabled）、
+// 'per_run' の選択肢も無効化され、名前変更の保存で delivery を送らず（既存値を壊さない）、
+// Channel 系 API を一切読まない（reads が空）ことを検証する。
 test('preserves saved targets without delivery capability @smoke', async ({
   page,
   baseURL,
@@ -714,6 +780,9 @@ test('preserves saved targets without delivery capability @smoke', async ({
   expect(state.reads).toEqual([]);
 });
 
+// 【補足】競合状態（race condition）の検証。primary の宛先候補の応答を保留したままワークスペースを
+// secondary に切り替え、その後に primary の古い応答が遅れて届いても候補一覧や入力値を上書きしないこと、
+// そして作成要求が /workspaces/secondary/scheduled-tasks に送られることを確認する。
 test('ignores late contacts and scopes discovery and creation when workspace changes @smoke', async ({
   page,
   baseURL,
@@ -784,6 +853,8 @@ test('ignores late contacts and scopes discovery and creation when workspace cha
   );
 });
 
+// 【補足】宛先候補 API は Channel を選ぶまで呼ばれない（無駄な通信をしない）こと、
+// 候補の取得に失敗してもエラー文言を出しつつ手入力の宛先 ID で作成できることを検証する。
 test('loads contacts only for delivery and accepts manual IDs when discovery fails @smoke', async ({
   page,
   baseURL,
@@ -819,6 +890,8 @@ test('loads contacts only for delivery and accepts manual IDs when discovery fai
   });
 });
 
+// 【補足】Channel 一覧と宛先候補の両方が取得失敗しても、保存済みの配信設定を「利用不可」扱いで
+// 消したりせず保持し、名前変更の保存で delivery を送らないことを検証する（障害時のデータ保護）。
 test('preserves saved delivery when Channels and contact discovery fail @smoke', async ({
   page,
   baseURL,

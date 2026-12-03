@@ -12,6 +12,12 @@ import { PluginCommandLifecycle } from './plugin-command-lifecycle.js';
 import type { HookRequestAttribution } from '../hooks/types.js';
 import { tmpdir } from 'node:os';
 
+// 【補足】このファイルの役割: plugin-command-lifecycle.ts の PluginCommandLifecycle（プラグインの
+// スラッシュコマンド 1 回分の実行を計測し、PostToolUse / PostToolUseFailure フックへ通知するクラス）を検証する。
+// 本番では packages/harness/cli/src/services/PluginCommandLoader.ts がコマンド実行時に使う。
+
+// 【補足】テスト用の Config を作り、getHookSystem() をスパイして成功通知 post と失敗通知 failure の
+// 偽関数を返すようにする。`as never` は型チェックを黙らせるための強制キャスト（必要なメソッドだけの偽物のため）。
 function setup() {
   const config = new Config({
     loadedSettings: createEmptyLoadedSettings(),
@@ -38,6 +44,10 @@ describe(
   () => {
     afterEach(() => vi.restoreAllMocks());
 
+    // 【補足】計測に載せるプラグイン名の優先順位を確認する（%j は引数を JSON 表示する書式）:
+    // 1. マーケットの displayName（空白だけなら無効扱い） 2. marketItemId
+    // 3. 読み込み時のプラグイン名（前後の空白は除去される）。
+    // post.mock.calls[0][11] は 1 回目の呼び出しの 12 番目の引数（帰属情報 attribution）。
     it.each([
       [{ displayName: 'Marketplace name', marketItemId: 'market-id' }, 'Marketplace name'],
       [{ displayName: ' ', marketItemId: 'market-id' }, 'market-id'],
@@ -60,6 +70,12 @@ describe(
       },
     );
 
+    // 【補足】次の 3 点をまとめて確認する:
+    // 1. 帰属情報はコンストラクタ時点で固定される（後で metadata.displayName を変えても 'Original' のまま）
+    // 2. 所要時間はフック通知を待つ前に確定する（performance.now を 100→125.7 に偽装し 25ms。
+    //    フック内で 900 に進めても影響しない）
+    // 3. succeed/fail は最初の 1 回だけ有効で、2 回目の succeed や後からの fail は無視される
+    // また計測データに不要な項目（pluginCommand や mcpServerName など）が混ざらないことも確認する。
     it(
       'snapshots plugin ownership and expansion duration before awaiting hooks, once per invocation',
       async () => {
@@ -116,6 +132,8 @@ describe(
         });
       }
     );
+    // 【補足】展開失敗時は failure フックに通知される。エラーコード errorCode は、エラーに明示的な
+    // code がある場合だけ載せる（無いのに undefined などを載せない）。帰属不明のプラグイン名は 'unknown'。
     it.each([undefined, 'EXPLICIT_CODE'])(
       'reports expansion failure and only explicit error codes (%s)',
       async (code) => {
@@ -156,6 +174,8 @@ describe(
         else expect(facts).not.toHaveProperty('errorCode');
       },
     );
+    // 【補足】計測用フックが失敗（例外）しても、コマンド自体の実行結果には影響させない。
+    // succeed() は例外を握りつぶして正常に完了する（計測の失敗でユーザー操作が壊れないように）。
     it(
       'contains hook failures without changing command behavior',
       async () => {

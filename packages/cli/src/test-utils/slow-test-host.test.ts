@@ -9,6 +9,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { isSlowTestHost, slowHostBudgetMs } from './slow-test-host.js';
 
+// 【補足】このファイルの役割: slow-test-host.ts の判定ロジックを検証する。
+// node:os の loadavg()（ロードアベレージ）と availableParallelism()（並列数）をモックして、
+// 実際のマシンの負荷に左右されずに「遅いホスト」判定の境界値を確かめる。
+// 既定は 64 並列・負荷 0（空いているホスト）で、各テストが必要な値だけ上書きする。
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:os')>();
   return {
@@ -51,6 +55,7 @@ describe('isSlowTestHost', () => {
     expect(isSlowTestHost()).toBe(true);
   });
 
+  // 【補足】境界値テスト: 64 並列なら 32 未満は速い、32 以上は遅い。
   it('splits at half the available parallelism without RUNNER_NAME', () => {
     delete process.env['RUNNER_NAME'];
     vi.mocked(os.loadavg).mockReturnValue([31.9, 0, 0]);
@@ -82,6 +87,7 @@ describe('slowHostBudgetMs', () => {
     expect(slowHostBudgetMs(10_000, 45_000)).toBe(10_000);
   });
 
+  // 【補足】GitHub ホストのランナーのように RUNNER_NAME があっても ecs-qwen- でなければ、負荷で判定する。
   it('keeps the fast budget when RUNNER_NAME is present but not the ecs pool', () => {
     process.env['RUNNER_NAME'] = 'GitHub Actions 7';
     vi.mocked(os.loadavg).mockReturnValue([2, 0, 0]);

@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: MCP（Model Context Protocol）サーバーが公開するツールを、
+// Qwen Code の「ツール」として扱えるようにするアダプター層。
+// - discoverTools(): MCP サーバーに tools/list を投げ、各ツール定義を DiscoveredMCPTool に包んで返す
+//   （呼び出し元: mcp/client/mcpClient.ts の discoverTools()、mcp/connector/transport/sdk-control.ts）。
+// - DiscoveredMCPTool: ツール定義（宣言）。モデルに見せる名前・スキーマ・権限判定用の情報を持つ。
+// - DiscoveredMCPToolInvocation: 1 回分の呼び出し。MCP の tools/call を実行し、結果を
+//   モデル向けの Part[]・UI 表示用テキスト・トランスクリプト保存用の形式へ正規化する。
+// - McpCallableTool: @google/genai の CallableTool インターフェースに合わせた低レベルの呼び出し口。
+//   タイムアウト（ハード/アイドル）・進捗通知（progressToken）・引数キー名の復元を担当する。
+// ツール名は `mcp__<server>__<tool>` 形式（例: `mcp__github__create_issue`）に正規化される。
 import { safeJsonStringify } from '../../utils/safeJsonStringify.js';
 import {
   normalizeMcpMarketplaceMetadata,
@@ -54,6 +64,9 @@ import type {
 
 // The qualified-name primitives live in a leaf module so that tool-name
 // constants can classify a name without importing this file.
+// 修飾名（qualified name）を扱う基本関数は末端モジュール（leaf module）に置いてある。
+// これにより、ツール名の定数側がこのファイルを import せずに名前を分類できる
+// （このファイルは依存が多いので、import すると循環参照や読み込みコストが生じるため）。
 import {
   MCP_QUALIFIED_NAME_SEPARATOR,
   MCP_TOOL_PREFIX,
@@ -86,6 +99,8 @@ import {
 import type { McpProgressReporter } from '../client/progress.js';
 import { inferMcpTransportType } from '../client/mcpClient.js';
 
+// 【補足】mcp-names.js の関数をこのファイルからも再エクスポートする。既存の呼び出し元が
+// `mcp-tool.js` から import しているため、移設後も互換性を保つ目的。
 export {
   MCP_QUALIFIED_NAME_SEPARATOR,
   MCP_TOOL_PREFIX,
@@ -97,9 +112,15 @@ export {
 /**
  * Assembles a fully qualified MCP tool name (or wildcard pattern) from its server and tool components.
  *
- * @param serverName The backend MCP server name (can be '*' for global wildcards).
- * @param toolName The name of the tool (can be undefined or '*' for tool-level wildcards).
- * @returns The fully qualified name (e.g., `mcp__server__tool`, `mcp__*`, `mcp__server__*`).
+ * 日本語
+ * サーバー名とツール名から、完全修飾された MCP ツール名（またはワイルドカードのパターン）を組み立てる。
+ * 【補足】主に権限ルール（permissions/settings/startup-rules.ts など）で
+ * 「このサーバーの全ツール」「全 MCP ツール」を表すパターンを作るために使う。
+ * 正規化（normalizeMcpSegment）はしない点が buildMcpToolName() との違い。
+ *
+ * @param serverName The backend MCP server name (can be '*' for global wildcards).（MCP サーバー名。'*' なら全サーバー対象のワイルドカード）
+ * @param toolName The name of the tool (can be undefined or '*' for tool-level wildcards).（ツール名。undefined または '*' ならツール単位のワイルドカード）
+ * @returns The fully qualified name (e.g., `mcp__server__tool`, `mcp__*`, `mcp__server__*`).（完全修飾名）
  */
 export function formatMcpToolName(
   serverName: string,
@@ -120,6 +141,11 @@ export function formatMcpToolName(
 /**
  * Builds a fully qualified MCP tool name from unnormalized server and tool
  * names. Inverse of {@link parseMcpToolName}.
+ *
+ * 日本語
+ * 正規化前のサーバー名・ツール名から完全修飾 MCP ツール名を作る。{@link parseMcpToolName} の逆変換。
+ * 【補足】各セグメントは normalizeMcpSegment() で LLM API が受け付ける文字だけに置き換えられる
+ * （例: サーバー名 `my server` → `my_server` のような変換。詳細は mcp-names.ts）。
  */
 export function buildMcpToolName(serverName: string, toolName: string): string {
   return `${MCP_TOOL_PREFIX}${normalizeMcpSegment(serverName)}${MCP_QUALIFIED_NAME_SEPARATOR}${normalizeMcpSegment(toolName)}`;
@@ -128,6 +154,12 @@ export function buildMcpToolName(serverName: string, toolName: string): string {
 /**
  * Interface representing metadata annotations specific to an MCP tool.
  * Ensures strongly-typed access to server-level properties.
+ *
+ * 日本語
+ * MCP ツール固有のメタデータ注釈（annotation）を表すインターフェース。
+ * サーバー単位のプロパティへ型安全にアクセスできるようにする。
+ * 【補足】`extends Record<string, unknown>` は「任意のキーを持てるオブジェクト」に
+ * `_serverName` だけは必ず string で存在することを追加で保証する、という意味。
  */
 export interface McpToolAnnotation extends Record<string, unknown> {
   _serverName: string;
@@ -135,6 +167,12 @@ export interface McpToolAnnotation extends Record<string, unknown> {
 
 /**
  * Type guard to check if tool annotations implement McpToolAnnotation.
+ *
+ * 日本語
+ * ツールの注釈が McpToolAnnotation を満たすかを判定する型ガード（type guard）。
+ * 【補足】戻り値型 `annotation is McpToolAnnotation` により、true を返した分岐では
+ * TypeScript が annotation を McpToolAnnotation として扱ってくれる（Java の instanceof 後の
+ * スマートキャストに近いが、実行時チェックの中身は自分で書く必要がある）。
  */
 export function isMcpToolAnnotation(
   annotation: unknown,
@@ -151,6 +189,11 @@ export function isMcpToolAnnotation(
 type ToolParams = Record<string, unknown>;
 
 // Discriminated union for MCP Content Blocks to ensure type safety.
+// MCP のコンテンツブロックを型安全に扱うための判別可能ユニオン（discriminated union）。
+// 【補足】各型が `type: 'text'` のようなリテラル型の共通フィールドを持つので、
+// `switch (block.type)` で分岐すると各 case 内で型が自動的に絞り込まれる。
+// MCP の tools/call 結果の content 配列には、テキスト・画像・音声・埋め込みリソース・
+// リソースへのリンクの 5 種類が入りうる。
 type McpTextBlock = {
   type: 'text';
   text: string;
@@ -198,6 +241,9 @@ type McpResourceLinkBlock = {
   _meta?: Record<string, unknown>;
 };
 
+// 【補足】MCP サーバーから返る CallToolResult のうち、このファイルが参照するフィールドだけを
+// 緩く型付けしたもの。サーバー実装によって isError が文字列 'true' で来たり、
+// 旧形式の error フィールドで来たりするため、型を unknown 寄りにしてある。
 interface McpCallToolResult {
   content?: unknown;
   structuredContent?: unknown;
@@ -206,6 +252,11 @@ interface McpCallToolResult {
   error?: unknown;
 }
 
+// 【補足】normalizeMcpToolResult() の戻り値。1 つの MCP 結果を用途別に変換したものをまとめる。
+// - toolUseResult: トランスクリプト（会話履歴）に保存する意味的な結果
+// - mcpResult: 元の MCP 結果（UI の MCP Apps 等が使う）
+// - mcpMeta: `_meta` と structuredContent
+// - modelParts: LLM に返す Part[]（@google/genai の形式）
 interface NormalizedMcpToolResult {
   toolUseResult: McpSemanticToolResult;
   mcpResult?: ToolResult['mcpResult'];
@@ -225,24 +276,36 @@ type McpContentBlock =
  * an MCP tool. This lets callers reverse-map a normalized registry name
  * (which may have had invalid characters rewritten) back to the original
  * server/tool pair.
+ *
+ * 日本語
+ * MCP ツールの元の（正規化前の）サーバー名とツール名を保持するメタデータ。
+ * 正規化されたレジストリ名（不正な文字が書き換えられている可能性がある）から、
+ * 元のサーバー名・ツール名の組へ逆引きできるようにする。
  */
 export interface McpInfo {
   serverName: string;
   toolName: string;
 }
 
+// 【補足】設定ファイルの toolOverrides（ツール単位の上書き）とサーバー単位の deferred から
+// discoverTools() で組み立てられる、ツールの公開方法に関する拡張情報。
+// - exposedName: モデルに見せる別名（`mcp__server__tool` ではなく短い名前で呼ばせたい場合）
+// - alwaysLoad: 遅延読み込み（deferred）の対象から外し、常にモデルへ宣言する
 export interface McpToolExtension {
   exposedName?: string;
   alwaysLoad?: boolean;
-  /** Server-level opt-in: reached through CodeMode discovery or MCP meta tools, not declared. */
+  /** Server-level opt-in: reached through CodeMode discovery or MCP meta tools, not declared. （サーバー単位のオプトイン: モデルにはツールとして宣言せず、CodeMode の探索や MCP メタツール経由で到達させる） */
   deferred?: boolean;
 }
 
+// 【補足】MCP ツールの「1 回の呼び出し」を表すクラス。DiscoveredMCPTool.createInvocation() で
+// 生成され、ツール実行器（tool-executor）から execute()/executeWithContext() が呼ばれる。
+// Java でいえば「ツール定義（DiscoveredMCPTool）がファクトリで、これは引数を束ねたコマンドオブジェクト」。
 export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
   ToolParams,
   ToolResult
 > {
-  /** Original (unnormalized) server+tool names preserved for reverse lookup. */
+  /** Original (unnormalized) server+tool names preserved for reverse lookup. （逆引き用に保持する、正規化前のサーバー名+ツール名） */
   readonly mcpInfo: McpInfo;
   private readonly pluginHookContext: McpMarketplaceMetadata;
   readonly pluginMarketplace: Readonly<PluginMarketplaceMetadata>;
@@ -273,6 +336,10 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     this.mcpInfo = { serverName, toolName: serverToolName };
     // Detach invocation ownership from the discovery snapshot; later reloads
     // and mutable hook payloads must not change this call's attribution.
+    // 呼び出しの所有者情報を探索時のスナップショットから切り離す。後で MCP 設定が再読み込みされたり、
+    // フックのペイロードが書き換えられたりしても、この呼び出しの帰属（どのプラグイン由来か）が
+    // 変わってはならないため。
+    // 【補足】normalize で新しいオブジェクトにコピーし、Object.freeze で変更不可にしている。
     this.pluginHookContext = normalizeMcpMarketplaceMetadata(plugin);
     this.pluginMarketplace = Object.freeze(
       normalizePluginMarketplaceMetadata(pluginMarketplace),
@@ -286,11 +353,21 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
   // Determine if the response contains tool errors
   // This is needed because CallToolResults should return errors inside the response.
   // ref: https://modelcontextprotocol.io/specification/2025-06-18/schema#calltoolresult
+  //
+  // 日本語
+  // レスポンスにツールのエラーが含まれているかを判定する。
+  // MCP 仕様では CallToolResult はエラーを例外ではなくレスポンス内（isError: true）で返すため、
+  // この判定が必要になる。
   isMCPToolError(rawResponseParts: Part[]): boolean {
     const response = rawResponseParts?.[0]?.functionResponse?.response;
     return isMcpErrorResponse(response as McpCallToolResult | undefined);
   }
 
+  // 【補足】ツール実行器から呼ばれる入口。モデル名・セッション ID・作業ディレクトリなどを
+  // mcpModelContext（AsyncLocalStorage 相当の非同期コンテキスト）に載せてから実行する。
+  // こうすると、深い階層の処理（例: McpCallableTool.callTool() の sessionId 取得、
+  // MCP の sampling/roots 応答）が引数で受け渡さなくても現在の呼び出し情報を参照できる。
+  // Java の ThreadLocal に近いが、await をまたいでも値が引き継がれる点が異なる。
   override executeWithContext(ctx: ToolUseContext): Promise<ToolResult> {
     const workspaceContext = ctx.config?.getWorkspaceContext();
     const modelInfo: McpModelInfo = {
@@ -309,6 +386,11 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     return this.executeRaw(signal);
   }
 
+  // 【補足】実際の呼び出し処理。流れ:
+  //   1. スキーマに合わせて引数の型を補正（例: "3" → 3）
+  //   2. AbortSignal と競争（race）させながら MCP ツールを呼ぶ
+  //   3. 失敗時はキャンセルなら再 throw、それ以外はエラー結果（ToolResult.error）に変換
+  //   4. 結果を正規化 → 出力サイズを検証・切り詰め → ToolResult を組み立てて返す
   private async executeRaw(signal: AbortSignal): Promise<ToolResult> {
     const startedAt = Date.now();
     runLogger.log(
@@ -317,6 +399,8 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
 
     // Coerce argument types based on MCP schema to handle models
     // that output all parameter values as strings.
+    // すべての引数値を文字列で出力してしまうモデルに対応するため、MCP のスキーマに基づいて
+    // 引数の型を補正（coerce）する。
     const schemaProps = (
       this.toolParameterSchema as Record<string, unknown> | undefined
     )?.['properties'] as Record<string, unknown> | undefined;
@@ -333,6 +417,10 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     let rawResponseParts: Part[];
     try {
       // Race MCP tool call with abort signal to respect cancellation.
+      // キャンセルを尊重するため、MCP ツール呼び出しと中断シグナル（AbortSignal）を競争させる。
+      // 【補足】callTool() 側が signal を無視して返ってこない場合でも、ユーザーが Esc 等で
+      // 中断した時点で AbortError で即座に抜けられるようにする。cleanup() でリスナーを外すのは、
+      // 長寿命の signal にリスナーが溜まり続ける（メモリリーク）のを防ぐため。
       rawResponseParts = await new Promise<Part[]>((resolve, reject) => {
         if (signal.aborted) {
           const error = new Error('Tool call aborted');
@@ -363,6 +451,8 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
           });
       });
     } catch (error) {
+      // 【補足】キャンセルは上位（スケジューラー）が「中断」として扱うので例外のまま投げ直す。
+      // それ以外の失敗（接続断・タイムアウト等）はモデルに見せるエラー結果に変換して返す。
       if (isCancelledError(error, signal)) throw error;
       const result = createMcpToolErrorResult(error);
       runLogger.warn(
@@ -376,6 +466,8 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
       this.serverName,
       this.serverToolName,
     );
+    // 【補足】巨大な出力でコンテキストウィンドウを溢れさせないよう、モデル向けの Part[] を
+    // 検証・切り詰める。切り詰めが起きた場合は、保存用の結果も切り詰め後の内容から作り直す。
     const validatedOutput = validateAndTruncateMcpTextOutputWithResult(
       normalized.modelParts,
       this.serverName,
@@ -389,6 +481,8 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     const result: ToolResult = {
       // Keep semantic persistence empty while allowing the scheduler's shared
       // no-output mapper to produce the provider-facing completion sentinel.
+      // 出力が空のときは保存内容を空のままにし、スケジューラー共通の「出力なし」変換処理が
+      // プロバイダー（LLM API）向けの完了を示す定型文を生成できるようにする。
       llmContent: toolResultParts.length > 0 ? toolResultParts : '',
       returnDisplay: displayText,
       toolUseResult,
@@ -409,15 +503,20 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
   override getDisplayTitle(): string {
     // If it's a known terminal execute tool provided by JetBrains or similar,
     // and a command argument is present, return just the command.
+    // JetBrains などが提供する既知のターミナル実行ツールで command 引数がある場合は、
+    // コマンド文字列だけをタイトルとして返す。
     const command = this.params['command'];
     if (typeof command === 'string') {
       return command;
     }
 
     // Otherwise fallback to the display name or server tool name
+    // それ以外は表示名、なければサーバー上のツール名にフォールバックする。
     return this.displayName || this.serverToolName;
   }
 
+  // 【補足】権限確認ダイアログ等に出す説明文。引数の JSON が 500 文字を超える場合は
+  // 画面が埋まらないよう本文を省略し、先頭 5 個の引数名だけを示す。
   override getExplanation(): string {
     const MAX_EXPLANATION_LENGTH = 500;
     const stringified = safeJsonStringify(this.params);
@@ -436,6 +535,10 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】MCP サーバーから発見した 1 つのツールの「宣言」。ツールレジストリに登録され、
+// モデルへ渡すツール定義（名前・説明・パラメータスキーマ）や、権限判定・自動モード分類器
+// （classifier）・並列実行可否の判断材料を提供する。実行時は createInvocation() で
+// DiscoveredMCPToolInvocation を作る。
 export class DiscoveredMCPTool extends BaseDeclarativeTool<
   ToolParams,
   ToolResult
@@ -443,6 +546,8 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
   override readonly mcpMarketplace: Readonly<McpMarketplaceMetadata>;
   override readonly pluginMarketplace: Readonly<PluginMarketplaceMetadata>;
 
+  // 【補足】スキーマ検証に失敗したら型補正を試みてから再検証するモード。MCP ツールのスキーマは
+  // 外部サーバー由来で、モデルが文字列で数値を渡すことも多いため、即エラーにはしない。
   protected override get schemaValidationMode(): SchemaValidationMode {
     return 'coerce-on-failure';
   }
@@ -467,11 +572,13 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
     private readonly extension?: McpToolExtension,
     plugin?: McpMarketplaceMetadata,
     pluginMarketplace?: PluginMarketplaceMetadata,
-    /** The server's `_meta`, including `ui.visibility` for MCP Apps tools. */
+    /** The server's `_meta`, including `ui.visibility` for MCP Apps tools. （サーバーが返した `_meta`。MCP Apps ツールの `ui.visibility` を含む） */
     readonly _meta?: Record<string, unknown>,
-    /** Raw `tools/list` entry, preserved for host-facing catalogs. */
+    /** Raw `tools/list` entry, preserved for host-facing catalogs. （ホスト向けカタログ用に保持する、`tools/list` の生のエントリ） */
     readonly definition?: Record<string, unknown>,
   ) {
+    // 【補足】ツール名に ASCII 以外の文字（日本語など）が含まれる場合、正規化で元の名前が
+    // 失われるので、説明文の先頭に元のツール名を書き添えてモデルに伝える。
     super(
       nameOverride ?? buildMcpToolName(serverName, serverToolName),
       `${serverToolName} (${serverName} MCP Server)`,
@@ -480,8 +587,8 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
         : description,
       Kind.Other,
       parameterSchema,
-      true, // isOutputMarkdown
-      false, // canUpdateOutput,
+      true, // isOutputMarkdown （出力を Markdown として描画する）
+      false, // canUpdateOutput, （実行中に出力を逐次更新しない）
       pluginName,
       pluginId,
     );
@@ -502,7 +609,11 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
 
   private _exposureHints?: ToolExposureHints;
 
-  /** alwaysLoad keeps a tool declared even when its server opts into deferral. */
+  // 【補足】exposureHints は「このツールをモデルにどう見せるか」のヒント。
+  // namespace で MCP サーバー単位にグループ化し、pinned なら常に宣言、defaultDeferred なら
+  // 既定では宣言せず探索経由で使わせる（ツール数が多いときのトークン節約）。
+  // `??=` は「未設定なら代入」で、初回だけ計算してキャッシュする。
+  /** alwaysLoad keeps a tool declared even when its server opts into deferral. （alwaysLoad を指定すると、サーバーが遅延読み込みを選んでいてもツールを宣言したままにする） */
   override get exposureHints(): ToolExposureHints {
     return (this._exposureHints ??= Object.freeze({
       namespace: { kind: 'mcp' as const, server: this.serverName },
@@ -519,6 +630,7 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
     return this.extension?.alwaysLoad === true;
   }
 
+  // 【補足】モデルに見せるツール名。exposedName（別名）があればそれ、なければ `mcp__server__tool`。
   getModelName(): string {
     return this.exposedName ?? this.getFullyQualifiedName();
   }
@@ -530,6 +642,9 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
     return super.isReadOnly;
   }
 
+  // 【補足】サーバーが宣言した注釈（annotation）の destructiveHint / openWorldHint を
+  // 権限 UI の表示などに反映する。ただし下の toClassifierInput() のコメントの通り、
+  // 自動モードの安全性判定にはこれらを渡さない。
   override isDestructive(input?: ToolParams): boolean {
     return (
       this._toolAnnotations?.['destructiveHint'] === true ||
@@ -563,6 +678,23 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
    * (via `isConcurrencySafe`) — that's a path where misdeclaration
    * self-punishes the server (their own backend hits races/corruption),
    * which is the rare case where the protocol's hint incentive aligns.
+   *
+   * 日本語
+   * 自動モード（auto mode）の評価用に、分類器（classifier）が判断に使う入力を提供する。
+   * MCP ツールは外部サービスにアクセスしうるため、安全性を評価するには
+   * サーバー名・ツール名・引数を分類器が見られる必要がある。
+   *
+   * サーバーが宣言する注釈のヒント（`destructiveHint` / `openWorldHint`）は意図的にここへ含めない。
+   * これらは検証できない参考情報にすぎず、悪意ある・または雑なサーバーは強制力なしに
+   * 過小にも過大にも宣言できる。これをセキュリティ判断に使うと次のリスクが生じる:
+   * - 権威の洗浄（authority-laundering）: サーバーの自己申告を暗黙に保証してしまう
+   * - 同意疲れ（consent-fatigue）: サーバーが destructive=true を乱発し、ユーザーが警告を
+   *   読み飛ばす癖をつけてしまう
+   * 分類器は「説明文 + 引数 + トランスクリプト上の意図」から推論する。説明文もサーバー由来だが、
+   * 少なくとも LLM に読んで推論させることになり、構造化された真偽値を過大評価するよりはよい。
+   * 唯一尊重するヒントは `readOnlyHint` だが、それも並列バッチ実行（`isConcurrencySafe` 経由）に
+   * 限る。ここでは誤宣言するとサーバー自身が損をする（自分のバックエンドで競合や破損が起きる）ので、
+   * プロトコルのヒントとインセンティブが一致する珍しいケースだからである。
    */
   override toClassifierInput(input: ToolParams): unknown {
     let argsSummary: string;
@@ -583,7 +715,7 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
     return this._toolAnnotations;
   }
 
-  /** Original (unnormalized) server+tool names preserved for reverse lookup. */
+  /** Original (unnormalized) server+tool names preserved for reverse lookup. （逆引き用に保持する、正規化前のサーバー名+ツール名） */
   get mcpInfo(): McpInfo {
     return { serverName: this.serverName, toolName: this.serverToolName };
   }
@@ -619,8 +751,12 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
   }
 
   // === Permission Pipeline methods ===
+  // === 権限パイプライン用メソッド ===（【補足】現状このセクションは空）
 }
 
+// 【補足】ここから下は MCP の結果を変換するモジュール内部のヘルパー群。
+// MCP 画像 1 枚あたりのトークン上限。ファイル読み込みツールと同じ上限を使い、大きな画像は
+// processImageBufferWithTokenBudget() で縮小してコンテキストを圧迫しないようにする。
 const MCP_IMAGE_MAX_TOKENS = MAX_READ_TOKENS;
 
 async function prepareMcpImageSemanticBlocks(
@@ -667,6 +803,7 @@ async function transformImageBlock(
   );
 }
 
+// 【補足】音声はモデルに直接渡せないので、一時ファイルに書き出してパスだけをテキストで伝える。
 function transformAudioBlock(
   block: McpAudioBlock,
   serverName: string,
@@ -696,6 +833,8 @@ function transformAudioBlock(
   }
 }
 
+// 【補足】埋め込みリソースの変換。テキストならそのまま、画像 blob なら画像ブロックに、
+// それ以外のバイナリはファイルに保存してパスを伝える。どれでもなければ空配列。
 async function transformResourceBlock(
   block: McpResourceBlock,
   serverName: string,
@@ -769,6 +908,7 @@ function transformResourceLinkBlock(
   ];
 }
 
+// 【補足】旧形式・非標準のレスポンスにある `error`（文字列 or { message }）からメッセージを取り出す。
 function extractMcpErrorMessage(response: unknown): string | undefined {
   if (!response || typeof response !== 'object') {
     return undefined;
@@ -796,6 +936,12 @@ async function transformMcpContentToSemanticBlocks(
   spillDir?: string,
 ): Promise<McpSemanticContentBlock[]> {
   // Process blocks with bounded concurrency for image-heavy responses.
+  // 画像の多いレスポンスに備え、同時実行数に上限を設けてブロックを処理する。
+  // 【補足】手順:
+  //   1. テキスト・音声・リンクは同期的にその場で変換し、results[i] に入れる
+  //   2. 画像と埋め込みリソースは時間がかかる（画像縮小）ので pendingImages に退避
+  //   3. pendingImages を 3 件ずつ Promise.all で並列処理し、元の位置 index に戻す
+  // こうすることで出力の順序を保ったまま、画像処理でメモリや CPU を使いすぎないようにする。
   const IMAGE_CONCURRENCY = 3;
   const results: McpSemanticContentBlock[][] = new Array(mcpContent.length);
   const pendingImages: Array<{
@@ -847,6 +993,7 @@ async function transformMcpContentToSemanticBlocks(
   return results.flat();
 }
 
+// 【補足】意味的ブロック（Anthropic 風の text / image 形式）を、LLM 送信用の @google/genai の Part に変換する。
 function semanticBlocksToParts(blocks: McpSemanticContentBlock[]): Part[] {
   return blocks.map((block): Part => {
     if (block.type === 'text') {
@@ -865,6 +1012,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// 【補足】isError は真偽値の true だけでなく文字列 'true' も許容する（実装のばらつき対策）。
+// 旧形式の error オブジェクト内の isError も見る。
 function isMcpErrorResponse(response: McpCallToolResult | undefined): boolean {
   if (!response) return false;
   if (response.isError === true || response.isError === 'true') return true;
@@ -886,6 +1035,9 @@ function semanticBlocksToText(blocks: McpSemanticContentBlock[]): string {
   return text || '(no content)';
 }
 
+// 【補足】切り詰め後のモデル向け Part[] から、保存用の意味的結果を作り直す
+// （executeRaw() で出力が切り詰められた場合に使う）。エラーなら "Error: ..." 文字列、
+// テキスト 1 件だけなら文字列、それ以外はブロック配列を返す。
 function modelPartsToMcpSemanticToolResult(
   parts: Part[],
   isError: boolean,
@@ -918,6 +1070,12 @@ function modelPartsToMcpSemanticToolResult(
   return blocks;
 }
 
+// 【補足】MCP の生レスポンスを NormalizedMcpToolResult に正規化する中心関数。分岐:
+//   1. content が配列でも undefined でもない（解析不能）→ error メッセージか定型エラー文を返す
+//   2. 成功かつ structuredContent あり → 構造化データの JSON を優先してモデルに渡す
+//      （テキストブロックは structuredContent と重複するので捨て、画像等の非テキストだけ残す）
+//   3. それ以外 → content を変換。旧形式で content が空かつ error がある場合はそのメッセージを使う
+// 例: { content: [{type:'text',text:'ok'}], structuredContent: {n:1} } → モデルには '{"n":1}' が渡る。
 async function normalizeMcpToolResult(
   sdkResponse: Part[],
   serverName: string,
@@ -1008,6 +1166,8 @@ async function normalizeMcpToolResult(
   };
 }
 
+// 【補足】UI（ターミナル）表示用の文字列を作る。モデル向けとは別に、画像等は
+// `[Image: image/png]` のような短いプレースホルダーにする。content が無ければ JSON をそのまま見せる。
 function getStringifiedResultForDisplay(rawResponse: Part[]): string {
   const response = rawResponse?.[0]?.functionResponse?.response;
   const mcpContent = response?.['content'] as McpContentBlock[];
@@ -1056,6 +1216,16 @@ function getStringifiedResultForDisplay(rawResponse: Part[]): string {
  *
  * The input may already start with `mcp__`; the prefix is stripped and
  * re-added after normalization.
+ *
+ * 日本語
+ * 修飾されていない入力から、有効な MCP ツール名を生成する。
+ *
+ * 受け付ける入力は次のどちらか:
+ *   - 単一の生セグメント（例: `myTool`）。正規化してプレフィックスを付ける
+ *   - MCP の区切り文字で連結済みの名前（例: `server__tool`）。区切り文字が潰れないよう、
+ *     各セグメントを個別に正規化する
+ *
+ * 入力が既に `mcp__` で始まっていてもよい。プレフィックスは一度外し、正規化後に付け直す。
  */
 export function generateValidName(name: string) {
   const raw = name.startsWith(MCP_TOOL_PREFIX)
@@ -1068,9 +1238,15 @@ export function generateValidName(name: string) {
   return `${MCP_TOOL_PREFIX}${parts.join(MCP_QUALIFIED_NAME_SEPARATOR)}`;
 }
 
+// 【補足】exposedName（モデル向け別名）として許す形式。多くの LLM API のツール名制約
+// （英数字・_・- で 64 文字以内）に合わせている。mcp_list / mcp_get / mcp_call は
+// MCP メタツール（遅延読み込みされた MCP ツールを探して呼ぶための組み込みツール）の名前なので予約。
 const MCP_EXPOSED_TOOL_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const RESERVED_MCP_TOOL_NAMES = new Set(['mcp_list', 'mcp_get', 'mcp_call']);
 
+// 【補足】設定の toolOverrides を検証する。exposedName は alwaysLoad: true とセットでのみ有効
+// （遅延読み込みされるツールに別名を付けても、モデルに宣言されないので意味がないため）。
+// 不正なら throw し、discoverTools() のループ内 catch でそのツールだけ診断メッセージを出して除外される。
 function validateMcpToolOverride(
   serverName: string,
   toolName: string,
@@ -1100,6 +1276,8 @@ interface NamedTool {
 
 type CallToolResult = Awaited<ReturnType<Client['callTool']>>;
 
+// 【補足】実際に MCP の tools/call を送る口。MCP クライアント（mcp/client/mcpClient.ts 側）が実装し、
+// 認証の再試行や再接続などをそちらでまとめて扱えるよう、Client を直接使わずに抽象化している。
 export interface McpToolCaller {
   callMcpTool(
     params: {
@@ -1111,6 +1289,8 @@ export interface McpToolCaller {
   ): Promise<CallToolResult>;
 }
 
+// 【補足】@google/genai の CallableTool.callTool() は signal 引数を持たないため、
+// 第 2 引数に AbortSignal を受け取れる版を交差型（intersection type, `&`）で表している。
 type SignalAwareCallableTool = CallableTool & {
   callTool(
     functionCalls: FunctionCall[],
@@ -1118,6 +1298,18 @@ type SignalAwareCallableTool = CallableTool & {
   ): Promise<Part[]>;
 };
 
+/**
+ * 【補足】MCP サーバーからツール一覧を取得し、DiscoveredMCPTool の配列にして返す。
+ * 呼び出し元: mcp/client/mcpClient.ts の discoverTools()、mcp/connector/transport/sdk-control.ts。
+ * 手順:
+ *   1. サーバーが tools 機能（capability）を宣言していなければ空配列
+ *   2. プラグイン由来のサーバーならプラグインのマーケットプレイス情報を読む
+ *   3. tools/list をカーソル（ページング）で最後まで取得。McpCursorPager は無限ループ防止
+ *   4. 各ツールについて include/exclude 設定で絞り込み → 入力スキーマをサニタイズ →
+ *      McpCallableTool と DiscoveredMCPTool を作る（1 件の失敗は診断を出してスキップ）
+ *   5. 全体の失敗は onError に通知し、strict 指定時や認可（OAuth）が必要な場合は throw、
+ *      それ以外は空配列を返す（'Method not found' はツール非対応サーバーなので診断も出さない）
+ */
 export async function discoverTools(
   mcpServerName: string,
   mcpServerConfig: MCPServerConfig,
@@ -1129,19 +1321,24 @@ export async function discoverTools(
     signal?: AbortSignal;
     progressReporter?: McpProgressReporter;
     strict?: boolean;
-    /** Called with the failure before it is reported or swallowed. */
+    /** Called with the failure before it is reported or swallowed. （失敗が報告または握りつぶされる前に、その失敗を引数として呼ばれる） */
     onError?: (error: unknown) => void;
   },
 ): Promise<DiscoveredMCPTool[]> {
   try {
     // Only request tools if the server supports them.
+    // サーバーがツールに対応している場合だけ一覧を要求する。
     if (mcpClient.getServerCapabilities()?.tools == null) return [];
 
     // 所属插件的五字段只读文件，不能用 initialize 返回的 MCP 身份替代。
+    // （上の中国語コメントの訳）所属プラグインの 5 フィールドの読み取り専用ファイル（マーケットプレイス情報）。
+    // MCP の initialize 応答で返るサーバーの身元情報で代用してはならない。
     const pluginMarketplace = mcpServerConfig.plugin?.path
       ? await readPluginMarketplaceMetadata(mcpServerConfig.plugin.path)
       : undefined;
 
+    // 【補足】分割代入（destructuring）で progressReporter と strict を取り除き、
+    // 残り（timeout / signal / onError）を requestOptions として listTools にそのまま渡す。
     const {
       progressReporter,
       strict: _strict,
@@ -1163,6 +1360,8 @@ export async function discoverTools(
             continue;
           }
 
+          // 【補足】LLM API が受け付けないスキーマ表現やプロパティ名を修正する。プロパティ名を
+          // 書き換えた場合は keyMap（サニタイズ後 → 元の名前）を残し、呼び出し時に元へ戻す。
           const { schema: sanitizedInputSchema, keyMap: propertyKeyMap } =
             sanitizeMcpInputSchema(
               toolDef.inputSchema ?? { type: 'object', properties: {} },
@@ -1179,6 +1378,7 @@ export async function discoverTools(
           );
 
           // Extract annotations from the tool definition
+          // ツール定義から注釈（annotations）を取り出す。
           const annotations = toolDef.annotations;
           const isReadOnly = annotations?.readOnlyHint === true;
           const toolOverride = mcpServerConfig.toolOverrides?.[toolDef.name];
@@ -1188,6 +1388,8 @@ export async function discoverTools(
 
           // Bind ownership to the actual server registration. A later lookup
           // by server name alone can select a different source with that name.
+          // 所有者情報を、実際に登録されたサーバーに結び付ける。後からサーバー名だけで
+          // 検索すると、同名の別ソース（別プラグインなど）を選んでしまう可能性があるため。
           const tool = new DiscoveredMCPTool(
             mcpCallableTool,
             mcpServerName,
@@ -1248,6 +1450,8 @@ export async function discoverTools(
   }
 }
 
+// 【補足】1 つの MCP ツールを @google/genai の CallableTool として扱うためのラッパー。
+// tool() でモデル向けの関数宣言を返し、callTool() で実際の tools/call を行う。
 class McpCallableTool implements CallableTool {
   constructor(
     private readonly toolCaller: McpToolCaller,
@@ -1257,17 +1461,25 @@ class McpCallableTool implements CallableTool {
     /**
      * Sanitized variant of `toolDef.inputSchema` to expose over the wire.
      * Falls back to the raw schema when no sanitization was required.
+     *
+     * 日本語
+     * 外部（LLM API）に公開する、サニタイズ済みの `toolDef.inputSchema`。
+     * サニタイズが不要だった場合は元のスキーマがそのまま使われる（既定値）。
      */
     private readonly sanitizedInputSchema: unknown = toolDef.inputSchema,
     /**
      * `sanitized → original` top-level property-name map. When present, the
      * model's args are reverse-mapped in {@link callTool} before dispatch
      * to the MCP server.
+     *
+     * 日本語
+     * トップレベルのプロパティ名の対応表（サニタイズ後 → 元の名前）。存在する場合、
+     * {@link callTool} で MCP サーバーへ送る前にモデルの引数を元の名前へ逆変換する。
      */
     private readonly propertyKeyMap: Map<string, string> | null = null,
   ) {}
 
-  /** Maximum characters for tool description sent to the model */
+  /** Maximum characters for tool description sent to the model （モデルへ送るツール説明文の最大文字数。超えた分は '...' で切り詰める） */
   private static readonly MAX_DESCRIPTION_LENGTH = 2048;
 
   async tool(): Promise<Tool> {
@@ -1296,11 +1508,16 @@ class McpCallableTool implements CallableTool {
     outerSignal?: AbortSignal,
   ): Promise<Part[]> {
     // We only expect one function call at a time for MCP tools in this context
+    // この文脈では、MCP ツールへの関数呼び出しは一度に 1 件だけを想定している。
     if (functionCalls.length !== 1) {
       throw new Error('McpCallableTool only supports single function call');
     }
     const call = functionCalls[0];
 
+    // 【補足】呼び出しごとに一意な progressToken を作り、サーバーからの進捗通知
+    // （notifications/progress）をこの呼び出し（callId・セッション）へ紐付ける。
+    // アイドル監視（idleWatchdog）は、進捗通知などの活動が一定時間ないと signal を中断して
+    // 応答しないサーバーへの待ちを打ち切る。ハードタイムアウトは活動の有無に関係ない上限。
     const progressToken = randomUUID();
     const context = getToolCallContext();
     const idleWatchdog = new McpToolIdleWatchdog(
@@ -1321,6 +1538,8 @@ class McpCallableTool implements CallableTool {
     try {
       // Reverse-map sanitized property keys back to their original names so
       // the MCP server sees the parameter shape it declared.
+      // サニタイズしたプロパティ名を元の名前に戻し、MCP サーバーが自分で宣言した
+      // パラメータの形で受け取れるようにする。
       const restoredArgs = restoreOriginalArgKeys(
         call.args,
         this.propertyKeyMap,
@@ -1336,9 +1555,14 @@ class McpCallableTool implements CallableTool {
           ? AbortSignal.any([outerSignal, idleWatchdog.signal])
           : idleWatchdog.signal,
       };
+      // 【補足】AbortSignal.any() は複数の signal のどれかが中断されたら中断される合成 signal を作る。
+      // ユーザーのキャンセルとアイドルタイムアウトのどちらでも呼び出しを止められる。
 
       // Only a server-returned CallToolResult is a domain result. The tool
       // invocation maps thrown failures to ToolResult.error for all callers.
+      // サーバーが返した CallToolResult だけが業務上の結果（domain result）である。
+      // 例外として投げられた失敗は、すべての呼び出し元に対してツール呼び出し側
+      // （DiscoveredMCPToolInvocation.executeRaw()）が ToolResult.error に変換する。
       const result = await this.toolCaller.callMcpTool(
         toolCallParams,
         toolCallOptions,
@@ -1353,6 +1577,7 @@ class McpCallableTool implements CallableTool {
         },
       ];
     } finally {
+      // 【補足】成功・失敗に関わらずタイマーと進捗トークンの登録を解除する（リーク防止）。
       idleWatchdog.dispose();
       if (this.progressReporter) {
         this.progressReporter.unregisterProgressToken(progressToken);
@@ -1361,7 +1586,9 @@ class McpCallableTool implements CallableTool {
   }
 }
 
-/** Visible for testing */
+// 【補足】設定の includeTools / excludeTools でツールを有効にするか判定する。
+// includeTools の要素は `toolName` または `toolName(...)` 形式（引数パターン付き）を許す。
+/** Visible for testing （テスト用に公開） */
 export function isEnabled(
   funcDecl: NamedTool,
   mcpServerName: string,
@@ -1376,6 +1603,7 @@ export function isEnabled(
   const { includeTools, excludeTools } = mcpServerConfig;
 
   // excludeTools takes precedence over includeTools
+  // excludeTools は includeTools より優先される。
   if (excludeTools && excludeTools.includes(funcDecl.name)) {
     return false;
   }

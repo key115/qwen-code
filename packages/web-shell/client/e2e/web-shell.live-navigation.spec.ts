@@ -5,6 +5,16 @@ import {
 } from './utils/mockDaemon';
 import { completeReplay, submitLocalCommand } from './visuals/harness';
 
+// 【補足】このファイルの役割: 「Qwen Live」（リアルタイム音声会話機能）のナビゲーションの E2E テスト。
+// ナビゲーションレールの「Live」から開く Live ページに、設定（有効化スイッチ・API キー等）・音声通話の開始ボタン・
+// Live 会話の履歴（sourceType: 'qwen-live' のセッション）がまとまって表示されることを検証する。
+// 重要な前提: ページを開いたり設定を眺めたりするだけでは通話や設定変更（GET 以外の /live/* 要求）を
+// 一切起こさないこと（mutations が空）。
+//
+// 【補足】Live 用のモック環境を作る。
+// - 設定 experimental.liveVoice.enabled を有効、capability 'realtime_voice' を追加。
+// - 通常のプライマリワークスペースに加え、Live 専用ワークスペース（kind: 'live'）とその履歴セッション 2 件を用意。
+// - /live/setup・/live/status をモック応答し、GET 以外の /live/* 要求のパスを mutations に記録する。
 async function installLive(page: Page, baseURL: string) {
   const cwd = '/tmp/qwen-live-e2e';
   const scenario = createWebShellDaemonScenario({
@@ -73,6 +83,13 @@ async function installLive(page: Page, baseURL: string) {
   return { daemon, mutations };
 }
 
+// 【補足】Live ページの通しの検証。主な確認点:
+// 1. 通常の会話一覧には Live の履歴が出ず、レールの「Live」で /live に遷移し、設定パネル（戻るボタン無し）が出る。
+// 2. 保存ボタンは変更が無ければ無効、スイッチを切り替えると有効になり、その際ボタンの位置が動かない（アニメーション無し）。
+// 3. 幅 300px の Live 列に「Open Live Voice」と履歴（ピン留め含む）が出て、ワークスペース関連の操作は隠れる。
+// 4. 履歴をクリックするとそのセッションを開き、レールの Live は選択中（aria-current=page）のまま。
+// 5. 列の折りたたみ（Collapse ボタン / Ctrl・Cmd+B）でも未保存の API キー入力が消えず、ヘッダーから通話ボタンに届く。
+// 6. リロード後も Live の文脈（?context=live）が保たれ、通常の設定画面には Experimental の Live 設定が出ない。
 test('Live combines existing settings, voice entry and history without starting a call @smoke', async ({
   page,
   baseURL,
@@ -137,6 +154,7 @@ test('Live combines existing settings, voice entry and history without starting 
   await expect(column).toBeHidden();
   // The sidebar's voice slot hides with the column; the trigger must stay
   // reachable from the Live page header.
+  // サイドバーの音声ボタン枠は列と一緒に隠れるので、通話開始ボタンは Live ページのヘッダーから届くようになっていなければならない。
   await expect(
     panel.getByRole('button', { name: 'Open Live Voice' }),
   ).toBeVisible();
@@ -178,6 +196,9 @@ test('Live combines existing settings, voice entry and history without starting 
   expect(mutations).toEqual([]);
 });
 
+// 【補足】レールに Live の入口が無いホスト（navigation-rail-harness.html の各構成）では、従来どおり
+// 設定画面の Experimental に「Enable Qwen Live」スイッチがあること、狭い画面のホストでは Live 設定に「戻る」ボタンがあり
+// メニューに戻れることを検証する。single 構成では /settings コマンドで、それ以外は More メニューから設定を開く。
 test('Live keeps legacy settings in hosts without its rail entry and Back in narrow hosts', async ({
   page,
   baseURL,
@@ -213,6 +234,7 @@ test('Live keeps legacy settings in hosts without its rail entry and Back in nar
   expect(mutations).toEqual([]);
 });
 
+// 【補足】Live が無効で Live 用ワークスペースも無い場合、Live 列は空状態（No sessions）を表示することを検証する。
 test('disabled Live without a registered workspace has an empty state', async ({
   page,
   baseURL,

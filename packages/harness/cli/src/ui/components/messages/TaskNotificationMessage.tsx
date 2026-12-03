@@ -11,8 +11,15 @@ import { extractXmlTagContent } from '@qwen-code/core';
 import { figures } from '../../utils/figures.js';
 import type { HistoryItemCustomContent } from '../../types.js';
 
+// 【補足】このファイルの役割: バックグラウンドタスク（バックグラウンドのサブエージェントやシェルなど）が完了・失敗したときに
+// エージェントへ届く「タスク通知」を、会話履歴に 1 行で表示する。
+// 通知本文は XML 風のテキスト（例: <status>completed</status><summary>…</summary><duration_ms>1234</duration_ms>）で、
+// extractXmlTagContent() で各タグの中身を取り出す。
+// 呼び出し元: hooks/useLocalTuiSessionOrchestrator.ts と AppContainer.tsx（キューに入ったコマンドの commandMode が 'task-notification' のとき）。
+
 const BULLET = figures.bullet;
 
+// 【補足】タスクの終了状態に応じた先頭の点（•）の色。completed=緑、failed=赤、killed/stopped=黄、その他=既定色。
 function statusToColor(
   status: string | null,
 ): 'green' | 'red' | 'yellow' | undefined {
@@ -29,6 +36,7 @@ function statusToColor(
   }
 }
 
+// 【補足】経過時間を「42s」「3m」「3m 5s」のような短い表記にする。`60_000` の `_` は数値の桁区切り（Java と同じ）。
 function formatDurationMs(ms: number): string {
   if (ms < 60_000) return `${Math.floor(ms / 1000)}s`;
   const m = Math.floor(ms / 60_000);
@@ -48,6 +56,7 @@ export const TaskNotificationMessage: React.FC<
 
   const status = extractXmlTagContent(value, 'status');
   const durationStr = extractXmlTagContent(value, 'duration_ms');
+  // 【補足】duration_ms が無い・数値でない場合は NaN となり、下の Number.isFinite() で表示を省く。
   const durationMs = durationStr ? Number(durationStr) : NaN;
   const color = statusToColor(status);
 

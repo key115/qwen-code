@@ -26,6 +26,15 @@ import {
   type CsiHistoryInvocation,
 } from '../managed-csi-file-history-protocol.js';
 
+// 【補足】このファイルの役割: CSI ファイルワーカーの「ファイル編集履歴（file history）」プロトコルのテストで使う
+// フィクスチャ（テスト用データ）生成ヘルパー。テストファイルそのものではなく、次のテストから import される:
+//   - packages/cli/src/serve/managed-csi-file-history-protocol.test.ts
+//   - packages/cli/src/serve/managed-csi-file-worker.test.ts
+// 本物の検証関数（readCsiNativeRequest / readCsiNativeResponse / readCsiFileHistoryEnvelope）に通してから返すので、
+// 「フィクスチャ自体がプロトコル上正しい形をしている」ことも保証される。
+
+// 【補足】正本（native）読み戻し契約の公式フィクスチャ JSON を読み込む。
+// `new URL(相対パス, import.meta.url)` は ESM でこのファイル位置を基準にパスを解決する定石（CommonJS の __dirname 相当）。
 const native = JSON.parse(
   readFileSync(
     new URL(
@@ -37,6 +46,13 @@ const native = JSON.parse(
 );
 
 // Structural readback fixture only; no native SQL admission or CSI preimage I/O.
+// 構造だけを満たす読み戻しフィクスチャ。正本側の SQL による受け付け処理や、CSI の変更前内容（preimage）の I/O は伴わない。
+// 【補足】read_file / write_file / edit の 3 ツール呼び出しをまとめた「履歴準備（prepare, stage: 'intent'）」の
+// 要求・応答一式を作って返す。手順:
+// 1. 初期の履歴観測値 observation（引数で上書き可）を用意する。
+// 2. 各ツール呼び出しの入力とツール定義を publish() でリソース化し（SHA-256 ダイジェスト付き参照を作る）、invocations を作る。
+// 3. それらをまとめた意図（intent）本文を 'managed-file_history' リソースとして publish する。
+// 4. 公式フィクスチャの request/response を action: 'prepare' に書き換え、evidence に intent とメンバー（各呼び出し）を詰めて検証関数に通す。
 export function csiHistoryPreparationFixture(
   initial?: CsiFileHistoryObservation,
 ) {
@@ -57,6 +73,8 @@ export function csiHistoryPreparationFixture(
     reference: ManagedSessionDurableRef;
     bytesBase64: string;
   }> = [];
+  // 【補足】値を JSON → バイト列にし、長さと SHA-256 ダイジェストを持つ永続リソース参照（ManagedSessionDurableRef 相当）を作る。
+  // 実体は base64 で resources に溜め、後で応答の evidence.resources として渡す。
   function publish(kind: string, value: unknown) {
     const bytes = Buffer.from(JSON.stringify(value));
     const reference = {
@@ -156,6 +174,8 @@ export function csiHistoryPreparationFixture(
   return { request, response, intentRef, preparation, observation };
 }
 
+// 【補足】ワーカーが返す履歴操作の封筒（envelope）を作るヘルパー。boot（ワーカー起動情報）のバージョン 5/6 だけ対応し、
+// 作った封筒を readCsiFileHistoryEnvelope() で検証したうえ、16 KiB を超えないこと（プロトコル上のサイズ上限を想定）も確認して返す。
 export function csiFileHistoryEnvelope(
   boot: ManagedCsiFileBoot,
   installedContext: Record<string, unknown>,

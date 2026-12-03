@@ -18,6 +18,19 @@ import {
 import type { LoadedPlugin } from '../types.js';
 import type { MCPServerConfig } from '../../config/config.js';
 
+// 【補足】このファイルの役割: pluginConfigSubstitution.ts の単体テスト。
+// プラグインが同梱する MCP サーバー設定（command / args / env / url / httpUrl / headers）に書かれた
+// プレースホルダーが正しく置換されるかを検証する:
+//   - `${user_config.KEY}` → ユーザーが settings.pluginConfigs に書いた値
+//   - `${QWEN_PLUGIN_ROOT}`（互換名 `${CLAUDE_PLUGIN_ROOT}`）→ プラグインのインストール先パス
+// 本番では plugins/management/sessionPluginRuntime.ts が MCP サーバー起動前に applyPluginConfigsToPlugins() を呼ぶ。
+// 置換関数は plugin.mcpServers をその場で書き換える（戻り値ではなく引数のオブジェクトを変更する）ので、
+// テストは呼び出し後に plugin.mcpServers を検査している。
+// 冒頭の eslint-disable は、テストで `as any` を使って任意のフィールドを読むために lint の禁止を解除している。
+
+// 【補足】テスト用の LoadedPlugin を作る。source が 'local' / 'flag' / 'builtin' 以外ならマーケットプレイス名とみなされる。
+// path は '/fake/<name>' 固定なので、${QWEN_PLUGIN_ROOT} はこのパスに置換される。
+
 function makePlugin(
   name: string,
   source: string,
@@ -35,6 +48,8 @@ function makePlugin(
 }
 
 describe('pluginConfigSubstitution', () => {
+  // 【補足】settings.pluginConfigs を引くときのキーの決め方。ローカル系はプラグイン名そのまま、
+  // マーケットプレイス由来は「名前@マーケットプレイス名」になる。
   describe('getPluginConfigKey', () => {
     it('returns bare name for local plugins', () => {
       const plugin = makePlugin('my-plugin', 'local');
@@ -57,6 +72,8 @@ describe('pluginConfigSubstitution', () => {
     });
   });
 
+  // 【補足】1 つのプラグインの MCP サーバー設定に `${user_config.*}` を適用する処理の検証。
+  // 設定の形: { <プラグインキー>: { mcpServers: { <サーバー名>: { <KEY>: 値 } } } }
   describe('applyPluginConfigsToMcpServers', () => {
     it('is a no-op when plugin has no mcpServers', () => {
       const plugin = makePlugin('p', 'local');
@@ -101,6 +118,8 @@ describe('pluginConfigSubstitution', () => {
       expect((plugin.mcpServers!['srv'] as any).command).toBe('/usr/bin/node');
     });
 
+    // 【補足】第 3 引数で追加の置換対象フィールド（hostEndpoint）を指定できること。
+    // MCPServerConfig の型に無いフィールドなので Object.assign で付け、Reflect.get で読み出している。
     it('substitutes variables in hostEndpoint without renaming the field', () => {
       const plugin = makePlugin('p', 'local', {
         srv: Object.assign({ command: 'node' }, {
@@ -210,6 +229,7 @@ describe('pluginConfigSubstitution', () => {
       });
     });
 
+    // 【補足】設定値が配列のときは空白区切りで連結した 1 つの文字列として埋め込まれる（args の要素数は増えない）。
     it('joins array config values with spaces for substitution', () => {
       const plugin = makePlugin('p', 'local', {
         srv: {
@@ -236,6 +256,7 @@ describe('pluginConfigSubstitution', () => {
       };
       applyPluginConfigsToMcpServers(plugin, configs);
       // Should not crash, leaves original placeholder
+      // 例外にならず、元のプレースホルダーがそのまま残ること
       expect((plugin.mcpServers!['srv'] as any).command).toBe(
         '${user_config.MISSING_KEY}',
       );
@@ -259,6 +280,7 @@ describe('pluginConfigSubstitution', () => {
       expect(srv.env).toEqual({ NODE_ENV: 'production' });
     });
 
+    // 【補足】マーケットプレイス由来のプラグインでも、正式キー（名前@マーケット）が無ければ名前だけのキーで探すこと。
     it('supports fallback lookup by bare name for marketplace plugins', () => {
       const plugin = makePlugin('my-plugin', 'my-marketplace', {
         srv: {
@@ -266,6 +288,7 @@ describe('pluginConfigSubstitution', () => {
         } as Partial<MCPServerConfig>,
       });
       // Config is keyed by bare name (not canonical "my-plugin@my-marketplace")
+      // 設定のキーはプラグイン名だけ（正式な "my-plugin@my-marketplace" ではない）
       const configs: PluginConfigsRoot = {
         'my-plugin': { mcpServers: { srv: { CMD: '/opt/bin/tool' } } },
       };
@@ -273,6 +296,7 @@ describe('pluginConfigSubstitution', () => {
       expect((plugin.mcpServers!['srv'] as any).command).toBe('/opt/bin/tool');
     });
 
+    // 【補足】両方のキーがある場合は正式キーの値を優先すること。
     it('prefers canonical key over bare name fallback', () => {
       const plugin = makePlugin('my-plugin', 'my-marketplace', {
         srv: {
@@ -316,6 +340,7 @@ describe('pluginConfigSubstitution', () => {
     });
   });
 
+  // 【補足】プラグイン一覧全体に置換を適用する入口関数（本番で呼ばれるのはこれ）の検証。
   describe('applyPluginConfigsToPlugins', () => {
     it('is a no-op when pluginConfigs is undefined', () => {
       const plugin = makePlugin('p', 'local', {
@@ -351,6 +376,10 @@ describe('pluginConfigSubstitution', () => {
       });
       // No pluginConfigs at all — user_config substitution is skipped, but
       // plugin path variables must still be resolved (regression guard).
+      //
+      // 日本語
+      // pluginConfigs がまったく無い場合 — user_config の置換は省略されるが、
+      // プラグインパス変数は必ず解決されなければならない（回帰防止）。
       applyPluginConfigsToPlugins([plugin], undefined);
       expect((plugin.mcpServers!['srv'] as any).command).toBe(
         '/fake/p/server.js',
@@ -358,6 +387,9 @@ describe('pluginConfigSubstitution', () => {
     });
   });
 
+  // 【補足】プラグインパス変数（${QWEN_PLUGIN_ROOT} 等）だけを置換する処理の検証。
+  // 全ての文字列フィールド（command/args/env/url/httpUrl/headers）が対象であること、
+  // Claude Code 向けプラグインとの互換のため ${CLAUDE_PLUGIN_ROOT} も同じく置換されることを確認する。
   describe('applyPluginVariablesToMcpServers', () => {
     it('is a no-op when plugin has no mcpServers', () => {
       const plugin = makePlugin('p', 'local');

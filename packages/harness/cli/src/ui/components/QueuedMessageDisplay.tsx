@@ -5,8 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: AI の応答中にユーザーが追加入力したメッセージ（送信待ちキュー）を
+// 入力欄の近くに一覧表示する Ink コンポーネント。
+// - 呼び出し元: ComposerActivityTray.tsx（キュー本体は hooks/useUserMessageQueue.ts が管理）。
+// - 先頭 3 件だけ表示し、残りは「+N more」と件数のみ出す。↑ キーで編集できることも案内する。
+// - Ink は React の仕組みで端末（ターミナル）に描画するライブラリ。<Box> は div、<Text> は span に相当する。
 import { Box, Text } from 'ink';
 
+// 【補足】一覧に表示するキューの最大件数。多すぎると入力欄周りの高さが伸びて画面が崩れるため絞る。
 const MAX_DISPLAYED_QUEUED_MESSAGES = 3;
 
 export interface QueuedMessageDisplayProps {
@@ -24,10 +30,14 @@ export const QueuedMessageDisplay = ({
   messageQueue,
   sendNowHint,
 }: QueuedMessageDisplayProps) => {
+  // 【補足】キューが空なら何も描画しない（React では null を返すと要素なしになる）。
   if (messageQueue.length === 0) {
     return null;
   }
 
+  // 【補足】各メッセージは改行・連続空白を 1 つの空白に潰し（/\s+/g）、1 行に収めて
+  // 端末幅を超える部分は wrap="truncate" で切り詰める。複数行の長文でも一覧が 1 件 1 行に保たれる。
+  // sendNowHint は && による条件付き描画で、未指定（undefined）ならヒント行を出さない。
   return (
     <Box flexDirection="column" marginTop={1}>
       <Box paddingLeft={2}>

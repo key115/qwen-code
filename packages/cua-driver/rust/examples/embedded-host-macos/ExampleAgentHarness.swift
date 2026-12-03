@@ -29,6 +29,16 @@
 //
 // `open` で起動するとアプリにはターミナルがないため（demo.sh を参照）、
 // すべての出力を /tmp/cua-embedded-demo.log にも書き込む。
+//
+// 【補足】このファイルの役割: macOS アプリ（ホスト）に cua-driver を組み込む方法を示すサンプル。
+// macOS の権限（アクセシビリティ、画面収録）はアプリ単位で付与されるため、ドライバーを別アプリとして
+// 動かすと利用者は二重に許可を求められる。ホストが「直接の子プロセス」としてドライバーを起動すると、
+// macOS の責任プロセス（responsible process）の仕組みで子もホストの権限を使えるので、許可は 1 回で済む。
+// 同じディレクトリの demo.sh がこのファイルをアプリとしてビルドし `open` で起動する。
+// 構成: ホスト → `qwen-cua-driver serve --embedded`（デーモン、UNIX ソケットで待ち受け）
+//       ホスト → `qwen-cua-driver mcp --embedded`（stdio の MCP プロキシ。ソケット経由でデーモンに中継）
+// 【注意】冒頭の英語コメントのとおり EMBEDDING.md にこのコードが全文掲載されているため、
+// このファイルに追加した日本語コメントは EMBEDDING.md 側には反映されていない。
 
 import Foundation
 import ApplicationServices
@@ -37,6 +47,7 @@ import CoreGraphics
 let logPath = "/tmp/cua-embedded-demo.log"
 FileManager.default.createFile(atPath: logPath, contents: nil)
 let logFile = FileHandle(forWritingAtPath: logPath)!
+// 【補足】標準出力とログファイルの両方に 1 行書く。
 func log(_ line: String) {
     print(line)
     logFile.write((line + "\n").data(using: .utf8)!)
@@ -81,6 +92,8 @@ daemon.standardOutput = logFile
 daemon.standardError = logFile
 try daemon.run()
 
+// 【補足】デーモンが UNIX ソケットファイルを作るまで最大 10 秒、50ms 間隔で待つ（起動完了の目印）。
+// 作られなければデーモンを止めて異常終了する。
 let deadline = Date().addingTimeInterval(10)
 while !FileManager.default.fileExists(atPath: socketPath) && Date() < deadline {
     Thread.sleep(forTimeInterval: 0.05)
@@ -102,6 +115,9 @@ try driver.run()
 
 // 3. Line-delimited JSON-RPC 2.0 over the child's stdio.
 // 3. 子の標準入出力で、改行区切りの JSON-RPC 2.0 メッセージをやり取りする。
+// 【補足】MCP（Model Context Protocol）はこの形式でツール呼び出しを行う。
+// send は JSON を 1 行で書き込み、readMessage は改行が来るまでバッファに貯めて 1 行ずつ JSON として解釈する。
+// call は "tools/call" リクエストを送り、同じ id の応答が来るまで（通知などは読み飛ばして）待つ。
 var buffer = Data()
 func send(_ obj: [String: Any]) {
     var data = try! JSONSerialization.data(withJSONObject: obj)
@@ -137,6 +153,8 @@ func call(_ tool: String, _ args: [String: Any] = [:]) -> [String: Any] {
     }
 }
 
+// 【補足】MCP のハンドシェイク: initialize リクエスト → 応答を読む → notifications/initialized 通知を送る。
+// これが済むまでツール呼び出し（tools/call）は受け付けられない。
 nextId += 1
 send(["jsonrpc": "2.0", "id": nextId, "method": "initialize", "params": [
     "protocolVersion": "2024-11-05", "capabilities": [:],
@@ -187,6 +205,7 @@ let cursorOk = (cursor1["isError"] as? Bool) != true &&
     (cursor2["isError"] as? Bool) != true
 log("move_cursor — \(cursorOk ? "ok" : "FAILED")")
 
+// 【補足】合否判定: 権限の帰属がホスト・スクリーンショットあり・AX ツリーあり・カーソル移動成功の全条件を満たせば PASS（終了コード 0）。
 let pass = attribution == "host" && !images.isEmpty && hasTree && cursorOk
 log(pass ? "DEMO COMPLETE: PASS" : "DEMO COMPLETE: FAIL")
 driver.terminate()

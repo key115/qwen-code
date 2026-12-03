@@ -14,6 +14,16 @@ import type { LoadedTrustedFolders } from '../../config/trustedFolders.js';
 import { TrustLevel } from '../../config/trustedFolders.js';
 import * as trustedFolders from '../../config/trustedFolders.js';
 
+// 【補足】このファイルの役割: useFolderTrust.ts（「このフォルダを信頼するか」ダイアログの開閉と、
+// 選択結果を trustedFolders.json へ保存する処理を担うフック）のテスト。
+// フォルダ信頼（folder trust）は、信頼していないフォルダではプロジェクト設定や一部機能を無効化する安全機構。
+// 検証する主な仕様:
+//   1. 信頼状態が未決定（undefined）のときだけダイアログを開く。
+//   2. 選択を保存し、信頼状態が変わった場合は再起動が必要（isRestarting=true、ダイアログは開いたまま）。
+//   3. 保存に失敗したら例外を投げずダイアログを開いたままにする。
+// 呼び出し元は ui/AppContainer.tsx。
+//
+// 【補足】process.cwd() をモックして、保存先のパスを '/test/path' に固定する。
 const mockedCwd = vi.hoisted(() => vi.fn());
 
 vi.mock('node:process', async () => {
@@ -33,6 +43,9 @@ describe('useFolderTrust', () => {
   let isWorkspaceTrustedSpy: vi.SpyInstance;
   let onTrustChange: (isTrusted: boolean | undefined) => void;
 
+  // 【補足】フォルダ信頼機能を有効にした設定と、setValue を記録するだけの trustedFolders を用意する。
+  // loadTrustedFolders（ファイル読み込み）と isWorkspaceTrusted（信頼判定）は spyOn で差し替え、
+  // テストごとに信頼状態を自由に設定できるようにしている。
   beforeEach(() => {
     mockSettings = {
       merged: {
@@ -91,6 +104,8 @@ describe('useFolderTrust', () => {
     expect(onTrustChange).toHaveBeenCalledWith(undefined);
   });
 
+  // 【補足】未決定 → 信頼 に変わると、設定を反映するために再起動が必要になる。
+  // 再起動案内を表示するためダイアログは閉じずに isRestarting=true となる。
   it('should restart after trusting an undecided folder', () => {
     isWorkspaceTrustedSpy.mockReturnValue({
       isTrusted: undefined,
@@ -114,6 +129,8 @@ describe('useFolderTrust', () => {
     expect(onTrustChange).toHaveBeenLastCalledWith(true);
   });
 
+  // 【補足】trustedFolders.json への書き込みが失敗した（ファイル破損など）場合、例外で UI を落とさず、
+  // 状態も変えずにダイアログを開いたままにする（onTrustChange は初回の 1 回だけ）。
   it('should keep the dialog open when the trust write fails', () => {
     isWorkspaceTrustedSpy.mockReturnValue({
       isTrusted: undefined,
@@ -160,6 +177,7 @@ describe('useFolderTrust', () => {
     expect(onTrustChange).toHaveBeenLastCalledWith(true);
   });
 
+  // 【補足】未決定（wasTrusted は false 扱い）→ 信頼しない は状態が変わらないので再起動不要、ダイアログを閉じる。
   it('should continue without restart after declining an undecided folder', () => {
     isWorkspaceTrustedSpy.mockReturnValue({
       isTrusted: undefined,
@@ -183,6 +201,7 @@ describe('useFolderTrust', () => {
     expect(result.current.isFolderTrustDialogOpen).toBe(false);
   });
 
+  // 【補足】想定外の選択値は switch の default で何もせず return する（保存しない・ダイアログも開いたまま）。
   it('should do nothing for default choice', () => {
     isWorkspaceTrustedSpy.mockReturnValue({
       isTrusted: undefined,
@@ -205,7 +224,7 @@ describe('useFolderTrust', () => {
   });
 
   it('should set isRestarting to true when trust status changes from false to true', () => {
-    isWorkspaceTrustedSpy.mockReturnValue({ isTrusted: false, source: 'file' }); // Initially untrusted
+    isWorkspaceTrustedSpy.mockReturnValue({ isTrusted: false, source: 'file' }); // Initially untrusted （最初は信頼されていない）
     const { result } = renderHook(() =>
       useFolderTrust(mockSettings, onTrustChange),
     );
@@ -215,7 +234,7 @@ describe('useFolderTrust', () => {
     });
 
     expect(result.current.isRestarting).toBe(true);
-    expect(result.current.isFolderTrustDialogOpen).toBe(true); // Dialog should stay open
+    expect(result.current.isFolderTrustDialogOpen).toBe(true); // Dialog should stay open （ダイアログは開いたままのはず）
   });
 
   it('should not set isRestarting to true when trust status does not change', () => {
@@ -232,6 +251,6 @@ describe('useFolderTrust', () => {
     });
 
     expect(result.current.isRestarting).toBe(false);
-    expect(result.current.isFolderTrustDialogOpen).toBe(false); // Dialog should close
+    expect(result.current.isFolderTrustDialogOpen).toBe(false); // Dialog should close （ダイアログは閉じるはず）
   });
 });

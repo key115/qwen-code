@@ -7,6 +7,11 @@
 
 import { CommandKind, type SlashCommand } from './types.js';
 
+// 【補足】このファイルの役割: `/vim` コマンドの定義。
+// 入力欄の Vim 風キー操作モードをこのセッション限りで ON/OFF する。
+// context.ui.toggleVimEnabled() は切り替え後の状態（true=ON）を返す非同期関数で、
+// その結果に応じたメッセージを local_command_result（モデルには送らない、画面表示用の結果）として返す。
+
 export const vimCommand: SlashCommand = {
   name: 'vim',
   description: 'Toggle vim mode on/off for this session',

@@ -9,6 +9,18 @@ import type {
   Envelope,
 } from '@qwen-code/channel-base';
 
+// 【補足】このファイルの役割: GitlabAdapter.ts の GitlabChannel（GitLab の To-Do リスト API を定期ポーリングし、
+// ボット宛てのメンション等をエージェントへの入力に変換して、応答を Issue/MR のコメントとして投稿する
+// チャネル）の単体テスト。主な検証観点:
+//   - connect(): ボットのユーザー名取得、API クライアントの構築、許可ユーザー名の小文字正規化
+//   - pollOnce(): To-Do の取得・フィルタ・カーソル（処理済み位置）の更新・To-Do の完了処理
+//   - Envelope（チャネル共通の受信メッセージ形式）の組み立てとテンプレート展開
+//   - 応答・エラー通知のコメント投稿と 👀 リアクションの付け外し
+// モック方針: GitLab API クライアント（@gitbeaker/rest の Gitlab）を丸ごと偽物に差し替え、ネットワークに
+// 出ないようにする。カーソルの保存先は QWEN_HOME を一時ディレクトリに向けて実ファイルで扱う。
+
+// 【補足】vi.mock() は import より先に実行されるよう巻き上げられるため、下の `import { Gitlab }` は
+// この偽物（vi.fn()）を受け取る。各テストの beforeEach で mockApi を返すよう設定する。
 vi.mock('@gitbeaker/rest', () => ({
   Gitlab: vi.fn(),
 }));
@@ -16,6 +28,12 @@ vi.mock('@gitbeaker/rest', () => ({
 import { Gitlab } from '@gitbeaker/rest';
 import { GitlabChannel } from './GitlabAdapter.js';
 
+// 【補足】テストデータを作るファクトリ関数群（overrides で一部だけ上書きできる）:
+//   makeConfig(): チャネル設定。ポリシーはすべて open、'mentioned' 用のプロンプトテンプレートは
+//     展開結果を検証しやすいよう全プレースホルダー（%project% 等）を並べたもの
+//   makeBridge(): エージェントとの橋渡し（ChannelAgentBridge）のモック
+//   makeTodo(): GitLab の To-Do API が返す 1 件分（Issue #42 で alice が @test-bot をメンション）
+//   makeNote(): Issue/MR のコメント（note）1 件分
 function makeConfig(
   overrides: Record<string, unknown> = {},
 ): ChannelConfig & Record<string, unknown> {
@@ -82,7 +100,14 @@ function makeNote(overrides: Record<string, unknown> = {}) {
   };
 }
 
-/** Subclass that captures envelopes instead of running the full ChannelBase pipeline. */
+/** Subclass that captures envelopes instead of running the full ChannelBase pipeline. （ChannelBase の処理パイプライン全体を動かさず、Envelope を記録するだけのサブクラス） */
+// 【補足】テスト用サブクラスの工夫:
+//   - handleInbound(): エージェントに渡す代わりに inboundEnvelopes に溜める（handleInboundError で失敗も再現可）
+//   - startPollLoop(): タイマーでの自動ポーリングを止め、テストから pollOnce() を手動で呼ぶ
+//   - getInboundErrorSourceLabel(): エラー通知に付くラベルをテストから指定できるようにする
+//   - testSendThreadMessage(): protected な sendThreadMessage() を外から呼ぶための公開ラッパー
+// `override` は親クラスのメソッドを上書きしていることを明示するキーワード（Java の @Override 相当だが、
+// 親に該当メソッドがなければコンパイルエラーになる）。
 class TestableGitlabChannel extends GitlabChannel {
   inboundEnvelopes: Envelope[] = [];
   handleInboundError: Error | null = null;
@@ -95,6 +120,7 @@ class TestableGitlabChannel extends GitlabChannel {
 
   protected override startPollLoop(): void {
     // no-op: tests call pollOnce() manually
+    // 何もしない: テストは pollOnce() を手動で呼ぶ
   }
 
   protected override getInboundErrorSourceLabel(
@@ -113,6 +139,12 @@ class TestableGitlabChannel extends GitlabChannel {
   }
 }
 
+// 【補足】gitbeaker の Gitlab クライアントの偽物。GitlabChannel が使う API だけを用意している:
+//   Users.showCurrentUser: ボット自身のユーザー名取得（メンション判定に使う）
+//   TodoLists.all / done: 未処理 To-Do の取得と完了化
+//   IssueNotes / MergeRequestNotes: コメントの取得・投稿
+//   Issues.show / MergeRequests.show: 本文（description）の取得
+//   *NoteAwardEmojis: コメントへの絵文字リアクション（👀）の付与・削除
 function createMockApi() {
   return {
     Users: {
@@ -157,6 +189,9 @@ describe('GitlabChannel', () => {
   let savedQwenHome: string | undefined;
   let tempDir: string;
 
+  // 【補足】各テストの前に QWEN_HOME を一時ディレクトリへ向け（カーソルファイル等が実環境の ~/.qwen に
+  // 書かれないように）、Gitlab コンストラクタが mockApi を返すよう設定してチャネルを作る。
+  // afterEach で QWEN_HOME を元に戻し、一時ディレクトリを削除する。
   beforeEach(() => {
     savedQwenHome = process.env.QWEN_HOME;
     tempDir = mkdtempSync(join(tmpdir(), 'qwen-gl-test-'));
@@ -179,6 +214,9 @@ describe('GitlabChannel', () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】connect() でボット名の取得などの初期化だけを済ませ、すぐ disconnect() してループを止めたうえで、
+  // カーソルを「初期化済み・処理済み ID 0」にする。これで次の pollOnce() は初回の読み捨てを経ずに
+  // すべての To-Do を新規として処理する。pollOnce() は protected なので型キャストして呼ぶ。
   async function initWithoutLoop() {
     await channel.connect();
     channel.disconnect();
@@ -193,6 +231,10 @@ describe('GitlabChannel', () => {
     await (channel as unknown as { pollOnce: () => Promise<void> }).pollOnce();
   }
 
+  // 【補足】接続処理の検証: ボット名の取得、baseUrl 末尾スラッシュの除去、ボット名取得失敗時の例外、
+  // 許可ユーザー名・グループ（プロジェクトパス）の大文字小文字を区別しない照合。
+  // GitLab のユーザー名やパスは大文字小文字を区別せずにルーティングされるため、正規化しないと
+  // 'Alice' と設定したユーザーが 'alice' として届いたときに拒否されてしまう。
   describe('connect', () => {
     it('resolves bot username via gitbeaker', async () => {
       await channel.connect();
@@ -256,6 +298,10 @@ describe('GitlabChannel', () => {
       // case (e.g. CalcProgrammer1/OpenRGB). A lower-case chatId must still
       // resolve the mixed-case group's sender allowlist instead of falling
       // back to the open default.
+      // 日本語
+      // GitLab のルーティングは大文字小文字を区別しないが、path_with_namespace は大文字小文字を保持する
+      // （例: CalcProgrammer1/OpenRGB）。小文字の chatId でも、大文字混じりのグループに設定した
+      // 送信者許可リストを解決できなければならない（既定の open に落ちてはいけない）。
       const config = makeConfig({
         groupPolicy: 'allowlist',
         groups: {
@@ -283,6 +329,8 @@ describe('GitlabChannel', () => {
     it('admits a mixed-case project path through the allowlist case-insensitively', async () => {
       // The allowlist admission path (GroupGate) resolves the group through the
       // same normalizer; a lower-case chatId must admit the mixed-case key.
+      // 許可リストによる受け入れ判定（GroupGate）も同じ正規化関数でグループを解決する。
+      // 小文字の chatId でも、大文字混じりのキーで登録したグループとして受け入れられなければならない。
       const config = makeConfig({
         groupPolicy: 'allowlist',
         groups: { 'CalcProgrammer1/OpenRGB': { requireMention: false } },
@@ -316,6 +364,7 @@ describe('GitlabChannel', () => {
       ch.disconnect();
     });
 
+    // 【補足】operators（共有セッションの管理コマンドを実行できるユーザー）も小文字に正規化される。
     it('normalizes operators to lowercase for shared-session commands', async () => {
       const config = makeConfig({ operators: ['Alice'] });
       const ch = new TestableGitlabChannel('test-gl', config, makeBridge());
@@ -324,6 +373,10 @@ describe('GitlabChannel', () => {
       ch.disconnect();
     });
 
+    // 【補足】GitLab の To-Do はすべてグループ（プロジェクト）扱いなので、groupPolicy が 'disabled' だと
+    // 何も処理できない。その設定ミスを connect 時に stderr へ 1 回だけ警告し（'pairing' を勧める）、
+    // 'pairing' なら警告しないことを確認する。process.stderr.write を spyOn で差し替えて出力を捕まえ、
+    // finally で mockRestore() して元に戻している。
     it('does not warn about groupPolicy when pairing is configured', async () => {
       const stderr = vi
         .spyOn(process.stderr, 'write')
@@ -363,6 +416,12 @@ describe('GitlabChannel', () => {
     });
   });
 
+  // 【補足】1 回分のポーリング処理（pollOnce）の検証。GitlabChannel は概ね次の順で動く:
+  //   1. action_prompt_template が無ければ何もしない（処理できる To-Do の種類が無いため）
+  //   2. pending の To-Do を取得し、初回は既存分を処理せず完了にしてカーソルを進める（読み捨て）
+  //   3. 2 回目以降は lastProcessedId より新しい To-Do を ID 順に処理し、Envelope にして handleInbound() へ
+  //   4. ボット自身の To-Do・未設定の action・Issue/MR 以外・空本文はスキップ（完了にしてカーソルは進める）
+  //   5. 成否にかかわらず To-Do を完了にし、カーソルを最大 ID まで進める
   describe('pollOnce', () => {
     it('skips polling when action_prompt_template is empty', async () => {
       const config = makeConfig({ action_prompt_template: {} });
@@ -389,10 +448,13 @@ describe('GitlabChannel', () => {
       expect(mockApi.TodoLists.all).not.toHaveBeenCalled();
     });
 
+    // 【補足】初回ポーリングでは、ボット導入前から溜まっていた To-Do に一斉に反応しないよう、
+    // 既存分をエージェントに渡さず完了にしてカーソルだけ進める（drain = 読み捨て）。
     it('drains pre-existing todos on first poll without dispatching', async () => {
       await channel.connect();
       channel.disconnect();
       // cursor starts as { lastProcessedId: 0, initialized: false }
+      // カーソルは { lastProcessedId: 0, initialized: false } から始まる
 
       const todo1 = makeTodo({ id: 10 });
       const todo2 = makeTodo({ id: 20 });
@@ -407,6 +469,8 @@ describe('GitlabChannel', () => {
       expect(channel.cursor.initialized).toBe(true);
     });
 
+    // 【補足】15 万件のような大量の未処理分でも読み捨てが完了すること（スタックあふれ等を起こさないこと）。
+    // 【推測】Math.max(...array) のようなスプレッドで引数上限を超える実装への回帰を防ぐためのテスト。
     it('drains a very large backlog without dispatching', async () => {
       await channel.connect();
       channel.disconnect();
@@ -423,6 +487,8 @@ describe('GitlabChannel', () => {
       expect(channel.cursor.initialized).toBe(true);
     });
 
+    // 【補足】読み捨て中に例外が出たら initialized を true にしない（次回のポーリングで読み捨てをやり直す）。
+    // 途中で初期化済みにすると、残りの古い To-Do が新規として処理されてしまうため。
     it('leaves the cursor uninitialized when the first-poll drain throws', async () => {
       await channel.connect();
       channel.disconnect();
@@ -441,12 +507,14 @@ describe('GitlabChannel', () => {
       channel.disconnect();
 
       // First poll: drain
+      // 1 回目のポーリング: 読み捨て
       const old = makeTodo({ id: 10 });
       mockApi.TodoLists.all.mockResolvedValueOnce([old]);
       await pollOnce();
       expect(channel.inboundEnvelopes).toHaveLength(0);
 
       // Second poll: new todo arrives
+      // 2 回目のポーリング: 新しい To-Do が届く
       const fresh = makeTodo({ id: 30 });
       mockApi.TodoLists.all.mockResolvedValueOnce([fresh]);
       await pollOnce();
@@ -456,6 +524,8 @@ describe('GitlabChannel', () => {
       expect(channel.cursor.lastProcessedId).toBe(30);
     });
 
+    // 【補足】To-Do から作る Envelope の中身: chatId はプロジェクトパス、threadId は 'issue:<iid>'、
+    // 送信者はユーザー名、本文は To-Do の body、metadata はテンプレートを展開した文字列。
     it('dispatches todo body as envelope', async () => {
       await initWithoutLoop();
 
@@ -474,6 +544,8 @@ describe('GitlabChannel', () => {
       expect(env.metadata).toContain('Project: owner/repo');
     });
 
+    // 【補足】target_url に #note_<id> が無い = コメントではなく Issue 本文でのメンション。このとき To-Do の
+    // body はタイトル程度しか持たないため、Issues.show() で本文全体を取得して Envelope の本文にする。
     it('fetches description for non-note mention (no #note_ anchor)', async () => {
       await initWithoutLoop();
 
@@ -495,6 +567,8 @@ describe('GitlabChannel', () => {
       expect(mockApi.Issues.show).toHaveBeenCalled();
     });
 
+    // 【補足】メンション以外に GitLab が自動生成する To-Do（ここでは Issue へのアサイン 'assigned'）も、
+    // テンプレートが設定されていれば処理され、%description% に Issue 本文が入ることを確認する。
     it('dispatches provider-generated assignment todos', async () => {
       const configured = makeConfig({
         action_prompt_template: {
@@ -523,6 +597,8 @@ describe('GitlabChannel', () => {
       expect(channel.inboundEnvelopes[0]!.text).toContain('Please fix this');
     });
 
+    // 【補足】以下 3 件はスキップ条件: ボット自身が作成した To-Do（自己ループ防止）、テンプレート未設定の
+    // action、Issue/MR 以外の対象（Epic 等）。いずれも完了にしてカーソルを進め、次回再び拾わないようにする。
     it('skips todo authored by bot', async () => {
       await initWithoutLoop();
 
@@ -561,6 +637,8 @@ describe('GitlabChannel', () => {
       expect(channel.cursor.lastProcessedId).toBe(100);
     });
 
+    // 【補足】'directly_addressed'（コメント冒頭で @bot と直接呼びかけた場合に GitLab が付ける action）は
+    // 専用テンプレートが無くても 'mentioned' のテンプレートで処理される。
     it('handles directly_addressed via mentioned template fallback', async () => {
       await initWithoutLoop();
 
@@ -587,6 +665,9 @@ describe('GitlabChannel', () => {
       expect(mockApi.TodoLists.done).toHaveBeenCalledWith({ todoId: 100 });
     });
 
+    // 【補足】エージェント処理（handleInbound）が失敗しても To-Do は完了にしてカーソルを進め、Issue に
+    // 「処理に失敗したので再メンションしてほしい」旨をコメントする。先頭のラベル '[review_*]' は
+    // Markdown の特殊文字（[ ] _ *）がバックスラッシュでエスケープされて投稿されることも確認している。
     it('attributes failures while marking the todo done and advancing', async () => {
       await initWithoutLoop();
       channel.handleInboundError = new Error('agent failed');
@@ -606,6 +687,8 @@ describe('GitlabChannel', () => {
       );
     });
 
+    // 【補足】以下 3 件は順序とカーソルの検証: カーソルは最大の To-Do ID になる、updated_at が同じでも
+    // 両方処理される（時刻をカーソルにすると取りこぼす）、updated_at の順ではなく ID 順に処理される。
     it('advances cursor to max todo id', async () => {
       await initWithoutLoop();
 
@@ -659,6 +742,7 @@ describe('GitlabChannel', () => {
       expect(channel.inboundEnvelopes[1]!.text).toContain('second');
     });
 
+    // 【補足】Merge Request の To-Do では threadId が 'mr:<iid>' になる（応答の投稿先 API を選ぶのに使う）。
     it('handles MR todos with correct threadId', async () => {
       await initWithoutLoop();
 
@@ -699,6 +783,8 @@ describe('GitlabChannel', () => {
     });
   });
 
+  // 【補足】応答の投稿処理。threadId（'issue:42' / 'mr:7'）を解析して IssueNotes / MergeRequestNotes の
+  // どちらで投稿するかを選ぶ。形式が不正・未指定なら例外（投稿先が決められないため）。
   describe('sendThreadMessage', () => {
     it('posts a note to an issue', async () => {
       await initWithoutLoop();
@@ -712,6 +798,8 @@ describe('GitlabChannel', () => {
       );
     });
 
+    // 【補足】発信元ラベル（sourceLabel）は本文の前の行に付くが、Markdown の特殊文字（[ ] _ ~ *）を
+    // エスケープしてから付ける。エスケープしないとリンクや取り消し線などとして誤って描画されるため。
     it('escapes the source label before posting a note', async () => {
       await initWithoutLoop();
 
@@ -756,6 +844,9 @@ describe('GitlabChannel', () => {
     });
   });
 
+  // 【補足】ディスクから読んだカーソル JSON の検証（validateCursor、zod スキーマによる実行時チェック）。
+  // 壊れたファイルや古い形式なら null を返し、基底クラス（PollingChannelBase）が初期カーソルで再開する。
+  // ファイルは外部から書き換えられ得るので、TypeScript の型だけでは安全性を保証できないことに注意。
   describe('cursor validation', () => {
     it('accepts valid cursor', () => {
       const result = (
@@ -785,6 +876,8 @@ describe('GitlabChannel', () => {
     });
   });
 
+  // 【補足】action_prompt_template の展開（Envelope.metadata = エージェントへ渡す補足情報）の検証。
+  // 既知の %変数% はすべて値に置換され、未知の %変数% はそのまま残る（誤って空文字にしない）。
   describe('template rendering', () => {
     it('replaces all known variables', async () => {
       await initWithoutLoop();
@@ -817,6 +910,8 @@ describe('GitlabChannel', () => {
     });
   });
 
+  // 【補足】1 件目の処理が失敗しても 2 件目以降を処理し続け、全 To-Do を完了にしてカーソルを進める
+  // （失敗した To-Do を何度も再試行して無限ループにしない設計）。
   describe('error handling', () => {
     it('continues processing after failure, advances cursor for all todos', async () => {
       await initWithoutLoop();
@@ -844,6 +939,12 @@ describe('GitlabChannel', () => {
     });
   });
 
+  // 【補足】「作業中」リアクションの検証。コメント（note）でメンションされた場合、エージェントが処理を始めたら
+  // そのコメントに 👀（'eyes'）を付け、終わったら外す。ユーザーに「ボットが受け付けた」ことを知らせるため。
+  // 2 種類のテスト用サブクラスを使う:
+  //   ReactingGitlabChannel: handleInbound() で onPromptStart → onPromptEnd を呼び、本物の pollOnce 経路を通す
+  //   LiveGitlabChannel: 内部の reactions マップに直接登録し、onPromptStart/onPromptEnd を個別に呼べるようにする
+  // リアクションの付け外しは補助的な機能（best-effort）なので、API が失敗しても処理全体は止めない。
   describe('working reaction', () => {
     class ReactingGitlabChannel extends GitlabChannel {
       override async handleInbound(envelope: Envelope): Promise<void> {
@@ -894,6 +995,9 @@ describe('GitlabChannel', () => {
       }
     }
 
+    // 【補足】コメント（#note_1001）でのメンションなら、pollOnce 経由で 👀 が付き（award）、処理後に
+    // award API が返した ID（9000）で外される（remove）。次のテストは Issue 本文でのメンションの場合で、
+    // 対象のコメントが無いのでリアクションを付けない。
     it('drives award/remove through real pollOnce path for note mention', async () => {
       const channel = new ReactingGitlabChannel(
         'test-gitlab',
@@ -1035,6 +1139,7 @@ describe('GitlabChannel', () => {
       );
     });
 
+    // 【補足】同じメッセージで onPromptStart が 2 回呼ばれても（例: 再開・再試行）リアクションは 1 回だけ付ける。
     it('does not award twice when onPromptStart is called again', async () => {
       const liveChannel = new LiveGitlabChannel(
         'test-gitlab',
@@ -1054,6 +1159,8 @@ describe('GitlabChannel', () => {
       expect(mockApi.IssueNoteAwardEmojis.award).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】付与（award）が失敗したら（例: 権限不足の 403）、外すべき ID が無いので remove も呼ばない。
+    // 次のテストは remove の失敗でも例外が外へ漏れない（未処理の Promise 拒否にならない）ことを確認する。
     it('handles award failure as best-effort', async () => {
       mockApi.IssueNoteAwardEmojis.award.mockRejectedValueOnce(
         new Error('403'),
@@ -1105,6 +1212,9 @@ describe('GitlabChannel', () => {
       );
     });
 
+    // 【補足】処理がすぐ終わり、award の応答が返る前に onPromptEnd が呼ばれた場合の競合（race condition）。
+    // award の Promise を待ってから、その結果の ID（9001）で remove する（ID 不明のまま外し損ねない）。
+    // Promise.withResolvers() は Promise と resolve/reject 関数を一度に得る比較的新しい標準 API。
     it('waits for pending award before removing', async () => {
       const { promise: awardPending, resolve: resolveAward } =
         Promise.withResolvers<{ id: number }>();

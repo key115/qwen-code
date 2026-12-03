@@ -9,7 +9,13 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { AggregatedData, InsightResults } from './types.js';
 
-/** 报告标题与页脚的品牌信息；由命令层按产品注入。 */
+// 【補足】このファイルの役割: /insights パイプラインの Phase 5。集計データ（AggregatedData）と
+// LLM 生成のインサイト（InsightResults）から、CSS を埋め込んだ単一の HTML ファイルを組み立てて書き出す。
+// pipeline.ts の generateInsights() から呼ばれ、出力先は `<configHome>/usage-data/insights-report-<時刻>.html`。
+// 外部 CDN を使わないのでオフラインでも開ける。グラフは JS ライブラリではなく、
+// 幅・高さを % 指定した <div> による CSS の棒グラフで表現している。
+
+/** 报告标题与页脚的品牌信息；由命令层按产品注入。 （レポートのタイトルとフッターに使うブランド情報。コマンド層が製品ごとに注入する） */
 export interface ReportBranding {
   productName: string;
   footerLink?: string;
@@ -18,6 +24,12 @@ export interface ReportBranding {
 /**
  * Generates a self-contained HTML report file with inline CSS and JS.
  * No external CDN dependencies — works fully offline.
+ *
+ * 日本語
+ * CSS と JS をインラインで埋め込んだ自己完結型の HTML レポートファイルを生成する。
+ * 外部 CDN への依存がなく、完全にオフラインで動作する。
+ *
+ * 【補足】出力先ディレクトリが無ければ作成してから書き込む。
  */
 export async function generateHtmlReport(
   aggregated: AggregatedData,
@@ -30,6 +42,12 @@ export async function generateHtmlReport(
   await fs.writeFile(outputPath, html, 'utf-8');
 }
 
+// 【補足】レポート全体の HTML 文字列をテンプレートリテラル（`...${式}...`）で組み立てる。
+// セクション構成: ヘッダー → At a Glance → 要約 → 統計カード → トピック → 言語 → 活動パターン（時間帯グラフ）
+// → 複雑度 → 傾向 → 生産性ヒント → フッター。
+// LLM が生成した文字列は必ず escapeHtml() を通して埋め込み、HTML インジェクション（XSS）を防いでいる。
+// なお footerLink は href 属性にはエスケープせずに埋め込まれる（表示テキストのみエスケープ）。
+// コマンド層が渡す固定値であり、ユーザー/LLM 由来ではない前提と思われる【推測】。
 function buildHtml(
   aggregated: AggregatedData,
   insights: InsightResults,
@@ -161,6 +179,8 @@ ${getStyles()}
 </html>`;
 }
 
+// 【補足】トピックを横棒グラフで描画する。最大件数を 100% として各棒の幅（width %）を決める。
+// Math.max(..., 1) の 1 は、全件 0 のときのゼロ除算を避けるため。
 function renderTopTopics(
   topics: Array<{ name: string; count: number; description: string }>,
 ): string {
@@ -182,6 +202,7 @@ function renderTopTopics(
   </div>`;
 }
 
+// 【補足】言語を横棒グラフで描画する。棒の長さは件数（count）基準、ラベルは LLM が返した割合（percentage）。
 function renderLanguages(
   languages: Array<{ name: string; count: number; percentage: number }>,
 ): string {
@@ -203,6 +224,8 @@ function renderLanguages(
   </div>`;
 }
 
+// 【補足】0〜23 時のセッション数を縦棒グラフで描画する。ラベルは 0/6/12/18 時のみ表示し、
+// 各棒の title 属性（マウスオーバー時のツールチップ）に正確な件数を出す。
 function renderHourlyChart(distribution: number[]): string {
   const max = Math.max(...distribution, 1);
   const bars = distribution
@@ -219,6 +242,8 @@ function renderHourlyChart(distribution: number[]): string {
     </div>`;
 }
 
+// 【補足】low/medium/high の割合を 1 本の積み上げ横棒で描画する。
+// 割合は個別に四捨五入するため、合計がちょうど 100% にならない場合がある。
 function renderComplexity(distribution: {
   low: number;
   medium: number;
@@ -236,6 +261,7 @@ function renderComplexity(distribution: {
   </div>`;
 }
 
+// 【補足】レポートに埋め込む CSS（ダークテーマ）。<style> タグ内にそのまま展開される。
 function getStyles(): string {
   return `
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -396,6 +422,8 @@ footer a:hover { text-decoration: underline; }
 `;
 }
 
+// 【補足】HTML の特殊文字（& < > " '）を文字参照に置き換える。& を最初に置換しないと、
+// 後の置換で生成した '&lt;' などの & が二重にエスケープされてしまうため、この順番が重要。
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -405,6 +433,7 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+// 【補足】エポックミリ秒を 'YYYY-MM-DD'（UTC 基準）に変換する。
 function formatDate(timestamp: number): string {
   return new Date(timestamp).toISOString().slice(0, 10);
 }

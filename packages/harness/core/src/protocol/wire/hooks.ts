@@ -8,6 +8,19 @@
  *
  * The HookCallback function signature lives in the SDK package — only the
  * input/output data shapes are wire-protocol concerns and live here.
+ *
+ * 日本語
+ * フック（hook）イベントのペイロード（データ）の形（ワイヤー）。
+ * HookCallback 関数のシグネチャは SDK パッケージ側にある。ワイヤープロトコルの関心事は入出力データの形だけなので、それをここに置く。
+ *
+ * 【補足】このファイルの役割: フックとは「ツール実行前（PreToolUse）」「セッション開始（SessionStart）」など
+ * エージェントの節目で、ユーザー設定のスクリプトや SDK 側コールバックを呼び出す仕組み。
+ * - `XxxHookInput`: CLI からフックへ渡す入力。共通部分 BaseHookInput に `&`（交差型）でイベント固有の項目を足す。
+ * - `HookInput`: 全イベント入力のユニオン。`hook_event_name` の値で種類を判別できる（判別可能ユニオン）。
+ * - `XxxHookSpecificOutput` / `SyncHookJSONOutput`: フックが返す JSON。例えば PreToolUse では
+ *   permissionDecision でツール実行を許可/拒否したり、updatedInput でツール引数を書き換えたりできる。
+ * - `AsyncHookJSONOutput`: `{ async: true }` を返すと、フックは非同期実行扱いになり CLI は結果を待たない【推測】。
+ * フィールド名が snake_case なのは、外部スクリプトに JSON として渡す既存のフック形式に合わせているため【推測】。
  */
 import type { SDKAssistantMessageError, ExitReason } from './common.js';
 import type { PermissionBehavior, PermissionUpdate } from './permissions.js';
@@ -244,6 +257,9 @@ export type WorktreeCreateHookSpecificOutput = {
     hookEventName: 'WorktreeCreate';
     worktreePath: string;
 };
+// 【補足】同期フックの出力。continue=false でエージェントの処理継続を止め（理由は stopReason）、
+// decision='block' で対象操作をブロック、systemMessage でユーザー向けメッセージを表示、
+// hookSpecificOutput でイベント固有の結果（追加コンテキスト等）を返す。
 export type SyncHookJSONOutput = {
     continue?: boolean;
     suppressOutput?: boolean;

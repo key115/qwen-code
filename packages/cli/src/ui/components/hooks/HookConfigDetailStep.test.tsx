@@ -14,6 +14,14 @@ import {
 import { HookConfigDetailStep } from './HookConfigDetailStep.js';
 import type { HookEventDisplayInfo, HookConfigDisplayInfo } from './types.js';
 
+// 【補足】このファイルの役割:
+// /hooks 管理ダイアログで個々のフック設定を選んだときに表示される詳細画面
+// （HookConfigDetailStep.tsx）のテスト。表示される各項目（Event / Type / Source /
+// Extension / Command / Name / Desc / Matcher / ヘルプ文 / Esc ヒント）が、
+// 設定元（User・Project・Extensions）やイベント種別に応じて正しく出し分けられることを検証する。
+// この画面は読み取り専用で、変更・削除は設定ファイルを直接編集するよう案内する。
+
+// 【補足】i18n の t() はキーをそのまま返し、端末サイズ・配色は固定値にして描画を安定させる。
 vi.mock('../../../i18n/index.js', () => ({
   t: vi.fn((key: string) => key),
 }));
@@ -36,6 +44,8 @@ vi.mock('../../semantic-colors.js', () => ({
 }));
 
 describe('HookConfigDetailStep', () => {
+  // 【補足】Stop イベント（応答を締めくくる直前に発火）の表示情報。exitCodes は
+  // フックの終了コードごとの意味（0 = 出力非表示、2 = stderr をモデルに見せて会話継続 等）。
   const createMockHookEvent = (): HookEventDisplayInfo => ({
     event: HookEventName.Stop,
     shortDescription: 'Right before Qwen Code concludes its response',
@@ -51,6 +61,7 @@ describe('HookConfigDetailStep', () => {
     matcherGroups: [],
   });
 
+  // 【補足】command 型フックの表示用設定を作る。設定元・表示名・設定ファイルのパスを差し替えられる。
   const createMockHookConfig = (
     source: HooksConfigSource = HooksConfigSource.User,
     sourceDisplay = 'User Settings',
@@ -117,6 +128,9 @@ describe('HookConfigDetailStep', () => {
     expect(lastFrame()).toContain('User Settings');
   });
 
+  // 【補足】設定元が Project の場合は「Local Settings」と表示されること。
+  // sourceDisplay には 'User Settings' が入ったままなので、ラベルは sourceDisplay ではなく
+  // source（設定元の種別）から決まっていることも間接的に確認できる。
   it('should render source for Local Settings', () => {
     const hookEvent = createMockHookEvent();
     const hookConfig = createMockHookConfig(HooksConfigSource.Project);
@@ -128,6 +142,8 @@ describe('HookConfigDetailStep', () => {
     expect(lastFrame()).toContain('Local Settings');
   });
 
+  // 【補足】拡張機能由来のフックは、Source に Extensions と拡張のディレクトリパス（sourcePath）を表示し、
+  // 別途「Extension:」欄に拡張名を表示すること（次のテスト）。拡張以外ではこの欄を出さない。
   it('should render source for Extensions with path', () => {
     const hookEvent = createMockHookEvent();
     const hookConfig = createMockHookConfig(
@@ -184,6 +200,7 @@ describe('HookConfigDetailStep', () => {
     expect(lastFrame()).toContain('/path/to/hook.sh');
   });
 
+  // 【補足】任意項目の name / description は、設定されているときだけ Name: / Desc: 欄に表示される。
   it('should render hook name if present', () => {
     const hookEvent = createMockHookEvent();
     const hookConfig: HookConfigDisplayInfo = {
@@ -248,6 +265,10 @@ describe('HookConfigDetailStep', () => {
     expect(lastFrame()).toContain('Esc to go back');
   });
 
+  // 【補足】Matcher 欄のテスト群。マッチャーは「どのツールに対して発火するか」の絞り込み
+  // （例: 'Bash' なら Bash ツールのときだけ）。PreToolUse のようにマッチャーを使えるイベントでは
+  // 表示し、未指定なら全対象を意味する '*' を表示する。Stop のようにマッチャーを使わない
+  // イベントでは、設定に matcher があっても欄自体を表示しない。
   it('should render Matcher field for matcher-capable events', () => {
     const hookEvent = {
       ...createMockHookEvent(),
@@ -316,6 +337,7 @@ describe('HookConfigDetailStep', () => {
     expect(output).not.toContain('Matcher:');
   });
 
+  // 【補足】代表的な複数のイベント種別で、イベント名がそのまま表示されることをループで確認する。
   it('should handle different event types', () => {
     const events = [
       HookEventName.PreToolUse,

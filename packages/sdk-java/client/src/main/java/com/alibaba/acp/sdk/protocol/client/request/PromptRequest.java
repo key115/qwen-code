@@ -8,6 +8,11 @@ import com.alibaba.acp.sdk.protocol.jsonrpc.Meta;
 import com.alibaba.acp.sdk.protocol.jsonrpc.Request;
 import com.alibaba.fastjson2.annotation.JSONType;
 
+// 【補足】このファイルの役割: ACP の「session/prompt」リクエスト。
+// ユーザーの入力（テキストや画像などの ContentBlock のリスト）をエージェントへ送り、1 ターン分の処理を開始させる。
+// 処理中の途中経過は session/update 通知（SessionUpdate 系クラス）として届き、
+// ターン終了時に PromptResponse（停止理由 StopReason を含む）が返る。
+// session/Session.java の prompt 送信処理から new PromptRequest(...) で作られる。
 @JSONType(typeName = "session/prompt")
 public class PromptRequest extends Request<PromptRequestParams> {
     public PromptRequest() {

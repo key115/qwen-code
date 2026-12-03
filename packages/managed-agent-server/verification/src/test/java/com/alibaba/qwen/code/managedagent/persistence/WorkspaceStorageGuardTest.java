@@ -51,6 +51,13 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: WorkspaceStorageGuard（ローカルストレージの「なりすまし・差し替え」防止ガード）の単体テスト。
+// ガードは、ストレージのルートディレクトリを登録（register）するとき、その識別情報（ホスト・デバイス・inode・作成時刻 birthTime）を
+// DB（ma_storage_owner）とルート直下のマーカーファイル .qwen-managed-storage.json の両方に記録し、以後の利用時（verify）に
+// 実ディレクトリと照合する。ディレクトリが削除・再作成・移動・シンボリックリンク化されていれば workspace_unavailable で拒否する。
+// フェンス（fence）は移行・復旧中にストレージを止める仕組みで、restoreOriginal で解除するとマウントリビジョンが 1 上がる。
+// 多くのテストは差し替え可能な StorageIdentityReader（ラムダ）で識別情報を模擬し、一部は OS 固有の実装（NativeStorageIdentityReader）を使う。
+// verify（取得経路・判定は確定的）と verifyProbe / アクション応答（一時的な I/O 失敗なら再試行可能と返す）の違いも重要な検証点。
 class WorkspaceStorageGuardTest {
     @TempDir
     Path temp;
@@ -60,6 +67,8 @@ class WorkspaceStorageGuardTest {
     private Path root;
     private ContextBinding binding;
 
+    // 【補足】H2 DB とスキーマ、ルートディレクトリ root（と子ディレクトリ child）、マウント設定、child を作業ディレクトリとする
+    // コンテキスト束縛（ContextBinding）を用意する。main() からも手動で呼ばれる。
     @BeforeEach
     void setUp() throws Exception {
         dataSource = new DriverManagerDataSource("jdbc:h2:mem:w1-" + UUID.randomUUID()
@@ -76,6 +85,8 @@ class WorkspaceStorageGuardTest {
                 "config", 1);
     }
 
+    // 【補足】macOS 専用（@EnabledOnOs）。空のルートでも、ネイティブ実装が記録する作成時刻がナノ秒精度で Node.js の
+    // fs.lstatSync(..., {bigint: true}).birthtimeNs と一致することを確認する（Java と Node.js の両側で同じ識別情報を得るため）。
     @Test
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.MAC)
     void nativeMacRegistrationPreservesTheIndependentNanosecondBirthOfAnEmptyRoot() throws Exception {
@@ -101,6 +112,9 @@ class WorkspaceStorageGuardTest {
         }
     }
 
+    // 【補足】ネイティブ実装で、(1) ガードを作り直しても（＝サーバー再起動）登録は有効、(2) 更新時刻（mtime）が変わっても有効、
+    // (3) マーカー内容が壊れたら拒否・戻せば復帰、(4) ルートを移動して同名ディレクトリを作り直しマーカーをコピーしても拒否、を確認する。
+    // Linux では mtime を作成時刻と同じ値にして「mtime を作成時刻と取り違えていない」ことも確かめる。
     @Test
     @org.junit.jupiter.api.condition.EnabledOnOs({org.junit.jupiter.api.condition.OS.MAC,
             org.junit.jupiter.api.condition.OS.LINUX})
@@ -138,6 +152,9 @@ class WorkspaceStorageGuardTest {
         assertUnavailable(() -> restarted.register("tenant", "storage", operation));
     }
 
+    // 【補足】未登録のストレージは verify できない（unverified）。登録後は別インスタンスからも検証が通る。
+    // ルートを移動して新しいディレクトリに元のマーカーをコピーしても、識別情報（inode 等）が違うので identity=mismatch で拒否し、
+    // 同じ操作 ID での再登録でも上書きできないことを確認する。
     @Test
     void requiresRegistrationAcrossInstancesAndRejectsReplacedRoot() throws Exception {
         WorkspaceStorageGuard first = guard();
@@ -160,6 +177,8 @@ class WorkspaceStorageGuardTest {
         assertUnavailable(() -> guard().register("tenant", "storage", operation));
     }
 
+    // 【補足】マウント状態が READY でも、論理ストレージに移行フェンスが立っていれば verify も verifyProbe も拒否し、
+    // フェンスのない別ストレージは影響を受けず、所有者行も変更しないことを確認する。
     @Test
     void probeEnforcesMigrationFenceEvenWhileMountIsReady() throws Exception {
         Path other = Files.createDirectory(temp.resolve("other")).toRealPath();
@@ -179,6 +198,7 @@ class WorkspaceStorageGuardTest {
                 .isEqualTo(registrations);
     }
 
+    // 【補足】完了済みの移行記録に残る履歴ディレクトリの識別情報が、実在のディレクトリと一致しない場合は拒否し、DB を書き換えないことを確認する。
     @Test
     void probeRejectsCompletedMigrationWithMismatchedHistoryWithoutMutating() {
         guard().register("tenant", "storage", UUID.randomUUID().toString());
@@ -195,6 +215,8 @@ class WorkspaceStorageGuardTest {
         assertThat(jdbc.queryForMap("SELECT " + ManagedSchemaProjection.OPERATION.columns() + " FROM ma_operation")).isEqualTo(migration);
     }
 
+    // 【補足】このテストは別プロセスの JVM で下の main() を実行する。環境変数 QWEN_HOME（履歴ディレクトリの場所）を
+    // テスト専用の値にする必要があり、実行中の JVM では環境変数を変更できないため。60 秒以内に終了コード 0 で終われば成功。
     @Test
     void historyProbeRetriesIoWithoutChangingAcquireOrStructuralVerdicts() throws Exception {
         Path home = Files.createDirectory(temp.resolve("home")).toRealPath();
@@ -217,6 +239,11 @@ class WorkspaceStorageGuardTest {
         }
     }
 
+    // 【補足】上のテストから子プロセスとして起動される本体。手順:
+    // 1. 正常な履歴ディレクトリ識別情報を持つ完了済み移行記録を作り、verifyProbe / verify が通ることを確認。
+    // 2. 履歴ディレクトリの読み取りだけが I/O エラーになるガードでは、verifyProbe は「再試行可能」な workspace_unavailable、
+    //    verify は「再試行不可」になる（一時的障害の扱いを経路で分ける）。DB は一切変わらない。
+    // 3. 記録した識別情報が別ホスト、または壊れた JSON の場合は、構造的な問題なので verifyProbe も再試行不可で拒否する。
     public static void main(String[] args) throws Exception {
         var fixture = new WorkspaceStorageGuardTest();
         fixture.temp = Path.of(args[0]);
@@ -262,6 +289,8 @@ class WorkspaceStorageGuardTest {
         }
     }
 
+    // 【補足】ルートを削除して作り直した結果、偶然 inode 番号が再利用されても、作成時刻（ナノ秒の 1 桁差）が違えば別物として拒否することを確認する。
+    // inode だけで同一性を判定すると、削除・再作成されたディレクトリを元のものと誤認してしまう。fence も含めて登録情報は変わらない。
     @Test
     void rejectsDeletedAndRestoredRootWhenInodeIsReusedButBirthTimeChanges() throws Exception {
         AtomicReference<String> birth = new AtomicReference<>("2026-09-30T00:00:00.123456789Z");
@@ -292,6 +321,7 @@ class WorkspaceStorageGuardTest {
                 .isEqualTo(registration);
     }
 
+    // 【補足】DB に保存された作成時刻が欠けている場合は照合できないので、安全側に倒して mismatch として拒否する。
     @Test
     void refusesMissingPersistedBirthTime() {
         guard().register("tenant", "storage", UUID.randomUUID().toString());
@@ -300,6 +330,7 @@ class WorkspaceStorageGuardTest {
         assertThat(guard().inspect("tenant", "storage")).contains("identity=mismatch");
     }
 
+    // 【補足】識別情報が読めない（I/O エラー）場合、inspect は「不一致」と断定せず identity=unavailable と報告する（運用者が原因を誤解しないため）。
     @Test
     void reportsUnreadableIdentityWithoutClaimingMismatch() {
         guard().register("tenant", "storage", UUID.randomUUID().toString());
@@ -312,6 +343,12 @@ class WorkspaceStorageGuardTest {
         assertUnavailable(() -> unavailable.verify(binding));
     }
 
+    // 【補足】ユーザーの承認応答（action response）を Hosted Harness へ届ける経路で、マウントの読み取りが一時的に失敗した場合の扱いを検証する。
+    // 1. 一時的失敗中の resolveAction は「再試行可能」な workspace_unavailable で失敗し、Harness への送信は行われない。
+    // 2. 同じ状況で通常の verify は再試行不可（取得経路の判定は変えない）。
+    // 3. 読み取りが回復すれば同じ応答を再送でき、Harness に届く。
+    // QwenHostedHarnessConnector の依存（セッションストア、Harness クライアント等）は Mockito のモック／spy で差し替え、
+    // ReflectionTestUtils で private フィールド client を注入している。
     @Test
     void actionResponseRetriesAMomentaryMountReadWithoutChangingAcquireVerdicts() {
         AtomicInteger unreadable = new AtomicInteger();
@@ -372,6 +409,8 @@ class WorkspaceStorageGuardTest {
         guard.verify(binding);
     }
 
+    // 【補足】承認応答の配送時、作成者の権限が取り消された・レジストリが ACTIVE でない、といった「運用者が戻せる」理由の拒否は
+    // 再試行可能に保ち、権限が戻れば応答が届くことを確認する。一方、再登録による世代の食い違いのような構造的な問題は終端（再試行不可）のまま。
     @Test
     void actionResponseRetriesARevokedGrantWhileKeepingStructuralRefusalsTerminal() {
         var manager = new DataSourceTransactionManager(dataSource);
@@ -478,6 +517,8 @@ class WorkspaceStorageGuardTest {
         verify(client).resolveAction(any(), any(), any(), anyLong(), any());
     }
 
+    // 【補足】マーカーファイルがディレクトリやシンボリックリンクに置き換えられている場合は marker=unavailable として拒否し、
+    // 登録・フェンスもできず、DB の登録情報は変わらない。元のファイルに戻せば再び検証が通る。
     @Test
     void refusesDirectoryAndSymlinkMarkersWithoutChangingRegistration() throws Exception {
         String operation = UUID.randomUUID().toString();
@@ -503,6 +544,8 @@ class WorkspaceStorageGuardTest {
         guard().verify(binding);
     }
 
+    // 【補足】ネイティブコマンド（stat 等）の出力 "デバイス|inode|作成時刻" を解析する verifiedNativeBirthTime の入力検査。
+    // デバイス・inode が違う、ナノ秒が違う、"-"（不明）、エポック 0、存在しない日付（2 月 30 日）、余分なフィールド付きはすべて IOException。
     @Test
     void nativeBirthEvidenceRequiresTheSameRootAndFullNanosecondBirthTime() throws Exception {
         FileTime birth = FileTime.from(Instant.parse("2026-09-30T00:00:00.123456789Z"));
@@ -522,6 +565,8 @@ class WorkspaceStorageGuardTest {
         }
     }
 
+    // 【補足】verifiedBirthTime(作成時刻, 更新時刻) は、作成時刻が更新時刻と同じ（OS が作成時刻を持たず mtime で代用している疑い）か
+    // 0 の場合は IOException とし、mtime を識別情報として使わないことを確認する。
     @Test
     void rejectsUnavailableAndAmbiguousBirthTimeWithoutUsingDirectoryMtimeAsIdentity() throws Exception {
         FileTime birth = FileTime.from(Instant.parse("2026-09-30T00:00:00.123456789Z"));
@@ -535,6 +580,8 @@ class WorkspaceStorageGuardTest {
                 .isEqualTo("2026-09-30T00:00:00.123456789Z");
     }
 
+    // 【補足】登録の再試行は、途中で止まった元の操作 ID でのみ許され、別の操作 ID では拒否される。
+    // 登録後にマーカーファイルが消えた場合、verify は拒否し、再登録でマーカーを勝手に作り直さない（差し替えを正当化しないため）。
     @Test
     void retriesOnlyOriginalRegistrationAndNeverRecreatesMissingMarker() throws Exception {
         String operation = UUID.randomUUID().toString();
@@ -554,6 +601,9 @@ class WorkspaceStorageGuardTest {
         assertThat(Files.exists(root.resolve(".qwen-managed-storage.json"))).isFalse();
     }
 
+    // 【補足】フェンスはリビジョンが完全一致する場合だけ設置でき、同じ操作 ID なら再実行しても成功（冪等）、別操作 ID は拒否。
+    // フェンス中は verify が拒否される。restoreOriginal は同じ操作 ID のみ許可され、解除後はリビジョンが 2 に上がり、
+    // 古いリビジョン 1 でのフェンスはもうできない。
     @Test
     void persistedFenceBlocksNewWorkAndRequiresExactRevision() {
         guard().register("tenant", "storage", UUID.randomUUID().toString());
@@ -576,6 +626,9 @@ class WorkspaceStorageGuardTest {
         guard().verify(binding);
     }
 
+    // 【補足】同じ操作 ID の登録が 2 スレッドで同時に走った場合でも、最終的に 1 つの登録（リビジョン 1）に収束することを検証する。
+    // DataSourceTransactionManager の doCommit をオーバーライドし、両スレッドが 1 回目のコミット（準備段階）を終えるまで
+    // CountDownLatch で待ち合わせて、競合のタイミングを確実に作り出している。
     @Test
     void concurrentRegistrationConvergesAfterBothPreparedTransactionsCommit() throws Exception {
         CountDownLatch prepared = new CountDownLatch(2);
@@ -611,6 +664,8 @@ class WorkspaceStorageGuardTest {
         guard().register("tenant", "storage", operation);
     }
 
+    // 【補足】READY への更新はコミットされたのに、その応答（acknowledgment）が失われて例外になった場合を模擬する（2 回目の doCommit 後に例外）。
+    // 同じ操作 ID で再登録すると、DB を変えずに成功として扱われ、以後の verify も通ることを確認する（ネットワーク障害時の再試行の安全性）。
     @Test
     void retriesRegistrationAfterReadyCommitAcknowledgmentIsLost() {
         AtomicInteger commits = new AtomicInteger();
@@ -633,6 +688,9 @@ class WorkspaceStorageGuardTest {
         guard().verify(binding);
     }
 
+    // 【補足】解放済み（RELEASED）でもストレージ所属（execution_storage_id / member_count）が残っているランタイムセッションがあると、
+    // 再登録・フェンス・復旧登録・restoreOriginal といった物理的な手順をすべて拒否することを確認する（使用者が残っている可能性があるため）。
+    // ただし restoreOriginal が一度完了した後の再実行（replay）は、新たに所属が付いていても成功し、その所属を消さない。
     @Test
     void retainedReleasedMembershipBlocksPhysicalStepsAndPreservesCompletedRestoreReplay() throws Exception {
         String registration = UUID.randomUUID().toString();
@@ -665,6 +723,8 @@ class WorkspaceStorageGuardTest {
                 .isEqualTo(key);
     }
 
+    // 【補足】restoreOriginal 完了後の再実行は、新しい保持者（holder_id）を上書きしない。
+    // また再実行時も物理状態を確認し、マーカーが消えている・ルートが差し替えられている場合は拒否する（DB は変えない）。
     @Test
     void restoreRetryVerifiesPhysicalStateAndPreservesNewHolder() throws Exception {
         guard().register("tenant", "storage", UUID.randomUUID().toString());
@@ -687,6 +747,8 @@ class WorkspaceStorageGuardTest {
         assertThat(jdbc.queryForMap("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns() + " FROM ma_storage_owner")).isEqualTo(committed);
     }
 
+    // 【補足】フェンス中に inspect すると、ルートの差し替え（identity=mismatch, marker=unavailable）や保持者の存在を報告するだけで、
+    // DB もファイルも変更しない（調査用の読み取り専用操作）ことを確認する。
     @Test
     void fencedInspectionReportsPhysicalDamageAndHolderWithoutMutating() throws Exception {
         guard().register("tenant", "storage", UUID.randomUUID().toString());
@@ -703,6 +765,7 @@ class WorkspaceStorageGuardTest {
         assertThat(Files.exists(root.resolve(".qwen-managed-storage.json"))).isFalse();
     }
 
+    // 【補足】同じ操作 ID のフェンスを 2 スレッドで同時に実行しても両方成功して 1 つに収束し、別の操作 ID のフェンスは拒否される。
     @Test
     void sameOperationConcurrentFencesConvergeAndOtherOperationsRefuse() throws Exception {
         guard().register("tenant", "storage", UUID.randomUUID().toString());
@@ -717,6 +780,8 @@ class WorkspaceStorageGuardTest {
         assertThat(guard().inspect("tenant", "storage")).contains("operation=" + operation);
     }
 
+    // 【補足】実ファイルシステムの属性（fileKey = inode 相当、creationTime）から識別情報を作るガードを生成する。
+    // ディレクトリでない、または実パスと一致しない（シンボリックリンク経由など）場合は IOException を投げる。
     private WorkspaceStorageGuard guard() {
         return guard(new DataSourceTransactionManager(dataSource));
     }
@@ -733,6 +798,7 @@ class WorkspaceStorageGuardTest {
         });
     }
 
+    // 【補足】処理が RuntimeBrokerException（コード workspace_unavailable）で拒否されることを確認する共通アサーション。
     private static void assertUnavailable(Runnable action) {
         assertThatThrownBy(action::run).isInstanceOfSatisfying(RuntimeBrokerException.class,
                 error -> assertThat(error.getCode()).isEqualTo("workspace_unavailable"));

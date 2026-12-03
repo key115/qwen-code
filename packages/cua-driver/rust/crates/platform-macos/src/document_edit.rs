@@ -30,6 +30,15 @@
 //! 仮想マシン検証では、自動保存される文書の閉じるボタンの `AXEdited` は、実際にキー入力して
 //! も false のままだった。TextEdit の自動保存で新しいテキストが書き出されたことが根拠となる。
 
+// 【補足】このファイルの役割: AX（アクセシビリティ API）でテキスト欄の値を書き換えたあと、
+// TextEdit などの文書ベースアプリが「変更あり」と認識して保存してくれるよう後処理をする。
+// 主な呼び出し元は tools/set_value.rs（値の全置換、caret_to_end=true）と
+// tools/type_text.rs（AX 経由の挿入、caret_to_end=false）。結果の DocumentEdited は
+// ツール結果の文面（note）と構造化フィールド（structured）としてエージェント（LLM）に返される。
+// これが無いと「画面上は書き換わったのに保存すると元に戻る」という静かなデータ消失が起きる。
+// 【補足】Rust の `//!` はモジュール（このファイル）自体のドキュメント、`///` は直後の項目の
+// ドキュメントで、Java の Javadoc に相当する。
+
 use std::time::Duration;
 
 use crate::ax::bindings::{
@@ -39,6 +48,9 @@ use crate::ax::bindings::{
 /// What the document's edited mark showed after an AX text write.
 ///
 /// AX 経由でテキストを書き込んだ後に確認した、文書の編集状態。
+///
+/// 【補足】Rust の enum は Java の enum に近いが、ここでは単なる 3 状態の値。
+/// `Copy` を derive しているので、値渡しでも所有権の移動を気にせず使える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentEdited {
     /// The element is not in a document window, so there is nothing to save.
@@ -61,6 +73,10 @@ impl DocumentEdited {
     /// A sentence for the tool result, or nothing when there is nothing to say.
     ///
     /// ツールの結果に載せる説明文。伝えるべきことがなければ何も返さない。
+    ///
+    /// 【補足】戻り値は先頭に空白を含む英文で、呼び出し側がツール結果の本文末尾に連結する前提。
+    /// NotMarked のときは「キー入力で打ち直す」など LLM が次に取るべき行動を具体的に示している。
+    /// 文字列はプログラムの値（LLM が読む）なので翻訳しない。
     pub fn note(self) -> &'static str {
         match self {
             DocumentEdited::NotADocument => "",
@@ -79,6 +95,9 @@ impl DocumentEdited {
     /// The structured value, `None` when the element is not in a document.
     ///
     /// 構造化した値。要素が文書の中になければ `None`。
+    ///
+    /// 【補足】`Option<bool>` は Java の `Boolean`（null 可）に相当する 3 値表現。
+    /// None=文書ではない、Some(true)=編集済みにできた、Some(false)=できなかった。
     pub fn structured(self) -> Option<bool> {
         match self {
             DocumentEdited::NotADocument => None,
@@ -89,8 +108,11 @@ impl DocumentEdited {
 }
 
 use crate::ax::bindings::AXValueCreate;
+// 【補足】AXValueCreate に渡す型コード。4 は macOS の kAXValueCFRangeType（CFRange 型）。
 const AX_VALUE_CF_RANGE: i32 = 4;
 
+// 【補足】macOS の CFRange 構造体（位置と長さ）と同じメモリ配置にするための定義。
+// `#[repr(C)]` で C と同じフィールド配置を保証し、ポインタとして AXValueCreate に渡せるようにする。
 #[repr(C)]
 struct CfRange {
     location: isize,
@@ -106,6 +128,10 @@ struct CfRange {
 /// `element` の所属ウィンドウが `AXDocument` の URL を持つ文書ウィンドウかどうか。
 ///
 /// `element` は現在も有効な `AXUIElementRef` でなければならない。
+///
+/// 【補足】`unsafe fn` は「呼び出し側が安全条件（ここでは要素が有効なこと）を保証する」という
+/// Rust の約束。copy_element_attr で取得した window は Core Foundation の参照カウント付き
+/// オブジェクトなので、使い終わったら CFRelease で手動解放する（Java の GC と異なる点）。
 unsafe fn in_document_window(element: AXUIElementRef) -> bool {
     let Some(window) = copy_element_attr(element, "AXWindow") else {
         return false;
@@ -150,6 +176,16 @@ unsafe fn keys_reach_element_window(pid: i32, element: AXUIElementRef) -> bool {
 /// 呼び出し中、`element` は有効な `AXUIElementRef` でなければならない。全体の値を
 /// 置き換えたあと、`caret_to_end` が有効なら最初にキャレットを末尾へ移す。そうでなければ
 /// 現在のキャレット位置で編集する。挿入直後は選択範囲が挿入内容の直後の1点に縮んでいる。
+///
+/// 【補足】処理の流れ:
+/// 1. 文書ウィンドウでなければ NotADocument を返して終了（保存の概念がない）。
+/// 2. アプリのキーウィンドウが要素のウィンドウと一致すれば、そのまま
+///    send_net_zero_edit（スペース→バックスペース）を送る。これが最も一般的な経路。
+/// 3. 一致しない（他の文書ウィンドウがキー）場合は、AppleScript 相当の問い合わせ
+///    （apple_events::document_modified）で文書の変更フラグを確認し、
+///    すでに変更済みなら何もしない／読めなければ諦める。
+/// 4. 未変更なら skylight::activate_without_raise で一時的にこのウィンドウをキーにして
+///    編集を送り、元のキーウィンドウに戻してから、再度変更フラグで結果を確かめる。
 pub unsafe fn ensure_marked_after_ax_write(
     pid: i32,
     element: AXUIElementRef,
@@ -194,6 +230,8 @@ pub unsafe fn ensure_marked_after_ax_write(
         None => return DocumentEdited::NotMarked,
         Some(false) => {}
     }
+    // 【補足】元のキーウィンドウを覚えておき、編集後に戻す（利用者の作業状態を乱さないため）。
+    // 120ms の待機はウィンドウのキー状態切り替えがアプリ側に反映されるまでの猶予。
     let previous = crate::ax::bindings::focused_window_id_of_pid(pid);
     if !crate::input::skylight::activate_without_raise(pid, own) {
         return DocumentEdited::NotMarked;
@@ -232,6 +270,15 @@ unsafe fn document_path(element: AXUIElementRef) -> Option<std::path::PathBuf> {
 ///
 /// `element` にスペースとバックスペースを順に
 /// 入力し、テキストが変わっていないことを確認する。
+///
+/// 【補足】手順:
+/// 1. 必要ならキャレットを末尾へ移し、要素に AX フォーカスを当てて実際にフォーカスされたか確認する。
+/// 2. 現在の値と選択範囲を読む。選択が長さ 0（キャレットのみ）でなければ中止
+///    （選択中にスペースを打つと選択テキストが消えてしまうため）。
+/// 3. 「キャレット位置にスペースが入った文字列」を期待値として作り、space キーを送って一致を待つ。
+/// 4. delete（バックスペース）を送り、元の値に戻ったことを確認できれば Marked。
+/// 位置は UTF-16 単位で数える（macOS の NSString / AX の範囲が UTF-16 単位のため。
+/// Rust の String は UTF-8 なので encode_utf16 で変換している）。
 unsafe fn send_net_zero_edit(
     pid: i32,
     element: AXUIElementRef,
@@ -273,6 +320,8 @@ unsafe fn send_net_zero_edit(
     }
 }
 
+// 【補足】要素の AXValue が expected になるまで最大 150ms、5ms 間隔でポーリングする。
+// キーイベントは非同期にアプリへ届くため、送信直後に値を読んでも反映前のことがある。
 unsafe fn await_value(element: AXUIElementRef, expected: &str) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_millis(150);
     loop {
@@ -309,6 +358,9 @@ unsafe fn element_window_id(element: AXUIElementRef) -> Option<u32> {
 /// 選択範囲をテキスト末尾の1点に縮める。
 ///
 /// `element` は現在も有効な `AXUIElementRef` でなければならない。
+///
+/// 【補足】AXSelectedTextRange に (末尾位置, 長さ0) の CFRange を書き込んでキャレットを移す。
+/// 失敗しても戻り値は捨てる（後続の send_net_zero_edit が選択範囲を読み直して検証するため）。
 unsafe fn caret_to_end_of(element: AXUIElementRef) {
     let len = copy_string_attr(element, "AXValue")
         .map(|v| v.encode_utf16().count())
@@ -326,6 +378,8 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
     }
 }
 
+// 【補足】単体テスト。macOS の AX を使わずに検証できる部分（各状態の説明文と構造化値の対応）だけを確認する。
+// NotADocument では何も言わない、NotMarked では警告を出す、という LLM への伝え方の契約を固定している。
 #[cfg(test)]
 mod tests {
     use super::DocumentEdited;

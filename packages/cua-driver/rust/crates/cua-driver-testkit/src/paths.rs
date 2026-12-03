@@ -12,6 +12,11 @@
 //! テスト対象のクレート（`crates/cua-driver`）を設定する。
 //! そのため `workspace_root()` は、テストからでもここからでも同じ場所を返す。
 
+// 【補足】このファイルの役割: テストが必要とする 3 つの場所（ワークスペースルート、
+// ドライバーのバイナリ、テスト用ハーネスアプリ）を一か所で解決する。
+// どれも CI 用の環境変数（CUA_TEST_WORKSPACE_ROOT / CUA_TEST_DRIVER_BIN / CUA_TEST_APPS_ROOT）を
+// 最優先し、無ければ Cargo のビルド配置から推測する。
+// 呼び出し元: mcp.rs・cli.rs・raw.rs のドライバー起動処理や、各統合テストのアプリ起動処理。
 use std::path::PathBuf;
 
 /// The Rust workspace root (`packages/cua-driver/rust`).
@@ -24,7 +29,7 @@ pub fn workspace_root() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     PathBuf::from(manifest)
         .parent()
-        .unwrap() // crates/
+        .unwrap() // crates/ （crates ディレクトリ）
         .parent()
         .unwrap() // workspace root
         // ワークスペースのルート
@@ -49,6 +54,11 @@ pub fn driver_binary() -> PathBuf {
     } else {
         "qwen-cua-driver"
     };
+    // 【補足】探索順:
+    // 1. 実行中のテストバイナリは通常 `target/<profile>/deps/<test>-<hash>` にある。その親（deps）の
+    //    さらに親 = `target/<profile>/` に同じプロファイルのドライバーがあれば最優先で使う
+    //    （debug でテストしているのに古い release を拾う、といった食い違いを防ぐ）。
+    // 2. 無ければ target/release、最後に target/debug（存在しなくてもこのパスを返し、呼び出し側が存在確認する）。
     if let Ok(test_exe) = std::env::current_exe() {
         if let Some(profile_dir) = test_exe
             .parent()
@@ -88,6 +98,8 @@ mod tests {
     use super::{driver_binary, harness_app, workspace_root};
     use std::path::PathBuf;
 
+    // 【補足】環境変数を一時的に設定してクロージャを実行し、終了後に元の値へ戻すヘルパー。
+    // 【注意】環境変数はプロセス全体で共有されるため、並列実行される他のテストと干渉しうる。
     fn with_env<F>(name: &str, value: &str, test: F)
     where
         F: FnOnce(),
@@ -101,6 +113,7 @@ mod tests {
         }
     }
 
+    // 【補足】CI ランナー向けの 3 つの上書き用環境変数が、既定の探索より優先されることを確認する。
     #[test]
     fn relocated_runner_overrides_are_respected() {
         with_env("CUA_TEST_WORKSPACE_ROOT", "/tmp/cua-test-workspace", || {

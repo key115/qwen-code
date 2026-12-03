@@ -7,9 +7,18 @@
 import { describe, it, expect } from 'vitest';
 import { V3ToV4Migration } from './v3-to-v4.js';
 
+// 【補足】このファイルの役割: V3 → V4 の設定移行（v3-to-v4.ts の V3ToV4Migration）の単体テスト。
+// V4 では general.gitCoAuthor（エージェントが作る git コミットや PR に Co-authored-by などの
+// クレジットを付けるかどうか）を、単一の boolean から「コミット用」「PR 用」に分けたオブジェクトへ変える。例:
+//   V3: general.gitCoAuthor: false  →  V4: general.gitCoAuthor: { commit: false, pr: false }
+// ポイントは「ユーザーが無効化（opt-out）した設定を誤って有効に戻さない」こと。
+// 解釈できない値は安全側（無効）に倒し、warnings で知らせる挙動を検証している。
+
 describe('V3ToV4Migration', () => {
   const migration = new V3ToV4Migration();
 
+  // 【補足】$version: 3 なら常に true。$version が無い場合でも、gitCoAuthor が旧形式（オブジェクト以外）なら
+  // true にして、この移行で拾う必要がある（理由は下の英語コメント参照）。
   describe('shouldMigrate', () => {
     it('returns true for V3 settings', () => {
       expect(
@@ -113,6 +122,8 @@ describe('V3ToV4Migration', () => {
     );
   });
 
+  // 【補足】it.each([...]) は表駆動テスト（JUnit の @ParameterizedTest に相当）。各行の配列要素が
+  // コールバックの引数に順に渡され、テスト名の %s / %j（JSON 表示）にも埋め込まれる。
   describe('migrate', () => {
     it('expands legacy boolean true into { commit: true, pr: true }', () => {
       const input = { $version: 3, general: { gitCoAuthor: true } };

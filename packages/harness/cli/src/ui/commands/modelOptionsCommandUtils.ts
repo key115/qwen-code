@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「モデル設定パネル」（推論強度 effort とコンテキストウィンドウ context window を
+// 1 画面で調整するダイアログ）の共通処理。/effort（effortCommand.ts）と /context-window（contextWindowCommand.ts）が共用する。
+// 主な関数:
+//   - getCurrentModelOptionsModel() … 現在のモデルの能力情報（対応する強度・ウィンドウサイズ）をパネル用の形で取得
+//   - createModelOptionsDialog()    … ModelOptionsSelector（components/ModelSelector.tsx）ダイアログを作る
+//   - applyModelOptionsFromPanel()  … パネルで選んだ値を適用・保存し、実際に変わった項目だけを報告する
+// モデル情報の出どころは 2 系統ある: セッション経由（sessionHandle。リモートのワーカーが持つモデル目録）と、
+// ローカルの Config のモデルプロバイダー管理（ModelProviderManager）。
+
 import React from 'react';
 import {
   QODER_PROVIDER_ID,
@@ -38,13 +47,18 @@ import {
   type OpenCustomDialogActionReturn,
 } from './types.js';
 
+// 【補足】パネルを開いたとき最初にフォーカスする行。/effort なら 'effort'、/context-window なら 'context-window'。
 export type ModelOptionsFocusKey = 'context-window' | 'effort';
+
+// 【補足】パネルが扱うモデル情報。3 つの型を & で合成した交差型で、推論強度・有効フラグ・
+// 設定保存用の Model オブジェクト（preferenceModel）・コンテキストウィンドウの情報をまとめて持つ。
 
 export type CurrentModelOptionsModel = EffortCapableModel & {
   enable?: boolean;
   preferenceModel?: Model;
 } & ContextWindowCapableModel;
 
+// 【補足】セッションのモデル一覧から、ID・値・表示名のいずれかで一致するモデルを探す（完全一致を優先し、次に大文字小文字無視）。
 function findSessionModel(
   models: readonly SessionModelInfo[] | undefined,
   modelName: string,
@@ -62,6 +76,9 @@ function findSessionModel(
   );
 }
 
+// 【補足】セッション（リモート側）が報告するモデル情報 SessionModelInfo を、パネル用の CurrentModelOptionsModel に変換する。
+// 設定保存（setModelPreference）に使えるよう、core の Model 型（preferenceModel）も合わせて組み立てる。
+// ui/session/sessionConfig.ts からも呼ばれる。
 export function sessionModelToOptionsModel(
   model: SessionModelInfo,
 ): CurrentModelOptionsModel {
@@ -80,6 +97,9 @@ export function sessionModelToOptionsModel(
   const defaultEffort = parseReasoningEffortLevel(model.defaultEffort);
   // 远端目录是 worker 模型能力的权威来源；仅用于 controller 偏好投影，
   // 不从本地目录借用同名模型，也不用于本地选模或推理。
+  // リモートのモデル目録は、ワーカー側モデルの能力についての正式な情報源。
+  // ここで作る Model はコントローラー側の設定（preference）の反映にだけ使い、ローカル目録の同名モデルの情報は借りない。
+  // ローカルでのモデル選択や推論にも使わない。
   const preferenceModel: Model = {
     source:
       model.source === 'custom'
@@ -126,6 +146,10 @@ export function sessionModelToOptionsModel(
   };
 }
 
+// 【補足】現在のモデルのパネル用情報を取得する。
+//   1. sessionHandle があれば、セッションが報告するモデル一覧から探す（見つかればそれを優先）
+//   2. なければローカルの ModelProviderManager に問い合わせる。失敗はデバッグログだけ出して undefined
+// 問い合わせ（await）の間にモデルやセッションが変わっていたら、古い情報を返さないよう undefined にする。
 export async function getCurrentModelOptionsModel(
   context: CommandContext,
   currentModel: string,
@@ -147,6 +171,7 @@ export async function getCurrentModelOptionsModel(
     .getModelProviderManager()
     .getModel(currentModel)
     .catch((error: unknown) => {
+      // 【補足】ログ文言は「モデルの問い合わせに失敗」の意。
       runLogger.debug('[model-options] 模型查询失败:', error);
       return undefined;
     });
@@ -160,6 +185,8 @@ export async function getCurrentModelOptionsModel(
   return listed ? listedModelToOptionsModel(listed) : undefined;
 }
 
+// 【補足】ローカルの Model をパネル用の形に変換する。強度の候補から 'none' を除き、'none' 対応は supportsDisabled で表す。
+// `...(条件 ? { key: value } : {})` は、条件が真のときだけプロパティを追加する TypeScript/JavaScript の定番の書き方。
 function listedModelToOptionsModel(model: Model): CurrentModelOptionsModel {
   const efforts = model.capabilities.reasoning.supportedEfforts;
   const windows = model.capabilities.contextWindows.map(
@@ -180,6 +207,7 @@ function listedModelToOptionsModel(model: Model): CurrentModelOptionsModel {
   };
 }
 
+// 【補足】パネルを開く意味があるか（調整できる推論強度が 1 つ以上、またはウィンドウサイズの選択肢が 2 つ以上）。
 export function hasConfigurableModelOptions(
   model: CurrentModelOptionsModel,
 ): boolean {
@@ -189,6 +217,7 @@ export function hasConfigurableModelOptions(
   );
 }
 
+// 【補足】パネルの状態（変更前 previous / 変更後 next の比較に使う）。reasoningEffort / contextWindow の undefined は「既定値」。
 export interface ModelOptionsState {
   /** Undefined preserves the current request when the option is unavailable. */
   // オプションを使えない場合は undefined を渡し、現在の要求を維持する。
@@ -305,6 +334,11 @@ export async function applyModelOptionsFromPanel(
     exitUltracodeOnApply?: boolean;
   },
 ): Promise<void> {
+  // 【補足】処理は 2 経路:
+  //   A. sessionHandle がある場合 → session.setModel() でそのセッションだけに反映（UltraCode の解除も試みる）。
+  //   B. ない場合 → ローカル Config に対して、変化した項目だけを setModelPreference() で保存する。
+  //      UltraCode を有効化する場合は「モデルが xhigh 対応」「Workflow ツールが有効」などを検証してから適用する。
+  // どちらも、非同期処理の途中でモデルやセッションが変わったら（stillCurrent() が false）結果を捨てる。
   const { model, modelId, sessionOnly, previous, next } = params;
   const addResult = (text: string, severity: 'info' | 'error' = 'info') =>
     context.ui.addItem(createLocalCommandResultItem(text, severity));
@@ -366,7 +400,7 @@ export async function applyModelOptionsFromPanel(
     !enablesUltracode && (effortChanged || next.ultracode === false);
   const gcConfig = context.services.agentContext?.config;
   if (!gcConfig || gcConfig.getModel() !== modelId) {
-    addResult('当前模型已变化，未更新模型设置。', 'error');
+    addResult('当前模型已变化，未更新模型设置。', 'error'); // （現在のモデルが変わったため、モデル設定を更新しなかった）
     return;
   }
   const identity = gcConfig.getModelRequestIdentity();
@@ -381,7 +415,7 @@ export async function applyModelOptionsFromPanel(
     listed = await gcConfig.getModelProviderManager().getModel(modelId);
   } catch (error) {
     runLogger.debug('[model-options] 模型查询失败:', error);
-    if (stillCurrent()) addResult('模型查询失败，未更新模型设置。', 'error');
+    if (stillCurrent()) addResult('模型查询失败，未更新模型设置。', 'error'); // （モデルの問い合わせに失敗したため、設定を更新しなかった）
     return;
   }
   if (!stillCurrent()) return;
@@ -405,6 +439,7 @@ export async function applyModelOptionsFromPanel(
   const persist = !sessionOnly;
   const target = listed ?? modelId;
   // UltraCode 的 xhigh 只在本会话生效，其余字段按 persist 落盘；未变化的字段不写。
+  // UltraCode による xhigh は今のセッションだけで有効にし、それ以外の項目は persist に従ってディスクに保存する。変化していない項目は書き込まない。
   try {
     if (
       effortChanged ||
@@ -457,6 +492,8 @@ export async function applyModelOptionsFromPanel(
   );
 }
 
+// 【補足】session.applySettings() が「このセッションは設定変更に未対応」で失敗したかを判定する。
+// 専用のエラークラスがないため、TypeError かつ決まったメッセージかどうかで見分けている。
 export function isUnsupportedSettingsError(error: unknown): boolean {
   return (
     error instanceof TypeError &&
@@ -464,6 +501,10 @@ export function isUnsupportedSettingsError(error: unknown): boolean {
   );
 }
 
+// 【補足】モデル設定パネルのダイアログを作って返す（戻り値は slashCommandProcessor.ts が表示する custom_dialog）。
+// UltraCode の選択肢は、セッション経由でない・モデルが xhigh 対応・Workflow ツールが有効、のときだけ出す。
+// 選択時は、ダイアログを開いてからモデルやセッションが変わっていないか確認し、変わっていれば何もしない。
+// try/finally により、成功・失敗・中止のいずれでも最後にダイアログを閉じる。
 export function createModelOptionsDialog(
   context: CommandContext,
   model: CurrentModelOptionsModel,

@@ -25,6 +25,18 @@
 //! スクリーンショット、アクセシビリティツリー、アプリ名やウィンドウ名、
 //! URL、パス、カーソルの生の識別子や設定値、生のエラーは受け取らない。
 
+// 【補足】このファイルの役割: qwen-cua-driver（画面操作をする Computer Use エージェント用のドライバー）の
+// 利用統計を PostHog（製品分析 SaaS）へ送るテレメトリ（telemetry）モジュール。
+// 主な呼び出し元:
+// - main.rs: 起動直後に run_*_worker_if_requested() で「隠しワーカー」モードか判定し、
+//   register_stdio_observer() で MCP/セッションの観測者を登録、終了前に flush_pending() を呼ぶ。
+// - cli.rs: `telemetry status/enable/disable/reset-id/inspect` サブコマンド、CLI 完了・更新イベントの記録。
+// - serve.rs / mcp_http.rs / version_check.rs: デーモン起動、HTTP 版 MCP、更新確認のイベント記録。
+// 設計の柱は 3 つ: (1) 既定で無効（オプトイン）、(2) 送る値はすべて固定語彙かバケット化した数値
+// （内容を絶対に含めない）、(3) ネットワークが遅くても本体の処理を待たせない（切り離したワーカー・
+// 短いタイムアウト・バックグラウンドスレッド）。
+// Java でいえば、static なユーティリティクラスに「静的フィールドのシングルトン状態（OnceLock）」を
+// 持たせた構成に近い。
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -36,6 +48,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+// 【補足】送信先と送信ポリシーの定数群。POSTHOG_API_KEY は PostHog の「公開用（書き込み専用）」
+// プロジェクトキーで、秘密情報ではない（クライアント配布物に埋め込む前提のキー）。
+// LIFECYCLE_RETRY_BACKOFF_SECS: インストール登録の送信に失敗したら 15 分は再試行しない。
+// TOOL_TELEMETRY_LIMIT_PER_HOUR: ツール完了イベントは 1 時間あたり 1000 件まで（大量送信の防止）。
 const POSTHOG_CAPTURE_URL: &str = "https://eu.i.posthog.com/capture/";
 const POSTHOG_API_KEY: &str = "phc_eSkLnbLxsnYFaXksif1ksbrNzYlJShr35miFLDppF14";
 const POSTHOG_TIMEOUT_SECS: u64 = 3;
@@ -43,6 +59,13 @@ const LIFECYCLE_RETRY_BACKOFF_SECS: u64 = 15 * 60;
 const TOOL_TELEMETRY_LIMIT_PER_HOUR: usize = 1_000;
 const TOOL_TELEMETRY_WINDOW: Duration = Duration::from_secs(60 * 60);
 
+// 【補足】ローカル状態の保存場所（~/.cua-driver 配下）のファイル名群。
+// - config.json の telemetry_enabled: `telemetry enable/disable` で永続化される同意設定
+// - .telemetry_id: インストールごとのランダム ID（個人を特定しない匿名 ID）
+// - *.lock: 複数プロセスが同時に ID 作成・登録送信しないための排他ロック用ファイル
+// - .installation_recorded / .release_installed/<version>: 「送信済み」マーカー（二重送信防止）
+// - .telemetry_retry_after: 送信失敗時の再試行禁止期限
+// LEGACY_HOME_SUBDIRECTORY（~/.cua-driver-rs）は旧名で、migrate_legacy_telemetry_home() で移行する。
 const HOME_SUBDIRECTORY: &str = ".cua-driver";
 const LEGACY_HOME_SUBDIRECTORY: &str = ".cua-driver-rs";
 const CONFIG_FILE_NAME: &str = "config.json";
@@ -55,6 +78,10 @@ const TELEMETRY_INSTALL_CHANNEL_FILE_NAME: &str = ".telemetry_install_channel";
 const INSTALLATION_RECORDED_FILE_NAME: &str = ".installation_recorded";
 const RELEASE_RECORDED_DIRECTORY: &str = ".release_installed";
 
+// 【補足】環境変数名の定数群。前半は利用者向け（有効化・デバッグ出力・合成イベント印・保存先変更）。
+// ENV_CLI_* / ENV_LIFECYCLE_WORKER / ENV_UPDATE_* は「自分自身を子プロセスとして再起動し、
+// 送信だけを担当させる隠しワーカー」へ値を渡すための内部用。子側では値を再検証してから使う
+// （環境変数は外部から改ざんできるので、固定語彙以外がペイロードに入らないようにするため）。
 pub const ENV_TELEMETRY_ENABLED: &str = "CUA_DRIVER_RS_TELEMETRY_ENABLED";
 const ENV_TELEMETRY_ENABLED_COMPAT: &str = "CUA_TELEMETRY_ENABLED";
 const ENV_TELEMETRY_DEBUG: &str = "CUA_DRIVER_RS_TELEMETRY_DEBUG";
@@ -82,6 +109,8 @@ const ENV_UPDATE_DURATION_MS: &str = "CUA_DRIVER_UPDATE_TELEMETRY_DURATION_MS";
 pub const ENV_INSTALL_CHANNEL: &str = "CUA_DRIVER_INSTALL_CHANNEL";
 pub const ENV_RELEASE_VERSION: &str = "CUA_DRIVER_RELEASE_VERSION";
 
+// 【補足】送信するイベント名の一覧（固定語彙）。イベント名はここに定義した定数以外は使わない。
+// Rust の `pub mod` は Java のネストした static クラスに近い名前空間。
 pub mod event {
     pub const INSTALLATION_REGISTERED: &str = "cua_driver_installation_registered";
     pub const RELEASE_INSTALLED: &str = "cua_driver_release_installed";
@@ -100,6 +129,8 @@ pub mod event {
     pub const UPDATE_APPLY_COMPLETED: &str = "cua_driver_update_apply_completed";
 }
 
+// 【補足】`telemetry inspect <event>` で送信内容のサンプルを表示できるイベント一覧。
+// inspect_event() が、ここにない名前を拒否するために使う。
 const INSPECTABLE_EVENTS: &[&str] = &[
     event::INSTALLATION_REGISTERED,
     event::RELEASE_INSTALLED,
@@ -118,6 +149,9 @@ const INSPECTABLE_EVENTS: &[&str] = &[
     event::UPDATE_APPLY_COMPLETED,
 ];
 
+// 【補足】以下 4 つの enum は更新確認・更新適用イベントの「値として許される語彙」を型で表したもの。
+// as_str() で固定の文字列に変換するので、任意文字列がペイロードに入る余地がない。
+// `pub(crate)` は「同じクレート（Java のモジュール/パッケージ群に近い単位）内だけで公開」の意味。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateCheckSource {
     Background,
@@ -188,6 +222,8 @@ impl UpdateFailureClass {
     }
 }
 
+// 【補足】イベントがどの経路で発生したか（CLI 単発実行 / 常駐デーモン / 標準入出力の MCP / HTTP の MCP）。
+// ペイロードの transport プロパティになる。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     Cli,
@@ -207,12 +243,16 @@ impl Transport {
     }
 }
 
+// 【補足】インストール ID と、それがディスクに保存済みか（persisted）。
+// 保存に失敗した場合でも一時 ID で送れるが、persisted=false として区別する【推測】。
 #[derive(Clone, Debug)]
 struct InstallationIdentity {
     id: String,
     persisted: bool,
 }
 
+// 【補足】`telemetry status` コマンドの出力（JSON に Serialize）。installation_id は redact_id() で
+// 一部を伏せた値になる。source は有効/無効の判定根拠（environment / persisted / default など）。
 #[derive(Clone, Debug, Serialize)]
 pub struct TelemetryStatus {
     pub enabled: bool,
@@ -227,6 +267,12 @@ pub fn is_enabled() -> bool {
     effective_enabled().0
 }
 
+// 【補足】テレメトリが有効かどうかの判定。優先順位は
+// 1. 環境変数 CUA_DRIVER_RS_TELEMETRY_ENABLED
+// 2. 互換用の環境変数 CUA_TELEMETRY_ENABLED
+// 3. config.json に保存された設定（telemetry enable/disable）
+// 4. どれもなければ無効（Qwen 配布版の既定はオプトイン）
+// 戻り値は (有効か, 判定根拠) のタプル。Rust のタプルは Java にない軽量な複数戻り値の仕組み。
 fn effective_enabled() -> (bool, &'static str) {
     if let Some(value) = parse_env_bool(ENV_TELEMETRY_ENABLED) {
         return (value, "environment");
@@ -255,6 +301,8 @@ pub fn status() -> TelemetryStatus {
     }
 }
 
+// 【補足】`telemetry enable/disable` から呼ばれ、config.json の telemetry_enabled だけを書き換える。
+// 他のキーは保持したまま、write_json_atomic() で一時ファイル経由の原子的な書き込みをする。
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
     let path = config_path().ok_or_else(|| "home directory is unavailable".to_owned())?;
     let mut config = read_config();
@@ -265,6 +313,9 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     write_json_atomic(&path, &config)
 }
 
+// 【補足】`telemetry reset-id`（および `uninstall --purge`）から呼ばれ、匿名 ID と送信済みマーカーを消す。
+// 保存先を環境変数で差し替えていない通常インストールでは、旧ディレクトリ（~/.cua-driver-rs）も消す。
+// 消し忘れると、次回起動時の移行処理で旧 ID が復活してしまうため。
 pub fn reset_id() -> Result<(), String> {
     let Some(home) = telemetry_home_dir() else {
         return Ok(());
@@ -279,6 +330,10 @@ pub fn reset_id() -> Result<(), String> {
     reset_id_in_homes(&home, legacy.as_deref())
 }
 
+// 【補足】ライフサイクル用 → ID 用の順でロックを取ってから削除する。送信ワーカーや他プロセスが
+// ID を作成・登録している最中に消して、中途半端な状態になるのを防ぐ。
+// `lock()` はブロッキングの排他ファイルロック（Java の FileChannel.lock() に相当）。
+// ロックはファイル変数のスコープ終了（drop）で自動解放される。config.json（同意設定）は消さない。
 fn reset_id_in_homes(home: &Path, legacy: Option<&Path>) -> Result<(), String> {
     let lifecycle_lock = open_lock_file(home, TELEMETRY_LIFECYCLE_LOCK_FILE_NAME)?;
     lifecycle_lock
@@ -312,6 +367,9 @@ fn reset_id_in_homes(home: &Path, legacy: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
+// 【補足】`telemetry inspect` の実装。実際には送信せず、ID を "redacted-installation-id" に差し替えた
+// ペイロードのサンプルを、実送信と同じ build_payload() で組み立てて返す。利用者が「何が送られるか」を
+// 確認できるようにするための透明性の機能。テストでも送信スキーマとの一致を検証している。
 pub fn inspect_event(event_name: &str) -> Result<Value, String> {
     if !INSPECTABLE_EVENTS.contains(&event_name) {
         return Err(format!(
@@ -471,11 +529,16 @@ pub fn capture_start(event_name: &'static str, transport: Transport) {
     capture_bounded(event_name, Map::new(), transport);
 }
 
+// 【補足】main.rs の起動時に呼ばれ、コアクレート（cua_driver_core）へ観測者（Observer パターン）を登録する。
+// コアは「MCP セッション開始」「ツール完了」「エージェントセッション開始/終了」をこの観測者に通知し、
+// テレメトリ側がそれをイベントに変換する。コアはテレメトリの存在を知らずに済む（依存の向きを逆にする設計）。
+// `let _ =` は戻り値（2 回目の登録失敗など）を意図的に無視する書き方。
 pub fn register_stdio_observer() {
     let _ = cua_driver_core::server::set_stdio_observer(Arc::new(TelemetryObserver));
     let _ = cua_driver_core::session::set_session_observer(Arc::new(TelemetryObserver));
 }
 
+// 【補足】qwen-code 本体などに組み込まれて動いているか（embedded）、単体で動いているか（standalone）。
 fn execution_mode() -> &'static str {
     if cua_driver_core::embedded_mode() {
         "embedded"
@@ -496,9 +559,17 @@ impl cua_driver_core::server::StdioObserver for TelemetryObserver {
     }
 }
 
+// 【補足】エージェントセッション（start_session〜end_session の一連の操作）ごとの集計状態。
+// キーはセッション ID。終了時に集計結果だけを 1 イベントとして送る（ツール呼び出しの中身は保持しない）。
+// 上限 256 件を超えたセッションは追跡しない（メモリが無限に増えるのを防ぐ）。
+// `static` + `OnceLock<Mutex<...>>` は「初回アクセス時に一度だけ初期化される、スレッド安全なグローバル変数」。
+// Java の static final フィールド + synchronized に近い。
 const MAX_TRACKED_AGENT_SESSIONS: usize = 256;
 static AGENT_SESSIONS: OnceLock<Mutex<HashMap<String, AgentSessionState>>> = OnceLock::new();
 
+// 【補足】1 セッション分の集計。カウンターは終了時にバケット（"1_4" など）へ丸めて送る。
+// used_* はそのセッション中に該当ツール群を一度でも使ったかのフラグ。
+// transport_bits は経路ごとのビットフラグで、複数経路から操作されたかの判定に使う。
 struct AgentSessionState {
     started: std::time::Instant,
     entry_transport: Transport,
@@ -552,6 +623,14 @@ impl AgentSessionState {
         }
     }
 
+    // 【補足】ツール完了 1 件ごとに集計を更新する。処理の流れ:
+    // 1. 経路ビットとキャプチャ方式（ウィンドウ単位/デスクトップ全体）の使用フラグを立てる
+    // 2. escalate_session が成功し、かつ auto モードなら「デスクトップ全体への自動昇格」として理由を記録
+    // 3. start_session / end_session 自体はツール数に数えない
+    // 4. ツール数・コンピューター操作数・エラー数・ブラウザ操作の拒否数を加算
+    //    （saturating_add はオーバーフロー時に最大値で止まる加算。拒否された操作は「完了した操作」に数えない）
+    // 5. ツール名から、ページ/ブラウザ/カーソル/録画/設定変更の各機能を使ったかを記録
+    // `|=` は bool の論理和代入で、一度 true になれば以後 true のまま。
     fn observe(
         &mut self,
         transport: Transport,
@@ -622,6 +701,9 @@ impl AgentSessionState {
         self.used_config_write |= tool_name == "set_config";
     }
 
+    // 【補足】セッション終了イベントのプロパティを組み立てる。数値はすべてバケット化した文字列、
+    // それ以外は bool か固定語彙なので、内容（操作した対象や入力文字列）は含まれない。
+    // cursor が None（カーソル状態を観測できなかった）の場合は、全項目を既定値にした観測結果で埋める。
     fn ended_properties(
         &self,
         reason: cua_driver_core::session::SessionEndReason,
@@ -723,6 +805,7 @@ impl AgentSessionState {
     }
 }
 
+// 【補足】経路を 1 ビットに対応させる。count_ones() > 1 で「複数経路を使った」と判定するため。
 fn transport_bit(transport: Transport) -> u8 {
     match transport {
         Transport::Cli => 1,
@@ -732,6 +815,8 @@ fn transport_bit(transport: Transport) -> u8 {
     }
 }
 
+// 【補足】以下はコアの enum をテレメトリ用の固定文字列（またはローカル enum）に変換する関数群。
+// match が網羅的なので、コアに新しい値が増えるとここでコンパイルエラーになり、変換漏れに気付ける。
 fn session_transport(transport: cua_driver_core::session::SessionTransport) -> Transport {
     match transport {
         cua_driver_core::session::SessionTransport::Cli => Transport::Cli,
@@ -772,6 +857,9 @@ fn escalation_reason(reason: Option<cua_driver_core::EscalationReason>) -> &'sta
     }
 }
 
+// 【補足】以下の *_bucket 関数は、数値や時間を粗い区間（バケット）に丸める。
+// 正確な値を送らないことで、利用者の行動を細かく追跡できないようにするプライバシー上の配慮。
+// 例: tool_count=7 → "5_19"、セッション時間 45 秒 → "10_59s"。
 fn concurrent_sessions_bucket(count: usize) -> &'static str {
     match count {
         0 | 1 => "1",
@@ -819,6 +907,9 @@ fn agent_session_error_bucket(count: u64) -> &'static str {
     }
 }
 
+// 【補足】コアのセッション管理から呼ばれるコールバック群（開始・ツール完了・終了）。
+// どのメソッドも最初に is_enabled() を確認し、無効なら状態を消して何もしない
+// （途中で disable された場合に、集計状態が残り続けないようにするため）。
 impl cua_driver_core::session::SessionObserver for TelemetryObserver {
     fn on_session_started(
         &self,
@@ -831,6 +922,9 @@ impl cua_driver_core::session::SessionObserver for TelemetryObserver {
             return;
         }
         let transport = session_transport(observation.transport);
+        // 【補足】ロックを取る範囲をこのブロック内に限定し、送信処理（capture_bounded）の前にロックを解放する。
+        // 同じセッション ID がすでにあれば経路ビットを足すだけで、開始イベントは二度送らない。
+        // 戻り値は挿入後のセッション数で、同時セッション数のバケットに使う。
         let concurrent = {
             let mut sessions = sessions.lock().unwrap();
             if let Some(existing) = sessions.get_mut(session_id) {
@@ -932,6 +1026,8 @@ impl cua_driver_core::session::SessionObserver for TelemetryObserver {
     }
 }
 
+// 【補足】MCP セッション開始イベントを「プロセス内で経路（HTTP ならクライアント種別も）ごとに 1 回だけ」
+// 送るための記録。HashSet::insert は新規なら true を返すので、false なら既送として何もしない。
 static MCP_SESSION_OBSERVED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn mcp_session_observation_key(transport: Transport, mcp_client: &str) -> String {
@@ -941,6 +1037,9 @@ fn mcp_session_observation_key(transport: Transport, mcp_client: &str) -> String
     }
 }
 
+// 【補足】MCP の initialize リクエスト（クライアントが最初に送る握手）の内容から、セッション開始イベントを作る。
+// クライアント名・プロバイダー・モデル名は normalize_* で固定カテゴリに丸め、バージョンはメジャー番号だけにする。
+// 呼び出し元: stdio は TelemetryObserver::on_session_started、HTTP は mcp_http.rs。
 pub(crate) fn capture_mcp_session_started(
     metadata: cua_driver_core::protocol::InitializeMetadata,
     transport: Transport,
@@ -1006,6 +1105,9 @@ pub(crate) fn capture_mcp_session_started(
     );
 }
 
+// 【補足】MCP ツール 1 回の完了イベント。レート制限（1 時間 1000 件）を通ったものだけ送る。
+// is_first_value_candidate は「拒否されずに成功したコンピューター操作」で、上限到達後でも 1 時間に 1 件だけは
+// 通す（製品の価値が実際に出たかを測る重要イベントを取りこぼさないため）。
 pub(crate) fn capture_tool_completed(
     outcome: cua_driver_core::server::ToolCompletionObservation,
     transport: Transport,
@@ -1023,6 +1125,11 @@ pub(crate) fn capture_tool_completed(
     capture_bounded(event::MCP_TOOL_COMPLETED, properties, transport);
 }
 
+// 【補足】ツール完了イベントの固定ウィンドウ方式レート制限。ウィンドウ開始から 1 時間経ったら
+// カウンターをリセットする。allow() の判定:
+// 1. 1 時間経過していればリセット
+// 2. 上限未満なら通して数える（価値イベントが含まれたかも記録）
+// 3. 上限到達後は、まだ価値イベントを通していない場合に限り、価値イベントを 1 件だけ通す
 #[derive(Debug)]
 struct ToolTelemetryRateLimit {
     window_started: Instant,
@@ -1060,6 +1167,8 @@ impl ToolTelemetryRateLimit {
 
 static TOOL_TELEMETRY_RATE_LIMIT: OnceLock<Mutex<ToolTelemetryRateLimit>> = OnceLock::new();
 
+// 【補足】Mutex が poisoned（ロック保持中に別スレッドが panic した状態）でも、中身をそのまま使って続行する。
+// テレメトリの都合で本体を panic させないため。
 fn should_capture_tool_completion(now: Instant, is_value_event: bool) -> bool {
     TOOL_TELEMETRY_RATE_LIMIT
         .get_or_init(|| Mutex::new(ToolTelemetryRateLimit::new(now)))
@@ -1068,6 +1177,9 @@ fn should_capture_tool_completion(now: Instant, is_value_event: bool) -> bool {
         .allow(now, is_value_event)
 }
 
+// 【補足】ツール完了のプロパティ。未知のツール名や引数不正のときは、ツール名に利用者入力が混ざり得るので
+// "other" に置き換える。type_text_chars は type_text と同じ扱いにまとめる。
+// 残りの値はコア側で既にバケット化された enum を固定文字列に変換するだけ。
 fn tool_completion_properties(
     outcome: cua_driver_core::server::ToolCompletionObservation,
 ) -> Map<String, Value> {
@@ -1136,6 +1248,8 @@ fn tool_completion_properties(
     ])
 }
 
+// 【補足】MCP サーバー起動（stdio からデーモンへの中継経路）の完了イベント。
+// 引数は &'static str だが、さらに match で既知の値以外を "unknown" にして、想定外の文字列を送らないようにしている。
 pub(crate) fn capture_mcp_startup_completed(
     path: &'static str,
     daemon: &'static str,
@@ -1172,6 +1286,9 @@ pub(crate) fn capture_mcp_startup_completed(
     );
 }
 
+// 【補足】以下 3 つ + permissions_gate_resolution は macOS の権限ゲート（アクセシビリティ・画面収録の許可を求める
+// パネル）の開始・閉じられた・完了のイベント。どの権限が足りなかったか、パネルを閉じられたか、
+// 最終的に許可されたかタイムアウトしたか、を固定語彙で記録する。
 pub(crate) fn capture_permissions_gate_completed(
     missing_accessibility: bool,
     missing_screen_recording: bool,
@@ -1258,6 +1375,9 @@ pub(crate) fn capture_permissions_gate_dismissed(
     );
 }
 
+// 【補足】MCP クライアント名（例: "Claude Code 2.1"）を既知のカテゴリ（claude_code, cursor など）に丸める。
+// 部分一致で判定し、該当しなければ "other"、空なら "unknown"。自由文字列をそのまま送らないための変換。
+// "pi" は短すぎて部分一致だと誤判定するので、完全一致か "pi/" "pi " で始まる場合だけにしている。
 fn normalize_client(value: Option<&str>) -> String {
     let normalized = value.unwrap_or("").trim().to_ascii_lowercase();
     for (needle, canonical) in [
@@ -1286,6 +1406,7 @@ fn normalize_client(value: Option<&str>) -> String {
     }
 }
 
+// 【補足】エージェントが自己申告した LLM プロバイダー名を固定カテゴリへ。未知は "custom"。
 fn normalize_provider(value: Option<&str>) -> String {
     match value.unwrap_or("").trim().to_ascii_lowercase().as_str() {
         "anthropic" => "anthropic".into(),
@@ -1299,6 +1420,9 @@ fn normalize_provider(value: Option<&str>) -> String {
     }
 }
 
+// 【補足】モデル名（例: "claude-sonnet-4-5-20250929"）を粗いファミリー（claude_sonnet など）に丸める。
+// 細かいバージョンや社内のカスタムモデル名は送らない。gpt-4.1 / gpt-4o を gpt-4 より先に判定しているのは、
+// 前方一致だと "gpt-4" が先に当たってしまうため（if-else の順序が意味を持つ）。
 fn normalize_model(value: Option<&str>) -> String {
     let raw = value.unwrap_or("").trim().to_ascii_lowercase();
     if raw.is_empty() {
@@ -1348,6 +1472,7 @@ fn normalize_model(value: Option<&str>) -> String {
     category.into()
 }
 
+// 【補足】MCP プロトコルバージョンは既知の日付文字列だけを通す。`value @ (...)` は「パターンに一致した値を value に束縛」する Rust の構文。
 fn normalize_protocol(value: Option<&str>) -> String {
     match value {
         Some(value @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => {
@@ -1357,6 +1482,8 @@ fn normalize_protocol(value: Option<&str>) -> String {
     }
 }
 
+// 【補足】バージョン文字列から最初の数字の並び（メジャー番号）だけを取り出す。"v2.3.1" → "2"。
+// 5 桁以上は不自然な値として "unknown" にする（日付や ID が紛れ込むのを防ぐ）。
 fn version_major(value: Option<&str>) -> String {
     let major = value
         .unwrap_or("")
@@ -1370,6 +1497,13 @@ fn version_major(value: Option<&str>) -> String {
     }
 }
 
+// 【補足】初回起動時（または新しいリリースの初回起動時）にインストール登録イベントを送る。
+// 呼び出し元は run_lifecycle_worker_if_requested()（隠しワーカー内）。手順:
+// 1. 無効 / 既に記録済み / 再試行待ち期間中なら何もしない（ロックを取る前の安価な事前判定）
+// 2. ライフサイクルロックを非ブロッキングで取る。他プロセスが処理中なら諦める
+// 3. ロック取得後にもう一度判定する（ダブルチェック。事前判定からロック取得までの間に他プロセスが終えている可能性）
+// 4. 有効化されている旨を標準エラーに表示し、capture_install_locked() で送信
+// `let Some(x) = ... else { return; };` は「値がなければ早期リターン」する let-else 構文。
 pub fn ensure_first_run_registration() {
     if !is_enabled() || lifecycle_is_current() || lifecycle_retry_deferred() {
         return;
@@ -1408,6 +1542,10 @@ pub(crate) fn run_lifecycle_worker_if_requested() -> bool {
     true
 }
 
+// 【補足】main.rs から起動時に呼ばれる。登録が必要そうなら、自分自身の実行ファイルを
+// ENV_LIFECYCLE_WORKER=1 付きで子プロセスとして起動し、待たずに戻る（spawn は起動だけで終了を待たない）。
+// 子プロセスは main.rs 冒頭の run_lifecycle_worker_if_requested() で送信だけして終了する。
+// 標準入出力を null にしているのは、子の出力が利用者の端末や MCP の stdio 通信に混ざらないようにするため。
 pub(crate) fn spawn_first_run_registration_worker() {
     if !is_enabled() || lifecycle_is_current() || lifecycle_retry_deferred() {
         return;
@@ -1426,10 +1564,15 @@ pub(crate) fn spawn_first_run_registration_worker() {
         .spawn();
 }
 
+// 【補足】`telemetry install-event`（インストールスクリプトから呼ばれる隠しコマンド【推測】）の実装。
+// 同期的に登録イベントを送る。
 pub fn capture_install() {
     capture_install_with_poster(post_to_posthog);
 }
 
+// 【補足】送信関数 post を引数で受け取る（依存性注入）ことで、テストでは実際の HTTP の代わりに
+// 記録用のクロージャを渡せる。`F: FnMut(...)` は「呼び出しごとに内部状態を変更できる関数」を表すジェネリクス制約で、
+// Java の関数型インターフェース（BiFunction など）を型パラメータで受けるイメージ。
 fn capture_install_with_poster<F>(mut post: F)
 where
     F: FnMut(&Value) -> Result<u16, String>,
@@ -1449,6 +1592,12 @@ where
     capture_install_locked(&home, &mut post);
 }
 
+// 【補足】ライフサイクルロック保持中に呼ぶ前提の登録処理。2 段階:
+// 1. インストール登録（installation_registered）: マーカーがなければ送信し、2xx ならマーカーを書く
+// 2. リリース登録（release_installed）: このバージョンのマーカーがなければ送信し、2xx ならマーカーを書く
+// どちらかで送信失敗・マーカー書き込み失敗があれば defer_lifecycle_retry() で 15 分間の再試行禁止を記録する。
+// マーカーは「成功してから書く」ので、失敗時に送ったことにされて二度と送られない、という事態を防ぐ。
+// 最後に成功したら、再試行期限ファイルとインストール経路ファイルを片付ける。
 fn capture_install_locked<F>(home: &Path, post: &mut F)
 where
     F: FnMut(&Value) -> Result<u16, String>,
@@ -1502,12 +1651,16 @@ where
     }
 }
 
+// 【補足】インストール登録と現在のリリース登録の両方が送信済みなら true（もう何も送る必要がない）。
 fn lifecycle_is_current() -> bool {
     let registered = marker_path(INSTALLATION_RECORDED_FILE_NAME).is_some_and(|path| path.exists());
     let release = release_marker_path(&release_version()).is_some_and(|path| path.exists());
     registered && release
 }
 
+// 【補足】再試行禁止期間中かどうか。ファイルに書かれた UNIX 時刻（秒）が現在より未来で、かつ
+// 残り時間が 15 分以内なら true。時計が巻き戻った等で極端に先の時刻が書かれていても、永遠に送信が止まらないよう
+// 上限で判定している。
 fn lifecycle_retry_deferred() -> bool {
     let Some(path) = marker_path(TELEMETRY_RETRY_AFTER_FILE_NAME) else {
         return false;
@@ -1541,6 +1694,8 @@ fn defer_lifecycle_retry(home: &Path) {
     }
 }
 
+// 【補足】送信して HTTP 2xx だったかを返す。失敗理由はデバッグログにだけ出し、利用者には表示しない。
+// `Ok(status) if ...` は match のガード節（条件付きパターン）。
 fn post_success<F>(post: &mut F, payload: &Value, event_name: &str) -> bool
 where
     F: FnMut(&Value) -> Result<u16, String>,
@@ -1562,6 +1717,10 @@ where
     }
 }
 
+// 【補足】通常のイベント送信の入口。プロパティは呼び出し側で固定語彙・バケット化済みの前提。
+// 有効時のみ ID を用意してペイロードを組み立て、spawn_payload() でバックグラウンド送信する（呼び出し元は待たない）。
+// 長時間動くプロセス（デーモン・MCP サーバー）向け。単発 CLI では送信前にプロセスが終わる恐れがあるので、
+// 別経路（隠しワーカー）を使う。
 pub(crate) fn capture_bounded(
     event_name: &'static str,
     properties: Map<String, Value>,
@@ -1602,6 +1761,8 @@ pub(crate) fn capture_update_checked(
     );
 }
 
+// 【補足】cli.rs の `update --apply` から、インストーラー起動直前に呼ばれる。
+// daemon_was_running は更新前にデーモンが動いていたか（再起動案内の要否の分析用）。
 pub(crate) fn capture_update_apply_started(target_version: &str, daemon_was_running: bool) {
     spawn_update_event_worker(
         event::UPDATE_APPLY_STARTED,
@@ -1615,6 +1776,7 @@ pub(crate) fn capture_update_apply_started(target_version: &str, daemon_was_runn
     );
 }
 
+// 【補足】更新適用の結果（installed / already_current / failed と失敗分類、所要時間）を記録する。
 pub(crate) fn capture_update_apply_completed(
     target_version: Option<&str>,
     outcome: UpdateApplyOutcome,
@@ -1634,6 +1796,9 @@ pub(crate) fn capture_update_apply_completed(
     );
 }
 
+// 【補足】更新イベントを、自分自身を子プロセスとして起動して送らせる。値は環境変数で渡す。
+// target_version は strict_release_version() で SemVer として正しいものだけを渡す。
+// 子側（run_update_event_worker_if_requested）でもう一度すべて検証する二重チェックの設計。
 #[allow(clippy::too_many_arguments)]
 fn spawn_update_event_worker(
     event_name: &'static str,
@@ -1700,6 +1865,8 @@ pub(crate) fn run_update_event_worker_if_requested() -> bool {
         .ok()
         .and_then(|value| strict_release_version(&value))
         .unwrap_or_else(|| "unknown".into());
+    // 【補足】イベント名ごとに、環境変数の値を固定語彙へ照合し直す。想定外の値が 1 つでもあれば
+    // `return true`（ワーカーとしては処理済みとして終了し、何も送らない）。
     let properties = match event_name.as_str() {
         event::UPDATE_CHECKED => {
             let source = match std::env::var(ENV_UPDATE_SOURCE).as_deref() {
@@ -1799,6 +1966,9 @@ pub(crate) fn capture_cli_completed(
     if !is_enabled() {
         return;
     }
+    // 【補足】以下、コマンド名・ツール名・操作名・クライアント種別をそれぞれ固定語彙へ照合し、終了コードを分類する。
+    // 終了コード 64 は BSD の sysexits.h の EX_USAGE（使い方の誤り）に由来する慣習値で、ここでは invalid_input 扱い。
+    // 送信は同期で、タイムアウトは 3 秒（隠しワーカー内で呼ばれるので、利用者の操作は待たせない）。
     let command = match command {
         "list_tools" => "list_tools",
         "describe" => "describe",
@@ -1864,6 +2034,9 @@ pub(crate) fn capture_cli_completed(
     }
 }
 
+// 【補足】main.rs の maybe_wrap_finite_command() が使う。単発 CLI コマンドは、テレメトリ有効時に
+// 「親が自分自身を子として再実行し、子の終了コードを見て記録する」構成になっている。
+// この 2 関数は「自分がその子プロセスか」の判定と、目印の環境変数名の受け渡しを担う。
 pub(crate) fn is_wrapped_cli_child() -> bool {
     parse_env_bool(ENV_CLI_WRAPPED_CHILD).unwrap_or(false)
 }
@@ -1910,6 +2083,8 @@ pub(crate) fn run_cli_completion_worker_if_requested() -> bool {
     true
 }
 
+// 【補足】main.rs の maybe_wrap_finite_command() から、子コマンドの終了後に呼ばれる。
+// すべての値を固定語彙に変換してから環境変数で送信用ワーカーへ渡し、待たずに戻る（親はすぐ exit できる）。
 pub(crate) fn spawn_cli_completion_worker(
     command: &'static str,
     tool_name: Option<&str>,
@@ -1956,6 +2131,8 @@ pub(crate) fn spawn_cli_completion_worker(
         .spawn();
 }
 
+// 【補足】以下の fixed_* 関数は、CLI 引数由来の文字列を固定語彙（&'static str = プログラム中の定数文字列）に
+// 変換する。引数は利用者が自由に入力できるので、未知の値は必ず "other" に落とす。
 fn fixed_cli_command(command: &str) -> &'static str {
     match command {
         "list_tools" => "list_tools",
@@ -1979,6 +2156,7 @@ fn fixed_cli_command(command: &str) -> &'static str {
     }
 }
 
+// 【補足】ツール名は、コアのツール登録表（default_capabilities_for）に存在するものだけをそのまま使う。
 fn fixed_tool_name(tool_name: &str) -> String {
     if tool_name == "type_text_chars" {
         return "type_text".into();
@@ -2063,6 +2241,8 @@ fn fixed_cli_client_kind(command: &str, client_kind: &str) -> &'static str {
     }
 }
 
+// 【補足】(キー, 値) の配列を JSON オブジェクト（serde_json の Map）に変換する小さなヘルパー。
+// 名前の bounded は「呼び出し側で値を限定済みのプロパティ」という意味合い。
 pub(crate) fn bounded_properties(entries: &[(&str, Value)]) -> Map<String, Value> {
     entries
         .iter()
@@ -2077,6 +2257,12 @@ fn lifecycle_properties(channel: &'static str) -> Map<String, Value> {
     ])
 }
 
+// 【補足】PostHog の capture API に送る JSON 全体を組み立てる。全イベント共通のプロパティを追加する:
+// schema バージョン(3)、製品バージョン、OS 系統・メジャー版、CPU アーキテクチャ、CI 環境か、合成イベントか、
+// 経路、プロセス単位のセッション ID、ID 永続化の有無。
+// `$process_person_profile: false` は PostHog に人物プロファイルを作らせない指定、`$lib` は送信元ライブラリ名。
+// IP アドレスやクライアント側タイムスタンプは自分では送らない（PostHog 側のサーバーでの GeoIP 推定のみ許容。テスト参照）。
+// distinct_id には匿名のインストール ID を使う。
 fn build_payload(
     event_name: &str,
     properties: &Map<String, Value>,
@@ -2117,6 +2303,13 @@ fn build_payload(
     })
 }
 
+// 【補足】送信をバックグラウンドで実行する。手順:
+// 1. 送信中カウンター PENDING_SENDS を +1（flush_pending() が待つ対象）
+// 2. tokio ランタイム上なら spawn_blocking（同期 HTTP を非同期ランタイムのワーカーで直接動かすと
+//    他の非同期タスクを止めるため、ブロッキング専用スレッドプールで実行）、そうでなければ専用スレッドを起動
+// 3. 送信終了時、PendingSendGuard の drop（Java の try-finally に相当する RAII）でカウンターを -1
+// スレッド起動自体に失敗した場合は、その場でカウンターを戻す。
+// `move ||` は payload などの所有権をクロージャへ移すラムダ式。
 fn spawn_payload(event_name: &'static str, payload: Value) {
     PENDING_SENDS.fetch_add(1, Ordering::SeqCst);
     let task = move || {
@@ -2138,9 +2331,11 @@ fn spawn_payload(event_name: &'static str, payload: Value) {
     }
 }
 
+// 【補足】送信中の件数と、flush_pending() で待ち合わせるための条件変数（Condvar = Java の wait/notify 相当）。
 static PENDING_SENDS: AtomicUsize = AtomicUsize::new(0);
 static PENDING_WAIT: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
 
+// 【補足】スコープを抜けると（正常終了でも panic でも）drop が呼ばれ、送信中カウンターを減らすガード。
 struct PendingSendGuard;
 
 impl Drop for PendingSendGuard {
@@ -2149,6 +2344,9 @@ impl Drop for PendingSendGuard {
     }
 }
 
+// 【補足】待ち合わせ用の Condvar がまだ作られていなければ（誰も待っていない）、カウンターを減らすだけ。
+// 作られていれば、ロックを取ってから減らして通知する。ロック下で減らすのは、待機側の「カウンター確認 → wait」の
+// 隙間で通知が失われる（lost wakeup）のを防ぐため。
 fn finish_pending_send() {
     if let Some((lock, ready)) = PENDING_WAIT.get() {
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2168,6 +2366,8 @@ pub(crate) fn flush_pending(timeout: Duration) {
     if PENDING_SENDS.load(Ordering::SeqCst) == 0 {
         return;
     }
+    // 【補足】締め切りまで、送信中カウンターが 0 になるのを条件変数で待つ。
+    // wait_timeout はロックを手放して待ち、通知かタイムアウトで再取得して戻る。main.rs では 750ms で呼ばれる。
     let wait = PENDING_WAIT.get_or_init(|| (Mutex::new(()), Condvar::new()));
     let deadline = std::time::Instant::now() + timeout;
     let mut guard = wait
@@ -2194,6 +2394,8 @@ fn post_to_posthog(payload: &Value) -> Result<u16, String> {
     post_to_posthog_with_timeout(payload, Duration::from_secs(POSTHOG_TIMEOUT_SECS))
 }
 
+// 【補足】ureq（同期 HTTP クライアント）で PostHog に JSON を POST し、HTTP ステータスを返す。
+// timeout_global は接続から応答受信までの全体の上限。送信先が応答しない場合でもここで打ち切られる。
 fn post_to_posthog_with_timeout(payload: &Value, timeout: Duration) -> Result<u16, String> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
@@ -2209,6 +2411,8 @@ fn post_to_posthog_with_timeout(payload: &Value, timeout: Duration) -> Result<u1
     }
 }
 
+// 【補足】状態ファイルの保存ディレクトリ。環境変数 CUA_DRIVER_TELEMETRY_HOME があれば最優先（テストで隔離に使う）、
+// なければホーム配下の bundle 依存のサブディレクトリ。Option はホームが分からない場合に None（Java の Optional 相当）。
 fn telemetry_home_dir() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(ENV_TELEMETRY_HOME) {
         return Some(PathBuf::from(path));
@@ -2230,6 +2434,8 @@ fn marker_path(name: &str) -> Option<PathBuf> {
     telemetry_home_dir().map(|home| home.join(name))
 }
 
+// 【補足】バージョン文字列をそのままファイル名に使うと "../" などでパストラバーサルが起き得るので、
+// 英数字と . - _ だけを残し、80 文字に切り詰めてからパスにする。
 fn release_marker_path(version: &str) -> Option<PathBuf> {
     let safe: String = version
         .chars()
@@ -2241,6 +2447,7 @@ fn release_marker_path(version: &str) -> Option<PathBuf> {
     telemetry_home_dir().map(|home| home.join(RELEASE_RECORDED_DIRECTORY).join(safe))
 }
 
+// 【補足】config.json を読む。存在しない・壊れている・オブジェクトでない場合は空オブジェクトとして扱う（エラーにしない）。
 fn read_config() -> Value {
     config_path()
         .and_then(|path| std::fs::read_to_string(path).ok())
@@ -2255,6 +2462,9 @@ fn persisted_enabled() -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
+// 【補足】一時ファイルに書いてから rename で置き換える、原子的な書き込み。途中でクラッシュしても
+// 壊れた config.json が残らない。Windows の rename は既存ファイルを上書きできないので、先に削除している。
+// `?` 演算子は Err ならその場で呼び出し元へ返す（Java の throws による伝播に近い）。
 fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
     let parent = path
         .parent()
@@ -2291,6 +2501,7 @@ fn write_marker(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("failed to write {}: {error}", path.display()))
 }
 
+// 【補足】ロック専用ファイルを開く（なければ作る、中身は消さない）。ファイルの中身は使わず、OS のファイルロックだけを利用する。
 fn open_lock_file(home: &Path, name: &str) -> Result<File, String> {
     std::fs::create_dir_all(home)
         .map_err(|error| format!("failed to create {}: {error}", home.display()))?;
@@ -2303,6 +2514,8 @@ fn open_lock_file(home: &Path, name: &str) -> Result<File, String> {
         .map_err(|error| format!("failed to open telemetry state lock: {error}"))
 }
 
+// 【補足】非ブロッキングでライフサイクルロックを取る。他プロセスが保持中（WouldBlock）なら None を返し、
+// 登録処理はそちらに任せる。返した File を保持している間だけロックが有効。
 fn try_lifecycle_lock(home: &Path) -> Option<File> {
     let file = match open_lock_file(home, TELEMETRY_LIFECYCLE_LOCK_FILE_NAME) {
         Ok(file) => file,
@@ -2324,6 +2537,10 @@ fn try_lifecycle_lock(home: &Path) -> Option<File> {
     }
 }
 
+// 【補足】旧ディレクトリ ~/.cua-driver-rs から ID と登録マーカーを新ディレクトリへ移す。
+// ID ロックを取ってから、移動先に無いファイルだけを rename する。最後に旧ディレクトリの削除を試みる
+// （remove_dir は空でないと失敗するので、他のファイルが残っていれば消えない）。
+// 保存先を環境変数で指定している場合やローカルインストールでは移行しない。
 fn migrate_legacy_telemetry_home() {
     if std::env::var_os(ENV_TELEMETRY_HOME).is_some() || crate::bundle::is_local_installation() {
         return;
@@ -2359,6 +2576,7 @@ fn read_install_id() -> Option<String> {
     read_install_id_path(&path)
 }
 
+// 【補足】ファイルの中身が UUID として正しい場合だけ ID として採用する（壊れた・改ざんされた値は使わない）。
 fn read_install_id_path(path: &Path) -> Option<String> {
     let value = std::fs::read_to_string(path).ok()?;
     let trimmed = value.trim();
@@ -2373,6 +2591,10 @@ fn get_or_create_install_id() -> Option<InstallationIdentity> {
     load_or_create_install_id_uncached()
 }
 
+// 【補足】インストール ID を取得、なければ作成する。
+// 1. 既存 ID があればそれを使う（persisted=true）
+// 2. 保存先パスすら決められない（ホーム不明）なら、プロセス内だけの一時 ID を使う（persisted=false）
+// 3. それ以外は新しい UUID v4 を候補として persist_install_id_if_absent() で保存（他プロセスが先に作っていればそちらを採用）
 fn load_or_create_install_id_uncached() -> Option<InstallationIdentity> {
     if let Some(id) = read_install_id() {
         return Some(InstallationIdentity {
@@ -2402,6 +2624,13 @@ fn load_or_create_install_id_uncached() -> Option<InstallationIdentity> {
     }
 }
 
+// 【補足】複数プロセスが同時に初回起動しても ID が 1 つに定まるようにする処理:
+// 1. ID ロック（ブロッキング）を取る
+// 2. ロック後にもう一度読み、既に誰かが作っていればその ID を返す
+// 3. なければ一時ファイルに書いて sync_data（ディスクへ確実に書き出し）し、rename で本来のパスに置く
+// 4. 失敗したら一時ファイルを消す
+// `(|| { ... })()` はクロージャを即時実行する書き方で、内部の `?` による早期リターンをこのブロック内に閉じ込め、
+// 後始末（一時ファイル削除）を共通化するためのもの。
 fn persist_install_id_if_absent(path: &Path, candidate: &str) -> Result<String, String> {
     let home = path
         .parent()
@@ -2439,6 +2668,7 @@ fn persist_install_id_if_absent(path: &Path, candidate: &str) -> Result<String, 
     result
 }
 
+// 【補足】`telemetry status` 表示用に、ID の先頭 8 文字だけ残して残りを省略する。
 fn redact_id(id: &str) -> String {
     format!("{}…", id.chars().take(8).collect::<String>())
 }
@@ -2447,6 +2677,8 @@ fn current_product_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+// 【補足】登録イベントに使うバージョン。インストーラーが CUA_DRIVER_RELEASE_VERSION を渡していればそれ（検証済みのもの）、
+// なければビルド時のバージョン（env! マクロでコンパイル時に Cargo.toml から埋め込まれる値）。
 fn release_version() -> String {
     std::env::var(ENV_RELEASE_VERSION)
         .ok()
@@ -2454,6 +2686,9 @@ fn release_version() -> String {
         .unwrap_or_else(|| current_product_version().to_owned())
 }
 
+// 【補足】厳密な SemVer（例: "0.2.18", "1.0.0-beta.1"）だけを受け付ける検証。先頭の "v" は取り除く。
+// 長さの上限、ビルドメタデータ（+...）の禁止、各数値部の桁数上限、プレリリース部の文字種を確認する。
+// 外部から来た文字列をペイロードやファイル名に安全に使うため。
 fn strict_release_version(raw: &str) -> Option<String> {
     let value = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
     if value.is_empty() || value.len() > 64 || value.contains('+') {
@@ -2493,6 +2728,9 @@ fn duration_bucket(elapsed: Duration) -> &'static str {
     }
 }
 
+// 【補足】インストール経路（install_script / update_apply / python_package / manual_binary / first_run）。
+// 環境変数 → 保存済みファイル → 既定値 first_run の順で決める。保存ファイルは、インストーラーが書いた経路を
+// 後の登録送信まで覚えておくためのもの（テスト persisted_install_channel_prevents_first_run_attribution_race 参照）。
 fn install_channel() -> &'static str {
     std::env::var(ENV_INSTALL_CHANNEL)
         .ok()
@@ -2516,11 +2754,13 @@ fn normalize_install_channel(value: &str) -> Option<&'static str> {
     }
 }
 
+// 【補足】プロセスごとにランダムな ID を 1 つだけ作り、同じプロセス内のイベントをまとめるのに使う。ディスクには保存しない。
 fn process_session_id() -> String {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| uuid::Uuid::new_v4().to_string()).clone()
 }
 
+// 【補足】環境変数を真偽値として解釈。未設定や解釈できない値は None（「指定なし」として次の判定に回す）。
 fn parse_env_bool(name: &str) -> Option<bool> {
     let value = std::env::var(name).ok()?;
     match value.trim().to_ascii_lowercase().as_str() {
@@ -2534,6 +2774,8 @@ fn debug_enabled() -> bool {
     parse_env_bool(ENV_TELEMETRY_DEBUG).unwrap_or(false)
 }
 
+// 【補足】CUA_DRIVER_RS_TELEMETRY_DEBUG が有効なら標準エラーへ、そうでなければ tracing のデバッグログへ出す。
+// format_args! で渡すので、ログを出さない場合は文字列の組み立てコストがかからない。
 fn debug_log(args: std::fmt::Arguments<'_>) {
     if debug_enabled() {
         eprintln!("[telemetry] {args}");
@@ -2551,6 +2793,8 @@ fn os_family() -> &'static str {
     }
 }
 
+// 【補足】OS バージョン文字列から最初の数字の並び（メジャー番号）だけを取り出し、プロセス内でキャッシュする
+// （OS バージョン取得は外部コマンド実行を伴い遅いため）。
 fn os_major() -> String {
     static OS_MAJOR: OnceLock<String> = OnceLock::new();
     OS_MAJOR
@@ -2570,6 +2814,8 @@ fn os_major() -> String {
         .clone()
 }
 
+// 【補足】OS ごとにバージョンを取得する。#[cfg(...)] はコンパイル時の条件分岐（対象 OS のコードだけがビルドされる）。
+// macOS は sw_vers、Windows は `cmd /c ver` の出力、Linux は /etc/os-release の VERSION_ID。
 fn os_version() -> String {
     #[cfg(target_os = "macos")]
     let command = std::process::Command::new("sw_vers")
@@ -2608,6 +2854,7 @@ fn arch() -> &'static str {
     }
 }
 
+// 【補足】代表的な CI サービスの環境変数が 1 つでもあれば CI 環境とみなす。分析時に CI 実行を人間の利用と区別するため。
 fn is_ci() -> bool {
     const VARIABLES: &[&str] = &[
         "CI",
@@ -2632,6 +2879,9 @@ fn is_ci() -> bool {
         .any(|name| std::env::var_os(name).is_some())
 }
 
+// 【補足】単体テスト。#[cfg(test)] は `cargo test` のときだけコンパイルされるモジュール（Java の src/test に相当するが同じファイル内に書く）。
+// テストは主に (1) 複数プロセス間の排他（ID 作成・登録送信）、(2) 有効/無効の優先順位、(3) 送信成功時だけ
+// マーカーを書くこと、(4) ペイロードに内容（プロンプト・パス・URL 等）が入らないこと、(5) バケット境界、を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2639,12 +2889,18 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Instant;
 
+    // 【補足】Rust のテストは既定で並列実行されるが、環境変数はプロセス全体で共有されるため、
+    // 環境変数を書き換えるテストは ENV_LOCK を取って直列化する。TEST_CHILD_* は子プロセス版テストへの指示用。
     static ENV_LOCK: Mutex<()> = Mutex::new(());
     const TEST_CHILD_KIND: &str = "CUA_DRIVER_TELEMETRY_TEST_CHILD_KIND";
     const TEST_CHILD_ROOT: &str = "CUA_DRIVER_TELEMETRY_TEST_CHILD_ROOT";
     const TEST_CHILD_INDEX: &str = "CUA_DRIVER_TELEMETRY_TEST_CHILD_INDEX";
     const TEST_CHILD_CANDIDATE: &str = "CUA_DRIVER_TELEMETRY_TEST_CHILD_CANDIDATE";
 
+    // 【補足】一時ディレクトリを作って CUA_DRIVER_TELEMETRY_HOME をそこに向け、有効化の環境変数を消してからテスト本体を実行し、
+    // 終わったら片付けて環境変数を元に戻す。実ユーザーのホームを汚さないための隔離。
+    // `unsafe` ブロック: set_var/remove_var はマルチスレッドでの競合の恐れから Rust 2024 エディションで unsafe 扱いになった。
+    // このクレートは edition 2021 なので必須ではないが、【推測】将来の移行に備えて囲んでいる。
     fn with_isolated_home<R>(test: impl FnOnce(&Path) -> R) -> R {
         let root = std::env::temp_dir().join(format!("cua-telemetry-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -2666,6 +2922,8 @@ mod tests {
         result
     }
 
+    // 【補足】以下はプロセス間の同期用ヘルパー。ファイルの出現を合図として使い、10ms 間隔でポーリングする
+    // （ready-N: 子の準備完了、go: 一斉スタート、winner-ready / release-winner: 勝者プロセスの一時停止と再開）。
     fn wait_for_path(path: &Path, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -2706,6 +2964,8 @@ mod tests {
         child.try_wait().expect("poll test child")
     }
 
+    // 【補足】テスト実行ファイル自身を、特定のテスト関数だけ（--exact）実行する子プロセスとして起動する。
+    // 本当に別プロセスを立てることで、ファイルロックによる排他がプロセス間で効くかを検証できる。
     fn spawn_test_child(kind: &str, root: &Path, index: usize) -> Child {
         let mut command = Command::new(std::env::current_exe().expect("current test executable"));
         command
@@ -2728,6 +2988,8 @@ mod tests {
         command.spawn().expect("spawn telemetry test child")
     }
 
+    // 【補足】子プロセス側の処理（TEST_CHILD_KIND=identity のときだけ動き、通常のテスト実行では即 return）。
+    // 準備完了を知らせ、go の合図を待ってから一斉に ID 作成を試み、結果の ID をファイルに書く。
     #[test]
     fn identity_process_child() {
         if std::env::var(TEST_CHILD_KIND).ok().as_deref() != Some("identity") {
@@ -2743,6 +3005,9 @@ mod tests {
         std::fs::write(root.join(format!("result-{index}")), id).expect("write result");
     }
 
+    // 【補足】子プロセス側の処理（lifecycle-winner / lifecycle-contender）。送信関数をモックに差し替え、送ったイベントを
+    // ファイルに記録して常に 200 を返す。winner は 1 件目の送信中に親の合図（release-winner）が来るまで止まり、
+    // その間ロックを保持し続ける。
     #[test]
     fn lifecycle_process_child() {
         let Ok(kind) = std::env::var(TEST_CHILD_KIND) else {
@@ -2776,6 +3041,7 @@ mod tests {
         .expect("write observed identity");
     }
 
+    // 【補足】8 プロセスが同時に ID を作ろうとしても、全員が同じ 1 つの ID を得ることを検証（ID ロック + 再読込の効果）。
     #[test]
     fn installation_identity_creation_is_atomic_across_processes() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -2812,6 +3078,9 @@ mod tests {
         });
     }
 
+    // 【補足】winner が送信中（ロック保持中）に contender を起動し、contender が待たずに（5 秒以内に）終了すること、
+    // そして登録イベントとリリースイベントがそれぞれ 1 回だけ、同じ ID で送られることを検証する。
+    // ネットワークが遅くても他のプロセスが巻き込まれて止まらないことの保証。
     #[test]
     fn lifecycle_registration_is_single_writer_and_non_blocking_across_processes() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -2887,6 +3156,7 @@ mod tests {
         });
     }
 
+    // 【補足】有効判定の優先順位（環境変数 > 保存設定 > 既定の無効）を検証。
     #[test]
     fn precedence_is_environment_then_persisted_then_disabled_default() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -2904,6 +3174,8 @@ mod tests {
         });
     }
 
+    // 【補足】インストール経路は環境変数 > 保存ファイル > first_run の順で決まり、不正な値は無視されることを検証。
+    // 保存ファイルがあることで、インストーラー終了後の登録送信でも正しい経路を報告できる（first_run と誤記録しない）。
     #[test]
     fn persisted_install_channel_prevents_first_run_attribution_race() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -2930,6 +3202,7 @@ mod tests {
         });
     }
 
+    // 【補足】無効時は送信関数が一度も呼ばれず、マーカーも作られず、既存の ID も消されないことを検証。
     #[test]
     fn disabled_install_makes_no_request_or_marker_and_keeps_existing_id() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -2957,6 +3230,7 @@ mod tests {
         });
     }
 
+    // 【補足】無効時に権限ゲートのイベント関数を呼んでも、ID ファイルが作られないこと（無効なら痕跡を残さない）を検証。
     #[test]
     fn disabled_permissions_events_do_not_create_an_installation_id() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -2976,6 +3250,7 @@ mod tests {
         });
     }
 
+    // 【補足】権限ゲートの結果分類の全組み合わせ。失敗（タイムアウト）は閉じたかどうかに関係なく timeout。
     #[test]
     fn permissions_resolution_covers_grant_dismissal_recovery_and_timeout() {
         assert_eq!(permissions_gate_resolution(false, false), "granted");
@@ -2987,6 +3262,8 @@ mod tests {
         assert_eq!(permissions_gate_resolution(true, true), "timeout");
     }
 
+    // 【補足】登録は 200、リリースは 500 を返すモックで、登録マーカーだけが書かれることを検証。
+    // 再試行禁止ファイルを消して再実行すると、リリースのマーカーも書かれる（イベントごとに独立して成功を記録する）。
     #[test]
     fn lifecycle_markers_are_written_only_after_each_2xx() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -3015,6 +3292,8 @@ mod tests {
         });
     }
 
+    // 【補足】503 で失敗すると再試行禁止期間に入り、マーカーは書かれず、直後の再実行では送信されないことを検証。
+    // 送信先が落ちているときに、コマンドを実行するたびにネットワーク待ちが発生するのを防ぐため。
     #[test]
     fn failed_lifecycle_delivery_defers_retries_without_marking_success() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -3041,6 +3320,7 @@ mod tests {
         });
     }
 
+    // 【補足】reset-id で ID とマーカーは消えるが、有効/無効の設定は残ることを検証。
     #[test]
     fn reset_erases_identity_and_markers_but_preserves_preference() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -3061,6 +3341,7 @@ mod tests {
         });
     }
 
+    // 【補足】旧ディレクトリの ID も消されることを検証（消さないと次回の移行処理で旧 ID が復活してしまう）。
     #[test]
     fn reset_erases_legacy_identity_before_migration_can_restore_it() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -3080,6 +3361,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // 【補足】スキーマ v3 のペイロードについて、必須の共通プロパティがすべてあること、IP やクライアント時刻、
+    // GeoIP 無効化フラグを含まないこと、プロンプト・URL・パス等の禁止語が JSON 全体に一切現れないことを検証。
     #[test]
     fn v3_payload_allows_server_geoip_without_sending_an_ip_or_client_timestamp() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -3148,6 +3431,7 @@ mod tests {
         }
     }
 
+    // 【補足】CUA_DRIVER_TELEMETRY_SYNTHETIC を設定すると is_synthetic=true になる（テスト・検証用の送信を本番集計から除外するための印）。
     #[test]
     fn synthetic_marker_is_explicit_and_common_to_all_events() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -3165,6 +3449,7 @@ mod tests {
         }
     }
 
+    // 【補足】`telemetry inspect` のサンプルが、実際の送信スキーマ（プロパティ名・固定値・経路）と一致し、禁止語を含まないことを検証。
     #[test]
     fn inspect_events_match_the_emitted_bounded_schema() {
         let session = inspect_event(event::MCP_SESSION_STARTED).unwrap();
@@ -3256,6 +3541,7 @@ mod tests {
         assert_eq!(serve_start["properties"]["transport"], "daemon");
     }
 
+    // 【補足】更新確認 → 適用開始 → 適用完了（ファネル）の各イベントのサンプルが、決められたプロパティだけを持つことを検証。
     #[test]
     fn update_events_expose_only_bounded_funnel_properties() {
         let checked = inspect_event(event::UPDATE_CHECKED).unwrap();
@@ -3295,6 +3581,7 @@ mod tests {
         }
     }
 
+    // 【補足】MCP セッション開始の重複排除キーは、stdio なら経路だけ、HTTP なら経路 + クライアントカテゴリになることを検証。
     #[test]
     fn session_observation_keys_are_bounded_by_transport_and_client_category() {
         assert_eq!(
@@ -3311,6 +3598,7 @@ mod tests {
         );
     }
 
+    // 【補足】組み込みモードの判定は、コアの環境変数がちょうど "1" のときだけ（"true" では standalone）であることを検証。
     #[test]
     fn execution_mode_requires_the_exact_embedded_sentinel() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -3336,6 +3624,8 @@ mod tests {
         }
     }
 
+    // 【補足】click（成功）・escalate_session（auto で昇格）・page（失敗）の 3 回のツール完了を観測させ、
+    // 終了イベントのバケット値・各フラグ・複数経路判定・自動昇格の理由が正しく、セッション ID などの内容が入らないことを検証。
     #[test]
     fn agent_session_aggregate_is_bounded_content_free_and_multi_transport() {
         use cua_driver_core::server::{
@@ -3450,6 +3740,7 @@ mod tests {
         }
     }
 
+    // 【補足】escalate_session が失敗した場合や、最初から desktop モードの場合は「自動昇格」として数えないことを検証。
     #[test]
     fn failed_or_non_auto_escalation_is_not_counted() {
         use cua_driver_core::server::{
@@ -3506,6 +3797,8 @@ mod tests {
         assert_eq!(properties["escalation_reason"], "not_applicable");
     }
 
+    // 【補足】ブラウザ操作が拒否された場合（success=true だが refusal_code あり）、ツールイベントには拒否コードが出る一方、
+    // セッション集計では「完了したコンピューター操作」に数えず、拒否数として数えることを検証。
     #[test]
     fn browser_refusal_is_bounded_and_not_a_completed_computer_action() {
         use cua_driver_core::server::{
@@ -3549,6 +3842,7 @@ mod tests {
         assert_eq!(session_properties["used_browser"], true);
     }
 
+    // 【補足】各ブラウザ系ツールで used_browser が立ち、引数由来の値（保存先・入力テキスト・ファイルパス）が集計に残らないことを検証。
     #[test]
     fn every_browser_tool_marks_the_session_without_retaining_arguments() {
         use cua_driver_core::server::{
@@ -3604,6 +3898,7 @@ mod tests {
         }
     }
 
+    // 【補足】回数バケットの境界値（0, 1, 4, 5, 19, 20, 99, 100 など）が仕様どおりかを検証。
     #[test]
     fn agent_session_buckets_have_fixed_boundaries() {
         for (count, expected) in [
@@ -3623,6 +3918,7 @@ mod tests {
         }
     }
 
+    // 【補足】エージェントセッションのサンプルに、セッション ID やカーソル ID などの識別子キーが含まれないことを検証。
     #[test]
     fn agent_session_inspect_samples_expose_only_the_contract() {
         for event_name in [event::AGENT_SESSION_STARTED, event::AGENT_SESSION_ENDED] {
@@ -3651,6 +3947,7 @@ mod tests {
         }
     }
 
+    // 【補足】無効時にセッション開始やツール完了が通知されても、集計状態も ID も作られないことを検証。
     #[test]
     fn disabled_agent_session_observation_creates_no_state_or_identity() {
         use cua_driver_core::server::{
@@ -3698,6 +3995,7 @@ mod tests {
         });
     }
 
+    // 【補足】1000 件で通常イベントが止まり、価値イベントは 1 件だけ追加で通り、1 時間後にリセットされることを検証。
     #[test]
     fn tool_completion_rate_limit_resets_after_one_hour() {
         let started = Instant::now();
@@ -3712,6 +4010,7 @@ mod tests {
         assert!(limit.allow(started + TOOL_TELEMETRY_WINDOW, false));
     }
 
+    // 【補足】HTTP 経路のツール完了が、最終ペイロードで transport=mcp_http として出ることを検証。
     #[test]
     fn http_tool_completion_reaches_the_final_payload_as_mcp_http() {
         use cua_driver_core::server::{
@@ -3746,6 +4045,7 @@ mod tests {
         assert_eq!(payload["properties"]["success"], true);
     }
 
+    // 【補足】page ツールの操作種別が固定値（insert_text）として出て、セレクターや入力テキストが含まれないことを検証。
     #[test]
     fn compound_tool_operation_reaches_payload_as_a_fixed_value() {
         use cua_driver_core::server::{
@@ -3771,6 +4071,7 @@ mod tests {
         }
     }
 
+    // 【補足】CLI 引数のツール名のうち、登録済みのものだけが残り、パスや URL のような任意文字列は "other" になることを検証。
     #[test]
     fn cli_tool_names_are_fixed_and_content_free() {
         assert_eq!(fixed_tool_name("click"), "click");
@@ -3779,6 +4080,7 @@ mod tests {
         assert_eq!(fixed_tool_name("https://example.com/private"), "other");
     }
 
+    // 【補足】操作名・クライアント種別も固定語彙に照合され、対象外のコマンドでは not_applicable になることを検証。
     #[test]
     fn cli_operations_and_client_kinds_are_revalidated_in_the_worker() {
         assert_eq!(fixed_cli_operation("recording", "start"), "start");
@@ -3798,6 +4100,7 @@ mod tests {
         );
     }
 
+    // 【補足】プロセスセッション ID は同じプロセス内で不変で、ディスクに保存されないことを検証。
     #[test]
     fn process_session_id_is_stable_and_not_written_to_disk() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -3813,6 +4116,8 @@ mod tests {
         });
     }
 
+    // 【補足】不正なリリースバージョン（パストラバーサルやトークンを含む文字列）が環境変数で渡されても、
+    // ビルド時のバージョンにフォールバックし、ペイロードやマーカーのパスに入らないことを検証。
     #[test]
     fn release_version_is_bounded_and_safe_for_payloads_and_marker_paths() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -3833,6 +4138,7 @@ mod tests {
         }
     }
 
+    // 【補足】所要時間バケットの境界値を検証。
     #[test]
     fn cli_duration_buckets_have_fixed_boundaries() {
         assert_eq!(duration_bucket(Duration::from_millis(99)), "lt_100ms");
@@ -3842,6 +4148,7 @@ mod tests {
         assert_eq!(duration_bucket(Duration::from_secs(10)), "gte_10s");
     }
 
+    // 【補足】SemVer 検証: 先頭 v の除去、プレリリースの許可、2 要素やビルドメタデータの拒否。
     #[test]
     fn release_versions_accept_strict_semver_and_drop_leading_v() {
         assert_eq!(strict_release_version("v1.2.3"), Some("1.2.3".into()));
@@ -3853,6 +4160,7 @@ mod tests {
         assert_eq!(strict_release_version("1.2.3+private"), None);
     }
 
+    // 【補足】モデル名が粗いカテゴリに丸められ、未知の名前の一部（"secret" など）が漏れないことを検証。
     #[test]
     fn reported_models_are_coarse_fixed_categories() {
         assert_eq!(normalize_model(Some("claude-opus-4-1")), "claude_opus");
@@ -3861,6 +4169,7 @@ mod tests {
         assert!(!normalize_model(Some("gpt-private_secret")).contains("secret"));
     }
 
+    // 【補足】送信中カウンターを人工的に 1 にし、別スレッドが 20ms 後に完了させたとき、flush_pending() がそれを待って戻ることを検証。
     #[test]
     fn pending_send_flush_waits_for_bounded_delivery() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -3874,6 +4183,7 @@ mod tests {
         assert_eq!(PENDING_SENDS.load(Ordering::SeqCst), 0);
     }
 
+    // 【補足】CLI コマンド名が固定語彙に照合され、未知の名前は "other" になることを検証。
     #[test]
     fn cli_command_values_are_fixed() {
         assert_eq!(fixed_cli_command("call"), "call");

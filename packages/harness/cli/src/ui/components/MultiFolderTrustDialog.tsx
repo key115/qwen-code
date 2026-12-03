@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ワークスペースに複数のディレクトリを追加する際（--include-directories や
+// /directory add など）、まだ信頼されていないフォルダがあれば「これらを追加して信頼しますか？」と確認するダイアログ。
+// 呼び出し元は hooks/useIncludeDirsTrust.tsx（信頼済み/未信頼を振り分け、未信頼分だけをここで確認）。
+// - Yes → batchAddDirectories() でワークスペースに追加
+// - No / Esc → 追加せず、追加しなかった旨をエラー一覧に積む
+// どちらの場合も最後に finishAddingDirectories() で結果（追加済み一覧とエラー）を履歴に表示して終了する。
 import { Box, Text } from 'ink';
 import type React from 'react';
 import { BRAND_CLI_NAME } from '@qwen-code/core';
@@ -24,6 +30,7 @@ import {
 } from '../contexts/ActionHandlerRegistry.js';
 import { SHORTCUT_HINTS } from '../constants/shortcuts.js';
 
+// 【補足】値を指定しない enum は数値 enum（YES=0, NO=1）になる。Java の enum の ordinal に近い。
 export enum MultiFolderTrustChoice {
   YES,
   NO,
@@ -59,6 +66,8 @@ export const MultiFolderTrustDialog: React.FC<MultiFolderTrustDialogProps> = ({
   config,
   addItem,
 }) => {
+  // 【補足】submitted は「回答済み」フラグ。立った後はキー入力を受け付けず（isActive/isFocused を false に）、
+  // 非同期の追加処理中に二重送信されるのを防ぐ。
   const [submitted, setSubmitted] = useState(false);
 
   const handleCancel = useCallback(async () => {
@@ -117,6 +126,8 @@ export const MultiFolderTrustDialog: React.FC<MultiFolderTrustDialogProps> = ({
     },
   ];
 
+  // 【補足】trustedDirs（最初から信頼済みのフォルダ）はどちらを選んでも追加済みとして扱い、
+  // ここで尋ねている folders（未信頼のフォルダ）だけが選択結果の影響を受ける。
   const handleSelect = async (choice: MultiFolderTrustChoice) => {
     setSubmitted(true);
 

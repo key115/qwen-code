@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ToolElapsedTime（ツール実行中に経過時間を表示する小さなコンポーネント。
+// messages/ToolGroupMessage.tsx や messages/CompactToolGroupDisplay.tsx から使われる）のテスト。
+// 仕様: 実行中（Executing）以外は何も出さない。タイムアウト未設定なら 3 秒未満は表示せず、
+// 以降は経過秒を表示。タイムアウト設定時は 0 秒から「(経過 · timeout N)」形式で表示する。
+// vi.useFakeTimers()/setSystemTime() で時計を固定し、advanceTimersByTime() で時間を進めて検証する。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render } from 'ink-testing-library';
 import { ToolCallStatus } from '../../types.js';
@@ -31,6 +36,7 @@ describe('<ToolElapsedTime />', () => {
     expect(lastFrame()).toBe('');
   });
 
+  // 【補足】短時間で終わるツールでいちいち経過時間がちらつかないよう、最初の 3 秒は表示しない。
   it('stays quiet for the first 3s when no timeout is set', () => {
     const { lastFrame, rerender } = render(
       <ToolElapsedTime
@@ -67,6 +73,7 @@ describe('<ToolElapsedTime />', () => {
     expect(lastFrame()).toContain('5s');
   });
 
+  // 【補足】タイムアウトがある場合は、残り時間の目安になるので最初から表示する。
   it('renders combined (elapsed · timeout N) from t=0 when timeout is set', () => {
     const { lastFrame } = render(
       <ToolElapsedTime
@@ -136,6 +143,7 @@ describe('<ToolElapsedTime />', () => {
       />,
     );
     // With no effective timeout, sub-3s = quiet.
+    // 有効なタイムアウトがないので、3 秒未満は何も表示しない。
     expect(lastFrame()).toBe('');
   });
 });

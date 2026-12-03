@@ -46,15 +46,25 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 
+// 【補足】このファイルの役割: ファイル読み取り（query / read）とワークツリー元情報（source）が、ストレージ関連の行
+// （ma_storage = 論理別名、ma_storage_owner = 物理所有者）をどうロック・確認するかを MySQL 上で検証する結合テスト（IT）。
+// WorkspaceReadScopeMySqlIT がワークスペース・権限行を対象にしているのに対し、こちらはストレージ行とセッション用ワークツリーが対象。
+// 主な観点:
+// 1. 読み取りは、他の読み取り者がストレージ行を共有／排他ロックしていても待たない。
+// 2. I/O の最中（トランザクション外）にスコープが変わったら、I/O 後の再確認（postcheck）で検出して適切なエラーコードで拒否する。
+// 3. 永続的な受付（アップロード・ワークツリー作成）は、ストレージ行の更新コミットを待ち、コミット後の状態で拒否し、何も記録しない。
+// 親クラス WorkspaceFileStoreTest を継承し、source() を使い捨て MySQL データベースに差し替える。
 class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 
+    // 【補足】親クラスのセットアップから呼ばれ、使い捨て MySQL データベースのデータソースを返す。
     @Override
     protected DataSource source() {
         database = new IsolatedManagedSchemaMySqlTestDatabase();
         return database.source();
     }
 
+    // 【補足】使い捨てデータベースを削除する。
     @AfterEach
     void closeDatabase() {
         if (database != null) {
@@ -62,6 +72,10 @@ class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】別接続が別名行または所有者行を SELECT ... FOR SHARE / FOR UPDATE でロックしたまま、
+    // 各読み取り経路（セッションのワークツリー経由の query / read、ワークツリー元情報 source）を別スレッドで実行し、
+    // performance_schema にストレージ行のロック待ちが現れないことを確認する（12 通りの組み合わせ）。
+    // 読み取りがロックを要求すると、移行などで行をロックしている間に全ユーザーの閲覧が止まってしまう。
     @ParameterizedTest
     @CsvSource({"query, alias, SHARE", "query, owner, SHARE", "read, alias, SHARE", "read, owner, SHARE",
         "source, alias, SHARE", "source, owner, SHARE", "query, alias, UPDATE", "query, owner, UPDATE",
@@ -122,6 +136,13 @@ class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
         "query, registration, workspace_unavailable", "read, registration, workspace_unavailable",
         "query, state, workspace_unavailable", "read, state, workspace_unavailable",
         "query, directory, worktree_identity_conflict", "read, directory, worktree_identity_conflict"})
+    // 【補足】セッションのワークツリー経由のファイル読み取り中（モックしたファイルプロセス呼び出しの中＝トランザクション外の I/O 中）に
+    // 状態を変更し、I/O 後の再確認で期待どおりのエラーコードになることを検証する。手順:
+    // 1. 実際の git リポジトリを作り、セッションのワークツリーを受付→担当→READY まで本物の git で準備する。
+    // 2. 読み取り I/O の最中に change を適用する（権限剥奪、セッション・ワークツリー・別名・所有者のリビジョン変更、フェンス、
+    //    登録 ID 差し替え、マウント状態変更、ワークツリーディレクトリの差し替え）。
+    // 3. 結果コード: 権限剥奪は session_not_found（存在を隠す）、リビジョン変化は workspace_file_scope_changed、
+    //    フェンス・登録・状態は workspace_unavailable、ディレクトリ差し替えは worktree_identity_conflict でワークツリーは blocked になる。
     void sessionWorktreePostcheckRejectsChangesDuringIo(String route, String change, String expected) throws Exception {
         var store = com.alibaba.qwen.code.managedagent.VerificationFixtures.configure(new JdbcSessionWorktreeStore(jdbc, registry, guard));
         var location = store.source("tenant", "actor", new WorkspaceSelection(workspace, "src"));
@@ -166,6 +187,9 @@ class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】ワークツリー元情報の取得で、ルート確認（verifiedRootForRead）の直後に別スレッドで変更をコミットすると、
+    // 再確認は新しいスナップショットで読み直して変更を検出することを検証する（古いスナップショットのままだと変更を見逃す）。
+    // spy で verifiedRootForRead をフックし、そこがトランザクション内で呼ばれていることも確認している。
     @ParameterizedTest
     @CsvSource({"grant, workspace_not_found", "generation, worktree_source_changed",
         "alias, worktree_source_changed", "fence, workspace_unavailable", "owner, worktree_source_changed",
@@ -190,6 +214,9 @@ class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】永続的な受付（ファイルアップロード / ワークツリー作成）は、別接続が別名行・所有者行のリビジョンを更新中なら
+    // その行ロックを待ち、更新がコミットされたら最新状態で拒否する（worktree_source_changed / workspace_file_scope_changed）。
+    // 拒否はファイル I/O の前に起き、操作行・ワークツリー行・セッション行のいずれも残らないことを確認する。
     @ParameterizedTest
     @CsvSource({"upload, alias", "upload, owner", "worktree, alias", "worktree, owner"})
     @Timeout(30)
@@ -243,6 +270,7 @@ class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】作業ディレクトリに git リポジトリを初期化して 1 コミット作り、その情報からセッション用ワークツリーの作成計画（Plan）を組み立てる。
     private Plan plan(JdbcSessionWorktreeStore.SourceLocation location) throws Exception {
         var binding = location.resolved().binding();
         Path repository = location.root().resolve(binding.getCwdRelative());
@@ -261,6 +289,7 @@ class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】テストで使う「状態変更」の一覧。DB の該当行を更新するか、root の場合はルートディレクトリを差し替える。
     private void change(String change, Path root) {
         switch (change) {
             case "grant" -> jdbc.update("DELETE FROM ma_workspace_access");
@@ -284,11 +313,13 @@ class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】モックしたファイルプロセスが返す擬似結果（query は一覧、read は a.txt の内容 "fresh"）。
     private Map<String, Object> fileResult(String route) {
         return "query".equals(route) ? result() : Map.of("files", Map.of("protocolVersion", 1,
                 "path", "a.txt", "name", "a.txt", "text", "fresh", "sha256", DigestUtils.sha256Hex("fresh")));
     }
 
+    // 【補足】例外から業務エラーコードを取り出す。Java 16 以降のパターンマッチング instanceof（error instanceof X x）で型判定と変数束縛を同時に行う。
     private static String code(Throwable error) {
         if (error instanceof ManagedAgentException managed) {
             return managed.getCode();
@@ -299,6 +330,7 @@ class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
         throw new AssertionError("Expected a scoped domain refusal", error);
     }
 
+    // 【補足】テスト用に git コマンドを実行する。ユーザー名・メールを一時指定し、フック（hooksPath）を無効化して環境の影響を受けないようにする。
     private static void git(Path directory, String... arguments) throws Exception {
         var command = new ArrayList<>(List.of("git", "-C", directory.toString(), "-c", "user.name=Test",
                 "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=/dev/null"));
@@ -308,6 +340,8 @@ class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
         assertThat(process.exitValue()).as(new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)).isZero();
     }
 
+    // 【補足】route に応じた読み取りを 1 回行う。セッション経由の読み取りでは、ワークツリー記述子とファイルプロセスを mockStatic で差し替え、
+    // ファイルプロセスに渡される証明情報（sessionFileScope: セッション ID・ワークツリーリビジョン・ルートのデバイス/inode）が正しいことを確認する。
     private void readRoute(String route, Path root, String cwd, Map<String, Object> identity) {
         if ("source".equals(route)) {
             var source = new JdbcSessionWorktreeStore(jdbc, registry, guard)
@@ -341,6 +375,7 @@ class WorkspaceStorageReadScopeMySqlIT extends WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】現在の DB で ma_storage / ma_storage_owner に対するロック待ち（待つ側・待たせている側のロックモード）を一覧する。
     private List<Map<String, Object>> storageWaits() {
         return jdbc.queryForList("SELECT l.OBJECT_NAME AS object_name, l.INDEX_NAME AS index_name,"
                 + " l.LOCK_MODE AS waiting_mode, b.LOCK_MODE AS blocking_mode FROM performance_schema.data_lock_waits w"

@@ -8,10 +8,26 @@ use std::time::Duration;
 
 use crate::windows::WindowBounds;
 
+// 【補足】このファイルの役割: 普通に起動している（デバッグポートなしの）Chrome/Brave/Edge/Safari の
+// 指定ウィンドウで JavaScript を実行する経路。CDP（Chrome DevTools Protocol）が使えない場合の手段。
+// - 主な呼び出し元: src/tools/page.rs（page ツールの JS 実行で BrowserJs::supports() → execute()、
+//   action=enable_javascript_apple_events で enable_javascript_apple_events()）。
+//   src/tools/hotkey.rs も対応ブラウザー判定に supports() を使う。
+// - 仕組み: AppleScript を一時ファイルに書いて osascript で実行し、ブラウザーの
+//   `execute javascript`（Chromium 系）/ `do JavaScript`（Safari）コマンドで JS を流し込む。
+// - 前提: ブラウザー側で「Apple Events からの JavaScript を許可」が有効であること。
+//   無効だとエラーになり、enable_javascript_apple_events() で設定を書き換えて再起動する案内を返す。
+
+// 【補足】状態を持たないユニット構造体（フィールドなし）。Java の static メソッドだけのユーティリティクラスに相当。
 pub struct BrowserJs;
 
+// 【補足】Chrome の PWA（「アプリとしてインストール」したサイト）はバンドル ID が
+// "com.google.Chrome.app.<ID>" になるが、AppleScript の操作先は本体の "Google Chrome" である。
 const CHROME_APP_BUNDLE_PREFIX: &str = "com.google.Chrome.app.";
 
+// 【補足】macOS のウィンドウ ID（CGWindowID）を AppleScript 側のウィンドウと突き合わせるための手がかり。
+// AppleScript はウィンドウ ID を知らないため、タイトル・位置/大きさ（bounds）と、
+// 「同じ bounds のウィンドウのうち前面から何番目か」（same_bounds_ordinal）で特定する。
 #[derive(Clone, Debug)]
 struct NativeWindowTarget {
     title: String,
@@ -19,6 +35,7 @@ struct NativeWindowTarget {
     same_bounds_ordinal: usize,
 }
 
+// 【補足】バンドル ID → AppleScript で `tell application "..."` に使うアプリ名。None は非対応ブラウザー。
 fn app_name_for_bundle(bundle_id: &str) -> Option<&'static str> {
     match bundle_id {
         "com.google.Chrome" => Some("Google Chrome"),
@@ -41,6 +58,12 @@ impl BrowserJs {
     /// Execute JavaScript in the browser window identified by window_id.
     ///
     /// window_id で指定したブラウザーウィンドウで JavaScript を実行する。
+    ///
+    /// 【補足】手順: 1) バンドル ID からアプリ名を決める → 2) ウィンドウ一覧（同期 API なので
+    /// spawn_blocking で別スレッド実行）から対象のタイトルと bounds を得る → 3) JS を AppleScript 文字列に
+    /// エスケープ → 4) Safari は文書名にタイトルを含むものを探し（見つからなければ先頭の文書）、
+    /// Chromium 系は chromium_window_script() で bounds 一致のウィンドウを探す → 5) osascript で実行し、
+    /// JS の戻り値をテキストで返す。
     pub async fn execute(
         javascript: &str,
         bundle_id: &str,
@@ -86,11 +109,21 @@ end tell"#
 
     /// Patch the browser Preferences JSON to enable Allow JavaScript from Apple Events,
     /// then relaunch the browser.
+    ///
+    /// ブラウザーの Preferences（設定 JSON）を書き換えて「Apple Events からの JavaScript を許可」を有効にし、
+    /// ブラウザーを再起動する。
+    ///
+    /// 【補足】手順: 1) AppleScript でブラウザーを終了（起動中だと終了時に設定が上書きされるため）→
+    /// 2) 1 秒待つ → 3) プロファイルディレクトリ配下の全プロファイルの Preferences を探す →
+    /// 4) 各ファイルに allow_javascript_apple_events=true を書き込む（失敗は警告ログのみで続行）→
+    /// 5) `open -a` で再起動する。Safari は対象外（プロファイルディレクトリがないため bail! でエラー）。
+    /// ユーザーのブラウザー設定と起動状態を変える操作なので、明示的な action 指定でのみ呼ばれる。
     pub async fn enable_javascript_apple_events(bundle_id: &str) -> anyhow::Result<()> {
         let app_name = app_name_for_bundle(bundle_id)
             .ok_or_else(|| anyhow::anyhow!("Unsupported browser bundle: {bundle_id}"))?;
 
         // Quit the browser.
+        // ブラウザーを終了する（失敗しても無視して続行する）。
         let quit_script = format!("tell application \"{app_name}\" to quit");
         let _ = tokio::process::Command::new("/usr/bin/osascript")
             .arg("-e")
@@ -101,6 +134,7 @@ end tell"#
         tokio::time::sleep(Duration::from_secs(1)).await;
 
         // Find profile directory.
+        // プロファイルディレクトリを特定する。
         let home = std::env::var("HOME").unwrap_or_default();
         let profiles_dir = match bundle_id {
             "com.google.Chrome" => format!("{home}/Library/Application Support/Google/Chrome"),
@@ -115,6 +149,7 @@ end tell"#
         };
 
         // Find all Preferences files.
+        // すべての Preferences ファイルを探す（Default、Profile 1 など各プロファイルに 1 つずつある）。
         let prefs_files = find_preferences_files(&profiles_dir);
 
         for path in prefs_files {
@@ -124,6 +159,7 @@ end tell"#
         }
 
         // Relaunch.
+        // 再起動する（spawn なので起動完了は待たない）。
         tokio::process::Command::new("open")
             .arg("-a")
             .arg(app_name)
@@ -133,6 +169,9 @@ end tell"#
     }
 }
 
+// 【補足】CGWindowID から NativeWindowTarget を作る。同じアプリ（PID）で bounds が同じウィンドウを
+// z_index の大きい順（前面から）に並べ、その中での位置を same_bounds_ordinal とする。
+// AppleScript の `windows` も前面から順に並ぶため、同じ順番で数えれば同じウィンドウに当たる、という前提。
 fn native_window_target(window_id: u32) -> anyhow::Result<NativeWindowTarget> {
     let windows = crate::windows::all_windows();
     let target = windows
@@ -156,6 +195,13 @@ fn native_window_target(window_id: u32) -> anyhow::Result<NativeWindowTarget> {
     })
 }
 
+// 【補足】Chromium 系ブラウザー用の AppleScript を組み立てる。生成されるスクリプトの動き:
+// 1. 全ウィンドウを前面から走査し、bounds（左, 上, 右, 下）が一致するものを数える。
+// 2. 一致数が same_bounds_ordinal 番目に達したウィンドウを対象にする。
+// 3. 見つからず、タイトルが空でなければ、名前にタイトルを含むウィンドウを次善策として使う。
+// 4. それでも見つからなければエラー（誤ったウィンドウ＝別タブで JS を実行しないよう、
+//    「最前面のウィンドウ」には決してフォールバックしない）。
+// 5. 対象ウィンドウのアクティブタブで JS を実行する。
 fn chromium_window_script(
     app_name: &str,
     target: &NativeWindowTarget,
@@ -208,6 +254,7 @@ end tell"#
     )
 }
 
+// 【補足】AppleScript の bounds は整数なので、比較は四捨五入した整数同士で行う。
 fn same_bounds(left: &WindowBounds, right: &WindowBounds) -> bool {
     rounded_i64(left.x) == rounded_i64(right.x)
         && rounded_i64(left.y) == rounded_i64(right.y)
@@ -219,6 +266,8 @@ fn rounded_i64(value: f64) -> i64 {
     value.round() as i64
 }
 
+// 【補足】プロファイルディレクトリ直下の各サブディレクトリに Preferences があればパスを集める。
+// ディレクトリが読めなければ空を返す（`let ... else` は失敗時に早期 return する Rust の構文）。
 fn find_preferences_files(profiles_dir: &str) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(profiles_dir) else {
         return vec![];
@@ -236,12 +285,16 @@ fn find_preferences_files(profiles_dir: &str) -> Vec<String> {
     result
 }
 
+// 【補足】Preferences JSON を読み込み、2 か所に allow_javascript_apple_events=true を書いて保存する。
+// `entry(...).or_insert_with(...)` は「キーがなければ空オブジェクトを作って挿入し、その参照を得る」
+// （Java の Map.computeIfAbsent に相当）。
 fn patch_preferences_file(path: &str) -> anyhow::Result<()> {
     let content = std::fs::read_to_string(path).with_context(|| format!("Reading {path}"))?;
     let mut json: serde_json::Value =
         serde_json::from_str(&content).with_context(|| format!("Parsing {path}"))?;
 
     // Set browser.allow_javascript_apple_events = true.
+    // browser.allow_javascript_apple_events を true にする。
     if let Some(obj) = json.as_object_mut() {
         let browser = obj
             .entry("browser")
@@ -253,6 +306,8 @@ fn patch_preferences_file(path: &str) -> anyhow::Result<()> {
             );
         }
         // Also set account_values.browser.allow_javascript_apple_events.
+        // account_values.browser.allow_javascript_apple_events にも設定する。
+        // 【推測】アカウント同期された設定側にも書かないと、ブラウザーが同期値で上書きするため。
         let account_values = obj
             .entry("account_values")
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -306,6 +361,11 @@ fn escape_js_for_applescript(js: &str) -> String {
 /// Write script to a temp file and run osascript with a 15s timeout.
 ///
 /// スクリプトを一時ファイルに書き、15秒のタイムアウトを設定して osascript で実行する。
+///
+/// 【補足】`-e` ではなく一時ファイル経由にしているのは、長く複数行のスクリプトを確実に渡すため。
+/// ブラウザーが「Apple Events からの JavaScript」を無効にしているとエラー文に "turned off" が含まれるので、
+/// LLM が次に取るべき action（enable_javascript_apple_events）を示すメッセージに変換する。
+/// 失敗しても stdout があれば成功扱いにし、末尾の改行を除いた stdout を返す。
 pub async fn run_osascript(script: &str) -> anyhow::Result<String> {
     let uuid = format!("{:x}", rand_u64());
     let path = format!("/tmp/{uuid}.applescript");
@@ -346,6 +406,7 @@ pub async fn run_osascript(script: &str) -> anyhow::Result<String> {
         .to_owned())
 }
 
+// 【補足】一時ファイル名用の簡易な乱数もどき（暗号用ではない）。現在時刻のナノ秒と秒を混ぜている。
 fn rand_u64() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let t = SystemTime::now()
@@ -359,10 +420,12 @@ fn rand_u64() -> u64 {
         ^ format!("{tid:?}").len() as u64
 }
 
+// 【補足】単体テスト。osascript は実行せず、生成される AppleScript 文字列と bounds 比較だけを検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】テスト用の NativeWindowTarget を作るヘルパー。bounds は (22,55) 起点の 1200x829。
     fn target(title: &str, same_bounds_ordinal: usize) -> NativeWindowTarget {
         NativeWindowTarget {
             title: title.to_owned(),
@@ -376,6 +439,8 @@ mod tests {
         }
     }
 
+    // 【補足】bounds が (左, 上, 右=x+幅, 下=y+高さ) に変換され、順番（ordinal）と window_id 付きの
+    // エラーメッセージがスクリプトに入ることを確認する。
     #[test]
     fn chromium_script_matches_window_bounds_and_same_bounds_ordinal() {
         let script = chromium_window_script(
@@ -395,6 +460,8 @@ mod tests {
         );
     }
 
+    // 【補足】安全性の回帰テスト: 一致しなくても「最前面ウィンドウ」に逃げず、空タイトルで
+    // `contains ""`（何にでも一致する）検索もしないこと。誤ったタブで JS が走るのを防ぐ。
     #[test]
     fn chromium_script_does_not_fall_back_to_front_window_or_empty_title_match() {
         let script =
@@ -407,6 +474,7 @@ mod tests {
         ));
     }
 
+    // 【補足】タイトルが空でなければ次善策としてタイトル検索が入り、二重引用符がエスケープされること。
     #[test]
     fn chromium_script_uses_non_empty_title_as_secondary_fallback() {
         let script = chromium_window_script(
@@ -419,6 +487,7 @@ mod tests {
         assert!(script.contains("if name of w contains \"Example \\\"quoted\\\" Domain\""));
     }
 
+    // 【補足】小数点以下の誤差は四捨五入で吸収され、同じ bounds とみなされること。
     #[test]
     fn same_bounds_compares_rounded_window_geometry() {
         assert!(same_bounds(

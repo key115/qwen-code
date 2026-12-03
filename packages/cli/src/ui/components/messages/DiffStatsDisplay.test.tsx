@@ -4,11 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /diff コマンド（commands/diffCommand.ts）が作る作業ツリーの変更統計
+// （DiffRenderModel: 変更ファイル数・追加/削除行数・ファイルごとの行）を表示する
+// DiffStatsDisplay.tsx のテスト。HistoryItemDisplay.tsx から履歴項目として描画される。
+// - ヘッダー（N files changed, +X, -Y）とファイル行の列揃え
+// - 未追跡（new）・途中まで（new, partial）・削除（deleted）・バイナリ（binary）・リネーム（old → new）の表示
+// - 表示上限を超えたファイルの「…and N more」
+// - 制御文字を含む悪意あるファイル名の無害化（端末へのエスケープシーケンス注入対策）
+// を検証する。
 import { render } from 'ink-testing-library';
 import { describe, it, expect } from 'vitest';
 import { DiffStatsDisplay } from './DiffStatsDisplay.js';
 import type { DiffRenderModel } from '../../types.js';
 
+// 【補足】色指定の ANSI エスケープ（ESC [ ... m）を取り除き、見た目どおりの文字列で比較するためのヘルパー。
 function stripAnsi(s: string): string {
   // eslint-disable-next-line no-control-regex
   return s.replace(/\x1b\[[0-9;]*m/g, '');
@@ -50,6 +59,8 @@ describe('DiffStatsDisplay', () => {
     const aRow = visible.split('\n').find((l) => l.endsWith('src/a.ts'))!;
     const bRow = visible.split('\n').find((l) => l.endsWith('src/b.ts'))!;
     // Columns align — "src/a.ts" and "src/b.ts" start at the same offset.
+    // 列が揃っている — "src/a.ts" と "src/b.ts" が同じ桁位置から始まる。
+    // 【補足】+N/-M の桁数が行ごとに違っても、ファイル名の開始位置が揃うようにパディングされている。
     expect(aRow.indexOf('src/a.ts')).toBe(bRow.indexOf('src/b.ts'));
   });
 
@@ -78,6 +89,8 @@ describe('DiffStatsDisplay', () => {
     expect(visible).not.toContain('(new, partial)');
   });
 
+  // 【補足】巨大な未追跡ファイルは行数の数え上げを途中で打ち切る（truncated）。その場合は
+  // 表示した行数が実際より少ない可能性があるので「partial」と明示する。
   it('renders the (new, partial) marker for truncated untracked text files', () => {
     const model: DiffRenderModel = {
       filesCount: 1,
@@ -128,6 +141,7 @@ describe('DiffStatsDisplay', () => {
     expect(row).toContain('-5');
   });
 
+  // 【補足】バイナリファイルは行数の概念がないので +N/-M を出さず、'~' と (binary) で示す。
   it('renders binary rows with a ~ marker and no +N/-M', () => {
     const model: DiffRenderModel = {
       filesCount: 1,
@@ -153,6 +167,8 @@ describe('DiffStatsDisplay', () => {
     expect(rowLine).not.toMatch(/\+\d/);
   });
 
+  // 【補足】ファイルが多すぎる場合、表示するのは一部の行だけで、残り（hiddenCount）は件数のみ出す。
+  // ヘッダーのファイル総数（60）は隠れた分も含めた値であることも確認する。
   it('renders the "…and N more" note when hiddenCount > 0', () => {
     const model: DiffRenderModel = {
       filesCount: 60,
@@ -214,6 +230,9 @@ describe('DiffStatsDisplay', () => {
         {
           // A crafted filename with a BEL — sanitizeFilenameForDisplay must
           // escape it to inert text rather than injecting a control byte.
+          // BEL（ベル文字 \x07）を仕込んだファイル名 — sanitizeFilenameForDisplay は
+          // 制御バイトを端末に流し込むのではなく、無害なテキスト（\u0007）にエスケープしなければならない。
+          // 【補足】ファイル名はリポジトリの内容次第で任意なので、制御文字で端末表示を乗っ取られないようにする。
           filename: 'evil\x07.txt',
           added: 1,
           removed: 0,

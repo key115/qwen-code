@@ -4,12 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ワークスペースを「読むだけ」の MCP ツール群を定義する
+// （file_read / file_read_bytes / file_stat / dir_list / glob と、MCP・スキル・プロバイダー・環境・
+// 事前チェック（preflight）の状態取得）。いずれも DaemonClient の対応メソッドを呼び、結果を JSON で返す薄いラッパー。
+// 書き込みを伴わないので allowGlobalScope による制限はない。tools/index.ts の allTools() から呼ばれる。
+// ツール名の snake_case 引数（max_bytes 等）を DaemonClient の camelCase（maxBytes 等）に詰め替えている。
 import { z } from 'zod';
 import { tool } from '../../tool.js';
 import { formatJsonResult } from '../../formatters.js';
 import type { BridgeState } from '../types.js';
 import { handler } from '../helpers.js';
 
+// 【補足】tool() の戻り値はスキーマ型がツールごとに違うため any[] で返す（下の eslint 特殊コメントで警告を抑止）。
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export function workspaceReadTools(state: BridgeState): any[] {
   return [
@@ -21,6 +27,8 @@ export function workspaceReadTools(state: BridgeState): any[] {
         max_bytes: z.number().optional().describe('Maximum bytes to read.'),
         line: z.number().optional().describe('Starting line number.'),
         limit: z.number().optional().describe('Number of lines to read.'),
+        // 【補足】cursor は前回の読み込み結果の nextCursor。大きなファイルを分割して読み進めるときに、
+        // 行番号指定（line）より高速に続きから読める。
         cursor: z
           .string()
           .optional()

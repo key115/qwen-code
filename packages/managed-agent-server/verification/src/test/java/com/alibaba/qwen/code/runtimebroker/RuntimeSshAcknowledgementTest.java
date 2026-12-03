@@ -28,7 +28,20 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: SSH プロセス型 Runtime での「未起動（no-start）結果の受領確認（ACK）」を検証する。
+// 背景: SSH 先のワーカーは、ツール呼び出しを実行しなかった（executionStatus=not_started）場合でも、
+// Broker から「その結果を確かに保存した」という ACK を受け取るまで結果を保持し続け、停止（stopDrained）できない。
+// そこで RuntimeBrokerService（runtime-broker/.../service/RuntimeBrokerService.java）と
+// RuntimeToolAcknowledgements.java は、次の順序を守る必要がある:
+//   1. ツール実行結果を SQL に永続化して確定（settled）させる
+//   2. 確定した受領記録（receipt）を、元のワーカー（同じリース・トークン・エポック）へ ACK として送る
+//   3. ACK が届いて初めてワーカーを停止・ドレイン完了にする
+// 永続化前に ACK するとワーカー側が結果を捨ててしまい、障害時に結果が失われる。
+// テストは H2 インメモリ DB と、呼び出し回数を数えるスタブの Provisioner / Transport（下の Fixture）で構成する。
 class RuntimeSshAcknowledgementTest {
+    // 【補足】通常の dispatch 経路: prepareExecution → startExecution で Runtime が not_started を返したとき、
+    // 結果が DB で確定（isSettled）した後に ACK がちょうど 1 回送られ、その receipt が期待形式と一致すること。
+    // 実際の「保存後に ACK」の順序は Transport.acknowledge() 内の assert（isSettled）で検証している。
     @Test
     void acknowledgesTheNoStartOnlyAfterTheDispatchResultHasCommitted() {
         try (var fixture = new Fixture(com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds.SSH_PROCESS)) {
@@ -48,6 +61,13 @@ class RuntimeSshAcknowledgementTest {
         }
     }
 
+    // 【補足】ドレイン時に Runtime の識別情報（identity）が食い違う場合の安全性を検証する。2 パターン:
+    // - responseConflict=true: reconcile は成功するが、エンドポイントが元と違う（別ワーカーの可能性）
+    // - responseConflict=false: reconcile 自体が ssh_runtime_identity_conflict（409）で失敗
+    // どちらでもドレインは失敗し、ACK も stop も一切行われないこと。
+    // 「ACK できないなら代わりに強制停止すればよい」というフォールバックをすると、未保存結果を持つ別ワーカーを
+    // 誤って止めかねないため、それをしないことを保証する。
+    // 【補足】@ParameterizedTest + @ValueSource は JUnit 5 のパラメータ化テスト（同じテストを値を変えて複数回実行）。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void drainNeverUsesStopAsAFallbackForAnIdentityConflict(boolean responseConflict) {
@@ -70,6 +90,12 @@ class RuntimeSshAcknowledgementTest {
         }
     }
 
+    // 【補足】ACK が途中で失われた（1 回目は失敗）場合のリトライを検証する。deferred は dispatch 方式
+    // （true: deferred_v3 = acknowledgeV3 経由、false: runtimeProtocol=3 = acknowledge 経由）。
+    // 1. 1 回目のドレインは ACK 失敗で例外になり、stop は呼ばれない（ACK 前にワーカーを退役させない）
+    // 2. 2 回目のドレインで同じ（永続化済みの）reference / receipt が再送され、成功する。ツールの再実行はしない
+    //    （Transport.execute が呼ばれたら AssertionError）
+    // 3. 結果として Session は RELEASED、バインディングに drainReceipt が記録され、stop は 1 回だけ
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void drainRetriesOnlyTheOriginalDurableNoStartAcknowledgement(boolean deferred) {
@@ -93,6 +119,9 @@ class RuntimeSshAcknowledgementTest {
         }
     }
 
+    // 【補足】外部（Harness 側）からの明示的な acknowledgeExecution 呼び出しは、DB に保存された receipt と
+    // 完全一致する場合のみ受け付ける。deliveryStatus を "blocked" に変えた偽の receipt では拒否され、
+    // ワーカーへの ACK も送られない。正しい receipt なら state=settled が返り、その receipt がワーカーへ届く。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void explicitSshNoStartAcknowledgementRequiresTheExactDurableReceipt(boolean deferred) {
@@ -109,6 +138,13 @@ class RuntimeSshAcknowledgementTest {
         }
     }
 
+    // 【補足】ACK を送ってはいけないケースを列挙して確認する（どれでも acknowledgements は 0 のまま）:
+    // - local: SSH ではなくローカルプロセス型 Runtime（no-start ACK の仕組み自体が対象外）
+    // - unknown / running: 未確定（UNKNOWN / EXECUTING）の実行が残っている → ドレインは失敗する
+    // - capture: 結果に成果物の capture がある（no-start 形式ではない）
+    // - missing_capture: capture フィールド自体がない（no-start の受領形式に合わない）
+    // - success: 実際に実行された結果（not_started ではない）
+    // requireAcknowledgement=false にして、ACK なしでも stop が成功するようにしている。
     @ParameterizedTest
     @ValueSource(strings = {"local", "unknown", "running", "capture", "missing_capture", "success"})
     void doesNotAcknowledgeUnsupportedOrUnsettledResults(String scenario) {
@@ -137,6 +173,8 @@ class RuntimeSshAcknowledgementTest {
         }
     }
 
+    // 【補足】no-start 結果に対して期待される受領記録（receipt）の形。manifest / historyRevision は null、
+    // deliveryStatus は "committed"（保存済み）。LinkedHashMap を使うのは null 値を入れるため（Map.of は null 不可）。
     private static Map<String, Object> receipt(ToolExecutionRecord execution) {
         Map<String, Object> receipt = new LinkedHashMap<>();
         receipt.put("executionCallId", execution.getExecutionCallId());
@@ -146,6 +184,13 @@ class RuntimeSshAcknowledgementTest {
         return receipt;
     }
 
+    // 【補足】テスト用の組み立て一式。AutoCloseable を実装しているので try-with-resources で自動的に close される。
+    // - H2 インメモリ DB 上の実リポジトリ（bindings / sessions / executions）
+    // - 匿名クラスの RuntimeProvisioner スタブ（下記）: stopDrained の呼び出し回数を stops で数え、
+    //   requireAcknowledgement が true なのに ACK 前に呼ばれたら ssh_runtime_unsettled で失敗させる
+    // - Transport スタブ: ACK の回数・内容を記録し、元のリースへ送られたかを assert で検査する
+    // - observation / observationFailure: reconcile の戻り値を差し替えて identity 衝突を再現するためのフック
+    // コンストラクタの最後で service.acquire() を呼び、READY な Runtime Session "runtime" を 1 つ用意する。
     private static final class Fixture implements AutoCloseable {
         private final RuntimeScope scope = new RuntimeScope("tenant", "workspace", "1", "/workspace",
                 WorkspaceExecutionProfile.CAPABILITY_DIGEST, "session");
@@ -166,6 +211,8 @@ class RuntimeSshAcknowledgementTest {
             bindings = new JdbcRuntimeBindingRepository(source, new AesGcmSecretProtector("test", new byte[32]));
             sessions = new JdbcRuntimeSessionRepository(source);
             executions = new JdbcToolExecutionRepository(source);
+            // 【補足】Java の匿名クラスでインターフェースをその場で実装したスタブ。
+            // provision(request) 単独版は呼ばれてはいけない（durable seed = DB に保存した種情報から決定的に作る経路のみ使う）。
             var provider = new RuntimeProvisioner() {
                 public String kind() { return kind; }
                 public boolean supportsDrainedStop() { return true; }
@@ -182,6 +229,7 @@ class RuntimeSshAcknowledgementTest {
                 public CompletionStage<RuntimeLease> provision(RuntimeProvisionRequest request, RuntimeProvisionSeed seed) {
                     return CompletableFuture.completedFuture(new RuntimeLease(seed.getProvisionalRuntimeId(),
                             URI.create("http://127.0.0.1:9999"), seed.getToken(), seed.getLeaseId(), seed.getEpoch()));
+                    // 【補足】seed に保存された ID・トークン・エポックからリースを組み立てる（毎回同じ値になる）。
                 }
                 public CompletionStage<RuntimeObservation> reconcile(RuntimeProvisionRequest request, RuntimeProvisionSeed seed,
                         RuntimeResourceHandle handle, RuntimeLease lease) {
@@ -209,6 +257,10 @@ class RuntimeSshAcknowledgementTest {
             service.acquire("harness", "runtime", "bootstrap").toCompletableFuture().join();
         }
 
+        // 【補足】ツール実行記録を DB に直接作り、指定の結果で確定（settled）させるヘルパー。
+        // deferred=true なら deferred_v3（publication 方式）、false なら runtimeProtocol=3 の reference を作る。
+        // status は executionStatus、captureField は capture キーを入れるか、captured は capture に値を入れるか。
+        // claimDispatch（dispatch 権の取得）→ compareAndSet（世代付き楽観ロック更新）という本番と同じ手順で確定させる。
         ToolExecutionRecord persist(boolean deferred, String status, boolean captureField, boolean captured) {
             var session = sessions.findById(scope, "runtime");
             Map<String, Object> reference = new LinkedHashMap<>(Map.of("sessionId", "runtime", "promptId", "prompt",
@@ -234,6 +286,8 @@ class RuntimeSshAcknowledgementTest {
 
         public void close() { service.close(); }
 
+        // 【補足】RuntimeTransport（Broker → Runtime の HTTP 通信を抽象化したインターフェース）のスタブ。
+        // execute は dispatchResult が設定されているときだけ値を返し、それ以外はツールの再実行とみなして失敗させる。
         private final class Transport implements RuntimeTransport {
             private final AtomicInteger acknowledgements = new AtomicInteger();
             private final AtomicInteger deferredAcknowledgements = new AtomicInteger();
@@ -260,6 +314,11 @@ class RuntimeSshAcknowledgementTest {
             public CompletionStage<Map<String, Object>> cancel(RuntimeLease lease, RuntimeSession session, Map<String, Object> ref) {
                 return CompletableFuture.completedFuture(Map.of("state", "unknown"));
             }
+            // 【補足】ACK 受信時の検査がこのテスト群の核心:
+            // 1. 対応する実行記録が DB 上で確定済みであること（保存より先に ACK していない）
+            // 2. reference が保存値と一致すること
+            // 3. 送り先リース（インスタンス ID・エンドポイント・トークン・リース ID・エポック）が元のワーカーと一致すること
+            // failNext=true なら 1 回だけ失敗を返し、ACK 消失を再現する。
             public CompletionStage<Map<String, Object>> acknowledge(RuntimeLease lease, RuntimeSession session,
                     Map<String, Object> ref, Map<String, Object> savedReceipt) {
                 var persisted = executions.findByExecutionCallId((String) savedReceipt.get("executionCallId"));
@@ -281,6 +340,7 @@ class RuntimeSshAcknowledgementTest {
                 }
                 return CompletableFuture.completedFuture(Map.of("state", "settled"));
             }
+            // 【補足】deferred_v3 用の ACK。回数を別に数えてから共通の acknowledge に委譲する。
             public CompletionStage<Map<String, Object>> acknowledgeV3(RuntimeLease lease, RuntimeSession session,
                     Map<String, Object> ref, Map<String, Object> savedReceipt) {
                 deferredAcknowledgements.incrementAndGet();

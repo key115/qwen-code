@@ -1,3 +1,16 @@
+// 【補足】このファイルの役割: Web Shell の多言語化（i18n）カタログのテスト。
+// 対象は client/i18n.tsx の getTranslator()（言語ごとの翻訳関数 t(key, vars) を返す）、
+// normalizeLanguage()（ブラウザ等の言語タグ → 対応言語）、languageSettingToWebShellLanguage()
+// （デーモン設定の言語値 → 対応言語）など。対応言語は en / zh-CN / zh-TW / ru の 4 つ。
+// 【補足】このファイル全体を読むための前提（重要）:
+// - 翻訳関数はキー単位でフォールバックする。対象言語にキーが無ければ英語（EN）の文言を返し、
+//   EN にも無ければキー文字列そのもの（例: 'goals.workspace'）を返す。
+// - そのため「t(key) !== key」は「EN の文言が存在する」ことしか保証しない。
+//   中国語・ロシア語の訳が消えても EN が表示されるだけでテストは通ってしまう。
+//   訳の存在を確かめるには「zh(key) !== en(key)」のように EN と比較する必要がある。
+//   多くのテストがこの 2 段チェックを使っているのはこのため。
+// - *.transcript-stub は、会話記録（transcript）表示用の軽量ビルドで本物のカタログと
+//   差し替えられる空のスタブ。サイズ削減のためロシア語等を同梱しないことを確認している。
 import { describe, expect, it, vi } from 'vitest';
 import { formatSubscriptionQuotaDisplay } from '@qwen-code/qwen-code-core/utils/subscription-quota.js';
 import {
@@ -29,6 +42,13 @@ import * as archivedSessionsStub from './components/sidebar/archived-sessions-me
 // which still says Enter accepts into the input buffer — wrong in Web Shell,
 // where Enter accepts and submits (#9521). A missing EN override is therefore
 // silent in the UI and in tests unless the catalog itself is pinned.
+//
+// 日本語
+// EN に項目が無いと getTranslator は生のキーを返す。すると SettingsMessage の
+// translateSettingText が settingsSchema.ts の説明文で置き換えるが、その説明は
+// 「Enter で候補を入力欄に取り込む」という CLI 向けのままで、Enter で取り込み＋送信する
+// Web Shell では誤りになる（#9521）。つまり EN の上書き文言が欠けても UI でもテストでも
+// 気づけないので、カタログ自体にキーがあることをここで固定（pin）する。
 const FOLLOWUP_SETTING_KEYS = [
   'settings.label.ui.enableFollowupSuggestions',
   'settings.description.ui.enableFollowupSuggestions',
@@ -38,6 +58,13 @@ const FOLLOWUP_SETTING_KEYS = [
 // translator lookup the component performs, so a missing zh entry falls back
 // to EN on both sides and they stay green. Parity has to be asserted here,
 // key by key, including the strings no panel case renders.
+//
+// 日本語
+// パネル側のローカライズテストは、描画結果を「コンポーネントと同じ翻訳関数の結果」と
+// 比べている。zh の項目が欠けると両方とも EN にフォールバックして一致し、テストは通ってしまう。
+// そのため各言語に訳が揃っていること（parity）は、パネルのテストで描画されない文言も含めて
+// ここでキーごとに検証する必要がある。
+// 【補足】WeChat（微信 / weixin）チャネルのログイン画面で使うキー一覧。
 const WEIXIN_LOGIN_KEYS = [
   'title',
   'description',
@@ -66,12 +93,19 @@ const WEIXIN_LOGIN_KEYS = [
 // not reach them. A missing zh `.description` falls back to the plugin's
 // hardcoded English sentence rather than to a raw key, which is the silent
 // degradation this table exists to catch.
+//
+// 日本語
+// 設定エディタのラベルは別の名前空間（channels.editor.…）にあるため、上の接頭辞では拾えない。
+// zh の `.description` が欠けると生のキーではなくプラグインにハードコードされた英文に
+// フォールバックするので見た目では気づきにくい。その静かな劣化を検出するための一覧。
 const WEIXIN_EDITOR_KEYS = [
   'channels.editor.field.weixin.groupPolicy',
   'channels.editor.field.weixin.groupPolicy.description',
   'channels.editor.field.weixin.groupPolicy.option.disabled',
 ];
 
+// 【補足】以下の *_KEYS 配列は「全言語に訳が揃っているべきキー」の一覧。
+// ブラウザ通知、スケジュールタスクの配信先設定、外部送信チャネル（Webhook 等）の文言。
 const BROWSER_NOTIFICATION_KEYS = [
   'label',
   'description',
@@ -158,6 +192,8 @@ const OUTBOUND_CHANNEL_KEYS = [
   'editor.field.genericWebhook.networkDescription',
 ].map((suffix) => `channels.${suffix}`);
 
+// 【補足】主に en / zh-CN を中心に、画面ごとの文言が各カタログに揃っているか、
+// 変数埋め込み（{{count}} 等）や複数形が正しいかを検証するグループ。
 describe('web-shell i18n catalog', () => {
   it.each([
     ['sessionsOverview.restoreWorktree', 'Восстановить снимок'],
@@ -171,6 +207,8 @@ describe('web-shell i18n catalog', () => {
       'Не удалось восстановить снимок',
     ],
   ] as const)(
+    // 【補足】it.each は表の各行でテストを繰り返す（JUnit の @ParameterizedTest 相当）。
+    // %s には各行の第 1 要素（キー）が入る。翻訳関数経由と RU_PART6 直接の両方で同じ訳になるか確認。
     'provides the Russian %s entry through the locale resolver',
     (key, expected) => {
       expect(getTranslator('ru')(key)).toBe(expected);
@@ -211,6 +249,8 @@ describe('web-shell i18n catalog', () => {
   it('localizes the Goals workspace picker label in every catalog that translates the dialog', () => {
     // The ru catalog translates the whole Goals dialog; leaving the picker
     // label English would strand one untranslated string mid-surface.
+    // （訳）ru カタログは Goals ダイアログ全体を翻訳しているので、ワークスペース選択の
+    // ラベルだけ英語のままだと画面の途中に未翻訳の文言が 1 つ取り残されてしまう。
     const en = getTranslator('en')('goals.workspace');
     expect(en).toBe('Workspace');
     expect(getTranslator('zh-CN')('goals.workspace')).not.toBe(en);
@@ -218,6 +258,8 @@ describe('web-shell i18n catalog', () => {
     // Compare against the EN string, not the raw key: the translator falls
     // back to EN for a missing entry, so a raw-key comparison would pass
     // even if the zh/ru entry were deleted.
+    // （訳）生のキーではなく EN の文字列と比較する。項目が無いと翻訳関数は EN に
+    // フォールバックするため、キーとの比較では zh/ru の項目が削除されても通ってしまう。
     const enSkipped = getTranslator('en')('goals.workspacesSkipped', {
       count: 2,
     });
@@ -230,6 +272,9 @@ describe('web-shell i18n catalog', () => {
     // must be grammatical for every count. The impersonal "Не показано: N …"
     // form avoids the neuter-vs-feminine clash a quantified singular subject
     // would create ("1 рабочая область не показано" is ungrammatical).
+    // （訳）文字列全体を固定する。名詞が数と一致し、かつ述語もどの数でも文法的に正しい必要がある。
+    // 非人称の「Не показано: N …（表示されていない: N …）」形にすることで、数詞付き単数主語に
+    // すると起きる中性/女性形の不一致（"1 рабочая область не показано" は非文法的）を避けている。
     expect(getTranslator('ru')('goals.workspacesSkipped', { count: 1 })).toBe(
       'Не показано: 1 рабочая область (нет доверия или удалённый доступ).',
     );
@@ -238,6 +283,8 @@ describe('web-shell i18n catalog', () => {
     );
     // zh terminology must match the catalog: the sibling scheduled-task
     // error spells the same condition 不受信任, not the clipped 未受信.
+    // （訳）zh の用語はカタログ内で統一する。同種のスケジュールタスクのエラーでは同じ状態を
+    // 省略形の「未受信」ではなく「不受信任（信頼されていない）」と表記している。
     const zh = getTranslator('zh-CN');
     expect(zh('goals.workspacesSkipped', { count: 2 })).toBe(
       '有 2 个工作区未显示（不受信任或远程）。',
@@ -259,6 +306,9 @@ describe('web-shell i18n catalog', () => {
     // The budget rows render these labels in all three locales; a missing
     // zh/ru entry would silently fall back to EN mid-surface. Full-string
     // pins, not just != EN, so a wrong translation reds too.
+    // （訳）予算（budget）行はこれらのラベルを 3 言語すべてで表示する。zh/ru の項目が欠けると
+    // 画面の途中で静かに EN に戻ってしまう。「EN と違う」だけでなく文字列全体を固定するので、
+    // 誤訳が入った場合もテストが失敗（赤）になる。
     expect(getTranslator('en')('goals.viewAll')).toBe('View all goals');
     expect(getTranslator('zh-CN')('goals.viewAll')).toBe('查看全部目标');
     expect(getTranslator('ru')('goals.viewAll')).toBe('Все цели');
@@ -276,6 +326,8 @@ describe('web-shell i18n catalog', () => {
   it('localizes the sidebar goal marker label in every catalog', () => {
     // The marker's accessible name composes the localized status word with
     // the objective; a missing zh/ru entry would fall back to EN mid-label.
+    // （訳）サイドバーの目標マーカーのアクセシブルネーム（スクリーンリーダーが読む名前）は、
+    // 翻訳済みの状態語と目標文を組み合わせて作る。zh/ru が欠けるとラベルの一部だけ EN になる。
     for (const [language, expected] of [
       ['en', 'Goal: Paused — ship it'],
       ['zh-CN', '目标：已暂停 — ship it'],
@@ -291,6 +343,8 @@ describe('web-shell i18n catalog', () => {
     }
   });
 
+  // 【補足】ここから数件は「キー一覧をループし、EN が存在し（!== key）、zh が存在し（!== key）、
+  // zh が EN のコピペでない（!== en）」ことを確かめるパリティ（訳の揃い）チェック。
   it('keeps every scheduled-task delivery translation in both locales', () => {
     const en = getTranslator('en');
     const zh = getTranslator('zh-CN');
@@ -319,6 +373,9 @@ describe('web-shell i18n catalog', () => {
     // translator falls back to EN per key, so a deleted zh/ru entry would
     // silently show English mid-surface — compare against en(key), not the
     // raw key (issue #17554 review R1-3).
+    // （訳）デーモン状態ダイアログはこのラベル（SSE 接続の受け入れ状況）を全言語で表示する。
+    // 翻訳関数はキー単位で EN にフォールバックするため、zh/ru が消えても静かに英語表示になる。
+    // よって生のキーではなく en(key) と比較する（issue #17554 のレビュー指摘 R1-3）。
     const key = 'daemon.transport.sseAdmission';
     const en = getTranslator('en')(key);
     expect(en).not.toBe(key);
@@ -352,12 +409,15 @@ describe('web-shell i18n catalog', () => {
     for (const key of keys) {
       // zh against en, not against the key: the translator falls back to EN
       // per key, so a deleted zh entry would otherwise pass silently.
+      // （訳）zh はキーではなく en と比較する。キー単位で EN にフォールバックするため、
+      // そうしないと zh の項目が削除されても気づかずに通ってしまう。
       expect(en(key, { count: 2 })).not.toBe(key);
       expect(zh(key, { count: 2 })).not.toBe(key);
       expect(zh(key, { count: 2 })).not.toBe(en(key, { count: 2 }));
     }
   });
 
+  // 【補足】英語の単数/複数（1 file / 2 files）が count に応じて切り替わることの確認。
   it('pluralises the change-overview count strings at count 1', () => {
     const en = getTranslator('en');
     expect(en('changeOverview.files', { count: 1 })).toBe('1 file');
@@ -371,6 +431,8 @@ describe('web-shell i18n catalog', () => {
   });
 
   it.each(WEB_SHELL_LANGUAGES)(
+    // 【補足】複数プラットフォーム（DingTalk/Feishu/WeCom 等）で共有する文言に特定の
+    // プラットフォーム名がハードコードされていないこと、{{platform}} が埋め込まれることを全言語で確認。
     'keeps shared connection and webhook copy platform-neutral in %s',
     (language) => {
       const t = getTranslator(language);
@@ -395,6 +457,8 @@ describe('web-shell i18n catalog', () => {
     },
   );
 
+  // 【補足】CHANNEL_METHOD_PLATFORMS（チャネル接続方法の選択肢）に登場する全プラットフォームに
+  // 表示名のキーが全言語で定義されていることを確認（追加漏れ検出）。
   it('defines names for every grouped channel platform', () => {
     for (const platform of new Set(Object.values(CHANNEL_METHOD_PLATFORMS))) {
       if (!platform) continue;
@@ -431,6 +495,9 @@ describe('web-shell i18n catalog', () => {
     // The exclusive-floor shapes predate the inclusive bound. Folding the
     // lower clause into one variable moved a space inside the interpolation
     // and silently changed these two existing zh strings; pin them verbatim.
+    // （訳）「min より大きい」（下限を含まない）形式は、「以上」（下限を含む）形式より前からある。
+    // 下限部分を 1 つの変数にまとめた際に埋め込み内の空白位置がずれ、既存の zh 文字列 2 つが
+    // 静かに変わってしまったことがあるので、ここで一字一句固定する。
     expect(zh(key, { min: 0, max: 86_400_000 })).toBe(
       '请输入大于 0 且不超过 86400000 的数字。',
     );
@@ -441,6 +508,7 @@ describe('web-shell i18n catalog', () => {
     );
 
     // The inclusive floor is worded differently but padded the same way.
+    // （訳）下限を含む場合は言い回しが違うが、空白の入れ方は同じにする。
     expect(zh(key, { minInclusive: 0, max: 5000 })).toBe(
       '请输入不小于 0 且不超过 5000 的数字。',
     );
@@ -459,6 +527,8 @@ describe('web-shell i18n catalog', () => {
       expect(zh(key, vars)).not.toBe(key);
       // zh against en, not zh against the key: the translator falls back to
       // EN per key, so a deleted zh entry would otherwise pass both checks.
+      // （訳）zh はキーではなく en と比較する。キー単位で EN にフォールバックするので、
+      // zh の項目が消えても上の 2 つのチェックは両方通ってしまうため。
       expect(zh(key, vars)).not.toBe(en(key, vars));
     }
   });
@@ -487,6 +557,8 @@ describe('web-shell i18n catalog', () => {
     // The enumeration itself is load-bearing: the loop below cannot observe
     // its own source being replaced by the old hardcoded subset, so pin keys
     // outside that subset here.
+    // （訳）キー一覧そのものが重要。下のループは、一覧の作り方が昔のハードコードされた部分集合に
+    // 戻されても気づけないので、その部分集合に含まれないキーが入っていることをここで固定する。
     expect(LOCAL_FILES_MESSAGE_KEYS).toContain('localFiles.status.connected');
     expect(LOCAL_FILES_MESSAGE_KEYS).toContain(
       'localFiles.blocker.unsupportedDaemon',
@@ -495,6 +567,10 @@ describe('web-shell i18n catalog', () => {
     // key enters the parity check automatically. The vars bag feeds the
     // function-valued entries (tools/gestureToast/insecureContext); string
     // entries ignore it.
+    // （訳）一覧は EN カタログから自動生成しており、ハードコードした部分集合ではない。
+    // そのため localFiles のキーを新しく追加すると自動でパリティチェック対象になる。
+    // vars は値が関数になっている項目（tools/gestureToast/insecureContext）に渡す引数で、
+    // 文字列の項目では無視される。
     const vars = { count: 2, name: 'proj', localPort: 8080 };
     for (const key of LOCAL_FILES_MESSAGE_KEYS) {
       expect(en(key, vars)).not.toBe(key);
@@ -502,13 +578,19 @@ describe('web-shell i18n catalog', () => {
       // zh against en, not zh against the key: the translator falls back to EN
       // per key, so a deleted zh entry (or one pasted with the EN text) would
       // otherwise pass. Several of these are never rendered by a panel case.
+      // （訳）zh はキーではなく en と比較する。そうしないと zh の項目が削除された場合
+      // （または EN の文言がそのまま貼られた場合）でも通ってしまう。これらのいくつかは
+      // パネルのテストで一度も描画されないので、ここが唯一の検出手段になる。
       expect(zh(key, vars)).not.toBe(en(key, vars));
     }
     // Both locales must interpolate the directory name, not drop it (R4-4).
+    // （訳）どちらの言語でもディレクトリ名を埋め込むこと（落とさないこと）（レビュー指摘 R4-4）。
     expect(en('localFiles.gestureToast', vars)).toContain('proj');
     expect(zh('localFiles.gestureToast', vars)).toContain('proj');
     // The insecure-context instruction is function-valued too: pin its
     // local-port branch in both locales, naming the same address.
+    // （訳）非セキュアコンテキスト（HTTPS でない等でブラウザ API が使えない状態）の案内文も
+    // 関数値。localPort がある場合の分岐を両言語で固定し、同じアドレスを示すことを確認する。
     const portVars = { localPort: 8080 };
     const enPort = en('localFiles.blocker.insecureContext', portVars);
     const zhPort = zh('localFiles.blocker.insecureContext', portVars);
@@ -522,10 +604,14 @@ describe('web-shell i18n catalog', () => {
     // Derived from the EN catalog, not a hardcoded subset, so a new chat.* key
     // enters the parity check automatically; pin one known key so the derivation
     // cannot quietly be replaced by a subset.
+    // （訳）一覧は EN カタログから自動生成するので、新しい chat.* キーは自動でチェック対象になる。
+    // 既知のキーを 1 つ固定しておき、自動生成が部分集合に静かに置き換えられないようにする。
     expect(CHAT_MESSAGE_KEYS).toContain('chat.failedToSend');
     // Compare against the EN value, not the raw key: the translator falls back
     // to EN per key, so a deleted entry (or one pasted with the EN text) would
     // otherwise silently degrade to English.
+    // （訳）生のキーではなく EN の値と比較する。そうしないと項目の削除（や EN 文言の貼り付け）が
+    // 起きても、静かに英語表示へ劣化するだけで検出できない。
     for (const language of ['zh-CN', 'zh-TW', 'ru'] as const) {
       const translator = getTranslator(language);
       for (const key of CHAT_MESSAGE_KEYS) {
@@ -546,6 +632,10 @@ describe('web-shell i18n catalog', () => {
       'Недельный лимит кредитов исчерпан. Ожидается сброс через 2 дня и 1 час. Повторите попытку после сброса.',
     ],
   ] as const)(
+    // 【補足】core パッケージの formatSubscriptionQuotaDisplay()（サブスクリプションの週間クレジット
+    // 使い切り時のメッセージ整形）に Web Shell の翻訳関数を渡し、各言語で正しく整形されるか確認。
+    // vi.spyOn(Date, 'now') で現在時刻を固定し、リセットまでの残り時間（49 時間 = 2 日 1 時間）を
+    // 決定的にしている。finally で必ず元に戻す。
     'formats quota data through the %s catalog',
     (language, expected) => {
       const now = Date.parse('2026-11-04T00:00:00Z');
@@ -672,6 +762,7 @@ describe('web-shell i18n catalog', () => {
       '(2 records)',
     );
   });
+  // 【補足】ファイル冒頭 FOLLOWUP_SETTING_KEYS のコメント参照。EN に Web Shell 用の上書き文言があることを確認。
   it('keeps the follow-up suggestion setting copy overridden in EN', () => {
     const t = getTranslator('en');
     for (const key of FOLLOWUP_SETTING_KEYS) {
@@ -681,6 +772,8 @@ describe('web-shell i18n catalog', () => {
 
   // The daemon validates a saved voice only while Live Voice is on; the copy
   // must not promise an unconditional check, in either locale.
+  // （訳）デーモンが保存済みの音声（voice）を検証するのは Live Voice がオンのときだけなので、
+  // どちらの言語でも「常に検証する」と約束するような文言にしてはいけない。
   it('states the provider-validation condition on the voice hint', () => {
     expect(getTranslator('en')('settings.liveSetup.voiceHint')).toContain(
       'when Live Voice is on',
@@ -693,6 +786,8 @@ describe('web-shell i18n catalog', () => {
   it('carries the next-call hint in both locales', () => {
     // Content assertions, not just presence: a missing zh-CN entry falls
     // back to the EN copy, which a not-the-key check cannot catch.
+    // （訳）存在チェックではなく内容をチェックする。zh-CN が欠けると EN の文言に
+    // フォールバックし、「キーと違う」チェックでは検出できないため。
     expect(getTranslator('en')('settings.liveSetup.appliesNextCall')).toContain(
       'next call',
     );
@@ -703,6 +798,8 @@ describe('web-shell i18n catalog', () => {
 
   // The model hint points at the picker's custom entry by name; keep the two
   // strings in step in both locales.
+  // （訳）モデル欄のヒント文は、選択肢の「カスタム」項目を名前で指している。
+  // 両言語でこの 2 つの文字列を揃えておくこと。
   it('names the custom model entry in the model hint', () => {
     for (const language of ['en', 'zh-CN'] as const) {
       const t = getTranslator(language);
@@ -715,6 +812,10 @@ describe('web-shell i18n catalog', () => {
   // A locale outside the shipped union (the provider is typed, but the
   // runtime value is not checked) must resolve from the EN table: content
   // assertions, so a mutation of the EN entry itself is caught.
+  // （訳）対応言語のユニオン型に含まれない言語（型上は制限されているが実行時の値は検査されない）は
+  // EN の表から解決されなければならない。内容で比較するので EN 項目自体が改変されても検出できる。
+  // 【補足】`'fr' as unknown as WebShellLanguage` は型チェックを意図的にすり抜けて不正値を渡す書き方
+  // （Java の無理なキャストに近い）。外部入力が型どおりとは限らない状況を再現している。
   it('falls back to EN for a language outside the shipped union', () => {
     const t = getTranslator('fr' as unknown as WebShellLanguage);
     expect(t('managed.tasks.title')).toBe('Session tasks');
@@ -726,6 +827,11 @@ describe('web-shell i18n catalog', () => {
 
 // ru is a full shipped catalog. These pins guard the normalizer branches,
 // Goal pluralisation, and that chrome keys resolve from RU rather than EN.
+//
+// 日本語
+// ru は完全に同梱された（正式対応の）カタログ。ここでは言語名正規化の分岐、Goal 関連の
+// 複数形、画面の枠組み（chrome: ボタンやメニュー等）のキーが EN ではなく RU から解決されることを守る。
+// 【補足】ロシア語の複数形は 3 種類（1・21… / 2〜4・22… / 5〜20・11…）あり、英語の単複より複雑。
 describe('web-shell ru locale', () => {
   it.each([
     'scheduledTasks.delivery.configuredEndpointHint',
@@ -762,6 +868,7 @@ describe('web-shell ru locale', () => {
       'RU',
       ' RU-RU ',
       // Region-qualified Russian must not fall through to en.
+      // （訳）地域付きのロシア語タグ（ru-UA 等）も en に落ちてはいけない。
       'ru-UA',
       'ru-KZ',
       'ru-BY',
@@ -779,15 +886,19 @@ describe('web-shell ru locale', () => {
     expect(normalizeLanguage('zh-Hant')).toBe('zh-TW');
     expect(normalizeLanguage('zh-HK')).toBe('zh-TW');
     // Region- and script-qualified Traditional tags reach the same catalog.
+    // （訳）地域や文字体系（script）付きの繁体字タグも同じ zh-TW カタログに解決される。
     for (const value of ['zh-MO', 'zh-Hant-TW', 'zh-hk-x', 'zh-mo-x']) {
       expect(normalizeLanguage(value)).toBe('zh-TW');
     }
     // Unrelated locales still collapse to en (fr, ja, … are not shipped).
+    // （訳）無関係な言語は en にまとめられる（fr, ja 等は同梱していない）。
     expect(normalizeLanguage('fr-FR')).toBe('en');
     expect(normalizeLanguage('ja-JP')).toBe('en');
     expect(normalizeLanguage(undefined)).toBe('en');
   });
 
+  // 【補足】normalizeLanguage と違い、languageSettingToWebShellLanguage は未対応言語で
+  // en ではなく undefined を返す（デーモン設定が未対応なら Web Shell 側の選択を上書きしないため【推測】）。
   it('maps daemon language settings to ru, underscore and region forms included', () => {
     for (const value of [
       'ru',
@@ -815,6 +926,8 @@ describe('web-shell ru locale', () => {
   it('lists every shipped language in the /language error and usage copy', () => {
     // The /language gate, help and completions derive from WEB_SHELL_LANGUAGES;
     // the error/usage copy must carry the same set in every locale.
+    // （訳）/language コマンドの入力検査・ヘルプ・補完候補は WEB_SHELL_LANGUAGES から作られる。
+    // エラー文や使い方の文言も、全言語で同じ言語一覧を載せている必要がある。
     for (const language of WEB_SHELL_LANGUAGES) {
       const t = getTranslator(language);
       expect(t('language.invalid')).toContain('en, zh-CN, zh-TW, ru');
@@ -852,6 +965,7 @@ describe('web-shell ru locale', () => {
     expect(t('goal.turns', { count: 11 })).toBe('11 ходов');
     expect(t('goal.turns', { count: 21 })).toBe('21 ход');
     // The budget side pluralises on the budget, not the used count.
+    // （訳）「使用数 / 予算」の名詞の複数形は、使用数ではなく予算側の数で決まる。
     expect(t('goal.turnsOfBudget', { count: 1, budget: 1 })).toBe('1 / 1 ход');
     expect(t('goal.turnsOfBudget', { count: 1, budget: 2 })).toBe('1 / 2 хода');
     expect(t('goal.turnsOfBudget', { count: 3, budget: 11 })).toBe(
@@ -873,6 +987,8 @@ describe('web-shell ru locale', () => {
     // Plain numbers: production's abbreviated shape (>= 1000 → '1.2k')
     // coerces to NaN on both arms and would test the coercion, not the
     // operand.
+    // （訳）素の数値を使う。本番の省略表記（1000 以上は '1.2k'）を渡すと数値変換で両方とも NaN になり、
+    // どちらの値で複数形を決めているかではなく変換の挙動を試すことになってしまうため。
     expect(t('goal.tokensOfBudget', { used: 1, budget: 2 })).toBe(
       '1 / 2 токена',
     );
@@ -902,6 +1018,7 @@ describe('web-shell ru locale', () => {
       'не удалось связаться с 1 сессией — цели, которые они выполняли, отсутствуют в этом списке.',
     );
     // 21 ends in 1: the one-form (instrumental singular) must apply.
+    // （訳）21 は 1 で終わるので、単数形（造格単数）が使われなければならない。
     expect(t('goals.dropped', { count: 21 })).toBe(
       'не удалось связаться с 21 сессией — цели, которые они выполняли, отсутствуют в этом списке.',
     );
@@ -920,6 +1037,8 @@ describe('web-shell ru locale', () => {
     expect(t('goal.blocked')).not.toBe(en('goal.blocked'));
   });
 
+  // 【補足】設定項目の説明文をロシア語に訳しても、設定名・環境変数名・具体的な値など
+  // 重要な詳細が訳文に残っていることを確認する（訳で情報が欠落するのを防ぐ）。
   it.each([
     ['ui.disableWorkflowKeywordTrigger', ['workflow', 'ultracode', 'SDK']],
     ['privacy.usageStatisticsEnabled', ['обновление каталога models.dev']],
@@ -968,9 +1087,13 @@ describe('web-shell ru locale', () => {
       en('capacityChoice.capacity', { used: 1, limit: 2 }),
     );
     // Unknown in every catalog: the key itself, as in all locales.
+    // （訳）どのカタログにも無いキーは、全言語と同様にキーそのものを返す。
     expect(t('no.such.key')).toBe('no.such.key');
   });
 
+  // 【補足】transcript（会話記録の閲覧用）ビルドでは vite.lib.config.ts の差し替え設定により
+  // ロシア語カタログが空のスタブに置き換わる。スタブが同じ名前の export を持ち、中身が空であることを確認。
+  // export 名がずれると差し替え後にビルドが壊れるので名前も検証している。
   it('drops the Russian catalog from the transcript build', () => {
     expect(Object.keys(ruPart1Stub)).toEqual(['RU_PART1']);
     expect(Object.keys(ruPart2Stub)).toEqual(['RU_PART2']);
@@ -989,6 +1112,8 @@ describe('web-shell ru locale', () => {
   });
 });
 
+// 【補足】繁体字中国語（台湾）カタログのテスト。簡体字カタログ（zh-CN）を機械変換したものではなく、
+// 台湾で使う語彙（例: 文件 → 檔案）になっていること、簡体字専用の字形が混入していないことを確認する。
 describe('web-shell zh-TW locale', () => {
   it('uses Taiwan Traditional Chinese instead of the Simplified catalog', () => {
     const tw = getTranslator('zh-TW');
@@ -1019,6 +1144,7 @@ describe('web-shell zh-TW locale', () => {
       expect(languageSettingToWebShellLanguage(tag)).toBe('zh-CN');
     }
     // Script wins over region: zh-Hant-CN stays Traditional.
+    // （訳）地域より文字体系が優先される。zh-Hant-CN（中国本土の繁体字）は繁体字のまま。
     expect(normalizeLanguage('zh-Hant-CN')).toBe('zh-TW');
     expect(languageSettingToWebShellLanguage('zh-Hant-CN')).toBe('zh-TW');
   });
@@ -1035,6 +1161,8 @@ describe('web-shell zh-TW locale', () => {
     }
   });
 
+  // 【補足】SIMPLIFIED_ONLY_GLYPHS（client/test/zh-tw-glyphs.ts）は簡体字にしか現れない文字の正規表現。
+  // 関数値の項目は引数なしで呼んで文字列化してから検査する。
   it('carries no Simplified-only vocabulary in any entry', () => {
     for (const [key, value] of Object.entries(ZH_TW)) {
       const text = typeof value === 'function' ? value({}) : value;
@@ -1143,6 +1271,11 @@ describe('web-shell zh-TW locale', () => {
 // The catalog checks above pin named key lists, so newly added keys are not
 // swept automatically. The touch follow-up keys are pinned here across every
 // shipped catalog: a missing entry would silently fall back to EN in the UI.
+//
+// 日本語
+// 上のカタログチェックは名前付きのキー一覧を固定しているため、新しく追加したキーは自動では
+// 対象にならない。タッチ端末用のフォローアップ候補操作のキーはここで全言語分を固定する。
+// 項目が欠けると UI では静かに EN 表示になってしまうため。
 const TOUCH_FOLLOWUP_KEYS = [
   'composerMobile.acceptFollowup',
   'composerMobile.dismissFollowup',
@@ -1171,6 +1304,7 @@ const OUTPUT_LANGUAGE_GATE_KEYS = [
   'language.outputGoalBlocked',
 ] as const;
 
+// 【補足】出力言語の変更が拒否される場面（処理中・Goal 実行中）のメッセージが全言語にあることの確認。
 describe('output-language gate catalog parity', () => {
   it('carries both gate messages in every shipped catalog', () => {
     for (const key of OUTPUT_LANGUAGE_GATE_KEYS) {
@@ -1185,6 +1319,8 @@ describe('output-language gate catalog parity', () => {
   });
 });
 
+// 【補足】デーモン過負荷時にサイドバーへ出す帯のメッセージで、{ratio} 等のプレースホルダが
+// 実際の計測値に置き換わり、テンプレートのまま表示されないことを全言語で確認する。
 describe('overload strip messages interpolate their readings', () => {
   const vars = { ratio: '2.50', lag: 20, reason: 'cpu_load' };
 
@@ -1198,6 +1334,7 @@ describe('overload strip messages interpolate their readings', () => {
       expect(detail).toContain('cpu_load');
       if (language !== 'en') {
         // Parity: a dropped translation would silently render the EN template.
+        // （訳）パリティ確認。訳が欠けると静かに EN のテンプレートで表示されてしまう。
         expect(detail).not.toBe(
           getTranslator('en')('sidebar.overloadDetail', vars),
         );
@@ -1232,6 +1369,8 @@ const ARCHIVED_PANEL_KEYS = [
   'sidebar.archivedPaginationHint',
 ] as const;
 
+// 【補足】アーカイブ済み会話パネルの文言が全言語に揃っていること、zh-TW に簡体字が混ざらないこと、
+// transcript ビルド用スタブが空であることを確認する。
 describe('archived conversations catalog parity', () => {
   it('carries every archived conversations key in every shipped catalog and keeps transcript stub empty', () => {
     expect(archivedSessionsStub.ARCHIVED_SESSIONS_MESSAGES_EN).toEqual({});
@@ -1302,6 +1441,8 @@ const AUTOFIX_PR_ENTRY_KEYS = [
   'sidebar.prWatchesNeedsHuman',
 ] as const;
 
+// 【補足】PR の自動修正（autofix-pr: PR を監視してレビュー指摘や CI 失敗を自動で直す機能）の
+// 各入口（ボタン・ダイアログ・メニュー）の文言が全言語に揃っているかを確認する。
 describe('autofix-pr entry points catalog parity', () => {
   it('carries every autofix-pr entry point key in every shipped catalog without simplified-only glyphs in zh-TW', () => {
     const vars = { pr: 42, number: 42, count: 2, status: 'Watching' };

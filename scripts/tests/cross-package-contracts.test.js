@@ -10,8 +10,15 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: パッケージをまたいで共有される定数・型の「定義元は 1 か所」
+// 「利用側は定義元から import する」という契約（contract）を固定するテスト。
+// 同じ定数が複数パッケージにコピー定義されると、片方だけ値が変わって食い違う事故が起きるため、
+// git grep で定義箇所を数え、各利用ファイルの import 文を確認する。
+
 const root = join(dirname(fileURLToPath(import.meta.url)), '../..');
 
+// 【補足】`git grep -l -E <正規表現>` で packages 配下からパターンに一致するファイル一覧を返す。
+// --untracked で未コミットの新規ファイルも対象にする（新しく重複定義を足した場合も検出するため）。
 function definitionFiles(pattern) {
   return execFileSync(
     'git',
@@ -23,6 +30,9 @@ function definitionFiles(pattern) {
     .filter(Boolean);
 }
 
+// 【補足】各シンボルの定義パターンと、唯一の定義元（owner）であるべきファイル。
+// LIVE_TASK_TOOL_NAMES / LiveTaskToolName は ACP ブリッジのライブタスク用ツール名、
+// MAX_SUB_SESSION_* はサブセッション作成ツールに渡すプロンプト/ワークスペース文字数の上限。
 const definitions = [
   {
     symbol: 'LIVE_TASK_TOOL_NAMES',
@@ -53,6 +63,8 @@ it.each(definitions)('$symbol has one owner', ({ pattern, owner }) => {
   expect(definitionFiles(pattern)).toEqual([owner]);
 });
 
+// 【補足】[シンボル, 利用側ファイル, import 元] の組。利用側が定義元（またはその公開サブパス）
+// から import していることを確認する。
 const imports = [
   [
     'LIVE_TASK_TOOL_NAMES',
@@ -111,6 +123,9 @@ const imports = [
   ],
 ];
 
+// 【補足】ファイルから行コメントを除去し、import 文（`import ... ;`）を抜き出して、
+// シンボル名と `from '<source>'` の両方を含む文があるかを調べる。
+// source は正規表現の特殊文字をエスケープしてから埋め込んでいる。
 it.each(imports)('%s is imported by %s', (symbol, path, source) => {
   const text = readFileSync(join(root, path), 'utf8');
   const escapedSource = source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -125,6 +140,8 @@ it.each(imports)('%s is imported by %s', (symbol, path, source) => {
   ).toBe(true);
 });
 
+// 【補足】名前が似た 2 関数の定義場所を固定: ロケール（言語）解決用は core、
+// プロンプトに埋め込む前の無害化（sanitize）用は cli。混同して片方に寄せないための確認。
 it('distinguishes locale resolution from prompt sanitization', () => {
   expect(
     definitionFiles('^export function getExtensionDisplayName[(]'),
@@ -134,6 +151,10 @@ it('distinguishes locale resolution from prompt sanitization', () => {
   ).toEqual(['packages/cli/src/utils/extension-mention.ts']);
 });
 
+// 【補足】core の `./subagentRuntime` サブパス公開（package.json の exports）と、
+// 実体ファイル（バレル = 再エクスポート用ファイル）、cli 側のテスト用エイリアス（vitest.config.ts）と
+// TypeScript のパス設定（tsconfig.json）の 4 か所が揃っていることを確認する。
+// どれか 1 つでも欠けると、ビルド・型チェック・テストのいずれかで解決に失敗する。
 it('publishes the external subagent runtime through its declared subpath', () => {
   const pkg = JSON.parse(
     readFileSync(join(root, 'packages/core/package.json'), 'utf8'),

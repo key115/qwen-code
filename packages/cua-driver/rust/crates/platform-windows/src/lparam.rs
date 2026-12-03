@@ -48,6 +48,13 @@
 //! 値に完全に戻る。以下のテストはこの性質を固定し、将来、暗黙の `i16` 幅への
 //! 切り詰めを外して直接 `x as u32` にするなどの変更が再び誤りを生めば検出する。
 
+// 【補足】このファイルの役割: バックグラウンドクリック（PostMessage で WM_LBUTTONDOWN などを
+// 対象ウィンドウへ直接送る方式）で使う LPARAM の値を、座標 (x, y) から組み立てる。
+// 主な呼び出し元は input/mouse.rs の make_lparam()（PostMessage 用の LPARAM を作る関数）。
+// LPARAM は Win32 のメッセージに付随する「ポインタ幅の汎用整数」で、マウス系メッセージでは
+// 32 ビットを 16 ビットずつに分けて x と y を入れる。Win32 に依存しない計算だけをここに分離し、
+// macOS/Linux の CI でも cargo test で検証できるようにしている。
+
 /// Pack a `(x, y)` coordinate pair into the 32-bit `LPARAM` payload used by
 /// every `WM_MOUSE*` and `WM_*BUTTON*` message: `x` in the low 16 bits,
 /// `y` in the high 16 bits, each truncated to `i16` width.
@@ -81,6 +88,10 @@
 /// 収まるクライアント座標なので実用上は `i16` に収まる。ここで明示的に範囲を検査すれば、
 /// 将来幅 32k ピクセル超の仮想デスクトップの画面座標を直接渡しても即座に検出できる。
 #[inline]
+// 【補足】具体例: pack_xy(-39, 383) の場合、x=-39 の i16 ビット列は 0xFFD9、y=383 は 0x017F なので
+// 結果は 0x017F_FFD9 になる。受信側は下位 0xFFD9 を short として読み -39 に戻す。
+// Rust の `Result<T, E>` は「成功値 T か エラー E のどちらか」を表す型で、Java の検査例外の代わりに
+// 戻り値でエラーを返す仕組み。
 pub fn pack_xy(x: i32, y: i32) -> Result<u32, LParamPackError> {
     if !fits_in_i16(x) {
         return Err(LParamPackError::XOutOfRange(x));
@@ -114,6 +125,8 @@ pub enum LParamPackError {
     YOutOfRange(i32),
 }
 
+// 【補足】Display は Java の toString() に相当し、エラーをログに出すときの文言を決める。
+// 下の `impl std::error::Error` は「標準のエラー型として扱える」ことを宣言するだけの空実装。
 impl core::fmt::Display for LParamPackError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -133,6 +146,7 @@ impl core::fmt::Display for LParamPackError {
 
 impl std::error::Error for LParamPackError {}
 
+// 【補足】v が i16 の範囲 [-32768, 32767] に収まるかを判定する補助関数。
 #[inline]
 fn fits_in_i16(v: i32) -> bool {
     (i16::MIN as i32..=i16::MAX as i32).contains(&v)
@@ -159,6 +173,9 @@ pub fn unpack_y(lp: u32) -> i32 {
     ((lp >> 16) & 0xFFFF) as i16 as i32
 }
 
+// 【補足】単体テスト群。issue #1979（マルチモニターで負の座標を持つウィンドウへのクリックが
+// 別モニターに届いた不具合）を受けて、LPARAM への詰め込みと復元が符号を壊さないことを固定する。
+// 境界値、範囲外エラー、単調性、報告されたシナリオの再現をそれぞれ別テストで確認している。
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/model` スラッシュコマンド（modelCommand.ts）の単体テスト。
+// `/model` は 1 つのコマンドで複数の「モデル枠」を扱う:
+//   - メインモデル: 引数なし → 選択ダイアログ、`<model-id>` → 即時切り替え（Config.switchModel + 設定保存）
+//   - `<model-id> <prompt>`: 切り替えずに 1 ターンだけ別モデルで実行（submit_prompt + modelOverride）
+//   - --fast / --voice / --vision（+ --timeout）/ --compaction / --image: 補助モデルの設定
+//   - --project / --global: 保存先スコープ（workspace / user 設定）の指定
+// テストは主に次の観点を検証する:
+//   1. 正しい Config メソッド・設定キーに、正しい値（authType 付きセレクタや baseUrl ピン留めを含む）で書き込むこと
+//   2. 検証に失敗したら Config も設定ファイルも変更しないこと（中途半端な状態を残さない）
+//   3. 非対話モードではダイアログを開かず、現在値をテキストで返すこと（URL 内の認証情報は伏せる）
+//   4. 各モデル枠の用途に合わないモデル（fastOnly / voiceOnly / imageOnly など）を拒否すること
+// Config・LoadedSettings は各テストで必要なメソッドだけを vi.fn() で用意した部分モックを使う
+// （`as unknown as Config` は部分オブジェクトを Config 型として扱うための二段キャスト）。
+// 【補足】モデルの「セレクタ」表記: `id`、`authType:id`（例 openai:qwen-vl-max）、`id(authType)`（例 gpt-4(openai)）があり、
+// 同じ id が複数エンドポイントにある場合は `authType:id\0baseUrl`（NUL 文字区切り）で特定のエンドポイントに「ピン留め」して保存する。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { modelCommand, isPickerOnlyModelInvocation } from './modelCommand.js';
 import { type CommandContext } from './types.js';
@@ -19,6 +34,8 @@ import { buildAcpModelOptions } from '../../utils/acpModelUtils.js';
 import { SubscriptionOAuthError } from '@qwen-code/qwen-code-core/qwen/subscription-oauth-client.js';
 
 // Helper function to create a mock config
+// モック Config を作るヘルパー関数。
+// 【補足】getContentGeneratorConfig は現在のモデル・認証方式（authType）を返す。null は「コンテンツ生成器が未初期化」を表す。
 function createMockConfig(
   contentGeneratorConfig: ContentGeneratorConfig | null,
 ): Partial<Config> {
@@ -28,6 +45,8 @@ function createMockConfig(
   };
 }
 
+// 【補足】モック LoadedSettings（設定ファイル群）を作るヘルパー。setValue は設定保存の呼び出しを検証するためのスパイ。
+// 既定は isTrusted: false（未信頼ワークスペース）なので、保存先は通常 User スコープになる。
 function createMockSettings(setValue = vi.fn()): Partial<LoadedSettings> {
   return {
     merged: {},
@@ -46,6 +65,7 @@ describe('modelCommand', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】コマンド名と、補完候補に表示される説明文（全フラグの使い方を含む）が変わっていないこと。
   it('should have the correct name and description', () => {
     expect(modelCommand.name).toBe('model');
     expect(modelCommand.description).toBe(
@@ -53,6 +73,9 @@ describe('modelCommand', () => {
     );
   });
 
+  // 【補足】引数補完（completion）の確認。チャットにも画像生成にも使える「兼用」モデルは
+  // メインモデルの候補にも --image の候補にも出ること。--image では画像専用（imageOnly）や
+  // vision 専用でも画像生成可能なモデルも候補に含まれる（getAllConfiguredModels: 全認証方式の設定済みモデル）。
   it('should complete dual-role models in main and image modes', async () => {
     mockContext.services.config = {
       getAvailableModels: vi.fn().mockReturnValue([
@@ -96,6 +119,8 @@ describe('modelCommand', () => {
     ]);
   });
 
+  // 【補足】兼用モデルが --fast / --voice / --vision / --compaction の補完候補から除外されないこと。
+  // it.each は同じテストを引数違いで繰り返す機能で、テスト名の %s にフラグ名が入る。
   it.each(['fast', 'voice', 'vision', 'compaction'] as const)(
     'should keep dual-role models eligible for --%s completion',
     async (mode) => {
@@ -118,6 +143,8 @@ describe('modelCommand', () => {
     },
   );
 
+  // 【補足】--compaction の補完では、特定用途専用のモデル（voiceOnly / imageOnly / visionOnly / fastOnly）を除外し、
+  // 汎用のチャットモデルだけを候補にすること（チャット圧縮には通常の文章生成能力が必要なため）。
   it('should complete compaction-eligible models for --compaction flag', async () => {
     mockContext.services.config = {
       getAvailableModels: vi.fn().mockReturnValue([
@@ -156,6 +183,7 @@ describe('modelCommand', () => {
     expect(result).toEqual(['qwen-max']);
   });
 
+  // 【補足】Config がまだない（起動途中など）ときはエラーメッセージを返すこと。
   it('should return error when config is not available', async () => {
     mockContext.services.config = null;
 
@@ -168,6 +196,8 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】コンテンツ生成器が未初期化（認証前など）でも、引数なしならモデル選択ダイアログを開けること。
+  // ダイアログからモデルを選ぶことで復旧できるようにするため。
   it('opens the model picker without an initialized content generator', async () => {
     const mockConfig = createMockConfig(null);
     mockContext.services.config = mockConfig as Config;
@@ -180,6 +210,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】authType が消えた（認証が解除された）状態でもダイアログを開けること。
   it('opens the model picker after the active authentication was cleared', async () => {
     const mockConfig = createMockConfig({
       model: 'test-model',
@@ -195,6 +226,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】以下 4 件: 認証方式（QWEN_OAUTH / USE_OPENAI / その他 / 未定義）に関わらず、引数なしならダイアログを返すこと。
   it('should return dialog action for QWEN_OAUTH auth type', async () => {
     const mockConfig = createMockConfig({
       model: 'test-model',
@@ -255,6 +287,9 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】アクティブな認証がない状態でも、`id(authType)` で明示的に認証方式を指定すれば切り替えられること。
+  // switchModel に initializeIfNeeded: true（必要なら生成器を初期化する）が渡ることを確認する。
+  // テスト名の %j は引数を JSON 形式で埋め込む指定。
   it.each([null, { model: '' }])(
     'switches an explicitly qualified provider without active auth (%j)',
     async (generationConfig) => {
@@ -282,6 +317,8 @@ describe('modelCommand', () => {
     },
   );
 
+  // 【補足】OAuth 系（qwen-oauth）を明示指定した場合は、requireCachedCredentials: true も渡すこと。
+  // コマンド実行中にブラウザ認証フローを勝手に始めず、保存済みの認証情報があるときだけ切り替えるため。
   it('requires cached credentials for an explicit OAuth selection without active auth', async () => {
     const switchModel = vi.fn().mockResolvedValue(undefined);
     mockContext.services.config = {
@@ -303,6 +340,8 @@ describe('modelCommand', () => {
     );
   });
 
+  // 【補足】対話モードで `/model qwen-max` → switchModel で切り替え、設定 model.name に保存すること。
+  // 対話モード（TUI）では ACP 用のセッションモデル記録（recordSessionModel）は呼ばれない。
   it('should switch a dual-role model directly in interactive mode', async () => {
     const setValue = vi.fn();
     const switchModel = vi.fn().mockResolvedValue(undefined);
@@ -344,6 +383,9 @@ describe('modelCommand', () => {
     // `/model <id>` is an id-only switch, so any baseUrl disambiguator left by
     // a previous model-picker selection must be cleared (empty-string tombstone)
     // to avoid resolving to a different provider on next launch.
+    // `/model <id>` は id だけを指定する切り替えなので、以前のモデル選択ダイアログで残された
+    // baseUrl の識別子（disambiguator）は消さなければならない（空文字列を「墓標（tombstone）」として書く）。
+    // そうしないと、次回起動時に別のプロバイダーへ解決されてしまう。
     expect(setValue).toHaveBeenCalledWith(
       expect.any(String),
       'model.baseUrl',
@@ -357,6 +399,9 @@ describe('modelCommand', () => {
     expect(recordSessionModel).not.toHaveBeenCalled();
   });
 
+  // 【補足】ACP モード（IDE などの外部クライアントから操作されるモード）では、切り替えの「後で」
+  // セッションのモデルを記録すること（recordSessionModel）。invocationCallOrder で呼び出し順を比較している。
+  // switchModel のモック実装で currentModel を書き換え、切り替え後の値が記録されることも確かめる。
   it('records the session model in ACP mode after switching', async () => {
     const setValue = vi.fn();
     let currentModel = 'old-model';
@@ -400,6 +445,8 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】executionPolicy.persistModelSelection が false のセッション（独立したセッション用のポリシー）では、
+  // 切り替えはするが設定ファイルには保存しない（setValue を呼ばない）こと。
   it('switches the standalone session model without persisting defaults', async () => {
     const setValue = vi.fn();
     const switchModel = vi.fn().mockResolvedValue(undefined);
@@ -442,6 +489,8 @@ describe('modelCommand', () => {
     expect(setValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じポリシー下では、保存先指定（--project）や補助モデル指定（--fast）はエラーにし、
+  // 何も変更しない（switchModel / setFastModel / setValue のどれも呼ばない）こと。
   it('rejects standalone model scope and auxiliary selectors before mutation', async () => {
     const setValue = vi.fn();
     const switchModel = vi.fn();
@@ -478,6 +527,8 @@ describe('modelCommand', () => {
     expect(setValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】`/model qwen-max explain this code` → モデルを切り替えず、そのプロンプトだけを qwen-max で実行する
+  // submit_prompt（modelOverride: 'qwen-max'）を返すこと。
   it('runs a trailing prompt on the given model inline without switching or persisting', async () => {
     const setValue = vi.fn();
     const switchModel = vi.fn().mockResolvedValue(undefined);
@@ -508,6 +559,7 @@ describe('modelCommand', () => {
     );
 
     // Inline override is per-turn: no session switch, no persistence.
+    // インラインの上書きはそのターン限り: セッションの切り替えも保存もしない。
     expect(switchModel).not.toHaveBeenCalled();
     expect(setValue).not.toHaveBeenCalled();
     expect(result).toEqual({
@@ -517,6 +569,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】インライン実行でも、存在しないモデル id はエラーにすること。
   it('rejects an inline prompt when the model id is not available', async () => {
     const switchModel = vi.fn();
     mockContext = createMockCommandContext({
@@ -547,6 +600,8 @@ describe('modelCommand', () => {
     expect(result).toMatchObject({ type: 'message', messageType: 'error' });
   });
 
+  // 【補足】インライン実行は現在のプロバイダー（認証方式）内のモデルに限る。別プロバイダー指定はエラーにする
+  // （1 ターンだけ別の認証情報・エンドポイントに切り替える仕組みは無いため）。
   it('rejects an inline prompt that targets a different provider', async () => {
     const switchModel = vi.fn();
     mockContext = createMockCommandContext({
@@ -583,6 +638,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】認証方式も id も同じでも、エンドポイント（baseUrl）や API キーの環境変数が違えば別プロバイダー扱いでエラーにすること。
   it('rejects an inline prompt whose model belongs to a same-auth-type provider with a different endpoint/credentials', async () => {
     const switchModel = vi.fn();
     mockContext = createMockCommandContext({
@@ -594,6 +650,7 @@ describe('modelCommand', () => {
       services: {
         config: {
           // Active provider: one OpenAI-compatible endpoint/credential.
+          // 現在のプロバイダー: OpenAI 互換のエンドポイント・認証情報の 1 組。
           getContentGeneratorConfig: vi.fn().mockReturnValue({
             model: 'shared-id',
             authType: AuthType.USE_OPENAI,
@@ -602,6 +659,7 @@ describe('modelCommand', () => {
           }),
           switchModel,
           // Same id + auth type, but a different provider's endpoint/credential.
+          // id と認証方式は同じだが、別プロバイダーのエンドポイント・認証情報。
           getAvailableModelsForAuthType: vi.fn().mockReturnValue([
             {
               id: 'shared-id',
@@ -626,6 +684,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】エンドポイントと認証情報が現在のプロバイダーと一致すれば、インライン実行を許可すること。
   it('runs an inline prompt when the model matches the active provider endpoint/credentials', async () => {
     const switchModel = vi.fn();
     mockContext = createMockCommandContext({
@@ -670,6 +729,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】ACP モードにはターン単位でモデルを上書きする仕組みがないため、インライン実行はエラーにすること。
   it('rejects an inline prompt in ACP mode (no per-turn override pipeline)', async () => {
     const switchModel = vi.fn();
     mockContext = createMockCommandContext({
@@ -703,6 +763,7 @@ describe('modelCommand', () => {
     expect(result).toMatchObject({ type: 'message', messageType: 'error' });
   });
 
+  // 【補足】存在しないモデルへの直接切り替えは、切り替えも保存もせず、設定方法を含むエラーメッセージを返すこと。
   it('should not persist the model when direct model validation fails', async () => {
     const setValue = vi.fn();
     const switchModel = vi.fn();
@@ -739,6 +800,8 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】検証は通ったが switchModel 自体が失敗した場合、例外をそのまま投げ、設定は保存しないこと
+  // （保存してしまうと、次回起動時に動かないモデルが選ばれた状態になる）。
   it('should not persist the model when direct model switching fails after validation', async () => {
     const setValue = vi.fn();
     const switchError = new Error('Refresh failed');
@@ -774,6 +837,7 @@ describe('modelCommand', () => {
     expect(setValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】エラーメッセージに、その認証方式で使えるモデル一覧と設定方法（settings.modelProviders、/auth）を含めること。
   it('should explain how to configure models when direct switching fails', async () => {
     const setValue = vi.fn();
     const switchModel = vi.fn();
@@ -815,6 +879,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】その認証方式にモデルが 1 つも設定されていない場合は、「設定されていない」旨を案内すること。
   it('should explain when no models are configured for direct switching', async () => {
     const setValue = vi.fn();
     const switchModel = vi
@@ -854,6 +919,8 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】`gpt-4(openai)` のように認証方式付きで指定すると、その認証方式で switchModel し、
+  // 選択中の認証方式（security.auth.selectedType）とモデル名の両方を保存すること。
   it('should switch provider-qualified models through switchModel', async () => {
     const setValue = vi.fn();
     const switchModel = vi.fn().mockResolvedValue(undefined);
@@ -904,6 +971,8 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】--fast（プロンプト候補などに使う軽量モデル）は、メインと別の認証方式のモデルでも設定できること
+  // （getAllConfiguredModels で全認証方式から探す）。設定 fastModel と Config.setFastModel の両方を更新する。
   it('should set fast models configured under another auth type', async () => {
     const setValue = vi.fn();
     const setFastModel = vi.fn();
@@ -955,6 +1024,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】`openai:deepseek-v4-flash` のような認証方式付きセレクタは、その形のまま保存すること。
   it('should set authType-qualified fast model selectors', async () => {
     const setValue = vi.fn();
     const setFastModel = vi.fn();
@@ -1009,6 +1079,9 @@ describe('modelCommand', () => {
     ['--project', SettingScope.Workspace],
     ['--global', SettingScope.User],
   ] as const)(
+    // 【補足】ACP クライアントが提示したモデル選択肢（同じ id 'shared' で baseUrl が違う 2 行）のルート ID で --fast を指定すると、
+    // その行のエンドポイントにピン留めしたセレクタ（`openai:shared\0<baseUrl>`）を指定スコープに保存し、実行中の設定も更新すること。
+    // 結果メッセージに baseUrl 内の認証情報（user:secret や token=value）が漏れないことも確認する。
     'pins an ACP fast-model row at %s and updates the live runtime',
     async (flag, scope) => {
       const privateUrl = 'https://user:secret@second.example/v1?token=value';
@@ -1056,6 +1129,7 @@ describe('modelCommand', () => {
     },
   );
 
+  // 【補足】既に存在しない（古い）ACP ルート ID はエラーにし、保存しないこと。
   it('rejects a stale fast ACP route without persisting it', async () => {
     const setValue = vi.fn();
     const setFastModel = vi.fn();
@@ -1081,6 +1155,9 @@ describe('modelCommand', () => {
     expect(setFastModel).not.toHaveBeenCalled();
   });
 
+  // 【補足】画面に表示されたセレクタ（ピン留めの baseUrl 部分を除いた形）をそのまま入力し直しても、
+  // 既存のエンドポイントのピン留めを維持すること。同じ id のモデルが 2 つ（使い切ったプラン / 無料枠）ある状況で、
+  // ピンが外れると最初の同 id エントリ（使い切った方）に結び付いてしまう不具合（#12760）の回帰テスト。
   it('keeps the live endpoint pin when --fast re-enters the displayed selector (#12760)', async () => {
     const setValue = vi.fn();
     const setFastModel = vi.fn();
@@ -1127,6 +1204,7 @@ describe('modelCommand', () => {
 
     // The bare re-entry must not overwrite the pin and rebind the first
     // same-id entry.
+    // 裸のセレクタで入力し直しても、ピン留めを上書きして最初の同 id エントリに結び付け直してはならない。
     expect(setValue).not.toHaveBeenCalledWith(
       expect.any(String),
       'fastModel',
@@ -1145,6 +1223,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】どの認証方式にもない --fast モデルはエラーにし、設定済みモデル一覧を案内すること。
   it('should reject unavailable fast models across all auth types', async () => {
     const setValue = vi.fn();
     const setFastModel = vi.fn();
@@ -1190,6 +1269,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】認証方式付きで指定された場合は、その認証方式のモデル一覧で案内すること。
   it('should reject unavailable authType-qualified fast models', async () => {
     const setValue = vi.fn();
     const setFastModel = vi.fn();
@@ -1233,6 +1313,8 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】--vision は vision bridge（テキスト専用のメインモデルの代わりに画像を読み取って文字にするモデル）の設定。
+  // 認証方式と baseUrl を付けた完全なセレクタ（`openai:qwen-vl-max\0https://...`）で保存すること。
   it('should set the vision bridge model', async () => {
     const setValue = vi.fn();
     const setVisionModel = vi.fn();
@@ -1283,6 +1365,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】同じ認証方式に同じ id のモデルが複数エンドポイントある場合は、どれか分からないのでエラーにすること。
   it('rejects ambiguous same-provider vision model endpoints', async () => {
     const setValue = vi.fn();
     const setVisionModel = vi.fn();
@@ -1332,6 +1415,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】別々の認証方式に同じ id がある場合は、`openai:qwen-vl-max` のような認証方式付きの指定方法を提案すること。
   it('suggests an auth-qualified selector for cross-provider vision ambiguity', async () => {
     const setValue = vi.fn();
     const setVisionModel = vi.fn();
@@ -1407,6 +1491,8 @@ describe('modelCommand', () => {
           ),
           // The pinned model lives on a different provider than the primary, so
           // the set-time primary guard (config.isCurrentPrimaryModel) never fires.
+          // ピン留めするモデルはメインとは別のプロバイダーにあるので、設定時のメインモデル判定
+          // （config.isCurrentPrimaryModel）は発動しない。
           isCurrentPrimaryModel: (m: { id: string }) =>
             m.id === 'claude-opus-4-7',
           setVisionModel,
@@ -1437,6 +1523,8 @@ describe('modelCommand', () => {
     // `openai:` is a known authType with no model id — resolveModelId throws.
     // The --vision handler's try/catch must turn that into an error result
     // instead of letting the exception escape or persisting a half-baked pin.
+    // `openai:` は既知の認証方式だがモデル id がない — resolveModelId が例外を投げる。
+    // --vision の処理の try/catch は、例外を外に漏らしたり中途半端なピン留めを保存したりせず、エラー結果に変換しなければならない。
     const setValue = vi.fn();
     const setVisionModel = vi.fn();
     mockContext = createMockCommandContext({
@@ -1466,6 +1554,8 @@ describe('modelCommand', () => {
     expect(msg.messageType).toBe('error');
   });
 
+  // 【補足】画像入力に対応しているか分からないモデルでも設定自体は受け付けるが、確認メッセージで警告すること
+  // （モデル情報が不完全なだけで実際は対応している可能性もあるため、拒否まではしない）。
   it('still sets a non-image-capable vision model but warns', async () => {
     const setValue = vi.fn();
     const setVisionModel = vi.fn();
@@ -1478,11 +1568,13 @@ describe('modelCommand', () => {
       services: {
         config: {
           // Primary differs from the pinned model so the guard doesn't fire.
+          // メインモデルはピン留めするモデルと別なので、メインモデル判定は発動しない。
           getContentGeneratorConfig: vi.fn().mockReturnValue({
             model: 'qwen-plus',
             authType: AuthType.USE_OPENAI,
           }),
           // qwen3.7-max is text-only (no modalities / isVision) → bridge can't use it.
+          // qwen3.7-max はテキスト専用（modalities / isVision なし）→ bridge としては使えない。
           getAllConfiguredModels: vi.fn().mockReturnValue([
             {
               id: 'qwen3.7-max',
@@ -1503,6 +1595,7 @@ describe('modelCommand', () => {
     );
 
     // The pin is still honored...
+    // ピン留め自体は受け付ける…
     expect(setValue).toHaveBeenCalledWith(
       expect.any(String),
       'visionModel',
@@ -1510,12 +1603,14 @@ describe('modelCommand', () => {
     );
     expect(setVisionModel).toHaveBeenCalledWith('openai:qwen3.7-max');
     // ...but the confirmation warns it isn't image-capable.
+    // …が、確認メッセージで画像対応でないことを警告する。
     const msg = result as { messageType: string; content: string };
     expect(msg.messageType).toBe('info');
     expect(msg.content).toContain('Vision Model: qwen3.7-max');
     expect(msg.content).toMatch(/not a known image-capable model/i);
   });
 
+  // 【補足】現在のメインモデルを vision bridge に指定するのはエラーにすること。
   it('rejects pinning the current primary model as the vision bridge', async () => {
     const setValue = vi.fn();
     const setVisionModel = vi.fn();
@@ -1540,6 +1635,8 @@ describe('modelCommand', () => {
           ]),
           // qwen-plus IS the current primary, so it can't double as the vision
           // bridge — the runtime guard would silently ignore the pin.
+          // qwen-plus は現在のメインモデルそのものなので、vision bridge を兼ねることはできない
+          // — 実行時のガードがそのピン留めを黙って無視してしまう（だから設定時点で拒否する）。
           isCurrentPrimaryModel: (m: { id: string }) => m.id === 'qwen-plus',
           setVisionModel,
         },
@@ -1559,6 +1656,7 @@ describe('modelCommand', () => {
     expect(setValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】どの認証方式にもない --vision モデルはエラーにし、設定方法を案内すること。
   it('should reject unavailable vision models across all auth types', async () => {
     const setValue = vi.fn();
     const setVisionModel = vi.fn();
@@ -1607,6 +1705,8 @@ describe('modelCommand', () => {
   it('should reject an authType-qualified vision model missing from that provider', async () => {
     // Exercises the `selector.authType` branch: a qualified id absent from that
     // provider's list reports the per-authType message, not the all-providers one.
+    // `selector.authType` の分岐を通す: 認証方式付きの id がそのプロバイダーの一覧にない場合、
+    // 全プロバイダー向けではなく、その認証方式向けのメッセージを報告する。
     const setValue = vi.fn();
     const setVisionModel = vi.fn();
     mockContext = createMockCommandContext({
@@ -1651,6 +1751,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】対話モードで `--vision` だけなら vision モデル選択ダイアログを開くこと。
   it('should open the vision model dialog for /model --vision in interactive mode', async () => {
     const mockConfig = createMockConfig({
       model: 'qwen-plus',
@@ -1666,6 +1767,8 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】非対話モードでは、現在の vision モデル（NUL 区切りの baseUrl は括弧書きで表示）と
+  // vision bridge のタイムアウト（既定 30 秒）、変更方法をテキストで返すこと。
   it('should return current vision model outside interactive mode', async () => {
     mockContext = createMockCommandContext({
       executionMode: 'non_interactive',
@@ -1694,6 +1797,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】baseUrl に含まれるユーザー情報（user:sk-secret@ のような認証情報）は表示時に伏せること（秘密情報の漏洩防止）。
   it('should redact userinfo from the vision model baseUrl in non-interactive readback', async () => {
     mockContext = createMockCommandContext({
       executionMode: 'non_interactive',
@@ -1723,6 +1827,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】--image の現在値表示でも同様に、baseUrl の認証情報を伏せること。
   it('should redact userinfo from the image model baseUrl in non-interactive readback', async () => {
     mockContext = createMockCommandContext({
       executionMode: 'non_interactive',
@@ -1751,6 +1856,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】設定値が壊れている（id が空で NUL + baseUrl だけ）場合、それを隠さずに NUL を `\0` と見える形で表示すること。
   it('should show a malformed vision model setting without hiding the empty selector', async () => {
     mockContext = createMockCommandContext({
       executionMode: 'non_interactive',
@@ -1779,7 +1885,13 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】--vision と --timeout の組み合わせ（vision bridge が画像を読み取る処理のタイムアウト設定）を検証する。
   describe('--vision --timeout', () => {
+    // 【補足】タイムアウト系テスト用のコンテキストを作るヘルパー。
+    // - runtimeTimeoutMs: 実行中の Config が持つタイムアウト（setVisionBridgeTimeoutMs で更新される状態付きモック）
+    // - setTopLevelValues: 複数の設定キーを 1 回でまとめて保存するメソッドのスパイ
+    // - higherPriorityTimeoutMs: より優先度の高い設定（例: workspace 設定）が別の値を持っている状況を表す。
+    //   指定すると、保存後の統合済み設定（merged）がその値のままになり、保存しても実効値が変わらない状況を再現する。
     function timeoutContext(
       overrides: {
         executionMode?: CommandContext['executionMode'];
@@ -1846,6 +1958,8 @@ describe('modelCommand', () => {
       ['--vision --timeout 1500ms', 1_500, '1500ms'],
       ['--timeout 120 --vision', 120_000, '120s'],
     ])(
+      // 【補足】秒（60 / 60s）・ミリ秒（90000ms）の各表記と、フラグの順序違いを受け付け、
+      // モデルは変えずにタイムアウトだけを User スコープに保存・反映すること（ダイアログは開かない）。
       '%j sets only the timeout without opening the picker',
       async (args, timeoutMs, shown) => {
         const {
@@ -1871,6 +1985,7 @@ describe('modelCommand', () => {
       },
     );
 
+    // 【補足】--global を付けると User スコープに保存し、メッセージに (global) と付くこと。
     it('persists the timeout to the requested scope', async () => {
       const { context, setTopLevelValues } = timeoutContext();
 
@@ -1888,6 +2003,8 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】モデルとタイムアウトを同時に指定すると、setValue を個別に呼ばず setTopLevelValues で 1 回にまとめて保存すること
+    // （片方だけ保存されて片方が失敗する、という中途半端な状態を避けるため）。
     it('sets the vision model and the timeout together', async () => {
       const {
         context,
@@ -1927,6 +2044,8 @@ describe('modelCommand', () => {
         'Vision Model: qwen-vl-max\n',
       ],
     ])(
+      // 【補足】より優先度の高い設定が 30 秒を持っている場合、保存はするが実効値は 30 秒のままなので、
+      // 実行中の Config にも 30 秒を反映し、その旨をメッセージで説明すること。
       'keeps the effective higher-priority timeout for %j',
       async (args, writes, prefix) => {
         const { context, setTopLevelValues, setVisionBridgeTimeoutMs } =
@@ -1950,6 +2069,7 @@ describe('modelCommand', () => {
     );
 
     it.each(['--vision --timeout 45', '--vision qwen-vl-max --timeout 45'])(
+      // 【補足】設定の保存に失敗したら例外を投げ、実行中のモデルもタイムアウトも変更しないこと（保存 → 反映の順）。
       'leaves the active model and timeout alone when saving %j fails',
       async (args) => {
         const {
@@ -1973,6 +2093,7 @@ describe('modelCommand', () => {
       },
     );
 
+    // 【補足】同時に指定した vision モデルが拒否された場合、タイムアウトも保存しないこと。
     it('does not write the timeout when the vision model is rejected', async () => {
       const { context, setValue, setTopLevelValues, setVisionBridgeTimeoutMs } =
         timeoutContext();
@@ -1988,6 +2109,8 @@ describe('modelCommand', () => {
       expect(setVisionBridgeTimeoutMs).not.toHaveBeenCalled();
     });
 
+    // 【補足】値なし・数字以外・0・小数・分単位（60m）・上限超過（2147484 秒 = setTimeout の上限 2^31-1 ミリ秒を超える）・負数は、
+    // 何も書き込まずにエラーにすること。
     it.each([
       ['--vision --timeout', ''],
       ['--vision --timeout --global', ''],
@@ -2020,6 +2143,7 @@ describe('modelCommand', () => {
     });
 
     it.each(['--timeout 60', '--fast --timeout 60', '--global --timeout 60'])(
+      // 【補足】--timeout は --vision 専用。他のフラグと組み合わせたらエラーにすること。
       'rejects %j without --vision',
       async (args) => {
         const { context, setValue, setTopLevelValues } = timeoutContext();
@@ -2036,6 +2160,7 @@ describe('modelCommand', () => {
       },
     );
 
+    // 【補足】インラインプロンプトの本文中の `--timeout 60` はフラグとして解釈せず、プロンプトの一部として送ること。
     it('keeps a literal --timeout inside an inline prompt', async () => {
       mockContext = createMockCommandContext({
         services: {
@@ -2064,6 +2189,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】非対話モードの `--vision` 表示に、現在の実効タイムアウト（45 秒）が含まれること。
     it('reports the current timeout outside interactive mode', async () => {
       const { context } = timeoutContext({ executionMode: 'non_interactive' });
 
@@ -2077,6 +2203,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】`--timeout 60` の後ろでもモデル id の補完が効くこと。
     it('completes model ids after a --timeout value', async () => {
       const { context } = timeoutContext();
 
@@ -2089,6 +2216,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】`--image` だけなら画像生成モデル選択ダイアログを開くこと。
   it('should open the image model dialog for /model --image', async () => {
     const mockConfig = createMockConfig({
       model: 'qwen-plus',
@@ -2104,6 +2232,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】非対話モードでは現在の画像生成モデルとエンドポイントをテキストで返すこと。
   it('should return the current image model outside interactive mode', async () => {
     mockContext = createMockCommandContext({
       executionMode: 'non_interactive',
@@ -2141,6 +2270,8 @@ describe('modelCommand', () => {
     ],
     ['legacy image-and-vision-only', { imageOnly: true, visionOnly: true }],
   ] as const)(
+    // 【補足】兼用・画像専用（旧形式）・vision 専用兼画像生成など各種フラグのモデルを --image に設定でき、
+    // ピン留めセレクタで保存したうえで Config.setImageModel を呼ぶこと（画像生成ツールを再起動なしで登録する "hot-register"）。
     'should set a %s image model and hot-register its tool',
     async (_kind, modelFlags) => {
       const setValue = vi.fn();
@@ -2196,6 +2327,8 @@ describe('modelCommand', () => {
     },
   );
 
+  // 【補足】画像生成モデルは HTTPS の baseUrl と認証情報の環境変数が必須。resolveImageGenerationModel が
+  // 解決できない（undefined を返す）ならエラーにし、保存も反映もしないこと。
   it('should reject an image model without valid endpoint credentials', async () => {
     const setValue = vi.fn();
     const setImageModel = vi.fn();
@@ -2237,6 +2370,7 @@ describe('modelCommand', () => {
     expect(setImageModel).not.toHaveBeenCalled();
   });
 
+  // 【補足】画像生成に対応しない通常のチャットモデルは --image に設定できないこと。
   it('should reject a chat model from /model --image', async () => {
     const setValue = vi.fn();
     mockContext = createMockCommandContext({
@@ -2266,6 +2400,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】対話モードで `--voice` だけなら音声文字起こしモデルの選択ダイアログを開くこと。
   it('should open the voice model dialog for /model --voice in interactive mode', async () => {
     const mockConfig = createMockConfig({
       model: 'qwen-plus',
@@ -2281,6 +2416,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】非対話モードでは現在の音声モデルと変更方法をテキストで返すこと。
   it('should return current voice model outside interactive mode', async () => {
     mockContext = createMockCommandContext({
       executionMode: 'non_interactive',
@@ -2306,6 +2442,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】--voice の設定は voiceModel だけを保存し、メインモデル（model.name）や fastModel には触れないこと。
   it('should set voice model without switching the main model', async () => {
     const setValue = vi.fn();
     const switchModel = vi.fn();
@@ -2363,6 +2500,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】設定にない音声モデルはエラーにし、設定済みモデル一覧を案内すること。
   it('should reject unavailable voice models', async () => {
     const setValue = vi.fn();
     mockContext = createMockCommandContext({
@@ -2405,6 +2543,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】文字起こしエンドポイント（OpenAI 互換の baseUrl）を使えないモデル（baseUrl なし）はエラーにすること。
   it('should reject voice models that cannot use the transcription endpoint', async () => {
     const setValue = vi.fn();
     mockContext = createMockCommandContext({
@@ -2445,6 +2584,7 @@ describe('modelCommand', () => {
     expect(setValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】OpenAI 互換でない認証方式（Anthropic など）のモデルも文字起こしには使えないのでエラーにすること。
   it('should reject non OpenAI-compatible voice models', async () => {
     const setValue = vi.fn();
     mockContext = createMockCommandContext({
@@ -2486,6 +2626,7 @@ describe('modelCommand', () => {
     expect(setValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じ id の音声モデルが複数あると、どれを使うか決められないので曖昧としてエラーにすること。
   it('should reject duplicate voice model ids as ambiguous', async () => {
     const setValue = vi.fn();
     mockContext = createMockCommandContext({
@@ -2533,6 +2674,8 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】--voice では `openai:xxx` を認証方式付きセレクタとして解釈せず、コロンを含むそのままの id として扱うこと
+  // （そのため 'openai:qwen3-asr-flash' という id は見つからずエラーになる）。
   it('should treat colon-containing voice model values as literal ids', async () => {
     const setValue = vi.fn();
     mockContext = createMockCommandContext({
@@ -2574,6 +2717,7 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】`--fast-model` は `--fast` フラグではなくモデル id として扱うこと（フラグは完全一致で判定する）。
   it('should not treat model IDs prefixed with --fast as the --fast flag', async () => {
     const setValue = vi.fn();
     const switchModel = vi.fn().mockResolvedValue(undefined);
@@ -2617,7 +2761,9 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】--compaction（チャット履歴の圧縮・要約に使うモデル）の設定・表示・解除を検証する。
   describe('--compaction handler', () => {
+    // 【補足】設定 compactionModel と Config.setCompactionModel の両方を更新すること。
     it('should set compaction model', async () => {
       const setValue = vi.fn();
       const setCompactionModel = vi.fn();
@@ -2669,6 +2815,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】--fast と同じく、表示されたセレクタを入力し直してもエンドポイントのピン留めを維持すること（#12760 の回帰テスト）。
     it('keeps the live endpoint pin when --compaction re-enters the displayed selector (#12760)', async () => {
       const setValue = vi.fn();
       const setCompactionModel = vi.fn();
@@ -2731,6 +2878,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】設定にないモデルは拒否し、setCompactionModel を呼ばないこと。
     it('should reject unavailable compaction models', async () => {
       const setCompactionModel = vi.fn();
       mockContext = createMockCommandContext({
@@ -2767,6 +2915,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】非対話モードでは現在の圧縮モデルと設定・解除方法をテキストで返すこと。
     it('should show compaction model info in non-interactive mode', async () => {
       mockContext = createMockCommandContext({
         executionMode: 'non_interactive',
@@ -2794,6 +2943,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】ピン留めされた値を表示するときは NUL 以降（baseUrl の識別子）を取り除き、NUL 文字を出力しないこと。
     it('strips the endpoint disambiguator from a pinned compaction model (#12760)', async () => {
       mockContext = createMockCommandContext({
         executionMode: 'non_interactive',
@@ -2824,6 +2974,7 @@ describe('modelCommand', () => {
       expect((result as { content: string }).content).not.toContain('\0');
     });
 
+    // 【補足】手で編集した settings.json で compactionModel が文字列以外（数値 5）でも、例外にせず「未設定」と表示すること。
     it('reports a non-string compactionModel setting as not set instead of throwing (#12760)', async () => {
       mockContext = createMockCommandContext({
         executionMode: 'non_interactive',
@@ -2850,6 +3001,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】未設定ならメインモデルにフォールバックする旨を表示すること。
     it('should show fallback info when compaction model is not set', async () => {
       mockContext = createMockCommandContext({
         executionMode: 'non_interactive',
@@ -2879,6 +3031,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】`--compaction clear` で設定値を undefined にして上書きを解除し、Config 側も undefined に戻すこと。
     it('should clear compaction model override with --compaction clear', async () => {
       const setValue = vi.fn();
       const setCompactionModel = vi.fn();
@@ -2918,7 +3071,9 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】非対話モード（`qwen -p` などのヘッドレス実行）での振る舞い。ダイアログは開けないのでテキストで答える。
   describe('non-interactive mode', () => {
+    // 【補足】非対話モードでも、存在しないモデルへの切り替えエラーには対話モードでの対処法（/auth など）を案内すること。
     it('should use interactive-only wording for unavailable direct switches', async () => {
       const setValue = vi.fn();
       const switchModel = vi.fn();
@@ -2958,6 +3113,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】引数なしならダイアログではなく、現在のモデル名をメッセージで返すこと。
     it('should return current model without triggering dialog when no args', async () => {
       mockContext = createMockCommandContext({
         executionMode: 'non_interactive',
@@ -2982,6 +3138,7 @@ describe('modelCommand', () => {
       expect((result as { type: string }).type).toBe('message');
     });
 
+    // 【補足】`--fast` だけなら現在の fast モデルをメッセージで返すこと。
     it('should return current fast model without triggering dialog for --fast no args', async () => {
       mockContext = createMockCommandContext({
         executionMode: 'non_interactive',
@@ -3009,6 +3166,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】ピン留めされた fast モデルの表示から NUL 以降を取り除くこと。
     it('strips the endpoint disambiguator from a pinned fast model (#12760)', async () => {
       mockContext = createMockCommandContext({
         executionMode: 'non_interactive',
@@ -3024,6 +3182,7 @@ describe('modelCommand', () => {
           settings: {
             merged: {
               // What the picker persists for a same-id endpoint pin.
+              // 同じ id のエンドポイントをピン留めしたときに、選択ダイアログが保存する形。
               fastModel:
                 'openai:shared-fast\0https://free-quota.example.com/v1',
             } as Record<string, unknown>,
@@ -3043,6 +3202,7 @@ describe('modelCommand', () => {
       expect((result as { content: string }).content).not.toContain('\0');
     });
 
+    // 【補足】fastModel が文字列以外（オブジェクト）でも例外にせず「未設定」と表示すること。
     it('reports a non-string fastModel setting as not set instead of throwing (#12760)', async () => {
       mockContext = createMockCommandContext({
         executionMode: 'non_interactive',
@@ -3058,6 +3218,7 @@ describe('modelCommand', () => {
           settings: {
             // A hand-edited settings.json shape the workspace-models routes
             // already test for.
+            // 手で編集された settings.json の形。workspace-models のルートでもすでにテストしている形。
             merged: { fastModel: { id: 'model' } } as Record<string, unknown>,
           },
         },
@@ -3073,6 +3234,8 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】特定の枠専用のモデル（fastOnly / voiceOnly / imageOnly）は、その枠以外では選べないことを検証する。
+  // 例: 音声文字起こし専用モデルをメインのチャットモデルにすると会話できないため。
   describe('selector-only model filtering', () => {
     it('should reject fastOnly models from normal /model selection', async () => {
       mockContext = createMockCommandContext({
@@ -3383,7 +3546,10 @@ describe('modelCommand', () => {
     });
   });
 
+  // 【補足】--project / --global（保存先スコープ）の解釈を検証する。
+  // ダイアログを開く場合は persistScope（'workspace' / 'user'）を戻り値に含め、ダイアログ側の保存先に引き継ぐ。
   describe('scope flags', () => {
+    // 【補足】モデル一覧が空の Config を持つコンテキストを用意するヘルパー（必要なテストで一覧を上書きする）。
     function setupContext() {
       const mockConfig = createMockConfig({
         model: 'test-model',
@@ -3459,6 +3625,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】スコープフラグはモデル枠フラグの前後どちらに置いても解釈されること。
     it('should parse scope flags in any position', async () => {
       const ctx = setupContext();
       const result = await modelCommand.action!(ctx, '--fast --project');
@@ -3469,6 +3636,7 @@ describe('modelCommand', () => {
       });
     });
 
+    // 【補足】--project で設定すると Workspace スコープに保存し、確認メッセージに「(this project)」と付くこと。
     it('should show scope suffix in fast model confirmation', async () => {
       const setValue = vi.fn();
       const settings = {
@@ -3503,6 +3671,7 @@ describe('modelCommand', () => {
       );
     });
 
+    // 【補足】--global なら User スコープに保存し、「(global)」と付くこと。
     it('should persist to global scope with --global', async () => {
       const setValue = vi.fn();
       const settings = {
@@ -3536,6 +3705,8 @@ describe('modelCommand', () => {
       );
     });
 
+    // 【補足】未信頼ワークスペースでは --project（プロジェクト設定への書き込み）をエラーにすること。
+    // 未信頼のリポジトリの設定ファイルは読み込まれないため、書いても効かず、かつ安全上も書かせない。
     it('should reject --project when workspace is untrusted', async () => {
       const setValue = vi.fn();
       const settings = {
@@ -3555,6 +3726,7 @@ describe('modelCommand', () => {
       expect(setValue).not.toHaveBeenCalled();
     });
 
+    // 【補足】メインモデルの切り替えでも、--project ならスコープ表示付きで Workspace に保存すること。
     it('should show scope suffix in main model confirmation', async () => {
       const setValue = vi.fn();
       const settings = {
@@ -3590,6 +3762,7 @@ describe('modelCommand', () => {
       );
     });
 
+    // 【補足】スコープフラグがなければ persistScope を含めないこと（保存先は既定のロジックで決まる）。
     it('should not include persistScope when no scope flag is given', async () => {
       const ctx = setupContext();
       const result = await modelCommand.action!(ctx, '');
@@ -3601,7 +3774,10 @@ describe('modelCommand', () => {
   });
 });
 
+// 【補足】isPickerOnlyModelInvocation: 引数が「ダイアログを開くだけ」の形（空、またはモデル枠・スコープのフラグのみ）かを判定する関数。
+// packages/cli/src/ui/hooks/slashCommandProcessor.ts がこれを使い、ダイアログを開くだけのコマンド行を履歴に残さない。
 describe('isPickerOnlyModelInvocation', () => {
+  // 【補足】空白のみ・既知のフラグのみ（複数・余分な空白を含む）はダイアログ専用と判定すること。
   it.each([
     '',
     '   ',
@@ -3619,6 +3795,7 @@ describe('isPickerOnlyModelInvocation', () => {
     expect(isPickerOnlyModelInvocation(args)).toBe(true);
   });
 
+  // 【補足】モデル id やプロンプトを含むもの、未知のフラグ（--invalid-flag、--fastx）はダイアログ専用ではないと判定すること。
   it.each([
     '--fast qwen3-coder-flash',
     '--vision qwen-vl-max',
@@ -3633,6 +3810,8 @@ describe('isPickerOnlyModelInvocation', () => {
   });
 });
 
+// 【補足】以下 3 件はサブスクリプション認証（QWEN_SUBSCRIPTION）特有のケース。
+// 起動時に生成器の初期化前に失敗していても（例: 以前のモデルがカタログから削除された）、引数なしならモデル選択ダイアログを開けること。
 it('opens subscription model selection after startup failed before generator initialization', async () => {
   const context = createMockCommandContext({
     services: {
@@ -3655,6 +3834,8 @@ it('opens subscription model selection after startup failed before generator ini
   expect(result).toMatchObject({ type: 'dialog', dialog: 'model' });
 });
 
+// 【補足】サブスクリプションのセッションが切れて（session_changed）モデル一覧の更新が失敗しても、
+// ダイアログは開き、他のプロバイダーを選べるようにすること。
 it('opens the model picker after subscription expiry so other providers remain selectable', async () => {
   const context = createMockCommandContext({
     services: {
@@ -3678,6 +3859,8 @@ it('opens the model picker after subscription expiry so other providers remain s
   });
 });
 
+// 【補足】サブスクリプションのモデルを明示的に指定し、カタログへのアクセス権がない（403）場合は、
+// サーバーが返したメッセージをそのままエラーとして表示すること。
 it('reports catalog permission failures when explicitly selecting a subscription model', async () => {
   const context = createMockCommandContext({
     services: {

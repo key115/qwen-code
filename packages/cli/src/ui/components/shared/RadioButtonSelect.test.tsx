@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: RadioButtonSelect（単一選択のラジオボタン形式リスト）のテスト。
+// RadioButtonSelect は共通土台 BaseSelectionList に props を渡し、各行の描画関数 renderItem を
+// 提供するだけの薄いラッパーなので、ここでは BaseSelectionList を完全にモックして
+// 1) props が正しく転送されるか、2) 既定値が正しいか、3) renderItem が返す要素の中身、を検証する。
+// テーマ選択ダイアログ用の「テーマ名 + (Light/Dark)」表示もここで確認している。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderWithProviders } from '../../../test-utils/render.js';
 import type React from 'react';
@@ -18,6 +23,7 @@ import {
   type RenderItemContext,
 } from './BaseSelectionList.js';
 
+// 【補足】BaseSelectionList は何も描画しない vi.fn() に置き換え、呼び出し時の props だけを記録する。
 vi.mock('./BaseSelectionList.js', () => ({
   BaseSelectionList: vi.fn(() => null),
 }));
@@ -28,6 +34,8 @@ vi.mock('../../semantic-colors.js', () => ({
   },
 }));
 
+// 【補足】vi.mocked() はモック化された関数として型付けし直すヘルパー。.mock.calls にアクセスするため
+// `as unknown as` で型を強制変換している（TypeScript の型アサーション。実行時には何もしない）。
 const MockedBaseSelectionList = vi.mocked(
   BaseSelectionList,
 ) as unknown as ReturnType<typeof vi.fn>;
@@ -36,6 +44,8 @@ type RadioRenderItemFn = (
   item: RadioSelectItem<string>,
   context: RenderItemContext,
 ) => React.JSX.Element;
+// 【補足】モックに渡された最初の呼び出しの props から renderItem 関数を取り出すヘルパー。
+// これにより Ink の描画を介さず、renderItem を直接呼んで返された React 要素の props を検査できる。
 const extractRenderItem = (): RadioRenderItemFn => {
   const mockCalls = MockedBaseSelectionList.mock.calls;
 
@@ -82,6 +92,9 @@ describe('RadioButtonSelect', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】受け取った props がそのまま BaseSelectionList に渡ること、省略時の既定値を検証する。
+  // toHaveBeenCalledWith の第 2 引数 undefined は、関数コンポーネントが React から受け取る
+  // 2 番目の引数（旧来の ref/context 用）が undefined であることに対応する。
   describe('Prop forwarding to BaseSelectionList', () => {
     it('should forward all props correctly when provided', () => {
       const props = {
@@ -126,6 +139,7 @@ describe('RadioButtonSelect', () => {
     });
   });
 
+  // 【補足】renderItem が返す Ink の <Text> 要素の色・子要素・折り返し設定を直接検査する。
   describe('renderItem implementation', () => {
     let renderItem: RadioRenderItemFn;
     const mockContext: RenderItemContext = {
@@ -149,6 +163,8 @@ describe('RadioButtonSelect', () => {
       expect(result?.props?.wrap).toBe('truncate');
     });
 
+    // 【補足】themeNameDisplay と themeTypeDisplay の両方があると、「テーマ名 + 空白 + 種別（副次色）」
+    // の 3 要素で構成された表示になる（テーマ選択ダイアログ用）。
     it('should render the special theme display when theme props are present', () => {
       const themeItem: RadioSelectItem<string> = {
         label: 'Theme A (Light)',
@@ -182,6 +198,7 @@ describe('RadioButtonSelect', () => {
       expect(nestedTextElement?.props?.children).toBe('(Light)');
     });
 
+    // 【補足】テーマ用 props が片方しかない場合は、通常の label 表示にフォールバックする。
     it('should fall back to standard display if only one theme prop is present', () => {
       const partialThemeItem: RadioSelectItem<string> = {
         label: 'Incomplete Theme',

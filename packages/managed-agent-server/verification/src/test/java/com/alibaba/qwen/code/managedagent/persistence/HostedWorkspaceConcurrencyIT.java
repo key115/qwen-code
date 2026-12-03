@@ -56,12 +56,30 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: ホスト型ワークスペース（同じディスク上のフォルダを複数のランタイムで共有する仕組み）の
+// 排他制御を、実際に「2 つの別 JVM プロセスの Runtime Broker」を起動して検証する統合テスト（IT）。
+// - DB: system property mysql.url があれば実 MySQL、無ければ H2 の TCP サーバー（プロセス間で共有するため TCP）。
+// - Broker: 内部クラス Broker が子プロセスとして BrokerMain を起動し、HTTP で操作、標準入力で fence/restore 等の
+//   管理コマンドを送る。ワーカーは Node の CLI バンドル（qwen.cli.entry、既定 ../../dist/cli.js）。
+// - 競合タイミングの再現: ファイル（armed/reached/resume）を使った「バリア」で Broker を特定の段階で一時停止させ、
+//   その間にもう一方の Broker から fence（立ち入り禁止）などを行う。sleep に頼らず決定的に競合を作るための仕組み。
+// 守るべき性質: ストレージ所有行 ma_storage_owner（mount_state / mount_revision / holder_id など）が、
+// 遅れて届いた古い操作で上書きされないこと、他セッションの作業を巻き込まないこと。
 class HostedWorkspaceConcurrencyIT {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final boolean LINUX = System.getProperty("os.name").equals("Linux");
     private static final String TOKEN = "w1-concurrency-fixture";
     @TempDir Path temporary;
 
+    // 【補足】2 つの Broker プロセス（first / second）で、次の競合を順に再現する。
+    //   1. first が claim 直前で停止中に second が fence → first の取得は 409 workspace_unavailable で拒否され、
+    //      DB 行は fence 後のまま、ツール実行も 0 件、ワークスペースにはマーカーファイル以外何も作られない
+    //   2. first が claim 直後で停止中に second が古い revision で fence → 失敗し、所有行は変わらない
+    //   3. first がツール実行の dispatch 直前で停止中に fence → 失敗し、書き込みは再開後にだけ行われる
+    //   4. first の release 処理の途中で second が新しい revision で取得 → first の遅れた 2 回目の release は
+    //      新しい所有状態を壊さない（重複した古い release は無害）
+    //   5. （Linux のみ）ワーカー喪失（LOST）からの後片付けが遅れて実行されても、新しい所有状態を壊さない
+    // mount_revision が 1→2→3→4 と上がり、古い revision の操作が無効化されていく様子を確認している。
     @Test
     @Timeout(180)
     void twoBrokerProcessesFenceClaimDispatchAndStaleCleanup() throws Exception {
@@ -73,6 +91,7 @@ class HostedWorkspaceConcurrencyIT {
         if (url == null) {
             h2 = Server.createTcpServer("-tcpPort", "0", "-ifNotExists").start();
             url = "jdbc:h2:tcp://localhost:" + h2.getPort() + "/mem:w1-" + UUID.randomUUID()
+                    // 【補足】子プロセスの Broker からも同じインメモリ DB に接続できるよう、H2 を TCP サーバーとして起動している。
                     + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE";
         } else {
             assertThat(url).startsWith("jdbc:mysql:");
@@ -80,6 +99,8 @@ class HostedWorkspaceConcurrencyIT {
         }
         var source = new DriverManagerDataSource(url, user, password);
         var jdbc = new ManagedSchemaJdbcTemplate(source);
+        // 【補足】テストごとにランダムなテナント ID を使い、共有 MySQL 上でも他の実行とデータが混ざらないようにする。
+        // 終了時は cleanupTenant() でこのテナントの行をすべて削除する。
         String tenant = UUID.randomUUID().toString();
         Throwable failure = null;
         try {
@@ -114,11 +135,14 @@ class HostedWorkspaceConcurrencyIT {
                     .agentId("qwen-code")
                     .selection(new WorkspaceSelection("workspace", "."))
                     .build()).sessionId());
+            // 【補足】準備: ワークスペース行とアクセス権を作り、同じワークスペースを使う 2 つのセッションを作成し、
+            // ストレージ（"storage"）を WorkspaceStorageGuard に登録する。config は子プロセスへ渡す接続情報。
             guard(source, properties).register(tenant, "storage", UUID.randomUUID().toString());
             Map<String, Object> config = Map.of("url", url, "user", user, "password", password,
                     "tenant", tenant, "root", root.toString());
             try (Broker first = new Broker("first", config); Broker second = new Broker("second", config)) {
                 second.ok("/runtimes:warm", Map.of("harnessSessionId", secondSession));
+                // 【補足】段階 1: first を claim 直前で止め、その間に second が fence する。
                 String runtime = UUID.randomUUID().toString();
                 first.arm("before-claim");
                 var pending = first.acquire(firstSession, runtime);
@@ -146,6 +170,7 @@ class HostedWorkspaceConcurrencyIT {
                 }
                 second.command("restore", 1, operation, true);
 
+                // 【補足】段階 2・3: first を claim 直後 / dispatch 直前で止め、古い revision(2) の fence が効かないことを確認する。
                 runtime = UUID.randomUUID().toString();
                 first.arm("after-claim");
                 pending = first.acquire(firstSession, runtime);
@@ -179,6 +204,8 @@ class HostedWorkspaceConcurrencyIT {
                         .containsEntry("executionStatus", "success");
                 assertThat(Files.readString(root.resolve("first.txt"))).isEqualTo("first");
 
+                // 【補足】段階 4: first の release（BrokerMain 側で 2 回呼ばれる）の 1 回目の直後で止め、
+                // その間に second が fence/restore してから取得する。再開後の 2 回目の release が新しい状態を壊さないこと。
                 first.arm("after-release");
                 pending = first.postAsync("/tool-sessions/" + runtime + ":release",
                         Map.of("harnessSessionId", firstSession));
@@ -198,6 +225,8 @@ class HostedWorkspaceConcurrencyIT {
                 assertThat(member(jdbc, rival)).isEqualTo(newer.get("physical_id"));
                 second.ok("/tool-sessions/" + rival + ":release", Map.of("harnessSessionId", secondSession));
 
+                // 【補足】段階 5（Linux のみ）: ワーカープロセスを強制終了して LOST 後片付けを行い、その途中で止めて
+                // second が新しい所有を取る。物理的なプロセス識別（PID・ファイル識別）が必要なため Linux 限定。
                 if (LINUX) {
                     runtime = UUID.randomUUID().toString();
                     assertOk(first.acquire(firstSession, runtime).get(20, TimeUnit.SECONDS));
@@ -221,6 +250,7 @@ class HostedWorkspaceConcurrencyIT {
                 System.out.println("W1_TWO_BROKER_A4_OK physical=" + LINUX + " staleLost=" + LINUX);
             }
         } catch (Exception | Error error) {
+            // 【補足】本体の失敗を覚えておき、後片付けの失敗はそれに suppressed として付け足す（本来の原因を隠さないため）。
             failure = error;
             throw error;
         } finally {
@@ -228,6 +258,13 @@ class HostedWorkspaceConcurrencyIT {
         }
     }
 
+    // 【補足】1 つの Broker 内で、同じストレージを共有する 2 セッションが「メンバー」として共存できること、
+    // そして各セッションが自分のメンバーシップだけを返却（handback）できることを検証する。
+    //   - 2 セッションが同じ physical_id を共有し member_count=2 になる
+    //   - 未完了の実行があるセッションの release-mount は 409 runtime_session_busy で拒否される
+    //   - 古い mountClaimId による release-mount は 409 runtime_session_conflict
+    //   - 正しい claim での release-mount 後も Runtime セッション自体は READY のまま（復旧で再利用できる）
+    //   - 結果不明（UNKNOWN）の実行を抱えた識別情報は自分のメンバーを保持し続けるが、他セッションの作業は妨げない
     @Test
     @Timeout(120)
     void independentSessionsExecuteAndHandBackOnlyTheirOwnMembership() throws Exception {
@@ -239,6 +276,7 @@ class HostedWorkspaceConcurrencyIT {
         if (url == null) {
             h2 = Server.createTcpServer("-tcpPort", "0", "-ifNotExists").start();
             url = "jdbc:h2:tcp://localhost:" + h2.getPort() + "/mem:w1-" + UUID.randomUUID()
+                    // 【補足】前のテストと同じく、H2 を TCP サーバーで起動して Broker 子プロセスと DB を共有する。
                     + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE";
         } else {
             assertThat(url).startsWith("jdbc:mysql:");
@@ -437,6 +475,10 @@ class HostedWorkspaceConcurrencyIT {
         }
     }
 
+    // 【補足】以下はヘルパー。
+    // member(): Runtime セッションがどのストレージ（physical_id）のメンバーかを返す（未参加なら null）。
+    // awaitSettled(): ツール実行の結果が DB に記録されるまで最大 15 秒ポーリングし、成功を確認する。
+    // row(): テナントの ma_storage_owner 行（マウント状態・revision・保有者など）を Map で取得する。
     private static String member(JdbcTemplate jdbc, String runtimeSessionId) {
         return jdbc.queryForObject("SELECT execution_storage_id FROM ma_runtime_session WHERE runtime_session_id = ?",
                 String.class, runtimeSessionId);
@@ -487,6 +529,8 @@ class HostedWorkspaceConcurrencyIT {
         return properties;
     }
 
+    // 【補足】ストレージ識別の読み取り方を OS で切り替える。Linux では本物の NativeStorageIdentityReader
+    // （デバイス番号や inode 等の物理識別）を使い、それ以外の OS ではファイル属性から作った合成（synthetic）の識別で代用する。
     private static WorkspaceStorageGuard guard(DriverManagerDataSource source, ManagedAgentProperties properties) {
         var jdbc = new ManagedSchemaJdbcTemplate(source);
         var manager = new DataSourceTransactionManager(source);
@@ -519,6 +563,12 @@ class HostedWorkspaceConcurrencyIT {
         }
     }
 
+    // 【補足】テスト側から見た Broker 子プロセスのハンドル。
+    // - 起動: 自分と同じクラスパスで別 JVM を起動し BrokerMain を実行。ready.json が書かれるまで待って HTTP の URI を得る。
+    // - HTTP 操作: acquire / postAsync / ok / control / prepareWrite（ツール実行の準備手順を一通り行う）。
+    // - バリア: arm(stage) で一時停止したい段階を指定 → reached() で停止を待つ → resume() で再開させる。
+    // - 管理コマンド: 標準入力に JSON 1 行を書き（sendCommand）、result.json で結果を受け取る（commandResult）。
+    // AutoCloseable なので try-with-resources で確実にプロセスと子ワーカーを終了させる。
     private final class Broker implements AutoCloseable {
         final Path directory;
         final Process process;
@@ -581,6 +631,9 @@ class HostedWorkspaceConcurrencyIT {
                     "operation", operation)).get("result");
         }
 
+        // 【補足】write_file ツールの実行を「開始直前」まで準備し、executionCallId を返す。
+        // 手順: manifest 取得 → 履歴バインド → ターン開始 → prepare → 確認要求 → 承認（proceed_once）→ preflight
+        // → /executions:prepare。実際の書き込みは呼び出し側が /executions/{id}:start を送ったときに行われる。
         String prepareWrite(String session, String runtime, Path file, String content) throws Exception {
             JsonNode manifest = control(session, runtime, Map.of("kind", "manifest"));
             Map<String, Object> identity = Map.of("sessionId", runtime, "promptId", "turn", "callId", "write",
@@ -609,6 +662,8 @@ class HostedWorkspaceConcurrencyIT {
             Files.deleteIfExists(directory.resolve("resume"));
             Files.writeString(directory.resolve("armed"), stage);
         }
+        // 【補足】バリア到達を待つ版。要求がバリアに達する前に応答してしまった場合は、
+        // 想定した競合が再現できていないので即座に失敗させる。
         void reached(java.util.concurrent.CompletableFuture<HttpResponse<String>> request) throws Exception {
             Path path = directory.resolve("reached");
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(25);
@@ -628,6 +683,7 @@ class HostedWorkspaceConcurrencyIT {
 
         void reached() throws Exception { awaitFile(directory.resolve("reached"), process); }
         void resume() throws Exception { Files.writeString(directory.resolve("resume"), "continue"); }
+        // 【補足】Broker 配下で Node ワーカーがちょうど 1 つ動いていることを確認する（ワーカーの重複起動が無いこと）。
         void assertWorker() {
             var workers = process.descendants().filter(child -> child.info().command().orElse("").contains("node")).toList();
             assertThat(workers).hasSize(1);
@@ -649,6 +705,8 @@ class HostedWorkspaceConcurrencyIT {
                 assertThat(result.get("code").asText()).isEqualTo("workspace_unavailable");
             }
         }
+        // 【補足】標準入力を閉じると BrokerMain のコマンドループが終わり正常終了する。5 秒で終わらなければ強制終了し、
+        // 取り残された子ワーカーも殺す。最後に Broker のログを出力して失敗調査に使えるようにする。
         @Override public void close() throws Exception {
             var workers = process.descendants().toList();
             commands.close();
@@ -668,6 +726,11 @@ class HostedWorkspaceConcurrencyIT {
         }
     }
 
+    // 【補足】子プロセス側のエントリポイント。config.json から DB 接続情報を読み、EmbeddedRuntimeBroker と
+    // テスト用 HTTP サーバーを起動して ready.json に URI を公開し、標準入力のコマンド（fence / restore / lost-cleanup）を処理する。
+    // JdbcWorkspaceExecutionStore を匿名サブクラスで包み、claim / assertHeld / release / releaseLost の前後に
+    // pause(stage) を差し込んでいる。pause は armed ファイルの段階名が一致したときだけ reached を書いて resume を待つ。
+    // release と releaseLost は意図的に 2 回呼び、「遅れて届いた重複の後片付け」を再現している。
     public static final class BrokerMain {
         public static void main(String[] arguments) throws Exception {
             Path directory = Path.of(arguments[0]);
@@ -736,6 +799,8 @@ class HostedWorkspaceConcurrencyIT {
                         switch (command.get("action").asText()) {
                             case "fence" -> guard.fence(tenant, "storage", revision, operation);
                             case "restore" -> guard.restoreOriginal(tenant, "storage", revision, operation);
+                            // 【補足】lost-cleanup: operation 引数に Runtime セッション ID を受け取り、そのワーカーを強制終了して
+                            // 「オペレーターが停止を確認した」証跡を作り、LOST → RELEASED まで復旧手順を進める。
                             case "lost-cleanup" -> {
                                 var rows = new ManagedSchemaJdbcTemplate(source).queryForList("SELECT binding_id FROM ma_runtime_session"
                                         + " WHERE runtime_session_id = ?", String.class, operation);
@@ -772,6 +837,7 @@ class HostedWorkspaceConcurrencyIT {
             }
         }
 
+        // 【補足】一時ファイルに書いてから ATOMIC_MOVE で置き換える。テスト側が書きかけの JSON を読まないようにするため。
         private static void publish(Path path, Map<String, Object> value) throws Exception {
             Path pending = path.resolveSibling(path.getFileName() + ".pending");
             JSON.writeValue(pending.toFile(), value);

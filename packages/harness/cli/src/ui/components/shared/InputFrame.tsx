@@ -17,8 +17,16 @@ import {
 import { isLowColorDepth } from '../../utils/terminalUtils.js';
 import { getBorderStyle } from '../../utils/borderStyles.js';
 
+// 【補足】このファイルの役割: 入力欄の「枠」の見た目を一元管理する部品。
+// メインのプロンプト入力（../InputPrompt.tsx）や ./InputField.tsx など、独立したテキスト入力すべてが
+// この枠を使うことで、色・罫線・フォーカス表現が CLI 全体で統一される。
+// 左右の罫線は付けず上下の線だけを描く。スクリーンリーダー有効時は罫線自体を出さない（読み上げのノイズになるため）。
+
+// 【補足】枠線の色をテーマの枠線色と文字色の中間（50%）に混ぜる比率。
 const INPUT_FRAME_TEXT_BLEND = 0.5;
 
+// 【補足】Ink の Box が受け取る width / borderText プロパティの型をそのまま借用する型エイリアス。
+// React.ComponentProps<typeof Box> で「Box の props 型」を取り出し、['width'] でその 1 フィールドの型を参照している。
 export type InputFrameWidth = React.ComponentProps<typeof Box>['width'];
 type InputFrameBorderText = React.ComponentProps<typeof Box>['borderText'];
 
@@ -42,6 +50,11 @@ export function resolveInputFrameColor(
   terminalBg: string,
   isLowColor: boolean,
 ): string {
+  // 【補足】手順:
+  // 1. 256 色未満などの低色深度端末では、背景色に対して安全に見える基本色を使う（なければ既定の枠色）。
+  //    通常はテーマの入力枠色を実際の色値（#rrggbb）に解決する。
+  // 2. 基本色と文字色がどちらも #RGB 形式なら、両者を半分ずつ混ぜた色を返す。
+  // 3. 色名（'gray' 等）のように混色できない場合は基本色をそのまま使う。
   const baseColor = isLowColor
     ? getSafeLowColorFrameBase(terminalBg) || theme.border.default
     : resolveColor(theme.border.input) || theme.border.input;
@@ -69,6 +82,7 @@ export function InputFrame({
   width = '100%',
   title,
 }: InputFrameProps): React.JSX.Element {
+  // 【補足】active（フォーカス中）なら計算済みの入力枠色、そうでなければ既定の枠色を使う。
   const isScreenReaderEnabled = useIsScreenReaderEnabled();
   const terminalBg = theme.background.primary || 'black';
   const borderColor = active

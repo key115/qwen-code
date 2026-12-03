@@ -31,6 +31,17 @@ import {
   parseSubagentsSnapshot,
 } from './subagents/types.js';
 
+// 【補足】このファイルの役割: daemon.ts の LiveDaemon（qwen-live デーモン本体）の結合テスト。
+// 実際に 127.0.0.1 の空きポートで HTTP/WebSocket サーバーを起動し、次を検証する:
+// - 起動時のディスカバリーファイル（daemon.json: URL・Bearer トークン・instanceNonce）の書き込みと、
+//   既存所有者との相互排他（死んだ所有者は回収、生きている所有者なら起動失敗）。
+// - Host（macOS アプリ）からの WebSocket 接続の認証（Bearer トークン・nonce・Origin ヘッダー拒否による CSRF 対策）
+//   と、host.hello → host.welcome などのプロトコルのやり取り。
+// - HTTP ルート（/live/subagents、/live/quit、/live/setup、/healthz）の認証・入力検証・ステータスコード。
+// - 停止処理（stop()）の冪等性、後片付けの部分失敗時の再試行、ログからの秘密情報の除去（redaction）。
+// バックエンドは fakeAdaptor() で置き換え、本物の qwen serve には接続しない。
+
+// 【補足】テスト後に削除する一時ディレクトリと、停止するデーモンの一覧（afterEach で後片付け）。
 const temporaryDirectories: string[] = [];
 const daemons: LiveDaemon[] = [];
 
@@ -41,6 +52,9 @@ async function temporaryDirectory(): Promise<string> {
 }
 
 // A structural BackendAdaptor whose name matches the registry default.
+// レジストリの既定名（'qwen-code'）と同じ名前を持つ、構造だけ合わせた BackendAdaptor。
+// 【補足】TypeScript は構造的型付け（structural typing）なので、必要なメソッドだけ持つオブジェクトを
+// キャストしてインターフェースの代わりにできる。import('...') 型は型だけをその場でインポートする書き方。
 function fakeAdaptor(): import('./adaptor/types.js').BackendAdaptor {
   return {
     name: 'qwen-code',
@@ -49,6 +63,9 @@ function fakeAdaptor(): import('./adaptor/types.js').BackendAdaptor {
   } as unknown as import('./adaptor/types.js').BackendAdaptor;
 }
 
+// 【補足】テスト用の LiveConfig を作る。データ/ディスカバリーディレクトリは一時ディレクトリ配下、
+// バックエンドは到達不能な 127.0.0.1:1、メモリ機能は無効、port 0（OS に空きポートを割り当てさせる）。
+// structuredClone で既定値をディープコピーし、テスト間で共有オブジェクトを書き換えないようにしている。
 async function testConfig(): Promise<LiveConfig> {
   const base = await temporaryDirectory();
   return {
@@ -86,23 +103,27 @@ async function testConfig(): Promise<LiveConfig> {
   };
 }
 
+// 【補足】偽アダプター入りのレジストリで LiveDaemon を作り、後片付けリストに登録する（start() はまだ呼ばない）。
 function startedDaemon(config: LiveConfig): LiveDaemon {
   const daemon = new LiveDaemon(config, {
     registry: new BackendRegistry([
       { adaptor: fakeAdaptor(), isDefault: true },
     ]),
     // 'error' level keeps expected warnings (discovery cleanup) off stderr.
+    // 'error' レベルにして、想定内の警告（ディスカバリーの後片付けなど）を stderr に出さない。
     logger: new LiveLogger('error'),
   });
   daemons.push(daemon);
   return daemon;
 }
 
+// 【補足】デーモンの private な registry から既定アダプターを取り出す（close() をスパイするため）。
 function ownedBackend(daemon: LiveDaemon) {
   return (daemon as unknown as { registry: BackendRegistry }).registry
     .defaultAdaptor;
 }
 
+// 【補足】ディスカバリーファイル（daemon.json）を読んでパースする。存在しなければ例外になる。
 async function readDiscoveryRecord(
   discoveryDir: string,
 ): Promise<LiveDiscoveryRecord> {
@@ -110,6 +131,8 @@ async function readDiscoveryRecord(
   return JSON.parse(raw) as LiveDiscoveryRecord;
 }
 
+// 【補足】任意の内容のディスカバリーファイルを事前に置く（別インスタンスが所有している状況の再現用）。
+// mode 0o700 / 0o600 は所有者だけが読み書きできる権限。トークンを含むため本番も同じ権限で書く。
 async function plantDiscoveryRecord(
   discoveryDir: string,
   record: LiveDiscoveryRecord,
@@ -121,17 +144,21 @@ async function plantDiscoveryRecord(
   });
 }
 
+// 【補足】指定ミリ秒後に解決する Promise。unref() でこのタイマーがプロセス終了を妨げないようにする。
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, milliseconds).unref();
   });
 }
 
+// 【補足】Host として /live/host に WebSocket 接続する（http:// を ws:// に置き換える）。
 function connectHost(url: string, headers: Record<string, string>): WebSocket {
   const target = url.replace(/^http/, 'ws');
   return new WebSocket(`${target}/live/host`, { headers });
 }
 
+// 【補足】Host の認証ヘッダー: ディスカバリーファイルの Bearer トークンと、デーモンのインスタンス識別子（nonce）。
+// nonce が違う＝古い/別のデーモン宛ての要求と判断される（409）。
 function hostHeaders(record: LiveDiscoveryRecord): Record<string, string> {
   return {
     authorization: `Bearer ${record.token}`,
@@ -139,6 +166,7 @@ function hostHeaders(record: LiveDiscoveryRecord): Record<string, string> {
   };
 }
 
+// 【補足】WebSocket の接続確立を待つ。失敗時は reject。
 function waitForOpen(socket: WebSocket): Promise<void> {
   return new Promise((resolve, reject) => {
     socket.once('open', resolve);
@@ -146,7 +174,7 @@ function waitForOpen(socket: WebSocket): Promise<void> {
   });
 }
 
-/** Resolves with the HTTP status of a refused upgrade, rejects on success. */
+/** Resolves with the HTTP status of a refused upgrade, rejects on success. （拒否されたアップグレードの HTTP ステータスで解決し、接続成功なら reject する） */
 function waitForRefusal(socket: WebSocket): Promise<number | 'destroyed'> {
   return new Promise((resolve, reject) => {
     socket.once('unexpected-response', (_req, res) => {
@@ -162,6 +190,7 @@ function waitForRefusal(socket: WebSocket): Promise<number | 'destroyed'> {
   });
 }
 
+// 【補足】各テスト後: デーモン停止 → 一時ディレクトリ削除 → スパイ解除 → 環境変数スタブ解除。
 afterEach(async () => {
   await Promise.all(daemons.splice(0).map((daemon) => daemon.stop()));
   await Promise.all(
@@ -174,6 +203,8 @@ afterEach(async () => {
 });
 
 describe('LiveDaemon', () => {
+  // 【補足】realtime エンドポイントからメモリ機能の既定エンドポイントを導出できない場合（wss:// で認証情報付き URL）でも、
+  // メモリの有効/無効にかかわらずデーモンは起動できること、警告にはユーザー名・パスワード・クエリの秘密が含まれないことを確認する。
   it.each([false, true])(
     'keeps local startup available when memory is %s and its default endpoint cannot be derived',
     async (enabled) => {
@@ -209,6 +240,9 @@ describe('LiveDaemon', () => {
     },
   );
 
+  // 【補足】Monitor（proactive 機能の監視）のデバッグアーカイブ（MonitorDebugStore）は、ログレベル debug のときだけ
+  // 初期化・セッションへの受け渡し・停止時の flush が行われ、info では作られないことを確認する。
+  // `as const` で配列を ['debug','info'] のリテラル型として扱わせ、LiveLogger の引数型に合わせている。
   it.each(['debug', 'info'] as const)(
     'initializes Monitor archives only with %s diagnostics enabled',
     async (level) => {
@@ -241,6 +275,7 @@ describe('LiveDaemon', () => {
     },
   );
 
+  // 【補足】デバッグアーカイブの初期化が失敗（false）しても起動は続行され、flush も呼ばれないことを確認する。
   it('continues startup when debug archive initialization is unavailable', async () => {
     vi.spyOn(MonitorDebugStore.prototype, 'initialize').mockResolvedValue(
       false,
@@ -263,6 +298,11 @@ describe('LiveDaemon', () => {
     expect(flush).not.toHaveBeenCalled();
   });
 
+  // 【補足】POST /live/subagents（サブエージェント管理）の認証を確認する。通話中でなくても使える。
+  // - 認証なし / Origin 付き（ブラウザからの要求）→ 401
+  // - トークンのみで nonce なし / 別インスタンスの nonce → 409
+  // - いずれの拒否でも LiveSession.handleSubagentsRequest は呼ばれない
+  // - 正しいヘッダー → 200 で空の一覧ページが返る
   it('authenticates standalone subagent management by bearer and instance without an active call', async () => {
     const config = await testConfig();
     const daemon = startedDaemon(config);
@@ -305,6 +345,8 @@ describe('LiveDaemon', () => {
     expect(action).toHaveBeenCalledExactlyOnceWith({ action: 'list' });
   });
 
+  // 【補足】不正な JSON・不正な引数の組み合わせ（400）や、サイズ上限超過（413）の要求は処理に回さず拒否することを確認する。
+  // 処理中の例外は 500 + 'action_failed' という固定のコードだけを返し、例外メッセージ（認証情報などを含みうる）を外に漏らさない。
   it('rejects malformed or oversized controls without dispatch and returns owned failures', async () => {
     const config = await testConfig();
     const daemon = startedDaemon(config);
@@ -344,6 +386,8 @@ describe('LiveDaemon', () => {
     });
   });
 
+  // 【補足】ディスカバリーファイルの configPath には、データディレクトリが相対パスでも絶対パスに解決したパスが書かれること、
+  // その時点で config.json を勝手に作成しないことを確認する（Host がこのパスを使って設定ファイルを開く）。
   it.each(['absolute', 'relative'])(
     'advertises the configuration under a custom %s data directory',
     async (pathType) => {
@@ -364,6 +408,11 @@ describe('LiveDaemon', () => {
     },
   );
 
+  // 【補足】Host から UI 言語変更（host.language_action）を受けたとき:
+  // 1. host.hello への応答 host.welcome に現在の言語（en）とサブエージェント情報が含まれる。
+  // 2. 'zh-CN' への変更要求に host.language_result（ok）で応答する。
+  // 3. config.json に language が追記され、既存のキー（未知の custom も含む）は保持される。
+  // メモリ機能が無効でも言語設定の保存は独立して動くことの確認でもある。
   it('confirms and persists language independently of disabled Memory', async () => {
     const config = await testConfig();
     await mkdir(config.dataDir, { recursive: true });
@@ -450,6 +499,7 @@ describe('LiveDaemon', () => {
     socket.terminate();
   });
 
+  // 【補足】start() していないデーモンの stop() が待たされずに完了すること（2 秒以内）を確認する。
   it('stop() without start() resolves quickly', async () => {
     const daemon = startedDaemon(await testConfig());
     const outcome = await Promise.race([
@@ -459,6 +509,12 @@ describe('LiveDaemon', () => {
     expect(outcome).toBe('stopped');
   });
 
+  // 【補足】ディスカバリーファイル経由で Host が接続できる一連の流れを確認する:
+  // 1. ディスカバリーファイルに pid・url・プロトコルバージョンが書かれる。
+  // 2. 認証ヘッダー付きで WebSocket 接続し、host.hello を送ると host.welcome が返る。welcome には
+  //    カメラ/画面スナップショットの解像度がそれぞれ独立に広告される。
+  // 3. host.visual_settings で画面を 'primary' に変えると、host.state で反映が通知され、
+  //    config.json の visualInput.screenDisplayId が更新される（既存の他のキーは保持）。
   it('accepts a discovered Host and advertises independent visual resolutions', async () => {
     const config = await testConfig();
     config.visualInput.cameraSnapshotResolution = { width: 3840, height: 2160 };
@@ -558,6 +614,13 @@ describe('LiveDaemon', () => {
     socket.terminate();
   });
 
+  // 【補足】音声再生の受領通知（playback receipt）の配線と、通話中の終了要求を確認する。
+  // epoch は通話ごとに増える世代番号。古い通話の通知が新しい通話に混ざらないように使われる。
+  // 1. host.action 'toggle' で通話を開始させ（LiveSession.start はモック）、epoch を取得する。
+  // 2. coordinator 経由で outputId 1 の音声を送り終える。
+  // 3. 古い epoch の通知、および送っていない outputId 2 の通知は無視され、現在 epoch の outputId 1 の
+  //    started/completed だけが LiveSession に 1 回ずつ伝わる。
+  // 4. POST /live/quit で終了すると、セッション破棄・バックエンド close・Host 切断・ディスカバリーファイル削除が行われる。
   it('wires active-epoch playback receipts and gracefully quits during a call', async () => {
     const start = vi
       .spyOn(LiveSession.prototype, 'start')
@@ -673,6 +736,8 @@ describe('LiveDaemon', () => {
     await expect(readDiscoveryRecord(config.discoveryDir)).rejects.toThrow();
   });
 
+  // 【補足】Origin ヘッダー付きの WebSocket 接続は、トークンが正しくても 401 で拒否することを確認する。
+  // Origin はブラウザが付けるヘッダーなので、悪意ある Web ページからローカルデーモンへの接続（CSRF）を防げる。
   it('refuses an upgrade that carries an Origin header (CSRF wall)', async () => {
     const config = await testConfig();
     const daemon = startedDaemon(config);
@@ -680,6 +745,7 @@ describe('LiveDaemon', () => {
     const record = await readDiscoveryRecord(config.discoveryDir);
 
     // Even a correct token is refused when Origin marks a browser context.
+    // Origin がブラウザからの接続を示す場合は、正しいトークンでも拒否する。
     const socket = connectHost(url, {
       ...hostHeaders(record),
       origin: 'https://evil.example.com',
@@ -687,6 +753,7 @@ describe('LiveDaemon', () => {
     await expect(waitForRefusal(socket)).resolves.toBe(401);
   });
 
+  // 【補足】間違った Bearer トークンでの接続は 401 で拒否されることを確認する。
   it('refuses a wrong bearer token with 401', async () => {
     const config = await testConfig();
     const daemon = startedDaemon(config);
@@ -700,6 +767,8 @@ describe('LiveDaemon', () => {
     await expect(waitForRefusal(socket)).resolves.toBe(401);
   });
 
+  // 【補足】POST /live/quit（デーモン終了）は、認証なし・Origin 付き・誤トークンなら 401、別インスタンスの nonce なら 409 で拒否され、
+  // 拒否後もデーモンは生きていて（/healthz が 200）、ディスカバリーファイルも変わらないことを確認する。
   it('refuses shutdown without authentication or with the wrong instance', async () => {
     const config = await testConfig();
     const daemon = startedDaemon(config);
@@ -722,6 +791,12 @@ describe('LiveDaemon', () => {
     expect(await readDiscoveryRecord(config.discoveryDir)).toEqual(record);
   });
 
+  // 【補足】同時に 2 つの終了要求が来た場合:
+  // 1. 後片付け（MemoryService.close）が終わるまで、どちらの要求にも応答しない（acknowledged=0）。
+  // 2. 停止処理中は他のルート（/live/setup）が 503 で拒否される。
+  // 3. stop() を何度呼んでも同じ Promise を共有する。
+  // 4. メモリの close 完了後に両方へ { stopped: true } を返し、ディスカバリーファイル削除・サーバー停止が完了する。
+  // 応答を早く返すと、Host が「終了済み」と思って新しいデーモンを起動し、資源が競合する恐れがあるため。
   it('acknowledges concurrent authenticated shutdowns only after cleaning owned resources', async () => {
     const config = await testConfig();
     const daemon = startedDaemon(config);
@@ -770,6 +845,11 @@ describe('LiveDaemon', () => {
     await expect(fetch(`${url}/healthz`)).rejects.toThrow();
   });
 
+  // 【補足】後片付けの一部（セッション破棄 or バックエンド close）が失敗した場合:
+  // 1. /live/quit は 500 を返し、どの後片付けが失敗したかを警告ログに出す。成功したメモリの close は済ませる。
+  // 2. ディスカバリーファイルは残し、デーモンは「終了専用」状態になる（/live/setup は 503）。
+  // 3. 再度 /live/quit すると、失敗した後片付けだけを再試行し、成功すれば 200 を返す。
+  // 4. 成功済みの後片付け（メモリ・セッションログ）は二度実行されない。
   it.each(['session', 'backend'] as const)(
     'keeps shutdown-only control and retries only failed %s cleanup',
     async (failure) => {
@@ -832,6 +912,10 @@ describe('LiveDaemon', () => {
     },
   );
 
+  // 【補足】後片付け失敗のログに、入れ子の原因（AggregateError の中身や cause）まで含めつつ、
+  // API キー・バックエンドのトークン・メモリ用 API キー・ディスカバリーのトークン・Bearer 値・URL 内の認証情報を
+  // [redacted] に置き換えることを確認する。cause が自分自身を指す循環参照や 10,000 文字の巨大メッセージがあっても、
+  // 無限ループせず全体を約 2100 文字未満に抑える（ログの肥大化防止）。
   it('logs bounded nested cleanup causes without connection credentials', async () => {
     const config = await testConfig();
     config.backends[0] = {
@@ -880,6 +964,8 @@ describe('LiveDaemon', () => {
     expect(warning.length).toBeLessThan(2100);
   });
 
+  // 【補足】後片付け失敗でプロセスを終了する（stopForProcessExit）際、ディスカバリーファイルが既に別のデーモン
+  // （nonce が違う）に置き換わっていたら、それを削除しないことを確認する。他人の登録を消すと Host が接続先を失うため。
   it('does not remove a different discovery owner while exiting after cleanup failure', async () => {
     const config = await testConfig();
     const daemon = startedDaemon(config);
@@ -905,6 +991,8 @@ describe('LiveDaemon', () => {
     }
   });
 
+  // 【補足】失敗した stop() の Promise は、完了するまで同時の呼び出しで共有される。失敗後に明示的に stop() すると
+  // 新しい試行になり、失敗したバックエンドの close だけを再試行する（成功済みのメモリ close は 1 回のまま）。
   it('shares a failed stop attempt and permits an explicit retry without re-closing successful resources', async () => {
     const config = await testConfig();
     const daemon = startedDaemon(config);
@@ -923,6 +1011,7 @@ describe('LiveDaemon', () => {
     expect(closeMemory).toHaveBeenCalledOnce();
   });
 
+  // 【補足】バックエンドが複数ある場合、失敗したバックエンドだけが再試行され、成功したバックエンドは再度 close されないことを確認する。
   it('does not retry successful backends when a different owned backend fails', async () => {
     const config = await testConfig();
     const first = fakeAdaptor();
@@ -950,6 +1039,9 @@ describe('LiveDaemon', () => {
     expect(secondClose).toHaveBeenCalledOnce();
   });
 
+  // 【補足】Host が切断されるたびに再接続してくる最悪の状況でも、stop() が期限内（3 秒以内）に完了することを確認する。
+  // ws ライブラリではなく生の HTTP Upgrade 要求でソケットを作り、サーバーからの close フレームに応答しない相手を模擬する。
+  // 閉じられると 5ms 後に再接続（redial）を繰り返す。
   it('stop() resolves within a deadline while a Host keeps reconnecting', async () => {
     const config = await testConfig();
     const daemon = startedDaemon(config);
@@ -959,6 +1051,8 @@ describe('LiveDaemon', () => {
     // A raw upgraded socket that never answers the server's close frame —
     // the worst-case peer graceful close would wait on. Resolves with the
     // socket once the 101 handshake completed, or undefined when refused.
+    // 生のアップグレード済みソケット。サーバーの close フレームに決して応答しない。これは正常なクローズ処理が
+    // 待たされうる最悪の相手。101 のハンドシェイクが完了したらそのソケットで解決し、拒否されたら undefined で解決する。
     const rawHostSocket = (): Promise<Socket | undefined> =>
       new Promise((resolve) => {
         const req = request({
@@ -1019,6 +1113,10 @@ describe('LiveDaemon', () => {
     }
   });
 
+  // 【補足】ディスカバリーファイルの所有者プロセスが既に死んでいる場合（古いファイルが残った状況）、それを回収して
+  // 自分の情報（新しい pid・url・nonce・トークン）で書き直すことを確認する。
+  // process.kill(pid, 0) はシグナルを送らずにプロセスの生存確認だけをする Unix の慣用句。存在しない pid を
+  // 模擬するため、999_999 に対してだけ ESRCH（No such process）を投げるようにモックしている。
   it('reclaims a stale dead-owner discovery record and republishes', async () => {
     const kill = process.kill.bind(process);
     vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
@@ -1047,6 +1145,8 @@ describe('LiveDaemon', () => {
     expect(record.token).not.toBe('stale-token');
   });
 
+  // 【補足】ディスカバリーファイルの所有者が生きている（pid がこのテストプロセス自身）場合は、ファイルを奪わずに
+  // 起動を即座に失敗させ、相手のファイルを変更しないことを確認する。qwen serve 内蔵の Live 連携と Host を奪い合わないため。
   it('fails fast on a live discovery owner instead of stealing the file', async () => {
     const config = await testConfig();
     const planted: LiveDiscoveryRecord = {
@@ -1054,6 +1154,7 @@ describe('LiveDaemon', () => {
       token: 'live-owner-token',
       protocolVersion: LIVE_HOST_PROTOCOL_VERSION,
       // This test process is alive, so the record reads as a live owner.
+      // このテストプロセスは生きているので、このレコードは稼働中の所有者として扱われる。
       pid: process.pid,
       instanceNonce: 'daemon_instance_nonce_live_01',
     };
@@ -1064,6 +1165,7 @@ describe('LiveDaemon', () => {
       /Another Live daemon \(pid \d+\) already owns/,
     );
     // The live owner's record is untouched.
+    // 稼働中の所有者のレコードは変更されない。
     await expect(readDiscoveryRecord(config.discoveryDir)).resolves.toEqual(
       planted,
     );

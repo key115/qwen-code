@@ -22,6 +22,14 @@ import {
   type ToolResultDisplaySource,
 } from '../utils/toolDisplayProjection.js';
 
+// 【補足】このファイルの役割: core のツールスケジューラーが管理する ToolCall（ツール呼び出し 1 件の状態）を、
+// 画面の履歴に表示する「ツールグループ」項目（HistoryItemToolGroup）へ変換する。
+// - 呼び出し元: packages/harness/cli/src/ui/hooks/useRuntimeProjection.ts（実行中・完了したツールを履歴に出すとき）。
+// - 実際の表示用フィールドの組み立ては ../utils/toolDisplayProjection.ts の projectToolCallDisplay() に任せ、
+//   ここでは状態（status）ごとに必要な情報（結果・承認待ちの詳細・実行中の出力や進捗）を取り出して渡すだけ。
+
+// 【補足】戻り値の型 `call is ...` は型ガード（type predicate）。true を返した後の呼び出し側では、
+// call が subagentHistory を持つ型として扱える（Java の instanceof 後の自動キャストに近い）。
 function hasSubagentHistory(
   call: ToolCall,
 ): call is ToolCall & { subagentHistory: SubagentActivityItem[] } {
@@ -62,6 +70,7 @@ export function mapToDisplay(
     borderDimColor?: boolean;
   } = {},
 ): HistoryItemToolGroup {
+  // 【補足】単体でも配列でも受け取れるよう、まず配列に正規化する。
   const toolCalls = Array.isArray(toolOrTools) ? toolOrTools : [toolOrTools];
   const { borderTop, borderBottom, borderColor, borderDimColor } = options;
 
@@ -83,6 +92,8 @@ export function mapToDisplay(
     let progress: number | undefined = undefined;
     let progressTotal: number | undefined = undefined;
 
+    // 【補足】status ごとに取り出す情報が違う。ToolCall は status で判別するユニオン型なので、各 case の中では
+    // その状態にだけ存在するプロパティ（response、liveOutput、pid など）に安全にアクセスできる。
     switch (call.status) {
       case CoreToolCallStatus.Success:
         toolResult = {
@@ -121,6 +132,8 @@ export function mapToDisplay(
       case CoreToolCallStatus.Scheduled:
       case CoreToolCallStatus.Validating:
         break;
+      // 【補足】網羅性チェック（exhaustiveness check）。すべての status を case で扱っていれば call は never 型になる。
+      // 新しい status が追加されて case が漏れると、ここでコンパイルエラーになって気付ける。
       default: {
         const exhaustiveCheck: never = call;
         runLogger.warn(

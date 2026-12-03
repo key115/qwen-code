@@ -1,5 +1,19 @@
+// 【補足】このファイルの役割: Managed モード（ManagedAgentWebShell）で、ローカルのディレクトリを
+// ワークスペースとして取り込む（import）操作を E2E 検証する。「登録済みの親ディレクトリが無い」状態、
+// つまり workspaces/query が空でも、絶対パスを入力してワークスペースを作成できることを確認する。
+// 画面は fixtures/managed-usability.html、API は page.route() で偽装する。
 import { expect, test } from '@playwright/test';
 
+// 【補足】デスクトップ幅とスマホ幅（390px）で実行する。390px のときだけ、最初の作成要求の
+// 応答を失わせて（route.abort = 通信失敗）、「Retry the same request」で同じ内容
+// （同じ idempotencyKey）を再送できることも確認する。
+// 流れ:
+// 1. 下書きを入力 → Workspace メニュー > 「Choose existing directory」でダイアログを開く
+// 2. パス欄の初期値がサーバーの返すルート（/Users/local/）であることを確認し、一度キャンセル
+//    （キャンセルでは作成要求が飛ばず、下書きも残る）
+// 3. 再度開いてパスと表示名を入力し「Add this folder」→ workspaces/create に
+//    { displayName, localPath, idempotencyKey } が送られる
+// 4. ダイアログが閉じ、下書きはそのまま、Workspace ボタンに新しいワークスペース名が表示される
 for (const width of [1280, 390]) {
   test(`Managed imports a local directory without a registered parent at ${width}px @smoke`, async ({
     page,
@@ -38,6 +52,8 @@ for (const width of [1280, 390]) {
             },
           },
         });
+      // 【補足】ディレクトリ閲覧 API。要求本文が localPath だけであることを確認し、
+      // 空なら既定のルート /Users/local を返す（`||` は空文字も偽として扱う点に注意。`??` は null/undefined のみ）。
       if (path.endsWith('/workspaces/directories/query')) {
         expect(Object.keys(body)).toEqual(['localPath']);
         browsed.push(body);

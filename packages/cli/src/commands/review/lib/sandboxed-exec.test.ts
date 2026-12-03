@@ -1213,6 +1213,13 @@ describe('mountRootFor', () => {
       // skipped rather than deleted: containment is unavailable on Windows —
       // this mount uses one path as both source and target, and the container
       // side has no `C:` — so refusing is the honest answer, not a casualty.
+      //
+      // 日本語
+      // 同じ問題の裏側であり、上の 3 つのテストを削除せずスキップにしている理由でもある。Windows では
+      // 封じ込め（containment）が使えない — このマウントは 1 つのパスをソースとターゲットの両方に使うが、
+      // コンテナ側には `C:` が存在しない — ので、拒否するのが正直な答えであり、巻き添えの失敗ではない。
+      // 【補足】docker の `-v src:dst` 構文はコロン区切りのため、`C:\...` のようなドライブレター付きパスは
+      // 正しく表現できない。mountRootFor() はそのようなパスに null（マウント不可）を返す。
       const root = tmp();
       const tree = join(root, '.qwen', 'tmp', 'review-pr-1');
       mkdirSync(tree, { recursive: true });
@@ -1220,6 +1227,11 @@ describe('mountRootFor', () => {
       // returns null out of the realpath catch and says nothing at all about
       // the drive letter — the first version of this test did exactly that,
       // and a build with the colon check deleted passed it.
+      //
+      // 日本語
+      // まずディレクトリ構成が「実在」していなければならない。存在しないパスを渡すと、realpath の
+      // catch から null が返るだけで、ドライブレターについては何も検証できない — このテストの初版は
+      // まさにそうなっていて、コロンのチェックを削除したビルドでも通ってしまった。
       expect(existsSync(tree)).toBe(true);
       expect(mountRootFor(tree)).toBe(null);
     },
@@ -1233,11 +1245,19 @@ describe('mountRootFor', () => {
       // on its first line, the launch-directory question went unpolicied for a
       // process standing there, and `lib/git` memoized that negative as
       // trusted for the rest of the process.
+      //
+      // 日本語
+      // 目印の文字列は末尾が区切り文字（`.qwen/tmp/`）なので、ちょうど `.qwen/tmp` で終わるパスは
+      // どの一時ディレクトリにも一致しなかった。その結果 `untrustedRepositoryFrom` が最初の行で
+      // 早期 return し、そこを作業ディレクトリとするプロセスでは「起動ディレクトリを信頼してよいか」
+      // という判断が方針（policy）の適用外になり、さらに `lib/git` がその否定結果を
+      // 「信頼済み」としてプロセスの残りの期間ずっとメモ化（キャッシュ）してしまっていた。
       const root = tmp();
       const tmpDir = join(root, '.qwen', 'tmp');
       mkdirSync(tmpDir, { recursive: true });
       expect(mountRootFor(tmpDir)).toBe(realpathSync(tmpDir));
       // ...and a child of it answers the same root, as before.
+      // （…そしてその子ディレクトリも、これまでどおり同じルートを返す）
       const tree = join(tmpDir, 'review-pr-1');
       mkdirSync(tree, { recursive: true });
       expect(mountRootFor(tree)).toBe(realpathSync(tmpDir));
@@ -1247,18 +1267,27 @@ describe('mountRootFor', () => {
   it('is null outside a temp dir, so a local checkout is never mounted', () => {
     // `/review` of a local checkout has no sibling layout: the tree under test
     // IS the user's working copy.
+    // ローカルのチェックアウトに対する `/review` には兄弟ディレクトリの構成がない。テスト対象の
+    // ツリーがユーザー自身の作業コピーそのものである。
+    // 【補足】ユーザーの作業コピー全体をコンテナにマウントしてしまうと封じ込めの意味がないため、null を返す。
     const root = tmp();
     expect(mountRootFor(join(root, 'myrepo'))).toBe(null);
   });
 });
 
+// 【補足】reviewSandboxImage(env, readManifest?): レビュー用コンテナで使うイメージ名を決める。
+// 優先順位: QWEN_REVIEW_SANDBOX_IMAGE > QWEN_CODE_CUSTOM_SANDBOX_IMAGE > QWEN_SANDBOX_IMAGE
+// > package.json の config.sandboxImageUri > 固定のフォールバック名。
 describe('reviewSandboxImage', () => {
+  // 【補足】環境変数でイメージを上書きできること、および複数指定時の優先順位を検証する。
   it('is overridable, because one image cannot carry every toolchain', () => {
     expect(reviewSandboxImage({ QWEN_REVIEW_SANDBOX_IMAGE: 'mine:1' })).toBe(
       'mine:1',
     );
     // The operator's own sandbox image, if they configured one for
     // `qwen --sandbox`, rather than ignoring it and pulling a second one.
+    // 操作者が `qwen --sandbox` 用に独自のサンドボックスイメージを設定していればそれを使う。
+    // 無視して 2 つ目のイメージを pull するようなことはしない。
     expect(reviewSandboxImage({ QWEN_SANDBOX_IMAGE: 'theirs:2' })).toBe(
       'theirs:2',
     );
@@ -1267,6 +1296,12 @@ describe('reviewSandboxImage', () => {
     // one, because the review override exists for a toolchain the repository
     // declared it needs; the other way round runs the build in an image
     // missing it.
+    //
+    // 日本語
+    // 両方を同時に設定した場合の「順序」— 優先順位の並べ替えを検出できる唯一の方法。
+    // レビュー専用の指定が操作者の汎用指定に勝つ。レビュー用の上書きは、リポジトリが必要と宣言した
+    // ツールチェーンのために存在するからである。逆にすると、そのツールチェーンが入っていない
+    // イメージでビルドを実行してしまう。
     expect(
       reviewSandboxImage({
         QWEN_REVIEW_SANDBOX_IMAGE: 'mine:1',
@@ -1293,6 +1328,12 @@ describe('reviewSandboxImage', () => {
     // fallback string-equals the manifest field. Deleting the manifest lookup
     // entirely therefore leaves the pin below green. Injecting the reader is
     // what makes the mechanism visible at all.
+    //
+    // 日本語
+    // この 2 つは「値」では見分けられない: `DEFAULT_IMAGE` のタグは同じ manifest（package.json）の
+    // バージョンから生成された `CLI_VERSION` なので、現状ではフォールバックの文字列が manifest の
+    // フィールドと一致してしまう。そのため manifest の参照処理を丸ごと削除しても、下の固定テストは緑のまま。
+    // 読み取り関数を注入（DI）することで初めて、この仕組みが観測できるようになる。
     expect(reviewSandboxImage({}, () => 'manifest-image:test')).toBe(
       'manifest-image:test',
     );
@@ -1300,6 +1341,11 @@ describe('reviewSandboxImage', () => {
     // the literal exists for — the argv still names something that resolves.
     // This is the branch the defect this PR fixes lived in: with no coverage,
     // reverting it to an unpullable name ships green.
+    //
+    // 日本語
+    // …そして manifest が見つからない場合 — このリテラルが用意されている、珍しいインストール構成の場合 —
+    // でも、argv には実在する（解決できる）イメージ名が入る。この PR が修正した不具合はまさにこの分岐にあった。
+    // テストがなければ、pull できない名前に戻されても緑のまま出荷されてしまう。
     const fallback = reviewSandboxImage({}, () => undefined);
     expect(fallback).toBe(`ghcr.io/qwenlm/qwen-code:${CLI_VERSION}`);
     expect(fallback).not.toContain('/sandbox');
@@ -1316,6 +1362,16 @@ describe('reviewSandboxImage', () => {
     // argv-level review could not see it because no container was ever
     // started. The real image happens NOT to contain "sandbox", so the old
     // assertion would fail on the correct value and pass on the broken one.
+    //
+    // 日本語
+    // 綴りではなく MANIFEST（package.json）に対して固定する。これが置き換えた以前のアサーションは
+    // `toContain('sandbox')` で、そのせいで既定値 `ghcr.io/qwenlm/qwen-code/sandbox:latest` が出荷されてしまった。
+    // この名前は単語を含んではいるが CLI のイメージではなく、そもそも解決できない — 匿名の manifest
+    // リクエストに対し、本物は 200 を返すのにこちらは 403 を返すため、オプトインしたレビューのすべての
+    // コマンドがイメージの pull で失敗していた。コンテナを一度も起動しなかったため、argv レベルの
+    // レビューを 19 回重ねても気づけなかった。本物のイメージ名は偶然 "sandbox" を含まないので、
+    // 古いアサーションは正しい値で失敗し、壊れた値で成功するという逆の結果になっていた。
+    // 【補足】このディレクトリ（src/commands/review/lib）から 4 階層上が packages/cli の package.json。
     const manifest = JSON.parse(
       readFileSync(
         join(
@@ -1334,7 +1390,17 @@ describe('reviewSandboxImage', () => {
   });
 });
 
+// 【補足】'tiered'（段階的）方針のテスト群。tiered では PR の信頼度（prTrust: 共同作業者／外部など）と
+// 変更内容のリスク（依存マニフェストの変更など）から実行クラス（executionClass）を決める:
+//   - 'trusted-shared-kernel' : 低リスク → ホストとカーネルを共有する、強化済みコンテナで実行してよい
+//   - 'hardware-isolated'     : 外部 PR や高リスク → VM 等のハードウェア分離が必要（無ければ拒否）
+// 判定は sandbox-trust.ts の classifyReviewTrust() が行い、sandboxed-exec.ts がそれを使って
+// 実行可否（sandboxVerdict）やレポート用の境界記述（describeExecutionBoundary）を作る。
+// あわせて、コンテナの最小権限化フラグと、終了後のコンテナ回収（reap）の検証も扱う。
 describe('tiered sandbox, container hardening, and verifiable reap', () => {
+  // 【補足】(1) tiered は required より厳しい方針として扱われ、環境変数と設定のどちらに書かれても勝つこと。
+  // (2) 封じ込めを左右する環境変数は、レビュー対象リポジトリの `.qwen/.env` から読み込まれないよう
+  // ハードコードの除外リストに入っていること。リポジトリが自分で封じ込めを弱められては困るため。
   it('ranks tiered stricter than required and blocks repository env keys in hardcoded exclusions', () => {
     expect(
       sandboxPolicy({ QWEN_REVIEW_SANDBOX: 'tiered' }, { sandbox: 'required' }),
@@ -1361,6 +1427,9 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     }
   });
 
+  // 【補足】すべてのコンテナ起動に最小権限のフラグが付くこと:
+  // --cap-drop=ALL（Linux ケーパビリティを全剥奪）、no-new-privileges（setuid 等による権限昇格の禁止）、
+  // --pids-limit（fork 爆弾などでプロセスを無制限に増やせないよう上限を設定）。
   it('adds least-privilege hardening flags to every containerCommand', () => {
     const { args } = containerCommand('npm test', {
       cwd: join(sep, 'repo', '.qwen', 'tmp', 'review-pr-1'),
@@ -1376,6 +1445,14 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     expect(args).toContain(`--pids-limit=${CONTAINER_PIDS_LIMIT}`);
   });
 
+  // 【補足】reapContainer(runtime, name, spawn) は `docker rm -f` 後に `docker inspect` で
+  // コンテナが本当に消えた／停止したかを確認する。spawnSync を偽関数で差し替え、各ケースを作る:
+  //   - c1: rm 成功・inspect が「存在しない」→ clean
+  //   - c2: rm 成功・inspect の Running が false → clean
+  //   - c3: rm 成功・inspect の Running が true → failed（'still running'）。コンテナが残っている
+  //   - c4: spawn 自体が例外 → failed（例外メッセージを detail に含める）
+  //   - c5: Docker デーモンに接続できない → failed。「存在しない」と区別できないのに clean と報告しないこと
+  // 回収の成否はレポートの teardownStatus に載るので、確認できないものを成功扱いしないことが重要。
   it('reapContainer verifies container absence/stop and flags still-running containers as failed', () => {
     const cleanRemoved = reapContainer('docker', 'c1', ((
       _cmd: string,
@@ -1434,6 +1511,11 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     expect(daemonDown.detail).toContain('Cannot connect to the Docker daemon');
   });
 
+  // 【補足】sandboxVerdict(policy, env, probeRuntime, trustContext, ...) の tiered 時の判定:
+  //   - 共同作業者（COLLABORATOR）の通常ファイル変更 → Docker コンテナでの実行を許可
+  //   - 別リポジトリ（fork）からの外部 PR → Docker があっても拒否（理由に hardware-isolated と cross-repository-pr）
+  //   - OWNER でも package.json（依存マニフェスト）を変更 → インストールスクリプト経由の攻撃リスクがあるので拒否
+  //   - 方針が 'off' でも QWEN_REVIEW_FORCE_HARDWARE=1 なら拒否（操作者によるハードウェア分離の強制）
   it('tiered sandboxVerdict allows hardened container for low-risk collaborator PRs and refuses external/high-risk PRs even when Docker answers', () => {
     const trusted = sandboxVerdict('tiered', {}, () => 'docker', {
       isLocal: false,
@@ -1477,6 +1559,11 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     expect(forced.kind).toBe('refused');
   });
 
+  // 【補足】refuseHostExecutionPhase(): コンテナを使えない「ホストで直接実行するしかないフェーズ」を
+  // 実行してよいか。null なら許可、文字列なら拒否理由。off/auto は許可、required/tiered/強制ハードウェアは拒否。
+  // 拒否理由には、どの設定・どの信頼度判定が原因かを人が読める形で含めることも確認する。
+  // 後半では describeExecutionBoundary() がレポート用の境界情報を正しく組み立てること
+  // （信頼情報なしの 'off' は prTrust='unknown'・executionClass='unclassified'）も確認している。
   it('refuseHostExecutionPhase allows off/auto and refuses required/tiered/forceHardware', () => {
     expect(
       refuseHostExecutionPhase({
@@ -1564,6 +1651,12 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     });
   });
 
+  // 【補足】QWEN_REVIEW_ALLOW_EXTERNAL_CONTENT_CONTAINER=1 は「外部 PR でもドキュメント等の低リスクな
+  // 変更だけならコンテナ実行に格下げ（downgrade）してよい」という操作者のオプトイン。
+  //   - オプトインあり → trusted-shared-kernel に格下げし、downgradeReasons で格下げを明示する
+  //   - オプトインなし → hardware-isolated のまま
+  //   - 同じ値でもレビュー対象リポジトリのファイル（.qwen/.env 等）由来（fileSourced が true）なら無視する。
+  //     リポジトリ自身が自分への封じ込めを緩められないようにするため。
   it('discloses the external content-allowlist downgrade in the boundary only when opted in', () => {
     const trustContext = {
       isLocal: false,
@@ -1606,10 +1699,21 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     expect(repoSourced.downgradeReasons).toBeUndefined();
   });
 
+  // 【補足】CI の能力確認スクリプト .github/scripts/ensure-tiered-review-cli.sh には、tiered レビューが
+  // 動くかを確かめるためのフィクスチャのプラン（plan.json）が JSON リテラルとして埋め込まれている。
+  // そのリテラルを実際に読み出し、本物の読み取り関数 trustInputFromPlan() と分類関数
+  // classifyReviewTrust() に通して、期待どおりの信頼度・実行クラスになることを確認する
+  // （スクリプト側とアプリ側の「暗黙の契約」のずれを検知する）。
   it('the capability-gate fixture plan reads through the real plan reader and its CONTENT drives the class (R4-1 / N1)', () => {
     // F1: read the gate script's OWN plan literal instead of copying its shape,
     // so an edit to the script's fixture (drop diffStat / authorAssociation)
     // reds this test through the real reader.
+    //
+    // 日本語
+    // F1: 形をコピーするのではなく、ゲートスクリプト自身のプランリテラルを読む。こうすると、スクリプトの
+    // フィクスチャを編集（diffStat や authorAssociation を削除）したとき、本物の読み取り関数を通じて
+    // このテストが赤（失敗）になる。
+    // 【補足】正規表現で `printf '{"pr":0...}\n' "$wt"` の行から JSON 部分（キャプチャグループ 1）を取り出す。
     const script = readFileSync(
       fileURLToPath(
         new URL(
@@ -1625,6 +1729,12 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     const planPath = join(dir, 'plan.json');
     // Parse first, then assign the worktree through JSON.stringify so win32
     // backslash paths cannot break the literal's JSON escapes (round-8 #6).
+    //
+    // 日本語
+    // 先に JSON として解析し、その後で JSON.stringify を通して worktree を代入する。こうすれば
+    // win32 のバックスラッシュ区切りのパスが、リテラル中の JSON エスケープを壊すことがない（round-8 #6）。
+    // 【補足】'%s' は printf の書式指定子。文字列置換でパスを直接埋め込むと `C:\...` の `\` が
+    // JSON のエスケープ文字と解釈されて壊れるため、いったんプレースホルダーで解析している。
     const planObj = JSON.parse(
       (literal as string).replace('%s', 'WT_PLACEHOLDER'),
     ) as { worktree?: string };
@@ -1633,12 +1743,19 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     const plan = JSON.parse(readFileSync(planPath, 'utf8'));
     // Pin the script literal's own completeness advertising: the reader only
     // consults diffStat when diffPath is null, so assert the literal directly.
+    //
+    // 日本語
+    // スクリプトのリテラル自身が「ファイル一覧は完全である」と示していることを固定する。読み取り関数は
+    // diffPath が null のときにしか diffStat を参照しないので、リテラルを直接検証する。
+    // 【補足】diffStat.files と files の件数が一致していれば、変更ファイル一覧が途中で切れていない
+    // （partialFileList ではない）とみなされる。一覧が不完全だと高リスク扱いになり分類が変わってしまう。
     expect(plan.diffStat).toBeDefined();
     expect(plan.diffStat.files).toBe(plan.files.length);
     try {
       const trustContext = trustInputFromPlan(planPath);
       expect(trustContext).toBeDefined();
       // Pin the parsed shape, not just "defined".
+      // （「定義されている」だけでなく、解析結果の中身まで固定する）
       expect(trustContext?.isCrossRepository).toBe(false);
       expect(trustContext?.authorAssociation).toBe('MEMBER');
       expect(trustContext?.changedFiles?.map((f) => f.path)).toEqual([
@@ -1647,6 +1764,12 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
       expect(trustContext?.partialFileList).not.toBe(true);
       // Without the force switch the plan CONTENT must classify as a trusted
       // collaborator; a drifted plan (unknown association) would not.
+      //
+      // 日本語
+      // 強制スイッチなしでは、プランの「中身」によって信頼できる共同作業者として分類されなければならない。
+      // 内容がずれたプラン（関係性が不明）ならそうはならない。
+      // 【補足】その後、QWEN_REVIEW_FORCE_HARDWARE=1 を付けた場合は hardware-isolated に昇格し、
+      // ハードウェアバックエンドが無いので backend='refused'、昇格理由に operator-force-hardware が入ることを確認する。
       const unforced = classifyReviewTrust(trustContext, {}, () => false);
       expect(unforced.prTrust).toBe('collaborator');
       expect(unforced.executionClass).toBe('trusted-shared-kernel');
@@ -1663,6 +1786,12 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
       expect(boundary.escalationReasons).toContain('operator-force-hardware');
       // Negative cells: an unreadable plan or one missing authorAssociation
       // must NOT classify as a trusted collaborator even without force.
+      //
+      // 日本語
+      // 否定側のケース: 読めないプランや authorAssociation が欠けたプランは、強制スイッチがなくても
+      // 信頼できる共同作業者として分類されてはならない（情報不足は安全側＝ハードウェア分離に倒す）。
+      // 【補足】`const { authorAssociation: _drop, ...noAssoc } = plan;` は分割代入で
+      // authorAssociation だけを取り除いた残りのオブジェクトを作る書き方（_drop は使わない変数）。
       const missing = trustInputFromPlan(join(dir, 'does-not-exist.json'));
       expect(classifyReviewTrust(missing, {}, () => false).executionClass).toBe(
         'hardware-isolated',
@@ -1680,6 +1809,9 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     }
   });
 
+  // 【補足】実際のプランファイル（外部 PR・docs/guide.md だけの変更）を書き出し、
+  // ファイル読み込み → 信頼度判定 → 境界記述 までを通しで確認する（エンドツーエンド）。
+  // オプトインがあれば trusted-shared-kernel に格下げ、なければ hardware-isolated のまま。
   it('a real external docs-only plan file plus the opt-in downgrades end to end (R2-5)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'qwen-downgrade-plan-'));
     const planPath = join(dir, 'plan.json');
@@ -1725,6 +1857,8 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     }
   });
 
+  // 【補足】格下げされたがコンテナランタイムも無くて結局拒否された場合、その拒否理由の文に
+  // 格下げの原因（external-content-allowlist）と実行クラスが含まれること。利用者が理由を追えるようにするため。
   it('a downgraded refusal names the downgrade cause in its suffix (R2-6)', () => {
     const trustContext = {
       isLocal: false,
@@ -1742,6 +1876,10 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     );
     // With the opt-in the class is trusted-shared-kernel; without a container
     // runtime the verdict refuses and the suffix must name the downgrade.
+    // オプトインがあれば実行クラスは trusted-shared-kernel になるが、コンテナランタイムがない
+    // （probe が null を返す）ので判定は拒否となり、その理由の末尾で格下げに言及しなければならない。
+    // 【補足】`if (verdict.kind === 'refused')` は判別可能ユニオン（discriminated union）の型の絞り込み。
+    // この if の中でだけ verdict.reason にアクセスできる（Java の instanceof パターンマッチに近い）。
     expect(verdict.kind).toBe('refused');
     if (verdict.kind === 'refused') {
       expect(verdict.reason).toContain('external-content-allowlist');
@@ -1749,6 +1887,7 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     }
   });
 
+  // 【補足】上と同じ要件を、ホスト実行フェーズの拒否理由（refuseHostExecutionPhase）にも適用する。
   it('the host-phase refusal suffix also names the downgrade cause (round-8 #3)', () => {
     const reason = refuseHostExecutionPhase({
       policy: 'tiered',
@@ -1765,6 +1904,10 @@ describe('tiered sandbox, container hardening, and verifiable reap', () => {
     expect(reason).toContain('trusted-shared-kernel');
   });
 
+  // 【補足】handOffRefused(): ツールチェーンが 'unsupported'（アダプターが対応していない）ため、
+  // インストール・ビルドをエージェント自身のシェルに引き渡す（hand-off）場合に、それを拒否すべきか。
+  // 引き渡し先の実行は何にも隔離されないので、tiered や強制ハードウェア指定では拒否（true）、
+  // auto では封じ込めは努力目標なので許可（false）。
   it('handOffRefused also rejects unsupported hand-offs under tiered and forceHardware', () => {
     expect(handOffRefused('unsupported', 'tiered', {}, () => false)).toBe(true);
     expect(

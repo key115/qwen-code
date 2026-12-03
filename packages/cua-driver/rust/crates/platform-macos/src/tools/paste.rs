@@ -31,6 +31,16 @@ use serde_json::{json, Value};
 use super::{pasteboard, ToolState};
 use crate::ax::bindings::*;
 
+// 【補足】このファイルの役割: MCP ツール `paste` の macOS 実装。指定テキスト（text / Markdown / HTML）を
+// 対象アプリのウィンドウへ「クリップボード経由の Cmd+V」で貼り付ける。全体の流れ:
+//   1. pasteboard::queue で貼り付けを 1 件ずつに直列化し、pasteboard::convert で貼り付け用の表現に変換
+//   2. gate_background_window_action（tools/mod.rs）で対象ウィンドウへのバックグラウンド入力が許されるか判定
+//   3. 専用スレッドで run_paste: クリップボードに一時的に内容を置き → 対象プロセスへ Cmd+V を送り →
+//      アプリが内容を読んだか・編集が起きたかを観測 → 元のクリップボードを復元
+//   4. 観測結果（送信した/読まれた/編集通知があった/復元できた）を構造化結果と実行記録で返す
+// 「貼り付けが本当に正しく挿入されたか」までは確認できないため、成功しても effect は unverifiable と報告する。
+// クリップボード部分の詳細は tools/pasteboard.rs を参照。
+
 pub struct PasteTool;
 
 impl PasteTool {
@@ -41,6 +51,9 @@ impl PasteTool {
 
 static DEF: OnceLock<ToolDef> = OnceLock::new();
 
+// 【補足】ドロップ（スコープ終了）時にキャンセルフラグを立てるガード。invoke の Future が途中で破棄された場合
+// （MCP クライアントの切断やタイムアウトなど）でも、spawn_blocking 側の run_paste がそれに気付いて中断できる。
+// Release/Acquire は「フラグを立てる前の書き込みが、読んだ側から見えること」を保証するメモリ順序指定。
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -56,6 +69,8 @@ fn check_cancelled(cancelled: &AtomicBool) -> anyhow::Result<()> {
     Ok(())
 }
 
+// 【補足】AXObserver（AX の通知監視オブジェクト）を使うための C 関数宣言（FFI）。
+// Observer は不透明ポインタ、Callback は通知時に呼ばれる C 互換関数の型。
 type Observer = *mut c_void;
 type Callback = unsafe extern "C" fn(Observer, AXUIElementRef, CFStringRef, *mut c_void);
 
@@ -71,6 +86,8 @@ extern "C" {
     fn AXObserverGetRunLoopSource(observer: Observer) -> CFRunLoopSourceRef;
 }
 
+// 【補足】AX 通知（選択範囲の変更・値の変更）のコールバック。context には Signals へのポインタを登録してあり、
+// Signals::observe_effect で「書き込み・読み取りの後の編集通知」だけを効果として記録する。
 unsafe extern "C" fn effect_notification(
     _observer: Observer,
     _element: AXUIElementRef,
@@ -82,6 +99,12 @@ unsafe extern "C" fn effect_notification(
     }
 }
 
+// 【補足】貼り付けで対象アプリの編集が起きたかを観測するための仕組み。2 つの方法を併用する:
+//   - baseline: フォーカス中の要素の AXSelectedTextRange（カーソル位置）と AXNumberOfCharacters（文字数）の
+//     貼り付け前の値。後で比べて変化していれば編集が起きたと判断（ポーリング）
+//   - observer: アプリ全体の AXSelectedTextChanged / AXValueChanged 通知を購読（イベント）
+// どちらも使えない場合（available() が false）は効果を観測できないものとして扱う。
+// CF オブジェクト（CFTypeRef 等）は手動の参照カウント管理なので、Drop で必ず CFRelease する。
 struct EffectProbe {
     element: Option<AXUIElementRef>,
     baseline: Vec<(CFString, CFTypeRef)>,
@@ -199,6 +222,8 @@ impl Drop for EffectProbe {
     }
 }
 
+// 【補足】現在スレッドの CFRunLoop を最大 25ms 回す。AXObserver の通知は RunLoop を回したときに配送されるため、
+// 待機ループの中で定期的に呼ぶ必要がある。
 fn pump() {
     let before = Instant::now();
     unsafe {
@@ -211,6 +236,13 @@ fn pump() {
     }
 }
 
+// 【補足】Cmd+V 送信後の待機。2 段階で判定する:
+//   1. 最大 2 秒、アプリがクリップボードの内容を読む（signals.consumed）のを待つ。読まれずに提供終了・タイムアウトならエラー
+//   2. 読まれた後、観測手段があれば最大 2 秒編集の兆候を待つ（無ければ 100ms 待って Ok(false)）
+//      観測手段があるのに兆候が無ければ「読まれたが編集は確認できない」としてエラーにし、状態確認を促す
+// 各ループで、キャンセルされていないこと・クリップボードがまだ自分の内容であること（owns_clipboard）を確認する。
+// 利用者が途中でコピーした場合は、その新しい内容を壊さないよう中止する。
+// 戻り値: Ok(true)=編集の兆候あり / Ok(false)=観測手段なし。
 fn wait_for_paste(
     transaction: &pasteboard::Transaction,
     probe: &EffectProbe,
@@ -258,6 +290,8 @@ fn wait_for_paste(
     }
 }
 
+// 【補足】run_paste の結果まとめ。dispatched=Cmd+V を送った / consumed=内容が読まれた /
+// effect_observed=編集の兆候あり / foreground=前面入力経路を使った / restoration=クリップボード復元結果 / error=失敗理由。
 #[derive(Default)]
 struct Outcome {
     dispatched: bool,
@@ -268,6 +302,9 @@ struct Outcome {
     error: Option<String>,
 }
 
+// 【補足】実行記録を作る。Cmd+V を送っていなければ Refused（拒否）、送っていれば Unverifiable（検証不能）。
+// 「読まれた」「編集通知があった」は証拠（evidence）として追加するが、それをもって挿入成功とはみなさない
+// （読んだのが別アプリかもしれず、挿入内容も確認していないため）。
 fn action_record(outcome: &Outcome) -> ActionExecutionRecord {
     let (transport, requested, actual, detail) = if outcome.foreground {
         (
@@ -314,6 +351,16 @@ fn action_record(outcome: &Outcome) -> ActionExecutionRecord {
     record.build().expect("paste execution record is valid")
 }
 
+// 【補足】ブロッキングスレッド上で実際の貼り付けを行う。手順:
+//   1. Screen Sharing（画面共有アプリ）は修飾キーの転送の都合で対象外としてエラー
+//   2. バックグラウンド経路ならキーボード入力の準備（prepare_background_keyboard）、EffectProbe で観測開始
+//   3. pasteboard::Transaction::begin でクリップボードに内容を置く（元の内容は保存）
+//   4. 送信直前にもう一度、対象ウィンドウへの入力可否（decide_background_input）とクリップボード所有を確認し、
+//      対象プロセスに Cmd+V（"v" + super 修飾）を送る（foreground=true なら前面化して HID 経由で送る）
+//   5. wait_for_paste で結果を待ち、成否にかかわらず transaction.restore() でクリップボードを戻す
+//   6. 動作と復元の結果の組み合わせから最終的なエラーを決める（両方失敗なら両方の理由を連結）
+// 内側の `(|| -> anyhow::Result<..> { ... })()` は即時実行クロージャで、`?` による早期リターンを
+// この範囲に閉じ込めるための書き方（後片付けを必ず実行するため）。
 fn run_paste(
     pid: i32,
     window_id: u32,
@@ -403,6 +450,12 @@ impl Tool for PasteTool {
         DEF.get_or_init(|| ToolDef::from_contract(&tool_contract("paste").expect("paste contract")))
     }
 
+    // 【補足】ツール本体。pid と window_id を検証し、貼り付けキュー → 内容変換 → 入力可否の判定を行ってから
+    // spawn_blocking で run_paste を実行する。ブロッキング側では:
+    //   - キューのロックと排他リースをクロージャ内へ移動し、処理が終わるまで保持
+    //   - 対象が最前面でなければ focus_steal::begin_suppression で「Cmd+V によるフォーカス奪取」を抑止
+    //   - autoreleasepool で Objective-C の一時オブジェクトを確実に解放
+    // 現状 foreground は常に false（バックグラウンド経路のみ）で、前面経路のコードは将来用に残っている【推測】。
     async fn invoke(&self, args: Value) -> ToolResult {
         let input = match parse_typed_projection::<PasteInput>("paste", &args) {
             Ok(input) => input,
@@ -482,8 +535,10 @@ impl Tool for PasteTool {
 
 #[cfg(test)]
 mod tests {
+    // 【補足】テスト: キャンセル伝播と、実行記録・効果判定が「読まれた」ことを過大評価しないことを検証する。
     use super::*;
 
+    // 【補足】CancelOnDrop をドロップするとフラグが立ち、ワーカー側の check_cancelled がエラーになることを確認。
     #[test]
     fn cancellation_is_visible_to_the_cleanup_worker() {
         let flag = Arc::new(AtomicBool::new(false));
@@ -493,6 +548,8 @@ mod tests {
         assert!(check_cancelled(&flag).is_err());
     }
 
+    // 【補足】内容が読まれても effect は Unverifiable のままで、未送信なら Refused・配送なし、
+    // 前面経路なら transport が HID・配送が Foreground になることを確認。
     #[test]
     fn paste_receipt_never_equates_provider_read_with_document_insertion() {
         let outcome = Outcome {
@@ -519,6 +576,8 @@ mod tests {
         assert!(foreground.validate().is_ok());
     }
 
+    // 【補足】AX 通知コールバックは、読み取り（consumed）と書き込み（written）が揃う前は効果を立てず、
+    // 揃った後にだけ立てることを確認（null ポインタを渡しているのは引数がこの関数で使われないため）。
     #[test]
     fn effect_callback_does_not_turn_consumption_into_effect() {
         let signals = pasteboard::Signals::default();
@@ -545,6 +604,7 @@ mod tests {
         assert!(signals.effect.load(Ordering::Acquire));
     }
 
+    // 【補足】Cmd+V 送信前に別アプリがクリップボードを読んだだけの場合、証拠として扱わず Refused になることを確認。
     #[test]
     fn unrelated_clipboard_read_before_dispatch_does_not_claim_action_evidence() {
         let record = action_record(&Outcome {

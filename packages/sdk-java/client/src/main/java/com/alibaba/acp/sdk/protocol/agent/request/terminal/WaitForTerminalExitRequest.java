@@ -6,6 +6,9 @@ import com.alibaba.fastjson2.annotation.JSONType;
 
 import static com.alibaba.acp.sdk.protocol.agent.request.terminal.WaitForTerminalExitRequest.WaitForTerminalExitRequestParams;
 
+// 【補足】このファイルの役割: エージェント → クライアント方向の要求 "terminal/wait_for_exit"。
+// ターミナルのコマンドが終了するまで待ち、終了コードや終了シグナルを応答してもらう（応答は終了まで返らない）。
+// session/Session.java が受信時に TerminalEventConsumer#onWaitForTerminalExitRequest へ渡す。
 @JSONType(typeName = "terminal/wait_for_exit")
 public class WaitForTerminalExitRequest extends Request<WaitForTerminalExitRequestParams> {
     public WaitForTerminalExitRequest() {
@@ -16,6 +19,7 @@ public class WaitForTerminalExitRequest extends Request<WaitForTerminalExitReque
         super("terminal/wait_for_exit", requestParams);
     }
 
+    // 【補足】要求パラメーター。terminalId は終了を待つターミナルの ID。
     public static class WaitForTerminalExitRequestParams extends Meta {
         private String sessionId;
         private String terminalId;

@@ -4,7 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: meta.ts（`qwen review meta` サブコマンド）の単体テスト。
+// meta は /review スキルが PR 番号だけを受け取ったときに owner/repo・ホスト・PR の先端 SHA・Web URL を JSON で返す。
+// 主な検証観点:
+//   1. runMeta(): cwd のクローンからのリポジトリ検出（フォークなら親リポジトリへ）、ホストの決定と優先順位
+//      （--host フラグ > 環境変数 GH_HOST > URL から検出したホスト）、gh 呼び出しの順序。
+//   2. GitHub 以外（Aone）のプラットフォームでのホスト必須チェック。
+//   3. metaCommand.handler: 終了コードの分類（2=引数の誤り / 1=gh などの実行時失敗）と標準出力への JSON 出力。
+// 実際の gh CLI やネットワークは使わず、gh() 呼び出しをモックして固定の JSON 文字列を返させる。
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// 【補足】vi.mock() のファクトリーはファイル先頭へ巻き上げ（hoist）られ、import より先に実行される。
+// そのためファクトリー内から参照するモック関数は vi.hoisted() で同じく先に作っておく必要がある
+// （通常の const だと「初期化前に参照」エラーになる）。
+// ghMock: gh CLI 呼び出し / ensureAuthenticatedMock: 認証確認 / setGhHostMock: gh の接続先ホスト設定 /
+// writeStdoutLineMock: 標準出力への 1 行出力（結果 JSON の検証に使う）。
 
 const { ghMock, ensureAuthenticatedMock, setGhHostMock, writeStdoutLineMock } =
   vi.hoisted(() => ({
@@ -30,6 +45,9 @@ const { readerKindMock, aoneAuthMock, aoneResolveRepoMock } = vi.hoisted(
   }),
 );
 
+// 【補足】lib/gh.js は部分モック。importOriginal() で実物を読み込み `...actual` で展開したうえで、
+// 外部プロセスを起動する関数（gh / ensureAuthenticated / setGhHost）だけを差し替える。
+// resolveGhHost や HOSTNAME_RE などの純粋なロジックは実物のまま使われる。
 vi.mock('./lib/gh.js', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return {
@@ -40,6 +58,8 @@ vi.mock('./lib/gh.js', async (importOriginal) => {
   };
 });
 
+// 【補足】プラットフォームのレジストリも部分モック。readerKindMock() が 'aone' を返すときだけ
+// 偽の Aone リーダー（固定の headSha / webUrl を返すオブジェクト）を返し、それ以外は実物の getPlatformReader() に任せる。
 vi.mock('./lib/platform/registry.js', async (importOriginal) => {
   const actual =
     (await importOriginal()) as typeof import('./lib/platform/registry.js');
@@ -73,6 +93,7 @@ vi.mock('./lib/platform/registry.js', async (importOriginal) => {
   };
 });
 
+// 【補足】標準出力・標準エラー出力の書き込みをモックし、テスト出力を汚さずに出力内容を検証できるようにする。
 vi.mock('../../utils/stdioHelpers.js', () => ({
   writeStdoutLine: writeStdoutLineMock,
   writeStderrLineSafe: vi.fn(),
@@ -100,6 +121,7 @@ function restoreGhHost(): void {
   }
 }
 
+// 【補足】runMeta() はコマンドの中核ロジック（引数→MetaResult）。終了コードや出力は扱わない。
 describe('runMeta', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -109,6 +131,8 @@ describe('runMeta', () => {
 
   afterEach(restoreGhHost);
 
+  // 【補足】--repo 無しなら `gh repo view --json owner,name,url,parent` で cwd のリポジトリを解決し、
+  // ホストは URL（https://github.com/...）から取り出すことを確認する。
   it('resolves the cwd repository (upstream in a fork clone) with host from the URL', () => {
     ghMock.mockReturnValue(
       '{"owner":{"login":"QwenLM"},"name":"qwen-code","url":"https://github.com/QwenLM/qwen-code"}',
@@ -147,6 +171,7 @@ describe('runMeta', () => {
     expect(result.host).toBe('github.com');
   });
 
+  // 【補足】GitHub Enterprise などでポート付き URL の場合、ホストにポート番号を残す（落とすと別ホスト扱いになる）。
   it('keeps an explicit port in the derived host', () => {
     ghMock.mockReturnValue(
       '{"owner":{"login":"o"},"name":"r","url":"https://ghe.example.com:8443/o/r"}',
@@ -154,6 +179,9 @@ describe('runMeta', () => {
     expect(runMeta({}).host).toBe('ghe.example.com:8443');
   });
 
+  // 【補足】mock.invocationCallOrder は Vitest がモック呼び出しごとに振る通し番号。
+  // これを比較して「認証確認 → リポジトリ検出 → ホスト設定 → PR 取得」の順序を検証する。
+  // 順序が崩れると、PR の問い合わせが誤ったホスト（既定の github.com）へ送られてしまう。
   it('aligns gh routing with the discovered host before the PR call', () => {
     ghMock
       .mockReturnValueOnce(
@@ -219,6 +247,8 @@ describe('runMeta', () => {
     expect(() => runMeta({ prNumber: 1, repo: 'o/r' })).not.toThrow(TypeError);
   });
 
+  // 【補足】PR 番号を渡すと `gh pr view <番号> --repo ... --json headRefOid,url` を呼び、
+  // 結果に headSha（PR の先端コミット）と webUrl が加わることを確認する。
   it('adds headSha and webUrl when a PR number is given', () => {
     ghMock.mockReturnValue(
       '{"headRefOid":"2d71a0f851c8c18462cc85b60d90973e132274d8","url":"https://github.com/QwenLM/qwen-code/pull/8981"}',
@@ -238,6 +268,7 @@ describe('runMeta', () => {
     expect(result.host).toBe('github.com');
   });
 
+  // 【補足】--host を明示すればそれをホストとして表示する。空文字の --host は未指定扱いで既定の github.com になる。
   it('labels an explicit --host (port survives), and an empty flag falls through', () => {
     ghMock.mockReturnValue('{"headRefOid":"abc","url":"u"}');
     expect(
@@ -248,12 +279,15 @@ describe('runMeta', () => {
     );
   });
 
+  // 【補足】--repo 明示時はホストを検出できないので、環境変数 GH_HOST を引き継いでホストとする（仕様どおり）。
   it('labels the env GH_HOST for an explicit --repo (the documented inherit)', () => {
     process.env['GH_HOST'] = 'ghe.example.com';
     ghMock.mockReturnValue('{"headRefOid":"abc","url":"u"}');
     expect(runMeta({ prNumber: 1, repo: 'o/r' }).host).toBe('ghe.example.com');
   });
 
+  // 【補足】`../escape` や `o/r/extra` のような不正な owner/repo は gh を呼ぶ前に TypeError で拒否する。
+  // TypeError は呼び出し側（handler）で「引数の誤り = exit 2」に分類される。
   it('rejects a malformed --repo before any gh call, with or without a number', () => {
     expect(() => runMeta({ prNumber: 1, repo: '../escape' })).toThrow(
       TypeError,
@@ -262,6 +296,8 @@ describe('runMeta', () => {
     expect(ghMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】Aone（GitHub 以外の社内コードホスト）では既定ホストが無いため、--repo を明示するなら --host も必須。
+  // beforeEach/afterEach でプラットフォーム判定のモックを 'aone' に切り替え、終了後に 'github' へ戻す。
   describe('no-default-host guard on a non-GitHub platform', () => {
     beforeEach(() => {
       readerKindMock.mockReturnValue('aone');
@@ -301,11 +337,13 @@ describe('runMeta', () => {
       );
     });
 
+    // 【補足】引数の誤りは認証確認より先に検出する。認証し直しても直らない誤りで認証を求めると利用者を混乱させるため。
     it('fires before the auth gate — `a1 auth login` cannot fix the invocation', () => {
       expect(() => runMeta({ prNumber: 1, repo: 'g/p' })).toThrow(TypeError);
       expect(aoneAuthMock).not.toHaveBeenCalled();
     });
 
+    // 【補足】正しく --host を付けた場合は、偽 Aone リーダーの値がそのまま MetaResult になる（正常系）。
     it('succeeds with an explicit Aone --host', () => {
       const result = runMeta({
         prNumber: 7,
@@ -324,6 +362,7 @@ describe('runMeta', () => {
     });
   });
 
+  // 【補足】--repo 無し（cwd のクローンから検出）で Aone の場合の振る舞い。
   describe('discovery branch (no --repo) on a non-GitHub platform', () => {
     beforeEach(() => {
       readerKindMock.mockReturnValue('aone');
@@ -359,6 +398,9 @@ describe('runMeta', () => {
   });
 });
 
+// 【補足】yargs のコマンドハンドラー部分のテスト。runMeta() を呼び、結果を JSON 1 行で出力し、
+// 例外の種類に応じて process.exitCode を設定する（TypeError → 2、それ以外 → 1）。
+// ハンドラーは yargs の引数オブジェクト（_ と $0 を含む）を受け取るので、テストでは同じ形のオブジェクトを直接渡す。
 describe('metaCommand handler', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -408,6 +450,8 @@ describe('metaCommand handler', () => {
     expect(ensureAuthenticatedMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】setGhHost が不正なホスト名で TypeError を投げた場合も exit 2 になり、gh も認証確認も呼ばれないこと。
+  // 'bad host; rm -rf /' のようなシェル注入めいた値が外部コマンドに渡らないことの確認でもある。
   it('exits 2 on a malformed --host (setGhHost TypeError → usage class)', () => {
     setGhHostMock.mockImplementationOnce(() => {
       throw new TypeError('--host must be a hostname');
@@ -446,6 +490,8 @@ describe('metaCommand handler', () => {
     expect(authOrder).toBeLessThan(ghOrder);
   });
 
+  // 【補足】成功時は exitCode を設定せず（= 0）、結果を 1 行の JSON として標準出力へ書くこと。
+  // スキル側はこの 1 行を JSON.parse する前提なので、形式が崩れると後続の手順が壊れる。
   it('prints the result as one JSON object', () => {
     ghMock.mockReturnValue(
       '{"owner":{"login":"QwenLM"},"name":"qwen-code","url":"https://github.com/QwenLM/qwen-code"}',
@@ -458,6 +504,7 @@ describe('metaCommand handler', () => {
     );
   });
 
+  // 【補足】gh の失敗（リポジトリ外で実行した等）は環境起因として exit 1、標準出力には何も書かない。
   it('exits 1 when gh fails', () => {
     ghMock.mockImplementation(() => {
       throw new Error('not a git repository');

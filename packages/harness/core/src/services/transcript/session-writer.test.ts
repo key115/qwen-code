@@ -37,6 +37,19 @@ import { TranscriptRepository } from './repository.js';
 import { TranscriptStore } from './store.js';
 import { AppendChannel, nodeTranscriptFileSystem } from './append-channel.js';
 
+// 【補足】このファイルの役割: session-writer.ts の SessionTranscriptWriter（セッションの会話履歴を
+// JSONL ファイルへ書き込むクラス）と、補助関数 cleanMessagesForLogging / isChainParticipant /
+// isLoggableMessage の単体テスト。Writer は store.ts の TranscriptStore.acquireSessionWriter() で
+// 取得され、実行中の会話メッセージを recordMessages() で受け取って永続化する。主な責務:
+//   - 各メッセージに parentUuid を付けて「親子の鎖（chain）」として記録する（再開・巻き戻しの基礎）
+//   - 同じメッセージの再送（会話全体のスナップショットを毎回渡されるなど）を UUID で重複排除する
+//   - active-leaf（現在の会話の末端位置）・last-prompt・タイトル・タグなどのメタデータを追記する
+//   - ストリーミング途中の assistant 断片をバッファし、確定したものだけ書く
+//   - 最初の実メッセージが来るまでファイルを作らない（materialize の遅延）
+// 多くのテストは本物の一時ファイルに書き、readJsonl() で読み返して中身を検証する。
+
+// 【補足】トークン使用量を履歴に残すかどうかを切り替える環境変数を、テストの前後で必ず消しておく
+// （あるテストで設定した値が他のテストに漏れないように）。
 const tempDirs: string[] = [];
 
 beforeEach(() => {
@@ -52,6 +65,7 @@ afterEach(async () => {
   );
 });
 
+// 【補足】以下 make〜 はテスト用のメッセージを作るファクトリ群。UUID は毎回ランダム。
 function makeUserMessage(content: string): UserMessage {
   return {
     type: 'user',
@@ -92,6 +106,8 @@ function makeAssistantMessage(content: string): AssistantMessage {
   };
 }
 
+// 【補足】ストリーミング途中の assistant 断片を作る。stopReason が undefined なら「未完了の断片」
+// （stop_reason: null、usage なし）になる。Writer はこれを最終メッセージが来るまでバッファする。
 function makeAssistantFragment(
   content: AssistantMessage['message']['content'],
   stopReason: AssistantMessage['message']['stop_reason'] | undefined,
@@ -148,6 +164,7 @@ function makeTaskReminderMessage(): AttachmentMessage {
   };
 }
 
+// 【補足】フック（hook: ユーザー定義の外部コマンド）成功時の添付メッセージ。出力が空白だけなら永続化しない対象。
 function makeHookSuccessMessage(
   content: string,
   stdout?: string,
@@ -185,6 +202,8 @@ function makeTombstoneMessage(): TombstoneMessage {
   };
 }
 
+// 【補足】一時ディレクトリに Writer と Store を作る共通ヘルパー（testing/fixtures.ts の
+// createTestTranscriptWriter を使用）。flushIntervalMs: 0 で書き込みを即時に行わせる。
 async function createWriter() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'transcript-writer-'));
   tempDirs.push(dir);
@@ -203,6 +222,7 @@ async function createWriter() {
   return { writer, filePath, store };
 }
 
+// 【補足】JSONL ファイルを読み、1 行ずつ JSON.parse したオブジェクト配列を返す。
 async function readJsonl(
   filePath: string,
 ): Promise<Array<Record<string, unknown>>> {
@@ -214,7 +234,11 @@ async function readJsonl(
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
+// 【補足】cleanMessagesForLogging(): 実行時のメッセージ列から、履歴ファイルに保存すべきものだけを
+// 選び、保存用の形に整える関数のテスト。
 describe('cleanMessagesForLogging', () => {
+  // 【補足】画面表示専用のメッセージ（progress・tool_use_summary・tombstone）は除外し、
+  // 添付（attachment）は userType にかかわらず保存対象として残すことを確認する。
   it('persists attachments while filtering display-only message wrappers', () => {
     const progress: Message = {
       type: 'progress',
@@ -239,6 +263,7 @@ describe('cleanMessagesForLogging', () => {
     expect(isLoggableMessage(progress)).toBe(false);
   });
 
+  // 【補足】出力が空白・改行だけのフック成功通知は捨て、意味のある出力があるものは残すことを確認。
   it('drops empty hook success attachments but keeps meaningful output', () => {
     const empty = makeHookSuccessMessage('', '  ', '\n');
     const meaningful = makeHookSuccessMessage('', 'workspace ready');
@@ -248,6 +273,7 @@ describe('cleanMessagesForLogging', () => {
     expect(isLoggableMessage(meaningful)).toBe(true);
   });
 
+  // 【補足】isVirtual（UI 上は隠れた仮想メッセージ）フラグを外して、通常の履歴エントリとして保存することを確認。
   it('promotes virtual messages to real transcript entries', () => {
     const virtualUser = makeUserMessage('hidden wrapper');
     virtualUser.isVirtual = true;
@@ -260,6 +286,9 @@ describe('cleanMessagesForLogging', () => {
     expect(cleaned).not.toHaveProperty('isVirtual');
   });
 
+  // 【補足】ファイル編集ツールの結果は、ファイル全文（originalFile）を履歴に保存せず、
+  // パスと追加/削除行数だけの要約形式に変換して保存することを確認する（履歴の肥大化防止）。
+  // 元のメッセージオブジェクトは変更しない（非破壊）ことも確認する。
   it('persists compact file tool results without complete file contents', () => {
     const message: UserMessage = {
       type: 'user',
@@ -310,7 +339,10 @@ describe('cleanMessagesForLogging', () => {
   });
 });
 
+// 【補足】isChainParticipant(): そのメッセージが parentUuid の鎖に参加する（親子関係を持つ）かの判定。
 describe('isChainParticipant', () => {
+  // 【補足】user / assistant / system / 添付 / 意味のあるフック出力は鎖に参加し、
+  // 空のフック出力・tool_use_summary・tombstone は参加しないことを確認する。
   it('keeps only transcript chain message types', () => {
     expect(isChainParticipant(makeUserMessage('user'))).toBe(true);
     expect(isChainParticipant(makeAssistantMessage('assistant'))).toBe(true);
@@ -329,7 +361,15 @@ describe('isChainParticipant', () => {
   });
 });
 
+// 【補足】ここからは Store 経由で取得した本物の Writer を使った動作テスト。
 describe('SessionTranscriptWriter through TranscriptStore', () => {
+  // 【補足】バッチ書き込みの途中（2 件目）で失敗した場合のロールバックと再試行の約束（contract）を確認する。
+  // maxBatchBytes: 1 で 1 件ずつ別々に書かせ、second を含む書き込みだけ失敗させる。
+  //   - 同じバッチを並行で 2 回送っても、両方とも同じエラーで失敗し、ファイルは失敗前と同一（first もロールバック）
+  //   - ENOSPC（容量不足: 一時的な障害）: 復旧後に同じバッチを再送すれば正しい親子関係で書ける
+  //   - EIO（I/O エラー: 回復不能扱い）: 以後の書き込み・flush・close もすべて同じエラーで失敗し、
+  //     ファイルには一切触れない（appendFile が呼ばれない）
+  // Promise.allSettled は全 Promise の成否を配列で返す（1 つが失敗しても他を待つ）。
   it.each(['ENOSPC', 'EIO'] as const)(
     'rolls back a failed batch and preserves the retry contract for %s',
     async (code) => {
@@ -420,6 +460,9 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     },
   );
 
+  // 【補足】MCP（外部ツールサーバー）のツール呼び出しで、元のサーバー名・ツール名（mcpInfo、非 ASCII 名を含む）を
+  // 結果が無い時点でも tool_use ブロック内にそのまま保存し、再開時に復元できることを確認する。
+  // 別フィールド（mcpToolIdentities）には分けて保存しない。
   it('persists original MCP identities on tool calls even without a result', async () => {
     const { writer, filePath, store } = await createWriter();
     const assistant = makeAssistantMessage('');
@@ -467,6 +510,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     await store.close();
   });
 
+  // 【補足】最初のメッセージより前に「worktree を使っていない（null）」と明示した状態を保存できることを確認。
+  // undefined（記録なし）と null（明示的に無し）は区別される。
   it('persists an explicit null worktree state before the first message', async () => {
     const { writer, filePath, store } = await createWriter();
 
@@ -482,6 +527,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     await store.close();
   });
 
+  // 【補足】メッセージを 1 件も書かずに close しても、記録済みの worktree 状態は保存されることを確認。
+  // worktree セッションの後片付け（cleanup）に必要な情報を失わないため。
   it('persists worktree state when closing before the first message', async () => {
     const { writer, filePath, store } = await createWriter();
 
@@ -511,6 +558,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     await store.close();
   });
 
+  // 【補足】worktree に入る/出ると、その後のメッセージの cwd・gitBranch が切り替わるが、
+  // トランスクリプトファイル自体は移動しないことを確認する。
   it('updates message runtime metadata without moving the transcript file', async () => {
     const { writer, filePath, store } = await createWriter();
 
@@ -546,6 +595,7 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     await store.close();
   });
 
+  // 【補足】worktree 状態を記録する前の古い形式のファイルでは、状態が null ではなく undefined（不明）になることを確認。
   it('keeps a historical transcript without worktree state as undefined', async () => {
     const { filePath, store, writer } = await createWriter();
     await writer.close();
@@ -574,6 +624,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】メインの鎖が進むたびに、そのメッセージの後ろへ active-leaf（現在の末端）マーカーを書くことを確認。
+  // 再開時はこのマーカーを見て「どの分岐が現在の会話か」を判断する。explicit: false は自動で書かれた印。
   it('records the active leaf after every successful main-chain advance', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -612,6 +664,7 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     );
   });
 
+  // 【補足】サイドチェーン（サブエージェントの会話）を書いても、メイン会話の active-leaf は書かないことを確認。
   it('does not move the main active leaf for sidechain messages', async () => {
     const { writer, filePath } = await createWriter();
 
@@ -628,6 +681,9 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     ).toEqual([]);
   });
 
+  // 【補足】巻き戻し（rewind）で明示的に leaf を指定した後に、タイトルやタグを更新しても、
+  // 最後の active-leaf マーカーは明示的な巻き戻し位置のままであることを確認する
+  // （メタデータ更新で自動マーカーが上書きすると、巻き戻しが取り消されてしまう）。
   it('keeps the explicit active leaf as the last marker after metadata refresh', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -653,6 +709,10 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】永続化必須（durable）の active-leaf マーカーの書き込み（append）またはディスク同期待ち（barrier）が
+  // 失敗した場合、Writer の「次の親カーソル」を動かさないことを確認する。
+  // AppendChannelLease をモック化して失敗を注入し、次のメッセージの親が古い old-leaf のままであることを見る。
+  // `$failurePoint` はテスト名にパラメーターのプロパティを埋め込む vitest の書式。
   it.each([
     { failurePoint: 'append' as const, failureMessage: 'append failed' },
     { failurePoint: 'barrier' as const, failureMessage: 'barrier failed' },
@@ -706,6 +766,7 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     },
   );
 
+  // 【補足】タスクリマインダー（task_reminder 添付）が鎖の中に保存され、次の assistant の親になることを確認。
   it('persists task reminders in the parent chain', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('continue');
@@ -737,6 +798,9 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】画像を返すツール結果が tool_result ブロックの中に保存され、
+  // 内部形式の mediaType が API 形式の media_type に変換されること、
+  // is_error: false は保存時に省略されることを確認する。
   it('writes image tool results inside the tool_result content block', async () => {
     const { writer, filePath } = await createWriter();
     const assistant = makeAssistantMessage('reading image');
@@ -819,6 +883,13 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     ).not.toHaveProperty('is_error');
   });
 
+  // 【補足】親子の鎖の付け方を総合的に確認する中心的なテスト。
+  //   - 最初のメッセージは parentUuid: null、以降は直前のメッセージが親
+  //   - compact 境界は parentUuid: null で鎖を切り、logicalParentUuid に直前を記録し、
+  //     requiresActiveLeafCommit: true（後続の active-leaf で確定が必要）を付ける
+  //   - 境界後のメッセージの書き込み後、compactBoundaryUuid 付きの active-leaf で境界を確定する
+  //   - assistant の usage（トークン数）と requestId（実行時専用）は既定では保存しない
+  //   - セッション ID・cwd・バージョン・git ブランチなどの共通項目が付与される
   it('writes transcript messages with parent chain semantics', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -913,6 +984,9 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】createForkSnapshot()（セッションを分岐コピーするためのスナップショット）が、
+  // ファイルへ保存する場合と同じ変換（仮想フラグ除去・SDK 専用イベント除外・usage 除去・compact 境界の
+  // 鎖切断）をし、タイトル・タグ・実行時設定・内容置換などキャッシュ済みのメタデータも含むことを確認する。
   it('creates fork snapshots with the same projection and cached metadata as persistence', async () => {
     const { writer } = await createWriter();
     const virtualUser = makeUserMessage('virtual but durable');
@@ -998,6 +1072,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】SDK 向けのタスク進捗イベント（task_started / task_progress / task_notification）は
+  // 一時的な通知なので履歴ファイルに保存しないことを確認する。
   it('skips SDK-only task lifecycle system events during persistence', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1053,6 +1129,7 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】内部用の環境変数を有効にすると、assistant の usage（トークン使用量）を保存することを確認。
   it('preserves assistant usage when the internal env switch is enabled', async () => {
     process.env[ENV_EXPOSE_TOKEN_USAGE] = 'true';
     const { writer, filePath } = await createWriter();
@@ -1070,6 +1147,7 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】カスタムプロバイダー（modelSource: 'custom'）の応答は、既定でも usage をそのまま保存することを確認。
   it('preserves custom provider usage in the session transcript by default', async () => {
     const { writer, filePath } = await createWriter();
     const assistant = makeAssistantMessage('custom provider response');
@@ -1097,6 +1175,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】既定ではトークン数は 0 に伏せる（mask する）が、課金関連のクレジット情報
+  // （credits / billable / request_id）は保存することを確認する。
   it('persists credits metadata while masking token usage by default', async () => {
     const { writer, filePath } = await createWriter();
     const assistant = makeAssistantMessage('world');
@@ -1123,6 +1203,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】同じメッセージ列を 2 回渡しても（呼び出し側が毎回会話全体を渡す場合）、
+  // 既に書いた UUID は重複して書かないことを確認する。
   it('deduplicates repeated prefix writes', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1138,6 +1220,10 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     ).toHaveLength(2);
   });
 
+  // 【補足】compact 済みのセッションを再開した後、compact 前の古いユーザーメッセージが再送された場合
+  // （リモート接続の再接続などで起こる）に、圧縮後の履歴を壊さないことを確認する。
+  //   - 'separate': 古いメッセージと返信を別の呼び出しで送る / 'combined': 1 回の呼び出しで送る
+  // どちらでも返信の親は最新の newerAnswer になり、古いメッセージは重複して書かれない。
   it.each(['separate', 'combined'] as const)(
     'preserves compacted history when an old user is replayed in a %s batch',
     async (batch) => {
@@ -1198,6 +1284,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     },
   );
 
+  // 【補足】adoptMainParentUuid() で呼び出し側が親を指定すると、次のメッセージがその親にぶら下がる
+  // （= 会話の分岐を作れる）ことを確認する。
   it('adopts a caller-selected main parent for the next ordered write', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1218,6 +1306,12 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】分岐先の選択方法 4 種で、既存の先頭部分（user, oldAnswer）を再送しても選択が維持されることを確認する。
+  //   - 'adopt'       : adoptMainParentUuid() で親を指定
+  //   - 'hint'        : recordMessages() の第 2 引数で親のヒントを渡す
+  //   - 'rewind'      : 明示的な active-leaf で巻き戻す
+  //   - 'empty-rewind': 先頭まで巻き戻す（親 null）
+  // 再送された古い応答 oldAnswer に引きずられて親が変わると、選んだ分岐が失われる。
   it.each(['adopt', 'hint', 'rewind', 'empty-rewind'] as const)(
     'preserves an explicit %s selection across a repeated prefix',
     async (selection) => {
@@ -1262,6 +1356,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     },
   );
 
+  // 【補足】サイドチェーン（サブエージェントの会話）は isSidechain: true と agentId を付けて、
+  // メインとは独立した鎖（最初は parentUuid: null）として保存されることを確認する。
   it('writes sidechain transcript messages with agent identity', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('delegate');
@@ -1295,6 +1391,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】未完了の assistant 断片（thinking）はすぐには書かずバッファし、最終メッセージ（end_turn）が
+  // 来た時点でまとめて書くことを確認する。断片を受け取った時点の戻り値（次の親）はまだ user のまま。
   it('buffers non-terminal assistant fragments until the terminal assistant arrives', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1339,6 +1437,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】呼び出し側が毎回「これまでの全メッセージ」を渡す累積スナップショット方式でも、
+  // 同様に断片をバッファし、最終的に user → thinking → final の鎖になることを確認する。
   it('buffers non-terminal assistant fragments across cumulative transcript snapshots', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1378,6 +1478,7 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】最終メッセージが来ないまま flush しても、末尾の未完了断片は書かないことを確認する。
   it('does not persist trailing non-terminal assistant fragments on flush', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1403,6 +1504,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     );
   });
 
+  // 【補足】断片のバッファ中に assistant 以外（新しいユーザー入力などの割り込み）が来たら、
+  // 断片を捨て、新しいメッセージを断片より前の user にぶら下げることを確認する。
   it('drops buffered non-terminal assistant fragments when a non-assistant message continues the chain', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1437,6 +1540,9 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】ストリーミングが途中で中断され、エラー通知（API エラーメッセージ）が来た場合は、
+  // それまでに受け取った部分的なテキスト（ツール呼び出しを含まないもの）を保存し、通知をその子にすることを確認。
+  // ユーザーが途中まで見た回答を再開後も失わないため。aborted フラグの有無の両方で検証する。
   it.each([false, true])(
     'persists interrupted text without tools when the error notice arrives (aborted=%s)',
     async (aborted) => {
@@ -1484,6 +1590,9 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     },
   );
 
+  // 【補足】ストリーム復旧で挿入されるプレースホルダー（未完了の tool_use）と、それと対になる
+  // ツール結果（'not executed'）が順番どおりに保存され、すべての parentUuid が実在するエントリを指す
+  // （鎖が途切れない）ことを確認する。
   it('persists the stream recovery placeholder before its paired tool result', async () => {
     const { writer, filePath, store } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1543,6 +1652,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     }
   });
 
+  // 【補足】tombstone（墓標: 既出のメッセージを取り消す印。フォールバックで別モデルに切り替えた時など）が
+  // バッファ中の断片を指したら、その断片を破棄することを確認する。
   it('clears buffered assistant fragments when a tombstone targets them', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1586,6 +1697,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】既存のトランスクリプトを引き継ぐとき、同じワークスペース情報を重複して書かないこと、
+  // reAppendSessionMetadata() を明示的に呼んだときだけ末尾に再追記することを確認する。
   it('does not rewrite workspace metadata when adopting an existing transcript', async () => {
     const { filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1637,6 +1750,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】実行時設定（モデル名・推論強度・コンテキストウィンドウ）が runtime-config エントリとして
+  // 記録され、最新の値に更新されることを確認する。
   it('records runtime config metadata and keeps the latest snapshot cached', async () => {
     const { writer, filePath } = await createWriter();
     await writer.recordRuntimeConfig({
@@ -1673,6 +1788,7 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】メッセージのタイムスタンプは渡された値ではなく書き込み時刻で付け直すことを確認する。
   it('re-stamps transcript timestamp at write time', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1695,6 +1811,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】/resume のようなスラッシュコマンドは「最後のプロンプト（last-prompt）」として記録しないことを確認。
+  // セッション一覧に表示する最後のプロンプトが意味のある依頼文のままになるように。
   it('does not replace last prompt metadata with command-style prompts', async () => {
     const { writer, filePath } = await createWriter();
     const taskPrompt = makeUserMessage('implement auth flow');
@@ -1725,6 +1843,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】別セッションのメッセージを再生（replay）して書くときは、セッション ID・cwd・バージョンなどを
+  // 現在のセッションの値で付け直すことを確認する。
   it('re-stamps session fields when replaying messages from another session', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1748,6 +1868,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】同じファイルに新しい Writer を取得し直すと、既存の UUID を読み込んで重複を防ぎ、
+  // 新しいメッセージを既存の末尾につなげることを確認する。
   it('can restore known UUIDs before continuing a transcript', async () => {
     const { writer, filePath, store } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1777,6 +1899,9 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】reAppendSessionMetadata() は、他プロセスがファイルに直接追記した最新のタイトル・タグ・
+  // ワークスペースを読み取ってから、全メタデータを末尾にまとめて再追記することを確認する。
+  // セッション一覧はファイル末尾を読んでメタデータを得る（session-catalog.ts）ため、最新値を末尾に置く必要がある。
   it('appends metadata entries and re-appends refreshed title/tag state', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1868,6 +1993,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     });
   });
 
+  // 【補足】メタデータしか記録していないセッション（ユーザーが何も送らずに終了したなど）では、
+  // ファイルを作らないことを確認する。空のセッションが一覧に溜まるのを防ぐ。
   it('does not materialize a transcript file for metadata-only sessions', async () => {
     const { writer, filePath } = await createWriter();
 
@@ -1881,6 +2008,7 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     await expect(fs.access(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】worktree 状態 null の記録だけでもファイルを作らないことを確認する。
   it('does not materialize an initial null worktree state when closed before the first message', async () => {
     const { writer, filePath } = await createWriter();
 
@@ -1891,6 +2019,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     await expect(fs.access(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】キャッシュしていたワークスペース情報は、最初のユーザーメッセージでファイルが作られる
+  // （materialize される）ときに先頭へ書き出されることを確認する。
   it('flushes cached workspace directories when the first user message materializes the transcript', async () => {
     const { writer, filePath } = await createWriter();
     const user = makeUserMessage('hello');
@@ -1936,6 +2066,8 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
     ]);
   });
 
+  // 【補足】最初のファイル作成が ENOENT で失敗しても、起動時にバッファしたメタデータ（ワークスペース・要約）を
+  // 失わず、再試行時に 1 回だけ書くことを確認する。AppendChannel を直接作り、open だけ失敗させている。
   it('retains startup metadata when first materialization fails with ENOENT', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'transcript-writer-'));
     tempDirs.push(dir);
@@ -2009,7 +2141,11 @@ describe('SessionTranscriptWriter through TranscriptStore', () => {
   });
 });
 
+// 【補足】recordMessages() の immediate オプション（バッチ待ちせずに即時書き込み）のテスト。
 describe('recordMessages immediate', () => {
+  // 【補足】テスト名の意味: 「immediate を指定すると、バッチ間隔が 60 秒でも即座にディスクへ書く。
+  // 最初の 1 件（ファイル作成: materialize）も、それ以降（追記: append）もタイマーを待たない」。
+  // Promise.race で 1 秒以内に終わるかを判定している。
   it('immediate 在 60s 批量间隔下仍立即落盘：首条（materialize）与后续（append）都不等定时器', async () => {
     const dir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'transcript-immediate-'),
@@ -2036,6 +2172,8 @@ describe('recordMessages immediate', () => {
 
     // 第一条走 materializeTranscript，第二条走 writeOrBuffer 的已物化分支；
     // 批量间隔被钉到 60s，若任一分支仍等定时器，这里必然得到 timeout。
+    // （訳）1 件目は materializeTranscript を、2 件目は writeOrBuffer の「実体化済み」分岐を通る。
+    // バッチ間隔を 60 秒に固定しているので、どちらかの分岐がタイマーを待つと、ここで必ず 'timeout' になる。
     await expect(
       withinBudget(
         writer.recordMessages([makeUserMessage('first')], null, {

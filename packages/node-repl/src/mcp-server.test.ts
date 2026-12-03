@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: mcp-server.ts の createNodeReplMcpServer()（`js` / `js_reset` の 2 ツールを
+// 公開する MCP サーバー）を、本物の MCP クライアント（@modelcontextprotocol/sdk の Client）から呼び出して
+// 検証する結合テスト。ネットワークや標準入出力の代わりに InMemoryTransport（同一プロセス内でつながった
+// 送受信ペア）を使うので、MCP のプロトコル層まで含めて実際の利用に近い形で確認できる。
+// 内部では実際にカーネル子プロセスが起動される。主な検証点:
+// - 公開ツールと入力スキーマ（JSON Schema）、サーバー指示文（instructions）、バージョン
+// - 初回呼び出しで Computer Use 用グローバル `cua` を事前ロードし、ドキュメントを 1 度だけ出すこと
+// - タイムアウト後の回復、固まったカーネルの置き換え、事前ロード中のタイムアウト
+// - ホストが設定したモジュールルートがリセット後も保持されること
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -17,6 +26,10 @@ import {
   resolveContextFromEnv,
 } from './mcp-server.js';
 
+// 【補足】一時ディレクトリを cwd にした MCP サーバーを作り、クライアントと接続して返すヘルパー。
+// client.connect と server.connect は互いの応答を待つので、Promise.all で同時に進める
+// （片方ずつ await するとハンドシェイクが終わらない）。close() でクライアント切断・サーバー破棄
+// （カーネル終了）・一時ディレクトリ削除をまとめて行う。
 async function connected(moduleRoots: string[] = []) {
   const tmpRootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-js-mcp-'));
   const { server, dispose } = createNodeReplMcpServer({
@@ -53,6 +66,10 @@ function textOf(result: unknown): string {
 }
 
 describe('JavaScript MCP server', () => {
+  // 【補足】ツール一覧・入力スキーマ（code 必須、timeout_ms の既定値 30000）・アノテーション
+  // （destructiveHint: 外部に副作用を起こしうる、openWorldHint: 外部世界とやり取りする）を確認する。
+  // MCP クライアント（Qwen Code 等）はこれらを見て承認 UI の要否などを判断するため、契約として固定する。
+  // サーバーのバージョンが package.json と一致することも確認する。
   it('exposes only js and js_reset with compact entry instructions', async () => {
     const { client, close } = await connected();
     try {
@@ -85,6 +102,12 @@ describe('JavaScript MCP server', () => {
     }
   });
 
+  // 【補足】手順:
+  // 1. 初回の js 呼び出し: cua が事前ロード済みで（typeof cua.getApp が function）、
+  //    ランタイムのドキュメント（'Computer Use JavaScript runtime'）が出力に含まれる。
+  // 2. 2 回目: 変数 count が引き継がれ（41 → 42）、ドキュメントは繰り返し出さない（コンテキスト節約）。
+  // 3. cua.rewriteDocumentation() を呼ぶとドキュメントを再出力する（コンテキスト圧縮後の再提示用）。
+  // 4. js_reset 後: 変数は消え（typeof count が undefined）、ドキュメントが再び出る。
   it('preloads cua from an unrelated cwd, emits documentation once, and repeats after reset', async () => {
     const { client, close } = await connected();
     try {
@@ -120,6 +143,9 @@ describe('JavaScript MCP server', () => {
     }
   });
 
+  // 【補足】永遠に終わらない Promise を await するセルを 100ms でタイムアウトさせる。
+  // - 1 回の呼び出しで最終結果（timeout エラー）が返り、「まだ実行中」のような途中状態にならない。
+  // - タイムアウトしたセルの続き（count++）が後から実行されない（replay しない）ので count は 0 のまま。
   it('returns a terminal result in one call and recovers from timeout without replay', async () => {
     const { client, close } = await connected();
     try {
@@ -150,6 +176,10 @@ describe('JavaScript MCP server', () => {
     }
   });
 
+  // 【補足】nodeRepl.signal.waitUntil() で中断シグナルを無視して待ち続ける「固まった」セルの場合、
+  // キャンセルしても終わらないのでホストがカーネルごと置き換える。次の呼び出しは新しいカーネルで動き、
+  // 新カーネルの初回なのでドキュメントが再度出ることを確認する。
+  // カーネル置き換えの猶予時間を含むため、テストのタイムアウトを 15 秒に延ばしている。
   it('replaces a stuck kernel and allows a new call', async () => {
     const { client, close } = await connected();
     try {
@@ -174,6 +204,18 @@ describe('JavaScript MCP server', () => {
     }
   }, 15000);
 
+  // 【補足】初回の cua 事前ロード中にタイムアウトした場合、事前ロードが後から終わっても
+  // ユーザーのコード（preloadEffect = true）が遅れて実行されないことを確認する。
+  // 手順:
+  // 1. 偽の '@qwen-code/cua-sdk/runtime'（runtime.mjs）を作る。読み込まれると entered ファイルを作り、
+  //    release ファイルができるまでトップレベル await で待ち続ける。
+  // 2. Node のモジュールフック（loader.mjs の resolve）で本物の SDK の代わりに偽物を解決させ、
+  //    register.mjs でそのフックを登録する。
+  // 3. NODE_OPTIONS に --import=register.mjs を足す。カーネル子プロセスは process.env を引き継いで
+  //    起動されるので、子プロセス側でフックが有効になる（カーネルは最初の callTool 時に起動される）。
+  // 4. 100ms タイムアウトで js を呼び、entered ができる（事前ロードに入った）のを確認してから結果を待つ。
+  // 5. release を作って事前ロードを完了させ、次の呼び出しで preloadEffect が未定義であることを確認する。
+  // finally で NODE_OPTIONS を元に戻し、他のテストに影響しないようにする。
   it('does not run user code after a timeout during first-call preloading', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-js-preload-'));
     const entered = path.join(dir, 'entered');
@@ -246,6 +288,8 @@ describe('JavaScript MCP server', () => {
     }
   });
 
+  // 【補足】ホスト（サーバー起動時の設定）が指定した node_modules は、js_reset でカーネルを
+  // 作り直しても引き続き bare import（`import("host-fixture")`）で解決できることを 2 回繰り返して確認する。
   it('retains host-configured module roots across reset', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-js-module-'));
     const root = path.join(dir, 'node_modules');
@@ -279,6 +323,8 @@ describe('JavaScript MCP server', () => {
     }
   });
 
+  // 【補足】実行時エラーは isError: true とメッセージで返す。timeout_ms が上限（MAX_TIMEOUT_MS）を超えると
+  // zod の入力検証で拒否され、これも isError: true になる。
   it('reports runtime errors and rejects invalid timeouts', async () => {
     const { client, close } = await connected();
     try {
@@ -300,6 +346,9 @@ describe('JavaScript MCP server', () => {
 });
 
 describe('resolveContextFromEnv', () => {
+  // 【補足】読み取り可能ルートは常に cwd を含み、環境変数 QWEN_NODE_REPL_ROOTS（OS のパス区切り文字
+  // path.delimiter: POSIX は ':'、Windows は ';' で連結）の内容が後ろに追加される。
+  // 環境変数はプロセス全体で共有されるので、finally で必ず元の値に戻す。
   it('defaults readableRoots to cwd and honours QWEN_NODE_REPL_ROOTS', () => {
     const previous = process.env['QWEN_NODE_REPL_ROOTS'];
     try {

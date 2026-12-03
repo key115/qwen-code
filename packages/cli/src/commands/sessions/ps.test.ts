@@ -8,6 +8,20 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import stringWidth from 'string-width';
 import type { SessionRegistryRecord } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: packages/cli/src/commands/sessions/ps.ts（`qwen sessions ps`）の単体テスト。
+// `qwen sessions ps` は Unix の ps のセッション版で、次の 2 種類を一覧表示する:
+//   - 稼働中セッションのレジストリ記録（core の listLiveSessions()。各 qwen プロセスが自分を登録したもの）
+//   - Agent View が管理している（ownership: 'managed'）セッションの状態（listAgentViewSessionStates()）
+// 主な検証内容:
+// 1. 表形式の列位置・経過時間（AGE）表示・長い値の切り詰め（全角文字の表示幅も考慮）
+// 2. --json の JSON Lines 出力。値は加工せず生のまま出すが、受信箱の認証トークン（ipcToken）だけは必ず除く
+// 3. 他プロセスが書いたレジストリ記録に含まれる制御文字・双方向テキスト制御文字を、表では無害化する
+// 4. Agent View の状態が読めなくても、レジストリ側の一覧は出し続ける（部分的な失敗でコマンド全体を止めない）
+// core パッケージ全体をモックにしているのは、本物の一括エクスポート（barrel）を読み込むと遅くなるため。
+
+// 【補足】モック用の関数。vi.mock のファクトリ内ではアロー関数で包んで呼び出し時に参照するので、
+// vi.hoisted() を使わなくても初期化前参照にならない。
+
 const listLiveSessions = vi.fn();
 const listAgentViewSessionStates = vi.fn();
 const ignoreBrokenPipe = vi.fn();
@@ -33,6 +47,8 @@ vi.mock('../../agent-view/supervisor-store.js', () => ({
     listAgentViewSessionStates(...args),
 }));
 
+// 【補足】ignoreBrokenPipe は `qwen sessions ps | head` で読み手が先に閉じても EPIPE で落ちないようにする保護処理。
+// 出力は配列に溜めて検証する。
 const stdout: string[] = [];
 const stderr: string[] = [];
 
@@ -45,6 +61,8 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
 const { psCommand, formatAge, NAME_COL, KIND_COL, PID_COL, AGE_COL } =
   await import('./ps.js');
 
+// 【補足】レジストリ記録 1 件のファクトリ。既定は「90 秒前に起動した PID 4242 のセッション」。
+// Partial<T> は T の全プロパティを省略可能にした型で、上書きしたい項目だけ渡せる。
 function record(
   over: Partial<SessionRegistryRecord> = {},
 ): SessionRegistryRecord {
@@ -62,6 +80,7 @@ function record(
   };
 }
 
+// 【補足】Agent View の状態ファイル 1 件分のファクトリ。ownership が 'managed' のものだけが一覧に出る。
 function managedState(
   over: { ownership?: string; sessionId?: string; cwd?: string } = {},
 ): Record<string, unknown> {
@@ -73,11 +92,13 @@ function managedState(
   return { ownership, sessionId, activeCwd: cwd };
 }
 
+// 【補足】yargs を通さずにコマンドのハンドラーを直接呼ぶヘルパー。
 async function run(argv: Record<string, unknown>): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   await (psCommand.handler as any)(argv);
 }
 
+// 【補足】各テスト前に出力バッファとモックをリセットし、既定では Agent View の管理対象は 0 件とする。
 beforeEach(() => {
   stdout.length = 0;
   stderr.length = 0;
@@ -91,6 +112,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// 【補足】formatAge(ミリ秒) は経過時間を '5s' / '1m' / '3h' / '2d' のような短い表記にする関数。
 describe('formatAge', () => {
   it('scales the unit with the magnitude', () => {
     expect(formatAge(5_000)).toBe('5s');
@@ -99,10 +121,12 @@ describe('formatAge', () => {
     expect(formatAge(50 * 3600_000)).toBe('2d');
   });
 
+  // 【補足】時計のずれなどで起動時刻が未来になっていても、負の値ではなく 0s と表示する。
   it('clamps a record from the future to zero rather than showing a negative age', () => {
     expect(formatAge(-10_000)).toBe('0s');
   });
 
+  // 【補足】単位の切り替わり境界（60 秒、60 分、24 時間）ちょうどで次の単位になり、その直前は前の単位のままであること。
   it('changes unit exactly at the boundary, never one step late', () => {
     expect(formatAge(59_999)).toBe('59s');
     expect(formatAge(60_000)).toBe('1m');
@@ -114,6 +138,7 @@ describe('formatAge', () => {
 });
 
 describe('qwen sessions ps', () => {
+  // 【補足】ヘッダー行（NAME KIND PID AGE DIRECTORY）とデータ行が出ることの基本確認。
   it('prints a table of live sessions', async () => {
     listLiveSessions.mockResolvedValue([record()]);
     await run({ json: false });
@@ -157,6 +182,7 @@ describe('qwen sessions ps', () => {
     expect([NAME_COL, KIND_COL, PID_COL, AGE_COL]).toEqual([22, 10, 9, 10]);
   });
 
+  // 【補足】kind を持たない（古い形式の）記録は対話 UI（tui）として表示する。
   it('shows a record with no kind as the interactive UI', async () => {
     listLiveSessions.mockResolvedValue([record()]);
     await run({ json: false });
@@ -182,6 +208,7 @@ describe('qwen sessions ps', () => {
     );
   });
 
+  // 【補足】どちらの一覧も 0 件なら、空の表ではなく分かりやすい 1 行のメッセージを出す。
   it('says so plainly when nothing is registered', async () => {
     listLiveSessions.mockResolvedValue([]);
     await run({ json: false });
@@ -190,6 +217,8 @@ describe('qwen sessions ps', () => {
     ]);
   });
 
+  // 【補足】Agent View の管理対象は永続的な記録で、プロセスが生きている保証がないため PID と AGE は '-' にする。
+  // ownership が 'adopting'（引き継ぎ中）のものは表示しない。
   it('lists managed records without claiming process liveness', async () => {
     listLiveSessions.mockResolvedValue([]);
     listAgentViewSessionStates.mockResolvedValue([
@@ -212,6 +241,7 @@ describe('qwen sessions ps', () => {
     ]);
   });
 
+  // 【補足】--json ではヘッダー行を出さず、1 セッション 1 行の JSON だけを出す。
   it('emits one JSON object per line with no header', async () => {
     listLiveSessions.mockResolvedValue([record(), record({ pid: 7 })]);
     await run({ json: true });
@@ -221,6 +251,8 @@ describe('qwen sessions ps', () => {
     expect(JSON.parse(stdout[1]).pid).toBe(7);
   });
 
+  // 【補足】出力の保護処理（ignoreBrokenPipe）が、Agent View の状態を読むより前に設定されることを
+  // 呼び出し順の記録で確認する。状態読み込みが失敗してもレジストリの JSON は出力される。
   it('installs the output error guard before reading the managed store', async () => {
     // Both mocks only record that they ran; every expectation is raised
     // afterwards, in the test body. An expectation thrown from inside a
@@ -246,6 +278,8 @@ describe('qwen sessions ps', () => {
     expect(stdout).toEqual([JSON.stringify(rec)]);
   });
 
+  // 【補足】Agent View の状態が読めない場合は、警告を stderr に出したうえで（エラー文の改行・タブは除去）
+  // レジストリの JSON は stdout にそのまま出す。部分的な障害で一覧全体が使えなくなるのを避けるため。
   it('keeps registry JSON available when the supervisor store cannot be read', async () => {
     const rec = record();
     listLiveSessions.mockResolvedValue([rec]);
@@ -280,6 +314,8 @@ describe('qwen sessions ps', () => {
     expect(stdout[0]).not.toContain('\n');
   });
 
+  // 【補足】同じ sessionId でも、管理対象（managed: true 付きの簡易レコード）とレジストリ記録は
+  // 1 つにまとめず別々の行として出す。管理対象の行が先。
   it('keeps managed and registry records separate in JSON', async () => {
     const rec = record({ sessionId: 'managed-1' });
     listLiveSessions.mockResolvedValue([rec]);
@@ -303,6 +339,9 @@ describe('qwen sessions ps', () => {
     expect(JSON.parse(stdout[0]).kind).toBe('external');
   });
 
+  // 【補足】セキュリティ上重要なテスト。レジストリ記録には受信箱（IPC ソケット）に接続するための
+  // 認証トークン ipcToken が入っているが、これを出力すると誰でもセッションを操作できてしまうため必ず除く。
+  // 接続先の ipcPath は残す。
   it('strips the inbox auth token from the JSON output', async () => {
     listLiveSessions.mockResolvedValue([
       record({ ipcPath: '/tmp/a.sock', ipcToken: 'secret-token' }),
@@ -315,12 +354,15 @@ describe('qwen sessions ps', () => {
     expect(stdout[0]).not.toContain('secret-token');
   });
 
+  // 【補足】--json で 0 件なら何も出さない（案内文を JSON として解析させないため）。
   it('prints nothing on stdout for an empty JSON listing', async () => {
     listLiveSessions.mockResolvedValue([]);
     await run({ json: true });
     expect(stdout).toEqual([]);
   });
 
+  // 【補足】レジストリ記録は他のプロセスが書いたもので信頼できない。名前や cwd に含まれる
+  // ESC・CR・LF・TAB を表示前に除き、端末の表示を乱したり偽装したりできないようにする。
   it('neutralizes control sequences coming from another process record', async () => {
     listLiveSessions.mockResolvedValue([
       record({ name: 'ev\x1b[31mil\r', cwd: '/w/a\nb\tc' }),
@@ -340,6 +382,8 @@ describe('qwen sessions ps', () => {
     expect(row).not.toContain('\t');
   });
 
+  // 【補足】Unicode の双方向テキスト制御文字（U+202A〜U+202E、U+2066〜U+2069）は表示上の文字順を入れ替えられるため、
+  // パスを別物に見せかけることができる（いわゆる Trojan Source 型の偽装）。表示用の表では取り除く。
   it('strips bidi overrides that would reorder the rendered row', async () => {
     listLiveSessions.mockResolvedValue([
       record({ name: 'a\u202Eb', cwd: '/w/\u202Dsafe\u2069' }),
@@ -364,6 +408,7 @@ describe('qwen sessions ps', () => {
     expect(JSON.parse(stdout[0]).cwd).toBe('/w/\u202Ereorder');
   });
 
+  // 【補足】長すぎる名前は省略記号（…, U+2026）付きで切り詰め、後ろの列（PID）も表示されたままであること。
   it('truncates an over-long name instead of breaking the columns', async () => {
     listLiveSessions.mockResolvedValue([record({ name: 'x'.repeat(80) })]);
     await run({ json: false });
@@ -382,6 +427,8 @@ describe('qwen sessions ps', () => {
     expect(stdout[1].slice(0, NAME_COL)).toBe(`${'x'.repeat(19)}\u2026  `);
   });
 
+  // 【補足】yargs の option() だけを持つ偽オブジェクトを builder に渡し、--json が既定 false の真偽値オプションとして
+  // 定義されていることを確認する。
   it('declares --json as a boolean that is off by default', async () => {
     const options: Record<string, unknown> = {};
     const yargs = {
@@ -397,6 +444,7 @@ describe('qwen sessions ps', () => {
     expect(options['json']).toMatchObject({ type: 'boolean', default: false });
   });
 
+  // 【補足】全角（CJK）の長い名前でも列幅を表示セル単位で計算し、PID 列の開始位置がずれないこと。
   it('keeps a CJK name inside its column instead of shifting the row', async () => {
     listLiveSessions.mockResolvedValue([record({ name: '项目'.repeat(20) })]);
     await run({ json: false });

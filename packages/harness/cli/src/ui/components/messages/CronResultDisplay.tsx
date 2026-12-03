@@ -10,6 +10,12 @@ import { Box, Text } from 'ink';
 import type { CronResult } from '@qwen-code/core';
 import { theme } from '../../semantic-colors.js';
 
+// 【補足】このファイルの役割: cron（定期実行）ツールの結果を表示するコンポーネント群。
+// エージェントは cron ツール（core: tools/cron-create.ts など）で「指定スケジュールでプロンプトを実行する」ジョブを
+// 作成・削除・一覧できる。その結果（CronResult）を種類ごとに整形して表示する。
+// 呼び出し元: ToolResultDisplay.tsx（ツール結果が CronResult のとき）。
+// durable=false のジョブはこのセッション限りで消えるため [session-only] と明示する。
+
 /** Max prompt length in full-width display (create result). */
 // 作成結果を全幅表示する際のプロンプトの最大長。
 const PROMPT_MAX_FULL = 80;
@@ -21,6 +27,9 @@ interface CronResultDisplayProps {
   result: CronResult;
 }
 
+// 【補足】Extract<Union, 条件> はユニオン型から条件に合うメンバーだけを取り出すユーティリティ型。
+// ここでは CronResult のうち cronResultType が 'create' のものだけを受け取ることを型で表している。
+// 長いプロンプトは末尾を '...' に置き換えて PROMPT_MAX_FULL 文字に収める。
 function CronCreateDisplay({
   result,
 }: {
@@ -65,6 +74,7 @@ function CronCreateDisplay({
   );
 }
 
+// 【補足】ジョブ削除（キャンセル）の結果表示。
 function CronDeleteDisplay({
   result,
 }: {
@@ -144,6 +154,7 @@ function CronListDisplay({
 export const CronResultDisplay: React.FC<CronResultDisplayProps> = ({
   result,
 }) => {
+  // 【補足】判別可能なユニオン型なので、各 case の中では result の型が自動的に絞り込まれる。
   switch (result.cronResultType) {
     case 'create':
       return <CronCreateDisplay result={result} />;

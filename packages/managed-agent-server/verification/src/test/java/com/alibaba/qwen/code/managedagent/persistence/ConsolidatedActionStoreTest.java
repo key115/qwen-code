@@ -31,7 +31,16 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: JdbcManagedActionStore（「アクション」＝ツール実行の承認要求
+// （tool approval。例: write_file を実行してよいか Allow/Deny をユーザーに尋ねる）の保存と、
+// その回答（ACTION_RESPONSE 操作）の受付・配送を担うストア）を、統合スキーマ上で検証する。
+// 流れ: Harness が "action.changed" イベントを出す → apply() で投影（projection）テーブルに反映 →
+// ユーザーが回答 → admit() が操作（ma_operation）と冪等受付票（ma_request_receipt）を作る →
+// ワーカーがリース（claim）を取って配送 → complete() で確定。
+// 検証観点: 1 つのアクションに相反する回答が二重に入らないこと、古いワーカーが確定できないこと、
+// 作成者の所有権が欠けたセッションでは受け付けないこと、保存済みダイジェストの互換性。
 class ConsolidatedActionStoreTest {
+    // 【補足】アクション ID。"tool_approval_" + 32 桁の形式を模したテスト用固定値。
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String ACTION = "tool_approval_01234567890123456789012345678901";
     private ConsolidatedStoreFixture fixture;
@@ -39,6 +48,10 @@ class ConsolidatedActionStoreTest {
     private JdbcManagedActionStore actions;
     private TransactionTemplate transactions;
 
+    // 【補足】準備: 使い捨て DB にスキーマを作り、承認モード manual のセッションを 1 件作る。
+    // AgentStateStore は Mockito のモックにし、findOperation だけ ma_operation を直接読む実装に差し替える
+    // （ストアが依存する他の大量のメソッドを用意せずに済ませるため）。最後に「requested（回答待ち）」状態の
+    // アクションを 1 件投影しておく。
     @BeforeEach
     void initialize() throws Exception {
         fixture = ConsolidatedStoreFixture.open("action");
@@ -67,6 +80,9 @@ class ConsolidatedActionStoreTest {
         }
     }
 
+    // 【補足】投影したアクションは actions.find/list で見えるが、拡張レコード（タスク一覧）には混ざらない。
+    // 本体 JSON（選択肢・回答）は ma_resource に置き、ma_resource_ref でセッション記録が参照を所有する
+    // （requested で 1 件、decided で回答本体が増えて 2 件）。回答済みになると未決一覧 list からは消える。
     @Test
     void actionProjectionOwnsReferencesAndDoesNotEnterDomainQueries() throws Exception {
         assertThat(actions.find("tenant", "session", ACTION).orElseThrow().state()).isEqualTo("requested");
@@ -80,6 +96,12 @@ class ConsolidatedActionStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource_ref WHERE owner_kind='SESSION_RECORD'", Long.class)).isEqualTo(2);
     }
 
+    // 【補足】1 アクションにつき回答の「枠（decision slot）」は 1 つ。手順:
+    // 1. key1 で allow を受付 → 同じキー・同じ内容の再送は同じ操作を返す（冪等）。
+    // 2. 別キーでも同じ allow なら「再生（replayed）」扱いで受理、deny（逆の回答）は拒否。
+    // 3. 同じキーで内容（digest）が違えば拒否。
+    // 4. ワーカーのリースが期限切れ（claim_until=0）になっても、別の回答の実行は受け付けない。
+    // 結果として操作行・受付票はそれぞれ 1 件のまま。
     @Test
     void decisionSlotBlocksOppositeAnswersAndLeaseExpiryCannotAdmitAnotherExecution() {
         var first = admit("key1", "request1", response("allow"));
@@ -94,6 +116,9 @@ class ConsolidatedActionStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt WHERE namespace='ACTION_DECISION'", Long.class)).isEqualTo(1);
     }
 
+    // 【補足】リースの世代（claim_generation）によるフェンシング: 受付時点の古い OperationRecord で complete()
+    // しても確定されず、現在の世代 2 の記録で呼んだときだけ確定する。また結果不明（UNKNOWN）の操作は
+    // 二重実行の危険があるため、配送対象（deliverable）に含めない。
     @Test
     void staleWorkerCannotSettleReclaimedActionAndUnknownIsNotDeliverable() {
         OperationRecord original = admit("key1", "request1", response("allow")).operation();
@@ -109,6 +134,9 @@ class ConsolidatedActionStoreTest {
         assertThat(actions.deliverable(100)).isEmpty();
     }
 
+    // 【補足】セッション作成の受付票（SESSION_CREATE_ACTOR）に actor が記録されていても、セッション行自体に
+    // 永続化された所有者情報が無ければ、その actor による回答は action_forbidden で拒否される。
+    // 受付票から所有権を「復元」してしまうと、権限確認の抜け道になるため。
     @Test
     void creationReceiptDoesNotRestoreMissingPersistedOwnership() {
         jdbc.update("UPDATE ma_session SET workspace_id='workspace',workspace_generation=1,"
@@ -127,6 +155,8 @@ class ConsolidatedActionStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation", Long.class)).isZero();
     }
 
+    // 【補足】回答のダイジェストは DB に保存されて後で比較されるため、計算方法（フィールド順を含む）が変わって
+    // いないことを固定値で確認する互換性テスト。
     @Test
     void preservesThePersistedDecisionDigestAndItsFieldOrder() {
         JsonNode response = JSON.createObjectNode()
@@ -140,6 +170,10 @@ class ConsolidatedActionStoreTest {
         return transactions.execute(status -> actions.admit("tenant", "session", null, "anonymous", key, digest, ACTION, response, 10));
     }
 
+    // 【補足】Harness が出す "action.changed" イベント（managed_session_event_v1 形式の JSON）を組み立て、
+    // actions.apply() で投影させるヘルパー。選択肢（options）と回答（decision）の本体は storeBody で
+    // ma_resource に置き、イベントには {resourceId, digest...} という参照（Ref）だけを入れる。
+    // 最後の引数のラムダは、参照から ma_resource の行を読み出すリゾルバー。
     private void project(String state, JsonNode answer, long sequence) throws Exception {
         ObjectNode options = JSON.createObjectNode().put("v", 3).put("requestId", ACTION).put("turnId", "turn")
                 .put("functionCallId", "call").put("toolName", "write_file").put("policyRevision", "hosted-tool-approval/1")
@@ -173,6 +207,7 @@ class ConsolidatedActionStoreTest {
                                 row.getString("sha256"), row.getBytes("inline_bytes")), "tenant", "session", id)));
     }
 
+    // 【補足】JSON 本体を SHA-256 付きで ma_resource にインライン保存し、イベントに埋め込む参照オブジェクトを返す。
     private ObjectNode storeBody(String id, String kind, JsonNode body) throws Exception {
         byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
         String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));

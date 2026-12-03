@@ -38,6 +38,16 @@
 //! Win32 アダプターがトークンの情報を集め、このモジュールが判定する。
 //! Win32 に依存していないため、単体テストはどのホストでも実行できる。
 
+// 【補足】このファイルの役割（読み方のガイド）:
+// - 「トークン（access token）」は Windows でプロセスの権限（誰として・どのグループ・どの特権で動くか）
+//   を表すオブジェクト。Java のセキュリティコンテキストに近いが、OS がファイル等のアクセス判定に直接使う。
+// - 管理者権限で動く Driver がそのままブラウザーを起動すると、ブラウザー（＝Web ページの
+//   攻撃対象）が管理者権限を持ってしまう。そこで権限を落とした標準ユーザートークンを作って起動する。
+// - このファイルは「どのトークンを使うか」「作ったトークンが十分に弱いか」の判定だけを担当する純粋関数群。
+//   実際に Win32 API でトークンを読み取り・生成するのは browser_standard_user.rs
+//   （browser_launch_context() などから browser_launch_token() / validate_standard_user_token() を呼ぶ）。
+// - windows_command_line() は standard_user_launch.rs が CreateProcess 用のコマンドラインを作るのに使う。
+
 /// Mandatory integrity level RIDs (`SECURITY_MANDATORY_*_RID`).
 ///
 /// 必須整合性レベルを表す RID（`SECURITY_MANDATORY_*_RID`）。
@@ -116,6 +126,11 @@ pub(crate) const STANDARD_USER_PRIVILEGES: &[&str] = &[
 /// Choose the browser token for a Driver with these token facts.
 ///
 /// Driver のトークン情報に基づき、ブラウザーに使うトークンを選ぶ。
+// 【補足】次のどれか 1 つでも当てはまれば「昇格している」とみなし、標準ユーザートークンを使う:
+// - TokenElevation が true
+// - Administrators グループが有効（UAC 無効や組み込み Administrator の場合、フラグが false でも管理者）
+// - 整合性レベルが High（0x3000）以上（System の 0x4000 も含む）
+// 安全側に倒すため、指標を OR で組み合わせている。
 pub(crate) fn browser_launch_token(driver: &TokenFacts) -> BrowserLaunchToken {
     if driver.elevated
         || driver.administrators == AdministratorsMembership::Enabled
@@ -148,6 +163,11 @@ pub(crate) fn privileges_beyond_standard_user(privileges: &[String]) -> Vec<&str
 /// 求める。Windows では低い整合性レベルのプロセスから高い整合性レベルのプロセスには
 /// 書き込めないため、ブラウザーから昇格した Driver プロセスを改変できない。このレベルの
 /// 順序が重要であり、`derived.elevated` は意図的に無視する。モジュールの説明を参照。
+// 【補足】検証は 4 段階。どれかに引っかかれば理由文字列付きで Err を返す:
+// 1. Administrators グループが有効のまま → NG
+// 2. 整合性レベルが Medium（0x2000）より高い → NG
+// 3. 整合性レベルが Driver 以上 → NG（ブラウザーから Driver プロセスへの書き込みを OS が止められない）
+// 4. 標準ユーザーが持たない特権（SeDebugPrivilege など）が残っている → NG
 pub(crate) fn validate_standard_user_token(
     driver: &TokenFacts,
     derived: &TokenFacts,
@@ -191,6 +211,7 @@ pub(crate) fn standard_user_token_unavailable_message(reason: &str) -> String {
     )
 }
 
+// 【補足】Windows の文字列は UTF-16 なので、比較用に u16 の定数として持つ。
 const BACKSLASH: u16 = b'\\' as u16;
 const QUOTE: u16 = b'"' as u16;
 
@@ -219,6 +240,14 @@ pub(crate) fn windows_command_line(program: &[u16], args: &[Vec<u16>]) -> Result
     Ok(line)
 }
 
+// 【補足】Windows では引数を配列ではなく 1 本の文字列として渡し、受け側（CommandLineToArgvW）が分割する。
+// そのため空白・引用符・バックスラッシュを含む引数は、独特の規則でエスケープしないと別の引数に
+// 分かれたり、引数を注入されたりする。規則:
+// - 空・空白/タブ/改行・引用符を含むなら全体を "..." で囲む
+// - 引用符の直前にある n 個のバックスラッシュは 2n+1 個にして \" とする
+// - 閉じ引用符の直前の末尾バックスラッシュは 2 倍にする（閉じ引用符をエスケープしてしまわないため）
+// - それ以外のバックスラッシュはそのまま
+// 例: `a b\` → `"a b\\"`、`say"hi` → `"say\"hi"`、`C:\p\q`（特殊文字なし）→ そのまま
 fn append_quoted_argument(line: &mut Vec<u16>, arg: &[u16]) {
     let needs_quotes = arg.is_empty()
         || arg
@@ -267,6 +296,8 @@ mod tests {
         }
     }
 
+    // 【補足】テスト用のトークン情報。elevated_admin は昇格した管理者 Driver、
+    // standard_user は正しく権限を落とした派生トークンの典型例。
     fn elevated_admin() -> TokenFacts {
         facts(
             true,
@@ -290,6 +321,7 @@ mod tests {
         )
     }
 
+    // 【補足】昇格していない Driver は自分のトークンをそのまま使う（従来の挙動を変えない）ことを検証。
     #[test]
     fn non_elevated_driver_keeps_its_own_token() {
         // A standard user, and an administrator's UAC-filtered token.
@@ -307,6 +339,8 @@ mod tests {
         }
     }
 
+    // 【補足】昇格の指標（フラグ / Administrators 有効 / High 以上の整合性）のどれか 1 つだけでも
+    // 標準ユーザートークンに切り替わることを、パターンごとに検証する。
     #[test]
     fn elevated_driver_uses_a_standard_user_token() {
         // Elevated administrator with UAC on.
@@ -368,6 +402,8 @@ mod tests {
         );
     }
 
+    // 【補足】正しく権限を落としたトークン（Administrators が拒否専用または無し、標準特権のみ）が
+    // 受理されることを検証。許可リストの特権をすべて持っていても OK であることも確認する。
     #[test]
     fn verified_standard_user_token_is_accepted() {
         assert_eq!(
@@ -392,6 +428,7 @@ mod tests {
         );
     }
 
+    // 【補足】派生トークンは TokenElevation フラグではなく、グループ所属で判定されることを検証。
     #[test]
     fn derived_token_is_judged_by_groups_not_the_inherited_elevation_flag() {
         // A SAFER token derived from an elevated token keeps TokenElevation
@@ -413,6 +450,7 @@ mod tests {
             .contains("Administrators enabled"));
     }
 
+    // 【補足】整合性レベルが Medium を超える、または Driver 以上だと拒否されることを検証。
     #[test]
     fn derived_token_must_be_medium_or_lower_and_below_the_driver() {
         let mut high = standard_user();
@@ -440,6 +478,7 @@ mod tests {
         );
     }
 
+    // 【補足】管理者向けの危険な特権が 1 つでも残っていれば拒否され、エラー文にその特権名が入ることを検証。
     #[test]
     fn derived_token_must_not_keep_administrative_privileges() {
         for privilege in [
@@ -466,6 +505,7 @@ mod tests {
         );
     }
 
+    // 【補足】トークン作成失敗時のメッセージが、昇格トークンでの代替起動をしないと明示していることを検証。
     #[test]
     fn unavailable_token_message_refuses_the_elevated_fallback() {
         let message = standard_user_token_unavailable_message("SaferCreateLevel failed");
@@ -553,6 +593,8 @@ mod tests {
         }
     }
 
+    // 【補足】空白・空文字・末尾バックスラッシュ・引用符・タブなど厄介な引数でも、
+    // 組み立てたコマンドラインを参照パーサーで分解すると元の引数配列に戻る（往復一致）ことを検証。
     #[test]
     fn command_line_round_trips_browser_arguments() {
         let program = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
@@ -572,6 +614,7 @@ mod tests {
         assert_eq!(parse_arguments(&line), args);
     }
 
+    // 【補足】特殊文字を含まない引数は余計な引用符を付けず、そのまま出力されることを検証。
     #[test]
     fn simple_arguments_stay_unquoted() {
         assert_eq!(
@@ -580,6 +623,7 @@ mod tests {
         );
     }
 
+    // 【補足】引用符を含むプログラム名・空のプログラム名・NUL 文字を含む引数は安全に表現できないため拒否されることを検証。
     #[test]
     fn command_line_rejects_unquotable_input() {
         assert!(command_line(r#"C:\bad"name.exe"#, &[]).is_err());

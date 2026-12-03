@@ -7,6 +7,15 @@
 import { describe, expect, it } from 'vitest';
 import { getDiffStat, hasHunks, createPatchSmart } from './diffOptions.js';
 
+// 【補足】このファイルの役割: diffOptions.ts の 3 つのユーティリティの単体テスト。
+// - hasHunks(): パッチ文字列にハンク（`@@ ... @@` で始まる変更ブロック）があるかの判定
+// - createPatchSmart(): 空白だけの変更でも差分が消えない unified diff 生成
+// - getDiffStat(): 「モデルの提案」と「ユーザーの修正」を分けた追加/削除の行数・文字数の集計
+// これらは edit.ts / write-file.ts などのファイル編集ツールの確認ダイアログとテレメトリで使われるため、
+// 判定を誤ると「変更なし」と誤表示されたり統計が狂ったりする。
+
+// 【補足】hasHunks: ヘッダー（Index/---/+++ 行）だけのパッチは「変更なし」と判定し、
+// `@@` 行があるときだけ true になることを確認する。
 describe('hasHunks', () => {
   it('should return false for empty string', () => {
     expect(hasHunks('')).toBe(false);
@@ -25,6 +34,9 @@ describe('hasHunks', () => {
   });
 });
 
+// 【補足】createPatchSmart: まず空白無視で差分を作り、ハンクが無ければ空白込みで作り直す仕様の検証。
+// 1 つ目の it は「インデントだけ変えた」ケースでも差分（`@@`・`-`/`+` 行）が出ることを確認する。
+// これが無いと再インデントの編集が「No changes detected」と表示されてしまう。
 describe('createPatchSmart', () => {
   it('should show diff for whitespace-only changes', () => {
     const patch = createPatchSmart(
@@ -62,6 +74,11 @@ describe('createPatchSmart', () => {
   });
 });
 
+// 【補足】getDiffStat(fileName, oldStr, aiStr, userStr) は 3 つの版を比較する:
+//   oldStr → aiStr の差分 = model_*（モデルが提案した変更量）
+//   aiStr → userStr の差分 = user_*（ユーザーが確認時に手で直した変更量）
+// 文字数は差分行の先頭記号（+/-）を除いた長さ。例: 'line3' の追加は added_chars=5。
+// 各 it はこの 2 系統が混ざらず正しく数えられることを、追加・削除・変更の組み合わせで確認する。
 describe('getDiffStat', () => {
   const fileName = 'test.txt';
 
@@ -116,6 +133,7 @@ describe('getDiffStat', () => {
     });
   });
 
+  // 【補足】1 行の書き換えは「1 行削除 + 1 行追加」として数える（'line2'=5 文字削除、'line_two'=8 文字追加）。
   it('should correctly report model modifications', () => {
     const oldStr = 'line1\nline2\nline3\n';
     const aiStr = 'line1\nline_two\nline3\n';
@@ -133,6 +151,8 @@ describe('getDiffStat', () => {
     });
   });
 
+  // 【補足】ここからは userStr が aiStr と異なるケース。user_* はモデル提案（aiStr）との差だけを数え、
+  // 元ファイル（oldStr）との差ではないことがポイント。
   it('should correctly report user additions', () => {
     const oldStr = 'line1\nline2\n';
     const aiStr = 'line1\nline2\nline3\n';
@@ -201,6 +221,7 @@ describe('getDiffStat', () => {
     });
   });
 
+  // 【補足】末尾改行の無い 1 行ファイルでも、書き換えは追加 1・削除 1 として数えられることを確認する。
   it('should report a single line modification as one addition and one removal', () => {
     const oldStr = 'hello world';
     const aiStr = 'hello universe';
@@ -218,6 +239,8 @@ describe('getDiffStat', () => {
     });
   });
 
+  // 【補足】空白だけの変更でも統計が 0 にならないこと（内部の structuredPatchSmart も空白込みへ
+  // フォールバックすること）を確認する。文字数は実装詳細なので expect.any(Number) で緩く比較している。
   it('should count whitespace-only changes', () => {
     const oldStr = '    foo();\n';
     const aiStr = '        foo();\n';

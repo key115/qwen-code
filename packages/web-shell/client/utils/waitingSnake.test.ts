@@ -20,10 +20,17 @@ import {
   type WaitingSnakeState,
 } from './waitingSnake';
 
+// 【補足】このファイルの役割: utils/waitingSnake.ts（応答待ち中に遊べるスネークゲームのロジック部分）の単体テスト。
+// ゲーム状態は不変（immutable）なオブジェクトで、tickWaitingSnake() などの関数は新しい状態を返す
+// 純粋関数として書かれている（React の state 更新と相性がよい）。描画と入力処理は components/WaitingMinigame.tsx が担う。
+// 乱数は引数で注入できるので、テストでは常に 0 を返す関数を渡して餌の位置を決定的にしている。
+
+// 【補足】firstFood: 乱数の代わりに常に 0 を返す（＝空きマスの先頭に餌を置く）。head(): 蛇の頭（配列の先頭要素）。
 const firstFood = (): number => 0;
 const head = (state: WaitingSnakeState) => state.snake[0]!;
 
 describe('waiting snake engine', () => {
+  // 【補足】初期状態: 既定の盤面サイズ・長さ 3・右向きで、餌が蛇の体と重ならない位置に置かれる。
   it('creates a short snake moving right with food off the body', () => {
     const state = createWaitingSnake({ random: firstFood });
     expect(state.rows).toBe(WAITING_SNAKE_ROWS);
@@ -38,6 +45,7 @@ describe('waiting snake engine', () => {
     ).toBe(false);
   });
 
+  // 【補足】1 tick（1 フレーム）で頭が進行方向に 1 マス進み、餌を食べなければ長さは変わらない。
   it('moves one cell per tick and keeps the length', () => {
     const state = createWaitingSnake({ random: firstFood });
     const next = tickWaitingSnake(state, firstFood);
@@ -45,6 +53,11 @@ describe('waiting snake engine', () => {
     expect(next.snake).toHaveLength(WAITING_SNAKE_LENGTH);
   });
 
+  // 【補足】方向転換の入力はキュー（pending）に溜め、tick ごとに 1 つずつ適用する。
+  // - 現在の向き（右）の真逆（左）は即死になるので無視して同じ state を返す。
+  // - キューは最大 2 件で、3 件目（down）は捨てられる。
+  // - tick ごとにキューの先頭から向きが変わる（up → left）。
+  // これにより、tick の間に素早く 2 回キーを押しても入力が失われない。
   it('queues turns and ignores reversals', () => {
     const state = createWaitingSnake({ random: firstFood });
     const reversed = turnWaitingSnake(state, 'left');
@@ -61,6 +74,7 @@ describe('waiting snake engine', () => {
     expect(afterLeft.direction).toBe('left');
   });
 
+  // 【補足】頭の 1 マス先に餌を置いて tick すると、スコア +1・長さ +1 になり、新しい餌が別の場所に置かれる。
   it('eats food, grows and scores', () => {
     const state = createWaitingSnake({ random: firstFood });
     const ahead = {
@@ -74,6 +88,7 @@ describe('waiting snake engine', () => {
     expect(next.food).not.toEqual(ahead);
   });
 
+  // 【補足】壁に当たるとゲームオーバー（over=true）。幅 6 の盤面で右へ進み続ければ必ず壁に当たる。
   it('ends the game at a wall', () => {
     let state = createWaitingSnake({ rows: 3, cols: 6, random: firstFood });
     state = { ...state, food: null };
@@ -83,6 +98,7 @@ describe('waiting snake engine', () => {
     expect(state.over).toBe(true);
   });
 
+  // 【補足】頭（2,3）が上に進むと（1,3）にある自分の体にぶつかるよう配置し、ゲームオーバーになることを確認する。
   it('ends the game when the head enters the body', () => {
     const base = createWaitingSnake({ rows: 5, cols: 8, random: firstFood });
     const state: WaitingSnakeState = {
@@ -102,6 +118,7 @@ describe('waiting snake engine', () => {
     expect(next.over).toBe(true);
   });
 
+  // 【補足】一時停止中の tick は何もせず同じ state を返す。リスタートは盤面サイズを保ったままスコアと終了状態をリセットする。
   it('pauses and restarts without changing dimensions', () => {
     const state = createWaitingSnake({ rows: 4, cols: 9, random: firstFood });
     const paused = toggleWaitingSnakePause(state);
@@ -118,6 +135,7 @@ describe('waiting snake engine', () => {
     expect(restart.over).toBe(false);
   });
 
+  // 【補足】描画用グリッド（Uint8Array、行×列を 1 次元に並べたもの）で、体=1・頭=2・餌=3 と区別されること。
   it('renders body, head and food distinctly', () => {
     const state = createWaitingSnake({ rows: 3, cols: 6, random: firstFood });
     const grid = waitingSnakeRenderGrid(state);
@@ -130,6 +148,7 @@ describe('waiting snake engine', () => {
     expect(grid[foodIndex]).toBe(3);
   });
 
+  // 【補足】tick 間隔は 240ms から 1 点ごとに 5ms 短くなり、最短 100ms で下げ止まる。負のスコアは 0 扱い。
   it('accelerates with score and has a floor', () => {
     expect(waitingSnakeTickMs(0)).toBe(240);
     expect(waitingSnakeTickMs(5)).toBe(215);

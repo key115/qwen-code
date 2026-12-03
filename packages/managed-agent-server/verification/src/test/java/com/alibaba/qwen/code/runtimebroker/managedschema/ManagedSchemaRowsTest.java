@@ -17,7 +17,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: ManagedSchemaRows（JDBC の ResultSet の 1 行を Map<列名, 値> に変換する共通処理）の検証。
+// ManagedSchemaRows は JDBC ドライバー（MySQL Connector/J・MariaDB・H2 など）ごとの型の違いを吸収し、
+// - 宣言済みの識別子列（tenant_id, actor_id 等）は UTF-8 文字列にデコード
+// - is_ で始まる宣言済みの真偽値列は Boolean に
+// - それ以外（BLOB 等）はバイト列のまま保持
+// といった、ドライバーに依存しない値を返す。テストではドライバー差を再現するため、Proxy で ResultSet を包んで
+// getObject() の戻り値の型を変えたり、getTimestamp() を禁止したりしている。
 class ManagedSchemaRowsTest {
+    // 【補足】DATETIME 列は「壁時計の時刻（タイムゾーンなしの日時）」としてそのまま読むことを確認する。
+    // ResultSet.getTimestamp() は接続のタイムゾーン設定で値がずれることがあるため、プロキシで呼ぶと例外になるようにし、
+    // それでも正しい Timestamp が得られる（＝getTimestamp に頼っていない）こと、NULL は null のままであることを検証する。
     @Test
     void keepsDatetimeWallClockValuesIndependentOfDriverTimestampZone() throws Exception {
         JdbcDataSource source = new JdbcDataSource();
@@ -50,6 +60,16 @@ class ManagedSchemaRowsTest {
         }
     }
 
+    // 【補足】ドライバーごとに異なる getObject() の型に左右されないことを確認する。
+    // differentObjectTypes() で、getObject() が Long の代わりに BigInteger、Boolean の代わりに byte(0/1) を返す
+    // 「別のドライバー」を模擬する。ManagedSchemaRows.read() は列の JDBC 型（Types.BIGINT 等）を見て
+    // getLong()/getBoolean() などの型付きメソッドで読むため、getObject() の違いは結果に影響しない。
+    // - tenant_id / actor_id: VARBINARY の UTF-8 バイトを文字列に戻す（末尾スペースや漢字も保持）
+    // - record_bytes: バイト列をそのまま保持（0x00 や 0xfe を壊さない）
+    // - revision: 2^53+1 のような JavaScript の安全な整数範囲を超える値も long で正確に保持
+    // - is_enabled / is_rewind_pending: TINYINT 型かつ宣言済み真偽値列なので Boolean.TRUE
+    // - is_quarantined: 名前は真偽値列だが CASE 式の結果は INTEGER 型なので、変換されず整数 1 のまま
+    // - NULL はどの型でも null、gmt_create（BIGINT UNSIGNED）はエポックミリ秒の long
     @Test
     void mapsDriverIndependentScalarsDecodingActorIdentityAndPreservingPayloadBytes() throws Exception {
         JdbcDataSource source = new JdbcDataSource();
@@ -94,6 +114,8 @@ class ManagedSchemaRowsTest {
         }
     }
 
+    // 【補足】識別子列の値が UTF-8 として不正（0xff 単独）なら SQLException で拒否し、
+    // 文字化けした ID を黙って使わないこと、NULL の識別子は null のまま返すことを確認する。
     @Test
     void rejectsInvalidIdentityBytesAndPreservesNullIdentities() throws Exception {
         JdbcDataSource source = new JdbcDataSource();
@@ -106,6 +128,8 @@ class ManagedSchemaRowsTest {
         }
     }
 
+    // 【補足】H2 の ResultSet を包み、getObject() が Long なら BigInteger、Boolean なら byte(1/0) を返すように変える。
+    // H2 とは異なる型を返す JDBC ドライバー（例: UNSIGNED 列に BigInteger を返すもの）の振る舞いを再現するため。
     private static ResultSet differentObjectTypes(ResultSet result) {
         return (ResultSet) Proxy.newProxyInstance(ManagedSchemaRowsTest.class.getClassLoader(),
                 new Class<?>[] {ResultSet.class}, (proxy, method, arguments) -> {

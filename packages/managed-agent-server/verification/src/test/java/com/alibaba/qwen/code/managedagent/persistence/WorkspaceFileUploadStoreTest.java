@@ -55,6 +55,18 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 
+// 【補足】このファイルの役割: WorkspaceFileUploadStore（Web UI などからワークスペースへファイルをアップロードする処理）の単体テスト。
+// アップロードの流れ:
+//   1. 権限・スコープ（scopeRevision）・パスを検証してから本文を読む。
+//   2. 操作（ma_operation の WORKSPACE_UPLOAD、メタデータのみ。本文は DB に保存しない）を RUNNING で記録し、
+//      ストレージ所有者（ma_storage_owner）の member_count を 1 増やす＝「共有メンバー」としてストレージを使用中にする。
+//   3. DB トランザクションの外でファイルプロセス（WorkspaceFileProcess、CLI の files サブコマンド）に書き込ませる。
+//   4. 結果が completed / failed なら操作を確定し member_count を戻す。結果不明（通信失敗）や pending なら
+//      メンバーのまま残し、後で reconcile()（バックグラウンド照合）や query() が upload-status で状態を問い合わせる。
+// 共有メンバーがいる間は、ストレージの物理的なフェンス（移行・退役のための排他）や保守作業（worktree 準備など）は
+// 待たされる。逆にフェンス中・保守中は新しいアップロードを拒否する。この排他の組み合わせを重点的に検証する。
+// assertSharedMembers(n) は、member_count と「実行中のランタイム＋RUNNING のアップロード」の数が一致することを確認する不変条件チェック。
+// サブクラス WorkspaceFileUploadMySqlIT が source() を上書きして実 MySQL で再実行する。
 class WorkspaceFileUploadStoreTest {
     @TempDir
     Path temp;
@@ -69,11 +81,14 @@ class WorkspaceFileUploadStoreTest {
     ObjectMapper mapper;
     String workspace;
 
+    // 【補足】テストごとの H2 インメモリ DB（MySQL 互換モード）。MySQL 版の結合テストで上書きされる。
     protected DataSource source() {
         return new DriverManagerDataSource("jdbc:h2:mem:uploads-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】ローカルプロセス実行の設定（node と CLI のパス）を入れ、WorkspaceCreationStore で実際にワークスペースを作成し、
+    // ファイル閲覧ストアとアップロードストアを組み立てる。SSH サービスはモック。
     @BeforeEach
     void setUp() throws Exception {
         DataSource source = source();
@@ -99,19 +114,26 @@ class WorkspaceFileUploadStoreTest {
         uploads = store();
     }
 
+    // 【補足】アップロードストアを新しく作るヘルパー（再起動後の別インスタンスを模擬）。Runnable::run を渡して
+    // バックグラウンド処理を同じスレッドで即時実行させ、テストを決定的にしている。
     WorkspaceFileUploadStore store() {
         return com.alibaba.qwen.code.managedagent.VerificationFixtures.configure(new WorkspaceFileUploadStore(files, registry, guard, ssh, properties, jdbc, manager, mapper, Runnable::run));
     }
 
+    // 【補足】ワークスペースルートの現在の scopeRevision を取得するヘルパー。
     String revision() {
         return files.scope("tenant", "actor", workspace, ".").revision();
     }
 
+    // 【補足】ワークスペースルートに byte[] をアップロードするヘルパー。id はクライアントが付けるアップロード ID（冪等キー）。
     WorkspaceFileUploadStore.UploadResult upload(String id, String path, String revision, byte[] bytes) {
         return uploads.upload("tenant", "actor", workspace, ".", path, revision, id,
                 new ByteArrayInputStream(bytes), bytes.length);
     }
 
+    // 【補足】セッション経由のアップロードは、受付時のセッションのコンテキスト（cwdRelative=src）を操作に固定して保存し、
+    // 後でセッションの作業ディレクトリが変わっても、照合（reconcile）は元のコンテキストで upload-status を問い合わせることを検証する。
+    // 1 回目は結果不明の例外、2 回目（照合時）は本文（data）を送らず状態だけ聞く。セッション削除後は結果も見えなくなる。
     @Test
     void sessionUploadFreezesItsOriginalBindingForReconciliationAndRejectsDeletedSessions() {
         var binding = files.scope("tenant", "actor", workspace, ".").binding();
@@ -153,6 +175,8 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】ファイルプロセスの応答を偽造するヘルパー。要求の files から operation と data（本文）を除き、state / code を付けて返す。
+    // @SuppressWarnings("unchecked") は Map へのキャストの型安全性警告を抑止する指定。
     @SuppressWarnings("unchecked")
     static Map<String, Object> response(Map<String, Object> request, String state, String code) {
         Map<String, Object> file = new LinkedHashMap<>((Map<String, Object>) request.get("files"));
@@ -165,6 +189,9 @@ class WorkspaceFileUploadStoreTest {
         return Map.of("files", file);
     }
 
+    // 【補足】基本動作を検証する: ファイルプロセスはトランザクション外で呼ばれ、その間は共有メンバー 1 でフェンスできない、
+    // DB には本文を保存しない、結果の SHA-256・サイズ・scopeRevision が正しい、同じ ID の再送は保存済み結果を返す（再書き込みしない）、
+    // 完了後は共有メンバーが 0 に戻る。ファイル名に中国語を使い、非 ASCII 名も扱えることも確認している。
     @Test
     void persistsOnlyMetadataSharesStorageOutsideTransactionsAndReplaysCompletedResult() {
         String id = UUID.randomUUID().toString();
@@ -191,6 +218,9 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】結果不明（503）の場合は workspace_upload_pending を返し共有メンバーを維持すること、
+    // その後フェンス・世代変更・CLI パスの変更があっても、再起動後の query() は元の CLI（/original/cli.js）と元の対象に
+    // upload-status で問い合わせて完了を確認し、メンバーを解放することを検証する。
     @Test
     void unknownOutcomeKeepsMembershipAndRestartQueriesOnlyTheOriginalTargetThroughFencing() {
         String id = UUID.randomUUID().toString();
@@ -226,6 +256,9 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】再起動後に SSH 専用構成（ローカル実行が無効）になった場合、元はローカルで行ったアップロードの照合は
+    // 延期され（pending のまま、ファイルプロセスも呼ばない）、メンバーも失わないことを検証する。
+    // ローカル構成に戻すと照合が進んで完了し、メンバーが解放される。
     @Test
     void sshOnlyRestartDefersOriginalLocalUploadsWithoutLosingTheirMembership() {
         String id = UUID.randomUUID().toString();
@@ -271,6 +304,8 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】pending のアップロードに同じ ID で違う内容を送ると workspace_upload_conflict、同じ内容なら状態確認になること、
+    // 別 ID のアップロードはそれぞれメンバーになり（2）、再起動後に個別に完了・解放されることを検証する。
     @Test
     void pendingUploadsRejectChangedRequestsAndReleaseMembershipIndependentlyAfterRestart() {
         String id = UUID.randomUUID().toString();
@@ -304,6 +339,7 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】古い CLI（files 非対応）や、確定的な失敗（ファイルが既に存在）の場合は、その場でエラーを返しメンバーを解放することを検証する。
     @Test
     void oldCliAndDefiniteFailureReleaseOnlyTheirOwnMembership() {
         String revision = revision();
@@ -321,6 +357,8 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】権限の無いアクター・READER 権限・古い scopeRevision・機能無効のいずれでも、本文の InputStream を
+    // 1 バイトも読む前に拒否することを検証する（read() が呼ばれたら AssertionError）。不正な要求で大きな本文を受信させないため。
     @Test
     void actorGrantAndScopeChecksPrecedeReadingTheBody() {
         InputStream input = new InputStream() {
@@ -343,6 +381,8 @@ class WorkspaceFileUploadStoreTest {
                 UUID.randomUUID().toString(), input, 0)).isInstanceOf(ManagedAgentException.class);
     }
 
+    // 【補足】サイズ上限超過（413）、"../" によるディレクトリ外への脱出、予約ディレクトリ（.git など）、CSI ストレージを、
+    // ファイルプロセスを起動する前に拒否することを検証する。
     @Test
     void rejectsOversizeTraversalAndUnsupportedStorageWithoutSubprocesses() {
         String revision = revision();
@@ -364,6 +404,8 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】ファイルプロセスの応答が不正（ダイジェストが合わない）なら成功とみなさずメンバーを維持し、
+    // バックグラウンド照合で状態を問い合わせて failed で確定し、解放することを検証する。他テナント・他アクター・権限削除後は結果を参照できない。
     @Test
     void malformedResponseRetainsMembershipAndBackgroundReconciliationSettlesWithoutMutation() {
         String id = UUID.randomUUID().toString();
@@ -389,6 +431,9 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】実際の Node.js スクリプト（テキストブロック """ で書いた偽 CLI）を子プロセスとして起動し、
+    // 2 つのアップロードが同時に実行中（共有メンバー 2）の間はストレージをフェンスできないことを検証する。
+    // 偽 CLI は entered-* ファイルを作ってから release-upload ファイルが現れるまで待つので、テスト側から実行タイミングを制御できる。
     @Test
     void overlappingUploadProcessesShareStorageButExcludePhysicalFencing() throws Exception {
         Path entry = temp.resolve("gated-upload.mjs");
@@ -430,6 +475,9 @@ class WorkspaceFileUploadStoreTest {
         assertSharedMembers(0);
     }
 
+    // 【補足】エージェントのランタイム（実行環境）とアップロードは、どちらが先にストレージを使い始めても共存でき（メンバー 2）、
+    // それぞれ独立に解放できることを検証する（true: ランタイムが先 / false: アップロードが先）。
+    // beginRewind/endRewind はランタイムの巻き戻し処理中の印で、その間もアップロードと共存する。
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void runtimeAndUploadShareInEitherAdmissionOrderAndReleaseIndependently(boolean runtimeFirst) {
@@ -478,6 +526,8 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】pending のアップロードがある間は、保守（子ワークスペースの maintenance）もフェンスも workspace_busy で開始できず、
+    // アップロード完了後に開始できること、保守中・フェンス中は新しいアップロードを拒否することを検証する。
     @Test
     void maintenanceAndFencingWaitForPendingUploadsAndRejectNewUploads() {
         var binding = files.scope("tenant", "actor", workspace, ".").binding();
@@ -512,6 +562,8 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】セッション worktree の準備（PREPARING の保守）は、ランタイムや pending のアップロードと順序に関係なく共存できるが、
+    // worktree の削除（REMOVING の保守）はメンバーが残っている間は開始できず、削除中は新しいランタイムもアップロードも拒否されることを検証する。
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void worktreePreparationSharesRuntimeAndPendingUploadsInEitherOrder(boolean prepareFirst) {
@@ -562,6 +614,7 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】worktree 準備中に、別のストレージを指すランタイムがメンバーとして参加しようとしたら workspace_unavailable で拒否することを検証する。
     @Test
     void mismatchedRuntimeMemberRemainsUnavailableDuringPreparation() {
         var binding = files.scope("tenant", "actor", workspace, ".").binding();
@@ -575,6 +628,7 @@ class WorkspaceFileUploadStoreTest {
                 .isInstanceOfSatisfying(RuntimeBrokerException.class, error -> assertThat(error.getCode()).isEqualTo("workspace_unavailable"));
     }
 
+    // 【補足】worktree 準備の操作の claim 世代が保守の記録と一致しない場合、メンバーを一切受け入れないことを検証する。
     @Test
     void mismatchedPreparationGenerationNeverAdmitsAMember() {
         var binding = files.scope("tenant", "actor", workspace, ".").binding();
@@ -589,6 +643,7 @@ class WorkspaceFileUploadStoreTest {
         authority.releaseMaintenance(binding, maintenance, 1, step);
     }
 
+    // 【補足】セッション worktree の行と SESSION_WORKTREE 操作（claim 済み）を作るヘルパー。preparing=true なら PREPARING（準備）、false なら REMOVING（削除）。
     private String worktreeOperation(com.alibaba.qwen.code.runtimebroker.managedworkspace.ContextBinding binding, boolean preparing) {
         String worktree = UUID.randomUUID().toString().replace("-", "");
         String operation = preparing ? worktree : UUID.randomUUID().toString().replace("-", "");
@@ -607,6 +662,8 @@ class WorkspaceFileUploadStoreTest {
         return operation;
     }
 
+    // 【補足】アップロード中にストレージ所有者（holder）が別のものに変わった場合、完了応答を受けても
+    // 他人の所有を解放せず、操作は RUNNING のまま pending を返すことを検証する。
     @Test
     void terminalEvidenceCannotReleaseADifferentStorageHolder() {
         String id = UUID.randomUUID().toString();
@@ -624,6 +681,7 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】作業ディレクトリの別表記（"./" と "."）は正規化してから保存・比較するので、同じ ID の再送が conflict にならず同じ結果を返すことを検証する。
     @Test
     void normalizesWorkingDirectoryAliasesBeforeFreezingAndComparingRequests() {
         String id = UUID.randomUUID().toString();
@@ -641,6 +699,8 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】別接続がテナントの配置ロック（placement guard）を保持していても、アップロードの受付と確定はそのロックを待たずに完了することを検証する
+    // （ランタイム配置の処理とアップロードが互いを止めない）。
     @Test
     void admissionAndSettlementDoNotWaitForTheTenantPlacementGuard() throws Exception {
         String revision = revision();
@@ -658,6 +718,9 @@ class WorkspaceFileUploadStoreTest {
         }
     }
 
+    // 【補足】同じアップロード ID の要求を 4 スレッド同時に送っても、実際の書き込み（偽 CLI が uploaded ファイルに "x" を追記）は
+    // 1 回だけ、操作も 1 件、メンバーも最後に 0 に戻ることを検証する。他のスレッドは完了結果か pending を受け取る。
+    // Executors.newVirtualThreadPerTaskExecutor() は Java 21 の仮想スレッドを 1 タスクごとに作る Executor。
     @Test
     void concurrentReceiptsForOneUploadIdAdmitOnceAndReleaseOnce() throws Exception {
         Path entry = temp.resolve("counting-upload.mjs");
@@ -706,6 +769,7 @@ class WorkspaceFileUploadStoreTest {
         assertSharedMembers(0);
     }
 
+    // 【補足】テスト用に READY 状態のランタイムセッションを作るヘルパー（バインディングの作成 → 操作の claim → 証明書の設定 → セッション受付 → READY）。
     private RuntimeSessionRecord runtime() {
         var source = jdbc.getDataSource();
         var bindings = new JdbcRuntimeBindingRepository(source, new AesGcmSecretProtector("test", new byte[32]));
@@ -726,6 +790,8 @@ class WorkspaceFileUploadStoreTest {
         return sessions.compareAndSet(acquiring, acquiring.withState(RuntimeSessionRecord.State.READY, Instant.now()));
     }
 
+    // 【補足】共有メンバー数の不変条件を確認するヘルパー: member_count が期待値と等しく、それが
+    // 「ストレージを使用中のランタイム数 + RUNNING のアップロード数」と一致し、排他的な holder が誰もいないこと。
     private void assertSharedMembers(long expected) {
         assertThat(jdbc.queryForObject("SELECT member_count FROM ma_storage_owner", Long.class)).isEqualTo(expected);
         long runtimeMembers = jdbc.queryForObject("SELECT COUNT(*) FROM ma_runtime_session WHERE execution_storage_id IS NOT NULL", Long.class);
@@ -734,6 +800,7 @@ class WorkspaceFileUploadStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage_owner WHERE holder_id IS NOT NULL", Integer.class)).isZero();
     }
 
+    // 【補足】テスト対象ワークスペースのストレージ ID を返すヘルパー。
     private String storage() {
         return jdbc.queryForObject("SELECT storage_id FROM ma_workspace WHERE workspace_id = ?", String.class, workspace);
     }

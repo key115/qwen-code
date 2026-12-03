@@ -20,6 +20,16 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: BrokerValues（contracts モジュールの入力値検証ユーティリティ）の単体テスト。
+// Runtime Broker は ID や JSON 値を DB 列・JSON 列にそのまま保存するため、受け付ける前に次を保証している:
+//   - 各種 ID の最大長（DB の列幅に一致: 64/128/256/512 文字など）、末尾空白の禁止、
+//     単独サロゲート（\ud800 など、UTF-16 として壊れた文字）の禁止、null 禁止。
+//     末尾空白は MySQL の照合順序で比較時に無視されうるため、別 ID が同一扱いになる事故を防ぐ。
+//   - JSON 値として正しく往復（書き出し → 読み戻し）できること。fastjson2 は単独サロゲートを「?」に
+//     変えてしまうため、保存前に拒否しないと保存値が黙って変化する。
+//   - BigDecimal/BigInteger の桁数・scale が、JDBC コーデックで読み戻せる範囲（±2048 の scale、
+//     10000 桁）に収まること。範囲外だと書き込みは成功しても読み出しで失敗し、データが取り出せなくなる。
+// 各テストは「上限ちょうどは通る / 1 超えると拒否 / 末尾空白・壊れた文字・null は拒否」の型で並んでいる。
 class BrokerValuesTest {
     @Test
     void bindingIdsUseThe128CharacterNoTrailingSpaceBudget() {
@@ -153,6 +163,8 @@ class BrokerValuesTest {
                 () -> BrokerValues.requireShortId(null, "shortId"));
     }
 
+    // 【補足】instanceId はプールのエンドポイント名にも使われるため、長さに加えて文字種（英数字と . : _ - など）
+    // も制限される。そのため「é」のような通常の Unicode 文字や空文字も拒否される点が他の ID と異なる。
     @Test
     void instanceIdsUseThePoolEndpointCharsetBudget() {
         String instance = "i".repeat(128);
@@ -184,6 +196,8 @@ class BrokerValuesTest {
                 () -> BrokerValues.requireWorkerOwner(null, "owner"));
     }
 
+    // 【補足】テナント ID は 36 文字（UUID の長さ）までで、スラッシュ・空白・非 ASCII は不可。
+    // BrokerValues の判定と RuntimeScope のコンストラクターが同じ規則で拒否することもあわせて確認する。
     @Test
     void tenantIdsUseTheShared36CharacterBudget() {
         String tenant = "t".repeat(36);
@@ -203,6 +217,9 @@ class BrokerValuesTest {
         }
     }
 
+    // 【補足】isWellFormedJson が、文字列値・キー・ネストしたリスト/マップのどこに単独サロゲートがあっても
+    // 検出することを確認する。逆に、正しいサロゲートペア（𝄞 や 😀）や null、数値・真偽値は受理する。
+    // 配列・Set・char・数値キーの Map などは JSON の値型ではないので、安全側（fail closed）で拒否する。
     @Test
     void wellFormedJsonFindsALoneSurrogateInAnyStringOrKey() {
         for (String lone : List.of("\ud800", "\udbff", "\udc00", "\udfff", "a\udc00\ud800b")) {
@@ -231,6 +248,9 @@ class BrokerValuesTest {
         }
     }
 
+    // 【補足】exactLong は JSON 数値が「正確に整数を表すとき」だけ long を返し、それ以外は null を返す。
+    // 例: 4 / 4.0 / 4E0 は 4L。4.5 や long の範囲外、Float/Short/Byte（"4F"・"65540S"・"260B" は
+    // fastjson2 の型接尾辞付きリテラル）は丸め・桁あふれの恐れがあるので null。
     @Test
     void exactLongReadsOnlyTheIntegerAJsonNumberDenotes() {
         for (String literal : List.of("4", "4.0", "4E0", "4L")) {
@@ -255,6 +275,8 @@ class BrokerValuesTest {
         assertNull(BrokerValues.exactLong(null));
     }
 
+    // 【補足】exactInteger は exactLong と同じ規則だが long の上限がなく、BigDecimal で返す。
+    // ストリームのカーソル（位置）のように、long に収まらない大きな整数も正確に扱う必要がある箇所向け。
     @Test
     void exactIntegerReadsTheSameRuleWithoutTheLongBound() {
         for (String literal : List.of("4", "4.0", "4E0", "4L")) {
@@ -285,11 +307,15 @@ class BrokerValuesTest {
         assertNull(BrokerValues.exactInteger(null));
     }
 
+    // 【補足】実際の Broker と同じ JsonCodec で {"value": literal} を解析し、得られた数値オブジェクトを取り出す
+    // ヘルパー。リテラルがどの Java 型（Integer, BigDecimal, Float など）になるかをコーデックに任せるため。
     private static Object parse(String literal) {
         return JsonCodec.parseObject(("{\"value\":" + literal + "}")
                 .getBytes(StandardCharsets.UTF_8), "test").get("value");
     }
 
+    // 【補足】ここから下は immutableMap() が、保存後に読み戻せない大きさの数値を事前に拒否することの検証。
+    // scale（小数点以下の桁数。負なら 10 の累乗倍）は ±2048 までが許容範囲。
     @Test
     void acceptsDecimalScalesWithinTheReadableRange() {
         assertDoesNotThrow(() -> BrokerValues.immutableMap(Map.of(
@@ -331,6 +357,8 @@ class BrokerValuesTest {
                         Map.of("scale", new BigDecimal("1E+100000")))));
     }
 
+    // 【補足】上の拒否規則の根拠を示すテスト。実際に指数表記なしで書き出した JSON を fastjson2 で読むと
+    // 「Number literal too long」で失敗する、というライブラリ側の挙動を固定している。
     @Test
     void plainFormOfANegativeScaleIsUnreadable() {
         // JdbcToolExecutionRepository writes BigDecimal values in plain
@@ -386,6 +414,8 @@ class BrokerValuesTest {
                         new BigDecimal(BigInteger.TEN.pow(10000))))));
     }
 
+    // 【補足】BrokerValues の桁数上限（10000 桁）が fastjson2 の読み取り上限と一致していることを、
+    // 境界値（上限ちょうど / 1 桁超え）で直接確かめる。ライブラリ更新で上限が変わったらここで検出できる。
     @Test
     void digitBudgetMatchesTheCodecReader() {
         for (Object value : List.of(BigInteger.TEN.pow(9999).negate(),

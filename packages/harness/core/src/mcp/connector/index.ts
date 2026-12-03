@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: mcp/connector ディレクトリの公開窓口（バレルファイル）。
+// 各種コネクター、接続関数 connectToMcpServer()、HTTP 認証処理などをまとめて再 export する。
+// 外部（ホストアプリや他モジュール）はここから import すれば、ファイル構成を意識せずに済む。
 export * from './types.js';
 export * from './httpAuthentication.js';
 export * from './connectMcpServer.js';

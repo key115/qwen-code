@@ -34,6 +34,20 @@ import {
 } from '../types.js';
 import type { RumEvent, RumPayload } from './event-types.js';
 
+// 【補足】このファイルの役割: qwen-logger.ts の QwenLogger（利用統計を Alibaba Cloud の
+// RUM（Real User Monitoring）へバッチ送信するロガー）の単体テスト。
+// QwenLogger は loggers.ts の各 logXxx() から `QwenLogger.getInstance(config)?.logXxxEvent()` で呼ばれる。
+// 主な検証観点:
+// 1. シングルトン生成と、利用統計オフ時に undefined を返すこと
+// 2. プロキシ設定と NO_PROXY 除外ルールの解釈（getProxyAgent）
+// 3. 送信ペイロード（createRumPayload）の OS 情報・channel・base_url
+// 4. キュー管理（上限 1000 件であふれたら古い順に捨てる、再送は最大 100 件、同時フラッシュ防止）
+// 5. 各イベント → RumEvent 変換（名前・type・properties）
+// 6. プライバシー: プロンプト・フック出力・エラー本文・MCP サーバー名・関数引数などを外部送信しないこと
+// 実際の HTTPS 通信は行わず、enqueueLogEvent / flushToRum をスパイして「何がキューに入るか」を観察する。
+
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される変数を作るための仕組み。
+// vi.mock() はファイル先頭へ巻き上げ（hoist）られるため、通常の const はファクトリ内から参照できない。
 const debugLoggerSpy = vi.hoisted(() => ({
   debug: vi.fn(),
   info: vi.fn(),
@@ -42,6 +56,8 @@ const debugLoggerSpy = vi.hoisted(() => ({
 }));
 
 // Mock dependencies
+// 依存モジュールをモックする（インストール ID を固定値に、JSON 化を素の JSON.stringify に、
+// デバッグロガーを上のスパイに差し替える）
 vi.mock('../../utils/user_id.js', () => ({
   getInstallationId: vi.fn(() => 'test-installation-id'),
 }));
@@ -65,10 +81,13 @@ vi.mock('../../utils/debugLogger.js', async (importOriginal) => {
 });
 
 // Mock https module
+// https モジュールをモックする（テスト中に実際のネットワーク送信が起きないようにする）
 vi.mock('https', () => ({
   request: vi.fn(),
 }));
 
+// 【補足】QwenLogger が参照する Config のメソッドだけを持つ偽 Config を作る。
+// Partial<Config> は「Config の全プロパティを任意にした型」で、テストごとに必要なメソッドだけ上書きできる。
 const makeFakeConfig = (overrides: Partial<Config> = {}): Config => {
   const defaults = {
     getUsageStatisticsEnabled: () => true,
@@ -102,12 +121,16 @@ const makeFakeConfig = (overrides: Partial<Config> = {}): Config => {
 describe('QwenLogger', () => {
   let mockConfig: Config;
 
+  // 【補足】偽タイマー（fake timers）で時刻を固定し、60 秒間隔のフラッシュ判定を
+  // vi.advanceTimersByTime() で決定的に進められるようにする。
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2025-01-01T12:00:00.000Z'));
     mockConfig = makeFakeConfig();
     Object.values(debugLoggerSpy).forEach((fn) => fn.mockClear());
     // Clear singleton instance
+    // シングルトンのインスタンスを破棄する（private static フィールドを any 経由で直接リセットし、
+    // テストごとに新しい QwenLogger が作られるようにする）
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (QwenLogger as any).instance = undefined;
   });
@@ -122,7 +145,7 @@ describe('QwenLogger', () => {
     (QwenLogger as any).instance = undefined;
   });
 
-  /** Runs `log` on a fresh logger for `config`; returns its enqueue spy. */
+  /** Runs `log` on a fresh logger for `config`; returns its enqueue spy. （新しいロガーで `log` を実行し、enqueueLogEvent のスパイを返す） */
   const logWith = (log: (logger: QwenLogger) => void, config = mockConfig) => {
     const logger = QwenLogger.getInstance(config)!;
     const enqueueSpy = vi.spyOn(logger, 'enqueueLogEvent');
@@ -130,7 +153,7 @@ describe('QwenLogger', () => {
     return enqueueSpy;
   };
 
-  /** Like logWith; also expects an enqueued event containing `fields`. */
+  /** Like logWith; also expects an enqueued event containing `fields`. （logWith と同様だが、`fields` を含むイベントがキューに入ったことも検証する） */
   const expectLogged = (
     log: (logger: QwenLogger) => void,
     fields: Record<string, unknown>,
@@ -148,7 +171,7 @@ describe('QwenLogger', () => {
     name,
   });
 
-  /** A successful command hook with no output. */
+  /** A successful command hook with no output. （出力なしで成功したコマンド型フックのイベントを作る） */
   const shortHook = (
     eventName: string,
     hookName = 'test-hook.sh',
@@ -157,6 +180,7 @@ describe('QwenLogger', () => {
   ) =>
     new HookCallEvent(eventName, 'command', hookName, input, durationMs, true);
 
+  // 【補足】利用統計がオフならロガー自体を作らない（= 何も送信しない）ことと、シングルトンであることを確認する。
   describe('getInstance', () => {
     it('returns undefined when usage statistics are disabled', () => {
       const config = makeFakeConfig({ getUsageStatisticsEnabled: () => false });
@@ -178,6 +202,10 @@ describe('QwenLogger', () => {
 
   describe('getProxyAgent', () => {
     // A runner that exports `no_proxy` would otherwise decide these cases.
+    // CI ランナー等が `no_proxy` を export していると結果が左右されるため、
+    // テスト中は NO_PROXY/no_proxy を消し、終了後に元の値へ戻す。
+    // 【補足】getProxyAgent() は送信先ホスト（RUM のホスト名）が NO_PROXY に該当するかを自前で判定し、
+    // 該当すればプロキシを使わない（undefined を返す）。
     const savedNoProxy = process.env['no_proxy'];
     const savedNoProxyUpper = process.env['NO_PROXY'];
 
@@ -226,6 +254,7 @@ describe('QwenLogger', () => {
       expect(loggerWithProxy().getProxyAgent()).toBeUndefined();
     });
 
+    // 【補足】ポート付きの NO_PROXY エントリは、ポートが一致しない限り除外対象にならない（送信は 443 番）。
     it('still proxies when a port-qualified NO_PROXY entry names another port', () => {
       process.env['NO_PROXY'] = 'rum.aliyuncs.com:8443';
 
@@ -239,6 +268,8 @@ describe('QwenLogger', () => {
     });
   });
 
+  // 【補足】送信するペイロード全体（RumPayload）の中身を検証する。createRumPayload は private なので、
+  // `as unknown as {...}` で型を付け替えて呼び出している（Java のリフレクションに近い目的）。
   describe('createRumPayload', () => {
     const rumPayload = (logger = QwenLogger.getInstance(mockConfig)!) =>
       (
@@ -267,6 +298,7 @@ describe('QwenLogger', () => {
       expect(payload.properties?.['base_url']).toBe('https://api.example.com');
     });
 
+    // 【補足】どの実行形態（channel）から使われたかを properties.channel で報告することを確認する。
     it.each(['managed', 'daemon', 'desktop', 'SDK', 'VSCode', 'ACP', 'CI'])(
       'reports the runtime channel %s on properties.channel',
       async (channel) => {
@@ -284,11 +316,14 @@ describe('QwenLogger', () => {
 
     // The source.json cases can only check the payload's shape: exercising
     // real source information needs actual file system operations.
+    // source.json 関連のケースはペイロードの形しか確認できない: 実際の source 情報を
+    // 試すには本物のファイルシステム操作が必要になるため。
     it('includes source when source.json exists with valid source', async () => {
       const payload = await rumPayload();
 
       expect(payload.app).toHaveProperty('channel');
       // channel should be either undefined or a string
+      // channel は undefined か文字列のどちらかであるべき
       expect(
         payload.app.channel === undefined ||
           typeof payload.app.channel === 'string',
@@ -303,26 +338,35 @@ describe('QwenLogger', () => {
       const payload2 = await rumPayload(logger);
 
       // Both payloads use the cached source info, which does not change.
+      // どちらのペイロードもキャッシュ済みの source 情報を使い、その値は変わらない。
+      // 【補足】logger['sourceInfo'] のように角括弧で private メンバーへアクセスしている
+      // （TypeScript の private は型チェック上だけの制約で、ブラケット記法なら参照できる）。
       expect(payload1.app.channel).toBe(payload2.app.channel);
       expect(logger['sourceInfo']).toBe(cachedSourceInfo);
     });
     // 'does not include source when source value is unknown' was an exact
     // duplicate of this case.
+    // 'does not include source when source value is unknown' はこのケースと完全に重複していたため削除した。
     it('does not include source when source.json does not exist', async () => {
       const payload = await rumPayload();
 
       // channel exists (may be undefined or have a value)
+      // channel プロパティは存在する（値は undefined の場合もある）
       expect(payload.app).toHaveProperty('channel');
     });
     it('handles source.json parsing errors gracefully', async () => {
       const payload = await rumPayload();
 
       // No crash on errors.
+      // エラーがあってもクラッシュしない。
       expect(payload).toBeDefined();
       expect(payload.app).toHaveProperty('channel');
     });
   });
 
+  // 【補足】メモリ上のイベントキュー（FixedDeque、最大 MAX_EVENTS=1000 件）の挙動を検証する。
+  // 上限を超えたら最も古いイベントから捨てて新しいものを残すこと、push が例外を投げても
+  // enqueueLogEvent が例外を外へ出さないこと（テレメトリで本体を落とさない）を確認する。
   describe('event queue management', () => {
     it('should handle event overflow gracefully', () => {
       const logger = QwenLogger.getInstance(mockConfig)!;
@@ -357,6 +401,9 @@ describe('QwenLogger', () => {
     it('should handle concurrent flush requests', () => {
       const logger = QwenLogger.getInstance(mockConfig)!;
       // Simulate another flush already in progress.
+      // 別のフラッシュが進行中である状況を再現する。
+      // 【補足】進行中なら新たに送信せず pendingFlush フラグを立てて、現在の送信完了後に
+      // もう一度フラッシュする仕組み。二重送信を防ぐ。
       logger['isFlushInProgress'] = true;
 
       const result = logger.flushToRum();
@@ -367,6 +414,8 @@ describe('QwenLogger', () => {
     });
   });
 
+  // 【補足】送信失敗したイベントをキューへ戻す requeueFailedEvents() の上限処理を検証する。
+  // 戻すのは最大 MAX_RETRY_EVENTS（100 件）まで、キューが満杯なら戻さない（新しいイベントを優先）。
   describe('failed event retry mechanism', () => {
     it('should requeue failed events with size limits', () => {
       const logger = QwenLogger.getInstance(mockConfig)!;
@@ -384,6 +433,7 @@ describe('QwenLogger', () => {
     it('should handle empty retry queue gracefully', () => {
       const logger = QwenLogger.getInstance(mockConfig)!;
       // Fill the queue to capacity, then requeue with no space available.
+      // キューを上限まで埋めてから、空きが無い状態で再投入を試みる。
       for (let i = 0; i < TEST_ONLY.MAX_EVENTS; i++) {
         logger.enqueueLogEvent(testEvent(`event-${i}`));
       }
@@ -395,6 +445,8 @@ describe('QwenLogger', () => {
     });
   });
 
+  // 【補足】各 logXxxEvent() が型付きイベントを RumEvent（event_type / type / name / properties）に
+  // 正しく変換することを検証する。あわせて機微情報（検索パターン・パス・stdout 等）が混入しないことも見る。
   describe('event handlers', () => {
     it('logs ripgrep runtime recovery without search details', () => {
       const event = new RipgrepRuntimeRecoveryEvent({
@@ -428,6 +480,8 @@ describe('QwenLogger', () => {
       // A loop stop must stay attributable in the journal (issue #9450
       // requirement #7): dropping the loop_type spread would record the
       // stop as an unattributable failure.
+      // ループ検出による停止は、記録上で原因を特定できる状態を保つ必要がある（issue #9450 の
+      // 要件 #7）: loop_type の展開（spread）を落とすと、停止が原因不明の失敗として記録されてしまう。
       const event = new SubagentExecutionEvent('worker-a', 'failed', {
         terminate_reason: 'loop_detected',
         loop_type: 'consecutive_identical_tool_calls',
@@ -454,7 +508,9 @@ describe('QwenLogger', () => {
       });
     });
 
-    /** Journals a Goal event (Goal id g-1); returns the first RUM event. */
+    /** Journals a Goal event (Goal id g-1); returns the first RUM event. （Goal イベント（Goal ID は g-1）を記録し、最初の RUM イベントを返す） */
+    // 【補足】Omit<Parameters<typeof makeGoalStateEvent>[0], 'goal_id'> は
+    // 「makeGoalStateEvent の第 1 引数の型から goal_id を除いた型」。呼び出し側に goal_id を書かせないための型演算。
     const journalGoal = (
       fields: Omit<Parameters<typeof makeGoalStateEvent>[0], 'goal_id'>,
     ) =>
@@ -464,6 +520,8 @@ describe('QwenLogger', () => {
         ),
       ).mock.calls[0]![0];
 
+    // 【補足】Goal の識別子（goal_id）は外部送信しないこと、値が無い項目（limit_kind 等）は
+    // キー自体を出さないことを確認する。
     it('journals a Goal transition without its Goal id or absent figures', () => {
       const figures = {
         cause: 'blocked',
@@ -510,6 +568,7 @@ describe('QwenLogger', () => {
       expect(Object.keys(rumEvent.properties ?? {})).not.toContain('goal_id');
     });
 
+    // 【補足】0 は「値なし」ではないので、falsy 判定で誤って落とさずに送ることを確認する。
     it('preserves zero Goal figures in analytics', () => {
       const figures = {
         cause: 'create',
@@ -567,6 +626,8 @@ describe('QwenLogger', () => {
       });
     });
 
+    // 【補足】セッション開始・終了は 60 秒の間隔を待たずに即時フラッシュされることを確認する
+    // （終了時はプロセスがすぐ終わる可能性があるため）。
     it('should flush start session events immediately', async () => {
       const logger = QwenLogger.getInstance(mockConfig)!;
       const flushSpy = vi.spyOn(logger, 'flushToRum').mockResolvedValue({});
@@ -576,6 +637,7 @@ describe('QwenLogger', () => {
       expect(flushSpy).toHaveBeenCalled();
     });
 
+    // 【補足】新しいセッション開始時に source 情報を読み直し、セッション ID も更新することを確認する。
     it('should re-read source info when starting a new session', async () => {
       const logger = QwenLogger.getInstance(mockConfig)!;
       const readSourceInfoSpy = vi.spyOn(
@@ -602,6 +664,8 @@ describe('QwenLogger', () => {
     });
   });
 
+  // 【補足】flushIfNeeded() は前回送信から FLUSH_INTERVAL_MS（60 秒）以上経過したときだけ送信する。
+  // 偽タイマーで時間を進めて境界前後の挙動を確認する。
   describe('flush timing', () => {
     it('should not flush if interval has not passed', () => {
       const logger = QwenLogger.getInstance(mockConfig)!;
@@ -638,10 +702,13 @@ describe('QwenLogger', () => {
 
       // Passes if the rejection does not escape: errors are silently ignored
       // to reduce log spam (only flushToRum itself emits rate-limited logs).
+      // reject が外へ漏れなければ合格: ログの氾濫を避けるためエラーは黙って無視される
+      // （レート制限付きのログを出すのは flushToRum 自身だけ）。
       logger.flushToRum = originalFlush;
     });
   });
 
+  // 【補足】TEST_ONLY で公開される定数値を固定し、意図しない変更を検出する。
   describe('constants export', () => {
     it('should export test constants', () => {
       expect(TEST_ONLY.MAX_EVENTS).toBe(1000);
@@ -650,6 +717,8 @@ describe('QwenLogger', () => {
     });
   });
 
+  // 【補足】ツール呼び出しの結果（status / execution_status / success は 0/1 に変換）を記録し、
+  // MCP サーバー名は送らないことを確認する。
   describe('logToolCallEvent outcomes', () => {
     it('records terminal and execution outcomes with tool identity', () => {
       const event = {
@@ -684,6 +753,8 @@ describe('QwenLogger', () => {
     });
   });
 
+  // 【補足】フック（ユーザー設定の外部コマンド）実行イベントの変換と匿名化を検証する。
+  // フック名は sanitizeHookName() でベース名だけにし、入力・出力・stdout/stderr・エラー本文は送らない。
   describe('logHookCallEvent', () => {
     it('should log a successful hook call event', () => {
       const event = new HookCallEvent(
@@ -717,6 +788,9 @@ describe('QwenLogger', () => {
     const configWithLogPrompts = () =>
       makeFakeConfig({ getTelemetryLogPromptsEnabled: () => true });
 
+    // 【補足】プロンプトのログ出力設定（getTelemetryLogPromptsEnabled）が有効でも、
+    // フックの入出力に含まれるプロンプトや出力が外部送信されないことを、シリアライズ結果の
+    // 文字列検索で厳しく確認する。
     it('should not include submitted prompts in hook telemetry', () => {
       const event = new HookCallEvent(
         'UserPromptSubmit',
@@ -790,6 +864,8 @@ describe('QwenLogger', () => {
       // Hook error text is dropped fail-closed: `success` / `exit_code`
       // already signal the failure, so no raw `error` property reaches the
       // sink even when telemetry log prompts are on.
+      // フックのエラー本文はフェイルクローズド（迷ったら送らない）で破棄する: `success` / `exit_code` で
+      // 失敗は既に分かるので、プロンプトのログ出力が有効でも生の `error` プロパティは送信先に届かない。
       const callArgs = enqueueSpy.mock.calls[0][0];
       expect(callArgs.properties).not.toHaveProperty('error');
       const serializedEvent = JSON.stringify(callArgs);
@@ -797,8 +873,12 @@ describe('QwenLogger', () => {
       expect(serializedEvent).not.toContain('Command failed');
     });
 
+    // 【補足】[テスト名, shortHook の引数タプル, 期待するフック名] のパラメータ化テスト。
+    // Parameters<typeof shortHook> は shortHook の引数リストをタプル型として取り出す型演算で、
+    // `shortHook(...hookArgs)` とスプレッドで渡せる。
     it.each<[string, Parameters<typeof shortHook>, string]>([
       // Full path and sensitive arguments reduce to the basename.
+      // フルパスと機微な引数はベース名だけに縮められる。
       [
         'should sanitize hook name to remove sensitive information',
         [
@@ -824,6 +904,7 @@ describe('QwenLogger', () => {
         'unknown-command',
       ],
       // A bare command reduces to the command name.
+      // パスなしのコマンドはコマンド名だけになる。
       [
         'should handle hook name that is just a command without path',
         ['Notification', 'python --arg=value'],
@@ -845,6 +926,7 @@ describe('QwenLogger', () => {
       expect(flushSpy).toHaveBeenCalled();
     });
 
+    // 【補足】全フックイベント種別について、イベント名が `hook_call#<種別>` になることを確認する。
     it('should handle all hook event types', () => {
       const logger = QwenLogger.getInstance(mockConfig)!;
       const enqueueSpy = vi.spyOn(logger, 'enqueueLogEvent');
@@ -877,6 +959,7 @@ describe('QwenLogger', () => {
     });
   });
 
+  // 【補足】スキル起動イベント。成功/失敗は 1/0 の数値で送る（RUM 側の集計を容易にする）。
   describe('logSkillLaunchEvent', () => {
     it('writes skill_name, success and prompt_id into RUM event properties', () => {
       const event = new SkillLaunchEvent('code-review', true, 'prompt-xyz');
@@ -904,6 +987,8 @@ describe('QwenLogger', () => {
     });
   });
 
+  // 【補足】ツール呼び出しの引数（function_args）や MCP サーバー名を送らず、エラー本文は
+  // ***REDACTED*** に置換されることを確認する。
   describe('logToolCallEvent privacy', () => {
     it('records terminal status without forwarding MCP server metadata or function arguments', () => {
       const event = {
@@ -938,6 +1023,8 @@ describe('QwenLogger', () => {
     });
   });
 
+  // 【補足】ツール結果サイズのイベントはサイズ関連の数値だけを送り、call_id / prompt_id のような
+  // 他のイベントと突き合わせられる相関 ID は送らないことを確認する。
   describe('logToolResultSizeEvent privacy', () => {
     it('mirrors size fields without leaking call or prompt correlators', () => {
       const event = new ToolResultSizeEvent(
@@ -972,6 +1059,9 @@ describe('QwenLogger', () => {
     });
   });
 
+  // 【補足】enqueueLogEvent() の入口で、イベントの message と properties の error_message /
+  // error_excerpt を ***REDACTED*** に置き換えること（error_type のような分類値は残す）を確認する。
+  // 個々の logXxx が置換を忘れても、ここで一律に伏せ字にする多層防御。
   describe('error text redaction', () => {
     it('replaces error text at the enqueue boundary', () => {
       const logger = QwenLogger.getInstance(mockConfig)!;

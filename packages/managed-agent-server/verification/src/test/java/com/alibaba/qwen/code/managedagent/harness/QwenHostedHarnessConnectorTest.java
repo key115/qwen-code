@@ -89,7 +89,22 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: QwenHostedHarnessConnector（adapters モジュール）の単体テスト。
+// このコネクターは Java 製のコントロールプレーン（Spring Boot）から、Session を実際に実行する Hosted Harness デーモン
+// （Node.js 側）へ HostedHarnessClient 経由で接続し、Session の作成（create）・読み込み（load）、ターン送信、キャンセル、
+// 復旧（recovery）、ライフサイクル操作などを中継する。HarnessConnector インターフェース（contracts モジュール）の実装である。
+// テストで繰り返し出てくる用語:
+//   - 接続（attachment / HarnessSessionRef）: Harness 上の Session への参照。コネクターはこれを attachments マップにキャッシュする。
+//   - boot ID / 世代（generation）: Harness プロセスの起動ごとに変わる ID。不一致は Harness の再起動を意味し、
+//     コネクターは古いクライアントを閉じて新しい世代を採用（adoption）する。
+//   - 引き継ぎ（takeover）/ 受動的復旧（passive recovery）: 他のプロセスや再起動前に保持されていた Session を取り直すこと。
+//   - 復旧マーカー（pendingRecovery）: 保留中の Runtime 作業があり、続行/キャンセルがまだ受理されていない Session の印。
+// 多くのテストは Mockito で HostedHarnessClient をモックし、ReflectionTestUtils で private フィールド client を差し替える。
+// 送信された要求は ArgumentCaptor で捕まえ、toJson() の結果（ワイヤ形式）のキーを検証する。
+// 並行処理のテストはスレッドと CountDownLatch で実行順序を固定し、競合状態を再現している。
 class QwenHostedHarnessConnectorTest {
+    // 【補足】テスト共通の固定値。ID は UUID 形式である必要があるため、読みやすい固定パターンの UUID を使う。
+    // BOOT_ID / NEW_BOOT_ID は Harness の再起動前後の世代、SUBMIT_* はターン送信要求（プロンプト ID・内容・内容のダイジェスト）。
     private static final String SESSION_ID =
             "33333333-3333-4333-8333-333333333333";
     private static final String BOOT_ID =
@@ -103,6 +118,8 @@ class QwenHostedHarnessConnectorTest {
     private static final String SUBMIT_DIGEST =
             SubmitHarnessTurn.computePayloadDigest(SUBMIT_CONTENT);
 
+    // 【補足】対象プロンプトを指定したキャンセル（cancelOriginalTurn）を、その機能を広告していない古い Harness では
+    // 読み込みや送信を一切行う前に拒否することを確認する。Session ストアや Workspace 実行ストアにも触れない。
     @Test
     void originalCancellationRefusesAnOlderHarnessBeforeLoadingOrSending() {
         var sessions = sessions();
@@ -122,6 +139,7 @@ class QwenHostedHarnessConnectorTest {
         verifyNoInteractions(sessions, execution);
     }
 
+    // 【補足】元ターンのキャンセルが、後から公開された新しい復旧用の接続（attachment）や復旧マーカーを消さないことを確認する。
     @Test
     void originalCancellationDoesNotClearANewerRecoveryAttachment() {
         var sessions = sessions();
@@ -154,6 +172,7 @@ class QwenHostedHarnessConnectorTest {
         assertThat((java.util.Set<?>) ReflectionTestUtils.getField(connector, "pendingRecovery")).hasSize(1);
     }
 
+    // 【補足】Workspace Session のキャンセルで、元の promptId が無い場合や Harness の機能が古い場合は、読み込み前に拒否することを確認する。
     @Test
     void workspaceCancellationRefusesMissingTargetAndOldCapabilityBeforeLoading() {
         var client = mock(HostedHarnessClient.class);
@@ -188,6 +207,8 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).cancelManagedRuntime(any());
     }
 
+    // 【補足】キャッシュに接続が無い（cold）状態から各キャンセル経路で読み込む場合、読み込み要求に必ず元の promptId
+    // （cancellationPromptId）と引き継ぎ（takeover）フラグが付くことを、経路ごとにパラメータ化して確認する。
     @ParameterizedTest
     @ValueSource(strings = {"runtime", "cancellation", "failure", "cancel", "runtime-cancel"})
     void everyColdWorkspaceCancellationLoadCarriesTheOriginalPrompt(String path) {
@@ -230,6 +251,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).cancelTurn(any());
     }
 
+    // 【補足】遅れて完了したキャンセル用の読み込みが、その間に公開された新しい復旧用の参照（ref）を上書きしないことを確認する。
     @Test
     void aDelayedOriginalCancellationLoadCannotReplaceANewerRecoveryRef() {
         var client = mock(HostedHarnessClient.class);
@@ -260,6 +282,7 @@ class QwenHostedHarnessConnectorTest {
         assertThat((java.util.Set<?>) ReflectionTestUtils.getField(connector, "pendingRecovery")).hasSize(1);
     }
 
+    // 【補足】遅れて届いた Managed Runtime のキャンセルが、新しい復旧用の参照と復旧マーカー（pendingRecovery）を消さないことを確認する。
     @Test
     void aDelayedManagedRuntimeCancelCannotClearANewerRecoveryRef() {
         var client = mock(HostedHarnessClient.class);
@@ -292,6 +315,8 @@ class QwenHostedHarnessConnectorTest {
         assertThat((java.util.Set<?>) ReflectionTestUtils.getField(connector, "pendingRecovery")).hasSize(1);
     }
 
+    // 【補足】キャンセル系テスト用のフィクスチャ。files プロファイル・承認モード yolo の Workspace Session を持つコネクターを作り、
+    // private フィールド client をリフレクションでモックに差し替える（遅延生成される実クライアントを使わないため）。
     private QwenHostedHarnessConnector workspaceCancellationFixture(HostedHarnessClient client,
             JdbcWorkspaceExecutionStore execution) {
         var sessions = sessions();
@@ -309,6 +334,7 @@ class QwenHostedHarnessConnectorTest {
         return connector;
     }
 
+    // 【補足】復旧状態の参照（読み取りのみ）が、キャッシュに無い Session を新たに読み込んで接続を作らないことを確認する。
     @Test
     void recoveryInspectionDoesNotCreateColdAttachments() {
         var sessions = sessions();
@@ -324,6 +350,7 @@ class QwenHostedHarnessConnectorTest {
         verifyNoInteractions(execution);
     }
 
+    // 【補足】常駐中の外部 Session の復旧状態を読むだけでは接続処理（load）が走らないことを確認する。
     @Test
     void residentExternalRecoveryReadDoesNotAttach() {
         var session = new SessionRecord("tenant-a", SESSION_ID, "qwen-code", null, "ACTIVE",
@@ -346,6 +373,8 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).loadSession(any());
     }
 
+    // 【補足】cold な復旧では後片付け（cleanup）専用の読み込みだけを行い、明示的な新しい作業が来たときに初めて
+    // 通常の接続へ昇格することを確認する（公開子エージェントの有無でパラメータ化）。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void coldRecoveryLoadsOnlyCleanupAndExplicitNewWorkPromotesTheAttachment(boolean publicChildren) throws Exception {
@@ -419,6 +448,7 @@ class QwenHostedHarnessConnectorTest {
         assertThat(ordinaryLoad.containsKey("recoveryCleanupPromptId")).isFalse();
     }
 
+    // 【補足】既にキャッシュされた接続がある場合、復旧状態の確認と後片付けの再検査はその接続を使い回し、作成・読み込みを行わないことを確認する。
     @Test
     void recoveryInspectionAndCleanupKeepTheOriginalCachedAttachment() {
         var sessions = sessions();
@@ -463,6 +493,8 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).submitTurn(any());
     }
 
+    // 【補足】後片付けの途中（status 取得または cleanup）で世代不一致（boot ID が変わった＝Harness が再起動した）を検出したら、
+    // 古い接続を捨てて次の呼び出しで新しいクライアントを取り直すことを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"status", "cleanup"})
     void cleanupGenerationMismatchEvictsTheOldAttachmentAndRefetchesTheNextReceiver(String failureStage) throws Exception {
@@ -517,6 +549,8 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】新しい世代へ引き継ぎ（adoption）が済んだ後に遅れて完了した後片付け用の読み込みが、古い接続を再公開できないことを確認する。
+    // スレッドとラッチ（CountDownLatch）で実行順序を制御して競合状態を再現している。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void aLateCleanupLoadCannotRepublishAnAdoptedGeneration(boolean publishWinner) throws Exception {
@@ -585,6 +619,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】最初の後片付け用接続の公開中に世代引き継ぎが起きても、閉じたクライアントを使ったり古い参照を復元したりしないことを確認する。
     @Test
     void adoptionDuringFirstCleanupPublicationCannotUseTheClosedClientOrRestoreTheOldRef() throws Exception {
         var old = cleanupClient(BOOT_ID);
@@ -666,6 +701,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】後片付けテスト用のクライアントのモック。指定の boot ID と recovery-cleanup/1 機能を広告する。
     private HostedHarnessClient cleanupClient(String bootId) {
         var client = mock(HostedHarnessClient.class);
         var capabilities = mock(HostedHarnessCapabilities.class);
@@ -675,6 +711,7 @@ class QwenHostedHarnessConnectorTest {
         return client;
     }
 
+    // 【補足】後片付け専用（isRecoveryCleanupOnly=true）として返される Session 参照のモック。
     private HarnessSessionRef cleanupRef(String bootId) {
         var ref = mock(HarnessSessionRef.class);
         when(ref.getHarnessBootId()).thenReturn(bootId);
@@ -683,6 +720,7 @@ class QwenHostedHarnessConnectorTest {
         return ref;
     }
 
+    // 【補足】復旧状態のモック。ready=true なら次のターンを許可、false なら後片付け待ち（cleanup_pending）を表す。
     private HarnessSessionStatus cleanupStatus(boolean ready) {
         var status = mock(HarnessSessionStatus.class);
         var evidence = mock(HarnessRecoveryStatus.class);
@@ -695,6 +733,8 @@ class QwenHostedHarnessConnectorTest {
         return status;
     }
 
+    // 【補足】送られた読み込み要求をすべて捕捉（ArgumentCaptor）し、JSON 化（private な toJson をリフレクションで呼ぶ）したうえで、
+    // 後片付け用の promptId だけを持ち、実行の再開・引き継ぎ系フラグを持たないことを検証するヘルパー。
     private void verifyCleanupOnlyLoads(HostedHarnessClient client) throws Exception {
         var loads = ArgumentCaptor.forClass(LoadHarnessSession.class);
         verify(client, atLeastOnce()).loadSession(loads.capture());
@@ -709,6 +749,8 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】承認モード選択（approval selection）のリビジョン 0 は Harness の機能が後から増えても送信形式を変えず、
+    // 正のリビジョンのスナップショットだけを送ることを確認する。機能が無い Harness では拒否される。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void keepsRevisionZeroWireIdentityAcrossCapabilityUpgradeAndForwardsPositiveSnapshots(boolean custom) {
@@ -772,6 +814,7 @@ class QwenHostedHarnessConnectorTest {
         verify(actions, atLeastOnce()).approvalMode("tenant-a", SESSION_ID);
     }
 
+    // 【補足】承認モード選択を扱えない古い Harness には、実行可能な接続を作る前に拒否する。ただしキャンセルは引き続き可能であることを確認する。
     @ParameterizedTest
     @CsvSource({"default,1,false", "yolo,0,false", "default,1,true"})
     void refusesAnOldHarnessBeforeAnyExecutionCapableAttachmentButKeepsCancellation(String initial, long revision, boolean custom) {
@@ -865,6 +908,8 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】保存済みエージェント定義の承認モード選択には、Harness 側の 2 つの機能マーカーが両方必要であることを、
+    // 組み合わせ 4 通りで確認する。足りない場合は作成・読み込み前に止まる。
     @ParameterizedTest
     @CsvSource({"false,false", "true,false", "false,true", "true,true"})
     void storedDefinitionApprovalSelectionRequiresBothHarnessMarkers(boolean generic, boolean custom) {
@@ -888,6 +933,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).createSession(any());
     }
 
+    // 【補足】拡張された承認ポリシーは、それぞれ専用の機能と基本プロトコルの両方を Harness が広告している場合だけ使えることを確認する。
     @Test
     void extendedApprovalPoliciesRequireTheirOwnFeaturesAndTheBaseProtocol() {
         var client = mock(HostedHarnessClient.class);
@@ -907,6 +953,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).createSession(any());
     }
 
+    // 【補足】タイトル変更機能の事前確認は capabilities() を見るだけで、接続も変更要求も送らないことを確認する。
     @Test
     void titleCapabilityPreflightDoesNotAttachOrSendAMutation() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -925,6 +972,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).updateSessionTitle(any(), any(), anyLong());
     }
 
+    // 【補足】キャッシュしていたクライアントが閉じられていた場合、ライフサイクル機能の判定は安全側（false）に倒れることを確認する。
     @Test
     void lifecycleCapabilityFailsClosedWhenTheCachedClientWasClosed() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -950,6 +998,8 @@ class QwenHostedHarnessConnectorTest {
         verifyNoInteractions(sessions, execution);
     }
 
+    // 【補足】外部ファイルプロファイルはバージョンまで完全一致でネゴシエーションされた場合だけ有効。
+    // 一方、保存済み Session のクローズは files 機能を無効にしても行えることを確認する。
     @Test
     void externalProfileRequiresExactNegotiationButSavedCloseSurvivesFilesDisablement() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -987,6 +1037,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).loadSession(any());
     }
 
+    // 【補足】外部プロファイルの接続で、固定済みスキルカタログは受け付けるが、初期のスキル選択は拒否することを確認する。
     @Test
     void externalAttachAdmitsAPinnedSkillCatalogButStillRefusesAnInitialSelection() {
         // Session skills are turn content, so a pinned catalog must reach the
@@ -1056,6 +1107,7 @@ class QwenHostedHarnessConnectorTest {
                 .hasMessage("External Workspace files profile is unavailable");
     }
 
+    // 【補足】後継（successor）Session への移行時、元の Session の切り離しは新たな接続を読み込まずに行えることを確認する。
     @Test
     void successorDetachesTheOriginalSessionWithoutLoadingAnAttachment() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -1074,6 +1126,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).settleLifecycle(any(), any());
     }
 
+    // 【補足】ライフサイクルの切り離しで無視してよいのは「接続が存在しない」404 だけで、409・503 は同じ例外をそのまま投げることを確認する。
     @ParameterizedTest
     @ValueSource(ints = {404, 409, 503})
     void successorOnlyIgnoresAnAbsentAttachmentDuringLifecycleDetach(int status) {
@@ -1095,6 +1148,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】切り離しの応答が失われてリソース接続が消えていた場合でも、次の正規の処理権（claim）で読み込み直して復旧できることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"hosted-workspace-shell/1", "hosted-workspace-mcp/1"})
     void absentResourceAttachmentRecoversOnTheNextCurrentClaimAfterLostDetachReply(String profile) {
@@ -1148,6 +1202,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, times(1)).detachLifecycle(any(HarnessSessionRef.class), any());
     }
 
+    // 【補足】リソースキャッシュの再取得は「接続なし」以外のライフサイクル失敗を握りつぶさず、そのまま伝えることを確認する。
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"1,effects,404", "2,effects,404", "2,prepare_resources,409", "2,settle_resources,503"})
     void resourceCacheRefreshPreservesOtherLifecycleFailures(int protocol, String phase, int status) {
@@ -1187,6 +1242,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).createSession(any());
     }
 
+    // 【補足】Workspace に紐づく作成が競合した場合、元の Workspace とプロファイルで読み込み直し、キャッシュ済みの許可も再検査することを確認する。
     @ParameterizedTest
     @CsvSource({"hosted-workspace-files/1,false", "hosted-workspace-files/1,true",
             "hosted-workspace-files/2,false", "hosted-workspace-files/2,true",
@@ -1302,6 +1358,7 @@ class QwenHostedHarnessConnectorTest {
     // #13753 I2。コネクターが送るすべての作成・読み込み（接続、復旧、ライフサイクル確定）に子
     // Workspace の機能を含める。そのため Hosted の Agent ツールはその機能を提供するホストでだけ
     // worktree の子を受け付ける。
+    // 【補足】配置（placement）に関する機能情報が、すべての作成・読み込み要求に付与されることをプロファイルごとに確認する。
     @ParameterizedTest
     @CsvSource({"hosted-workspace-files/1,false", "hosted-workspace-team-lead/1,false",
             "hosted-workspace-files/1,true", "hosted-workspace-shell/1,true"})
@@ -1426,6 +1483,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】SSH Workspace でのパッケージ実行は永続化された契約バージョンに従い、リモート worktree は決して有効にしないことを確認する。
     @ParameterizedTest
     @CsvSource({"false,0", "false,1", "true,0", "true,1"})
     void sshPackageExecutionRequiresItsPersistedContractAndNeverEnablesRemoteWorktrees(boolean enabled, int contractVersion) {
@@ -1487,6 +1545,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】子エージェント起動スイッチを切っても、受付済みの SSH Session の公開子エージェント用の接続面は維持されることを確認する。
     @Test
     void sshPublicChildSurfaceSurvivesTheChildAgentsSwitchOff() {
         var client = mock(HostedHarnessClient.class);
@@ -1554,6 +1613,7 @@ class QwenHostedHarnessConnectorTest {
         assertThat(connector.supportsClientFiles(session)).isTrue();
     }
 
+    // 【補足】プール構成のエンドポイントでも、ワーカーが public-child-agents 機能を広告していれば公開子エージェントを受け付けることを確認する。
     @Test
     void pooledEndpointAdmitsPublicChildrenWhenTheWorkerAdvertisesTheCapability() {
         var client = mock(HostedHarnessClient.class);
@@ -1575,6 +1635,7 @@ class QwenHostedHarnessConnectorTest {
         assertThat(connector.supportsPublicChildAgents()).isFalse();
     }
 
+    // 【補足】Session ごとのクライアントファイル機能の判定が、登録経路（register）が拒否する条件と一致していることを確認する。
     @Test
     void sessionAwareClientFilesCapabilityMirrorsTheRegisterRefusal() {
         var sessions = sessions();
@@ -1651,6 +1712,7 @@ class QwenHostedHarnessConnectorTest {
         assertThat(noSsh.supportsClientFiles(profileless)).isFalse();
     }
 
+    // 【補足】SSH のストレージが利用不可の状態なら、クライアントファイル機能は安全側（false）に倒れることを確認する。
     @Test
     void sessionAwareClientFilesFailsClosedWhenSshStorageIsDegraded() {
         var sessions = sessions();
@@ -1686,6 +1748,7 @@ class QwenHostedHarnessConnectorTest {
         assertThat(connector.supportsClientFiles(session)).isFalse();
     }
 
+    // 【補足】永続化された shell 用の承認モードが不正（空白・plan・未知の値）なら、キャッシュ済みでもすべての接続経路で拒否することを確認する。
     @ParameterizedTest
     @NullAndEmptySource
     @ValueSource(strings = {" ", "plan", "unknown"})
@@ -1757,6 +1820,7 @@ class QwenHostedHarnessConnectorTest {
         verifyNoInteractions(client);
     }
 
+    // 【補足】Session に紐づくツールプロファイルが欠けている場合、Harness にツール構成を推測させず、作成前に拒否することを確認する。
     @ParameterizedTest
     @NullAndEmptySource
     @ValueSource(strings = " ")
@@ -1787,6 +1851,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).loadSession(any());
     }
 
+    // 【補足】cold な状態での権限拒否は、Harness への作成・読み込み要求より前に止まることを確認する。
     @Test
     void coldRefusalStopsBeforeAnyHarnessCreateOrLoad() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -1810,6 +1875,7 @@ class QwenHostedHarnessConnectorTest {
         verifyNoInteractions(client);
     }
 
+    // 【補足】一時的な認可失敗は別の例外に変換されず、そのまま呼び出し元に伝わることを確認する（呼び出し元の再試行判定のため）。
     @Test
     void transientAuthorizationFailurePropagatesUnchanged() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -1846,6 +1912,7 @@ class QwenHostedHarnessConnectorTest {
         verifyNoInteractions(client);
     }
 
+    // 【補足】Managed Runtime の復旧では、正常な接続が既にあればそれを再利用し、実行再開（driveRuntimeRecovery）だけを依頼することを確認する。
     @Test
     void recoverManagedRuntimeReusesAHealthyAttachment() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -1878,6 +1945,7 @@ class QwenHostedHarnessConnectorTest {
                 .doesNotContainKey("passiveManagedRuntimeRecovery");
     }
 
+    // 【補足】キャンセルの復旧は、正常な接続があっても引き継ぎ付きで読み込み直すことを確認する（キャンセル対象のプロンプトを伝えるため）。
     @Test
     void recoverManagedCancellationLoadsEvenOverAHealthyAttachment() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -1914,6 +1982,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】既存の Session は作成せず読み込みだけで接続することを確認する。
     @ParameterizedTest
     @org.junit.jupiter.params.provider.NullSource
     @ValueSource(strings = "hosted-workspace-files/1")
@@ -1946,6 +2015,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).createSession(any(CreateHarnessSession.class));
     }
 
+    // 【補足】作成要求が競合（既に存在）した場合に、既存の Session を読み込んで接続することを確認する。
     @Test
     void loadsAnExistingAuthorityAfterCreateConflicts() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -1981,6 +2051,7 @@ class QwenHostedHarnessConnectorTest {
     // 休止の制限、コールドオープン枠の不足、終了処理の行き詰まりも同じステータスを使うが、それぞれ固有
     // のコードを呼び出し元に届ける。読み込み直すと単なる待機に受付を2回使い、open_busy の場合は拒否
     // した作成が一度も書かなかったジャーナルを読もうとしてしまう。
+    // 【補足】作成の競合のうち「既に接続済み」を示すエラーコードの場合だけ読み込みへフォールバックし、それ以外は失敗のままにすることを確認する。
     @ParameterizedTest
     @CsvSource({"hosted_session_already_attached,true",
             "managed_session_already_exists,true",
@@ -2015,6 +2086,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client).createSession(any(CreateHarnessSession.class));
     }
 
+    // 【補足】キャッシュ済みの接続でも新しい作業の前に Workspace 実行権限を再検査する。一方、受動的な復旧は許可されたままであることを確認する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void rechecksWorkspaceAuthorityOnCachedAttachmentAndKeepsPassiveRecoveryAuthorized(boolean verifiedRecovery) {
@@ -2072,6 +2144,7 @@ class QwenHostedHarnessConnectorTest {
                 .hasMessage("Hosted Workspace files are disabled");
     }
 
+    // 【補足】自動化操作（automation operation）もキャッシュ済み接続に対して Workspace 実行権限を毎回再検査することを確認する。
     @Test
     void automationOperationsRecheckWorkspaceAuthorityOnCachedAttachment() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2135,6 +2208,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, times(1)).runAutomationOperation(any(), any());
     }
 
+    // 【補足】自動化操作は Session 作成の往復が終わった後のクライアントを使って呼び出すことを確認する（途中でクライアントが差し替わる場合への対策）。
     @Test
     void anAutomationOperationCallsTheClientStandingAfterItsCreateRoundTrip() {
         HostedHarnessClient oldClient = mock(HostedHarnessClient.class);
@@ -2198,6 +2272,7 @@ class QwenHostedHarnessConnectorTest {
         verify(oldClient, never()).runAutomationOperation(any(), any());
     }
 
+    // 【補足】以前接続していた Session に対する自動化操作は、引き継ぎ（takeover）付きの読み込みで再接続することを確認する。
     @Test
     void automationOperationReattachesAPreviouslyAttachedSessionThroughTakeover() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2259,6 +2334,7 @@ class QwenHostedHarnessConnectorTest {
     // Harness 上に読み込むジャーナルがないので、最初のターンと同様に読み込みでなく作成を行う。
     // ターン経路の bindHarness はターンなしでは起動 ID を設定できないため、セッション単位でバインド
     // する。
+    // 【補足】一度も接続していない Session への自動化操作は Session を作成し、その boot ID を紐づけることを確認する。
     @Test
     void anAutomationOperationOnANeverAttachedSessionCreatesItAndBindsItsBootId() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2306,6 +2382,7 @@ class QwenHostedHarnessConnectorTest {
     // 一度も接続していない状態での作成が、既に作成を済ませた別の処理と競合した。作成の 409
     // を受けて通常の読み込みを試すと hosted_session_already_attached となる。操作は受動的な読み込みで
     // セッションを取り直し、起動 ID をバインドする（#14548）。
+    // 【補足】未接続のつもりでも Harness 側が既に Session を保持していた場合は、受動的に読み込み直して引き継ぐことを確認する。
     @Test
     void anAutomationOperationOnANeverAttachedSessionReTakesItPassivelyWhenTheHarnessHoldsIt() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2355,6 +2432,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client).runAutomationOperation(attached, fire);
     }
 
+    // 【補足】コントロールプレーン（このサーバー）の再起動後、子エージェント操作は受動的な読み込みで再接続することを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"hosted-workspace-files/1", "hosted-workspace-shell/1"})
     void childOperationPassivelyReattachesAfterControlPlaneRestart(String profile) {
@@ -2405,6 +2483,7 @@ class QwenHostedHarnessConnectorTest {
         verify(execution).authorizePassiveAttachment(session);
     }
 
+    // 【補足】メッセージ操作は引き継ぎ付きで再接続し、Session を起こす（wake）種類の操作には権限チェックをかけることを確認する。
     @Test
     void messageOperationsReattachThroughTakeoverAndGateTheVerbsThatWake() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2486,6 +2565,7 @@ class QwenHostedHarnessConnectorTest {
     // MQ2c。トランスポート経由の起床もリレーの新規作業と同じ順序に従う。まず Workspace で受け付け、
     // 別プロセスが接続済みのセッションは引き継ぎ読み込みを行う。このノードがすでに保持するセッションは
     // 何も読み込まない。
+    // 【補足】転送経路からの wake は、新しい作業として受付判定を通したうえで読み込むことを確認する。
     @Test
     void aTransportWakeLoadsThroughTheNewWorkAdmission() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2559,6 +2639,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, times(4)).loadSession(any(LoadHarnessSession.class));
     }
 
+    // 【補足】遅れて完了した wake 復旧が、新しい接続やその復旧マーカーを上書きしないことを確認する（並行実行の競合テスト）。
     @Test
     void aLateWakeRecoveryCannotOverwriteANewerAttachmentOrItsRecoveryMarker() throws Exception {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2604,6 +2685,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】最初の接続公開中に世代引き継ぎが起きても、古い boot ID の接続がキャッシュに残らないことを確認する。
     @Test
     void adoptionDuringTheFirstPublicationCannotLeaveAnOldBootCached() throws Exception {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2644,6 +2726,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】接続の公開中に世代引き継ぎが起きても、その接続の復旧マーカーを消さないことを確認する。
     @Test
     void adoptionCannotEraseAMarkerWhileItsAttachmentIsBeingPublished() throws Exception {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2703,6 +2786,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】一度も接続していない Session の復旧では、受動的な読み込み（passiveManagedRuntimeRecovery）を行い、その結果を登録することを確認する。
     @Test
     void recoveryOfANeverAttachedSessionRegistersThePassiveLoad() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2723,6 +2807,7 @@ class QwenHostedHarnessConnectorTest {
                 .doesNotContainEntry("driveRuntimeRecovery", true);
     }
 
+    // 【補足】現在の世代での復旧は、古い boot ID のキャッシュ済み接続を置き換えることを確認する。
     @Test
     void aCurrentRecoveryReplacesAnOlderCachedBoot() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2751,6 +2836,7 @@ class QwenHostedHarnessConnectorTest {
         assertThat((java.util.Set<?>) ReflectionTestUtils.getField(connector, "pendingRecovery")).hasSize(1);
     }
 
+    // 【補足】wake 復旧中に世代不一致が起きたら、次の世代を採用して処理することを確認する。
     @Test
     void wakeRecoveryAdoptsTheNextGenerationAfterAMismatch() {
         HostedHarnessClient oldClient = mock(HostedHarnessClient.class);
@@ -2786,6 +2872,7 @@ class QwenHostedHarnessConnectorTest {
     // H4f × H4d-b。停止済み実行のメッセージ停止が、まさに止めようとしている作業を開始してはならない。
     // このプロセスが保持していないセッションは、コミット済みの停止自身の認可で、すでにメッセージ入力を
     // 止めた状態で受動的に読み込む。保持中のセッションには直接停止を送る。
+    // 【補足】メッセージ停止（message stop）では stopMessages フラグ付きで読み込み、Harness 側で最初からメッセージ処理を止めた状態にすることを確認する。
     @Test
     void aMessageStopLoadsTheSessionWithItsMessagesAlreadyStopped() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2850,6 +2937,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, times(2)).runMessageOperation(attached, stop);
     }
 
+    // 【補足】自動化のキャンセルは、確定済みの停止権限のもとで受動的に読み込んで実行することを確認する。
     @Test
     void automationCancelLoadsPassivelyUnderCommittedStopAuthority() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2900,6 +2988,7 @@ class QwenHostedHarnessConnectorTest {
     // refuse the Session with hosted_agent_definition_conflict.
     // D8b。定義を固定した子セッションのメッセージ停止も同じ入口で読み込む。固定情報を渡さなければ
     // Harness が hosted_agent_definition_conflict でセッションを拒否する。
+    // 【補足】エージェント定義が固定された Session のメッセージ停止では、読み込み要求にエージェント定義を含めることを確認する。
     @Test
     void aMessageStopOfAPinnedSessionCarriesTheAgentDefinition() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2943,6 +3032,7 @@ class QwenHostedHarnessConnectorTest {
                 .containsEntry("stopMessages", true);
     }
 
+    // 【補足】チャネル操作も、他の新規作業の送出と同様に Workspace 権限を再検査することを確認する。
     @Test
     void channelOperationsReauthorizeTheWorkspaceLikeEveryNewWorkDispatch() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -2999,6 +3089,7 @@ class QwenHostedHarnessConnectorTest {
                 .hasMessage("Hosted Workspace files are disabled");
     }
 
+    // 【補足】チャネル操作で未接続の経路 Session は作成し、稼働中の Session は引き継ぎで取り直すことを確認する。
     @Test
     void channelOperationCreatesANeverAttachedRouteSessionAndRetakesALiveOne() {
         // A channel route's Session is created without input: the Harness
@@ -3063,6 +3154,7 @@ class QwenHostedHarnessConnectorTest {
             "hosted-workspace-files/1, false", "hosted-workspace-files/1, true",
             "hosted-workspace-shell/1, false", "hosted-workspace-shell/1, true"
     })
+    // 【補足】承認待ちアクションの解決（resolve）は、cold・キャッシュ済みどちらの接続でも Workspace 権限を確認したうえで行うことを確認する。
     void resolvesActionsThroughAuthorizedColdAndCachedWorkspaceAttachments(String profile, boolean verifiedRecovery) {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
         HostedHarnessCapabilities capabilities = mock(HostedHarnessCapabilities.class);
@@ -3138,6 +3230,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, times(2)).loadSession(any(LoadHarnessSession.class));
     }
 
+    // 【補足】ユーザーへの質問への回答も、権限を確認した cold な接続を通して送ることを確認する。
     @Test
     void resolvesQuestionsThroughTheAuthorizedColdWorkspaceAttachment() throws Exception {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -3176,6 +3269,7 @@ class QwenHostedHarnessConnectorTest {
         verify(execution).verifyMountForProbe(session.workspace());
     }
 
+    // 【補足】引き継ぎ時に保留中だった Runtime 作業のスナップショットは、続行が受理されるまで報告され続けることを確認する。
     @Test
     void takeoverSnapshotIsReportedUntilItsContinuationIsAdmitted() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -3216,6 +3310,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client).loadSession(any(LoadHarnessSession.class));
     }
 
+    // 【補足】キャンセルの復旧は受動的に読み込むだけで、実行の再開（drive）は行わないことを確認する。
     @Test
     void cancellationRecoveryLoadsPassivelyWithoutDriving() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -3238,6 +3333,7 @@ class QwenHostedHarnessConnectorTest {
                 .doesNotContainKey("driveRuntimeRecovery");
     }
 
+    // 【補足】各セルフサービス操作で世代不一致を検出したら新しい世代を採用するが、その操作を再送したり Runtime を置き換えたりしないことを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"prepare", "prepared-archive", "inspect", "preview", "candidates", "snapshot", "archive"})
     void selfServiceGenerationMismatchAdoptsWithoutRedispatchOrRuntimeReplacement(String method) {
@@ -3303,6 +3399,7 @@ class QwenHostedHarnessConnectorTest {
     // G3。世代変更時はセッションを以前の世代に固定せず新世代を採用する。変更を検出した呼び出しが固定
     // 済みのクライアントを閉じ、全接続キャッシュを破棄するので、次の呼び出しは再構築したクライアントで
     // 再接続する。
+    // 【補足】世代不一致でクライアントを閉じ、次の呼び出しで新しいクライアントを作って採用することを確認する。
     @Test
     void generationMismatchClosesClientAndAdoptsOnNextCall() {
         HostedHarnessClient oldClient = mock(HostedHarnessClient.class);
@@ -3355,6 +3452,7 @@ class QwenHostedHarnessConnectorTest {
         verify(newClient).submitTurn(any());
     }
 
+    // 【補足】ライフサイクル操作中の世代不一致では新しい世代を採用するが、不一致を発見した呼び出し自体は再送しないことを確認する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void lifecycleGenerationMismatchAdoptsWithoutRedispatchingTheDiscoveringCall(boolean settle) {
@@ -3447,6 +3545,7 @@ class QwenHostedHarnessConnectorTest {
     // dead boot.
     // R1-9。子操作の変更処理はほかの変更処理と同様に世代変更を採用する。起動 ID が異なれば古い
     // クライアントを閉じ接続キャッシュを破棄し、セッションを既に終了した起動インスタンスに固定しない。
+    // 【補足】子エージェント操作の実行中に世代不一致が起きた場合も、新しい世代を採用することを確認する。
     @Test
     void runChildOperationAdoptsAGenerationMismatch() {
         HostedHarnessClient oldClient = mock(HostedHarnessClient.class);
@@ -3481,6 +3580,7 @@ class QwenHostedHarnessConnectorTest {
     // 承認モードの検査がストア障害や断念したキャンセル送信への割り込みで例外を投げれば、何も確認でき
     // ていない。コールド接続がすでにキャッシュした参照を削除し、次の操作は未確認のまま使わず読み込み・
     // 検証し直す。制御プレーンの記録は default、Harness の参照は yolo である。
+    // 【補足】承認モードの確認に応答が得られなかった場合、その呼び出しで新たに発行した参照はキャッシュから捨てることを確認する。
     @Test
     void anUnansweredApprovalModeCheckEvictsTheRefItMinted() {
         DataAccessResourceFailureException unanswered =
@@ -3519,6 +3619,7 @@ class QwenHostedHarnessConnectorTest {
     // 削除するのは失敗した呼び出し自身が発行した参照だけである。接続時に検証済みの参照は後の検査が例外
     // でも保持し、一時的なストア障害のためにコールド読み込みをやり直さない。参照と記録はともに yolo
     // で一致する。
+    // 【補足】一方、以前に検証済みの参照は、承認モード確認が応答しなくても捨てないことを確認する。
     @Test
     void anUnansweredApprovalModeCheckKeepsARefVerifiedEarlier() {
         DataAccessResourceFailureException unanswered =
@@ -3549,6 +3650,7 @@ class QwenHostedHarnessConnectorTest {
 
     // The record says `default`; the check throws on the minting call.
     // 記録は default で、参照を発行する呼び出し時に検査が例外を投げる。
+    // 【補足】承認モード確認が初回だけ失敗する ActionStore のモックを作るヘルパー。
     private static JdbcManagedActionStore failingOnce(RuntimeException unanswered) {
         JdbcManagedActionStore actions = mock(JdbcManagedActionStore.class);
         when(actions.approvalMode("tenant-a", SESSION_ID))
@@ -3558,6 +3660,7 @@ class QwenHostedHarnessConnectorTest {
 
     // The record says `yolo`; the check answers, then throws once.
     // 記録は yolo で、検査は一度応答した後、1回だけ例外を投げる。
+    // 【補足】承認モード確認が 2 回目だけ失敗する ActionStore のモックを作るヘルパー。
     private static JdbcManagedActionStore failingSecond(
             RuntimeException unanswered) {
         JdbcManagedActionStore actions = mock(JdbcManagedActionStore.class);
@@ -3566,6 +3669,7 @@ class QwenHostedHarnessConnectorTest {
         return actions;
     }
 
+    // 【補足】承認モード検査テスト用のフィクスチャ。読み込みで yolo の参照を返すクライアントと、files プロファイルの Session を用意する。
     private QwenHostedHarnessConnector approvalModeFixture(
             HostedHarnessClient client, JdbcManagedActionStore actions) {
         HostedHarnessCapabilities capabilities =
@@ -3626,6 +3730,8 @@ class QwenHostedHarnessConnectorTest {
         return new Object[] {connector, dead, alive, ref};
     }
 
+    // 【補足】以下の *RefetchesTheClientAfterResolvingAttachment 系テストは refetchFixture を使い、各操作が接続解決後に
+    // クライアントを取り直す（dead でなく alive を使う）ことを確認する。これは Managed Runtime の続行操作の場合。
     @Test
     void continueManagedRuntimeRefetchesTheClientAfterResolvingAttachment() {
         Object[] fixture = refetchFixture();
@@ -3645,6 +3751,7 @@ class QwenHostedHarnessConnectorTest {
         verify(alive).continueManagedRuntime(any(), any(), any(), any());
     }
 
+    // 【補足】Managed Runtime のキャンセル操作でも接続解決後にクライアントを取り直すことを確認する。
     @Test
     void cancelManagedRuntimeRefetchesTheClientAfterResolvingAttachment() {
         Object[] fixture = refetchFixture();
@@ -3663,6 +3770,7 @@ class QwenHostedHarnessConnectorTest {
         verify(alive).cancelManagedRuntime(any());
     }
 
+    // 【補足】イベントストリームの取得でも接続解決後にクライアントを取り直すことを確認する。
     @Test
     void streamRefetchesTheClientAfterResolvingAttachment() {
         Object[] fixture = refetchFixture();
@@ -3680,6 +3788,7 @@ class QwenHostedHarnessConnectorTest {
         verify(alive).streamEvents(any());
     }
 
+    // 【補足】ストリームと復旧状態の取得が、同じ（非アクティブな）接続を使うことを条件の組み合わせごとに確認する。
     @ParameterizedTest
     @CsvSource({"false,true,false,true", "true,true,false,false", "false,false,false,false", "false,true,true,false"})
     void streamRecoveryStatusUsesTheSameInactiveAttachment(boolean active,
@@ -3711,6 +3820,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】読み取り専用の観測は、接続が無い場合や世代が変わった場合でも読み込みを行わず「unavailable」で失敗することを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"cold", "attachment-generation", "client-generation"})
     void readOnlyObservationNeverLoadsAMissingOrChangedAttachment(String mode) {
@@ -3735,6 +3845,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】イベントのプッシュは受付時の接続に従い、自分で読み込みを行わないことを確認する。
     @Test
     void aPushFollowsTheAdmittingAttachmentAndNeverLoadsOne() {
         Object[] fixture = refetchFixture();
@@ -3758,6 +3869,7 @@ class QwenHostedHarnessConnectorTest {
         verifyNoInteractions(original);
     }
 
+    // 【補足】読み取り専用の観測は、元のクライアントと接続を使い続け、作成・読み込みをしないことを確認する。
     @Test
     void readOnlyObservationKeepsItsOriginalClientAndAttachment() {
         Object[] fixture = refetchFixture();
@@ -3792,6 +3904,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).createSession(any());
     }
 
+    // 【補足】アクション解決でも接続解決後にクライアントを取り直し、受動的復旧フラグ付きで要求することを確認する。
     @Test
     void resolveActionRefetchesTheClientAfterResolvingAttachment()
             throws Exception {
@@ -3816,6 +3929,7 @@ class QwenHostedHarnessConnectorTest {
         verify(alive).resolveAction(ref, "action-1", "o", 1L, "p");
     }
 
+    // 【補足】通常のキャンセルでも接続解決後にクライアントを取り直すことを確認する。
     @Test
     void cancelRefetchesTheClientAfterResolvingAttachment() {
         Object[] fixture = refetchFixture();
@@ -3831,6 +3945,7 @@ class QwenHostedHarnessConnectorTest {
         verify(alive).cancelTurn(any());
     }
 
+    // 【補足】元ターン指定のキャンセルでも接続解決後にクライアントを取り直すことを確認する。
     @Test
     void originalCancellationRefetchesTheClientAfterResolvingAttachment() {
         Object[] fixture = refetchFixture();
@@ -3846,6 +3961,7 @@ class QwenHostedHarnessConnectorTest {
         verify(alive, never()).cancelTurn(any());
     }
 
+    // 【補足】Session 名の変更でも接続解決後にクライアントを取り直すことを確認する。
     @Test
     void renameRefetchesTheClientAfterResolvingAttachment() {
         Object[] fixture = refetchFixture();
@@ -3867,6 +3983,7 @@ class QwenHostedHarnessConnectorTest {
     // 引き継ぎ済みのクライアントに古いキャッシュ参照を使った場合、別の起動インスタンスで発行した
     // エントリだけを削除する。再構築は不要であり、現行クライアントがハートビートを送っているセッション
     // は動作を続ける。
+    // 【補足】新しいクライアントを採用した後、古い世代の参照のエントリだけを捨て、新しい世代のエントリは残すことを確認する。
     @Test
     void staleRefAgainstAdoptedClientDropsOnlyStaleEntries() {
         String secondSessionId = "88888888-8888-4888-8888-888888888888";
@@ -3943,6 +4060,7 @@ class QwenHostedHarnessConnectorTest {
     // 受動的な再接続は、復旧読み込みで再発行するときと同じように引き継ぎの復旧スナップショットを持つ。
     // 保留の印も一緒に運ばなければ、次のディスパッチがキャッシュ分岐で、スナップショットを保持したまま
     // 「保留なし」と返してしまう（R11-3）。
+    // 【補足】受動的な再接続で、保留中の復旧マーカー（pendingRecovery）が復元されることを確認する。
     @Test
     void passiveReattachmentRestoresThePendingRecoveryMarker() {
         AgentStateStore sessions = mock(AgentStateStore.class);
@@ -3984,6 +4102,7 @@ class QwenHostedHarnessConnectorTest {
     // The shared bean must rebuild exactly once when two attempts surface a
     // generation change at the same time.
     // 2つの試行で同時に世代変更が表面化しても、共有 Bean の再構築はちょうど1回にする。
+    // 【補足】複数スレッドが同時に世代引き継ぎを行っても、古いクライアントの close() は 1 回だけであることを確認する。
     @Test
     void concurrentAdoptionsCloseTheClientOnlyOnce() throws Exception {
         HostedHarnessClient oldClient = mock(HostedHarnessClient.class);
@@ -4086,6 +4205,7 @@ class QwenHostedHarnessConnectorTest {
     // each take and close the same client.
     // 引き継ぎは client() と close() がクライアントの受け渡しに使う clientLock を共有する必要がある。
     // さもないと引き継ぎと終了が同じクライアントをそれぞれ取得して閉じる可能性がある。
+    // 【補足】世代引き継ぎ時のクライアントの受け渡しが clientLock の保持中に行われることを確認する（close() との競合防止）。
     @Test
     void adoptionHandsTheClientOverUnderTheClientLock() throws Exception {
         HostedHarnessClient oldClient = mock(HostedHarnessClient.class);
@@ -4146,6 +4266,8 @@ class QwenHostedHarnessConnectorTest {
     // under retry surfaces as the typed terminal exception.
     // コードを判別する唯一の呼び出し箇所。再試行で変わり得ない引き継ぎ拒否は、型で識別できる終端例外
     // として伝える。
+    // 【補足】Harness が引き継ぎを拒否（decline）した応答は、型付きの終端例外（HostedHarnessRecoveryDeclinedException）に変換されることを確認する。
+    // 呼び出し元はこの型を見て再試行をやめる。
     @Test
     void takeoverDeclineMapsToTypedTerminalException() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -4181,6 +4303,7 @@ class QwenHostedHarnessConnectorTest {
     // では開けない。キャンセル時の引き継ぎと通常の復旧読み込みはともに、構造上の拒否を型付きで伝える。
     // 以前のように汎用 IllegalStateException をコーディネーターが毎分再試行し続けず、デーモンが拒否
     // するしかない読み込みも送らない。
+    // 【補足】公開子エージェントの復旧に対応しない場合は、読み込みを行わずに終端的に拒否することを確認する。
     @Test
     void unsupportedPublicChildRecoveryDeclinesTerminallyWithoutLoading() {
         var session = new SessionRecord("tenant-a", SESSION_ID, "qwen-code",
@@ -4241,6 +4364,7 @@ class QwenHostedHarnessConnectorTest {
     // 実際の全デーモンが返す形式。public-child-agents/1 は常に公開するため、Shell ライフサイクルの
     // プロファイルが判定を決める。このケースがなければその条件を削除してもテストが通り、本番では一時的
     // な拒否に戻って #17260 のループが再発する。
+    // 【補足】上記の拒否を行うかどうかは shell ライフサイクルプロファイルで決まることをプロファイルごとに確認する。
     @ParameterizedTest
     @ValueSource(strings = {"hosted-workspace-files/1", "hosted-workspace-shell/1"})
     void theShellLifecycleProfileDecidesTheUnsupportedPublicChildDecline(
@@ -4302,6 +4426,7 @@ class QwenHostedHarnessConnectorTest {
     // デーモンは、機能の事前検査からは見えない保存済み継続処理自身のプロファイルに基づいて拒否する。
     // そのため通常の open/load 経路で拒否が届く。対応付けしなければ一時障害として扱い、汎用コードで再
     // 試行回数を消費してしまう。
+    // 【補足】通常の読み込みに対する拒否も、型付きの終端例外に変換されることを確認する。
     @Test
     void anOpenLoadDeclineMapsToTheTypedTerminalException() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -4334,6 +4459,7 @@ class QwenHostedHarnessConnectorTest {
     // "the Harness already holds the Session" for the attachment fallbacks.
     // 対応付けはステータスでなくコードで行う。コードのない 409 は、接続時の代替経路では従来どおり
     // 「Harness がすでにセッションを保持している」ことを意味する。
+    // 【補足】拒否専用のエラーコードでない 409 競合（例: managed_session_writer_conflict）は、型付きの拒否（decline）例外にしないことを確認する。
     @Test
     void aBareOpenLoadConflictIsNotADecline() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -4359,6 +4485,7 @@ class QwenHostedHarnessConnectorTest {
     // the coordinator retries.
     // 構造上の拒否は初回処理でターンを終了するので、デーモンに到達できないだけでこの拒否を返してはなら
     // ない。機能の読み取りを完了できなければ通常の一時的な拒否を保ち、コーディネーターが再試行する。
+    // 【補足】デーモンに到達できない場合、公開子エージェント非対応の判定は一時的な（再試行可能な）失敗のままにすることを確認する。
     @Test
     void anUnreachableDaemonKeepsTheUnsupportedPublicChildRefusalTransient() {
         var session = new SessionRecord("tenant-a", SESSION_ID, "qwen-code",
@@ -4388,6 +4515,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).loadSession(any());
     }
 
+    // 【補足】その他の引き継ぎ時の競合（hosted_turn_recovery_required など）は変換せず同じ例外のまま投げ、クライアントも閉じないことを確認する。
     @Test
     void otherTakeoverConflictsStayOpaqueToErrorCodes() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -4408,6 +4536,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).close();
     }
 
+    // 【補足】同じ Session の復旧が並行に呼ばれた場合、最初の読み込みとその保留スナップショットを共有し、重複して読み込まないことを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"recovery", "load", "passive", "message-stop", "automation-stop"})
     void concurrentRecoverySharesTheFirstLoadAndItsParkedSnapshot(String firstPath)
@@ -4469,6 +4598,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】キャンセルの引き継ぎは実行中の復旧を待つが、その後で元の promptId 付きの読み込みを自分で行うことを確認する。
     @Test
     void cancellationTakeoverWaitsForRecoveryButStillLoadsItsOriginalPrompt() throws Exception {
         var client = mock(HostedHarnessClient.class);
@@ -4513,6 +4643,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】復旧が失敗しても待機中の呼び出しは直列化されたままで、ロックのスロットも回収されることを確認する。
     @Test
     void failedRecoveryKeepsQueuedCallersSerializedAndReclaimsItsSlot() throws Exception {
         var client = mock(HostedHarnessClient.class);
@@ -4553,6 +4684,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】別テナントの同じ Session ID の復旧は待たされないこと（ロックのキーにテナントが含まれること）を確認する。
     @Test
     void recoveryOfAnotherTenantDoesNotWaitForTheSameSessionId() throws Exception {
         var client = mock(HostedHarnessClient.class);
@@ -4594,6 +4726,7 @@ class QwenHostedHarnessConnectorTest {
         }
     }
 
+    // 【補足】並行テスト用ヘルパー。別スレッドがロック待ちに入る、または重複読み込みが起きるまで待つ。
     private static void awaitQueuedOrDuplicateLoad(QwenHostedHarnessConnector connector,
             AtomicInteger loads) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -4613,6 +4746,7 @@ class QwenHostedHarnessConnectorTest {
         throw new AssertionError("the second caller neither queued nor entered a duplicate load");
     }
 
+    // 【補足】同じ Session への初回接続が同時に来ても、作成要求は 1 回だけであることを確認する。
     @Test
     void concurrentFirstAttachmentOfOneSessionCreatesItOnce()
             throws Exception {
@@ -4671,6 +4805,7 @@ class QwenHostedHarnessConnectorTest {
                 "attachmentLocks")).isEmpty();
     }
 
+    // 【補足】接続が落ち着いた後、Session ごとのロック（attachmentLocks）がマップから回収されることを確認する（メモリリーク防止）。
     @Test
     void attachmentLocksAreReclaimedOnceAttachmentsSettle() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -4715,6 +4850,7 @@ class QwenHostedHarnessConnectorTest {
                 "attachments")).isEmpty();
     }
 
+    // 【補足】接続に失敗した場合もロックが解放されることを確認する。
     @Test
     void failedAttachmentReleasesTheAttachmentLock() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -4740,6 +4876,7 @@ class QwenHostedHarnessConnectorTest {
                 "attachmentLocks")).isEmpty();
     }
 
+    // 【補足】初回接続が失敗しても、待機中の呼び出しは 1 つずつ（single flight）処理されることを確認する。
     @Test
     void failedFirstAttachmentKeepsQueuedCallersInASingleFlight()
             throws Exception {
@@ -4834,6 +4971,8 @@ class QwenHostedHarnessConnectorTest {
                 "attachmentLocks")).isEmpty();
     }
 
+    // 【補足】bindingKey が設定されていれば、WriterCredentialPolicy で発行した Session ストアへの書き込み用トークン（writerToken）と
+    // HTTP 許可オプション（allowInsecureHttp）を読み込み要求の managedSessionStore に含めることを確認する。
     @Test
     void attachProvisionsTheBindingCredentialAndTheInsecureOptIn() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -4870,6 +5009,7 @@ class QwenHostedHarnessConnectorTest {
                 .containsEntry("allowInsecureHttp", true);
     }
 
+    // 【補足】どちらも設定されていなければ、資格情報とオプションを要求に含めないことを確認する。
     @Test
     void attachOmitsTheCredentialAndOptInWhenNeitherIsConfigured() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -4900,6 +5040,7 @@ class QwenHostedHarnessConnectorTest {
                 .doesNotContainKey("allowInsecureHttp");
     }
 
+    // 【補足】並行テスト用ヘルパー。Session 用のロックスロットで別スレッドが待機状態になるまで待ち、そのロックを返す。
     private static ReentrantLock awaitQueuedOnTheSingleSlot(
             QwenHostedHarnessConnector connector) throws InterruptedException {
         Map<?, ?> slots = (Map<?, ?>) ReflectionTestUtils.getField(
@@ -4923,6 +5064,8 @@ class QwenHostedHarnessConnectorTest {
     // 別の制御プレーンのプロセスが新しいクライアント ID でセッションを開き、Harness が古いキャッシュ
     // 参照を保持しなくなると hosted_session_not_found を返す。操作は1回だけ再接続し、新しい参照で再
     // 実行する。その後の操作もこの参照を再利用する。
+    // 【補足】Harness 側で接続が消えていた（404 hosted_session_not_found）場合、受動的に 1 回だけ再接続して操作を再試行することを確認する。
+    // 再試行でも消えていれば、その例外をそのまま投げる。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void vanishedAdmissionPassivelyReattachesOnceAndRetriesTheVerb(boolean vanishesAgain) {
@@ -4966,6 +5109,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client).updateSessionTitle(fresh, "title");
     }
 
+    // 【補足】その他の拒否（404 や 409 の別コード）では、キャッシュ済みの接続を捨てないことを確認する。
     @ParameterizedTest
     @CsvSource({"404,hosted_extension_operation_not_found", "409,hosted_session_already_attached"})
     void otherRefusalsKeepTheCachedAttachment(int status, String code) {
@@ -4985,6 +5129,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client).updateSessionTitle(cached, "next");
     }
 
+    // 【補足】再接続自体が拒否された場合、その拒否の分類（エラーコード）がそのまま伝わることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"hosted_session_closing", "workspace_busy", "managed_session_writer_conflict"})
     void aRefusedReattachmentKeepsItsOwnClassification(String code) {
@@ -5004,6 +5149,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client).runChannelOperation(stale, body);
     }
 
+    // 【補足】再接続の結果が不明（通信途中で失敗など）な場合、その例外がそのまま表に出ることを確認する。
     @Test
     void anUnknownReattachmentOutcomeSurfacesAsItself() {
         var client = harnessClient();
@@ -5024,6 +5170,7 @@ class QwenHostedHarnessConnectorTest {
     // the published reference evicts it together with its recovery marker.
     // SDK クライアントは自身のハートビートで接続を廃止するため、プールのクライアントにもコネクターの
     // 通知ハンドラーを設定する必要がある。公開した参照について通知が来たら、復旧の印も一緒に削除する。
+    // 【補足】プールのクライアントから退役（retirement）通知が来たら、該当する参照と復旧マーカーをキャッシュから除去することを確認する。
     @Test
     @SuppressWarnings("unchecked")
     void poolClientRetirementNoticeEvictsTheRetiredReferenceAndMarker() {
@@ -5062,6 +5209,7 @@ class QwenHostedHarnessConnectorTest {
     // attachment keeps its recovery marker.
     // より新しい参照が廃止済みの参照を置き換えた後に通知が届くこともある。どちらのキャッシュからも指定
     // の参照だけを削除し、新しい接続の復旧の印を維持する。
+    // 【補足】古い参照に対する退役通知では、新しい接続とマーカーを残すことを確認する。
     @Test
     @SuppressWarnings("unchecked")
     void retirementNoticeForAStaleReferenceKeepsTheNewerAttachmentAndMarker() {
@@ -5096,6 +5244,7 @@ class QwenHostedHarnessConnectorTest {
     // that client's retirements unnotified.
     // クライアントを所有する createClient() の箇所も configurePool と同じ通知ハンドラーを使う。
     // その登録が抜けると、そのクライアントによる廃止通知が届かなくなる。
+    // 【補足】生成されるクライアントに退役通知のハンドラーが設定されることを確認する。
     @Test
     @SuppressWarnings("unchecked")
     void createClientCarriesTheRetirementNoticeHandler() {
@@ -5131,6 +5280,7 @@ class QwenHostedHarnessConnectorTest {
     // された書き込み主体が残したもの）。起床処理は当該参照と印だけを削除し、復旧読み込みする。
     // 管理用キャッシュには別の参照があり、管理専用の読み込みは attachments に公開しないので、
     // その参照も削除する。
+    // 【補足】wake による起動では古い接続を除去し、フェンス（世代の境界）のもとで読み込むことを確認する。
     @Test
     @SuppressWarnings("unchecked")
     void wakeActivationEvictsAStaleAttachmentAndLoadsUnderTheFence() {
@@ -5171,6 +5321,7 @@ class QwenHostedHarnessConnectorTest {
     // する。起床処理は接続済みと報告し、何も読み込まない。削除の呼び出し中に公開を行い、新しい参照が
     // すでに存在するときに古い参照の削除を要求する条件を作る。識別情報の検査を外すと稼働中の接続まで捨
     // てて再読み込みしてしまう。
+    // 【補足】wake 処理中に並行して公開された接続は残し、読み込みを行わないことを確認する。
     @Test
     @SuppressWarnings("unchecked")
     void wakeActivationKeepsAConcurrentlyPublishedAttachment() {
@@ -5209,6 +5360,7 @@ class QwenHostedHarnessConnectorTest {
     // Without a cached reference the wake keeps its existing behavior:
     // new-work admission and the takeover load.
     // キャッシュ済み参照がなければ起床は従来どおり、新規作業を受け付けて引き継ぎ読み込みを行う。
+    // 【補足】キャッシュが無い状態の wake では読み込みを行うことを確認する。
     @Test
     void wakeActivationWithoutACacheLoads() {
         var client = harnessClient();
@@ -5223,6 +5375,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client).loadSession(any());
     }
 
+    // 【補足】基本的なクライアントのモックを作るヘルパー。capabilities は BOOT_ID を返し、追加機能（features）は空。
     private static HostedHarnessClient harnessClient() {
         var client = mock(HostedHarnessClient.class);
         var capabilities = mock(HostedHarnessCapabilities.class);
@@ -5232,6 +5385,7 @@ class QwenHostedHarnessConnectorTest {
         return client;
     }
 
+    // 【補足】指定の HTTP ステータスとエラーコードを持つ DaemonHttpException（Harness デーモンの拒否応答）を作るヘルパー。
     private static DaemonHttpException harnessRefusal(int status, String code) {
         var refusal = mock(DaemonHttpException.class);
         when(refusal.getStatusCode()).thenReturn(status);
@@ -5239,6 +5393,7 @@ class QwenHostedHarnessConnectorTest {
         return refusal;
     }
 
+    // 【補足】既定の設定と Session ストアでコネクターを作り、private フィールド client をリフレクションで指定のモックに差し替えるヘルパー。
     private static QwenHostedHarnessConnector connector(
             HostedHarnessClient client) {
         QwenHostedHarnessConnector connector =
@@ -5252,6 +5407,7 @@ class QwenHostedHarnessConnectorTest {
     // construction rather than as an endless transient retry inside client().
     // 読み込みタイムアウトは環境変数から変更できる。不正値を client() 内の無限の一時障害再試行にせず、
     // 構築時に失敗させる必要がある。
+    // 【補足】読み込みのタイムアウトが 0 以下の設定は、コンストラクターの時点で拒否することを確認する。
     @Test
     void rejectsNonPositiveLoadTimeoutAtConstruction() {
         ManagedAgentProperties properties = properties();
@@ -5271,6 +5427,7 @@ class QwenHostedHarnessConnectorTest {
     // 以前のミリ秒表記で1時間を指定したターン期限は、現在の秒単位の規則では PT1000H にバインドされる
     // （設定の解釈は ManagedAgentPropertiesTest で検証）。拒否メッセージには秒単位であることを明記
     // する。ミリ秒の範囲を示すと、運用者の入力が正当だったように見えてしまう。
+    // 【補足】ターンの期限設定が範囲外のとき、エラーメッセージに単位（秒）が明記されることを確認する。
     @Test
     void turnDeadlineRefusalNamesTheSecondsConvention() {
         ManagedAgentProperties properties = properties();
@@ -5286,6 +5443,7 @@ class QwenHostedHarnessConnectorTest {
                         + " 3600000");
     }
 
+    // 【補足】close() で遅延生成したクライアントを閉じ、その後の利用は「closed」で拒否することを確認する。
     @Test
     void closesTheLazyClientAndRejectsLateUse() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -5304,6 +5462,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).closeSession(any(String.class));
     }
 
+    // 【補足】close() はクライアントを閉じる前に clientLock を解放することを確認する（閉じる処理が遅くても他スレッドを止めないため）。
     @Test
     void closeReleasesTheClientLockBeforeClosingTheClient()
             throws Exception {
@@ -5343,6 +5502,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client).close();
     }
 
+    // 【補足】close() 後にクライアントを新たに生成しないことを確認する。
     @Test
     void doesNotBuildAClientAfterClose() {
         QwenHostedHarnessConnector connector =
@@ -5361,6 +5521,7 @@ class QwenHostedHarnessConnectorTest {
                 .hasMessageContaining("closed");
     }
 
+    // 【補足】Harness のベース URL がスキーム無しや不正な形式の場合、起動時（コンストラクター）に拒否することを確認する。
     @Test
     void rejectsSchemelessBaseUrlsAtStartup() {
         ManagedAgentProperties schemeless = properties();
@@ -5410,6 +5571,7 @@ class QwenHostedHarnessConnectorTest {
         ManagedAgentProperties credentialed = properties();
         credentialed.getHarness()
                 .setBaseUrl("https://user:token@127.0.0.1:4170");
+        // 【補足】URL に認証情報（user:token）を含むため、コンストラクター時点で拒否されることを次で確認する。
         assertThatThrownBy(() -> new QwenHostedHarnessConnector(credentialed,
                 mock(AgentStateStore.class),
                 mock(JdbcWorkspaceExecutionStore.class)))
@@ -5433,6 +5595,7 @@ class QwenHostedHarnessConnectorTest {
                 .hasMessageContaining("base URL");
     }
 
+    // 【補足】同じ Session への接続を繰り返し呼んでも、読み込みは 1 回だけでキャッシュが使われることを確認する。
     @Test
     void loadsOnceForRepeatedFreeAttachCalls() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -5454,6 +5617,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, times(1)).loadSession(any());
     }
 
+    // 【補足】作成の結果が不明（SessionCreationOutcomeUnknownException）なら読み込みへフォールバックし、接続情報をすべて呼び出し元へ返すことを確認する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void unknownCreateOutcomeFallsBackToLoadAndPropagatesTheFullAttachment(
@@ -5508,6 +5672,7 @@ class QwenHostedHarnessConnectorTest {
                 "passiveManagedRuntimeRecovery")).isEqualTo(passive);
     }
 
+    // 【補足】読み込み経路でも接続情報（boot ID など）をすべて呼び出し元へ返すことを確認する。
     @Test
     void loadPathAlsoPropagatesTheFullAttachment() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -5552,6 +5717,7 @@ class QwenHostedHarnessConnectorTest {
         assertThat(admission.eventEpoch()).isEqualTo("epoch-3");
     }
 
+    // 【補足】競合以外のデーモンエラーは、読み込みにフォールバックせずそのまま投げ直すことを確認する。
     @Test
     void rethrowsANonConflictDaemonErrorWithoutLoading() {
         HostedHarnessClient client = mock(HostedHarnessClient.class);
@@ -5574,6 +5740,7 @@ class QwenHostedHarnessConnectorTest {
         verify(client, never()).loadSession(any());
     }
 
+    // 【補足】固定された拡張（MCP サーバー・フック等）は作成・読み込みの両方で送り、スキルの公開は作成時だけ行うことを確認する。
     @Test
     void forwardsPinnedExtensionsAndPublishesSkillsOnlyOnCreate() {
         SessionRecord session = new SessionRecord("tenant-a", SESSION_ID,
@@ -5628,6 +5795,7 @@ class QwenHostedHarnessConnectorTest {
         verify(definitions, times(2)).pinnedContent(session);
     }
 
+    // 【補足】テスト共通の設定。Harness のトークンと機能ダイジェスト、Session ストア（URL・Workspace ID・書き込みリース期間）を設定する。
     private static ManagedAgentProperties properties() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
         properties.getHarness().setToken("token");
@@ -5636,12 +5804,14 @@ class QwenHostedHarnessConnectorTest {
                 + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         properties.getSessionStore().setEnabled(true);
         properties.getSessionStore().setBaseUrl("https://store.example");
+        // 【補足】以下は Session ストアの Workspace ID と書き込みリース（writer lease）の期間。
         properties.getSessionStore().setWorkspaceId("workspace-a");
         properties.getSessionStore().setWriterLeaseDuration(
                 Duration.ofSeconds(60));
         return properties;
     }
 
+    // 【補足】テスト共通の Session ストアのモック。tenant-a / SESSION_ID の ACTIVE な Session を返す。
     private static AgentStateStore sessions() {
         AgentStateStore sessions = mock(AgentStateStore.class);
         when(sessions.requireSession("tenant-a", SESSION_ID)).thenReturn(

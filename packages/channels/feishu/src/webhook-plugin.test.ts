@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: index.ts がエクスポートする 2 つのチャネルプラグイン定義
+// （webhookPlugin = 送信専用の feishu-webhook、plugin = 対話型の feishu）のテスト。
+// プラグイン定義は packages/cli/src/commands/channel/channel-registry.ts から読み込まれ、
+// 設定フォーム（management.fields）・設定検証（validateConfig）・チャネル生成（createChannel）に使われる。
+// ここではメタデータの宣言内容、設定検証の振る舞い、生成したチャネルが実際に Webhook へ送信できることを確認する。
 import { EventEmitter } from 'node:events';
 import type {
   ChannelAgentBridge,
@@ -14,6 +19,9 @@ import { plugin, webhookPlugin } from './index.js';
 import { FeishuWebhookChannel } from './FeishuWebhookChannel.js';
 
 describe('Feishu webhook plugin', () => {
+  // 【補足】feishu-webhook は送信専用（outboundOnly）で、既定の送信先は固定 ID 'default' のグループ。
+  // webhookUrl と signingSecret（署名用シークレット）は秘密情報（kind: 'secret'）として扱い、
+  // `$環境変数名` で値を参照できる（envResolvable）。対話型の feishu プラグインとは必須項目が異なることも確認する。
   it('declares an independent sending mode with secret configuration', () => {
     expect(webhookPlugin.channelType).toBe('feishu-webhook');
     expect(webhookPlugin.outboundOnly).toBe(true);
@@ -43,6 +51,10 @@ describe('Feishu webhook plugin', () => {
     expect(plugin.channelType).toBe('feishu');
   });
 
+  // 【補足】validateConfig() は設定保存前の検証。`$FEISHU_WEBHOOK` のような環境変数参照は値が後で決まるので
+  // そのまま許可し、直接書かれた URL は Feishu の正規の Webhook エンドポイント（open.feishu.cn/.../bot/v2/hook/）かを確認する。
+  // 別ホストの URL を許すと、メッセージ（とトークン）を第三者に送ってしまう恐れがある。
+  // 署名シークレットは空文字や前後空白付きを拒否する。戻り値 undefined が「問題なし」、文字列がエラーメッセージ。
   it('allows environment-backed values while validating literal endpoint configuration', () => {
     const validate = webhookPlugin.management!.validateConfig!;
     expect(
@@ -65,6 +77,12 @@ describe('Feishu webhook plugin', () => {
     );
   });
 
+  // 【補足】createChannel() で作ったチャネルが FeishuWebhookChannel であり、実際に Webhook URL へ
+  // msg_type: 'interactive' のカードを POST できることを、fetch をスタブして確認する。
+  // registerBridgeEvents が true のときだけ、ブリッジ（エージェントとの橋渡し役 ChannelAgentBridge）の
+  // 'backgroundResponse' イベント（バックグラウンド処理の結果通知）を購読する。
+  // 送信専用なので、エージェントのセッション作成（newSession）やプロンプト送信（prompt）は一切呼ばれないこと。
+  // ブリッジは EventEmitter に必要なメソッドだけを足した簡易モック。finally で接続とグローバルのスタブを必ず元に戻す。
   it.each([true, false])(
     'creates a working webhook adapter with registerBridgeEvents=%s',
     async (registerBridgeEvents) => {

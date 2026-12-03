@@ -120,6 +120,13 @@ export class ObserverClient {
         (this.connection.apiKey && this.connection.baseUrl),
     );
   }
+  // 【補足】1 フレームを LLM に送り、整形済みの観察文を返す。失敗・中断・空返答なら undefined。
+  // メッセージ構成（OpenAI 互換のマルチモーダル形式）:
+  // - system: OBSERVER_PROMPT。画面ソースの場合は「これはスクリーンショットなので、映っている人物や環境を
+  //   ユーザーの現実の環境と混同しないこと」という中国語の追加指示を付ける
+  // - user: data URL 形式の画像 + 「记录这一帧。」（このフレームを記録して）
+  // enable_thinking: false は Qwen の思考（reasoning）モードを切って遅延とトークンを抑える指定。
+  // 例外は投げずにログ（memory.observer.failed）だけ残す。観察の失敗で会話を止めないため。
   async observe(
     frame: MemoryVisualFrame,
     signal?: AbortSignal,
@@ -184,6 +191,13 @@ export class ObserverClient {
   }
 }
 
+// 【補足】観察文を stm_env テーブルに保存し、全文検索インデックス env_fts を更新する。戻り値は行 ID
+// （session.ts がこの ID でベクトルを保存する）。空文字なら undefined。
+// 手順（BEGIN IMMEDIATE で 1 トランザクションにまとめ、失敗時は ROLLBACK）:
+// 1. 同じ文面の行があれば（content は UNIQUE）INSERT ... ON CONFLICT で時刻・セッションを更新し、active=1 に戻す
+// 2. 行 ID を取り直す（UPSERT では新規か既存かで ID の取り方が変わるため SELECT で統一）
+// 3. env_fts の該当行を削除して、分かち書き済みテキスト（tokenize.ts の indexText()）で入れ直す
+// created_at には日付部分（YYYY-MM-DD）だけ、created_ts には Unix 秒を入れる。
 export function recordObservation(
   database: DatabaseSync,
   content: string,

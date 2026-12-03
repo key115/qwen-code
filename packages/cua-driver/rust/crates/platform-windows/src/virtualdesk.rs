@@ -36,6 +36,12 @@
 //! 続けて行うと、入力した画面上のピクセルに丸め誤差 ±1 以内で
 //! 戻ること。符号が変わったり、別のモニターに移ったりしてはならない。
 
+// 【補足】このファイルの役割: マウス入力を SendInput で送るときの座標変換（画面ピクセル → 0〜65535 の正規化座標）。
+// 呼び出し元: platform-windows/src/input/mouse.rs（クリック送信時と、実カーソル移動 move_cursor_desktop()）。
+// GetSystemMetrics で仮想デスクトップの原点・寸法を取得してから、この関数に渡す。
+// Windows API に依存しない純粋な計算なので、Linux/macOS の CI でも単体テストできる。
+// 具体例（左に 1920 幅のセカンダリ、仮想矩形 (-1920, 0, 3840, 1080)）:
+//   sx = -1920 → dx = 0、sx = 0 → dx = 1920*65535/3839 ≈ 32776、sx = 1919 → dx = 65535。
 /// Convert a screen-space pixel `(sx, sy)` to the `MOUSEEVENTF_VIRTUALDESK`
 /// normalized absolute coordinate `(dx, dy)` for `MOUSEINPUT`.
 ///
@@ -179,11 +185,11 @@ mod tests {
                 3840,
                 1080,
                 vec![
-                    (-1920, 0),   // top-left of virtual desk (top-left of secondary)
-                    (1919, 1079), // bottom-right of virtual desk (bottom-right of primary)
-                    (-1, 0),      // last pixel of secondary on the X seam
-                    (0, 0),       // first pixel of primary on the X seam
-                    (-1795, 383), // the exact pixel from issue #1979
+                    (-1920, 0),   // top-left of virtual desk (top-left of secondary) （仮想デスクトップの左上）
+                    (1919, 1079), // bottom-right of virtual desk (bottom-right of primary) （仮想デスクトップの右下）
+                    (-1, 0),      // last pixel of secondary on the X seam （境界のセカンダリ側最終ピクセル）
+                    (0, 0),       // first pixel of primary on the X seam （境界のプライマリー側先頭ピクセル）
+                    (-1795, 383), // the exact pixel from issue #1979 （issue #1979 の座標）
                     (-1198, 292), // the second pixel from issue #1979
                                   // (-1920, 0) は仮想デスクトップの左上（セカンダリの左上）。
                                   // (1919, 1079) は仮想デスクトップの右下（プライマリーの右下）。
@@ -204,9 +210,9 @@ mod tests {
                 vec![
                     (0, 0),
                     (3839, 1079),
-                    (1919, 0),   // last pixel of primary on seam
-                    (1920, 0),   // first pixel of secondary on seam
-                    (2125, 383), // mirror of the reporter's pixel onto the right layout
+                    (1919, 0),   // last pixel of primary on seam （境界のプライマリー側最終ピクセル）
+                    (1920, 0),   // first pixel of secondary on seam （境界のセカンダリ側先頭ピクセル）
+                    (2125, 383), // mirror of the reporter's pixel onto the right layout （報告座標を右配置に反転）
                 ],
             ),
             // (1919, 0) は境界線にあるプライマリーの最後のピクセル。
@@ -319,6 +325,7 @@ mod tests {
     }
 
     #[test]
+    // 【補足】どの配置・どのサンプル点でも、出力が 0〜65535 の範囲に収まることを検証する。
     fn output_always_in_normalized_range() {
         for (label, vx, vy, vw, vh, points) in layouts() {
             for (sx, sy) in points {
@@ -336,6 +343,8 @@ mod tests {
     }
 
     #[test]
+    // 【補足】順変換→逆変換で元のピクセルに ±1 以内で戻ることを検証する。
+    // 戻らない場合、Windows 側の逆変換でクリック位置がずれる（最悪、別のモニターに当たる）ことを意味する。
     fn round_trip_recovers_input_within_one_pixel() {
         for (label, vx, vy, vw, vh, points) in layouts() {
             for (sx, sy) in points {

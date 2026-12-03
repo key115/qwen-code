@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: integration-tests/concurrent-runner/export-html-from-chatrecord-jsonl.js の単体テスト。
+// このスクリプトは、セッション記録の JSONL（1 行 1 JSON。各行が ChatRecord = 会話の 1 メッセージ記録）を読み、
+// CLI のエクスポート API（@qwen-code/qwen-code/export の toHtml など）で HTML に変換する。
+// 重要な仕様: 旧形式の「エクスポート済み JSONL」（先頭が session_metadata 行）は安全に描画できないため拒否する。
+// エクスポート API はビルド済み CLI が必要なので、テストではスタブ（stubExportApi）に差し替える。
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,6 +26,8 @@ import {
 const LEGACY_REJECTION =
   'Legacy exported JSONL cannot be rendered safely; provide source ChatRecord JSONL.';
 
+// 【補足】テスト用の最小 ChatRecord を作るファクトリ。overrides で一部フィールドだけ上書きできる
+// （`...overrides` はスプレッド構文。後ろに書いたプロパティが前の値を上書きする）。
 function chatRecord(overrides = {}) {
   return {
     uuid: 'rec-1',
@@ -33,6 +41,7 @@ function chatRecord(overrides = {}) {
   };
 }
 
+// 【補足】旧形式エクスポート JSONL の先頭行（session_metadata）を模したオブジェクト。拒否されるべき入力。
 function legacyMetadata(overrides = {}) {
   return {
     type: 'session_metadata',
@@ -42,7 +51,7 @@ function legacyMetadata(overrides = {}) {
   };
 }
 
-/** Stand-in for `@qwen-code/qwen-code/export`, which needs built CLI output. */
+/** Stand-in for `@qwen-code/qwen-code/export`, which needs built CLI output. （ビルド済み CLI を必要とする `@qwen-code/qwen-code/export` の代役。vi.fn() で呼び出し引数を後から検証できる） */
 function stubExportApi() {
   return {
     collectSessionMetadata: vi.fn(async (conversation) => ({
@@ -53,6 +62,7 @@ function stubExportApi() {
   };
 }
 
+// 【補足】一時ディレクトリに JSONL ファイルを書き出し、そのパスを返す。作ったディレクトリは afterEach で削除する。
 const tempDirs = [];
 function writeJsonl(lines) {
   const dir = mkdtempSync(join(tmpdir(), 'chatrecord-jsonl-'));
@@ -75,6 +85,10 @@ describe('selectChatRecords', () => {
     // looksLikeExportJsonl stop matching the legacy shape, must not pass
     // silently — that would put already-rendered markup back on the page
     // without the export API's document allowlist ever seeing it.
+    // ここで固定する挙動は意図的な方針転換である: 以前は旧形式のエクスポートを別経路で描画していた。
+    // throw を外したり、looksLikeExportJsonl が旧形式に一致しなくなったりしても気付かずに通ってはならない。
+    // そうなると、エクスポート API の文書許可リスト（allowlist）を一度も通らない描画済みマークアップが
+    // 再びページに載ってしまう（＝XSS などの安全性の穴になる）。
     expect(() => selectChatRecords([legacyMetadata()])).toThrow(
       LEGACY_REJECTION,
     );
@@ -113,6 +127,8 @@ describe('renderHtmlFromObjects', () => {
 
     expect(html).toBe('<html>rendered</html>');
     // startTime is the earliest record, not the first one in file order.
+    // startTime はファイル上の先頭行ではなく、最も古いタイムスタンプのレコードから取る。
+    // 【補足】toHtml の第 1 引数（sessionData）の messages は空で、実レコードは第 2 引数で渡される点も確認している。
     expect(api.collectSessionMetadata).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: 'sess-1',
@@ -161,6 +177,8 @@ describe('looksLikeChatRecord', () => {
     expect(looksLikeChatRecord(chatRecord())).toBe(true);
     expect(looksLikeChatRecord(null)).toBe(false);
     // parentUuid may be null, but the key has to be present.
+    // parentUuid は null でもよいが、キー自体は存在しなければならない。
+    // 【補足】分割代入の残余（`...withoutParent`）で parentUuid だけを除いたオブジェクトを作っている。
     const { parentUuid: _dropped, ...withoutParent } = chatRecord();
     expect(looksLikeChatRecord(withoutParent)).toBe(false);
     expect(looksLikeChatRecord(chatRecord({ sessionId: 7 }))).toBe(false);

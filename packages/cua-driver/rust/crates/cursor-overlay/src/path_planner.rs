@@ -10,10 +10,18 @@
 //! 始点姿勢 `(x0,y0,th0)` から終点姿勢 `(x1,y1,th1)` へ、旋回半径 `R` の円弧・直線・円弧で
 //! 最小旋回半径を守る経路を計画する。その後、任意の弧長で経路をサンプリングできる。
 
+// 【補足】このファイルの役割:
+// - エージェント用カーソルを A 地点から B 地点へ「車のように滑らかに曲がりながら」動かすための
+//   経路計算。Dubins 経路とは、最小旋回半径 R を持つ乗り物が、指定の向きで出発し指定の向きで
+//   到着する最短経路のことで、必ず「円弧・直線・円弧」または「円弧・円弧・円弧」の 3 区間で表せる
+//   （L = 左旋回、R = 右旋回、S = 直進。LSL・RSR・LSR・RSL・RLR・LRL の 6 パターン）。
+// - 呼び出し元: src/render_state.rs が MoveTo コマンドを受けたときに PathPlanner::plan() で経路を作り、
+//   毎フレーム PlannedPath::sample(進んだ距離) で現在位置と向きを求めてカーソルを描く。
+// - 角度はラジアン、座標は画面のポイント単位。
 use std::f64::consts::PI;
 
 // ── Public types ──────────────────────────────────────────────────────────
-// ── 公開型 ──
+// ── 公開する型 ──
 
 /// Position + heading at a sampled point on the path.
 ///
@@ -82,6 +90,8 @@ impl PlannedPath {
         }
     }
 
+    // 【補足】直線経路での補間。u = 進捗率（0〜1）で位置を線形補間し、向きは差分を -π〜π に
+    // 正規化してから補間する（例: 350° → 10° を 340° 逆回りでなく 20° 回るようにするため）。
     fn sample_linear(&self, s: f64) -> PathState {
         let len = self.length.max(1.0);
         let u = (s / len).clamp(0.0, 1.0);
@@ -99,6 +109,13 @@ impl PlannedPath {
         }
     }
 
+    // 【補足】Dubins 経路上の距離 s_in の地点を求める。
+    // 1. 各区間の長さ l1〜l3 = 角度（ラジアン単位の区間長）× 半径 r
+    // 2. advance クロージャで区間を 1 つずつ進める: S なら向きの方向へ直進、L/R なら旋回中心
+    //    （進行方向の左/右 90° 先、距離 r）を求め、その周りを len/r ラジアン回転させる
+    // 3. s が収まる区間まで進めたらそこで返す（s は全長で頭打ち）
+    // `let mut advance = |...| {...}` は外側の x, y, th を書き換えるクロージャ（Java のラムダと違い、
+    // キャプチャした変数を変更できる）。
     fn sample_dubins(&self, s_in: f64) -> PathState {
         if s_in <= 0.0 {
             return PathState {
@@ -155,6 +172,8 @@ impl PlannedPath {
 // ── PathPlanner entry-point ───────────────────────────────────────────────
 // ── PathPlanner の入口 ──
 
+// 【補足】フィールドを持たない構造体（ユニット構造体）。Java の static メソッドだけのユーティリティ
+// クラスのような使い方で、PathPlanner::plan(...) として呼ぶ。
 pub struct PathPlanner;
 
 impl PathPlanner {
@@ -180,6 +199,8 @@ impl PathPlanner {
         end_visual_heading: f64,
         turn_radius: f64,
     ) -> PlannedPath {
+        // 【補足】Dubins 経路が求まればそれを使い、求まらない（始点と終点がほぼ同じ位置など）場合は
+        // 直線補間の経路にフォールバックする。半径は 0 除算を避けるため最低 1。
         let r = turn_radius.max(1.0);
         if let Some(p) = plan_dubins(x0, y0, th0, x1, y1, th1, r, end_visual_heading) {
             return p;
@@ -209,6 +230,7 @@ impl PathPlanner {
 // ── Dubins internals ──────────────────────────────────────────────────────
 // ── Dubins 経路の内部処理 ──
 
+// 【補足】角度を [0, 2π) の範囲に正規化する（負の角度も正の等価な角度に直す）。
 fn mod2pi(x: f64) -> f64 {
     let tau = 2.0 * PI;
     let r = x - tau * (x / tau).floor();
@@ -219,6 +241,8 @@ fn mod2pi(x: f64) -> f64 {
     }
 }
 
+// 【補足】Dubins 経路の 1 つの解。t, p, q は 3 区間それぞれの長さを「半径 1 に正規化した値」で持つ
+// （旋回区間なら回転角[ラジアン]、直進区間なら距離/半径）。実際の長さは × r。
 struct DubinsSol {
     t: f64,
     p: f64,
@@ -232,6 +256,10 @@ impl DubinsSol {
     }
 }
 
+// 【補足】以下 6 つの関数は Dubins 経路の各パターン（LSL, RSR, LSR, RSL, RLR, LRL）の解の公式。
+// 引数は正規化済み: d = 始点〜終点の距離 / r、a = 始点の向き、b = 終点の向き（いずれも始点→終点を
+// 結ぶ直線を基準とした角度）。幾何的に成立しない場合（p2 < 0 や |tmp| > 1）は None を返す。
+// 【推測】一般に知られる Dubins 経路の解析解の公式と同じ形をしている。
 fn dubins_lsl(d: f64, a: f64, b: f64) -> Option<DubinsSol> {
     let tmp0 = d + a.sin() - b.sin();
     let p2 = 2.0 + d * d - 2.0 * (a - b).cos() + 2.0 * d * (a.sin() - b.sin());
@@ -348,6 +376,8 @@ fn plan_dubins(
     let a = mod2pi(th0 - theta);
     let b = mod2pi(th1 - theta);
 
+    // 【補足】6 パターンをすべて試し、成立した解のうち全長が最短のものを採用する。
+    // `fn(...)` は関数ポインタ型（Java の関数型インターフェースの参照に近い）。
     type DubinsSolver = fn(f64, f64, f64) -> Option<DubinsSol>;
     let solvers: [DubinsSolver; 6] = [
         dubins_lsl, dubins_rsr, dubins_lsr, dubins_rsl, dubins_rlr, dubins_lrl,

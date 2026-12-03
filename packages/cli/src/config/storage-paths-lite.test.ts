@@ -20,6 +20,17 @@ import {
   spawnedEnvironmentView,
 } from './storage-paths-lite.js';
 
+// 【補足】このファイルの役割: storage-paths-lite.ts の単体テスト。このモジュールは、core を import せずに
+// 設定ファイルの場所（~/.qwen、システム設定のパスなど）を求める軽量版で、qwen serve（デーモン）の起動初期や
+// settings.ts の readSettingsSnapshot() などから使われる。主な検証点:
+//   1. QWEN_HOME の解釈（~ 展開など）が core の Storage.getGlobalQwenDir() と完全に一致すること
+//   2. 環境変数オブジェクトを「子プロセスを spawn したときに実際に渡る形」で読むこと
+//      （値は文字列化される、undefined は渡らない、プロトタイプ継承のキーも渡る、NUL や '=' を含む名前は不正）
+//   3. Windows では環境変数名の大文字小文字を区別せず、複数の表記がある場合はソート順で先の表記が使われること
+// デーモンが別のワークスペース用に子プロセス（セッションホスト）を起動する際、親が計算した設定の場所と
+// 子が実際に見る場所が食い違わないようにするのが目的。
+// process.platform を Object.defineProperty で一時的に書き換えて（runOn）、Linux 上でも Windows の挙動を検証する。
+
 describe('settings locations in a given environment', () => {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
   const runOn = (value: string) =>
@@ -65,6 +76,8 @@ describe('settings locations in a given environment', () => {
     },
   );
 
+  // 【補足】Object.create({ INHERITED: ... }) でプロトタイプにキーを持つオブジェクトを作る。spawn は継承された
+  // キーも渡すため、passedEnvironment も同様に含める必要がある。数値や null は文字列 '123' / 'null' に変換される。
   it('passes on what spawn passes on: inherited keys, and every value but undefined as a string', () => {
     const environment = Object.assign(
       Object.create({ INHERITED: 'from the prototype' }),
@@ -121,6 +134,8 @@ describe('settings locations in a given environment', () => {
     },
   );
 
+  // 【補足】エラーメッセージには変数名だけを含め、値は含めない。環境変数の値には API キーなどの秘密情報が
+  // 入りうるため、ログやエラー表示から漏れないようにする。
   it('names the variable it refuses, and not its value', () => {
     runOn('linux');
     const unreadable = Object.defineProperty({}, 'MODE', {
@@ -145,6 +160,8 @@ describe('settings locations in a given environment', () => {
   //
   // 日本語
   // モデルとの比較に使う正解は、実際の子プロセスから読み取った値。
+  // 【補足】実際に node の子プロセスを spawnSync で起動し、子が process.env で読んだ値と
+  // spawnedEnvironmentView() の予測が一致するかを比較する（実装の推測ではなく実物を正解とするテスト）。
   it('agrees with what a spawned process reads from its process.env', () => {
     const names = [
       'INHERITED',
@@ -284,6 +301,8 @@ describe('settings locations in a given environment', () => {
     ).toBe(path.join(os.homedir(), '.qwen'));
   });
 
+  // 【補足】Windows での「完全修飾パス（ドライブ文字付き、または UNC パス \\server\share）」の判定。
+  // '\\qwen'（現在のドライブのルート相対）や 'C:qwen'（ドライブ相対）は、カレントディレクトリに依存するので完全修飾ではない。
   it.each([
     ['C:\\qwen', true],
     ['c:/qwen', true],

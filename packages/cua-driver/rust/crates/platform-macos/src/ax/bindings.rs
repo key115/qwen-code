@@ -15,6 +15,18 @@
     dead_code
 )]
 
+// 【補足】このファイルの役割: macOS の AX（アクセシビリティ）C API を Rust から呼ぶための FFI 宣言と、
+// それを安全寄りに包んだ読み取り・書き込みヘルパーを集めた土台モジュール。ax 配下のほぼ全ファイル
+// （tree.rs、exact_target.rs、dialogs.rs、menu.rs など）と tools/ 配下の各ツールがここを使う。
+// 読むときの前提知識:
+// - FFI（Foreign Function Interface）: `extern "C"` ブロックで C 関数を宣言して直接呼ぶ（Java の JNI に近い）。
+//   C 側の安全性はコンパイラが保証できないので、呼ぶ関数は `unsafe fn` になっている。
+// - CF（Core Foundation）オブジェクトは参照カウント管理。名前に Copy / Create を含む API で得た値は
+//   呼び出し側が所有し、使い終わったら CFRelease が必要（Create Rule）。Get 系は借用（Get Rule）。
+// - `*_with_status` 版は値に加えて complete フラグを返す。complete=false は「一時的な失敗で
+//   結果が信用できない」ことを表し、tree.rs はツリー取得全体を「不完全」として扱う。
+//   値が無いのが正常な状態（属性未対応など）とは区別している。
+
 use core_foundation::{
     array::CFArrayRef,
     base::{CFRelease, CFRetain, CFTypeID, CFTypeRef},
@@ -27,11 +39,14 @@ use std::time::{Duration, Instant};
 // ── AXUIElement opaque type ──────────────────────────────────────────────────
 // AXUIElement の不透明型。
 
+// 【補足】C の不透明型（中身を見せない構造体）を Rust で表す定型パターン。実体は扱わず、
+// ポインタ AXUIElementRef としてだけ使う。`#[repr(C)]` は C と同じメモリ配置にする指定。
 #[repr(C)]
 pub struct __AXUIElement(c_void);
 pub type AXUIElementRef = *mut __AXUIElement;
 
 // ── AXError ──────────────────────────────────────────────────────────────────
+// AXError（AX API の戻り値のエラーコード）。0 が成功、負の値が各種エラー。
 
 pub type AXError = c_int;
 pub const kAXErrorSuccess: AXError = 0;
@@ -152,6 +167,7 @@ extern "C" {
     ) -> bool;
 }
 
+// 【補足】AXValue から座標・サイズを取り出すときの受け皿。C の CGPoint / CGSize と同じ配置にする。
 #[repr(C)]
 struct CGPointValue {
     x: f64,
@@ -165,10 +181,12 @@ struct CGSizeValue {
 }
 
 // ── Helper functions ──────────────────────────────────────────────────────────
-// 補助関数。
+// 補助関数。AX 属性の読み書きを行うヘルパーをまとめる。
 
 use core_foundation::{array::CFArray, base::TCFType, string::CFString as CFStr};
 
+// 【補足】属性読み取りの結果。T はジェネリクス（Java の型パラメータと同じ考え方）。
+// value: 読めた値（無ければ None）、complete: 読み取りが信用できるか（false なら一時的な失敗）。
 #[derive(Debug)]
 pub struct CopiedAXAttribute<T> {
     pub value: Option<T>,
@@ -188,6 +206,9 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+// 【補足】thread_local! はスレッドごとに別々の値を持つ変数（Java の ThreadLocal に相当）。
+// RefCell は実行時に借用チェックを行う可変コンテナで、static でも中身を書き換えられる。
+// 理由の記録は最大 12 件で打ち切り、巨大なツリーでメモリや応答サイズが膨らまないようにする。
 const MAX_INCOMPLETE_NOTES: usize = 12;
 
 pub(crate) fn reset_incomplete_notes() {
@@ -258,6 +279,8 @@ pub unsafe fn is_attribute_settable(element: AXUIElementRef, attr_name: &str) ->
         .unwrap_or(false)
 }
 
+// 【補足】AXUIElementIsAttributeSettable の結果を CopiedAXAttribute で返す版。
+// 失敗時も value は Some(false)（書き込めないとみなす）で、complete で一時的な失敗かを区別する。
 pub unsafe fn is_attribute_settable_with_status(
     element: AXUIElementRef,
     attr_name: &str,
@@ -291,6 +314,11 @@ pub unsafe fn copy_string_attr(element: AXUIElementRef, attr_name: &str) -> Opti
     copy_string_attr_with_status(element, attr_name).value
 }
 
+// 【補足】文字列属性の読み取り手順（他の *_with_status 系も同じ形）:
+// 1. AXUIElementCopyAttributeValue で値を取得。エラーなら attribute_error_is_complete で complete を判定
+// 2. 成功なのに null → 一時的な失敗として complete=false
+// 3. 型が CFString でなければ値なし（ただし complete=true。型違いは一時的な失敗ではない）
+// 4. wrap_under_create_rule で所有権を引き取り、Rust の String に変換（スコープ終了時に自動 CFRelease）
 pub unsafe fn copy_string_attr_with_status(
     element: AXUIElementRef,
     attr_name: &str,
@@ -525,6 +553,8 @@ pub unsafe fn copy_stringish_attr(
     copy_stringish_attr_with_status(element, attr_name).value
 }
 
+// 【補足】値を 1 回だけ読み、型に応じて StringishAttrValue に変換する。読み取った CF 値は
+// coerce_stringish_value が借用で変換した後、ここで CFRelease する。
 pub unsafe fn copy_stringish_attr_with_status(
     element: AXUIElementRef,
     attr_name: &str,
@@ -566,6 +596,7 @@ pub unsafe fn copy_action_names(element: AXUIElementRef) -> Vec<String> {
     copy_action_names_with_status(element).actions
 }
 
+// 【補足】アクション名一覧（例: AXPress, AXShowMenu）と、その読み取りが完全かどうか。
 pub struct CopiedAXActions {
     pub actions: Vec<String>,
     pub complete: bool,
@@ -653,6 +684,9 @@ pub unsafe fn element_screen_rect(element: AXUIElementRef) -> Option<[f64; 4]> {
 pub unsafe fn element_screen_rect_with_status(
     element: AXUIElementRef,
 ) -> CopiedAXAttribute<[f64; 4]> {
+    // 【補足】AXPosition（左上座標）と AXSize（幅・高さ）を順に読み、[x, y, 幅, 高さ] を返す。
+    // どちらも AXValue という「型付きの値の箱」に入っているので、型を確認してから中身を取り出す。
+    // 幅か高さが 1 未満の要素は画面上に実体がないとみなし、値なし（complete=true）にする。
     // AXPosition → CGPoint
     // AXPosition を CGPoint として読み取る。
     let pos_attr = CFStr::new("AXPosition");
@@ -801,6 +835,10 @@ pub unsafe fn focused_element_of_pid(pid: i32) -> Option<AXUIElementRef> {
 pub(crate) unsafe fn actual_pid_of_element(
     element: AXUIElementRef,
 ) -> Result<Option<i32>, AXError> {
+    // 【補足】非公開 API _AXUIElementGetActualPid を dlsym で実行時に探して呼ぶ（存在しない OS では Ok(None)）。
+    // 見つけた関数ポインタは OnceLock に 1 回だけ保存して使い回す。transmute は生ポインタを関数ポインタ型に
+    // 読み替える操作で、型安全性を開発者が保証する必要がある。
+    // 呼び出し元: exact_target.rs の keyboard_recipient_pid()（保存パネル等の補助プロセス判定）。
     type GetActualPid = unsafe extern "C" fn(AXUIElementRef, *mut i32) -> AXError;
     static GET: std::sync::OnceLock<Option<GetActualPid>> = std::sync::OnceLock::new();
     let Some(get) = *GET.get_or_init(|| {
@@ -847,10 +885,16 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<u32> {
     }
 }
 
+// 【補足】アプリの「操作対象にすべきウィンドウ」の ID を返す（待機なし版）。
 pub fn app_window_id_of_pid(pid: i32) -> Option<u32> {
     app_window_id_of_pid_with_readiness(pid, None)
 }
 
+// 【補足】ウィンドウ ID が指定されなかったときに、アプリの対象ウィンドウを決める。手順:
+// 1. Chromium 系ならアクセシビリティを有効化（必要なら期限まで待つ。enablement.rs）
+// 2. AXFocusedWindow → AXMainWindow の順に試し、ID を確定できればそれを返す
+// 3. だめなら AXWindows 全体を調べ、候補がちょうど 1 つの場合だけ返す（複数なら推測せず None）
+// タイムアウトを 2 秒と長めにしているのは、起動直後など応答の遅いアプリを待つため【推測】。
 pub(crate) fn app_window_id_of_pid_with_readiness(
     pid: i32,
     readiness_deadline: Option<std::time::Instant>,
@@ -901,6 +945,9 @@ unsafe fn app_target_window_id(window: AXUIElementRef) -> Option<u32> {
     app_target_window_id_with_proven_root(window, None)
 }
 
+// 【補足】ウィンドウに付いたシート（保存ダイアログ等）が 1 つあればシートの ID を優先して返す
+// （ユーザーが今操作すべきなのはシートのため）。シートが 2 つ以上・探索が不完全なら None。
+// proven_root（PID とウィンドウ ID がすでに確認済み）が渡された場合は、その PID と一致するものだけを認める。
 pub(crate) unsafe fn app_target_window_id_with_proven_root(
     window: AXUIElementRef,
     proven_root: Option<(i32, u32)>,
@@ -930,6 +977,10 @@ pub(crate) unsafe fn app_target_window_id_with_proven_root(
     ax_get_window_id(window).filter(|id| crate::windows::window_info_by_id(*id).is_some())
 }
 
+// 【補足】以下 3 つは、AXWindows 一覧に現れないウィンドウ（別の Space にあるウィンドウなど）を
+// 非公開 API _AXUIElementCreateWithRemoteToken で直接作り出すための補助。
+// トークンは 20 バイト: [0..4] PID、[4..8] 0 埋め、[8..12] 固定のマジック値 'coco'、[12..20] 要素 ID。
+// このレイアウトは非公開 API の仕様に合わせたもので、テスト remote_window_token_matches_... で固定している。
 type CreateWithRemoteToken = unsafe extern "C" fn(CFDataRef) -> AXUIElementRef;
 
 fn remote_token_creator() -> Option<CreateWithRemoteToken> {
@@ -972,6 +1023,13 @@ pub(crate) unsafe fn copy_remote_window_for_id(
     window_id: u32,
     caller_deadline: Option<Instant>,
 ) -> Option<AXUIElementRef> {
+    // 【補足】処理の流れ:
+    // 1. 300ms（呼び出し元の期限がより早ければそちら）を上限とする
+    // 2. WindowServer 上のウィンドウ情報で、PID 一致・通常レイヤー（0）・現在の Space 上で非表示
+    //    （＝AX 一覧から漏れる典型的な状況）であることを確認する
+    // 3. 要素 ID を 0〜1999 まで総当たりでトークン化して要素を作り、
+    //    AXWindow であること・PID 一致・_AXUIElementGetWindow のウィンドウ ID 一致をすべて確認する
+    // 4. 最後にもう一度 WindowServer 情報が変わっていないか確かめてから返す
     let probe_deadline = Instant::now() + Duration::from_millis(300);
     let deadline = caller_deadline.map_or(probe_deadline, |limit| limit.min(probe_deadline));
     if Instant::now() >= deadline || pid <= 0 || window_id == 0 {
@@ -1050,6 +1108,9 @@ pub unsafe fn copy_open_menu_context(app: AXUIElementRef) -> (Option<AXUIElement
     }
 }
 
+// 【補足】メニューバーのうち「選択中（AXSelected）で、かつ表示中のサブメニューを持つ」項目を 1 つ探す。
+// 条件を満たす項目が 1 つだけで、読み取りがすべて完全なときに限り返す。0 個なら (None, true)、
+// 複数や不完全なら曖昧として (None, false) を返し、理由を記録する。
 unsafe fn copy_selected_menu_bar_item(app: AXUIElementRef) -> (Option<AXUIElementRef>, bool) {
     let bar = copy_element_attr_with_status(app, "AXMenuBar");
     let Some(bar_element) = bar.value else {
@@ -1099,6 +1160,8 @@ unsafe fn copy_selected_menu_bar_item(app: AXUIElementRef) -> (Option<AXUIElemen
     }
 }
 
+// 【補足】メニューが実際に開いて表示されているか（AXVisibleChildren があるか、なければ画面上の矩形が
+// 取れるか）を判定する。戻り値は (表示中か, 読み取りが完全か)。
 unsafe fn menu_visibility(menu: AXUIElementRef) -> (bool, bool) {
     let _ = AXUIElementSetMessagingTimeout(menu, 0.1);
     let children = copy_element_array_attr(menu, "AXVisibleChildren");
@@ -1122,11 +1185,20 @@ unsafe fn menu_visibility(menu: AXUIElementRef) -> (bool, bool) {
 /// AX 要素の子要素を取得する。
 ///
 /// `element` が有効であること。返された要素はすべて呼び出し元が解放する。
+///
+/// 【注意: 実装との差異】この説明は子要素の取得（copy_children_with_status）についてのものだが、
+/// 実際に付いているのは結果を表す構造体 CopiedAXElements（elements: 参照保持済みの要素一覧、
+/// complete: 読み取りが完全か）である。
 pub struct CopiedAXElements {
     pub elements: Vec<AXUIElementRef>,
     pub complete: bool,
 }
 
+// 【補足】要素の配列を値に持つ属性（AXChildren, AXWindows, AXVisibleChildren など）を読む共通処理。
+// - 属性なし・未対応は「空で完全」
+// - エラーや null、配列でない値は「不完全」
+// - 配列内に AX 要素でないものが混じっていれば、それを飛ばして「不完全」とする
+// 返す各要素は CFRetain 済みなので、呼び出し側が CFRelease する（配列自体はスコープ終了で解放）。
 unsafe fn copy_element_array_attr(element: AXUIElementRef, attr_name: &str) -> CopiedAXElements {
     let attr = CFStr::new(attr_name);
     let mut value: CFTypeRef = std::ptr::null();
@@ -1227,6 +1299,8 @@ pub unsafe fn copy_element_attr(
     Some(value as AXUIElementRef)
 }
 
+// 【補足】copy_element_attr の complete 付き版。値が AX 要素以外の型だった場合も不完全として記録する
+// （copy_element_attr では単に None）。
 pub unsafe fn copy_element_attr_with_status(
     element: AXUIElementRef,
     attr_name: &str,
@@ -1390,6 +1464,9 @@ pub unsafe fn set_bool_attr_true(element: AXUIElementRef, attr_name: &str) -> AX
     AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), cf_true.as_CFTypeRef())
 }
 
+// 【補足】Chromium の AX 有効化の結果。ManualAccessibility = 現行方式で受理、
+// EnhancedUserInterface = 旧方式で受理、NotAccepted = 拒否（ネイティブアプリや一時的なエラー）。
+// enablement.rs の ensure_chromium_ax_enabled() がこの値で以降の待機方針を決める。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AccessibilityOptIn {
     ManualAccessibility,
@@ -1514,6 +1591,7 @@ mod tests {
     use super::*;
     use core_foundation::{boolean::CFBoolean, number::CFNumber};
 
+    // 【補足】自プロセスのアプリ要素に対しては、非公開 API が無い（None）か、自分の PID を返すことを確認する。
     #[test]
     fn actual_pid_reader_preserves_a_direct_application_identity() {
         let pid = std::process::id() as i32;
@@ -1529,6 +1607,7 @@ mod tests {
         }
     }
 
+    // 【補足】リモートトークンのバイト配置（PID・0 埋め・マジック値・要素 ID）が非公開 API の想定どおりであることを固定する。
     #[test]
     fn remote_window_token_matches_the_native_unpadded_spi_layout() {
         let token = remote_window_token(0x12345678, 0x0123456789abcdef);
@@ -1548,6 +1627,8 @@ mod tests {
         );
     }
 
+    // 【補足】CFString はそのまま、CFNumber は整数なら "8"・小数なら "2.5"、CFBoolean は "1"/"0" に変換され、
+    // string_value は CFString のときだけ入ることを確認する。
     #[test]
     fn stringish_value_coerces_cfstring_cfnumber_and_cfboolean() {
         let string = CFStr::new("Search");
@@ -1577,6 +1658,8 @@ mod tests {
         assert_eq!(false_result.state_value, "0");
     }
 
+    // 【補足】「値なし」「未対応」「アプリ側の一貫した拒否（-25200）」は完全扱い、
+    // 一時的なビジー（-25204）は不完全扱いになることを確認する。誤って不完全にするとツリー全体が無効になるため重要。
     #[test]
     fn stable_app_side_refusals_are_complete_transient_errors_are_not() {
         assert!(attribute_error_is_complete(

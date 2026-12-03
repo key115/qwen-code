@@ -15,6 +15,9 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: RecoverySettlementStoreTest を MySQL 上で再実行し、さらに MySQL の REPEATABLE READ
+// （トランザクション開始後は同じスナップショットを読み続ける分離レベル）でしか起きない「古いスナップショット」問題を検証する。
+// H2 ではスナップショット分離の挙動が MySQL と異なるため、これらのケースは MySQL 版にだけある。
 class RecoverySettlementStoreMySqlIT extends RecoverySettlementStoreTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 
@@ -31,6 +34,15 @@ class RecoverySettlementStoreMySqlIT extends RecoverySettlementStoreTest {
         }
     }
 
+    // 【補足】「ロック付きの事前読み取り（pre-read）を省いて UPDATE だけで判定すれば良いのでは？」という変更案が
+    // 危険であることを示す回帰テスト。手順:
+    // 1. 外側のトランザクションで担当者 OWNER をスナップショットとして読む。
+    // 2. 別トランザクションで OWNER がリースを手放し、"replacement" が claim してコミットする。
+    // 3. 外側のスナップショットでは担当者はまだ OWNER に見える。
+    // 4. この状態で "replacement" として cancel / fail / recovery-blocked を呼んでも、現行実装（requireTurn のスナップショット判定）は
+    //    何もしない（失敗イベント無し、RUNNING のまま）。
+    // 5. 一方「UPDATE 先行」の案だと最新のコミット済み担当者が見えるので 1 行更新できてしまう（= 挙動が変わる）ことを示す。
+    // 最後に rollback して、実際の状態は RUNNING・担当者 replacement のままであることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"cancel", "fail", "recovery-blocked"})
     void removingThePreReadWouldChangeAnOldSnapshotOwnerDecision(String route) {
@@ -69,6 +81,10 @@ class RecoverySettlementStoreMySqlIT extends RecoverySettlementStoreTest {
         assertThat(turn().dispatchOwner()).isEqualTo("replacement");
     }
 
+    // 【補足】外側のトランザクションのスナップショット取得後に、別スレッドでユーザーのキャンセルがコミットされるケース。
+    // スナップショット上は RUNNING に見えても、失敗確定は拒否され、ハーネスからのネイティブなキャンセル終了イベントは
+    // 正しく反映されて最終状態が CANCELLED になり、turn.failed は出ないことを確認する。
+    // CountDownLatch pinned で「スナップショット確定 → キャンセル実行」の順序を保証している。
     @Test
     void aStaleSnapshotProjectsTheNativeCancellationCommittedMeanwhile() {
         mark();

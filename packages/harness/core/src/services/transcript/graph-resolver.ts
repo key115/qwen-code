@@ -13,21 +13,38 @@ import type {
 } from '../../protocol/transcript/message.js';
 import type { TranscriptMessage } from '../../protocol/transcript/entry.js';
 
+// 【補足】このファイルの役割: トランスクリプトに保存されたメッセージ群（parentUuid で親を指す木構造）から、
+// 「再開すべき 1 本の会話チェーン」を解決する。
+// - 会話は分岐（rewind や再生成）しうるので、まず「どの葉（leaf: 末端メッセージ）から辿るか」を選ぶ。
+// - 選んだ葉から親へ遡り、ルートまでの経路を時系列順に並べ直したものがチェーン。
+// - 旧データの欠陥（親の欠落、ストリーミング分割された assistant 応答、取り残されたツール結果）を
+//   可能な範囲で補って復元する。
+// 主な利用元: repository.ts、resume-reader.ts、compatibility.ts（isToolResultMessage）。
+// 各処理は Generator（cooperative.ts 参照）で書かれ、同期版/非同期版の両方で使われる。
+
+// 【補足】グラフ解決に必要な最小のビュー（UUID → メッセージ、UUID → ファイル内順序）。
+// index.ts の TranscriptIndex や compatibility.ts の CompatibleTranscriptView がこの形を満たす（構造的型付け）。
 export interface TranscriptGraphView {
   readonly messagesByUuid: ReadonlyMap<string, TranscriptMessage>;
   readonly orderByUuid: ReadonlyMap<string, number>;
 }
 
+// 【補足】葉を自動選択するときの方針。
+// includeSidechains: サブエージェント（サイドチェーン）のメッセージも候補にするか。
+// includeTeamMessages / includeMetaMessages: チームメッセージ・メタメッセージを候補にするか。
+// preferStableAssistant: 応答が完了した（stop_reason あり）assistant を優先するか。
+// order: 「最新」を判定する基準（ファイル順 or タイムスタンプ）。
 export interface LeafSelectionPolicy {
   readonly includeSidechains: boolean;
   readonly includeTeamMessages: boolean;
   readonly includeMetaMessages: boolean;
   readonly preferStableAssistant: boolean;
   readonly order: 'file-order' | 'timestamp';
-  /** Restrict sidechain recovery to one persistent agent identity. */
+  /** Restrict sidechain recovery to one persistent agent identity. （サイドチェーンの復元を、永続的な 1 つのエージェント ID に限定する。） */
   readonly agentId?: string;
 }
 
+// 【補足】メインセッションのレジューム用既定方針: サブエージェントは除外し、タイムスタンプで最新を選ぶ。
 export const DEFAULT_RESUME_LEAF_POLICY: LeafSelectionPolicy = {
   includeSidechains: false,
   includeTeamMessages: true,
@@ -41,6 +58,11 @@ export const DEFAULT_RESUME_LEAF_POLICY: LeafSelectionPolicy = {
  * only make sense together, and an interrupted agent's last message is often an
  * unfinished assistant turn, so the three overrides live here rather than being
  * reassembled at each call site.
+ *
+ * 日本語
+ * 1 つのエージェントのサイドチェーンを再開するための方針。`includeSidechains` と `agentId` は
+ * 組み合わせてはじめて意味を持つ。また中断されたエージェントの最後のメッセージは未完了の assistant ターンで
+ * あることが多い。そのため、この 3 つの上書き設定を各呼び出し箇所で組み立て直すのではなく、ここにまとめている。
  */
 export function subagentResumeLeafPolicy(agentId: string): LeafSelectionPolicy {
   return {
@@ -51,6 +73,7 @@ export function subagentResumeLeafPolicy(agentId: string): LeafSelectionPolicy {
   };
 }
 
+// 【補足】チェーン解決時の問題: parent-cycle（親を辿ったら循環した）、broken-chain（親が見つからない）。
 export type GraphDiagnostic =
   | { readonly kind: 'parent-cycle'; readonly uuid: string }
   | {
@@ -65,6 +88,8 @@ export interface ResolvedTranscriptChain {
   readonly diagnostics: readonly GraphDiagnostic[];
 }
 
+// 【補足】明示的に指定された葉（active-leaf で記録された UUID 等）が見つからない、または対象エージェントに
+// 属さない場合の例外。黙って別の葉にすると意図しない会話が復元されるため、明確にエラーにする。
 export class TranscriptConsistencyError extends Error {
   readonly code = 'TRANSCRIPT_ACTIVE_LEAF_INVALID';
 
@@ -81,10 +106,11 @@ type ConversationTranscriptMessage = TranscriptMessage &
   (UserMessage | AssistantMessage);
 
 interface ResumeLeafCandidate {
-  /** The user or assistant message that identifies a resumable branch. */
+  /** The user or assistant message that identifies a resumable branch. （再開可能な分岐を識別する user または assistant メッセージ。） */
   readonly leaf: ConversationTranscriptMessage;
 }
 
+// 【補足】再開可能な葉候補の UUID 集合を返す（同期版）。
 export function computeLeafUuids(
   graph: TranscriptGraphView,
 ): ReadonlySet<string> {
@@ -95,6 +121,12 @@ export function computeLeafUuids(
   );
 }
 
+// 【補足】再開可能な葉候補を計算する。手順:
+// 1. 親として参照されている UUID を集める（会話メッセージ user/assistant からの参照は別集合にも記録）。
+// 2. 誰の親でもない末端メッセージ（terminal）ごとに、親を遡って最も近い user/assistant を探す
+//    （system や attachment で終わっている枝でも、その手前の会話メッセージを葉とみなすため）。
+//    探索結果は ancestors にメモ化し、同じ経路を何度も辿らないようにする。
+// 3. その会話メッセージが他の会話メッセージの親でなければ、葉候補として登録する。
 function* computeResumeLeafCandidatesSteps(
   graph: TranscriptGraphView,
 ): Generator<void, readonly ResumeLeafCandidate[]> {
@@ -149,6 +181,8 @@ function* computeResumeLeafCandidatesSteps(
   return [...candidates.values()];
 }
 
+// 【補足】葉が明示されていないときに、方針に従って既定の葉を 1 つ選ぶ。
+// 候補をフィルタ → 完了済み応答を優先（無ければ全候補）→ 最も新しいものを reduce で選ぶ。
 function* selectDefaultLeafSteps(
   graph: TranscriptGraphView,
   policy: LeafSelectionPolicy = DEFAULT_RESUME_LEAF_POLICY,
@@ -160,6 +194,9 @@ function* selectDefaultLeafSteps(
       // so it implies includeSidechains — without this, pairing `agentId` with
       // the default `includeSidechains: false` would drop every candidate and
       // resolve to an empty chain instead of the agent's history.
+      // エージェント限定の方針では、既にそのエージェントのサイドチェーンに絞り込まれているので、
+      // includeSidechains を暗に含むとみなす。これが無いと、`agentId` と既定の `includeSidechains: false`
+      // の組み合わせで全候補が落とされ、エージェントの履歴ではなく空のチェーンが解決されてしまう。
       ({ leaf }) =>
         policy.agentId !== undefined ||
         policy.includeSidechains ||
@@ -190,6 +227,8 @@ function* selectDefaultLeafSteps(
   )?.leaf;
 }
 
+// 【補足】実行時（runtime）用のチェーン解決（同期版）。leafUuid の意味:
+// undefined = 方針に従って自動選択、null = 空の会話（明示的に何も無い状態）、文字列 = その葉から辿る。
 export function resolveTranscriptChain(
   graph: TranscriptGraphView,
   leafUuid?: string | null,
@@ -211,6 +250,12 @@ export function resolveTranscriptChain(
  * Runtime traversal restarts at a Compact Boundary. Historical traversal
  * follows its `logicalParentUuid` to the pre-compact ancestor. Both views
  * otherwise share leaf selection and compatibility repair behavior.
+ *
+ * 日本語
+ * アクティブな分岐について、完全な過去のチェーンを解決する。
+ *
+ * 実行時の走査は圧縮境界（Compact Boundary）で打ち切られて再スタートする。過去（historical）の走査は
+ * 境界の `logicalParentUuid` を辿って圧縮前の祖先まで遡る。それ以外の葉の選択や互換修復の挙動は両者で共通。
  */
 export function resolveHistoricalTranscriptChain(
   graph: TranscriptGraphView,
@@ -227,6 +272,14 @@ export function resolveHistoricalTranscriptChain(
   );
 }
 
+// 【補足】チェーン解決の本体。手順:
+// 1. leafUuid が null なら空、undefined なら既定の葉を選択、指定ありなら存在とエージェント範囲を検証。
+// 2. 葉が system 等なら、親を遡って最も近い user/assistant に正規化する。
+// 3. 葉から親を辿ってリストに積む（循環を検出したら診断を残して打ち切り）。
+//    親が見つからない場合は、タイムスタンプが 5 秒以内で直前のメッセージを代わりの親とみなす（旧データ救済）。
+// 4. 逆順にして古い順に並べ、ストリーミングで分割保存された assistant の断片や取り残されたツール結果を補う。
+// 5. 葉の後ろにぶら下がる非会話メッセージ（system など）を追加する。
+// 6. エージェント指定があれば、そのエージェントのメッセージだけに絞る。
 function* resolveTranscriptChainWithParentModeSteps(
   graph: TranscriptGraphView,
   leafUuid: string | null | undefined,
@@ -320,6 +373,8 @@ function* resolveTranscriptChainWithParentModeSteps(
   };
 }
 
+// 【補足】走査で辿る親を決める。historical モードの圧縮境界だけは、圧縮前の祖先を指す
+// logicalParentUuid を優先する（runtime モードでは境界が実質的なルートになる）。
 function getTraversalParentUuid(
   message: TranscriptMessage,
   mode: 'runtime' | 'historical',
@@ -334,6 +389,7 @@ function getTraversalParentUuid(
   return message.parentUuid;
 }
 
+// 【補足】agentId 指定時は、そのエージェントのメッセージだけを含むグラフビューを作る。
 function scopeLeafCandidatesToAgent(
   graph: TranscriptGraphView,
   agentId: string | undefined,
@@ -349,10 +405,13 @@ function scopeLeafCandidatesToAgent(
     ),
     // Order is only ever looked up by uuid, so the unscoped map is safe to
     // share — extra entries for filtered-out messages are never consulted.
+    // 順序は UUID で引くだけなので、絞り込み前の Map を共有しても安全。除外されたメッセージの
+    // 余分なエントリが参照されることはない。
     orderByUuid: graph.orderByUuid,
   };
 }
 
+// 【補足】agentId 未指定なら常に true。指定時はそのエージェントのサイドチェーンメッセージのみ true。
 export function isMessageInAgentScope(
   message: TranscriptMessage,
   agentId: string | undefined,
@@ -363,8 +422,10 @@ export function isMessageInAgentScope(
   );
 }
 
+// 【補足】親が欠落したときのタイムスタンプ代替で許容する最大の時間差（5 秒）。5_000 の _ は数値区切り（Java と同じ）。
 const MAX_TIMESTAMP_FALLBACK_MS = 5_000;
 
+// 【補足】start から親を遡り、最初に見つかった user/assistant メッセージを返す。
 function* normalizeConversationLeafSteps(
   graph: TranscriptGraphView,
   start: TranscriptMessage,
@@ -384,6 +445,8 @@ function* normalizeConversationLeafSteps(
   return undefined;
 }
 
+// 【補足】親が欠落している場合の救済策。current より前（delta >= 0）かつ 5 秒以内で、
+// サイドチェーンかどうかが同じ未訪問メッセージのうち、最も時間が近いものを代わりの親として返す。
 function* findTimestampFallbackSteps(
   graph: TranscriptGraphView,
   current: TranscriptMessage,
@@ -421,6 +484,9 @@ function* findTimestampFallbackSteps(
   return closest;
 }
 
+// 【補足】葉の子孫のうち、user/assistant 以外（system や attachment など）のメッセージを幅優先探索で集め、
+// 時系列順にチェーンの末尾へ追加する。葉選択では会話メッセージしか見ないため、その後ろに付いた
+// 通知などが失われないようにする。
 function* recoverNonConversationalDescendantsSteps(
   graph: TranscriptGraphView,
   leaf: TranscriptMessage,
@@ -463,6 +529,14 @@ function* recoverNonConversationalDescendantsSteps(
   return [...chain, ...recovered];
 }
 
+// 【補足】ストリーミング応答の復元。1 つの LLM 応答（同じ message.id）が、テキスト・ツール呼び出しごとに
+// 複数の assistant レコードとして保存されることがあり、チェーンにはその一部しか乗らない場合がある。
+// 手順:
+// 1. チェーン上の assistant を message.id ごとのアンカーとして記録する。
+// 2. グラフ全体から同じ message.id の兄弟レコードと、各 assistant を親に持つツール結果を集める。
+// 3. チェーンに含まれていない兄弟・ツール結果を「取り残し」として回収する。
+// 4. アンカーの前後に挿入する（ファイル順でアンカーより前の兄弟は前、それ以外は後ろ）。
+// これをしないと、並列ツール呼び出しの一部の tool_use/tool_result が欠け、LLM API がエラーを返す。
 function* recoverGroupedAssistantMessagesSteps(
   graph: TranscriptGraphView,
   chain: readonly TranscriptMessage[],
@@ -583,6 +657,10 @@ function* recoverGroupedAssistantMessagesSteps(
  * True when a user message carries at least one `tool_result` block. Distinct
  * from `isToolResultUserMessage` in protocol/message-utils, which requires
  * *every* block to be a tool_result.
+ *
+ * 日本語
+ * user メッセージが `tool_result` ブロックを 1 つ以上含むとき true。protocol/message-utils の
+ * `isToolResultUserMessage` とは異なる（あちらは *すべての* ブロックが tool_result であることを要求する）。
  */
 export function isToolResultMessage(
   message: TranscriptMessage,
@@ -594,6 +672,8 @@ export function isToolResultMessage(
   );
 }
 
+// 【補足】再開地点として安定しているか。assistant の場合、stop_reason がある（応答が最後まで完了した）か
+// API エラーメッセージなら安定。生成途中で中断された応答は再開地点として避けたい。
 function isStableResumeLeaf(message: TranscriptMessage): boolean {
   return (
     message.type !== 'assistant' ||
@@ -602,6 +682,8 @@ function isStableResumeLeaf(message: TranscriptMessage): boolean {
   );
 }
 
+// 【補足】葉の新旧比較（Java の Comparator と同じく、正なら left が新しい）。timestamp 方針では
+// 時刻で比較し、同時刻・解析不能ならファイル順で決める。
 function compareLeafOrder(
   left: TranscriptMessage,
   right: TranscriptMessage,
@@ -620,6 +702,7 @@ function compareLeafOrder(
   );
 }
 
+// 【補足】ISO 8601 形式のタイムスタンプは文字列比較で時系列順になるため localeCompare で比較し、同値ならファイル順。
 function compareByTimestampThenFileOrder(
   left: TranscriptMessage,
   right: TranscriptMessage,
@@ -652,7 +735,8 @@ export function recoverGroupedAssistantMessages(
   );
 }
 
-/** Same traversal as historical readers, yielded in bounded resume batches. */
+/** Same traversal as historical readers, yielded in bounded resume batches. （過去履歴リーダーと同じ走査を、上限付きのレジューム用バッチで yield しながら行う。） */
+// 【補足】ジェネレーターをそのまま返すので、呼び出し側（resume-reader.ts 等）が runTranscriptSteps で非同期実行できる。
 export function resolveTranscriptChainSteps(
   graph: TranscriptGraphView,
   leafUuid?: string | null,

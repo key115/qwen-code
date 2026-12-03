@@ -5,12 +5,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Qwen 会員サービスの OAuth 2.0 デバイスコードフロー（Device Authorization Grant, RFC 8628）
+// を実装する HTTP クライアント。端末にブラウザ入力欄がない CLI 向けの方式で、次の流れになる:
+//   1. requestDeviceAuthorization(): デバイスコードとユーザーコードを発行してもらう。
+//   2. ユーザーがブラウザで認可ページ（oauth-config.ts の getQwenSubscriptionAuthorizationUrl）を開き承認する。
+//   3. pollForToken(): 承認されるまでトークンエンドポイントを定期的に問い合わせ（ポーリング）、トークンを得る。
+//   4. 以後は refreshToken() で更新、ログアウト時は revokeToken() で失効させる。
+// 主な利用者は session.ts の QwenSubscriptionSession。
+// レスポンスは zod（実行時スキーマ検証ライブラリ）で検証し、想定外の形なら 'invalid_response' として扱う。
+
 import { z } from 'zod';
 
 import { delay } from '../../utils/delay.js';
 import { composeAbortSignals } from '../../utils/fetch.js';
 import { getQwenOAuthConfig } from './oauth-config.js';
 
+// 【補足】各エンドポイントのレスポンススキーマ。z.object(...) で形を宣言し、safeParse で検証する。
+// deviceSchema: device/code の応答（expires_in=有効秒数、interval=ポーリング間隔の秒数）。
 const deviceSchema = z.object({
   device_code: z.string().min(1),
   user_code: z.string().min(1),
@@ -37,11 +48,14 @@ const errorSchema = z.object({
   error_description: z.string().optional(),
 });
 
+// 【補足】z.infer<typeof schema> でスキーマから TypeScript の型を自動生成する（型とバリデーションを二重定義しないため）。
+// デバイス認可には、発行時刻から計算した絶対的な期限 expiresAt（ミリ秒）を追加している。
 export type QwenSubscriptionDeviceAuthorization = z.infer<
   typeof deviceSchema
 > & { readonly expiresAt: number };
 export type QwenSubscriptionTokens = z.infer<typeof tokenSchema>;
 export type QwenSubscriptionUserInfo = z.infer<typeof userInfoSchema>;
+// 【補足】どの段階で失敗したかを表す。UI でのエラーメッセージ出し分けやログに使われる。
 export type QwenSubscriptionOAuthStage =
   | 'device'
   | 'exchange'
@@ -51,6 +65,9 @@ export type QwenSubscriptionOAuthStage =
   | 'revoke'
   | 'cleanup';
 
+// 【補足】OAuth 関連エラー。code=OAuth のエラーコード（'authorization_pending' 等）、status=HTTP ステータス、
+// retryAfterMs=Retry-After ヘッダーから求めた待機時間、stage=失敗段階。
+// constructor 引数に readonly を付けると、同名のフィールド宣言と代入を兼ねる（パラメータプロパティ）。
 export class QwenSubscriptionOAuthError extends Error {
   constructor(
     readonly code: string,
@@ -64,6 +81,11 @@ export class QwenSubscriptionOAuthError extends Error {
   }
 }
 
+// 【補足】任意の例外を QwenSubscriptionOAuthError に正規化する。
+// - 既に QwenSubscriptionOAuthError なら、stage が未設定のときだけ補って作り直す。
+// - それ以外はコードを推定する: 資格情報ファイル系の段階 → 'credentials_error'、
+//   AbortSignal.timeout による TimeoutError → 'request_timeout'、fetch の TypeError（接続失敗など）→ 'network_error'、
+//   その他 → 'operation_failed'。
 export function toSubscriptionOAuthError(
   error: unknown,
   stage: QwenSubscriptionOAuthStage,
@@ -92,6 +114,8 @@ export function toSubscriptionOAuthError(
   );
 }
 
+// 【補足】HTTP の Retry-After ヘッダーをミリ秒に変換する。値は「秒数」（例: "30"）か
+// 「HTTP 日付」（例: "Wed, 21 Oct 2026 07:28:00 GMT"）のどちらか。過去の日付なら 0、解釈不能なら undefined。
 export function retryAfterMs(value: string | null): number | undefined {
   if (!value) return undefined;
   const seconds = Number(value);
@@ -110,10 +134,27 @@ const REQUEST_TIMEOUT_MS = 30_000;
  * until the browser approves it, refresh rotating pairs, and revoke on
  * sign-out. Errors keep the OAuth code, HTTP status and Retry-After so the
  * UI can distinguish expiry, denial and rate limiting.
+ *
+ * 日本語
+ * Qwen 会員サービス向けのデバイスコード方式 OAuth クライアント。
+ *
+ * デバイスフローの取り決めに従う: コードを要求し、ブラウザで承認されるまでトークンエンドポイントを
+ * ポーリングし、ローテーションするトークンの組を更新し、サインアウト時に失効させる。
+ * エラーには OAuth コード・HTTP ステータス・Retry-After を保持し、UI が期限切れ・拒否・
+ * レート制限を区別できるようにする。
  */
 export class QwenSubscriptionOAuthClient {
   private readonly config = getQwenOAuthConfig();
 
+  // 【補足】全エンドポイント共通の HTTP 呼び出し。
+  //   - form があれば POST（application/x-www-form-urlencoded）、なければ GET。
+  //   - 呼び出し元の中断シグナルと 30 秒タイムアウトを composeAbortSignals で 1 つに合成する。
+  //   - schema が null（revoke のように本文不要）なら成功時に undefined を返す。
+  //   - 失敗時は OAuth エラー本文（error / error_description）と Retry-After を拾って例外にする。
+  //   - catch では、呼び出し元が中断したならその中断例外をそのまま投げ（signal?.throwIfAborted()）、
+  //     それ以外はエンドポイントと grant_type から段階（stage）を決めて正規化する。
+  //   - finally で合成シグナルのリスナーを解除する（リーク防止）。
+  // ジェネリクス <T> はスキーマが返す型。`undefined as T` は schema=null の場合の型合わせ。
   private async request<T>(
     endpoint: string,
     schema: z.ZodType<T> | null,
@@ -180,6 +221,8 @@ export class QwenSubscriptionOAuthClient {
     }
   }
 
+  // 【補足】手順 1: デバイスコードを発行してもらう。scope はモデル呼び出しとプロフィール読み取り。
+  // 発行時刻を先に記録し、expires_in（秒）から絶対的な期限 expiresAt を計算して付与する。
   async requestDeviceAuthorization(
     signal?: AbortSignal,
   ): Promise<QwenSubscriptionDeviceAuthorization> {
@@ -191,6 +234,13 @@ export class QwenSubscriptionOAuthClient {
     return { ...data, expiresAt: issuedAt + data.expires_in * 1000 };
   }
 
+  // 【補足】手順 3: ユーザーがブラウザで承認するまでトークンエンドポイントをポーリングする。
+  //   - 'authorization_pending'（まだ承認されていない）→ 通常間隔で再試行。
+  //   - 'slow_down'（問い合わせが速すぎる）→ RFC 8628 に従い間隔を 5 秒延ばす。
+  //   - 429・5xx・通信エラー・タイムアウト → 一時的な失敗として待ち時間を倍々に延ばす（指数バックオフ、
+  //     Retry-After があればそれ以上待つ）。
+  //   - それ以外（'access_denied' や 'expired_token' 等）→ フローを終了して例外を投げる。
+  // 期限 expiresAt を過ぎたら 'expired_token' で終了する。待機は期限を超えないよう min で切り詰める。
   async pollForToken(
     authorization: QwenSubscriptionDeviceAuthorization,
     signal?: AbortSignal,
@@ -241,6 +291,7 @@ export class QwenSubscriptionOAuthClient {
           continue;
         }
         // Transient failures back off; contract violations end the flow.
+        // （訳）一時的な失敗なら待ち時間を延ばして再試行し、取り決め違反（想定外の応答）ならフローを終了する。
         if (
           error.status !== 429 &&
           !(error.status && error.status >= 500) &&
@@ -254,6 +305,8 @@ export class QwenSubscriptionOAuthClient {
     }
   }
 
+  // 【補足】リフレッシュトークンで新しいトークンの組を取得する。サーバーはリフレッシュトークンも
+  // ローテーションする（新しいものが返る）ため、呼び出し側（session.ts）は両方を保存し直す必要がある。
   refreshToken(
     refreshToken: string,
     signal?: AbortSignal,
@@ -265,6 +318,7 @@ export class QwenSubscriptionOAuthClient {
     });
   }
 
+  // 【補足】サインアウト時にトークンを失効させる。既定ではリフレッシュトークンを失効させる。
   revokeToken(
     token: string,
     tokenTypeHint: 'refresh_token' | 'access_token' = 'refresh_token',
@@ -277,6 +331,7 @@ export class QwenSubscriptionOAuthClient {
     });
   }
 
+  // 【補足】アクセストークンで利用者情報（ID・名前・メール・会員種別 member_type）を取得する。
   getUserInfo(
     accessToken: string,
     signal?: AbortSignal,

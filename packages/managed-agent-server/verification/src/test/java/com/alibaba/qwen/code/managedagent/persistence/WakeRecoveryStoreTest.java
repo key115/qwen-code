@@ -27,13 +27,30 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: JdbcWakeRecoveryStore（ウェイク復旧ストア）の単体テスト。
+// ウェイク復旧とは、writer（セッションを実行する Harness プロセス）が落ちた後も、ジャーナルに
+// コミット済みで未処理の入力（monitor/channel/loop などからの自動入力）が残っているセッションを
+// 定期走査で見つけ、Harness に読み込み直させる仕組み（docs/design/2026-10-18-hosted-wake-recovery.md）。
+// 用語:
+// - ジャーナル（ma_session_journal_tx）: セッションのイベントを追記していく台帳。1 行 = 1 リビジョン。
+// - ヘッド（ma_session_head）: セッションの現在位置（journal_revision / committed_sequence）と writer 情報。
+// - 証明（proof）: ジャーナルを先頭から再生し「input.accepted に対応する turn.settled が無い入力がある」
+//   ことを確かめる処理。hasPendingInput() の戻り値 Optional<Boolean> は
+//   true=未処理入力あり / false=すべて処理済み / 空=今回は判定できない（読みかけ・延期中）を表す。
+// - ヒント（is_wake_pending など）: 走査を速くするためにヘッド行に付ける印。
+// テスト用 DataSource は H2 の MySQL 互換モード。サブクラス WakeRecoveryMySqlIT が dataSource() を上書きして
+// 同じテストを実 MySQL で再実行する（そのため protected になっている）。
 public class WakeRecoveryStoreTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     protected ManagedSchemaJdbcTemplate jdbc;
     protected JdbcWakeRecoveryStore store;
+    // 【補足】revision / sequence は appendBatch() が採番するジャーナルのリビジョン番号とイベント通番。
     private long revision;
     private long sequence;
 
+    // 【補足】テストごとに UUID 付きの新しい H2 インメモリ DB を作る。MODE=MySQL で MySQL 方言を受け付け、
+    // DB_CLOSE_DELAY=-1 で接続が全部閉じても DB を破棄しない（テスト中に何度も接続し直すため）。
+    // MySQL 版の結合テストはこのメソッドを上書きする。
     protected DataSource dataSource() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:wake-" + UUID.randomUUID()
@@ -41,6 +58,9 @@ public class WakeRecoveryStoreTest {
         return source;
     }
 
+    // 【補足】各テストの前に、スキーマを作成（ManagedSchema.initialize）し、
+    // ACTIVE な公開セッション 1 件とそのヘッド行を挿入する。ヘッドは writer_lease_until = 1（とっくに期限切れ）
+    // なので「writer がいないセッション」＝復旧候補になり得る状態から各テストが始まる。
     @BeforeEach
     void setup() {
         var source = dataSource();
@@ -57,6 +77,12 @@ public class WakeRecoveryStoreTest {
                         + " 'ACTIVE', 0, 0, 0, 1, 0, 1, 1, 1)");
     }
 
+    // 【補足】MQ（メッセージキュー）通知に頼らずジャーナルだけから未処理入力を見つけられること、
+    // および同じターン ID の turn.settled だけがその入力を「処理済み」にできることを検証する。
+    // 1. 8 種類の自動入力ソースの input.accepted を追記（ユーザー入力 "user" は対象外）。
+    // 2. 別ターンの settled や model.attempt（試行）では処理済みにならない → true のまま。
+    // 3. 全ソースのターンを settled にすると false になり、recordPending(false) で候補から外れる。
+    // 4. ヒントを更新しない旧 writer がジャーナルだけ進めても、ヘッド位置の変化で再び検出される。
     @Test
     void discoversEverySourceWithoutMqAndOnlyMatchingSettlementConsumesIt() {
         for (String source : List.of("monitor", "channel", "child_agent", "workflow", "automation", "session_message", "loop", "pr_event")) {
@@ -86,6 +112,9 @@ public class WakeRecoveryStoreTest {
         assertThat(store.hasPendingInput(candidate())).contains(true);
     }
 
+    // 【補足】claim（処理権の取得）は DB に記録されるので、ワーカーを作り直しても（再起動相当）
+    // 同じ候補を二重に claim できないこと、また claim しただけでは入力を処理済み扱いにしないことを検証する。
+    // wake_retry_at を 0 に戻す（再試行時刻が来た）と再び候補になり claim できる。
     @Test
     void claimSurvivesWorkerRestartAndNeverConsumesPendingInput() {
         append("input.accepted", "turn", "monitor");
@@ -101,6 +130,9 @@ public class WakeRecoveryStoreTest {
         assertThat(restarted.claim(candidate())).isTrue();
     }
 
+    // 【補足】2 つのスレッドが同時に同じ候補を claim したとき、ちょうど 1 つだけが成功することを検証する。
+    // CountDownLatch で両スレッドの準備完了を待ってから一斉にスタートさせ、競合状態を意図的に作っている。
+    // 複数ノードで走査が動いても同じセッションを二重に復旧しないための保証。
     @Test
     void concurrentScannersClaimOneRecoveryAttempt() throws Exception {
         append("input.accepted", "turn", "monitor");
@@ -128,6 +160,9 @@ public class WakeRecoveryStoreTest {
         }
     }
 
+    // 【補足】走査で候補を取った後に新しい入力が追記された場合、古い候補（ヘッド位置が古い）では
+    // claim も recordPending もできないことを検証する。古いスナップショットで「未処理なし」と記録して
+    // 新しい入力を見落とす、という競合を防ぐため。
     @Test
     void concurrentAdmissionCannotBeClearedByAnOlderScan() {
         var empty = candidate();
@@ -139,6 +174,9 @@ public class WakeRecoveryStoreTest {
         assertThat(store.claim(fresh)).isTrue();
     }
 
+    // 【補足】claim 後にセッションが CLOSING/CLOSED になった場合でも、新しい writer が acquireWriter で
+    // ヘッドを乗っ取れない（writer_generation が 1 のまま）ことを検証する。閉じかけのセッションを
+    // 復旧処理と新 writer が同時に触らないようにするフェンス（排他の柵）。
     @Test
     void publicCloseAfterClaimFencesUnboundWriterTakeover() {
         append("input.accepted", "turn", "monitor");
@@ -158,6 +196,10 @@ public class WakeRecoveryStoreTest {
         }
     }
 
+    // 【補足】候補にしてはいけない状態を網羅的に検証する:
+    // 別ワークスペース / セッションが CLOSING・CLOSED・退役済み（retired_at）/ ヘッドが DELETING・DELETED /
+    // writer のリースが有効（生きている writer がいる）/ CONTROL 種別のセッション。
+    // SEALED（封印＝正常停止）されたヘッドは候補になれるが、その後状態が変わると claim は失敗する。
     @Test
     void liveWritersAndLifecycleAndWrongScopesNeverBecomeCandidates() {
         assertThat(store.findPending("another-workspace", 8)).isEmpty();
@@ -191,6 +233,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.claim(sealed)).isFalse();
     }
 
+    // 【補足】候補取得後にヘッドのワークスペースやテナントが変わったら、古い候補で記録・claim できないこと、
+    // テナント ID の大文字小文字違い（'Tenant'）も別テナントとして扱われることを検証する（バイナリ比較）。
     @Test
     void tenantAndWorkspaceChangesCannotHideOrConsumeAnotherScope() {
         var before = candidate();
@@ -202,6 +246,9 @@ public class WakeRecoveryStoreTest {
         assertThat(store.findPending("workspace", 8)).isEmpty();
     }
 
+    // 【補足】ジャーナルが改ざん（ダイジェスト不一致）・欠落・圧縮（compaction で古い部分が消えた）されていて
+    // 証明できないときは、例外 "cannot prove" を投げ、決して「処理済み（false）」とみなさないことを検証する。
+    // 安全側に倒さないと、未処理入力を黙って捨ててしまうため。
     @Test
     void missingOrCorruptOrCompactedProofIsNeverTreatedAsConsumption() {
         append("input.accepted", "turn", "monitor");
@@ -219,6 +266,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.recordPending(pending, false)).isFalse();
     }
 
+    // 【補足】ヘッドの位置より先にある（まだコミットされていない）settled は入力を処理済みにしないこと、
+    // 別ワークスペースのジャーナル行が混ざっていると証明できず例外になることを検証する。
     @Test
     void aFutureSettlementOutsideTheHeadCannotConsumeTheInput() {
         append("input.accepted", "turn", "monitor");
@@ -229,6 +278,8 @@ public class WakeRecoveryStoreTest {
         assertThatThrownBy(() -> new JdbcWakeRecoveryStore(jdbc).hasPendingInput(candidate())).hasMessageContaining("cannot prove");
     }
 
+    // 【補足】isWakeInput() が自動入力ソース 8 種の input.accepted だけを「起床対象」と判定し、
+    // ユーザー入力や turn.settled は対象外であることを検証する（ヒントを付けるかどうかの判定）。
     @Test
     void hintOnlyMarksSupportedInputAdmissions() {
         for (String source : List.of("monitor", "channel", "child_agent", "workflow", "automation", "session_message", "loop", "pr_event")) {
@@ -238,6 +289,8 @@ public class WakeRecoveryStoreTest {
         assertThat(JdbcWakeRecoveryStore.isWakeInput(event("turn.settled", "turn", null))).isFalse();
     }
 
+    // 【補足】ヒント（is_wake_pending）付きのセッションは、キー順で後ろにあっても、ヒント無しの
+    // セッション群（遅延バックフィル対象）より先に返されることを検証する。limit=1 でもヒント付きが選ばれる。
     @Test
     void hintedWorkPrecedesLazyBackfillEvenWhenItsKeySortsLast() {
         jdbc.update("UPDATE ma_session_head SET is_wake_pending = TRUE");
@@ -259,6 +312,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.findPending("workspace", 8)).hasSize(8);
     }
 
+    // 【補足】HARNESS 種別のヘッド行（Harness の排出管理用）は候補に含まれず、
+    // 本来の MANAGED_SESSION 候補の枠を奪わないことを検証する。
     @Test
     void harnessDrainRowsCannotDisplaceManagedSessionCandidates() {
         var expected = candidate();
@@ -268,6 +323,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.findPending("workspace", 1)).containsExactly(expected);
     }
 
+    // 【補足】ヘッドの committed_sequence がジャーナルで確認できる範囲より大きい（整合しない）場合、
+    // 証明を拒否して例外にすることを検証する。
     @Test
     void aHeadWhoseSequenceOutrunsTheProvenPrefixIsRefused() {
         append("input.accepted", "turn", "monitor");
@@ -276,6 +333,8 @@ public class WakeRecoveryStoreTest {
         assertThatThrownBy(() -> store.hasPendingInput(candidate())).hasMessageContaining("cannot prove");
     }
 
+    // 【補足】1 つのジャーナル行に複数イベントがまとめて書かれた（バッチ）場合も、
+    // 入力と対応する settled を正しく突き合わせられることを検証する。
     @Test
     void batchedEventsPreservePendingInputsAndTheirMatchingSettlement() {
         appendBatch(event("input.accepted", "turn", "monitor"), event("model.attempt", "turn", null));
@@ -285,6 +344,10 @@ public class WakeRecoveryStoreTest {
         assertThat(store.hasPendingInput(candidate())).contains(false);
     }
 
+    // 【補足】長いジャーナルの証明は 1 回の呼び出しで 32 リビジョンまでしか読まず、途中で一旦返して（空を返す）
+    // 次回はその続きから読むことを検証する。1 回の走査が DB を長時間占有しないための分割処理。
+    // CountingJdbcTemplate で読んだリビジョン番号を記録し、0〜64 を重複なく順に読んだこと、
+    // 完了後の再呼び出しではキャッシュにより追加の読み込みが発生しないことを確認している。
     @Test
     void longPendingProofYieldsAndResumesWithoutLosingAnEarlierInput() {
         append("input.accepted", "turn", "monitor");
@@ -309,6 +372,8 @@ public class WakeRecoveryStoreTest {
         assertThat(reads.revisions).hasSize(65);
     }
 
+    // 【補足】証明を途中で中断・再開しても、「受理された入力の集合」と「確定したターンの集合」の両方を
+    // 保持し続けること、settled が input より先に現れても最後まで読めば正しく false になることを検証する。
     @Test
     void resumedProofKeepsBothTurnSetsUntilTheCompleteSequenceIsVerified() {
         append("input.accepted", "pending", "monitor");
@@ -329,6 +394,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.findPending("workspace", 8)).isEmpty();
     }
 
+    // 【補足】ストアの作り直し（再起動）やヘッドの前進があった場合、途中まで進んだ証明を捨てて
+    // リビジョン 0 から読み直すこと、古い候補では処理済みを記録できないことを検証する。
     @Test
     void restartAndNewHeadDiscardPartialProofWithoutCertifyingConsumption() {
         append("input.accepted", "pending", "monitor");
@@ -349,6 +416,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.hasPendingInput(after)).contains(false);
     }
 
+    // 【補足】証明を中断した後に、続きの部分や読み済みの部分が改ざんされたら例外になり、
+    // 中断状態（continuation）も破棄されて次は 0 から読み直すことを検証する。
     @Test
     void corruptionAfterAYieldDiscardsItsContinuation() {
         append("input.accepted", "pending", "monitor");
@@ -366,6 +435,10 @@ public class WakeRecoveryStoreTest {
         assertThat(reads.revisions.getLast()).isZero();
     }
 
+    // 【補足】証明の途中状態キャッシュの容量（128 件）を超える大量の候補（129 件）があっても、
+    // 走査を繰り返せば全件の証明が進むこと、また閉じられて不適格になったセッションのキャッシュ枠が
+    // 解放され、待っていた候補が処理されることを検証する。
+    // 大量の INSERT を高速にするため、全体を 1 つのトランザクション（1 接続）で実行している。
     @Test
     void backlogBeyondCacheCapacityKeepsProgressAndReclaimsIneligibleHolders() {
         var transactions = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
@@ -404,6 +477,8 @@ public class WakeRecoveryStoreTest {
         });
     }
 
+    // 【補足】テスト用ヘルパー。基準セッション "session" のセッション行・ヘッド行・ジャーナル行を
+    // 別名でコピーする。ジャーナル本文中の sessionId も書き換え、ダイジェスト（SHA-256）を再計算する。
     private void copySession(String session) {
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, status, gmt_create, gmt_modified)"
                 + " VALUES ('tenant', ?, 'qwen-code', 'ACTIVE', 1, 1)", session);
@@ -432,6 +507,8 @@ public class WakeRecoveryStoreTest {
         }
     }
 
+    // 【補足】ジャーナル（ma_session_journal_tx）を読むクエリが呼ばれるたびに、読もうとしたリビジョン番号
+    // （3 番目の引数）を記録するテスト用 JdbcTemplate。証明が何リビジョンずつ・どこから読んだかを検証するのに使う。
     private static final class CountingJdbcTemplate extends ManagedSchemaJdbcTemplate {
         private final List<Long> revisions = new ArrayList<>();
 
@@ -448,10 +525,13 @@ public class WakeRecoveryStoreTest {
         }
     }
 
+    // 【補足】現在の候補一覧の先頭を取得するヘルパー（ヘッド位置はその時点の最新値になる）。
     private JdbcWakeRecoveryStore.Candidate candidate() {
         return store.findPending("workspace", 8).getFirst();
     }
 
+    // 【補足】ジャーナルに入れるイベント JSON を組み立てるヘルパー。
+    // kind（input.accepted / turn.settled / model.attempt）、turnId、source（入力元）を持つ。
     private ObjectNode event(String kind, String turn, String source) {
         ObjectNode event = JSON.createObjectNode().put("v", 1).put("sequence", sequence + 1).put("kind", kind);
         event.putObject("sessionKey").put("tenantId", "tenant").put("workspaceId", "workspace")
@@ -463,6 +543,9 @@ public class WakeRecoveryStoreTest {
         return event;
     }
 
+    // 【補足】loop（定期実行）の起床入力に notBefore（この時刻より前は実行しない）が付いている場合、
+    // 期限前は「空（判定保留）」を返して延期し、期限後に true を返すことを検証する。
+    // setNowMillis() で現在時刻を差し替えて時間経過を再現している。
     @Test
     void futureOnlyLoopWakeupIsDeferredNotParked() {
         store.setNowMillis(() -> 1_000_000L);
@@ -481,6 +564,7 @@ public class WakeRecoveryStoreTest {
         assertThat(store.hasPendingInput(candidate())).contains(true);
     }
 
+    // 【補足】notBefore が既に過ぎた loop 起床は即座に true（復旧対象）になることを検証する。
     @Test
     void dueLoopWakeupStillAttaches() {
         store.setNowMillis(() -> 1_000_000L);
@@ -490,6 +574,7 @@ public class WakeRecoveryStoreTest {
         assertThat(store.hasPendingInput(candidate())).contains(true);
     }
 
+    // 【補足】notBefore を持たない loop 入力は通常の入力と同じく即 true になることを検証する。
     @Test
     void immediateLoopWakeupWithoutNotBeforeStillAttaches() {
         store.setNowMillis(() -> 1_000_000L);
@@ -497,6 +582,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.hasPendingInput(candidate())).contains(true);
     }
 
+    // 【補足】延期中の loop 起床があっても、他の期限到達済み入力（monitor）があれば true になり、
+    // loop の延期ルールが他の入力の復旧を妨げないことを検証する。
     @Test
     void nonLoopPendingInputIsUnaffectedByTheLoopExemption() {
         store.setNowMillis(() -> 1_000_000L);
@@ -507,6 +594,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.hasPendingInput(candidate())).contains(true);
     }
 
+    // 【補足】センチネル起床（autonomous/loop.md 由来の特殊な loop 入力）も、Harness 側（TypeScript）と
+    // 同じく notBefore まで延期されることを検証する（Java と TS の挙動の一致＝parity）。
     @Test
     void sentinelLoopWakeupReplaysWithNotBeforeParity() {
         // A fire-time sentinel wakeup (the autonomous/loop.md sentinel prompt the
@@ -524,6 +613,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.hasPendingInput(candidate())).contains(true);
     }
 
+    // 【補足】延期中の起床だけを持つジャーナルでは、ヒント（is_wake_pending）が消えずに残り、
+    // 期限到達後に再び候補として見つかることを検証する。ヒントを誤って消すと起床が永久に失われるため。
     @Test
     void aDeferredOnlyJournalKeepsTheRecoveryHintUntilTheWakeupIsDue() {
         store.setNowMillis(() -> 1_000_000L);
@@ -560,6 +651,10 @@ public class WakeRecoveryStoreTest {
         assertThat(store.findPending("workspace", 8)).isNotEmpty();
     }
 
+    // 【補足】200 リビジョン超の長いジャーナルで、延期中の起床がある場合のページ分割証明を検証する:
+    // 1. 32 リビジョンずつ読み進め、延期中でも進捗（読んだ位置）は保持する。
+    // 2. 先頭まで読み切ったら結果（延期のみ）をキャッシュし、以後は読み直さない。
+    // 3. 期限が来るとキャッシュが失効し、新しい証明で true になる。
     @Test
     void aPagedProofDoesNotForgetADeferredLoopWakeup() {
         store.setNowMillis(() -> 1_000_000L);
@@ -618,6 +713,8 @@ public class WakeRecoveryStoreTest {
         assertThat(due).contains(true);
     }
 
+    // 【補足】延期中の起床の後ろ（32 リビジョンの窓の外）に通常の入力がある場合でも、
+    // 証明を再開して読み進めることでその入力に到達し true になることを検証する。
     @Test
     void aWakeInputPastTheProofWindowIsReachedByResumedDeferredProofs() {
         store.setNowMillis(() -> 1_000_000L);
@@ -641,6 +738,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.hasPendingInput(candidate())).contains(true);
     }
 
+    // 【補足】延期中の起床が実行前にキャンセル（settled）された場合、期限を待たずに false になり、
+    // ヒントを解除して候補から外れることを検証する。
     @Test
     void aSettledDeferredWakeupReleasesTheHintBeforeItsFireTime() {
         store.setNowMillis(() -> 1_000_000L);
@@ -661,6 +760,8 @@ public class WakeRecoveryStoreTest {
         assertThat(store.findPending("workspace", 8)).isEmpty();
     }
 
+    // 【補足】延期中の起床と期限到達済みの入力が混在して true と判定できた証明は記憶（memoize）され、
+    // 次回の走査でジャーナルを読み直さないことを検証する（読み込み回数が増えない）。
     @Test
     void aCompleteDeferredProofIsMemoizedAcrossScans() {
         store.setNowMillis(() -> 1_000_000L);
@@ -687,10 +788,14 @@ public class WakeRecoveryStoreTest {
         assertThat(reads.revisions).hasSize(readsAfterFirst);
     }
 
+    // 【補足】イベント 1 件をジャーナルに追記するヘルパー（appendBatch の 1 件版）。
     private void append(String kind, String turn, String source) {
         appendBatch(event(kind, turn, source));
     }
 
+    // 【補足】複数イベントを 1 つのジャーナル行（1 リビジョン）として追記し、ヘッドの位置も進めるヘルパー。
+    // 各イベントを managed_session_event_v1 レコードとして改行区切り JSON（NDJSON）にし、
+    // バイト長と SHA-256 ダイジェストを本番と同じ形式で保存する。
     private void appendBatch(ObjectNode... events) {
         long firstSequence = sequence + 1;
         StringBuilder records = new StringBuilder();

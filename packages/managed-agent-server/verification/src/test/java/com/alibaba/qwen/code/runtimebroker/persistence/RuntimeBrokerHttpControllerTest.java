@@ -59,7 +59,25 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: Runtime Broker の HTTP API（RuntimeBrokerHttpController）を、実際に HTTP サーバーを
+// 立てて（RuntimeBrokerHttpControllerTestFixture）クライアントから叩いて検証する結合寄りのテスト。
+// Runtime Broker は、エージェント本体（Harness）からのツール実行要求を受け、実行環境（Runtime / ワーカー）を確保して
+// ツールを実行させ、その状態を DB（ここでは H2）に永続化する仲介役。主な API:
+//   - /tool-sessions:acquire, :release … Runtime セッションの取得・解放
+//   - /executions:prepare → /executions/{id}:start → GET /executions/{id} … ツール実行の「予約→開始→状態取得」
+//   - /executions/{id}:cancel, :acknowledge … キャンセル・結果の受領確認
+//   - /tool-sessions/{id}/control … ワーカーへの制御操作（manifest 取得、ファイル履歴など）
+// 検証の主眼:
+//   - 冪等性（idempotency）: 同じ要求を再送しても、ワーカーへの実行送信（dispatch）は 1 回だけ
+//   - 応答喪失時の扱い: ワーカーが実行したか不明なら UNKNOWN とし、勝手に再実行せずワーカーに状態を問い合わせる
+//   - 入力検証: 余分なフィールド・不正な値は、DB 書き込みやワーカー呼び出しより前に 400 で拒否する
+//   - 障害時: DB 障害は再試行可能な 503、それ以外の内部エラーは 500 にマップする
+// ワーカーは FailingTransport（呼び出し回数を数える偽物）で置き換え、各テストは「何回呼ばれたか」で副作用の有無を確認する。
+// static な verifyExternalFileHistoryAcrossBrokerReplicas() は JdbcRuntimeBrokerMySqlIT から MySQL でも実行される。
 public class RuntimeBrokerHttpControllerTest {
+    // 【補足】/runtimes:capabilities（実行環境の能力情報の読み取り）は、受付用リゾルバ（resolveAdmission）だけを使い、
+    // binding の作成やワーカーの acquire・実行を一切起こさないことを確認する。
+    // runtimeSessionId のような不要なフィールドは 400、受付が閉じていれば 409 を返す。
     @Test
     void capabilityReadsResolveAdmissionWithoutAllocatingOrAcquiringARuntime() throws Exception {
         var scope = new RuntimeScope("tenant", "workspace", "1", "/workspace",
@@ -99,6 +117,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】MCP サーバー定義の一覧取得（mcp-definitions）が、既存の binding を読むだけでワーカーの acquire をしないことを確認する。
+    // runtimeSessionId 指定時はその所有者の binding を読み、存在しない所有者や drain 後は 409 で拒否する。
     @Test
     void mcpInventoryReadsTheSelectedBindingWithoutAcquiringOrReplacingAnOwner() throws Exception {
         // Session isolation is the scope whose Harness admission JDBC fences on
@@ -130,6 +150,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】事前起動（warm）と acquire の応答に、元のスコープ情報（テナント・ワークスペース・世代・能力ダイジェスト・
+    // 分離クラス isolationClass）がそのまま返ることを、session 分離と workspace 分離の両方で確認する。
     @Test
     void warmAndAcquireExposeTheOriginalScopeIsolationClass() throws Exception {
         for (String capability : List.of("capability", WorkspaceExecutionProfile.MEASURED_CAPABILITY_DIGEST)) {
@@ -160,6 +182,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】H2 で verifyExternalFileHistoryAcrossBrokerReplicas() を実行する入口（MySQL 版は JdbcRuntimeBrokerMySqlIT）。
     @Test
     void externalFileHistoryReachesTheOriginalRuntimeAcrossBrokerReplicas() throws Exception {
         var source = new org.h2.jdbcx.JdbcDataSource();
@@ -168,6 +191,12 @@ public class RuntimeBrokerHttpControllerTest {
         verifyExternalFileHistoryAcrossBrokerReplicas(source);
     }
 
+    // 【補足】外部ワークスペース（EXTERNAL_WORKSPACE）型の runtime で、複数のブローカーレプリカ（original / binder / preparer）が
+    // 同じ DB を共有する状況を作り、ファイル履歴の制御操作（bind / prepare）が元の runtime に届くことを確認する。
+    //   - provisioner は永続化された seed からリースを復元する版の provision() だけを許し、配置（ensureResource）は 1 回だけ
+    //   - 別ハーネスからの要求（foreign）は 404 でワーカーに届かない
+    //   - 各レプリカは acquire をやり直さずに、元のリース（runtime インスタンス ID・リース ID・エポック）で制御を送る
+    // 続けて verifyFileExecutionAcrossColdReplicas() でツール実行も同様に検証する。
     static void verifyExternalFileHistoryAcrossBrokerReplicas(DataSource source) throws Exception {
         ManagedSchema.initialize(source);
         var scope = new RuntimeScope("tenant", "workspace", "1", "/workspace",
@@ -269,6 +298,12 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】起動直後（cold）の別々のレプリカで、予約（reserver）→ 状態取得（reader）→ 開始（starter）→ 解放（releaser）を
+    // 分担しても正しく動くことを確認する。
+    //   - 予約時点ではワーカーに送らない。開始は starter からの 1 回だけで、同じ開始要求を reserver が再送しても再実行しない
+    //   - 完了後の読み取りで、元の binding ID と世代が返る
+    //   - 解放時にワーカーの証明（attestation）が取れなければ 503 でセッションは READY のまま、取れれば RELEASED になる
+    //   - 解放後の制御操作は 409 runtime_session_not_ready。どのレプリカも acquire を呼ばない
     private static void verifyFileExecutionAcrossColdReplicas(DataSource source, RuntimeScope scope,
             RuntimeProvisioner provisioner, RuntimeBindingRecord binding) throws Exception {
         String payload = "{\"toolName\":\"write_file\",\"input\":{\"file_path\":\"marker.txt\",\"content\":\"replica marker\"}}";
@@ -345,6 +380,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】復旧用の acquire（recoveryBindingId / recoveryGeneration 指定）が元の binding と provisioner 種別を返すこと、
+    // binding ID や世代が一致しないセッションに対しては workspace_close_identity_unverified で拒否することを確認する。
     @Test
     void recoveryAcquireReportsTheOriginalBindingProvider() throws Exception {
         var scope = new RuntimeScope("tenant", "workspace", "generation", "/workspace", "capability", "session");
@@ -372,6 +409,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】未対応の操作（:resolve）は 501 を返し、ワーカーへの実行送信もしないことを確認する。
     @Test
     void unsupportedOperationsNeverDispatchOrClaimResolution() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -398,6 +436,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】active-holds（保持中のバックグラウンドプロセス/モニターを持つ Runtime セッションの一覧）が、
+    // 終了済みのもの（call-exited）を除いた runtime-a / runtime-b を返すこと、harnessSessionId 欠落は 400 になることを確認する。
     @Test
     void activeHoldsListsTheHarnessLiveHoldRuntimes() throws Exception {
         // #13930 R1-2: the reloaded Harness restores the close's drain
@@ -435,6 +475,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】スコープ解決で予期しない例外が起きた場合も、汎用 500 ではなく対応付けられた 503 コードを返すことを確認する。
     @Test
     void activeHoldsMapsScopeResolutionFailures() throws Exception {
         // #13986 R1-8: every sibling resolver call answers the module's
@@ -456,6 +497,9 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】実行中のバックグラウンドプロセスがある状態で、通常の解放は 409 runtime_session_held（保持中）、
+    // drain=true 付きの解放はプロセスを終了させて解放（200, released=true）になることを確認する。
+    // controlResults で shell-status（実行中）/ shell-terminate（終了）の応答を仕込んでいる。
     @Test
     void releaseDecodesTheDrainFlagFromTheWire() throws Exception {
         // #13930 R1-19: the close's drain and the routine release differ
@@ -520,6 +564,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】バックグラウンドプロセス（dispatchMode 指定）の実行レコード "<callId>:process" を PREPARED で登録するヘルパー。
     private static ToolExecutionRecord admitHold(Fixture fixture,
             RuntimeSessionRecord session, String callId, String dispatchMode) {
         return fixture.executions.findOrCreate(ToolExecutionRecord.prepared(
@@ -532,6 +577,10 @@ public class RuntimeBrokerHttpControllerTest {
                         "callId", callId, "argsDigest", "digest")));
     }
 
+    // 【補足】provider 形式の参照での流れを確認する:
+    //   - 戻り値のない制御（begin-turn）は "result":null をそのまま返す
+    //   - prepare は永続予約だけでワーカーに送らない。予約済みのキーで即時実行 API（/executions）を使うと 400
+    //   - provider 形式に payloadJson を混ぜた開始は 409、正しい開始でもワーカーが失敗（FailingTransport）すれば UNKNOWN 扱いの 409
     @Test
     void providerPreparationIsDurableAndVoidControlsKeepTheirNullResult() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -573,6 +622,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】結果を返す制御（manifest）では、ワーカーの戻り値が応答の result にそのまま入ることを確認する。
     @Test
     void resultBearingControlsCarryTheTransportResult() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -587,6 +637,9 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】v2 の実行が UNKNOWN（ワーカー呼び出しが接続断で失敗）のとき、通常の GET ではワーカーに問い合わせず 409 を返し、
+    // reconcile=true を明示したときだけワーカーに状態を聞いて確定（SETTLED）することを確認する。
+    // reconcile=false は問い合わせなし、不正値は 400、別ハーネスからの reconcile は 409 で問い合わせなし。
     @Test
     void v2UnknownExecutionReconcilesOnlyWhenExplicitlyRequested() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -636,6 +689,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】ワーカーが落ちているとき、受動的な GET は問い合わせず 409、reconcile=true では 1 回だけ問い合わせて 503 を返し、
+    // 実行状態は UNKNOWN のまま（勝手に失敗扱いにしない）であることを確認する。
     @Test
     void v2PassiveStatusDoesNotContactAnUnavailableWorker() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -664,6 +719,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】protocolVersion は厳密に 1 でなければならない。浮動小数点の丸めで 1 になってしまう表記
+    // （1.0000000000000001 など）や Java 風の接尾辞付き数値は 409 で拒否し、"1.0" は受け付けることを確認する。
     @Test
     void refusesAProtocolVersionThatIsNotExactlyOne() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -682,12 +739,14 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】protocolVersion を生の JSON 文字列として埋め込んだ acquire 要求本文を作る（数値表記をそのまま送るため）。
     private static String acquire(String protocolVersion) {
         return "{\"protocolVersion\":" + protocolVersion
                 + ",\"requestId\":\"acquire\",\"harnessSessionId\":\"harness\","
                 + "\"runtimeSessionId\":\"runtime\",\"turnKind\":\"bootstrap\"}";
     }
 
+    // 【補足】Authorization ヘッダーが無い要求は、本文の処理より前に 401 で拒否されることを確認する。
     @Test
     void authenticatesBeforeProcessingUnsupportedOperations() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -700,6 +759,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】multipart/form-data で送っても、認証（不正トークンは 401）や JSON 本文の読み取り（正しいトークンでも 400）を
+    // 迂回できないことを確認する（Spring の multipart 処理経由の抜け道対策）。
     @Test
     void multipartCannotBypassAuthenticationOrTheBoundedBodyReader() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -725,6 +786,9 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】予約（prepare）はワーカーに何も送らず、参照（reference）にツール入力本文を保存しないこと、
+    // 開始（start）は予約時のダイジェストと一致する元のバイト列で、何度再送してもワーカー実行は 1 回だけになることを確認する。
+    // 即時実行 API での迂回は 409、payload なしは 400、payload を 1 バイトでも変えた再送（末尾に空白）は 409。
     @Test
     void prepareHasNoEffectAndStartUsesOriginalBytesExactlyOnce() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -776,6 +840,9 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】v3 プロトコルの予約では、要求全体の正確なダイジェスト（requestDigest）と、正規化した入力のダイジェスト
+    // （argsDigest）を別々に保持し、dispatchMode=deferred_v3 になることを確認する。
+    // 公開許可（publication grant）の検証器がない Fixture なので開始は 503 で送信されず、キャンセルは not_started で確定する。
     @Test
     void v3ReservationKeepsCanonicalInputAndExactPayloadDigestsSeparate() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -817,6 +884,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】v3 の予約で、参照側の runtimeProtocol=3/inputDigest（ローカル公開形式）と、
+    // toolProtocol=v3/publicationId（リモート公開形式）を混在させると 400 で拒否することを確認する。
     @Test
     void v3ReservationRejectsMixedLocalAndRemotePublicationModes() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -836,6 +905,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】廃止済みの CSI インライン入力フィールド（inputBytesBase64 / toolDefinitionBytesBase64）は、
+    // どの組み合わせでも 400 runtime_broker_csi_removed で拒否することを確認する。
     @Test
     void prepareRejectsRetiredPrivateCsiInlineFields() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -863,6 +934,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】廃止済みの一括読み取り API（read-batch）は 501 を返し続けることを確認する。
     @Test
     void readBatchStaysRetiredAsNotImplemented() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -874,6 +946,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】v3 実行の開始で公開許可（grant）を 1 回だけワーカーに設定し、v3 実行を 1 回送ることを確認する。
+    // 完了後の再送は再実行せず、トークンを変えた再送は 409。完了の検出は非同期なので最大 1 秒ポーリングで待つ。
     @Test
     void v3InstallsOneGrantAndReconcilesTheOriginalFinishedResult() throws Exception {
         try (Fixture fixture = new Fixture(true)) {
@@ -913,6 +987,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】v3 の送信または状態取得がリトライ不可（409）で拒否された場合、UNKNOWN で止まり、
+    // 状態取得を繰り返さないことを確認する（送信拒否時は状態取得 0 回、状態取得拒否時は 1 回だけ）。
     @Test
     void nonRetryableV3DispatchOrStatusStopsWithoutRepeatedPolling() throws Exception {
         for (boolean dispatchUnsupported : new boolean[] {true, false}) {
@@ -956,6 +1032,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】即時実行 API に遅延実行用（dispatchMode=deferred）の参照を渡すと、送信前に 400 で拒否することを確認する。
     @Test
     void immediateExecutionRejectsDeferredReferencesBeforeDispatch() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -973,6 +1050,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】ワーカーが実行を拒否し、まだ prepared のままの場合でも、呼び出し側への応答は 409 execution_unknown のままで、
+    // キャンセルはワーカーに 1 回届くことを確認する（実行が始まっていないと断定しない、慎重側の扱い）。
     @Test
     void providerStartTheWorkerNeverBeganStaysUnknownForTheCaller() throws Exception {
         // Provider references carry a UUID Runtime Session id.
@@ -1015,6 +1094,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】ワーカーは実行したが応答が失われたケース。開始の再送では再実行せず、ワーカーの状態（executing）を返す。
+    // その後ワーカーが結果を持てば、照会抑制期間（cooldown）後の GET で SETTLED に確定する。実行送信は 1 回だけ。
     @Test
     void providerObservesTheOriginalExecutionAfterResponseLoss() throws Exception {
         // Provider references carry a UUID Runtime Session id.
@@ -1057,6 +1138,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】GET の結果は照会抑制期間中キャッシュされるが、:start（変更系の要求）への応答はキャッシュを使わず、
+    // ワーカーの最新状態（settled）を返すことを確認する。
     @Test
     void startResponsesNeverServeTheCooldownCache() throws Exception {
         String runtime = "550e8400-e29b-41d4-a716-446655440305";
@@ -1106,6 +1189,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】応答喪失で UNKNOWN の実行をキャンセルすると、ワーカーにキャンセルが 1 回届き、cancel_requested を返す。
+    // その後ワーカーが cancelled で確定すれば、GET で settled / cancelled になることを確認する。
     @Test
     void providerCancelsTheOriginalExecutionAfterResponseLoss() throws Exception {
         // Provider references carry a UUID Runtime Session id.
@@ -1148,13 +1233,16 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】publisher 登録済みのセッションでの v3 実行（runtimeProtocol=3）の一連の状態遷移を確認する:
+    // 予約 → 開始（応答喪失で UNKNOWN）→ GET で prepared / executing を観測 → キャンセル → settled → acknowledge。
+    // 状態のキー集合（state, cancelRequested, lastSeq …）が常に同じ形であること、実行送信は 1 回だけであることも検証する。
     @Test
     void v3UsesSavedSelectionAndObservesTheOriginalExecutionAfterResponseLoss() throws Exception {
         try (Fixture fixture = new Fixture()) {
             fixture.service.acquire("harness", "runtime", "bootstrap").toCompletableFuture().join();
             HttpResponse<String> registered = fixture.post("/tool-sessions/runtime:publisher", Map.of(
                     "protocolVersion", 1, "requestId", "register", "harnessSessionId", "harness",
-                    "runtimeSessionId", "runtime", "publisher", Map.of("url", "http://127.0.0.1:1234/internal/hosted-shell-publisher/v1",
+                    "runtimeSessionId", "runtime", "publisher", Map.of("url", "http://127.0.0.1:1234/internal/hosted-shell-publisher/v1", // 【補足】ダミーの publisher URL（FailingTransport は実際には接続しない）
                             "token", "a".repeat(43))));
             assertEquals(200, registered.statusCode(), registered.body());
             assertEquals("1", JSON.parseObject(registered.body()).getString("bindingGeneration"));
@@ -1227,6 +1315,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】v3 の予約をワーカー送信前にキャンセルすると、not_started で確定し、capture は null で含まれることを確認する。
     @Test
     void v3PreparedCancellationNeverStartsAndCarriesNoCapture() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1246,6 +1335,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】予約後にキャンセルしてから開始しても、ワーカーには送らずに確定済み（キャンセル）を返すことを確認する。
     @Test
     void cancelPreparedWorkNeverInvokesTransport() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1263,6 +1353,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】予約要求に未知のフィールド（extra）があれば、予約を書き込む前に 400 で拒否し、DB に何も残らないことを確認する。
     @Test
     void rejectsExtraReserveFieldsBeforeWritingAReservation() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1282,6 +1373,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】参照（reference）にツール入力本文（input）を入れた予約は 400 で拒否し、何も書き込まないことを確認する。
     @Test
     void rejectsPayloadBearingReserveReferencesBeforeWritingAReservation() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1307,6 +1399,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】payloadJson が文字列でない（数値）開始要求は 400 で拒否し、予約レコードを一切変更しないことを確認する。
     @Test
     void rejectsANonStringStartPayloadBeforeTouchingTheReservation() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1331,6 +1424,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】開始要求に未知のフィールドがあれば 400 で拒否し、予約の状態やディスパッチ世代を変えないことを確認する。
     @Test
     void rejectsExtraStartFieldsBeforeChangingTheReservationOrDispatching() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1354,6 +1448,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】制御操作に未知のフィールドがあれば 400 で拒否し、ワーカーへの制御呼び出しをしないことを確認する。
     @Test
     void rejectsUnknownControlFieldsBeforeCallingTheTransport() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1369,6 +1464,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】履歴の bind 操作で、所有者（ownerSessionId / ownerRuntimeSessionId）が要求元と異なれば 400 で拒否する。
+    // 他セッションの履歴を乗っ取れないようにするための検証。
     @Test
     void rejectsForeignHistoryOwnersBeforeCallingTheTransport() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1392,6 +1489,15 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】DB（実行ストア）障害時の HTTP 応答を網羅的に確認するテスト。
+    // ToolExecutionRepository を動的プロキシ（gate）で包み、指定メソッドだけ失敗させる。受付の書き込みは別 DataSource
+    // （guardedSource）経由にして、接続取得を失敗させることで書き込み障害も再現する。確認内容:
+    //   1. 読み取り障害で prepare は 503 runtime_broker_store_unavailable（retryable=true）、予約は残らない
+    //   2. 障害が直れば同じ冪等性キーで再試行して登録できる
+    //   3. GET / start（2 形式）/ cancel / acknowledge も同じ 503 にマップされる
+    //   4. 書き込み障害（prepare の受付、キャンセル要求の書き込み）も 503 で、何も変更されない
+    //   5. 障害ではない恒久的な不変条件違反（鍵リングの問題など）は 500・retryable=false で、内部情報を漏らさない
+    //   6. 各ルートで横取りされた呼び出しが想定どおりであること、サービス close 後は 503 runtime_broker_closed
     @Test
     @SuppressWarnings("unchecked")
     public void answersAStoreFailureAsRetryableServiceUnavailable() throws Exception {
@@ -1454,7 +1560,7 @@ public class RuntimeBrokerHttpControllerTest {
         var service = new RuntimeBrokerService(
                 id -> CompletableFuture.completedFuture(scope),
                 new StaticRuntimeProvisioner(new RuntimeLease("instance",
-                        URI.create("http://127.0.0.1:1234"), "token", "lease", 1)),
+                        URI.create("http://127.0.0.1:1234"), "token", "lease", 1)), // 【補足】ダミーのワーカー URL（通信は偽の FailingTransport が受ける）
                 new FailingTransport(), bindings, healthySessions, gate,
                 "broker", Duration.ofMinutes(1), Duration.ofMinutes(1));
         String digest = "sha256:" + "b".repeat(64);
@@ -1593,6 +1699,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】JSON として表現できない値（1e309 は double の範囲外で無限大になる）を含む payload の開始は、
+    // 内部エラーではなくクライアント入力エラー（400）として扱うことを確認する。
     @Test
     void startWithAnUnencodablePayloadKeepsItsClientInputMapping() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1618,6 +1726,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】確定済み実行の GET 応答が、決められたキー集合（エンベロープ・status の各フィールド）をすべて含む完全な形で返ることを確認する。
     @Test
     void settledExecutionServesTheFullWireEnvelope() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1657,6 +1766,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】進捗シーケンス 7 で確定した実行では、lastSeq / firstAvailableSeq が 7、進捗本体は保持しないので
+    // progressGap=true（取りこぼしあり）・progress は空になることを確認する。
     @Test
     void settlesWithProgressSequenceGreaterThanZeroAndPinsTheGapArms() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1687,6 +1798,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】afterSeq（進捗カーソル）は値を検証するだけで、確定済みなら常に status 全体を返すことを確認する。
     @Test
     void acceptsAValidProgressCursorAndServesTheFullStatus() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1719,6 +1831,7 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】セッションを acquire し、実行を 1 件予約するヘルパー。
     private static ToolExecutionRecord prepareAndAcquire(Fixture fixture) throws Exception {
         String digest = "sha256:" + "b".repeat(64);
         fixture.service.acquire("harness", "runtime", "bootstrap").toCompletableFuture().join();
@@ -1727,6 +1840,7 @@ public class RuntimeBrokerHttpControllerTest {
                 .toCompletableFuture().join();
     }
 
+    // 【補足】afterSeq が数値でない・負数なら 400、同じクエリパラメータの重複も 400 で拒否することを確認する。
     @Test
     void rejectsInvalidAfterSeqAndDuplicateQueryFields() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1751,6 +1865,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】Content-Length が上限（8 MiB）を超える要求は、本文を読む前にヘッダーだけで 413 を返すことを確認する。
+    // HttpClient では本文を送らない要求を作れないため、生のソケット（java.net.Socket）で HTTP を手書きしている。
     @Test
     void rejectsOversizedContentLengthBeforeReadingTheBody() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1788,6 +1904,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】Content-Length の無いチャンク転送（ofInputStream）でも、ちょうど 8 MiB は受け付け（空白だけなので JSON 不正の 400）、
+    // 1 バイト超えると 413 になることを確認する。
     @Test
     void enforcesTheRequestLimitForChunkedBodies() throws Exception {
         try (Fixture fixture = new Fixture()) {
@@ -1817,6 +1935,7 @@ public class RuntimeBrokerHttpControllerTest {
                 "callId", "call", "argsDigest", "digest");
     }
 
+    // 【補足】2 つのオーバーロードがあり、ToolExecutionRecord 版と RuntimeSessionRecord 版で同じ観点（識別・version・状態）を比較する。
     /** JDBC reads deserialize a fresh record, so "unchanged" is identity+version+state.
      * JDBC の読み取りは毎回新しい記録を復元するため、「変更なし」は識別情報、バージョン、
      * 状態の一致で判断する。
@@ -1842,6 +1961,13 @@ public class RuntimeBrokerHttpControllerTest {
                 + 100);
     }
 
+    // 【補足】テスト用の Broker 一式（H2 DB・リポジトリ・RuntimeBrokerService・HTTP サーバー・HttpClient・偽ワーカー）。
+    // try-with-resources で使い、close() でサーバーとクライアントを閉じる。コンストラクタの種類:
+    //   - Fixture() / Fixture(v3) / Fixture(v3, resolver, scope): 新しい H2 で構築。v3=true なら公開許可の検証器
+    //     （トークン "token" だけを許可）を付ける
+    //   - Fixture(service): 障害注入用に組み立て済みのサービスを使う
+    //   - Fixture(source, scope, provisioner, broker): 共有 DB 上の別レプリカとして構築（複数レプリカのテスト用）
+    // post() は Bearer secret 付きで JSON を POST し、uri() は Broker のルート接頭辞付き URI を返す。
     private static final class Fixture implements AutoCloseable {
         private final FailingTransport transport = new FailingTransport();
         private final HttpClient client = HttpClient.newHttpClient();
@@ -1881,7 +2007,7 @@ public class RuntimeBrokerHttpControllerTest {
                                 "Original publication token changed", false);
                     }
                     return new RuntimePublicationGrant(publicationId, token,
-                            "https://publication.example/", Map.of("sessionKey",
+                            "https://publication.example/", Map.of("sessionKey", // 【補足】公開先のダミー URL（実際には使わない）
                                     Map.of("tenantId", "tenant", "sessionId", "harness"),
                                     "turnId", "turn", "executionCallId", execution.getExecutionCallId(),
                                     "bindingGeneration", "1"));
@@ -1898,7 +2024,7 @@ public class RuntimeBrokerHttpControllerTest {
                             ? resolverOverride
                             : id -> CompletableFuture.completedFuture(scope),
                     new StaticRuntimeProvisioner(new RuntimeLease("instance",
-                            URI.create("http://127.0.0.1:1234"), "token", "lease", 1)),
+                            URI.create("http://127.0.0.1:1234"), "token", "lease", 1)), // 【補足】ダミーのワーカー URL（通信は偽の FailingTransport が受ける）
                     transport, bindings,
                     new JdbcRuntimeSessionRepository(source),
                     this.executions,
@@ -1954,6 +2080,8 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】admitExecution（実行の受付）だけを障害注入用の DataSource 側のリポジトリに振り向け、
+    // それ以外は DelegatingBindingRepository により正常な側へ委譲する。
     /**
      * Reads and ordinary writes stay on the healthy store, while the execution
      * admission guard runs on a same-schema DataSource whose connection can be
@@ -1984,6 +2112,9 @@ public class RuntimeBrokerHttpControllerTest {
         }
     }
 
+    // 【補足】ワーカー（runtime）との通信をすべて偽物にした RuntimeTransport。各メソッドの呼び出し回数を AtomicInteger で数え、
+    // フィールド（fail, statusUnavailable, v3Unsupported, runtimeStatus, controlResults など）で応答を切り替えられる。
+    // 既定（fail=true）では execute が "connection lost" で失敗し、送ったかどうか不明（UNKNOWN）の状況を作る。
     private static final class FailingTransport implements RuntimeTransport {
         private final AtomicInteger acquisitions = new AtomicInteger();
         private final AtomicReference<String> inventoryBinding = new AtomicReference<>();

@@ -18,11 +18,21 @@
 //! 何も走査しないので、対象を解決できなかった場合に別の UI（アプリのメニューバー）を
 //! 正常なツリーに見せかけて返し、利用側が `element_index` でクリックしてしまうことはない。
 
+// 【補足】このファイルの役割: 「エージェントが指定したウィンドウ ID（CGWindowID）に対応する AX 要素はどれか」
+// を判定する純粋関数群（副作用なし＝ macOS 無しでも単体テストできる）。
+// - 主な呼び出し元: ax/tree.rs の AX ツリー走査（decide_window_scope）、
+//   tools/get_window_state.rs（scope_from_owner で AX 走査前に早期判定）。
+// - 用語: CGWindowID = macOS のウィンドウサーバーが振るウィンドウ番号。AX（Accessibility）側の要素とは
+//   別体系なので、_AXUIElementGetWindow という非公開 API（SPI）で対応付ける。
+// - 失敗時は「何も走査しない」ことが最重要。誤って別の UI を返すと、エージェントがそのインデックスで
+//   無関係なボタンをクリックしてしまう（issue #2237）。
 use crate::windows::WindowOwner;
 
 /// What the requested `window_id` turned out to be.
 ///
 /// 要求された `window_id` を照合した結果。
+// 【補足】Rust の enum は「値を持てる列挙型」（Java の sealed interface + record に近い）。
+// OwnerPidMismatch のように variant ごとに別のデータを持たせられる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowScope {
     /// An AXWindow or attached AXSheet reported the requested CGWindowID.
@@ -97,6 +107,8 @@ pub struct TopLevelCandidate {
     pub ax_window_id: Option<u32>,
 }
 
+// 【補足】new / with_subrole / with_identifier はビルダー風のコンストラクタ（テストや tree.rs で使う）。
+// impl Into<String> を受けるので &str も String も渡せる。
 impl TopLevelCandidate {
     pub fn new(role: impl Into<String>, ax_window_id: Option<u32>) -> Self {
         Self {
@@ -117,6 +129,9 @@ impl TopLevelCandidate {
         self
     }
 
+    // 【補足】ダイアログ相当（シート・ダイアログ系サブロール・ファイルパネル）か。
+    // true のときは対象のスナップショットからアプリのメニューバーを除く（ダイアログ表示中は
+    // メニュー操作が意味をなさず、誤操作の元になるため）。
     fn is_dialog_like(&self) -> bool {
         self.role == "AXSheet"
             || self
@@ -153,6 +168,11 @@ pub struct ScopeDecision {
 /// `None` は、要求時の PID がウィンドウを所有していることを示す。
 /// [`WindowScope::Matched`] と [`WindowScope::AxUnresolved`] の
 /// どちらになるかは AX の走査を行って初めて判定できる。
+///
+/// 【補足】WindowOwner（windows.rs で CGWindowList から求めたウィンドウの所有者）を WindowScope に写像する。
+/// - SamePid → None（まだ判断できない。AX 走査が必要）
+/// - Unknown → NotFound（ウィンドウが存在しない）
+/// - ForeignPid → OwnerPidMismatch（別プロセスのウィンドウ）
 pub fn scope_from_owner(owner: &WindowOwner) -> Option<WindowScope> {
     match owner {
         WindowOwner::SamePid => None,
@@ -176,6 +196,17 @@ pub fn scope_from_owner(owner: &WindowOwner) -> Option<WindowScope> {
 ///
 /// `resolve_owner` は、どの候補も `requested` に一致しない場合だけ
 /// 呼び出す。一致したときにまで CGWindowList を列挙する必要はない。
+///
+/// 【補足】判定の流れ:
+/// 1. 役割が AXWindow / AXSheet で、ax_window_id が requested と一致する候補を集める。
+/// 2. ちょうど 1 件でなければ（0 件、または複数が同じ ID を主張して一意に決まらない）、
+///    resolve_owner() で WindowServer に所有者を問い合わせ、NotFound / OwnerPidMismatch / AxUnresolved を返す。
+///    いずれも walk は空。
+/// 3. 一致したのが AXSheet なら、念のため所有者も確認し、同じ PID ならそのシートだけを走査する。
+/// 4. 一致したのが AXWindow なら、そのウィンドウと「ウィンドウ以外のトップレベル子」（メニューバー、
+///    シート等）を走査対象にする。ただし対象がダイアログ相当ならメニューバーは除く。
+/// resolve_owner を FnOnce（一度だけ呼べるクロージャ）で受け取るのは、必要なときだけ
+/// 重い CGWindowList 列挙を行うための遅延評価。
 pub fn decide_window_scope<F>(
     candidates: &[TopLevelCandidate],
     requested: u32,
@@ -256,8 +287,12 @@ where
 
 #[cfg(test)]
 mod tests {
+    // 【補足】decide_window_scope の判定表を網羅的に検証するテスト。候補リストと所有者問い合わせ結果を
+    // 手で与え、「一致時に何を走査するか」「失敗時に必ず何も走査しないか」を確認する。
     use super::*;
 
+    // 【補足】サンドボックスアプリの「開く/保存」パネルが別プロセス（Open and Save Panel Service）に
+    // 所有されている状況を模したモック。
     fn panel_service_owner() -> WindowOwner {
         WindowOwner::ForeignPid {
             owner_pid: 900,
@@ -265,6 +300,7 @@ mod tests {
         }
     }
 
+    // 【補足】候補が一致した場合は所有者問い合わせを省略するはず、ということを検証するためのモック。呼ばれたら panic でテスト失敗。
     fn never_called() -> WindowOwner {
         panic!("owner lookup must be skipped when a candidate claims the id");
     }
@@ -288,6 +324,7 @@ mod tests {
         assert_eq!(d.walk, vec![0, 2], "menu bar + requested window only");
     }
 
+    // 【補足】シートの ID を指定したらそのシートだけを走査し、所有者が不明・別プロセスなら何も走査しないことを検証する。
     #[test]
     fn exact_sheet_walks_only_its_own_surface() {
         let candidates = [
@@ -308,6 +345,7 @@ mod tests {
         }
     }
 
+    // 【補足】ウィンドウとシートが同じ ID を主張する（曖昧な）場合は一致扱いにしないことを検証する。
     #[test]
     fn distinct_surfaces_claiming_one_id_do_not_establish_a_unique_target() {
         let candidates = [
@@ -319,6 +357,7 @@ mod tests {
         assert!(decision.walk.is_empty());
     }
 
+    // 【補足】ダイアログ（AXDialog サブロール）を指定したときはメニューバーを走査対象に含めないことを検証する。
     #[test]
     fn matched_dialog_excludes_the_application_menu_bar() {
         let candidates = [
@@ -331,6 +370,7 @@ mod tests {
         assert_eq!(d.walk, vec![2], "dialog snapshot must not carry AXMenuBar");
     }
 
+    // 【補足】サブロールが通常ウィンドウでも識別子 open-panel のファイルパネルならメニューバーを除くことを検証する。
     #[test]
     fn matched_appkit_file_panel_excludes_the_application_menu_bar() {
         let candidates = [
@@ -365,6 +405,7 @@ mod tests {
         assert!(d.walk.is_empty(), "must not walk the menu bar instead");
     }
 
+    // 【補足】別プロセス所有の ID では所有者の PID とアプリ名を報告し、何も走査しないことを検証する。
     #[test]
     fn foreign_id_reports_the_owner_pid() {
         let candidates = [
@@ -382,6 +423,7 @@ mod tests {
         assert!(d.walk.is_empty());
     }
 
+    // 【補足】存在しない（古い）ID は NotFound になることを検証する。
     #[test]
     fn stale_id_is_not_found() {
         let candidates = [TopLevelCandidate::new("AXWindow", Some(11))];
@@ -423,6 +465,7 @@ mod tests {
         assert_eq!(d.walk, vec![0, 1]);
     }
 
+    // 【補足】メニューバーしか無いアプリでは AxUnresolved（ウィンドウ数 0）になり、メニューバーを返さないことを検証する。
     #[test]
     fn menu_bar_only_app_has_no_ax_windows() {
         let candidates = [TopLevelCandidate::new("AXMenuBar", None)];
@@ -431,6 +474,7 @@ mod tests {
         assert!(d.walk.is_empty());
     }
 
+    // 【補足】候補が空なら所有者が何であっても一致せず、何も走査しないことを検証する。
     #[test]
     fn empty_candidate_list_walks_nothing() {
         for owner in [
@@ -481,6 +525,7 @@ mod tests {
         }
     }
 
+    // 【補足】scope_from_owner が同じ PID の場合だけ判断を保留（None）することを検証する。
     #[test]
     fn scope_from_owner_defers_only_for_same_pid() {
         assert_eq!(scope_from_owner(&WindowOwner::SamePid), None);

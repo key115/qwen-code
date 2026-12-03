@@ -11,6 +11,14 @@ import {
   type ShellResultDisplay,
 } from './shell-result-display';
 
+// 【補足】このファイルの役割: utils/shell-result-display.ts の isShellResultDisplay() のテスト。
+// シェル実行ツールの結果（終了コード・出力・ディレクトリ等）が正しい形のオブジェクトかを実行時に検査する
+// 型ガード（type guard: 戻り値 `value is T` で、true なら以降その型として扱える TypeScript の仕組み）。
+// 同じ関数が SDK（@qwen-code/sdk/daemon）にもあるが、Web Shell のマネージド版バンドルに SDK を
+// 含めないため、ブラウザ用に複製している。ShellToolOutput.tsx などのツール出力表示で使われる。
+// 複製なので、全ケースで「期待値どおり」かつ「SDK 版と同じ結果」になることを検証して、ずれを防ぐ。
+
+// 【補足】すべてのフィールドが正しい基準データ。各ケースはこれを 1 項目だけ変えて使う。
 const validResult: ShellResultDisplay = {
   type: 'shell_result',
   version: 1,
@@ -27,6 +35,12 @@ const validResult: ShellResultDisplay = {
   outputFiles: ['out.log'],
 };
 
+// 【補足】ケースの分類:
+//   1. 正常系: completed / failed / cancelled / timed_out の各結果
+//   2. オブジェクトでない値（null・文字列・配列）
+//   3. 各フィールドの型違い（type・version・数値フィールドの整数/安全整数チェックなど）
+//   4. サイズ上限の境界値: notices・outputFiles は 32 件まで、directory と outputFiles の
+//      合計文字数は 8192 まで（巨大な結果で UI が固まらないようにするための上限）
 describe('isShellResultDisplay', () => {
   it.each([
     { label: 'valid completed result', value: validResult, expected: true },

@@ -28,11 +28,22 @@ import { exec } from 'node:child_process';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 
+// 【補足】このファイルの役割: `/memory` コマンドで開く「メモリ概要」ダイアログ。
+// ここでいう「メモリ（memory）」は、エージェントに毎回読み込ませる指示ファイル
+// （例: ~/.qwen/QWEN.md のユーザーメモリ、プロジェクト直下の QWEN.md、git 管理外のローカルメモリ）と、
+// エージェントが自動で書き溜める自動メモリ（auto-memory）フォルダーのこと。
+// 呼び出し元: packages/harness/cli/src/ui/commands/memoryCommand.tsx が `<MemoryOverview>` を描画する。
+// 項目を選ぶと、ファイルなら外部エディターで開き（無ければ空ファイルを作る）、
+// フォルダーなら OS のファイルマネージャー（open / explorer / xdg-open）で開く。
+
+// 【補足】リスト 1 行分のデータ。SelectionListItem<T> の T（value の型）に OverviewEntry | null を指定している。
+// isHeader / headerLabel は見出し行用の任意プロパティ（`?:` は Java でいう null 許容のフィールドに近い）。
 interface MemoryOverviewItem extends SelectionListItem<OverviewEntry | null> {
   isHeader?: boolean;
   headerLabel?: string;
 }
 
+// 【補足】項目を選んだときの動作。'open-file' はエディターで開く、'open-folder' はファイルマネージャーで開く。
 type OverviewEntryAction = 'open-file' | 'open-folder';
 
 interface OverviewEntry {
@@ -47,6 +58,8 @@ interface MemoryOverviewProps {
   onClose: () => void;
 }
 
+// 【補足】macOS と Windows のファイルシステムは通常パスの大文字・小文字を区別しないため、
+// 比較前に小文字へそろえるかどうかの判定に使う。
 const caseInsensitive =
   process.platform === 'darwin' || process.platform === 'win32';
 
@@ -57,10 +70,14 @@ const normaliseForCompare = (p: string) => {
 
 const homeDir = process.env['HOME'] ?? '';
 
+// 【補足】path.relative() の結果が「..」で始まらず絶対パスでもなければ、基準ディレクトリの内側にあると判断する。
 function isRelativeInside(relativePath: string): boolean {
   return !relativePath.startsWith('..') && !path.isAbsolute(relativePath);
 }
 
+// 【補足】filePath が baseDir の内側なら baseDir からの相対パスを、外側なら null を返す。
+// 大文字・小文字を区別しない OS では、表記ゆれ（例: /Users/Foo と /users/foo）でも内側と判定できるよう、
+// 小文字化したパスでもう一度試す。
 function getRelativeInside(baseDir: string, filePath: string): string | null {
   const relative = path.relative(baseDir, filePath);
   if (relative === '' || isRelativeInside(relative)) return relative;
@@ -78,6 +95,9 @@ function getRelativeInside(baseDir: string, filePath: string): string | null {
   return null;
 }
 
+// 【補足】表示用パスのファイル名部分が preferredBasename と大文字・小文字違いで一致する場合、
+// ファイル名だけを preferredBasename の表記に差し替える（例: ./qwen.md → ./QWEN.md）。
+// 大文字・小文字を区別しない OS で、実際のファイル名ではなく設定上の正式名を見せるため【推測】。
 function withPreferredBasename(
   displayValue: string,
   preferredBasename?: string,
@@ -99,6 +119,7 @@ function withPreferredBasename(
   return path.join(dir, preferredBasename);
 }
 
+// 【補足】ホームディレクトリ配下の絶対パスを「~/...」の短い形に置き換える。
 function shortenHomePath(filePath: string): string {
   if (!path.isAbsolute(filePath)) return filePath;
   if (!homeDir) return filePath;
@@ -110,6 +131,8 @@ function shortenHomePath(filePath: string): string {
   return filePath;
 }
 
+// 【補足】画面に出すパス文字列を作る。baseDir（プロジェクトルート）の内側なら「./相対パス」、
+// そうでなければホーム配下を「~」に短縮した形にする。
 function displayPath(
   filePath: string,
   baseDir?: string,
@@ -125,6 +148,9 @@ function displayPath(
   return withPreferredBasename(shortenHomePath(filePath), preferredBasename);
 }
 
+// 【補足】シンボリックリンク（symlink）を辿った実体パスを返す。まずネイティブ実装の realpathSync.native を試し、
+// 失敗したら JS 実装の realpathSync、それも失敗したら元のパスをそのまま使う。
+// エディターにリンクではなく実体ファイルを開かせるため【推測】。
 function resolveEditorFilePath(filePath: string): string {
   try {
     return fs.realpathSync.native(filePath);
@@ -137,6 +163,12 @@ function resolveEditorFilePath(filePath: string): string {
   }
 }
 
+// 【補足】ダイアログに並べる項目を組み立てる。並び順は次のとおり:
+// 1. ユーザーメモリ（グローバル。無ければ「Not created yet」の項目を 1 件）
+// 2. プロジェクトメモリ（git 管理されるもの。無ければ同様に未作成の項目）
+// 3. ローカルメモリ（git 管理外の個人用。あるものだけ）
+// 4. 自動メモリが有効なら、スコープ（user / project など）ごとのフォルダー
+// 未作成の項目も filePath を持たせておき、選ぶとその場所に空ファイルを作って開けるようにしている。
 function buildItems(
   config: Config,
   autoMemoryEnabled: boolean,
@@ -259,10 +291,16 @@ export const MemoryOverview: React.FC<MemoryOverviewProps> = ({
   config,
   onClose,
 }) => {
+  // 【補足】Ink の useStdin から標準入力と raw モード切り替え関数を受け取る。
+  // 外部エディターを起動する間は Ink のキー入力処理を止める必要があり、openFileInEditor に渡して使う。
   const { stdin, setRawMode } = useStdin();
   const autoMemoryEnabled = config.isAutoMemoryEnabled();
   const cwd = config.storage.getProjectRoot();
   const [isGit, setIsGit] = useState(false);
+  // 【補足】git リポジトリかどうかは非同期に調べる（表示文言「Checked in at」か「Saved in」かの切り替えに使う）。
+  // active フラグは、結果が返る前にコンポーネントが消えたり cwd が変わったりしたとき、
+  // 古い結果で state を更新しないためのもの。useEffect が返す関数はクリーンアップ（後始末）で、
+  // 次の実行前やアンマウント時に呼ばれる。
   useEffect(() => {
     let active = true;
     setIsGit(false);
@@ -292,6 +330,7 @@ export const MemoryOverview: React.FC<MemoryOverviewProps> = ({
               : platform === 'win32'
                 ? 'explorer'
                 : 'xdg-open';
+          // 【補足】exec は子プロセスを起動するだけで完了を待たない（結果のコールバックも渡していない）。
           exec(`${cmd} "${value.filePath}"`);
           onClose();
           return;
@@ -331,11 +370,14 @@ export const MemoryOverview: React.FC<MemoryOverviewProps> = ({
     [stdin, setRawMode, onClose],
   );
 
+  // 【補足】ダイアログのフッターに「Enter で選択」のヒントを追加する。order は並び順の目安。
   const extraHints = useMemo<ShortcutHint[]>(
     () => [{ label: SHORTCUT_HINTS.SELECT, order: 30 }],
     [],
   );
 
+  // 【補足】タブは使わないので tabs は空配列。リスト部分は BaseSelectionList に任せ、
+  // renderItem で各項目を「太字のラベル＋その下に灰色の詳細」の 2 行で描画する。
   return (
     <BaseTabDialog
       title="Memory"

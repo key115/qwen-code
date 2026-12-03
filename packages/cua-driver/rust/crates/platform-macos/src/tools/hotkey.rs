@@ -15,6 +15,17 @@ use crate::window_change_detector::WindowChangeDetector;
 
 use super::ToolState;
 
+// 【補足】このファイルの役割: MCP ツール `hotkey`（キーの組み合わせ送信。例: cmd+c）の macOS 実装。
+// AI エージェントが「コピー」「保存」などのショートカットを、対象アプリのウィンドウに送るために使う。
+// 送信経路は delivery_mode で切り替わる:
+// - background（既定）: ウィンドウを前面に出さず、PID 宛てにキーイベントを送る（ユーザーの作業を邪魔しない）。
+// - foreground: 対象ウィンドウを一時的に前面に出して HID（実キーボード相当）で送り、終わったら元に戻す。
+// - scope=desktop: pid/window_id なしで最前面アプリにグローバルに送る。
+// 関連: menu_equivalent.rs（背景ではメニューショートカットが効かない問題の代替経路）、
+// input/keyboard.rs（実際のキーイベント生成）、tools/mod.rs（登録と gate_background_window_action 等の共通処理）。
+//
+// 【補足】ToolState は複数ツールで共有する状態（要素キャッシュ等）。Arc は参照カウント付き共有ポインタで、
+// 複数スレッドから同じ値を安全に共有するために使う（Java ではオブジェクト参照の共有に相当）。
 pub struct HotkeyTool {
     state: Arc<ToolState>,
 }
@@ -110,6 +121,8 @@ fn is_modifier(k: &str) -> bool {
     )
 }
 
+// 【補足】keys 配列を（基本キー, 修飾キー列）に分ける。基本キー（修飾キー以外）がちょうど 1 つでなければエラー。
+// 例: ["cmd", "shift", "o"] → ("o", ["cmd", "shift"])。`partition` は条件で 2 つの Vec に振り分ける。
 fn split_hotkey(keys: &[String]) -> Result<(String, Vec<String>), &'static str> {
     let (modifiers, base_keys): (Vec<_>, Vec<_>) =
         keys.iter().cloned().partition(|key| is_modifier(key));
@@ -119,9 +132,12 @@ fn split_hotkey(keys: &[String]) -> Result<(String, Vec<String>), &'static str> 
     Ok((base_keys[0].clone(), modifiers))
 }
 
+// 【補足】要素（element_index 指定時）にフォーカスを移してから送信するまでの待ち上限と確認間隔。
 const HOTKEY_FOCUS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 const HOTKEY_FOCUS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
+// 【補足】AX 要素にフォーカスを設定し、本当にフォーカスされたか読み戻して確認するまで最大 200ms 繰り返す。
+// 確認せずに送ると、キー入力が別のコントロールに届いてしまう恐れがあるため。
 fn focus_hotkey_element(pid: i32, element_ptr: usize) -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + HOTKEY_FOCUS_TIMEOUT;
     loop {
@@ -136,6 +152,9 @@ fn focus_hotkey_element(pid: i32, element_ptr: usize) -> anyhow::Result<()> {
     }
 }
 
+// 【補足】対象が「画面共有（Screen Sharing）」アプリで修飾キー付きの場合、foreground + window_id 以外は拒否する。
+// 画面共有はバックグラウンドの PID 宛てイベントから修飾キーの状態を転送しないため、cmd+c が単なる c として
+// リモート側に届くような誤操作を防ぐ（安全側に倒す = fail closed）。拒否しない場合は None。
 fn screen_sharing_modifier_delivery_error(
     is_screen_sharing: bool,
     has_modifiers: bool,
@@ -169,6 +188,14 @@ impl Tool for HotkeyTool {
         def()
     }
 
+    // 【補足】ツール本体。大まかな流れ:
+    // 1. scope=desktop なら最前面アプリへグローバル送信して終了。
+    // 2. pid・keys を検証し、element_index/element_token/snapshot_id から対象要素を解決する。
+    // 3. 画面共有の安全チェック、背景送信時の配送先検証（gate_background_window_action）。
+    // 4. 背景かつネイティブアプリなら、メニューショートカットに該当するか調べ、該当すればメニューを直接実行。
+    // 5. Web コンテンツ要素や x,y 指定なら、ピクセルクリックでフォーカスを確立。
+    // 6. フォーカス変化を抑制しつつ（focus_guard）、foreground/background の経路でキーを送る。
+    // 7. ウィンドウ変化を観測し、結果（効果は確認不能 = unverifiable）を返す。
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         if args.opt_str("scope").as_deref() == Some("desktop")
@@ -322,6 +349,9 @@ impl Tool for HotkeyTool {
             None
         };
 
+        // 【補足】背景送信・要素/座標指定なし・対象が最前面でない場合だけ、メニューショートカット代替経路を試す。
+        // save は「cmd+s 単独」かを示し、menu_equivalent::run で Apple Events 保存に切り替えるのに使う。
+        // ブラウザや Electron は独自にショートカットを処理するので native=false として除外する。
         if !fg && px.is_none() && element_ptr.is_none() && apps::frontmost_pid() != Some(pid) {
             if let (Some(wid), Some(combo)) = (
                 window_id,
@@ -457,6 +487,9 @@ impl Tool for HotkeyTool {
             WindowChangeDetector::snapshot(prior_front)
         };
 
+        // 【補足】with_focus_suppressed は、送信中に対象アプリが勝手に前面に出る（フォーカスを奪う）のを
+        // 監視・抑制するラッパー。foreground 経路では自分で前面化するので抑制対象 pid を None にしている。
+        // match のタプル (fg, coordinate_focus, window_id, element_ptr) で送信経路を選ぶ。
         let result = focus_guard::with_focus_suppressed(
             if foreground { None } else { Some(pid) },
             prior_front,
@@ -574,6 +607,7 @@ impl Tool for HotkeyTool {
     }
 }
 
+// 【補足】x と y は両方指定するか両方省略すること、要素指定（element_index）と座標指定は同時に使えないことを検証する。
 fn validate_target_coordinates(
     x: Option<f64>,
     y: Option<f64>,
@@ -592,6 +626,8 @@ fn validate_target_coordinates(
 mod tests {
     use super::*;
 
+    // 【補足】テスト: cmd の別名（command/meta/super、大文字含む）が修飾キーとして扱われること、
+    // 基本キーが 0 個・2 個以上・未知の語（typo）を含む場合は拒否されることを確認する。
     #[test]
     fn hotkey_aliases_preserve_command_and_reject_extra_base_keys() {
         for modifier in ["cmd", "command", "meta", "super", "Meta"] {
@@ -605,6 +641,7 @@ mod tests {
         }
     }
 
+    // 【補足】テスト: 入力スキーマに element_index / element_token / snapshot_id があること（AX 要素指定に対応していること）。
     #[test]
     fn hotkey_contract_accepts_snapshot_bound_ax_targets() {
         let properties = def().input_schema["properties"]
@@ -615,6 +652,7 @@ mod tests {
         }
     }
 
+    // 【補足】テスト: validate_target_coordinates の組み合わせ規則（x/y は対で、要素指定とは排他）を網羅的に確認する。
     #[test]
     fn hotkey_target_coordinates_are_paired_and_exclusive_with_elements() {
         assert!(validate_target_coordinates(Some(1.0), None, false).is_err());
@@ -625,6 +663,8 @@ mod tests {
         assert!(validate_target_coordinates(Some(1.0), Some(2.0), false).is_ok());
     }
 
+    // 【補足】テスト: 画面共有アプリへの修飾キー付き送信は foreground + window_id が揃わない限り拒否され、
+    // 構造化エラーに推奨エスカレーション（foreground と window_id）が入ること。揃えば/対象外なら None。
     #[test]
     fn screen_sharing_modifier_hotkeys_fail_closed_without_foreground_window() {
         for (foreground, window_id) in [(false, None), (false, Some(7)), (true, None)] {

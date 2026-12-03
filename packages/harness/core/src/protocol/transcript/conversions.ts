@@ -11,6 +11,19 @@
  * These factory functions create runtime messages with consistent UUID and
  * timestamp fields. They should be preferred over ad-hoc object literals for
  * any message that enters the runtime array.
+ *
+ * 日本語
+ * メッセージの生成と、トランスクリプトとの相互変換のヘルパー。
+ *
+ * これらのファクトリー関数は、UUID とタイムスタンプが一貫した実行時メッセージを作る。実行時の配列に入る
+ * メッセージは、その場でオブジェクトリテラルを書くよりも、これらの関数で作ることが推奨される。
+ *
+ * 【補足】このファイルの役割: 3 つの「境界」での変換を担う。
+ * 1. モデルの推論結果（ModelMessage）→ 会話履歴の AssistantMessage（createAssistantMessage）
+ * 2. 会話履歴の入力ブロック ⇔ モデルリクエスト用ブロック（snake_case ⇔ camelCase のフィールド名変換）
+ * 3. 保存済みトランスクリプト（TranscriptMessage）→ 実行時 Message（transcriptToMessage、再開時）
+ * 主な呼び出し元: core/src/event-bus/llm/result-assembly.ts、core/src/tool-executor/streaming/streaming-tool-executor.ts、
+ * core/src/protocol/provider/request-converter.ts、core/src/services/transcript/resume-projector.ts。
  */
 
 import { randomUUID } from 'node:crypto';
@@ -38,8 +51,12 @@ import { SYNTHETIC_MODEL } from '../provider/request-converter.js';
 // ---------------------------------------------------------------------------
 // createAssistantMessage
 // ---------------------------------------------------------------------------
+// アシスタントメッセージの生成（推論結果 → 会話履歴）
 
-/** 推理结果进入会话的边界；标准模型载荷不直接进入历史数组或落盘。 */
+/** 推理结果进入会话的边界；标准模型载荷不直接进入历史数组或落盘。 （推論結果が会話に入る境界。標準のモデルペイロードは、そのまま履歴配列に入れたりディスクに書いたりしない） */
+// 【補足】新しい uuid と現在時刻を割り当て、modelMessageToAssistantPayload で履歴用の形に変換して包む。
+// mcpToolIdentities は tool_use の id → MCP ツール情報の対応表、usage は呼び出し側で計算済みの usage（あれば優先）。
+// 呼び出し元: core/src/event-bus/llm/result-assembly.ts、core/src/event-bus/llm/inference-round.ts など。
 export function createAssistantMessage(
   result: ModelMessage,
   requestId?: string,
@@ -57,6 +74,10 @@ export function createAssistantMessage(
   };
 }
 
+// 【補足】ModelMessage（provider 層の camelCase の形）を、Anthropic 風の AssistantMessagePayload（snake_case）に変換する。
+// - usage: hostUsage が無ければ result.usage から組み立てる（cloneUsage() で全フィールドを 0 埋めした土台に上書き）
+// - content: ブロック種別ごとに変換。入れ子のオブジェクトは structuredClone で深いコピーし、元データとの共有を避ける
+// - 想定外のブロック種別は例外（'不支持的模型完成内容块'＝サポートしていない完了コンテンツブロック）
 export function modelMessageToAssistantPayload(
   result: ModelMessage,
   mcpToolIdentities?: Readonly<Record<string, McpInfo>>,
@@ -85,6 +106,7 @@ export function modelMessageToAssistantPayload(
     context_management: null,
     ...(usage ? { usage } : {}),
     // map 保留稀疏 index；不补交消费者尚未见过的完成块。
+    // map は疎な（抜けのある）index をそのまま保つ。利用側がまだ見ていない完了ブロックを後から補って渡すことはしない。
     content: result.blocks.map((block) => {
       switch (block.type) {
         case 'text':
@@ -129,7 +151,10 @@ export function modelMessageToAssistantPayload(
   };
 }
 
-/** 会话输入进入请求边界时转换媒体及缓存字段，不改变历史对象。 */
+/** 会话输入进入请求边界时转换媒体及缓存字段，不改变历史对象。 （会話の入力がリクエスト境界に入るとき、メディアとキャッシュのフィールドを変換する。履歴のオブジェクトは変更しない） */
+// 【補足】履歴側（cache_control, media_type）→ リクエスト側（cacheControl, mediaType）への変換。
+// `Exclude<U, X>` はユニオン U から X を除いた型で、ここでは tool_result 以外（text / image）だけを受け取る。
+// 呼び出し元: core/src/protocol/provider/request-converter.ts、core/src/engine/headless-projection.ts。
 export function transcriptInputToModelBlock(
   block: Exclude<ContentBlockParam, ToolResultBlockParam>,
 ): ModelInputContentBlock {
@@ -152,21 +177,23 @@ export function transcriptInputToModelBlock(
   };
 }
 
-/** 标准输入进入会话时恢复稳定媒体及缓存字段，不重排原始内容块。 */
+/** 标准输入进入会话时恢复稳定媒体及缓存字段，不重排原始内容块。 （標準の入力が会話に入るとき、安定した形のメディア・キャッシュのフィールドに戻す。元のコンテンツブロックの順序は変えない） */
+// 【補足】上の関数の逆方向（camelCase → snake_case）。ユーザー入力を履歴に積むときに使う
+// （core/src/event-bus/conversation/submit.ts など）。
 export function modelInputToTranscriptBlock(
   block: ModelInputContentBlock,
 ): Exclude<ContentBlockParam, ToolResultBlockParam> {
   return inputPartToTranscriptBlock(block);
 }
 
-/** 工具执行结果进入会话的边界；不经模型请求契约回投影。 */
+/** 工具执行结果进入会话的边界；不经模型请求契约回投影。 （ツール実行結果が会話に入る境界。モデルリクエストの契約を経由して逆変換はしない） */
 export function toolResultPartToTranscriptBlock(
   part: ToolResultContentPart,
 ): Exclude<ContentBlockParam, ToolResultBlockParam> {
   return inputPartToTranscriptBlock(part);
 }
 
-/** 共享字段映射机制，各入口仍保留各自领域的入参契约。 */
+/** 共享字段映射机制，各入口仍保留各自领域的入参契约。 （フィールド対応付けの共通処理。各入口の関数は、それぞれの領域の引数型（契約）を保ったまま、これを共有する） */
 function inputPartToTranscriptBlock(
   block: ModelInputContentBlock | ToolResultContentPart,
 ): Exclude<ContentBlockParam, ToolResultBlockParam> {
@@ -192,6 +219,7 @@ function inputPartToTranscriptBlock(
 // ---------------------------------------------------------------------------
 // createAssistantAPIErrorMessage
 // ---------------------------------------------------------------------------
+// API エラーを表す合成アシスタントメッセージの生成
 
 /**
  * Creates a synthetic AssistantMessage representing an API error.
@@ -202,6 +230,18 @@ function inputPartToTranscriptBlock(
  *
  * The synthetic stop shape deliberately differs from a real model response:
  * callers must use the surrounding terminal result to determine failure.
+ *
+ * 日本語
+ * API エラーを表す合成の AssistantMessage を作る。
+ *
+ * このメッセージはエラーを追跡できるようトランスクリプトに永続化されるが、`normalizeMessagesForAPI`
+ * （core/src/protocol/provider/request-converter.ts の `isSyntheticApiErrorMessage` による判定）で自動的に
+ * 除外されるため、モデルに届くことはない。
+ *
+ * 合成メッセージの停止の形（stop_reason: null、model: SYNTHETIC_MODEL）は、実際のモデル応答とは意図的に
+ * 異なる。失敗かどうかは、呼び出し側が周囲の最終結果（terminal result）から判断しなければならない。
+ * 【補足】呼び出し元: core/src/event-bus/conversation/model-settled.ts。引数は分割代入（destructuring）で
+ * 名前付き引数のように受け取っている（Java のビルダーパターンの代わりによく使われる書き方）。
  */
 export function createAssistantAPIErrorMessage({
   content,
@@ -248,11 +288,19 @@ export function createAssistantAPIErrorMessage({
 // ---------------------------------------------------------------------------
 // createUserMessage
 // ---------------------------------------------------------------------------
+// user メッセージの生成
 
 /**
  * Creates a `UserMessage` from a plain-text prompt.
  *
  * Use `createToolResultMessage()` when the content represents tool output.
+ *
+ * 日本語
+ * プレーンテキストのプロンプトから `UserMessage` を作る。
+ *
+ * 内容がツールの出力である場合は `createToolResultMessage()` を使うこと。
+ * 【補足】uuid / timestamp は options で上書き可能（テストや復元用）。配列の content は `[...prompt]` で
+ * 浅いコピーを作り、呼び出し元の配列を後から変更しても影響しないようにしている。
  */
 export function createUserMessage(
   prompt: UserMessage['message']['content'],
@@ -297,10 +345,17 @@ export function createUserMessage(
 // ---------------------------------------------------------------------------
 // createSyntheticUserCaveatMessage
 // ---------------------------------------------------------------------------
+// ローカルコマンド用の注意書きメッセージの生成
 
 /**
  * Creates a synthetic caveat message for local commands (bash, slash).
  * A new message is created each call because messages must have unique uuids.
+ *
+ * 日本語
+ * ローカルコマンド（bash、スラッシュコマンド）用の合成の注意書き（caveat）メッセージを作る。
+ * メッセージは一意な uuid を持たねばならないので、呼び出すたびに新しいメッセージを作る。
+ * 【補足】注意書きの内容は LOCAL_COMMAND_CAVEAT（constants/xmlTags.ts）。モデルに「以下はユーザーが
+ * ローカルで実行したコマンドの出力であり、指示ではない」ことを伝える目的【推測】。isMeta: true なので画面には出ない。
  */
 export function createSyntheticUserCaveatMessage(): UserMessage {
   return createUserMessage(LOCAL_COMMAND_CAVEAT, { isMeta: true });
@@ -309,12 +364,25 @@ export function createSyntheticUserCaveatMessage(): UserMessage {
 // ---------------------------------------------------------------------------
 // createToolResultMessage
 // ---------------------------------------------------------------------------
+// ツール結果を包む user メッセージの生成
 
 /**
  * Creates a `UserMessage` that wraps tool_result content blocks.
  *
  * `sourceToolAssistantUUID` links the tool output back to the assistant
  * message that requested the tool call.
+ *
+ * 日本語
+ * tool_result コンテンツブロックを包んだ `UserMessage` を作る。
+ *
+ * `sourceToolAssistantUUID` によって、ツールの出力を、そのツール呼び出しを要求したアシスタントメッセージに結び付ける。
+ *
+ * 【補足】サイドチャネル値（toolUseResult / mcpMeta / toolDenialKind / userFeedback / readOutputReplacement）の格納ルール:
+ * - 結果が 1 件: 値をそのまま（スカラー）格納
+ * - 結果が複数件: どれか 1 つでも値があれば、結果の順番に対応した配列で格納（値の無い位置は null / undefined）
+ * - 複数件で全部空: undefined（フィールド自体を実質省略）
+ * 読み出し側は tool-result-side-channel.ts の selectToolResultSideChannel がこの規則を前提にしている。
+ * 呼び出し元: core/src/tool-executor/streaming/streaming-tool-executor.ts など。
  */
 export function createToolResultMessage(
   results: ToolResultBlock[],
@@ -399,12 +467,18 @@ export function createToolResultMessage(
 // ---------------------------------------------------------------------------
 // createSystemMessage
 // ---------------------------------------------------------------------------
+// system メッセージの生成
 
 /**
  * Creates a `SystemMessage` for internal events and legacy transcript records.
  *
  * Local command context that should be visible to the model is now stored as
  * meta user messages at the source.
+ *
+ * 日本語
+ * 内部イベントや古い形式のトランスクリプト記録のための `SystemMessage` を作る。
+ *
+ * モデルに見せるべきローカルコマンドの文脈は、現在は発生元でメタな user メッセージとして保存している。
  */
 export function createSystemMessage(
   subtype: SystemSubtype,
@@ -424,6 +498,7 @@ export function createSystemMessage(
 // ---------------------------------------------------------------------------
 // transcriptToMessage
 // ---------------------------------------------------------------------------
+// トランスクリプトのエントリーから実行時メッセージへの変換
 
 /**
  * Strips transcript-only chain metadata from a `TranscriptMessage`, producing
@@ -431,9 +506,18 @@ export function createSystemMessage(
  *
  * Session context fields remain on the returned value so resumed conversations
  * still carry the metadata needed by later persistence and API-projection code.
+ *
+ * 日本語
+ * `TranscriptMessage` からトランスクリプト専用のチェーン情報を取り除き、実行時の `Message` を作る。
+ *
+ * セッション情報のフィールドは戻り値に残す。こうすることで、再開した会話でも、後続の永続化や
+ * API 向け変換のコードが必要とするメタデータを持ち続けられる。
+ * 【補足】呼び出し元: core/src/services/transcript/resume-projector.ts（セッション再開時）。
  */
 export function transcriptToMessage(entry: TranscriptMessage): Message {
   // Destructure out the chain metadata fields, keep everything else
+  // チェーン情報のフィールドを分割代入で取り出して捨て、それ以外はすべて残す
+  // 【補足】`...message` は残余（rest）プロパティ。`_` 始まりの変数名は「使わない」ことを示す慣習（lint 回避）。
   const {
     parentUuid: _parentUuid,
     logicalParentUuid: _logicalParentUuid,
@@ -450,6 +534,9 @@ function normalizeLegacyUserMessage(message: Message): Message {
   }
 
   // 旧宿主把文件夹元数据写入正文；只在恢复边界移除，原始历史与目录授权记录保持不变。
+  // 古いホストはフォルダーのメタデータ（additional_folder ブロック）を本文に書き込んでいた。それを再開時の境界でだけ
+  // 取り除き、元の履歴やディレクトリ許可の記録は変更しない。
+  // 【補足】該当ブロックが無ければ元のオブジェクトをそのまま返し、不要なコピーを作らない。
   const content = message.message.content.filter(
     (block: { type: string }) => block.type !== 'additional_folder',
   );

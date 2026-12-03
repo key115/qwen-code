@@ -34,6 +34,19 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: RuntimeBrokerService の「永続（durable）プロビジョニング」と障害復旧の振る舞いを
+// 網羅的に検証する単体テスト（H2 インメモリ DB を MySQL 互換モードで使用）。
+// 前提となる用語:
+//   - バインディング（binding）: Harness と Runtime（エージェント実行環境）の紐付けを DB に記録したもの。
+//     状態は PROVISIONING → READY →（LOST / RECOVERY_BLOCKED / RELEASED）と遷移し、作り直すたびに世代（generation）が増える。
+//   - reconcile: Broker の再起動後などに、プロビジョナーへ「その Runtime は今どうなっているか」を問い合わせること。
+//     結果は READY / STARTING / UNKNOWN / CONFLICT / NOT_FOUND のいずれか。
+//   - attestation: Runtime 自身に識別情報（Runtime ID・リース・エポック・スコープ等）を証明させること。
+//   - 操作権（operation claim）: 1 つのバインディングを同時に操作できる Broker を 1 つに限る期限付きロック。
+//     バックグラウンドの更新スレッド（qwen-runtime-broker-lease-renewal）が定期的に延長する。
+// 基本パターン: broker-one で warm/acquire して DB に記録を残す → try-with-resources で閉じる（= プロセス終了を模擬）
+// → 振る舞いを変えたテスト用プロビジョナー/トランスポートで broker-two を起動し、復旧時の判断を確かめる。
+// 共通する設計方針は「確証がなければ推測で作り直さない（fail closed）」「古い結果で新しい記録を上書きしない」。
 class DurableRuntimeRecoveryTest {
     private static final RuntimeScope SCOPE = new RuntimeScope("tenant",
             "workspace", "generation", "/workspace", "capability",
@@ -42,6 +55,10 @@ class DurableRuntimeRecoveryTest {
             new RuntimeResourceHandle("test-scheduler", 1,
                     Map.of("resourceId", "runtime-resource"));
 
+    // 【補足】Broker 再起動後（broker-two）、DB 上は READY のバインディングでも、すぐには使わず
+// 「reconcile（プロビジョナーに実体の状態を問い合わせる）」と「attestation（Runtime 自身に識別情報を
+// 証明させる）」が済むまで acquire を待たせることを確認する。新規作成（ensures）や transport.acquire は
+// 実体検証が完了するまで 0 回のまま。完了後は元のリース（ID・インスタンス・エポック）を引き継ぐ。
     @Test
     void restoredReadyBindingWaitsForReconcileAndAttestation()
             throws Exception {
@@ -90,6 +107,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】実体の状態が UNKNOWN（分からない）と観測された場合、推測でリソースを
+// 作り直したり置き換えたりせず、READY の記録・ハンドルをそのまま残し、操作権も手放すことを確認する。
     @Test
     void unknownObservationNeverCreatesOrReplacesAReadyResource()
             throws Exception {
@@ -134,6 +153,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】UNKNOWN が続くと reconcile は期限切れ（runtime_broker_reconcile_timeout）に
+// なるが、操作権は解放されるので、別の Broker（broker-three）が後から正常に復旧を再開できることを確認する。
     @Test
     void unknownObservationTimesOutAndAnewRequestCanResume()
             throws Exception {
@@ -176,6 +197,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】応答が返らない reconcile（reconcileGate が未完了）も操作期限で打ち切られること、
+// その後に遅れて届いた結果が後続の Broker の復旧を妨げないことを確認する。
     @Test
     void anInFlightReconcileIsBoundedByTheOperationDeadline()
             throws Exception {
@@ -221,6 +244,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】期限切れ後に遅れて完了した attestation が、バインディングの
+// attestationGeneration や状態を書き換えないこと（古い結果による上書きの防止）を確認する。
     @Test
     void lateAttestationCannotOverwriteARestoredReadyBinding()
             throws Exception {
@@ -266,6 +291,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】attestation で別の Runtime ID が返った（なりすまし・取り違えの疑い）場合、
+// バインディングを RECOVERY_BLOCKED にして自動復旧を止め、プロビジョナーにはリースの解放を 1 回依頼することを確認する。
     @Test
     void attestationMismatchMarksTheBindingRecoveryBlocked()
             throws Exception {
@@ -288,6 +315,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】同じ Broker で warm が同時に 2 回来ても、reconcile は 1 回だけ実行され
+// （single-flight: 実行中の処理に相乗りする）、両者が同じバインディング・世代を受け取ることを確認する。
     @Test
     void concurrentRestoredWarmReconcilesOnce() throws Exception {
         Fixture fixture = new Fixture();
@@ -331,6 +360,9 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】永続化された識別情報（Runtime ID・リース ID・エポック・リソースハンドル・
+// インカネーション・スコープ・プロビジョン要求 ID）のどれか 1 つでも観測結果や attestation と食い違えば、
+// 復旧を RECOVERY_BLOCKED で止めることを、項目ごとに確認する。実際の判定は下のヘルパーで行う。
     @Test
     void persistedIdentityMismatchesBlockRecovery() throws Exception {
         assertIdentityMismatchBlocksRecovery(
@@ -396,6 +428,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】ensureResource を実装していない（インターフェースの既定実装のままの）
+// プロビジョナーでは、推測で進めず安全側に失敗し（fail closed）、バインディングを RECOVERY_BLOCKED にすることを確認する。
     @Test
     void defaultEnsureResourceFailsClosedForADurableKind() throws Exception {
         AtomicInteger bindingIds = new AtomicInteger();
@@ -419,6 +453,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】reconcile が既定実装のままのプロビジョナーでは、状態を推測せず待ち続けて期限切れになり、
+// READY の記録はそのまま残すことを確認する。
     @Test
     void defaultReconcileWaitsInsteadOfGuessing() throws Exception {
         Fixture fixture = new Fixture();
@@ -450,6 +486,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】attest を実装していないトランスポート（BareTransport）で永続プロビジョニングを
+// 行うと、再試行不可の runtime_broker_attestation_unavailable で失敗し、RECOVERY_BLOCKED になることを確認する。
     @Test
     void defaultAttestFailsClosedForDurableProvisioning() throws Exception {
         AtomicInteger bindingIds = new AtomicInteger();
@@ -473,6 +511,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】再試行不可の attestation 失敗（識別情報の衝突）で RECOVERY_BLOCKED になり、
+// 以後の warm では attestation を再実行しない（attestations が 1 回のまま）ことを確認する。
     @Test
     void nonRetryableAttestationFailureBlocksRecovery() throws Exception {
         Fixture fixture = new Fixture();
@@ -505,6 +545,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】流量制限（throttle）のように識別情報の証拠を伴わない失敗では、RECOVERY_BLOCKED に
+// せず READY のまま待機し、後から別の Broker が正常に引き継げることを確認する。
     @Test
     void aTransientAttestationFailureDoesNotBlockRecovery() throws Exception {
         Fixture fixture = new Fixture();
@@ -556,6 +598,9 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】Broker が acquire/release の途中で落ちて ACQUIRING / RELEASING のまま残った
+// Session も「まだ動いている可能性がある」とみなし、Runtime 停止の証拠がない限り release で勝手に片付けず、
+// 新しいリソースも作らない（ensures == 0）ことを確認する。
     @Test
     void sessionsLeftAcquiringOrReleasingStillNeedStopProof()
             throws Exception {
@@ -607,6 +652,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】再起動後の Broker は、Runtime が消えたと証明できない限り、ローカルの記録だけで
+// Session を RELEASED にしない（runtime_reconciliation_required を返す）ことを確認する。
     @Test
     void releaseDoesNotSettleLocallyWhileTheRuntimeIsNotProvenGone()
             throws Exception {
@@ -639,6 +686,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】CONFLICT（別のリソースが見つかった）という観測では、信頼できない新しいハンドルで
+// 上書きせず、最後に信頼したハンドルを保持したまま RECOVERY_BLOCKED にすることを確認する。
     @Test
     void conflictObservationRetainsTheLastTrustedResourceHandle()
             throws Exception {
@@ -673,6 +722,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】再試行不可の ensureResource 失敗で無限ループせず、1 回で RECOVERY_BLOCKED に
+// なることを確認する。
     @Test
     void nonRetryableEnsureFailureDoesNotLoopForever() throws Exception {
         Fixture fixture = new Fixture();
@@ -693,6 +744,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】provision の一時的な失敗では、確保済みのリソースハンドルを PROVISIONING 状態で
+// 保持し、次の warm で同じバインディング・同じ世代のまま再利用（knownHandle として渡す）することを確認する。
     @Test
     void retryableProvisionFailureKeepsTheEnsuredResource()
             throws Exception {
@@ -727,6 +780,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】claimOperation が同期的に例外を投げても single-flight の状態が壊れず
+// （失敗したまま固まらず）、次の warm で正常に reconcile できることを確認する。
     @Test
     void synchronousReconcileFailureDoesNotPoisonSingleFlight()
             throws Exception {
@@ -757,6 +812,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】STARTING（起動中）の観測では、操作期限までバックオフしながら reconcile を
+// 再試行し続けることを確認する。
     @Test
     void startingObservationRetriesUntilTheOperationDeadline()
             throws Exception {
@@ -796,6 +853,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】再試行可能な reconcile 失敗が続いても期限切れで終わるだけで、RECOVERY_BLOCKED には
+// しない（後から復旧できる余地を残す）ことを確認する。
     @Test
     void retryableReconcileFailureTimesOutWithoutBlockingRecovery()
             throws Exception {
@@ -830,6 +889,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】再試行不可の reconcile 失敗（識別情報の衝突）は runtime_broker_recovery_failed とし、
+// RECOVERY_BLOCKED にすることを確認する。
     @Test
     void nonRetryableReconcileFailureBlocksRecovery() throws Exception {
         Fixture fixture = new Fixture();
@@ -861,6 +922,9 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】ensureResource の結果があいまい（作られたかどうか分からない一時的失敗）な場合、
+// その世代を固定（pin）して RECOVERY_BLOCKED にし、後から新しいバインディング（binding-2）を作って
+// リソースを二重に確保しないことを確認する。
     @Test
     void ambiguousEnsureFailurePinsTheGeneration()
             throws Exception {
@@ -887,6 +951,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】ensureResource が返ってこない場合も操作期限で打ち切られ、操作権を手放すこと、
+// さらに期限後に遅れて届いた結果で状態が進まないことを確認する。
     @Test
     void parkedProvisionIsBoundedByTheOperationDeadline() throws Exception {
         Fixture fixture = new Fixture();
@@ -922,6 +988,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】Session が RELEASED でも、その世代に未完了のツール実行が 1 つでも残っていれば、
+// Runtime 消失（NOT_FOUND）後もその世代を LOST のまま固定し、新しい世代を作らないことを確認する。
     @Test
     void activeExecutionAloneKeepsALostGenerationPinned() throws Exception {
         Fixture fixture = new Fixture();
@@ -968,6 +1036,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】消失証拠（JOURNAL_LOST）と書き込み停止証拠（WRITERS_STOPPED）が揃った
+// アイドルなバインディングに warm が同時に 2 回来ても、回収（reclaim）して世代 2 を作るのは 1 回だけであることを確認する。
     @Test
     void concurrentWarmOnAnIdleLostBindingReclaimsOnce() throws Exception {
         Fixture fixture = new Fixture();
@@ -1006,6 +1076,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】LOST 分岐（消失処理）の最中にバックグラウンドの操作権更新（renewal tick）が
+// 割り込んでも、行バージョンの競合で失敗せず回収を完了できることを確認する。
     @Test
     void lostBranchSurvivesAnInFlightRenewalTick() throws Exception {
         Fixture fixture = new Fixture();
@@ -1057,6 +1129,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】LOST 分岐が証拠を書き込む前に操作権を更新（行を読み直す）し、古い findById の結果で
+// CAS（compare-and-set: 期待値が一致した場合だけ更新）して失敗しないことを確認する。
     @Test
     void lostBranchRenewsBeforeItsEvidenceWrite() throws Exception {
         Fixture fixture = new Fixture();
@@ -1106,6 +1180,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】消失の確認に時間がかかって reconcile の期限を超えても、引き継ぎ時に新しい期限が
+// 設定され、回収を最後までやり遂げられることを確認する。
     @Test
     void lostBranchReclaimsBeyondTheReconcileDeadline() throws Exception {
         Fixture fixture = new Fixture();
@@ -1245,6 +1321,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】close() の後ろに並んでいた更新 tick が、停止フラグを見て操作権を更新しない
+// （閉じた後に操作権を延命しない）ことを確認する。
     @Test
     void stoppedFlagRetractsATickQueuedBehindClose() throws Exception {
         Fixture fixture = new Fixture();
@@ -1258,6 +1336,12 @@ class DurableRuntimeRecoveryTest {
         // monitor; the write then fails, and persistResourceHandle calls
         // close() reentrantly. The queued tick must see the stopped flag
         // and never call renewOperation — without the flag it renews here.
+        //
+        // 日本語
+        // persistResourceHandle の書き込みは、3 秒のリースのうち 2.5 秒間、更新用モニター（renewal monitor）を
+        // 保持する。そのため 1 秒時点で発行された tick はモニター待ちの列に並ぶ。その後書き込みが失敗し、
+        // persistResourceHandle は close() を再入的に呼ぶ。列に並んでいた tick は停止フラグを見て
+        // renewOperation を呼んではならない。フラグがなければ、ここで更新してしまう。
         bindings.holdResourceHandleCasMillis = 2500;
         try (RuntimeBrokerService service = new RuntimeBrokerService(
                 ignored -> CompletableFuture.completedFuture(SCOPE),
@@ -1274,6 +1358,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】操作権が失効して別の Broker（broker-two）が引き継いだ後、元の Broker の遅れた
+// ensureResource の結果が、新しい所有者の記録（ハンドル・操作世代）を上書きしないことを確認する。
     @Test
     void lateEnsureResultCannotOverwriteANewOperationOwner()
             throws Exception {
@@ -1319,6 +1405,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】消失と停止の両方の証拠が揃えば、新しいバインディング（世代 2）を作って READY に
+// できることを確認する（逆に言えば、証拠が欠けると新世代は作れない）。
     @Test
     void lossAndStopEvidencePermitANewGeneration()
             throws Exception {
@@ -1356,6 +1444,9 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】確定的な消失（NOT_FOUND）でも、アクティブな Session や実行が残っている間は
+// LOST のまま固定し release も拒否する。実行をキャンセルし、停止の証拠が揃ってから初めて Session を
+// 解放して世代 2 を作れる、という一連の流れを確認する。
     @Test
     void authoritativeLossStaysBlockedWithAnActiveRuntimeSession()
             throws Exception {
@@ -1422,6 +1513,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】メモリ上にキャッシュされた Session の release でも DB 上の消失状態を尊重し、
+// 復旧（RELEASED）が完了した後は Runtime に問い合わせず（transport.releases == 0）成功を返すことを確認する。
     @Test
     void cachedReleaseHonorsLossAndAcknowledgesCompletedRecovery() {
         Fixture fixture = new Fixture();
@@ -1536,6 +1629,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】キャンセル要求を永続化した直後に Broker が落ちた場合、交代した Broker は
+// Session を引き継ぐ（acquire）までは Runtime にキャンセルを送らず、引き継ぎ後に 1 回だけ送って結果を確定させることを確認する。
     @Test
     void aReplacedBrokerConfirmsAPreparedCancellationAfterAdoptingTheSession() {
         Fixture fixture = new Fixture();
@@ -1576,6 +1671,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】release の応答を待つ間にバインディングへ消失の証拠が書かれた場合、遅れて届いた
+// 「解放成功」の応答で Session を RELEASED にせず、RELEASING のまま固定することを確認する。
     @Test
     void lateReleaseReplyKeepsALostSessionPinned() {
         Fixture fixture = new Fixture();
@@ -1598,6 +1695,7 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】以下はテスト共通のヘルパー。service() は既定の期限（操作 1 秒・リース 1 秒）で Broker を組み立てる。
     private static RuntimeBrokerService service(
             RuntimeProvisioner provisioner, RuntimeTransport transport,
             RuntimeBindingRepository bindings,
@@ -1626,6 +1724,8 @@ class DurableRuntimeRecoveryTest {
         assertTrue(condition.evaluate(), "condition did not become true");
     }
 
+    // 【補足】CompletableFuture の ExecutionException/CompletionException などの包み（cause チェーン）を
+    // たどり、中にある RuntimeBrokerException を取り出す。エラーコードを検証するために使う。
     private static RuntimeBrokerException brokerFailure(Throwable failure) {
         Throwable current = failure;
         while (current.getCause() != null
@@ -1640,6 +1740,8 @@ class DurableRuntimeRecoveryTest {
         boolean evaluate() throws Exception;
     }
 
+    // 【補足】kind と旧方式 provision 以外を実装しないプロビジョナー。ensureResource/reconcile が
+    // インターフェースの既定実装（default メソッド）のときに、Broker が安全側に倒れるかを試すために使う。
     private static final class DefaultsOnlyProvisioner
             implements RuntimeProvisioner {
         @Override
@@ -1655,6 +1757,7 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】attest を実装しない（既定実装のままの）トランスポート。acquire 以外は呼ばれない前提。
     private static final class BareTransport implements RuntimeTransport {
         @Override
         public CompletionStage<Void> acquire(RuntimeLease lease,
@@ -1689,6 +1792,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】countActiveByBinding の初回呼び出しだけをラッチで最大 5 秒止められる Session リポジトリのラッパー。
+    // 他のメソッドはそのまま委譲する。【推測】競合状態の再現用に用意された補助クラス。
     private static final class GatedSessionRepository
             implements RuntimeSessionRepository {
         @Override
@@ -1746,6 +1851,7 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】claimOperation の初回だけ一時的な DB 障害の例外を投げ、2 回目以降は正常に委譲するリポジトリ。
     private static final class ClaimFailureRepository
             extends DelegatingBindingRepository {
         private final AtomicBoolean fail = new AtomicBoolean(true);
@@ -1764,6 +1870,11 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】テストから振る舞いを細かく切り替えられる永続方式のプロビジョナー。
+    //   - フィールド（outcome, *Failure, *Gate, observed*, notFoundOnce, stopProved など）で
+    //     reconcile/ensureResource/provision の結果を差し替える。
+    //   - *Gate（CompletableFuture）は「テスト側が complete するまで結果を返さない」ための仕掛け。
+    //   - ensures/reconciliations/releaseCalls などのカウンターで、Broker が何回呼んだかを検証する。
     private static final class DurableProvisioner
             implements RuntimeProvisioner {
         private final AtomicInteger ensures = new AtomicInteger();
@@ -1853,6 +1964,8 @@ class DurableRuntimeRecoveryTest {
             return CompletableFuture.completedFuture(null);
         }
 
+        // 【補足】判定の優先順位: STARTING を返す残り回数 → 失敗 → ゲート → 一度だけの NOT_FOUND
+        // （stopProved なら消失・停止の証拠付き）→ 遅延付き UNKNOWN → outcome に応じた観測結果。
         @Override
         public CompletionStage<RuntimeObservation> reconcile(
                 RuntimeProvisionRequest request, RuntimeProvisionSeed seed,
@@ -2015,6 +2128,9 @@ class DurableRuntimeRecoveryTest {
                 // monitor, and failing it makes persistResourceHandle call
                 // close() reentrantly — the only deterministic staging of
                 // the stopped flag's window.
+                // persistResourceHandle はこの書き込みを更新用モニターの上で実行する。ここで書き込みを止めると、
+                // 発行済みの tick がモニターの後ろに並ぶ。さらに書き込みを失敗させると persistResourceHandle が
+                // close() を再入的に呼ぶ。停止フラグが効く時間帯を決定的に再現できる方法はこれしかない。
                 long millis = holdResourceHandleCasMillis;
                 holdResourceHandleCasMillis = 0;
                 try {
@@ -2048,6 +2164,7 @@ class DurableRuntimeRecoveryTest {
             return delegate.compareAndSet(expected, replacement);
         }
 
+        // 【補足】バックグラウンドの更新スレッドから呼ばれた renewOperation だけを tick として数える。
         @Override
         public RuntimeBindingRecord renewOperation(String bindingId,
                 String owner, long operationGeneration,
@@ -2061,6 +2178,8 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
+    // 【補足】テスト用トランスポート。attestation の結果をゲートで遅らせたり、attested* フィールドで
+    // 識別情報の一部だけを食い違わせたり、失敗させたりできる。呼び出し回数もカウントする。
     private static final class TestTransport implements RuntimeTransport {
         private final CompletableFuture<Void> attestationGate;
         private final RuntimeException attestationFailure;

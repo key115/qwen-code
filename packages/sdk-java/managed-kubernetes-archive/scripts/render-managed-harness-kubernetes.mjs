@@ -10,6 +10,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parse, stringify } from 'yaml';
 
+// 【補足】このファイルの役割: Harness 検定（qualification）用に、Kubernetes マニフェストの
+// テンプレート（distribution/kubernetes/*.yaml）を読み込み、運用者の設定値（config）と
+// ノード一覧のスナップショット（inventory）を埋め込んだ YAML（pool.yaml）を生成するスクリプト。
+// 生成するだけでクラスターへの適用（kubectl apply）は行わない（result.json の applied: false）。
+// 生成後の実環境確認は harness-kubernetes-preflight.py が担当する（チェック内容が対応している）。
+// 元はリポジトリ直下の scripts/ にあり、現在はアーカイブ（managed-kubernetes-archive/README.md 参照）。
+// templates のパスは旧配置のままなので、実行には元の構成に戻す必要がある。
+// dnsLabel は Kubernetes のリソース名に使える DNS ラベル（英小文字・数字・ハイフン、63 文字以内）の正規表現。
 const templates = fileURLToPath(
   new URL(
     '../packages/managed-agent-server/distribution/kubernetes/',
@@ -18,6 +26,10 @@ const templates = fileURLToPath(
 );
 const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 
+// 【補足】ノードが Harness を載せてよい業務用ワーカーかを判定する。削除中でない・スケジュール可能・
+// システム用ノードプールやコントロールプレーンでない・配置を拒む taint がない・リソース逼迫がない・Ready であること。
+// ?. と ?? は「途中が null/undefined なら undefined を返す」「左辺が null/undefined なら右辺を使う」演算子で、
+// Java の Optional チェーンを簡潔に書いたようなもの。
 export function eligibleWorker(node) {
   const labels = node.metadata?.labels ?? {};
   return (
@@ -43,6 +55,16 @@ export function eligibleWorker(node) {
   );
 }
 
+// 【補足】マニフェスト生成の本体。手順:
+//   1. 入力検証: 名前は DNS ラベル、sourceSha は 40 桁、イメージはダイジェスト固定（@sha256:）、
+//      ノードは適格な 2 台で別ホスト、URL は認証情報やクエリを含まない HTTPS、ポートは有効範囲。
+//   2. テンプレート YAML を読み込み、ネームスペースと検定実行ラベルを全リソースに付与する。
+//   3. Deployment を書き換える: ソースコミット注釈、プリエンプションなし、専用 PriorityClass、
+//      指定 2 ノードだけに配置するアフィニティ、ホストごとに 1 Pod へ分散させる制約、イメージ差し替え。
+//   4. RoleBinding の主体を Java サーバーのサービスアカウントに、NetworkPolicy の通信許可を
+//      Java 側ネームスペースと実際の HTTPS ポートに合わせる。
+//   5. 設定用 ConfigMap に能力ダイジェスト・ブローカー URL・モデル設定（settings.json）を埋め込む。
+//   6. Envoy（mTLS プロキシ）設定、リソース上限（ResourceQuota）、PriorityClass を追加して配列で返す。
 export function renderQualification(config, inventory) {
   for (const name of [
     'namespace',
@@ -211,6 +233,8 @@ export function renderQualification(config, inventory) {
       'envoy.yaml': readFileSync(path.join(templates, 'envoy.yaml'), 'utf8'),
     },
   };
+  // 【補足】検定用ネームスペースの資源上限。Pod 3 個まで、PVC・LoadBalancer・NodePort は 0 にして
+  // 永続ボリュームや外部公開（課金が発生し得るもの）を作れないようにしている。
   const quota = {
     apiVersion: 'v1',
     kind: 'ResourceQuota',
@@ -244,6 +268,10 @@ export function renderQualification(config, inventory) {
   return [namespace, quota, priority, ...resources, envoy];
 }
 
+// 【補足】直接実行されたときだけ動く CLI 部分（テストから import された場合は実行されない）。
+// --config の JSON と、そこから相対パスで指す nodeInventoryFile を読み、--output の新規ディレクトリ
+// （mode 0o700、既存ならエラー）に pool.yaml と result.json を書き出す。
+// 失敗時は詳細を出さず、クラスターへの書き込みはしていない旨だけを表示する。
 if (
   process.argv[1] &&
   pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url

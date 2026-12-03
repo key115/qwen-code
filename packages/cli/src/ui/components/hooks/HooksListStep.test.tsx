@@ -14,6 +14,14 @@ import {
 import { HooksListStep } from './HooksListStep.js';
 import type { HookEventDisplayInfo } from './types.js';
 
+// 【補足】このファイルの役割:
+// /hooks 管理ダイアログの最初の画面「フックイベント一覧」（HooksListStep.tsx）のテスト。
+// 各イベント（PreToolUse, PostToolUse 等）の行に短い説明と設定済みフック件数を出すこと、
+// 空状態、読み取り専用である旨と settings.json での編集案内、
+// 再読み込みの案内（hooksReloadable が true のときだけ）、キー操作のヒント、
+// 選択矢印、件数に応じた番号の右寄せ（' 1.' と '10.'）を検証する。
+
+// 【補足】i18n のモック。件数入りの文言（単数/複数）だけ補間し、他はキーをそのまま返す。
 vi.mock('../../../i18n/index.js', () => ({
   t: vi.fn((key: string, options?: { count?: string }) => {
     if (key === '{{count}} hook configured' && options?.count) {
@@ -45,6 +53,9 @@ vi.mock('../../semantic-colors.js', () => ({
 }));
 
 describe('HooksListStep', () => {
+  // 【補足】指定イベントに configCount 件の command フックを持つ表示情報を作る。
+  // フックがあれば '*' マッチャーの 1 グループにまとめ、0 件ならグループ自体を空にする。
+  // `Array(n).fill(null).map(...)` は長さ n の配列を作って各要素を生成する定番の書き方。
   const createMockHookInfo = (
     event: HookEventName,
     configCount = 0,
@@ -101,6 +112,7 @@ describe('HooksListStep', () => {
     expect(output).toContain(HookEventName.PostToolUse);
   });
 
+  // 【補足】フックが設定されたイベントには件数「(3)」を表示し、0 件のイベントには「(0)」を出さないこと。
   it('should show config count for hooks with configs', () => {
     const hooks: HookEventDisplayInfo[] = [
       createMockHookInfo(HookEventName.PreToolUse, 3),
@@ -143,6 +155,9 @@ describe('HooksListStep', () => {
     expect(output).toContain('settings.json');
   });
 
+  // 【補足】hooksReloadable のとき、「メニューを開き直すとフック定義を再読み込みする」ことと、
+  // 「フックの制御設定と HTTP セキュリティ設定は再起動が必要」なことを案内すること。
+  // 文言が端末幅で折り返される可能性があるため、空白類を 1 つの空白にまとめてから比較している。
   it('explains how to reload definitions and which settings require a restart', () => {
     const hooks: HookEventDisplayInfo[] = [
       createMockHookInfo(HookEventName.PreToolUse),
@@ -159,6 +174,8 @@ describe('HooksListStep', () => {
     );
   });
 
+  // 【補足】再読み込みできるフックシステムが無い（hooksReloadable=false）ときは、
+  // 実行できない操作を案内しないよう再読み込みの文言を省くこと。読み取り専用の案内は残す。
   it('omits the reload notice when no hook system can reload', () => {
     const hooks = [createMockHookInfo(HookEventName.PreToolUse)];
     const { lastFrame } = render(
@@ -210,6 +227,8 @@ describe('HooksListStep', () => {
     expect(output).toContain('Description for PreToolUse');
   });
 
+  // 【補足】項目が 10 件あると番号の桁数が 2 になるので、1 桁の番号は ' 1.' のように
+  // 左に空白を詰めて桁をそろえること。イベント名は '0'〜'9' のダミー文字列を HookEventName として使う。
   it('should pad index numbers based on total count', () => {
     const hooks: HookEventDisplayInfo[] = Array(10)
       .fill(null)

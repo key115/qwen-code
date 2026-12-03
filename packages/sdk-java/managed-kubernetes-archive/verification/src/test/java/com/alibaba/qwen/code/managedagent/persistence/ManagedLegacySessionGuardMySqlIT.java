@@ -31,11 +31,21 @@ import static org.mockito.Mockito.mock;
 
 /** A probe for a root visible to its snapshot takes no lock; a pinned root is
  * locked by its primary key, and an absent root still leaves the primary-key
+ * insertion gap (#13996).
  *
+ * 日本語
  * スナップショットから見えているルートを確認するときはロックを
  * 取らない。固定済みのルートは主キーでロックし、ルートが
  * 存在しない場合は主キーの挿入位置にギャップロックが残る（#13996）。
- * insertion gap (#13996). */
+ *
+ * 【補足】このファイルの役割: ManagedLegacySessionGuard.isPrivate()（セッションが CSI 用の
+ * 「プライベート」セッション＝runtime_request_key で固定（pin）されたものかを判定するプローブ）が、
+ * MySQL InnoDB 上でどのようなロックを取るかを実 DB で検証する結合テスト。
+ * 「ルート（root）」は ma_session テーブルのセッション行を指す。
+ * 【補足】InnoDB の用語: ギャップロック（gap lock）はインデックスのキーとキーの「隙間」へのロックで、
+ * その範囲への INSERT をブロックする。supremum はインデックス末尾の仮想レコードで、最後のキー以降の隙間を表す。
+ * MySqlLockProbe は information_schema / performance_schema から InnoDB のロック待ちを数えるテスト補助。
+ */
 @Timeout(30)
 class ManagedLegacySessionGuardMySqlIT {
     private IsolatedManagedSchemaMySqlTestDatabase database;
@@ -61,6 +71,9 @@ class ManagedLegacySessionGuardMySqlIT {
         }
     }
 
+    // 【補足】検証内容: 通常（pin されていない）セッションへのプローブはロックを残さず、
+    // 別テナントの最初のセッション作成（INSERT）を待たせないこと。
+    // 2 秒で終わらなかった場合も、InnoDB のロック待ちが実際に発生しているときだけ失敗とする。
     @Test
     void ordinaryProbeDoesNotBlockAnotherTenantsFirstSession() throws Exception {
         String ordinary = createSession("guard-tenant-a");
@@ -70,6 +83,10 @@ class ManagedLegacySessionGuardMySqlIT {
             assertThat(ManagedLegacySessionGuard.isPrivate(onto(probe), "guard-tenant-a", ordinary)).isFalse();
             // The only index entry precedes this key, so a gap lock left by the
             // probe would extend to the supremum and cover this insertion.
+            //
+            // 日本語
+            // 既存のインデックス項目はこのキーより前にある 1 件だけなので、プローブがギャップロックを残していれば
+            // その範囲は supremum まで広がり、この挿入もカバーしてしまう（＝待たされる）。
             Future<String> creation = executor.submit(() -> createSession("guard-tenant-b"));
             String waits = null;
             try {
@@ -90,6 +107,9 @@ class ManagedLegacySessionGuardMySqlIT {
         }
     }
 
+    // 【補足】検証内容: runtime_request_key で pin されたセッションに対しては、プローブが true を返し、
+    // かつ主キーでその行をロックすること（同じ行を更新する別トランザクションがロック待ちになる）。
+    // プローブのトランザクションを rollback するとロックが外れ、更新が 1 行成功する。
     @Test
     void probeStillLocksAndReportsAPinnedRoot() throws Exception {
         String pinned = createSession("guard-tenant-a");
@@ -112,6 +132,8 @@ class ManagedLegacySessionGuardMySqlIT {
         }
     }
 
+    // 【補足】検証内容: 存在しないセッションへのプローブは false を返すが、主キーの挿入位置にギャップロックが残り、
+    // そのギャップに入る後続テナントの最初のセッション作成は待たされること（仕様として文書化された副作用）。
     @Test
     void absentProbeKeepsTheDocumentedPrimaryKeyGap() throws Exception {
         createSession("guard-tenant-a");
@@ -125,6 +147,13 @@ class ManagedLegacySessionGuardMySqlIT {
             // residual of the absent branch; removing the locking read would
             // silence this case, and widening it to the first probe would fail
             // ordinaryProbeDoesNotBlockAnotherTenantsFirstSession.
+            //
+            // 日本語
+            // 存在しないキーは既存のどのルートよりも後ろに並ぶため、ロック付き読み取りが残す主キーの挿入ギャップは
+            // supremum まで届き、後から来たこのテナントの最初のルートもカバーする。この待ちは「存在しない」分岐の
+            // 文書化された残留効果である。ロック付き読み取りを取り除くとこのケースは静かになる（待たなくなる）が、
+            // 逆にそれを最初のプローブ（通常セッション）にまで広げると
+            // ordinaryProbeDoesNotBlockAnotherTenantsFirstSession が失敗する。
             Future<String> creation = executor.submit(() -> createSession("guard-tenant-zz"));
             try {
                 MySqlLockProbe.awaitLockWaits(jdbc, jdbc.queryForObject("SELECT DATABASE()", String.class), 1,
@@ -136,11 +165,22 @@ class ManagedLegacySessionGuardMySqlIT {
         }
     }
 
+    // 【補足】検証内容（リグレッションテスト R2-1）: 不要リソースを回収するコレクター
+    // （ManagedProjectionResourceCollector.runOnce）が、セッションのルート行のロック待ちをしている間に
+    // 別トランザクションが読み取りリース（ma_read_lease）をコミットした場合、コレクターはそのリースを見て
+    // 本文（inline_bytes）を回収しないこと。
+    // 手順: 1) holder がルートとヘッドをロック → 2) コレクターがロック待ちになるのを確認 →
+    // 3) holder がリースを挿入してコミット → 4) コレクターは false（何も回収しない）を返し、本文と状態が残る。
     @Test
     void collectorSeesALeaseCommittedWhileItWaitsOnTheRoot() throws Exception {
         // R2-1: the collector's pin probe must not fix its REPEATABLE READ view
         // before lockSessionHead, or a lease committed while it waits on the head
         // lock is invisible and the body under that live lease is collected.
+        //
+        // 日本語
+        // R2-1: コレクターの pin プローブは、lockSessionHead より前に REPEATABLE READ の読み取りビュー
+        // （スナップショット）を確定させてはならない。確定させてしまうと、ヘッドのロック待ち中にコミットされた
+        // リースが見えず、有効なリースの下にある本文が回収されてしまう。
         String tenant = "guard-collector-tenant";
         String session = createSession(tenant);
         String scope = ManagedSessionStore.sessionScopeKey(tenant, session);
@@ -165,6 +205,10 @@ class ManagedLegacySessionGuardMySqlIT {
             Future<Boolean> collected = executor.submit(collector::runOnce);
             // The collector blocks on the root: with the consistent fast path its
             // view is already fixed here; with the current read it is not.
+            //
+            // 日本語
+            // コレクターはルートでブロックされる。一貫性読み取り（consistent read）の高速経路だと、この時点で
+            // ビューが既に確定しているが、現在読み取り（current read）ならまだ確定していない。
             MySqlLockProbe.awaitLockWaits(jdbc, jdbc.queryForObject("SELECT DATABASE()", String.class), 1,
                     "the collector behind the lease writer's root lock");
             long generation = holderJdbc.queryForObject(
@@ -184,11 +228,14 @@ class ManagedLegacySessionGuardMySqlIT {
         }
     }
 
+    // 【補足】指定テナントで通常のセッションを 1 件作成し、セッション ID を返す（トランザクション内で実行）。
     private String createSession(String tenant) {
         return transactions.execute(status -> agents.insertSessionCommand(tenant, "CREATE_SESSION", "create",
                 "digest", "qwen-code", "1", null, List.of(), null).sessionId());
     }
 
+    // 【補足】特定の Connection（＝特定のトランザクション）上で SQL を実行する JdbcTemplate を作る。
+    // SingleConnectionDataSource の第 2 引数 true は close を抑止するフラグで、接続を勝手に閉じさせない。
     private static JdbcTemplate onto(Connection connection) {
         return new JdbcTemplate(new SingleConnectionDataSource(connection, true));
     }

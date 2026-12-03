@@ -26,6 +26,27 @@ import type { DaemonWorkspaceGitStatus } from '@qwen-code/sdk/daemon';
  * the shared-checkout shape the worktree default isolates, so it must NOT
  * reset the intent — only a non-Git workspace (no branch and not detached)
  * or an unborn HEAD does.
+ *
+ * 日本語
+ * 次に作るセッション向けに予約された git モードの指定（新しいブランチ / worktree）が
+ * もう適用できず、現在のブランチ（通常のチェックアウト）に戻すべきかを返す。
+ *
+ * リセットするのは確定的な状態のときだけ: すでにセッションが存在する、ワークスペースが
+ * 信頼されていない、git status が応答してブランチも detached HEAD も報告しなかった、または
+ * ワークスペースにコミットが 1 つもない（未作成の HEAD＝unborn HEAD には worktree の基点がなく、
+ * 作成処理は拒否される。さらに予約時に使った高速な status は hasHead を省略していた可能性がある）。
+ * status が単に無い（まだ取得していない、ポーリングの 1 回が失敗した）状態は一時的なものなので
+ * 予約はそのままにする。そうしないと、下書き中に再取得が 1 回失敗しただけで、要求した
+ * worktree タスクが黙ってメインのチェックアウト上の普通のセッションに変わってしまう。
+ * hasHead === undefined も同様に一時的な状態として扱う。
+ *
+ * git status の判定は `App.gitModeEligible` と同じ: detached HEAD（タグや SHA をチェックアウトした状態）は
+ * branch:null かつ detached:true を報告し、まさに worktree の既定動作で隔離したい共有チェックアウトの
+ * 形なので、予約をリセットしてはならない。リセットするのは Git 管理外のワークスペース
+ * （ブランチなし かつ detached でない）か、unborn HEAD の場合だけ。
+ *
+ * 【補足】worktree: 1 つのリポジトリから別ディレクトリに作業ツリーを追加する git の機能。
+ * エージェントの変更をメインの作業ツリーから隔離するために使う。呼び出し元: App.tsx。
  */
 export function gitModeIntentMustReset({
   sessionId,

@@ -27,12 +27,22 @@ import type {
 import { _resetConfigHomeDirCache } from '../utils/paths.js';
 import { beginResumeRead } from './transcript/resume-read-budget.js';
 
+// 【補足】このファイルの役割: transcriptSessionService.ts（保存済みセッション履歴 JSONL の一覧表示と
+// 再開対象の解決を行うサービス）の単体テスト。`/resume` のセッション選択画面（picker）や
+// 「最新セッションの再開」から使われる listTranscriptSessions / resolveTranscriptSession /
+// resolveLatestTranscriptSession が、タイトル・表示名・メッセージ数・ブランチ・worktree 情報などを
+// 正しく射影（projection）し、内部メッセージや古い履歴を除外できるかを検証する。
+// HOME と設定ディレクトリ（ENV_CONFIG_DIR）を一時ディレクトリに差し替え、実ファイルを書いて確かめる。
+// 【補足】node:fs/promises を「中身はそのまま」でモック化しているのは、ESM の名前空間オブジェクトは
+// 本来書き換え不可で vi.spyOn(fs, 'readdir') ができないため。モック化すると spy 可能になる。
 vi.mock('node:fs/promises', async (importOriginal) => ({
   ...await importOriginal<typeof fs>(),
 }));
 
 let tempHomeDir: string;
 
+// 【補足】本物の resolve 系関数は再開用の読み込み枠（resumeAttempt）を保持したまま返す。
+// テストでは枠を握りっぱなしにすると後続テストが待たされるので、取得後すぐ finish() するラッパーを用意している。
 async function resolveTranscriptSession(...args: Parameters<typeof resolveTranscriptSessionForRead>) {
   const result = await resolveTranscriptSessionForRead(...args);
   result.resumeAttempt?.finish();
@@ -45,6 +55,9 @@ async function resolveLatestTranscriptSession(...args: Parameters<typeof resolve
   return result;
 }
 
+// 【補足】各テストで HOME と設定ディレクトリを使い捨ての一時ディレクトリに向ける。
+// _resetConfigHomeDirCache() は設定ホームのパスをキャッシュしている utils/paths.ts のキャッシュを消し、
+// 差し替えた環境変数を確実に反映させるため。
 beforeEach(async () => {
   tempHomeDir = await fs.mkdtemp(
     path.join(os.tmpdir(), 'transcript-session-service-'),
@@ -60,6 +73,8 @@ afterEach(async () => {
   await fs.rm(tempHomeDir, { recursive: true, force: true });
 });
 
+// 【補足】以下 3 つは保存形式（TranscriptMessage）のユーザー/アシスタント/圧縮境界メッセージを作るヘルパー。
+// makeCompactBoundaryMessage は会話圧縮（compact）の区切りを表す system メッセージ。
 function makeUserMessage(
   sessionId: string,
   content: string,
@@ -147,6 +162,10 @@ function makeCompactBoundaryMessage(
   };
 }
 
+// 【補足】本物の Writer（createTestTranscriptWriter）でセッションファイルを書き出すヘルパー。
+// options でカスタムタイトル・AI タイトル・要約・最後のプロンプト・ワークスペース・実行時設定などの
+// メタデータエントリを追加でき、mtime でファイル更新時刻（= 一覧の lastUpdated）を固定できる。
+// 冒頭の expect は、書き込み先が必ず一時 HOME の配下にあり、実際のユーザー環境を汚さないことの安全確認。
 async function writeSession(
   projectRoot: string,
   sessionId: string,
@@ -208,7 +227,11 @@ async function writeSession(
   return filePath;
 }
 
+// 【補足】一覧表示（list）と再開対象解決（resolve）の振る舞いをまとめて検証する。
 describe('transcriptSessionService', () => {
+  // 【補足】再開用の上限付き読み込み（maxStructureEntries=2）で予算を超えたら、超えた候補を黙って除外して
+  // 一覧を変えるのではなく、'budget' エラーで失敗すること。黙って除外すると番号指定の再開で別セッションを選んでしまう。
+  // 最後に beginResumeRead() が通ることで、失敗時にも枠が解放されたことを確認している。
   it('fails bounded resume discovery rather than filtering over-budget candidates and changing selection', async () => {
     const projectRoot = '/workspace/bounded-catalog';
     for (const id of ['first', 'second', 'third']) {
@@ -225,6 +248,8 @@ describe('transcriptSessionService', () => {
     const next = await beginResumeRead();
     next.finish();
   });
+  // 【補足】明示的に「空の会話」として確定した（active leaf=null を durable で記録した）セッションは再開・一覧対象になるが、
+  // 起動時に自動で書かれただけのメタデータ（worktree-state のみ）のファイルは一覧に出ず、再開もエラーになること。
   it('resumes an acknowledged empty session but excludes ordinary startup metadata', async () => {
     const projectRoot = path.join(tempHomeDir, 'empty-project');
     await fs.mkdir(projectRoot, { recursive: true });
@@ -266,6 +291,7 @@ describe('transcriptSessionService', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】一覧に表示名・カスタムタイトル・メッセージ・全文（fullContent）などが正しく載ることの基本確認。
   it('lists transcript sessions and preserves title metadata', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-a';
@@ -314,6 +340,7 @@ describe('transcriptSessionService', () => {
     expect(sessions[0].fullContent).toContain('first answer');
   });
 
+  // 【補足】最後に記録された git ブランチと、ファイルサイズ（fileSize）が一覧情報に反映されること。
   it('projects the latest recorded git branch and transcript file size', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-metadata';
@@ -341,6 +368,7 @@ describe('transcriptSessionService', () => {
     expect(session.fileSize).toBe(fileStats.size);
   });
 
+  // 【補足】relocate で変わった cwd と、現在有効な worktree 状態がメタデータから一覧情報に反映されること。
   it('projects relocated cwd and active worktree state from transcript metadata', async () => {
     const projectRoot = '/workspace/demo';
     const worktreeRoot = '/workspace/demo-worktree';
@@ -382,6 +410,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】AI が生成したタイトル（ai-title）は中身を解釈・加工せず、そのまま表示に使うこと。
   it('treats persisted ai-title content as opaque metadata', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-invalid-ai-title';
@@ -413,6 +442,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】ユーザーが明示的に付けたカスタムタイトルは、AI タイトルより優先して表示名になること。
   it('keeps an explicit custom title ahead of opaque ai-title metadata', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-protocol-shaped-custom-title';
@@ -447,6 +477,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】表示名には要約（summary）より最後のプロンプト（last prompt）を優先し、要約自体は情報として保持すること。
   it('prefers last prompt over summary for display name while preserving summary metadata', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-last-prompt';
@@ -481,6 +512,9 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】圧縮済みの大きなセッション（6MB の古いメッセージ付き）でも、圧縮境界より後の「現在の末尾」だけから一覧を作ること。
+  // 古いメッセージ（stale-secret）は全文に含めず、ファイル先頭にあるカスタムタイトルは保持する。
+  // 性能（巨大な古い部分を読まない）と、圧縮で消したはずの内容を表示しないことの両方が目的。
   it('lists large compacted sessions from the active tail while retaining session metadata', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-large-compact';
@@ -540,6 +574,7 @@ describe('transcriptSessionService', () => {
     expect(session?.fullContent).not.toContain('stale-secret');
   });
 
+  // 【補足】システムが内部的に挿入する XML 形式のユーザーメッセージを、セッションタイトルや最初のメッセージとして使わないこと。
   it('does not use internal XML user payloads as session titles', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-internal-payloads';
@@ -571,6 +606,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】スラッシュコマンドだけのセッションは一覧から除外し、シェル（bash 入力）だけのセッションは残すこと。
   it('excludes command-only sessions while retaining shell-only sessions', async () => {
     const projectRoot = '/workspace/demo';
     const commandSessionId = 'session-command-only';
@@ -611,6 +647,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】通常のプロンプトが無いとき、コマンドや bash 入力を読みやすい形にして表示名の代わりに使うこと。
   it('uses readable command and bash-input fallbacks when no real prompt exists', async () => {
     const projectRoot = '/workspace/demo';
     const commandSessionId = 'session-command-fallback';
@@ -657,6 +694,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】古い形式の内部的な last-prompt メタデータ（XML 等）を、一覧表示時に読みやすい形へ正規化すること。
   it('normalizes stale internal last-prompt metadata when listing sessions', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-stale-last-prompt';
@@ -686,6 +724,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】isMeta（非表示）や isVisibleInTranscriptOnly（履歴表示専用）のユーザーメッセージは、最初のメッセージ・件数・全文の計算から除外すること。
   it('skips hidden and transcript-only user messages in session metadata', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-hidden';
@@ -743,6 +782,7 @@ describe('transcriptSessionService', () => {
     expect(session?.fullContent).not.toContain('transcript-only metadata');
   });
 
+  // 【補足】圧縮境界と圧縮要約しか残っていないセッションも一覧に出し（件数は 0、表示名は last prompt）、再開時には system と要約 user メッセージが返ること。第 2 引数は現在のセッション ID で、一覧から除外する対象。
   it('lists compacted sessions whose chain only contains a compact summary', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-compact-only';
@@ -790,6 +830,7 @@ describe('transcriptSessionService', () => {
     expect(resolved.messages[1]?.isCompactSummary).toBe(true);
   });
 
+  // 【補足】旧バージョン（v0.1.33）の形式で parentUuid が uuid ではなく message.id を指している履歴も、正しくチェーンをたどって一覧に出せること（後方互換性）。
   it('lists legacy sessions whose parentUuid points to message.id', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'legacy-session';
@@ -853,6 +894,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】resolveLatestTranscriptSession が最も新しいセッションを選び、実行時用のメッセージ列と表示情報を返すこと。
   it('resolves the most recent transcript session and returns runtime messages', async () => {
     const projectRoot = '/workspace/demo';
     await writeSession(
@@ -892,6 +934,7 @@ describe('transcriptSessionService', () => {
     expect(result.displayInfo).toContain('Session 1');
   });
 
+  // 【補足】選ばれたセッションの実行時設定（runtime-config: モデル等）も一緒に返されること。再開時に同じ設定を復元するため。
   it('resolves runtime config metadata with the selected session', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = randomUUID();
@@ -922,6 +965,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】「最新」は開始時刻ではなく最終更新時刻（lastUpdated）で判定すること。古く始めて最近まで使っていたセッションを優先する。
   it('resolves the most recent transcript session by lastUpdated rather than startTime', async () => {
     const projectRoot = '/workspace/demo';
     await writeSession(
@@ -964,6 +1008,7 @@ describe('transcriptSessionService', () => {
     expect(result.sessionInfo.id).toBe('session-older-start-newer-update');
   });
 
+  // 【補足】存在しない番号や不正な識別子を指定すると TranscriptSessionError を投げること。
   it('throws a transcript session error for invalid identifiers', async () => {
     const projectRoot = '/workspace/demo';
     await writeSession(projectRoot, 'session-1', [
@@ -983,6 +1028,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】セッション ID を直接指定した場合は、ディレクトリ列挙（readdir）も全件スキャンもせずに解決すること。存在しない場合もそれらを使わずエラーにする。番号指定と違い一覧が不要なので高速に済ませる。
   it.each([true, false])('explicit ID bypasses enumeration and full scans (exists=%s)', async (exists) => {
     const projectRoot = '/workspace/demo';
     const id = 'direct-session';
@@ -1009,6 +1055,7 @@ describe('transcriptSessionService', () => {
     }
   });
 
+  // 【補足】アシスタント応答が来る前に中断された（ユーザーメッセージだけの）セッションも再開対象として解決できること。
   it('resolves a session whose only turn was interrupted before any assistant message', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'session-interrupted-first-turn';
@@ -1068,6 +1115,7 @@ describe('transcriptSessionService', () => {
     ]);
   });
 
+  // 【補足】fork（別セッションからの分岐）元の情報は、ルートメッセージではなく末尾（leaf）メッセージの forkedFrom を採用すること。分岐点は最新の位置で表すため。
   it('reports the branch point from the fork leaf rather than the root message', async () => {
     const projectRoot = '/workspace/demo';
     const sessionId = 'fork-session';
@@ -1102,6 +1150,7 @@ describe('transcriptSessionService', () => {
     });
   });
 
+  // 【補足】一覧は lastUpdated の新しい順に並び、index（/resume で番号指定に使う値）が 1 から振られること。
   it('lists transcript sessions newest-first by lastUpdated', async () => {
     const projectRoot = '/workspace/demo';
     await writeSession(
@@ -1140,6 +1189,7 @@ describe('transcriptSessionService', () => {
     expect(sessions.map((session) => session.index)).toEqual([1, 2]);
   });
 
+  // 【補足】lightweight（選択画面用の軽量一覧）では、重い全件スキャン（scan）や再開用の上限付き読み込み（consume）を呼ばないこと。spy で呼ばれたら失敗するよう仕込んでいる。
   it('builds the lightweight picker catalog without invoking the resume scanner', async () => {
     const projectRoot = '/workspace/demo';
     const validSessionId = 'bounded-valid';
@@ -1195,6 +1245,7 @@ describe('transcriptSessionService', () => {
     }
   });
 
+  // 【補足】多数のセッションを一覧するとき、同時に走るスキャンは最大 8 件に制限されること（ファイルディスクリプタやメモリの枯渇防止）。scan をモックして同時実行数の最大値を計測している。
   it('bounds concurrent transcript scans while listing many sessions', async () => {
     const projectRoot = '/workspace/demo';
     await Promise.all(

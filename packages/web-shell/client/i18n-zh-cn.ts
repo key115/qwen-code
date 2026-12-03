@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell UI の簡体字中国語（zh-CN）翻訳辞書 `ZH` を定義する。
+// - 中身は「翻訳キー → 中国語文字列（または変数を埋め込む関数）」の巨大なオブジェクトリテラル 1 つだけ。
+//   ロジックはほぼ無く、ファイル末尾まで延々とキーと訳文が並ぶ（訳文そのものは翻訳対象外なので日本語化していない）。
+// - 読み込み元: client/i18n-catalogs.ts の lazyCatalogs が、ユーザーが zh-CN を選んだときに
+//   動的 import（`import('./i18n-zh-cn.js')`）で別チャンクとして遅延読み込みする。
+//   transcript ビルド用の client/i18n-catalogs.eager.ts では静的 import で同梱される。
+// - 翻訳の参照: client/i18n.tsx の翻訳関数が `messages[key] ?? EN[key] ?? key` の順で引くため、
+//   ここに無いキーは英語辞書（i18n.tsx の EN）の文言にフォールバックする（中国語訳が無くても画面は壊れない）。
+// - 機能ごとに別ファイルに分けた辞書（*_MESSAGES_ZH）を import し、オブジェクトスプレッド `...X` で合流させている。
+// 【補足】import 先の `.js` 拡張子は ESM の決まり。実体は `.ts` だが、ビルド後のパスで書く。
 import { MANAGED_EXTENSION_MESSAGES_ZH } from './components/managed/managed-extension-messages.js';
 import { MANAGED_LIFECYCLE_MESSAGES_ZH } from './components/managed/managed-lifecycle-messages.js';
 import { ACTIVITY_MESSAGES_ZH } from './components/sidebar/activity-messages.js';
@@ -36,6 +46,22 @@ import { WEB_SHELL_LANGUAGES } from './i18n-language.js';
  * entries here: the renderer falls back to the descriptor's own option
  * descriptions. The role list mirrors PR_BINDING_ROLES in
  * @qwen-code/channel-base, which the client cannot import.
+ *
+ * 日本語
+ * GitHub チャネル設定の boundSessionActions（セッションに紐づく PR で起きたイベントごとの動作）
+ * キーに対する zh-CN の説明文を作る。基本となる 20 個のイベント説明は 1 回だけ書き、
+ * ロール付きの 60 通りの表記（review/verify/fix × 20）はそれを使い回す
+ * （どのロールかはピッカーのグループ見出しが示すため、説明文は同じでよい）。
+ * 英語版にはこのエントリは不要で、描画側が記述子（descriptor）自身の option 説明にフォールバックする。
+ * ロール一覧は @qwen-code/channel-base の PR_BINDING_ROLES を写したもの
+ * （クライアントからはそのパッケージを import できないため手で揃えている）。
+ *
+ * 【補足】具体例: base に `mention: '…'` があると、次の 4 キーが同じ説明文で生成される。
+ *   `${prefix}.optionDescription.mention`
+ *   `${prefix}.optionDescription.review:mention`
+ *   `${prefix}.optionDescription.verify:mention`
+ *   `${prefix}.optionDescription.fix:mention`
+ * 【補足】PR_BINDING_ROLES 側にロールが増えたら、下の配列も手で更新しないと訳が欠けて英語表示になる。
  */
 function githubBoundActionOptionDescriptions(
   base: Record<string, string>,
@@ -51,6 +77,9 @@ function githubBoundActionOptionDescriptions(
   return entries;
 }
 
+// 【補足】20 個の基本イベント（キー → 中国語説明）を渡して上の関数で 80 キーに展開する。
+// 結果は下の ZH 辞書の中で `...githubBoundActionOptionDescriptionsZh()` としてスプレッドされる。
+// 'watch:' 付きのキーは、PR を「監視（watch）」しているときに起きるイベント（CI 失敗・コンフリクト等）。
 function githubBoundActionOptionDescriptionsZh(): Record<string, string> {
   return githubBoundActionOptionDescriptions({
     default: '没有更具体键的事件使用的回退模板',
@@ -76,6 +105,17 @@ function githubBoundActionOptionDescriptionsZh(): Record<string, string> {
   });
 }
 
+// 【補足】zh-CN 辞書本体。型 `Messages` は `Record<string, MessageValue>`（Java の Map<String, …> 相当）で、
+// 値は次のどちらか（ユニオン型）:
+//   1. 固定の文字列 … 例 `'session.new': '新建会话'`
+//   2. 変数を受け取って文字列を返す関数 … 例 `(v) => \`${v?.count ?? 0} 个任务\``
+//      v は `{ count: 3 }` のような埋め込み変数。`v?.x ?? ''` は「v が無い/x が未定義なら空文字」の意味
+//      （`?.` はオプショナルチェーン、`??` は null/undefined のときだけ右辺を使う演算子）。
+// キーは 2 系統が混在している:
+//   - 英文そのものをキーにした古い形式（"You've used up your weekly credits.{{reset}} …" など）
+//   - 'subscription.title' のようなドット区切りの名前空間付きキー（現在の主流）
+// 【補足】途中や末尾の `...XXX_MESSAGES_ZH` は別ファイルの辞書の取り込み。
+// オブジェクトリテラルは後に書いたキーが前のキーを上書きするので、同じキーがあれば後ろが優先される。
 export const ZH: Messages = {
   "You've used up your weekly credits.{{reset}} You can wait or run /upgrade to get more credits.":
     (v) =>
@@ -766,6 +806,13 @@ export const ZH: Messages = {
   // Tool display names (chat-stream badge labels). Keyed by `toolName.<wire>`;
   // a wire name with no entry here falls back to the English display name via
   // `localizeToolDisplayName`. Acronyms and product names stay verbatim.
+  //
+  // 日本語
+  // ツールの表示名（チャットストリームに出るバッジのラベル）。キーは `toolName.<wire 名>`
+  // （wire 名 = LLM とやり取りするツール呼び出しの実際の名前。例: read_file）。
+  // ここに無い wire 名は `localizeToolDisplayName`
+  // （components/messages/toolFormatting.ts）が英語の表示名にフォールバックする。
+  // 略語や製品名は訳さずそのまま残す。
   'toolName.exec': '执行代码',
   'toolName.edit': '编辑文件',
   'toolName.write_file': '写入文件',
@@ -841,6 +888,8 @@ export const ZH: Messages = {
   'toolName.omni_recall_media_memory': '召回媒体记忆',
   'toolName.display_image': '显示图片',
   // web-shell-only wire aliases (see TOOL_DISPLAY_NAMES in toolFormatting.ts)
+  // Web Shell だけで使う wire 名の別名（toolFormatting.ts の TOOL_DISPLAY_NAMES を参照）。
+  // 【補足】bash / read など、他エージェント形式のツール名が来ても中国語ラベルが出るようにするためのもの【推測】。
   'toolName.bash': '运行命令',
   'toolName.shell': 'Shell 命令',
   'toolName.read': '读取文件',
@@ -1962,6 +2011,7 @@ export const ZH: Messages = {
   'workspace.loadFailedDescription':
     '无法连接工作区服务，请检查守护进程后重试。',
   // 定时任务页面
+  // （訳）定期実行タスク（scheduled tasks）画面の文言
   'scheduledTasks.title': '定时任务',
   'scheduledTasks.subtitle': '按计划自动执行任务，也可随时手动触发。',
   'scheduledTasks.loading': '加载中…',
@@ -2285,6 +2335,9 @@ export const ZH: Messages = {
   'turnOutputs.viewChanges': '查看更改',
   // 与英文键同理：键名保留历史 `review`，标签改为“文件更改”，
   // 代码审查结果视图使用 `codeReview.*`，请勿“修正”此不一致。
+  // （訳）英語側のキーと同じ理由で、キー名は歴史的経緯の `review` のまま、ラベルは「ファイルの変更」にしている。
+  // コードレビュー結果のビューは `codeReview.*` を使う。この不一致を「修正」しないこと
+  // （キー名を変えると参照箇所や他言語の辞書と食い違うため）。
   'turnOutputs.review': '文件更改',
   'turnOutputs.reviewLatest': '查看最近文件修改',
   'changeOverview.title': '变更总览',
@@ -3017,6 +3070,8 @@ export const ZH: Messages = {
   'slash.category.system': '系统',
   'language.changed': (v) => `UI 语言已切换为 ${v?.language ?? ''}`,
   'language.current': (v) => `当前 UI 语言：${v?.language ?? ''}`,
+  // 【補足】下の 2 つは関数ではなくテンプレートリテラル。WEB_SHELL_LANGUAGES（i18n-language.ts の対応言語一覧）
+  // をモジュール読み込み時に 1 回だけ埋め込み、固定文字列として登録している。
   'language.invalid': `语言无效。可用值：${WEB_SHELL_LANGUAGES.join(', ')}`,
   'language.options': '可用选项：',
   'language.set': '设置 UI 语言',
@@ -3648,6 +3703,9 @@ export const ZH: Messages = {
   'mode.desc.yolo': '自动批准所有工具调用，适合可信任务环境',
   'mode.select': '审批模式',
   'mode.changePending': '模式切换或计划确认尚未完成，请稍后重试。',
+  // 【補足】v.tool（自動承認されたツール名）があればそれを表示し、無ければ一般的な文言を返す。
+  // 末尾の `as MessageValue` は型アサーション（Java のキャストに近いが実行時チェックは無い）で、
+  // 括弧で囲んだ関数式の型を辞書の値の型に合わせるためのもの。
   'mode.autoApproved': ((v) =>
     v?.tool
       ? `已自动批准：${v.tool}`

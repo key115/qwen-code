@@ -21,6 +21,13 @@
 //! `image_png` のコンテンツパート（または書き出したファイルの
 //! パス）、1行の要約、`structuredContent` オブジェクトを返す。
 
+// 【補足】このファイルの役割: MCP ツール `get_desktop_state` の macOS 実装。
+// 特定ウィンドウではなく画面全体を撮影し、エージェント（画像を見る LLM）が
+// 「画面上の座標 (x, y) をクリック」するときの座標の基準を提供する。
+// 縮小しない理由: 縮小すると画像上のピクセル位置と画面座標の対応がずれ、クリック位置が外れるため。
+// 実際の撮影は crate::capture（screencapture コマンド実行）、画面サイズは get_screen_size.rs の
+// main_screen_size() を使う。登録は tools/mod.rs。
+
 use async_trait::async_trait;
 use cua_driver_contract::GetDesktopStateInput;
 use cua_driver_core::{
@@ -54,6 +61,7 @@ fn def() -> &'static ToolDef {
         }),
         read_only: true,
         destructive: false,
+        // 【補足】画面の内容は呼ぶたびに変わりうるため idempotent（同じ結果になる）は false。
         idempotent: false,
         open_world: false,
     })
@@ -93,6 +101,10 @@ impl Tool for GetDesktopStateTool {
         // blocking screencapture subprocess off the async runtime.
         // ディスプレイ全体をネイティブ寸法で取得し、リサイズは行わない。
         // screencapture の同期サブプロセスを非同期ランタイムの外で実行する。
+        // 【補足】spawn_blocking のクロージャは別スレッドへ move（所有権ごと移動）されるため、
+        // 後で使う screenshot_out_file を残すよう clone して渡している。
+        // screenshot_out_file 指定時はファイルに書いてパスを返し、未指定時は base64 文字列で画像を返す
+        // （大きな画像を JSON に埋め込みたくないクライアント向けの選択肢）。
         let out_file = screenshot_out_file.clone();
         let res = tokio::task::spawn_blocking(
             move || -> anyhow::Result<(Option<String>, Option<String>, u32, u32)> {
@@ -115,6 +127,8 @@ impl Tool for GetDesktopStateTool {
             Err(e) => return ToolResult::error(format!("Desktop screenshot task error: {e}")),
         };
 
+        // 【補足】レスポンス組み立て: content（画像 + 要約テキスト）と structured（数値情報）。
+        // screenshot_width（ピクセル）と screen_width（ポイント）の比が scale_factor（Retina なら 2）になる。
         let mut content: Vec<Content> = Vec::new();
         if let Some(b64) = b64_opt {
             content.push(Content::image_png(b64));
@@ -152,6 +166,8 @@ impl Tool for GetDesktopStateTool {
 mod tests {
     use super::*;
 
+    // 【補足】スキーマの契約テスト: 画面全体用ツールなので pid / window_id / capture_mode を受け付けず、
+    // 読み取り専用フラグが正しく、未知の引数を拒否することを確認する。
     #[test]
     fn schema_has_no_pid_or_window_id_and_is_read_only() {
         let d = def();
@@ -178,6 +194,7 @@ mod tests {
         );
     }
 
+    // 【補足】LLM がツールを選ぶ手がかりになる説明文に「全体（full）」「画面/ディスプレイ」の語が含まれることを確認する。
     #[test]
     fn description_mentions_full_and_screen_or_display() {
         let desc = def().description.to_lowercase();

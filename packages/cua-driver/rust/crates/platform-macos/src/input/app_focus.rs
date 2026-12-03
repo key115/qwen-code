@@ -11,6 +11,22 @@ use core_foundation::runloop::{
     CFRunLoopRunInMode,
 };
 
+// 【補足】このファイルの役割: バックグラウンドのアプリへ入力（キー・クリック）を送る前に、
+// そのアプリが「自分はアクティブで、対象ウィンドウがキーウィンドウだ」と認識しているかを
+// プロセスごとに追跡し、足りなければ最小限の準備イベント（Preparation）だけを送る。
+// アプリを本当に最前面へ出す（利用者の作業を奪う）ことはしない。
+// 主な利用箇所:
+// - input/skylight.rs の prepare_background_keyboard / prepare_background_pointer が prepare() を呼ぶ
+// - key_focus_guard.rs の spawn_tap、tools/mod.rs の AppMonitors が track() でリースを保持する
+// 設計の要点: アプリ側の認識（believes_*）は CGEventTap で監視した通知から推定し、
+// 監視が止まった・通知を取り逃した可能性があるときは「何も分からない」状態に戻す（invalidate）。
+// 古い推定を信じて準備を省くと、キー入力が別ウィンドウに届くなどの誤操作につながるため。
+
+// 【補足】入力の前に送る準備の種類。
+// - None: 既にキーフォーカスを持っていると信じられるので何も送らない。
+// - ReturnKeyFocus: アプリはアクティブだがキーフォーカスを失っているので、フォーカスを戻す通知だけ送る。
+// - Activate: アプリが非アクティブと認識しているので、アクティブ化通知を送る。
+// 実際のイベントは input/app_pointer.rs の focus_events() が生成する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Preparation {
     None,
@@ -18,6 +34,11 @@ pub(super) enum Preparation {
     Activate,
 }
 
+// 【補足】1 プロセス分のフォーカス推定状態。
+// - believes_active / believes_focus: 「アプリ自身がアクティブ／キーフォーカスありと思っている」かの推定。
+// - actual_active: NSWorkspace 上で本当に最前面（アクティブ）かどうか。
+// - generation: 推定が無効化・変化するたびに増える世代番号。準備を送っている間に
+//   状態が変わった場合、古い世代の commit を無視するために使う（楽観的ロックに近い考え方）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FocusState {
     believes_active: bool,
@@ -43,6 +64,11 @@ impl FocusState {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    // 【補足】アプリに届いた NSEvent 通知から推定を更新する。
+    // kind 13 は NSEventTypeAppKitDefined で、subtype 1=アプリがアクティブ化、2=非アクティブ化。
+    // 【推測】kind 21 は非公開のシステム通知で、0x1000/0x4000/0xf102/2 はキーフォーカス喪失、
+    // 0x8000 はキーフォーカス獲得を表す（app_pointer.rs の ReturnKeyFocus も 21/0x8000 を送る）。
+    // `subtype as u16` で符号付き i16 を符号なしに読み替えてから 16 進値と照合している。
     fn notification(&mut self, kind: usize, subtype: i16) {
         match (kind, subtype as u16) {
             (13, 1) => {
@@ -59,6 +85,9 @@ impl FocusState {
         }
     }
 
+    // 【補足】準備イベントの送信に成功した後、その効果を推定に反映する。
+    // 送信前に取得した generation と今の値が違えば、送信中にフォーカス喪失などが起きたので反映しない
+    // （成功扱いで上書きすると、実際は失ったフォーカスを「ある」と誤認してしまう）。
     fn commit(&mut self, generation: u64, preparation: Preparation) {
         if self.generation != generation {
             return;
@@ -74,6 +103,10 @@ impl FocusState {
     }
 }
 
+// 【補足】レジストリに登録されるプロセスごとの情報。
+// stamp はプロセス開始時刻などから作る識別子で、同じ PID が別プロセスに再利用された場合を見分ける。
+// owners は FocusLease の保有数（参照カウント）。monitored / click_monitored は
+// それぞれ通知監視タップ・利用者クリック監視タップが動作中かどうか。
 struct ProcessFocus {
     pid: i32,
     stamp: (u64, u64),
@@ -84,6 +117,8 @@ struct ProcessFocus {
     click_monitored: bool,
 }
 
+// 【補足】PID → プロセス情報 の全体表。OnceLock で遅延初期化されるプロセス全体のシングルトン
+// （Java の static final フィールド＋遅延初期化に相当）。各値も Mutex で保護し、監視スレッドと共有する。
 type Registry = Mutex<HashMap<i32, Arc<Mutex<ProcessFocus>>>>;
 
 fn registry() -> &'static Registry {
@@ -95,6 +130,9 @@ fn process_stamp(pid: i32) -> Option<(u64, u64)> {
     crate::ax::enablement::process_start_stamp(pid)
 }
 
+// 【補足】あるプロセスのフォーカス監視を「使用中」に保つためのリース（RAII）。
+// track() で取得し、Drop で owners を減らして 0 になればレジストリから外す。
+// 監視スレッドは owners>0 の間だけ動き続ける。
 pub(crate) struct FocusLease {
     pid: i32,
     stamp: (u64, u64),
@@ -116,6 +154,8 @@ impl FocusLease {
         false
     }
 
+    // 【補足】このリースがまだ有効か: プロセスが同一（stamp 一致）で、レジストリ上の項目が
+    // 自分の持つ項目と同じオブジェクト（Arc::ptr_eq、Java の == による参照比較）であること。
     pub(crate) fn is_current(&self) -> bool {
         process_stamp(self.pid) == Some(self.stamp)
             && registry().lock().is_ok_and(|entries| {
@@ -127,6 +167,9 @@ impl FocusLease {
     }
 }
 
+// 【補足】リース解放時は、レジストリ上の項目が自分のものと同一の場合だけ owners を減らす。
+// 監視の作り直しで置き換わった新しい項目を、古いリースが誤って消さないため（テスト
+// old_lease_cannot_remove_replacement_monitor_for_same_process が検証）。
 impl Drop for FocusLease {
     fn drop(&mut self) {
         if let Ok(mut entries) = registry().lock() {
@@ -150,6 +193,9 @@ impl Drop for FocusLease {
     }
 }
 
+// 【補足】pid のフォーカス監視を開始（既にあれば共有）し、リースを返す。
+// 同じ PID でも stamp が異なる古い項目（別プロセス）は捨ててから作り直す。
+// `?` は Err なら即座に呼び出し元へ返す演算子（Java で例外を上へ投げるのに近い）。
 pub(crate) fn track(pid: i32) -> anyhow::Result<FocusLease> {
     let stamp =
         process_stamp(pid).ok_or_else(|| anyhow::anyhow!("input target process is unavailable"))?;
@@ -186,6 +232,14 @@ pub(crate) fn track(pid: i32) -> anyhow::Result<FocusLease> {
     })
 }
 
+// 【補足】入力直前に呼ばれ、必要な準備イベントを決めて send コールバックで送る。
+// 戻り値 true は「何かを送った」（呼び出し側の skylight.rs は 100ms 待ってから入力する）。
+// 手順:
+// 1. NSWorkspace 上の実際のアクティブ状態と、WindowServer 上のキーフォーカスを調べる。
+// 2. レジストリの項目を取得・作成する（監視スレッドも起動）。
+// 3. 監視が動いていない、または対象ウィンドウが変わったなら推定を捨て、実測値で置き直す。
+// 4. preparation() で必要な準備を決め、None なら何もしない。
+// 5. send を呼び、成功なら commit（世代が同じ場合のみ反映）、失敗なら推定を無効化する。
 pub(super) fn prepare(
     pid: i32,
     window_id: u32,
@@ -262,6 +316,8 @@ pub(super) fn prepare(
     result.map(|()| true)
 }
 
+// 【補足】CGEventTap のコールバック関数型と、非公開 API CGEventTapCreateForPid の関数型。
+// `extern "C"` は C の呼び出し規約で、OS から直接呼ばれる関数ポインタとして使うために必要。
 type TapCallback = unsafe extern "C" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> *mut c_void;
 type CreateTap =
     unsafe extern "C" fn(i32, u32, u32, u64, TapCallback, *mut c_void) -> CFMachPortRef;
@@ -279,6 +335,12 @@ extern "C" {
     ) -> CFMachPortRef;
 }
 
+// 【補足】利用者のクリックを受けて、本当に対象アプリをアクティブ化すべきかの判定。条件:
+// アプリは自分がアクティブだと思っている（ドライバーの準備通知による）が実際は非アクティブで、
+// クリックの送信元がこのドライバー自身ではなく、宛先がアプリ宛てに合成されたものでもなく、
+// マウス直下のウィンドウがそのアプリのもの。
+// つまり「ドライバーのせいで見かけだけアクティブになっているアプリを利用者がクリックした」場面で、
+// 利用者の操作が効くよう本物のアクティブ化に切り替える。
 fn user_click_needs_activation(
     state: FocusState,
     source_pid: i64,
@@ -315,6 +377,9 @@ unsafe extern "C" fn observe_user_click(
         Ok(entry) => (entry.pid, entry.stamp, entry.state),
         Err(_) => return event,
     };
+    // 【補足】event_type 0xFFFFFFFE/0xFFFFFFFF はタップが OS によって無効化された通知
+    // （タイムアウト・利用者入力）。上で監視停止として扱い推定を捨てている。1 は左ボタン押下。
+    // フィールド 41 は送信元プロセス ID、40 は宛先プロセス ID（kCGEventSource/TargetUnixProcessID）。
     let source = CGEventGetIntegerValueField(event, 41);
     let target = CGEventGetIntegerValueField(event, 40);
     if !state.believes_active
@@ -348,6 +413,11 @@ unsafe extern "C" fn observe_user_click(
     event
 }
 
+// 【補足】対象プロセス宛てのイベントを監視するタップのコールバック。
+// 1. タップ無効化通知なら監視停止として推定を捨てる。
+// 2. まず key_focus_guard::observe_event に渡す（null が返ればイベントを握りつぶす）。
+// 3. 種類 13/21 の通知なら NSEvent に変換して種類とサブタイプを読み、FocusState::notification で推定を更新する。
+// autoreleasepool は Objective-C の一時オブジェクトをこのブロックの終わりで解放するための枠。
 unsafe extern "C" fn observe_event(
     _proxy: *mut c_void,
     event_type: u32,
@@ -388,6 +458,14 @@ unsafe extern "C" fn observe_event(
     event
 }
 
+// 【補足】プロセスごとに専用スレッドを立て、そのスレッドの CFRunLoop でタップを動かす。
+// 処理の流れ:
+// 1. 非公開 API CGEventTapCreateForPid を dlsym で動的に探す（無ければ監視しない）。
+// 2. アクティブ化／フォーカス通知（種類 13・21）だけを見るタップを作り、ランループに登録して monitored=true。
+// 3. 0.1 秒ずつランループを回しながら、リースが残っているか・プロセスが同一かを確認し、
+//    見かけだけアクティブな状態（believes_active && !actual_active）の間だけ
+//    利用者クリック監視タップを追加し、不要になれば外す。
+// 4. ループを抜けたらタップを解放し、RemoveEntry の Drop でレジストリからも外す。
 fn start_monitor(pid: i32, process: Arc<Mutex<ProcessFocus>>) {
     // The observer stays inside the native driver. A stopped or unavailable tap
     // invalidates beliefs; it can never turn into a permanent focus cache.
@@ -397,6 +475,7 @@ fn start_monitor(pid: i32, process: Arc<Mutex<ProcessFocus>>) {
     let _ = std::thread::Builder::new()
         .name("cua-app-focus".into())
         .spawn(move || unsafe {
+            // 【補足】スレッドがどの経路で終了しても（早期 return でも）後始末するための RAII ガード。
             struct RemoveEntry(i32, Arc<Mutex<ProcessFocus>>);
             impl Drop for RemoveEntry {
                 fn drop(&mut self) {
@@ -509,6 +588,9 @@ fn start_monitor(pid: i32, process: Arc<Mutex<ProcessFocus>>) {
         });
 }
 
+// 【補足】NSWorkspace のアプリアクティブ化通知を一度だけ購読し、全登録プロセスの
+// actual_active を更新する（アクティブになった PID だけ true、他は false）。
+// focus_steal.rs と同様、専用の NSOperationQueue で受け取り、トークンとキューは意図的に解放しない。
 fn install_activation_observer() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| unsafe {
@@ -548,10 +630,13 @@ fn install_activation_observer() {
     });
 }
 
+// 【補足】テスト。実際のアプリやタップは使わず、状態遷移とリースの寿命管理を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】同じ PID で監視が作り直された後、古いリースを drop しても新しい項目の
+    // owners が減らず、レジストリから消えないことを確認する。
     #[test]
     fn old_lease_cannot_remove_replacement_monitor_for_same_process() {
         let pid = -8172;
@@ -583,6 +668,9 @@ mod tests {
         assert!(Arc::ptr_eq(&retained, &replacement));
     }
 
+    // 【補足】実際に生成した準備イベント（Activate / ReturnKeyFocus）をコールバックへ直接渡し、
+    // NSEvent への変換と推定更新が正しく働くこと、イベント自体はそのまま返す（握りつぶさない）こと、
+    // タップ無効化通知で監視停止・推定破棄になることを確認する。イベントは実際には送信しない。
     #[test]
     fn native_event_callback_decodes_actual_nsevent_selectors_without_posting() {
         use foreign_types::ForeignType;
@@ -622,6 +710,8 @@ mod tests {
         assert_eq!(entry.state.preparation(), Preparation::Activate);
     }
 
+    // 【補足】user_click_needs_activation の各条件を 1 つずつ崩し、すべて揃ったときだけ true になることを確認する
+    // （引数: 状態, 送信元PID, 宛先PID, ドライバーPID=88, アプリPID=42, ウィンドウ所有者）。
     #[test]
     fn only_external_click_on_falsely_active_window_requests_real_activation() {
         let state = FocusState {
@@ -662,6 +752,7 @@ mod tests {
         ));
     }
 
+    // 【補足】準備の種類は推定（believes_*）だけで決まり、実際のアクティブ状態には左右されないことを確認する。
     #[test]
     fn preparation_uses_beliefs_independently_of_actual_activation() {
         for actual_active in [false, true] {
@@ -679,6 +770,8 @@ mod tests {
         }
     }
 
+    // 【補足】キーフォーカス喪失通知では再アクティブ化でなくフォーカス返却だけが必要になり、
+    // 非アクティブ化通知では再びアクティブ化が必要になることを確認する。
     #[test]
     fn notification_loss_requires_focus_return_without_reactivation() {
         let mut state = FocusState::default();
@@ -692,6 +785,7 @@ mod tests {
         assert_eq!(state.preparation(), Preparation::Activate);
     }
 
+    // 【補足】準備送信中にフォーカス喪失通知が来た場合、古い世代での commit が無視されることを確認する。
     #[test]
     fn focus_loss_during_post_cannot_be_overwritten_by_success_commit() {
         let mut state = FocusState::default();
@@ -701,6 +795,7 @@ mod tests {
         assert_eq!(state.preparation(), Preparation::Activate);
     }
 
+    // 【補足】invalidate は推定 2 つを捨てて世代を進めるが、実測の actual_active は残すことを確認する。
     #[test]
     fn unknown_or_stopped_monitor_discards_both_beliefs() {
         let mut state = FocusState {

@@ -32,6 +32,16 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.*;
 
+// 【補足】このファイルの役割: 本物のランタイムワーカー（ビルド済み dist/cli.js を `node ... managed-runtime-worker`
+// で起動した子プロセス）と Spring + H2 の SQL を使い、「ホスト再起動（reboot）を模擬した後でも、保存済みの
+// ワークスペース保持者（holder）を正しく後始末できる」ことを確かめる統合テスト（IT = Integration Test、
+// Maven Failsafe プラグインで実行）。事前に npm run build && npm run bundle が必要（dist/cli.js が無いと失敗）。
+// 主な登場人物:
+//   - RuntimeBrokerService: ランタイムの取得（acquire）・復旧（recoverBinding）を司るブローカー
+//   - WorkspaceRuntimeProvisioner / WorkspaceRuntimeTransport: ワークスペース用のプロセス起動と HTTP 通信
+//   - LocalRebootTestSupport: ローカルプロセス用プロビジョナーを、再起動を模擬できる形で作るテスト支援
+//   - WorkspaceRecoveryContract.Fixture: テナント・セッション・リポジトリ一式を用意する共通フィクスチャ
+
 // Closed after the class, like every Hosted*IT Spring test context: the
 // classes share one failsafe fork, and a cached context keeps its
 // schedulers running for the rest of it.
@@ -59,6 +69,15 @@ class HostedWorkspaceRecoveryWorkerIT {
     @Test
     @Timeout(120)
     void realWorkerAndSpringSqlRecoverSavedHolderAfterSyntheticReboot() throws Exception {
+        // 【補足】テストの流れ:
+        //   1. 1 つ目のブローカーでランタイムを取得し、ワーカープロセスの pid を状態ファイル（state/<id>.json）から得る
+        //   2. ツール実行を準備（prepareExecution）した状態で、ワーカーを強制終了（destroyForcibly）
+        //   3. recoverBinding() で束縛は LOST、準備中の実行は ABANDONED（放棄）になる。ただしワークスペースの
+        //      物理的な保持（assertHeld）はまだ解放されない（プロセスの消滅を確実に証明できていないため）
+        //   4. DB 上でアクセス権削除・セッション削除・ワークスペース REMOVED と「現在の認可」を全て壊す
+        //   5. 再起動を模擬した 2 つ目のブローカー（新プロセスは起動不可 "must-not-run"、現在の認可を参照したら
+        //      AssertionError）で recoverBinding() → 「信頼できるホスト再起動」を停止の証拠として RELEASED になる
+        // つまり後始末は「保存済みの記録」だけを根拠に行い、現在の認可状態には依存しないことを確認している。
         Path bundle = Path.of(System.getProperty("qwen.runtime.worker.bundle",
                 VerificationFixtures.repositoryRoot().resolve("dist/cli.js").toString()))
                 .toAbsolutePath().normalize();

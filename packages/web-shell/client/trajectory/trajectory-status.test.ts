@@ -12,6 +12,15 @@ import {
   trajectoryWarnings,
 } from './trajectory-status';
 
+// 【補足】このファイルの役割: trajectory/trajectory-status.ts の、トラジェクトリパネルの状態表示を決める純粋関数群を検証する。
+// - trajectoryPillState: 上部の状態ピル（ライブ / 接続中 / 再接続中 / 一時停止 / 履歴表示 / 最新へ戻り中 など）
+// - trajectoryWarnings: 表示中に出す警告の一覧（緊急度順）
+// - trajectoryTopBoundary: 一覧の先頭に出す境界行（セッション開始 / さらに過去あり / 読み込み中 / 失敗）
+// - isRetryableFailure: 読み込み失敗を同じカーソルで再試行してよいか
+// UI から判定ロジックを切り出した関数なので、表形式の入力→出力で検証している。
+
+// 【補足】優先順位は「最新へ戻り中」>「履歴表示中」>「追従停止（paused）」> ライブ接続状態。
+// 追従していない（following: false）ならライブ接続が利用不可でも 'paused' と表示する。
 describe('trajectoryPillState', () => {
   const base = {
     windowMode: 'latest' as const,
@@ -34,6 +43,8 @@ describe('trajectoryPillState', () => {
   });
 });
 
+// 【補足】警告は「更新失敗 → 移動（ページ遷移）失敗 → 履歴の欠落 → ライフサイクル情報が不完全」の緊急度順に並ぶ。
+// まだ何も表示していない状態での読み込み失敗は警告にせず、一覧部分自身がエラーとして表示する。
 describe('trajectoryWarnings', () => {
   const quiet = {
     hasTrajectory: true,
@@ -73,6 +84,7 @@ describe('trajectoryWarnings', () => {
   });
 });
 
+// 【補足】先頭境界の優先順位: 過去ページの読み込み失敗 > 読み込み中 > さらに過去がある（truncated）> セッションの先頭。
 describe('trajectoryTopBoundary', () => {
   it('prefers a failure, then loading, then what precedes the window', () => {
     expect(
@@ -94,6 +106,8 @@ describe('trajectoryTopBoundary', () => {
   });
 });
 
+// 【補足】一部しか読めなかった（partial）・読めなかった（unreadable）失敗だけが同じカーソルで再試行可能。
+// カーソル期限切れ（expired）・プロトコル不整合・予算超過（budget）は再試行しても同じ結果になるので不可。
 describe('isRetryableFailure', () => {
   it('retries only reads that can repeat with the same cursor', () => {
     expect(isRetryableFailure({ kind: 'partial' })).toBe(true);

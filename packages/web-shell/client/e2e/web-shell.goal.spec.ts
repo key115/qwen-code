@@ -9,6 +9,16 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 「Goal（ゴール）」機能の E2E テスト。Goal はエージェントに長期目標を与え、
+// 達成まで自律的にターンを回し続けさせる仕組みで、`/goal <目標>` コマンドで作成し、入力欄上部の
+// ステータスストリップ（goal-status-strip）で編集・一時停止・再開・クリアできる。
+// デーモンへの操作は POST /session/:id/goal（action: create/edit/clear 等）として送られる。
+// ここでは、作成・編集・一時停止・キュー（実行中ターンへの割り込みメッセージ）・達成状態の表示・
+// エージェントが Goal を提案した時の承認カードのレイアウトを検証する。
+//
+// 【補足】まだ会話の無い新規タスク画面で `/goal ...` を送ると、
+// 1. まずセッションを作成し（POST /session）、2. Goal 作成要求（action: create）を 1 回だけ送り、
+// 3. 目標文を通常のプロンプトとしては送らない（promptRequests が 0）ことを検証する。
 test('creates a Goal directly from a new task before any chat', async ({
   page,
 }, testInfo) => {
@@ -42,11 +52,23 @@ test('creates a Goal directly from a new task before any chat', async ({
   // Re-check after the strip renders: a regression that forwards the objective
   // as a prompt AFTER the create resolves would land its POST past the
   // synchronous check above and still ship green.
+  // ストリップの描画後にもう一度確認する: create の完了「後」に目標文をプロンプトとして転送してしまう回帰は、
+  // その POST が上の同期的なチェックより後に届くため、上だけでは検出できずテストが通ってしまう。
+  // 【補足】そのため expect.poll で 2 秒間 0 件のままであることを確かめる。
   await expect
     .poll(() => daemon.promptRequests().length, { timeout: 2_000 })
     .toBe(0);
 });
 
+// 【補足】Goal の代表的な操作の流れを通しで検証する:
+// 1. /goal で作成 → ストリップに表示、create 要求、プロンプト要求は 0。
+// 2. 「Edit goal」で編集 → edit 要求に expectedRevision: 1（楽観的排他制御。他者の更新との競合検出用）。
+// 3. 一時停止（Paused）→ 再開（In progress）。
+// 4. ターン実行中にメッセージを送ると、通常の prompt ではなく mid-turn-message（実行中ターンへの割り込み）
+//    として送られ、キュー表示（Queued...）に入る。キューの幅はストリップと揃う（差 1px 未満）。
+// 5. ターン完了後のメッセージは通常の prompt として送られる。
+// 6. 「Clear goal」はブラウザの confirm ダイアログを出さずに clear 要求を送る。
+// capabilities の session_mid_turn_message_* はデーモンが割り込みメッセージに対応していることを示す。
 test('runs the canonical Goal and active-turn queue interaction chain @smoke', async ({
   page,
 }, testInfo) => {
@@ -125,6 +147,7 @@ test('runs the canonical Goal and active-turn queue interaction chain @smoke', a
   expect(midTurnRequests(daemon)).toHaveLength(1);
   await expect(queue).not.toContainText('run while the goal stays active');
 
+  // 【補足】window.confirm などのネイティブダイアログが出たら記録して閉じる。出ないことを後で確認する。
   let confirmationOpened = false;
   page.on('dialog', async (dialog) => {
     confirmationOpened = true;
@@ -139,6 +162,7 @@ test('runs the canonical Goal and active-turn queue interaction chain @smoke', a
   await capture(page, testInfo, '03-goal-cleared.png');
 });
 
+// 【補足】以下は共通ヘルパー（function 宣言は巻き上げられるので、上のテストから呼べる）。
 async function installScenario(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -165,6 +189,9 @@ async function gotoSession(
   await expect(page.getByText('Loading...')).toHaveCount(0);
 }
 
+// 【補足】入力欄を全選択してテキストを入れ、送信ボタンを押す。
+// keyboard.insertText は 1 文字ずつのキー入力ではなく一括挿入なので、`/` によるコマンド補完などの
+// キーイベント起因の挙動に邪魔されにくい【推測】。
 async function submitComposer(page: Page, text: string): Promise<void> {
   const editor = page.locator('[data-web-shell-composer-editor] .cm-content');
   await editor.click();
@@ -175,6 +202,7 @@ async function submitComposer(page: Page, text: string): Promise<void> {
   await page.locator('[data-web-shell-composer-submit]').click();
 }
 
+// 【補足】POST /session/:id/goal（Goal 操作）の要求だけを取り出す。
 function goalControlRequests(daemon: MockDaemonController) {
   return daemon.requests.filter(
     (request) =>
@@ -183,12 +211,14 @@ function goalControlRequests(daemon: MockDaemonController) {
   );
 }
 
+// 【補足】/session/:id/mid-turn-message（実行中ターンへの割り込みメッセージ）の要求だけを取り出す。
 function midTurnRequests(daemon: MockDaemonController) {
   return daemon.requests.filter((request) =>
     /\/session\/[^/]+\/mid-turn-message\/?$/.test(request.path),
   );
 }
 
+// 【補足】テスト結果ディレクトリにページ全体のスクリーンショットを保存する。
 async function capture(
   page: Page,
   testInfo: TestInfo,
@@ -197,6 +227,13 @@ async function capture(
   await page.screenshot({ path: testInfo.outputPath(name), fullPage: true });
 }
 
+// 【補足】Goal 達成状態（goalStatus.kind: 'achieved'）の表示を、デスクトップ幅とモバイル幅で検証する。
+// - 折りたたみ時: 非常に長い目標文を 1 行プレビュー（text-overflow: ellipsis で省略）にし、
+//   「Expand details」ボタンはプレビューの右側・画面内に置く。lastReason（達成理由）は隠す。
+// - タイムスタンプはボタンのホバーでは出ず（ボタン位置も動かない）、プレビューのホバーで表示（opacity 1）。
+// - 展開時: 目標全文と理由を表示し、高さは最大 6 行分でスクロール可能。スクロールしても
+//   「Collapse details」ボタンの位置は変わらない。Space キーで折りたためる。
+// goalStatus は agent_message_chunk の _meta に載って SSE で届く。
 for (const width of [1280, 390]) {
   test(`goal status has a one-line preview and trailing details at ${width}px`, async ({
     page,
@@ -301,6 +338,10 @@ for (const width of [1280, 390]) {
   });
 }
 
+// 【補足】エージェントが propose_goal ツールで Goal を提案した時の承認カード（権限要求 permission_request として届く）を、
+// 3 種類の画面サイズで検証する。長い本文をホバー・タブ切り替え（Full content）・スクロールしても、
+// カードと「Set goal and continue」ボタンの位置が一切動かない（読んでいる最中に誤クリックしない）こと、
+// ボタンを押すまで権限応答が送られず、押すと allow_once を選んだ応答が 1 件送られることを確認する。
 for (const viewport of [
   { width: 1280, height: 720 },
   { width: 320, height: 568 },

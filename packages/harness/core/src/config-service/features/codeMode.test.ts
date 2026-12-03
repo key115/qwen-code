@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: code_mode 機能ゲート（./codeMode.ts）のテスト。
+// Code Mode（codemode/ 配下の機能）を使えるか（enabled）と、ユーザー設定が無いときの既定モード（defaultMode: 'off' | 'on' | 'only'）を、
+// リモートのゲート値と環境変数 QWEN_ENABLE_CODE_MODE（CODE_MODE_FEATURE_ENV）の組み合わせから決める。
+// 利用元は config/config.ts。設定サービスとログをモックしている。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CODE_MODE_FEATURE_ENV,
@@ -27,6 +31,7 @@ vi.mock('../../utils/runLogger.js', () => ({
   runLogger: { log: mocks.log },
 }));
 
+// 【補足】各テストの前にモックを初期化し、開発者の環境に QWEN_ENABLE_CODE_MODE があっても影響しないよう未設定にする。
 beforeEach(() => {
   vi.resetAllMocks();
   vi.stubEnv(CODE_MODE_FEATURE_ENV, undefined);
@@ -38,6 +43,11 @@ describe('code_mode feature gate', () => {
   const off = { enabled: false, defaultMode: 'off' };
   const remoteOnly = { enabled: true, defaultMode: 'only' };
 
+  // 【補足】環境変数（env）とリモートゲート（gate）の組み合わせ表。ルールは次のとおり:
+  // 1. env が真（'1' / 'true' / 前後空白・大文字も可）→ リモートが無効でも enabled: true。defaultMode はリモートの有効な値、無ければ 'on'。
+  // 2. env が偽（'0' / 'false'）→ enabled: false に強制。ただしリモートの defaultMode は保持する。
+  // 3. env が空文字や解釈不能 → 環境変数は無視してリモートの値に従う（リモートも無ければ off）。
+  // リモートの不正な defaultMode（'invalid'）は 'off' に補正される。
   it.each([
     { env: '1', gate: undefined, expected: on },
     { env: 'true', gate: undefined, expected: on },
@@ -86,6 +96,8 @@ describe('code_mode feature gate', () => {
     },
   );
 
+  // 【補足】環境変数が無い場合、値が無い・false・壊れた値・enabled が boolean でない値などはすべて無効になり、
+  // かつ 'code_mode' キーで設定サービスを参照していることを確認する。
   it.each([
     undefined,
     null,
@@ -103,6 +115,7 @@ describe('code_mode feature gate', () => {
     expect(mocks.getConfigValue).toHaveBeenCalledWith(CODE_MODE_FEATURE_GATE);
   });
 
+  // 【補足】true / 'true' / '1' / { enabled: true } / JSON 文字列はすべて有効扱い。defaultMode を指定していなければ 'off'。
   it.each([true, 'true', '1', { enabled: true }, '{"enabled":true}'])(
     'accepts enabled ConfigService values: %j',
     (value) => {
@@ -112,6 +125,7 @@ describe('code_mode feature gate', () => {
     },
   );
 
+  // 【補足】リモートの defaultMode（'off' / 'on' / 'only'）はオブジェクトでも JSON 文字列でもそのまま読めることを確認する。
   it.each(['off', 'on', 'only'] as const)(
     'reads the remote defaultMode %s from objects and JSON',
     (defaultMode) => {
@@ -123,6 +137,7 @@ describe('code_mode feature gate', () => {
     },
   );
 
+  // 【補足】defaultMode が省略・不正（型違いや空文字など）のときは 'off' に落ちることを確認する。
   it.each([undefined, null, true, 1, '', 'invalid'])(
     'falls back to off for an omitted or invalid defaultMode: %j',
     (defaultMode) => {
@@ -134,6 +149,7 @@ describe('code_mode feature gate', () => {
     },
   );
 
+  // 【補足】defaultMode だけ指定され enabled が無い場合、機能そのもの（マスタースイッチ）は無効のままであることを確認する。
   it('keeps the master switch disabled when only a defaultMode is supplied', () => {
     mocks.getConfigValue.mockReturnValue({ defaultMode: 'on' });
     expect(getCodeModeFeatureConfig()).toEqual({
@@ -142,6 +158,7 @@ describe('code_mode feature gate', () => {
     });
   });
 
+  // 【補足】有効値をキャッシュして持ち続けず、毎回最新の値で判定することを確認する（無効化や削除が即座に反映される）。
   it('does not retain an enabled value after the source changes or removes it', () => {
     mocks.getConfigValue.mockReturnValue({ enabled: true });
     expect(getCodeModeFeatureConfig().enabled).toBe(true);
@@ -153,6 +170,7 @@ describe('code_mode feature gate', () => {
     expect(getCodeModeFeatureConfig().enabled).toBe(false);
   });
 
+  // 【補足】registerCodeModeFeature() は 'code_mode' を購読し、変更を受け取るたびに「解決後の設定」を診断ログに出すことを確認する。
   it('subscribes to rollout changes for diagnostics', () => {
     registerCodeModeFeature();
     expect(mocks.subscribeConfigValue).toHaveBeenCalledWith(

@@ -1,4 +1,7 @@
 import { test, expect } from '@playwright/test';
+// 【補足】このファイルの役割: src/png.ts の簡易 PNG パーサー（ヘッダーから幅・高さを読む）の単体テスト。
+// 1x1 の正しい PNG（base64）でサイズが読めること、PNG でないバイト列では例外になることを確認する。
+// スクリーンショットのサイズ検証（android.ts / ios.ts のテスト）はこのパーサーに依存している。
 import { PNG } from '../src/png';
 
 test.describe('png', () => {

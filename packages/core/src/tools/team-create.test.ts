@@ -11,6 +11,14 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { TeamCreateTool } from './team-create.js';
 
+// 【補足】このファイルの役割: TeamCreateTool（team-create.ts）の単体テスト。
+// team_create はリーダーエージェントが複数のチームメイト（サブエージェント）と協調作業するための
+// 「エージェントチーム」を作成するツール。作成すると TeamManager が Config に設定され、
+// <グローバル qwen ディレクトリ>/teams/<名前>/config.json にチーム情報（リーダーの PID・セッション ID 等）が書かれる。
+// 検証内容: ツール説明文の正確さ（#9283）・作成成功・各種エラー（Arena 実行中、既存チーム、名前不正）・
+// コンテナ実行必須時の拒否・死んだセッションが残したチームの取り戻し・稼働中チームの保護。
+
+// 【補足】グローバル設定ディレクトリを一時ディレクトリに差し替えるモック。
 vi.mock('../config/storage.js', () => {
   let mockDir = '/tmp/test';
   return {
@@ -69,10 +77,19 @@ describe('TeamCreateTool', () => {
     // the leader receives on idle — the automatic idle report is the
     // teammate's OWN final answer. A description promising a peer-DM
     // summary makes coordination look more observable than it is.
+    //
+    // 日本語
+    // TeammateIdleEvent（チームメイトが待機状態になったイベント）は {agentId, name, timestamp} しか持たず、
+    // それにも、リーダーが待機時に受け取る他の何にも、メンバー同士のメッセージ（peer DM）の要約は付かない。
+    // 自動で届く待機報告はそのチームメイト自身の最終回答である。peer DM の要約があると約束する説明文は、
+    // 協調作業を実際より観測しやすいように見せてしまう（モデルが存在しない情報を当てにする）。
     expect(description).not.toContain('Peer DM visibility');
     expect(description).not.toContain('brief summary is included');
     // And it states what the leader ACTUALLY receives on idle, so the
     // gap cannot silently grow back in the other direction.
+    // 日本語: さらに、待機時にリーダーが「実際に」受け取るものを明記していることも確認する。
+    // そうすれば逆方向（説明不足）のずれが黙って再発することもない。
+    // 【補足】replace(/\s+/g, ' ') は説明文の改行・連続空白を 1 つの空白にまとめ、折り返し位置に依存せず比較するため。
     expect(description.replace(/\s+/g, ' ')).toContain(
       "the runtime forwards that teammate's final text output of the turn to you automatically",
     );
@@ -109,6 +126,12 @@ describe('TeamCreateTool', () => {
     expect(result.llmContent).toContain('A dev team');
   });
 
+  // 【補足】エージェント実行バックエンドが 'container'（コンテナ内実行が必須）の場合、
+  // team_create は未対応なので拒否する。その際ディスク上の状態を一切変えないことを 3 パターンで確認する:
+  //   - empty: 何も無い
+  //   - orphan: config.json は無いがタスクと受信箱（inbox）の残骸がある
+  //   - stale: 加えて、死んだリーダー PID の config.json がある（通常なら取り戻し対象）
+  // 拒否前に取り戻し・削除処理が走ってデータを消してしまう退行を防ぐ。
   it.each(['empty', 'orphan', 'stale'])(
     'refuses required-container teams without changing %s state',
     async (state) => {
@@ -160,6 +183,7 @@ describe('TeamCreateTool', () => {
     },
   );
 
+  // 【補足】'!!!' は正規化（使えない文字の除去）すると空になるので「名前が必要」エラーになる。
   it('returns error for empty team name', async () => {
     const tool = new TeamCreateTool(makeConfig());
     const invocation = tool.build({ team_name: '!!!' });
@@ -168,6 +192,7 @@ describe('TeamCreateTool', () => {
     expect(result.llmContent).toContain('required');
   });
 
+  // 【補足】Arena（複数モデルに同じ課題を競わせる機能）実行中はチームを作れない。
   it('returns error when arena is active', async () => {
     const tool = new TeamCreateTool(makeConfig({ arenaManager: {} }));
     const invocation = tool.build({ team_name: 'test' });
@@ -198,6 +223,8 @@ describe('TeamCreateTool', () => {
     expect(teamFile.leadAgentId).toContain('leader');
     // Owner identity is what lets a later team_create distinguish a
     // live owner from a stranded leftover.
+    // 日本語: 所有者の識別情報（PID・セッション ID）があることで、後の team_create が
+    // 「稼働中の所有者」と「放置された残骸」を見分けられる。
     expect(teamFile.leadPid).toBe(process.pid);
     expect(teamFile.leadSessionId).toBe('test-session-id');
   });
@@ -205,6 +232,8 @@ describe('TeamCreateTool', () => {
   it('reclaims a team stranded by a dead session', async () => {
     // Simulate a prior session that exited without team_delete: its
     // team file is on disk and its recorded lead process is gone.
+    // 日本語: team_delete せずに終了した過去のセッションを模擬する。チームファイルはディスクに残っているが、
+    // 記録されたリーダープロセスはもう存在しない（spawnSync で作った終了済みプロセスの PID を使う）。
     const child = spawnSync(process.execPath, ['-e', '']);
     const teamDir = path.join(tmpDir, 'teams', 'stranded');
     await fs.mkdir(teamDir, { recursive: true });
@@ -240,6 +269,8 @@ describe('TeamCreateTool', () => {
         leadAgentId: 'leader@occupied',
         // The test runner's parent is alive for the test's duration
         // and is not this process.
+        // 日本語: テストランナーの親プロセス（ppid）はテスト中ずっと生きており、かつこのプロセス自身ではない。
+        // つまり「別の稼働中セッションが所有するチーム」を表せる。
         leadPid: process.ppid,
         members: [],
       }),

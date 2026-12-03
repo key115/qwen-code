@@ -18,10 +18,27 @@ import {
   parseWeComWebhookConfig,
 } from './WeComWebhookChannel.js';
 
+// 【補足】このファイルの役割: 送信専用チャネル WeComWebhookChannel（WeComWebhookChannel.ts、
+// channelType 'wecom-webhook'）の単体テスト。大きく 3 つの観点を検証する。
+// 1) configuration: webhookUrl の厳格な検証（公式ホスト・パス・key 1 つだけ）と、
+//    エラーメッセージに秘密の key を含めないこと
+// 2) delivery: 送信本文（markdown_v2）、4096 バイト上限、宛先の判定、HTTP/WeCom エラーの
+//    'permanent'（再試行しても無駄）/'transient'（再試行してよい・届いた可能性あり）分類、
+//    応答本文の読み込み上限、リダイレクト拒否、例外の中身（URL や本文）を外に漏らさないこと
+// 3) lifecycle: connect/disconnect の世代管理、タイムアウト、送信中リクエストの中断と完了待ち（drain）
+// グローバルの fetch を vi.fn() に差し替え（stubGlobal）、実際の WeCom には通信しない。
+// プロキシ経由の送信は WeComWebhookChannel.proxy.test.ts 側で検証している。
+
+// 【補足】テスト用の Webhook URL（key=private-token が秘密値。エラー文に出ないかの検査に使う）と、
+// 能動送信（deliverProactive）の宛先。`as const` で type をリテラル型 'chat' に固定している
+// （付けないと string 型に広がり、宛先の型に合わなくなる）。
 const WEBHOOK_URL =
   'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=private-token';
 const TARGET = { channelName: 'robot', type: 'chat' as const, id: 'default' };
 
+// 【補足】protected な判定メソッドをテストから呼ぶためのサブクラス。
+// source ごとに、能動送信（delivery）・ループ（loop、定期実行の結果送信など）・
+// Webhook 起点（webhook）の宛先として受け付けるかを返す。
 class TestChannel extends WeComWebhookChannel {
   accepts(target: SessionTarget, source: 'delivery' | 'loop' | 'webhook') {
     if (source === 'delivery')
@@ -35,6 +52,10 @@ const channels: WeComWebhookChannel[] = [];
 const fetchMock = vi.fn<typeof fetch>();
 const realFetch = globalThis.fetch;
 
+// 【補足】テスト用チャネルを生成するヘルパー。bridge（エージェントとの橋渡し）は EventEmitter に
+// newSession/prompt/loadSession のモックを足しただけの偽物で、送信専用チャネルが
+// エージェントのセッションを作ったり prompt を送ったりしないことの確認に使う。
+// 生成したチャネルは channels に積み、afterEach でまとめて切断する。
 function make(extra: Record<string, unknown> = {}) {
   const bridge = Object.assign(new EventEmitter(), {
     newSession: vi.fn(),
@@ -66,6 +87,7 @@ function expectedPayload(content: string) {
   return { msgtype: 'markdown_v2', markdown_v2: { content } };
 }
 
+// 【補足】既定では fetch は常に `{ errcode: 0 }`（WeCom の成功応答）を返す。各テストで必要に応じて上書きする。
 beforeEach(() => {
   fetchMock.mockReset();
   fetchMock.mockImplementation(async () => Response.json({ errcode: 0 }));
@@ -82,6 +104,12 @@ afterEach(async () => {
 });
 
 describe('WeCom webhook configuration', () => {
+  // 【補足】拒否すべき URL の一覧。未設定・空・数値、前後の空白/改行、未解決の環境変数参照、
+  // key なし/空、パーセントエンコードによる偽装（%70rivate, %6bey, %73end）、key の重複や余分な
+  // パラメータ、パスの `./` や `../`、バックスラッシュ、フラグメント、http、類似ドメイン
+  // （qyapi.weixin.qq.com.evil.test）、別ポート、ユーザー情報付き、別パスなど。
+  // URL パーサの正規化で見た目と実際の宛先がずれる攻撃を防ぐため、細かく列挙している。
+  // エラーメッセージは固定文言で、入力値（秘密の key を含みうる）を含めないことも確認する。
   it.each([
     undefined,
     '',
@@ -121,6 +149,7 @@ describe('WeCom webhook configuration', () => {
     },
   );
 
+  // 【補足】key は UUID 形式などを要求せず、URL で予約されていない文字（英数字と `._~-`）なら受け付ける。
   it('accepts URL-unreserved keys without requiring an undocumented UUID shape', () => {
     const webhookUrl =
       'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=Token_123.~-';
@@ -129,6 +158,8 @@ describe('WeCom webhook configuration', () => {
     );
   });
 
+  // 【補足】不正な URL のまま connect() した場合、例外になり（メッセージに key が含まれない）、
+  // その後の送信も「準備できていない」として 'permanent' で拒否され、fetch も呼ばれないこと。
   it('rejects an untrusted endpoint while connecting and stays unready', async () => {
     const { channel } = make({
       webhookUrl:
@@ -149,6 +180,8 @@ describe('WeCom webhook configuration', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】connect() は設定検証だけで、WeCom への疎通確認（テスト送信）もエージェントのセッション作成もしない。
+  // 疎通確認で余計なメッセージがグループに投稿されるのを避けるため。
   it('does not verify remote credentials or create a session while connecting', async () => {
     const { channel, bridge } = make();
     await channel.connect();
@@ -159,6 +192,9 @@ describe('WeCom webhook configuration', () => {
 });
 
 describe('WeCom webhook delivery', () => {
+  // 【補足】ChannelBase.deliverProactive()（能動送信の入口）から送ると、Webhook URL へ
+  // POST・JSON・redirect: 'error'（リダイレクトを追わない）・中断用 signal 付きで、
+  // markdown_v2 形式の本文がそのまま送られること。中国語・絵文字・Markdown・長文で確認する。
   it.each([
     '完成报告 😀\nsecond line',
     '## Daily report\n\n**Completed**\n> Summary\n[Details](https://example.com/report)',
@@ -181,6 +217,8 @@ describe('WeCom webhook delivery', () => {
     expect(bridge.prompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】`<@all>` や `@all` のようなメンション風の文字列があっても、mentioned_list などの
+  // メンション用フィールドを勝手に追加せず、本文を改変せずに送ること（意図しない全員通知を防ぐ）。
   it('preserves Markdown and mention-like input without adding mention fields', async () => {
     const { channel } = make();
     const text = [
@@ -202,6 +240,11 @@ describe('WeCom webhook delivery', () => {
     );
   });
 
+  // 【補足】上限は「文字数」ではなく本文の UTF-8 バイト数で 4096 バイト。中国語（3 バイト）、
+  // 絵文字（4 バイト）、JSON でエスケープされて長くなる `"` や `\\` でも、
+  // ちょうど 4096 バイトなら送れて（JSON 化後の送信データは 4096 超でもよい）、
+  // 1 バイト超えると fetch せずに 'permanent' で拒否されることを確認する。
+  // （黙って切り詰めると内容が欠けるので、拒否して呼び出し側に知らせる設計）
   it.each([
     ['ASCII', 'a'.repeat(4_096)],
     ['Chinese', '中'.repeat(1_365) + 'a'],
@@ -228,6 +271,11 @@ describe('WeCom webhook delivery', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】宛先の判定。このチャネルが送れるのは「自チャネル名・chat 型・id 'default'」の
+  // 1 グループだけ。別チャネル名・user 型・別 id・URL を id に入れたものは拒否する。
+  // また SessionTarget としては能動送信（delivery）だけ受け付け、スレッド付きや
+  // loop/webhook 起点（エージェント実行の結果をここへ返す用途）は受け付けない。
+  // 空白だけの本文も送らない。
   it('accepts only its exact logical group target and excludes execution targets', async () => {
     const { channel } = make();
     await channel.connect();
@@ -258,6 +306,10 @@ describe('WeCom webhook delivery', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】HTTP 200 でも本文の errcode が 0 以外なら失敗。-1（システム繁忙）、45009/45033
+  // （呼び出し頻度・同時実行の上限）は時間を置けば成功しうるので 'transient'、
+  // それ以外（無効な key など）は 'permanent'。エラー文はコード番号だけで、
+  // WeCom の errmsg（URL や本文を含みうる）や元例外（cause）を含めないことを確認する。
   it.each([
     [93000, 'permanent'],
     [93001, 'permanent'],
@@ -288,6 +340,8 @@ describe('WeCom webhook delivery', () => {
     },
   );
 
+  // 【補足】HTTP エラーは 408/425/429/5xx を 'transient'、それ以外の 4xx を 'permanent' に分類。
+  // 応答本文は読まずに cancel()（接続資源を解放）し、自動リトライもしない（fetch は 1 回だけ）。
   it.each([
     [400, 'permanent'],
     [403, 'permanent'],
@@ -316,6 +370,8 @@ describe('WeCom webhook delivery', () => {
     },
   );
 
+  // 【補足】成功ステータスでも本文が無ければ WeCom が受理したと確認できないので、
+  // 「届いた可能性あり」の 'transient' エラーにする。
   it.each([200, 204])(
     'rejects HTTP %s without a body as an unacknowledged delivery',
     async (status) => {
@@ -333,6 +389,9 @@ describe('WeCom webhook delivery', () => {
     },
   );
 
+  // 【補足】ローカルに 302 を返す本物の HTTP サーバーを立て、本物の fetch で確認する。
+  // redirect: 'error' によりリダイレクト先へはアクセスせず（受信パスは '/hook' のみ）、
+  // エラー文にもリダイレクト先（key を含む）を出さないこと。
   it('rejects a real redirect without following it or exposing its destination', async () => {
     const requests: string[] = [];
     const server = createServer((request, response) => {
@@ -367,6 +426,9 @@ describe('WeCom webhook delivery', () => {
     }
   });
 
+  // 【補足】成功応答の形式が不正なケース。JSON でない、オブジェクトでない、errcode が無い・
+  // 文字列・真偽値・安全な整数の範囲外・無限大・小数など。errcode が厳密に数値の 0 でなければ
+  // 成功と見なさず 'transient' で失敗させる（成功を誤認すると通知が欠落したことに気づけない）。
   it.each([
     'not-json',
     'null',
@@ -392,6 +454,7 @@ describe('WeCom webhook delivery', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】応答本文の読み込み上限（16384 バイト）ちょうどなら受け付ける境界値テスト。
   it('accepts numeric success at the response byte limit', async () => {
     const { channel } = make();
     const body = JSON.stringify({ errcode: 0 });
@@ -403,6 +466,8 @@ describe('WeCom webhook delivery', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】上限を超える応答本文（中国語 5500 文字 ≒ 16.5KB）は、文字数でなくバイト数で判定して
+  // 読み込みを打ち切り、ストリームを cancel() すること（巨大応答でメモリを使い切らないため）。
   it('bounds response reading in bytes and cancels an oversized body', async () => {
     const cancel = vi.fn();
     const body = new ReadableStream<Uint8Array>({
@@ -429,6 +494,8 @@ describe('WeCom webhook delivery', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】1 つ 1 つは小さいチャンク（8KB）でも、合計で上限を超えたら打ち切ること。
+  // チャンク単位でしか見ていないと、小分けにした巨大応答をすり抜けさせてしまう。
   it('bounds the cumulative response size across individually small chunks', async () => {
     const bytes = new TextEncoder().encode(
       JSON.stringify({ errcode: 0 }) + ' '.repeat(3 * 8_192),
@@ -459,6 +526,8 @@ describe('WeCom webhook delivery', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】通信例外（fetch の reject）のメッセージに URL や本文が含まれていても、
+  // それを外に出さず固定文言の 'transient' エラーにすること。また送信本文は切り詰めずにそのまま送っていること。
   it('does not truncate outgoing text or expose a transport exception', async () => {
     const text = 'x'.repeat(4_096);
     fetchMock.mockRejectedValueOnce(new Error(`${WEBHOOK_URL} ${text}`));
@@ -478,6 +547,8 @@ describe('WeCom webhook delivery', () => {
 });
 
 describe('WeCom webhook lifecycle', () => {
+  // 【補足】fetch を「応答が返ってこない」状態にするヘルパー。AbortSignal が発火したときだけ reject する。
+  // タイムアウトや disconnect による中断を検証するために使う。
   function stall() {
     fetchMock.mockImplementation(
       (_url, options) =>
@@ -491,6 +562,8 @@ describe('WeCom webhook lifecycle', () => {
     );
   }
 
+  // 【補足】connect() の完了前に disconnect() されたら、connect() は 'permanent' のキャンセルエラーで終わり、
+  // 後から接続済み状態にならないこと（世代番号 lifecycle による古い connect の無効化）。
   it('does not become ready after disconnect interrupts startup', async () => {
     const { channel } = make();
     const connecting = channel.connect();
@@ -506,6 +579,10 @@ describe('WeCom webhook lifecycle', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】偽のタイマー（vi.useFakeTimers）で時間を進め、15 秒のタイムアウトを検証する。
+  // 1) 未接続なら送信は拒否 2) 14.999 秒時点ではまだ中断されていない
+  // 3) 15 秒ちょうどで signal が abort され、「届いた可能性あり」の 'transient' タイムアウトエラーになる。
+  // `void pending.then(...)` は Promise の完了を settled フラグで観測するためのもの（void は戻り値を無視する明示）。
   it('requires readiness and aborts an actual pending request at its timeout', async () => {
     vi.useFakeTimers();
     const { channel } = make();
@@ -540,6 +617,10 @@ describe('WeCom webhook lifecycle', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】2 件を並行送信し、1 件目が完了（成功/失敗）した後に disconnect() した場合、
+  // 中断（abort）されるのは送信中の 2 件目だけで、完了済みの 1 件目には影響しないこと。
+  // さらに waitForDisconnect() は 2 件目が実際に終わる（release で reject させる）まで解決しないこと。
+  // `await new Promise(setImmediate)` はイベントループを 1 周させ、保留中の処理を進めるための定番の書き方。
   it.each([true, false])(
     'only cancels and drains the pending request after another settles (success=%s)',
     async (success) => {
@@ -591,6 +672,9 @@ describe('WeCom webhook lifecycle', () => {
     },
   );
 
+  // 【補足】disconnect() 直後に再接続（connect()）しても、前の世代の送信中リクエストが終わる（drain）までは
+  // 接続完了にならず、その間の送信は「準備できていない」で拒否されること。
+  // 前世代のリクエストが終わった後は再接続が完了し、普通に送信できる。
   it('keeps reconnect pending until the previous lifecycle has drained', async () => {
     let release!: () => void;
     fetchMock.mockImplementationOnce(
@@ -632,6 +716,9 @@ describe('WeCom webhook lifecycle', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】並行する 2 件の送信中に disconnect() すると、両方が即座に abort され、
+  // 両方が終わるまで waitForDisconnect() は解決しない（1 件終わっただけではまだ）。
+  // 切断後は送信不可、再度 connect() すれば送信できるようになることも確認する。
   it('cancels and drains concurrent sends on disconnect, then can reconnect', async () => {
     const { channel } = make();
     await channel.connect();

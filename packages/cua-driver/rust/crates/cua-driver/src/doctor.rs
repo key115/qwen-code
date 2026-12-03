@@ -46,6 +46,15 @@
 //! macOS では従来のクリーンアップ（LaunchAgent の plist と更新スクリプト）を行い、TCC、
 //! cdhash、インストール構成の詳細をすべて表示する `qwen-cua-driver diagnose` を案内する。
 
+// 【補足】このファイルの役割: `qwen-cua-driver doctor` サブコマンドの診断ロジック。
+// - 呼び出し元: cli.rs の run_doctor_cmd() が `crate::doctor::run()` を呼び、返された Report を
+//   to_text() または to_json()（--json 指定時）で表示し、has_errors() で終了コードを決める。
+// - データ構造: Probe（1 件の診断結果: ラベル・判定・要約・詳細）を Report に積み上げるだけの単純な構成。
+// - プラットフォーム別の診断は `append_platform_probes` を OS ごとに `#[cfg(target_os = ...)]` で
+//   別実装している（同名関数がビルド対象 OS に応じて 1 つだけコンパイルされる）。
+// 「AI エージェントがウィンドウ操作できない」といった問題の原因（セッション 0、X11 未接続など）を
+// 利用者が自分で切り分けられるようにするためのもの。
+
 use std::path::PathBuf;
 
 /// Probe outcome.
@@ -59,6 +68,7 @@ pub enum Status {
 }
 
 impl Status {
+    // 【補足】表示・JSON 用の短い文字列。テキスト表示では `[ok  ]` のように 4 文字幅で揃えて出す。
     fn tag(self) -> &'static str {
         match self {
             Status::Ok => "ok",
@@ -90,6 +100,9 @@ pub struct Probe {
     pub detail: Option<String>,
 }
 
+// 【補足】判定ごとのコンストラクター（ok / warn / err）と、詳細を追加する with_detail。
+// `impl Into<String>` は「String に変換できる型なら何でも受け取る」引数型で、&str も String も渡せる。
+// with_detail は self を受け取って返すビルダー形式なので `Probe::warn(...).with_detail(...)` と連結できる。
 impl Probe {
     pub fn ok(label: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
@@ -170,6 +183,11 @@ impl Report {
 
     /// JSON rendering: `{ "probes": [...], "ok": bool }`. Each probe is
     /// `{ "label", "status", "message", "detail" }`.
+    ///
+    /// 日本語
+    /// JSON 形式で出力する: `{ "probes": [...], "ok": bool }`。各診断は
+    /// `{ "label", "status", "message", "detail" }` の形になる（detail は存在する場合のみ）。
+    /// 【補足】"ok" は has_errors() の否定で、スクリプトや CI が結果全体の成否を判定するのに使う。
     pub fn to_json(&self) -> serde_json::Value {
         let probes: Vec<serde_json::Value> = self
             .probes
@@ -300,6 +318,7 @@ fn probe_home_dir() -> Probe {
 ///
 /// `telemetry status` と同じ方法で、永続化された
 /// 設定と環境変数を反映した実効状態を調べる。
+// 【補足】テレメトリ（利用統計の送信）が有効か無効か、その設定の出どころ（環境変数・設定ファイル等）を表示する。
 fn probe_telemetry() -> Probe {
     let status = crate::telemetry::status();
     if status.enabled {
@@ -493,6 +512,9 @@ fn probe_at_spi_bus_via_gdbus(timeout: std::time::Duration) -> bool {
     }
 }
 
+// 【補足】子プロセスの終了をタイムアウト付きで待つ。標準ライブラリの wait() には期限が無いため、
+// try_wait()（終了していなければ即 None を返す非ブロッキング版）を最大 15ms 間隔でポーリングする。
+// 戻り値: Ok(Some(status)) = 期限内に終了、Ok(None) = タイムアウト。
 #[cfg(target_os = "linux")]
 fn wait_for_child(
     child: &mut std::process::Child,
@@ -514,6 +536,8 @@ fn wait_for_child(
     }
 }
 
+// 【補足】Linux の診断: (1) DISPLAY 環境変数（X11 のみ対応）、(2) X11 でウィンドウを列挙できるか、
+// (3) AT-SPI（Linux のアクセシビリティ基盤。ウィンドウ内の UI 要素の取得に必要）のバスに到達できるか。
 #[cfg(target_os = "linux")]
 fn append_platform_probes(report: &mut Report) {
     let display = std::env::var("DISPLAY").ok().filter(|v| !v.is_empty());
@@ -589,6 +613,8 @@ fn append_platform_probes(report: &mut Report) {
     }
 }
 
+// 【補足】macOS の診断: 旧バージョンが残した自動更新用の LaunchAgent（plist）と更新スクリプトがあれば
+// 削除する（診断というより掃除を兼ねる）。TCC 権限などの詳しい確認は `diagnose` コマンドに任せる。
 #[cfg(target_os = "macos")]
 fn append_platform_probes(report: &mut Report) {
     // The legacy cleanup behavior — preserved as opportunistic probes so
@@ -642,6 +668,7 @@ fn append_platform_probes(report: &mut Report) {
     ));
 }
 
+// 【補足】上記 3 OS 以外でもビルドが通るようにするための代替実装（警告を 1 件出すだけ）。
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn append_platform_probes(report: &mut Report) {
     report.push(Probe::warn(
@@ -673,6 +700,8 @@ pub fn run() -> Report {
 mod tests {
     use super::*;
 
+    // 【補足】テキスト表示の書式（タグの幅揃え、detail の各行のインデント）を確認する。
+    // 出力を grep する利用者やスクリプトのため、書式が崩れないことを保証する。
     #[test]
     fn report_to_text_renders_status_tag_and_message() {
         let mut r = Report::default();
@@ -687,6 +716,7 @@ mod tests {
         assert!(text.contains("[err ] c: charlie"));
     }
 
+    // 【補足】err が 1 件でもあれば JSON の "ok" が false になること、各診断の status が出力されることを確認する。
     #[test]
     fn report_to_json_marks_ok_false_when_any_error() {
         let mut r = Report::default();
@@ -698,6 +728,7 @@ mod tests {
         assert_eq!(json["probes"][1]["status"], "err");
     }
 
+    // 【補足】warn だけなら "ok" は true のままであること（警告で失敗扱いにしない仕様）を確認する。
     #[test]
     fn report_to_json_marks_ok_true_when_only_warnings() {
         let mut r = Report::default();
@@ -709,6 +740,8 @@ mod tests {
         assert_eq!(json["ok"], serde_json::Value::Bool(true));
     }
 
+    // 【補足】以下 2 つは wait_for_child のテスト。すぐ終わる `true` コマンドでは終了状態が返り、
+    // 5 秒眠る `sleep 5` を 10ms で待つとタイムアウト（None）になることを確認する。後者は後始末で kill する。
     #[cfg(target_os = "linux")]
     #[test]
     fn wait_for_child_reports_exit() {
@@ -748,6 +781,7 @@ mod tests {
         assert_eq!(t.label, "telemetry");
     }
 
+    // 【補足】run() 全体を実行し、共通 4 件 + OS 固有 1 件以上の結果が得られることを確認する。
     #[test]
     fn run_emits_at_least_cross_platform_probes() {
         let report = run();

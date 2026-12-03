@@ -13,6 +13,17 @@ import type {
   SessionFacets,
 } from '../types/StaticInsightTypes.js';
 
+// 【補足】このファイルの役割: DataProcessor（./DataProcessor.ts）の単体テスト。DataProcessor は /insight レポートの
+// データ集計の中核で、StaticInsightGenerator.generateStaticInsight() から generateInsights() が呼ばれる。処理の流れ:
+//   1. scanChatFiles: ~/.qwen/projects/<プロジェクト>/chats/*.jsonl（セッションの会話記録）を探す
+//   2. generateMetrics: 定量指標（メッセージ数、ヒートマップ、連続日数 streak、活動時間帯、ツール使用数、変更行数）を集計
+//   3. generateFacets / analyzeSession: 各セッションを LLM に分析させ「facets」（目的・結果・満足度・摩擦など）を得る
+//      （facets は facets ディレクトリに JSON でキャッシュし、次回は再利用する）
+//   4. aggregateFacetsData / generateQualitativeInsights: facets を集約し、LLM にセクションごとの定性分析を書かせる
+// テストでは private メソッドを `as unknown as { メソッド名(...): ... }` で型を付け替えて直接呼ぶ
+// （TypeScript の private はコンパイル時だけの制約なので、実行時には呼べる）。
+// LLM の出力は信用できない入力として扱い、不正な値を正規化（normalize）することも重要な検証対象。
+
 const mockLogger = vi.hoisted(() => ({
   info: vi.fn(),
   error: vi.fn(),
@@ -20,8 +31,13 @@ const mockLogger = vi.hoisted(() => ({
   debug: vi.fn(),
 }));
 const mockRunSideQuery = vi.hoisted(() => vi.fn());
+// 【補足】runSideQuery は core の「本筋の会話とは別に LLM へ単発の問い合わせをする」関数。
+// DataProcessor はこれで LLM に JSON を生成させる。テストでは mockGenerateJson に転送して結果を制御する。
 
 // Mock dependencies
+// 依存モジュールをモックする
+// 【補足】core はほぼ本物（importActual）を使い、JSONL 読み込み（read）・デバッグロガー・runSideQuery だけ差し替える。
+// fs/promises は全面的にモックし、実ファイルシステムには触れない。
 vi.mock('@qwen-code/qwen-code-core', async () => {
   const actual = await vi.importActual<
     typeof import('@qwen-code/qwen-code-core')
@@ -46,6 +62,7 @@ vi.mock('fs/promises', () => ({
 import fs from 'fs/promises';
 import { read as readJsonlFile } from '@qwen-code/qwen-code-core';
 
+// 【補足】vi.mocked() は型だけを「モック関数の型」に付け替えるヘルパー（mockResolvedValue 等を型安全に呼べる）。
 const mockedFs = vi.mocked(fs);
 const mockedReadJsonlFile = vi.mocked(readJsonlFile);
 
@@ -54,6 +71,8 @@ describe('DataProcessor', () => {
   let dataProcessor: DataProcessor;
   let mockGenerateJson: ReturnType<typeof vi.fn>;
 
+  // 【補足】各テストの前に、LLM 呼び出し（generateJson / runSideQuery）のモックと、モデル名 'test-model' を返す
+  // 最小限の Config を用意して DataProcessor を作り直す。
   beforeEach(() => {
     vi.clearAllMocks();
 
@@ -75,6 +94,9 @@ describe('DataProcessor', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】formatRecordsForAnalysis: セッションの会話記録（ChatRecord の配列）を、LLM に分析させるための
+  // 人間が読める台本形式（`[User]: ...` / `[Assistant]: ...` / `[Tool: 名前]`）のテキストに変換する。
+  // 余計な情報（フックが注入した文脈など）を混ぜると分析結果が歪むため、何を含め何を除くかを検証する。
   describe('formatRecordsForAnalysis', () => {
     it('should format empty records array', () => {
       const records: ChatRecord[] = [];
@@ -112,6 +134,8 @@ describe('DataProcessor', () => {
       expect(result).toContain('[User]: Hello, world!');
     });
 
+    // 【補足】UserPromptSubmit フックが追加した文脈（<qwen:user-prompt-submit-context> タグ）や @file 展開後の
+    // プロンプトではなく、ユーザーが実際に入力した表示用テキスト（systemPayload.displayText）を使うこと。
     it('should analyze clean user display text instead of hook context', () => {
       const records: ChatRecord[] = [
         {
@@ -151,6 +175,8 @@ describe('DataProcessor', () => {
       expect(result).not.toContain('hook-only context');
     });
 
+    // 【補足】通知（subtype: 'notification'。例: バックグラウンドエージェントの完了通知）は逆に、
+    // 画面表示用のラベルではなくモデルに渡した本文を使うこと（内容が分析に必要なため）。
     it('should keep notification model text instead of its display label', () => {
       const records: ChatRecord[] = [
         {
@@ -179,6 +205,8 @@ describe('DataProcessor', () => {
       expect(result).not.toContain('Background agent completed');
     });
 
+    // 【補足】systemPayload（メタデータ）が無い古い記録でも、最後のパートがフック文脈のタグだけで構成されて
+    // いれば取り除くこと。
     it('should strip a complete final tag-only context part without metadata', () => {
       const records: ChatRecord[] = [
         {
@@ -290,6 +318,7 @@ describe('DataProcessor', () => {
       expect(result).toContain('[Tool: search]');
     });
 
+    // 【補足】parts が無いメッセージは空の `[Assistant]:` 行を出さずに読み飛ばすこと。
     it('should handle messages without parts', () => {
       const records: ChatRecord[] = [
         {
@@ -314,6 +343,9 @@ describe('DataProcessor', () => {
     });
   });
 
+  // 【補足】calculateStreaks: 活動した日の日キー（'YYYY-MM-DD'）の一覧から、連続日数（streak）を求める。
+  // longestStreak は過去最長の連続日数、currentStreak は「今日または昨日で終わる」連続日数。
+  // 今日の日付に依存するテストは、relKey(n)（n 日前の日キー）で相対的に日付を作り、実行日に左右されないようにしている。
   describe('calculateStreaks', () => {
     it('should return zero streaks for empty dates array', () => {
       const result = (
@@ -342,6 +374,7 @@ describe('DataProcessor', () => {
       ).calculateStreaks(['2025-01-15']);
       // #6835: `currentStreak` means "the streak ending today or
       // yesterday" — a months-old date is not a current streak.
+      // #6835: `currentStreak` は「今日または昨日で終わる連続日数」を意味する。何か月も前の日付は現在の連続ではない。
       expect(result.currentStreak).toBe(0);
       expect(result.longestStreak).toBe(1);
     });
@@ -379,6 +412,7 @@ describe('DataProcessor', () => {
       expect(result.longestStreak).toBe(3);
     });
 
+    // 【補足】昨日で終わっていても現在の連続とみなす（今日まだ作業していないだけかもしれないため）。
     it('still counts a streak ending yesterday as current', () => {
       const relKey = (daysAgo: number) => {
         const d = new Date();
@@ -425,7 +459,7 @@ describe('DataProcessor', () => {
           };
         }
       ).calculateStreaks(dates);
-      expect(result.longestStreak).toBe(2); // Jan 17-18
+      expect(result.longestStreak).toBe(2); // Jan 17-18 （1 月 17〜18 日）
     });
 
     it('should sort dates before calculating streaks', () => {
@@ -442,6 +476,7 @@ describe('DataProcessor', () => {
       expect(result.longestStreak).toBe(4);
     });
 
+    // 【補足】同じ日が重複していても例外にならないこと（同じ日は 1 日として数えるのが期待値）。
     it('should handle duplicate dates', () => {
       const dates = ['2025-01-15', '2025-01-15', '2025-01-16'];
       const result = (
@@ -457,6 +492,8 @@ describe('DataProcessor', () => {
     });
   });
 
+  // 【補足】aggregateFacetsData: 全セッションの facets を合算し、満足度・摩擦（friction）・主な成功要因・結果・
+  // 目的カテゴリごとの件数を集計する。結果はレポートのグラフや、定性分析プロンプトのデータになる。
   describe('aggregateFacetsData', () => {
     it('should return empty aggregates for empty facets array', () => {
       const result = (
@@ -520,6 +557,7 @@ describe('DataProcessor', () => {
       });
     });
 
+    // 【補足】LLM が返した件数に 0・NaN・Infinity が混じっていても、集計から除外すること（グラフが壊れないように）。
     it('should ignore zero and non-finite count values', () => {
       const facets = [
         {
@@ -552,6 +590,8 @@ describe('DataProcessor', () => {
       expect(result.goalsAgg).toEqual({ testing: 2 });
     });
 
+    // 【補足】件数オブジェクトが null などの不正な形でも落ちないこと。結果（outcome）が null なら
+    // 'unclear_from_transcript'（記録からは判断できない）として数える。
     it('should ignore malformed count objects when aggregating facets', () => {
       const facets = [
         {
@@ -632,6 +672,7 @@ describe('DataProcessor', () => {
       });
     });
 
+    // 【補足】主な成功要因が 'none'（特になし）のセッションは集計に含めないこと。
     it('should aggregate primary success excluding none', () => {
       const facets: SessionFacets[] = [
         {
@@ -787,6 +828,9 @@ describe('DataProcessor', () => {
     });
   });
 
+  // 【補足】analyzeSession: 1 セッション分の会話記録を LLM に渡し、JSON スキーマ付きで facets を生成させる。
+  // LLM の出力は形式が崩れることがあるため、正規化（前後空白の除去、未知の列挙値を既定値に置換、
+  // 大文字小文字違いを正規の値に統一、null を空に）を行う。失敗時は例外ではなく null を返す。
   describe('analyzeSession', () => {
     it('should return null for empty records', async () => {
       const result = await (
@@ -846,6 +890,8 @@ describe('DataProcessor', () => {
       );
     });
 
+    // 【補足】不正な値の正規化の例: outcome: null → 'unclear_from_transcript'、Qwen_helpfulness: 'invalid' →
+    // 'moderately_helpful'（未知の値はデバッグログに記録）、session_type: null → 'single_task'、件数 null → {}。
     it('should normalize malformed LLM facet fields', async () => {
       mockGenerateJson.mockResolvedValue({
         underlying_goal: ' Test goal ',
@@ -951,6 +997,7 @@ describe('DataProcessor', () => {
       });
     });
 
+    // 【補足】LLM が空のオブジェクトを返したら、分析できなかったとして null を返す。
     it('should return null when LLM returns empty result', async () => {
       mockGenerateJson.mockResolvedValue({});
 
@@ -979,6 +1026,7 @@ describe('DataProcessor', () => {
       expect(result).toBeNull();
     });
 
+    // 【補足】LLM 呼び出しが失敗しても例外を投げず null を返す（1 セッションの失敗でレポート全体を止めない）。
     it('should handle LLM errors gracefully', async () => {
       mockGenerateJson.mockRejectedValue(new Error('LLM Error'));
 
@@ -1008,7 +1056,11 @@ describe('DataProcessor', () => {
     });
   });
 
+  // 【補足】scanChatFiles: baseDir（~/.qwen/projects）配下の各プロジェクトの chats ディレクトリから
+  // 会話記録の .jsonl ファイルを集め、パスと更新時刻（mtime）を返す。fs.readdir / fs.stat はパスに応じて
+  // 返す値を変えるモック（mockImplementation）で、仮想的なディレクトリ構造を再現している。
   describe('scanChatFiles', () => {
+    // 【補足】ENOENT（ファイル/ディレクトリが存在しない）は「まだ記録が無い」とみなし、空配列を返す。
     it('should return empty array when base directory does not exist', async () => {
       const error = new Error('Directory not found') as NodeJS.ErrnoException;
       error.code = 'ENOENT';
@@ -1083,6 +1135,8 @@ describe('DataProcessor', () => {
       expect(paths.some((p) => p.includes('chat3.jsonl'))).toBe(true);
     });
 
+    // 【補足】<セッション ID>.ledger.jsonl は会話記録の横に置かれる補助ファイル（sidecar）で、会話そのものではない。
+    // 同じ .jsonl 拡張子でも分析対象から除外すること。
     it('should skip prompt terminal ledger sidecars when scanning chat files', async () => {
       mockedFs.readdir.mockResolvedValueOnce(['project1'] as unknown as Awaited<
         ReturnType<typeof fs.readdir>
@@ -1129,11 +1183,13 @@ describe('DataProcessor', () => {
 
       // The ledger sidecar is not a transcript: only the real session
       // JSONL may be selected.
+      // ledger の補助ファイル（sidecar）は会話記録（transcript）ではない。本物のセッションの JSONL だけが選ばれること。
       expect(result).toHaveLength(1);
       expect(result[0].path).toContain(`${sessionId}.jsonl`);
       expect(result[0].path).not.toContain('.ledger.jsonl');
     });
 
+    // 【補足】chats ディレクトリが無いプロジェクトは読み飛ばし、他のプロジェクトのファイルは集めること。
     it('should skip projects without chats directory', async () => {
       mockedFs.readdir.mockResolvedValueOnce([
         'project1',
@@ -1227,11 +1283,15 @@ describe('DataProcessor', () => {
       ).scanChatFiles('/base');
 
       // When stat fails for a file, it should be skipped but not crash
+      // ファイルの stat に失敗したら、そのファイルは読み飛ばし、処理全体は落とさない
       expect(result).toEqual([]);
     });
   });
 
+  // 【補足】generateMetrics: 会話記録ファイルを読み（readJsonlFile はモック）、定量指標を集計する。
   describe('generateMetrics', () => {
+    // 【補足】メッセージ数はユーザーとアシスタントのテキストメッセージを数え（system の slash_command や
+    // ツール呼び出しだけの応答は数えない）、ヒートマップ・活動時間帯・ツール上位などが揃うこと。
     it('should generate metrics from chat files', async () => {
       const mockRecords: ChatRecord[] = [
         {
@@ -1299,6 +1359,9 @@ describe('DataProcessor', () => {
       });
     });
 
+    // 【補足】Code Mode では exec ツールの中から他のツールが呼ばれ、その結果も記録に残る
+    // （subtype: 'code_mode_tool_result'、callId は 'outer:code:1' のような入れ子形式）。
+    // 入れ子の結果まで数えると変更ファイル数・追加行数が二重計上になるため、外側の結果だけを集計すること。
     it('keeps nested Code Mode writes out of file and line totals', async () => {
       const base = {
         sessionId: 'session1',
@@ -1377,6 +1440,8 @@ describe('DataProcessor', () => {
       });
     });
 
+    // 【補足】「最後に作業した時刻」（latestActiveTime）は、記録の並び順に関係なく最新のタイムスタンプの
+    // ローカル時刻（時:分）であること。
     it('reports the wall-clock time of the most recent user interaction', async () => {
       const early = '2025-01-15T09:12:00Z';
       const late = '2025-01-16T14:37:00Z';
@@ -1416,6 +1481,7 @@ describe('DataProcessor', () => {
 
       // Reflects the real latest timestamp's wall-clock time (in local tz),
       // regardless of input order.
+      // 入力の順序に関係なく、本当に最新のタイムスタンプの実時刻（ローカルのタイムゾーン）を反映すること。
       const expected = new Date(late).toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
@@ -1425,6 +1491,8 @@ describe('DataProcessor', () => {
       // Regression: the old code derived the time from date-only heatmap keys,
       // so `new Date(key)` was UTC midnight and the time was a constant — never
       // the real activity time.
+      // 回帰テスト: 以前のコードは日付だけのヒートマップのキーから時刻を求めていたため、`new Date(key)` が
+      // UTC の深夜 0 時になり、時刻は常に同じ値だった（実際の活動時刻にはならなかった）。
       const buggyConstant = new Date('2025-01-16').toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
@@ -1432,6 +1500,7 @@ describe('DataProcessor', () => {
       expect(result.latestActiveTime).not.toBe(buggyConstant);
     });
 
+    // 【補足】ツール名ごとの呼び出し回数を [名前, 回数] のタプルの配列で返すこと。
     it('should track tool usage correctly', async () => {
       const mockRecords: ChatRecord[] = [
         {
@@ -1490,6 +1559,7 @@ describe('DataProcessor', () => {
       expect(result.topTools).toContainEqual(['write_file', 1]);
     });
 
+    // 【補足】記録ファイルが読めなくても例外にせず、0 件として集計を続けること。
     it('should handle file read errors gracefully', async () => {
       mockedReadJsonlFile.mockRejectedValue(new Error('Read failed'));
 
@@ -1505,6 +1575,7 @@ describe('DataProcessor', () => {
       expect(result.totalMessages).toBe(0);
     });
 
+    // 【補足】ファイル処理の進捗を onProgress コールバックで通知すること（/insight 実行中の進捗表示に使われる）。
     it('should call progress callback during processing', async () => {
       const mockRecords: ChatRecord[] = [
         {
@@ -1540,6 +1611,8 @@ describe('DataProcessor', () => {
     });
   });
 
+  // 【補足】prepareCommonPromptData: 定性分析用の各 LLM プロンプトに共通で埋め込むデータ部分
+  // （DATA:・SESSION SUMMARIES:・FRICTION DETAILS: の各セクション）を組み立てる。
   describe('prepareCommonPromptData', () => {
     it('should prepare prompt data with all required sections', () => {
       const metrics = {
@@ -1585,6 +1658,8 @@ describe('DataProcessor', () => {
       expect(result).toContain('Some friction detail');
     });
 
+    // 【補足】空文字や空白だけの friction_detail は「- 」付きの箇条書きとして出力しないこと（無意味な行で
+    // プロンプトを汚さないため）。
     it('should filter out empty friction details', () => {
       const metrics = {
         heatmap: {},
@@ -1633,6 +1708,7 @@ describe('DataProcessor', () => {
       ).prepareCommonPromptData(metrics, facets);
 
       // Check that FRICTION DETAILS section is empty or only contains whitespace
+      // FRICTION DETAILS セクションが空、または空白だけであることを確認する
       const frictionSection =
         result.split('FRICTION DETAILS:')[1]?.split('USER INSTRUCTIONS')[0] ||
         '';
@@ -1642,6 +1718,9 @@ describe('DataProcessor', () => {
     });
   });
 
+  // 【補足】generateQualitativeInsights: セクションごと（印象的なワークフロー、プロジェクト領域、摩擦点、
+  // 今後の機会など計 8 つ）に LLM を呼び、レポートの文章部分を生成する。セクションは独立に生成されるので、
+  // 一部が失敗しても成功した分だけで部分的なレポートを返す。
   describe('generateQualitativeInsights', () => {
     const mockMetrics = {
       totalSessions: 5,
@@ -1676,6 +1755,8 @@ describe('DataProcessor', () => {
     it('should return partial qualitative data when some LLM calls fail', async () => {
       // Schema validation rejects partial objects, so build a fully-populated
       // response — only the explicitly-rejected calls should land as undefined.
+      // スキーマ検証は不完全なオブジェクトを拒否するので、全フィールドを埋めた応答を作る。
+      // 明示的に失敗させた呼び出し（偶数回目）のセクションだけが undefined になるはず。
       let callIndex = 0;
       mockGenerateJson.mockImplementation(() => {
         callIndex++;
@@ -1721,6 +1802,7 @@ describe('DataProcessor', () => {
       expect(result!.frictionPoints).toBeUndefined();
     });
 
+    // 【補足】分析対象のセッション（facets）が無ければ LLM を呼ばずに undefined を返す。
     it('should return undefined when facets are empty', async () => {
       const result = await (
         dataProcessor as unknown as {
@@ -1737,6 +1819,7 @@ describe('DataProcessor', () => {
       expect(result).toBeUndefined();
     });
 
+    // 【補足】8 回とも空の結果なら、定性分析は無かったものとして undefined を返す。
     it('should return undefined when all qualitative sections are empty', async () => {
       mockGenerateJson.mockResolvedValue({});
 
@@ -1776,7 +1859,11 @@ describe('DataProcessor', () => {
     });
   });
 
+  // 【補足】generateFacets: 各セッションの facets を用意する。facets ディレクトリにキャッシュ
+  // （<セッション ID>.json）があれば LLM を呼ばずに再利用し、無ければ analyzeSession で LLM に分析させる。
   describe('generateFacets', () => {
+    // 【補足】ユーザーの発言だけでアシスタントの応答が無いセッションは、分析する中身が無いので LLM に渡さないこと
+    // （無駄な API 呼び出しを避ける）。
     it('should skip non-conversational sessions', async () => {
       const userOnlyRecords: ChatRecord[] = [
         {
@@ -1815,6 +1902,7 @@ describe('DataProcessor', () => {
       ];
 
       // First file is user-only, second is conversational
+      // 1 つ目のファイルはユーザー発言のみ、2 つ目は会話になっている
       mockedReadJsonlFile
         .mockResolvedValueOnce(userOnlyRecords)
         .mockResolvedValueOnce(conversationalRecords);
@@ -1848,11 +1936,14 @@ describe('DataProcessor', () => {
       ).generateFacets(files);
 
       // Only the conversational session should be analyzed
+      // 分析されるのは会話になっているセッションだけのはず
       expect(mockGenerateJson).toHaveBeenCalledTimes(1);
       expect(result).toHaveLength(1);
       expect(result[0].session_id).toBe('conversational');
     });
 
+    // 【補足】キャッシュ済みの facets も古い形式・不正な値を含み得るので、再利用前に正規化し、
+    // 正規化した内容でキャッシュファイルを書き直す（writeFile）こと。LLM は呼ばない。
     it('should normalize cached facets before reusing them', async () => {
       const conversationalRecords: ChatRecord[] = [
         {
@@ -1927,6 +2018,8 @@ describe('DataProcessor', () => {
       );
     });
 
+    // 【補足】正規化したキャッシュの書き戻しに失敗しても（例: ディスクがいっぱい）、警告ログを出すだけで
+    // 正規化済みの facets はそのまま使うこと。
     it('should reuse normalized cached facets when writeback fails', async () => {
       const conversationalRecords: ChatRecord[] = [
         {

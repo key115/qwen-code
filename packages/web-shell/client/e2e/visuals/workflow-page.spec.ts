@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell の「Workflows」ページのビジュアルキャプチャ（スクリーンショット撮影）用 spec。
+// PR の見た目の before/after 比較（visuals プレビュー）のために、light/dark の各テーマで
+// Saved（保存済みワークフロー一覧）→ 定義の詳細とソース表示 → Running（実行中の依存グラフ）
+// → History（過去の実行）の 4 画面を撮影する。
+// - 実行設定は packages/web-shell/playwright.visuals.config.ts（通常の playwright.config.ts は visuals/** を除外）。
+// - 本物のデーモンは使わず、../utils/mockDaemon.ts の createWebShellDaemonScenario() で作った
+//   シナリオを ./harness.ts の installScenario() でページの通信に差し込む（モック）。
+// - 合否判定は expect によるアサーションのみで、撮影画像の差分比較は別の仕組み（visuals プレビュー）が行う。
+
 import { expect, test } from '@playwright/test';
 import type { DaemonSessionWorkflowTaskStatus } from '@qwen-code/sdk/daemon';
 import { createWebShellDaemonScenario } from '../utils/mockDaemon';
@@ -16,13 +25,22 @@ import {
   type VisualTheme,
 } from './harness';
 
+// 【補足】このファイル内の全テストのブラウザ表示サイズを固定（1280x800）。サイズが揺れると撮影画像が比較できない。
 test.use({ viewport: { ...VISUAL_VIEWPORT } });
 
 // Fixed clock so the captured timestamps and runtimes are identical between
 // the base and head render passes of the visuals preview.
+//
+// 日本語
+// 時刻を固定値にしておくことで、visuals プレビューの base（変更前）と head（変更後）の
+// 2 回の描画で、画面に出るタイムスタンプや経過時間が完全に一致するようにする。
+// 【補足】T0 はエポックミリ秒（2025 年 8 月頃）。s(n) は「n 秒」をミリ秒に変換する小さなヘルパー。
 const T0 = 1_756_100_000_000;
 const s = (n: number) => n * 1000;
 
+// 【補足】ワークフロー実行状態（DaemonSessionWorkflowTaskStatus）の既定値を作り、overrides で必要な項目だけ上書きする
+// ファクトリ関数。Partial<T> は「T の全プロパティを省略可能にした型」（Java のビルダーで一部だけ設定するイメージ）。
+// 末尾の `...overrides`（スプレッド構文）で、既定値の後に渡された値が上書きされる。
 function base(
   overrides: Partial<DaemonSessionWorkflowTaskStatus>,
 ): DaemonSessionWorkflowTaskStatus {
@@ -49,6 +67,10 @@ function base(
   };
 }
 
+// 【補足】「実行中」のワークフロー実行。3 つのフェーズ（Scan → Review → Verify）と 6 件のディスパッチ
+// （サブエージェントへの作業依頼）を持つ。dependsOn がディスパッチ間の依存関係で、Running タブの
+// 依存グラフ表示の元になる。状態は completed / running / queued が混在し、さらに承認待ち
+// （pendingApprovals: サブエージェント sa-4 が Bash ツールの実行許可を待っている）が 1 件ある。
 const running = base({
   phaseVisits: [
     { id: 'p1', index: 0, title: 'Scan', startedAt: T0, endedAt: T0 + s(14) },
@@ -138,6 +160,9 @@ const running = base({
   ],
 });
 
+// 【補足】running のディスパッチをすべて completed に変換したもの。開始/終了時刻が無いものは
+// `??`（null 合体演算子: 左辺が null/undefined のときだけ右辺を使う）で queuedAt から補う。
+// `as const` は 'completed' を string ではなくリテラル型として扱わせ、status の型に合わせるため。
 const completedDispatches = running.dispatches.map((d) => ({
   ...d,
   status: 'completed' as const,
@@ -145,6 +170,7 @@ const completedDispatches = running.dispatches.map((d) => ({
   endedAt: d.endedAt ?? d.queuedAt + s(30),
 }));
 
+// 【補足】30 分前に完了した過去の実行（isHistorical: true）。History タブに表示される。
 const completed = base({
   id: 'wf_9f2c0a11b7e0d3c2',
   label: 'release-readiness',
@@ -166,6 +192,7 @@ const completed = base({
   pendingApprovalCount: 0,
 });
 
+// 【補足】さらに古い（2 時間前の）同じワークフローの実行。History に複数行が並ぶ状態を再現する。
 const olderRun: DaemonSessionWorkflowTaskStatus = {
   ...completed,
   id: 'wf_5b7d3e0f2a19c4d8',
@@ -179,6 +206,14 @@ const olderRun: DaemonSessionWorkflowTaskStatus = {
 // snapshot with workflow runs, and one readable saved definition. Each theme
 // walks Saved → definition detail (with source) → Running (expanded graph) →
 // History (expanded saved run).
+//
+// 日本語
+// Workflows ページを表示するには、モックデーモンが Workflow 操作の対応を示す情報
+// （supported-commands の `workflowsEnabled` と `savedWorkflows`）、ワークフロー実行を含む
+// タスクのスナップショット、そして読み取り可能な保存済み定義 1 件を返す必要がある。
+// 各テーマで Saved → 定義の詳細（ソース付き）→ Running（グラフ展開）→ History（保存済み実行を展開）の順に巡回する。
+// 【補足】`as const satisfies readonly VisualTheme[]` は、配列を読み取り専用のリテラル型に固定しつつ
+// （as const）、要素が VisualTheme 型として正しいことだけをコンパイル時に確認する（satisfies は型を変えずに検査する）。
 for (const theme of [
   'light',
   'dark',
@@ -189,6 +224,8 @@ for (const theme of [
         workflowsEnabled: true,
         // What a current daemon reports. Without it the history tab hides
         // the restart controls, the way it does against an older one.
+        // （訳）現行のデーモンが報告する機能フラグ。これが無いと、古いデーモンに接続したときと
+        // 同様に History タブで再実行（restart）系のボタンが隠れてしまう。
         workflowToolFeatures: {
           sourceRef: true,
           agentStepId: true,
@@ -204,6 +241,8 @@ for (const theme of [
         ],
       },
       workflowTasks: [running, completed, olderRun],
+      // 【補足】保存済みワークフロー 'review-changes' の定義本体。script は詳細画面の「Show source」で表示される
+      // ソースコード（文字列の配列を改行で連結）、meta はその定義のメタ情報（フェーズ一覧など）。
       savedWorkflowDetails: {
         'review-changes': {
           source: 'project',
@@ -250,6 +289,7 @@ for (const theme of [
         },
       },
     });
+    // 【補足】シナリオをモックデーモンとして組み込み、指定テーマでセッション画面を開く。
     const daemon = await installScenario(
       page,
       scenario,
@@ -257,12 +297,16 @@ for (const theme of [
     );
     await gotoSession(page, scenario, daemon, theme);
 
+    // 【補足】(1) Saved タブ: 保存済みワークフロー一覧を撮影。waitForTimeout はアニメーション等の
+    // 描画が落ち着くまで待つための固定待機（撮影の安定化目的）。
     await page.getByRole('button', { name: 'Workflows' }).first().click();
     await expect(page.getByRole('tab', { name: /Saved/ })).toBeVisible();
     await expect(page.getByText('/review-changes')).toBeVisible();
     await page.waitForTimeout(400);
     await captureScreenshot(page, `workflow-page-saved-${theme}`);
 
+    // 【補足】(2) 定義の詳細を開き、フェーズ数表示を確認してからソースを表示して撮影。
+    // 撮影後にもう一度同じボタンを押して詳細を閉じ、次の画面に影響しないようにする。
     await page
       .getByRole('button', { name: 'Show details for review-changes' })
       .click();
@@ -279,6 +323,8 @@ for (const theme of [
       .getByRole('button', { name: 'Show details for review-changes' })
       .click();
 
+    // 【補足】(3) Running タブ: 折りたたまれた（expanded: false）最初の行を展開し、
+    // ディスパッチ d2 のノードが見えることを確認してから依存グラフを撮影。
     await page.getByRole('tab', { name: /Running/ }).click();
     const runningRow = page
       .getByRole('tabpanel')
@@ -289,6 +335,7 @@ for (const theme of [
     await page.waitForTimeout(400);
     await captureScreenshot(page, `workflow-page-running-${theme}`);
 
+    // 【補足】(4) History タブ: 過去の実行行を展開し、ディスパッチ d1 が表示されてから撮影。
     await page.getByRole('tab', { name: /History/ }).click();
     const historyRow = page
       .getByRole('tabpanel')

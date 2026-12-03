@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: runSideQuestion()（core/side-question.ts、/btw コマンドの「サイド質問」実行）の単体テスト。
+// サイド質問はメインエージェントの作業を止めずに、親の会話文脈を借りて 1 問だけ答える軽量な問い合わせ。
+// 実際のモデル呼び出しを担う query()（core/agent-loop.ts）はモックし、runSideQuestion が query に
+// どんなオプション（プロンプト・履歴・モデル選択・キャッシュ関連の設定）を渡すか、
+// 戻ってきたイベントからどんな回答テキストを組み立てるかを検証する。
 import { withSessionSelection } from '../test-utils/request-model.js';
 
 
@@ -20,6 +25,9 @@ import {
 } from './side-question.js';
 import { wrapWithParentToolSchemas } from '../agents/fork-subagent.js';
 
+// 【補足】query() のモック。中身が空のアシスタントメッセージを 1 件 yield し、正常終了（end_turn）の
+// 終了情報（Terminal）を return する非同期ジェネレーターを返す。
+// vi.mock はファイル先頭に巻き上げ（hoist）られ、import より先に適用される（Mockito の静的モックに近い）。
 vi.mock('./agent-loop.js', () => ({
   query: vi.fn(() =>
     (async function* () {
@@ -42,6 +50,9 @@ vi.mock('./agent-loop.js', () => ({
   ),
 }));
 
+// 【補足】サイド質問用の Config を作るヘルパー。セッションのモデルは 'session-model'。
+// withSessionSelection でマネージャーをセッション選択付きに包み、その select を spy して
+// 「runSideQuestion 自身がモデルを選択しない（選択は query 側に任せる）」ことを確認できるようにする。
 function sideQuestionConfig(getModelPolicy?: Config['getModelPolicy']): Config {
   const manager = {
     listModels: async () => [],
@@ -62,6 +73,8 @@ function sideQuestionConfig(getModelPolicy?: Config['getModelPolicy']): Config {
   return config;
 }
 
+// 【補足】親エージェントのツール定義（tool schema）をサイド質問用に包む関数のモック。
+// 呼び出し引数だけを検証したいので、戻り値は空オブジェクトにしている。
 vi.mock('../agents/fork-subagent.js', () => ({
   wrapWithParentToolSchemas: vi.fn(() => ({})),
 }));
@@ -72,6 +85,7 @@ describe('runSideQuestion', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】リクエストの customContext（ホストが付ける任意の文脈情報）がそのまま query に渡ることを確認する。
   it('forwards the request customContext to the side-question query', async () => {
     const customContext = Object.freeze({ tenant: 'alpha' });
     await runSideQuestion({
@@ -86,6 +100,9 @@ describe('runSideQuestion', () => {
     );
   });
 
+  // 【補足】runSideQuestion はモデル選択を行わず、query に任せることを確認する。
+  // セッション既定のモデル（modelOverride）や事前選択結果（modelResolution / parentSelection）を渡さず、
+  // マネージャーの select も呼ばない。結果は実際のモデル応答なので synthetic=false。
   it('leaves selection to query without forwarding session defaults or a preselected result', async () => {
     const config = sideQuestionConfig();
     const result = await runSideQuestion({
@@ -102,6 +119,8 @@ describe('runSideQuestion', () => {
     expect(result.synthetic).toBe(false);
   });
 
+  // 【補足】モデル用途 'side_question' と作業ディレクトリ（workdirs）が query に渡ることを確認する。
+  // workdirs はモデル選択ポリシー（SDK ホスト）に渡され、用途に応じたモデル決定に使われる。
   it('forwards the side-question purpose and workspace directories', async () => {
     const config = sideQuestionConfig();
     const workdirs = ['/repo-a', '/repo-b'];
@@ -118,6 +137,12 @@ describe('runSideQuestion', () => {
     expect(options.workdirs).toBe(workdirs);
   });
 
+  // 【補足】キャッシュ安全な親リクエストのスナップショット（cacheSafeQuerySnapshot）を「ひとまとまり」で再現することを確認する。
+  // 目的はプロンプトキャッシュの再利用: 親と同じシステムプロンプト・ツール定義・会話の先頭部分・モデル設定を
+  // 送れば、プロバイダー側のキャッシュがヒットして安く速く答えられる。
+  // そのため、同時に渡した古い（stale）systemPrompt / parentToolSchemas / messages は無視され、
+  // スナップショット側の値だけが使われる。過去のサイド質問履歴は親の会話の後ろに追加される。
+  // また、ツールは使わせず（toolChoice: 'none'、maxTurns: 1）、キャッシュ書き込みもしない（skipCacheWrite）。
   it('replays the cache-safe parent request as one unit', async () => {
     const systemPrompt = [
       { type: 'text' as const, text: 'exact parent system prompt' },
@@ -220,6 +245,8 @@ describe('runSideQuestion', () => {
     expect(options).not.toHaveProperty('modelSelection');
   });
 
+  // 【補足】親のシステムプロンプトのブロック配列を連結（平坦化）せず、同じ参照のまま渡すことを確認する。
+  // ブロック単位の構造が変わるとキャッシュの一致判定が崩れるため。
   it('forwards the parent system prompt blocks without flattening them', async () => {
     const systemPrompt = [
       { type: 'text' as const, text: 'stable' },
@@ -236,6 +263,8 @@ describe('runSideQuestion', () => {
     expect(vi.mocked(query).mock.calls[0]?.[0].systemPrompt).toBe(systemPrompt);
   });
 
+  // 【補足】過去のサイド質問の履歴が、メインの会話の後ろに user/assistant の組として追加されることを確認する。
+  // フォールバックモデルの注意書き（fallback_notice）は回答本文の後に空行を挟んで付く。
   it('appends side-question history after the main conversation', async () => {
     const mainConversation = {
       type: 'user' as const,
@@ -279,6 +308,8 @@ describe('runSideQuestion', () => {
     });
   });
 
+  // 【補足】質問文の前にサイド質問用のシステムリマインダーが付くことと、リマインダーに
+  // 「作業が中断されたかのように言わない」「メインエージェントは中断されていない」旨の指示が含まれることを確認する。
   it('wraps the question in the side-question reminder', async () => {
     await runSideQuestion({
       sessionId: 'side-question-test',
@@ -296,6 +327,7 @@ describe('runSideQuestion', () => {
     );
   });
 
+  // 【補足】アシスタント応答の複数のテキストブロックが空行（\n\n）で連結されることを確認する。
   it('joins assistant text blocks with blank lines', async () => {
     vi.mocked(query).mockImplementationOnce(
       () =>
@@ -319,6 +351,8 @@ describe('runSideQuestion', () => {
     });
   });
 
+  // 【補足】API エラーのメッセージ（isApiErrorMessage）が届いた場合、途中までの回答テキストに追記せず、
+  // '(API error: ...)' だけを表示することを確認する。モデル本来の回答ではないので synthetic=true。
   it('shows an API error alone instead of appending it to partial text', async () => {
     vi.mocked(query).mockImplementationOnce(
       () =>
@@ -348,6 +382,8 @@ describe('runSideQuestion', () => {
     });
   });
 
+  // 【補足】アシスタントメッセージが 1 件も届かずエラー終了した場合、終了情報（Terminal）の error を
+  // '(API error: ...)' 形式で回答にすることを確認する。
   it('falls back to the terminal error when no assistant message arrives', async () => {
     vi.mocked(query).mockImplementationOnce(
       () =>
@@ -370,10 +406,13 @@ describe('runSideQuestion', () => {
   });
 });
 
+// 【補足】以下はテスト用ヘルパー。assistant() はテキストブロックだけを持つアシスタントイベントを作る。
 function assistant(content: Array<{ type: 'text'; text: string }>) {
   return { type: 'assistant' as const, message: { content } };
 }
 
+// 【補足】指定したイベントを順に yield し、最後に終了情報を return する query() の代役を作る。
+// terminal で reason / error を上書きしてエラー終了を再現できる。
 function queryYielding(
   events: unknown[],
   terminal: { reason?: string; error?: Error } = {},

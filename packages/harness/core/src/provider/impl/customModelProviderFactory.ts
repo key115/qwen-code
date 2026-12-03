@@ -33,7 +33,18 @@ import { CustomProviderConfig } from './customProviderConfig.js';
 import type { ModelConfigStoreScope } from './modelConfigStore.js';
 import { getCustomProviderComposer } from './customProviderComposers.js';
 
+// 【補足】このファイルの役割: settings.json の `providers` ブロック（利用者定義のカスタムプロバイダー）から
+// CustomModelProvider インスタンスを組み立てるファクトリー群。
+// - 流れ: settings テキスト → JSON パース → provider/custom/parser.ts で検証・正規化（CustomProviderRuntime）
+//   → customProviderConfigFromRuntime() で CustomProviderConfig に変換 → new CustomModelProvider。
+// - 主な呼び出し元: modelProviderManager.ts（ユーザー/ローカル settings のプロバイダー生成、
+//   loadProjectCustomProviderConfigs によるプロジェクト設定の読み込み）、index.ts 経由の外部利用。
+// - 壊れたエントリは警告ログを出してスキップし、他のプロバイダーの生成は続行する（起動を止めない方針）。
+
 /** adapter 即 wire 形态：按 adapter 定协议，与 parser 的 protocol 解析一一对应。 */
+// （上の中国語コメントの訳）adapter は通信（wire）形式そのもの。adapter ごとにプロトコルを決め、
+// parser 側の protocol 解析と 1 対 1 に対応させる。
+// 【補足】例: 'openai-compatible' と 'alibaba'（DashScope）はどちらも OpenAI Chat Completions 形式で通信する。
 const ADAPTER_PROTOCOLS: Record<
   CustomProviderRuntime['adapter'],
   ModelProtocol
@@ -46,6 +57,10 @@ const ADAPTER_PROTOCOLS: Record<
 };
 
 /** 运行时模型投影成新栈 Model：source 归属 provider，key 带 providerId 前缀。 */
+// （上の中国語コメントの訳）ランタイムのモデル定義を新スタックの Model 型へ変換する。source には所属
+// provider を入れ、key には providerId を接頭辞として付ける。
+// 【補足】key の具体的な形式は provider/custom/types.ts の customProviderModelKey() が決める。
+// モデルの能力（ツール対応・画像対応・思考レベル）とコンテキスト長・既定の出力トークン上限もここで写す。
 export function customModelFromRuntime(
   provider: Pick<CustomProviderRuntime, 'providerId'>,
   model: CustomProviderModelRuntime,
@@ -62,6 +77,7 @@ export function customModelFromRuntime(
       reasoning: {
         supported: reasoningSupported,
         // 'none' 在首位表示支持显式关闭思考；其余档位沿用配置声明。
+        // （上の中国語コメントの訳）先頭の 'none' は「思考を明示的にオフにできる」ことを表す。残りの段階は設定の宣言どおり。
         supportedEfforts: reasoningSupported
           ? ['none', ...thinking.supportedEffortLevels]
           : [],
@@ -78,6 +94,7 @@ export function customModelFromRuntime(
 }
 
 /** CustomProviderRuntime → CustomProviderConfig：模型清单与 routing 表随投影带入。 */
+// （上の中国語コメントの訳）CustomProviderRuntime から CustomProviderConfig へ変換する。モデル一覧と routing 表も一緒に引き継ぐ。
 export function customProviderConfigFromRuntime(
   provider: CustomProviderRuntime,
 ): CustomProviderConfig {
@@ -100,6 +117,13 @@ export function customProviderConfigFromRuntime(
 /**
  * Anthropic adapter 按 provider 级 cache.mode 统一开关；其余 adapter 按模型声明的
  * cacheControl 能力开启。5m 是服务端默认 TTL，不落 ttl 字段以兼容不认该字段的网关。
+ *
+ * 日本語（上の中国語コメントの訳）
+ * Anthropic adapter では provider 単位の cache.mode で一括オン/オフする。それ以外の adapter では、
+ * モデルが cacheControl 能力を宣言している場合だけ有効にする。5 分はサーバー側の既定 TTL なので、
+ * その場合は ttl 項目を書かない（ttl 項目を理解しないゲートウェイとの互換のため）。
+ * 【補足】戻り値は「モデル key → キャッシュ断点の指定」の Map。Map に無いモデルはキャッシュ断点を付けない
+ * （customPromptCache.ts の applyPromptCachePolicy が既存マーカーを除去する）。
  */
 function resolvePromptCache(
   provider: CustomProviderRuntime,
@@ -124,6 +148,8 @@ function resolvePromptCache(
   );
 }
 
+// 【補足】1 つのランタイム定義からプロバイダーを生成する。HTTP クライアント（CustomClientImpl）は
+// 設定（baseUrl・API キー・タイムアウト）を束縛した状態で作られる。
 export function createCustomModelProvider(
   runtime: CustomProviderRuntime,
   transportManager: ModelTransportManager,
@@ -145,6 +171,15 @@ export function createCustomModelProvider(
 /**
  * settings providers 块 → CustomModelProvider 列表。
  * 坏配置按条目降级为缺席并逐条 warn，不阻塞其余 provider 装配。
+ *
+ * 日本語（上の中国語コメントの訳）
+ * settings の providers ブロックを CustomModelProvider の一覧に変換する。
+ * 壊れた設定はエントリ単位で「存在しない」扱いに格下げし、1 件ずつ警告を出す。他の provider の組み立ては止めない。
+ * 【補足】手順:
+ *   1. providerId ごとに composer（customProviderComposers.ts）が登録されているか確認し、あれば専用の組み立て
+ *      関数で生成（例外は警告のみ）
+ *   2. 残りを汎用パーサー parseCustomProviderSettings で検証し、問題（issues）は警告ログに出す
+ *   3. composer 生成分 + 汎用生成分を連結して返す
  */
 export function createCustomModelProviders(
   providersSettings: unknown,
@@ -155,6 +190,10 @@ export function createCustomModelProviders(
 ): ModelProvider[] {
   // Reserved ids (account-backed providers) are composed by their owner and
   // filtered out before the generic parser, which intentionally rejects them.
+  //
+  // 日本語
+  // 予約済み ID（アカウント連携型プロバイダー）は所有者側の composer が組み立て、汎用パーサーに渡す前に
+  // 取り除く。汎用パーサーはこれらの ID を意図的に拒否するため。
   const composed: ModelProvider[] = [];
   let genericSettings = providersSettings;
   if (
@@ -212,6 +251,12 @@ export function createCustomModelProviders(
  * → CustomModelProvider 列表。逐份取 providers 块浅合并后交给
  * createCustomModelProviders；文本缺失/块缺失/坏块按空处理。JSON 解析
  * 异常由调用方 try/catch 定归属 warn，这里直接抛。
+ *
+ * 日本語（上の中国語コメントの訳）
+ * 共用ファクトリー: 複数の settings ファイルのテキスト（優先度順に並び、後のものが同じ providerId を上書き）
+ * から CustomModelProvider の一覧を作る。各ファイルの providers ブロックを浅くマージしてから
+ * createCustomModelProviders に渡す。テキストやブロックが無い・ブロックが壊れている場合は空として扱う。
+ * JSON パースの例外は、どのファイルの問題として警告するかを呼び出し側の try/catch が決めるので、ここではそのまま投げる。
  */
 export function createCustomModelProvidersFromSettingsTexts(
   texts: ReadonlyArray<string | undefined | null>,
@@ -229,6 +274,9 @@ export function createCustomModelProvidersFromSettingsTexts(
   );
 }
 
+// 【補足】settings テキストを順にパースし、providers ブロックを Object.assign で浅くマージする
+// （providerId 単位で後勝ち。同じ providerId の中身はマージせず丸ごと置き換え）。
+// 先頭の BOM（﻿）を除去し、strip-json-comments で JSONC（コメント付き JSON）にも対応する。
 function mergeProviderSettingsTexts(
   texts: ReadonlyArray<string | undefined | null>,
 ): Record<string, unknown> {
@@ -252,6 +300,14 @@ function mergeProviderSettingsTexts(
  * settings 的 providers 块（local 覆盖 project），只返回配置，不创建实例。
  * 工作区是 home 目录时不读项目层；文件缺失/损坏/读取异常只 warn 留空，
  * 不在装配期抛错。
+ *
+ * 日本語（上の中国語コメントの訳）
+ * プロジェクトレベルの CustomProviderConfig を読み込む。セッションの cwd に基づき project と local の 2 段階の
+ * settings の providers ブロックを読み（local が project を上書き）、設定だけを返してインスタンスは作らない。
+ * ワークスペースがホームディレクトリの場合はプロジェクト層を読まない。ファイルの欠落・破損・読み取り例外は
+ * 警告のみで空を返し、組み立て時に例外を投げない。
+ * 【補足】ホームディレクトリを除外するのは、~/.qwen/settings.json がユーザー設定と同じ場所になり、
+ * プロジェクト設定として二重に読み込まれるのを防ぐため【推測】。呼び出し元は modelProviderManager.ts。
  */
 export function loadProjectCustomProviderConfigs(
   settingsService: SettingsService,

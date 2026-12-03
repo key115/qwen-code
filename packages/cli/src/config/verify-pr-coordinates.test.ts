@@ -11,6 +11,15 @@ import {
 } from './verify-pr-coordinates.js';
 import { WORKSPACE_RESTRICTED_ROOT_SETTINGS } from './settingsUtils.js';
 
+// 【補足】このファイルの役割: applyVerifyPrCoordinateEnv()（verify-pr-coordinates.ts）の単体テスト。
+// settings.json の verifyPr.assetsRepo / assetsBranch（verify-pr スキルが PR の検証スクリーンショットを公開する
+// GitHub リポジトリとブランチ）を、環境変数 QWEN_VERIFY_ASSETS_REPO / QWEN_VERIFY_ASSETS_BRANCH に橋渡しする。
+// 規則:
+//   - 利用者が自分で export した値（空文字以外）が常に優先され、関数はそれを上書きも削除もしない
+//   - 関数自身が書いた値は、設定が変われば置き換え、設定が消えれば削除する（WeakMap で「自分が書いたもの」を記録）
+//   - 値は前後の空白を除去し、空白だけの値は無視する
+// 各テストは本物の process.env ではなく空のオブジェクトを env として渡し、テスト間で状態が混ざらないようにしている。
+
 describe('applyVerifyPrCoordinateEnv', () => {
   it('fills both variables when the environment has neither', () => {
     const env: NodeJS.ProcessEnv = {};

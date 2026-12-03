@@ -17,6 +17,9 @@ import {
 import { DiffFileView } from '../components/DiffFileView.js';
 import type { DiffFile } from '../utils/gitDiff.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド /diff の定義。未コミットの git 変更を
+// DiffBrowser（変更ファイル一覧）で表示し、ファイルを選ぶと DiffFileView で差分を全画面表示する。
+// 全画面表示を閉じると一覧ダイアログに戻る。読み取りのみなので応答中でも実行可（isSafeConcurrent）。
 export const diffCommand: SlashCommand = {
   name: 'diff',
   description: 'Show uncommitted git changes',
@@ -29,6 +32,7 @@ export const diffCommand: SlashCommand = {
     // 全画面プレビュー中は一覧をアンマウントする。
     // このコマンド実行中だけ状態を保ち、一覧に戻ったときにレビューの位置を復元する。
     const browserState: DiffBrowserState = { query: '' };
+    // 【補足】onOpenFile: 一覧でファイルを選ぶと、差分ビューを全画面コンポーネントとして表示する。
     return {
       type: 'custom_dialog',
       component: (

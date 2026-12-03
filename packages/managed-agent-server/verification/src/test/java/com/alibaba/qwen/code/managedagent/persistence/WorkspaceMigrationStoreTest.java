@@ -38,6 +38,14 @@ import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 
+// 【補足】このファイルの役割: WorkspaceMigrationStore（ローカルストレージを別ディレクトリへ移す「ストレージ移行」）の単体テスト。
+// 移行は複数段階の状態機械（state machine）として進む:
+//   RETIRING（新規作業を止め既存作業の終了待ち）→ RETIRED（実行環境の束縛を解除済み）→ verify（Node.js ワーカーで
+//   移行先の内容を検証）→ PREPARED / COMPLETED（mount_revision を 1 上げて昇格）。途中で abort → ABORTED、
+//   元データが変わった（source_drift 等）場合は INVALIDATED になる。
+// テストは H2 インメモリ DB と @TempDir の source / target / history / runtime ディレクトリを使う。
+// StoreLockTrace は DataSource をラップして実行 SQL・接続・autoCommit を記録する計測用部品で、
+// 「どの接続でどんな SQL が流れたか」を検証するのに使う。検証ワーカーは小さな .cjs スクリプトを書き出して実 node で動かす。
 class WorkspaceMigrationStoreTest {
     private static final com.fasterxml.jackson.databind.ObjectMapper JSON = new com.fasterxml.jackson.databind.ObjectMapper();
 
@@ -51,6 +59,9 @@ class WorkspaceMigrationStoreTest {
     private Path target;
     private Path unreadableIdentity;
 
+    // 【補足】共通準備: H2 DB とスキーマ作成、source をマウント先としたストレージ登録、
+    // 識別情報リーダー（unreadableIdentity に一致するパスだけ IOException を投げる＝作成時刻が検証できない状況の模擬）、
+    // 履歴ディレクトリと所有者のみアクセス可（rwx------）の状態ディレクトリ、移行リクエスト JSON を用意する。
     @BeforeEach
     void setup() throws Exception {
         temp = temp.toRealPath();
@@ -85,12 +96,19 @@ class WorkspaceMigrationStoreTest {
                 .put("cliEntry", "/test/cli.js");
     }
 
+    // 【補足】現在の request で WorkspaceMigrationStore を生成する。create=true なら新規に移行操作を開始（フェンス設置）し、
+    // false なら既存の操作を読み直すだけ（再起動後の再開に相当）。
     private WorkspaceMigrationStore store(boolean create) {
         return new WorkspaceMigrationStore(jdbc, manager, guard, new JdbcRuntimeBindingRepository(jdbc.getDataSource(),
                 new AesGcmSecretProtector("test", new byte[32])),
                 request.toString().getBytes(StandardCharsets.UTF_8), create, new com.alibaba.qwen.code.managedagent.adapters.workspace.LocalRecoveryWorker());
     }
 
+    // 【補足】移行開始時の「使用中チェック」の SQL 形を検証する。
+    // - セッション・ワークツリー・ワークスペースの存在確認 6 本が、すべて COUNT ではなく "select 1 ... limit 1"（存在確認だけで打ち切る）であること。
+    // - それらは 1 本の自動コミット接続（ロックを持たない読み取り専用の新しい接続）で実行されること。
+    // - 操作行の INSERT は別接続のトランザクション内（autoCommit=false）で行われること。
+    // 大量データでも高速で、長いロックを取らないための設計を固定する。
     @Test
     void admissionUsesBoundedExistenceChecksOnOneFreshReaderConnection() {
         trace.clear();
@@ -113,6 +131,11 @@ class WorkspaceMigrationStoreTest {
         assertThat(operation.inspect().path("state").asText()).isEqualTo("RETIRING");
     }
 
+    // 【補足】束縛解除（retire）は、対象バインディングの同世代の実行（ランタイムセッション or ツール実行）がすべて終わるまで
+    // migration_work_unsettled で拒否され続けることを検証する。4 件の作業のうち、
+    // index 2 は別世代（generation 1）、index 3 は別バインディングなので対象外。対象の work-0 と work-1 を両方終わらせて初めて RETIRED になる。
+    // 最後に、チェック SQL が binding_id と runtime_generation で絞った limit 1 の存在確認であることも確認する。
+    // Mockito のモックで RuntimeBindingRepository / RuntimeBrokerService を差し替え、実際のランタイム停止は行わない。
     @ParameterizedTest
     @ValueSource(strings = {"runtime", "tool"})
     void retirementStaysBusyUntilEveryMatchingExecutionSettles(String kind) {
@@ -167,6 +190,10 @@ class WorkspaceMigrationStoreTest {
                 .hasSize(2).allSatisfy(sql -> assertThat(sql).contains("binding_id = ?", "runtime_generation = ?").endsWith("limit 1"));
     }
 
+    // 【補足】承認待ち（approval）レコードの確認がページング（一定件数ずつ読む）で最後まで走査されることを検証する。
+    // 34 セッション中、期限切れでない承認は index 32（同じストレージ）と 33（別ストレージ）だけ。
+    // 32 があると拒否、32 を期限切れにすると、33 は別ストレージなので無視されて RETIRED になる。
+    // 先頭ページだけ見て打ち切るバグがあれば、32 件目以降の承認を見落とすことになる。
     @Test
     void idleChecksStillWalkApprovalPagesAndIgnoreOtherStorage() {
         var operation = store(true);
@@ -191,6 +218,8 @@ class WorkspaceMigrationStoreTest {
         assertThat(operation.inspect().path("state").asText()).isEqualTo("RETIRED");
     }
 
+    // 【補足】状態ディレクトリが他ユーザーから読める権限（rwxr-xr-x）なら、フェンスや操作行を作る前に
+    // migration_state_unavailable で拒否し、権限も勝手に変更しないことを確認する（秘密情報を置く場所のため）。
     @Test
     void rejectsNonPrivateStateDirectoryBeforeInstallingAnyFence() throws Exception {
         Path directory = Path.of(request.path("stateDirectory").asText());
@@ -204,6 +233,8 @@ class WorkspaceMigrationStoreTest {
         assertThat(store(true).inspect().path("state").asText()).isEqualTo("RETIRING");
     }
 
+    // 【補足】状態ディレクトリ／履歴ディレクトリが存在しない、またはシンボリックリンクに置き換わっている場合に、
+    // フェンス設置前に拒否されることを確認する。シンボリックリンクを許すと別の場所へ書き込まされる危険がある。
     @ParameterizedTest
     @CsvSource({"stateDirectory,false", "stateDirectory,true", "fileHistoryRoot,false", "fileHistoryRoot,true"})
     void rejectsUnavailableOriginalDirectoriesBeforeInstallingAnyFence(String field, boolean symlink) throws Exception {
@@ -218,6 +249,9 @@ class WorkspaceMigrationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage WHERE fence_operation_id IS NOT NULL", Long.class)).isZero();
     }
 
+    // 【補足】履歴ディレクトリの識別情報が読めない場合はフェンス前に拒否する。
+    // 一方、いったん操作を作成した後は、ディレクトリが消えても store(false)（既存操作の再読込）で同じ内容を返せる
+    // ＝ディレクトリ確認は新規作成時だけで、再開（replay）を妨げないことを確認する。
     @Test
     void rejectsUnprovedHistoryIdentityBeforeInstallingAnyFenceAndPreservesOperationReplay() throws Exception {
         unreadableIdentity = Path.of(request.path("fileHistoryRoot").asText());
@@ -231,6 +265,11 @@ class WorkspaceMigrationStoreTest {
         assertThat(store(false).inspect()).isEqualTo(original);
     }
 
+    // 【補足】検証ワーカーが失敗を返したときの状態遷移を検証する。
+    // 1. 実 node のパスを取得し、標準出力に failure メッセージ（JSON-RPC 風）を書いて終了する偽ワーカー .cjs を作る。
+    // 2. retire → フェンス → キャプチャ操作を SEALED にして verify を呼ぶと RecoveryFailure が投げられる。
+    // 3. source_drift（元データが変化）なら INVALIDATED（やり直し不可）、それ以外は PREPARING のまま再試行可能。
+    // 4. エラーコードは移行操作と検証試行の両方に記録され、再試行時も同じ試行 ID が再利用される。
     @ParameterizedTest
     @ValueSource(strings = {"source_drift", "migration_tree_mismatch"})
     void preservesTheCurrentWorkerFailureAndInvalidatesOnlySourceDrift(String code) throws Exception {
@@ -279,6 +318,7 @@ class WorkspaceMigrationStoreTest {
         }
     }
 
+    // 【補足】元データが GC で回収された（resource_collected）と報告されたら、移行は INVALIDATED になることを確認する。
     @Test
     void collectedSourceBytesInvalidateTheMigration() {
         var operation = store(true);
@@ -288,6 +328,15 @@ class WorkspaceMigrationStoreTest {
         assertThat(operation.inspect().path("lastErrorCode").asText()).isEqualTo("resource_collected");
     }
 
+    // 【補足】検証成功時に、並行する別の試行が記録したエラーをクリアすることを検証する（競合の扱い）。
+    // 1. キャプチャ操作を本物の手順（context → manifest 作成 → finish）で完了させる。
+    // 2. 成功を返すワーカーは ready ファイルを書いた後、release ファイルが置かれるまで待機する（最大 10 秒）。
+    //    これでテストが「検証の途中」に割り込める。
+    // 3. 検証中に別インスタンス store(false) から failed(code) を記録し、lastErrorCode が付くことを確認。
+    // 4. release で検証を完了させると、状態は promote ? COMPLETED : PREPARED、lastErrorCode は null に戻り、
+    //    promote 時のみ mount_revision が 2 に上がる。
+    // 5. 同じ verify の再実行は結果を変えない（冪等）。終了状態の後に failed を呼んでも状態は変わらない。
+    // promote=true の場合は事前に一度 verify(false) で PREPARED にしてから昇格させる経路を試している。
     @ParameterizedTest
     @CsvSource({"false,recovery_read_failed", "true,recovery_read_failed",
             "false,migration_not_writable", "true,migration_not_writable"})
@@ -388,6 +437,10 @@ class WorkspaceMigrationStoreTest {
         }
     }
 
+    // 【補足】移行ストアとランタイムブローカー（JdbcRuntimeBindingRepository）が同じフェンス情報を共有することを検証する。
+    // - 新規作成時はフェンス設置で gmt_modified が更新されるが、同じリクエストの再実行では更新しない（冪等）。
+    // - フェンス中はブローカーから同ストレージの新しいランタイム作成が workspace_migrating で拒否され、別ストレージは作成可能。
+    // - abort 後は両方からフェンスが消え、その後ブローカー側が独自のフェンスを立てれば移行側の受付確認もそれを尊重する。
     @Test
     void sharesFenceOwnershipWithTheJdbcBrokerAndClearsBothReaders() {
         var bindings = new JdbcRuntimeBindingRepository(jdbc.getDataSource(),
@@ -422,6 +475,7 @@ class WorkspaceMigrationStoreTest {
                         error -> assertThat(error.getCode()).isEqualTo("workspace_unavailable"));
     }
 
+    // 【補足】version が int 範囲を超える巨大値（2^32 + 1）だと、切り捨てで 1 と誤解釈しないよう invalid_request で拒否することを確認する。
     @Test
     void rejectsAnOversizedProtocolVersionBeforeInstallingAnyFence() {
         request.put("version", 4_294_967_297L);
@@ -437,6 +491,7 @@ class WorkspaceMigrationStoreTest {
     // 名前変更は同期的に確定し配送行を作らないため、移行時のアイドル判定はタイトル配送を数えなくなっ
     // た。旧形式の未完了 RENAME 行でも何も保持しない。移動は元データの検査まで進み、この最小構成の
     // セッションではそこで失敗する。
+    // 【補足】どの状態の RENAME 操作が残っていても移行を止めず、エラーは元データ検査の source_drift になることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"PENDING", "RUNNING", "RECOVERY_BLOCKED", "COMPLETED", "SUPERSEDED", "FAILED"})
     void aTitleDeliveryNeverHoldsTheMigration(String state) {
@@ -468,6 +523,9 @@ class WorkspaceMigrationStoreTest {
     // ターンの受付はテナントガードでなくストレージのフェンス行で順序付ける。そのためアイドル検査は、
     // 呼び出し元のスナップショット取得後、移行側がこの行をロックする前にコミットしたターンも検出する
     // 必要がある。
+    // 【補足】手順: 外側の REPEATABLE READ トランザクションで ma_turn を 0 件と読みスナップショットを固定 →
+    // 別接続でターンを自動コミット挿入（外側からは依然 0 件に見える）→ 同じトランザクション内で移行を開始すると
+    // migration_work_unsettled で拒否され、フェンスも残らない。
     @Test
     void theIdleCheckSeesATurnCommittedAfterTheTransactionSnapshot() {
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, status, gmt_create, gmt_modified,"
@@ -527,6 +585,9 @@ class WorkspaceMigrationStoreTest {
                 .hasMessageNotContaining("migration_work_unsettled");
     }
 
+    // 【補足】セッションに保存されたワークスペース構成の記述子（config_ref など）が現在の定義と食い違う（drift）場合、
+    // 移行開始前に IllegalStateException で拒否することを検証する。セッション束縛の読み取りには通常経路の
+    // ManagedAgentStore.readBinding を再利用しており、ワークスペース列がすべて NULL なら束縛なし（null）と読まれることも確認する。
     @Test
     void rejectsDescriptorDriftBeforeRetirementAndReusesTheNormalBindingReader() {
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, status, gmt_create, gmt_modified,"
@@ -552,6 +613,11 @@ class WorkspaceMigrationStoreTest {
                 .getFirst()).isNull();
     }
 
+    // 【補足】フェンスの永続化と abort の条件を検証する。
+    // - 移行開始は公開のセッション CLOSE を伴わず（HARNESS の head 行を作らない）、受付だけを止める。
+    // - RETIRED になっても、ストレージ側のフェンス（guard.fence）が立つまでは abort できない。
+    // - フェンス後は abort が成功し、2 回呼んでも問題ない（冪等）。abort 後もストレージはフェンス状態のままで、
+    //   restoreOriginal で元に戻すのは運用者の明示操作。移行が終わる前に元ストレージを戻すことはできない。
     @Test
     void persistsFenceWithoutPublicCloseAndAbortsOnlyAfterStorageIsFenced() {
         var operation = store(true);
@@ -570,6 +636,8 @@ class WorkspaceMigrationStoreTest {
         guard.restoreOriginal("tenant", "storage", 1, request.path("fenceOperationId").asText());
     }
 
+    // 【補足】子ワークスペース（サブエージェント用に git で分岐した作業領域）が ready や applied（マージ済みだが後片付け前）の間は
+    // 移行を拒否し、conflicted（終了扱い）になれば移行を開始できることを確認する。
     @Test
     void refusesAStorageWhoseChildWorkspaceIsStillOpen() {
         jdbc.update("INSERT INTO ma_workspace (tenant_id, parent_session_id, child_run_id,"
@@ -587,6 +655,8 @@ class WorkspaceMigrationStoreTest {
         assertThat(store(true).inspect().path("state").asText()).isEqualTo("RETIRING");
     }
 
+    // 【補足】同じ操作 ID で内容が違うリクエストは operation_conflict、別の操作 ID で同じストレージを移行しようとすると
+    // migration_conflict で拒否され、操作行は 1 件のままであることを確認する（二重移行の防止）。
     @Test
     void rejectsChangedRequestAndConcurrentStorageOwner() {
         store(true);
@@ -597,6 +667,8 @@ class WorkspaceMigrationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation WHERE operation_kind = 'STORAGE_MIGRATION'", Long.class)).isEqualTo(1);
     }
 
+    // 【補足】移行先の識別情報が読めなくなったとき、verify はサービスの拒否コード workspace_unavailable をそのまま伝え、
+    // 状態は RETIRED に留まって lastErrorCode に記録されることを確認する（別のコードに変換して原因を隠さない）。
     @Test
     void preservesTheServiceRefusalCodeWhenMountIdentityBecomesUnreadable() throws Exception {
         var operation = store(true);
@@ -613,6 +685,11 @@ class WorkspaceMigrationStoreTest {
         assertThat(operation.inspect().path("lastErrorCode").asText()).isEqualTo("workspace_unavailable");
     }
 
+    // 【補足】移行先へのマーカーファイル公開と昇格（promote）を検証する。
+    // 1. 一時ファイルは移行先ディレクトリ直下に作られる。書きかけ（マーカーの前半だけ）の一時ファイルは discard で削除できるが、
+    //    マーカーと無関係な内容の一時ファイルは削除を拒否する（他者のファイルを消さない）。
+    // 2. publishMigrationMarker は 2 回呼んでも同じ結果（冪等）で、移行元のマーカーは変更しない。
+    // 3. promoteMigration で mount_revision がちょうど 1 上がり、2 回目の昇格は拒否される。
     @Test
     void publishesOnlyThePinnedTargetMarkerAndPromotesOneHigherRevision() throws Exception {
         var operation = store(true);

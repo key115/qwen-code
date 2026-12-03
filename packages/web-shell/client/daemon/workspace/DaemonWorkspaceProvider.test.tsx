@@ -22,6 +22,19 @@ import { useDaemonSessions } from './hooks/useDaemonSessions.js';
 import { useOptionalComposerWorkspace } from '../../hooks/useComposerWorkspace.js';
 import { useOptionalWorkspaceRuntime } from '../../utils/workspace-context.js';
 
+// 【補足】このファイルの役割: ./DaemonWorkspaceProvider.tsx（daemon 1 つへの接続単位「ワークスペース」の
+// 状態を React コンテキストで配下に配るプロバイダー）の単体テスト。jsdom 上で実際に描画して検証する。
+// 主な検証対象:
+// - コンテキストの公開（useDaemonWorkspace / useOptionalDaemonWorkspace / composer 用ブリッジ）
+// - ホワイトラベル用ブランド（GET /brand）の取得・確定（settle）・再試行・接続先切替時の扱い
+// - capabilities（daemon の機能一覧）の取得・再取得と、古い応答が新しい結果を上書きしない世代管理
+// - プロバイダー外で使われたときのエラーメッセージ（重複モジュール検出などの診断）
+// - ワークスペース操作（actions）が SDK の正しいメソッドに委譲されること
+//
+// 【補足】SDK の DaemonClient を丸ごと MockDaemonClient に差し替える。vi.mock() のファクトリーは
+// import より先（ファイル読み込み時）に実行されるため、そこで使うモックは vi.hoisted() で
+// 同じく先に作っておく必要がある（AGENTS.md のテストの注意点）。各メソッドは全インスタンスで共有する
+// vi.fn() で、reset() が各テストの前に既定の応答（空一覧など）を設定し直す。
 const sdkMocks = vi.hoisted(() => {
   const capabilities = vi.fn();
   const brand = vi.fn();
@@ -57,12 +70,17 @@ const sdkMocks = vi.hoisted(() => {
       instances.push(this);
     }
 
-    /** The baseUrl this client was constructed with, for attribution. */
+    /** The baseUrl this client was constructed with, for attribution. （このクライアントの生成時の baseUrl。呼び出し元の識別用。） */
     readonly baseUrl: string | undefined;
 
     // Per-instance wrapper so a test can attribute each call to the client
     // it was issued against; delegates to the shared mock so the existing
     // queue/count assertions are unaffected.
+    // インスタンスごとのラッパー。テストが各呼び出しを「どのクライアントに対して発行されたか」で
+    // 区別できるようにする。中身は共有モックに委譲するので、既存のキュー（mockResolvedValueOnce の順番）や
+    // 呼び出し回数のアサーションには影響しない。
+    // 【補足】接続先（baseUrl）を切り替えたときに、ブランド取得が新旧どちらのクライアントに
+    // 送られたかを検証するテストで使う。
     brand = vi.fn(() => brand());
 
     workspaceByCwd = vi.fn(() => ({
@@ -259,6 +277,8 @@ const sdkMocks = vi.hoisted(() => {
   };
 });
 
+// 【補足】@qwen-code/sdk/daemon モジュールのうち DaemonClient だけをモックに置き換え、
+// DaemonHttpError などその他のエクスポートは本物（importOriginal）を使う部分モック。
 vi.mock('@qwen-code/sdk/daemon', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@qwen-code/sdk/daemon')>();
   return {
@@ -292,6 +312,9 @@ describe('DaemonWorkspaceProvider', () => {
     vi.unstubAllGlobals();
   });
 
+  // 【補足】既定の baseUrl で DaemonWorkspaceProvider を描画するヘルパー。autoConnect は既定で有効なので、
+  // 描画するとクライアント生成・capabilities とブランドの取得が始まる。各テストは act() 内で
+  // setTimeout(0) を await して、これらの非同期処理と状態更新を反映させてから検証する。
   function renderWithProvider(children: ReactNode) {
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -308,6 +331,8 @@ describe('DaemonWorkspaceProvider', () => {
     });
   }
 
+  // 【補足】autoConnect で接続すると、コンテキストに baseUrl と、capabilities から得た
+  // 作業ディレクトリ（workspaceCwd）が公開されること。
   it('exposes workspace context with autoConnect', async () => {
     let context: DaemonWorkspaceContextValue | undefined;
 
@@ -326,6 +351,9 @@ describe('DaemonWorkspaceProvider', () => {
     expect(context?.workspaceCwd).toBe('/mock-workspace');
   });
 
+  // 【補足】入力欄（composer）用のコンテキスト（../../hooks/useComposerWorkspace）にも、
+  // ワークスペースのコンテキスト値が「同一オブジェクトのまま」渡されること。
+  // 別オブジェクトになると、参照の同一性で再描画を抑えている利用側が無駄に再描画される。
   it('bridges the identical workspace value into the composer context', async () => {
     let daemonContext: DaemonWorkspaceContextValue | undefined;
     let composerContext: DaemonWorkspaceContextValue | undefined;
@@ -343,9 +371,11 @@ describe('DaemonWorkspaceProvider', () => {
 
     expect(daemonContext).toBeDefined();
     // The bridge's whole contract is passing the memoized value unchanged.
+    // このブリッジの役割は、メモ化された値をそのまま渡すことに尽きる。
     expect(composerContext).toBe(daemonContext);
   });
 
+  // 【補足】autoConnect={false} でクライアントが無いときは、composer 用コンテキストは undefined のまま。
   it('leaves the composer context undefined without a client', async () => {
     let composerContext: DaemonWorkspaceContextValue | undefined;
     let seen = false;
@@ -374,6 +404,10 @@ describe('DaemonWorkspaceProvider', () => {
     expect(composerContext).toBeUndefined();
   });
 
+  // 【補足】ここから下はブランド（ホワイトラベル: 製品名やロゴを daemon 側の設定で差し替える機能）の
+  // テスト群。brand は取得結果、brandSettled は「結果が確定したか」（取得成功、または 404 で
+  // 『ブランド無し』と確定した場合に true）を表す。確定していれば、利用側は前回のページ表示時に
+  // キャッシュしたブランド（タブのタイトル等）を消してよいと判断できる。
   it('exposes the daemon-resolved brand on the workspace context', async () => {
     sdkMocks.brand.mockResolvedValue({ name: 'QiuQiu Code' });
     let context: DaemonWorkspaceContextValue | undefined;
@@ -399,6 +433,10 @@ describe('DaemonWorkspaceProvider', () => {
     // client falls back to its built-in brand rather than putting the whole
     // shell into an error state. The fetch still SETTLES — that is what lets
     // a consumer clear branding cached from an earlier daemon.
+    // 古い daemon は 404 を返す。これが唯一の確定的な「ここにブランドは無い」という答え。ブランドは
+    // 見た目だけの要素なので、失敗は握りつぶし、シェル全体をエラー状態にする代わりに組み込みの
+    // ブランドへフォールバックする。それでも取得は「確定（SETTLE）」する — これにより利用側は、
+    // 以前の daemon からキャッシュしたブランドを消せる。
     sdkMocks.brand.mockRejectedValue(
       new DaemonHttpError(404, undefined, '404 not found'),
     );
@@ -426,6 +464,10 @@ describe('DaemonWorkspaceProvider', () => {
     // would report an authoritative empty brand — resetting the tab title and
     // deleting the pre-paint cache mid-session — over a blip that is never
     // retried.
+    // 遅延起動のランタイムがまだ起動中の 503（429 や通信失敗も同様）は「不明」であって、
+    // 「ブランド未設定」ではない。ここで確定させると権威ある空のブランドを報告してしまい、
+    // 再試行されない一時的障害のせいで、セッション途中にタブのタイトルがリセットされ、
+    // 描画前用のキャッシュ（pre-paint cache）が消されてしまう。
     sdkMocks.brand.mockRejectedValue(
       new DaemonHttpError(503, undefined, 'runtime starting'),
     );
@@ -452,6 +494,10 @@ describe('DaemonWorkspaceProvider', () => {
     // lifetime without a re-ask. refreshBrand is that re-ask: it re-issues
     // the fetch for the SAME client, and the retry applies the same settle
     // rule — a 404 settles, another retryable failure stays unsettled.
+    // 上の再試行可能な失敗は、聞き直さない限りページの寿命中ずっとブランドを未確定のままにする。
+    // refreshBrand がその「聞き直し」で、同じクライアントに対して取得を再発行し、再試行でも同じ確定
+    // ルールを適用する — 404 なら確定、再び再試行可能な失敗なら未確定のまま。
+    // 【補足】refreshBrand は、接続が回復したとき（DaemonWorkspaceProvider の可用性 effect）などから呼ばれる。
     sdkMocks.brand
       .mockRejectedValueOnce(
         new DaemonHttpError(503, undefined, 'runtime starting'),
@@ -481,6 +527,7 @@ describe('DaemonWorkspaceProvider', () => {
     expect(context?.brandSettled).toBe(true);
   });
 
+  // 【補足】初回 503 → refreshBrand で 404 の場合、「ブランドは確実に無い」として確定すること。
   it('lets a retried 404 settle the brand as definitively absent', async () => {
     sdkMocks.brand
       .mockRejectedValueOnce(
@@ -516,6 +563,8 @@ describe('DaemonWorkspaceProvider', () => {
     // The gate protects the mid-session brand: an already-resolved brand must
     // not be blanked by a recovery-path refresh, and a definitive 404 must
     // not be turned back into "loading".
+    // このゲート（再取得してよいかの判定）は、セッション途中のブランドを守る。取得済みのブランドを
+    // 回復経路の再取得で空にしてはならず、確定済みの 404 を「読み込み中」に戻してもならない。
     sdkMocks.brand.mockResolvedValue({ name: 'QiuQiu Code' });
     let context: DaemonWorkspaceContextValue | undefined;
 
@@ -547,6 +596,11 @@ describe('DaemonWorkspaceProvider', () => {
     // until a manual reload. One bounded retry fires without any caller.
     // Fake timers drive the retry delay: the case must not sleep through the
     // production constant on a real clock.
+    // 1 トークンしかないバケットでの 429（もう 1 つは capabilities が使った）、ランタイム起動中の 503、
+    // 通信の瞬断のいずれでも、手動でリロードするまでシェルが「分裂状態」— アプリ内は組み込みの名前、
+    // タブはキャッシュ済みのホワイトラベル — のままになってはならない。呼び出し側が無くても、
+    // 上限 1 回の再試行が自動で走る。
+    // 再試行の待ち時間は偽タイマーで進める: 本番の定数分だけ実時計で待つようなテストにしてはならない。
     vi.useFakeTimers();
     try {
       sdkMocks.brand
@@ -564,6 +618,7 @@ describe('DaemonWorkspaceProvider', () => {
         await Promise.resolve();
       });
       // The immediate aftermath is still the unsettled "unknown" state.
+      // 失敗直後はまだ未確定の「不明」状態。
       expect(sdkMocks.brand).toHaveBeenCalledTimes(1);
       expect(context?.brandSettled).toBe(false);
 
@@ -584,6 +639,8 @@ describe('DaemonWorkspaceProvider', () => {
     // The daemon's stderr cannot cover a request that never arrived, so the
     // exhausted-retry state gets the console. A 404 is an expected old-daemon
     // state and stays silent.
+    // 届かなかったリクエストは daemon の stderr では把握できないので、再試行を使い切った状態は
+    // コンソールに出す。404 は古い daemon では想定どおりの状態なので、何も出さない。
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.useFakeTimers();
     try {
@@ -602,6 +659,7 @@ describe('DaemonWorkspaceProvider', () => {
         await Promise.resolve();
       });
       // Silent while the retry is still pending.
+      // 再試行待ちの間は何も出力しない。
       expect(warn).not.toHaveBeenCalled();
 
       await act(async () => {
@@ -635,6 +693,9 @@ describe('DaemonWorkspaceProvider', () => {
     // The in-flight gate leg: a recovery-path refresh during the mount fetch
     // must not supersede it into a duplicate request (on a rate-limited
     // daemon the duplicate 429s where the original would have succeeded).
+    // ゲートの「取得中」の条件: マウント時の取得中に回復経路からの再取得が来ても、それを置き換えて
+    // 重複リクエストにしてはならない（レート制限のある daemon では、元のリクエストなら成功していたのに
+    // 重複側が 429 になる）。
     let resolveFetch!: (brand: unknown) => void;
     const pending = new Promise((r) => (resolveFetch = r));
     sdkMocks.brand.mockImplementation(() => pending);
@@ -663,6 +724,8 @@ describe('DaemonWorkspaceProvider', () => {
   it('does not re-issue the fetch after a definitive 404 settled it', async () => {
     // The settled gate leg: re-asking after a 404 would turn the definitive
     // answer back into "loading" and re-fire the cache-clearing report.
+    // ゲートの「確定済み」の条件: 404 の後に聞き直すと、確定した答えを「読み込み中」に戻し、
+    // キャッシュを消す通知をもう一度発火させてしまう。
     sdkMocks.brand.mockRejectedValue(
       new DaemonHttpError(404, undefined, '404 not found'),
     );
@@ -696,6 +759,11 @@ describe('DaemonWorkspaceProvider', () => {
     // never white-screen the shell. A TypeError is indistinguishable from a
     // transport failure, so the fetch is treated as unknown rather than absent
     // — cached chrome is kept instead of cleared on a maybe-temporary state.
+    // `@qwen-code/sdk` は peer 依存（peer dependency: ホスト側アプリが用意する依存）なので、古い SDK を
+    // 使うホストは `brand()` を持たないクライアントをプロバイダーに渡してくる。呼び出すと同期的に
+    // TypeError が投げられるが、それを effect の外に漏らしてはならない: ブランドは見た目だけの要素で、
+    // シェルを真っ白（white-screen）にしてはならない。TypeError は通信失敗と区別できないので、
+    // 「無い」ではなく「不明」として扱う — 一時的かもしれない状態でキャッシュ済みの外観を消さず、保持する。
     sdkMocks.brand.mockImplementation(() => {
       throw new TypeError('client.brand is not a function');
     });
@@ -722,6 +790,11 @@ describe('DaemonWorkspaceProvider', () => {
     // at another daemon creates a new client while the first `/brand` response
     // is still in flight. The disposed flag on the first effect's then-handler
     // is the only thing keeping daemon A's white-label off daemon B's shell.
+    // `client` は baseUrl/token をキーにメモ化されているので、ホストがシェルを別の daemon に向け直すと、
+    // 最初の `/brand` 応答がまだ届いていない間に新しいクライアントが作られる。daemon A の
+    // ホワイトラベルが daemon B のシェルに載るのを防いでいるのは、最初の effect の then ハンドラーにある
+    // 破棄済み（disposed）フラグだけである。
+    // 【補足】手順: A の応答を保留 → B に切替 → B が先に解決 → 遅れて A が解決しても B のまま、を確認する。
     let resolveFirst!: (brand: unknown) => void;
     let resolveSecond!: (brand: unknown) => void;
     const first = new Promise((r) => (resolveFirst = r));
@@ -749,6 +822,8 @@ describe('DaemonWorkspaceProvider', () => {
 
     // Re-point the shell: a new client, a new brand fetch. The first effect's
     // cleanup has now marked its resolution as disposed.
+    // シェルを向け直す: 新しいクライアント、新しいブランド取得。最初の effect のクリーンアップが、
+    // その結果を破棄済みとしてマークした状態になる。
     await act(async () => {
       root.render(
         <DaemonWorkspaceProvider baseUrl="http://127.0.0.1:5173">
@@ -779,6 +854,9 @@ describe('DaemonWorkspaceProvider', () => {
     // object while B's fetch is in flight: the catch path never clears
     // `brand`, so without the reset on effect re-run, A's white-label would
     // survive indefinitely on a shell connected to daemon B.
+    // daemon A の取得が完了した「後」に向け直すホストでも、B の取得中に A のブランドオブジェクトを
+    // 保持し続けてはならない: catch 側の経路は `brand` を消さないので、effect 再実行時のリセットが無いと、
+    // A のホワイトラベルが daemon B に接続したシェルに無期限に残ってしまう。
     let resolveFirst!: (brand: unknown) => void;
     let rejectSecond!: (error: unknown) => void;
     const first = new Promise((r) => (resolveFirst = r));
@@ -812,6 +890,7 @@ describe('DaemonWorkspaceProvider', () => {
     expect(context?.brandSettled).toBe(true);
 
     // Re-point: the effect re-runs and resets before fetching B.
+    // 向け直す: effect が再実行され、B を取得する前にリセットする。
     await act(async () => {
       root.render(
         <DaemonWorkspaceProvider baseUrl="http://127.0.0.1:5173">
@@ -824,6 +903,8 @@ describe('DaemonWorkspaceProvider', () => {
 
     // B turns out to be an old daemon: the definitive 404 settles with no
     // brand, so cached chrome from A's era can be cleared.
+    // B は古い daemon だと判明: 確定的な 404 により「ブランド無し」で確定するので、A の時代に
+    // キャッシュした外観を消してよい。
     await act(async () => {
       rejectSecond(new DaemonHttpError(404, undefined, '404 not found'));
       await second.catch(() => undefined);
@@ -840,6 +921,10 @@ describe('DaemonWorkspaceProvider', () => {
     // — even a definitive 404 — must not settle the NEW connection's in-flight
     // fetch, or a dead daemon's ECONNREFUSED would clobber the tab title and
     // cache while a healthy daemon B is still answering.
+    // catch 側の `disposed` ガード: 置き換えられた古いクライアントからの遅れた応答は — たとえ確定的な
+    // 404 であっても — 新しい接続の取得中の状態を確定させてはならない。さもないと、正常な daemon B が
+    // まだ応答中なのに、停止した daemon の ECONNREFUSED（接続拒否）がタブのタイトルとキャッシュを
+    // 上書きしてしまう。
     let rejectFirst!: (error: unknown) => void;
     let resolveSecond!: (brand: unknown) => void;
     const first = new Promise((_r, rej) => (rejectFirst = rej));
@@ -885,6 +970,10 @@ describe('DaemonWorkspaceProvider', () => {
     // gate blocks here, so this is the witness for the finally-leg guard:
     // without it, the superseded rejection would have cleared the flag and
     // this call would fire a third request.
+    // 後継の取得が進行中に回復経路から再取得が来ても、それを置き換えて重複リクエストにしてはならない —
+    // ここで止めているのはゲートの「取得中」の条件だけなので、これは finally 側のガードの証拠になる:
+    // そのガードが無ければ、置き換えられた側の reject が取得中フラグを消してしまい、この呼び出しで
+    // 3 回目のリクエストが発行されていたはず。
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0));
       context?.refreshBrand?.();
@@ -908,6 +997,10 @@ describe('DaemonWorkspaceProvider', () => {
     // a token rotation produces a NEW client: the brand effect must re-run
     // (resetting, then fetching against the new identity) — otherwise the
     // context keeps describing the previous token's connection.
+    // クライアントは [autoConnect, baseUrl, token, transport] をキーにメモ化されているので、トークンを
+    // 差し替える（ローテーション）と新しいクライアントができる: ブランドの effect は再実行（リセットして
+    // から新しい認証情報で取得）されなければならない — さもないと、コンテキストが前のトークンの接続を
+    // 表したままになる。
     sdkMocks.brand
       .mockResolvedValueOnce({ name: 'Token A Brand' })
       .mockResolvedValueOnce({ name: 'Token B Brand' });
@@ -963,6 +1056,11 @@ describe('DaemonWorkspaceProvider', () => {
     // attribution a retry that asks the superseded client would satisfy
     // every assertion while painting daemon A's white-label on daemon B's
     // shell.
+    // 再試行は「今」シェルが接続しているクライアントに送らなければならない: 共有のブランド用スパイは
+    // 呼び出し順でキューを消化するので、インスタンスごとの識別が無いと、置き換えられた古いクライアントに
+    // 聞いてしまう再試行でもすべてのアサーションを満たしてしまい、daemon B のシェルに daemon A の
+    // ホワイトラベルを描くバグを見逃す。
+    // 【補足】そのため MockDaemonClient のインスタンスごとの brand モック（clientA / clientB）で検証する。
     let context: DaemonWorkspaceContextValue | undefined;
     function Harness() {
       context = useOptionalDaemonWorkspace();
@@ -985,6 +1083,8 @@ describe('DaemonWorkspaceProvider', () => {
 
     // Re-point; the retryable failure on B's mount fetch leaves the brand
     // unsettled, so the gate permits a re-ask.
+    // 向け直す。B のマウント時の取得が再試行可能な失敗になり、ブランドは未確定のままなので、
+    // ゲートは聞き直しを許可する。
     sdkMocks.brand.mockRejectedValue(
       new DaemonHttpError(503, undefined, 'runtime starting'),
     );
@@ -1020,6 +1120,9 @@ describe('DaemonWorkspaceProvider', () => {
     // The reset lives in the render that observes the client change, so no
     // committed frame may carry daemon A's brand beside daemon B's baseUrl —
     // a consumer effect keyed on baseUrl must see the reset state.
+    // リセットはクライアントの変化を観測した描画（render）の中で行われるので、コミットされたどのフレームも、
+    // daemon B の baseUrl と並んで daemon A のブランドを持ってはならない — baseUrl をキーにした利用側の
+    // effect は、リセット後の状態を見なければならない。
     sdkMocks.brand
       .mockResolvedValueOnce({ name: 'Daemon A' })
       .mockResolvedValueOnce({ name: 'Daemon B' });
@@ -1033,6 +1136,8 @@ describe('DaemonWorkspaceProvider', () => {
       // Log COMMITTED frames (an effect fires after commit), not render
       // passes — a render-phase setState discards the stale render before
       // commit, and only committed frames can reach a consumer.
+      // 描画パスではなく、コミットされたフレームを記録する（effect はコミット後に発火する）—
+      // 描画中の setState は古い描画をコミット前に破棄するので、利用側に届くのはコミットされたフレームだけ。
       useEffect(() => {
         frames.push({
           baseUrl: context?.baseUrl,
@@ -1081,6 +1186,9 @@ describe('DaemonWorkspaceProvider', () => {
     container.remove();
   });
 
+  // 【補足】ここから下は capabilities（daemon の機能一覧・作業ディレクトリ・登録済みワークスペース等）の
+  // 取得・再取得のテスト群。refreshCapabilities は、ワークスペースの追加後などにページを
+  // リロードせず最新状態を反映させるために設定画面などから呼ばれる。
   it('refreshCapabilities re-fetches and updates capabilities state', async () => {
     let context: DaemonWorkspaceContextValue | undefined;
 
@@ -1095,11 +1203,13 @@ describe('DaemonWorkspaceProvider', () => {
     });
 
     // Initial mount fetched capabilities once; no workspaces registered yet.
+    // 初回マウントで capabilities を 1 回取得済み。まだワークスペースは登録されていない。
     expect(sdkMocks.capabilities).toHaveBeenCalledTimes(1);
     expect(context?.capabilities?.workspaces).toBeUndefined();
 
     // A workspace was registered out of band (e.g. POST /workspaces); the
     // next capabilities fetch reflects it.
+    // ワークスペースが別経路で登録された（例: POST /workspaces）。次の capabilities 取得にそれが反映される。
     sdkMocks.capabilities.mockResolvedValueOnce({
       workspaceCwd: '/mock-workspace',
       features: [],
@@ -1116,11 +1226,16 @@ describe('DaemonWorkspaceProvider', () => {
     // A fresh request was issued (the getCapabilities promise cache is
     // bypassed) and state updated so the new workspace shows without a
     // full page reload.
+    // 新しいリクエストが発行され（getCapabilities の Promise キャッシュは迂回される）、状態も更新されたので、
+    // ページ全体をリロードしなくても新しいワークスペースが表示される。
     expect(sdkMocks.capabilities).toHaveBeenCalledTimes(2);
     expect(context?.capabilities?.workspaces).toHaveLength(2);
     expect(context?.capabilities?.workspaces?.[1]?.cwd).toBe('/other');
   });
 
+  // 【補足】競合状態のテスト。初回マウント時の取得を保留している間に refreshCapabilities が完了した場合、
+  // 後から届いた初回の（古い）応答が新しい結果を上書きしないことを確認する。プロバイダーは
+  // 取得ごとに世代番号を進め、最新の世代の結果だけを採用している。
   it('does not let the initial request overwrite a newer refresh', async () => {
     let resolveInitial!: (value: never) => void;
     sdkMocks.capabilities.mockImplementationOnce(
@@ -1156,6 +1271,9 @@ describe('DaemonWorkspaceProvider', () => {
     expect(context?.capabilities).toBe(accepted);
   });
 
+  // 【補足】上と同様に、初回取得が後から「失敗」した場合も無視されることを確認する。
+  // it.each で、新しい再取得が成功するケース（false）と失敗するケース（true）の 2 通りを試し、
+  // 最終的な status / capabilities / error が常に「新しい再取得」の結果に従うことを検証する。
   it.each([false, true])(
     'ignores an initial rejection after a newer refresh (refresh fails: %s)',
     async (refreshFails) => {
@@ -1196,6 +1314,9 @@ describe('DaemonWorkspaceProvider', () => {
     },
   );
 
+  // 【補足】getCapabilities() は取得中の Promise をキャッシュして共有する。初回取得が失敗した直後に
+  // 利用側がすぐ getCapabilities() で読み直すと新しい取得が始まるが、それでも初回の失敗は
+  // status='error' としてコンテキストに公開されることを確認する（読み直しにエラーが握りつぶされない）。
   it('publishes the initial error when a cached reader retries immediately', async () => {
     let rejectInitial!: (reason: Error) => void;
     sdkMocks.capabilities.mockImplementationOnce(
@@ -1225,6 +1346,10 @@ describe('DaemonWorkspaceProvider', () => {
     expect(context?.capabilities).toBeUndefined();
   });
 
+  // 【補足】refreshCapabilities を立て続けに 2 回呼ぶと、後の呼び出し（後継）の結果が採用される。
+  // 先の呼び出しの応答が後から届いても、先の呼び出しの Promise は採用された後継の結果で解決される
+  // （呼び出し側がどちらを待っても同じ最新値を得られる）ことを確認する。次のテストは、その後継が
+  // 失敗した場合に、先の呼び出しにも同じエラーが伝わることを確認する。
   it('makes superseded refreshes resolve to the accepted successor', async () => {
     let context: DaemonWorkspaceContextValue | undefined;
     function Harness() {
@@ -1310,6 +1435,10 @@ describe('DaemonWorkspaceProvider', () => {
   // Exercises the strict hook with no provider above it. Helper-local
   // container/root — the describe-scoped pair stays owned by
   // renderWithProvider, and no mounted tree leaks past the helper's return.
+  // プロバイダーが上に無い状態で、厳格版のフック（useDaemonWorkspace）を動かす。container/root はこの
+  // ヘルパー内のローカル変数 — describe スコープの組は renderWithProvider が所有したままで、
+  // マウントしたツリーがヘルパーの戻り後に漏れ出すこともない。
+  // 【補足】フックが投げた例外を try/catch で捕まえて返すので、テストはエラーメッセージを検証できる。
   function renderBareConsumer(): Error | undefined {
     let error: Error | undefined;
 
@@ -1335,12 +1464,21 @@ describe('DaemonWorkspaceProvider', () => {
     return error;
   }
 
+  // 【補足】厳格版フック useDaemonWorkspace() はプロバイダー外で使うと例外を投げる（設定ミスを早期に発見するため）。
+  // 一方、下の useOptionalDaemonWorkspace() は undefined を返すだけ（プロバイダーが無くても動く部品用）。
   it('throws when useDaemonWorkspace is used without provider', () => {
     expect(renderBareConsumer()?.message).toContain(
       'useDaemonWorkspace must be used within DaemonWorkspaceProvider',
     );
   });
 
+  // 【補足】useDaemonWorkspace() がプロバイダー外で呼ばれたときのエラーメッセージ（診断）のテスト群。
+  // ページ内に DaemonWorkspaceProvider モジュールのコピーが 2 つできる（Vite 開発時の不具合や
+  // 二重バンドル）と、プロバイダーがあるのに「無い」と判定される分かりにくいバグになる。
+  // プロバイダーは globalThis 上のレジストリ（キー REGISTRY_KEY、値は モジュールコピー ID →
+  // 'rendered'（描画しただけ）| 'provided'（コンテキスト値を生成した））に記録しており、
+  // エラーメッセージで原因（配置ミス・未描画・重複コピー・クライアント無し）を言い分ける。
+  // swapRegistry() は、テスト間で状態が混ざらないようレジストリを一時的に差し替え、戻す関数を返す。
   describe('useDaemonWorkspace guard diagnostics', () => {
     const REGISTRY_KEY = '__qwenWebShellDaemonWorkspaceProviderCopies';
     type Registry = Map<string, 'rendered' | 'provided'>;
@@ -1374,6 +1512,9 @@ describe('DaemonWorkspaceProvider', () => {
       // A same-element re-render skips the contextValue memo (its deps are
       // unchanged), so only the render-phase record runs — the copy must not
       // downgrade from 'provided' because of it.
+      // 同じ要素での再描画では contextValue のメモ（useMemo）がスキップされる（依存値が変わらないため）ので、
+      // 描画フェーズの記録だけが走る — それによってコピーが 'provided' から格下げされてはならない。
+      // 【補足】その上で、プロバイダー外の利用側には「生きているサブツリーの外にある」と伝えることを確認する。
       act(() => {
         root?.render(
           <DaemonWorkspaceProvider baseUrl="http://127.0.0.1:4170">
@@ -1387,6 +1528,7 @@ describe('DaemonWorkspaceProvider', () => {
       );
     });
 
+    // 【補足】レジストリが空（どのコピーもプロバイダーを描画していない）なら、その旨を伝える。
     it('reports when no provider has rendered in this page', () => {
       const restore = swapRegistry(new Map());
       try {
@@ -1398,6 +1540,8 @@ describe('DaemonWorkspaceProvider', () => {
       }
     });
 
+    // 【補足】別のモジュールコピーだけがプロバイダーを描画していた場合、「重複コピー」と判定し、
+    // 両方のコピー ID（モジュール URL 入り）をメッセージに含めることを確認する。
     it('reports duplicate module copies with both copy ids', () => {
       const restore = swapRegistry(
         new Map([['https://example.test/stale-chunk.js#abc123', 'provided']]),
@@ -1411,12 +1555,15 @@ describe('DaemonWorkspaceProvider', () => {
         expect(error?.message).toContain('duplicate copies');
         // The hook's own id carries its module URL, so the message points at
         // the offending chunk — a bare random id would fail this.
+        // フック自身の ID にはモジュール URL が含まれるので、メッセージは問題のチャンクを指し示す —
+        // 単なるランダム ID ではこのアサーションに失敗する。
         expect(error?.message).toMatch(/DaemonWorkspaceProvider\.tsx#/);
       } finally {
         restore();
       }
     });
 
+    // 【補足】自分のコピーもプロバイダーを描画済みでも、別コピーが存在すれば重複を報告する。
     it('reports duplicate copies even when this copy also rendered a provider', async () => {
       await renderWithProvider(null);
       await act(async () => {
@@ -1439,6 +1586,10 @@ describe('DaemonWorkspaceProvider', () => {
     it('reports a provider that rendered without an active client', async () => {
       // Isolate from earlier tests: this module copy is already 'provided' in
       // the ambient registry, and 'provided' is terminal.
+      // 以前のテストから切り離す: このモジュールコピーは共有レジストリ上ですでに 'provided' になっており、
+      // 'provided' は終端状態（元に戻らない）だから。
+      // 【補足】autoConnect={false} でクライアントが無いプロバイダーの配下では、「アクティブなクライアント無し」と
+      // 伝えることを確認する。
       const restore = swapRegistry(new Map());
       let error: Error | undefined;
 
@@ -1472,6 +1623,8 @@ describe('DaemonWorkspaceProvider', () => {
       }
     });
 
+    // 【補足】レジストリは上限 8 件（MAX_TRACKED_PROVIDER_COPIES）。上限を超えたときに追い出すのは
+    // 最も古い「他の」コピーで、現在生きているコピーは追い出されないことを確認する。
     it('never evicts the live copy when foreign copies accumulate past the cap', async () => {
       const restore = swapRegistry(new Map());
       try {
@@ -1483,12 +1636,15 @@ describe('DaemonWorkspaceProvider', () => {
         const ownId = [...registry.keys()][0];
         if (!ownId) throw new Error('live copy was not registered');
         // 8 === MAX_TRACKED_PROVIDER_COPIES in the provider module.
+        // 8 はプロバイダーモジュールの MAX_TRACKED_PROVIDER_COPIES と同じ値。
         for (let i = 0; i < 8; i++) {
           registry.set(`https://example.test/copy-${i}.js#x${i}`, 'provided');
         }
 
         // A re-render that skips the contextValue memo re-records the live
         // copy; the eviction must target the oldest *foreign* entry.
+        // contextValue のメモをスキップする再描画でも、生きているコピーは再記録される。追い出しの対象は
+        // 最も古い「他の（foreign）」エントリでなければならない。
         act(() => {
           root?.render(
             <DaemonWorkspaceProvider baseUrl="http://127.0.0.1:4170">
@@ -1504,6 +1660,8 @@ describe('DaemonWorkspaceProvider', () => {
       }
     });
 
+    // 【補足】一度コンテキストを提供したコピーが、autoConnect={false} への変更でクライアントを失った場合も、
+    // 「アクティブなクライアントが無い」という原因をメッセージに含めることを確認する。
     it('still names the no-active-client cause when a copy that provided loses its client', async () => {
       const restore = swapRegistry(new Map());
       let error: Error | undefined;
@@ -1535,6 +1693,8 @@ describe('DaemonWorkspaceProvider', () => {
 
         // The copy stays 'provided' (terminal), so the message must admit the
         // lost-client cause rather than only naming placement.
+        // コピーは 'provided'（終端状態）のままなので、メッセージは配置ミスだけを指摘するのではなく、
+        // クライアントを失ったという原因も認めなければならない。
         await act(async () => {
           root?.render(
             <DaemonWorkspaceProvider
@@ -1552,6 +1712,9 @@ describe('DaemonWorkspaceProvider', () => {
       }
     });
 
+    // 【補足】capabilities の再取得などでコンテキスト値が作り直されても、同じコピーが重複登録されないこと。
+    // 次のテストは、上限いっぱいのレジストリに新しいコピーが加わると最古（copy-0）が追い出され、
+    // サイズが 8 を超えないこと（ホットリロードを繰り返しても無限に増えないこと）を確認する。
     it('registers this module copy once across context recomputes', async () => {
       const restore = swapRegistry(new Map());
       try {
@@ -1599,6 +1762,8 @@ describe('DaemonWorkspaceProvider', () => {
     });
   });
 
+  // 【補足】ここから下は、コンテキストの actions（./actions.ts のワークスペース操作群）がプロバイダー経由で
+  // 公開され、モックした SDK の正しいメソッドに委譲されることを確認するテスト群。
   it('exposes workspace actions', async () => {
     let actions: DaemonWorkspaceActions | undefined;
 
@@ -1651,6 +1816,8 @@ describe('DaemonWorkspaceProvider', () => {
     expect(context).toBeUndefined();
   });
 
+  // 【補足】MCP（外部ツールサーバー）のツール・リソース取得: 成功時は結果を返し、SDK の失敗
+  // （例: 古い daemon にルートが無い）はそのまま例外として呼び出し側（MCP 設定画面）に伝わること。
   it('propagates MCP tools failures', async () => {
     sdkMocks.workspaceMcpTools.mockRejectedValueOnce(
       new Error('missing route'),
@@ -1742,6 +1909,9 @@ describe('DaemonWorkspaceProvider', () => {
     });
   });
 
+  // 【補足】ワークスペース内のファイルを glob パターンで検索する（入力欄の @ ファイル補完などで使う）。
+  // この操作は SDK ではなく fetch で REST を直接呼ぶため fetch をモックしている。応答の matches に
+  // 混ざった文字列以外の値（42）は除外されることを確認する。
   it('loads workspace glob matches', async () => {
     const fetchMock = vi.fn(
       async (
@@ -1783,6 +1953,8 @@ describe('DaemonWorkspaceProvider', () => {
     expect(result).toEqual({ matches: ['src/App.tsx', 'src/index.ts'] });
   });
 
+  // 【補足】セッション削除。単体削除も一括削除用の deleteSessionsData を要素 1 つの配列で呼ぶ。
+  // 結果の errors にエラーがあれば（次のテスト）、そのメッセージで例外にする。
   it('actions.deleteSession calls client.deleteSessionsData with single-element array', async () => {
     sdkMocks.deleteSessionsData.mockResolvedValueOnce({
       removed: ['session-123'],
@@ -1876,6 +2048,9 @@ describe('DaemonWorkspaceProvider', () => {
     ]);
   });
 
+  // 【補足】セッションのエクスポート（HTML / JSONL 形式でダウンロード）。形式は { format } として SDK に渡る。
+  // workspaceActions の型を `&`（交差型: 両方の型のメンバーを併せ持つ型）で広げているのは、
+  // テスト内で exportSession の引数・戻り値の型を明示するため。
   it('actions.exportSession calls client.exportSession for a session', async () => {
     let actions: DaemonWorkspaceActions | undefined;
 
@@ -1955,6 +2130,10 @@ describe('DaemonWorkspaceProvider', () => {
     });
   });
 
+  // 【補足】セッション一覧フック（./hooks/useDaemonSessions）が、ページング用の引数（pageSize / cursor /
+  // view / group / sourceType）を SDK に渡し、応答のメタデータ（次ページのカーソル nextCursor、
+  // ライブセッションとの統合失敗 liveMergeFailed、件数打ち切り truncated）を公開すること、
+  // reload() で再取得できることを確認する。
   it('useDaemonSessions exposes session list page metadata', async () => {
     const session = {
       sessionId: 'session-123',
@@ -2019,6 +2198,8 @@ describe('DaemonWorkspaceProvider', () => {
     expect(reloaded).toEqual([session]);
   });
 
+  // 【補足】daemon の状態レポート（警告や保留中の権限確認など）の取得で、詳細度（'full' など）が
+  // そのまま SDK に渡ること。
   it('actions.loadDaemonStatus forwards the detail level to client.daemonStatus', async () => {
     const report = {
       v: 1,
@@ -2057,6 +2238,9 @@ describe('DaemonWorkspaceProvider', () => {
     expect(sdkMocks.daemonStatus).toHaveBeenCalledWith('full');
   });
 
+  // 【補足】daemon に依存しない汎用フック useOptionalWorkspaceRuntime（../../utils/workspace-context）にも、
+  // 同じコンテキストのインスタンスが公開されること。daemon 以外の実行環境でも使う共通部品が、
+  // このフック経由でワークスペースにアクセスするため。
   it('publishes the same workspace context instance to neutral useOptionalWorkspaceRuntime consumers', async () => {
     let daemonWorkspace: DaemonWorkspaceContextValue | undefined;
     let neutralWorkspace: DaemonWorkspaceContextValue | undefined;

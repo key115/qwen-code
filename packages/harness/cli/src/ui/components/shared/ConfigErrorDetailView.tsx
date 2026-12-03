@@ -11,6 +11,12 @@ import { theme } from '../../semantic-colors.js';
 import { BaseTabDialog } from './BaseTabDialog.js';
 import type { ConfigLoadError } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: 読み込みに失敗した設定（エージェント / スキル / フックの定義ファイル）の
+// エラー詳細を全画面ダイアログで表示する。
+// - 一覧画面（AgentBrowser / SkillBrowser / HooksBrowser）で壊れた項目を選ぶと UI 状態の
+//   selectedConfigError がセットされ、../DialogManager.tsx がこのコンポーネントを描画する。
+// - 一覧側の「壊れた項目」行の生成は ./configErrorItems.ts が担当する。
+// - React/Ink では関数がそのまま画面部品（コンポーネント）になり、戻り値の JSX が端末に描画される。
 // ─── Types ───────────────────────────────────────────────────────────────────
 // ─── 型 ───────────────────────────────────────────────────────────────────
 
@@ -43,10 +49,14 @@ export function ConfigErrorDetailView({
     error.name || configLabel.charAt(0).toUpperCase() + configLabel.slice(1);
   const title = `${configLabel.charAt(0).toUpperCase() + configLabel.slice(1)}s > ${displayName} > Load Error`;
 
+  // 【補足】タイトルは「Agents > my-agent > Load Error」のようなパンくず形式。
+  // name が取れない（ファイルが壊れて名前も読めない）場合は configLabel の先頭大文字版で代用する。
+  // 以下の JSX は上から順に Name（名前。あれば）/ File Path（ファイルパス）/ Source（出典。あれば）/
+  // Config Type（設定の種類）/ Error Message（エラーメッセージ。折り返して全文表示）を並べる。
   return (
     <BaseTabDialog title={title} onClose={onClose}>
       <Box flexDirection="column" gap={1} paddingLeft={1}>
-        {/* Name（名前。） */}
+        {/* Name */}
         {error.name && (
           <Box flexDirection="row">
             <Text color={theme.text.secondary} bold>
@@ -56,7 +66,7 @@ export function ConfigErrorDetailView({
           </Box>
         )}
 
-        {/* File Path（ファイルパス。） */}
+        {/* File Path */}
         <Box flexDirection="row">
           <Text color={theme.text.secondary} bold>
             File:{' '}
@@ -64,7 +74,7 @@ export function ConfigErrorDetailView({
           <Text color={theme.text.primary}>{error.filePath}</Text>
         </Box>
 
-        {/* Source（出典。） */}
+        {/* Source */}
         {error.source && (
           <Box flexDirection="row">
             <Text color={theme.text.secondary} bold>
@@ -74,7 +84,7 @@ export function ConfigErrorDetailView({
           </Box>
         )}
 
-        {/* Config Type（設定の種類。） */}
+        {/* Config Type */}
         <Box flexDirection="row">
           <Text color={theme.text.secondary} bold>
             Type:{' '}
@@ -82,7 +92,7 @@ export function ConfigErrorDetailView({
           <Text color={theme.text.primary}>{error.configType}</Text>
         </Box>
 
-        {/* Error Message (full, wrapped)（エラーメッセージ。折り返して全文を表示する。） */}
+        {/* Error Message (full, wrapped) */}
         <Box flexDirection="column" marginTop={1}>
           <Text color={theme.status.warning} bold>
             Error:

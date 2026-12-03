@@ -11,7 +11,25 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+// 【補足】このファイルの役割: startup/worktreeStartup.ts の単体テスト（本物の git コマンドを使う統合寄りのテスト）。
+// worktreeStartup.ts は `qwen --worktree [slug|#PR番号|PR URL]` で起動したとき、src/llm.tsx から
+// Config 作成前に呼ばれ、Git ワークツリー（同じリポジトリの別ブランチを別ディレクトリに展開する Git の機能）を
+// 作成または再接続して process.cwd() をそこへ移す。テスト対象は 3 つ:
+//   1. setupStartupWorktree        — ワークツリーの作成・再接続・入れ子禁止・不正入力の拒否・PR 参照の取得
+//   2. persistStartupWorktreeSidecar — セッション ID とワークツリーの紐付け（サイドカー JSON）の保存と、
+//      ワークツリー内の所有者マーカー `.qwen-session` による「別セッションとの奪い合い」の制御
+//   3. buildStartupWorktreeNotice   — 起動時にモデル/利用者へ伝える 1 行の通知文
+// 各テストは一時ディレクトリに本物の git リポジトリを作り（makeTempRepo）、cwd を移して実行し、
+// afterEach で cwd を戻してから削除する。
+//
+// 【補足】markerCloseFault は、マーカーの一時ファイル（.qwen-session.*.tmp）の close() だけを
+// 「コミット（rename）後に 1 回失敗する」ように細工するためのスイッチ。vi.hoisted() で作るのは、
+// 下の vi.mock ファクトリが import より前に実行されても参照できるようにするため。
 const markerCloseFault = vi.hoisted(() => ({ enabled: false, failed: false }));
+// 【補足】node:fs/promises は基本的に本物を使い（スプレッドで全関数をコピー）、open() だけを包む。
+// markerCloseFault.enabled のときにマーカー一時ファイルを開いた場合のみ、返すファイルハンドルの close() を
+// 「本物の close 後に 1 度だけ例外を投げる」ものに差し替える。これで「書き込みは完了したのに後片付けで失敗した」
+// 状況を再現する（'persists a re-attached sidecar when marker close fails after commit' のテストで使用）。
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
@@ -54,8 +72,15 @@ import {
 } from '@qwen-code/qwen-code-core';
 import type { Config } from '@qwen-code/qwen-code-core';
 
+// 【補足】promisify はコールバック形式の関数を Promise を返す関数に変換する Node の標準ユーティリティ。
+// これで `await exec('git', [...])` と書ける。
 const exec = promisify(execFile);
 
+// 【補足】テスト用の git リポジトリを一時ディレクトリに作るヘルパー。手順:
+//   1. 一時ディレクトリを作り、realpath でシンボリックリンクを解決した実パスにする
+//   2. git init（既定ブランチ main）、コミット用のユーザー名/メール、署名無効、改行コード変換無効を設定
+//   3. README.md を 1 つコミットする（ワークツリー作成には最低 1 コミット必要なため）
+// 戻り値はリポジトリの実パス。
 async function makeTempRepo(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-wt-startup-test-'));
   // macOS resolves /var → /private/var; pwd -P is the cheapest way to
@@ -91,6 +116,9 @@ async function makeTempRepo(): Promise<string> {
   return resolved;
 }
 
+// 【補足】setupStartupWorktree(worktreeArg, options) の検証。戻り値は null（--worktree 未指定）か、
+// { ok: true, context } / { ok: false, error } の判別可能なユニオン型（discriminated union）。
+// `if (res!.ok)` で分岐すると、TypeScript はその中で res を ok: true 側の型に絞り込むので context に安全に触れる。
 describe('setupStartupWorktree', () => {
   // Real git operations + fetch through a local bare remote can take
   // 10–15s on slower runners; bump the per-test ceiling so the PR-ref
@@ -124,11 +152,13 @@ describe('setupStartupWorktree', () => {
     }
   });
 
+  // 【補足】--worktree が指定されていなければ何もしない（null）。通常起動に影響しないことの確認。
   it('returns null when --worktree was not passed', async () => {
     const res = await setupStartupWorktree(undefined);
     expect(res).toBeNull();
   });
 
+  // 【補足】git リポジトリ外で --worktree を使うとエラーになる。
   it('rejects when the launch cwd is not a git repo', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-wt-nongit-'));
     tempRepo = dir;
@@ -142,6 +172,8 @@ describe('setupStartupWorktree', () => {
     }
   });
 
+  // 【補足】引数なしの --worktree では識別名（slug）を自動生成し、ブランチ worktree-<slug> を
+  // .qwen/worktrees/<slug> に作成して cwd をそこへ移す。context に記録される元ブランチ・元 HEAD も確認する。
   it('creates a worktree with an auto-generated slug for bare --worktree', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -185,6 +217,7 @@ describe('setupStartupWorktree', () => {
     }
   });
 
+  // 【補足】識別名を指定した場合はそのまま slug・ブランチ名・パスに使われる。
   it('creates a worktree with an explicit slug', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -201,6 +234,8 @@ describe('setupStartupWorktree', () => {
     }
   });
 
+  // 【補足】設定 worktree.root で既定の .qwen/worktrees 以外の場所（ここでは .worktrees）を使う場合も、
+  // 作成・入れ子の拒否・再接続がすべて同じように動くことを 1 つのテストで通しで確認する。
   it('creates, re-attaches, and blocks nesting under a custom worktreeRoot', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -268,6 +303,8 @@ describe('setupStartupWorktree', () => {
     }
   });
 
+  // 【補足】'../escape' のようにリポジトリ外を指す worktreeRoot は拒否し、cwd も変えない
+  // （fail closed = 判断できないときは安全側＝実行しない側に倒す）。
   it('fails closed when worktreeRoot option is invalid', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -283,6 +320,7 @@ describe('setupStartupWorktree', () => {
     expect(process.cwd()).toBe(tempRepo);
   });
 
+  // 【補足】パストラバーサル（'../' で親ディレクトリへ抜ける）を含む slug は、git 操作の前に弾かれる。
   it('rejects invalid slug characters before any git operation', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -342,6 +380,7 @@ describe('setupStartupWorktree', () => {
     expect(exists).toBe(false);
   });
 
+  // 【補足】PR の URL 形式でも番号（#4174）が抽出され、origin がなければ同様に拒否される。
   it('rejects full GitHub PR URLs when origin remote is missing', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -357,6 +396,8 @@ describe('setupStartupWorktree', () => {
     }
   });
 
+  // 【補足】PR 参照（#42）の正常系。ローカルのベアリポジトリを origin に見立てて refs/pull/42/head を用意し、
+  // pr-42 ワークツリーが PR のコミットを基点に作られること、originalHeadCommit が PR の先端 SHA であることを確認する。
   it('creates a pr-<N> worktree from FETCH_HEAD when fetch succeeds (local fake remote)', async () => {
     // Set up a fake "origin" repo that exposes refs/pull/<N>/head — git
     // fetch only cares that the refspec exists on the remote, not that
@@ -658,6 +699,15 @@ describe('setupStartupWorktree', () => {
   });
 });
 
+// 【補足】persistStartupWorktreeSidecar(config, context) の検証。用語:
+//   - サイドカー（sidecar）: セッションごとの JSON ファイル。「このセッションはどのワークツリーで動いていたか」を
+//     記録し、後の `--resume` で同じワークツリーを復元するのに使われる。
+//   - マーカー `.qwen-session`: ワークツリー直下のファイルで、中身は所有者のセッション ID。別セッションが
+//     使用中のワークツリーを誤って削除・奪取しないための目印。
+//   - ランタイムステータス: 実行中セッションの pid・ホスト名などのファイル。所有者がまだ生きているか
+//     （active / inactive / 判定不能）の判断に使われる。
+// 再接続時（wasReattached: true）は、所有者が生きていれば WorktreeOwnershipConflictError、
+// 停止済みなら新セッションが所有権を引き継ぎ（adopt）、判定できなければ所有権を変えずに残す。
 describe('persistStartupWorktreeSidecar', () => {
   const timeoutMs = process.env['RUNNER_NAME']?.startsWith('ecs-qwen-')
     ? 60_000
@@ -672,6 +722,7 @@ describe('persistStartupWorktreeSidecar', () => {
     prevCwd = process.cwd();
     runtimeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-wt-runtime-'));
     Storage.setRuntimeBaseDir(runtimeDir);
+    // 【補足】ランタイムステータスの保存先を一時ディレクトリに向け、実際の ~/.qwen を汚さないようにする。
   });
 
   afterEach(async () => {
@@ -687,6 +738,8 @@ describe('persistStartupWorktreeSidecar', () => {
     }
   });
 
+  // 【補足】persistStartupWorktreeSidecar が使う getSessionId / getSessionService だけを持つ Config の偽物。
+  // SessionService は本物で、サイドカーのパス計算に使われる。
   function makeConfig(targetDir: string, sessionId: string): Config {
     const sessionService = new SessionService(targetDir);
     return {
@@ -695,6 +748,9 @@ describe('persistStartupWorktreeSidecar', () => {
     } as unknown as Config;
   }
 
+  // 【補足】旧所有者のランタイムステータスが「存在しない（missing）」場合と「別ホストのもの（foreign-host）」の場合は、
+  // 生きているか確認できない。その場合は所有権を奪わず（マーカーは old-session のまま）、サイドカーも書かない。
+  // `as const` は配列要素を string ではなく 'missing' | 'foreign-host' のリテラル型として扱わせる指定。
   it.each(['missing', 'foreign-host'] as const)(
     'keeps an unverifiable %s owner when re-attaching',
     async (statusKind) => {
@@ -742,6 +798,7 @@ describe('persistStartupWorktreeSidecar', () => {
     },
   );
 
+  // 【補足】所有権を確認できず新しい紐付けを書かない場合でも、「別のワークツリーを指す古いサイドカー」は削除する。
   it('clears a stale sidecar naming another worktree when ownership is unverifiable', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -794,6 +851,9 @@ describe('persistStartupWorktreeSidecar', () => {
     await expect(readWorktreeSession(result.sidecarPath)).resolves.toBeNull();
   });
 
+  // 【補足】マーカーの内容が不正（'old-session ' のように末尾に空白がある）で所有権移転に失敗した場合は、
+  // 例外を投げ、マーカーも変更せず、サイドカーも書かない（中途半端な状態を残さない）。
+  // pid 2147483647 は存在しないプロセス ID として使われ、旧所有者は「停止済み」と判定される。
   it('does not write a sidecar when re-attachment marker transfer fails', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -830,6 +890,9 @@ describe('persistStartupWorktreeSidecar', () => {
     ).resolves.toBeNull();
   });
 
+  // 【補足】マーカーの書き込み自体は完了（コミット）したが close() で失敗した場合、実際のマーカーが自分の
+  // セッション ID になっていれば成功とみなしてサイドカーを保存する（ファイル冒頭の fs モックで失敗を注入）。
+  // `Awaited<ReturnType<typeof f>>` は「関数 f が返す Promise の中身の型」を取り出す型の書き方。
   it('persists a re-attached sidecar when marker close fails after commit', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -860,6 +923,7 @@ describe('persistStartupWorktreeSidecar', () => {
     });
   });
 
+  // 【補足】旧所有者が停止済み（存在しない pid）なら、新しいセッションがマーカーの所有権を引き継ぐ。
   it('adopts a stale marker when re-attaching to an inactive owner', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -889,6 +953,8 @@ describe('persistStartupWorktreeSidecar', () => {
     );
   });
 
+  // 【補足】同じセッションで再接続した場合はマーカーを書き換えない（読み取り専用 0o400 にしても失敗しない）が、
+  // .git/info/exclude に '/.qwen-session' を追記して、マーカーが git status に出ないよう修復する。
   it('repairs the common-dir exclude when re-attaching the same owner', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -913,6 +979,8 @@ describe('persistStartupWorktreeSidecar', () => {
     );
   });
 
+  // 【補足】新規作成時（再接続でない）に、所有権の競合以外の理由（ここでは同名ディレクトリがあり書けない）で
+  // マーカー書き込みに失敗しても、サイドカーは保存する。マーカーは補助的な安全策なので起動自体は止めない。
   it('persists the sidecar when a non-ownership marker write fails', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -935,6 +1003,8 @@ describe('persistStartupWorktreeSidecar', () => {
     });
   });
 
+  // 【補足】旧所有者が生きている（pid がテストプロセス自身＝確実に存在する）場合は所有権を奪わず、
+  // WorktreeOwnershipConflictError を投げる。同じワークツリーを 2 つのセッションが同時に使う事故を防ぐ。
   it('rejects adoption when the owner runtime is still active', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -1035,6 +1105,8 @@ describe('persistStartupWorktreeSidecar', () => {
     );
   });
 
+  // 【補足】ランタイムの保存先が相対パス（'.qwen'）で、旧所有者がリポジトリのサブディレクトリ（packages/app）を
+  // 基準に動いていた場合でも、そのステータスを見つけて「生存中」と判定できることを確認する。
   it('rejects an active owner under a repo-subdir relative runtime dir', async () => {
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
@@ -1085,6 +1157,7 @@ describe('buildStartupWorktreeNotice', () => {
     wasReattached: false,
   };
 
+  // 【補足】新規作成時の通知は '[Startup] Active worktree ...' で、slug・パス・ブランチを含む。
   it('produces a single line for the no-override created case', () => {
     const notice = buildStartupWorktreeNotice(baseContext);
     expect(notice).toContain('[Startup]');
@@ -1106,6 +1179,8 @@ describe('buildStartupWorktreeNotice', () => {
     expect(notice).not.toContain('Active worktree');
   });
 
+  // 【補足】再開したセッションの以前のワークツリーを上書きした場合は、元に戻すためのコマンド
+  // （qwen --worktree old-slug）を案内文として付け加える。
   it('appends an override hint when a previous worktree was overridden', () => {
     const notice = buildStartupWorktreeNotice(baseContext, {
       overrodeResumedWorktree: true,

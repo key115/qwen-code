@@ -10,10 +10,24 @@ import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: useDaemonProviders.ts（設定済みのモデルプロバイダー一覧と現在のモデルを
+// デーモンの GET /workspace/providers から読み込み、設定変更イベントで再読み込みする React フック）の単体テスト。
+// 検証の観点:
+//   1. autoLoad 時の初回読み込みと、戻り値（providers / current）の正規化
+//   2. settingsVersion（DaemonSessionProvider が SSE の設定変更イベントで加算する番号）が進んだら 1 回だけ再読み込み
+//   3. enabled=false（例: ダイアログが閉じている）の間はイベントでも読み込まず、再び有効化したら追いつくこと
+// useDaemonResource / useWorkspaceEventReload は本物を使い、フック同士の組み合わせ動作を確認している。
+
 // Stable actions object (the real provider memoizes it) so the resource's
 // `load`/`reload` identities stay put across renders — a fresh object each
 // render would loop the auto-load effect. `signals` is a mutable holder so a
 // test can advance `settingsVersion` between renders to drive the reload.
+//
+// 日本語
+// actions オブジェクトは安定させる（本物の Provider もメモ化している）ことで、リソースの
+// `load`/`reload` の参照がレンダーをまたいで変わらないようにする。レンダーごとに新しいオブジェクトだと
+// 自動読み込みの effect が無限ループする。`signals` は可変の入れ物なので、テストはレンダーの合間に
+// `settingsVersion` を進めて再読み込みを引き起こせる。
 const { loadProviders, actions, signals } = vi.hoisted(() => {
   const fn = vi.fn();
   return {
@@ -29,6 +43,7 @@ vi.mock('../../session/DaemonSessionProvider.js', () => ({
   useDaemonWorkspaceEventSignals: () => signals.current,
 }));
 
+// 【補足】モック登録後に動的 import でテスト対象を読み込む。
 const { useDaemonProviders } = await import('./useDaemonProviders.js');
 
 describe('useDaemonProviders', () => {
@@ -51,8 +66,10 @@ describe('useDaemonProviders', () => {
     container.remove();
   });
 
+  // 【補足】autoLoad: true で 1 回読み込み、status（生データ）と providers / current（取り出し済み）を返すこと。
   it('auto-loads and normalizes the provider/current output', async () => {
     // `current` is a DaemonWorkspaceProviderCurrent object, not a bare id.
+    // `current` は ID 文字列そのものではなく、DaemonWorkspaceProviderCurrent オブジェクト。
     const status = {
       providers: [{ authType: 'openai', models: [{ modelId: 'gpt-4o' }] }],
       current: { authType: 'openai', modelId: 'gpt-4o' },
@@ -75,6 +92,8 @@ describe('useDaemonProviders', () => {
     expect(result?.current).toEqual({ authType: 'openai', modelId: 'gpt-4o' });
   });
 
+  // 【補足】データ到着前（ここでは autoLoad 無しで読み込まない）でも providers が [] になり、
+  // 画面側が undefined チェック無しで map などを呼べることを検証する。
   it('defaults providers to an empty array before data arrives', async () => {
     loadProviders.mockResolvedValue({ providers: [], current: undefined });
     let result: ReturnType<typeof useDaemonProviders> | undefined;
@@ -89,11 +108,14 @@ describe('useDaemonProviders', () => {
     });
 
     // No autoLoad → no request, and the normalized accessors stay safe.
+    // autoLoad 無し → リクエストは送られず、正規化済みのアクセサ（providers 等）は安全な値のまま。
     expect(loadProviders).not.toHaveBeenCalled();
     expect(result?.providers).toEqual([]);
     expect(result?.current).toBeUndefined();
   });
 
+  // 【補足】settingsVersion が 1 → 2 に進んだときにちょうど 1 回だけ再読み込みすること。
+  // モデルの追加・削除は settings バージョンを上げるので、これでモデル一覧が同期される。
   it('reloads exactly once when settingsVersion advances', async () => {
     loadProviders.mockResolvedValue({
       providers: [{ authType: 'openai', models: [] }],
@@ -109,6 +131,7 @@ describe('useDaemonProviders', () => {
       root.render((<TestComponent />) as ReactNode);
     });
     // Auto-load only; the first settings-version observation must not reload.
+    // 自動読み込みの 1 回だけ。settings バージョンを初めて観測した時点では再読み込みしてはならない。
     expect(loadProviders).toHaveBeenCalledTimes(1);
 
     signals.current = { settingsVersion: 2 };
@@ -117,9 +140,16 @@ describe('useDaemonProviders', () => {
     });
 
     // The advance triggers a single reload — not zero, not one-per-render.
+    // バージョンが進むと再読み込みはちょうど 1 回 —— 0 回でも、レンダーごとに 1 回でもない。
     expect(loadProviders).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】ダイアログの開閉（open = autoLoad かつ enabled）を模したシナリオ:
+  //   1. 閉じている間は読み込まない → 開いたら 1 回
+  //   2. 閉じている間の設定変更イベントや手動 reload() は無視される（回数は 1 のまま）
+  //   3. 変更イベントの後に開くと、自動読み込みの 1 回だけ（イベント分と二重にならない）→ 2 回
+  //   4. 開いている間のイベントで再読み込み → 3 回、最新データが反映される
+  //   5. 開いている間の手動 reload() → 4 回
   it('loads once per opening, ignores hidden events, and refreshes visible data', async () => {
     loadProviders.mockResolvedValue({ providers: [], current: undefined });
     let result: ReturnType<typeof useDaemonProviders> | undefined;
@@ -166,6 +196,8 @@ describe('useDaemonProviders', () => {
     expect(result?.providers).toEqual([]);
   });
 
+  // 【補足】autoLoad 無し（手動読み込みのみ）の場合: 手動 reload() で 1 回読み込んだ後、無効化中の設定変更は
+  // 無視し、再び有効化された時点でその変更に追いつくため 1 回だけ再読み込みすることを検証する。
   it('preserves manual loading and catches up once when reenabled', async () => {
     loadProviders.mockResolvedValue({ providers: [], current: undefined });
     let result: ReturnType<typeof useDaemonProviders> | undefined;

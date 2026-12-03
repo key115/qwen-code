@@ -22,6 +22,16 @@ import type {
   MCPServerConfig,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: extension-mention-ref.ts（実体は utils/extension-mention.ts を再 export）の
+// ユニットテスト。入力欄で `@ext:<拡張機能名>` と書いて拡張機能（extension）を参照する機能について、
+// 1. 参照文字列の解析・生成（parseExtensionRef / buildExtensionRef）
+// 2. 名前による拡張機能の検索（matchExtensionByRef）
+// 3. `@` 補完候補の生成（getExtensionSuggestions）
+// 4. LLM に渡すコンテキスト文の生成（buildExtensionContextText）
+// を検証する。Config は必要なメソッドだけ持つオブジェクトを `as unknown as Config` で型を偽って渡している。
+
+// 【補足】テスト用の Extension を作るヘルパー。既定値に overrides（Partial<Extension>）を上書きする。
+// Partial<T> は「T の全プロパティを省略可能にした型」。スプレッド構文 `...overrides` で後勝ちマージする。
 function makeExtension(overrides: Partial<Extension> = {}): Extension {
   return {
     id: 'test-ext',
@@ -39,6 +49,7 @@ function makeExtension(overrides: Partial<Extension> = {}): Extension {
   } as Extension;
 }
 
+// 【補足】`ext:` 接頭辞付き文字列の解析。接頭辞がない／名前が空／大文字違いは null（＝拡張機能参照ではない）。
 describe('parseExtensionRef', () => {
   it('returns null for non-ext: input', () => {
     expect(parseExtensionRef('file.txt')).toBeNull();
@@ -63,6 +74,7 @@ describe('parseExtensionRef', () => {
   });
 });
 
+// 【補足】解析の逆で `ext:<name>` を組み立てる。接頭辞は定数 EXTENSION_REF_PREFIX と一致すること。
 describe('buildExtensionRef', () => {
   it('produces ext:<name>', () => {
     expect(buildExtensionRef('browser')).toBe('ext:browser');
@@ -76,6 +88,8 @@ describe('buildExtensionRef', () => {
   });
 });
 
+// 【補足】参照名から実際の拡張機能を探す。名前は大文字小文字を区別せず比較するが、
+// 表示名（displayName）では一致させない（表示名は重複・変更されうるため、識別には使わない【推測】）。
 describe('matchExtensionByRef', () => {
   const extensions = [
     makeExtension({
@@ -114,6 +128,8 @@ describe('matchExtensionByRef', () => {
   });
 });
 
+// 【補足】`@` 補完に出す拡張機能候補の生成。config 未設定・拡張なし・未信頼フォルダーでは空、
+// 部分一致での絞り込み、前方一致の優先、表示件数上限、制御文字の除去などを検証する。
 describe('getExtensionSuggestions', () => {
   it('returns empty for undefined config', () => {
     expect(getExtensionSuggestions(undefined, '')).toEqual([]);
@@ -152,6 +168,7 @@ describe('getExtensionSuggestions', () => {
     expect(suggestions[0]!.value).toBe('ext:browser');
   });
 
+  // 【補足】'bro' に対し、前方一致の 'browser' を途中一致の 'sub-browser' より先に並べる。
   it('prefers prefix matches in sort order', () => {
     const config = {
       getActiveExtensions: () => [
@@ -190,6 +207,7 @@ describe('getExtensionSuggestions', () => {
     expect(suggestions[0]!.category).toBe('extension');
   });
 
+  // 【補足】セキュリティ: 信頼されていないフォルダー（isTrustedFolder=false）では拡張機能を候補に出さない。
   it('returns empty when folder is not trusted', () => {
     const config = {
       isTrustedFolder: () => false,
@@ -198,6 +216,7 @@ describe('getExtensionSuggestions', () => {
     expect(getExtensionSuggestions(config, '')).toEqual([]);
   });
 
+  // 【補足】12 件あっても補完 UI の表示上限（MAX_SUGGESTIONS_TO_SHOW）件までに切り詰める。
   it('caps results at MAX_SUGGESTIONS_TO_SHOW', () => {
     const many = Array.from({ length: 12 }, (_, i) =>
       makeExtension({ name: `ext-${String(i).padStart(2, '0')}` }),
@@ -223,6 +242,8 @@ describe('getExtensionSuggestions', () => {
     expect(suggestions[0]!.value).toBe('ext:code-ast');
   });
 
+  // 【補足】セキュリティ: 第三者の拡張機能が表示名や説明に ANSI エスケープシーケンス（'\x1b[...'）を
+  // 仕込んで端末表示を乱したり偽装したりしないよう、候補のラベルと説明から制御文字を取り除くことを確認する。
   it('strips terminal control sequences from label and description', () => {
     const config = {
       getActiveExtensions: () => [
@@ -243,6 +264,9 @@ describe('getExtensionSuggestions', () => {
   });
 });
 
+// 【補足】`@ext:...` を送信したときに LLM へ添付するコンテキスト文の生成。
+// 「untrusted third-party content（信頼できない第三者コンテンツ）」と明示した区切り線で囲み、
+// プロンプトインジェクション対策としてモデルに出自を伝える。スキル・MCP サーバー・エージェントの一覧も含める。
 describe('buildExtensionContextText', () => {
   it('produces a context block for a minimal extension', () => {
     const ext = makeExtension({
@@ -265,6 +289,7 @@ describe('buildExtensionContextText', () => {
     expect(text).toContain('My description');
   });
 
+  // 【補足】スキル名は `<拡張名>:<スキル名>` の名前空間付きで列挙されることも確認している。
   it('lists skills, MCP servers, and agents', () => {
     const ext = makeExtension({
       name: 'full',

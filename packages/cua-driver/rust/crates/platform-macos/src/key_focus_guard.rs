@@ -52,6 +52,41 @@
 //! あれば、最前面アプリに対して、現在フォーカスのあるウィンドウを手前に戻すよう求める。
 //! 実際に表示されているウィンドウを確認し、直近のユーザーによる機器操作には干渉しない。
 //! キーウィンドウは変わらず、対象のメニューも開いたままになる。
+//!
+//! （冒頭以外の段落の日本語訳）
+//! アクティブでないアプリがメニュー（ポップアップボタン、`<select>`、コンテキストメニュー）を開くと、
+//! AppKit のメニュー追跡処理が `SLPSStealKeyFocusReturningID` を呼ぶ。すると WindowServer は、
+//! キーフォーカスを持つアプリ（通常はユーザーの最前面アプリ）に「キーフォーカスを失った」と通知し、
+//! メニューが閉じるまでキーボード入力をメニューへ回す。どのアプリもアクティブ化されず、どのウィンドウも
+//! 前面に出ていないのに、ユーザーのウィンドウはキーでなくなり、入力した文字がそこに入らなくなる。
+//!
+//! ドライバーがバックグラウンドの対象を操作している間、このモジュールはユーザーの最前面アプリに
+//! プロセス単位のイベントタップを仕掛ける。そのアプリが、保護中の対象にキーフォーカスを奪われたという通知
+//! （種類 21・サブタイプ `0x4000` のイベントで、フィールド 73 が奪ったプロセスの pid）を受け取ると、
+//! タップは `SLPSReleaseKeyFocusWithID` でその奪取を ID 指定で解除し、イベントを破棄する。
+//! ユーザーのアプリはフォーカスを失ったことに気付かず、メニューは開いたままで、アクセシビリティ経由で操作できる。
+//!
+//! 奪取 ID はセッション全体で 1 つのカウンターから振られ、奪った本人しか知らない。ガードが対象の ID を
+//! 知るのは、タップが奪取を見た後だけである。ドライバー自身の接続でキーフォーカスを奪って解放すると
+//! 次の番号が得られるので、それより小さい番号のうち最新の有効な奪取を解除する。その時点では対象の
+//! メニューが既にキーボードを握っているので、この往復でユーザーが損をすることはない。ガードの準備自体は
+//! キーフォーカスを動かさない。以前は操作のたびに奪取していたため、その瞬間に届いたユーザーの
+//! キー入力がドライバーに回って失われていた。
+//!
+//! ドライバーの奪取は、現在キーフォーカスを持つもの（メニューを開いている対象）に「フォーカスを失った」と
+//! 通知し、AppKit はその通知でメニュー追跡を終えてしまう。そこでガードは保護中の各対象にもタップを仕掛け、
+//! 奪った主がドライバー自身である通知を破棄する。これで ID を調べる間もメニューは開いたままになる。
+//!
+//! 【補足】このファイルの役割: 「バックグラウンドのアプリを操作しても、ユーザーの作業（キー入力先や
+//! ウィンドウの重なり順）を乱さない」ためのガード。主な流れ:
+//!   1. 操作の直前に `protect(target_pid)` を呼ぶと Lease（リース）が返る。呼び出し元は
+//!      src/focus_guard.rs や src/tools/menu_equivalent.rs。
+//!   2. リースが生きている間（＋終了後 TAIL の 3 秒間）、タップのコールバックがフォーカス通知を監視し、
+//!      対象によるキーフォーカス奪取を元に戻す。タップ本体は src/input/app_focus.rs が管理し、
+//!      イベントは `observe_event` 経由でここに渡される。
+//!   3. リースが Drop されると、対象の自己アクティブ化の取り消しと重なり順の復元を行い、
+//!      さらに ORDER_WATCH の間、別スレッドで監視を続ける。
+//! 状態はプロセス全体で 1 つの `Mutex<State>` に保持し、統計は AtomicU64 のカウンターで数える。
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -65,6 +100,11 @@ use crate::input::skylight;
 /// lookup starts. Outside that window the notice passes: the target may be the
 /// frontmost app by then, and dropping a key-focus change there leaves AppKit
 /// with a stale key window.
+///
+/// 日本語
+/// ID の照会を始めてから、保護中の対象のタップがドライバー自身の奪取通知を隠す時間。
+/// この時間を過ぎた通知は通す。その頃には対象が最前面アプリになっているかもしれず、そこで
+/// キーフォーカスの変化を破棄すると AppKit に古いキーウィンドウが残ってしまうため。
 const LOOKUP_WINDOW: Duration = Duration::from_millis(500);
 /// How long a target stays guarded after the action that armed it ends.
 /// AppKit opens a pressed popup's menu from a delayed perform that runs just
@@ -75,8 +115,10 @@ const LOOKUP_WINDOW: Duration = Duration::from_millis(500);
 /// アクセシビリティ API の呼び出しから戻った直後に遅延実行で開く。
 const TAIL: Duration = Duration::from_secs(3);
 /// Older ids tried after the newest one when another app stole in between.
+/// （間に別のアプリが奪取していた場合に備え、最新の ID の次に試す古い ID の個数）
 const ID_SLACK: i32 = 3;
 /// Longest wait for the thief's menu window before releasing the theft.
+/// （奪取を解除する前に、奪ったアプリのメニューウィンドウが現れるのを待つ最長時間）
 const MENU_WAIT: Duration = Duration::from_millis(150);
 /// CGWindowLevel of popup menus (`kCGPopUpMenuWindowLevel`).
 ///
@@ -97,6 +139,10 @@ fn target_above_front(target: i32, front: i32) -> bool {
     target_above_front_in(&windows, target, front)
 }
 
+// 【補足】target_above_front の純粋関数版（テスト用に、ウィンドウ一覧を引数で受け取る）。
+// 各 pid について、画面上にある通常レベル（layer 0）かつ 1px より大きいウィンドウの最大 z_index を求め、
+// 対象の最前面ウィンドウがユーザーの最前面ウィンドウより手前（z_index が大きい）なら true。
+// どちらかにウィンドウが無ければ false。
 fn target_above_front_in(windows: &[crate::windows::WindowInfo], target: i32, front: i32) -> bool {
     let top = |pid: i32| {
         windows
@@ -129,6 +175,8 @@ pub fn target_window_above_front(target: i32, front: i32) -> bool {
     target_above_front(target, front)
 }
 
+// 【補足】重なり順を戻せたら RESTORED カウンターを増やしてデバッグログを出す。
+// raise_front_window_if_covered が None（何もしなかった）なら false。
 fn restore_front_if_raised(target: i32, front: i32) -> bool {
     let Some(error) = raise_front_window_if_covered(target, front) else {
         return false;
@@ -143,6 +191,13 @@ fn restore_front_if_raised(target: i32, front: i32) -> bool {
     true
 }
 
+// 【補足】ユーザーのウィンドウを手前に戻す本体。安全のため何重にも確認する:
+//   1. front が本当に WindowServer の最前面で、直近にユーザーが操作しておらず、対象が手前にある場合だけ進む。
+//   2. front アプリの AX 要素を作り、応答待ちを 0.1 秒に制限する（ハング防止）。
+//   3. フォーカス中のウィンドウを取得し、その pid とウィンドウ ID が正しいか確認する。
+//   4. 画面上の一覧でそのウィンドウが実在・表示中か、まだ対象が手前か、状態が変わっていないかを再確認する。
+//   5. すべて満たせば AXRaise を実行し、その結果のエラーコードを返す。
+// `CFType::wrap_under_create_rule` で包むのは、スコープを抜けたときに CFRelease を自動で呼ぶため（RAII）。
 fn raise_front_window_if_covered(target: i32, front: i32) -> Option<crate::ax::bindings::AXError> {
     use crate::ax::bindings::*;
     use core_foundation::base::{CFType, CFTypeRef, TCFType};
@@ -213,6 +268,13 @@ fn target_self_activated(front_process: Option<i32>, target: i32, front: i32) ->
 /// loop processes the notice, which took about a second in Bench v2 CDB-G04.
 /// Revert `target`'s self-activation right now, giving `front` its key
 /// window back (see [`revert_self_activation`]).
+///
+/// 日本語
+/// バックグラウンドの対象の自己アクティブ化を取り消す: ユーザーのアプリを再びアクティブにし、
+/// そのウィンドウにキーフォーカスを返す。WindowServer の最前面プロセスを直接読む。`NSWorkspace` は
+/// デーモンのランループが通知を処理して初めてアクティブ化を知り、Bench v2 CDB-G04 ではそれに約 1 秒かかった。
+/// `target` の自己アクティブ化を今すぐ取り消し、`front` にキーウィンドウを返す（[`revert_self_activation`] 参照）。
+/// 【補足】上の説明の前半は内部関数 revert_self_activation の説明で、この関数はその公開ラッパー。
 pub fn revert_now(target: i32, front: i32) -> bool {
     revert_self_activation(target, front)
 }
@@ -234,6 +296,10 @@ fn revert_self_activation(target: i32, front: i32) -> bool {
     // plus the make-key records). `NSRunningApplication.activate` from the
     // daemon is only a request under cooperative activation and can be
     // ignored, so it is the fallback.
+    // 正面のツールが特定ウィンドウを前面に出すのと同じ方法（ユーザー操作扱いの前面化要求と
+    // キーウィンドウ化レコード）で、ユーザーのキーウィンドウを再び最前面かつキーにする。
+    // デーモンからの `NSRunningApplication.activate` は協調的アクティブ化の下では単なる要求で、
+    // 無視されることがあるため、フォールバックとして使う。
     let restored = skylight::key_window_of_pid(front)
         .is_some_and(|wid| skylight::make_exact_window_key(front, wid))
         && skylight::front_process_pid() == Some(front);
@@ -264,6 +330,8 @@ fn revert_self_activation(target: i32, front: i32) -> bool {
 /// 状態が変わったりしていたら、ユーザー自身の操作でアクティブ化した可能性がある。
 const USER_SWITCH_WINDOW_S: f64 = 1.0;
 
+// 【補足】CGEventSourceSecondsSinceLastEventType は「指定種類のイベントが最後に発生してから何秒経ったか」を返す
+// 公開 C API。state=1（HID システム状態）なら実機の入力だけを数える。
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
@@ -295,6 +363,7 @@ pub(crate) fn user_switched_recently() -> bool {
 /// 原因となった呼び出しから戻った少し後に、対象のウィンドウが前面に出ることがある。
 /// バナーやシート、レンダラープロセスが後から開くメニューなどが該当する。
 const ORDER_WATCH: Duration = Duration::from_millis(2500);
+// 【補足】ORDER_POLL は監視スレッドの確認間隔、MAX_RESTORES_PER_WATCH は 1 回の監視で行う復元・取り消しの上限。
 const ORDER_POLL: Duration = Duration::from_millis(20);
 const MAX_RESTORES_PER_WATCH: u32 = 3;
 
@@ -343,6 +412,11 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, epoch: u64) {
             return;
         }
     }
+    // 【補足】同じ対象の監視スレッドが既に動いていれば、マップの期限を更新するだけで終わる（上の return）。
+    // まだなら監視スレッドを起動する。スレッドは ORDER_POLL ごとに、(1) 自己アクティブ化の取り消し、
+    // (2) 重なり順の復元 を試み、期限を過ぎたらマップから自分を消して終了する。
+    // スレッドを起動できなかった場合は、登録だけ残らないようマップから削除する。
+    // `lock().unwrap_or_else(PoisonError::into_inner)` は、別スレッドがロック中に panic してもロックを使い続けるための定型句。
     let spawned = std::thread::Builder::new()
         .name("cua-order-watch".into())
         .spawn(move || {
@@ -417,14 +491,20 @@ fn wait_for_menu_window(pid: i32, budget: Duration) {
 }
 
 /// CGEvent type of the WindowServer focus notices an app receives.
+/// （アプリが受け取る WindowServer のフォーカス通知の CGEvent 種類）
 const FOCUS_NOTICE_TYPE: u32 = 21;
 /// Field holding the notice subtype.
+/// （通知のサブタイプが入っているフィールド番号）
 const FIELD_SUBTYPE: u32 = 64;
 /// Field holding the pid of the process that took key focus.
+/// （キーフォーカスを奪ったプロセスの pid が入っているフィールド番号）
 const FIELD_THIEF_PID: u32 = 73;
 /// Subtype: "you lost key focus".
+/// （サブタイプ:「キーフォーカスを失った」。これらの値は非公開で、上流実装で確認された定数）
 const SUBTYPE_LOST_KEY_FOCUS: i64 = 0x4000;
 
+// 【補足】イベントタップが OS によって無効化されたときに渡される特別なイベント種類
+// （タイムアウト／ユーザー入力による無効化）。これらは判定せずにそのまま返す。
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
@@ -458,9 +538,11 @@ struct Tap {
 
 #[derive(Default)]
 struct State {
+    /// 【補足】ユーザーの最前面アプリに仕掛けたタップ（同時に 1 つだけ）。
     tap: Option<Tap>,
     /// Taps on guarded targets that hide the driver's own id lookup from
     /// them (see [`target_tap_callback`]).
+    /// （保護中の対象に仕掛けたタップ。ドライバー自身の ID 照会をそれらの対象から隠す。[`target_tap_callback`] 参照）
     target_taps: HashMap<i32, Tap>,
     /// Guarded pid -> (live leases, end of the tail after the last lease,
     /// intentional-activation epoch when last armed).
@@ -470,9 +552,11 @@ struct State {
     guarded: HashMap<i32, (usize, Instant, u64)>,
     /// End of the window in which target taps drop the driver's own theft
     /// notice (see [`release_target_theft`]).
+    /// （対象のタップがドライバー自身の奪取通知を破棄する時間帯の終わり。[`release_target_theft`] 参照）
     lookup_until: Option<Instant>,
 }
 
+// 【補足】プロセス全体で共有するガードの状態を遅延初期化して返す（Java の static シングルトンに相当）。
 fn state() -> &'static Mutex<State> {
     static STATE: OnceLock<Mutex<State>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(State::default()))
@@ -484,6 +568,9 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+// 【補足】統計カウンター。released=解除できた奪取、missed=解除できなかった奪取、
+// restored=重なり順を戻した回数、reverted=自己アクティブ化を取り消した回数。
+// AtomicU64 はロック無しでスレッド安全に加算できる（Java の AtomicLong 相当）。
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 static MISSED: AtomicU64 = AtomicU64::new(0);
 static RESTORED: AtomicU64 = AtomicU64::new(0);
@@ -535,6 +622,8 @@ impl Drop for Lease {
     }
 }
 
+// 【補足】リース 1 つ分の登録を解除する。リース数を 1 減らし、延長保護期間の期限を「今から TAIL」に
+// 更新した後、アイドル時の後片付けを予約する。エントリ自体はここでは消さない（後片付けが消す）。
 fn release_guard(pid: i32) {
     let mut st = lock();
     if let Some((leases, until, _)) = st.guarded.get_mut(&pid) {
@@ -554,6 +643,15 @@ fn release_guard(pid: i32) {
 /// 対象が既に最前面のアプリである場合、ほかに最前面アプリがない場合、
 /// または SPI やイベントタップが利用できない場合は、ガードを用意せず `None` を返す。
 /// このとき操作は従来どおり実行する。
+// 【補足】処理手順:
+//   1. キーフォーカス関連の SPI が使えなければ None。
+//   2. 最前面アプリ（front）とキーフォーカス保持者（holder）を取得。両者が違う（ランチャー型パネル等）、
+//      対象自身が最前面、ドライバー自身が最前面 のいずれかなら None。
+//   3. guarded マップに対象を登録（リース数 +1、期限と世代番号を更新）。
+//   4. 操作前から対象が手前にあったか（above_before）と世代番号を記録。
+//   5. front にタップを仕掛ける。失敗したら登録を取り消して None。
+//   6. 対象にもタップを仕掛け（失敗は警告のみ）、Lease を返す。
+// 注意: この関数ではキーフォーカスを動かす処理を呼ばない（下のテストがソースを読んで保証している）。
 pub fn protect(target_pid: i32) -> Option<Lease> {
     let own = std::process::id() as i32;
     if !skylight::key_focus_theft_available() {
@@ -563,6 +661,10 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
     // tells when a menu steals it, and it may be a non-activating panel
     // rather than the frontmost app. Only guard when it is the frontmost app:
     // otherwise a launcher-style panel would see the calibration theft.
+    // 日本語
+    // 今キーフォーカスを持っているプロセスにタップを仕掛ける。メニューがフォーカスを奪ったときに
+    // WindowServer が通知するのはそのプロセスで、最前面アプリではなくアクティブ化しないパネルの場合もある。
+    // 最前面アプリである場合だけ保護する。そうでないと、ランチャー型のパネルが調整用の奪取を見てしまう。
     let front = crate::apps::frontmost_pid()?;
     let holder = skylight::key_focus_pid().unwrap_or(front);
     if holder != front || front == target_pid || front == own {
@@ -601,6 +703,8 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
     }
     // Arming this tap does not move key focus either. Without it, the
     // driver's id lookup would close the target's menu.
+    // このタップの準備もキーフォーカスを動かさない。これが無いと、ドライバーの ID 照会で
+    // 対象のメニューが閉じてしまう。
     if !ensure_target_tap(target_pid) {
         tracing::warn!(target_pid, "key-focus guard: target event tap unavailable");
     }
@@ -619,6 +723,14 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
 /// active without a key window (0.35.4 gate: bring_to_front within the tail
 /// of a refused background invoke_menu, then the foreground invoke_menu found
 /// its key-window-gated item disabled).
+///
+/// 日本語
+/// `pid` によるキーフォーカスの奪取が、解除すべきバックグラウンドのメニューによる奪取かどうか。
+/// ガードの準備後にドライバー自身がアプリをアクティブにした場合（bring_to_front, launch_app,
+/// フォアグラウンド配送）は対象外。そのときの対象のキーフォーカス取得はそのアクティブ化によるもので、
+/// 解除すると対象がキーウィンドウの無いアクティブ状態に取り残される（0.35.4 のゲートテスト:
+/// 拒否されたバックグラウンドの invoke_menu の延長保護期間中に bring_to_front を行い、その後の
+/// フォアグラウンドの invoke_menu で、キーウィンドウ前提の項目が無効になっていた）。
 fn is_guarded(pid: i32) -> bool {
     let epoch = crate::window_change_detector::intentional_epoch();
     let st = lock();
@@ -638,6 +750,13 @@ fn guard_applies(leases: usize, until: Instant, armed: u64, now: Instant, epoch:
 /// has seen that theft, so the target's menu holds the keyboard already: a
 /// steal on the driver's own connection takes the next id, and the target's
 /// theft is the newest live one below it.
+///
+/// 日本語
+/// 保護中の対象が今行った奪取を解除する。タップがその奪取を確認した後にだけ呼ばれるので、
+/// 対象のメニューは既にキーボードを握っている。ドライバー自身の接続で奪取すると次の ID が得られ、
+/// 対象の奪取はそれより小さい ID のうち最新の有効なものになる。
+/// 【補足】手順: (1) lookup_until を設定して、対象のタップがドライバー自身の奪取通知を破棄するようにする →
+/// (2) 自分で奪取して ID を得る → (3) すぐ自分の奪取を解除 → (4) それより小さい ID を新しい順に解除してみる。
 fn release_target_theft() -> bool {
     lock().lookup_until = Some(Instant::now() + LOOKUP_WINDOW);
     let Some(own) = skylight::steal_key_focus() else {
@@ -650,6 +769,12 @@ fn release_target_theft() -> bool {
 /// Release the newest live theft older than `own`, trying [`ID_SLACK`] older
 /// ids too in case another app stole in between. `release` returns 0 when the
 /// id was live. Pure apart from `release`, for tests.
+///
+/// 日本語
+/// `own` より古い有効な奪取のうち最新のものを解除する。間に別のアプリが奪取した場合に備え、
+/// さらに [`ID_SLACK`] 個古い ID まで試す。`release` は ID が有効だったとき 0 を返す。
+/// `release` 以外は副作用の無い関数で、テストしやすくしてある。
+/// 【補足】例: own=42 なら 41, 40, 39, 38 の順に試し、最初に 0 が返った ID を Some で返す。ID 0 は試さない。
 fn release_newest_theft_below(own: i32, mut release: impl FnMut(i32) -> i32) -> Option<i32> {
     (1..=ID_SLACK + 1)
         .map(|back| own.wrapping_sub(back))
@@ -660,15 +785,22 @@ fn release_newest_theft_below(own: i32, mut release: impl FnMut(i32) -> i32) -> 
 ///
 /// フォーカス通知 1 件に対してイベントタップがどの処理を行うかを表す。
 /// テスト用の副作用のない判定。
+// 【補足】Pass=そのまま通す、DropOwn=ドライバー自身の奪取通知なので破棄、
+// ReleaseAndDrop=保護対象の奪取なので解除してから通知を破棄。
 #[derive(Debug, PartialEq, Eq)]
 enum NoticeAction {
     Pass,
     /// The driver's own theft while it looks up a target's id: swallow it.
+    /// （対象の ID を照会している間のドライバー自身の奪取。通知を握りつぶす）
     DropOwn,
     /// A guarded target stole key focus: release it, then swallow the notice.
+    /// （保護対象がキーフォーカスを奪った。奪取を解除してから通知を握りつぶす）
     ReleaseAndDrop,
 }
 
+// 【補足】フォーカス通知 1 件を分類する純粋関数。種類 21 かつサブタイプ 0x4000（キーフォーカス喪失）以外は Pass。
+// 奪った pid が i32 に収まらない不正値なら Pass。奪ったのがドライバー自身なら DropOwn、
+// 保護対象なら ReleaseAndDrop、それ以外のアプリなら通常どおり Pass。
 fn classify_notice(
     event_type: u32,
     subtype: i64,
@@ -691,6 +823,11 @@ fn classify_notice(
     }
 }
 
+// 【補足】ユーザーの最前面アプリ側のタップのコールバック（observe_event から呼ばれる）。
+// `extern "C" fn` は C の呼び出し規約で呼べる関数。戻り値にイベントを返せば通し、null を返せば破棄する。
+// ReleaseAndDrop の場合は別スレッドを起動して、メニューウィンドウが現れるのを待つ → 重なり順を戻す →
+// 奪取を解除 → 統計を更新、を行う。コールバック内で待つとイベント処理全体が止まるため別スレッドにしている。
+// スレッドを起動できなければ、通知を破棄せずそのまま通す（安全側）。
 extern "C" fn tap_callback(
     _proxy: *mut c_void,
     event_type: u32,
@@ -723,6 +860,10 @@ extern "C" fn tap_callback(
             // but release the theft only once the menu window is on screen.
             // Released earlier, AppKit orders the menu's window group to the
             // front, which raises the target's window over the user's.
+            // 日本語
+            // 通知はすぐ破棄し、ユーザーのウィンドウがキーでなくなることは一度も起きないようにする。ただし奪取の解除は
+            // メニューウィンドウが画面に出てから行う。早く解除すると、AppKit がメニューのウィンドウグループを前面に
+            // 移し、対象のウィンドウがユーザーのウィンドウより手前に上がってしまうため。
             let thief_pid = thief as i32;
             let spawned = std::thread::Builder::new()
                 .name("cua-key-focus-release".into())
@@ -750,6 +891,9 @@ extern "C" fn tap_callback(
 }
 
 /// Make sure the tap sits on `front_pid`, the app that holds key focus.
+/// （日本語）キーフォーカスを持つアプリ `front_pid` にタップが仕掛けられていることを保証する。
+/// 【補足】既に同じ pid に仕掛けてあれば何もしない。別の pid のタップがあれば止めてから新しく仕掛ける。
+/// タップの作成（spawn_tap）は最大 500ms 待つので、その間はロックを手放している。
 fn ensure_tap(front_pid: i32) -> bool {
     {
         let mut st = lock();
@@ -771,6 +915,7 @@ fn ensure_tap(front_pid: i32) -> bool {
 }
 
 /// Make sure a guarded target has a tap that hides the driver's own theft.
+/// （日本語）保護中の対象に、ドライバー自身の奪取を隠すタップがあることを保証する。
 fn ensure_target_tap(target_pid: i32) -> bool {
     if lock().target_taps.contains_key(&target_pid) {
         return true;
@@ -792,6 +937,15 @@ fn ensure_target_tap(target_pid: i32) -> bool {
 /// tail, and a foreground action that follows (bring_to_front, then
 /// invoke_menu) needs AppKit to see them, or its menu items validate against
 /// a stale key window (0.35.4 gate, harness_appkit_invoke_menu_live_path).
+///
+/// 日本語
+/// 保護中の対象側のタップ: メニューがキーボードを握っている間に、ドライバーの ID 照会が対象に送る
+/// 「キーフォーカスを失った」通知を破棄する。AppKit はその通知でメニュー追跡を終えるため、操作で
+/// 開いたばかりのポップアップやコンテキストメニューが閉じていた。それ以外のイベントはすべて通す。
+/// 照会中以外のドライバー自身のキーフォーカス変更も通す: タップは延長保護期間の分だけ操作より長く
+/// 生きており、続くフォアグラウンド操作（bring_to_front の後の invoke_menu）では AppKit がそれを見る
+/// 必要がある。見えないとメニュー項目が古いキーウィンドウに対して検証されてしまう
+/// （0.35.4 のゲートテスト、harness_appkit_invoke_menu_live_path）。
 extern "C" fn target_tap_callback(
     _proxy: *mut c_void,
     event_type: u32,
@@ -821,11 +975,15 @@ extern "C" fn target_tap_callback(
 }
 
 /// Whether a notice tells its receiver that the driver itself took key focus.
+/// （日本語）その通知が、受信者に「ドライバー自身がキーフォーカスを取った」と伝えるものかどうか。
 fn is_own_theft_notice(event_type: u32, subtype: i64, thief_pid: i64, own_pid: i32) -> bool {
     classify_notice(event_type, subtype, thief_pid, own_pid, |_| false) == NoticeAction::DropOwn
 }
 
 /// Install a focus-notice tap on `pid` on its own run-loop thread.
+/// （日本語）`pid` に対し、専用のランループスレッド上でフォーカス通知のタップを仕掛ける。
+/// 【補足】実体は src/input/app_focus.rs の track(pid) が返す FocusLease。監視開始を最大 500ms 待ち、
+/// 開始できなければ None。FocusLease が Drop されるとタップも外れる。
 fn spawn_tap(pid: i32) -> Option<Tap> {
     let lease = crate::input::app_focus::track(pid).ok()?;
     if !lease.wait_until_monitored(Duration::from_millis(500)) {
@@ -833,10 +991,14 @@ fn spawn_tap(pid: i32) -> Option<Tap> {
     }
     Some(Tap { pid, _lease: lease })
 }
+// 【補足】Tap を Drop して（＝内部の FocusLease を解放して）タップを外す。意図を明示するための関数。
 fn stop_tap(tap: Tap) {
     drop(tap);
 }
 
+// 【補足】src/input/app_focus.rs のタップ処理から、受け取ったイベントごとに呼ばれる入口。
+// pid がユーザー側のタップなら tap_callback、保護対象側なら target_tap_callback に振り分け、
+// どちらでもなければそのまま通す。戻り値が null ならイベントは破棄される。
 pub(crate) fn observe_event(pid: i32, event_type: u32, event: *mut c_void) -> *mut c_void {
     let (front, target) = {
         let state = lock();
@@ -897,12 +1059,17 @@ fn schedule_idle_teardown() {
         });
 }
 
+// 【補足】テスト。OS に依存する部分を避け、純粋関数（classify_notice, guard_applies,
+// release_newest_theft_below, target_above_front_in など）と状態マップの更新を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const OWN: i32 = 100;
 
+    // 【補足】release_guard がその pid のリースを 1 つだけ減らし、延長保護期間（TAIL）を設定し直し、
+    // 世代番号や他の pid の登録には影響しないことを確認する。リース 0 でも期限内なら保護が続くことも検証する。
+    // 実際の pid と衝突しないよう負の pid を使っている。
     #[test]
     fn failed_arming_releases_only_its_registration_and_retains_the_tail() {
         let pid = -21001;
@@ -934,12 +1101,14 @@ mod tests {
         st.guarded.remove(&other);
     }
 
+    // 【補足】保護対象（42）の奪取通知は「解除して破棄」に分類されることを確認する。
     #[test]
     fn a_guarded_target_theft_is_released_and_swallowed() {
         let action = classify_notice(21, 0x4000, 42, OWN, |pid| pid == 42);
         assert_eq!(action, NoticeAction::ReleaseAndDrop);
     }
 
+    // 【補足】テスト用に WindowInfo を簡単に作るヘルパー。window_id は z_index と同じ値にしている。
     fn win(pid: i32, layer: i32, z_index: usize) -> crate::windows::WindowInfo {
         crate::windows::WindowInfo {
             window_id: z_index as u32,
@@ -961,6 +1130,7 @@ mod tests {
         }
     }
 
+    // 【補足】自己アクティブ化の取り消し対象になるのは「対象自身が最前面になった」場合だけであることを確認する。
     #[test]
     fn only_the_targets_own_activation_is_reverted() {
         // The target is WindowServer's front process: it activated itself.
@@ -978,6 +1148,7 @@ mod tests {
         assert!(!super::target_self_activated(Some(7), 7, 7));
     }
 
+    // 【補足】対象ウィンドウがユーザーのウィンドウより手前にあるかの判定（メニューレベルの除外を含む）を確認する。
     #[test]
     fn a_target_window_above_the_users_window_is_detected() {
         // z_index: higher is closer to the front.
@@ -999,6 +1170,10 @@ mod tests {
     /// The target's tap hides only the driver's own id lookup: AppKit closes
     /// an open menu when its app is told it lost key focus (0.35.3 release
     /// gate: popup click, popup set_value and context menu all closed).
+    ///
+    /// （日本語）対象側のタップが隠すのは、ドライバー自身の ID 照会による通知だけである。アプリが
+    /// キーフォーカスを失ったと通知されると、AppKit は開いているメニューを閉じてしまう
+    /// （0.35.3 のリリースゲート: ポップアップのクリック、ポップアップの set_value、コンテキストメニューが全部閉じた）。
     #[test]
     fn the_target_tap_drops_only_the_drivers_own_theft_notice() {
         assert!(is_own_theft_notice(21, 0x4000, OWN as i64, OWN));
@@ -1011,6 +1186,7 @@ mod tests {
         assert!(!is_own_theft_notice(10, 0x4000, OWN as i64, OWN));
     }
 
+    // 【補足】保護の判定が「リースか延長期間が有効」かつ「世代番号が一致」の両方を要することを確認する。
     #[test]
     fn an_intentional_activation_ends_the_guard() {
         let now = Instant::now();
@@ -1030,6 +1206,7 @@ mod tests {
         assert!(!guard_applies(0, now, 5, later, 5));
     }
 
+    // 【補足】ドライバー自身の奪取通知は破棄（DropOwn）に分類されることを確認する。
     #[test]
     fn the_drivers_own_theft_is_swallowed() {
         assert_eq!(
@@ -1038,6 +1215,7 @@ mod tests {
         );
     }
 
+    // 【補足】保護対象以外のアプリや、対象外の通知・イベント種類・不正な pid は、すべてそのまま通すことを確認する。
     #[test]
     fn other_apps_and_other_notices_pass_through() {
         // An app the driver is not acting on keeps normal macOS behaviour.
@@ -1066,9 +1244,11 @@ mod tests {
         );
     }
 
+    // 【補足】奪取 ID の探索（release_newest_theft_below）の挙動を、具体的な ID の並びで確認する。
     #[test]
     fn the_targets_theft_is_the_newest_live_one_below_the_drivers() {
         // The target stole id 41 and the driver's lookup took 42.
+        // 対象が ID 41 を奪い、ドライバーの照会が 42 を取った場合。
         let mut tried = Vec::new();
         let released = release_newest_theft_below(42, |id| {
             tried.push(id);
@@ -1082,6 +1262,7 @@ mod tests {
         assert_eq!(tried, vec![41]);
 
         // Another app stole in between and already let go: skip its id.
+        // 間に別のアプリが奪取して既に解放していた場合: その ID（41）は飛ばす。
         assert_eq!(
             release_newest_theft_below(42, |id| if id == 40 { 0 } else { 1010 }),
             Some(40)
@@ -1089,6 +1270,7 @@ mod tests {
 
         // Nothing live within reach: nothing is released, and the search
         // never goes further back than the slack allows.
+        // 届く範囲に有効な奪取が無い場合: 何も解除されず、探索は許容範囲（slack）より古くは遡らない。
         let mut tried = Vec::new();
         let released = release_newest_theft_below(42, |id| {
             tried.push(id);
@@ -1098,6 +1280,7 @@ mod tests {
         assert_eq!(tried, vec![41, 40, 39, 38]);
 
         // Id 0 means "no theft" and is never released.
+        // ID 0 は「奪取なし」を意味し、決して解除対象にしない。
         let mut tried = Vec::new();
         release_newest_theft_below(2, |id| {
             tried.push(id);
@@ -1116,6 +1299,9 @@ mod tests {
     /// この処理でキーフォーカスを奪ってはいけない。
     /// その瞬間に WindowServer に届いたキーイベントがドライバーに渡って失われていたため。
     /// バージョン 0.35.2 では、エージェントの動作中におよそ 600～2500 打鍵につき 1 打鍵が失われた。
+    /// 【補足】このテストは自分自身のソースコード（include_str!）を文字列として読み、protect() の本体に
+    /// キーフォーカスを動かす関数名が含まれないことを検査する。そのため protect() 内のコメントにも
+    /// それらの関数名を書いてはいけない。
     #[test]
     fn arming_the_guard_never_steals_key_focus() {
         let source = include_str!("key_focus_guard.rs");

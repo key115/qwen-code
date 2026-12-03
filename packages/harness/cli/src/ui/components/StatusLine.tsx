@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 入力欄の下（フッター）に出す「ステータス行」。Composer.tsx が補完候補を出していないときに描画する。
+// 設定 statusLine に `{ type: 'command', command: '...' }` があれば、そのシェルコマンドを実行し、
+// セッション情報（モデル名、コンテキスト使用率、作業ディレクトリ、worktree 情報など）を JSON で標準入力に渡して、
+// コマンドの標準出力（ANSI 色付き可）をそのまま表示する。未設定なら StatusLineDefault.tsx の組み込み表示を使う。
+// コマンド実行と JSON 組み立ては core 側（executeStatusLineCommand / buildStatusLineInput）が担い、
+// このファイルは「いつ実行するか（更新契機・debounce・中断）」と「表示」を担当する。
 import type React from 'react';
 import {
   memo,
@@ -101,6 +107,10 @@ const StatusLineInner: React.FC = () => {
   // 製品情報の内容を表す値が変わった場合にだけ、既存の待ち合わせ処理を通してコマンドの実行を予約する。
   const additionalDataFingerprint = additionalData?.fingerprint ?? '';
 
+  // 【補足】ref（useRef）は再描画をまたいで値を保持する入れ物で、値を変えても再描画は起きない（Java のインスタンスフィールドに近い）。
+  // - abortRef: 実行中のコマンドを中断するための AbortController（新しい実行を始める前に古い方を abort する）
+  // - debounceRef: debounce（短時間の連続更新を 1 回にまとめる）用の setTimeout のハンドル
+  // - logNextRef: 次の 1 回だけ実行ログを出すかどうか（初回とコマンド変更直後だけ true）
   const [statusText, setStatusText] = useState<string | undefined>(undefined);
   const abortRef = useRef<AbortController | undefined>(undefined);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -114,6 +124,8 @@ const StatusLineInner: React.FC = () => {
   );
 
   const statusLineConfig = settings.merged.statusLine;
+  // 【補足】型ガード関数（戻り値の型 `cfg is ...`）。true を返したとき、TypeScript は以降の cfg を
+  // 「type が 'command' で、空でない command 文字列を持つ設定」として扱う。Java の instanceof 後のキャストを関数化したもの。
   const isValidConfig = (
     cfg: unknown,
   ): cfg is StatusLineConfig & { type: 'command'; command: string } =>
@@ -145,6 +157,8 @@ const StatusLineInner: React.FC = () => {
   // ここでの描画と doUpdate 内の実行で同じ条件を使わないと、実行されず何も表示できないカスタム欄が残る。
   // AppContainer は CoreEvent.SettingsChanged で settingsNonce を更新するため、無関係な再描画を待たずに設定の切り替えが反映される。
   const hooksDisabled = settings.merged.disableAllHooks === true;
+  // 【補足】`void 式` は値を読むだけで捨てる書き方。settingsNonce を明示的に参照し、上記の「設定変更で再評価される」
+  // 依存関係をコード上に残している（値そのものは使わない）。
   void uiState.settingsNonce;
   const hasCustomCommand = isValidConfig(statusLineConfig) && !hooksDisabled;
 
@@ -187,6 +201,12 @@ const StatusLineInner: React.FC = () => {
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
 
+  // 【補足】ステータス行コマンドを 1 回実行して表示を更新する本体。流れ:
+  // 1. 停止設定を確認し、実行中の前回分を abort して新しい AbortController を用意
+  // 2. 現在のモデル情報を（非同期で）取得し、その間にモデル・セッション等が変わっていたら破棄（stillCurrent）
+  // 3. コンテキストウィンドウの使用率（直近プロンプトのトークン数 ÷ ウィンドウサイズ）などを計算
+  // 4. buildStatusLineInput で JSON 入力を作り、拡張データ（StatusLineDataContext）があれば上乗せ
+  // 5. executeStatusLineCommand で 5 秒タイムアウト付きで実行し、まだ最新なら結果を statusText に入れる
   const doUpdate = useCallback(async () => {
     if (!hasCustomCommand) {
       return;
@@ -223,6 +243,8 @@ const StatusLineInner: React.FC = () => {
         : (await manager.listModels()).find(
             (entry) => entry.isDefault === true && entry.enabled !== false,
           );
+      // 【補足】await の間に状況が変わった（中断された、設定オブジェクトやモデル・セッションが切り替わった）場合に、
+      // 古い情報で表示を上書きしないための判定。非同期処理の「後から終わった古い結果」による競合（race condition）を防ぐ。
       const stillCurrent = () =>
         !controller.signal.aborted &&
         configRef.current === currentConfig &&
@@ -255,6 +277,8 @@ const StatusLineInner: React.FC = () => {
       const agentName = currentConfig.getSessionAgent();
       const addedDirs = currentConfig.getWorkspaceContext().getDirectories();
 
+      // 【補足】`...(cond && { key })` は「cond が真のときだけ key をオブジェクトに含める」ための書き方。
+      // cond が偽（空文字や undefined）なら `...false` となり、何も追加されない。
       const input = buildStatusLineInput({
         // `config.getSessionId()` rather than core's module-level `sessionId`
         // constant: the latter is fixed at import time, while the config value
@@ -435,4 +459,6 @@ const StatusLineInner: React.FC = () => {
   );
 };
 
+// 【補足】memo で包むと、親が再描画されても props が変わらない限りこのコンポーネントは再描画されない（props はないので
+// 実質、使っている Context の値が変わったときだけ再描画される）。
 export const StatusLine = memo(StatusLineInner);

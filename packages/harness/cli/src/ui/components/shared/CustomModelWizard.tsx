@@ -17,6 +17,15 @@ import { useKeyMatchers } from '../../hooks/useKeyMatchers.js';
 import { Command } from '../../key/keyBindings.js';
 import { RadioButtonSelect } from './RadioButtonSelect.js';
 
+// 【補足】このファイルの役割: カスタムモデル（ユーザーが自分で API エンドポイントを登録する LLM）を
+// 追加するウィザード。../ModelSelector.tsx（/model 画面）から使われる。画面（page）は 3 つ:
+// 1. 'provider': OpenAI 互換 / Anthropic 互換 / Gemini 互換のどれを登録するか選ぶ
+// 2. 'protocol': OpenAI 互換のみ、Chat Completions API か Responses API かを選ぶ
+// 3. 'local': ./LocalCustomModelForm.tsx の入力フォーム（Base URL・API キー・モデル名など）
+// 戻る操作は local → protocol（OpenAI のみ）→ provider → ウィザード終了 の順。
+
+// 【補足】ウィザードを途中のページから開始したいときの入口。ユニオン型（文字列リテラルの列挙）で、
+// Java の enum に近いが実体はただの文字列。
 export type CustomModelWizardEntry = 'openai' | 'anthropic' | 'gemini';
 
 interface Props {
@@ -33,6 +42,9 @@ interface Props {
   onClose: () => void;
   providerIdPrefix?: string;
 }
+// 【補足】ウィザードの状態は useReducer で管理する（Redux 風: dispatch(action) → reducer が新しい state を返す）。
+// アクションは 'patch' の 1 種類だけで、渡された一部のフィールド（Partial<State>）を既存 state に上書きマージする。
+// focusKey は provider 画面でハイライト中の項目キーで、ページを戻ったときにカーソル位置を復元するために保持する。
 type State = {
   page: 'provider' | 'protocol' | 'local';
   protocol: CustomModelProviderProtocol;
@@ -63,6 +75,9 @@ export function CustomModelWizard(props: Props) {
     props.entry
       ? props.onClose()
       : dispatch({ type: 'patch', patch: { page: 'provider' } });
+  // 【補足】provider 画面のときだけ有効なフォールバックキー処理。PROVIDER_CUSTOM に割り当てられたキーが
+  // 押されたら「カスタムプロバイダー」セクションの先頭へフォーカスをジャンプさせる。
+  // true を返すとキーを消費、false なら他のハンドラーに回す。第 3 引数が有効/無効の切り替え。
   const keyMatchers = useKeyMatchers();
   useRegisterFallbackHandler(
     'Select',
@@ -77,6 +92,8 @@ export function CustomModelWizard(props: Props) {
     },
     state.page === 'provider',
   );
+  // 【補足】画面下部のキー操作ヒントを登録する。local ページではフォーム側が独自のヒントを出すので空にする。
+  // `.filter(Boolean)` で空文字（カスタム不可時のジャンプ案内）を除いてから「 · 」で連結している。
   useRegisterHints(
     'CustomModelWizard',
     state.page === 'local'
@@ -98,6 +115,8 @@ export function CustomModelWizard(props: Props) {
         ],
   );
 
+  // 【補足】ここから下は page に応じた描画の切り替え（早期 return で分岐）。
+  // local ページはフォームを描画。config が無い場合は保存先が無いので最後の protocol 画面に落ちる。
   if (state.page === 'local' && props.config)
     return (
       <LocalCustomModelForm
@@ -112,6 +131,8 @@ export function CustomModelWizard(props: Props) {
         providerIdPrefix={props.providerIdPrefix}
       />
     );
+  // 【補足】provider ページ: ローカル保存が使える場合のみ 3 種類の互換プロバイダーを並べる。
+  // 選択値 '__local_xxx__' から次のページと protocol を決める（OpenAI だけ protocol 選択画面を挟む）。
   if (state.page === 'provider') {
     const items = customAvailable
       ? [
@@ -167,6 +188,9 @@ export function CustomModelWizard(props: Props) {
       </Box>
     );
   }
+  // 【補足】protocol ページ: OpenAI 互換の API 形式を選ぶ。'openai' は Chat Completions、
+  // 'openai-responses' は新しい Responses API。`as const` で値をリテラル型に固定し、
+  // onSelect の引数が CustomModelProviderProtocol 型として受け取れるようにしている。
   return (
     <Box flexDirection="column">
       <Text bold>OpenAI-compatible</Text>

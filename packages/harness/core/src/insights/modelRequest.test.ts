@@ -18,6 +18,18 @@ import type { Model } from '../provider/model/model.js';
 import type { ModelSelectContext } from '../provider/model/modelSelectContext.js';
 import type { ModelStreamRequest } from '../provider/modelStreamRequest.js';
 
+// 【補足】このファイルの役割: insights/modelRequest.ts の generateInsight() の単体テスト。
+// generateInsight() は /insights 機能（facetExtractor.ts・insightGenerator.ts）が LLM を呼ぶ共通入口で、
+//   1. セッションのモデルプロバイダーを同期し、用途 'insights' でモデルを選ぶ（select）
+//   2. 必要なら JSON Schema の指示をシステムプロンプトに付けて推論する（inference）
+//   3. 空応答・不正 JSON・スキーマ違反のときだけ再試行する
+// という流れを持つ。ここでは本物の ModelProviderManager を使い、その下のプロバイダー（select/inference）だけを
+// 偽物に差し替えて、プロバイダーの切り替え・BYOK（Bring Your Own Key: ユーザー自身の API キーで使う独自モデル）・
+// 再試行・キャンセル・課金用メタ情報（business）の引き継ぎを検証する。
+
+// 【補足】inference() に渡るリクエストの型。ModelStreamRequest に、qoder 独自の識別情報
+// （sessionId / requestSetId / requestId）、課金・追跡用の business、ホスト由来の customContext を加えたもの。
+// `&` は交差型（intersection type）で、両方の型のプロパティを併せ持つ型を表す。
 type InsightModelRequest = ModelStreamRequest & {
   qoder: {
     identity: { sessionId?: string; requestSetId?: string; requestId?: string };
@@ -33,6 +45,7 @@ import {
 } from '../utils/sessionIdContext.js';
 import { generateInsight } from './modelRequest.js';
 
+// 【補足】テスト用の最小限のモデル定義を作るヘルパー（source は既定で 'qoder' = プラットフォーム提供モデル）。
 function model(key: string): Model {
   return {
     key,
@@ -48,6 +61,10 @@ function model(key: string): Model {
   };
 }
 
+// 【補足】inference() の戻り値（ストリーミング応答）を作るヘルパー。
+// events は空のストリーム、completed は最終メッセージで解決する Promise。
+// thinking（推論過程）ブロックはテキストとして返してはいけないので、わざと含めている。
+// stopReason に null を渡すと「終了理由なし＝途中で切れた応答」を表現できる。
 function response(
   text = 'hello',
   stopReason: 'end_turn' | 'max_tokens' | null = 'end_turn',
@@ -74,6 +91,9 @@ function response(
   };
 }
 
+// 【補足】偽のモデルプロバイダーを作るヘルパー。select() は常に selected モデルと推論設定
+// （reasoning effort: high, コンテキスト 32000）を返し、inference() は text を返す。
+// select / inference は vi.fn なので呼ばれ方を検査できる。
 function provider(
   id: string,
   models: Model[],
@@ -96,6 +116,10 @@ function provider(
   };
 }
 
+// 【補足】標準のテスト環境を作る。プラットフォーム（qoder）プロバイダーだけを持つ本物の
+// ModelProviderManager に、わざと古いメインモデル（'stale-session'）を設定しておき、
+// generateInsight() が Config.getModel() の 'session' に同期し直すことを検証できるようにしている。
+// options は generateInsight() に渡す標準のリクエスト（解析対象の履歴セッション ID 'history-session'）。
 function setup() {
   const sessionModel = model('session');
   const selectedModel = model('selected');
@@ -138,12 +162,14 @@ function setup() {
   };
 }
 
+// 【補足】「topics は文字列の配列で必須」という JSON Schema。スキーマ検証・再試行のテストで使う。
 const schema = {
   type: 'object',
   properties: { topics: { type: 'array', items: { type: 'string' } } },
   required: ['topics'],
 };
 
+// 【補足】偽タイマー・spy・環境変数のスタブを毎回元に戻し、テスト間の干渉を防ぐ。
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -151,6 +177,9 @@ afterEach(() => {
 });
 
 describe('generateInsight', () => {
+  // 【補足】アカウント（ログイン ID）が無くても、BYOK のローカルプロバイダーのモデルがメインなら
+  // それを使って生成できることを確認する。select() には用途・メインモデルが渡り、
+  // プラットフォーム側（f.inference）は呼ばれない。
   it('uses an available BYOK provider without an account or legacy registry projection', async () => {
     const f = setup();
     const main = { ...model('local/main'), source: 'local' };
@@ -179,6 +208,10 @@ describe('generateInsight', () => {
     expect(f.inference).not.toHaveBeenCalled();
   });
 
+  // 【補足】セッションのモデルが BYOK（local/main）→ プラットフォーム（platform）と切り替わったとき、
+  // 毎回正しいプロバイダーへ同期（session anchor = セッションの基準モデルの更新）されることを確認する。
+  // 1 回目は local の select/inference が使われ、2 回目は platform の select が使われる。
+  // `let key` を書き換えることで、Config.getModel() の戻り値を途中で変えている。
   it('uses the shared session anchor synchronization when switching providers in either direction', async () => {
     const f = setup();
     const main = { ...model('local/main'), source: 'local' };
@@ -219,6 +252,9 @@ describe('generateInsight', () => {
     });
   });
 
+  // 【補足】マネージャーのアクセスチェック（setModelAccessCheck）で BYOK モデルが拒否された場合、
+  // 勝手にプラットフォームのモデルへ切り替えず「unavailable」で失敗することを確認する。
+  // ユーザーが選んだのと違うモデル（＝別の課金先・データ送信先）を黙って使わないため。
   it('rejects a BYOK model denied by the manager without a platform fallback', async () => {
     const f = setup();
     const main = { ...model('local/main'), source: 'local' };
@@ -245,6 +281,8 @@ describe('generateInsight', () => {
     expect(platform.inference).not.toHaveBeenCalled();
   });
 
+  // 【補足】設定上はカスタムモデル（local/missing）なのにプロバイダーに存在しない場合も、
+  // レジストリの判定結果に関わらずフォールバックせず失敗し、select/inference を呼ばないことを確認する。
   it.each([false, true])(
     'rejects an unavailable custom model without a platform fallback (registry available: %s)',
     async (available) => {
@@ -265,6 +303,12 @@ describe('generateInsight', () => {
     },
   );
 
+  // 【補足】標準ケースで inference() に渡すリクエストの中身を詳細に確認する:
+  //   - select() のメインモデルは古い 'stale-session' ではなく、同期後の 'session'
+  //   - プロンプトは「system メッセージ + 呼び出し元の messages」
+  //   - 中断シグナルが control.signal として渡る
+  //   - qoder.identity に履歴セッション ID と毎回のリクエスト ID、business に type/name 'insights'
+  // 応答の thinking ブロックは無視され、テキスト 'hello' だけが返る。
   it('uses the session manager, refreshes a stale anchor, and consumes the selected model completion', async () => {
     const f = setup();
     expect(await f.generate(f.options)).toBe('hello');
@@ -300,6 +344,16 @@ describe('generateInsight', () => {
     expect(f.inference.mock.calls[0][0].resolution.model).toBe(f.selectedModel);
   });
 
+  // 【補足】不正な出力による再試行のテスト。応答を 1 回目「JSON でない」→ 2 回目「スキーマ違反」→
+  // 3 回目「Markdown のコードブロックに包まれた正しい JSON」とし、次を確認する:
+  //   1. 3 回目で成功し、コードブロックを外してパースしたオブジェクトが返る
+  //   2. モデル選択は最初の 1 回だけ、推論は 3 回
+  //   3. システムプロンプトにスキーマが整形済み JSON で埋め込まれる
+  //   4. リクエスト ID は毎回異なるが、sessionId・requestSetId・business（同一オブジェクト）・
+  //      customContext（コピーされた同値オブジェクト）は再試行間で保たれる
+  //   5. 親の business の sub_task は環境変数が無いので取り除かれるが、親オブジェクト自体は変更されない
+  // businessInfoContext.run(...) 等は AsyncLocalStorage（スレッドローカルの非同期版）に値を設定して実行する。
+  // vi.useFakeTimers + runAllTimersAsync で再試行の待ち時間（バックオフ）を即座に進めている。
   it('preserves JSON schema and request context across invalid-output retries', async () => {
     vi.useFakeTimers();
     const f = setup();
@@ -348,6 +402,7 @@ describe('generateInsight', () => {
     expect(parent.sub_task).toBe('parent-task');
   });
 
+  // 【補足】空白だけの応答は「中身が無い」として再試行し、2 回目の 'hello' を返すことを確認する。
   it('retries empty text content', async () => {
     vi.useFakeTimers();
     const f = setup();
@@ -358,6 +413,9 @@ describe('generateInsight', () => {
     expect(f.inference).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】通信エラー（fetch 失敗・429・503）はここでは再試行せず、そのまま投げ直すことを確認する。
+  // 通信エラーの再試行は下位のクライアント（RetryValve）が担当しており、ここでも再試行すると
+  // 試行回数が掛け算で増えてしまう（二重リトライ）ため。
   it.each([
     new Error('fetch failed'),
     Object.assign(new Error('429'), { status: 429 }),
@@ -369,6 +427,8 @@ describe('generateInsight', () => {
     expect(f.inference).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ストリームの途中で切断された（completed が reject した）場合も、外側で再試行せず
+  // 同じエラーを返すことを確認する。
   it('propagates completion stream failures without an outer transport retry', async () => {
     const f = setup();
     const error = new Error('stream disconnected');
@@ -380,6 +440,7 @@ describe('generateInsight', () => {
     expect(f.inference).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】モデル選択が失敗したら推論せず、別モデルへのフォールバックもせずにエラーを返すことを確認する。
   it('does not infer or fall back when selection fails', async () => {
     const f = setup();
     f.select.mockRejectedValueOnce(new Error('model unavailable'));
@@ -387,6 +448,11 @@ describe('generateInsight', () => {
     expect(f.inference).not.toHaveBeenCalled();
   });
 
+  // 【補足】キャンセル（AbortSignal）のタイミング 3 通りを検証する:
+  //   - before:  開始前に中断済み → select も呼ばない
+  //   - after:   select の完了直前に中断 → select は 1 回、inference は呼ばない
+  //   - pending: select が永遠に終わらない間に中断 → 待ち続けず即座に AbortError で終わる
+  // いずれも AbortError で reject し、無駄な推論（＝課金）を発生させないことが目的。
   it.each(['before', 'after', 'pending'] as const)(
     'handles cancellation %s selection',
     async (stage) => {
@@ -414,6 +480,8 @@ describe('generateInsight', () => {
     },
   );
 
+  // 【補足】終了理由（stopReason）が無い応答は途中で切れたものとみなし、
+  // 部分的なテキストを結果として使わずにエラーにすることを確認する（再試行もしない）。
   it('rejects an incomplete response with no stop reason', async () => {
     const f = setup();
     f.inference.mockResolvedValueOnce(response('partial', null));
@@ -423,6 +491,9 @@ describe('generateInsight', () => {
     expect(f.inference).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】出力トークン上限（max_tokens）で毎回 JSON が途中で切れる場合、最大試行回数
+  // （DEFAULT_MAX_ATTEMPTS = 5）まで再試行した後、単なる「JSON 不正」ではなく
+  // MaxOutputTokensError として報告することを確認する。原因が「出力が長すぎる」ことを呼び出し側に伝えるため。
   it('preserves output-limit errors after invalid JSON exhausts the content budget', async () => {
     vi.useFakeTimers();
     const f = setup();
@@ -437,6 +508,9 @@ describe('generateInsight', () => {
     expect(f.inference).toHaveBeenCalledTimes(5);
   });
 
+  // 【補足】テスト名の意味: 「環境変数に既に設定された sub_task の業務識別子と名前を保持する」。
+  // 環境変数 ENV_BUSINESS_SUB_TASK が設定されていれば、新規の business の name と sub_task に
+  // その値を使い（type: 'insights' ではなく）、model_key にはセッションのモデルが入ることを確認する。
   it('保留已有环境 sub_task 的业务标识与名称', async () => {
     vi.stubEnv(ENV_BUSINESS_SUB_TASK, 'existing-subtask');
     const f = setup();
@@ -452,6 +526,9 @@ describe('generateInsight', () => {
     });
   });
 
+  // 【補足】テスト名の意味: 「ホストのバージョンは新規の業務に使い、親業務の過去のバージョンは上書きしない」。
+  // 親 business が無いときはホストが設定したバージョン（getConfiguredBusinessVersion）を使い、
+  // 親 business があるときはその id と version をそのまま引き継ぐことを確認する。
   it('宿主版本用于新业务，父业务的历史版本不被覆盖', async () => {
     const brand = await import('../config/brand.js');
     vi.spyOn(brand, 'getConfiguredBusinessVersion').mockReturnValue('9.8.7');
@@ -469,6 +546,8 @@ describe('generateInsight', () => {
     });
   });
 
+  // 【補足】セッション ID が空（空白のみ）なら、モデル選択の前にエラーにすることを確認する。
+  // ID なしのリクエストは追跡・課金の対応付けができなくなるため、早期に不変条件違反として止める。
   it('rejects an empty session ID before model selection', async () => {
     const f = setup();
     await expect(f.generate({ ...f.options, sessionId: '  ' })).rejects.toThrow(

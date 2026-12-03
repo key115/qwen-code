@@ -5,14 +5,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: config/storage.ts の Storage クラスのテスト。
+// Storage は設定・一時ファイル・メモリ・スキル・コマンド等の保存先パスを一元的に決めるクラス。
+//   - static メソッド（Storage.getGlobalSettingsPath() など）: ユーザー全体（~/.qwen 配下）のパス
+//   - インスタンスメソッド（storage.getWorkspaceSettingsPath() など）: プロジェクト単位のパス
+// パスがずれると設定が読まれない・別プロジェクトのデータが混ざるなどの問題になるため、網羅的に確認している。
+
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 
+// 【補足】テストの共通セットアップで storage.js がモック化されているため、本物を使うよう解除する。
 vi.unmock('./storage.js');
 
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 
+// 【補足】node:fs の部分モック: mkdirSync は何もしない（実ディレクトリを作らない）、realpathSync は本物のまま
+// スパイ化する。vi.mock は import より前に巻き上げ（hoist）られて実行される点に注意。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -47,6 +56,8 @@ describe('Storage – initialize', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】プロジェクト識別子は、プロジェクトのパスを sanitizePath() でファイル名に使える形に変換したもの。
+  // 同じパスなら常に同じ識別子になり、~/.qwen/tmp/<識別子> がプロジェクト専用の一時ディレクトリになる。
   it('derives the project identifier deterministically via sanitizePath', async () => {
     await storage.initialize();
     expect(storage.getProjectTempDir()).toBe(
@@ -54,9 +65,20 @@ describe('Storage – initialize', () => {
     );
 
     // Verify identifier is set by checking a path
+    // パスを確認することで識別子が設定されていることを検証する
     expect(storage.getProjectTempDir()).toContain(PROJECT_ID);
   });
 
+  // 【補足】実ファイルシステム上に git リポジトリと worktree を手作りして検証する大きめのテスト。手順:
+  //   1. 一時ディレクトリに main checkout（本体）と unrelated checkout（無関係なリポジトリ）を作る（.git ディレクトリ）。
+  //   2. worktree one / two を作る。worktree の .git は「gitdir: <本体/.git/worktrees/名前>」と書かれたファイルで、
+  //      commondir により本体の .git を共有している（git の linked worktree の実際の構造を再現）。
+  //   3. 本体・worktree・worktree 内のサブディレクトリはすべて同じプロジェクトメモリ（本体基準の memory ディレクトリ）
+  //      を共有し、無関係なリポジトリは別、一時ディレクトリは worktree ごとに別、であることを確認する。
+  //   4. 旧来の（サブディレクトリ基準の）メモリ索引 MEMORY.md も includeLegacyIndex 指定時に読み込まれることを確認する。
+  //   5. 権限マネージャーが、共有メモリの MEMORY.md への Read/Write を許可し、無関係なプロジェクトのメモリへの
+  //      Write は拒否することを確認する（自動メモリ機能が他プロジェクトのメモリを書き換えないため）。
+  // worktree ごとにメモリが分かれると、同じリポジトリで学習した内容がブランチ作業ごとに失われてしまう。
   it('shares project memory across linked worktrees and repository subdirectories', async () => {
     const dir = await fs.promises.mkdtemp(
       path.join(os.tmpdir(), 'project-memory-'),
@@ -200,6 +222,9 @@ describe('Storage – initialize', () => {
   });
 });
 
+// 【補足】utils/paths.js の部分モック。homedir をスパイ可能にし（ホーム不明のケースを再現するため）、
+// getConfigHomeDir() をキャッシュなしの簡易版に置き換える: ENV_CONFIG_DIR があればそれ、
+// なければ <ホーム>/.qwen、ホームが空なら <一時ディレクトリ>/.qwen。
 vi.mock('../utils/paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/paths.js')>();
   const { ENV_CONFIG_DIR } = await import('./brand.js');
@@ -244,6 +269,8 @@ describe('Storage - Security', () => {
     vi.mocked(homedir).mockReturnValue('');
 
     // getConfigHomeDir() falls back to tmpdir when homedir is empty
+    // ホームディレクトリが空のときは getConfigHomeDir() が一時ディレクトリ（tmpdir）にフォールバックする。
+    // 【補足】ホームが空のまま '' + '.qwen' を使うと、カレントディレクトリ直下に設定を書いてしまう危険がある。
     expect(Storage.getGlobalConfigDir()).toBe(
       path.join(os.tmpdir(), CONFIG_DIR),
     );
@@ -277,6 +304,8 @@ describe('Storage – additional helpers', () => {
     expect(Storage.getUserSkillsDir()).toBe(expected);
   });
 
+  // 【補足】.agents/skills は製品共通（他のエージェントツールと共有）のスキル置き場なので、
+  // 設定ディレクトリ名（CONFIG_DIR）に関係なく固定名になる。
   it('getUserAgentSkillsDir returns ~/.agents/skills', () => {
     expect(Storage.getUserAgentSkillsDir()).toBe(
       path.join(os.homedir(), '.agents', 'skills'),
@@ -387,6 +416,8 @@ describe('Storage – additional helpers', () => {
       readFileSpy.mockRestore();
     });
 
+    // 【補足】ファイルが無い（ENOENT）場合は例外ではなく null を返すことを確認する。
+    // Node.js のファイルエラーは code プロパティ（'ENOENT' など）で種類を判別する。
     it('loadProjectTempFile returns null if file does not exist', async () => {
       const error = new Error('File not found');
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -403,6 +434,10 @@ describe('Storage – additional helpers', () => {
     });
   });
 
+  // 【補足】getPlansDir(): 計画（plan）ファイルの保存先。カスタム指定（setCustomPlansDir）がある場合は
+  // プロジェクトルートからの相対で解決し、プロジェクト外に出るもの（絶対パス、'../'、外を指すシンボリックリンク）は
+  // セキュリティ上の理由で例外にする（エージェントが任意の場所にファイルを書けないようにするため）。
+  // 未指定なら ~/.qwen/plans。下の testCases をテーブル駆動テスト（データ駆動）で 1 件ずつ実行する。
   describe('getPlansDir', () => {
     interface TestCase {
       name: string;
@@ -450,6 +485,7 @@ describe('Storage – additional helpers', () => {
         expected: '',
         expectedError: `Custom plans directory '../escaped-plans' resolves to '${resolveToRealPath(path.resolve(projectRoot, '../escaped-plans'))}', which is outside the project root '${resolveToRealPath(projectRoot)}'.`,
       },
+      // 【補足】'..plans' は親ディレクトリ参照ではなく、'..' で始まる普通のディレクトリ名なので許可される。
       {
         name: 'hidden directory starting with ..',
         customDir: '..plans',
@@ -458,6 +494,8 @@ describe('Storage – additional helpers', () => {
       {
         name: 'security escape via symbolic link throws',
         customDir: 'symlink-to-outside',
+        // 【補足】setup は resolveToRealPath をスパイし、シンボリックリンクが外部を指す状況を再現する。
+        // 戻り値はテスト後に呼ぶ後片付け関数（モックを元に戻す）。
         setup: () => {
           const realProjectRoot = resolveToRealPath(projectRoot);
           const spy = vi

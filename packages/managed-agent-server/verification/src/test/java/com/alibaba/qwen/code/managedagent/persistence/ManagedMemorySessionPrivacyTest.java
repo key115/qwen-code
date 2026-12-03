@@ -39,6 +39,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: 個人メモリ（personal memory: 特定ユーザーだけが持つ長期記憶ストア ma_memory_store）を
+// 紐付けたセッションの「プライバシー」を検証するテスト。個人メモリ付きセッションは ownerOnly（作成者だけが見える）になり、
+// 同じワークスペースの他のメンバー（other）からは「存在しない」（session_not_found）ように振る舞う必要がある。
+// 「権限がありません」ではなく「見つかりません」にするのは、非公開セッションの存在自体を漏らさないため。
+// setup: workspace-a / workspace-b を作り、owner と other の両方を OPERATOR として登録する。
+// ManagedAgentService の memory フィールドはリフレクションでモックに差し替え、メモリ機能が有効な状態を作っている。
+// dataSource() は protected で、ManagedMemorySessionPrivacyMySqlIT が実 MySQL に差し替える。
 public class ManagedMemorySessionPrivacyTest {
     private JdbcTemplate jdbc;
     private TransactionTemplate transaction;
@@ -83,6 +90,8 @@ public class ManagedMemorySessionPrivacyTest {
         }
     }
 
+    // 【補足】メモリの持ち主（owner）は別ワークスペースでも同じメモリを使えるが、他人（other）が使おうとすると拒否され、
+    // その際セッション行もコマンド行（冪等性キーの記録）も一切残らない（＝紐付けがアトミック）ことを確認する。
     @Test
     void bindingIsAtomicAndOnlyItsOwnerCanReuseItAcrossWorkspaces() {
         String memory = memory("owner");
@@ -101,6 +110,9 @@ public class ManagedMemorySessionPrivacyTest {
         assertThat(store.findCommand(tenant, "CREATE_SESSION", "foreign-memory")).isEmpty();
     }
 
+    // 【補足】共有セッションは other も読めるが、個人セッションは読み取り・ターン投入・キャンセル・改名・ユーザーメッセージ・
+    // モデル変更・承認モード変更・コンテキスト圧縮のすべてで session_not_found になる（どの入口からも存在が漏れない）。
+    // さらに owner 自身でもワークスペースのアクセス権を失えば見えなくなることを確認する。
     @Test
     void privateSessionIsHiddenBeforeReadsCommandsAndReplays() {
         String memory = memory("owner");
@@ -125,6 +137,10 @@ public class ManagedMemorySessionPrivacyTest {
         notFound(() -> service.requireReadableSession(tenant, "owner", session));
     }
 
+    // 【補足】旧来の作成 API（createSession）でもメモリが紐付き ownerOnly になること、そして冪等性キーの再送（replay）について:
+    //   - 他人が同じキーで再送 → 既存セッションを返さず session_not_found（他人のセッション ID が漏れない）
+    //   - 本人が内容違いで再送 → idempotency_conflict
+    //   - メモリ機能を無効化した後でも、本人の同一内容の再送は既存セッションを返す。新規作成は memory_disabled で拒否
     @Test
     void legacyCreationBindsMemoryAndItsReplayNeverEscapesToAnotherActor() {
         String memory = memory("owner");
@@ -145,6 +161,9 @@ public class ManagedMemorySessionPrivacyTest {
                         error -> assertThat(error.getCode()).isEqualTo("memory_disabled"));
     }
 
+    // 【補足】競合の再現: Mockito の spy で findCommand を「1 回目は空（まだ無い）、2 回目は既存コマンド」と返すようにし、
+    // 「確認した直後に別の人（owner）が同じキーで作成を完了した」状況を作る。この場合も再送経路でプライバシーを
+    // 再確認し、other には session_not_found を返すことを検証する。
     @Test
     void creationReplayRechecksPrivacyWhenAConcurrentOwnerAppears() {
         String memory = memory("owner");
@@ -159,6 +178,10 @@ public class ManagedMemorySessionPrivacyTest {
                 "title", Map.of(), List.of(), null, memory));
     }
 
+    // 【補足】1 件ずつのページング（キーセット: 作成時刻 + セッション ID）で owner の一覧を全部たどると、
+    // 自分の個人セッションと共有セッションだけが見え、他人の個人セッションは見えないことを確認する。
+    // 取得後に Java 側で除外すると、ページが空になったり hasMore がずれたりするので、SQL の中で除外する必要がある。
+    // 最後の行は、テナント ID が違えば何も返らないこと（テナント分離）を確認している。
     @Test
     void paginationFiltersPrivateSessionsInsideTheQuery() {
         String ownerMemory = memory("owner");
@@ -183,6 +206,9 @@ public class ManagedMemorySessionPrivacyTest {
         assertThat(store.listSessions(tenant.substring(0, 31) + "other", "owner", null, null, 10).sessions()).isEmpty();
     }
 
+    // 【補足】個人セッションから作った子セッションは ownerOnly を引き継ぐが、メモリ自体（memoryStoreId）は引き継がない。
+    // 所有者の判定は creator_actor_key ではなくメモリの持ち主に基づく（親の creator を other に書き換えても子の所有者は owner）。
+    // セッションが CLOSED になっても非公開のまま、other からは見えないことを確認する。
     @Test
     void childrenInheritPrivateOwnershipWithoutMemoryAccess() {
         String memory = memory("owner");
@@ -201,6 +227,8 @@ public class ManagedMemorySessionPrivacyTest {
         notFound(() -> service.requireReadableSession(tenant, "other", child));
     }
 
+    // 【補足】自動化（スケジュール実行）も個人セッションのプライバシーに従う: 個人セッションに紐付くスケジュールは
+    // other からは automation_not_found で、一覧にも出ない（ゴール文などの非公開内容が漏れない）。owner には両方見える。
     @Test
     void automationReadsAndListsRespectThePrivateSessionOwner() {
         String personal = workspaceSession("owner", "workspace-a", memory("owner"));
@@ -219,6 +247,9 @@ public class ManagedMemorySessionPrivacyTest {
         assertThat(ledger.listReadableSchedules(tenant, "owner", null, 10).rows()).hasSize(2);
     }
 
+    // 【補足】ヘルパー: schedule() はスケジュール行を直接作成、workspaceSession() はワークスペースセッションを作成
+    // （memory が null なら共有セッション）、memory() は指定ユーザー所有の個人メモリストア行を作成する。
+    // notFound() は session_not_found の ManagedAgentException が投げられることを確認する。
     private String schedule(String session) {
         String id = "asch_" + UUID.randomUUID().toString().replace("-", "");
         jdbc.update("INSERT INTO ma_schedule (tenant_id,schedule_id,session_id,workspace_id,actor_id,record_revision,"

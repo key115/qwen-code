@@ -14,6 +14,18 @@ import {
   CLASSIFIER_MAX_OUTPUT_TOKENS,
 } from './classifier-invoke.js';
 
+// 【補足】このファイルの役割: Config からモデルプロバイダーを取り出し、auto モード分類器用の
+// LLM 呼び出し関数（ClassifierInvokeFn）を作るファクトリ。auto-classifier.ts で
+// `new LlmAutoJudge(createClassifierInvoke(config))` として使われる。
+
+// 【補足】処理の流れ:
+// 1. 用途 'auto_permission' でモデルを選択する（設定で権限判定専用モデルを指定できる）。
+// 2. 同じモデルで、推論の深さ（reasoning effort）と最大出力トークン数だけを上書きして選び直す。
+//    stage が 'thinking'（考えてから答える段階）なら effort=low、それ以外は none（即答）にする。
+// 3. 中断済みなら throwIfAborted() で即座に例外を投げる。
+// 4. invokeClassifierJson に「メッセージを送って応答テキストを返す関数」を渡し、JSON 解釈と再試行は任せる。
+//    応答のうち text ブロックだけを連結して返す。onRequestMetadata は送信前と完了後の 2 回呼ばれ、
+//    完了後には messageId も渡す（診断ログ用）。
 export function createClassifierInvoke(config: Config): ClassifierInvokeFn {
   return async (options) => {
     const { abortSignal, stage, onRequestMetadata } = options;

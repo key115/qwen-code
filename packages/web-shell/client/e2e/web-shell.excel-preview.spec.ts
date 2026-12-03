@@ -14,7 +14,19 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: Web Shell の Excel（.xlsx）プレビュー機能の Playwright E2E テスト。
+// エージェントが生成した成果物（artifact）、@ファイル参照、貼り付けた未送信の添付（Blob）、
+// 保存済み添付の各経路から .xlsx を開き、右パネルのプレビュー（[data-web-shell-excel-preview]）が
+// 書式・結合セル・仮想スクロール・シートタブ・サイズ制限・失敗時のダウンロード退避を
+// 正しく扱うことを検証する。テスト用ブックは exceljs で動的に生成し、壊れた XML は jszip で直接改変する。
+// daemon は ./utils/mockDaemon.ts の installMockDaemon() でモックし、ファイル読み取り API は
+// 下の install() で page.route() により横取りしている。
+// 【補足】プレビュー本体（SpreadsheetPreview）と解析用 Web Worker（excel-preview.worker）は
+// 遅延読み込み（lazy loading）される設計で、最初のテストでは「開くまで読み込まれない」ことも確認する。
+
 // Production's asset service worker would bypass the network failure mocks.
+// 本番ビルドのアセット用 Service Worker が有効だと、ネットワーク失敗を模擬するモック（page.route）を
+// すり抜けてしまうため、Service Worker をブロックする。
 test.use({ serviceWorkers: 'block' });
 
 const MIME =
@@ -22,6 +34,13 @@ const MIME =
 const previewSelector = '[data-web-shell-excel-preview]';
 const workbookPath = 'reports/quarterly.xlsx';
 
+// 【補足】プレビュー検証用の .xlsx バイト列を生成する。1 つのブックに以下を詰め込んでいる:
+//   - Quarterly シート: 通貨（¥）/ パーセント / ゼロ埋め / 日付の数値書式、キャッシュ済み数式（結果 0）、
+//     未計算の数式（→「Not calculated」表示）、エラー値 #DIV/0!、HTML 風文字列（XSS 対策の確認用）、
+//     A10:C10 の結合セル、文字色・背景色の指定、仮想スクロール確認用の 105 行目までのデータ
+//   - Details シート: 2 枚目のシート切り替え確認用
+//   - Empty シート: 空シート表示（"This worksheet is empty."）確認用
+//   - Limited シート: AX2001 の遠いセルにより「プレビュー範囲制限」表示を発生させる
 async function workbookBytes(): Promise<Buffer> {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('Quarterly');
@@ -63,6 +82,8 @@ async function workbookBytes(): Promise<Buffer> {
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
+// 【補足】daemon が返すセッション成果物（artifact）のモック。workspace 内の reports/quarterly.xlsx を
+// ツール（toolCallId: make-workbook）が生成した文書として表す。メッセージ一覧に成果物カードを出すために使う。
 function artifact(): DaemonSessionArtifact {
   return {
     id: 'excel-report',
@@ -82,6 +103,9 @@ function artifact(): DaemonSessionArtifact {
   };
 }
 
+// 【補足】ユーザーメッセージ内の「@reports/quarterly.xlsx」というファイル参照を表す SSE イベントを作る。
+// _meta.inputAnnotations で本文の 0〜末尾がファイル参照であることを示し、UI 上でクリック可能な
+// 参照チップとして描画させる（ユーザーの吹き出しからプレビューを開く経路の検証に使う）。
 function referenceEvent(): DaemonEvent {
   const text = `@${workbookPath}`;
   return {
@@ -114,6 +138,15 @@ function referenceEvent(): DaemonEvent {
   };
 }
 
+// 【補足】モック daemon をインストールし、ファイル読み取り系 API を page.route() で横取りする共通準備関数。
+//   - /stat: ファイル種別とサイズを返す
+//   - /file/bytes: offset / maxBytes に従って bytes の一部を base64 で返す（分割読み取りの再現）。
+//     読まれたパスを byteReads に記録する
+//   - /file（テキスト読み取り）: バイナリは byte 読み取りを使うべきなので 400 を返し、textReads に記録する
+//     （テキスト API が呼ばれていないことを後で検証するための罠）
+//   - /session/*/attachments/*: 保存済み添付の実体を返し、attachmentReads に記録する
+//   - /session/*/attachments: 添付一覧として incoming.xlsx を返す
+// 戻り値の open() はセッション画面を開き、SSE 接続後に replayComplete を送って入力欄の表示まで待つ。
 async function install(
   page: Page,
   info: TestInfo,
@@ -197,6 +230,9 @@ async function install(
   return { open, byteReads, textReads, attachmentReads };
 }
 
+// 【補足】入力欄（CodeMirror エディタ）へ .xlsx を「貼り付け」たことを再現し、添付チップをクリックして
+// プレビューを開く。Playwright のプロセス（Node.js）とブラウザは別プロセスなので、Buffer は base64 文字列で
+// evaluate() に渡し、ブラウザ側で File / DataTransfer を組み立てて ClipboardEvent('paste') を発火させる。
 async function pasteWorkbook(
   page: Page,
   bytes: Buffer,
@@ -230,6 +266,16 @@ async function pasteWorkbook(
     .click();
 }
 
+// 【補足】メインのシナリオ。次を順に検証する:
+//   1. 画面を開いた時点ではプレビューモジュールも Worker も読み込まれていない（遅延読み込み）
+//   2. 成果物カードからプレビューを開くと、明示的な文字色・背景色が正しく描画される
+//      （ダークテーマでも黒文字セルは白背景にして読めるようにする）
+//   3. 数値書式・未計算数式・エラー値・結合セル（colspan=3）が正しく表示され、HTML 文字列は
+//      要素として解釈されない（<img> が生成されない = XSS にならない）
+//   4. 仮想スクロール: 末尾までスクロールすると先頭行（Revenue）が DOM から外れる
+//   5. シートタブの切り替え（クリック / 矢印キー）、空シート、範囲制限表示、選択タブの色
+//   6. Download で元のバイト列がそのまま保存される
+//   7. ユーザー吹き出しの @ファイル参照から開いた場合も byte 読み取り API だけが使われる
 test('previews artifact and @file with lazy Excel loading, formats and virtual scrolling', async ({
   page,
 }, info) => {
@@ -287,7 +333,9 @@ test('previews artifact and @file with lazy Excel loading, formats and virtual s
     'rgb(255, 255, 255)',
   );
   expect(modules.some((url) => url.includes('SpreadsheetPreview'))).toBe(true);
+  // 【補足】Worker が 1 つだけ生成されたことを確認する。
   // Worker creation is observable in both dev and the production inline build.
+  // Worker の生成は、開発サーバーでも本番のインライン化ビルドでも観測できる。
   expect(workers).toHaveLength(1);
   for (const value of [
     '¥1,234.50',
@@ -342,6 +390,8 @@ test('previews artifact and @file with lazy Excel loading, formats and virtual s
   ).toContainText('Second worksheet');
   await page.keyboard.press('ArrowLeft');
   await expect(table).toContainText('Revenue');
+  // 【補足】選択中タブの文字色が CSS 変数 --agent-blue-400 と一致するかを確かめる。CSS 変数の実際の値は
+  // テーマで変わるため、同じ変数を指定したダミー span を差し込んで計算後の色を取得し、期待値として使う。
   const selectedColors = await preview
     .getByRole('tab', { name: 'Quarterly', exact: true })
     .evaluate((element) => {
@@ -377,6 +427,14 @@ test('previews artifact and @file with lazy Excel loading, formats and virtual s
   expect(mock.textReads).toEqual([]);
 });
 
+// 【補足】2000 行 × 50 列の大きなシートで、仮想スクロール（表示範囲付近の行だけ DOM に描画する方式）が
+// 保たれることを検証する。主な確認点:
+//   - 描画される行（tr[data-index]）は常に 70 行未満
+//   - 改行を含むセル（B5）の行は高さが伸びる（100px 超）
+//   - 描画ウィンドウをまたぐ結合セル（B40:C140）もスクロール後に colspan=2 で表示される
+//   - 行番号列の幅は 56px が基本で、10 万行目の桁数やフォント拡大でも数字がはみ出さない
+//   - 以前の行数上限（5000 行付近）を超えた Long シートの J5001 も表示できる
+//   - シートを切り替えて戻るとスクロール位置が先頭に戻る
 test('keeps large worksheets virtual while scrolling through wrapped and merged cells', async ({
   page,
 }, info) => {
@@ -490,7 +548,9 @@ test('keeps large worksheets virtual while scrolling through wrapped and merged 
   await expect(lastRowNumber).toBeVisible();
   await preview.getByRole('table').evaluate((element) => {
     element.style.fontSize = '20px';
+    // 【補足】行番号セルの数字幅を意図的に広げ、セル内に収まるかを試す。
     // Stress digit width without changing the virtualizer's measured row height.
+    // 仮想スクローラーが計測した行の高さは変えずに、数字の幅だけに負荷をかける。
     element.style.lineHeight = '20px';
   });
   expect(
@@ -529,6 +589,9 @@ test('keeps large worksheets virtual while scrolling through wrapped and merged 
   expect(await scroll.evaluate((element) => element.scrollTop)).toBe(0);
 });
 
+// 【補足】60 枚のシートを持つブックで、シートタブが 50 枚ずつのグループに区切られることを検証する。
+// 「Next worksheets」で次のグループ（10 枚）へ移動し、End / Home / ArrowLeft キーでグループをまたいで
+// 最後・最初・前のシートへフォーカスと表示が移ることを確認する。
 test('bounds worksheet tabs and reaches the final sheet across groups', async ({
   page,
 }, info) => {
@@ -570,6 +633,9 @@ test('bounds worksheet tabs and reaches the final sheet across groups', async ({
   await expect(preview.getByRole('table')).toContainText('Content 49');
 });
 
+// 【補足】貼り付けた未送信の添付（ブラウザ内の Blob）は、daemon への読み取り要求なしにその場で
+// プレビューされることを検証する。さらに ZIP として壊れた .xlsx を貼り付けると、エラー（role=alert）を
+// 表示しつつ、元のバイト列はダウンロードできる（データを失わない）ことを確認する。
 test('@smoke previews incoming unsent Blob and leaves invalid workbook downloadable', async ({
   page,
 }, info) => {
@@ -594,6 +660,9 @@ test('@smoke previews incoming unsent Blob and leaves invalid workbook downloada
   );
 });
 
+// 【補足】送信済みでサーバーに保存された添付（resource）を、メッセージ内のファイルボタンと
+// 「Sources」（ターンの参照元一覧）の両方から開けること、ページを開き直しても添付 API から
+// 再取得してプレビューが復元されることを検証する。workspace のファイル API は使われないはず。
 test('opens persisted attachment from message and Sources, then restores it after reload', async ({
   page,
 }, info) => {
@@ -649,6 +718,11 @@ test('opens persisted attachment from message and Sources, then restores it afte
   expect(mock.textReads).toEqual([]);
 });
 
+// 【補足】解析コストが過大になる悪意ある／異常なブックを拒否できるかの検証。jszip で sheet1.xml を直接書き換え、
+//   - excessive merged area: A1:J10001 という巨大な結合範囲
+//   - out-of-grid column definitions: Excel の列上限を大きく超える列定義（max=4294967295）
+// を仕込む。プレビューは「too complex」のエラー表示となり、ダウンロードは元のまま可能で、
+// リロード後に再度開いてもクラッシュしないことを確認する。
 for (const kind of [
   'excessive merged area',
   'out-of-grid column definitions',
@@ -715,6 +789,9 @@ for (const kind of [
   });
 }
 
+// 【補足】XFD1（Excel の最終列）や C5000 のような「書式だけ付いた空セル」が離れた位置にあっても、
+// それに引きずられて表示範囲が膨らんだり範囲制限（status 表示）が出たりせず、実データ（2000 行 × 3 列 +
+// 行番号列で columnheader 4 つ）だけが過不足なく表示されることを検証する。
 test('retains all content when peripheral empty cells carry formatting', async ({
   page,
 }, info) => {
@@ -761,6 +838,11 @@ test('retains all content when peripheral empty cells carry formatting', async (
   });
 });
 
+// 【補足】埋め込み先ホストの CSP（Content-Security-Policy）の worker-src 指定によって Web Worker が
+// 禁止されている場合の挙動を検証する。セッションページのレスポンスヘッダーを書き換え、
+//   - 許可（'self' blob:）: プレビューが表示される
+//   - 禁止（'none'）: エラー表示となるがダウンロードは可能（フォールバック）
+// をそれぞれ確認する。
 for (const allowWorker of [false, true]) {
   test(`host worker policy ${allowWorker ? 'permits preview' : 'keeps download fallback'}`, async ({
     page,
@@ -788,7 +870,9 @@ for (const allowWorker of [false, true]) {
           response,
           headers: {
             ...response.headers(),
+            // 【補足】開発時と本番で Worker の読み込み元が違うため、許可時は 'self' と blob: の両方を指定する。
             // Vite dev serves a worker URL; production inlines the worker as a blob.
+            // Vite の開発サーバーは Worker を URL で配信し、本番ビルドは Worker を blob としてインライン化する。
             'content-security-policy': allowWorker
               ? "worker-src 'self' blob:"
               : "worker-src 'none'",
@@ -817,6 +901,9 @@ for (const allowWorker of [false, true]) {
   });
 }
 
+// 【補足】遅延読み込みするプレビューモジュール（SpreadsheetPreview の JS チャンク）の取得がネットワーク
+// エラーで失敗しても、成果物と貼り付け添付の両方がダウンロード可能なまま残ることを検証する。
+// モジュール読み込み失敗時はファイル本体の読み取り（byteReads）も行われないことを確認する。
 test('keeps artifact and incoming Blob downloadable when the lazy preview module fails', async ({
   page,
 }, info) => {

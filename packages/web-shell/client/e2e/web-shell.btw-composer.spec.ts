@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: デスクトップでの「サイド質問（/btw）」入力と回答表示の E2E テスト。
+// /btw はメインのタスクを止めずに横から質問し、メインの会話履歴に入らない別枠（data-web-shell-btw-content）に
+// 答えを表示する機能。デーモンが 'session_btw_stream' に対応していれば SSE 形式の
+// POST .../btw/stream を使い、未対応で 'session_btw' だけなら旧来の JSON 形式 POST .../btw を使う。
+// ストリームは途中で切れても同じ requestId と resume: true で再接続して続きを受け取る（再開）。
+// 検証内容: ＋メニューからの下書き準備、添付ファイルがあるときの無効化、途中回答の表示と再開、
+// 旧形式へのフォールバック条件、自動スクロールの追従/一時停止、エラー表示、Escape での取り消し。
+// モバイル版は web-shell.btw-composer.mobile.spec.ts。
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import {
   createWebShellDaemonScenario,
@@ -5,9 +13,12 @@ import {
   replayCompleteEvent,
 } from './utils/mockDaemon';
 
+// 【補足】入力欄（CodeMirror エディターの編集領域）のセレクターと、モックが返す既定の /btw 回答。
 const EDITOR = '[data-web-shell-composer-surface] .cm-content';
 const ANSWER = 'This side answer stays outside the main conversation.';
 
+// 【補足】セッションを開いて入力可能になるまで待つ共通準備。streaming=false のときは capability から
+// 'session_btw_stream' を外して 'session_btw' を足し、ストリーミング未対応の古いデーモンを再現する。
 async function openSession(page: Page, testInfo: TestInfo, streaming = true) {
   const scenario = createWebShellDaemonScenario({ btwAnswer: ANSWER });
   if (!streaming) {
@@ -28,6 +39,11 @@ async function openSession(page: Page, testInfo: TestInfo, streaming = true) {
   return daemon;
 }
 
+// 【補足】メインタスクが待機中（idle）と実行中（running）の両方で:
+// 1. ＋メニューの「Ask a side question」を押すと入力が `/btw <質問>` に整形され（実行中のケースでは
+//    大文字の /BTW も小文字に正規化）、この時点では POST が 1 件も増えない
+// 2. Enter で /btw/stream に質問が送られ答えが表示される。旧形式 /btw・キャンセル・保留プロンプト登録は送らない
+// 3. 答えはメインの会話一覧に入らず、実行中のメインタスク（esc to cancel 表示）は止まらない
 for (const busy of [false, true]) {
   test(`prepares and submits a BTW question while main task is ${busy ? 'running' : 'idle'}`, async ({
     page,
@@ -97,6 +113,8 @@ for (const busy of [false, true]) {
 test('prepares empty drafts and preserves an existing BTW prefix', async ({
   page,
 }, testInfo) => {
+  // 【補足】空の下書きでは `/btw ` だけを入れて続けて入力できる状態にし、既に /btw が付いた下書きでは
+  // 二重に付けない。どちらも送信はしない。
   const daemon = await openSession(page, testInfo);
   const editor = page.locator(EDITOR);
   for (const [draft, expected] of [
@@ -119,6 +137,8 @@ test('prepares empty drafts and preserves an existing BTW prefix', async ({
 test('disables the BTW entry with an explanation while a file is attached', async ({
   page,
 }, testInfo) => {
+  // 【補足】サイド質問は添付ファイルを扱えないため、ファイルを添付中はメニュー項目を無効化
+  // （aria-disabled）し「Remove attachments」と理由を表示する。下書きと添付は消さない。
   const daemon = await openSession(page, testInfo);
   const composer = page.locator('[data-web-shell-composer]');
   await page.locator(EDITOR).fill('Keep this draft and attachment');
@@ -152,6 +172,9 @@ test('shows a partial BTW answer and replaces it with the resumed snapshot', asy
     requestId: string;
     resume?: boolean;
   }> = [];
+  // 【補足】/btw/stream をモック: 1 回目は途中の回答（type: 'answer'）だけ返して終わり、
+  // クライアントの再開要求（2 回目）は finish() が呼ばれるまで保留してから完了（type: 'done'）を返す。
+  // 応答は SSE 形式（`data: <JSON>\n\n`）のテキストで返している。
   let finish: (() => void) | undefined;
   const resumed = new Promise<void>((resolve) => {
     finish = resolve;
@@ -187,6 +210,8 @@ test('shows a partial BTW answer and replaces it with the resumed snapshot', asy
     animations: 'disabled',
     path: testInfo.outputPath('btw-partial-answer.png'),
   });
+  // 【補足】再開要求は 1 回目と同じ質問・requestId に resume: true を付けただけの内容であること。
+  // 完了後は途中回答が完成版のスナップショットに置き換わり（重複表示しない）、メイン会話には入らない。
   await expect.poll(() => requests.length).toBe(2);
   expect(requests[1]).toEqual({ ...requests[0], resume: true });
   finish?.();
@@ -209,6 +234,7 @@ test('shows a partial BTW answer and replaces it with the resumed snapshot', asy
 test('uses legacy JSON when streaming BTW is not advertised', async ({
   page,
 }, testInfo) => {
+  // 【補足】デーモンがストリーミングを提供しない場合は、旧形式の JSON API（.../btw）を 1 回だけ使う。
   const daemon = await openSession(page, testInfo, false);
   await page.locator(EDITOR).fill('/btw Explain this');
   await page.locator(EDITOR).press('Enter');
@@ -224,6 +250,9 @@ test('uses legacy JSON when streaming BTW is not advertised', async ({
 test('does not retry legacy JSON after an advertised streaming failure', async ({
   page,
 }, testInfo) => {
+  // 【補足】ストリーミング対応と申告されているのに /btw/stream が失敗（404）した場合、旧形式に
+  // 勝手に再送せずエラー（Side question failed）を表示する。同じ質問の二重実行を防ぐため。
+  // page.on('request') でブラウザが送った全リクエストを監視して回数を数える。
   await openSession(page, testInfo);
   const paths: string[] = [];
   page.on('request', (request) => {
@@ -248,6 +277,16 @@ test('does not retry legacy JSON after an advertised streaming failure', async (
 test('follows BTW output until scrolled up, resumes at bottom, and resets for a new question', async ({
   page,
 }, testInfo) => {
+  // 【補足】サイド回答欄の自動スクロール（末尾追従）を検証する。モックの動き:
+  // - 'Long question' は 1 回目に 40 行を返し、その後の再開要求（2〜4 回目）はゲート gates[0..2] が
+  //   release されるまで保留し、それぞれ 60 / 80 / 100 行を返す（4 回目で done）。
+  // - 'New long question' は 1 回で 40 行・done を返す。
+  // 確認する挙動:
+  // 1. 最初は末尾に追従（下端までの隙間 gap < 3px）
+  // 2. ユーザーが上にスクロールしたら、新しい行が届いてもスクロール位置を保つ（追従を一時停止）
+  // 3. 末尾までスクロールし直すと追従を再開する
+  // 4. 再開要求はすべて最初と同じ requestId と resume: true で送られる
+  // 5. 新しい質問を送ると追従状態がリセットされ、新しい requestId で末尾に追従する
   await openSession(page, testInfo);
   const answer = (rows: number) =>
     Array.from(
@@ -293,6 +332,7 @@ test('follows BTW output until scrolled up, resumes at bottom, and resets for a 
   await page.locator(EDITOR).fill('/btw Long question');
   await page.locator(EDITOR).press('Enter');
   const viewport = page.locator('[data-web-shell-btw-content]');
+  // 【補足】回答欄のスクロール位置（top）と、下端までの残り距離（gap）を測る。
   const metrics = () =>
     viewport.evaluate((element) => ({
       top: element.scrollTop,
@@ -358,6 +398,9 @@ test('follows BTW output until scrolled up, resumes at bottom, and resets for a 
 test('keeps a partial BTW answer and shows the terminal stream error', async ({
   page,
 }, testInfo) => {
+  // 【補足】途中まで回答を受け取った後、再開要求が最終的なエラー（btw_timeout）で終わった場合、
+  // 受け取り済みの途中回答は消さずに残し、エラーメッセージと閉じ方の案内を表示する。
+  // 旧形式 /btw への再送もしない。
   const daemon = await openSession(page, testInfo);
   let finish: (() => void) | undefined;
   const failure = new Promise<void>((resolve) => {
@@ -420,6 +463,10 @@ test('keeps a partial BTW answer and shows the terminal stream error', async ({
 test('cancels the pending BTW stream with Escape without cancelling the main task', async ({
   page,
 }, testInfo) => {
+  // 【補足】メインタスク実行中にサイド質問を送り、回答待ちの間に Escape を押すと、
+  // DELETE .../btw/stream/<requestId> でサイド質問だけが取り消され回答欄が閉じる。
+  // メインタスクは実行中のまま（キャンセル API は呼ばれない）であることを確認する。
+  // Escape は通常メインタスクのキャンセルにも使われるため、どちらに効くかの優先順位を担保するテスト。
   const daemon = await openSession(page, testInfo);
   await page.locator(EDITOR).fill('Continue the main task');
   await page.locator(EDITOR).press('Enter');

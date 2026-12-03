@@ -6,6 +6,17 @@ import {
   replayCompleteEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 入力欄（composer）まわりの「コンテキスト使用率」表示と、その詳細表示の
+// レイアウト・配色・キーボード操作を、ライト/ダークの両テーマで通しで検証する長い E2E テスト。
+// 検証する主な対象:
+// - 入力欄の枠線色: 入力欄内のボタン（モード/モデル/追加メニュー）にフォーカスがある間は強調色になる。
+// - ツールバー右側の使用率リング（[data-web-shell-context-usage]）と「60.0%」表示。狭い幅では % 表示を隠す。
+// - リングのツールチップ（ポップオーバー）、`/context` コマンドでトランスクリプトに出る詳細カード、
+//   右パネルに開く詳細パネル（カテゴリごとに折りたたみ可能）。
+// - 使用率が 61% で warning、81% 以上で error の色に変わること。100% 超は「>100%」と表示すること。
+// 使用率はデーモンからのメッセージに付く _meta.usage.inputTokens と、モデルの contextLimit（100,000）から
+// クライアント側で計算される。/context-usage API はツールチップ表示では呼ばれず、`/context` 実行時だけ呼ばれる。
+
 for (const theme of ['light', 'dark']) {
   test(`@smoke context details stay readable and keyboard accessible in ${theme}`, async ({
     page,
@@ -60,6 +71,8 @@ for (const theme of ['light', 'dark']) {
         isEstimated: true,
       },
     };
+    // 【補足】/session/:id/context-usage への要求を横取りし、?detail=true だったかどうかを記録する。
+    // 後で「ツールチップやホバーでは API を呼ばない（[]）」「/context detail で 1 回だけ detail=true で呼ぶ」を確認する。
     const contextRequests: boolean[] = [];
     await page.route(/\/session\/[^/]+\/context-usage(?:\?|$)/, (route) => {
       const detail =
@@ -75,6 +88,7 @@ for (const theme of ['light', 'dark']) {
       replayCompleteEvent({ sessionId: scenario.sessionId }),
     );
     await expect(page.getByText('Loading...')).toHaveCount(0);
+    // 【補足】空のアシスタントメッセージ片に usage.inputTokens=60,000 を載せて送り、使用率を 60% にする。
     await daemon.sendEvent({
       id: 20,
       v: 1,
@@ -93,6 +107,11 @@ for (const theme of ['light', 'dark']) {
       theme === 'dark' ? 'rgb(74, 158, 255)' : 'rgb(11, 102, 195)';
     const restingColor =
       theme === 'dark' ? 'rgb(42, 45, 52)' : 'rgb(212, 215, 226)';
+    // 【補足】入力欄の枠線色の検証:
+    // 1. どこにもフォーカスが無いときは通常色（restingColor）。
+    // 2. モード/モデル/追加メニューの各ボタンにフォーカスすると強調色（focusColor）。
+    //    Enter でメニューを開き（aria-expanded=true）、Escape で閉じてもボタンにフォーカスが戻り、強調色のまま。
+    // `as HTMLElement | null` は型アサーション。document.activeElement は Element 型なので blur() を呼ぶために絞っている。
     await page.evaluate(() =>
       (document.activeElement as HTMLElement | null)?.blur(),
     );
@@ -116,6 +135,9 @@ for (const theme of ['light', 'dark']) {
       (document.activeElement as HTMLElement | null)?.blur(),
     );
     await expect(composer).toHaveCSS('border-top-color', restingColor);
+    // 【補足】'@' を入力するとファイル参照（@ メンション）パネルが開く。パネル内の検索欄にフォーカスが移り、
+    // フォーカスが入力欄（surface）の外に出ても、パネルは入力欄の一部とみなして枠線は強調色のままにする。
+    // 入力を全消去するとパネルが閉じ、フォーカスを外すと通常色に戻る。
     const editor = surface.locator('.cm-content[contenteditable="true"]');
     await editor.focus();
     await page.keyboard.insertText('@');
@@ -147,6 +169,9 @@ for (const theme of ['light', 'dark']) {
       theme === 'dark' ? 'rgb(252, 129, 129)' : 'rgb(192, 54, 44)';
     await expect(percentage).toBeVisible();
     await expect(percentage).toHaveCSS('color', secondaryColor);
+    // 【補足】入力欄の幅を 520px / 521px に強制して境界値を検証する。520px 以下では「60.0%」を隠し、
+    // 521px では表示する。どちらの幅でも送信ボタンが入力欄からはみ出さず、ツールバー左側が横スクロールせず、
+    // モデルボタンの中心が他の要素に覆われていない（elementFromPoint で最前面の要素を確認）こと。
     for (const width of [520, 521]) {
       await surface.evaluate((element, width) => {
         (element as HTMLElement).style.width = `${width}px`;
@@ -183,6 +208,8 @@ for (const theme of ['light', 'dark']) {
         )
         .toBe(true);
     }
+    // 【補足】850px まで広げると「Ultra wide」（超ワイド表示切替）ボタンが現れても、ツールバーがはみ出さないこと。
+    // その後、ビューポート 500px では % 表示を隠すがリング自体は残り、aria-label で使用率を読み上げられること。
     await surface.evaluate((element) => {
       (element as HTMLElement).style.width = '850px';
     });
@@ -209,6 +236,11 @@ for (const theme of ['light', 'dark']) {
     ).toBeInViewport();
     await page.setViewportSize({ width: 1440, height: 900 });
     await expect(percentage).toBeVisible();
+    // 【補足】リングのツールチップ（ポップオーバー）の検証:
+    // - Tab キーでリングにフォーカスするとツールチップが開き、Escape で閉じる（キーボードだけで操作できる）。
+    // - ホバーでも開き、使用量/上限/残り（Remaining）の 3 項目（dt 要素）を表示する。
+    // - メインの入力欄には詳細パネルがあるので、「会話に内訳を表示」ではなく「View details」ボタンを出す。
+    // - ここまで /context-usage API は一度も呼ばれていない（contextRequests が空）。
     const tooltip = page.locator('[data-web-shell-context-popover]');
     await page.getByRole('button', { name: 'Ultra wide', exact: true }).focus();
     await page.keyboard.press('Tab');
@@ -230,6 +262,8 @@ for (const theme of ['light', 'dark']) {
     }
     // The main composer has a details panel, so the popover points at that
     // instead of advertising a transcript snapshot.
+    // （訳）メインの入力欄には詳細パネルがあるため、ポップオーバーはトランスクリプトへのスナップショット表示を
+    // 案内するのではなく、そのパネルへ誘導する。
     await expect(tooltip).not.toContainText(
       'Click to view the breakdown in the conversation.',
     );
@@ -249,6 +283,13 @@ for (const theme of ['light', 'dark']) {
     // The transcript detail card is still reachable, through the command. It is
     // produced before the panel is ever opened, so the overflow checks below
     // measure a chat column that is not mid-transition.
+    //
+    // 日本語
+    // トランスクリプト上の詳細カードは、コマンド経由で引き続き表示できる。パネルを一度も開く前に生成するので、
+    // 以降のはみ出し検査は、レイアウトが遷移途中ではないチャット列で測定できる。
+    // 【補足】`/context detail` は API を detail=true で 1 回呼び（contextRequests が [true]）、カードを 1 枚出す。
+    // カードでは合計表示、5 つのカテゴリ（details 要素）が開いた状態、アクセシブルネーム、長い MCP ツール名の色、
+    // メーター（使用率バー）の塗り幅が 60% であること、幅 1440/700/390px で横にはみ出さないことを確認する。
     await editor.fill('/context detail');
     await page
       .getByRole('button', { name: 'Send message', exact: true })
@@ -301,6 +342,11 @@ for (const theme of ['light', 'dark']) {
       .getByRole('button', { name: 'Context Usage', exact: true })
       .click();
 
+    // 【補足】ここからは右パネルに開く詳細パネルの検証:
+    // - 折りたたみ可能なカテゴリ（Built-in tools）と単純なカテゴリ（System prompt）のラベルの x 座標が揃う。
+    // - summary にフォーカスして Enter で展開、Space で折りたたみ（キーボード操作）。項目はトークン数の多い順。
+    // - 全カテゴリを展開すると長い MCP ツール名やスキルの「body loaded」が見える。
+    // - パネル幅 280/360/480px でも横にはみ出さず、各行の名前と値が重ならずに同じ高さに並ぶ。
     const panel = page.locator('[class*="panel"][aria-busy]');
     await expect(panel).toContainText('60.0k (60.0%)');
     await panel.locator('details > summary').first().click();
@@ -376,6 +422,10 @@ for (const theme of ['light', 'dark']) {
     });
     await page.getByRole('button', { name: 'Toggle right panel' }).click();
     await expect(panel).toBeHidden();
+    // 【補足】使用量を 61k（warning）、81k（error）、120k（error、上限超過）に変えて、リングの data-level と色、
+    // ツールチップ内の色、`/context` で出るカードの % 表示と色を確認する。
+    // status オブジェクトを書き換えているのは、page.route() のハンドラーが毎回この status を返すため。
+    // 120k（上限 100k 超え）では「Used」行が '120.0k (>100%)' と赤字・右寄せで表示されること。
     for (const [tokens, level, color] of [
       [
         61_000,
@@ -416,6 +466,8 @@ for (const theme of ['light', 'dark']) {
       );
       // The ring opens the panel instead of posting a card, so the transcript
       // reading under test comes from the slash command.
+      // （訳）リングをクリックするとカードを投稿するのではなくパネルが開くので、
+      // ここで検証するトランスクリプト上の表示はスラッシュコマンドから生成する。
       await editor.fill('/context');
       await page
         .getByRole('button', { name: 'Send message', exact: true })

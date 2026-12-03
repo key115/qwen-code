@@ -19,6 +19,13 @@
 //! 成功と報告されていた。ウィンドウの原点がなければローカル座標に加算できないので、
 //! 安全に代用できる値はない。対象が見つからない場合や古い場合は拒否する。
 
+// 【補足】このファイルの役割（読み方のガイド）:
+// スクリーンショット上のピクセル座標（AI が画像を見て指定する座標）を、マウスイベントを送るための
+// 画面座標（論理ポイント）に変換する共通処理。主な呼び出し元は resolve_or_refuse を使う click 系・drag・scroll の
+// 各ツール、validate_capture_frame / error_structured を使う tools/get_window_state.rs と pip/mod.rs。
+// 具体例: ウィンドウ原点 (100, 580)、Retina（scale=2.0）のとき、画像上の (60, 80) は
+//   ローカル座標 (30, 40) ポイント → 画面座標 (130, 620) になる。
+// 原点や倍率が確かめられない場合は「推測で変換して誤クリックする」より「拒否する」方を選ぶ設計。
 use cua_driver_core::protocol::ToolResult;
 
 use crate::windows::WindowBounds;
@@ -113,6 +120,9 @@ pub fn validate_capture_frame(
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return Err(PxFrameError::WindowNotFound { window_id });
     }
+    // 【補足】判定手順: 横・縦それぞれの比率を求め、1.0 と 2.0 のうち近い方を候補にする。
+    // 横と縦の比率差、および候補との差がどちらも 0.03 以内（丸め誤差の範囲）なら整合とみなす。
+    // 例: 境界 500×500 に対して画像 1000×1000 → 2.0、250×250 → 0.5 なので不整合（FrameMismatch）。
     let scale_x = capture_px_w as f64 / bounds.width;
     let scale_y = capture_px_h as f64 / bounds.height;
     let nearest = if (scale_x - 1.0).abs() <= (scale_x - 2.0).abs() {
@@ -171,6 +181,8 @@ pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameE
 /// The shared refusal for a pixel action whose window cannot be framed.
 ///
 /// ピクセル操作で対象ウィンドウのフレームを特定できなかった場合に使う共通の拒否応答。
+// 【補足】エラーメッセージには「次に何をすべきか」（list_windows → get_window_state で取り直す）を含める。
+// AI エージェントがこのメッセージを読んで自律的に回復できるようにするため。
 pub fn refusal(error: &PxFrameError) -> ToolResult {
     match error {
         PxFrameError::WindowNotFound { window_id } => ToolResult::error(format!(
@@ -257,6 +269,8 @@ pub fn error_structured(error: &PxFrameError) -> serde_json::Value {
 ///
 /// 非同期処理の外でフレームを解決する。タスク自体のエラーも操作を
 /// 拒否する結果も、呼び出し元がそのまま返せる `ToolResult` に変換する。
+// 【補足】ウィンドウ列挙と画像取得はブロッキング処理なので spawn_blocking で別スレッドに逃がす。
+// 戻り値 Err の ToolResult は、呼び出し側のツールが `return` でそのまま MCP クライアントへ返せる形になっている。
 pub async fn resolve_or_refuse(window_id: u32) -> Result<WindowPxFrame, ToolResult> {
     match tokio::task::spawn_blocking(move || resolve_window_px_frame(window_id)).await {
         Ok(Ok(frame)) => Ok(frame),
@@ -269,8 +283,11 @@ pub async fn resolve_or_refuse(window_id: u32) -> Result<WindowPxFrame, ToolResu
 
 #[cfg(test)]
 mod tests {
+    // 【補足】テスト: 座標変換の計算、キャプチャ倍率の判定（1x/2x/不整合/0 除算回避）、
+    // および #2237 の再発防止（ウィンドウが無いときは拒否すること）を検証する。
     use super::*;
 
+    // 【補足】テスト用のウィンドウフレーム（原点 (100, 580)、500×500 ポイント）を作るヘルパー。
     fn frame(scale: f64) -> WindowPxFrame {
         WindowPxFrame {
             bounds: WindowBounds {
@@ -283,6 +300,7 @@ mod tests {
         }
     }
 
+    // 【補足】等倍（非 Retina）では画像座標がそのままローカル座標になり、原点を足すと画面座標になることを確認。
     #[test]
     fn resolves_1x_window_local_to_screen() {
         let (sx, sy, lx, ly) = frame(1.0).to_screen(30.0, 40.0);
@@ -299,12 +317,14 @@ mod tests {
         assert_eq!((lx, ly), (30.0, 40.0));
     }
 
+    // 【補足】境界の 2 倍の寸法の画像なら倍率 2.0（Retina）と判定されることを確認。
     #[test]
     fn backing_scale_detects_retina_capture() {
         let b = frame(1.0).bounds;
         assert_eq!(validate_capture_frame(11, &b, 1000, 1000).unwrap(), 2.0);
     }
 
+    // 【補足】境界と同じ寸法の画像なら倍率 1.0 と判定されることを確認。
     #[test]
     fn backing_scale_is_one_for_point_sized_capture() {
         let b = frame(1.0).bounds;
@@ -323,6 +343,7 @@ mod tests {
         );
     }
 
+    // 【補足】境界より小さい画像（倍率 0.5）は 1x/2x のどちらでもないので不整合として拒否されることを確認。
     #[test]
     fn capture_narrower_than_bounds_is_a_mismatch() {
         let b = frame(1.0).bounds;
@@ -332,6 +353,8 @@ mod tests {
         ));
     }
 
+    // 【補足】#2237 の実例: 親ウィンドウの画像（1920×960）とパネルの境界（880×448）を組み合わせると
+    // 約 2.18 倍という「それらしいが誤った」比率になる。これを 2x と丸めずに不整合として拒否することを確認。
     #[test]
     fn parent_capture_cannot_masquerade_as_a_panel_scale() {
         let bounds = WindowBounds {

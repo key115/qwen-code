@@ -28,10 +28,25 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: LocalProcessRuntimeProvisioner の「同時起動数の上限」（起動ハンドシェイク中の
+// ワーカーは最大 16）を、実際の node 子プロセスを使って検証する。上限を超えた起動要求は、プロセスを作る前に
+// 503 runtime_local_capacity（再試行可能）で拒否されなければならない（無制限に子プロセスを作ると
+// ホストのリソースを使い果たすため）。
+// テスト用ワーカー（waiting-worker.mjs）は標準入力から boot 文書を受け取り、<leaseId>.pid ファイルに自分の PID を
+// 書いて（tmp に書いて rename するので、読み手が書きかけを見ない）ready を出さずに待ち続ける。
+// これにより「起動ハンドシェイク中」の状態を意図的に作り出している。
 class LocalProcessRuntimeCapacityTest {
     @TempDir
     Path directory;
 
+    // 【補足】手順:
+    // 1. 16 個の起動を始め、16 個のワーカーが PID ファイルを書くまで待つ
+    // 2. 17 個目（overflow）は容量エラーで、PID ファイルも作られない（起動前に拒否）
+    // 3. 1 個目の CompletableFuture を cancel してもワーカーは生きており、枠は解放されない
+    //    （呼び出し側が待つのをやめただけで、プロセスは実在するため）
+    // 4. 2 個目のワーカーを強制終了すると、その起動は容量以外の理由で失敗し、枠が 1 つ空く
+    // 5. 空いた枠で overflow の起動が受け付けられ（Awaitility で受付まで再試行）、ハンドシェイク待ちに入る
+    // 6. 最後に、すべてのワーカープロセスが終了していることを確認する（close による後片付け）
     @Test
     void refusesExcessStartupWithoutSpawningAndKeepsCancelledStartupCounted() throws Exception {
         LocalProcessRuntimeProvisionerTest.requireNode();
@@ -102,6 +117,7 @@ class LocalProcessRuntimeCapacityTest {
         }
     }
 
+    // 【補足】PID ファイルの数＝起動済みワーカーの数。marker / worker は seed（leaseId）に対応する PID ファイル・プロセスを返す。
     private long workerCount() throws Exception {
         try (var files = Files.list(directory)) {
             return files.filter(path -> path.toString().endsWith(".pid")).count();
@@ -116,6 +132,7 @@ class LocalProcessRuntimeCapacityTest {
         return ProcessHandle.of(Long.parseLong(Files.readString(marker(seed)))).orElseThrow();
     }
 
+    // 【補足】容量エラー（503 runtime_local_capacity・再試行可能）であることを確認する。
     private static void assertCapacity(CompletionStage<?> stage) {
         RuntimeBrokerException failure = failure(stage);
         assertEquals(503, failure.getStatusCode());

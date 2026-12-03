@@ -12,6 +12,17 @@ import { DiscoveredMCPTool } from './mcp-tool.js';
 import { ToolRegistry } from '../../tools/tool-registry.js';
 import { Kind } from '../../tools/tools.js';
 
+// 【補足】このファイルの役割: MCP ツールを「別名（exposedName）」で LLM に見せる拡張機能と、
+// ToolRegistry（tools/tool-registry.ts、LLM に渡すツール一覧の管理）との相互作用を検証する。
+// 通常 MCP ツールは `mcp__<server>__<tool>` という名前で登録されるが、IDE 連携などでは
+// 'Read' のような短い名前で LLM に公開したい場合がある。そのとき次の点が問題になる:
+//   - 正規名（canonical name）での権限ルール・識別は維持されるか
+//   - 同名の組み込みツール（built-in）や他の MCP ツールと衝突したらどちらを優先するか
+//   - 除外設定（excludeTools）が名前の取り違えで誤適用されないか
+
+// 【補足】ToolRegistry が参照する Config のメソッドだけを持つ簡易モック。
+// excluded は除外（deny）するツール名の一覧。mcpDiagnostics で警告・エラーの報告内容を検証できるようにしている。
+
 function createConfig(
   excluded: string[] = [],
 ): Config & { mcpDiagnostics: ReturnType<typeof vi.fn> } {
@@ -26,6 +37,9 @@ function createConfig(
   } as unknown as Config & { mcpDiagnostics: ReturnType<typeof vi.fn> };
 }
 
+// 【補足】DiscoveredMCPTool を作るヘルパー。コンストラクタ引数が多いので、テストに関係する
+// 最後の拡張オプション { exposedName（LLM に見せる別名）, alwaysLoad（遅延読み込みせず常に一覧に載せる） } と
+// サーバー名・元のツール名だけを変えられるようにしている。
 function createMcpTool(
   exposedName?: string,
   alwaysLoad?: boolean,
@@ -50,6 +64,7 @@ function createMcpTool(
   );
 }
 
+// 【補足】衝突確認用のダミー組み込みツール 'Read'。実行はされない前提なので execute は例外を投げる。
 const ReadTool = defineDeclarativeTool<Record<string, never>, never, Config>({
   name: 'Read',
   displayName: 'Read',
@@ -62,6 +77,7 @@ const ReadTool = defineDeclarativeTool<Record<string, never>, never, Config>({
 });
 
 describe('MCP tool model-surface extension', () => {
+  // 【補足】別名を設定しない場合は従来どおり `mcp__ide__read_file` で公開され、alwaysLoad も false のまま。
   it('keeps normal MCP naming unchanged when no override is configured', () => {
     const registry = new ToolRegistry(createConfig(), true);
     const tool = createMcpTool();
@@ -75,6 +91,8 @@ describe('MCP tool model-surface extension', () => {
     );
   });
 
+  // 【補足】組み込みツール 'Read' を除外する設定が、たまたま元の名前が 'Read' の MCP ツールまで
+  // 消してしまわないことを確認（MCP ツールの識別は `mcp__ide__Read` という正規名で行う）。
   it('does not apply a built-in deny rule to an MCP tool with the same raw name', () => {
     const registry = new ToolRegistry(createConfig(['Read']), true);
     const mcp = createMcpTool(undefined, undefined, 'ide', 'Read');
@@ -86,6 +104,7 @@ describe('MCP tool model-surface extension', () => {
     ]);
   });
 
+  // 【補足】逆に、正規名 `mcp__ide__Read` を指定した除外設定はきちんと効くことを確認。
   it('still applies a deny rule that uses the canonical MCP name', () => {
     const registry = new ToolRegistry(createConfig(['mcp__ide__Read']), true);
     const mcp = createMcpTool(undefined, undefined, 'ide', 'Read');
@@ -95,6 +114,9 @@ describe('MCP tool model-surface extension', () => {
     expect(registry.getFunctionDeclarations()).toEqual([]);
   });
 
+  // 【補足】別名 'Read' を設定すると、LLM に渡す関数宣言の名前は 'Read' になるが、
+  // tool.name（正規名）は変わらず、レジストリからは別名・正規名どちらでも引ける。
+  // build() で作った呼び出しオブジェクトの _toolName は 'Read'（LLM が呼んだ名前）になる。
   it('exposes an alias while preserving canonical identity and invocation', () => {
     const registry = new ToolRegistry(createConfig(), true);
     const tool = createMcpTool('Read', true);
@@ -109,6 +131,8 @@ describe('MCP tool model-surface extension', () => {
     expect((tool.build({}) as { _toolName?: string })._toolName).toBe('Read');
   });
 
+  // 【補足】既に組み込みの 'Read' が登録済みなら、後から来た MCP の別名 'Read' は採用されず、
+  // MCP ツール自体も隠される。衝突は警告（warning）として診断に報告される。
   it('does not overwrite an active tool with the same exposed name', () => {
     const config = createConfig();
     const registry = new ToolRegistry(config, true);
@@ -130,6 +154,7 @@ describe('MCP tool model-surface extension', () => {
     );
   });
 
+  // 【補足】登録順が逆（MCP が先、組み込みが後）でも組み込みツールが優先されることを確認。
   it('hides the MCP alias when a conflicting built-in registers later', () => {
     const config = createConfig();
     const registry = new ToolRegistry(config, true);
@@ -145,6 +170,7 @@ describe('MCP tool model-surface extension', () => {
     ]);
   });
 
+  // 【補足】組み込みの 'Read' が除外設定で無効化されているなら、MCP ツールが別名 'Read' を使える。
   it('uses the MCP alias when the conflicting built-in tool is disabled', () => {
     const config = createConfig(['Read']);
     const registry = new ToolRegistry(config, true);
@@ -159,6 +185,8 @@ describe('MCP tool model-surface extension', () => {
     ]);
   });
 
+  // 【補足】2 つの MCP サーバーが同じ別名を名乗った場合は、どちらを使うべきか決められないので両方隠し、
+  // エラーとして報告する。片方が登録解除されたら、残った方がその別名で使えるようになる（昇格）。
   it('hides duplicate MCP aliases and promotes the remaining tool on removal', () => {
     const config = createConfig();
     const registry = new ToolRegistry(config, true);

@@ -15,6 +15,15 @@
 //! 同じ PID 内でキーボードの入力先になり得る別のトップレベル AX 要素、指定要素の祖先を
 //! 確認する。読み取りには上限を設け、確認できない情報があればその経路を許可しない。
 
+// 【補足】このファイルの役割: 「ユーザーの前面操作を奪わずに、背後のウィンドウへ入力（キー・クリック・
+// 値の設定）を送ってよいか」を判断するための事実（BackgroundTargetFacts）を、操作の直前に集める。
+// 判断そのものは cua-driver-core の background_input::decide_background_input() が行い、
+// ここは macOS の AX / WindowServer から事実を読むだけ（判断と観測の分離）。
+// 主な呼び出し元: tools/mod.rs（各ツールの共通前処理）、input/skylight.rs（キー送信前の検証）、
+// tools/paste.rs・select_text.rs・hotkey.rs・drag.rs。
+// 原則は fail closed（確認できないことは「安全でない」とみなす）。誤ったウィンドウへ文字を
+// 打ち込むことは、操作を拒否するよりはるかに害が大きいため。
+
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::background_input::{
     BackgroundTargetFacts, ElementAncestry, WindowServerOwnership,
@@ -57,6 +66,13 @@ const MAX_ANCESTRY_DEPTH: usize = 40;
 ///
 /// 呼び出し中、`element` は有効な `AXUIElementRef` でなければならない。
 pub unsafe fn element_window_id(element: AXUIElementRef) -> Option<u32> {
+    // 【補足】手順:
+    // 1. element から AXParent を最大 40 階層たどり、AXWindow / AXSheet に着いたらその ID を返す
+    //    （AXApplication に着いた・ロール不明なら打ち切り）
+    // 2. 見つからなければ非公開 API の _AXUIElementGetWindow で直接ウィンドウ ID を聞く
+    // 3. それも駄目なら AXWindow 属性からウィンドウを取得して ID を得る
+    // owned は「current が自分で参照を保持した要素か」を表す。最初の element は呼び出し元の所有なので
+    // 解放してはいけない、という区別のためのフラグ。
     let _ = AXUIElementSetMessagingTimeout(element, 0.1);
     let mut current: AXUIElementRef = element;
     let mut owned = false;
@@ -99,6 +115,11 @@ pub unsafe fn element_window_id(element: AXUIElementRef) -> Option<u32> {
     window_id
 }
 
+// 【補足】element が「対象アプリのメニュー（メニューバー項目・メニュー項目・メニュー）」であり、
+// かつ対象ウィンドウがフォーカス中であるかを判定する。メニューはウィンドウの子孫ではないので、
+// ウィンドウ所属の判定（element_window_id）では証明できない。そこで次のどちらかで所属を確認する:
+// 1. menu.rs が追跡している「今開いているポップアップメニュー」の内側にある
+// 2. AXParent をたどるとアプリのメニューバー（AXMenuBar）に到達する
 unsafe fn is_app_menu(
     element: AXUIElementRef,
     app: AXUIElementRef,
@@ -192,6 +213,11 @@ pub unsafe fn focused_element_in_window(pid: i32, window_id: u32) -> Option<AXUI
 /// Resolve a ViewBridge keyboard receiver without changing the logical window target.
 ///
 /// 論理的な対象ウィンドウを維持したまま、ViewBridge のキーボード入力先を特定する。
+// 【補足】キー入力を実際に受け取るプロセスの PID を返す。通常は対象アプリの PID そのものだが、
+// 「開く」「保存」パネルなどは ViewBridge という仕組みで別プロセス（補助プロセス）が描画・入力処理を
+// 担当しているため、キーイベントはそちらの PID に送る必要がある。
+// 厳しい条件（フォーカス中・同一ウィンドウ・同一要素・補助プロセスとして稼働中）をすべて満たすときだけ
+// 補助プロセスの PID を返し、条件が崩れた場合はエラーにする。呼び出し元: tools/hotkey.rs。
 pub(crate) unsafe fn keyboard_recipient_pid(
     pid: i32,
     window_id: Option<u32>,
@@ -261,6 +287,12 @@ pub(crate) unsafe fn keyboard_recipient_pid(
 // WKWebView では、入力欄が AXFocused を公開していても、アプリの AXFocusedUIElement が
 // 空のことがある。過去のキャッシュを使って現在のフォーカスを推測してはならない。
 unsafe fn focused_text_descendant(pid: i32, window_id: u32) -> Option<AXUIElementRef> {
+    // 【補足】フォーカス中のウィンドウから AX ツリーを深さ優先で探索し、AXFocused が true の
+    // テキスト入力系要素（AXTextField / AXTextArea / AXSearchField / AXComboBox）を 1 つだけ探す。
+    // - 制限: 300ms・最大 256 要素・深さ 40。超えたら None（確認できない＝使わない）
+    // - フォーカス中の入力欄が 2 つ以上見つかったら曖昧なので None
+    // - 見つかった後、もう一度ウィンドウのフォーカスと要素の所属を確認し直す（探索中の変化への備え）
+    // AXIdentity は参照を保持した要素のラッパーで、visited（HashSet）で同じ要素の再訪を防ぐのに使う。
     let deadline = Instant::now() + Duration::from_millis(300);
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
@@ -345,6 +377,7 @@ unsafe fn focused_text_descendant(pid: i32, window_id: u32) -> Option<AXUIElemen
     Some(element)
 }
 
+// 【補足】プロセスのフォーカス中ウィンドウが対象ウィンドウで、その中にフォーカス中の要素があるか。
 fn keyboard_focus_matches_target(pid: i32, window_id: u32) -> bool {
     if super::bindings::focused_window_id_of_pid(pid) != Some(window_id) {
         return false;
@@ -359,6 +392,8 @@ fn keyboard_focus_matches_target(pid: i32, window_id: u32) -> bool {
     }
 }
 
+// 【補足】キー入力を送る直前の検証。事実を集めて core の判断関数に渡し、Execute なら Ok、
+// Refuse なら理由付きのエラーにする。呼び出し元: input/skylight.rs のバックグラウンドキー送信。
 pub(crate) fn validate_keyboard_target(pid: i32, window_id: u32) -> anyhow::Result<()> {
     use cua_driver_core::background_input::{
         decide_background_input, BackgroundAction, BackgroundInputDecision, ExactWindowTarget,
@@ -386,6 +421,8 @@ struct AxWindowRecord {
     minimized: Option<bool>,
 }
 
+// 【補足】シート（ウィンドウに付属するダイアログ）を記録に追加してよいかを判定する。
+// シート ID とルートウィンドウ ID が両方分かり、シートがまだ記録になく、ルートが記録済みのときだけ追加する。
 fn attached_sheet_record(
     window_id: Option<u32>,
     root_window_id: Option<u32>,
@@ -418,6 +455,12 @@ unsafe fn ax_window_records(
     pid: i32,
     target_window_id: u32,
 ) -> Vec<AxWindowRecord> {
+    // 【補足】手順:
+    // 1. AXWindows の各ウィンドウの ID と最小化状態を記録する
+    // 2. 対象 ID が見つからず、一覧の取得が完全なら、付属シートも調べて記録に加える
+    // 3. それでも見つからず、すべてのウィンドウ・シートを ID に対応付けられた場合に限り、
+    //    別プロセスでホストされるリモートウィンドウを対象 ID で直接探す
+    //    （一部でも対応付けに失敗していれば、取りこぼしの可能性があるので推測で補わない）
     let windows_read = copy_ax_windows_with_status(app);
     let windows = windows_read.elements;
     let mut records: Vec<_> = windows
@@ -526,6 +569,13 @@ pub fn gather_background_facts(
     window_id: u32,
     element_ptr: Option<usize>,
 ) -> BackgroundTargetFacts {
+    // 【補足】集める事実:
+    // - window_server: WindowServer 上でそのウィンドウを所有するのが同じ PID か
+    // - ax_window_present / target_minimized: AX 上に対象ウィンドウがあるか、最小化されているか
+    // - app_hidden: アプリ全体が非表示（Cmd+H）か
+    // - competing_keyboard_destinations: キー入力先になり得る同じ PID の別ウィンドウの数
+    // - keyboard_focus_matches_target: アプリ内のキーボードフォーカスが対象ウィンドウにあるか
+    // - element: 指定要素が対象ウィンドウの子孫か／アプリメニューか／外か／不明か
     let window_server = match resolve_window_owner(pid, window_id) {
         WindowOwner::SamePid => WindowServerOwnership::SamePid,
         WindowOwner::Unknown => WindowServerOwnership::NotFound,
@@ -594,6 +644,7 @@ pub fn gather_background_facts(
 mod tests {
     use super::{attached_sheet_record, count_competing_keyboard_destinations, AxWindowRecord};
 
+    // 【補足】ウィンドウ指定がない場合は、要素（ここでは無効なポインタ）を一切参照せず元の PID を返すことを確認する。
     #[test]
     fn windowless_keyboard_delivery_does_not_follow_an_unbound_element() {
         assert_eq!(
@@ -602,6 +653,7 @@ mod tests {
         );
     }
 
+    // 【補足】テスト用に AxWindowRecord を簡単に作るヘルパー。
     fn ax_window(window_id: u32, minimized: Option<bool>) -> AxWindowRecord {
         AxWindowRecord {
             window_id,
@@ -609,6 +661,7 @@ mod tests {
         }
     }
 
+    // 【補足】シートの最小化状態は、ルートウィンドウの値（true / false / 不明）をそのまま引き継ぐことを確認する。
     #[test]
     fn mapped_sheet_inherits_only_its_proven_roots_minimized_state() {
         for minimized in [Some(false), Some(true), None] {
@@ -619,6 +672,7 @@ mod tests {
         }
     }
 
+    // 【補足】シート ID 不明・ルート ID 不明・ルートが記録にない・既存 ID と重複、のいずれでも追加されないことを確認する。
     #[test]
     fn unmapped_or_duplicate_sheet_cannot_add_a_target() {
         let records = [ax_window(10, Some(false))];
@@ -632,6 +686,8 @@ mod tests {
         }
     }
 
+    // 【補足】WindowServer に同じ PID の行が多数あっても、AX で対応付けられていなければ競合扱いしないことを確認する
+    // （Electron 等の描画用サーフェスで誤って入力を拒否しないため）。
     #[test]
     fn compositor_surfaces_do_not_create_keyboard_ambiguity() {
         let rows = [(42, 10), (42, 11), (42, 12), (42, 13), (42, 14), (42, 15)];
@@ -643,6 +699,7 @@ mod tests {
         );
     }
 
+    // 【補足】AX でも対応付けられた別ウィンドウがあれば、競合する入力先として 1 と数えることを確認する。
     #[test]
     fn independently_mapped_sibling_remains_ambiguous() {
         let rows = [(42, 10), (42, 11)];
@@ -654,6 +711,7 @@ mod tests {
         );
     }
 
+    // 【補足】最小化された別ウィンドウはキー入力先にならないので数えないことを確認する。
     #[test]
     fn minimized_mapped_sibling_is_not_a_keyboard_destination() {
         let rows = [(42, 10), (42, 11)];
@@ -665,6 +723,7 @@ mod tests {
         );
     }
 
+    // 【補足】AX にない同 PID の行（99）や、AX にあっても別 PID の行（7, 11）は数えないことを確認する。
     #[test]
     fn unmapped_window_server_sibling_is_not_a_keyboard_destination() {
         let rows = [(42, 10), (42, 99), (7, 11)];

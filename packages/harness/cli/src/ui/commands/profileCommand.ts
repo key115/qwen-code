@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /profile スラッシュコマンドの定義（性能調査用のランタイムプロファイラーの操作）。
+//   - /profile cpu [start|stop]          … CPU プロファイル（どの関数に時間を使ったか）の取得。cpu だけなら開始/停止を切り替え
+//   - /profile snapshot（heap）           … ヒープスナップショット（その時点のメモリ内容）を保存
+//   - /profile heap-alloc start|stop     … メモリ割り当てのプロファイル
+//   - /profile status                    … 各プロファイラーの状態を表示
+// 出力ファイルは暗号化して保存される（メッセージの "Encrypted ..." より。会話内容などが含まれうるため【推測】）。
+// 実体は @qwen-code/core の RuntimeProfiler（getOrInitRuntimeProfiler() でプロセス内に 1 つ）。
+// Bun ランタイムで動いている場合は CPU / 割り当てプロファイルに対応しないため、使い方の表示も切り替える。
+
 import {
   BUN_CPU_PROFILING_UNSUPPORTED_MESSAGE,
   formatLightweightProfileSample,
@@ -34,6 +43,8 @@ export const profileCommand: SlashCommand = {
       return msg('info', getProfileUsage());
     }
 
+    // 【補足】引数文字列全体で switch する（"cpu start" のような 2 語も 1 つの case として扱う）。
+    // 「停止したが保存に失敗した」プロファイルは pending として残り、stop を再実行すると保存を再試行できる。
     const profiler = getOrInitRuntimeProfiler();
 
     try {
@@ -175,6 +186,7 @@ export const profileCommand: SlashCommand = {
   },
 };
 
+// 【補足】'message' 型の戻り値を作るヘルパー。as const で type を 'message' というリテラル型に固定している。
 function msg(messageType: 'info' | 'warning' | 'error', content: string) {
   return { type: 'message' as const, messageType, content };
 }

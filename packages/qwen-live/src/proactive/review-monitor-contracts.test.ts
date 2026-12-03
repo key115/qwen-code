@@ -9,7 +9,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { QWEN_REALTIME_LIMITS } from '../realtime/realtime-session.js';
 import { PROACTIVE_MONITOR_SYSTEM_PROMPT } from './monitor-protocol.js';
 import { DashScopeRealtimeMonitor } from './realtime-monitor.js';
+// 【補足】このファイルの役割: PR #11369 レビューで指摘された realtime-monitor.ts（DashScopeRealtimeMonitor、
+// 監視タスク 1 件ごとの Realtime WebSocket クライアント）の契約（contract）を再現テストで固定する。
+// - R1-11: 接続の作り直し（recycle）中にエラーが来ても、監視が詰まらず回復すること
+// - R1-26: 監視モデルの Func_call 出力を「無視」として扱い、ツール実行権限を与えず、内容も漏らさないこと
+// - R1-27: 不正・非正規・大きすぎる JPEG を送信前に拒否すること
+// 実ネットワークは使わず、偽の WebSocket（ReviewSocket）でサーバーからのメッセージを手動で流し込む。
 
+// 【補足】WebSocket の偽物。送信された JSON を sent に記録し、on() で登録されたハンドラーへ
+// message() で任意のサーバーイベントを配送できる。readyState 1 = OPEN、3 = CLOSED（ws ライブラリと同じ値）。
 class ReviewSocket {
   readonly OPEN = 1;
   readyState = 1;
@@ -36,12 +44,16 @@ class ReviewSocket {
   }
 }
 
+// 【補足】テスト中に作ったモニターを記録し、afterEach で必ず close（タイマー等の後始末）する。
 const active: DashScopeRealtimeMonitor[] = [];
 
 afterEach(() => {
   for (const monitor of active.splice(0)) monitor.close();
 });
 
+// 【補足】モニターを 1 つ起動して接続完了まで進めるヘルパー。sessionRecycleEvals は「何回評価したら接続を作り直すか」
+// （既定 60、1 にすると毎回の評価後に作り直しが起きる）。createWebSocket を差し替え、作られたソケットを順に sockets へ溜める。
+// start() は session.created → session.updated を受けて初めて解決する Promise なので、ready() を送ってから await する。
 async function harness(sessionRecycleEvals = 60) {
   const sockets: ReviewSocket[] = [];
   const callbacks = {
@@ -80,11 +92,14 @@ async function harness(sessionRecycleEvals = 60) {
   return { monitor, sockets, callbacks };
 }
 
+// 【補足】サーバーが接続を受け付け、セッション設定の反映まで完了した、という 2 つのイベントを送る。
 function ready(socket: ReviewSocket): void {
   socket.message({ type: 'session.created' });
   socket.message({ type: 'session.updated' });
 }
 
+// 【補足】1 回の評価をサーバー側から完了させる一連のイベント:
+// 音声バッファ確定 → 応答開始 → 応答テキスト確定（既定は 'wait' = 通知不要）→ 応答完了。
 function complete(socket: ReviewSocket, id: string, text = 'wait'): void {
   socket.message({ type: 'input_audio_buffer.committed' });
   socket.message({ type: 'response.created', response: { id } });
@@ -92,11 +107,18 @@ function complete(socket: ReviewSocket, id: string, text = 'wait'): void {
   socket.message({ type: 'response.done', response: { id } });
 }
 
+// 【補足】setImmediate で 1 回分イベントループを回し、マイクロタスク（Promise の後続処理）を消化させる。
 async function nextTurn(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 describe('PR #11369 monitor review reproduction', () => {
+  // 【補足】R1-11（その 1）: 評価 1 回ごとに作り直す設定で、
+  // 1. 1 回目の評価を完了 → 次の requestEvaluation() は false（作り直し開始、ソケット 2 を作る）。
+  // 2. ソケット 2 が準備完了し、そのマイクロタスクも消化された「後」で server_error が届く。
+  // 3. エラーはライフサイクルエラーとして 1 回だけ通知され、さらに新しいソケット 3 が作られる。
+  // 4. ソケット 3 が準備完了すれば再び評価を受け付ける（true）。
+  // 作り直し直後のエラーで監視が永久に止まらないことを確認する。
   it('R1-11: recovers when the recycled transport errors after its ready microtasks', async () => {
     const { monitor, sockets, callbacks } = await harness(1);
     expect(monitor.requestEvaluation()).toBe(true);
@@ -113,6 +135,10 @@ describe('PR #11369 monitor review reproduction', () => {
     expect(monitor.requestEvaluation()).toBe(true);
   });
 
+  // 【補足】R1-11（その 2）: 準備完了とエラーが同期的に（同じターン内で）連続して届く場合。
+  // 回復中は何度 requestEvaluation() しても false（8 回とも拒否、多重の再接続も起きない）、
+  // エラーを受けたソケット 2 は閉じられ（readyState=3）、ソケット 3 の準備完了後に再び受け付けること。
+  // onResult が 1 回（最初の評価分）だけであることから、壊れた接続で評価結果を誤報告していないことも分かる。
   it('R1-11: recovers when ready and error arrive synchronously during recycling', async () => {
     const { monitor, sockets, callbacks } = await harness(1);
     expect(monitor.requestEvaluation()).toBe(true);
@@ -135,6 +161,10 @@ describe('PR #11369 monitor review reproduction', () => {
     expect(monitor.requestEvaluation()).toBe(true);
   });
 
+  // 【補足】R1-26: 監視モデルのシステムプロンプトは元のプロトタイプから一字一句変えない（長さと SHA-256 ハッシュで固定）。
+  // その上で、session.update では tools=[]・tool_choice='none' とし、監視モデルにツールを使わせない。
+  // 監視モデルが 'Func_call:…' と出力しても、発火なし＋ignoredAction='function_call' として扱うだけで、
+  // ツール名・意図・前置き文（'已记下' = 記録しました）はデバッグログにも送信データにも一切出さないこと（情報漏えい防止）。
   it('R1-26: preserves the prototype Func_call action without granting tool authority', async () => {
     const { monitor, sockets, callbacks } = await harness();
     const socket = sockets[0]!;
@@ -206,9 +236,15 @@ describe('PR #11369 monitor review reproduction', () => {
     }
   });
 
+  // 【補足】R1-27: 画像入力の検証。次はすべて拒否され、ソケットに何も送られないこと:
+  // 空文字 / JPEG でないデータ / 正しくない Base64 の末尾（'/9j/2R=='）/ 改行付きや '=' 不足の非正規 Base64 /
+  // 終端マーカー（FF D9）のない JPEG / 上限サイズ（maxInputImageBytes）を超える JPEG。
+  // 一方、最小の JPEG と、ちょうど上限サイズの JPEG は受け付ける（境界値テスト）。
+  // 送信前に弾かないと、プロバイダー側エラーで接続が落ち、監視全体が止まってしまう。
   it('R1-27: rejects non-JPEG, noncanonical and oversized monitor image input', async () => {
     const { monitor, sockets } = await harness();
     const socket = sockets[0]!;
+    // 【補足】上限ちょうどのバッファを作り、先頭に SOI（FF D8）、末尾に EOI（FF D9）マーカーを置いて「最大サイズの JPEG」にする。
     const maximum = Buffer.alloc(QWEN_REALTIME_LIMITS.maxInputImageBytes);
     maximum.set([0xff, 0xd8]);
     maximum.set([0xff, 0xd9], maximum.length - 2);

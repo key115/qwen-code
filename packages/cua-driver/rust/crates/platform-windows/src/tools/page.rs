@@ -39,6 +39,29 @@
 //! `h1` ～ `h6` → `Heading`、`li` → `ListItem` など）。`#id`、`.class`、`[role=*]` は、
 //! 要素の `AutomationId` や IA2 属性を読んで結果を後から絞り込む。UIA や IA2 から `[data-*]` は
 //! 取得できないので、その場合は `execute_javascript` を案内してエラーを返す。
+//! - `execute_javascript` は 2 段構え:
+//!     1. **ブックマーク URL による迂回**（[`super::page_bookmark::try_bookmark_exec`]）。
+//!        お気に入り編集ダイアログの URL 欄に UIA の `ValuePattern::SetValue` で `javascript:` の
+//!        ブックマークを書き込み、お気に入りバーの項目を UIA の `InvokePattern::Invoke` で実行する。
+//!        結果は `document.title` から読み戻す。お気に入りバーが表示されていること（非表示なら
+//!        Ctrl+Shift+B を送る）と、既存の `cua-driver-eval` ブックマークが必要（作成手順はドキュメントに
+//!        記載。端から端までの自動化はまだ）。設定不要で、起動フラグも要らない。
+//!     2. **CDP によるフォールバック**。共通の `cua_driver_core::cdp` ヘルパーを使う。
+//!        `--remote-debugging-port=N` と `CUA_DRIVER_CDP_PORT=N` が必要。
+//!        どちらの経路も使えない場合は、対処方法を示すエラーを返す。
+
+// 【補足】このファイルの役割: ブラウザーのページ（Web コンテンツ）を読む・操作する `page` ツールの
+// Windows 用バックエンド。ツール定義そのものは cua_driver_core::page::PageTool（全 OS 共通）にあり、
+// tools/impl_.rs のレジストリ構築処理で `PageTool::new(Arc::new(WindowsPageBackend::new()))` として組み込まれる。
+// 方針: DOM へ直接アクセスする手段が無いため、
+//   - 読み取り（get_text / query_dom）は Windows のアクセシビリティ API（UI Automation, UIA）で
+//     ブラウザーが公開するアクセシビリティツリーを読む（ブラウザーの設定変更なしで動く）。
+//   - JavaScript 実行は page_bookmark.rs のブックマーク方式 → だめなら CDP（Chrome DevTools Protocol）。
+// UIA は COM（Windows のコンポーネント技術）の API で同期・ブロッキングなので、async 関数からは
+// tokio::task::spawn_blocking で専用スレッドに逃がして呼ぶ（非同期ランタイムのスレッドを塞がないため）。
+// 【注意: 実装との差異】上のモジュールドキュメントは「`.class` で後から絞り込む」「h1-h6 → Heading」と書くが、
+// 実装の parse_selector() は `.class` をエラーにし、h1-h6 は UIA_HeaderControlTypeId（Header）に対応付けている。
+// また `[role=*]` はタグが無いときに ControlType へ変換するだけで、IA2 属性による後絞り込みはしていない。
 
 use async_trait::async_trait;
 use cua_driver_core::page::{ClickElementResult, PageBackend};
@@ -57,6 +80,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_TextPatternId, UIA_ValueValuePropertyId, UIA_CONTROLTYPE_ID,
 };
 
+// 【補足】状態を持たないユニット構造体（フィールド無し）。PageBackend トレイト（Java のインターフェースに相当）を
+// 実装するためだけの入れ物。
 pub struct WindowsPageBackend;
 
 impl WindowsPageBackend {
@@ -71,8 +96,13 @@ impl Default for WindowsPageBackend {
     }
 }
 
+// 【補足】#[async_trait] は、トレイトに async fn を書けるようにするマクロ（トレイトオブジェクト
+// `dyn PageBackend` として使うため）。各メソッドの `_pid` のように先頭 `_` の引数は「未使用」を表す慣習。
 #[async_trait]
 impl PageBackend for WindowsPageBackend {
+    // 【補足】ページ全文テキストの取得。window_id は HWND（ウィンドウハンドル）の数値。
+    // spawn_blocking の戻り値は JoinHandle で、await すると Result<Result<String>> になるため、
+    // 外側（スレッドの join 失敗）を map_err で変換し、`?` で内側の Result をそのまま返している。
     async fn get_text(&self, _pid: i32, window_id: u64) -> anyhow::Result<String> {
         let hwnd = window_id;
         tokio::task::spawn_blocking(move || unsafe { get_text_blocking(hwnd) })
@@ -80,6 +110,9 @@ impl PageBackend for WindowsPageBackend {
             .map_err(|e| anyhow::anyhow!("join error: {e}"))?
     }
 
+    // 【補足】CSS セレクター風の指定で要素一覧を返す（実体は UIA の FindAll）。
+    // spawn_blocking のクロージャは 'static（借用を持ち込めない）なので、&str / &[String] を
+    // to_owned() / to_vec() で所有権付きの値にコピーしてから move している。
     async fn query_dom(
         &self,
         _pid: i32,
@@ -107,6 +140,15 @@ impl PageBackend for WindowsPageBackend {
         //    sits there).  Any failure (favorites bar hidden + Ctrl+Shift+B
         //    fails to summon, dialog drift, title-poll timeout) is logged
         //    and falls through to the CDP path.
+        //
+        // 日本語
+        // 1) ブックマーク方式の UIA 実行。設定不要で、起動フラグも要らない。
+        //    お気に入りバーに `cua-driver-eval` ブックマークが存在すること（またはバーを呼び出せて、
+        //    そこにすでにあること）が必要。失敗した場合（お気に入りバーが非表示で Ctrl+Shift+B でも
+        //    出せない、ダイアログの構造が想定と違う、タイトルのポーリングがタイムアウトする等）は
+        //    ログに記録し、CDP の経路へ進む。
+        // 【補足】page_bookmark 側は window_id を u32 で扱う旧仕様のため、u32 に収まらない値は
+        // ブックマーク方式を試さずエラー扱いにして CDP へ回す。
         let bookmark_result = match u32::try_from(window_id) {
             Ok(window_id) => {
                 super::page_bookmark::try_bookmark_exec(pid, window_id, javascript).await
@@ -130,6 +172,15 @@ impl PageBackend for WindowsPageBackend {
         //    PEB-reading territory; the conventional env var is good
         //    enough for now and fails with an actionable message if
         //    neither path applies.
+        //
+        // 日本語
+        // 2) CDP によるフォールバック。CDP のポート番号は環境変数から取得する。プロセスの
+        //    コマンドラインから `--remote-debugging-port` を抜き出すには PEB（プロセス環境ブロック）を
+        //    読む必要があり手間が大きいので、当面は慣例の環境変数で十分とし、どちらの経路も
+        //    使えない場合は対処方法を示すメッセージで失敗させる。
+        // 【補足】成功時の戻り値には "uia.bookmark_exec: " / "cdp.runtime.evaluate.user_gesture: " という
+        // 経路を示す接頭辞が付く（click_element では strip_dispatch_prefix() で取り除く）。
+        // evaluate の第 3 引数 true はユーザー操作扱い（user gesture）で実行する指定【推測】。
         let port: u16 = match std::env::var("CUA_DRIVER_CDP_PORT")
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
@@ -149,6 +200,9 @@ impl PageBackend for WindowsPageBackend {
         Ok(format!("cdp.runtime.evaluate.user_gesture: {result}"))
     }
 
+    // 【補足】CDP ポートや対象タブ（URL の部分一致）を明示した JavaScript 実行。どちらも未指定なら
+    // 通常の execute_javascript（ブックマーク → CDP）に委ねる。指定がある場合は特定タブを狙う必要があるため
+    // CDP 経路のみを使う（ブックマーク方式はアクティブなタブでしか実行できないため【推測】）。
     async fn execute_javascript_targeted(
         &self,
         pid: i32,
@@ -191,6 +245,20 @@ impl PageBackend for WindowsPageBackend {
         // Steps 1 and 3 reuse self.execute_javascript so they take the same
         // bookmark / CDP routing the agent already knows. Step 2 uses the
         // existing overlay primitives (pin + animate_cursor_to + ClickPulse).
+        //
+        // 日本語
+        // 2 段階（実際は以下の 3 手順）:
+        //   (1) JavaScript で要素の中心座標と、ビューポートの画面上の位置を求める。
+        //   (2) カーソルのオーバーレイをその画面座標までアニメーションさせ、ClickPulse を表示する。
+        //   (3) JavaScript で element.click() を発火する。
+        //
+        // 手順 1 と 3 は self.execute_javascript を再利用するので、エージェントが既に知っている
+        // ブックマーク / CDP の経路をそのまま通る。手順 2 は既存のオーバーレイ用部品
+        // （pin + animate_cursor_to + ClickPulse）を使う。
+        // 【補足】実際のクリックは DOM の click() で行い、OS のマウス入力は使わない。オーバーレイの
+        // カーソル移動は「エージェントがどこをクリックしたか」をユーザーに見せるための演出。
+        // セレクターは JavaScript の文字列リテラルに埋め込むので、escape_js_string_literal() で
+        // エスケープしてスクリプト注入（`'` で文字列を抜け出すこと）を防いでいる。
 
         let selector_js = escape_js_string_literal(selector);
 
@@ -286,6 +354,8 @@ impl PageBackend for WindowsPageBackend {
             .filter(|f| f.is_finite() && *f > 0.0)
             .unwrap_or(1.0);
 
+        // 【補足】画面座標 = ウィンドウ内側の左上（sx, sy）+ ビューポート内の CSS 座標 × デバイスピクセル比。
+        // sx/sy は probe_js で「外枠と内側の幅の差の半分」「高さの差（ツールバー分）」を足して近似している。
         let screen_x = sx + vx * dpr;
         let screen_y = sy + vy * dpr;
 
@@ -350,6 +420,11 @@ impl PageBackend for WindowsPageBackend {
 /// literal. Backslash and apostrophe are the only characters that can
 /// break out of `'...'` after the opening quote; newlines also confuse
 /// the bookmark wrapper which strips them, so we replace with space.
+///
+/// 日本語
+/// `s` を単一引用符で囲む JavaScript 文字列リテラル内へ安全に埋め込めるようにエスケープする。
+/// 開き引用符の後で `'...'` から抜け出せるのはバックスラッシュとアポストロフィだけ。改行も
+/// ブックマーク用ラッパーが取り除いてしまい混乱の元になるため、空白に置き換える。
 fn escape_js_string_literal(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('\'', "\\'")
@@ -360,6 +435,11 @@ fn escape_js_string_literal(s: &str) -> String {
 /// `execute_javascript` returns the raw JS result prefixed with the
 /// dispatch route (e.g. `"uia.bookmark_exec: ..."`, `"cdp.runtime.evaluate.user_gesture: ..."`).
 /// Strip that prefix so coord parsing sees the bare value.
+///
+/// 日本語
+/// `execute_javascript` は、JavaScript の生の結果の前に配送経路を示す接頭辞
+/// （例: `"uia.bookmark_exec: ..."`、`"cdp.runtime.evaluate.user_gesture: ..."`）を付けて返す。
+/// 座標の解析が素の値だけを見るよう、その接頭辞を取り除く。
 fn strip_dispatch_prefix(s: &str) -> String {
     for prefix in &["uia.bookmark_exec: ", "cdp.runtime.evaluate.user_gesture: "] {
         if let Some(rest) = s.strip_prefix(prefix) {
@@ -371,7 +451,13 @@ fn strip_dispatch_prefix(s: &str) -> String {
 
 // ── implementation ────────────────────────────────────────────────────────
 // ── 実装 ──
+// （ここから下は、上のトレイト実装から呼ばれるブロッキング処理の本体）
 
+// 【補足】get_text の本体（ブロッキング処理、spawn_blocking 内で実行）。取得の優先順位:
+//   1. ウィンドウ配下の Document 要素の TextPattern（最も正確なページ本文）
+//   2. Document が無ければルート要素の TextPattern
+//   3. それも無ければ、全子孫の Name を連結（walk_text_blocking）
+// `unsafe fn` は COM 呼び出しなど Rust のコンパイラが安全性を保証できない処理を含むことを示す。
 unsafe fn get_text_blocking(hwnd: u64) -> anyhow::Result<String> {
     let (automation, root) = uia_root_for(hwnd)?;
     let document = find_document_descendant(&automation, &root)?;
@@ -387,6 +473,11 @@ unsafe fn get_text_blocking(hwnd: u64) -> anyhow::Result<String> {
     }
 }
 
+// 【補足】query_dom の本体。手順:
+//   1. Document 要素（無ければウィンドウのルート）を検索の起点にする。
+//   2. parse_selector() でセレクターを UIA の ControlType と ID フィルターに変換する。
+//   3. FindAll(TreeScope_Subtree) で子孫を一括取得し、ID で後から絞り込む。
+//   4. 各要素を `- ControlType "名前" [attr="値" ...]` 形式の 1 行にしてまとめて返す（LLM が読みやすいテキスト）。
 unsafe fn query_dom_blocking(
     hwnd: u64,
     selector: &str,
@@ -583,6 +674,10 @@ unsafe fn walk_text_blocking(root: &IUIAutomationElement) -> String {
     acc
 }
 
+// 【補足】「すべての要素に一致する」条件（TrueCondition）を作る。walk_text_blocking は automation を
+// 引数で受け取らないため、ここで IUIAutomation を作り直している。失敗時は None。
+// 【注意: 実装との差異】呼び出し側コメントは「名前が空でない要素に一致」とあるが、条件自体は全要素に一致し、
+// 名前が空かどうかはループ内で判定している。
 unsafe fn create_true_condition_or_fallback(
 ) -> Option<windows::Win32::UI::Accessibility::IUIAutomationCondition> {
     let automation: IUIAutomation =
@@ -590,6 +685,7 @@ unsafe fn create_true_condition_or_fallback(
     automation.CreateTrueCondition().ok()
 }
 
+// 【補足】文字列を読む小さなヘルパー。読み取り失敗と空文字列をどちらも None にまとめる。
 unsafe fn read_string<F>(elem: &IUIAutomationElement, f: F) -> Option<String>
 where
     F: FnOnce(&IUIAutomationElement) -> anyhow::Result<String>,
@@ -632,6 +728,9 @@ unsafe fn read_control_type(elem: &IUIAutomationElement) -> Option<String> {
     Some(name.to_owned())
 }
 
+// 【補足】UIA の ValuePattern.Value プロパティ（入力欄の値、リンクの URL など）を読む。
+// 戻り値は VARIANT（COM の「型タグ付きの値」。Java の Object に型情報を付けたようなもの）なので、
+// 型タグ vt が BSTR（COM の文字列）のときだけ取り出す。
 unsafe fn read_value_value(elem: &IUIAutomationElement) -> Option<String> {
     let v = elem
         .GetCurrentPropertyValue(UIA_ValueValuePropertyId)
@@ -673,12 +772,19 @@ const UIA_NamePropertyId_VAL: UIA_PROPERTY_ID_T = UIA_NamePropertyId;
 // ── selector parsing ──────────────────────────────────────────────────────
 // ── セレクターの解析 ──
 
+// 【補足】parse_selector() の結果。
+//   control_type: UIA の FindAll に使う要素種別（None なら全種別）
+//   id_filter: `tag#id` の id 部分（AutomationId と照合する。空なら絞り込まない）
+//   is_data_attr: `[data-*]` を含む（UIA では扱えないので query_dom_blocking がエラーにする）
 struct ParsedSelector {
     control_type: Option<UIA_CONTROLTYPE_ID>,
     id_filter: String,
     is_data_attr: bool,
 }
 
+// 【補足】CSS セレクターのごく一部だけを解釈する簡易パーサー（子孫結合子や複数セレクターは非対応）。
+// 例: "button" → Button、"input#q" → Edit かつ AutomationId == "q"、"[role=link]" → Hyperlink。
+// 解釈できない指定は「全要素に一致」と誤解しないようエラーにする。
 fn parse_selector(sel: &str) -> anyhow::Result<ParsedSelector> {
     let s = sel.trim();
 
@@ -766,6 +872,8 @@ fn parse_selector(sel: &str) -> anyhow::Result<ParsedSelector> {
     })
 }
 
+// 【補足】HTML タグ名 → UIA の ControlType。match の各分岐が値を返し、全体を Some(...) で包む。
+// `return None` の分岐だけは Some に包まれず関数から直接抜ける（Rust の match は式として値を返せる）。
 fn control_type_for_tag(tag: &str) -> Option<UIA_CONTROLTYPE_ID> {
     Some(match tag.to_ascii_lowercase().as_str() {
         "a" => UIA_HyperlinkControlTypeId,
@@ -781,6 +889,7 @@ fn control_type_for_tag(tag: &str) -> Option<UIA_CONTROLTYPE_ID> {
     })
 }
 
+// 【補足】ARIA の role 属性値 → UIA の ControlType。
 fn control_type_for_role(role: &str) -> Option<UIA_CONTROLTYPE_ID> {
     Some(match role.to_ascii_lowercase().as_str() {
         "button" => UIA_ButtonControlTypeId,
@@ -793,6 +902,7 @@ fn control_type_for_role(role: &str) -> Option<UIA_CONTROLTYPE_ID> {
     })
 }
 
+// 【補足】出力行の `"..."` 内に入れる値の二重引用符をエスケープする（行の形式が崩れないように）。
 fn escape_attr(s: &str) -> String {
     s.replace('"', "\\\"")
 }

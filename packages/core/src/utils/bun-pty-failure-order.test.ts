@@ -7,6 +7,25 @@
 import { errorMonitor } from 'node:events';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: bun-pty.ts の「失敗・終了が重なったときの順序と後片付け」を検証するテスト。
+// ネイティブアドオン（node:module）、ps コマンド（node:child_process）、fd 入出力（node:fs）をすべてモックし、
+// 本物のプロセスや端末には一切触れない（未知のファイル・fd・PID・コマンドへのアクセスは「Blocked ...」で例外にして
+// 誤って実環境に触れたらすぐ分かるようにしている）。process.kill もスパイで差し替える。
+// 主な検証観点:
+// - ネイティブ終了とリソース上限エラー（QWEN_PTY_WRITE_LIMIT）が重なったときの通知順序（error → exit）
+// - 購読者や console.error が例外を投げても、他の購読者への通知・fd のクローズ・予算の返却が止まらないこと
+// - 書き込みの EAGAIN 再試行のペース配分と、終了時の再試行タイマーの取り消し
+// - 強制終了（SIGTERM → 500ms 後に SIGKILL）の送り先と、終了済み・PID 再利用時に余計なシグナルを送らないこと
+// 各テストは vi.resetModules() 後に bun-pty.js を動的 import し、モジュール単位の予算カウンターを毎回新しくする。
+
+// 【補足】モックとテストが共有する偽の状態（vi.hoisted で vi.mock より先に作る）。
+// - packageName / prebuild: ネイティブアドオンの偽の配置場所。これ以外のパスの読み込みは拒否する。
+// - pid / fd: 偽の子プロセス ID とマスター fd（実在しえない大きな値）。
+// - retryWrites: true のとき fs.write を受け付ける（false なら書き込み自体を禁止）。
+// - captureWrite: true なら write のコールバックを保存してテストが手動で完了させ、false なら即 EAGAIN を返す。
+// - processRows: 偽の `ps` 出力（プロセスツリー収集用）。
+// - nativeExit / readCallback / writeCallback: テストが手動で呼んで「終了」「読み取り完了」「書き込み完了」を起こす。
+
 const fake = vi.hoisted(() => {
   const packageName = `@lydell/node-pty-${process.platform}-${process.arch}`;
   const prebuild = `/__qwen_mock__/node-pty/prebuilds/${process.platform}-${process.arch}`;
@@ -35,6 +54,7 @@ const fake = vi.hoisted(() => {
   };
 });
 
+// 【補足】ネイティブアドオンの偽物。fork の 11 番目の引数（args[10]）が終了コールバックなので保存しておく。
 vi.mock('node:module', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:module')>();
   return {
@@ -68,6 +88,7 @@ vi.mock('node:module', async (importOriginal) => {
   };
 });
 
+// 【補足】ps 以外のコマンド実行は禁止し、ps には fake.processRows を返す（子孫プロセスの列挙に使われる）。
 vi.mock('node:child_process', () => ({
   spawnSync: (command: string) => {
     if (command !== 'ps') throw new Error(`Blocked command: ${command}`);
@@ -75,6 +96,8 @@ vi.mock('node:child_process', () => ({
   },
 }));
 
+// 【補足】node:fs の偽物。read はコールバックを保存するだけで完了させない（読み取りが常に「実行中」になる）。
+// write は retryWrites のときだけ受け付け、captureWrite に応じてコールバックを保存するか即 EAGAIN で返す。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -112,6 +135,7 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+// 【補足】各テストの前に偽の状態をリセットし、vi.resetModules() で bun-pty.js のモジュール状態（予算など）も捨てる。
 beforeEach(() => {
   vi.clearAllMocks();
   vi.resetModules();
@@ -129,11 +153,18 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// 【補足】読み取りが実行中の状態でネイティブ終了が届くと、終了通知はすぐには出さず「保留（parked）」して
+// 残り出力の排出を待つ（タイマー 1 個）。その間に書き込み上限超過が起きた場合:
+// 1. 'error'（QWEN_PTY_WRITE_LIMIT）→ 保留していた本物の終了（exitCode 3）の順で通知される
+// 2. 予算はすべて返却され、保留タイマーも消える。fd は読み取り完了（EIO）まで閉じない
+// 3. 2 回目のネイティブ終了（9, 15）は無視され、最初の記録が保たれる。kill は一度も呼ばれない
+// 'error' 購読者が例外を投げる場合（throwingSubscriber: true）でも同じ結果になることを両方のケースで確認する。
 it.skipIf(process.platform === 'win32').each([false, true])(
   'preserves parked native exit and failure precedence (throwing subscriber: %s)',
   async (throwingSubscriber) => {
     vi.useFakeTimers();
     // Guard is installed BEFORE importing the real production module.
+    // 日本語: 本番モジュールを import する「前」にガード（process.kill の差し替え）を入れておく。
     const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
       throw new Error('Blocked process.kill');
     });
@@ -223,6 +254,9 @@ it.skipIf(process.platform === 'win32').each([false, true])(
   },
 );
 
+// 【補足】書き込みが EAGAIN（今は書けない）で返ると、短い間隔で再試行する（20ms で 5 回の再試行 = 計 6 回）。
+// 読み取りの終了（end-pump）またはリソース上限による失敗（resource-failure）のどちらで終わっても、
+// 再試行タイマーが取り消され、それ以上書き込まれないことを確認する。
 it.skipIf(process.platform === 'win32').each(['end-pump', 'resource-failure'])(
   'paces EAGAIN writes and cancels the retry on %s',
   async (ending) => {
@@ -272,6 +306,12 @@ it.skipIf(process.platform === 'win32').each(['end-pump', 'resource-failure'])(
   },
 );
 
+// 【補足】errorMonitor（node:events の特別なシンボル。'error' リスナーより先に呼ばれる監視専用イベント）と
+// 'error' の購読者のうち 1 つ目が例外を投げても:
+// - write() や書き込みコールバックの外へ例外が漏れない（thrown が空）
+// - 2 つ目の購読者・once 購読者・monitor にも同じ元のエラーオブジェクトが届く
+// - once 購読者は 1 回で外れる（最終的なリスナー数は 2）
+// ことを、保留中の書き込み上限超過と、書き込みコールバックのエラー（ENOSPC、2 回）の 2 経路で確認する。
 it
   .skipIf(process.platform === 'win32')
   .each(['parked-write-limit', 'write-callback-error'])(
@@ -352,6 +392,8 @@ it
   },
 );
 
+// 【補足】'error' の購読者が 1 つもないときは console.error に出力するフォールバックがある。
+// その console.error 自体が例外を投げても、保留中の終了通知と fd のクローズ・予算の返却が行われることを確認する。
 it.skipIf(process.platform === 'win32')(
   'contains a failing console fallback without skipping parked exit or cleanup',
   async () => {
@@ -393,6 +435,10 @@ it.skipIf(process.platform === 'win32')(
   },
 );
 
+// 【補足】書き込みキューの上限超過には pty ごと（per-pty）とプロセス全体（process）の 2 種類がある。
+// どちらでも、キューに残っていた未送信の入力が破棄されたことを hasUndeliveredData: true と
+// メッセージ（"undelivered input was discarded"）で報告し、出力側（output）と誤記しないことを確認する。
+// processPtyBudget はモジュール全体で共有されるので、finally で必ず元の値に戻す。
 it.skipIf(process.platform === 'win32').each(['per-pty', 'process'])(
   'reports discarded queued input on the %s write cap',
   async (scope) => {
@@ -474,6 +520,8 @@ it.skipIf(process.platform === 'win32').each(['per-pty', 'process'])(
   },
 );
 
+// 【補足】本物の PTY を使うテスト（bun-pty.test.ts）で使っている後片付けフック cleanupPtys を、
+// このモック環境で動かし、本番コードの予算返却が正しく行われることを確認する（返却漏れがあれば cleanupPtys が失敗する）。
 it.skipIf(process.platform === 'win32').each(['per-pty', 'process'])(
   'runs the native-suite cleanup hook against production refunds on the %s cap',
   async (scope) => {
@@ -511,6 +559,9 @@ it.skipIf(process.platform === 'win32').each(['per-pty', 'process'])(
       // Use the very same cleanup implementation registered by the native
       // suite. Handle rejection before advancing time, then rethrow it so a
       // production refund leak fails at the cleanup assertion itself.
+      // 日本語: ネイティブ側のテストスイートが登録しているのとまったく同じ後片付け実装を使う。
+      // 時間を進める前に reject を処理しておき、その後で投げ直す。これにより本番コードの予算返却漏れは
+      // 後片付けの検証そのもので失敗として現れる。
       const cleanup = cleanupPtys([pty]).then(
         () => ({ error: undefined }),
         (error: unknown) => ({ error }),
@@ -536,6 +587,7 @@ it.skipIf(process.platform === 'win32').each(['per-pty', 'process'])(
   },
 );
 
+// 【補足】生きている PTY への kill() は、指定したシグナル（省略時は SIGHUP）をそのまま子の PID に送ること。
 it.skipIf(process.platform === 'win32').each([undefined, 'SIGTERM'])(
   'still forwards %s when killing a live PTY',
   async (signal) => {
@@ -562,6 +614,9 @@ it.skipIf(process.platform === 'win32').each([undefined, 'SIGTERM'])(
   },
 );
 
+// 【補足】ネイティブ終了後、またはリソース上限による強制終了の後は、kill() を呼んでもシグナルを送らないこと。
+// 終了済みの PID は OS により別プロセスへ再利用されうるので、送ると無関係なプロセスを殺してしまう。
+// リソース上限による強制終了では、まずプロセスグループ（-pid）と本体に SIGTERM、500ms 後に SIGKILL を送る。
 it
   .skipIf(process.platform === 'win32')
   .each(['native-exit', 'resource-failure'])(
@@ -605,6 +660,15 @@ it
   },
 );
 
+// 【補足】「所有する子孫プロセス」へのフォールバック: 強制終了時には ps で子孫を列挙して記録しておき、
+// リーダー（PTY の直接の子）が終了・回収された後でも、SIGTERM に応じない子孫へ 500ms 後に SIGKILL を送る。
+// ただし回収された PID が別プロセスに再利用された場合（開始時刻 'recycled-root' が記録と異なる）は、
+// その PID やその新しい子（unrelatedPid）にはシグナルを送らない。ps の行は「pid 親pid [scope] 開始時刻」の形式。
+// mode ごとの違い:
+// - exit-before-fallback: SIGTERM 送信後、SIGKILL の前にリーダーが終了
+// - exit-during-term-group: グループへの SIGTERM 送信中にリーダーが終了（本体への SIGTERM は省略される）
+// - exit-during-kill-group: グループへの SIGKILL 送信中にリーダーが終了
+// - still-live-after-fd-close: fd が閉じてもリーダーが生きている（全員に SIGKILL）
 it
   .skipIf(process.platform === 'win32')
   .each([
@@ -674,8 +738,10 @@ it
       expect(vi.getTimerCount()).toBe(1);
       if (mode === 'exit-before-fallback') reapLeader();
       // Native leader exit does not prove TERM-resistant descendants exited.
+      // 日本語: ネイティブのリーダー終了は、SIGTERM に応じない子孫が終了したことの証明にはならない。
       expect(descendantAlive).toBe(true);
       // Closing the fd and refunding budgets must preserve owned-child cleanup.
+      // 日本語: fd を閉じて予算を返却しても、所有する子プロセスの後片付けは維持されなければならない。
       fake.readCallback!(
         Object.assign(new Error('mock EIO'), { code: 'EIO' }),
         0,

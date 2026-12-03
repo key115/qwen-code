@@ -21,6 +21,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * misses it on actual InnoDB (R23's production topology); READ COMMITTED and the H2 controls could
  * never show the miss. The race is driven with two live connections: no synthetic read the
  * production path lacks.
+ *
+ * 日本語
+ * 「判定（verdict）」と「子セッションの作成（mint）」の境目を REPEATABLE READ（RR）で確かめる証人テスト。
+ * RR では、コミットしようとするトランザクションのスナップショットは、判定が行ロックを取るよりずっと前の
+ * 通常の読み取りの時点で確立してしまう。そのため、スナップショット確立後にコミットされた作成を見るには、
+ * 系譜（lineage）の読み取り自体をロック付き読み取りにしなければならない。通常の読み取りでは実際の InnoDB
+ * （R23 の本番構成）で見落とす。READ COMMITTED や H2 の対照実験ではこの見落としは決して再現できない。
+ * 競合は 2 本の実接続で起こしており、本番経路に無い人工的な読み取りは入れていない。
+ *
+ * 【補足】このファイルの役割: 子エージェント実行（child_run）が「一度も開始されなかった」と判定して記録する
+ * JdbcManagedExtensionRecordStore.reconcileNeverStartedVerdict() が、判定の直前に別接続で子セッションが
+ * 作成（コミット）されていた場合に、それを見落とさず child_run_lineage_minted で拒否することを実 MySQL で検証する。
+ * 見落とすと「実際には起動した子エージェント」を「未起動」と誤記録し、結果の取りこぼしや二重実行につながる。
  */
 class ManagedExtensionRecordVerdictReconcileMySqlIT {
     private static final String TENANT = "tenant-rr";
@@ -56,6 +69,10 @@ class ManagedExtensionRecordVerdictReconcileMySqlIT {
                         parent,
                         runId);
                 String childId = "child-" + UUID.randomUUID();
+                // 【補足】gate = 判定を行う側の接続（RR・手動コミット）、mint = 子セッションを作る側の接続。
+                // 手順: gate で通常読み取り（スナップショット確立）→ mint で子セッションを INSERT してコミット
+                // → gate の通常読み取りでは子セッションが 0 件に見える（RR の性質）ことを確認
+                // → それでも reconcileNeverStartedVerdict は（ロック付き読み取りで）子セッションを見つけて拒否する。
                 try (Connection gate = source.getConnection();
                         Connection mint = source.getConnection()) {
                     gate.setAutoCommit(false);
@@ -140,6 +157,8 @@ class ManagedExtensionRecordVerdictReconcileMySqlIT {
         }
     }
 
+    // 【補足】「子エージェントは失敗、実行は未開始が証明済み（not_started_proven）」という判定レコードを作る。
+    // namedId を渡すと、判定に子セッション ID を明示する（このテストでは null で未指定）。
     private static JsonNode verdict(String namedId) {
         var record = JSON.createObjectNode();
         record.put("kind", "child_agent");

@@ -20,9 +20,16 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
+// 【補足】このファイルの役割: JdbcManagedToolResultStore（ツール実行結果と、そこから作られる成果物 artifact の保存）の
+// SQL 発行パターンを、JdbcTemplate を Mockito でモック化して検証する単体テスト。実 DB は使わず、
+// 「何回・どんな SQL・どんな引数で問い合わせたか」だけを見る（N+1 問題や余計な集計クエリの混入を防ぐため）。
 class ManagedToolResultCaptureTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】ジャーナルイベント 2 件分のツール結果受領（receipt）を取り込むとき、既存確認の SELECT は 1 回、
+    // INSERT は 2 行まとめた batchUpdate 1 回で済むこと。さらに同じ executionCallId で内容（sequence）が
+    // 変わったイベントを渡すと、DB に触れる前に "source changed" で拒否すること（取り込み元の改ざん・不整合の検知）。
+    // doReturn(1_000L) は現在時刻の取得クエリを固定値で返すためのスタブ【推測】。
     @Test
     void capturesMultipleReceiptsWithOneLookupAndOneBatchAndRejectsConflicts() throws Exception {
         var jdbc = mock(JdbcTemplate.class);
@@ -52,6 +59,11 @@ class ManagedToolResultCaptureTest {
         verifyNoInteractions(jdbc);
     }
 
+    // 【補足】ワークスペースの成果物一覧の 1 ページ目:
+    // - 1 回のクエリで、READY のツール結果・PUBLIC セッション・削除中でない・閲覧権限（owner_only なら所有者のみ）で絞り込む。
+    // - LIMIT は要求件数 + 1（=3）で取り、余分な 1 行があれば hasMore=true と判定する（件数取得クエリが不要になる定番手法）。
+    // - watermark（透かし＝この一覧の上限 ID）は先頭行の ID（42）を使い、MAX() の別集計は行わない。
+    // - lastId は返した最後の行の ID（40）。
     @Test
     void workspaceArtifactFirstPageUsesOneFilteredQueryAndTheFirstRowWatermark() throws Exception {
         var jdbc = mock(JdbcTemplate.class);
@@ -83,6 +95,8 @@ class ManagedToolResultCaptureTest {
         assertThat(args.getValue()).containsExactly("t", "w", "w", actorKey, 3);
     }
 
+    // 【補足】2 ページ目以降は「a.id <= watermark（1 ページ目時点の上限）」と「a.id < lastId（前ページの続き）」の
+    // 両方で絞り込む。こうすると一覧中に新しい成果物が追加されても、ページに割り込んで重複・ずれが起きない。
     @Test
     void workspaceArtifactContinuationKeepsBothIdBoundsAndTheOriginalWatermark() throws Exception {
         var jdbc = mock(JdbcTemplate.class);
@@ -106,6 +120,7 @@ class ManagedToolResultCaptureTest {
         assertThat(args.getValue()).containsExactly("t", "w", "w", actorKey, 42L, 40L, 3);
     }
 
+    // 【補足】結果が空のとき、1 ページ目なら watermark=0、続きのページなら渡された watermark をそのまま返すこと。
     @Test
     void emptyWorkspaceArtifactPagesKeepZeroOrSuppliedWatermarks() {
         var jdbc = mock(JdbcTemplate.class);
@@ -124,6 +139,8 @@ class ManagedToolResultCaptureTest {
         }
     }
 
+    // 【補足】不正なページ指定（limit が 0 や 101 以上、watermark と lastId の片方だけ指定、負の watermark）は
+    // SQL を発行する前に拒否すること（verifyNoInteractions で DB に一切触れていないことを確認）。
     @Test
     void rejectsInvalidWorkspaceArtifactPagesBeforeQuerying() {
         var jdbc = mock(JdbcTemplate.class);
@@ -143,6 +160,8 @@ class ManagedToolResultCaptureTest {
         verifyNoInteractions(jdbc);
     }
 
+    // 【補足】jdbc.query() が呼ばれたら、渡された RowMapper に ResultSet のモックを 1 行ずつ食わせて結果リストを作るスタブ。
+    // 本物の RowMapper（JSON 列のパース処理）をそのまま動かすための仕掛け。long... ids は Java の可変長引数。
     private static void stubWorkspaceRows(JdbcTemplate jdbc, long... ids) {
         doAnswer(invocation -> {
             RowMapper<?> mapper = invocation.getArgument(1);

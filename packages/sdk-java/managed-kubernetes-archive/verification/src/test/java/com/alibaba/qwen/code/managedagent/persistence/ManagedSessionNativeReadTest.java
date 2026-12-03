@@ -46,6 +46,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: CSI 専用（プライベート）セッションのオーナーが、MySQL に直接保存されたリソース本文
+// （MYSQL_INLINE）を読み出す「ネイティブ読み取り」JdbcManagedSessionStore.readOwnerResource() の安全性を確認するテスト。
+// 【補足】読み取りの流れ（テストから読み取れる範囲）:
+// 1. 短いトランザクションで権限・状態を確認し、受領記録（ma_request_receipt, state=OPEN）と
+//    読み取りリース（ma_read_lease）を作る（admission）。
+// 2. トランザクションの外で本文を取得（fetch）する。
+// 3. 別の短いトランザクションで結果を検証し、受領記録を RETURNED（結果確定）にしてリースを消す。
+//    途中で失敗し結果が不明なら UNKNOWN / OPEN のまま証跡を残す。
+// テストでは FaultSource（JDBC の Connection/Statement/ResultSet を動的プロキシで包む DataSource）で
+// fetch の瞬間に割り込み処理（onFetch）を差し込んだり、close 時の障害を注入したりする。
+// StoreLockTrace は発行された SQL とトランザクションを記録し、ロック順序（ルート→ヘッド）を検証する補助クラス。
 class ManagedSessionNativeReadTest {
     private static final String TOKEN = "csi-original-writer-token-for-test";
     private static final byte[] BYTES = "original resource".getBytes(StandardCharsets.UTF_8);
@@ -61,6 +72,9 @@ class ManagedSessionNativeReadTest {
     private WorkspaceCsiReservationStore.Reservation reservation;
     private WorkspaceCsiRegistration registration;
 
+    // 【補足】準備手順: H2 に Flyway で管理スキーマを作成 → CSI ストレージを登録 → CSI ランタイム要求を作成 →
+    // binding を作って claim → ストレージを予約 → attestation で稼働状態にする → 書き込み権（writer）を取得 →
+    // 検証日時が 2000-01-01 のリソース本文を 1 件挿入する（検証日時が更新されたかを後で判定するため古い値にしている）。
     @BeforeEach
     void setUp() {
         var raw = new DriverManagerDataSource("jdbc:h2:mem:native-read-" + UUID.randomUUID()
@@ -82,7 +96,7 @@ class ManagedSessionNativeReadTest {
         binding = bindings.claimOperation(binding.getBindingId(), "operator", Duration.ofSeconds(120));
         reservation = reservations.reserve(registration, bindings, binding, UUID.randomUUID().toString());
         var seed = binding.getProvisionSeed();
-        var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("https://original.example.invalid"),
+        var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("https://original.example.invalid"), // 【補足】接続されないダミー URL
                 seed.getToken(), seed.getLeaseId(), seed.getEpoch());
         binding = bindings.compareAndSet(binding, binding.withAttestation(lease,
                 new RuntimeResourceHandle("kubernetes-workspace", 3, Map.of("podUid", "fixture-original")),
@@ -98,6 +112,7 @@ class ManagedSessionNativeReadTest {
                 ToolPublicationContract.sha256(BYTES), BYTES);
     }
 
+    // 【補足】障害注入を解除してから H2 を SHUTDOWN し、インメモリ DB を破棄する。
     @AfterEach
     void closeOwnedDatabase() {
         source.onFetch = () -> {};
@@ -105,6 +120,8 @@ class ManagedSessionNativeReadTest {
         jdbc.execute("SHUTDOWN");
     }
 
+    // 【補足】検証内容: CSI セッションの書き込みリース更新（renewWriter）と、拒否されるコミット（未アクティベートのため
+    // csi_original_activation_unavailable）が、どちらも 1 つのトランザクション内でルート行→ヘッド行の順に各 1 回だけロックすること。
     @Test
     void csiRenewAndRejectedCommitReuseOnlyTheirOwnTransactionLocks() {
         trace.clear();
@@ -120,6 +137,7 @@ class ManagedSessionNativeReadTest {
         assertThat(trace.events()).anyMatch(event -> event.phase() == StoreLockTrace.Phase.ROLLBACK);
     }
 
+    // 【補足】ロック順序（ルート→ヘッド）、単一トランザクションであること、ヘッドとルートの読み取り回数を検証する共通処理。
     private void assertRootAndHeadCounts(int rootCount, int headCount) {
         trace.assertRootBeforeHead("tenant", session);
         trace.assertOneTransaction("tenant", session);
@@ -128,6 +146,9 @@ class ManagedSessionNativeReadTest {
                 .startsWith("select tenant_id, session_id, is_csi_guard from ma_session "))).hasSize(rootCount);
     }
 
+    // 【補足】検証内容: アクティベート前でも本文を読み出せ、2 回の読み取りはそれぞれ別のトランザクション
+    // （admission と completion で各 2 回、計 4 回）でルート→ヘッドの順にロックすること。
+    // 受領記録は読み取りごとに別 ID で 2 件残り、どちらも RETURNED / verified、書き込みトークンはハッシュで記録され、リースは残らない。
     @Test
     void readsBeforeActivationAndRetainsDistinctOriginalHistory() {
         trace.clear();
@@ -154,6 +175,7 @@ class ManagedSessionNativeReadTest {
         assertThat(history.getFirst().get("read_id")).isNotEqualTo(history.getLast().get("read_id"));
     }
 
+    // 【補足】検証内容: 退役（retire）でシールされた後は、未アクティベートの読み取りは受領記録を作る前・fetch の前に拒否されること。
     @Test
     void sealingRefusesUnactivatedReadersBeforeHistoryOrFetch() {
         retire();
@@ -164,6 +186,8 @@ class ManagedSessionNativeReadTest {
         assertThat(count("ma_read_lease")).isZero();
     }
 
+    // 【補足】検証内容: fetch はトランザクションの外で実行され、その時点で受領記録は OPEN、リースは 1 件ある。
+    // fetch 中に退役が始まると読み取りは失敗するが、OPEN の受領記録とリースは証跡として残り、予約は DRAINING になる。
     @Test
     void admittedFetchRunsOutsideSqlAndRetainsEvidenceAfterOriginalSeal() {
         source.onFetch = () -> {
@@ -178,6 +202,9 @@ class ManagedSessionNativeReadTest {
         assertThat(reservations.inspect(registration).phase()).isEqualTo("DRAINING");
     }
 
+    // 【補足】検証内容: fetch 後の ResultSet / Statement / Connection の close で失敗した場合、
+    // 受領記録は UNKNOWN（終了時刻なし）、リースは残り、検証日時は更新されないこと。
+    // その後の再試行は成功するが、古い UNKNOWN の記録を書き換えず（新しい記録が増えて計 2 件）、リースも 1 件のまま。
     @ParameterizedTest
     @ValueSource(strings = {"result", "statement", "connection"})
     void physicalJdbcCleanupFailureKeepsUnknownAndRetryCannotEraseIt(String fault) {
@@ -201,6 +228,8 @@ class ManagedSessionNativeReadTest {
         assertThat(count("ma_read_lease")).isEqualTo(1);
     }
 
+    // 【補足】検証内容: fetch 中に読み取りリースが期限切れになったら、本文を返さず tool_output_read_expired で失敗し、
+    // 受領記録はその失敗コードで RETURNED、リースは削除、検証日時は更新しないこと。
     @Test
     void expiredDeliveryRecordsReturnedFailureWithoutVerifyingOrReturningBytes() {
         source.onFetch = () -> jdbc.update("UPDATE ma_read_lease SET expires_at = 0");
@@ -212,6 +241,8 @@ class ManagedSessionNativeReadTest {
         assertThat(verifiedAt()).isEqualTo(java.time.Instant.parse("2000-01-01T00:00:00Z").toEpochMilli());
     }
 
+    // 【補足】検証内容: fetch 中に別の書き込み者（successor）が書き込み権を引き継いだら、古い本文は返さず失敗し、
+    // 受領記録は RETURNED（終了を記録）、検証日時は更新しないこと。
     @Test
     void writerTakeoverRecordsOldEndWithoutDeliveringOldBytes() {
         source.onFetch = () -> jdbc.update(
@@ -222,6 +253,8 @@ class ManagedSessionNativeReadTest {
         assertThat(verifiedAt()).isEqualTo(java.time.Instant.parse("2000-01-01T00:00:00Z").toEpochMilli());
     }
 
+    // 【補足】検証内容: fetch で取得した本文が壊れていた（ハッシュ不一致）場合は失敗し、受領記録は RETURNED になるが、
+    // 検証日時（last_verified_at）は決して更新しないこと。
     @Test
     void corruptReturnedBytesKeepKnownEndButNeverUpdateVerification() {
         source.onFetch = () -> jdbc.update("UPDATE ma_resource SET inline_bytes = ?", new byte[] {0});
@@ -230,6 +263,8 @@ class ManagedSessionNativeReadTest {
         assertThat(verifiedAt()).isEqualTo(java.time.Instant.parse("2000-01-01T00:00:00Z").toEpochMilli());
     }
 
+    // 【補足】検証内容: fetch が独自の例外で失敗し、さらに受領記録の writer_id が改ざんされていて完了処理も失敗した場合、
+    // 元の fetch の例外をそのまま投げ（完了処理の失敗は suppressed として添付）、受領記録は OPEN、リースも残ること。
     @Test
     void completionIdentityFailurePreservesOpenAndOriginalFetchError() {
         source.onFetch = () -> {
@@ -243,6 +278,8 @@ class ManagedSessionNativeReadTest {
         assertThat(verifiedAt()).isEqualTo(java.time.Instant.parse("2000-01-01T00:00:00Z").toEpochMilli());
     }
 
+    // 【補足】検証内容: 既存トランザクション内からの読み取りは拒否されること。また本文がオブジェクトストレージ
+    // （TOOL_PUBLICATION）にある場合は csi_inline_resource_required で拒否され、受領記録もリースも作らないこと。
     @Test
     void ownerBoundaryRefusesAmbientTransactionAndObjectStorage() {
         assertThatThrownBy(() -> transactions.execute(status -> read())).isInstanceOf(IllegalStateException.class);
@@ -254,6 +291,7 @@ class ManagedSessionNativeReadTest {
         assertThat(count("ma_read_lease")).isZero();
     }
 
+    // 【補足】検証内容: 不正な書き込みトークンや別のワークスペースを指定した読み取りは、admission の前に拒否されること。
     @Test
     void invalidCredentialAndWrongWorkspaceRefuseBeforeAdmission() {
         assertThatThrownBy(() -> store.readOwnerResource("tenant", "workspace", session, "resource", "x".repeat(32)))
@@ -264,6 +302,8 @@ class ManagedSessionNativeReadTest {
         assertThat(count("ma_read_lease")).isZero();
     }
 
+    // 【補足】検証内容: CSI ではない通常のセッションのオーナーは、従来の汎用読み取り経路で本文を読め、
+    // CSI 用の受領記録やリースは作られないこと（ネイティブ読み取りの仕組みが通常セッションに影響しない）。
     @Test
     void ordinaryJournalOnlyOwnerKeepsGenericReaderWithoutNativeHistory() {
         String ordinary = "ordinary-session";
@@ -282,10 +322,12 @@ class ManagedSessionNativeReadTest {
         assertThat(count("ma_read_lease")).isZero();
     }
 
+    // 【補足】テスト対象の読み取りを呼ぶ短縮ヘルパー。
     private ManagedSessionStoreModels.StoredResource read() {
         return store.readOwnerResource("tenant", "workspace", session, "resource", TOKEN);
     }
 
+    // 【補足】CSI_RESOURCE_READ の受領記録を作成順に読み、result_json の各項目と state を 1 つの Map にまとめて返す。
     private java.util.List<java.util.Map<String, Object>> readReceipts() {
         return jdbc
                 .queryForList(
@@ -323,6 +365,7 @@ class ManagedSessionNativeReadTest {
                 .toList();
     }
 
+    // 【補足】受領記録の writer_id を forged に書き換えて、完了処理の本人確認を失敗させる（改ざんの模擬）。
     private void tamperReadWriter() {
         String body =
                 jdbc.queryForObject(
@@ -343,6 +386,7 @@ class ManagedSessionNativeReadTest {
         }
     }
 
+    // 【補足】テーブルの行数を数える。ma_request_receipt は CSI_RESOURCE_READ の記録だけに絞る。
     private int count(String table) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM " + table
                         + ("ma_request_receipt".equals(table)
@@ -350,20 +394,24 @@ class ManagedSessionNativeReadTest {
                                 : ""), Integer.class);
     }
 
+    // 【補足】リソースの最終検証日時（エポックミリ秒）。初期値 2000-01-01 から変わっていないかの確認に使う。
     private Long verifiedAt() {
         return jdbc.queryForObject(
                 "SELECT last_verified_at FROM ma_resource", Long.class);
     }
 
+    // 【補足】ストレージ予約の退役を開始し、セッションをシールする。
     private void retire() {
         reservations.beginRetirement(registration, bindings, binding, reservation, UUID.randomUUID().toString());
     }
 
+    // 【補足】ManagedAgentException が指定のエラーコードで投げられることを確認する。
     private static void assertCode(Runnable action, String code) {
         assertThatThrownBy(action::run).isInstanceOfSatisfying(ManagedAgentException.class,
                 error -> assertThat(error.getCode()).isEqualTo(code));
     }
 
+    // 【補足】リフレクション呼び出しで包まれた例外（InvocationTargetException）をほどいて元の例外を投げ直す。
     private static Object invoke(Object target, Method method, Object[] args) throws Throwable {
         try {
             return method.invoke(target, args);
@@ -372,6 +420,11 @@ class ManagedSessionNativeReadTest {
         }
     }
 
+    // 【補足】障害注入用の DataSource。
+    // - トランザクション外で ma_resource の本文を SELECT する文（＝ fetch）を検出し、その Statement をプロキシで包む。
+    // - executeQuery の直前に onFetch を実行（読み取り中に他の変更が起きた状況を再現）。
+    // - closeFailure が "result" / "statement" / "connection" なら、それぞれの close で SQLException を投げる。
+    // equals/hashCode はプロキシ自身の同一性で判定し、Spring のリソース管理が正しく動くようにしている。
     private static final class FaultSource extends DelegatingDataSource {
         private Runnable onFetch = () -> {};
         private String closeFailure = "";

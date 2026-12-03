@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /plugins 画面の「インストール済みプラグイン管理」タブの入口コンポーネント。
+// - 呼び出し元: PluginBrowser/PluginSettings.tsx。
+// - 処理は 3 層に分かれている（MVC に近い分担）:
+//   1. useInstalledPluginItems … 表示対象のプラグイン一覧（データ）を集める
+//   2. buildInstalledPluginPresentation … 各項目の表示用ラベル・状態などを作る（プレゼンテーション）
+//   3. useInstalledPluginsController … キー操作・有効化/無効化/アンインストールなどの状態遷移（コントローラ）
+//   描画そのものは InstalledPluginsView が行う。
 import type React from 'react';
 import { useMemo } from 'react';
 import type { Config } from '@qwen-code/core';
@@ -32,6 +39,7 @@ export interface ManagePluginsProps {
   targetAction?: 'enable' | 'disable' | 'uninstall';
 }
 
+// 【補足】useMemo で items が変わったときだけ「id → 表示情報」の Map を作り直す（毎回の再計算を避ける）。
 export function ManagePlugins(props: ManagePluginsProps): React.JSX.Element {
   const items = useInstalledPluginItems(props);
   const presentation = useMemo(

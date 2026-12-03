@@ -15,6 +15,16 @@ import {
   reportOpenAiRequest,
 } from './gen-ai-request.js';
 
+// 【補足】このファイルの役割: gen-ai-request.ts のうち「リクエストのパラメーター属性」と「レスポンス属性」部分の単体テスト。
+// - extract*RequestAttributes(): 各プロバイダー（OpenAI 互換 / Anthropic / Gemini）のリクエスト本文から、
+//   temperature や max_tokens などを OTel GenAI 規約の gen_ai.request.* 属性へ変換する。
+//   不正値・曖昧な値（別名が食い違う等）は推測せずに省略する。
+// - createGenAiRequestObserverContext() / reportOpenAiRequest(): リトライがあっても最初のリクエストだけを記録する観測機構。
+// - controller.recordResponseAttribute(): 応答側の追加属性（例: OpenRouter が実際に使った提供元）を、
+//   有効な試行ハンドルからだけ書き込めるようにする。
+// 本番の呼び出し元は loggingContentGenerator.ts と各プロバイダーの ContentGenerator 実装。
+
+// 【補足】属性の書き込みを attributes に記録するスパンのモック。recording=false で記録対象外、throws=true で書き込み時に例外。
 function createSpan(options: { recording?: boolean; throws?: boolean } = {}): {
   span: Span;
   attributes: Attributes;
@@ -37,6 +47,8 @@ function createSpan(options: { recording?: boolean; throws?: boolean } = {}): {
 }
 
 describe('GenAI request attribute extraction', () => {
+  // 【補足】OpenAI 互換リクエストの各フィールドと属性名の対応（n → choice.count、stop → stop_sequences 配列 など）。
+  // temperature: 0 のような falsy な値も正しく記録されることを含めて確認する。
   it('extracts all OpenAI-compatible fields', () => {
     expect(
       extractOpenAiRequestAttributes({
@@ -61,6 +73,8 @@ describe('GenAI request attribute extraction', () => {
     });
   });
 
+  // 【補足】出力トークン上限は提供元によって max_tokens / max_completion_tokens / max_new_tokens と名前が違う。
+  // どれでも gen_ai.request.max_tokens にまとめ、複数指定されていても値が一致すればよい。
   it.each([
     ['max_tokens', { max_tokens: 11 }],
     ['max_completion_tokens', { max_completion_tokens: 11 }],
@@ -75,6 +89,7 @@ describe('GenAI request attribute extraction', () => {
     });
   });
 
+  // 【補足】別名同士で値が食い違う・整数でない・NaN・安全な整数範囲外の場合は、どれが本当か分からないので記録しない。
   it.each([
     { max_tokens: 10, max_completion_tokens: 11 },
     { max_tokens: 10, max_completion_tokens: 10.5 },
@@ -84,6 +99,7 @@ describe('GenAI request attribute extraction', () => {
     expect(extractOpenAiRequestAttributes(request)).toEqual({});
   });
 
+  // 【補足】n=1 は既定値なので規約に従い省略する。0 や負数は不自然でも、送った値そのものとして記録する。
   it('omits choice count one but preserves other safe integers', () => {
     expect(extractOpenAiRequestAttributes({ n: 1 })).toEqual({});
     expect(extractOpenAiRequestAttributes({ n: 0 })).toEqual({
@@ -106,6 +122,8 @@ describe('GenAI request attribute extraction', () => {
     ).toEqual({});
   });
 
+  // 【補足】Object.create(proto) で作ったオブジェクトは、proto のプロパティを継承（プロトタイプチェーン）で読めてしまう。
+  // リクエスト本文として実際に送られるのは自身のプロパティ（own property）だけなので、継承分は無視することを確認する。
   it('requires own properties', () => {
     const request = Object.create({
       n: 2,
@@ -120,6 +138,7 @@ describe('GenAI request attribute extraction', () => {
     });
   });
 
+  // 【補足】reasoning_effort（推論の強さ）は提供元ごとに値が異なるので、正規化せず文字列をそのまま記録する。
   it.each([
     'low',
     'medium',
@@ -135,6 +154,7 @@ describe('GenAI request attribute extraction', () => {
     ).toEqual({ 'gen_ai.request.reasoning.level': reasoningEffort });
   });
 
+  // 【補足】空文字や文字列以外は記録しない。%j はテスト名に値を JSON 形式で埋め込む指定。
   it.each([undefined, null, '', 1, false, [], {}])(
     'omits invalid reasoning effort %j',
     (reasoningEffort) => {
@@ -144,12 +164,15 @@ describe('GenAI request attribute extraction', () => {
     },
   );
 
+  // 【補足】提供元独自の入れ子フィールド（reasoning.effort）からは推測しない（トップレベルの reasoning_effort のみ）。
   it('does not infer reasoning effort from nested provider fields', () => {
     expect(
       extractOpenAiRequestAttributes({ reasoning: { effort: 'high' } }),
     ).toEqual({});
   });
 
+  // 【補足】停止シーケンスは配列のコピーを記録する（toBe で別オブジェクトであることを確認）。元の配列が後で
+  // 変更されても属性が変わらないようにするため。文字列以外を含む配列は記録しない。
   it('preserves and copies valid stop sequences', () => {
     const stop = ['one', 'two'];
     const attributes = extractOpenAiRequestAttributes({ stop });
@@ -163,6 +186,7 @@ describe('GenAI request attribute extraction', () => {
     expect(extractOpenAiRequestAttributes({ stop: ['one', 2] })).toEqual({});
   });
 
+  // 【補足】Anthropic API には frequency/presence penalty が無いので、本文に入っていても記録しない。
   it('extracts Anthropic fields without unsupported penalties', () => {
     expect(
       extractAnthropicRequestAttributes({
@@ -181,6 +205,8 @@ describe('GenAI request attribute extraction', () => {
     });
   });
 
+  // 【補足】Gemini 形式では生成パラメーターは config の中にある。トップレベルの candidateCount（99）は無視し、
+  // 実際に送られる config 側の値を使う。
   it('extracts fields from the final Gemini config', () => {
     expect(
       extractLlmRequestAttributes({
@@ -212,7 +238,10 @@ describe('GenAI request attribute extraction', () => {
   });
 });
 
+// 【補足】リクエスト観測の規則: リトライや fallback で同じスパン内に複数回リクエストしても、
+// 属性に書くのは最初の 1 回分だけ（最初が空や失敗でも、その 1 回で「消費済み」になる）。
 describe('GenAI request observer', () => {
+  // 【補足】最初のリクエストが空 {} なので何も記録されず、2 回目の値も書かれない。
   it('records only the first request snapshot', () => {
     const { span, attributes } = createSpan();
     const requestContext = createGenAiRequestObserverContext(
@@ -229,6 +258,7 @@ describe('GenAI request observer', () => {
     expect(attributes).toEqual({});
   });
 
+  // 【補足】reasoning_effort も最初の値（high）が残り、後の試行で上書き・削除されない。
   it('retains the first reasoning effort across request attempts', () => {
     const { span, attributes } = createSpan();
     const requestContext = createGenAiRequestObserverContext(
@@ -243,6 +273,7 @@ describe('GenAI request observer', () => {
     expect(attributes).toEqual({ 'gen_ai.request.reasoning.level': 'high' });
   });
 
+  // 【補足】最初のリクエストの解析が例外で失敗しても、2 回目の値で代わりに記録しない（最初の 1 回は消費済み）。
   it('consumes the first snapshot when extraction fails', () => {
     const { span, attributes } = createSpan();
     const requestContext = createGenAiRequestObserverContext(
@@ -264,6 +295,7 @@ describe('GenAI request observer', () => {
     expect(attributes).toEqual({});
   });
 
+  // 【補足】別々の Context に紐づく観測者同士で値が混ざらない。
   it('keeps concurrent observer contexts isolated', () => {
     const first = createSpan();
     const second = createSpan();
@@ -291,6 +323,7 @@ describe('GenAI request observer', () => {
     });
   });
 
+  // 【補足】記録しないスパン（サンプリング対象外）には観測者を登録しない（無駄な変換処理を避ける）。
   it('does not install an observer for a non-recording span', () => {
     const { span, attributes } = createSpan({ recording: false });
     const requestContext = createGenAiRequestObserverContext(
@@ -301,6 +334,7 @@ describe('GenAI request observer', () => {
     expect(attributes).toEqual({});
   });
 
+  // 【補足】Context の setValue/getValue が例外を投げても、呼び出し側（LLM 呼び出し）に例外を伝えない。
   it('does not let context failures escape', () => {
     const { span } = createSpan();
     const brokenParent = {
@@ -333,6 +367,7 @@ describe('GenAI request observer', () => {
     ).not.toThrow();
   });
 
+  // 【補足】テレメトリ無効時など観測者が登録されていない Context でも安全に呼べる。
   it('does nothing without an observer', () => {
     expect(() =>
       reportOpenAiRequest({ temperature: 0.5 }, ROOT_CONTEXT),
@@ -340,8 +375,12 @@ describe('GenAI request observer', () => {
   });
 });
 
+// 【補足】controller.recordResponseAttribute(ハンドル, 属性名, 値) のテスト。応答ヘッダーなどから得た追加情報
+// （例: OpenRouter が実際に振り分けた提供元 'openrouter.provider'）をスパンに書く。
+// ハンドルには「どのコントローラーの、何回目（generation）の試行か」が入っており、
+// 古い試行や別のコントローラーのハンドルからの書き込みを拒否する。
 describe('GenAI response attributes', () => {
-  /** A live observer whose span collects attributes, plus its handle. */
+  /** A live observer whose span collects attributes, plus its handle. （属性を集めるスパンを持つ有効な観測者と、その試行ハンドル） */
   function observed() {
     const { span, attributes } = createSpan();
     const exchange = createGenAiExchange(ROOT_CONTEXT, span, {
@@ -362,6 +401,7 @@ describe('GenAI response attributes', () => {
     expect(attributes).toEqual({ 'openrouter.provider': 'Parasail' });
   });
 
+  // 【補足】同じ試行内で複数回書いた場合は後の値で上書きする（実際に応答した試行の値を残すため）。
   it('overwrites an earlier value so a retry reports the answering attempt', () => {
     const { attributes, controller, handle } = observed();
     controller.recordResponseAttribute(handle, 'openrouter.provider', 'Stale');
@@ -391,6 +431,8 @@ describe('GenAI response attributes', () => {
     // The retry path reuses one span, so a stale handle and a live one have
     // the same controller: only the generation tells them apart, and the
     // foreign-controller case below cannot exercise that check.
+    // リトライ経路では 1 つのスパンを使い回すので、古いハンドルと有効なハンドルは同じコントローラーを持つ。
+    // 両者を区別できるのは世代（generation）だけであり、下の「別コントローラー」のケースではこの検査を確認できない。
     const { span, attributes } = createSpan();
     const exchange = createGenAiExchange(ROOT_CONTEXT, span, {
       captureContent: false,
@@ -414,6 +456,7 @@ describe('GenAI response attributes', () => {
     });
     controller.recordResponseAttribute(handle, 'openrouter.provider', 'ok');
     // A foreign controller's handle must not reach this controller's span.
+    // 別のコントローラーのハンドルが、このコントローラーのスパンに書き込めてはならない。
     exchange.controller.recordResponseAttribute(
       handle,
       'openrouter.provider',
@@ -426,6 +469,8 @@ describe('GenAI response attributes', () => {
     // Both exchanges open one attempt, so both handles carry generation 1 and
     // only the controller identity separates them. Without that check the
     // write would land on this exchange's span.
+    // どちらの exchange も試行を 1 回ずつ開始しているので、両方のハンドルは世代 1 を持ち、区別できるのは
+    // コントローラーの同一性だけになる。その検査が無ければ、書き込みがこの exchange のスパンに入ってしまう。
     const first = observed();
     const second = observed();
     first.controller.recordResponseAttribute(
@@ -436,6 +481,7 @@ describe('GenAI response attributes', () => {
     expect(first.attributes).toEqual({});
   });
 
+  // 【補足】finalize() 後はスパンが終了済みの可能性があるので、書き込みを拒否する。
   it('refuses to write after the exchange is finalized', () => {
     const { attributes, controller, handle } = observed();
     controller.finalize(true);

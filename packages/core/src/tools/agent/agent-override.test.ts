@@ -36,6 +36,21 @@ import {
   type ExecutionEnvironment,
 } from '../../services/execution-environment.js';
 
+// 【補足】このファイルの役割: ./agent.ts の createApprovalModeOverride()（サブエージェント用に承認モードを
+// 差し替えた派生 Config を作り、ツールレジストリを作り直す関数）と、関連する
+// rebuildToolRegistryOnOverride() / hasRebuiltToolRegistry() / TOOL_REGISTRY_REBUILT のテスト。
+// 背景: サブエージェントの Config は Object.create(parent) で親をプロトタイプとする「ラッパー」として作られる
+// （Java の継承とは違い、実行時にインスタンス単位で親オブジェクトへ委譲する仕組み）。ラッパーに無い
+// プロパティやメソッドは親から読まれるため、放っておくとサブエージェントが親のツール・親の承認モード・
+// 親のファイル読み取りキャッシュを使ってしまう。ここでは主に次を検証する:
+// - 子 Config のツールが子 Config に束縛され、キャッシュ・承認モードが親と独立していること
+// - 実行環境（ExecutionEnvironment、コンテナ/ワーカー）付きの子では、ファイル操作がその環境経由になること
+// - 子が承認モードを変えても親に影響しないこと（plan モード、worktree ラッパー、改訂番号など）
+// - AUTO モードで一時的に外す危険な許可ルールの strip/restore が正しい回数・時機で行われること
+// - 永続化された起動フラグ（再開時用）が再構築前に反映されること
+// 呼び出し元の本番コード: tools/agent/agent.ts の execute()、agents/forkedAgent.ts、
+// agents/background-agent-resume.ts。
+
 /**
  * Regression: Object.create(parent) is not enough to isolate a subagent's
  * core tools. The parent's tool registry caches `EditTool` /
@@ -47,11 +62,24 @@ import {
  *
  * `createApprovalModeOverride` must rebuild the registry on the override
  * Config so the core tools resolve `this.config` to the override.
+ *
+ * 日本語
+ * 回帰テスト: Object.create(parent) だけではサブエージェントのコアツールを分離できない。親のツール
+ * レジストリは、親の初期化時に `this.config = parent` で束縛された `EditTool` / `WriteFileTool` /
+ * `ReadFileTool` のインスタンスをキャッシュしている。そのため、プロトタイプチェーンをたどって
+ * `getToolRegistry()` を読むサブエージェントは、親に束縛されたツールを呼ぶことになり、そのツールは
+ * FileReadCache や承認モードをサブエージェントではなく親から読んでしまう。
+ *
+ * `createApprovalModeOverride` は上書き Config 上でレジストリを再構築し、コアツールの `this.config` が
+ * 上書き Config を指すようにしなければならない。
  */
 describe('createApprovalModeOverride bound-tool isolation', () => {
   // Use bare mode so createToolRegistry() registers only ReadFile / Edit /
   // Shell — keeps the test focused on the bound-tool path without dragging
   // in optional tools that may need extra setup (LSP, ripgrep, MCP, …).
+  // bare モードを使い、createToolRegistry() が ReadFile / Edit / Shell だけを登録するようにする。
+  // 追加のセットアップが必要な任意ツール（LSP、ripgrep、MCP など）を巻き込まず、
+  // 束縛済みツールの経路にテストを集中させるため。
   const baseParams = {
     cwd: '/tmp',
     targetDir: '/tmp',
@@ -62,9 +90,13 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     // Pin a DEFAULT baseline: these tests exercise override isolation and the
     // DEFAULT→AUTO rule strip/restore transitions, so they must not depend on
     // the constructor's default approval mode (which is now AUTO).
+    // 基準を DEFAULT に固定する: これらのテストは上書きの分離と、DEFAULT→AUTO 遷移でのルールの
+    // strip/restore を扱うので、コンストラクタの既定承認モード（現在は AUTO）に依存してはならない。
     approvalMode: ApprovalMode.DEFAULT,
   };
 
+  // 【補足】親 Config を作り、ツールレジストリを生成して private フィールド toolRegistry に直接
+  // 差し込む（通常の initialize() を通さず軽量に準備するため）。skipDiscovery で MCP 等の発見処理を省く。
   async function createParentWithRegistry(
     parent = new Config(baseParams),
   ): Promise<Config> {
@@ -76,7 +108,7 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     return parent;
   }
 
-  /** A registry-backed parent (default: a fresh bare Config) and its `mode` override. */
+  /** A registry-backed parent (default: a fresh bare Config) and its `mode` override. （レジストリ付きの親（既定は新しい bare Config）と、その `mode` 承認モードの上書き Config を作る） */
   async function createOverride(mode: ApprovalMode, parent?: Config) {
     const base = await createParentWithRegistry(parent);
     const { config: child, cleanup } = await createApprovalModeOverride(
@@ -86,9 +118,13 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     return { parent: base, child, cleanup };
   }
 
-  /** The Config a registry tool was bound to at construction. */
+  /** The Config a registry tool was bound to at construction. （レジストリのツールが生成時に束縛された Config を取り出す） */
   const boundConfig = (tool: unknown) => (tool as { config: Config }).config;
 
+  // 【補足】実行環境（ExecutionEnvironment: ツール実行をコンテナやリモートへ委譲する仕組み）付きの子では、
+  // レジストリに「実行用ファサード（EXECUTION_TOOL_NAMES、ただし LS を除く）」と tool_call / tool_search
+  // だけが登録され、read_file の実行が environment.prepare → execute 経由になる（ホストのファイルではなく
+  // コンテナ内のファイルを読む）ことを確認する。親の実行環境は未設定のまま、レジストリも別インスタンス。
   it('registers only execution facades and delegates file access through the child environment', async () => {
     const parent = await createParentWithRegistry();
     const environment = {
@@ -137,6 +173,14 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     await parent.getToolRegistry().stop();
   });
 
+  // 【補足】eagerTools: [] で全ツールを遅延（tool_search で発見してから tool_call で呼ぶ）にした状態で、
+  // 子の tool_search が次のように振る舞うことを確認する:
+  // - コンテナ用の read_file は見つかる（スキーマが返る）
+  // - 親だけで発見されたツール（parent_only_tool）と、permissions.deny で拒否された Shell は
+  //   「Not found」になる（子のレジストリにそもそも登録されない＝ホスト側のツールが漏れない）
+  // - 検索しても関数宣言リストは tool_call / tool_search のまま（setTools も呼ばれない）で、
+  //   親レジストリの遅延状態にも影響しない
+  // - 検索だけでは実行環境の prepare/execute は呼ばれない
   it('discovers deferred container tools without exposing parent tools or denied tools', async () => {
     const parent = new Config({
       ...baseParams,
@@ -215,6 +259,14 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     }
   });
 
+  // 【補足】サブエージェントの推論ループ（AgentCore.runReasoningLoop）を偽のチャットで 3 ターン回し、
+  // 遅延ツールを「tool_search で発見 → tool_call で実行」する流れを端から端まで検証する。
+  // 1 ターン目: モデルが tool_search('select:read_file') を呼ぶ
+  // 2 ターン目: モデルが tool_call で read_file を呼ぶ（ワーカー環境の execute が実行される）
+  // 3 ターン目: ツール結果 'worker file content' がモデルへのメッセージに含まれ、モデルは 'Done' と返す
+  // 「stable bridge（安定した橋渡し）」とは、発見後も関数宣言リストに read_file を追加せず
+  // tool_call 経由で呼ばせること。宣言リストが変わらないのでプロンプトキャッシュが崩れない（【推測】）。
+  // また親の LLM クライアント（getLlmClient）が一切使われないことも確認する。
   it('discovers and executes a deferred worker tool through the stable bridge', async () => {
     const parent = new Config({ ...baseParams, eagerTools: [] });
     const permissions = new PermissionManager(parent);
@@ -266,6 +318,11 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     let round = 0;
     // Record turns like a real LlmChat: the tool_call review gate rebuilds
     // its reviewed schemas from the subagent's own history.
+    // 本物の LlmChat と同じようにターンを記録する: tool_call の審査ゲートは、確認済みスキーマを
+    // サブエージェント自身の履歴から組み立て直すため（履歴に tool_search 呼び出しが無いと
+    // tool_call が「未確認のツール」として拒否されうる）。
+    // 【補足】sendMessageStream は async function*（非同期ジェネレーター）で、ストリーミング応答の
+    // チャンクを yield で 1 つずつ返す本物の API を模している。
     const history: Content[] = [];
     const sendMessageStream = vi.fn(async function* (
       _model: string,
@@ -312,6 +369,7 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
           },
         ]
       >;
+      // 【補足】n 回目のリクエストでモデルに宣言されたツール名一覧を取り出すヘルパー。
       const declaredNames = (round: number) =>
         requests[round][1].config.tools[0].functionDeclarations.map(
           (tool) => tool.name,
@@ -335,6 +393,10 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     }
   });
 
+  // 【補足】親に偽の PermissionManager を差し込み、AUTO モード用の 2 メソッドの呼び出し回数を観測できるようにする。
+  // - stripDangerousRulesForAutoMode: AUTO に入るとき、危険な許可ルール（例: 広すぎる Shell 許可）を一時的に外す
+  // - restoreDangerousRules: AUTO から出るとき、外したルールを戻す
+  // 戻し忘れるとユーザーの許可ルールが消えたままになり、二重に戻すと状態が壊れるため回数を厳密に見る。
   function attachFakePermissionManager(parent: Config) {
     const stripDangerousRulesForAutoMode = vi.fn();
     const restoreDangerousRules = vi.fn();
@@ -349,6 +411,11 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
   /**
    * Parent with a fake permission manager (optionally already in trusted
    * AUTO mode), then its `mode` override.
+   *
+   * 日本語
+   * 偽の PermissionManager を持つ親（必要なら信頼済みフォルダとして既に AUTO モードにしておく）を作り、
+   * その `mode` 承認モードの上書き Config を作る。
+   * 【補足】AUTO などの特権モードは信頼済みフォルダでしか有効にできないため、isTrustedFolder を true にモックする。
    */
   async function overrideWithFakeRules(
     mode: ApprovalMode,
@@ -367,6 +434,9 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     return { child, cleanup, ...rules };
   }
 
+  // 【補足】親が PLAN → DEFAULT と手動で plan モードを抜けると「plan 終了通知」が保留される。
+  // 子を作る時点の通知は子にもコピーされ（同じ version、ただし currentMode は子のモード）、
+  // それ以降に親で起きた plan 終了は子には伝わらない（分離されている）ことを確認する。
   it('copies the current plan-exit event before isolating approval mode', async () => {
     const parent = await createParentWithRegistry();
     parent.setApprovalMode(ApprovalMode.PLAN);
@@ -392,6 +462,8 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
   it('returns a Config whose registry is a distinct instance from the parent', async () => {
     // Parent's getToolRegistry() is what subagents would walk through if
     // we did NOT rebuild — so the parent gets a real registry to compare.
+    // 再構築しなかった場合にサブエージェントがたどるのは親の getToolRegistry() なので、
+    // 比較のため親には本物のレジストリを持たせる。
     const { parent, child } = await createOverride(ApprovalMode.AUTO_EDIT);
     const childRegistry = child.getToolRegistry();
 
@@ -405,6 +477,7 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     const childRegistry = child.getToolRegistry();
 
     // Force lazy factories to instantiate their tools on both registries.
+    // 両方のレジストリで遅延ファクトリにツールを実体化させる（ensureTool は未生成なら生成して返す）。
     const parentEdit = await parentRegistry.ensureTool(ToolNames.EDIT);
     const childEdit = await childRegistry.ensureTool(ToolNames.EDIT);
     const parentRead = await parentRegistry.ensureTool(ToolNames.READ_FILE);
@@ -419,6 +492,8 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     // resolves to child. The parent and child are distinct Config
     // instances, so this also implies their FileReadCaches and
     // ApprovalModes are independent.
+    // 核心: 親に束縛されたツールは親を、子に束縛されたツールは子を参照する。親と子は別の Config
+    // インスタンスなので、それぞれの FileReadCache と承認モードも独立していることになる。
     expect(boundConfig(parentEdit)).toBe(parent);
     expect(boundConfig(childEdit)).toBe(child);
     expect(boundConfig(parentRead)).toBe(parent);
@@ -436,11 +511,17 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     // call EditTool's execute here (it would reach the filesystem); we
     // just observe that the cache instance the bound tool would touch
     // is the child's, not the parent's.
+    // 束縛されたツールの `this.config.getFileReadCache()` は、親のキャッシュではなく子が遅延生成する
+    // 自前（own プロパティ）のキャッシュを返さなければならない。EditTool の execute はファイルシステムに
+    // 触れるので呼ばず、束縛ツールが触るはずのキャッシュインスタンスが子のものであることだけを観測する。
+    // 【補足】FileReadCache は「どのファイルをいつ読んだか」の記録で、Edit が「読まずに編集」を防ぐのに
+    // 使う。親子で共有すると、親が読んだだけのファイルを子が読まずに編集できてしまう。
     const cache = boundConfig(childEdit).getFileReadCache();
     expect(cache).toBe(child.getFileReadCache());
     expect(cache).not.toBe(parent.getFileReadCache());
   });
 
+  // 【補足】親が DEFAULT でも、YOLO（全自動承認）で作った子のツールからは YOLO が見えること。
   it('preserves the override approval mode on the bound tools', async () => {
     const parent = await createParentWithRegistry();
 
@@ -456,6 +537,7 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(boundConfig(childEdit).getApprovalMode()).toBe(ApprovalMode.YOLO);
   });
 
+  // 【補足】PLAN モードで作った子が自分で plan モードを抜けても、親のモードは変わらないこと。
   it('lets a plan-mode override leave plan mode without changing the parent', async () => {
     const { parent, child } = await createOverride(ApprovalMode.PLAN);
 
@@ -467,6 +549,9 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(parent.getApprovalMode()).toBe(ApprovalMode.DEFAULT);
   });
 
+  // 【補足】worktree 用の派生 Config（deriveWorktreeConfig）は承認モードを変更できない（例外）が、
+  // その上に重ねた承認モード上書きの子は変更でき、変更は子だけに留まることを確認する。
+  // サブエージェントを git worktree で隔離して起動する経路はこの 2 層構造になるため。
   it('lets an approval override above a worktree Config change mode', async () => {
     const parent = await createParentWithRegistry();
     const worktree = deriveWorktreeConfig(parent, '/tmp/worktree');
@@ -489,6 +574,13 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
   // revision mutations (as AgentTool installs it), the approval
   // override's write-through would land as an OWN property on the
   // worktree wrapper and shadow the session-global revision.
+  // AgentTool の隔離経路では、承認モードの上書きが deriveWorktreeConfig のラッパーの上に重なり、
+  // 両方の層がサブエージェントのツールとルート Config の間に挟まる。worktree 層が改訂の変更を
+  // （AgentTool が設定するように）転送しないと、承認上書きの書き込み転送（write-through）は worktree
+  // ラッパーの自前（own）プロパティとして書き込まれ、セッション全体の改訂を覆い隠してしまう。
+  // 【補足】JS ではプロトタイプ経由で読めるプロパティでも、`this.x = v` と代入すると代入先オブジェクト
+  // 自身に新しいプロパティができ、親の値は隠れる（シャドーイング）。それを防げているかを
+  // Object.hasOwn() で確認している。
   it('forwards Session Workflow revision mutations through a worktree wrapper beneath the approval override', async () => {
     const parent = await createParentWithRegistry(
       new Config({
@@ -518,6 +610,8 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(Object.hasOwn(worktree, 'sessionWorkflowPlanRevision')).toBe(false);
   });
 
+  // 【補足】子が plan モードを抜けた後は、isPlanModeBlocked()（plan モード中にコマンド実行などを止める判定、
+  // core/permissionFlow.ts）がもう exec 系ツールをブロックしないことを確認する。
   it('stops plan-mode blocking exec tools after a child override exits plan mode', async () => {
     const { child } = await createOverride(ApprovalMode.PLAN);
 
@@ -534,6 +628,9 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     );
   });
 
+  // 【補足】承認モードの改訂番号（revision: モード変更のたびに増えるカウンタ）は子で 0 から始まり、
+  // 子の変更は子の番号だけを進めて親の番号・モードは変えないこと。また plan 前のモード（prePlanMode、
+  // plan を抜けるときに戻す先）は親から引き継ぐこと（親は YOLO → PLAN なので YOLO）。
   it('isolates child approval-mode revisions from a parent in plan mode', async () => {
     const parent = await createParentWithRegistry();
     vi.spyOn(parent, 'isTrustedFolder').mockReturnValue(true);
@@ -559,6 +656,8 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(parent.getApprovalModeRevision()).toBe(parentRevision);
   });
 
+  // 【補足】AUTO モードの拒否カウンタ（連続ブロック回数など。一定回数を超えると AUTO を止める判断に使う）が、
+  // 親で既に増えていても子ではゼロから始まる別オブジェクトであること。
   it('starts child AUTO denial state independent from the parent', async () => {
     const parent = await createParentWithRegistry();
     parent.setAutoModeDenialState(recordBlock(parent.getAutoModeDenialState()));
@@ -578,6 +677,7 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(child.getAutoModeDenialState()).not.toBe(parentDenialState);
   });
 
+  // 【補足】親が plan モードでない場合、plan モードの子の「plan 前のモード」は親の現在モード（AUTO_EDIT）になること。
   it('uses the parent current mode as pre-plan mode when a non-plan parent creates a plan child', async () => {
     const parent = await createParentWithRegistry();
     vi.spyOn(parent, 'isTrustedFolder').mockReturnValue(true);
@@ -591,6 +691,8 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(child.getPrePlanMode()).toBe(ApprovalMode.AUTO_EDIT);
   });
 
+  // 【補足】ここから AUTO ルールの strip/restore のテスト群。
+  // AUTO の子を作るとルールが 1 回外され、子が AUTO のまま終わったら cleanup() で 1 回戻されること。
   it('restores AUTO rules when an AUTO child finishes still in AUTO mode', async () => {
     const { cleanup, stripDangerousRulesForAutoMode, restoreDangerousRules } =
       await overrideWithFakeRules(ApprovalMode.AUTO);
@@ -601,6 +703,8 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(restoreDangerousRules).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】レジストリ再構築が失敗しても、外したルールが戻されてから例外が伝わること
+  // （createApprovalModeOverride の catch 内の cleanup()）。戻さないとユーザーの許可ルールが失われる。
   it('restores AUTO rules when registry setup fails', async () => {
     const parent = await createParentWithRegistry();
     const { stripDangerousRulesForAutoMode, restoreDangerousRules } =
@@ -617,6 +721,7 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(restoreDangerousRules).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】子が自分で AUTO を抜けた時点でルールは戻されるので、cleanup() で二重に戻さないこと。
   it('does not need cleanup restore after a child leaves AUTO mode itself', async () => {
     const {
       child,
@@ -634,6 +739,8 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(restoreDangerousRules).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】親が既に AUTO の場合、ルールは親の AUTO のために外れている状態なので、子の終了時に
+  // 戻してはならない（戻すと親が AUTO のまま危険なルールが復活してしまう）。
   it('does not restore AUTO rules on cleanup when the parent is already in AUTO mode', async () => {
     const { cleanup, stripDangerousRulesForAutoMode, restoreDangerousRules } =
       await overrideWithFakeRules(ApprovalMode.AUTO, { parentInAuto: true });
@@ -644,6 +751,7 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(restoreDangerousRules).not.toHaveBeenCalled();
   });
 
+  // 【補足】同上で、子が途中で AUTO を抜けた場合も、親が AUTO のままなら戻さないこと。
   it('does not restore AUTO rules when a child leaves AUTO while the parent stays in AUTO', async () => {
     const {
       child,
@@ -661,6 +769,9 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(restoreDangerousRules).not.toHaveBeenCalled();
   });
 
+  // 【補足】親が AUTO の状態で子のモード変更が例外（フォルダが信頼されなくなり特権モードに切り替えられない）
+  // になった場合、子に自前の permissionManager プロパティが残らず、親から継承したものに戻っていること。
+  // 中途半端な状態が残ると、子だけ別の権限ルールで動いてしまう。
   it('restores the inherited permission manager when AUTO-parent mode changes throw', async () => {
     const parent = await createParentWithRegistry();
     attachFakePermissionManager(parent);
@@ -684,6 +795,8 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     ).toBe(false);
   });
 
+  // 【補足】PLAN で作った子が途中で AUTO に入った場合も、その時点でルールが外され、
+  // AUTO のまま終われば cleanup() で戻されること。
   it('restores AUTO rules when a non-AUTO child enters AUTO and finishes there', async () => {
     const {
       child,
@@ -706,6 +819,8 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     // Bare mode keeps the parent registry small; this test mostly
     // guards that copyDiscoveredToolsFrom is invoked. We verify the
     // hook is reachable by introspecting the parent registry first.
+    // bare モードでは親レジストリは小さい。このテストは主に copyDiscoveredToolsFrom が呼ばれることを守るもので、
+    // まず親レジストリを調べて、その仕組みに到達できることを確かめる。
     const beforeNames = parentRegistry.getAllToolNames().sort();
 
     const { config: child } = await createApprovalModeOverride(
@@ -715,10 +830,13 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     // Force registration of all lazy factories on the child so
     // getAllToolNames() reflects core tools too. (Without warming, only
     // already-resolved tools and discovered tools show up.)
+    // getAllToolNames() にコアツールも反映されるよう、子の遅延ファクトリをすべて登録させる
+    // （warmAll しないと、解決済みのツールと発見済みツールしか現れない）。
     await child.getToolRegistry().warmAll();
     await parentRegistry.warmAll();
 
     const childNames = child.getToolRegistry().getAllToolNames().sort();
+    // 【補足】ゴール管理ツール（get_goal / update_goal）はメインセッション専用で、サブエージェントには渡さない。
     const topLevelOnlyTools = new Set<string>([
       ToolNames.GET_GOAL,
       ToolNames.UPDATE_GOAL,
@@ -731,9 +849,13 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     // The child registry copies discovered tools and rebuilds the same core
     // toolset, except for session-owned tools intentionally excluded from
     // subagent contexts.
+    // 子レジストリは発見済みツールをコピーし、同じコアツール群を再構築する。ただしサブエージェントの
+    // 文脈から意図的に除外されるセッション所有のツールは除く。
     expect(childNames).toEqual(expectedChildNames);
     // And the parent's pre-warm names must be a subset of the post-warm
     // names — sanity check that warmAll didn't lose anything.
+    // さらに、親の warm 前のツール名は warm 後の名前の部分集合でなければならない —
+    // warmAll が何も失っていないことの健全性チェック。
     const beforeSet = new Set(
       beforeNames.filter((name) => !topLevelOnlyTools.has(name)),
     );
@@ -745,10 +867,13 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
 
     // Sanity: WriteFile is registered in non-bare mode only, so bare mode
     // should NOT have it.
+    // 健全性チェック: WriteFile は bare でないモードでしか登録されないので、bare モードには無いはず。
     expect(childNames).not.toContain(ToolNames.WRITE_FILE);
 
     // Spy-side check via plain reflection: ensure WriteFile import path
     // is wired correctly by switching to non-bare and re-running.
+    // 素朴なリフレクションによる確認: bare でないモードに切り替えて再実行し、WriteFile の
+    // import 経路が正しくつながっている（子に束縛された WriteFileTool が得られる）ことを確かめる。
     const { child: childNonBare } = await createOverride(
       ApprovalMode.AUTO_EDIT,
       new Config({ ...baseParams, bareMode: false }),
@@ -760,6 +885,10 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(boundConfig(childNonBareWrite)).toBe(childNonBare);
   });
 
+  // 【補足】バックグラウンドエージェントの再開時には、起動時に保存した CLI フラグ（persistedCliFlags）を
+  // 子 Config に再適用する。親は bare=false でも、保存されたフラグ bare=true がレジストリ再構築より前に
+  // 反映されるため、子のレジストリには WriteFile が登録されないこと（＝順序が正しいこと）を確認する。
+  // sandbox: null は「サンドボックスなし」を表し、getSandbox() は undefined になる。
   it('applies persisted launch flags before rebuilding the child registry', async () => {
     const parent = await createParentWithRegistry(
       new Config({ ...baseParams, bareMode: false }),
@@ -789,6 +918,8 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     expect(child.getMaxToolCalls()).toBe(11);
     // Launch-time nesting cap survives resume even when the resuming
     // session's own cap differs (codex review).
+    // 起動時のネスト上限（サブエージェントの入れ子の深さ）は、再開する側のセッションの上限が異なっていても
+    // 再開後に引き継がれる（codex レビューでの指摘）。
     expect(child.getMaxSubagentDepth()).toBe(2);
 
     await child.getToolRegistry().warmAll();
@@ -797,6 +928,7 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     );
   });
 
+  // 【補足】保存フラグは JSON ファイル由来で壊れている可能性があるため、小数の maxSessionTurns は検証エラーで拒否すること。
   it('rejects fractional maxSessionTurns from persisted launch flags', async () => {
     const parent = await createParentWithRegistry();
 
@@ -815,6 +947,11 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
     // causing a redundant rebuild. Switching to a Symbol-keyed marker
     // fixes that because Symbol property reads walk the prototype
     // chain through normal lookup. These tests pin that contract.
+    // レビューで次の懸念が挙がった:
+    // `Object.prototype.hasOwnProperty.call(base, 'getToolRegistry')` は、`base` が再構築済み Config の上に
+    // 重ねた Object.create のラッパー（例: `bgConfig = Object.create(agentConfig)`）だと false を返し、
+    // 冗長な再構築を引き起こす。Symbol をキーとする目印に切り替えれば、Symbol プロパティの読み取りは
+    // 通常の探索でプロトタイプチェーンをたどるので、この問題は解消する。以下のテストはその契約を固定する。
 
     it('hasRebuiltToolRegistry returns true even when checked on an Object.create wrapper above the rebuilt Config', async () => {
       const { child: upstream } = await createOverride(ApprovalMode.AUTO_EDIT);
@@ -822,12 +959,14 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
 
       // bgConfig pattern: Object.create wrapper above the rebuilt
       // Config, with a method override layered on top.
+      // bgConfig パターン: 再構築済み Config の上に Object.create のラッパーを重ね、さらにメソッドを上書きしたもの。
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const bgWrapper = Object.create(upstream) as any;
       bgWrapper.getShouldAvoidPermissionPrompts = () => true;
 
       // The plain own-property check would miss this — Symbol lookup
       // doesn't.
+      // 単純な own プロパティ判定ではこれを見逃すが、Symbol による探索は見逃さない。
       expect(
         Object.prototype.hasOwnProperty.call(bgWrapper, 'getToolRegistry'),
       ).toBe(false);
@@ -840,12 +979,16 @@ describe('createApprovalModeOverride bound-tool isolation', () => {
 
       // Plain Object.create wrapper without a rebuild — must still
       // report false so the downstream caller knows it has to rebuild.
+      // 再構築していない素の Object.create ラッパー — 下流の呼び出し元が「自分で再構築が必要」と
+      // 判断できるよう、false を返し続けなければならない。
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const plainWrapper = Object.create(parent) as any;
       plainWrapper.getApprovalMode = () => ApprovalMode.AUTO_EDIT;
       expect(hasRebuiltToolRegistry(plainWrapper as Config)).toBe(false);
     });
 
+    // 【補足】rebuildToolRegistryOnOverride() を直接呼ぶと、ラッパー自身（own）に getToolRegistry と
+    // TOOL_REGISTRY_REBUILT 目印の両方が設定されることを確認する。
     it('rebuildToolRegistryOnOverride installs the marker and an own getToolRegistry', async () => {
       const parent = await createParentWithRegistry();
 

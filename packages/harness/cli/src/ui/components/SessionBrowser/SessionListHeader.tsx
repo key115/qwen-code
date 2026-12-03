@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッションブラウザー（../SessionBrowser.tsx）の一覧上部に出す見出し行。
+// 左側に「N 件のセッション（表示範囲）」とブランチ絞り込み・検索絞り込みの有無、閉じ方を、
+// 右側に現在の並べ替え条件（日付 / メッセージ数 / 名前、昇順・降順）を表示する。
+// 文言はすべて i18n キーで引くので、表示言語に応じて切り替わる。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { Colors } from '../../colors.js';
@@ -21,6 +25,7 @@ export const SessionListHeader = ({
   state: SessionBrowserState;
 }): React.JSX.Element => {
   const i18n = useI18nService();
+  // 【補足】表示範囲の文言を選ぶ（全プロジェクト → 現在のワークツリー → 全ワークツリーの順に判定）。
   const scope = i18n.get(
     state.projectScope === 'all-projects'
       ? 'session.scope.allProjects'

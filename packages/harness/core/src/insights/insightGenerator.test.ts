@@ -11,6 +11,15 @@ import type { ModelStreamRequest } from '../provider/modelStreamRequest.js';
 import type { AggregatedData } from './types.js';
 import { generateInsightResults } from './insightGenerator.js';
 
+// 【補足】このファイルの役割: insights/insightGenerator.ts の generateInsightResults() の単体テスト。
+// generateInsightResults() は /insights レポートの文章部分を LLM で生成する関数で、
+// 集計データ（AggregatedData）を元に 6 セクションを並列生成し、最後にそれらをまとめた
+// 「At a Glance（概要）」を 1 回生成する（合計 7 回の LLM 呼び出し）。
+// ここでは ModelProvider の select()（モデル選択）と inference()（推論）をモックし、
+// 呼び出し回数・順序・渡す引数・結果の組み立て・進捗コールバックを検証する。
+
+// 【補足】aggregator.ts が作る集計結果の最小限のテストデータ（3 セッション分）。
+// Map は Java の Map と同様のキー→値の対応。hourlyDistribution は 24 時間ごとの件数（10 時だけ 3 件）。
 function makeAggregatedData(): AggregatedData {
   return {
     totalSessions: 3,
@@ -35,8 +44,16 @@ function makeAggregatedData(): AggregatedData {
 }
 
 describe('generateInsightResults', () => {
+  // 【補足】各テスト後に vi.spyOn 等で差し替えたものを元に戻す。
   afterEach(() => vi.restoreAllMocks());
 
+  // 【補足】7 セクションすべてが「select() でモデルを選んでから inference() で推論する」経路を
+  // 通ることを確認するテスト。確認内容:
+  //   1. select / inference がそれぞれ 7 回呼ばれ、毎回 select が先（invocationCallOrder で順序を比較）
+  //   2. inference には選択したモデル・推論設定と、現在のセッション ID（'report-session'）が渡る
+  //   3. 生成結果が summary / atAGlance などのフィールドに正しく入る
+  //   4. 最後（7 回目）の At a Glance 生成のプロンプトに、前段の要約とトピックの結果が埋め込まれる
+  //   5. 進捗コールバックが (1,7), (2,7), …, (7,7) の順で呼ばれる
   it('routes all seven report sections through select and inference with the selected model', async () => {
     const selectedModel = {
       key: 'provider-selected',
@@ -47,6 +64,9 @@ describe('generateInsightResults', () => {
       model: selectedModel,
       config: { reasoning: { effort: 'none' } },
     }));
+    // 【補足】inference() が呼ばれた順に返す LLM 応答の一覧（shift() で先頭から取り出す）。
+    // 文字列はそのままテキスト、オブジェクトは JSON 文字列にして返す。
+    // 順番は insightGenerator.ts 側の呼び出し順（要約→トピック→言語→活動パターン→ヒント→傾向→概要）に対応する。
     const results = [
       'summary',
       {
@@ -65,6 +85,8 @@ describe('generateInsightResults', () => {
         ambitiousWorkflows: ['Automate reports.'],
       },
     ];
+    // 【補足】推論のモック。実際の inference() はストリーミングを開始し、completed が
+    // 「最終的な応答ブロックと終了理由（stopReason）」で解決する。ここでは即座に解決させる。
     const inference = vi.fn(async (_request: ModelStreamRequest) => {
       const result = results.shift();
       return {
@@ -89,6 +111,7 @@ describe('generateInsightResults', () => {
       select,
       inference,
     };
+    // 【補足】テストに必要なメソッドだけを持つ偽の Config（`as unknown as Config` で型を合わせる）。
     const config = {
       getSessionId: () => 'report-session',
       getModelRequestIdentity: () => 'test-account',

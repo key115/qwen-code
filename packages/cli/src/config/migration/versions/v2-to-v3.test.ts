@@ -7,9 +7,19 @@
 import { describe, it, expect } from 'vitest';
 import { V2ToV3Migration } from './v2-to-v3.js';
 
+// 【補足】このファイルの役割: V2 → V3 の設定移行（v2-to-v3.ts の V2ToV3Migration）の単体テスト。
+// V3 では否定形の disable* キーを肯定形の enable* キーに置き換え、値を反転する。例:
+//   general.disableAutoUpdate: true  →  general.enableAutoUpdate: false
+// disableAutoUpdate と disableUpdateNag は 1 つの enableAutoUpdate に統合（consolidate）され、
+// どちらかが true なら enableAutoUpdate は false になる。
+// 手編集で壊れた値（'true' 文字列、数値、null、配列など）への対処と、その際の warnings
+// （settings.ts が移行後にユーザーへ表示する警告メッセージ）の有無も詳しく検証している。
+
 describe('V2ToV3Migration', () => {
   const migration = new V2ToV3Migration();
 
+  // 【補足】$version: 2 なら（disable* キーの有無にかかわらず）常に true。
+  // $version の無い V1 形式は v1→v2 の担当なので false になる。
   describe('shouldMigrate', () => {
     it('should return true for V2 settings with deprecated disable* keys', () => {
       const v2Settings = {
@@ -71,6 +81,9 @@ describe('V2ToV3Migration', () => {
     });
   });
 
+  // 【補足】以下は大きく 3 種類: (1) 正しい boolean の反転、(2) 'true' / 'FALSE' などの文字列を
+  // 大文字小文字を無視して boolean に変換（coerce）する救済、(3) 解釈できない値はキーごと削除し
+  // warnings に該当パス（例: 'general.disableAutoUpdate'）を含むメッセージを 1 件追加する。
   describe('migrate', () => {
     it('should migrate disableAutoUpdate to enableAutoUpdate with inverted value', () => {
       const v2Settings = {
@@ -278,6 +291,7 @@ describe('V2ToV3Migration', () => {
       });
     });
 
+    // 【補足】文字列 "true" / "false" は意図が明確なので警告なしで boolean として扱う（warnings は 0 件）。
     it('should coerce string "true" and remove deprecated key', () => {
       const v2Settings = {
         $version: 2,
@@ -356,6 +370,8 @@ describe('V2ToV3Migration', () => {
       expect(warnings).toHaveLength(0);
     });
 
+    // 【補足】数値など解釈できない値は、enable* を推測で作らずに削除し、警告で知らせる。
+    // 推測で値を作ると、ユーザーの意図と逆の設定（自動更新の有効/無効など）になる恐れがあるため。
     it('should remove number value and emit warning', () => {
       const v2Settings = {
         $version: 2,

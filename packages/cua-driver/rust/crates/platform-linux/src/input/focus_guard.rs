@@ -46,6 +46,18 @@
 //! 届いてしまう。ガードは元に戻さず `focus_outcome: same_app_dialog` として報告する。
 //! 結果は隠さず通知する。開いたメニューによるツールキットのキーボードグラブは
 //! メニューを閉じないと解放できないため、`grab_held_by` として示す。
+//!
+//! 【補足】このファイルの役割（全体像）:
+//! - 主な入口は 3 つ。
+//!   1. `BackgroundFocusGuard`（`tools/impl_.rs` のツール実行ラッパーから `begin()`→ツール実行→`finish()`）:
+//!      応答を遅らせないよう、復元処理を別スレッドで行う非同期版。
+//!   2. `guarded()`: 入力処理 `body` を挟んで同期的にスナップショット→実行→復元し、レポートを返す。
+//!   3. `guarded_settled()`: 既にデスクトップが落ち着いた後の MPX ポインター経路用の、監視を省いた高速版。
+//! - 中核は `FocusSnapshot`（操作前の状態の記録）と `restore_if_changed_cancelable()`（監視→判定→復元）。
+//! - 結果は `FocusGuardReport` としてツール結果の JSON（`focus_outcome` など）や要約文に載り、
+//!   エージェントが「フォーカスが動いたか・戻せたか・メニューがグラブ中か」を知る手がかりになる。
+//! - 用語: コアフォーカス = X サーバーがキー入力を届けるウィンドウ、アクティブウィンドウ =
+//!   ウィンドウマネージャー（WM）が「今使われている」とみなすウィンドウ。両者は別管理なので両方を見る。
 
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
@@ -99,6 +111,8 @@ const STABLE_POLLS: u32 = 3;
 /// 祖先や一時ウィンドウとその親の関係をたどる回数の上限。
 const OWNER_WALK_LIMIT: usize = 16;
 
+// 【補足】X11 では文字列のプロパティ名を「アトム（atom）」という整数 ID に変換して使う。
+// 毎回問い合わせると遅いので、`X::open()` で一度だけ取得してここに保持する。
 struct Atoms {
     net_active_window: u32,
     net_client_list_stacking: u32,
@@ -107,6 +121,9 @@ struct Atoms {
     utf8_string: u32,
 }
 
+// 【補足】X サーバー接続と、このガードで使う X11 問い合わせ（フォーカス、アクティブウィンドウ、
+// 重なり順、PID など）をまとめた薄いラッパー。各メソッドは失敗時に空値を返し、ガード全体を
+// 失敗させない（ガードは「ベストエフォートの保護」であり、本来の操作を妨げないため）。
 struct X {
     conn: RustConnection,
     root: Window,
@@ -261,6 +278,13 @@ impl X {
 
     /// Current server time (PropertyNotify round trip), bounded at 300 ms;
     /// `CurrentTime` (0) would lose to focus-stealing prevention.
+    ///
+    /// 現在のサーバー時刻を取得する（PropertyNotify による往復通信、上限 300 ミリ秒）。
+    /// `CurrentTime`（0）を使うと、WM のフォーカス奪取防止機能に負けてしまう。
+    ///
+    /// 【補足】手順: 1×1 の見えない探査用ウィンドウを作り、そのプロパティを書き換えると
+    /// サーバーが時刻付きの PropertyNotify イベントを返すので、その時刻を読み取って破棄する。
+    /// 取得できなければ 0 を返す（再アクティブ化が無視される可能性はあるが、処理は継続する）。
     fn server_time(&self) -> u32 {
         let Ok(probe) = self.conn.generate_id() else {
             return 0;
@@ -313,6 +337,9 @@ impl X {
         time
     }
 
+    // 【補足】EWMH の `_NET_ACTIVE_WINDOW` 要求をルートへ送り、WM に `target` をアクティブ化させる。
+    // データの先頭 2 は「ページャー等の利用者操作に相当する要求」を意味する送信元種別で、
+    // 通常のアプリ要求（1）より WM に受け入れられやすい。2 番目はタイムスタンプ、3 番目は現在のアクティブウィンドウ。
     fn activate(&self, target: Window, current: Window) {
         let event = ClientMessageEvent::new(
             32,
@@ -371,6 +398,11 @@ pub enum FocusMove {
 /// 同一アプリの判定。操作前と現在の両方で対象 PID がフォーカスを持っている場合
 /// に限り、そのアプリ自身のダイアログへの移動とみなす。おとりの別 PID から対象の
 /// ダイアログへ移った場合も、対象から別のものへ移った場合も、フォーカスを奪われた状態である。
+///
+/// 【補足】例: 対象 PID=7 のとき
+/// - 操作前 7、操作後 7 → `SameAppDialog`（自分のダイアログ。戻さない）
+/// - 操作前 3、操作後 7 → `OtherApp`（別アプリから奪った。戻す）
+/// - 操作前 7、操作後 3 → `OtherApp`
 pub fn classify_focus_move(
     target_pid: Option<u32>,
     previous_owner: Option<u32>,
@@ -606,6 +638,11 @@ pub struct BackgroundFocusGuard {
     session: String,
 }
 impl BackgroundFocusGuard {
+    // 【補足】ツール実行前に呼ばれる（`tools/impl_.rs`、background モードで pid 指定のある入力ツールのみ）。
+    // 利用者の入力監視（Observer）を開始し、フォーカス状態を記録する。対象アプリが既にフォーカスを
+    // 持っているなら守るべき「他アプリの作業」はないので、ガード不要として `None` を返す。
+    // `epoch` は開始時点の FOREGROUND_EPOCH。後で foreground 操作が意図的に行われたら値が変わり、
+    // 復元を取り消す判定に使う（Atomic の Acquire 読み込みは Java の volatile 読み込みに相当）。
     pub fn begin(target: u32, session: String) -> Result<Option<Self>> {
         let input = super::user_input::Observer::start()?;
         let snapshot =
@@ -621,6 +658,13 @@ impl BackgroundFocusGuard {
             epoch: super::FOREGROUND_EPOCH.load(std::sync::atomic::Ordering::Acquire),
         }))
     }
+    // 【補足】ツール実行後に呼ばれる。入力を送っていなければ何もしない。送った場合は
+    // 別スレッドで遅れて起きるフォーカス移動を監視・復元する（ツールの応答はすぐ返す）。
+    // 次のいずれかで復元を中止する（`cancelled`）:
+    // - 利用者自身がキーボード／マウスを操作した（利用者の意図を上書きしないため）
+    // - セッションが終了した
+    // - その後 foreground 操作が行われ FOREGROUND_EPOCH が進んだ（意図的な前面化を戻さないため）
+    // `move` クロージャで self の所有権をスレッドへ移している（Rust の所有権規則による）。
     pub fn finish(self, sent: bool) {
         if !sent {
             return;
@@ -668,6 +712,8 @@ impl FocusSnapshot {
         })
     }
 
+    // 【補足】記録時と現在を比較し、コアフォーカス・アクティブウィンドウ・重なり順の先頭のうち
+    // 変わったものを人が読める文字列で返す。空なら「変化なし」。監視ループと復元ループの両方で使う。
     fn diff(&self, x: &X) -> Vec<String> {
         let mut changes = Vec::new();
         let (focus, _) = x.core_focus();
@@ -762,6 +808,15 @@ impl FocusSnapshot {
         self.restore_if_changed_cancelable(target_pid, settle_watch, || false)
     }
 
+    // 【補足】ガードの本体。処理の流れ:
+    // 1. 監視（settle watch）: 最大 220ms（条件により 900ms へ延長）変化を待つ。
+    // 2. 新しいポップアップ（メニュー等）があればグラブ所有者として記録。
+    // 3. 対象アプリの新規ウィンドウを記録。フォーカスを持っていたウィンドウが閉じられていれば終了。
+    // 4. 同一アプリ内の移動（自分のダイアログ）なら戻さずに終了。
+    // 5. ポップアップがグラブ中、または第三のアプリにフォーカスが移った場合は戻さずに終了。
+    // 6. 復元: 再アクティブ化し、最大 600ms の間 50ms ごとに確認。3 回連続で変化なしなら成功。
+    //    ずれていれば最大 2 回まで再送する。
+    // `cancelled` は途中で中止すべきかを返すクロージャ（BackgroundFocusGuard から渡される）。
     fn restore_if_changed_cancelable(
         &self,
         target_pid: Option<u32>,
@@ -899,6 +954,8 @@ impl FocusSnapshot {
             return report;
         }
 
+        // 【補足】フォーカスが元のアプリでも対象アプリでもない第三のアプリへ移った場合は、
+        // 利用者自身が別アプリへ切り替えた可能性が高いので、上書きせずに終了する。
         if new_owner.is_some() && new_owner != self.previous_owner && new_owner != target_pid {
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             return report;
@@ -907,6 +964,9 @@ impl FocusSnapshot {
         // Restore. EWMH re-activation makes the WM restore stacking and its
         // own focus bookkeeping; the explicit XSetInputFocus covers WMs that
         // treat _NET_ACTIVE_WINDOW as raise-only and the no-WM case.
+        // 復元する。EWMH による再アクティブ化で、WM 自身が重なり順と内部のフォーカス管理を
+        // 元に戻す。明示的な XSetInputFocus は、_NET_ACTIVE_WINDOW を前面化（raise）だけに
+        // 使う WM や、WM がない環境に対応するためのもの。
         if cancelled() {
             return report;
         }
@@ -1003,6 +1063,8 @@ impl FocusSnapshot {
         })
     }
 
+    // 【補足】記録しておいたアクティブウィンドウを再アクティブ化し、コアフォーカスを設定し直す。
+    // （上記「Restore.」コメントのとおり、WM 経由と直接設定の二段構え）
     fn reassert(&self, x: &X) {
         if let Some(prev) = self.active {
             x.activate(prev, x.active_window().unwrap_or(0));
@@ -1045,10 +1107,14 @@ pub fn guarded_settled<T>(
     Ok((value, report))
 }
 
+// 【補足】以下は単体テスト。実際の X サーバーを使わず、主に FocusGuardReport の出力（JSON・要約文・
+// outcome）と classify_focus_move の判定規則を検証する。エージェントが読む結果の契約を固定するのが目的。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】フォーカスが動いて復元できた場合、JSON に変化内容・outcome=restored・グラブ PID が載り、
+    // 要約文にもそれが出ること、同一アプリのウィンドウ証跡（evidence）は出ないことを検証。
     #[test]
     fn report_json_and_summary_name_what_moved() {
         let report = FocusGuardReport {
@@ -1072,6 +1138,7 @@ mod tests {
         assert!(summary.contains("pid 42"), "{summary}");
     }
 
+    // 【補足】何も変化しなければ要約文は空で、JSON にも余計なフィールドを出さない（ツール結果を汚さない）ことを検証。
     #[test]
     fn quiet_report_is_silent() {
         let report = FocusGuardReport::default();
@@ -1083,6 +1150,8 @@ mod tests {
         assert!(json.get("focus_changes").is_none());
     }
 
+    // 【補足】対象アプリが自分のダイアログにフォーカスを移した場合、復元せず same_app_dialog として
+    // 報告し、ダイアログ名を evidence と要約文に含めることを検証（「restored」と誤報しない）。
     #[test]
     fn same_app_dialog_is_reported_not_restored() {
         let report = FocusGuardReport {
@@ -1114,6 +1183,8 @@ mod tests {
         assert!(!summary.contains("restored"), "{summary}");
     }
 
+    // 【補足】フォーカスは動かず自分のウィンドウがマップされただけなら、outcome はないが
+    // 要約文と evidence でウィンドウの出現を伝えることを検証。`..Default::default()` は残りを既定値で埋める構文。
     #[test]
     fn mapped_but_unfocused_own_window_is_mentioned_without_a_focus_outcome() {
         let report = FocusGuardReport {
@@ -1129,6 +1200,8 @@ mod tests {
         assert!(report.evidence_item().is_some());
     }
 
+    // 【補足】操作でフォーカスを持つダイアログが閉じた場合、「復元失敗（not_restored）」ではなく
+    // window_closed として報告されることを検証（エージェントが誤って再試行しないため）。
     #[test]
     fn a_closed_focus_holder_is_window_closed_evidence_not_a_failed_restore() {
         let report = FocusGuardReport {
@@ -1152,6 +1225,8 @@ mod tests {
         assert!(!report.summary().contains("not_restored"));
     }
 
+    // 【補足】classify_focus_move の判定表を網羅的に検証。操作前後とも対象 PID がフォーカスを持つ
+    // ときだけ SameAppDialog で、それ以外（所有者不明を含む）はすべて OtherApp（復元対象）になる。
     #[test]
     fn same_app_rule_only_when_the_target_owned_the_focus_before_and_after() {
         // The target app was active and opened its own dialog: leave it.
@@ -1190,6 +1265,8 @@ mod tests {
         );
     }
 
+    // 【補足】到達できない DISPLAY を設定した環境で capture() が None になる（操作を失敗させず
+    // ガードが無効化される）ことを検証。`display` は環境変数を一時的に差し替えるガードで、drop で元に戻る。
     #[test]
     fn capture_without_display_degrades_to_none() {
         let display = crate::test_env::unreachable_x11_display();
@@ -1203,6 +1280,8 @@ mod tests {
 mod grab_tests {
     use super::*;
 
+    // 【補足】ポップアップのグラブで復元できなかった場合、「復元失敗」ではなく grab_held として
+    // 報告され、要約文にグラブ所有 PID が含まれることを検証。
     #[test]
     fn a_popup_grab_is_reported_instead_of_a_failed_restore() {
         let report = FocusGuardReport {
@@ -1224,6 +1303,8 @@ mod grab_tests {
         );
     }
 
+    // 【補足】延長監視時間と復元予算の合計が 1.5 秒以内であること（ガードの最悪所要時間の上限）を
+    // 定数レベルで保証する回帰テスト。
     #[test]
     fn restore_and_settle_budgets_bound_the_guard_under_1500ms() {
         assert!(SETTLE_WATCH_NEW_WINDOW + RESTORE_BUDGET <= Duration::from_millis(1500));

@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: trace-id-utils.ts の ID 生成関数のテスト。
+// OpenTelemetry（OTel）では traceId = 32 桁（128 ビット）、spanId = 16 桁（64 ビット）の小文字 16 進文字列が規格。
+// 形式が崩れると OTLP エクスポーターやトレース表示ツール（Jaeger 等）で弾かれるため、桁数と文字種を検証する。
+// - deriveTraceId: セッション ID から決定的に traceId を作る（同じセッションのログ・スパンを同じトレースにまとめるため）。
+//   log-to-span-processor.ts や tracer.ts から使われる。
+// - randomSpanId / randomHexString: 乱数による ID 生成。
 import { describe, it, expect } from 'vitest';
 import {
   deriveTraceId,
@@ -18,6 +24,8 @@ describe('deriveTraceId', () => {
     expect(traceId).toMatch(/^[0-9a-f]{32}$/);
   });
 
+  // 【補足】決定的（deterministic）であること＝同じ入力なら毎回同じ出力。これが崩れると
+  // 同一セッションのスパンが別々のトレースに分散してしまう。
   it('is deterministic for the same session ID', () => {
     const id = 'stable-session-id';
     expect(deriveTraceId(id)).toBe(deriveTraceId(id));
@@ -40,6 +48,8 @@ describe('randomSpanId', () => {
   });
 });
 
+// 【補足】randomHexString は「必要バイト数を切り上げて乱数生成 → 16 進化 → 指定長に切り詰め」る実装。
+// 奇数長（15 など）ではバイト数が 1 文字分余るため、その切り詰めが正しいか（2 件目）を特に確認している。
 describe('randomHexString', () => {
   it('returns a string of the requested length', () => {
     expect(randomHexString(32)).toHaveLength(32);

@@ -31,6 +31,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
+// 【補足】このファイルの役割: Harness（Node 側のエージェント実行プロセス）から届いたイベントを記録する
+// ManagedAgentStore.recordHarnessEvents() が、並行実行時にも公開イベントのシーケンス番号（lastSequence）を
+// 欠番・重複なく採番することを検証するテスト。公開イベントはクライアントが「この番号以降」と差分取得するため、
+// 番号が飛んだり重複したりするとイベントの取りこぼしや二重表示が起きる。
+// projected=true のイベントは公開イベント（ma_public_event）に射影されて番号を消費し、false は内部記録のみで番号を消費しない。
+// currentSessionId / awaitSessionLockWait は DB 依存のため protected にし、MySQL 版 IT で上書きしている。
 class ManagedAgentEventSequenceConcurrencyTest {
     private static final String TENANT = "tenant-sequence";
     private static final String OWNER = "owner-sequence";
@@ -59,6 +65,13 @@ class ManagedAgentEventSequenceConcurrencyTest {
                 new JdbcManagedWorkspaceRegistry(jdbc), new ManagedAgentProperties(), new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
     }
 
+    // 【補足】競合の再現手順:
+    //   1. 外側トランザクションで ma_session 行を FOR UPDATE でロックする
+    //   2. 別スレッドでイベント 2 の記録を開始 → ロック待ちでブロックされたことを awaitSessionLockWait で確認
+    //   3. 外側でイベント 1 を記録してコミット → ブロックが解け、イベント 2 が続いて記録される
+    //   4. lastSequence が増えた分（projected なら 2、そうでなければ 1）だけ進み、Harness 側の最終イベント ID は 2
+    //   5. さらにイベント 3 を記録し、公開イベントの番号が連番であることを確認する
+    // 待たされた側が古い lastSequence を使って採番すると重複するので、ロック後に最新値を読み直す必要がある。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @Timeout(20)
@@ -102,6 +115,8 @@ class ManagedAgentEventSequenceConcurrencyTest {
                 .isEqualTo(expected + 1);
     }
 
+    // 【補足】セッションのイベントストリーム行（ma_event_stream の SESSION 行）が無い異常状態では、
+    // 黙って採番を始めずに IllegalStateException("Session stream is unavailable.") になることを確認する。
     @Test
     void missingSessionStreamKeepsItsUnavailableError() {
         Admission turn = createTurn();
@@ -118,6 +133,8 @@ class ManagedAgentEventSequenceConcurrencyTest {
                 .hasMessage("Session stream is unavailable.");
     }
 
+    // 【補足】H2 版のフック。SESSION_ID() で自分の接続を識別し、information_schema.sessions で
+    // 「自分がブロックしている BLOCKED セッションが ma_session の FOR UPDATE を実行中」になるまで待つ。
     protected Long currentSessionId(JdbcTemplate template) {
         return template.queryForObject("SELECT SESSION_ID()", Long.class);
     }
@@ -132,6 +149,8 @@ class ManagedAgentEventSequenceConcurrencyTest {
                                 assertThat(statement).contains("ma_session", "FOR UPDATE")));
     }
 
+    // 【補足】セッション作成 → ターン投入 → ターンの claim（OWNER が 1 分間担当）→ 受付記録、までを 1 トランザクションで行い、
+    // イベントを記録できる状態のターンを返す。event() は Harness イベントを作る（projected なら公開用の text delta を付ける）。
     private Admission createTurn() {
         Admission turn = transactions.execute(status -> {
             Admission session = store.insertSessionCommand(TENANT,

@@ -82,15 +82,46 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: RuntimeBrokerService
+// （runtime-broker/src/main/java/.../service/RuntimeBrokerService.java）の振る舞いを、H2 インメモリ DB 上の
+// 本物の JDBC リポジトリ（JdbcRuntimeBindingRepository / JdbcRuntimeSessionRepository /
+// JdbcToolExecutionRepository）と、外部依存の偽物（FakeResolver / FakeProvisioner / FakeTransport）を
+// 組み合わせて検証する大規模な結合寄りの単体テスト。Broker は Harness（エージェント本体）と、ツールを実際に
+// 実行する Managed Runtime（ワーカープロセス）の間に立ち、次の 3 種類の状態を DB に記録しながら調停する。
+//   1. バインディング（RuntimeBindingRecord）: Workspace などのスコープ単位で確保した Runtime プロセスとその
+//      リース（RuntimeLease）。状態は READY / DRAINING / LOST など。
+//   2. Runtime セッション（RuntimeSessionRecord）: Harness セッションが acquire した Runtime 側のセッション。
+//      ACQUIRING → READY → RELEASING → RELEASED と遷移する。
+//   3. ツール実行（ToolExecutionRecord）: ツール呼び出し 1 件の台帳行。PREPARED → DISPATCHING → EXECUTING →
+//      SETTLED（確定）が基本で、応答が失われたら UNKNOWN（結果不明、二重実行を避けるため再送しない）になる。
+// テストの大半は「二重実行しない」「書き込み元（writer）が止まった証拠なしに Workspace を手放さない」
+// 「失効したリース（lease）を持つ側の書き込みはフェンス（fence）で拒否する」という安全性の約束を、
+// 並行実行・プロセス再起動・ワーカー消失などの意地悪な状況で確かめている。
+// ファイル内のおおまかな構成（行番号は目安）:
+//   - 前半: acquire/release、マウント返却（releaseMount）と回収、ツール実行の予約・開始・キャンセル
+//   - 中盤: バックグラウンド Shell・端末（terminal hold）・monitor の保持行、リース更新と回収（reclaim）、
+//           ディスパッチ操作権の失効とフェンス、入力検証、再証明（reattestation）、UNKNOWN の照会（reconcile）
+//   - 末尾: join/failure などの共通ヘルパー、Fixture、偽物クラス群、MutableClock
+// 【補足】Java の JUnit 5 で書かれているが、非同期 API は CompletionStage を返すため、ほぼすべての呼び出しを
+// join()（成功値を取り出す）か failure()（失敗の RuntimeBrokerException を取り出す）で同期的に待っている。
 class RuntimeBrokerServiceTest {
+    // 【補足】releaseMount / acquire に渡す「マウント操作権（mount claim）」の識別子。後続の acquire が別の
+    // claim で取り直すと、古い claim での返却は拒否される（mountReleaseRefusesAClaimALaterAcquireSuperseded）。
     private static final String MOUNT_CLAIM = "claim";
     // The broker folds the harness Session into terminal-derived ledger keys.
     // Broker は端末から導出する台帳キーに Harness セッションを組み入れる。
     private static final String TERMINAL_KEY =
             DigestUtils.sha256Hex("harness:term-1");
+    // 【補足】プロバイダー経由の実行（prepareExecution/startExecution）では Runtime セッション ID が UUID 形式で
+    // ある必要があるため、テスト用の固定 UUID を使う。
     private static final String PROVIDER_SESSION = "550e8400-e29b-41d4-a716-446655440302";
+    // 【補足】MutableClock の初期時刻。テスト結果が実時間に左右されないよう固定する。
     private static final Instant START = Instant.parse(
             "2026-09-22T00:00:00Z");
+    // 【補足】RuntimeScope の最後の引数が分離単位（isolation）。"workspace" は同じ Workspace の複数 Harness
+    // セッションが 1 つのバインディング（Runtime プロセス）を共有し、"session" は Harness セッションごとに
+    // 別のバインディングを用意する（workspaceSessionsShareOneProvisionedBinding /
+    // sessionIsolationProvisionsOneBindingPerHarnessSession で確認）。
     private static final RuntimeScope WORKSPACE_SCOPE = new RuntimeScope(
             "tenant", "workspace", "generation", "/workspace",
             "capability", "workspace");
@@ -98,6 +129,10 @@ class RuntimeBrokerServiceTest {
             "tenant", "workspace", "generation", "/workspace",
             "capability", "session");
 
+    // 【補足】ここから数件は releaseOriginal（元の所有者による後片付け）の検証。warm でバインディングだけ用意し、
+    // まだ acquire していない Runtime セッションを解放すると、Runtime に通信せず「墓標（tombstone）」として
+    // RELEASED 行を作る。墓標があるので、同じ ID を後から acquire しようとしても runtime_session_not_acquirable
+    // で拒否され、片付け済みのセッションが蘇らない。2 回呼んでも true（冪等）であることも確かめている。
     @Test
     void cleanupBeforeAcquireTombstonesTheOriginalOwnerWithoutAcquiringALease() {
         try (Fixture fixture = new Fixture(SESSION_SCOPE)) {
@@ -112,6 +147,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】releaseOriginal に渡したライフサイクル操作権（RuntimeLifecycleAuthority）が、リポジトリの
+    // requireHarnessRecovery まで同じインスタンスのまま届くかを検証する。java.lang.reflect.Proxy で
+    // RuntimeBindingRepository を包み、そのメソッド呼び出しだけを横取りして引数を記録し、他は本物へ委譲している
+    // （Mockito を使わない手書きのスパイ）。
     @Test
     void originalCleanupPreservesTheLifecycleClaimForReleaseAdmission() {
         try (Fixture fixture = new Fixture(SESSION_SCOPE)) {
@@ -172,6 +211,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】同じ Harness/Runtime セッション ID の行が別スコープに複数ある（過去の RELEASED 行と現行の READY 行）
+    // 状態で、このプロセスがまだ扱っていない（cold な）セッションを release すると、どちらを解放すべきか
+    // 決められない。その場合は推測で片方を解放せず、再試行不可の 409 runtime_session_ambiguous を毎回同じく返し、
+    // DB も Runtime も一切変更しないことを検証する。
     @Test
     void coldReleaseRejectsHistoricalAmbiguityWithAStableConflict() {
         var target = new RuntimeScope("tenant", "workspace", "generation", "/target",
@@ -201,6 +244,8 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】分離単位ごとのバインディング共有を確かめる 2 件。workspace スコープでは 2 つの Harness セッションが
+    // 同じバインディング（provisioner.calls が 1）を使い、Runtime への acquire は各セッション分 2 回行う。
     @Test
     void workspaceSessionsShareOneProvisionedBinding() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -232,6 +277,12 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】acquireRecovery（フック実行のための回復用取得）の検証群。回復は「元のバインディング ID と世代
+    // （generation）に完全一致する既存セッション」にだけ許され、Harness・世代・セッション ID のどれかが違えば
+    // workspace_close_identity_unverified で拒否する。新しい Runtime を用意（provision）したり acquire し直したり
+    // しないことを、provisioner/transport の呼び出し回数が増えないことで確認している。
+    // 後続の 2 件は、通常の acquire が処理中でも待たされないこと、ローカルの経路（registry に登録された Future）
+    // が失敗・キャンセル済みなら回復を拒否することを確かめる。
     @Test
     void hookRecoveryUsesTheOriginalBindingAndNeverAcquiresAReplacement() {
         try (Fixture fixture = new Fixture(SESSION_SCOPE)) {
@@ -302,6 +353,9 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】同じセッションへの acquire が同時に 2 本来ても、Runtime への acquire 呼び出しは 1 回にまとめる
+    // （2 本目は 1 本目の結果を共有する）ことを検証する。transport.acquireResult を未完了の Future にして、
+    // 1 本目が終わる前に 2 本目を投げることで並行状態を作っている。
     @Test
     void concurrentAcquireOfOneSessionCallsRuntimeOnce() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -321,6 +375,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】acquire が workspace_busy で失敗して ACQUIRING のまま残った行を、Runtime が使えない
+    // （provisioner.usable=false）状態で release すると、バインディングは LOST になる。その後の acquire は
+    // 古いセッション受付の判定で止まるのではなく、回収（reclamation）の段階で runtime_broker_runtime_lost として
+    // 失敗し、書き込み元が止まった証拠なしに新しい Runtime を用意しないことを確かめる。
     @Test
     void failedAdoptedReleaseLeavesReclamationReachable() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -367,6 +425,13 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから releaseMount（マウントだけの返却）と、待機中（parked）の MCP 所有者の回収
+    // （reclaimParkedMcp）に関するテストが続く。「マウント」は Workspace のファイルシステムへの書き込み権で、
+    // 1 つの Workspace を同時に書き換えるのは 1 セッションだけにするための排他として扱われる。
+    // releaseMount はセッション全体の release（transport.releaseCalls）とは別物で、セッション行は READY のまま
+    // マウントだけを返す（transport.releaseMountCalls が増える）。返却してよいのは「この Workspace に書き込みうる
+    // 処理（実行中のツール、制御要求、バックグラウンドプロセス等）がもう無い」と証明できたときだけで、
+    // 証明できなければ runtime_session_busy（再試行可）や workspace_writer_unproven（運用者対応が必要）で拒否する。
     @Test
     void mountReleaseKeepsTheReadyIdentityWithoutAFullRelease() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -548,6 +613,9 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】mcpParkable は「このセッションの MCP サーバーを一時停止（park）して後で回収できる」と外部に
+    // 知らせてよいかの判定。enableMcpParking() を呼ぶ前は常に false、呼んだ後も管理対象のローカルストレージ
+    // （WorkspaceExecutionProfile.CAPABILITY_DIGEST を持つスコープ）でなければ false になることを 2 件で確かめる。
     @Test
     void advertisesParkingOnlyOnceEnabledAndOnlyForManagedStorage() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -886,6 +954,8 @@ class RuntimeBrokerServiceTest {
         assertEquals("workspace_mount_release_unsupported", failure.getCode());
     }
 
+    // 【補足】Runtime への acquire が通信エラーで失敗しても、同じセッション ID で再試行すれば READY になれる
+    // （失敗が恒久的な状態として残らない）ことを検証する。バインディングは使い回すので provision は 1 回のまま。
     @Test
     void failedAcquireCanRetryTheSameSessionIdentity() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -909,6 +979,9 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】DB には READY と記録されているが、このプロセスが自分で用意したわけではないバインディング（別の
+    // 所有者 "other-owner" が作った行）を warm で使おうとすると、本当に生きているか分からないので
+    // runtime_reconciliation_required を返し、新たな provision もしないことを確かめる。
     @Test
     void persistedReadyBindingRequiresProcessLocalReconciliation() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -932,6 +1005,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここからツール実行（ToolExecutionRecord）の作成と冪等性の検証。createExecution は
+    // 「台帳行の作成 → ディスパッチ操作権の取得 → Runtime へ execute」を一度に行う。同じ冪等キー
+    // （idempotency key）で 2 回呼んでも Runtime への execute は 1 回だけで、2 回目は最初の行をそのまま返す。
+    // これがないと、Harness 側のリトライでツール（例: シェルコマンド）が二重に実行されてしまう。
     @Test
     void duplicateExecutionDispatchesOnceAndReturnsOriginalRecord() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -956,6 +1033,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】プロバイダー経由の実行は 2 段階: prepareExecution で台帳行を PREPARED として予約するだけ（Runtime
+    // には何も送らない）、startExecution で初めて execute する。予約の重複・開始の重複のどちらでも execute は
+    // 1 回だけで、プロバイダー用の参照（providerReference）を createExecution に流用すると
+    // runtime_reference_invalid で拒否されることも確かめる。
     @Test
     void reservesProviderReferencesWithoutEffectsAndStartsTheOriginalOnce() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -997,6 +1078,12 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】PREPARED（未開始）のプロバイダー実行をキャンセルする流れの検証。手順:
+    //   1. cancelExecution を投げると、ワーカーの応答待ちの間はセッションの release が runtime_session_busy になり、
+    //      startExecution しても execute は呼ばれない（キャンセル意図が先に記録されている）。
+    //   2. ワーカーへのキャンセルが通信失敗なら runtime_execution_cancel_failed（同時に来た 2 本目も同じ結果）。
+    //   3. 再試行でワーカーが settled/cancelled を返すと確定し、以後は release でき、cancel/get/prepare のどれを
+    //      呼んでも保存済みの受領記録（receipt）を返すだけでワーカーには問い合わせない（cancelCalls が 3 のまま）。
     @Test
     void preparedProviderCancellationClosesWorkerAdmissionBeforeRelease() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -1033,6 +1120,13 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから「確定済み（terminal）のプロバイダー実行をキャンセルしたとき、どこまで受領記録だけで答えて
+    // よいか」の検証群。RuntimeRecoveryContract.Fixture で LOST（ワーカー消失）や RELEASING などの状態を作り、
+    // 新しい RuntimeBrokerService（= Broker プロセスの再起動を模す）から cancelExecution/getExecution を呼ぶ。
+    // 基本方針は「ワーカーに聞ける可能性があるうちは引き継ぎ（adoption）を求めて 503 を返し、もう聞けないと
+    // 証明できたら保存済みの受領記録で答える」。保存された所有関係（バインディング・世代・Harness）が現在の
+    // セッションと食い違う受領記録は使わない。この最初のテストでは resolver が呼ばれたら AssertionError を投げる
+    // ようにして、保存済みの所有関係だけで判断し現在のスコープを解決しないことを確かめている。
     @Test
     void abandonedProviderReceiptsKeepTheirSavedOwnershipAfterRestartAndRelease() {
         var source = newDataSource("broker-recovery");
@@ -1331,6 +1425,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから数件はプロバイダー実行の入力検証と、PREPARED 行のキャンセルで「ワーカーの証拠」をどう扱うかの
+    // 検証。キャンセルを確定できるのはワーカーが「未開始（not started）」や「cancelled で確定」と明示したときだけで、
+    // unknown や success はキャンセル成功の証拠にならず runtime_execution_cancel_unconfirmed を返す。
+    // また観測（observation）には期限があり、ワーカーが答えないまま待ち続けることはない。
     @Test
     void rejectsForeignOrPayloadBearingProviderReservationsAndControls() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -1525,6 +1623,10 @@ class RuntimeBrokerServiceTest {
                 "policyRevision", "policy", "invocationId", "invocation");
     }
 
+    // 【補足】ディスパッチ操作権（dispatch claim）を奪われた Broker が実行しないことの検証。TakeoverBindingRepository
+    // が authorizeDispatch の直前に broker-a の操作権を失効させ、broker-b に取得・EXECUTING 化させる。broker-a は
+    // フェンスで弾かれ execute を呼ばない（executeCalls が 0、行の所有者は broker-b・世代 2）。複数の Broker
+    // プロセスが同じ DB を共有する本番環境で、二重実行を防ぐための核心的な仕組み。
     @Test
     void dispatcherThatLosesItsClaimDoesNotExecute() {
         MutableClock clock = new MutableClock(START);
@@ -1558,6 +1660,8 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】同じ冪等キーで中身（argsDigest）が違う要求が来たら、別物として実行も上書きもせず
+    // runtime_idempotency_conflict で拒否する。
     @Test
     void changedRequestCannotReuseAnIdempotencyKey() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -1576,6 +1680,9 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】実行中のツールをキャンセルしても、Runtime 上の実際の処理が終わるまでは行を SETTLED にせず
+    // CANCEL_REQUESTED（キャンセル要求済み）で保つ。「キャンセルしたつもりで実はまだ動いている」状態で
+    // Workspace を手放さないための約束を確かめる。
     @Test
     void cancellationIntentSurvivesUntilPhysicalExecutionSettles() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -1634,6 +1741,8 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】execute の通信が途中で切れると、Runtime 側で実行されたかどうか分からない。この場合は失敗扱いにも
+    // 再送にもせず UNKNOWN とし、後で reconcileExecution（照会）で確定させる。
     @Test
     void ambiguousTransportFailureMarksExecutionUnknown() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -1723,6 +1832,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】長時間かかる処理の間、Broker はバックグラウンドのスレッドでリースを定期更新し続ける。ここでは
+    // ディスパッチのリース（execute 完了まで）と provisioning のリース（provisioner 完了まで）が、MutableClock を
+    // 進めても期限切れにならず延長されることを確かめる。更新が止まると、別の Broker に操作権を奪われ実行が
+    // UNKNOWN 扱いになってしまう。
     @Test
     void dispatchLeaseIsRenewedUntilExecutionCompletes() {
         // The fake-clock DataSource shim keeps the JDBC dispatch renewals
@@ -1800,6 +1913,15 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから「処理中のものがあればセッションを解放しない」系と、V3 実行方式の検証。V3 では
+    // prepareExecution でペイロードのダイジェストと公開 ID（publicationId）を予約し、startExecution で実際の
+    // ペイロード（toolName と input の JSON）と公開トークンを渡す。結果は公開（publication）経由で届けられる
+    // （transport.executeV3Calls / statusV3Calls で呼び出し回数を数える）。control（manifest 取得などの制御要求）や
+    // V3 の確認応答（acknowledgement）が応答待ちの間、release は runtime_session_busy になり、完了後に成功する。
+    // V3 の deferred 実行・shell lane・バックグラウンドの detached handle について、予約の再生（replay）、
+    // 「未開始」の明示的な回答だけで確定すること、状態照会の回答で確定することなどを確認する。
+    // RuntimePublicationVerifier の無名クラスは、公開トークンを検証して決まった RuntimePublicationGrant を返す
+    // テスト用の検証器。
     @Test
     void inFlightControlBlocksRelease() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -2205,6 +2327,13 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここからバックグラウンド実行（is_background: true のシェルコマンドなど）の「保持行（hold row）」の
+    // 検証群。バックグラウンド実行では、ツール呼び出し本体の行（callId）はすぐ確定するが、実際のプロセスは
+    // Runtime 上で動き続ける。そこで別に「<callId>:process」という行を作り、プロセスが終了した証拠
+    // （exitCode などの evidence）をワーカーから得るまでアクティブのまま残す。この行がある間は通常の release が
+    // runtime_session_held / busy で拒否され、動いているプロセスの Workspace を勝手に手放さない。
+    // 後続には web 端末（terminal hold）と monitor（ログ監視ツール）の保持、ドレイン時の停止、
+    // 再取得（reacquire）時の確定、走査（sweep）が並ぶ。
     @Test
     void settlesTheProcessRowWhenTheRuntimeProvesNoStartAndReleasesCleanly()
             throws Exception {
@@ -2381,6 +2510,11 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】web 端末（ブラウザのターミナル画面）の保持の検証群。admitTerminalHold は端末 ID から
+    // "terminal-attach:<TERMINAL_KEY>" の接続行と ":process" の保持行を作る。TERMINAL_KEY は
+    // "harness:term-1" の SHA-256 で、同じ端末 ID でも Harness セッションが違えば別のキーになる。
+    // 再接続では同じ保持を再利用し（created=false）、接続が失敗したときの破棄（abandonTerminalHold）は
+    // 自分が作った保持だけを対象にする。
     @Test
     void terminalHoldAdmitsSettledAttachAndProcessRow() throws Exception {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -2976,6 +3110,8 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】次の 2 件は共通ヘルパー verifyMonitorHoldRelease を引数違いで呼ぶ。false は通常の
+    // WORKSPACE_SCOPE、true は SESSION_SCOPE で元の所有者フェンス（original owner fence）がかかった状態を検証する。
     @Test
     void monitorWatchHoldsItsRuntimeLikeABackgroundShell() throws Exception {
         verifyMonitorHoldRelease(false);
@@ -4474,6 +4610,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから control（Runtime への制御要求）の検証。control で送れる kind は許可リスト
+    // （allowlist）で決まっており、manifest は通るが status のような未許可の kind は Runtime に送る前に
+    // 同期例外 runtime_control_operation_invalid で拒否する。MCP・フックの制御は acquire 済みのセッションだけに
+    // 送り、宛先を調べるために新しく provision しないこと、不正な文字列を転送前に拒否することも確かめる。
     @Test
     void controlUsesTheExistingPrivateOperationAllowlist() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -4559,6 +4699,9 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】Harness のドレイン（requestHarnessDrain: 終了に向けて新規受付を止める）中の振る舞い。既存
+    // セッションへの終了フック（hook-execute）は通すが、通常の制御（mcp-configure）や新しいセッションの acquire は
+    // runtime_admission_closed で拒否する。終了処理だけは最後まで走らせ、新しい仕事は受け付けないための区別。
     @Test
     void legacyDrainAllowsOnlyOriginalHookControlAndNoNewOrdinaryAdmission() {
         try (Fixture fixture = new Fixture(SESSION_SCOPE)) {
@@ -4650,6 +4793,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから数件は並行実行時の重複排除。release の同時呼び出し・provision の同時呼び出しは、それぞれ
+    // Runtime/provisioner への呼び出しを 1 回にまとめ、結果を共有する。古い読み取り（stale read）に基づいて
+    // READY のバインディングを再 provision しないこと、同じ Runtime セッション ID を別の Harness セッションへ
+    // 移せないことも確かめる。
     @Test
     void concurrentReleaseCallsRuntimeOnce() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -4759,6 +4906,13 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから LOST バインディングの回収（reclaim / recoverBinding）中に、操作権（operation claim）の
+    // リースを切らさないことの検証群。回収は「後片付け（recoverLost）→ 照合（reconcile）→ 資源の回復
+    // （recoverResources）」など複数段階からなり、各段階が遅いと合計時間がリース期間を超える。Broker は
+    // 段階の合間や長い段階の実行中にも更新し、操作権を保つ必要がある（例: 4 秒のリースに対し 3 秒かかる観測でも
+    // 失効しない）。本当に失効した場合はフェンスされ、
+    // 打ち切った段階の名前をエラーに含めることも確かめる。SlowRecoveryBindingRepository /
+    // SlowWallRecoveryBindings / TickWindowRepository（いずれもファイル末尾）で「遅い DB」を再現している。
     @Test
     void reclaimRenewsItsClaimThroughSlowLostCleanup() {
         // The fake-clock DataSource shim keeps the JDBC claim renewals
@@ -5440,6 +5594,14 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここからディスパッチのリース失効とフェンスの検証群。前提となる考え方:
+    //   - 実行行を EXECUTING にした Broker は、dispatch_lease_until まで「自分が実行している」と主張できる。
+    //   - 期限が切れた（expire() で DB の期限を過去にする）後に execute の結果が返ってきても、その結果は
+    //     書き込まず UNKNOWN として扱う（別の Broker が引き継いでいる可能性があるため）。
+    //   - キャンセルは、実際にこのプロセスで動いている呼び出しには失効後でも届けるが、ここで何も動いていない
+    //     ものやフェンス中のものは Runtime に送らない。
+    // 最初の overlappingSameKeyCreatesDispatchOnce は、同じ冪等キーの createExecution を重ねて呼んでも
+    // execute が 1 回だけであることを確かめる。
     @Test
     void overlappingSameKeyCreatesDispatchOnce() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -5795,6 +5957,11 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから「失効の判定はどの時計で行うか」の検証群。Broker プロセスの時計（serviceClock）と
+    // DB の時計（repositoryClock、fakeClockDataSource で差し替え）を別々の MutableClock にし、わざとずらす
+    // （clock skew）。複数の Broker が同じ DB を見るので、リースが生きているか切れているかは常に DB 側の時計で
+    // 判断しなければならない。各 Broker の時計で判断すると、時計のずれた Broker 同士で「両方が自分は有効」と
+    // 思い込み、二重実行や結果の上書きが起こりうる。
     @Test
     void settledCancellationJudgesTheLapseByTheRepositoryClock() {
         MutableClock serviceClock = new MutableClock(START);
@@ -6288,6 +6455,11 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから入力検証の検証群。不正な ID（対になっていないサロゲート文字 "\uD800" など、パス区切りや
+    // ".." を含むもの、512 文字超）は、スコープ解決（resolver）や Runtime 呼び出しより前に
+    // IllegalArgumentException で弾く。ワーカー側がファイルパスとして使う ID の規則と一致させておかないと、
+    // Broker は受け付けたのにワーカーが解放を拒否する、といった不整合が起こる。resolver.lastHarness が null のまま
+    // であることで「解決まで進んでいない」ことを確認している。
     @Test
     void refusesAnIllFormedRuntimeSessionIdBeforeResolvingTheScope() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -6547,6 +6719,8 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】control が非同期で失敗しても同期例外で失敗しても、そのセッションの「処理中」枠（slot）を必ず解放し、
+    // 後の release が busy で止まらないことを確かめる。解放し忘れるとセッションを永久に閉じられなくなる。
     @Test
     void failedControlReleasesItsSessionSlot() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -6717,6 +6891,9 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】サービスを close() すると、処理中の provision は結果が後から届いても READY にせず（PROVISIONING の
+    // まま残し、後で回収させる）、新しい warm は IllegalStateException で拒否する。シャットダウン中に新しい
+    // Runtime を使い始めないための確認。
     @Test
     void closeFencesPendingProvisioningAndRejectsNewWork() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -6738,12 +6915,16 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから下はテスト用ヘルパー群。lease(n) は FakeProvisioner が n 回目の provision で返す偽のリース
+    // （127.0.0.1 の 4000+n 番ポートを指す URI とトークン。実際には接続しない）を作る。
     private static RuntimeLease lease(int index) {
         return new RuntimeLease("runtime-" + index,
                 URI.create("http://127.0.0.1:" + (4000 + index)),
                 "token-" + index, "lease-" + index, index);
     }
 
+    // 【補足】execute を「connection lost」で失敗させ、結果不明（UNKNOWN）の実行行を 1 件作って返す。
+    // reconcileExecution 系テストの共通の出発点。
     private static ToolExecutionRecord unknownExecution(Fixture fixture) {
         fixture.transport.executeResult = CompletableFuture.failedFuture(
                 new IllegalStateException("connection lost"));
@@ -6755,6 +6936,10 @@ class RuntimeBrokerServiceTest {
         return unknown;
     }
 
+    // 【補足】seedUnknown / seedExecuting は、サービスを通さずリポジトリを直接操作して、別の Broker
+    // （"other-broker"）が作った UNKNOWN / EXECUTING の行を DB に用意する。PREPARED → claimDispatch →
+    // EXECUTING と本番と同じ順に遷移させるのは、リポジトリの CAS（compareAndSet: 期待したバージョンのときだけ
+    // 更新する楽観ロック）が途中の状態を飛ばす更新を受け付けないため。
     private static void seedUnknown(ToolExecutionRepository executions,
             String executionCallId, String bindingId, long generation) {
         seedUnknown(executions, executionCallId, bindingId, generation, 0);
@@ -6805,6 +6990,8 @@ class RuntimeBrokerServiceTest {
                 claimed.getDispatchGeneration());
     }
 
+    // 【補足】同じ DB・同じ偽物を共有したまま、所有者名だけ "broker-restarted" の新しいサービスを作る。
+    // Broker プロセスの再起動（メモリ上の状態は消え、DB だけが残る）を模すために使う。
     private static RuntimeBrokerService restartedService(Fixture fixture) {
         return new RuntimeBrokerService(fixture.resolver,
                 fixture.provisioner, fixture.transport,
@@ -6823,6 +7010,8 @@ class RuntimeBrokerServiceTest {
         assertEquals(1, fixture.transport.executeCalls.get());
     }
 
+    // 【補足】createExecution に渡す実行参照（reference）。どのセッション・プロンプト・呼び出しの、どの引数
+    // （argsDigest: 引数のハッシュ）かを表し、冪等キーとの一致判定にも使われる。
     private static Map<String, Object> reference(String runtimeSessionId,
             String digest) {
         return Map.of("sessionId", runtimeSessionId,
@@ -6844,6 +7033,8 @@ class RuntimeBrokerServiceTest {
                 claimed.getDispatchGeneration());
     }
 
+    // 【補足】サービス用の時計と DataSource（リポジトリ用の時計を差し込んだもの）を個別に指定してサービスを作る。
+    // 「どちらの時計で失効を判定するか」系のテストで使う。ディスパッチのリースは 1 時間と長めにしてある。
     private static RuntimeBrokerService brokerService(Clock serviceClock,
             DataSource source, ToolExecutionRepository executions,
             FakeTransport transport) {
@@ -6872,6 +7063,8 @@ class RuntimeBrokerServiceTest {
         return executions;
     }
 
+    // 【補足】実行行が指定の状態になるまでポーリングで待つ。ディスパッチや確定はサービス内部の別スレッドで非同期に
+    // 進むため、呼び出し直後に DB を読むと間に合わないことがある。
     private static ToolExecutionRecord awaitExecution(
             ToolExecutionRepository repository, String executionCallId,
             ToolExecutionRecord.State state) {
@@ -6915,6 +7108,8 @@ class RuntimeBrokerServiceTest {
         await(condition, null);
     }
 
+    // 【補足】条件が true になるまで 5ms 間隔で最大 2 秒待ち、間に合わなければ AssertionError で失敗させる
+    // 簡易ポーリング。detail は失敗時のメッセージを遅延生成するための Supplier。
     private static void await(BooleanSupplier condition,
             Supplier<String> detail) {
         long deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
@@ -6934,6 +7129,11 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから再証明（reattestation: provisioner.confirm で Runtime プロセスがまだ本物で生きているかを
+    // 確かめ直す処理）と、死んだリース（dead lease）の扱い。一時的な confirm の失敗なら READY のまま再試行できるが、
+    // プロセスが死んでいる（provisioner.usable=false）なら停止の証拠がない限りバインディングを LOST に固定（pin）し、
+    // release も Runtime/provisioner への解放も行わない。証拠なしに解放すると、まだ動いているかもしれない
+    // 書き込み元と新しい Runtime が同じ Workspace を同時に書き換える恐れがあるため。
     @Test
     void transientReattestationFailureCanRetryTheLiveBinding() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -7078,6 +7278,14 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】ここから reconcileExecution（UNKNOWN の実行を Runtime に照会して確定させる処理）の検証群。
+    // unknownExecution(fixture) で execute の通信失敗を起こし UNKNOWN 行を作ってから、transport.statusResult に
+    // Runtime の回答を仕込んで照会する。主な約束:
+    //   - Runtime が settled と答えたときだけ結果を書き込み SETTLED にする（RESOLVED）。
+    //   - 未確定・不正な回答・照会失敗なら UNKNOWN のまま（再送はしない）。
+    //   - 問い合わせ先は元の Runtime 世代・このプロセスで acquire したセッションだけ。死んだ Runtime や解放済み
+    //     セッションには聞かない。
+    //   - 照会が固まっても時間切れで枠を解放し、同じ実行への同時照会は 1 回の Runtime 呼び出しを共有する。
     @Test
     void settledLookupResolvesUnknownWithTheRuntimeResult() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -8056,10 +8264,16 @@ class RuntimeBrokerServiceTest {
         assertTrue(fixture.provisioner.closed);
     }
 
+    // 【補足】非同期の結果（CompletionStage）が完了するまで待って値を返す。失敗していれば CompletionException が
+    // 飛び、テストは失敗する。<T> はジェネリックメソッドの型パラメータで、Java の総称メソッドと同じ。
     private static <T> T join(CompletionStage<T> stage) {
         return stage.toCompletableFuture().join();
     }
 
+    // 【補足】非同期処理が「失敗すること」を確かめ、原因の RuntimeBrokerException を取り出して返す。
+    // CompletionException の cause を辿るのは、非同期チェーンの途中で例外が何重にも包まれることがあるため。
+    // 呼び出し側は getCode()（"runtime_session_busy" などの安定したエラーコード）、getStatusCode()（HTTP 相当の
+    // 409/503 など）、isRetryable()（再試行してよいか）を検証する。
     private static RuntimeBrokerException failure(
             CompletionStage<?> stage) {
         CompletionException exception = assertThrows(
@@ -8213,6 +8427,14 @@ class RuntimeBrokerServiceTest {
         assertEquals(expected.getScope(), actual.getScope());
     }
 
+    // 【補足】ほとんどのテストが try-with-resources（try (Fixture f = ...) {}）で使う標準の組み立て。
+    //   - dataSource: テストごとに新しい H2 インメモリ DB（MySQL 互換モード）
+    //   - bindingRepository / sessionRepository / executionRepository: 本物の JDBC 実装（一部を計測用ラッパーで包む）
+    //   - resolver / provisioner / transport: 外部依存の偽物。各フィールドの値を差し替えて挙動を変える
+    //   - service: テスト対象。所有者名は "broker"。verifier なしの場合、実行 ID は "execution-1", "execution-2", ...
+    //     と採番し、時計も引数の Clock を使う
+    // verifier を渡すコンストラクタは V3 実行（公開トークンの検証）を使うテスト用。AutoCloseable を実装しているので
+    // try を抜けると close() でサービスのスレッドなどが止まる。
     private static final class Fixture implements AutoCloseable {
         final AtomicInteger bindingIds = new AtomicInteger();
         final AtomicInteger executionIds = new AtomicInteger();
@@ -8438,6 +8660,9 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】本物のセッションリポジトリへ委譲しつつ、一括読み取り（batchReads）と単発読み取り（pointReads）の
+    // 回数を数えるラッパー。DB 読み取りの回数が期待どおりか（無駄な N+1 読み取りをしていないか等）を確かめる
+    // テストで使う。
     private static final class CountingSessionRepository
             implements RuntimeSessionRepository {
         final AtomicInteger batchReads = new AtomicInteger();
@@ -8512,6 +8737,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】HarnessSessionResolver の偽物。本物は Harness セッション ID から、どのテナント・Workspace・分離単位で
+    // 動かすか（RuntimeScope）を解決する。result を差し替えると解決結果（別スコープや失敗）を変えられ、
+    // admissionResult を設定すると新規受付時の解決だけを別の結果（例: セッション終了済みの 409）にできる。
+    // lastHarness は最後に解決を頼まれた ID で、「解決まで進んだか」の確認に使う。
     private static final class FakeResolver
             implements HarnessSessionResolver {
         final AtomicReference<String> lastHarness = new AtomicReference<>();
@@ -8537,6 +8766,11 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】RuntimeProvisioner の偽物。本物は Runtime プロセス（ワーカー）を起動してリースを発行する。
+    //   - provisionResult: null なら即座に lease(n) を返す。未完了の Future を入れると「起動中」を再現できる。
+    //   - confirmResult: 再証明（confirm）の結果。失敗させると一時的な確認失敗を再現する。
+    //   - usable: false にすると「Runtime プロセスが死んでいる」状態になる（isUsable が false を返す）。
+    //   - calls / confirmCalls / releaseCalls: 呼び出し回数。「余計に provision していない」等の確認に使う。
     private static final class FakeProvisioner
             implements RuntimeProvisioner {
         final AtomicInteger calls = new AtomicInteger();
@@ -8593,6 +8827,12 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】RuntimeTransport（Broker から Runtime ワーカーへの HTTP 通信）の偽物。ネットワークは使わず、
+    // 各操作（acquire / execute / cancel / status / control / release / releaseMount / V3 系）について
+    //   - *Calls: 呼び出し回数（AtomicInteger はスレッド安全なカウンタ）
+    //   - *Result: 返す結果の Future（完了済み・失敗済み・未完了を差し替えて、成功・通信失敗・応答待ちを再現）
+    //   - last*: 最後に渡された引数（リース・セッション・参照など。正しい宛先に送ったかの確認用）
+    // を持つ。フィールドが volatile なのは、サービス内部の別スレッドから読まれるため。
     private static final class FakeTransport implements RuntimeTransport {
         final AtomicInteger acquireCalls = new AtomicInteger();
         final AtomicInteger executeCalls = new AtomicInteger();
@@ -8863,6 +9103,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】本物の JDBC 実行リポジトリを包み、特定のタイミングに処理を差し込む（beforeClaim / afterClaim /
+    // afterUnknown）か、書き込み・解決・読み取りをわざと失敗させる（reject* / fail*）ためのラッパー。
+    // 「操作権を取った直後に別の書き込みが割り込む」「DB 障害時は再試行可能なエラーになるか」などの競合・障害を
+    // 決まった順序で再現するために使う。
     private static final class HookedExecutionRepository
             implements ToolExecutionRepository {
         final JdbcToolExecutionRepository delegate;
@@ -9025,6 +9269,9 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】findOrCreate の 1 回目だけ、事前に入れておいた古いレコード（nextRead）を返すラッパー。
+    // 「読んだ時点では PROVISIONING だったが、実際は別スレッドがすでに READY にしていた」といった古い読み取り
+    // （stale read）を再現し、それで再 provision しないことを確かめる。afterReady は READY 化の直後に差し込む処理。
     private static class StaleBindingRepository
             extends DelegatingBindingRepository {
         volatile RuntimeBindingRecord nextRead;
@@ -9214,6 +9461,8 @@ class RuntimeBrokerServiceTest {
         }
     }
 
+    // 【補足】テストから時刻を自由に進められる java.time.Clock。advance() で時間を進め、リースの期限切れや
+    // 更新タイミングを実時間を待たずに再現する。本番コードが Clock を引数で受け取る設計なので差し替えられる。
     private static final class MutableClock extends Clock {
         private final AtomicReference<Instant> instant;
 

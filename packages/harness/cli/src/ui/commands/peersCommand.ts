@@ -15,6 +15,15 @@
 // /peers はセッション間のピア通信を確認するコマンド。
 // 到達できるピアと受信判定で保留したメッセージを列挙し、承認または拒否できる。
 // 人が判断するまでは保留メッセージをモデルのコンテキストに入れないため、ここで確認する必要がある。
+//
+// 【補足】このファイルの役割（背景）: 同じマシン上で動く複数の CLI セッション（別ターミナルなど）は、
+// ソケット経由で互いにメッセージを送れる（「ピア（peer）」）。他セッションからのメッセージをそのままモデルに渡すと、
+// 権限確認を省略しているセッションを踏み台にされる危険があるため、受信ゲート（inbound gate）が方針
+// （accept / hold / refuse）に従って受け入れ・保留・拒否を決める。このコマンドは保留分を人が判断する窓口。
+//   - /peers               … 受信方針、自分の表記、到達可能なピア一覧、保留メッセージ一覧を表示
+//   - /peers approve <id>  … 保留メッセージを承認（次のターンでモデルに渡される）
+//   - /peers deny <id>     … 拒否（送信者に拒否を通知）
+// ピアの列挙・保留キューの実体は @qwen-code/core 側、方針の設定読み込みは config/crossSessionInbound.ts。
 
 import {
   assignPeerLabels,
@@ -55,6 +64,8 @@ function formatAge(receivedAt: number, now: number): string {
   return minutes < 1 ? 'just now' : `${minutes}m ago`;
 }
 
+// 【補足】Record<K, V> はキー K（ここでは設定スコープのユニオン型）すべてに値 V を持つオブジェクト型。
+// キーの書き漏れがあるとコンパイルエラーになるので、スコープが増えたときの対応漏れを防げる。
 const SCOPE_LABELS: Record<CrossSessionInboundScope, string> = {
   flag: 'the --settings file',
   user: 'your user settings',
@@ -151,6 +162,7 @@ function describeSelf(context: CommandContext): string | undefined {
     cwd: process.cwd(),
     messagingSocketPath: identity.socketPath,
   });
+  // 【補足】表示名が既に "-<handle>" で終わっていればハンドルを重ねて表示しない。
   const carried = name.endsWith(`-${identity.handle}`);
   return `This session: ${name}${carried ? '' : `, handle -${identity.handle}`}`;
 }
@@ -188,6 +200,9 @@ function describeSender(
   return `-${handle} (not reachable${claimed})`;
 }
 
+// 【補足】引数なしの /peers で表示する一覧を組み立てる。構成:
+//   1. 受信方針の説明（describePolicy）  2. このセッションの表記（describeSelf）
+//   3. 到達可能なピア一覧               4. 保留メッセージ一覧（id・送信元・保留理由・経過時間・プレビュー）
 async function renderOverview(context: CommandContext): Promise<void> {
   const [peers, held] = [await listAllPeers(), listHeldMessages()];
   const now = Date.now();
@@ -251,6 +266,7 @@ export const peersCommand: SlashCommand = {
   autoExecute: false,
   argumentHint: '[approve <id> | deny <id>]',
   action: async (context: CommandContext, args: string) => {
+    // 【補足】配列の分割代入で 1 語目を動詞（approve/deny）、2 語目をメッセージ ID として取り出す。
     const [verb, id] = args.trim().split(/\s+/).filter(Boolean);
     if (!verb) {
       await renderOverview(context);
@@ -266,6 +282,7 @@ export const peersCommand: SlashCommand = {
       return;
     }
 
+    // 【補足】結果は 'delivered'（承認して配送予約）、'dropped'（拒否）、それ以外（該当 ID なし）。
     const outcome = resolveHeldMessage(id, verb);
     switch (outcome) {
       case 'delivered':

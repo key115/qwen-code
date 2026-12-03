@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 旧形式（ソース文字列形式）のマーケットプレイス名を正式名に移行する処理の
+// 最上位の調整役（オーケストレーター）。低レベル処理は ../legacyPluginIdentityMigration.ts にあり、
+// ここではそれに加えて settings（enabledPlugins / pluginConfigs / extraKnownMarketplaces / blockedMarketplaces）
+// 内の参照も書き換える。
+// 主な呼び出し元: packages/harness/cli/src/ui/hooks/usePluginStartupChecks.ts（CLI 起動時のプラグインチェック）。
+
 import {
   commitLegacyMarketplaceAliases,
   discoverLegacyMarketplaceAliases,
@@ -20,6 +26,7 @@ import {
   type LoadableSettingScope,
 } from '@qwen-code/resource';
 
+// 【補足】移行対象の、ファイルに保存される settings スコープ（user / project / local）。
 const PERSISTED_SCOPES: LoadableSettingScope[] = [
   SettingScope.User,
   SettingScope.Project,
@@ -33,6 +40,13 @@ const PERSISTED_SCOPES: LoadableSettingScope[] = [
  * Installed state and settings are migrated first. The known-marketplace key
  * is committed last so any interrupted/failed migration remains discoverable
  * and can be retried on the next startup.
+ *
+ * 日本語
+ * 起動時の reconcile が旧形式（取得元の形をした）マーケットプレイスの識別子を再び実体化してしまう前に、それらを正規化する。
+ *
+ * インストール状態と settings を先に移行する。既知マーケットプレイス（known_marketplaces.json）のキーは
+ * 最後に確定させるので、移行が中断・失敗しても次回起動時に再発見して再試行できる。
+ * 【補足】戻り値は何か変更したかどうか。途中の保存失敗は例外を投げる（呼び出し側で起動時の警告等として扱う）。
  */
 export async function migrateLegacyPluginIdentities(
   settings: LoadedSettings,
@@ -65,6 +79,8 @@ export async function migrateLegacyPluginIdentities(
   return changed;
 }
 
+// 【補足】各スコープの settings について、プラグイン ID やマーケットプレイス名を含む 4 つの項目を書き換える。
+// mutateScope のコールバック内でまとめて変更し、1 回で保存する。`changed ||= x` は `changed = changed || x` の短縮形。
 function migrateSettingsReferences(
   settings: LoadedSettings,
   aliases: LegacyMarketplaceAliases,
@@ -122,6 +138,8 @@ function migrateSettingsReferences(
   return changed;
 }
 
+// 【補足】キーがプラグイン ID（"name@旧マーケットプレイス名"）のレコードを、正式名の ID に付け替える。
+// 正式名の ID がすでにあればそちらを優先（上書きしない）。変更が無ければ null を返し、保存を省略させる。
 function rewritePluginIdRecord<T>(
   record: Record<string, T> | undefined,
   aliases: LegacyMarketplaceAliases,
@@ -142,6 +160,7 @@ function rewritePluginIdRecord<T>(
   return changed ? next : null;
 }
 
+// 【補足】キーがマーケットプレイス名のレコード（extraKnownMarketplaces）の旧キーを正式名に付け替える。
 function rewriteMarketplaceRecord<T>(
   record: Record<string, T> | undefined,
   aliases: LegacyMarketplaceAliases,
@@ -160,6 +179,7 @@ function rewriteMarketplaceRecord<T>(
   return changed ? next : null;
 }
 
+// 【補足】マーケットプレイス名の配列（blockedMarketplaces）を正式名に置換し、Set で重複を除く。
 function rewriteMarketplaceList(
   marketplaces: string[] | undefined,
   aliases: LegacyMarketplaceAliases,

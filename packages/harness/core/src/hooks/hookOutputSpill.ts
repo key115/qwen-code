@@ -16,6 +16,18 @@ import { BRAND_TEMP_PATH_SLUG } from '../config/brand.js';
  * Returns the absolute path to the spilled file.
  *
  * The file is written to `<tmpdir>/<brand>-hook-output/` with a unique name.
+ *
+ * 日本語
+ * メモリ上の上限を超えたフック出力を一時ファイルに書き出し（spill）、そのファイルの絶対パスを返す。
+ * ファイルは `<tmpdir>/<brand>-hook-output/` 配下に一意な名前で作られる。
+ *
+ * 【補足】このファイルの役割:
+ * - types.ts の truncateHookOutput() から呼ばれる。フック出力が MAX_HOOK_OUTPUT_LENGTH（10000 文字）を
+ *   超えると、先頭だけを残して切り詰め、全文はこのファイルに退避して「Full output saved to: <path>」を付ける。
+ * - LLM のコンテキストを巨大な出力で圧迫しないための仕組み。
+ * - mode: 0o600 は所有者のみ読み書き可能というファイル権限（他ユーザーに出力内容を見せないため）。
+ * - 同期 API（mkdirSync / writeFileSync）を使っており、書き込みに失敗すると例外が投げられる
+ *   （呼び出し側の truncateHookOutput() が catch してパスなしの切り詰めメッセージにフォールバックする）。
  */
 export function spillHookOutputToFile(content: string): string {
   const spillDir = path.join(os.tmpdir(), `${BRAND_TEMP_PATH_SLUG}-hook-output`);

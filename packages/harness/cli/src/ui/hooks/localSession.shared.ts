@@ -35,6 +35,17 @@ import type {
   TrackedWaitingToolCall,
 } from './useToolScheduler.js';
 
+// 【補足】このファイルの役割: ローカル TUI セッション（ターミナル UI 上で動く 1 つの会話）に関する
+// 共有の型・定数をまとめた「型定義専用」に近いファイル。循環参照を避けるため、実装を持つ
+// useLocalTuiSessionOrchestrator.ts（セッション全体の司令塔フック）や useRuntimeProjection.ts
+// （LLM の応答ストリームを UI 履歴へ反映するフック）から型だけを切り出している。
+// - 主な利用元: AppContainer.tsx、session/localTuiSessionAdapter.ts、slashCommandProcessor.ts、
+//   useSessionResume.ts など。
+// - Java でいえば、複数クラスが共有する interface / DTO を集めたパッケージに相当する。
+
+// 【補足】submitQuery()（LLM への問い合わせ送信）に渡すオプション。すべて省略可能（`?:`）で、
+// 通常のユーザー入力・スラッシュコマンドが内部で送るプロンプト・バックグラウンドからの再開など、
+// 送信元ごとの違いをこのフラグで表す。
 export interface SubmitQueryOptions {
   /** Internal attribution for a new query woken by a background result. */
   // バックグラウンドの結果によって起動された新しいクエリの、内部用の発生元情報。
@@ -80,6 +91,9 @@ export interface SubmitQueryOptions {
   stopHookActive?: boolean;
 }
 
+// 【補足】submitUserInput()（入力欄からの生テキストを送る入口）用のオプション。
+// `Pick<T, K>` は型 T からプロパティ K だけを抜き出すユーティリティ型で、SubmitQueryOptions の
+// 一部を再利用している（Java にはない、型レベルの操作）。
 export interface SubmitUserInputOptions
   extends Pick<
     SubmitQueryOptions,
@@ -95,6 +109,9 @@ export interface SubmitUserInputOptions
   suppressWorkflowKeyword?: boolean;
 }
 
+// 【補足】/compress コマンドなどで手動で会話履歴を圧縮（要約してトークン数を減らす）した結果。
+// newHistory が null なら圧縮されなかったことを表し、info に圧縮前後のトークン数や、
+// 失敗・中止したときの理由（プロバイダーのエラー情報など）が入る。
 export interface ManualCompressResult {
   newHistory: Message[] | null;
   info: {
@@ -115,6 +132,8 @@ export type RunManualCompress = (
   customInstructions?: string,
 ) => Promise<ManualCompressResult>;
 
+// 【補足】外部ファイルの取り込み（ワークスペース外を参照する @import など）がブロックされたときに
+// 表示する承認ダイアログの状態。EMPTY_EXTERNAL_IMPORT_STATE はダイアログを閉じた初期状態。
 export interface ExternalImportApprovalState {
   isOpen: boolean;
   pendingImports: readonly BlockedExternalImport[];
@@ -133,6 +152,11 @@ export const EMPTY_EXTERNAL_IMPORT_STATE: ExternalImportApprovalState = {
 // 最初のターンの前や、ローカルのスラッシュコマンドなどモデルが参加しなかったターンでは null。
 export type TurnEnd = 'completed' | 'cancelled' | { error: string } | null;
 
+// 【補足】useRuntimeProjection.ts が返すコントローラーのインターフェース。エージェントループから届く
+// イベント（ストリームの差分、確定したブロック、ツール結果など）を受け取り、UI に表示する
+// 「保留中の履歴項目」「ストリーミング状態」「実行中のツール呼び出し」に変換（投影 = projection）する。
+// 典型的な呼び出し順: startTurn → handleRequestStart → handleStreamEvent（複数回）→
+// handleAssistantBlock / handleAssistantMessage → handleToolResultMessage → finishTurn（または cancelTurn）。
 export interface RuntimeProjectionController {
   /** Read the original native projection, without rebuilding it in the container. */
   // コンテナー内で作り直さず、元のネイティブの投影結果を読み取る。
@@ -195,6 +219,8 @@ export const NOOP_RUNTIME_PROJECTION: RuntimeProjectionController = {
   cancelAllToolCalls: () => {},
 };
 
+// 【補足】ある時点の投影結果のスナップショット。UI はこの値を読んで描画する。
+// `import('@qwen-code/core').ThoughtSummary` は、ファイル先頭で import せずに型だけを参照する書き方。
 export interface RuntimeProjectionSnapshot {
   streamingState: StreamingState;
   /** True once input is known to require the model and until its turn ends. */
@@ -210,6 +236,9 @@ export interface RuntimeProjectionSnapshot {
 // ユーザーがシェルモードから起動したコマンドの最終結果。
 export type BashCommandOutcome = UserShellCommandOutcome;
 
+// 【補足】会話のメッセージ一式を差し替えるとき（セッション再開 /resume、フォーク、巻き戻しなど）のオプション。
+// どのセッションとして書き込むか、ファイル履歴（ファイル編集のチェックポイント）をどう復元するか、
+// ワークツリー（git worktree）セッションの情報などを指定する。
 export interface ReplaceMessagesOptions {
   resume?: import('@qwen-code/core').AcquireSessionWriterOptions['resume'];
   coldResume?: import('@qwen-code/core').AcquireSessionWriterOptions['coldResume'];
@@ -242,6 +271,10 @@ export type ReplaceMessagesFn = (
   options?: ReplaceMessagesOptions,
 ) => Promise<void>;
 
+// 【補足】会話を過去のメッセージまで巻き戻す（rewind）ときに、呼び出し側の UI が渡すコールバック群。
+// getExternalRevision: 途中で外部から状態が変わっていないか確認するための版番号を返す。
+// assertReady: 巻き戻し可能な状態か確認する（不可なら例外）。commitView: 計画どおり表示を更新する。
+// restoreView: 失敗時に表示を元へ戻す。
 export interface LocalRewindOptions {
   getExternalRevision(): number;
   assertReady(): void;
@@ -254,12 +287,16 @@ export type RewindConversationFn = (
   options: LocalRewindOptions,
 ) => Promise<ConversationRewindPlan>;
 
+// 【補足】useLocalTuiSessionOrchestrator() フックの戻り値。UI（AppContainer.tsx など）はこのオブジェクト経由で
+// 入力送信、取り消し、権限モード変更、会話の差し替え・巻き戻し、手動圧縮などのセッション操作を行う。
 export interface LocalTuiSessionOrchestratorResult {
   /** Lazily expose this existing executor; the native owner releases the handle. */
   // 既存の実行器を必要になってから公開する。
   // ハンドルの解放はネイティブ側の所有者が行う。
   getSession(): import('../../session/localSession.js').LocalSessionHandle;
   /** 项目重建前等待 Writer、用量和后台请求收尾，不删除会话或 Worktree。 */
+  // プロジェクトを作り直す前に、Writer（会話記録の書き込み）、使用量の記録、バックグラウンドのリクエストの
+  // 後始末が終わるのを待つ。セッションやワークツリー（Worktree）は削除しない。
   dispose: () => Promise<void>;
   rewindFiles: (messageId: string) => Promise<FileHistoryRewindResult>;
   submitUserInput: (

@@ -450,6 +450,7 @@ function createSubmitHookCoordinator(
 // ---------------------------------------------------------------------------
 // SessionQueryRunner
 // ---------------------------------------------------------------------------
+// （ここから SessionQueryRunner クラス本体）
 
 // 【補足】セッション 1 つ分の会話状態を持ち、core の query() を駆動するクラス（ファイル冒頭の説明参照）。
 export class SessionQueryRunner {
@@ -1398,6 +1399,14 @@ export class SessionQueryRunner {
       onAgentLoopSettled,
     } = params;
 
+    // 【補足】driveQuery() の役割: submitMessage() から `yield*` で呼ばれ、core の query()（エージェントループ）を
+    // 1 回分実行する。手順:
+    // 1. システムプロンプトの解決関数と起動時メモリ（QWEN.md 等）のコンテキストを用意する
+    // 2. query() にセッション状態（共有の messages 配列、ツール、hook、圧縮パイプライン等）を渡してジェネレーターを作る
+    // 3. 出力される QueryEvent を 1 つずつ取り出し、永続的なイベントは履歴・使用量・トランスクリプトに記録し、
+    //    projectQueryEvent() で SDKMessage に変換して呼び出し元へ yield する
+    // 4. ループが終わったら Terminal（終了理由など）を return する。途中で例外や中断があっても finally で
+    //    ジェネレーターを必ず閉じ、エージェントループ側の後始末（ツールのクリーンアップ等）を走らせる
     const resolveSystemPrompt = await this.createSystemPromptResolver();
     const startupMemoryContext = createStartupMemoryContext(
       this.runnerConfig.config,
@@ -1406,6 +1415,11 @@ export class SessionQueryRunner {
     this.invalidateCacheSafeSnapshot();
     // Select reads session defaults; only per-request overrides are forwarded.
     // 選択時にはセッションの既定値を読み取り、要求ごとの上書きだけを渡す。
+    // 【補足】querySelection: モデル・推論強度（reasoning effort）・思考トークン予算（thinkingBudget、0 以下なら思考無効）・
+    // 最大出力トークン・コンテキストウィンドウのいずれかが要求で指定されたときだけ上書き設定を作る。
+    // どれも未指定なら undefined にして、セッションの既定モデル設定をそのまま使わせる。
+    // `...(cond ? {...} : {})` は条件付きでプロパティを足す JS の定番イディオム（スプレッド構文）。
+    // 【補足】query() 自体は値を即座に計算せず AsyncGenerator を返すだけで、next() を呼ぶまで実行されない（遅延実行）。
     const generator = query({
       querySelection:
         model !== undefined ||
@@ -1491,9 +1505,16 @@ export class SessionQueryRunner {
     /**
      * 开了流式增量之后，每个 block 已经单独发过一条 SDKAssistantMessage；同一条消息的
      * 完整帧要压掉，否则宿主会看到重复内容。按 message.id → 已发出的 block index 记账。
+     *
+     * 日本語
+     * ストリーミング差分（includePartialMessages）を有効にすると、各ブロックはすでに個別の SDKAssistantMessage として
+     * 送られている。同じメッセージの完全版フレームは抑止しないとホストに内容が重複して見える。
+     * そのため message.id → 送信済みブロック index の集合、という形で記録しておく。
      */
     const partialAssistantBlockIndexes = new Map<string, Set<number>>();
 
+    // 【補足】generator.next() のラッパー。エージェントループ側が例外を投げた＝ループが終わったので、
+    // onAgentLoopSettled（ループ終了通知）を呼んでから例外を再送出する。
     const nextAgentLoopEvent = async () => {
       try {
         return await generator.next();
@@ -1518,6 +1539,8 @@ export class SessionQueryRunner {
           onResponseTextReset();
         } else if (isDurableQueryEvent(queryEvent)) {
           // uuid 已经记过（resume 回放、attachment 重放）：只投影，不重复计入历史与用量。
+          // 日本語
+          // uuid が記録済み（resume 時の再生、attachment の再送）なら、変換して送るだけで履歴・使用量には二重計上しない。
           if (
             queryEvent.uuid !== undefined &&
             this.messageUuids.has(queryEvent.uuid)
@@ -1529,6 +1552,9 @@ export class SessionQueryRunner {
 
           accumulateDurableEvent(resultAcc, queryEvent, onToolResult);
 
+          // 【補足】一時的なシステムメッセージや、子（サブエージェント）スコープの assistant/user メッセージは
+          // このセッションの履歴に入れない。それ以外は履歴へ追加し、assistant なら使用量を記録し、
+          // トランスクリプト（ディスク上の会話ログ）にも書き出す。
           if (
             !isTransientSystemMessage(queryEvent) &&
             !(
@@ -1560,6 +1586,10 @@ export class SessionQueryRunner {
         }
         // 中断的流只发出了部分块：带 partialStreamIndex 的 assistant 帧按块判重，
         // 否则同一消息里未完成的文本块会被已发出的块误判为重复。
+        // 日本語
+        // 中断されたストリームは一部のブロックしか送っていない。partialStreamIndex 付きの assistant フレームは
+        // ブロック単位で重複判定する。そうしないと、同じメッセージ内の未完了テキストブロックが、送信済みブロックと
+        // 重複だと誤判定されて捨てられてしまう。
         let supersededByPartialBlocks = false;
         if (
           queryEvent.type === 'assistant' &&
@@ -1591,6 +1621,10 @@ export class SessionQueryRunner {
     } finally {
       // 生成器必须显式收口：正常结束用 return()，投影抛错用 throw() 把错误送回
       // agent loop，让它有机会跑自己的 finally（工具清理、hook 结算）。
+      // 日本語
+      // ジェネレーターは明示的に閉じる必要がある。正常終了なら return()、変換中に例外が出たら throw() で
+      // エラーをエージェントループへ送り返し、ループ側の finally（ツールのクリーンアップ、hook の後処理）を実行させる。
+      // 【補足】Java の try-with-resources の close() に近い。閉じないとループ側が中途半端な状態で放置される。
       if (!result?.done) {
         try {
           if (hasProjectionError) {
@@ -1615,6 +1649,7 @@ export class SessionQueryRunner {
   // ===========================================================================
   // 会话状态
   // ===========================================================================
+  // （日本語: セッション状態の管理）
 
   /**
    * resume：把物化 transcript 的历史灌回会话。
@@ -1622,6 +1657,15 @@ export class SessionQueryRunner {
    * 光有 transcript writer 不够——`acquireSessionWriter({filePath})` 只恢复去重 uuid
    * 集合、parent-uuid 游标与元数据，一条 Message 都不回给调用方。不灌历史，模型看不到
    * 任何已发生的轮次：磁盘上接得上，对话接不上。
+   *
+   * 日本語
+   * resume（再開）: 実体化したトランスクリプトの履歴をセッションへ流し戻す。
+   * transcript writer だけでは足りない。`acquireSessionWriter({filePath})` が復元するのは重複排除用の uuid 集合、
+   * parent-uuid のカーソル、メタデータだけで、Message は 1 件も呼び出し元に返さない。履歴を流し戻さないと、
+   * モデルはそれまでのターンを何も見られない。つまり「ディスク上はつながっているのに会話はつながっていない」状態になる。
+   *
+   * 【補足】主な処理: 履歴配列の置き換えと uuid 索引の再構築 → セッション ID 切替に伴う購読・attachment・
+   * skill・クレジット永続化の作り直し → ターン数とトランスクリプトの親 uuid の復元 → ファイル履歴（編集前バックアップ）の復元。
    */
   async resume(
     savedMessages: Message[],
@@ -1641,15 +1685,24 @@ export class SessionQueryRunner {
     this.sessionId = sessionId;
     // 归属 id 换了就重建 PlanStateChanged 订阅：onSessionEvent 的过滤 id 在订阅时
     // 固定，沿用旧订阅会把新会话的 plan 事件全部漏掉（理由详见该方法注释）。
+    // 日本語
+    // 所属するセッション ID が変わったので PlanStateChanged の購読を作り直す。onSessionEvent の絞り込み ID は
+    // 購読時に固定されるため、古い購読のままだと新セッションの plan イベントをすべて取りこぼす（理由はそのメソッドのコメント参照）。
     this.subscribePlanStateChange();
     this.rebuildAttachmentContext(sessionId, savedMessages);
     // 与 QueryEngine.resume（query-engine.ts:1624）同形：把历史 invoked_skills 回填
     // SkillManager。缺了这一步，resume 后的会话在下次 compact 时不回填技能正文，
     // 技能演进复核与诊断也看不到已激活集合。只恢复数据，不执行 Skill / Hook。
+    // 日本語
+    // QueryEngine.resume（query-engine.ts:1624）と同じ形で、履歴中の invoked_skills（呼び出し済み skill）を
+    // SkillManager に書き戻す。これがないと、resume 後のセッションは次の compact（圧縮）で skill 本文を補充できず、
+    // skill の進化レビューや診断からも有効化済みの集合が見えなくなる。データを戻すだけで、Skill / Hook は実行しない。
     restoreInvokedSkillsFromTranscript(
       this.runnerConfig.config.getSkillManager(),
       savedMessages,
     );
+    // 【補足】旧セッション ID に紐づくクレジット（使用量）永続化を破棄し、新しい ID で状態ストアを開き直して再バインドする。
+    // `?.()` は「関数が存在すれば呼ぶ」オプショナル呼び出し。
     await this.disposeSessionCreditsPersistence?.();
     this.disposeSessionCreditsPersistence = undefined;
     this.sessionStateStore = this.openSessionStateStore(sessionId);
@@ -1660,6 +1713,8 @@ export class SessionQueryRunner {
     this.runnerConfig.config
       ?.getMemoryContextManager()
       ?.restoreJitPathsFromMessages(savedMessages);
+    // 【補足】ファイル履歴（ツールが編集したファイルの変更前バックアップ。rewind で元に戻すのに使う）の復元。
+    // スナップショットがあれば再構築し、なければリセットする。
     const fileHistory = this.runnerConfig.config.getFileHistoryManager();
     if (fileHistory) {
       fileHistory.setSessionId(sessionId);
@@ -1682,6 +1737,14 @@ export class SessionQueryRunner {
   /**
    * 一次提交的中止武装：新的提交控制器、以及把外部触发的 abort 接进来的桥。
    * `end()` 负责把它们收掉，属于该次提交的 `finally`。
+   *
+   * 日本語
+   * 1 回の送信ぶんの中断（abort）の準備: 新しい送信用コントローラーと、外部からの abort をつなぐ橋渡しを作る。
+   * それらの片付けは `end()` が担当し、その送信処理の `finally` で呼ばれる。
+   *
+   * 【補足】AbortController は Java の Future.cancel() に近い仕組みで、controller.abort() すると
+   * signal を受け取った処理（LLM 通信やツール実行）に中断が伝わる。suggestionSignal はプロンプト提案生成専用の別系統。
+   * end() は「自分が登録したコントローラーがまだ現役のときだけ」フィールドを空にする（後続の送信の登録を消さないため）。
    */
   private beginCancellationScope(params: {
     externalSignal?: AbortSignal;
@@ -1714,13 +1777,16 @@ export class SessionQueryRunner {
     };
   }
 
-  /** 用户已插话：立即中止本轮 prompt suggestion 的生成，别让新命令等它。 */
+  /** 用户已插话：立即中止本轮 prompt suggestion 的生成，别让新命令等它。 （ユーザーが割り込んだので、このターンのプロンプト提案生成を即中断し、新しいコマンドを待たせない） */
   cancelPromptSuggestion(): void {
     this.promptSuggestionController?.abort();
   }
 
   abort(): void {
     // 记录留在原处：`end()` 才负责收，而对已中止的控制器再 abort 是 no-op。
+    // 日本語
+    // 参照はここでは消さない。片付けは `end()` の担当で、中断済みのコントローラーに再度 abort しても何も起きない（no-op）。
+    // 【補足】実行中の送信に加え、進行中の手動圧縮（compact）もすべて中断する。
     this.activeAbortController?.abort();
     for (const controller of this.compressionAbortControllers) {
       controller.abort();
@@ -1728,6 +1794,8 @@ export class SessionQueryRunner {
     this.compressionAbortControllers.clear();
   }
 
+  // 【補足】内部と外部の 2 つの AbortSignal を「どちらかが中断されたら中断」になる 1 つにまとめる。
+  // 既にどちらかが中断済みなら即座に中断済みの signal を返す。{ once: true } でリスナーは 1 回で自動解除される。
   private combineSignals(
     internal: AbortSignal,
     external?: AbortSignal,
@@ -1748,6 +1816,8 @@ export class SessionQueryRunner {
     return this.messages;
   }
 
+  // 【補足】セッションタイトル自動生成の元になるメッセージ群を返す。対象のユーザーメッセージが現在の履歴にあれば
+  // 現在の履歴をそのまま返し、なければトランスクリプトの履歴ビューから探す。
   async getTitleSourceMessages(
     sourceUserMessageId: string,
   ): Promise<readonly Message[]> {
@@ -1755,12 +1825,16 @@ export class SessionQueryRunner {
       return this.messages;
     }
     // 压缩会移走当前上下文里的原消息；从当前会话的历史分支找回，不能按最新 Turn 猜。
+    // 日本語
+    // 圧縮（compact）で元のメッセージは現在のコンテキストから外れることがある。最新のターンから推測せず、
+    // 現在のセッションの履歴ブランチ（トランスクリプト）から探し出す。
     const writer = this.runnerConfig.transcriptWriter;
     if (!writer) return this.messages;
     const historical = await this.resolveHistoricalSession(writer);
     return historical?.messages ?? this.messages;
   }
 
+  // 【補足】指定 uuid のメッセージがトランスクリプト（ディスク）に既に書き込まれているかを返す。writer が無ければ false。
   hasPersistedMessageUuid(messageUuid: string): boolean {
     return (
       this.runnerConfig.transcriptWriter?.hasMessageUuid(messageUuid) ?? false
@@ -1771,7 +1845,9 @@ export class SessionQueryRunner {
     return this.attachmentCtx.fileReadState;
   }
 
-  /** 整体替换历史并重算派生状态。回卷提交与压缩后重建走这里。 */
+  /** 整体替换历史并重算派生状态。回卷提交与压缩后重建走这里。 （履歴を丸ごと置き換え、派生状態を再計算する。rewind の確定や圧縮後の再構築はここを通る） */
+  // 【補足】派生状態 = uuid 索引、attachment コンテキスト、完了ターン数、トランスクリプトの親 uuid。
+  // conversationRevision を進めるので、提案生成などの「会話が変わっていないか」チェックが変化を検知できる。
   replaceMessages(messages: readonly Message[]): void {
     this.invalidateCacheSafeSnapshot();
     this.conversationRevision++;
@@ -1785,7 +1861,11 @@ export class SessionQueryRunner {
   // ===========================================================================
   // 回卷
   // ===========================================================================
+  // （日本語: 会話の巻き戻し（rewind）。指定メッセージ以降の会話を取り消して、その時点まで戻す機能）
 
+  // 【補足】巻き戻しを実行せずに計画（何が残り、何が消えるか）だけを返す。
+  // handlers/contextHandlers.ts から呼ばれ、実行前の確認に使われる。
+  // トランスクリプト writer が無い（永続化されていない）セッションでは 'not-ready' エラー。
   async previewConversationRewind(
     targetUuid: string,
   ): Promise<ConversationRewindPlan> {
@@ -1799,6 +1879,13 @@ export class SessionQueryRunner {
     return this.resolveConversationRewindPlan(targetUuid, writer);
   }
 
+  // 【補足】巻き戻しを実行する。実処理は core の executeConversationRewind() に任せ、このクラスは adapter として
+  // 状態の読み取り（readState）、準備確認（assertReady）、確定（commit）、失敗時の復元（restore）を提供する。
+  // 手順:
+  // 1. 実行前の履歴・ターン数・末尾 uuid を控える（restore 用のスナップショット）
+  // 2. writer があればトランスクリプトの履歴ビューで計画を立てる（resolvePlan）
+  // 3. 成功したら commit で残すメッセージだけに置き換える。途中で失敗したら restore で 1 の状態に戻す
+  // guard はセッション側の同時実行チェック（リビジョン比較）で、実行中のターンと競合しないようにする【推測】。
   async rewindConversation(
     targetUuid: string,
     guard?: SessionRewindGuard,
@@ -1841,6 +1928,8 @@ export class SessionQueryRunner {
     });
   }
 
+  // 【補足】トランスクリプトから、現在の末尾メッセージにつながる親子チェーン（アクティブなブランチ）を読み出す。
+  // writer が無い・読めない場合は空配列。
   private async readActiveChain(): Promise<readonly TranscriptMessage[]> {
     const writer = this.runnerConfig.transcriptWriter;
     const session =
@@ -1857,6 +1946,11 @@ export class SessionQueryRunner {
    *
    * 两者的差别是分支：transcript 里可能有一条完整的旧链，而内存历史在 resume 之后只是
    * 其中一段。按历史视图规划才能选到正确的保留集。
+   *
+   * 日本語
+   * トランスクリプトがあれば**履歴ビュー**で巻き戻しを計画し、なければメモリ上の履歴で計画する。
+   * 両者の違いはブランチにある。トランスクリプトには完全な古いチェーンが残っている可能性があるが、
+   * メモリ上の履歴は resume 後にはその一部分にすぎない。履歴ビューで計画しないと、正しい保持対象を選べない。
    */
   private async resolveConversationRewindPlan(
     targetUuid: string,
@@ -1874,6 +1968,10 @@ export class SessionQueryRunner {
     writer: NonNullable<SessionQueryRunnerConfig['transcriptWriter']>,
     leafUuid?: string,
   ) {
+    // 【補足】writer の型にはこの 2 メソッドが必須として宣言されていないため、`as` で型を絞って存在確認する
+    // （ダックタイピング。Java なら instanceof でインターフェース実装を確かめるのに近い）。
+    // どちらかが無い writer では履歴ビューを使えないので undefined を返し、呼び出し側はメモリ上の履歴にフォールバックする。
+    // `.call(writer)` は this を writer に束縛して呼ぶため（メソッドを変数に取り出すと this が外れる JS の性質への対処）。
     const getSessionFilePath = (writer as { getSessionFilePath?: () => string })
       .getSessionFilePath;
     const readTranscriptSnapshot = (
@@ -1901,7 +1999,10 @@ export class SessionQueryRunner {
   // ===========================================================================
   // 运行时刷新
   // ===========================================================================
+  // （日本語: 実行時のリフレッシュ。設定変更などに応じてキャッシュやシステムプロンプトを更新する）
 
+  // 【補足】ツール一覧やシステムプロンプトが変わったらプロンプト組み立てキャッシュを捨て、
+  // いずれかの変更があれば cache-safe スナップショット（プロンプトキャッシュを壊さないための前回リクエストの控え）を無効化する。
   refreshRuntimeContext({
     refreshTools,
     refreshSystemPrompt,
@@ -1934,6 +2035,11 @@ export class SessionQueryRunner {
     if (!output.trim()) return;
     // sourceType 决定产出哪种 attachment：'stdout' → hook_success，
     // 'additionalContext' → hook_output。调用方应当显式给。
+    // 日本語
+    // sourceType でどの attachment を作るかが決まる: 'stdout' → hook_success、'additionalContext' → hook_output。
+    // 呼び出し側が明示的に指定すべき。
+    // 【補足】hook（ユーザー定義の外部コマンド）の出力を attachment キューに積み、次のモデル呼び出しで
+    // 追加コンテキストとしてモデルに渡す。空白だけの出力は無視する。
     enqueueHookOutput(this.attachmentCtx, {
       hookEventName,
       output,
@@ -1944,10 +2050,13 @@ export class SessionQueryRunner {
     });
   }
 
+  // 【補足】システムプロンプトの「全置換（override）」と「末尾追加（append）」を更新する。
+  // undefined と null を区別するのは TS/JS 特有（Java の null 1 種類と違う）。値が実際に変わったときだけスナップショットを無効化する。
+  // `changed ||= x` は「changed が false のときだけ x を代入」する論理代入演算子。
   updateSystemPromptSources(update: {
-    /** `undefined` 保持当前来源；`null` 清掉。 */
+    /** `undefined` 保持当前来源；`null` 清掉。 （undefined なら現状維持、null ならクリア） */
     readonly overrideSystemPrompt?: string | null;
-    /** `undefined` 保持当前来源；`null` 清掉。 */
+    /** `undefined` 保持当前来源；`null` 清掉。 （undefined なら現状維持、null ならクリア） */
     readonly appendSystemPrompt?: string | null;
   }): void {
     let changed = false;
@@ -1964,6 +2073,10 @@ export class SessionQueryRunner {
     if (changed) this.invalidateCacheSafeSnapshot();
   }
 
+  // 【補足】メモリ（自動メモリ）プロンプトの持ち主を切り替える。'native' は Qwen Code 自身、'none' は無し、
+  // 'sdk' は SDK 利用側が渡したプロンプトを使う（単一の prompt か、バンドル種別 full/lean ごとの promptsByBundle）。
+  // shapeKey を毎回増やして「内容が変わった」ことを示し、memoryAuto セクションのキャッシュだけを捨てる。
+  // Object.freeze で不変オブジェクトにしている（Java の不変クラスに近い）。
   updateSdkMemoryPrompt(
     state:
       | { readonly owner: 'native' | 'none' }
@@ -1994,11 +2107,12 @@ export class SessionQueryRunner {
     this.runnerConfig.promptAssembler?.clearCache(PROMPT_SECTION_ID.memoryAuto);
   }
 
+  // 【補足】モデルへのリクエストに当てる差分（プロンプトの追加・置換など）を設定する。次の driveQuery() から反映される。
   setModelRequestPatches(patches: ModelPromptPatches | undefined): void {
     this.modelRequestPatches = patches;
   }
 
-  /** SDK 在 initialize 里带这个开关时运行时改。 */
+  /** SDK 在 initialize 里带这个开关时运行时改。 （SDK が initialize でこのスイッチを渡したときに実行時に変更される） */
   setIncludePartialMessages(value: boolean): void {
     this.includePartialMessages = value;
     runLogger.log('[session-runner] includePartialMessages updated', {
@@ -2012,11 +2126,20 @@ export class SessionQueryRunner {
    *
    * 只投影，不累计 result、不写 transcript：这些事件属于后台任务，不属于当前
    * turn 的预算与持久化范围。
+   *
+   * 日本語
+   * ターン外で後から届いた子エージェント（サブエージェント）のイベントを、同じ wire 変換でホストへ渡す。
+   * 変換するだけで、result の集計もトランスクリプトへの書き込みもしない。これらのイベントはバックグラウンドタスクのもので、
+   * 現在のターンの予算や永続化の範囲には属さないため。
+   * 【補足】threadSession.ts の pumpBackgroundSubagentEvents() から呼ばれる。`function*` は同期ジェネレーター。
    */
   *projectSubagentEvent(event: QueryEvent): Generator<SDKMessage> {
     yield* projectQueryEvent(event, this.projectionContext(), () => {});
   }
 
+  // 【補足】セッション終了時の後始末。キャッシュ削除、実行中処理の中断、各種イベント購読の解除、
+  // config に登録したアクセサーの解除、hook の破棄、クレジット永続化の破棄を行う。
+  // 最後の `void promise` は「完了を待たずに投げっぱなしにする」ことを明示する書き方（dispose は同期メソッドのため）。
   dispose(): void {
     clearSystemContext(this.sessionId);
     this.runnerConfig.promptAssembler?.clearCache();
@@ -2036,6 +2159,7 @@ export class SessionQueryRunner {
   // ===========================================================================
   // 内部
   // ===========================================================================
+  // （日本語: 内部ヘルパー）
 
   private projectionContext(): QueryProjectionContext {
     return {
@@ -2064,6 +2188,11 @@ export class SessionQueryRunner {
    *
    * 两处调用：人轮边界（submitMessage）覆盖常规情况；PlanStateChanged 监听覆盖
    * `enter_plan_mode` 造成的轮中途进入，让紧随其后的轮间注入就带上正确路径。
+   *
+   * 日本語
+   * 現在のセッションの plan ファイルのパスを解決し、attachmentCtx に書き込む。
+   * 呼び出し箇所は 2 つ: 人間のターンの境界（submitMessage）で通常のケースをカバーし、PlanStateChanged のリスナーで
+   * `enter_plan_mode` ツールによるターン途中の plan モード突入をカバーする。これで直後のターン間注入に正しいパスが載る。
    */
   private syncPlanFilePath(): void {
     const externalCtx = this.runnerConfig.buildAttachmentExternalContext?.();
@@ -2080,6 +2209,9 @@ export class SessionQueryRunner {
     }
   }
 
+  // 【補足】モデル名を受け取ってシステムプロンプトを組み立てる関数を作る（モデルごとにプロンプトが変わりうるため関数で渡す）。
+  // 優先順位の判断材料（実行時の override/append、CLI 指定の append、カスタムプロンプト、メイン Agent 定義、
+  // SDK メモリ状態）をまとめて createTurnPromptResolver に渡す。組み立て結果は lastPromptBuildResult に控える。
   private async createSystemPromptResolver(): Promise<
     (effectiveModel: string) => Promise<PromptBuildResult>
   > {
@@ -2106,6 +2238,13 @@ export class SessionQueryRunner {
    *
    * 会话身份或历史被整体替换时（构造、resume、回卷）都要调，生成器才会对着模型真正
    * 会看到的那份历史做 diff。
+   *
+   * 日本語
+   * attachment コンテキストを差し替え、その差分（delta）状態を初期化し直す。
+   * セッションの識別子や履歴が丸ごと置き換わるとき（構築時、resume、rewind）は必ず呼ぶ。そうすることで
+   * attachment 生成器は、モデルが実際に見る履歴を基準に差分を取れる。
+   * 【補足】例: 「どのファイルを既に読ませたか」「どの skill 一覧を通知済みか」を履歴から復元しないと、
+   * 同じ attachment を重複して送ったり、必要な通知を送り漏らしたりする。
    */
   private rebuildAttachmentContext(
     sessionId: string,
@@ -2114,9 +2253,14 @@ export class SessionQueryRunner {
     const ctx = createAttachmentContext(
       // 用会话 cwd（cwdContext 在构造与 worktree 切换时维护），不能回落 daemon 进程
       // 目录：@ 文件解析与历史附件的相对路径基线都会落到错误根。
+      // 日本語
+      // セッションの cwd（cwdContext は構築時と worktree 切替時に更新される）を使う。デーモンプロセスの
+      // ディレクトリにフォールバックしてはいけない。@ ファイル参照の解決や過去の添付の相対パスの基準が誤ったルートになる。
       this.cwdContext.cwd,
       sessionId,
       // 把 config 与权限模块穿进 attachment 上下文，生成器才能读会话状态与实时权限模式。
+      // 日本語
+      // config と権限モジュールを attachment コンテキストに渡し、生成器がセッション状態と現在の権限モードを読めるようにする。
       { config: this.runnerConfig.config },
     );
     restoreAttachmentTranscriptState(ctx, messages);
@@ -2128,6 +2272,8 @@ export class SessionQueryRunner {
     return ctx;
   }
 
+  // 【補足】履歴へ追加するときは必ず uuid 索引（messageUuids、Set）も同時に更新する。
+  // この索引は driveQuery() での重複計上防止や isAttachmentCommitted の判定に使われる。
   private appendMessage(message: Message): void {
     this.messages.push(message);
     this.messageUuids.add(message.uuid);
@@ -2142,6 +2288,8 @@ export class SessionQueryRunner {
     this.trackMessageUuids(this.messages);
   }
 
+  // 【補足】メッセージをトランスクリプト（.jsonl の会話ログファイル）に書き込み、writer が返す
+  // 最後の uuid を次回の親 uuid として控える。これで親子チェーン（parentUuid のつながり）が途切れずに続く。
   private async recordTranscriptMessages(
     messages: readonly Message[],
     options: { immediate?: boolean } = {},
@@ -2155,6 +2303,8 @@ export class SessionQueryRunner {
       );
   }
 
+  // 【補足】assistant 応答のトークン使用量をセッション状態ストアに記録して即座に書き出す。
+  // 失敗しても会話自体は止めず、警告ログだけ残す（使用量の永続化は付随機能のため）。
   private async recordAssistantUsage(usage: NonNullableUsage): Promise<void> {
     try {
       await recordSessionUsage(this.sessionStateStore, usage);
@@ -2176,6 +2326,7 @@ export class SessionQueryRunner {
     }
   }
 
+  // 【補足】セッション単位の状態ストア（使用量などを保存）を開く。テスト等でファクトリーが注入されていればそれを使う。
   private openSessionStateStore(sessionId: string): SessionStateStore {
     const persist = this.runnerConfig.config.getSessionPersistence();
     if (this.runnerConfig.sessionStateStoreFactory) {
@@ -2188,6 +2339,8 @@ export class SessionQueryRunner {
     });
   }
 
+  // 【補足】クレジット（課金・使用量の残高）を状態ストアに永続化する仕組みを結び付ける。
+  // 戻り値の破棄関数を保持しておき、resume や dispose で旧セッションの結び付けを解除する。
   private async bindSessionCreditsStore(): Promise<void> {
     try {
       this.disposeSessionCreditsPersistence =
@@ -2202,6 +2355,9 @@ export class SessionQueryRunner {
     }
   }
 
+  // 【補足】cache-safe スナップショット = 直近のモデル呼び出しで使ったシステムプロンプト・ツール定義・モデル等の控え。
+  // 手動圧縮はこれを再利用して同じリクエスト接頭辞を送り、プロバイダーのプロンプトキャッシュ（prompt caching）を効かせる。
+  // 履歴やプロンプトが変わったら古い控えは使えないので null に戻す。
   private invalidateCacheSafeSnapshot(): void {
     this.lastCacheSafeSnapshot = null;
   }
@@ -2209,12 +2365,18 @@ export class SessionQueryRunner {
   /**
    * 手动压缩：跑压缩管线、恢复 attachment 并更新运行时状态，返回带 `newHistory`
    * 的结果供 wire 投影。缓存关键字段整组复用最近一次安全快照，压缩可随会话中止。
+   *
+   * 日本語
+   * 手動圧縮（/compact）: 圧縮パイプラインを実行し、attachment を復元して実行時状態を更新し、wire 変換用に
+   * `newHistory` を含む結果を返す。キャッシュに関わるフィールドは直近の cache-safe スナップショットを丸ごと再利用し、
+   * 圧縮はセッションの中断（abort）に連動して中止できる。
+   * 【補足】turn/sessionCompactCommand.ts から呼ばれる。runWithCwdContext でセッションの cwd を束縛してから本体を実行する。
    */
   async compressNow(options?: {
     force?: boolean;
     model?: string;
     customInstructions?: string;
-    /** 本次手动压缩请求要透传的不透明 SDK 上下文。 */
+    /** 本次手动压缩请求要透传的不透明 SDK 上下文。 （今回の手動圧縮リクエストにそのまま渡す、中身を解釈しない SDK コンテキスト） */
     customContext?: Readonly<Record<string, string>>;
   }): Promise<{
     newHistory: readonly Message[] | null;
@@ -2225,6 +2387,15 @@ export class SessionQueryRunner {
     );
   }
 
+  // 【補足】手動圧縮の本体。手順:
+  // 1. 圧縮パイプラインが無ければ何もしない（NOOP）
+  // 2. 圧縮前の履歴を複製し、再利用できる cache-safe スナップショットがあるか判定する
+  //    （別モデルが明示指定された場合はモデルが違うので再利用しない）
+  // 3. 再利用できなければ、起動時メモリ接頭辞・システムプロンプト・ツール定義を作り直す。
+  //    モデル指定があれば推論強度・世代設定・コンテキストウィンドウもそのモデル用に取り直す
+  // 4. 専用の AbortController を作って compressionAbortControllers に登録する（abort() で一括中断できるように）
+  // 5. pipeline.compress() で要約された新しい履歴を得て、applyPostCompact() で attachment 復元・履歴置換・永続化を行う
+  // `Parameters<...>[0]` / `ReturnType<...>` は既存メソッドの引数型・戻り値型を再利用するユーティリティ型。
   private async compressNowImpl(
     options: Parameters<SessionQueryRunner['compressNow']>[0],
   ): ReturnType<SessionQueryRunner['compressNow']> {
@@ -2248,6 +2419,9 @@ export class SessionQueryRunner {
       this.runnerConfig.defaultModel ??
       'unknown';
     // 缓存关键请求字段以一个整体复用；显式换模型时在下面整组重建，绝不新旧混用。
+    // 日本語
+    // キャッシュに関わるリクエストのフィールドは 1 つのまとまりとして再利用する。明示的にモデルを変えた場合は
+    // 下でまとめて作り直し、新旧の値を決して混ぜない（混ぜるとキャッシュが効かないうえ不整合なリクエストになる）。
     const reusableSnapshot =
       snapshot !== null &&
       (options?.model === undefined || options.model === snapshot.model)
@@ -2292,6 +2466,8 @@ export class SessionQueryRunner {
       }
     }
 
+    // 【補足】compactParent: 圧縮リクエストの「親」となるモデル設定。スナップショット再利用時はその解決結果を引き継ぎ、
+    // 明示的なモデル指定時はそのモデルの設定から作る。どちらでもなければ undefined（現在の設定を使う）。
     const compactParent: Parameters<
       typeof createCompactRequestResolver
     >[0]['parent'] = reusableSnapshot
@@ -2331,6 +2507,8 @@ export class SessionQueryRunner {
         ? undefined
         : await resolveCompactRequest.prepareParent();
       // fork 出的压缩 agent 经 AsyncLocalStorage 继承会话 UUID，与 submitMessage 一致。
+      // 日本語
+      // fork された圧縮用エージェントが AsyncLocalStorage 経由でセッション UUID を引き継げるようにする（submitMessage と同じ）。
       sessionIdContext.enterWith(this.sessionId);
       const result = await pipeline.compress(priorHistory as Message[], {
         promptId,
@@ -2385,6 +2563,13 @@ export class SessionQueryRunner {
   /**
    * 构造压缩后的恢复 attachment、追加进历史并经 transcript writer 落盘，返回 agent loop
    * 应当作为下一轮基线的扩展历史。
+   *
+   * 日本語
+   * 圧縮後の復元用 attachment を作って履歴に追加し、transcript writer でディスクに書き込み、
+   * エージェントループが次のターンの基準にすべき拡張済み履歴を返す。
+   * 【補足】圧縮で要約に置き換わると、読んだファイルや plan などの文脈が失われる。それを attachment として
+   * 補い直すのが目的。手動圧縮（compressNowImpl）のほか、ターン中の自動圧縮時に submitMessage() が driveQuery() に渡す onCompressionCompleted 経由でも呼ばれる。
+   * 履歴の置換・追加・親 uuid の更新はコールバックで core の applyPostCompact() に委ねている。
    */
   async applyPostCompact(
     priorHistory: readonly Message[],

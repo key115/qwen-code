@@ -1,8 +1,23 @@
 /**
  * Unit tests for Query class
  * Tests message routing, lifecycle, and orchestration
+ *
+ * 日本語
+ * Query クラスのユニットテスト。
+ * メッセージの振り分け（routing）、ライフサイクル、全体の制御（orchestration）を検証する。
  */
 
+// 【補足】このファイルの役割: SDK の中心クラス Query（packages/sdk-typescript/src/query/Query.ts）のテスト。
+// Query は SDK 利用者が `query()`（src/query/createQuery.ts）で得るオブジェクトで、
+//   - CLI（qwen プロセス）から届く JSON メッセージを受信し、会話メッセージ（user/assistant/result 等）を
+//     AsyncIterator として利用者に yield する
+//   - 制御メッセージ（control_request / control_response / control_cancel_request）をやりとりする
+//     「コントロールプレーン」: 初期化（initialize）、ツール実行許可の問い合わせ（can_use_tool）、
+//     interrupt / setModel などの API 呼び出し、SDK 内 MCP サーバーへの中継
+//   - close() / AbortController による終了処理
+// を担う。本テストでは本物の CLI プロセスの代わりに MockTransport を使い、
+// 「CLI から届いたメッセージ」を simulateMessage() で注入し、「CLI へ送ったメッセージ」を
+// writtenMessages で検査する。
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { Query } from '../../src/query/Query.js';
 import type { Transport } from '../../src/transport/Transport.js';
@@ -26,6 +41,11 @@ import { createSdkMcpServer } from '../../src/daemon-mcp/createSdkMcpServer.js';
 import { tool } from '../../src/daemon-mcp/tool.js';
 
 // Mock Transport implementation
+// Transport のモック実装
+// 【補足】本物は ProcessTransport（CLI 子プロセスの stdin/stdout を使う）。ここでは
+// write() で送られた文字列（JSON 1 行）を配列に溜め、readMessages() は内部の Stream から
+// simulateMessage() で投入されたメッセージを順に返す。exitError は「CLI プロセスが異常終了した」
+// 状態を再現するためのフィールドで、Query が保留中リクエストを失敗させる際のエラーとして参照する。
 class MockTransport implements Transport {
   private messageStream = new Stream<unknown>();
   public writtenMessages: string[] = [];
@@ -51,6 +71,7 @@ class MockTransport implements Transport {
 
   async waitForExit(): Promise<void> {
     // Mock implementation - do nothing
+    // モック実装なので何もしない
   }
 
   endInput(): void {
@@ -58,6 +79,9 @@ class MockTransport implements Transport {
   }
 
   // Test helper methods
+  // テスト用ヘルパーメソッド
+  // 【補足】simulateMessage = CLI からの受信を模倣、simulateError = 受信ストリームのエラー、
+  // simulateClose = CLI 側が出力を閉じた状態、getLastWrittenMessage/getAllWrittenMessages = 送信内容を JSON として取り出す。
   simulateMessage(message: unknown): void {
     this.messageStream.enqueue(message);
   }
@@ -81,6 +105,9 @@ class MockTransport implements Transport {
 }
 
 // Helper function to find control response by request_id
+// request_id を指定して control response を探すヘルパー関数
+// 【補足】Query が CLI に「返信」した control_response（例: can_use_tool への許可/拒否）を探すのに使う。
+// 中身は unknown 型を `'key' in msg` で 1 段ずつ絞り込む型ガード（TypeScript の型の絞り込み）。
 function findControlResponse(
   messages: unknown[],
   requestId: string,
@@ -100,6 +127,8 @@ function findControlResponse(
 }
 
 // Helper function to find control request by subtype
+// subtype を指定して control request を探すヘルパー関数
+// 【補足】Query が CLI に「送った」control_request（initialize / interrupt など）を探すのに使う。
 function findControlRequest(
   messages: unknown[],
   subtype: string,
@@ -119,6 +148,10 @@ function findControlRequest(
 }
 
 // Helper function to create test messages
+// テスト用メッセージを作るヘルパー関数
+// 【補足】以下 createXxx は CLI が出力する各種メッセージ（プロトコルは src/types/protocol.ts）の
+// 最小限のダミーを作る。createControlRequest は CLI → SDK 方向の問い合わせ（既定は can_use_tool 用の形）、
+// createControlResponse は CLI → SDK 方向の返信（success / error）、createControlCancel は問い合わせの取り消し。
 function createUserMessage(
   content: string,
   sessionId = 'test-session',
@@ -265,6 +298,10 @@ function createControlCancel(requestId: string): ControlCancelRequest {
   };
 }
 
+// 【補足】Query は生成直後に initialize の control_request を CLI へ送り、その応答を待ってから
+// `query.initialized`（Promise）を解決する。このヘルパーは「CLI 役」としてその initialize に成功応答を返し、
+// 初期化完了まで待つ。ほぼ全テストの前準備として使われる。
+// vi.waitFor は条件（中の expect）が通るまで短い間隔で再試行する vitest のユーティリティ。
 async function respondToInitialize(
   transport: MockTransport,
   query: Query,
@@ -282,6 +319,7 @@ async function respondToInitialize(
 describe('Query', () => {
   let transport: MockTransport;
 
+  // 【補足】各テストごとに新しい MockTransport を作り、テスト後に閉じ忘れがあれば閉じる（テスト間の干渉防止）。
   beforeEach(() => {
     transport = new MockTransport();
     vi.clearAllMocks();
@@ -293,7 +331,13 @@ describe('Query', () => {
     }
   });
 
+  // 【補足】Workflow モード（ワークフローモード）のオン/オフ設定のテスト。
+  // - 初期値は initialize リクエストの workflowMode に載せて送り、別途 setter を送らないこと
+  // - CLI が対応能力（capabilities.can_set_workflow_mode）を返さない＝指定が無視された場合は、
+  //   入力・出力の両方をエラーにして Query を閉じること（黙って無効のまま進めない）
+  // - setWorkflowMode は厳密に boolean だけを受け付け、不正な状態応答は「オフ」と推測せずエラーにすること
   describe('session Workflow mode', () => {
+    // 【補足】initialize に workflowMode が期待値どおり載っていることを確認し、対応能力ありで応答するヘルパー。
     async function initializeMode(query: Query, expected: boolean) {
       await vi.waitFor(() =>
         expect(transport.writtenMessages.length).toBeGreaterThan(0),
@@ -323,6 +367,7 @@ describe('Query', () => {
         );
         const request = transport.getLastWrittenMessage() as CLIControlRequest;
         expect(request.request.subtype).toBe('get_workflow_mode');
+        // 【補足】応答前に get の Promise が解決していないこと（CLI の応答を本当に待っていること）を確認する。
         let settled = false;
         void get.then(() => {
           settled = true;
@@ -403,6 +448,10 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】生成と初期化のテスト。initialize リクエストの内容（タイムアウト設定、effort）、
+  // CLI が返す effort_status（推論の強さ effort が別設定 extra_body.thinking_budget に上書きされて
+  // 適用されなかった等）の公開と警告ログ、セッション ID の決め方（新規生成 / resume / forkSession）、
+  // 初期化失敗時に Query とトランスポートを閉じることを検証する。
   describe('Construction and Initialization', () => {
     it('should create Query with transport and options', async () => {
       const query = new Query(transport, {
@@ -414,6 +463,7 @@ describe('Query', () => {
       expect(query.isClosed()).toBe(false);
 
       // Should send initialize control request
+      // initialize の control request を送っているはず
       await vi.waitFor(() => {
         expect(transport.writtenMessages.length).toBeGreaterThan(0);
       });
@@ -524,6 +574,7 @@ describe('Query', () => {
       await query.close();
     });
 
+    // 【補足】SdkLogger の出力先を配列に差し替えて警告文を捕まえる。finally で設定を戻し、他テストへ影響させない。
     it('should warn with the CLI-assembled reason when the effort is not applied', async () => {
       const logged: string[] = [];
       SdkLogger.configure({
@@ -637,6 +688,8 @@ describe('Query', () => {
       await query.close();
     });
 
+    // 【補足】forkSession は「既存セッションを再開せず、その内容を引き継いだ別セッションとして分岐する」指定。
+    // そのため resume の ID ではなく新しい UUID がセッション ID になる。
     it('should use new session ID when forkSession is true', async () => {
       const resumeId = '123e4567-e89b-12d3-a456-426614174000';
       const query = new Query(transport, {
@@ -677,6 +730,7 @@ describe('Query', () => {
       });
 
       // Simulate initialization failure
+      // 初期化失敗を再現する
       await vi.waitFor(() => {
         expect(transport.writtenMessages.length).toBeGreaterThan(0);
       });
@@ -692,6 +746,8 @@ describe('Query', () => {
       expect(transport.closed).toBe(true);
     });
 
+    // 【補足】初期化失敗後の後始末（transport.close）自体が失敗しても、利用者に見えるエラーは
+    // 後始末のエラーではなく元の初期化エラーであること（原因を隠さないため）。
     it('preserves the initialization error when cleanup rejects', async () => {
       vi.spyOn(transport, 'close').mockRejectedValueOnce(
         new Error('cleanup failed'),
@@ -711,6 +767,8 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】CLI から届いた会話メッセージ（user / assistant / system / result / stream_event、未知の型も）が
+  // 加工されずに出力ストリーム（query.next()）へ順番どおり流れることを検証する。
   describe('Message Routing', () => {
     it('should route user messages to output stream', async () => {
       const query = new Query(transport, { cwd: '/test' });
@@ -828,6 +886,10 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】ツール実行許可（can_use_tool）のテスト。CLI はツールを実行する前に SDK へ
+  // 「このツールを実行してよいか」を control_request で問い合わせ、Query は利用者の canUseTool コールバックを
+  // 呼んで結果（behavior: 'allow' | 'deny'）を control_response で返す。安全側に倒す設計として、
+  // コールバック未指定・タイムアウト・例外のいずれでも 'deny'（拒否）を返すことを確認する。
   describe('Control Plane - Permission Control', () => {
     it('should handle can_use_tool control requests', async () => {
       const canUseTool = vi.fn().mockResolvedValue({ behavior: 'allow' });
@@ -937,6 +999,8 @@ describe('Query', () => {
       await query.close();
     });
 
+    // 【補足】コールバックが 15 秒かかるのに対しタイムアウトを 10 秒に設定 → 時間切れで deny が返ること。
+    // 実時間で待つため vi.waitFor の timeout を 15 秒に延ばしている。
     it('should handle permission callback timeout', async () => {
       const canUseTool = vi.fn().mockImplementation(
         () =>
@@ -1035,6 +1099,10 @@ describe('Query', () => {
         },
       },
     ])(
+      // 【補足】タイムアウト未指定時は既定の 60 秒（60_000ms）の期限タイマーを仕掛け、コールバックが
+      // allow / deny / 同期 throw / reject のどれで終わってもタイマーを解除する（getTimerCount() が 0）こと。
+      // 偽タイマー（vi.useFakeTimers）と setTimeout のスパイで確認する。解除漏れがあると
+      // 不要なタイマーが残りプロセス終了を妨げる。
       'arms and clears the default permission deadline on $label',
       async ({ run, response: expectedResponse }) => {
         const query = new Query(transport, {
@@ -1069,6 +1137,7 @@ describe('Query', () => {
       },
     );
 
+    // 【補足】許可時にツール入力を書き換える updatedInput や、拒否時に処理全体を止める interrupt フラグが CLI へそのまま伝わること。
     it('should handle PermissionResult format with updatedInput', async () => {
       const canUseTool = vi.fn().mockResolvedValue({
         behavior: 'allow',
@@ -1136,6 +1205,9 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】CLI が問い合わせを取り消す control_cancel_request のテスト。取り消されると、
+  // canUseTool に渡した AbortSignal が abort される（コールバック側が処理を中断できる）。
+  // 未知の request_id の取り消しは無視して問題を起こさないこと。
   describe('Control Plane - Control Cancel', () => {
     it('should handle control cancel requests', async () => {
       const canUseTool = vi.fn().mockImplementation(
@@ -1161,6 +1233,7 @@ describe('Query', () => {
       transport.simulateMessage(controlReq);
 
       // Wait a bit then send cancel
+      // 少し待ってから取り消しを送る
       await new Promise((resolve) => setTimeout(resolve, 100));
       transport.simulateMessage(createControlCancel('cancel-req-1'));
 
@@ -1179,15 +1252,20 @@ describe('Query', () => {
       await respondToInitialize(transport, query);
 
       // Send cancel for non-existent request
+      // 存在しないリクエストに対する取り消しを送る
       transport.simulateMessage(createControlCancel('unknown-req'));
 
       // Should not throw or cause issues
+      // 例外や不具合が起きないこと
       await new Promise((resolve) => setTimeout(resolve, 100));
 
       await query.close();
     });
   });
 
+  // 【補足】streamInput() で複数のユーザーメッセージ（AsyncGenerator）を CLI へ送る複数ターン会話のテスト。
+  // 送信メッセージの origin（人間由来か）を明示されたものだけに付けること、セッション ID の維持、
+  // 閉じた Query への送信エラー、送信途中の abort を確認する。
   describe('Multi-Turn Conversation', () => {
     it('serializes human origin only on the explicitly declared message', async () => {
       const query = new Query(transport, { cwd: '/test' });
@@ -1306,7 +1384,7 @@ describe('Query', () => {
       async function* messageGenerator() {
         yield createUserMessage('Message 1');
         abortController.abort();
-        yield createUserMessage('Message 2'); // Should not be sent
+        yield createUserMessage('Message 2'); // Should not be sent （abort 後なので送信されないはず）
       }
 
       const streamPromise = query.streamInput(messageGenerator());
@@ -1317,6 +1395,13 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】close() と中断のテスト。重要な観点:
+  // 1. close 時、応答待ちの control_request（例: continueLastTurn）を 'Query is closed' 等で失敗させ、
+  //    待ち続ける Promise を残さない。トランスポートの close が失敗してもこの後始末は行う。
+  // 2. CLI プロセスが異常終了していた場合（transport.exitError）、その終了エラーを保留中リクエストに渡す
+  //    （SDK 内 MCP サーバーへの tools/call 中継も同様にエラー応答する）。
+  // 3. 保留中リクエストを拒否した後も、トランスポートの破棄完了まで close() は待つ。
+  // 4. close は冪等。AbortController の abort（事前 abort 含む）でも Query が閉じる。
   describe('Lifecycle Management', () => {
     it.each(['throw', 'reject'])(
       'cleans pending requests when transport close fails by %s',
@@ -1535,6 +1620,7 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】Query 自体が AsyncIterable なので `for await (const msg of query)` で読めること、終了・エラー伝搬を確認する。
   describe('Async Iteration', () => {
     it('should support for await loop', async () => {
       const query = new Query(transport, { cwd: '/test' });
@@ -1575,6 +1661,7 @@ describe('Query', () => {
       transport.simulateMessage(createUserMessage('Test'));
 
       // Give time for message to be processed
+      // メッセージが処理されるまで少し待つ
       await new Promise((resolve) => setTimeout(resolve, 10));
 
       await query.close();
@@ -1603,6 +1690,12 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】利用者向け API（interrupt / setPermissionMode / setModel / supportedCommands / mcpServerStatus /
+  // getContextUsage / setEffort / getAvailableModels / getUsageInfo）のテスト。どれも
+  //   1. 対応する control_request を CLI へ送る
+  //   2. テスト側が CLI 役として control_response を返す
+  //   3. API の Promise がその応答内容で解決する
+  // という同じ流れ。閉じた Query で呼ぶと 'Query is closed' で失敗することも確認する。
   describe('Public API Methods', () => {
     it('should provide interrupt() method', async () => {
       const query = new Query(transport, { cwd: '/test' });
@@ -1621,6 +1714,7 @@ describe('Query', () => {
       });
 
       // Respond to interrupt
+      // interrupt に応答する
       const messages = transport.getAllWrittenMessages();
       const interruptMsg = findControlRequest(
         messages,
@@ -1651,6 +1745,7 @@ describe('Query', () => {
       });
 
       // Respond to set permission mode
+      // 権限モード設定に応答する
       const messages = transport.getAllWrittenMessages();
       const setModeMsg = findControlRequest(
         messages,
@@ -1681,6 +1776,7 @@ describe('Query', () => {
       });
 
       // Respond to set model
+      // モデル設定に応答する
       const messages = transport.getAllWrittenMessages();
       const setModelMsg = findControlRequest(
         messages,
@@ -1711,6 +1807,7 @@ describe('Query', () => {
       });
 
       // Respond with commands
+      // コマンド一覧で応答する
       const messages = transport.getAllWrittenMessages();
       const commandsMsg = findControlRequest(
         messages,
@@ -1745,6 +1842,7 @@ describe('Query', () => {
       });
 
       // Respond with status
+      // ステータスで応答する
       const messages = transport.getAllWrittenMessages();
       const statusMsg = findControlRequest(
         messages,
@@ -1781,6 +1879,9 @@ describe('Query', () => {
       });
 
       // Respond with context usage data
+      // コンテキスト使用量のデータで応答する
+      // 【補足】コンテキストウィンドウ（モデルが一度に扱えるトークン数）の内訳: システムプロンプト、
+      // ツール定義、メモリファイル、会話履歴、空き容量、自動圧縮用の予備（autocompactBuffer）など。
       const messages = transport.getAllWrittenMessages();
       const usageMsg = findControlRequest(
         messages,
@@ -2022,6 +2123,9 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】エラー処理: トランスポートのエラーが next() に伝わる、control_request が時間内に応答されなければ
+  // タイムアウトエラー、error 応答の error がオブジェクト形式でもメッセージを取り出す、
+  // is_error な result メッセージはエラーにせず通常メッセージとして流す。
   describe('Error Handling', () => {
     it('should propagate transport errors to stream', async () => {
       const query = new Query(transport, { cwd: '/test' });
@@ -2047,6 +2151,7 @@ describe('Query', () => {
       await respondToInitialize(transport, query);
 
       // Call interrupt but don't respond - should timeout
+      // interrupt を呼ぶが応答しない → タイムアウトになるはず
       const interruptPromise = query.interrupt();
 
       await expect(interruptPromise).rejects.toThrow(/timeout/i);
@@ -2071,6 +2176,7 @@ describe('Query', () => {
       });
 
       // Send malformed response
+      // 形式の崩れた応答を送る
       const messages = transport.getAllWrittenMessages();
       const interruptMsg = findControlRequest(
         messages,
@@ -2107,12 +2213,15 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】Query コンストラクタの第 3 引数 singleTurn のテスト。単発モードでは result（1 ターン完了）を
+  // 受け取ったら CLI への入力（stdin）を自動で閉じて（endInput）、CLI が終了できるようにする。
+  // 複数ターンモードでは次の入力が来るので閉じない。
   describe('Single-Turn Mode', () => {
     it('should auto-close input after result in single-turn mode', async () => {
       const query = new Query(
         transport,
         { cwd: '/test' },
-        true, // singleTurn = true
+        true, // singleTurn = true （単発モード）
       );
 
       await respondToInitialize(transport, query);
@@ -2131,7 +2240,7 @@ describe('Query', () => {
       const query = new Query(
         transport,
         { cwd: '/test' },
-        false, // singleTurn = false
+        false, // singleTurn = false （複数ターンモード）
       );
 
       await respondToInitialize(transport, query);
@@ -2147,6 +2256,7 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】セッション ID・closed 状態の保持と、endInput()（CLI への入力終了の明示）のテスト。
   describe('State Management', () => {
     it('should track session ID', async () => {
       const query = new Query(transport, { cwd: '/test' });
@@ -2189,6 +2299,7 @@ describe('Query', () => {
     });
   });
 
+  // 【補足】境界ケース: 空のストリーム、大量メッセージの取りこぼし無し、イテレーション中の close。
   describe('Edge Cases', () => {
     it('should handle empty message stream', async () => {
       const query = new Query(transport, { cwd: '/test' });
@@ -2209,6 +2320,7 @@ describe('Query', () => {
       await respondToInitialize(transport, query);
 
       // Simulate rapid messages
+      // 短時間に大量のメッセージが届く状況を再現する
       for (let i = 0; i < 100; i++) {
         transport.simulateMessage(createUserMessage(`Message ${i}`));
       }

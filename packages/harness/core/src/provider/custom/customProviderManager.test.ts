@@ -23,6 +23,18 @@ import {
   type CustomModelProviderProtocol,
 } from './customProviderManager.js';
 
+// 【補足】このファイルの役割: customProviderManager.ts の CustomProviderManager のテスト。
+// CustomProviderManager は、カスタムプロバイダー設定（ユーザー設定 settings.json の providers セクション）に対する
+// CRUD（create / update / delete / list）、モデル単位の編集（getModelEdit / updateModel / deleteModel）、
+// モデルごとの生成設定（setModelPreferences）、保存前の接続チェック（check）を担当する。
+// config/config.ts の getCustomProviderManager() から取得され、UI（モデル設定画面など）から呼ばれる。
+// テストの基本方針:
+//   - 実ファイルの代わりに createHarness() のメモリ上の「ディスク」を使い、書き込み結果を h.disk() で確認する
+//   - check() は 127.0.0.1 のローカル HTTP サーバーへ実際に送信し、各プロトコルの実リクエストを検証する
+//   - runLogger をスパイし、ログ（JSON 形式）に API キーなどの秘密情報が出ないことを繰り返し確認する
+//   - 「セッションのスナップショット（getLoadedSettings）を書き換えない・再読込しない」ことを多くのテストで確認する
+
+// 【補足】Record<K, V> は Java の Map<K, V> に近い「キー→値」のオブジェクト型。
 type ProviderMap = Record<string, Record<string, unknown>>;
 type OverrideScope = 'project' | 'local' | 'flag';
 type SettingsRoot = Record<string, unknown> & { providers?: ProviderMap };
@@ -30,6 +42,18 @@ type SettingsRoot = Record<string, unknown> & { providers?: ProviderMap };
 /**
  * 内存版 user settings：`mutate` 语义与 SettingsService 的 user source 一致，
  * 会话快照只在 `reloadModelConfigFromDisk` 时刷新。
+ *
+ * 日本語
+ * メモリ上のユーザー設定（user settings）。`mutate` の意味は SettingsService の user source と同じで、
+ * セッションのスナップショットは `reloadModelConfigFromDisk` を呼んだときだけ更新される。
+ *
+ * 【補足】返す主な要素:
+ *  - disk: 「ディスク上の settings.json」を表す変数。source.read / mutate はここを読み書きする
+ *  - source.mutate: 変更関数を受け取り、コピーに適用して true が返れば確定する（トランザクション風の書き込み）
+ *  - snapshot()/loaded: セッションが起動時に読み込んだ設定のスナップショット（project/local/flag の上書きも合成）
+ *  - settingsService: peekUserSettingsSource() で上記 source を返すモック（sourceAvailable=false なら undefined）
+ *  - config: Config のうちテストで使うメソッドだけを持つ偽オブジェクト（as unknown as Config で型を合わせる）
+ *  - writeDisk: 別プロセス等の「他の書き手」がファイルを書き換えた状況を再現する
  */
 function createHarness(initial: SettingsRoot = {}) {
   let disk: SettingsRoot = structuredClone(initial);
@@ -111,13 +135,15 @@ function createHarness(initial: SettingsRoot = {}) {
     overrides,
     state,
     disk: () => disk,
-    /** 模拟另一个写者：只改盘面，不刷新会话快照。 */
+    /** 模拟另一个写者：只改盘面，不刷新会话快照。 （訳）別の書き手を模擬する: ディスクだけを変更し、セッションのスナップショットは更新しない。 */
     writeDisk: (value: SettingsRoot) => {
       disk = structuredClone(value);
     },
   };
 }
 
+// 【補足】runLogger の指定レベルに出力されたログのうち、'[custom-provider] {...}' 形式の行を JSON として取り出す。
+// ログ内容（request_id, result, stage 等）の検証や、秘密情報が含まれていないかの確認に使う。
 function loggedEntries(level: 'log' | 'warn' | 'error') {
   return vi
     .mocked(runLogger[level])
@@ -133,8 +159,10 @@ const gatewayInput = {
   model: 'model-1',
 };
 
+// 【補足】endpoint() で起動したテスト用 HTTP サーバー。afterEach でまとめて閉じる。
 const servers: Server[] = [];
 
+// 【補足】任意のハンドラーでローカル HTTP サーバーを起動し、baseUrl（http://127.0.0.1:<port>/v1）を返す。
 async function endpoint(handler: RequestListener): Promise<string> {
   const server = createServer(handler);
   servers.push(server);
@@ -142,6 +170,8 @@ async function endpoint(handler: RequestListener): Promise<string> {
   return `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
 }
 
+// 【補足】各プロトコル（openai / openai-responses / anthropic / gemini）で「OK」と正常終了する
+// SSE（Server-Sent Events）応答本文を組み立てる。'data: <JSON>\n\n' を並べた形式。
 function completion(protocol: CustomModelProviderProtocol): string {
   const frames: Record<CustomModelProviderProtocol, unknown[]> = {
     openai: [
@@ -205,6 +235,7 @@ function completion(protocol: CustomModelProviderProtocol): string {
     .join('');
 }
 
+// 【補足】常に正常な応答を返すサーバーを起動するショートカット。
 async function successfulEndpoint(
   protocol: CustomModelProviderProtocol = 'openai',
 ) {
@@ -215,6 +246,11 @@ async function successfulEndpoint(
 }
 
 describe('CustomProviderManager', () => {
+  // 【補足】setModelPreferences() の基本動作:
+  //   1. maxTokens を保存すると model.preferences['gateway/model-1'] に追記され、既存の temperature 等や
+  //      他モデルの設定は保たれる
+  //   2. maxTokens: null で削除できる。新しいマネージャー（再起動相当）からでも削除でき、2 回目の削除も問題ない（冪等）
+  //   3. providers セクション（プロバイダー定義）は一切変わらない
   it('saves and clears output preferences without changing defaults or other model preferences', async () => {
     const h = createHarness({
       model: {
@@ -269,6 +305,7 @@ describe('CustomProviderManager', () => {
     expect(h.disk().providers).toEqual(providers);
   });
 
+  // 【補足】maxTokens は正の整数のみ有効。0・負数・小数・文字列・NaN・Infinity は invalid エラーで、ディスクは変更されない。
   it.each([0, -1, 1.5, '100', NaN, Infinity])(
     'rejects invalid maxTokens %s without persisting',
     async (maxTokens) => {
@@ -288,6 +325,9 @@ describe('CustomProviderManager', () => {
     },
   );
 
+  // 【補足】preferences が空 / maxTokens が undefined の場合は「変更なし」で、書き込み（mutate）自体が発生しない。
+  // preferences 自体が不正な型、未対応のフィールド（temperature）を含む、トップレベルに maxTokens を置く、
+  // といった呼び出しはすべて invalid エラーになる。
   it('keeps saved maxTokens when omitted and rejects unsupported preference fields', async () => {
     const h = createHarness();
     await h.manager.create(gatewayInput);
@@ -336,6 +376,7 @@ describe('CustomProviderManager', () => {
     expect(h.source.mutate.mock.calls.length).toBe(mutations);
   });
 
+  // 【補足】組み込みのアカウント系プロバイダー（qoder / qwen-subscription）にはこの API で設定を書けない。
   it.each(['qoder', 'qwen-subscription'])(
     'rejects the account provider %s',
     async (providerId) => {
@@ -353,6 +394,8 @@ describe('CustomProviderManager', () => {
     },
   );
 
+  // 【補足】存在しないプロバイダー／モデルは notFound。ディスク書き込みが失敗した（'disk full' を投げる）場合は
+  // persistFailed エラーになり、ディスク内容は変わらないこと。
   it('rejects unknown models and reports preference persistence failure', async () => {
     const h = createHarness();
     await h.manager.create(gatewayInput);
@@ -386,6 +429,8 @@ describe('CustomProviderManager', () => {
     expect(h.disk()).toEqual(before);
   });
 
+  // 【補足】各テストの前に runLogger の出力を握りつぶす（実際には出力せず、呼び出し記録だけ残す）。
+  // afterEach では偽タイマー・スパイ・環境変数スタブを元に戻し、起動したサーバーを全て閉じる。
   beforeEach(() => {
     for (const level of ['log', 'warn', 'error'] as const) {
       vi.spyOn(runLogger, level).mockImplementation(() => {});
@@ -407,6 +452,8 @@ describe('CustomProviderManager', () => {
     );
   });
 
+  // 【補足】getModelEdit() はセッションのレジストリ（registry は空のまま）ではなく、設定ソースを直接読んで
+  // 編集用データを返すこと。API キーそのものは返さず hasApiKey: true だけを返す（UI に秘密を渡さない）。
   it('reads a model edit directly from the shared source without a session registry', () => {
     const h = createHarness({
       providers: {
@@ -428,6 +475,13 @@ describe('CustomProviderManager', () => {
     expect(h.config.reloadModelConfigFromDisk).not.toHaveBeenCalled();
   });
 
+  // 【補足】updateModel() でモデル能力を編集しても、次の値が失われないこと:
+  //   - '${LOCAL_EDIT_KEY}' のような環境変数参照の apiKey（展開後の値で上書きしない）
+  //   - firstPayloadTimeoutMs、anthropic 設定、maxTokensField などの UI に出ない詳細設定
+  //   - 無関係な設定（theme）
+  // 最後に、古い original（編集前のリビジョン）で再度更新しようとすると accessDenied になる。
+  // これは楽観的ロック（optimistic locking）: getModelEdit() 時の revision（設定内容のハッシュ）と
+  // 書き込み時の内容が一致しなければ「他で変更された」とみなして拒否する。
   it('edits capabilities without losing credentials or advanced provider settings', async () => {
     const provider = {
       baseUrl: 'https://gateway.example/v1',
@@ -500,6 +554,7 @@ describe('CustomProviderManager', () => {
     });
   });
 
+  // 【補足】単一モデルのプロバイダーを deleteModel() で削除すると、そのプロバイダー定義ごと消え、他の設定は残る。
   it('deletes a single-model configuration without changing unrelated settings', async () => {
     const h = createHarness({
       theme: 'keep',
@@ -516,6 +571,10 @@ describe('CustomProviderManager', () => {
     expect(h.config.reloadModelConfigFromDisk).not.toHaveBeenCalled();
   });
 
+  // 【補足】競合状態（race condition）のテスト。UI で編集データを取得した後、書き込みトランザクションが走る直前に
+  // 別の書き手がファイルを変更した場合（baseUrl 変更 / モデル追加で複数モデル化 / プロバイダー削除）、
+  // セッションの古いスナップショットではなく「トランザクション内の最新値」で検証して accessDenied にすること。
+  // 他の書き手の変更は上書きされずにそのまま残り、セッションの再読込や登録の差し替えも起きない。
   it.each(['edit', 'delete-shared', 'delete-removed'] as const)(
     'validates the latest transaction value while the session is stale (%s)',
     async (operation) => {
@@ -545,6 +604,7 @@ describe('CustomProviderManager', () => {
       const mutate = h.source.mutate.getMockImplementation()!;
       h.source.mutate.mockImplementationOnce((mutation) => {
         // Another writer wins after the UI check, before the transaction runs.
+        // （訳）UI でのチェック後、トランザクション実行前に別の書き手が先に書き込んだ状況を再現する。
         h.writeDisk(latest);
         return mutate(mutation);
       });
@@ -566,6 +626,8 @@ describe('CustomProviderManager', () => {
     },
   );
 
+  // 【補足】CRUD 操作のどれも ensureCustomProvidersAccess()（利用権限の確認）を呼ばないこと。
+  // 【推測】権限確認は呼び出し側（制御レイヤー）の責務で、マネージャーは純粋な設定操作に徹する設計。
   it('leaves every CRUD operation free of access checks', async () => {
     const h = createHarness();
     const manager = h.manager;
@@ -584,6 +646,8 @@ describe('CustomProviderManager', () => {
     expect(h.disk().providers).toEqual({});
   });
 
+  // 【補足】providerId を持たない旧形式（provider + parameters 形式）の入力は、このランタイムでは扱えないとして拒否し、
+  // 書き込みは一切行わない。
   it('rejects configurations without a providerId', async () => {
     const h = createHarness();
     await expect(
@@ -600,6 +664,8 @@ describe('CustomProviderManager', () => {
     expect(h.source.mutate).not.toHaveBeenCalled();
   });
 
+  // 【補足】検証エラー時、ログには不正なフィールド名（protocol）や段階（validation）を記録するが、
+  // エラー内容そのものは変えず、API キーはログに出さないこと。
   it('logs the invalid field without changing the validation error', async () => {
     const h = createHarness();
     await expect(
@@ -626,6 +692,8 @@ describe('CustomProviderManager', () => {
     );
   });
 
+  // 【補足】設定ファイルのパース失敗（SyntaxError）時、エラーメッセージに含まれるファイル断片
+  // （秘密情報を含みうる）をログに出さず、定型文の reason だけを記録すること。
   it('reports failed settings writes without leaking parser excerpts', async () => {
     const h = createHarness();
     h.source.mutate.mockImplementationOnce(() => {
@@ -655,6 +723,7 @@ describe('CustomProviderManager', () => {
     expect(h.config.reloadModelConfigFromDisk).not.toHaveBeenCalled();
   });
 
+  // 【補足】共有のユーザー設定ソースが取得できない場合は persistFailed で、何も書き込まない。
   it('rejects writes when the shared user source is unavailable', async () => {
     const h = createHarness();
     h.state.sourceAvailable = false;
@@ -665,6 +734,8 @@ describe('CustomProviderManager', () => {
     expect(h.disk()).toEqual({});
   });
 
+  // 【補足】セッション側の設定が readOnly でも、マネージャーはそのポリシーに縛られず書き込めること
+  // （共有ソースを直接使うため、セッションの状態に依存しない）。
   it('does not capture any session source policy', async () => {
     const h = createHarness();
     h.state.readOnly = true;
@@ -673,6 +744,8 @@ describe('CustomProviderManager', () => {
     });
   });
 
+  // 【補足】書き込みはグローバル設定パス（Storage.getGlobalSettingsPath()）の共有ソースに対して 1 回だけ行い、
+  // セッションのスナップショットは同一オブジェクトのまま（再読込しない）。それでも list() には反映される。
   it('writes through the shared source without capturing or refreshing a session', async () => {
     const h = createHarness();
     const snapshot = h.config.getLoadedSettings();
@@ -686,6 +759,8 @@ describe('CustomProviderManager', () => {
     expect(await h.manager.list()).toHaveLength(1);
   });
 
+  // 【補足】外部（他プロセス）でファイルが書き換えられても、list() はキャッシュを無効化（invalidate）して
+  // ディスクを読み直すので最新状態を返すこと。セッションのスナップショットは古いまま。
   it('actively reads external edits without consulting the session snapshot', async () => {
     const h = createHarness();
     expect(await h.manager.list()).toEqual([]);
@@ -706,6 +781,8 @@ describe('CustomProviderManager', () => {
     expect(h.config.reloadModelConfigFromDisk).not.toHaveBeenCalled();
   });
 
+  // 【補足】成功時のログに、保存完了（persisted）・変更されたフィールド名（changed_fields）・一覧件数が出ること。
+  // フィールド名は出すが値（新旧の API キー）は出さない。
   it('logs storage completion, changed field names and list counts', async () => {
     const h = createHarness();
     const manager = h.manager;
@@ -748,11 +825,15 @@ describe('CustomProviderManager', () => {
     expect(output).not.toContain('private-new-credential');
   });
 
+  // 【補足】listCached() はキャッシュのキーとなる uid が必須で、空白だけの uid は拒否する。
   it('rejects an empty cache uid', async () => {
     const h = createHarness();
     await expect(h.manager.listCached(' ')).rejects.toThrow('requires uid');
   });
 
+  // 【補足】list() / listCached() が秘密情報を含まない一覧を返すこと。旧形式の modelConfigs.customModels は対象外。
+  // cacheOnly=true の場合は ensureCustomProvidersAccess() を永遠に解決しない Promise にしておき、
+  // listCached() がそれを呼ばずに（待たずに）返せることを確認する。
   it.each([false, true])(
     'lists secret-free Custom Provider configs (cacheOnly=%s)',
     async (cacheOnly) => {
@@ -800,6 +881,9 @@ describe('CustomProviderManager', () => {
     },
   );
 
+  // 【補足】create / update / delete の一連の流れ。update は指定したフィールドだけを変え、
+  // routing などの詳細設定や無関係な設定（theme）は残る。存在しない ID の削除は notFound、
+  // 既存 ID での作成は alreadyExists になる。
   it('creates, updates and deletes a Custom Provider without dropping advanced fields', async () => {
     const h = createHarness({
       theme: 'dark',
@@ -867,6 +951,10 @@ describe('CustomProviderManager', () => {
     });
   });
 
+  // 【補足】認証不要なローカルエンドポイント向けに apiKey: '' を扱えること:
+  //   - check() では認証ヘッダー（Authorization / x-api-key）を送らない
+  //   - '' は「キーなし」として保存でき、一度設定したキーを '' に戻すこともできる
+  //   - ただし空白だけ（'   '）は入力ミスとして拒否する
   it('checks, creates and explicitly clears an empty Custom Provider API key', async () => {
     const h = createHarness();
     const manager = h.manager;
@@ -908,6 +996,7 @@ describe('CustomProviderManager', () => {
     });
   });
 
+  // 【補足】モデル能力（ツール対応・画像入力・思考設定など）が作成・更新時にそのまま保存されること。
   it('persists model capabilities when creating and updating a Custom Provider', async () => {
     const h = createHarness();
     const manager = h.manager;
@@ -954,6 +1043,7 @@ describe('CustomProviderManager', () => {
     });
   });
 
+  // 【補足】不正な能力値（vision: 'yes'）は入口で検証して invalid にし、field で位置を示す。書き込みはしない。
   it('rejects invalid Custom Provider model capabilities at the control boundary', async () => {
     const h = createHarness();
     await expect(
@@ -970,6 +1060,7 @@ describe('CustomProviderManager', () => {
     expect(h.source.mutate).not.toHaveBeenCalled();
   });
 
+  // 【補足】check() は実際に HTTP で疎通確認するが、設定は保存しない。成功ログに stage: 'upstream_check' が出る。
   it('checks Custom Provider candidates over HTTP without persisting them', async () => {
     const h = createHarness();
     await h.manager.check(
@@ -995,6 +1086,10 @@ describe('CustomProviderManager', () => {
     );
   });
 
+  // 【補足】4 つのプロトコルそれぞれについて、check() の実通信を検証するパラメーター化テスト。
+  // path は送信先のエンドポイント、authHeader は API キーを載せるヘッダー名
+  // （OpenAI 系は Authorization: Bearer、Anthropic の api-key 方式は x-api-key、Gemini は x-goog-api-key）。
+  // '$protocol' は各パラメーターオブジェクトの protocol プロパティがテスト名に埋め込まれる記法。
   describe.each([
     {
       protocol: 'openai',
@@ -1023,6 +1118,12 @@ describe('CustomProviderManager', () => {
   ] as const)(
     '$protocol real check',
     ({ protocol, path, authType, authHeader }) => {
+      // 【補足】check() の送信内容を検証する:
+      //   - POST で正しいパスへ、正しい認証ヘッダーで送る
+      //   - 候補設定の既定モデル（vendor/model）を使い、ツール定義は送らない
+      //   - 保存済みの maxTokens 設定（9000）やモデルの maxOutputTokens（4096）ではなく、固定の 16 トークン上限で送る
+      //   - プロンプトは 'Reply with OK.'（プロトコルごとのメッセージ形式で）
+      //   - 設定ソースの読み書きもレジストリ登録もしない（純粋なチェック）
       it('sends the candidate default model, authentication and output limit through the real protocol', async () => {
         const h = createHarness({
           model: {
@@ -1108,6 +1209,7 @@ describe('CustomProviderManager', () => {
         expect(h.registry.getPublicModels()).toEqual([]);
       });
 
+      // 【補足】create / update は通信を伴わない静的な保存操作であること（接続先が 401 を返す状態でも保存でき、リクエスト数は 0）。
       it('keeps create and update static even when the endpoint would reject inference', async () => {
         let requests = 0;
         const baseUrl = await endpoint((_req, res) => {
@@ -1128,6 +1230,9 @@ describe('CustomProviderManager', () => {
         expect(requests).toBe(0);
       });
 
+      // 【補足】認証失敗（401）はエラーとして返し、status と code を保持する。
+      // 環境変数から展開された実際の API キーが上流のエラーメッセージに含まれていても、
+      // エラーオブジェクト（inspect で深く展開しても）やログからは伏せ字化（redact）されていること。
       it('rejects authentication failures and redacts resolved credentials', async () => {
         vi.stubEnv('CUSTOM_CHECK_API_KEY', 'resolved-private-credential');
         const h = createHarness();
@@ -1160,6 +1265,9 @@ describe('CustomProviderManager', () => {
         expect(h.source.mutate).not.toHaveBeenCalled();
       });
 
+      // 【補足】通信中に AbortController で中断すると、指定した中断理由（reason）そのもので reject され、
+      // サーバー側でも接続が閉じられる（res の 'close' イベント）こと。接続が残り続けるリークを防ぐ確認。
+      // received / disconnected は「サーバーがリクエストを受けた」「接続が閉じた」を待つための Promise。
       it('cancels an in-flight request and closes its connection', async () => {
         let started!: () => void;
         const received = new Promise<void>((resolve) => {
@@ -1188,6 +1296,8 @@ describe('CustomProviderManager', () => {
         expect(h.source.mutate).not.toHaveBeenCalled();
       });
 
+      // 【補足】HTTP 200 でも中身が JSON でない壊れたストリームは、プロトコルエラー（kind: 'protocol'）として失敗させる。
+      // 「つながった」だけで成功扱いにしないための確認。
       it('rejects malformed HTTP 200 streams instead of treating connectivity as success', async () => {
         const baseUrl = await endpoint((_req, res) => {
           res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -1200,6 +1310,8 @@ describe('CustomProviderManager', () => {
         expect(h.source.mutate).not.toHaveBeenCalled();
       });
 
+      // 【補足】'OK' のテキストは届いたが終了イベント（finish_reason / response.completed / message_stop 等）が無いまま
+      // 切れたストリームは失敗扱いにすること。
       it('rejects a stream that emits text but ends before completion', async () => {
         const partial: Record<CustomModelProviderProtocol, unknown[]> = {
           openai: [
@@ -1257,6 +1369,7 @@ describe('CustomProviderManager', () => {
     },
   );
 
+  // 【補足】入力が不正な場合や、呼び出し前に既に中断済みの AbortSignal を渡した場合は、HTTP を送る前に失敗すること。
   it('rejects invalid candidates and pre-cancelled checks before sending HTTP', async () => {
     let requests = 0;
     const baseUrl = await endpoint((_req, res) => {
@@ -1279,6 +1392,9 @@ describe('CustomProviderManager', () => {
     expect(h.source.mutate).not.toHaveBeenCalled();
   });
 
+  // 【補足】サーバーが応答しないまま止まった場合、30 秒でタイムアウト（TimeoutError）すること。
+  // vi.useFakeTimers で setTimeout / clearTimeout だけを偽物にし、advanceTimersByTimeAsync で 30 秒を即座に進める
+  // （実際に 30 秒待たずに済む）。ネットワーク I/O は本物のまま。
   it('times out a stalled real HTTP check after 30 seconds', async () => {
     let started!: () => void;
     const received = new Promise<void>((resolve) => {

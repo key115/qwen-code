@@ -18,6 +18,16 @@
 // Ink の App.tsx から DebugProfiler.tsx を経由して Ink の Text に戻る循環依存を解消するため、プロファイラーの状態を独立させた。
 // App.tsx が使う profiler を Ink に依存しないこのモジュールに置くことで循環がなくなる。
 // esbuild が DebugProfiler の初期化時に await を生成する必要もなくなり、非同期でないアロー関数に await が入る既知のトップレベル await のコード生成不具合を避けられる。
+//
+// 【補足】このファイルの役割: UI 描画の健全性を計測するプロファイラーの「状態とロジック」だけを持つ。
+// - 「アイドルフレーム」= ユーザー操作もスピナーも無いのに再描画されたフレーム。1 秒に 5 回以上あれば
+//   React の state 更新が無限ループしている疑いとしてデバッグコンソールを開きエラーログを出す。
+// - 「フリッカー（flicker）フレーム」= 高さ制限中に内容が画面からはみ出した描画（AppEvent.Flicker）。
+// 主な呼び出し元:
+// - packages/harness/cli/src/interactiveCli.tsx: 描画のたびに reportFrameRendered()
+// - packages/harness/cli/src/ink/components/App.tsx: キー入力などで reportAction()
+// - ./DebugProfiler.tsx: profilersActive の増減、定期的な checkForIdleFrames()、registerFlickerHandler()
+// Java でいえば static なシングルトンオブジェクトに相当する（オブジェクトリテラルをそのまま export している）。
 
 import { FixedDeque } from 'mnemonist';
 import { debugState } from '../debug.js';
@@ -29,6 +39,8 @@ import { runLogger } from '@qwen-code/core';
 // 操作の前後に指定した時間以上離れて描画されたフレームを、待機中のフレームとみなす。
 const MIN_TIME_FROM_ACTION_TO_BE_IDLE = 500;
 
+// 【補足】タイムスタンプを溜めるリングバッファ（FixedDeque、固定長の両端キュー）の上限。
+// 満杯なら古いものを shift() で捨ててから push するので、メモリ使用量が増え続けない。
 export const ACTION_TIMESTAMP_CAPACITY = 2048;
 export const FRAME_TIMESTAMP_CAPACITY = 2048;
 
@@ -50,6 +62,8 @@ export const profiler = {
   ),
   actionTimestamps: new FixedDeque<number>(Array, ACTION_TIMESTAMP_CAPACITY),
 
+  // 【補足】ユーザー操作（キー入力など）があったことを記録する。
+  // 16ms（約 1 フレーム）以内の連続報告はまとめて 1 件にし、バッファを無駄に埋めないようにしている。
   reportAction() {
     const now = Date.now();
     if (now - this.lastActionTimestamp > 16) {
@@ -61,6 +75,10 @@ export const profiler = {
     }
   },
 
+  // 【補足】1 フレーム描画されるたびに呼ばれる。DebugProfiler が 1 つもマウントされていなければ
+  // （profilersActive === 0）何もしないので、通常利用時の負荷はほぼゼロ。
+  // アニメーション中のコンポーネント（スピナー等）が無ければ「アイドルかもしれない」フレームとして記録し、
+  // 実際にアイドルだったかは後で checkForIdleFrames() が前後の操作と突き合わせて判定する。
   reportFrameRendered() {
     if (this.profilersActive === 0) {
       return;
@@ -85,6 +103,14 @@ export const profiler = {
     }
   },
 
+  // 【補足】DebugProfiler.tsx から定期的に呼ばれ、「アイドルかもしれない」フレームを確定判定する。
+  // 手順:
+  // 1. 現在から 500ms 以上前のフレームだけを対象にする（その後 500ms 以内の操作もまだ届き得るため）。
+  // 2. 各フレーム時刻 t について、[t-500ms, t+500ms] に操作があるかを調べる。
+  //    両キューとも時刻順なので、t-500ms より古い操作は今後も不要として捨てる（スライディングウィンドウ）。
+  // 3. 操作が無ければアイドルフレームとして数え、直近 1 秒分なら idleInPastSecond にも加算。
+  // 4. 直近 1 秒で 5 回以上なら、初回のみデバッグコンソールを開き、毎回エラーログを出す。
+  // `!`（非 null アサーション）は Java には無い構文で、「ここでは undefined にならない」とコンパイラに伝えるもの。
   checkForIdleFrames() {
     const now = Date.now();
     const judgementCutoff = now - MIN_TIME_FROM_ACTION_TO_BE_IDLE;
@@ -132,6 +158,9 @@ export const profiler = {
     }
   },
 
+  // 【補足】AppEvent.Flicker の購読を登録し、解除関数を返す。
+  // DebugProfiler.tsx の useEffect から呼ばれ、戻り値はそのままクリーンアップ関数として使われる。
+  // 最初のフリッカー検出時だけ「/profile で詳細を見て」というエラーログを出す。
   registerFlickerHandler(constrainHeight: boolean) {
     const flickerHandler = () => {
       // If we are not constraining the height, we are intentionally

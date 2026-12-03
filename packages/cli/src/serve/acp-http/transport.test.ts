@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ACP（Agent Client Protocol）の HTTP/WebSocket トランスポート
+// （packages/cli/src/serve/acp-http/index.ts の mountAcpHttp()）を「通信路ごと」検証する結合テスト。
+// - 本物の Express サーバーを 127.0.0.1 のランダムポートで起動し、グローバル fetch と ws クライアントで叩く。
+// - 実際のエージェント子プロセスと話す HttpAcpBridge（@qwen-code/acp-bridge）の代わりに、
+//   下の FakeBridge クラスを差し込むので、LLM なしでワイヤープロトコルだけを確認できる。
+// - プロトコルの基本形: POST /acp に JSON-RPC 2.0 を送る（initialize だけ 200 で即応答、
+//   それ以外は 202 を返し、応答は GET /acp の SSE ストリームで届く）。
+//   SSE には「接続単位のストリーム（acp-connection-id）」と「セッション単位のストリーム
+//   （acp-session-id も付ける）」の 2 種類がある。
+// - 本番では packages/cli/src/serve/server.ts が mountAcpHttp() を呼び、qwen serve デーモンの /acp を提供する。
+// - 後半の 'ACP WebSocket transport security' は、同じ /acp を WebSocket で使う場合の
+//   Host/Origin 検証・Bearer 認証・ペイロード上限・レート制限などのセキュリティ境界を検証する。
 import { SessionStartupConfigError } from '@qwen-code/acp-bridge/sessionStartupConfig';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import express from 'express';
@@ -107,6 +119,9 @@ import { ConnectionRegistry } from './connection-registry.js';
 import type { TransportStream } from './transport-stream.js';
 import { expectWithinLatencyBudget } from '../../test-utils/latency-budget.js';
 
+// 【補足】vi.hoisted() はモック用オブジェクトを vi.mock() より先に作るための仕組み。
+// vi.mock() のファクトリはファイル読み込み時（import より前）に実行されるため、
+// 通常の const だとまだ初期化されておらず参照できない。Java の static 初期化順の問題に近い。
 const stdioMocks = vi.hoisted(() => ({
   writeStderrLine: vi.fn(),
 }));
@@ -115,6 +130,8 @@ const setupGithubMocks = vi.hoisted(() => ({
   setupGithub: vi.fn(),
 }));
 
+// 【補足】stderr 出力（writeStderrLine）だけを差し替え、運用者向けログ（breadcrumb）が
+// 出たかどうかをテストで検証できるようにする。他の関数は importActual で本物を残す。
 vi.mock('../../utils/stdioHelpers.js', async () => {
   const actual = await vi.importActual<
     typeof import('../../utils/stdioHelpers.js')
@@ -125,6 +142,8 @@ vi.mock('../../utils/stdioHelpers.js', async () => {
   };
 });
 
+// 【補足】_qwen/workspace/setup-github の実処理（GitHub Actions ワークフロー生成）は
+// ネットワークやファイル書き込みを伴うため、setupGithub だけをモックに置き換える。
 vi.mock('../../services/setup-github.js', async () => {
   const actual = await vi.importActual<
     typeof import('../../services/setup-github.js')
@@ -142,14 +161,30 @@ vi.mock('../../services/setup-github.js', async () => {
  * the automated form of the design doc's local verification plan — it
  * exercises the actual wire protocol (200/202 conventions, both SSE
  * streams, JSON-RPC framing) without needing a model.
+ *
+ * 日本語
+ * エンドツーエンドのトランスポートテスト: 本物の Express サーバーに
+ * ACP の Streamable-HTTP トランスポートを *偽の* ブリッジ（bridge）の上でマウントし、
+ * 本物の HTTP クライアント（グローバル fetch + 手書きの SSE パース）で動かす。
+ * 設計ドキュメントにあるローカル検証手順を自動化したもので、
+ * 実際のワイヤープロトコル（200/202 の使い分け、2 種類の SSE ストリーム、JSON-RPC の枠組み）を
+ * モデル（LLM）なしで検証する。
  */
 
+// 【補足】テスト側から BridgeEvent を「後から押し込める」非同期イテラブル（AsyncIterable）。
+// 本物のブリッジのイベントバス（EventBus）の代わりで、push() するとサーバー側の
+// SSE 送出ループ（pump）が for await で受け取り、クライアントへフレームとして流す。
 interface PushIterable {
   iterable: AsyncIterable<BridgeEvent>;
   push: (e: Omit<BridgeEvent, 'v'>) => void;
   end: () => void;
 }
 
+// 【補足】pushQueue の仕組み:
+// 1. push() で buf に積み、バス id（1 から連番）を自動で付与する（SSE の id: 行の元になる）。
+// 2. イテレータは buf が空なら Promise で待機し、push()/end()/abort で wake() されて再開する。
+// 3. signal が abort されると done になりループを抜ける（＝ストリームが閉じたことを表す）。
+// Java で言えば BlockingQueue を take() で回すコンシューマーを async/await で書いたもの。
 function pushQueue(signal?: AbortSignal): PushIterable {
   const buf: BridgeEvent[] = [];
   let resolveNext: (() => void) | undefined;
@@ -188,6 +223,10 @@ function pushQueue(signal?: AbortSignal): PushIterable {
 const TEST_WORKSPACE = path.resolve('/ws');
 
 // A controllable fake bridge: tests register what `sendPrompt` should do.
+// 【補足】本物の HttpAcpBridge（エージェント子プロセスとの仲介役）を真似た偽物。
+// 各テストはフィールドを書き換えて挙動を制御し（例: promptBehavior, gate, closeShouldThrow）、
+// 呼び出し記録（subscribeCalls, closedSessions, loadRequests など）を後から検証する。
+// mountAcpHttp() には `bridge as unknown as HttpAcpBridge` として渡す（型を強制的に合わせる TS の二段キャスト）。
 class FakeBridge {
   queues = new Map<string, PushIterable>();
   promptBehavior:
@@ -218,9 +257,9 @@ class FakeBridge {
   markSessionCatalogChanged() {
     this.catalogRevision += 1;
   }
-  /** When set, spawnOrAttach/loadSession await it (to simulate a slow bridge). */
+  /** When set, spawnOrAttach/loadSession await it (to simulate a slow bridge). （セットされている場合、spawnOrAttach/loadSession はこの Promise を待つ（遅いブリッジを再現するため）） */
   gate: Promise<void> | undefined;
-  /** `attached` value loadSession returns (false = spawned-from-disk). */
+  /** `attached` value loadSession returns (false = spawned-from-disk). （loadSession が返す `attached` の値（false = ディスクから新規起動した扱い）） */
   loadAttached = true;
   branchAttached = false;
   spawnSessionId = 'sess-1';
@@ -337,7 +376,7 @@ class FakeBridge {
   }
 
   subscribeThrows = false;
-  /** Records every subscribeEvents call so tests can assert the resume cursor. */
+  /** Records every subscribeEvents call so tests can assert the resume cursor. （subscribeEvents の呼び出しを全部記録し、テストで再開カーソル（resume cursor）を検証できるようにする） */
   subscribeCalls: Array<{
     sessionId: string;
     lastEventId?: number;
@@ -345,8 +384,13 @@ class FakeBridge {
   }> = [];
   /** Parallel to `subscribeCalls`: each subscription's abort signal, so a test
    * can detect when a closed stream's pump has actually stopped server-side. */
+  // （訳）`subscribeCalls` と同じ順に並ぶ配列で、各購読の中断シグナル（AbortSignal）を保持する。
+  // 閉じたストリームの pump がサーバー側で本当に止まったかをテストが検出できるようにするため。
   subscribeSignals: Array<AbortSignal | undefined> = [];
 
+  // 【補足】サーバーが SSE セッションストリームを開くたびに呼ばれる。lastEventId/epoch は
+  // クライアントの Last-Event-ID / X-Qwen-Event-Epoch ヘッダー由来の再接続カーソル。
+  // 新しい pushQueue を作って queues に登録し、テストや sendPrompt がそこへイベントを流す。
   subscribeEvents(
     sessionId: string,
     opts?: { signal?: AbortSignal; lastEventId?: number; epoch?: string },
@@ -363,6 +407,8 @@ class FakeBridge {
     return q.iterable;
   }
 
+  // 【補足】session/prompt の処理本体。promptBehavior が設定されていれば、それに
+  // キュー（q）を渡して session/update イベントを流させたり、Promise の解決を遅らせたりできる。
   sendPrompt(sessionId: string, _req: unknown, signal?: AbortSignal) {
     const q = this.queues.get(sessionId);
     if (this.promptBehavior && q) {
@@ -377,6 +423,12 @@ class FakeBridge {
    * be exercised end-to-end with a REAL anchor (without this method the daemon's
    * try/catch fell back to `anchorId = undefined`, so every integration test
    * only ever hit the unanchored path).
+   *
+   * 日本語
+   * デーモンが `replySession` で、遅延返信（deferred reply）の WATERMARK（`anchorId`）として
+   * 刻むバス先頭 id。テストごとに設定でき、ウォーターマーク順序の経路を本物のアンカー付きで
+   * エンドツーエンドに検証できる（このメソッドが無かった頃は、デーモン側の try/catch が
+   * `anchorId = undefined` にフォールバックしていたため、どの結合テストもアンカーなしの経路しか通っていなかった）。
    */
   sessionLastEventId: number | undefined = undefined;
   getSessionLastEventId(_sessionId: string): number | undefined {
@@ -386,6 +438,12 @@ class FakeBridge {
   /**
    * Bus epoch token advertised on the SSE response header and paired with
    * resume cursors (DAEMON-001). Configurable per test.
+   *
+   * 日本語
+   * SSE レスポンスヘッダーで通知され、再開カーソルと対で使われるバスのエポック（epoch）トークン
+   * （DAEMON-001）。テストごとに設定可能。
+   * 【補足】エポックは「イベントバスの世代」を表し、デーモン再起動などで id が振り直されたとき、
+   * 古いカーソルを誤って使わないための識別子。
    */
   sessionEventEpoch = 'fake-epoch';
   getSessionEventEpoch(_sessionId: string): string {
@@ -425,6 +483,7 @@ class FakeBridge {
   }
 
   // Session config options live in the child's session context state.
+  // セッションの設定オプション（config options）は子プロセス側のセッションコンテキスト状態に保持される。
   async getSessionContextStatus(sessionId: string) {
     if (this.configGate) await this.configGate;
     return {
@@ -469,6 +528,9 @@ class FakeBridge {
   /** Per-session in-memory pr bindings, mirroring the real bridge's
    * `entry.prs`: a re-created entry (restart/close/archive-restore) starts
    * empty and is only re-hydrated when the serve layer seeds it. */
+  // （訳）セッションごとのメモリ上の PR 紐付け（pr bindings）。本物のブリッジの `entry.prs` を模している。
+  // エントリが作り直される（再起動・close・アーカイブからの復元）と空から始まり、
+  // serve 層が種まき（seed）したときだけ再ハイドレート（再充填）される。
   metadataPrsBySession = new Map<
     string,
     Array<{ number: number; url: string }>
@@ -484,6 +546,9 @@ class FakeBridge {
   /** Shared seed/update call sequence — pins that hydration runs BEFORE the
    * mutation (a seed-after-mutation order would let the bridge publish an
    * event carrying only this-daemon-lifetime bindings). */
+  // （訳）seed/update 呼び出しの共有シーケンス。ハイドレーションが更新（mutation）より「前」に
+  // 走ることを固定する（更新後に seed する順序だと、ブリッジが「このデーモン起動中の紐付けだけ」を
+  // 載せたイベントを発行してしまう）。
   metadataCallLog: Array<'seed' | 'update' | 'set'> = [];
 
   seedSessionPrs(
@@ -580,6 +645,7 @@ class FakeBridge {
   async preheat() {}
 
   // Wave 1+2 stubs
+  // Wave 1+2 のスタブ（_qwen/* 拡張メソッド群を追加した第 1・第 2 段階向けの偽実装）
   async generateSessionRecap(sessionId: string) {
     return { sessionId, recap: 'test recap' };
   }
@@ -868,6 +934,9 @@ async function writeJson(file: string, value: unknown): Promise<void> {
 }
 
 // A minimal fake workspace service for dispatch tests.
+// dispatch テスト用の最小限の偽ワークスペースサービス。
+// 【補足】DaemonWorkspaceService（MCP/スキル/プロバイダー/権限などワークスペース単位の操作）の
+// 必要なメソッドだけを固定値で返す。末尾の `as unknown as` で型を合わせている。
 const fakeWorkspace = {
   async getWorkspaceMcpStatus() {
     return { ok: true, v: 1, workspaceCwd: TEST_WORKSPACE };
@@ -996,6 +1065,9 @@ const fakeWorkspace = {
   },
 } as unknown as DaemonWorkspaceService;
 
+// 【補足】_qwen/file/* 系メソッドのテスト用に、WorkspaceFileSystemFactory の偽物を作るヘルパー。
+// `satisfies` は「この型を満たすか」だけをコンパイル時に検査し、推論された型は保ったままにする TS の構文
+// （as と違い型を広げたり嘘をついたりしない）。
 function makeGlobFsFactory(glob: WorkspaceFileSystem['glob']) {
   return {
     assertCanWrite: () => {},
@@ -1024,6 +1096,10 @@ function makeFileFsFactory(
 }
 
 // ── SSE client helper ────────────────────────────────────────────────
+// ── SSE クライアントのヘルパー ──
+// 【補足】SSE（Server-Sent Events）は "data: ..." 行などを含むフレームを空行（\n\n）区切りで送る
+// テキストプロトコル。ここでは fetch の body をストリームとして読み、\n\n で分割して
+// data: 行の JSON を 1 件ずつ yield する非同期ジェネレーター（async function*）を実装している。
 async function* readSse(
   res: Response,
   signal: AbortSignal,
@@ -1049,6 +1125,10 @@ async function* readSse(
 /**
  * Like `readSse` but yields the RAW frame text (so the `id:` resume-cursor
  * line is visible — `readSse` only keeps the parsed `data:` payload).
+ *
+ * 日本語
+ * `readSse` と同様だが、フレームの生テキストを yield する（`id:` の再開カーソル行が見えるように。
+ * `readSse` はパース済みの `data:` ペイロードしか残さない）。
  */
 async function* readSseRaw(
   res: Response,
@@ -1067,6 +1147,7 @@ async function* readSseRaw(
       const frame = buf.slice(0, idx);
       buf = buf.slice(idx + 2);
       // Skip the `retry:` hint and comment-only heartbeats (no `data:` line).
+      // `retry:` ヒントと、コメントだけのハートビート（`data:` 行が無いもの）は読み飛ばす。
       if (frame.split('\n').some((l) => l.startsWith('data: '))) yield frame;
     }
   }
@@ -1075,7 +1156,12 @@ async function* readSseRaw(
 // The frame budget starts at 15 s: a contended CI runner (many vitest
 // workers per CPU) stalls the event loop for seconds, and a 2 s budget
 // aborts healthy streams. Call sites that assert silence pass their own.
-/** Read the next N RAW data frames (with `id:` lines) from an SSE response. */
+//
+// 日本語
+// フレーム待ちの上限は 15 秒から始める。混み合った CI ランナー（CPU あたり多数の vitest ワーカー）では
+// イベントループが数秒止まることがあり、2 秒の上限だと正常なストリームまで打ち切ってしまう。
+// 「何も届かないこと」を検証する呼び出し側は、自前の上限を渡す。
+/** Read the next N RAW data frames (with `id:` lines) from an SSE response. （`id:` 行付きの生データフレームを SSE レスポンスから N 件読む） */
 async function takeRawFrames(
   res: Response,
   n: number,
@@ -1096,7 +1182,7 @@ async function takeRawFrames(
   return out;
 }
 
-/** Read the next N data frames from an SSE response, then abort. */
+/** Read the next N data frames from an SSE response, then abort. （SSE レスポンスから次の N 件のデータフレームを読み、読み終えたら中断（abort）する） */
 async function takeFrames(
   res: Response,
   n: number,
@@ -1117,6 +1203,8 @@ async function takeFrames(
   return out;
 }
 
+// 【補足】1 フレームずつ順番に読みたいテスト用のリーダー。next() ごとにタイムアウト付きで
+// 次のフレームを待つ（Promise.race でタイムアウトと競争させる）。close() で読み取りを中断する。
 function frameReader(res: Response) {
   const ac = new AbortController();
   const iterator = readSse(res, ac.signal)[Symbol.asyncIterator]();
@@ -1143,6 +1231,8 @@ function frameReader(res: Response) {
   };
 }
 
+// 【補足】条件が真になるまで 10ms 間隔でポーリングする。非同期にサーバー側の状態が
+// 変わる（購読開始・ストリーム切断など）のを待つためで、固定 sleep より揺らぎに強い。
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
   timeoutMs = 15_000,
@@ -1155,6 +1245,15 @@ async function waitUntil(
   throw new Error('Timed out waiting for condition');
 }
 
+// 【補足】HTTP（Streamable HTTP + SSE）経由の ACP トランスポート全体を検証するメインの describe。
+// 主な検証テーマ（おおよそ上から順に）:
+// 1. initialize と機能告知（capabilities / _meta.qwen.methods）
+// 2. session/new・load・resume・fork とセッション所有権（ownership）の付与・ロールバック
+// 3. session/prompt のストリーミング、SSE の id:／Last-Event-ID による再接続と再送（replay）順序
+// 4. 権限要求（permission request）の往復、複数接続（co-owner）からの投票、異常時のキャンセルフォールバック
+// 5. session/list・アーカイブ・セッション整理（グループ/色）・PR 紐付けなどの永続化系
+// 6. close/load の競合（TOCTOU）防止、ゾンビストリーム防止、接続上限
+// 7. 後半のネストした describe: プロトコル準拠、_qwen/* 拡張メソッド（session/workspace/auth/memory/file）
 describe('ACP Streamable HTTP transport (over the wire)', () => {
   const boundWorkspace = TEST_WORKSPACE;
   let server: Server;
@@ -1164,6 +1263,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   let previousRuntimeDir: string | undefined;
   let runtimeDir: string;
 
+  // 【補足】各テストの前に:
+  // 1. QWEN_RUNTIME_DIR を一時ディレクトリに向け、セッション記録などの書き込みを隔離する。
+  // 2. モックをリセットし、新しい FakeBridge と Express アプリを作る。
+  // 3. メモリ remember 用ルートと mountAcpHttp() を登録し、127.0.0.1 の空きポート（0 指定）で listen する。
+  // base には "http://127.0.0.1:<port>" が入り、各テストはここに fetch する。
   beforeEach(async () => {
     previousRuntimeDir = process.env['QWEN_RUNTIME_DIR'];
     runtimeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-acp-archive-'));
@@ -1239,6 +1343,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   afterEach(async () => {
     // Force-close any long-lived SSE sockets a test left open so
     // `server.close()` doesn't hang on them.
+    // （訳）テストが開いたままにした長寿命の SSE ソケットを強制的に閉じ、
+    // `server.close()` がそれらを待ってハングしないようにする。
     server.closeAllConnections?.();
     await new Promise<void>((r) => server.close(() => r()));
     if (previousRuntimeDir === undefined) {
@@ -1249,6 +1355,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     await fs.rm(runtimeDir, { recursive: true, force: true });
   });
 
+  // 【補足】オプション（シェル有効化、ファイルシステム、信頼状態、世代ガードなど）を変えて
+  // サーバーを作り直すヘルパー。beforeEach の既定構成では試せない分岐を検証するテストから呼ぶ。
+  // generationGuard を渡した場合はワークスペースレジストリ経由の構成になる。
   async function restartServer(opts: {
     sessionShellCommandEnabled?: boolean;
     nextBridge?: FakeBridge;
@@ -1322,6 +1431,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     base = `http://127.0.0.1:${addr.port}`;
   }
 
+  // 【補足】initialize を POST し、レスポンスヘッダーの acp-connection-id（以降のリクエストで
+  // 使う接続 ID）と本文を返す。initialize だけは SSE ではなく HTTP レスポンス本体で結果が返る。
   async function initializeRaw(): Promise<{
     connId: string;
     body: Record<string, unknown>;
@@ -1351,6 +1462,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     return clientId!;
   }
 
+  // 【補足】接続 ID ヘッダー付きで JSON-RPC メッセージを POST する。通常は 202 が返り、
+  // 結果は openStream() で開いた SSE ストリーム側に届く。
   function post(connId: string, msg: unknown) {
     return fetch(`${base}/acp`, {
       method: 'POST',
@@ -1362,6 +1475,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
   }
 
+  // 【補足】GET /acp で SSE ストリームを開く。sessionId を渡すとセッション単位のストリーム
+  // （そのセッションを所有している接続でないと 403）、渡さなければ接続単位のストリームになる。
   function openStream(connId: string, sessionId?: string) {
     const headers: Record<string, string> = {
       accept: 'text/event-stream',
@@ -1373,6 +1488,12 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 
   // Establish ownership of the fake bridge's session ('sess-1') so the
   // ownership-gated session stream + per-session POSTs are allowed.
+  //
+  // 日本語
+  // fake ブリッジのセッション（'sess-1'）の所有権を確立し、所有権で保護された
+  // セッションストリームとセッション単位の POST を許可させる。
+  // 【補足】所有権は「session/new の返信がクライアントに届いた時点」で付与されるため、
+  // 接続ストリームが無ければ開いて返信フレームを 1 件受け取るまで待つ。
   async function newSession(connId: string, id = 99): Promise<void> {
     const conn = acpHandle?.registry.get(connId);
     const needsDeliveryStream =
@@ -1402,6 +1523,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     return fn(runtimeDir);
   }
 
+  // 【補足】ディスク上にセッション記録（chats/<id>.jsonl）を書き、session/load や
+  // session/list が「保存済みセッション」として読めるようにするテスト用ヘルパー。
+  // state='archived' なら chats/archive/ 配下に置く。親セッションやセッションの出所（source）も任意で記録する。
   async function writeStoredSession(
     sessionId: string,
     state: 'active' | 'archived' = 'active',
@@ -1430,6 +1554,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       // Mirror ChatRecordingService.recordParentSession: one `parent_session`
       // system record near the head of the transcript that SessionService
       // rehydrates into the summary's parentSessionId.
+      //
+      // 日本語
+      // ChatRecordingService.recordParentSession を真似る: トランスクリプト先頭付近に
+      // `parent_session` の system レコードを 1 件置く。SessionService はこれを読み取り、
+      // サマリーの parentSessionId として復元する。
       lines.push(
         JSON.stringify({
           uuid: `${sessionId}-parent-1`,
@@ -1629,6 +1758,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const connStream = await openStream(connId);
     const got = takeFrames(connStream, 1);
     // Give the SSE handshake a tick before POSTing.
+    // POST する前に、SSE ハンドシェイクが完了するよう少し待つ。
     await new Promise((r) => setTimeout(r, 50));
     const ack = await post(connId, {
       jsonrpc: '2.0',
@@ -2217,6 +2347,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     ).toBe('end_turn');
   });
 
+  // 【補足】ここから数件は SSE の再接続（resume）機構のテスト。SSE ではクライアント（EventSource）が
+  // 切断後に最後に受け取った id を Last-Event-ID ヘッダーで送り直す。デーモンはそれをイベントバスの
+  // 再開位置として subscribeEvents に渡し、取りこぼしたイベントを再送（replay）する。
   it('live session/update frames carry an SSE `id:` resume cursor', async () => {
     bridge.promptBehavior = async (_s, q) => {
       q.push({
@@ -2244,6 +2377,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // `pushQueue` stamps bus ids from 1, so the first session_update is id 1.
     // The frame MUST carry `id: 1` before its `data:` line — that is the
     // cursor an SSE client echoes as `Last-Event-ID` on reconnect.
+    //
+    // 日本語
+    // `pushQueue` はバス id を 1 から振るので、最初の session_update は id 1 になる。
+    // フレームは `data:` 行の前に必ず `id: 1` を持たなければならない。これが、再接続時に
+    // SSE クライアントが `Last-Event-ID` として送り返すカーソルになる。
     expect(frames[0]).toMatch(/(^|\n)id: 1\ndata: /);
     expect(frames[0]).toContain('"method":"session/update"');
   });
@@ -2253,6 +2391,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     await newSession(connId);
 
     // Reconnect carrying a cursor → subscribeEvents gets lastEventId=42.
+    // カーソル付きで再接続 → subscribeEvents は lastEventId=42 を受け取る。
     const resumed = await fetch(`${base}/acp`, {
       headers: {
         accept: 'text/event-stream',
@@ -2269,6 +2408,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     await resumed.body?.cancel().catch(() => {});
 
     // A non-numeric header is rejected (logged) → live-only (undefined).
+    // 数値でないヘッダーは拒否（ログ出力）され、ライブのみ（undefined）として扱われる。
     const bad = await fetch(`${base}/acp`, {
       headers: {
         accept: 'text/event-stream',
@@ -2285,6 +2425,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     await bad.body?.cancel().catch(() => {});
 
     // A fresh stream with no header → live-only (undefined), as before.
+    // ヘッダーなしの新規ストリーム → 従来どおりライブのみ（undefined）。
     const fresh = await openStream(connId, 'sess-1');
     await waitUntil(() => bridge.subscribeCalls.length >= 3);
     expect(bridge.subscribeCalls.at(-1)).toEqual({
@@ -2299,6 +2440,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     await newSession(connId);
 
     // Reconnect carrying cursor + epoch → subscribeEvents gets both.
+    // カーソル + エポック付きで再接続 → subscribeEvents は両方を受け取る。
     const resumed = await fetch(`${base}/acp`, {
       headers: {
         accept: 'text/event-stream',
@@ -2316,10 +2458,15 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
     // The stream advertises the CURRENT bus epoch back to the client so it
     // can pair future cursors with it (DAEMON-001).
+    //
+    // 日本語
+    // ストリームは「現在の」バスエポックをクライアントに通知し、今後のカーソルと
+    // 対にできるようにする（DAEMON-001）。
     expect(resumed.headers.get('x-qwen-event-epoch')).toBe('fake-epoch');
     await resumed.body?.cancel().catch(() => {});
 
     // An out-of-charset token is rejected (logged) → treated as absent.
+    // 許可された文字種以外のトークンは拒否（ログ出力）され、未指定として扱われる。
     const bad = await fetch(`${base}/acp`, {
       headers: {
         accept: 'text/event-stream',
@@ -2350,13 +2497,14 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         },
       });
       // Keep the prompt running across the disconnect + reconnect.
+      // 切断 → 再接続の間もプロンプトを実行中のままにしておく。
       await new Promise((r) => setTimeout(r, 1000));
       return { stopReason: 'end_turn' };
     };
     const connId = await initialize();
     await newSession(connId);
     const s1 = await openStream(connId, 'sess-1');
-    await waitUntil(() => bridge.subscribeCalls.length >= 1); // pump subscribed
+    await waitUntil(() => bridge.subscribeCalls.length >= 1); // pump subscribed （pump が購読を開始した）
     const r1 = frameReader(s1);
     const ack = await post(connId, {
       jsonrpc: '2.0',
@@ -2365,19 +2513,26 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: 'hi' }] },
     });
     expect(ack.status).toBe(202);
-    await r1.next(); // first content frame (bus id 1)
+    await r1.next(); // first content frame (bus id 1) （最初のコンテンツフレーム（バス id 1））
 
     // Close the OLD stream FIRST — the real EventSource/proxy order (the
     // existing reconnect tests overlap streams, hiding this).
+    //
+    // 日本語
+    // 古いストリームを「先に」閉じる — 実際の EventSource やプロキシの順序（既存の再接続テストは
+    // ストリームを重ねて開いていたので、この順序の問題が隠れていた）。
     r1.close();
     await s1.body?.cancel().catch(() => {});
     // Wait until the daemon has PROCESSED the close (old pump's signal aborted).
+    // デーモンが close を「処理し終える」（古い pump のシグナルが abort される）まで待つ。
     await waitUntil(() => bridge.subscribeSignals[0]?.aborted === true);
 
     // Detach-with-grace, NOT teardown: the in-flight prompt must survive.
+    // 猶予付きの切り離し（detach-with-grace）であって破棄（teardown）ではない: 実行中のプロンプトは生き残らなければならない。
     expect(promptSignal?.aborted).toBe(false);
 
     // Reconnect carrying the cursor — must be 200 (ownership kept), not 403.
+    // カーソル付きで再接続 — 所有権が保たれているので 403 ではなく 200 になるべき。
     const s2 = await fetch(`${base}/acp`, {
       headers: {
         accept: 'text/event-stream',
@@ -2392,7 +2547,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       sessionId: 'sess-1',
       lastEventId: 1,
     });
-    expect(promptSignal?.aborted).toBe(false); // still alive after reconnect
+    expect(promptSignal?.aborted).toBe(false); // still alive after reconnect （再接続後もまだ生きている）
     await s2.body?.cancel().catch(() => {});
   });
 
@@ -2402,6 +2557,12 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // `replay_complete` at the end). If the deferred id-less reply were flushed
     // on the resync frame it would land ahead of the replayed content — the
     // truncated-body failure this PR fixes. It must flush on `replay_complete`.
+    //
+    // 日本語
+    // コア §1.8 の順序不変条件を、pump を通してエンドツーエンドで守る:
+    // EventBus は再送フレームの「前」に `state_resync_required` を出し（最後に `replay_complete`）。
+    // もし id のない遅延返信を resync フレームの時点で吐き出すと、再送コンテンツより前に届いてしまう
+    // — この PR が直した「本文が途切れる」不具合。返信は `replay_complete` で吐き出されなければならない。
     let openGate: () => void = () => {};
     const gate = new Promise<void>((r) => {
       openGate = r;
@@ -2409,6 +2570,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     bridge.promptBehavior = async (_s, _q) => {
       // Hold the prompt open across the disconnect; its result is produced
       // only after the gate opens (i.e. during the detach gap) → buffered.
+      //
+      // 日本語
+      // 切断中もプロンプトを開いたままにする。結果はゲートが開いた後（＝切り離し中の隙間）に
+      // 初めて作られる → バッファに溜められる。
       await gate;
       return { stopReason: 'end_turn' };
     };
@@ -2426,16 +2591,22 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(ack.status).toBe(202);
 
     // Close s1 → detach-with-grace (old pump's signal aborts).
+    // s1 を閉じる → 猶予付き切り離し（古い pump のシグナルが abort される）。
     await s1.body?.cancel().catch(() => {});
     await waitUntil(() => bridge.subscribeSignals[0]?.aborted === true);
 
     // Now release the prompt: its result is sent while detached → buffered as an
     // id-less reply. Settle briefly so it lands in the buffer before reconnect
     // (same in-process settle idiom the harness uses elsewhere).
+    //
+    // 日本語
+    // ここでプロンプトを解放する: 結果は切り離し中に送られるので、id なし返信としてバッファされる。
+    // 再接続前にバッファへ入るよう少し待つ（ハーネスの他の箇所と同じ、プロセス内で落ち着かせる手法）。
     openGate();
     await new Promise((r) => setTimeout(r, 50));
 
     // Reconnect carrying a cursor → the buffered id-less reply is DEFERRED.
+    // カーソル付きで再接続 → バッファされた id なし返信は「遅延」される。
     const s2 = await fetch(`${base}/acp`, {
       headers: {
         accept: 'text/event-stream',
@@ -2449,6 +2620,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 
     // Drive the resume sequence the real EventBus would: resync FIRST, then the
     // replayed content, then replay_complete.
+    //
+    // 日本語
+    // 本物の EventBus と同じ再開シーケンスを流す: まず resync、次に再送コンテンツ、最後に replay_complete。
     const q2 = bridge.queues.get('sess-1')!;
     q2.push({
       type: 'state_resync_required',
@@ -2467,6 +2641,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const order: string[] = [];
     try {
       // Read until we've seen the deferred reply (or a safety cap).
+      // 遅延返信が見えるまで読む（安全のため上限あり）。
       for (let i = 0; i < 8 && !order.includes('reply'); i++) {
         const f = (await r2.next()) as {
           method?: string;
@@ -2486,6 +2661,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 
     // The reply must arrive AFTER the replayed content (and thus after the
     // pre-replay resync frame) — not flushed early on state_resync_required.
+    //
+    // 日本語
+    // 返信は再送コンテンツの「後」（つまり再送前の resync フレームよりも後）に届かなければならない
+    // — state_resync_required の時点で早まって吐き出されてはいけない。
     expect(order).toContain('reply');
     expect(order).toContain('content');
     expect(order.indexOf('content')).toBeLessThan(order.indexOf('reply'));
@@ -2501,13 +2680,21 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // the unanchored "release at replay_complete" path (covered above): the
     // reply must land between the anchor content and the replay boundary, and
     // NOT before the content that precedes its watermark.
-    bridge.sessionLastEventId = 2; // reply's watermark anchors at bus id 2.
+    //
+    // 日本語
+    // アンカー付きウォーターマーク経路をエンドツーエンドで検証する: `replySession` は返信に
+    // `anchorId = getSessionLastEventId(sessionId)`（ここではフォールバックの undefined ではなく実数）を刻むので、
+    // 返信は pump がその id までのコンテンツを「配信し終える」まで保留され、
+    // `replay_complete` より前の再送途中で解放される。これにより、ウォーターマークによる解放と
+    // アンカーなしの「replay_complete で解放」経路（上のテスト）を区別できる:
+    // 返信はアンカーのコンテンツと再送の境界の間に届き、ウォーターマークより前のコンテンツより先に来てはいけない。
+    bridge.sessionLastEventId = 2; // reply's watermark anchors at bus id 2. （返信のウォーターマークはバス id 2 に固定）
     let openGate: () => void = () => {};
     const gate = new Promise<void>((r) => {
       openGate = r;
     });
     bridge.promptBehavior = async (_s, _q) => {
-      await gate; // result produced during the detach gap → buffered.
+      await gate; // result produced during the detach gap → buffered. （結果は切り離し中の隙間で作られる → バッファされる）
       return { stopReason: 'end_turn' };
     };
 
@@ -2525,12 +2712,17 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 
     // Close s1 → detach-with-grace; release the prompt while detached so its
     // reply buffers as a deferred reply WITH anchorId=2.
+    //
+    // 日本語
+    // s1 を閉じる → 猶予付き切り離し。切り離し中にプロンプトを解放し、
+    // その返信を anchorId=2 付きの遅延返信としてバッファさせる。
     await s1.body?.cancel().catch(() => {});
     await waitUntil(() => bridge.subscribeSignals[0]?.aborted === true);
     openGate();
     await new Promise((r) => setTimeout(r, 50));
 
     // Reconnect carrying a cursor → replay in flight, the reply is DEFERRED.
+    // カーソル付きで再接続 → 再送中なので返信は「遅延」される。
     const s2 = await fetch(`${base}/acp`, {
       headers: {
         accept: 'text/event-stream',
@@ -2544,6 +2736,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 
     // Clean replay (no eviction): two id-bearing content frames straddling the
     // watermark, then replay_complete. The reply must release on id=2, NOT id=1.
+    //
+    // 日本語
+    // きれいな再送（追い出しなし）: ウォーターマークをまたぐ id 付きコンテンツフレームを 2 つ、
+    // その後 replay_complete。返信は id=1 ではなく id=2 で解放されなければならない。
     const q2 = bridge.queues.get('sess-1')!;
     q2.push({
       type: 'session_update',
@@ -2568,6 +2764,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     try {
       // Read past the reply through to the replay boundary so the ordering of
       // reply vs replay_complete is observable (the distinguishing assertion).
+      //
+      // 日本語
+      // 返信の先、再送境界まで読み進め、返信と replay_complete の順序を観測できるようにする（区別のための検証）。
       for (let i = 0; i < 12 && !order.includes('replay_complete'); i++) {
         const f = (await r2.next()) as {
           method?: string;
@@ -2587,6 +2786,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // Held through the pre-watermark content (c1), released ON the watermark
     // (c2) MID-replay, and BEFORE the replay boundary — the anchor, not the
     // replay_complete boundary, gated the release.
+    //
+    // 日本語
+    // ウォーターマーク前のコンテンツ（c1）の間は保留され、ウォーターマーク（c2）で再送途中に解放され、
+    // 再送境界より「前」に届く — 解放を制御したのは replay_complete 境界ではなくアンカー。
     expect(order).toContain('reply');
     expect(order).toContain('c1');
     expect(order).toContain('c2');
@@ -2606,7 +2809,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         accept: 'text/event-stream',
         'acp-connection-id': connId,
         'acp-session-id': 'sess-1',
-        'last-event-id': '9007199254740992', // MAX_SAFE_INTEGER + 1
+        'last-event-id': '9007199254740992', // MAX_SAFE_INTEGER + 1 （MAX_SAFE_INTEGER + 1。JS の数値で正確に表せない値なので無効扱いになるべき）
       },
     });
     await waitUntil(() => bridge.subscribeCalls.length >= 1);
@@ -2628,6 +2831,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       q.push({ type: 'permission_request', data: perm });
       // Simulate a ring replay re-delivering the SAME bridge request (a
       // reconnect whose Last-Event-ID precedes the still-pending permission).
+      //
+      // 日本語
+      // リング再送が「同じ」ブリッジ要求を再配信する状況を再現する
+      // （Last-Event-ID がまだ保留中の権限要求より前を指している再接続）。
       q.push({ type: 'permission_request', data: perm });
       await new Promise((r) => setTimeout(r, 50));
       return { stopReason: 'end_turn' };
@@ -2648,10 +2855,14 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(f1.method).toBe('session/request_permission');
     expect(f2.method).toBe('session/request_permission');
     // SAME outbound JSON-RPC id ⇒ one pending entry reused, not a 2nd orphan.
+    // 同じ送信側 JSON-RPC id ⇒ 保留エントリは 1 つを使い回し、2 つ目の孤児は作らない。
     expect(f1.id).toBe(f2.id);
     reader.close();
   });
 
+  // 【補足】権限要求（permission request）の往復: エージェントがツール実行の許可を求めると、
+  // デーモンはクライアントへ JSON-RPC の「サーバー → クライアント要求」（session/request_permission）を送り、
+  // クライアントは同じ id で JSON-RPC 応答を返す。その結果がブリッジ（respondToSessionPermission）へ渡る。
   it('permission request round-trips agent→client→agent', async () => {
     let resolvedWith: unknown;
     bridge.respondToSessionPermission = ((
@@ -2698,6 +2909,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       expect(reqFrame.method).toBe('session/request_permission');
       expect(reqFrame.params._meta['qwen'].requestId).toBe('perm-1');
       // Client answers with a JSON-RPC response echoing the issued id.
+      // クライアントは発行された id をそのまま返す JSON-RPC 応答で答える。
       await post(connId, {
         jsonrpc: '2.0',
         id: reqFrame.id,
@@ -2813,6 +3025,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         const ownerFrame = (await ownerReader.next()) as { id: string };
         // Outbound request ids are minted per connection: each copy has
         // its own.
+        //
+        // 日本語
+        // 送信側の要求 id は接続ごとに採番される: 各コピーは別々の id を持つ。
         const observerFrame = (await observerReader.next()) as { id: string };
         expect(observerFrame.id).not.toBe(ownerFrame.id);
         expect(owner.pending.size).toBe(1);
@@ -2844,6 +3059,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
               jsonrpc: '2.0',
               // A real observer answers its own copy; a co-owner may also
               // answer the owner's copy by its id.
+              //
+              // 日本語
+              // 本物のオブザーバーは自分のコピーに答える。共同所有者（co-owner）は
+              // 所有者のコピーにもその id で答えられる。
               id:
                 failure === 'observer RPC error'
                   ? observerFrame.id
@@ -2861,6 +3080,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
           // The vote resolves the approval and drops only the voter's own
           // copy; the owner's copy stays until the bridge reports it
           // resolved.
+          //
+          // 日本語
+          // 投票によって承認が解決し、投票者自身のコピーだけが削除される。
+          // 所有者のコピーは、ブリッジが解決済みと報告するまで残る。
           expect(vote).toHaveBeenCalledExactlyOnceWith(
             'sess-1',
             'workflow-approval',
@@ -2917,6 +3140,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   it('ends an origin-less background workflow approval on the holding connection RPC error', async () => {
     // A cron or runtime-goal turn has no originator, so its run's approval
     // carries none: the holder's error must still settle it.
+    //
+    // 日本語
+    // cron やランタイムゴールのターンには発信元（originator）が無いので、その実行の承認にも発信元が無い:
+    // それでも保持している接続のエラーで承認を決着させなければならない。
     const vote = vi
       .spyOn(bridge, 'respondToSessionPermission')
       .mockReturnValue(true);
@@ -3015,6 +3242,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       // The resolved entry must be removed so a duplicate vote on the same id
       // can't reach the bridge again — locks down the cross-connection cleanup
       // (dropResolvedPermission) that is the core of this PR.
+      //
+      // 日本語
+      // 解決済みのエントリは削除されなければならない。同じ id への重複投票がもう一度ブリッジへ届かないように
+      // — この PR の中核である接続をまたいだ後始末（dropResolvedPermission）を固定する。
       await post(voterConnId, {
         jsonrpc: '2.0',
         id: reqFrame.id,
@@ -3027,6 +3258,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     }
   });
 
+  // 【補足】session/permission メソッド: クライアントが「要求への JSON-RPC 応答」ではなく、
+  // 独立したメソッド呼び出しとして権限への投票を送る経路。別接続からも投票できる点が通常の応答と異なる。
   it('session/permission method resolves cross-connection for a co-owned session', async () => {
     let resolvedWith: unknown;
     let voteCount = 0;
@@ -3055,7 +3288,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const streamConnId = await initialize();
     await newSession(streamConnId);
     const voterConnId = await initialize();
-    await newSession(voterConnId, 100); // co-owns sess-1
+    await newSession(voterConnId, 100); // co-owns sess-1 （sess-1 を共同所有する）
     const sessStream = await openStream(streamConnId, 'sess-1');
     const sessReader = frameReader(sessStream);
     const voterConnStream = await openStream(voterConnId);
@@ -3067,8 +3300,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         method: 'session/prompt',
         params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: 'rm' }] },
       });
-      await sessReader.next(); // request_permission registers the entry on A
+      await sessReader.next(); // request_permission registers the entry on A （request_permission によって A 側にエントリが登録される）
       // Connection B (co-owner) votes via the session/permission method.
+      // 接続 B（共同所有者）が session/permission メソッドで投票する。
       await post(voterConnId, {
         jsonrpc: '2.0',
         id: 41,
@@ -3080,6 +3314,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         },
       });
       // Ack {} is delivered on B's connection stream.
+      // 確認応答 {} は B の接続ストリームに届く。
       const ack = (await voterReader.next()) as {
         id: number;
         result?: unknown;
@@ -3096,6 +3331,12 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       // would drop a still-needed co-owner request. A's entry therefore survives,
       // and a second vote still routes through to the bridge (rather than the
       // handler 404-ing on a wrongly-deleted entry).
+      //
+      // 日本語
+      // B には自分の保留エントリが無い（要求をストリームで受けたのは A だけ）ので、
+      // B の投票で A の兄弟エントリを消してはいけない — 合意（consensus）ポリシーの下では、
+      // まだ必要な共同所有者の要求を落とすことになる。したがって A のエントリは残り、
+      // 2 回目の投票もブリッジまで届く（誤って消されたエントリのせいでハンドラーが 404 を返すのではなく）。
       await post(voterConnId, {
         jsonrpc: '2.0',
         id: 42,
@@ -3154,7 +3395,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         method: 'session/prompt',
         params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: 'rm' }] },
       });
-      await sessReader.next(); // request_permission
+      await sessReader.next(); // request_permission （権限要求 request_permission のフレームを受信するまで待つ）
       await post(connId, {
         jsonrpc: '2.0',
         id: 44,
@@ -3164,6 +3405,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
           requestId: 'perm-ans',
           // Extra outcome sub-field (`force`) and top-level junk (`bogus`) must
           // be stripped; the AskUserQuestion `answers` map must be forwarded.
+          //
+          // 日本語
+          // outcome の余計なサブフィールド（`force`）とトップレベルのゴミ（`bogus`）は取り除かれ、
+          // AskUserQuestion の `answers` マップは転送されなければならない。
           outcome: { outcome: 'selected', optionId: 'allow', force: true },
           answers: { q1: 'a1', q2: 'a2' },
           bogus: 'nope',
@@ -3217,7 +3462,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         method: 'session/prompt',
         params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: 'rm' }] },
       });
-      await sessReader.next(); // request_permission
+      await sessReader.next(); // request_permission （権限要求 request_permission のフレームを受信するまで待つ）
       await post(connId, {
         jsonrpc: '2.0',
         id: 52,
@@ -3227,11 +3472,13 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
           requestId: 'perm-bad-ans',
           outcome: { outcome: 'selected', optionId: 'allow' },
           // Non-string value → not an object map of strings → dropped.
+          // 文字列でない値 → 「文字列のオブジェクトマップ」ではないので破棄される。
           answers: { q1: 42 },
         },
       });
       expect((await connReader.next()) as unknown).toMatchObject({ id: 52 });
       // The vote still lands, but the malformed answers are not forwarded.
+      // 投票自体は届くが、不正な answers は転送されない。
       expect(forwarded).toEqual({
         outcome: { outcome: 'selected', optionId: 'allow' },
       });
@@ -3274,6 +3521,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const sessReader = frameReader(sessStream);
     try {
       // Round 1: object _meta is preserved verbatim (nested shape survives).
+      // 1 回目: オブジェクトの _meta はそのまま保持される（入れ子の形も残る）。
       await post(connId, {
         jsonrpc: '2.0',
         id: 45,
@@ -3298,6 +3546,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         _meta: { qwen: { trace: 't1' } },
       });
       // Round 2: a non-object _meta (string) is dropped, not forwarded.
+      // 2 回目: オブジェクトでない _meta（文字列）は転送されず破棄される。
       await post(connId, {
         jsonrpc: '2.0',
         id: 47,
@@ -3336,6 +3585,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       calls.push({ requestId, resp });
       // First call (the vote) throws an unmapped error; the cancel fallback's
       // call (cancelled outcome) is allowed through.
+      //
+      // 日本語
+      // 1 回目の呼び出し（投票）は想定外のエラーを投げ、キャンセルフォールバックの呼び出し
+      // （cancelled の outcome）は通す。
       if (
         (resp as { outcome?: { outcome?: string } })?.outcome?.outcome !==
         'cancelled'
@@ -3370,7 +3623,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         method: 'session/prompt',
         params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: 'rm' }] },
       });
-      await sessReader.next(); // request_permission
+      await sessReader.next(); // request_permission （権限要求 request_permission のフレームを受信するまで待つ）
       await post(connId, {
         jsonrpc: '2.0',
         id: 50,
@@ -3386,10 +3639,14 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         error: { code: number };
       };
       // Unmapped error → generic INTERNAL_ERROR from the outer dispatcher catch.
+      // 想定外のエラー → 外側のディスパッチャーの catch で汎用 INTERNAL_ERROR になる。
       expect(frame.id).toBe(50);
       expect(frame.error.code).toBe(-32603);
       // The cancel fallback ran: the bridge saw a second call carrying the
       // cancelled outcome.
+      //
+      // 日本語
+      // キャンセルフォールバックが実行された: ブリッジは cancelled の outcome を持つ 2 回目の呼び出しを受けた。
       expect(
         calls.some(
           (c) =>
@@ -3578,6 +3835,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       expect(frame.error.message).toContain('`outcome` must be');
       // Carries the same { httpStatus: 400 } envelope as the handler's other
       // error paths, not a bare INVALID_PARAMS from the outer catch.
+      //
+      // 日本語
+      // ハンドラーの他のエラー経路と同じ { httpStatus: 400 } の封筒を持つ。外側 catch による素の INVALID_PARAMS ではない。
       expect(frame.error.data?.httpStatus).toBe(400);
     },
   );
@@ -3644,6 +3904,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 
   it('session/permission infers sessionId and retains the entry when the bridge rejects the vote', async () => {
     // The bridge mediator has nothing to resolve (already voted/cancelled).
+    // ブリッジの仲介役（mediator）には解決すべきものが無い（投票済み／キャンセル済み）。
     bridge.respondToSessionPermission = (() => false) as never;
     bridge.promptBehavior = async (_s, q) => {
       q.push({
@@ -3674,6 +3935,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       await sessReader.next();
       // No `sessionId` param: the handler must infer it from the pending
       // entry (the `sessionId === undefined` lookup branch).
+      //
+      // 日本語
+      // `sessionId` パラメータなし: ハンドラーは保留エントリから推測しなければならない
+      // （`sessionId === undefined` の検索分岐）。
       await post(connId, {
         jsonrpc: '2.0',
         id: 25,
@@ -3699,6 +3964,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       // requestId (still no sessionId) must therefore still resolve to the
       // entry and hit the bridge again (409), NOT fall through to the 404
       // "no pending permission request" path.
+      //
+      // 日本語
+      // 拒否された投票で保留エントリを消してはいけない。したがって同じ requestId（sessionId なし）での
+      // 再試行もエントリに解決され、もう一度ブリッジに届く（409）べきで、
+      // 404 の「保留中の権限要求なし」経路に落ちてはいけない。
       await post(connId, {
         jsonrpc: '2.0',
         id: 26,
@@ -3763,6 +4033,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       });
       await sessReader.next();
       // requestId belongs to sess-1, but the client claims sess-WRONG.
+      // requestId は sess-1 のものだが、クライアントは sess-WRONG だと主張している。
       await post(connId, {
         jsonrpc: '2.0',
         id: 31,
@@ -3786,6 +4057,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       expect(frame.error.data?.httpStatus).toBe(409);
       expect(frame.error.message).toContain('does not belong');
       // The mismatched vote must not have reached the bridge.
+      // 不一致の投票はブリッジに届いていてはいけない。
       expect(resolved).toEqual([]);
     } finally {
       connReader.close();
@@ -3822,6 +4094,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // unknown/stale requestId must still resolve to 404 (which DaemonClient/
     // REST translate to `false`) rather than falling through to the bridge and
     // surfacing its `false` as a thrown 409.
+    //
+    // 日本語
+    // 回帰テスト: スコープ付きルートでは sessionId が常に指定されるので、未知／古い requestId は
+    // やはり 404（DaemonClient/REST はこれを `false` に変換する）にならなければならない。
+    // ブリッジまで落ちて、その `false` が 409 として投げられてはいけない。
     const connId = await initialize();
     await newSession(connId);
     const connStream = await openStream(connId);
@@ -3883,7 +4160,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         method: 'session/prompt',
         params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: 'rm' }] },
       });
-      await sessReader.next(); // request_permission
+      await sessReader.next(); // request_permission （権限要求 request_permission のフレームを受信するまで待つ）
       await post(connId, {
         jsonrpc: '2.0',
         id: 34,
@@ -3953,7 +4230,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         method: 'session/prompt',
         params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: 'rm' }] },
       });
-      await sessReader.next(); // request_permission
+      await sessReader.next(); // request_permission （権限要求 request_permission のフレームを受信するまで待つ）
       await post(connId, {
         jsonrpc: '2.0',
         id: 36,
@@ -4042,7 +4319,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         method: 'session/prompt',
         params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: 'rm' }] },
       });
-      await sessReader.next(); // request_permission
+      await sessReader.next(); // request_permission （権限要求 request_permission のフレームを受信するまで待つ）
       await post(connId, {
         jsonrpc: '2.0',
         id: 38,
@@ -4097,6 +4374,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       });
       // Wait for the request_permission frame so the pending entry is
       // registered on the owner connection before the unowned vote arrives.
+      //
+      // 日本語
+      // request_permission フレームを待ち、所有していない接続からの投票が届く前に、
+      // 所有者の接続に保留エントリが登録されているようにする。
       await ownerReader.next();
       await post(voterConnId, {
         jsonrpc: '2.0',
@@ -4427,6 +4708,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(frame.result.ok).toBe(true);
   });
 
+  // 【補足】ここからは session/list と一括アーカイブ（_qwen/sessions/archive・unarchive）のテスト。
+  // 一覧は REST API と同じ形のサマリーを返すこと、複数接続で共有されるディスク走査（scan）が
+  // 片方の切断で巻き添えにならないことなどを確認する。
   it('session/list returns REST-compatible session summary fields', async () => {
     bridge.workspaceSessions = [
       {
@@ -4623,6 +4907,14 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // answering from a rejected promise. Watch `lookup()` for the
     // single-flight join so the DELETE never lands before the second waiter
     // is attached.
+    //
+    // 日本語
+    // 走査（scan）は待機者の数が 0 になった瞬間にキャンセルされ、要求は `lookup()` に到達して
+    // 初めて待機者になる。両方の要求を POST してローダーを待つだけでは、「1 つ目」が合流したことしか証明できない:
+    // 負荷の高いランナーでは、下の DELETE が 1 つ目の接続を壊した時点で 2 つ目がまだパラメータ解決中のことがあり、
+    // すると待機者数が 0 に落ち、共有走査が中断され、2 つ目の要求は reject 済みの Promise から答えることになる。
+    // `lookup()` を監視して single-flight（同時実行の 1 本化）への合流を確認し、
+    // 2 つ目の待機者が付く前に DELETE が届かないようにする。
     const lookupStatuses: PersistedSessionListCacheStatus[] = [];
     const originalLookup = PersistedSessionListCache.prototype.lookup;
     const lookupSpy = vi
@@ -4840,6 +5132,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   it('session stream for an unowned session → 403', async () => {
     const connId = await initialize();
     // No session/new → connection does not own 'sess-1'.
+    // session/new をしていない → 接続は 'sess-1' を所有していない。
     const res = await openStream(connId, 'sess-1');
     expect(res.status).toBe(403);
   });
@@ -4865,6 +5158,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   it('Acp-Session-Id header that disagrees with params.sessionId → INVALID_PARAMS', async () => {
     // Cross-check fires before ownership, so no session/new needed (and
     // skipping it keeps a buffered session/new reply off the conn stream).
+    //
+    // 日本語
+    // クロスチェック（ヘッダーとパラメータの照合）は所有権チェックより先に行われるので session/new は不要
+    // （省くことで、バッファされた session/new 返信が接続ストリームに混ざらない）。
     const connId = await initialize();
     const connStream = await openStream(connId);
     const got = takeFrames(connStream, 1);
@@ -4908,9 +5205,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(frame.id).toBe(20);
     expect(frame.result.replayed).toBe(true);
     // Ownership was granted, so the session stream is now allowed.
+    // 所有権が付与されたので、セッションストリームが許可されるようになった。
     const sess = await openStream(connId, 'loaded-1');
     expect(sess.status).toBe(200);
-    await sess.body?.cancel(); // release the long-lived SSE socket
+    await sess.body?.cancel(); // release the long-lived SSE socket （長寿命の SSE ソケットを解放する）
   });
 
   it('session/fork owns the restored v1 branch', async () => {
@@ -5130,6 +5428,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     }
   });
 
+  // 【補足】ここからは session/load / session/resume（保存済みセッションの復元）のテスト群。
+  // 初回アタッチ時の履歴再送（initial replay）、承認モードの引き継ぎ、アーカイブとの競合、
+  // 大文字小文字が混在するセッション ID の正規化などを検証する。
   it('session/load reports partial replay status under qwen _meta', async () => {
     bridge.generatedUi = { version: 1, enabled: true };
     bridge.loadState = {
@@ -5435,10 +5736,15 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // One reply frame per session/load; await each BEFORE opening the
     // session stream — the GET must not race conn.ownSession() or the
     // handler 403s and subscribeEvents never fires.
+    //
+    // 日本語
+    // session/load ごとに返信フレームが 1 つ。セッションストリームを開く「前」にそれぞれを待つ
+    // — GET が conn.ownSession() と競合すると、ハンドラーが 403 を返し subscribeEvents が呼ばれない。
     const replies = frameReader(connStream);
     await new Promise((r) => setTimeout(r, 50));
 
     // Healthy snapshot: no operator breadcrumb.
+    // 健全なスナップショット: 運用者向けの breadcrumb（手がかりログ）は出ない。
     bridge.replaySnapshot = makeSnapshot('deg-0', false);
     await post(connId, {
       jsonrpc: '2.0',
@@ -5453,6 +5759,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(degradedLine(stdioMocks.writeStderrLine.mock.calls)).toBe(false);
 
     // Degraded snapshot (DAEMON-008): breadcrumb names the session.
+    // 劣化したスナップショット（DAEMON-008）: breadcrumb にセッション名が出る。
     bridge.replaySnapshot = makeSnapshot('deg-1', true);
     await post(connId, {
       jsonrpc: '2.0',
@@ -5861,6 +6168,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         // assertSessionLoadable — the request spelling would miss the
         // archived uppercase file on a case-sensitive filesystem and skip
         // this error entirely.
+        //
+        // 日本語
+        // リゾルバーが採用したストレージ上の綴りが assertSessionLoadable に届かなければならない
+        // — 要求時の綴りでは、大文字小文字を区別するファイルシステム上でアーカイブ済みの大文字ファイルを見つけられず、
+        // このエラー自体がスキップされてしまう。
         expect(frame.error.data?.errorKind).toBe('session_archived');
       });
     },
@@ -5892,6 +6204,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         }>;
         // Loads read the active copy (CLI resume parity): a session left in
         // both states by a crashed archive stays loadable over ACP.
+        //
+        // 日本語
+        // load はアクティブなコピーを読む（CLI の resume と同じ挙動）: アーカイブ処理がクラッシュして
+        // 両方の状態に残ったセッションも、ACP 経由でロードできるままにする。
         expect(frame.id).toBe(212);
         expect(frame.error).toBeUndefined();
         expect(frame.result).toEqual(expect.any(Object));
@@ -6011,6 +6327,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         // A restored sub-session carries its parent only on disk; the bridge
         // creates the live entry without it, so the dispatcher must recover it
         // from the transcript and pass it to load/resume.
+        //
+        // 日本語
+        // 復元されたサブセッションは親情報をディスク上にしか持たない。ブリッジはそれ無しで
+        // ライブエントリを作るので、ディスパッチャーがトランスクリプトから親を取り戻し、load/resume に渡す必要がある。
         await writeStoredSession(sessionId, 'active', parentId);
 
         let loadParent: unknown = 'unset';
@@ -6147,6 +6467,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         // Generic (non-isolated) restore keeps loading legacy
         // reserved-source transcripts; only the isolated Conversations
         // surface hides them (parity with the REST restore handler).
+        //
+        // 日本語
+        // 汎用の（分離されていない）復元では、旧来の予約済みソースのトランスクリプトも読み込み続ける。
+        // それを隠すのは分離された Conversations 画面だけ（REST の復元ハンドラーと同じ挙動）。
         expect(await reader.next()).toMatchObject({
           id: 218,
           result: expect.any(Object),
@@ -6209,6 +6533,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
           // Generic (non-isolated) restore keeps loading legacy
           // reserved-source transcripts; only the isolated Conversations
           // surface hides them (parity with the REST restore handler).
+          //
+          // 日本語
+          // 汎用の（分離されていない）復元では、旧来の予約済みソースのトランスクリプトも読み込み続ける。
+          // それを隠すのは分離された Conversations 画面だけ（REST の復元ハンドラーと同じ挙動）。
           expect(await reader.next()).toMatchObject({
             id: 219,
             result: expect.any(Object),
@@ -6319,6 +6647,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
           // canonicalizes lock keys, so holding the request spelling
           // alone contends with the raw-spelled exclusive batch locks
           // (pinned in session-archive.test.ts).
+          //
+          // 日本語
+          // REST の復元ハンドラーと同じ挙動: コーディネーターはロックキーを正規化するので、
+          // 要求時の綴りだけでロックを取ると、生の綴りで取られた排他バッチロックと競合する
+          // （session-archive.test.ts で固定済み）。
           expect(runSharedMany).toHaveBeenCalledWith(
             [sessionId],
             expect.any(Function),
@@ -6613,6 +6946,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       );
       // The private directory follows the live entry, so it is keyed on the
       // canonical id even though storage keeps the mixed-case spelling.
+      //
+      // 日本語
+      // プライベートディレクトリはライブエントリに従うので、ストレージが大文字小文字混在の綴りを保っていても
+      // 正規化された id をキーにする。
       expect(materializeConversationDirectory).toHaveBeenCalledWith(sessionId);
       expect(materializeConversationDirectory).not.toHaveBeenCalledWith(
         storageSessionId,
@@ -6700,6 +7037,12 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // reply (and broadcast) the FULL persisted history from the sidecar —
     // the `SessionMetadataUpdate.prs` contract is "full binding list after
     // the update", not just this daemon lifetime's bindings.
+    //
+    // 日本語
+    // デーモンの再起動／close／アーカイブ復元では、ブリッジのエントリがメモリ上の空の PR リストで作り直される。
+    // その後 ACP で新しい PR を紐付けると、サイドカー（sidecar）ファイルに永続化された「全履歴」を返信（とブロードキャスト）
+    // しなければならない — `SessionMetadataUpdate.prs` の契約は「更新後の紐付けリスト全体」であって、
+    // このデーモン起動中の紐付けだけではない。
     const sessionId = '550e8400-e29b-41d4-a716-446655440137';
     const runtimeBaseDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-acp-pr-metadata-'),
@@ -6756,6 +7099,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         'active',
       );
       // History persisted before the "restart"; the bridge entry is fresh.
+      // 「再起動」前に永続化された履歴。ブリッジのエントリは新品。
       await upsertSessionPr(sidecarPath, {
         number: 9100,
         url: 'https://github.com/o/r/pull/9100',
@@ -6806,6 +7150,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         | undefined;
       // The reply echoes the persisted state: the dispatch persistence arm
       // must carry `state` into the sidecar write, not drop it.
+      //
+      // 日本語
+      // 返信は永続化された状態をそのまま返す: dispatch の永続化処理は `state` を
+      // サイドカーへの書き込みに含めなければならず、落としてはいけない。
       expect(reply?.result?.prs).toEqual([
         { number: 9100, url: 'https://github.com/o/r/pull/9100' },
         {
@@ -6817,6 +7165,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       ]);
       // The entry must be re-hydrated from the sidecar BEFORE the mutation
       // so the `session_metadata_updated` event payload is complete too.
+      //
+      // 日本語
+      // エントリは更新の「前」にサイドカーから再ハイドレートされなければならない。
+      // そうすれば `session_metadata_updated` イベントのペイロードも完全になる。
       expect(bridge.metadataCallLog).toEqual(['seed', 'update', 'set']);
       expect(bridge.seedSessionPrsCalls).toHaveLength(1);
       expect(bridge.seedSessionPrsCalls[0]?.sessionId).toBe(sessionId);
@@ -6827,6 +7179,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       // authoritative persisted list — the bridge merge caps positionally
       // while the sidecar caps by provenance authority, and the two
       // diverge past the list limit.
+      //
+      // 日本語
+      // upsert の後、dispatch はライブエントリを権威ある永続化リストに合わせ直す
+      // — ブリッジのマージは位置で上限を切り、サイドカーは出所の権威で上限を切るので、
+      // リストの上限を超えると両者が食い違う。
       expect(bridge.setSessionPrsCalls).toHaveLength(1);
       expect(bridge.setSessionPrsCalls[0]?.sessionId).toBe(sessionId);
       expect(
@@ -6849,6 +7206,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // upsert failed after the bridge already recorded the binding. The
     // reply contract is the AUTHORITATIVE persisted list (what the REST
     // routes echo), not this-daemon memory.
+    //
+    // 日本語
+    // ブリッジが紐付けを記録した後に以前の upsert が失敗していると、メモリ上のリストがサイドカーと
+    // 食い違うことがある。返信の契約は「権威ある永続化リスト」（REST ルートが返すもの）であり、
+    // このデーモンのメモリではない。
     const sessionId = '550e8400-e29b-41d4-a716-446655440138';
     const runtimeBaseDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-acp-pr-disagree-'),
@@ -6909,6 +7271,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         url: 'https://github.com/o/r/pull/9100',
       });
       // This-daemon memory holds a binding whose persistence failed earlier.
+      // このデーモンのメモリには、以前に永続化が失敗した紐付けが残っている。
       bridge.metadataPrsBySession.set(sessionId, [
         { number: 9999, url: 'https://github.com/o/r/pull/9999' },
       ]);
@@ -7159,6 +7522,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       expect(revision()).toBeGreaterThan(v4);
 
       // A group delete that reports `deleted: false` changes nothing.
+      // `deleted: false` を報告したグループ削除は何も変えない。
       const v5 = revision();
       await post(connId, {
         jsonrpc: '2.0',
@@ -7384,6 +7748,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const connId = await initialize();
     const connStream = await openStream(connId);
     // 2 frames: the session/new reply (establishes ownership), then close.
+    // フレーム 2 つ: session/new の返信（所有権を確立）と、その後の close。
     const got = takeFrames(connStream, 2);
     await new Promise((r) => setTimeout(r, 50));
     await post(connId, {
@@ -7462,6 +7827,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   it('malformed permission response still releases the bridge (cancel fallback)', async () => {
     const votes: Array<{ outcome?: { outcome?: string } }> = [];
     // Emulate the real bridge: throw on a vote with no `outcome`.
+    // 本物のブリッジを真似る: `outcome` の無い投票では例外を投げる。
     bridge.respondToSessionPermission = ((
       _s: string,
       _r: string,
@@ -7499,6 +7865,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const [reqFrame] = (await got) as Array<{ id: string }>;
     // Client answers with a malformed result (no outcome) → bridge throws →
     // fallback must still cancel so the mediator is released.
+    //
+    // 日本語
+    // クライアントが不正な result（outcome なし）で答える → ブリッジが例外 →
+    // それでもフォールバックがキャンセルして仲介役（mediator）を解放しなければならない。
+    // 【補足】解放しないと、エージェント側は権限の返答を永遠に待ち続け、ターンが止まったままになる。
     await post(connId, { jsonrpc: '2.0', id: reqFrame.id, result: {} });
     await new Promise((r) => setTimeout(r, 50));
     expect(votes).toContainEqual({ outcome: { outcome: 'cancelled' } });
@@ -7532,7 +7903,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const streamConnId = await initialize();
     await newSession(streamConnId);
     const voterConnId = await initialize();
-    await newSession(voterConnId, 100); // co-owns sess-1
+    await newSession(voterConnId, 100); // co-owns sess-1 （sess-1 を共同所有する）
     const sessStream = await openStream(streamConnId, 'sess-1');
     const got = takeFrames(sessStream, 1);
     await new Promise((r) => setTimeout(r, 50));
@@ -7547,6 +7918,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // path with a malformed result. parsePermissionResponse — added for this
     // path so co-owners can't bypass the whitelist — throws, and the cancel
     // fallback must still release the mediator.
+    //
+    // 日本語
+    // 接続 B（共同所有者）が、接続 A の要求に旧来の経路で不正な result を返す。
+    // parsePermissionResponse（共同所有者がホワイトリストを迂回できないよう、この経路に追加されたもの）が
+    // 例外を投げ、キャンセルフォールバックが仲介役を解放しなければならない。
     await post(voterConnId, { jsonrpc: '2.0', id: reqFrame.id, result: {} });
     await new Promise((r) => setTimeout(r, 50));
     expect(votes).toContainEqual({ outcome: { outcome: 'cancelled' } });
@@ -7567,7 +7943,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const connId = await initialize();
     await newSession(connId);
     const sessStream = await openStream(connId, 'sess-1');
-    const drain = takeFrames(sessStream, 2); // both prompt results
+    const drain = takeFrames(sessStream, 2); // both prompt results （両方のプロンプトの結果）
     await new Promise((r) => setTimeout(r, 50));
     await post(connId, {
       jsonrpc: '2.0',
@@ -7596,6 +7972,12 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // (loop ends fast) from "zombie" (only our timeout ends it); record which
     // happened — a boolean holds on every lane, while elapsed time on the
     // shared pool is placement noise.
+    //
+    // 日本語
+    // 保証すべきは、サーバーがストリームを「閉じる」こと（ハートビートを永遠に送り続けるゾンビではない）。
+    // 3 秒の安全用 abort で「サーバーが閉じた」（ループがすぐ終わる）と「ゾンビ」（こちらのタイムアウトでしか終わらない）
+    // を区別し、どちらが起きたかを記録する — 真偽値ならどのレーンでも成り立つが、
+    // 共有プール上の経過時間は配置次第のノイズにすぎない。
     const ac = new AbortController();
     let safetyAbortFired = false;
     const timer = setTimeout(() => {
@@ -7606,15 +7988,21 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     try {
       for await (const _f of readSse(sessStream, ac.signal)) {
         // drain
+        // 読み捨てる
       }
     } finally {
       clearTimeout(timer);
       ac.abort();
     }
     // A zombie stream ends only via the safety abort; the close must not.
+    // ゾンビストリームは安全用 abort でしか終わらない。close はそうであってはならない。
     expect(safetyAbortFired).toBe(false);
     // Server-initiated close arrives well under the 3s safety timeout; the
     // elapsed bound only means something off the shared pool.
+    //
+    // 日本語
+    // サーバーからの close は 3 秒の安全タイムアウトより十分早く届く。
+    // 経過時間の上限は、共有プール以外で実行したときだけ意味を持つ。
     expectWithinLatencyBudget(Date.now() - start, 1500);
   });
 
@@ -7645,6 +8033,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const sessStream = await openStream(connId, 'sess-1');
     await new Promise((r) => setTimeout(r, 50));
     // Subprocess ends cleanly → bridge event iterator returns done.
+    // サブプロセスが正常終了 → ブリッジのイベントイテレーターが done を返す。
     bridge.queues.get('sess-1')?.end();
     const ac = new AbortController();
     let safetyAbortFired = false;
@@ -7656,12 +8045,14 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     try {
       for await (const _f of readSse(sessStream, ac.signal)) {
         // drain
+        // 読み捨てる
       }
     } finally {
       clearTimeout(timer);
       ac.abort();
     }
     // A zombie stream ends only via the safety abort; the close must not.
+    // ゾンビストリームは安全用 abort でしか終わらない。close はそうであってはならない。
     expect(safetyAbortFired).toBe(false);
     expectWithinLatencyBudget(Date.now() - start, 1500);
   });
@@ -7694,11 +8085,20 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // newer stream is already the session's current one (install-before-close
     // + identity-guarded onClose). (Attaching s2 before dropping s1 avoids a
     // test-only race between s1.close and s2.attach under full-suite load.)
+    //
+    // 日本語
+    // 再接続: 「新しい」ストリームを用意して先にアタッチさせ、その後古い方を切る。これにより検証対象の
+    // 不変条件を決定的に通す — すでに新しいストリームがセッションの現行ストリームなので、
+    // 古い（もう無効な）ストリームの close でプロンプトを中断してはいけない
+    // （close 前に新しい方を設置 + 識別子で守られた onClose）。
+    // （s1 を切る前に s2 をアタッチするのは、全体実行の負荷下で s1.close と s2.attach が競合する
+    // テスト都合のレースを避けるため。）
     const s2 = await openStream(connId, 'sess-1');
     await new Promise((r) => setTimeout(r, 40));
     await s1.body?.cancel();
     await new Promise((r) => setTimeout(r, 40));
     // The prompt must survive the reconnect.
+    // プロンプトは再接続を生き延びなければならない。
     expect(promptSignal?.aborted).toBe(false);
     await s2.body?.cancel();
   });
@@ -7706,6 +8106,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   it('prompt response is delivered even if the session closes mid-flight', async () => {
     // Prompt resolves only after we close the session — exercises the
     // binding-gone fallback (reply must ride the connection stream).
+    //
+    // 日本語
+    // プロンプトはセッションを閉じた後に初めて解決する — 紐付けが消えた場合のフォールバック
+    // （返信は接続ストリームに載せる）を通す。
     let release: () => void = () => {};
     bridge.promptBehavior = async (_s, _q) => {
       await new Promise<void>((r) => (release = r));
@@ -7717,6 +8121,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const sessStream = await openStream(connId, 'sess-1');
     // The helper already delivered the session/new ownership grant. This
     // stream carries the close ack and fallback prompt reply.
+    //
+    // 日本語
+    // ヘルパーがすでに session/new の所有権付与を届けている。このストリームは
+    // close の確認応答と、フォールバックしたプロンプト返信を運ぶ。
     const connFrames = takeFrames(connStream, 2);
     await new Promise((r) => setTimeout(r, 50));
     await post(connId, {
@@ -7727,6 +8135,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
     await new Promise((r) => setTimeout(r, 30));
     // Close the session while the prompt is still in flight, then let it resolve.
+    // プロンプト実行中にセッションを閉じ、その後プロンプトを解決させる。
     await post(connId, {
       jsonrpc: '2.0',
       id: 91,
@@ -7738,6 +8147,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const frames = (await connFrames) as Array<{ id: number }>;
     // The prompt's id-90 response must appear (on the conn stream, since the
     // session binding is gone) — not silently dropped.
+    //
+    // 日本語
+    // プロンプトの id-90 応答が（セッションの紐付けが消えているので接続ストリームに）届かなければならない
+    // — 黙って捨てられてはいけない。
     expect(frames.map((f) => f.id)).toContain(90);
     await sessStream.body?.cancel();
   });
@@ -7833,6 +8246,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(bridge.lastApprovalMode).toBeUndefined();
   });
 
+  // 【補足】ここからは session/new のパラメータ（旧来の model/approval mode、起動時の選択、
+  // 呼び出し側指定の sessionId）と、起動が失敗したときの記録のロールバックを検証するテスト群。
   it('session/new forwards legacy model and approval mode, returning the created identity', async () => {
     const spawn = vi.spyOn(bridge, 'spawnOrAttach');
     const connId = await initialize();
@@ -8030,6 +8445,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(frame.error).toMatchObject({
       // A rejected selection is caller input, not a daemon fault; the
       // REST-equivalent status travels in data.httpStatus.
+      //
+      // 日本語
+      // 拒否された選択は呼び出し側の入力の問題であり、デーモンの障害ではない。
+      // REST 相当のステータスは data.httpStatus に入れて運ぶ。
       code: -32602,
       data: { errorKind: 'startup_config_rejected', httpStatus: 422 },
     });
@@ -8039,6 +8458,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const sessionId = '550e8400-e29b-41d4-a716-446655440005';
     // The spawn persists its recording before the selection is rejected
     // and the bridge closes the live session.
+    //
+    // 日本語
+    // 起動（spawn）は選択が拒否される前に記録を永続化し、その後ブリッジがライブセッションを閉じる。
     vi.spyOn(bridge, 'spawnOrAttach').mockImplementationOnce(async () => {
       await writeStoredSession(sessionId);
       throw new SessionStartupConfigError(
@@ -8084,6 +8506,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // No `_meta['qwen-code/sessionId']`: only the rejection's own
     // `sessionId` can name the recording the spawn persisted before the
     // selection was rejected.
+    //
+    // 日本語
+    // `_meta['qwen-code/sessionId']` が無い: 選択が拒否される前に spawn が永続化した記録を
+    // 特定できるのは、拒否エラー自身が持つ `sessionId` だけ。
     const spawnedId = '550e8400-e29b-41d4-a716-446655440098';
     vi.spyOn(bridge, 'spawnOrAttach').mockImplementationOnce(async () => {
       await writeStoredSession(spawnedId);
@@ -8120,6 +8546,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const sessionId = '550e8400-e29b-41d4-a716-446655440097';
     // The session reads as live only after the spawn attempt — reporting it
     // earlier would trip the admission's live-conflict before the spawn.
+    //
+    // 日本語
+    // セッションは spawn を試みた後で初めてライブに見える — それより前に報告すると、
+    // spawn の前にアドミッション（受け入れ判定）のライブ競合チェックに引っかかってしまう。
     let spawned = false;
     vi.spyOn(bridge, 'spawnOrAttach').mockImplementationOnce(async () => {
       spawned = true;
@@ -8132,6 +8562,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
     // The orphan kill is refused (the session stays live), so the rollback
     // removes nothing — the refusal must still leave a diagnostic.
+    //
+    // 日本語
+    // 孤児の kill は拒否される（セッションはライブのまま）ので、ロールバックは何も消さない
+    // — それでも拒否は診断ログを残さなければならない。
     vi.spyOn(bridge, 'killSession').mockResolvedValue(false);
     const realGetSummary = bridge.getSessionSummary.bind(bridge);
     bridge.getSessionSummary = (id: string) => {
@@ -8173,6 +8607,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 
     // The rollback was refused, so the id stays occupied: a retry of the
     // same id conflicts with the still-live session instead of attaching.
+    //
+    // 日本語
+    // ロールバックが拒否されたので id は使用中のまま: 同じ id での再試行は、
+    // アタッチするのではなく、まだライブのセッションと競合しなければならない。
     await post(connId, {
       jsonrpc: '2.0',
       id: 451,
@@ -8222,6 +8660,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 
     // The recording survives, so a corrected retry of the same id still
     // answers the persisted-admission conflict instead of attaching.
+    //
+    // 日本語
+    // 記録は残るので、同じ id で修正して再試行しても、アタッチではなく
+    // 永続化済みアドミッションの競合を返さなければならない。
     await post(connId, {
       jsonrpc: '2.0',
       id: 448,
@@ -8245,17 +8687,22 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   it('session/new always uses thread scope (ACP standard compliance)', async () => {
     // ACP standard: session/new MUST create a new isolated session.
     // sessionScope param is ignored; bridge always gets 'thread'.
+    //
+    // 日本語
+    // ACP 標準: session/new は新しい独立したセッションを作らなければならない（MUST）。
+    // sessionScope パラメータは無視され、ブリッジには常に 'thread' が渡る。
     const connId = await initialize();
     await post(connId, {
       jsonrpc: '2.0',
       id: 43,
       method: 'session/new',
-      params: { sessionScope: 'single' }, // ignored
+      params: { sessionScope: 'single' }, // ignored （無視される）
     });
     await new Promise((r) => setTimeout(r, 30));
     expect(bridge.lastSpawnScope).toBe('thread');
 
     // Even 'bogus' is ignored (not rejected) — param is simply not read
+    // 'bogus' でさえ無視される（拒否されない）— パラメータは単に読まれない。
     const c2 = await initialize();
     await post(c2, {
       jsonrpc: '2.0',
@@ -8460,7 +8907,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       throw new Error('session already gone');
     };
     const connId = await initialize();
-    await newSession(connId); // creates + owns sess-1
+    await newSession(connId); // creates + owns sess-1 （sess-1 を作成して所有する）
     await new Promise((r) => setTimeout(r, 30));
     await post(connId, {
       jsonrpc: '2.0',
@@ -8469,8 +8916,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       params: { sessionId: 'sess-1' },
     });
     await new Promise((r) => setTimeout(r, 50));
-    expect(bridge.closedSessions).toContain('sess-1'); // bridge was called (then threw)
+    expect(bridge.closedSessions).toContain('sess-1'); // bridge was called (then threw) （ブリッジは呼ばれた（その後例外を投げた））
     // Local teardown ran in `finally` despite the throw → session unowned now.
+    // ブリッジが例外を投げても `finally` でローカルの後始末は実行された → セッションは所有されていない状態。
     const after = await openStream(connId, 'sess-1');
     expect(after.status).toBe(403);
   });
@@ -8504,6 +8952,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     await stillOwned.body?.cancel().catch(() => {});
   });
 
+  // 【補足】接続数の上限に達したら initialize が 503 になることを確認する（リソース枯渇対策）。
   it('connection cap → 503 on initialize', async () => {
     const app2 = express();
     app2.use(express.json());
@@ -8617,12 +9066,12 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       method: 'session/new',
       params: {},
     });
-    await new Promise((r) => setTimeout(r, 30)); // spawnOrAttach now awaiting the gate
+    await new Promise((r) => setTimeout(r, 30)); // spawnOrAttach now awaiting the gate （spawnOrAttach がゲートを待っている状態）
     await fetch(`${base}/acp`, {
       method: 'DELETE',
       headers: { 'acp-connection-id': connId },
     });
-    release(); // spawn resolves AFTER destroy
+    release(); // spawn resolves AFTER destroy （spawn は DELETE の「後」に解決する）
     await vi.waitFor(() => {
       expect(bridge.killed).toContain(sessionId);
       expect(removeSession).toHaveBeenCalledWith(
@@ -8638,7 +9087,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   it('session/load orphan (attached:false) → killSession, not detach', async () => {
     let release: () => void = () => {};
     bridge.gate = new Promise<void>((r) => (release = r));
-    bridge.loadAttached = false; // restore SPAWNED from disk → must be killed
+    bridge.loadAttached = false; // restore SPAWNED from disk → must be killed （ディスクから新規起動（SPAWNED）して復元した → kill されなければならない）
     const connId = await initialize();
     await post(connId, {
       jsonrpc: '2.0',
@@ -8847,6 +9296,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // The pre-write status must differ from the post-write grant result on
     // the asserted fields, so the reply below can only be satisfied by the
     // grant result — not by the dispatcher echoing the pre-write status.
+    //
+    // 日本語
+    // 書き込み前のステータスは、検証するフィールドについて書き込み後の付与結果と異なっていなければならない。
+    // そうすれば、下の返信は付与結果でしか満たせず、ディスパッチャーが書き込み前のステータスを
+    // そのまま返しただけでは通らない。
     const trustSpy = vi
       .spyOn(fakeWorkspace, 'getWorkspaceTrustStatus')
       .mockResolvedValueOnce({
@@ -8859,6 +9313,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       });
     // A real grant notifies the trust monitor, whose reconcile closes this
     // generation before the reply is built, so the spy closes it too.
+    //
+    // 日本語
+    // 本物の付与は信頼モニター（trust monitor）に通知し、その再調整（reconcile）が返信を組み立てる前に
+    // この世代を閉じるので、スパイも同様に閉じる。
     const generationGuard = createWorkspaceGenerationGuard();
     const grant = fakeWorkspace.grantWorkspaceTrust.bind(fakeWorkspace);
     const grantSpy = vi
@@ -9485,6 +9943,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       expect.arrayContaining(['stream_error', 'client_evicted']),
     );
     // (takeFrames already locked + aborted `sess`; afterEach force-closes.)
+    // （takeFrames がすでに `sess` をロックして abort しており、afterEach が強制的に閉じる。）
   });
 
   it('filters config_option_update through the same routable option allowlist', async () => {
@@ -9531,6 +9990,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // `_meta.availableSkillDetails`, but the /acp surface must keep
     // delivering it untouched — desktop clients parse the skill bodies
     // for display/editing.
+    //
+    // 日本語
+    // SSE の秘匿化（redaction）テストの対になるもの: SDK/ブラウザー向けの経路は
+    // `_meta.availableSkillDetails` を取り除くが、/acp 経路はそのまま届け続けなければならない
+    // — デスクトップクライアントは表示・編集のためにスキル本文をパースする。
     const connId = await initialize();
     await newSession(connId);
     const sess = await openStream(connId, 'sess-1');
@@ -9591,6 +10055,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const reader = frameReader(connStream);
     await new Promise((r) => setTimeout(r, 50));
     // close is now in flight (awaiting closeGate) → sess-1 is "closing".
+    // close が実行中（closeGate を待機中）になった → sess-1 は「closing」状態。
     void post(connId, {
       jsonrpc: '2.0',
       id: 300,
@@ -9608,6 +10073,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // session/new reply rode the delivery stream newSession opened, and a
     // replayed duplicate of it may or may not precede the reject. Read
     // until the reject lands instead of counting frames.
+    //
+    // 日本語
+    // このストリームが受け取るべきフレームは load の拒否だけ — session/new の返信は
+    // newSession が開いた配信ストリームに載っており、その重複再送が拒否より前に来るかどうかは不定。
+    // フレーム数を数えるのではなく、拒否が届くまで読む。
     let loadReply:
       | { id: number; error?: { code: number; message: string } }
       | undefined;
@@ -9622,7 +10092,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       }
     }
     // Transient server-side race → INTERNAL_ERROR (-32603), not INVALID_PARAMS.
-    expect(loadReply?.error?.code).toBe(-32603); // "being closed; retry"
+    // サーバー側の一時的なレース → INVALID_PARAMS ではなく INTERNAL_ERROR（-32603）。
+    expect(loadReply?.error?.code).toBe(-32603); // "being closed; retry" （「close 中なので再試行して」）
     expect(loadReply?.error?.message).toContain('being closed');
     releaseClose();
   });
@@ -9631,11 +10102,18 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // The archive coordinator now covers the whole load/restore await, so a
     // same-id close that starts during load is rejected before it can mark the
     // session closing or tear down the just-restored binding.
+    //
+    // 日本語
+    // アーカイブコーディネーターが load/restore の await 全体をカバーするようになったので、
+    // load 中に始まった同じ id の close は、セッションを closing にしたり、復元直後の紐付けを
+    // 壊したりする前に拒否される。
     let releaseLoad: () => void = () => {};
     const connId = await initialize();
-    await newSession(connId); // own sess-1 so session/close passes requireOwned
+    await newSession(connId); // own sess-1 so session/close passes requireOwned （sess-1 を所有し、session/close が requireOwned を通るようにする）
     // Arm the gates only AFTER ownership is established — otherwise newSession's
     // own spawnOrAttach would block on bridge.gate and never grant ownership.
+    // （訳）所有権が確立した「後」にゲートを仕掛ける — さもないと newSession 自身の
+    // spawnOrAttach が bridge.gate で止まり、所有権が付与されなくなる。
     bridge.gate = new Promise<void>((r) => (releaseLoad = r));
     const connStream = await openStream(connId);
     const reader = frameReader(connStream);
@@ -9645,6 +10123,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     let loadReply: { id: number; result?: { replayed?: boolean } } | undefined;
     try {
       // Load goes in-flight (awaits bridge.gate); pre-await closingSessions empty.
+      // load が実行中になる（bridge.gate を待つ）。await 前の closingSessions は空。
       void post(connId, {
         jsonrpc: '2.0',
         id: 340,
@@ -9657,6 +10136,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         frameTimeoutMs,
       );
       // Close starts DURING the load and is rejected by the archive gate.
+      // load 中に close が始まり、アーカイブゲートで拒否される。
       void post(connId, {
         jsonrpc: '2.0',
         id: 341,
@@ -9707,6 +10187,12 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // entry so connection teardown's abandonPendingForSession can retry the
     // cancel (otherwise the bridge mediator is stuck forever). Retention is
     // observable as a SECOND cancel attempt during teardown.
+    //
+    // 日本語
+    // コア R14 の不変条件: 投票と直後のキャンセルの両方が「not found」以外のエラーを投げた場合、
+    // resolveClientResponse は保留エントリを「保持」しなければならない。そうすれば接続の後始末で
+    // abandonPendingForSession がキャンセルを再試行できる（さもないとブリッジの仲介役が永遠に詰まる）。
+    // 保持されたことは、後始末中の「2 回目の」キャンセル試行として観測できる。
     const calls: unknown[] = [];
     bridge.respondToSessionPermission = ((
       _s: string,
@@ -9714,7 +10200,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       resp: unknown,
     ) => {
       calls.push(resp);
-      throw new Error('mediator unavailable'); // vote AND every cancel fail
+      throw new Error('mediator unavailable'); // vote AND every cancel fail （投票もすべてのキャンセルも失敗する）
     }) as never;
     bridge.promptBehavior = async (_s, q) => {
       q.push({
@@ -9743,6 +10229,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       });
       const reqFrame = (await reader.next()) as { id: string };
       // Vote → respondToSessionPermission throws → immediate cancel ALSO throws.
+      // 投票 → respondToSessionPermission が例外 → 直後のキャンセルも例外。
       await post(connId, {
         jsonrpc: '2.0',
         id: reqFrame.id,
@@ -9755,6 +10242,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       );
       // Teardown retries the cancel. This only happens if the entry was
       // retained after the immediate cancel failed.
+      //
+      // 日本語
+      // 後始末がキャンセルを再試行する。これは、直後のキャンセル失敗後もエントリが保持されていた場合にのみ起きる。
       await fetch(`${base}/acp`, {
         method: 'DELETE',
         headers: { 'acp-connection-id': connId },
@@ -9771,6 +10261,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       // 1 vote + ≥2 cancels (immediate fail + teardown retry). If the entry
       // were dropped unconditionally after the failed immediate cancel, there
       // would be exactly ONE cancel — so ≥2 is the retention invariant.
+      //
+      // 日本語
+      // 投票 1 回 + キャンセル 2 回以上（直後の失敗 + 後始末での再試行）。直後のキャンセル失敗後に
+      // エントリを無条件で捨てていたら、キャンセルはちょうど 1 回になる — だから 2 回以上が保持の不変条件。
       expect(cancels.length).toBeGreaterThanOrEqual(2);
       expect(calls.length).toBeGreaterThanOrEqual(3);
     } finally {
@@ -9814,6 +10308,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
     const [reqFrame] = (await got) as Array<{ id: string }>;
     // Client answers with a JSON-RPC ERROR (not result) → treated as cancel.
+    // クライアントが JSON-RPC の（result ではなく）ERROR で答える → キャンセルとして扱われる。
     await post(connId, {
       jsonrpc: '2.0',
       id: reqFrame.id,
@@ -9844,7 +10339,12 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   });
 
   // ── Wave 1+2: new _qwen/* method tests ──────────────────────────
+  // ── Wave 1+2: 新しい _qwen/* メソッドのテスト ──
+  // 【補足】_qwen/ で始まるメソッドは ACP 標準外の Qwen Code 独自拡張。以下のネストした describe で、
+  // プロトコル準拠・セッション系・ワークスペース系・認証・メモリ・ファイル操作の各拡張を順に検証する。
 
+  // 【補足】HTTP レベルの準拠チェック: Content-Type・バッチ要求・Accept ヘッダー・接続 ID 欠落を
+  // それぞれ適切な HTTP ステータス（415/501/406/400）で拒否することを確認する。
   describe('protocol compliance', () => {
     it('POST non-JSON Content-Type → 415', async () => {
       const res = await fetch(`${base}/acp`, {
@@ -9889,6 +10389,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
   });
 
+  // 【補足】_qwen/session/* 拡張（要約 recap、タスク一覧、コンテキスト、シェル、LSP など）が
+  // ブリッジまで届き、結果が接続ストリームで返ることを確認する。
   describe('session extension methods', () => {
     it('_qwen/session/recap returns recap', async () => {
       const connId = await initialize();
@@ -10532,6 +11034,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         action: 'retry',
         context: { clientId: 'client-1', fromLoopback: true },
         // A control action carries no start input, whatever the caller sends.
+        // 制御アクションは、呼び出し側が何を送っても開始用の入力を持たない。
         input: undefined,
       });
     });
@@ -10650,6 +11153,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       // Exactly the five replies this stream carries: session/new plus the
       // four extension calls above — the session_update push rides the
       // session stream, not this one.
+      //
+      // 日本語
+      // このストリームが運ぶ返信はちょうど 5 つ: session/new と上の 4 つの拡張呼び出し
+      // — session_update のプッシュはこちらではなくセッションストリームに載る。
       const frames = await takeFrames(await streamRes, 5);
       const byId = new Map(
         frames
@@ -10689,6 +11196,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       ]);
       // The untrusted-workspace gate fail-closes the read path too: the
       // includeWorkflows opt-in must not reach the child.
+      //
+      // 日本語
+      // 信頼されていないワークスペースのゲートは読み取り経路でも安全側に倒す（fail-closed）:
+      // includeWorkflows のオプトインを子プロセスに届けてはいけない。
       expect(bridge.lastSessionTasksOptions).toEqual({
         includeWorkflows: false,
       });
@@ -11278,6 +11789,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
   });
 
+  // 【補足】_qwen/workspace/* 拡張（MCP、権限、信頼、セッション整理、ワークツリーなど）のテスト。
+  // ワークスペースのランタイム世代（generation）が閉じていたら再試行可能なエラーを返すことなども確認する。
   describe('workspace methods', () => {
     it('maps a closed runtime generation to a retryable RPC error', async () => {
       const generationGuard = createWorkspaceGenerationGuard();
@@ -11821,6 +12334,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         const reader = frameReader(await streamRes);
 
         // Tag the session with a color and no named group.
+        // グループ名なしで、色だけのタグをセッションに付ける。
         await post(connId, {
           jsonrpc: '2.0',
           id: 82,
@@ -11834,6 +12348,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         // A color tag is its own sidebar bucket, so the session is not
         // "ungrouped" even though it belongs to no named group. The server
         // filter must agree with that taxonomy for REST/ACP consumers.
+        //
+        // 日本語
+        // 色タグはサイドバー上で独自のまとまり（bucket）になるので、名前付きグループに属していなくても
+        // そのセッションは「未グループ」ではない。サーバー側のフィルターも REST/ACP の利用者に対して
+        // この分類と一致しなければならない。
         await post(connId, {
           jsonrpc: '2.0',
           id: 83,
@@ -11879,6 +12398,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         // An SDK/API consumer can set both groupId and color in one update —
         // the core store keeps both. The sidebar gives color precedence, so the
         // named-group filter must not surface this session under the group.
+        //
+        // 日本語
+        // SDK/API の利用者は 1 回の更新で groupId と color の両方を設定できる — コアのストアは両方を保持する。
+        // サイドバーは色を優先するので、名前付きグループのフィルターでこのセッションを出してはいけない。
         await post(connId, {
           jsonrpc: '2.0',
           id: 85,
@@ -12010,6 +12533,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         const sessions = frames[0].result.sessions;
         // Only the child of the requested parent surfaces — not the parent
         // itself and not the sibling under a different parent.
+        //
+        // 日本語
+        // 指定した親の子だけが出てくる — 親自身も、別の親の下にある兄弟も出てこない。
         expect(sessions.map((s) => s.sessionId)).toEqual([childOfParent]);
         expect(sessions[0]!.parentSessionId).toBe(parentId);
       });
@@ -12266,6 +12792,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         );
         // A directory at the sidecar path makes unlinkSync fail on every
         // platform (EISDIR / EPERM), even under root or Windows.
+        //
+        // 日本語
+        // サイドカーのパスにディレクトリを置くと、どのプラットフォームでも unlinkSync が失敗する
+        // （EISDIR / EPERM）。root 実行や Windows でも同様。
         await fs.mkdir(sidecarPath);
 
         try {
@@ -12493,6 +13023,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
   });
 
+  // 【補足】_qwen/workspace/auth/*（デバイスフロー認証など）のテスト。認証レジストリが無い構成では
+  // 空の状態を返す／開始を拒否することを確認する。
   describe('auth methods', () => {
     it('_qwen/workspace/auth/status returns empty when no registry', async () => {
       const connId = await initialize();
@@ -12525,6 +13057,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
   });
 
+  // 【補足】_qwen/workspace/memory/*（remember/forget など長期メモリ）のテスト。
+  // remember は非表示のバックグラウンドタスクとしてキューに入り、ポーリングで完了を確認する。
   describe('memory methods', () => {
     it('_qwen/workspace/memory/remember queues and polls hidden tasks', async () => {
       const connId = await initialize();
@@ -12625,6 +13159,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         // The dispatcher's `...(rawScope ? { scope: rawScope } : {})` is the
         // only thing carrying the caller's scope into the destructive lane;
         // until now no test over the wire drove either direction of it.
+        //
+        // 日本語
+        // ディスパッチャーの `...(rawScope ? { scope: rawScope } : {})` だけが、呼び出し側のスコープを
+        // 破壊的な処理レーンに運ぶ。これまで、通信路越しにどちらの分岐も動かすテストが無かった。
         expect(scoped.result.scope).toBe('project');
 
         await post(connId, {
@@ -12642,6 +13180,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         // A `scope: undefined` reaching the bridge reads as a requested scope
         // to anything checking for the key, so the omitted arm is asserted
         // strictly rather than by value.
+        //
+        // 日本語
+        // `scope: undefined` がブリッジに届くと、キーの有無を見るコードからは「スコープが指定された」と読まれてしまう。
+        // そのため省略側の分岐は値ではなく厳密に（toStrictEqual で）検証する。
         expect(bridge.workspaceMemoryForgetCalls).toStrictEqual([
           { query: 'stale project note', scope: 'project' },
           { query: 'anything' },
@@ -12819,6 +13361,8 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
   });
 
+  // 【補足】_qwen/file/*（ファイルの読み書き・検索など）のテスト。fsFactory（ワークスペースのファイルシステム）が
+  // 無ければ 503 相当で拒否し、あれば makeFileFsFactory/makeGlobFsFactory の偽物を通して動くことを確認する。
   describe('file methods', () => {
     it('_qwen/file/read rejects without fsFactory (503-equivalent)', async () => {
       const connId = await initialize();
@@ -13255,6 +13799,13 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 });
 
 // ── WebSocket transport security tests ────────────────────────────────
+// ── WebSocket トランスポートのセキュリティテスト ──
+// 【補足】同じ /acp エンドポイントを WebSocket で使う場合のセキュリティ境界を検証する describe。
+// - Host 許可リスト（DNS リバインディング対策）と Origin チェック（CSWSH: クロスサイト WebSocket ハイジャック対策）
+// - Bearer トークン認証（Authorization ヘッダー、またはブラウザー向けに Sec-WebSocket-Protocol 経由）
+// - ローカル制御用リスナー（LAN 側、ペアリングトークン）とデスクトップ中継資格情報の制限
+// - maxPayload（巨大メッセージ）、initialize のタイムアウト、メッセージの直列化、レート制限
+// startServer() のオプションで token・allowedOrigins・checkRate などを変えてサーバーを起動する。
 describe('ACP WebSocket transport security', () => {
   let server: Server;
   let lanServer: Server | undefined;
@@ -13274,6 +13825,10 @@ describe('ACP WebSocket transport security', () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 
+  // 【補足】WebSocket テスト用のサーバー起動ヘルパー。mountAcpHttp() に認証系オプションを渡し、
+  // handle.attachServer() で HTTP サーバーの 'upgrade' イベント（WebSocket ハンドシェイク）を処理させる。
+  // localControlToken を指定すると、LAN 用のローカル制御リスナーをもう 1 つ起動する。
+  // reportedLocalPort/RemoteAddress はソケットの値を偽装し、ポート・接続元に依存する分岐を試すためのもの。
   function startServer(
     opts: {
       token?: string;
@@ -13346,6 +13901,7 @@ describe('ACP WebSocket transport security', () => {
             },
           ],
         }),
+        // 【補足】checkRate の型がテスト用の簡易シグネチャと一致しないため any で渡している。
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         checkRate: opts.checkRate as any,
         clientMcpOverWs: opts.desktopRelaySessionId !== undefined,
@@ -13454,6 +14010,10 @@ describe('ACP WebSocket transport security', () => {
 
   // Raw bytes keep dot-only selectors intact instead of normalizing them away
   // during URL parsing. This is a fixture, not an HTTP client URL factory.
+  //
+  // 日本語
+  // 生のバイト列を使うのは、ドットだけのセレクター（例: /./）を URL パース時に正規化で消されないようにするため。
+  // これはテスト用の仕込み（fixture）であり、HTTP クライアントの URL 生成器ではない。
   async function rawTerminalUpgrade(
     requestPath: string,
     authority = `127.0.0.1:${port}`,
@@ -13520,6 +14080,7 @@ describe('ACP WebSocket transport security', () => {
     });
   }
 
+  // 【補足】WebSocket で JSON-RPC を送り、次に届いたメッセージを応答として返すヘルパー。
   function sendRpc(ws: WebSocket, msg: unknown): Promise<unknown> {
     return new Promise((resolve) => {
       ws.once('message', (data) => resolve(JSON.parse(data.toString())));
@@ -13539,6 +14100,7 @@ describe('ACP WebSocket transport security', () => {
   }
 
   // ── Host allowlist ──────────────────────────────────────────────────
+  // ── Host 許可リスト ──
   it('rejects a primary desktop relay credential on the local-control listener', async () => {
     await startServer({
       token: 'runtime-token',
@@ -13649,6 +14211,7 @@ describe('ACP WebSocket transport security', () => {
     await startServer();
     const result = await wsConnectRaw('127.0.0.1', undefined);
     // The Host header will be 127.0.0.1:PORT which is in the allowlist
+    // Host ヘッダーは 127.0.0.1:PORT になり、これは許可リストに含まれている。
     expect(result.code).toBe(101);
   });
 
@@ -13706,6 +14269,7 @@ describe('ACP WebSocket transport security', () => {
   );
 
   // ── CSWSH origin check ─────────────────────────────────────────────
+  // ── CSWSH（クロスサイト WebSocket ハイジャック）の Origin チェック ──
   it.each([
     ['http://qwen.test:4170', 'device-token', 101],
     ['http://qwen.test:4170', 'wrong', 401],
@@ -13733,6 +14297,10 @@ describe('ACP WebSocket transport security', () => {
     ['[fd00::1]:4170', 'http://[fd00::2]:4170', 403],
     // RFC 7230 §5.4: a browser omits the scheme-default port from Origin;
     // only the URL-parse normalization matches `Host: qwen.test:80` to it.
+    //
+    // 日本語
+    // RFC 7230 §5.4: ブラウザーはスキームの既定ポートを Origin から省く。
+    // `Host: qwen.test:80` とそれを一致させられるのは URL パースによる正規化だけ。
     ['qwen.test:80', 'http://qwen.test', 101],
     ['qwen.test:4170', 'http://qwen.test', 403],
   ])(
@@ -13756,6 +14324,11 @@ describe('ACP WebSocket transport security', () => {
     // listener is loopback, so a rebound Host/Origin pair must fail the
     // loopback allowlist even with a valid device credential — the bind must
     // not classify as an authenticated remote one.
+    //
+    // 日本語
+    // `127.1` は Node が 127.0.0.1 として bind する inet_aton の短縮形: リスナーはループバックなので、
+    // リバインドされた Host/Origin の組は、有効なデバイス資格情報があってもループバック許可リストで弾かれなければならない
+    // — この bind を「認証済みのリモート bind」と分類してはいけない。
     await startServer({
       hostname: '127.1',
       token: 'runtime-token',
@@ -13777,6 +14350,11 @@ describe('ACP WebSocket transport security', () => {
     // the upgrade carries no credential at all, so the rebound Host/Origin
     // pair must fail the loopback Host allowlist rather than pass an
     // "Origin agrees with Host" check.
+    //
+    // 日本語
+    // トークンなしのデーモンは決して「認証済みのリモート bind」と分類されない:
+    // アップグレード要求は資格情報を何も持たないので、リバインドされた Host/Origin の組は
+    // 「Origin が Host と一致する」チェックで通るのではなく、ループバックの Host 許可リストで弾かれなければならない。
     await startServer({ hostname: '0.0.0.0' });
     const rebound = await wsConnectRaw('127.0.0.1', 'http://evil.test:4170', {
       Host: 'evil.test:4170',
@@ -14265,6 +14843,7 @@ describe('ACP WebSocket transport security', () => {
   });
 
   // ── Bearer token auth ──────────────────────────────────────────────
+  // ── Bearer トークン認証 ──
   it('rejects WS upgrade without token when token is configured', async () => {
     await startServer({ token: 'secret-token-123' });
     const result = await wsConnectRaw('127.0.0.1');
@@ -14303,11 +14882,21 @@ describe('ACP WebSocket transport security', () => {
   // Browsers can't set an Authorization header on a WebSocket, so the token
   // rides in a `qwen-bearer.<base64url(token)>` subprotocol that the upgrade
   // listener decodes (extractUpgradeBearer). Matches the web-shell encoder.
+  //
+  // 日本語
+  // ── Sec-WebSocket-Protocol 経由の Bearer トークン（ブラウザークライアント向け） ──
+  // ブラウザーは WebSocket に Authorization ヘッダーを付けられないので、トークンは
+  // `qwen-bearer.<base64url(token)>` というサブプロトコルに載せ、アップグレード処理側
+  // （extractUpgradeBearer）がデコードする。web-shell 側のエンコーダーと一致させている。
   function bearerProto(token: string): string {
     return `qwen-bearer.${Buffer.from(token).toString('base64url')}`;
   }
   // Non-secret marker the web-shell offers alongside the bearer subprotocol so
   // the daemon can select it (never the secret) and the handshake completes.
+  //
+  // 日本語
+  // web-shell が bearer サブプロトコルと一緒に提示する「秘密でない目印」。デーモンがこれを選択することで
+  // （秘密そのものは決して選択しない）ハンドシェイクが完了する。
   const WS_AUTH_SUBPROTOCOL = 'qwen-ws';
 
   it('accepts the pairing token and advertised Origin only on the LAN listener', async () => {
@@ -14383,6 +14972,11 @@ describe('ACP WebSocket transport security', () => {
     // The detach must be SELECTIVE: a client on the primary listener (the
     // operator's own loopback Web Shell / desktop session) stays connected
     // while only the LAN (phone) sockets are cut.
+    //
+    // 日本語
+    // 切断は「選択的」でなければならない: プライマリリスナー上のクライアント
+    // （運用者自身のループバック Web Shell／デスクトップセッション）は接続を保ち、
+    // LAN（スマートフォン）側のソケットだけが切られる。
     const primary = await wsConnect();
     expect(primary.readyState).toBe(WebSocket.OPEN);
 
@@ -14455,6 +15049,7 @@ describe('ACP WebSocket transport security', () => {
     ]);
     expect(result.code).toBe(101);
     // The daemon selects the non-secret marker, never the bearer value.
+    // デーモンが選ぶのは秘密でない目印であり、bearer の値は決して選ばない。
     expect(result.protocol).toBe(WS_AUTH_SUBPROTOCOL);
     expect(result.protocol).not.toContain('qwen-bearer.');
   });
@@ -14482,6 +15077,10 @@ describe('ACP WebSocket transport security', () => {
     await startServer({ token: 'secret-token-123' });
     // `----` is a valid subprotocol token but decodes to garbage bytes (not the
     // token) — exercises the non-throwing decode + constant-time mismatch path.
+    //
+    // 日本語
+    // `----` はサブプロトコルのトークンとしては有効だが、デコードすると（トークンではない）ゴミのバイト列になる
+    // — 例外を投げないデコードと、定数時間比較（constant-time）での不一致経路を通す。
     const result = await wsConnectWithSubprotocols([
       WS_AUTH_SUBPROTOCOL,
       'qwen-bearer.----',
@@ -14499,6 +15098,7 @@ describe('ACP WebSocket transport security', () => {
   });
 
   // ── maxPayload ─────────────────────────────────────────────────────
+  // ── maxPayload（受信メッセージの最大サイズ） ──
   it('closes WS on oversized frame (>10MB)', async () => {
     await startServer();
     const ws = await wsConnect();
@@ -14510,12 +15110,14 @@ describe('ACP WebSocket transport security', () => {
       ws.send('x'.repeat(10 * 1024 * 1024 + 1));
     } catch {
       // ws may throw synchronously for oversized payloads
+      // ws は巨大なペイロードに対して同期的に例外を投げることがある
     }
     const code = await closed;
-    expect(code).toBe(1009); // 1009 = message too big
+    expect(code).toBe(1009); // 1009 = message too big （1009 = メッセージが大きすぎる）
   });
 
   // ── Initialize timeout ─────────────────────────────────────────────
+  // ── initialize のタイムアウト（接続後に initialize が来なければ切断する） ──
   it('requires initialize as first message', async () => {
     await startServer();
     const ws = await wsConnect();
@@ -14530,10 +15132,12 @@ describe('ACP WebSocket transport security', () => {
   });
 
   // ── Message serialization ──────────────────────────────────────────
+  // ── メッセージの直列化 ──
   it('serializes concurrent WS messages (no race)', async () => {
     await startServer();
     const ws = await wsConnect();
     // Initialize first
+    // まず initialize
     const initReply = await sendRpc(ws, {
       jsonrpc: '2.0',
       id: 1,
@@ -14542,6 +15146,7 @@ describe('ACP WebSocket transport security', () => {
     });
     expect(initReply).toMatchObject({ result: { protocolVersion: 1 } });
     // Send two messages rapidly — both should succeed without race
+    // 2 つのメッセージを立て続けに送る — 競合なく両方成功するべき
     const replies: unknown[] = [];
     const done = new Promise<void>((resolve) => {
       ws.on('message', (data) => {
@@ -14572,6 +15177,7 @@ describe('ACP WebSocket transport security', () => {
   });
 
   // ── Rate limiter ───────────────────────────────────────────────────
+  // ── レート制限 ──
   it('enforces rate limits on WS messages', async () => {
     let callCount = 0;
     await startServer({
@@ -14588,6 +15194,7 @@ describe('ACP WebSocket transport security', () => {
       params: {},
     });
     // First two post-init messages should pass
+    // initialize 後の最初の 2 メッセージは通るべき
     const r1 = await sendRpc(ws, {
       jsonrpc: '2.0',
       id: 2,
@@ -14603,6 +15210,7 @@ describe('ACP WebSocket transport security', () => {
     });
     expect(r2).toMatchObject({ id: 3 });
     // Third should be rate-limited
+    // 3 つ目はレート制限されるべき
     const r3 = await sendRpc(ws, {
       jsonrpc: '2.0',
       id: 4,

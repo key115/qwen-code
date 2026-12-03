@@ -5,6 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: harness 版 Core の中心クラス `Config`（./config.ts）の単体テスト。
+// `Config` は 1 セッション分の「設定＋実行時状態の入れ物」で、モデル選択・権限モード・ツール登録・
+// MCP 初期化・スキル/フック/出力スタイルの再読み込み・自動メモリ設定などを束ねている。
+// Java で言えば DI コンテナとセッションスコープの Bean を兼ねたような巨大クラスなので、テストも
+// 機能ごとの describe に分かれている（例: 'initialize'、'refreshAuth'、'createToolRegistry'、
+// 'setPermissionMode with folder trust'、'CLI model validation' など）。
+// 繰り返し出てくる検証テーマ:
+//   1. セッション分離 … 同一プロセス内に複数 Config（＝複数セッション）があっても状態が混ざらないこと
+//   2. 起動順序 … MCP 待ち・スキル探索・メモリ読み込みが正しい順序/並行性で進むこと
+//   3. 「次の会話リセットまで反映しない」系の遅延適用（出力スタイル、スキルスナップショット等）
+// 重い依存（ファイルシステム、ツール群、Resource 層、イベントバス等）はファイル先頭の vi.mock で差し替えている。
+// 【補足】テスト名・コメントの一部は中国語で書かれているため、該当箇所には日本語の説明を併記している。
 import {
   attachTestPermission,
   setTestSessionPermission,
@@ -28,6 +40,9 @@ import type { CacheSafeQuerySnapshot } from '../core/cache-safe-query-snapshot.j
 import { getReplaceDescription } from '../tools/definitions/tool-prompts/edit.js';
 import { getWriteFileDescription } from '../tools/definitions/tool-prompts/write-file.js';
 
+// 【補足】組み込みプラグイン（builtin plugins）を初期化し、Config に渡すための
+// `builtinPlugins` / `builtinPluginsInitialization` の組を返すテスト用ヘルパー。
+// `isSettingSourceAllowed` 等は常に許可・何もしない実装にして、プラグイン側の判定がテスト結果に影響しないようにしている。
 async function prepareBuiltinPlugins(
   mode: 'interactive' | 'headless' = 'headless',
   context: Partial<BuiltinPluginContext> = {},
@@ -95,6 +110,8 @@ import {
   CODE_MODE_FEATURE_ENV,
   CODE_MODE_FEATURE_GATE,
 } from '../config-service/features/codeMode.js';
+// 【補足】`vi.hoisted()` で作った値は `vi.mock()` のファクトリ（import より先に実行される）から参照できる。
+// ここでは設定サービス（QCS: リモート設定）の取得関数をモックにして、テストごとに返す値を差し替えられるようにする。
 const configSourceMocks = vi.hoisted(() => ({
   getConfigValue: vi.fn(),
   initializeConfigService: vi.fn(async () => {}),
@@ -108,6 +125,8 @@ vi.mock('../config-service/index.js', () => ({
   ensureConfigReadyForRequest: configSourceMocks.ensureConfigReadyForRequest,
 }));
 
+// 【補足】QCS（リモート設定）クライアントの差し替え用ヘルパー。null を渡すと「何も設定されていない」状態に戻す。
+// afterEach で毎回 null に戻しているので、テスト間で設定値が漏れない。
 function setConfigClient(
   client: { getValue(namespace: string, key: string): unknown } | null,
 ): void {
@@ -171,6 +190,9 @@ const DEFAULT_MODEL_AUTO = 'auto';
 const PREVIEW_MODEL_AUTO = 'auto';
 const originalBashPtyToolsEnv = process.env[ENV_ENABLE_BASH_PTY_TOOLS];
 
+// 【補足】Resource 層（スキル・エージェント・出力スタイルの読み込み担当、@qwen-code/resource）のモックが使う共有状態。
+// テストはここの配列（projectSkills 等）を書き換えたり、listeners を直接呼び出したりして
+// 「ディスク上のスキルが変わった」状況を擬似的に作る。afterEach でリセットされる。
 const resourceManagerMockState = vi.hoisted(() => ({
   outputStyles: [] as Array<
     import('../prompts/outputStyles/types.js').OutputStyleConfig
@@ -213,6 +235,8 @@ const resourceManagerMockState = vi.hoisted(() => ({
   ),
 }));
 
+// 【補足】fs をモックして、存在確認・stat・realpath が常に「ディレクトリとして存在する」と返すようにする。
+// Config のコンストラクタがターゲットディレクトリを検証するため、実在しないパス（/path/to/target 等）でも構築できるようにする目的。
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
   return {
@@ -226,12 +250,14 @@ vi.mock('fs', async (importOriginal) => {
 });
 
 // Mock dependencies that might be called during Config construction or createServerConfig
+// Config の構築や createServerConfig の途中で呼ばれる可能性がある依存をモックする。
+// 【補足】ToolRegistry（ツール登録簿）は空実装にし、テストではどのツールが登録されたかを registerTool の呼び出しで確認する。
 vi.mock('../tools/tool-registry', () => {
   const ToolRegistryMock = vi.fn();
   ToolRegistryMock.prototype.registerTool = vi.fn();
   ToolRegistryMock.prototype.unregisterTool = vi.fn();
   ToolRegistryMock.prototype.sortTools = vi.fn();
-  ToolRegistryMock.prototype.getAllTools = vi.fn(() => []); // Mock methods if needed
+  ToolRegistryMock.prototype.getAllTools = vi.fn(() => []); // Mock methods if needed （必要に応じてメソッドもモックする）
   ToolRegistryMock.prototype.getTool = vi.fn();
   ToolRegistryMock.prototype.getKnownTool = vi.fn();
   ToolRegistryMock.prototype.getAllToolNames = vi.fn(() => []);
@@ -240,6 +266,7 @@ vi.mock('../tools/tool-registry', () => {
   return { ToolRegistry: ToolRegistryMock };
 });
 
+// 【補足】セッション単位の MCP（Model Context Protocol）サーバー管理クラスのモック。実際に MCP サーバーへは接続しない。
 vi.mock('../mcp/sessionMcpManager/index.js', () => ({
   SessionMcpManager: vi.fn().mockImplementation(() => ({
     initialize: vi.fn(),
@@ -252,6 +279,14 @@ vi.mock('../mcp/sessionMcpManager/index.js', () => ({
 // Config tests exercise startup ordering, not filesystem discovery. Keep the
 // resource facade synchronous here so real directory I/O/watch startup cannot
 // distort the MCP/skills scheduling assertions.
+//
+// 日本語
+// Config のテストが見たいのは起動の順序であって、ファイルシステム上の探索ではない。
+// そのため Resource のファサード（facade）はここで同期的なモックにして、実ディレクトリの I/O やファイル監視（watch）の
+// 起動が MCP/スキルのスケジューリングに関する検証を乱さないようにする。
+// 【補足】`importOriginal` で本物のモジュールを読み込み、ProjectResource / UserResource / ResourceService だけを差し替える。
+// `ready` / `watcherReady` は Promise で、「初期読み込み完了」「ファイル監視開始完了」を表す。
+// reloadSkills は notify:false でなければ登録済みリスナーへ変更通知を配る（本物の通知フローの再現）。
 vi.mock('@qwen-code/resource', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/resource')>();
@@ -422,6 +457,8 @@ vi.mock('@qwen-code/resource', async (importOriginal) => {
   };
 });
 
+// 【補足】「プロジェクトの .qwen/skills/<name> にスキルが現れた」という Resource 変更通知を、
+// 登録済みリスナー全員に配信するテスト用ヘルパー。ファイル監視（watcher）から通知が来た状況の再現に使う。
 async function publishMockSkillResourceChange(
   name: string,
   events?: ReadonlyArray<
@@ -451,6 +488,7 @@ async function publishMockSkillResourceChange(
 }
 
 // Mock individual tools if their constructors are complex or have side effects
+// （訳）コンストラクタが複雑だったり副作用（side effect）があるツールは個別にモックする。
 vi.mock('../tools/ls');
 vi.mock('../tools/read-file');
 vi.mock('../tools/ripGrep.js', () => ({
@@ -465,6 +503,7 @@ vi.mock('../tools/read-many-files');
 
 vi.mock('../services/fileDiscoveryService.js');
 
+// 【補足】サブエージェント定義の登録簿（AgentRegistry）のモック。初期化は即座に完了し、定義は空。
 vi.mock('../agents/registry/agentRegistry.js', () => {
   const AgentRegistryMock = vi.fn();
   AgentRegistryMock.prototype.initialize = vi.fn().mockResolvedValue(undefined);
@@ -479,6 +518,8 @@ vi.mock('../agents/subagent-tool.js', () => ({
   AgentTool: vi.fn(),
 }));
 
+// 【補足】コアのイベントバス（coreEvents）のモック。モデル変更・権限モード変更などの通知が
+// 「emit されたか」をテストで確認するために、各 emit* を vi.fn() にしている。
 const mockCoreEvents = vi.hoisted(() => ({
   emit: vi.fn(),
   emitFeedback: vi.fn(),
@@ -505,6 +546,8 @@ vi.mock('../utils/events.js', async (importOriginal) => {
   };
 });
 
+// 【補足】メモリ（QWEN.md 等のコンテキストファイル）を管理する MemoryContextManager のモック。
+// 実ファイルを読まず、常に空文字を返す。
 vi.mock('../context/memoryContextManager.js', () => ({
   MemoryContextManager: vi.fn().mockImplementation(() => ({
     refresh: vi.fn().mockResolvedValue(undefined),
@@ -520,10 +563,13 @@ vi.mock('../context/memoryContextManager.js', () => ({
 import { tokenLimit } from '../core/tokenLimits.js';
 import { MemoryContextManager } from '../context/memoryContextManager.js';
 
+// 【補足】モデルごとのトークン上限（コンテキストウィンドウ）を返す tokenLimit をモック化し、テストごとに値を指定できるようにする。
 vi.mock('../core/tokenLimits.js', () => ({
   tokenLimit: vi.fn(),
 }));
 
+// 【補足】全テスト共通の後片付け。フェイクタイマー解除、モック呼び出し履歴のクリア、
+// 環境変数・QCS クライアント・Resource モック状態を初期値に戻して、テスト間の干渉を防ぐ。
 afterEach(() => {
   vi.useRealTimers();
   vi.clearAllMocks();
@@ -550,6 +596,12 @@ afterEach(() => {
 /**
  * A permission object that actually remembers its mode, so a test can assert
  * what a mode transition did rather than what was written into a context.
+ *
+ * 日本語
+ * 自分のモードを実際に記憶する権限（permission）オブジェクト。これにより、テストは
+ * 「コンテキストに何が書き込まれたか」ではなく「モード遷移が実際に何をしたか」を検証できる。
+ * 【補足】allow/deny/ask のルールを渡すと getRules() でそのまま返す簡易スタブ。
+ * `as unknown as ...` は TypeScript の二段キャスト（Java の強制キャストに近い）で、型を無理やり合わせている。
  */
 const makePermissionStub = (
   rules: {
@@ -575,6 +627,9 @@ const makePermissionStub = (
   } as unknown as NonNullable<Config['permission']>;
 };
 
+// 【補足】メインのテストスイート。Config 単体の振る舞い（コンストラクタ引数の反映、セッション分離、
+// initialize() の起動順序、モデル/認証、ツール登録など）を広く検証する。
+// baseParams は最小限のコンストラクタ引数で、各テストは `{ ...baseParams, 変更点 }`（スプレッド構文）で必要な項目だけ上書きする。
 describe('Server Config (config.ts)', () => {
   const MODEL = DEFAULT_MODEL;
   const TARGET_DIR = '/path/to/target';
@@ -596,7 +651,10 @@ describe('Server Config (config.ts)', () => {
     model: MODEL,
   };
 
+  // 【補足】「transport manager のデフォルト組み立て」。ModelTransportManager は通信プロトコル
+  // （OpenAI Chat Completions / OpenAI Responses / Anthropic Messages）ごとの送信実装を引くための登録簿。
   describe('transport manager 缺省装配', () => {
+    // 【補足】引数を省略した場合、3 種類の汎用プロトコルが自動登録され、同じ Config 内では同一インスタンスが再利用されることを確認する。
     it('省略入参时提供三种通用协议，实例供本 Config 复用', async () => {
       const config = new Config({
         ...baseParams,
@@ -619,6 +677,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】明示的に注入した場合は、その実例をそのまま使い、宣言されていないプロトコルを勝手に追加登録しないことを確認する
+    // （空の manager を渡したので resolve すると 'protocol not supported' になる）。
     it('显式注入时保留原实例，不补注册未声明的协议', async () => {
       const transports = new ModelTransportManager([]);
       const config = new Config({
@@ -635,6 +695,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】transport を渡さなくても、プロジェクト設定（providers.local）に書かれたカスタムプロバイダー（Custom Provider）が
+    // 各プロトコルで作成され、メインモデルとして選択できることを確認する。
     it.each(['openai', 'openai-responses', 'anthropic'])(
       '未传 transport 时仍创建项目 Custom Provider（%s）',
       async (protocol) => {
@@ -676,6 +738,9 @@ describe('Server Config (config.ts)', () => {
     );
   });
 
+  // 【補足】プロバイダー工厂（modelProviderFactory）は「自分の Config のリトライ設定」が見える状態で呼ばれ、
+  // 構築が終わった後はそのコンテキストが外に漏れない（getModelRequestRetryConfig() が undefined に戻る）ことを確認する。
+  // 漏れると別セッションのリトライ回数で通信してしまう。
   it('provider 工厂绑定所属会话的重试配置，构造后不泄露上下文', () => {
     const captured: Array<ReturnType<typeof getModelRequestRetryConfig>> = [];
     const factory = () => { captured.push(getModelRequestRetryConfig()); return []; };
@@ -689,6 +754,7 @@ describe('Server Config (config.ts)', () => {
     expect(getModelRequestRetryConfig()).toBeUndefined();
   });
 
+  // 【補足】シェル出力の行数カウント設定（exactOutputLineCount）がセッションごとに独立していることを確認する。
   it('isolates explicit shell progress counting between sessions', () => {
     const enabled = new Config(baseParams);
     const legacy = new Config({ ...baseParams, sessionId: 'legacy' });
@@ -706,6 +772,10 @@ describe('Server Config (config.ts)', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】ターン（1 回のユーザー入力→応答）ごとに作られる hook モジュールのテスト。
+  // cron（定期実行）マネージャーへのアクセスは実際に必要になるまで遅延され、
+  // 「予約実行（scheduled）として起動されたか」の判定（claimPendingFires）が同じセッション内の各ターン、
+  // および別セッション間で混ざらないことを確認する。1 つ目のターンだけが 'scheduled' になり、他は 'unknown' になる。
   it('执行 hook 工厂延迟访问管理器，并隔离同会话各轮及不同会话的领取状态', () => {
     const first = new Config(baseParams);
     const second = new Config({ ...baseParams, sessionId: 'second-session' });
@@ -762,6 +832,8 @@ describe('Server Config (config.ts)', () => {
     }
   });
 
+  // 【補足】MCP の遅延読み込み（lazy load）設定は initialize() 前でも設定でき、初期化後に変更すると
+  // MCP マネージャーの setLazyMode に即座に伝わることを確認する。
   it('MCP lazy 配置在初始化前可设置，初始化后同步通知管理器', async () => {
     const setLazyMode = vi.fn();
     const { SessionMcpManager } = await import(
@@ -785,6 +857,7 @@ describe('Server Config (config.ts)', () => {
     expect(setLazyMode).toHaveBeenCalledWith(false);
   });
 
+  // 【補足】CodeMode が 'only' でも MCP lazy の設定値自体は変えない（登録するかどうかの判断はマネージャー側に任せる）ことを確認する。
   it('keeps the MCP lazy preference unchanged under CodeMode only; the manager decides registration', () => {
     const config = new Config({
       ...baseParams,
@@ -795,6 +868,8 @@ describe('Server Config (config.ts)', () => {
     expect(config.getMcpLazyLoad()).toBe(true);
   });
 
+  // 【補足】git worktree（作業用の別チェックアウト）で作業中でも、セッションの成果物（transcript 等）の保存先は
+  // 元のディレクトリ（originalCwd）に固定されることを確認する。プロジェクトルート自体は worktree 側を指す。
   it('keeps session artifacts anchored to originalCwd while the worktree is active', () => {
     const originalCwd = '/repo/apps/desktop';
     const worktreePath = '/repo/.qwen/worktrees/session-a';
@@ -818,6 +893,8 @@ describe('Server Config (config.ts)', () => {
     expect(config.getSessionArtifactProjectRoot()).toBe(originalCwd);
   });
 
+  // 【補足】transcript の保存先は、実行中のセッションランタイムが登録した書き込み先パスを優先し、
+  // 登録が無い場合だけ worktree の originalCwd を基準にしたパスにフォールバックすることを確認する。
   it('prefers the active writer path over the worktree artifact fallback', () => {
     const originalCwd = '/repo/apps/desktop';
     const worktreePath = '/repo/.qwen/worktrees/session-a';
@@ -850,6 +927,7 @@ describe('Server Config (config.ts)', () => {
     expect(config.getActiveSessionTranscriptPath()).toBe(livePath);
   });
 
+  // 【補足】モデル呼び出しの最大試行回数（リトライ込み）の扱い。既定値・任意の正の値・上限なし・0 以下は 1 回扱い、を確認する。
   describe('maxAttempts', () => {
     it('should default to DEFAULT_CHAT_MODEL_MAX_ATTEMPTS', () => {
       const config = new Config(baseParams);
@@ -881,6 +959,8 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】UltraCode（高推論努力モード）のセッション状態。起動時設定 → セッション内上書き → 上書き解除で起動時設定に戻る、
+  // という優先順位と、実際に有効になるのはモデルの reasoning effort が 'xhigh' のときだけであることを確認する。
   describe('UltraCode session state', () => {
     it('uses the startup setting until a session override is applied or cleared', () => {
       const config = new Config({ ...baseParams, ultracode: true });
@@ -921,6 +1001,8 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】「ターン中断スロット」。hook が実行を拒否したときなどに、実行中のターンを中断するコールバックを
+  // Config ごとに 1 つ保持する仕組み。インストール・解除・セッション間分離を確認する。
   describe('turn interrupt slot', () => {
     it('invokes the installed interrupt', () => {
       const config = new Config(baseParams);
@@ -948,6 +1030,11 @@ describe('Server Config (config.ts)', () => {
      * The reason the slot is per-session: a process can host several sessions,
      * and a process-wide holder is last-installer-wins, so one session's hook
      * deny would abort whichever session installed most recently.
+     *
+     * 日本語
+     * スロットがセッション単位である理由: 1 プロセスが複数セッションを抱えることがあり、
+     * プロセス全体で 1 つの保持場所にすると「最後に登録したものが勝つ」ため、あるセッションの hook の拒否（deny）が
+     * 一番最近登録したセッション（無関係かもしれない）を中断してしまう。
      */
     it('keeps one session interrupt from reaching another session', () => {
       const first = new Config(baseParams);
@@ -967,6 +1054,10 @@ describe('Server Config (config.ts)', () => {
      * A TUI project rebuild swaps Config while the outgoing tree is still
      * mounted. Its cleanup must clear its own slot rather than disarm the bridge
      * the incoming tree is already using.
+     *
+     * 日本語
+     * TUI でプロジェクトを再構築すると、古い画面ツリーがまだマウントされている間に Config が差し替わる。
+     * 古いツリーの後片付けは自分自身のスロットだけをクリアすべきで、新しいツリーが既に使っている中継（bridge）を無効化してはいけない。
      */
     it('clears only the session that installed when an outgoing host unmounts', () => {
       const outgoing = new Config(baseParams);
@@ -986,6 +1077,11 @@ describe('Server Config (config.ts)', () => {
    * The PTY output cache used to be a module-level singleton keyed by pid.
    * A process hosting several sessions must keep it per-Config, so one
    * session can never read another session's terminal output.
+   *
+   * 日本語
+   * PTY（疑似端末）出力のキャッシュは、以前は pid をキーにしたモジュールレベルのシングルトンだった。
+   * 1 プロセスで複数セッションを扱う場合はこれを Config ごとに持つ必要がある。そうしないと、
+   * あるセッションが別セッションの端末出力を読めてしまう。
    */
   describe('per-session PTY output cache', () => {
     it('gives each session its own PTY output cache', () => {
@@ -998,6 +1094,9 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】「Config の初期化・モデル検証・破棄は、自分のセッションのプロバイダーだけを起動/停止する」ことを確認する。
+  // initialize() で start が 1 回、reconcileModelWithListedModels() を何度呼んでも再起動しない、
+  // dispose() で stop が 1 回、そして別セッション（second）のプロバイダーには一切触れない。
   it('Config 初始化、模型校验与释放只启停本会话的 provider', async () => {
     const target = testListedModel(MODEL);
     const makeProvider = (): ModelProvider => ({
@@ -1056,6 +1155,9 @@ describe('Server Config (config.ts)', () => {
     expect(otherProvider.stop).not.toHaveBeenCalled();
   });
 
+  // 【補足】SettingsService（設定ファイルの読み書き・監視サービス）の所有権。外から借りた SettingsService は
+  // Config の dispose() で破棄せず、監視（watch）の解除だけを行うことを確認する。
+  // 破棄してしまうと、同じサービスを共有している別セッションやプロジェクト再構築後の Config が壊れる。
   describe('SettingsService ownership', () => {
     it('detaches its watch without closing sources reused by a project replacement', async () => {
       const previous = new Config(baseParams);
@@ -1098,7 +1200,9 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
-  /** Plugin resources share one stable owner per Config, with live session values. */
+  /** Plugin resources share one stable owner per Config, with live session values. （プラグインのリソースは Config ごとに安定した 1 つの所有者を共有し、セッションの値はその時点のものを参照する） */
+  // 【補足】組み込みプラグインに渡す「セッションコンテキスト」（sessionId、projectRoot、onDispose 等）の検証。
+  // sessionId が途中で変わってもオブジェクトは同じまま最新値を返し、dispose 時に登録済みコールバックを 1 回だけ呼ぶ。
   describe('per-session plugin runtime context', () => {
     it('keeps live session values and releases plugin resources on disposal', async () => {
       const config = new Config(baseParams);
@@ -1113,6 +1217,8 @@ describe('Server Config (config.ts)', () => {
       expect(owner.disposed).toBe(true);
     });
 
+    // 【補足】onDispose の通知について: 解除済みのものは呼ばない、1 つが例外を投げても他は呼ばれる、
+    // 二重 dispose でも 1 回だけ、別セッションには届かない、破棄後に登録したものは即座に呼ばれる、を確認する。
     it('isolates disposal notifications, supports unsubscribe and notifies late subscribers', async () => {
       const first = new Config(baseParams);
       const second = new Config({ ...baseParams, sessionId: 'other' });
@@ -1139,6 +1245,8 @@ describe('Server Config (config.ts)', () => {
       expect(other).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】復元された worktree 情報（setSessionArtifactWorktreeStates）から、成果物を探すべきディレクトリ一覧を
+    // transcript を読み直さずに返せることを確認する。
     it('exposes restored sidecar and runtime artifact directories without rereading the transcript', async () => {
       const config = new Config(baseParams);
       const owner = config.getBuiltinSessionContext();
@@ -1177,6 +1285,7 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】旧来の `.agents` ディレクトリからスキルを読み込むかどうかの設定。既定は無効。
   describe('loadFromAgentsDirectory', () => {
     it('defaults legacy .agents skill loading to disabled', () => {
       const config = new Config(baseParams);
@@ -1193,6 +1302,8 @@ describe('Server Config (config.ts)', () => {
       expect(config.shouldLoadSkillsFromAgentsDirectory()).toBe(true);
     });
 
+    // 【補足】プロセス全体で先に読み込んだ設定（preload）と、このセッションの設定が違う場合でも、
+    // セッションの設定が優先されて ProjectResource の取得に渡されることを確認する。
     it.each([false, true])(
       'uses the session setting when it differs from the process preload setting %s',
       async (processSetting) => {
@@ -1230,6 +1341,10 @@ describe('Server Config (config.ts)', () => {
     );
   });
 
+  // 【補足】自動メモリ（auto memory: 会話から学んだことを自動でメモリファイルに保存する機能）の有効化判定。
+  // 判定材料は (a) QCS のリモート既定値 auto_memory、(b) TUI の設定値、(c) ヘッドレス用の環境変数、(d) SDK からの指定。
+  // Project スコープ（プロジェクト単位）と User スコープ（ユーザー全体）、および Dream（バックグラウンド整理）を個別に判定する。
+  // beforeEach で関連環境変数を空にし、afterEach で元に戻している（vi.stubEnv / vi.unstubAllEnvs）。
   describe('auto memory settings', () => {
     beforeEach(() => {
       vi.stubEnv(ENV_MEMORY_HEADLESS, '');
@@ -1242,6 +1357,7 @@ describe('Server Config (config.ts)', () => {
       vi.unstubAllEnvs();
     });
 
+    // 【補足】TUI 側で明示設定が無い場合、両スコープとも QCS の auto_memory の値に従うことを確認する。
     it('uses the QCS auto_memory rollout for both omitted TUI scopes', () => {
       setConfigClient({
         getValue: vi.fn((_namespace: string, key: string) =>
@@ -1278,6 +1394,7 @@ describe('Server Config (config.ts)', () => {
       expect(resolveDreamConfig(enabled).enabled).toBe(false);
     });
 
+    // 【補足】TUI の明示設定（autoMemoryEnabled = Project、autoMemoryUserScopeEnabled = User）は QCS の既定より優先される。
     it('lets explicit TUI scope settings override an enabled QCS default', () => {
       setConfigClient({
         getValue: vi.fn((_namespace: string, key: string) =>
@@ -1358,6 +1475,7 @@ describe('Server Config (config.ts)', () => {
       expect(config.isAutoMemoryManuallyEnabled()).toBe(true);
     });
 
+    // 【補足】非対話（headless）モードでは、マスタースイッチ環境変数が有効でない限り設定値があっても自動メモリは無効。
     it('keeps settings-based auto-memory disabled outside interactive mode by default', () => {
       vi.stubEnv(ENV_MEMORY_HEADLESS, '0');
 
@@ -1395,6 +1513,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】ヘッドレスのマスタースイッチは '1' / 'true' / 'yes' / 'on' のいずれでも有効と解釈される。
     it.each(['1', 'true', 'yes', 'on'])(
       'enables auto-memory in headless mode when its master is %s',
       (value) => {
@@ -1415,6 +1534,7 @@ describe('Server Config (config.ts)', () => {
       },
     );
 
+    // 【補足】ヘッドレスでは TUI 用の設定値は無視され、ヘッドレス専用の既定（全部有効）が使われる。
     it('uses headless defaults instead of TUI settings', () => {
       vi.stubEnv(ENV_MEMORY_HEADLESS, '1');
 
@@ -1462,6 +1582,7 @@ describe('Server Config (config.ts)', () => {
       expect(userDisabled.isAutoMemoryUserScopeEnabled()).toBe(false);
     });
 
+    // 【補足】SDK 経由の Query では、configureSdkMemory で Project/User スコープを Query ごとに個別上書きできる。
     it('lets SDK memory independently override PROJECT and USER scopes per Query', () => {
       vi.stubEnv(ENV_MEMORY_HEADLESS, '0');
 
@@ -1520,6 +1641,7 @@ describe('Server Config (config.ts)', () => {
       expect(resolveDreamConfig(config).enabled).toBe(false);
     });
 
+    // 【補足】SDK のスキル進化（skill evolution）は「管理されたレビュー」として扱われるが、メモリ機能自体は有効にしない。
     it('treats SDK skill evolution as a managed review without enabling memory', () => {
       const config = new Config({ ...baseParams, interactive: false });
       config.configureSdkSkillEvolution(true);
@@ -1528,6 +1650,7 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】プロキシ URL の正規化。socks5h は socks5 に変換し、未対応のプロトコルや不正な URL は無視（undefined）にする。
   describe('proxy', () => {
     it('should normalize supported socks5h proxy URLs', () => {
       const config = new Config({
@@ -1568,10 +1691,15 @@ describe('Server Config (config.ts)', () => {
 
   beforeEach(() => {
     // Reset mocks if necessary
+    // （必要ならモックをリセットする）
     vi.clearAllMocks();
   });
 
+  // 【補足】外部（別プロセスやファイル編集）による設定変更への追従。
+  // フック再読み込みの扱い、別プロセスが保存したモデルの取り込み、設定監視（watcher）の購読・再試行、
+  // 再読み込みの順序（settings → hooks → skills）と同時実行時の合流（coalesce）を確認する。
   describe('external settings changes', () => {
+    // 【補足】明示的な reloadHooks()（引数なし）では設定を読み直すが、'settings-event'（監視イベント経由で既に承認済み）の場合は読み直さない。
     it('re-reads Settings for explicit hook reloads but keeps event-approved snapshots', async () => {
       const onManualSettingsReload = vi.fn();
       const config = new Config({
@@ -1585,6 +1713,8 @@ describe('Server Config (config.ts)', () => {
       expect(onManualSettingsReload).toHaveBeenCalledOnce();
     });
 
+    // 【補足】別プロセスがユーザー設定ファイルに書いた model.name を、reloadModelConfigFromDisk() で取り込めることを確認する。
+    // host は LoadedSettings のマージ処理などを最小実装した偽物で、diskSettings を書き換えると「ディスクの内容」が変わる。
     it('adopts a saved model written by another process', async () => {
       let diskSettings: Settings = {};
       const host = {
@@ -1662,6 +1792,9 @@ describe('Server Config (config.ts)', () => {
       expect(config.getFlagHooks()).toEqual(flagHooks);
     });
 
+    // 【補足】セッション設定マネージャーの watchChanges を購読し、変更受理（acceptChange）→ 変更通知（onChange）で
+    // 再読み込み処理が呼ばれること、dispose() で購読解除（unwatch）されることを確認する。
+    // private メソッド（initializeSettingsWatcher）は `as unknown as {...}` でキャストして直接呼び出している。
     it('subscribes to the session Settings manager and releases it with Config', async () => {
       let callbacks:
         | Parameters<
@@ -1700,6 +1833,7 @@ describe('Server Config (config.ts)', () => {
       expect(unwatch).toHaveBeenCalledOnce();
     });
 
+    // 【補足】監視の開始が一時的に失敗しても、1 秒後に再試行されることを確認する（フェイクタイマー使用）。
     it('retries settings watcher startup after a transient failure', async () => {
       vi.useFakeTimers();
       const unwatch = vi.fn();
@@ -1726,6 +1860,8 @@ describe('Server Config (config.ts)', () => {
       expect(unwatch).toHaveBeenCalledOnce();
     });
 
+    // 【補足】開始失敗が続く場合、再試行間隔は 1s→2s→5s→10s→30s と伸び（バックオフ）、合計 6 回で打ち切られることを確認する。
+    // 無制限に再試行すると、EMFILE（ファイルディスクリプタ枯渇）などで延々と負荷をかけ続けてしまう。
     it('bounds repeated settings watcher startup retries with backoff', async () => {
       vi.useFakeTimers();
       const watchChanges = vi.fn().mockRejectedValue(new Error('EMFILE'));
@@ -1757,6 +1893,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】外部変更時は「呼び出し元の設定更新 → hooks 再読み込み → skills 再読み込み」の順で処理されることを確認する。
+    // 設定が新しくなる前に hooks/skills を読み込むと、古い設定で組み立ててしまうため順序が重要。
     it('refreshes caller-owned settings before reloading hooks and skills', async () => {
       const order: string[] = [];
       const config = new Config({
@@ -1781,6 +1919,7 @@ describe('Server Config (config.ts)', () => {
       expect(order).toEqual(['settings', 'hooks', 'skills']);
     });
 
+    // 【補足】ConfigChange フックの追加/削除で Resource（スキル等の読み込み元）の取得し直しが起きないことを確認する。
     it('keeps resource sharing unchanged when ConfigChange hooks are added and removed', async () => {
       let enabled = false;
       const config = new Config({
@@ -1824,6 +1963,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】reloadHooks() が同時に 3 回呼ばれても、実行中の 1 回＋後続 1 回の計 2 回にまとめられる（coalesce）ことを確認する。
+    // 1 回目を firstReloadBlocker（未解決の Promise）で止めておき、その間に 2・3 回目を呼ぶ。
     it('coalesces concurrent hook reloads into one follow-up reload', async () => {
       let resolveFirstReload: (() => void) | undefined;
       const firstReloadBlocker = new Promise<void>((resolve) => {
@@ -1863,7 +2004,12 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】出力スタイル（output style: 応答の口調・形式をシステムプロンプトで切り替える機能）の起動と切り替え。
+  // 重要な性質: 選択を変更しても、/clear や /new による「会話リセット」までは実際のプロンプトに反映しない
+  // （途中で変わるとプロンプトキャッシュが無効化されたり、会話の一貫性が崩れるため）。
   describe('output style startup', () => {
+    // 【補足】worktree で作業中でも、プロジェクトの出力スタイルは元ディレクトリ（originalCwd）から読むことを確認する。
+    // 実ファイルを一時ディレクトリに作り、original / worktree それぞれに異なる内容のスタイルを置いて区別している。
     it('keeps project output style loading, definitions and reset bound to originalCwd in a worktree', async () => {
       const fixtureRoot = await fsPromises.mkdtemp(
         path.join(os.tmpdir(), 'config-output-style-worktree-'),
@@ -1942,6 +2088,7 @@ describe('Server Config (config.ts)', () => {
       keepCodingInstructions: true,
     };
 
+    // 【補足】initialize() 全体を待たなくても、出力スタイルだけ先に解決できることを確認する（起動の高速化のため）。
     it('resolves the requested output style without full initialization', async () => {
       const config = new Config(baseParams);
 
@@ -1956,6 +2103,7 @@ describe('Server Config (config.ts)', () => {
       );
     });
 
+    // 【補足】Resource から得たスタイル候補を一覧表示に使い、定義の更新（OLD→NEW）はセッションリセット時にだけ適用されることを確認する。
     it('uses Resource candidates for catalogs and applies refreshed definitions only at session reset', async () => {
       resourceManagerMockState.outputStyles = [
         {
@@ -1996,6 +2144,7 @@ describe('Server Config (config.ts)', () => {
       expect(config.getOutputStyle()?.prompt).toBe('NEW');
     });
 
+    // 【補足】initializeOutputStyle の同時/重複呼び出しは最初の Promise を共有し、2 回目以降の引数は無視されることを確認する。
     it('deduplicates repeated output style initialization', async () => {
       const config = new Config(baseParams);
 
@@ -2026,6 +2175,10 @@ describe('Server Config (config.ts)', () => {
 
       // An unrelated prompt-cache invalidation must keep using the original
       // style; only an explicit conversation reset applies the pending name.
+      //
+      // 日本語
+      // 無関係なプロンプトキャッシュ無効化が起きても元のスタイルを使い続けること。
+      // 保留中（pending）のスタイル名を適用するのは、明示的な会話リセットのときだけ。
       clearCache();
       expect(config.getOutputStyle()).toEqual(learningStyle);
       clearCache.mockClear();
@@ -2034,6 +2187,8 @@ describe('Server Config (config.ts)', () => {
       expect(config.getOutputStyle()?.name).toBe('Explanatory');
       // The shared /clear and /new lifecycle invalidates prompt caches after
       // this method resolves the pending style.
+      // （日本語）共通の /clear・/new のライフサイクル処理が、このメソッドで保留スタイルを確定した後に
+      // プロンプトキャッシュを無効化する。だからこのメソッド自身は clearCache を呼ばない。
       expect(clearCache).not.toHaveBeenCalled();
       expect(refreshRuntimeContext).not.toHaveBeenCalled();
     });
@@ -2048,6 +2203,7 @@ describe('Server Config (config.ts)', () => {
       expect(config.getOutputStyle()).toBeUndefined();
     });
 
+    // 【補足】保留中のスタイルが既に存在しない場合は、ログを出して既定スタイル（undefined）に戻ることを確認する。
     it('logs and falls back when the pending style is no longer available', async () => {
       const log = vi.spyOn(runLogger, 'log').mockImplementation(() => {});
       try {
@@ -2068,6 +2224,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】実際の SystemPromptAssembler でシステムプロンプトを組み立て、出力スタイルの見出しがリセット後にだけ変わることを確認する。
     it('changes the rendered system prompt only after a conversation reset', async () => {
       const config = new Config({ ...baseParams, outputStyle: learningStyle });
       const assembler = new SystemPromptAssembler({
@@ -2119,6 +2276,8 @@ describe('Server Config (config.ts)', () => {
       expect(await build()).not.toContain('# Output Style:');
     });
 
+    // 【補足】プラグインが force-for-plugin: true で強制する出力スタイルは、ユーザー選択より優先される。
+    // setPlugins([]) でプラグインを外しても、反映されるのは次のセッションリセット時。
     it('resolves forced output styles from the Config-owned plugin set', async () => {
       const pluginDir = await fsPromises.mkdtemp(
         path.join(os.tmpdir(), 'config-output-style-plugin-'),
@@ -2159,7 +2318,15 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】Config.initialize() の検証群（このファイルで最大の describe）。initialize() は
+  //   1. Resource（スキル/エージェント/出力スタイル）の取得とワークスペース設定
+  //   2. 組み込みプラグイン・フック（HookSystem）の初期化
+  //   3. ツール登録簿（ToolRegistry）の構築
+  //   4. MCP サーバー初期化、スキル探索、メモリ（QWEN.md 等）読み込み
+  // を行う。対話モード（TUI）では MCP/スキルを待たずに早く返し、非対話モードでは MCP を（予算時間内で）待つ、
+  // という起動戦略の違いもここで検証している。
   describe('initialize', () => {
+    // 【補足】共有ユーザー側のスタイル候補が変わっても、選択中のスタイルは明示的なセッションリセットまで変わらないことを確認する。
     it('keeps the selected output style when shared user candidates change until explicit session reset', async () => {
       resourceManagerMockState.outputStyles = [
         {
@@ -2194,6 +2361,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】フル初期化中は最初に取得したスタイルのスナップショットを再利用し、余計な再読み込み（reloadOutputStyles）をしないことを確認する。
     it('reuses the initial output style snapshot during full initialization', async () => {
       resourceManagerMockState.outputStyles = [
         {
@@ -2219,6 +2387,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】worktree で起動した場合、元プロジェクト（original）のスタイルを使うが、共有の Resource スナップショット
+    // （worktree 側の値）を書き換えて他へ漏らしたりしないことを確認する。
     it('keeps original-project styles private when the initial resource root differs', async () => {
       const original = await fsPromises.mkdtemp(
         path.join(os.tmpdir(), 'original-styles-'),
@@ -2266,6 +2436,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】追加ディレクトリ（includeDirectories）を含むワークスペース情報が Resource に反映されてから
+    // 出力スタイルを解決することを確認する（mockImplementation の中で順序をアサートしている）。
     it('resolves the requested output style after workspace resources are ready', async () => {
       const config = new Config({
         ...baseParams,
@@ -2292,6 +2464,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】埋め込み側（embedder: SDK 等で Config を利用するホスト）が直接渡した outputStyle は、名前指定より優先し上書きしない。
     it('preserves an embedder-provided output style during initialization', async () => {
       const outputStyle = { name: 'Embedder', prompt: 'Custom instructions' };
       const config = new Config({
@@ -2311,6 +2484,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】登録された組み込みプラグインが 0 件なら、プラグイン初期化・フック再構築・後片付けを丸ごとスキップすることを確認する（無駄な処理の回避）。
     it('skips builtin initialization, hook rebuilding and cleanup with an empty list', async () => {
       const builtin = await import('../test-utils/builtinPluginLifecycle.js');
       const tools = await import('../builtin-plugins/tool.js');
@@ -2338,6 +2512,10 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】明示的に有効化（opt-in）した組み込みプラグインが、対話/ヘッドレス両モードで正しく初期化されることを確認する。
+    // 具体的には: ホストコンテキスト（mode、設定ソースの許可判定、ワークスペースごとの設定取得、起動時設定）が正しく渡ること、
+    // プラグインのツールが登録されること、notifyChanged() でツールの登録解除・スキル再読み込み・フック再構築が走ること、
+    // Config の dispose() ではプロセス所有のプラグイン自体は破棄されないこと。
     it.each(['interactive', 'headless'] as const)(
       'initializes opted-in builtin plugins in %s mode, refreshes and disposes them',
       async (mode) => {
@@ -2434,6 +2612,7 @@ describe('Server Config (config.ts)', () => {
       },
     );
 
+    // 【補足】enableBuiltinPluginsFor*() を呼ばない限り、組み込みプラグインは初期化されない（opt-in 方式）。
     it('does not initialize builtin plugins without an explicit opt-in', async () => {
       const { registerBuiltinPlugins } = await import(
         '../test-utils/builtinPluginLifecycle.js'
@@ -2493,6 +2672,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】ユーザーのフック機能が無効（enableHooks: false）でも、組み込みプラグインのランタイムフック用に HookSystem は作られることを確認する。
     it('creates HookSystem for builtin runtime hooks when user hooks are disabled', async () => {
       const { registerBuiltinPlugins, disposeBuiltinPlugins } = await import(
         '../test-utils/builtinPluginLifecycle.js'
@@ -2520,6 +2700,7 @@ describe('Server Config (config.ts)', () => {
         enableHooks: false,
       });
       // 注入应用 Registry 已明确启用内置能力，即使用户 hooks 关闭仍需运行时 Hook。
+      // （日本語訳）注入されたアプリの Registry が組み込み機能を明示的に有効化しているので、ユーザーの hooks が無効でもランタイム Hook は必要。
       config.enableBuiltinPluginsForHeadless();
       expect(config.getHookSystem()).toBeDefined();
       try {
@@ -2537,6 +2718,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】組み込みプラグインはプロセス全体で共有されるため、1 つの Config を破棄しても他の Config のフックは生き続けることを確認する。
     it('keeps process-owned builtin plugins active when one Config is disposed', async () => {
       const { registerBuiltinPlugins, disposeBuiltinPlugins } = await import(
         '../test-utils/builtinPluginLifecycle.js'
@@ -2590,6 +2772,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】プラグインの変更通知（notifyChanged）は生きている全 Config に配られ、破棄済みのセッションだけ購読解除されることを確認する。
+    // レジストリ自体の dispose() で初めてプラグインの dispose が呼ばれる。
     it('fans changes out to both live Configs and unsubscribes only the closed session', async () => {
       const { BuiltinPluginRegistry } = await import(
         '../builtin-plugins/registry.js'
@@ -2649,6 +2833,8 @@ describe('Server Config (config.ts)', () => {
       expect(dispose).toHaveBeenCalledOnce();
     });
 
+    // 【補足】ResourceService から取得したユーザー/プロジェクトの Resource を使い、Config の破棄時は
+    // 自分の取得ハンドル（release）だけを返却し、共有の Resource 本体は破棄しないことを確認する（参照カウント的な設計）。
     it('uses ResourceService resources and releases only its resource handle', async () => {
       const resourceService = new ResourceService();
       const service = resourceService;
@@ -2688,7 +2874,13 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】グローバル権限ポリシー（企業管理者などが配布する「この権限モードは禁止」という設定）の検証。
+    // 権限モード: 'default'（毎回確認）、'auto'（分類器で自動判定）、'yolo'（全許可）など。
+    // ポリシーで禁止されたモードは getPermissionModeRestriction() が理由メッセージを返す。
     describe('global permissions', () => {
+      // 【補足】テスト用の組み立てヘルパー。policy 変数を返す偽の ConfigService（設定配信元）を作り、
+      // create() で権限マネージャー付きの Config を生成、publish() でポリシーを後から差し替えられる（＝リモート配信の再現）。
+      // ensureReady を渡すと「ポリシー取得の準備完了」を待つ挙動も再現できる。
       function fixture(
         initial: PermissionPolicySnapshot | undefined,
         ensureReady?: ConfigService['ensureReady'],
@@ -2721,6 +2913,7 @@ describe('Server Config (config.ts)', () => {
         return { create, publish(next: PermissionPolicySnapshot | undefined) { policy = next; } };
       }
 
+      // 【補足】グローバル制約は権限マネージャー経由で読み、設定ファイルのソース（attachSettingsService）を勝手に接続しないことを確認する。
       it('reads global constraints through permissions without attaching settings sources', async () => {
         const { create } = fixture({ disabledModes: ['auto'] });
         const loadedSettings = createEmptyLoadedSettings();
@@ -2749,6 +2942,8 @@ describe('Server Config (config.ts)', () => {
         }
       });
 
+      // 【補足】ポリシーの配信元は、既存セッション・後から作ったセッション・閉じたセッションの間で共有されることを確認する。
+      // publish 後、生きている全セッションが新しい制限を即座に参照する。
       it.each([false, true])(
         'shares the permission source across active, new and closed sessions (interactive=%s)',
         async (interactive) => {
@@ -2782,6 +2977,8 @@ describe('Server Config (config.ts)', () => {
         },
       );
 
+      // 【補足】既に制限されたモードでも「選択すること」自体は許し、制限メッセージは残す。ポリシー解除後は制限も消える。
+      // （message は中国語で「企業管理者が◯◯モードを無効化しました。有効にしたい場合は管理者に連絡してください」の意味）
       it.each(['auto', 'yolo'] as const)(
         'allows selecting restricted %s without clearing the restriction',
         async (mode) => {
@@ -2802,6 +2999,7 @@ describe('Server Config (config.ts)', () => {
         },
       );
 
+      // 【補足】ただし起動時に禁止モードを指定して initialize() しようとすると、対話/非対話どちらでもエラーで拒否される。
       it.each(['auto', 'yolo'] as const)(
         'rejects initializing disabled %s in interactive and headless configurations',
         async (mode) => {
@@ -2819,6 +3017,7 @@ describe('Server Config (config.ts)', () => {
         },
       );
 
+      // 【補足】ポリシーが未設定（undefined）の間は無制限で、後から明示的な制限が配信されればそれを適用する。
       it('keeps missing global policies unrestricted and applies later explicit restrictions', async () => {
         const { create, publish } = fixture(undefined);
         const config = create();
@@ -2842,6 +3041,7 @@ describe('Server Config (config.ts)', () => {
         }
       });
 
+      // 【補足】ポリシーの読み込みが成功し、かつ設定内容が空なら、指定したモードでそのまま起動できる。
       it.each(['auto', 'yolo'] as const)(
         'starts in %s when policy loading succeeds without a configuration',
         async (mode) => {
@@ -2859,6 +3059,8 @@ describe('Server Config (config.ts)', () => {
         },
       );
 
+      // 【補足】ホスト側の準備（ensureReady が返す Promise）が終わるまで、要求されたモードのチェックを待つことを確認する。
+      // 準備前にチェックすると、まだ届いていないポリシーで誤判定してしまう。
       it('waits for host preparation before checking the requested mode', async () => {
         let finish!: () => void;
         const loading = new Promise<void>((resolve) => {
@@ -2881,6 +3083,7 @@ describe('Server Config (config.ts)', () => {
         }
       });
 
+      // 【補足】ID 情報が無くて準備が 'skipped' になった場合、ありもしない制限をでっち上げない（無制限扱い）ことを確認する。
       it('allows skipped startup identity preparation without inventing a mode restriction', async () => {
         const { create } = fixture(undefined, async () => ({
           status: 'skipped',
@@ -2895,6 +3098,7 @@ describe('Server Config (config.ts)', () => {
         }
       });
 
+      // 【補足】ポリシー準備を待っている間に Config が破棄されたら、初期化を続行せずエラーで終わることを確認する（破棄後の処理を防ぐ）。
       it('does not initialize after closure while shared readiness is pending', async () => {
         let finish!: () => void;
         const pending = new Promise<void>((resolve) => {
@@ -2919,6 +3123,7 @@ describe('Server Config (config.ts)', () => {
       });
     });
 
+    // 【補足】ResourceService の破棄は呼び出し元の責任。自分で作った場合も借りた場合も、Config.dispose() では破棄しない。
     it('leaves ResourceService disposal to the caller', async () => {
       const owned = new Config(baseParams);
       const ownedDispose = vi.spyOn(owned.getResourceService(), 'dispose');
@@ -2933,6 +3138,7 @@ describe('Server Config (config.ts)', () => {
       await resourceService.dispose();
     });
 
+    // 【補足】初期化の各段階と所要時間がログ（runLogger）に出ることを確認する。起動の遅さを調査するための診断情報。
     it('logs initialization stages and resource snapshot duration', async () => {
       const logSpy = vi.spyOn(runLogger, 'log');
       const config = new Config(baseParams);
@@ -2966,6 +3172,7 @@ describe('Server Config (config.ts)', () => {
       logSpy.mockRestore();
     });
 
+    // 【補足】Resource 取得が例外を投げても、診断トレースの「終了（rejected）」ログが出ることを確認する（開始だけ記録されて閉じない状態を防ぐ）。
     it('closes resource acquisition diagnostics when the resource service throws', async () => {
       const resourceService = new ResourceService();
       const error = new Error('resource unavailable');
@@ -2985,6 +3192,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】スナップショット（初期読み込み）の待ちは計測するが、バックグラウンドのファイル監視（watcher）の完了は待たないことを確認する。
+    // また watcherReady を何度参照しても「開始」ログは 1 回だけ出る（重複計測しない）。
     it('observes snapshot waits without waiting for background watchers', async () => {
       const log = vi.spyOn(runLogger, 'log').mockImplementation(() => {});
       let resolveWatcher!: () => void;
@@ -3059,6 +3268,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】ファイル監視の起動が失敗しても致命的エラーにはせず、警告ログを出して初期スナップショットのまま動作を続けることを確認する。
     it('logs background Resource watcher startup degradation', async () => {
       const warnSpy = vi.spyOn(runLogger, 'warn');
       let rejectWatcherReady!: (error: unknown) => void;
@@ -3093,6 +3303,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】.agents 互換スイッチ有効時に、初回のスキル探索と再読み込みの両方で Resource のスキル情報が discoverSkills に渡されることを確認する。
+    // 再読み込み時は emitToFeed: false（画面フィードへ再通知しない）。
     it('propagates the .agents compatibility switch to initial and reload discovery', async () => {
       const config = new Config({
         ...baseParams,
@@ -3128,6 +3340,8 @@ describe('Server Config (config.ts)', () => {
       );
     });
 
+    // 【補足】同名スキルがプロジェクトとユーザーの両方にある場合（片方が「隠される」shadowed 状態）でも、
+    // スキルブラウザ表示用に両方の候補を残しておくことを確認する。
     it('preserves shadowed resource skill candidates for the Skill browser', async () => {
       const projectSkill: SkillDefinition = {
         name: 'shared-skill',
@@ -3165,6 +3379,7 @@ describe('Server Config (config.ts)', () => {
       );
     });
 
+    // 【補足】許可されたソースが 'project' だけの場合、ユーザースキルの読み込みエラーは報告に含めないことを確認する。
     it('excludes user Skill load errors when only project sources are allowed', async () => {
       const projectError = {
         filePath: '/repo/.qwen/skills/broken/SKILL.md',
@@ -3202,6 +3417,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】スキル再読み込みの前に、最新のワークスペース情報（追加ディレクトリ等）で ProjectResource を取得し直すことを確認する。
+    // invocationCallOrder（呼び出し順の通し番号）で順序を検証している。
     it('acquires the updated context before reloading Skill resources', async () => {
       const config = new Config({ ...baseParams, skillsSupport: true });
       vi.spyOn(config.getSkillManager(), 'discoverSkills').mockResolvedValue(
@@ -3229,6 +3446,7 @@ describe('Server Config (config.ts)', () => {
       await config.dispose();
     });
 
+    // 【補足】新しいコンテキストの取得が失敗しても、既存のスキル変更購読（listeners）は維持されることを確認する。
     it('keeps the current Skill subscription when acquiring a new context fails', async () => {
       const config = new Config({ ...baseParams, skillsSupport: true });
       vi.spyOn(config.getSkillManager(), 'discoverSkills').mockResolvedValue(
@@ -3250,6 +3468,7 @@ describe('Server Config (config.ts)', () => {
       await config.dispose();
     });
 
+    // 【補足】明示的な reloadSkills() では、探索と変更通知がそれぞれ 1 回だけ行われる（Resource 通知経由で二重適用しない）ことを確認する。
     it('applies an explicit Skill reload once through the resource notification', async () => {
       const config = new Config({ ...baseParams, skillsSupport: true });
       const discover = vi
@@ -3268,6 +3487,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】Resource 側のスキル変更を先に取り込み（discoverSkills）、その後でランタイムのスキル変更リスナーに配信することを確認する。
     it('applies resource skill changes before broadcasting runtime Skill changes', async () => {
       const config = new Config({
         ...baseParams,
@@ -3292,6 +3512,8 @@ describe('Server Config (config.ts)', () => {
       await vi.waitFor(() => expect(runtimeListener).toHaveBeenCalledOnce());
     });
 
+    // 【補足】初期化後に登録された ConfigChange フックが、スキル変更の採用前に実行され、
+    // フックが 'deny'（拒否）を返したら変更を取り込まないことを確認する。その後の設定だけの再構築でも拒否済みスナップショットは使わない。
     it('runs a ConfigChange hook registered after initialization before adopting Skill changes', async () => {
       const config = new Config({ ...baseParams, skillsSupport: true });
       const discover = vi
@@ -3323,6 +3545,7 @@ describe('Server Config (config.ts)', () => {
         expect(action).toHaveBeenCalledOnce();
         expect(discover).not.toHaveBeenCalled();
         // A settings-only rebuild must not adopt the rejected resource snapshot.
+        // （日本語訳）設定だけの再構築では、拒否されたリソーススナップショットを採用してはならない。
         await (
           config as unknown as {
             reloadSkillsFromResourceSnapshot(): Promise<void>;
@@ -3334,6 +3557,7 @@ describe('Server Config (config.ts)', () => {
           }),
         );
         // Explicit reload preserves its original behavior and bypasses the file-change hook.
+        // （日本語訳）明示的な再読み込みは従来どおりの挙動を保ち、ファイル変更用のフック（ConfigChange）を通らない。
         await config.reloadSkills();
         expect(action).toHaveBeenCalledOnce();
         expect(discover).toHaveBeenLastCalledWith(
@@ -3362,6 +3586,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】2 つのセッションが同じ ProjectResource（同じスキル候補スナップショット）を共有していても、
+    // 採用するかどうかは各セッションが独立に判断することを確認する（second だけ deny フックで拒否）。
     it('lets each session independently accept the same candidate Skill snapshot', async () => {
       const resourceService = new ResourceService();
       const getProjectResource = vi.spyOn(
@@ -3423,6 +3649,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】ConfigChange フック自体が失敗した場合はスキル変更を許可（エラーログのみ）し、
+    // 一方で明示的な reloadSkills() の探索が失敗した場合は呼び出し元にエラーを返すことを確認する。
     it('allows Skill changes when ConfigChange fails and rejects failed explicit reloads', async () => {
       const config = new Config({ ...baseParams, skillsSupport: true });
       await config.initialize();
@@ -3455,6 +3683,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】ConfigChange フックの中で明示的な reloadSkills() が行われた場合、その新しい結果を
+    // フック完了後に古い候補（candidate-older）で上書きしないことを確認する。
     it('does not overwrite an explicit reload performed inside a ConfigChange hook', async () => {
       const config = new Config({ ...baseParams, skillsSupport: true });
       const discover = vi
@@ -3496,6 +3726,9 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】2 つのスキル変更のフックが非同期に並行して走り、どちらが先に終わっても、
+    // 最終的に採用されるのは新しい方（newer）のスナップショットであることを確認する。
+    // newer が先に終われば、後から終わった older は破棄され探索は 1 回だけになる。
     it.each(['older-first', 'newer-first'])(
       'keeps the newest accepted Skill snapshot when hooks finish %s',
       async (order) => {
@@ -3567,6 +3800,8 @@ describe('Server Config (config.ts)', () => {
       },
     );
 
+    // 【補足】Resource からの変更配信（Promise）は、ランタイム側のスキル投影（discoverSkills）が終わるまで完了しないことを確認する。
+    // 配信元が「処理済み」と誤認して次の変更を送ってくるのを防ぐ（バックプレッシャー的な意味合い）。
     it('keeps Resource change delivery pending until the runtime Skill projection completes', async () => {
       const config = new Config({
         ...baseParams,
@@ -3597,6 +3832,8 @@ describe('Server Config (config.ts)', () => {
       expect(deliverySettled).toBe(true);
     });
 
+    // 【補足】初回のスキル探索前に届いた変更でも、ConfigChange フックで拒否されたものは初回探索に混ざらないことを確認する。
+    // createToolRegistry を一度だけ差し替えて「Resource は準備済み・スキル探索は未開始」のタイミングで変更を発生させている。
     it.each([false, true])(
       'keeps rejected Skill changes out of initial discovery (interactive=%s)',
       async (interactive) => {
@@ -3623,6 +3860,7 @@ describe('Server Config (config.ts)', () => {
         vi.spyOn(startup, 'createToolRegistry').mockImplementationOnce(
           async () => {
             // Resources are ready, but initial Skill discovery has not started.
+            // （日本語訳）Resource は準備できているが、最初のスキル探索はまだ始まっていないタイミング。
             await publishMockSkillResourceChange('rejected-skill', [
               {
                 kind: 'skill',
@@ -3650,6 +3888,7 @@ describe('Server Config (config.ts)', () => {
       },
     );
 
+    // 【補足】初回スキル探索の実行中に届いた変更は、初回探索の完了まで保留され、その後で適用されることを確認する。
     it('defers resource skill changes until initial Skill projection settles', async () => {
       const config = new Config({
         ...baseParams,
@@ -3682,6 +3921,7 @@ describe('Server Config (config.ts)', () => {
       );
     });
 
+    // 【補足】initialize() を同時に何度呼んでも、実際の初期化処理は 1 回だけ（同じ Promise を共有）であることを確認する。
     it('should deduplicate multiple calls to initialize', async () => {
       const config = new Config({
         ...baseParams,
@@ -3699,6 +3939,9 @@ describe('Server Config (config.ts)', () => {
       expect(storageSpy).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】フォルダ信頼（folder trust）が後から付与された場合、再起動なしで有効なプラグインの MCP サーバーを起動することを確認する。
+    // 未信頼のフォルダではプロジェクト由来の MCP を起動しない（セキュリティ上の門番）。無効なプラグインや、
+    // pluginMcpServersEnabled=false の場合は起動しない。同じ信頼状態を再設定しても二重起動しない。
     it.each([false, true])(
       'post plugin context starts enabled plugin MCP after folder trust without refresh (plugin MCP enabled=%s)',
       async (pluginMcpServersEnabled) => {
@@ -3741,6 +3984,7 @@ describe('Server Config (config.ts)', () => {
         });
         await config.initialize();
         // 初始化时的尝试受 manager 的信任门禁阻止；这里验证用户授权后的重新装配。
+        // （日本語訳）初期化時の起動試行はマネージャーの信頼ゲートでブロックされる。ここではユーザーが信頼を許可した後の再組み立てを検証する。
         startPlugin.mockClear();
         initialize.mockClear();
         config.setTrustedFolder(false);
@@ -3766,6 +4010,7 @@ describe('Server Config (config.ts)', () => {
       },
     );
 
+    // 【補足】プラグイン MCP の有効/無効は、設定ファイル由来の MCP ソースが無効（mcpSettingsSourcesEnabled: false）かどうかとは独立に判定されることを確認する。
     it.each([false, true])(
       'respects plugin MCP enablement independently of settings sources (plugin enabled=%s)',
       async (pluginMcpServersEnabled) => {
@@ -3822,11 +4067,13 @@ describe('Server Config (config.ts)', () => {
       },
     );
 
+    // 【補足】非対話モード（CLI の -p 実行や SDK）では、ツール一覧に MCP ツールを含めてから最初の要求を送る必要があるため、
+    // initialize() は MCP 初期化の完了を待ってから返ることを確認する。
     it('should await MCP initialization in non-interactive mode', async () => {
       const config = new Config({
         ...baseParams,
         fileCheckpointing: true,
-        // interactive defaults to false
+        // interactive defaults to false （interactive の既定値は false）
       });
 
       const { SessionMcpManager } = await import(
@@ -3849,16 +4096,17 @@ describe('Server Config (config.ts)', () => {
 
       await config.initialize();
 
-      // Should wait for MCP to finish
+      // Should wait for MCP to finish （MCP の完了を待っているはず）
       expect(mcpStarted).toBe(true);
     });
 
+    // 【補足】非対話モードで MCP を待っている間も、スキル探索は並行して開始されることを確認する（直列にすると起動が遅くなる）。
     it('should start skill discovery while non-interactive MCP initialization is still running', async () => {
       const config = new Config({
         ...baseParams,
         fileCheckpointing: true,
         skillsSupport: true,
-        // interactive defaults to false
+        // interactive defaults to false （interactive の既定値は false）
       });
       const skillManager = config.getSkillManager();
       let discoverSkillsStarted = false;
@@ -3901,6 +4149,12 @@ describe('Server Config (config.ts)', () => {
     it('marks memory ready before the MCP initialization wait completes', async () => {
       // Memory discovery depends only on `base`, so it must resolve without
       // waiting on MCP server startup. Regression guard for the ordering fix.
+      //
+      // 日本語
+      // メモリ探索は `base`（基本初期化）にしか依存しないので、MCP サーバーの起動を待たずに完了しなければならない。
+      // 順序修正（ordering fix）に対する退行（regression）防止テスト。
+      // 【補足】「起動ゲート（startup gate）」は base / memory / commands / mcp-budget などの準備状態を個別に表す仕組みで、
+      // waitForStartupGate('memory') でその項目だけの準備完了を待てる。
       const config = new Config({
         ...baseParams,
         fileCheckpointing: true,
@@ -3911,6 +4165,7 @@ describe('Server Config (config.ts)', () => {
         '../mcp/sessionMcpManager/index.js'
       );
       // Never-resolving MCP: under `full` this holds initialize() open forever.
+      // （日本語訳）決して解決しない MCP: `full` 戦略ではこれが initialize() を永遠に終わらせない。
       const neverResolves = new Promise(() => {});
       (SessionMcpManager as unknown as Mock).mockImplementation(
         () =>
@@ -3929,15 +4184,19 @@ describe('Server Config (config.ts)', () => {
       });
 
       // Let base init + the (local, fast) memory refresh drain.
+      // （日本語訳）基本初期化と、（ローカルで速い）メモリ再読み込みが完了するのを待つ。
       await config.waitForStartupGate('memory');
 
       expect(config.getStartupReadinessSnapshot()['memory'].status).toBe(
         'ready',
       );
       // MCP is still pending, so initialize() must not have settled.
+      // （日本語訳）MCP はまだ保留中なので、initialize() は完了していてはならない。
       expect(initializeSettled).toBe(false);
     });
 
+    // 【補足】MCP 初期化が失敗した場合、起動ゲート 'mcp-budget' が 'degraded'（劣化: 一部機能が欠けた状態で続行）になり、
+    // 失敗理由が記録されることを確認する。起動自体は失敗させない。
     it('marks the MCP budget degraded when MCP initialization fails', async () => {
       const config = new Config({
         ...baseParams,
@@ -3980,6 +4239,9 @@ describe('Server Config (config.ts)', () => {
       });
     });
 
+    // 【補足】'budget' 戦略（一定時間だけ MCP を待つ）で時間切れになると 'degraded'（mcp-budget-timeout）になり、
+    // その後 MCP が完了しても状態は 'degraded' のまま変わらないことを確認する（起動時に何が起きたかの記録だから）。
+    // vi.useFakeTimers() で時間を仮想化し、advanceTimersByTimeAsync で予算時間を一気に進めている。
     it('keeps the MCP budget degraded after a startup timeout even if MCP finishes later', async () => {
       vi.useFakeTimers();
       const config = new Config({
@@ -4033,6 +4295,7 @@ describe('Server Config (config.ts)', () => {
       });
     });
 
+    // 【補足】ブランド別の環境変数（ENV_MCP_INIT_BUDGET_MS）で MCP 待ち時間の予算を上書きできることを確認する（ここでは 250ms）。
     it('honors the branded MCP initialization budget override', async () => {
       vi.useFakeTimers();
       vi.stubEnv(ENV_MCP_INIT_BUDGET_MS, '250');
@@ -4077,6 +4340,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】診断ログ 'mcp.wait' に、待ち戦略・予算・結果（budget_exhausted）・待機前後の MCP サーバー数/ツール数が記録されることを確認する。
     it('records the MCP wait outcome and session MCP counts on mcp.wait', async () => {
       vi.useFakeTimers();
       vi.stubEnv(ENV_MCP_INIT_BUDGET_MS, '250');
@@ -4133,6 +4397,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】予算 0 は「待たない」として扱い、即座に timeout 扱い（degraded）になることを確認する。
     it('treats a zero MCP initialization budget as no wait', async () => {
       vi.useFakeTimers();
       vi.stubEnv(ENV_MCP_INIT_BUDGET_MS, '0');
@@ -4177,6 +4442,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】予算の値が不正（大きすぎる等）なら既定値 NON_INTERACTIVE_MCP_BUDGET_MS にフォールバックすることを確認する。
     it('falls back to the default when the MCP initialization budget is invalid', async () => {
       vi.useFakeTimers();
       vi.stubEnv(ENV_MCP_INIT_BUDGET_MS, '999999999');
@@ -4221,6 +4487,7 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】対話モード（TUI）では、画面をすぐ表示するため initialize() は MCP の完了を待たずに返ることを確認する。
     it('should not await MCP initialization in interactive mode', async () => {
       const config = new Config({
         ...baseParams,
@@ -4252,15 +4519,17 @@ describe('Server Config (config.ts)', () => {
 
       await config.initialize();
 
-      // Should return immediately, before MCP finishes
+      // Should return immediately, before MCP finishes （MCP が終わる前に即座に返るはず）
       expect(mcpStarted).toBe(false);
 
-      // Now let it finish
+      // Now let it finish （ここで MCP を完了させる）
       resolveMcp!(undefined);
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(mcpStarted).toBe(true);
     });
 
+    // 【補足】対話モードの 2 段階起動: initializeForInteractiveStartup() は MCP/スキルの完了前に返り（最初の描画を早くする）、
+    // hydrateAfterFirstRender()（初回描画後の補完処理）で MCP とスキルの完了を待つ。診断ログの各イベントも確認する。
     it('should return interactive startup before MCP and skills hydration settle', async () => {
       const logSpy = vi.spyOn(runLogger, 'log');
       const config = new Config({
@@ -4341,6 +4610,7 @@ describe('Server Config (config.ts)', () => {
       logSpy.mockRestore();
     });
 
+    // 【補足】対話起動中、起動ゲート 'base' の状態は isInitialized() と一致し、スキル探索が終わるまで 'commands' は 'pending' のままであることを確認する。
     it('keeps base readiness aligned with isInitialized during interactive startup', async () => {
       const config = new Config({
         ...baseParams,
@@ -4368,6 +4638,10 @@ describe('Server Config (config.ts)', () => {
       // Memory discovery depends only on `base`, so it becomes ready during
       // background hydration even while skill discovery is still blocked — it is
       // no longer serialized behind the MCP wait and skills await.
+      //
+      // 日本語
+      // メモリ探索は `base` にしか依存しないため、スキル探索がまだブロックされていてもバックグラウンドの補完中に ready になる。
+      // もはや MCP 待ちやスキルの await の後ろに直列で並んではいない。
       await config.waitForStartupGate('memory');
       expect(config.getStartupReadinessSnapshot().memory.status).toBe('ready');
       expect(config.getStartupReadinessSnapshot().commands.status).toBe(
@@ -4383,6 +4657,8 @@ describe('Server Config (config.ts)', () => {
       expect(config.getStartupReadinessSnapshot().memory.status).toBe('ready');
     });
 
+    // 【補足】基本初期化で例外が起きたら、起動ゲート 'base' が 'failed' になり、他のゲートを待っている側にもエラーが伝わることを確認する
+    // （待ち続けてハングするのを防ぐ）。
     it('fails startup gates when base initialization throws', async () => {
       const config = new Config({
         ...baseParams,
@@ -4413,6 +4689,8 @@ describe('Server Config (config.ts)', () => {
       );
     });
 
+    // 【補足】初回スキル探索の後に登録した onSkillChange リスナーには、直近の変更が 1 回だけ再送（replay）され、
+    // 購読解除後は呼ばれないことを確認する。遅れて購読した UI 部品も最新状態を受け取れるようにするための仕組み。
     it('replays skill change subscriptions registered after initial discovery', async () => {
       const config = new Config({
         ...baseParams,
@@ -4440,6 +4718,11 @@ describe('Server Config (config.ts)', () => {
     // to startupRuntime.onChange('skills'), not to onSkillChange. Without this
     // test, removing the emitChange('skills') call in emitSkillChange would
     // silently kill skill-driven command reloads with no failing test.
+    //
+    // 日本語
+    // slashCommandProcessor はスラッシュコマンド一覧の再読み込みを、onSkillChange ではなく
+    // startupRuntime.onChange('skills') の購読で行っている。このテストが無いと、emitSkillChange 内の
+    // emitChange('skills') 呼び出しを消しても、失敗するテストが 1 つも無いままスキル起点のコマンド再読み込みが黙って壊れてしまう。
     it('emits the skills startup-change event when skills reload', async () => {
       const config = new Config({
         ...baseParams,
@@ -4464,6 +4747,7 @@ describe('Server Config (config.ts)', () => {
       unsubscribe();
     });
 
+    // 【補足】ディスク再読み込みではなく、メモリ上でのスキル更新（notifySkillsChanged）でも同じイベントが出ることを確認する。
     it('emits the skills startup-change event for in-memory skill updates', async () => {
       const config = new Config({
         ...baseParams,
@@ -4488,6 +4772,7 @@ describe('Server Config (config.ts)', () => {
       unsubscribe();
     });
 
+    // 【補足】変更通知がキューに積まれて配信待ちの間に購読したリスナーが、replay と通常配信で二重に呼ばれないことを確認する。
     it('does not double-fire late skill-change subscribers during queued dispatch', async () => {
       const config = new Config({
         ...baseParams,
@@ -4509,6 +4794,7 @@ describe('Server Config (config.ts)', () => {
       expect(listener).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】初回スキル探索が失敗したら、起動ゲート 'commands' を 'degraded' にして理由を記録することを確認する（起動自体は続行）。
     it('marks commands degraded when initial skill discovery fails', async () => {
       const config = new Config({
         ...baseParams,
@@ -4536,6 +4822,7 @@ describe('Server Config (config.ts)', () => {
       });
     });
 
+    // 【補足】起動戦略 mcpInitializationWaitStrategy: 'none' を指定すれば、非対話でも MCP を待たないことを確認する。
     it('should let startup strategy skip MCP wait for non-interactive config', async () => {
       const config = new Config({
         ...baseParams,
@@ -4575,6 +4862,7 @@ describe('Server Config (config.ts)', () => {
       expect(mcpStarted).toBe(true);
     });
 
+    // 【補足】逆に 'full' を指定すれば、対話モードでも MCP の完了を待つことを確認する（既定の挙動を戦略で上書きできる）。
     it('should let startup strategy wait for MCP in interactive config', async () => {
       const config = new Config({
         ...baseParams,
@@ -4607,6 +4895,8 @@ describe('Server Config (config.ts)', () => {
       expect(mcpStarted).toBe(true);
     });
 
+    // 【補足】モデル世代の提供状況フラグ（Gen 3.1 系が利用可能か）。Qoder 認証では常に true を返す。
+    // 【推測】元は上流（Gemini CLI）のプレビューモデル判定の名残で、Qoder 向けに固定値化されている。
     describe('getGen31LaunchedSync', () => {
       it.each([
         AuthType.QODER_BROWSER,
@@ -4618,6 +4908,7 @@ describe('Server Config (config.ts)', () => {
         expect(config.getGen31LaunchedSync()).toBe(true);
       });
 
+      // 【補足】認証前でも各モデル既定フラグが既定値（利用可・アクセス拒否なし）のまま保たれることを確認する。
       it('preserves model defaults before authentication', async () => {
         const config = new Config(baseParams);
         expect(config.getGen31LaunchedSync()).toBe(true);
@@ -4644,7 +4935,9 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】refreshAuth()（認証方式の切り替え・再認証）時のモデル選択や状態更新の検証。
   describe('refreshAuth', () => {
+    // 【補足】「CLI モデルアンカー」: CLI 引数（--model 等）で指定したモデルを、認証後のモデル一覧解決でも優先して保つ仕組み。
     describe('CLI model anchor', () => {
       beforeEach(() => {
         vi.stubEnv(ENV_MODEL, '');
@@ -4652,6 +4945,10 @@ describe('Server Config (config.ts)', () => {
 
       afterEach(() => vi.unstubAllEnvs());
 
+      // 【補足】テスト用の組み立て。保存済み設定に存在しないモデル 'cmodel' を書いておき、CLI からは 'auto' を指定した
+      // Config を作る。プロバイダーは 'auto' だけを知っている偽物（`satisfies ModelProvider` は「型に合っているか検査するが、
+      // 推論された具体的な型はそのまま保つ」TypeScript の構文。Java の implements 宣言に近いチェックを式に対して行う）。
+      // mutate はユーザー設定ファイルへの書き込みで、テストでは「書き込まれないこと」を確認するのに使う。
       function setup() {
         const selected: Model = {
           key: 'auto',
@@ -4711,6 +5008,8 @@ describe('Server Config (config.ts)', () => {
         };
       }
 
+      // 【補足】（テスト名の訳: Config の構築時にプロバイダー工厂を 1 回呼び、dispose で自セッションのプロバイダーを閉じる）
+      // Config ごとに別々のプロバイダーインスタンスが作られ、片方の破棄がもう片方に影響しないことを確認する。
       it('Config 构造时调用工厂一次，dispose 关闭本会话 provider', async () => {
         const { config, provider } = setup();
         const modelProviderFactory = vi.fn(() => [
@@ -4742,6 +5041,8 @@ describe('Server Config (config.ts)', () => {
         expect(secondProvider.stop).toHaveBeenCalledOnce();
       });
 
+      // 【補足】fakeResponses（録画済み応答の再生）を指定したセッションは、本物のプロバイダーを一切作らず、
+      // 指定したモデル名だけを持つオフライン用モデル一覧で動くことを確認する。
       it('keeps explicit fake-response sessions independent of live providers', async () => {
         const modelProviderFactory = vi.fn(() => {
           throw new Error('Replay must not construct live providers');
@@ -4767,6 +5068,8 @@ describe('Server Config (config.ts)', () => {
         }
       });
 
+      // 【補足】保存済みモデル（cmodel）が一覧に無い場合、CLI で指定したモデル（auto）をアンカーとして使い、
+      // 設定ファイルは書き換えない（mutate が呼ばれない）ことを確認する。マネージャーの起動前後どちらでも同じ結果になること。
       it.each([true, false])(
         'anchors the CLI model instead of a missing saved model (manager started: %s)',
         async (started) => {
@@ -4788,6 +5091,8 @@ describe('Server Config (config.ts)', () => {
         },
       );
 
+      // 【補足】CLI モデルの解決（非同期のモデル検索）中にユーザーが別モデル（lite）へ切り替えた場合、
+      // 解決結果が後から届いても新しい選択を上書きしないことを確認する（非同期処理の競合状態 race condition 対策）。
       it('does not overwrite a newer session model while resolving the CLI model', async () => {
         const { config, manager, provider, selected, mutate } = setup();
         const next = { ...selected, key: 'lite' };
@@ -4829,10 +5134,11 @@ describe('Server Config (config.ts)', () => {
 
       await config.refreshAuth(authType);
 
-      // Verify that the auth snapshot is updated
+      // Verify that the auth snapshot is updated （認証スナップショットが更新されたことを確認する）
       expect(config.getContentGeneratorConfig()?.authType).toBe(authType);
     });
 
+    // 【補足】認証を更新したら、モデルの利用可否状態（直前のエラーによる一時的な利用不可など）をリセットすることを確認する。
     it('should reset model availability status', async () => {
       const config = new Config(baseParams);
       const service = config.getModelAvailabilityService();
@@ -4843,6 +5149,8 @@ describe('Server Config (config.ts)', () => {
       expect(spy).toHaveBeenCalled();
     });
 
+    // 【補足】認証方式の切り替え時、会話履歴から思考（thought: 推論過程）の部分を取り除く処理がセッションランタイム経由で呼ばれるかを確認する。
+    // 【注意: 実装との差異】テスト名は上流由来の「GenAI → Vertex」だが、実際には QODER_BROWSER → QODER_BROWSER で検証している。
     it('should strip thoughts when switching from GenAI to Vertex with an active session runtime', async () => {
       const config = new Config(baseParams);
       const loopContext: AgentLoopContext = config;
@@ -4861,6 +5169,8 @@ describe('Server Config (config.ts)', () => {
       expect(stripSpy).toHaveBeenCalledWith();
     });
 
+    // 【補足】QODER_BROWSER → QODER_PAT の切り替えで思考の除去が行われることを確認する。
+    // 【注意: 実装との差異】テスト名は「GenAI → Vertex AI」だが、実際の認証種別は Qoder のもの。
     it('should strip thoughts when switching from GenAI to Vertex AI with an active session runtime', async () => {
       const config = new Config(baseParams);
       const loopContext: AgentLoopContext = config;
@@ -4879,6 +5189,7 @@ describe('Server Config (config.ts)', () => {
       expect(stripSpy).toHaveBeenCalledWith();
     });
 
+    // 【補足】QODER_PAT → QODER_BROWSER の切り替えでは思考の除去を行わないことを確認する（テスト名の「Vertex → GenAI」は上流の名残）。
     it('should not strip thoughts when switching from Vertex to GenAI even with an active session runtime', async () => {
       const config = new Config(baseParams);
       const loopContext: AgentLoopContext = config;
@@ -4897,6 +5208,7 @@ describe('Server Config (config.ts)', () => {
       expect(stripSpy).not.toHaveBeenCalled();
     });
 
+    // 【補足】セッションランタイムが登録されていなければ（会話がまだ無い）、思考の除去は呼ばれず、エラーにもならないことを確認する。
     it('should not strip thoughts without an active session runtime', async () => {
       const config = new Config(baseParams);
       const loopContext: AgentLoopContext = config;
@@ -4913,6 +5225,7 @@ describe('Server Config (config.ts)', () => {
       expect(stripSpy).not.toHaveBeenCalled();
     });
 
+    // 【補足】Qoder の 'auto' モデルは認証後もそのまま維持されることを確認する（別モデルへ勝手に切り替えない）。
     it('should keep Qoder auto model after authentication', async () => {
       const config = new Config({
         ...baseParams,
@@ -4938,12 +5251,13 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】以下しばらくは、コンストラクタ引数がゲッターに正しく反映されるかの基本テスト（userMemory、コンテキストファイル名、ファイルフィルタ等）。
   it('Config constructor should store userMemory correctly', () => {
     const config = new Config(baseParams);
 
     expect(config.getUserMemory()).toBe(USER_MEMORY);
-    // Verify other getters if needed
-    expect(config.getTargetDir()).toBe(path.resolve(TARGET_DIR)); // Check resolved path
+    // Verify other getters if needed （必要なら他のゲッターも確認する）
+    expect(config.getTargetDir()).toBe(path.resolve(TARGET_DIR)); // Check resolved path （解決済みの絶対パスを確認）
   });
 
   it('Config constructor should default userMemory to empty string if not provided', () => {
@@ -4954,6 +5268,7 @@ describe('Server Config (config.ts)', () => {
     expect(config.getUserMemory()).toBe('');
   });
 
+  // 【補足】コンテキストファイル（既定は QWEN.md 系のメモリファイル）の名前を指定すると、ローカル版（*.local.md）の名前も派生することを確認する。
   it('Config constructor should expose contextFileName when provided', () => {
     const paramsWithContextFile: ConfigParameters = {
       ...baseParams,
@@ -4986,7 +5301,7 @@ describe('Server Config (config.ts)', () => {
   });
 
   it('Config constructor should default the context filename when not provided', () => {
-    const config = new Config(baseParams); // baseParams has no contextFileName
+    const config = new Config(baseParams); // baseParams has no contextFileName （baseParams には contextFileName が無い）
 
     expect(config.getCurrentContextFileName()).toBe(DEFAULT_CONTEXT_FILENAME);
     expect(config.getAllContextFileNames()).toEqual([DEFAULT_CONTEXT_FILENAME]);
@@ -4998,6 +5313,11 @@ describe('Server Config (config.ts)', () => {
     // second session in the same process silently retargeted the first one's
     // memory discovery — and a session that configured nothing inherited
     // whatever the previous session had left behind.
+    //
+    // 日本語
+    // このメンバーが防いでいる退行: 以前はファイル名がモジュールレベルの変数にあり、Config のコンストラクタが毎回上書きしていた。
+    // そのため同じプロセスの 2 つ目のセッションが、1 つ目のセッションのメモリ探索の対象を黙って変えてしまい、
+    // さらに何も設定しなかったセッションは前のセッションが残した値を引き継いでしまっていた。
     const custom = new Config({
       ...baseParams,
       contextFileName: 'CUSTOM_AGENTS.md',
@@ -5009,6 +5329,7 @@ describe('Server Config (config.ts)', () => {
     expect(fallback.getCurrentContextFileName()).toBe(DEFAULT_CONTEXT_FILENAME);
   });
 
+  // 【補足】ファイル探索のフィルタ設定（.gitignore を尊重するか、独自の ignore ファイル等）の既定値と指定値の反映を確認する。
   it('should set default file filtering settings when not provided', () => {
     const config = new Config(baseParams);
     expect(config.getFileFilteringRespectGitIgnore()).toBe(
@@ -5051,6 +5372,8 @@ describe('Server Config (config.ts)', () => {
     expect(config.getCustomIgnoreFilePaths()).toStrictEqual([]);
   });
 
+  // 【補足】includeDirectories（追加の作業ディレクトリ）は構築直後にはワークスペースへ入れず、「保留リスト」に置くことを確認する。
+  // 【推測】追加ディレクトリはフォルダ信頼の確認などを経てから取り込むため。
   it('should initialize WorkspaceContext with includeDirectories', () => {
     const includeDirectories = ['dir1', 'dir2'];
     const paramsWithIncludeDirs: ConfigParameters = {
@@ -5061,11 +5384,11 @@ describe('Server Config (config.ts)', () => {
     const workspaceContext = config.getWorkspaceContext();
     const directories = workspaceContext.getDirectories();
 
-    // Should include only the target directory initially
+    // Should include only the target directory initially （最初はターゲットディレクトリだけが含まれるはず）
     expect(directories).toHaveLength(1);
     expect(directories).toContain(path.resolve(baseParams.targetDir));
 
-    // The other directories should be in the pending list
+    // The other directories should be in the pending list （他のディレクトリは保留リストに入っているはず）
     expect(config.getPendingIncludeDirectories()).toEqual(includeDirectories);
   });
 
@@ -5098,6 +5421,8 @@ describe('Server Config (config.ts)', () => {
     );
   });
 
+  // 【補足】チェックアウト（worktree 等）を切り替えたとき、ファイル探索サービスは新しいディレクトリで作り直すが、
+  // ファイルシステムサービス（読み書きの実装）は差し替えずに使い続けることを確認する。
   it('refreshes file discovery without replacing the file system after switching checkouts', () => {
     const config = new Config(baseParams);
     const initialFileService = config.getFileService();
@@ -5118,6 +5443,7 @@ describe('Server Config (config.ts)', () => {
     );
   });
 
+  // 【補足】外部から設定した独自のファイルシステムサービス（例: IDE 連携用）は、チェックアウト切り替え後も保持されることを確認する。
   it('preserves a custom file system service while switching checkouts', () => {
     const config = new Config(baseParams);
     const customFileSystemService = {} as FileSystemService;
@@ -5131,6 +5457,8 @@ describe('Server Config (config.ts)', () => {
   });
 
 
+  // 【補足】プラン設定（planSettings.directory: プランモードで作る計画ファイルの保存先）が Storage.setCustomPlansDir に渡ることを確認する。
+  // testCases 配列を forEach で回して it を動的生成している（it.each と同じ目的の古い書き方）。
   describe('Plan Settings', () => {
     const testCases = [
       {
@@ -5168,6 +5496,8 @@ describe('Server Config (config.ts)', () => {
   });
 
 
+  // 【補足】以下の describe 群は単純な設定値の既定値/指定値の確認: ripgrep 使用（既定 true）、ターミナルの代替画面バッファ（既定 false）、
+  // イベント駆動スケジューラ（既定 true）、シェルツールの無出力タイムアウト（秒→ミリ秒変換）、API 失敗時の続行。
   describe('UseRipgrep Configuration', () => {
     it('should default useRipgrep to true when not provided', () => {
       const config = new Config(baseParams);
@@ -5252,7 +5582,7 @@ describe('Server Config (config.ts)', () => {
     it('should convert provided seconds to milliseconds', () => {
       const params: ConfigParameters = {
         ...baseParams,
-        shellToolInactivityTimeout: 10, // 10 seconds
+        shellToolInactivityTimeout: 10, // 10 seconds （10 秒を指定）
       };
       const config = new Config(params);
       expect(config.getShellToolInactivityTimeout()).toBe(10000);
@@ -5260,6 +5590,7 @@ describe('Server Config (config.ts)', () => {
   });
 
   describe('ContinueOnFailedApiCall Configuration', () => {
+    // 【注意: 実装との差異】テスト名は「既定値は false」だが、実際の期待値は true（getContinueOnFailedApiCall() の既定は true）。
     it('should default continueOnFailedApiCall to false when not provided', () => {
       const config = new Config(baseParams);
       expect(config.getContinueOnFailedApiCall()).toBe(true);
@@ -5284,7 +5615,15 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】ツール登録簿（ToolRegistry）の構築に関する検証。どのツールをどの条件で登録するかを見る。
   describe('createToolRegistry', () => {
+    // 【補足】CodeMode（モデルがツールを個別に呼ぶ代わりに、コードを書いて複数ツールをまとめて実行させる機能）の
+    // 機能ゲート（feature gate）。有効になるかどうかは次の組み合わせで決まる:
+    //   - env: 環境変数 CODE_MODE_FEATURE_ENV（'1' で強制有効、'0'/'false' で強制無効）
+    //   - gate: QCS のリモート設定（true/false、または { enabled, defaultMode }）
+    //   - mode: ユーザー設定 codeMode.mode（'on' / 'only' / 'off' / 未設定）
+    //   - supported: 実行環境が CodeMode に対応しているか
+    // expected は最終的な公開状態（'on' = 通常ツールと併用、'only' = CodeMode のみ、undefined = 無効）。
     describe('CodeMode feature gate', () => {
       beforeEach(() => {
         vi.stubEnv(CODE_MODE_FEATURE_ENV, undefined);
@@ -5296,6 +5635,8 @@ describe('Server Config (config.ts)', () => {
         vi.unstubAllEnvs();
       });
 
+      // 【補足】上記の組み合わせ表で「CodeMode / CodeModeWait ツールの登録」と「getCodeModeExposure() の値」が常に一致することを確認する。
+      // また、リモート設定の準備完了待ち（ensureConfigReadyForRequest）は、対応環境かつモードが off 以外のときだけ 1 回呼ばれる。
       it.each([
         { gate: undefined, mode: 'on', supported: true, expected: undefined },
         { gate: false, mode: 'only', supported: true, expected: undefined },
@@ -5476,6 +5817,7 @@ describe('Server Config (config.ts)', () => {
         },
       );
 
+      // 【補足】リモートの機能ゲートの初期値が届くまで CodeMode の登録を待ち、届いた値（有効）に従って登録することを確認する。
       it.each(['on', undefined])(
         'waits for the initial gate value before registering CodeMode with local mode %s',
         async (mode) => {
@@ -5513,6 +5855,8 @@ describe('Server Config (config.ts)', () => {
         },
       );
 
+      // 【補足】isCodeModeFeatureGateEnabled() は設定画面向けに「現在のゲートの値」をそのまま返す（ローカルで off にしていても関係ない）。
+      // 環境変数は QCS より優先される。
       it('exposes the current gate for settings independently of a locally disabled mode', async () => {
         vi.spyOn(codeModeSettings, 'isCodeModeSupported').mockReturnValue(true);
         let enabled: boolean | undefined;
@@ -5539,6 +5883,7 @@ describe('Server Config (config.ts)', () => {
         expect(config.isCodeModeFeatureGateEnabled()).toBe(false);
       });
 
+      // 【補足】ローカルのモードが未設定だった場合に、次回起動時にどのモードになるか（getCodeModeDefaultMode）を報告できることを確認する。
       it('reports what an unset local mode resolves to on the next start', async () => {
         const supported = vi
           .spyOn(codeModeSettings, 'isCodeModeSupported')
@@ -5566,6 +5911,7 @@ describe('Server Config (config.ts)', () => {
         expect(config.getCodeModeDefaultMode()).toBe('off');
       });
 
+      // 【補足】リモート設定の準備が失敗した場合、安全側に倒して CodeMode は無効のままにすることを確認する。
       it('keeps CodeMode disabled if configuration readiness fails', async () => {
         vi.spyOn(codeModeSettings, 'isCodeModeSupported').mockReturnValue(true);
         setConfigClient({ getValue: () => true });
@@ -5588,6 +5934,8 @@ describe('Server Config (config.ts)', () => {
         ).toBe(false);
       });
 
+      // 【補足】ゲートの値はセッション開始時のスナップショットで固定され、途中で変わっても既存セッションには反映しない。
+      // 新しく作ったセッションだけが新しい値を読む（ツール一覧が会話途中で変わると混乱やキャッシュ無効化を招くため）。
       it.each([false, true])(
         'keeps the gate snapshot %s for this session and reads updates in new sessions',
         async (initial) => {
@@ -5619,6 +5967,7 @@ describe('Server Config (config.ts)', () => {
         },
       );
 
+      // 【補足】リモートの defaultMode が変わっても、既存セッションの公開状態は変わらないことを確認する。
       it('keeps the remote default stable in existing sessions when it changes', async () => {
         vi.spyOn(codeModeSettings, 'isCodeModeSupported').mockReturnValue(true);
         let defaultMode = 'on';
@@ -5639,6 +5988,9 @@ describe('Server Config (config.ts)', () => {
       });
     });
 
+    // 【補足】シェル機能（Bash / PowerShell のどちらを公開するか）の判定結果は Config ごとに保持され、
+    // 2 つの Config の初期化やツール登録簿の再構築が交互に起きても混ざらないことを確認する。
+    // first は Windows+PowerShell、second は Bash という別々のスナップショットを mockResolvedValueOnce で順に返している。
     it('keeps shell capabilities isolated across interleaved Config initialization and registry rebuilds', async () => {
       const gates = await import('../tools/powerShellFeatureGate.js');
       const runtime = await import('../utils/shell/powerShell.js');
@@ -5701,6 +6053,8 @@ describe('Server Config (config.ts)', () => {
       }
     });
 
+    // 【補足】Git Bash が無い Windows では、どの起動形態（対話/ACP/非対話）でも QCS の PowerShell ツール設定に従い、
+    // 有効なら PowerShell ツール、無効なら Bash（ShellTool）を登録することを確認する。
     it.each([
       { interactive: true, acpMode: true, enabled: true },
       { interactive: true, acpMode: true, enabled: false },
@@ -5767,6 +6121,8 @@ describe('Server Config (config.ts)', () => {
       },
     );
 
+    // 【補足】Windows 以外（ここでは macOS）でも、環境変数で明示的に opt-in した場合だけ PowerShell ツールを登録し、
+    // そのスキーマ（モデルに渡すツール定義: 必須引数 command、許可プロパティ一覧、説明文）が正しいことを確認する。
     it.each([
       { acpMode: false, interactive: false, override: '', enabled: false },
       { acpMode: false, interactive: false, override: 'false', enabled: false },
@@ -5824,6 +6180,8 @@ describe('Server Config (config.ts)', () => {
       },
     );
 
+    // 【補足】PowerShell の実行ファイルが見つからない場合は、PowerShell ツールを登録せず Bash にフォールバックし、
+    // 機能スナップショット（capabilities）もそれに合わせて書き換えることを確認する。
     it.each(['bash', 'powershell'] as const)(
       'handles a missing PowerShell runtime with default shell %s',
       async (defaultShell) => {
@@ -5868,6 +6226,8 @@ describe('Server Config (config.ts)', () => {
       },
     );
 
+    // 【補足】coreTools で制限を書いていてもツール自体は全部登録する（拒否は権限コンテキスト側で判定する）ことを確認する。
+    // また画像検索・動画生成・Web 検索などの製品固有ツールはベースの Core 登録簿には含めない。
     it('should register all tools unconditionally (deny handled by permission context)', async () => {
       const params: ConfigParameters = {
         ...baseParams,
@@ -5893,6 +6253,7 @@ describe('Server Config (config.ts)', () => {
       expect(wasReadFileToolRegistered).toBe(true);
 
       // Product tools must come from qoder, never the base Core registry.
+      // （日本語訳）製品固有のツールは qoder 側から提供されるべきで、ベースの Core の登録簿から登録してはならない。
       const registeredNames = registerToolMock.mock.calls.map(
         (call) => call[0].name,
       );
@@ -5903,6 +6264,7 @@ describe('Server Config (config.ts)', () => {
       expect(registeredNames).not.toContain('ImageGen');
     });
 
+    // 【補足】Bash PTY 系ツール（対話的なコマンドへの入力送信・出力取得・端末サイズ変更）は、機能ゲートの環境変数が有効なときだけ登録する。
     it('should not register Bash PTY tools unless the feature gate is enabled', async () => {
       delete process.env[ENV_ENABLE_BASH_PTY_TOOLS];
       const config = new Config(baseParams);
@@ -5957,6 +6319,7 @@ describe('Server Config (config.ts)', () => {
       expect(registeredToolNames).toContain(WORKFLOW_TOOL_NAME);
     });
 
+    // 【補足】plan: true なら、プランモードの開始/終了ツールを登録することを確認する。
     it('should register EnterPlanModeTool and ExitPlanModeTool when plan is enabled', async () => {
       const params: ConfigParameters = {
         ...baseParams,
@@ -5980,6 +6343,8 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
+  // 【補足】ツール出力を切り詰める閾値（文字数）の計算。計算式は「4 ×（モデルのトークン上限 − 直近プロンプトのトークン数）」
+  // （1 トークン ≒ 4 文字の概算）で、これと既定値/指定値の小さい方を使う。コンテキストウィンドウを溢れさせないための安全弁。
   describe('getTruncateToolOutputThreshold', () => {
     let tokenCountSpy: MockInstance<() => number>;
 
@@ -5992,6 +6357,8 @@ describe('Server Config (config.ts)', () => {
       tokenCountSpy.mockRestore();
     });
 
+    // 【注意: 実装との差異】テスト名は「計算値が既定値より小さい場合は計算値を返す」だが、下の計算では計算値 124000 > 既定値 40000 で、
+    // 実際には既定値を返すケースになっている。
     it('should return the calculated threshold when it is smaller than the default', () => {
       const config = new Config(baseParams);
       vi.mocked(tokenLimit).mockReturnValue(32000);
@@ -6000,6 +6367,7 @@ describe('Server Config (config.ts)', () => {
       );
       // 4 * (32000 - 1000) = 4 * 31000 = 124000
       // default is 40_000, so min(124000, 40000) = 40000
+      // （日本語訳）4 ×（32000 − 1000）= 124000。既定値は 40_000 なので min(124000, 40000) = 40000。
       expect(config.getTruncateToolOutputThreshold(undefined)).toBe(40_000);
     });
 
@@ -6011,6 +6379,7 @@ describe('Server Config (config.ts)', () => {
       );
       // 4 * (2_000_000 - 500_000) = 4 * 1_500_000 = 6_000_000
       // default is 40_000
+      // （日本語訳）4 ×（2_000_000 − 500_000）= 6_000_000。既定値は 40_000。
       expect(config.getTruncateToolOutputThreshold(undefined)).toBe(40_000);
     });
 
@@ -6026,6 +6395,7 @@ describe('Server Config (config.ts)', () => {
       );
       // 4 * (8000 - 2000) = 4 * 6000 = 24000
       // custom threshold is 50000
+      // （日本語訳）4 ×（8000 − 2000）= 24000。指定した閾値は 50000 なので小さい方の 24000 になる。
       expect(config.getTruncateToolOutputThreshold(undefined)).toBe(24000);
 
       vi.mocked(tokenLimit).mockReturnValue(32000);
@@ -6034,10 +6404,12 @@ describe('Server Config (config.ts)', () => {
       );
       // 4 * (32000 - 1000) = 124000
       // custom threshold is 50000
+      // （日本語訳）4 ×（32000 − 1000）= 124000。指定した閾値 50000 の方が小さいので 50000 になる。
       expect(config.getTruncateToolOutputThreshold(undefined)).toBe(50000);
     });
   });
 
+  // 【補足】会話トピック（TopicState）が Config インスタンスごとに独立していることを確認する。
   it('should have independent TopicState across instances', () => {
     const config1 = new Config(baseParams);
     const config2 = new Config(baseParams);
@@ -6050,6 +6422,10 @@ describe('Server Config (config.ts)', () => {
   });
 });
 
+// 【補足】権限モードの変更（setPermissionMode）とフォルダ信頼（folder trust）の関係を検証するスイート。
+// 未信頼のフォルダでは危険なモード（bypass permissions = yolo、AUTO_EDIT）に切り替えられない。
+// また auto モードは「安全かどうかを判定する分類器モデル（classifier）」が使えるときだけ許可される。
+// 後半はセッションランタイム経由の処理（ツール更新、思考除去、タイトル保存など）の委譲も確認している。
 describe('setPermissionMode with folder trust', () => {
   const baseParams: ConfigParameters = {
     loadedSettings: createEmptyLoadedSettings(),
@@ -6060,6 +6436,8 @@ describe('setPermissionMode with folder trust', () => {
     cwd: '.',
   };
 
+  // 【補足】未信頼フォルダでは特権的な権限モード（'yolo' = 全ツール自動許可、'acceptEdits' = 編集を自動許可）への切り替えを拒否する。
+  // 悪意のあるリポジトリを開いただけで危険な操作が自動実行されるのを防ぐためのセキュリティ上の門番。
   it('should throw an error when setting bypass permissions mode in an untrusted folder', () => {
     const config = new Config(baseParams);
     vi.spyOn(config, 'isTrustedFolder').mockReturnValue(false);
@@ -6090,6 +6468,7 @@ describe('setPermissionMode with folder trust', () => {
     expect(() => config.setPermissionMode('default')).not.toThrow();
   });
 
+  // 【補足】設定 security.disableYoloMode が true なら、信頼済みフォルダでも yolo への切り替え・yolo での構築を拒否する。
   it('should throw when setting bypass permissions mode if disableYoloMode is true', () => {
     const params = { ...baseParams, loadedSettings: createEmptyLoadedSettings() };
     params.loadedSettings.merged.security = {
@@ -6115,6 +6494,8 @@ describe('setPermissionMode with folder trust', () => {
     ).toThrow(BYPASS_PERMISSIONS_DISABLED_MESSAGE);
   });
 
+  // 【補足】auto モードは各ツール呼び出しの安全性を分類器（classifier）に判定させるモード。
+  // 分類器 'llm' はメインモデルを使うので、モデルが解決できない（空文字）なら auto を拒否する。
   it('refuses auto mode when the classifier model cannot be resolved', () => {
     const config = new Config(baseParams);
     attachTestPermission(config);
@@ -6130,6 +6511,7 @@ describe('setPermissionMode with folder trust', () => {
     expect(config.getPermissionMode()).toBe('default');
   });
 
+  // 【補足】分類器 'jev'（外部の判定サービス）が QCS で有効かつ設定済みなら、LLM 側のモデルが無くても auto を許可する。
   it('allows a configured Jev without resolving the LLM classifier alias', () => {
     setConfigClient({
       getValue: (_namespace, key) =>
@@ -6151,6 +6533,7 @@ describe('setPermissionMode with folder trust', () => {
     expect(() => config.setPermissionMode('auto')).not.toThrow();
   });
 
+  // 【補足】Jev が選ばれていても、判定サービスの設定（judgment）が無く利用できない場合は auto を拒否する。
   it('refuses unavailable Jev even when the LLM alias exists', () => {
     setConfigClient({
       getValue: (_namespace, key) =>
@@ -6179,6 +6562,7 @@ describe('setPermissionMode with folder trust', () => {
     expect(config.getPermissionMode()).toBe('auto');
   });
 
+  // 【補足】QCS の Jev ゲートが無効なら、Judge 設定が不完全でも LLM 分類器の可否だけで判断する（ここではモデルがあるので許可）。
   it('uses LLM availability while the Jev gate is off, even with invalid Judge settings', () => {
     setConfigClient(null);
     const config = new Config(baseParams);
@@ -6192,6 +6576,7 @@ describe('setPermissionMode with folder trust', () => {
     expect(() => config.setPermissionMode('auto')).not.toThrow();
   });
 
+  // 【補足】逆に Jev ゲートが無効なら、Jev の設定が揃っていても LLM が使えない状態の抜け道にはならない（拒否）。
   it('does not use configured Jev availability to bypass an unavailable LLM when QCS is off', () => {
     setConfigClient(null);
     const config = new Config(baseParams);
@@ -6209,6 +6594,8 @@ describe('setPermissionMode with folder trust', () => {
   });
 
 
+  // 【補足】フォルダ信頼が付与されたら、再起動なしでプロジェクトのフックを読み込み直して有効化することを確認する。
+  // setTimeout(0) を 2 回 await しているのは、内部の非同期処理（イベントループのタスク）が一巡するのを待つため。
   it('should reload hooks when trust is granted (so project hooks activate without restart)', async () => {
     const refreshedProjectHooks = {
       PreToolUse: [
@@ -6244,6 +6631,7 @@ describe('setPermissionMode with folder trust', () => {
     expect(config.getProjectHooks()).toEqual(refreshedProjectHooks);
   });
 
+  // 【補足】信頼が取り消されたら、プロジェクト由来のスキルを外すためにスキルを再読み込みすることを確認する。
   it('should reload skills when folder trust is revoked', () => {
     const config = new Config({
       ...baseParams,
@@ -6262,12 +6650,14 @@ describe('setPermissionMode with folder trust', () => {
 
   it('should NOT throw an error when setting any mode if trustedFolder is undefined', () => {
     const config = new Config(baseParams);
-    vi.spyOn(config, 'isTrustedFolder').mockReturnValue(true); // isTrustedFolder defaults to true
+    vi.spyOn(config, 'isTrustedFolder').mockReturnValue(true); // isTrustedFolder defaults to true （isTrustedFolder の既定値は true）
     expect(() => config.setPermissionMode('yolo')).not.toThrow();
     expect(() => config.setPermissionMode('acceptEdits')).not.toThrow();
     expect(() => config.setPermissionMode('default')).not.toThrow();
   });
 
+  // 【補足】yolo に入るとシステムプロンプト（system instruction）の内容が変わるため、更新処理が呼ばれることを確認する。
+  // 一方、Plan/yolo 以外のモード同士の切り替えではプロンプトを作り直さない（無駄なキャッシュ無効化を避ける）。
   it('should update system instruction when entering bypass permissions mode', async () => {
     const config = new Config(baseParams);
     vi.spyOn(config, 'isTrustedFolder').mockReturnValue(true);
@@ -6295,6 +6685,7 @@ describe('setPermissionMode with folder trust', () => {
     expect(updateSpy).not.toHaveBeenCalled();
   });
 
+  // 【補足】会話メッセージの取得はセッションランタイムが登録したアクセサー経由。未登録なら空配列を返す。
   it('should return empty conversation messages without an active session owner', () => {
     const config = new Config(baseParams);
 
@@ -6313,6 +6704,9 @@ describe('setPermissionMode with folder trust', () => {
     expect(config.getConversationMessages()).toBe(messages);
   });
 
+  // 【補足】サブエージェント等のフォーク（fork）時に親から受け継ぐツールスキーマは、実際に送った直近リクエストの
+  // スナップショットから取る（ToolRegistry から作り直さない）ことを確認する。プロンプトキャッシュを共有するために、
+  // 親と全く同じスキーマを使う必要があるため。スナップショットが空配列なのは「リクエスト無し（undefined）」とは区別する。
   it.each(['full', 'lean'] as const)(
     'inherits parent tool schemas from the actual %s request snapshot',
     (bundle) => {
@@ -6340,6 +6734,7 @@ describe('setPermissionMode with folder trust', () => {
       expect(config.getParentToolSchemas()).toBe(schemas);
 
       // An empty materialized parent surface is different from no request.
+      // （日本語訳）空の（実体化済みの）親のツール一覧は、「リクエストがまだ無い」状態とは別物として扱う。
       snapshot = { toolSchemas: [] } as unknown as CacheSafeQuerySnapshot;
       expect(config.getParentToolSchemas()).toBe(snapshot.toolSchemas);
       expect(config.getParentToolSchemas()).toEqual([]);
@@ -6350,6 +6745,9 @@ describe('setPermissionMode with folder trust', () => {
     },
   );
 
+  // 【補足】以下 4 件は、Config 自身は処理を持たず、登録されたセッションランタイム（registerSessionRuntimeBinding）に
+  // 委譲することを確認する: ツール一覧の更新、思考の除去、セッションタイトルの保存、worktree 状態の記録。
+  // Config（設定層）と実行中の会話（ランタイム層）の依存方向を逆転させるための仕組み。
   it('should route tool refresh through the registered session runtime binding', async () => {
     const config = new Config(baseParams);
     const refreshRuntimeContext = vi.fn();
@@ -6420,6 +6818,8 @@ describe('setPermissionMode with folder trust', () => {
   });
 
 
+  // 【補足】ripgrep を使うかどうかの設定に関わらず、検索ツール RipGrepTool は常に登録されることを確認する。
+  // 【推測】useRipgrep=false でもツール内部でフォールバック検索を行うため、登録自体は分けていない。
   describe('registerCoreTools', () => {
     beforeEach(() => {
       vi.clearAllMocks();
@@ -6451,6 +6851,7 @@ describe('setPermissionMode with folder trust', () => {
   });
 });
 
+// 【補足】isYoloModeDisabled(): 設定で無効化されているか、フォルダが未信頼なら true（yolo を使えない）。
 describe('isYoloModeDisabled', () => {
   const baseParams: ConfigParameters = {
     loadedSettings: createEmptyLoadedSettings(),
@@ -6496,6 +6897,7 @@ describe('isYoloModeDisabled', () => {
   });
 });
 
+// 【補足】フック設定（hooks）の取得と、その中にネストされた setModel / provider-owned preferences の検証。
 describe('Config getHooks', () => {
   const baseParams: ConfigParameters = {
     loadedSettings: createEmptyLoadedSettings(),
@@ -6567,10 +6969,13 @@ describe('Config getHooks', () => {
 
     const retrievedHooks = config.getHooks();
     expect(retrievedHooks).toEqual(allEventHooks);
-    expect(Object.keys(retrievedHooks!)).toHaveLength(8); // All hook event types
+    expect(Object.keys(retrievedHooks!)).toHaveLength(8); // All hook event types （全フックイベント種別）
   });
 
+  // 【補足】モデル切り替え（setModel(model, isTemporary)）。第 2 引数 true は「一時的な選択（保存しない）」を意味する。
+  // onModelChange は設定ファイルへの保存コールバックで、false を返すと保存失敗とみなされる。
   describe('setModel', () => {
+    // 【補足】保存に失敗しても（false を返す）、セッション内のモデルは切り替わったままで、再試行すれば保存できることを確認する。
     it('reports persistence failure while keeping the session model and allows retry', async () => {
       const onModelChange = vi.fn().mockReturnValue(false);
       const config = new Config({ ...baseParams, onModelChange });
@@ -6636,6 +7041,7 @@ describe('Config getHooks', () => {
       expect(spy).toHaveBeenCalled();
     });
 
+    // 【補足】フォールバック（一時的に別モデルを使用中）の状態で現在のモデルを再指定すると、アクティブモデルが元に戻ることを確認する。
     it('should reset active model when setModel is called with the current model after a fallback', async () => {
       const config = new Config(baseParams);
       const originalModel = config.getModel();
@@ -6682,22 +7088,28 @@ describe('Config getHooks', () => {
         onModelChange,
       });
 
-      // Temporary selection
+      // Temporary selection （一時的な選択）
       await config.setModel(DEFAULT_MODEL, true);
       expect(onModelChange).not.toHaveBeenCalled();
 
-      // Persist selection of the same model
+      // Persist selection of the same model （同じモデルを保存付きで選択）
       await config.setModel(DEFAULT_MODEL, false);
       expect(onModelChange).toHaveBeenCalledWith(DEFAULT_MODEL);
     });
   });
 
+  // 【補足】「プロバイダーが持つモデル設定の好み（preferences）」の検証。reasoning effort（推論の深さ）、temperature、
+  // contextWindow などをモデルごとに保持し、ユーザー設定ファイル（model.preferences）へ保存する仕組み。
+  // テスト名が中国語のため、各 it に日本語の説明を付けている。
   describe('provider-owned preferences', () => {
     const configs: Config[] = [];
     afterEach(async () => {
       await Promise.all(configs.splice(0).map((config) => config.dispose()));
       vi.unstubAllEnvs();
     });
+    // 【補足】テスト用の組み立て。ユーザー設定に 'local/main' の好み（effort=low、temperature=0.2、window=64000）を書いた状態で、
+    // main / other の 2 モデルを持つカスタムプロバイダーと Config を作る。source.mutate はディスク書き込みの監視用。
+    // createConfig で同じ設定を共有する 2 つ目の Config も作れる。afterEach で作った Config を全部破棄する。
     function setup(
       overrides: Partial<ConfigParameters> = {},
       preferences: Record<string, unknown> = {
@@ -6775,12 +7187,15 @@ describe('Config getHooks', () => {
         source,
       };
     }
+    // 【補足】キーからモデル一覧上の Model オブジェクトを取得し、無ければ例外にするヘルパー。
     async function listed(config: Config, key: string): Promise<Model> {
       const model = await config.getModelProviderManager().getModel(key);
       if (!model) throw new Error(`model ${key} not listed`);
       return model;
     }
 
+    // 【補足】（訳: SettingsService を共有していても、プロジェクトのプロバイダーは各 Config の cwd に基づいて組み立てられる）
+    // cwd ごとのワークスペース設定ファイルのパスで getProjectSettingsSources が呼ばれることを確認する。
     it('共享 SettingsService 的项目 provider 按各 Config 的 cwd 装配', () => {
       const settingsService = new SettingsService();
       const sources = vi
@@ -6809,6 +7224,8 @@ describe('Config getHooks', () => {
       }
     });
 
+    // 【補足】（訳: 起動引数はセッションの好みとしてメインモデルに書き込まれ、1 回のリクエストでの上書きはセッションの好みを汚さない）
+    // ディスクにも書き込まない（mutate が呼ばれない）。
     it('启动参数以会话偏好写入主模型，一次请求覆盖不污染会话偏好', async () => {
       const { config, providers, main, source } = setup({
         launchModelConfig: {
@@ -6838,6 +7255,8 @@ describe('Config getHooks', () => {
       expect(source.mutate).not.toHaveBeenCalled();
     });
 
+    // 【補足】（訳: 起動引数のうちモデルが対応していない項目は捨てられ、それ以外は通常どおり書き込まれる）
+    // effort 'max' は未対応なので既存の 'low' のまま、contextWindow は 128000 に更新される。
     it('启动参数中模型不支持的字段被丢弃，其余字段照常写入', async () => {
       const { config } = setup({
         launchModelConfig: {
@@ -6854,6 +7273,7 @@ describe('Config getHooks', () => {
       expect(preference?.context?.contextWindow).toBe(128000);
     });
 
+    // 【補足】（訳: settings.ultracode は、メインモデルに保存済みの effort が無いときに xhigh を補う）
     it('settings.ultracode 在主模型无已存 effort 时补 xhigh', async () => {
       const { config, main } = setup({ ultracode: true }, {});
       await config.initialize();
@@ -6865,6 +7285,8 @@ describe('Config getHooks', () => {
       expect(config.getUltracode()).toBe(true);
     });
 
+    // 【補足】（訳: settings.ultracode は、メインモデルに既に保存された effort があればそちらに譲る）
+    // その結果 UltraCode は有効にならない（getUltracode() が false）。
     it('settings.ultracode 让位于主模型已存的 effort', async () => {
       const { config, main } = setup({ ultracode: true });
       await config.initialize();
@@ -6876,6 +7298,7 @@ describe('Config getHooks', () => {
       expect(config.getUltracode()).toBe(false);
     });
 
+    // 【補足】（訳: 起動時に「思考オフ」にした好みは、モデルの既定の effort で上書きされない）
     it('启动时关闭思考的偏好不被模型默认档位覆盖', async () => {
       const { config, other } = setup(
         {},
@@ -6889,6 +7312,7 @@ describe('Config getHooks', () => {
       expect(result.config.reasoning?.effort).toBe('none');
     });
 
+    // 【補足】（訳: 2 つの Config のセッションの好み・モデル切り替え・破棄は互いに影響しない）
     it('两个 Config 的会话偏好、切模和关闭互不影响', async () => {
       const { config, createConfig, providers, main, other } = setup();
       const second = createConfig();
@@ -6921,6 +7345,7 @@ describe('Config getHooks', () => {
       );
     });
 
+    // 【補足】（訳: 明示的に undefined を設定して好みを消すと、実際の選択はモデルの既定値に戻る）
     it('显式 undefined 清除偏好后实际选择恢复默认', async () => {
       const { config, providers, main } = setup();
       await config.initialize();
@@ -6940,6 +7365,8 @@ describe('Config getHooks', () => {
       expect(result.config.context?.contextWindow).toBe(128000);
     });
 
+    // 【補足】（訳: モデル一覧が initialize より後に届いた場合、reconcile で起動引数を補って書き込み、しかも 2 回目以降は再適用しない）
+    // 2 回目の reconcile では、その間にユーザーが変えた値（64000）が起動引数（128000）で上書きされないことを確認している。
     it('模型目录晚于 initialize 到达时由 reconcile 补写启动参数，且不重放', async () => {
       const { config, providers } = setup({
         launchModelConfig: {
@@ -6970,6 +7397,7 @@ describe('Config getHooks', () => {
       ).toBe(64000);
     });
 
+    // 【補足】（訳: コンテキストウィンドウ選択機能のスイッチがオフのときは、ディスクから読み込んだ好みをモデル選択に使わず、ディスクも変更しない）
     it('窗口开关关闭时已灌入的磁盘偏好不参与选模且不改磁盘', async () => {
       configSourceMocks.getConfigValue.mockImplementation((key: string) =>
         key === 'context_window_selection' ? false : undefined,
@@ -6990,6 +7418,7 @@ describe('Config getHooks', () => {
       }
     });
 
+    // 【補足】（訳: 思考をオフにした後に Default へ戻すと、オフの意図だけが消え、他の好みは保持される）
     it('关闭思考后恢复 Default 清除关闭意图并保留其他偏好', async () => {
       const { config, main } = setup();
       await config.initialize();
@@ -7006,6 +7435,7 @@ describe('Config getHooks', () => {
       expect(result.config.sampling?.temperature).toBe(0.2);
     });
 
+    // 【補足】（訳: persist 指定時は変更内容（patch）をユーザー設定へ書き込む）第 3 引数 true のときだけディスクに保存される。
     it('persist 时把 patch 写入 user settings', async () => {
       const { config, main, source } = setup();
       await config.initialize();
@@ -7022,6 +7452,7 @@ describe('Config getHooks', () => {
       expect(source.mutate).toHaveBeenCalledOnce();
     });
 
+    // 【補足】（訳: 好みの変更は Config を通じてイベントで通知される）UI が effort 表示を更新するために使う。
     it('偏好变更经 Config 以事件通知', async () => {
       const { config, main } = setup();
       await config.initialize();
@@ -7040,6 +7471,8 @@ describe('Config getHooks', () => {
   });
 });
 
+// 【補足】モデル利用可否サービス（Availability Service）との連携。アクティブモデル（実際にリクエストに使うモデル。
+// フォールバック中は設定上のモデルと異なることがある）の取得・設定と、ターンごとのリセット委譲を確認する。
 describe('Availability Service Integration', () => {
   const baseModel = 'test-model';
   const baseParams: ConfigParameters = {
@@ -7103,6 +7536,8 @@ describe('Availability Service Integration', () => {
   });
 });
 
+// 【補足】名前は上流由来（Quota & Preview Model Access）だが、中身はプランモードの有効判定、メモリ（コンテキストファイル）の委譲、
+// スキル再読み込み（reloadSkills）の検証。
 describe('Config Quota & Preview Model Access', () => {
   describe('Config Quota & Preview Model Access', () => {
     const baseParams: ConfigParameters = {
@@ -7119,6 +7554,7 @@ describe('Config Quota & Preview Model Access', () => {
       vi.clearAllMocks();
     });
 
+    // 【補足】プランモード機能の有効判定。既定で true、plan: false を明示したときだけ false。
     describe('isPlanEnabled', () => {
       it('should return true by default', () => {
         const config = new Config(baseParams);
@@ -7142,6 +7578,7 @@ describe('Config Quota & Preview Model Access', () => {
       });
     });
   });
+  // 【補足】以下のテストは MemoryContextManager のモックを差し替え、グローバル/プラグイン/環境（プロジェクト）メモリに固定値を返させる。
   let config: Config;
   let mockMemoryContextManager: MemoryContextManager;
 
@@ -7162,6 +7599,9 @@ describe('Config Quota & Preview Model Access', () => {
     );
   });
 
+  // 【補足】MCP の指示文更新や自動メモリの機能ゲート変更によるメモリ再読み込みでは、
+  // 「AGENTS.md が大きすぎる」というサイズ警告だけを抑止する（notifyAgentsMdSizeWarning: false）ことを確認する。
+  // 起動時に一度警告すれば十分で、裏の更新のたびに繰り返し警告するとうるさいため。
   it('suppresses only the size notification for MCP and auto-memory context refreshes', async () => {
     config = new Config({
       loadedSettings: createEmptyLoadedSettings(),
@@ -7193,9 +7633,13 @@ describe('Config Quota & Preview Model Access', () => {
       { notifyAgentsMdSizeWarning: false },
     );
     // Flush the background handler before tearing down its mocks.
+    // （日本語訳）モックを片付ける前に、バックグラウンドのハンドラー（非同期処理）を最後まで流しておく。
     await Promise.resolve();
   });
 
+  // 【補足】メモリの取得が MemoryContextManager に委譲され、2 層構造で使われることを確認する:
+  //   Tier 1（システムプロンプト）… グローバルメモリのみ
+  //   Tier 2（セッションメモリ）… プラグイン＋プロジェクトのメモリを XML 風タグ（<loaded_context> 等）で囲んだもの
   it('should delegate memory to MemoryContextManager after initialization', async () => {
     config = new Config({
       loadedSettings: createEmptyLoadedSettings(),
@@ -7209,6 +7653,8 @@ describe('Config Quota & Preview Model Access', () => {
 
     // Manually set the memoryContextManager to simulate post-initialization state
     // (avoids calling initialize() in a test that only verifies memory access)
+    // （日本語訳）初期化後の状態を再現するため memoryContextManager を手動で設定する
+    // （メモリの取得だけを確認するテストなので initialize() の呼び出しを避けている）。
     (config as unknown as Record<string, unknown>)['memoryContextManager'] =
       mockMemoryContextManager;
 
@@ -7220,10 +7666,10 @@ describe('Config Quota & Preview Model Access', () => {
       jit: '',
     });
 
-    // Tier 1: system instruction gets only global memory
+    // Tier 1: system instruction gets only global memory （第 1 層: システム指示にはグローバルメモリだけが入る）
     expect(config.getSystemInstructionMemory()).toBe('Global Memory');
 
-    // Tier 2: session memory gets plugin + project formatted with XML tags
+    // Tier 2: session memory gets plugin + project formatted with XML tags （第 2 層: セッションメモリにはプラグイン＋プロジェクトのメモリが XML タグ付きで入る）
     const sessionMemory = config.getSessionMemory();
     expect(sessionMemory).toContain('<loaded_context>');
     expect(sessionMemory).toContain('<plugin_context>');
@@ -7235,11 +7681,14 @@ describe('Config Quota & Preview Model Access', () => {
     expect(sessionMemory).toContain('</project_context>');
     expect(sessionMemory).toContain('</loaded_context>');
 
-    // Verify state update (delegated to MemoryContextManager)
+    // Verify state update (delegated to MemoryContextManager) （状態の更新を確認する（MemoryContextManager に委譲されている））
     expect(config.getMemoryMdFileCount()).toBe(1);
     expect(config.getMemoryMdFilePaths()).toEqual(['/path/to/AGENTS.md']);
   });
 
+  // 【補足】スキル再読み込み時の挙動。Skill ツール（モデルがスキルを呼び出すためのツール）は静的に 1 つだけ登録されており、
+  // 再読み込みでツールを登録し直さない（ツール順序が変わるとプロンプトキャッシュが無効になるため）。
+  // 無効化スキル一覧（disabledSkills）や管理者設定（adminSkillsEnabled）は onReload の結果で更新する。
   describe('reloadSkills', () => {
     it('should refresh disabledSkills without rebuilding the static Skill tool', async () => {
       const mockOnReload = vi.fn().mockResolvedValue({
@@ -7340,6 +7789,7 @@ describe('Config Quota & Preview Model Access', () => {
 
       config = new Config(params);
       // Initially set some disabled skills
+      // （日本語訳）最初にいくつかのスキルを無効化済みにしておく（private フィールドに直接代入するため下の @ts-expect-error で型エラーを抑止）。
       // @ts-expect-error - accessing private
       config.disabledSkills = ['skill1'];
       await config.initialize();
@@ -7381,6 +7831,10 @@ describe('Config Quota & Preview Model Access', () => {
   });
 });
 
+// 【補足】実効コンテキストウィンドウ（getEffectiveContextWindow）の決め方:
+//   1. ユーザーが明示的に選んだウィンドウが、モデルの選択肢（available_context_windows）にあればそれを使う（tokenLimit で切り詰めない）
+//   2. 明示指定が無ければカタログの既定値（default_context_window）
+//   3. 明示指定が選択肢に無い値なら既定値にフォールバック
 describe('Context window configuration', () => {
   const baseParams: ConfigParameters = {
     loadedSettings: createEmptyLoadedSettings(),
@@ -7396,6 +7850,7 @@ describe('Context window configuration', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】20 万 / 40 万 / 100 万トークンのウィンドウを選べる 'large-context' モデルをモデル一覧に載せるヘルパー。
   function loadLargeContextModel(): void {
     mockListedModels([
       testListedModel('large-context', {
@@ -7410,6 +7865,7 @@ describe('Context window configuration', () => {
     ]);
   }
 
+  // 【補足】プロバイダーの好み（preferences）で保存されたコンテキストウィンドウの値をスタブするヘルパー。
   function stubPreferredContextWindow(
     config: Config,
     contextWindow: number | undefined,
@@ -7468,6 +7924,9 @@ describe('Context window configuration', () => {
   });
 });
 
+// 【補足】カスタムプロバイダー（ユーザーが settings に書いた OpenAI 互換などの独自エンドポイント）の有効化処理。
+// 設定はあっても、activateCustomProvidersFromSettings() を明示的に呼ぶまでは一覧に出さない。
+// リモートワーカーモードや認証解除時には API キーを空にして「不活性（inert）」にし、資格情報の漏えいを防ぐ。
 describe('Custom Provider activation', () => {
   const baseParams: ConfigParameters = {
     loadedSettings: createEmptyLoadedSettings(),
@@ -7486,6 +7945,7 @@ describe('Custom Provider activation', () => {
     },
   };
 
+  // 【補足】Config を作り、プロバイダーを起動してカスタムプロバイダーへのアクセス権を確認済みにするヘルパー。作った Config は afterEach で破棄する。
   const configs: Config[] = [];
   async function authorizedConfig(params: ConfigParameters): Promise<Config> {
     const config = new Config(params);
@@ -7525,6 +7985,7 @@ describe('Custom Provider activation', () => {
     });
   });
 
+  // 【補足】alibaba プロバイダーは models メタデータを書かなくても、選択中のモデル（qwen-plus）を一覧に投影することを確認する。
   it('projects the selected Alibaba model without a models metadata entry', async () => {
     const config = await authorizedConfig({
       ...baseParams,
@@ -7587,6 +8048,7 @@ describe('Custom Provider activation', () => {
     ).toBe(1_000_000);
   });
 
+  // 【補足】廃止された provider.image 設定はエラー扱いにし、「tools.imageGen を使ってください」という移行警告を出すことを確認する。
   it('rejects removed provider image configuration with a migration warning', async () => {
     const config = await authorizedConfig({
       ...baseParams,
@@ -7616,6 +8078,7 @@ describe('Custom Provider activation', () => {
     );
   });
 
+  // 【補足】リモートワーカーモード（customProviderAccessMode: 'disabled'）では、宣言は残すが API キーは空にして使えない状態にする。
   it('keeps provider settings inert in remote-worker mode', async () => {
     const config = await authorizedConfig({
       ...baseParams,
@@ -7633,6 +8096,7 @@ describe('Custom Provider activation', () => {
     ).toBe('');
   });
 
+  // 【補足】既に読み込まれた直結（direct-connection）モデルと同じキーのモデルを定義した場合は衝突としてエラーにする。
   it('rejects collisions with an already loaded direct-connection model', async () => {
     const config = await authorizedConfig(baseParams);
     mockListedModels([
@@ -7657,6 +8121,7 @@ describe('Custom Provider activation', () => {
     expect(providerCount(config)).toBe(0);
   });
 
+  // 【補足】無効化（未認証など）時は資格情報を消し、ローカルの宣言だけを不活性なまま残すことを確認する。
   it('clears credentials while retaining inert local declarations when deactivated', async () => {
     const config = await authorizedConfig(baseParams);
     await config.activateCustomProvidersFromSettings();
@@ -7675,6 +8140,13 @@ describe('Custom Provider activation', () => {
   });
 });
 
+// 【補足】CLI（--model）や保存済み設定で指定されたモデル名を、実際のモデル一覧（カタログ）と突き合わせて
+// 正しいモデルキーに解決する処理（reconcileModelWithListedModels）の検証。主なルール:
+//   - 表示名（displayName、大文字小文字無視）でもキーでも指定でき、正規のキー（canonical key）に変換する
+//   - 一覧に無いモデルは 'auto' にフォールバックし警告を出す（onInvalidCliModel: 'throw' なら例外、'defer' なら後段に任せて保持）
+//   - モデル一覧がまだ確定していない（modelsWereAwaited: false、キャッシュのみ）間は判断を保留する
+//   - 表示名が重複していて曖昧なら 'Ambiguous model' エラー
+// テスト名の多くが中国語なので、各 it に日本語の説明を付けている。
 describe('CLI model validation', () => {
   const baseParams: ConfigParameters = {
     loadedSettings: createEmptyLoadedSettings(),
@@ -7690,6 +8162,7 @@ describe('CLI model validation', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】表示名で指定した場合の退行（regression）テスト群。auto（既定モデル）と「新モデル」5 種をカタログとして用意する。
   describe('displayName CLI regression', () => {
     beforeEach(() => vi.clearAllMocks());
     const auto = testListedModel('auto', { is_default: true });
@@ -7708,6 +8181,8 @@ describe('CLI model validation', () => {
       }),
     );
 
+    // 【補足】テスト用の組み立て。指定した入力（input）を CLI モデルとして持つ Config と、カタログを差し替え可能な偽プロバイダーを作る。
+    // 好み（preferences）は Map で保持し、select() はメインモデルとその好みを返す。setCatalog でカタログを後から変更できる。
     async function setup(
       input: string,
       models: Model[] = newModels,
@@ -7756,6 +8231,8 @@ describe('CLI model validation', () => {
       };
     }
 
+    // 【補足】（訳: New モデル %s は正規キーに正規化され、実際のメインモデル選択は auto を経由しない）
+    // 表示名・小文字の表示名・キーのいずれで指定しても、選択・推論（inference）まで目的のモデルが使われ、警告も出ないことを確認する。
     it.each(
       newModels.flatMap(
         (model) =>
@@ -7795,6 +8272,9 @@ describe('CLI model validation', () => {
       },
     );
 
+    // 【補足】（訳: 存在しない CLI モデルは auto にフォールバックし、実際の選択と推論も auto を使う）
+    // 警告は 1 回だけ（再 reconcile で重複しない）、設定ファイルには保存しない、後からユーザーが選んだモデルは維持される、を確認する。
+    // （'bucunzai' は中国語ピンインで「存在しない」の意味のダミー名）
     it.each(
       ['auto', 'bucunzai'].flatMap((initialModel) =>
         ([undefined, 'fallback'] as const).map((onInvalidCliModel) => ({
@@ -7842,6 +8322,7 @@ describe('CLI model validation', () => {
       },
     );
 
+    // 【補足】（訳: onInvalidCliModel=throw なら不正な入力を拒否し、元の %s を保持する）FatalInputError で起動を止める用途。
     it.each(['auto', 'bucunzai'])(
       'onInvalidCliModel=throw 拒绝非法输入，保留 %s',
       async (initialModel) => {
@@ -7862,6 +8343,7 @@ describe('CLI model validation', () => {
       },
     );
 
+    // 【補足】（訳: カタログ未確定の間は存在しない CLI 入力を保持し、確定したカタログで検証した後に auto へフォールバックする）
     it('目录未就绪时保留不存在的 CLI 输入，权威校正后回退 auto', async () => {
       const { config, manager } = await setup('bucunzai', []);
       manager.setMainModelKey('bucunzai', false);
@@ -7880,6 +8362,7 @@ describe('CLI model validation', () => {
       }
     });
 
+    // 【補足】（訳: SDK の defer 戦略ではモデルを保持し、後続のポリシーによるルーティングに任せる）
     it('SDK defer 策略保留模型，交给后续 policy 路由', async () => {
       const { config, manager } = await setup('bucunzai');
       manager.setMainModelKey('bucunzai', false);
@@ -7897,6 +8380,7 @@ describe('CLI model validation', () => {
       }
     });
 
+    // 【補足】（訳: auto が一覧に有るか・有効か・プラットフォームのものかはチェックせず、そのまま auto にフォールバックする）
     it.each([
       { autoModels: [] },
       { autoModels: [{ ...auto, enabled: false }] },
@@ -7935,6 +8419,7 @@ describe('CLI model validation', () => {
       },
     );
 
+    // 【補足】（訳: カスタムプロバイダーが設定済みでも、存在しないモデルなら同様に auto へフォールバックする）
     it('已配置 Custom Provider 的不存在模型也直接回退 auto', async () => {
       const input = 'gateway/bucunzai';
       const { config, manager } = await setup(input, newModels, {
@@ -7962,6 +8447,7 @@ describe('CLI model validation', () => {
       }
     });
 
+    // 【補足】（訳: キャッシュのカタログに auto しか無い場合は起動時の入力を保持し、目的のモデルが届いた後でも選択できる）
     it('缓存目录只有 auto 时保留启动输入，目标模型到达后仍能选中', async () => {
       const target = newModels[0];
       const { config, setCatalog } = await setup(target.displayName, []);
@@ -7982,6 +8468,8 @@ describe('CLI model validation', () => {
       }
     });
 
+    // 【補足】（訳: 起動時、enabled=false のモデル $input も保持する（$stage の各段階で））
+    // 無効化されたモデルでも、起動時の選択は勝手に変えない（実際に使えるかはリクエスト時に判定する）。
     it.each(
       [
         { input: 'auto', expected: auto },
@@ -8037,6 +8525,7 @@ describe('CLI model validation', () => {
       },
     );
 
+    // 【補足】（訳: 表示名が重複していればエラー。明示的なキー指定は重複した表示名の影響を受けない）
     it('展示名重名报错；显式 key 不受重名展示名影响', async () => {
       const first = newModels[0];
       const other = {
@@ -8068,6 +8557,8 @@ describe('CLI model validation', () => {
       }
     });
 
+    // 【補足】（訳: 表示名を一度適用した後は、カタログが更新されても元の入力で選び直さない）
+    // 表示名が別モデルに付け替えられても、既に解決したキーを維持する。
     it('展示名应用后，目录更新不再按原始输入重新选模', async () => {
       const target = newModels[0];
       const other = newModels[1];
@@ -8085,6 +8576,7 @@ describe('CLI model validation', () => {
       }
     });
 
+    // 【補足】（訳: 表示名指定は最初に復元されたモデルより優先され、起動時の effort は最終的なモデルに書き込まれ、その後のモデル切り替えでは再適用しない）
     it('展示名覆盖初始恢复模型，启动 effort 写到最终模型，后续切模不重放', async () => {
       const target = newModels[0];
       const resumed = newModels[1];
@@ -8105,6 +8597,7 @@ describe('CLI model validation', () => {
       }
     });
 
+    // 【補足】（訳: カスタムプロバイダーの CLI 表示名 %s はプロバイダーの所属を保ち、セッションの好みだけに書き込む）
     it.each(['qa-test888', 'QA-TEST888', 'My Custom Model high'])(
       'Custom CLI 展示名 %s 保持 provider 归属并只写会话偏好',
       async (input) => {
@@ -8141,6 +8634,7 @@ describe('CLI model validation', () => {
       },
     );
 
+    // 【補足】（訳: 保存済みモデル %s はカタログのキーに解決されるが、設定は書き換えず、後のモデル切り替えにも再適用しない）
     it.each(['GLM-5.3-Flash', 'glm-5.3-flash', 'glm-flash-key'])(
       '已保存模型 %s 解析为目录 key，不改写配置或重放到后续切模',
       async (input) => {
@@ -8177,6 +8671,7 @@ describe('CLI model validation', () => {
       },
     );
 
+    // 【補足】（訳: 保存済みの表示名は完全なカタログを待ってから解決し、カタログからモデルが消えたら通常どおりフォールバックする）
     it('已保存展示名等待完整目录后解析，目录移除模型后仍按原规则回退', async () => {
       const target = newModels[0];
       const { config, manager, setCatalog } = await setup(
@@ -8214,6 +8709,7 @@ describe('CLI model validation', () => {
       }
     });
 
+    // 【補足】（訳: 保存済みの表示名が重複している場合は明確にエラーにし、モデルを自動選択しない）
     it('已保存展示名重名时明确报错，不自动选择模型', async () => {
       const target = newModels[0];
       const { config } = await setup(
@@ -8233,6 +8729,7 @@ describe('CLI model validation', () => {
     });
   });
 
+  // 【補足】CLI で指定された値（モデル、reasoning effort、コンテキストウィンドウ）をそのまま参照できることの確認。
   it('exposes the model specified by the CLI flag', () => {
     const config = new Config(baseParams);
 
@@ -8250,6 +8747,7 @@ describe('CLI model validation', () => {
     expect(config.getCliContextWindow()).toBe('256000');
   });
 
+  // 【補足】カタログの初期化でモデルが 0 件だった場合（未確定）は、CLI のモデルをそのまま通すことを確認する。
   it('passes the CLI model through when catalog initialization produced no models', async () => {
     const config = new Config(baseParams);
     await config.getModelProviderManager().start();
@@ -8260,6 +8758,7 @@ describe('CLI model validation', () => {
     expect(config.getModel()).toBe(originalModel);
   });
 
+  // 【補足】確定したカタログに CLI モデルが無く、直結モデルも無ければ auto にフォールバックし警告を出すことを確認する。
   it('falls back to auto when the CLI model is not listed and no direct-connection models exist', async () => {
     mockListedEntries([
       {
@@ -8293,6 +8792,7 @@ describe('CLI model validation', () => {
     );
   });
 
+  // 【補足】（訳: カタログが空のときは保存済みモデルを保持し、リクエスト時のルーティングで検証させる）
   it('空目录时保留已保存模型，交给请求路由校验', async () => {
     const config = new Config({ ...baseParams, modelSource: 'config' });
     await config.getModelProviderManager().start();
@@ -8306,6 +8806,7 @@ describe('CLI model validation', () => {
     expect(config.getModel()).toBe('saved-direct-model');
   });
 
+  // 【補足】onInvalidCliModel: 'defer' なら、未知の CLI モデルも保持して後段のモデルポリシーに任せることを確認する。
   it('defers an unknown CLI model for later model policy routing', async () => {
     mockListedEntries([
       {
@@ -8342,6 +8843,7 @@ describe('CLI model validation', () => {
     }
   });
 
+  // 【補足】（訳: カタログを待っていない間は無効な CLI 入力を保持し、確定カタログに auto が無くてもそのまま auto にフォールバックする）
   it('未等待目录时保留无效 CLI 输入，权威目录没有 auto 时仍直接回退', async () => {
     mockListedEntries([
       {
@@ -8391,6 +8893,7 @@ describe('CLI model validation', () => {
     }
   });
 
+  // 【補足】（訳: カタログに組織向けのサーバー直結モデルしか無い場合でも auto にフォールバックする）
   it('目录仅有服务端直连模型时仍回退 auto', async () => {
     mockListedEntries([
       {
@@ -8421,6 +8924,7 @@ describe('CLI model validation', () => {
     expect(config.getModel()).toBe('auto');
   });
 
+  // 【補足】（訳: カタログ中の無効化された直結モデルがあっても、無効な CLI モデルの auto へのフォールバックは妨げられない）
   it('目录中的禁用直连模型不阻断无效 CLI 模型回退 auto', async () => {
     const listedModels = mockListedEntries([
       {
@@ -8475,6 +8979,7 @@ describe('CLI model validation', () => {
     );
   });
 
+  // 【補足】（訳: カタログ中の利用可能な直結モデルがあっても、無効な CLI モデルのフォールバック先は auto のまま変わらない）
   it('目录中的可用直连模型不改变无效 CLI 模型回退目标 auto', async () => {
     mockListedEntries([
       {
@@ -8521,6 +9026,8 @@ describe('CLI model validation', () => {
   });
 });
 
+// 【補足】保存済みのプレビューモデルが再起動（refreshAuth）時に勝手にリセットされていたバグ（#19864）の修正に対する回帰テスト。
+// 一方で、カタログが信頼できる状態で保存モデルが存在しない場合は、カタログの既定モデルへ（警告付きで）切り替える。
 describe('Model Persistence Bug Fix (#19864)', () => {
   const baseParams: ConfigParameters = {
     loadedSettings: createEmptyLoadedSettings(),
@@ -8528,7 +9035,7 @@ describe('Model Persistence Bug Fix (#19864)', () => {
     cwd: '/tmp',
     targetDir: '/path/to/target',
     debugMode: false,
-    model: PREVIEW_3_1_MODEL, // User saved preview model
+    model: PREVIEW_3_1_MODEL, // User saved preview model （ユーザーが保存したプレビューモデル）
   };
 
   /**
@@ -8540,6 +9047,15 @@ describe('Model Persistence Bug Fix (#19864)', () => {
    * pin it explicitly so these assertions do not depend on the developer's
    * `~/.qwen` cache. No restore is needed: `afterEach` destroys the catalog
    * singleton, so the spied instance is discarded with it.
+   *
+   * 日本語
+   * カタログ一覧を「権威がない（信頼できない）」状態に固定する。
+   *
+   * `refreshAuth()` は本物の runtime-ready パイプラインを実行し、その中でマシンのローカルキャッシュから
+   * モデルカタログを読み込むことがある。カタログが信頼できるかどうかで「利用できない保存済みモデルを保持するか、
+   * 格下げするか」が決まるようになったため、ここで明示的に固定して、開発者の `~/.qwen` キャッシュに
+   * テスト結果が左右されないようにする。元に戻す処理は不要: `afterEach` がカタログのシングルトンを破棄するので、
+   * spy したインスタンスも一緒に捨てられる。
    */
   function pinCatalogListUntrusted() {
     mockListedModels([]);
@@ -8550,22 +9066,24 @@ describe('Model Persistence Bug Fix (#19864)', () => {
   });
 
   it('should NOT reset preview model when preview access is unknown', async () => {
-    // hasAccessToPreviewModel stays null; reset only when === false, so we don't reset.
+    // hasAccessToPreviewModel stays null; reset only when === false, so we don't reset. （hasAccessToPreviewModel は null のまま。リセットされるのは === false のときだけなので、リセットされない）
     pinCatalogListUntrusted();
     const config = new Config(baseParams);
     await config.getModelProviderManager().start();
 
-    // Verify initial model is the preview model
+    // Verify initial model is the preview model （最初のモデルがプレビューモデルであることを確認）
     expect(config.getModel()).toBe(PREVIEW_3_1_MODEL);
 
-    // Call refreshAuth to simulate restart
+    // Call refreshAuth to simulate restart （再起動を模して refreshAuth を呼ぶ）
     await config.refreshAuth(AuthType.QODER_BROWSER);
 
-    // Verify the model was NOT reset (bug fix)
+    // Verify the model was NOT reset (bug fix) （モデルがリセットされていないこと（バグ修正）を確認）
     expect(config.getModel()).toBe(PREVIEW_3_1_MODEL);
     expect(config.getModel()).not.toBe(DEFAULT_MODEL_AUTO);
   });
 
+  // 【補足】利用できない保存済み Qoder モデルに対して、「利用可能なモデル一覧」を含む分かりやすいエラーメッセージを出すことを確認する。
+  // private フィールド contentGeneratorConfig に `as unknown as {...}` 経由で直接代入して、認証済み状態を作っている。
   it('shows the same available model hint for an unavailable saved Qoder model', async () => {
     mockListedEntries([
       {
@@ -8615,6 +9133,7 @@ describe('Model Persistence Bug Fix (#19864)', () => {
     ).toBeNull();
   });
 
+  // 【補足】プレビューアクセス権がある状態で、保存済み Qoder モデルが利用できない場合の挙動。
   describe('unavailable saved Qoder model with preview access', () => {
     const defaultModel = {
       key: DEFAULT_MODEL_AUTO,
@@ -8635,11 +9154,12 @@ describe('Model Persistence Bug Fix (#19864)', () => {
       model: DEFAULT_MODEL_AUTO,
     };
 
-    /** Parse a server model list into the catalog, as a cache/API load would. */
+    /** Parse a server model list into the catalog, as a cache/API load would. （サーバーのモデル一覧をカタログに取り込む。キャッシュや API からの読み込みと同じ処理） */
     function seedListedModels(...models: Array<typeof defaultModel>) {
       mockListedEntries(models);
     }
 
+    // 【補足】Qoder ブラウザ認証済み・プレビューアクセスありの Config を作るヘルパー。
     async function makeQoderConfig() {
       const config = new Config(baseParams);
       await config.getModelProviderManager().start();
@@ -8654,6 +9174,8 @@ describe('Model Persistence Bug Fix (#19864)', () => {
       return config;
     }
 
+    // 【補足】カタログが信頼できる（既定モデルを含む）状態なら、カタログの既定モデル（auto）に切り替え、
+    // 必ず警告（旧モデル名と /model の案内）を出すことを確認する。
     it('falls back to the catalog default once the catalog list is trustworthy', async () => {
       seedListedModels(defaultModel);
       const config = await makeQoderConfig();
@@ -8665,8 +9187,9 @@ describe('Model Persistence Bug Fix (#19864)', () => {
 
       // Preserving the key would make QoderCatalogStrategy reject every
       // request with ModelNotFoundError for the whole session.
+      // （日本語訳）キーをそのまま保持すると、QoderCatalogStrategy がセッション中ずっと全リクエストを ModelNotFoundError で拒否してしまう。
       expect(config.getModel()).toBe(DEFAULT_MODEL_AUTO);
-      // The swap must never be silent.
+      // The swap must never be silent. （切り替えは決して黙って行ってはならない）
       expect(mockCoreEvents.emitFeedback).toHaveBeenCalledWith(
         'warning',
         expect.stringContaining(PREVIEW_3_1_MODEL),
@@ -8677,6 +9200,8 @@ describe('Model Persistence Bug Fix (#19864)', () => {
       );
     });
 
+    // 【補足】Qoder の既定モデルが無い場合でも、ローカル（ユーザー定義）のプロバイダーのモデルへは勝手にフォールバックしないことを確認する。
+    // 代わりに「既定モデルを選べない」旨の警告を出し、元のモデルを保持する。
     it('does not fall back from Qoder to a local provider model', async () => {
       seedListedModels(
         {
@@ -8706,20 +9231,23 @@ describe('Model Persistence Bug Fix (#19864)', () => {
     });
   });
 
+  // 【補足】【注意: 実装との差異】テスト名とコメントは上流由来の USE_GEMINI だが、実際は QODER_BROWSER で検証している。
+  // 認証後に hasAccessToPreviewModel が true になり、プレビューモデルが維持されることを確認する。
   it('should NOT reset preview model for USE_GEMINI (hasAccessToPreviewModel is set to true)', async () => {
     pinCatalogListUntrusted();
 
     const config = new Config(baseParams);
     await config.getModelProviderManager().start();
 
-    // Verify initial model is the preview model
+    // Verify initial model is the preview model （最初のモデルがプレビューモデルであることを確認）
     expect(config.getModel()).toBe(PREVIEW_3_1_MODEL);
 
-    // Call refreshAuth
+    // Call refreshAuth （refreshAuth を呼ぶ）
     await config.refreshAuth(AuthType.QODER_BROWSER);
 
     // For USE_GEMINI, hasAccessToPreviewModel should be set to true
     // So the model should NOT be reset
+    // （日本語訳）USE_GEMINI の場合 hasAccessToPreviewModel は true に設定されるはずなので、モデルはリセットされない。
     expect(config.getModel()).toBe(PREVIEW_3_1_MODEL);
     expect(config.getHasAccessToPreviewModel()).toBe(true);
   });
@@ -8728,20 +9256,21 @@ describe('Model Persistence Bug Fix (#19864)', () => {
     const onModelChange = vi.fn();
     const config = new Config({
       ...baseParams,
-      model: DEFAULT_MODEL_AUTO, // Initial model
+      model: DEFAULT_MODEL_AUTO, // Initial model （初期モデル）
       onModelChange,
     });
     await config.getModelProviderManager().start();
 
-    // User selects preview model with persist mode enabled
-    await config.setModel(PREVIEW_3_1_MODEL, false); // isTemporary = false
+    // User selects preview model with persist mode enabled （ユーザーが保存モード有効でプレビューモデルを選択）
+    await config.setModel(PREVIEW_3_1_MODEL, false); // isTemporary = false （isTemporary = false、つまり保存する）
 
-    // Verify onModelChange was called to persist the model
+    // Verify onModelChange was called to persist the model （モデルを保存するため onModelChange が呼ばれたことを確認）
     expect(onModelChange).toHaveBeenCalledWith(PREVIEW_3_1_MODEL);
     expect(config.getModel()).toBe(PREVIEW_3_1_MODEL);
   });
 });
 
+// 【補足】ADK（Agent Development Kit）関連設定。非対話のエージェントセッション機能の有効フラグの既定値と指定値を確認する。
 describe('ADKSettings', () => {
   const baseParams: ConfigParameters = {
     loadedSettings: createEmptyLoadedSettings(),
@@ -8769,6 +9298,9 @@ describe('ADKSettings', () => {
   });
 });
 
+// 【補足】getExcludeTools(): 権限の deny（拒否）ルールから「モデルに見せないツール」の一覧を作る。
+// ツール全体を拒否するルール（'Read'、'Read()'、'Read(*)'）だけがツールを一覧から除外し、
+// 内容を限定したルール（'Bash(rm -rf:*)' など特定の引数だけ拒否）はツール自体は残して実行時に判定する。
 describe('getExcludeTools deny rules', () => {
   const baseParams: ConfigParameters = {
     loadedSettings: createEmptyLoadedSettings(),
@@ -8779,6 +9311,7 @@ describe('getExcludeTools deny rules', () => {
     cwd: '.',
   };
 
+  // 【補足】deny ルールだけを持つ権限スタブを作るヘルパー。キー（cliArg / projectSettings）はルールの出どころ（CLI 引数、プロジェクト設定）。
   const permissionWithDenyRules = (deny: Record<string, string[]>) =>
     makePermissionStub({ deny });
 
@@ -8828,6 +9361,7 @@ describe('getExcludeTools deny rules', () => {
     expect(excluded).not.toContain('Bash(rm -rf:*)');
   });
 
+  // 【補足】'Agent(Explore)' のようなエージェント種別の指定はそのままの文字列で除外リストに入れ、特定のサブエージェント種別を除外できるようにする。
   it('keeps Agent(name) expressions verbatim so agent types stay excludable', () => {
     const config = new Config(baseParams);
     setTestSessionPermission(
@@ -8838,6 +9372,9 @@ describe('getExcludeTools deny rules', () => {
     expect(config.getExcludeTools()).toContain('Agent(Explore)');
   });
 
+  // 【補足】MCP ツール（名前は mcp__<サーバー名>__<ツール名> 形式）に対する deny ルールの展開。
+  // 'mcp__test3__*' や 'mcp__test3'（サーバー名のみ）はそのサーバーの全ツール、'mcp__*' は全 MCP ツールに展開する。
+  // 展開には実際に登録されているツール名一覧（registeredToolNames）を使う。
   describe('MCP deny rules', () => {
     const registeredToolNames = new Set([
       'mcp__test1__ping',
@@ -8899,11 +9436,11 @@ describe('getExcludeTools deny rules', () => {
     it('keeps non-MCP deny rule behavior unchanged while expanding MCP rules', () => {
       const excluded = excludedFor(['Bash', 'Read(/x/**)', 'mcp__test3__*']);
 
-      // Tool-wide non-MCP deny still hides the tool.
+      // Tool-wide non-MCP deny still hides the tool. （ツール全体に対する非 MCP の deny は引き続きツールを隠す）
       expect(excluded).toContain('Bash');
-      // Content-scoped non-MCP deny must not touch the tool listing.
+      // Content-scoped non-MCP deny must not touch the tool listing. （内容を限定した非 MCP の deny はツール一覧に影響してはならない）
       expect(excluded).not.toContain('Read');
-      // MCP expansion still applies alongside.
+      // MCP expansion still applies alongside. （MCP ルールの展開も並行して適用される）
       expect(excluded).toContain('mcp__test3__alpha');
       expect(excluded).toContain('mcp__test3__beta');
     });

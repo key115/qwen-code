@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: mcp-tool.ts の DiscoveredMCPTool（MCP サーバーが公開するツールを Qwen Code の
+// 通常ツールとして LLM に提供するラッパー）と、その 1 回の呼び出し DiscoveredMCPToolInvocation の単体テスト。
+// 実運用では mcp-client.ts がツール発見時に DiscoveredMCPTool を作って ToolRegistry に登録し、
+// core/coreToolScheduler.ts が build() → execute() で実行する。主な検証範囲:
+//   - generateValidName: LLM プロバイダーが受け付けるツール名への正規化
+//   - execute: MCP の応答（text/image/audio/resource）を Gemini 形式の Part[] と表示用文字列に変換、
+//     インラインメディアの上限（clamp）・画像リサイズ・omni 配信時の例外扱い、中断（AbortSignal）対応
+//   - 権限（getDefaultPermission / 確認ダイアログ）とフォルダー信頼（folder trust）
+//   - MCP Apps（UI リソースの読み込み・サイズ/タイムアウト制限と警告文）
+//   - 大きな出力の切り詰め、進捗通知のストリーミング、接続断時の自動再接続と再実行の可否、アイドルタイムアウト
+//   - AUTO モードの分類器（classifier）へ渡す入力の生成
+// 下の eslint-disable はファイル全体で any を許可する特殊コメント（モックの型合わせのため）。
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import sharp from 'sharp';
 import type { Mock, Mocked } from 'vitest';
@@ -36,8 +48,11 @@ import * as imageView from '../utils/image-view.js';
 import * as inlineMediaLimit from '../core/inlineMediaLimit.js';
 import { fnResponse } from '../test-utils/model-fixtures.js';
 
+// 【補足】fs/promises を自動モック化し、テストが実ファイルに触れないようにする。
 vi.mock('node:fs/promises');
 
+// 【補足】debugLogger の warn だけを検証用の vi.fn に差し替える（設定値の破棄ログ等を確認するため）。
+// vi.hoisted は vi.mock のファクトリ（import より先に実行される）から参照できる変数を作る仕組み。
 const { mockDebugWarn } = vi.hoisted(() => ({ mockDebugWarn: vi.fn() }));
 vi.mock('../utils/debugLogger.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../utils/debugLogger.js')>()),
@@ -51,14 +66,20 @@ vi.mock('../utils/debugLogger.js', async (importOriginal) => ({
 }));
 
 // Only the parts of CallableTool that DiscoveredMCPTool uses are mocked.
+// CallableTool のうち、DiscoveredMCPTool が使う部分だけをモックしている。
+// 【補足】CallableTool は @google/genai の型で、MCP ツールを Gemini 形式の関数として呼べるようにしたもの。
 const mockCallTool = vi.fn();
 const mockToolMethod = vi.fn();
 
 const mockCallableToolInstance: Mocked<CallableTool> = {
-  tool: mockToolMethod as any, // Not directly used by DiscoveredMCPTool instance methods
+  tool: mockToolMethod as any, // Not directly used by DiscoveredMCPTool instance methods （DiscoveredMCPTool のインスタンスメソッドからは直接使われない）
   callTool: mockCallTool as any,
 };
 
+// 【補足】generateValidName: MCP のツール名を、LLM プロバイダー（特に命名規則の厳しいもの）が受け付ける
+// 「英字で始まり英数字・_・- のみ、最大 63 文字」の名前に変換する関数。
+// 不正文字の置換、'.' を含む名前の正規化、置換後に別名と衝突しないこと、長い名前の切り詰めと一意性、
+// 同じ入力に対して常に同じ結果（冪等）になることを確認する。
 describe('generateValidName', () => {
   it('should return a valid name for a simple function', () => {
     expect(generateValidName('myFunction')).toBe('myFunction');
@@ -112,6 +133,8 @@ describe('generateValidName', () => {
   });
 });
 
+// 【補足】DiscoveredMCPTool 本体のテスト。共通の serverName・ツール名・入力スキーマを使い、
+// mkTool() で必要な引数だけ指定してツールを作る。
 describe('DiscoveredMCPTool', () => {
   const serverName = 'mock-mcp-server';
   const serverToolName = 'actual-server-tool-name';
@@ -125,6 +148,8 @@ describe('DiscoveredMCPTool', () => {
   let tool: DiscoveredMCPTool;
 
   // Names the positional constructor arguments; omitted ones stay undefined.
+  // コンストラクタの位置引数（positional arguments）に名前を付けて渡せるようにするヘルパー。省略した引数は undefined のまま。
+  // 【補足】DiscoveredMCPTool のコンストラクタは引数が多いため、テストではオブジェクトで必要な項目だけ指定する。
   const mkTool = (
     o: {
       callable?: CallableTool;
@@ -184,6 +209,7 @@ describe('DiscoveredMCPTool', () => {
   const coded = (message: string, code = -32001) =>
     Object.assign(new Error(message), { code });
   // The text part announcing an inline part, and the pair it heads.
+  // インラインパート（inline part）の存在を知らせるテキストパートと、それが先頭に立つ組（ペア）を作る。
   const banner = (kind: string, mimeType: string) =>
     `[Tool '${serverToolName}' provided the following ${kind} with mime-type: ${mimeType}]`;
   const media = (kind: string, mimeType: string, data: string): Part[] => [
@@ -191,6 +217,9 @@ describe('DiscoveredMCPTool', () => {
     { inlineData: { mimeType, data } },
   ];
 
+  // 【補足】呼び出しコンテキスト（どのセッション・プロンプト・クライアントからの呼び出しか）を
+  // MCP リクエストの _meta に載せるかどうかを検証する。allowCtx（サーバーごとの許可）が無い限り、
+  // セッション ID などを外部の MCP サーバーへ漏らさないことが重要。
   describe('invocation context metadata', () => {
     const invocationContext: InvocationContextV1 = {
       version: 1,
@@ -342,12 +371,17 @@ describe('DiscoveredMCPTool', () => {
     });
   });
 
+  // 【補足】execute: MCP の応答を LLM 向けの Part[]（llmContent）と UI 向けの表示（returnDisplay）に変換する処理。
+  // 画像・音声などのバイナリはインラインで送るとトークンを大量に消費し毎ターン再送されるため、
+  // サイズ上限（clamp）・リサイズ・mime 判定が正しく働くかを細かく確認している。
   describe('execute', () => {
     // A PNG signature and IHDR tag: sniffs as PNG, yet is too short to decode.
+    // PNG のシグネチャと IHDR タグだけのデータ: 形式判定（sniff）では PNG と見なされるが、短すぎてデコードできない。
     const PNG_HEADER = 'iVBORw0KGgoAAAANSUhEUg==';
     const parseError = '[Error: Could not parse tool response]';
 
     // The callable tool answers with one functionResponse part.
+    // CallableTool は functionResponse パートを 1 つ返す。
     const respond = (response: Record<string, unknown>) => {
       const parts = [fnResponse(serverToolName, response)];
       mockCallTool.mockResolvedValue(parts);
@@ -454,9 +488,11 @@ describe('DiscoveredMCPTool', () => {
       const successMessage = 'This is a success message.';
       // The GenAI SDK wraps the MCP response, whose `content` holds MCP
       // ContentBlocks, in a functionResponse Part.
+      // GenAI SDK は MCP のレスポンスを functionResponse パートで包み、その `content` に MCP の ContentBlock が入る。
       const toolResult = await runContent([textBlock(successMessage)]);
 
       // llmContent is a clean Part array; the display is the plain text.
+      // llmContent はきれいな Part 配列になり、表示用（returnDisplay）はプレーンテキストになる。
       expect(toolResult.llmContent).toEqual([{ text: successMessage }]);
       expect(toolResult.returnDisplay).toBe(successMessage);
       expect(mockCallTool).toHaveBeenCalledWith([
@@ -568,6 +604,7 @@ describe('DiscoveredMCPTool', () => {
 
       const parts = toolResult.llmContent as Part[];
       // The envelope names the mime the model receives, not the server's.
+      // エンベロープ（envelope）に書かれる mime は、サーバーが送った mime ではなくモデルが受け取る mime。
       expect(parts[0]!.text).toContain('mime-type: image/jpeg]');
       const inline = parts[1]!.inlineData!;
       expect(inline.mimeType).toBe('image/jpeg');
@@ -600,14 +637,20 @@ describe('DiscoveredMCPTool', () => {
       expect(mockBoundImageBuffer).toHaveBeenCalledTimes(2);
       // The renderer's error messages label bytes by their source; a bare mime
       // type identifies no server, and several can be configured at once.
+      // レンダラー（renderer）のエラーメッセージはバイト列を出所（source）で表す。mime タイプだけでは
+      // どのサーバーか分からず、しかも複数のサーバーを同時に設定できるため。
       const firstLabel = mockBoundImageBuffer.mock.calls[0]?.[1];
       expect(firstLabel).toContain(`${serverName}/${serverToolName}`);
       expect(firstLabel).toContain('image/png');
     });
 
+    // 【補足】omni 配信（マルチモーダルなファイルを参照でアップロードする仕組み）が有効な場合は、
+    // インライン上限による差し止めを免除すること、および免除判定が不要な動的 import を起こさないことを確認する。
     describe('omni delivery exemption', () => {
       // Under omni delivery the funnel uploads these parts by reference, so
       // the inline clamp here would withhold an image it could deliver.
+      // omni 配信（omni delivery）では、後段の funnel がこれらのパートを参照（reference）でアップロードするので、
+      // ここでインライン上限（clamp）をかけると、本来届けられる画像を差し止めてしまう。
       const omniStub = (deliveryActive: boolean, omniEnabled = true) => {
         const isOmniDeliveryActive = vi.fn(() => deliveryActive);
         const loadOmniMediaReader = vi.fn(async () => ({
@@ -627,6 +670,8 @@ describe('DiscoveredMCPTool', () => {
 
       // Shrink the clamp ceiling to 1 byte so any inline part would be
       // withheld if the clamp ran, standing in for a real oversized payload.
+      // 上限（clamp）を 1 バイトまで下げ、clamp が動けばどのインラインパートも差し止められる状態にする
+      // （実際に巨大なペイロードを用意する代わり）。
       const shrinkClamp = () => {
         const realClamp = inlineMediaLimit.clampInlineMediaPart;
         return vi
@@ -639,6 +684,7 @@ describe('DiscoveredMCPTool', () => {
       it('delivers an over-limit image to omni instead of withholding it', async () => {
         const clamp = shrinkClamp();
         // The decoder rejects a >100 MiB source and forwards the part as-is.
+        // デコーダーは 100 MiB を超える元データを拒否し、パートをそのまま受け渡す。
         vi.spyOn(imageView, 'boundImageBuffer').mockRejectedValue(
           new imageView.ImageViewError(
             'source_too_large',
@@ -673,6 +719,8 @@ describe('DiscoveredMCPTool', () => {
         // The cheap gate must run BEFORE the dynamic import: that import
         // touches the filesystem, which breaks mock-fs suites and costs a
         // module load for every non-omni user.
+        // 軽い判定（cheap gate）は動的 import より前に実行しなければならない: その import はファイルシステムに触れるため、
+        // mock-fs を使うテストスイートを壊し、omni を使わない全ユーザーにもモジュール読み込みのコストがかかる。
         shrinkClamp();
         pngResponse();
         const { config, loadOmniMediaReader } = omniStub(true, false);
@@ -685,6 +733,7 @@ describe('DiscoveredMCPTool', () => {
       it('leaves audio to omni but still withholds a non-media blob', async () => {
         // The funnel only takes image, audio and video parts; anything else
         // stays inline whatever the delivery mode, so it keeps the limit.
+        // funnel が受け付けるのは画像・音声・動画のパートだけ。それ以外は配信モードに関係なくインラインのまま残るので、上限が適用され続ける。
         shrinkClamp();
         respond({
           content: [
@@ -721,6 +770,7 @@ describe('DiscoveredMCPTool', () => {
     it('withholds oversized audio at the inline limit', async () => {
       // Audio is never resized, but it is still re-sent on every turn, so it
       // gets the same inline limit as images, as `read_file` applies.
+      // 音声はリサイズされないが、毎ターン再送されるので、`read_file` と同様に画像と同じインライン上限を適用する。
       vi.stubEnv('QWEN_CODE_MAX_INLINE_MEDIA_BYTES', '1');
       const bound = vi.spyOn(imageView, 'boundImageBuffer');
       const result = await runContent(
@@ -738,6 +788,7 @@ describe('DiscoveredMCPTool', () => {
     it('withholds an oversized untyped non-image blob without decoding it', async () => {
       // The bytes are not an image, so the renderer never sees them; the
       // inline limit still applies.
+      // バイト列が画像ではないのでレンダラーには渡らないが、インライン上限は引き続き適用される。
       vi.stubEnv('QWEN_CODE_MAX_INLINE_MEDIA_BYTES', '1');
       const bound = vi.spyOn(imageView, 'boundImageBuffer');
       const result = await runContent(
@@ -797,6 +848,7 @@ describe('DiscoveredMCPTool', () => {
         expect(placeholder).toContain('inline limit');
         // These bytes exist only inside the tool result, so the default advice
         // to reference an `@file` path cannot be followed.
+        // これらのバイト列はツール結果の中にしか存在しないので、「`@file` パスで参照して」という既定の助言には従いようがない。
         expect(placeholder).not.toContain('@file path');
         expect(placeholder).toContain('smaller or lower-resolution');
       },
@@ -816,6 +868,10 @@ describe('DiscoveredMCPTool', () => {
       // frame re-encodes to ~11 KB of JPEG. Deciding "already fits" on geometry
       // alone returns null here, and the trailing clamp then drops the part to
       // a placeholder instead of keeping the resized image.
+      // 1200x800 は視覚的な予算（長辺 1200、43x29 = 1247 パッチ）には収まるが、非圧縮で保存すると 1 MiB の上限を超える。
+      // 一方、同じ画像を JPEG に再エンコードすると約 11 KB になる。
+      // 幾何（サイズ）だけで「既に収まる」と判断するとここで null が返り、後段の clamp がリサイズ済み画像を残さず
+      // プレースホルダーに置き換えてしまう。
       vi.stubEnv('QWEN_CODE_MAX_INLINE_MEDIA_BYTES', String(1024 * 1024));
       const heavy = await b64(solid(1200, 800).png({ compressionLevel: 0 }));
 
@@ -840,6 +896,7 @@ describe('DiscoveredMCPTool', () => {
       const parts = toolResult.llmContent as Part[];
       expect(parts[1]!.inlineData).toEqual({ mimeType: 'image/gif', data });
       // The renderer cannot output GIF, so it is not asked to decode one.
+      // レンダラーは GIF を出力できないので、GIF のデコードは依頼しない。
       expect(bound).not.toHaveBeenCalled();
     });
 
@@ -847,6 +904,8 @@ describe('DiscoveredMCPTool', () => {
       // MCP makes a resource's mime optional. Left as
       // application/octet-stream, the converters drop the image as
       // unsupported media, so the sniffed mime is adopted, bytes unchanged.
+      // MCP ではリソースの mime は任意項目。application/octet-stream のままだとコンバーターが
+      // 未対応メディアとして画像を捨ててしまうので、バイト列から判定した mime を採用する（バイト列自体は変えない）。
       const blob = await b64(solid(200, 100).png());
 
       const result = await runContent(
@@ -912,6 +971,8 @@ describe('DiscoveredMCPTool', () => {
       );
     });
 
+    // 【補足】中断シグナル（AbortSignal）: ユーザーがキャンセルしたら実行前なら呼び出さず、実行中なら
+    // 待ちを打ち切って結果を返すこと、後始末でリスナーが残らないことを確認する。
     describe('AbortSignal support', () => {
       it('should abort immediately if signal is already aborted', async () => {
         const controller = new AbortController();
@@ -922,12 +983,14 @@ describe('DiscoveredMCPTool', () => {
         );
 
         // Tool should not be called if signal is already aborted
+        // シグナルが既に中断（abort）済みなら、ツールは呼ばれないはず
         expect(mockCallTool).not.toHaveBeenCalled();
       });
 
       it('should abort during tool execution', async () => {
         const controller = new AbortController();
         // A delayed response simulates a long-running tool.
+        // 応答を遅らせて、長時間動くツールを模倣する。
         mockCallTool.mockImplementation(
           () =>
             new Promise((resolve) => {
@@ -939,6 +1002,7 @@ describe('DiscoveredMCPTool', () => {
 
         const promise = exec(tool, 'test', controller.signal);
         // Abort after a short delay to simulate cancellation during execution
+        // 少し待ってから中断し、実行中のキャンセルを模倣する
         setTimeout(() => controller.abort(), 50);
 
         await expect(promise).rejects.toThrow('Tool call aborted');
@@ -993,6 +1057,7 @@ describe('DiscoveredMCPTool', () => {
         }
 
         // Verify cleanup by aborting after error
+        // エラー後に中断して、後始末が行われることを確認する
         controller.abort();
         expect(controller.signal.aborted).toBe(true);
       });
@@ -1022,6 +1087,8 @@ describe('DiscoveredMCPTool', () => {
     });
   });
 
+  // 【補足】権限: trust=true のサーバーは確認なし（allow）、それ以外は確認（ask）になること、
+  // 確認ダイアログで「このツール/サーバーを常に許可」を選んだ後の挙動を検証する。
   describe('getDefaultPermission and getConfirmationDetails', () => {
     const confirm = (t = tool) =>
       t
@@ -1054,6 +1121,7 @@ describe('DiscoveredMCPTool', () => {
         typeof confirmation.onConfirm === 'function'
       ) {
         // onConfirm should not throw for any outcome
+        // onConfirm はどの結果（outcome）でも例外を投げてはならない
         for (const outcome of [
           ToolConfirmationOutcome.ProceedAlwaysProject,
           ToolConfirmationOutcome.ProceedAlwaysUser,
@@ -1088,6 +1156,8 @@ describe('DiscoveredMCPTool', () => {
     });
   });
 
+  // 【補足】フォルダー信頼（folder trust）: 信頼されていないフォルダーでは、サーバーの trust 設定が
+  // あっても自動許可しないことを確認する（未信頼のプロジェクト設定で勝手にツールを実行させないため）。
   describe('getDefaultPermission with folder trust', () => {
     const permission = (
       trust: boolean | undefined,
@@ -1163,6 +1233,7 @@ describe('DiscoveredMCPTool', () => {
     });
   });
 
+  // 【補足】呼び出しの説明文（確認ダイアログ等で表示）が引数の JSON 文字列になることを確認する。
   describe('DiscoveredMCPToolInvocation', () => {
     it('should return the stringified params from getDescription', () => {
       const params = { param: 'testValue', param2: 'anotherOne' };
@@ -1172,6 +1243,9 @@ describe('DiscoveredMCPTool', () => {
     });
   });
 
+  // 【補足】MCP Apps: ツールに UI リソース（ui:// の HTML）が紐づく場合に、それを読み込んで UI 表示用の結果に含める処理。
+  // リソースのサイズ上限・読み込みタイムアウトの決まり方（timeout / appResourceTimeoutMs / 既定値 / 上限）と、
+  // 制限に引っかかったときの警告文がどの設定キーを案内するか（運用者を正しい設定へ導けるか）を重点的に検証している。
   describe('MCP Apps display', () => {
     const createAppTool = (
       client: McpDirectClient,
@@ -1197,6 +1271,7 @@ describe('DiscoveredMCPTool', () => {
     type AppContents = Awaited<ReturnType<ReadResource>>['contents'];
     // A client whose tool call answers 'Dashboard ready' (plus `extra`) and
     // whose resources/read is `readResource`.
+    // ツール呼び出しが 'Dashboard ready'（と `extra`）を返し、resources/read が `readResource` で応答するクライアントを作る。
     const appClient = (
       readResource: ReadResource,
       extra: Record<string, unknown> = {},
@@ -1419,6 +1494,7 @@ describe('DiscoveredMCPTool', () => {
     ) => {
       // The display warning legitimately names the key too, so match on the
       // discard line's own prefix to tell the two apart.
+      // 表示用の警告にも正当にキー名が含まれるので、破棄（discard）ログ行自身の接頭辞で照合して両者を区別する。
       expect(
         mockDebugWarn.mock.calls.some(
           ([message]) =>
@@ -1580,6 +1656,9 @@ describe('DiscoveredMCPTool', () => {
     // so `appLimitSettingRef` returns a descriptive form instead. Pin the
     // composed sentence: the source is named descriptively, the cap clause
     // then names the bare key that lifts it without repeating the source.
+    // 拡張機能（extension）が宣言したサーバーには `mcpServers.<name>` という設定パスが無いので、
+    // `appLimitSettingRef` は代わりに説明的な表現を返す。組み立てられた文を固定して検証する:
+    // 設定元は説明的に示され、上限の節はそれを解除するキー名だけを、設定元を繰り返さずに示す。
     it('names the extension-declared source and the cap in one sentence', async () => {
       const timeoutController = new AbortController();
       const timeoutSpy = vi
@@ -1624,6 +1703,9 @@ describe('DiscoveredMCPTool', () => {
       // finite `mcpTimeout` must not be read as "the operator wrote
       // `timeout`": the App resource default owns the deadline and is the
       // key to name, together with its default value.
+      // `timeout` も `appResourceTimeoutMs` も書かれていない。それでも本番ではツールに
+      // `timeout ?? MCP_DEFAULT_TIMEOUT_MSEC` が渡されるので、有限の `mcpTimeout` を「運用者が `timeout` を書いた」と
+      // 解釈してはならない: 期限を決めるのは App リソースの既定値であり、警告ではそのキーと既定値を示すべき。
       {
         mcpTimeout: MCP_DEFAULT_TIMEOUT_MSEC,
         timeoutWritten: false,
@@ -1636,6 +1718,8 @@ describe('DiscoveredMCPTool', () => {
       // the warning names `timeout` as the source AND the cap that pinned
       // it -- raising `timeout` further changes nothing, only
       // `appResourceTimeoutMs` does.
+      // `timeout` が上限以上に書かれていると結果はちょうど上限になる。そのため警告は設定元として `timeout` と、
+      // それを頭打ちにした上限の両方を示す -- `timeout` をさらに上げても何も変わらず、効くのは `appResourceTimeoutMs` だけ。
       {
         mcpTimeout: 60_000,
         timeoutWritten: true,
@@ -1645,6 +1729,7 @@ describe('DiscoveredMCPTool', () => {
         expectCapHint: true,
       },
       // Written, and equal to the default: still the operator's own key.
+      // 書かれていて既定値と等しい場合でも、それは運用者自身のキーとして扱う。
       {
         mcpTimeout: MCP_DEFAULT_TIMEOUT_MSEC,
         timeoutWritten: true,
@@ -1663,6 +1748,7 @@ describe('DiscoveredMCPTool', () => {
       },
       // Below the cap it is not binding: raising `timeout` does lift the
       // deadline, so naming the cap would send the operator the wrong way.
+      // 上限未満なら上限は効いていない: `timeout` を上げれば期限も伸びるので、上限を示すと運用者を誤った方向に導いてしまう。
       {
         mcpTimeout: 500,
         timeoutWritten: true,
@@ -1679,6 +1765,7 @@ describe('DiscoveredMCPTool', () => {
       },
       // An explicit App timeout owns the deadline, so the warning names it
       // alone -- the cap does not apply to it.
+      // App 用のタイムアウトが明示されていればそれが期限を決めるので、警告はそれだけを示す -- 上限はそれには適用されない。
       {
         mcpTimeout: 60_000,
         timeoutWritten: true,
@@ -1708,6 +1795,8 @@ describe('DiscoveredMCPTool', () => {
             if (!deadline) {
               // The shape `@modelcontextprotocol/client` 2.x throws for its
               // own request timeouts — a string code, never JSON-RPC -32001.
+              // `@modelcontextprotocol/client` 2.x が自身のリクエストタイムアウトで投げる形 —
+              // 文字列のコードであり、JSON-RPC の -32001 ではない。
               throw new SdkError(
                 SdkErrorCode.RequestTimeout,
                 'Request timed out',
@@ -1729,6 +1818,7 @@ describe('DiscoveredMCPTool', () => {
           const result = await createAppTool(mcpClient, undefined, mcpTimeout, {
             // Production builds the limits from the raw server config,
             // so `timeout` is present only when the operator wrote it.
+            // 本番では生のサーバー設定から制限値を組み立てるので、`timeout` は運用者が書いたときだけ存在する。
             ...(timeoutWritten ? { timeout: mcpTimeout } : {}),
             ...(appResourceTimeoutMs === undefined
               ? {}
@@ -1744,6 +1834,7 @@ describe('DiscoveredMCPTool', () => {
           );
           // The cap clause rides along only where the cap actually binds;
           // the default clause only where nothing was written.
+          // 上限の節は上限が実際に効いているときだけ付き、既定値の節は何も書かれていないときだけ付く。
           const capHint = expectCapHint
             ? `, capped at ${MCP_APP_RESOURCE_TIMEOUT_DEFAULT_MS} ms; only appResourceTimeoutMs lifts that cap`
             : expectDefaultHint
@@ -1769,6 +1860,10 @@ describe('DiscoveredMCPTool', () => {
     // string, both raw and through `timeout ?? MCP_DEFAULT_TIMEOUT_MSEC`.
     // `boundedAppLimit` ignores it, the App default owns the deadline, and
     // the warning must not credit -- or cap -- a `timeout` that did nothing.
+    // `mcpServers` は実行時に検証されない（設定スキーマは TS の型キャストに過ぎない）ため、手で編集した
+    // `"timeout": "60000"` は、生の値でも `timeout ?? MCP_DEFAULT_TIMEOUT_MSEC` を通しても文字列のままツールに届く。
+    // `boundedAppLimit` はそれを無視し、期限は App の既定値で決まる。警告は、何の効果もなかった `timeout` を
+    // 設定元として挙げたり、上限を適用したと示したりしてはならない。
     it('names the App default when a written timeout is not a number', async () => {
       const timeoutController = new AbortController();
       const timeoutSpy = vi
@@ -1832,6 +1927,9 @@ describe('DiscoveredMCPTool', () => {
       // default" (`timeout ?? MCP_DEFAULT_TIMEOUT_MSEC`) and the pool
       // fingerprint collapses null and absent, so the App path must not
       // announce a discard on every load.
+      // `mcpServers` には実行時検証が無いので、手書きの `"timeout": null` がツールに届く。
+      // 本番ではそれを「既定値を使う」と解釈し（`timeout ?? MCP_DEFAULT_TIMEOUT_MSEC`）、プールのフィンガープリントも
+      // null と未指定を同一視するので、App の経路が読み込みのたびに破棄を告知してはならない。
       const written = null as unknown as number;
       await createAppTool(mcpClient, undefined, written, { timeout: written })
         .build({ param: 'test' })
@@ -1850,6 +1948,8 @@ describe('DiscoveredMCPTool', () => {
         // Same hand-edited `null` the server `timeout` already tolerates, on
         // the two keys routed through the same helper: one settings object
         // must not carry two null policies.
+        // サーバーの `timeout` が既に許容している手編集の `null` を、同じヘルパーを通る 2 つのキーにも適用する:
+        // 1 つの設定オブジェクトに 2 種類の null の扱いがあってはならない。
         const written = null as unknown as number;
         await createAppTool(mcpClient, undefined, undefined, {
           [key]: written,
@@ -1869,6 +1969,8 @@ describe('DiscoveredMCPTool', () => {
       // An explicit appResourceTimeoutMs owns the deadline, so the discard
       // line for `timeout` must name 30000 -- the value the read is given --
       // and not the App resource default the deadline never reaches.
+      // appResourceTimeoutMs が明示されていればそれが期限を決めるので、`timeout` の破棄ログ行には
+      // 実際に読み込みへ渡される値 30000 を示すべきで、期限に使われない App リソースの既定値を示してはならない。
       const handEdited = '60000' as unknown as number;
       await createAppTool(mcpClient, undefined, handEdited, {
         timeout: handEdited,
@@ -1935,6 +2037,7 @@ describe('DiscoveredMCPTool', () => {
       },
       // A quoted value from a hand-edited settings.json is not a number;
       // it falls back and the drop must be logged, not silent.
+      // 手編集の settings.json で引用符付きにされた値は数値ではない。既定値にフォールバックし、その破棄は黙って行わずログに残すべき。
       {
         configured: '30000' as unknown as number,
         expected: 500,
@@ -2048,6 +2151,8 @@ describe('DiscoveredMCPTool', () => {
         // Configuration sources replace whole server objects by precedence,
         // so pointing at `mcpServers.<name>` in settings.json would shadow an
         // extension- or project-declared server rather than merge with it.
+        // 設定元は優先順位に従ってサーバーのオブジェクトを丸ごと置き換えるので、settings.json の `mcpServers.<name>` を
+        // 案内すると、拡張機能やプロジェクトが宣言したサーバーとマージされず、それを覆い隠してしまう。
         const html = `<main>é</main>${' '.repeat(1_048_577 - 15)}`;
         const mcpClient: McpDirectClient = {
           callTool: vi.fn(async () => ({
@@ -2089,6 +2194,8 @@ describe('DiscoveredMCPTool', () => {
           // A server-sent `-32001` arrives as a ProtocolError carrying the
           // numeric code; the v2 client never emits -32001 for its own
           // timeouts, so this must not be labelled with the host's limit.
+          // サーバーから送られた `-32001` は数値コードを持つ ProtocolError として届く。v2 クライアントは自身のタイムアウトで
+          // -32001 を出さないので、これをホスト側の制限によるものとしてラベル付けしてはならない。
           throw coded('MCP error -32001: Unknown session');
         }),
       );
@@ -2140,10 +2247,13 @@ describe('DiscoveredMCPTool', () => {
     );
   });
 
+  // 【補足】巨大な MCP 結果の切り詰め: テキストは文字数予算（約 50 万文字）で切り詰めてコンテキストウィンドウの
+  // 溢れを防ぎつつ、画像データは切り詰めない（壊れたデータを送らない）ことを確認する。
   describe('output truncation for large MCP results', () => {
     const THRESHOLD = 1000;
     const TRUNCATE_LINES = 50;
     // ~525k chars, over the 500k MCP char budget
+    // 約 52.5 万文字。MCP の文字数予算 50 万文字を超える
     const largeText = 'Line of text content\n'.repeat(25000);
 
     const mockConfigWithTruncation = {
@@ -2175,6 +2285,7 @@ describe('DiscoveredMCPTool', () => {
     it('should truncate large text results from direct client execution', async () => {
       const client = directClient([textBlock(largeText)]);
       // The text part in llmContent should be truncated
+      // llmContent のテキストパートは切り詰められているはず
       expectTruncated(await exec(truncTool(client)));
     });
 
@@ -2197,10 +2308,12 @@ describe('DiscoveredMCPTool', () => {
 
     it('should not truncate non-text content (images, audio)', async () => {
       // large base64 data
+      // 大きな base64 データ
       const client = directClient([img('x'.repeat(5000))]);
       const result = await exec(truncTool(client));
 
       // Image data should not be truncated
+      // 画像データは切り詰められないはず
       const inlineDataParts = (result.llmContent as Part[]).filter(
         (p: Part) => p.inlineData,
       );
@@ -2212,12 +2325,14 @@ describe('DiscoveredMCPTool', () => {
       const parts = (await exec(truncTool(client))).llmContent as Part[];
 
       // Text should be truncated
+      // テキストは切り詰められるはず
       const textPart = parts.find(
         (p: Part) => p.text && !p.text.startsWith('[Tool'),
       );
       expect(textPart!.text!.length).toBeLessThan(largeText.length);
       expect(textPart!.text).toContain('CONTENT TRUNCATED');
       // Image should be preserved
+      // 画像は保持されるはず
       const imagePart = parts.find((p: Part) => p.inlineData);
       expect(imagePart!.inlineData!.data).toBe('IMAGE_DATA');
     });
@@ -2225,18 +2340,24 @@ describe('DiscoveredMCPTool', () => {
     it('should not truncate when config is not provided', async () => {
       const text = 'Line of text content\n'.repeat(200);
       // No cliConfig provided
+      // cliConfig を渡さない
       const result = await exec(
         mkTool({ client: directClient([textBlock(text)]) }),
       );
 
       // Without config, should return untouched
+      // config が無ければ、そのまま返すはず
       expect(result.llmContent).toEqual([{ text }]);
     });
   });
 
+  // 【補足】長時間ツールの進捗ストリーミング: MCP の progress 通知が updateOutput コールバック経由で
+  // 構造化データ（McpToolProgressData）として UI に届くことを確認する。
   describe('streaming progress for long-running MCP tools', () => {
     // A direct client that reports one MCP progress notification per
     // message, 10 ms apart, then returns `text`.
+    // メッセージごとに MCP の進捗通知（progress notification）を 10 ms 間隔で 1 つずつ送り、最後に `text` を返す
+    // 直接クライアント（direct client）を作る。
     const progressClient = (
       messages: string[],
       text: string,
@@ -2258,6 +2379,8 @@ describe('DiscoveredMCPTool', () => {
       // For long-running MCP tools (e.g., browseruse), the scheduler needs
       // canUpdateOutput=true to create a liveOutputCallback. Without this,
       // users see no progress during potentially minutes-long operations.
+      // 長時間動く MCP ツール（例: browseruse）では、スケジューラーが liveOutputCallback を作るために
+      // canUpdateOutput=true が必要。これが無いと、数分かかる操作の間ユーザーには進捗が何も見えない。
       expect(tool.canUpdateOutput).toBe(true);
     });
 
@@ -2273,14 +2396,17 @@ describe('DiscoveredMCPTool', () => {
         .execute(new AbortController().signal, updateOutputSpy);
 
       // The final result should still be correct
+      // 最終結果も正しいままであるはず
       expect(result.llmContent).toEqual([
         { text: 'Browser automation completed successfully.' },
       ]);
       // Every intermediate progress update reaches the callback, so users
       // see what is happening during the long wait.
+      // 途中の進捗更新はすべてコールバックに届くので、ユーザーは長い待ち時間の間も何が起きているか分かる。
       expect(updateOutputSpy).toHaveBeenCalled();
       expect(updateOutputSpy).toHaveBeenCalledTimes(3);
       // Verify progress data contains structured MCP progress info
+      // 進捗データに構造化された MCP の進捗情報が含まれることを確認する
       for (const progress of [1, 3]) {
         expect(updateOutputSpy).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -2309,9 +2435,11 @@ describe('DiscoveredMCPTool', () => {
         });
 
       // User should have received one update per step
+      // ユーザーはステップごとに 1 回ずつ更新を受け取っているはず
       expect(receivedUpdates.length).toBeGreaterThan(0);
       expect(receivedUpdates).toHaveLength(steps.length);
       // Each update should be structured McpToolProgressData
+      // 各更新は構造化された McpToolProgressData であるはず
       expect(receivedUpdates[0]).toEqual({
         type: 'mcp_tool_progress',
         progress: 1,
@@ -2327,6 +2455,11 @@ describe('DiscoveredMCPTool', () => {
     });
   });
 
+  // 【補足】接続エラー時の自動再接続:
+  // 1. 接続断やセッション切れ（-32001 / 404 など）を検出したら、レジストリ経由でサーバーを再発見して接続を修復する。
+  // 2. 呼び出しの再実行（replay）は、信頼済みかつ readOnly/idempotent なツールに限る
+  //    （副作用のあるツールを二重実行しないため）。それ以外は再実行せず、次の呼び出しのために接続だけ直す。
+  // 3. 再実行時は再発見したツールの設定（タイムアウト・App リソース制限）を使う。
   describe('auto-reconnect on connection error', () => {
     const idempotentAnnotations = { idempotentHint: true } as const;
     const readOnlyAnnotations = { readOnlyHint: true } as const;
@@ -2338,6 +2471,7 @@ describe('DiscoveredMCPTool', () => {
     };
 
     // A trusted, idempotent tool: the only kind a reconnect may replay.
+    // 信頼済み（trusted）かつ冪等（idempotent）なツール: 再接続時に再実行（replay）してよいのはこの種類だけ。
     const safeTool = (o: Parameters<typeof mkTool>[0] = {}) =>
       mkTool({ trust: true, annotations: idempotentAnnotations, ...o });
     const okClient = (): McpDirectClient => ({
@@ -2347,6 +2481,7 @@ describe('DiscoveredMCPTool', () => {
       ({ tool: vi.fn(), callTool }) as unknown as Mocked<CallableTool>;
     // A config whose tool registry re-discovers the server and hands back
     // `ensured` (or nothing).
+    // ツールレジストリがサーバーを再発見し、`ensured`（または何も無し）を返す config を作る。
     const registry = (
       o: {
         ensured?: DiscoveredMCPTool;
@@ -2375,6 +2510,7 @@ describe('DiscoveredMCPTool', () => {
       await expect(exec(t)).rejects.toThrow(unsafeReplayErrorMessage);
     };
     // Every call fails with `error` under `status`; nothing reconnects.
+    // すべての呼び出しが `status` の状態で `error` により失敗し、再接続は起きない。
     const expectNoRetry = async (status: MCPServerStatus, error: Error) => {
       const retryClient = okClient();
       const { config, discoverToolsForServer, ensureTool } = registry({
@@ -2395,6 +2531,7 @@ describe('DiscoveredMCPTool', () => {
       expect(retryClient.callTool).not.toHaveBeenCalled();
     };
     // The first call fails with `error` under `status`; the reconnect runs.
+    // 最初の呼び出しが `status` の状態で `error` により失敗し、再接続が実行される。
     const expectReconnect = async (error: Error, status: MCPServerStatus) => {
       const { config, discoverToolsForServer } = registry({
         ensured: safeTool({ client: okClient() }),
@@ -2440,6 +2577,7 @@ describe('DiscoveredMCPTool', () => {
     it('keeps configured App resource limits across a reconnect replay', async () => {
       const params = { param: 'test' };
       // 1 MiB + 1 byte: over the default limit, under the configured one.
+      // 1 MiB + 1 バイト: 既定の上限は超えるが、設定した上限よりは小さい。
       const htmlBytes = 1_048_577;
       const initialClient: McpDirectClient = {
         callTool: vi.fn().mockRejectedValueOnce(new Error('Connection closed')),
@@ -2509,6 +2647,9 @@ describe('DiscoveredMCPTool', () => {
       // read falls back to the 1 MiB default and rejects this resource with
       // a warning naming the setting the user already raised. Compare sizes
       // rather than the document so a failure diff stays small.
+      // 再実行（replay）経路が `appResourceLimits` を引き継がないと、再実行した読み込みが 1 MiB の既定値に戻り、
+      // ユーザーが既に引き上げた設定名を示す警告付きでこのリソースを拒否してしまう。
+      // 失敗時の差分表示が小さく済むよう、ドキュメント全体ではなくサイズを比較する。
       const display = result.returnDisplay as {
         type: string;
         html: string;
@@ -2523,6 +2664,9 @@ describe('DiscoveredMCPTool', () => {
     // the replay's deadline and the warning's provenance must both come from
     // the rediscovered tool. Reading `mcpTimeout` from the failed invocation
     // would enforce 500 ms while the warning explains a limit of 5000 ms.
+    // レジストリは編集後のサーバー設定から作ったツールに差し替えることがあるので、再実行の期限と警告の設定元は
+    // どちらも再発見したツールから取らなければならない。失敗した呼び出しの `mcpTimeout` を読むと、
+    // 500 ms で打ち切りつつ警告では 5000 ms の制限を説明する、という食い違いが起きる。
     it('takes the App read deadline from the rediscovered tool on a reconnect replay', async () => {
       const timeoutController = new AbortController();
       const timeoutSpy = vi
@@ -2776,9 +2920,11 @@ describe('DiscoveredMCPTool', () => {
       );
 
       // The call itself is never replayed (its outcome is ambiguous)...
+      // 呼び出し自体は決して再実行しない（結果が成功か失敗か曖昧なため）...
       expect(initialCallable.callTool).toHaveBeenCalledTimes(1);
       // ...but the dead connection is still repaired so the next call can
       // succeed (issue #9944).
+      // ...しかし切れた接続は修復するので、次の呼び出しは成功できる（issue #9944）。
       expect(discoverToolsForServer).toHaveBeenCalledTimes(1);
       expect(ensureTool).toHaveBeenCalledTimes(1);
     });
@@ -2843,9 +2989,11 @@ describe('DiscoveredMCPTool', () => {
       );
 
       // No replay of the ambiguous call...
+      // 曖昧な呼び出しは再実行しない...
       expect(initialClient.callTool).toHaveBeenCalledTimes(1);
       // ...but the connection is still repaired best-effort so the next
       // call does not inherit the dead session (issue #9944).
+      // ...しかし接続はベストエフォートで修復するので、次の呼び出しが死んだセッションを引き継がない（issue #9944）。
       expect(discoverToolsForServer).toHaveBeenCalledTimes(1);
       expect(ensureTool).toHaveBeenCalledTimes(1);
     });
@@ -2857,11 +3005,15 @@ describe('DiscoveredMCPTool', () => {
       // pre-fix, leaving the tool unusable until a full session restart. The
       // ambiguous call must still not be replayed, but the session repair
       // (fresh initialize + tool reload) has to happen.
+      // 再起動した HTTP MCP サーバーは新しい `mcp-session-id` 空間を持ち、古いセッションには
+      // `-32001 "Session not found"` を返す。修正前は readOnlyHint/idempotentHint の注釈が無いと再接続経路が
+      // 一度も走らず、セッション全体を再起動するまでツールが使えないままだった。
+      // 曖昧な呼び出しは再実行しないが、セッションの修復（新たな initialize とツールの再読み込み）は行わなければならない。
       const initialClient = failing(sessionError('Session not found'));
       const { config, discoverToolsForServer, ensureTool } = registry();
 
       await expectNoReplay(
-        mkTool({ trust: true, config, client: initialClient }), // no annotations
+        mkTool({ trust: true, config, client: initialClient }), // no annotations （注釈なし）
         MCPServerStatus.DISCONNECTED,
       );
 
@@ -2878,9 +3030,14 @@ describe('DiscoveredMCPTool', () => {
         // misread as an execution timeout and the reconnect path never run.
         // The session-error carve-out must win for every dead-session
         // phrasing a server may use, so all three variants exercise it.
+        // GET の SSE ストリームを保持しないサーバーは、セッションが死んでもクライアントの状態を DISCONNECTED にしないので、
+        // 古い `-32001` が実行タイムアウトと誤解され、再接続経路が走らなくなる。
+        // セッションエラーの例外扱いは、サーバーが使いうる「セッション切れ」のどの言い回しにも勝たなければならないので、
+        // 3 種類の言い回しすべてで確認する。
         const { config, discoverToolsForServer } = registry();
 
         // No annotations: no replay, but the repair must still run.
+        // 注釈なし: 再実行はしないが、修復は必ず行う。
         await expectNoReplay(
           mkTool({
             trust: true,
@@ -2901,10 +3058,15 @@ describe('DiscoveredMCPTool', () => {
       // `MCP_DEAD_SESSION_ERROR_PATTERN` phrasings, so only the structural
       // `code: 404` can trigger recovery; without it every later call
       // re-POSTs the stale session id and fails.
+      // 仕様上、再起動した HTTP サーバーは古い `mcp-session-id` 付きの POST に 404 を返さなければならない
+      // （SDK はそれを、`code` に HTTP ステータスを持つ StreamableHTTPError として表面化する）。文面はサーバー次第。
+      // "Unknown session" は列挙済みの `MCP_DEAD_SESSION_ERROR_PATTERN` のどの言い回しにも一致しないので、
+      // 構造的な `code: 404` だけが回復の引き金になる。それが無いと以後の呼び出しはすべて古いセッション ID で POST し直して失敗する。
       const initialClient = failing(coded('Unknown session', 404));
       const { config, discoverToolsForServer, ensureTool } = registry();
 
       // No annotations: no replay, but the repair must still run.
+      // 注釈なし: 再実行はしないが、修復は必ず行う。
       await expectNoReplay(
         mkTool({ trust: true, config, client: initialClient }),
       );
@@ -3016,6 +3178,8 @@ describe('DiscoveredMCPTool', () => {
       // -32001 with a dead transport means the connection died mid-request,
       // not that the tool ran too long. Classifying it as EXECUTION_TIMEOUT
       // would strand a call the reconnect path can still recover.
+      // トランスポートが死んでいる状態での -32001 は、ツールの実行が長すぎたのではなく、リクエスト途中で接続が切れたことを意味する。
+      // EXECUTION_TIMEOUT に分類すると、再接続経路でまだ回復できる呼び出しを取り残してしまう。
       await expectReconnect(
         coded('Request timed out'),
         MCPServerStatus.DISCONNECTED,
@@ -3044,6 +3208,8 @@ describe('DiscoveredMCPTool', () => {
     });
   });
 
+  // 【補足】アイドルタイムアウト: 進捗通知が一定時間来なければ呼び出しを打ち切り、進捗が来るたびにタイマーをリセットする。
+  // 偽タイマーで時間を進め、外部の中断シグナルとは区別されることも確認する。
   describe('MCP Tool Idle Timeout', () => {
     const idleTimeoutMs = 1000;
     const pending = () => {
@@ -3055,6 +3221,7 @@ describe('DiscoveredMCPTool', () => {
     };
     // Settles the pending request with a -32001 just before the parent
     // aborts: the raw rejection must come back unclassified.
+    // 親の中断（abort）の直前に、保留中のリクエストを -32001 で確定させる: 生の拒否（rejection）が分類されずにそのまま返るべき。
     const expectAbortWins = async (
       t: DiscoveredMCPTool,
       request: ReturnType<typeof pending>,
@@ -3126,6 +3293,8 @@ describe('DiscoveredMCPTool', () => {
       // the SDK's own abort rejection, so a timeout that settles the race
       // first must not reclassify the cancellation — the abort side wins
       // regardless of ordering (#8180 review).
+      // 呼び出し側がキャンセルした後は、`-32001` は SDK 自身の中断による拒否と区別できない。そのため、競合で先に
+      // 確定したタイムアウトがキャンセルを再分類してはならない — 順序に関係なく中断側が優先される（#8180 のレビュー）。
       const requestTimeout = coded('raced timeout');
       const request = pending();
       const client: McpDirectClient = {
@@ -3164,6 +3333,7 @@ describe('DiscoveredMCPTool', () => {
           (_params, options) =>
             new Promise((_resolve, reject) => {
               // Simulate SDK behavior: reject when signal is aborted
+              // SDK の挙動を模倣: シグナルが中断されたら reject する
               options?.signal?.addEventListener('abort', () => {
                 const error = new Error(
                   (options?.signal as AbortSignal & { reason?: Error })?.reason
@@ -3183,6 +3353,7 @@ describe('DiscoveredMCPTool', () => {
       );
 
       // Advance time to trigger the idle timeout
+      // 時間を進めてアイドルタイムアウトを発火させる
       vi.advanceTimersByTime(idleTimeoutMs + 100);
 
       await expect(executePromise).rejects.toThrow(
@@ -3192,6 +3363,7 @@ describe('DiscoveredMCPTool', () => {
         errorType: ToolErrorType.EXECUTION_TIMEOUT,
       });
       // The external abort signal should not have been triggered
+      // 外部の中断シグナルは発火していないはず
       expect(abortController.signal.aborted).toBe(false);
 
       vi.useRealTimers();
@@ -3237,10 +3409,12 @@ describe('DiscoveredMCPTool', () => {
           onProgressCallback = options?.onprogress;
           return new Promise((resolve, reject) => {
             // Listen for abort signal to properly reject when timeout fires
+            // 中断シグナルを監視し、タイムアウト発火時に正しく reject する
             options?.signal?.addEventListener('abort', () => {
               reject(options.signal!.reason);
             });
             // Resolve after 2.5 seconds (would timeout without progress)
+            // 2.5 秒後に resolve する（進捗が無ければタイムアウトになる長さ）
             setTimeout(() => resolve(textResult('Success')), 2500);
           });
         }),
@@ -3252,6 +3426,7 @@ describe('DiscoveredMCPTool', () => {
 
       // Progress at 500ms, 1400ms and 2300ms, each BEFORE the 1000ms idle
       // timeout fires, resets it.
+      // 500ms・1400ms・2300ms の進捗は、いずれも 1000ms のアイドルタイムアウトが発火する前に届き、タイマーをリセットする。
       vi.advanceTimersByTime(500);
       onProgressCallback?.({ progress: 0.25 });
       vi.advanceTimersByTime(900);
@@ -3259,6 +3434,7 @@ describe('DiscoveredMCPTool', () => {
       vi.advanceTimersByTime(900);
       onProgressCallback?.({ progress: 0.75 });
       // Advance past the mock's 2500ms resolve time
+      // モックが resolve する 2500ms を過ぎるまで時間を進める
       vi.advanceTimersByTime(200);
 
       const result = await executePromise;
@@ -3276,6 +3452,7 @@ describe('DiscoveredMCPTool', () => {
         callTool: vi.fn().mockResolvedValue(textResult('Success')),
       };
       // No idle timeout
+      // アイドルタイムアウトなし
       const result = await exec(mkTool({ trust: true, client }));
 
       expect(result.error).toBeUndefined();
@@ -3286,6 +3463,8 @@ describe('DiscoveredMCPTool', () => {
   });
 });
 
+// 【補足】AUTO モード（ツール実行を自動承認するか分類器で判断するモード）で、分類器に渡す入力
+// （サーバー名・ツール名・注釈・引数）を toAutoClassifierInput が正しく組み立てることを検証する。
 describe('DiscoveredMCPTool AUTO-mode classifier projection', () => {
   const makeTool = (
     annotations?: McpToolAnnotations,
@@ -3319,6 +3498,7 @@ describe('DiscoveredMCPTool AUTO-mode classifier projection', () => {
       annotations: { readOnlyHint: false, openWorldHint: true },
       // The argument content is the evidence the classifier needs — a
       // secret in a chat payload is exactly the case it must catch.
+      // 引数の内容こそが分類器（classifier）に必要な証拠 — チャットのペイロードに含まれる秘密情報は、まさに検出すべきケース。
       arguments: { channel: '#ops', text: 'AWS_SECRET_ACCESS_KEY=abcd' },
     });
   });

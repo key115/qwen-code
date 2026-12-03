@@ -17,10 +17,15 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: コネクションプール（Druid）の最大接続数を 1 にした状態で、
+// メッセージページの読み取りやツール出力の読み取りリース（ma_read_lease）の更新が「2 本目の接続を借りに行かない」
+// ことを検証する。読み取りトランザクションの中で別接続を要求すると、プール枯渇でデッドロック（待ち続けて
+// maxWait でタイムアウト）するため、その回帰を防ぐテスト。
 class ManagedSnapshotPoolTest {
     private DruidDataSource source;
     private ManagedSchemaJdbcTemplate jdbc;
 
+    // 【補足】H2（MySQL 互換）に Druid プールをかぶせ、maxActive=1（同時に貸し出せる接続は 1 本）にする。
     @BeforeEach
     void setup() throws Exception {
         source = new DruidDataSource();
@@ -46,6 +51,8 @@ class ManagedSnapshotPoolTest {
         source.close();
     }
 
+    // 【補足】読み取り専用・REPEATABLE READ のトランザクション内で findMessagePage を呼んでも 1 接続で完結し、
+    // 読み取りリースも残らない（ma_read_lease が 0 件）ことを確認する。
     @Test
     void readsMessagePagesWithOneConnection() {
         jdbc.update("INSERT INTO ma_message (tenant_id,session_id,item_id,turn_id,item_type,item_role,item_status,attributes_json,"
@@ -62,6 +69,7 @@ class ManagedSnapshotPoolTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_read_lease", Integer.class)).isZero();
     }
 
+    // 【補足】トランザクション外でのセッション検索（findSession / findSessionById）も 1 接続で完了することを確認する。
     @Test
     void readsSessionAndStreamCountersWithOneConnection() {
         var store = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedAgentStore(jdbc, new ObjectMapper(), Clock.systemUTC(), ignored -> {},
@@ -70,6 +78,10 @@ class ManagedSnapshotPoolTest {
         assertThat(store.findSessionById("session")).isPresent();
     }
 
+    // 【補足】ToolPublicationRetentionStore.read() で取った読み取りリースについて:
+    // - 読み取りビュー（トランザクション）の中の checkReadView() はリースを延長しない（延長には書き込み用の接続が要るため、
+    //   中で借りるとプール枯渇になる）→ expires_at は変わらない。
+    // - トランザクションの外で check() を呼ぶと延長され、expires_at が deadline より大きくなる。
     @Test
     void renewsBeforeReturningFromAReadViewWithoutBorrowingInsideIt() {
         var manager = new DataSourceTransactionManager(source);
@@ -90,6 +102,8 @@ class ManagedSnapshotPoolTest {
         }
     }
 
+    // 【補足】期限切れ（expires_at=0）のリースは読み取りビュー内で延長されず、tool_output_read_expired エラーで
+    // 読み取りを止めることを確認する（期限切れ後に回収済みのデータを読んでしまうのを防ぐ）。
     @Test
     void expiredLeaseStopsTheReadViewWithoutRenewingIt() {
         var manager = new DataSourceTransactionManager(source);

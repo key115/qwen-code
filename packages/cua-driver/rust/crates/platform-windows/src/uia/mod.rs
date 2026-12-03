@@ -19,6 +19,25 @@
 //! 1つ使う。子を段階的に探索し、他プロセスのプロバイダーに追加処理を
 //! 依頼する前に、呼び出し元が指定した深さと要素数の上限を確認する。
 
+// 【補足】このファイルの役割: get_window_state ツールの中核。対象ウィンドウのアクセシビリティツリーを
+// UIA（UI Automation。Windows がアプリの画面要素をプログラムから読めるよう公開する COM API）で走査し、
+//   - LLM に渡すテキスト（tree_markdown。例 `- [3] Button "OK" [actions=[invoke]]`）
+//   - 操作用のノード一覧（nodes。COM ポインター・座標・アクションなど）
+// を作る。エージェントは `[3]` の番号（element_index）でクリックなどを指示し、tools/impl_.rs が
+// cache.rs の ElementCache 経由で該当 COM ポインターを引いて操作する。
+// 主な呼び出し元: tools/impl_.rs（get_window_state の walk_tree_bounded_with_progress、invoke_menu の
+// invoke_menu_path、settle_node_bindings）、recording_hooks.rs（walk_tree_for_recording）、revision.rs（差分表示）。
+// サブモジュール: cache（要素キャッシュ）、fg_bypass（前面化防止）、revision（ツリーの版管理）、
+// scroll（スクロール）、windows_enum（トップレベルウィンドウ列挙）。
+// 走査の流れ（walk_tree_initialized）:
+//   1. IUIAutomation と CacheRequest（1 要素ずつ必要なプロパティ/パターンを一括取得する設定）を作る。
+//   2. LibreOffice 等の SAL クラスなら MSAA の走査（crate::msaa）に切り替える。
+//   3. walk_incremental_bounded() で深さ優先に再帰走査（上限チェックを各ノードの取得前に行う）。
+//   4. 操作可能な要素が 0 件なら、UWP の CoreWindow 対策としてデスクトップのルートから同じ pid の要素を走査し直す。
+//   5. 行を Markdown に整形し、query があれば filter_tree() で絞り込む。
+// COM ポインターは UiaNode に生の usize で入るため Drop で自動解放されない。必ず ElementCache に渡すか
+// settle_node_bindings / release_walk_nodes で解放する必要がある（漏れると COM オブジェクトのリーク）。
+
 use windows::core::{Interface, BSTR};
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::System::Com::{
@@ -60,6 +79,8 @@ pub const DEFAULT_MAX_TOTAL_ELEMENTS: usize = 5000;
 // 以前の別名。#22865 より前のシグネチャの呼び出しを引き続き
 // コンパイルできるよう、薄い `walk_cached` ラッパーが参照する。
 // `walk_tree_bounded` は代わりに呼び出し元の指定する上限を使う。
+// 【注意: 実装との差異】`walk_cached` という関数は現在このクレートに存在しないため、これらの定数は
+// 実際にはどこからも参照されていない（#[allow(dead_code)] で未使用警告を抑止しているだけ）。
 #[allow(dead_code)]
 const MAX_DEPTH: usize = DEFAULT_MAX_DEPTH;
 #[allow(dead_code)]
@@ -151,12 +172,19 @@ pub struct UiaNode {
     pub in_web_content: bool,
 }
 
+// 【補足】ツリーをどちらの API で取得したか。COM ポインターの型（IUIAutomationElement か IAccessible か）を
+// 判別して正しく Release するために使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiaBackend {
     Uia,
     Msaa,
 }
 
+// 【補足】走査結果。
+//   tree_markdown: LLM に見せるテキスト表現（query 指定時は絞り込み後）
+//   nodes: 走査で得たノード（COM ポインター付き。所有権の処理が必要）
+//   complete: 最後まで問題なく走査できたか / truncated: 上限で打ち切ったか
+//   incomplete_notes: 不完全になった理由のコード（例 "uia_max_depth_reached"）
 pub struct UiaTreeResult {
     pub tree_markdown: String,
     pub nodes: Vec<UiaNode>,
@@ -167,6 +195,9 @@ pub struct UiaTreeResult {
 }
 
 impl UiaTreeResult {
+    // 【補足】「読み取りとしては完全」とみなせるか。完全に走査できた場合に加え、不完全の理由が
+    // 深さ・要素数の上限による打ち切りだけなら（＝プロバイダーのエラーではなく意図的な制限なら）true。
+    // tools/impl_.rs や revision.rs が、差分の基準にしてよいかなどの判断に使う。
     pub fn read_complete(&self) -> bool {
         self.complete
             || (self.truncated
@@ -180,6 +211,9 @@ impl UiaTreeResult {
     }
 }
 
+// 【補足】走査がタイムアウトしたときに、それまでに得たノードから「表示専用」の部分結果を作る。
+// tools/impl_.rs の get_window_state 処理から呼ばれる。COM ポインターや element_index を消すので、
+// エージェントはこの結果の番号でクリックできない（無効なポインターを使わせないため）。
 pub(crate) fn partial_tree_result(
     mut nodes: Vec<UiaNode>,
     _lines: Vec<(usize, String)>,
@@ -246,6 +280,8 @@ pub(crate) fn settle_node_bindings(
     }
 }
 
+// 【補足】走査中の状態を集計する内部構造体。complete() で「完全」から始め、問題が起きるたびに
+// incomplete()（理由を重複なしで追加）や truncate()（上限による打ち切り）で更新する。
 #[derive(Default)]
 struct WalkStatus {
     complete: bool,
@@ -282,10 +318,17 @@ pub fn walk_tree(hwnd: u64, query: Option<&str>) -> UiaTreeResult {
     walk_tree_bounded(hwnd, query, DEFAULT_MAX_TOTAL_ELEMENTS, DEFAULT_MAX_DEPTH)
 }
 
+// 【補足】メニュー系のコントロール種別か（invoke_menu_path のメニュー階層の照合に使う）。
 fn is_menu_control(control_type: &str) -> bool {
     matches!(control_type, "Menu" | "MenuBar" | "MenuItem")
 }
 
+// 【補足】メニューパス（例 ["File", "Save As"]）に完全一致するノードの位置（nodes の添字）をすべて返す。
+// 手順:
+//   1. element_index → nodes の添字 の対応表を作る（親をたどるため）。
+//   2. 末尾の名前と一致し、無効化されていないメニュー系ノードを候補にする。
+//   3. 候補から parent_element_index をたどって祖先のメニュー名を集め、逆順にして（重複を除き）path と比較する。
+// 一致が 1 件でなければ（0 件・複数件）呼び出し側がエラーにする。
 fn exact_menu_path_matches(nodes: &[UiaNode], path: &[String]) -> Vec<usize> {
     let by_element_index: std::collections::HashMap<usize, usize> = nodes
         .iter()
@@ -325,6 +368,8 @@ fn exact_menu_path_matches(nodes: &[UiaNode], path: &[String]) -> Vec<usize> {
         .collect()
 }
 
+// 【補足】走査で得たノードの COM ポインターをすべて Release する（ElementCache に渡さない使い捨ての走査用）。
+// msaa_role があれば IAccessible、無ければ IUIAutomationElement として解放する。
 unsafe fn release_walk_nodes(nodes: Vec<UiaNode>) {
     use windows::Win32::UI::Accessibility::IAccessible;
     for node in nodes {
@@ -339,6 +384,9 @@ unsafe fn release_walk_nodes(nodes: Vec<UiaNode>) {
     }
 }
 
+// 【補足】メニュー要素 1 つを UIA のパターンで操作する。途中の段（final_segment=false）は Expand でサブメニューを開き、
+// 使えなければ Invoke。最後の段は Invoke、だめなら SelectionItem.Select を試す。
+// ManuallyDrop で包むのは、借りているポインター（所有者は nodes）をこの関数の終わりで Release しないため。
 unsafe fn invoke_menu_element(element_ptr: usize, final_segment: bool) -> Result<(), String> {
     let element =
         std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
@@ -375,6 +423,9 @@ unsafe fn invoke_menu_element(element_ptr: usize, final_segment: bool) -> Result
 ///
 /// アプリのメニュー階層を1段たどるたびに新しい UIA 状態から対象を正確に
 /// 解決し、実行する。メニューが変更される前の要素インデックスは再利用しない。
+// 【補足】tools/impl_.rs の invoke_menu ツールから呼ばれる。メニューを開くと UI ツリーが変わるため、
+// 段ごとに walk_tree() でツリー全体を取り直し、その段までのパスで対象を特定して操作する。
+// 段の間には 80ms 待ってサブメニューの表示を待つ。各段の走査結果は必ず release_walk_nodes で解放する。
 pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), String> {
     for depth in 0..path.len() {
         let result = walk_tree(hwnd, None);
@@ -429,6 +480,8 @@ pub fn walk_tree_bounded(
     walk_tree_bounded_with_runtime_ids(hwnd, query, max_elements, max_depth, false)
 }
 
+// 【補足】collect_runtime_ids=true のとき各ノードの UIA RuntimeId も取得する（revision.rs が
+// 前回の走査結果と要素を対応付けるのに使う）。コストがかかるので必要なときだけ有効にする。
 pub fn walk_tree_bounded_with_runtime_ids(
     hwnd: u64,
     query: Option<&str>,
@@ -475,6 +528,8 @@ pub fn walk_tree_bounded_with_progress(
     }
 }
 
+// 【補足】COM を MTA（マルチスレッドアパートメント）で初期化してから走査する共通入口。
+// 既に初期化済みでもエラーを無視してよい（結果を `let _ =` で捨てている）。
 unsafe fn walk_tree_unsafe(
     hwnd: u64,
     query: Option<&str>,
@@ -510,6 +565,8 @@ pub(crate) unsafe fn walk_tree_for_recording(hwnd: u64) -> UiaTreeResult {
     )
 }
 
+// 【補足】走査の本体（手順はファイル冒頭の【補足】を参照）。COM 初期化は呼び出し側の責任。
+// progress は 1 ノードごとに呼ばれるコールバック（Java の Consumer に近い）で、逐次的に結果を送るのに使う。
 unsafe fn walk_tree_initialized(
     hwnd: u64,
     query: Option<&str>,
@@ -670,6 +727,8 @@ unsafe fn walk_tree_initialized(
         }
     };
 
+    // 【補足】走査中の集計バッファ。counter は次に振る element_index（操作可能な要素の通し番号）、
+    // total は訪問したノード数（max_elements との比較用）。再帰関数に &mut で渡して共有する。
     let mut nodes: Vec<UiaNode> = Vec::new();
     let mut lines: Vec<(usize, String)> = Vec::new();
     let mut counter = 0usize;
@@ -775,6 +834,8 @@ unsafe fn walk_tree_initialized(
                     // indexing inside that call.
                     // ここでの走査以降、counter と total は読まない。この呼び出し中に walk_cached の
                     // 可変参照パラメーターで要素インデックスを付けるためだけの値。
+                    // 【注意: 実装との差異】walk_cached という関数は現在このファイルに存在せず、実際に使っているのは
+                    // walk_incremental_bounded / walk_root_by_pid の &mut 引数。説明の趣旨（以後読まない）は正しい。
                 }
             }
         } else {
@@ -953,6 +1014,8 @@ unsafe fn walk_root_by_pid(
     }
 }
 
+// 【補足】TreeWalker で次の兄弟要素を取得する。末尾に達した（空の結果）なら None、本当のエラーなら
+// 「兄弟の読み取り失敗」を status に記録して None を返す（走査はそこで打ち切られるが全体は続行）。
 unsafe fn next_sibling(
     walker: &IUIAutomationTreeWalker,
     element: &IUIAutomationElement,
@@ -968,6 +1031,15 @@ unsafe fn next_sibling(
     }
 }
 
+// 【補足】1 ノードを処理して子を再帰的にたどる、走査の中心となる関数（深さ優先）。手順:
+//   1. 深さ・要素数の上限を先に確認する（超えていれば truncate して戻る）。
+//   2. refresh_element() でこの要素だけのキャッシュ（プロパティとパターン）を取得する。
+//   3. 種別・名前・値・有効状態・アクション（invoke/toggle/...）を読む。
+//   4. 操作可能なら element_index を採番し、名前や値があれば表示専用ノードとして、nodes/lines に追加する。
+//      COM ポインターは clone（AddRef）してから forget し、usize として UiaNode に持たせる。
+//   5. progress コールバックがあれば、ポインターを 0 にした複製を渡す（別プロセスに送っても安全な形）。
+//   6. 子要素を順にたどって再帰する。Document の子孫には in_web_content=true を伝播する。
+// 引数が多いのは状態を構造体にまとめず &mut で引き回しているため（clippy の警告を allow で抑止）。
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_incremental_bounded(
     uncached: &IUIAutomationElement,
@@ -1032,6 +1104,8 @@ unsafe fn walk_incremental_bounded(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
 
+    // 【補足】子に渡す「親の element_index」。このノードが操作可能なら自分の番号、そうでなければ自分の親の番号を引き継ぐ
+    // （表示専用ノードを飛ばして、最も近い操作可能な祖先を指すようにする）。
     let mut emitted_parent: Option<usize> = parent_index;
     if is_actionable || has_content {
         let retained: IUIAutomationElement = element.clone();
@@ -1151,6 +1225,8 @@ unsafe fn walk_incremental_bounded(
     }
 }
 
+// 【補足】BuildUpdatedCache で要素 1 つ分のキャッシュを取得する。別プロセスのプロバイダーは一時的に
+// 失敗することがあるため、40ms 間隔で最大 3 回再試行し、最後のエラーを返す。
 unsafe fn refresh_element(
     element: &IUIAutomationElement,
     cache_req: &IUIAutomationCacheRequest,
@@ -1171,10 +1247,14 @@ unsafe fn refresh_element(
     Err(last.expect("cache refresh attempted"))
 }
 
+// 【補足】windows クレートは「子が無い」（COM が S_OK で NULL を返す）ことをエラー値として表すため、
+// エラーコードが S_OK なら本当の失敗ではなく「空（葉ノード）」とみなす。
 fn is_empty_cached_leaf(error: &windows::core::Error) -> bool {
     error.code() == S_OK
 }
 
+// 【補足】is_empty_cached_leaf のテスト: 空エラー（S_OK）は葉として扱い、E_FAIL（0x80004005）は扱わないことを確認する。
+// これが崩れると、本当のエラーを無視したり、葉ノードを失敗として記録したりしてしまう。
 #[cfg(test)]
 mod cached_children_tests {
     use super::*;
@@ -1188,6 +1268,8 @@ mod cached_children_tests {
     }
 }
 
+// 【補足】以下の read_cached_* は、CacheRequest で先読みした値（Cached*）を読むヘルパー。
+// 別プロセスへの問い合わせ（Current*）を発生させないので高速。空文字や型違いは None にする。
 fn read_cached_control_type(element: &IUIAutomationElement) -> String {
     unsafe {
         element
@@ -1214,6 +1296,8 @@ fn read_cached_bstr_value(element: &IUIAutomationElement) -> Option<String> {
     read_cached_bstr(element, UIA_ValueValuePropertyId)
 }
 
+// 【補足】VARIANT の型タグが 8（VT_BSTR、COM の文字列）のときだけ文字列として取り出す。BSTR の所有者は
+// variant なので、from_raw で借りた BSTR は forget して二重解放を防ぐ。
 fn read_cached_bstr(
     element: &IUIAutomationElement,
     property_id: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
@@ -1235,6 +1319,7 @@ fn read_cached_bstr(
     }
 }
 
+// 【補足】VARIANT の型タグが 11（VT_BOOL）のときだけ真偽値として読む（COM の真は -1、偽は 0）。
 fn read_cached_bool(
     element: &IUIAutomationElement,
     property_id: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
@@ -1270,6 +1355,9 @@ fn read_cached_bounding_rect_full(
     }
 }
 
+// 【補足】要素が対応する UIA パターンから、エージェントが使えるアクション名の一覧を作る。
+// 例: InvokePattern → "invoke"、TogglePattern → "toggle"、ValuePattern/RangeValuePattern → "set_value"。
+// この一覧が空でない（かつ有効な）要素だけが「操作可能」として [N] の番号を振られる。
 fn detect_cached_actions(
     element: &IUIAutomationElement,
     control_type: &str,
@@ -1329,6 +1417,7 @@ fn detect_cached_actions(
     actions
 }
 
+// 【補足】トグル状態（On/Off）または選択状態を読む。どちらのパターンも無い・不定なら None。
 fn read_cached_selected(element: &IUIAutomationElement) -> Option<bool> {
     unsafe {
         if let Ok(pattern) = element.GetCachedPattern(UIA_TogglePatternId) {
@@ -1352,6 +1441,9 @@ fn read_cached_selected(element: &IUIAutomationElement) -> Option<bool> {
     None
 }
 
+// 【補足】UIA の RuntimeId（要素の実行時識別子。int 配列）を SAFEARRAY（COM の配列型）から Vec<i32> に変換する。
+// 1 次元配列以外や空配列は None。SAFEARRAY は呼び出し側が SafeArrayDestroy で解放する必要がある。
+// 内側のクロージャ `(|| { ... })()` は、途中の `?` で抜けても後の SafeArrayDestroy が必ず実行されるようにするための書き方。
 fn read_runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
     unsafe {
         use windows::Win32::System::Ole::{
@@ -1390,6 +1482,7 @@ fn read_runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
     }
 }
 
+// 【補足】UIA の ControlTypeId（50000 番台の数値）を人が読める名前に変換する。Markdown の表示に使う。
 fn control_type_name(id: i32) -> String {
     match id {
         50000 => "Button",
@@ -1438,6 +1531,8 @@ fn control_type_name(id: i32) -> String {
     .into()
 }
 
+// 【補足】1 ノードを Markdown の 1 行に整形する（インデントは render_lines が付ける）。
+// 例: 操作可能 → `- [3] Button "OK" [id=okBtn actions=[invoke]]`、表示専用 → `- Text "Hello" = "値"`。
 pub(crate) fn format_node_line(node: &UiaNode) -> String {
     let mut s = String::new();
     if let Some(idx) = node.element_index {
@@ -1473,6 +1568,8 @@ pub(crate) fn format_node_line(node: &UiaNode) -> String {
     s
 }
 
+// 【補足】revision.rs が版の比較・差分表示に使う、ノードの詳細な文字列表現（`<Button> "OK" enabled=true frame=...` など）。
+// 文字列値は serde_json でエスケープして、空白や引用符を含んでも曖昧にならないようにしている。
 pub(crate) fn format_revision_body(node: &UiaNode) -> String {
     let label = node
         .name
@@ -1526,6 +1623,7 @@ pub(crate) fn format_revision_body(node: &UiaNode) -> String {
     fields.join(" ")
 }
 
+// 【補足】format_revision_body の簡略版（座標や AutomationId を含まない）。revision.rs がアプリ単位の表示で使う【推測】。
 pub(crate) fn format_app_revision_body(node: &UiaNode) -> String {
     let label = node
         .name
@@ -1563,6 +1661,7 @@ pub(crate) fn format_app_revision_body(node: &UiaNode) -> String {
     fields.join(" ")
 }
 
+// 【補足】(深さ, 行) の一覧を、深さ 1 につき空白 2 つでインデントした Markdown テキストにする。
 fn render_lines(lines: &[(usize, String)]) -> String {
     let mut out = String::new();
     for (depth, line) in lines {
@@ -1575,6 +1674,10 @@ fn render_lines(lines: &[(usize, String)]) -> String {
     out
 }
 
+// 【補足】query（大文字小文字無視の部分一致）を含む行と、その祖先の行だけを残す。
+// ancestors[d] に各深さの直近の行を覚えておき、一致した行の前に未出力の祖先を出力することで、
+// 絞り込み後も階層構造（どのウィンドウ/グループの中の要素か）が分かるようにしている。
+// 例: query="ok" → `- Window "Dialog"` / `  - [3] Button "OK"` のように親も残る。
 fn filter_tree(markdown: &str, query: &str) -> String {
     let needle = query.to_lowercase();
     let lines: Vec<&str> = markdown.lines().collect();

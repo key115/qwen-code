@@ -15,6 +15,12 @@ import type {
   ProviderSettingsEntry,
 } from './types.js';
 
+// 【補足】このファイルの役割: 接続ウィザードでユーザーが選んだプリセット・URL・API キー・モデルを検証し、
+// settings.json の `providers.<id>` に書き込む 1 件分のエントリへ変換する。
+// 呼び出し元: packages/harness/cli/src/ui/auth/AuthDialog.tsx（ウィザードの確定時）。
+// 生成されたエントリは custom プロバイダー（../custom/、../impl/customModelProvider.ts）が読み込んで使う。
+
+// 【補足】入力不備（URL・API キー・モデル未選択など）を表す例外。メッセージはそのまま UI に表示される想定【推測】。
 export class ProviderPresetError extends Error {
   constructor(message: string) {
     super(message);
@@ -22,7 +28,9 @@ export class ProviderPresetError extends Error {
   }
 }
 
-/** Stable provider id: presets keep theirs, custom providers hash protocol+URL. */
+/** Stable provider id: presets keep theirs, custom providers hash protocol+URL. （安定したプロバイダー ID。プリセットは自身の id を使い、カスタムプロバイダーはプロトコル + URL のハッシュから作る） */
+// 【補足】例: custom の openai + https://example.com/v1 → `custom-` + SHA-256 の先頭 10 桁。
+// 同じ接続先を再登録しても同じ ID になるので、settings 上で重複せず上書きされる。
 export function providerIdForPreset(
   preset: ProviderPreset,
   baseUrl?: string,
@@ -38,6 +46,17 @@ export function providerIdForPreset(
  *
  * The wizard writes the API key into the entry instead of an environment
  * variable so a connection works immediately in the same session.
+ *
+ * 日本語
+ * プリセットの選択内容を、`settings.providers.<id>` のエントリ 1 件に変換する。
+ *
+ * ウィザードは API キーを環境変数ではなくエントリに直接書き込む。そうすれば同じセッション内ですぐに接続が使える。
+ *
+ * 【補足】処理の流れ:
+ * 1. baseUrl（未指定ならプリセットの先頭エンドポイント）を正規化・検証する。
+ * 2. API キーの空チェックと、プリセット固有の形式チェック（validateApiKey）を行う。
+ * 3. モデル ID をトリム・重複除去し、プリセットが知っているモデルなら表示名・コンテキスト長・思考設定などを付ける。
+ * 4. authType を決め（gemini は既定で google-api-key）、表示名とともに返す。
  */
 export function buildProviderSettingsEntry(
   input: BuildProviderEntryInput,
@@ -92,6 +111,8 @@ export function buildProviderSettingsEntry(
   };
 }
 
+// 【補足】settings の models 配列 1 要素を作る。プリセットが推論強度（efforts）を持つモデルには
+// thinking 能力を付け、vision 対応なら capabilities.vision を付ける。未知のモデルは ID だけになる。
 function buildModelEntry(
   modelId: string,
   model: PresetModel | undefined,
@@ -119,6 +140,7 @@ function buildModelEntry(
   };
 }
 
+// 【補足】表示名が無いときは URL のホスト名を使う（解析できなければ 'Custom Provider'）。
 function displayNameForUrl(value: string): string {
   try {
     return new URL(value).host;

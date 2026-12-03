@@ -19,14 +19,30 @@ import { Storage } from '../config/storage.js';
 import { atomicWriteFile } from '../utils/atomicFileWrite.js';
 import { promptIdContext } from '../utils/promptIdContext.js';
 
+// 【補足】このファイルの役割: todoWrite.ts（モデルが作業計画の ToDo リストを書き換えるツール `todo_write`）のテスト。
+// todo_write はリスト全体を毎回丸ごと送る方式で、セッション ID ごとの JSON ファイル
+// （~/.qwen/todos/<sessionId>.json など）に保存される。テストでは主に次を検証する:
+//   - 引数の検証（id/content/status、依存関係 blockedBy の重複・未知・自己参照・循環）
+//   - 保存・計画 ID（planId）の引き継ぎ／新規発行、変更なしの短絡（no-op）
+//   - 未完了 ToDo を次のターンでモデルに思い出させる「アクティブ ToDo リマインダー」
+//   - Session Workflow（承認済み計画との紐付け）の維持・終了
+//   - フック（TodoCreated / TodoCompleted）の検証フェーズでのブロックと書き込み後フェーズの扱い
+//   - 保存先ディレクトリ（QWEN_RUNTIME_DIR など）の切り替え
+// 実際のファイル I/O は行わず、fs / fs/promises / atomicWriteFile をモックして呼び出し内容を検査する。
+
 // Mock fs modules
+// 日本語: fs モジュールをモックする（実ファイルを読み書きしないため）。
+// 【補足】vi.mock はファイル先頭へ巻き上げ（hoist）られ、import より先に適用される。
 vi.mock('fs/promises');
 vi.mock('fs');
 
+// 【補足】アトミック書き込み（一時ファイルに書いてからリネームする安全な書き込み）もモック化し、
+// 「何をどのパスに書いたか」を mock.calls から検査できるようにする。
 vi.mock('../utils/atomicFileWrite.js', () => ({
   atomicWriteFile: vi.fn(),
 }));
 
+// 【補足】vi.mocked() は型をモック型として扱い直すだけ（mockResolvedValue などが型エラーなく使える）。
 const mockFs = vi.mocked(fs);
 const mockFsSync = vi.mocked(fsSync);
 const mockAtomicWrite = vi.mocked(atomicWriteFile);
@@ -34,6 +50,7 @@ const mockAtomicWrite = vi.mocked(atomicWriteFile);
 const MODIFIED = 'Todos have been modified successfully';
 
 /** A todo item; `blockedBy` is present only when given. */
+/** 日本語: ToDo 1 件を作る。`blockedBy`（先に終わっている必要がある ToDo の ID 一覧）は指定時のみ付ける。 */
 function todo(
   id: string,
   content: string,
@@ -44,6 +61,7 @@ function todo(
 }
 
 /** No todo file yet: `readFile` rejects with a proper ENOENT Error. */
+/** 日本語: ToDo ファイルがまだ無い状態。`readFile` が ENOENT（ファイルが存在しない）エラーで失敗する。 */
 function noTodoFile(): void {
   const enoentError = new Error('ENOENT') as Error & { code: string };
   enoentError.code = 'ENOENT';
@@ -51,21 +69,28 @@ function noTodoFile(): void {
 }
 
 /** The persisted todo file holds `data`. */
+/** 日本語: 保存済みの ToDo ファイルの中身が `data` である状態にする。 */
 function storedTodos(data: { planId?: string; todos: TodoItem[] }): void {
   mockFs.readFile.mockResolvedValue(JSON.stringify(data));
 }
 
+// 【補足】ディレクトリ作成とアトミック書き込みが成功する状態にする。
 function writesSucceed(): void {
   mockFs.mkdir.mockResolvedValue(undefined);
   mockAtomicWrite.mockResolvedValue(undefined);
 }
 
 /** The parsed body of the first atomic write. */
+/** 日本語: 1 回目のアトミック書き込みで書かれた内容（JSON）をパースして返す。 */
 function written() {
   return JSON.parse(mockAtomicWrite.mock.calls[0][1] as string);
 }
 
 /** One hook output (repeated as the final output) with `decision`/`reason`. */
+/**
+ * 日本語: フックの集約結果を作る。出力 1 件（それを最終出力としても使う）に `decision`/`reason` を入れる。
+ * 【補足】decision が 'block' なら ToDo の作成・完了を拒否する指示になる（hooks/types.ts の DefaultHookOutput）。
+ */
 function hookResult(
   decision: 'allow' | 'block',
   reason?: string,
@@ -88,6 +113,7 @@ describe('TodoWriteTool', () => {
   let mockConfig: Config;
 
   /** Rebuilds the tool over a Config holding `methods` plus the session id. */
+  /** 日本語: `methods` とセッション ID を持つ偽 Config でツールを作り直す。 */
   function setConfig(methods: Record<string, unknown>): void {
     mockConfig = {
       getSessionId: () => 'test-session-123',
@@ -96,6 +122,9 @@ describe('TodoWriteTool', () => {
     tool = new TodoWriteTool(mockConfig);
   }
 
+  // 【補足】フックシステム付きの Config にする。fireTodoCreatedEvent / fireTodoCompletedEvent は
+  // ToDo の作成・完了時に呼ばれ、検証フェーズ（Validation: 書き込み前、ブロック可能）と
+  // 書き込み後フェーズ（PostWrite: 副作用用、ブロック不可）の 2 回呼ばれる。
   function withHooks(
     fireTodoCreatedEvent = vi.fn(),
     fireTodoCompletedEvent = vi.fn(),
@@ -105,6 +134,7 @@ describe('TodoWriteTool', () => {
     return hookSystem;
   }
 
+  // 【補足】Session Workflow（承認済みの計画に沿って作業を進める仕組み）の ToDo 文脈が有効な Config にする。
   function setWorkflowConfig(methods: Record<string, unknown> = {}): void {
     setConfig({
       getHookSystem: () => undefined,
@@ -114,6 +144,10 @@ describe('TodoWriteTool', () => {
     });
   }
 
+  // 【補足】run はツールを build → execute する。runInPrompt は promptIdContext（AsyncLocalStorage）に
+  // プロンプト ID を設定して実行する。リマインダーはプロンプト ID 単位で記録されるため、
+  // ID が無いとリマインダーは設定されない（下の 'skips active Todo reminder...' テスト）。
+  // lastReminder は setActiveTodoReminder に最後に渡されたリマインダー文字列。
   const run = (params: TodoWriteParams) =>
     tool.build(params).execute(mockAbortSignal);
   const runInPrompt = (params: TodoWriteParams) =>
@@ -135,6 +169,8 @@ describe('TodoWriteTool', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】引数検証（validateToolParams）: 正常なら null、不正ならエラーメッセージ文字列を返す。
+  // モデルが壊れた ToDo リストを書き込むのを防ぎ、エラー文でモデル自身に修正させる。
   describe('validateToolParams', () => {
     it.each([
       [
@@ -182,6 +218,7 @@ describe('TodoWriteTool', () => {
       expect(tool.validateToolParams({ todos })).toContain(error);
     });
 
+    // 【補足】ID と依存先 ID は 500 文字まで（巨大な ID でファイルやプロンプトを肥大化させない）。
     it('should reject oversized todo and dependency ids', () => {
       const long = 'x'.repeat(501);
       expect(
@@ -194,6 +231,7 @@ describe('TodoWriteTool', () => {
       ).toContain('at most 500 characters');
     });
 
+    // 【補足】3,000 段の依存チェーンでも、再帰でなくループで循環検出するのでスタックオーバーフローしないこと。
     it('should validate deep dependency chains without recursive traversal', () => {
       const todos = Array.from({ length: 3_000 }, (_, index) =>
         todo(
@@ -207,6 +245,8 @@ describe('TodoWriteTool', () => {
       expect(tool.validateToolParams({ todos })).toBeNull();
     });
 
+    // 【補足】依存グラフ（blockedBy）の不正パターン: 重複、存在しない ID、自分自身、循環（a→b→a）。
+    // $name はオブジェクト形式の it.each で、テスト名にそのプロパティ値を埋め込む書き方。
     it.each([
       {
         name: 'duplicate dependency',
@@ -241,6 +281,7 @@ describe('TodoWriteTool', () => {
 
   describe('execute', () => {
     /** Success message plus the changed-list reminder carrying `todos`. */
+    /** 日本語: 成功メッセージと、`todos` を含む「リストが変わった」旨の system-reminder があることを確認する。 */
     function expectChangedReminder(result: ToolResult, todos: TodoItem[]) {
       expect(result.llmContent).toContain(MODIFIED);
       expect(result.llmContent).toContain('<system-reminder>');
@@ -248,6 +289,7 @@ describe('TodoWriteTool', () => {
       expect(result.llmContent).toContain(JSON.stringify(todos));
     }
 
+    // 【補足】セッション ID 名のファイル（test-session-123.json）へ UTF-8 で書き込まれたことを確認する。
     function expectSessionFileWrite(body: unknown): void {
       expect(mockAtomicWrite).toHaveBeenCalledWith(
         expect.stringContaining('test-session-123.json'),
@@ -256,6 +298,8 @@ describe('TodoWriteTool', () => {
       );
     }
 
+    // 【補足】ファイルが無い状態から新規作成: 新しい planId が発行され、ファイルに保存され、
+    // 未完了の ToDo を含むリマインダーがプロンプト ID に紐付けて登録される。
     it('should create new todos file when none exists', async () => {
       const params: TodoWriteParams = {
         todos: [
@@ -288,6 +332,7 @@ describe('TodoWriteTool', () => {
       );
     });
 
+    // 【補足】未完了の計画を更新しただけなら同じ planId を使い続ける（UI や Workflow が同じ計画として追跡できる）。
     it('should retain the plan ID while an active plan is revised', async () => {
       storedTodos({
         planId: 'plan-1',
@@ -301,6 +346,8 @@ describe('TodoWriteTool', () => {
       expect(written()).toMatchObject({ planId: 'plan-1' });
     });
 
+    // 【補足】全完了の状態をそのまま再送しただけなら、新しい計画は始めず planId を維持する。
+    // 未完了が無いのでリマインダーは undefined（解除）になる。
     it('should retain the plan ID for a repeated terminal snapshot', async () => {
       storedTodos({
         planId: 'finished-plan',
@@ -312,6 +359,7 @@ describe('TodoWriteTool', () => {
       });
 
       // Identical todos → no-op short-circuit, no write
+      // 日本語: 内容が同一 → 何もしない短絡処理になり、書き込みもしない。
       expect(mockAtomicWrite).not.toHaveBeenCalled();
       expect(result.returnDisplay).toMatchObject({
         planId: 'finished-plan',
@@ -323,6 +371,8 @@ describe('TodoWriteTool', () => {
       );
     });
 
+    // 【補足】同一内容の再送はファイル書き込みもフックも行わず、unchanged: true を返す。
+    // モデルには「変更不要だった」と伝え、無駄に同じ呼び出しを繰り返さないよう促す。
     it('should short-circuit with unchanged flag when todos are identical', async () => {
       const existingTodos = [
         todo('1', 'Task 1', 'in_progress'),
@@ -333,9 +383,11 @@ describe('TodoWriteTool', () => {
       const result = await runInPrompt({ todos: existingTodos });
 
       // No file write or hooks should fire
+      // 日本語: ファイル書き込みもフック発火もしてはならない。
       expect(mockAtomicWrite).not.toHaveBeenCalled();
       expect(mockFs.mkdir).not.toHaveBeenCalled();
       // Display signals unchanged to UI layer
+      // 日本語: 表示用データで UI 層に「変更なし」を伝える。
       expect(result.returnDisplay).toMatchObject({
         type: 'todo_list',
         planId: 'plan-abc',
@@ -344,6 +396,7 @@ describe('TodoWriteTool', () => {
         unchanged: true,
       });
       // LLM content tells model no change occurred
+      // 日本語: モデル向けの内容で、変更が無かったことを伝える。
       expect(result.llmContent).toContain('already up to date');
       expect(result.llmContent).toContain('No changes were needed');
       expect(result.llmContent).not.toContain('modified successfully');
@@ -353,6 +406,7 @@ describe('TodoWriteTool', () => {
       );
     });
 
+    // 【補足】変更なしの場合はフック（作成・完了イベント）も発火しない（外部連携の二重実行を防ぐ）。
     it('should not fire hooks on no-op todo_write', async () => {
       const existingTodos = [todo('1', 'Task 1', 'pending')];
       const hooks = withHooks();
@@ -365,6 +419,10 @@ describe('TodoWriteTool', () => {
     });
 
     /** A user edit whose `modified_content` holds `todos`, over a stored plan. */
+    /**
+     * 日本語: ユーザー編集を模擬する。保存済み計画の上に、`modified_content` に `todos` を入れた呼び出しを行う。
+     * 【補足】承認ダイアログでユーザーが ToDo を編集した場合、params.todos ではなく modified_content の JSON が使われる。
+     */
     function runUserEdit(todos: TodoItem[]) {
       storedTodos({
         planId: 'plan-abc',
@@ -377,6 +435,7 @@ describe('TodoWriteTool', () => {
       });
     }
 
+    // 【補足】ユーザー編集の結果が保存済みと同じなら、通常の再送と同じく短絡する。
     it('should short-circuit with unchanged flag when modified_by_user yields identical todos', async () => {
       const result = await runUserEdit([todo('1', 'Task 1', 'in_progress')]);
 
@@ -386,14 +445,19 @@ describe('TodoWriteTool', () => {
 
     it('should return an error result if modified_content has invalid parsed todos', async () => {
       // Parsing an invalid todo list (empty content)
+      // 日本語: 不正な ToDo リスト（content が空）をパースする。
       const result = await runUserEdit([todo('1', '', 'pending')]);
 
       expect(mockAtomicWrite).not.toHaveBeenCalled();
       // execute catches validation errors and returns an error string
+      // 日本語: execute は検証エラーを捕捉し、エラー文字列を返す（例外は投げない）。
       expect(result.returnDisplay).toContain('non-empty "content"');
     });
 
     /** Writes `todos` over the completed plan `finished-plan`: a new plan starts. */
+    /**
+     * 日本語: 完了済みの計画 `finished-plan` の上に `todos` を書き込む。新しい計画が始まる（planId が変わる）ことを確認する。
+     */
     async function expectNewPlanAfter(stored: TodoItem[], todos: TodoItem[]) {
       storedTodos({ planId: 'finished-plan', todos: stored });
       writesSucceed();
@@ -403,6 +467,8 @@ describe('TodoWriteTool', () => {
       expect(display.planId).not.toBe('finished-plan');
     }
 
+    // 【補足】前の計画がすべて完了していれば、次の書き込みは新しい計画として別の planId を発行する。
+    // 古い依存関係（ship → prepare）も引き継がれない。
     it('should start a new plan after the previous plan completed', async () => {
       await expectNewPlanAfter(
         [
@@ -416,6 +482,7 @@ describe('TodoWriteTool', () => {
       ]);
     });
 
+    // 【補足】全完了の計画に対し、内容の違う「全完了」リストが来た場合も新しい計画として扱う。
     it('should start a new plan for a distinct all-completed snapshot', async () => {
       await expectNewPlanAfter(
         [todo('1', 'Done', 'completed')],
@@ -423,6 +490,8 @@ describe('TodoWriteTool', () => {
       );
     });
 
+    // 【補足】空リストでクリアすると、ファイルからは planId を消すが、表示にはクリアした計画の planId を残す
+    // （UI がどの計画が消えたかを識別できるように）。
     it('should clear persisted plan identity while identifying the cleared plan', async () => {
       storedTodos({
         planId: 'plan-to-clear',
@@ -440,6 +509,7 @@ describe('TodoWriteTool', () => {
       expect(written()).not.toHaveProperty('planId');
     });
 
+    // 【補足】リマインダーは毎ターンのプロンプトに差し込まれるため、巨大な ToDo でも長さを制限し '[truncated]' を付ける。
     it('bounds the active Todo reminder', async () => {
       noTodoFile();
       writesSucceed();
@@ -453,6 +523,7 @@ describe('TodoWriteTool', () => {
       expect(reminder?.length).toBeLessThan(1100);
     });
 
+    // 【補足】プロンプト ID の文脈外（runInPrompt を使わない）ではリマインダーを登録しない。書き込み自体は成功する。
     it('skips active Todo reminder when no prompt id is active', async () => {
       noTodoFile();
       writesSucceed();
@@ -463,6 +534,7 @@ describe('TodoWriteTool', () => {
       expect(mockConfig.setActiveTodoReminder).not.toHaveBeenCalled();
     });
 
+    // 【補足】todo_write は差分ではなく全置換。リマインダーには未完了（New Task）のみが入り、完了済み（Updated Task）は入らない。
     it('should replace todos with new ones', async () => {
       const params: TodoWriteParams = {
         todos: [
@@ -471,6 +543,7 @@ describe('TodoWriteTool', () => {
         ],
       };
       // Mock existing file
+      // 日本語: 既存ファイルがある状態を模擬する。
       storedTodos({ todos: [todo('1', 'Existing Task', 'completed')] });
       writesSucceed();
 
@@ -490,6 +563,8 @@ describe('TodoWriteTool', () => {
       expect(reminder).not.toContain('Updated Task');
     });
 
+    // 【補足】モデルが状態だけ更新して blockedBy を省略した場合、保存済みの依存関係を引き継ぐ（消えない）。
+    // ただし明示的に [] を送った場合は「依存なし」に更新する。
     it('preserves dependencies when a status update omits blockedBy', async () => {
       storedTodos({
         todos: [
@@ -529,6 +604,10 @@ describe('TodoWriteTool', () => {
       // 'b' to 'a' must not be re-injected: before the fix this rejected the
       // ENTIRE call with 'references unknown dependency "a"' mid-execute and
       // wrote nothing.
+      //
+      // 日本語
+      // 'a' を削除するのは計画を縮める日常的な編集。'b' から 'a' への引き継がれた依存関係を再注入してはならない。
+      // 修正前は、実行途中で 'references unknown dependency "a"' として呼び出し全体を拒否し、何も書き込まなかった。
       const result = await run({ todos: [todo('b', 'Task B', 'pending')] });
 
       expect(result.returnDisplay).toMatchObject({
@@ -555,6 +634,11 @@ describe('TodoWriteTool', () => {
       // cycle with the incoming b->c edge. The call must fall back to the
       // edges the caller actually sent instead of rejecting the entire update
       // with 'must not contain a cycle' mid-execute.
+      //
+      // 日本語
+      // チェーンを逆向きにすると、新しい根 'c' の blockedBy は省略される。依存の引き継ぎ処理は 'b' が残っているので
+      // 古い c→b の辺を再注入し、新しく来た b→c の辺と循環を作ってしまう。この場合は呼び出し全体を
+      // 実行途中で 'must not contain a cycle' として拒否するのではなく、呼び出し側が実際に送った辺だけに戻すこと。
       const result = await run({
         todos: [
           todo('a', 'Task A', 'pending', ['b']),
@@ -571,6 +655,7 @@ describe('TodoWriteTool', () => {
       ]);
     });
 
+    // 【補足】Session Workflow の文脈では表示データに sessionWorkflow: true を付ける（UI が計画表示を切り替える）。
     it('marks structured output in Session Workflow context', async () => {
       setWorkflowConfig();
       storedTodos({
@@ -591,6 +676,7 @@ describe('TodoWriteTool', () => {
       expect(result.returnDisplay).toMatchObject({ sessionWorkflow: true });
     });
 
+    // 【補足】変更なしの短絡経路でも sessionWorkflow の印を落とさないこと。
     it('keeps the Session Workflow marker on an unchanged Todo list', async () => {
       const todos = [todo('prepare', 'Prepare', 'pending')];
       setWorkflowConfig();
@@ -604,9 +690,17 @@ describe('TodoWriteTool', () => {
       });
     });
 
+    // 【補足】ここから Session Workflow の「計画リビジョン」との整合性テスト。
+    // リビジョンは exit_plan_mode で承認された計画（planId と ToDo ID の集合）を表し、
+    // ToDo の構成が承認内容から外れたら Workflow との紐付けを解除（clearSessionWorkflowPlanRevision）する。
     /**
      * Writes `todos` in approval `mode` over the stored plan `revision.planId`
      * (holding `stored`) that the Session Workflow `revision` is bound to.
+     *
+     * 日本語
+     * 承認モード `mode` で、Session Workflow の `revision` が紐付いている保存済み計画 `revision.planId`
+     * （中身は `stored`）の上に `todos` を書き込む。
+     * 戻り値: リビジョン解除関数のモック（clearRevision）と表示データ。
      */
     async function runUnderRevision(
       mode: ApprovalMode,
@@ -633,12 +727,15 @@ describe('TodoWriteTool', () => {
 
     // Approval is stamped on the revision by the approved exit_plan_mode
     // transition, not derived from the approval mode.
+    // 日本語: 承認は、承認済みの exit_plan_mode 遷移によってリビジョンに刻印されるもので、承認モードから導くものではない。
     const approved = (todoIds: string[]) => ({
       planId: 'approved-plan',
       todoIds,
       approved: true as const,
     });
 
+    // 【補足】Workflow が終了したことの確認: リビジョンが 1 回解除され、sessionWorkflow の印が無く、
+    // planId も承認済み計画のものではない（新しい計画になった）。
     function expectWorkflowEnded(outcome: {
       clearRevision: ReturnType<typeof vi.fn>;
       display: ToolResult['returnDisplay'];
@@ -655,6 +752,7 @@ describe('TodoWriteTool', () => {
       todo('second', 'Second', 'pending'),
     ];
 
+    // 【補足】承認済み計画が完了した後に新しい計画が始まったら、Workflow との紐付けを終える。
     it('ends an approved Workflow when a new Todo plan starts', async () => {
       expectWorkflowEnded(
         await runUnderRevision(
@@ -666,6 +764,7 @@ describe('TodoWriteTool', () => {
       );
     });
 
+    // 【補足】作業中に ToDo の ID 構成が承認内容と変わったら（勝手に別の計画にすり替えた）、紐付けを終える。
     it('ends an approved Workflow when active Todo IDs change', async () => {
       expectWorkflowEnded(
         await runUnderRevision(
@@ -683,6 +782,12 @@ describe('TodoWriteTool', () => {
       // session-global and already approved. Approval status must come from
       // the revision's stamp — not the wrapper's mode — so a divergent write
       // inside the wrapper still ends the stale workflow binding.
+      //
+      // 日本語
+      // 定義に `approvalMode: plan` を持つサブエージェントには、自身の approvalMode が PLAN の Config ラッパーが渡されるが、
+      // 計画リビジョンはセッション全体で共有され、すでに承認済みである。承認状態はラッパーのモードではなく
+      // リビジョンの刻印から判断しなければならない。そうすれば、ラッパー内で承認内容と食い違う書き込みがあっても
+      // 古くなった Workflow の紐付けが正しく終了する。
       expectWorkflowEnded(
         await runUnderRevision(
           ApprovalMode.PLAN,
@@ -698,6 +803,11 @@ describe('TodoWriteTool', () => {
       // approval while the session is in PLAN mode; refining the draft's
       // membership is ordinary iteration and must neither clear the revision
       // nor strip the workflow marker from the refined plan.
+      //
+      // 日本語
+      // 最初の計画出力から取ったリビジョンは、セッションが PLAN モードの間はまだ承認待ちである。
+      // 下書きの構成を手直しするのは普通の反復作業なので、リビジョンを解除してはならず、
+      // 手直し後の計画から Workflow の印を外してもいけない。
       const { clearRevision, display } = await runUnderRevision(
         ApprovalMode.PLAN,
         { planId: 'draft-plan', todoIds: ['first', 'second'] },
@@ -708,9 +818,11 @@ describe('TodoWriteTool', () => {
       expect(clearRevision).not.toHaveBeenCalled();
       expect(display).toMatchObject({ sessionWorkflow: true });
       // The draft keeps its identity so the approval stamps the refined plan.
+      // 日本語: 下書きは同じ planId を保つので、承認時には手直し後の計画に刻印される。
       expect((display as { planId?: string }).planId).toBe('draft-plan');
     });
 
+    // 【補足】書き込み失敗時は例外を投げず、失敗した旨と原因をモデル向け・表示向けの両方に返す。
     it('should handle file write errors', async () => {
       noTodoFile();
       mockFs.mkdir.mockResolvedValue(undefined);
@@ -727,6 +839,7 @@ describe('TodoWriteTool', () => {
       expect(result.returnDisplay).toContain('Error writing todos');
     });
 
+    // 【補足】空配列は「リストのクリア」。ファイルは書き込み、リマインダーは undefined（解除）にする。
     it('should handle empty todos array', async () => {
       writesSucceed();
       storedTodos({ todos: [todo('1', 'Old Task', 'pending')] });
@@ -749,12 +862,14 @@ describe('TodoWriteTool', () => {
     });
 
     /** A validation hook blocked: nothing is written and `message` surfaces. */
+    /** 日本語: 検証フックがブロックした場合の確認。何も書き込まれず、`message` がモデルと表示の両方に出る。 */
     function expectBlocked(result: ToolResult, message: string): void {
       expect(mockAtomicWrite).not.toHaveBeenCalled();
       expect(result.llmContent).toContain(message);
       expect(result.returnDisplay).toBe(message);
     }
 
+    // 【補足】新規作成された ToDo ごとに検証フェーズのフックが呼ばれ、block なら書き込みを中止する。
     it('should block todo creation when validation hook returns block', async () => {
       const hooks = withHooks(
         vi.fn().mockResolvedValue(hookResult('block', 'Creation denied')),
@@ -775,6 +890,7 @@ describe('TodoWriteTool', () => {
       expectBlocked(result, 'Todo creation blocked: Creation denied');
     });
 
+    // 【補足】in_progress → completed になった ToDo について完了フックが呼ばれる（第 3 引数は変更前の状態）。
     it('should block todo completion when validation hook returns block', async () => {
       const hooks = withHooks(
         vi.fn(),
@@ -796,6 +912,8 @@ describe('TodoWriteTool', () => {
       expectBlocked(result, 'Todo completion blocked: Completion denied');
     });
 
+    // 【補足】書き込み後（PostWrite）フェーズのフックが block を返しても、すでに保存済みなので無視して成功扱いにする。
+    // toHaveBeenNthCalledWith(n, ...) は「n 回目の呼び出し引数」を検査する。
     it('should ignore postWrite block decisions after persistence', async () => {
       const hooks = withHooks(
         vi
@@ -835,6 +953,12 @@ describe('TodoWriteTool', () => {
       // and post-write TodoCompleted hooks run side effects. They must fire one
       // at a time, in list order, so a shared stateful/external-sync hook
       // can't interleave across sibling items. (Promise.all would overlap.)
+      //
+      // 日本語
+      // 回帰テスト: 1 回の todo_write で複数の項目を一度に完了できるが、書き込み後の TodoCompleted フックは
+      // 副作用を実行する。状態を持つ／外部同期する共有フックが兄弟項目の間で交互に実行されないよう、
+      // フックはリスト順に 1 つずつ発火しなければならない（Promise.all だと重なってしまう）。
+      // 【補足】activePostWrite で「同時に実行中の数」を数え、その最大値が 1 であることで逐次実行を確認する。
       const allow = hookResult('allow', undefined, 1);
       const postWriteOrder: string[] = [];
       let activePostWrite = 0;
@@ -859,6 +983,7 @@ describe('TodoWriteTool', () => {
                 );
                 // Yield to the event loop so overlapping dispatch would be
                 // observable as maxConcurrentPostWrite > 1.
+                // 日本語: イベントループに制御を返し、もし重なって実行されていれば maxConcurrentPostWrite > 1 として観測できるようにする。
                 await new Promise((resolve) => setTimeout(resolve, 5));
                 postWriteOrder.push(id);
                 activePostWrite--;
@@ -885,10 +1010,14 @@ describe('TodoWriteTool', () => {
       expect(result.llmContent).toContain(MODIFIED);
       // Both completions ran their post-write side effects, in list order, and
       // never overlapped.
+      // 日本語: 両方の完了で書き込み後の副作用が、リスト順に、重なることなく実行された。
       expect(postWriteOrder).toEqual(['1', '2']);
       expect(maxConcurrentPostWrite).toBe(1);
     });
 
+    // 【補足】作成時の検証フックは並行に呼ばれる（1 件目が遅くても 2 件目のフックが呼ばれる）。
+    // どれか 1 つが block なら、他の結果を待った上で書き込みをせずに中止する。
+    // vi.waitFor は条件が満たされるまで繰り返し待つ。releaseSlowHook で 1 件目の Promise を後から解決する。
     it('should validate created todos concurrently and stop before writing when one blocks', async () => {
       let releaseSlowHook: (() => void) | undefined;
       const slowValidation = new Promise<AggregatedHookResult>((resolve) => {
@@ -919,6 +1048,8 @@ describe('TodoWriteTool', () => {
       );
     });
 
+    // 【補足】保存後のフックが例外（タイムアウト等）で失敗しても、保存は済んでいるので成功を返し、
+    // 「保存は成功したがフックが失敗した」ことをモデルに併記する。
     it('should report success when postWrite hooks fail after persistence', async () => {
       withHooks(
         vi
@@ -943,6 +1074,9 @@ describe('TodoWriteTool', () => {
       });
     });
 
+    // 【補足】作成（TodoCreated）の書き込み後フックが、保存後に両項目とも開始・完了することを確認する。
+    // 【注意: 実装との差異】テスト名は「並行に（concurrently）」だが、検査しているのは開始順と完了数だけで、
+    // 実際に同時実行されたかは確認していない。上の完了フックのテストは逐次実行を要求している。
     it('should run postWrite hooks concurrently after persistence', async () => {
       let postWriteReleaseCount = 0;
       const postWriteStarted: string[] = [];
@@ -978,6 +1112,9 @@ describe('TodoWriteTool', () => {
     });
   });
 
+  // 【補足】ツールの名前・表示名・種別（kind）・説明文・スキーマの固定テスト。
+  // 説明文はモデルへのツール使用ガイドなので、「単純な作業には使わない」等の方針が消えたり、
+  // 古い文言（迷ったら使え）が復活したりしないことを確認する。
   describe('tool properties', () => {
     it('should have correct tool name', () => {
       expect(TodoWriteTool.Name).toBe('todo_write');
@@ -1020,9 +1157,11 @@ describe('TodoWriteTool', () => {
     });
   });
 
+  // 【補足】getDescription は承認 UI などに出す操作の要約。ファイルの有無で「作成」か「更新」かを変える。
   describe('getDescription', () => {
     it('should return "Create todos" when no todos file exists', () => {
       // Mock existsSync to return false (file doesn't exist)
+      // 日本語: existsSync が false（ファイルが存在しない）を返すようにモックする。
       mockFsSync.existsSync.mockReturnValue(false);
 
       const invocation = tool.build({
@@ -1033,6 +1172,7 @@ describe('TodoWriteTool', () => {
 
     it('should return "Update todos" when todos file exists', () => {
       // Mock existsSync to return true (file exists)
+      // 日本語: existsSync が true（ファイルが存在する）を返すようにモックする。
       mockFsSync.existsSync.mockReturnValue(true);
 
       const invocation = tool.build({
@@ -1043,6 +1183,9 @@ describe('TodoWriteTool', () => {
   });
 });
 
+// 【補足】ToDo ファイルの保存先ディレクトリの決定テスト。優先順位は
+// Storage.setRuntimeBaseDir() の指定 → 環境変数 QWEN_RUNTIME_DIR → 既定の ~/.qwen。
+// テスト間で環境変数やグローバル設定が漏れないよう、beforeEach/afterEach で元に戻す。
 describe('TodoWriteTool – runtime output directory', () => {
   let tool: TodoWriteTool;
   let mockAbortSignal: AbortSignal;
@@ -1050,6 +1193,7 @@ describe('TodoWriteTool – runtime output directory', () => {
   const originalRuntimeEnv = process.env['QWEN_RUNTIME_DIR'];
 
   /** Writes a one-item list to a fresh todo file; returns the write path. */
+  /** 日本語: 新規の ToDo ファイルに 1 件のリストを書き込み、書き込み先のパスを返す。 */
   async function writePath(): Promise<string> {
     noTodoFile();
     writesSucceed();
@@ -1086,6 +1230,7 @@ describe('TodoWriteTool – runtime output directory', () => {
     Storage.setRuntimeBaseDir(customRuntimeDir);
 
     // Verify the file path starts with the custom runtime dir
+    // 日本語: ファイルパスがカスタムのランタイムディレクトリで始まることを確認する。
     const writtenPath = await writePath();
     expect(writtenPath).toContain(path.join(customRuntimeDir, 'todos'));
     expect(writtenPath).toContain('runtime-session.json');
@@ -1110,11 +1255,14 @@ describe('TodoWriteTool – runtime output directory', () => {
     const invocation = tool.build({ todos: [todo('1', 'Task', 'pending')] });
 
     // Verify existsSync was called with a path under the custom dir
+    // 日本語: existsSync がカスタムディレクトリ配下のパスで呼ばれたことを確認する。
+    // 【補足】ファイルの有無の確認は build() 時点（invocation 生成時）に行われる。
     const checkedPath = mockFsSync.existsSync.mock.calls[0]?.[0] as string;
     expect(checkedPath).toContain(path.join(customRuntimeDir, 'todos'));
     expect(invocation.getDescription()).toBe('Create todos');
   });
 
+  // 【補足】listTodoSessions() は todos ディレクトリ内の *.json からセッション ID 一覧を返す（.json 以外は無視）。
   it('should list todo sessions from custom runtime dir', async () => {
     const customRuntimeDir = path.resolve('custom', 'runtime');
     Storage.setRuntimeBaseDir(customRuntimeDir);

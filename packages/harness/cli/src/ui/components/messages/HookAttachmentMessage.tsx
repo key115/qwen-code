@@ -13,6 +13,12 @@ import type { HookAttachment } from '@qwen-code/core';
 import { HookEventName, truncateString } from '@qwen-code/core';
 import type { HistoryItemCustomContent } from '../../types.js';
 
+// 【補足】このファイルの役割: フック（hook）の実行結果を会話履歴に 1〜2 行で表示する。
+// フック = ユーザーが設定したシェルコマンドを、ツール実行前後やエージェント停止時などのイベント（HookEventName）で
+// 自動実行する仕組み。core はその結果を HookAttachment（エラー、ブロック、システムメッセージ、権限判定など）として通知する。
+// 呼び出し元: hooks/useLocalTuiSessionOrchestrator.ts が buildHookAttachmentHistoryItem() で履歴項目に変換して追加する。
+// Stop/SubagentStop（エージェント停止時）のフック結果は個別に出さず、まとめて StopHookSummaryMessage.tsx で要約表示する。
+
 /**
  * Whether a hook event is a Stop-like event (Stop or SubagentStop).
  * Used to gate rendering (stop events go to summary) and accumulation.
@@ -26,6 +32,8 @@ export function isStopHookEvent(hookEvent: string): boolean {
   );
 }
 
+// 【補足】フックの出力から表示用の 1 行を作る。stderr を優先し（空なら stdout）、最初の行だけを最大 200 文字に切り詰める。
+// '\u2026' は省略記号「…」。
 function udoFormat(stderr: string, stdout: string): string {
   const raw = stderr.trim() || stdout.trim();
   if (!raw) return '';
@@ -46,6 +54,8 @@ export function buildHookAttachmentHistoryItem(
   att: HookAttachment,
 ): HistoryItemCustomContent | null {
   const isStop = isStopHookEvent(att.hookEvent);
+  // 【補足】1 つ目の if: Stop 系のエラー・ブロック・継続停止は要約側で表示するので、ここでは描画しない。
+  // 2 つ目の if: それ以外のイベントで表示対象の種類なら、custom_content（任意の React 要素を持つ履歴項目）にする。
 
   if (
     isStop &&
@@ -74,6 +84,11 @@ export function buildHookAttachmentHistoryItem(
   return null;
 }
 
+// 【補足】HookAttachment の種類（att.type）ごとに文言と色を決めて描画する。
+// non_blocking_error = 処理は続行するエラー、error_during_execution = フック実行自体の失敗（警告扱い）、
+// blocking_error = フックが処理を止めたエラー、stopped_continuation = フックがエージェントの続行を止めた、
+// system_message = フックからの通知、permission_decision = フックがツール実行を許可/拒否した。
+// useThemeRevision() はテーマ変更時にこのコンポーネントを再描画させるためだけに呼んでいる（戻り値は使わない）。
 function HookAttachmentMessage({ att }: { att: HookAttachment }) {
   useThemeRevision();
 

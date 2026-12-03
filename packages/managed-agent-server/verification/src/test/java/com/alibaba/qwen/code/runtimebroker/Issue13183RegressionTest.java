@@ -60,6 +60,17 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+// 【補足】このファイルの役割: Runtime Broker のコード監査（GitHub issue #13183）で見つかった不具合の回帰テスト集。
+// 各テストの Javadoc に「指摘 N」として対象の問題が書かれている。大まかな分類:
+//   1. 解放と実行受付の競合: 別プロセス（別 Broker）が同じ DB を使う場合でも、行ロック＋同一トランザクションで
+//      「アクティブな実行が無いことの確認」と「解放への遷移」を一体にする（チェックと更新の間の隙間をなくす）
+//   2. リース更新（renewal）専用スレッドプール: 1 つのバインディングの更新が止まっても他に波及しない。close で停止する
+//   3. UNKNOWN（結果不明）の実行の観測: 一定期間（cooldown）は同じ照会結果を共有し、ワーカーへの問い合わせを抑える
+//   4. v3 結果ポーリング: 指数的に間隔を広げ（backoff）、上限時間を過ぎたら UNKNOWN にする
+//   5. LOST 世代の回収: 上限付きの走査を繰り返して世代全体のセッションを一度の warm で片付ける
+//   6. ローカルワーカー: SIGTERM を無視するワーカーは強制終了。close と provision の競合でもプロセスを残さない
+// 補助クラス（ファイル後半）: ReclaimProvisioner / NoopTransport / CountingTransport / UnknownObservationHarness 等は
+// Issue13183AdversarialTest からも共有されるため package-private（static class）になっている。
 /**
  * Regression coverage for the code-audit findings of issue #13183: the
  * release decision and the no-active-execution check commit in one
@@ -223,7 +234,7 @@ class Issue13183RegressionTest {
                                 "generation", "/workspace", "capability",
                                 "workspace")),
                 new StaticRuntimeProvisioner(new RuntimeLease("instance",
-                        URI.create("http://127.0.0.1:1234"), "token",
+                        URI.create("http://127.0.0.1:1234"), "token", // 【補足】テスト用のダミー URL
                         "lease", 1)),
                 transport, new JdbcGuardBindings(new JdbcRuntimeBindingRepository(
                         dataSource, protector("dispatch-renewal"))),
@@ -283,7 +294,7 @@ class Issue13183RegressionTest {
         RuntimeBrokerService service = new RuntimeBrokerService(
                 harnessId -> CompletableFuture.completedFuture(SCOPE),
                 new StaticRuntimeProvisioner(new RuntimeLease("instance",
-                        URI.create("http://127.0.0.1:1234"), "token", "lease",
+                        URI.create("http://127.0.0.1:1234"), "token", "lease", // 【補足】テスト用のダミー URL
                         1)),
                 transport, new JdbcRuntimeBindingRepository(dataSource,
                         protector("renewal-pool")),
@@ -320,6 +331,7 @@ class Issue13183RegressionTest {
                 Duration.ofSeconds(10));
     }
 
+    // 【補足】指定名のスレッドで、現在 JVM 内で生きているもののスレッド ID 集合を返す（専用プールのスレッド漏れ検査用）。
     private static Set<Long> liveThreadIds(String name) {
         Set<Long> ids = new HashSet<>();
         for (Thread thread : Thread.getAllStackTraces().keySet()) {
@@ -947,7 +959,7 @@ class Issue13183RegressionTest {
         RuntimeBrokerService service = new RuntimeBrokerService(
                 harnessId -> CompletableFuture.completedFuture(SCOPE),
                 new StaticRuntimeProvisioner(new RuntimeLease("instance",
-                        URI.create("http://127.0.0.1:1234"), "token", "lease",
+                        URI.create("http://127.0.0.1:1234"), "token", "lease", // 【補足】テスト用のダミー URL
                         1)),
                 new NoopTransport(), bindings, sessions, executions,
                 "broker", Duration.ofMinutes(1), Duration.ofMinutes(1));
@@ -985,6 +997,10 @@ class Issue13183RegressionTest {
         }
     }
 
+    // 【補足】（下の Javadoc の訳）既に RELEASING として保存されたセッション行（修正前のバージョンの Broker が、
+    // ガードの無い「確認してから実行」で受付を通してしまい、その後ワーカー解放にも失敗した場合に残る状態）は、
+    // 実行中の処理が残っている間は解放を完了してはならない。再入時は保護付きの遷移を通らない近道になるため、
+    // 実行リポジトリに直接問い合わせる必要がある。アクティブな実行がなくなれば、再試行は冪等に完了する。
     /**
      * A Session row already persisted as RELEASING — what a pre-fix peer
      * leaves behind when its unguarded check-then-act let an admission in
@@ -1016,7 +1032,7 @@ class Issue13183RegressionTest {
         RuntimeBrokerService service = new RuntimeBrokerService(
                 harnessId -> CompletableFuture.completedFuture(SCOPE),
                 new StaticRuntimeProvisioner(new RuntimeLease("instance",
-                        URI.create("http://127.0.0.1:1234"), "token", "lease",
+                        URI.create("http://127.0.0.1:1234"), "token", "lease", // 【補足】テスト用のダミー URL
                         1)),
                 transport, bindings, sessions, executions, "broker",
                 Duration.ofMinutes(1), Duration.ofMinutes(1));
@@ -1433,6 +1449,8 @@ class Issue13183RegressionTest {
                 "a closed provisioner is a restart, not blocked recovery");
     }
 
+    // 【補足】v3 プロトコル（出力の公開 publication を伴う実行方式）用のサービスを作る。
+    // 公開許可の検証（verifier）は常に許可を返すスタブ。v3ResultWindow は結果ポーリングを打ち切るまでの上限時間。
     private static RuntimeBrokerService v3Service(V3Transport transport,
             Duration v3ResultWindow) {
         RuntimePublicationVerifier verifier = new RuntimePublicationVerifier() {
@@ -1440,7 +1458,7 @@ class Issue13183RegressionTest {
             public RuntimePublicationGrant verify(ToolExecutionRecord execution,
                     String id, String token) {
                 return new RuntimePublicationGrant(id, token,
-                        "https://publisher.test",
+                        "https://publisher.test", // 【補足】テスト用のダミー URL
                         Map.of("sessionKey", Map.of("tenantId", "tenant",
                                         "sessionId", "managed"),
                                 "turnId", "prompt", "executionCallId",
@@ -1452,7 +1470,7 @@ class Issue13183RegressionTest {
         return com.alibaba.qwen.code.runtimebroker.service.BrokerServiceTestAccess.create(
                 harnessId -> CompletableFuture.completedFuture(SCOPE),
                 new StaticRuntimeProvisioner(new RuntimeLease("instance",
-                        URI.create("http://127.0.0.1:1234"), "token", "lease",
+                        URI.create("http://127.0.0.1:1234"), "token", "lease", // 【補足】テスト用のダミー URL
                         1)),
                 transport, new JdbcRuntimeBindingRepository(dataSource,
                         protector("v3")),
@@ -1482,6 +1500,8 @@ class Issue13183RegressionTest {
         return prepared;
     }
 
+    // 【補足】HTTP API 経由で実行状態を照会し、応答が runtime_broker_execution_unknown（結果不明）であることを確認する。
+    // requestId を毎回変えて、別々の観測要求として扱われるようにする。
     private static HttpResponse<String> observeUnknown(
             RuntimeBrokerHttpControllerTestFixture server, HttpClient client,
             ToolExecutionRecord prepared, String runtime, int index)
@@ -1501,6 +1521,7 @@ class Issue13183RegressionTest {
         return response;
     }
 
+    // 【補足】LOST 世代の回収テスト用サービス。操作リースは 3 秒と短く、owner で Broker を区別する。
     private static RuntimeBrokerService reclaimService(
             RuntimeProvisioner provisioner, RuntimeBindingRepository bindings,
             RuntimeSessionRepository sessions,
@@ -1512,6 +1533,7 @@ class Issue13183RegressionTest {
                 Duration.ofSeconds(3));
     }
 
+    // 【補足】非同期処理が RuntimeBrokerException で失敗することを確認し、そのエラーコードを返す。
     private static String failureCode(CompletionStage<?> stage)
             throws Exception {
         // Bounded: a regression that never answers must fail red, not hang.
@@ -1526,6 +1548,8 @@ class Issue13183RegressionTest {
         return ((RuntimeBrokerException) cause).getCode();
     }
 
+    // 【補足】以下 3 つはテスト共通の部品: 名前付きのインメモリ H2（スキーマ初期化済み）、
+    // 名前から決まる暗号鍵の SecretProtector（seed から 32 バイトの鍵を作る）。
     static DataSource dataSource(String name) {
         JdbcDataSource dataSource = new JdbcDataSource();
         dataSource.setURL("jdbc:h2:mem:issue13183-" + name + "-"
@@ -1548,6 +1572,7 @@ class Issue13183RegressionTest {
         return key;
     }
 
+    // 【補足】条件が真になるまで 10ms 間隔でポーリングし、期限までに満たされなければテストを失敗させる。
     private static void await(CheckedCondition condition, Duration timeout)
             throws Exception {
         long deadline = System.nanoTime() + timeout.toNanos();
@@ -1561,10 +1586,13 @@ class Issue13183RegressionTest {
     }
 
     @FunctionalInterface
+    // 【補足】例外を投げられる Supplier<Boolean> 相当の関数型インターフェース（java.util.function は検査例外を投げられないため）。
     private interface CheckedCondition {
         boolean evaluate() throws Exception;
     }
 
+    // 【補足】起動に時間がかかるプロビジョナー。1 回目は 2.5 秒後、2 回目以降は 8 秒後にリースを返す。
+    // 起動待ちの間もリース更新が専用プールで進むかを確かめるために使う。
     private static final class DelayedProvisioner implements RuntimeProvisioner {
         private final ScheduledExecutorService delayer;
         private final AtomicInteger provisions = new AtomicInteger();
@@ -1580,7 +1608,7 @@ class Issue13183RegressionTest {
             long delayMillis = order == 1 ? 2500 : 8000;
             CompletableFuture<RuntimeLease> lease = new CompletableFuture<>();
             delayer.schedule(() -> lease.complete(new RuntimeLease(
-                    "instance-" + order, URI.create("http://127.0.0.1:1234"),
+                    "instance-" + order, URI.create("http://127.0.0.1:1234"), // 【補足】テスト用のダミー URL
                     "token-" + order, "lease-" + order, order)),
                     delayMillis, TimeUnit.MILLISECONDS);
             return lease;
@@ -1592,6 +1620,8 @@ class Issue13183RegressionTest {
         }
     }
 
+    // 【補足】LOST 回収テスト用のプロビジョナー。ensure/provision は即成功し、reconcile（状態照合）は
+    // 「ランタイムが見つからない（notFound）」＋喪失と書き込み停止の証拠を返す＝バインディングを LOST として回収させる。
     static class ReclaimProvisioner implements RuntimeProvisioner {
         @Override
         public String kind() {
@@ -1616,7 +1646,7 @@ class Issue13183RegressionTest {
                 RuntimeProvisionRequest request, RuntimeProvisionSeed seed) {
             return CompletableFuture.completedFuture(new RuntimeLease(
                     seed.getProvisionalRuntimeId(),
-                    URI.create("http://127.0.0.1:4190"), seed.getToken(),
+                    URI.create("http://127.0.0.1:4190"), seed.getToken(), // 【補足】テスト用のダミー URL
                     seed.getLeaseId(), seed.getEpoch()));
         }
 
@@ -1641,6 +1671,7 @@ class Issue13183RegressionTest {
         }
     }
 
+    // 【補足】何もしないトランスポート。各操作は即座に成功し、cancel は state=unknown を返す。テストごとに継承して必要部分だけ上書きする。
     static class NoopTransport implements RuntimeTransport {
         @Override
         public CompletionStage<Void> acquire(RuntimeLease lease,
@@ -1675,6 +1706,7 @@ class Issue13183RegressionTest {
         }
     }
 
+    // 【補足】実体検証（attest）を常に成功させるトランスポート。
     static final class AttestingTransport extends NoopTransport {
         @Override
         public CompletionStage<RuntimeAttestation> attest(RuntimeLease lease,
@@ -1686,6 +1718,8 @@ class Issue13183RegressionTest {
         }
     }
 
+    // 【補足】実行状態の照会（status）の呼び出し回数を数えるトランスポート。volatile フラグで
+    // 実行の失敗・照会の失敗（例外 Future / 直接 throw）・照会結果を切り替えられる（別スレッドから読まれるため volatile）。
     static class CountingTransport extends NoopTransport {
         final AtomicInteger statusCalls = new AtomicInteger();
         volatile boolean failExecutions;
@@ -1769,7 +1803,7 @@ class Issue13183RegressionTest {
                                     "generation", "/workspace", "capability",
                                     "workspace")),
                     new StaticRuntimeProvisioner(new RuntimeLease("instance",
-                            URI.create("http://127.0.0.1:1234"), "token",
+                            URI.create("http://127.0.0.1:1234"), "token", // 【補足】テスト用のダミー URL
                             "lease", 1)),
                     transport, bindings, sessions, executions,
                     "broker", Duration.ofMinutes(1), Duration.ofMinutes(1),
@@ -1826,6 +1860,8 @@ class Issue13183RegressionTest {
         }
     }
 
+    // 【補足】v3 実行用トランスポート。実行は常に "executing" のまま終わらず、statusV3 の呼び出し時刻（nanoTime）を記録して
+    // ポーリング間隔が広がっていく（backoff）ことをテストが検証できるようにする。
     private static final class V3Transport extends NoopTransport {
         private final List<Long> statusV3Nanos =
                 Collections.synchronizedList(new ArrayList<>());
@@ -1854,6 +1890,7 @@ class Issue13183RegressionTest {
         }
     }
 
+    // 【補足】テストから advance() で進められる時計。実時間を待たずに照会抑制期間（cooldown）を経過させるために使う。
     private static final class MutableClock extends Clock {
         // The test thread advances this while the service reads it from the
         // HTTP handler and the coordination scheduler, so the write has to be

@@ -34,6 +34,12 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: JdbcSessionWorktreeStore（セッション専用の git worktree を管理するストア）のテスト。
+// 「セッション worktree」は、ワークスペース内の git リポジトリからセッションごとに別ブランチの作業ディレクトリを切り出す仕組みで、
+// 並行するセッションが同じファイルを同時に書き換えないようにする。状態は概ね
+//   PREPARING（DB に予約）→ claim（準備担当の確保）→ git worktree 作成 → READY → cleanup → REMOVED
+// と遷移し、ディスク上の実体と DB の記録（identity）が食い違うと BLOCKED になる。
+// 実際に git コマンドを一時ディレクトリ（@TempDir）で実行する。既定は H2、SessionWorktreeMySqlIT が MySQL で再実行する。
 class SessionWorktreeStoreTest {
     @TempDir
     Path temp;
@@ -42,11 +48,14 @@ class SessionWorktreeStoreTest {
     private JdbcSessionWorktreeStore store;
     private String workspace;
 
+    // 【補足】H2 のデータソース。MySQL 版の子クラスがオーバーライドする。
     protected DataSource source() {
         return new DriverManagerDataSource("jdbc:h2:mem:session-worktree-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】スキーマ作成 → ワークスペース作成ルートを一時ディレクトリに設定 → WorkspaceStorageGuard（ストレージ実体の識別子を
+    // 読み取る部分はラムダで固定値に差し替え）を作り、"Worktrees" ワークスペースを作成してからストアを組み立てる。
     @BeforeEach
     void setup() throws Exception {
         DataSource source = source();
@@ -65,6 +74,10 @@ class SessionWorktreeStoreTest {
         store = com.alibaba.qwen.code.managedagent.VerificationFixtures.configure(new JdbcSessionWorktreeStore(jdbc, registry, guard));
     }
 
+    // 【補足】アプリを組み込む側（ホスト）が自前の JdbcTemplate / トランザクションマネージャーを持っていても、
+    // ストアは "managedJdbcTemplate"（managed スキーマ用の Bean）を使うことを確認する。managedJdbcTemplate は
+    // setDefaultCandidate(false) で「型だけでは選ばれない」設定にしてあり、@Qualifier で明示指定しないと注入されない。
+    // 誤ってホスト側 DB に接続していると "missing" の検索で失敗する。
     @Test
     void usesManagedJdbcWhenTheHostProvidesDefaultPersistenceBeans() {
         var host = new DriverManagerDataSource("jdbc:h2:mem:host-" + UUID.randomUUID(), "sa", "");
@@ -84,6 +97,14 @@ class SessionWorktreeStoreTest {
                 });
     }
 
+    // 【補足】準備から READY・BLOCKED までの一連の流れを確認する長いシナリオ:
+    // 1. ワークスペースに git リポジトリ project を作り、worktree の計画（Plan）を作って admit → 状態 preparing。
+    // 2. 2 スレッドで同時に claim しても成功は 1 つだけ（準備担当の排他）。
+    // 3. 物理ストレージが他の保守作業に保持されている間は claim できない。
+    // 4. 実際に git worktree を作り、別人（"foreign"）の complete は拒否、担当者の complete で READY。
+    // 5. cwd が worktree 外なら worktree_cwd_outside。worktree ディレクトリを移動すると identity が一致せず
+    //    worktree_identity_conflict となり状態は blocked（ディスクと DB の食い違いを検知して使用を止める）。
+    // 6. owner_only のセッションの worktree は、READER 権限の別アクターからは一覧にも出ず取得も not found。
     @Test
     void durablePreparationClaimAndFilesystemIdentityGate() throws Exception {
         var location = store.source("tenant", "actor", new WorkspaceSelection(workspace, "."));
@@ -169,6 +190,11 @@ class SessionWorktreeStoreTest {
         }
     }
 
+    // 【補足】list() の効率と検証を確認する。6 件の worktree 行を直接作る（別テナント・別ワークスペース・REMOVED を含む）。
+    // - 返るのは対象の 3 件だけ（新しい順）。READY の行は WorktreeFiles.verify でディスク上の実体を確認し、現在のブランチ名を返す。
+    // - verify が identity 不一致を投げた行は blocked になり、DB 上も BLOCKED に更新され revision が 2 に上がる。
+    // - 一覧取得の SQL は 1 回だけで、セッション ID ごとの IN 句による追加問い合わせはしない（StoreLockTrace で SQL を記録して確認）。
+    // - plan_json が壊れていたら "Invalid Session worktree record" で失敗する。
     @Test
     void listReusesAuthorizedRowsAndStillVerifiesBranchesAndBlocksBadIdentity() throws Exception {
         var files = org.mockito.Mockito.mock(WorktreeFiles.class);
@@ -222,6 +248,11 @@ class SessionWorktreeStoreTest {
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("Invalid Session worktree record");
     }
 
+    // 【補足】worktree の削除（cleanup）:
+    // 1. READY の worktree を作り、セッションを CLOSED にする。
+    // 2. ロールバックしたトランザクション内の cleanup は何も残さない（状態は ready のまま）。
+    // 3. cleanup を 2 回呼ぶと同じ operationId（受領証の再利用＝冪等）。
+    // 4. SessionWorktreeService.drive() が保守モードで実際の削除を行い、状態 removed・ディレクトリ消滅・以後の cleanup は REMOVED を返す。
     @Test
     void cleanupReusesItsReceiptAndRemovesTheCheckoutUnderMaintenance() throws Exception {
         var location = store.source("tenant", "actor", new WorkspaceSelection(workspace, "."));
@@ -271,6 +302,7 @@ class SessionWorktreeStoreTest {
         }
     }
 
+    // 【補足】ワークスペースにアクセス権のないアクターは、worktree の元情報取得も一覧も "not found" になる（存在を漏らさない）。
     @Test
     void unsupportedOwnerCannotInspectOrAllocateAWorktree() {
         assertThatThrownBy(() -> store.source("tenant", "stranger", new WorkspaceSelection(workspace, ".")))
@@ -279,6 +311,8 @@ class SessionWorktreeStoreTest {
         assertThat(store.list("tenant", "actor", workspace)).isEmpty();
     }
 
+    // 【補足】テスト用に git コマンドを実行する。ユーザー名・メールを一時指定し、core.hooksPath=/dev/null で
+    // ローカルの git フックを無効化（開発者環境の設定がテストに影響しないように）。10 秒で終わらなければ失敗、終了コード 0 を確認。
     private static void git(Path directory, String... arguments) throws Exception {
         var command = new java.util.ArrayList<>(List.of("git", "-C", directory.toString(), "-c", "user.name=Test",
                 "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=/dev/null"));

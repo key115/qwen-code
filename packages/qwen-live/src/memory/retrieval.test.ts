@@ -14,7 +14,17 @@ import { MemoryStore } from './store.js';
 import { indexText, queryTerms, stripNoise } from './tokenize.js';
 import { renderSegmentBody, type RenderTurn } from './render.js';
 
+// 【補足】このファイルの役割: 過去記憶の検索エンジン（memory/retrieval.ts）のテスト。
+// モデルが omniretrieve ツールを呼ぶと、MemorySession.performRetrieve() から次の関数が使われる:
+// - searchDialogue(): 過去の会話セグメントと、まだセグメント化されていない直近ターンを検索
+// - searchEnv(): 視覚観察メモ（stm_env）を検索
+// 検索は「全文検索（SQLite FTS5、キーワード一致）」と「ベクトル検索（意味の近さ）」の 2 系統を融合する
+// ハイブリッド検索。ここでは中国語の分かち書き、FTS 構文のエスケープ、埋め込み失敗時のフォールバック、
+// 無効化されたセッションの除外、件数・文字数上限、時間範囲のブースト、視覚メモの重複除去を検証する。
+
 describe('memory retrieval', () => {
+  // 【補足】各テストで一時ディレクトリに記憶ストアを作り、検索対象の会話・観察が属するセッション 'session' を
+  // library_sessions に登録しておく（セッションが active でないと検索結果から除外されるため）。
   let temporary: string;
   let store: MemoryStore;
   const now = new Date('2026-09-05T12:00:00Z');
@@ -34,6 +44,8 @@ describe('memory retrieval', () => {
     rmSync(temporary, { recursive: true, force: true });
   });
 
+  // 【補足】会話セグメントを 1 件、dialogue_segments（本文）と dialogue_fts（全文検索インデックス）の
+  // 両方に直接 INSERT するヘルパー。indexText() は分かち書きした検索用テキストを作る。
   function addDialogue(
     text: string,
     epoch = stamp,
@@ -61,6 +73,7 @@ describe('memory retrieval', () => {
     return id;
   }
 
+  // 【補足】視覚観察メモを 1 件、stm_env と env_fts に直接 INSERT するヘルパー。
   function addEnv(text: string, epoch = stamp, session = 'session'): number {
     const database = store.database('default');
     const result = database
@@ -75,8 +88,16 @@ describe('memory retrieval', () => {
     return id;
   }
 
+  // 【補足】既定の検索設定のディープコピーを返す（structuredClone は入れ子のオブジェクトまで複製する標準関数）。
+  // テストごとに一部の値だけ変えても、共有の既定値を汚さないため。
   const config = () => structuredClone(DEFAULT_MEMORY_CONFIG.retrieve);
 
+  // 【補足】中国語は単語の間に空白が無いので、分かち書き（segmentation）してから検索する必要がある。
+  // - '面粉'（小麦粉）で検索すると、それを含む馒头（蒸しパン）の会話だけがヒットする
+  // - 埋め込み器（embedder）を渡していないので usedVector は false（全文検索のみ）
+  // - queryTerms() は複合語 '研究生命起源' から '生命' のような部分語も検索語として取り出す
+  // - stripNoise() はツール呼び出し/応答タグ、Base64 画像、URL など機械的な出力を除去する（検索ノイズ対策）
+  // - どこにも無い語では結果は空
   it('uses Chinese search segmentation for compound terms and strips machine output', async () => {
     addDialogue('制作馒头需要准备面粉和酵母');
     addDialogue('给辣椒浇水，间距留三十厘米');
@@ -101,6 +122,9 @@ describe('memory retrieval', () => {
     ).toMatchObject({ segments: [] });
   });
 
+  // 【補足】ユーザーの質問に含まれる '"'、OR、括弧、'-'、'*'、':' は FTS5 では演算子になる。
+  // それらを構文として解釈させず普通の文字として扱う（エスケープする）ことを確認する。
+  // 解釈されると SQL エラーや意図しない検索になる（クエリインジェクション的な問題）。記号だけなら結果は空。
   it('treats punctuation and FTS syntax as text rather than executable query syntax', async () => {
     addDialogue('SQLite memory "OR" syntax');
     const result = await searchDialogue({
@@ -118,6 +142,11 @@ describe('memory retrieval', () => {
     ).toEqual([]);
   });
 
+  // 【補足】ハイブリッド検索の融合とフォールバックの確認:
+  // - 中国語のキーワードで一致する lexical と、英語だがベクトルが一致する semantic の両方が結果に入る
+  //   （embedder はモックで、常に [1, 0] を返すので semantic のベクトルと類似度 1）
+  // - embedQuery が失敗（mockRejectedValueOnce で 1 回だけ例外）しても検索全体は失敗せず、
+  //   キーワード検索の結果（lexical のみ）で続行する
   it('fuses both channels and falls back to keywords on embedding failure', async () => {
     const lexical = addDialogue('辣椒种植间距三十厘米');
     const semantic = addDialogue('Capsicum plants need enough spacing');
@@ -146,6 +175,9 @@ describe('memory retrieval', () => {
     expect(fallback.segments.map((row) => row.id)).toEqual([lexical]);
   });
 
+  // 【補足】セッションを無効化（library_sessions.active=0、例: ユーザーがその記録を削除した）すると、
+  // 全文検索インデックスやベクトルに古いデータが残っていても検索結果に出さないことを確認する。
+  // 削除したはずの記憶が会話に出てくるのはプライバシー上の問題になるため。
   it('filters deactivated records even if stale FTS and vectors remain', async () => {
     const id = addDialogue('辣椒旧记录');
     store.writeVector('default', 'dialogue', id, [1, 0], 'model');
@@ -166,6 +198,10 @@ describe('memory retrieval', () => {
     expect(result.segments).toEqual([]);
   });
 
+  // 【補足】まだ DB のセグメントになっていない直近のターン（tailTurns）も即座に検索対象になることを確認する。
+  // 会話の直後に「さっき何て言った？」と聞かれても答えられるようにするため。
+  // 結果は from_tail: true で、本文は通常のセグメントと同じ形式（renderSegmentBody）。
+  // 割り込まれた応答には「（被用户打断）」（ユーザーに遮られた）という印が付く。
   it('searches completed unsegmented turns immediately with the original display shape', async () => {
     const turn: RenderTurn = {
       turnIdx: 0,
@@ -192,6 +228,9 @@ describe('memory retrieval', () => {
     );
   });
 
+  // 【補足】件数上限 topK と文字数上限 maxChars を守ることを確認する。
+  // 文字数上限が極端に小さくても（1 文字）最上位の 1 件は丸ごと残し、truncated=true で削ったことを示す
+  // （何も返さないより、最も関連の高い記憶を返す方が有用なため）。
   it('honors top K and whole-body budgets while retaining the best oversized entry', async () => {
     addDialogue('garden basil green');
     addDialogue('garden mint green');
@@ -214,6 +253,10 @@ describe('memory retrieval', () => {
     expect(result.truncated).toBe(true);
   });
 
+  // 【補足】timeRange は [何日前から, 何日前まで] の指定（モデルが「先月の話」等を検索するときに使う）。
+  // - 範囲内（20 日前）の記憶はスコアがブーストされ、新しい記憶より上位になる
+  // - 範囲外の記憶も除外はしない（範囲 [1000, 900] でも 2 件とも返る）。モデルの日付指定が不正確でも取りこぼさないため
+  // - resolveTimeRange は順序が逆（[1, 7]）なら入れ替えて swapped=true、NaN を含むなら範囲指定なしとして扱う
   it('time range boosts matches without filtering outside the requested window', async () => {
     const old = addDialogue('garden memory', stamp - 20 * 86400);
     addDialogue('garden memory', stamp);
@@ -235,6 +278,9 @@ describe('memory retrieval', () => {
     expect(resolveTimeRange([Number.NaN, 1], now)).toEqual({ swapped: false });
   });
 
+  // 【補足】視覚観察と会話は別々に検索されることを確認する:
+  // - searchEnv は観察メモだけを返し、同点なら最も新しい目撃（newest）を先頭にする（「眼鏡はどこ？」には最新の場所が重要）
+  // - searchDialogue で '餐桌' を検索しても観察メモ側のデータはヒットしない
   it('keeps visual and dialogue sources separate and selects the newest tied sighting', async () => {
     addDialogue('黑色眼镜放在书桌上');
     addEnv('黑色眼镜放在餐桌上', stamp - 3600);
@@ -255,6 +301,9 @@ describe('memory retrieval', () => {
     ).toEqual([]);
   });
 
+  // 【補足】observer は定期的に観察するので、同じ場面のほぼ同じ記述が短時間に何件も記録される。
+  // envMinGapSec（既定 600 秒）以内の近接した観察は同じ場面の重複とみなして 1 件にまとめ、
+  // 結果枠が同じ情報で埋まらないようにする。envMinGapSec: 0 ならまとめずに 3 件とも返す。
   it('does not fill visual slots with nearby copies of the same moment', async () => {
     addEnv('眼镜放在桌上', stamp - 10);
     addEnv('眼镜放在桌面', stamp - 20);
@@ -272,6 +321,9 @@ describe('memory retrieval', () => {
     expect(noClustering.segments).toHaveLength(3);
   });
 
+  // 【補足】視覚観察の並び順: キーワード一致（'帽子'）を最優先、次にベクトル一致のみのものを並べ、
+  // その中では timeRange（19〜21 日前）に入る earlier が範囲外の later より上になる。
+  // 最後に、セッションを無効化すると観察メモも検索結果から消えることを確認する。
   it('ranks lexical visual hits first, then semantic matches with positive time boosts', async () => {
     const lexical = addEnv('帽子在桌上', stamp);
     const earlier = addEnv('黑色棒球头饰', stamp - 20 * 86400);

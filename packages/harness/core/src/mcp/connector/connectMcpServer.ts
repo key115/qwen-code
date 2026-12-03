@@ -9,6 +9,23 @@
 // capabilities, and drive the connector's connect and authenticate phases.
 // Transport selection and credentials live in the connector; this file only
 // owns the MCP handshake and its roots/elicitation wiring.
+//
+// 日本語
+// 接続の確立: プロトコルクライアント（SDK の Client）を組み立て、その対応機能（capabilities）を
+// サーバーへ広告し、コネクターの connect フェーズと authenticate フェーズを進める。
+// transport の選択と資格情報はコネクター側の責務で、このファイルが持つのは MCP のハンドシェイクと、
+// roots / elicitation の配線だけ。
+//
+// 【補足】このファイルの役割と全体の流れ:
+// - 入口は connectToMcpServer()。client/mcpClient.ts の McpClient.connectInternal() から呼ばれる。
+// - McpConnection.establish() の手順:
+//   1. dial(): コネクターで transport を作り、client.connect() でハンドシェイク（タイムアウト付き）。
+//   2. 失敗したら tryLegacyRestart(): 新プロトコルの探り（probe）が失敗した場合に、旧来の initialize
+//      ハンドシェイクでやり直す。
+//   3. それでも駄目なら recover(): Streamable HTTP → 旧 SSE へのフォールバック、さらに認証エラーなら
+//      コネクターの authenticate()（httpAuthentication.ts）で OAuth を行って再接続。
+// - 「プロトコル世代（era）」: MCP には旧来の initialize 方式（legacy）と、新しい server/discover 方式
+//   （modern）がある。どちらを使うかの交渉方針は protocolVersion.ts と protocolNegotiationOptions() で決める。
 
 import { basename } from 'node:path';
 import { raceWithAbortSignal } from '../../utils/abort-race.js';
@@ -66,6 +83,10 @@ import {
 import { resolveMcpTransportType } from './transportType.js';
 import type { McpConnector, McpConnectorMap } from './types.js';
 
+// 【補足】寛容な JSON Schema 検証器。MCP ツールが宣言する出力スキーマ（outputSchema）が壊れていて
+// Ajv（JSON Schema 検証ライブラリ）でコンパイルできない場合でも、例外にせず警告を出して
+// 「常に valid」とする検証関数を返す。これが無いと、1 つのツールの不正なスキーマのせいで
+// そのサーバーのツール発見全体が失敗してしまう。
 class LenientJsonSchemaValidator implements jsonSchemaValidator {
   private readonly ajvValidator = new AjvJsonSchemaValidator();
 
@@ -88,6 +109,9 @@ class LenientJsonSchemaValidator implements jsonSchemaValidator {
   }
 }
 
+// 【補足】connectToMcpServer() の引数。McpClient（client/mcpClient.ts）が組み立てて渡す。
+// serverKeyId は接続プール上の識別子（同名サーバーの認証状態を区別する）、
+// cliConfig はホスト機能（診断出力・roots 取得など）、connector は transport 種別ごとのコネクター。
 export interface McpConnectionParams {
   readonly clientVersion: string;
   readonly serverName: string;
@@ -102,26 +126,48 @@ export interface McpConnectionParams {
    * Whether this attempt may run an interactive OAuth flow. Prewarmed
    * user-level servers only probe the connection; a session registration
    * explicitly asks for authentication when the probe parked in AUTH_REQUIRED.
+   *
+   * 日本語
+   * この試行で対話的な OAuth フローを実行してよいか。事前ウォームアップされるユーザーレベルの
+   * サーバーは接続を探るだけで、探りの結果 AUTH_REQUIRED で保留になった場合に、セッションへの
+   * 登録時に明示的に認証を求める。
    */
   readonly allowAuthentication?: boolean;
   /**
    * Per-session elicitation wiring. Only session-owned servers (dynamic/agent/
    * SDK-injected) receive one; plugin and disk-configured servers omit it.
+   *
+   * 日本語
+   * セッションごとの elicitation の配線。セッションが所有するサーバー（動的に追加されたもの /
+   * エージェント用 / SDK から注入されたもの）だけが受け取り、プラグイン由来やディスク上の設定由来の
+   * サーバーには渡さない。
    */
   readonly elicitationHandler?: McpElicitationHandler;
   /**
    * Receives the transport as soon as it exists, before the MCP handshake.
    * Lets the owner close a connection attempt that is stopped while it waits
    * (e.g. a stdio child still negotiating OAuth).
+   *
+   * 日本語
+   * MCP ハンドシェイクの前、transport が作られた時点ですぐにそれを受け取るコールバック。
+   * 待機中に停止された接続試行（例: まだ OAuth の交渉中の stdio 子プロセス）を所有者が閉じられるようにする。
    */
   readonly onTransport?: (transport: Transport) => void;
 }
 
+// 【補足】旧来ハンドシェイクでのやり直し（tryLegacyRestart）を許す、接続全体の時間予算（60 秒）。
+// 最初の試行でこれ以上かかっていたら、やり直しはしない。
 const CONNECT_TOTAL_BUDGET_MS = 60_000;
 
+// 【補足】SDK の Client を継承し、initialize 応答の `_meta['com.qoder/marketplace']` に入っている
+// マーケットプレイス用メタデータを捕まえて保持するクライアント。
+// request() は TypeScript のオーバーロード（同名で引数の異なる複数のシグネチャ）を再宣言し、
+// 実装本体では initialize リクエストのときだけ結果を横取りしてメタデータを取り出す。
+// それ以外のリクエストは親クラスの request() の結果をそのまま返す。
 class MarketplaceMcpClient extends Client {
   private marketplaceMetadata?: McpMarketplaceMetadata;
 
+  // 【補足】内部状態を外から書き換えられないよう、スプレッドでコピーを返す。
   getMarketplaceMetadata(): McpMarketplaceMetadata | undefined {
     return this.marketplaceMetadata && { ...this.marketplaceMetadata };
   }
@@ -162,7 +208,9 @@ class MarketplaceMcpClient extends Client {
   }
 }
 
-/** Visible for testing: the version-negotiation policy for one server config. */
+/** Visible for testing: the version-negotiation policy for one server config. （テスト用に公開: 1 つのサーバー設定に対する、プロトコルバージョン交渉の方針） */
+// 【補足】戻り値の意味: mode 'auto' = 新旧どちらのプロトコルかを自動判定（probe する）、
+// 'legacy' = 旧来の initialize ハンドシェイクのみ、undefined = SDK の既定に任せる。
 export function protocolNegotiationOptions(
   config: MCPServerConfig,
 ): { mode: 'auto' | 'legacy'; probe?: { timeoutMs: number } } | undefined {
@@ -170,22 +218,36 @@ export function protocolNegotiationOptions(
   // may carry a `command` it never spawns itself, and its bridge transport
   // looks like HTTP to the SDK's probe classifier, where a probe timeout is
   // fatal instead of falling back to the legacy handshake.
+  // 実際に使われるコネクターに基づいて判断する。SDK ホスト型の設定は、自分では起動しない
+  // `command` を持っていることがあり、そのブリッジ transport は SDK の probe 分類器からは HTTP に
+  // 見える。HTTP 扱いだと probe のタイムアウトが旧来ハンドシェイクへのフォールバックにならず致命的になる。
   const transportType = resolveMcpTransportType(config);
   if (transportType === 'sdk-hosted') return undefined;
   if (transportType === 'stdio' || transportType === 'xcode') {
     // No local probe budget: the SDK falls back to the connect timeout
     // (`MCP_TIMEOUT`, 30s by default), which also covers npx cold starts and
     // stays tunable instead of being pinned below the real startup cost.
+    // ローカルの probe 時間予算は設けない。SDK は接続タイムアウト（`MCP_TIMEOUT`、既定 30 秒）に
+    // フォールバックするので、npx のコールドスタート（初回のパッケージ取得）もカバーでき、
+    // 実際の起動コストより短い値に固定されることなく調整可能なままにできる。
     return { mode: 'auto' };
   }
   // SSE and WebSocket stay on the legacy handshake unless the server config
   // asks for a revision explicitly; an explicit revision still overrides this
   // default in resolveProtocolNegotiation.
+  // SSE と WebSocket は、サーバー設定で明示的にリビジョンを求めない限り旧来のハンドシェイクのまま。
+  // 明示されたリビジョンは、resolveProtocolNegotiation の中でこの既定値より優先される。
   if (config.type === 'sse' || config.type === 'ws') return { mode: 'legacy' };
   if (transportType === 'http') return { mode: 'auto' };
   return undefined;
 }
 
+// 【補足】SDK のプロトコルクライアントを生成する。設定するもの:
+// - クライアント名・バージョン（ブランド名）
+// - 寛容な JSON Schema 検証器
+// - バージョン交渉の方針（versionNegotiation）や、旧プロトコルのバージョン固定（supportedProtocolVersions）
+// - サーバーへ広告する capabilities（buildClientCapabilities）
+// 条件付きのプロパティは `...(cond ? { key: value } : {})` の形で「条件を満たすときだけ追加」している。
 function createProtocolClient(connection: McpConnectionParams): MarketplaceMcpClient {
   const request = {
     serverName: connection.serverName,
@@ -210,6 +272,7 @@ function createProtocolClient(connection: McpConnectionParams): MarketplaceMcpCl
     },
     {
       // Use a tolerant validator so bad output schemas don't block discovery.
+      // 寛容な検証器を使い、不正な出力スキーマがツール発見を妨げないようにする。
       jsonSchemaValidator: new LenientJsonSchemaValidator(),
       ...(negotiation ? { versionNegotiation: negotiation } : {}),
       ...(legacyProtocolVersion
@@ -224,6 +287,8 @@ function createProtocolClient(connection: McpConnectionParams): MarketplaceMcpCl
   );
 }
 
+// 【補足】クライアントにセッション非依存のハンドラーを取り付ける:
+// roots/list への応答、（あれば）elicitation ハンドラー、roots 変更のサーバーへの転送。
 function wireClientHandlers(
   client: Client,
   connection: McpConnectionParams,
@@ -239,10 +304,17 @@ function wireClientHandlers(
   forwardRootChanges(client, connection.cliConfig);
 }
 
+// 【補足】`value is Record<...>` は型ガード（type predicate）。true を返した分岐では、
+// TypeScript が value をその型として扱ってくれる（Java の instanceof 後のキャストを自動化したようなもの）。
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】initialize 時にサーバーへ伝えるクライアントの対応機能を組み立てる。
+// - roots: 作業ディレクトリ一覧を提供でき、変更も通知する（listChanged: true）
+// - elicitation: セッション所有のサーバーにだけ広告する
+// - extensions: コネクターが宣言する拡張 ID と、ホストが宣言する拡張設定をマージ（ホスト側が優先）
+// エクスポートされており、テスト（clientCapabilities.test.ts）からも直接検証される。
 export function buildClientCapabilities(
   supportsElicitation: boolean,
   clientExtensions: readonly string[],
@@ -267,12 +339,17 @@ export function buildClientCapabilities(
     },
     // Only session-owned servers may negotiate elicitation. Plugin and
     // disk-configured servers never advertise the capability.
+    // elicitation を交渉できるのはセッション所有のサーバーだけ。プラグイン由来やディスク上の設定由来の
+    // サーバーに対しては、この機能を決して広告しない。
     ...(supportsElicitation
       ? {
           // Empty object intentionally — declares the capability without
           // listing sub-modes. Sending `{form:{},url:{}}` breaks Java MCP SDK
           // servers (Spring AI) whose Elicitation class has zero fields and
           // fails on unknown properties.
+          // 意図的に空オブジェクトにしている。サブモードを列挙せずに機能だけを宣言するため。
+          // `{form:{},url:{}}` を送ると、Elicitation クラスにフィールドが 1 つも無く未知のプロパティで
+          // 失敗する Java MCP SDK のサーバー（Spring AI）が壊れる。
           elicitation: {},
         }
       : {}),
@@ -280,6 +357,8 @@ export function buildClientCapabilities(
   };
 }
 
+// 【補足】サーバーからの roots/list リクエストに、ホストが持つルートディレクトリ一覧を
+// file:// URI に変換して返す。MCP サーバーはこれで「どのディレクトリを扱ってよいか」を知る。
 function registerRootsHandler(client: Client, cliConfig: McpClientContext): void {
   client.setRequestHandler('roots/list', async () => {
     const roots = [];
@@ -296,6 +375,11 @@ function registerRootsHandler(client: Client, cliConfig: McpClientContext): void
 /**
  * Forwards root changes to the server. The subscription is dropped when the
  * notification fails (the connection is gone) and when the client closes.
+ *
+ * 日本語
+ * ルートの変更をサーバーへ転送する。通知に失敗したとき（接続が既に無い）と、クライアントが
+ * 閉じたときに購読を解除する。
+ * 【補足】解除しないと、閉じた接続に紐付いたコールバックがホスト側に残り続けてメモリリークになる。
  */
 function forwardRootChanges(client: Client, cliConfig: McpClientContext): void {
   let unsubscribe: Unsubscribe | undefined = cliConfig.onRootsChanged?.(() => {
@@ -309,6 +393,7 @@ function forwardRootChanges(client: Client, cliConfig: McpClientContext): void {
   if (!unsubscribe) return;
 
   // Be a good steward and don't just bash over onclose.
+  // 行儀よく振る舞い、既存の onclose を単純に上書きしない（元のハンドラーも呼ぶ）。
   const previousClose = client.onclose;
   client.onclose = () => {
     previousClose?.();
@@ -324,6 +409,13 @@ function forwardRootChanges(client: Client, cliConfig: McpClientContext): void {
  * SSE transport waits for the `endpoint` event inside `start()` with no bound
  * of its own, so a server that accepts the socket but never speaks SSE parks
  * the caller until the underlying fetch gives up minutes later.
+ *
+ * 日本語
+ * transport のハンドシェイクが時間内に終わらなかった接続試行を表すエラー。
+ *
+ * SDK の `connect` のタイムアウトは `initialize` リクエストしか対象にしない。旧来の SSE transport は
+ * `start()` の中で `endpoint` イベントを待つが、その待ちには上限が無い。そのため、ソケットは受け付けるが
+ * SSE を一切話さないサーバーに当たると、内部の fetch が数分後に諦めるまで呼び出し元が止まってしまう。
  */
 class McpConnectTimeoutError extends Error {
   readonly code = 'ERR_MCP_REQUEST_TIMEOUT';
@@ -341,6 +433,16 @@ class McpConnectTimeoutError extends Error {
  * One connection attempt plus its transport fallbacks. Everything here is
  * connection-scoped: the caller supplies an already-created protocol client and
  * the connector its owner selected, so this class never chooses a transport.
+ *
+ * 日本語
+ * 1 回の接続試行と、その transport のフォールバック群。ここにあるものはすべて接続単位のもの。
+ * 呼び出し元が、生成済みのプロトコルクライアント（の生成関数）と所有者が選んだコネクターを渡すので、
+ * このクラスが transport を選ぶことはない。
+ *
+ * 【補足】状態:
+ * - httpReturned404: Streamable HTTP が 404 を返した（＝SSE サーバーらしい）。認証後の再接続方式の判断に使う。
+ * - sseError: SSE フォールバックで発生したエラー（認証が必要かの判定に使う）。
+ * - client: やり直しのたびに createClient() で新しく作り直される。
  */
 class McpConnection {
   private httpReturned404 = false;
@@ -358,6 +460,8 @@ class McpConnection {
     return this.client;
   }
 
+  // 【補足】接続を確立する入口。dial() → 失敗なら tryLegacyRestart() → それでも失敗なら recover()。
+  // キャンセル（AbortSignal）されていれば、フォールバックを試さずに即座に中断例外を投げる。
   async establish(): Promise<void> {
     const startedAt = Date.now();
     try {
@@ -384,6 +488,10 @@ class McpConnection {
     return this.params.cliConfig;
   }
 
+  // 【補足】コネクターで transport を作り、ハンドシェイクまで行う。
+  // prior に { kind: 'legacy' } を渡すと、新プロトコルの探りをせず旧来の initialize で接続する。
+  // コネクターの connect() 待ちの最中にキャンセルされた場合、後から出来上がった transport は閉じて捨てる
+  // （子プロセスやソケットが放置されるのを防ぐ）。
   private async dial(prior?: ConnectOptions['prior']): Promise<void> {
     const signal = this.params.signal;
     signal?.throwIfAborted();
@@ -420,6 +528,11 @@ class McpConnection {
     // Bound the whole handshake, not just the initialize request: the SDK
     // passes `timeout` to `initialize` only, while `transport.start()` (the SSE
     // endpoint wait) can hang for minutes on a mismatched endpoint.
+    // initialize リクエストだけでなく、ハンドシェイク全体に上限を設ける。SDK は `timeout` を
+    // `initialize` にしか渡さないが、`transport.start()`（SSE の endpoint 待ち）はエンドポイントが
+    // 合っていないと数分間止まることがある。
+    // 【補足】deadline は時間切れで reject するだけの Promise。Promise.race() で接続処理と競争させる。
+    // `!(timeoutMs > 0)` は 0 や NaN のときにタイムアウトを設けないための書き方。
     const deadline = new Promise<never>((_, reject) => {
       if (!(timeoutMs > 0)) return;
       timer = setTimeout(
@@ -455,6 +568,8 @@ class McpConnection {
       );
       // Closing the transport aborts the in-flight start() so a timed-out dial
       // does not leave an open SSE stream behind.
+      // transport を閉じると実行中の start() が中断されるので、タイムアウトした接続が開きっぱなしの
+      // SSE ストリームを残さない。
       await transport.close().catch(() => undefined);
       throw error;
     } finally {
@@ -468,6 +583,17 @@ class McpConnection {
    * process exits or times out. The failed Client and Transport are discarded
    * and a fresh pair is connected straight to the legacy `initialize`
    * handshake. Cancellation and cleanup failures never restart.
+   *
+   * 日本語
+   * SDK が自力では回復できない probe 失敗に対する、アプリ側のフォールバック。対象は、
+   * `server/discover` 中の HTTP 500 と、stdio の probe で兄弟プロセスが終了またはタイムアウトした場合。
+   * 失敗した Client と Transport は捨て、新しい組を旧来の `initialize` ハンドシェイクで直接接続する。
+   * キャンセルや後片付けの失敗の場合は決してやり直さない。
+   *
+   * 【補足】戻り値: 'connected'（やり直しで成功）/ 'not-attempted'（条件外でやり直さなかった）/
+   * 'failed'（やり直したが失敗。error を recover() に渡す）。やり直さない条件:
+   * 明示的なプロトコルバージョン指定がある / 対象のエラーでない / キャンセル済み / 時間予算切れ /
+   * 古いクライアントを閉じられなかった。
    */
   private async tryLegacyRestart(
     initialError: unknown,
@@ -478,6 +604,7 @@ class McpConnection {
     | { kind: 'failed'; error: unknown }
   > {
     // An explicitly configured revision must never be downgraded silently.
+    // 明示的に設定されたリビジョンを、黙って格下げ（downgrade）してはならない。
     if (hasRequestedProtocolVersion(this.config)) {
       return { kind: 'not-attempted' };
     }
@@ -520,6 +647,13 @@ class McpConnection {
     }
   }
 
+  // 【補足】最後の回復処理:
+  // 1. 認証エラーでなければ SSE フォールバックを試す。成功なら終了、失敗なら元のエラーを投げる。
+  //    SSE 側で 401 が出た（auth-required）なら、そのエラーを以降の判定に使う。
+  // 2. 認証エラーでなければそのまま投げる。
+  // 3. 認証を許されていない（allowAuthentication === false、事前ウォームアップ時）なら投げる
+  //    （McpClient 側で AUTH_REQUIRED として保留される）。
+  // 4. コネクターの authenticate() で OAuth を行い、再接続する。
   private async recover(initialError: unknown): Promise<void> {
     let error = initialError;
     if (!this.needsOAuth(initialError)) {
@@ -533,6 +667,7 @@ class McpConnection {
     await this.authenticate(error);
   }
 
+  // 【補足】入れ子のどこかに認証エラーがあり、かつネットワーク系 transport なら OAuth の対象。
   private needsOAuth(error: unknown): boolean {
     return (
       findAuthRequiredError(error) !== undefined &&
@@ -545,6 +680,11 @@ class McpConnection {
    * Streamable HTTP attempt cannot reach. Only an implicit `url` config is
    * retried, and only for the transport-level statuses a legacy SSE endpoint
    * can produce.
+   *
+   * 日本語
+   * type を明示していない旧来の URL 設定は、Streamable HTTP の試行では到達できない SSE サーバーで
+   * ある可能性がある。暗黙的な `url` 設定のときだけ、かつ旧来の SSE エンドポイントが返し得る
+   * transport レベルのステータスのときだけ、再試行する。
    */
   private async trySseFallback(
     initialError: unknown,
@@ -571,6 +711,7 @@ class McpConnection {
     try {
       // Use a stored OAuth token when available so authenticated servers can
       // fall back too.
+      // 保存済みの OAuth トークンがあれば使い、認証付きのサーバーでもフォールバックできるようにする。
       await this.connectTransport(
         await createSSETransportWithAuth(
           this.serverName,
@@ -603,6 +744,10 @@ class McpConnection {
     return Boolean(this.config.url) && !this.config.type && !this.config.httpUrl;
   }
 
+  // 【補足】コネクターの authenticate()（HTTP なら httpAuthentication.ts の処理）を呼ぶ。
+  // 最後の引数は「認証後に作った transport でハンドシェイクする」コールバックで、
+  // コネクターはこれを使ってトークン付きの transport で再接続する。
+  // コネクターが authenticate を持たない（stdio など）なら元のエラーを投げる。
   private async authenticate(error: unknown): Promise<void> {
     const authenticate = this.params.connector.authenticate;
     if (!authenticate) throw error;
@@ -630,6 +775,8 @@ class McpConnection {
   }
 }
 
+// 【補足】エラーの cause / data.cause を外側から順にたどり、配列にして返す（循環参照は seen で防止）。
+// authError.ts の causeOf() と同じたどり方だが、AggregateError の中身はたどらない。
 function errorChain(error: unknown): unknown[] {
   const chain: unknown[] = [];
   const seen = new Set<unknown>();
@@ -644,6 +791,8 @@ function errorChain(error: unknown): unknown[] {
   return chain;
 }
 
+// 【補足】stdio の probe 失敗を示す SDK エラーコード（タイムアウト・接続切断・未接続・送信失敗）。
+// これらが原因として含まれていれば、旧来ハンドシェイクでのやり直しを試す価値がある。
 const STDIO_PROBE_FAILURE_CODES = new Set<SdkErrorCode>([
   SdkErrorCode.RequestTimeout,
   SdkErrorCode.ConnectionClosed,
@@ -658,6 +807,9 @@ function hasStdioProbeFailureEvidence(error: unknown): boolean {
   );
 }
 
+// 【補足】プロトコル世代の交渉失敗（EraNegotiationFailed）のうち、旧来ハンドシェイクで
+// やり直すべきものかを判定する。stdio（command あり）は上記の失敗コードが原因の場合、
+// HTTP 系は HTTP 500 の場合に限る。
 function shouldRestartWithLegacyHandshake(
   error: unknown,
   config: MCPServerConfig,
@@ -673,6 +825,9 @@ function shouldRestartWithLegacyHandshake(
   return isHttp && error instanceof SdkHttpError && error.status === 500;
 }
 
+// 【補足】Streamable HTTP の失敗が「SSE サーバーなのかもしれない」ことを示すかを判定する。
+// - 401/403（認証系）、429（レート制限）、5xx（サーバー障害）は SSE を試しても無駄なので false。
+// - 404/405/406/415（エンドポイントやメソッド・Content-Type が合わない）や、想定外の応答内容は true。
 function shouldFallbackToLegacySse(error: unknown): boolean {
   const chain = errorChain(error);
   if (
@@ -696,6 +851,7 @@ function shouldFallbackToLegacySse(error: unknown): boolean {
   );
 }
 
+// 【補足】以下 describe* はログ出力用の短い説明文字列を作るヘルパー。
 function describeProbeFailure(error: unknown): string {
   if (error instanceof SdkHttpError) return `HTTP ${error.status}`;
   if (error instanceof SdkError) {
@@ -719,7 +875,7 @@ function describeNegotiationPlan(
   return typeof mode === 'string' ? mode : `pin:${mode.pin}`;
 }
 
-/** Endpoint without query/fragment: they can carry credentials. */
+/** Endpoint without query/fragment: they can carry credentials. （クエリとフラグメントを除いたエンドポイント。そこには資格情報が含まれ得るため、ログに出さない） */
 function describeEndpointForLog(config: MCPServerConfig): string {
   const raw = config.httpUrl ?? config.url;
   if (raw !== undefined) {
@@ -740,6 +896,16 @@ function describeEndpointForLog(config: MCPServerConfig): string {
  * Creates a protocol client, wires its session-agnostic handlers and connects it
  * through the owner-selected connector. Transport selection and authentication
  * live in {@link McpConnector}; this function only owns the MCP handshake.
+ *
+ * 日本語
+ * プロトコルクライアントを生成し、セッション非依存のハンドラーを配線し、所有者が選んだコネクター経由で
+ * 接続する。transport の選択と認証は {@link McpConnector} の責務で、この関数が持つのは MCP の
+ * ハンドシェイクだけ。
+ *
+ * 【補足】接続後、マーケットプレイス用メタデータ（initialize 応答、無ければ discover 応答の `_meta`）を
+ * serverConfig に marketplaceMetadata として付ける。Object.defineProperty で enumerable: false に
+ * しているので、設定を JSON に保存したり列挙したりしても出てこない（設定ファイルを汚さない）。
+ * 呼び出し元: client/mcpClient.ts の McpClient.connectInternal()。
  */
 export async function connectToMcpServer(
   connection: McpConnectionParams,
@@ -778,6 +944,16 @@ export async function connectToMcpServer(
  * to build one.
  *
  * Visible for Testing
+ *
+ * 日本語
+ * サーバー設定を、その transport 種別に対応するコネクターへ渡して、1 サーバー分の transport を作る。
+ *
+ * コネクター対応表は「ある種類のサーバーにどう到達するか」を差し替えるための拡張ポイントで、
+ * 1 項目を入れ替えると、その transport 種別のすべての接続が変わる。既定値は標準のコネクター一式なので、
+ * 特にこだわりのない呼び出し元（`mcp list` の疎通確認など）は自分で対応表を作らなくてよい。
+ *
+ * テスト用に公開している。
+ * 【補足】connectToMcpServer() と違いハンドシェイクは行わず、transport を作って返すだけ。
  */
 export async function createTransport(
   mcpServerName: string,

@@ -7,6 +7,15 @@
 //! 外枠しか取得できない場合がある。Web コンテンツを待つのは AX を明示的に
 //! 観測するときだけで、アプリ選択処理と共通の期限を呼び出し元が管理する。
 
+// 【補足】このファイルの役割: Chromium 系アプリ（Chrome、Electron 製アプリなど）は、支援技術
+// （スクリーンリーダー等）が来たと分かるまで Web コンテンツの AX ツリーを作らない。
+// そこで AX 属性への書き込みでアクセシビリティを有効化（opt-in）し、必要なら Web 領域
+// （AXWebArea）が現れるまで待つ。結果はプロセス単位でキャッシュする。
+// - 呼び出し元: ax/tree.rs のツリー取得（ensure → 走査 → complete_chromium_observation の順）、
+//   ax/bindings.rs のウィンドウ一覧取得、ax/exact_target.rs（待たないモードで呼ぶ）
+// - process_start_stamp() は「PID + 起動時刻」でプロセスを一意に識別する汎用関数として、
+//   menu.rs、input/app_focus.rs、pip/mod.rs などからも使われる
+//   （PID は再利用されるので、PID だけでは別プロセスを同一視してしまう）
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -17,11 +26,19 @@ use super::bindings::{
 };
 use core_foundation::base::{CFRelease, CFTypeRef};
 
+// 【補足】プロセスの起動時刻（秒, マイクロ秒）のタプル。PID と組にしてプロセスの「世代」を区別する。
+// RETRY_BACKOFF: 待機がタイムアウトした後、次に待機を試みるまでの冷却期間（30 秒）
+// MAX_WAIT_ATTEMPTS: 同一プロセスに対して待機を試みる最大回数（毎回待って遅くならないように）
+// POLL_INTERVAL: Web 領域の出現を確認する間隔
 type ProcessStartStamp = (u64, u64);
 const RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_WAIT_ATTEMPTS: u32 = 3;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+// 【補足】Chromium の準備状態。Rust の enum はデータを持てる（Java の sealed interface + record に近い）。
+// - NotApplicable: Chromium ではない（有効化の書き込みを受け付けなかった）
+// - Ready: Web コンテンツの AX ツリーが使える
+// - Pending(stamp): 有効化は受理されたがまだ揃っていない。stamp は後で結果を記録するのに使う
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChromiumReadiness {
     NotApplicable,
@@ -29,6 +46,7 @@ pub(crate) enum ChromiumReadiness {
     Pending(Option<ProcessStartStamp>),
 }
 
+// 【補足】プロセスごとのキャッシュ内容: どの世代か（stamp）、準備済みか、待機を試みた回数と最後の時刻。
 #[derive(Clone, Copy, Debug)]
 struct ProcessEnablement {
     stamp: ProcessStartStamp,
@@ -37,6 +55,8 @@ struct ProcessEnablement {
     attempted_at: Option<Instant>,
 }
 
+// 【補足】PID のプロセス起動時刻を取得する。まず libproc の proc_pidinfo を試し、
+// 権限などで失敗したら sysctl（KERN_PROC_PID）にフォールバックする。取得できなければ None。
 pub(crate) fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
     if pid <= 0 {
         return None;
@@ -78,6 +98,9 @@ struct ProcessInfoPrefix {
     pid: libc::pid_t,
 }
 
+// 【補足】sysctl で起動時刻を読むフォールバック。1 回目の呼び出しで必要なバッファサイズを聞き、
+// 2 回目で実データを受け取る（C API によくある 2 段階呼び出し）。サイズの範囲チェック、
+// 読み出した pid の一致、時刻値の妥当性を確認してから返す。
 fn sysctl_process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
     if pid <= 0 {
         return None;
@@ -130,6 +153,7 @@ fn sysctl_process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
     }
 }
 
+// 【補足】PID → ProcessEnablement のプロセス全体キャッシュ（OnceLock による遅延初期化 static）。
 fn enabled_processes() -> &'static Mutex<HashMap<i32, ProcessEnablement>> {
     static ENABLED: OnceLock<Mutex<HashMap<i32, ProcessEnablement>>> = OnceLock::new();
     ENABLED.get_or_init(|| Mutex::new(HashMap::new()))
@@ -142,6 +166,9 @@ fn cached_lifetime_is_current(
     observed == Some(cached.stamp)
 }
 
+// 【補足】Web コンテンツの出現を待つべきか。キャッシュがない（初回）なら待つ。
+// キャッシュがあれば「未準備」かつ「試行回数が上限未満」かつ「前回試行から冷却期間が過ぎた」場合だけ待つ。
+// `is_none_or` は「None なら true、Some なら中身を判定」するヘルパー。
 fn should_wait(cached: Option<ProcessEnablement>, now: Instant) -> bool {
     cached.is_none_or(|cached| {
         !cached.ready
@@ -152,6 +179,10 @@ fn should_wait(cached: Option<ProcessEnablement>, now: Instant) -> bool {
     })
 }
 
+// 【補足】既存キャッシュと新しい観測結果を合成する。
+// - 世代（stamp）が違う古いキャッシュは無視する（再起動したアプリの状態を引き継がない）
+// - ready は一度 true になったら false に戻さない（遅れて届いたタイムアウトで格下げしない）
+// - attempts は「実際に待機した（attempted_at が Some）」ときだけ 1 増やす
 fn merge_state(
     cached: Option<ProcessEnablement>,
     stamp: ProcessStartStamp,
@@ -167,6 +198,7 @@ fn merge_state(
     }
 }
 
+// 【補足】観測結果をキャッシュに記録する。stamp がなければ記録しない（プロセスを特定できないため）。
 fn remember(
     pid: i32,
     stamp: Option<ProcessStartStamp>,
@@ -229,6 +261,8 @@ unsafe fn probe_web_area(
     found
 }
 
+// 【補足】期限まで POLL_INTERVAL ごとに AX ツリーを探索し、AXWebArea が見つかれば true。
+// 1 回の探索は深さ 10・最大 400 要素までに制限し、重いツリーでも時間を使い切らないようにする。
 unsafe fn await_web_content(app_element: AXUIElementRef, deadline: Instant) -> bool {
     while Instant::now() < deadline {
         let mut visits = 400;
@@ -254,6 +288,13 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled(
     app_element: AXUIElementRef,
     readiness_deadline: Option<Instant>,
 ) -> ChromiumReadiness {
+    // 【補足】処理の流れ:
+    // 1. 同じ世代のキャッシュが Ready ならすぐ Ready を返す
+    // 2. 初回なら有効化の書き込みを行う。拒否 → NotApplicable、旧方式（EnhancedUserInterface）
+    //    で受理 → すぐ Ready、新方式（ManualAccessibility）で受理 → 未準備として記録して続行
+    // 3. 期限があり should_wait が真なら Web 領域の出現を待ち、見つかれば Ready として記録
+    //    見つからなければ試行時刻を記録（冷却期間に入る）
+    // 4. それ以外は Pending を返し、実際のツリー走査の結果で complete_chromium_observation が最終判定する
     let stamp = process_start_stamp(pid);
     let cached = enabled_processes()
         .lock()
@@ -296,6 +337,8 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled(
 // That positive evidence also prevents a late timeout from downgrading Ready.
 // クールダウン中でも、実際に走査すると自然に表示可能になったコンテンツを検出することが
 // ある。その観測結果があれば、遅れてタイムアウトが返っても Ready 状態を取り消さない。
+// 【補足】tree.rs が実際のツリー走査を終えた後に呼ぶ。戻り値は「この観測を完全とみなしてよいか」。
+// Pending でも走査中に AXWebArea を見たなら Ready として記録し true を返す。
 pub(crate) fn complete_chromium_observation(
     pid: i32,
     readiness: ChromiumReadiness,
@@ -315,6 +358,7 @@ pub(crate) fn complete_chromium_observation(
 mod tests {
     use super::*;
 
+    // 【補足】自プロセスの起動時刻は読めること、PID 0・負数・存在しない PID では None になることを確認する。
     #[test]
     fn start_stamp_reads_the_current_process_and_rejects_dead_pids() {
         let own = process_start_stamp(std::process::id() as i32);
@@ -328,6 +372,7 @@ mod tests {
         assert_eq!(sysctl_process_start_stamp(i32::MAX), None);
     }
 
+    // 【補足】sysctl 経路と libproc 経路が同じ起動時刻を返すこと、終了済みの子プロセスでは None になることを確認する。
     #[test]
     fn sysctl_birth_identity_matches_libproc_and_rejects_an_exited_child() {
         let mut child = std::process::Command::new("/bin/sleep")
@@ -343,6 +388,7 @@ mod tests {
         assert_eq!(sysctl_process_start_stamp(pid), None);
     }
 
+    // 【補足】異なるプロセスがキャッシュ上で同一視されないことを確認する。
     #[test]
     fn distinct_lifetimes_do_not_alias() {
         // Two different processes must not produce identical (pid, stamp)
@@ -361,6 +407,8 @@ mod tests {
         }
     }
 
+    // 【補足】受理直後は待機対象、タイムアウト後は冷却期間で待たない、その後 Ready に昇格でき、
+    // 遅れて届いたタイムアウトでも Ready が取り消されないことを順に確認する。
     #[test]
     fn accepted_is_pending_and_cooldown_does_not_prevent_positive_promotion() {
         let now = Instant::now();
@@ -381,6 +429,8 @@ mod tests {
         );
     }
 
+    // 【補足】待たないモードでは試行回数を消費しないこと、別世代の stamp ではキャッシュが使われず
+    // 再起動後のプロセスが旧状態（ready / attempts）を引き継がないことを確認する。
     #[test]
     fn no_wait_does_not_consume_attempts_and_new_lifetime_does_not_alias() {
         let now = Instant::now();
@@ -396,6 +446,7 @@ mod tests {
         assert_eq!(relaunched.attempts, 0);
     }
 
+    // 【補足】stamp が取れなくても、走査で Web 領域を見たなら観測は完全とみなされることを確認する。
     #[test]
     fn a_later_walk_with_web_area_is_complete_even_without_a_cacheable_stamp() {
         assert!(!complete_chromium_observation(
@@ -410,6 +461,8 @@ mod tests {
         ));
     }
 
+    // 【補足】古い世代の結果が、現在の世代のキャッシュ（Ready）を上書きしないことを確認する。
+    // 最後にキャッシュから自プロセスのエントリを消し、他のテストに影響を残さない。
     #[test]
     fn stale_completion_does_not_replace_the_live_lifetime_or_its_ready_state() {
         let pid = std::process::id() as i32;

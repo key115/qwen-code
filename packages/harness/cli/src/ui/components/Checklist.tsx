@@ -12,6 +12,13 @@ import { theme } from '../semantic-colors.js';
 import { ChecklistItem, type ChecklistItemData } from './ChecklistItem.js';
 import { getBorderStyle } from '../utils/borderStyles.js';
 
+// 【補足】このファイルの役割: TODO リスト（エージェントが作業計画として作るタスク一覧）を
+// チェックリスト形式で表示する。messages/Todo.tsx から使われる。
+// - 展開時（isExpanded）: タイトル行「N/M completed」＋全項目のリスト。
+// - 折りたたみ時: タイトル行と、現在進行中（in_progress）の項目 1 つだけを 1 行で表示。
+// - 項目が 0 件、または折りたたみ時に未完了項目（pending/in_progress）が無ければ何も表示しない
+//   （全部終わったリストで画面を占有しないため）。
+
 export interface ChecklistProps {
   title: string;
   items: ChecklistItemData[];
@@ -24,6 +31,7 @@ const ChecklistTitleDisplay: React.FC<{
   items: ChecklistItemData[];
   toggleHint?: string;
 }> = ({ title, items, toggleHint }) => {
+  // 【補足】進捗の分母からキャンセル済み項目を除く（やらないと決めた項目で完了率が下がらないように）。
   const score = useMemo(() => {
     let total = 0;
     let completed = 0;

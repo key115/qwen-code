@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 入力欄の下のステータス行に「現在の権限モード（permission mode）」を表示する小さな部品。
+// - 呼び出し元: components/StatusRow.tsx（uiState.showPermissionModeIndicator を渡す）。
+// - 表示内容: モード名（色付き）＋「Shift+Tab で次のモードへ」のようなヒント
+//   ＋ plan モード中なら「plan on」、目標（goal）機能が有効なら「goal on 3/20」などのバッジ。
+// - 権限モードは「ツール実行前にユーザー確認をするか」を決める設定（default / acceptEdits / yolo / auto / dontAsk）。
 import type React from 'react';
 import { useContext, useEffect, useState } from 'react';
 import { useThemeRevision } from '../hooks/useThemeRevision.js';
@@ -54,11 +59,15 @@ export const PermissionModeIndicator: React.FC<
   const config = useContext(ConfigContext);
   const cycleHint = formatCommand(Command.CYCLE_PERMISSION_MODE);
 
+  // 【補足】テーマ変更時に再描画させるためだけに呼ぶフック。戻り値は使わない。
   useThemeRevision();
   const color = permissionModeColor(permissionMode);
   const textColor = color.startsWith('#') ? color : resolveThemeColor(color);
   const textContent = getLocalizedPermissionModeTitle(permissionMode, i18n.get);
 
+  // 【補足】targetMode は「ショートカットを押すと次に切り替わるモード」。ヒント文に表示するためだけに計算する。
+  // yolo（確認なしで全実行）が設定で禁止されている場合は acceptEdits の次を auto に飛ばす。
+  // 信頼されていないフォルダ（untrusted folder）では切り替えヒントの代わりにその旨を表示する。
   let subText = '';
   let targetMode: PermissionMode;
   const yoloDisabled = config?.isYoloModeDisabled() ?? false;
@@ -103,8 +112,13 @@ export const PermissionModeIndicator: React.FC<
   // 所有する目標のバッジは、実行中でも一時停止中でも、ユーザーが解除するか目標が完了するまで表示する。
   // 描画時に状態の管理元である GoalManager から値を読む。
   // イベントは再描画を促すだけなので、取り逃がしたイベントの古い値に依存しない。
+  // 【補足】`const [, setX]` は分割代入で 1 つ目（値）を捨てて setter だけ受け取る書き方。
+  // 数値自体に意味はなく、増やすことで再描画を起こすための「バージョン番号」として使う。
   const [, setIndicatorVersion] = useState(0);
 
+  // 【補足】useEffect の return で返す関数は後片付け（cleanup）。コンポーネント破棄時や config 変更時に
+  // イベント購読を解除し、メモリリークや破棄後の setState を防ぐ。
+  // TrustChanged は自セッションの ID と一致するときだけ再描画する。
   useEffect(() => {
     const bump = () => setIndicatorVersion((v) => v + 1);
     const onTrustChanged = ({ sessionId }: TrustChangedPayload) => {
@@ -147,6 +161,7 @@ export const PermissionModeIndicator: React.FC<
   // 「goal on 3/20」のように、バッジの横にターンの進捗を表示する。
   // ターンが進むたびに最新値を表示できるよう、バッジと同じく描画時に読み取る。
   const badgeGoal = goalBadge ? goalManager?.getGoal() : null;
+  // 【補足】例: turnsUsed=3, maxTurns=20 → " 3/20"、上限なし → " 3/unlimited"、maxTurns 未設定 → " 3"。
   const goalTurns = badgeGoal
     ? ` ${badgeGoal.turnsUsed}${badgeGoal.maxTurns ? `/${isUnlimitedGoalTurns(badgeGoal.maxTurns) ? 'unlimited' : badgeGoal.maxTurns}` : ''}`
     : '';

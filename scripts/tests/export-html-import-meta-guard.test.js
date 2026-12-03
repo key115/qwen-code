@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: エクスポート用 HTML 文書のビルド（packages/web-templates/src/export-html/build.mjs）が
+// 使う「import.meta ガード」（同ディレクトリの import-meta-guard.mjs）を検証する。
+// 背景: エクスポート文書は単体 HTML に埋め込むため esbuild の format:'iife' でバンドルされ、
+// そのとき import.meta は空オブジェクト {} に置き換えられる。import.meta.url などを読むコードが紛れ込むと
+// 出力文書が実行時に壊れるため、esbuild の警告 'empty-import-meta' を検査してビルドを失敗させている。
+// 前半は findUnexpectedImportMeta() の単体テスト、後半は実際にビルドを走らせる E2E テスト。
+
 import { spawnSync } from 'node:child_process';
 import {
   cpSync,
@@ -41,7 +48,11 @@ const prebuiltTranscript = path.join(
   'transcript.js',
 );
 
+// 【補足】findUnexpectedImportMeta(warnings) は esbuild の警告配列を受け取り、許容できない
+// import.meta 読み取りの位置文字列（"file:line:col"）を配列で返す。空配列ならビルド続行可。
+// 許容されるのは web-shell/dist/transcript.js 内の意図的な読み取り TOLERATED_TRANSCRIPT_IMPORT_META_READS 個（現在 3）だけ。
 describe('findUnexpectedImportMeta', () => {
+  // 【補足】esbuild の警告オブジェクト（id と location）を簡単に作るためのヘルパー。
   const at = (file, line = 1, column = 1) => ({
     id: 'empty-import-meta',
     location: { file, line, column },
@@ -55,6 +66,8 @@ describe('findUnexpectedImportMeta', () => {
     expect(findUnexpectedImportMeta(warnings)).toEqual([]);
   });
 
+  // 【補足】ファイル単位の許可リストだけでは、同じバンドルに 4 個目の読み取りが増えても気付けない。
+  // 個数の上限で検出できることを確認する。
   it('flags a fourth read arriving through the same bundle', () => {
     const warnings = Array.from(
       { length: TOLERATED_TRANSCRIPT_IMPORT_META_READS + 1 },
@@ -90,6 +103,13 @@ describe('findUnexpectedImportMeta', () => {
 // The e2e half drives the real build. build.mjs rm -rf's its dist/ up front
 // and only recreates it on success, so a probe-induced throw leaves the tree
 // empty — snapshot and restore it, or every passing run poisons the worktree.
+//
+// 日本語
+// 後半の E2E 部分は実際のビルドを動かす。build.mjs は最初に dist/ を rm -rf し、成功したときだけ
+// 作り直すため、プローブ（わざと仕込んだ import.meta 読み取り）でビルドが失敗すると dist/ が空のまま残る。
+// そのため dist/ をスナップショットして復元する。そうしないと、テストが「成功」するたびに
+// 作業ツリー（worktree）が壊れた状態になってしまう。
+// 【補足】transcript.js（web-shell のビルド成果物）が無い環境では E2E を丸ごとスキップする（describe.skipIf）。
 const hasPrebuiltTranscript = existsSync(prebuiltTranscript);
 const distSnapshot = hasPrebuiltTranscript
   ? mkdtempSync(path.join(tmpdir(), 'export-html-dist-'))
@@ -116,6 +136,8 @@ afterEach(() => {
 describe.skipIf(!hasPrebuiltTranscript)(
   'export-html import.meta guard (end-to-end)',
   () => {
+    // 【補足】対象ファイル末尾に 1 行（プローブ）を追記した状態でビルドを子プロセスとして実行し、結果を返す。
+    // finally で必ず元の内容と dist/ を復元するので、テストが失敗してもソースは汚れない。
     function runBuildWithProbe(targetFile, probeLine) {
       const original = readFileSync(targetFile, 'utf8');
       writeFileSync(targetFile, `${original}\n${probeLine}\n`);
@@ -141,6 +163,7 @@ describe.skipIf(!hasPrebuiltTranscript)(
       expect(result.status).not.toBe(0);
       expect(output).toContain('unexpected import.meta use');
       // The failing build must not leave the release-gated artifact wiped.
+      // ビルドが失敗しても、リリース判定に使われる成果物が消えたままになってはいけない。
       expect(
         existsSync(path.join(exportDist, 'export-transcript-document.js')),
       ).toBe(true);

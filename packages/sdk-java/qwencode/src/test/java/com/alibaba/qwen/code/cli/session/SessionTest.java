@@ -52,18 +52,30 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: Java SDK の Session（Qwen Code CLI プロセスとの 1 つの会話セッション）のテスト。
+// 2 種類のテストが混在している:
+//   - @Tag("integration") 付き: 実際に CLI を起動してプロンプト送信・権限モード変更・モデル切替・中断を行う結合テスト
+//     （CLI のインストールとモデル接続が必要。結果はログ出力で目視確認する形で、assert はほぼ無い）
+//   - タグなし: 偽のトランスポート（TestTransport / FakeTransport）で CLI を置き換えた単体テスト。
+//     利用不可状態での例外、初期化失敗時の例外の包み方、control_response の subtype 判定とログ警告などを検証する
+// 本体の実装は src/main/java/.../session/Session.java（sendPrompt()、getControlResponseSubtype() など）。
 class SessionTest {
 
     private static final Logger log = LoggerFactory.getLogger(SessionTest.class);
+    // 【補足】初期化要求への偽の応答 JSON。INIT_RESPONSE は TestTransport 用、INITIALIZE_RESPONSE は FakeTransport 用
+    // （request_id や session_id を含む、より本物に近い形）。
     private static final String INIT_RESPONSE = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\","
             + "\"response\":{\"subtype\":\"initialize\",\"capabilities\":{}}}}";
     private static final String INITIALIZE_RESPONSE
             = "{\"type\":\"control_response\",\"response\":{\"request_id\":\"init\",\"subtype\":\"success\","
             + "\"response\":{\"subtype\":\"initialize\",\"session_id\":\"session-test\"}}}";
 
+    // 【補足】JUnit 5 がテストごとに一時ディレクトリを作って注入し、終了後に削除する。
     @TempDir
     Path tempDir;
 
+    // 【補足】部分メッセージ（ストリーミング途中の断片）を受け取る設定でプロンプトを送り、テキスト・思考・ツール使用・
+    // ツール結果・トークン使用量の各コールバックが呼ばれることをログで確認する。ツール実行の許可は常に allow。
     @Test
     @Tag("integration")
     void partialSendPromptSuccessfully() throws SessionControlException, SessionSendPromptException {
@@ -101,6 +113,8 @@ class SessionTest {
         }.setDefaultPermissionOperation(Operation.allow)));
     }
 
+    // 【補足】権限モード（YOLO / PLAN / AUTO_EDIT）を切り替えながらファイル操作を依頼し、
+    // 各モードで setPermissionMode が成功するか・動作がどう変わるかをログで確認する。
     @Test
     @Tag("integration")
     void setPermissionModeSuccessfully() throws SessionControlException, SessionSendPromptException {
@@ -124,6 +138,7 @@ class SessionTest {
         session.close();
     }
 
+    // 【補足】同じセッション内でモデルを 3 回切り替え、それぞれでプロンプトが処理できることをログで確認する。
     @Test
     @Tag("integration")
     void sendPromptAndSetModelSuccessfully() throws SessionControlException, SessionSendPromptException {
@@ -150,6 +165,8 @@ class SessionTest {
         session.close();
     }
 
+    // 【補足】アシスタントのメッセージを受け取るたびに interrupt()（中断）し、continueSession() で再開して
+    // 次のプロンプトを送れることを確認する。イベント処理の既定タイムアウトは 90 秒に延ばしている。
     @Test
     @Tag("integration")
     void sendPromptAndInterruptContinueSuccessfully() throws SessionControlException, SessionSendPromptException {
@@ -206,6 +223,8 @@ class SessionTest {
         log.info("{}  {}", line, StringUtils.repeat("=", 300));
     }
 
+    // 【補足】トランスポートが利用不可（CLI プロセスが終了した等）になった後は、sendPrompt / interrupt / setModel /
+    // setPermissionMode がすべて SessionControlException になることを確認する（Session.checkAvailable() の検証）。
     @Test
     void unavailableSessionOperationsThrowSessionControlException() throws SessionControlException {
         TestTransport transport = new TestTransport();
@@ -220,6 +239,7 @@ class SessionTest {
         assertThrows(SessionControlException.class, () -> session.setPermissionMode(PermissionMode.DEFAULT));
     }
 
+    // 【補足】最初から利用不可のトランスポートでは、Session の生成自体が失敗すること。
     @Test
     void unavailableTransportConstructorThrowsSessionControlException() {
         TestTransport transport = new TestTransport();
@@ -228,6 +248,7 @@ class SessionTest {
         assertThrows(SessionControlException.class, () -> new Session(transport));
     }
 
+    // 【補足】初期化要求の送受信で IOException が起きた場合、SessionControlException に包んで投げること。
     @Test
     void initializationFailureThrowsSessionControlException() {
         TestTransport transport = new TestTransport();
@@ -236,6 +257,8 @@ class SessionTest {
         assertThrows(SessionControlException.class, () -> new Session(transport));
     }
 
+    // 【補足】QwenCodeCli.newSession() で、存在しない実行ファイルを指定してプロセス起動に失敗した場合、
+    // "initialized ProcessTransport error!" で始まる RuntimeException（原因は IOException）になること。
     @Test
     void newSessionWrapsCreationFailuresInRuntimeException() {
         RuntimeException failure = assertThrows(RuntimeException.class,
@@ -246,6 +269,9 @@ class SessionTest {
         assertInstanceOf(IOException.class, failure.getCause());
     }
 
+    // 【補足】プロセス起動は成功するが初期化に失敗する場合（1 行読んで何も返さず終了するシェルスクリプトを CLI の代わりに使う）、
+    // "initialized Session error!" で始まる RuntimeException（原因は SessionControlException）になること。
+    // シェルスクリプトを使うため Windows では無効化している。
     @Test
     @DisabledOnOs(OS.WINDOWS)
     void newSessionWrapsInitializationFailuresInRuntimeException() throws IOException {
@@ -261,6 +287,13 @@ class SessionTest {
         assertInstanceOf(SessionControlException.class, failure.getCause());
     }
 
+    // 【補足】以下の一連のテストは、control_response の subtype 判定（Session.getControlResponseSubtype()）と警告ログの検証。
+    // 共通の作り: FakeTransport に「control_response → (assistant) → result → canary（番兵）」の行を流す。
+    // result でターンが終わるはずなので、canary まで処理されていない（処理行数が result までの数）ことで
+    // 「ターンの終わりで正しく止まった」ことを確かめる。ログは ListAppender で捕まえて WARN の有無を調べる。
+    //
+    // 【補足】このテスト: response 内の subtype が error なら警告ログを出しつつ、ターンを中断せず
+    // 後続の assistant と result まで読み切る（drain する）こと。
     @Test
     void sendPromptDrainsTurnWhenControlResponseSubtypeIsNestedError() throws SessionControlException, SessionSendPromptException {
         FakeTransport transport = new FakeTransport(
@@ -297,6 +330,7 @@ class SessionTest {
         assertTrue(hasControlResponseErrorWarning(logAppender, "set model failed"));
     }
 
+    // 【補足】response 内に subtype が無い場合は、トップレベルの subtype（error）を使って判定すること。
     @Test
     void sendPromptUsesTopLevelSubtypeWhenNestedSubtypeIsMissing() throws SessionControlException, SessionSendPromptException {
         FakeTransport transport = new FakeTransport(
@@ -318,6 +352,7 @@ class SessionTest {
         assertTrue(hasControlResponseErrorWarning(logAppender, "set model failed"));
     }
 
+    // 【補足】response オブジェクト自体が無い場合も、トップレベルの subtype で判定すること。
     @Test
     void sendPromptUsesTopLevelSubtypeWhenResponseObjectIsMissing()
             throws SessionControlException, SessionSendPromptException {
@@ -340,6 +375,7 @@ class SessionTest {
         assertTrue(hasControlResponseErrorWarning(logAppender, "set model failed"));
     }
 
+    // 【補足】success の場合は警告を出さず、そのまま result まで処理が続くこと。
     @Test
     void sendPromptContinuesAfterNestedControlResponseSuccess() throws SessionControlException, SessionSendPromptException {
         FakeTransport transport = new FakeTransport(
@@ -375,6 +411,7 @@ class SessionTest {
         assertFalse(hasControlResponseErrorWarning(logAppender, "ok"));
     }
 
+    // 【補足】"error_extra" のように error を含むだけの値では警告しないこと（完全一致で判定している）。
     @Test
     void sendPromptDoesNotWarnWhenControlResponseSubtypeIsNotExactError()
             throws SessionControlException, SessionSendPromptException {
@@ -398,6 +435,7 @@ class SessionTest {
                 hasControlResponseErrorWarning(logAppender, "not an exact error subtype"));
     }
 
+    // 【補足】途中経過（progress）の応答では警告しないこと。
     @Test
     void sendPromptDoesNotWarnWhenControlResponseSubtypeIsProgress()
             throws SessionControlException, SessionSendPromptException {
@@ -420,6 +458,7 @@ class SessionTest {
         assertFalse(hasControlResponseErrorWarning(logAppender, "still working"));
     }
 
+    // 【補足】subtype がどこにも無い応答では警告しないこと。
     @Test
     void sendPromptDoesNotWarnWhenControlResponseSubtypeIsMissing()
             throws SessionControlException, SessionSendPromptException {
@@ -442,6 +481,8 @@ class SessionTest {
         assertFalse(hasControlResponseErrorWarning(logAppender, "no subtype"));
     }
 
+    // 【補足】Session クラスのロガー（Logback）に、ログイベントをメモリ上のリストに溜める ListAppender を付け外しする。
+    // SLF4J のインターフェースから Logback の実装クラスへキャストしている点に注意（テスト用の手法）。
     private static ListAppender<ILoggingEvent> attachSessionLogAppender() {
         ch.qos.logback.classic.Logger sessionLogger = (ch.qos.logback.classic.Logger) LoggerFactory
                 .getLogger(Session.class);
@@ -458,6 +499,7 @@ class SessionTest {
         appender.stop();
     }
 
+    // 【補足】"control_response error" を含み、かつ期待する内容を含む WARN ログがあるかどうか。
     private static boolean hasControlResponseErrorWarning(
             ListAppender<ILoggingEvent> appender, String expectedPayload) {
         return appender.list.stream()
@@ -466,6 +508,8 @@ class SessionTest {
                         && event.getFormattedMessage().contains(expectedPayload));
     }
 
+    // 【補足】CLI が出力する assistant メッセージの JSON を fastjson2 で SDKAssistantMessage に変換できることを確認する
+    // （例外が出ないことの確認のみ。中身はログで目視）。
     @Test
     void testJSON() {
         String json
@@ -478,6 +522,7 @@ class SessionTest {
         log.info("the assistantMessage: {}", assistantMessage);
     }
 
+    // 【補足】利用可否と初期化失敗を外から設定できる偽トランスポート。プロンプト送信時には何も返さない。
     private static final class TestTransport implements Transport {
         private boolean available = true;
         private IOException initializeFailure;
@@ -534,6 +579,8 @@ class SessionTest {
         }
     }
 
+    // 【補足】コンストラクタで渡した行を順にコールバックへ流す偽トランスポート。コールバックが true（ターン終了）を返したら止め、
+    // それまでに処理した行数を数える（getProcessedPromptLineCount()）。
     private static class FakeTransport implements Transport {
         private final String[] promptLines;
         private final AtomicInteger processedPromptLineCount = new AtomicInteger();

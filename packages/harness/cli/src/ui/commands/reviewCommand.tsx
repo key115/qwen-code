@@ -31,12 +31,26 @@ import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { SHORTCUT_HINTS } from '../constants/shortcuts.js';
 import { theme } from '../semantic-colors.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/review`（コードレビュー依頼）の定義。
+// - `/review <指示>` のように引数付きなら、その文字列をそのままモデルへのプロンプトとして送る。
+// - 引数なしなら Ink（ターミナル用 React）製のダイアログを順に出し、レビュー対象
+//   （現在の変更 / ベースブランチとの差分 / 特定コミット / 自由記述）をユーザーに選ばせる。
+// - 選択結果は packages/harness/core/src/commands/review.ts の performReview() に渡され、
+//   レビュー用プロンプトを組み立てた submit_prompt（モデルへ送信する指示）に変換される。
+// 実際の差分取得やレビューはモデル（エージェント）側がツールを使って行う。このファイルは
+// 「何をレビューするか」を決める UI だけを担う。
+
+// 【補足】レビュー対象の種類。TypeScript の文字列リテラルのユニオン型（Java の enum に近いが、
+// 実体はただの文字列）。Exclude<...> は「ユニオンから 'custom' を除いた型」を作る型演算。
+// ReviewModeSelection は「組み込みモード名」か「自由記述指示を持つオブジェクト」のどちらか。
 type ReviewMode = 'current_changes' | 'base_branch' | 'commit' | 'custom';
 type BuiltInReviewMode = Exclude<ReviewMode, 'custom'>;
 type ReviewModeSelection =
   | BuiltInReviewMode
   | { type: 'custom'; instructions: string };
 
+// 【補足】対話的な選択フローの最終結果。type フィールドで種類を判別する
+// 「判別可能ユニオン（discriminated union）」で、switch (result.type) により型が自動で絞り込まれる。
 type InteractiveReviewResult =
   | { type: 'review'; request: ReviewRequest }
   | { type: 'custom'; instructions: string }
@@ -52,10 +66,16 @@ interface CommitOption {
   title: string;
 }
 
+// 【補足】網羅性チェック用ヘルパー。引数型が never なので、switch で全ケースを処理し忘れると
+// コンパイルエラーになる（新しいモードを追加した時の対応漏れを型で検出できる）。
+// 実行時に到達した場合は想定外の状態として例外を投げる。
 function assertUnreachable(value: never): never {
   throw new Error(`Unhandled review command state: ${JSON.stringify(value)}`);
 }
 
+// 【補足】`git branch --format=%(refname:short)` でローカルブランチ名を取得し、名前順に並べる。
+// main（なければ master）があれば先頭に移動し、よく使うベースブランチをすぐ選べるようにしている。
+// git が使えない・リポジトリ外の場合は spawnAsync が reject し、呼び出し側で catch してエラー表示する。
 async function listLocalBranches(cwd: string): Promise<BranchOption[]> {
   const { stdout } = await spawnAsync(
     'git',
@@ -83,6 +103,8 @@ async function listLocalBranches(cwd: string): Promise<BranchOption[]> {
   return names.map((name) => ({ name }));
 }
 
+// 【補足】直近 100 件のコミットを「SHA + NUL 文字(%x00) + 件名」の形式で取得して分解する。
+// 区切りに NUL を使うのは、件名にタブや空白が含まれても確実に分割できるようにするため。
 async function listRecentCommits(cwd: string): Promise<CommitOption[]> {
   const { stdout } = await spawnAsync(
     'git',
@@ -98,6 +120,10 @@ async function listRecentCommits(cwd: string): Promise<CommitOption[]> {
     .filter((commit) => commit.sha.length > 0);
 }
 
+// 【補足】最初に表示するダイアログ（レビュー対象の種類を選ぶラジオボタン）。
+// 「Custom instructions」にカーソルを合わせた時だけ、その項目の下に入力欄（InputField）を表示する。
+// highlightedMode で現在カーソル位置を追跡し、下部のキーヒントも「選択」/「送信」で切り替える。
+// Custom の行で Enter を押すと onSelect ではなく入力欄の内容（空でなければ）を送信する。
 function ReviewModeSelector({
   onSelect,
   onCustomInstructions,
@@ -283,6 +309,10 @@ function CommitSelector({
   );
 }
 
+// 【補足】pickReviewMode / pickBranch / pickCommit は共通パターン:
+// 1. context.ui.setCustomDialog() でダイアログ（React 要素）を画面に表示する。
+// 2. ユーザーが選択 or キャンセルしたコールバック内でダイアログを閉じ（null をセット）、Promise を resolve する。
+// これにより「ダイアログでの選択」を await できる非同期関数として扱える（キャンセル時は null）。
 async function pickReviewMode(
   context: CommandContext,
 ): Promise<ReviewModeSelection | null> {
@@ -348,6 +378,12 @@ async function pickCommit(
   });
 }
 
+// 【補足】対話フロー全体の制御。
+// 1. モード選択 → キャンセルなら cancelled、自由記述なら custom を返す。
+// 2. 作業ディレクトリ（設定の working dir、なければ process.cwd()）を決める。
+// 3. base_branch / commit の場合は git から候補を取得し、2 段目のダイアログで選ばせる。
+// 4. 選択結果を core の ReviewRequest（レビュー対象 target）に変換して返す。
+// git 失敗や候補 0 件は error として返し、action 側でエラーメッセージを表示する。
 async function buildInteractiveReviewRequest(
   context: CommandContext,
 ): Promise<InteractiveReviewResult> {
@@ -429,6 +465,12 @@ async function buildInteractiveReviewRequest(
   }
 }
 
+// 【補足】/review コマンド本体。
+// - bridgeCommandType: リモート制御/ブリッジ経由で呼ばれた場合、引数ありなら 'prompt'
+//   （プロンプト送信のみなので実行可）、引数なしなら 'local-jsx'（TUI ダイアログが必要なので不可）と判定させる。
+// - action の戻り値 submit_prompt は「この内容をモデルに送れ」という指示。isMeta: true は
+//   ユーザーの通常発言ではなくコマンド由来のメタメッセージであることを示す。
+//   自由記述の場合は isUserDecision: true も付け、ユーザー自身が決めた内容であることを伝える。
 export const reviewCommand: SlashCommand = {
   name: 'review',
   description: 'Review code changes and find actionable issues',

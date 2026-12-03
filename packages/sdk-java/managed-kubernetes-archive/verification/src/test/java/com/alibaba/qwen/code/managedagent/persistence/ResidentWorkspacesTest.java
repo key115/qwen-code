@@ -65,6 +65,8 @@ class ResidentWorkspacesTest {
     private final ContextBinding context = new ContextBinding("tenant", "workspace", 1, "storage", ".",
             WorkspaceExecutionProfile.CONTEXT_CONFIG_REF, 1);
 
+    // 【補足】H2 上にスキーマを作り、常駐ワークスペース "workspace" をストレージ "storage" に固定して登録する。
+    // ワークスペース行と OWNER 権限の行も挿入し、公開セッションを作成できる状態にする。
     @BeforeEach
     void setUp() {
         var source = new DriverManagerDataSource("jdbc:h2:mem:resident-" + UUID.randomUUID()
@@ -92,6 +94,9 @@ class ResidentWorkspacesTest {
                 + " VALUES ('tenant', 'workspace', ?, 'OWNER')", ManagedWorkspaceRegistry.actorKey("tenant", "owner"));
     }
 
+    // 【補足】検証内容: 同じ冪等キー（idempotency key）での作成は同じセッションを返し（再実行）、
+    // 別キーでの 2 つ目は、1 つ目が ACTIVE / CLOSING / DELETING の間は拒否されること。1 つ目が CLOSED になれば作成できる。
+    // 公開セッション作成時点では runtime_request_key は未設定（ランタイムにはまだ固定されていない）。
     @Test
     void publicCreationReplaysOneAdmissionAndRejectsAnotherUnfinishedSession() {
         var first = create("first");
@@ -107,6 +112,8 @@ class ResidentWorkspacesTest {
         assertThat(create("second").sessionId()).isNotEqualTo(first.sessionId());
     }
 
+    // 【補足】検証内容: 同じ物理ボリュームを別のワークスペースにも割り当てる設定は IllegalArgumentException になること。
+    // 常駐ワークスペースの要求には isolationKey が付かないこと、別テナントのコンテキストでは見つからないこと。
     @Test
     void fixedPhysicalVolumeCannotBeAssignedToAnotherWorkspace() {
         assertThatThrownBy(() -> new ResidentWorkspaces(List.of(mapping, mapping("other", "alias"))))
@@ -116,6 +123,8 @@ class ResidentWorkspacesTest {
                 WorkspaceExecutionProfile.CONTEXT_CONFIG_REF, 1))).isNull();
     }
 
+    // 【補足】検証内容: 別々のキーで 2 つの公開セッション作成を同時に実行しても、ワークスペースのロックにより
+    // 成功するのは 1 つだけで、もう一方は 409 workspace_busy になること。
     @Test
     void concurrentPublicCreationHasOneWinnerUnderTheWorkspaceLock() throws Exception {
         var start = new java.util.concurrent.CyclicBarrier(2);
@@ -129,6 +138,7 @@ class ResidentWorkspacesTest {
                 + " AND session_kind = 'PUBLIC'", Long.class, "tenant")).isEqualTo(1);
     }
 
+    // 【補足】独立した接続で作成を試み、成功なら true、workspace_busy（409）で拒否されたら false を返す。
     private boolean concurrentCreate(java.util.concurrent.CyclicBarrier start, String key) throws Exception {
         try {
             independentCreate(start, key);
@@ -141,6 +151,8 @@ class ResidentWorkspacesTest {
         }
     }
 
+    // 【補足】検証内容: 別々のストアインスタンス（別プロセスを模擬）が同じ冪等キーで同時に作成しても、
+    // 両方が同じセッション ID を受け取り、公開セッションは 1 件だけになること。
     @Test
     void independentStoresReplayTheSameConcurrentAdmission() throws Exception {
         var start = new java.util.concurrent.CyclicBarrier(2);
@@ -154,6 +166,8 @@ class ResidentWorkspacesTest {
                 + " AND session_kind = 'PUBLIC'", Long.class, "tenant")).isEqualTo(1);
     }
 
+    // 【補足】同じ H2 DB に別の DataSource・ストア・トランザクションで接続し（別サーバーインスタンス相当）、
+    // バリアで足並みをそろえてから公開セッションを作成する。
     private StoreModels.Admission independentCreate(java.util.concurrent.CyclicBarrier start, String key)
             throws Exception {
         var source = new DriverManagerDataSource(
@@ -177,6 +191,10 @@ class ResidentWorkspacesTest {
                 .build()));
     }
 
+    // 【補足】検証内容: ResidentAcceptanceSnapshot（受け入れ検証用に関連テーブルの内容を JSON で取り出すツール）が、
+    // - 各テーブルの行を取得し、暗号化されたプロビジョンシード（provision seed）は sha256 の要約に置き換えて秘密トークンを出さない。
+    // - 何度取っても同じ内容になり、ストレージ予約を変更しない。
+    // - 既存トランザクション内では実行を拒否し、別 DB のトランザクションマネージャーを渡されたら構築時に拒否する。
     @Test
     void ownershipEvidenceUsesTheOriginalSourceAndDoesNotChangeTheReservation() {
         var session = create("snapshot").sessionId();
@@ -203,6 +221,8 @@ class ResidentWorkspacesTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    // 【補足】検証内容: 公開セッションが（誤って）CLOSED にされても、それに紐づくランタイムセッションが未完了なら
+    // 次の公開セッションは作成できないこと。DB の 1 列だけを信用せず、実際のランタイム状態で判断する。
     @Test
     void unfinishedRuntimeSessionBlocksCreationEvenIfThePublicSessionWasClosedIncorrectly() {
         var session = create("original").sessionId();
@@ -212,6 +232,11 @@ class ResidentWorkspacesTest {
         assertThatThrownBy(() -> create("next")).isInstanceOf(RuntimeBrokerException.class);
     }
 
+    // 【補足】検証内容: ランタイムセッションによる実行権限（authority）の claim は排他的で、
+    // - 実行ストレージキーが書き換えられると保持確認（assertHeld）が失敗する。
+    // - 2 つ目のランタイムセッションは claim できない。
+    // - release 後は保持確認が失敗する。
+    // - これらの操作は物理ボリュームの所有者（ストレージ予約）を一切書き換えない。
     @Test
     void runtimeSessionClaimIsExclusiveAndNeverWritesThePhysicalOwner() {
         var session = create("original").sessionId();
@@ -236,6 +261,8 @@ class ResidentWorkspacesTest {
         assertThat(storage.inspect(mapping.registration())).isEqualTo(before);
     }
 
+    // 【補足】検証内容: 別接続がテナントの配置ガード（placement domain のロック）を保持している間でも、
+    // 常駐ワークスペースの claim / assertHeld / release は待たずに完了すること（デッドロックや不要な待ちを避ける設計の確認）。
     @Test
     void residentClaimAndReleaseDoNotWaitForTheTenantPlacementGuard() throws Exception {
         var session = create("guarded").sessionId();
@@ -252,6 +279,7 @@ class ResidentWorkspacesTest {
         assertThatThrownBy(() -> authority.assertHeld(context, record)).isInstanceOf(RuntimeBrokerException.class);
     }
 
+    // 【補足】別接続でテナントの配置ガードをロックした状態で action を実行し、最後にロールバックしてロックを外す。
     private void withTenantGuard(Runnable action) throws Exception {
         try (var holder = jdbc.getDataSource().getConnection()) {
             holder.setAutoCommit(false);
@@ -264,6 +292,8 @@ class ResidentWorkspacesTest {
         }
     }
 
+    // 【補足】検証内容: 元の世代が存在した後で runtime slot が空にされても、findOrCreate は新しい世代（代替ランタイム）を
+    // 作らずに拒否すること。binding は 1 件のまま、ストレージは RESERVED のまま。常駐ワークスペースは元のランタイムしか使わないため。
     @Test
     void aClearedOriginalSlotNeverCreatesAReplacementGeneration() {
         var request = residents.request(context);
@@ -278,6 +308,8 @@ class ResidentWorkspacesTest {
         assertThat(storage.inspect(mapping.registration()).phase()).isEqualTo("RESERVED");
     }
 
+    // 【補足】検証内容: 2 サイクル目以降の予約（revision 3）でも、実行の保持確認とクローズ確認（verifyClosed）は
+    // 最初のリビジョンではなく「現在の正確なリビジョン」を基準にすること。リビジョンが 5 に変わると失敗する。
     @Test
     void executionAndCloseUseTheExactLaterReservationInsteadOfTheFirstRevision() {
         jdbc.update("UPDATE ma_storage_owner SET csi_revision = 2, tenant_id = 'tenant' WHERE storage_kind = 'CSI'");
@@ -301,6 +333,8 @@ class ResidentWorkspacesTest {
                 .isInstanceOf(RuntimeBrokerException.class);
     }
 
+    // 【補足】検証内容: ツール実行の dispatch を claim した後でセッションが CLOSING になり drain が要求された場合、
+    // その dispatch は認可されない（セッションクローズのフェンスを越えられない）こと。binding 自体は READY のまま。
     @Test
     void aPreparedDispatchCannotCrossTheDurableSessionCloseFence() {
         var session = create("original").sessionId();
@@ -320,6 +354,8 @@ class ResidentWorkspacesTest {
         assertThat(bindings.findActive(residents.request(context)).getState()).isEqualTo(RuntimeBindingRecord.State.READY);
     }
 
+    // 【補足】検証内容: 同じセッションに 2 つ目のランタイムコンテキストを受け入れようとすると、行を作る前に拒否されること。
+    // 1 つ目の再受け入れは同じ ID を返し（冪等）、アクティブなランタイムセッションは 1 件のまま。
     @Test
     void secondRuntimeContextIsRefusedBeforeCreatingAnUnsettledRow() {
         var session = create("original").sessionId();
@@ -336,6 +372,9 @@ class ResidentWorkspacesTest {
         assertThat(runtimeSessions.countActiveByBinding(original.getBindingId(), original.getGeneration())).isEqualTo(1);
     }
 
+    // 【補足】検証内容: 論理的なクローズ（closeResidentHarnessSession）は、元のランタイムセッションだけを解放し
+    // （2 回呼んでも release は 1 回）、binding は READY・drain 要求なしに戻り、CSI 予約は保持されること。
+    // その後、次の公開セッションは同じ元の binding を使って作成できる。
     @Test
     void logicalCloseReleasesTheOriginalRuntimeSessionAndKeepsTheCsiReservation() {
         var session = create("original").sessionId();
@@ -363,6 +402,8 @@ class ResidentWorkspacesTest {
         assertThat(bindings.findActive(request).getBindingId()).isEqualTo(original.getBindingId());
     }
 
+    // 【補足】検証内容: releaseOriginal は保存済みの常駐ランタイムセッションだけを解放し、再実行しても
+    // 追加の release を行わず、バージョンも変えないこと（冪等）。binding と予約は変わらない。
     @Test
     void originalCleanupReleasesOnlyTheSavedResidentSessionAndReplaysWithoutAnotherRelease() {
         var session = create("original").sessionId();
@@ -390,6 +431,8 @@ class ResidentWorkspacesTest {
         assertThat(storage.inspect(mapping.registration())).isEqualTo(before);
     }
 
+    // 【補足】検証内容: 存在しないランタイムセッション ID、別のセッション、別の binding、別の世代を指定した releaseOriginal は
+    // すべて拒否され、release も呼ばれず、存在しない ID の墓標（tombstone）行も作られないこと。
     @Test
     void originalResidentCleanupRejectsUnknownAndMismatchedOwnersWithoutCreatingATombstone() {
         var session = create("original").sessionId();
@@ -415,6 +458,8 @@ class ResidentWorkspacesTest {
         assertThat(storage.inspect(mapping.registration())).isEqualTo(before);
     }
 
+    // 【補足】検証内容: ハーネス側が release を確認できなかった（confirmed=false）場合、ランタイムセッションは RELEASING のまま残り、
+    // 次の公開セッションは作成できず、予約と binding も保持されること。不確実なまま次へ進まないための防御。
     @Test
     void unconfirmedOriginalCleanupKeepsTheResidentSessionAndReservationHolding() {
         var session = create("original").sessionId();
@@ -436,6 +481,8 @@ class ResidentWorkspacesTest {
         assertThat(bindings.findActive(original.getRequest()).getVersion()).isEqualTo(original.getVersion());
     }
 
+    // 【補足】検証内容: 解放が不確実な場合、引き継ぎ（次の公開セッション作成）もクローズ完了（verifyClosed）も
+    // どちらも閉じたまま（拒否）になること。
     @Test
     void uncertainReleaseKeepsBothHandoffAndCompletionClosed() {
         var session = create("original").sessionId();
@@ -456,6 +503,7 @@ class ResidentWorkspacesTest {
         assertThat(bindings.findActive(request).getState()).isEqualTo(RuntimeBindingRecord.State.READY);
     }
 
+    // 【補足】owner として公開セッションを作成する（冪等キー key 付き）。
     private StoreModels.Admission create(String key) {
         return transaction.execute(status -> store.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
                 .tenantId("tenant")
@@ -468,12 +516,14 @@ class ResidentWorkspacesTest {
                 .build()));
     }
 
+    // 【補足】稼働中の binding を作る手順: binding 作成 → 操作 claim → CSI 予約 → ダミーのリースと予約情報入りの
+    // リソースハンドルで attestation → 操作解放。予約リビジョンと予約 ID をハンドルに記録する点が重要。
     private RuntimeBindingRecord ready(RuntimeProvisionRequest request) {
         var created = bindings.findOrCreate(request);
         var claimed = bindings.claimOperation(created.getBindingId(), "owner", Duration.ofMinutes(5));
         var reservation = storage.reserve(mapping.registration(), bindings, claimed, UUID.randomUUID().toString());
         var seed = claimed.getProvisionSeed();
-        var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:9"),
+        var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:9"), // 【補足】実際には接続しないダミーのエンドポイント
                 seed.getToken(), seed.getLeaseId(), seed.getEpoch());
         var ready = bindings.compareAndSet(claimed, claimed.withAttestation(lease,
                 new RuntimeResourceHandle("kubernetes-workspace", 1, Map.of("dataFixture", true, "storage",
@@ -483,6 +533,7 @@ class ResidentWorkspacesTest {
         return bindings.findById(ready.getBindingId());
     }
 
+    // 【補足】binding 上にランタイムセッションを作り、ACQUIRING から READY に遷移させて返す。
     private RuntimeSessionRecord active(RuntimeBindingRecord original, String session) {
         var record = runtimeSessions.findOrCreate(new RuntimeSessionRecord(new RuntimeSession(session,
                 UUID.randomUUID().toString(), "bootstrap", original.getRequest().getScope()), original.getBindingId(),
@@ -490,6 +541,9 @@ class ResidentWorkspacesTest {
         return runtimeSessions.compareAndSet(record, record.withState(RuntimeSessionRecord.State.READY, Instant.now()));
     }
 
+    // 【補足】テスト用の RuntimeBrokerService を作る。プロビジョナーとトランスポートは匿名クラスのスタブで、
+    // 新規プロビジョン・物理解放・新規取得・実行・キャンセルなどが呼ばれたら AssertionError で失敗させる。
+    // release だけは回数を数え、confirmed の値（ハーネスが解放を確認できたか）を返す。
     private RuntimeBrokerService broker(RuntimeBindingRecord original, AtomicInteger releases, boolean confirmed) {
         var provider = new RuntimeProvisioner() {
             @Override public CompletionStage<RuntimeLease> provision(RuntimeProvisionRequest request) { throw new AssertionError("No replacement"); }
@@ -514,6 +568,7 @@ class ResidentWorkspacesTest {
                 transport, bindings, runtimeSessions, executions, "closing", Duration.ofSeconds(30), Duration.ofSeconds(30));
     }
 
+    // 【補足】指定ワークスペース・ストレージ ID の常駐ワークスペース設定を作る（物理ボリューム情報は共通）。
     private static ResidentWorkspace mapping(String workspace, String storage) {
         return new ResidentWorkspace(workspace, 1, new WorkspaceCsiRegistration("tenant", storage, "cluster", "resident",
                 "claim", "pvc-uid", "volume", "pv-uid", "diskplugin.csi.alibabacloud.com", "handle", "backend",

@@ -6,6 +6,14 @@
 //! すべて終了させる。Windows は閉じた時点で全プロセスを終了させる Job Object を使い、
 //! Unix はテストが所有する子ごとに独立したプロセスグループを作り、明示的に終了させる。
 
+// 【補足】このファイルの役割: テストが起動したプロセスを「必ず」片付けるための仕組み。
+// cua-driver のテストはドライバー本体・デーモン・テスト用 GUI アプリなど多数のプロセスを起動する。
+// テストが panic（Java の例外による異常終了に近い）しても後始末されるよう、Rust の Drop
+// （スコープを抜けると自動で呼ばれるデストラクタ）で kill する。
+// 主な利用元: raw.rs / mcp.rs / daemon.rs / cli.rs / sentinel.rs（同じ testkit クレート内）。
+// これが無いと、失敗したテストのプロセスが残り続けて次のテストのウィンドウ操作を妨げたり、
+// CI のジョブが終わらなくなったりする。
+
 use std::process::{Child, Command};
 use std::time::Duration;
 
@@ -69,6 +77,13 @@ impl Default for ChildReaper {
     }
 }
 
+// 【補足】破棄時の処理順:
+//   1. track_pid で登録した外部 PID のツリーを kill する
+//   2. 自分で起動した子ごとに、Unix ではプロセスグループごと SIGKILL し、
+//      さらに個別に kill → wait（ゾンビプロセスを残さないための回収）する
+//   3. 最後に 250ms 待つ。OS がウィンドウやソケットを解放し終える前に次のテストが
+//      始まって衝突するのを避けるための猶予【推測】
+// エラーは `let _ =` で意図的に無視している（既に終了済みのプロセスでも失敗扱いにしないため）。
 impl Drop for ChildReaper {
     fn drop(&mut self) {
         for &pid in &self.pids {
@@ -93,6 +108,9 @@ impl Drop for ChildReaper {
 /// テストプロセスの終了後に残らないようにする。他のプラットフォームでは
 /// 通常どおり起動し、[`ChildReaper`] の破棄時に終了させる。
 pub fn spawn_in_job(cmd: &mut Command) -> std::io::Result<Child> {
+    // 【補足】process_group(0) は「子を新しいプロセスグループのリーダーにする」指定。
+    // こうしておくと、子がさらに起動した孫プロセスも同じグループに入るので、
+    // Drop 時にグループ単位でまとめて kill できる。
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -120,12 +138,18 @@ fn process_group_kill(pid: u32) {
     }
 }
 
+// 【補足】kill に渡す「負の PID」（= プロセスグループ指定）を安全に作る。
+// pid が 0 や 1 だと -0 / -1 になり、kill(-1) は「権限のある全プロセス」を意味してしまう。
+// そのような危険な値は None にして kill しない（下の tests モジュールがこれを検証している）。
 #[cfg(unix)]
 fn process_group_target(pid: u32) -> Option<i32> {
     let pid = i32::try_from(pid).ok()?;
     (pid > 1).then_some(-pid)
 }
 
+// 【補足】tree_kill: PID とその子孫をまとめて強制終了する。Windows は taskkill /T（ツリー）/F（強制）、
+// それ以外は kill -9（こちらは単一プロセスのみで、子孫はプロセスグループ kill 側で処理する）。
+// 失敗しても結果は無視する（既に終了していることが多いため）。
 #[cfg(target_os = "windows")]
 fn tree_kill(pid: u32) {
     use std::process::Stdio;
@@ -146,6 +170,10 @@ fn tree_kill(pid: u32) {
         .status();
 }
 
+// 【補足】Windows 専用の Job Object 操作。Job Object は複数プロセスを束ねる OS の仕組みで、
+// KILL_ON_JOB_CLOSE を付けると「ジョブのハンドルが閉じられた（= テストプロセスが終了した）瞬間に
+// 所属プロセスを全部終了」してくれる。テストプロセスがクラッシュして Drop が走らなくても
+// 子が残らない、という最後の安全網になる。
 #[cfg(target_os = "windows")]
 mod win {
     use core::ffi::c_void;
@@ -216,6 +244,9 @@ mod win {
     }
 }
 
+// 【補足】単体テスト: process_group_target が 0/1/範囲外の PID で None を返し、
+// 「全プロセスを kill」する値を絶対に作らないことを確認する（誤って開発機の全プロセスを
+// 落とす事故を防ぐ重要な境界条件）。
 #[cfg(all(test, unix))]
 mod tests {
     use super::process_group_target;

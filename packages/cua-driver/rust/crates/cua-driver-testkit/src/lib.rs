@@ -68,6 +68,12 @@
 //! `CUA_TEST_APPS_ROOT`、`CUA_TEST_WORKSPACE_ROOT` で場所を指定できる。
 //! これらはテスト専用であり、配布されるドライバーが読み取ることはない。
 
+// 【補足】このファイルの役割: クレート cua-driver-testkit のエントリーポイント（Java でいう
+// パッケージの公開 API をまとめる場所）。`mod x;` はサブモジュール x.rs を読み込む宣言で、
+// `pub mod` はモジュールごと外部に公開、`mod` だけなら非公開。
+// 非公開モジュールの中身は下の `pub use` で必要な型・関数だけを再公開している
+// （利用側は `cua_driver_testkit::McpDriver` のように短いパスで使える）。
+// 主な利用者は `crates/cua-driver/tests/` 配下の統合テスト・E2E テスト（dev-dependency として参照）。
 pub mod ax;
 mod browser_fixture;
 mod cli;
@@ -101,4 +107,5 @@ use std::time::Duration;
 ///
 /// 個々のツール呼び出しに設ける厳格な時間上限。ドライバーが応答し
 /// なくなっても無期限に待たず、問題の呼び出しを早期に失敗として報告する。
+// 【補足】mcp.rs の call_raw() / initialize() などで recv_timeout の上限として使われる。
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(25);

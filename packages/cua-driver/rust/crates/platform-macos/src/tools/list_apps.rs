@@ -5,10 +5,18 @@ use cua_driver_core::{
 };
 use serde_json::Value;
 
+// 【補足】このファイルの役割: MCP ツール `list_apps` の実装（macOS 版）。
+// 実行中のアプリと、/Applications 等にインストール済みだが未起動のアプリを 1 つの配列にまとめて返す。
+// 実際の列挙・整形ロジックは apps/mod.rs の list_all_apps() / format_app_list() にあり、
+// このファイルは「ツール定義（LLM 向け説明・入力スキーマ）」と「呼び出しの橋渡し」だけを担う。
+// 登録: tools/mod.rs で ToolRegistry に登録される。
 pub struct ListAppsTool;
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+// 【補足】ツール定義を OnceLock で 1 度だけ生成する。description は LLM が読む説明文で、
+// 「ウィンドウ単位の情報は list_windows」「起動だけなら launch_app を直接」と使い分けを誘導している。
+// read_only / idempotent = true は「副作用がなく何度呼んでも同じ」ことを示すヒント（権限判定などで参照される）。
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "list_apps".into(),
@@ -57,6 +65,9 @@ impl Tool for ListAppsTool {
             .get("running_only")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // 【補足】アプリ一覧の取得はディレクトリ走査や macOS API 呼び出しを含みブロックするため、
+        // spawn_blocking で tokio のワーカースレッド外で実行する。スレッドがパニックした場合は
+        // `unwrap_or_default()` で空配列にフォールバックする（エラーにはしない）。
         let apps = tokio::task::spawn_blocking(move || {
             let mut apps = crate::apps::list_all_apps();
             if running_only {
@@ -84,6 +95,8 @@ impl Tool for ListAppsTool {
                 "launch_path": a.launch_path,
                 "kind": a.kind,
                 "last_used": a.last_used,
+                // 【補足】windows は常に空配列。形だけ他プラットフォーム版と揃えており、
+                // ウィンドウ情報が必要なら list_windows を呼ぶ設計【推測】。
                 "windows": Vec::<serde_json::Value>::new(),
             })).collect::<Vec<_>>()
         });

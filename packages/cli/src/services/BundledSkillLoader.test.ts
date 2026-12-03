@@ -418,7 +418,7 @@ describe('BundledSkillLoader', () => {
     });
 
     it('does not grant when the bundled skill declares no allowedTools', async () => {
-      const skill = makeSkill(); // no allowedTools （allowedTools 未指定）
+      const skill = makeSkill(); // no allowedTools （allowedTools を指定しない）
       mockSkillManager.listSkills.mockResolvedValue([skill]);
 
       const loader = new BundledSkillLoader(mockConfig);

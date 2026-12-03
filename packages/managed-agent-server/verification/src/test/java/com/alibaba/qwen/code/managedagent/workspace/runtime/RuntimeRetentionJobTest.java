@@ -26,7 +26,19 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: RuntimeRetentionJob（古いランタイム関連レコードを少しずつ DB から削除する保持期間
+// retention 掃除ジョブ）の単体テスト。検証する性質は 2 つ:
+//   1. 途中で失敗しても再開位置（cursor）を失わず、次の実行で同じ位置から再試行する。
+//   2. 掃除が DB 待ちで詰まっても、専用スケジューラ（スレッド 1 本）の中で止まるだけで、
+//      Spring の既定スケジューラや復旧用スケジューラ（runtimeRecoveryScheduler）の定期処理を巻き込まない。
+// 既定設定: 保持期間 maxAge=30 日、batchSize=100（ManagedAgentProperties の既定値）。
 class RuntimeRetentionJobTest {
+    // 【補足】手順:
+    //   1. runOnce() → cursor=null で 1 ページ目（page）を取得し、cursor を保存
+    //   2. tick() → cursor から続きを読もうとして例外。tick() は例外を握りつぶしてログだけ出す
+    //   3. runOnce() → 同じ cursor で再試行して成功（end。cursor は null に戻る）
+    //   4. runOnce() → 先頭（null）からまた 1 ページ目
+    // 失敗時に cursor を進めたり null に戻したりしないことを、sweep の呼び出し回数で確認する。
     @Test
     void failureKeepsTheContinuationAndNextTickRetriesIt() {
         var retention = mock(JdbcRuntimeRetention.class);
@@ -46,6 +58,11 @@ class RuntimeRetentionJobTest {
         verify(retention, times(2)).sweep(Duration.ofDays(30), 100, null);
     }
 
+    // 【補足】実際の Spring コンテキストを最小構成で組み立て、@Scheduled を本当に動かすテスト。
+    // sweep() のモックは release ラッチが外れるまで待ち続ける（＝DB が詰まった状況の再現）。
+    // その間に Probe の ordinary()（既定 taskScheduler）と recovery()（runtimeRecoveryScheduler）が
+    // 実行されれば、掃除ジョブが専用スケジューラに隔離されていると言える。
+    // CountDownLatch は Java の同期用カウンタで、await() はカウントが 0 になるかタイムアウトまで待つ。
     @Test
     void blockedRetentionDoesNotStallRecoveryOrDefaultScheduledWork() throws Exception {
         var entered = new CountDownLatch(1);
@@ -79,10 +96,13 @@ class RuntimeRetentionJobTest {
         }
     }
 
+    // 【補足】@Scheduled メソッドを有効化するためだけの最小設定クラス。
     @Configuration(proxyBeanMethods = false)
     @EnableScheduling
     static class Scheduling { }
 
+    // 【補足】各スケジューラが動いているかを調べる観測用 Bean。掃除ジョブが詰まった（entered が 0 になった）
+    // 後に呼ばれたときだけ、対応するラッチを下げる。
     static class Probe {
         private final CountDownLatch entered;
         private final CountDownLatch ordinary;

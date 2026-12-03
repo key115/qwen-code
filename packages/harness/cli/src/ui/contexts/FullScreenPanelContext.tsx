@@ -15,6 +15,14 @@ import {
 } from 'react';
 import type { ReactNode } from 'react';
 
+// 【補足】このファイルの役割: 画面全体を占有する「全画面パネル」（デバッグコンソール、差分ビューアなど）を
+// 1 つだけ開いておくための状態と操作を Context で提供する。
+// Provider は ui/AppContainer.tsx で配置され、onDialogChange で既存の UIState.fullScreenDialog と同期する。
+// 主な利用箇所: hooks/slashCommandProcessor.ts が useFullScreenPanel() の actions を使い、
+// スラッシュコマンドの結果としてパネルを開く。
+// 設計: パネルは ID で識別し、事前に register() で登録しておくか、open() 時にコンポーネントを直接渡す。
+// 同時に開けるのは 1 枚だけで、別のパネルを open() すると置き換わる。
+
 /**
  * A registered full-screen panel definition.
  * Panels can be opened/closed/toggled by their unique ID.
@@ -74,6 +82,8 @@ export interface FullScreenPanelContextValue {
 const FullScreenPanelContext =
   createContext<FullScreenPanelContextValue | null>(null);
 
+// 【補足】Provider が無い場合に返す「何もしない」実装（Null Object パターン）。
+// 呼び出し側が毎回 null チェックをしなくて済むようにするためのもの。
 const noopActions: FullScreenPanelActions = {
   open: () => {},
   close: () => {},
@@ -114,8 +124,12 @@ export const FullScreenPanelProvider: React.FC<
   const [activeComponent, setActiveComponent] = useState<ReactNode | null>(
     null,
   );
+  // 【補足】登録済みパネルの表。useState に関数を渡すと初回描画時だけ実行される（遅延初期化）。
+  // setter を受け取らず Map 自体を直接変更しているので、登録・解除しても再描画は起きない（表示中パネルの変化だけが描画に影響するため）。
   const [registry] = useState<Map<string, FullScreenPanelDef>>(() => new Map());
 
+  // 【補足】ID とコンポーネントを同時に更新し、外部（onDialogChange）にも通知する共通処理。
+  // `onDialogChange?.(component)` はオプショナルチェーンによる呼び出しで、関数が渡されていなければ何もしない。
   const setPanel = useCallback(
     (id: string | null, component: ReactNode | null) => {
       setActivePanelId(id);
@@ -127,6 +141,7 @@ export const FullScreenPanelProvider: React.FC<
 
   const open = useCallback(
     (id: string, component?: ReactNode) => {
+      // 【補足】直接渡されたコンポーネントを優先し、無ければ登録済みの定義から探す。どちらも無ければ何もしない。
       const resolved = component ?? registry.get(id)?.component ?? null;
       if (resolved) {
         setPanel(id, resolved);
@@ -137,6 +152,8 @@ export const FullScreenPanelProvider: React.FC<
 
   const close = useCallback(
     (id?: string) => {
+      // 【補足】ID 省略時は現在のパネルを閉じる。ID 指定時は、それが今開いているパネルのときだけ閉じる
+      // （別のパネルに置き換わった後に古いパネルの close が来ても、新しいパネルを閉じないため）。
       if (!id || id === activePanelId) {
         setPanel(null, null);
       }
@@ -179,6 +196,8 @@ export const FullScreenPanelProvider: React.FC<
     [activePanelId],
   );
 
+  // 【補足】state / actions / value を useMemo でまとめ、中身が変わらない限り同じオブジェクトを渡す。
+  // Context の value が毎回新しいオブジェクトだと、それを読む全コンポーネントが不要に再描画されるため。
   const state: FullScreenPanelState = useMemo(
     () => ({ activePanelId, activeComponent }),
     [activePanelId, activeComponent],

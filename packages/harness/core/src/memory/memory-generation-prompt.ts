@@ -11,6 +11,19 @@
  * Storage procedures belong in the background extraction directive, not in
  * the main agent or subagent system prompt. This preserves the SDK default
  * storage contract for custom roots without exposing it to the main agent.
+ *
+ * 日本語
+ * SDK の既定のメモリ生成（memory-generation）指示文を組み立てる。
+ *
+ * メモリの保存手順は、メインエージェントやサブエージェントのシステムプロンプトではなく、
+ * バックグラウンドでの抽出（extraction）用の指示に置く。これにより、カスタムのルートに対する
+ * SDK 既定の保存契約を保ちつつ、メインエージェントにはそれを見せずに済む。
+ *
+ * 【補足】このファイルの役割: auto-memory-prompt.ts が「メモリの読み方」を教えるのに対し、
+ * こちらは「メモリの書き方」（フロントマター形式・MEMORY.md への索引追加・保存すべきでないもの・
+ * USER/PROJECT スコープの振り分け）を教える長いプロンプトを作る。
+ * 公開 API は loadAutoMemoryGenerationPromptForRoots() のみで、パッケージの index.ts から
+ * SDK 利用者向けにエクスポートされる。
  */
 
 import { EXPLICIT_MEMORY_TYPES_SECTION } from './memory-types.js';
@@ -22,9 +35,11 @@ import {
 
 // ---------------------------------------------------------------------------
 // Constants
+// （定数。以下の文字列配列はモデルに渡すプロンプト本文そのもの）
 // ---------------------------------------------------------------------------
 
 const ENTRYPOINT_NAME = 'MEMORY.md';
+// 【補足】MEMORY.md（索引）の最大行数。索引はコンテキストに読み込まれるため、肥大化を防ぐ。
 const MAX_ENTRYPOINT_LINES = 200;
 
 const AUTO_MEMORY_DISPLAY_NAME = 'auto memory';
@@ -35,6 +50,8 @@ const MAIN_SESSION_WRITE_POLICY: readonly string[] = [
   '',
 ];
 
+// 【補足】メモリファイルの書式例。YAML フロントマター（`---` で囲んだメタデータ）に
+// name / description / metadata.type を書き、本文を続ける。`{{...}}` はモデルが埋める箇所。
 const MEMORY_FRONTMATTER_EXAMPLE: readonly string[] = [
   '```markdown',
   '---',
@@ -48,6 +65,8 @@ const MEMORY_FRONTMATTER_EXAMPLE: readonly string[] = [
   '```',
 ];
 
+// 【補足】保存してはいけないもの（コードから読み取れること、git 履歴、作業中の一時情報など）。
+// ユーザーが明示的に頼んでも適用する点が重要で、メモリがノイズで埋まるのを防ぐ。
 const WHAT_NOT_TO_SAVE_SECTION: readonly string[] = [
   '## What NOT to save in memory',
   '',
@@ -67,6 +86,7 @@ const WHEN_TO_ACCESS_LINES: readonly string[] = [
   '- If the user says to *ignore* or *not use* memory: Do not apply remembered facts, cite, compare against, or mention memory content.',
 ];
 
+// 【補足】`...WHEN_TO_ACCESS_LINES` はスプレッド構文で、配列の要素を展開して連結する。
 const WHEN_TO_ACCESS_SECTION: readonly string[] = [
   ...WHEN_TO_ACCESS_LINES,
   '- Memory records can become stale over time. Use memory as context for what was true at a given point in time. Before answering the user or building assumptions based solely on information in memory records, verify that the memory is still correct and up-to-date by reading the current state of the files or resources. If a recalled memory conflicts with current information, trust what you observe now.',
@@ -97,6 +117,14 @@ const MEMORY_AND_PERSISTENCE_SECTION: readonly string[] = [
  * Routing guidance for the USER vs PROJECT scope decision, rendered only when
  * native roots are used. Mirrors the memory-design doc §2: two types are
  * pinned to a scope, two float by cross-project applicability.
+ *
+ * 日本語
+ * USER スコープと PROJECT スコープのどちらに保存するかの振り分けガイダンス。ネイティブの
+ * ルートを使うときだけ出力する。メモリ設計ドキュメント §2 に対応しており、4 種類のうち
+ * 2 種類（user / project）はスコープが固定、残り 2 種類（feedback / reference）は
+ * 「プロジェクトをまたいで当てはまるか」で決まる。
+ * 【補足】ルートが 1 つだけ（片方のスコープが無効）の場合は、有効なスコープだけを説明し、
+ * 無効なスコープ向けの type は保存しないよう指示する。
  */
 function buildScopeRoutingLines(roots: readonly MemoryPromptRoot[]): string[] {
   if (roots.length === 1) {
@@ -140,6 +168,9 @@ function buildScopeRoutingLines(roots: readonly MemoryPromptRoot[]): string[] {
 
 /**
  * Resolve native scope paths for generation routing.
+ *
+ * 日本語
+ * 生成時の振り分けのために、ネイティブスコープ（user / project）のディレクトリパスを解決する。
  */
 function resolveScopeDirs(roots: readonly MemoryPromptRoot[]): {
   userDir: string | undefined;
@@ -151,6 +182,8 @@ function resolveScopeDirs(roots: readonly MemoryPromptRoot[]): {
   };
 }
 
+// 【補足】以下 3 つのヘルパーは auto-memory-prompt.ts にある同名関数とほぼ同じ内容
+// （ファイル間の依存を増やさないため複製していると【推測】）。
 function hasExplicitRootContract(roots: readonly MemoryPromptRoot[]): boolean {
   return roots.some(
     (root) => root.access !== undefined || root.indexFile !== undefined,
@@ -178,6 +211,9 @@ function buildExplicitRootLocationLines(
   ];
 }
 
+// 【補足】明示契約のあるルートで「書き込み可能なディレクトリの索引にポインタ行を追加せよ」
+// という手順を作る。stepLabel=true なら「**Step 2**」として手順番号付きで出す。
+// 書き込み可能なルートが無ければ空配列（手順自体を出さない）。
 function buildExplicitIndexWriteLines(
   roots: readonly MemoryPromptRoot[],
   stepLabel = false,
@@ -197,6 +233,15 @@ function buildExplicitIndexWriteLines(
 
 /**
  * Builds the SDK default background extraction directive for prepared roots.
+ *
+ * 日本語
+ * 準備済みのルートに対する、SDK 既定のバックグラウンド抽出用指示文を組み立てる。
+ * 【補足】出力の構成:
+ *   1. 見出しと書き込み方針・ディレクトリの場所
+ *   2. メモリの種類（memory-types.ts）と保存してはいけないもの
+ *   3. 保存手順（Step 1: ファイル作成、Step 2: 索引へポインタ追加）と重複禁止
+ *   4. （scopeRouting 時）USER / PROJECT の振り分け
+ *   5. いつ参照するか・推奨前の確認・他の永続化手段との違い
  */
 function buildMemoryGenerationPromptBody(
   roots: readonly MemoryPromptRoot[],
@@ -277,6 +322,12 @@ function buildMemoryGenerationPromptBody(
 /**
  * Builds writing instructions used only by SDK background memory extraction.
  * Custom root ids do not imply USER/PROJECT scope routing.
+ *
+ * 日本語
+ * SDK のバックグラウンドのメモリ抽出だけで使う、書き込み手順の指示文を組み立てる。
+ * カスタムのルート ID を指定しても、USER/PROJECT スコープの振り分けは暗黙には有効にならない。
+ * 【注意: 実装との差異】この JSDoc は直下の型 CliManagedMemoryPromptRoot ではなく、
+ * その下の関数 loadAutoMemoryGenerationPromptForRoots() の説明になっている（位置がずれている）。
  */
 type CliManagedMemoryPromptRoot = {
   id: string;
@@ -286,6 +337,8 @@ type CliManagedMemoryPromptRoot = {
   indexFile?: string;
 };
 
+// 【補足】各ルートのディレクトリを作成（存在保証）し、scope 省略時は 'project' として
+// MemoryPromptRoot に変換してから本文を作る。scopeRouting は明示指定時のみ有効（既定 false）。
 export async function loadAutoMemoryGenerationPromptForRoots(
   roots: readonly CliManagedMemoryPromptRoot[],
   options: { readonly scopeRouting?: boolean } = {},

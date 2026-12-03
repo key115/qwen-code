@@ -34,6 +34,14 @@
 //! 細部を照合する際には Victor Vannara による trope-cua（MIT、
 //! github.com/voctory/trope-cua）を参考にした。ここに謝意を記す。
 
+// 【補足】このファイルの役割: platform-windows クレート（Rust のライブラリ単位。Java の
+// モジュール/JAR に近い）のルート。サブモジュールを宣言し、ツール登録の入口となる
+// register_tools*() を公開する。主な呼び出し元は crates/cua-driver-sdk/src/runtime.rs の
+// `platform_windows::register_tools_with_cursor_and_provider(...)`。
+// `#[cfg(target_os = "windows")]` が付いたモジュールは Windows でのみコンパイルされる
+// （Java にはない条件付きコンパイル）。付いていない lparam・virtualdesk・keycodes は
+// 純粋な計算なので、macOS/Linux の CI でも単体テストを実行できるようにしてある。
+
 use cua_driver_core::tool::ToolRegistry;
 
 pub mod diagnostics;
@@ -105,6 +113,7 @@ pub mod launch_uwp;
 #[cfg(target_os = "windows")]
 pub(crate) mod uia_worker;
 
+// 【補足】カーソルオーバーレイなし・互換モードなしで、標準のツール一式を登録して返す。
 pub fn register_tools() -> ToolRegistry {
     tools::build_registry(false)
 }
@@ -122,6 +131,13 @@ pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig, compat: boo
     register_tools_with_cursor_and_provider(None, cfg, compat)
 }
 
+// 【補足】実質的な登録処理の本体。
+// 1. カーソル設定が有効なら、エージェントの操作位置を画面に描く overlay を初期化し、
+//    専用スレッドでウィンドウのメッセージループを開始する（overlay.rs の init / run_on_thread）。
+// 2. 保護対象アプリへの操作に利用者の同意を求める provider（None なら同意 UI なし）を渡して、
+//    tools::build_registry_with_provider() でツールの登録表（ToolRegistry）を作る。
+// `Option<Arc<dyn Trait>>` は「スレッド間で共有できる、トレイト（Java のインターフェース）実装への
+// 参照カウント付きポインタ。省略可」という意味。
 pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,

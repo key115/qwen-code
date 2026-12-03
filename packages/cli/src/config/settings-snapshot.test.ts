@@ -14,6 +14,17 @@ import { describeTree as describeTreeUnder } from '../test-utils/describe-tree.j
 import { resetHomeEnvBootstrapForTesting } from './environment.js';
 import { readSettingsSnapshot } from './settings.js';
 
+// 【補足】このファイルの役割: readSettingsSnapshot()（settings.ts）の単体テスト。
+// readSettingsSnapshot は loadSettings() と同じ規則（各スコープのマージ、移行、信頼判定、${VAR} 展開）で
+// 設定を読むが、ディスクにも process.env にも一切書き込まない「読み取り専用」版。
+// デーモン（qwen serve）が複数ワークスペースを扱う際に使われる（例: serve/server/worktree-root.ts、
+// config/managed-compatibility.ts）。デーモンは 1 プロセスで多数のワークスペースを扱うため、
+// あるワークスペースの読み込みがプロセス全体の環境変数やファイルを変えてしまうと、他のワークスペースに波及する。
+// このテストは主に次を保証する:
+//   - ファイルの場所と ${VAR} の値は、引数 environment だけから決まる（process.env は使わない）
+//   - 移行・正規化はメモリ上だけで行い、ファイルツリーを変えない（describeTree() の前後比較で確認）
+//   - 壊れた設定は loadSettings のように修復せず、何も書かずに例外を投げる
+
 describe('readSettingsSnapshot', () => {
   let root: string;
   let workspace: string;
@@ -77,6 +88,9 @@ describe('readSettingsSnapshot', () => {
     processEnvironment = { ...process.env };
   });
 
+  // 【補足】すべてのテストの後で「process.env がテスト開始時（processEnvironment）から変わっていないこと」を検証する。
+  // 各テストが個別に確認しなくても、スナップショット読み込みが環境変数を汚していないことを共通で保証できる。
+  // テスト内で意図的に stubEnv した場合は、その直後に processEnvironment を取り直している。
   afterEach(() => {
     try {
       expect(process.env).toEqual(processEnvironment);
@@ -89,8 +103,13 @@ describe('readSettingsSnapshot', () => {
   const read = (workspaceTrusted = true) =>
     readSettingsSnapshot(workspace, { environment, workspaceTrusted });
 
+  // 【補足】describeTree は一時ディレクトリ配下のファイル構成と内容を比較可能な形で返すテスト用ヘルパー
+  // （test-utils/describe-tree.ts）。処理前後で一致すれば「何も書き込んでいない」ことの証拠になる。
   const describeTree = () => describeTreeUnder(root);
 
+  // 【補足】process.env 側の QWEN_HOME などをわざと別の場所（elsewhere）に向けたうえで、引数 environment の
+  // 指す 4 層（user / workspace / system / system-defaults）が読まれマージされることを確認する。
+  // 未信頼（workspaceTrusted: false）ならワークスペース層（hideTips）が無視されることも確認する。
   it('locates and merges the layers through the given environment', () => {
     vi.stubEnv('QWEN_HOME', path.join(root, 'elsewhere'));
     vi.stubEnv(
@@ -131,6 +150,7 @@ describe('readSettingsSnapshot', () => {
     expect(untrusted.isTrusted).toBe(false);
   });
 
+  // 【補足】設定値中の ${VAR} は environment の値で展開され、process.env にしか無い変数は展開されず文字列のまま残る。
   it('resolves placeholders only from the given environment', () => {
     fs.writeFileSync(
       userFile,
@@ -150,6 +170,9 @@ describe('readSettingsSnapshot', () => {
     expect(merged.ui?.theme).toBe('${QWEN_SNAPSHOT_TEST_THEME}');
   });
 
+  // 【補足】Windows では環境変数名の大文字小文字が区別されないため、MODE と mode のように表記違いが両方あると
+  // 子プロセス起動時に片方（ソート順で先のもの）しか渡らない。スナップショットも子プロセスと同じ値で展開することを確認する。
+  // process.platform は読み取り専用なので Object.defineProperty で一時的に 'win32' に差し替え、finally で戻している。
   it('resolves placeholders on Windows as a spawned session host sees them', () => {
     fs.writeFileSync(
       userFile,
@@ -179,6 +202,8 @@ describe('readSettingsSnapshot', () => {
     }
   });
 
+  // 【補足】QWEN_HOME が指定されている場合、旧来の ~/.qwen に設定が残っていても読みにいかない
+  // （通常の loadSettings はその場合に移動の警告を出すが、スナップショットは警告もしない）。
   it('never looks for user settings the process home still holds', () => {
     // A process whose QWEN_HOME has moved away from a home that still holds
     // settings warns about the move after swapping QWEN_HOME to find them.
@@ -200,6 +225,8 @@ describe('readSettingsSnapshot', () => {
     expect(settings.merged.ui?.theme).toBeUndefined();
   });
 
+  // 【補足】$version: 3 のユーザー設定と $version の無いワークスペース設定が、メモリ上では 4 になっているのに
+  // ファイルツリーは変わらないことを確認する。破損復旧用の環境変数（QWEN_CODE_SETTINGS_*）も消費しない。
   it('migrates and normalizes in memory without writing or changing the environment', () => {
     fs.writeFileSync(userFile, JSON.stringify({ $version: 3 }));
     fs.writeFileSync(workspaceFile, '{}');
@@ -257,6 +284,8 @@ describe('readSettingsSnapshot', () => {
     }
   });
 
+  // 【補足】environment を渡し忘れた場合に process.env へフォールバックせず、即座に例外にすることを確認する。
+  // フォールバックすると、壊れたワークスペース設定のリセットなど loadSettings の書き込みが走ってしまう。
   it('reads and writes nothing without an environment', () => {
     // The process points at the same tree, so a read through process-level
     // paths would migrate the user file and reset the workspace file.
@@ -277,6 +306,8 @@ describe('readSettingsSnapshot', () => {
     expect(describeTree()).toEqual(treeBefore);
   });
 
+  // 【補足】読めない・解釈できない設定の各パターンで、修復（{} への書き換えやバックアップ）をせず
+  // 例外を投げ、ファイルツリーが変わらないことを表駆動で確認する。
   it.each([
     [
       'invalid workspace JSON',

@@ -14,6 +14,12 @@ import type {
 } from '../../config/settings.js';
 import { SettingScope } from '../../config/settings.js';
 
+// 【補足】このファイルの役割: 読み込み済みの設定（LoadedSettings: ユーザー / プロジェクト / ローカルなど
+// スコープごとの settings.json をまとめたもの）を UI に配る Context と、その読み書き用フックを提供する。
+// - useSettings(): LoadedSettings オブジェクトそのものを返す。変更があっても再描画はされない。
+// - useSettingsStore(): 設定の変更を購読し、変更時に再描画される。書き込み用の setSetting も返す。
+// 利用例: contexts/VimModeContext.tsx が useSettingsStore() で vimMode 設定の変化を監視している。
+// 値は utils/exportRenderer.tsx などで SettingsContext.Provider に渡される。
 export const SettingsContext = React.createContext<LoadedSettings | undefined>(
   undefined,
 );
@@ -26,6 +32,7 @@ export const useSettings = (): LoadedSettings => {
   return context;
 };
 
+// 【補足】設定のスナップショット（ある時点の値）に、スコープ名から設定ファイルを引く forScope() を足した型。
 export interface SettingsState extends LoadedSettingsSnapshot {
   forScope: (scope: LoadableSettingScope) => SettingsFile;
 }
@@ -67,6 +74,9 @@ export const useSettingsStore = (): SettingsStoreValue => {
             return snapshot.project;
           case SettingScope.Local:
             return snapshot.local;
+          // 【補足】網羅性チェック（exhaustiveness check）。scope が上の case で全部処理されていれば、
+          // ここでの scope の型は never（あり得ない値）になる。新しいスコープが追加されて case を書き忘れると
+          // never に代入できずコンパイルエラーになるので、書き漏れに気付ける。
           default: {
             const _exhaustive: never = scope;
             throw new Error(`Unexpected scope: ${_exhaustive}`);
@@ -80,6 +90,8 @@ export const useSettingsStore = (): SettingsStoreValue => {
   return useMemo(
     () => ({
       settings,
+      // 【補足】指定スコープの設定ファイルに値を書き込む。戻り値の boolean は成否【推測】。
+      // 書き込み後に store が変更を通知するので、購読中のコンポーネントは再描画される。
       setSetting: (
         scope: LoadableSettingScope,
         key: string,

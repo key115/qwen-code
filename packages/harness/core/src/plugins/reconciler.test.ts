@@ -7,6 +7,13 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: reconciler.ts の「設定で宣言されたマーケットプレイス」と
+// 「実際に登録済み（known_marketplaces）のマーケットプレイス」の突き合わせ（reconcile）を検証する。
+// - diffMarketplaces(): 未登録（missing）・ソース変更（sourceChanged）・最新（upToDate）に分類する
+// - reconcileMarketplaces(): 差分に応じて追加（addMarketplaceSource）や置換（replaceMarketplaceSource）を行う
+
+// 【補足】モックの意図: marketplaceManager の実装は残しつつ（importOriginal で本物を取り込み、
+// スプレッド `...actual` で展開）、git clone などの副作用を伴う 3 関数だけを偽物に差し替える。
 const addMarketplaceSource = vi.hoisted(() => vi.fn());
 const loadKnownMarketplacesConfig = vi.hoisted(() => vi.fn());
 const replaceMarketplaceSource = vi.hoisted(() => vi.fn());
@@ -24,10 +31,12 @@ vi.mock('./management/marketplaceManager.js', async (importOriginal) => {
   };
 });
 
+// 【補足】トップレベル await（ESM で使える構文）でモック適用後のモジュールを動的に読み込む。
 const { diffMarketplaces, reconcileMarketplaces } = await import(
   './reconciler.js'
 );
 
+// 【補足】既定状態: 'team' マーケットプレイスが old.git から登録済みで、置換は成功する。
 beforeEach(() => {
   vi.clearAllMocks();
   loadKnownMarketplacesConfig.mockReturnValue({
@@ -45,6 +54,10 @@ beforeEach(() => {
 });
 
 describe('reconcileMarketplaces', () => {
+  // 【補足】設定上の URL が old.git → new.git に変わった場合、autoUpdate=false でも
+  // ソースの置換（replace）は行う。自動更新の無効化は「内容の更新」を止めるものであって、
+  // 宣言されたソースの変更まで無視してはいけないため。
+  // 進捗コールバック onProgress に 'installing' → 'installed' の順で通知されることも確認する。
   it('reconciles a changed source even when marketplace auto-update is disabled', async () => {
     loadKnownMarketplacesConfig.mockReturnValue({
       team: {
@@ -85,6 +98,8 @@ describe('reconcileMarketplaces', () => {
     });
   });
 
+  // 【補足】オブジェクトのキーの順序が違うだけ（中身は同じ）なら変更なしと判定する。
+  // JSON 文字列の単純比較だと誤って「変更あり」になり、毎回無駄な再取得が走ってしまう。
   it('treats structurally equal sources as unchanged regardless of key order', () => {
     const declaredSource = {
       url: 'https://example.com/team.git',

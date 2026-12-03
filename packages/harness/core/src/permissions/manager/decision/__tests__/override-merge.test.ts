@@ -11,6 +11,19 @@
  *
  * 本文件会 import 内部模块 snapshot.js 的 mergeSnapshot/configDiffers——这两个
  * 辅助函数的签名在重写中保持原样，因此用例无需改动。
+ *
+ * 日本語
+ * 1 回の呼び出し単位の上書き（override）マージのテスト。純粋なマージ/差分ヘルパー関数そのものと、
+ * それらが `checkPermission` を通して示す振る舞いの両方を検証する。上書きで与えたフィールドは固定（pin）され、
+ * そのフィールドの setter を無視する。与えなかったフィールドはオブジェクトの状態に追従し、setter で変われば自己再チェックを走らせる。
+ *
+ * このファイルは内部モジュール snapshot.js の mergeSnapshot/configDiffers を import する。この 2 つのヘルパーの
+ * シグネチャは書き直しの際にもそのまま保たれたので、テストケースは変更不要だった。
+ * 【注意: 実装との差異】実際の import 元は snapshot.js ではなく config-snapshot.js である。
+ *
+ * 【補足】背景: 権限チェック（check）には、呼び出し単位で権限モード・ルール・askHandler などを差し替える
+ * override を渡せる（例: サブエージェントや特定ツール呼び出しだけ別モードで判定したい場合）。
+ * 確認（ask）の待機中に設定が変わると再チェックが走るが、override で固定した項目の変更では再チェックしない。
  */
 
 import { describe, expect, it, vi } from 'vitest';
@@ -35,8 +48,11 @@ import type {
 } from '../index.js';
 import type { ToolPermissionReason } from '../../../../tools/tool-checkers/checker-reasons.js';
 
+// 【補足】判定理由の型の短い別名。
 type Reason = ToolPermissionReason;
 
+// 【補足】テスト用の権限モジュール型。SessionPermissionManager から check / setAskHandler を除き（Omit）、
+// 第 2 引数に override を受け取れる check を追加したもの。
 type ContractModule = Omit<
   SessionPermissionManager,
   'check' | 'setAskHandler'
@@ -47,6 +63,9 @@ type ContractModule = Omit<
   ): Promise<PermissionDecision<Reason>>;
 };
 
+// 【補足】他と隔離された権限セッションを作り、Proxy（Java の動的プロキシに相当）で包む。
+// check へのアクセスだけを checkWithOverride（override 付きのチェック）に差し替え、他のメソッドは
+// 元オブジェクトに this を束縛（bind）して返す。これで module.check(request, override) という形で呼べる。
 function createContractModule(
   options: PermissionOptions<Reason>,
 ): ContractModule {
@@ -71,12 +90,14 @@ function createContractModule(
 
 // ---------------------------------------------------------------------------
 // Fixtures
+// （テスト用の共通データ・ヘルパー）
 // ---------------------------------------------------------------------------
 
 function emptyRules(): PermissionRules {
   return { allow: {}, deny: {}, ask: {} };
 }
 
+// 【補足】関数 1 つからツール権限チェッカーを作るヘルパー。
 function checker(
   impl: (
     input: Record<string, unknown>,
@@ -86,6 +107,7 @@ function checker(
   return { check: impl };
 }
 
+// 【補足】現在の（live）設定スナップショットの例。Default モード・空ルール・/repo・追加ディレクトリ 1 つ。
 function liveSnapshot(): ConfigSnapshot {
   return {
     permissionMode: 'default',
@@ -96,21 +118,25 @@ function liveSnapshot(): ConfigSnapshot {
   };
 }
 
+// 【補足】setTimeout(0) で 1 回イベントループを回し、非同期の check が ask 待ちに入るのを待つ。
 function tick(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 // ---------------------------------------------------------------------------
 // mergeSnapshot
+// 【補足】現在の設定スナップショットに override を重ねる関数のテスト。
 // ---------------------------------------------------------------------------
 
 describe('mergeSnapshot', () => {
+  // 【補足】override が無ければ live をそのまま（同一参照で）返す。
   it('returns the live snapshot untouched when there is no override', () => {
     const live = liveSnapshot();
     const merged = mergeSnapshot(live, undefined);
     expect(merged).toBe(live);
   });
 
+  // 【補足】override が与えたフィールドだけ置き換え、残りは live と同じ参照を保つ。
   it('replaces only the fields the override supplies', () => {
     const live = liveSnapshot();
     const pinnedRules = emptyRules();
@@ -122,13 +148,16 @@ describe('mergeSnapshot', () => {
     const merged = mergeSnapshot(live, override);
 
     // Supplied fields take the override value.
+    // （与えたフィールドは override の値になる）
     expect(merged.permissionMode).toBe('auto');
     expect(merged.rules).toBe(pinnedRules);
     // Omitted fields keep the live reference.
+    // （省略したフィールドは live の参照のまま）
     expect(merged.cwd).toBe(live.cwd);
     expect(merged.additionalDirectories).toBe(live.additionalDirectories);
   });
 
+  // 【補足】空の override（{}）なら、live の値をそのまま持つ別オブジェクト（コピー）になる。
   it('treats an all-empty override as a plain copy of the live values', () => {
     const live = liveSnapshot();
     const merged = mergeSnapshot(live, {});
@@ -138,6 +167,7 @@ describe('mergeSnapshot', () => {
     expect(merged.rules).toBe(live.rules);
   });
 
+  // 【補足】PreToolUse フック（ツール実行前フック）の判定は override でのみ渡され、オブジェクト状態としては保持しない。
   it('pins the preToolUseHookVerdict the override supplies; omitted stays undefined', () => {
     const live = liveSnapshot();
     const verdict: PreToolUseHookVerdict = {
@@ -146,10 +176,12 @@ describe('mergeSnapshot', () => {
     };
 
     // 给了就钉住：合并结果携带同一引用。
+    // （与えれば固定される: マージ結果は同じ参照を持つ）
     const merged = mergeSnapshot(live, { preToolUseHookVerdict: verdict });
     expect(merged.preToolUseHookVerdict).toBe(verdict);
 
     // 不给就是 undefined：对象状态从不持有 hook 裁决。
+    // （与えなければ undefined: オブジェクト状態がフックの判定を持つことはない）
     expect(mergeSnapshot(live, {}).preToolUseHookVerdict).toBeUndefined();
     expect(mergeSnapshot(live, undefined).preToolUseHookVerdict).toBeUndefined();
   });
@@ -157,15 +189,19 @@ describe('mergeSnapshot', () => {
 
 // ---------------------------------------------------------------------------
 // configDiffers
+// 【補足】2 つのスナップショットが異なるかを、各フィールドの参照の一致（===）で判定する関数のテスト。
+// 中身の深い比較はしないので、同じ内容でも新しいオブジェクトなら「変わった」とみなす。
 // ---------------------------------------------------------------------------
 
 describe('configDiffers', () => {
+  // 【補足】同じ参照から作ったスナップショット同士は「差異なし」。
   it('is false for two snapshots built from the same references', () => {
     const live = liveSnapshot();
     const copy = mergeSnapshot(live, {});
     expect(configDiffers(live, copy)).toBe(false);
   });
 
+  // 【補足】モード・ルール・追加ディレクトリ・フック判定のどれか 1 つでも参照が変われば「差異あり」。
   it('is true when any single field reference changed', () => {
     const live = liveSnapshot();
 
@@ -187,9 +223,13 @@ describe('configDiffers', () => {
 
 // ---------------------------------------------------------------------------
 // Partial override through checkPermission
+// （checkPermission を通した部分的な override）
 // ---------------------------------------------------------------------------
 
+// 【補足】ask の待機中（askHandler が 30ms 待つ間）に setter で設定を変え、再チェックが走るかどうかを確認する。
+// decision.history はその呼び出しで行われた判定の履歴で、再チェックが走ると件数が増える。
 describe('partial override recheck', () => {
+  // 【補足】override で permissionMode を固定した場合、setPermissionMode を呼んでも再チェック通知は来ず、履歴は 1 件のまま。
   it('pins the supplied field: its setter does not notify the pending prompt', async () => {
     const notified = vi.fn();
     const module = createContractModule({
@@ -224,6 +264,7 @@ describe('partial override recheck', () => {
     await tick();
 
     // The pinned field's setter must not disturb this call.
+    // （固定したフィールドの setter は、この呼び出しを乱してはならない）
     module.setPermissionMode('yolo');
 
     const decision = await pending;
@@ -231,6 +272,8 @@ describe('partial override recheck', () => {
     expect(decision.history).toHaveLength(1);
   });
 
+  // 【補足】override で省略した rules は live に追従するので、setRules で再チェックが走り履歴は 2 件になる。
+  // その際も固定した permissionMode（auto）は維持される（チェッカーが見たモードが 3 回とも auto）。
   it('follows an omitted field: its setter re-runs with the pin still applied', async () => {
     const modesSeen: string[] = [];
     const module = createContractModule({
@@ -255,6 +298,7 @@ describe('partial override recheck', () => {
     });
 
     // Pin the mode, leave rules following the object state.
+    // （モードは固定し、ルールはオブジェクト状態に追従させる）
     const override: CheckPermissionOptions<Reason> = { permissionMode: 'auto' };
     const pending = module.check(
       { toolName: 'T', input: {}, toolUseId: 'tu-1' },
@@ -263,14 +307,17 @@ describe('partial override recheck', () => {
     await tick();
 
     // rules is omitted → this setter drives a re-run.
+    // （rules は省略されている → この setter が再実行を引き起こす）
     module.setRules({ allow: { session: ['T'] }, deny: {}, ask: {} });
 
     const decision = await pending;
     expect(decision.history).toHaveLength(2);
     // Initial check, settings notification and final rule review all keep the pin.
+    // （初回チェック、設定変更通知による再チェック、最終的なルール確認のすべてで固定が保たれる）
     expect(modesSeen).toEqual(['auto', 'auto', 'auto']);
   });
 
+  // 【補足】override の askHandler（常に拒否）がモジュール既定の askHandler（常に承認）より優先され、結果は ask による deny になる。
   it('uses the override askHandler when the override supplies one', async () => {
     const module = createContractModule({
       permissionMode: 'default',

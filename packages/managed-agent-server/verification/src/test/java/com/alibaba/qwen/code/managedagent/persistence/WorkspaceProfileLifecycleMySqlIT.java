@@ -11,11 +11,16 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import java.util.UUID;
 
+// 【補足】このファイルの役割: WorkspaceProfileLifecycleTest（ツールプロファイル別のライフサイクル操作テスト、H2 版）を
+// 実 MySQL 上で再実行する結合テスト（IT）。fixture() を MySQL 版に差し替えるだけで親クラスのテストがすべて MySQL で走る。
+// 加えて、複数スレッドが同時に同じ行を奪い合う競合（race）を、本物の行ロックで検証するテストを 2 本追加している。
+// 実行には -Dmysql.url が必要で、テストごとに使い捨てデータベース（l4_<UUID>）を作成・削除する。
 class WorkspaceProfileLifecycleMySqlIT extends WorkspaceProfileLifecycleTest {
     private JdbcTemplate admin;
     private DriverManagerDataSource source;
     private String schema;
 
+    // 【補足】テストごとに専用データベースを作り、接続 URL のデータベース名をそれに置き換える。
     @BeforeEach
     void openSchema() {
         String url = System.getProperty("mysql.url");
@@ -30,6 +35,7 @@ class WorkspaceProfileLifecycleMySqlIT extends WorkspaceProfileLifecycleTest {
         source = new DriverManagerDataSource(url.replaceFirst("/[^/?]+(?=\\?|$)", "/" + schema), user, password);
     }
 
+    // 【補足】使い捨てデータベースを削除する。
     @AfterEach
     void removeSchema() {
         if (admin != null && schema != null) {
@@ -37,6 +43,11 @@ class WorkspaceProfileLifecycleMySqlIT extends WorkspaceProfileLifecycleTest {
         }
     }
 
+    // 【補足】2 台のサーバーが期限切れの CLOSE 操作を同時に引き継ごう（claim）としたとき、1 台だけが成功することを検証する。
+    // 1. CLOSE 操作を受付けて副作用を準備し、claim_until を 2000 年（過去）にして「前の担当者が死んだ」状態にする。
+    // 2. CountDownLatch で 2 スレッドを同時にスタートさせ、それぞれ claimOperation を呼ぶ。
+    // 3. 成功（Optional が値を持つ）は 1 件だけで、claimGeneration（担当世代番号）は元より大きい。
+    // 4. 勝者の権限ではハーネス復旧が許可され、古い世代の権限では "closed" で拒否される（古い担当者の割り込み防止）。
     @org.junit.jupiter.api.Test
     void twoServersRaceForDrainingClaimAndOnlyOneCanRecover() throws Exception {
         var f = fixture();
@@ -66,6 +77,10 @@ class WorkspaceProfileLifecycleMySqlIT extends WorkspaceProfileLifecycleTest {
         }
     }
 
+    // 【補足】書き込み者（writer）のリース期限が切れた状態で、(a) 既存 writer の更新（renew）と (b) 新しい writer の取得（acquire）が
+    // 同時に起きても、セッション先頭行（ma_session_head）の所有者は 1 人だけになることを検証する。
+    // 負けた側は managed_session_writer_conflict で拒否され、DB の writer_generation は勝者の世代と一致する。
+    // 両方が成功すると、2 つのプロセスが同じセッションのジャーナルに書き込んでデータが壊れる恐れがある。
     @org.junit.jupiter.api.Test
     void expiredWriterRenewalAndColdAcquireCannotBothOwnTheHead() throws Exception {
         var f = fixture();
@@ -108,6 +123,7 @@ class WorkspaceProfileLifecycleMySqlIT extends WorkspaceProfileLifecycleTest {
         }
     }
 
+    // 【補足】親クラスのテストが使う Fixture を MySQL データソースで作る。
     @Override
     WorkspaceLifecycleStoreTest.Fixture fixture() {
         return new WorkspaceLifecycleStoreTest.Fixture(source);

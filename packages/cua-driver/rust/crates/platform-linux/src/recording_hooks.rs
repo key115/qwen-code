@@ -2,6 +2,18 @@
 //!
 //! Linux での操作履歴の記録に使うアプリケーション状態のスナップショット。
 
+// 【補足】このファイルの役割: 操作履歴（trajectory）の記録機能に、Linux 固有の情報取得関数を提供する。
+// `crates/cua-driver-sdk/src/runtime.rs` の `configure_linux_runtime()` が、
+// `cua_driver_core::recording::set_ax_snapshot_fn` などにこのファイルの関数をコールバックとして登録する。
+// - `screenshot_for_recording`: 記録用スクリーンショット
+// - `app_state_json_for`: アクセシビリティツリー（AT-SPI）の JSON スナップショット
+// - `element_window_local_xy`: 要素番号からウィンドウ内のクリック座標を求める
+// macOS/Windows にも同名関数があり、プラットフォームごとに実装が差し替わる。
+// 非 Linux ビルド用には常に None を返すダミー実装（ファイル末尾）を用意している。
+
+// 【補足】tokio（Rust の非同期ランタイム）のスレッド上から呼ばれた場合、AT-SPI の D-Bus 呼び出しなど
+// ブロッキング処理をそのまま行うとランタイムのワーカーを塞ぐ（またはネストしたランタイムで panic する）。
+// そのため専用スレッドを立てて実行し、`join()` で結果を待つ。失敗は None（記録を省略）として扱う。
 #[cfg(target_os = "linux")]
 pub fn app_state_json_for(window_id: Option<u64>, pid: Option<i64>) -> Option<Vec<u8>> {
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -13,6 +25,8 @@ pub fn app_state_json_for(window_id: Option<u64>, pid: Option<i64>) -> Option<Ve
     app_state_json_for_blocking(window_id, pid)
 }
 
+// 【補足】pid（とウィンドウ）を特定し、AT-SPI のツリーを辿って Markdown 化したものを JSON にまとめる。
+// ツリーが空なら記録する価値がないので None。`element_count` は操作対象として番号付けされた要素数。
 #[cfg(target_os = "linux")]
 fn app_state_json_for_blocking(window_id: Option<u64>, pid: Option<i64>) -> Option<Vec<u8>> {
     let pid = u32::try_from(pid?).ok()?;
@@ -35,6 +49,8 @@ fn app_state_json_for_blocking(window_id: Option<u64>, pid: Option<i64>) -> Opti
     serde_json::to_vec_pretty(&payload).ok()
 }
 
+// 【補足】撮影対象の優先順位: window_id 指定 → そのウィンドウ、pid 指定 → その pid の最初のウィンドウ、
+// どちらもない → 画面全体。失敗は None。
 #[cfg(target_os = "linux")]
 pub fn screenshot_for_recording(window_id: Option<u64>, pid: Option<i64>) -> Option<Vec<u8>> {
     if let Some(window_id) = window_id {
@@ -68,6 +84,10 @@ pub fn element_window_local_xy(
     element_window_local_xy_blocking(window_id, pid, element_index, &binding)
 }
 
+// 【補足】記録にクリック位置マーカーを描くため、要素の中心座標をウィンドウ左上基準で求める。
+// 1. スナップショット時の対応表（binding）から要素の同一性情報を引く（番号のずれ対策）。
+// 2. AT-SPI で要素の画面座標とサイズを取得する。
+// 3. ウィンドウの画面座標を引いてウィンドウ相対に直し、幅・高さの半分を足して中心にする。
 #[cfg(target_os = "linux")]
 fn element_window_local_xy_blocking(
     window_id: u64,
@@ -87,6 +107,7 @@ fn element_window_local_xy_blocking(
     ))
 }
 
+// 【補足】window_id 指定があれば pid のウィンドウ一覧から一致するものを、無ければ最初のウィンドウを返す。
 #[cfg(target_os = "linux")]
 fn resolve_window_for_recording(
     pid: u32,

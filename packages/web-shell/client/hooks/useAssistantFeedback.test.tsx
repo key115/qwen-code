@@ -14,8 +14,15 @@ import { I18nProvider } from '../i18n';
 import { ASSISTANT_FEEDBACK_STORAGE_KEY } from '../utils/assistantFeedback';
 import { useAssistantFeedback } from './useAssistantFeedback';
 
+// 【補足】このファイルの役割: ./useAssistantFeedback.ts（アシスタントの回答への満足／不満足の評価を保持し、
+// localStorage に永続化するフック）を、実際の回答フッター（AssistantMessage）のボタン経由で検証する。
+// 評価の即時反映、ホストへの通知内容（新しい評価と直前の評価）、同じボタンの再クリックでの解除、
+// リロード後の復元、セッションごとの分離を確認する。
+//
+// 【補足】React に act() を使うテスト環境だと知らせるフラグ。
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】評価対象のターン ID。テストでは 1 ターン分の回答だけを描画する。
 const TURN_ID = 'turn-1';
 
 let root: Root;
@@ -29,6 +36,10 @@ interface HostCall {
 /**
  * Mirrors the wiring in MessageList + MessageItem: the hook owns the mark, the
  * message reports the click, and the host is told afterwards.
+ *
+ * 日本語
+ * MessageList + MessageItem での結線を再現したもの。フックがマークを持ち、メッセージ（AssistantMessage）が
+ * クリックを報告し、その後でホストに通知される。
  */
 function Transcript({
   sessionId,
@@ -53,6 +64,8 @@ function Transcript({
   );
 }
 
+// 【補足】mount / unmount は描画と破棄（unmount → mount でページのリロードを模す）。
+// button(title) は aria-label でボタンを探し、isLit は aria-pressed="true"（選択状態で点灯）かを返す。
 function mount(
   sessionId = 'session-1',
   onHostRate?: (call: HostCall) => void,
@@ -79,6 +92,7 @@ const button = (title: string) =>
 const isLit = (title: string) =>
   button(title)?.getAttribute('aria-pressed') === 'true';
 
+// 【補足】評価は localStorage に保存されるので、テスト間で残らないよう前後でクリアする。
 beforeEach(() => {
   window.localStorage.clear();
 });
@@ -88,6 +102,7 @@ afterEach(() => {
 });
 
 describe('useAssistantFeedback through the answer footer', () => {
+  // 【補足】ホストのハンドラが無くても、クリックした時点でマークが付く。
   it('marks the answer immediately, without a host handler', () => {
     mount();
     act(() => button('Satisfied')?.click());
@@ -96,6 +111,7 @@ describe('useAssistantFeedback through the answer footer', () => {
     unmount();
   });
 
+  // 【補足】ホストには新しい評価と直前の評価が渡る。満足→不満足は、間に「解除」を挟まずに直接切り替わる。
   it('tells the host, and switches without clearing first', () => {
     const calls: HostCall[] = [];
     mount('session-1', (call) => calls.push(call));
@@ -110,6 +126,7 @@ describe('useAssistantFeedback through the answer footer', () => {
     unmount();
   });
 
+  // 【補足】点灯中のボタンを再クリックすると解除（rating: null）になり、localStorage からもそのターンが消える。
   it('clears the mark when the lit icon is clicked again', () => {
     const calls: HostCall[] = [];
     mount('session-1', (call) => calls.push(call));
@@ -123,6 +140,7 @@ describe('useAssistantFeedback through the answer footer', () => {
     unmount();
   });
 
+  // 【補足】アンマウント後に再マウント（リロード相当）しても、localStorage から評価が復元される。
   it('restores the mark after a reload', () => {
     mount();
     act(() => button('Not satisfied')?.click());
@@ -133,6 +151,7 @@ describe('useAssistantFeedback through the answer footer', () => {
     unmount();
   });
 
+  // 【補足】評価はセッションごとに保存され、別セッションには持ち越されない。
   it('keeps marks per session', () => {
     mount('session-1');
     act(() => button('Satisfied')?.click());

@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /init スラッシュコマンドの定義。
+// プロジェクトを解析してコンテキストファイル（例: QWEN.md）を作らせるプロンプトを生成する。
+// プロンプト本体は packages/harness/core/src/commands/init.ts の performInit() が組み立て、
+// 戻り値 { type: 'submit_prompt' } を ui/hooks/slashCommandProcessor.ts がモデルへ送信する。
+// 対話モードでは InitModeSelector（同ディレクトリ）でモード（quick など）をユーザーに選ばせる。
+
 import React from 'react';
 import type {
   CommandContext,
@@ -33,6 +39,8 @@ export const initCommand: SlashCommand = {
       };
     }
 
+    // 【補足】非対話モード（例: qwen -p "/init" のようなヘッドレス実行）ではダイアログを出せないので、
+    // 確認なしで 'quick' モードのプロンプトを返す。
     if (!config.isInteractive()) {
       return performInit({
         mode: 'quick',
@@ -42,6 +50,9 @@ export const initCommand: SlashCommand = {
 
     // Wait for user to pick a mode via TUI before sending prompt
     // TUI でユーザーがモードを選んでからプロンプトを送る。
+    // 【補足】コールバック式のダイアログを Promise で包み、await で選択結果を待てるようにしている。
+    // 選択時は onSelect で選んだモード、キャンセル時は onClose で null を resolve する。
+    // どちらの場合も setCustomDialog(null) でダイアログを閉じる。
     const mode = await new Promise<InitMode | null>((resolve) => {
       context.ui.setCustomDialog(
         React.createElement(InitModeSelector, {
@@ -58,6 +69,7 @@ export const initCommand: SlashCommand = {
       );
     });
 
+    // 【補足】キャンセル時は何も送信せず終了する（void を返す）。
     if (mode === null) {
       return;
     }

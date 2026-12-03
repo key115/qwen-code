@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「ワークスペースにディレクトリを追加する」2 段階の入力画面。
+// ワークスペース = エージェントがファイルを読み書きしてよい範囲（信頼済みディレクトリ）。
+// ここに追加されたディレクトリはツールの作業対象として扱われるようになる。
+// 呼び出し元: TrustTab.tsx（/permissions 画面のワークスペースタブ）と commands/addDirCommand.tsx（/add-dir）。
+// 実際の追加処理（権限コンテキストや settings.local.json への書き込み）は親の onSubmit が行う。
 import type React from 'react';
 import { useCallback, useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
@@ -53,6 +58,8 @@ export function AddWorkspaceDirectory({
   onSubmit,
   onCancel,
 }: AddWorkspaceDirectoryProps): React.JSX.Element {
+  // 【補足】validatedPath が null なら第 1 段階（パス入力）、値があれば第 2 段階（信頼範囲の選択）。
+  // 状態を 1 つの変数で表す小さな状態機械（state machine）になっている。
   const [validatedPath, setValidatedPath] = useState<string | null>(null);
 
   // Esc handling for the trust-choice step. The path-input step uses
@@ -71,6 +78,7 @@ export function AddWorkspaceDirectory({
   );
   useKeypress(handleTrustKey, { isActive: validatedPath !== null });
 
+  // 【補足】'memory' はメモリ上だけで追加（CLI を終了すると消える）、'persist' は settings.local.json にも保存して次回も有効。
   const trustOptions: Array<RadioSelectItem<AddDirTrustChoice>> = useMemo(
     () => [
       {

@@ -22,6 +22,15 @@
 // 125%・150%・200% の拡大率でも、プロセスは DWM による座標の仮想化を受け
 // ず物理ピクセルを取得でき、スクリーンショットの該当位置にクリックが届く。
 
+// 【補足】このファイルの役割: cua-driver 本体クレートの Cargo ビルドスクリプト（コンパイル前に実行）。
+// println!("cargo:...") の出力は Cargo への指示として解釈される:
+//   cargo:rustc-link-search=... → リンカーにライブラリ／フレームワークの検索パスを追加
+//   cargo:rustc-link-arg=-Wl,-rpath,... → 実行時にも dylib を探すパス（rpath）をバイナリに埋め込む
+// rpath が無いと、macOS で起動時に libswift_Concurrency.dylib が見つからずクラッシュする。
+// 注意: build.rs 内の #[cfg(target_os)] は「ビルドを実行するホスト」の OS を指し、
+// CARGO_CFG_TARGET_OS は「ビルド対象」の OS を指す。後者で判定しているのはクロスビルドへの配慮。
+// Windows 側の cua-driver.rc はマニフェストなどのリソースを記述したリソーススクリプト【推測】。
+
 fn main() {
     #[cfg(target_os = "windows")]
     {
@@ -35,6 +44,8 @@ fn main() {
     emit_swift_runtime_link_args();
 }
 
+// 【補足】macOS SDK のパス（環境変数 SDKROOT、無ければ `xcrun --show-sdk-path` の結果）配下の
+// System/Library/Frameworks をフレームワーク検索パスに加える。
 fn emit_sdk_framework_search_path() {
     let sdk_root = std::env::var("SDKROOT").unwrap_or_else(|_| {
         std::process::Command::new("xcrun")
@@ -51,6 +62,12 @@ fn emit_sdk_framework_search_path() {
     }
 }
 
+// 【補足】Swift ランタイムが置かれている可能性のあるディレクトリを列挙し、存在するものだけを
+// 検索パスと rpath に追加する。候補は 3 系統:
+//   1. OS 標準の /usr/lib/swift（無条件で rpath に追加）
+//   2. `xcode-select -p` が示す Xcode／Command Line Tools 配下の各バージョン
+//   3. `xcrun --find swiftc` で見つかった swiftc の隣の lib ディレクトリ
+// BTreeSet（ソート済み集合、Java の TreeSet 相当）で重複を除き、出力順も安定させている。
 fn emit_swift_runtime_link_args() {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};

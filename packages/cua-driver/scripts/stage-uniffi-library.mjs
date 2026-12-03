@@ -1,5 +1,13 @@
 #!/usr/bin/env node
 
+// 【補足】このファイルの役割: ビルド済みの SDK 共有ライブラリ（cargo build --release -p cua-driver-sdk の成果物）を、
+// ローカル開発・テスト用に Python / TypeScript パッケージ内の所定の場所へ配置（ステージング）する。
+// 呼び出し元: typescript/package.json の `stage:uniffi` スクリプト。
+// 配置先:
+//   - python/src/cua_driver/<ライブラリ>（Python バインディングが読み込む）
+//   - typescript/.native/<OS-アーキテクチャ>/（typescript/src/native-assets.ts がここを探す）
+//     Windows では UIA ワーカー実行ファイル（qwen-cua-driver-uia.exe）も一緒に置き、
+//     build-node-runtime.mjs で N-API ランタイム（cua_driver_node_runtime.node）もビルドしてここに出力する。
 import { spawnSync } from "node:child_process"
 
 import { copyFileSync, existsSync, mkdirSync } from "node:fs"
@@ -25,6 +33,8 @@ for (const destination of destinations) {
   console.log(`staged ${destination}`)
 }
 
+// 【補足】Node の platform/arch から配置先ディレクトリ名を決める。macOS は arm64/x64 どちらでも
+// ユニバーサルバイナリ用の "darwin-universal" を使う。対応外の組み合わせはエラー。
 const nativeKey = (() => {
   if (process.platform === "darwin" && ["arm64", "x64"].includes(process.arch))
     return "darwin-universal"

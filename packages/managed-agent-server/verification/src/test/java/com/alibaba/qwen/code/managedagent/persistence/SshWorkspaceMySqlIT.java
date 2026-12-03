@@ -19,6 +19,9 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: SshWorkspaceStoreTest を MySQL で再実行し、さらに行ロックの待ち合わせが関わる 2 ケースを追加する。
+// source() では ManagedSchema.initialize ではなく Flyway（DB マイグレーションツール）で本番と同じ手順でスキーマを作り、
+// スキーマバージョンが 1 であることも確認する。
 class SshWorkspaceMySqlIT extends SshWorkspaceStoreTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 
@@ -31,6 +34,9 @@ class SshWorkspaceMySqlIT extends SshWorkspaceStoreTest {
         return source;
     }
 
+    // 【補足】別トランザクションがテナント単位のドメインロックと「無関係な別の所有者行」の行ロック（FOR UPDATE）を握っている間でも、
+    // complete / completeParked / releaseParked が 5 秒以内に終わる（それらのロックを待たない）ことを確認する。
+    // 決着処理が無関係なロックに巻き込まれて止まらないようにするため。仮想スレッド（Java 21 の軽量スレッド）で並行実行する。
     @ParameterizedTest
     @ValueSource(strings = {"complete", "completeParked", "releaseParked"})
     void settlementDoesNotWaitForTenantOrUnrelatedOwner(String settlement) throws Exception {
@@ -77,6 +83,8 @@ class SshWorkspaceMySqlIT extends SshWorkspaceStoreTest {
                 .isEqualTo("releaseParked".equals(settlement) ? "failed" : "completed");
     }
 
+    // 【補足】保留中の登録に completeParked と releaseParked を同時に投げても、成功するのは片方だけで、
+    // 結果に応じてワークスペース・アクセス権・所有者行が 0 件または 1 件にそろう（中途半端な状態が残らない）。
     @Test
     void concurrentSettlementHasOneReservationOutcome() throws Exception {
         var intent = parkedReservation();

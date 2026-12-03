@@ -26,6 +26,16 @@ import {
 import { renderHook, waitFor, act } from '@testing-library/react';
 import { MessageType } from '../types.js';
 
+// 【補足】このファイルの役割: useExtensionUpdates.ts に入っている 4 つのフックのテスト。
+//   - useConfirmUpdateRequests: 拡張機能の更新／インストール時の確認ダイアログ要求のキュー
+//     （AbortSignal による中断、isCurrent() による失効、アンマウント時の後始末を含む）
+//   - useSettingInputRequests: 拡張機能の設定値（API キー等）入力ダイアログ要求のキュー
+//   - useExtensionUpdates: 起動時の更新確認と、自動更新／「更新があります」通知
+//   - usePluginChoiceRequests: マーケットプレイスからプラグインを選ぶダイアログ要求のキュー
+// キュー系フックは「要求を積む → ユーザーが応答したらキューから外して元のコールバックを呼ぶ」が共通の検証点。
+// 呼び出し元はいずれも ui/AppContainer.tsx。
+//
+// 【補足】os.homedir() をモックし、拡張機能ディレクトリ（~/.qwen/extensions）を一時ディレクトリに向けるために使う。
 vi.mock('os', async (importOriginal) => {
   const mockedOs = await importOriginal<typeof os>();
   return {
@@ -34,6 +44,8 @@ vi.mock('os', async (importOriginal) => {
   };
 });
 
+// 【補足】テスト用の Extension オブジェクトを作るヘルパー。overrides で必要な項目だけ上書きできる
+// （Partial<Extension> は「全プロパティを省略可能にした型」。Java のビルダーで一部だけ設定するのに近い）。
 function createMockExtension(overrides: Partial<Extension> = {}): Extension {
   return {
     id: 'test-extension-id',
@@ -55,6 +67,9 @@ function createMockExtension(overrides: Partial<Extension> = {}): Extension {
   };
 }
 
+// 【補足】テスト用の ExtensionManager を作るヘルパー。
+// - checkCallback: 更新確認（checkForAllExtensionUpdates）時に、拡張機能ごとの状態をどう通知するかをテスト側で指定する。
+// - updateResult: updateExtension()（自動更新）が返す結果（旧バージョン → 新バージョン、警告など）。
 function createMockExtensionManager(
   extensions: Extension[],
   checkCallback?: (
@@ -77,6 +92,7 @@ function createMockExtensionManager(
   } as unknown as ExtensionManager;
 }
 
+// 【補足】確認ダイアログ要求のキューの基本動作: 追加、応答時の削除と元コールバックの呼び出し、複数要求の順序（FIFO）。
 describe('useConfirmUpdateRequests', () => {
   it('should add a confirmation request', () => {
     const { result } = renderHook(() => useConfirmUpdateRequests());
@@ -109,6 +125,7 @@ describe('useConfirmUpdateRequests', () => {
     expect(result.current.confirmUpdateExtensionRequests).toHaveLength(1);
 
     // Confirm the request
+    // 要求に応答（承認）する。
     act(() => {
       result.current.confirmUpdateExtensionRequests[0].onConfirm(true);
     });
@@ -137,6 +154,7 @@ describe('useConfirmUpdateRequests', () => {
     expect(result.current.confirmUpdateExtensionRequests).toHaveLength(2);
 
     // Confirm first request
+    // 1 つ目の要求に応答する。
     act(() => {
       result.current.confirmUpdateExtensionRequests[0].onConfirm(false);
     });
@@ -149,7 +167,12 @@ describe('useConfirmUpdateRequests', () => {
   });
 });
 
+// 【補足】AbortSignal や isCurrent() を持つ要求（フックが寿命を管理する「所有された」要求）のライフサイクルを検証する。
+// 要求元の処理がキャンセル・失効した後に、ユーザーが古いダイアログで「はい」を押しても承認扱いにならないことが重要
+// （例: 既に中止したインストールが勝手に続行されるのを防ぐ）。
 describe('owned confirmation lifetime', () => {
+  // 【補足】A だけを中断すると、A は false で 1 回だけ決着してキューから消え、B は残る。
+  // 中断後に古い A のコールバック（lateA）を呼んでも無視され（二重決着しない）、B は通常どおり応答できる。
   it('aborts only A and ignores its late answers while B remains usable', () => {
     const { result } = renderHook(() => useConfirmUpdateRequests());
     const controller = new AbortController();
@@ -182,6 +205,9 @@ describe('owned confirmation lifetime', () => {
     expect(b.mock.calls).toEqual([[true]]);
   });
 
+  // 【補足】isCurrent() が false になった（要求が失効した）場合を 2 通りで検証する。
+  // 'rerender': 再描画後の effect で失効が検出されて false で決着。'late yes': 再描画なしで遅れて「はい」が押されても
+  // settle() 内で isCurrent() を再確認するので false になる。どちらも onConfirm は false で 1 回だけ。
   it.each(['rerender', 'late yes'] as const)(
     'rejects current loss through %s',
     (mode) => {
@@ -204,6 +230,9 @@ describe('owned confirmation lifetime', () => {
     },
   );
 
+  // 【補足】(1) 追加前に既に中断済みの要求はキューに積まず即座に false で決着する。
+  // (2) アンマウント時に残っていた所有要求は false で決着し、その後の abort や遅れた応答は無視される。
+  // アンマウントで要求元の Promise が永遠に未解決のまま残るのを防ぐため。
   it('rejects pre-aborted requests and settles owned pending requests on unmount', () => {
     const dead = new AbortController();
     dead.abort();
@@ -235,6 +264,8 @@ describe('owned confirmation lifetime', () => {
   });
 });
 
+// 【補足】設定値入力ダイアログ要求のキュー: 送信（onSubmit）とキャンセル（onCancel）のどちらでもキューから外れ、
+// 対応する方のコールバックだけが呼ばれること。sensitive=true は入力値を伏せ字表示する指定。
 describe('useSettingInputRequests', () => {
   it('should add a setting input request', () => {
     const { result } = renderHook(() => useSettingInputRequests());
@@ -277,6 +308,7 @@ describe('useSettingInputRequests', () => {
     expect(result.current.settingInputRequests).toHaveLength(1);
 
     // Submit the value
+    // 値を送信する。
     act(() => {
       result.current.settingInputRequests[0].onSubmit('my-secret-key');
     });
@@ -304,6 +336,7 @@ describe('useSettingInputRequests', () => {
     expect(result.current.settingInputRequests).toHaveLength(1);
 
     // Cancel the request
+    // 要求をキャンセルする。
     act(() => {
       result.current.settingInputRequests[0].onCancel();
     });
@@ -341,6 +374,7 @@ describe('useSettingInputRequests', () => {
     expect(result.current.settingInputRequests).toHaveLength(2);
 
     // Submit first request
+    // 1 つ目の要求を送信する。
     act(() => {
       result.current.settingInputRequests[0].onSubmit('john_doe');
     });
@@ -350,6 +384,7 @@ describe('useSettingInputRequests', () => {
     expect(onSubmit1).toHaveBeenCalledWith('john_doe');
 
     // Submit second request
+    // 2 つ目の要求を送信する。
     act(() => {
       result.current.settingInputRequests[0].onSubmit('secret123');
     });
@@ -359,6 +394,9 @@ describe('useSettingInputRequests', () => {
   });
 });
 
+// 【補足】起動時の更新確認フック。checkForAllExtensionUpdates のコールバックで UPDATE_AVAILABLE を通知させ、
+// autoUpdate の設定に応じて「自動更新して結果を表示」または「更新があります、という案内を表示」になるかを検証する。
+// addItem（履歴への表示）の呼び出し内容で結果を確認する。
 describe('useExtensionUpdates', () => {
   let tempHomeDir: string;
   let userExtensionsDir: string;
@@ -449,6 +487,8 @@ describe('useExtensionUpdates', () => {
     );
   });
 
+  // 【補足】自動更新が警告付きで成功した場合（例: キーチェーンが使えず設定の移行に失敗）、
+  // 成功メッセージではなく WARNING として警告内容を表示すること。
   it('should surface automatic update warnings', async () => {
     const extension = createMockExtension({
       name: 'test-extension',
@@ -492,6 +532,7 @@ describe('useExtensionUpdates', () => {
     });
   });
 
+  // 【補足】自動更新対象が複数ある場合、拡張機能ごとに成功メッセージが 1 件ずつ（計 2 件）表示されること。
   it('should batch update notifications for multiple extensions', async () => {
     const extension1 = createMockExtension({
       id: 'test-extension-1-id',
@@ -573,6 +614,9 @@ describe('useExtensionUpdates', () => {
     );
   });
 
+  // 【補足】自動更新しない拡張機能が複数ある場合、確認が全部終わるまで（BATCH_CHECK_END まで）通知を待ち、
+  // 「2 つの拡張機能に更新があります」という案内を 1 件だけ出すこと。
+  // 2 つの通知の間に 50ms の待ちを入れ、途中で 1 件分の案内が出てしまわないかを確かめている。
   it('should batch update notifications for multiple extensions with autoUpdate: false', async () => {
     const extension1 = createMockExtension({
       id: 'test-extension-1-id',
@@ -622,6 +666,7 @@ describe('useExtensionUpdates', () => {
   });
 });
 
+// 【補足】マーケットプレイスのプラグイン選択ダイアログ要求のキュー: 選択（onSelect）またはキャンセルでキューから外れること。
 describe('usePluginChoiceRequests', () => {
   it('should add a plugin choice request', () => {
     const { result } = renderHook(() => usePluginChoiceRequests());
@@ -664,6 +709,7 @@ describe('usePluginChoiceRequests', () => {
     expect(result.current.pluginChoiceRequests).toHaveLength(1);
 
     // Select a plugin
+    // プラグインを選択する。
     act(() => {
       result.current.pluginChoiceRequests[0].onSelect('plugin1');
     });
@@ -690,6 +736,7 @@ describe('usePluginChoiceRequests', () => {
     expect(result.current.pluginChoiceRequests).toHaveLength(1);
 
     // Cancel the request
+    // 要求をキャンセルする。
     act(() => {
       result.current.pluginChoiceRequests[0].onCancel();
     });
@@ -725,6 +772,7 @@ describe('usePluginChoiceRequests', () => {
     expect(result.current.pluginChoiceRequests).toHaveLength(2);
 
     // Select from first request
+    // 1 つ目の要求から選択する。
     act(() => {
       result.current.pluginChoiceRequests[0].onSelect('plugin1');
     });

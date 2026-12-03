@@ -21,6 +21,15 @@
 //! MCP ツールの定義（名前、スキーマ、アクションの振り分け）は
 //! `cua_driver_core::page` にある。このファイルはバックエンドを実装する。
 
+// 【補足】このファイルの役割（読み方のガイド）:
+// MCP の `page` ツール（Web ページの本文取得・DOM 検索・JavaScript 実行・要素クリック・文字入力）の
+// macOS 側バックエンド。ツール定義と引数解釈は cua_driver_core::page 側で行い、そこから
+// PageBackend トレイト（Java のインターフェースに相当）経由でこの MacOsPageBackend のメソッドが呼ばれる。
+// 登録は tools/mod.rs で行われる。経路選択の基本方針:
+//   1. Safari / Chromium 系ブラウザ（BrowserJs::supports が true）→ Apple Events（osascript）で JS 実行
+//   2. Electron アプリ → CDP（Chrome DevTools Protocol）で JS 実行
+//   3. WKWebView / Tauri アプリ → JS は使えないので AX ツリーを読み取るだけ
+// JS 実行に失敗した場合も、読み取り系（get_text / query_dom）は AX ツリーにフォールバックする。
 use async_trait::async_trait;
 use cua_driver_core::page::{ClickElementResult, PageBackend};
 use std::sync::Arc;
@@ -53,8 +62,11 @@ impl MacOsPageBackend {
     }
 }
 
+// 【補足】#[async_trait] はトレイトに async fn を書けるようにするマクロ（戻り値を Box<dyn Future> に変換する）。
 #[async_trait]
 impl PageBackend for MacOsPageBackend {
+    // 【補足】ページ本文のテキストを返す。Apple Events 非対応かつ WKWebView 系アプリなら最初から AX ツリー経由、
+    // それ以外は document.body.innerText を JS で取得し、失敗時のみ AX ツリーに切り替える。
     async fn get_text(&self, pid: i32, window_id: u64) -> anyhow::Result<String> {
         let bundle_id = Self::bundle_id_for(pid).await;
 
@@ -75,6 +87,8 @@ impl PageBackend for MacOsPageBackend {
         }
     }
 
+    // 【補足】CSS セレクターで要素を検索し、指定属性（未指定なら tagName, href, id など既定セット）を JSON で返す。
+    // AX フォールバック時は AX 要素の一覧を Markdown 風の箇条書き（format_ax_elements）で返すため、出力形式が異なる点に注意。
     async fn query_dom(
         &self,
         pid: i32,
@@ -114,6 +128,8 @@ impl PageBackend for MacOsPageBackend {
         execute_js(javascript, &bundle_id, pid, window_id).await
     }
 
+    // 【補足】CDP ポートや対象タブ URL の部分一致が指定された場合だけ、CDP セッション（state.cdp_sessions）で
+    // 特定のターゲット（タブ・iframe 等）に対して JS を評価する。どちらも無ければ通常の execute_javascript と同じ。
     async fn execute_javascript_targeted(
         &self,
         pid: i32,
@@ -132,6 +148,13 @@ impl PageBackend for MacOsPageBackend {
             .await
     }
 
+    // 【補足】CSS セレクターで指定した要素を JS でクリックする。処理の流れ:
+    //   1. probe_js で要素の中心座標（ビューポート座標 vx, vy）とウィンドウの画面上の原点（sx, sy）、
+    //      devicePixelRatio（dpr）を取得する。sx/sy は「ウィンドウ枠やツールバーの分を差し引いた」概算値
+    //   2. 画面座標 = 原点 + ビューポート座標 × dpr を計算する
+    //   3. エージェントカーソル（オーバーレイ）をその位置へアニメーション移動し、クリックの波紋（ClickPulse）を表示
+    //      （人間に「どこを押したか」を見せるための演出で、実際のクリックはマウスイベントではない）
+    //   4. click_js で el.click() を実行する（要素を改めて検索するのは、手順 1 以降に DOM が変わり得るため）
     async fn click_element(
         &self,
         pid: i32,
@@ -213,6 +236,7 @@ impl PageBackend for MacOsPageBackend {
         Ok("JavaScript from Apple Events has been enabled. The browser is restarting.".to_owned())
     }
 
+    // 【補足】CDP の Input.insertText で文字列を一括挿入する（IME 確定入力に近い。キーイベントは発生しない）。
     async fn insert_text(
         &self,
         pid: i32,
@@ -232,6 +256,7 @@ impl PageBackend for MacOsPageBackend {
         ))
     }
 
+    // 【補足】CDP でキー押下イベントを 1 文字ずつ送る。keydown 等を監視するページでは insert_text ではなくこちらが必要。
     async fn type_keystrokes(
         &self,
         pid: i32,
@@ -257,6 +282,14 @@ impl PageBackend for MacOsPageBackend {
 /// entirely — needed when the port only answers the browser-level
 /// `devtools/browser` endpoint (see `CdpSession`), which auto-discovery
 /// can't confirm on its own.
+///
+/// `insert_text` / `type_keystrokes` アクションで共通に使う、CDP ポートの検索と
+/// 対処法つきのエラー生成。`cdp_port` が明示されていれば自動検出を完全に省略する。
+/// ブラウザ全体用の `devtools/browser` エンドポイントにしか応答しないポート
+/// （`CdpSession` を参照）は自動検出だけでは確認できないため、明示指定が必要になる。
+///
+/// 【補足】エラー文が長いのは、AI エージェント（LLM）がそれを読んで自力で回復できるようにするため。
+/// Chrome は既定プロファイルではリモートデバッグポートを開かないので、別プロファイルで再起動する手順を示している。
 async fn resolve_cdp_port(pid: i32, cdp_port: Option<u16>, action: &str) -> anyhow::Result<u16> {
     if let Some(port) = cdp_port {
         return Ok(port);
@@ -280,6 +313,8 @@ async fn resolve_cdp_port(pid: i32, cdp_port: Option<u16>, action: &str) -> anyh
 /// Route JavaScript execution to the appropriate backend.
 ///
 /// JavaScript の実行を適切なバックエンドに渡す。
+// 【補足】判定順: Apple Events 対応ブラウザ → Electron → WKWebView（JS 不可としてエラー）→ 未対応。
+// is_electron / is_wk_web_view_app はプロセスの中身を調べるブロッキング処理なので spawn_blocking で実行する。
 async fn execute_js(js: &str, bundle_id: &str, pid: i32, window_id: u64) -> anyhow::Result<String> {
     if BrowserJs::supports(bundle_id) {
         let window_id = u32::try_from(window_id)
@@ -331,6 +366,7 @@ async fn ax_query_fallback(
     Ok(AXPageReader::query(&sel, &result.tree_markdown))
 }
 
+// 【補足】AX 要素を「- [index] ロール "タイトル" = "値" (説明)」形式の 1 行ずつに整形する。空の項目は省略する。
 fn format_ax_elements(elements: &[crate::browser::ax_page_reader::AXElement]) -> String {
     if elements.is_empty() {
         return "No elements found.".to_owned();
@@ -385,6 +421,8 @@ fn build_query_selector_js(selector: &str, attributes: &[String]) -> String {
     )
 }
 
+// 【補足】Rust の文字列を JS の文字列リテラル（"..."）として安全に埋め込めるようにエスケープする。
+// セレクター文字列に " や改行が含まれていても生成した JS が壊れない（JS インジェクションも防ぐ）ために必要。
 fn json_string(value: &str) -> String {
     let escaped = value
         .replace('\\', "\\\\")
@@ -395,6 +433,8 @@ fn json_string(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+// 【補足】probe_js の戻り値を JSON として解析する。経路によっては JSON.stringify の結果が
+// 「JSON 文字列をさらに文字列として包んだもの」（二重エンコード）で返るため、文字列ならもう一度解析する。
 fn parse_click_probe(raw: &str) -> anyhow::Result<serde_json::Value> {
     let first = serde_json::from_str::<serde_json::Value>(raw.trim()).map_err(|error| {
         anyhow::anyhow!("click_element: could not parse coord JSON from probe {raw:?}: {error}")
@@ -409,6 +449,7 @@ fn parse_click_probe(raw: &str) -> anyhow::Result<serde_json::Value> {
     }
 }
 
+// 【補足】JSON から必須の数値フィールドを取り出す。欠落・非数値・NaN/Infinity なら原文つきのエラーにする。
 fn required_finite(value: &serde_json::Value, key: &str, raw: &str) -> anyhow::Result<f64> {
     value
         .get(key)

@@ -4,6 +4,13 @@
 //! 上流の #4861 と #5079 をもとにしたネイティブのバックグラウンドスクロール。対象選択では
 //! 状態を変更せず、実行時には1つの要素を表示範囲に移して、待機や再実行は行わない。
 
+// 【補足】このファイルの役割: マウスホイールのイベントを送らずに（＝ユーザーの操作を奪わずに
+// バックグラウンドで）スクロールを実現する。方法は「スクロールしたい方向・距離の先にある要素」を
+// AX ツリーから 1 つ選び、その要素に AXScrollToVisible アクションを送って表示範囲へ移動させるというもの。
+// - prepare(): 対象の選択（読み取りのみ・状態は変えない）。
+// - RevealTarget::dispatch(): 実際にアクションを送る（1 回きり・再試行しない）。
+// 主な呼び出し元: tools/scroll.rs（scroll ツールのネイティブ経路）。
+// 座標はすべてスクリーン座標の矩形 [x, y, 幅, 高さ]（Rect 型）。
 use core_foundation::base::{CFRelease, CFRetain, CFTypeRef};
 use std::time::{Duration, Instant};
 
@@ -14,6 +21,9 @@ use super::bindings::{
 
 type Rect = [f64; 4];
 
+// 【補足】AX 要素（AXUIElementRef = CoreFoundation の参照カウント付きポインタ）を所有するラッパー。
+// Drop（Java の try-with-resources の close に近い。スコープを抜けると自動で呼ばれる）で CFRelease し、
+// 解放漏れを防ぐ。ポインタを usize で持つのは Send を実装しやすくするため。
 struct Element(usize);
 
 impl Drop for Element {
@@ -33,6 +43,8 @@ impl Element {
     }
 }
 
+// 【補足】prepare() が選んだスクロール対象。container_role は見つかったスクロール領域の役割
+// （AXScrollArea / AXWebArea など）で、呼び出し側が結果の報告などに使う。
 pub(crate) struct RevealTarget {
     element: Element,
     pub container_role: String,
@@ -48,6 +60,12 @@ impl RevealTarget {
     ///
     /// 呼び出し元がバックグラウンド変更のリースを保持し、直前にこの要素の操作可否を
     /// 確認済み。AX エラー後に再試行されないよう、対象の所有権を消費する。
+    ///
+    /// 【補足】self を値で受け取る（move）ので、dispatch 後は RevealTarget を再利用できない。
+    /// これにより「失敗したらもう一度」という二重スクロールを型レベルで防いでいる。
+    /// 送信直前に、要素がまだ同じ pid・同じウィンドウに属しているかを再確認する
+    /// （選択から送信までの間にウィンドウが閉じた／入れ替わった場合の誤操作防止）。
+    /// 戻り値の i32 は AX API のエラーコード（0 = 成功）。
     pub unsafe fn dispatch(self, pid: i32, window_id: u32) -> Result<i32, &'static str> {
         if !belongs_to(self.element.ptr(), pid, window_id)
             || crate::windows::resolve_window_owner(pid, window_id)
@@ -59,6 +77,8 @@ impl RevealTarget {
     }
 }
 
+// 【補足】要素が指定 pid のプロセスに属し、かつ指定ウィンドウ内にあるかを判定する。
+// 別アプリや別ウィンドウの要素を誤ってスクロールしないための安全確認。
 unsafe fn belongs_to(element: AXUIElementRef, pid: i32, window_id: u32) -> bool {
     let mut owner = 0;
     AXUIElementGetPid(element, &mut owner) == kAXErrorSuccess
@@ -73,10 +93,12 @@ unsafe fn children(element: AXUIElementRef) -> Vec<Element> {
         .collect()
 }
 
+// 【補足】すべて有限値（NaN/無限大でない）かつ幅・高さが正の矩形だけを有効とみなす。
 fn valid_rect(rect: Rect) -> bool {
     rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0
 }
 
+// 【補足】2 つの矩形の重なり部分を返す（重ならなければ None）。スクロール領域とウィンドウの重なり＝実際に見えている範囲（viewport）の計算に使う。
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     if !valid_rect(a) || !valid_rect(b) {
         return None;
@@ -88,6 +110,10 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
 }
 
+// 【補足】矩形が枠（frame）の direction 側の端からはみ出しているかを判定する。
+// 後半の条件（高さ/幅が 1.5 以下の「細い線（sliver）」で端に張り付いているもの）は、
+// Chromium などが画面外の行を枠の端に押し込めて（clamp して）報告するケースを「はみ出し」とみなすためのもの。
+// 1.0 / 2.5 といった値は座標の誤差を吸収する余裕（ピクセル）。
 fn past_edge([fx, fy, fw, fh]: Rect, direction: &str, [x, y, w, h]: Rect) -> bool {
     match direction {
         "down" => y + h > fy + fh + 1.0 || (h <= 1.5 && y >= fy + fh - 2.5),
@@ -98,6 +124,8 @@ fn past_edge([fx, fy, fw, fh]: Rect, direction: &str, [x, y, w, h]: Rect) -> boo
     }
 }
 
+// 【補足】direction の軸（上下 or 左右）について、矩形が枠のどちらかの端で切れているか。
+// 「この要素はこの軸方向に中身がはみ出している＝スクロール可能なコンテナらしい」という判定に使う。
 fn clips_axis(frame: Rect, direction: &str, rect: Rect) -> bool {
     let opposite = match direction {
         "down" => "up",
@@ -109,6 +137,17 @@ fn clips_axis(frame: Rect, direction: &str, rect: Rect) -> bool {
     past_edge(frame, direction, rect) || past_edge(frame, opposite, rect)
 }
 
+// 【補足】候補ノード（nodes: (矩形, 葉ノードか)）から、AXScrollToVisible を送る要素の添字を選ぶ。
+// 選び方は 2 段階:
+// 1. 通常ケース: viewport の direction 側の外にはみ出していて、かつ viewport に収まるサイズの要素のうち、
+//    「端の位置」が目標位置（viewport の端 + distance）に最も近いものを選ぶ。
+//    例: 下方向に 360px なら、下端が「viewport 下端 + 360」に最も近い行を表示させる。
+// 2. 1 で見つからない場合（Chromium が画面外の行を高さ 1px 程度に潰して端に寄せて報告するケース）:
+//    a. 現在見えている葉ノードの並びから、文書順で最後（上方向なら最初）の可視要素を求める。
+//    b. それより先にある「端に潰された細い行（clamped）」を候補にする。
+//    c. 可視要素の行間隔（pitch。開始位置の差の中央値、無ければ 40px）から、
+//       distance が何行分に当たるかを計算し、その行番目の候補を選ぶ。
+// 該当なしなら None（呼び出し側は別のスクロール手段にフォールバックする想定【推測】）。
 fn pick_target(
     viewport: Rect,
     direction: &str,
@@ -197,6 +236,12 @@ fn pick_target(
     Some(clamped[rows.min(clamped.len()) - 1])
 }
 
+// 【補足】起点要素から親（AXParent）を最大 40 段辿り、スクロールを担うコンテナを探す。
+// - AXScrollArea / AXWebArea に着いたら、それ（または途中で見つけた内側のコンテナ）を返す。
+// - AXWindow / AXApplication まで来たらスクロール領域が無いので None。
+// - 途中で「子要素が direction の軸ではみ出している要素」を見つけたら、より内側のスクロール対象として覚えておく
+//   （例: Web ページ内の独立してスクロールする div）。そのとき CFRetain して参照を 1 つ増やすのは、
+//   element 変数が次の親で上書きされ Drop（解放）されても inner 側の参照が生き残るようにするため。
 unsafe fn scroll_container(
     mut element: Element,
     direction: &str,
@@ -237,6 +282,15 @@ unsafe fn scroll_container(
 ///
 /// 指定された1つのウィンドウから選択する。渡された要素の参照はブロッキング処理の
 /// 呼び出し元が保持し、返却する対象は await をまたぐ間も自身の参照を保持する。
+///
+/// 【補足】tools/scroll.rs から呼ばれる。処理の流れ:
+/// 1. 引数の妥当性（矩形・距離・方向・ウィンドウの所有者が pid 本人か）を確認。
+/// 2. 起点要素を決める（element 指定があればそれ、無ければ point 座標にある要素）。
+/// 3. scroll_container() でスクロールコンテナを見つけ、ウィンドウと重なる部分を viewport とする。
+/// 4. コンテナ配下を深さ優先で走査し、候補ノード（矩形と葉かどうか）を集める。
+///    スクロール方向の反対側（すでに通り過ぎた側）にある要素の子孫は辿らずに省く。
+///    締め切り 1 秒・訪問 4000 件・深さ 80 を超えたら諦めて None。
+/// 5. pick_target() で対象を選び、最後にもう一度ウィンドウへの所属を確認して返す。
 pub(crate) unsafe fn prepare(
     pid: i32,
     window_id: u32,
@@ -332,8 +386,12 @@ pub(crate) unsafe fn prepare(
 
 #[cfg(test)]
 mod tests {
+    // 【補足】pick_target / past_edge / clips_axis / intersect は純粋な幾何計算なので、
+    // 実際の AX API なしで矩形データだけを与えて検証している。
     use super::*;
 
+    // 【補足】50px 間隔の行が並ぶリストで、上下左右それぞれ目標位置に最も近い行が選ばれること、
+    // コンテナの端（それ以上進めない）では None になることを検証する。
     #[test]
     fn directional_rows_and_container_end() {
         let viewport = [0.0, 100.0, 800.0, 500.0];
@@ -367,6 +425,8 @@ mod tests {
         assert_eq!(pick_target(viewport, "left", 120.0, &columns), None);
     }
 
+    // 【補足】Chromium のように画面外の行を高さ 1px で下端（y=889）に潰して報告するケース。
+    // 行間隔 45px から distance を行数に換算して clamped 行の何番目を選ぶかを検証する。
     #[test]
     fn chromium_clamped_rows_and_inner_clip() {
         let viewport = [500.0, 290.0, 800.0, 600.0];
@@ -396,6 +456,7 @@ mod tests {
         ));
     }
 
+    // 【補足】viewport 計算は重なりがあり、かつ有限値のときだけ成立することを確認する。
     #[test]
     fn viewport_requires_finite_overlap() {
         assert_eq!(
@@ -412,6 +473,8 @@ mod tests {
         );
     }
 
+    // 【補足】内側コンテナが下端までスクロール済みでも、上側にはみ出しがあれば
+    // その軸のスクロールコンテナとして認識されること（clips_axis は両端を見る）を検証する。
     #[test]
     fn inner_container_at_its_end_still_owns_the_scroll_axis() {
         let frame = [0.0, 100.0, 300.0, 128.0];
@@ -424,6 +487,8 @@ mod tests {
         assert!(clips_axis(frame, "left", clipped_right));
     }
 
+    // 【補足】文書順で可視要素より「前」にある細い行は、端に潰されていても対象にしない
+    // （表示順を逆行してスクロールしてしまうのを防ぐ）ことを、下方向・上方向の両方で検証する。
     #[test]
     fn wrong_edge_slivers_cannot_reverse_the_visible_document_order() {
         let viewport = [144.0, 320.0, 360.0, 120.0];
@@ -448,6 +513,7 @@ mod tests {
         assert_eq!(pick_target(viewport, "up", 120.0, &mirrored), Some(0));
     }
 
+    // 【補足】可視要素が 1 つも無い（順序の手がかりが無い）場合は、従来どおり潰れた行を選ぶことを確認する。
     #[test]
     fn unanchored_clamped_geometry_retains_its_existing_behavior() {
         let viewport = [144.0, 320.0, 360.0, 120.0];

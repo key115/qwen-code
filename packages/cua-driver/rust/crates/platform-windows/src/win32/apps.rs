@@ -7,12 +7,23 @@
 //!
 //! CreateToolhelp32Snapshot、Process32FirstW、Process32NextW を使う。
 //! NtQuerySystemInformation や EnumProcesses と psapi の組み合わせより単純で、移植性も高い。
+//!
+//! 【補足】このファイルの役割: Windows 版 cua-driver（PC 操作エージェントのドライバー）が
+//! 「起動したアプリのプロセスがどれか」を突き止めるための、プロセス列挙ユーティリティ。
+//! - `win32/mod.rs` で `list_processes` / `list_descendants` / `related_processes` が再公開される。
+//! - `tools/impl_.rs` のアプリ起動処理が `related_processes` を呼び、起動後に実体の
+//!   プロセス（ランチャーが別プロセスへ引き継ぐケースを含む）のウィンドウを探す。
+//! - `browser_platform.rs` は `list_descendants` でブラウザの子プロセスを集める。
+//! Java でいう `ProcessHandle.allProcesses()` + `descendants()` に近い処理を Win32 API で自前実装している。
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 
+// 【補足】1 プロセス分のスナップショット情報。Win32 の PROCESSENTRY32W から必要な項目だけを
+// Rust の所有型（String など）にコピーしたもの。`#[derive(Debug, Clone)]` は Java でいう
+// toString() 相当とコピー機能を自動生成する指定。
 #[derive(Debug, Clone)]
 pub struct ProcessInfo {
     pub pid: u32,
@@ -23,6 +34,12 @@ pub struct ProcessInfo {
 /// Return all running processes (pid, parent_pid, executable name).
 ///
 /// 実行中の全プロセスについて、PID、親 PID、実行ファイル名を返す。
+///
+/// 【補足】処理の流れ:
+/// 1. CreateToolhelp32Snapshot でその瞬間の全プロセス一覧のスナップショットを取る（失敗時は空 Vec）。
+/// 2. Process32FirstW で先頭、Process32NextW で次を読み、末尾（エラー）まで繰り返す。
+/// 3. 最後にスナップショットのハンドルを CloseHandle で閉じる（閉じないとハンドルリーク）。
+/// Win32 API 呼び出しは Rust から見て安全性を保証できないため `unsafe` ブロックで囲む。
 pub fn list_processes() -> Vec<ProcessInfo> {
     let mut result = Vec::new();
     unsafe {
@@ -31,6 +48,8 @@ pub fn list_processes() -> Vec<ProcessInfo> {
             Err(_) => return result,
         };
 
+        // 【補足】Win32 の慣習として、構造体のサイズを dwSize に入れてから API に渡す必要がある
+        // （API 側がバージョン判定に使う）。残りのフィールドは `..Default::default()` でゼロ初期化。
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
@@ -54,6 +73,8 @@ pub fn list_processes() -> Vec<ProcessInfo> {
     result
 }
 
+// 【補足】Windows の「ワイド文字列」（UTF-16、NUL 終端の固定長配列）を Rust の String に変換する。
+// 最初の 0 までを有効な文字列とみなし、不正なサロゲートは置換文字にする（lossy）。
 fn decode_wstr(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
@@ -83,6 +104,12 @@ pub fn list_descendants(root_pid: u32) -> Vec<u32> {
     descendants_from_processes(root_pid, &all)
 }
 
+// 【補足】`list_descendants` の本体。プロセス一覧を引数で受け取る形に分けてあるのは、
+// 実際の OS に依存せず単体テスト（下の tests モジュール）で検証できるようにするため。
+// 【注意: 実装との差異】上の doc コメントは「BFS（幅優先）」と書いているが、`frontier.pop()` は
+// Vec の末尾から取り出す（スタック）ため、実際の走査順は深さ優先に近い。テストの期待値
+// `[42, 43, 45, 44]` もこの順序（42 の子 43,45 を追加 → 45 を先に展開 → 43 の子 44）になっている。
+// 子孫の集合としては同じなので、順序に依存しない呼び出し元には影響しない。
 fn descendants_from_processes(root_pid: u32, all: &[ProcessInfo]) -> Vec<u32> {
     let mut result = vec![root_pid];
     let mut frontier = vec![root_pid];
@@ -129,6 +156,10 @@ fn descendants_from_processes(root_pid: u32, all: &[ProcessInfo]) -> Vec<u32> {
 /// `notepad++.exe` はバージョンを除く必要がなく、`notepad++` になる。
 ///
 /// PID の重複を取り除き、名前だけが一致するプロセスよりも子孫のプロセスを先に返す。
+///
+/// 【補足】呼び出し元: `tools/impl_.rs` のアプリ起動処理（起動直後と再スキャン時）。
+/// 名前一致は無関係な同名プロセス（既に起動していた別インスタンスなど）も拾い得るヒューリスティックなので、
+/// 呼び出し側はこの結果を「ウィンドウ探索の候補 PID」として使う。
 pub fn related_processes(root_pid: u32, exe_basename: &str) -> Vec<u32> {
     let mut out = list_descendants(root_pid);
     let prefix = strip_version_suffix(exe_basename);
@@ -190,6 +221,9 @@ mod tests {
         }
     }
 
+    // 【補足】疑似プロセスツリー（42→43→44、42→45、無関係な 99→100）を与え、
+    // root 自身と推移的な子孫だけが返り、別ツリーのプロセスが混ざらないことを検証する。
+    // 実 OS のプロセスに依存しないよう descendants_from_processes を直接呼んでいる。
     #[test]
     fn descendants_include_root_and_only_its_transitive_process_tree() {
         let processes = vec![

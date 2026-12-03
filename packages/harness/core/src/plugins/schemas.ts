@@ -7,9 +7,25 @@
 
 import { z } from 'zod';
 
+// 【補足】このファイルの役割: プラグイン/マーケットプレイスの各種 JSON（plugin.json、marketplace.json、
+// hooks.json、known_marketplaces.json、installed_plugins_v2.json など）の形を zod スキーマで定義し、
+// 実行時の検証と TypeScript の型（z.infer）の両方をここから得る。
+// zod は「スキーマを書くと検証関数と型が同時に手に入る」ライブラリで、Java の Bean Validation
+// （@NotNull 等）と DTO クラスを 1 か所で書くイメージ。
+//   - .refine(fn, {message}) : 独自の検証条件を追加
+//   - .transform(fn)          : 検証後に値を変換（パース結果の型も変わる）
+//   - .partial()              : 全プロパティを省略可能にする
+//   - .passthrough()          : 未知のプロパティを捨てずに残す（既定では除去される）
+//   - .describe('...')        : スキーマの説明文（JSON Schema 生成などに使われる文字列。コード上の値）
+// 主な利用箇所: pluginLoader.ts（マニフェスト検証）、management/marketplaceManager.ts、
+// management/installedPluginsManager.ts、types.ts（型の再エクスポート）。
+
 /**
  * Reserved namespaces in the existing managed-installation protocol.
  * Ordinary marketplace manifests must not claim these namespaces.
+ * （既存の管理インストール（企業配布）プロトコルで予約されている名前空間。
+ * 通常のマーケットプレイスのマニフェストはこれらの名前を名乗ってはならない）
+ * 【補足】`as const` を付けると配列が readonly のタプル型になり、要素も文字列リテラル型として扱われる。
  */
 export const ENTERPRISE_MARKETPLACE_PREFIXES = [
   'qoder-enterprise-',
@@ -18,6 +34,9 @@ export const ENTERPRISE_MARKETPLACE_PREFIXES = [
 
 // ---------------------------------------------------------------------------
 // Helper: Relative path validators
+// （補助: 相対パスの検証器）
+// 【補足】マニフェスト内のパスは必ず "./" で始まる相対パスに限定する。絶対パスでプラグイン外の
+// ファイルを指させないための最初の防御線（"./../" のような抜け道はローダー側の検査に任せる）。
 // ---------------------------------------------------------------------------
 
 const RelativePath = z
@@ -35,15 +54,17 @@ const RelativeMarkdownPath = RelativePath.refine((p) => p.endsWith('.md'), {
   message: 'Path must end with .md',
 });
 
-const RelativeCommandPath = RelativePath; // Commands can be .md files or directories
+const RelativeCommandPath = RelativePath; // Commands can be .md files or directories （コマンドは .md ファイルでもディレクトリでもよい）
 
 // ---------------------------------------------------------------------------
 // Marketplace name protection
+// （マーケットプレイス名の保護: 公式を装った名前によるなりすましを防ぐ）
 // ---------------------------------------------------------------------------
 
 /**
  * Official marketplace names reserved for the platform.
  * Third parties cannot use these names.
+ * （プラットフォーム用に予約された公式マーケットプレイス名。第三者はこれらの名前を使えない）
  */
 export const ALLOWED_OFFICIAL_MARKETPLACE_NAMES = new Set([
   'qoder-marketplace',
@@ -53,6 +74,8 @@ export const ALLOWED_OFFICIAL_MARKETPLACE_NAMES = new Set([
 
 /**
  * Pattern to detect names that impersonate official marketplaces.
+ * （公式マーケットプレイスになりすます名前を検出するパターン）
+ * 【補足】例: "official-qoder"、"qoder_official"、"qoder-plugins-x" のような名前にマッチする（大文字小文字無視）。
  */
 export const BLOCKED_OFFICIAL_NAME_PATTERN =
   /(?:official[^a-z0-9]*(qoder)|(?:qoder)[^a-z0-9]*official|^(?:qoder)[^a-z0-9]*(marketplace|plugins|official))/i;
@@ -61,6 +84,10 @@ const NON_ASCII_PATTERN = /[^\u0020-\u007E]/;
 
 /**
  * Check if a marketplace name impersonates an official marketplace.
+ * （マーケットプレイス名が公式マーケットプレイスになりすましていないかを調べる。
+ * 許可リストの公式名なら false、非 ASCII を含むか禁止パターンにマッチすれば true）
+ * 【補足】NON_ASCII_PATTERN は「表示可能な ASCII 以外の文字」。キリル文字などラテン文字に似た文字
+ * （ホモグリフ）で公式名を装う攻撃を防ぐため、非 ASCII を含む名前は一律ブロックする。
  */
 export function isBlockedOfficialName(name: string): boolean {
   if (ALLOWED_OFFICIAL_MARKETPLACE_NAMES.has(name.toLowerCase())) {
@@ -74,6 +101,10 @@ export function isBlockedOfficialName(name: string): boolean {
 
 /**
  * Marketplace name schema with validation.
+ * （検証付きのマーケットプレイス名スキーマ）
+ * 【補足】英数字始まり・英数字/ハイフン/ドット/アンダースコアのみ・100 文字以内に加え、
+ * なりすまし名、内部用の予約名（inline / builtin / local / flag）、企業配布用の接頭辞を拒否する。
+ * 予約名は LoadedPlugin.source などで特別な意味を持つため、マーケットプレイス名と衝突させない。
  */
 export const MarketplaceNameSchema = z
   .string()
@@ -116,6 +147,7 @@ export const MarketplaceNameSchema = z
 
 // ---------------------------------------------------------------------------
 // Plugin author
+// （プラグインの作者情報）
 // ---------------------------------------------------------------------------
 
 export const PluginAuthorSchema = z.object({
@@ -126,6 +158,8 @@ export const PluginAuthorSchema = z.object({
 
 // ---------------------------------------------------------------------------
 // Dependency references (must be before PluginManifestMetadataSchema)
+// （依存関係の参照。PluginManifestMetadataSchema より前に定義しなければならない）
+// 【補足】const は宣言より前で参照できない（TDZ: Temporal Dead Zone）ため、使う側より先に書く必要がある。
 // ---------------------------------------------------------------------------
 
 const DEP_REF_REGEX =
@@ -138,6 +172,17 @@ const DEP_REF_REGEX =
  *   "plugin"              → bare, resolved against declaring plugin's marketplace
  *   "plugin@marketplace"  → qualified
  *   "plugin@mkt@^1.2"    → trailing @^version silently stripped
+ *
+ * 日本語
+ * プラグインの `dependencies` 配列の要素を表すスキーマ。
+ *
+ * 受け付ける形式:
+ *   "plugin"              → 名前のみ。宣言しているプラグイン自身のマーケットプレイスで解決する
+ *   "plugin@marketplace"  → マーケットプレイス付きの完全修飾名
+ *   "plugin@mkt@^1.2"     → 末尾の @^バージョン は黙って取り除かれる（バージョン指定は未対応）
+ *
+ * 【補足】オブジェクト形式 { name, marketplace? } も受け付け、どちらも transform で
+ * "name" または "name@marketplace" という文字列に統一される。
  */
 export const DependencyRefSchema = z.union([
   z
@@ -165,6 +210,7 @@ export const DependencyRefSchema = z.union([
 
 // ---------------------------------------------------------------------------
 // Plugin manifest metadata
+// （プラグインマニフェスト plugin.json の基本メタデータ: 名前・バージョン・説明・作者・依存関係など）
 // ---------------------------------------------------------------------------
 
 const PluginManifestMetadataSchema = z.object({
@@ -207,6 +253,7 @@ const PluginManifestMetadataSchema = z.object({
 
 // ---------------------------------------------------------------------------
 // Plugin hooks
+// （プラグインのフック）
 // ---------------------------------------------------------------------------
 
 /**
@@ -216,6 +263,13 @@ const PluginManifestMetadataSchema = z.object({
  * mapping HookEventName to arrays of HookDefinition.
  * We use z.record here since the actual HookDefinition validation happens
  * at the hook system level.
+ *
+ * 日本語
+ * プラグインのフック設定（hooks.json）のスキーマ。
+ *
+ * hooks フィールドは設定ファイル（settings）レベルのフック設定と同じ形式で、HookEventName を
+ * HookDefinition の配列に対応付ける。実際の HookDefinition の検証はフックシステム側で行うため、
+ * ここでは緩い z.record を使っている。
  */
 export const PluginHooksConfigSchema = z
   .record(z.string(), z.array(z.record(z.string(), z.unknown())))
@@ -229,6 +283,10 @@ export const PluginHooksSchema = z.object({
   hooks: PluginHooksConfigSchema.describe('The hooks provided by the plugin'),
 });
 
+// 【補足】plugin.json の "hooks" は 3 通りの書き方を許す:
+//   1. 追加の hooks JSON ファイルへの相対パス（"./extra-hooks.json"）
+//   2. インラインのフック設定オブジェクト
+//   3. 上記 1・2 を混ぜた配列
 const PluginManifestHooksSchema = z
   .object({
     hooks: z.union([
@@ -248,10 +306,14 @@ const PluginManifestHooksSchema = z
 
 // ---------------------------------------------------------------------------
 // Plugin commands
+// （プラグインのスラッシュコマンド）
 // ---------------------------------------------------------------------------
 
 /**
  * Schema for command metadata when using object-mapping format.
+ * （オブジェクト形式（コマンド名 → 設定）で宣言したときのコマンドメタデータのスキーマ）
+ * 【補足】source（Markdown ファイルのパス）と content（インライン Markdown）は必ずどちらか一方だけを持つ
+ * （末尾の refine で排他チェック）。context が "fork" ならサブエージェントで隔離実行する。
  */
 export const CommandMetadataSchema = z
   .object({
@@ -299,6 +361,8 @@ export const CommandMetadataSchema = z
     },
   );
 
+// 【補足】plugin.json の "commands" は、パス 1 つ / パスの配列 / 「コマンド名 → メタデータ」のオブジェクト
+// のいずれか。オブジェクト形式のキーがそのままスラッシュコマンド名になる。
 const PluginManifestCommandsSchema = z
   .object({
     commands: z.union([
@@ -319,6 +383,7 @@ const PluginManifestCommandsSchema = z
 
 // ---------------------------------------------------------------------------
 // Plugin agents
+// （プラグインのサブエージェント定義: .md ファイルのパス 1 つ or 配列）
 // ---------------------------------------------------------------------------
 
 const PluginManifestAgentsSchema = z
@@ -334,6 +399,7 @@ const PluginManifestAgentsSchema = z
 
 // ---------------------------------------------------------------------------
 // Plugin skills
+// （プラグインのスキル: スキルディレクトリのパス 1 つ or 配列）
 // ---------------------------------------------------------------------------
 
 const PluginManifestSkillsSchema = z
@@ -349,6 +415,7 @@ const PluginManifestSkillsSchema = z
 
 // ---------------------------------------------------------------------------
 // Plugin output styles
+// （プラグインの出力スタイル: 応答の書き方を変えるスタイル定義）
 // ---------------------------------------------------------------------------
 
 const PluginManifestOutputStylesSchema = z
@@ -368,6 +435,7 @@ const PluginManifestOutputStylesSchema = z
 
 // ---------------------------------------------------------------------------
 // Plugin workflows
+// （プラグインのワークフロー）
 // ---------------------------------------------------------------------------
 
 const PluginManifestWorkflowsSchema = z
@@ -384,12 +452,16 @@ const PluginManifestWorkflowsSchema = z
 
 // ---------------------------------------------------------------------------
 // MCP servers
+// （MCP サーバー）
 // ---------------------------------------------------------------------------
 
 /**
  * MCP server configuration schema.
  * We intentionally keep this loose since the real MCPServerConfig class
  * handles detailed validation.
+ * （MCP サーバー設定のスキーマ。詳細な検証は本物の MCPServerConfig クラスが行うので、
+ * ここでは意図的に緩くしている）
+ * 【補足】command/args/env はローカルプロセス起動型（stdio）、url はリモート接続型（SSE/HTTP）で使う。
  */
 export const McpServerConfigSchema = z
   .object({
@@ -399,8 +471,9 @@ export const McpServerConfigSchema = z
     url: z.string().optional(),
     type: z.string().optional(),
   })
-  .passthrough(); // Allow additional MCP config fields
+  .passthrough(); // Allow additional MCP config fields （その他の MCP 設定フィールドも許可する）
 
+// 【補足】"mcpServers" は .mcp.json 形式ファイルへのパス / インライン設定 / それらの配列のいずれか。
 const PluginManifestMcpServerSchema = z
   .object({
     mcpServers: z.union([
@@ -424,6 +497,7 @@ const PluginManifestMcpServerSchema = z
 
 // ---------------------------------------------------------------------------
 // Plugin settings
+// （プラグインが有効時に設定へマージする値。許可リストのキーだけが残る）
 // ---------------------------------------------------------------------------
 
 const PluginManifestSettingsSchema = z
@@ -440,6 +514,9 @@ const PluginManifestSettingsSchema = z
 /**
  * Fields recognized from other CLI implementations but not yet implemented.
  * Accepted to avoid hard validation errors; ignored at runtime with a warning.
+ * （他の CLI 実装では認識されるが、まだ実装されていないフィールド。検証エラーで弾かないよう
+ * 受け付けるが、実行時には警告を出して無視する）
+ * 【補足】他製品向けに書かれたプラグインをそのまま読み込めるようにするための互換措置【推測】。
  */
 const PluginManifestForeignSchema = z
   .object({
@@ -464,6 +541,12 @@ const PluginManifestForeignSchema = z
  * only requires touching the schema definition above.
  *
  * Used by validation and loader to emit warnings instead of errors.
+ *
+ * 日本語
+ * 認識はするがまだ実装していないマニフェストのフィールド名の集合。PluginManifestForeignSchema から
+ * 導出しているので、新しい未実装フィールドを足すときは上のスキーマ定義だけを変えればよい。
+ *
+ * 検証処理とローダーが、エラーではなく警告を出すために使う。
  */
 export const RECOGNIZED_BUT_UNIMPLEMENTED_FIELDS: ReadonlySet<string> = new Set(
   Object.keys(PluginManifestForeignSchema.shape),
@@ -471,6 +554,7 @@ export const RECOGNIZED_BUT_UNIMPLEMENTED_FIELDS: ReadonlySet<string> = new Set(
 
 // ---------------------------------------------------------------------------
 // Plugin manifest (plugin.json) — the main schema
+// （プラグインマニフェスト plugin.json — 中心となるスキーマ）
 // ---------------------------------------------------------------------------
 
 /**
@@ -481,6 +565,17 @@ export const RECOGNIZED_BUT_UNIMPLEMENTED_FIELDS: ReadonlySet<string> = new Set(
  *
  * Unknown top-level fields are silently stripped (zod default).
  * Nested config objects remain strict.
+ *
+ * 日本語
+ * プラグインマニフェストファイル（plugin.json）。
+ *
+ * マニフェストの構造を検証し、ディスクからプラグインを読み込む際の実行時型チェックを提供する。
+ *
+ * 未知のトップレベルフィールドは黙って取り除かれる（zod の既定動作）。
+ * 入れ子の設定オブジェクトは厳格なまま。
+ *
+ * 【補足】上で個別に定義した部分スキーマ（メタデータ、hooks、commands、agents、skills …）の `.shape`
+ * （プロパティ定義のオブジェクト）をスプレッド構文 `...` で 1 つのオブジェクトに合成している。
  */
 export const PluginManifestSchema = z.object({
   ...PluginManifestMetadataSchema.shape,
@@ -497,10 +592,12 @@ export const PluginManifestSchema = z.object({
 
 // ---------------------------------------------------------------------------
 // Plugin ID
+// （プラグイン ID）
 // ---------------------------------------------------------------------------
 
 /**
  * Plugin ID format: "plugin-name@marketplace-name"
+ * （プラグイン ID の形式: "プラグイン名@マーケットプレイス名"）
  */
 export const PluginIdSchema = z
   .string()
@@ -517,6 +614,16 @@ export const PluginIdSchema = z
  * Keep this deliberately local to persisted installed-plugin files: slash
  * marketplace IDs are migration input, not part of the public PluginId
  * contract and must never be produced by new writes.
+ *
+ * 日本語
+ * マーケットプレイスの取得元がマニフェスト宣言の名前に正規化される前に、旧 QoderCLI が書いた状態を
+ * 読めるようにするための互換措置。そうした記録の一部は "owner/repo" のような取得元風の
+ * マーケットプレイス部分を持つ。
+ *
+ * これは意図的に、永続化されたインストール済みプラグインのファイルに限定している。スラッシュを含む
+ * マーケットプレイス ID は移行のための入力であり、公開の PluginId の仕様には含まれず、
+ * 新たな書き込みで決して生成してはならない。
+ * 【補足】例: "my-plugin@owner/repo" は読み込み時のみ許容される。
  */
 const PersistedPluginIdSchema = z.union([
   PluginIdSchema,
@@ -529,11 +636,21 @@ const PersistedPluginIdSchema = z.union([
 ]);
 
 // (DependencyRefSchema moved above PluginManifestMetadataSchema)
+// （DependencyRefSchema は PluginManifestMetadataSchema より上に移動した）
 
 // ---------------------------------------------------------------------------
 // Plugin source (for marketplace entries)
+// （プラグインの取得元。マーケットプレイスの各エントリで指定する）
+// 【補足】PluginSource は次のいずれか:
+//   - "./plugins/foo" のような文字列: マーケットプレイスのリポジトリ内の相対パス（その場でロード）
+//   - { source: 'archive' }: ZIP の直接ダウンロード（sha256 で改ざん検査）
+//   - { source: 'npm' | 'pip' }: パッケージレジストリから取得
+//   - { source: 'url' | 'github' }: git リポジトリ（ref/sha で版を固定可能）
+//   - { source: 'git-subdir' }: git リポジトリ内のサブディレクトリ（モノレポ用）
 // ---------------------------------------------------------------------------
 
+// 【補足】npm パッケージ名の検証。".." や "//" を含む名前（パストラバーサル: ディレクトリ外への脱出）を拒否し、
+// "@scope/name" か "name" の形式だけを受け付ける。
 const NpmPackageNameSchema = z
   .string()
   .refine(
@@ -554,6 +671,7 @@ const gitSha = z
     'Must be a full 40-character lowercase git commit SHA',
   );
 
+// 【補足】SHA-256 の 16 進文字列（64 桁）。大文字も受け付け、transform で小文字に統一して比較しやすくする。
 export const Sha256HexSchema = z
   .string()
   .regex(/^[a-fA-F0-9]{64}$/, 'Must be a 64-character hex SHA256 digest')
@@ -604,6 +722,8 @@ export const PluginSourceSchema = z.union([
 
 /**
  * Check if a plugin source is a local path (stored in marketplace directory).
+ * （プラグインの取得元がローカルパス（マーケットプレイスのディレクトリ内に置かれている）かを調べる）
+ * 【補足】戻り値の型 `source is string` は型述語。true のとき呼び出し側で source が string 型に絞り込まれる。
  */
 export function isLocalPluginSource(source: PluginSource): source is string {
   return typeof source === 'string' && source.startsWith('./');
@@ -611,6 +731,11 @@ export function isLocalPluginSource(source: PluginSource): source is string {
 
 // ---------------------------------------------------------------------------
 // Marketplace source
+// （マーケットプレイスの取得元）
+// 【補足】z.discriminatedUnion('source', [...]) は source プロパティの値で分岐するユニオン。
+// url（marketplace.json の直接 URL）/ github / git / npm / file / directory に加え、
+// hostPattern・pathPattern は strictKnownMarketplaces（許可するマーケットプレイスの制限）で使う照合用パターン、
+// settings は設定ファイル内にインラインで書かれたマーケットプレイス。
 // ---------------------------------------------------------------------------
 
 export const MarketplaceSourceSchema = z.discriminatedUnion('source', [
@@ -690,6 +815,8 @@ export const MarketplaceSourceSchema = z.discriminatedUnion('source', [
 
 /**
  * Whether a marketplace source points at a local filesystem path.
+ * （マーケットプレイスの取得元がローカルのファイルシステム上のパスを指しているか）
+ * 【補足】`Extract<Union, {source: 'file' | 'directory'}>` はユニオンから条件に合う型だけを取り出す組み込み型。
  */
 export function isLocalMarketplaceSource(
   source: MarketplaceSource,
@@ -699,6 +826,10 @@ export function isLocalMarketplaceSource(
 
 // ---------------------------------------------------------------------------
 // Marketplace entry (a plugin listing in a marketplace)
+// （マーケットプレイスのエントリ: マーケットプレイスに掲載された 1 プラグイン分）
+// 【補足】マニフェストの全項目を省略可能にした上で（partial）、name・source を必須にし、
+// category/tags/strict を追加（extend）している。strict が false なら、プラグインフォルダに plugin.json が
+// 無くてもマーケットプレイスのエントリ自体をマニフェストとして使う。
 // ---------------------------------------------------------------------------
 
 export const PluginMarketplaceEntrySchema =
@@ -727,6 +858,7 @@ export const PluginMarketplaceEntrySchema =
 
 // ---------------------------------------------------------------------------
 // Marketplace manifest (marketplace.json)
+// （マーケットプレイスのマニフェスト marketplace.json）
 // ---------------------------------------------------------------------------
 
 export const PluginMarketplaceSchema = z.object({
@@ -762,6 +894,10 @@ export const PluginMarketplaceSchema = z.object({
 
 // ---------------------------------------------------------------------------
 // Installed plugins state
+// （インストール済みプラグインの状態ファイル）
+// 【補足】V1: 1 プラグイン ID に 1 件の記録（InstalledPluginSchema）。IDE 製品が書く共有ファイルの形式。
+// V2: 1 プラグイン ID にスコープ別のエントリ配列（PluginInstallationEntrySchema）。CLI 専用ファイルの形式。
+// スコープ: managed（企業配布）/ user（ユーザー全体）/ project（プロジェクト共有）/ local（プロジェクト内の個人用）。
 // ---------------------------------------------------------------------------
 
 export const PluginScopeSchema = z.enum([
@@ -811,6 +947,7 @@ export const PluginInstallationEntrySchema = z.object({
     .describe('Git commit SHA for git-based plugins'),
   // Enterprise plugin (scope=managed) metadata. All optional; only populated
   // on managed entries.
+  // エンタープライズプラグイン（scope=managed）用のメタデータ。すべて省略可能で、managed のエントリにだけ設定される。
   orgId: z
     .string()
     .optional()
@@ -847,6 +984,10 @@ export const PluginInstallationEntrySchema = z.object({
   // doesn't silently drop them. Without this, Zod's default strip discards any
   // field the CLI doesn't model, permanently losing it on the next
   // install/uninstall/update.
+  // 兄弟製品が所有する未知のフィールド（例: IDE の `source` マーカー）を読み込み時に保持する。
+  // こうすると、後で `saveInstalledPluginsToDisk` が状態全体を書き直しても黙って消えない。
+  // これが無いと、zod の既定の除去動作で CLI がモデル化していないフィールドが捨てられ、
+  // 次のインストール/アンインストール/更新でそれが永久に失われてしまう。
   .passthrough();
 
 export const InstalledPluginsFileSchemaV1 = z.object({
@@ -870,6 +1011,7 @@ export const InstalledPluginsFileSchema = z.union([
 
 // ---------------------------------------------------------------------------
 // Known marketplaces state
+// （登録済みマーケットプレイスの状態 known_marketplaces.json: 名前 → 取得元・ローカルキャッシュ位置・更新日時）
 // ---------------------------------------------------------------------------
 
 export const KnownMarketplaceSchema = z.object({
@@ -899,6 +1041,9 @@ export const KnownMarketplacesFileSchema = z.record(
 
 // ---------------------------------------------------------------------------
 // Inferred types
+// （スキーマから推論した型）
+// 【補足】z.infer<typeof XxxSchema> はスキーマから TypeScript の型を自動生成する。スキーマを変えれば
+// 型も追従するので、検証ルールと型定義が食い違わない。
 // ---------------------------------------------------------------------------
 
 export type CommandMetadata = z.infer<typeof CommandMetadataSchema>;

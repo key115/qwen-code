@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッションブラウザー（過去の会話を選んで再開する画面、../SessionBrowser.tsx）の
+// 補助表示部品をまとめたもの。
+// - SearchModeDisplay: 検索モード中の入力欄（入力済みの検索語と、キャンセル方法の案内）。
+// - NoResultsDisplay: 検索結果 0 件のときのメッセージ。
+// どちらも SessionBrowser.tsx から state（SessionBrowserState）を受け取って描画するだけで、状態は持たない。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { Colors } from '../../colors.js';
@@ -41,6 +46,8 @@ export const NoResultsDisplay = ({
   state: SessionBrowserState;
 }): React.JSX.Element => {
   const i18n = useI18nService();
+  // 【補足】「どの範囲を検索したか」をメッセージに含める。優先順位は
+  // 全プロジェクト → 現在のワークツリー（git worktree）のみ → 全ワークツリー。三項演算子の入れ子で選んでいる。
   return (
     <Box marginTop={1}>
       <Text color={Colors.Gray} dimColor>

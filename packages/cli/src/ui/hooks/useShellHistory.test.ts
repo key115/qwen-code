@@ -5,6 +5,16 @@
  */
 // @vitest-environment jsdom
 
+// 【補足】このファイルの役割: シェルモード（入力欄で `!` から始めるシェルコマンド実行）の
+// コマンド履歴を管理するフック useShellHistory（./useShellHistory.ts）の単体テスト。
+// - 呼び出し元: packages/cli/src/ui/components/InputPrompt.tsx（上下キーで過去のシェルコマンドを呼び出す）。
+// - 履歴はプロジェクトごとのファイル（Storage.getHistoryFilePath()）に保存される。
+//   読み込み時は「新しい順」、ファイルには「古い順の JSON 配列」で書き込む。
+//   旧形式（1 行 1 コマンドのテキスト）も読めることを確認している。
+// - 実ファイル（OS の一時ディレクトリ）に読み書きし、追記処理 appendShellHistoryFile を
+//   「本物を呼ぶスパイ」にして、書き込みの直列化・別ファイルの並行性・終了時の書き込み待ち
+//   （runExitCleanup）を検証する。
+
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { useShellHistory } from './useShellHistory.js';
 import * as fs from 'node:fs/promises';
@@ -17,11 +27,16 @@ import {
   runExitCleanup,
 } from '../../utils/cleanup.js';
 
+// 【補足】vi.mock のファクトリから参照するためのテスト用の入れ物（vi.hoisted で先に作る）。
+// realAppend には本物の appendShellHistoryFile を保存し、テストで「止めてから本物を呼ぶ」実装を作るのに使う。
+// error はロガーの error をスパイして、失敗がログに出たことを確認するために使う。
 const testDoubles = vi.hoisted(() => ({
   realAppend: undefined as typeof appendShellHistoryFile | undefined,
   error: vi.fn(),
 }));
 
+// 【補足】appendShellHistoryFile を「中身は本物のまま呼び出しを記録する」vi.fn でくるむ。
+// テストごとに mockImplementationOnce で一時的に挙動（待機など）を差し込める。
 vi.mock('../../utils/shell-history-file.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../../utils/shell-history-file.js')>();
@@ -32,6 +47,8 @@ vi.mock('../../utils/shell-history-file.js', async (importOriginal) => {
   };
 });
 
+// 【補足】core はこのフックが使う最小限（isNodeError、ロガー、Storage の型）だけを差し替える。
+// core 全体を読み込まずに済み、ロガーの error 呼び出しをテストから観測できる。
 vi.mock('@qwen-code/qwen-code-core', () => ({
   isNodeError: (err: unknown): err is NodeJS.ErrnoException =>
     typeof err === 'object' && err !== null && 'code' in err,
@@ -49,6 +66,7 @@ let historyFilePath: string;
 let historyStorage: Storage;
 let scratchDir: string;
 
+// 【補足】テスト用の一時ファイルを指す Storage で useShellHistory を呼ぶヘルパー。
 function useTestShellHistory() {
   return useShellHistory(PROJECT_ROOT, historyStorage);
 }
@@ -57,6 +75,7 @@ async function readPersistedHistory(): Promise<string[]> {
   return JSON.parse(await fs.readFile(historyFilePath, 'utf8')) as string[];
 }
 
+// 【補足】書き込みは非同期なので、waitFor で「ファイル内容が期待値になるまで」繰り返し確認する。
 async function expectPersistedHistory(expected: string[]) {
   await waitFor(async () => {
     expect(await readPersistedHistory()).toEqual(expected);
@@ -64,6 +83,8 @@ async function expectPersistedHistory(expected: string[]) {
 }
 
 describe('useShellHistory', () => {
+  // 【補足】各テストごとに専用の一時ディレクトリを作り、履歴ファイルの置き場所にする。
+  // 終了時処理の登録（cleanup.ts）もリセットし、前のテストの登録が残らないようにする。
   beforeEach(async () => {
     vi.clearAllMocks();
     _resetCleanupFunctionsForTest();
@@ -100,6 +121,8 @@ describe('useShellHistory', () => {
     expect(command).toBe('cmd2');
   });
 
+  // 【補足】まず既存ファイルで読み込んだ後、存在しないファイルを指す Storage に切り替える。
+  // 前の履歴が残らず空になること、読むだけでファイルを勝手に作らないこと（ENOENT のまま）を確認する。
   it('should handle a nonexistent history file gracefully', async () => {
     const existingFile = path.join(scratchDir, 'existing-history');
     await fs.writeFile(existingFile, 'existing');
@@ -126,6 +149,9 @@ describe('useShellHistory', () => {
     });
   });
 
+  // 【補足】同じファイルへの連続追加が直列化（前の書き込み完了を待ってから次を書く）されることを検証する。
+  // 1 回目の追記を firstWaiting で止めておき、その間に 2 回目を追加しても append がまだ 1 回しか
+  // 呼ばれないことを確認する。並行に書くと読み込み→追記→保存が交錯し、コマンドが失われうるため。
   it('serializes rapid additions on the real write path', async () => {
     await fs.writeFile(historyFilePath, 'seed');
     const append = vi.mocked(appendShellHistoryFile);
@@ -153,6 +179,8 @@ describe('useShellHistory', () => {
     await expectPersistedHistory(['seed', 'first', 'second']);
   });
 
+  // 【補足】直列化はファイル単位であることを検証する。ファイル A への書き込みが止まっていても、
+  // 別のファイル B（例: 別プロジェクトに切り替えた後）への書き込みは待たされずに完了する。
   it('does not block a different file while one append is pending', async () => {
     await fs.writeFile(historyFilePath, 'seed-a');
     const otherFile = path.join(scratchDir, 'other_history');
@@ -195,6 +223,9 @@ describe('useShellHistory', () => {
     await expectPersistedHistory(['seed-a', 'first-a']);
   });
 
+  // 【補足】通常ファイルの「下」にパスを作る（ファイルをディレクトリ扱いする）ことで、読み書きを必ず失敗させる。
+  // 失敗はロガーに記録されるだけで、未処理の Promise 拒否（unhandled rejection）として
+  // プロセスを落とさないことを確認する。
   it('logs asynchronous append failures without an unhandled rejection', async () => {
     await fs.writeFile(historyFilePath, 'ordinary file');
     historyFilePath = path.join(historyFilePath, 'shell_history');
@@ -215,6 +246,9 @@ describe('useShellHistory', () => {
     );
   });
 
+  // 【補足】CLI 終了時の後始末（runExitCleanup）が、保留中の履歴書き込みの完了を待つことを検証する。
+  // フックがアンマウント済みでも待つ。待たないと、終了直前に実行したコマンドが履歴に残らない。
+  // _testPerFnTimeoutMs などはテスト用に短くしたタイムアウト。
   it('drains queued writes during exit even after the hook unmounts', async () => {
     await fs.writeFile(historyFilePath, 'seed');
     const append = vi.mocked(appendShellHistoryFile);
@@ -252,6 +286,8 @@ describe('useShellHistory', () => {
     ]);
   });
 
+  // 【補足】終了時の後始末の実行中に、別ファイルへの書き込みが新たに積まれた場合も、
+  // それが終わるまで後始末が完了しないこと（両ファイルとも最後まで書かれること）を検証する。
   it('drains a second file appended while exit cleanup is running', async () => {
     const firstFile = historyFilePath;
     const secondFile = path.join(scratchDir, 'second-shell-history');
@@ -340,6 +376,8 @@ describe('useShellHistory', () => {
     expect(command).toBe('new_command');
   });
 
+  // 【補足】改行を含むコマンドが、保存→再読み込みしても 1 つのコマンドのまま保たれることを確認する。
+  // 旧形式（1 行 1 コマンド）だと改行で分割されてしまうため、JSON 形式で保存している。
   it('should preserve multi-line commands after reloading history', async () => {
     const multiLineCommand = 'for f in a b; do\n  echo "$f"\ndone';
     await fs.writeFile(historyFilePath, 'existing');
@@ -444,6 +482,8 @@ describe('useShellHistory', () => {
     expect(command).toBe('');
   });
 
+  // 【補足】空白だけのコマンドは追加しない。続けて追加した 'sentinel' の書き込み完了を待つことで、
+  // 「空白コマンドが書かれていない」ことを確実に判定している（何も書かれないことは待てないため）。
   it('should not add empty or whitespace-only commands to history', async () => {
     await fs.writeFile(historyFilePath, 'existing');
     const { result } = renderHook(() => useTestShellHistory());
@@ -457,6 +497,8 @@ describe('useShellHistory', () => {
     await expectPersistedHistory(['existing', 'sentinel']);
   });
 
+  // 【補足】履歴は最大 100 件に切り詰める。120 件の既存履歴に 1 件足すと、古い 21 件が捨てられ、
+  // old_cmd_21〜119（99 件）+ new_cmd の 100 件が保存される。
   it('should truncate history to MAX_HISTORY_LENGTH (100)', async () => {
     const oldCommands = Array.from({ length: 120 }, (_, i) => `old_cmd_${i}`);
     await fs.writeFile(historyFilePath, oldCommands.join('\n'));
@@ -477,6 +519,7 @@ describe('useShellHistory', () => {
     const { result } = renderHook(() => useTestShellHistory());
 
     // Initial state: ['cmd3', 'cmd2', 'cmd1']
+    // 初期状態（新しい順に読み込まれた履歴）: ['cmd3', 'cmd2', 'cmd1']
     await waitFor(() =>
       expect(result.current.history).toEqual(['cmd3', 'cmd2', 'cmd1']),
     );
@@ -485,6 +528,8 @@ describe('useShellHistory', () => {
       result.current.addCommandToHistory('cmd1');
     });
 
+    // 【補足】ファイルは古い順、メモリ上の history は新しい順なので、並びが逆になる。
+    // 再追加した cmd1 は重複せず、最新の位置へ移動する。
     await expectPersistedHistory(['cmd2', 'cmd3', 'cmd1']);
     expect(result.current.history).toEqual(['cmd1', 'cmd3', 'cmd2']);
   });

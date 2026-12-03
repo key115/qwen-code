@@ -23,6 +23,17 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: セッションのジャーナル（履歴の追記ログ）を書き込む各経路が、決められた
+// ロック順序を守ることを検証する「ロック契約」テスト。
+// 契約の要点:
+//   - まずセッションの「ルート」行（ma_session）をロックし、その後で「ヘッド」行（ma_session_head）を扱う（root → head）
+//   - ルートとヘッドの操作は同じ 1 つのトランザクション内で行う
+//   - 不要なロック（テナントガード ma_tenant_guard、ストレージ行の FOR UPDATE など）を取らない
+// 順序がばらばらだと、複数の書き込みが逆順にロックを取り合ってデッドロックが起きるため、この契約が重要。
+// 仕組み: StoreLockTrace（DataSource をラップして発行 SQL・接続・トランザクション境界を記録するテスト用部品）で
+// 実際に発行された SQL を観測し、assertRootBeforeHead / assertOneTransaction で順序を検査する。
+// raw はストア本体、proxy は AgentLockContractTest.transactional() でトランザクション境界を付けた版。
+// notifications はコミット後通知の回数で、通知時点で既に COMMIT 済みであることもチェックしている。
 class JournalLockContractTest {
     private static final String TENANT = "journal-tenant";
     private static final String SESSION = "journal-session";
@@ -54,6 +65,8 @@ class JournalLockContractTest {
         trace.clear();
     }
 
+    // 【補足】ジャーナルを書く 6 つの経路（コミット・封印・復旧ブロック・公開・ツール結果公開・writer 更新）それぞれで、
+    // root → head の順に、1 トランザクション内で、各 1 回だけロックされることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"commit", "seal", "block", "publication", "tool-result", "renew"})
     void journalEntriesUseOneRootAndHeadInTheSameTransaction(String route) {
@@ -89,6 +102,7 @@ class JournalLockContractTest {
         trace.assertRootBeforeHead(TENANT, SESSION);
         trace.assertOneTransaction(TENANT, SESSION);
 
+        // 【補足】第 7 引数を true（配置を伴う公開）にすると、runtime_placement は参照するが output_publication 系は参照しない。
         trace.clear();
         transactions.execute(status -> raw.lockPublicationWriter(TENANT, "workspace", SESSION, "writer", 1, TOKEN,
                 true, false));
@@ -97,6 +111,9 @@ class JournalLockContractTest {
                 .noneMatch(sql -> sql.contains("output_publication"));
     }
 
+    // 【補足】セッションにストレージ（ma_storage / ma_storage_owner）を紐付けた状態で、各経路がストレージ行を 2 回読むことを確認する。
+    // 通常の経路はロック無しの読み取りだけ、配置を伴う公開（placement-publication）だけが FOR UPDATE / FOR SHARE で
+    // ロックする。通常経路で不必要にストレージをロックすると、同じストレージを使う他セッションと競合してしまう。
     @ParameterizedTest
     @ValueSource(strings = {"publication", "placement-publication", "commit", "tool-result"})
     void ordinaryJournalAndPublicationCheckStorageWithoutLocking(String route) {
@@ -125,6 +142,8 @@ class JournalLockContractTest {
         trace.assertOneTransaction(TENANT, SESSION);
     }
 
+    // 【補足】同じコミットを再送（replay、冪等な再実行）すると、ヘッドをロックする前に「既に適用済み」として返り、
+    // 通知も重複しないことを確認する。ルートのロックは 1 回だけ取る。
     @Test
     void ordinaryReplayReturnsBeforeLockingTheHead() {
         proxy.commit(TENANT, SESSION, TOKEN, genesis());
@@ -135,6 +154,9 @@ class JournalLockContractTest {
         assertThat(roots()).isEqualTo(1);
     }
 
+    // 【補足】新しいツール結果の公開では、まだ存在しないリソース行を FOR UPDATE でロックしない（ロック無しの SELECT 1 回だけ）、
+    // テナントガードも触らないことを確認する。【推測】存在しない行へのロックは MySQL ではギャップロックになり、
+    // 無関係な挿入を妨げうるため避けている。
     @Test
     void newToolResultDoesNotLockAMissingResourceOrTenantGuard() {
         proxy.publishToolResult(TENANT, SESSION, TOKEN, toolResult(new byte[] {1}));
@@ -148,6 +170,8 @@ class JournalLockContractTest {
         trace.assertOneTransaction(TENANT, SESSION);
     }
 
+    // 【補足】ツール結果の再送は「同じ内容」なら同じ結果を返し（冪等）、内容が違えば
+    // managed_session_resource_conflict で拒否する。同じリソース ID で別内容を上書きされないため。
     @Test
     void toolResultReplayRequiresTheSameContent() {
         var request = toolResult(new byte[] {1});
@@ -158,6 +182,8 @@ class JournalLockContractTest {
                         error -> assertThat(error.getCode()).isEqualTo("managed_session_resource_conflict"));
     }
 
+    // 【補足】ガベージコレクションで回収済み（COLLECTED、本文 NULL）のリソースに再送が来ても、復活させずに
+    // managed_session_resource_corrupt で拒否し、行は COLLECTED のまま残ることを確認する。
     @Test
     void toolResultReplayDoesNotReviveACollectedResource() {
         var request = toolResult(new byte[] {1});
@@ -179,6 +205,7 @@ class JournalLockContractTest {
                 bytes.length, DigestUtils.sha256Hex(bytes), Base64.getEncoder().encodeToString(bytes));
     }
 
+    // 【補足】トランザクション外（proxy を通さず raw を直接、自動コミット接続）で呼んでも、ルートのロックを省略しないことを確認する。
     @Test
     void standaloneStillPerformsItsRootRead() {
         raw.sealWriter(TENANT, SESSION, TOKEN, new SealWriterRequest("workspace", "writer", 1));
@@ -204,6 +231,9 @@ class JournalLockContractTest {
         assertThat(trace.successful(TENANT, SESSION)).allMatch(StoreLockTrace.Event::autoCommit);
     }
 
+    // 【補足】外側トランザクションがロールバックされたら、コミット後通知は送られず（0 回）、次のコミットは
+    // replay 扱いにならずに改めてルートを取り直して適用されること、さらに別トークン（古い writer）の更新は拒否されつつ
+    // その拒否経路でも root → head の順序が守られることを確認する。
     @Test
     void rollbackReacquiresTheRootAndOldWritersAreRefused() {
         transactions.executeWithoutResult(status -> {
@@ -223,6 +253,8 @@ class JournalLockContractTest {
         trace.assertRootBeforeHead(TENANT, SESSION);
     }
 
+    // 【補足】roots(): ルート行（ma_session）を読む SELECT の回数。heads(): ヘッド行にマップされた SQL の回数。
+    // genesis(): セッション作成時の最初のコミット要求（ヘッダーレコード 2 行と context リソース 1 つ）を組み立てる。
     private long roots() {
         return trace.successful(TENANT, SESSION).stream().filter(event -> event.sql().startsWith("select tenant_id, session_id from ma_session ")).count();
     }

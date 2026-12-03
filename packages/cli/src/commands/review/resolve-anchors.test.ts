@@ -10,10 +10,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveAnchorsCommand, validateRequests } from './resolve-anchors.js';
 
+// 【補足】このファイルの役割: `qwen review resolve-anchors` サブコマンド（resolve-anchors.ts）のテスト。
+// レビュー指摘（finding）が引用したコード片（anchor）を差分（diff）と照合し、GitHub へ
+// 投稿するための正しい行番号に変換する処理の「入口の検証」と「コマンドとしての入出力」を確かめる。
+// - validateRequests: 入力 JSON 配列の形式チェック（ID 重複・anchor 欠落・不正な line 等）
+// - resolveAnchorsCommand.handler: 実際の yargs ハンドラーをファイル入出力込みで実行
+// 照合アルゴリズム自体は lib/anchors.ts 側のテストで詳細に検証済みで、ここでは境界部分を見る。
+// 【補足】ok は正常な 1 件分の指摘。各テストでスプレッド構文 { ...ok, ... } で一部だけ変えて使う
+// （Java でいえばビルダーで 1 フィールドだけ差し替えたコピーを作るイメージ）。
+
 const ok = { id: 'f1', path: 'src/a.ts', anchor: 'const x = 1;' };
 
 describe('validateRequests', () => {
   it('accepts a well-formed batch and keeps an optional claimed line', () => {
+    // 【補足】正常系: 任意項目の line（エージェントが主張する行番号）はそのまま保持される。
     expect(validateRequests([ok, { ...ok, id: 'f2', line: 7 }])).toEqual([
       { id: 'f1', path: 'src/a.ts', anchor: 'const x = 1;' },
       { id: 'f2', path: 'src/a.ts', anchor: 'const x = 1;', line: 7 },
@@ -36,12 +46,16 @@ describe('validateRequests', () => {
   });
 
   it('rejects a missing or empty anchor', () => {
+    // 【補足】anchor はキー自体が無い場合も空文字の場合も拒否する（照合の手掛かりが無いため）。
     expect(() => validateRequests([{ id: 'f1', path: 'src/a.ts' }])).toThrow(
       /"anchor"/,
     );
     expect(() => validateRequests([{ ...ok, anchor: '' }])).toThrow(/"anchor"/);
   });
 
+  // 【補足】it.each は配列の各値で同じテストを繰り返すパラメータ化テスト（JUnit の
+  // @ParameterizedTest 相当）。%s にその値が埋め込まれてテスト名になる。
+  // 文字列 '42'・負数・0・小数・NaN・無限大はいずれも「1 以上の整数」でないので拒否される。
   it.each(['42', -1, 0, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
     'rejects an invalid claimed line %s',
     (line) => {
@@ -67,6 +81,7 @@ describe('validateRequests', () => {
   });
 
   it('rejects input that is not an array', () => {
+    // 【補足】配列でなく単一オブジェクトを渡した場合も明確なメッセージで拒否する。
     expect(() => validateRequests({ id: 'f1' })).toThrow(/JSON array/);
   });
 });
@@ -77,6 +92,8 @@ describe('validateRequests', () => {
 // posting while every `anchors.ts` test stays green.
 // 対応付けを行うライブラリの単体テストだけでは、ステップ 7 までの経路を確認できない。
 // コマンドの JSON 入出力における検証、resolved と unmatched への振り分け、統計、シリアライズ後の形式に不具合があると、anchors.ts のテストがすべて成功しても投稿が壊れる。
+// 【補足】ここからはコマンド全体のテスト。DIFF は pay.ts に 3 行追加した最小の unified diff で、
+// 新ファイル側の行番号は 10 行目（function pay）から始まり、追加行は 11・12・13 行目になる。
 describe('resolve-anchors (command boundary)', () => {
   let dir: string;
   const DIFF = [
@@ -95,9 +112,12 @@ describe('resolve-anchors (command boundary)', () => {
     dir = mkdtempSync(join(tmpdir(), 'resolve-anchors-'));
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  // 【補足】各テストごとに一時ディレクトリを作り直し、終わったら削除する（テスト間の独立性）。
 
   /** Drive the real yargs handler, as `qwen review resolve-anchors` does. */
   // qwen review resolve-anchors と同じく、実際の yargs ハンドラーを呼ぶ。
+  // 【補足】handler の型は yargs の汎用型なので、テスト用に (a: unknown) => void へ
+  // キャストして引数オブジェクトを直接渡している。出力ファイルを読み戻して返す。
   function run(findings: unknown): Record<string, unknown> {
     const diff = join(dir, 'diff.txt');
     const input = join(dir, 'in.json');
@@ -114,6 +134,8 @@ describe('resolve-anchors (command boundary)', () => {
 
   /** Drive the real handler and return the report plus everything on stderr. */
   // 実際のハンドラーを呼び、レポートと標準エラー出力の全内容を返す。
+  // 【補足】vi.spyOn で process.stderr.write を差し替え、書き込まれた文字列を変数に貯める。
+  // finally の mockRestore() で必ず元に戻し、他テストへ影響させない。
   function runWithStderr(findings: unknown): {
     report: Record<string, unknown>;
     stderr: string;
@@ -134,6 +156,8 @@ describe('resolve-anchors (command boundary)', () => {
   }
 
   it('partitions resolved and unmatched, and reports honest stats', () => {
+    // 【補足】4 種類の指摘を一度に流し、resolved（照合成功）と unmatched（失敗）への振り分けと
+    // 統計（stats）が正直に数えられているかを確かめる。
     const { report: raw, stderr } = runWithStderr([
       // resolves, and corrects a miscounted line
       // 対応する行が見つかり、数え間違えた行番号を修正する。
@@ -159,6 +183,11 @@ describe('resolve-anchors (command boundary)', () => {
       unmatched: Array<Record<string, unknown>>;
       stats: Record<string, number>;
     };
+    // 【補足】期待値の読み方:
+    //  1. a: 主張 99 行目だが実際は 12 行目 → line=12, claimedLine=99, drift(ずれ)=87
+    //  2. b: 2 行のアンカー → startLine=11 から line=12 までの範囲
+    //  3. d: 追加行の一部だけ一致 → tier='substring-added'（部分一致の段階）で 13 行目
+    //  4. c: 差分に無いファイル → unmatched
 
     expect(report.resolved.map((r) => r['id'])).toEqual(['a', 'b', 'd']);
     expect(report.resolved[0]).toMatchObject({
@@ -185,6 +214,8 @@ describe('resolve-anchors (command boundary)', () => {
   });
 
   it('fails loudly on malformed input rather than resolving part of it', () => {
+    // 【補足】1 件でも不正なら、一部だけ解決して出力するのではなく全体を例外で止める。
+    // 中途半端な結果が投稿されると取り違えに気付けないため。
     expect(() => run([{ id: 'a', path: 'src/pay.ts' }])).toThrow(/"anchor"/);
   });
 
@@ -260,6 +291,7 @@ describe('resolve-anchors (command boundary)', () => {
   });
 
   it('fails on a diff path that does not exist', () => {
+    // 【補足】差分ファイルが存在しない場合は、分かりやすいエラーメッセージで失敗すること。
     const input = join(dir, 'in.json');
     writeFileSync(input, '[]');
     expect(() =>

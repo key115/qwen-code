@@ -35,11 +35,32 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 // no longer pin, so the behavior-level assertion holds there
 // regardless of the locking shape; the discriminative power lives on
 // JDK 21.
+//
+// 日本語
+// ホスト型 SSE（Server-Sent Events）のファンアウト（1 つのイベントを多数の購読者へ配る処理）で、JDK 21 の
+// 仮想スレッド（virtual thread）のキャリアスレッド（carrier thread）が枯渇する問題を、規模を再現して確かめる
+// テスト（scale witness）。#13388 と同じ「ピン留め（pinning）」の問題だが、
+// https://github.com/QwenLM/qwen-code/issues/13333 に記録された停止とは別物である（あちらの再現は REST の
+// ポーリングでイベントを見ており、購読はしていない）。
+// ここでは SSE の各購読者が、仮想スレッド上で SessionEventHub.Subscription.await に入って待機する
+// （ManagedEventStreamService はサーバーの newVirtualThreadPerTaskExecutor 上で動く）。もし SessionBuffer.await が
+// Object.wait の間もモニター（synchronized のロック）を保持していると、JDK 21 では待機中の購読者それぞれが
+// キャリアをピン留めする。スケジューラーは maxPoolSize（既定 256）までしかキャリアを補充しないので、
+// 300 の待機購読者がプールの作れるキャリアをすべて使い切り、プロセス内の他の仮想スレッドが二度と動かなくなる。
+// このテストは、購読者を解放する公開（publish）をラッチで止めたまま 300 購読者を待機させ、無関係な仮想スレッドの
+// 検査（probe）がそれでも完了することを確かめてから、ようやく数回分のターンのバッチを公開して決着させる。
+// Condition の await ならピン留めせずにアンマウント（キャリアから外れる）するので、300 購読者が待機していても
+// キャリアを 1 つも占有しない。JDK 24 以降（JEP 491）ではモニターでもピン留めしなくなるため、ロックの実装形に
+// かかわらずこの振る舞いレベルの検証は通る。問題を判別できるのは JDK 21 上で実行したときである。
 class SessionEventHubPinningTest {
     // At or past the scheduler's maxPoolSize (256 by default): with a
     // pin-capable shape the parked subscribers hold every carrier the
     // pool may create, so the probe — one virtual thread beyond
     // SUBSCRIBERS — starves deterministically.
+    //
+    // 日本語
+    // スケジューラーの maxPoolSize（既定 256）以上にする。ピン留めしうる実装だと、待機中の購読者がプールの作れる
+    // すべてのキャリアを占有するので、SUBSCRIBERS より 1 つ多い仮想スレッドである probe は確実に飢餓状態になる。
     private static final int SUBSCRIBERS = 300;
     private static final int ROUNDS = 3;
     // Never reached in a run: the publish latch, not the timeout, wakes
@@ -51,6 +72,13 @@ class SessionEventHubPinningTest {
     // テスト全体のタイムアウトより十分短い上限を設ける。
     private static final Duration AWAIT_TIMEOUT = Duration.ofMinutes(1);
 
+    // 【補足】@Timeout(120) は JUnit 5 の時間制限（秒）。キャリアが枯渇してテストが止まっても CI 全体を巻き込まないための保険。
+    // assumeTrue は前提条件が満たされないとき（maxPoolSize が 300 を超える設定）にテストを「スキップ」扱いにする。
+    // 処理の流れ:
+    //   1. 同じ Session に 300 個の購読を作り、それぞれを仮想スレッドで await させる（ROUNDS=3 回分のイベントを待つ）
+    //   2. 2 秒待って全員が待機に入った後、10ms スリープを 200 回繰り返す probe 仮想スレッドを走らせ、30 秒以内に終わるか見る
+    //   3. finally で 3 件のイベントを公開して全購読者を起こし、購読を閉じる（失敗時もスレッドを残さない）
+    //   4. 全購読者の完了・オーバーフローや割り込みなし・probe の完了をそれぞれ検証する
     @Test
     @Timeout(120)
     void parkedSubscribersMustNotStarveOtherVirtualThreads()
@@ -113,6 +141,8 @@ class SessionEventHubPinningTest {
             arrived.await(30, TimeUnit.SECONDS);
             // Let every scheduled waiter reach the parked await(); on a
             // pinning runtime that is when each carrier is captured.
+            // スケジュール済みの待機スレッドがすべて await() で待機に入るまで待つ。ピン留めするランタイムでは、
+            // この時点で各キャリアが占有される。
             Thread.sleep(2000);
             // A sleeping probe must be scheduled again and again, not
             // once: one leaked slot cannot carry it to 200 ticks.

@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: 設定画面（Settings）の「Archived conversations（アーカイブ済み会話）」
+// カテゴリの E2E テスト。アーカイブ済みセッションの管理はサイドバーではなく設定画面に置かれており、
+// 次の点を検証する:
+// - 行から直接エクスポート（HTML ダウンロード）と復元（unarchive）ができる（デスクトップ/タッチ両方）
+// - 設定カテゴリを開いたときだけ一覧を取得し（遅延読み込み）、全ワークスペース分を表示する
+// - ワークスペースが無い（standalone セッションのみの）環境でも到達できる
+// - デーモンがアーカイブ機能に対応していなければカテゴリ自体を出さない
+// - 検索・ワークスペース絞り込み・並び替えの永続化・ワークスペースごとの「Load more」（ページング）
+// デーモンは ./utils/mockDaemon.ts のモックで、一覧/エクスポート/復元 API は page.route() で差し替える。
 import { expect, test } from '@playwright/test';
 import {
   createWebShellDaemonScenario,
@@ -5,9 +14,13 @@ import {
 } from './utils/mockDaemon';
 import { completeReplay, submitLocalCommand } from './visuals/harness';
 
+// 【補足】主ワークスペースと副ワークスペース。主は旧来のパス（/sessions/...）、副はワークスペース修飾付き
+// パス（/workspaces/<cwd>/...）が使われることを確認するために 2 つ用意する。
 const primary = '/tmp/archive-primary';
 const secondary = '/tmp/archive-secondary';
 
+// 【補足】デスクトップ（幅 1440、マウス）とタッチ端末（幅 390、hasTouch）の 2 通りで同じ検証を行う。
+// test.describe 内の test.use() はそのグループのテストにだけブラウザ設定を適用する。
 for (const touch of [false, true]) {
   test.describe(
     touch ? 'touch archive actions' : 'desktop archive actions',
@@ -20,6 +33,10 @@ for (const touch of [false, true]) {
       test('exports and restores directly from an archived row @smoke', async ({
         page,
       }, testInfo) => {
+        // 【補足】検証内容: 各アーカイブ行に「エクスポート / その他 / 復元」ボタンが常時表示（opacity 1）で
+        // 左から順に行内に収まり、デスクトップでは Tab キーでこの順にフォーカス移動できること。
+        // 「その他」メニューには名前変更と削除だけがあり、エクスポート/復元は重複して載らないこと。
+        // エクスポートでダウンロードが発生し、復元は主ワークスペースなら旧パス、副なら修飾付きパスに送られること。
         const scenario = createWebShellDaemonScenario({
           workspaceCwd: primary,
           capabilities: {
@@ -45,6 +62,7 @@ for (const touch of [false, true]) {
         await installMockDaemon(page, scenario, {
           baseURL: String(testInfo.project.use.baseURL),
         });
+        // 【補足】復元済みのワークスペース。復元後の再取得では空一覧を返し、行が消えることを確認できるようにする。
         const restored = new Set<string>();
         await page.route(
           /\/workspaces?\/[^/]+\/sessions(?:\?|$)/,
@@ -77,6 +95,7 @@ for (const touch of [false, true]) {
             });
           },
         );
+        // 【補足】エクスポート/復元 API に届いたリクエストを記録する配列（後で送信先パスを検証する）。
         const exports: string[] = [];
         const restores: Array<{ path: string; body: unknown }> = [];
         await page.route(
@@ -124,6 +143,7 @@ for (const touch of [false, true]) {
             .filter({ hasText: name });
           await expect(row).toBeVisible();
           await expect(row.locator('time')).toBeVisible();
+          // 【補足】マウスを画面端へ退避し、ホバー無しでもボタンが見えることを確認する。
           await page.mouse.move(0, 0);
           const exportButton = row.getByRole('button', {
             name: 'Export conversation record',
@@ -139,6 +159,8 @@ for (const touch of [false, true]) {
           });
           await expect(exportButton).toHaveCount(1);
           const actions = exportButton.locator('..');
+          // 【補足】タッチ端末ではメディアクエリ (hover: none) and (pointer: coarse) が成り立つことを
+          // 確認してから、ボタン群が常に見えていることを確かめる（ホバーできない端末で隠れると操作不能になる）。
           if (touch) {
             expect(
               await page.evaluate(
@@ -161,6 +183,7 @@ for (const touch of [false, true]) {
           );
           await expect(moreButton).toHaveAttribute('title', 'More actions');
           await expect(restoreButton).toHaveAttribute('title', 'Restore');
+          // 【補足】3 つのボタンが重ならず左→右に並び、行の右端からはみ出さないことを矩形で確認する。
           const controls = [exportButton, moreButton, restoreButton];
           const boxes = await Promise.all(
             controls.map((control) => control.boundingBox()),
@@ -191,6 +214,7 @@ for (const touch of [false, true]) {
             menu.getByRole('menuitem', { name: /Export|Restore/ }),
           ).toHaveCount(0);
           await page.keyboard.press('Escape');
+          // 【補足】クリック前に download イベントの待ち受けを開始しておく（クリック後だと取りこぼす可能性がある）。
           const downloadPromise = page.waitForEvent('download');
           if (touch) await exportButton.tap();
           else await exportButton.click();
@@ -219,6 +243,13 @@ for (const touch of [false, true]) {
   );
 }
 
+// 【補足】テーマ・言語・画面幅の組み合わせ 4 通りで、アーカイブ管理が設定画面にあることを検証する。
+// 主な確認点:
+// 1. セッション画面を開いただけではアーカイブ一覧を取得せず、サイドバーにも「Archived」を出さない
+// 2. /settings でカテゴリを開いた時点で各ワークスペース 1 回ずつ取得し、ワークスペースごとの region で表示
+// 3. 別カテゴリへ移って戻ると再取得する（古い一覧を見せない）
+// 4. （en/1440 のみ）取得失敗時に「Failed to load」再試行ボタンが出て、押すと回復する
+// 5. （en のみ）フィルターで Channels を選ぶと sourceType=channel で取得し、アクティブ一覧には影響しない
 for (const variant of [
   { theme: 'dark', language: 'en', width: 1440 },
   { theme: 'light', language: 'zh-CN', width: 1440 },
@@ -248,6 +279,8 @@ for (const variant of [
     const daemon = await installMockDaemon(page, scenario, {
       baseURL: String(testInfo.project.use.baseURL),
     });
+    // 【補足】archiveReads: アーカイブ一覧を取得したワークスペースの記録、activeSourceReads: 通常（非アーカイブ）
+    // 一覧取得時の sourceType の記録、fail: true の間は一覧取得を 503 で失敗させるスイッチ。
     const archiveReads: string[] = [];
     const activeSourceReads: Array<string | null> = [];
     let fail = false;
@@ -395,6 +428,9 @@ for (const variant of [
 test('archive management remains reachable without a local workspace @smoke', async ({
   page,
 }, testInfo) => {
+  // 【補足】ローカルのワークスペースを持たない（プロジェクトに属さない standalone セッションのみの）環境でも、
+  // ホーム画面の設定ボタンからアーカイブ管理に到達でき、ページング（cursor=page-2）された結果も
+  // 検索時に「Show all」で読み込めることを確認する。
   const scenario = createWebShellDaemonScenario({
     capabilities: {
       features: ['session_events', 'standalone_sessions_v1'],
@@ -439,6 +475,7 @@ test('archive management remains reachable without a local workspace @smoke', as
   });
   await page.goto('/?language=en');
   // A Home-only shell renders footer actions inline; there is no More menu.
+  // （訳）ホーム画面だけのシェルではフッターの操作ボタンがそのまま並んでおり、「その他」メニューは無い。
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   const nav = page.getByRole('navigation', { name: 'Settings', exact: true });
   await expect(nav.getByRole('button', { name: /^Model/ })).toHaveCount(0);
@@ -478,6 +515,8 @@ test('archive management remains reachable without a local workspace @smoke', as
 test('hides archive management when the daemon has no archive capability @smoke', async ({
   page,
 }, testInfo) => {
+  // 【補足】デーモンが 'session_archive' 機能を報告しない（古いデーモン等）場合は、
+  // 設定画面にアーカイブのカテゴリを出さない。使えない機能の入口を見せないための確認。
   const scenario = createWebShellDaemonScenario({
     capabilities: {
       features: ['session_events', 'workspace_qualified_rest_core'],
@@ -508,6 +547,8 @@ test('hides archive management when the daemon has no archive capability @smoke'
 test('supports archived search, workspace filter, sort persistence, and per-workspace Load more @smoke', async ({
   page,
 }, testInfo) => {
+  // 【補足】アーカイブ一覧の操作系をまとめて検証する。主ワークスペースは 2 ページ（nextCursor: 'page-2'）、
+  // 副ワークスペースは 1 件（復元後は空）を返すモックを用意する。
   await page.setViewportSize({ width: 1440, height: 900 });
   const scenario = createWebShellDaemonScenario({
     workspaceCwd: primary,
@@ -626,6 +667,7 @@ test('supports archived search, workspace filter, sort persistence, and per-work
   await expect(archive.locator('time').first()).toBeVisible();
 
   // Search by PR/branch metadata and clear via Escape without closing Settings.
+  // （訳）PR 番号やブランチ名のメタデータで検索でき、Escape で検索をクリアしても設定画面は閉じない。
   const searchInput = archive.getByRole('textbox', {
     name: 'Search archived conversations',
     exact: true,
@@ -639,6 +681,7 @@ test('supports archived search, workspace filter, sort persistence, and per-work
   await expect(archive.getByText('Mid primary archived')).toBeVisible();
 
   // Workspace filter -> restore last item -> Show all workspaces.
+  // （訳）ワークスペースで絞り込む → 最後の 1 件を復元（空表示になる）→「すべてのワークスペースを表示」で戻す。
   await archive
     .getByRole('combobox', { name: 'All workspaces', exact: true })
     .click();
@@ -657,6 +700,9 @@ test('supports archived search, workspace filter, sort persistence, and per-work
   await expect(archive.getByText('Zulu primary archived')).toBeVisible();
 
   // Search leaves the next page reachable even when page 1 has no matches.
+  // （訳）1 ページ目に一致が無くても、検索中に次のページを読み込めるようにしておく。
+  // 【補足】まだ読み込んでいないページに一致があるかもしれないので、すぐに「一致なし」と表示せず
+  // 「Load more」を出す。全ページ読み込んでも一致しなければ「一致なし」を表示する。
   await searchInput.fill('Alpha page 2');
   const loadMore = archive.getByRole('button', {
     name: 'Load more',
@@ -674,6 +720,7 @@ test('supports archived search, workspace filter, sort persistence, and per-work
   await searchInput.press('Escape');
 
   // Switch Sort by to Alphabetical and confirm persistence across reload.
+  // （訳）並び順を「アルファベット順」に切り替え、リロード後も設定が保持されることを確認する。
   await archive
     .getByRole('button', {
       name: 'Filter and sort archived conversations',

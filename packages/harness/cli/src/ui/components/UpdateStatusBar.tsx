@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI の自動更新（バックグラウンドで新バージョンをインストールする処理）の状態を
+// ステータス行に 1 行で表示する。StatusDisplay.tsx が UIState の updateInfo.status が設定されているときに描画する。
+// status の値ごとの表示: 'updating' → スピナー付き「旧版→新版に更新中」、'success' → 再起動を促す完了表示、
+// 'failed' → 失敗表示。updateInfo.message があれば既定の文言より優先して表示する。
 import { Box, Text } from 'ink';
 import { CliSpinner } from './CliSpinner.js';
 import { useUIState } from '../contexts/UIStateContext.js';

@@ -11,7 +11,15 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: ManagedCsiProtocol（contracts/.../transport/ManagedCsiProtocol.java、プロトコル名 managed-csi/1）の
+// 言語間契約テスト。ACK Disk（Alibaba Cloud の CSI ディスク）をマウントした Runtime Pod 用の起動情報（boot）と
+// attestation 要求/応答の検証規則が、TypeScript 側と同じフィクスチャ
+// packages/cli/src/serve/contracts/managed-csi-v1.fixtures.json の全ケースで一致することを確認する。
+// ケース数を固定値で数えているのは、フィクスチャが読み込めず 0 件で素通りする事故や、ケースの追加漏れに気付くため。
 class ManagedCsiProtocolTest {
+    // 【補足】boot 文書の検証（69 ケース）。valid なものは ManagedCsiProtocol では受理され、
+    // 素の managed-context/1 の boot としては拒否される（CSI 拡張付きの文書を通常の文書と取り違えない）。
+    // invalid なものは常に同じ汎用メッセージで拒否される（どの項目が悪いかを外部に漏らさない設計）【推測】。
     @Test
     void replaysTheSameClosedEnvelopeAndIndependentPhysicalKeyFixturesAsTypescript() throws Exception {
         var path = VerificationFixtures.moduleRoot().resolve("../cli/src/serve/contracts/managed-csi-v1.fixtures.json");
@@ -35,11 +43,15 @@ class ManagedCsiProtocolTest {
         assertEquals(69, cases);
     }
 
+    // 【補足】Object を Map に無検査キャストするヘルパー（型消去による警告を @SuppressWarnings で抑止）。
     @SuppressWarnings("unchecked")
     private static Map<String, Object> map(Object value) {
         return (Map<String, Object>) value;
     }
 
+    // 【補足】attestation の検証: 生成した要求がフィクスチャと一致し、requestCases（16 件）と responseCases（110 件）の
+    // valid/invalid 判定が TypeScript 側と一致することを確認する。valid な応答は改変なしでそのまま返される。
+    // 応答には予約（reservation）とマウントのレシートが含まれ、managed-context 側の記録形式は拡張しない。
     @Test
     void verifiesIndependentReservationAndMountReceiptsWithoutExtendingContextRecords() throws Exception {
         var fixtures = ManagedContextProtocol.parse(Files.readAllBytes(

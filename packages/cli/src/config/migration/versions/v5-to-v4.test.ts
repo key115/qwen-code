@@ -7,6 +7,16 @@
 import { describe, it, expect } from 'vitest';
 import { V5ToV4Migration } from './v5-to-v4.js';
 
+// 【補足】このファイルの役割: 降格（downgrade）移行 v5 → v4（v5-to-v4.ts の V5ToV4Migration）の単体テスト。
+// #5089 で導入され後に取り消された v5 形式では、modelProviders の各値が
+// { protocol, models } というオブジェクト（ProviderConfig）だった。取り消し後のコードは v4 形式
+// （各値がモデル定義の配列）しか読めないため、v5 で保存済みの設定を v4 に戻す。例:
+//   v5: modelProviders.openai = { protocol: 'openai', models: [{ id: 'gpt-4o' }] }
+//   v4: modelProviders.openai = [{ id: 'gpt-4o' }]
+// v4 ではプロトコルはプロバイダーキー（openai / vertex-ai など）から導くため protocol は捨てるが、
+// キーから導くものと食い違う場合は情報が失われるので warnings で知らせる。
+// この移行は ALL_MIGRATIONS（昇順チェーン）とは別枠で migration/index.ts から実行される。
+
 describe('V5ToV4Migration', () => {
   const migration = new V5ToV4Migration();
 
@@ -15,6 +25,8 @@ describe('V5ToV4Migration', () => {
     expect(migration.toVersion).toBe(4);
   });
 
+  // 【補足】$version: 5 なら true、6 以上など未知の新しいバージョンは false（壊さないため触らない）。
+  // $version が無い場合は、modelProviders にオブジェクト形式（v5 形式）の値が 1 つでもあるかで判定する。
   describe('shouldMigrate', () => {
     it('returns true for V5 settings with object modelProviders', () => {
       expect(
@@ -177,6 +189,8 @@ describe('V5ToV4Migration', () => {
       expect(settings['ui']).toEqual({ theme: 'dark' });
     });
 
+    // 【補足】structuredClone は値の深いコピー（deep copy）を作る標準 API。移行前のスナップショットと
+    // 比較して、入力オブジェクトが書き換えられていないこと（純粋関数であること）を確認する。
     it('does not mutate the input object', () => {
       const input = {
         $version: 5,

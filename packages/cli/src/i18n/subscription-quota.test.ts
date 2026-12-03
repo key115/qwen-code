@@ -4,18 +4,28 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Qwen サブスクリプションの利用枠（クレジット）切れ通知の多言語表示テスト。
+// 通知文を組み立てるのは packages/core/src/utils/subscription-quota.ts の formatSubscriptionQuotaDisplay()
+// で、翻訳関数 t を引数で受け取る（core は CLI の i18n に依存しないため、依存性注入の形をとる）。
+// ここでは CLI の本物の辞書（en / zh / zh-TW / ru）で、通知全文・時間の単位・ロシア語の複数形変化が
+// 正しく出ることを検証する。Date.now を固定して「リセットまでの残り時間」を決定的にしている。
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { formatSubscriptionQuotaDisplay } from '@qwen-code/qwen-code-core/utils/subscription-quota.js';
 import { initializeI18n, setLanguageAsync, t } from './index.js';
 
+// 【補足】テストで使う固定の現在時刻（ミリ秒）。resetAt は Unix 秒なので now / 1000 を基準に足し算する。
 const now = Date.parse('2026-11-04T00:00:00Z');
 
+// 【補足】各テスト後に Date.now のスパイを戻し、言語を英語に戻す（i18n の言語はモジュール共有の状態のため）。
 afterEach(async () => {
   vi.restoreAllMocks();
   await setLanguageAsync('en');
 });
 
 describe('subscription quota i18n', () => {
+  // 【補足】plus プランで 26 時間後（1 日と 2 時間後）にリセットされる場合の通知全文を言語ごとに比較する。
+  // lite/plus プランでは「/upgrade でクレジットを追加できる」案内が付く。
   it.each([
     [
       'en',
@@ -47,6 +57,9 @@ describe('subscription quota i18n', () => {
     },
   );
 
+  // 【補足】pro プラン（/upgrade 案内の対象外）で、1 時間後・49 時間後（2 日と 1 時間後）の
+  // 時間単位が各言語で正しく翻訳され、未置換のプレースホルダー `{{` が残らないこと。
+  // また resetAt もプランも無い場合は、リセット時刻を含まない汎用の文面（fallback）になること。
   it.each([
     [
       'en',
@@ -83,6 +96,8 @@ describe('subscription quota i18n', () => {
     },
   );
 
+  // 【補足】ロシア語は数によって名詞の形が変わる（1 день / 2 дня / 5 дней、21 час / 22 часа / 11 часов）。
+  // 11〜14 は末尾が 1〜4 でも複数形（дней/часов）になる例外があるため、その境界値も含めて検証する。
   it.each([
     [1, 0, '1 день и 0 часов'],
     [2, 3, '2 дня и 3 часа'],

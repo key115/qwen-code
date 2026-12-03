@@ -1,10 +1,20 @@
+// 【補足】このファイルの役割:
+// 管理セッション（managed session）上で「テキストだけの会話ターン」を本番実装で実行し、そのときジャーナルに
+// コミットされるバイト列や会話記録をフィクスチャとして集めるヘルパー。
+// 呼び出し元: csi-native-activation-generator.mjs（input.conversation が true のとき動的 import）。
+// さらにその生成スクリプトは Java の WorkspaceCsiNativeActivationGateTest から起動され、生成物は
+// CsiNativeTextProofTest などで「Java 側が Node の出力を正しく扱えるか」の検証に使われる。
+// LLM は本物ではなく、このファイル内の偽 OpenAI 互換サーバー（SSE 応答）で置き換える。
 import http from 'node:http';
 import { randomUUID, createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { URL, pathToFileURL } from 'node:url';
 import { Buffer } from 'node:buffer';
 import process from 'node:process';
-/** Native text fixtures retain disclosed ChatRecord composition. */
+/** Native text fixtures retain disclosed ChatRecord composition. （ネイティブなテキスト会話フィクスチャは、公開された ChatRecord の構成をそのまま保持する。） */
+// 【補足】引数: stores=HTTP セッションストア（ジャーナル・リソース）、input=Java 側から渡された設定 JSON、
+// contract=Hosted ハーネス契約（bootId をワーカー ID に使う）、evidence=出力ディレクトリの file URL、root=リポジトリルート。
+// 戻り値: 各ターンの観測結果（結果・拒否理由・チェックポイント・会話記録の射影）の配列。
 export async function generateNativeTextTurns(
   stores,
   input,
@@ -12,6 +22,7 @@ export async function generateNativeTextTurns(
   evidence,
   root,
 ) {
+  // 【補足】packages/core/dist/src/managed-runtime/ 配下のビルド済みモジュールの URL を作る小さなヘルパー。
   const core = (name) =>
     pathToFileURL(`${root}/packages/core/dist/src/managed-runtime/${name}.js`)
       .href;
@@ -36,8 +47,17 @@ export async function generateNativeTextTurns(
         ).href
       )
     : {};
+  // 【補足】ターン番号ごとのプロンプト。5 ターン目だけ 65300 文字の長文で、大きな入力の扱いを確認する。
+  // 偽 LLM はこの文字列で「何ターン目のリクエストか」を判定する。
   const promptFor = (turn) =>
     turn === 5 ? 'A'.repeat(65300) : `owned prompt ${turn} 汉字\nline`;
+  // 【補足】偽 LLM サーバー。ターンごとの応答:
+  //   - 全ターン: 推論テキスト（reasoning_content）を返す
+  //   - 3 ターン目: ツール呼び出し（read_file）を返す → ツールなしターンなので拒否されることを確認する用
+  //   - それ以外: 回答テキストを返して終了（stop）
+  //   - 4 ターン目: usage に小数のトークン数を返し、非整数値の扱いを確認する
+  // リクエストに tools が宣言されていたら異常（ツールなしの診断ターンのはず）として失敗させる。
+  // 受け取ったリクエストと返した SSE は requests に残し、最後に provider-requests.json に書き出す。
   const requests = [];
   const provider = http.createServer(async (req, res) => {
     try {
@@ -128,6 +148,8 @@ export async function generateNativeTextTurns(
       res.end(String(error));
     }
   });
+  // 【補足】偽 LLM を起動し、CLI 側のモデル設定（環境変数と QWEN_HOME/settings.json）をそこへ向ける。
+  // QWEN_HOME は Java 側（WorkspaceCsiNativeActivationGateTest）がテスト用の一時ディレクトリを指定している。
   await new Promise((resolve) => provider.listen(0, '127.0.0.1', resolve));
   const baseUrl = `http://127.0.0.1:${provider.address().port}/v1`;
   process.env.OPENAI_BASE_URL = baseUrl;
@@ -144,6 +166,7 @@ export async function generateNativeTextTurns(
   );
   let managed;
   const observations = [];
+  // 【補足】会話記録（ChatRecord）1 件を作るヘルパー。parentUuid で前の記録とつながる（ツリー状の会話履歴）。
   const record = (type, parentUuid, fields) => ({
     uuid: randomUUID(),
     parentUuid,
@@ -169,6 +192,7 @@ export async function generateNativeTextTurns(
       'managed-root',
       Buffer.from(JSON.stringify({ cwd: input.cwd })),
     );
+    // 【補足】管理セッションを新規作成して開く（requireNew: true なので既存セッションの再利用はしない）。
     managed = await openManagedSession({
       runtimeBaseDir: process.env.QWEN_RUNTIME_DIR,
       transcriptPath: '',
@@ -183,6 +207,7 @@ export async function generateNativeTextTurns(
       requireNew: true,
       create: { definitionRef, rootSnapshotRef, createdBy: 'hosted-harness' },
     });
+    // 【補足】input のフラグに応じて診断機能を有効化し、診断リソースを含むフィクスチャも作れるようにする。
     if (input.diagnostics) await enableManagedSessionDiagnostics(managed);
     if (input.activityDiagnostics) {
       const { enableManagedExecutionDiagnostics } = await import(
@@ -190,6 +215,8 @@ export async function generateNativeTextTurns(
       );
       await enableManagedExecutionDiagnostics(managed);
     }
+    // 【補足】旧形式の終端レコードを再現するモード。turn_result レコードに daemonPromptId を足して書き込む
+    // （sink.write を差し替えるモンキーパッチ）。Java 側が旧形式も受理できるかの検証用。
     if (input.legacyTerminalShape) {
       const write = managed.sink.write.bind(managed.sink);
       managed.sink.write = (entry, diagnostics) =>
@@ -200,6 +227,11 @@ export async function generateNativeTextTurns(
           diagnostics,
         );
     }
+    // 【補足】ターンのループ。各ターンで:
+    // 1. 入力本文と受付情報をリソースとして保存し、submitInput でジャーナルに入力をコミット
+    // 2-a. extractedProducer モード: 本番の runHostedCsiTextTurn() に 1 ターン丸ごと任せる（2 ターンのみ）
+    // 2-b. 通常モード: フックのアクティベーション制御 → ハーネス実行の中で、user 記録 → LLM 呼び出し →
+    //      assistant 記録 → system(turn_result) 記録 を手順どおり書く（5 ターン）
     const turnCount = input.extractedProducer ? 2 : 5;
     for (let turn = 1; turn <= turnCount; turn++) {
       const promptId = randomUUID(),
@@ -276,6 +308,8 @@ export async function generateNativeTextTurns(
                 }),
               );
             } catch (error) {
+              // 【補足】LLM 呼び出しの失敗（3 ターン目のツール呼び出し拒否など）は refusal として記録し、
+              // ターン結果を error で書く。ここで例外を握りつぶすのは、失敗ターンの記録形式も採取したいため。
               refusal = error.message;
             }
             await managed.sink.write(
@@ -291,6 +325,7 @@ export async function generateNativeTextTurns(
             );
           }),
       );
+      // 【補足】3 ターン目は「ツール呼び出しを拒否した」エラーであること、それ以外は成功していることを確認する。
       if (
         turn === 3
           ? refusal !== 'Hosted Harness no-tool turn refused a tool call.'
@@ -311,6 +346,7 @@ export async function generateNativeTextTurns(
       throw new Error('Owned provider request count differs');
     return observations;
   } finally {
+    // 【補足】セッションを閉じた後、成否に関わらず偽 LLM を停止し、受信リクエストを証跡として書き出す。
     try {
       if (managed) await managed.close();
     } finally {

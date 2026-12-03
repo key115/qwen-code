@@ -21,7 +21,19 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ToolPublicationCollector（廃止されたセッションのツール出力を実際に削除し、
+// クォータ＝確保容量を返却するガベージコレクター）の単体テスト。
+// ToolPublicationRetentionStoreTest を継承しているので、親の setup()（pub-1 キャプチャの作成）・ヘルパー・全テストもこのクラスで再実行される。
+// 主な検証観点:
+// - 削除は 1 回の runOnce() で最大 100 オブジェクトずつ進め、全オブジェクトの削除を確認してからクォータを返す。
+// - ブロッカー（読み取り中・保護中・猶予期間中など）があれば削除せず、種類に応じた間隔（1 分 / 24 時間 / リース期限）で再確認する。
+// - claim の期限切れ・世代番号により、古いワーカーが削除完了を確定できない。
+// - 途中失敗（削除の応答喪失、SQL 失敗）でも、カーソル・確保量が正しく保たれ、再試行で完了する。
+// 回収状態の遷移: PINNED（保持）→ RETIRING（廃止済み）→ DELETING（削除中）→ COLLECTED（回収完了）。
+// サブクラス ToolPublicationCollectorMySqlIT が実 MySQL で同じテストを再実行する。
 public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreTest {
+    // 【補足】削除に対応したテスト用オブジェクトストア。削除したキーを deleted に記録し、
+    // 「DB トランザクションの外で削除されている」こと（外部 I/O 中に DB ロックを持たない）を assert する。
     protected static class DeletingObjects extends MemoryObjects {
         protected final List<String> deleted = new ArrayList<>();
         @Override public void deleteIfPresent(String key) {
@@ -31,6 +43,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         }
     }
 
+    // 【補足】GC 有効・猶予期間 0 のコレクターを作るヘルパー。3 引数版では JdbcTemplate を差し替えて SQL を観察・失敗注入でき、
+    // enabled=false で GC 無効の構成も作れる。
     protected ToolPublicationCollector collector(ToolPublicationObjectStore objects) {
         return collector(jdbc, objects, true);
     }
@@ -43,28 +57,34 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         return new ToolPublicationCollector(template, manager, retention, objects, props);
     }
 
+    // 【補足】pub-1 にオブジェクト（objectKey 指定）またはインライン（inline 指定）の VERIFIED リソースを追加するヘルパー。
     protected void addObject(String slot, String objectKey, byte[] inline) {
         addCaptureObject(scope, "pub-1", session, slot, slot, objectKey, inline, "VERIFIED");
     }
 
+    // 【補足】CAPTURE_GC 操作の result_json に保存された削除の進捗カーソル（どのキーまで削除したか）を返すヘルパー。
     protected String cursor() {
         return JdbcManagedToolResultStore.parse(jdbc.queryForObject("SELECT COALESCE(result_json, '{}') FROM ma_operation"
                 + " WHERE operation_kind = 'CAPTURE_GC' AND scope_kind = 'PUBLICATION' AND scope_id = ?", String.class, scope)).path("cursor").asText("");
     }
 
+    // 【補足】pub-1 キャプチャの回収状態（retention_state）を返すヘルパー。
     protected String state() {
         return jdbc.queryForObject("SELECT retention_state FROM ma_output_capture WHERE scope_ref = ?", String.class, scope);
     }
 
+    // 【補足】pub-1 キャプチャの確保量合計（初期値 3000）を返すヘルパー。0 ならクォータ返却済み。
     protected long held() {
         return jdbc.queryForObject("SELECT capture_held_bytes + producer_held_bytes + admission_held_bytes FROM"
                 + " ma_output_capture WHERE scope_ref = ?", Long.class, scope);
     }
 
+    // 【補足】CAPTURE_GC 操作の再試行時刻と claim 期限を 0 にし、次の runOnce() ですぐ再処理させるヘルパー。
     protected void retryNow() {
         jdbc.update("UPDATE ma_operation SET available_at = 0, claim_until = 0 WHERE operation_kind = 'CAPTURE_GC' AND scope_kind = 'PUBLICATION' AND scope_id = ?", scope);
     }
 
+    // 【補足】pub-1 のキャプチャ行をコピーして、別の公開 ID・セッションのキャプチャを追加するヘルパー。作ったスコープ参照を返す。
     private String addPublication(String publication, String sessionId) {
         String publicationScope = com.alibaba.qwen.code.runtimebroker.schema.ManagedIdentityRefs.publicationScopeRef(tenant, "workspace-1", sessionId);
         jdbc.update("INSERT INTO ma_output_capture (scope_ref, tenant_id, workspace_id, session_id,"
@@ -80,6 +100,9 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         return publicationScope;
     }
 
+    // 【補足】65 件のキャプチャを持つセッションを廃止すると、CAPTURE_GC 操作が 32 件ずつのバッチで INSERT されること
+    // （巨大な SQL を避けるための上限）、途中のバッチが失敗したらトランザクション全体がロールバックされ、
+    // retired_at も GC 操作も一切残らないことを検証する。再実行では 32+32+1 件で全件登録される。
     @Test
     void retirementEnqueuesAllCapturesInBoundedBatchesAndRollsBackEveryIntentOnFailure() {
         for (int index = 2; index <= 65; index++) {
@@ -124,6 +147,9 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
                 Long.class)).isEqualTo(1);
     }
 
+    // 【補足】廃止処理を再実行（replay）すると、欠けている GC 操作だけを補い、既存の操作の進捗（状態・カーソル・世代など）は
+    // リセットしないことを検証する。別ワークスペースに移ったキャプチャも正しいスコープで登録され、
+    // 別セッションのキャプチャは対象外。別の削除操作 ID での再廃止は拒否される。
     @ParameterizedTest
     @ValueSource(strings = {"LEASED", "SUCCEEDED"})
     void retirementReplayRepairsMissingIntentsWithoutResettingProgress(String state) {
@@ -169,6 +195,11 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         })).hasMessageContaining("another operation");
     }
 
+    // 【補足】GC 操作が欠けたキャプチャを補修する走査（repair）の動きを検証する（4 パターン）:
+    // - 1 周（round）の開始時に MAX(id) を固定し、途中で増えた行は次の周回まで見ない（無限に終わらない走査を防ぐ）。
+    // - 32 件ずつのページで id 範囲を進め、最後まで行ったら 0 から次の周回を始める。
+    // - 補修がロールバックされた行・飛ばされた行も次の周回で再訪される。末尾が削除されても周回は正しく終わる。
+    // JdbcTemplate を匿名サブクラスで差し替え、MAX(id) の値とページの範囲・内容を記録して検証している。
     @ParameterizedTest
     @ValueSource(strings = {"full", "short", "deleted-tail", "rollback"})
     void operationRepairFreezesRoundAndRevisitsSkippedOrRolledBackRows(String mode) {
@@ -262,6 +293,9 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
                 String.class, ids.getLast())).containsOnly("RETIRING");
     }
 
+    // 【補足】保護系ブロッカー（4 種 × 40 件 = 160 件）が大量にあっても、最初の 1 周（1 tick あたり 32 件評価）で
+    // 健全な 1 件が回収されること、保護された候補は 24 時間後の再確認に回され、それまで再評価されないこと
+    // （毎回大量の保護候補を評価し続けて健全な候補が飢餓状態になるのを防ぐ）を検証する。
     @Test
     void protectedBacklogWaitsForDailyRecheckAndYieldsAfterItsFirstSweep() {
         var blockers = List.of("legacy_write_evidence_missing", "quarantined",
@@ -342,6 +376,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(objects.deleted).containsExactly("healthy/exact-key");
     }
 
+    // 【補足】一時的な性質のブロッカー（PUT 未確定、操作未完了、オブジェクト未検証、セッション未廃止）は
+    // 1 分後に再試行され、その間はバイト列もクォータも解放されないことを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"put_unresolved", "operation_unresolved", "object_unverified", "session_not_retired"})
     void otherBlockersKeepMinuteRetryWithoutReleasingBytesOrQuota(String expectedBlocker) {
@@ -381,6 +417,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(objects.deleted).isEmpty();
     }
 
+    // 【補足】権限拒否で FAILED になった prefix 操作があっても、残りのオブジェクトがすべて VERIFIED なら回収できること、
+    // CANDIDATE や QUARANTINED のオブジェクトが残っていれば object_unverified で回収しないことを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"VERIFIED", "CANDIDATE", "QUARANTINED"})
     void failedPrefixAllowsCollectionOnlyWithVerifiedObjects(String objectState) {
@@ -418,6 +456,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
                 String.class, scope)).isEqualTo("FAILED");
     }
 
+    // 【補足】再確認の時刻が来た保護候補は、保存済みのブロッカー名を信じず、現在の証拠（フラグ）を評価し直すことを検証する。
+    // 隔離が解除されていれば回収され、collected_bytes に使用量 123 が記録される。
     @Test
     void dueProtectedPublicationRechecksEvidenceInsteadOfTrustingItsStoredBlocker() {
         addObject("one", "protected/exact-key", null);
@@ -448,6 +488,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
                 Long.class, scope)).isEqualTo(123);
     }
 
+    // 【補足】猶予期間の判定は現在の設定値（24 時間）を使って期限を再計算すること、
+    // 設定を 0 に短縮しても、既に決まった期限は前倒しされないことを検証する（設定変更で突然大量削除が起きないように）。
     @Test
     void dueGraceCandidateUsesCurrentGraceAndShorteningDoesNotRescheduleItsDeadline() {
         addObject("one", "grace/exact-key", null);
@@ -486,6 +528,7 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(objects.deleted).containsExactly("grace/exact-key");
     }
 
+    // 【補足】読み取りリースがある間は reader_active で回収せず、再試行は claim 間隔（約 60 秒）以内に設定されることを検証する。
     @Test
     void activeReaderRetryIsCappedAtTheClaimInterval() {
         addObject("one", "reader/exact-key", null);
@@ -510,6 +553,7 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(objects.deleted).containsExactly("reader/exact-key");
     }
 
+    // 【補足】まもなく期限切れになるリースがある場合、再試行時刻はそのリースの期限ちょうどに設定されることを検証する（無駄な待ちを減らす）。
     @Test
     void soonExpiringReadLeaseSchedulesItsOwnInstant() {
         addObject("one", "reader/near-key", null);
@@ -526,6 +570,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         }
     }
 
+    // 【補足】リソースがジャーナルから参照されている（resource_referenced）間は回収しない。セッション側のリソース GC が
+    // 完了するまでは数秒以内に再試行し、完了後も参照が残っていれば 1 分間隔に切り替えることを検証する。
     @Test
     void resourceHandoffRetriesWithinSecondsUntilTheSessionLedgerSettles() {
         addObject("one", "handoff/exact-key", null);
@@ -555,6 +601,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
                 Long.class, scope)).isBetween(after + 59_000, after + 61_000);
     }
 
+    // 【補足】ブロッカーのログは状態が変わったときに 1 回だけ出し、同じブロッカーの再試行のたびには出さないことを検証する
+    // （logback の ListAppender でログを捕捉する。ログが大量に出てノイズになるのを防ぐため）。
     @Test
     void blockerTransitionLogsOncePerChange() {
         addObject("one", "reader/exact-key", null);
@@ -580,6 +628,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         }
     }
 
+    // 【補足】猶予期間中の候補が 150 件あっても、回収可能な 1 件が数 tick 以内に回収され、
+    // 猶予期間中の候補はそれぞれの期限（retired_at + 24 時間）まで待つ設定になることを検証する。
     @Test
     void graceCandidatesYieldToAnEligiblePublicationAndWaitUntilTheirDeadline() {
         String heldSession = "held-session";
@@ -619,6 +669,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
                 Long.class, heldSession, deadline)).isEqualTo(150);
     }
 
+    // 【補足】公開コマンドが GC 操作と同じ ID（capture-gc-...）を使っても、操作の種類が違えば別の行として扱われ、
+    // GC の実行を妨げられないことを検証する（ID の衝突による乗っ取り防止）。
     @Test
     void aPublicationCommandCannotReserveTheIndependentCollectorIdentity() {
         String gcId = "capture-gc-" + ManagedSchemaKeys.key(scope, "pub-1");
@@ -632,6 +684,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(held()).isZero();
     }
 
+    // 【補足】インライン保存のみの公開は、オブジェクトストアが利用不可（設定検証で例外）でも回収でき、
+    // DB の inline_bytes を消してクォータを返すことを検証する。
     @Test
     void inlinePublicationReleasesQuotaWhenTheObjectStoreIsUnavailable() {
         addObject("inline", null, new byte[] {4});
@@ -649,6 +703,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
                 byte[].class, scope)).isNull();
     }
 
+    // 【補足】pub-1 の回収で消えるのは pub-1 のツール結果だけで、同じセッションの他の公開（pub-2）・メッセージ・
+    // チェックポイントのリソースや使用量は残ること、pub-1 の使用量は collected_bytes に移ることを検証する。
     @Test
     void collectionPreservesOtherPublicationsMessagesAndCheckpoints() {
         addObject("target-result", null, new byte[] {2});
@@ -689,6 +745,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
                 + " WHERE publication_id = 'pub-1'", Long.class)).isEqualTo(used);
     }
 
+    // 【補足】ある公開の削除が失敗し続けても（権限エラー）、次の runOnce() で別の公開の回収が進むことを検証する
+    // （1 件の失敗でキュー全体が止まる飢餓状態の防止）。失敗した側は DELETING のまま確保量を保持する。
     @Test
     void aFailingPublicationDoesNotStarveTheNextPublication() {
         jdbc.update("INSERT INTO ma_output_capture (scope_ref, tenant_id, workspace_id, session_id,"
@@ -724,6 +782,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
                 + " WHERE scope_ref = ? AND publication_id = 'pub-1'", Long.class, scope)).isEqualTo(1000);
     }
 
+    // 【補足】201 個のオブジェクトを 100 個ずつのページで削除し、全部の削除を確認するまでクォータ（3000）を返さないことを検証する。
+    // カタログ（DB）に無いキー（outside-catalog）は削除しない＝推測やプレフィックス一括削除ではなく正確なキーだけを消す。
     @Test
     void pagesExactKeysAndReleasesQuotaOnlyAfterAllObjectsAreConfirmed() {
         var objects = new DeletingObjects();
@@ -761,6 +821,7 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(held()).isZero();
     }
 
+    // 【補足】削除は成功したが応答が失われた場合、クォータは返さず、再試行で同じキーをもう一度削除（冪等）してから完了することを検証する。
     @Test
     void lostDeleteResponseRetriesSameKeyWithoutReleasingQuota() {
         var objects = new DeletingObjects() {
@@ -787,6 +848,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(state()).isEqualTo("COLLECTED");
     }
 
+    // 【補足】削除中に claim が期限切れになり新しいワーカーが引き継いで完了させた場合、古いワーカーは
+    // 完了を確定できない（false）こと、claim_generation が 2 になっていることを検証する。
     @Test
     void newerWorkerCanTakeOverButOldGenerationCannotConfirm() {
         addObject("one", "exact/one", null);
@@ -807,6 +870,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
                 Long.class, scope)).isEqualTo(2);
     }
 
+    // 【補足】ページの途中でワーカーが停止しても、カーソルは進めず（ページ単位でしか保存しない）、
+    // 別のワーカーがそのページを最初から再実行して全キーを削除できることを検証する。
     @Test
     void partialPageCrashPreservesCursorAndAReplacementRetriesThePage() {
         for (String slot : List.of("a", "b", "c")) {
@@ -832,6 +897,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(held()).isZero();
     }
 
+    // 【補足】COLLECTED を確定する SQL が失敗したら、インラインデータの消去とクォータ返却もロールバックされ、
+    // 再試行で正しく完了することを検証する（部分的な状態を残さない）。
     @Test
     void sqlConfirmationFailureRollsBackInlineCleanupAndQuotaRelease() {
         addObject("inline", null, new byte[] {4});
@@ -856,6 +923,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(held()).isZero();
     }
 
+    // 【補足】削除中に claim が期限切れになったら、次のオブジェクトを消す前に止まり、collection_retry で 1 分後に再試行することを検証する。
+    // 期限切れの claim で削除を続けると、他のワーカーと二重に処理してしまうため。
     @Test
     void expiredClaimStopsBeforeDeletingTheNextObject() {
         addObject("a", "exact/a", null);
@@ -888,6 +957,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(held()).isZero();
     }
 
+    // 【補足】最後のオブジェクトを削除した直後に claim が期限切れになった場合、その削除を確定（COLLECTED）できず、
+    // 再試行で同じキーをもう一度削除してから確定することを検証する。
     @Test
     void expiredClaimCannotConfirmTheLastPhysicalDeletion() {
         addObject("one", "exact/one", null);
@@ -912,10 +983,14 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(held()).isZero();
     }
 
+    // 【補足】slowCollectionDoesNotStallMessageMaterializer 用の最小 Spring 設定（@Scheduled を有効にするだけ）。
     @org.springframework.context.annotation.Configuration
     @org.springframework.scheduling.annotation.EnableScheduling
     static class SchedulingHarness {}
 
+    // 【補足】削除が遅く（Latch で停止）ても、同じアプリ内の別の定期処理 MessageMaterializer が止まらないことを検証する。
+    // 本番と同じ専用スケジューラー（managedToolOutputScheduler）を登録し、GC が共有スケジューラーのスレッドを占有しないことを確認する。
+    // AgentStateStore は Mockito のモックで、materializeNextBatch が呼ばれたら advanced を進める。
     @Test
     void slowCollectionDoesNotStallMessageMaterializer() throws Exception {
         addObject("one", "exact/one", null);
@@ -968,6 +1043,7 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         }
     }
 
+    // 【補足】定期実行の入口 tick() で例外が起きても外に投げず WARN ログ（例外付き）を出し、確保量を保持したまま DELETING で待つことを検証する。
     @Test
     void scheduledFailureRetainsQuotaAndLogsTheCause() {
         addObject("one", "exact/one", null);
@@ -993,6 +1069,8 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         }
     }
 
+    // 【補足】GC が無効の設定では操作が PENDING のまま何も削除しないこと、有効でも書き込み証跡の無い旧形式の公開は
+    // legacy_write_evidence_missing で削除しないことを検証する。
     @Test
     void disabledGcAndProtectedPublicationNeverDeleteObjects() {
         addObject("one", "exact/one", null);

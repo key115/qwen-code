@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: ExcelJS が内部で依存する ZIP 展開ライブラリ unzipper の安全性と、
+// ExcelJS のストリーム読み書き（WorkbookWriter / WorkbookReader）の互換性を検証する回帰テスト。
+// .xlsx は実体が ZIP なので、悪意あるエントリ名（"../" を含むパス）で展開先の外へ書き込む
+// 「Zip Slip」脆弱性が問題になる。依存バージョンを上げ下げ・パッチした際に、
+// 安全性と機能の両方が壊れていないことをここで確認する。
+// 関連: packages/web-shell/exceljs-build.ts（ブラウザ向けに ExcelJS をバンドルする Vite プラグイン）
 import { createReadStream } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -8,6 +14,11 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 
+// 【補足】ESM では CommonJS の require が使えないため createRequire で作る。
+// unzipper は exceljs の依存として入っているので、exceljs の場所を基準に解決する
+// （excelRequire）。こうすることで「ExcelJS が実際に使う版の unzipper」をテストできる。
+// as {...} は TypeScript の型アサーション（Java のキャストに近いが実行時チェックはない）で、
+// unzipper に型定義がないため、このテストで使う API だけを手書きで型付けしている。
 const require = createRequire(import.meta.url);
 const excelRequire = createRequire(require.resolve('exceljs'));
 const unzipper = excelRequire('unzipper') as {
@@ -19,6 +30,7 @@ const unzipper = excelRequire('unzipper') as {
   };
 };
 
+// 【補足】各テストごとに作る一時ディレクトリ。beforeEach で作成し afterEach で丸ごと削除する。
 let directory: string;
 
 beforeEach(async () => {
@@ -29,6 +41,15 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
+// 【補足】Zip Slip 対策の検証。unzipper の 2 種類の展開 API（ストリーム版 Extract と
+// Open.file(...).extract）それぞれについて、次を確認する:
+//   1. 展開先を <tmp>/out とし、ZIP に正常エントリ ok.txt と "../out-evil/marker.txt" を入れる
+//   2. 展開後、ok.txt は out/ に正しく書かれている
+//   3. 兄弟ディレクトリ <tmp>/out-evil/ には何も書かれていない（ENOENT）
+// "out" と "out-evil" は先頭文字列が同じなので、単純な startsWith によるパス検査だと
+// 通ってしまう。そのバグ（same-prefix sibling）が無いことを確かめるのが狙い。
+// it.each は同じテストをパラメータ違いで繰り返す vitest の機能（JUnit の @ParameterizedTest 相当）。
+// as const はリテラル型 'Extract' | 'Open.file.extract' として扱わせるための指定。
 it.each(['Extract', 'Open.file.extract'] as const)(
   '%s does not write into a same-prefix sibling directory',
   async (method) => {
@@ -58,6 +79,10 @@ it.each(['Extract', 'Open.file.extract'] as const)(
   },
 );
 
+// 【補足】ExcelJS のストリーミング API が依存更新後も動くことを確認する往復（round-trip）テスト。
+// PassThrough ストリームに .xlsx を書き出してバイト列を集め、それを WorkbookReader で読み直し、
+// 書いた 2 行がそのまま得られるかを検証する。row.values は 1 始まり（先頭が空要素）なので slice(1) している。
+// for await ... of は非同期イテレータを順に消費する構文（ワークシート→行の順に非同期で読み進める）。
 it('preserves ExcelJS stream writer and reader compatibility', async () => {
   const stream = new PassThrough();
   const chunks: Buffer[] = [];

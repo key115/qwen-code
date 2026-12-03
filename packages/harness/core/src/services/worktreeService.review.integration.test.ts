@@ -12,6 +12,22 @@
  *
  * A local bare repository stands in for the forge. Provider detection reads the
  * origin URL, so the fixture directory is named to contain "github"/"gitlab".
+ *
+ * 日本語
+ * worktree 作成時のレビュー参照（GitHub の PR / GitLab の MR）に関するテスト。
+ *
+ * （中国語の行の訳）Git 操作はすべて実際に実行する。競合状態（race）のテストケースでは、
+ * コマンドの境界にもう 1 回本物の fetch を差し込むだけにしている。
+ *
+ * ローカルの bare リポジトリをフォージ（forge = GitHub/GitLab のようなホスティングサービス）の
+ * 代わりに使う。プロバイダー判定は origin の URL を見て行うため、フィクスチャのディレクトリ名に
+ * "github" / "gitlab" を含めている。
+ *
+ * 【補足】このファイルの役割: getOrCreateWorktree(repoRoot, slug, { prNumber }) が
+ *   GitHub なら refs/pull/<N>/head、GitLab なら refs/merge-requests/<N>/head を fetch し、
+ *   そのコミットで worktree を作ることを本物の git で確認する。fetch 結果は一時的な ref
+ *   （refs/<slug>/worktree-fetch/...）に置かれ、作成後に削除される（残骸が残らないことも検証）。
+ *   主な呼び出し元は CLI の `--worktree` / PR レビュー用 worktree 作成【推測】。
  */
 
 import { describe, it, expect, afterEach, vi } from 'vitest';
@@ -29,6 +45,8 @@ import { getOrCreateWorktree } from './worktreeService.js';
 const tempPathSlug = process.env['BRAND_TEMP_PATH_SLUG'] || 'qwen-code';
 const reviewFetchRefRoot = `refs/${tempPathSlug}/worktree-fetch`;
 
+// 【補足】テスト用の git 実行ヘルパー。HOME と GIT_CONFIG_GLOBAL を差し替えて、
+// 開発者マシンのグローバル git 設定（署名やフック等）の影響を受けないようにしている。
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
     cwd,
@@ -40,13 +58,23 @@ function git(cwd: string, ...args: string[]): string {
 interface Fixture {
   root: string;
   repoRoot: string;
-  /** Commit that only exists under the review ref. */
+  /** Commit that only exists under the review ref. （レビュー ref の下にだけ存在するコミット） */
   reviewSha: string;
 }
 
 /**
  * Build a clone whose origin exposes `refName` pointing at a commit that is not
  * reachable from any branch, so a successful checkout proves the fetch happened.
+ *
+ * 日本語
+ * origin が `refName` を公開しているクローンを作る。その ref はどのブランチからも到達できない
+ * コミットを指すので、チェックアウトに成功すれば fetch が実際に行われた証拠になる。
+ *
+ * 【補足】手順:
+ *   1. origin 用の bare リポジトリ（<forgeName>-origin.git）を作る
+ *   2. seed リポジトリで base コミットを作り main に push
+ *   3. 追加コミットを refName（例: refs/pull/11/head）にだけ push し、seed 側は reset で捨てる
+ *   4. origin を clone したもの（clone/）をテスト対象の repoRoot とする
  */
 async function createReviewFixture(
   forgeName: string,
@@ -71,6 +99,7 @@ async function createReviewFixture(
   git(seedPath, 'push', '-q', 'origin', 'main');
 
   // The review commit lives only under refName, never on a branch.
+  // レビュー用コミットは refName の下にだけ置き、どのブランチにも載せない。
   await fs.writeFile(path.join(seedPath, 'review-only.txt'), 'from review\n');
   git(seedPath, 'add', '-A');
   git(seedPath, 'commit', '-qm', 'review change');
@@ -90,10 +119,14 @@ describe(
   'getOrCreateWorktree review refs (real git)',
   // Each case builds a bare origin, a seed clone, and fetches a review ref.
   // The repository-root vitest config does not raise the default 5s timeout.
+  // 各ケースで bare origin と seed クローンを作り、レビュー ref を fetch する（重い）。
+  // リポジトリルートの vitest 設定はデフォルトの 5 秒タイムアウトを延ばさないので、ここで 60 秒に設定する。
   { timeout: 60_000 },
   () => {
   const fixtures: string[] = [];
 
+  // 【補足】spyOn で差し替えた childProcess.execFile を戻した後、syncBuiltinESMExports() で
+  // ESM の名前付きエクスポート側にも反映させる（下の競合テストの説明を参照）。
   afterEach(async () => {
     vi.restoreAllMocks();
     syncBuiltinESMExports();
@@ -134,6 +167,16 @@ describe(
     ).resolves.toBe('from review\n');
   });
 
+  // 【補足】競合状態（race condition）のテスト。PR の ref を fetch した直後（after-fetch）または
+  // `git worktree add` の直前（before-checkout）に、別の `git fetch origin main` を割り込ませる。
+  // 仮にリポジトリ全体で共有される FETCH_HEAD を使ってチェックアウトすると、割り込んだ fetch に FETCH_HEAD が
+  // 上書きされて main のコミットで worktree が作られてしまう。実装は専用の一時 ref
+  // （pull/11/head:<reviewFetchRefRoot>/...）に fetch するので、要求したレビューコミットが保たれる。
+  // 最後に一時 ref が全て掃除されている（for-each-ref が空）ことも確認する。
+  //
+  // 仕組み: vi.spyOn(childProcess, 'execFile') でデフォルトエクスポートの関数を包み、
+  // node:module の syncBuiltinESMExports() でその変更を `import { execFile }` 側にも同期させる。
+  // こうすると worktreeService.ts が使う execFile 呼び出しを横取りできる（本物の git は引き続き実行される）。
   it.each(['after-fetch', 'before-checkout'] as const)(
     'keeps the requested review commit when another fetch runs %s',
     async (boundary) => {
@@ -197,6 +240,8 @@ describe(
     },
   );
 
+  // 【補足】存在しない PR 番号では分かりやすいエラー（Failed to fetch PR/MR #999）を投げ、
+  // 失敗時にも一時 ref を残さないことを確認する。
   it('reports a helpful error when the review ref does not exist', async () => {
     const fixture = await createReviewFixture('github', 'refs/pull/11/head');
     fixtures.push(fixture.root);
@@ -217,6 +262,8 @@ describe(
     it('ignores baseRef when a review number is requested', async () => {
       // `head` must not win over an explicit PR/MR: the user asked for the
       // review branch, not the local checkout.
+      // 明示的な PR/MR 指定に対して baseRef: 'head' が優先されてはならない。ユーザーが求めているのは
+      // レビューブランチであり、ローカルのチェックアウト状態ではないため。
       const fixture = await createReviewFixture('github', 'refs/pull/33/head');
       fixtures.push(fixture.root);
 

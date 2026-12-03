@@ -20,6 +20,13 @@ import { settlePromptFromOutcome } from '../permissions/settleFromOutcome.js';
 import type { QueuedPermissionPrompt } from '../permissions/permissionQueueStore.js';
 import type { IndividualToolCallDisplay } from '../types.js';
 
+// 【補足】このファイルの役割: ツール呼び出しの確認ダイアログ（「このシェルコマンドを実行してよいか？」など）で
+// ユーザーが選んだ結果を、権限キュー（permission queue）に伝えるための操作を Context で提供する。
+// あわせて、ツール出力の展開・折りたたみ状態の問い合わせと切り替えも配る。
+// Provider の配置箇所: ui/AppContainer.tsx、permissions/PermissionQueue.tsx、
+// components/PendingToolConfirmationQueue.tsx、utils/exportRenderer.tsx。
+// 流れ: 確認 UI → useToolActions().confirm(callId, outcome) → permissionQueueLookup で対応する確認要求を探す
+//      → settlePromptFromOutcome() でその要求を「許可 / 拒否」として確定 → 待っていたツール実行が再開または中止される。
 interface ToolActionsContextValue {
   confirm: (
     callId: string,
@@ -76,6 +83,7 @@ export const ToolActionsProvider: React.FC<ToolActionsProviderProps> = (
       outcome: ToolConfirmationOutcome,
       payload?: ToolConfirmationPayload,
     ) => {
+      // 【補足】まず表示中のツール呼び出しから callId のものを探す。見つからなければ警告ログを出して終わる。
       const tool = toolCalls.find((t) => t.callId === callId);
       if (!tool) {
         runLogger.warn(`ToolActions: Tool ${callId} not found`);
@@ -85,6 +93,8 @@ export const ToolActionsProvider: React.FC<ToolActionsProviderProps> = (
       // Settle the prompt the module raised for this call.
       // この呼び出しについてモジュールが表示したプロンプトへの応答を確定する。
       if (permissionQueueLookup) {
+        // 【補足】確認要求は correlationId（ツール呼び出しと確認要求を結び付ける ID）で登録されていることがあるので、
+        // あればそれを、無ければ callId を使って探す。見つかれば確定して終了する。
         const lookupId = tool.correlationId ?? callId;
         const prompt = permissionQueueLookup(lookupId);
         if (prompt) {
@@ -98,6 +108,7 @@ export const ToolActionsProvider: React.FC<ToolActionsProviderProps> = (
     [toolCalls, permissionQueueLookup],
   );
 
+  // 【補足】キャンセルは「Cancel という結果で confirm する」ことと同じ扱い。
   const cancel = useCallback(
     async (callId: string) => {
       await confirm(callId, ToolConfirmationOutcome.Cancel);

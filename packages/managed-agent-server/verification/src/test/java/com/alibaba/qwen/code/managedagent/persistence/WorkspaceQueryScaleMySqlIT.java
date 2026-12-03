@@ -22,7 +22,17 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: 履歴データが 10 倍（1,000 件 → 10,000 件）に増えても、主要な SQL がインデックスを使い
+// 少数の行だけを読む（＝データ量に比例して遅くならない）ことを、MySQL の実行計画（EXPLAIN）で確認する性能回帰テスト。
+// 仕組み:
+// 1. CapturingJdbc（JdbcTemplate のサブクラス）が、本番コードの発行した特定の SQL と引数を横取りして記録する。
+// 2. テストデータを大量投入し ANALYZE TABLE で統計情報を更新した後、記録した SQL を ExecutedQueryPlan.explain で実行計画にかける。
+// 3. assertBounded で「全表走査なし」「期待インデックスを使用」「推定行数・ページ読み込みが上限以下」を確認する。
+// IsolatedManagedSchemaMySqlTestDatabase は使い捨ての MySQL データベースを作り、try-with-resources の終了時に削除する。
 class WorkspaceQueryScaleMySqlIT {
+    // 【補足】ワークスペース復旧（WorkspaceRecoveryStore.currentSource）や子ワークスペースの期限到来検索（findDue）、
+    // 資源読み込み（WorkspaceRecoveryReader.resource）が、子ワークスペース・CLOSE 操作・資源の履歴が増えても
+    // それぞれのインデックスで 5 行以内しか読まないことを、1,000 件と 10,000 件の 2 段階で検証する。
     @Test
     void tenfoldHistoryKeepsRecoveryBlockersAndChildClaimsBoundedByIndexes() {
         try (var database = new IsolatedManagedSchemaMySqlTestDatabase()) {
@@ -68,6 +78,11 @@ class WorkspaceQueryScaleMySqlIT {
         }
     }
 
+    // 【補足】ストレージの物理所有権を調べる「権限棚卸し」SQL（LocalStorageOwners の SESSION / RUNTIME / OPERATION / HEAD_AUTHORITY_SQL）が、
+    // 終了済みセッション・束縛・移行・子ワークスペースの履歴が大量にあっても、インデックスで少数行だけを読むことを検証する。
+    // 同時に結果の正しさも確認する: 失敗した束縛 1 件・未完了の移行 1 件は検出され、移行を COMPLETED にすると消え、
+    // 子ワークスペースを PREPARING（作業中）に戻すと再び検出される。
+    // 履歴は batchUpdate（JDBC のバッチ挿入）で一括投入し、ループの 2 回目は 1,000〜9,999 番だけを追加して合計 10,000 件にする。
     @Test
     void tenfoldClosedAliasHistoryKeepsPhysicalAuthorityInventoryBounded() {
         try (var database = new IsolatedManagedSchemaMySqlTestDatabase()) {
@@ -173,6 +188,8 @@ class WorkspaceQueryScaleMySqlIT {
         }
     }
 
+    // 【補足】[from, to) の範囲で、マージ済みの子ワークスペース操作・完了済み CLOSE 操作・子ワークスペース行・資源・資源参照を一括投入する。
+    // 本番では「終わった仕事の記録」が溜まり続けるため、それを模した大量の履歴データ。
     private static void addHistory(CapturingJdbc jdbc, String session, int from, int to) {
         var operations = new ArrayList<Object[]>();
         var workspaces = new ArrayList<Object[]>();
@@ -203,6 +220,10 @@ class WorkspaceQueryScaleMySqlIT {
         jdbc.batchUpdate("INSERT INTO ma_resource_ref (owner_kind, owner_ref, owner_revision, tenant_id, workspace_id, session_id, resource_id, journal_revision, gmt_create) VALUES ('JOURNAL', ?, 1, 'tenant', 'root', ?, ?, 1, " + ManagedSchemaTime.SQL_NOW + ")", references);
     }
 
+    // 【補足】SQL の実行計画を調べ、(1) 全表走査（table scan）でない、(2) 指定インデックスを使う、
+    // (3) 推定行数と実行前のページ読み込み数が limit 以下、を確認する。
+    // MySQL が実行前に定数として 1 行を引き当てる場合（"Rows fetched before execution"）は、JSON 形式の EXPLAIN で
+    // access_type = const・使用キー・走査行数 1 を確認する。
     private static void assertBounded(CapturingJdbc jdbc, Query query, String index, int limit) {
         assertThat(query).isNotNull();
         var plan = ExecutedQueryPlan.explain(jdbc, query.sql(), query.arguments());
@@ -223,8 +244,13 @@ class WorkspaceQueryScaleMySqlIT {
         }
     }
 
+    // 【補足】記録した SQL と引数の組。record は Java 16 以降の不変データクラス（フィールド・コンストラクタ・getter が自動生成される）。
     private record Query(String sql, Object[] arguments) {}
 
+    // 【補足】本番コードが発行する SQL を、先頭文字列や含まれる句で識別して横取り記録する JdbcTemplate。
+    // 記録したうえで本来の処理（super の呼び出し）はそのまま実行するので、本番の挙動は変わらない。
+    // 各フィールドがどの SQL に対応するか: blocker = 復旧を妨げる操作の件数、due = 期限到来の配送待ち、
+    // deleteIntent = 削除予定の資源、resource = 資源本体の読み込み、reference = 資源参照の読み込み。
     private static final class CapturingJdbc extends ManagedSchemaJdbcTemplate {
         private Query blocker;
         private Query due;

@@ -13,10 +13,23 @@
 //! - 行はツール名のアルファベット順に並び、Swift 版と同じ順序になる。
 //! - 想定する主要ツールがすべて含まれる。
 
+// 【補足】このファイルの役割:
+// Windows 版 cua-driver の CLI サブコマンド `list-tools`（登録済みツールを 1 行 1 件で一覧表示する） について、出力形式と終了コードが
+// 参照実装である macOS 版（Swift 製）と一致するかを確かめる互換性（parity）チェック。
+// デーモンへのパイプ通信ではなく、ビルド済みの qwen-cua-driver.exe を子プロセスとして起動し、
+// 標準出力・標準エラー・終了コードを assert! で検証する。
+// 前提: 先に debug ビルド（cargo build）で rust/target/debug/qwen-cua-driver.exe を作っておく。
+// 実行方法: cargo run -p platform-windows --example <このファイル名（拡張子なし）>
+// cargo test ではビルドされるだけで実行されない。CLI 本体は crates/cua-driver/src/ にある。
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
 fn main() {
+    // 【補足】テスト対象の実行ファイルのパスを組み立てる。
+    // `env!("CARGO_MANIFEST_DIR")` はコンパイル時に埋め込まれる、このクレート（crates/platform-windows）の場所。
+    // parent() を 2 回たどって rust/ に上がり、target/debug/qwen-cua-driver.exe を指す（release ビルドだけでは存在しない）。
+    // 以降の `Command::new(&exe).arg(..).output()` は Java の ProcessBuilder 相当で、子プロセスを起動して終了まで待ち、
+    // 終了コード・標準出力・標準エラーをまとめて受け取る。
     let exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -34,6 +47,7 @@ fn main() {
 
     // Names are sorted ascending.
     // ツール名は昇順に並ぶ。
+    // 【補足】各行の ":" より前をツール名として取り出す。説明がない行は行全体が名前になる。
     let names: Vec<&str> = lines.iter().map(|l| l.split(':').next().unwrap()).collect();
     let mut sorted = names.clone();
     sorted.sort();
@@ -92,5 +106,9 @@ fn main() {
     println!("\n✅ PASS: list-tools is alphabetically sorted, all core tools present, format matches Swift");
 }
 
+// 【補足】Windows 以外でビルドしたときの空の main。
+// examples はワークスペースのビルドで全 OS 向けにコンパイルされるため、名前付きパイプや Win32 API に
+// 依存する本体は `#[cfg(target_os = "windows")]`（条件付きコンパイル。Java にはない仕組み）で
+// Windows 限定にし、他の OS では何もしない main を用意してビルドエラーを防ぐ。
 #[cfg(not(target_os = "windows"))]
 fn main() {}

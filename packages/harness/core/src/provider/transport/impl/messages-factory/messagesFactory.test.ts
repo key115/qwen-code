@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Anthropic Messages API（`/v1/messages`、Claude 系）向け変換ファクトリーのユニットテスト。
+// - buildMessagesStreamReq()（request/messagesStreamReqFactory.ts）: 共通の ModelStreamRequest を
+//   Messages API のボディ（system, messages, max_tokens, thinking, tool_choice 等）へ変換する。
+// - buildMessagesStreamEvents()（response/messagesStreamRespFactory.ts）: Anthropic SDK のストリームイベント
+//   （RawMessageStreamEvent）を共通ストリームイベントへ変換する。
+// Messages API 固有の制約（system はメッセージ配列の外に置く、同じロールのメッセージは連続できない、
+// ツール結果は user ロールで送る、思考ブロックは署名付きで送り返す 等）を守れているかを確認する。
+// describe/it 名の一部は中国語の文字列リテラル（変更不可）なので、直前に日本語訳を付けている。
 import { describe, expect, it } from 'vitest';
 import type { RawMessageStreamEvent } from '@anthropic-ai/sdk/resources/messages/messages';
 import type { Model, ModelConfig } from '../../../model/model.js';
@@ -26,6 +34,7 @@ import {
 import { buildMessagesStreamReq } from './request/messagesStreamReqFactory.js';
 import { buildMessagesStreamEvents } from './response/messagesStreamRespFactory.js';
 
+// 【補足】テスト用モデル（Claude 想定）。effort は low/xhigh に対応、出力上限 maxOutputTokens は 32000。
 const model: Model = {
   source: 'local',
   key: 'claude',
@@ -39,6 +48,7 @@ const model: Model = {
   limits: { maxContextTokens: 200_000, maxOutputTokens: 32_000 },
 };
 
+// 【補足】プロンプトと設定から ModelStreamRequest を組み立てるヘルパー（モデルは上の固定モデル）。
 function req(
   prompt: Partial<ModelPrompt>,
   config: ModelConfig = {},
@@ -46,6 +56,7 @@ function req(
   return { resolution: { model, config }, prompt: { messages: [], ...prompt } };
 }
 
+// 【補足】SDK のイベント列を非同期ジェネレーターで流し込み、変換後イベントを配列に集めるヘルパー。
 async function collect(
   frames: readonly unknown[],
 ): Promise<ModelStreamEvent[]> {
@@ -59,6 +70,7 @@ async function collect(
   return events;
 }
 
+// 【補足】イベント列を本番と同じ集約器に通して、最終アシスタントメッセージを得るヘルパー。
 function aggregate(events: readonly ModelStreamEvent[]) {
   const aggregator = new DefaultModelStreamAggregator();
   for (const event of events) aggregator.process(event);
@@ -66,6 +78,8 @@ function aggregate(events: readonly ModelStreamEvent[]) {
 }
 
 describe('buildMessagesStreamReq', () => {
+  // 【補足】Messages API は max_tokens が必須パラメーター。リクエスト側の指定もモデルの出力上限も無い場合、
+  // 既定値 8192 を使うことを確認（未指定で送ると API が 400 エラーを返すため）。
   it('keeps the 8192 fallback when neither a request value nor a model limit exists', () => {
     const request = req({});
     const body = buildMessagesStreamReq({
@@ -78,6 +92,14 @@ describe('buildMessagesStreamReq', () => {
     expect(body.max_tokens).toBe(8192);
   });
 
+  // 【補足】訳: 「思考の再送・ツール呼び出し・ツール結果・画像を変換し、同じロールのメッセージを結合する」。確認点:
+  // 1. 複数の system メッセージは body.system 配列にまとめる。ttl '1h' のキャッシュ指定は保持する。
+  // 2. max_tokens はモデル上限の 32000 が使われる。
+  // 3. 署名の無い思考ブロックには signature: '' を補い、redacted_thinking はそのまま送り返す。空テキストブロックは除去する
+  //    （Messages API は空のテキストブロックを拒否するため）。
+  // 4. ツール呼び出しは tool_use ブロック、ツール結果は user ロールの tool_result（is_error 付き）に変換。
+  // 5. ツール結果の直後の user 画像メッセージは、同じ user ロールなので 1 つのメッセージに結合される。
+  //    画像の cache_control の ttl '10m' は既定値なので省略され { type: 'ephemeral' } だけになる。
   it('投影思考回放、工具调用、工具结果与图片，并合并同角色消息', () => {
     const body = buildMessagesStreamReq(
       req({
@@ -157,6 +179,9 @@ describe('buildMessagesStreamReq', () => {
     ]);
   });
 
+  // 【補足】訳: 「完全な変換経路でツール本文の形（文字列／ブロック配列）を保ち、断点は外側（tool_result ブロック）に置く: %j」。
+  // 本番と同じ convertMessages → normalizeMessagesForAPI を通し、最後のツール結果に cache_control が付くこと、
+  // その際に本文の形を変えないこと（文字列は文字列のまま）を確認。形が変わるとプロンプトキャッシュの先頭一致が崩れる。
   it.each([
     'file contents',
     [
@@ -199,6 +224,8 @@ describe('buildMessagesStreamReq', () => {
     ]);
   });
 
+  // 【補足】訳: 「preserveThinking が false のときは思考ブロックを捨てる」。
+  // 過去ターンの思考を送り返さない設定（トークン節約用）で、テキストだけが残ることを確認。
   it('preserveThinking 为 false 时丢弃思考块', () => {
     const body = buildMessagesStreamReq(
       req(
@@ -221,6 +248,10 @@ describe('buildMessagesStreamReq', () => {
     ]);
   });
 
+  // 【補足】訳: 「生成パラメーター、tool_choice、思考設定の変換」。
+  // - toolChoice 'required' → { type: 'any' }（何らかのツールを必ず呼ぶ）、特定ツール指定 → { type: 'tool', name }。
+  // - thinking: adaptive はそのまま、enabled は budget_tokens（思考トークン予算）付きで送る。
+  // - effort は output_config.effort に入る。effort 'none' では thinking: disabled とし、output_config 自体を出さない。
   it('生成参数、tool_choice 与思考配置', () => {
     const body = buildMessagesStreamReq(
       req(
@@ -264,7 +295,12 @@ describe('buildMessagesStreamReq', () => {
   });
 });
 
+// 【補足】ここからはレスポンス側（SDK ストリームイベント → 共通イベント）の変換テスト。
 describe('buildMessagesStreamEvents', () => {
+  // 【補足】訳: 「サーバー側ツールのブロック（server_tool_use: Anthropic 側で実行される web_search 等）は無視し、
+  // 残りのブロックのインデックスを連番に詰め直す。message_start と message_delta の usage を合成する」。
+  // クライアントが実行すべきでないサーバーツールを tool_use として扱うと、存在しないツールを実行しようとして失敗するため除外する。
+  // usage は入力・キャッシュ系を message_start から、出力トークン数を message_delta から取って 1 つにまとめる。
   it('忽略服务端工具块并重排为连续索引，合并 start 与 delta 的 usage', async () => {
     const events = await collect([
       {
@@ -349,6 +385,8 @@ describe('buildMessagesStreamEvents', () => {
     });
   });
 
+  // 【補足】訳: 「model_context_window_exceeded は max_tokens にマップする」。コンテキスト窓超過による停止も
+  // 「上限で打ち切られた」として扱い、上位（エージェントループ）が続きの処理を判断できるようにする。
   it('model_context_window_exceeded 映射为 max_tokens', async () => {
     const events = await collect([
       { type: 'message_start', message: { id: 'm', model: 'x', usage: {} } },
@@ -361,6 +399,7 @@ describe('buildMessagesStreamEvents', () => {
     expect(aggregate(events).stopReason).toBe('max_tokens');
   });
 
+  // 【補足】訳: 「error イベントはイテレーターの失敗として例外を投げる」。メッセージは「<エラー種別>: <本文>」形式になる。
   it('error 事件按迭代器失败抛出', async () => {
     await expect(
       collect([

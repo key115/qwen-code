@@ -29,6 +29,13 @@ import static org.mockito.Mockito.when;
  * 端末機能が明示的に有効な場合にのみ、リレーは端末対応の READY バインディングを受け付ける。
  * それ以外の状態は安全側で拒否し、代替先を使わない。
  */
+// 【補足】このファイルの役割: WorkspaceTerminalRelayService（Web ターミナルの接続を、セッションに紐づく
+// ランタイムへ中継するサービス）の受け入れ判定（admit）をモックで検証する単体テスト。
+// 受け入れ条件: (1) 設定 webTerminal（opt-in）が有効、(2) 最新の束縛が端末対応ダイジェスト
+// （TERMINAL_CAPABILITY_DIGEST）、(3) 状態が READY かつドレイン（drain＝停止準備）要求なし。
+// どれかが欠けたら ManagedAgentException（主に 409）で拒否し、別の束縛へフォールバックしない（fail closed）。
+// - admit(): HTTP 側の最初の受け入れ。セッション権限チェック（sessions.admitTerminalSession）も行う。
+// - terminalBinding(): WebSocket アップグレード時の再確認。セッション権限は再確認せず束縛だけ読み直す。
 class WorkspaceTerminalRelayServiceTest {
     private static final String TENANT = "terminal-tenant";
     private static final String ACTOR = "actor-a";
@@ -53,6 +60,7 @@ class WorkspaceTerminalRelayServiceTest {
         relay = new WorkspaceTerminalRelayService(sessions, broker, settings);
     }
 
+    // 【補足】指定したダイジェスト・状態・ドレイン要求でランタイム束縛のテスト用レコードを作るヘルパー。
     private static RuntimeBindingRecord binding(String digest,
             RuntimeBindingRecord.State state, boolean drainRequested) {
         RuntimeScope scope = new RuntimeScope(TENANT, WS, "1", "/ws", digest,
@@ -65,6 +73,7 @@ class WorkspaceTerminalRelayServiceTest {
                 drainRequested, null, null, 0, 1, Instant.now(), Instant.now());
     }
 
+    // 【補足】正常系: 条件をすべて満たす束縛がそのまま返る。
     @Test
     void admitsATerminalCapableReadyBinding() {
         RuntimeBindingRecord ready = binding(
@@ -92,6 +101,7 @@ class WorkspaceTerminalRelayServiceTest {
                         error -> assertThat(error.getStatus()).isEqualTo(409));
     }
 
+    // 【補足】アップグレード時は束縛を読み直すだけで、セッションサービスには触れない（verifyNoInteractions）。
     @Test
     void upgradeReReadsTheBindingWithoutSessionAdmission() {
         RuntimeBindingRecord ready = binding(
@@ -103,6 +113,7 @@ class WorkspaceTerminalRelayServiceTest {
         verifyNoInteractions(sessions);
     }
 
+    // 【補足】admit 後に opt-in が無効化された場合、アップグレード時点でも拒否される。
     @Test
     void upgradeRefusesOnceTheOptInIsOff() {
         when(brokerSettings.isWebTerminal()).thenReturn(false);
@@ -115,6 +126,7 @@ class WorkspaceTerminalRelayServiceTest {
                         error -> assertThat(error.getStatus()).isEqualTo(409));
     }
 
+    // 【補足】端末非対応（計測用ダイジェスト）の束縛では拒否する。
     @Test
     void nonTerminalDigestRefuses() {
         when(broker.findLatestBindingByHarnessSession(TENANT, SESSION))
@@ -125,6 +137,7 @@ class WorkspaceTerminalRelayServiceTest {
                 .isInstanceOf(ManagedAgentException.class);
     }
 
+    // 【補足】READY でもドレイン要求ありなら拒否、状態 DRAINING も拒否。
     @Test
     void drainingOrNonReadyRefuses() {
         when(broker.findLatestBindingByHarnessSession(TENANT, SESSION))
@@ -141,6 +154,7 @@ class WorkspaceTerminalRelayServiceTest {
                 .isInstanceOf(ManagedAgentException.class);
     }
 
+    // 【補足】束縛が見つからない（null）場合も拒否。
     @Test
     void missingBindingRefuses() {
         when(broker.findLatestBindingByHarnessSession(TENANT, SESSION))

@@ -15,6 +15,13 @@ import type { MCPServerConfig } from '../mcpServerConfig.js';
 import type { McpClientContext } from '../mcpClientContext.js';
 import { discoverTools, type McpToolCaller } from './mcp-tool.js';
 
+// 【補足】このファイルの役割: MCP ツール実行の「キャンセル」と「進捗通知の振り分け」を検証する。
+//   1. ユーザーが中断（AbortController.abort()）したとき、その中断シグナルが MCP SDK の
+//      callTool 呼び出しまで届き、ツール実行が 'Tool call aborted' で終わること
+//   2. 1 つの MCP 接続を複数セッションで共有しているとき、進捗通知（progress notification）が
+//      progressToken を手がかりに正しい発信元セッションへ届けられ、呼び出し終了後は届かなくなること
+// MCP SDK の Client と McpClientContext は必要最小限のメソッドだけを持つ簡易モック。
+
 const config = {
   type: 'http',
   url: 'http://example.test/mcp',
@@ -42,6 +49,10 @@ const client = {
 } as unknown as Client;
 
 describe('MCP tool cancellation', () => {
+  // 【補足】callMcpTool のモックは、受け取った signal を記録し、中断されるまで永遠に終わらない Promise を返す
+  // （実際の遅いツールを再現）。10ms 後に abort() し、(1) 実行が中断エラーで reject され、
+  // (2) モックが受け取った signal も中断済みであること（＝シグナルが下層まで転送されている）を確認する。
+  // 転送されないと、UI 上はキャンセルしても MCP サーバー側の処理が走り続けてしまう。
   it('forwards the caller abort signal to the MCP call', async () => {
     let receivedSignal: AbortSignal | undefined;
     const callMcpTool: McpToolCaller['callMcpTool'] = vi.fn(
@@ -78,6 +89,15 @@ describe('MCP tool cancellation', () => {
   });
 });
 
+// 【補足】テスト名（中国語）の意味: 「共有 MCP 接続では token ごとに呼び出し元セッションを記録し、
+// 呼び出し終了後にその紐付けを消す」。
+// 手順:
+//   1. 同じ callId でセッション A・B・セッション無しの 3 回ツールを呼ぶ（pending に 3 件たまる）
+//   2. 各呼び出しの progressToken で進捗を送る → A と B の分だけ McpProgress イベントが発行される
+//      （セッション無しの呼び出しはイベント対象外）
+//   3. A の呼び出しを完了させた後に A の token で進捗を送っても、もうイベントは出ない（紐付けが消えている）
+// 期待されるイベント列は [B, A, B]。これがずれると別セッションの UI に進捗が表示されてしまう。
+// runWithToolCallContext() は AsyncLocalStorage（Java の ThreadLocal に近い仕組み）で callId 等を渡すユーティリティ。
 it('共享 MCP 连接按 token 记录发起会话，调用结束后清除归属', async () => {
   const tracker = new McpProgressTracker('shared');
   const pending: Array<{ token: string; finish: () => void }> = [];
@@ -127,6 +147,7 @@ it('共享 MCP 连接按 token 记录发起会话，调用结束后清除归属'
       ['A', 'same'],
       ['B', 'same'],
     ]);
+  // 【補足】finally でイベント購読を解除し、未完了の呼び出しをすべて完了させて Promise を待つ（後続テストへの漏れ防止）。
   } finally {
     coreEvents.off(CoreEvent.McpProgress, observed);
     pending.forEach((call) => call.finish());

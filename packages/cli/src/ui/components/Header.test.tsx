@@ -9,6 +9,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Header, AuthDisplayType } from './Header.js';
 import * as useTerminalSize from '../hooks/useTerminalSize.js';
 
+// 【補足】このファイルの役割: Header コンポーネント（CLI 起動時に最上部へ出るバナー:
+// ASCII ロゴ、バージョン、認証方式とモデル名、作業ディレクトリ）の単体テスト。
+// 検証観点: 端末幅によるロゴの表示/非表示、認証種別ごとのラベル、サブスクリプションプランの表示、
+// NO_COLOR 環境変数への対応、ホワイトラベル（独自ブランド）用のカスタムタイトル・
+// サブタイトル・ASCII アートの扱い。
+// 【補足】端末幅はモックした useTerminalSize で制御する（既定 120 列、テストにより 60/70 列）。
 vi.mock('../hooks/useTerminalSize.js');
 const useTerminalSizeMock = vi.mocked(useTerminalSize.useTerminalSize);
 
@@ -20,6 +26,8 @@ const defaultProps = {
 };
 
 describe('<Header />', () => {
+  // 【補足】NO_COLOR（色出力を無効化する慣習的な環境変数）を各テスト前に消し、
+  // 終了後に元の値へ戻す。環境変数はプロセス全体で共有されるので、戻さないと他テストに影響する。
   const originalNoColor = process.env['NO_COLOR'];
 
   beforeEach(() => {
@@ -35,6 +43,8 @@ describe('<Header />', () => {
     }
   });
 
+  // 【補足】以下 2 件: 広い端末では大きな ASCII ロゴ（'██╔═══██╗' はその一部）を出し、
+  // 狭い端末（60 列）ではロゴを隠してテキストの「>_ Qwen Code」だけにする。
   it('renders the ASCII logo on wide terminal', () => {
     const { lastFrame } = render(<Header {...defaultProps} />);
     expect(lastFrame()).toContain('██╔═══██╗');
@@ -52,6 +62,8 @@ describe('<Header />', () => {
     expect(lastFrame()).toContain('v1.0.0');
   });
 
+  // 【補足】バージョンが semver（1.0.0 形式）でない "unknown" などの場合、「vunknown」と
+  // 不自然に v を付けず「(unknown)」と出すことを確認する。
   it('shows a non-semver fallback like "unknown" without a bogus "v" prefix', () => {
     const { lastFrame } = render(
       <Header {...defaultProps} version="unknown" />,
@@ -61,6 +73,8 @@ describe('<Header />', () => {
     expect(frame).not.toContain('vunknown');
   });
 
+  // 【補足】以下数件: 認証種別（Qwen OAuth / Coding Plan / API Key / 独自プロバイダー名 /
+  // 未設定時の Unknown）ごとのラベルとモデル名の表示を確認する。
   it('displays auth type and model', () => {
     const { lastFrame } = render(<Header {...defaultProps} />);
     expect(lastFrame()).toContain('Qwen OAuth');
@@ -84,6 +98,8 @@ describe('<Header />', () => {
     expect(lastFrame()).toContain('API Key');
   });
 
+  // 【補足】Qwen サブスクリプションで契約プラン（plus / pro）が確認できている場合は、
+  // 「Qwen Pro | [Qwen Subscription] モデル名」の形でプラン名も表示する。
   it.each(['plus', 'pro'] as const)(
     'shows the confirmed %s subscription plan and provider',
     (subscriptionPlan) => {
@@ -102,6 +118,7 @@ describe('<Header />', () => {
     },
   );
 
+  // 【補足】プランが未確認（subscriptionPlan 未指定）なら、推測でプラン名を出さないこと。
   it('does not invent a plan when subscription membership is unconfirmed', () => {
     const ui = render(
       <Header
@@ -142,6 +159,7 @@ describe('<Header />', () => {
     expect(lastFrame()).toContain('┐');
   });
 
+  // 【補足】NO_COLOR 指定時はグラデーション色を付けずにロゴを出す（ロゴ自体は消えない）。
   it('renders plain text when NO_COLOR disables gradient colors', () => {
     process.env['NO_COLOR'] = '1';
 
@@ -150,6 +168,8 @@ describe('<Header />', () => {
     expect(lastFrame()).toContain('██╔═══██╗');
   });
 
+  // 【補足】カスタムサブタイトル（例: 組み込みスキルの宣伝文）は、タイトルと認証行の間の
+  // 空行（spacer）の位置に表示される。indexOf で文字列の出現位置を比べ、順序を確認している。
   it('renders the custom subtitle in place of the blank spacer row', () => {
     const { lastFrame } = render(
       <Header
@@ -160,6 +180,7 @@ describe('<Header />', () => {
     const frame = lastFrame() ?? '';
     expect(frame).toContain('Built-in DataWorks Official Skills');
     // Subtitle sits between the title and the auth line.
+    // サブタイトルはタイトルと認証行の間に置かれる。
     const titleIdx = frame.indexOf('>_ Qwen Code');
     const subtitleIdx = frame.indexOf('Built-in DataWorks Official Skills');
     const authIdx = frame.indexOf('Qwen OAuth');
@@ -167,6 +188,9 @@ describe('<Header />', () => {
     expect(subtitleIdx).toBeLessThan(authIdx);
   });
 
+  // 【補足】サブスクリプション表示時は既定の空行だけを削る（タイトルの次行がプラン行）。
+  // カスタムサブタイトルがあればそれは残し、タイトル → サブタイトル → プラン行の順になる。
+  // 行番号の差（plan - title）が 1 か 2 かで判定している。
   it.each([undefined, 'Custom subtitle'])(
     'removes only the default subscription spacer and preserves subtitle %s',
     (customBannerSubtitle) => {
@@ -198,6 +222,9 @@ describe('<Header />', () => {
     // Title and auth still both render at their usual positions; the
     // spacer between them is just whitespace-padding, so we assert the
     // visible chrome the user sees.
+    // タイトルと認証行はどちらも通常の位置に描画される。間の空行は空白による
+    // パディングにすぎないので、ユーザーに見える表示要素（chrome）の存在を確認する。
+    // 【補足】サブタイトル機能追加前の見た目を保つ後方互換（back-compat）の確認。
     expect(frame).toContain('>_ Qwen Code');
     expect(frame).toContain('Qwen OAuth');
   });
@@ -209,9 +236,16 @@ describe('<Header />', () => {
     expect(lastFrame()).toContain('Acme CLI');
     expect(lastFrame()).not.toContain('>_ Qwen Code');
     // version suffix is still appended
+    // バージョン表記はカスタムタイトルでも引き続き付く
     expect(lastFrame()).toContain('v1.0.0');
   });
 
+  // 【補足】以下 4 件: カスタム ASCII アート（small / large の 2 段階）の選択ロジック。
+  //   1. large が収まれば large を表示（既定ロゴは出さない）
+  //   2. large が収まらなければ small に落とす
+  //   3. どちらも収まらなければロゴ列ごと隠す。既定の Qwen ロゴには戻さない
+  //      （独自ブランドで配布している利用者の意図＝ホワイトラベルを守るため）
+  //   4. カスタムアート未指定なら既定ロゴの経路を通る
   it('renders the custom large tier when it fits', () => {
     const { lastFrame } = render(
       <Header
@@ -249,6 +283,7 @@ describe('<Header />', () => {
     expect(lastFrame()).not.toContain('X'.repeat(150));
     expect(lastFrame()).not.toContain('Y'.repeat(150));
     // Info panel still renders.
+    // 情報パネルは引き続き表示される。
     expect(lastFrame()).toContain('Qwen OAuth');
   });
 
@@ -259,6 +294,9 @@ describe('<Header />', () => {
     // wide enough terminal would show it — the previous test already covers
     // the wide case. This one just confirms the no-custom-art path doesn't
     // incidentally hide the logo.
+    // customAsciiArt がない場合、狭い幅では QWEN ロゴは隠れるが、十分広い端末なら
+    // 表示される（広い場合は前のテストで確認済み）。このテストは、カスタムアートなしの
+    // 経路が意図せずロゴ（タイトル）を隠してしまわないことだけを確認する。
     expect(lastFrame()).toContain('>_ Qwen Code');
   });
 });

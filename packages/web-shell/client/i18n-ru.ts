@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell のロシア語（ru）UI 辞書 RU のエントリポイント。
+// 画面ごとの機能別カタログ（*_MESSAGES_RU）と、巨大な共通辞書を分割した i18n-ru-part1〜6 /
+// i18n-ru-remainder を 1 つに合成する。i18n-catalogs.ts から動的 import（import('./i18n-ru.js')）で
+// 遅延読み込みされるため、ロシア語を選んだときだけダウンロードされる。
 import { MANAGED_LIFECYCLE_MESSAGES_RU } from './components/managed/managed-lifecycle-messages.js';
 import { MESSAGE_DELETION_MESSAGES_RU } from './components/message-deletion-messages.js';
 import { TRAJECTORY_EXECUTION_MESSAGES_RU } from './trajectory/execution-messages.js';
@@ -26,6 +30,11 @@ import { MANAGED_MCP_MESSAGES_RU } from './components/managed/managed-mcp-messag
 // The Russian catalog is split so `--mode transcript` can stub these
 // modules (see vite.lib.config.ts). Exported HTML would otherwise ship a
 // third full UI dictionary to every reader.
+//
+// 日本語
+// ロシア語カタログは分割されており、`--mode transcript` でこれらのモジュールをスタブに
+// 差し替えられるようにしている（vite.lib.config.ts を参照）。分割しないと、エクスポートした HTML に
+// 3 つ目の完全な UI 辞書が丸ごと同梱され、閲覧者全員に配布されてしまう。
 import { RU_PART1 } from './i18n-ru-part1.js';
 import { RU_PART2 } from './i18n-ru-part2.js';
 import { RU_PART3 } from './i18n-ru-part3.js';
@@ -35,6 +44,9 @@ import { RU_PART6 } from './i18n-ru-part6.js';
 import { RU_REMAINDER } from './i18n-ru-remainder.js';
 import type { Messages } from './i18n.js';
 
+// 【補足】RU は Messages 型（i18n.tsx で定義: キー → 文字列 または 変数差し込み関数）の完全なロシア語辞書。
+// 分冊（RU_PART1〜6, RU_REMAINDER）と機能別カタログをスプレッド構文（...、Java の putAll 相当）で
+// 1 つのオブジェクトに合成する。キーが重複した場合は後に書いたものが優先される。
 export const RU: Messages = {
   ...RU_PART1,
   ...RU_PART2,

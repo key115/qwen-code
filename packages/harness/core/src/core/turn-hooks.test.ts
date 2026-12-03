@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: TurnHooks（core/turn-hooks.ts）の「非同期段階」（turn.start / turn.step / turn.complete）の単体テスト。
+// ターンフックはミドルウェアチェーン（Servlet Filter に近い）で、各ハンドラーが next() で内側へ処理を渡す。
+// 特に turn.step はモデルのストリーミングを中継する非同期ジェネレーターなので、次の性質を重点的に検証する:
+//   1. 登録順に外→内へ入れ子で実行され、結果は内→外へ戻る
+//   2. ハンドラーの不具合はログ（sessionLogger の hook.module_failed）に記録し、本体処理は続行（フェイルオープン）
+//   3. 下流（実際のモデル要求）は最大 1 回しか実行されない（二重課金・二重実行の防止）
+//   4. イベントは欠落・重複なく流れ、開始済みのモデル要求の結果（使用量など）は失われない
+//   5. 中断（abort）済みなら新しいモデル要求を開始しない
+// 同期段階（turn.run.start など）のテストは turn-hooks-lifecycle.test.ts にある。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ModelRequestRunnerEvent } from '../model-request/types.js';
 
@@ -20,6 +29,7 @@ import {
 } from './turn-hooks.js';
 import { TaskRunStatsAccumulator } from './task-run-stats.js';
 
+// 【補足】共通のテストデータ。input はステップ入力、summary はモデルの最終結果、events はストリーミングの 2 イベント。
 const signal = new AbortController().signal;
 const input: TurnStepInput = {
   turnId: 'turn',
@@ -54,6 +64,8 @@ const events: ModelRequestRunnerEvent[] = [
   },
 ];
 
+// 【補足】ステップのストリームを最後まで読み切り、流れてきたイベント（values）と最終結果（result）を返すヘルパー。
+// `for (;;)` は無限ループ（Java の while (true) と同じ）。done=true で return 値が結果になる。
 async function drain(stream: TurnStepStream) {
   const values: ModelRequestRunnerEvent[] = [];
   for (;;) {
@@ -64,8 +76,12 @@ async function drain(stream: TurnStepStream) {
 }
 
 describe('TurnHooks', () => {
+  // 【補足】各テスト後に vi.spyOn で差し替えた sessionLogger.event などを元に戻す。
   afterEach(() => vi.restoreAllMocks());
 
+  // 【補足】turn.start / turn.complete で、ハンドラーが登録順（outer → inner）に入れ子で実行されることを確認する。
+  // turn.start の入力 text は内側へ書き換えて渡せるが、戻り値の turnId は元のまま。
+  // turn.complete の戻り値は内側から順に加工され 'answer:inner:outer' になる（結果は内→外へ巻き戻る）。
   it('composes ordinary handlers in registration order and unwinds their results', async () => {
     const order: string[] = [];
     const modules: TurnHookModule[] = ['outer', 'inner'].map((id) => ({
@@ -106,6 +122,8 @@ describe('TurnHooks', () => {
     ).toEqual({ text: 'answer:inner:outer' });
   });
 
+  // 【補足】外側ハンドラーが next() 完了後に失敗しても、既に完了した下流の結果（{ text: 'answer' }）で回復し、
+  // 内側のハンドラー（completed）が再実行されないことを確認する（フェイルオープン）。
   it('recovers an ordinary handler failure using its already completed downstream result', async () => {
     const completed = vi.fn();
     const hooks = new TurnHooks(
@@ -143,6 +161,8 @@ describe('TurnHooks', () => {
     expect(completed).toHaveBeenCalledOnce();
   });
 
+  // 【補足】turn.step のハンドラーも登録順に入れ子で実行され、モデル（core）は 1 回だけ呼ばれる。
+  // 結果（summary）の書き換えは自分より外側のハンドラーにだけ見え、元の summary オブジェクトは変更されない。
   it('composes step handlers in order and exposes summary changes only to outer handlers', async () => {
     const order: string[] = [];
     const core = vi.fn(async function* () {
@@ -179,6 +199,9 @@ describe('TurnHooks', () => {
     expect(core).toHaveBeenCalledOnce();
   });
 
+  // 【補足】複数のストリームが並行して（Promise.all で同時に）動いているときに、各ハンドラーの失敗ログが
+  // 正しいセッション・ターン・エージェント・ステップ番号に紐づいて記録されることを確認する。
+  // 観察者は最初の 1 件を読んだ直後に失敗するが、回復処理によりイベントと結果は欠けずに届く。
   it('attributes interleaved failures to their module, session, turn, agent and step', async () => {
     const log = vi.spyOn(sessionLogger, 'event').mockImplementation(() => {});
     const failure = new Error('observer failed');
@@ -243,6 +266,8 @@ describe('TurnHooks', () => {
     }
   });
 
+  // 【補足】turn.start / turn.complete でハンドラーが失敗しても、スコープ情報（セッション ID・ターン ID・モジュール ID・段階）
+  // 付きで 1 回ログに記録され、チェーンは続行されて正常な結果が返ることを確認する。
   it.each(['turn.start', 'turn.complete'] as const)(
     'records a scoped %s failure and continues the chain',
     async (stage) => {
@@ -292,6 +317,7 @@ describe('TurnHooks', () => {
     },
   );
 
+  // 【補足】turn.start のハンドラーが別の turnId を返しても、ターンの識別子（'turn'）は書き換えられないことを確認する。
   it('preserves start identity when a handler returns another turn id', async () => {
     const hooks = new TurnHooks(
       [
@@ -312,6 +338,10 @@ describe('TurnHooks', () => {
     ).toEqual({ turnId: 'turn' });
   });
 
+  // 【補足】ハンドラーが下流の実行に対して様々なタイミングで失敗しても、ストリームの進行状況が保たれることを確認する:
+  //   before: next() 前に失敗 / after-pull: 1 件読んで失敗 / after-prefetch: 2 件先読みして失敗 /
+  //   during: 1 件中継して失敗 / after: 全部中継後に失敗 / invalid: 不正な結果（turnId 改ざん）を返す
+  // どのケースでも、利用側には全イベントと元の結果が届き、モデル（core）は 1 回だけ実行される。
   it.each([
     'before',
     'after-pull',
@@ -361,6 +391,10 @@ describe('TurnHooks', () => {
     },
   );
 
+  // 【補足】ハンドラーが下流の読み取り（pull）を進行中のまま失敗した場合、回復処理がその読み取り中の Promise を引き継ぐことを確認する。
+  // release はログ出力（＝ハンドラーの失敗が記録された時点）で core の待機を解除する仕掛け。
+  // 読み取りの結果が events / result / error のどれでも、イベントは重複せず、エラーならそのまま伝播し、モデルは 1 回だけ実行される。
+  // 失敗したハンドラーがキューに積んだ 2 回目の next() は退役（retire）させられ、二重読みしない。
   it.each(['events', 'result', 'error'] as const)(
     'takes over an in-flight read returning %s after a handler fails',
     async (outcome) => {
@@ -389,6 +423,7 @@ describe('TurnHooks', () => {
               on('turn.step', async function* (_$, e, next) {
                 const stream = next(e);
                 // Queue another read to verify that the failed reader is retired.
+                // （訳）失敗した読み手が退役させられることを確かめるため、もう 1 つ読み取りをキューに積んでおく。
                 pending.push(stream.next(), stream.next());
                 for (const read of pending) void read.catch(() => {});
                 throw new Error('observer failed during a pull');
@@ -425,6 +460,8 @@ describe('TurnHooks', () => {
     },
   );
 
+  // 【補足】モデル（ネイティブ要求）の失敗をハンドラーが catch して正常な結果を返しても、
+  // 失敗は成功に置き換えられず元のエラーが伝播することを確認する。ハンドラーの不具合ではないのでログも出ない。
   it('preserves a native error caught by a handler that returns a valid summary', async () => {
     const log = vi.spyOn(sessionLogger, 'event').mockImplementation(() => {});
     const failure = new Error('native request failed');
@@ -460,6 +497,9 @@ describe('TurnHooks', () => {
     expect(log).not.toHaveBeenCalled();
   });
 
+  // 【補足】利用側（consumer）がストリームに throw() した場合、その例外がそのまま伝播し、
+  // 全ハンドラーとモデルのジェネレーターが（外側から順に）閉じられ、それ以上イベントを読まないことを確認する。
+  // これはストリームのクローズであり、フックの失敗回復の対象ではない（ログも出ない）。
   it('propagates consumer throw and closes all handlers without pulling more events', async () => {
     const log = vi.spyOn(sessionLogger, 'event').mockImplementation(() => {});
     const closed: string[] = [];
@@ -504,6 +544,7 @@ describe('TurnHooks', () => {
     expect(log).not.toHaveBeenCalled();
   });
 
+  // 【補足】下流（モデル）の失敗は、モデルを再実行せずそのまま伝播することを確認する（closed が 1 回）。
   it('propagates a downstream failure without invoking the model again', async () => {
     const log = vi.spyOn(sessionLogger, 'event').mockImplementation(() => {});
     const failure = new Error('model failed');
@@ -535,6 +576,8 @@ describe('TurnHooks', () => {
     expect(log).not.toHaveBeenCalled();
   });
 
+  // 【補足】ハンドラーが next() を 2 回呼んでも（消費前 / 途中 / 完了後）、下流は 2 回実行されないことを確認する。
+  // 2 回目の next() は同じ進行中・完了済みのストリームを返すため、イベントは重複せず observer も 1 回だけ。
   it.each(['before-consumption', 'during', 'after'] as const)(
     'does not execute downstream twice when next is repeated %s',
     async (when) => {
@@ -582,6 +625,7 @@ describe('TurnHooks', () => {
     },
   );
 
+  // 【補足】turn.complete でも next() を 2 回呼んだときに下流の副作用（completed）が繰り返されないことを確認する。
   it('does not repeat ordinary downstream effects when next is called twice', async () => {
     const completed = vi.fn();
     const hooks = new TurnHooks(
@@ -619,6 +663,8 @@ describe('TurnHooks', () => {
     expect(completed).toHaveBeenCalledOnce();
   });
 
+  // 【補足】ハンドラーが準備済みのステップ情報（model / effort）を書き換えて next() に渡しても、
+  // 下流には元の input がそのまま届くことを確認する。モデルや推論強度の決定はフックの責務外のため。
   it.each([{ model: 'other' }, { effort: 'high' as const }])(
     'preserves prepared step metadata when a handler attempts %j',
     async (patch) => {
@@ -648,6 +694,8 @@ describe('TurnHooks', () => {
     },
   );
 
+  // 【補足】利用側が途中で return()（読むのをやめる）した場合、一時停止中のハンドラーとモデルのジェネレーターが
+  // 両方とも finally 経由で閉じられる（hook → model の順）ことを確認する。
   it('closes suspended handlers and their model source when the consumer returns early', async () => {
     const closed: string[] = [];
     const hooks = new TurnHooks(
@@ -684,6 +732,8 @@ describe('TurnHooks', () => {
     expect(closed).toEqual(['hook', 'model']);
   });
 
+  // 【補足】ハンドラーがターンを中断（abort）してから失敗した場合、下流の処理を新たに開始して回復しないことを確認する。
+  // 中断済みなのでモデル要求は行わず、ハンドラーの例外をそのまま投げる（中断はハンドラーの不具合ではないのでログも出ない）。
   it('does not recover a cancelled dispatch by starting downstream work', async () => {
     const log = vi.spyOn(sessionLogger, 'event').mockImplementation(() => {});
     const controller = new AbortController();
@@ -715,6 +765,16 @@ describe('TurnHooks', () => {
     expect(log).not.toHaveBeenCalled();
   });
 
+  // 【補足】下流ストリームの状態 × ハンドラーの失敗方法 × 中断の有無 の全組み合わせで、実行事実が保たれることを確認する。
+  // describe.each / it.each を重ねたパラメータ化（6 状態 × 2 失敗方法 × 2 = 24 ケース）。
+  //   状態: not-created（next を呼ばない）/ idle（next したが未読）/ pending（読み取り中）/
+  //         yielded（1 件中継済み）/ completed（全部読了）/ failed（モデルが失敗）
+  //   失敗方法: throw（例外）/ invalid（不正な結果を返す）
+  // 期待:
+  //   - 中断済み かつ モデル未開始（not-created / idle）→ 新しく開始せずハンドラーの失敗を伝播
+  //   - モデル自体の失敗 → モデルのエラーを伝播（クレジットは計上しない）
+  //   - それ以外 → 回復して全イベントと結果を返し、ログ 1 回、クレジット 3 を計上
+  // TaskRunStatsAccumulator を最も外側に置き、回復後の結果からクレジットが正しく集計されることも確認する。
   describe.each([false, true])(
     'downstream state with cancelled=%s',
     (cancelled) => {
@@ -791,6 +851,7 @@ describe('TurnHooks', () => {
                           yield* stream;
                         } catch {
                           /* Exercise failure replacement by the handler. */
+                          // （訳）ハンドラーによる失敗の置き換えを試すため、ここでは例外を握りつぶす。
                         }
                       }
                     }
@@ -836,6 +897,8 @@ describe('TurnHooks', () => {
     },
   );
 
+  // 【補足】既に中断済みのシグナルでステップを開始した場合、ハンドラーの有無にかかわらずモデルを開始せず、
+  // 中断理由（signal.reason）で reject されることを確認する。
   it.each([false, true])(
     'does not start an already cancelled native step with handler=%s',
     async (withHandler) => {
@@ -863,6 +926,8 @@ describe('TurnHooks', () => {
     },
   );
 
+  // 【補足】登録の不正を検出することを確認する: register() の外（読み込み後）での登録、
+  // 同じモジュールの重複、同じ段階の重複登録はいずれもエラーになる。
   it('rejects duplicate modules, duplicate stages and registrations after loading', () => {
     let register: TurnHookRegistrar | undefined;
     const module: TurnHookModule = {
@@ -895,6 +960,7 @@ describe('TurnHooks', () => {
     ).toThrow('duplicate turn.start');
   });
 
+  // 【補足】turn.step のハンドラーが turnId を差し替えて next() しても、結果のターン識別子は元のまま（'turn'）であること。
   it('keeps the original turn identity when a hook attempts to replace it', async () => {
     const core = vi.fn(async function* () {
       yield* events;

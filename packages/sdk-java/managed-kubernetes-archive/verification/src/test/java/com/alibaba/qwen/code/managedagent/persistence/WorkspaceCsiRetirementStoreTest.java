@@ -35,6 +35,21 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: WorkspaceCsiReservationStore の「退役（retirement）」部分の単体テスト。
+// 退役とは、CSI ボリュームを使っていた Runtime バインディングを止めてディスクを手放す一連の処理で、
+// beginRetirement で次の 3 つを 1 トランザクションで行う:
+//   1. ma_operation に退役の意図（intent、CSI_RETIREMENT ジャーナル）を記録
+//      （リソースハンドル、リース ID、リースのダイジェストなど「何を止めるか」の固定情報）
+//   2. バインディングを封印（DRAINING + ドレイン要求、操作リース解除、世代 +1）
+//   3. 物理ディスクの所有状態を RESERVED → DRAINING（リビジョン 2）に進める（所有自体はまだ手放さない）
+// 封印後は新しい仕事（セッション受け入れ・ツール実行の開始）を拒否しつつ、実行中の仕事の結果記録や
+// セッション解放は続けられる。ここが崩れると、退役中のディスクを別 Runtime が使い始めたり、
+// 実行中ツールの結果が失われたりする。
+// 【補足】lockPublication は、ツール結果などを公開（publication）する前に、呼び出し側トランザクション内で
+// バインディング・予約・退役意図をまとめてロックして読む API。
+// 【補足】DB は H2 インメモリ（MySQL 互換）。このディレクトリはビルド/CI 対象外の保管用ソース（README.md 参照）。
+// 【注意: 実装との差異】現行 packages/managed-agent-server の JdbcRuntimeBindingRepository.sealForRetirement は
+// 常に例外を投げる（CSI 退役は廃止済み）ため、beginRetirement を使うテストは現行コードでは成立しない。
 class WorkspaceCsiRetirementStoreTest {
     private DriverManagerDataSource source;
     private JdbcTemplate jdbc;
@@ -44,6 +59,7 @@ class WorkspaceCsiRetirementStoreTest {
     private RuntimeBindingRecord original;
     private WorkspaceCsiReservationStore.Reservation reservation;
 
+    // 【補足】共通の前提: CSI 登録 → kubernetes-workspace バインディング作成（操作リース取得）→ 予約（RESERVED）。
     @BeforeEach
     void setUp() {
         source = dataSource();
@@ -57,6 +73,9 @@ class WorkspaceCsiRetirementStoreTest {
         reservation = store.reserve(registration, bindings, original, UUID.randomUUID().toString());
     }
 
+    // 【補足】lockPublication は退役前なら READY のバインディングと退役なし（null）を返し、退役開始後は
+    // 退役意図と封印後のバインディング（version が意図の sealedBindingVersion と一致）を返す。
+    // 物理所有は DRAINING、スロットの現役バインディングは元のまま（まだ解放していない）。
     @Test
     void publicationReadsOriginalReservedAndRetirementInTheCallerTransaction() {
         ready();
@@ -73,6 +92,11 @@ class WorkspaceCsiRetirementStoreTest {
                 .isEqualTo(original.getBindingId());
     }
 
+    // 【補足】requireRetainedIdentity（退役意図に保存した ID と現在のバインディングが同じか確認する）の検証:
+    //   - キー順序が違う JSON（ORDER_MAP_ENTRIES_BY_KEYS の有無）や空白の違いは「同じ」として受理
+    //     （ObjectMapper の設定差で表現が変わっても誤って拒否しないため）
+    //   - 値の違い、重複キー、後続トークン、配列は拒否
+    //   - リソースハンドル種別・Runtime インスタンス ID・リース ID・リースダイジェストの違いも拒否
     @Test
     void retainedIdentityAcceptsStrictlyEquivalentHandleRepresentationAcrossMappers() throws Exception {
         var value = new LinkedHashMap<String, Object>();
@@ -111,6 +135,8 @@ class WorkspaceCsiRetirementStoreTest {
         }
     }
 
+    // 【補足】登録 JSON が壊れている、または封印済みなのに退役意図（ma_operation の行）が消えている場合、
+    // lockPublication は拒否し、所有行・バインディング行を一切変更しない。
     @Test
     void publicationRefusesMissingIntentAndMalformedRegistrationWithoutMutation() {
         ready();
@@ -128,6 +154,8 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(jdbc.queryForMap("SELECT " + ManagedSchemaProjection.RUNTIME_BINDING.columns() + " FROM ma_runtime_binding")).isEqualTo(binding);
     }
 
+    // 【補足】lockPublication はトランザクション外（自動コミット）での呼び出しや、ストアと別の DataSource を使う
+    // リポジトリでの呼び出しを拒否する（同じ DB・同じトランザクションでロックしないと整合性が保証できないため）。
     @Test
     void publicationCannotUseUnboundOrDifferentDataSourceAuthority() {
         ready();
@@ -138,6 +166,7 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(store.inspect(registration)).isEqualTo(reservation);
     }
 
+    // 【補足】まだ READY になっていない（アテステーション前の）バインディングに対する公開は拒否する。
     @Test
     void publicationRefusesAParentWhichHasNotBecomeReady() {
         var transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
@@ -145,6 +174,11 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(store.inspect(registration)).isEqualTo(reservation);
     }
 
+    // 【補足】ツール実行の行ロック付き読み出し（findByExecutionCallIdForUpdate）の検証:
+    //   - 自動コミットの接続では IllegalArgumentException
+    //   - 呼び出し側トランザクション内なら、同じトランザクションでの未コミットの更新（キャンセル要求）が見える
+    //   - rollback すればキャンセル要求は残らない
+    // X'726561646572' は文字列 "reader" の 16 進表記（execution_call_id はバイナリ列で保存されている）。
     @Test
     void executionReaderSeesCallerUncommittedStateAndRejectsAutoCommit() throws Exception {
         ready();
@@ -171,6 +205,10 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(executions.findByExecutionCallId("reader").isCancelRequested()).isFalse();
     }
 
+    // 【補足】Pod 作成前に回復ブロック（RECOVERY_BLOCKED）になったバインディングでも退役を開始できる:
+    // DRAINING・ドレイン要求・操作所有者なし・世代/バージョン +1 に封印され、ハンドルやリースは無いので意図の該当欄は null。
+    // 物理所有は DRAINING（リビジョン 2）だが、スロットと所有行はまだ元のバインディングを指す（所有を手放さない）。
+    // 同じ操作 ID での再実行や、新しいストアからの inspectRetirement は同じ意図を返す（冪等・永続化）。
     @Test
     void preCreateBlockedHolderCommitsIntentAndSealWithoutReleasingOwnership() {
         original = bindings.compareAndSet(original, original.withState(
@@ -197,6 +235,9 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(restored.inspectRetirement(registration, bindings(source), sealed)).isEqualTo(intent);
     }
 
+    // 【補足】退役開始後に新しいコーディネーターが操作リースを取り直しても、状態の巻き戻し・解放、
+    // ドレイン要求の取り消し、リソースハンドル/リースの差し替え、再アテステーションはできない。
+    // 退役意図はそのまま読め、DB のバージョンも claimOperation による変化以外は動かない。
     @Test
     void freshCoordinatorCannotReopenReleaseOrReplacePinnedResources() {
         ready();
@@ -223,6 +264,11 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(bindings.findById(original.getBindingId()).getVersion()).isEqualTo(fresh.getVersion());
     }
 
+    // 【補足】封印後の仕事の扱い:
+    //   - 封印前に実行許可された early は、結果を記録して SETTLED にできる（既存の仕事は完了させる）
+    //   - 封印後に実行許可を求めた late、新規セッション、新規ツール実行は runtime_admission_closed で拒否
+    //   - late にはキャンセル要求を出せ、既存セッションは RELEASING → RELEASED に進められる
+    //   - その間も物理所有は DRAINING のまま
     @Test
     void sealedDispatchRefusesNewWorkAndPreservesOriginalResultAndSessionRelease() {
         ready();
@@ -250,6 +296,8 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(store.inspect(registration).phase()).isEqualTo("DRAINING");
     }
 
+    // 【補足】退役意図はリースを SHA-256 ダイジェスト（16 進 64 文字）で固定し、トークン自体は保存しない（秘密の漏えい防止）。
+    // Runtime の接続先（runtime_endpoint）が変わったら、同じ退役意図は使えない。元に戻せば再び読める。
     @Test
     void changedLeaseEndpointCannotReuseTheOriginalRetirement() {
         ready();
@@ -265,6 +313,8 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(store.inspectRetirement(registration, bindings, original)).isEqualTo(intent);
     }
 
+    // 【補足】同じ操作 ID のジャーナル行が既にあって INSERT が一意制約違反になった場合、
+    // バインディングの封印や物理所有の変更も含めてすべてロールバックされる（中途半端な状態を残さない）。
     @Test
     void duplicateJournalKeyRollsBackBindingAndPhysicalChanges() {
         String operation = UUID.randomUUID().toString();
@@ -279,6 +329,8 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】既に退役を開始した後で、別の操作 ID や古い予約情報（予約 ID が違う）で beginRetirement しても拒否され、
+    // 元のジャーナルは変わらない。
     @Test
     void conflictingOperationOrRevisionCannotChangeTheOriginalJournal() {
         String operation = UUID.randomUUID().toString();
@@ -293,6 +345,8 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(store.inspectRetirement(registration, bindings, original)).isEqualTo(intent);
     }
 
+    // 【補足】退役中（DRAINING）の物理ディスクは、同じディスクの別名から予約しても workspace_csi_busy（再試行可能）。
+    // 退役中は別テナントの新しい別名登録も拒否される。一方、無関係な別ディスクは普通に予約できる。
     @Test
     void sameVolumeAliasIsStillBusyWhileUnrelatedVolumeCanReserve() {
         var alias = WorkspaceCsiReservationStoreTest.registration("tenant", "alias", "backend", "handle", 1);
@@ -312,6 +366,8 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(store.inspect(registration).bindingId()).isEqualTo(original.getBindingId());
     }
 
+    // 【補足】操作リースが期限切れ（2000-01-01 に設定）のバインディングでは退役を開始できず、
+    // ドレイン要求・予約・ジャーナルのいずれも変化しない。
     @Test
     void lapsedOriginalClaimCannotSealOrCreateAnIntent() {
         jdbc.update("UPDATE ma_runtime_binding SET operation_lease_until = 946684800000");
@@ -322,6 +378,10 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation", Integer.class)).isZero();
     }
 
+    // 【補足】次の場合は退役を開始できず、部分的な意図も残らない:
+    //   - リース更新前の古いスナップショット（original）を渡した
+    //   - 呼び出し側の既存トランザクション（ambient transaction）の中で呼んだ
+    //   - ストアと別の DataSource のリポジトリを渡した（URL が同じでも別インスタンスなら不可）
     @Test
     void staleOriginalAndAmbientTransactionsCannotLeavePartialIntents() {
         var renewed = bindings.renewOperation(original.getBindingId(), original.getOperationOwner(), original.getOperationGeneration(), Duration.ofMinutes(2));
@@ -337,6 +397,8 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(store.inspect(registration)).isEqualTo(reservation);
     }
 
+    // 【補足】ジャーナルの identity_json が壊れている（空、後続トークン、余計なフィールド）と、参照も再試行も拒否する。
+    // 元に戻しても、バインディングのドレイン要求が外されている（固定した前提が変わった）なら参照を拒否する。
     @Test
     void corruptJournalOrChangedPinsBlockInspectionAndRetry() {
         String operation = UUID.randomUUID().toString();
@@ -353,6 +415,9 @@ class WorkspaceCsiRetirementStoreTest {
         assertThat(store.inspect(registration).phase()).isEqualTo("DRAINING");
     }
 
+    // 【補足】旧スキーマのテーブル（managed_workspace_execution_lease 等）にデータが残っている DB では、
+    // 新スキーマの初期化（ManagedSchema.initialize）を拒否し、旧データは一切変更しない。新テーブルも作らない。
+    // 旧方式の保持者を黙って無視して新方式を始めると、同じストレージを二重に使う恐れがあるため。
     @Test
     void freshBaselineRefusesLegacyHoldersWithoutChangingTheirEvidence() {
         var legacy = dataSource();
@@ -372,6 +437,7 @@ class WorkspaceCsiRetirementStoreTest {
                 .isZero();
     }
 
+    // 【補足】以下 2 つは ma_operation の CSI_RETIREMENT 行の identity_json を読む/書き換えるテスト用ヘルパー。
     private String retirementIdentity() {
         String id = jdbc.queryForObject("SELECT operation_id FROM ma_operation WHERE operation_kind = 'CSI_RETIREMENT'", String.class);
         return (String) new WorkspaceOperations(jdbc, "tenant").find(WorkspaceOperations.Kind.CSI_RETIREMENT, id, false).get("identity_json");
@@ -384,6 +450,7 @@ class WorkspaceCsiRetirementStoreTest {
                         WorkspaceOperations.values("identity_json", identity)));
     }
 
+    // 【補足】元のバインディングにリースとリソースハンドル（podUid）を記録し、READY 状態にする。
     private void ready() {
         var seed = original.getProvisionSeed();
         var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:9"), seed.getToken(), seed.getLeaseId(), seed.getEpoch());
@@ -396,6 +463,7 @@ class WorkspaceCsiRetirementStoreTest {
                 original.getBindingId(), original.getGeneration(), RuntimeSessionRecord.State.ACQUIRING, 0, Instant.now());
     }
 
+    // 【補足】ツール実行を「準備済み（prepared）」として受け入れるヘルパー（id は実行呼び出し ID 兼ツール呼び出し ID）。
     private ToolExecutionRecord prepare(JdbcRuntimeSessionRepository sessions, JdbcToolExecutionRepository executions, String id) {
         return bindings.admitExecution(sessions, executions, ToolExecutionRecord.prepared(id, id + "-key",
                 original.getBindingId(), original.getGeneration(), "harness", "session", "turn", id, "digest",

@@ -30,6 +30,12 @@
 //! main.rs で各プラットフォームの register_tools() を呼んだ直後に register_into で登録する。
 //! 各プラットフォーム側で直接登録した場合と同じ結果になる。
 
+// 【補足】このファイルの役割: AI エージェント（MCP クライアント）が「cua-driver の新版が出ているか」を
+// 確認するための MCP ツール check_for_update を定義する。処理本体は version_check.rs の
+// check_update_state で、ここは MCP ツールとしての定義（名前・説明・入力スキーマ）と結果の整形だけを担う。
+// Rust の Tool トレイト（Java のインターフェースに相当）を実装し、ToolRegistry に登録すると
+// MCP の tools/list に現れ、tools/call で invoke が呼ばれる。
+
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -40,6 +46,9 @@ use cua_driver_core::{
 
 pub struct CheckForUpdateTool;
 
+// 【補足】ToolDef は最初に必要になったとき 1 度だけ作り、以後は同じ参照を返す（OnceLock = スレッド安全な
+// 遅延初期化。Java の static final + ホルダークラスによる遅延初期化に近い）。
+// description は LLM が読んでツールの使いどころを判断する文章なので、戻り値の内容まで具体的に書いてある。
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn def() -> &'static ToolDef {
@@ -83,6 +92,9 @@ impl Tool for CheckForUpdateTool {
         let state = tokio::task::spawn_blocking(|| crate::version_check::check_update_state(false))
             .await
             .expect("version_check::check_update_state never panics");
+        // 【補足】結果をテレメトリ（利用統計）に記録する。呼び出し元が MCP 経由であることも併せて送る。
+        // その後、人間／LLM 向けの 1 行要約を text に、詳細（バージョンやインストール用コマンド等）を
+        // structuredContent に入れて返す。失敗時もエラー扱いにせず、要約文で失敗を伝える。
         crate::version_check::capture_update_state(
             &state,
             crate::telemetry::UpdateCheckSource::Mcp,

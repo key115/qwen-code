@@ -20,7 +20,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: 正本 DDL（ManagedSchema.ddl()）の「時刻列の約束事（契約）」を静的に検査する。
+// Managed スキーマでは、時刻をすべて BIGINT UNSIGNED のエポックミリ秒で保存し、DATETIME/TIMESTAMP 型は使わない。
+// 理由: DATETIME はタイムゾーン解釈が DB 設定やドライバーで変わり、TIMESTAMP は 2038 年問題がある。
+// 新しい時刻列を追加したときにこのテストで一覧の更新漏れや型の誤りを検出できる。
 class ManagedSchemaTimeContractTest {
+    // 【補足】"テーブル名=時刻列1,時刻列2,..." 形式の、時刻を保存する全列の一覧（合計 96 列）。
+    // 列を追加・削除したら、この一覧と下の件数 96 の両方を更新する必要がある。
     private static final List<String> TIMESTAMPS = List.of(
             "ma_session=gmt_create,gmt_modified,deleted_at,retired_at,"
                     + "harness_claim_requested_at,harness_claim_reserved_until",
@@ -59,12 +65,16 @@ class ManagedSchemaTimeContractTest {
             "ma_terminal_ticket=expires_at,gmt_create",
             "ma_harness_request=deadline,delivered_at,gmt_create,gmt_modified");
 
+    // 【補足】作成・更新時刻の列名は gmt_create / gmt_modified に統一し、旧名 created_at / updated_at を DDL に残さないことを確認する。
     @Test
     void canonicalSchemaUsesCreationAndModificationNamesWithoutLegacyAliases() {
         assertFalse(Pattern.compile("\\b(?:created_at|updated_at)\\b")
                 .matcher(ManagedSchema.ddl()).find());
     }
 
+    // 【補足】TIMESTAMPS の各列が DDL に存在し、宣言が "BIGINT UNSIGNED" で始まることを確認する。
+    // assertAll() は全チェックを実行してから失敗をまとめて報告する（最初の失敗で止まらない）ので、違反列を一度に把握できる。
+    // 件数 96 の確認は、一覧から列を誤って消してもテストが通ってしまうことを防ぐため。
     @Test
     void allPersistedTimestampsDeclareUnsignedIntegerMilliseconds() {
         Map<String, String> declarations = declarations();
@@ -87,12 +97,17 @@ class ManagedSchemaTimeContractTest {
         assertAll(checks);
     }
 
+    // 【補足】一覧に載っていない列も含め、DDL 全体に DATETIME / TIMESTAMP 型の列定義（4 スペースインデントの列行）が無いことを確認する。
     @Test
     void canonicalSchemaHasNoPersistedDatetimeOrTimestampColumns() {
         assertFalse(Pattern.compile("(?m)^    [a-z_]+ (?:DATETIME|TIMESTAMP)\\b")
                 .matcher(ManagedSchema.ddl()).find());
     }
 
+    // 【補足】実際に H2 上へスキーマを作り、ma_session_head.writer_lease_until に NULL・0・2040 年（2038 年問題より後）の
+    // エポックミリ秒を書き込み、ManagedSchemaRows.read() で同じ long 値（NULL は null）として読み戻せることを確認する。
+    // 列の JDBC 型が BIGINT であること、gmt_create / gmt_modified が変化しないことも確認する。
+    // ManagedSchemaKeys.identity() は文字列の ID を DB 保存用のバイト列に変換するヘルパー。
     @Test
     void writerLeaseRoundTripsNullZeroAndPost2038EpochMilliseconds() throws Exception {
         JdbcDataSource source = new JdbcDataSource();
@@ -138,6 +153,8 @@ class ManagedSchemaTimeContractTest {
         }
     }
 
+    // 【補足】正本 DDL を正規表現で簡易解析し、"テーブル名.列名" → 列宣言（型以降の文字列）の Map を作る。
+    // CREATE TABLE ma_xxx ( ... ) ENGINE=InnoDB の中で、行頭 4 スペースの行を列定義とみなす。
     private static Map<String, String> declarations() {
         Map<String, String> declarations = new LinkedHashMap<>();
         var tables = Pattern.compile("CREATE TABLE (ma_[a-z_]+) \\((.*?)\\) ENGINE=InnoDB",

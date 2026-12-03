@@ -8,16 +8,29 @@
 /**
  * Built-in output styles shared by every product entry point. Product-specific
  * styles are contributed through builtin plugins instead.
+ *
+ * 日本語
+ * すべての製品エントリーポイントで共有される組み込みの出力スタイル。製品固有のスタイルは
+ * ここではなく組み込みプラグイン経由で提供される。
+ *
+ * 【補足】このファイルの役割: 「出力スタイル（output style）」とは、エージェントの応答の仕方を
+ * 変えるためにシステムプロンプトへ追加する文面のこと（設定の `outputStyle` で選ぶ）。
+ * ここでは default（追加なし）・Explanatory（解説付き）・Learning（ユーザーに一部コードを書かせる学習モード）
+ * の 3 つを定義する。resolve.ts の getAllOutputStyles() がこの一覧を土台に、プラグイン・ユーザー・
+ * プロジェクトのスタイルを重ねる。prompt の文字列は LLM にそのまま送られるので変更しないこと。
  */
 
 import type { OutputStyleConfig } from './types.js';
 import { BRAND_NAME } from '../../config/brand.js';
 
-/** Default style name — stored in settings as `outputStyle: "default"`. */
+/** Default style name — stored in settings as `outputStyle: "default"`. （既定スタイルの名前。設定には `outputStyle: "default"` として保存される） */
 export const DEFAULT_OUTPUT_STYLE_NAME = 'default';
 
 // Insight block shared by Explanatory and Learning — uses a literal "✦"
 // character instead of figures.star to avoid a runtime dependency.
+// 日本語
+// Explanatory と Learning で共有する「Insight（気づき）」ブロック。実行時の依存を増やさないよう、
+// figures.star（記号ライブラリ）ではなく文字 "✦" を直接使っている。
 const EXPLANATORY_FEATURE_PROMPT = `
 ## Insights
 In order to encourage learning, before and after writing code, always provide brief educational explanations about implementation choices using (with backticks):
@@ -31,6 +44,13 @@ These insights should be included in the conversation, not in the codebase. You 
  * Built-in output-style registry. `default` maps to `null` — i.e. no
  * additional prompt text is emitted. Non-default styles carry a full
  * `OutputStyleConfig`.
+ *
+ * 日本語
+ * 組み込み出力スタイルの登録表。`default` は `null` に対応し、追加のプロンプト文は出力しない。
+ * default 以外のスタイルは完全な `OutputStyleConfig` を持つ。
+ * 【補足】description を getter（`get description()`）にしているのは、BRAND_NAME を
+ * 参照するタイミングを「使われた時」まで遅らせるため【推測】。
+ * keepCodingInstructions: true は、通常のコーディング用指示を残したままこのスタイルの文面を追加する意味。
  */
 export const BUILTIN_OUTPUT_STYLES: Readonly<
   Record<string, OutputStyleConfig | null>

@@ -40,9 +40,20 @@ import * as gitUtils from '../utils/gitUtils.js';
 import { SessionStateStore } from './session-state-store.js';
 import type { PersistedWorktreeState } from './legacyWorktreeSessionState.js';
 
+// 【補足】このファイルの役割: worktree-discovery.ts（同じ Git リポジトリの複数 worktree にまたがって
+// 保存済みセッションを探す機能）のテスト。セッション履歴は ~/.qwen/projects/<cwd をサニタイズした名前>/ という
+// 「バケット（bucket）」ディレクトリに cwd ごとに保存されるため、worktree やサブディレクトリで起動すると
+// 別バケットに分かれる。/resume でそれらを横断して一覧・再開できるか、また別プロジェクトのセッションを
+// 誤って混ぜないか（兄弟ディレクトリ・入れ子の独立リポジトリ・パス表記ゆれ等）を、実際に git init /
+// git worktree add した一時リポジトリで検証する。
+// 用語: current スコープ = 今いる worktree に属するセッション、all スコープ = 同一リポジトリ全体のセッション。
+// sourceWorktreePath は「別 worktree 由来」のときだけ設定される出所の表示用パス。
+// 関連: worktree-discovery.ts、transcriptSessionService.ts、session-state-store.ts（旧形式の状態サイドカー）。
 let tempHomeDir: string;
 let tempRepoDir: string;
 
+// 【補足】本物の resolve 系は再開用の読み込み枠（resumeAttempt）を保持したまま返すため、
+// テストではすぐ finish() して枠を解放するラッパーを使う（握ったままだと後続テストが待たされる）。
 async function resolveSameRepoTranscriptSession(...args: Parameters<typeof resolveSameRepoTranscriptSessionForRead>) {
   const result = await resolveSameRepoTranscriptSessionForRead(...args);
   result.resumeAttempt?.finish();
@@ -61,6 +72,9 @@ async function resolveSelectedTranscriptSession(...args: Parameters<typeof resol
   return result;
 }
 
+// 【補足】HOME/設定ディレクトリを一時ディレクトリへ差し替え、リポジトリ用ディレクトリも作る。
+// tempRepoDir を realpathSync するのは、macOS の /tmp → /private/tmp のようなシンボリックリンクで
+// git が返すパスと表記がずれ、パス比較が失敗するのを防ぐため。
 beforeEach(async () => {
   tempHomeDir = await fs.mkdtemp(
     path.join(os.tmpdir(), 'worktree-discovery-test-'),
@@ -81,6 +95,7 @@ afterEach(async () => {
   await fs.rm(tempRepoDir, { recursive: true, force: true });
 });
 
+// 【補足】保存形式のユーザー/アシスタントメッセージを作るヘルパー。cwd を指定できるのは worktree 内で書かれたことを表すため。
 function makeUserMessage(
   sessionId: string,
   content: string,
@@ -143,6 +158,8 @@ function makeAssistantMessage(
   };
 }
 
+// 【補足】projectRoot のバケットにセッションを書き出すヘルパー。worktreeSession を渡すと
+// worktree 状態エントリも JSONL に記録する（新形式）。mtime で更新時刻（並び順）を固定できる。
 async function writeSession(
   projectRoot: string,
   sessionId: string,
@@ -187,6 +204,8 @@ async function writeSession(
   return filePath;
 }
 
+// 【補足】バケットディレクトリ名のうち、ルート部分の英字 1 文字だけ大文字/小文字を反転させてリネームする。
+// 大文字小文字を区別しない Windows で、パス表記の違うバケットを見つけられるか（他 OS では区別するか）を試すためのヘルパー。
 async function renameSessionBucketWithDifferentRootCase(
   projectRoot: string,
   sessionPath: string,
@@ -216,6 +235,7 @@ async function renameSessionBucketWithDifferentRootCase(
   return caseVariantBucketDir;
 }
 
+// 【補足】空コミット 1 つの Git リポジトリを作る。作者情報を env で渡し、CI 環境の git 設定に依存しないようにしている。
 function initGitRepo(dir: string): void {
   execSync('git init', { cwd: dir, stdio: 'ignore' });
   execSync('git commit --allow-empty -m "init"', {
@@ -231,6 +251,7 @@ function initGitRepo(dir: string): void {
   });
 }
 
+// 【補足】Qwen Code の管理する worktree と同じ配置（<repo>/.qwen/worktrees/<name>）で git worktree を追加する。
 function addWorktree(repoDir: string, name: string): string {
   const worktreePath = path.join(repoDir, '.qwen', 'worktrees', name);
   execSync(`git worktree add -b worktree-${name} "${worktreePath}"`, {
@@ -240,6 +261,8 @@ function addWorktree(repoDir: string, name: string): string {
   return worktreePath;
 }
 
+// 【補足】旧形式の worktree 状態を、セッション状態サイドカーファイル（SessionStateStore）に書く/消す。
+// JSONL に worktree 状態が無い古いセッションの互換処理を検証するために使う。
 async function writeLegacyWorktreeState(
   store: SessionStateStore,
   state: PersistedWorktreeState | null,
@@ -254,8 +277,10 @@ async function writeLegacyWorktreeState(
 // ---------------------------------------------------------------------------
 // getSameRepoWorktreePaths
 // ---------------------------------------------------------------------------
+// 同じリポジトリに属する worktree パス一覧の取得（getSameRepoWorktreePaths）のテスト
 
 describe('getSameRepoWorktreePaths', () => {
+  // 【補足】Git 管理外のディレクトリでは空配列を返す（呼び出し側は単一バケットの一覧にフォールバックする）。
   it('returns empty array for non-git directory', async () => {
     const nonGitDir = await fs.mkdtemp(path.join(os.tmpdir(), 'non-git-'));
     try {
@@ -274,20 +299,23 @@ describe('getSameRepoWorktreePaths', () => {
     expect(result[0]).toBe(tempRepoDir);
   });
 
+  // 【補足】worktree がある場合、呼び出し元の worktree が常に先頭に来ること（current を優先表示するため）。
   it('returns multiple paths for repo with worktrees', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'feature');
 
     // Call from main repo
+    // メインリポジトリから呼ぶ
     const fromMain = await getSameRepoWorktreePaths(tempRepoDir);
     expect(fromMain).toHaveLength(2);
-    expect(fromMain[0]).toBe(tempRepoDir); // current first
+    expect(fromMain[0]).toBe(tempRepoDir); // current first （現在地が先頭）
     expect(fromMain[1]).toBe(worktreePath);
 
     // Call from worktree
+    // worktree から呼ぶ
     const fromWorktree = await getSameRepoWorktreePaths(worktreePath);
     expect(fromWorktree).toHaveLength(2);
-    expect(fromWorktree[0]).toBe(worktreePath); // current first
+    expect(fromWorktree[0]).toBe(worktreePath); // current first （現在地が先頭）
     expect(fromWorktree[1]).toBe(tempRepoDir);
   });
 });
@@ -295,6 +323,7 @@ describe('getSameRepoWorktreePaths', () => {
 // ---------------------------------------------------------------------------
 // listSameRepoTranscriptSessions
 // ---------------------------------------------------------------------------
+// 同一リポジトリの全 worktree からセッション一覧を集める処理（listSameRepoTranscriptSessions）のテスト
 
 describe('listSameRepoTranscriptSessions', () => {
   it('lists sessions from a single project root (no worktrees)', async () => {
@@ -307,6 +336,7 @@ describe('listSameRepoTranscriptSessions', () => {
     ]);
 
     // Non-git path → getSameRepoWorktreePaths returns [] → single-bucket fallback
+    // Git 管理外のパス → getSameRepoWorktreePaths は [] を返す → 単一バケットのみを一覧する動作にフォールバック
     const sessions = await listSameRepoTranscriptSessions({
       currentProjectRoot: projectRoot,
     });
@@ -317,6 +347,7 @@ describe('listSameRepoTranscriptSessions', () => {
     expect(sessions[0].sourceWorktreePath).toBeUndefined();
   });
 
+  // 【補足】本物の git worktree を作り、メインと worktree の両バケットのセッションが 1 つの一覧に統合されることを確認する。
   it('merges sessions from main repo and worktree buckets using real git worktree', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'feature');
@@ -357,6 +388,7 @@ describe('listSameRepoTranscriptSessions', () => {
     );
 
     // Query from worktree — should discover main repo sessions too
+    // worktree から問い合わせても、メインリポジトリのセッションまで見つかるはず
     const sessions = await listSameRepoTranscriptSessions({
       currentProjectRoot: worktreePath,
     });
@@ -364,19 +396,22 @@ describe('listSameRepoTranscriptSessions', () => {
     expect(sessions).toHaveLength(2);
 
     // Sorted by lastUpdated desc — worktree session should be first (newer)
+    // lastUpdated の降順。新しい worktree のセッションが先頭になるはず
     expect(sessions[0].id).toBe(worktreeSessionId);
     expect(sessions[0].transcriptProjectRoot).toBe(worktreePath);
-    expect(sessions[0].sourceWorktreePath).toBeUndefined(); // same as currentProjectRoot
+    expect(sessions[0].sourceWorktreePath).toBeUndefined(); // same as currentProjectRoot （現在のプロジェクトと同じなので出所表示なし）
 
     expect(sessions[1].id).toBe(mainSessionId);
     expect(sessions[1].transcriptProjectRoot).toBe(tempRepoDir);
-    expect(sessions[1].sourceWorktreePath).toBe(tempRepoDir); // cross-worktree
+    expect(sessions[1].sourceWorktreePath).toBe(tempRepoDir); // cross-worktree （別の worktree から来たもの）
 
     // Indexes should be re-numbered after merge
+    // 統合後に番号（/resume での番号指定に使う index）が振り直されるはず
     expect(sessions[0].index).toBe(1);
     expect(sessions[1].index).toBe(2);
   });
 
+  // 【補足】同じセッション ID が複数バケットにある場合（relocate 途中のコピー等）、更新が新しい方だけを残すこと。
   it('deduplicates sessions with same id across worktrees (keeps newest)', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'feature');
@@ -384,6 +419,7 @@ describe('listSameRepoTranscriptSessions', () => {
     const sessionId = 'shared-session-id';
 
     // Same session id in both buckets — main has older mtime
+    // 両バケットに同じセッション ID。メイン側の更新時刻の方が古い
     await writeSession(
       tempRepoDir,
       sessionId,
@@ -415,9 +451,12 @@ describe('listSameRepoTranscriptSessions', () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0].id).toBe(sessionId);
     // Should keep the worktree version (newer mtime)
+    // 更新時刻が新しい worktree 側が残るはず
     expect(sessions[0].transcriptProjectRoot).toBe(worktreePath);
   });
 
+  // 【補足】current と all の 2 スコープは別々に重複排除されること。メインから見ると current にはメイン版、
+  // all には全体で最新の worktree 版が入る。両スコープが同じオブジェクトを共有しない（別々に index を振る）ことも確認。
   it('deduplicates current and all scopes independently', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'feature');
@@ -472,6 +511,7 @@ describe('listSameRepoTranscriptSessions', () => {
     expect(scopes.current[0]).not.toBe(scopes.all[0]);
   });
 
+  // 【補足】worktree が 1 つだけのリポジトリでも、サブディレクトリで起動したセッションが current スコープに入ること。
   it('keeps a single-worktree subdirectory bucket in the current scope', async () => {
     initGitRepo(tempRepoDir);
     const subdirectory = path.join(tempRepoDir, 'packages', 'cli');
@@ -502,6 +542,8 @@ describe('listSameRepoTranscriptSessions', () => {
     expect(scopes.current[0].sourceWorktreePath).toBeUndefined();
   });
 
+  // 【補足】worktree を削除した後も、そのバケットのセッションは all スコープで見つかり再開できるが、
+  // current には入らないこと。表示上のプロジェクトパス（displayProjectPath）は元のリポジトリになる。
   it('keeps a removed managed-worktree session discoverable without treating it as current', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'removed-feature');
@@ -557,6 +599,7 @@ describe('listSameRepoTranscriptSessions', () => {
     expect(resolved.messages).toHaveLength(2);
   });
 
+  // 【補足】履歴はメインのバケットにあるが旧サイドカーに worktree 状態がある場合、その状態から出所の worktree を判断すること。
   it('uses persisted worktree state when a removed-worktree transcript was stored in the main bucket', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'removed-main-bucket');
@@ -599,6 +642,8 @@ describe('listSameRepoTranscriptSessions', () => {
     });
   });
 
+  // 【補足】旧サイドカーが壊れて読めない場合、一覧には出すが再開はエラーで止めること（誤った worktree で
+  // 再開して作業場所を取り違えるのを防ぐ）。履歴ファイルは変更されず、サイドカーを直せば再開できることも確認する。
   it('blocks selected legacy resume on unreadable sidecar and remains recoverable after repair', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'sidecar-repair');
@@ -646,6 +691,8 @@ describe('listSameRepoTranscriptSessions', () => {
     });
   });
 
+  // 【補足】サイドカーに記録された worktree の所有者（owner）から見たときだけ current に入り、
+  // 別の worktree（peer）からは all にのみ入ること。サイドカー由来の状態は lifecycle 'attached' として扱われる。
   it('uses persisted worktree ownership for a main-bucket transcript from any worktree', async () => {
     initGitRepo(tempRepoDir);
     const ownerWorktreePath = addWorktree(tempRepoDir, 'state-owner');
@@ -700,6 +747,7 @@ describe('listSameRepoTranscriptSessions', () => {
     });
   });
 
+  // 【補足】削除済み worktree のセッションを、他の worktree が残っているからといってメインの current に誤って含めないこと。
   it('does not attribute a removed managed-worktree session to main when another worktree remains', async () => {
     initGitRepo(tempRepoDir);
     const removedWorktreePath = addWorktree(tempRepoDir, 'removed-feature');
@@ -733,6 +781,8 @@ describe('listSameRepoTranscriptSessions', () => {
     });
   });
 
+  // 【補足】worktree 削除後にセッションが元の cwd に戻された（ワークスペースを tempRepoDir に変え、worktree 状態を消した）場合、
+  // 履歴ファイルは削除済み worktree のバケットに残っていても、メインから見て current として扱うこと。
   it('treats a session rebound to the original cwd as current while its transcript remains in a removed worktree bucket', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'rebound-feature');
@@ -783,6 +833,7 @@ describe('listSameRepoTranscriptSessions', () => {
     expect(scopes.all).toHaveLength(1);
   });
 
+  // 【補足】上と同じ「メインに戻された」セッションでも、別の稼働中 worktree から見た場合は current に入れないこと。
   it('does not treat a session rebound to main as current from another active worktree', async () => {
     initGitRepo(tempRepoDir);
     const removedWorktreePath = addWorktree(tempRepoDir, 'rebound-to-main');
@@ -837,8 +888,10 @@ describe('listSameRepoTranscriptSessions', () => {
 // ---------------------------------------------------------------------------
 // resolveSameRepoTranscriptSession
 // ---------------------------------------------------------------------------
+// UUID や番号指定で、同一リポジトリ内から再開対象セッションを解決する処理のテスト
 
 describe('resolveSameRepoTranscriptSession', () => {
+  // 【補足】worktree から退出（worktree-state=null を追記）した後も、元のプロジェクト（originalCwd）を表示用パスとして保持すること。
   it('preserves the original project after leaving a session retained in its legacy bucket', async () => {
     initGitRepo(tempRepoDir);
     const checkout = addWorktree(tempRepoDir, 'retained');
@@ -867,6 +920,7 @@ describe('resolveSameRepoTranscriptSession', () => {
       },
     );
     // Exit 后没有新消息，最后一条消息与物理 bucket 都仍指向旧 checkout。
+    // （訳）退出後に新しいメッセージは無いため、最後のメッセージも物理バケットも旧 checkout を指したままになる。
     await fs.appendFile(
       sessionPath,
       JSON.stringify({
@@ -891,6 +945,8 @@ describe('resolveSameRepoTranscriptSession', () => {
     });
   });
 
+  // 【補足】JSONL に worktree 状態 null（= 通常セッション）が明示されていれば、現在のバケットだけで解決し、
+  // 重い worktree 探索（getSameRepoWorktreePaths = git コマンド実行）を行わないこと。デバッグログの有無で判定している。
   it('resolves an explicitly ordinary UUID from the current bucket without worktree discovery', async () => {
     initGitRepo(tempRepoDir);
     const sessionId = 'session-current-ordinary';
@@ -917,10 +973,13 @@ describe('resolveSameRepoTranscriptSession', () => {
     );
   });
 
+  // 【補足】シンボリックリンク経由の論理パス（logical cwd）で保存したセッションも、実パスと表記が違っても再開できること。
   it('resolves an ordinary session saved under a symlinked cwd bucket (logical !== real)', async () => {
     initGitRepo(tempRepoDir);
     // tempRepoDir is already realpath-resolved. Expose it through a symlink to
     // mimic a worker launched with a logical cwd that differs from its realpath.
+    // tempRepoDir は既に実パス（realpath）に解決済み。これをシンボリックリンク越しに見せることで、
+    // 実パスとは異なる論理 cwd で起動されたワーカーを模擬する。
     const logicalCwd = path.join(
       path.dirname(tempRepoDir),
       `worktree-logical-${randomUUID()}`,
@@ -930,6 +989,8 @@ describe('resolveSameRepoTranscriptSession', () => {
       const sessionId = randomUUID();
       // No worktreeSession recorded: the session must be found through the
       // same-repo bucket search, which resolves cwd via realpath.
+      // worktreeSession は記録しない。このセッションは、cwd を realpath で解決する
+      // 同一リポジトリのバケット探索によって見つけられなければならない。
       await writeSession(logicalCwd, sessionId, [
         makeUserMessage(sessionId, 'hello', '2026-05-01T00:00:00Z', logicalCwd),
         makeAssistantMessage(
@@ -952,6 +1013,8 @@ describe('resolveSameRepoTranscriptSession', () => {
     }
   });
 
+  // 【補足】JSONL に worktree 状態が記録されていれば、それを正（authoritative）として使い、
+  // わざと誤った値を入れた旧サイドカーは読まないこと。worktree 探索も行わない。
   it('resolves a JSONL worktree UUID from the current bucket without reading legacy state', async () => {
     initGitRepo(tempRepoDir);
     const sessionId = 'session-current-worktree';
@@ -1001,6 +1064,7 @@ describe('resolveSameRepoTranscriptSession', () => {
     );
   });
 
+  // 【補足】worktree から UUID 指定で、メインリポジトリのバケットにあるセッションを再開できること。
   it('resolves a session from a different worktree by UUID', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'feature');
@@ -1017,6 +1081,7 @@ describe('resolveSameRepoTranscriptSession', () => {
     ]);
 
     // Resolve from worktree root — should find the main root session
+    // worktree のルートから解決しても、メインのルートにあるセッションが見つかるはず
     const result = await resolveSameRepoTranscriptSession(
       worktreePath,
       mainSessionId,
@@ -1027,6 +1092,7 @@ describe('resolveSameRepoTranscriptSession', () => {
     expect(result.messages.length).toBeGreaterThan(0);
   });
 
+  // 【補足】番号指定（'1', '2'）は worktree 横断で統合・並べ替えた一覧の順番に対応すること。
   it('resolves a session by numeric index across worktrees', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'feature');
@@ -1067,14 +1133,17 @@ describe('resolveSameRepoTranscriptSession', () => {
     );
 
     // Index 1 should be the most recent (worktree session)
+    // 1 番は最も新しいもの（worktree のセッション）のはず
     const result1 = await resolveSameRepoTranscriptSession(worktreePath, '1');
     expect(result1.sessionInfo.id).toBe(worktreeSessionId);
 
     // Index 2 should be the main session
+    // 2 番はメインのセッションのはず
     const result2 = await resolveSameRepoTranscriptSession(worktreePath, '2');
     expect(result2.sessionInfo.id).toBe(mainSessionId);
   });
 
+  // 【補足】別 worktree のセッションを解決しても、実行時設定（モデル名・推論強度・コンテキスト長）が引き継がれること。
   it('preserves runtime config when resolving across same-repo worktrees', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'feature');
@@ -1108,6 +1177,7 @@ describe('resolveSameRepoTranscriptSession', () => {
     });
   });
 
+  // 【補足】どの worktree にも無い ID を指定するとエラーになること。
   it('throws for invalid session identifier with worktree search info', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'feature');
@@ -1126,6 +1196,7 @@ describe('resolveSameRepoTranscriptSession', () => {
 // ---------------------------------------------------------------------------
 // resolveLatestSameRepoTranscriptSession
 // ---------------------------------------------------------------------------
+// 同一リポジトリ全体から最新セッションを選ぶ処理（resolveLatestSameRepoTranscriptSession）のテスト
 
 describe('resolveLatestSameRepoTranscriptSession', () => {
   it('resolves the most recent session across worktrees', async () => {
@@ -1136,6 +1207,7 @@ describe('resolveLatestSameRepoTranscriptSession', () => {
     const worktreeSessionId = 'session-wt-latest';
 
     // Main session is older
+    // メインのセッションの方が古い
     await writeSession(
       tempRepoDir,
       mainSessionId,
@@ -1147,6 +1219,7 @@ describe('resolveLatestSameRepoTranscriptSession', () => {
     );
 
     // Worktree session is newer
+    // worktree のセッションの方が新しい
     await writeSession(
       worktreePath,
       worktreeSessionId,
@@ -1162,12 +1235,14 @@ describe('resolveLatestSameRepoTranscriptSession', () => {
     );
 
     // Query from main repo — should find worktree session as latest
+    // メインから問い合わせても、worktree のセッションが最新として見つかるはず
     const result = await resolveLatestSameRepoTranscriptSession(tempRepoDir);
 
     expect(result.sessionInfo.id).toBe(worktreeSessionId);
     expect(result.sessionInfo.transcriptProjectRoot).toBe(worktreePath);
   });
 
+  // 【補足】セッションが 1 つも無ければ「以前のセッションがない」旨のエラーになること。
   it('throws when no sessions exist', async () => {
     await expect(
       resolveLatestSameRepoTranscriptSession('/empty/project'),
@@ -1178,6 +1253,8 @@ describe('resolveLatestSameRepoTranscriptSession', () => {
 // ---------------------------------------------------------------------------
 // isSameOrChildPath
 // ---------------------------------------------------------------------------
+// isSameOrChildPath（パスが基準パスと同じか、その配下か）の判定テスト。
+// 【補足】単純な文字列の前方一致だと '/tmp/repo-extra' を '/tmp/repo' の配下と誤判定するため、区切り文字単位で比較することを確認する。
 
 describe('isSameOrChildPath', () => {
   it('returns true for same path', () => {
@@ -1204,8 +1281,16 @@ describe('isSameOrChildPath', () => {
 // ---------------------------------------------------------------------------
 // Subdirectory bucket discovery
 // ---------------------------------------------------------------------------
+// サブディレクトリのバケット探索。
+// 【補足】リポジトリのサブディレクトリ（例: packages/foo）で起動したセッションは、そのサブディレクトリ名の
+// 別バケットに保存される。リポジトリルートから一覧したときにもそれらを見つけられるかを検証する。
 
 describe('subdirectory bucket discovery', () => {
+  // 【補足】元の cwd（リポジトリ内の app/）で始めたセッションが、その後 worktree（管理 worktree・clone・
+  // ただのディレクトリ・削除済みの linked worktree）へ attach された場合でも、起動時メタデータ
+  // （runtime-config や worktree-state）が先頭にあるファイルから元のバケットを特定できること。
+  // リポジトリルートと元の cwd の両方から、一覧・最新再開・ID 指定再開・全プロジェクト一覧のすべてで見つかるかを確認する。
+  // named=true は中国語のカスタムタイトル付き（タイトル行が先頭近くに入るケース）。
   it.each([
     ['managed', false],
     ['managed', true],
@@ -1303,6 +1388,8 @@ describe('subdirectory bucket discovery', () => {
     },
   );
 
+  // 【補足】旧形式のバケットで、所属判定に使う cwd や worktree-state が、先頭の大量のメタデータ行（カスタムタイトル 6 行）の
+  // 後ろに現れる場合でも見つけられること。先頭数行だけを見る実装だと見落とすため。
   it.each(['cwd', 'worktree-state'] as const)(
     'finds a legacy bucket whose matching %s appears after startup metadata',
     async (source) => {
@@ -1343,11 +1430,16 @@ describe('subdirectory bucket discovery', () => {
     },
   );
 
+  // 【補足】ファイルシステムのルート（/ やドライブ直下）がリポジトリだと見なされる極端なケースの検証
+  // （resolveGitRepositoryLayout をモックしてルートを worktree ルートと偽装している）。
+  // ラベルの訳: 1 件目「ファイルシステムのルートにあるリポジトリ配下のサブディレクトリのセッションを再開する」、
+  // 2 件目「ルートリポジトリの下にある独立した入れ子リポジトリのセッションは除外する」。
   it.each([
     { label: '恢复文件系统根仓库下的子目录会话', independent: false },
     { label: '排除文件系统根仓库下的独立嵌套仓库会话', independent: true },
   ])('$label', async ({ independent }) => {
     // 使用当前平台的根路径：Windows 为盘符根，POSIX 为 /，不修改真实根目录。
+    // （訳）現在のプラットフォームのルートパスを使う（Windows はドライブのルート、POSIX は /）。実際のルートディレクトリは変更しない。
     const root = path.parse(tempRepoDir).root;
     const sessionId = randomUUID();
     await writeSession(tempRepoDir, sessionId, [
@@ -1381,16 +1473,20 @@ describe('subdirectory bucket discovery', () => {
     }
   });
 
+  // 【補足】サブディレクトリのバケットを見つけ、そのセッションの transcriptProjectRoot がサブディレクトリの実パスになること。
   it('discovers subdir bucket and sets transcriptProjectRoot to subdir path', async () => {
     initGitRepo(tempRepoDir);
     // Add a worktree so getSameRepoWorktreePaths returns >1, triggering multi-bucket scan.
+    // worktree を追加して getSameRepoWorktreePaths が 2 件以上を返すようにし、複数バケットの走査を発動させる。
     addWorktree(tempRepoDir, 'feature');
 
     // Create a subdirectory in main repo.
+    // メインリポジトリにサブディレクトリを作る。
     const subdirPath = path.join(tempRepoDir, 'packages', 'foo');
     await fs.mkdir(subdirPath, { recursive: true });
 
     // Write a session as if started from the subdirectory.
+    // サブディレクトリで起動したかのようにセッションを書き込む。
     const subdirSessionId = 'session-subdir-1';
     await writeSession(subdirPath, subdirSessionId, [
       makeUserMessage(
@@ -1408,6 +1504,7 @@ describe('subdirectory bucket discovery', () => {
     ]);
 
     // Also write a session at the main repo root.
+    // メインリポジトリのルートにもセッションを書き込む。
     const mainSessionId = 'session-main-root';
     await writeSession(
       tempRepoDir,
@@ -1430,20 +1527,26 @@ describe('subdirectory bucket discovery', () => {
     );
 
     // Query from main repo root — should discover the subdir bucket too.
+    // メインのルートから問い合わせても、サブディレクトリのバケットまで見つかるはず。
     const sessions = await listSameRepoTranscriptSessions({
       currentProjectRoot: tempRepoDir,
     });
 
     // Should find both sessions.
+    // 両方のセッションが見つかるはず。
     expect(sessions.length).toBeGreaterThanOrEqual(2);
 
     // Find the subdir session.
+    // サブディレクトリのセッションを探す。
     const subdirSession = sessions.find((s) => s.id === subdirSessionId);
     expect(subdirSession).toBeDefined();
     // The transcriptProjectRoot should be the subdir path (realpath-resolved).
+    // transcriptProjectRoot はサブディレクトリのパス（realpath 解決済み）になるはず。
     expect(subdirSession!.transcriptProjectRoot).toBe(realpathSync(subdirPath));
   });
 
+  // 【補足】Windows（process.platform を 'win32' に偽装）では、バケット名のルート部分の大文字小文字が違っても
+  // 同じプロジェクトとして見つけること。Windows のパスは大文字小文字を区別しないため。
   it('resolves a Windows subdir session when the bucket root casing differs', async () => {
     initGitRepo(tempRepoDir);
     const subdirPath = path.join(tempRepoDir, 'packages', 'foo');
@@ -1483,6 +1586,7 @@ describe('subdirectory bucket discovery', () => {
     );
   });
 
+  // 【補足】Windows 以外（'linux'）では大文字小文字を区別し、表記の違うバケットは別物として扱う（見つからずエラーになる）こと。
   it('keeps subdir bucket name matching case-sensitive off Windows', async () => {
     initGitRepo(tempRepoDir);
     const subdirPath = path.join(tempRepoDir, 'packages', 'foo');
@@ -1509,20 +1613,30 @@ describe('subdirectory bucket discovery', () => {
 // ---------------------------------------------------------------------------
 // Sibling false positive prevention
 // ---------------------------------------------------------------------------
+// 兄弟ディレクトリの誤検出防止。
+// 【補足】バケット名は「パスをサニタイズした文字列」なので、/x/repo と /x/repo-extra のように前方一致する
+// 別プロジェクトのバケットを、同じリポジトリのサブディレクトリと誤認しないことを検証する。
 
 describe('sibling false positive prevention', () => {
   it('does not include sibling project bucket with similar sanitized prefix', async () => {
     initGitRepo(tempRepoDir);
     // Add a worktree so getSameRepoWorktreePaths returns >1, triggering multi-bucket scan.
+    // worktree を追加して getSameRepoWorktreePaths が 2 件以上を返すようにし、複数バケットの走査を発動させる。
     addWorktree(tempRepoDir, 'feature');
 
     // Create a sibling directory that shares the same sanitized prefix pattern.
     // e.g., if tempRepoDir is /tmp/worktree-repo-xxx, create /tmp/worktree-repo-xxx-extra
     // as a separate non-git project.
+    //
+    // 日本語
+    // サニタイズ後の名前の先頭が同じになる兄弟ディレクトリを作る。
+    // 例: tempRepoDir が /tmp/worktree-repo-xxx なら、Git 管理外の別プロジェクトとして
+    // /tmp/worktree-repo-xxx-extra を作る。
     const siblingDir = tempRepoDir + '-extra';
     await fs.mkdir(siblingDir, { recursive: true });
 
     // Write a session in the sibling dir (simulates a separate project).
+    // 兄弟ディレクトリにセッションを書く（別プロジェクトを模擬）。
     const siblingSessionId = 'session-sibling-1';
     await writeSession(siblingDir, siblingSessionId, [
       makeUserMessage(
@@ -1540,6 +1654,7 @@ describe('sibling false positive prevention', () => {
     ]);
 
     // Write a session in the real repo.
+    // 本来のリポジトリにもセッションを書く。
     const mainSessionId = 'session-main-only';
     await writeSession(tempRepoDir, mainSessionId, [
       makeUserMessage(mainSessionId, 'hello from main', '2026-05-01T00:00:00Z'),
@@ -1547,6 +1662,7 @@ describe('sibling false positive prevention', () => {
     ]);
 
     // Query from the real repo — sibling bucket should NOT appear.
+    // 本来のリポジトリから問い合わせる。兄弟のバケットは出てきてはいけない。
     const sessions = await listSameRepoTranscriptSessions({
       currentProjectRoot: tempRepoDir,
     });
@@ -1555,13 +1671,16 @@ describe('sibling false positive prevention', () => {
     expect(siblingSession).toBeUndefined();
 
     // Main session should still be found.
+    // メインのセッションは引き続き見つかるはず。
     const mainSession = sessions.find((s) => s.id === mainSessionId);
     expect(mainSession).toBeDefined();
 
     // Cleanup sibling.
+    // 兄弟ディレクトリを後始末する（tempRepoDir の外なので afterEach では消えない）。
     await fs.rm(siblingDir, { recursive: true, force: true });
   });
 
+  // 【補足】リポジトリ配下にあっても独自の .git を持つ独立した入れ子リポジトリ（vendor/independent）のセッションは、current にも all にも含めないこと。
   it('does not include a nested independent Git repository', async () => {
     initGitRepo(tempRepoDir);
     const nestedRepoDir = path.join(tempRepoDir, 'vendor', 'independent');
@@ -1594,6 +1713,9 @@ describe('sibling false positive prevention', () => {
 // ---------------------------------------------------------------------------
 // Nested worktree longest-match
 // ---------------------------------------------------------------------------
+// 入れ子 worktree の最長一致による所有者判定。
+// 【補足】worktree は <repo>/.qwen/worktrees/ の下、つまりメインリポジトリの「中」にあるため、パスの前方一致だけでは
+// メインと worktree の両方に該当する。最も長く一致する（より具体的な）worktree を所有者とすることを検証する。
 
 describe('nested worktree longest-match ownership', () => {
   it('assigns ownerWorktreePath to the most specific worktree', async () => {
@@ -1601,10 +1723,12 @@ describe('nested worktree longest-match ownership', () => {
     const worktreePath = addWorktree(tempRepoDir, 'feature');
 
     // Create a subdirectory inside the worktree (not main repo).
+    // （メインではなく）worktree の中にサブディレクトリを作る。
     const wtSubdir = path.join(worktreePath, 'packages', 'bar');
     await fs.mkdir(wtSubdir, { recursive: true });
 
     // Write a session as if started from the worktree subdirectory.
+    // worktree のサブディレクトリで起動したかのようにセッションを書く。
     const wtSubdirSessionId = 'session-wt-subdir';
     await writeSession(wtSubdir, wtSubdirSessionId, [
       makeUserMessage(
@@ -1622,6 +1746,7 @@ describe('nested worktree longest-match ownership', () => {
     ]);
 
     // Query from main repo — should discover the worktree subdir session.
+    // メインから問い合わせても、worktree サブディレクトリのセッションが見つかるはず。
     const sessions = await listSameRepoTranscriptSessions({
       currentProjectRoot: tempRepoDir,
     });
@@ -1629,10 +1754,15 @@ describe('nested worktree longest-match ownership', () => {
     const wtSubdirSession = sessions.find((s) => s.id === wtSubdirSessionId);
     expect(wtSubdirSession).toBeDefined();
     // transcriptProjectRoot should be the worktree subdir (cwd), not main repo root.
+    // transcriptProjectRoot はメインのルートではなく worktree のサブディレクトリ（cwd）になるはず。
     expect(wtSubdirSession!.transcriptProjectRoot).toBe(realpathSync(wtSubdir));
     // sourceWorktreePath should indicate it came from the feature worktree, not main repo.
     // Since main repo is currentProjectRoot and the session belongs to the feature worktree,
     // it should be marked as cross-worktree.
+    //
+    // 日本語
+    // sourceWorktreePath は、メインではなく feature worktree 由来であることを示すはず。
+    // メインが currentProjectRoot で、セッションは feature worktree に属するため、別 worktree 由来として印が付く。
     expect(wtSubdirSession!.sourceWorktreePath).toBeDefined();
   });
 });
@@ -1640,6 +1770,9 @@ describe('nested worktree longest-match ownership', () => {
 // ---------------------------------------------------------------------------
 // Long path (>MAX_SANITIZED_LENGTH) subdir bucket discovery
 // ---------------------------------------------------------------------------
+// 長いパス（サニタイズ後が MAX_SANITIZED_LENGTH 超）のサブディレクトリバケット探索。
+// 【補足】パスが長すぎるとバケット名は「切り詰め + '-' + ハッシュ」になり、名前から元パスを復元できない。
+// それでもリポジトリ配下のバケットとして発見できることを検証する。
 
 describe('long path hashed bucket discovery', () => {
   it('discovers subdir bucket when paths exceed MAX_SANITIZED_LENGTH', async () => {
@@ -1648,6 +1781,7 @@ describe('long path hashed bucket discovery', () => {
 
     // Create a deeply nested subdirectory that, when combined with tempRepoDir,
     // produces a sanitized path exceeding 200 characters.
+    // tempRepoDir と結合するとサニタイズ後のパスが 200 文字を超える、深い入れ子のサブディレクトリを作る。
     const deepSegment = 'a'.repeat(30);
     const deepSubdir = path.join(
       tempRepoDir,
@@ -1661,14 +1795,17 @@ describe('long path hashed bucket discovery', () => {
     await fs.mkdir(deepSubdir, { recursive: true });
 
     // Verify the sanitized path actually exceeds MAX_SANITIZED_LENGTH.
+    // サニタイズ後のパスが本当に MAX_SANITIZED_LENGTH を超えることを確認する。
     const { sanitizePath: sp } = await import('../utils/paths.js');
     const sanitized = deepSubdir.replace(/[^a-zA-Z0-9]/g, '-');
     expect(sanitized.length).toBeGreaterThan(200);
     // Confirm that sanitizePath produces a hashed result.
+    // sanitizePath がハッシュ付きの結果を返すことを確認する。
     const bucketName = sp(deepSubdir);
-    expect(bucketName.length).toBeLessThanOrEqual(200 + 1 + 10); // truncated + '-' + hash
+    expect(bucketName.length).toBeLessThanOrEqual(200 + 1 + 10); // truncated + '-' + hash （切り詰め部分 + '-' + ハッシュ）
 
     // Write a session in the deep subdir bucket.
+    // 深いサブディレクトリのバケットにセッションを書く。
     const deepSessionId = 'session-deep-subdir';
     await writeSession(deepSubdir, deepSessionId, [
       makeUserMessage(
@@ -1686,6 +1823,7 @@ describe('long path hashed bucket discovery', () => {
     ]);
 
     // Query from main repo root — should discover the deep subdir bucket.
+    // メインのルートから問い合わせても、深いサブディレクトリのバケットが見つかるはず。
     const sessions = await listSameRepoTranscriptSessions({
       currentProjectRoot: tempRepoDir,
     });
@@ -1699,8 +1837,11 @@ describe('long path hashed bucket discovery', () => {
 // ---------------------------------------------------------------------------
 // All-project session discovery
 // ---------------------------------------------------------------------------
+// 全プロジェクト横断のセッション探索（listAllProjectTranscriptSessions / resolveSelectedTranscriptSession）。
+// 【補足】~/.qwen/projects 配下の全バケットからセッションを集める機能で、プロジェクトをまたいだ再開選択画面などで使われる。
 
 describe('all-project session discovery', () => {
+  // 【補足】JSONL に「通常セッション（worktree 状態 null）」と明示されていれば、古いサイドカーに worktree 状態が残っていても JSONL を優先すること。
   it('keeps explicit ordinary JSONL state authoritative over a legacy sidecar', async () => {
     const project = path.join(tempRepoDir, 'explicit-ordinary');
     await fs.mkdir(project, { recursive: true });
@@ -1740,6 +1881,7 @@ describe('all-project session discovery', () => {
     });
   });
 
+  // 【補足】削除済み worktree のバケットに履歴が残っていても、元の cwd に戻されたセッションは、表示用パスに戻し先（tempRepoDir）を出すこと。
   it('shows the rebound project path when transcript storage remains under a removed worktree bucket', async () => {
     initGitRepo(tempRepoDir);
     const worktreePath = addWorktree(tempRepoDir, 'all-project-rebound');
@@ -1786,6 +1928,8 @@ describe('all-project session discovery', () => {
     });
   });
 
+  // 【補足】所属プロジェクトを特定できるバケットだけを一覧し、壊れた JSONL しかないバケット（damaged）は例外にせず読み飛ばし、
+  // 更新時刻の新しい順に並べること。サイドカー由来の worktree 状態も一覧情報に反映される。
   it('lists identifiable project buckets, skips damaged buckets, and sorts by update time', async () => {
     const projectA = path.join(tempRepoDir, 'project-a');
     const projectB = path.join(tempRepoDir, 'project-b');
@@ -1862,6 +2006,8 @@ describe('all-project session discovery', () => {
     });
   });
 
+  // 【補足】一覧で選択した項目は、その項目のファイルパスそのものから再開すること。後から別プロジェクトに
+  // 同じセッション ID のファイルができても、ID で探し直して別ファイルを開いてしまわないことを確認する。
   it('resolves the exact selected transcript path even when another project reuses the session id', async () => {
     const projectA = path.join(tempRepoDir, 'selected-a');
     const projectB = path.join(tempRepoDir, 'selected-b');
@@ -1902,7 +2048,13 @@ describe('all-project session discovery', () => {
   });
 });
 
+// 【補足】情報が失われるバケット名（lossy bucket name）とパスの別名（alias）の扱い。
+// sanitizePath は英数字以外を '-' に置き換えるため、'迅雷下载' と '飞书文件'（どちらも中国語 4 文字）のような
+// 別ディレクトリが同じバケット名に畳み込まれてしまう。バケット内の各セッションの cwd 等を確認し、
+// 他ディレクトリのセッションを混ぜない（一覧にも再開にも出さない）ことを検証する。
 describe('lossy bucket names and project path aliases', () => {
+  // 【補足】軽量一覧（lightweight）は各ファイルの先頭の一定量しか読まないが、200KB の巨大な旧形式メッセージで
+  // cwd がその範囲外になる場合でも、所有者確認を省略せず正しく自分のセッションだけを出すこと。
   it('checks ownership beyond the bounded catalog for large legacy messages', async () => {
     const left = path.join(tempRepoDir, '迅雷下载');
     const right = path.join(tempRepoDir, '飞书文件');
@@ -1918,6 +2070,7 @@ describe('lossy bucket names and project path aliases', () => {
     expect((await resolveSelectedTranscriptSession(own[0])).sessionInfo.cwd).toBe(left);
   });
 
+  // 【補足】一覧で選んだ後にファイルの中身が別ディレクトリ（right）のものに変わった場合、再開時に所属を再確認してエラーにすること。
   it('rechecks project scope when a selected transcript changes ownership', async () => {
     const left = path.join(tempRepoDir, '迅雷下载');
     const right = path.join(tempRepoDir, '飞书文件');
@@ -1929,10 +2082,13 @@ describe('lossy bucket names and project path aliases', () => {
     await fs.writeFile(sessionPath, JSON.stringify(makeUserMessage(sessionId, 'foreign', '2026-11-17T00:00:00Z', right)) + '\n');
     await expect(resolveSelectedTranscriptSession(selected)).rejects.toMatchObject({ code: 'INVALID_SESSION_IDENTIFIER' });
     // The failed selection must release its resume attempt.
+    // 失敗した選択でも、確保した再開読み込み枠（resume attempt）は解放されていなければならない（でないと次の再開が待ち続ける）。
     const [foreign] = await listSameRepoTranscriptSessions({ currentProjectRoot: right, lightweight: true });
     expect((await resolveSelectedTranscriptSession(foreign)).sessionInfo.cwd).toBe(right);
   });
 
+  // 【補足】Unicode 正規化で同じ文字になる表記（'é' の合成済み文字 U+00E9 と、'e' + 結合アクセント U+0301）の
+  // 実パスを持つ別ディレクトリを、同一ディレクトリとして混同しないこと。inode が違うことを前提確認している。
   it('does not merge distinct directories with canonically equivalent realpath spellings', async () => {
     const left = path.join(tempRepoDir, 'physical-a');
     const right = path.join(tempRepoDir, 'physical-b');
@@ -1940,6 +2096,7 @@ describe('lossy bucket names and project path aliases', () => {
     await fs.mkdir(right);
     expect((await fs.stat(left)).ino).not.toBe((await fs.stat(right)).ino);
     // Simulate a normalization-sensitive filesystem even on macOS volumes.
+    // macOS のボリューム上でも、正規化を区別するファイルシステムを模擬する（realpathSync.native を差し替え）。
     const native = realpathSync.native;
     vi.spyOn(realpathSync, 'native').mockImplementation((p) => {
       if (String(p) === left) return path.join(tempRepoDir, '\u00e9');
@@ -1952,6 +2109,7 @@ describe('lossy bucket names and project path aliases', () => {
     expect((await resolveSameRepoTranscriptSession(left, sessionId)).sessionInfo.cwd).toBe(left);
   });
 
+  // 【補足】projectRoot にユーザーメッセージ 1 件のセッションを書く小ヘルパー。worktreeSession=null を渡すと「通常セッション」と明示する。
   async function writeProjectSession(
     projectRoot: string,
     content: string,
@@ -1977,6 +2135,7 @@ describe('lossy bucket names and project path aliases', () => {
     return { sessionId, sessionPath };
   }
 
+  // 【補足】同じバケット名に畳み込まれた 2 ディレクトリのセッションが、互いの一覧にも ID 指定の再開にも出ないこと。
   it('does not list or resume sessions of another directory folded into the same bucket', async () => {
     const downloads = path.join(tempRepoDir, '迅雷下载');
     const feishu = path.join(tempRepoDir, '飞书文件');
@@ -1986,6 +2145,8 @@ describe('lossy bucket names and project path aliases', () => {
 
     // null worktree state takes the current-bucket fast path; the other session
     // takes the bucket-set lookup.
+    // worktree 状態 null のセッションは「現在のバケットだけ見る」高速経路を通り、
+    // もう一方はバケット集合を探す経路を通る（両経路で所属確認されることを確かめるため）。
     const alpha = await writeProjectSession(downloads, 'ALPHA', null);
     const beta = await writeProjectSession(feishu, 'BETA');
 
@@ -2019,6 +2180,8 @@ describe('lossy bucket names and project path aliases', () => {
     expect(ownBeta.sessionPath).toBe(beta.sessionPath);
   });
 
+  // 【補足】同じディレクトリにシンボリックリンク（Windows ではジャンクション）の別名で入った場合、
+  // どちらの表記で書いたセッションも、もう一方の表記から ID 指定で再開できること（別 worktree 扱いにもしない）。
   it('resumes a session by id when the same directory is entered through another path spelling', async () => {
     const real = path.join(tempRepoDir, 'workspace-real');
     const alias = path.join(tempRepoDir, 'workspace-alias');
@@ -2046,6 +2209,7 @@ describe('lossy bucket names and project path aliases', () => {
     expect(fromAlias.sessionInfo.transcriptProjectRoot).toBe(real);
   });
 
+  // 【補足】物理的に別のディレクトリで記録されたセッションは、ID を指定しても現在のプロジェクトから再開できないこと。
   it('does not resume a same-id transcript recorded for a different physical directory', async () => {
     const current = path.join(tempRepoDir, 'current-project');
     const other = path.join(tempRepoDir, 'other-project');

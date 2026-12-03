@@ -9,8 +9,22 @@ from qwen_code_sdk import Query, QueryOptions, SDKUserMessage, TimeoutOptions
 from test_query_core import VALID_UUID, FakeTransport, _wait_for_request
 
 
+# 【補足】このファイルの役割: Query(src/qwen_code_sdk/query.py)の初期化ハンドシェイク待
+# ちとキャンセル(asyncio の CancelledError)の相互作用を検証する単体テスト。 Query は開始
+# 時に "initialize" 制御要求を CLI に送り、その応答が来るまで他の制御 API 呼び出しやユー
+# ザー入力の送信を待たせる(_wait_initialized() で asyncio.shield により共有タスクを待つ)
+# 。ここでは「1 つの待機者をキャンセルしても、共有の初期化や他の呼び出し・入力送信が巻き
+# 添えで止まらないこと」と「クエリが閉じられたら待機者がぶら下がったまま残らないこと」を
+# 確認する。 FakeTransport / VALID_UUID / _wait_for_request は test_query_core.py で定義
+# されたテスト用部品を再利用している。
+#
+# 【補足】initialize 要求にだけは自動応答せず保留し(テスト側が任意のタイミングで応答を
+# push する)、それ以外の制御要求には即座に {"answered": <subtype>} で成功応答する偽トラ
+# ンスポート。初期化が「まだ終わっていない」状態を意図的に作るためのもの。
 class DelayedInitializeTransport(FakeTransport):
     """Hold initialization and answer later controls without a CLI process."""
+
+    # CLI プロセスなしで、初期化だけを保留し、後続の制御要求には応答するトランスポート。
 
     def write(self, data: str) -> None:
         super().write(data)
@@ -31,6 +45,9 @@ class DelayedInitializeTransport(FakeTransport):
             )
 
 
+# 【補足】テスト対象の Query を組み立てる。prompt_kind が "single" なら文字列プロンプト
+# (単発ターン)、 "stream" なら非同期ジェネレータ(ストリーム入力)で生成し、両方の入力経路
+# で同じ性質が成り立つかを検証する。制御要求のタイムアウトは 2 秒に短縮している。
 def make_query(transport: FakeTransport, prompt_kind: str) -> Query:
     async def input_messages() -> AsyncIterator[SDKUserMessage]:
         yield {
@@ -48,6 +65,15 @@ def make_query(transport: FakeTransport, prompt_kind: str) -> Query:
     )
 
 
+# 【補足】初期化待ちの最中に一方の呼び出し(first = supported_commands)をキャンセルして
+# も、
+#  - 独立した別の呼び出し(mcp_server_status)は初期化完了後に正常に応答を得る
+#  - 後から呼んだ get_available_models も動く
+#  - ユーザー入力はちょうど 1 回だけ送信される(キャンセルで消えたり二重送信されたりしな
+#    い)
+#  - クエリもトランスポートも閉じられないことを確認する。parametrize で prompt_kind と
+#    cancel_waiter の 4 通りを実行する。 asyncio.shield が無いと、1 つ目の待機者のキャン
+#    セルが共有の初期化タスクまで伝播し、全体が壊れてしまう。
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prompt_kind", ["single", "stream"])
 @pytest.mark.parametrize("cancel_waiter", [False, True])
@@ -98,6 +124,14 @@ async def test_cancelling_one_waiter_preserves_other_callers_and_input(
         await result.close()
 
 
+# 【補足】初期化待ちの最中にクエリが終了した場合(close() を呼ぶ / initialize がエラー応
+# 答で拒否される)、
+#  - 初期化を待っていた呼び出しはキャンセルまたは RuntimeError で終わる(永久に待ち続けな
+#    い)
+#  - 入力送信タスク(_input_task)も止まり、ユーザー入力は送られない(writes は initialize
+#    の 1 件だけ)
+#  - Query とトランスポートが閉じ、初期化タスクも完了していることを確認する。ハングする
+#    と asyncio.wait(timeout=0.2) で pending が残りテストが失敗する。
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prompt_kind", ["single", "stream"])
 @pytest.mark.parametrize("termination", ["close", "initialization_error"])

@@ -17,13 +17,21 @@ import { useSelectionList } from '../../hooks/useSelectionList.js';
 import { Text } from 'ink';
 import type { theme } from '../../semantic-colors.js';
 
+// 【補足】このファイルの役割: BaseSelectionList（RadioButtonSelect / DescriptiveRadioButtonSelect 等が
+// 共通で使う選択リストの土台。行の印「›」、番号、色分け、表示件数の制限とスクロール、上下の矢印を担当）のテスト。
+// キー操作でどの行がアクティブかを決めるロジックは useSelectionList フックにあり、ここではそれを
+// モックして activeIndex を自由に指定し、描画結果と renderItem に渡されるコンテキスト（色・選択状態）を検証する。
+// 【補足】引数なしの vi.mock() は、モジュールの全エクスポートを自動モック（何もしない vi.fn()）に置き換える。
 vi.mock('../../hooks/useSelectionList.js');
 
+// 【補足】下の vi.mock で差し替えるテーマと同じ値。期待値の比較用に型付きで持っておく。
 const mockTheme = {
   text: { primary: 'COLOR_PRIMARY', secondary: 'COLOR_SECONDARY' },
   status: { success: 'COLOR_SUCCESS' },
 } as typeof theme;
 
+// 【補足】描画を act() で包むヘルパー。初回描画中に発生する状態更新（スクロール位置の調整など）を
+// 反映させてから結果を返すため。`let rendered!:` の `!` は「後で必ず代入される」と型検査に伝える確定代入アサーション。
 const renderSelectionList = (
   component: Parameters<typeof renderWithProviders>[0],
 ): ReturnType<typeof renderWithProviders> => {
@@ -121,6 +129,7 @@ describe('BaseSelectionList', () => {
       expect(output).toMatch(/\s+3\.\s+Item C/);
     });
 
+    // 【補足】項目が 0 件でも例外にならず、何も描画しないこと。
     it('should handle an empty list gracefully', () => {
       const { lastFrame } = renderComponent({ items: [] });
       expect(mockRenderItem).not.toHaveBeenCalled();
@@ -147,7 +156,7 @@ describe('BaseSelectionList', () => {
     });
 
     it('should use the activeIndex returned by the hook', () => {
-      renderComponent({}, 2); // Active index is C
+      renderComponent({}, 2); // Active index is C （アクティブなのは項目 C）
 
       expect(mockRenderItem).toHaveBeenCalledWith(
         items[0],
@@ -162,7 +171,7 @@ describe('BaseSelectionList', () => {
 
   describe('Styling and Colors', () => {
     it('should apply success color to the selected item', () => {
-      renderComponent({}, 0); // Item A selected
+      renderComponent({}, 0); // Item A selected （項目 A が選択中）
 
       // Check renderItem context colors against the mocked theme
       //
@@ -196,7 +205,7 @@ describe('BaseSelectionList', () => {
     });
 
     it('should apply secondary color to disabled items (when not selected)', () => {
-      renderComponent({}, 0); // Item A selected, Item B disabled
+      renderComponent({}, 0); // Item A selected, Item B disabled （項目 A が選択中、項目 B は無効）
 
       // Check renderItem context colors for Item B
       //
@@ -217,7 +226,7 @@ describe('BaseSelectionList', () => {
       //
       // 日本語
       // 無効な項目でも、選択されていれば表示に反映すること。
-      renderComponent({}, 1); // Item B (disabled) selected
+      renderComponent({}, 1); // Item B (disabled) selected （無効な項目 B が選択中）
 
       // Check renderItem context colors for Item B
       //
@@ -272,6 +281,10 @@ describe('BaseSelectionList', () => {
 
       // Check formatting for single and double digits.
       // The implementation uses padStart, resulting in " 1." and "10.".
+      //
+      // 日本語
+      // 1 桁と 2 桁の番号の書式を確認する。
+      // 実装は padStart（左側を埋めて桁をそろえる）を使うので、" 1." と "10." になり縦位置がそろう。
       expect(output).toContain(' 1.');
       expect(output).toContain('10.');
     });
@@ -290,6 +303,8 @@ describe('BaseSelectionList', () => {
     });
   });
 
+  // 【補足】maxItemsToShow 件だけを表示する「窓（window）」を、アクティブ行が常に窓の中に入るよう
+  // スクロールさせる処理を検証する。窓の先頭位置（scrollOffset）はコンポーネント内部の状態。
   describe('Scrolling and Pagination (maxItemsToShow)', () => {
     const longList = Array.from({ length: 10 }, (_, i) => ({
       value: `Item ${i + 1}`,
@@ -334,6 +349,8 @@ describe('BaseSelectionList', () => {
       //
       // 日本語
       // 時間の経過に伴う activeIndex の変化を模擬する関数。
+      // 【補足】手順: 1) フックのモック戻り値を新しい activeIndex に変更 → 2) 再描画 →
+      // 3) 空の act で副作用（scrollOffset の更新）を流し切る → 4) 新しい行が表示されるまで waitFor で待つ。
       const updateActiveIndex = async (newIndex: number) => {
         vi.mocked(useSelectionList).mockReturnValue({
           activeIndex: newIndex,
@@ -369,12 +386,16 @@ describe('BaseSelectionList', () => {
       await updateActiveIndex(4);
 
       let output = lastFrame();
-      expect(output).toContain('Item 3'); // Should see items 3, 4, 5
+      expect(output).toContain('Item 3'); // Should see items 3, 4, 5 （項目 3, 4, 5 が見えるはず）
       expect(output).toContain('Item 5');
       expect(output).not.toContain('Item 2');
 
       // Now test scrolling up: move to index 1 (Item 2)
       // This should trigger scroll up to show items 2, 3, 4
+      //
+      // 日本語
+      // 次に上方向のスクロールを試す: インデックス 1（項目 2）へ移動する。
+      // これで上にスクロールし、項目 2, 3, 4 が表示されるはず。
       await updateActiveIndex(1);
 
       output = lastFrame();
@@ -387,6 +408,11 @@ describe('BaseSelectionList', () => {
       // List length 10. Max items 3. Active index 9 (last item).
       // Scroll offset should be 10 - 3 = 7.
       // Visible items: 8, 9, 10.
+      //
+      // 日本語
+      // リスト長 10、最大表示 3 件、アクティブインデックス 9（最後の項目）。
+      // スクロール位置は 10 - 3 = 7 になるはず。
+      // 表示される項目: 8, 9, 10。
       const { lastFrame } = renderScrollableList(9);
 
       await waitFor(() => {
@@ -397,6 +423,8 @@ describe('BaseSelectionList', () => {
       });
     });
 
+    // 【補足】初期選択が末尾付近でも、最初のフレームから正しい位置を表示する（一瞬先頭が見えてから
+    // 飛ぶ「ちらつき」がないこと）。waitFor を使わず初回の lastFrame() で確認している点が要。
     it('should show a high initial selection on the first frame', () => {
       const { lastFrame } = renderScrollableList(9);
       const output = lastFrame();
@@ -413,17 +441,19 @@ describe('BaseSelectionList', () => {
       expect(lastFrame()).toContain('Item 3');
 
       // Scroll down gradually
-      await updateActiveIndex(2); // Still within window
+      // 少しずつ下へスクロールする
+      await updateActiveIndex(2); // Still within window （まだ窓の中）
       expect(lastFrame()).toContain('Item 1');
 
-      await updateActiveIndex(3); // Should trigger scroll
+      await updateActiveIndex(3); // Should trigger scroll （ここでスクロールが起きるはず）
       let output = lastFrame();
       expect(output).toContain('Item 2');
       expect(output).toContain('Item 4');
       expect(output).not.toContain('Item 1');
 
-      await updateActiveIndex(5); // Scroll further
+      await updateActiveIndex(5); // Scroll further （さらにスクロール）
       // Wait for scrollOffset state to settle after the second jump
+      // 2 回目のジャンプ後、scrollOffset の状態が落ち着くまで待つ
       await waitFor(() => {
         expect(lastFrame()).toContain('Item 6');
       });
@@ -434,7 +464,7 @@ describe('BaseSelectionList', () => {
     });
 
     it('should correctly identify the selected item within the visible window', () => {
-      renderScrollableList(1); // activeIndex 1 = Item 2
+      renderScrollableList(1); // activeIndex 1 = Item 2 （activeIndex 1 は項目 2）
 
       expect(mockRenderItem).toHaveBeenCalledTimes(MAX_ITEMS);
 
@@ -475,6 +505,7 @@ describe('BaseSelectionList', () => {
 
     it('should handle maxItemsToShow larger than the list length', () => {
       // Test edge case where maxItemsToShow exceeds available items
+      // maxItemsToShow が項目数を超える境界ケースを検証する
       const { lastFrame } = renderComponent(
         { items: longList, maxItemsToShow: 15 },
         0,
@@ -491,6 +522,8 @@ describe('BaseSelectionList', () => {
     });
   });
 
+  // 【補足】showScrollArrows 有効時、リストの上下に ▲/▼ を表示する。続きがある方向は強調、
+  // ない方向は薄く（dim）表示されるが、どちらも常に描画されて行数（レイアウト）が変わらない仕様。
   describe('Scroll Arrows (showScrollArrows)', () => {
     const longList = Array.from({ length: 10 }, (_, i) => ({
       value: `Item ${i + 1}`,
@@ -523,10 +556,12 @@ describe('BaseSelectionList', () => {
       await waitFor(() => {
         const output = lastFrame();
         // At the top, should show first 3 items
+        // 先頭にいるので、最初の 3 件が表示されるはず
         expect(output).toContain('Item 1');
         expect(output).toContain('Item 3');
         expect(output).not.toContain('Item 4');
         // Both arrows should be visible
+        // 両方の矢印が表示されるはず
         expect(output).toContain('▲');
         expect(output).toContain('▼');
       });
@@ -541,11 +576,13 @@ describe('BaseSelectionList', () => {
       await waitFor(() => {
         const output = lastFrame();
         // After scrolling to middle, should see items around index 5
+        // 中ほどまでスクロールした後は、インデックス 5 周辺の項目が見えるはず
         expect(output).toContain('Item 4');
         expect(output).toContain('Item 6');
         expect(output).not.toContain('Item 3');
         expect(output).not.toContain('Item 7');
         // Both scroll arrows should be visible
+        // 上下両方のスクロール矢印が表示されるはず
         expect(output).toContain('▲');
         expect(output).toContain('▼');
       });
@@ -560,10 +597,12 @@ describe('BaseSelectionList', () => {
       await waitFor(() => {
         const output = lastFrame();
         // At the end, should show last 3 items
+        // 末尾にいるので、最後の 3 件が表示されるはず
         expect(output).toContain('Item 8');
         expect(output).toContain('Item 10');
         expect(output).not.toContain('Item 7');
         // Both arrows should be visible
+        // 両方の矢印が表示されるはず
         expect(output).toContain('▲');
         expect(output).toContain('▼');
       });
@@ -578,10 +617,12 @@ describe('BaseSelectionList', () => {
 
       const output = lastFrame();
       // Should show all items since maxItemsToShow > items.length
+      // maxItemsToShow が項目数より大きいので、全項目が表示されるはず
       expect(output).toContain('Item A');
       expect(output).toContain('Item B');
       expect(output).toContain('Item C');
       // Both arrows should be visible but dimmed (this test doesn't need waitFor since no scrolling occurs)
+      // 両方の矢印が薄く表示されるはず（スクロールが発生しないので waitFor は不要）
       expect(output).toContain('▲');
       expect(output).toContain('▼');
     });

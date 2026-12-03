@@ -43,6 +43,19 @@ import type {
   McpElicitationHost,
 } from '../elicitation.js';
 
+// 【補足】このファイルの役割: SessionMcpManager（sessionMcpManager.ts、1 セッションから見た MCP サーバー群の管理）の総合テスト。
+// 実際の MCP 接続はプロセス全体で共有される McpManager（接続プール）が持ち、SessionMcpManager は
+// 「どのサーバーをこのセッションで使うか」を決めてプールに登録し、プールからのイベントを受けてツール等を公開する。
+// テストではプール（McpManager）とセッション側の窓口（McpSessionContext）を createHarness() で偽物にし、
+// SessionMcpManager 単体の判断ロジック（登録・ゲート・再読み込み・遅延カタログ・認可フロー等）を検証する。
+// 主な検証グループ:
+//   - 企業管理（managed）サーバーの世代管理とセッション所有
+//   - 登録とゲート（許可/拒否、信頼済みフォルダ、重複サーバー、対話/非対話の認証）
+//   - プラグイン由来サーバー、カタログ公開（eager / lazy モード）、CodeMode の遅延
+//   - 検出待ち、OAuth 認可（ブローカー経由・ホスト主導）、再読み込みの協調、アカウント切替
+
+// 【補足】テスト用の偽 MCP ツール。SessionMcpManager が参照するプロパティだけを持つ。
+// alwaysLoad = true のツールは lazy モードでも遅延させず常に LLM に公開される（pinned）。
 function fakeTool(
   serverToolName: string,
   alwaysLoad = false,
@@ -64,6 +77,8 @@ function fakeTool(
   } as unknown as DiscoveredMCPTool;
 }
 
+// 【補足】プール内の 1 接続（McpClient）の状態をテストから直接操作するための単純なデータ。
+// clients マップに入れておくと、偽プールの getClient() がこれを McpClient 風のラッパーで返す。
 interface FakeClient {
   tools: DiscoveredMCPTool[];
   prompts: unknown[];
@@ -75,6 +90,12 @@ interface FakeClient {
   instructions?: string;
 }
 
+// 【補足】テストの土台（harness）を組み立てる関数。オプションの意味:
+//   servers: 設定上の MCP サーバー一覧 / allowed・excluded: 許可・除外リスト / lazy: 遅延モード
+//   trusted: 信頼済みフォルダか / waitForRegistration: プール登録を手動で完了させるまで待たせる
+//   coordinator: OAuth 認可の調整役 / ready: プール準備完了の Promise / gate: ポリシーゲート
+//   interactive: 対話セッションか（ブラウザでの OAuth を許すか）
+// 戻り値の registered にはプールへの登録呼び出しが記録され、emit() でプールからのイベントを擬似発火できる。
 function createHarness(options: {
   eventEmitter?: EventEmitter;
   servers?: Record<string, MCPServerConfig>;
@@ -109,6 +130,7 @@ function createHarness(options: {
       })
     : undefined;
 
+  // 【補足】セッションのツールレジストリの偽物（呼び出しを記録するだけ）。
   const toolRegistry = {
     registerTool: vi.fn(),
     unregisterTool: vi.fn(),
@@ -119,6 +141,7 @@ function createHarness(options: {
     invalidateSchemaCache: vi.fn(),
   } as unknown as ToolRegistry;
 
+  // 【補足】セッション側の窓口（本番では Config が実装）。セッション ID は常に 'sess-1'。
   const context: McpSessionContext = {
     getSessionId: () => 'sess-1',
     getMcpServers: () => options.servers ?? {},
@@ -139,6 +162,10 @@ function createHarness(options: {
   } as unknown as McpElicitationHost;
 
   const gate = options.gate ?? new McpSettingsGate();
+  // 【補足】プロセス共有の接続プール McpManager の偽物。
+  // filterDuplicateStdioMcpServers だけは本物の実装を借りている（重複 stdio サーバーの判定ロジックを検証するため）。
+  // getClient() は FakeClient を McpClient 風のオブジェクトで包み、WeakMap にキャッシュして同じインスタンスを返す
+  // （同一性に依存するテストや vi.spyOn のため）。
   const mcpManager = {
     filterDuplicateStdioMcpServers:
       McpManager.prototype.filterDuplicateStdioMcpServers,
@@ -178,6 +205,7 @@ function createHarness(options: {
     getStatus: (key: McpServerKey) =>
       clients.get(mcpServerKeyId(key))?.status ?? MCPServerStatus.DISCONNECTED,
     reconnect: vi.fn(async () => {}),
+    // 【補足】登録呼び出しを registered に記録し、waitForRegistration 指定時は resolveRegistration() されるまで完了しない。
     registerMcpServers: vi.fn(
       async (
         sessionId: string,
@@ -206,6 +234,7 @@ function createHarness(options: {
     readResource: vi.fn(async () => ({ contents: [] }) as ReadResourceResult),
   } as unknown as McpManager;
 
+  // 【補足】テスト対象。coordinator 指定時だけ createAuthorizationCoordinator を渡す（条件付きスプレッド構文）。
   const manager = new SessionMcpManager(context, mcpManager, gate, {
     lazyMode: options.lazy ?? false,
     eventEmitter: options.eventEmitter,
@@ -228,11 +257,17 @@ function createHarness(options: {
   };
 }
 
+// 【補足】stdio（子プロセス起動）型のサーバー設定を作るヘルパー。scope はどこで設定されたか
+// （'project' = ワークスペース設定、'user' = ユーザー設定、'flag' = CLI フラグ、'dynamic' = 動的追加 等）。
 const stdio = (scope?: MCPServerConfig['scope']) =>
   ({ command: 'node', args: ['s.js'], scope }) as MCPServerConfig;
 
 beforeEach(() => vi.clearAllMocks());
 
+// 【補足】企業（enterprise）管理の MCP サーバー（コネクタ）のテスト。管理サーバーは組織側から配布され、
+// 'enterprise_123' のような内部名と、元の名前（originalName: 'docs'）を持つ。
+// 設定内容や所有者（sourceId）が変わったら別の接続（別のキー）として扱い、表示設定だけの変更なら接続を使い回す、
+// という「世代（generation）」の管理と、ユーザーによる無効化の可否（userCanDisable）などを検証する。
 describe('managed MCP generations and session ownership', () => {
   const resource = (
     overrides: Partial<ManagedMcpResource> = {},
@@ -248,6 +283,8 @@ describe('managed MCP generations and session ownership', () => {
     disabled: false,
     ...overrides,
   });
+  // 【補足】管理サーバー一覧を後から差し替えられる（setResources）ハーネス。
+  // 権限ルールの別名（permission aliases）として内部名と元の名前 'docs' の両方を返す。
   function managedHarness(initial = [resource()], cwd?: string) {
     let resources = initial;
     const h = createHarness({ cwd });
@@ -267,6 +304,11 @@ describe('managed MCP generations and session ownership', () => {
       },
     };
   }
+  // 【補足】手順:
+  //   1. userVisible だけ変更 → 接続に影響しないのでキーは同じ（再接続しない）
+  //   2. 起動引数（args）を変更 → 別のキーになり、古いキーはプールから登録解除される
+  //   3. 所有者（sourceId）が変わる → キーの source に新しい所有者が入る（他人の接続を使い回さない）
+  //   4. 作業ディレクトリが違うセッション → 同じ設定でも別のキー（ルートが違えば別接続）
   it('reuses policy-only updates but separates identities, actual configs and roots', async () => {
     const h = managedHarness();
     await h.manager.initialize();
@@ -292,6 +334,8 @@ describe('managed MCP generations and session ownership', () => {
       key,
     );
   });
+  // 【補足】通常は同一コマンドの stdio サーバーが重複すれば 1 つにまとめるが、所有者が異なる管理コネクタは
+  // 同じ設定でもまとめない（認証情報などが混ざるのを防ぐ）。
   it('never stdio-deduplicates different managed Connector identities', async () => {
     const h = managedHarness([
       resource(),
@@ -304,6 +348,9 @@ describe('managed MCP generations and session ownership', () => {
     await h.manager.initialize();
     expect(h.registered[0]?.keys).toEqual(['enterprise_123', 'enterprise_456']);
   });
+  // 【補足】セッション A での無効化はセッション B に影響しない。組織が無効化を禁止（userCanDisable: false）すると
+  // セッションの無効化は無視されて有効になり、無効化しようとするとエラーになる。組織側で disabled なら
+  // ユーザーが有効化しても無効のまま。所有者が変われば（別のコネクタとみなされ）以前の無効化は引き継がれない。
   it('isolates session disables and ignores them only while locked', async () => {
     const a = managedHarness();
     const b = managedHarness();
@@ -325,6 +372,9 @@ describe('managed MCP generations and session ownership', () => {
     await a.manager.reloadMcpServers();
     expect(a.manager.isServerEnabled('enterprise_123')).toBe(true);
   });
+  // 【補足】プラグインや SDK が登録したサーバーと同じ名前の管理サーバーが配布されると、管理サーバーが優先され、
+  // 元のサーバーは一時的に退避（archive、名前で引けなくなる）される。管理サーバーが取り下げられたら、
+  // 退避していた登録（SDK のブリッジ関数 send を含む）が復元されることを確認する。
   it('archives shadowed plugin and SDK sources and restores their registrations on withdrawal', async () => {
     const h = managedHarness();
     await h.manager.initialize();
@@ -358,6 +408,7 @@ describe('managed MCP generations and session ownership', () => {
     );
   });
   it.each(['sdk', 'plugin'] as const)(
+    // 【補足】退避していたサーバーを復元するとき、その間に除外リストに入っていたら復元しない（権限を再確認する）。
     'rechecks permissions before restoring a shadowed %s server',
     async (source) => {
       const h = managedHarness();
@@ -384,6 +435,8 @@ describe('managed MCP generations and session ownership', () => {
     },
   );
 
+  // 【補足】管理サーバーの内部名（'enterprise_123'）は予約名で、SDK・プラグイン・動的追加では使えない。
+  // 1 つでも予約名があれば何も登録せずに拒否する（部分的な登録を残さない）。
   it('rejects reserved SDK, plugin and ad-hoc names before registering anything', async () => {
     const h = managedHarness();
     await expect(
@@ -403,6 +456,8 @@ describe('managed MCP generations and session ownership', () => {
     expect(h.registered).toEqual([]);
   });
 
+  // 【補足】組織が無効化を禁止したサーバーでも、信頼されていないフォルダでは起動しない
+  // （stdio サーバーはローカルでコマンドを実行するため、フォルダの信頼はセキュリティ境界）。信頼後の再読み込みで登録される。
   it('does not let a locked enterprise server bypass workspace trust', async () => {
     const h = managedHarness([resource({ userCanDisable: false })]);
     h.context.isTrustedFolder = () => false;
@@ -416,7 +471,10 @@ describe('managed MCP generations and session ownership', () => {
   });
 });
 
+// 【補足】通常のサーバーの登録処理とゲート（許可/拒否）のテスト群。
 describe('SessionMcpManager registration and gate', () => {
+  // 【補足】接続は成功しているがツール一覧の取得に失敗したとき、その原因を getLastError() で取れることを確認
+  // （/mcp 画面などでユーザーに失敗理由を見せるため）。
   it('reports a failed tool discovery as the server error', async () => {
     const h = createHarness({ servers: { docs: stdio('project') } });
     await h.manager.initialize();
@@ -438,6 +496,8 @@ describe('SessionMcpManager registration and gate', () => {
     await h.manager.dispose();
   });
 
+  // 【補足】マーケットプレイス情報（表示用メタデータ）だけの違いでは再登録（再接続）しない。
+  // 起動引数が変われば再登録する（registered の件数で判定）。
   it('marketplace metadata does not register an unchanged active server again', async () => {
     const config = stdio('project');
     const h = createHarness({ servers: { docs: config } });
@@ -464,6 +524,9 @@ describe('SessionMcpManager registration and gate', () => {
     expect(h.registered).toHaveLength(2);
     await h.manager.dispose();
   });
+  // 【補足】同じコマンドの stdio サーバーが複数の名前で設定されている場合、一覧には全部出すが接続は最初の 1 つだけ。
+  // 重複側は未接続・使用不可。代表（dup-a）が削除されたら次（dup-b）が代表になり、
+  // 設定が変わって重複でなくなった dup-c は個別に登録されることを確認する。
   it('keeps all duplicate names visible and skips their connections across reloads', async () => {
     const servers: Record<string, MCPServerConfig> = {
       'dup-a': stdio('user'),
@@ -501,6 +564,7 @@ describe('SessionMcpManager registration and gate', () => {
     await h.manager.dispose();
   });
 
+  // 【補足】重複の代表を選ぶのはゲート適用後。除外された 'a' ではなく、許可された最初の 'b' が接続される。
   it('chooses the first allowed duplicate after applying the session gate', async () => {
     const h = createHarness({
       servers: {
@@ -520,6 +584,8 @@ describe('SessionMcpManager registration and gate', () => {
     { label: 'no servers', servers: {} },
     { label: 'configured servers', servers: { docs: stdio('project') } },
   ])(
+    // 【補足】初期化・再読み込みのたびに 'mcp-client-update' イベントが発行され、その時点で検出状態が COMPLETED に
+    // なっていることを確認（UI が「検出中」表示のまま固まらないように）。サーバー 0 件でも発行される。
     'publishes completed discovery state on initialization and reload with $label',
     async ({ servers }) => {
       const eventEmitter = new EventEmitter();
@@ -540,6 +606,8 @@ describe('SessionMcpManager registration and gate', () => {
     },
   );
 
+  // 【補足】ゲートのライフサイクル（initialize → start → stop）が呼ばれること、
+  // ゲートからポリシー変更が通知されたらサーバーの登録をやり直すことを確認する。
   it('initializes, starts and stops its session gate', async () => {
     let policyChanged: (() => void) | undefined;
     const gate = {
@@ -567,6 +635,7 @@ describe('SessionMcpManager registration and gate', () => {
     expect(gate.stop).toHaveBeenCalledOnce();
   });
 
+  // 【補足】プール（McpManager）の準備（ready）が終わるまで登録を始めないことを確認。
   it('waits for the process pool before registering session servers', async () => {
     let finishReady: (() => void) | undefined;
     const ready = new Promise<void>((resolve) => {
@@ -586,6 +655,8 @@ describe('SessionMcpManager registration and gate', () => {
     expect(h.mcpManager.registerMcpServers).toHaveBeenCalledOnce();
   });
 
+  // 【補足】registerMcpServers の第 3 引数は「対話的な認証（ブラウザを開く OAuth）を許すか」。
+  // 非対話セッション（-p によるヘッドレス実行など）では false になる。
   it('disables interactive auth for non-interactive sessions', async () => {
     const h = createHarness({ servers: { docs: stdio('project') } });
 
@@ -613,6 +684,7 @@ describe('SessionMcpManager registration and gate', () => {
     );
   });
 
+  // 【補足】サーバー再起動時の再接続でも、非対話セッションでは対話的な認証を始めない。
   it('does not start interactive auth when restarting a non-interactive server', async () => {
     const h = createHarness({ servers: { docs: stdio('project') } });
     await h.manager.initialize();
@@ -625,6 +697,7 @@ describe('SessionMcpManager registration and gate', () => {
     );
   });
 
+  // 【補足】設定が変わっていなければ再読み込みしても再登録しない（無駄な再接続を避ける）。
   it('does not re-register an unchanged server on reload', async () => {
     const h = createHarness({ servers: { docs: stdio('project') } });
     await h.manager.initialize();
@@ -643,6 +716,7 @@ describe('SessionMcpManager registration and gate', () => {
     expect(register).toHaveBeenCalledTimes(callsBeforeReload);
   });
 
+  // 【補足】SDK から注入された MCP クライアントの登録は、プール側の接続完了まで Promise が解決しない。
   it('waits for injected SDK clients to finish connecting', async () => {
     const h = createHarness({
       waitForRegistration: true,
@@ -663,6 +737,8 @@ describe('SessionMcpManager registration and gate', () => {
     expect(settled).toBe(true);
   });
 
+  // 【補足】プール上の接続はキー（McpServerKey: 名前 + source）で識別され、同じキーなら複数セッションで共有される。
+  // source は設定のスコープから導かれる。
   it('registers active servers with the pool, deriving keys from scope', async () => {
     const h = createHarness({
       servers: { docs: stdio('project'), notes: stdio('user') },
@@ -672,6 +748,7 @@ describe('SessionMcpManager registration and gate', () => {
     expect(h.mcpManager.registerMcpServers).toHaveBeenCalledOnce();
     expect(h.registered[0].keys.sort()).toEqual(['docs', 'notes']);
     // project-scope roots at the cwd; user-scope key uses the global settings file source
+    // プロジェクトスコープはカレントディレクトリを起点とし、ユーザースコープのキーはグローバル設定ファイルを source とする
     expect(h.manager.serverNameToServerKey('docs')?.source).toMatch(/^file:/);
     expect(h.manager.serverNameToServerKey('notes')?.source).toMatch(/^file:/);
     expect(h.manager.serverNameToServerKey('docs')).not.toEqual(
@@ -679,6 +756,8 @@ describe('SessionMcpManager registration and gate', () => {
     );
   });
 
+  // 【補足】CLI フラグで注入されたサーバーは、ワークスペースではなく設定内容（URL 等）でキーを作る。
+  // URL が違えば別の接続になる。
   it('keys flag-injected servers by their config instead of the workspace', async () => {
     const flag = (url: string): MCPServerConfig =>
       ({ type: 'http', url, scope: 'flag' }) as MCPServerConfig;
@@ -701,6 +780,7 @@ describe('SessionMcpManager registration and gate', () => {
     expect(firstKey).not.toEqual(secondKey);
   });
 
+  // 【補足】逆に、同じ設定のフラグ注入なら別セッションでも同じキー（接続を共有できる）。
   it('shares one pooled identity for identical flag injections', async () => {
     const servers = {
       injected: {
@@ -719,6 +799,8 @@ describe('SessionMcpManager registration and gate', () => {
     );
   });
 
+  // 【補足】除外リストのサーバーは登録されず使用不可で、拒否理由（設定キー mcp.excluded を含む）を保持し、
+  // 一覧では allowed: false として表示される。
   it('excludelist blocks a server: not registered, not usable, deny message kept', async () => {
     const h = createHarness({
       servers: { docs: stdio('project'), bad: stdio('project') },
@@ -735,6 +817,8 @@ describe('SessionMcpManager registration and gate', () => {
     ).toBe(false);
   });
 
+  // 【補足】信頼されていないフォルダでは、ディスク上の設定ファイル由来（project）のサーバーは起動しないが、
+  // 動的に注入された（dynamic）サーバーは起動できる。
   it('does not start disk-configured servers in an untrusted session', async () => {
     const h = createHarness({
       trusted: false,
@@ -747,6 +831,8 @@ describe('SessionMcpManager registration and gate', () => {
     expect(h.manager.canUseMcpServer('injected')).toBe(true);
   });
 
+  // 【補足】lazy モードで、プールへの登録が終わるまでは遅延用メタツール（mcp_list 等）を登録せず、
+  // initialize() も完了しないことを確認（不完全なツール一覧を LLM に見せないため）。
   it('does not assemble the tool registry before the pool reports servers', async () => {
     const h = createHarness({
       lazy: true,
@@ -766,6 +852,7 @@ describe('SessionMcpManager registration and gate', () => {
     await initialization;
   });
 
+  // 【補足】restart() は有効な全サーバーを再接続する（非対話なので第 2 引数は false）。
   it('reconnects every active server on restart', async () => {
     const h = createHarness({ servers: { docs: stdio('project') } });
     await h.manager.initialize();
@@ -783,6 +870,11 @@ describe('SessionMcpManager registration and gate', () => {
 
     // Approval registers the same server as a session-owned copy on top of the
     // configured entry, so both keys are active until the next reload.
+    //
+    // 日本語
+    // 承認（approval）すると、同じサーバーが設定済みのエントリに加えてセッション所有のコピーとして登録されるので、
+    // 次の再読み込みまでは両方のキーが有効になる。
+    // 【補足】その状態でも restart() は同じ名前のサーバーを 1 回だけ（設定済みのキーで）再接続することを確認している。
     await h.manager.maybeDiscoverMcpServer('docs', stdio('project'));
     expect(h.manager.serverNameToServerKey('docs')!.source).toBe(
       'session:sess-1',
@@ -795,6 +887,8 @@ describe('SessionMcpManager registration and gate', () => {
     expect(reconnectCalls[0]?.[0]).toEqual(configuredKey);
   });
 
+  // 【補足】サーバーが認証待ち（AUTH_REQUIRED）になると、遅延カタログに 'authenticate' という疑似ツールが現れ、
+  // LLM がそれを呼んで認証を始められる。接続済みになると消える。
   it('publishes and clears an auth pseudo-tool through the lazy catalog', async () => {
     const h = createHarness({
       lazy: true,
@@ -814,6 +908,7 @@ describe('SessionMcpManager registration and gate', () => {
     expect(h.manager.getLazyDiscoveredMcpTools()).toEqual([]);
   });
 
+  // 【補足】セッション内での無効化はプールから登録解除し、有効化で再び使えるようにする。
   it('disable/enable toggles a server out of and back into the active set', async () => {
     const h = createHarness({ servers: { docs: stdio('project') } });
     await h.manager.initialize();
@@ -828,6 +923,9 @@ describe('SessionMcpManager registration and gate', () => {
   });
 });
 
+// 【補足】プラグインが提供する MCP サーバーのテスト。startPlugin() で登録したサーバーに、
+// どのプラグイン（id・名前・バージョン・パス）由来かという所有者情報が付いていること、
+// 再読み込みでプラグインのサーバーが不必要に再登録されないことを確認する。
 describe('SessionMcpManager plugin servers', () => {
   it('post plugin context retains the loaded version', async () => {
     const h = createHarness();
@@ -882,7 +980,12 @@ describe('SessionMcpManager plugin servers', () => {
   });
 });
 
+// 【補足】プールで検出されたツール・プロンプト・リソースをセッションに公開（publish）する処理のテスト。
+// eager モードはツールを直接 LLM に渡し、lazy（遅延）モードは mcp_list / mcp_get / mcp_call などのメタツール経由で
+// 必要になったときだけツール定義を見せる（多数のツールでコンテキストウィンドウを圧迫しないため）。
 describe('SessionMcpManager catalog publication', () => {
+  // 【補足】全ツール一覧には両方（a, b）が入るが、遅延カタログには alwaysLoad でない 'a' だけが入る
+  // （'b' は常に直接公開されるので遅延対象外）。修飾名（mcp__srv__a）からの逆引きもできる。
   it('aggregates tools from the pool for active servers', async () => {
     const h = createHarness({ servers: { srv: stdio('project') }, lazy: true });
     await h.manager.initialize();
@@ -904,6 +1007,8 @@ describe('SessionMcpManager catalog publication', () => {
     ).toBe('a');
   });
 
+  // 【補足】起動時の診断（「MCP サーバー 2 件中 1 件接続中…」のような表示）に使うスナップショット。
+  // 初期化前は全部 0。初期化後は有効 2 件、検出待ち（getPendingDiscovery が未完了の Promise を返す）1 件、ツール 2 個。
   it('reports active, still-connecting and discovered tool counts for startup diagnostics', async () => {
     const h = createHarness({
       servers: {
@@ -937,6 +1042,9 @@ describe('SessionMcpManager catalog publication', () => {
     });
   });
 
+  // 【補足】遅延カタログのスナップショットには、遅延対象ツールの名前と、サーバーの説明（description）・
+  // サーバーからの利用指示（instructions）を含める。LLM はこれを見て、どのサーバーのツールを使うか判断する。
+  // lazy モードをやめると空になる。
   it('builds the lazy catalog snapshot from deferred tools and server metadata', async () => {
     const h = createHarness({
       lazy: true,
@@ -966,6 +1074,8 @@ describe('SessionMcpManager catalog publication', () => {
     expect(h.manager.getLazyMcpServerSnapshot()).toEqual([]);
   });
 
+  // 【補足】LLM が遅延カタログで見たツール定義と、再接続後のツール定義（説明文）が変わっていたら呼び出しを拒否する。
+  // LLM が古い説明に基づいて引数を組み立てている可能性があるため、確認し直させる。
   it('rejects a lazy invocation when the tool definition changed during recovery', async () => {
     const h = createHarness({
       lazy: true,
@@ -994,6 +1104,7 @@ describe('SessionMcpManager catalog publication', () => {
     ).rejects.toThrow(/changed during recovery/);
   });
 
+  // 【補足】カタログ更新でツールが消えていたら「もう利用できない」として拒否する。
   it('rejects a lazy invocation when a catalog refresh removes its tool', async () => {
     const h = createHarness({
       lazy: true,
@@ -1017,6 +1128,8 @@ describe('SessionMcpManager catalog publication', () => {
     ).rejects.toThrow(/no longer available/);
   });
 
+  // 【補足】プールから tools イベントが来たら、セッションに変更通知（mcpToolListChange）を出すだけで、
+  // ツールレジストリへの直接登録は行わない（ツール一覧の組み立ては通知を受けた側が行う）。
   it('notifies the session when tools change without touching the registry', async () => {
     const h = createHarness({ servers: { srv: stdio('project') } });
     await h.manager.initialize();
@@ -1034,6 +1147,8 @@ describe('SessionMcpManager catalog publication', () => {
     expect(h.toolRegistry.registerTool).not.toHaveBeenCalled();
   });
 
+  // 【補足】prompts / resources イベントで、サーバー別プロンプト一覧とリソース一覧が更新される。
+  // リソースには serverName が付与され、'サーバー名:URI' 形式で検索できる。
   it('publishes prompts and resources on pool events', async () => {
     const h = createHarness({ servers: { srv: stdio('project') } });
     await h.manager.initialize();
@@ -1060,6 +1175,8 @@ describe('SessionMcpManager catalog publication', () => {
     });
   });
 
+  // 【補足】getInjectedMcpTools() は LLM に直接渡すツールの集合。eager では全部、lazy に切り替えると
+  // alwaysLoad のツールだけになり、代わりにメタツールを含める（includeMetaTools: true）。切替時は変更通知も出る。
   it('resolves lazy mode into the injected tool set', async () => {
     const h = createHarness({ servers: { srv: stdio('project') } });
     await h.manager.initialize();
@@ -1086,6 +1203,9 @@ describe('SessionMcpManager catalog publication', () => {
     ).toEqual(['always']);
   });
 
+  // 【補足】elicitation（サーバーがユーザーに入力を求める要求）のハンドラーは、セッション所有の（dynamic）サーバーにだけ渡す。
+  // 共有される設定ファイル由来のサーバーに特定セッションのハンドラーを結び付けると、別セッションの UI に質問が出かねないため【推測】。
+  // ハンドラーが呼ばれたら、サーバー名を付けて elicitationHost に転送されることも確認する。
   it('passes elicitation handlers only for session-owned registrations', async () => {
     const h = createHarness({
       servers: { dyn: stdio('dynamic'), project: stdio('project') },
@@ -1119,6 +1239,7 @@ describe('SessionMcpManager catalog publication', () => {
     expect(h.elicitationHost.complete).toHaveBeenCalledWith('dyn', 'e-1');
   });
 
+  // 【補足】プールは複数セッションで共有されるため、他のセッションのキーのイベントは無視する。
   it('ignores pool events for keys this session does not have active', async () => {
     const h = createHarness({ servers: { srv: stdio('project') } });
     await h.manager.initialize();
@@ -1129,6 +1250,7 @@ describe('SessionMcpManager catalog publication', () => {
   });
 });
 
+// 【補足】サーバー名からキーを解決してプールに処理を委ねること、状態取得、dispose での一括登録解除を確認。
 describe('SessionMcpManager prompt/resource access and status', () => {
   it('routes getPrompt/readResource through the pool by resolved key', async () => {
     const h = createHarness({ servers: { srv: stdio('project') } });
@@ -1166,6 +1288,8 @@ describe('SessionMcpManager prompt/resource access and status', () => {
   });
 });
 
+// 【補足】CodeMode（LLM がコードを書いてツールを呼ぶ実行モード）での遅延公開のテスト。
+// setup() は CodeMode を有効にし、通常ツール 'a' と常時公開ツール 'pinned' を持つサーバーを用意する。
 describe('SessionMcpManager CodeMode deferral', () => {
   async function setup(settings: Record<string, unknown> = {}) {
     const h = createHarness({ servers: { srv: stdio('project') }, lazy: true });
@@ -1187,6 +1311,8 @@ describe('SessionMcpManager CodeMode deferral', () => {
   }
 
   it.each([{}, { mcpDeferThreshold: 0 }, { mcpDeferThreshold: 100 }])(
+    // 【補足】設定（mcpDeferThreshold: 遅延にするツール数のしきい値）に関わらず、CodeMode では通常ツールは遅延カタログへ、
+    // pinned ツールだけが宣言済みツールとして直接公開されることを確認。%j は値を JSON で表示するプレースホルダー。
     'discovers ordinary tools and keeps pinned tools declared with settings %j',
     async (settings) => {
       const h = await setup(settings);
@@ -1197,6 +1323,9 @@ describe('SessionMcpManager CodeMode deferral', () => {
     },
   );
 
+  // 【補足】LLM には遅延ツールの一覧が添付（attachment、リマインダー）として伝えられる。
+  // 初回は全件（addedNames）、その後サーバーが追加されたら差分（追加分 'mcp__late__late'、削除なし）だけを通知する
+  // ことを確認する。毎回全件を送ると無駄にトークンを消費するため。
   it('announces tools on newly discovered servers as a catalog delta', async () => {
     const h = await setup();
     const ctx = createAttachmentContext('/test', 's');
@@ -1233,7 +1362,13 @@ describe('SessionMcpManager CodeMode deferral', () => {
   });
 });
 
+// 【補足】whenDiscovered()（指定サーバーのツール検出完了を待つ）のテスト。
+// 例えば最初のプロンプト送信前に、必要な MCP サーバーの準備を待つ用途で使われる【推測】。
 describe('SessionMcpManager discovery wait', () => {
+  // 【補足】手順:
+  //   1. 存在しないサーバー 'other' を待つ → 即座に完了
+  //   2. 'dev_docs'（正規化名。設定上は 'dev-docs'）を待つ → docs の検出が終わるまで未完了、終われば完了
+  //   3. 全サーバーを待つ → slow の検出が失敗しても例外にせず完了（失敗も「決着」とみなす）
   it('waits only for requested normalized server names, and settles failed discoveries', async () => {
     let finishDocs!: () => void;
     let failSlow!: (reason: Error) => void;
@@ -1272,6 +1407,7 @@ describe('SessionMcpManager discovery wait', () => {
     await initialization;
   });
 
+  // 【補足】プールの準備完了（ready）前・登録完了前の段階でも、待機は完了しない（まだ検出が始まってもいないサーバーも待つ）。
   it('includes servers waiting for startup readiness', async () => {
     let ready!: () => void;
     const h = createHarness({
@@ -1298,6 +1434,8 @@ describe('SessionMcpManager discovery wait', () => {
   });
 });
 
+// 【補足】OAuth 認可をブローカー（McpAuthorizationCoordinator、認可の進行を仲介する調整役）経由で行う場合のテスト。
+// coordinator() は状態（'polling' = 認可待ちポーリング中）を持つ偽の調整役を作る。
 describe('SessionMcpManager brokered authorization', () => {
   function coordinator(overrides: Partial<McpAuthorizationCoordinator> = {}) {
     let state: 'polling' | undefined = 'polling';
@@ -1316,6 +1454,7 @@ describe('SessionMcpManager brokered authorization', () => {
     return { fake, setState: (next: 'polling' | undefined) => (state = next) };
   }
 
+  // 【補足】進行中の認可をキャンセルすると調整役に伝わり、状態は 'cancelled' になる。2 回目のキャンセルは false（対象なし）。
   it('cancels an active authorization and reports it as cancelled', () => {
     const { fake } = coordinator();
     const h = createHarness({ coordinator: fake });
@@ -1327,6 +1466,9 @@ describe('SessionMcpManager brokered authorization', () => {
     expect(h.manager.cancelAuthorization('srv')).toBe(false);
   });
 
+  // 【補足】プールの接続が認証待ちになり「この URL を開いて」というアクション（open_url）を持っている場合、
+  // 状態変化のイベントがこのセッションに届く前でも、prepareMcpAuthorization() がそのアクションを取り込んで返すことを確認。
+  // イベント到着を待たずに、ユーザーへ認可 URL を提示できる。
   it('adopts the current connection action before the status fan-out reaches this session', async () => {
     const action = {
       type: 'open_url' as const,
@@ -1368,6 +1510,8 @@ describe('SessionMcpManager brokered authorization', () => {
     await h.manager.dispose();
   });
 
+  // 【補足】すでにプール側で保留中（parked）の認可アクションがある接続に、再読み込みでセッションが（新たに）関わったとき、
+  // そのアクションを調整役に再登録（replay）する。登録が 1 回だけであることも確認。
   it('replays a parked action when a session attaches to the pool', async () => {
     const action = {
       type: 'open_url' as const,
@@ -1402,6 +1546,8 @@ describe('SessionMcpManager brokered authorization', () => {
     await h.manager.dispose();
   });
 
+  // 【補足】認可タスクが終わると調整役は状態を忘れるが、セッション側は最後の結果（失敗理由・再試行可否）を保持し、
+  // 状態表示で 'failed' を返せることを確認する。
   it('keeps the last authorization outcome for status', async () => {
     const failure = {
       state: 'failed' as const,
@@ -1411,7 +1557,7 @@ describe('SessionMcpManager brokered authorization', () => {
     const { fake, setState } = coordinator();
     (fake as unknown as { authorize: unknown }).authorize = vi.fn(
       async () => {
-        setState(undefined); // the task ends and the coordinator forgets it
+        setState(undefined); // the task ends and the coordinator forgets it （タスクが終わり、調整役はそれを忘れる）
         return failure;
       },
     );
@@ -1425,7 +1571,12 @@ describe('SessionMcpManager brokered authorization', () => {
   });
 });
 
+// 【補足】ホスト（SDK や IDE などの埋め込み先アプリ）主導の OAuth 認可のテスト。
+// CLI が自分でブラウザを開く代わりに、認可 URL をホストに返してホスト側で開いてもらう。
 describe('SessionMcpManager host-driven authorization', () => {
+  // 【補足】OAuth プロバイダーの authenticate() をモックし、ブラウザを開く関数（opener）を呼んだ時点で、
+  // authenticateWithHost() がその URL を「ユーザー操作が必要」として返すことを確認する。
+  // authenticate 自体は終わらない Promise を返し、finally で認可をキャンセルして後片付けする。
   it('returns the auth URL when the provider reaches the opener', async () => {
     const h = createHarness({
       servers: {
@@ -1468,7 +1619,10 @@ describe('SessionMcpManager host-driven authorization', () => {
   });
 });
 
+// 【補足】reloadMcpServers() の並行実行の協調（直列化）のテスト。
+// prepare: 再読み込み前の準備処理（対象サーバー名を返す）、assertCurrent: 途中で状況が変わっていないかの確認。
 describe('session reload coordination', () => {
+  // 【補足】1 回目の再読み込みの登録が終わるまで、2 回目の準備処理（prepare）は始まらない（順番に実行される）。
   it('keeps preparation behind an unfinished connection registration', async () => {
     const h = createHarness({ servers: { docs: stdio('project') }, waitForRegistration: true });
     const entered: string[] = [];
@@ -1482,12 +1636,15 @@ describe('session reload coordination', () => {
     expect(entered).toEqual(['first', 'second']);
   });
 
+  // 【補足】準備処理が空の対象を返したら、全体の再読み込みはしない。
   it('skips empty prepared targets without performing a full reload', async () => {
     const h = createHarness({ servers: { docs: stdio('project') } });
     await h.manager.reloadMcpServers({ prepare: async () => [] });
     expect(h.registered).toEqual([]);
   });
 
+  // 【補足】古いサーバーの登録解除を待っている間に状況が変わった（assertCurrent が例外を投げる）場合、
+  // 新しいサーバーは登録せずに中止する。その後、状況が正常に戻れば次の再読み込みは成功する（ロックが残らない）。
   it('stops obsolete registrations after awaiting removal and allows the next reload', async () => {
     const h = createHarness({ servers: { docs: stdio('project') } });
     await h.manager.initialize();
@@ -1504,6 +1661,12 @@ describe('session reload coordination', () => {
   });
 });
 
+// 【補足】アカウント切替（org-user1 → org-user2）のシナリオ。本物の Config を使った結合寄りのテスト。
+// 手順:
+//   1. user1 として管理サーバー a（元名 docs）と b（元名 search）を読み込む。通常設定にも 'search' があるが管理側が優先
+//   2. 世代（generation）を user2 に変え、a だけを対象に再読み込み（targeted refresh）
+//   3. 対象外の b も含め、user1 の古い接続はすべて登録解除される（他人の認証で接続し続けないため）
+//   4. a は user2 の所有として再登録され、b が無くなったので通常設定の 'search' が復活する
 it('a targeted refresh after account switch releases all old enterprise connections and restores ordinary names', async () => {
   const h = createHarness();
   const a: ManagedMcpResource = { id: 'a', name: 'enterprise_a', sourceId: 'org-user1-a', originalName: 'docs', displayName: 'Docs', config: { command: 'a' }, userVisible: true, userCanDisable: true, disabled: false };
@@ -1515,6 +1678,7 @@ it('a targeted refresh after account switch releases all old enterprise connecti
     setSkillEnabled: async () => {}, setMcpServerEnabled: async () => {},
   }, mcpServers: { search: { command: 'ordinary-search' } } });
   // Bind the real Config and session manager; only transport registration uses the harness.
+  // 本物の Config とセッションマネージャーを結び付ける。トランスポートの登録だけハーネス（偽プール）を使う。
   Reflect.set(config, 'mcpClientManager', h.manager);
   h.context.getMcpServers = () => config.getMcpServers();
   h.context.getManagedMcpServer = (name) => config.getManagedMcpServer(name);
@@ -1536,6 +1700,8 @@ it('a targeted refresh after account switch releases all old enterprise connecti
 });
 
 
+// 【補足】ホスト主導の OAuth 認可が進行中に、無効化（クリア・サーバー取り下げ・アカウント変更・ポリシー変更）が起きた場合のテスト。
+// 古い認可の結果（トークンや URL）が後から反映されてしまう競合状態（race condition）を防ぐことが目的。
 describe('host OAuth invalidation', () => {
   const config = {
     url: 'https://mcp.example.test/mcp',
@@ -1543,6 +1709,13 @@ describe('host OAuth invalidation', () => {
   };
 
   it.each([false, true])(
+    // 【補足】手順:
+    //   1. 認可を開始し、コールバック（認可コード）を送る。プロバイダーはトークン交換の途中で止まっている
+    //   2. （withdrawn=true なら設定からサーバーを削除して再読み込み）
+    //   3. clearAuthorization() で認可情報を消す。サーバー設定に紐付いた保存先から 1 回だけ削除され、
+    //      名前だけで削除する方法（deleteCredentialsByServerName）は使われない
+    //   4. 交換を完了させても、トークンは確定（commit）されず 'Authorization ended' で拒否される
+    // beforeTokenCommit はトークン保存直前に呼ばれるフックで、無効化済みなら保存を止める役目。
     'clear invalidates a first authorization during exchange (withdrawn=%s)',
     async (withdrawn) => {
       const h = createHarness({ servers: { srv: config } });
@@ -1600,6 +1773,9 @@ describe('host OAuth invalidation', () => {
   );
 
   it.each(['withdrawal', 'identity', 'policy'] as const)(
+    // 【補足】認可 URL を得る前に、サーバーの取り下げ（withdrawal）・アカウント世代の変更（identity）・
+    // ポリシーによる拒否（policy）のいずれかが起きたら、古い認可 URL をホストに渡さず 'Authorization ended' で終わる。
+    // 別ユーザーや禁止されたサーバーの認可画面をユーザーに見せてしまうのを防ぐ。
     'does not publish a URL after %s during discovery',
     async (reason) => {
       let allowed = true;

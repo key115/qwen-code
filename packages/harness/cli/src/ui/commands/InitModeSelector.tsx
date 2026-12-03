@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /init コマンドで、プロジェクト用コンテキストファイル
+// （QWEN.md など。名前は contextFileName で渡される）の作り方を選ばせるダイアログ。
+// commands/initCommand.ts から表示され、選んだモードが onSelect に渡される。
+//   - quick: 質問せずにコードベースを自動解析してファイルを生成
+//   - interactive: ユーザーへのインタビュー形式で設定し、スキルやフックも任意で追加
 import { Box, Text } from 'ink';
 import type React from 'react';
 import type { InitMode } from '@qwen-code/core';
@@ -43,6 +48,7 @@ export const InitModeSelector: React.FC<InitModeSelectorProps> = ({
     },
   ];
 
+  // 【補足】タブなしの共通ダイアログ枠（BaseTabDialog）の中にラジオボタンを置く。
   return (
     <BaseTabDialog
       title="Init"

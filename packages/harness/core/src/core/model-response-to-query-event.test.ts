@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: model-response-to-query-event.ts を検証するテスト。
+// 対象の convertModelResponse() は、Provider が返すモデルのストリーミング応答（ModelStreamResponse）を、
+// エージェントループ用のイベント（stream_event = 生のストリーム原語 / assistant_block = 完成したブロック 1 つ分）に変換する。
+// 同時に delivery（どこまで利用者に渡したかの記録）を付け、通信断や取消のときに
+// getDeliveredModelMessage() / getUndeliveredModelTools() で「見せた分だけ」を復元できるようにしている。
+// 本番での呼び出し元: ./model-request-execution.ts の streamProviderRequest()。
+// テスト名（it の文字列）は中国語なので、各テストの直前に日本語訳と検証の意図を書いている。
+// 用語: 「原語（primitive）」= message_start / content_block_start / delta / stop など 6 種類の生イベント、
+// 「完成ブロック」= content_block_complete から作る assistant_block イベント、
+// 「残欠（partial）」= 途中で切れたときに response.partial が返す未完成の結果。
 import { describe, expect, it, vi } from 'vitest';
 import {
   convertModelResponse,
@@ -32,6 +42,12 @@ import { UNPARSED_TOOL_INPUT } from '../protocol/provider/tool-input.js';
 import { projectModelStreamEventForSdk } from '../engine/headless-projection.js';
 import { MessageStream } from '@anthropic-ai/sdk/lib/MessageStream';
 
+// 【補足】以下はテスト用のストリームイベントを組み立てるヘルパー群:
+// - start: message_start（応答の開始。usage を任意で含める）
+// - terminal: message_delta（停止理由と使用量）＋ message_stop の 2 イベント
+// - text: index 番目のテキストブロックの start / delta / stop の 3 イベント
+// - tool: index 番目のツール呼び出しブロック（引数 JSON は input_json_delta で流れる）の 3 イベント
+// `.slice(0, 2)` で stop を除くと「閉じていないブロック（開いたままのブロック）」を再現できる。
 const start = (usage?: ModelStreamUsage): ModelStreamEvent => ({
   type: 'message_start',
   message: {
@@ -84,6 +100,8 @@ const tool = (index = 0, json = '{"path":"a.ts"}'): ModelStreamEvent[] => [
   { type: 'content_block_stop', index },
 ];
 
+// 【補足】responseFrom: イベント配列を順に流し、最後に任意で error を投げる ModelStreamResponse を作る。
+// `yield*` は別のイテラブルの要素をすべて順に yield する構文。cancel は呼び出し回数を検査できるモック。
 function responseFrom(
   events: ModelStreamEvent[],
   error?: unknown,
@@ -98,6 +116,8 @@ function responseFrom(
   );
 }
 
+// 【補足】collect: convertModelResponse() のジェネレーターを最後まで回し、途中のイベント列と最終結果を返すヘルパー。
+// gen.next() が done: true を返したときの value が最終結果（ModelMessage）。
 async function collect(response: ModelStreamResponse, signal?: AbortSignal) {
   const gen = convertModelResponse({
     response,
@@ -118,6 +138,9 @@ async function collect(response: ModelStreamResponse, signal?: AbortSignal) {
   }
 }
 
+// 【補足】deferred: 外部から resolve / reject できる Promise を作るヘルパー。
+// 非同期処理の進行をテスト側から細かく制御する（「ここで待たせる」「ここで完了させる」）ために使う。
+// `let resolve!:` の `!` は「後で必ず代入される」と型検査器に伝える明確な代入アサーション（definite assignment assertion）。
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -128,6 +151,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+// 【補足】modelResult: 正常完了時の最終メッセージの見本。
 const modelResult = (): ModelMessage => ({
   messageId: 'message-1',
   model: 'test-model',
@@ -135,6 +159,9 @@ const modelResult = (): ModelMessage => ({
   stopReason: 'end_turn',
 });
 
+// 【補足】dualResponse: events（イベント列）と completed（最終結果の Promise）を個別に指定できる応答を作る。
+// 本物の応答では両者は連動しているが、テストでは「イベントは正常に終わったが completed は失敗」などの
+// ずれた状況を作るために分けている（「双通道」= この 2 本の経路のこと）。
 function dualResponse(
   events: ModelStreamResponse['events'],
   completed: Promise<ModelMessage>,
@@ -152,11 +179,14 @@ function dualResponse(
   };
 }
 
+// 【補足】items: 配列を非同期イテラブルに変換するヘルパー。
 async function* items<T>(values: T[]) {
   yield* values;
 }
 
 describe('convertModelResponse', () => {
+  // 【補足】訳: 「最終値と完成ブロックはどちらも標準のモデル型を保ち、QueryEvent が旧来のメッセージ外殻（content / stop_reason 等）を作らない」。
+  // 最終結果が completed の blocks と同一オブジェクトであること、使用量が開始・終了のイベントから組み立てられることも確認する。
   it('终值与完成块均保持标准模型类型，QueryEvent 不生成旧消息外壳', async () => {
     const response = responseFrom([
       start({ inputTokens: 12 }),
@@ -184,6 +214,8 @@ describe('convertModelResponse', () => {
     });
   });
 
+  // 【補足】訳: 「6 種類の原語と完成ブロックを変換し、index・メッセージ外殻、および『完成ブロックが先、stop が後』の順序を保つ」。
+  // assistant_block が content_block_stop の直前に来るので、下流は stop を受けた時点でブロックの完成形を持っている。
   it('转换六类原语和完整块，保持 index、消息外壳及先块后 stop 的时序', async () => {
     const { events, message } = await collect(
       responseFrom([start(), ...text(7), ...terminal()]),
@@ -223,6 +255,7 @@ describe('convertModelResponse', () => {
     });
   });
 
+  // 【補足】訳: 「content_block_complete の内容をそのまま使い、正常経路では本文を delta から組み立て直さない」。
   it('直接使用 complete 内容，不在正常路径重建正文', async () => {
     const result = modelResult();
     const response = dualResponse(
@@ -250,6 +283,8 @@ describe('convertModelResponse', () => {
     ]);
   });
 
+  // 【補足】訳: 「usage はフィールド単位で更新し、開始時の使用量・0 の値・キャッシュ値・reasoning 拡張を保持する」。
+  // 例: 終了時に cacheReadInputTokens: 0 が来たら 20 を 0 で上書きし、来なかった cacheCreationInputTokens は 9 のまま残る。
   it('按字段更新 usage，保留开始用量、零值、缓存可用性和 reasoning 扩展', async () => {
     const { events, message } = await collect(
       responseFrom([
@@ -287,6 +322,7 @@ describe('convertModelResponse', () => {
     });
   });
 
+  // 【補足】訳: 「報告されなかったキャッシュ数は未設定のままにし、ブロックイベントに既定の使用量を捏造しない」。
   it('未上报的缓存计数保持缺省，块事件不补造默认用量', async () => {
     const { events, message } = await collect(
       responseFrom([start(), ...text(), ...terminal()]),
@@ -300,6 +336,7 @@ describe('convertModelResponse', () => {
     expect(message.usage).not.toHaveProperty('server_tool_use');
   });
 
+  // 【補足】訳: 「後から明示的に報告された input/output の 0 は古い値を上書きする。フレームごとの加算はしない」。
   it('后续明确上报的 input/output 零值覆盖旧值，不按帧相加', async () => {
     const { message } = await collect(
       responseFrom([
@@ -314,6 +351,9 @@ describe('convertModelResponse', () => {
     });
   });
 
+  // 【補足】訳: 「思考（thinking）のメタデータ（reasoning）が原語・ブロック完成・ターン全体の履歴に入り、
+  // 次のリクエストへ送り返すときにも失われず、可変オブジェクトを共有しない」。
+  // 下流で reasoning の中身を書き換えても上流の元データが変わらないことを、defineProperty で書き換えて確認している。
   it('思考元数据进入原语、块完成及整轮历史，回传时不丢失或共享可变对象', async () => {
     const reasoning = Object.freeze({
       id: 'rs-history',
@@ -388,6 +428,8 @@ describe('convertModelResponse', () => {
     expect((await response.completed).blocks[0]).toMatchObject({ reasoning });
   });
 
+  // 【補足】訳: 「thinking の署名（signature）と redacted_thinking の暗号文を保持し、署名が無い場合に捏造しない」。
+  // 署名は次のリクエストで思考ブロックを送り返すときに Provider 側で検証されるため、欠落・改変すると失敗する。
   it('保留 thinking 签名及 redacted 密文，缺省签名不补造', async () => {
     const events: ModelStreamEvent[] = [
       start(),
@@ -433,6 +475,8 @@ describe('convertModelResponse', () => {
     ).toMatchObject({ message: { blocks: [{ data: 'opaque+/=密文' }] } });
   });
 
+  // 【補足】訳: 「正しいツール引数 %s を変換する」。不完全な '{"path":"a.ts"'（閉じ括弧欠け）は修復され、
+  // 空文字は {} として扱われることを確認する（停止理由が tool_use の場合）。
   it.each(['{"path":"a.ts"}', '{"path":"a.ts"', ''])(
     '转换合法工具参数 %s',
     async (json) => {
@@ -448,6 +492,8 @@ describe('convertModelResponse', () => {
     },
   );
 
+  // 【補足】訳: 「修復後の完成イベントも対応する stop より前に来て、最終結果とツール配送が一致する」。
+  // ストリームに流れた引数の断片をつなげると正しい JSON になることも確認する（原語の側も修復済みになる）。
   it('修复后的完成事件仍先于对应 stop，最终结果与工具交付一致', async () => {
     const response = responseFrom([
       start(),
@@ -482,6 +528,9 @@ describe('convertModelResponse', () => {
     expect(JSON.parse(streamedInput)).toEqual({ path: 'a.ts' });
   });
 
+  // 【補足】訳: 「前のツールを修復した後も、後続の %s の配送順序と SDK のブロックコールバックの順序を保つ」。
+  // 修復のためにブロックを一時的に保留（暫存）しても、出力される原語を Anthropic SDK の MessageStream に
+  // 流し直したとき、contentBlock コールバックが元の順序で呼ばれることを確認している。
   it.each(['tool', 'text'] as const)(
     '修复前置工具后保持后续 %s 的交付顺序和 SDK 块回调',
     async (following) => {
@@ -538,6 +587,7 @@ describe('convertModelResponse', () => {
     },
   );
 
+  // 【補足】訳: 「修復待ちの複数ツールと正しいツールを、元のブロックが閉じた順に配送する」。
   it('多个待修复工具与合法工具按原始关块顺序交付', async () => {
     const { events, message } = await collect(
       responseFrom([
@@ -560,6 +610,8 @@ describe('convertModelResponse', () => {
     ]);
   });
 
+  // 【補足】訳: 「%s では引数を修復せず、後続の正しいツールも先回りして配送しない」。
+  // 停止理由がツール呼び出し（tool_use）でなければ修復は行わず、元の壊れた JSON を inputJson として残す。
   it.each(['end_turn', 'refusal'] as const)(
     '%s 不修复参数，也不让后续合法工具提前交付',
     async (stopReason) => {
@@ -581,6 +633,9 @@ describe('convertModelResponse', () => {
     },
   );
 
+  // 【補足】訳: 「max_tokens では未完成のツールを捨てて、後続の閉じたツールは残す。誤解を招く abandoned_blocks は出さない」。
+  // 捨てたツールは abandonedToolCalls に記録され、query-recovery.ts の回復プロンプト（「途中で切れたツール」の一覧）で使われる。
+  // 後続に有効なブロックが残っている場合は message_stop に abandoned_blocks を付けない。
   it('max_tokens 丢弃未完成工具并保留后续已闭合工具，不输出误导性的 abandoned_blocks', async () => {
     const raw = '{"path":"a.ts"';
     const { events, message } = await collect(
@@ -620,6 +675,9 @@ describe('convertModelResponse', () => {
     expect(stopEvent).not.toHaveProperty('abandoned_blocks');
   });
 
+  // 【補足】訳: 「修復待ちのツールしか無い状態で max_tokens になった場合は、そのツールの stop を捨て、
+  // message_delta と message_stop は通常どおり流す」。この場合だけ message_stop に abandoned_blocks
+  // （どのメッセージの何番目以降のブロックを捨てたか）を付けて、SDK 側に知らせる。
   it('仅有待修复工具遇 max_tokens 时丢弃该工具 stop 并正常放行 message_delta 与 message_stop', async () => {
     const { events, message } = await collect(
       responseFrom([
@@ -665,6 +723,10 @@ describe('convertModelResponse', () => {
     });
   });
 
+  // 【補足】訳: 「Chat Completions（OpenAI 互換 API）の終了理由 %s では、ツール呼び出しで終わったと明確な場合だけ修復する」。
+  // - tool_calls: 修復する / length（長さ上限）: ツールを捨てて abandonedToolCalls に記録
+  // - content_filter: 修復せず、「解析できなかった入力」（UNPARSED_TOOL_INPUT）として配送
+  // - null（終了理由なし）: ストリームが正しく終わっていないのでプロトコルエラー
   it.each(['tool_calls', 'length', 'content_filter', null] as const)(
     'Chat Completions 的 %s 结束原因仅在明确工具终态时修复',
     async (finishReason) => {
@@ -730,6 +792,8 @@ describe('convertModelResponse', () => {
     },
   );
 
+  // 【補足】訳: 「修復のために保留している最中に取消（abort）されたら、元の断片を残し、ツール呼び出しは配送しない」。
+  // 保留中のツールを実行可能な形で渡してしまうと、ユーザーが止めたのにツールが実行される恐れがあるため。
   it('取消暂存修复时保留原始残片，不交付工具调用', async () => {
     let release!: () => void;
     let ready!: () => void;
@@ -777,6 +841,8 @@ describe('convertModelResponse', () => {
     });
   });
 
+  // 【補足】訳: 「%s（ストリーム終端 / ネットワーク断）で正常な終了前に終わった場合、括弧を補えば直るツール呼び出しも配送しない」。
+  // 未配送のツールは getUndeliveredModelTools() で（id・名前・引数長のみ）取得できる。
   it.each(['eof', 'network'] as const)(
     '%s 在正常终态前结束时不交付可补括号的工具调用',
     async (failure) => {
@@ -821,6 +887,9 @@ describe('convertModelResponse', () => {
     },
   );
 
+  // 【補足】訳: 「不正なツール引数 %s は失敗の証拠を残し、黙って空オブジェクトに置き換えない」。
+  // 配送される input には UNPARSED_TOOL_INPUT キーで理由（json_parse / object_required）・元の文字列・長さが入る。
+  // ツール実行側がそれを見て、モデルに「引数が壊れている」と伝えられるようにするため。
   it.each([
     ['{"path":', 'json_parse'],
     ['[]', 'object_required'],
@@ -839,6 +908,7 @@ describe('convertModelResponse', () => {
     ).toMatchObject({ message: { blocks: [{ input: expected }] } });
   });
 
+  // 【補足】訳: 「通信断の前に届いたイベントは先に配送し、その後で推論のエラー（ModelInferenceError）をそのまま投げる。中断結果は返さない」。
   it('先交付断流前的事件，再原样抛出推理契约错误，不返回中断结果', async () => {
     const error = new ModelInferenceError('断流', {
       kind: 'network',
@@ -869,6 +939,7 @@ describe('convertModelResponse', () => {
     });
   });
 
+  // 【補足】訳: 「events が正常に尽きた後でも、completed の拒否（reject）はそのまま上へ投げる」。cancel も同じエラーで呼ばれる。
   it('events 正常耗尽后，completed 的拒绝仍原样向上抛出', async () => {
     const error = new Error('完成失败');
     const response = dualResponse(items([start()]), Promise.reject(error));
@@ -876,6 +947,8 @@ describe('convertModelResponse', () => {
     expect(response.cancel).toHaveBeenCalledWith(error);
   });
 
+  // 【補足】訳: 「completed を待ってから変換済みのメッセージをそのまま返し、outcome のような包みは付けない」。
+  // completed が解決するまでは結果が返らない（finished が false のまま）ことも確認する。
   it('等待 completed 后直接返回转换后的消息，不包装 outcome', async () => {
     const done = deferred<ModelMessage>();
     const response = dualResponse(items([]), done.promise);
@@ -897,6 +970,8 @@ describe('convertModelResponse', () => {
     expect(response.cancel).not.toHaveBeenCalled();
   });
 
+  // 【補足】訳: 「%s は停止理由を写すだけで、ツールの扱いや空回答の扱いはここでは決めない」。
+  // そうした判断は上位のループ（agent-loop 側）の責務で、変換層は事実をそのまま渡す。
   it.each(['end_turn', 'tool_use', 'refusal', 'max_tokens'] as const)(
     '%s 仅映射停止原因，不决定工具或空回答策略',
     async (reason) => {
@@ -910,6 +985,7 @@ describe('convertModelResponse', () => {
     },
   );
 
+  // 【補足】訳: 「thinking だけの結果も通常どおり写し、『意味的に空の回答』かどうかは判定しない」。
   it('仅有 thinking 的结果照常映射，不判定语义空回答', async () => {
     const { message } = await collect(
       dualResponse(
@@ -925,12 +1001,14 @@ describe('convertModelResponse', () => {
     ]);
   });
 
+  // 【補足】訳: 「変換層ではストリームの終了状態を検証せず、欠けている停止理由は未設定のままにする」。
   it('不在映射层校验流终态，缺失的停止原因保持缺省', async () => {
     const { message } = await collect(responseFrom([start(), ...tool()]));
     expect(message.stopReason).toBeUndefined();
     expect(message.blocks[0].type).toBe('tool_use');
   });
 
+  // 【補足】訳: 「message_complete は追加で yield せず、最終的な本文は completed の結果を正とする」。
   it('message_complete 不额外 yield，最终正文以 completed 的结果为准', async () => {
     const response = dualResponse(
       items([
@@ -949,6 +1027,8 @@ describe('convertModelResponse', () => {
     ]);
   });
 
+  // 【補足】訳: 「下位の cancel がイベントのイテレーターを閉じなくても、abort で保留中の next() を解除できる」。
+  // next() が永遠に解決しない状況を作り、abort で即座に抜けること、cancel と return（イテレーターを閉じる）が呼ばれることを確認する。
   it('abort 能解除 pending next，即使底层 cancel 不关闭事件迭代器', async () => {
     const controller = new AbortController();
     const pending = deferred<IteratorResult<ModelStreamEvent>>();
@@ -975,6 +1055,7 @@ describe('convertModelResponse', () => {
     pending.resolve({ done: true, value: undefined });
   });
 
+  // 【補足】訳: 「completed を待っている間でも取消でき、取消の例外はそのまま上へ投げる」。
   it('等待 completed 时也能取消，取消异常原样向上抛出', async () => {
     const controller = new AbortController();
     const done = deferred<ModelMessage>();
@@ -993,6 +1074,7 @@ describe('convertModelResponse', () => {
     expect(response.cancel).toHaveBeenCalledExactlyOnceWith(error);
   });
 
+  // 【補足】訳: 「すでに取消済みのシグナルならストリームを一切読まず、それでも cancel は呼ぶ」。
   it('已取消信号不消费流，仍调用 cancel', async () => {
     const controller = new AbortController();
     controller.abort();
@@ -1008,6 +1090,8 @@ describe('convertModelResponse', () => {
     expect(response.cancel).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】訳: 「利用側が途中で return（ジェネレーターを早期終了）したら、応答を取り消してイテレーターも閉じる」。
+  // 閉じ忘れると、裏で HTTP ストリームが読まれ続けるなどリソースが漏れる。
   it('消费者提前 return 会取消响应并关闭迭代器', async () => {
     const source = items([start()]);
     const close = vi.spyOn(source, 'return');
@@ -1022,6 +1106,7 @@ describe('convertModelResponse', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】訳: 「後片付けの失敗で元のエラーを上書きしない（後片付けの失敗が非同期か：%s）」。
   it.each([false, true])(
     '清理失败不覆盖原始错误（异步：%s）',
     async (asyncFailure) => {
@@ -1036,6 +1121,8 @@ describe('convertModelResponse', () => {
     },
   );
 
+  // 【補足】訳: 「下流が単一ブロックのメッセージを書き換えても、上流のデータや最終結果に影響しない」。
+  // assistant_block のメッセージはコピーして渡しているため、ツール入力を書き換えても最終結果は元のまま。
   it('下游修改单块消息不影响上游数据或最终结果', async () => {
     const gen = convertModelResponse({
       response: responseFrom([start(), ...tool(), ...terminal('tool_use')]),
@@ -1056,6 +1143,7 @@ describe('convertModelResponse', () => {
     }
   });
 
+  // 【補足】訳: 「完成ブロックを入力どおり 1 件ずつ写し、変換層ではツールの重複排除をしない」。
   it('按输入逐条映射完整块，不在转换层做工具去重', async () => {
     const block: ModelContentBlock = {
       type: 'tool_use',
@@ -1079,6 +1167,7 @@ describe('convertModelResponse', () => {
     ).toEqual([0, 1]);
   });
 
+  // 【補足】訳: 「後から来た usage のフィールドが undefined でも、すでに報告された値を消さない」。
   it('后续 undefined usage 字段不擦除已经上报的值', async () => {
     const { message } = await collect(
       responseFrom([
@@ -1094,6 +1183,8 @@ describe('convertModelResponse', () => {
     });
   });
 
+  // 【補足】訳: 「終了後は取消のリスナーを外し、完了済みの応答を取り消さない」。
+  // removeEventListener を忘れると、後で abort されたときに無関係な cancel が走り、リスナーも溜まり続ける。
   it('结束后移除取消监听，不再取消已完成响应', async () => {
     const controller = new AbortController();
     const remove = vi.spyOn(controller.signal, 'removeEventListener');
@@ -1105,7 +1196,12 @@ describe('convertModelResponse', () => {
   });
 });
 
+// 【補足】describe の訳: 「ModelStreamResponse の終了時の未完成結果（partial）と配送の投影（delivery projection）」。
+// ここでは response.partial（途中で切れたときの結果）と、getDeliveredModelMessage() で
+// 「実際に利用者へ渡した分だけ」を取り出す仕組みを検証する。
 describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
+  // 【補足】訳: 「partial は 4 種類の未完成の内容（テキスト・ツール・thinking・redacted_thinking）と、受信済みのメッセージ情報を保持し、
+  // 未完成用のイベント（*_partial）は生成しない」。閉じたブロックは blocks に、開いたままのブロックは openBlocks（Map）に入る。
   it('partial 保留四类残缺内容与已收到的消息元信息，不产生残缺事件', async () => {
     const error = new ModelInferenceError('断流', {
       kind: 'network',
@@ -1199,6 +1295,8 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
       eventTypes.filter((type) => type === 'content_block_complete'),
     ).toHaveLength(1);
   });
+  // 【補足】訳: 「partial はストリームが終わるまで pending のままで、正常終了後は独立した完成ブロックのスナップショットを返す」。
+  // partial の blocks を書き換えても completed の blocks には影響しない（別オブジェクト）ことも確認する。
   it('partial 在流结束前保持 pending，正常结束后提供独立完整块快照', async () => {
     const ready = deferred<void>();
     const finish = deferred<void>();
@@ -1233,6 +1331,7 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     expect(resolved).toHaveBeenCalledOnce();
   });
 
+  // 【補足】訳: 「出力の開始前に失敗しても partial は空の未完成結果で resolve し、エラーは events と completed の 2 経路だけで伝える」。
   it('开始前失败仍 resolve 空残缺结果，错误仅由双通道传播', async () => {
     const error = new ModelInferenceError('连接失败', {
       kind: 'network',
@@ -1247,6 +1346,8 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
       openBlocks: new Map(),
     });
   });
+  // 【補足】訳: 「閉じていないブロックは completed の成功結果にしない（message_stop を受け取ったか：%s）」。
+  // 開いたブロックがあるのに成功扱いにすると、途中で切れた本文が完成品として扱われてしまうため、protocol エラーにする。
   it.each([false, true])(
     '未闭合块不能成为 completed 成功结果（收到 message_stop：%s）',
     async (messageStopped) => {
@@ -1271,6 +1372,7 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     },
   );
 
+  // 【補足】訳: 「通信断なら 2 経路（events と completed）とも reject し、partial は完成ブロックと標準形式の未完成ブロックの両方を提供する」。
   it('断流拒绝双通道，partial 同时提供完整块与标准残缺块', async () => {
     const error = new ModelInferenceError('断流', {
       kind: 'network',
@@ -1317,6 +1419,7 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     expect(await iterator.next()).toEqual({ done: true, value: undefined });
   });
 
+  // 【補足】訳: 「取消時は未完成の結果で resolve し、遅れて届いたイベントは結果を変えず、取消を重ねても後片付けは 1 回だけ」。
   it('取消时 resolve 残缺结果，迟到事件不改变结果，重复取消不重复清理', async () => {
     const ready = deferred<void>();
     const late = deferred<void>();
@@ -1369,6 +1472,10 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     expect(cancel).toHaveBeenCalledExactlyOnceWith(error);
   });
 
+  // 【補足】訳: 「通信断時の投影は完成ブロックと開いたままの本文を残すが、開いたままのツールは JSON が正しくても実行可能にしない」。
+  // テキストは途中まででも利用者に見せた事実があるので残す。一方ツールは完成していない以上、実行すると危険なので
+  // 未配送ツール（getUndeliveredModelTools）として報告するだけにする。
+  // 下の `/* 消费到断流。 */` は「通信断まで読み進める」の意味。
   it('断流投影保留完成块与开放正文，开放工具即使 JSON 合法也不可执行', async () => {
     const error = new ModelInferenceError('断流', {
       kind: 'network',
@@ -1443,6 +1550,8 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     expect([...(await response.partial).openBlocks.keys()]).toEqual([7, 9, 10]);
   });
 
+  // 【補足】訳: 「上流がすでに全部読み終わっていても取消した場合、利用側が実際に読んだテキストの先頭部分とメッセージのメタデータだけを残す」。
+  // 生の partial（rawPartial）には全文や停止理由が入っているが、配送の投影では「見せた分（'前缀'）」だけになる。
   it('上游已读完时取消，只保留消费者读到的文本前缀与消息元数据', async () => {
     const response = responseFrom([
       start({ inputTokens: 10 }),
@@ -1491,6 +1600,7 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     });
   });
 
+  // 【補足】訳: 「上流では本文が閉じたがその後に通信断した場合、取消時には partial の完成ブロックから表示済みの先頭部分を取り出す」。
   it('上游已闭合正文但随后断流，取消从 partial 完整块取回已展示前缀', async () => {
     const error = new ModelInferenceError('断流', {
       kind: 'network',
@@ -1528,6 +1638,7 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     expect(getUndeliveredModelTools(delivery)).toEqual([]);
   });
 
+  // 【補足】訳: 「開いたままの本文を表示した状態で取消すると、保留中の next() を解除でき、下位のストリームの終了を待たない」。
   it('已展示开放正文时取消能解除 pending next，不等待底层源流结束', async () => {
     const ready = deferred<void>();
     const late = deferred<void>();
@@ -1571,6 +1682,7 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     }
   });
 
+  // 【補足】訳: 「上流ではツールが閉じていても、完成ブロックとしてまだ配送していなければ、取消によって実行可能な呼び出しにはならない」。
   it('上游工具已闭合但尚未交付完整块时，取消不会把它变成可执行调用', async () => {
     const response = responseFrom([
       start(),
@@ -1606,6 +1718,7 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     ]);
   });
 
+  // 【補足】訳: 「完成ブロックを配送済みで、原語の stop をまだ読んでいない場合でも、同じブロックを重複して残さない」。
   it('完整块已交付但原语 stop 尚未消费时，不重复保留同一块', async () => {
     const response = responseFrom([
       start(),
@@ -1630,6 +1743,9 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     expect(getUndeliveredModelTools(delivery)).toEqual([]);
   });
 
+  // 【補足】訳: 「本文は response.partial の標準的な未完成ブロックからだけ取り、読んだ記録から delta をつなぎ直すことはしない」。
+  // delivery には文字数（textLengths）だけを記録し、本文の実体は partial を正とする。
+  // 下の `/* 消费到失败。 */` は「失敗まで読み進める」の意味。
   it('正文只来自 response.partial 的标准残缺块，不使用消费记录重新拼接 delta', async () => {
     const error = new Error('断流');
     const response = dualResponse(
@@ -1665,6 +1781,8 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
     expect(delivery.textLengths.get(2)).toBe(4);
   });
 
+  // 【補足】訳: 「配送済みの完成ブロックの本文は partial からだけ取り、配送記録には index だけを残す」。
+  // 下の `/* 消费到完成拒绝。 */` は「completed の拒否まで読み進める」の意味。
   it('已交付完整块的正文只取自 partial，交付记录仅保留 index', async () => {
     const error = new Error('断流');
     const response = {
@@ -1708,7 +1826,11 @@ describe('ModelStreamResponse 终态残缺结果与交付投影', () => {
   });
 });
 
+// 【補足】describe の訳: 「Provider が複数回試行（リトライ）した場合の投影の境界」。
 describe('Provider 多次尝试的投影边界', () => {
+  // 【補足】訳: 「リトライ後の message_start で、古い delivery（配送記録）と usage をクリアする」。
+  // Provider 内部で再試行すると 1 つの応答の中に message_start が 2 回現れる。1 回目の試行の
+  // ブロックや使用量が最終結果に混ざらないことを確認する。
   it('重试后的 message_start 清空旧 delivery 和 usage', async () => {
     const final: ModelMessage = {
       messageId: 'final', model: 'test-model', stopReason: 'end_turn',

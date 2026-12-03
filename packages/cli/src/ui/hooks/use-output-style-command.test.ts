@@ -15,6 +15,16 @@ import {
 import type { LoadedSettings } from '../../config/settings.js';
 import { useOutputStyleCommand } from './use-output-style-command.js';
 
+// 【補足】このファイルの役割: useOutputStyleCommand（use-output-style-command.ts）の単体テスト。
+// このフックは AppContainer.tsx から使われ、/output-style で開く「出力スタイル選択ダイアログ」を制御する。
+// 出力スタイルは、LLM の応答の書き方（簡潔・解説重視など）をシステムプロンプトで切り替える仕組み。
+// 選択時は (1) 設定 general.outputStyle へ保存、(2) Config に適用、(3) システム指示を再構築
+// （refreshSystemInstruction）、(4) 結果を履歴に表示しセッション記録にも残す。
+// 検証の中心は、スタイル一覧（カタログ）をディスクから非同期に読む処理と、ダイアログの開閉が
+// 競合したときに古い読み込み結果でダイアログが勝手に開き直さないこと（世代ガード）。
+
+// 【補足】カタログ読み込み（loadOutputStyleCatalog）だけをモックに差し替える部分モック。
+// importOriginal で本物のモジュールを取得し、BUILT_IN_OUTPUT_STYLES などはそのまま使う。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -22,6 +32,7 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
 });
 const mockedLoadCatalog = vi.mocked(loadOutputStyleCatalog);
 
+// 【補足】プロジェクトに置かれたユーザー定義スタイルの例。組み込みスタイルと区別するために使う。
 const CUSTOM_STYLE: OutputStyleDefinition = {
   name: 'Reviewer',
   source: 'project',
@@ -39,6 +50,9 @@ describe('useOutputStyleCommand', () => {
   let config: Config;
   let settings: LoadedSettings;
 
+  // 【補足】既定では「組み込みスタイル + CUSTOM_STYLE」のカタログを返す。
+  // Config には、フック（およびシステムプロンプト再構築処理）が参照するメソッドだけをモックで用意する。
+  // getLlmClient().refreshSystemInstruction はスタイル変更をモデルへの指示に反映させる処理。
   beforeEach(() => {
     mockedLoadCatalog.mockReset();
     mockedLoadCatalog.mockResolvedValue([
@@ -72,6 +86,8 @@ describe('useOutputStyleCommand', () => {
     } as unknown as LoadedSettings;
   });
 
+  // 【補足】初期状態の選択肢は組み込みスタイルのみ。ダイアログを開くとプロジェクトルートを渡して
+  // カタログを読み込み、読み込み完了後にユーザー定義スタイルも選択肢に加わることを確認する。
   it('loads the catalog, then opens the dialog with it', async () => {
     const { result } = renderHook(() =>
       useOutputStyleCommand(settings, config),
@@ -91,6 +107,10 @@ describe('useOutputStyleCommand', () => {
   it('re-reads the catalog on every open', async () => {
     // A style file added, edited or removed mid-session must show up on the
     // next open, so the read cannot be memoised across opens.
+    //
+    // 日本語
+    // セッション途中で追加・編集・削除されたスタイルファイルは次に開いたときに反映されなければならない。
+    // そのため、読み込み結果を開くたびの間でメモ化（キャッシュ）してはいけない。
     const { result } = renderHook(() =>
       useOutputStyleCommand(settings, config),
     );
@@ -112,6 +132,11 @@ describe('useOutputStyleCommand', () => {
     // The catalog skips a file it cannot read or parse, so the running style
     // can be missing from it. Dropping the row would pre-select `default` and
     // let one Enter persist that over the user's setting.
+    //
+    // 日本語
+    // カタログは読めない・解析できないファイルを読み飛ばすので、現在動作中のスタイルが
+    // カタログに含まれないことがある。その行を落とすと `default` が初期選択され、
+    // Enter を 1 回押すだけでユーザーの設定が default で上書き保存されてしまう。
     mockedLoadCatalog.mockResolvedValue([...BUILT_IN_OUTPUT_STYLES]);
     config.getOutputStyle = vi.fn().mockReturnValue(CUSTOM_STYLE);
     const { result } = renderHook(() =>
@@ -124,10 +149,13 @@ describe('useOutputStyleCommand', () => {
     );
 
     // The row the dialog shows must also resolve when it is selected.
+    // ダイアログに表示した行は、選択されたときにも名前から解決（適用）できなければならない。
     await act(async () => result.current.handleOutputStyleSelect('Reviewer'));
     expect(setOutputStyle).toHaveBeenCalledWith(CUSTOM_STYLE);
   });
 
+  // 【補足】動作中のスタイル名が 'reviewer'、カタログ側が 'Reviewer' のように大文字小文字だけ違う場合、
+  // 同じスタイルとみなして選択肢に重複追加しないことを確認する。
   it('does not duplicate an active style the catalog spells differently', async () => {
     config.getOutputStyle = vi
       .fn()
@@ -147,6 +175,8 @@ describe('useOutputStyleCommand', () => {
     ]);
   });
 
+  // 【補足】カタログ読み込みが失敗（例: 権限エラー EACCES）したら、エラーを履歴に表示してダイアログを閉じ、
+  // スタイルの適用も保存もしない。
   it('reports a catalog read failure and closes without a selection', async () => {
     mockedLoadCatalog.mockRejectedValue(new Error('EACCES'));
     config.getOutputStyle = vi.fn().mockReturnValue(CUSTOM_STYLE);
@@ -169,6 +199,9 @@ describe('useOutputStyleCommand', () => {
     expect(setValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】組み込みスタイル 'Concise' を選んだときの正常系。Config への適用、システム指示の再構築、
+  // 設定への保存（throwOnWriteFailure: true で書き込み失敗を例外として受け取る指定）、
+  // INFO メッセージの表示、ダイアログを閉じる、の全てが行われることを確認する。
   it('applies and persists the selected style, then reports it', async () => {
     const { result } = renderHook(() =>
       useOutputStyleCommand(settings, config, addItem),
@@ -198,6 +231,7 @@ describe('useOutputStyleCommand', () => {
     expect(result.current.isOutputStyleDialogOpen).toBe(false);
   });
 
+  // 【補足】ユーザー定義スタイルも、カタログ読み込み後なら名前で解決して適用・保存できることを確認する。
   it('applies a custom style offered by the dialog', async () => {
     const { result } = renderHook(() =>
       useOutputStyleCommand(settings, config, addItem),
@@ -219,6 +253,7 @@ describe('useOutputStyleCommand', () => {
     );
   });
 
+  // 【補足】選択肢に無い名前が渡されたら、適用も保存もせずエラーを表示する（不正な設定値を保存しない）。
   it('reports a name the dialog did not offer instead of applying it', async () => {
     const { result } = renderHook(() =>
       useOutputStyleCommand(settings, config, addItem),
@@ -234,6 +269,8 @@ describe('useOutputStyleCommand', () => {
     );
   });
 
+  // 【補足】'default' はスタイルなし（通常の応答）を意味し、Config には undefined を設定して解除する。
+  // 設定ファイルには 'default' という文字列が保存される。
   it('clears the style when "default" is chosen', async () => {
     const { result } = renderHook(() =>
       useOutputStyleCommand(settings, config),
@@ -260,6 +297,13 @@ describe('useOutputStyleCommand', () => {
     // The open suspends on the disk read, so a dismissal can land while it is
     // in flight. Without a generation guard the stale continuation re-opens
     // the dialog the user just closed, and the next Enter is captured by it.
+    //
+    // 日本語
+    // ダイアログを開く処理はディスク読み込みで待機するので、その最中にユーザーが閉じることがある。
+    // 世代ガード（generation guard。開くたびに番号を進め、古い番号の続き処理を無視する仕組み）が
+    // 無いと、古い続き処理がユーザーの閉じたダイアログを再び開き、次の Enter をそのダイアログが奪ってしまう。
+    // 【補足】releaseLoad は Promise の resolve を外へ取り出したもので、読み込み完了のタイミングを
+    // テスト側で制御するために使う。
     let releaseLoad: (() => void) | undefined;
     mockedLoadCatalog.mockImplementationOnce(
       () =>
@@ -287,6 +331,8 @@ describe('useOutputStyleCommand', () => {
     expect(result.current.outputStyleChoices).toEqual([]);
   });
 
+  // 【補足】上と同じ状況で、閉じた後に読み込みが失敗した場合。ユーザーが既に離れた操作のエラーを
+  // 履歴に表示しない（ノイズにしない）ことを確認する。
   it('stays closed and silent when a dismissed open fails its load afterwards', async () => {
     let failLoad: (() => void) | undefined;
     mockedLoadCatalog.mockImplementationOnce(
@@ -309,10 +355,14 @@ describe('useOutputStyleCommand', () => {
     });
 
     // The read the user walked away from must not report into the chat.
+    // ユーザーが見捨てた読み込みの結果をチャットに報告してはならない。
     expect(addItem).not.toHaveBeenCalled();
     expect(result.current.isOutputStyleDialogOpen).toBe(false);
   });
 
+  // 【補足】ダイアログを 2 回続けて開き、1 回目の読み込みが 2 回目より遅く完了するケース。
+  // 後から完了した古い（1 回目の）カタログ（staleStyle を含む）で選択肢を上書きせず、
+  // 最後に開いた操作の結果だけを採用することを確認する。
   it('ignores the first catalog when a second open resolves sooner', async () => {
     const staleStyle: OutputStyleDefinition = {
       ...CUSTOM_STYLE,
@@ -348,9 +398,14 @@ describe('useOutputStyleCommand', () => {
     expect(result.current.outputStyleChoices).not.toContainEqual(staleStyle);
     // Both opens issued their own read: the winner is the last invoked, not
     // whichever read happened to come back first.
+    //
+    // 日本語
+    // どちらの「開く」操作もそれぞれ読み込みを発行した: 採用されるのは最後に呼ばれた方であり、
+    // たまたま先に返ってきた読み込みではない。
     expect(mockedLoadCatalog).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】undefined（キャンセル）を選んだら Config も設定も変更せずダイアログを閉じる。
   it('cancels without mutating config or settings on undefined', async () => {
     const { result } = renderHook(() =>
       useOutputStyleCommand(settings, config),
@@ -367,6 +422,8 @@ describe('useOutputStyleCommand', () => {
     expect(result.current.isOutputStyleDialogOpen).toBe(false);
   });
 
+  // 【補足】選択結果として表示した履歴項目を、`/output-style` コマンドの結果としてセッション記録
+  // （chatRecordingService）にも保存することを確認する。/resume でセッションを再生したときに表示を再現するため。
   it('records the feedback row for session replay', async () => {
     const { result } = renderHook(() =>
       useOutputStyleCommand(settings, config, addItem),
@@ -382,6 +439,8 @@ describe('useOutputStyleCommand', () => {
     });
   });
 
+  // 【補足】設定ファイルへの保存が失敗（読み取り専用など）したら、スタイルを適用せずエラーを表示し、
+  // そのエラー表示もセッション記録に残す。保存できないのに適用すると、次回起動時と状態が食い違うため。
   it('reports persistence failures in chat without applying the style', async () => {
     setValue.mockImplementation(() => {
       throw new Error('read-only settings');

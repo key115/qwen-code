@@ -13,6 +13,16 @@
 //! `docs/dedup-audit.md` の項目 #3 を参照。このモジュールが持つのは Linux 固有の
 //! `CacheKey` と `CachedSnapshot`。マップが自動解放されるので Drop の独自実装は必要ない。
 
+// 【補足】このファイルの役割: get_window_state が返した要素番号（element_index）を、後続の
+// click / type_text などの操作ツールが「どの AT-SPI 要素か」に戻すための対応表を保持する。
+// - ElementCache: ウィンドウ (pid, xid) ごとの最新スナップショットへの弱参照（Weak）を持つ。
+//   tools/impl_.rs の get_window_state が update_for_session() で登録し、ウィンドウ終了時に clear_target() で消す。
+// - スナップショット本体（Arc）の所有者は cua_driver_core::element_token のグローバルレジストリ。
+//   レジストリがトークン（"s{snapshot_id}:{index}"）と一緒に保持し、古くなれば LRU で捨てる。
+// - BoundElementCache: 操作ツールがトークンを解決した時点のスナップショットに固定して読む窓口
+//   （tools/impl_.rs の各操作ツールで from_resolved() から作る）。後から新しいスナップショットが
+//   登録されても、解決済みの操作は元の要素情報を参照し続けるので、要素の取り違えが起きない。
+// Rust の Arc は参照カウント付き共有ポインター、Weak はカウントに数えない参照（Java の WeakReference に近い）。
 use super::{AtspiIdentity, AtspiNode};
 use cua_driver_core::element_cache::ElementCacheCore;
 use cua_driver_core::element_token::{ResolvedElement, SnapshotBinding};
@@ -25,10 +35,13 @@ pub struct CacheKey {
     pub xid: u64,
 }
 
+// 【補足】1 回のスナップショット。element_index → 要素情報。番号は飛び飛び（例: 130, 132, 637）でもよいので Vec でなく HashMap。
 pub struct CachedSnapshot {
     pub elements: HashMap<usize, CachedElement>,
 }
 
+// 【補足】操作時に必要な最小限の情報だけを保存する（ロール、キー、identity、アクション名）。
+// 操作直前にこれと実際の AT-SPI 要素を照合して、別要素への誤操作を防ぐ。
 #[derive(Clone)]
 pub struct CachedElement {
     pub role: String,
@@ -52,6 +65,12 @@ impl ElementCache {
         self.update_for_session(pid, xid, nodes, None)
     }
 
+    // 【補足】新しいスナップショットを登録し、トークン用のスナップショット ID を返す。
+    // 1. element_index を持つ（操作可能な）ノードだけを抽出して CachedSnapshot を作る
+    //    （`node.element_index?` は None ならそのノードを filter_map で除外する早期リターン）。
+    // 2. Arc（強参照）はグローバルのトークンレジストリへ渡す。session 指定時はそのセッション専用として登録。
+    // 3. このキャッシュには Arc::downgrade した弱参照だけを入れる。寿命はレジストリ側が決める。
+    // 呼び出し元: tools/impl_.rs の get_window_state。
     pub fn update_for_session(
         &self,
         pid: u32,
@@ -86,6 +105,7 @@ impl ElementCache {
         id
     }
 
+    // 【補足】まだ生きている（どこかが強参照を持つ）スナップショットがあるか。strong_count が 0 なら解放済み。
     pub fn has_snapshot(&self, pid: u32, xid: u64) -> bool {
         self.core
             .with_snapshot(&CacheKey { pid, xid }, |snapshot| {
@@ -102,12 +122,16 @@ impl ElementCache {
             .unwrap_or(0)
     }
 
+    // 【補足】ウィンドウが閉じた等のときに、そのウィンドウのトークンを無効化しキャッシュからも消す。
+    // 同じプロセスの他ウィンドウのスナップショットは残す。
     pub fn clear_target(&self, pid: u32, xid: u64) {
         cua_driver_core::element_token::global().clear_current_target(pid as i32, xid as u32);
         self.core.remove(&CacheKey { pid, xid });
     }
 }
 
+// 【補足】トークン解決時のスナップショットに固定された読み取り専用ビュー。
+// SnapshotBinding が payload の Arc を保持するため、レジストリから消えても操作の間は内容が残る。
 #[derive(Clone)]
 pub struct BoundElementCache {
     binding: Option<SnapshotBinding>,
@@ -126,6 +150,9 @@ impl BoundElementCache {
         }
     }
 
+    // 【補足】束縛中のスナップショットを読むジェネリック関数。pid / xid が束縛先と違えば None
+    // （別ウィンドウのトークンで読めないようにする）。payload は型消去（Any）されているので、
+    // with_payload 内で CachedSnapshot へダウンキャストする（Java の instanceof + キャストに相当）。
     fn with_snapshot<R>(
         &self,
         key: &CacheKey,
@@ -180,6 +207,8 @@ impl Default for ElementCache {
     }
 }
 
+// 【補足】テストはグローバルなトークンレジストリを共有するため、テストごとに異なる pid（721_511 など）を使い、
+// 最後に clear_pid で後始末して他のテストに影響しないようにしている。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +236,7 @@ mod tests {
         }
     }
 
+    // 【補足】操作ツールと同じ手順（トークン文字列 → resolve_bound → 束縛）で BoundElementCache を作るヘルパー。
     fn bind(pid: i32, id: u32, index: usize) -> BoundElementCache {
         let (_, _, binding) = cua_driver_core::element_token::global()
             .resolve_bound(pid, &cua_driver_core::element_token::token_for(id, index))
@@ -214,6 +244,8 @@ mod tests {
         BoundElementCache::from_binding(binding.unwrap())
     }
 
+    // 【補足】飛び飛びの番号がそのまま引けること、存在しない番号は None、
+    // 同じ pid の別ウィンドウ（xid 7 と 8）の情報が混ざらないことを検証する。
     #[test]
     fn lookups_preserve_sparse_application_indices_and_window_isolation() {
         let cache = ElementCache::new();
@@ -245,6 +277,8 @@ mod tests {
         cua_driver_core::element_token::global().clear_pid(721_511);
     }
 
+    // 【補足】clear_target 後は、そのウィンドウの新規トークン解決は失敗し、別ウィンドウのトークンは有効のまま。
+    // ただし既に解決済み（束縛済み）の操作は要素情報を引き続き読めること。
     #[test]
     fn target_clear_revokes_token_without_discarding_a_resolved_identity() {
         let cache = ElementCache::new();
@@ -271,6 +305,9 @@ mod tests {
         registry.clear_pid(pid as i32);
     }
 
+    // 【補足】同じ番号 130 に別要素が入った新スナップショットを登録しても、古い束縛は古い要素の
+    // キー・identity・ロール・アクションを一貫して返す（新旧の情報が混ざらない）こと。
+    // 最後に clear_pid（レジストリ側の強参照を破棄）と束縛の drop で強参照が無くなると、キャッシュの弱参照も無効になることも確認する。
     #[test]
     fn replacement_cannot_mix_native_identity_role_and_actions() {
         let cache = ElementCache::new();

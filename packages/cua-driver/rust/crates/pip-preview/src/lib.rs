@@ -2,6 +2,14 @@
 //!
 //! ローカルのウィンドウプレビューの設定と、各プラットフォームのバックエンドの互換処理。
 
+// 【補足】このファイルの役割: PiP（Picture-in-Picture）プレビュー＝エージェントが操作中のウィンドウを
+// 小さなフローティングウィンドウで人間に見せる機能の「設定」部分だけを持つ小さなクレート。
+// - 設定ファイル `~/.cua-driver/config.json` の読み書き（default_config_path / read_config_value / write_config_key）
+// - PiP のサイズ・位置（PipGeometry）と有効/無効（PipConfig）の解析
+// 主な利用元: cua-driver/src/main.rs（起動時に from_args_and_file）、各 OS の set_config / get_config ツール
+// （例 platform-macos/src/tools/set_config.rs）、各 OS の pip モジュール（描画の実装）。
+// OS 依存の描画コードを持たないので、全プラットフォームから共通に使える。
+
 /// Canonical `~/.cua-driver/config.json` path matching what the per-platform
 /// `set_config` tools write to. Resolves `$HOME` first (Unix/macOS) and falls
 /// back to `%USERPROFILE%` (Windows, where `HOME` is usually unset). Returns
@@ -48,6 +56,11 @@ pub fn read_config_value(key: &str) -> Option<serde_json::Value> {
 /// 一つ書き込み、既存の他のキーは保持する。プラットフォーム別の
 /// `set_config` が `experimental_pip` と `experimental_pip_geometry` を
 /// 保存し、デーモンの次回起動時に反映させるために使う。
+///
+/// 【補足】手順: 1) 既存ファイルがあれば読み込み、読めない・壊れていれば空オブジェクト `{}` から始める
+/// 2) key だけ上書き 3) 親ディレクトリ `~/.cua-driver` を必要なら作成 4) 整形 JSON で丸ごと書き戻す。
+/// 壊れたファイルは他のキーごと上書きされる点と、一時ファイル経由の原子的書き込みではない点に注意。
+/// エラーは anyhow ではなく String で返す（ツールの応答メッセージにそのまま使うため【推測】）。
 pub fn write_config_key(key: &str, value: serde_json::Value) -> Result<(), String> {
     let path = default_config_path().ok_or_else(|| "$HOME is not set".to_string())?;
     let mut json: serde_json::Value = path
@@ -74,6 +87,8 @@ pub fn write_config_key(key: &str, value: serde_json::Value) -> Result<(), Strin
 /// 読み取り、欠落または形式不正なら既定値を使う。
 /// 各プラットフォームの `get_config` は、これらを
 /// メモリ上の `DriverConfig` のフィールドとともに公開する。
+///
+/// 【補足】戻り値はタプル (有効か, ジオメトリ文字列)。ジオメトリは解析せず生の文字列のまま返す。
 pub fn read_pip_keys_from_file() -> (bool, Option<String>) {
     let path = match default_config_path() {
         Some(p) => p,
@@ -136,6 +151,10 @@ impl PipGeometry {
     /// 一般的な X11 の位置・寸法表記に合わせ `WxH` または
     /// `WxH+X+Y` を解析する。失敗したら `None` を返し、
     /// 呼び出し元がパニックを起こさず既定値を使えるようにする。
+    ///
+    /// 【補足】例: "400x300" → 幅 400・高さ 300・位置なし、"320x200+-100+25" → x=-100, y=25（負の座標も可）。
+    /// 幅は 160〜2048、高さは 120〜2048 の範囲外なら拒否する（極端なサイズのウィンドウを作らないため）。
+    /// "320x200+1"（y 欠落）、"320x200+1+2+3"（余分）、"320x200x1" も曖昧なので拒否。
     pub fn parse(s: &str) -> Option<Self> {
         // Split off the optional `+X+Y` tail first so the leading
         // `WxH` parses cleanly even when no position is provided.
@@ -216,12 +235,15 @@ impl PipConfig {
         Self::parse(&args[1..])
     }
 
+    // 【補足】既定値から始めて引数を適用する（テストや呼び出し元が任意の引数列を渡せる版）。
     pub fn parse(args: &[String]) -> Self {
         let mut cfg = PipConfig::default();
         cfg.apply_args(args);
         cfg
     }
 
+    // 【補足】引数を先頭から走査し、後に出たフラグが勝つ（例: "--pip --no-pip" は無効）。
+    // ジオメトリの値が解析できなければ無視して既存値を保ち、その値は通常の引数として次の周回で読み飛ばされる。
     fn apply_args(&mut self, args: &[String]) {
         let mut i = 0usize;
         while i < args.len() {
@@ -257,6 +279,8 @@ impl PipConfig {
     /// フラグを組み込んで `claude mcp add` をやり直さなくても、デーモンの
     /// 再起動後も `--experimental-pip` を有効にできる。設定ファイルが
     /// ないか形式不正なら、メッセージを出さず次の設定層を使う。
+    ///
+    /// 【補足】`args[1..]` は先頭のプログラム名を除いた引数。呼び出し元は cua-driver/src/main.rs の起動処理。
     pub fn from_args_and_file(config_path: &std::path::Path) -> Self {
         let mut cfg = PipConfig::default();
         if let Ok(text) = std::fs::read_to_string(config_path) {
@@ -280,10 +304,12 @@ impl PipConfig {
     }
 }
 
+// 【補足】設定解析の単体テスト（ファイルや実際の CLI 引数には依存しない）。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】既定のカードサイズが 400x300 で位置未指定（右下付近に自動配置）であること。
     #[test]
     fn default_cards_use_a_four_hundred_by_three_hundred_bound() {
         let geometry = PipGeometry::default();
@@ -291,6 +317,8 @@ mod tests {
         assert_eq!((geometry.x, geometry.y), (None, None));
     }
 
+    // 【補足】設定ファイル等で無効にした状態は、引数が空なら維持され、--pip / --no-pip でのみ切り替わること。
+    // `..PipConfig::default()` は「残りのフィールドは既定値から埋める」構造体更新構文。
     #[test]
     fn explicit_disabled_configuration_survives_empty_arguments() {
         let mut cfg = PipConfig {
@@ -305,6 +333,7 @@ mod tests {
         assert!(!cfg.enabled);
     }
 
+    // 【補足】範囲外・曖昧な表記は拒否し、負の x 座標を含む正しい表記は受理すること。
     #[test]
     fn geometry_rejects_unbounded_or_ambiguous_shapes() {
         for value in ["0x0", "4000x200", "320x200x1", "320x200+1+2+3", "320x200+1"] {

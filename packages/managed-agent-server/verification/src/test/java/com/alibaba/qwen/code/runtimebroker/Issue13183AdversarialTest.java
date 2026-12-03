@@ -44,6 +44,17 @@ import static org.junit.jupiter.api.Assertions.fail;
  * (two Broker processes) race admission against the release transition;
  * the LOST drain loop faces a generation mixing active executions with
  * more sessions than one bounded pass releases.
+ *
+ * 日本語
+ * 敵対的なストレステスト。1 つの DB の上に独立したリポジトリ群を 2 組用意し（= 2 つの Broker プロセス）、
+ * 実行の受付（admission）と Session の解放遷移（release）を競合させる。また、LOST 状態のドレインループに、
+ * アクティブな実行と「1 回の上限付き走査で解放できる数を超える Session」が混在する世代を処理させる。
+ *
+ * 【補足】このファイルの役割: issue #13183（受付と解放の競合で状態が矛盾する／LOST 世代の後始末が
+ * 終わらない）の再発防止テストのうち、高負荷・多プロセスで攻める側のもの。SCOPE / dataSource() /
+ * protector() は Issue13183RegressionTest（通常の回帰テスト）の static メンバーを共有している。
+ * 後半の exitHook* テストは、別の JVM（ハーネス）を子プロセスとして起動し、JVM 終了時のシャットダウンフックが
+ * ローカルの node ワーカープロセスを取り残さず回収することを確かめる。
  */
 @org.junit.jupiter.api.Timeout(180)
 class Issue13183AdversarialTest {
@@ -63,6 +74,19 @@ class Issue13183AdversarialTest {
      * counters assert that both arms ran, so the exact-error-code checks
      * cover both outcomes; they do not claim a contradictory interleaving
      * was reached, which is what the raced arm is for.
+     *
+     * 日本語
+     * 毎ラウンド、一方のスレッドが実行を受け付け、もう一方のスレッドが別のリポジトリ群から
+     * beginSessionRelease を実行する。奇数ラウンドでは 1 つのラッチで両方を同時に開始させ、きわどい競合にする。
+     * 受付側は配置ドメイン（placement-domain）のロックを取って 2 回読み取ってから進むため、ほぼ全ラウンドで
+     * 解放側が勝つ。Session 行のロックが欠けていると、数パーセントのラウンドで「受付がコミットされ、かつ
+     * Session が RELEASING」という矛盾した最終状態として現れる。偶数ラウンドでは受付のコミットが終わるまで
+     * 解放を待たせる。これはきわどい競合では到達しない方向なので、遷移側の再確認が runtime_session_busy を
+     * 返さなければならない。2 つの結果は決して矛盾してはならない。受付がコミットされたなら解放は
+     * runtime_session_busy、RELEASING への遷移がコミットされたなら受付は runtime_admission_closed になる。
+     * どちらの呼び出しもロック失敗（デッドロック等）になってはならない。勝利数のカウンターで両方の分岐が実行された
+     * ことを確認し、厳密なエラーコード検査が両方の結果をカバーするようにしている。ただし、これは矛盾する
+     * 実行順序に到達したことまでは主張しない（それを狙うのが競合させる側のラウンドである）。
      */
     @Test
     void concurrentCrossProcessAdmitAndReleaseNeverContradict()
@@ -81,6 +105,8 @@ class Issue13183AdversarialTest {
 
         // 300 raced rounds: a missing Session row lock contradicts in a few
         // percent of them, so the count sets the odds of catching it.
+        // 競合させるラウンドは 300 回（全 600 ラウンドの奇数回）。Session 行のロックが欠けていると
+        // 数パーセントで矛盾が起きるので、この回数で検出できる確率が決まる。
         int rounds = 600;
         ExecutorService pool = Executors.newFixedThreadPool(2);
         AtomicInteger contradictions = new AtomicInteger();
@@ -106,6 +132,8 @@ class Issue13183AdversarialTest {
                 // admission has committed. The release wins a tight race
                 // almost every time, so racing alone would leave the
                 // committed-admission direction unexercised.
+                // 奇数ラウンドは競合させ、偶数ラウンドは受付がコミットされるまで解放を待たせる。きわどい競合では
+                // ほぼ毎回解放側が勝つため、競合だけでは「受付がコミットされた」側の経路が検証されないままになる。
                 boolean raced = (round & 1) == 1;
                 CountDownLatch admitDone = new CountDownLatch(raced ? 0 : 1);
                 AtomicReference<Throwable> admitOutcome =
@@ -140,6 +168,8 @@ class Issue13183AdversarialTest {
                 admitThread.get(30, TimeUnit.SECONDS);
                 releaseThread.get(30, TimeUnit.SECONDS);
 
+                // 【補足】ラウンドの判定: 「受付成功 ⇔ Session が RELEASING でない」が成り立たなければ矛盾。
+                // さらに負けた側が期待どおりのエラーコードで拒否されたかも確認する。
                 boolean admitCommitted = admitted.get();
                 RuntimeSessionRecord after = sessionsA.findById(
                         fixture.binding.getRequest().getScope(),
@@ -194,6 +224,10 @@ class Issue13183AdversarialTest {
     }
 
     /**
+     * 【補足】warm で世代を作り、そこに実行 150 件・Session 250 件を直接投入した後、消失として回収させ、
+     * 全件が終端状態（実行は ABANDONED、Session は RELEASED 等）になるまでドレインできるかを確かめる。
+     * 進捗判定が「Session 数が減らない = 停滞」と誤判定して途中で諦めないことが要点。
+     *
      * The drain loop must terminalize a generation holding 150 active
      * executions AND 250 active sessions - each bounded pass abandons at
      * most 100 executions and releases at most 100 sessions, and sessions
@@ -304,6 +338,8 @@ class Issue13183AdversarialTest {
      * 上限に収まらない世代に対しては、その場で最後までドレインせず、一定の待ち時間内に
      * runtime_broker_runtime_lost を返し、次の回収で続きを行う。
      */
+    // 【補足】1 回の回収でやる作業量に上限（pass budget）がないと、大量の行を抱えた世代の回収で
+    // 呼び出し元（warm）が長時間ブロックされる。上限で区切って LOST を返し、次回に続きを行う設計の検証。
     @Test
     void reclaimBeyondThePassBudgetAnswersLost() throws Exception {
         DataSource dataSource = dataSource("budget");
@@ -395,6 +431,8 @@ class Issue13183AdversarialTest {
      * サービスを停止する必要があり、更新プール、調整スケジューラー、クローズ担当の間でデッドロックし
      * てはならない。
      */
+    // 【補足】SlowProvisioner で provision を 5 秒遅らせ、その間に更新 tick を JDBC 呼び出し内で止めた状態で
+    // close() を呼び、close() 単体の所要時間が上限内に収まる（デッドロックしない）ことを計測する。
     @Test
     void stalledRenewalTickDoesNotDeadlockClose() throws Exception {
         DataSource dataSource = dataSource("deadlock");
@@ -495,6 +533,8 @@ class Issue13183AdversarialTest {
      * に従うので、このテストは終了フックの destroy() を検証する。終了時に強制停止へ移行する場合は
      * close() と release() の段階的停止のテストで扱う。
      */
+    // 【補足】手順: 1) ExitHarnessMain を別 JVM で起動 2) その子プロセスの node ワーカーを見つける
+    // 3) 合図ファイルを作ってハーネスを自ら終了させる 4) ワーカーも終了したことを確認する。
     @Test
     void exitHookReclaimsAWorkerStillInStartup() throws Exception {
         LocalProcessRuntimeProvisionerTest.requireNode();
@@ -584,6 +624,13 @@ class Issue13183AdversarialTest {
      * be saved by the hook finding the worker. POSIX-only, like the other
      * escalation tests: on Windows destroy() terminates outright, so there
      * is no wedged worker to strand.
+     *
+     * 日本語
+     * 解放の猶予期間（release grace window）も、準備完了のハンドシェイクと同じ方法で追跡する。SIGTERM を無視する
+     * ワーカーはデーモンスレッドが強制停止へ段階的に移行させるが、そのスレッドは JVM と一緒に消える。
+     * そのため猶予期間中に JVM が終了した場合、ワーカーを救えるのは終了フックがワーカーを見つけることだけである。
+     * 他の段階的停止のテストと同様に POSIX 専用。Windows の destroy() は即座に終了させるので、取り残される
+     * ワーカーが存在しない。
      */
     @Test
     @org.junit.jupiter.api.condition.DisabledOnOs(
@@ -667,6 +714,11 @@ class Issue13183AdversarialTest {
      * Harness JVM: releases a worker that ignores SIGTERM and exits at once,
      * inside the escalation's grace window, so only the shutdown hook can
      * still reclaim it.
+     *
+     * 日本語
+     * ハーネス用 JVM。SIGTERM を無視するワーカーを解放した直後、段階的停止の猶予期間内に終了する。
+     * そのため、ワーカーを回収できるのはシャットダウンフックだけになる。
+     * 【補足】テスト本体から ProcessBuilder で「java -cp ... ReleaseGraceHarnessMain」として起動される main。
      */
     public static final class ReleaseGraceHarnessMain {
         public static void main(String[] args) throws Exception {
@@ -690,10 +742,14 @@ class Issue13183AdversarialTest {
             // issues the forcible destroy: with the worker untracked the JVM
             // halts at once, the daemon escalation dies mid-wait, and a
             // worker ignoring SIGTERM keeps running.
+            // 5 秒の猶予期間内に終了する。この JVM を回収完了まで生かし、強制 destroy を発行するのは、
+            // フックが取ったスナップショットである。ワーカーが追跡対象から外れていると JVM は即座に停止し、
+            // デーモンによる段階的停止は待機途中で消え、SIGTERM を無視するワーカーは動き続けてしまう。
             System.exit(0);
         }
     }
 
+    // 【補足】失敗時の診断用に、ハーネスのログ末尾 2000 文字だけを取り出す。
     private static String logTail(Path log) {
         try {
             String content = Files.readString(log);
@@ -735,6 +791,7 @@ class Issue13183AdversarialTest {
         }
     }
 
+    // 【補足】ラッチを待つ。割り込まれたら割り込みフラグを立て直してテストを失敗させる。
     private static void await(CountDownLatch gate) {
         try {
             gate.await();

@@ -20,6 +20,17 @@ import { useAtCompletion } from './useAtCompletion.js';
 import type { UseSlashCompletionProps } from './useSlashCompletion.js';
 import { useSlashCompletion } from './useSlashCompletion.js';
 
+// 【補足】このファイルの役割: 入力欄の補完を統括するフック useCommandCompletion
+// （./useCommandCompletion.tsx、呼び出し元は components/InputPrompt.tsx）の単体テスト。
+// useCommandCompletion はカーソル位置の文字列から「いまどの補完モードか」を判定し、
+//   - `@パス` → ファイル補完（子フック useAtCompletion）
+//   - `/コマンド` → スラッシュコマンド補完（子フック useSlashCompletion）
+// に処理を振り分ける。さらに候補の選択移動（↑↓）、確定時のテキスト置換（handleAutocomplete）、
+// 引数ヒントのゴーストテキスト（入力欄に薄く表示される補助文字列）も担当する。
+// 【補足】テスト方針: 2 つの子フックは vi.mock で差し替え、「どんな引数（enabled / pattern / query /
+// slashCommands）で呼ばれたか」と「候補を流し込んだ後の振る舞い」を検証する。
+// TextBuffer は本物（useTextBuffer）を使い、実際のテキスト置換結果を確認する。
+
 vi.mock('./useAtCompletion', () => ({
   useAtCompletion: vi.fn(),
 }));
@@ -58,6 +69,7 @@ const setupMocks = ({
   };
 }) => {
   // Mock for @-completions
+  // （@ ファイル補完のモック: enabled のときだけ、指定した候補とローディング状態を親に設定する）
   (useAtCompletion as vi.Mock).mockImplementation(
     ({
       enabled,
@@ -74,6 +86,7 @@ const setupMocks = ({
   );
 
   // Mock for /-completions
+  // （/ コマンド補完のモック: 候補の設定に加え、置換範囲（completionStart/End）と完全一致フラグを返す）
   (useSlashCompletion as vi.Mock).mockImplementation(
     ({
       enabled,
@@ -132,6 +145,8 @@ describe('useCommandCompletion', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】基本動作: 初期状態、リセット、@ 補完の起動条件（直前が空白か、エスケープされた空白、
+  // メールアドレスのような文字列の除外、複数 @ のうちカーソル位置のものを選ぶ）、選択移動を検証する。
   describe('Core Hook Behavior', () => {
     describe('State Management', () => {
       it('should initialize with default state', () => {
@@ -153,6 +168,8 @@ describe('useCommandCompletion', () => {
         expect(result.current.isLoadingSuggestions).toBe(false);
       });
 
+      // 【補足】子フックが返した最新の完全一致フラグ（isPerfectMatch: true）を、state への反映
+      // （再描画）を待たずに使うこと。待つと Enter 押下時に 1 テンポ遅れた判定になる。
       it('uses the current slash perfect match before published state catches up', () => {
         setupMocks({
           isPerfectMatch: false,
@@ -177,6 +194,7 @@ describe('useCommandCompletion', () => {
         expect(result.current.isPerfectMatch).toBe(true);
       });
 
+      // 【補足】テキストが補完対象外（IDLE モード）に変わったら候補表示を閉じること。
       it('should reset state when completion mode becomes IDLE', async () => {
         setupMocks({
           atSuggestions: [{ label: 'src/file.txt', value: 'src/file.txt' }],
@@ -240,6 +258,7 @@ describe('useCommandCompletion', () => {
         expect(result.current.showSuggestions).toBe(false);
       });
 
+      // 【補足】`\ ` でエスケープされた空白はパスの一部として扱い、そこで @ の範囲を切らないこと。
       it('should call useAtCompletion with the correct query for an escaped space', async () => {
         const text = '@src/a\\ file.txt';
         renderHook(() =>
@@ -263,6 +282,8 @@ describe('useCommandCompletion', () => {
         });
       });
 
+      // 【補足】以下 2 件: `user@host` や メールアドレスのように @ の直前が空白でない場合は
+      // ファイル補完を起動しない（誤ってポップアップが出るのを防ぐ）。
       it('should not trigger AT completion when @ is not preceded by whitespace', async () => {
         const text = 'cici@192.168.0.160';
         renderHook(() =>
@@ -309,7 +330,7 @@ describe('useCommandCompletion', () => {
 
       it('should correctly identify the completion context with multiple @ symbols', async () => {
         const text = '@file1 @file2';
-        const cursorOffset = 3; // @fi|le1 @file2
+        const cursorOffset = 3; // @fi|le1 @file2 （| がカーソル位置。カーソルのある @file1 が補完対象になる）
 
         renderHook(() =>
           useCommandCompletion(
@@ -333,6 +354,7 @@ describe('useCommandCompletion', () => {
       });
     });
 
+    // 【補足】↑↓ による候補の選択移動。候補が無ければ何もせず、端では反対側へ折り返す。
     describe('Navigation', () => {
       const mockSuggestions = [
         { label: 'cmd1', value: 'cmd1' },
@@ -498,7 +520,13 @@ describe('useCommandCompletion', () => {
     });
   });
 
+  // 【補足】補完モードの判定と、子フックへ渡す引数のテスト。特に「入力の途中に出てくる /コマンド
+  // （mid-input）」の扱いが細かい: 文の途中の `/xxx` ではモデルが呼び出せる（modelInvocable）
+  // コマンド（主にスキル）だけを候補にし、行頭の `/xxx` では全コマンドを候補にする。
   describe('Completion mode detection', () => {
+    // 【補足】日本語・中国語・絵文字・サロゲートペア（𠮷 など 2 つの UTF-16 単位で表される文字）を
+    // 含んでも、@ 以降のパス全体が正しく切り出されること。カーソル位置は Array.from(text).length
+    // （コードポイント数）で指定している。JS の string.length は UTF-16 単位なので絵文字で数がずれる。
     it.each([
       ['hello @README.md', 'README.md'],
       ['中文 @文件.ts', '文件.ts'],
@@ -523,6 +551,8 @@ describe('useCommandCompletion', () => {
       );
     });
 
+    // 【補足】カーソルが絵文字入りパスの途中にあっても、置換範囲をコードポイント単位で正しく計算し、
+    // パス全体（src/😀file.ts）だけを候補で置き換え、後ろの " tail" は残すこと。
     it('keeps code-point replacement bounds with the cursor inside a Unicode path', async () => {
       setupMocks({
         atSuggestions: [{ label: '😀done.ts', value: '😀done.ts' }],
@@ -554,6 +584,7 @@ describe('useCommandCompletion', () => {
       expect(result.current.textBuffer.text).toBe('😀 @😀done.ts tail');
     });
 
+    // 【補足】スラッシュコマンドの引数部分で @ を打ったら、ファイル補完に切り替わること（Issue #2518）。
     it('should switch to AT mode when typing @ after a slash command (#2518)', async () => {
       setupMocks({
         atSuggestions: [{ label: 'src/file.txt', value: 'src/file.txt' }],
@@ -608,6 +639,8 @@ describe('useCommandCompletion', () => {
       });
     });
 
+    // 【補足】文の途中の "/store" では、modelInvocable なスキル（SKILL）とファイルコマンド（FILE）だけが
+    // 候補の母集合になり、ユーザー専用の組み込みコマンド（/clear など）は除外されること。
     it('should use slash completion for mid-input model-invocable commands', async () => {
       const skillCommand: SlashCommand = {
         name: 'front-end-store-rules',
@@ -668,6 +701,10 @@ describe('useCommandCompletion', () => {
         expected: '/review\n/front-end-store-rules ',
       },
     ])(
+      // 【補足】"/review /sto" のように行頭のスキルの後ろにもう 1 つスキルを重ねる（stacked）場合。
+      // 候補の母集合はスキルだけ（FILE コマンドは除く。modelInvocable: false のスキルも含む）になり、
+      // 確定するとカーソル位置のトークンだけが置換されて末尾に空白が付くこと。
+      // 【補足】$input は it.each にオブジェクトを渡したときのプレースホルダ。
       'should complete a repeated skill in $input',
       async ({ input, expected }) => {
         const firstSkill: SlashCommand = {
@@ -735,6 +772,8 @@ describe('useCommandCompletion', () => {
       },
     );
 
+    // 【補足】重ねたスキルの候補から、hidden（非表示）や userInvocable: false（ユーザーが直接呼べない）の
+    // スキルは除外されること。
     it('should exclude hidden and non-user-invocable skills from stacked skill completion candidates', async () => {
       const firstSkill: SlashCommand = {
         name: 'review',
@@ -798,6 +837,9 @@ describe('useCommandCompletion', () => {
     });
 
     it.each(['/stats /sto', '/unknown /sto', '/unknown\n/sto'])(
+      // 【補足】行頭がスキルではない（/stats は組み込みコマンド、/unknown は存在しない）場合は、
+      // 2 つ目の "/sto" を重ねたスキルとして扱わない。1 行ならテキスト全体を通常の行頭補完に回し、
+      // 改行を含む場合は補完自体を無効にする。ゴーストテキストも出さない。
       'should not treat an invalid stacked prefix as mid-input completion: %s',
       async (input) => {
         const skillCommand: SlashCommand = {
@@ -845,6 +887,8 @@ describe('useCommandCompletion', () => {
     );
 
     it.each(['/tmp/foo.txt please /sto', '// note /sto'])(
+      // 【補足】"/tmp/foo.txt" のようなパスや "//" コメントのように、/ で始まるがコマンドではない
+      // 前置きは、普通の文の途中扱い（mid-input）として末尾の "/sto" を補完すること。
       'should treat non-command slash-led prefixes as regular mid-input completion: %s',
       async (input) => {
         const skillCommand: SlashCommand = {
@@ -883,6 +927,7 @@ describe('useCommandCompletion', () => {
       },
     );
 
+    // 【補足】先頭に空白があるだけのコマンド "  /sto" は、文の途中ではなく行頭のコマンド補完として扱うこと。
     it('should keep an indented first command in line-start completion', async () => {
       const skillCommand: SlashCommand = {
         name: 'front-end-store-rules',
@@ -911,6 +956,8 @@ describe('useCommandCompletion', () => {
       await waitFor(() => {
         // This pins routing to the existing line-start path. The real slash
         // completion may still decide whether an indented query has candidates.
+        // （これは既存の行頭補完の経路へ振り分けることを固定するもの。インデント付きのクエリに候補があるか
+        // どうかは、本物のスラッシュ補完の側で判断してよい）
         expect(useSlashCompletion).toHaveBeenLastCalledWith(
           expect.objectContaining({
             enabled: true,
@@ -952,6 +999,9 @@ describe('useCommandCompletion', () => {
     });
   });
 
+  // 【補足】候補の確定（handleAutocomplete）によるテキスト置換のテスト。
+  // 原則: コマンドやファイルの確定後は末尾に空白を付けて次の入力に移れるようにする。ただしディレクトリは
+  // 続けて中のファイルを選べるよう空白を付けない。カーソルが行の途中でも、補完対象のトークンだけを置換する。
   describe('handleAutocomplete', () => {
     it('should complete a partial command', async () => {
       setupMocks({
@@ -1127,7 +1177,7 @@ describe('useCommandCompletion', () => {
 
     it('should complete a file path when cursor is not at the end of the line', async () => {
       const text = '@src/fi is a good file';
-      const cursorOffset = 7; // after "i"
+      const cursorOffset = 7; // after "i" （"i" の直後）
 
       setupMocks({
         atSuggestions: [{ label: 'src/file1.txt', value: 'src/file1.txt' }],
@@ -1161,7 +1211,7 @@ describe('useCommandCompletion', () => {
 
     it('should preserve existing space after directory completions at mid-line cursor', async () => {
       const text = '@src/com is a dir';
-      const cursorOffset = 8; // after "m"
+      const cursorOffset = 8; // after "m" （"m" の直後）
 
       setupMocks({
         atSuggestions: [
@@ -1198,6 +1248,9 @@ describe('useCommandCompletion', () => {
     });
   });
 
+  // 【補足】引数ヒントのゴーストテキスト（midInputGhostText）のテスト。コマンド名を入力し終えると、
+  // そのコマンドの argumentHint（例: "[issue-number]"）を入力欄に薄く表示する。
+  // 引数を入力し始めた後や、候補ドロップダウンが出ている途中入力の間は表示しない。
   describe('argument hint ghost text', () => {
     it('shows argumentHint as inline ghost text for a complete slash command', () => {
       const slashCommands: SlashCommand[] = [
@@ -1349,6 +1402,7 @@ describe('useCommandCompletion', () => {
       });
 
       // '/cl' matches 'clear' but it is not modelInvocable, so no ghost text
+      // （'/cl' は 'clear' に一致するが modelInvocable ではないので、ゴーストテキストは出ない）
       expect(result.current.midInputGhostText).toBeNull();
     });
   });

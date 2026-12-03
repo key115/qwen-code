@@ -3,6 +3,18 @@
  * Copyright 2025 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: SDK の HTTP クライアント `DaemonClient`
+// （packages/sdk-typescript/src/daemon/DaemonClient.ts）の単体テスト。
+// `qwen serve` で起動するデーモン（常駐 HTTP サーバー）を実際には立てず、
+// `fetch` を差し替えたモック（下の `recordingFetch()`）で「送ったリクエスト」を記録し、
+// 1. 正しい URL / HTTP メソッド / ヘッダー（Bearer 認証・X-Qwen-Client-Id）/ JSON ボディを組み立てるか
+// 2. レスポンス（2xx / 4xx / 5xx / SSE）を正しく解釈・例外化（DaemonHttpError）するか
+// 3. タイムアウト・中断（AbortSignal）・機能確認（capabilities の pre-flight）が契約どおりか
+// をメソッドごとに検証する。デーモンのルートは packages/cli/src/serve/ 側【推測】、
+// 利用側は web-shell や DaemonSessionClient.ts など。Java でいえば MockWebServer を使わず
+// HTTP クライアントのインターフェースをモックして呼び出し内容を検証する JUnit テストに近い。
+// 【補足】vitest の `describe`/`it` は JUnit の @Nested クラス / @Test メソッドに相当する。
+// `it.each([...])` はパラメータ化テスト（@ParameterizedTest）で、`%s` に各値が入る。
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { DaemonSessionClient } from '../../src/daemon/DaemonSessionClient.js';
@@ -51,6 +63,8 @@ import type {
   DaemonWorkspaceSkillsStatus,
 } from '../../src/daemon/types.js';
 
+// 【補足】Goal（セッションの長期目標）機能のテストで使う、デーモンが返す
+// スナップショット（v2 形式）の固定データ。
 const GOAL_SNAPSHOT: GoalSnapshotV2 = {
   v: 2,
   activity: 'running',
@@ -66,6 +80,9 @@ const GOAL_SNAPSHOT: GoalSnapshotV2 = {
     updatedAt: 2000,
   },
 };
+// 【補足】テスト用レスポンス生成ヘルパー群。`Response` は Web 標準 fetch API のクラスで、
+// Node.js 18+ ではグローバルに存在する（Java の HttpResponse を手で組み立てるイメージ）。
+// jsonResponse: JSON ボディ + content-type を付けたレスポンスを作る。
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -73,6 +90,7 @@ function jsonResponse(status: number, body: unknown): Response {
     headers: { 'content-type': 'application/json' },
   });
 }
+// 【補足】任意のテキストボディ（JSON でないエラー本文など）を返すレスポンスを作る。
 
 function textResponse(
   status: number,
@@ -81,6 +99,8 @@ function textResponse(
 ): Response {
   return new Response(body, { status, headers });
 }
+// 【補足】SSE（Server-Sent Events、`text/event-stream`）のレスポンスを作る。
+// `frames` 文字列を 1 回で流してストリームを閉じる＝「イベントを送り終えて接続終了」を再現する。
 
 function sseResponse(frames: string): Response {
   const encoder = new TextEncoder();
@@ -95,6 +115,8 @@ function sseResponse(frames: string): Response {
     headers: { 'content-type': 'text/event-stream' },
   });
 }
+// 【補足】キープアライブ（`: keepalive` コメント行）だけ送って閉じない SSE レスポンス。
+// 「接続は確立したがイベントがまだ来ない」状態を再現し、中断やタイムアウトの検証に使う。
 
 function pendingSseResponse(): Response {
   const encoder = new TextEncoder();
@@ -109,6 +131,8 @@ function pendingSseResponse(): Response {
   });
 }
 
+// 【補足】モック fetch が記録する 1 リクエスト分の情報（URL・メソッド・小文字化したヘッダー・
+// 文字列ボディ・中断シグナル）。テストはこれを見て送信内容を検証する。
 interface CapturedRequest {
   url: string;
   method: string;
@@ -117,6 +141,12 @@ interface CapturedRequest {
   signal?: AbortSignal | null;
 }
 
+// 【補足】このファイルの中心となるテスト用 fetch モック。
+// 1. 呼ばれるたびに URL / method / headers / body / signal を `CapturedRequest` にして `calls` に積む
+// 2. 応答は引数 `reply` 関数に任せる（URL を見て返す内容を変えることもできる）
+// 3. `DaemonClient({ fetch })` に渡すと、クライアントの全 HTTP 通信がここを通る
+// `vi.fn()` で包んでいるので呼び出し回数のアサーションにも使える。
+// `as unknown as typeof globalThis.fetch` は型を無理やり合わせる二段キャスト（Java の強制キャストに近い）。
 function recordingFetch(
   reply: (req: CapturedRequest) => Response | Promise<Response>,
 ): { fetch: typeof globalThis.fetch; calls: CapturedRequest[] } {
@@ -150,7 +180,11 @@ function recordingFetch(
   return { fetch: fetchImpl, calls };
 }
 
+// 【補足】worktree（Git の作業ツリーを分けた隔離セッション）のスナップショット復元
+// `restoreWorktreeSession()` のテスト。送り先ルート・ボディのフィールド名変換（workspaceCwd → cwd）・
+// ワークスペース指定方法の制約を確認する。
 describe('worktree snapshot restore', () => {
+  // 【補足】ID 中のスラッシュが %2F にエンコードされ、workspaceCwd が `cwd` に変換されて送られることを確認。
   it('uses the snapshot-restore route and workspace-scoped restore fields', async () => {
     const { fetch, calls } = recordingFetch(() =>
       jsonResponse(200, {
@@ -189,6 +223,7 @@ describe('worktree snapshot restore', () => {
     });
   });
 
+  // 【補足】引数なし（主ワークスペース所有）の復元では空ボディ `{}` を送る従来動作を維持しているか。
   it('keeps legacy empty-body normalization for a primary-owned restore', async () => {
     const { fetch, calls } = recordingFetch(() =>
       jsonResponse(200, {
@@ -203,6 +238,8 @@ describe('worktree snapshot restore', () => {
     expect(JSON.parse(calls[0]!.body!)).toEqual({});
   });
 
+  // 【補足】`workspaceByCwd()` 経由なら cwd が自動で付くが、cwd でない ID 文字列での指定は
+  // 送信前に拒否する（どのワークスペースか曖昧なまま復元させない）ことを確認。
   it('makes scope explicit through a workspace client but refuses id-only selectors', async () => {
     const { fetch, calls } = recordingFetch(() =>
       jsonResponse(200, {
@@ -229,6 +266,9 @@ describe('worktree snapshot restore', () => {
     expect(calls).toHaveLength(1);
   });
 
+  // 【補足】`DaemonSessionClient.restoreWorktree()` が、リプレイ用スナップショット・イベント ID・
+  // エポックなど復元後に必要な情報をすべて保持したセッションクライアントを返すか確認。
+  // `consumeReplaySnapshot()` は一度取り出すと中身を空にする（二重リプレイ防止）ことも見ている。
   it('returns a replay-ready session client after ordinary restore', async () => {
     const compactedReplay = [{ id: 1, v: 1, type: 'session_update', data: {} }];
     const liveJournal = [{ id: 27, v: 1, type: 'session_update', data: {} }];
@@ -295,7 +335,12 @@ describe('worktree snapshot restore', () => {
   });
 });
 
+// 【補足】ここから `DaemonClient` 本体のメソッド別テスト（ファイルの大半）。
 describe('DaemonClient', () => {
+  // 【補足】MCP App（MCP サーバーが提供する UI アプリ）のツール呼び出しの期限テスト。
+  // デーモン側ブリッジ（bridge）が 300 秒で期限切れ応答を返すので、クライアント側の外側タイムアウトは
+  // それより長くないと、ブリッジの構造化エラーを受け取る前にクライアントが先に中断してしまう。
+  // `vi.useFakeTimers()` で時計を偽物にし、`advanceTimersByTimeAsync` で時間を早送りしている。
   describe('MCP App request deadlines', () => {
     afterEach(() => vi.useRealTimers());
     const input = {
@@ -305,6 +350,8 @@ describe('DaemonClient', () => {
       arguments: {},
     };
 
+    // 【補足】300 秒経過時点ではまだ中断されず、300.05 秒でブリッジの 504 が届いて DaemonHttpError になり、
+    // タイマーが残っていない（後片付け済み）ことを確認。
     it('allows the bridge deadline response to arrive before the outer timeout', async () => {
       vi.useFakeTimers();
       const { fetch, calls } = recordingFetch(
@@ -341,6 +388,8 @@ describe('DaemonClient', () => {
       expect(vi.getTimerCount()).toBe(0);
     });
 
+    // 【補足】止まった（応答しない）呼び出しが、期限切れ（TimeoutError）でも呼び出し側の中断（AbortError）でも
+    // 正しく中断され、タイマーが残らないことをパラメータ化して確認。
     it.each(['deadline', 'caller'] as const)(
       'cleans up a stalled App call after %s cancellation',
       async (mode) => {
@@ -371,6 +420,8 @@ describe('DaemonClient', () => {
       },
     );
   });
+  // 【補足】ACP トランスポート設定時でも MCP App 呼び出しは認証付き REST（直接 fetch）で送られ、
+  // Bearer トークンとクライアント ID が付き、呼び出し側の中断が伝わることを確認。
   it('calls MCP App tools through authenticated REST with bound client identity', async () => {
     const raw = { content: [], _meta: { token: 'private-test' } };
     const { fetch, calls } = recordingFetch(() => jsonResponse(200, raw));
@@ -412,7 +463,9 @@ describe('DaemonClient', () => {
     expect(calls[0].signal?.aborted).toBe(true);
   });
 
+  // 【補足】中断されたターン（プロンプト処理）を再開する `continueSession` のテスト。
   describe('continueSession', () => {
+    // 【補足】再開要求が REST で、クライアント ID とリプレイ用アンカーを付けて送られるか。
     it('admits continuation over REST with identity and replay anchors', async () => {
       const body = {
         accepted: true,
@@ -462,6 +515,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】「再開すべきものがない」応答はエラーにせず返し、拒否エラーはリトライせずそのまま投げるか。
     it('returns clean no-ops and preserves rejection errors without retry', async () => {
       const { fetch, calls } = recordingFetch(() =>
         calls.length === 1
@@ -480,6 +534,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(2);
     });
 
+    // 【補足】既に中断済みの AbortSignal を渡したら、そもそもリクエストを送らないか。
     it('does not submit an already aborted continuation', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -490,7 +545,10 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】デーモン再起動で中断されたセッションを一覧・一括再開する機能（restart recovery）のテスト。
+  // 特にタイムアウトの決め方（デーモンが告知する復元予算 × セッション数）が重要な検証対象。
   describe('restart recovery', () => {
+    // 【補足】中断セッション一覧を ACP トランスポートではなく REST で読むか。
     it('reads the interrupted-session batch over REST', async () => {
       const body = {
         workspaces: [
@@ -541,6 +599,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】選択したセッション群の一括再開も REST で送るか。
     it('continues the selected batch over REST', async () => {
       const body = {
         results: [
@@ -594,6 +653,8 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】一括再開のタイムアウトは汎用の 30 秒ではなく、capabilities の
+    // `limits.sessionRestoreTimeoutMs` から導出した値になるか（45 秒かかっても中断されない）。
     it('sizes a continuation from the advertised restore budget instead of the generic deadline', async () => {
       vi.useFakeTimers();
       try {
@@ -652,6 +713,8 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】予算はメンバー（セッション）数に比例して伸びる: 2 セッション分の導出予算が尽きるまで
+    // 中断せず、その瞬間に TimeoutError になる境界値テスト。
     it('does not abort at one budget and times out only after two derived budgets', async () => {
       vi.useFakeTimers();
       try {
@@ -698,6 +761,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】明示的に `fetchTimeoutMs: 0`（期限なし）を指定した場合は導出予算で上書きしないか。
     it('preserves an explicit zero deadline over the derived member budget', async () => {
       vi.useFakeTimers();
       try {
@@ -728,6 +792,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】クライアント全体のタイムアウトを明示した場合は、それをセッション数で掛け算せずそのまま使うか。
     it('lets an explicit global timeout win instead of multiplying the member count', async () => {
       vi.useFakeTimers();
       try {
@@ -757,6 +822,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】呼び出しごとのタイムアウト指定はセッション数と無関係にそのまま効くか。
     it('honors a per-call timeout independently of the member count', async () => {
       vi.useFakeTimers();
       try {
@@ -785,6 +851,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】ワークスペース単位のエラー結果は結果に残し、ルート自体の拒否は例外として返すか。
     it('preserves a per-workspace error and a route rejection', async () => {
       const member = {
         workspaces: [
@@ -815,7 +882,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】Goal（セッションの目標）スナップショットの取得・制御のテスト。
   describe('session Goal lifecycle', () => {
+    // 【補足】読み取りと制御操作がクライアント ID 付きで正しいルートに送られるか。
     it('reads and controls the authoritative snapshot with client identity', async () => {
       const response: GoalStateResponse = { snapshot: GOAL_SNAPSHOT };
       const { fetch, calls } = recordingFetch(() =>
@@ -846,6 +915,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[1]!.body!)).toEqual(request);
     });
 
+    // 【補足】Goal の競合（revision 不一致など）時、デーモンのボディを DaemonHttpError に保持して呼び出し側に渡すか。
     it('preserves a Goal conflict body through DaemonHttpError', async () => {
       const conflict = {
         error: 'Goal revision is stale',
@@ -868,6 +938,8 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】1 セッションあたりの保留プロンプト上限（pending prompt limit）の正規化関数のテスト。
+  // 未指定は 5、null / 0 / Infinity は「上限なし」、負数・小数・NaN は不正値として例外。
   describe('normalizePendingPromptLimit', () => {
     it('defaults undefined to 5', () => {
       expect(normalizePendingPromptLimit(undefined)).toBe(5);
@@ -888,6 +960,7 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】デーモン死活確認 `/health` のテスト。
   describe('health', () => {
     it('GETs /health and returns the body', async () => {
       const { fetch, calls } = recordingFetch(() =>
@@ -909,6 +982,7 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】チャンネル（Slack 等の外部連携）への同期通知ルートのテスト。
   describe('channel notify', () => {
     const notification = {
       text: 'service unavailable',
@@ -976,6 +1050,7 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】デーモン状態 `/daemon/status` のテスト。detail パラメータの有無を確認する。
   describe('daemonStatus', () => {
     it('GETs /daemon/status without a detail param by default', async () => {
       const body = { v: 1, detail: 'summary', status: 'ok', issues: [] };
@@ -1012,6 +1087,7 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペース内セッション検索 `searchWorkspaceSessions` のテスト。
   describe('searchWorkspaceSessions', () => {
     it('GETs the sessions search route with q and optional maxResults', async () => {
       const body = {
@@ -1051,6 +1127,8 @@ describe('DaemonClient', () => {
         `http://daemon/workspace/${encodeURIComponent('/work/a')}/sessions/search?q=qdrant`,
       );
       // The client composes the caller signal with its timeout signal.
+      // クライアントは呼び出し側のシグナルと自前のタイムアウト用シグナルを合成する
+      // （そのため渡したシグナルと同一オブジェクトにはならない）。
       const seen = calls[0]?.signal;
       expect(seen).toBeInstanceOf(AbortSignal);
       expect(seen?.aborted).toBe(false);
@@ -1069,6 +1147,7 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】UI のブランド情報（ロゴ・名称など）を返す `/brand` のテスト。
   describe('brand', () => {
     it('GETs /brand with the bearer header and returns the body', async () => {
       const brand = {
@@ -1093,6 +1172,11 @@ describe('DaemonClient', () => {
       // Callers swallow this and fall back to their built-in brand, so it must
       // reject rather than resolve `{}` — resolving would report "no brand
       // configured" for a daemon that was never successfully asked.
+      //
+      // 日本語
+      // 呼び出し側はこのエラーを握りつぶして組み込みのブランドにフォールバックする。だから
+      // `{}` で resolve せず reject しなければならない。resolve すると、一度も正常に問い合わせできて
+      // いないデーモンについて「ブランド未設定」と誤って報告してしまう。
       const { fetch } = recordingFetch(() => jsonResponse(404, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
 
@@ -1100,6 +1184,7 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】デーモンの機能告知 `/capabilities` のテスト。features タグ・limits・プロトコルバージョン等を返す。
   describe('capabilities', () => {
     it('GETs /capabilities and returns the v1 envelope', async () => {
       const envelope = {
@@ -1120,9 +1205,14 @@ describe('DaemonClient', () => {
       expect(caps.features).toContain('workspace_skill_settings_toggle');
       // #3803 §02: clients use `workspaceCwd` to pre-flight check +
       // omit `cwd` from `POST /session` (route falls back).
+      //
+      // 日本語
+      // #3803 §02: クライアントは `workspaceCwd` で事前チェックを行い、
+      // `POST /session` から `cwd` を省略できる（省略時はルート側が既定ワークスペースにフォールバックする）。
       expect(caps.workspaceCwd).toBe('/work/bound');
     });
 
+    // 【補足】protocolVersions を持たない古い v1 応答も受け付けるか（後方互換）。
     it('accepts old v1 envelopes without protocolVersions', async () => {
       const envelope: DaemonCapabilities = {
         v: 1,
@@ -1136,6 +1226,7 @@ describe('DaemonClient', () => {
       await expect(client.capabilities()).resolves.toEqual(envelope);
     });
 
+    // 【補足】マルチワークスペース関連のメタデータを落とさず保持するか。
     it('preserves multi-workspace capabilities metadata', async () => {
       const envelope: DaemonCapabilities = {
         v: 1,
@@ -1170,7 +1261,10 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】「最後のユーザー質問時刻」でのセッション並び替え（sortBy）のテスト。
+  // 古いデーモンは未知パラメータを 400 で拒否するので、機能タグを確認してから送る必要がある。
   describe('question-time sorting', () => {
+    // 【補足】機能タグ確認後、従来ルート・ワークスペース修飾ルート・一括カタログの全てに sortBy が渡るか。
     it('forwards sorting to legacy, qualified and batch routes after capability discovery', async () => {
       const { fetch, calls } = recordingFetch(({ url }) =>
         jsonResponse(
@@ -1209,6 +1303,7 @@ describe('DaemonClient', () => {
         'lastUserPromptAt',
       );
     });
+    // 【補足】機能がない古いデーモンには、本リクエストを送る前に DaemonCapabilityMissingError で止めるか。
     it('rejects unsupported sorting before sending a request to an older daemon', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { features: [] }),
@@ -1219,6 +1314,7 @@ describe('DaemonClient', () => {
       ).rejects.toBeInstanceOf(DaemonCapabilityMissingError);
       expect(calls).toHaveLength(1);
     });
+    // 【補足】既定値の並び順指定でさえ古いデーモンは拒否するので、同様に事前拒否するか。
     it('rejects the default sort value too, because older daemons reject the parameter', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { features: [] }),
@@ -1243,10 +1339,14 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】capabilities の取得結果を短時間キャッシュして再利用する仕組みのテスト。
+  // 一覧取得のたびに `/capabilities` を叩くと無駄なので、60 秒間は共有する。ただし
+  // 失敗結果や古い結果を再利用しない、クライアント間で共有しない、dispose 後は使わない、などの境界を確認する。
   describe('source capability preflight reuse', () => {
     const feature = 'session_source_metadata';
     afterEach(() => vi.restoreAllMocks());
 
+    // 【補足】逐次でも並行でも、異なる一覧系呼び出しで `/capabilities` 取得が 1 回だけになるか。
     it.each([false, true])(
       'shares discovery across legacy and qualified lists (concurrent: %s)',
       async (concurrent) => {
@@ -1287,6 +1387,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】`Date.now` をモックし、60 秒未満は再利用・60 秒ちょうどで再取得することを確認。
     it('reuses an initialization read and refreshes on demand at 60 seconds', async () => {
       const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
       const { fetch, calls } = recordingFetch(() =>
@@ -1305,6 +1406,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(2);
     });
 
+    // 【補足】明示的な再取得の途中なら、前のスナップショットを使わず新しい結果を待つか。
     it('waits for an explicit refresh instead of using the previous snapshot', async () => {
       let resolve!: (value: Response) => void;
       const pending = new Promise<Response>((done) => {
@@ -1330,6 +1432,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(2);
     });
 
+    // 【補足】追い越された古い取得結果（成功でも 503 失敗でも）がキャッシュに戻らないか。
     it.each([200, 503])(
       'does not restore an obsolete snapshot or failure (status: %s)',
       async (status) => {
@@ -1359,6 +1462,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】同時に発生したチェックは失敗した 1 リクエストを共有し、次回のチェックで再試行するか。
     it('shares a failed request and retries on the next check', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(calls.length === 1 ? 503 : 200, { features: [feature] }),
@@ -1380,6 +1484,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(2);
     });
 
+    // 【補足】キャッシュはクライアントインスタンスごとに分離され、ソース以外の機能チェックは常に最新を取るか。
     it('keeps clients isolated and non-source capability checks fresh', async () => {
       let features = [feature, 'workspace_memory_forget_scope'];
       const { fetch, calls } = recordingFetch(() =>
@@ -1405,6 +1510,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】dispose（破棄）後は遅れて届いた応答もキャッシュせず、DaemonTransportClosedError で拒否するか。
     it('does not reuse discovery after disposal, including a late response', async () => {
       let resolve!: (value: Response) => void;
       const pending = new Promise<Response>((done) => {
@@ -1423,7 +1529,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッションの成果物（artifacts。保存された HTML など）の取得・一覧・追加・削除のテスト。
   describe('session artifacts', () => {
+    // 【補足】ID がエンコードされ、認証ヘッダー付きで保存 HTML を読むか。
     it('reads saved HTML with encoded identities and daemon authentication', async () => {
       const { fetch, calls } = recordingFetch(() =>
         textResponse(200, '<h1>Saved</h1>'),
@@ -1448,6 +1556,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】保存 HTML が無い場合にフォールバックの別リクエストを送らずエラーにするか。
     it('surfaces missing saved HTML without a fallback request', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(404, { error: 'artifact_snapshot_unavailable' }),
@@ -1459,6 +1568,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(1);
     });
 
+    // 【補足】セッション ID をエンコードして一覧取得するか。
     it('lists session artifacts with an encoded session id', async () => {
       const envelope = {
         v: 1 as const,
@@ -1485,6 +1595,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】追加時にクライアント ID と JSON ボディを送るか。
     it('adds session artifacts with client identity and JSON body', async () => {
       const result = {
         v: 1 as const,
@@ -1517,6 +1628,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】削除時に ID のエンコードとクライアント ID 付与を行うか。
     it('removes session artifacts with encoded ids and client identity', async () => {
       const result = {
         v: 1 as const,
@@ -1545,7 +1657,10 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペース内ファイル操作（読み取り・stat・一覧・glob・アップロード・書き込み・編集）のテスト。
+  // baseUrl が相対パス（Web Shell が同一オリジンで使う形）でも URL を正しく組み立てられるかも確認する。
   describe('workspace file helpers', () => {
+    // 【補足】ファイル内容ハッシュ（楽観ロック用）の形式判定がデーモン側の正規表現と一致するか。
     it('validates daemon content hashes with the daemon regex', () => {
       expect(isDaemonContentHash(`sha256:${'a'.repeat(64)}`)).toBe(true);
       expect(isDaemonContentHash(`sha256:${'A'.repeat(64)}`)).toBe(false);
@@ -1554,6 +1669,7 @@ describe('DaemonClient', () => {
       expect(isDaemonContentHash(undefined)).toBe(false);
     });
 
+    // 【補足】テキスト読み取りでクエリパラメータとクライアント ID を送るか。
     it('reads text files with query params and client identity', async () => {
       const payload = {
         kind: 'file',
@@ -1581,6 +1697,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】続きを読むためのカーソル（cursor）を転送するか。
     it('forwards a workspace text cursor', async () => {
       const payload = {
         kind: 'file',
@@ -1611,6 +1728,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】バイナリ読み取りは base64 文字列のペイロードとして返すか。
     it('reads raw bytes as base64 payloads', async () => {
       const payload = {
         kind: 'file_bytes',
@@ -1634,6 +1752,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】相対 baseUrl でもバイナリ読み取りの URL を組み立てられるか。
     it('reads raw bytes with a relative base URL', async () => {
       const payload = {
         kind: 'file_bytes' as const,
@@ -1658,6 +1777,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】相対 baseUrl でもテキスト読み取りの URL を組み立てられるか。
     it('reads text files with a relative base URL', async () => {
       const payload = {
         kind: 'file',
@@ -1683,6 +1803,10 @@ describe('DaemonClient', () => {
 
       // maxBytes is the one GET /file option no test pinned on either base URL:
       // deleting its branch left the whole suite green.
+      //
+      // 日本語
+      // maxBytes は GET /file のオプションのうち、どちらの baseUrl でもテストで固定されていなかった唯一のもの:
+      // その分岐を消してもスイート全体が緑のままだった（だからここで固定する）。
       await expect(
         client.readWorkspaceFile('src/a.ts', {
           maxBytes: 100,
@@ -1695,6 +1819,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】相対 baseUrl での stat。
     it('stats files with a relative base URL', async () => {
       const payload = { kind: 'stat', path: 'src/a.ts', sizeBytes: 10 };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, payload));
@@ -1704,6 +1829,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('/daemon/stat?path=src%2Fa.ts');
     });
 
+    // 【補足】相対 baseUrl でのディレクトリ一覧。
     it('lists directories with a relative base URL', async () => {
       const payload = { kind: 'list', path: 'src', entries: [] };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, payload));
@@ -1713,6 +1839,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('/daemon/list?path=src');
     });
 
+    // 【補足】相対 baseUrl でのパス候補（補完用）取得。
     it('suggests workspace paths with a relative base URL', async () => {
       const payload = { suggestions: [] };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, payload));
@@ -1726,6 +1853,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】相対 baseUrl での glob 検索。
     it('globs with a relative base URL', async () => {
       const payload = { matches: [] };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, payload));
@@ -1735,6 +1863,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('/daemon/glob?pattern=**%2F*.ts');
     });
 
+    // 【補足】相対 baseUrl でのファイルアップロード。
     it('uploads files with a relative base URL', async () => {
       const payload = {
         kind: 'file_upload' as const,
@@ -1755,6 +1884,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('/daemon/file/upload?path=bin.dat');
     });
 
+    // 【補足】書き込み・編集が JSON ボディとクライアント ID で送られるか。
     it('writes and edits files with JSON bodies and client identity', async () => {
       const writeResult = {
         kind: 'file_write',
@@ -1829,6 +1959,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ハッシュ不一致（他者が先に書き換えた）時の構造化エラーボディを保持するか。
     it('preserves structured error bodies for hash conflicts', async () => {
       const body = {
         errorKind: 'hash_mismatch',
@@ -1851,7 +1982,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペース設定 1 項目の書き込み（scope/key/value）のテスト。
   describe('setWorkspaceSetting', () => {
+    // 【補足】ボディの形とクライアント ID の転送を確認。
     it('POSTs the scope/key/value body and forwards the client id', async () => {
       const result = { key: 'general.language', value: 'zh-CN', scope: 'user' };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, result));
@@ -1873,6 +2006,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-9');
     });
 
+    // 【補足】非 2xx 応答を DaemonHttpError に変換するか。
     it('propagates a non-2xx response as a DaemonHttpError', async () => {
       const body = { error: 'invalid scope', code: 'invalid_scope' };
       const { fetch } = recordingFetch(() => jsonResponse(400, body));
@@ -1887,7 +2021,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】Vision ブリッジ（画像入力の中継）設定 2 項目を 1 回でまとめて書くルートのテスト。
   describe('setVisionBridgeSettings', () => {
+    // 【補足】2 つの設定をワークスペース修飾ルートに 1 リクエストで送るか。
     it('POSTs both settings through the qualified workspace route', async () => {
       const result = {
         key: 'visionBridgeTimeoutMs',
@@ -1911,6 +2047,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】一括ルートが無い古いデーモンでも、個別書き込みへ勝手に分割しない（中途半端な状態を防ぐ）か。
     it('surfaces a missing batch route without falling back to separate writes', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(404, { error: 'Not found' }),
@@ -1929,7 +2066,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】モデル設定の読み込み・更新のテスト。
   describe('model configuration', () => {
+    // 【補足】設定済みモデルを読み、ウィンドウ（コンテキスト長等）のリセットを null で PATCH するか。
     it('loads configured models and patches a window reset as null', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { updated: true, requiresRestart: true }),
@@ -1947,6 +2086,7 @@ describe('DaemonClient', () => {
         contextWindowSize: null,
       });
     });
+    // 【補足】競合時は保存済みのように見せずエラーにするか。
     it('surfaces conflicts without reporting a saved window', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(409, { error: 'Model configuration changed' }),
@@ -1958,7 +2098,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】モデル削除 `deleteModel` とプロバイダー変更系の完了待ちのテスト。
   describe('deleteModel', () => {
+    // 【補足】DELETE を送り、ランタイム同期状態（未指定/適用済み/保留/失敗）をそのまま受け取るか。
     it.each([undefined, 'applied', 'deferred', 'failed'] as const)(
       'DELETEs /workspace/models and accepts runtime sync status %s',
       async (runtimeSync) => {
@@ -1995,6 +2137,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】非 2xx を DaemonHttpError にするか。
     it('propagates a non-2xx response as a DaemonHttpError', async () => {
       const body = { error: 'model not found', code: 'model_not_found' };
       const { fetch } = recordingFetch(() => jsonResponse(404, body));
@@ -2008,6 +2151,7 @@ describe('DaemonClient', () => {
       expect((err as DaemonHttpError).body).toEqual(body);
     });
 
+    // 【補足】既定では削除パイプライン全体の完了を待つ（汎用タイムアウトで途中中断しない）か。
     it('waits for the complete delete pipeline by default', async () => {
       vi.useFakeTimers();
       try {
@@ -2045,6 +2189,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】既定ではプロバイダーのインストールパイプライン完了まで待つか。
     it('waits for the complete provider-install pipeline by default', async () => {
       vi.useFakeTimers();
       try {
@@ -2084,6 +2229,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】明示的なタイムアウト指定がプロバイダー変更系で尊重されるか（パラメータ化）。
     it.each([
       ['delete', 10, true],
       ['delete', 0, false],
@@ -2137,7 +2283,11 @@ describe('DaemonClient', () => {
     );
   });
 
+  // 【補足】読み取り系の状態ルート（MCP・ツール・スキル・Git・GitHub・環境・プレフライト等）と、
+  // その周辺の Git 操作ルートのテスト。多くは「正しい URL に GET し、応答をそのまま返す」ことを確認する。
+  // ACP トランスポート（acp-http / acp-ws）が設定されていても、これらは REST で送られる点も重要。
   describe('read-only status routes', () => {
+    // 【補足】各ワークスペース状態ルートに GET し、ペイロードを加工せず返すかを一括確認。
     it('GETs workspace status routes and returns payloads unchanged', async () => {
       const mcp: DaemonWorkspaceMcpStatus = {
         v: 1,
@@ -2254,6 +2404,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】ACP トランスポート利用時でも、ワークスペース制御系ルートは REST（直接 fetch）を使うか。
     it.each(['acp-http', 'acp-ws'] as const)(
       'uses REST for ACP workspace control routes with %s',
       async (transportType) => {
@@ -2303,6 +2454,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】主ワークスペースとワークスペース修飾の両ランタイムルートが REST を使うか。
     it.each(['acp-http', 'acp-ws'] as const)(
       'uses REST for primary and qualified runtime routes with %s',
       async (transportType) => {
@@ -2394,6 +2546,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】MCP 設定の再読み込みが主・修飾どちらのルートでも REST で送られるか。
     it('reloads primary and workspace-qualified MCP settings over REST', async () => {
       const result = { accepted: true };
       const { fetch, calls } = recordingFetch(() => jsonResponse(202, result));
@@ -2418,6 +2571,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】ワークスペース単位の MCP 設定・ランタイムのルートを使うか。
     it('uses the workspace-scoped MCP config and runtime REST routes', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { activation: 'reconciling' }),
@@ -2504,6 +2658,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】デーモンが動くホスト側でワークスペースを（エディタ等で）開かせる要求。
     it('asks the daemon host to open the workspace locally', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -2524,6 +2679,7 @@ describe('DaemonClient', () => {
       expect(calls.map((call) => call.body)).toEqual(['{}']);
     });
 
+    // 【補足】デーモンのホスト側でワークスペースのターミナルを開かせる要求。
     it('asks the daemon host to open a terminal in the workspace', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -2544,6 +2700,7 @@ describe('DaemonClient', () => {
       expect(calls.map((call) => call.body)).toEqual(['{"target":"terminal"}']);
     });
 
+    // 【補足】Git 状態を主・修飾ルートの両方で REST から読むか。
     it('reads primary and workspace-qualified Git status over REST', async () => {
       const primary = {
         v: 1 as const,
@@ -2592,6 +2749,7 @@ describe('DaemonClient', () => {
       expect(transportFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】Git の無視（ignored）パス問い合わせが、選択ワークスペースとセッションの cwd に対して行われるか。
     it('queries ignored paths against the selected workspace and session cwd', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { v: 1, ignoredPaths: ['helper.log'] }),
@@ -2632,6 +2790,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】Git 状態のクエリ文字列を cwd / wait オプションから組み立てるか。
     it('builds Git status query strings from cwd/wait options', async () => {
       const status = {
         v: 1 as const,
@@ -2662,6 +2821,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】差分一覧とファイル単位の差分ハンク（リネーム時の oldPath 含む）を読むか。
     it('reads Git diff list and per-file hunks (incl. rename oldPath) over REST', async () => {
       const diffList = {
         v: 1 as const,
@@ -2706,14 +2866,17 @@ describe('DaemonClient', () => {
 
       await expect(client.workspaceGitDiff()).resolves.toEqual(diffList);
       // Without oldPath: no &oldPath= query segment.
+      // oldPath なし: クエリに &oldPath= を付けない。
       await expect(client.workspaceGitDiffFile('src/new.ts')).resolves.toEqual(
         hunks,
       );
       // With oldPath: urlEncoded into the query for rename detection.
+      // oldPath あり: リネーム検出のため URL エンコードしてクエリに含める。
       await expect(
         client.workspaceGitDiffFile('src/new.ts', 'src/old.ts'),
       ).resolves.toEqual(hunks);
       // Workspace-qualified variant routes through /workspaces/:cwd/git/diff/file.
+      // ワークスペース修飾版は /workspaces/:cwd/git/diff/file を経由する。
       await expect(
         client.workspaceByCwd('/work/secondary').workspaceGitDiffFile('a.ts'),
       ).resolves.toEqual(hunks);
@@ -2731,6 +2894,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】diff / log / コミット詳細の URL に cwd クエリを付けるか。
     it('appends cwd query parameter to git diff, log, and commit-detail URLs', async () => {
       const ok = { v: 1 as const, workspaceCwd: '/w', available: true };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, ok));
@@ -2759,6 +2923,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】excludeRefs を exclude クエリとして両クライアントで転送するか。
     it('forwards excludeRefs as the exclude query parameter on both clients', async () => {
       const ok = { v: 1 as const, workspaceCwd: '/w', available: true };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, ok));
@@ -2780,6 +2945,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】ワークスペース修飾の GitHub プルリクエスト一覧を REST で読むか。
     it('reads workspace-qualified GitHub pull requests over REST', async () => {
       const list = {
         v: 1 as const,
@@ -2810,6 +2976,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】PR の変更ファイル一覧を cwd と sessionId 付きで取得するか。
     it('fetches a PR file list over REST with cwd and sessionId', async () => {
       const files = {
         v: 1 as const,
@@ -2837,6 +3004,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】セッションに紐付いた PR のリポジトリ（owner/repo）をクエリで渡すか。
     it('forwards the bound PR repo slug as a query parameter', async () => {
       const files = {
         v: 1 as const,
@@ -2868,9 +3036,14 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】repo が空文字なら送らず、ルート側にローカル（cwd の Git）で PR を解決させるか。
     it('omits an empty repo slug so the route resolves the PR locally', async () => {
       // An empty repo means "not supplied"; forwarding `repo=` would hand the
       // route a supplied-but-empty value it must reject with 400.
+      //
+      // 日本語
+      // 空の repo は「指定なし」を意味する。`repo=` を送ると、ルートは「指定されたが空」という値を受け取り、
+      // 400 で拒否しなければならなくなる。
       const files = {
         v: 1 as const,
         workspaceCwd: '/work/secondary',
@@ -2896,6 +3069,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】Git の変更系操作（commit・worktree 削除など）と GitHub 作成系メソッドの送り先を確認。
     it('routes the git mutation and GitHub create methods over REST', async () => {
       const ok = { v: 1 as const, workspaceCwd: '/work/secondary' };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, ok));
@@ -2939,6 +3113,9 @@ describe('DaemonClient', () => {
       ]);
       // The destructive one carries the path it was asked for and the force
       // flag the second click adds.
+      //
+      // 日本語
+      // 破壊的な操作（worktree 削除）は、要求されたパスと、2 回目のクリック（確認）で付く force フラグを運ぶ。
       expect(JSON.parse(calls[10]!.body!)).toEqual({
         path: '/work/secondary/.qwen/wt',
         force: true,
@@ -2964,6 +3141,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】Git リモート（remote）の一覧・追加・削除の送り先を確認。
     it('routes the git remotes methods over REST', async () => {
       const remotes = {
         v: 1 as const,
@@ -2998,11 +3176,17 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[2]!.body!)).toEqual({ name: 'origin' });
     });
 
+    // 【補足】リモート削除で呼び出しごとのタイムアウトが効くか。
     it('applies an explicit per-call timeout on git remote remove', async () => {
       // The third argument reaches fetchWithTimeout: a 5ms per-call
       // budget aborts a stalling request fast, while the client-wide
       // default (30s) would still be pending at the barrier. The fetch
       // double honors the abort signal the way real fetch does.
+      //
+      // 日本語
+      // 第 3 引数は fetchWithTimeout に届く: 呼び出しごとの 5ms 予算は止まったリクエストを素早く中断するが、
+      // クライアント全体の既定値（30 秒）だとバリア（確認時点）でもまだ保留中のはず。
+      // fetch のテストダブルは本物の fetch と同じように中断シグナルに従う。
       const fetch = vi.fn(
         (_input: RequestInfo | URL, init?: RequestInit) =>
           new Promise<Response>((_resolve, reject) => {
@@ -3026,6 +3210,7 @@ describe('DaemonClient', () => {
       expect(outcome).toBe('aborted');
     });
 
+    // 【補足】リモート追加でも呼び出しごとのタイムアウトが効くか。
     it('applies an explicit per-call timeout on git remote add', async () => {
       const fetch = vi.fn(
         (_input: RequestInfo | URL, init?: RequestInit) =>
@@ -3057,6 +3242,7 @@ describe('DaemonClient', () => {
       expect(outcome).toBe('aborted');
     });
 
+    // 【補足】Git リモート系メソッドが cwd をクエリで渡すか。
     it('passes cwd as a query parameter on the git remotes methods', async () => {
       const ok = { v: 1 as const, workspaceCwd: '/work/secondary' };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, ok));
@@ -3077,6 +3263,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】Git 変更系メソッドが cwd をクエリで渡すか。
     it('passes cwd as a query parameter on git mutation methods', async () => {
       const ok = { v: 1 as const, workspaceCwd: '/work/secondary' };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, ok));
@@ -3105,6 +3292,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】管理対象 worktree の cwd を使う場合、sessionId もクエリに付けて紐付けるか。
     it('binds a managed worktree cwd to its session id', async () => {
       const ok = { v: 1 as const, workspaceCwd: '/work/secondary' };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, ok));
@@ -3124,6 +3312,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】git pull は時間がかかるので、呼び出しごとのタイムアウトでクライアント既定値より長く待てるか。
     it('lets workspaceGitPull outsize the client default fetch timeout', async () => {
       let resolveResponse: ((value: Response) => void) | undefined;
       const slowFetch = vi.fn(
@@ -3147,6 +3336,11 @@ describe('DaemonClient', () => {
       // The stash/force flows chain several git commands server-side; the
       // per-call timeout must override the 1ms client budget and the option
       // must stay out of the JSON body sent to the route.
+      //
+      // 日本語
+      // stash / force の流れではサーバー側で複数の git コマンドを連鎖実行する。呼び出しごとのタイムアウトは
+      // クライアントの 1ms 予算を上書きしなければならず、このオプションはルートに送る JSON ボディに
+      // 含めてはならない（クライアント内部の設定値なので）。
       const inflight = client.workspaceGitPull({ stash: true }, 1_000);
       setTimeout(() => {
         resolveResponse?.(jsonResponse(200, { success: true, output: '' }));
@@ -3159,6 +3353,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ワークスペース修飾ルートでも pull のタイムアウトが転送されるか。
     it('forwards the per-call pull timeout on the workspace-qualified route', async () => {
       let resolveResponse: ((value: Response) => void) | undefined;
       const slowFetch = vi.fn(
@@ -3194,6 +3389,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】checkout の競合解決オプションを両ルートでボディに入れるか。
     it('sends checkout resolution options in the body on both routes', async () => {
       const ok = {
         branch: 'feat/thing',
@@ -3228,6 +3424,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】checkout もクライアント既定タイムアウトより長く待てるか。
     it('lets workspaceGitCheckout outsize the client default fetch timeout', async () => {
       let resolveResponse: ((value: Response) => void) | undefined;
       const slowFetch = vi.fn(
@@ -3270,6 +3467,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ワークスペース修飾ルートでも checkout のタイムアウトが転送されるか。
     it('forwards the per-call checkout timeout on the workspace-qualified route', async () => {
       let resolveResponse: ((value: Response) => void) | undefined;
       const slowFetch = vi.fn(
@@ -3316,6 +3514,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】ACP の事前起動（preheat）はクライアント既定タイムアウトより長く待てるか。
     it('lets ACP preheat wait longer than the client default timeout', async () => {
       let resolveResponse: ((value: Response) => void) | undefined;
       const slowFetch = vi.fn(
@@ -3353,6 +3552,8 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ランタイム確保（ensure runtime）のタイムアウトが「サーバー期限 + クライアント余裕（headroom）」か。
+    // クライアントがサーバーより先に諦めると、サーバーの構造化エラーを受け取れなくなるため。
     it.each([
       ['primary', (client: DaemonClient) => client.ensureWorkspaceRuntime()],
       [
@@ -3400,6 +3601,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】`/workspace/preflight`（起動前チェック結果）をそのまま返すか。
     it('GETs /workspace/preflight and returns the preflight envelope unchanged', async () => {
       const preflight: DaemonWorkspacePreflightStatus = {
         v: 1,
@@ -3432,6 +3634,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】`/workspace/env`（環境情報）をそのまま返すか。
     it('GETs /workspace/env and returns the env envelope unchanged', async () => {
       const env: DaemonWorkspaceEnvStatus = {
         v: 1,
@@ -3457,6 +3660,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】MCP サーバー名を URL エンコードしてツール一覧を取得するか。
     it('GETs /workspace/mcp/:server/tools with URL encoding', async () => {
       const toolsStatus = {
         v: 1,
@@ -3476,6 +3680,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】MCP サーバー名を URL エンコードしてリソース一覧を取得するか。
     it('GETs /workspace/mcp/:server/resources with URL encoding', async () => {
       const resourcesStatus = {
         v: 1,
@@ -3495,6 +3700,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】`/workspace/tools`（利用可能ツール一覧）を取得するか。
     it('GETs /workspace/tools and returns the tools envelope', async () => {
       const toolsStatus = {
         v: 1,
@@ -3514,6 +3720,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】保存済みワークフロー定義を ID エンコード付きで取得するか。
     it('GETs a saved workflow definition with encoded ids', async () => {
       const status = {
         v: 1 as const,
@@ -3549,6 +3756,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】セッション単位の状態ルート（context・LSP・tasks 等）がセッション ID をエンコードして呼ぶか。
     it('GETs session status routes with encoded session ids', async () => {
       const context: DaemonSessionContextStatus = {
         v: 1,
@@ -3695,6 +3903,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】セッションのエージェント一覧・トレース・添付ファイル取得で、クライアント ID と中断が伝わるか。
     it('GETs session agents, trace, and attachments with identity and cancellation', async () => {
       const controller = new AbortController();
       const { signal } = controller;
@@ -3758,6 +3967,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】`workspaceProviders()`（モデルプロバイダー一覧）の「実行中リクエストの重複排除（in-flight dedup）」のテスト。
+  // 同時に複数の呼び出し元が同じ情報を要求したとき、HTTP リクエストを 1 本にまとめて Promise を共有する。
+  // `deferredJson()` は応答タイミングをテスト側から制御できる遅延 Promise（Java の CompletableFuture に相当）。
   describe('workspaceProviders in-flight dedup', () => {
     const providersBody: DaemonWorkspaceProvidersStatus = {
       v: 1,
@@ -3780,6 +3992,7 @@ describe('DaemonClient', () => {
       };
     }
 
+    // 【補足】ルートクライアントからの同時呼び出しが 1 リクエストを共有するか。
     it('shares one request between concurrent root callers', async () => {
       const deferred = deferredJson();
       const { fetch, calls } = recordingFetch(() => deferred.response);
@@ -3797,6 +4010,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(1);
     });
 
+    // 【補足】ワークスペース修飾クライアントからの同時呼び出しも 1 リクエストを共有するか。
     it('shares one request between concurrent workspace-scoped callers', async () => {
       const deferred = deferredJson();
       const { fetch, calls } = recordingFetch(() => deferred.response);
@@ -3814,6 +4028,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(1);
     });
 
+    // 【補足】失敗時のエラーに自分のルート名（ラベル）を含めるか。
     it('reports its own route label when the read fails', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(500, { error: 'boom' }),
@@ -3828,6 +4043,7 @@ describe('DaemonClient', () => {
       ).rejects.toThrow('GET /workspaces/:workspace/providers');
     });
 
+    // 【補足】dispose をまたいで実行中リクエストを共有しないか。
     it('does not share an in-flight read across disposal', async () => {
       const never = new Promise<Response>(() => {});
       const { fetch, calls } = recordingFetch(() => never);
@@ -3840,6 +4056,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(1);
     });
 
+    // 【補足】タイムアウト無効時は重複排除しない（永久に終わらない Promise を共有し続けないため）。
     it('skips dedup when the fetch timeout is disabled', async () => {
       const never = new Promise<Response>(() => {});
       const { fetch, calls } = recordingFetch(() => never);
@@ -3854,6 +4071,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(2);
     });
 
+    // 【補足】共有 Promise が完了した後の呼び出しは新しいリクエストを送るか（キャッシュではない）。
     it('issues a fresh request once the shared promise settles', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, providersBody),
@@ -3865,6 +4083,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(2);
     });
 
+    // 【補足】ルートとワークスペース修飾の読み取りを同一視しないか。
     it('never aliases root and workspace-scoped reads', async () => {
       const { fetch, calls } = recordingFetch((req) =>
         jsonResponse(200, { ...providersBody, workspaceCwd: req.url }),
@@ -3885,6 +4104,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】失敗は同時呼び出し全員に伝わり、その後は回復するか。
     it('propagates a rejection to every concurrent caller and recovers', async () => {
       const deferred = deferredJson();
       const { fetch, calls } = recordingFetch(() =>
@@ -3901,12 +4121,15 @@ describe('DaemonClient', () => {
       await expect(first).rejects.toThrow('boom');
       await expect(second).rejects.toThrow('boom');
       // The failed entry must be cleared so the next call is not poisoned.
+      // 失敗したエントリは消しておかなければならない。そうしないと次の呼び出しまで失敗に汚染される。
       await expect(client.workspaceProviders()).resolves.toEqual(providersBody);
       expect(calls).toHaveLength(2);
     });
   });
 
+  // 【補足】セッションのエクスポート（HTML 等）のテスト。添付ファイルのメタデータ解析も確認する。
   describe('exportSession', () => {
+    // 【補足】既定の HTML エクスポートを GET し、添付メタデータを解析するか。
     it('GETs the default HTML export and parses attachment metadata', async () => {
       const { fetch, calls } = recordingFetch(() =>
         textResponse(200, '<html>export</html>', {
@@ -3947,6 +4170,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】要求したエクスポート形式を渡すか。
     it('passes the requested export format', async () => {
       const { fetch, calls } = recordingFetch(() =>
         textResponse(200, '# export', {
@@ -3967,6 +4191,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('http://daemon/session/s-1/export?format=md');
     });
 
+    // 【補足】非 2xx を DaemonHttpError にするか。
     it('throws DaemonHttpError on non-2xx', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, {
@@ -3984,6 +4209,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】ACP トランスポートがあっても、ファイル的な応答なので直接 REST で取得するか。
     it('uses direct REST fetch even when an ACP transport is configured', async () => {
       const { fetch, calls } = recordingFetch(() =>
         textResponse(200, '{}', {
@@ -4024,7 +4250,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッションのトランスクリプト（会話履歴）のページ取得のテスト。
   describe('getSessionTranscriptPage', () => {
+    // 【補足】直接 REST でページ単位のトランスクリプトを取得するか。
     it('GETs a paged transcript over direct REST', async () => {
       const body = {
         v: 1,
@@ -4066,6 +4294,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】後ろ向き（古い方向）へのページングをクエリにエンコードするか。
     it('encodes backward transcript pagination', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -4087,6 +4316,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】「このレコードより前」という境界をエンコードするか。
     it('encodes a before-record transcript boundary', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -4108,6 +4338,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】スナップショットに固定したターンアンカーをエンコードするか。
     it('encodes a snapshot-bound transcript turn anchor', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -4132,6 +4363,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】ACP トランスポートがあっても直接 REST を使うか。
     it('uses direct REST fetch even when an ACP transport is configured', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -4168,6 +4400,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('http://daemon/session/s-1/transcript');
     });
 
+    // 【補足】非 2xx を DaemonHttpError にするか。
     it('throws DaemonHttpError on non-2xx transcript responses', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, {
@@ -4183,7 +4416,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ターン索引（各ターンの軽量メタデータ）のページ取得のテスト。
   describe('getSessionTurnIndexPage', () => {
+    // 【補足】疎な（sparse）メタデータページを直接 REST で取得するか。
     it('GETs a sparse metadata page over direct REST', async () => {
       const body = {
         v: 1 as const,
@@ -4214,7 +4449,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】サブエージェント（親ツール呼び出しから起動された子エージェント）のセッション解決のテスト。
   describe('resolveSubagentSession', () => {
+    // 【補足】エンコードした親ツール呼び出し ID から詳細セッションを解決するか。
     it('resolves an encoded parent tool call to a detail session', async () => {
       const body = {
         sessionId: 'subagent.virtual',
@@ -4238,6 +4475,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】親ツール呼び出し経由でサブエージェントを取り消せるか。
     it('cancels a subagent through its parent tool call', async () => {
       const body = { cancelled: true };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, body));
@@ -4255,7 +4493,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッションの巻き戻し（rewind）系呼び出しがどのトランスポートを使うかのテスト。
   describe('session rewind transport', () => {
+    // 【補足】REST 専用の rewind 呼び出しは、ネゴシエーション済みの素の fetch を再利用するか。
     it('reuses the negotiated native fetch for REST-only rewind calls', async () => {
       const negotiatedFetch = vi.fn(async (input: string | URL | Request) => {
         const url = String(input);
@@ -4300,6 +4540,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】所有者を意識した REST で、認証・クライアント ID・タイムアウト・真偽値ボディを付けて送るか。
     it('forces owner-aware REST with auth, client id, timeout, and boolean body', async () => {
       const { fetch, calls } = recordingFetch((req) => {
         if (req.url.endsWith('/rewind/snapshots')) {
@@ -4365,6 +4606,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】シェル実行は設定済みトランスポートのまま送るか（REST に強制しない）。
     it('keeps shell on the configured transport', async () => {
       const nativeFetch = vi.fn(async () => {
         throw new Error('native REST fetch must not handle ACP shell');
@@ -4406,7 +4648,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】Bearer トークン認証ヘッダーの付与テスト。
   describe('bearer auth', () => {
+    // 【補足】token 指定時に Authorization: Bearer を付けるか。
     it('attaches Authorization: Bearer when token is set', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { status: 'ok' }),
@@ -4420,6 +4664,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['authorization']).toBe('Bearer secret');
     });
 
+    // 【補足】token が無ければ Authorization ヘッダー自体を付けないか。
     it('omits Authorization when no token', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { status: 'ok' }),
@@ -4429,6 +4674,12 @@ describe('DaemonClient', () => {
       // assertion into a false positive ("got Bearer <leaked-value>"
       // instead of the expected `undefined`). Snapshot + restore in a
       // try/finally so the rest of the suite sees the same env state.
+      //
+      // 日本語
+      // 防御策: テストランナーから QWEN_SERVER_TOKEN が環境変数として継承されていると、
+      // PR 27 の環境変数フォールバックが働いてしまい、このアサーションが誤った結果になる
+      // （期待値 `undefined` ではなく "Bearer <漏れた値>" になる）。try/finally で退避・復元し、
+      // スイートの他のテストが同じ環境変数状態を見られるようにする。
       const ORIGINAL = process.env['QWEN_SERVER_TOKEN'];
       delete process.env['QWEN_SERVER_TOKEN'];
       try {
@@ -4441,6 +4692,9 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】明示トークンが無いとき環境変数 QWEN_SERVER_TOKEN を使うフォールバックのテスト。
+    // `process.env` はプロセス全体で共有される（Java の System.getenv と違い書き換え可能）ため、
+    // 各テストで退避・復元して他のテストに影響しないようにしている。
     describe('QWEN_SERVER_TOKEN env fallback (PR 27 / #4175 v0.16-alpha)', () => {
       const ORIGINAL = process.env['QWEN_SERVER_TOKEN'];
       afterEach(() => {
@@ -4448,6 +4702,7 @@ describe('DaemonClient', () => {
         else process.env['QWEN_SERVER_TOKEN'] = ORIGINAL;
       });
 
+      // 【補足】明示トークンなしなら環境変数の値を使うか。
       it('uses QWEN_SERVER_TOKEN when no explicit token is passed', async () => {
         process.env['QWEN_SERVER_TOKEN'] = 'env-token-abc';
         const { fetch, calls } = recordingFetch(() =>
@@ -4458,6 +4713,7 @@ describe('DaemonClient', () => {
         expect(calls[0]?.headers['authorization']).toBe('Bearer env-token-abc');
       });
 
+      // 【補足】明示した opts.token が環境変数より優先されるか。
       it('explicit opts.token wins over env', async () => {
         process.env['QWEN_SERVER_TOKEN'] = 'env-token-loses';
         const { fetch, calls } = recordingFetch(() =>
@@ -4472,12 +4728,18 @@ describe('DaemonClient', () => {
         expect(calls[0]?.headers['authorization']).toBe('Bearer explicit-wins');
       });
 
+      // 【補足】空文字・空白だけの環境変数は「未設定」と同じ扱いか。
       it('treats empty / whitespace-only env var as unset', async () => {
         // A stale `export QWEN_SERVER_TOKEN=""` would otherwise let the
         // Authorization header through as `Bearer ` (no token), which
         // the daemon rejects but is confusing to debug. PR 27 collapses
         // empty / whitespace-only onto the same "unset" branch as
         // truly-unset; verify both shapes here.
+        //
+        // 日本語
+        // 古い `export QWEN_SERVER_TOKEN=""` が残っていると、Authorization ヘッダーが `Bearer `（トークンなし）
+        // として送られてしまう。デーモンは拒否するが、原因が分かりにくい。PR 27 では空文字・空白のみを
+        // 本当に未設定の場合と同じ分岐にまとめた。ここでは両方の形を検証する。
         process.env['QWEN_SERVER_TOKEN'] = '   ';
         const { fetch, calls } = recordingFetch(() =>
           jsonResponse(200, { status: 'ok' }),
@@ -4487,11 +4749,16 @@ describe('DaemonClient', () => {
         expect(calls[0]?.headers['authorization']).toBeUndefined();
       });
 
+      // 【補足】環境変数の前後の空白を取り除くか。
       it('strips leading/trailing whitespace from env var', async () => {
         // Matches the daemon-side `--token` trim behavior — handy for
         // `export QWEN_SERVER_TOKEN="$(cat token.txt)"` where `cat`
         // produces a trailing newline that would otherwise corrupt
         // the Authorization header value.
+        //
+        // 日本語
+        // デーモン側の `--token` の trim 動作に合わせている。`export QWEN_SERVER_TOKEN="$(cat token.txt)"`
+        // のように `cat` が末尾改行を付ける場合、そのままだと Authorization ヘッダーの値が壊れるので便利。
         process.env['QWEN_SERVER_TOKEN'] = '  trimmed-value  \n';
         const { fetch, calls } = recordingFetch(() =>
           jsonResponse(200, { status: 'ok' }),
@@ -4503,6 +4770,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッション作成（または既存へのアタッチ）`createOrAttachSession` のテスト。
+  // 起動時設定（モデル・推論強度 reasoning effort）の事前機能確認と結果検証、sessionId 指定、
+  // cwd / sessionScope / modelServiceId などボディ組み立ての互換性を確認する。
   describe('createOrAttachSession', () => {
     const startupConfig = {
       modelServiceId: 'gpt-5.4(openai)',
@@ -4513,6 +4783,7 @@ describe('DaemonClient', () => {
       effectiveReasoning: { state: 'enabled', effort: 'high' },
     };
 
+    // 【補足】SDK が受け付ける推論強度の各値について、送信と結果（effectiveReasoning）の確認が通るか。
     it.each(DAEMON_REASONING_SELECTIONS)(
       'accepts and confirms the SDK reasoning selection %s',
       async (reasoningEffort) => {
@@ -4546,6 +4817,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】トグルのみの既定値は受理し、`none` 要求なのに推論が有効で返ってきたら拒否するか。
     it('accepts a toggle-only default and rejects enabled reasoning for a none request', async () => {
       for (const reasoningEffort of ['default', 'none'] as const) {
         const { fetch } = recordingFetch((request) =>
@@ -4574,6 +4846,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】起動時設定を事前確認してから送り、デーモンの適用結果を読むか。
     it('preflights and serializes startup configuration and reads its confirmation', async () => {
       const { fetch, calls } = recordingFetch((request) =>
         request.url.endsWith('/capabilities')
@@ -4597,6 +4870,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[1]!.body!)).toEqual({ startupConfig });
     });
 
+    // 【補足】モデルのみ指定のとき、推論強度を勝手に補完して送らないか。
     it('serializes model-only startup without inventing a reasoning selection', async () => {
       const modelOnly = { modelServiceId: 'gpt-4.1(openai)' };
       const { fetch, calls } = recordingFetch((request) =>
@@ -4618,6 +4892,7 @@ describe('DaemonClient', () => {
       ).toEqual({ startupConfig: modelOnly });
     });
 
+    // 【補足】起動時設定の機能がないデーモンでは、セッションを作らずにエラーにするか。
     it('does not create when the daemon lacks startup capability', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { v: 1, features: [] }),
@@ -4629,6 +4904,7 @@ describe('DaemonClient', () => {
       expect(calls.every((call) => call.method === 'GET')).toBe(true);
     });
 
+    // 【補足】デーモンが適用を確認しない／不正な値を返した結果は拒否するか（パラメータ化）。
     it.each([
       {},
       {
@@ -4680,11 +4956,16 @@ describe('DaemonClient', () => {
       ).rejects.toThrow('did not confirm');
     });
 
+    // 【補足】矛盾する起動時設定は、通信する前に拒否するか。
     it('rejects startup conflicts before any transport call', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
       // The local rejection carries the daemon's stable code, so one
       // code-based catch covers both sides of the transport.
+      //
+      // 日本語
+      // ローカルで拒否するエラーもデーモンと同じ安定したコードを持つので、コードによる catch 1 つで
+      // トランスポートの両側（ローカル拒否とサーバー拒否）を扱える。
       await expect(
         client.createOrAttachSession({ startupConfig, sessionScope: 'single' }),
       ).rejects.toMatchObject({
@@ -4703,6 +4984,7 @@ describe('DaemonClient', () => {
       expect(calls).toEqual([]);
     });
 
+    // 【補足】sessionId 指定は作成前に機能確認し、ボディに含め、応答の ID と一致するか検証するか。
     it('gates sessionId before mutation, serializes it, and verifies the response', async () => {
       const requested = '550E8400-E29B-41D4-A716-446655440000';
       const { fetch, calls } = recordingFetch((request) =>
@@ -4735,6 +5017,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】session_id_override 機能がなければ作成（状態変更）をしないか。
     it('does not mutate when session_id_override is unavailable', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -4758,6 +5041,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】壊れた capabilities 応答は「機能なし」として扱うか。
     it('treats a malformed capabilities envelope as missing capability', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -4780,6 +5064,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】デーモンが別の sessionId を返したらプロトコルエラーにするか。
     it('throws a protocol error when the daemon returns a different sessionId', async () => {
       const { fetch } = recordingFetch((request) =>
         request.url.endsWith('/capabilities')
@@ -4807,6 +5092,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】cwd をボディに入れて POST するか。
     it('POSTs cwd in the body', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -4825,12 +5111,18 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ cwd: '/work/a' });
     });
 
+    // 【補足】workspaceCwd 未指定なら cwd キー自体を送らないか（サーバー側フォールバックのため）。
     it('omits cwd when workspaceCwd is not provided (#3803 §02)', async () => {
       // Per #3803 §02 the daemon route falls back to its bound
       // workspace when `cwd` is absent. The SDK relies on
       // JSON.stringify stripping `undefined` values, so an
       // omitted `workspaceCwd` ends up as "no `cwd` key" on the
       // wire — exactly the fallback shape the server expects.
+      //
+      // 日本語
+      // #3803 §02 により、`cwd` が無い場合デーモンのルートはバインド済みワークスペースにフォールバックする。
+      // SDK は JSON.stringify が `undefined` の値を取り除くことに頼っているので、`workspaceCwd` を
+      // 省略するとワイヤー上では「`cwd` キーなし」になる。これはまさにサーバーが期待するフォールバックの形。
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
           sessionId: 's-1',
@@ -4843,12 +5135,18 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({});
     });
 
+    // 【補足】空文字の workspaceCwd はそのまま送り、サーバーに 400 を出させるか（バグを隠さない）。
     it('forwards empty-string workspaceCwd verbatim so the server can 400 it', async () => {
       // `workspaceCwd: ""` is a likely client-side bug shape. A
       // truthy-guard SDK would silently drop the field and let the
       // server's fallback bind the session — masking the bug. We
       // forward it verbatim so the server's
       // `cwd must be an absolute path when provided` 400 surfaces.
+      //
+      // 日本語
+      // `workspaceCwd: ""` はクライアント側のバグでありがちな形。真偽値判定でガードする SDK だと
+      // このフィールドを黙って落とし、サーバーのフォールバックがセッションをバインドしてしまう＝バグが隠れる。
+      // だからそのまま転送し、サーバーの `cwd must be an absolute path when provided` 400 を表面化させる。
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(400, { error: 'bad cwd' }),
       );
@@ -4859,6 +5157,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ cwd: '' });
     });
 
+    // 【補足】modelServiceId 指定時に転送するか。
     it('forwards modelServiceId when supplied', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -4878,6 +5177,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】セッションのソース（作成元）メタデータを転送するか。
     it('forwards session source metadata when supplied', async () => {
       const { fetch, calls } = recordingFetch((request) =>
         request.url.endsWith('/capabilities')
@@ -4915,6 +5215,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】古いデーモンには作成前にソースメタデータを拒否するか。
     it('rejects source metadata before creating against an old daemon', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -4937,6 +5238,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】クライアント ID はボディではなくヘッダーで送るか。
     it('sends client identity in a header, not the request body', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -4956,11 +5258,17 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ cwd: '/work/a' });
     });
 
+    // 【補足】sessionScope 指定時に転送するか。
     it('forwards sessionScope when supplied (#4175 PR 5)', async () => {
       // Per-request scope override: clients pre-flight
       // `caps.features.session_scope_override` and pass `'single'` /
       // `'thread'` here when they want to override the daemon-wide
       // default. Symmetric SDK shape with `modelServiceId`.
+      //
+      // 日本語
+      // リクエスト単位のスコープ上書き: クライアントは `caps.features.session_scope_override` を事前確認し、
+      // デーモン全体の既定を上書きしたいときにここへ `'single'` / `'thread'` を渡す。
+      // SDK の形は `modelServiceId` と対称にしている。
       for (const sessionScope of ['single', 'thread'] as const) {
         const { fetch, calls } = recordingFetch(() =>
           jsonResponse(200, {
@@ -4981,12 +5289,18 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】sessionScope が無ければボディにキー自体を出さないか（後方互換）。
     it('omits sessionScope from the body when the field is absent', async () => {
       // Backward-compat: a caller that doesn't set the field must not
       // surface a `sessionScope` key on the wire — old daemons reading
       // an unknown body key is fine, but the omitted-key shape is what
       // we tested before #4175 PR 5 and what every existing caller
       // observes.
+      //
+      // 日本語
+      // 後方互換: フィールドを設定しない呼び出し元では、ワイヤーに `sessionScope` キーを出してはならない。
+      // 古いデーモンが未知のボディキーを読むこと自体は問題ないが、キーを省略した形こそ #4175 PR 5 以前に
+      // テストしていた形であり、既存の全呼び出し元が観測している形だから。
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
           sessionId: 's-1',
@@ -5000,6 +5314,7 @@ describe('DaemonClient', () => {
       expect(body).not.toHaveProperty('sessionScope');
     });
 
+    // 【補足】400 応答で例外を投げるか。
     it('throws on 400', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, { error: 'bad cwd' }),
@@ -5011,6 +5326,10 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ACP 子プロセスの起動を伴うセッション操作（作成・worktree リセット・復元）のタイムアウト決定ロジックのテスト。
+  // 汎用の 30 秒では子プロセス起動が終わる前にクライアントが中断してしまうため、
+  // capabilities の `limits.sessionRestoreTimeoutMs` + 余裕（headroom）を使う。その優先順位・下限・
+  // 上限（JavaScript のタイマー上限 MAX_TIMER_DELAY_MS ≒ 24.8 日）の扱いを境界値で確認する。
   describe('session operation deadlines', () => {
     it.each([
       [
@@ -5029,6 +5348,11 @@ describe('DaemonClient', () => {
         // daemon bounds by its initialize budget. That budget is advertised
         // through `limits.sessionRestoreTimeoutMs`; the generic 30s request
         // deadline aborted a create the daemon was still completing.
+        //
+        // 日本語
+        // どちらのルートも ACP 子プロセスとのハンドシェイク後に応答し、デーモンはそれを initialize 予算で
+        // 制限している。その予算は `limits.sessionRestoreTimeoutMs` で告知される。汎用の 30 秒リクエスト期限だと、
+        // デーモンがまだ完了処理中の作成をクライアントが中断してしまっていた。
         vi.useFakeTimers();
         try {
           let signal: AbortSignal | undefined;
@@ -5072,9 +5396,14 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】クライアント全体のタイムアウトを明示した場合は、告知された予算より優先されるか。
     it('lets an explicit global timeout win over the advertised session budget', async () => {
       // Precedence, not just the derived branch: an operator who configured a
       // 20s client deadline must not silently get the daemon's 90s budget.
+      //
+      // 日本語
+      // 導出された分岐だけでなく優先順位も確認する: 20 秒のクライアント期限を設定した運用者が、
+      // 黙ってデーモンの 90 秒予算に置き換えられてはならない。
       vi.useFakeTimers();
       try {
         let signal: AbortSignal | undefined;
@@ -5117,9 +5446,14 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】予算が告知されていない場合は復元の既定値にフォールバックするか。
     it('falls back to the restore default when no budget was advertised', async () => {
       // Clients that create before reading capabilities (qwen-live, the VS
       // Code companion) have no advertised value to size from.
+      //
+      // 日本語
+      // capabilities を読む前にセッションを作るクライアント（qwen-live、VS Code コンパニオン）には、
+      // 予算を決めるための告知値が無い。
       vi.useFakeTimers();
       try {
         let signal: AbortSignal | undefined;
@@ -5146,6 +5480,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】復元予算が短くても、生成（spawn）系の期限が汎用リクエスト期限を下回らないか（下限 floor）。
     it.each([
       [
         'create',
@@ -5163,6 +5498,11 @@ describe('DaemonClient', () => {
         // may sit far below the spawn cost `--initialize-timeout-ms` allows.
         // Sized from it alone, a spawn aborted at 5s + 10s headroom = 15s, which
         // is under the 30s generic request deadline it replaced.
+        //
+        // 日本語
+        // `--session-restore-timeout-ms` は復元用の運用者向け設定（knob）で、`--initialize-timeout-ms` が
+        // 許す生成コストよりずっと低く設定されていることがある。それだけを元に決めると、生成は
+        // 5 秒 + 余裕 10 秒 = 15 秒で中断され、置き換え前の汎用 30 秒期限より短くなってしまう。
         vi.useFakeTimers();
         try {
           let signal: AbortSignal | undefined;
@@ -5204,6 +5544,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】告知予算がタイマー上限を超える場合でも、期限なしにならず上限で頭打ち（clamp）されるか。
     it.each([
       [
         'create',
@@ -5224,6 +5565,12 @@ describe('DaemonClient', () => {
         // and attached no AbortSignal, so a stalled daemon held the create or
         // worktree reset for the process lifetime (#14588 R1-4). It now clamps
         // to the ceiling instead.
+        //
+        // 日本語
+        // `--session-restore-timeout-ms` は `MAX_TIMER_DELAY_MS` まで受け付け、導出期限はさらに余裕を足すので、
+        // 合法な最大値だと上限を超える。以前はこのオーバーフローが `0` を返し、`fetchWithTimeout` はそれを
+        // 「期限なし」と解釈していた: 生成はタイマーを設定せず AbortSignal も付けないため、止まったデーモンが
+        // プロセスが終わるまで作成や worktree リセットを抱え続けた（#14588 R1-4）。現在は上限に clamp する。
         vi.useFakeTimers();
         try {
           let signal: AbortSignal | undefined;
@@ -5257,11 +5604,17 @@ describe('DaemonClient', () => {
           const outcome = start(client).catch((error: unknown) => error);
           // Clamped to the ceiling, so a deadline is armed at all — the whole
           // point of the fix: before it, `signal` stayed undefined forever.
+          // 上限に clamp されるので、とにかく期限が設定される。これが修正の要点: 修正前は `signal` が永遠に undefined だった。
           expect(signal).toBeDefined();
           // One millisecond short of the ceiling it must still be live. The
           // advances sum to exactly `MAX_TIMER_DELAY_MS`, so the timer fires on
           // the final tick: flooring the clamp at 30s (or an off-by-one
           // `MAX_TIMER_DELAY_MS - 1`) aborts earlier and reds this line.
+          //
+          // 日本語
+          // 上限の 1ms 手前ではまだ生きていなければならない。進めた時間の合計がちょうど `MAX_TIMER_DELAY_MS` なので、
+          // タイマーは最後の tick で発火する。clamp の下限を 30 秒にしたり、`MAX_TIMER_DELAY_MS - 1` のような
+          // off-by-one があると、より早く中断されてこの行が赤（失敗）になる。
           await vi.advanceTimersByTimeAsync(2_147_483_647 - 1);
           expect(signal?.aborted).toBe(false);
           await vi.advanceTimersByTimeAsync(1);
@@ -5272,11 +5625,17 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】明示的な `fetchTimeoutMs: 0` は生成ルートでも期限なしのまま維持されるか。
     it('keeps an explicit fetchTimeoutMs: 0 unbounded on the spawn routes', async () => {
       // The doc on `resolveSessionSpawnTimeoutMs` promises an explicit deadline
       // is returned verbatim, and `0` there asks for no deadline. The clamp
       // above is only for a *derived* `0`, so this pins the override that a
       // careless change would sweep away (#14588 R1-3).
+      //
+      // 日本語
+      // `resolveSessionSpawnTimeoutMs` のドキュメントは、明示した期限はそのまま返すと約束しており、そこでの
+      // `0` は「期限なし」を意味する。上の clamp は *導出された* `0` だけが対象なので、不注意な変更で
+      // 消されかねない上書き動作をここで固定する（#14588 R1-3）。
       vi.useFakeTimers();
       try {
         let signal: AbortSignal | undefined;
@@ -5319,6 +5678,15 @@ describe('DaemonClient', () => {
         // `advanceTimersByTimeAsync` also drains the microtask chain inside the
         // fire-and-forget create, so this waits for the request to reach the
         // wire rather than racing it.
+        //
+        // 日本語
+        // `signal` は生成リクエストがワイヤーに届いて初めて代入される。だから undefined であることを確認しても、
+        // それだけでは「期限が無い」ことの証明にならない: ワイヤーに届く前にリクエストを落とす後の変更
+        // （検証での throw、追加された機能 pre-flight、`init` を転送しなくなったトランスポート）でも `signal` は
+        // undefined のままでこのケースは緑になり、明示の `0` が R3-2 の警告する 24.8 日の期限に黙って変わってしまう。
+        // だから先にリクエストの到達を固定し、次に期限を確認する。
+        // `advanceTimersByTimeAsync` は投げっぱなし（fire-and-forget）の作成内部のマイクロタスク連鎖も消化するので、
+        // リクエストがワイヤーに届くのを競合せずに待てる。
         await vi.advanceTimersByTimeAsync(100);
         const spawnCalls = fetchMock.mock.calls.filter(
           ([input]) => !String(input).endsWith('/capabilities'),
@@ -5334,9 +5702,13 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】復元ルートでは、低い予算設定に下限を適用しない（下限は生成ルート専用）か。
     it('keeps a low restore pin unfloored on the restore route', async () => {
       // The floor above is deliberately spawn-only: restore keeps the
       // advertised budget as-is, so 5000 + 10s headroom still aborts at 15s.
+      //
+      // 日本語
+      // 上の下限は意図的に生成専用: 復元は告知予算をそのまま使うので、5000 + 余裕 10 秒 = 15 秒で中断される。
       vi.useFakeTimers();
       try {
         let signal: AbortSignal | undefined;
@@ -5378,7 +5750,11 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】プロンプト送信 `prompt` のテスト。エージェントへのメッセージ送信の中核。
+  // 1 セッションの保留プロンプト数をローカルでも数えて上限を守ること（スロットの確保と解放）、
+  // 202 受理後に SSE でターン完了を待つ流れ、中断・エラー時のスロット解放漏れがないことを確認する。
   describe('prompt', () => {
+    // 【補足】プロンプトのボディを POST し、エージェントの応答を返すか。
     it('POSTs the prompt body and returns the agent response', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { stopReason: 'end_turn' }),
@@ -5394,6 +5770,7 @@ describe('DaemonClient', () => {
       expect(body.prompt).toEqual([{ type: 'text', text: 'hi' }]);
     });
 
+    // 【補足】sessionId を URL エンコードするか。
     it('url-encodes the sessionId', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { stopReason: 'end_turn' }),
@@ -5405,6 +5782,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('http://daemon/session/with%2Fslash/prompt');
     });
 
+    // 【補足】プロンプトにクライアント ID ヘッダーを付けるか。
     it('sends client identity header on prompts', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { stopReason: 'end_turn' }),
@@ -5419,11 +5797,17 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】呼び出し側の AbortSignal が fetch まで伝わるか。
     it('forwards a caller AbortSignal through to fetch (A-UsQ)', async () => {
       // The bridge already supports per-prompt cancellation via the
       // signal arg on `sendPrompt`; the SDK had the parameter wired
       // but no test, so a regression that dropped it on the floor
       // would silently leave callers unable to cancel.
+      //
+      // 日本語
+      // ブリッジは `sendPrompt` の signal 引数によるプロンプト単位の取り消しを既にサポートしている。
+      // SDK もパラメータは配線済みだったがテストが無く、それを落とす退行が起きても
+      // 呼び出し側が黙って取り消せなくなるだけで気付けなかった。
       const fetch = vi.fn(
         (_input: RequestInfo | URL, init?: RequestInit) =>
           new Promise<Response>((_res, rej) => {
@@ -5444,6 +5828,7 @@ describe('DaemonClient', () => {
       ).rejects.toThrow();
     });
 
+    // 【補足】保留プロンプト上限に達したら、送信せずローカルで DaemonPendingPromptLimitError にするか。
     it('rejects locally when a session reaches the pending prompt cap', async () => {
       const { fetch, calls } = recordingFetch((req) => {
         if (req.url.endsWith('/session/s-1/prompt')) {
@@ -5498,6 +5883,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】サーバーの「キュー満杯」応答も同じ上限エラーに変換するか。
     it('maps server prompt queue full responses to the pending prompt limit error', async () => {
       const { fetch } = recordingFetch((req) => {
         if (req.url.endsWith('/session/s-1/prompt')) {
@@ -5529,6 +5915,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】非ブロッキング（応答を待たない）プロンプトでも同様に変換するか。
     it('maps server prompt queue full responses on non-blocking prompts', async () => {
       const { fetch } = recordingFetch((req) => {
         if (req.url.endsWith('/session/s-1/prompt')) {
@@ -5561,6 +5948,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】リソースを固定（pin）したプロンプトはスナップショット機能を確認してから送り、受理内容を検証するか。
     it('requires snapshot capability before posting a pinned prompt and verifies its receipt', async () => {
       const digest = 'a'.repeat(64);
       const body = {
@@ -5607,6 +5995,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】固定プロンプトの受理応答に、使えるイベントカーソルとプロンプト ID が必須か。
     it('requires a usable event cursor and prompt identity in a pinned acceptance', async () => {
       for (const receipt of [
         { lastEventId: 0 },
@@ -5629,6 +6018,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】矛盾したリソース固定は、古いデーモンに接続する前に拒否するか。
     it('rejects inconsistent resource pinning before contacting a legacy daemon', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -5655,6 +6045,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(0);
     });
 
+    // 【補足】ネイティブスキルのセッション効果機能を事前確認し、受理内容を検証するか。
     it('checks native skill session effects capability before sending and verifies its receipt', async () => {
       const body = {
         prompt: [{ type: 'text' as const, text: 'guarded' }],
@@ -5693,6 +6084,7 @@ describe('DaemonClient', () => {
       ).toHaveLength(1);
     });
 
+    // 【補足】非ブロッキングプロンプトで不正クライアント ID 応答を適切なエラーに変換するか。
     it('maps invalid client id responses on non-blocking prompts', async () => {
       const { fetch, calls } = recordingFetch((req) => {
         if (req.url.endsWith('/session/s-1/prompt')) {
@@ -5733,6 +6125,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-stale');
     });
 
+    // 【補足】ブロッキングプロンプトで不正クライアント ID 応答のあと、ローカルのスロットを解放するか。
     it('releases the local prompt slot after invalid client id responses on blocking prompts', async () => {
       let promptRequests = 0;
       const { fetch, calls } = recordingFetch((req) => {
@@ -5792,6 +6185,7 @@ describe('DaemonClient', () => {
       expect(calls.filter((c) => c.url.endsWith('/prompt'))).toHaveLength(2);
     });
 
+    // 【補足】既に中断済みのシグナルならスロットを確保しないか。
     it('does not reserve a local prompt slot for a pre-aborted signal', async () => {
       const { fetch, calls } = recordingFetch((req) => {
         if (req.url.endsWith('/session/s-1/prompt')) {
@@ -5839,6 +6233,7 @@ describe('DaemonClient', () => {
       await active;
     });
 
+    // 【補足】ターン完了でローカルの保留スロットを解放するか。
     it('releases the local pending prompt slot after turn completion', async () => {
       let nextPromptId = 0;
       const { fetch, calls } = recordingFetch((req) => {
@@ -5872,10 +6267,15 @@ describe('DaemonClient', () => {
       expect(calls.filter((c) => c.url.endsWith('/prompt'))).toHaveLength(2);
     });
 
+    // 【補足】202 応答のイベントエポック（eventEpoch）を完了待ち SSE 購読に渡すか。
     it('passes the 202 envelope eventEpoch to the turn-completion subscription (DAEMON-001)', async () => {
       // A daemon restart between the 202 accept and the follow-up
       // subscription must surface as an epoch mismatch, so the cursor
       // and the epoch from the same envelope have to travel together.
+      //
+      // 日本語
+      // 202 受理から後続の購読までの間にデーモンが再起動した場合は、エポック不一致として表面化させなければならない。
+      // そのためカーソルと、同じ応答から得たエポックは必ずセットで運ぶ。
       const { fetch, calls } = recordingFetch((req) => {
         if (req.url.endsWith('/session/s-1/prompt')) {
           return jsonResponse(202, {
@@ -5902,6 +6302,7 @@ describe('DaemonClient', () => {
       expect(eventsCall?.headers['x-qwen-event-epoch']).toBe('epoch-202');
     });
 
+    // 【補足】古いデーモンで eventEpoch が無ければエポックヘッダーを付けないか。
     it('omits the epoch header when the 202 envelope has no eventEpoch (older daemon)', async () => {
       const { fetch, calls } = recordingFetch((req) => {
         if (req.url.endsWith('/session/s-1/prompt')) {
@@ -5925,6 +6326,7 @@ describe('DaemonClient', () => {
       expect(eventsCall?.headers['x-qwen-event-epoch']).toBeUndefined();
     });
 
+    // 【補足】turn_error イベントでもスロットを解放するか。
     it('releases the local pending prompt slot after turn_error', async () => {
       let nextPromptId = 0;
       const { fetch, calls } = recordingFetch((req) => {
@@ -5968,6 +6370,7 @@ describe('DaemonClient', () => {
       expect(calls.filter((c) => c.url.endsWith('/prompt'))).toHaveLength(2);
     });
 
+    // 【補足】SSE が終了した場合もスロットを解放するか。
     it('releases the local pending prompt slot when SSE ends', async () => {
       let nextPromptId = 0;
       const { fetch, calls } = recordingFetch((req) => {
@@ -6001,6 +6404,7 @@ describe('DaemonClient', () => {
       expect(calls.filter((c) => c.url.endsWith('/prompt'))).toHaveLength(2);
     });
 
+    // 【補足】SSE が呼び出し側の理由で reject した場合、受理済みターンを取り消すか（パラメータ化）。
     it.each([
       { reason: 'caller stopped', expected: 'interrupted' },
       { reason: undefined, expected: 'interrupted' },
@@ -6052,6 +6456,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】接続済み SSE のボディが中断されたら受理済みターンを取り消すか。
     it('cancels an accepted turn when an already connected SSE body is aborted', async () => {
       let reading = false;
       const { fetch, calls } = recordingFetch((req) => {
@@ -6095,6 +6500,7 @@ describe('DaemonClient', () => {
       ).toEqual({ _meta: { 'qwen.cancelReason': 'interrupted' } });
     });
 
+    // 【補足】呼び出し側の中断後にスロットを解放するか。
     it('releases the local pending prompt slot after caller abort', async () => {
       let nextPromptId = 0;
       const { fetch, calls } = recordingFetch((req) => {
@@ -6140,7 +6546,10 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】既存セッションの読み込み（load、履歴リプレイ付き）と再開（resume）のテスト。
+  // ボディの組み立てに加え、復元タイムアウトの決め方（呼び出し単位 > クライアント全体 > 告知予算 > 既定 70 秒）を確認する。
   describe('loadSession / resumeSession', () => {
+    // 【補足】`/session/:id/load` に任意の cwd を付けて POST するか。
     it('POSTs /session/:id/load with optional cwd', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -6169,6 +6578,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.signal).toBeNull();
     });
 
+    // 【補足】復元要求にクライアント ID ヘッダーを付けるか。
     it('sends client identity headers on restore requests', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -6187,6 +6597,7 @@ describe('DaemonClient', () => {
       expect(calls[1]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】`/session/:id/resume` で cwd が無ければ省略するか。
     it('POSTs /session/:id/resume and omits cwd when absent', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -6203,6 +6614,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({});
     });
 
+    // 【補足】resume のボディから load 専用のリプレイ用フィールドを除くか。
     it('omits load-only replay fields from the resume wire body', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -6215,6 +6627,10 @@ describe('DaemonClient', () => {
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
       // Untyped (plain-JS) callers can still pass the load-shaped request;
       // the wire builder keeps dropping the load-only fields on resume.
+      //
+      // 日本語
+      // 型の無い（素の JS の）呼び出し元は今でも load 形式のリクエストを渡せる。
+      // ワイヤー用ビルダーは resume では load 専用フィールドを落とし続ける。
       await client.resumeSession('s-1', {
         workspaceCwd: '/w',
         historyPageSize: 100,
@@ -6226,6 +6642,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ cwd: '/w' });
     });
 
+    // 【補足】ソース機能がないデーモンには、復元時のソースメタデータを送らないか。
     it.each(['load', 'resume'] as const)(
       'omits restore source metadata over %s when the daemon lacks the capability',
       async (action) => {
@@ -6268,6 +6685,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】ソース機能の確認自体が失敗したら、安全側に倒して（fail closed）失敗させるか。
     it.each(['load', 'resume'] as const)(
       'fails %s closed when source capability probing fails',
       async (action) => {
@@ -6303,6 +6721,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】復元失敗を DaemonHttpError にするか。
     it('throws DaemonHttpError on restore failures', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'missing' }),
@@ -6313,6 +6732,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】復元は汎用 30 秒ではなく 70 秒（デーモン予算 60 秒 + 余裕 10 秒）を使うか。
     it('uses a 70s restore timeout instead of the generic 30s default', async () => {
       vi.useFakeTimers();
       try {
@@ -6333,6 +6753,11 @@ describe('DaemonClient', () => {
         // budget plus 10s of headroom; collapsing it onto the server budget
         // would make the client abort race the daemon's own deadline and cost
         // the caller the structured retryable 504 this exists to deliver.
+        //
+        // 日本語
+        // 範囲ではなく境界値そのものを固定する。既定値はデーモン予算 60 秒 + 余裕 10 秒。サーバー予算と同じにすると、
+        // クライアントの中断がデーモン自身の期限と競合し、この仕組みが届けるはずの構造化された
+        // リトライ可能な 504 を呼び出し側が受け取れなくなる。
         await vi.advanceTimersByTimeAsync(69_999);
         expect(signal?.aborted).toBe(false);
         await vi.advanceTimersByTimeAsync(1);
@@ -6342,6 +6767,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】呼び出し単位のタイムアウトに負数・小数・NaN を渡したら拒否するか。
     it.each([-1, 1.5, Number.NaN])(
       'rejects a per-request restore timeout of %s',
       async (timeoutMs) => {
@@ -6354,11 +6780,17 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】タイマー上限を超える呼び出し単位のタイムアウトは「クライアントタイマーなし」として扱うか。
     it('disables the client timer for a per-request timeout past the ceiling', async () => {
       // Not a rejection: an over-ceiling delay is treated as "no client timer",
       // matching the derived-capability path. The hazard being defended is
       // `setTimeout` compressing such a delay to about a millisecond, which
       // would abort the restore immediately with a spurious TimeoutError.
+      //
+      // 日本語
+      // 拒否ではない: 上限超えの遅延は、導出した機能値の経路と同じく「クライアントタイマーなし」として扱う。
+      // 防いでいる危険は、`setTimeout` がそのような遅延を約 1ms に縮めてしまうこと。そうなると復元が直ちに
+      // 偽の TimeoutError で中断される。
       vi.useFakeTimers();
       try {
         let signal: AbortSignal | undefined;
@@ -6380,6 +6812,10 @@ describe('DaemonClient', () => {
         // No abort signal is attached at all — the request is left to the
         // daemon's own deadline rather than a client timer that would fire in
         // about a millisecond.
+        //
+        // 日本語
+        // 中断シグナルを一切付けない。約 1ms で発火してしまうクライアントタイマーではなく、
+        // デーモン自身の期限に任せる。
         expect(signal).toBeUndefined();
         await vi.advanceTimersByTimeAsync(300_000);
         void outcome;
@@ -6388,6 +6824,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】呼び出し単位のタイムアウトがクライアント全体の明示値より優先されるか。
     it('honors per-request timeout before an explicit global timeout', async () => {
       vi.useFakeTimers();
       try {
@@ -6419,6 +6856,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】呼び出し単位の指定がなければクライアント全体の明示値を使うか。
     it('uses an explicit global timeout when the request has no override', async () => {
       vi.useFakeTimers();
       try {
@@ -6447,6 +6885,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】REST / ACP-HTTP / ACP-WS いずれのトランスポートでもタイムアウトした復元を中断するか。
     it.each(['rest', 'acp-http', 'acp-ws'] as const)(
       'aborts a timed-out restore over %s transport',
       async (transportType) => {
@@ -6490,6 +6929,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】告知された復元予算をキャッシュし、暗黙の capabilities 取得は行わないか。
     it('caches the advertised restore budget without implicit capability fetches', async () => {
       vi.useFakeTimers();
       try {
@@ -6530,6 +6970,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】新しい取得が 200（空）や 503 でも、直近の成功した復元予算を保持するか。
     it.each([200, 503])(
       'keeps the latest successful restore budget when newer discovery returns %s',
       async (newerStatus) => {
@@ -6590,10 +7031,15 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】クライアント全体の明示タイムアウトが告知予算より優先されるか。
     it('lets an explicit global timeout win over the advertised budget', async () => {
       // Precedence, not just each branch in isolation: reordering the last two
       // branches to prefer the advertised budget would silently stretch a
       // caller's configured 20s SLA to 90s with every other test still green.
+      //
+      // 日本語
+      // 各分岐単独ではなく優先順位を確認する: 最後の 2 分岐の順序を入れ替えて告知予算を優先するようにすると、
+      // 呼び出し側が設定した 20 秒の SLA が黙って 90 秒に伸び、しかも他のテストは全部緑のままになる。
       vi.useFakeTimers();
       try {
         let restoreSignal: AbortSignal | undefined;
@@ -6638,6 +7084,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】導出した復元タイマーが JavaScript の上限を超える場合はタイマーを無効にするか。
     it('disables a derived restore timer beyond the JavaScript ceiling', async () => {
       const { fetch, calls } = recordingFetch((req) =>
         req.url.endsWith('/capabilities')
@@ -6664,7 +7111,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッションの分岐（branch。会話を途中から枝分かれさせる）のテスト。
   describe('branchSession', () => {
+    // 【補足】v1 の「最新状態からの分岐」がすぐ使える形で返るか。
     it('keeps the v1 latest-state branch immediately usable', async () => {
       const reply = {
         sessionId: 'branch-live',
@@ -6699,6 +7148,7 @@ describe('DaemonClient', () => {
       expect(calls[1]?.headers['x-qwen-client-id']).toBe('branch-client');
     });
 
+    // 【補足】過去のチェックポイントからの分岐をエンコード済みルートに POST するか。
     it('posts the historical checkpoint to the encoded session route', async () => {
       const reply = {
         sessionId: 'branch-1',
@@ -6731,6 +7181,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】過去からの分岐で worktree 隔離指定を送るか。
     it('posts worktree isolation for a historical branch', async () => {
       const reply = {
         sessionId: 'branch-worktree',
@@ -6767,6 +7218,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】分岐専用の期限で分岐要求を中断するか。
     it('aborts a branch request after the branch-specific deadline', async () => {
       vi.useFakeTimers();
       let requestSignal: AbortSignal | null | undefined;
@@ -6802,7 +7254,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】「分岐点が古い（stale）」エラーかどうかを判定する型ガード関数のテスト。
   describe('isStaleBranchPointError', () => {
+    // 【補足】デーモンの stale-branch エラー契約に合うものを受け入れるか。
     it('accepts the daemon stale-branch contract', () => {
       expect(
         isStaleBranchPointError(
@@ -6815,6 +7269,7 @@ describe('DaemonClient', () => {
       ).toBe(true);
     });
 
+    // 【補足】似ているが契約に合わないエラーは拒否するか。
     it('rejects lookalike errors', () => {
       expect(
         isStaleBranchPointError(
@@ -6833,7 +7288,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】サイドタスク（本筋とは別の補助セッション）作成のテスト。
   describe('createSideTaskSession', () => {
+    // 【補足】専用エンドポイントを使うか。
     it('uses the dedicated side-task endpoint', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(201, {
@@ -6865,7 +7322,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】サブセッションへのメッセージ送信のテスト。
   describe('sendToSubSession', () => {
+    // 【補足】呼び出し元セッションの sub-sessions ルートに送るか。
     it('posts the send to the sub-sessions route of the caller', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(202, { sessionId: 'kid', workspaceCwd: '/work/b' }),
@@ -6889,6 +7348,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】送信結果の報告を tasks ルートに問い合わせるか。
     it('asks the tasks route for the sends it reports back', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -6911,7 +7371,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】実行中ターンの取り消し `cancel` のテスト。
   describe('cancel', () => {
+    // 【補足】`/cancel` に POST し、204（ボディなし）を許容するか。
     it('POSTs /cancel and tolerates 204', async () => {
       const { fetch, calls } = recordingFetch(
         () => new Response(null, { status: 204 }),
@@ -6923,6 +7385,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.body).toBe('{}');
     });
 
+    // 【補足】取り消しにクライアント ID ヘッダーを付けるか。
     it('sends client identity header on cancel', async () => {
       const { fetch, calls } = recordingFetch(
         () => new Response(null, { status: 204 }),
@@ -6932,6 +7395,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】404 で例外を投げるか。
     it('throws on 404', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'unknown', sessionId: 's-1' }),
@@ -6943,7 +7407,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ハートビート（クライアント生存通知）のテスト。
   describe('heartbeat', () => {
+    // 【補足】空の JSON ボディで POST し、結果を返すか。
     it('POSTs /heartbeat with an empty JSON body and returns the result', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -6962,6 +7428,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.body).toBe('{}');
     });
 
+    // 【補足】クライアント ID ヘッダーを付けるか。
     it('sends the client identity header when provided', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -6976,6 +7443,7 @@ describe('DaemonClient', () => {
       expect(result.clientId).toBe('client-1');
     });
 
+    // 【補足】未知セッションの 404 を DaemonHttpError にするか。
     it('throws DaemonHttpError on 404 (unknown session)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'unknown', sessionId: 's-1' }),
@@ -6986,6 +7454,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】不正クライアント ID の 400 を DaemonHttpError にするか。
     it('throws DaemonHttpError on 400 invalid_client_id', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, {
@@ -7000,7 +7469,10 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ツール実行の許可要求（permission）への応答のテスト。
+  // 複数クライアントが同時に応答しうるので、404 は「他のクライアントが先に応答した（競争に負けた）」として false を返す。
   describe('respondToPermission', () => {
+    // 【補足】200 で true を返すか。
     it('returns true on 200', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -7011,6 +7483,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('http://daemon/permission/req-1');
     });
 
+    // 【補足】許可の投票にクライアント ID ヘッダーを付けるか。
     it('sends client identity header on permission votes', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -7022,6 +7495,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】404（競争に負けた）で false を返すか。
     it('returns false on 404 (lost the race)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'unknown', requestId: 'req-1' }),
@@ -7033,6 +7507,7 @@ describe('DaemonClient', () => {
       expect(accepted).toBe(false);
     });
 
+    // 【補足】400（不正な outcome）で例外を投げるか。
     it('throws on 400 (malformed outcome)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, { error: 'bad outcome' }),
@@ -7045,6 +7520,7 @@ describe('DaemonClient', () => {
       ).rejects.toMatchObject({ status: 400 });
     });
 
+    // 【補足】セッション単位の許可投票ルートに POST するか。
     it('POSTs session-scoped permission votes', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -7061,6 +7537,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】セッション単位でも 404 は false か。
     it('returns false on session-scoped permission 404', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'missing' }),
@@ -7073,6 +7550,7 @@ describe('DaemonClient', () => {
       ).resolves.toBe(false);
     });
 
+    // 【補足】200 / 404 以外は例外を投げるか。
     it('respondToSessionPermission throws on non-200/non-404 responses', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, {
@@ -7092,7 +7570,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッション終了 `closeSession`（DELETE）のテスト。
   describe('closeSession', () => {
+    // 【補足】DELETE を送り、204 で void を返すか。
     it('sends DELETE to /session/:id and returns void on 204', async () => {
       const { fetch, calls } = recordingFetch(
         () => new Response(null, { status: 204 }),
@@ -7103,6 +7583,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('DELETE');
     });
 
+    // 【補足】404 は既に消えているだけなので成功扱い（冪等）か。
     it('returns void on 404 (idempotent — session already gone)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'not found' }),
@@ -7111,6 +7592,7 @@ describe('DaemonClient', () => {
       await expect(client.closeSession('s-1')).resolves.toBeUndefined();
     });
 
+    // 【補足】クライアント ID ヘッダーを付けるか。
     it('sends client identity header', async () => {
       const { fetch, calls } = recordingFetch(
         () => new Response(null, { status: 204 }),
@@ -7120,6 +7602,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】500 で例外を投げるか。
     it('throws on 500', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(500, { error: 'boom' }),
@@ -7131,7 +7614,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッションデータの一括削除のテスト。
   describe('deleteSessionsData', () => {
+    // 【補足】sessionIds をボディに入れて POST し、結果を返すか。
     it('POSTs to /sessions/delete with sessionIds in body and returns result', async () => {
       const result = {
         removed: ['s-1', 's-2'],
@@ -7149,6 +7634,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】クライアント ID ヘッダーを付けるか。
     it('sends client identity header', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { removed: [], notFound: [], errors: [] }),
@@ -7158,6 +7644,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】Content-Type: application/json を付けるか。
     it('sends Content-Type application/json', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { removed: [], notFound: [], errors: [] }),
@@ -7167,6 +7654,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['content-type']).toBe('application/json');
     });
 
+    // 【補足】非 2xx を DaemonHttpError にするか。
     it('throws DaemonHttpError on non-2xx', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(500, { error: 'boom' }),
@@ -7178,7 +7666,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッションデータのアーカイブ／アーカイブ解除のテスト。
   describe('archiveSessionsData / unarchiveSessionsData', () => {
+    // 【補足】アーカイブ要求を POST し結果を返すか。
     it('POSTs to /sessions/archive with sessionIds in body and returns result', async () => {
       const result = {
         archived: ['s-1'],
@@ -7198,6 +7688,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】アーカイブ解除要求を POST し結果を返すか。
     it('POSTs to /sessions/unarchive with sessionIds in body and returns result', async () => {
       const result = {
         unarchived: ['s-1'],
@@ -7220,6 +7711,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】競合修復の明示指定を送れ、既存のクライアント ID 引数のオーバーロードを壊さないか。
     it('sends explicit conflict repair without changing the client-id overload', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -7247,7 +7739,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッションメタデータ更新（PATCH）のテスト。PR 紐付け情報の検証も含む。
   describe('updateSessionMetadata', () => {
+    // 【補足】PATCH を送り、実際に反映されたメタデータを返すか。
     it('sends PATCH to /session/:id/metadata and returns effective metadata', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -7267,6 +7761,7 @@ describe('DaemonClient', () => {
       expect(result).toEqual({ displayName: 'My Session' });
     });
 
+    // 【補足】クライアント ID ヘッダーを付けるか。
     it('sends client identity header', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -7278,6 +7773,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】404 で例外を投げるか。
     it('throws on 404', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'not found' }),
@@ -7288,6 +7784,7 @@ describe('DaemonClient', () => {
       ).rejects.toMatchObject({ status: 404 });
     });
 
+    // 【補足】PR の紐付けを送り、返された prs 一覧を解析するか。
     it('sends a pr binding and parses the returned prs list', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -7307,10 +7804,15 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】形式チェックに通らない prs 要素を取り除くか。
     it('drops prs entries that fail the shape gate', async () => {
       // A buggy or hostile daemon response must not surface a javascript:
       // url or a non-integer number downstream (the tooltip renders these
       // as links).
+      //
+      // 日本語
+      // バグのある、あるいは悪意あるデーモン応答が、javascript: の URL や整数でない番号を下流に
+      // 流してはならない（ツールチップはこれらをリンクとして描画するため）。
       const { fetch } = recordingFetch(() =>
         jsonResponse(200, {
           sessionId: 's-1',
@@ -7331,7 +7833,11 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッションイベントの SSE 購読 `subscribeEvents` のテスト。
+  // `for await (... of ...)` は非同期イテレーター（AsyncIterable）を 1 件ずつ取り出す構文で、
+  // Java の Iterator をブロッキングせずに回すイメージ。再接続用の Last-Event-ID やエポックの扱いを確認する。
   describe('subscribeEvents', () => {
+    // 【補足】`/events` に GET し、解析済みフレームを順に返すか。
     it('GETs /events and yields parsed frames', async () => {
       const { fetch, calls } = recordingFetch(() =>
         sseResponse(
@@ -7347,18 +7853,22 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['accept']).toBe('text/event-stream');
     });
 
+    // 【補足】再接続位置 Last-Event-ID ヘッダーを転送するか。
     it('forwards Last-Event-ID', async () => {
       const { fetch, calls } = recordingFetch(() => sseResponse(''));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
       // Drain immediately — empty stream.
+      // すぐに読み切る（空のストリーム）。
       for await (const _ of client.subscribeEvents('s-1', {
         lastEventId: 42,
       })) {
         /* unreachable */
+        // （空ストリームなのでループ本体には到達しない）
       }
       expect(calls[0]?.headers['last-event-id']).toBe('42');
     });
 
+    // 【補足】カーソルと一緒にエポックを送り、応答のエポックを onEpoch コールバックで通知するか。
     it('forwards epoch with the cursor and reports the response epoch via onEpoch (DAEMON-001)', async () => {
       const { fetch, calls } = recordingFetch(() => {
         const res = sseResponse('');
@@ -7373,12 +7883,14 @@ describe('DaemonClient', () => {
         onEpoch: (e) => seen.push(e),
       })) {
         /* unreachable */
+        // （到達しない）
       }
       expect(calls[0]?.headers['last-event-id']).toBe('42');
       expect(calls[0]?.headers['x-qwen-event-epoch']).toBe('epoch-old');
       expect(seen).toEqual(['epoch-new']);
     });
 
+    // 【補足】イベント取得で非 2xx なら DaemonHttpError を投げるか。
     it('throws DaemonHttpError when the daemon returns a non-2xx for events', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'unknown', sessionId: 'missing' }),
@@ -7388,6 +7900,7 @@ describe('DaemonClient', () => {
       await expect(iter.next()).rejects.toMatchObject({ status: 404 });
     });
 
+    // 【補足】maxQueued 指定時に ?maxQueued=N を付けるか。
     it('appends ?maxQueued=N when SubscribeOptions.maxQueued is set', async () => {
       const { fetch, calls } = recordingFetch(() => sseResponse(''));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -7395,12 +7908,14 @@ describe('DaemonClient', () => {
         maxQueued: 512,
       })) {
         /* unreachable */
+        // （到達しない）
       }
       expect(calls[0]?.url).toBe(
         'http://daemon/session/s-1/events?maxQueued=512',
       );
     });
 
+    // 【補足】maxQueued 未指定ならクエリ文字列を付けないか。
     it('omits the query string when maxQueued is undefined', async () => {
       const { fetch, calls } = recordingFetch(() => sseResponse(''));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -7408,12 +7923,15 @@ describe('DaemonClient', () => {
         lastEventId: 7,
       })) {
         /* unreachable */
+        // （到達しない）
       }
       // Bare events URL — no `?` introduced when the caller didn't ask.
+      // 素のイベント URL: 呼び出し側が指定しなかったときは `?` を付けない。
       expect(calls[0]?.url).toBe('http://daemon/session/s-1/events');
       expect(calls[0]?.headers['last-event-id']).toBe('7');
     });
 
+    // 【補足】サーバーの 400 invalid_max_queued をそのまま伝えるか。
     it('propagates a server 400 invalid_max_queued unchanged', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, {
@@ -7430,7 +7948,10 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】複数ワークスペースのセッション一覧を 1 リクエストでまとめて読む `listSessionsCatalog` のテスト。
+  // 古いデーモンでも勝手に個別リクエストへ分割（fan-out）しないことが重要。
   describe('listSessionsCatalog', () => {
+    // 【補足】独立したページ・グループを、認証付きの素の REST 1 リクエストで読むか。
     it('reads independent pages and groups in one authenticated native REST request', async () => {
       const reply: DaemonSessionCatalogResult = {
         workspaces: [
@@ -7525,6 +8046,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】呼び出し側の中断・タイムアウトで一括取得を取り消し、トランスポート用オプションをボディに含めないか。
     it.each(['caller', 'timeout'] as const)(
       'cancels a batch through %s without serializing transport options',
       async (mode) => {
@@ -7569,6 +8091,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】全ワークスペース指定時の既定値はデーモン側に任せる（クライアントで補完しない）か。
     it('leaves all-workspace defaults to the daemon', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { workspaces: [] }),
@@ -7579,6 +8102,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ workspaces: 'all' });
     });
 
+    // 【補足】親セッション絞り込みや不正なページサイズを、サーバー側検証のためにそのまま送るか。
     it('preserves parent filters and invalid page sizes for server validation', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(400, {
@@ -7602,6 +8126,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】古いデーモンのエラーはそのまま返し、自動で個別取得に分割しないか。
     it('surfaces older-daemon errors without automatic fan-out', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(404, { error: 'Not found' }),
@@ -7614,7 +8139,10 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペース内セッション一覧のテスト。ページング・アーカイブ状態・親セッション・
+  // liveOnly・並び順・ソース絞り込み・グループ管理などクエリ組み立てを確認する。
   describe('listWorkspaceSessions', () => {
+    // 【補足】スコープ付きワークスペースの集計セッション情報を取得するか。
     it('gets aggregate session info for a scoped workspace', async () => {
       const reply: DaemonWorkspaceSessionInfo = {
         active: 4,
@@ -7636,6 +8164,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】各種サマリー取得 API で、任意項目「最後のユーザープロンプト時刻」を保持するか。
     it('preserves optional last user prompt time across summary read APIs', async () => {
       const summary: DaemonSessionSummary = {
         sessionId: 's-1',
@@ -7675,6 +8204,7 @@ describe('DaemonClient', () => {
       expect(listed[1]).not.toHaveProperty('lastUserPromptAt');
     });
 
+    // 【補足】`/workspace/:id/sessions` に GET し、配列を返すか。
     it('GETs /workspace/:id/sessions and returns the array', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -7689,11 +8219,15 @@ describe('DaemonClient', () => {
       expect(sessions).toHaveLength(2);
       // The cwd must be URL-encoded so the slashes don't collide with the
       // route segments.
+      //
+      // 日本語
+      // cwd は URL エンコードしなければならない。そうしないとパス中のスラッシュがルートの区切りと衝突する。
       expect(calls[0]?.url).toBe(
         'http://daemon/workspace/%2Fwork%2Fa/sessions?size=20',
       );
     });
 
+    // 【補足】指定ページサイズを使い、続きのページを自動で辿らないか。
     it('uses the requested page size without following pagination', async () => {
       const { fetch, calls } = recordingFetch((request) => {
         if (request.url.includes('cursor=next-page')) {
@@ -7716,6 +8250,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】アーカイブ済み一覧では archiveState を付けるか。
     it('passes archiveState when listing archived sessions', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -7738,6 +8273,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】非 2xx（相対パス指定による 400 など）で例外を投げるか。
     it('throws on non-2xx (e.g. 400 from a relative path)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, { error: 'must be absolute' }),
@@ -7748,6 +8284,7 @@ describe('DaemonClient', () => {
       ).rejects.toMatchObject({ status: 400 });
     });
 
+    // 【補足】整理ビュー（organized view）用にページ封筒（envelope）形式を返すか。
     it('returns the session list page envelope for organized views', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -7782,6 +8319,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】parentSessionId をクエリに含めるか。
     it('serializes parentSessionId into the sessions query', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -7809,6 +8347,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】WorkspaceDaemonClient でも parentSessionId をクエリに含めるか。
     it('WorkspaceDaemonClient serializes parentSessionId into the sessions query', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -7836,6 +8375,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】liveOnly を両方のクライアントでクエリに含めるか。
     it('serializes liveOnly into both workspace session-list clients', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -7855,6 +8395,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】ACP トランスポート設定時でも liveOnly 付き一覧は素の REST で送るか。
     it('routes liveOnly through native REST when an ACP transport is configured', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { sessions: [] }),
@@ -7884,6 +8425,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】ACP トランスポート設定時でも sortBy 付き一覧は素の REST で送るか。
     it('routes sortBy through native REST when an ACP transport is configured', async () => {
       const { fetch, calls } = recordingFetch((request) =>
         request.url.endsWith('/capabilities')
@@ -7932,6 +8474,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】ソース絞り込みを両方のクライアントでクエリに含めるか。
     it('serializes source filters into both workspace session-list clients', async () => {
       const { fetch, calls } = recordingFetch((request) =>
         request.url.endsWith('/capabilities')
@@ -7968,6 +8511,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】古いデーモンには一覧取得前にソース絞り込みを拒否するか。
     it('rejects source filtering before listing against an old daemon', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -7992,6 +8536,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】セッショングループの作成・変更とセッション整理操作を正しいルートに送るか。
     it('manages session groups and session organization', async () => {
       const { fetch, calls } = recordingFetch((request) => {
         if (
@@ -8108,7 +8653,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】複数ワークスペースのライブ状態（実行中か・許可待ちか等）を一括取得するテスト。
   describe('batch session live-state', () => {
+    // 【補足】混在したワークスペースのスナップショットを、認証付き REST 1 リクエストで読むか。
     it('reads mixed workspace snapshots in one authenticated native REST request', async () => {
       const reply: DaemonSessionLiveStateBatchResult = {
         workspaces: [
@@ -8184,6 +8731,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】呼び出し側の中断・タイムアウトで一括取得を取り消し、トランスポート用オプションをボディに含めないか。
     it.each(['caller', 'timeout'] as const)(
       'cancels a batch through %s without serializing transport options',
       async (mode) => {
@@ -8228,6 +8776,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】古いデーモンのエラーはそのまま返し、自動で個別取得に分割しないか。
     it('surfaces an older daemon error without automatic fan-out', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(404, { error: 'Not found' }),
@@ -8240,6 +8789,8 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】1 ワークスペースのセッションライブ状態スナップショット取得のテスト。
+  // UI のセッション一覧で「実行中」「許可待ち」バッジ等を表示するために使う。
   describe('session live-state', () => {
     const liveStateBody = {
       v: 1,
@@ -8258,6 +8809,7 @@ describe('DaemonClient', () => {
       ],
     };
 
+    // 【補足】トップレベルクライアントで cwd をエンコードして GET するか。
     it('GETs the live-state snapshot with an encoded cwd (top-level)', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, liveStateBody),
@@ -8273,6 +8825,7 @@ describe('DaemonClient', () => {
       ).resolves.toEqual(liveStateBody);
 
       // Exactly one HTTP request: no capability pre-flight.
+      // HTTP リクエストはちょうど 1 回: 機能の事前確認（pre-flight）はしない。
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({
         url: 'http://daemon/workspaces/%2Fwork%2Fa/sessions/live-state',
@@ -8281,6 +8834,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】スコープ付きクライアントでも cwd をエンコードして GET するか。
     it('GETs the live-state snapshot with an encoded cwd (scoped client)', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, liveStateBody),
@@ -8292,6 +8846,7 @@ describe('DaemonClient', () => {
       ).resolves.toEqual(liveStateBody);
 
       // Exactly one HTTP request: no capability pre-flight.
+      // HTTP リクエストはちょうど 1 回: 機能の事前確認（pre-flight）はしない。
       expect(calls).toHaveLength(1);
       expect(calls[0]?.url).toBe(
         'http://daemon/workspaces/%2Fwork%2Fa/sessions/live-state',
@@ -8299,6 +8854,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('GET');
     });
 
+    // 【補足】ACP トランスポートがあっても直接 REST を使うか。
     it('uses direct REST fetch even when an ACP transport is configured', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, liveStateBody),
@@ -8336,6 +8892,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】空のライブランタイムスナップショットを変更せず返すか。
     it('returns an empty live runtime snapshot unchanged', async () => {
       const empty = {
         v: 1,
@@ -8351,6 +8908,7 @@ describe('DaemonClient', () => {
       expect(calls).toHaveLength(1);
     });
 
+    // 【補足】非 2xx を DaemonHttpError にするか。
     it('throws DaemonHttpError on non-2xx live-state responses', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(403, {
@@ -8366,7 +8924,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッションのモデル切り替え `setSessionModel` のテスト。
   describe('setSessionModel', () => {
+    // 【補足】modelId をボディで POST し、エージェント応答を返すか。
     it('POSTs the modelId in the body and returns the agent response', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -8377,6 +8937,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ modelId: 'qwen3-coder' });
     });
 
+    // 【補足】モデル切り替えにクライアント ID ヘッダーを付けるか。
     it('sends client identity header on model switches', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -8384,6 +8945,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】未知セッションの 404 で例外を投げるか。
     it('throws on 404 (unknown session)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'unknown', sessionId: 's-1' }),
@@ -8394,6 +8956,7 @@ describe('DaemonClient', () => {
       ).rejects.toMatchObject({ status: 404 });
     });
 
+    // 【補足】汎用 5xx 失敗では JSON-RPC のエラー詳細（data.details / data.message）をメッセージに出すか。
     it('surfaces JSON-RPC details for generic 5xx failures', async () => {
       const body = {
         error: 'Internal error',
@@ -8415,6 +8978,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】エラー本文の形ごとに、どの文字列がメッセージになるかをパラメータ化して確認。
     it.each([
       {
         name: 'provider message',
@@ -8563,7 +9127,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ターンの評価（rating。良い/悪いのフィードバック）送信のテスト。
   describe('rateSessionTurn', () => {
+    // 【補足】promptId と rating を POST し、記録結果を返すか。
     it('POSTs promptId and rating and returns the recorded answer', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { recorded: true }),
@@ -8579,6 +9145,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】クライアント ID ヘッダーを付けるか。
     it('sends the client identity header', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { recorded: false }),
@@ -8598,6 +9165,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】未知セッションの 404 で例外を投げるか。
     it('throws on 404 (unknown session)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'unknown', sessionId: 's-1' }),
@@ -8608,6 +9176,7 @@ describe('DaemonClient', () => {
       ).rejects.toMatchObject({ status: 404 });
     });
 
+    // 【補足】失敗時にルート名（ラベル）をエラーに含めるか。
     it('surfaces the route label on failure', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, { error: "`rating` must be 'up' or 'down'" }),
@@ -8622,7 +9191,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッション設定オプション（推論強度・ワークフローモード等）変更のテスト。
   describe('setSessionConfigOption', () => {
+    // 【補足】Workflow モードの永続化指定だけを正規化するか（トランスポート別）。
     it.each(['acp-http', 'acp-ws'] as const)(
       'normalizes only Workflow mode persistence on %s',
       async (type) => {
@@ -8656,6 +9227,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】厳密な推論強度指定を、任意の永続化フラグ付きで POST するか。
     it('POSTs a strict reasoning selection with optional persistence', async () => {
       const response = { configOptions: [], persisted: true };
       const { fetch, calls } = recordingFetch(() =>
@@ -8680,7 +9252,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】承認モード（approval mode。ツール実行を毎回確認するか自動許可か）変更のテスト。
   describe('setSessionApprovalMode (#4175 Wave 4 PR 17)', () => {
+    // 【補足】Plan ワークフロー状態の明示値を実行許可と一緒に送るか。
     it.each([true, false])(
       'forwards explicit Plan workflow state %s alongside execution permission',
       async (planMode) => {
@@ -8702,6 +9276,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】モードを POST し、型付き結果を返すか。
     it('POSTs the mode and returns the typed result', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -8724,6 +9299,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ mode: 'yolo' });
     });
 
+    // 【補足】要求時は persist:true をボディに含めるか。
     it('forwards persist:true in the body when requested', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -8744,6 +9320,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】persist が未指定/false ならフィールド自体を省くか。
     it('omits persist field when persist is undefined or false', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -8758,6 +9335,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ mode: 'yolo' });
     });
 
+    // 【補足】X-Qwen-Client-Id を付けるか。
     it('sends X-Qwen-Client-Id when supplied', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -8774,6 +9352,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】ワークスペース信頼（trust）ゲートによる 403 で例外を投げるか。
     it('throws on 403 trust-gate rejection', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(403, {
@@ -8789,7 +9368,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ユーザーの表示言語（ロケール）設定のテスト。セッションが無くても変更できる。
   describe('setUserLanguage (#10234)', () => {
+    // 【補足】ACP トランスポートがあっても、セッション不要のロケール変更は REST で送るか。
     it('uses REST for sessionless locale changes even with an ACP transport', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -8815,6 +9396,7 @@ describe('DaemonClient', () => {
       expect(transportFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】セッションなしで、選択したワークスペースに UI 言語を書き込むか。
     it('writes UI language to the selected workspace without a session', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -8835,6 +9417,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】セッション不要の `/language` ルートに POST し、型付き結果を返すか。
     it('POSTs to the sessionless /language route and returns the typed result', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -8860,6 +9443,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】syncOutputLanguage の既定を false にし、クライアント ID を転送するか。
     it('defaults syncOutputLanguage to false and forwards the client id', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -8877,6 +9461,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】古いデーモンの 404 を DaemonHttpError にするか。
     it('throws DaemonHttpError when an older daemon returns 404', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'Not Found' }),
@@ -8889,7 +9474,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッションの「mod 行」問い合わせ（UI 拡張行への質問）のテスト。
   describe('askSessionModRow', () => {
+    // 【補足】どのトランスポート設定でも REST で POST するか。
     it.each(['rest', 'acp-http', 'acp-ws'] as const)(
       'POSTs the row over REST with a %s client',
       async (type) => {
@@ -8934,7 +9521,9 @@ describe('DaemonClient', () => {
     );
   });
 
+  // 【補足】セッションの要約（recap）生成のテスト。
   describe('recapSession (#4175 follow-up)', () => {
+    // 【補足】空ボディで POST し、型付き要約を返すか。
     it('POSTs an empty body and returns the typed recap', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -8954,6 +9543,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.body).toBe('{}');
     });
 
+    // 【補足】ベストエフォートの失敗時の recap:null をそのまま返すか。
     it('returns recap:null verbatim when the daemon reports best-effort failure', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(200, { sessionId: 's-1', recap: null }),
@@ -8963,6 +9553,7 @@ describe('DaemonClient', () => {
       expect(result.recap).toBeNull();
     });
 
+    // 【補足】セッション ID を URL エンコードするか。
     it('URL-encodes the session id', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { sessionId: 's/1', recap: 'x' }),
@@ -8972,6 +9563,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('http://daemon/session/s%2F1/recap');
     });
 
+    // 【補足】X-Qwen-Client-Id を転送するか。
     it('forwards X-Qwen-Client-Id when supplied', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { sessionId: 's-1', recap: 'x' }),
@@ -8981,6 +9573,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】AbortSignal を転送し、途中で取り消せるか。
     it('forwards the AbortSignal so callers can cancel mid-flight', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { sessionId: 's-1', recap: 'x' }),
@@ -8991,6 +9584,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.signal).toBe(ctrl.signal);
     });
 
+    // 【補足】未知セッションの 404 で例外を投げるか。
     it('throws on 404 when session is unknown', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, {
@@ -9005,7 +9599,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッション内容の生成（SSE でストリーミングされる生成イベント）のテスト。
   describe('generateSessionContent', () => {
+    // 【補足】プロンプトを POST し、生成イベントを順に返すか。
     it('POSTs the prompt and yields generation SSE events', async () => {
       const frames = [
         'event: started\ndata: {"v":1,"type":"started","requestId":"r-1","model":"fast","modelSource":"fast"}\n\n',
@@ -9064,6 +9660,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】不正な形の生成イベントを型付き API に出さないか。
     it('does not expose malformed generation events through the typed API', async () => {
       const frames = [
         'event: delta\ndata: {"v":1,"type":"delta","requestId":"r-1","seq":"0","text":"invalid"}\n\n',
@@ -9089,7 +9686,10 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ターン実行中の追加メッセージ（mid-turn message）キュー投入のテスト。
+  // Web Shell で、エージェントが動いている最中に入力したメッセージを次の区切りで流し込む仕組み。
   describe('enqueueMidTurnMessage (web-shell mid-turn drain)', () => {
+    // 【補足】メッセージを POST し、accepted:true を返すか。
     it('POSTs the message and returns accepted:true', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { accepted: true, messageId: 'mid-1' }),
@@ -9110,6 +9710,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】デーモンが受け入れを拒否した場合の accepted:false をそのまま返すか。
     it('returns accepted:false verbatim when the daemon rejects admission', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(200, { accepted: false }),
@@ -9119,6 +9720,7 @@ describe('DaemonClient', () => {
       expect(result.accepted).toBe(false);
     });
 
+    // 【補足】アイドル（ターン未実行）による拒否理由をそのまま返すか。
     it('returns the idle rejection reason verbatim', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(200, { accepted: false, reason: 'session_idle' }),
@@ -9128,6 +9730,7 @@ describe('DaemonClient', () => {
       expect(result).toEqual({ accepted: false, reason: 'session_idle' });
     });
 
+    // 【補足】画像などメディアのコンテンツブロックをボディに含めるか。
     it('includes media content blocks in the POST body when provided', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { accepted: true, messageId: 'mid-1' }),
@@ -9144,6 +9747,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】メディアが無ければ content フィールドを省くか。
     it('omits the content field when no media blocks are attached', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { accepted: true }),
@@ -9155,6 +9759,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ID エンコード・クライアント ID 転送・中断シグナルの伝搬を確認。
     it('URL-encodes the session id, forwards client id, and propagates the abort signal', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { accepted: true }),
@@ -9173,6 +9778,11 @@ describe('DaemonClient', () => {
       // controller, so the forwarded signal is not identical to `ctrl.signal`,
       // but aborting the caller's signal must still propagate to the request
       // (this is what cancels a late mid-turn push at turn settle).
+      //
+      // 日本語
+      // `fetchWithTimeout` は呼び出し側のシグナルを自前のタイムアウト用コントローラーと合成するので、
+      // 転送されるシグナルは `ctrl.signal` と同一ではない。それでも呼び出し側のシグナルを中断すれば
+      // リクエストに伝わらなければならない（これがターン終了時に遅れた mid-turn 投入を取り消す仕組み）。
       const forwarded = calls[0]?.signal;
       expect(forwarded).toBeDefined();
       expect(forwarded?.aborted).toBe(false);
@@ -9180,11 +9790,17 @@ describe('DaemonClient', () => {
       expect(forwarded?.aborted).toBe(true);
     });
 
+    // 【補足】応答しないデーモンでも永久に待たず、タイムアウトで失敗するか。
     it('times out a hung daemon instead of hanging forever', async () => {
       // Regression guard for the `fetchWithTimeout` switch: a daemon that never
       // responds must reject (not wedge the void-ed caller in actions.ts). The
       // mock honours the abort signal like a real fetch, so the timeout's abort
       // settles it; before the switch this would hang on `transport.fetch`.
+      //
+      // 日本語
+      // `fetchWithTimeout` への切り替えに対する退行防止: 一切応答しないデーモンでも reject しなければならない
+      // （actions.ts で void 扱いにされた呼び出し元を止めたままにしない）。モックは本物の fetch のように中断シグナルに
+      // 従うので、タイムアウトによる中断で決着する。切り替え前は `transport.fetch` で止まったままだった。
       const fetch = ((_url: RequestInfo | URL, init?: RequestInit) =>
         new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () =>
@@ -9201,6 +9817,7 @@ describe('DaemonClient', () => {
       ).rejects.toBeDefined();
     });
 
+    // 【補足】未知セッションの 404 で例外を投げるか。
     it('throws on 404 when the session is unknown', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, {
@@ -9215,7 +9832,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】キュー中の mid-turn メッセージ一覧取得のテスト。
   describe('getMidTurnMessages', () => {
+    // 【補足】エンコードしたセッションのスナップショットを、クライアント ID とシグナル付きで GET するか。
     it('GETs the encoded session snapshot with client identity and signal', async () => {
       const snapshot = {
         messages: [{ messageId: 'mid-1', text: 'shared message' }],
@@ -9246,7 +9865,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】キュー中の mid-turn メッセージ削除のテスト。
   describe('removeMidTurnMessage', () => {
+    // 【補足】エンコードしたメッセージ ID を、クライアント ID 付きで DELETE するか。
     it('DELETEs the encoded message id with client identity', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { removed: true }),
@@ -9266,7 +9887,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】キュー中の mid-turn メッセージを即時送信するテスト。
   describe('sendMidTurnMessagesNow', () => {
+    // 【補足】エンコードしたセッションにクライアント ID 付きで POST するか。
     it('POSTs to the encoded session with client identity', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { requested: true }),
@@ -9285,6 +9908,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.body).toBe('{}');
     });
 
+    // 【補足】ルートが無い古いデーモンはエラーとして表面化するか。
     it('surfaces an older daemon without the route as an error', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'not found' }),
@@ -9295,7 +9919,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペースのツール有効/無効切り替えのテスト。
   describe('setWorkspaceToolEnabled (#4175 Wave 4 PR 17)', () => {
+    // 【補足】enabled フラグを POST し、ツール名を URL エンコードするか。
     it('POSTs the enabled flag and URL-encodes the tool name', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { toolName: 'Bash', enabled: false }),
@@ -9308,6 +9934,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ enabled: false });
     });
 
+    // 【補足】`mcp__server__tool` のような二重アンダースコア付き MCP ツール名のエンコード確認。
     it('encodes MCP-qualified tool names with double underscores', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -9320,11 +9947,16 @@ describe('DaemonClient', () => {
       // `encodeURIComponent` does NOT encode `_`, so the path stays
       // readable; the assertion pins this so a well-meaning future
       // refactor that double-encodes accidentally is caught.
+      //
+      // 日本語
+      // `encodeURIComponent` は `_` をエンコードしないので、パスは読みやすいまま。善意の将来の
+      // リファクタリングでうっかり二重エンコードしてしまったら気付けるよう、ここで固定している。
       expect(calls[0]?.url).toBe(
         'http://daemon/workspace/tools/mcp__github__create_issue/enable',
       );
     });
 
+    // 【補足】X-Qwen-Client-Id を転送するか。
     it('forwards X-Qwen-Client-Id when supplied', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { toolName: 'Bash', enabled: false }),
@@ -9336,6 +9968,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】デーモンがルートを厳格にゲートしている場合の 401 で例外を投げるか。
     it('throws on 401 when daemon strict-gates the route', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(401, { error: 'token required', code: 'token_required' }),
@@ -9347,6 +9980,7 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペースのスキル（Skill）1 件の有効/無効切り替えのテスト。
   describe('setWorkspaceSkillEnabled', () => {
     const response = {
       skillName: 'review/strict',
@@ -9357,6 +9991,7 @@ describe('DaemonClient', () => {
       sessionsFailed: 0,
     };
 
+    // 【補足】フラグ・クライアント ID・URL エンコードしたスキル名を送るか。
     it('POSTs the flag, client id, and URL-encoded skill name', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, response),
@@ -9377,6 +10012,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】ワークスペース修飾版ヘルパーでも同じことができるか。
     it('supports the workspace-qualified helper', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, response),
@@ -9397,6 +10033,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-2');
     });
 
+    // 【補足】デーモンの構造化エラーをそのまま通すか。
     it('passes structured daemon errors through', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(409, {
@@ -9416,7 +10053,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ユーザー単位のスキル有効化設定のテスト。
   describe('setUserSkillsActivation', () => {
+    // 【補足】ACP トランスポートがあっても REST を使うか。
     it('uses REST when the client has an ACP transport', async () => {
       const response = {
         scope: 'user',
@@ -9455,6 +10094,7 @@ describe('DaemonClient', () => {
       expect(transportFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】事前の読み取りなしで PUT 1 回だけを送るか（パラメータ化）。
     it.each([
       { state: 'enabled' },
       { state: 'disabled' },
@@ -9491,6 +10131,7 @@ describe('DaemonClient', () => {
     );
   });
 
+  // 【補足】ワークスペースの複数スキル一括有効/無効のテスト。
   describe('setWorkspaceSkillsEnabled', () => {
     const response = {
       enabled: false,
@@ -9507,6 +10148,7 @@ describe('DaemonClient', () => {
       errors: [],
     };
 
+    // 【補足】スキル名一覧・フラグ・クライアント ID を POST するか。
     it('POSTs the Skill names, flag, and client id', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, response),
@@ -9530,6 +10172,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】ワークスペース修飾版ヘルパーでも同じことができるか。
     it('supports the workspace-qualified helper', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, response),
@@ -9553,6 +10196,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-2');
     });
 
+    // 【補足】enabled:true を主・修飾の両ヘルパーで変更せず送るか。
     it('POSTs enabled:true unchanged on the primary and qualified helpers', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, response),
@@ -9582,6 +10226,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】リクエストレベルのエラーをそのまま通すか。
     it('passes request-level errors through', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, {
@@ -9600,6 +10245,8 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】スキル / 拡張機能（Extension）設定変更後、実行中セッションへ明示的に再読み込みさせる操作のテスト。
+  // `cases` 配列で主/修飾 × Skill/Extension の 4 通りを同じテストに流す（テーブル駆動テスト）。
   describe('explicit session refresh', () => {
     const skillResult = {
       sessionsRefreshed: 1,
@@ -9643,6 +10290,7 @@ describe('DaemonClient', () => {
       },
     ];
 
+    // 【補足】対象セッションを選んだ再読み込みを REST で送るか。
     it.each(cases)(
       'sends a selected $name refresh over REST',
       async (target) => {
@@ -9691,6 +10339,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】空の選択（対象なし）をそのまま送るか。
     it.each(cases)('preserves an empty selection for $name', async (target) => {
       const { fetch, calls } = recordingFetch((req) =>
         req.url.endsWith('/capabilities')
@@ -9706,6 +10355,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】選択的再読み込みに未対応のデーモンでは拒否するか。
     it.each(cases)(
       'rejects unsupported selected $name refreshes',
       async (target) => {
@@ -9724,6 +10374,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】全体再読み込みでも機能確認をするか。
     it.each(cases.slice(0, 2))(
       'checks the capability for a full $name refresh',
       async (target) => {
@@ -9742,6 +10393,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】拡張機能の全体再読み込みは機能確認なしで従来どおり動くか（互換性）。
     it('keeps full Extension refreshes compatible without a capability probe', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { refreshed: 2, failed: 0 }),
@@ -9775,7 +10427,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペースのスキル管理（設定変更・アップロード・削除）のテスト。
   describe('workspace Skill management', () => {
+    // 【補足】設定変更を単一ルートまたは修飾ルートの持ち主に振り分けるか。
     it('routes config mutations to their singular or qualified owner', async () => {
       const response = { skillName: 'demo-skill', activation: 'reconciling' };
       const { fetch, calls } = recordingFetch(() =>
@@ -9823,6 +10477,7 @@ describe('DaemonClient', () => {
       expect(calls.at(-1)?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】スキルパッケージをアップロードするか。
     it('uploads a Skill package', async () => {
       const response = {
         skillName: 'demo-skill',
@@ -9852,6 +10507,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】グローバルスキルを削除するか。
     it('deletes a global Skill', async () => {
       const response = {
         skillName: 'demo-skill',
@@ -9873,7 +10529,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペース初期化（QWEN.md 生成等）のテスト。
   describe('initWorkspace (#4175 Wave 4 PR 17)', () => {
+    // 【補足】force 省略時は空ボディで POST するか。
     it('POSTs an empty body when force is omitted', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { path: '/work/QWEN.md', action: 'created' }),
@@ -9886,6 +10544,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({});
     });
 
+    // 【補足】force:true をボディで転送するか。
     it('forwards force:true in the body', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { path: '/work/QWEN.md', action: 'overwrote' }),
@@ -9896,6 +10555,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ force: true });
     });
 
+    // 【補足】force:false なら省略して既定の空ボディにするか。
     it('omits force when explicitly false (default-empty body)', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { path: '/work/QWEN.md', action: 'created' }),
@@ -9905,6 +10565,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({});
     });
 
+    // 【補足】409 競合（既に存在）で例外を投げるか。
     it('throws on 409 conflict', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(409, {
@@ -9921,6 +10582,7 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペース信頼（trust。そのフォルダのコードを信頼して実行してよいか）のテスト。
   describe('workspaceTrust', () => {
     const trustStatus = {
       v: 1,
@@ -9931,6 +10593,7 @@ describe('DaemonClient', () => {
       requiresDaemonRestartForChanges: true,
     };
 
+    // 【補足】`GET /workspace/trust` を呼ぶか。
     it('calls GET /workspace/trust', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, trustStatus),
@@ -9944,6 +10607,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('GET');
     });
 
+    // 【補足】v2 の信頼状態を要求しつつ、v1 応答へのフォールバックも壊さないか。
     it('requests v2 trust status without breaking v1 fallback responses', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, trustStatus),
@@ -9958,6 +10622,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】希望する状態と理由を POST するか。
     it('requestWorkspaceTrustChange posts desired state and reason', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(202, {
@@ -9987,6 +10652,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】`/workspace/trust/grant` に POST するか。
     it('grantWorkspaceTrust posts to /workspace/trust/grant', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, trustStatus),
@@ -10001,6 +10667,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】ワークスペース修飾版は修飾ルートを使うか。
     it('workspace-scoped grantWorkspaceTrust targets the qualified route', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, trustStatus),
@@ -10019,6 +10686,7 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペースの権限ルール（allow/deny 等）の読み書きテスト。
   describe('workspacePermissions', () => {
     const permissionsStatus = {
       v: 1,
@@ -10038,6 +10706,7 @@ describe('DaemonClient', () => {
       isTrusted: true,
     };
 
+    // 【補足】`GET /workspace/permissions` を呼ぶか。
     it('calls GET /workspace/permissions', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, permissionsStatus),
@@ -10051,6 +10720,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('GET');
     });
 
+    // 【補足】scope・ruleType・rules を POST するか。
     it('posts scope ruleType and rules when setting permissions', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, permissionsStatus),
@@ -10070,6 +10740,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ルール追加はスコープ内の既存ルールと重複排除するか。
     it('addWorkspacePermissionRule deduplicates against scope-local rules', async () => {
       const { fetch, calls } = recordingFetch((req) => {
         if (req.method === 'GET') return jsonResponse(200, permissionsStatus);
@@ -10088,6 +10759,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('GET');
     });
 
+    // 【補足】存在しないルールの削除は何もしない（no-op）か。
     it('removeWorkspacePermissionRule preserves missing rule as no-op', async () => {
       const { fetch, calls } = recordingFetch((req) => {
         if (req.method === 'GET') return jsonResponse(200, permissionsStatus);
@@ -10107,7 +10779,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】GitHub 連携セットアップのテスト。
   describe('setupGithub', () => {
+    // 【補足】同意（consent）を POST するか。
     it('posts consent to /workspace/setup-github', async () => {
       const body = {
         kind: 'github_setup',
@@ -10130,6 +10804,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ consent: true });
     });
 
+    // 【補足】クライアント ID を転送するか。
     it('forwards client id', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -10150,6 +10825,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】セットアップ失敗を DaemonHttpError にするか。
     it('throws DaemonHttpError for setup failures', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(502, {
@@ -10164,6 +10840,7 @@ describe('DaemonClient', () => {
       ).rejects.toBeInstanceOf(DaemonHttpError);
     });
 
+    // 【補足】クライアント既定タイムアウトより長く実行できるか。
     it('allows setup-github to run longer than the client default timeout', async () => {
       const body = {
         kind: 'github_setup',
@@ -10199,6 +10876,8 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】MCP 再起動のタイムアウトが「サーバー期限 300 秒 + クライアント余裕」で連動していることの確認。
+  // 定数は acp-bridge パッケージで共有されており、片方だけ変えるとクライアントが先に諦める事故になるため。
   describe('MCP restart timeout coupling (#4330)', () => {
     it('SDK default timeout equals server deadline + client headroom', async () => {
       const { MCP_RESTART_SERVER_DEADLINE_MS, MCP_RESTART_CLIENT_HEADROOM_MS } =
@@ -10211,7 +10890,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】チャンネルワーカー（外部チャットサービス連携プロセス）の再読み込みテスト。
   describe('reloadChannelWorker', () => {
+    // 【補足】空ボディで POST し、型付き結果を返すか。
     it('POSTs /workspace/channel/reload with an empty body and returns the typed result', async () => {
       const worker = {
         enabled: true,
@@ -10231,6 +10912,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.body).toBe('{}');
     });
 
+    // 【補足】クライアント ID ヘッダーを転送するか。
     it('forwards the client id header', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -10243,6 +10925,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-9');
     });
 
+    // 【補足】非 2xx（チャンネル機能が無効など）で reject するか。
     it('rejects on a non-2xx response (channels not enabled)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(409, {
@@ -10257,6 +10940,7 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】チャンネルワーカーのランタイム制御（状態取得・選択変更・停止）のテスト。
   describe('channel worker runtime control', () => {
     const state = {
       enabled: true,
@@ -10274,6 +10958,7 @@ describe('DaemonClient', () => {
       ],
     };
 
+    // 【補足】現在のマネージャー状態をクライアント ID 付きで GET するか。
     it('GETs the current manager state with client identity', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, state));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -10288,6 +10973,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-7');
     });
 
+    // 【補足】選択を PUT し、置き換えのメタデータを返すか。
     it('PUTs the selection and returns replacement metadata', async () => {
       const result = {
         changed: true,
@@ -10322,6 +11008,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】502 応答の構造化された起動失敗ボディを保持するか。
     it('preserves structured startup failure bodies on 502 responses', async () => {
       const body = {
         error: 'Channel worker exited before ready.',
@@ -10355,6 +11042,7 @@ describe('DaemonClient', () => {
       expect((error as DaemonHttpError).body).toEqual(body);
     });
 
+    // 【補足】DELETE は冪等で、HTTP 失敗を対応する例外に変換するか。
     it('DELETEs idempotently and maps HTTP failures', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -10392,6 +11080,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ライフサイクル変更系が汎用タイムアウトより長く待てるか。
     it('allows lifecycle mutations to outlive the generic fetch timeout', async () => {
       const fetch = vi.fn(
         (_input: RequestInfo | URL, init?: RequestInit) =>
@@ -10445,6 +11134,7 @@ describe('DaemonClient', () => {
       ).resolves.toHaveLength(3);
     });
 
+    // 【補足】チャンネル制御の予算が timeoutMs 指定に応じて保たれるか（パラメータ化）。
     it.each([
       ['legacy', undefined, 2_130_000],
       ['legacy', 12, 12],
@@ -10503,7 +11193,9 @@ describe('DaemonClient', () => {
     );
   });
 
+  // 【補足】MCP サーバー 1 件の再起動 `restartMcpServer` のテスト。タイムアウト上書きの挙動が中心。
   describe('restartMcpServer (#4175 Wave 4 PR 17)', () => {
+    // 【補足】空ボディで POST し、成功時の型付き結果を返すか。
     it('POSTs an empty body and returns the typed result on success', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -10524,6 +11216,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({});
     });
 
+    // 【補足】ソフトスキップ（再起動不要等）の判別共用体（discriminated union）の形をそのまま返すか。
     it('returns the soft-skip discriminated shape unchanged', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(200, {
@@ -10543,6 +11236,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】サーバー名を URL エンコードするか。
     it('URL-encodes the server name', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -10558,6 +11252,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】X-Qwen-Client-Id を転送するか。
     it('forwards X-Qwen-Client-Id when supplied', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -10571,6 +11266,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】entryIndex を転送し、プールのエントリ結果を返すか。
     it('forwards entryIndex and returns pool entry results', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -10594,6 +11290,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】ワイルドカードの entryIndex を変更せず転送するか。
     it('forwards wildcard entryIndex unchanged', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -10610,6 +11307,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】未知のサーバーの 404 で例外を投げるか。
     it('throws on 404 when the daemon reports an unknown server', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, { error: 'no such server' }),
@@ -10620,6 +11318,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】クライアント既定タイムアウトより遅い応答でも、既定の再起動用上書きで生き残るか。
     it('survives a slow daemon response longer than the client default timeout (#4282 fold-in 5 P2-3)', async () => {
       // The daemon-side restart waits up to 300s for stdio MCP
       // discovery. The client-wide `fetchTimeoutMs` defaults to 30s,
@@ -10635,6 +11334,18 @@ describe('DaemonClient', () => {
       // rejects the in-flight promise. The previous version resolved
       // the response unconditionally and the test passed even when
       // the abort signal had already fired — false-negative coverage.
+      //
+      // 日本語
+      // デーモン側の再起動は stdio MCP のディスカバリを最大 300 秒待つ。クライアント全体の
+      // `fetchTimeoutMs` の既定は 30 秒なので、呼び出し単位の上書きが無いと、正当な 60 秒以上の再起動が
+      // デーモンは処理中なのにクライアント側で中断されてしまう。
+      // ここでは既定の `fetchTimeoutMs` を 1 秒にして 1.2 秒の応答をシミュレートする。上書きが無ければ
+      // タイムアウトし、あれば正常に resolve する。
+      //
+      // #4297 fold-in 2（copilot, wenshao C2）: スタブは `init.signal` を監視しなければならない。そうすれば
+      // 呼び出し単位の上書きを消す退行（その結果 1 秒の既定値が発火する）で実行中の Promise が実際に reject される。
+      // 以前の版は無条件に応答を resolve していたので、中断シグナルが既に発火していてもテストが通っていた
+      // ＝偽陰性のカバレッジだった。
       let resolveResponse: ((v: Response) => void) | undefined;
       let rejectResponse: ((reason: unknown) => void) | undefined;
       const slowFetch = vi.fn(
@@ -10660,6 +11371,11 @@ describe('DaemonClient', () => {
       // out — proving the per-call override extends the budget. The
       // abort listener above guarantees that if the override is ever
       // removed, this resolve never fires (the abort rejects first).
+      //
+      // 日本語
+      // クライアントの既定値ならタイムアウトしていたはずの時点の後で Promise を resolve する
+      // ＝呼び出し単位の上書きが予算を延ばしている証明。上の abort リスナーにより、上書きが消された場合は
+      // この resolve は決して発火しない（中断の reject が先に起きる）。
       void rejectResponse;
       setTimeout(() => {
         resolveResponse?.(
@@ -10676,12 +11392,18 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】呼び出し側が指定した `timeoutMs` 上書きを尊重するか。
     it('honors a caller-provided `timeoutMs` override (#4282 fold-in 5 P2-3)', async () => {
       // When the caller sets a tighter cap, the per-call override
       // wins over the 5-minute default. Verify by passing a 50ms
       // budget against a stub that rejects only when its
       // `init.signal` aborts — proving the abort actually fired
       // rather than relying on a sleep racing the timeout.
+      //
+      // 日本語
+      // 呼び出し側がより厳しい上限を設定した場合、呼び出し単位の上書きが 5 分の既定値に勝つ。50ms の予算を、
+      // `init.signal` が中断されたときだけ reject するスタブに対して渡して検証する。タイムアウトとスリープの
+      // 競争に頼らず、中断が実際に発火したことを証明できる。
       const slowFetch = vi.fn(
         (_input: RequestInfo | URL, init?: { signal?: AbortSignal | null }) =>
           new Promise<Response>((_resolve, reject) => {
@@ -10702,6 +11424,7 @@ describe('DaemonClient', () => {
       ).rejects.toThrow();
     });
 
+    // 【補足】`timeoutMs: 0` を「タイムアウト無効」として扱うか。
     it('honors `timeoutMs: 0` as "disable the timeout" (#4297 fold-in 2 C1)', async () => {
       // The JSDoc on `restartMcpServer` documents `0` as "disable
       // the timeout entirely". Use a 1ms client-wide default so a
@@ -10717,6 +11440,16 @@ describe('DaemonClient', () => {
       // `resolveResponse` wins, leaving the test green and the
       // "0 disables timeout" contract unprotected. Mirrors the
       // listener pattern in the two sibling tests above.
+      //
+      // 日本語
+      // `restartMcpServer` の JSDoc は `0` を「タイムアウトを完全に無効化」と説明している。クライアント全体の
+      // 既定値を 1ms にして、0 の上書きを無視する退行ならほぼ即座に中断されるようにする。遅いスタブは
+      // 50ms 後に resolve する。1ms の既定値をはるかに超えるが、0 がタイマーを無効にしているから通る。
+      //
+      // #4297 fold-in 4（wenshao critical、#3260810242 への対応）: スタブは `init.signal` を監視し中断で
+      // reject しなければならない。リスナーが無いと、上書きが無視される退行で AbortController が 1ms で発火しても
+      // スタブはそれに気付かず、Promise は 50ms 後の `resolveResponse` が勝つまで保留のままになる。
+      // するとテストは緑のままで「0 でタイムアウト無効」の契約が守られない。上の 2 つの兄弟テストと同じリスナーの形にしている。
       let resolveResponse: ((v: Response) => void) | undefined;
       const slowFetch = vi.fn(
         (_input: RequestInfo | URL, init?: { signal?: AbortSignal | null }) =>
@@ -10752,7 +11485,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】拡張機能（extension）の操作系（詳細取得・アーカイブアップロード・操作状態・対話応答）のテスト。
   describe('extension operations', () => {
+    // 【補足】フル状態のエンドポイントを変えずに、拡張機能のサマリーを読み込むか。
     it('loads extension summaries without changing the full status endpoint', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { extensions: [] }),
@@ -10767,6 +11502,7 @@ describe('DaemonClient', () => {
       expect(calls.every((call) => call.method === 'GET')).toBe(true);
     });
 
+    // 【補足】対象を絞った詳細取得で拡張機能名をエンコードするか。
     it('encodes the extension name in a targeted details request', async () => {
       const entry = { name: '@scope/demo', details: { skills: ['review'] } };
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, entry));
@@ -10780,6 +11516,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('GET');
     });
 
+    // 【補足】デーモン側ローカルの拡張機能パス（POSIX / Windows 形式）をそのまま送るか。
     it.each(['/tmp/demo-extension', 'C:\\demo-extension'])(
       'sends daemon-local extension path %s unchanged',
       async (source) => {
@@ -10807,6 +11544,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】拡張機能アーカイブをバイナリボディで POST するか。
     it('POSTs an extension archive as a binary body', async () => {
       let capturedUrl = '';
       let capturedInit: RequestInit | undefined;
@@ -10843,6 +11581,7 @@ describe('DaemonClient', () => {
       expect(capturedInit?.body).toBe(archive);
     });
 
+    // 【補足】アーカイブのアップロードが汎用タイムアウトより長く待てるか。
     it('allows extension archive uploads to outlive the generic fetch timeout', async () => {
       const fetch = vi.fn(
         (_input: RequestInfo | URL, init?: RequestInit) =>
@@ -10877,6 +11616,7 @@ describe('DaemonClient', () => {
       ).resolves.toEqual({ accepted: true, operationId: 'op-upload' });
     });
 
+    // 【補足】実行中の拡張機能操作一覧を GET するか。
     it('GETs active extension operations', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { v: 1, operations: [] }),
@@ -10893,6 +11633,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('GET');
     });
 
+    // 【補足】ID 指定で拡張機能操作の状態を GET するか。
     it('GETs an extension operation status by id', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -10918,6 +11659,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】エンコードした ID で、拡張機能の対話（インタラクション）応答を POST するか。
     it('POSTs an extension interaction response with encoded ids', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { accepted: true }),
@@ -10940,6 +11682,7 @@ describe('DaemonClient', () => {
       expect(result).toEqual({ accepted: true });
     });
 
+    // 【補足】操作の回復と対話応答を REST で送るか。
     it('routes extension operation recovery and interaction responses through REST', async () => {
       const { fetch, calls } = recordingFetch((req) =>
         req.method === 'GET'
@@ -10976,7 +11719,10 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】拡張機能管理 v2（非同期操作をポーリングで完了待ちする方式）のテスト。
+  // ポーリングの中断・期限・タイマー上限を超える値の分割（chunk）・リスナーの後始末を確認する。
   describe('extension management v2', () => {
+    // 【補足】ポーリングで完了したら、操作を取り消さずに結果を返すか。
     it('waits for an operation without cancelling it when polling completes', async () => {
       let polls = 0;
       const { fetch } = recordingFetch(() => {
@@ -11001,6 +11747,7 @@ describe('DaemonClient', () => {
       expect(polls).toBe(2);
     });
 
+    // 【補足】`AbortSignal.any` が無い環境のフォールバック実装で、ポーリング完了後に abort リスナーを外すか（メモリリーク防止）。
     it('disposes fallback abort listeners after a settled poll', async () => {
       const anyDescriptor = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
       Object.defineProperty(AbortSignal, 'any', {
@@ -11048,6 +11795,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】ポーリングがタイムアウトしても、受理済みの操作自体は取り消さないか。
     it('times out polling without cancelling the accepted operation', async () => {
       let polls = 0;
       const { fetch } = recordingFetch(() => {
@@ -11072,6 +11820,7 @@ describe('DaemonClient', () => {
       expect(polls).toBe(0);
     });
 
+    // 【補足】操作の期限切れで実行中のポーリングリクエストを中断するか。
     it('aborts an in-flight poll when the operation deadline expires', async () => {
       let pollSignal: AbortSignal | null | undefined;
       const { fetch } = recordingFetch(
@@ -11095,6 +11844,7 @@ describe('DaemonClient', () => {
       expect(pollSignal?.aborted).toBe(true);
     });
 
+    // 【補足】呼び出し側の中断で実行中のポーリングリクエストを中断するか。
     it('aborts an in-flight poll when the caller aborts', async () => {
       let pollSignal: AbortSignal | null | undefined;
       const { fetch } = recordingFetch(
@@ -11127,6 +11877,7 @@ describe('DaemonClient', () => {
       expect(pollSignal?.aborted).toBe(true);
     });
 
+    // 【補足】無制限の操作タイムアウトをサポートするか。
     it('supports an unbounded operation timeout', async () => {
       let pollSignal: AbortSignal | null | undefined;
       const { fetch } = recordingFetch(
@@ -11165,6 +11916,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】タイマー上限を超える操作タイムアウトを、複数のタイマーに分割して扱うか。
     it('chunks operation timeouts larger than the maximum timer delay', async () => {
       vi.useFakeTimers();
       vi.setSystemTime(0);
@@ -11210,6 +11962,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】タイマー上限を超えるポーリング間隔を上限で頭打ちにするか。
     it('caps polling intervals larger than the maximum timer delay', async () => {
       vi.useFakeTimers();
       let polls = 0;
@@ -11243,6 +11996,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】グローバルな拡張機能メソッドを `/extensions/*` に送るか。
     it('routes global extension methods through /extensions/*', async () => {
       const { fetch, calls } = recordingFetch((req) => {
         if (req.url === 'http://daemon/extensions') {
@@ -11320,6 +12074,7 @@ describe('DaemonClient', () => {
       expect(transportFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】V2 で存在しない拡張機能のアンインストールを冪等な成功として扱うか。
     it('treats a missing V2 extension uninstall as idempotent success', async () => {
       const { fetch } = recordingFetch(
         () => new Response(null, { status: 204 }),
@@ -11331,6 +12086,7 @@ describe('DaemonClient', () => {
       ).resolves.toBeUndefined();
     });
 
+    // 【補足】ワークスペースの拡張機能状態と有効化を REST で送るか。
     it('routes workspace extension state and activation over REST', async () => {
       const status = {
         v: 1,
@@ -11431,7 +12187,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】エラー応答の変換（DaemonHttpError 化）のテスト。
   describe('error coercion', () => {
+    // 【補足】応答が JSON でない場合はテキスト本文をエラー内容に使うか。
     it('falls back to text body when the response is not JSON', async () => {
       const { fetch } = recordingFetch(
         () =>
@@ -11452,6 +12210,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】respondToPermission が 5xx で例外を投げるか。
     it('respondToPermission throws on 5xx', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(503, { error: 'agent crashed' }),
@@ -11465,7 +12224,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】SSE 購読の異常系テスト。ボディなし・content-type 不正・接続タイムアウトを確認する。
   describe('subscribeEvents edge cases', () => {
+    // 【補足】応答ボディが null なら例外を投げるか。
     it('throws when the response body is null', async () => {
       const { fetch } = recordingFetch(
         () =>
@@ -11479,10 +12240,15 @@ describe('DaemonClient', () => {
       await expect(iter.next()).rejects.toThrow(/No SSE body/);
     });
 
+    // 【補足】content-type が text/event-stream でなければ DaemonHttpError を投げるか。
     it('throws DaemonHttpError when content-type is not text/event-stream', async () => {
       // E.g. a misconfigured proxy returns 200 + JSON instead of SSE.
       // Without the content-type guard the parser would silently produce
       // zero events.
+      //
+      // 日本語
+      // 例: 設定を誤ったプロキシが SSE ではなく 200 + JSON を返す場合。
+      // content-type のガードが無いと、パーサーは黙ってイベント 0 件を返してしまう。
       const { fetch } = recordingFetch(
         () =>
           new Response(JSON.stringify({ ok: true }), {
@@ -11497,10 +12263,16 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】fetchTimeoutMs は接続フェーズだけに適用され、応答しない fetch を中断するか。
     it('applies fetchTimeoutMs to the connect phase only — never-resolving fetch aborts (A-UsS)', async () => {
       // The CONNECT phase (request → headers received) must respect
       // `fetchTimeoutMs`; the SSE body itself must NOT be timed out.
       // Verify the timer fires when headers never arrive.
+      //
+      // 日本語
+      // 接続フェーズ（リクエスト送信 → ヘッダー受信）は `fetchTimeoutMs` を守らなければならないが、
+      // SSE のボディ自体（長時間続くイベントストリーム）はタイムアウトさせてはならない。
+      // ヘッダーが届かないときにタイマーが発火することを確認する。
       const fetch = vi.fn(
         (_input: RequestInfo | URL, init?: RequestInit) =>
           new Promise<Response>((_res, rej) => {
@@ -11519,27 +12291,36 @@ describe('DaemonClient', () => {
       await expect(iter.next()).rejects.toThrow();
       const elapsed = Date.now() - before;
       // Generous bound — just confirms the timer fired.
+      // 余裕を持った上限: タイマーが発火したことを確認するだけ。
       expect(elapsed).toBeLessThan(2000);
     });
 
+    // 【補足】ヘッダーがすぐ届いたら接続タイムアウトのタイマーを解除するか。
     it('clears the connect-timeout when headers arrive promptly (A-UsS)', async () => {
       // A fast-resolving fetch must NOT leave the timer pending,
       // otherwise vitest would see a dangling handle that keeps the
       // event loop alive past the test (flake on slow CI).
+      //
+      // 日本語
+      // すぐ resolve する fetch でタイマーを保留のまま残してはならない。残すと vitest から見て
+      // テスト終了後もイベントループを生かし続けるハンドルがぶら下がり、遅い CI で不安定（flaky）になる。
       const { fetch } = recordingFetch(() => sseResponse(''));
       const client = new DaemonClient({
         baseUrl: 'http://daemon',
         fetch,
-        fetchTimeoutMs: 60_000, // long; if we don't clear it, the test would hang
+        fetchTimeoutMs: 60_000, // long; if we don't clear it, the test would hang （長い値。解除しないとテストがハングする）
       });
       const iter = client.subscribeEvents('s-1');
       const first = await iter.next();
       expect(first.done).toBe(true);
       // We reach this line in < a second; the 60s timer was cleared.
+      // この行には 1 秒未満で到達する。つまり 60 秒のタイマーは解除されている。
     });
   });
 
+  // 【補足】セッション単位エンドポイントの URL エンコードのテスト（ID 中の `/` でルートが壊れないか）。
   describe('URL encoding of session-scoped endpoints', () => {
+    // 【補足】cancel がスラッシュを含む sessionId をエンコードするか。
     it('cancel encodes a slash-bearing sessionId', async () => {
       const { fetch, calls } = recordingFetch(
         () => new Response(null, { status: 204 }),
@@ -11549,6 +12330,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('http://daemon/session/weird%2Fid/cancel');
     });
 
+    // 【補足】respondToPermission がスラッシュを含む requestId をエンコードするか。
     it('respondToPermission encodes a slash-bearing requestId', async () => {
       const { fetch, calls } = recordingFetch(() => jsonResponse(200, {}));
       const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -11559,7 +12341,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】baseUrl の正規化のテスト。
   describe('baseUrl normalization', () => {
+    // 【補足】末尾スラッシュを取り除き、`//` の重複した URL を作らないか。
     it('strips trailing slashes', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { status: 'ok' }),
@@ -11573,13 +12357,21 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】タイムアウト付き fetch の内部ヘルパー群（fetchWithTimeout / composeAbortSignals / abortTimeout）のテスト。
+  // ここは偽タイマーではなく実時間で、短いタイムアウトが本当に発火するかを見る。
   describe('fetchWithTimeout', () => {
+    // 【補足】設定したタイムアウトが発火したら、下層の fetch を中断するか。
     it('aborts the underlying fetch when the configured timeout fires', async () => {
       // Fetch that *never* resolves on its own — only abort can end it.
       // This is what the polyfill paths (`abortTimeout` /
       // `composeAbortSignals`) need to actually exercise; the rest of
       // the suite uses synchronous-resolving fakes that never trigger
       // the timeout machinery.
+      //
+      // 日本語
+      // 自力では決して resolve しない fetch。終わらせられるのは中断（abort）だけ。
+      // ポリフィル（互換実装）の経路（`abortTimeout` / `composeAbortSignals`）を実際に動かすにはこれが必要。
+      // スイートの他のテストは同期的に resolve する偽物を使っており、タイムアウトの仕組みが一度も動かない。
       const fetch = vi.fn(
         (_input: RequestInfo | URL, init?: RequestInit) =>
           new Promise<Response>((_res, rej) => {
@@ -11598,9 +12390,14 @@ describe('DaemonClient', () => {
       const elapsed = Date.now() - before;
       // Generous upper bound — we just want to know the timer fired
       // (not that the test runner waited the full default 5s).
+      //
+      // 日本語
+      // 余裕を持った上限: タイマーが発火したことだけ分かればよい
+      // （テストランナーが既定の 5 秒をまるまる待ったのではないことを確認する）。
       expect(elapsed).toBeLessThan(2000);
     });
 
+    // 【補足】ヘッダー受信後にボディが止まった場合も中断するか。
     it('aborts when the response BODY stalls after headers (BRN1o)', async () => {
       // Pre-fix bug: `fetchWithTimeout` cleared the timer the moment
       // `fetch` resolved (i.e. headers received). If the body then
@@ -11609,6 +12406,12 @@ describe('DaemonClient', () => {
       // indefinitely. Now the body-read happens INSIDE the timer
       // scope (via the `consume` callback), so this test exercises
       // the timer firing during body consumption.
+      //
+      // 日本語
+      // 修正前のバグ: `fetchWithTimeout` は `fetch` が resolve した瞬間（＝ヘッダー受信時）にタイマーを
+      // 解除していた。その後ボディが止まると（プロキシが中途半端にバッファ、デーモンが書き込み途中でハング）、
+      // 続く `await res.json()` には期限が無く、無期限にハングしうる。現在はボディの読み取りをタイマーの
+      // スコープ内（`consume` コールバック経由）で行うので、このテストはボディ消費中のタイマー発火を検証する。
       const fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
         // Build a Response whose body never delivers data and never
         // closes on its own — the only way `res.json()` ever
@@ -11617,6 +12420,12 @@ describe('DaemonClient', () => {
         // `body.cancel()` — that throws on a locked stream once
         // `res.json()` has started reading) so the in-flight read
         // rejects naturally.
+        //
+        // 日本語
+        // データを一切流さず、自分からは閉じないボディを持つ Response を作る。`res.json()` が返る唯一の方法は、
+        // 合成したシグナル経由でタイマーが中断すること。中断は `controller.error(...)` に繋ぐ
+        // （`body.cancel()` ではない。`res.json()` が読み取りを始めた後はストリームがロックされていて例外になる）。
+        // こうすれば実行中の読み取りが自然に reject される。
         const body = new ReadableStream({
           start(controller) {
             init?.signal?.addEventListener('abort', () => {
@@ -11626,6 +12435,7 @@ describe('DaemonClient', () => {
                 );
               } catch {
                 /* stream already errored / closed */
+                // （ストリームは既にエラー済み / クローズ済み）
               }
             });
           },
@@ -11647,9 +12457,14 @@ describe('DaemonClient', () => {
       const elapsed = Date.now() - before;
       // Pre-fix: this would hang for the test's outer timeout (5s+).
       // Post-fix: the timer fires ~80ms in, body read rejects.
+      //
+      // 日本語
+      // 修正前: テストの外側タイムアウト（5 秒以上）までハングしていた。
+      // 修正後: 約 80ms でタイマーが発火し、ボディの読み取りが reject される。
       expect(elapsed).toBeLessThan(2000);
     });
 
+    // 【補足】`composeAbortSignals`（複数シグナルの合成）が、ネイティブ `AbortSignal.any` の有無に関わらず最初の中断を伝えるか。
     it('composeAbortSignals forwards the first abort, with or without native AbortSignal.any', async () => {
       // Direct-unit test on the helper — `subscribeEvents` bypasses
       // `fetchWithTimeout` entirely (it calls `_fetch` directly with
@@ -11657,6 +12472,12 @@ describe('DaemonClient', () => {
       // never exercises the polyfill. Calling `composeAbortSignals`
       // here covers it on all Node versions: native (`>=20.3`) and
       // polyfill (`18.0`–`20.2`) take the same input shape.
+      //
+      // 日本語
+      // ヘルパーを直接テストする。`subscribeEvents` は `fetchWithTimeout` を完全に迂回する（呼び出し側の
+      // シグナルで `_fetch` を直接呼ぶ）ので、subscribeEvents 経由のテストではポリフィルが一度も動かない。
+      // ここで `composeAbortSignals` を呼べば全 Node バージョンをカバーできる: ネイティブ（`>=20.3`）も
+      // ポリフィル（`18.0`–`20.2`）も同じ入力形式を受け取る。
       const a = new AbortController();
       const b = new AbortController();
       const composed = composeAbortSignals([a.signal, b.signal]);
@@ -11664,10 +12485,15 @@ describe('DaemonClient', () => {
       a.abort(new DOMException('first', 'AbortError'));
       // The composed signal should follow whichever input fires first.
       // Allow a microtask for native AbortSignal.any propagation.
+      //
+      // 日本語
+      // 合成シグナルは、入力のうち最初に発火したものに追従するはず。
+      // ネイティブの AbortSignal.any の伝搬のためにマイクロタスク 1 回分待つ。
       await Promise.resolve();
       expect(composed.aborted).toBe(true);
     });
 
+    // 【補足】入力のどれかが既に中断済みなら、合成シグナルも即座に中断状態か。
     it('composeAbortSignals fires immediately if any input is already aborted', () => {
       const a = new AbortController();
       a.abort();
@@ -11676,6 +12502,7 @@ describe('DaemonClient', () => {
       expect(composed.aborted).toBe(true);
     });
 
+    // 【補足】`abortTimeout` が指定時間後に発火するか。
     it('abortTimeout fires after the configured delay', async () => {
       const t0 = Date.now();
       const sig = abortTimeout(40);
@@ -11684,14 +12511,20 @@ describe('DaemonClient', () => {
       );
       const elapsed = Date.now() - t0;
       // Generous tolerance — just checking the timer fires.
+      // 余裕を持った許容幅: タイマーが発火することだけを確認する。
       expect(elapsed).toBeGreaterThanOrEqual(30);
       expect(elapsed).toBeLessThan(2000);
     });
   });
 
+  // 【補足】capabilities から `workspaceCwd` を取り出し、無ければ分かりやすい例外を投げるヘルパーのテスト。
   describe('requireWorkspaceCwd', () => {
     // Helper: build a `DaemonCapabilities`-shaped envelope without
     // having to spell out the unrelated fields on every call.
+    //
+    // 日本語
+    // ヘルパー: 無関係なフィールドを毎回書かずに `DaemonCapabilities` 形の封筒を作る。
+    // `Partial<T>` は T の全プロパティを省略可能にした型（Java にはない構造的型の機能）。
     const caps = (overrides: Partial<DaemonCapabilities>): DaemonCapabilities =>
       ({
         v: 1,
@@ -11701,16 +12534,22 @@ describe('DaemonClient', () => {
         ...overrides,
       }) as DaemonCapabilities;
 
+    // 【補足】workspaceCwd があればそれを返すか。
     it('returns the workspaceCwd when populated', () => {
       expect(requireWorkspaceCwd(caps({ workspaceCwd: '/work/bound' }))).toBe(
         '/work/bound',
       );
     });
 
+    // 【補足】フィールドが undefined（§02 以前の古いデーモン）なら DaemonCapabilityMissingError を投げるか。
     it('throws DaemonCapabilityMissingError when the field is undefined (pre-§02 daemon)', () => {
       // Pre-§02 daemons emit v=1 envelopes without `workspaceCwd`.
       // The helper exists so SDK consumers get an actionable error
       // instead of a downstream `Cannot read properties of undefined`.
+      //
+      // 日本語
+      // §02 以前のデーモンは `workspaceCwd` の無い v=1 封筒を出す。このヘルパーは、SDK 利用者が
+      // 下流で `Cannot read properties of undefined` を受け取る代わりに、対処可能なエラーを得られるようにするためにある。
       expect(() => requireWorkspaceCwd(caps({}))).toThrow(
         DaemonCapabilityMissingError,
       );
@@ -11731,17 +12570,24 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】空文字も「無い」として扱うか（防御的）。
     it('treats empty-string as missing (defensive)', () => {
       // A daemon that erroneously sends `workspaceCwd: ""` would
       // otherwise satisfy `typeof === 'string'` while still being
       // useless to consumers. Treat it like a missing field so the
       // call site lands in the same error branch.
+      //
+      // 日本語
+      // 誤って `workspaceCwd: ""` を送るデーモンは、`typeof === 'string'` は満たすのに利用者には役に立たない。
+      // 欠落と同じ扱いにして、呼び出し箇所が同じエラー分岐に入るようにする。
       expect(() => requireWorkspaceCwd(caps({ workspaceCwd: '' }))).toThrow(
         DaemonCapabilityMissingError,
       );
     });
   });
 
+  // 【補足】ワークスペース権限ヘルパー（読み取り → 重複確認 → 書き込み、という合成操作）のテスト。
+  // 追加・削除は内部で GET してから POST するので、途中失敗時に POST しないことも確認する。
   describe('workspace permissions helpers', () => {
     const permissionsStatus = {
       v: 1 as const,
@@ -11767,6 +12613,7 @@ describe('DaemonClient', () => {
       isTrusted: true,
     };
 
+    // 【補足】`GET /workspace/permissions` を呼ぶか。
     it('workspacePermissions calls GET /workspace/permissions', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, permissionsStatus),
@@ -11784,6 +12631,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】scope・ruleType・rules を POST するか。
     it('setWorkspacePermissionRules posts scope ruleType and rules', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, permissionsStatus),
@@ -11812,6 +12660,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】既にあるルールの追加は重複として POST しないか。
     it('addWorkspacePermissionRule deduplicates against scope-local rules', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, permissionsStatus),
@@ -11830,6 +12679,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('GET');
     });
 
+    // 【補足】無いルールの削除は何もしないか。
     it('removeWorkspacePermissionRule preserves missing rule as no-op', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, permissionsStatus),
@@ -11848,6 +12698,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('GET');
     });
 
+    // 【補足】削除で GET が失敗したら POST せずエラーを伝えるか。
     it('removeWorkspacePermissionRule propagates GET failures without POSTing', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(500, { error: 'failed to load permissions' }),
@@ -11869,6 +12720,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ルールが無ければ追加の POST を送るか。
     it('addWorkspacePermissionRule POSTs when rule is absent', async () => {
       const updatedStatus = {
         ...permissionsStatus,
@@ -11906,6 +12758,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】追加で GET が失敗したら POST せずエラーを伝えるか。
     it('addWorkspacePermissionRule propagates GET failures without POSTing', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(500, { error: 'failed to load permissions' }),
@@ -11927,6 +12780,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】GET 後の POST 失敗をエラーとして伝えるか。
     it('addWorkspacePermissionRule propagates POST failures after GET', async () => {
       const { fetch, calls } = recordingFetch((req) => {
         if (req.method === 'GET') return jsonResponse(200, permissionsStatus);
@@ -11949,6 +12803,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ルールがあれば削除の POST を送るか。
     it('removeWorkspacePermissionRule POSTs when rule exists', async () => {
       const updatedStatus = {
         ...permissionsStatus,
@@ -11986,6 +12841,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】削除の POST 失敗をエラーとして伝えるか。
     it('removeWorkspacePermissionRule propagates POST failures after GET', async () => {
       const { fetch, calls } = recordingFetch((req) => {
         if (req.method === 'GET') return jsonResponse(200, permissionsStatus);
@@ -12009,7 +12865,11 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペースのメモリ（QWEN.md 等の長期記憶）とエージェント定義（サブエージェント）関連ヘルパーのテスト。
+  // remember / forget / dream（記憶の整理）は非同期タスクとして受理され、taskId で進捗を取得する。
+  // scope（user / project）指定は機能タグで確認してから送る点が重要（古いデーモンは scope を無視して両方を消しうる）。
   describe('workspace memory + agents helpers (issue #4175 PR 16)', () => {
+    // 【補足】`/workspace/memory` に GET し、スナップショットを解析するか。
     it('GETs /workspace/memory and parses the snapshot', async () => {
       const snapshot = {
         v: 1,
@@ -12038,6 +12898,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ワークスペース修飾のメモリ読み取りで content=true を転送するか。
     it('forwards content=true on workspace-qualified memory reads', async () => {
       const snapshot = {
         v: 1,
@@ -12076,6 +12937,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】メモリ書き込みを POST し、X-Qwen-Client-Id を転送するか。
     it('POSTs /workspace/memory and forwards X-Qwen-Client-Id', async () => {
       const reply = {
         ok: true,
@@ -12102,6 +12964,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】メモリ書き込みの非 2xx を DaemonHttpError にするか。
     it('throws DaemonHttpError on non-2xx workspace memory writes', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(401, { error: 'token required', code: 'token_required' }),
@@ -12116,6 +12979,7 @@ describe('DaemonClient', () => {
       ).rejects.toBeInstanceOf(DaemonHttpError);
     });
 
+    // 【補足】remember を POST し、コンテキストモードとクライアント ID を転送するか。
     it('POSTs /workspace/memory/remember and forwards context mode/client id', async () => {
       const reply = {
         taskId: 'remember-1',
@@ -12155,9 +13019,14 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】scope 機能のないデーモンには、スコープ付き remember を拒否するか。
     it('refuses a scoped remember when the daemon lacks the scope capability', async () => {
       // Pre-PR daemons silently ignore `scope` and auto-route the write; the
       // SDK must fail loudly instead of degrading.
+      //
+      // 日本語
+      // PR 以前のデーモンは `scope` を黙って無視し、書き込みを自動振り分けする。
+      // SDK は性能を落として続行するのではなく、はっきり失敗しなければならない。
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
           v: 1,
@@ -12178,11 +13047,17 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】user スコープの remember ボディに user タグを入れるか。
     it('sends a user-scoped remember body with the user scope tag', async () => {
       // The project arm of the pre-flight ternary is covered by the success
       // test above and the user arm by the refusal test above it, but the
       // body spread that carries the scope to the daemon has only ever been
       // asserted for 'project' — a spread hardcoded to it would still pass.
+      //
+      // 日本語
+      // pre-flight の三項演算子の project 側は上の成功テストで、user 側はその上の拒否テストでカバーされている。
+      // しかし scope をデーモンに運ぶボディのスプレッド（`...`）は 'project' でしか確認されていなかった。
+      // 'project' 固定のスプレッドでも通ってしまう。
       const reply = {
         taskId: 'remember-2',
         status: 'queued' as const,
@@ -12215,10 +13090,15 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】scope 未指定なら remember ボディに scope キーを出さないか。
     it('omits the scope key from the remember body when no scope is supplied', async () => {
       // Scope absence is the switch that selects server-side automatic
       // classification; a client-side default would silently convert it into
       // forced routing, so the omission needs its own exact-body pin.
+      //
+      // 日本語
+      // scope が無いことこそが、サーバー側の自動分類を選ぶスイッチになっている。クライアント側で既定値を
+      // 入れると黙って強制振り分けに変わってしまうので、省略時のボディを正確に固定するテストが別途必要。
       const reply = {
         taskId: 'remember-2',
         status: 'queued' as const,
@@ -12240,6 +13120,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】remember タスクの状態を taskId で GET するか。
     it('GETs /workspace/memory/remember/:taskId', async () => {
       const reply = {
         taskId: 'remember/a b',
@@ -12268,6 +13149,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-7');
     });
 
+    // 【補足】forget を POST し、scope とクライアント ID を転送するか。
     it('POSTs /workspace/memory/forget and forwards scope and client id', async () => {
       const reply = {
         taskId: 'forget-1',
@@ -12304,9 +13186,13 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】scope 機能のないデーモンには、スコープ付き forget を拒否するか。
     it('refuses a scoped forget when the daemon lacks the scope capability', async () => {
       // Without the pre-flight an old daemon would run an UNSCOPED forget
       // that can delete entries from both stores.
+      //
+      // 日本語
+      // pre-flight が無いと、古いデーモンはスコープ無しの forget を実行し、両方のストアからエントリを削除しうる。
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
           v: 1,
@@ -12327,10 +13213,16 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】project スコープの forget ボディを送るか。
     it('sends a project-scoped forget body', async () => {
       // Forget is the destructive half, and its body spread has only been
       // asserted carrying 'user'. One tag gates both scopes, so nothing else
       // in this file would notice a spread that always sent 'user'.
+      //
+      // 日本語
+      // forget は破壊的な方の操作で、そのボディのスプレッドは 'user' を運ぶ形でしか確認されていなかった。
+      // 1 つのタグで両方のスコープをゲートしているので、常に 'user' を送るスプレッドになっても
+      // このファイルの他の箇所では誰も気付かない。
       const reply = {
         taskId: 'forget-3',
         status: 'queued' as const,
@@ -12363,11 +13255,17 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】project スコープの forget も、機能がなければ拒否するか。
     it('refuses a project-scoped forget when the daemon lacks the scope capability', async () => {
       // The gate is `if (opts.scope)`, not a scope-specific branch, so a
       // project-scoped call must be refused on exactly the same terms as the
       // user-scoped twin above — an old daemon would run the unscoped forget
       // and delete from both stores.
+      //
+      // 日本語
+      // ゲートは `if (opts.scope)` であってスコープ別の分岐ではないので、project スコープの呼び出しも
+      // 上の user スコープの双子テストとまったく同じ条件で拒否されなければならない。古いデーモンは
+      // スコープ無しの forget を実行し、両方のストアから削除してしまうから。
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
           v: 1,
@@ -12390,6 +13288,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】scope 未指定なら forget ボディに scope キーを出さないか。
     it('omits the scope key from the forget body when no scope is supplied', async () => {
       const reply = {
         taskId: 'forget-2',
@@ -12408,6 +13307,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ query: 'old preference' });
     });
 
+    // 【補足】forget タスクの状態を taskId で GET するか。
     it('GETs /workspace/memory/forget/:taskId', async () => {
       const reply = {
         taskId: 'forget/a b',
@@ -12436,6 +13336,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-7');
     });
 
+    // 【補足】dream（記憶の整理）を POST し、クライアント ID を転送するか。
     it('POSTs /workspace/memory/dream and forwards client id', async () => {
       const reply = {
         taskId: 'dream-1',
@@ -12455,6 +13356,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({});
     });
 
+    // 【補足】dream タスクの状態を taskId で GET するか。
     it('GETs /workspace/memory/dream/:taskId', async () => {
       const reply = {
         taskId: 'dream/a b',
@@ -12482,6 +13384,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-7');
     });
 
+    // 【補足】エージェント定義の一覧と詳細を GET するか。
     it('GETs /workspace/agents (list) and /workspace/agents/:id (detail)', async () => {
       const list = {
         v: 1,
@@ -12525,6 +13428,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】agentType のパスセグメントをエンコードするか。
     it('encodes the agentType path segment', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(404, { error: 'not found', code: 'agent_not_found' }),
@@ -12536,6 +13440,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.url).toBe('http://daemon/workspace/agents/with%2Fslash');
     });
 
+    // 【補足】getWorkspaceAgent が任意の scope クエリを転送するか。
     it('getWorkspaceAgent forwards the optional scope query', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -12554,6 +13459,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】ステートレスなワークスペース生成（エージェント定義の自動生成）をセッション封筒付きでストリーミングするか。
     it('streams stateless workspace generation with the session envelope', async () => {
       const { fetch } = recordingFetch(() =>
         sseResponse(
@@ -12594,6 +13500,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】構造化されたエージェント生成の互換性を保つか。
     it('keeps structured workspace agent generation compatible', async () => {
       const generated = {
         name: 'generated-agent',
@@ -12614,6 +13521,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】createWorkspaceAgent がボディをクライアント ID 付きで POST するか。
     it('createWorkspaceAgent POSTs the body with the client id', async () => {
       const reply = {
         ok: true,
@@ -12643,6 +13551,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】updateWorkspaceAgent が任意の scope クエリを転送するか。
     it('updateWorkspaceAgent forwards the optional scope query', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -12669,10 +13578,15 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】updateWorkspaceAgent がデーモンの `changed` フラグを型付き結果に出すか。
     it('updateWorkspaceAgent surfaces the daemon `changed` flag on the typed result', async () => {
       // The route emits `changed: false` on no-op updates so adapters
       // can suppress redundant cache invalidation. The SDK type
       // exposes the field as optional so typed callers can branch.
+      //
+      // 日本語
+      // ルートは変更なしの更新で `changed: false` を返し、アダプターが不要なキャッシュ無効化を省けるようにしている。
+      // SDK の型はこのフィールドを省略可能として公開しているので、型付きの呼び出し元は分岐できる。
       const { fetch } = recordingFetch(() =>
         jsonResponse(200, {
           ok: true,
@@ -12697,8 +13611,10 @@ describe('DaemonClient', () => {
       expect(result.agent.name).toBe('x');
     });
 
+    // 【補足】deleteWorkspaceAgent は 204 を成功とし、構造化された 404 だけを握りつぶすか。
     it('deleteWorkspaceAgent treats 204 as success and only swallows structured 404', async () => {
       // 204 → resolves silently
+      // 204 → 何も言わずに resolve
       {
         const { fetch } = recordingFetch(
           () => new Response(null, { status: 204 }),
@@ -12707,6 +13623,7 @@ describe('DaemonClient', () => {
         await expect(client.deleteWorkspaceAgent('x')).resolves.toBeUndefined();
       }
       // 404 with `code: agent_not_found` → idempotent success
+      // `code: agent_not_found` 付きの 404 → 冪等な成功
       {
         const { fetch } = recordingFetch(() =>
           jsonResponse(404, { error: 'not found', code: 'agent_not_found' }),
@@ -12715,6 +13632,7 @@ describe('DaemonClient', () => {
         await expect(client.deleteWorkspaceAgent('x')).resolves.toBeUndefined();
       }
       // 404 WITHOUT structured code (proxy / older daemon / wrong route) → throws
+      // 構造化コード無しの 404（プロキシ / 古いデーモン / ルート違い）→ 例外を投げる
       {
         const { fetch } = recordingFetch(
           () =>
@@ -12730,6 +13648,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】ワークスペース修飾リクエストに glob の上限と取り消しを渡すか。
     it('passes glob limits and cancellation to workspace-qualified requests', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { matches: [] }),
@@ -12750,6 +13669,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.signal?.aborted).toBe(true);
     });
 
+    // 【補足】モデルプロバイダーの再読み込みを、エンコードしたワークスペース修飾の変更操作で送るか。
     it('reloads model providers through an encoded workspace-qualified mutation', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { status: 'applied' }),
@@ -12767,6 +13687,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】workspaceById / workspaceByCwd がワークスペース修飾のエージェントルートを呼ぶか。
     it('workspaceById and workspaceByCwd call workspace-qualified agents routes', async () => {
       const list = {
         v: 1,
@@ -12849,6 +13770,7 @@ describe('DaemonClient', () => {
       expect(calls[4]?.headers['x-qwen-client-id']).toBe('client-3');
     });
 
+    // 【補足】ワークスペース修飾の deleteWorkspaceAgent でも、構造化 404 の冪等処理を保つか。
     it('workspace-qualified deleteWorkspaceAgent preserves idempotent structured 404 handling', async () => {
       {
         const { fetch } = recordingFetch(() =>
@@ -12874,6 +13796,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】workspaceById の破壊的セッション操作（削除・アーカイブ等）が修飾ルートを使うか。
     it('workspaceById destructive session helpers use workspace-qualified routes', async () => {
       const replies: Record<string, unknown> = {
         '/sessions/delete': { removed: ['s-1'], notFound: [], errors: [] },
@@ -12935,6 +13858,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】ワークスペースのメタデータ更新が、エンコード済みの直接 REST とクライアント ID を使うか。
     it('workspace metadata update uses encoded direct REST and client identity', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -12983,6 +13907,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ワークスペースのトランスクリプトページングが直接 REST に強制されるか。
     it('workspace transcript paging forces direct REST transport', async () => {
       const body = {
         v: 1 as const,
@@ -13027,6 +13952,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】ACP トランスポートがあっても、選択したワークスペースの一覧を REST で取得するか（id / cwd 指定）。
     it.each(['id', 'cwd'] as const)(
       'lists the selected workspace over REST with an ACP transport (%s)',
       async (selector) => {
@@ -13068,6 +13994,7 @@ describe('DaemonClient', () => {
       },
     );
 
+    // 【補足】ワークスペース一覧が拒否されても、主ワークスペースのディレクトリにフォールバックしないか。
     it('does not fall back to the primary directory when workspace listing is rejected', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(403, {
@@ -13099,6 +14026,7 @@ describe('DaemonClient', () => {
       ]);
     });
 
+    // 【補足】ターンの全ツール呼び出しを、ページングなしのエンコード済み REST で読むか。
     it('reads complete turn calls through encoded workspace REST without pagination', async () => {
       const body = {
         v: 1,
@@ -13133,6 +14061,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】ワークスペースのターン索引ページングが直接 REST に強制されるか。
     it('workspace turn-index paging forces direct REST transport', async () => {
       const body = {
         v: 1 as const,
@@ -13172,6 +14101,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】ワークスペースのエクスポートがエンコード済みの素の REST を使い、添付メタデータを解析するか。
     it('workspace export uses encoded native REST and parses attachment metadata', async () => {
       const { fetch, calls } = recordingFetch(() =>
         textResponse(200, '# secondary export', {
@@ -13220,6 +14150,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】ワークスペースのエクスポートの非 2xx を DaemonHttpError にするか。
     it('workspace export throws DaemonHttpError on non-2xx responses', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(403, {
@@ -13234,6 +14165,7 @@ describe('DaemonClient', () => {
       ).rejects.toBeInstanceOf(DaemonHttpError);
     });
 
+    // 【補足】アーカイブ済みセッションのエクスポートも同様に動くか。
     it('archived workspace export uses encoded native REST and parses attachment metadata', async () => {
       const { fetch, calls } = recordingFetch(() =>
         textResponse(200, '# archived export', {
@@ -13284,6 +14216,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】アーカイブ済みエクスポートの既定形式は html で、HTTP エラーを表面化するか。
     it('archived workspace export defaults to html and surfaces HTTP errors', async () => {
       const success = recordingFetch(() =>
         textResponse(200, '<html>archived</html>', {
@@ -13319,6 +14252,7 @@ describe('DaemonClient', () => {
       ).rejects.toBeInstanceOf(DaemonHttpError);
     });
 
+    // 【補足】workspaceByCwd の deleteSessionGroup が修飾グループルートを使うか。
     it('workspaceByCwd deleteSessionGroup uses workspace-qualified group route', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { deleted: true }),
@@ -13335,6 +14269,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】workspaceById がセッション整理を修飾ルートで更新するか。
     it('workspaceById updates session organization on the workspace-qualified route', async () => {
       const reply: DaemonSessionOrganizationResult = {
         sessionId: 'session/1',
@@ -13367,6 +14302,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('client-1');
     });
 
+    // 【補足】workspaceByCwd がセッション整理更新でセレクター（cwd）をエンコードするか。
     it('workspaceByCwd encodes the selector when updating session organization', async () => {
       const reply: DaemonSessionOrganizationResult = {
         sessionId: 'session-1',
@@ -13387,6 +14323,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】ID または cwd でワークスペースを登録解除し、任意の force ボディを送るか。
     it('removes a workspace by id or cwd with an optional force body', async () => {
       const result = {
         removed: true as const,
@@ -13440,7 +14377,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】実行時に MCP サーバーを追加する API のテスト。
   describe('addRuntimeMcpServer (T2.8 #4514)', () => {
+    // 【補足】JSON ボディで POST し、型付き結果を返すか。
     it('POSTs /workspace/mcp/servers with JSON body and returns the typed result', async () => {
       const result = {
         name: 'my-server',
@@ -13466,6 +14405,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】非 2xx を DaemonHttpError にするか。
     it('throws DaemonHttpError on non-2xx', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(400, { error: 'invalid config' }),
@@ -13480,7 +14420,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】実行時に MCP サーバーを削除する API のテスト。
   describe('removeRuntimeMcpServer (T2.8 #4514)', () => {
+    // 【補足】サーバー名を URL エンコードして DELETE するか。
     it('DELETEs /workspace/mcp/servers/:name with URL-encoded name', async () => {
       const result = {
         name: 'my server',
@@ -13498,6 +14440,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('DELETE');
     });
 
+    // 【補足】非 2xx を DaemonHttpError にするか。
     it('throws DaemonHttpError on non-2xx', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(500, { error: 'internal' }),
@@ -13515,7 +14458,15 @@ describe('DaemonClient', () => {
   // `client.auth` lazy getter had zero unit tests; this block
   // exercises route paths, method codes, signal forwarding (fold-in
   // 7 #6), and the `failOnError` → `DaemonHttpError` mapping.
+  //
+  // 日本語
+  // PR #4255 fold-in 10 #3 — デバイスフロー（device flow。別端末でコードを入力して OAuth 認証する方式）の
+  // HTTP メソッドのカバレッジ。第 8 ラウンドのレビュアーが、`startDeviceFlow` / `getDeviceFlow` /
+  // `cancelDeviceFlow` / `getAuthStatus` と `client.auth` の遅延ゲッターに単体テストが 1 つも無いと指摘した。
+  // このブロックでは、ルートのパス・メソッド・シグナル転送（fold-in 7 #6）、および `failOnError` →
+  // `DaemonHttpError` の対応を確認する。
   describe('device-flow methods (fold-in 10 #3)', () => {
+    // 【補足】デバイスフロー開始で POST し、ボディとクライアント ID ヘッダーを転送するか。
     it('startDeviceFlow POSTs /workspace/auth/device-flow + forwards body / clientId header', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(201, {
@@ -13545,6 +14496,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】200（既存フローの引き継ぎ）と 201（新規）を同じに扱うか。
     it('startDeviceFlow accepts 200 (take-over branch) and 201 (fresh) identically', async () => {
       const body = {
         deviceFlowId: 'flow-A',
@@ -13565,6 +14517,7 @@ describe('DaemonClient', () => {
       }
     });
 
+    // 【補足】非 2xx（例: 502 upstream_error）を DaemonHttpError にするか。
     it('startDeviceFlow throws DaemonHttpError on non-2xx (e.g. 502 upstream_error)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(502, { error: 'upstream', code: 'upstream_error' }),
@@ -13575,6 +14528,7 @@ describe('DaemonClient', () => {
       ).rejects.toBeInstanceOf(DaemonHttpError);
     });
 
+    // 【補足】ID を URL エンコードしてフロー状態を GET するか。
     it('getDeviceFlow GETs /workspace/auth/device-flow/:id with URL-encoded id', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -13588,12 +14542,14 @@ describe('DaemonClient', () => {
       const res = await client.getDeviceFlow('flow with space');
       expect(res.status).toBe('authorized');
       // RFC 3986 / encodeURIComponent — `' '` → `%20`.
+      // RFC 3986 / encodeURIComponent により、`' '`（空白）は `%20` にエンコードされる。
       expect(calls[0]?.url).toBe(
         'http://daemon/workspace/auth/device-flow/flow%20with%20space',
       );
       expect(calls[0]?.method).toBe('GET');
     });
 
+    // 【補足】opts.signal を fetch まで転送するか。
     it('getDeviceFlow forwards opts.signal into fetch (fold-in 7 #6)', async () => {
       const ctrl = new AbortController();
       let observedSignal: AbortSignal | undefined;
@@ -13617,12 +14573,17 @@ describe('DaemonClient', () => {
       // controller (composeAbortSignals), so we can't assert
       // identity. Instead verify that aborting the caller's signal
       // propagates to fetch's signal.
+      //
+      // 日本語
+      // fetch に渡るシグナルはリクエスト単位のタイムアウト用コントローラーと合成されている（composeAbortSignals）ので、
+      // 同一性は確認できない。代わりに、呼び出し側のシグナルを中断すると fetch のシグナルに伝わることを確認する。
       expect(observedSignal).toBeDefined();
       expect(observedSignal!.aborted).toBe(false);
       ctrl.abort(new Error('caller-cancel'));
       expect(observedSignal!.aborted).toBe(true);
     });
 
+    // 【補足】存在しない / 破棄済みの ID の 404 を DaemonHttpError(404) にするか。
     it('getDeviceFlow throws DaemonHttpError(404) on missing/evicted id', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, {
@@ -13638,6 +14599,7 @@ describe('DaemonClient', () => {
       expect((err as DaemonHttpError).status).toBe(404);
     });
 
+    // 【補足】DELETE を送り、204 で resolve するか。
     it('cancelDeviceFlow DELETEs /workspace/auth/device-flow/:id and resolves on 204', async () => {
       const { fetch, calls } = recordingFetch(
         () =>
@@ -13653,11 +14615,17 @@ describe('DaemonClient', () => {
       expect(calls[0]?.headers['x-qwen-client-id']).toBe('sdk-Y');
     });
 
+    // 【補足】404 は冪等として握りつぶすか（closeSession と同じ契約）。
     it('cancelDeviceFlow swallows 404 idempotently (matches closeSession contract)', async () => {
       // Per `cancelDeviceFlow`'s JSDoc + the daemon's DELETE route:
       // both 204 (terminal-grace no-op) and 404 (unknown / evicted)
       // resolve to undefined so retries from a SDK that's lost track
       // are safe. Non-404/204 statuses are the only error envelope.
+      //
+      // 日本語
+      // `cancelDeviceFlow` の JSDoc とデーモンの DELETE ルートより: 204（終了猶予中の no-op）も
+      // 404（未知 / 破棄済み）も undefined で resolve するので、状態を見失った SDK からのリトライも安全。
+      // エラー封筒になるのは 404 / 204 以外のステータスだけ。
       const { fetch } = recordingFetch(() =>
         jsonResponse(404, {
           error: 'not found',
@@ -13668,6 +14636,7 @@ describe('DaemonClient', () => {
       await expect(client.cancelDeviceFlow('nope')).resolves.toBeUndefined();
     });
 
+    // 【補足】204 / 404 以外（例: 500）は DaemonHttpError にするか。
     it('cancelDeviceFlow throws DaemonHttpError on non-204/404 (e.g. 500)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(500, { error: 'daemon exploded' }),
@@ -13678,6 +14647,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】認証状態を GET し、スナップショットを返すか。
     it('getAuthStatus GETs /workspace/auth/status and returns the snapshot', async () => {
       const snapshot = {
         v: 1 as const,
@@ -13696,6 +14666,7 @@ describe('DaemonClient', () => {
       expect(calls[0]?.method).toBe('GET');
     });
 
+    // 【補足】`client.auth` は初回アクセス時に生成され、以後はキャッシュされる遅延（lazy）インスタンスか。
     it('client.auth is a lazy DaemonAuthFlow instance (constructed on first access, then cached)', async () => {
       const { fetch } = recordingFetch(() =>
         jsonResponse(200, { status: 'ok' }),
@@ -13704,11 +14675,14 @@ describe('DaemonClient', () => {
       const a = client.auth;
       const b = client.auth;
       // Same instance on subsequent reads — singleton allocation.
+      // 以降の読み取りでも同じインスタンス: シングルトンとして一度だけ割り当てる。
       expect(a).toBe(b);
     });
   });
 
+  // 【補足】ワークスペース登録情報の永続化（並び順・メタデータ・表示名）のテスト。
   describe('workspace registration persistence', () => {
+    // 【補足】共有ワークスペースの並び順を REST で読み書きし、失敗を伝えるか。
     it('reads and saves shared workspace order through REST and propagates failures', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { cwds: ['/b', '/a'] }),
@@ -13737,6 +14711,7 @@ describe('DaemonClient', () => {
       );
     });
 
+    // 【補足】ワークスペースのメタデータを直接 REST で更新・クリアするか。
     it('updates and clears workspace metadata through direct REST', async () => {
       const { fetch, calls } = recordingFetch((req) =>
         jsonResponse(200, {
@@ -13788,6 +14763,7 @@ describe('DaemonClient', () => {
       expect(transportFetch).not.toHaveBeenCalled();
     });
 
+    // 【補足】永続化と表示名のオプションを転送するか。
     it('forwards persistence and display name options', async () => {
       const response = {
         id: 'workspace-id',
@@ -13817,6 +14793,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】既定では従来の一時的（ephemeral）登録のリクエスト形を保つか。
     it('keeps the existing ephemeral request shape by default', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(201, {
@@ -13833,6 +14810,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】永続化を有効にせず表示名だけを転送するか。
     it('forwards a display name without enabling persistence', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(201, {
@@ -13854,6 +14832,8 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】ワークスペースのチャンネル（DingTalk 等の外部チャット連携）インスタンス管理のテスト。
+  // CRUD・起動停止などのライフサイクル・ペアリング（利用者の承認）のルートを確認する。
   describe('workspace channel management', () => {
     const snapshot = {
       revision: 'r1',
@@ -13869,6 +14849,7 @@ describe('DaemonClient', () => {
     };
     const mutation = { snapshot, instance: snapshot.instances.bot };
 
+    // 【補足】主ワークスペースのエンコード済みルートで CRUD・ライフサイクル・ペアリングを行うか。
     it('uses encoded primary routes for CRUD, lifecycle, and pairing', async () => {
       const { fetch, calls } = recordingFetch((request) =>
         jsonResponse(
@@ -13937,6 +14918,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[11]!.body!)).toEqual({ senderId: 'sender/1' });
     });
 
+    // 【補足】ワークスペース修飾の正確なルートを使うか。
     it('uses the exact qualified workspace routes', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, snapshot),
@@ -13985,6 +14967,7 @@ describe('DaemonClient', () => {
       });
     });
 
+    // 【補足】グループのペアリング承認を取り消す際にグループ ID を送るか。
     it('sends a group ID when revoking a group pairing approval', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { revoked: 'group-1', senderIds: [], groupIds: [] }),
@@ -13998,6 +14981,7 @@ describe('DaemonClient', () => {
       expect(JSON.parse(calls[0]!.body!)).toEqual({ groupId: 'group-1' });
     });
 
+    // 【補足】チャンネルのイベントジャーナルを、名前ごとに 1 パラメータで要求するか。
     it('requests the Channel event journal with one parameter per name', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { events: [], truncated: false }),
@@ -14027,7 +15011,9 @@ describe('DaemonClient', () => {
     });
   });
 
+  // 【補足】セッション内ワークフロータスクの操作（開始・停止など）のテスト。
   describe('sessionWorkflowTaskAction', () => {
+    // 【補足】run-script 呼び出しの開始入力を送るか。
     it('sends the start input of a run-script call', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, {
@@ -14069,6 +15055,8 @@ describe('DaemonClient', () => {
     });
 
     // A daemon that predates start input must see exactly the body it knows.
+    // 開始入力より前の世代のデーモンには、それが知っているボディそのものを見せなければならない。
+    // 【補足】開始入力が無ければ action だけを送るか。
     it('sends the action alone when there is no start input', async () => {
       const { fetch, calls } = recordingFetch(() =>
         jsonResponse(200, { changed: true, status: 'running' }),
@@ -14090,7 +15078,10 @@ describe('DaemonClient', () => {
   });
 });
 
+// 【補足】ワークスペースランタイム停止のテスト。停止は実行中の処理を中断する破壊的操作なので、
+// 確認トークン等を送り、失敗（503）してもリトライしないことが重要。
 describe('workspace runtime stop', () => {
+  // 【補足】選択したワークスペースを正確に使い、破壊的な POST を再試行しないか。
   it('uses the exact selected workspace and never retries a destructive POST', async () => {
     const fetch = vi
       .fn()
@@ -14128,7 +15119,9 @@ describe('workspace runtime stop', () => {
   });
 });
 
+// 【補足】メッセージグループ（会話の一部）の削除のテスト。
 describe('message group deletion', () => {
+  // 【補足】所有者を意識した REST を使い、セッション ID をエンコードし、スナップショットとクライアント ID を送るか。
   it('uses owner-aware REST, encodes session ids, and sends snapshot and client identity', async () => {
     const { fetch, calls } = recordingFetch((req) =>
       req.method === 'GET'

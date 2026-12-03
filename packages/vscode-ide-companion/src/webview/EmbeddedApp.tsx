@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: VS Code 拡張（qwen-code-vscode-ide-companion）のサイドバー/パネルに
+// 埋め込まれる Webview のルート React コンポーネント EmbeddedApp を定義する。
+// - チャット UI 本体は共通パッケージ @qwen-code/web-shell の WebShellWithProviders を使い、
+//   デーモン（`qwen serve` 相当の HTTP サーバー）に @qwen-code/sdk/daemon の DaemonClient で接続する。
+// - このファイルは「VS Code ならではの外枠（chrome）」を担当する: ヘッダー（セッション名・履歴・新規作成）、
+//   未ログイン時のオンボーディング、サブスクリプションログイン、アクティブなエディタファイルの添付、
+//   権限確認時の差分（diff）を VS Code のエディタで開く連携、コピー用コンテキストメニュー、メッセージ編集（rewind）など。
+// - 拡張ホスト（Node.js 側、webview/providers/WebViewProvider.ts）とは window.postMessage /
+//   vscode.postMessage で JSON メッセージをやり取りする。Webview はブラウザ相当のサンドボックスなので、
+//   ファイルを開く・クリップボード・認証などの操作はすべてメッセージで拡張ホストに依頼する。
+// - 起動元: webview/index.tsx がこのコンポーネントを描画する。テストは EmbeddedApp.test.tsx。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import {
@@ -42,9 +53,12 @@ import {
 import { resolveFileLinkFromAnchor } from './utils/fileLinks.js';
 import { isDiscontinuedModel } from './utils/discontinuedModel.js';
 
+// 【補足】セッション切り替え/新規作成の待ち時間の上限（15 秒）と、切り替え中オーバーレイの最低表示時間（120ms）。
+// 最低表示時間は、一瞬だけ表示されてチラつくのを避けるため。`15_000` の `_` は数値の区切り（Java と同じ）。
 const SESSION_SWITCH_TIMEOUT_MS = 15_000;
 const SESSION_SWITCH_MIN_VISIBLE_MS = 120;
 
+/** Longest an edit submit waits for the rewind to land in the transcript. （メッセージ編集の送信時に、巻き戻し（rewind）が会話ログに反映されるのを待つ最大時間） */
 /** Longest an edit submit waits for the rewind to land in the transcript. */
 const REWIND_APPLIED_TIMEOUT_MS = 2_000;
 
@@ -52,6 +66,13 @@ const REWIND_APPLIED_TIMEOUT_MS = 2_000;
  * Conversational user turns — the blocks a rewind indexes against.
  * `mid_turn_message_injected` renders as `role: 'system'`, so the web shell's
  * ordinal never numbers it; counting it here shifts every later index.
+ *
+ * 日本語
+ * 会話上のユーザーターン、つまり巻き戻し（rewind）がインデックス計算の対象とするブロック。
+ * `mid_turn_message_injected`（ターン途中で差し込まれたメッセージ）は `role: 'system'` として
+ * 描画されるので web shell の通し番号には数えられない。ここでそれを数えてしまうと、
+ * それ以降のインデックスがすべてずれる。
+ * 【補足】判定自体は SDK の isDaemonRewindUserBlock（packages/sdk-typescript/src/daemon/ui/transcript.ts）に委譲している。
  */
 function isEditableUserBlock(
   block: DaemonTranscriptBlock | undefined,
@@ -65,6 +86,10 @@ function countEditableUserTurns(
   return blocks.filter(isEditableUserBlock).length;
 }
 
+// 【補足】巻き戻し（rewind）が会話ログに反映されたかをポーリングで待つ。
+// getBlocks() で最新の会話ブロックを取り、編集可能なユーザーターン数が targetTurnIndex 以下になれば
+// （＝編集対象ターン以降が削除されたら）true で解決する。REWIND_APPLIED_TIMEOUT_MS を過ぎたら false。
+// 16ms 間隔は約 1 フレーム（60fps）。Promise の reject は使わず、成否を boolean で返す設計。
 function waitForRewindApplied(
   getBlocks: () => readonly DaemonTranscriptBlock[],
   targetTurnIndex: number,
@@ -84,6 +109,9 @@ function waitForRewindApplied(
   });
 }
 
+// 【補足】入力欄（composer）のツールバーに表示するボタンの一覧。
+// `as const` で要素を文字列リテラル型に固定し、`satisfies` で「ComposerToolbarAction の配列として正しいか」を
+// 型チェックする（型を広げずに検査だけする TypeScript 4.9+ の構文。Java には直接の対応物はない）。
 const COMPOSER_TOOLBAR_ACTIONS = [
   'addMenu',
   'approvalMode',
@@ -92,9 +120,14 @@ const COMPOSER_TOOLBAR_ACTIONS = [
   'model',
 ] as const satisfies readonly ComposerToolbarAction[];
 
+// 【補足】モデル選択に表示するかの判定。提供終了（discontinued）したモデルは隠す。
 const isVsCodeModelVisible = (model: { id: string }) =>
   !isDiscontinuedModel(model.id);
 
+/** Host-only slash entries. Built per language so the menu is not half-English. （VS Code ホスト独自のスラッシュコマンド。メニューが英語と混在しないよう、言語ごとに組み立てる） */
+// 【補足】/model, /auth, /account, /export（サブスクリプション有効時は /logout, /upgrade も）を返す。
+// completionPriority が小さいほど補完候補の上位に出る【推測】。autoSubmit は選んだ時点で即送信する設定。
+// これらのコマンドは web shell 側からホスト（下の onSlashCommand 等）に通知され、VS Code 側で処理される。
 /** Host-only slash entries. Built per language so the menu is not half-English. */
 function buildVsCodeSlashCommands(
   t: ChromeStrings,
@@ -143,6 +176,8 @@ function buildVsCodeSlashCommands(
   ];
 }
 
+// 【補足】VS Code 版では隠す（使えない/ヘッダーなど別 UI で代替している）CLI のスラッシュコマンド一覧。
+// 例: /new・/resume はヘッダーの新規作成・履歴ボタンで代替、/theme は VS Code のテーマに追従するため不要。
 const VSCODE_HIDDEN_SLASH_COMMANDS = [
   'theme',
   'language',
@@ -175,6 +210,9 @@ const ROOT_STYLE: CSSProperties = {
   overflow: 'hidden',
 };
 
+// 【補足】web-shell が使う CSS 変数（--background など shadcn 系のトークン）を、VS Code のテーマ色
+// （--vscode-*）に対応付ける。これにより web-shell の UI が VS Code の配色に溶け込む。
+// CSSProperties には `--xxx` のカスタムプロパティが定義されていないため `as CSSProperties` で型を合わせている。
 const VSCODE_THEME_STYLE = {
   '--font-sans':
     'var(--vscode-chat-font-family, var(--vscode-font-family, system-ui, sans-serif))',
@@ -222,6 +260,9 @@ const SHELL_STYLE: CSSProperties = {
   height: '100%',
 };
 
+// 【補足】ヘッダー/ツールバー用のグローバル CSS。スピナー用の @keyframes qwen-vscode-spin もここで定義し、
+// QwenOnboarding.tsx・SessionHistoryDropdown.tsx からも同名アニメーションとして参照される。
+// 幅 380px 以下ではアクティブファイルのボタンをアイコンだけに縮める。
 const VSCODE_EMBEDDED_CSS = `
   @keyframes qwen-vscode-spin { to { transform: rotate(360deg); } }
   .qwen-vscode-header-button:hover,
@@ -253,11 +294,17 @@ const VSCODE_EMBEDDED_CSS = `
   }
 `;
 
+// 【補足】VS Code が Webview の <body> に付ける data-vscode-theme-kind 属性（例: 'vscode-light'）から
+// ライト/ダークを判定する。ハイコントラストなどは light を含まなければ dark 扱い。
 function readTheme(): WebShellTheme {
   const kind = document.body.getAttribute('data-vscode-theme-kind') ?? '';
   return /light/i.test(kind) ? 'light' : 'dark';
 }
 
+// 【補足】デーモン接続に必要な実行時設定。拡張ホストから 'webShellBootstrap' メッセージで届く
+// （下の receiveBootstrap 参照）。baseUrl はデーモンの URL、token は認証トークン、
+// workspaceCwd はワークスペースの正規パス、sessionId は開くセッション（無ければ新規）、
+// hostKind はサイドバーのビュー（view）かエディタ領域のパネル（panel）か。
 interface RuntimeConfig {
   baseUrl: string;
   token?: string;
@@ -269,12 +316,20 @@ interface RuntimeConfig {
    * the canonical `workspaceCwd` (a symlinked folder). Every
    * `activeEditorChanged` payload carries a raw `uri.fsPath`, so relativizing
    * the active file has to accept either spelling.
+   *
+   * 日本語
+   * VS Code 上での表記のワークスペースパス。正規化された `workspaceCwd` と異なる場合
+   * （シンボリックリンクされたフォルダ）にだけ送られる。`activeEditorChanged` のペイロードは
+   * 常に生の `uri.fsPath` を持つので、アクティブファイルを相対パス化する処理は両方の表記を受け入れる必要がある。
    */
   editorWorkspaceCwd?: string;
   sessionId?: string;
   hostKind?: 'view' | 'panel';
 }
 
+// 【補足】<body> の data-qwen-* 属性から初期の RuntimeConfig を読む。baseUrl が無ければ null。
+// 【推測】現行の WebViewContent.ts はこれらの属性を出力しておらず、通常は null になって
+// 'webShellBootstrap' メッセージ待ちになる（テストや旧来の HTML 埋め込みとの互換用）。
 function readRuntimeConfig(): RuntimeConfig | null {
   const baseUrl = document.body.dataset.qwenDaemonBaseUrl;
   if (!baseUrl) return null;
@@ -295,18 +350,22 @@ function readRuntimeConfig(): RuntimeConfig | null {
   };
 }
 
+// 【補足】VS Code で現在アクティブなエディタのファイル情報。選択範囲があれば行番号も持つ。
+// プロンプト送信時にコンテキストとして添付するのに使う（includeActiveFile で ON/OFF）。
 interface ActiveFileContext {
   fileName: string;
   filePath: string;
   selection?: { startLine: number; endLine: number };
 }
 
+// 【補足】会話ログの上に出す通知バナー（情報/エラー）。action があれば「開く」ボタンでファイルを開ける。
 interface HostNotice {
   tone: 'info' | 'error';
   text: string;
   action?: { label: string; path: string };
 }
 
+// 【補足】/account コマンドで表示するアカウント情報（認証方式・API の baseUrl・環境変数名・モデル ID）。
 interface AccountInfo {
   authType?: string | null;
   baseUrl?: string | null;
@@ -315,16 +374,20 @@ interface AccountInfo {
   error?: string;
 }
 
+// 【補足】/insight（会話分析レポート生成）の進捗表示用データ。
 interface InsightProgress {
   stage: string;
   progress: number;
   detail?: string;
 }
 
+// 【補足】過去のユーザーメッセージを編集中であることを示す状態。blockId は編集対象の会話ブロック ID。
 interface EditingMessage {
   blockId?: string;
 }
 
+// 【補足】承認モードが自動（auto-edit: 編集を自動承認、yolo: すべて自動承認）かどうか。
+// 自動承認なら権限確認の diff を VS Code で開く必要がないので、開いている diff を閉じる判断に使う。
 function isAutomaticApprovalMode(modeId: unknown): boolean {
   return modeId === 'auto-edit' || modeId === 'yolo';
 }
@@ -335,6 +398,10 @@ interface PermissionDiffPreview {
   newText: string;
 }
 
+// 【補足】権限確認ブロック（ツール実行の許可待ち）から、ファイル編集の差分情報を取り出す。
+// toolCall.content 配列の中から type === 'diff' の要素を探し、path / oldText / newText を返す。
+// toolCall はサーバーから来る unknown 寄りのデータなので、typeof による実行時チェックで安全に絞り込んでいる。
+// `Extract<Union, {kind:'permission'}>` はユニオン型から kind が 'permission' のメンバーだけを取り出す型演算。
 function permissionDiffPreview(
   block: Extract<DaemonTranscriptBlock, { kind: 'permission' }>,
 ): PermissionDiffPreview | undefined {
@@ -360,6 +427,15 @@ function permissionDiffPreview(
   return undefined;
 }
 
+// 【補足】Webview のルートコンポーネント。大量の状態を持つので主なものを整理する:
+// - runtime: デーモン接続設定（'webShellBootstrap' で設定）。null の間は起動中表示。
+// - authenticated / signedOut / authConnecting / authError: 認証状態。false ならオンボーディング画面。
+// - subscriptionFlowId / subscriptionActivation: Qwen サブスクリプションのログインフロー状態。
+// - sessions / sessionCursor / sessionHistoryOpen: セッション履歴ドロップダウン用。
+// - switchingSessionId / creatingSession: セッション切り替え・新規作成中（オーバーレイ表示）。
+// - editingMessage: 過去メッセージの編集（rewind して再送信）中かどうか。
+// - 各種 useRef: 再描画を起こさずにイベントハンドラ間で最新値を共有するための箱。
+//   `xxxRef.current = xxx;` を毎回の描画で代入するのは、古いクロージャ（stale closure）問題を避ける定番パターン。
 export function EmbeddedApp() {
   const vscode = useVSCode();
   const language = useMemo(readLanguage, []);
@@ -433,6 +509,13 @@ export function EmbeddedApp() {
   // The request whose host-owned diff the user closed without voting. While it
   // is set, the host does not reopen that diff and hands the edit preview back
   // to the web shell, which renders it inline (#10557).
+  // 日本語
+  // ユーザーが投票（許可/拒否）せずに閉じた、ホスト側 diff の権限確認リクエスト ID。これが設定されている間、
+  // ホストはその diff を開き直さず、編集プレビューを web shell に返して会話ログ内にインライン表示させる（#10557）。
+  // 【補足】hostOwnsEditDiffPreview: true なら編集プレビューは VS Code の diff エディタ側が持ち、web shell は表示しない。
+  // webShellPermissionRequestIdRef: ホストに伝えた「保留中の権限確認 ID」。
+  // focusedPermissionRequestIdRef: 既にフォーカスを移した権限確認 ID（同じものに何度もフォーカスしないため）。
+  // contextMenuRowKeyRef: 右クリックされたメッセージ行のキー（コピー機能用）。
   const dismissedPermissionDiffIdRef = useRef<string | undefined>(undefined);
   const [hostOwnsEditDiffPreview, setHostOwnsEditDiffPreview] = useState(true);
   const webShellPermissionRequestIdRef = useRef<string | undefined>(undefined);
@@ -440,6 +523,8 @@ export function EmbeddedApp() {
   const contextMenuRowKeyRef = useRef<string | null>(null);
   const daemonBaseUrl = runtime?.baseUrl;
   const daemonToken = runtime?.token;
+  // 【補足】デーモン用 HTTP クライアント。baseUrl / token が変わったときだけ作り直す（useMemo）。
+  // subscriptionPaywallScene: 'plugin' はサブスクリプションの課金画面の表示場面を示す識別子【推測】。
   const daemonClient = useMemo(
     () =>
       daemonBaseUrl
@@ -452,6 +537,9 @@ export function EmbeddedApp() {
     [daemonBaseUrl, daemonToken],
   );
 
+  // 【補足】authRequest: 進行中の認証開始リクエストを中断するための AbortController。
+  // subscriptionTransport: QwenSubscriptionPanel に渡す、デーモンのサブスクリプション API 群。
+  // `.bind(daemonClient)` は this を固定するため（メソッドを単独の関数として渡すと this が失われる。Java との違い）。
   const authRequest = useRef<AbortController | null>(null);
   const subscriptionTransport = useMemo(
     () =>
@@ -471,6 +559,9 @@ export function EmbeddedApp() {
       },
     [daemonClient],
   );
+  // 【補足】接続先（daemonClient やワークスペース）が変わったら認証関連の UI 状態をリセットする。
+  // クリーンアップ（return の関数）では、古い接続向けの進行中の認証・サブスクリプション有効化を中断し、
+  // ログインフロー中ならホストにキャンセルを通知する。
   useEffect(() => {
     setAuthConnecting(false);
     setSignedOut(false);
@@ -491,6 +582,11 @@ export function EmbeddedApp() {
     };
   }, [daemonClient, runtime?.workspaceCwd, vscode]);
 
+  // 【補足】オンボーディングの「開始」ボタンや /auth から呼ばれる認証開始処理。
+  // 1. 既に実行中なら二重実行しない。
+  // 2. デーモンからサブスクリプション設定を取得し、有効かどうかを添えてホストに 'auth' を送る
+  //    （ホスト側 WebViewProvider.ts が認証方法の選択 UI を出す）。
+  // 3. 失敗時はエラー表示。中断（abort）された場合は何もしない。
   const openAuthentication = async () => {
     if (authRequest.current && !authRequest.current.signal.aborted) return;
     const request = new AbortController();
@@ -520,6 +616,11 @@ export function EmbeddedApp() {
     }
   };
 
+  // 【補足】QwenSubscriptionPanel から呼ばれる「サブスクリプションを有効化してモデル ID を得る」処理。
+  // Webview からは直接設定を書き換えられないので、ホストに 'qwenSubscriptionActivate' を送り、
+  // 結果は後で 'qwenSubscriptionActivationResult' メッセージとして届く（receiveBootstrap で処理）。
+  // それまで resolve/reject を subscriptionActivation.current に保管しておき、結果到着時に呼ぶ。
+  // requestId で応答の取り違えを防ぎ、AbortSignal で中断されたらホストにキャンセルを伝える。
   const activateSubscription = (signal: AbortSignal) =>
     new Promise<string>((resolve, reject) => {
       signal.throwIfAborted();
@@ -561,6 +662,7 @@ export function EmbeddedApp() {
     setInsightReportPath(undefined);
   }, []);
 
+  // 【補足】メッセージ編集モードを抜け、入力欄を空にしてフォーカスを戻す。
   const cancelMessageEditing = useCallback(() => {
     setEditingMessage(undefined);
     composerRef.current?.clear({ text: true, tags: true });
@@ -579,6 +681,11 @@ export function EmbeddedApp() {
   // Web Shell reports each distinct connection error value only once, so a
   // new identity here (e.g. when `t` is rebuilt on a language switch) re-runs
   // its notification effect without re-delivering a persisted error.
+  // 日本語
+  // Web Shell は接続エラーを値ごとに 1 回だけ通知する。そのため、ここで関数の同一性が変わっても
+  // （例: 言語切り替えで `t` が作り直されたとき）通知用 effect が再実行されるだけで、
+  // 既に通知済みのエラーが再配信されることはない。
+  // 【補足】エラー時は切り替え中などの状態を解除し、エラー通知バナーを出す。
   const handleShellError = useCallback(
     (error: Error) => {
       clearInsight();
@@ -597,6 +704,10 @@ export function EmbeddedApp() {
   // forever — neither settling into the exact session id nor erroring — and
   // the blocking overlay would lock the panel until a reload. Bound it the
   // way the pre-cutover host did.
+  // 日本語
+  // 再試行可能な接続失敗が起きると、セッション切り替えが「目的のセッション ID に落ち着く」ことも
+  // 「エラーになる」こともなく永遠に保留されうる。そうなると操作をブロックするオーバーレイが
+  // リロードするまでパネルを塞いでしまう。移行前（pre-cutover）のホストと同様に時間で上限を設ける。
   useEffect(() => {
     if (!switchingSessionId && !creatingSession) return;
     const timer = setTimeout(() => {
@@ -607,6 +718,11 @@ export function EmbeddedApp() {
     return () => clearTimeout(timer);
   }, [switchingSessionId, creatingSession, t]);
 
+  // 【補足】セッション履歴を 1 ページ（20 件）取得する。cursor 無しは先頭から、ありは続きの追加読み込み。
+  // 1. デーモンの listWorkspaceSessionsPage でこのワークスペースのアクティブなセッションを取得。
+  // 2. サブセッション（親あり）、音声ライブ、定期タスク・サイドタスク・チャネル等のセッションを除外する。
+  // 3. requestId（連番）で、より新しいリクエストが出ていたら古い結果は捨てる（競合対策）。
+  // 4. 既存一覧と sessionId で重複排除してマージ。現在のセッションが一覧に無ければ補って追加する。
   const loadSessionHistory = useCallback(
     async (cursor?: string) => {
       if (!daemonClient || !runtime?.workspaceCwd || sessionListLoading) {
@@ -633,6 +749,9 @@ export function EmbeddedApp() {
             // Live voice threads are ordinary 'default' sessions carrying a
             // sourceId built from LIVE_SESSION_SOURCE_PREFIX in packages/cli;
             // the literal is inlined since the CLI is not a bundle dependency.
+            // ライブ音声スレッドは普通の 'default' セッションだが、packages/cli の
+            // LIVE_SESSION_SOURCE_PREFIX から作られた sourceId を持つ。CLI はバンドルの
+            // 依存先ではないので、その文字列リテラルをここに直接書いている。
             !(
               session.sourceType === 'default' &&
               session.sourceId?.startsWith('realtime_voice:')
@@ -701,6 +820,8 @@ export function EmbeddedApp() {
     historyButtonRef.current?.focus();
   }, []);
 
+  // 【補足】ターン出力の「レビュー」（変更ファイル一覧）を開く要求を受けて、
+  // ホストに 'openDiffList' を送り VS Code の差分ビューで表示させる。
   const openReviewDiff = useCallback(
     (request: TurnOutputOpenRequest) => {
       if (request.kind !== 'review' || request.changes.length === 0) return;
@@ -720,6 +841,9 @@ export function EmbeddedApp() {
     [vscode],
   );
 
+  // 【補足】権限確認のために VS Code で開いた diff をすべて閉じ、関連状態を初期化する。
+  // セッション切り替え時や自動承認モードへの切り替え時、アンマウント時に呼ばれる。
+  // ホストには 'webShellPermissionState'（pending: false）で「保留中の権限確認なし」を伝える。
   const closeOpenPermissionDiffs = useCallback(() => {
     for (const [requestId, path] of openPermissionDiffsRef.current) {
       vscode.postMessage({ type: 'closeDiff', data: { path, requestId } });
@@ -736,6 +860,14 @@ export function EmbeddedApp() {
     }
   }, [vscode]);
 
+  // 【補足】web shell から会話ログ（transcript）が更新されるたびに呼ばれる中心的な同期処理。
+  // 1. 最新ブロックを transcriptBlocksRef に保存（コピー機能・rewind 判定で使う）。
+  // 2. 未解決の権限確認があり、ファイル編集の diff を含むなら、ホストに 'openDiff' を送って
+  //    VS Code のエディタで差分を開く（ユーザーが閉じたもの＝dismissed は開き直さない）。
+  // 3. もう保留でなくなった権限確認の diff は 'closeDiff' で閉じる。
+  // 4. ホストに保留中の権限確認 ID を 'webShellPermissionState' で知らせる（diff エディタ側の
+  //    「許可/拒否」ボタンから投票できるようにするため）。
+  // 5. 新しい権限確認が出たら、次のフレームで権限パネルの選択肢ボタンにフォーカスを移す。
   const updateTranscript = useCallback(
     (blocks: readonly DaemonTranscriptBlock[]) => {
       transcriptBlocksRef.current = blocks;
@@ -823,6 +955,9 @@ export function EmbeddedApp() {
     [closeOpenPermissionDiffs],
   );
 
+  // 【補足】会話ログ内のリンクのクリックを横取りし、ワークスペース内ファイルへのリンクなら
+  // ホストに 'openFile' を送って VS Code のエディタで開く。第 3 引数 true はキャプチャフェーズで
+  // 受け取る指定で、web shell 側のクリック処理より先に処理するため。
   useEffect(() => {
     const openWorkspaceFile = (event: MouseEvent) => {
       const target = event.target instanceof Element ? event.target : null;
@@ -838,6 +973,9 @@ export function EmbeddedApp() {
     return () => document.removeEventListener('click', openWorkspaceFile, true);
   }, [vscode]);
 
+  // 【補足】右クリック（コンテキストメニュー）された行の data-message-row-key を記録する。
+  // VS Code のコンテキストメニュー（package.json の webview/context）から「メッセージをコピー」が
+  // 選ばれると、ホストから 'copyCommand' が届き、ここで記録した行を対象にコピーする。
   useEffect(() => {
     const trackContextMenu = (event: MouseEvent) => {
       const target = event.target instanceof Element ? event.target : null;
@@ -861,6 +999,14 @@ export function EmbeddedApp() {
   // the pointer presses into a non-interactive area: focusing a
   // non-editable div preserves the selection, and an activeElement that is
   // not <body> makes the guest script skip the refocus.
+  // 日本語
+  // VS Code 1.143 の Webview ゲストスクリプトは、クリップボードの execCommand（Ctrl+C や
+  // コンテキストメニューのコピー）を実行する直前に、Webview 内で最後にフォーカスされていた要素へ
+  // フォーカスを戻す。ここでの最後のフォーカス要素は入力欄（composer）の contenteditable であり、
+  // 編集可能要素にフォーカスすると文書のテキスト選択が解除されるため、コピーは空の選択に対して
+  // 実行され、クリップボードに何も入らない。そこで、ポインターが操作対象でない領域を押したときは
+  // アプリのルート要素（編集不可）にフォーカスを保つ。編集不可の div へのフォーカスは選択を保持し、
+  // activeElement が <body> でなければゲストスクリプトはフォーカスの戻しを行わない。
   useEffect(() => {
     const keepSelectionFocus = (event: PointerEvent) => {
       const target = event.target instanceof Element ? event.target : null;
@@ -879,6 +1025,9 @@ export function EmbeddedApp() {
       document.removeEventListener('pointerdown', keepSelectionFocus, true);
   }, []);
 
+  // 【補足】ホストからの 'copyCommand'（コンテキストメニューのコピー操作）を処理する。
+  // copyMessage: 右クリックした行のメッセージ / copyAllMessages: 全会話 / copyLastReply: 最後の AI 応答。
+  // Webview からはクリップボードへ直接書けない場合があるため、テキストを 'copyToClipboard' でホストに渡す。
   useEffect(() => {
     const handleCopyCommand = (event: MessageEvent) => {
       const message = event.data as {
@@ -905,6 +1054,8 @@ export function EmbeddedApp() {
     return () => window.removeEventListener('message', handleCopyCommand);
   }, [vscode]);
 
+  // 【補足】VS Code のテーマ変更を検知する。VS Code はテーマ切り替え時に <body> の属性/クラスを
+  // 書き換えるので、MutationObserver（DOM 変更の監視 API）で監視して theme を更新する。
   useEffect(() => {
     const observer = new MutationObserver(() => setTheme(readTheme()));
     observer.observe(document.body, {
@@ -914,6 +1065,7 @@ export function EmbeddedApp() {
     return () => observer.disconnect();
   }, []);
 
+  // 【補足】アカウント情報ダイアログ表示中だけ Escape で閉じられるようにする。
   useEffect(() => {
     if (!accountInfo) return;
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -923,6 +1075,15 @@ export function EmbeddedApp() {
     return () => window.removeEventListener('keydown', closeOnEscape);
   }, [accountInfo]);
 
+  // 【補足】拡張ホスト → Webview のメッセージを一手に受け取るハンドラ（名前は bootstrap だが全種類を扱う）。
+  // 主なメッセージ:
+  // - webShellBootstrap / webShellBootstrapError: デーモン接続設定の受信 / 起動失敗。
+  // - permissionDiffClosed / webShellPermissionDecision: VS Code 側の diff エディタが閉じられた / 許可・拒否が押された。
+  // - qwenSubscription*: サブスクリプションログインの開始・終了・有効化結果。
+  // - authState / authSuccess / authSignedOut / authCancelled / authError: 認証状態の変化。
+  // - insight*: /insight の進捗・完了。exportCompleted: エクスポート完了。
+  // - activeEditorChanged: アクティブなエディタの変更。modeChanged: 承認モードの変更。fileAttached: ファイル添付。
+  // 登録直後に 'webShellReady' を送り、ホストに「受信準備ができた」ことを伝える（ここから bootstrap が始まる）。
   useEffect(() => {
     const receiveBootstrap = (event: MessageEvent) => {
       const message = event.data as {
@@ -936,6 +1097,8 @@ export function EmbeddedApp() {
         message.type === 'webShellBootstrap' &&
         typeof message.data?.baseUrl === 'string'
       ) {
+        // 【補足】接続先が変わるので、前の接続で取得したセッション履歴を破棄する。
+        // sessionHistoryRequestRef を進めて、進行中の履歴取得結果も無視させる。
         const nextRuntime = message.data as NonNullable<
           ReturnType<typeof readRuntimeConfig>
         >;
@@ -961,6 +1124,10 @@ export function EmbeddedApp() {
         // Before bootstrap this renders as the full-panel startup state. After
         // it, `runtime` is set and that branch is gone, so the same failure
         // would be invisible — show it over the transcript instead.
+        // 日本語
+        // bootstrap 前なら、これはパネル全体の起動中表示として描画される。bootstrap 後は
+        // `runtime` が設定済みでその分岐は無いため、同じ失敗が見えなくなってしまう。
+        // そこで代わりに会話ログの上に通知として表示する。
         if (runtimeRef.current) setHostNotice({ tone: 'error', text });
       } else if (message.type === 'permissionDiffClosed') {
         const requestId = (message.data as { requestId?: unknown } | null)
@@ -969,6 +1136,11 @@ export function EmbeddedApp() {
         // previews run in scriptable sandboxed iframes inside this webview and
         // can postMessage here. This is not a vote, but it does flip who owns
         // the edit preview, so only the preload parent frame may send it.
+        // 日本語
+        // 下の投票（decision）ハンドラと同じ送信元チェック。MCP アプリやアーティファクトのプレビューは
+        // この Webview 内のスクリプト実行可能なサンドボックス iframe で動いており、ここへ postMessage できる。
+        // これは投票ではないが、編集プレビューの所有者（ホスト側 diff か web shell 内表示か）を切り替えるので、
+        // preload の親フレーム（window.parent ＝ VS Code の Webview ホスト）からのものだけを受け付ける。
         if (typeof requestId === 'string' && event.source === window.parent) {
           openPermissionDiffsRef.current.delete(requestId);
           if (webShellPermissionRequestIdRef.current === requestId) {
@@ -983,6 +1155,9 @@ export function EmbeddedApp() {
         } | null;
         const decision = decisionData?.decision;
         const requestId = decisionData?.requestId;
+        // 【補足】VS Code の diff エディタ上の「許可/拒否」ボタンからの投票。送信元が親フレームで、
+        // かつ現在保留中の権限確認 ID と一致する場合だけ受け付ける（偽装・古い投票の防止）。
+        // 実際の応答は web shell の respondToPendingPermission に委譲し、デーモンへ送られる。
         const isHostDecision =
           event.source === window.parent &&
           requestId === webShellPermissionRequestIdRef.current;
@@ -998,6 +1173,8 @@ export function EmbeddedApp() {
           if (!response) {
             // The shell is not mounted yet, so the vote would die without a
             // rejection for `.catch` to see.
+            // shell がまだマウントされていないので、投票は `.catch` が受け取れる
+            // reject も無いまま消えてしまう。そこで通知を出す。
             if (runtimeRef.current) {
               setHostNotice({
                 tone: 'info',
@@ -1012,6 +1189,11 @@ export function EmbeddedApp() {
                 // switch — but it is also the normal result when the
                 // approval was resolved elsewhere one tick earlier. Notify
                 // without the hard-error state reset of `handleShellError`.
+                // 日本語
+                // `false` で解決されると、reject と同じく投票は黙って捨てられる
+                // （例: セッション切り替え後の追いつき中）。ただし、1 tick 前に別の場所で承認が
+                // 解決済みだった場合の通常の結果でもある。`handleShellError` のような
+                // 致命的エラー扱いの状態リセットはせず、通知だけ出す。
                 if (!handled) {
                   setHostNotice({
                     tone: 'info',
@@ -1026,6 +1208,8 @@ export function EmbeddedApp() {
         const text = (message.data as { message?: unknown } | null)?.message;
         if (typeof text === 'string') setHostNotice({ tone: 'error', text });
       } else if (
+        // 【補足】ホストがサブスクリプションのログインフローを開始した。flowId を保存すると
+        // 画面が QwenSubscriptionPanel に切り替わる（描画部分参照）。
         message.type === 'qwenSubscriptionAuth' &&
         typeof subscriptionData?.flowId === 'string'
       ) {
@@ -1080,6 +1264,8 @@ export function EmbeddedApp() {
           setAuthError(undefined);
         }
       } else if (message.type === 'authSignedOut') {
+        // 【補足】サインアウト完了。オンボーディングを出さず「サインアウト済み」状態にし、
+        // 利用可能なモデル一覧を web shell に再取得させる。
         setAuthenticated(false);
         setSignedOut(true);
         setAuthConnecting(false);
@@ -1115,9 +1301,13 @@ export function EmbeddedApp() {
           });
         }
       } else if (message.type === 'authCancelled') {
+        // 【補足】認証フローがキャンセルされた。
         // A cancelled auth flow must not hide an already-authenticated
         // session behind the onboarding screen; only an unknown auth state
         // settles to unauthenticated here.
+        // 日本語
+        // 認証フローのキャンセルによって、既に認証済みのセッションをオンボーディング画面の裏に
+        // 隠してはならない。ここで未認証に確定させるのは、認証状態が不明（null）の場合だけ。
         setAuthenticated((current) => current ?? false);
         setAuthConnecting(false);
         setAuthError(undefined);
@@ -1136,6 +1326,8 @@ export function EmbeddedApp() {
             : typeof data?.error === 'string'
               ? data.error
               : t('auth.failed');
+        // 【補足】既に認証済み（またはサインアウト済み）なら、再認証の失敗は通知バナーだけにし、
+        // 会話画面はそのまま残す。それ以外は未認証扱いにしてオンボーディング画面にエラーを出す。
         if (
           message.type === 'authError' &&
           (authStateRef.current.authenticated === true ||
@@ -1230,6 +1422,7 @@ export function EmbeddedApp() {
           updateTranscript(transcriptBlocksRef.current);
         }
       } else if (message.type === 'fileAttached') {
+        // 【補足】エクスプローラー等から「チャットに添付」されたファイルを、入力欄に @path のタグとして追加する。
         const data = message.data as {
           id?: unknown;
           name?: unknown;
@@ -1265,6 +1458,7 @@ export function EmbeddedApp() {
     vscode,
   ]);
 
+  // 【補足】ここから描画。runtime がまだ無い（bootstrap 待ち/失敗）間は、起動中表示かエラーだけを出す。
   const sessionTransitionLabel = creatingSession
     ? t('session.creating')
     : switchingSessionId
@@ -1303,6 +1497,17 @@ export function EmbeddedApp() {
     );
   }
 
+  // 【補足】メイン画面の描画構造（上から順に）:
+  // 1. セッション履歴ドロップダウン（sessionHistoryOpen のとき。SessionHistoryDropdown.tsx）。
+  // 2. ヘッダー: 現在のセッション名（クリックで履歴を開く）と「新規セッション」ボタン。
+  // 3. 通知バナー（hostNotice）と /insight の進捗/完了バー。
+  // 4. サブスクリプションログイン中なら QwenOnboarding の中に QwenSubscriptionPanel を表示。
+  // 5. 未認証なら QwenOnboarding、それ以外は WebShellWithProviders（チャット本体）。
+  //    下の JSX コメント「Keep the session providers mounted when subscription login replaces the view.」の訳:
+  //    サブスクリプションログインが画面を置き換えている間も、セッションのプロバイダー（WebShellWithProviders）は
+  //    マウントしたままにする（viewHidden で隠すだけにして、接続や会話状態を失わないため）。
+  // 6. /account のアカウント情報ダイアログ。
+  // data-vscode-context はコンテキストメニュー（右クリック）の表示条件に使う VS Code の仕組み。
   return (
     <div
       ref={appRootRef}
@@ -1329,6 +1534,10 @@ export function EmbeddedApp() {
           onClose={closeSessionHistory}
           onLoadMore={() => void loadSessionHistory(sessionCursor)}
           onSelect={(session) => {
+            // 【補足】履歴からセッションを選んだときの切り替え処理。
+            // 開いている diff・編集状態・入力欄をクリアし、切り替え中表示にしてから、
+            // 次の描画フレームで runtime.sessionId を差し替える。WebShellWithProviders は
+            // sessionId prop の変化を受けてそのセッションを読み込み、完了すると onSessionIdChange が呼ばれる。
             if (session.sessionId === runtime.sessionId) return;
             closeOpenPermissionDiffs();
             clearInsight();
@@ -1347,6 +1556,8 @@ export function EmbeddedApp() {
             });
           }}
           onRename={async (session, title) => {
+            // 【補足】デーモンの updateSessionMetadata でセッション名を変更し、一覧と（現在のセッションなら）
+            // ヘッダー表示を更新する。エディタ領域のパネルならタブのタイトルもホストに更新させる。
             if (!daemonClient || !runtime.workspaceCwd) {
               return;
             }
@@ -1383,6 +1594,7 @@ export function EmbeddedApp() {
             }
           }}
           onDelete={async (session) => {
+            // 【補足】デーモンの deleteSessionsData でセッションのデータを削除する。現在のセッションは削除しない。
             if (
               !daemonClient ||
               !runtime.workspaceCwd ||
@@ -1494,6 +1706,11 @@ export function EmbeddedApp() {
             switchingSessionId || creatingSession || authenticated === false,
           )}
           onClick={() => {
+            // 【補足】「新規セッション」ボタン。
+            // - エディタ領域のパネル（hostKind === 'panel'）では、新しいチャットタブを開くようホストに依頼する
+            //   （現在のモデル ID を引き継ぐ）。
+            // - サイドバーでは web shell の createNewSession() でその場に新規セッションを作る。
+            //   作成中は creatingSession でオーバーレイを出し、失敗したら通知する。
             setSessionHistoryOpen(false);
             if (runtime.hostKind === 'panel') {
               vscode.postMessage({
@@ -1811,6 +2028,10 @@ export function EmbeddedApp() {
           // language (daemon setting, then browser locale), so a pick in its
           // settings dialog is not reset to the host chrome language.
           // `readLanguage` above feeds only the chrome's own copy table.
+          // 日本語
+          // 意図的に `language` prop を渡していない。shell は自分で UI 言語を決める（デーモンの設定、
+          // 次にブラウザのロケール）ので、shell の設定ダイアログで選んだ言語がホストの外枠（chrome）の
+          // 言語で上書きされることはない。上の `readLanguage` はこの外枠の文言テーブルにだけ使われる。
           sessionSourceType={
             runtime.sessionId ? undefined : VSCODE_SESSION_SOURCE_TYPE
           }
@@ -1818,6 +2039,11 @@ export function EmbeddedApp() {
           subscriptionDraft={subscriptionDraft}
           header={{ items: [] }}
           onSessionIdChange={(sessionId) => {
+            // 【補足】web shell が表示中のセッション ID が変わったときに呼ばれる。
+            // 1. 切り替え中に別のセッション ID が来たら（古い通知）無視する。
+            // 2. 権限確認・insight・編集状態をリセットし、ホストに 'webShellSessionChanged' を通知する
+            //    （ホストはパネルの復元などのために現在のセッションを記録する【推測】）。
+            // 3. runtime.sessionId を同期し、目的のセッションに着いたら最低表示時間を守ってから切り替え中表示を消す。
             if (switchingSessionId && sessionId !== switchingSessionId) return;
             if (sessionId) setSubscriptionDraft(undefined);
             webShellPermissionRequestIdRef.current = undefined;
@@ -1851,6 +2077,7 @@ export function EmbeddedApp() {
             }
           }}
           onSessionInfoChange={({ sessionId, sessionName }) => {
+            // 【補足】セッション名が変わったら（AI による自動命名など）ヘッダーとパネルタイトルを更新する。
             if (!switchingSessionId || sessionId === switchingSessionId) {
               const title = sessionName || t('session.new');
               setSessionTitle(title);
@@ -1863,6 +2090,7 @@ export function EmbeddedApp() {
             }
           }}
           onModelChange={(modelId, authType) => {
+            // 【補足】モデル変更をホストに伝える（設定への保存などはホスト側 WebViewProvider.ts が行う）。
             vscode.postMessage({
               type: 'webShellModelChanged',
               data: { workspaceCwd: runtime.workspaceCwd, modelId, authType },
@@ -1881,6 +2109,8 @@ export function EmbeddedApp() {
           additionalSlashCommands={slashCommands}
           hiddenSlashCommands={[...VSCODE_HIDDEN_SLASH_COMMANDS]}
           onSlashCommand={({ command, input }) => {
+            // 【補足】VS Code ホストが処理するスラッシュコマンド。true を返すと web shell 側の処理は行われず、
+            // false なら web shell（＝デーモン）側に処理を任せる。
             if (command === 'auth' || command === 'login') {
               void openAuthentication();
               return true;
@@ -1906,6 +2136,10 @@ export function EmbeddedApp() {
           userMessageEditing
           cycleModeOnTab
           onUserMessageEditRequest={(turnIndex, content) => {
+            // 【補足】過去のユーザーメッセージの「編集」が要求されたとき（userMessageEditing が有効）。
+            // 編集対象のテキストを入力欄に入れて編集モード（editingMessage）にするだけで、
+            // 実際の巻き戻し（rewind）は送信時の prepareSubmit で行う。
+            // まだ処理待ち（queued）の送信済みプロンプトがある場合は、そちらを編集対象にする（blockId なし）。
             const queuedPrompt = latestSubmittedPromptRef.current;
             const queuedPromptForEdit =
               queuedPrompt &&
@@ -1931,6 +2165,8 @@ export function EmbeddedApp() {
             return true;
           }}
           onSessionChange={(event) => {
+            // 【補足】送信イベントを追跡し、キューに積まれた（まだ処理されていない）最新のプロンプトを記録する。
+            // 上の onUserMessageEditRequest で「キュー中のプロンプトの編集」を判定するのに使う。
             if (event.type === 'submit') {
               latestSubmittedPromptRef.current = event.queued
                 ? { sessionId: event.sessionId, prompt: event.prompt }
@@ -1958,6 +2194,16 @@ export function EmbeddedApp() {
           }}
           composerRef={composerRef}
           prepareSubmit={async (submission) => {
+            // 【補足】プロンプト送信直前に web shell から呼ばれるフック。戻り値で送信内容を書き換えられる
+            // （undefined なら変更なし、throw すると送信を中止してエラー表示）。2 つの役割がある:
+            // A. メッセージ編集中なら、デーモンで会話を編集対象ターンの直前まで巻き戻す（rewind）。
+            //    1. getRewindSnapshots でスナップショット一覧を取得。
+            //    2. 対象ブロックの promptId に一致するスナップショットがちょうど 1 つあるか確認。
+            //    3. rewindSession で巻き戻し（ファイルは戻さない: rewindFiles: false）。
+            //    4. 巻き戻しイベントが会話ログに反映されるまで待つ（waitForRewindApplied）。
+            // B. アクティブなエディタファイルを `@相対パス (selected lines a-b)` としてプロンプト先頭に付け、
+            //    入力注釈（inputAnnotations）にファイル参照を追加する（既に言及済みなら付けない）。
+            // MCP アプリからの送信（source === 'mcp-app'）はどちらも行わない。
             if (submission.source === 'mcp-app') return undefined;
             if (editingMessage) {
               const { blockId } = editingMessage;
@@ -1980,6 +2226,14 @@ export function EmbeddedApp() {
               // stay cleared, so a rewind that can never succeed cannot wedge
               // the composer again. Never `cancelMessageEditing` here — it
               // wipes the composer text the retry needs.
+              // 日本語
+              // 上の編集状態クリアは無条件に行うので、どんな拒否が起きても次の送信が詰まる（wedge）ことはない。
+              // ただし一時的なデーモン障害の場合は編集状態を再セット（re-arm）する必要がある。エラーメッセージは
+              // 「もう一度お試しください」と言うのに、再試行で巻き戻しが飛ばされると、編集後のテキストが元の
+              // メッセージを置き換えずに新しいターンとして追加されてしまうからだ。恒久的な 4xx の拒否だけは
+              // クリアしたままにして、決して成功しない巻き戻しで入力欄が再び詰まらないようにする。
+              // ここで `cancelMessageEditing` を呼んではならない — 再試行に必要な入力欄のテキストまで消してしまう。
+              // 【補足】セッションが切り替わっていたら再セットしない（別セッションに編集状態を持ち込まないため）。
               const rearmOnTransientFailure = (error: unknown) => {
                 if (runtimeRef.current?.sessionId !== sessionId) return;
                 if (error instanceof DaemonHttpError && error.status < 500) {
@@ -2006,6 +2260,8 @@ export function EmbeddedApp() {
                     )
                   : [];
               const snapshot = matches.length === 1 ? matches[0] : undefined;
+              // 【補足】スナップショットが見つからない場合の理由分け: すべてのスナップショットに daemonPromptId が無ければ
+              // 「識別情報が使えない（古いデーモン等）」、そうでなければ「編集期限切れ（古すぎる/消えた）」とする。
               if (!snapshot || !target) {
                 const reason =
                   snapshots.length > 0 &&
@@ -2022,6 +2278,12 @@ export function EmbeddedApp() {
                 // the rewind 400 `invalid_client_id`. Like the host's other
                 // session mutations (rename, delete), the rewind is
                 // unattributed and still token-authenticated.
+                // 日本語
+                // 意図的に X-Qwen-Client-Id ヘッダーを付けていない。デーモンは作成/読み込み時にセッションに
+                // 紐づく ID（`client_<uuid>`）を登録するが、ここで使う素の DaemonClient はその ID を知らない。
+                // 拡張自身の `vscode-<uuid>` も登録されていないので、それを送ると巻き戻しが
+                // 400 `invalid_client_id` になる。ホストの他のセッション変更操作（名前変更・削除）と同様、
+                // 巻き戻しは送信元を特定しない（unattributed）が、トークンによる認証は行われている。
                 await daemonClient.rewindSession(sessionId, snapshot.promptId, {
                   rewindFiles: false,
                 });
@@ -2038,6 +2300,12 @@ export function EmbeddedApp() {
               // message from the view. Skip the failure when the user has
               // navigated to another session — the send is cancelled on
               // switch and the transcript reloads from the daemon anyway.
+              // 日本語
+              // デーモンは `session.rewound` イベントをセッションのストリームで配信し、それは巻き戻しの
+              // HTTP レスポンスが返った後に会話ログのストアに届く。ここですぐ return すると、web shell が
+              // 楽観的に（optimistic）ユーザーメッセージを追加した後で巻き戻しイベントが会話ログを切り詰め、
+              // その遅れた切り詰めでメッセージが画面から消えてしまう。ユーザーが別のセッションへ移動した場合は
+              // 失敗扱いにしない — 切り替え時に送信はキャンセルされ、会話ログはどのみちデーモンから再読み込みされる。
               if (
                 !(await waitForRewindApplied(
                   () => transcriptBlocksRef.current,
@@ -2050,6 +2318,7 @@ export function EmbeddedApp() {
             }
 
             if (!activeFile || !includeActiveFile) return undefined;
+            // 【補足】ここから B: アクティブファイルの自動添付。Windows のパス区切り `\` を `/` に正規化して比較する。
             const normalizedFile = activeFile.filePath.replace(/\\/g, '/');
             // `workspaceCwd` is canonical — the daemon matches workspaces by
             // realpath — while `activeFile.filePath` is VS Code's raw
@@ -2058,6 +2327,13 @@ export function EmbeddedApp() {
             // degrades to a bare basename, the prompt says `@foo.ts` instead
             // of `@src/foo.ts`, and the picker-annotation dedup below misses
             // with it.
+            // 日本語
+            // `workspaceCwd` は正規化済み（デーモンはワークスペースを realpath で照合する）だが、
+            // `activeFile.filePath` は VS Code の生の `uri.fsPath` なので、シンボリックリンクされたフォルダでは
+            // 両者が別のパス空間に属する。両方の表記を試す。一致しないと先頭除去が黙ってファイル名だけに
+            // 退化し、プロンプトが `@src/foo.ts` ではなく `@foo.ts` になり、下のファイルピッカー注釈との
+            // 重複判定も一緒に外れてしまう。
+            // 【補足】`.filter((cwd): cwd is string => ...)` は型ガード付きの filter で、結果の型を string[] に絞る。
             const workspacePrefixes = [
               runtime.workspaceCwd,
               runtime.editorWorkspaceCwd,
@@ -2077,6 +2353,7 @@ export function EmbeddedApp() {
               : '';
             // Mention annotations carry the workspace-relative path the
             // file picker produced, so compare in both path spaces.
+            // メンション注釈はファイルピッカーが生成したワークスペース相対パスを持つので、両方のパス空間で比較する。
             const alreadyIncluded = submission.inputAnnotations.some(
               (annotation) =>
                 annotation.reference.value === activeFile.filePath ||
@@ -2084,6 +2361,8 @@ export function EmbeddedApp() {
             );
             // Bounded match: `@editor.ts` must not suppress a typed
             // `@editor.tsx` mention of a sibling file.
+            // 境界付きの一致判定: `@editor.ts` が、ユーザーが入力した兄弟ファイル `@editor.tsx` の
+            // メンションを誤って「言及済み」と判定してはならない（完全一致か、後ろに空白が続く場合のみ）。
             const mentionsReference =
               submission.prompt === reference ||
               submission.prompt.startsWith(`${reference} `);
@@ -2092,6 +2371,8 @@ export function EmbeddedApp() {
                 ? ''
                 : `${reference}${selectedLines} `;
             const prompt = `${prefix}${submission.prompt}`;
+            // 【補足】プロンプト先頭に prefix を足したぶん、既存の注釈の文字位置（start/end）を後ろにずらす。
+            // その後、まだ含まれていなければ先頭にアクティブファイルの参照注釈を追加する。
             const inputAnnotations = submission.inputAnnotations.map(
               (annotation) =>
                 prefix
@@ -2126,6 +2407,9 @@ export function EmbeddedApp() {
               inputAnnotations,
             };
           }}
+          // 【補足】renderComposerHeader: 編集モード中だけ入力欄の上に「編集中」とキャンセルボタンを表示する。
+          // renderComposerToolbarStart: ツールバー左端に「ファイル添付」ボタンと、アクティブファイルの
+          // 添付 ON/OFF トグルを描画する（現在のモデル ID もここで受け取って記録しておく）。
           renderComposerHeader={() =>
             editingMessage ? (
               <div

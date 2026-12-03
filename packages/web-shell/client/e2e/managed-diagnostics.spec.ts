@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: Managed モード（Java の managed-agent-server をバックエンドにする
+// ManagedAgentWebShell）の「Session diagnostics（セッション診断）」ダイアログを E2E 検証する。
+// 診断ダイアログは、コンテキスト使用量・統計・リソース（スキル等）・子エージェントのトレース・
+// ツール実行のアクティビティを、サーバーに永続化されたスナップショットから表示する。
+// テストデータはユニットテストと共有のフィクスチャ（../components/managed/*.test-fixtures）を使い、
+// 型は OpenAPI から生成された components['schemas']（generated/managed-agent-api）を使う。
 import { expect, test } from '@playwright/test';
 import type { JavaAgentSession } from '../components/managed/java-managed-agent-client';
 import {
@@ -12,7 +18,15 @@ import {
 } from '../components/managed/managed-activity.test-fixtures';
 import type { components } from '../components/managed/generated/managed-agent-api';
 
+// 【補足】デスクトップ幅とスマホ幅（390px）の両方で 2 つのテストを実行する。
 for (const width of [1280, 390]) {
+  // 【補足】終了済み（closed）セッションの診断を、永続化スナップショットから読めることを検証する:
+  // 1. 各スナップショット API（context-usage/stats/resources/agent-trace）は遅延読み込みで、
+  //    ダイアログを開くまで（コンポーザーの使用量チップが読む session-stats 以外は）呼ばれない
+  // 2. 各タブの内容が表示され、タブが Refresh ボタンと重ならず横はみ出しも無い（expectLayout）
+  //    390px ではフォントを Verdana（幅の広いフォント）に変えて、レイアウト崩れが起きにくいことも確かめる
+  // 3. 子セッションが無い（childSessionId: null）ので「Open child Session」ボタンは出ない
+  // 4. Escape で閉じてフォーカスがトリガーボタンへ戻り、各スナップショットがタブ順に 1 回ずつ読まれた
   test(`Managed diagnostics read persisted snapshots at ${width}px @smoke`, async ({
     page,
   }, testInfo) => {
@@ -90,6 +104,9 @@ for (const width of [1280, 390]) {
     await expect(page.getByRole('alert')).toHaveCount(0);
     // The composer's usage chip reads session-stats in the background on
     // mount; the dialog itself must not read any snapshot until it opens.
+    // 日本語
+    // コンポーザーの使用量チップはマウント時にバックグラウンドで session-stats を読む。
+    // ダイアログ自体は開くまでスナップショットを一切読んではならない。
     expect(
       diagnosticRequests.filter((name) => name !== 'session-stats'),
     ).toEqual([]);
@@ -163,6 +180,10 @@ for (const width of [1280, 390]) {
     // on session-stats, so pin the lazy snapshots separately: each is read
     // exactly once, in tab order, while stats is read by both the chip and
     // the tab (the chip may refresh again mid-tour).
+    // 日本語
+    // 使用量チップのバックグラウンド読み込みと Statistics タブの読み込みはどちらも session-stats に
+    // 来るので、遅延読み込みのスナップショットは別に固定して確認する: それぞれタブ順にちょうど 1 回ずつ
+    // 読まれる。一方 stats はチップとタブの両方から読まれる（チップは途中で再読み込みすることもある）。
     expect(
       diagnosticRequests.filter((name) => name !== 'session-stats'),
     ).toEqual([
@@ -177,6 +198,15 @@ for (const width of [1280, 390]) {
     expect(errors).toEqual([]);
   });
 
+  // 【補足】アクティビティ（ツール/ファイル操作/スキル読み込みの実行記録）と、子エージェントの
+  // 遅延読み込みを検証する:
+  // 1. Statistics タブ > Tools で計測値（実行時間など）を表示し、記録の詳細（実行・配送・出力取得）を確認
+  // 2. ページング: Next page で 2 ページ目（拒否された edit 呼び出し）、Previous page で戻る
+  // 3. Explicit file operations / Skill loading のビューへ切り替え（kind = files / skills で問い合わせ）
+  // 4. Child agents タブ: 最初は s1 のトレースだけを読み、子（child-a）は「Expand calls」で初めて読む。
+  //    子の統計は「View own usage」を押したときだけ読む（不要な API 呼び出しを避ける遅延読み込み）
+  // 5. 最後に activity API の呼び出し順（kind と cursor）が期待どおりであることを確認する
+  // `type Schemas = components['schemas']` は生成型から型の別名を作る記法（Java の import に近い役割）。
   test(`Managed activity and lazy child diagnostics at ${width}px @smoke`, async ({
     page,
   }, testInfo) => {
@@ -271,6 +301,8 @@ for (const width of [1280, 390]) {
         ],
       },
     };
+    // 【補足】分割代入で statistics を取り除いた残り（ヘッダー部分）を header として得る。
+    // _ 始まりの名前は「使わない変数」であることを示す慣習（未使用変数の lint を回避）。
     const { statistics: _statistics, ...header } = activityStatistics;
     await page.route('**/api/agent/web-shell/v1/**', async (route) => {
       const path = new URL(route.request().url()).pathname;

@@ -16,6 +16,19 @@ import type {
   PromptSectionDescriptor,
 } from './types.js';
 
+// 【補足】このファイルの役割: system-prompt-assembler.ts の SystemPromptAssembler の単体テスト。
+// SystemPromptAssembler は、登録されたセクション記述子（PromptSectionDescriptor: id・順序・対象バンドル・
+// 対象 surface・ゲート・render 関数を持つ）から、コンテキストに合うものを選んで描画し、
+// stable（キャッシュしやすい固定部）と dynamic（変わりうる部分）の 2 ブロックにまとめる。
+// セッション単位で描画結果をキャッシュするため、ここでは文面の選択に加えて
+// 「キャッシュが正しく区別・再利用されるか」「出力が決定的（毎回同じバイト列）か」も検証する。
+// 呼び出し元: build-system-prompt.ts の buildSystemPromptResultForTurn()。
+
+// 【補足】テスト用の組み立てコンテキストを作るヘルパー。
+// options で surface（実行形態）、hostCapabilities（ホストが提供する機能: compression/memory/workflows）、
+// gates（有効にするセクションゲート）、memory / sessionGuidance / language / outputStyle の描画入力を差し替える。
+// `PromptAssemblyContext['surface']` はインデックスアクセス型で、型の特定プロパティの型を取り出す書き方。
+// Object.freeze で凍結し、組み立て処理がコンテキストを書き換えないことも暗に保証している。
 function createContext(
   bundle: 'full' | 'lean',
   options: {
@@ -55,6 +68,8 @@ function createContext(
 }
 
 describe('SystemPromptAssembler', () => {
+  // 【補足】full では communication セクションの文面がちょうど 1 種類だけ選ばれる
+  // （full の '# Text output' があり、lean 用のコードスタイル文 'Write code that reads like' は無い）。
   it('selects exactly one Full communication variant', async () => {
     const prompt = (
       await new SystemPromptAssembler({ sessionId: 'full' }).build(
@@ -65,6 +80,8 @@ describe('SystemPromptAssembler', () => {
     expect(prompt).not.toContain('Write code that reads like');
   });
 
+  // 【補足】以下 4 件は autonomy（自律動作）セクション: ゲートで明示的に有効化すれば
+  // どの surface・バンドルでも描画され、有効化しなければ（lean 既定では）描画されないこと。
   it.each(['local_tui', 'sdk'] as const)(
     'allows explicitly enabled Lean autonomy on the %s surface',
     async (surface) => {
@@ -122,6 +139,8 @@ describe('SystemPromptAssembler', () => {
     expect(prompt).not.toContain('You are operating autonomously');
   });
 
+  // 【補足】lean は full 用のコアセクション（'# Communicating with the user'、'# Doing tasks' など）を含まず、
+  // 代わりに lean 用の '# Harness' やコードスタイル文を含む。
   it('renders Lean without Full core sections', async () => {
     const prompt = (
       await new SystemPromptAssembler({ sessionId: 'lean' }).build(
@@ -135,6 +154,9 @@ describe('SystemPromptAssembler', () => {
     expect(prompt).not.toContain('# Doing tasks');
   });
 
+  // 【補足】必須セクション（名乗りとセキュリティテストに関する注意）が full / lean とも「ちょうど 1 回」出ること
+  // （split で 2 分割 = 出現 1 回）。重複や欠落は指示の矛盾・漏れにつながる。
+  // あわせて、廃止された文言（語数制限など）が残っていないことも確認する。
   it('renders the mandatory default section exactly once for Full and Lean', async () => {
     for (const bundle of ['full', 'lean'] as const) {
       const prompt = (
@@ -155,6 +177,8 @@ describe('SystemPromptAssembler', () => {
     }
   });
 
+  // 【補足】「検証したことと推測したことを区別して報告せよ」の文面は full でゲート有効時のみ。
+  // lean ではゲートに関係なくこの文面は出ず、lean 独自の 'Report outcomes faithfully:' を使う。
   it('gates verified-vs-assumed guidance for default Full', async () => {
     const assembler = new SystemPromptAssembler({
       sessionId: 'verified-vs-assumed',
@@ -212,6 +236,7 @@ describe('SystemPromptAssembler', () => {
     },
   );
 
+  // 【補足】CLI（headless）でも SDK でも同じブランド名で名乗ること（別製品名が混入しない）。
   it('renders the same brand identity on every main surface', async () => {
     const build = async (surface: PromptAssemblyContext['surface']) => {
       const sections = await new SystemPromptAssembler({
@@ -227,6 +252,8 @@ describe('SystemPromptAssembler', () => {
     expect(sdkPrompt).not.toContain('You are a Qoder agent.');
   });
 
+  // 【補足】turn_updates ゲートが有効なら、communication セクションを「途中経過をこまめに伝える」版に置き換える
+  // （通常版の見出しは出ない）。
   it.each(['full', 'lean'] as const)(
     'lets turn updates replace the %s communication variant',
     async (bundle) => {
@@ -277,6 +304,8 @@ describe('SystemPromptAssembler', () => {
     expect(fullPrompt).toContain('# Delivering work');
   });
 
+  // 【補足】overcorrection（過剰な自己修正の抑制）と tool_argument_json（ツール引数の JSON 形式の注意）は
+  // リモートポリシーのゲートで有効化されたときだけ描画される。
   it('renders remote-controlled behavior sections only when their gates are enabled', async () => {
     const disabledPrompt = (
       await new SystemPromptAssembler({
@@ -308,6 +337,9 @@ describe('SystemPromptAssembler', () => {
     );
   });
 
+  // 【補足】メモリ（ユーザーの長期記憶）セクションは、ホストが 'memory' 機能を持つときに描画される。
+  // 描画関数 computeForBundle にはバンドルが渡され、lean では簡潔版を選ぶ。
+  // 呼び出し記録（mock.calls）から、full → lean の順にそれぞれのバンドルで 1 回ずつ呼ばれたことを確認する。
   it('uses the compact native memory renderer only for Lean', async () => {
     const computeForBundle = vi.fn((bundle: 'full' | 'lean') =>
       bundle === 'lean'
@@ -347,6 +379,7 @@ describe('SystemPromptAssembler', () => {
     ]);
   });
 
+  // 【補足】SDK 利用者が持つメモリ（owner: 'sdk'）は lean でも加工せずそのまま入れる。
   it('keeps SDK-owned memory verbatim in Lean', async () => {
     const sdkMemory = vi.fn(() => '# SDK Memory');
     const prompt = (
@@ -367,6 +400,8 @@ describe('SystemPromptAssembler', () => {
     expect(sdkMemory).toHaveBeenCalledOnce();
   });
 
+  // 【補足】同じ assembler で full と lean を続けて組み立てても、セッション案内のキャッシュが
+  // バンドルごとに分かれており、full 用の文面が lean に混入しないこと。
   it('renders and caches session guidance separately for Full and Lean', async () => {
     const computeForBundle = vi.fn((bundle: 'full' | 'lean') =>
       bundle === 'full'
@@ -397,6 +432,10 @@ describe('SystemPromptAssembler', () => {
     ]);
   });
 
+  // 【補足】運用系セクションの並び順を固定で検証する（expectedOrder の順に出現位置が昇順になること）。
+  // また stable ブロック（sections[0]）には固定的なセクション、dynamic ブロック（sections[1]）には
+  // セッション案内以降の可変セクションが入ること。順序が変わるとプロンプトキャッシュが効かなくなり、
+  // 参照実装との互換性も崩れる。workflows 機能があっても保存済みワークフロー一覧は入れない。
   it('orders operational sections consistently', async () => {
     const section = (text: string) =>
       Object.freeze({ cacheVariant: text, compute: () => text });
@@ -455,6 +494,8 @@ describe('SystemPromptAssembler', () => {
     expect(prompt).not.toContain('# Available saved workflows');
   });
 
+  // 【補足】同じ入力で 100 回（並行に）組み立てても、結果が 1 種類だけ＝バイト単位で同一であること。
+  // 1 バイトでも揺れると LLM プロバイダー側のプロンプトキャッシュが外れ、コストと遅延が増える。
   it('is byte deterministic across 100 builds with stable inputs', async () => {
     const assembler = new SystemPromptAssembler({ sessionId: 'deterministic' });
     const context = createContext('full');
@@ -466,6 +507,8 @@ describe('SystemPromptAssembler', () => {
     expect(new Set(prompts).size).toBe(1);
   });
 
+  // 【補足】validatePromptSectionDescriptors() は描画前に記述子を検証する。
+  // id に使えない文字（'@' はキャッシュキーの区切りに使うため【推測】）があれば例外にし、render は呼ばない。
   it('rejects invalid descriptors before rendering', () => {
     const render = vi.fn(() => 'invalid');
     const invalid = {
@@ -483,6 +526,7 @@ describe('SystemPromptAssembler', () => {
     expect(render).not.toHaveBeenCalled();
   });
 
+  // 【補足】対象バンドルが空配列（どこにも出ないセクション）は設定ミスとして拒否する。
   it('rejects an empty eligibility restriction', () => {
     expect(() =>
       validatePromptSectionDescriptors([
@@ -498,6 +542,8 @@ describe('SystemPromptAssembler', () => {
     ).toThrow('invalid bundles');
   });
 
+  // 【補足】cacheVariant が同じなら 2 回目はキャッシュを使い、compute（描画入力の計算）を再実行しないこと。
+  // 計算にはファイル読み込み等のコストがかかる場合があるため。
   it('does not execute cached section inputs twice', async () => {
     const language = vi.fn(() => '# Language\nRespond in Chinese.');
     const context = createContext('full');
@@ -515,6 +561,11 @@ describe('SystemPromptAssembler', () => {
   });
 });
 
+// 【補足】組み立て結果に含まれる memoryPromptVersion（どの種類のメモリ指示を使ったか）のメタデータを検証する。
+// テレメトリや後続処理でメモリ指示の種類を識別するために使われる【推測】。
+// - 初回描画でもキャッシュヒット時でも同じバージョンを返し、computeForBundle は 1 回しか呼ばれない
+// - 本文が空（null・空文字・空白）なら 'none'
+// - ホストが memory 機能を持たずセクションが対象外なら 'none'
 describe('effective memory prompt metadata', () => {
   it.each(['full', 'lean', 'skill', 'custom'] as const)(
     'preserves %s metadata on initial render and cache hits',

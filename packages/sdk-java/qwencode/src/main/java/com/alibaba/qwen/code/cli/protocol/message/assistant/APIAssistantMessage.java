@@ -1,5 +1,11 @@
 package com.alibaba.qwen.code.cli.protocol.message.assistant;
 
+// 【補足】このファイルの役割: アシスタント（LLM）応答の本体を表す。Anthropic Messages API の
+// レスポンスに近い形（id / role / model / content / stop_reason / usage）をしており、
+// SDKAssistantMessage の "message" フィールドとして入れ子で受信される。
+// content はテキスト・思考・ツール呼び出し・ツール結果などの ContentBlock のリストで、
+// SessionEventSimpleConsumers.onAssistantMessage() がこのリストを走査して処理する。
+
 import java.util.List;
 
 import com.alibaba.fastjson2.annotation.JSONField;
@@ -56,7 +62,7 @@ public class APIAssistantMessage {
      * Stop reason.
      *
      * 日本語
-     * 停止理由。
+     * 停止理由（モデルが生成を止めた理由。例: end_turn、max_tokens、tool_use）。
      */
     @JSONField(name = "stop_reason")
     private String stopReason;

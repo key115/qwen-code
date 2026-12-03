@@ -3,6 +3,21 @@
 //! ブラウザー専用ツールが Linux 上でプロセスの同一性と
 //! エンドポイントとの対応を確認するための情報。
 
+// 【補足】このファイルの役割:
+// cua-driver-core/src/browser/platform.rs の BrowserPlatform トレイト（OS ごとのブラウザ操作の窓口）を
+// Linux 向けに実装する LinuxBrowserPlatform を定義する。主な責務は次のとおり。
+// - プロセスがブラウザか（Chromium 系 / Firefox）を判定する（classify_browser）
+// - ブラウザの DevTools（CDP: Chrome DevTools Protocol）の WebSocket エンドポイントを探し、
+//   それが「利用者が承認したブラウザプロセス自身のもの」だと /proc を使って証明する
+//   （別プロセスが立てた偽エンドポイントに接続し、なりすまされるのを防ぐため）
+// - 既存プロファイルでリモートデバッグを有効化する設定画面の操作（browser_setup_ui.rs へ委譲）と、
+//   同意ダイアログの処理（browser_consent_ui.rs へ委譲）
+// - ブラウザ操作時のエージェントカーソル（画面上の仮想カーソル）表示
+// 生成箇所: platform-linux/src/tools/impl_.rs（LinuxBrowserPlatform::new / default）。
+// 【補足】Linux の /proc はカーネルがプロセス情報をファイルとして公開する仮想ファイルシステム。
+// /proc/<pid>/cmdline（起動引数）、/proc/<pid>/fd（開いているファイル/ソケット）、
+// /proc/net/tcp（TCP ソケット一覧）などを読んで所有関係を確認している。
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,10 +39,14 @@ use cua_driver_core::browser::types::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // Adapted from trycua/cua #3778 (MIT); only the existing native browser tools use this.
+// trycua/cua の #3778（MIT ライセンス）を元に改変したもの。既存のネイティブブラウザツールだけが使う。
+// 【補足】cursor_registry はセッションごとのエージェントカーソル設定（有効/無効・位置）を保持する共有レジストリ。
+// browser_cursors は「どのセッションがどのウィンドウ・どのタブ（CDP ターゲット）を操作中か」の追跡表。
 pub struct LinuxBrowserPlatform {
     cursor_registry: Arc<cursor_overlay::CursorRegistry>,
     browser_cursors: Mutex<BrowserCursorTracker>,
 }
+// 【補足】1 つのセッションが最後に操作したブラウザウィンドウ（X11 window ID）とタブ（CDP target ID）の組。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BrowserCursorBinding {
     window_id: u64,
@@ -40,6 +59,10 @@ struct BrowserCursorTracker {
 }
 
 impl BrowserCursorTracker {
+    // 【補足】session の操作先を記録し、「どのセッションのカーソルを表示すべきか」を (セッション名, 表示可否) の
+    // 一覧で返す。同じウィンドウを複数セッションが共有する場合、今まさに操作したセッションの、
+    // 操作中タブのカーソルだけを表示し、他のセッションのカーソルは隠す（重なって紛らわしくならないように）。
+    // 操作したタブが非アクティブ（裏のタブ）なら、そのセッションのカーソルだけを非表示にする。
     fn update(
         &mut self,
         session: &str,
@@ -90,6 +113,9 @@ fn refusal(code: BrowserRefusalCode, message: impl Into<String>) -> BrowserRefus
     BrowserRefusal::new(code, message)
 }
 
+// 【補足】実行ファイルパスやプロセス名から Chromium 系ブラウザ（Electron アプリ含む）かを判定する。
+// 英数字以外で区切ったトークン単位で完全一致させるので、"ledger-service" のような
+// 「edge」を部分文字列に含むだけの名前は誤判定しない（テスト classifier_covers_... 参照）。
 fn is_chromium(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let products = [
@@ -100,6 +126,8 @@ fn is_chromium(name: &str) -> bool {
         .any(|token| products.contains(&token))
 }
 
+// 【補足】空白区切りの各単語について、パスの最後の要素（ファイル名）が "firefox" かを判定する。
+// "firefox-helper" や "waterfox" は別物として扱う。
 fn is_firefox(name: &str) -> bool {
     name.to_ascii_lowercase().split_whitespace().any(|word| {
         word.rsplit(['/', '\\'])
@@ -110,6 +138,10 @@ fn is_firefox(name: &str) -> bool {
     })
 }
 
+// 【補足】実行ファイルパスのトークンから具体的なブラウザ製品を特定する。
+// 例: "/opt/google/chrome/chrome" は google と chrome を含むので GoogleChrome。
+// 判定順に意味があり（Chrome を Chromium より先に判定する等）、より具体的な製品を優先している。
+// 結果は default_user_data_dir() でのプロファイル位置の推定などに使われる。
 fn browser_product(identity: &str) -> BrowserProduct {
     let tokens = identity
         .to_ascii_lowercase()
@@ -139,6 +171,8 @@ fn browser_product(identity: &str) -> BrowserProduct {
     }
 }
 
+// 【補足】WebSocket URL がループバック（自機: 127.0.0.1 / localhost / [::1]）宛てならそのポート番号を返す。
+// 外部ホストや 0.0.0.0 宛ての URL は None（信頼しない）。外部へ CDP 接続してしまう事故を防ぐ。
 fn loopback_websocket_port(url: &str) -> Option<u16> {
     ["ws://127.0.0.1:", "ws://localhost:", "ws://[::1]:"]
         .iter()
@@ -151,6 +185,13 @@ fn loopback_websocket_port(url: &str) -> Option<u16> {
         })
 }
 
+// 【補足】/proc/net/tcp（または tcp6）の内容を解析し、ループバックで LISTEN 中のソケットの
+// (ポート番号, ソケット inode 番号) を返す。
+// - 1 行目はヘッダーなので skip(1)
+// - fields[3] の "0A" は TCP 状態 LISTEN を表す 16 進コード
+// - fields[1] は "16 進 IP:16 進ポート"。0100007F は 127.0.0.1 をリトルエンディアンで表したもの、
+//   長い方は IPv6 の ::1
+// - fields[9] がソケットの inode 番号。これを /proc/<pid>/fd のリンク先と照合して所有プロセスを特定する
 fn parse_proc_net_loopback_listeners(text: &str) -> Vec<(u16, u64)> {
     text.lines()
         .skip(1)
@@ -172,6 +213,8 @@ fn parse_proc_net_loopback_listeners(text: &str) -> Vec<(u16, u64)> {
         .collect()
 }
 
+// 【補足】(子 pid, 親 pid) の組の一覧から、root とその子孫すべての pid 集合を幅優先探索（BFS）で求める。
+// family.insert() が false（既に訪問済み）なら再度キューに入れないので、循環があっても止まる。
 fn descendant_pids(root: i64, relationships: impl IntoIterator<Item = (i64, i64)>) -> HashSet<i64> {
     let mut children = HashMap::<i64, Vec<i64>>::new();
     for (pid, parent) in relationships {
@@ -189,6 +232,8 @@ fn descendant_pids(root: i64, relationships: impl IntoIterator<Item = (i64, i64)
     family
 }
 
+// 【補足】/proc 配下の全プロセスの status ファイルから PPid（親 pid）を読み取り、root のプロセスツリーを求める。
+// root が既に終了していれば BrowserBindingStale（承認したブラウザがもう居ない）を返す。
 fn process_family_pids(root: i64) -> Result<HashSet<i64>, BrowserRefusal> {
     if !std::path::Path::new(&format!("/proc/{root}")).exists() {
         return Err(refusal(
@@ -214,6 +259,9 @@ fn process_family_pids(root: i64) -> Result<HashSet<i64>, BrowserRefusal> {
     Ok(descendant_pids(root, relationships))
 }
 
+// 【補足】プロセスツリー内の各プロセスが開いているソケットの inode 番号を集める。
+// /proc/<pid>/fd/* はシンボリックリンクで、ソケットなら "socket:[12345]" という形のリンク先になる。
+// 権限不足などで読めないプロセスは黙ってスキップする。
 fn socket_inodes_for_process_tree(pid: i64) -> Result<HashSet<u64>, BrowserRefusal> {
     let process_family = process_family_pids(pid)?;
     let mut inodes = HashSet::new();
@@ -237,6 +285,10 @@ fn socket_inodes_for_process_tree(pid: i64) -> Result<HashSet<u64>, BrowserRefus
     Ok(inodes)
 }
 
+// 【補足】指定ブラウザ（とその子孫）が所有する、ループバックで LISTEN 中のポート一覧を返す。
+// 手順: 1. 所有ソケットの inode 集合を得る 2. /proc/net/tcp と tcp6 の LISTEN ソケットを列挙
+// 3. inode が所有集合に含まれるものだけ残す 4. ソート・重複除去。
+// 「このポートは本当にこのブラウザが開いたものか」を証明する中心的な処理。
 fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
     // Chromium may delegate its DevTools listener to a utility child. Core's
     // ownership contract explicitly accepts the approved browser PID or one
@@ -263,6 +315,10 @@ fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
     Ok(listeners)
 }
 
+// 【補足】Chromium がプロファイルディレクトリに書き出す DevToolsActivePort ファイルを解析する。
+// 形式は「1 行目: ポート番号、2 行目: /devtools/browser/<ID>」の 2 行ちょうど。
+// 行数が違う、パスが /devtools/browser/ で始まらない、ID に英数字・-・_ 以外（`..` など）を含む
+// 場合は None とし、改ざん・想定外のファイルを信用しない。
 fn parse_devtools_active_port(text: &str) -> Option<(u16, &str)> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let port = lines.next()?.parse::<u16>().ok()?;
@@ -278,6 +334,8 @@ fn parse_devtools_active_port(text: &str) -> Option<(u16, &str)> {
     .then_some((port, path))
 }
 
+// 【補足】--user-data-dir 指定が無いときに使われる、製品ごとの既定プロファイルディレクトリ（~/.config/...）。
+// 既定パスが分かっている Chrome / Edge / Chromium 以外は None。
 fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let relative = match product {
@@ -289,6 +347,12 @@ fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
     Some(home.join(relative))
 }
 
+// 【補足】ブラウザプロセスが使っているプロファイルディレクトリ（user data dir）を特定する。
+// /proc/<pid>/cmdline は起動引数を NUL（\0）区切りで並べたもの。
+// - `--user-data-dir=PATH` と `--user-data-dir PATH` の両形式を拾う
+// - 指定なし → 実行ファイルから製品を判定し既定ディレクトリを使う
+// - 相対パス 1 つ → プロセスのカレントディレクトリ（/proc/<pid>/cwd）基準で絶対化
+// - 異なる指定が複数 → どれが本物か決められないので BrowserBindingAmbiguous
 fn user_data_dir_for_pid(pid: i64) -> Result<Option<PathBuf>, BrowserRefusal> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).map_err(|_| {
         refusal(
@@ -342,6 +406,12 @@ fn user_data_dir_for_pid(pid: i64) -> Result<Option<PathBuf>, BrowserRefusal> {
     }
 }
 
+// 【補足】DevToolsActivePort ファイル経由でエンドポイントを見つける、最も確実な方法。
+// 1. プロファイルディレクトリを特定し DevToolsActivePort を読む（無ければ None）
+// 2. 内容を厳密に解析（不正なら BrowserEndpointOwnerMismatch）
+// 3. 書かれたポートが、本当にこのプロセスツリーの LISTEN ソケットかを /proc で確認
+//    （古いファイルが残っているだけ等で一致しなければ None）
+// ファイルとソケット所有者の 2 つの証拠がそろったときだけ OwnedEndpoint を返す。
 fn active_port_endpoint(pid: i64) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
     let Some(user_data_dir) = user_data_dir_for_pid(pid)? else {
         return Ok(None);
@@ -379,6 +449,10 @@ fn active_port_endpoint(pid: i64) -> Result<Option<OwnedEndpoint>, BrowserRefusa
     }))
 }
 
+// 【補足】プロセスの「指紋」として (起動時刻, 実行ファイルパス) を返す。
+// pid は終了後に別プロセスへ再利用されうるため、pid だけでなく起動時刻も比べて同一プロセスか判定する。
+// /proc/<pid>/stat はプロセス名が括弧内に入り、名前に空白や ')' を含みうるので、最後の ')' より後ろを
+// 空白分割する。その 20 番目（nth(19)）が starttime（起動時刻、ブートからのクロックティック数）。
 fn process_identity(pid: i64) -> Result<(u64, Option<String>), BrowserRefusal> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| {
         refusal(
@@ -411,6 +485,12 @@ fn process_identity(pid: i64) -> Result<(u64, Option<String>), BrowserRefusal> {
     Ok((started, executable))
 }
 
+// 【補足】ポートに素の HTTP リクエスト `GET /json/version` を送り、Chromium が返す JSON から
+// ブラウザ全体用の webSocketDebuggerUrl を取り出す。HTTP クライアントライブラリを使わず TCP で直接話している。
+// - 全体を 2 秒でタイムアウト、応答は 256KiB を超えたら打ち切り（悪意ある/壊れたサーバー対策）
+// - Content-Length 分の本文がそろったら読み込みを終える
+// - 返ってきた URL のポートが問い合わせたポートと一致する場合だけ採用（別ポートへ誘導されるのを防ぐ）
+// 失敗はすべて None（このポートは DevTools ではなかった扱い）。
 async fn browser_websocket_url(port: u16) -> Option<String> {
     tokio::time::timeout(Duration::from_secs(2), async move {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -455,8 +535,17 @@ async fn browser_websocket_url(port: u16) -> Option<String> {
     .flatten()
 }
 
+// 【補足】BrowserPlatform トレイトの Linux 実装。#[async_trait] はトレイト内で async fn を使うためのマクロ。
+// 各メソッドは cua-driver-core のブラウザツール（browser_prepare など）から呼ばれる。
+// /proc や X11 へのアクセスはブロッキング I/O なので、多くを tokio::task::spawn_blocking で別スレッドに逃がす。
 #[async_trait]
 impl BrowserPlatform for LinuxBrowserPlatform {
+    // 【補足】CDP 経由のブラウザ操作（クリック・入力など）を、画面上のエージェントカーソルで可視化する。
+    // 1. セッションが無効/終了済みなら何もしない
+    // 2. BrowserCursorTracker で各セッションのカーソル表示可否を更新し、オーバーレイに SetEnabled を送る
+    // 3. 操作対象のタブがアクティブでカーソル有効、かつ画面座標が有限値なら、
+    //    カーソルをブラウザウィンドウの上に固定（PinAbove）してアニメーション移動し、位置を記録
+    // 4. クリック系・入力・ドラッグ操作ならクリックの波紋（ClickPulse）を表示
     async fn visualize_browser_action(&self, action: BrowserVisualAction) {
         if action.session.is_empty()
             || action.cdp_target_id.is_empty()
@@ -527,10 +616,15 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         }
     }
 
+    // 【補足】Linux での制約を呼び出し側に伝える: CDP の信頼入力（Input ドメイン）を使うと、
+    // 単独ブラウザウィンドウが前面化されてしまい、バックグラウンドのまま操作できない。
     fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {
         Some("Chromium's trusted CDP Input route activates its standalone browser window on Linux")
     }
 
+    // 【補足】pid のプロセスがブラウザかどうか・エンジン（Chromium/Gecko）・製品名を判定する。
+    // 判定には実行ファイルパス（/proc/<pid>/exe）を優先し、取れなければプロセス名を使う。
+    // CDP に対応する（supports_cdp）のは Chromium 系のみ。
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal> {
         let pid_u32 = u32::try_from(pid).map_err(|_| {
             refusal(
@@ -578,6 +672,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         })
     }
 
+    // 【補足】X11 のウィンドウ一覧から、pid が所有する window_id のウィンドウ情報（タイトル・位置・サイズ）を返す。
+    // 所有の証拠は X11 の _NET_WM_PID プロパティ（ウィンドウを作ったプロセスの pid）。
+    // 見つからなければ、ウィンドウが閉じた等として BrowserBindingStale。
     async fn native_window(
         &self,
         pid: i64,
@@ -626,6 +723,8 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         })
     }
 
+    // 【補足】pid が所有するウィンドウが window_id のただ 1 つだけかを返す。
+    // 複数ウィンドウがあると、CDP 側のタブとネイティブウィンドウの対応が曖昧になるため、呼び出し側の判断材料にする。
     async fn is_only_exact_native_window(
         &self,
         pid: i64,
@@ -654,6 +753,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         Ok(Some(owned.len() == 1 && owned[0] == window_id))
     }
 
+    // 【補足】承認済みブラウザが所有する DevTools エンドポイントを探す。
+    // まず DevToolsActivePort ファイルを試し、無ければ所有 LISTEN ポートに /json/version を順に問い合わせ、
+    // 最初に応答したものを返す（複数あっても最初の 1 つ）。
     async fn discover_owned_endpoint(
         &self,
         pid: i64,
@@ -686,6 +788,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         Ok(None)
     }
 
+    // 【補足】利用者の既存プロファイル（普段使いのブラウザ）向けのエンドポイント探索。
+    // discover_owned_endpoint と違い、/json/version に応答するポートが複数あれば
+    // どれを使うべきか決められないため BrowserBindingAmbiguous で拒否する（より厳格）。
     async fn discover_existing_profile_endpoint(
         &self,
         pid: i64,
@@ -726,6 +831,8 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         }
     }
 
+    // 【補足】以前承認したエンドポイント URL が、今も同じプロセスの所有ポートかを再証明する（再接続時など）。
+    // URL がループバックでなければ拒否、ポートがもう所有されていなければ None。
     async fn reprove_existing_profile_endpoint(
         &self,
         pid: i64,
@@ -760,6 +867,14 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         }))
     }
 
+    // 【補足】既存プロファイルのブラウザで、設定画面（Chrome なら chrome://inspect/#remote-debugging）を UI 操作してリモートデバッグを有効化し、
+    // 新しく現れたエンドポイントを特定する。全体の流れ:
+    // 1. 製品ごとの設定手順（descriptor）を取得。未対応製品なら拒否
+    // 2. 操作前の LISTEN ポート一覧（listeners_before）を記録しておく
+    // 3. browser_setup_ui::enable() で設定画面を開きトグルを有効化（handle に後始末用の情報が入る）
+    // 4. 最大 6 秒、100ms 間隔でエンドポイントの出現を待つ（下の loop）
+    // 5. 成功なら handle を retain_pending() で保留し、後の commit/abort に備える
+    // 6. 失敗時は handle.abort() で設定を元に戻す。ただし「有効化は成功したが再起動待ち」は例外（後述）
     async fn setup_existing_profile_endpoint(
         &self,
         request: ExistingProfileSetupRequest,
@@ -825,6 +940,10 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         let foregrounded_window = handle.foregrounded_window;
         let injected_global_input = handle.injected_global_input;
 
+        // 【補足】エンドポイント出現待ちのループ。`break 値` でループ自体が値を返す（Rust の loop は式）。
+        // 各周回で: (a) DevToolsActivePort を確認 → (b) 所有ポートに /json/version を問い合わせ →
+        // (c) どれも応答しないなら「設定操作の前には無かった新しい所有ポート」がちょうど 1 つあるかを見る。
+        // 候補が 1 つなら成功、0 なら期限まで待機、複数なら曖昧として拒否。
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
         let endpoint_result = loop {
             match active_port_endpoint(request.pid) {
@@ -863,6 +982,12 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     // `/json/*` discovery and accepts the stable browser route
                     // without a UUID. The exact setup action plus the newly
                     // PID-owned listener proves which approval server this is.
+                    //
+                    // 日本語
+                    // Chromium の「同意が必要な」デバッグサーバーは、意図的に `/json/*` による探索を無効にしており、
+                    // UUID なしの固定ブラウザ経路（/devtools/browser）で接続を受け付ける。
+                    // 正確な設定操作を行ったことと、その直後にこの PID が所有する新しいリスナーが現れたことの
+                    // 2 点をもって、これがどの承認サーバーかを証明する。
                     endpoints.push((
                         *port,
                         format!("ws://127.0.0.1:{port}/devtools/browser"),
@@ -928,6 +1053,19 @@ impl BrowserPlatform for LinuxBrowserPlatform {
             // that would activate it, so this path could never succeed. Keep the
             // preference, close the temporary tab, and tell the caller the one
             // thing it needs to do. The profile is armed, not broken.
+            //
+            // 日本語
+            // トグルは有効になったが、エンドポイントが現れなかった場合。これは失敗ではなく Chromium の
+            // （挙動として確認された）仕様である。「このブラウザインスタンスでリモートデバッグを許可」は
+            // 設定を保存するだけで、ブラウザが実際に反映するのは「次回起動時」。Chrome 151 で、有効化後
+            // 25 秒間リスナーが現れず、--remote-debugging-port フラグなしで再起動した直後に
+            // 127.0.0.1 のリスナーと DevToolsActivePort ファイルが現れることを確認済み。
+            //
+            // 以前はここでロールバックしていたため、設定を有効にする再起動の直前に設定を消してしまい、
+            // この経路は決して成功しなかった。設定は残し、一時的に開いたタブだけ閉じ、呼び出し側には
+            // 必要な唯一の対応（再起動）を伝える。プロファイルは壊れたのではなく「準備完了」状態である。
+            // 【補足】Rust の match ガード（`if 条件`）付きの分岐。エラーが BrowserRequiresSetup で、
+            // かつトグル有効化に成功していた場合だけこの分岐に入る。
             Err(error)
                 if enabled_remote_debugging
                     && error.code == BrowserRefusalCode::BrowserRequiresSetup =>
@@ -976,6 +1114,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 return Err(error);
             }
         };
+        // 【補足】成功時は設定画面のタブなどの後始末をまだ行わず保留しておく。
+        // 呼び出し側（core）が接続を確かめた後に commit_existing_profile_setup（後始末して確定）か
+        // abort_existing_profile_setup（設定を巻き戻す）を呼ぶ、2 段階コミット的な設計。
         crate::browser_setup_ui::retain_pending(pid_u32, window_id, handle)?;
 
         Ok(ExistingProfileSetupOutcome {
@@ -990,6 +1131,8 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         })
     }
 
+    // 【補足】保留中のセットアップを確定し、一時的に開いた設定タブを閉じる。戻り値は設定タブを閉じたかどうか
+    // （そもそもタブを開いていなければ false）。
     async fn commit_existing_profile_setup(
         &self,
         request: ExistingProfileSetupRequest,
@@ -1012,6 +1155,8 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         })?
     }
 
+    // 【補足】保留中のセットアップを巻き戻し（リモートデバッグ設定を元に戻す）、元のエラーを返す。
+    // pid が範囲外なら巻き戻し対象が無いので、元のエラーをそのまま返す。
     async fn abort_existing_profile_setup(
         &self,
         request: ExistingProfileSetupRequest,
@@ -1032,6 +1177,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         })
     }
 
+    // 【補足】接続時に出る「Allow remote debugging?」同意ダイアログの処理を browser_consent_ui.rs に委譲する。
     async fn handle_existing_profile_consent(
         &self,
         request: BrowserConsentRequest,
@@ -1039,6 +1185,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         crate::browser_consent_ui::handle(request).await
     }
 
+    // 【補足】pid 再利用を検出するためのプロセス指紋（起動時刻・実行ファイル）を返す。
     async fn process_fingerprint(&self, pid: i64) -> Result<ProcessFingerprint, BrowserRefusal> {
         let (start_time, executable) = tokio::task::spawn_blocking(move || process_identity(pid))
             .await
@@ -1055,6 +1202,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         })
     }
 
+    // 【補足】browser_prepare の Linux 側処理。既に所有エンドポイントがあればそれを返すだけで、
+    // 無い場合に自前でブラウザを再起動するなどのセットアップは行わず BrowserRequiresSetup を返す
+    // （隔離プロファイルの起動などは共通の core 側が担当する）。
     async fn prepare_endpoint(
         &self,
         request: PrepareRequest,
@@ -1080,6 +1230,8 @@ impl BrowserPlatform for LinuxBrowserPlatform {
 mod tests {
     use super::*;
 
+    // 【補足】/proc/net/tcp の解析で、127.0.0.1（0100007F）の LISTEN ソケットだけが返り、
+    // 全アドレス待ち受け（00000000）は除外されることを検証する。0x2406 = 9222。
     #[test]
     fn proc_net_parser_returns_only_loopback_listeners() {
         let input = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
@@ -1091,6 +1243,7 @@ mod tests {
         );
     }
 
+    // 【補足】10 → 11 → 12 の孫まで含み、無関係な系統（1 → 20 → 21）は含まないことを検証する。
     #[test]
     fn process_family_contains_only_transitive_descendants() {
         assert_eq!(
@@ -1099,6 +1252,8 @@ mod tests {
         );
     }
 
+    // 【補足】Electron 埋め込みや Edge も Chromium と判定し、"search-worker"（arc を含まない）や
+    // "ledger-service"（edge を部分的に含む）を誤判定しないことを検証する。
     #[test]
     fn classifier_covers_embedded_and_standalone_chromium() {
         assert!(is_chromium("CuaTestHarness.Electron"));
@@ -1110,6 +1265,8 @@ mod tests {
         assert!(!is_chromium("ledger-service"));
     }
 
+    // 【補足】実行ファイルパスから正しい製品を判定できることを検証する（snap 版 Chromium の
+    // 実行ファイル名が "chrome" でも、パスの "chromium" から Chromium と判定される）。
     #[test]
     fn product_classification_uses_executable_identity_not_page_arguments() {
         assert_eq!(
@@ -1126,6 +1283,7 @@ mod tests {
         );
     }
 
+    // 【補足】Firefox 判定が単語単位で行われ、類似名（firefox-helper, waterfox）を除外することを検証する。
     #[test]
     fn firefox_classifier_uses_product_tokens() {
         assert!(is_firefox("firefox --new-instance"));
@@ -1134,6 +1292,8 @@ mod tests {
         assert!(!is_firefox("waterfox"));
     }
 
+    // 【補足】WebSocket URL のポート抽出を検証する。別ポートの URL は所有確認済みポートと一致せず、
+    // 0.0.0.0 のような非ループバック URL は None になる（外部公開エンドポイントを信用しない）。
     #[test]
     fn websocket_url_must_keep_the_attested_listener_port() {
         assert_eq!(
@@ -1147,6 +1307,8 @@ mod tests {
         assert_eq!(loopback_websocket_port("ws://0.0.0.0:9222/devtools"), None);
     }
 
+    // 【補足】DevToolsActivePort の解析が、ブラウザ用パス + 安全な ID の組だけを受け付け、
+    // ID なし・ページ用パス・`..` を含むパスを拒否することを検証する。
     #[test]
     fn active_port_parser_requires_one_exact_browser_path() {
         assert_eq!(

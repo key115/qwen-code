@@ -12,7 +12,14 @@ import {
   scheduledTaskRunSourceId,
 } from './scheduled-task-run.js';
 
+// 【補足】このファイルの役割: scheduled-task-run.ts（cron で定期実行されるスケジュールタスクの 1 回分の実行に使う
+// プロンプト本文・セッション名・source id を組み立てる関数群）の単体テスト。
+// 呼び出し元は serve/routes/scheduled-tasks.ts など。モデルに渡す文字列は web-shell 側が完全一致で
+// 照合する箇所もあるため、出力文字列を厳密に固定（toBe）して意図しない変更を検知する。
+
 describe('scheduled task run metadata', () => {
+  // 【補足】タスク名・ID・cron 式・起動時刻（ISO 形式）・起動種別などのメタデータ行と、
+  // 「今すぐ実行し、勝手にスケジュールを作らない」という指示文が、元のプロンプトの前に付くことを確認する。
   it('builds visible execution context ahead of the original prompt', () => {
     expect(
       buildScheduledTaskRunPrompt({
@@ -35,6 +42,10 @@ describe('scheduled task run metadata', () => {
     );
   });
 
+  // 【補足】gate（ゲート）= 実行前に走らせるシェルコマンドで、出力があるときだけタスクを実行させる仕組み。
+  // スケジュール起動ではスケジューラが gate を実行済みなのでプロンプトはそのまま渡すが、
+  // 手動起動（manual）では gate が未実行なので、モデル自身に「まず gate を実行し、結果次第で続行/中止せよ」
+  // という指示を付ける。gate の出力は指示ではなくデータとして扱うよう明記している点も固定する（プロンプトインジェクション対策）。
   it('asks the model to run the gate itself on a manual run, and only then', () => {
     const base = {
       id: 'task-1',
@@ -55,6 +66,7 @@ describe('scheduled task run metadata', () => {
         'handle the events below',
     );
     // A scheduled fire already ran the gate: the prompt is delivered as is.
+    // スケジュール起動ではすでに gate が実行済み: プロンプトはそのまま渡される。
     const scheduled = buildScheduledTaskRunPrompt({
       ...base,
       trigger: 'scheduled',
@@ -63,6 +75,8 @@ describe('scheduled task run metadata', () => {
     expect(scheduled.endsWith('\n\nhandle the events below')).toBe(true);
   });
 
+  // 【補足】タスク名に含まれる端末制御シーケンス（\x1b[31m）や改行・余分な空白は除去されてメタデータが 1 行に収まる一方、
+  // タスク本体のプロンプトの改行はそのまま保たれることを確認する（メタデータ行の偽装を防ぐため）。
   it('keeps metadata on one line without changing the task prompt', () => {
     const prompt = buildScheduledTaskRunPrompt({
       id: 'task-2',
@@ -77,6 +91,8 @@ describe('scheduled task run metadata', () => {
     expect(prompt).toMatch(/\n\nline one\nline two$/);
   });
 
+  // 【補足】実行セッションのタイトルが「無害化したタスク名 · MM-DD HH:mm（ローカル時刻）」になること。
+  // new Date(2026, 7, 26) の月は 0 始まりなので 8 月を表す（Java の旧 Calendar と同じ）。
   it('titles a run session with the task label and local trigger time', () => {
     const at = new Date(2026, 7, 26, 16, 0);
     expect(
@@ -84,6 +100,7 @@ describe('scheduled task run metadata', () => {
     ).toBe('Hourly review · 08-26 16:00');
   });
 
+  // 【補足】長いタスク名はタイトル上限（60 文字）に収まるよう名前側を「…」で切り、時刻部分は残すこと。
   it('keeps the time suffix when a long label is cut to the title ceiling', () => {
     const at = new Date(2026, 0, 5, 9, 7);
     const name = scheduledTaskRunSessionName('x'.repeat(80), at.getTime());
@@ -91,6 +108,7 @@ describe('scheduled task run metadata', () => {
     expect(name.endsWith('… · 01-05 09:07')).toBe(true);
   });
 
+  // 【補足】source id が「scheduled_task_run:<タスク id>」になること。どのタスクの実行かを後から識別するのに使う。
   it('builds a stable source id for the run session', () => {
     expect(scheduledTaskRunSourceId('task-3')).toBe(
       'scheduled_task_run:task-3',

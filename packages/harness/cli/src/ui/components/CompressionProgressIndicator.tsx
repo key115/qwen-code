@@ -10,6 +10,12 @@ import type { CompressionProgressView } from '../contexts/UIStateContext.js';
 import { theme } from '../semantic-colors.js';
 import { CliSpinner } from './CliSpinner.js';
 
+// 【補足】このファイルの役割: 会話履歴の圧縮（コンテキストウィンドウ節約のため、古い履歴を
+// LLM に要約させて置き換える処理）の進捗表示。Composer.tsx / StatusRow.tsx から使われる。
+// - 進行中はスピナー、完了/失敗後は '✣' 記号を表示する。
+// - 端末が狭い（isNarrow）時は「ラベル + %」の 1 行だけ、広い時は 2 行目に背景色付き Box で
+//   プログレスバーを描く（幅は percent%、ただし最低 2% にして 0% でもバーが見えるようにする）。
+// - tone が 'warning' なら警告色で表示する。
 interface CompressionProgressIndicatorProps {
   progress: CompressionProgressView;
   isNarrow: boolean;

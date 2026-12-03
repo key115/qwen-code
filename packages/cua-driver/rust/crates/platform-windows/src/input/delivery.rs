@@ -58,6 +58,15 @@
 //! CGEvent の送信にはフレームワークごとに同じ問題は生じないため、macOS に
 //! 相当するものはない。各ツールはクラスの判定を個別に書かず、この補助関数を呼ぶ。
 
+// 【補足】このファイルの役割:
+// - 各入力ツール（click / type_text / hotkey / scroll / drag など、platform-windows/src/tools/impl_.rs）が
+//   「背面（background）で送るか、前面（foreground）で送るか」を決めるための共通部品。
+// - 主な流れ: ツールが `DeliveryMode::from_args(args)` でモードを決める → background の場合は
+//   `would_be_silently_dropped(hwnd, kind)` で「PostMessage が黙って捨てられる相手か」を判定 →
+//   該当すれば入力を送らず `background_unavailable_error()` を返す → AI エージェントは
+//   foreground を指定して同じ操作をやり直す。
+// - 「成功したふりをしない」ことが設計の中心。PostMessage は失敗しても TRUE を返すため、
+//   既知の相手（Chromium / WPF / Tk / GTK / VCL）はクラス名で判定して事前に正直に断る。
 use serde_json::Value;
 
 /// Family of synthetic input events. Used together with the target HWND
@@ -95,6 +104,7 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    // 【補足】エラーの構造化データ（`event_kind` フィールド）に入れる snake_case 名を返す。
     pub fn name(self) -> &'static str {
         match self {
             Self::MouseClick => "mouse_click",
@@ -163,6 +173,7 @@ impl DeliveryMode {
         Self::parse(args.get("delivery_mode").and_then(|v| v.as_str()))
     }
 
+    // 【補足】`matches!` は「値がパターンに一致するか」を bool で返すマクロ（Java の instanceof 的な判定に近い）。
     pub fn is_foreground(self) -> bool {
         matches!(self, Self::Foreground)
     }
@@ -181,6 +192,11 @@ pub fn delivery_mode_schema() -> Value {
     // 共通のプラットフォーム横断ビルダーから標準の構造（type と enum）を
     // 使い、整合性チェックの対象とずれないようにする。説明文は UIA Invoke、
     // PostMessage、background_unavailable など Windows 固有の内容を保つ。
+    // 【補足】下の説明文は MCP のツールスキーマとして LLM にそのまま見せるプロンプトの一部。
+    // 要旨: background は既定で必須の初手。見た目で GTK/Chromium っぽいと推測して最初から
+    // foreground を指定してはならない。ドライバーが background_unavailable エラー（または
+    // 確認済みの無反応）で知らせたときだけ foreground で再実行する。先回りの前面化は利用者の
+    // フォーカスを奪うバグ扱い。テスト delivery_mode_schema_keeps_persistent_activation_out_of_the_input_ladder が文言を固定。
     cua_driver_core::tool_schema::delivery_mode_schema_with(
         "Input delivery mode. 'background' (default) never swaps foreground: \
          it routes through UIA Invoke / PostMessage and the window is never \
@@ -213,6 +229,11 @@ pub fn delivery_mode_schema() -> Value {
 /// 既存の `is_chromium_target_window` の検出と、GTK（`gdkWindowToplevel`
 /// または `gdkSurfaceToplevel`）の新しい検出を組み合わせる。
 pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
+    // 【補足】判定はウィンドウクラス（UI フレームワーク）ごとに上から順に行い、最初に該当したもので決まる。
+    //   Chromium 本体 → 全イベント拒否 / WebView2 埋め込みホスト → 移動・ホイール・修飾キー付きを拒否 /
+    //   WPF → クリック・移動と（非前面時の）キー入力を拒否 / Tk → クリック・キー・文字入力を拒否 /
+    //   GTK → クリックを拒否 / VCL → キー入力を拒否 / それ以外 → false（PostMessage で届くとみなす）。
+    // `use EventKind::*;` で列挙子を `MouseClick` のように型名なしで書けるようにしている。
     use EventKind::*;
     if crate::input::is_chromium_target_window(hwnd) {
         // Chromium's input thread architecture requires SendInput-queue
@@ -319,11 +340,15 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
     false
 }
 
+// 【補足】WPF 用の判定を純粋関数として分離したもの（テストしやすくするため）。
+// ポインター系は常に拒否、キー系は対象が前面でないときだけ拒否、文字入力とスクロールは許可。
 fn wpf_drops_event(kind: EventKind, target_is_foreground: bool) -> bool {
     matches!(kind, EventKind::MouseClick | EventKind::MouseMove)
         || (!target_is_foreground && matches!(kind, EventKind::Keystroke | EventKind::KeyCombo))
 }
 
+// 【補足】対象ウィンドウのルート（GA_ROOT = トップレベル祖先）が現在の前面ウィンドウのルートと同じか。
+// 子ウィンドウの HWND が渡されても正しく判定できるようにルート同士で比較している。
 fn target_is_foreground(hwnd: u64) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
@@ -393,6 +418,7 @@ pub fn is_tk_target_window(hwnd: u64) -> bool {
     is_tk_class_name(&read_class_name(hwnd))
 }
 
+// 【補足】クラス名の判定部分だけを切り出した純粋関数（テスト用）。"TkTopLevel" 完全一致か "TkTopLevel." 始まり。
 fn is_tk_class_name(class: &str) -> bool {
     class == "TkTopLevel" || class.starts_with("TkTopLevel.")
 }
@@ -521,6 +547,12 @@ pub fn background_unavailable_error_with_cause(
     kind: EventKind,
     cause: impl Into<String>,
 ) -> cua_driver_core::protocol::ToolResult {
+    // 【補足】原因文字列からエラーコードを分類する:
+    //   "occluded" を含む → background_occluded（他ウィンドウに隠れて届かなかった）
+    //   "uipi" / "higher-integrity" → background_uipi_blocked（権限差で遮断）
+    //   それ以外 → background_unavailable。
+    // 事前判定の拒否と違い、実際に送信を試みた後なので `sent: true`（入力が届いた可能性あり）とし、
+    // 再試行の前に画面を観察するよう促す（二重入力を避けるため）。
     let class = read_class_name(hwnd);
     let cause = cause.into();
     let cause_lower = cause.to_ascii_lowercase();
@@ -546,6 +578,11 @@ pub fn background_unavailable_error_with_cause(
     }))
 }
 
+// 【補足】テストの狙い:
+// - Tk / WPF の判定関数が対象クラス・イベントを正しく分類すること。
+// - delivery_mode の解析が大文字小文字を無視し、不明値・欠落・旧 "auto" を Background に倒すこと（前面化しない保証）。
+// - スキーマ説明文とエラー文が「同じ操作を foreground で再実行」を勧め、廃止済みの bring_to_front を案内しないこと。
+// - 原因付きエラーが occluded / UIPI を専用コードに分類し、sent=true を返すこと。
 #[cfg(test)]
 mod tests {
     use super::*;

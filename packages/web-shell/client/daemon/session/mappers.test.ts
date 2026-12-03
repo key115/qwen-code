@@ -1493,6 +1493,8 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(next.goalState).toBe(current.goalState);
   });
 
+  // 【補足】ここから git 情報（入力欄付近に表示する現在のブランチ・変更状況）の更新。
+  // git_branch_changed でブランチが変わり、branch: null（git 管理外になった等）で消える。
   it('updates and clears the current git branch', () => {
     const changed = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace', gitBranch: 'main' },
@@ -1512,6 +1514,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(cleared.gitBranch).toBeUndefined();
   });
 
+  // 【補足】ワークスペースを切り替えた直後に、前のワークスペースのブランチ変更通知が遅れて届いても反映しない。
   it('ignores git branch changes from a previous workspace', () => {
     const current = {
       status: 'connected' as const,
@@ -1528,6 +1531,8 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(next).toBe(current);
   });
 
+  // 【補足】standalone / Live セッションの作業ディレクトリは daemon 内部の実行環境なので、そのブランチは
+  // ユーザーのプロジェクトとは無関係。表示すると誤解を招くため反映しない（以下 2 件）。
   it('ignores git branch changes for standalone sessions', () => {
     const current: DaemonConnectionState = {
       status: 'connected',
@@ -1558,6 +1563,8 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(next).toBe(current);
   });
 
+  // 【補足】git_status_changed（v: 2 の詳細版。ステージ済みファイル数など）は現在のワークスペース宛てなら保存する。
+  // 以下 3 件は、ブランチと同様に前のワークスペース・standalone・Live 宛てなら無視することの確認。
   it('stores the enriched git status pushed for the current workspace', () => {
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
@@ -1635,6 +1642,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(next).toBe(current);
   });
 
+  // 【補足】ここからスラッシュコマンド・スキル一覧の更新（available_commands_update）。一覧は差分ではなく丸ごと置き換え。
   it('replaces commands and skills from an available_commands_update', () => {
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
@@ -1648,6 +1656,8 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(next.skills).toEqual(['review']);
   });
 
+  // 【補足】_meta の source（コマンドの出どころ）と altNames（別名。/summarize で /compress を呼べる等）を
+  // コマンド情報に写す。補完候補に別名でもヒットさせるため。
   it('maps command aliases from available_commands_update metadata', () => {
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
@@ -1673,6 +1683,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     ]);
   });
 
+  // 【補足】daemon の実際の通信形式では、スキル一覧は _meta.availableSkills に入れ子で入っている。
   it('reads nested availableSkills from the daemon wire shape', () => {
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
@@ -1695,6 +1706,7 @@ describe('updateConnectionFromDaemonEvent', () => {
     expect(next.skills).toEqual(['review']);
   });
 
+  // 【補足】入れ子とフラット（update 直下）の両方がある場合はフラット側を優先する。
   it('prefers flat availableSkills when both wire shapes are present', () => {
     const next = applyEvent(
       { status: 'connected', workspaceCwd: '/workspace' },
@@ -1720,6 +1732,8 @@ describe('updateConnectionFromDaemonEvent', () => {
     // The daemon snapshot is authoritative: a list that shrank to empty must
     // not leave the previous commands autocompleting. Keying on length would
     // preserve the stale entries.
+    // daemon のスナップショットが正（authoritative）である。一覧が空に縮んだ場合、以前のコマンドが補完候補に
+    // 残り続けてはならない。配列の長さで判定（空なら更新しない等）すると、古い項目が残ってしまう。
     const next = applyEvent(
       {
         status: 'connected',
@@ -1741,7 +1755,12 @@ describe('updateConnectionFromDaemonEvent', () => {
   });
 });
 
+// 【補足】Plan モード（エージェントがまず計画を立て、承認されるまで実行しないモード）の状態管理。
+// planExecutionMode は「計画を承認した後、どの承認モード（yolo = 確認なしで実行、auto-edit = 編集は自動承認 等）で
+// 実行するか」を表す。Plan モード中だけ意味を持つ値。
 describe('Plan connection state', () => {
+  // 【補足】承認モード変更イベント・セッションスナップショットのどちらでも、Plan に入ると currentMode と
+  // planExecutionMode を一緒に設定し、Plan から抜ける（yolo へ）と planExecutionMode を消す。
   it.each(['approval_mode_changed', 'session_snapshot'])(
     'maps workflow and execution permission together from %s',
     (type) => {
@@ -1773,6 +1792,8 @@ describe('Plan connection state', () => {
     },
   );
 
+  // 【補足】getPlanExecutionMode: セッション設定から実行モードを読むのは、現在のモードが 'plan' のときだけ。
+  // それ以外のモードでは _meta に値が残っていても undefined を返す。
   it('reads execution permission only while the context is in Plan', () => {
     const context = {
       v: 1 as const,
@@ -1791,6 +1812,8 @@ describe('Plan connection state', () => {
   });
 });
 
+// 【補足】バックグラウンド実行（バックグラウンドタスクの完了通知などをきっかけに、ユーザー操作なしで
+// エージェントが自動的にターンを開始する仕組み）の状態。backgroundTurn がある間、UI は「実行中」を表示する。
 describe('background execution state', () => {
   const backgroundTurn = {
     turnId: 'auto-1',
@@ -1798,6 +1821,9 @@ describe('background execution state', () => {
     kind: 'agent' as const,
     startedAt: 10,
   };
+  // 【補足】_meta.source が 'background_notification_turn_started' のイベントでだけ開始状態になる。
+  // 別のターン（promptId 'older-turn'）の完了イベントでは終了させず（状態は同一参照のまま）、
+  // 同じ turnId 'auto-1' の完了イベントで初めて backgroundTurn を消す。
   it('starts explicitly and ignores another execution terminal', () => {
     const started = applyEvent(
       { status: 'connected' },
@@ -1828,6 +1854,8 @@ describe('background execution state', () => {
         .backgroundTurn,
     ).toBeUndefined();
   });
+  // 【補足】source が 'background_notification_response'（永続化された応答メッセージ側のメタデータ）の場合は、
+  // backgroundTurn 情報を含んでいても「実行中」とは推定しない。履歴の再生で実行中表示が誤って出るのを防ぐ。
   it('does not infer running state from arbitrary persisted reply metadata', () => {
     expect(
       applyEvent(
@@ -1851,6 +1879,7 @@ describe('background execution state', () => {
   });
 });
 
+// 【補足】完了したバックグラウンドターンの開始イベントが、再生（replay）などで再び届いても実行中に戻さない。
 it('does not revive a completed background turn from its repeated start', () => {
   const backgroundTurn = {
     turnId: 'auto-1',
@@ -1879,7 +1908,12 @@ it('does not revive a completed background turn from its repeated start', () => 
   expect(replayed.backgroundTurn).toBeUndefined();
 });
 
+// 【補足】ワークフローモード設定（configOptions の 'workflow_mode'）の解釈。
+// requested = ユーザーが ON にしたか、available = その環境で利用可能か、effective = 実際に有効か（両方 true のとき）。
+// workflowModeStatus: 'ready'（正しく読めた）/ 'unknown'（データが不正・不明）/ 'unsupported'（daemon が項目を持たない）。
+// 不正なデータを「OFF」と表示すると、ユーザーは実際の状態を誤解するため、'unknown' として区別する。
 describe('Workflow mode configuration', () => {
+  // 【補足】ヘルパー: 正しい形のワークフローモード設定項目を作る。メタデータは 'qwen.workflowMode' キーに入る。
   const option = (requested: boolean, available = true) => ({
     id: 'workflow_mode',
     type: 'select',
@@ -1896,6 +1930,7 @@ describe('Workflow mode configuration', () => {
     [true, false],
     [true, true],
   ])(
+    // 【補足】4 通りの組み合わせすべてで、requested と available を独立に保持し、effective は両者の AND になる。
     'maps requested=%s independently of available=%s',
     (requested, available) => {
       expect(mapWorkflowMode([option(requested, available)])).toEqual({
@@ -1937,12 +1972,19 @@ describe('Workflow mode configuration', () => {
       },
     ],
   ])('does not advertise malformed %s as off', (_name, invalid) => {
+    // 【補足】メタデータ欠落、available が文字列、available: false なのに effective: true（矛盾）、
+    // currentValue が文字列でない、'off' の選択肢が無い、reason が文字列でない、のいずれも 'unknown' 扱い。
     expect(mapWorkflowMode([invalid])).toEqual({
       workflowModeStatus: 'unknown',
       workflowMode: undefined,
     });
   });
 
+  // 【補足】「不明」と「本当に無い」の区別:
+  //   - 項目が重複している、または configOptions 自体が undefined → 'unknown'（判断できない）
+  //   - applyConfigOptions(current, undefined): 情報が無いだけなので既存の workflowMode と context は保持し、状態だけ unknown
+  //   - applyConfigOptions(current, []): daemon が「設定項目は無い」と明示した（authoritative omission）ので
+  //     workflowMode を消して 'unsupported' にする
   it('distinguishes duplicate/unknown data from authoritative omission', () => {
     expect(
       mapWorkflowMode([option(true), option(false)]).workflowModeStatus,
@@ -1971,6 +2013,9 @@ describe('Workflow mode configuration', () => {
     });
   });
 
+  // 【補足】getConfigOptionsUpdate: 設定変更通知（config_option_update）は data.update で包まれた形でも、
+  // 包まれていない形でも読める。一方、session_snapshot のように configOptions を含まないイベントは
+  // 「設定項目が無くなった」と誤解せず undefined（更新なし）を返す。
   it.each([false, true])(
     'reads wrapped=%s config notifications without treating a synthetic snapshot as omission',
     (wrapped) => {

@@ -11,6 +11,10 @@ import {
   type SlashCommand,
 } from './types.js';
 
+// 【補足】このファイルの役割: `/settings`（別名 `/config`）コマンドの定義。
+// 設定の閲覧・編集ダイアログを開くよう { type: 'dialog', dialog: 'settings' } を返すだけ。
+// 実際の画面は SettingsDialog コンポーネント側が担当する。
+// isSafeConcurrent: true なので、モデルが応答をストリーミング中でも開ける。
 export const settingsCommand: SlashCommand = {
   name: 'settings',
   altNames: ['config'],

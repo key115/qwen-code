@@ -48,6 +48,13 @@
 //! アクセシビリティバスがない場合、エラーはログに記録して無視する。
 //! アクセシビリティの有効化に失敗してもデーモンの起動は妨げない。
 
+// 【補足】このファイルの役割: デーモン起動時に一度だけ D-Bus のセッションバスへ
+// 「支援技術（スクリーンリーダー等）が動いている」と通知し、Chromium/Electron/GTK/Qt アプリに
+// アクセシビリティツリーを公開させる。これがないと、エージェントから見て Electron アプリ
+// （VS Code、Slack 等）が「要素ゼロ」の空ウィンドウになり、ボタンを読むことも押すこともできない。
+// 呼び出し元: cua-driver-sdk/src/runtime.rs（ツールレジストリ構築時に ensure_chromium_accessibility_enabled()）。
+// 通知の強さはデスクトップ環境ごとに 3 段階（AdvertiseMode）で切り替え、副作用（Orca の自動起動や
+// 設定デーモンの暴走）を避ける。環境変数で上書き可能。
 use std::sync::Once;
 
 use anyhow::{anyhow, Context};
@@ -77,6 +84,10 @@ const SCREEN_READER_ENABLED_PROPERTY: &str = "ScreenReaderEnabled";
 /// GTK と Qt が AT-SPI ブリッジの読み込みを判断するために監視する、もう一方のプロパティ。
 const ACCESSIBILITY_IS_ENABLED_PROPERTY: &str = "IsEnabled";
 
+// 【補足】通知方針。
+// - All: ScreenReaderEnabled と IsEnabled の両方を true にする（Chromium まで確実に有効化）。
+// - IsEnabledOnly: IsEnabled だけ（GTK/Qt は有効になるが、Chromium は有効にならない場合がある）。
+// - None: 何も書き込まない。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AdvertiseMode {
     All,
@@ -94,6 +105,12 @@ enum AdvertiseMode {
 /// Chromium、Electron（AppImage を含む）、GTK、Qt が [`crate::atspi`] に
 /// アクセシビリティツリーを公開できるようにする。繰り返し呼んでも
 /// 何もせず、失敗時はログに記録して処理を続けるので、起動を妨げない。
+///
+/// 【補足】方針の決定に使う環境変数（優先順）:
+/// 1. `CUA_DRIVER_RS_DISABLE_A11Y_ADVERTISE` が存在すれば None（旧来の無効化スイッチ）。
+/// 2. `CUA_DRIVER_RS_A11Y_ADVERTISE_MODE` = all / is_enabled_only / none の明示指定。
+/// 3. それ以外はデスクトップ名（XDG_CURRENT_DESKTOP → XDG_SESSION_DESKTOP → DESKTOP_SESSION の順で最初にあるもの）から既定値を決める。
+/// `std::sync::Once` は「プロセス内で 1 回だけ実行」を保証するプリミティブ（Java の static 初期化子やダブルチェックロックの代わり）。
 pub fn ensure_chromium_accessibility_enabled() {
     static ADVERTISED: Once = Once::new();
     ADVERTISED.call_once(|| {
@@ -145,6 +162,9 @@ fn advertise_accessibility_to_session(mode: AdvertiseMode) -> anyhow::Result<()>
         .map_err(|_| anyhow!("accessibility-advertise thread panicked"))?
 }
 
+// 【補足】実際の D-Bus 操作。セッションバスに接続し、org.a11y.Bus の org.a11y.Status
+// インターフェースのプロキシ（リモートオブジェクトの代理）を作ってプロパティを書き込む。
+// `.await` は非同期処理の完了待ち（Java の CompletableFuture.get() に近いが、スレッドをブロックしない）。
 async fn advertise_accessibility(mode: AdvertiseMode) -> anyhow::Result<()> {
     let session_bus = zbus::Connection::session().await?;
     let status = zbus::Proxy::new(
@@ -173,6 +193,8 @@ async fn advertise_accessibility(mode: AdvertiseMode) -> anyhow::Result<()> {
     Ok(())
 }
 
+// 【補足】環境変数の値から方針を決める純粋関数（テストしやすいよう env の読み取りと分離）。
+// 未知の指定値は警告を出してデスクトップ既定にフォールバックする。
 fn advertise_mode_from(
     disabled: bool,
     configured: Option<&str>,
@@ -200,6 +222,9 @@ fn advertise_mode_from(
     }
 }
 
+// 【補足】デスクトップ名から既定の方針を決める。XDG_CURRENT_DESKTOP は "ubuntu:GNOME" のように
+// ':' 区切りで複数名を持つことがあるので分割して大文字小文字を無視して照合する。
+// Cinnamon の判定を最初に置き、"GNOME:X-Cinnamon" のような複合名でも安全側（None）が優先される。
 fn desktop_default_mode(desktop: Option<&str>) -> AdvertiseMode {
     let has_desktop = |candidate: &str| {
         desktop.is_some_and(|desktop| {
@@ -236,10 +261,12 @@ async fn is_flag_set(status: &zbus::Proxy<'_>, property: &str) -> bool {
     status.get_property::<bool>(property).await.unwrap_or(false)
 }
 
+// 【補足】方針決定（advertise_mode_from）だけをテストする。D-Bus には触れないのでどの環境でも実行できる。
 #[cfg(test)]
 mod tests {
     use super::{advertise_mode_from, AdvertiseMode};
 
+    // 【補足】GNOME では ScreenReaderEnabled を立てない（立てると Orca が勝手に起動して読み上げが始まるため）。
     #[test]
     fn gnome_default_does_not_claim_a_screen_reader() {
         assert_eq!(
@@ -248,6 +275,7 @@ mod tests {
         );
     }
 
+    // 【補足】COSMIC（Pop!_OS）も GNOME と同じ理由で IsEnabled のみ。"pop:COSMIC" の複合名も検証。
     #[test]
     fn cosmic_default_does_not_claim_a_screen_reader() {
         assert_eq!(
@@ -260,6 +288,7 @@ mod tests {
         );
     }
 
+    // 【補足】Cinnamon の各表記では一切書き込まない（設定デーモンの書き込みループ防止）。
     #[test]
     fn cinnamon_default_leaves_accessibility_status_untouched() {
         for desktop in ["Cinnamon", "X-Cinnamon", "LinuxMint:X-Cinnamon"] {
@@ -271,6 +300,7 @@ mod tests {
         }
     }
 
+    // 【補足】GNOME と Cinnamon が両方含まれる名前では Cinnamon の安全側が勝つこと。
     #[test]
     fn cinnamon_safety_wins_in_composite_desktop_names() {
         assert_eq!(
@@ -279,6 +309,7 @@ mod tests {
         );
     }
 
+    // 【補足】KDE など他の環境では従来どおり All（Chromium の互換性を優先）。
     #[test]
     fn non_gnome_default_preserves_chromium_compatibility() {
         assert_eq!(
@@ -287,6 +318,7 @@ mod tests {
         );
     }
 
+    // 【補足】明示指定はデスクトップ既定より優先されること。
     #[test]
     fn explicit_mode_overrides_desktop_default() {
         assert_eq!(
@@ -303,6 +335,7 @@ mod tests {
         );
     }
 
+    // 【補足】旧来の無効化スイッチは明示指定 all よりも優先されること（後方互換）。
     #[test]
     fn legacy_disable_wins_over_explicit_mode() {
         assert_eq!(

@@ -15,8 +15,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: Broker（Java）と Runtime（TypeScript）の間で共有している「契約ファイル」
+// （packages/cli/src/serve/contracts/ にある managed-runtime-attestation-v2 / managed-runtime-tool-v2 の
+// *.fixtures.json と *.schema.json）を Java 側から読み、その内容が Java 実装の前提と一致しているかを検証する
+// 適合性（conformance）テスト。
+// 契約ファイルは TypeScript 側のテストでも使われるため、どちらかの言語だけを変更して契約がずれると、
+// このテスト（またはTS 側のテスト）が失敗して気付ける仕組みになっている。
+// contractDirectory() は HttpRuntimeTransportTest など他のテストからも契約ファイルの場所を探すのに使われる（public）。
 public class ManagedRuntimeAttestationConformanceTest {
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON = new ObjectMapper();    // 【補足】契約ファイルのパス。static 初期化時にリポジトリ内を探索して決める（見つからなければクラス読み込み時に失敗）。
+
     private static final Path CONTRACT_DIR = findContractDirectory();
     private static final Path FIXTURES = CONTRACT_DIR.resolve(
             "managed-runtime-attestation-v2.fixtures.json");
@@ -27,6 +35,8 @@ public class ManagedRuntimeAttestationConformanceTest {
     private static final Path TOOL_SCHEMA = CONTRACT_DIR.resolve(
             "managed-runtime-tool-v2.schema.json");
 
+    // 【補足】attestation ルートの定義（POST /internal/managed-runtime/v2/attest、プロトコル版 2、要求・応答とも 16KiB 上限、
+    // Cache-Control: no-store）が Java 側の想定どおりであること。
     @Test
     void consumesTheSharedRouteAndLimitContract() throws IOException {
         JsonNode suite = read(FIXTURES);
@@ -43,6 +53,8 @@ public class ManagedRuntimeAttestationConformanceTest {
         assertEquals("no-store", route.required("cacheControl").textValue());
     }
 
+    // 【補足】attestation の全ケースについて、ID が重複していないこと、期待される分類が Java の
+    // HttpRuntimeTransport.classificationFor(状態コード) と一致すること、5 種類の分類がすべて網羅されていることを確認する。
     @Test
     void consumesEverySharedOutcomeClassification() throws IOException {
         JsonNode cases = read(FIXTURES).required("cases");
@@ -63,6 +75,8 @@ public class ManagedRuntimeAttestationConformanceTest {
                 classifications);
     }
 
+    // 【補足】attestation の要求・応答のフィールド集合を固定（pin）し、JSON Schema 側でも
+    // unevaluatedProperties=false（未定義のプロパティを許さない「閉じた」形）になっていることを確認する。
     @Test
     void pinsClosedRequestAndResponseShapes() throws IOException {
         JsonNode suite = read(FIXTURES);
@@ -85,6 +99,8 @@ public class ManagedRuntimeAttestationConformanceTest {
                 .required("unevaluatedProperties").booleanValue());
     }
 
+    // 【補足】ツール v2 の 4 ルート（execute / status / cancel / acknowledge）の定義: パス、プロトコル版、
+    // 要求上限（execute だけ 256KiB、他は 16KiB）、応答上限 1MiB、no-store。identity は token / leaseId / epoch の 3 つ。
     @Test
     void consumesTheSharedToolRouteContract() throws IOException {
         JsonNode suite = read(TOOL_FIXTURES);
@@ -112,6 +128,8 @@ public class ManagedRuntimeAttestationConformanceTest {
                 fieldNames(identity));
     }
 
+    // 【補足】ツール v2 の全ケースを走査し、ID の重複がないこと、分類が Java と一致すること、
+    // 「state が settled のときだけ result がある」という規則、状態・実行ステータス・分類の全種類が網羅されていることを確認する。
     @Test
     void consumesEveryToolOutcomeClassification() throws IOException {
         JsonNode suites = read(TOOL_FIXTURES).required("suites");
@@ -153,6 +171,9 @@ public class ManagedRuntimeAttestationConformanceTest {
                 "incompatible"), classifications);
     }
 
+    // 【補足】ツール v2 の要求本文（ルートごとのキー集合、reference は 4 キー）と応答本文
+    // （settled / unknown / error 付き / カーソルなし要求）のキー集合を固定し、
+    // JSON Schema の各定義が additionalProperties=false（閉じた形）であることを確認する。
     @Test
     void pinsClosedToolRequestAndResponseShapes() throws IOException {
         JsonNode suites = read(TOOL_FIXTURES).required("suites");
@@ -219,10 +240,13 @@ public class ManagedRuntimeAttestationConformanceTest {
         return JSON.readTree(path.toFile());
     }
 
+    // 【補足】他のテストクラス（HttpRuntimeTransportTest.setUp など）から契約ディレクトリを取得するための公開メソッド。
     public static Path contractDirectory() {
         return findContractDirectory();
     }
 
+    // 【補足】テスト実行時のカレントディレクトリ（Maven ではモジュールのディレクトリ）から最大 6 階層まで親をたどり、
+    // packages/cli/src/serve/contracts を探す。Java モジュールと TypeScript パッケージが同じリポジトリにある前提。
     private static Path findContractDirectory() {
         Path current = Path.of(System.getProperty("user.dir")).toAbsolutePath();
         for (int depth = 0; depth < 6 && current != null; depth++) {
@@ -255,6 +279,7 @@ public class ManagedRuntimeAttestationConformanceTest {
         throw new AssertionError("missing suite: " + route);
     }
 
+    // 【補足】JSON オブジェクトのキー名の集合を返す（キー集合の比較で「閉じた形」を検証するため）。
     private static Set<String> fieldNames(JsonNode value) {
         Set<String> names = new HashSet<>();
         for (Map.Entry<String, JsonNode> field : value.properties()) {
@@ -263,6 +288,8 @@ public class ManagedRuntimeAttestationConformanceTest {
         return names;
     }
 
+    // 【補足】フィクスチャに現れてよい状態コードだけを Java 実装の分類関数に通す。想定外の状態コードが
+    // フィクスチャに追加されたら、分類規則の見直しが必要なのでテストを失敗させる。
     private static String classify(int status) {
         return switch (status) {
             case 200, 401, 403, 400, 413, 409, 404, 405 ->

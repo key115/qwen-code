@@ -53,8 +53,21 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: HarnessCoordinator（control-plane/.../session/HarnessCoordinator.java）の
+// 「ランタイム準備（provisioning / warm）」段階の単体テスト。
+// ワークスペース付きセッションのターンは、Harness に接続（createOrLoad）してプロンプトを送る（submit）前に、
+// RuntimeWarmer.warm() でランタイム（作業環境）の起動完了を待つ（HarnessCoordinator.prepareRuntime()）。
+// ここで検証する主な性質:
+//   1. 準備が終わるまで接続・送信・ターン再試行をしない（順序の保証）
+//   2. 待機中の取り消し・リース喪失・タイムアウトで待ちを抜けても、共有の warm Future を cancel/変更しない
+//      （同じランタイムを待つ他のターンやセッション作成時の warm に影響させないため）
+//   3. 再試行可能なブローカー失敗は「ターン再試行」ではなく「準備の再試行」として扱う
+// テストは本物の仮想スレッドでコーディネーターを動かし、Fixture のモックで DB（store）と Harness を模擬する。
 class HarnessCoordinatorProvisioningTest {
     @Test
+    // 【補足】正常系: warm 完了までは接続も送信もせず、完了後に warm → createOrLoad → submit の順で 1 回だけ送り、
+    // ストリームの終端イベントで COMPLETED として記録されることを検証する。
+    // awaitPreparation() でコーディネーターが warm Future を待ち始めたのを確認してから、warming.complete() で完了させる。
     void preparationCompletesBeforeTheOriginalTurnLoadsAndSubmitsOnce() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false)) {
             fixture.start();
@@ -78,6 +91,9 @@ class HarnessCoordinatorProvisioningTest {
     }
 
     @Test
+    // 【補足】準備完了の公開イベント（environment.ready）の記録が終わる前に接続（load）しないことを検証する。
+    // appendPublicEventIfAbsent を CountDownLatch で一時停止させ、その間に load/送信が起きないことを確かめる。
+    // 利用者に「環境準備完了」が見える前にエージェントの出力が先行するのを防ぐ（イベント順序の保証）。
     void readinessPublicationCompletesBeforeLoad() throws Exception {
         CountDownLatch publishing = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -109,6 +125,8 @@ class HarnessCoordinatorProvisioningTest {
     }
 
     @Test
+    // 【補足】準備待ちの間にターンが CANCELLING になったら、送信前取り消し（cancelBeforeAdmission）で終わり、
+    // 共有の warm Future は cancel しないこと、warm が後から完了しても接続しないことを検証する。
     void cancellationWhilePreparingDoesNotCancelSharedWarmOrLoadAfterLateCompletion() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false)) {
             fixture.start();
@@ -125,6 +143,8 @@ class HarnessCoordinatorProvisioningTest {
     }
 
     @Test
+    // 【補足】再試行可能な失敗の後の待機（バックオフ: retryDelay=4 秒）中に取り消されたら、
+    // 2 回目の warm を開始せずに終わることを検証する。findTurn の 2 回目の読み取りをバックオフ突入の合図にしている。
     void cancellationDuringRetryBackoffDoesNotStartAnotherWarm() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false, Duration.ofSeconds(4))) {
             fixture.warming.completeExceptionally(new RuntimeBrokerException(503,
@@ -151,6 +171,8 @@ class HarnessCoordinatorProvisioningTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"CANCELLED", "COMPLETED", "missing"})
+    // 【補足】準備中に別の経路でターンが確定（CANCELLED / COMPLETED）または削除された場合、
+    // warm 完了後も接続せず、失敗も記録しないことを検証する（@ValueSource で 3 パターンを繰り返す）。
     void aTurnSettledElsewhereDoesNotLoadAfterPreparation(String status) throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false)) {
             fixture.start();
@@ -165,6 +187,8 @@ class HarnessCoordinatorProvisioningTest {
     }
 
     @Test
+    // 【補足】準備のタイムアウト（ここでは 30ms）で runtime_preparation_timeout として失敗するが、
+    // 共有の warm Future は完了も cancel もさせないことを検証する。
     void preparationTimeoutDoesNotMutateTheSharedWarmFuture() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofMillis(30), false)) {
             fixture.start();
@@ -179,6 +203,9 @@ class HarnessCoordinatorProvisioningTest {
     }
 
     @Test
+    // 【補足】ディスパッチのリース（処理権）更新に失敗したら接続・送信をせずに抜けることを検証する。
+    // shortLease=true でリースを 100ms・更新間隔 20ms にし、leaseOwned=false で renewTurn を失敗させる。
+    // 失敗も記録しない（処理権は別のサーバーに移っており、そちらが続きを担うため）。
     void aLostDispatchLeasePreventsLoadWithoutCancellingSharedWarm() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), true)) {
             fixture.start();
@@ -196,6 +223,8 @@ class HarnessCoordinatorProvisioningTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    // 【補足】DB 上のターン行でリース所有者が変わった、またはリース期限が切れた場合も、warm の完了を待たずに
+    // 抜けることを検証する（prepareRuntime() のループが毎回ターン行を読み直して確認している）。
     void aChangedOrExpiredDispatchLeaseStopsTheWaitBeforeWarmCompletes(boolean expired) throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false)) {
             fixture.start();
@@ -216,6 +245,9 @@ class HarnessCoordinatorProvisioningTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    // 【補足】再試行不可能な準備失敗はターンを失敗で終えることを検証する。
+    //   - ブローカーの失敗（CompletionException に包まれていても中身を取り出す）→ そのコード runtime_broker_provision_failed
+    //   - それ以外の想定外の例外 → runtime_warm_failed
     void preparationFailureTerminatesBeforeLoad(boolean brokerFailure) throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false)) {
             fixture.warming.completeExceptionally(brokerFailure
@@ -232,6 +264,9 @@ class HarnessCoordinatorProvisioningTest {
     }
 
     @Test
+    // 【補足】再試行可能なブローカー失敗（1 回目の warm が 503 retryable）なら warm だけやり直し、
+    // ターンの再試行回数（retryCount）を増やさずに送信まで進むことを検証する。
+    // ターン再試行には上限があるため、一時的な準備失敗でそれを消費しないようにしている。
     void retryableBrokerFailureRetriesPreparationThenSubmitsWithoutATurnRetry() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false)) {
             when(fixture.warmer.warm("session")).thenReturn(CompletableFuture.failedFuture(
@@ -251,6 +286,8 @@ class HarnessCoordinatorProvisioningTest {
     }
 
     @Test
+    // 【補足】再試行可能な失敗が続いても、全体で 1 つの準備タイムアウトを共有し、時間切れで止まることを検証する。
+    // 再試行ごとにタイムアウトをリセットすると、永遠に待ち続けてしまうため。
     void repeatedRetryableBrokerFailuresShareOnePreparationTimeout() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofMillis(30), false)) {
             fixture.warming.completeExceptionally(new RuntimeBrokerException(503,
@@ -265,6 +302,7 @@ class HarnessCoordinatorProvisioningTest {
     }
 
     @Test
+    // 【補足】RuntimeWarmer が無効なら warm を呼ばずに即座に接続・送信することを検証する。
     void disabledWarmerLoadsImmediately() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false)) {
             when(fixture.warmer.isEnabled()).thenReturn(false);
@@ -279,6 +317,7 @@ class HarnessCoordinatorProvisioningTest {
     }
 
     @Test
+    // 【補足】ワークスペースに紐づかないテキストのみのセッションは、warm を開始はするが完了を待たずに送信することを検証する。
     void unboundTextSessionsDoNotWaitForOptionalWarm() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false)) {
             fixture.session = new SessionRecord("tenant", "session", "qwen-code", null,
@@ -295,6 +334,8 @@ class HarnessCoordinatorProvisioningTest {
     }
 
     @Test
+    // 【補足】すでに送信済み（submitted=true, epoch あり）のターンは、warm の完了を待たずに
+    // recoverManagedRuntime() で復旧し、再送信（submit）はしないことを検証する。
     void submittedTurnsRecoverWithoutWaitingForOptionalWarm() throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false)) {
             fixture.current = turn(0, true, "RUNNING", "epoch");
@@ -312,6 +353,10 @@ class HarnessCoordinatorProvisioningTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    // 【補足】準備完了後の接続（load）がワークスペース利用不可で拒否された場合、通常のターン再試行予算
+    // （maxPreAdmissionRetries=2）を消費し、3 回目で失敗確定することを検証する。
+    // legacy=true は旧形式の HTTP 409 拒否、false は新形式の HarnessSessionRefusedFailure（503）。
+    // budgetExemptFailures（予算に数えない失敗）が 0 のままであること、つまり準備の特例扱いにならないことも確かめる。
     void aLoadRefusalAfterPreparationStillMeetsTheOriginalBudget(boolean legacy) throws Exception {
         try (Fixture fixture = new Fixture(Duration.ofSeconds(5), false)) {
             fixture.warming.complete(null);
@@ -332,6 +377,7 @@ class HarnessCoordinatorProvisioningTest {
         }
     }
 
+    // 【補足】ワークスペース（ContextBinding）付きのセッションを作る。bootId を渡すと接続済み（epoch あり）の状態になる。
     private static SessionRecord workspaceSession(String bootId) {
         return new SessionRecord("tenant", "session", "qwen-code", null, null, "ACTIVE", bootId, bootId == null ? null : "epoch",
                 0, 0, 0, 1, 1, null, 1,
@@ -339,6 +385,7 @@ class HarnessCoordinatorProvisioningTest {
                 "yolo", "hosted-workspace-files/1");
     }
 
+    // 【補足】失敗回数・送信済みフラグ・状態・epoch を指定してターン行を作るヘルパー。
     private static TurnRecord turn(int failures, boolean submitted, String status, String epoch) {
         return new TurnRecord("tenant", "session", "turn", "prompt",
                 List.of(Map.of("type", "text", "text", "hello")), "sha256:" + "a".repeat(64),
@@ -346,6 +393,13 @@ class HarnessCoordinatorProvisioningTest {
                 null, null, null, 1, 1, null, 1);
     }
 
+    // 【補足】テスト用の組み立て一式。主なモックの意図:
+    //   - executor.execute: 仮想スレッドで実行しつつ、最初のタスクを drive に保存して join() で完了を待てるようにする
+    //   - store.claimTurn / findTurn / renewTurn: 可変フィールド current・currentOwner・leaseUntil・leaseOwned を返し、
+    //     テスト途中で状態（取り消し・リース喪失など）を差し替えられるようにする
+    //   - store.scheduleTurnRetry / failTurn: 再試行回数の加算と失敗コード（failureCode）の記録を模擬する
+    //   - harness.createOrLoad / submit / stream: 接続（refusal が設定されていれば例外）、受付、終端イベント 1 件のストリーム
+    // volatile は複数スレッド間で値の更新を即座に見せるための Java の修飾子。
     private static final class Fixture implements AutoCloseable {
         private final AgentStateStore store = mock(AgentStateStore.class);
         private final HarnessConnector harness = mock(HarnessConnector.class);
@@ -476,6 +530,9 @@ class HarnessCoordinatorProvisioningTest {
         }
     }
 
+    // 【補足】get(timeout) が呼ばれた（＝コーディネーターが準備の待機に入った）ことを awaited ラッチで知らせる CompletableFuture。
+    // newIncompleteFuture() を上書きし、whenComplete() などで派生した Future も同じラッチを共有させている
+    // （HarnessCoordinator.warmRuntime() は派生 Future を返すため、これが無いと待機開始を検知できない）。
     private static final class WarmFuture<T> extends CompletableFuture<T> {
         private final CountDownLatch awaited;
 
@@ -499,6 +556,7 @@ class HarnessCoordinatorProvisioningTest {
         }
     }
 
+    // 【補足】turn_complete（stopReason=end_turn）を 1 件だけ返して終わる偽のイベントストリーム。
     private static SourceStream terminalStream() {
         return new SourceStream() {
             private boolean emitted;

@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// read-file.ts の ReadFileTool（LLM がファイルを読むための read_file ツール）を検証するテスト。
+// テキスト・画像・PDF・音声・動画・Jupyter ノートブック・SVG などファイル種別ごとの出力形式、
+// offset/limit/pages によるページング、メディアのサイズ上限、FileReadCache（読了記録。edit/write 系ツールが
+// 「事前に全文を読んだか」を確認するのに使う）との連携、権限・ワークスペース境界、ビジョンブリッジ
+// （画像非対応モデル向けに画像を文字説明へ変換する仕組み）などを、一時ディレクトリの実ファイルで確認する。
+// PDF の解析・レンダリングとビジョンブリッジは外部コマンド・モデル呼び出しを伴うためモックしている。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { ReadFileToolParams } from './read-file.js';
 import { ReadFileTool } from './read-file.js';
@@ -30,11 +37,15 @@ import type { VisionBridgeNoticeDisplay } from '../services/visionBridge/vision-
 import { normalizeParts } from '../services/visionBridge/image-part-utils.js';
 import { createHash } from 'node:crypto';
 
+// 【補足】vi.hoisted() で作ったモックは、巻き上げられる vi.mock() のファクトリーから参照できる。
+// ビジョンブリッジ（画像→テキスト変換）を実行するか・実行結果をテストごとに制御するためのもの。
 const visionBridgeMocks = vi.hoisted(() => ({
   runVisionBridge: vi.fn(),
   shouldRunVisionBridge: vi.fn(),
 }));
 
+// 【補足】PDF 処理（pdftotext によるテキスト抽出・ページ数取得・画像へのレンダリング）のモック。
+// 実際の外部コマンドに依存せず、成功/失敗を自由に切り替えるため。
 const pdfMocks = vi.hoisted(() => ({
   extractPDFText: vi.fn(),
   getPDFPageCount: vi.fn(),
@@ -42,10 +53,12 @@ const pdfMocks = vi.hoisted(() => ({
   renderPDFPagesToImages: vi.fn(),
 }));
 
+// 【補足】テレメトリーのログ出力は無効化する。
 vi.mock('../telemetry/loggers.js', () => ({
   logFileOperation: vi.fn(),
 }));
 
+// 【補足】本物のモジュールをベースに、runVisionBridge / shouldRunVisionBridge だけを差し替える（部分モック）。
 vi.mock(
   '../services/visionBridge/vision-bridge-service.js',
   async (importOriginal) => {
@@ -72,12 +85,15 @@ vi.mock('../utils/pdf.js', async (importOriginal) => {
   };
 });
 
+// 【補足】よく使う定数: ページング指定なしの状態、全メディア種別（画像・PDF・音声・動画）に対応したモデルの入力モダリティ。
 const nullPagination = { offset: null, limit: null, pages: null };
 const allModalities = { image: true, pdf: true, audio: true, video: true };
 
+// 【補足】「line 1\nline 2\n…」のような行番号付きテキストを作るヘルパー。Array.from({ length }) で長さ N の配列を作る定番の書き方。
 const numberedLines = (count: number, prefix = 'line') =>
   Array.from({ length: count }, (_, i) => `${prefix} ${i + 1}`).join('\n');
 
+// 【補足】Jupyter ノートブックのコードセル（出力付き）と、ノートブック全体の JSON 文字列を作るヘルパー。
 const codeCell = (source: string, count: number, output: string) => ({
   cell_type: 'code',
   source: [source],
@@ -94,6 +110,11 @@ describe('ReadFileTool', () => {
   let fileReadCache: FileReadCache;
   const abortSignal = new AbortController().signal;
 
+  // 日本語
+  // 意図的に getEffectiveInputModalities・getPlansDir・storage.getWorkflowRunsDir を持たせていない。
+  // これらが無い Config で作ると、オプショナル呼び出し（`?.()`）のフォールバック経路を通る。
+  // スイート本体の Config（beforeEach で作るもの）はこの 3 つをすべて追加する。
+  // 【補足】overrides / storage でメソッドを上書き・追加できる。Config は部分的なスタブを `as unknown as Config` で型変換している。
   // Deliberately has no getEffectiveInputModalities, getPlansDir or
   // storage.getWorkflowRunsDir: configs built without them exercise the
   // optional-call fallbacks. The suite's main config adds all three.
@@ -122,14 +143,17 @@ describe('ReadFileTool', () => {
     } as unknown as Config;
   }
 
+  // 【補足】メディア（画像など）を一切扱えないモデルを表す上書き設定。
   const noMediaModalities = {
     getContentGeneratorConfig: () => ({ modalities: {} }),
   };
 
+  // （訳）相対パスは一時ルートからの相対として解決し、絶対パスはそのまま使う。
   // Relative paths resolve against the temp root; absolute ones pass through.
   const inRoot = (file: string) =>
     path.isAbsolute(file) ? file : path.join(tempRootDir, file);
 
+  // 【補足】ファイルを（必要なら親ディレクトリも作って）書き出し、絶対パスを返すヘルパー。
   async function put(file: string, content: string | Buffer): Promise<string> {
     const filePath = inRoot(file);
     await fsp.mkdir(path.dirname(filePath), { recursive: true });
@@ -137,6 +161,7 @@ describe('ReadFileTool', () => {
     return filePath;
   }
 
+  // 【補足】画像処理ライブラリ sharp で、指定サイズの単色 PNG を生成するヘルパー。
   async function putPng(file: string, width: number, height: number) {
     const filePath = inRoot(file);
     await sharp({
@@ -147,6 +172,7 @@ describe('ReadFileTool', () => {
     return filePath;
   }
 
+  // （訳）Read をビルドして実行までを一度に行う。引数が文字列なら file_path とみなす。
   // Builds + executes a Read in one shot; a bare string is the file_path.
   async function read(
     params: string | ReadFileToolParams,
@@ -157,6 +183,7 @@ describe('ReadFileTool', () => {
     return toolOverride.build(p).execute(signal);
   }
 
+  // 【補足】FileReadCache に「最新（fresh）」の読了記録があることを確認し、その記録（entry）を返すヘルパー。
   function cachedEntry(filePath: string) {
     const status = fileReadCache.check(fs.statSync(filePath));
     expect(status.state).toBe('fresh');
@@ -164,6 +191,8 @@ describe('ReadFileTool', () => {
     return status.entry;
   }
 
+  // 【補足】各テストの前に、モックを既定状態（ビジョンブリッジは実行しない、PDF はテキスト層なし・31 ページ・レンダリング不可）に戻し、
+  // 一時ディレクトリと新しい FileReadCache、全モダリティ対応の Config でツールを作り直す。
   beforeEach(async () => {
     visionBridgeMocks.runVisionBridge.mockReset();
     visionBridgeMocks.shouldRunVisionBridge.mockReset().mockReturnValue(false);
@@ -195,11 +224,15 @@ describe('ReadFileTool', () => {
     );
   });
 
+  // 【補足】vi.stubEnv で差し替えた環境変数を戻し、一時ディレクトリを削除する。
   afterEach(async () => {
     vi.unstubAllEnvs();
     await fsp.rm(tempRootDir, { recursive: true, force: true });
   });
 
+  // 【補足】信頼された設定から渡されるメディアのサイズ上限（コンストラクター第 2 引数）を検証するグループ。
+  // maxInlineMediaBase64Bytes = 1 つのメディアの base64 文字数の上限、maxMediaResultBytes = ツール結果全体（JSON）のバイト数の上限。
+  // 巨大な画像・PDF をそのまま LLM リクエストに載せてしまうのを防ぐための仕組み。
   describe('trusted media limits', () => {
     const limits = {
       maxInlineMediaBase64Bytes: 768 * 1024,
@@ -211,6 +244,10 @@ describe('ReadFileTool', () => {
         limits,
       );
 
+    // 【補足】ファイルディスクリプター経由で読む経路（読み取り中にファイルが差し替えられても、開いたハンドルの内容を使う）でも
+    // 上限が効くことを確認する。base64 は 3 バイト→4 文字なので、(上限/4)*3 バイトがちょうど上限。extra=1 なら 1 バイト超過。
+    // withReadFile を差し替えて、ハンドル取得後にファイルを rename・置換し、超過時はハンドルを読みにすら行かないこと、
+    // 最後にハンドルが閉じられている（EBADF）ことも確認する。Linux/macOS 限定。
     it.skipIf(!['linux', 'darwin'].includes(process.platform)).each([0, 1])(
       'applies the media ceiling to the borrowed PDF extent with %i extra bytes',
       async (extra) => {
@@ -257,6 +294,8 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】ネイティブ PDF（テキスト化せずそのまま渡す）でも、上限ちょうどは受け入れて内容が一致し（SHA-256 で比較）、
+    // 1 バイト追加すると FILE_TOO_LARGE で拒否されることを確認する。上限を渡さない既定設定なら同じファイルが読めることも確認する。
     it('accepts native PDF bytes at the exact base64 ceiling and refuses one decoded byte over', async () => {
       const bytes = Buffer.alloc((limits.maxInlineMediaBase64Bytes / 4) * 3);
       bytes.write('%PDF-1.7');
@@ -286,6 +325,7 @@ describe('ReadFileTool', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】音声ファイルにはツール単位の合計上限（maxMediaResultBytes）が適用されることを確認する。
     it('applies the tool-level aggregate limit to audio from a trusted config', async () => {
       const file = await put('clip.mp3', Buffer.alloc(589825));
       const result = await read(
@@ -296,6 +336,9 @@ describe('ReadFileTool', () => {
       expect(result.llmContent).toContain('inline media result byte limit');
     });
 
+    // 【補足】結果のサイズは「JSON にしたときの UTF-8 バイト数」で測ることを確認する。
+    // エスケープ（\"）やマルチバイト文字（ファイル名「文档」）があると文字数とバイト数がずれるので、
+    // ちょうどのバイト数なら成功、1 バイト少ない上限なら拒否になることで境界を厳密に確かめている。
     it('measures complete JSON UTF-8 bytes, including escaped and multibyte metadata', async () => {
       const file = await put('文档.pdf', '%PDF-1.7');
       pdfMocks.getPDFPageCount.mockResolvedValue(2);
@@ -329,6 +372,8 @@ describe('ReadFileTool', () => {
       expect(JSON.stringify(refused)).not.toContain('inlineData');
     });
 
+    // 【補足】各画像形式について、実際の画像バイトが届くこと（GIF はそのまま、他は必要なら再エンコード後もサイズが正しい）と、
+    // 上限を 1 文字下回る設定では拒否されることを確認する。
     it.each(['png', 'jpeg', 'webp', 'gif'] as const)(
       'delivers actual %s bytes and refuses an oversized rendered/raw result',
       async (format) => {
@@ -361,6 +406,7 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】テキスト・SVG・ノートブック・テキスト抽出された PDF はメディアではないので、メディア上限（1 バイト）が適用されないことを確認する。
     it.each(['text.txt', 'shape.svg', 'cells.ipynb', 'text.pdf'])(
       'does not apply media-result limits to %s',
       async (name) => {
@@ -388,6 +434,8 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】ページ指定（1-10）が文書の範囲を超えた場合: ページ数が分かれば実際にレンダリングできた範囲を伝え、
+    // ページ数が不明（null）ならエラーにすることを確認する。
     it.each([2, null])(
       'handles a rendered range beyond the document with page count %s',
       async (pageCount) => {
@@ -419,6 +467,7 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】要求したページ範囲がすべてレンダリングできたときは、ページ数の問い合わせも「省略しました」の注記も不要であることを確認する（無駄な処理をしない）。
     it('does not probe the page count or add a notice for a complete range', async () => {
       const file = await put('scan.pdf', '%PDF-1.7');
       pdfMocks.renderPDFPagesToImages.mockResolvedValue({
@@ -441,6 +490,12 @@ describe('ReadFileTool', () => {
       expect(pdfMocks.getPDFPageCount).not.toHaveBeenCalled();
     });
 
+    // 【補足】サイズ上限でページが途中までしかレンダリングできなかった場合の扱いを確認する:
+    // 1. ページ未指定（暗黙の全体）なら、先頭から入った分だけ返し「後のページは省略」と通知する
+    // 2. ページを明示指定（1-2）して収まらなければ FILE_TOO_LARGE で拒否する
+    // 3. 上限ではなく単に枚数が足りない（bytesTruncated: false）なら READ_CONTENT_FAILURE
+    // 4. 1 ページ目からして大きすぎる（tooLarge）なら FILE_TOO_LARGE とそのメッセージ
+    // Linux/macOS ではパスではなく read 関数を持つソース（開いたファイルハンドル）がレンダラーに渡る。
     it('rejects an explicit incomplete rendered range but announces an implicit whole-page prefix', async () => {
       const file = await put('scan.pdf', '%PDF-1.7');
       pdfMocks.getPDFPageCount.mockResolvedValue(2);
@@ -491,6 +546,8 @@ describe('ReadFileTool', () => {
       expect(tooLarge.llmContent).toBe('first page too large');
     });
 
+    // 【補足】PDF 処理の各段階（ページ数取得・テキスト抽出・レンダリング）で中断された場合、
+    // 次のフォールバック処理に進まず中断エラーを伝えることを確認する（キャンセル後に重い処理を続けないため）。
     it.each(['page-count', 'text', 'render'])(
       'propagates abort after %s without another fallback',
       async (stage) => {
@@ -537,7 +594,12 @@ describe('ReadFileTool', () => {
     );
   });
 
+  // 【補足】build/execute 時のファイル読み取りの一貫性を検証するグループ。
+  // 主に「パスで開いたファイルハンドル（ディスクリプター）を最後まで使い、途中でパスの中身が差し替えられても
+  // 最初に開いたファイルを読む」こと（TOCTOU: 確認と使用の間の競合への対策）と、FileReadCache の読了記録の整合性を確認する。
   describe('build', () => {
+    // 【補足】各種別（テキスト・SVG・ノートブック・PDF・音声・動画）で、読み取り中にパスを別ファイルへ差し替えても
+    // 元のファイル（ORIGINAL）の内容が返り、借りたハンドルは最後に閉じられる（EBADF）ことを確認する。
     it.skipIf(!['linux', 'darwin'].includes(process.platform)).each([
       ['source.txt', 'ORIGINAL', 'REPLACEMENT', 'ORIGINAL'],
       [
@@ -609,6 +671,7 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】PNG の概要レンダリング（縮小画像の生成）も、差し替え後の 3x2 ではなく元の 11x7 の画像を使うことを確認する。
     it.skipIf(!['linux', 'darwin'].includes(process.platform))(
       'uses the original PNG for the actual overview renderer',
       async () => {
@@ -654,6 +717,7 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】Omni モード（メディアをパス名で渡す配信方式）でも、ファイル読み取りは必ず withReadFile（読み取りの入口）を通ることを確認する。
     it('enters the installed producer even when Omni selects pathname delivery', async () => {
       const filePath = path.join(tempRootDir, 'omni.txt');
       await fsp.writeFile(filePath, 'ordinary text');
@@ -675,6 +739,8 @@ describe('ReadFileTool', () => {
       expect(result.llmContent).toBe('ordinary text');
     });
 
+    // 【補足】読み取り結果を返す前に失敗・遅延キャンセルが起きたら、いったん記録した読了記録を無効化（unknown）することを確認する。
+    // 結果がモデルに届いていないのに「読了済み」が残ると、edit ツールが未読のファイルを編集できてしまうため。
     it
       .skipIf(!['linux', 'darwin'].includes(process.platform))
       .each(['owner failure', 'late cancellation'])(
@@ -718,6 +784,11 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】FileReadCache.clear()（履歴の全消去。世代番号が進む）より前に始まった古い読み取りが後から完了・失敗しても、
+    // クリア後に新しく確立した読了記録（後継の権限）を上書き・無効化しないことを確認する。
+    // 手順: 1) 古い読み取りを read の途中で一時停止 → 2) clear() → 3) 新しい読み取りで fresh を確立 →
+    // 4) 古い読み取りを再開して完了/失敗させる → 5) 新しい記録が変わっていないことを確認。
+    // entered / release は Promise の resolve 関数を外に取り出して、テストから任意のタイミングで進めるための仕掛け。
     it.skipIf(!['linux', 'darwin'].includes(process.platform)).each([
       ['other file', false],
       ['same file', false],
@@ -785,6 +856,8 @@ describe('ReadFileTool', () => {
           makeConfig({ getFileSystemService: () => service }),
         );
         const writes = vi.spyOn(fileReadCache, 'recordRead');
+        // （訳）意図的に失敗させる読み取りが確定する前に、reject を受け取るハンドラーを付けておく。
+        // 【補足】先に .then(成功, 失敗) を付けないと、未処理の Promise reject として vitest がエラー扱いにしてしまう。
         // Attach the rejection observer before any intentionally failing owner settles.
         const old = read(oldPath, boundTool).then(
           (result) => ({ result, error: undefined }),
@@ -815,6 +888,7 @@ describe('ReadFileTool', () => {
           const settled = await old;
           if (ownerFailure) expect(settled.error).toBe(failure);
           else expect(settled.result?.error).toBeUndefined();
+          // （訳）遅れて来た記録も、遅れて来たエラー時の後始末も、後継の読了記録を変えてはならない。
           // Neither late recording nor late error cleanup may alter successor authority.
           expect(writes).toHaveBeenCalledTimes(1);
           expect(fileReadCache.check(await fsp.stat(healthyPath))).toEqual({
@@ -833,6 +907,8 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】上と似たケースで、古い読み取りが「記録まで済ませた後」に失敗した場合でも、クリア後の同じファイルの健全な読了記録を
+    // 無効化（invalidate）しないことを確認する。
     it('does not invalidate a healthy same-file read when an old recorded owner fails after history clear', async () => {
       const filePath = await put(
         'recorded-before-clear.txt',
@@ -860,6 +936,7 @@ describe('ReadFileTool', () => {
         first = false;
         const result = await producer(request, operation);
         if (isOld) {
+          // （訳）この時点で、実際の Read 処理は既に recordedStats を設定している。
           // The real Read operation has already assigned recordedStats here.
           expect(fileReadCache.check(await fsp.stat(filePath)).state).toBe(
             'fresh',
@@ -909,6 +986,7 @@ describe('ReadFileTool', () => {
       }
     });
 
+    // 【補足】全文を読んだ記録がある状態で、後の部分読み取りが記録前に失敗しても、以前の「全文読了」記録は消さないことを確認する。
     it.skipIf(!['linux', 'darwin'].includes(process.platform))(
       'keeps a prior full read when a later read fails before recording',
       async () => {
@@ -939,6 +1017,8 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】ここから 3 件は、ツール説明文（モデルに見せる description）が、現在のモデルが対応するモダリティ（音声・動画など）に
+    // 応じて変わることを確認する。非対応モデルに「動画を読める」と約束すると、モデルが無駄な呼び出しをしてしまうため。
     it('advertises audio and video support to the model', () => {
       expect(tool.description).toContain('audio, video');
       expect(tool.description).toContain(
@@ -947,6 +1027,7 @@ describe('ReadFileTool', () => {
     });
 
     it('recomputes the schema description from live modalities', () => {
+      // （訳）モデルが実際に受け取る宣言は `schema` から来ており、これは読むたびに再計算される。そのため現在のモデルのモダリティを反映する。
       // The declaration the model actually receives comes from `schema`, which
       // is recomputed on read — so it reflects the current model's modalities.
       expect(tool.schema.description).toContain('audio, video');
@@ -968,6 +1049,7 @@ describe('ReadFileTool', () => {
       }
     });
 
+    // 【補足】有効なパスなら invocation が作られることを確認する（ワークスペース内・プロジェクトの一時ディレクトリ・OS の一時ディレクトリ）。
     it.each([
       [
         'should return an invocation for valid params (absolute path within root)',
@@ -986,6 +1068,8 @@ describe('ReadFileTool', () => {
       expect(typeof result).not.toBe('string');
     });
 
+    // 【補足】ワークスペース外のパスも build 自体は通る（外部パス対応。可否は後の権限判定で 'ask' になる）こと、offset 0 も許可されることを確認する。
+    // `it.each<[string, Partial<ReadFileToolParams>]>` はジェネリクスで各行の型を指定している。Partial<T> は T の全プロパティを省略可能にした型。
     it.each<[string, Partial<ReadFileToolParams>]>([
       [
         'should allow path outside root (external path support)',
@@ -1002,6 +1086,8 @@ describe('ReadFileTool', () => {
       ).toBeDefined();
     });
 
+    // 【補足】不正なパラメータ（相対パス、空パス、負・小数の offset、0 以下・小数の limit）で build が例外を投げることを確認する。
+    // 'params/... must be integer' は JSON スキーマ検証（integer 型）からのメッセージ。
     it.each<[string, Partial<ReadFileToolParams>, string | RegExp]>([
       [
         'should throw error if file path is relative',
@@ -1049,6 +1135,7 @@ describe('ReadFileTool', () => {
       ).toThrow(error);
     });
 
+    // 【補足】LLM が `my\ file.txt` のようにシェル用にエスケープしたパスを渡しても、空白入りの実パスに戻すことを確認する。
     it.skipIf(process.platform === 'win32')(
       'should unescape shell-escaped spaces in file_path',
       () => {
@@ -1058,6 +1145,9 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】.ipynb ではページング指定（offset/limit/pages）が使えないので、検証エラーに「これで再試行して」という
+    // JSON（全部 null）を含め、それをそのまま build できることを確認する。モデルが自力でリカバリーできるようにするため。
+    // %j は値を JSON 形式でテスト名に埋め込む書式。
     it.each([
       { offset: 0 },
       { offset: -1 },
@@ -1082,6 +1172,7 @@ describe('ReadFileTool', () => {
       expect(() => tool.build(retry)).not.toThrow();
     });
 
+    // 【補足】ノートブックで null が指定されたページングは undefined に正規化され、指定なしと同じに扱われることを確認する。
     it.each([
       { offset: null },
       { limit: null },
@@ -1101,6 +1192,8 @@ describe('ReadFileTool', () => {
       ]);
     });
 
+    // 【補足】strict モード（全プロパティ必須・追加プロパティ禁止）のスキーマでも、null のページングを受け入れることを確認する。
+    // 一部の LLM プロバイダーの strict な関数呼び出しでは「省略」ができず null を送ってくるため。
     it('accepts null pagination when strict mode requires every property', () => {
       const schema = {
         ...(tool.schema.parametersJsonSchema as Record<string, unknown>),
@@ -1113,6 +1206,7 @@ describe('ReadFileTool', () => {
       expect(validate(null)).not.toBeNull();
     });
 
+    // 【補足】ノートブックでは空文字・空白だけの pages は許可する（指定なしとみなす）。
     it.each(['', '   '])('allows empty notebook pages (%j)', (pages) => {
       expect(() =>
         tool.build({ file_path: inRoot('test.ipynb'), pages }),
@@ -1120,6 +1214,8 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】既定の権限判定: ワークスペース内や Qwen 管理下の特定ディレクトリ（一時ディレクトリ・拡張機能・プラン・サブエージェントの記録）は 'allow'、
+  // それ以外（ワークスペース外、~/.qwen/settings.json、OS の一時ディレクトリ直下）は 'ask' になることを確認する。
   describe('getDefaultPermission', () => {
     it.each([
       ['should return allow for paths within workspace', 'test.txt', 'allow'],
@@ -1169,6 +1265,7 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】ツール呼び出しの表示用説明が、ワークスペースからの正規化された相対パスになることを確認する。
   describe('getDescription', () => {
     it.each([
       [
@@ -1189,7 +1286,10 @@ describe('ReadFileTool', () => {
     });
   });
 
+  // 【補足】execute()（実際の読み取り）を検証するグループ。エラーの種類と表示文言、テキスト・画像・PDF などの出力形式、
+  // キャンセル時の振る舞いと読了記録を確認する。
   describe('execute', () => {
+    // 【補足】toEqual で結果オブジェクト全体を比較し、モデル向け（llmContent）・ユーザー向け（returnDisplay）・エラー種別がすべて期待どおりか確認する。
     it('should return error if file does not exist', async () => {
       const filePath = inRoot('nonexistent.txt');
       expect(await read(filePath)).toEqual({
@@ -1218,6 +1318,7 @@ describe('ReadFileTool', () => {
         const fileContent = 'Content with spaces in filename.';
         await put('my spaced read.txt', fileContent);
 
+        // （訳）エスケープしたパスを渡す（LLM が @ 補完の結果からそのように渡すことがある）。
         // Pass an ESCAPED path (as the LLM might from at-completion)
         expect(await read(inRoot('my\\ spaced\\ read.txt'))).toEqual({
           llmContent: fileContent,
@@ -1240,6 +1341,7 @@ describe('ReadFileTool', () => {
       });
     });
 
+    // 【補足】10MB を超えるテキストでも失敗せず、切り詰めて読めることを確認する（1 行しかないので「少なくとも 1 行」と表示）。
     it('should read and truncate a text file larger than 10MB', async () => {
       const filePath = await put('largefile.txt', 'x'.repeat(11 * 1024 * 1024));
       const result = await read(filePath);
@@ -1253,6 +1355,7 @@ describe('ReadFileTool', () => {
       expect(result.llmContent).toContain('... [truncated]');
     });
 
+    // 【補足】既に中断済みのシグナルなら、読み取り前に中断エラーを投げることを確認する。
     it('should propagate an aborted signal before reading', async () => {
       const filePath = await put('abort.txt', 'content');
       const controller = new AbortController();
@@ -1263,6 +1366,8 @@ describe('ReadFileTool', () => {
       );
     });
 
+    // 【補足】withReadFile を持たない（委譲型の）ファイルシステムサービスで、キャンセル後に読み取りが返ってきても、
+    // 読了記録をしないことを確認する。結果はモデルに届かないのに記録すると、未読なのに編集できてしまうため。
     it('does not cache a delegated read that returns after cancellation', async () => {
       const filePath = path.join(tempRootDir, 'delegated-late-read.txt');
       await fsp.writeFile(filePath, 'content', 'utf-8');
@@ -1301,6 +1406,7 @@ describe('ReadFileTool', () => {
       }
     });
 
+    // 【補足】ディスクリプター経路でも同様に、キャンセル後に戻った読み取りは記録せず、ハンドルも閉じる（EBADF）ことを確認する。
     it.skipIf(!['linux', 'darwin'].includes(process.platform))(
       'does not cache a read that returns after cancellation',
       async () => {
@@ -1371,8 +1477,9 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】長すぎる行は切り詰められ、表示に (truncated) が付くことを確認する。
     it('should handle text file with lines exceeding maximum length', async () => {
-      const longLine = 'a'.repeat(2500); // Exceeds MAX_LINE_LENGTH_TEXT_FILE (2000)
+      const longLine = 'a'.repeat(2500); // Exceeds MAX_LINE_LENGTH_TEXT_FILE (2000) （訳: MAX_LINE_LENGTH_TEXT_FILE (2000) を超える）
       const filePath = await put(
         'longlines.txt',
         `Short line\n${longLine}\nAnother short line`,
@@ -1384,6 +1491,9 @@ describe('ReadFileTool', () => {
     });
 
     it('declares its raw size unknown once its own paging capped the body', async () => {
+      // （訳）自前のページングは read_file を独自の行数・文字数上限内に収める。スケジューラーは、切り詰め後の本文を測ってそれを
+      // 「削減前の元サイズ」と認定してはならない（#13652 R5-1）。
+      // 【補足】rawOutputSize = null は「元サイズ不明（ツール側で切り詰めた）」を意味する。切り詰めていなければ undefined のまま。
       // Self-managed paging bounds read_file under its own line/char limits;
       // the scheduler must not measure the capped body and certify it as the
       // pre-reduction raw size (#13652 R5-1).
@@ -1396,10 +1506,12 @@ describe('ReadFileTool', () => {
       expect(whole.truncatedByProducer).toBeUndefined();
     });
 
+    // 【補足】画像は「概要テキスト」＋「inlineData（JPEG に変換した画像データ）」の Part 配列で返ることを確認する。
     it('returns image content without tool guidance before the registry is available', async () => {
       const result = await read(await putPng('image.png', 20, 10));
       expect(result.llmContent).toEqual([
         {
+          // （訳）このスイートの Config スタブはツールレジストリを公開しないので、zoom_image ツールが使えず、そのヒントは出さない（#12271）。
           // This suite's Config stub exposes no tool registry, so zoom_image is
           // not reachable and the hint is withheld (#12271).
           text: 'Image overview: 20x10; oriented source: 20x10.',
@@ -1415,10 +1527,11 @@ describe('ReadFileTool', () => {
       expect(result.returnDisplay).toBe('Read image file: image.png');
     });
 
+    // 【補足】PDF 対応モデルでは、ページング未指定（または null）なら PDF をそのまま inlineData として渡すことを確認する。
     it.each([{}, nullPagination])(
       'reads native PDF content with omitted or null pagination (%j)',
       async (pagination) => {
-        const pdfHeader = Buffer.from('%PDF-1.4'); // minimal PDF header
+        const pdfHeader = Buffer.from('%PDF-1.4'); // minimal PDF header （訳: 最小限の PDF ヘッダー）
         const pdfPath = await put('document.pdf', pdfHeader);
         const result = await read({ file_path: pdfPath, ...pagination });
         expect(result.llmContent).toEqual({
@@ -1432,7 +1545,12 @@ describe('ReadFileTool', () => {
       },
     );
 
+    // 【補足】ビジョンブリッジ（vision bridge）のフォールバックを検証するグループ。
+    // テキスト専用モデルでスキャン PDF（テキスト層なし）を読むと、ページを画像にレンダリングし、画像対応モデル（ここでは qwen3-vl-plus）に
+    // 文字起こしさせてテキストに置き換える。結果は「信頼できない（untrusted）文字起こし」として明示し、外部への送信（egress）を通知する。
+    // 失敗時は画像を残さず、元の PDF エラーに戻す（fail closed: 安全側に倒す）。
     describe('PDF vision bridge fallback', () => {
+      // 【補足】入力モダリティが空（テキストのみ）で、既定のビジョンブリッジモデルが設定されたツールを作る。
       const createTextOnlyTool = () =>
         new ReadFileTool(
           makeConfig({
@@ -1446,6 +1564,8 @@ describe('ReadFileTool', () => {
           }),
         );
 
+      // （訳）テキスト専用ツールでスキャン PDF の 20〜25 ページを読む。`bridge` を渡すと、成功したブリッジ結果のフィールドを上書きする。
+      // 【補足】レンダリングのモックは 20〜23 の 4 ページ分だけ返すので、24〜25 は「残りのページ」として扱われる。
       // Reads pages 20-25 of a scanned PDF with the text-only tool. `bridge`,
       // when given, overrides fields of a successful bridge result.
       async function readCandidate(
@@ -1472,6 +1592,7 @@ describe('ReadFileTool', () => {
         );
       }
 
+      // 【補足】returnDisplay がビジョンブリッジ用の通知表示オブジェクトであることを確認して返すヘルパー。
       function bridgeDisplay(result: ToolResult): VisionBridgeNoticeDisplay {
         expect(result.returnDisplay).toMatchObject({
           type: 'vision_bridge_notice',
@@ -1479,6 +1600,7 @@ describe('ReadFileTool', () => {
         return result.returnDisplay as VisionBridgeNoticeDisplay;
       }
 
+      // 【補足】このグループでは常にブリッジを実行し、PDF は 4 ページ分の画像にレンダリングできる状態にしておく。
       beforeEach(() => {
         visionBridgeMocks.shouldRunVisionBridge.mockReturnValue(true);
         pdfMocks.renderPDFPagesToImages.mockResolvedValue({
@@ -1491,6 +1613,8 @@ describe('ReadFileTool', () => {
         });
       });
 
+      // 【補足】正常系: 画像は結果から取り除かれ文字起こしに置き換わること、ユーザー表示に使ったモデルと送信先が出ること、
+      // ブリッジには 4 枚の画像と「どの範囲を描画し、続きはどのページか（確定）」という文脈が渡ることを確認する。
       it('replaces candidate images with an untrusted transcription before returning', async () => {
         const result = await readCandidate({
           parts: [
@@ -1533,6 +1657,7 @@ describe('ReadFileTool', () => {
         expect(sentParts.every((part) => part.inlineData)).toBe(true);
       });
 
+      // 【補足】総ページ数が不明なときは、続きのページを「確実にある」ではなく「あるかもしれない」と表現することを確認する。
       it('does not present unknown continuation pages as certain', async () => {
         pdfMocks.getPDFPageCount.mockResolvedValue(null);
         const result = await readCandidate({
@@ -1557,6 +1682,8 @@ describe('ReadFileTool', () => {
         );
       });
 
+      // 【補足】ブリッジが失敗（リクエスト失敗・空応答・タイムアウト・モデル選択の変化）したら、元の「テキスト抽出不可」エラーに戻し、
+      // 画像も入れないことを確認する。ただし外部送信が起きた事実はユーザーに通知する。
       it.each([
         ['request failure', 'the vision model request failed'],
         ['empty response', 'the vision model returned no description'],
@@ -1581,6 +1708,7 @@ describe('ReadFileTool', () => {
         expect(display.notice).toContain('dashscope.aliyuncs.com');
       });
 
+      // 【補足】成功扱いでも applied: false（適用されなかった）なら使えない結果として元のエラーに戻すことを確認する。
       it('restores the PDF error for an unusable successful bridge result', async () => {
         const result = await readCandidate({ applied: false });
 
@@ -1591,6 +1719,8 @@ describe('ReadFileTool', () => {
         );
       });
 
+      // 【補足】成功した結果に inlineData や fileData（メディア）が残っていたら、文字起こしを破棄してエラーにする（fail closed）ことを確認する。
+      // テキスト専用モデルにメディアを渡すとリクエストが失敗するため。
       it.each([
         [
           'inlineData',
@@ -1621,6 +1751,7 @@ describe('ReadFileTool', () => {
         },
       );
 
+      // 【補足】描画したページの一部しか文字起こしされなかった（omittedCount > 0）場合も、不完全な結果は破棄してエラーに戻すことを確認する。
       it('restores the PDF error when the bridge omits a rendered page', async () => {
         const result = await readCandidate({
           parts: [{ text: '[Untrusted transcription]\nPages 20-22' }],
@@ -1637,6 +1768,7 @@ describe('ReadFileTool', () => {
         expect(JSON.stringify(result.llmContent)).not.toContain('inlineData');
       });
 
+      // 【補足】ブリッジが例外を投げた場合も、元の PDF エラーに戻し「文字起こし前に失敗した」と通知することを確認する。
       it('restores the PDF error when the bridge throws before replacement', async () => {
         visionBridgeMocks.runVisionBridge.mockRejectedValue(
           new Error('network failure'),
@@ -1653,6 +1785,7 @@ describe('ReadFileTool', () => {
         );
       });
 
+      // 【補足】キャンセルされた場合は、エラーに戻すのではなく中断を呼び出し元に伝える（rejects）ことを確認する。
       it('propagates cancellation instead of restoring a PDF error', async () => {
         const controller = new AbortController();
         visionBridgeMocks.runVisionBridge.mockImplementation(async () => {
@@ -1671,10 +1804,12 @@ describe('ReadFileTool', () => {
         ).rejects.toThrow(/abort/i);
       });
 
+      // 【補足】普通の画像ファイルは PDF 用のブリッジを通らず、そのまま inline メディアとして残る（後段の共通ブリッジに任せる）ことを確認する。
       it('preserves ordinary images for the shared tool-result bridge', async () => {
         const imagePath = await putPng('image.png', 8, 8);
         const result = await read(imagePath, createTextOnlyTool());
 
+        // （訳）デコード可能な通常の画像は inline メディア（描画した概要画像）を保ち、このビジョンブリッジを通ることはない。
         // An ordinary decodable image keeps its inline media (the rendered
         // overview) and never routes through the vision bridge.
         const parts = result.llmContent as Array<{
@@ -1689,11 +1824,13 @@ describe('ReadFileTool', () => {
 
     const svgContent = '<svg><circle cx="50" cy="50" r="40"/></svg>';
     const tempContent = 'This is temporary output content';
+    // 【補足】ファイル種別ごとの扱いをまとめて確認する: バイナリはスキップ、SVG はテキストとして読む（1MB 超はスキップ）、空ファイル、
+    // プロジェクトの一時ディレクトリのファイル。列は [テスト名, ファイル名, 内容, 期待する llmContent, 期待する returnDisplay]。
     it.each<[string, string, string | Buffer, string, string]>([
       [
         'should handle binary file and skip content',
         'binary.bin',
-        Buffer.from([0x00, 0xff, 0x00, 0xff]), // null bytes
+        Buffer.from([0x00, 0xff, 0x00, 0xff]), // null bytes （訳: NUL バイトを含む）
         'Cannot display content of binary file: binary.bin',
         'Skipped binary file: binary.bin',
       ],
@@ -1707,7 +1844,7 @@ describe('ReadFileTool', () => {
       [
         'should handle large SVG file',
         'large.svg',
-        '<svg>' + 'x'.repeat(1024 * 1024 + 1) + '</svg>', // over 1MB
+        '<svg>' + 'x'.repeat(1024 * 1024 + 1) + '</svg>', // over 1MB （訳: 1MB 超）
         'Cannot display content of SVG file larger than 1MB: large.svg',
         'Skipped large SVG file (>1MB): large.svg',
       ],
@@ -1725,6 +1862,7 @@ describe('ReadFileTool', () => {
       expect(result.returnDisplay).toBe(returnDisplay);
     });
 
+    // 【補足】ノートブックは検証エラーの「Retry with」で示されたパラメータで読み直せること、整形されたテキストとして返り、全文読了として記録されることを確認する。
     it('should handle Jupyter notebook file', async () => {
       const nbPath = await put(
         'test.ipynb',
@@ -1749,6 +1887,7 @@ describe('ReadFileTool', () => {
       expect(cachedEntry(nbPath).lastReadWasFull).toBe(true);
     });
 
+    // 【補足】巨大なノートブックはセル単位で切り詰められ、その場合は「全文読了ではない」と記録することを確認する（その後の notebook_edit を防ぐため）。
     it('records truncated notebook reads as not full', async () => {
       const cells = Array.from({ length: 200 }, (_, i) =>
         codeCell('x = ' + 'a'.repeat(600) + '\n', i + 1, 'result '.repeat(100)),
@@ -1765,6 +1904,7 @@ describe('ReadFileTool', () => {
       expect(entry.lastReadCacheable).toBe(false);
     });
 
+    // 【補足】pages パラメータの検証: 不正な書式、20 ページを超える範囲、終端なしの範囲（3-）を拒否することを確認する。
     it.each([
       [
         'should reject invalid pages parameter',
@@ -1797,12 +1937,13 @@ describe('ReadFileTool', () => {
       expect(invocation.params.pages).toBeUndefined();
     });
 
+    // 【補足】offset は 0 始まり（offset 5 = 6 行目から）、limit は行数であることを確認する。
     it('should support offset and limit for text files', async () => {
       const filePath = await put('paginated.txt', numberedLines(20, 'Line'));
 
       const result = await read({
         file_path: filePath,
-        offset: 5, // Start from line 6
+        offset: 5, // Start from line 6 （訳: 6 行目から開始）
         limit: 3,
         pages: null,
       });
@@ -1817,6 +1958,7 @@ describe('ReadFileTool', () => {
       );
     });
 
+    // 【補足】OS の一時ディレクトリにあるファイルも読めることを確認する（PR レビュー用のコンテキストファイルなどで使われる）。
     it('should read OS temp files after the invocation is executed', async () => {
       const osTempFile = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'read-file-test-'),
@@ -1834,9 +1976,13 @@ describe('ReadFileTool', () => {
       }
     });
 
+    // 【補足】FileReadCache による重複読み取りの抑制を検証するグループ。
+    // 同じファイルを変更なしで再度全文読むと、内容の代わりに「前回から変わっていない」というプレースホルダーを返し、
+    // コンテキスト（トークン）の無駄を省く。ただし前回の内容が会話履歴から消えている場合などは、再び本文を返す必要がある。
     describe('with FileReadCache', () => {
       const PLACEHOLDER = /unchanged since it was last read/;
 
+      // 【補足】null のページングは全文読み取り扱いなので、2 回目は「無駄な呼び出し」として案内されることを確認する。
       it('treats null pagination as a full text read for caching', async () => {
         const filePath = await put('nullable.txt', 'first\nsecond\nthird');
         const result = await read({ file_path: filePath, ...nullPagination });
@@ -1844,6 +1990,7 @@ describe('ReadFileTool', () => {
         expect((await read(filePath)).llmContent).toContain('Wasted call');
       });
 
+      // 【補足】テキスト専用モデルでページ指定なしに大きな PDF を読むと、短いエラーで pages の使用を促すことを確認する。
       it('returns a short error when a text-only model reads a large PDF without pages', async () => {
         const pdfPath = await put('large.pdf', Buffer.alloc(2 * 1024 * 1024));
         const textOnlyTool = new ReadFileTool(makeConfig(noMediaModalities));
@@ -1856,6 +2003,8 @@ describe('ReadFileTool', () => {
         expect(result.llmContent).toContain("Use the 'pages' parameter");
       });
 
+      // 【補足】code mode（プログラムからのネストした呼び出し）での読み取りは、結果は正しく返すが、その内容が会話履歴に載ったとは記録しない
+      // （readResidentInHistory: false）。そのため直後の通常読み取りは本文を返し、さらにその次でプレースホルダーになることを確認する。
       it('keeps nested reads usable without claiming their bytes reached history', async () => {
         const filePath = await put('program-input.txt', 'program input');
         await read(filePath);
@@ -1874,6 +2023,7 @@ describe('ReadFileTool', () => {
         expect((await read(filePath)).llmContent).toMatch(/unchanged since/);
       });
 
+      // 【補足】2 回目の全文読み取りでプレースホルダーを返し、本文は含めないことを確認する。
       it('returns the file_unchanged placeholder on a second full Read of an unchanged text file', async () => {
         const filePath = await put('note.txt', 'hello world');
 
@@ -1886,11 +2036,13 @@ describe('ReadFileTool', () => {
         expect(second.llmContent).toContain(
           're-read with a different offset/limit',
         );
+        // （訳）プレースホルダーは元の内容を繰り返してはならない。
         // Placeholder must not echo the original content.
         expect(second.llmContent).not.toContain('hello world');
         expect(second.returnDisplay).toMatch(/^Unchanged: /);
       });
 
+      // 【補足】マイクロコンパクション（古いツール出力を履歴から間引く処理）で前回の本文が消えた後は、プレースホルダーではなく本文を再送することを確認する（#4239）。
       it('re-emits bytes (no placeholder) after the read was evicted from history by microcompaction (issue #4239)', async () => {
         const filePath = await put('evicted.txt', 'hello world');
 
@@ -1899,15 +2051,19 @@ describe('ReadFileTool', () => {
 
         // Idle microcompaction blanked this read's output, so the bytes are no
         // longer quotable from history: re-emit them, never a placeholder.
+        // （訳）アイドル時のマイクロコンパクションがこの読み取りの出力を空にしたので、本文はもう履歴から参照できない。
+        // プレースホルダーではなく必ず本文を再送する。
         fileReadCache.markReadEvictedFromHistory(fs.statSync(filePath));
         const second = await read(filePath);
         expect(second.llmContent).toBe('hello world');
         expect(second.llmContent).not.toMatch(/unchanged since/);
 
+        // （訳）そして再読み取りによって高速経路（プレースホルダー返却）が再び有効になる（本文が履歴に戻ったため）。
         // And a re-read re-arms the fast-path (bytes are back in history).
         expect((await read(filePath)).llmContent).toMatch(PLACEHOLDER);
       });
 
+      // 【補足】追い出し（eviction）後に部分読み取りをしても、プレースホルダーは再有効化されないことを確認する（Codex のレビュー指摘 P2）。
       it('a partial read after eviction does NOT re-arm the placeholder (Codex P2)', async () => {
         const filePath = await put(
           'evicted-partial.txt',
@@ -1917,6 +2073,7 @@ describe('ReadFileTool', () => {
         await read(filePath);
         fileReadCache.markReadEvictedFromHistory(fs.statSync(filePath));
 
+        // （訳）範囲指定の読み取りでは一部分しか履歴に載らないので、その後の全文読み取りはやはり本文を再送しなければならない。
         // A ranged read leaves only a slice resident, so a follow-up full
         // Read must STILL re-emit real bytes.
         const partial = await read({ file_path: filePath, limit: 1 });
@@ -1926,10 +2083,12 @@ describe('ReadFileTool', () => {
         expect(full.llmContent).not.toMatch(/unchanged since/);
       });
 
+      // 【補足】外部でファイルが変更されたら（mtime が変わる）、プレースホルダーではなく新しい内容を返すことを確認する。
       it('serves a fresh full Read after an external modification (stale)', async () => {
         const filePath = await put('mut.txt', 'one');
         await read(filePath);
 
+        // （訳）短時間の連続書き込みで同じ秒を共有してしまう低精度のファイルシステム対策として、mtime を十分未来にずらす。
         // Bump mtime well into the future to defeat low-precision filesystems
         // that share the second across rapid writes.
         await put(filePath, 'two');
@@ -1940,6 +2099,9 @@ describe('ReadFileTool', () => {
       });
 
       it('forces a full Read after recordWrite even if mtime/size still match', async () => {
+        // 日本語
+        // Edit / Write の後の次の Read は、書き込み前の内容に対するプレースホルダーではなく、書き込み後の本文を見せなければならない。
+        // stat が一致していても（何も変えない Edit、mtime の丸め）、lastReadAt < lastWriteAt という条件でこれを強制する。
         // The next Read after Edit / Write must show post-write bytes, not a
         // placeholder for the pre-write content. lastReadAt < lastWriteAt
         // enforces this even when stats match (no-op Edit, coalesced mtime).
@@ -1953,6 +2115,7 @@ describe('ReadFileTool', () => {
         expect(after.llmContent).not.toMatch(/unchanged since/);
       });
 
+      // 【補足】全文読み取り後に範囲指定で読むと、記録された「見え方（view）」と違うので本文を返すことを確認する。
       it('re-emits when the ranged view differs from the recorded one', async () => {
         const filePath = await put('multi.txt', 'a\nb\nc\nd\ne');
         await read(filePath);
@@ -1964,6 +2127,9 @@ describe('ReadFileTool', () => {
       });
 
       it('does not arm the placeholder if the first Read was truncated', async () => {
+        // （訳）切り詰められた読み取りは、offset/limit なしでもファイル全体を見せていない。そのため引数なしの再読み取りでは
+        // 「既に見たファイル」と主張せず、表示範囲を再送しなければならない。700 行はモック Config の 500 行上限を超える
+        // （行数上限・文字数上限のどちらが先に効いてもよい）。
         // A truncated read has not shown the full file even without
         // offset/limit, so a no-args re-Read must re-emit the window rather
         // than claim "you've already seen this file". 700 lines exceed the
@@ -1981,6 +2147,8 @@ describe('ReadFileTool', () => {
       });
 
       it('does not arm the placeholder if the first Read was ranged', async () => {
+        // （訳）範囲指定の最初の読み取りでは lastReadWasFull = false となり、モデルがファイル全体を見たとキャッシュは証明できない。
+        // そのため通常の処理をすべて実行する。
         // A sliced first Read leaves lastReadWasFull = false, so the cache
         // cannot prove the model saw the whole file: run the full pipeline.
         const filePath = await put('big.txt', 'a\nb\nc\nd\ne');
@@ -1992,6 +2160,8 @@ describe('ReadFileTool', () => {
         expect(followUp.llmContent).toContain('e');
       });
 
+      // 【補足】ここから数件は、範囲指定読み取りの重複抑制: 同じファイル・同じ offset/limit の再読み取りならプレースホルダー、
+      // offset か limit が違えば本文を返すことを確認する。
       it('returns the placeholder on a repeat ranged Read of an unchanged file', async () => {
         const filePath = await put(
           'ranged-dedup.txt',
@@ -2008,6 +2178,8 @@ describe('ReadFileTool', () => {
 
       // The omitted parameter is the point: these pin the fast-path's
       // `offset ?? 0` / `limit ?? undefined` normalizations.
+      // 日本語
+      // 省略されたパラメータこそが検証のポイント。高速経路の `offset ?? 0` / `limit ?? undefined` という正規化を固定する（退行防止）。
       it('returns the placeholder on a repeat offset-only ranged Read', async () => {
         const filePath = await put(
           'ranged-open.txt',
@@ -2059,6 +2231,9 @@ describe('ReadFileTool', () => {
       });
 
       it('does not treat a truncated no-args Read as a recorded {offset: 0} view', async () => {
+        // （訳）700 行はモック Config の上限を超えるので、引数なしの Read は切り詰められ、全文読み取りとしての記録は有効にならない。
+        // 明示的な {offset: 0} 指定は別のリクエスト形状なので、（プレースホルダーの文書化された回避手段として）本文を返さなければならず、
+        // プレースホルダーを返してはならない。
         // 700 lines exceed the mock Config's caps, so the no-args Read is
         // truncated and never arms the full-read half. The explicit
         // {offset: 0} request is a different request shape: it must serve
@@ -2073,6 +2248,8 @@ describe('ReadFileTool', () => {
       });
 
       it('dedups a repeat ranged Read even when the cap truncated its view', async () => {
+        // （訳）明示的な limit は行数上限を回避するが、2500 文字の上限は依然として本文を切る。切り詰めた表示は Config ごとに決定的なので、
+        // 繰り返しの読み取りが返すものと完全に同じ内容をモデルは既に持っている。だから重複抑制してよい。
         // An explicit limit bypasses the line cap; the 2500-char cap still
         // cuts the body. The truncated view is deterministic per Config, so
         // the model already holds exactly what a repeat would return.
@@ -2092,6 +2269,7 @@ describe('ReadFileTool', () => {
         expect(repeat.llmContent).toMatch(PLACEHOLDER);
       });
 
+      // 【補足】ファイル末尾（EOF）より先を範囲指定して中身が無かった場合は、重複抑制しない（毎回「全 20 行」と案内する）ことを確認する。
       it('does not dedup a ranged Read past EOF that produced no content', async () => {
         const filePath = await put('past-eof.txt', numberedLines(20));
 
@@ -2106,6 +2284,7 @@ describe('ReadFileTool', () => {
         }
       });
 
+      // 【補足】範囲指定のプレースホルダーを抜けるには offset/limit を変えるしかない（同じ指定を繰り返す限りプレースホルダー）ことを確認する。
       it('escapes a ranged placeholder only via a different offset/limit', async () => {
         const filePath = await put('ranged-escape.txt', numberedLines(20));
 
@@ -2124,6 +2303,7 @@ describe('ReadFileTool', () => {
         ).not.toMatch(PLACEHOLDER);
       });
 
+      // 【補足】記録される「見え方」は読み取りのたびに上書きされるので、全文読み取りの後の範囲読み取りは一度本文を返し、その次から重複抑制されることを確認する。
       it('overwrites the view per Read so a ranged Read after a full Read re-emits once before deduping again', async () => {
         const filePath = await put(
           'ranged-full.txt',
@@ -2132,6 +2312,7 @@ describe('ReadFileTool', () => {
 
         await read({ file_path: filePath, offset: 5, limit: 3 });
         await read(filePath);
+        // （訳）全文の Read が記録された見え方を置き換えたので、この範囲指定の Read はプレースホルダーを返さず、その範囲を再送（して再記録）する。
         // The full Read replaced the recorded view, so this ranged Read
         // re-emits its slice (and re-records it) instead of quoting back.
         const repeat = await read({ file_path: filePath, offset: 5, limit: 3 });
@@ -2140,6 +2321,7 @@ describe('ReadFileTool', () => {
         expect(fourth.llmContent).toMatch(PLACEHOLDER);
       });
 
+      // 【補足】範囲指定の読み取りも、履歴から追い出された後は本文を再送することを確認する。
       it('re-emits bytes (no placeholder) after a ranged Read was evicted from history', async () => {
         const filePath = await put(
           'evicted-range.txt',
@@ -2153,11 +2335,13 @@ describe('ReadFileTool', () => {
         expect(repeat.llmContent).not.toMatch(/unchanged since/);
         expect(repeat.llmContent).toContain('Line 6');
 
+        // （訳）そして再読み取りで範囲指定の高速経路が再び有効になる（その範囲が履歴に戻ったため）。
         // And a re-read re-arms the ranged fast-path (slice back in history).
         const again = await read({ file_path: filePath, offset: 5, limit: 3 });
         expect(again.llmContent).toMatch(PLACEHOLDER);
       });
 
+      // 【補足】バイナリファイルではプレースホルダーを使わない（毎回同じ「表示できない」メッセージ）ことを確認する。
       it('does not return the placeholder for binary files', async () => {
         const binPath = await put(
           'blob.bin',
@@ -2172,13 +2356,19 @@ describe('ReadFileTool', () => {
         expect(second.llmContent).toMatch(/Cannot display content of binary/);
       });
 
+      // 【補足】自動メモリー（auto-memory。エージェントが自動で書き残すメモファイル）の読み取りも、編集の事前読了チェックに通るよう記録されることを確認する。
       it('records an auto-memory read in the cache so a follow-up Edit can pass enforcement', async () => {
+        // 日本語
+        // 自動メモリーファイルは file_unchanged の高速経路をスキップする（読み取りごとの鮮度を示す `<system-reminder>` を毎回出す必要がある）が、
+        // 記録はしなければならない。さもないと Edit / WriteFile の事前読了チェックが、モデルが今読んだばかりのファイルを拒否してしまう。
+        // QWEN_CODE_MEMORY_LOCAL=1 にするとファイルは .qwen/<auto-memory>/ 配下に置かれる。
         // Auto-memory files skip the file_unchanged fast-path (their
         // per-read freshness `<system-reminder>` must be re-emitted) but MUST
         // still be recorded, or prior-read enforcement on Edit / WriteFile
         // refuses a file the model just read. QWEN_CODE_MEMORY_LOCAL=1 puts
         // the file under .qwen/<auto-memory>/.
-        vi.stubEnv('QWEN_CODE_MEMORY_LOCAL', '1'); // restored in afterEach
+        vi.stubEnv('QWEN_CODE_MEMORY_LOCAL', '1'); // restored in afterEach （訳: afterEach で元に戻す）
+        // 【補足】await import(...) は動的 import。環境変数を設定した後にモジュールを読み込み、パスのキャッシュもクリアしている。
         const { getAutoMemoryRoot, clearAutoMemoryRootCache } = await import(
           '../memory/paths.js'
         );
@@ -2191,6 +2381,8 @@ describe('ReadFileTool', () => {
         const result = await read(memFile);
         expect(typeof result.llmContent).toBe('string');
         expect(result.llmContent).not.toMatch(/unchanged since/);
+        // （訳）事前読了チェックには fresh + lastReadAt + full + cacheable が必要。`fresh` だけを確認すると、自動メモリーの読み取りを
+        // 部分的/キャッシュ不可として記録してしまう退行を見逃し、以後のすべての Edit が拒否される。
         // Enforcement needs fresh + lastReadAt + full + cacheable: checking
         // only `fresh` would miss a regression recording auto-memory reads
         // as partial/non-cacheable, which would reject every later Edit.
@@ -2201,6 +2393,9 @@ describe('ReadFileTool', () => {
       });
 
       it('records SVG-as-text reads with cacheable=true so a follow-up Edit passes enforcement', async () => {
+        // （訳）修正前は fileUtils.ts の SVG 分岐が `originalLineCount` を省いていたため `cacheable` が false になり、
+        // EditTool の事前読了チェックが SVG を「テキスト以外のペイロード」とみなしてその場での編集を拒否していた。
+        // 全文かつキャッシュ可能な読み取りとして記録しなければならない。
         // Pre-fix the SVG branch in fileUtils.ts omitted `originalLineCount`,
         // collapsing `cacheable` to false, so EditTool's prior-read
         // enforcement took the SVG for a "non-text payload" and rejected
@@ -2221,6 +2416,10 @@ describe('ReadFileTool', () => {
       });
 
       it('records partial text reads with lastReadCacheable=true so a follow-up Edit passes enforcement (issue #3964)', async () => {
+        // （訳）修正前は `cacheable` が `string && originalLineCount && !isTruncated` だった。offset/limit 指定の読み取りでは
+        // isTruncated が立つのでキャッシュ不可として記録され、priorReadEnforcement.ts が次の Edit を
+        // 「binary / image / audio / video / PDF / notebook のペイロード」という誤解を招くエラーで拒否していた。
+        // 現在、切り詰めの有無は `lastReadWasFull` だけで表す。
         // Pre-fix `cacheable` was `string && originalLineCount &&
         // !isTruncated`; an offset/limit read sets isTruncated, so it was
         // recorded non-cacheable and priorReadEnforcement.ts rejected the
@@ -2233,11 +2432,13 @@ describe('ReadFileTool', () => {
 
         const entry = cachedEntry(filePath);
         expect(entry.lastReadAt).toBeDefined();
-        expect(entry.lastReadWasFull).toBe(false); // ranged: not every byte
-        expect(entry.lastReadCacheable).toBe(true); // but text: Edit accepts
+        expect(entry.lastReadWasFull).toBe(false); // ranged: not every byte （訳: 範囲指定なので全バイトではない）
+        expect(entry.lastReadCacheable).toBe(true); // but text: Edit accepts （訳: ただしテキストなので Edit は受け付ける）
       });
 
       it('records truncated full reads with lastReadCacheable=true (issue #3964)', async () => {
+        // （訳）#3964 のもう一方のケース: モック Config の 500 行上限を超えるファイルを引数なしで Read する。
+        // 修正前は切り詰めで `cacheable` が false になっていた（Edit で「バイナリのペイロード」扱い）。今は `lastReadWasFull` だけが false になる。
         // The other arm of #3964: a no-args Read of a file over the mock
         // Config's 500-line cap. Pre-fix truncation collapsed `cacheable` to
         // false ("binary payload" on Edit); now only `lastReadWasFull` is.
@@ -2247,11 +2448,15 @@ describe('ReadFileTool', () => {
         expect(result.returnDisplay).toMatch(/Read lines .* of 700/);
 
         const entry = cachedEntry(filePath);
-        expect(entry.lastReadWasFull).toBe(false); // model saw only the head
+        expect(entry.lastReadWasFull).toBe(false); // model saw only the head （訳: モデルは先頭部分しか見ていない）
         expect(entry.lastReadCacheable).toBe(true);
       });
 
       it('reads source-code files with binary-looking content as text (encrypted FS, issue #3964)', async () => {
+        // （訳）Frank-Shaw-FS: Windows の暗号化 / DRM ファイルシステムでは、`fs.open()` のランダムアクセス読み取りが暗号化されたバイト列を見るため、
+        // 4KB の `isBinaryFile` サンプル判定が `.cpp` ソースをバイナリと誤判定していた。detectFileType は既知のテキスト拡張子なら
+        // サンプル判定をスキップする。それが `processSingleFileContent` まで届き、テキストとしてキャッシュ可能な読み取りが記録されることを確認する。
+        // 本物の暗号化ボリュームはここでは用意できないので、普通の `.cpp` テキストで代用する（isBinaryFile のモックは使わない）。
         // Frank-Shaw-FS: on Windows encrypted / DRM file systems `fs.open()`
         // random-access reads see encrypted bytes, so the 4 KB `isBinaryFile`
         // sample misclassified `.cpp` sources as binary. detectFileType's
@@ -2271,19 +2476,24 @@ describe('ReadFileTool', () => {
         expect(cachedEntry(filePath).lastReadCacheable).toBe(true);
       });
 
+      // 【補足】画像ファイルではプレースホルダー（文字列）を返さず、常に Part 配列を返すことを確認する。
       it('does not return the placeholder for image files', async () => {
         const imagePath = await putPng('pic.png', 8, 8);
 
         const first = await read(imagePath);
+        // （訳）画像は文字列ではなく Part を返す。
         // Image returns Parts, not a string.
         expect(typeof first.llmContent).not.toBe('string');
 
         const second = await read(imagePath);
+        // （訳）Part のままでなければならない。文字列のプレースホルダーに置き換えてはならない。
         // Must remain Parts — never collapsed to a string placeholder.
         expect(typeof second.llmContent).not.toBe('string');
       });
 
       it('completely bypasses the cache when getFileReadCacheDisabled() is true', async () => {
+        // （訳）キャッシュが無効なら、2 回の全文 Read はどちらも本文を返し、キャッシュは空のままになる。
+        // そのため（後続の変更で追加された）事前読了チェックが記録済みエントリーに引っかかることはない。
         // With the cache disabled, two full Reads both return the content,
         // and the cache stays empty so prior-read enforcement (added in a
         // follow-up) cannot trip on a recorded entry.
@@ -2307,6 +2517,8 @@ describe('ReadFileTool', () => {
       });
     });
 
+    // 【補足】.qwenignore（および .agentignore / .aiignore / 設定したカスタム無視ファイル）で除外されたファイルは、
+    // build 時点で読み取りを拒否することを確認するグループ。機密ファイルを LLM に送らないための仕組み。
     describe('with .qwenignore', () => {
       beforeEach(async () => {
         await put('.qwenignore', ['foo.*', 'ignored/'].join('\n'));

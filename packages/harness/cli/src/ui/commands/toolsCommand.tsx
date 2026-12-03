@@ -15,6 +15,13 @@ import { MessageType } from '../types.js';
 import { ToolsList } from '../components/views/ToolsList.js';
 import { BRAND_CLI_NAME } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: `/tools` コマンドの定義。
+// エージェントが使えるツール（ファイル読み書き、シェル実行、MCP サーバー提供ツール等）を
+// ToolRegistry から取得し、ToolsList ダイアログで一覧表示する。
+
+// 【補足】ツール一覧を表示用の形に変換する。
+// MCP（Model Context Protocol）経由のツールだけが serverName プロパティを持つので、
+// `'serverName' in tool` で存在確認してから取り出す（in 演算子は TypeScript の型の絞り込みにも使われる）。
 async function listTools(
   context: CommandContext,
 ): Promise<void | SlashCommandActionReturn> {

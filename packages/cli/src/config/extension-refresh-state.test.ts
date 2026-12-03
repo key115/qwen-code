@@ -8,6 +8,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExtensionRefreshState } from './extension-refresh-state.js';
 import { AppEvent } from '../utils/events.js';
 
+// 【補足】このファイルの役割: extension-refresh-state.ts の ExtensionRefreshState の単体テスト。
+// このクラスは「拡張機能を再読み込みする必要があるか」を管理し、2 種類のイベントを発行する:
+//   - AppEvent.ExtensionRefreshNeeded: マニフェスト等が変わり、ユーザーに再読み込みを促す（stale）
+//   - AppEvent.ExtensionContentChanged: 中身だけの変更で、自動で読み直せる（content）
+// ファイル監視（extension-file-watcher.ts）が mark*() を呼び、UI（slashCommandProcessor.ts 等）が購読する。
+// テストでは主に次を検証する: 通知の重複排除、CLI 自身の書き換え中の抑止（suppression）、
+// 再読み込み中に届いた変更を完了後に改めて通知すること、再読み込み失敗時に状態を残すこと。
+// 各テストは try/finally で off() し、リスナーを確実に外している。
+
 describe('extension refresh state', () => {
   let refreshState: ExtensionRefreshState;
 
@@ -15,6 +24,8 @@ describe('extension refresh state', () => {
     refreshState = new ExtensionRefreshState();
   });
 
+  // 【補足】一度通知したら clearExtensionsChanged() されるまで再通知しない（戻り値 false）。
+  // 変更のたびに同じ「再読み込みしてください」が UI に何度も出るのを防ぐ。
   it('deduplicates refresh notifications until cleared', () => {
     const listener = vi.fn();
     refreshState.on(AppEvent.ExtensionRefreshNeeded, listener);
@@ -43,6 +54,8 @@ describe('extension refresh state', () => {
     }
   });
 
+  // 【補足】suppressNotifications() のコールバック内（CLI 自身が拡張をインストール/更新している最中）
+  // に起きた変更は、stale・content どちらも通知しないことを確認する。
   it('suppresses watcher notifications during known mutations', async () => {
     const staleListener = vi.fn();
     const contentListener = vi.fn();
@@ -68,6 +81,8 @@ describe('extension refresh state', () => {
     }
   });
 
+  // 【補足】抑止解除後もしばらく（SUPPRESS_AFTER_MS）抑止が続くが、再読み込み完了
+  // （clearExtensionsChanged）でその猶予期間も打ち切られ、以降の変更は通知されることを確認。
   it('clears the post-mutation suppression window after reload', async () => {
     const listener = vi.fn();
     refreshState.on(AppEvent.ExtensionRefreshNeeded, listener);
@@ -87,6 +102,9 @@ describe('extension refresh state', () => {
     }
   });
 
+  // 【補足】再読み込み中に届いた変更はその場では通知せず、完了時に
+  // 'extension files changed during reload' として改めて通知し、再読み込み待ちに戻す。
+  // これがないと、再読み込み中の変更が取りこぼされ古い状態のまま動き続ける。
   it('preserves stale state for changes that arrive during reload', () => {
     const listener = vi.fn();
     refreshState.on(AppEvent.ExtensionRefreshNeeded, listener);
@@ -111,6 +129,7 @@ describe('extension refresh state', () => {
     }
   });
 
+  // 【補足】content 変更も再読み込み中は保留し、完了時に 1 回だけ ContentChanged を発行する。
   it('defers content changes that arrive during reload', () => {
     const contentListener = vi.fn();
     refreshState.on(AppEvent.ExtensionContentChanged, contentListener);
@@ -137,6 +156,8 @@ describe('extension refresh state', () => {
     }
   });
 
+  // 【補足】再読み込み中に content と stale の両方が起きたら、より強い stale 通知だけを出す
+  // （ユーザー操作による完全な再読み込みで content の変更も反映されるため）。
   it('lets stale changes during reload take priority over content changes', () => {
     const staleListener = vi.fn();
     const contentListener = vi.fn();
@@ -166,6 +187,7 @@ describe('extension refresh state', () => {
     }
   });
 
+  // 【補足】既に再読み込み待ちなら、content 変更の自動読み直しは行わない（完全な再読み込みに含まれる）。
   it('does not emit content changes while stale refresh is needed', () => {
     const contentListener = vi.fn();
     refreshState.on(AppEvent.ExtensionContentChanged, contentListener);
@@ -181,6 +203,8 @@ describe('extension refresh state', () => {
     }
   });
 
+  // 【補足】再読み込みが失敗したら、ExtensionsReloaded（再読み込み終了）は発行しつつ、
+  // 再読み込み待ちの状態を維持し、失敗理由付きで stale 通知を出す（ユーザーが再試行できるように）。
   it('keeps refresh needed when reload fails', () => {
     const staleListener = vi.fn();
     const reloadedListener = vi.fn();
@@ -200,6 +224,8 @@ describe('extension refresh state', () => {
     }
   });
 
+  // 【補足】再読み込み中に変更が届き、その後失敗した場合でも、その変更情報は失われず、
+  // 次の clearExtensionsChanged() で 'during reload' 通知として再度出ることを確認する。
   it('preserves changes that arrive before a reload failure', () => {
     const staleListener = vi.fn();
     const contentListener = vi.fn();
@@ -233,6 +259,8 @@ describe('extension refresh state', () => {
     }
   });
 
+  // 【補足】beginSuppression() は入れ子にできる（参照カウント方式）。全部の終了関数が呼ばれた
+  // ときに 1 回だけ onSettle が呼ばれ、同じ終了関数を二重に呼んでも再度は呼ばれない（冪等）。
   it('settles only after all overlapping suppressions end', () => {
     const onSettle = vi.fn();
     const endFirst = refreshState.beginSuppression(onSettle);
@@ -248,6 +276,11 @@ describe('extension refresh state', () => {
     expect(onSettle).toHaveBeenCalledOnce();
   });
 
+  // 【補足】it.each は同じテストを引数違いで複数回実行する（JUnit の @ParameterizedTest 相当）。
+  // notifyExtensionsReloadStarted() は再読み込みごとの番号（revision）を返す。
+  // 古い再読み込み（old）が成功/失敗で終わっても、後から始まった再読み込み（current）が
+  // 実行中のまま扱われること、また終わった後に古い revision で clear しても新しい変更の
+  // 再読み込み待ち状態が消されないことを検証する（並行する再読み込みの競合対策）。
   it.each(['success', 'failure'] as const)(
     'keeps a successor reload active after an earlier %s',
     (outcome) => {

@@ -13,6 +13,13 @@
 //! 規則の適用は本番と同じくデーモンが担う。引数は、CLI が
 //! 受け付ける**標準入力**からパイプで渡す。位置引数を使うと PowerShell
 //! 5.1 が JSON の引用符を取り除いてしまうためである（#1637）。
+//!
+//! 【補足】このファイルの役割:
+//! - テスト用の `Driver` トレイト（driver.rs。Java のインターフェース相当）の CLI 実装。
+//!   同じテストを MCP 経由（mcp.rs）と CLI 経由（このファイル）の両方で動かせるようにするためのもの。
+//! - 生成時に `TestDaemon::spawn()`（daemon.rs）でテスト専用デーモンを起動し、
+//!   `call()` のたびに `cua-driver call <tool> --socket <path>` を子プロセスとして実行する。
+//! - `ChildReaper`（reaper.rs）は、テスト終了時に起動した子プロセスを確実に回収する仕組み。
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -46,6 +53,9 @@ impl CliDriver {
     /// 起動設定を明示的に固定した、テスト所有のデーモンを起動する。
     /// 権限モードやポリシーのテストに使う。ツールを呼び出す子プロセスは
     /// 通常のクライアントとして動き、これらの値は受け取らない。
+    ///
+    /// 【補足】バイナリが未ビルドならデーモンを起動せず、available() が false になる。
+    /// デーモンの起動に失敗した場合も daemon は None になり、同様にテストはスキップされる。
     pub fn with_daemon_env(env: &[(&str, &str)]) -> Self {
         let bin = driver_binary();
         if !bin.exists() {
@@ -82,6 +92,11 @@ impl Default for CliDriver {
     }
 }
 
+// 【補足】call() の流れ:
+// 1. デーモンが無ければエラー応答を返す。
+// 2. `cua-driver call <tool> --socket <socket>` を起動し、引数 JSON を標準入力に 1 行で書く。
+// 3. 終了を待ち、標準出力を JSON として解析できれば structured に入れる。
+// 4. 終了コードが非 0 ならエラー扱い。標準出力が空なら標準エラーの内容をメッセージにする。
 impl Driver for CliDriver {
     fn call(&mut self, tool: &str, args: Value) -> ToolResponse {
         let Some(daemon) = &self.daemon else {

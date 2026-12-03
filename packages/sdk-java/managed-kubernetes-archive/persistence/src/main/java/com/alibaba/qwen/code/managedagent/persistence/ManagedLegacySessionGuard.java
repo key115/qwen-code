@@ -5,6 +5,13 @@ import com.alibaba.qwen.code.runtimebroker.schema.ManagedSchemaKeys;
 import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 
+// 【補足】このファイルの役割: Managed Agent のセッション（ma_session テーブルのルート行）が
+// 「Workspace CSI 専用のプライベートセッション（is_csi_guard = true で固定されたもの）」かどうかを判定し、
+// そうであれば従来（legacy）の Managed Agent API による変更操作を 409 で拒否するガード。
+// JdbcManagedSessionStore など同パッケージの永続化クラスから、セッション変更の前に呼ばれる。
+// このディレクトリはアーカイブ（ビルド対象外）であり、is_csi_guard 列は現行スキーマから削除済み（README.md 参照）。
+// MySQL（InnoDB）の REPEATABLE READ 分離レベルにおける「一貫性読み取り（ロックしない SELECT）」と
+// 「ロック読み取り（SELECT ... FOR UPDATE）」の違い、ギャップロック、デッドロック回避が設計の要点になっている。
 final class ManagedLegacySessionGuard {
     private ManagedLegacySessionGuard() { }
 
@@ -15,6 +22,17 @@ final class ManagedLegacySessionGuard {
         // lock over later Sessions, including other tenants' first roots
         // (#13996), and locking an ordinary root here would precede the
         // placement guard that lockPublicationWriter takes next.
+        //
+        // 日本語
+        // 固定（pin）列はルート行と同時にしか書き込まれないため、見えているルートについては
+        // ロックせずに一貫性読み取り（consistent read）だけで判定できる。以前のようにロック付きで
+        // 調べると、固定済みの idx_ma_session_csi_guard エントリが見つからなかった場合に、後続のセッション
+        // （他テナントの最初のルートも含む）にまたがるギャップロック（gap lock）が残ってしまった（#13996）。
+        // また、ここで通常のルートをロックすると、直後に lockPublicationWriter が取る配置ガード
+        // （placement guard）より先にロックを取ることになり、ロック順序が崩れる。
+        // 【補足】処理の流れ:
+        //   1. まずロックなしで pin を読む。FALSE（＝ルートは存在し、CSI 固定ではない）なら即 false を返す。
+        //   2. TRUE または null（スナップショットに見えない）なら、FOR UPDATE で現在値を読み直して判定する。
         if (Boolean.FALSE.equals(pin(jdbc, tenantId, sessionId, false))) {
             return false;
         }
@@ -38,6 +56,16 @@ final class ManagedLegacySessionGuard {
      * head lock (R2-1). A primary-key locking read decides the pin without fixing
      * the view, keeps root-before-head, and leaves no cross-tenant pin-index gap
      * (#13996).
+     *
+     * 日本語
+     * 既に配置（placement）ロックを持ち、次にセッションのルートとヘッドをロックする呼び出し元
+     * （projection collector）向けの、現在値読み取り（current read）版。{@link #isPrivate} の一貫性読み取りによる
+     * 高速経路を使うと、それらのロックを取る前に呼び出し元の REPEATABLE READ のスナップショット（view）が
+     * 確定してしまい、ヘッドのロック待ちの間にコミットされたリース（lease）が見えなくなる（R2-1）。
+     * 主キーによるロック読み取りなら、スナップショットを確定させずに固定状態を判定でき、
+     * 「ルート→ヘッド」のロック順序も保ち、テナントをまたぐ pin インデックスのギャップロックも残さない（#13996）。
+     * 【補足】MySQL の REPEATABLE READ では、トランザクション内で最初の一貫性読み取りを行った時点で
+     * スナップショットが固定される。FOR UPDATE は常に最新のコミット済み値を読むためこの影響を受けない。
      */
     static boolean isPrivateCurrentRead(JdbcTemplate jdbc, String tenantId, String sessionId) {
         return JdbcManagedSessionStore.namedRootDeadlock(() ->
@@ -45,6 +73,9 @@ final class ManagedLegacySessionGuard {
     }
 
     /** The root's pin, or null without a root. （ルートの固定状態を返す。ルートがなければ null。） */
+    // 【補足】戻り値は Boolean（ラッパー型）で 3 値を表す: TRUE=CSI 固定、FALSE=通常ルート、null=ルート行なし。
+    // locking=true なら SELECT ... FOR UPDATE（行ロック付き・最新値読み取り）になる。
+    // tenant_id / session_id は ManagedSchemaKeys.identity() でバイナリキー（BINARY 列）に変換して検索する。
     private static Boolean pin(JdbcTemplate jdbc, String tenantId, String sessionId, boolean locking) {
         return jdbc.execute((ConnectionCallback<Boolean>) connection -> {
             try (var statement = connection.prepareStatement(
@@ -60,6 +91,8 @@ final class ManagedLegacySessionGuard {
         });
     }
 
+    // 【補足】CSI 専用のプライベートセッションであれば、従来 API による変更を 409 Conflict
+    // （エラーコード csi_managed_mutation_unavailable）で拒否する。通常セッションなら何もしない。
     static void requireLegacyMutation(JdbcTemplate jdbc, String tenantId, String sessionId) {
         requireLegacyMutation(isPrivate(jdbc, tenantId, sessionId));
     }

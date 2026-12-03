@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: MCP 管理ダイアログ（MCPManagementDialog.tsx と steps/*）が使う
+// 表示用ユーティリティ（utils.ts）の単体テスト。
+// - サーバーを設定元（user / project / workspace / system / extension）ごとにまとめる処理
+// - 接続状態に応じた色・アイコン、長い文字列の省略、サーバー起動方法の表示文字列
+// - MCP ツール定義の妥当性チェック（name と description が必須）
+// いずれも純粋関数なので、React を描画せず入出力だけを確認している。
 import { describe, it, expect } from 'vitest';
 import {
   groupServersBySource,
@@ -19,6 +25,9 @@ import { MCPServerStatus } from '@qwen-code/qwen-code-core';
 
 describe('MCP utils', () => {
   describe('groupServersBySource', () => {
+    // 【補足】入力順（user, extension, project, workspace, system）に関係なく、
+    // 出力は user → project → workspace → system → extension の固定順に並び、
+    // 各グループに見出し用の displayName が付くことを確認する。
     it('should group servers by source', () => {
       const servers: MCPServerDisplayInfo[] = [
         {
@@ -99,6 +108,7 @@ describe('MCP utils', () => {
       expect(getStatusColor(MCPServerStatus.CONNECTED)).toBe('green');
       expect(getStatusColor(MCPServerStatus.CONNECTING)).toBe('yellow');
       expect(getStatusColor(MCPServerStatus.DISCONNECTED)).toBe('red');
+      // 【補足】想定外の値は既定値（gray）にフォールバックすることを確認。`as` で enum 外の値を無理やり渡している。
       expect(getStatusColor('unknown' as MCPServerStatus)).toBe('gray');
     });
   });
@@ -113,6 +123,7 @@ describe('MCP utils', () => {
   });
 
   describe('truncateText', () => {
+    // 【補足】省略記号 '...' を含めて maxLength 文字に収める（'hello world' → 'hello...' で 8 文字）。
     it('should truncate text longer than maxLength', () => {
       expect(truncateText('hello world', 8)).toBe('hello...');
     });
@@ -123,6 +134,8 @@ describe('MCP utils', () => {
   });
 
   describe('formatServerCommand', () => {
+    // 【補足】HTTP 接続のサーバーは URL と (http)、ローカルプロセスとして起動するサーバーは
+    // コマンド + 引数と (stdio) を表示する。どちらの設定もなければ 'Unknown'。
     it('should format http URL', () => {
       const server = {
         config: { httpUrl: 'http://localhost:3000' },
@@ -143,6 +156,8 @@ describe('MCP utils', () => {
     });
   });
 
+  // 【補足】name か description が欠けた MCP ツールは LLM に正しく渡せないため「無効」として扱われ、
+  // 一覧で警告表示される。空文字も undefined と同様に欠落とみなすことを確認する。
   describe('isToolValid', () => {
     it('should return true for valid tool with name and description', () => {
       expect(isToolValid('toolName', 'A description')).toBe(true);
@@ -164,6 +179,7 @@ describe('MCP utils', () => {
     });
   });
 
+  // 【補足】無効な理由を配列で返す関数。UI ではこの理由文字列がそのままユーザーに表示される。
   describe('getToolInvalidReasons', () => {
     it('should return empty array for valid tool', () => {
       expect(getToolInvalidReasons('toolName', 'A description')).toEqual([]);

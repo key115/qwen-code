@@ -2,6 +2,16 @@
 //!
 //! 動作の録画前に、Windows のホステッドランナーでデスクトップを整理する。
 
+// 【補足】このファイルの役割: GitHub Actions の Windows ランナー（github-hosted）では、
+// ランナー自身のコンソールウィンドウ（HostedComputeAgent など）がデスクトップに表示されている。
+// これが前面にあると、sentinel.rs の前面監視ウィンドウや録画・フォーカス判定を乱すため、
+// E2E の動作検証の前に最小化しておく。戻り値の文字列（"minimized" / "not_present" など）は
+// 何をしたかの記録用で、E2E レポートに残す想定【推測】。
+
+// 【補足】タイトルとウィンドウクラス名から「ランナーのコンソール」かを判定する。
+// クラスが従来のコンソール（ConsoleWindowClass）または Windows Terminal
+// （CASCADIA_HOSTING_WINDOW_CLASS）で、かつタイトルにランナー固有の文字列を含む場合だけ true。
+// テストからも呼べるよう `any(target_os = "windows", test)` で他 OS のテストビルドにも含めている。
 #[cfg(any(target_os = "windows", test))]
 fn is_hosted_runner_console(title: &str, class_name: &str) -> bool {
     let title = title.to_ascii_lowercase();
@@ -55,6 +65,12 @@ pub fn minimize_hosted_runner_console() -> Result<&'static str, String> {
         TRUE
     }
 
+    // 【補足】処理手順:
+    //   1. EnumWindows で全トップレベルウィンドウを列挙し、コールバック collect で該当ウィンドウを集める。
+    //      Win32 のコールバックには任意データを LPARAM（整数）で渡すしかないため、Vec へのポインタを
+    //      整数に変換して渡し、collect 側でポインタに戻している（unsafe が必要な理由）
+    //   2. 重複を除き、見つからなければ "not_present"
+    //   3. 最小化されていないものを SW_MINIMIZE で最小化し、100ms 待って全部最小化されたか再確認する
     let mut windows: Vec<HWND> = Vec::new();
     unsafe {
         let _ = EnumWindows(
@@ -94,6 +110,8 @@ pub fn minimize_hosted_runner_console() -> Result<&'static str, String> {
     Ok("not_applicable")
 }
 
+// 【補足】単体テスト: ランナーのコンソールだけを判定し、sentinel（Electron = Chrome_WidgetWin_1）や
+// タイトルに似た文字列を含むだけの別アプリは誤って最小化しないことを確認する。
 #[cfg(test)]
 mod tests {
     use super::is_hosted_runner_console;

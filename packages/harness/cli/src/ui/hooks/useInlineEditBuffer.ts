@@ -5,16 +5,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 設定画面などのリスト内で、1 項目の値をその場で編集する（インライン編集）ための
+// 1 行テキスト入力バッファー。カーソル移動・削除・Emacs 風の行削除（KILL_*）・単語削除・文字挿入を
+// reducer（editBufferReducer）で実装し、編集中はカーソルを 500ms ごとに点滅させる。
+// 主な呼び出し元: packages/harness/cli/src/ui/components/shared/SettingsListPanel.tsx の useInlineEditBuffer({ onCommit })。
+// cursorPos は UTF-16 単位ではなく「コードポイント単位」の位置。そのため cpLen / cpSlice を使って文字列を操作する。
+
 import { useReducer, useCallback, useEffect, useState } from 'react';
 import { cpSlice, cpLen, stripUnsafeCharacters } from '../utils/textUtils.js';
 import { findPrevWordStartInLine } from '../components/shared/text-buffer.js';
 
+// 【補足】editingKey は編集中の設定項目のキー（null なら編集していない）、buffer は編集中の文字列。
 export interface EditBufferState {
   editingKey: string | null;
   buffer: string;
   cursorPos: number;
 }
 
+// 【補足】判別可能なユニオン型（discriminated union）。type フィールドの値で種類を区別し、
+// switch (action.type) の各 case 内では TypeScript がその種類固有のフィールド（key, char など）を使えると推論する。
+// Java の sealed interface + record を switch で分岐する書き方に近い。
 export type EditBufferAction =
   | { type: 'START_EDIT'; key: string; initialValue: string }
   | { type: 'COMMIT_EDIT' }
@@ -35,6 +45,8 @@ const initialState: EditBufferState = {
   cursorPos: 0,
 };
 
+// 【補足】純粋関数の reducer。state を直接書き換えず、常に新しいオブジェクトを返す（React が変更を検知できるように）。
+// 変化が無い場合は同じ state をそのまま返し、不要な再レンダーを避ける。
 function editBufferReducer(
   state: EditBufferState,
   action: EditBufferAction,
@@ -145,6 +157,8 @@ function editBufferReducer(
         // while preserving multi-character IME input (e.g. CJK)
         // コードポイントが 32 未満の制御文字が残っていれば拒否する。
         // 日中韓文字などの IME による複数文字の入力は保持する。
+        // 【補足】Intl.Segmenter は文字列を「見た目上の 1 文字（書記素クラスタ）」単位に分割する標準 API。
+        // 結合文字や絵文字を壊さずに 1 文字ずつ判定できる。
         const segmenter = new Intl.Segmenter();
         const cps = Array.from(segmenter.segment(ch), (s) => s.segment).filter(
           (c) => (c.codePointAt(0) ?? 0) >= 32,
@@ -168,6 +182,7 @@ function editBufferReducer(
   }
 }
 
+// 【補足】onCommit は確定時に呼ばれ、false を返すと確定を拒否して編集状態を維持する（入力値の検証失敗など）。
 export interface UseEditBufferProps {
   onCommit: (key: string, value: string) => boolean | void;
 }
@@ -176,6 +191,8 @@ export function useInlineEditBuffer({ onCommit }: UseEditBufferProps) {
   const [state, dispatch] = useReducer(editBufferReducer, initialState);
   const [cursorVisible, setCursorVisible] = useState(true);
 
+  // 【補足】カーソル点滅。入力やカーソル移動のたびに依存配列が変わってタイマーが張り直され、
+  // 操作直後はカーソルが必ず表示される（打鍵中に消えて見えなくなるのを防ぐ）。
   useEffect(() => {
     if (!state.editingKey) {
       setCursorVisible(true);

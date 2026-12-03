@@ -13,6 +13,14 @@ import {
   type ConsoleLogPayload,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: core が発行するコンソールログ（CoreEvent.ConsoleLog）と標準出力系の出力
+// （CoreEvent.Output）を集めて、デバッグコンソール表示用のメッセージ一覧とエラー件数を保持する「グローバルストア」。
+// - 起動時に packages/harness/cli/src/interactiveCli.tsx が initializeConsoleStore() を呼んでイベントを購読する。
+// - 画面側は useConsoleMessages()（components/DebugConsoleView.tsx、DetailedMessagesDisplay.tsx）と
+//   useErrorCount()（AppContainer.tsx）で読む。
+// - React の外部ストア連携 API（useSyncExternalStore）を使う構成: モジュールスコープの変数に状態を置き、
+//   subscribe（購読登録）と getSnapshot（現在値の取得）を React に渡すと、値が変わったときにだけ再描画される。
+//   Java でいえば、static なオブザーバブルなリポジトリを UI から監視するイメージ。
 export interface UseErrorCountReturn {
   errorCount: number;
   clearErrorCount: () => void;
@@ -61,6 +69,11 @@ function notifyListeners() {
   }
 }
 
+// 【補足】タイマーで溜めたメッセージ（messageQueue）を一括で一覧に反映する。
+// 1. 既存配列をコピー（React は参照が変わらないと変更を検知しないため、新しい配列にする）。
+// 2. エラーなら件数を増やし、直前と同じ種類・内容なら count を増やして 1 行にまとめる。
+// 3. MAX_CONSOLE_MESSAGES（1000 件）を超えたら古いものから捨てる（メモリの無制限な増加を防ぐ）。
+// 4. 購読者に通知して再描画させる。
 function processQueue() {
   if (messageQueue.length === 0) return;
 
@@ -133,6 +146,8 @@ function getErrorCountSnapshot() {
 // --- Core Event Listeners (Always active at module level) ---
 // モジュール単位で常に有効なコアイベントのリスナー。
 
+// 【補足】どちらのハンドラーも 1 件あたり 10,000 文字で切り詰め、巨大なログでメモリや描画が重くならないようにする。
+// handleOutput の chunk はバイト列（Uint8Array）の場合があるので、TextDecoder で UTF-8 文字列に変換する。
 const handleConsoleLog = (payload: ConsoleLogPayload) => {
   let content = payload.content;
   const MAX_CONSOLE_MSG_LENGTH = 10000;

@@ -1,3 +1,16 @@
+// 【補足】このファイルの役割: ブラウザのデスクトップ通知（Web Notifications API）に関する E2E テスト。
+// Web Shell はページがバックグラウンド（フォーカスが無い）ときに、ツール実行の承認待ち（approval）、
+// ユーザーへの質問（ask_user_question）、ターン完了などを OS の通知で知らせる。
+// 加えて承認/質問パネルのヘッダーに「Task notifications」（ベル）ボタンがあり、通知の状態説明と
+// 許可操作を行うヘルプ（ポップオーバー）を表示する。
+// 検証の要点:
+// - 通知は出すが、通知のクリックで勝手に承認/回答しない（permissionRequests が 0 のまま）
+// - 通知本文に質問内容などの機密情報を含めない
+// - 履歴再生分やフォアグラウンド時は通知しない、設定オフなら通知しない
+// - ブラウザの通知許可ダイアログ（requestPermission）は自動では 1 回だけ。拒否/保留後に繰り返さない
+// - ヘルプのキーボード操作・テキスト選択・フォーカス維持が、承認パネルの操作と干渉しない
+// 本物の Notification はテストで観測しにくいため、captureNotifications() で window.Notification を
+// 偽物（記録用クラス）に差し替えている。
 import { expect, test, type Page } from '@playwright/test';
 import type { DaemonPermissionRequestEvent } from '@qwen-code/sdk/daemon';
 import {
@@ -7,6 +20,7 @@ import {
   turnCompleteEvent,
 } from './utils/mockDaemon';
 
+// 【補足】偽 Notification が記録する 1 件分の通知（タイトル・オプション・クリックハンドラー）。
 interface CapturedNotification {
   title: string;
   options: NotificationOptions;
@@ -14,6 +28,14 @@ interface CapturedNotification {
   close(): void;
 }
 
+// 【補足】`declare global` で window オブジェクトにテスト用のプロパティ型を追加する（型宣言のみで実行時の効果は無い）。
+// これにより page.evaluate 内で window.__taskNotifications などを型安全に参照できる。
+// - __taskNotifications: 生成された通知の記録
+// - __taskNotificationFocused: document.hasFocus() が返す値（false＝バックグラウンド扱い）
+// - __taskNotificationPermissionRequests: requestPermission() が呼ばれた回数
+// - __taskNextNotificationPermission: 次の requestPermission() の結果
+// - __taskHoldNotificationPermission / __taskResolveNotificationPermission: 許可ダイアログを
+//   「ユーザーが応答中」の状態で保留し、後からテストが結果を返すための仕掛け
 declare global {
   interface Window {
     __taskNotifications: CapturedNotification[];
@@ -27,12 +49,20 @@ declare global {
   }
 }
 
+// 【補足】captureNotifications() の設定。enabled: Web Shell 側の通知設定、permission: ブラウザの通知許可状態
+// （'unavailable' なら Notification API 自体が無い環境）、savedPreference: 設定を localStorage に保存済みにするか。
 interface NotificationCaptureOptions {
   enabled?: boolean;
   permission?: NotificationPermission | 'unavailable';
   savedPreference?: boolean;
 }
 
+// 【補足】ページ読み込み前に実行されるスクリプト（addInitScript）で通知まわりのブラウザ API を差し替える:
+// 1. 初回だけ localStorage に通知設定を書く（sessionStorage のフラグでリロード時の再設定を防ぐ）
+// 2. document.hasFocus と visibilityState を固定値/テスト制御の値に置き換える
+// 3. window.Notification を記録用の偽クラスに置き換える。permission と requestPermission() の呼び出し回数は
+//    sessionStorage に保存し、リロードをまたいでも「既に 1 回尋ねた」ことを検証できるようにする
+// 引数 options に boolean を渡した場合は enabled の指定として扱う。
 async function captureNotifications(
   page: Page,
   options: boolean | NotificationCaptureOptions = true,
@@ -104,6 +134,9 @@ async function captureNotifications(
   );
 }
 
+// 【補足】ユーザーの対応が必要な permission_request イベントを作る。kind が 'approval' なら通常のツール実行承認、
+// 'question' なら ask_user_question ツール（選択肢付きの質問）としての要求になる。
+// 質問文の "private deployment" や選択肢 "Staging" は、通知本文に漏れていないことを確認するための目印。
 function actionRequest(
   sessionId: string,
   kind: 'approval' | 'question',
@@ -134,6 +167,9 @@ function actionRequest(
   }) as DaemonPermissionRequestEvent;
 }
 
+// 【補足】ライブで届いた承認/質問に対して通知が 1 件出ること、タイトルと本文が定型文で機密情報を含まないこと、
+// 同じ要求が再送されても重複通知しないこと、通知クリックで承認/回答を送らないこと、
+// そしてその後のターン完了で「完了」通知が別に出る（承認通知が完了通知を消費しない）ことを確認する。
 for (const kind of ['approval', 'question'] as const) {
   test(`notifies for a live ${kind} without approving it or consuming completion @smoke`, async ({
     page,
@@ -198,6 +234,8 @@ for (const kind of ['approval', 'question'] as const) {
 test('keeps history and foreground requests silent and allows a later background request', async ({
   page,
 }, testInfo) => {
+  // 【補足】(1) 履歴として再生された承認要求では通知しない、(2) ページにフォーカスがある（前面）ときの要求でも
+  // 通知しない、(3) その後バックグラウンドになってから届いた要求には通知する、の 3 段階を確認する。
   await captureNotifications(page);
   const scenario = createWebShellDaemonScenario({ events: [] });
   scenario.events = [actionRequest(scenario.sessionId, 'approval')];
@@ -244,6 +282,7 @@ test('keeps history and foreground requests silent and allows a later background
 test('does not notify when the existing browser notification setting is off', async ({
   page,
 }, testInfo) => {
+  // 【補足】Web Shell の通知設定がオフなら、ブラウザの許可があっても通知しない。
   await captureNotifications(page, false);
   const scenario = createWebShellDaemonScenario({ events: [] });
   const daemon = await installMockDaemon(page, scenario, {
@@ -259,6 +298,8 @@ test('does not notify when the existing browser notification setting is off', as
   expect(await page.evaluate(() => window.__taskNotifications.length)).toBe(0);
 });
 
+// 【補足】ページ上の有限回のアニメーション（ポップオーバーの出現など）が終わるまで待つ。
+// 無限ループのアニメーション（スピナー等）は終わらないので除外している。位置やスクリーンショットを安定させる目的。
 async function waitForAnimations(page: Page) {
   await page.evaluate(async () => {
     await Promise.all(
@@ -273,6 +314,7 @@ async function waitForAnimations(page: Page) {
   });
 }
 
+// 【補足】セッションを開き、承認または質問の要求を 1 件流してパネルを表示させるまでの共通準備。
 async function openActionPanel(
   page: Page,
   baseURL: string,
@@ -294,6 +336,13 @@ async function openActionPanel(
   return { scenario, daemon };
 }
 
+// 【補足】承認/質問パネルのヘッダーにあるベルボタンのヘルプ（ポップオーバー）を詳しく検証する:
+// 1. ホバーで表示され、ヘルプ上にマウスを移しても閉じない（操作できる）
+// 2. 許可済みなら「Enabled for this site.」を成功色（--success-color）のアイコン付きで表示
+// 3. 画面内に収まり、macOS / Windows の通知設定手順を <details> で開閉できる
+// 4. ヘルプ内で 1 や Ctrl+Enter を押しても、承認パネルのショートカットとして解釈されない
+// 5. Escape で閉じてフォーカスがボタンに戻る、ArrowDown でヘルプへフォーカス移動、クリックでも開く
+// いずれの操作でも承認/回答が送られない（permissionRequests が 0）ことを繰り返し確認する。
 for (const kind of ['approval', 'question'] as const) {
   test(`exposes interactive browser notification help in the ${kind} header @smoke`, async ({
     page,
@@ -326,6 +375,8 @@ for (const kind of ['approval', 'question'] as const) {
     await expect(enabledStatus).toBeDisabled();
     const successIcon = enabledStatus.locator('svg');
     await expect(successIcon).toBeVisible();
+    // 【補足】CSS 変数 --success-color の実際の色を知るため、一時的な要素に color: var(--success-color) を
+    // 設定して計算済みの色を取り出し、アイコンの色と比較する。
     const iconColors = await successIcon.evaluate((icon) => {
       const reference = document.createElement('span');
       reference.style.color = 'var(--success-color)';
@@ -400,6 +451,12 @@ for (const kind of ['approval', 'question'] as const) {
 test('attempts permission once across panels and reload, then allows a manual grant @smoke', async ({
   page,
 }, testInfo) => {
+  // 【補足】通知許可が未決定（default）で設定も未保存の状態から:
+  // 1. 最初の承認要求で自動的に 1 回だけ許可ダイアログ（requestPermission）を出す
+  // 2. 別の要求（質問）が来ても、リロードしても、自動では二度と尋ねない（回数は 1 のまま）
+  // 3. ヘルプの「Allow notifications」で手動なら再度尋ねられる。保留中は「Waiting for your permission…」
+  //    を表示してボタンを無効化し、マウスが離れてもヘルプを閉じない
+  // 4. 許可されると「Enabled for this site.」になり、フォーカスはベルボタンに戻る
   await captureNotifications(page, {
     permission: 'default',
     savedPreference: false,
@@ -472,6 +529,9 @@ test('attempts permission once across panels and reload, then allows a manual gr
   expect(daemon.permissionRequests()).toHaveLength(0);
 });
 
+// 【補足】ブラウザの許可が未決定（default）・拒否（denied）・API 自体が無い（unavailable）の各場合に、
+// ヘルプが状況を説明し、自動で許可ダイアログを出さないことを確認する。default なら「Allow notifications」を
+// 押せるが、denied / unavailable ではブラウザ側で解決するしかないためボタンは無効で説明文を表示する。
 for (const permission of ['default', 'denied', 'unavailable'] as const) {
   test(`explains ${permission} notifications without an automatic prompt`, async ({
     page,
@@ -518,6 +578,7 @@ for (const permission of ['default', 'denied', 'unavailable'] as const) {
 test('shows localized notification help in the question header', async ({
   page,
 }, testInfo) => {
+  // 【補足】中国語 UI でヘルプ本文が翻訳され、画面内に収まって表示されることを確認する。
   await captureNotifications(page);
   await openActionPanel(
     page,
@@ -549,6 +610,8 @@ test('shows localized notification help in the question header', async ({
 test('enables an explicitly off preference with existing browser permission', async ({
   page,
 }, testInfo) => {
+  // 【補足】ブラウザの許可は既にあるが Web Shell の設定を明示的にオフにしている場合、ヘルプの
+  // 「Enable notifications」で設定だけをオンにでき、ブラウザの許可ダイアログは出さない。
   await captureNotifications(page, false);
   await openActionPanel(page, String(testInfo.project.use.baseURL), 'question');
   const button = page.getByRole('button', {
@@ -567,6 +630,9 @@ test('enables an explicitly off preference with existing browser permission', as
   ).toBe(0);
 });
 
+// 【補足】ホバーで開いたヘルプの文章をマウスのドラッグで選択してもヘルプが閉じず、選択した文字列を
+// クリップボードにコピーできること（ヘルプ内の手順をコピーしたいユーザーのため）。
+// クリップボードの読み書きにはブラウザ権限が必要なので grantPermissions で付与している。
 for (const kind of ['approval', 'question'] as const) {
   test(`keeps notification help open while dragging to select text in the ${kind} panel`, async ({
     page,
@@ -607,6 +673,9 @@ for (const kind of ['approval', 'question'] as const) {
   });
 }
 
+// 【補足】承認パネルの選択肢にフォーカスがある状態でベルにホバーしてヘルプを開いても、フォーカスは選択肢に
+// 残ったまま。その間に 1 / Ctrl+Enter を押しても選択や送信が起きない（ヘルプ表示中はショートカットを隔離）。
+// 1 回目の Escape はヘルプを閉じるだけ、2 回目の Escape で初めてパネルのキャンセル（optionId: 'cancel'）が送られる。
 for (const kind of ['approval', 'question'] as const) {
   test(`isolates hover-opened help while a ${kind} option retains focus @smoke`, async ({
     page,
@@ -655,6 +724,9 @@ for (const kind of ['approval', 'question'] as const) {
 test('does not repeat a dismissed manual authorization when an action arrives @smoke', async ({
   page,
 }, testInfo) => {
+  // 【補足】設定画面（UI カテゴリ）から手動で通知許可を求めて、ユーザーがダイアログを閉じた（結果 default）場合、
+  // その後に承認/質問が届いても自動で再度尋ねないこと（リロード後も回数 1 のまま）。
+  // ベルボタンの title が「Waiting for your permission…」→「Notifications are not authorized yet.」と変わることも確認する。
   await captureNotifications(page, {
     permission: 'default',
     savedPreference: false,

@@ -129,12 +129,18 @@ function createClient() {
   return { client, getTurnIndexPage, getTranscriptPage };
 }
 
+// 【補足】configure 直後に非同期で始まる先頭インデックス取得（refreshHead）が終わるまで待つ。
+// vi.waitFor はコールバックの expect が通るまで繰り返し待つ（ポーリング）ユーティリティ。
+// `ReturnType<typeof f>` は関数 f の戻り値の型を取り出す TypeScript の型演算。
 async function flushInitialHead(
   store: ReturnType<typeof createDaemonTurnNavigationStore>,
 ) {
   await vi.waitFor(() => expect(store.getSnapshot().mode).not.toBe('loading'));
 }
 
+// 【補足】materializeTranscriptEvents（daemon イベント → 表示用ブロック変換）のテスト用実装。
+// 除外対象以外の記録 1 件につき、SDK の appendLocalUserTranscriptMessage で本物と同じ形のユーザーブロックを作る
+// （ブロック ID の採番規則を本番と揃えるため）。encounteredRecordIds には除外分も含めた全記録を返す。
 function materialize(
   events: readonly DaemonEvent[],
   nextBlockOrdinal: number,
@@ -163,6 +169,7 @@ function materialize(
   };
 }
 
+// 【補足】セッションを設定し、先頭インデックスの取得が終わって mode が 'ready' になるまで待つ共通前処理。
 async function ready(
   store: ReturnType<typeof createDaemonTurnNavigationStore>,
   client: DaemonTurnNavigationClient,
@@ -171,6 +178,7 @@ async function ready(
   await vi.waitFor(() => expect(store.getSnapshot().mode).toBe('ready'));
 }
 
+// 【補足】turnPage の短縮形。totalTurns を明示指定でき、「途中のページ」（start + 件数 < totalTurns）も作れる。
 function indexPage(
   ids: string[],
   start = 0,
@@ -180,6 +188,9 @@ function indexPage(
 }
 
 describe('createDaemonTurnNavigationStore', () => {
+  // 【補足】maxHistoricalPages=1 で、選択中（ジャンプ先）のターンのページが 1 枚ある状態から、ライブ端より前の履歴
+  // （openBeforeLive）を開こうとすると容量不足で 'window is full' エラーになり、選択中ページと選択状態は保たれる。
+  // ユーザーがジャンプして見ているページを、別ビューの読み込みが勝手に消さないことの検証。
   it('protects the legacy selected page when opening a sequential viewport', async () => {
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
     getTurnIndexPage.mockResolvedValue(turnPage(0, ['turn-0']));
@@ -206,6 +217,7 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(snapshot.historicalPages.has(location.pageId!)).toBe(true);
   });
 
+  // 【補足】上と同じ状況で、さらにビューポートがそのページをピン留め（setViewportAnchor）している場合も保護されることを検証する。
   it('retains a viewport-pinned legacy selection under sequential capacity pressure', async () => {
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
     getTurnIndexPage.mockResolvedValue(turnPage(0, ['turn-0']));
@@ -230,6 +242,9 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】過去ページ上のターンを選択した後、ライブにあるターンへ選択を移すと、過去ページは「選択中」として
+  // 保護されなくなり、openBeforeLive で新しいページに置き換えられる（maxHistoricalPages=1）ことを検証する。
+  // ピン留めあり（true）の場合は、ピンを外すまでは置き換えられず 'window is full' になる。
   it.each([false, true])(
     'releases a historical selection after moving to live with viewport pin=%s',
     async (viewportPinned) => {
@@ -280,6 +295,9 @@ describe('createDaemonTurnNavigationStore', () => {
     },
   );
 
+  // 【補足】client 無しで configure（＝切断）しても、ビューポートのスナップショット（revision・ページ・レンジ）は
+  // そのまま残し connected=false にするだけ（再接続までスクロール位置を保つ）。一方、別の owner の client で
+  // 再設定（＝新しい接続）すると revision が進み、古い表示に基づく検索結果などを無効にできることを検証する。
   it('keeps the frozen viewport identity on disconnect but retires it for a new owner', async () => {
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
     getTurnIndexPage.mockResolvedValue(turnPage(0, ['turn']));
@@ -306,6 +324,9 @@ describe('createDaemonTurnNavigationStore', () => {
     await flushInitialHead(store);
   });
 
+  // 【補足】openBeforeLive は、開く直前に先頭インデックスを再取得し、その最新スナップショット（'fresh'）で
+  // 履歴を要求することを検証する。ユーザー発言を含まない（ツール出力だけの）ページでも逐次型レンジとして開け、
+  // ターンジャンプ用の legacy レンジ（historicalRanges）には混ざらない。
   it('opens a sequential tool-only page with a fresh snapshot and no legacy range', async () => {
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
     client.materializeTranscriptEvents = (events, ordinal, excluded) => ({
@@ -337,6 +358,9 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().historicalPages.size).toBe(0);
   });
 
+  // 【補足】openBeforeLive の応答待ちの間に要求が無効になった（isCurrent() が false。ユーザーが別操作をした）場合、
+  // 応答が届いても取り込まずに 'History view changed' で reject することを検証する。
+  // 応答 Promise は resolve 関数を外に取り出して、テスト側で好きなタイミングで完了させている。
   it('rejects a cancelled bootstrap without admitting its response', async () => {
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
     getTurnIndexPage.mockResolvedValue(turnPage(0, ['turn']));
@@ -359,6 +383,11 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getViewportSnapshot().pages.size).toBe(0);
   });
 
+  // 【補足】ライブウィンドウが先へ進んで（a1 → a2）過去ページとの接続が切れた後に、会話検索で見つけた 'a1' の位置を解決する。
+  // 手順: 1) turn を locate して newer が live のレンジを作る 2) ライブを a2 に進める（revision は変えない）
+  //       3) scanConversation で a1 を検索 4) locateViewportSearchHit で表示位置を解決。
+  // reachable=true（ライブ端から永続履歴を遡れる）なら beforeRecordId='a2' で 1 回だけ取得して historical 位置を返し、
+  // false なら通信せずに「メッセージは利用不可」で reject する。
   it.each([true, false])(
     'searches across a trimmed live boundary only when it can reopen (reachable=%s)',
     async (reachable) => {
@@ -437,6 +466,10 @@ describe('createDaemonTurnNavigationStore', () => {
     },
   );
 
+  // 【補足】ターンジャンプで作ったレンジ（newer=live）が、ライブ端の移動（live-1 → live-2）で切り離された後に newer 方向を読み込む。
+  // ストアはまず最新スナップショットで「live-2 の手前」から遡り（late）、さらにギャップ（gap, live-1）を埋めて、
+  // 最後に再び live に接続する。atRecordId（ターンへの再ジャンプ）は一切使わないこともモックで確かめる
+  // （使われたら 'invalid_turn_anchor' エラーを投げる仕掛け）。
   it('recovers a trimmed live connection for a globally located range before continuing', async () => {
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
     getTurnIndexPage.mockResolvedValue(turnPage(0, ['turn', 'live-1']));
@@ -505,6 +538,9 @@ describe('createDaemonTurnNavigationStore', () => {
     ).toEqual(['turn', 'gap', 'live-1', 'late']);
   });
 
+  // 【補足】逐次型レンジでの同様の回復。ライブにまだ重なり（'old' がライブにある＝hasLiveOverlap=true）がある間は
+  // newer の読み込みをしても通信しない（不要）。重なりが無くなったら、最新スナップショットで live-2 の手前から
+  // 読み込み、既知の 'old' を除いて live-1 を追加し、境界を live に戻す。
   it('recovers the new live-trim gap from the fresh before-origin', async () => {
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
     getTurnIndexPage.mockResolvedValue(turnPage(0, ['turn']));
@@ -548,6 +584,11 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getViewportSnapshot().ranges[0]?.newer.kind).toBe('live');
   });
 
+  // 【補足】送信したプロンプトの 3 つの出来事 — admit（受理の記録）/ echo（ライブに自分の発言ブロックが出る）/
+  // index（インデックスに turn-1 が載る）— が、どの順番で起きても turn-1 がライブの echo ブロックに正しく
+  // 結び付く（promptId で突き合わせる）ことを 6 通りの順列で検証する。さらに turn-0 から newer を読み込んでも
+  // turn-1 を過去ページに重複して入れずに live で止まり、echo が消えたら turn-1 の位置も消えることを確かめる。
+  // `(...order)` は残余引数（rest parameter）で、it.each の各行の要素を配列として受け取る。
   it.each([
     ['admit', 'echo', 'index'],
     ['echo', 'admit', 'index'],
@@ -606,6 +647,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().locations.has('turn-1')).toBe(false);
   });
 
+  // 【補足】ライブの echo ブロックとターンの対応付けは promptId の一致だけで行い、本文が同じ（'turn-0'）でも
+  // promptId が違えば結び付けない。また巻き戻し（session.rewound）後のインデックス再取得で対応は破棄される。
   it('does not bind a queued echo by text or retain its identity after rewind', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -626,6 +669,9 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().locations.size).toBe(0);
   });
 
+  // 【補足】older 方向の読み込みが失敗してエラー状態になった後、newer 方向の読み込みで最古ページが追い出されると
+  // older 境界は作り直されて loadable になる。その時点で古いエラーは無意味なので消え、retry() は何も再要求しない
+  // （getTranscriptPage は計 4 回のまま）ことを検証する。
   it('clears a boundary error when opposite-direction eviction repairs the boundary', async () => {
     const store = createDaemonTurnNavigationStore({ maxHistoricalPages: 2 });
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -662,6 +708,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(getTranscriptPage).toHaveBeenCalledTimes(4);
   });
 
+  // 【補足】インデックス（メタデータ）取得の失敗は、その後の無関係な境界読み込みの成功では消えずに残り、
+  // retry() で失敗した序数 0 のページを同じスナップショットで再取得することを検証する。
   it('retries an independent metadata failure after a successful boundary load', async () => {
     const store = createDaemonTurnNavigationStore({ indexPageSize: 1 });
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -695,6 +743,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().error).toBeUndefined();
   });
 
+  // 【補足】'window is full' は再試行可能（retryable=true）なエラー。選択ページを別のターンへ移して保護対象が
+  // 変われば、retry() で同じ読み込みが成功し、古いページ（turn-3）が追い出されることを検証する。
   it('allows a window-full retry after the selected page moves', async () => {
     const store = createDaemonTurnNavigationStore({ maxHistoricalPages: 2 });
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -731,6 +781,7 @@ describe('createDaemonTurnNavigationStore', () => {
     ).toEqual(['turn-4', 'turn-5']);
   });
 
+  // 【補足】daemon がターンナビ機能に対応していない（supported=false）なら 'legacy' モードのままで、通信もしない。
   it('stays legacy and issues no request when the capability is absent', () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -741,6 +792,12 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(getTurnIndexPage).not.toHaveBeenCalled();
   });
 
+  // 【補足】12 ターン・最大 3 ページの総合シナリオ。モックの getTranscriptPage は 2 件ずつ返す疑似サーバーで、
+  // 要求の種類（atRecordId=ジャンプ / beforeRecordId=遡り / cursor=前方カーソル）に応じてページを切り出す。
+  // 1. turn-8 にジャンプし、選択を 8→6→4→2 と動かしながら older を読む。上限 3 ページなので新しい側が追い出され、
+  //    記録の重複は常に無い。最後は turn-0〜5 が残り、newer 境界は「turn-8 と turn-5 の間のギャップ」要求になる。
+  // 2. 選択を 4→6→8 と動かしながら newer を読むと、ギャップを遡り要求で埋めつつ前方カーソルへ復帰し、
+  //    最後は 'forward:10' のカーソルで末尾まで読み終えて newer は 'end' になる。
   it('recovers evicted newer pages through backward-only gaps and resumes forward cursors', async () => {
     const ids = Array.from({ length: 12 }, (_, i) => `turn-${i}`);
     const store = createDaemonTurnNavigationStore({ maxHistoricalPages: 3 });
@@ -815,6 +872,10 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】newer 側のギャップ回復中の 3 つの異常系を検証する（前準備で turn-3 → 2 → 1 と遡り、turn-3 が追い出された状態）:
+  //   - overlap    : 応答が既知の記録と全部重なる → 重複を入れず、境界は 'end'
+  //   - disconnect : 応答待ちの間に切断（client 無しで configure）→ 遅れて届いた応答は捨て、ページは変えない
+  //   - no-progress: 何度読んでも進まない → 無限ループせず 'did not advance' エラー（retryable）にする
   it.each(['overlap', 'disconnect', 'no-progress'] as const)(
     'guards %s while recovering a newer gap',
     async (scenario) => {
@@ -908,6 +969,8 @@ describe('createDaemonTurnNavigationStore', () => {
     },
   );
 
+  // 【補足】接続時に取得するのは最新（末尾）のインデックスページ 1 枚だけ（limit=200）で、全 802 ターンを読まなくても
+  // 総ターン数（totalTurns）は正確に公開されることを検証する（巨大セッションでも初期表示を軽くするため）。
   it('loads only the newest index page while exposing the exact total', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -927,6 +990,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect([...store.getSnapshot().indexPages.keys()]).toEqual([800]);
   });
 
+  // 【補足】1 ページ内に同じ turnId が重複する不正なインデックス応答は受け入れず、'degraded'（初期取得エラー）にする。
+  // daemon の応答を信頼しすぎない防御的チェックの検証。
   it('rejects duplicate durable identities in one index page', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -944,6 +1009,9 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】先頭インデックス取得の途中で、同じ owner を持つ client（`{ ...client }` は浅いコピーで owner は同一参照）で
+  // 再 configure しても、進行中の要求は捨てずにそのまま使い、2 回目の取得もしないことを検証する
+  // （React の再レンダーで configure が繰り返し呼ばれても無駄な通信をしないため）。
   it('keeps an in-flight request across equivalent owner bindings', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -968,6 +1036,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(getTurnIndexPage).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】任意の序数（200）のインデックスを読むときは、ページ境界に揃えた start=200 で、先頭取得時と同じ
+  // スナップショット（'snapshot-1'。凍結された時点）を指定して要求することを検証する（途中で会話が伸びても位置がずれない）。
   it('loads an aligned frozen metadata page for an arbitrary ordinal', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -987,6 +1057,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect([...store.getSnapshot().indexPages.keys()]).toEqual([800, 200]);
   });
 
+  // 【補足】同じスナップショットのはずなのに、既存ページと重なる序数 1 の turnId が食い違う（wrong-turn-1）ページは
+  // 'Frozen turn-index page changed' として拒否し、キャッシュに入れずにエラー（operation='index'）として記録する。
   it('rejects conflicting overlap from an arbitrary metadata page', async () => {
     const store = createDaemonTurnNavigationStore({ indexPageSize: 2 });
     const { client, getTurnIndexPage } = createClient();
@@ -1011,6 +1083,8 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】インデックスページ数の上限（maxIndexPages=2）を超えたら、先頭ページ（800）は残し、選択されていない
+  // ページ（0）を追い出す。追い出しても総ターン数（totalTurns）は変わらない。
   it('evicts unselected metadata pages without changing the logical count', async () => {
     const store = createDaemonTurnNavigationStore({ maxIndexPages: 2 });
     const { client, getTurnIndexPage } = createClient();
@@ -1028,6 +1102,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().totalTurns).toBe(801);
   });
 
+  // 【補足】上限 1 ページでは「先頭ページ」と「選択中ターンのページ」の両方を保持できないので、ターンナビを諦めて
+  // 'legacy' モード（fallbackReason='too_large'）へ退避し、キャッシュも空にすることを検証する。
   it('falls back when the selected and head metadata pages cannot both fit', async () => {
     const store = createDaemonTurnNavigationStore({ maxIndexPages: 1 });
     const { client, getTurnIndexPage } = createClient();
@@ -1048,6 +1124,7 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】序数 0 のインデックス取得が一時的に失敗したら、エラーに序数 0 を記録し、retry() でまさにその序数を再取得する。
   it('retries the exact failed metadata ordinal', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -1073,6 +1150,9 @@ describe('createDaemonTurnNavigationStore', () => {
     );
   });
 
+  // 【補足】先頭インデックスを再取得してスナップショットが snapshot-2 に変わっても、末尾にターンが追加されただけ
+  // （append 互換）なら、既に読んだ序数 0 のページは snapshot-1 のまま有効。そのターンを開くときも、
+  // そのページが持つ snapshot-1 で過去ページを要求することを検証する。
   it('keeps an older page snapshot after an append-compatible head refresh', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1110,6 +1190,8 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】序数 0 のページを snapshot-1 で取得中に、先頭の再取得で snapshot-2（ターン追加のみ）に進んだ場合でも、
+  // 遅れて届いた snapshot-1 のページは互換なので捨てずに取り込む（総ターン数は新しい 802）ことを検証する。
   it('admits an old-snapshot metadata page across a compatible append', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -1151,6 +1233,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().indexPages.get(0)?.snapshot).toBe('snapshot-1');
   });
 
+  // 【補足】一度切断（client 無し）してから同じ client で再接続すると、切断中に増えたかもしれないターンを反映するため
+  // 先頭インデックスを再取得する（totalTurns が 1 → 2 になる）。
   it('refreshes the head when the same session owner reconnects', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -1170,6 +1254,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().totalTurns).toBe(2);
   });
 
+  // 【補足】ライブに無いターンを locate すると、atRecordId（ターン ID）＋インデックスページのスナップショットで過去ページを取得し、
+  // historical の位置（ページ ID で名前空間化されたブロック ID）を返すことを検証する。
   it('opens an arbitrary turn with the snapshot carried by its index page', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1194,6 +1280,9 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】newer 境界の読み込みが 409（スナップショット失効）で失敗したら、どのレンジ・どの方向かをエラーに記録する。
+  // 409 を受けてストアは先頭インデックスを再取得するが、その後もエラー情報は残り、retry() で同じ境界を再読み込みできる。
+  // `Object.assign(new Error(...), { status: 409 })` は HTTP ステータス付きのエラーを手軽に作る書き方。
   it('retains and retries the exact failed range boundary', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1235,6 +1324,11 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().historicalPages.size).toBe(2);
   });
 
+  // 【補足】loadViewportBoundary の beforeAdmit コールバック（取り込み直前にスクロール位置などを記録するためのフック）が
+  // 「要求がまだ有効なとき」だけ、取り込み「前」（ページがまだ 1 枚）に呼ばれることを 3 パターンで検証する:
+  //   - current               : 呼ばれて、ページが 2 枚に増える
+  //   - cancel-before-response: 応答前に無効化 → 呼ばれず、取り込まれない
+  //   - cancel-in-callback    : コールバック内で無効化 → 呼ばれるが、取り込まれない
   it.each(['current', 'cancel-before-response', 'cancel-in-callback'])(
     'runs the pre-admission capture only for the current boundary: %s',
     async (mode) => {
@@ -1277,6 +1371,8 @@ describe('createDaemonTurnNavigationStore', () => {
     },
   );
 
+  // 【補足】newer 境界の読み込み中に切断すると、境界は loading から元の loadable（カーソル next-1）へ即座に戻り、
+  // 遅れて届いた応答は取り込まない。境界が loading のまま固まって二度と読めなくなる事態を防ぐ。
   it('releases a loading boundary when its session owner disconnects', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1315,6 +1411,8 @@ describe('createDaemonTurnNavigationStore', () => {
     );
   });
 
+  // 【補足】レンジの境界を読み込み中に、別ターンへのジャンプでそのレンジが追い出された（maxHistoricalPages=1）場合、
+  // 遅れて届いた応答（turn-late）は捨てられ、新しい選択（turn-1）とそのレンジだけが残り、エラーにもならない。
   it('drops a boundary result after its range is evicted', async () => {
     const store = createDaemonTurnNavigationStore({ maxHistoricalPages: 1 });
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1354,6 +1452,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().error).toBeUndefined();
   });
 
+  // 【補足】ターンの記録 ID（turn-0）を sourceRecordIds に持つブロックがライブにあれば、過去ページを取得せず
+  // そのライブブロックの位置を返す（不要な通信をしない）。
   it('uses an exact live source record locator without loading history', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1371,6 +1471,9 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(getTranscriptPage).not.toHaveBeenCalled();
   });
 
+  // 【補足】ライブとの接続判定はユーザー発言だけでなく assistant 等の記録でも行う。newer の読み込みで
+  // ライブにある assistant-live に到達したら境界は 'live' になる。途中で supported=false → true と切り替えているのは、
+  // 再設定後もライブの記録 ID がページテーブルへ正しく伝わり直すことを確かめるため【推測】。
   it('detects a historical boundary that overlaps a non-user live record', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1400,6 +1503,10 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】インデックス取得前に 2 つのプロンプトを受理（同じラベル）→ 仮ターン 2 件で effectiveTurnCount=2。
+  // インデックスに promptId='prompt-exact' の turn-0 が載ると、ラベルではなく promptId が一致する仮ターンだけが
+  // 正式ターンに置き換わり（prompt-other は仮のまま）、turn-0 の位置は受理時の blockId（live-user-1）になる。
+  // ライブに他のブロックが増えても位置は変わらず、ライブブロックが消えると位置も消える。
   it('reconciles an admitted prompt only by exact prompt identity', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -1454,6 +1561,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().locations.has('turn-0')).toBe(false);
   });
 
+  // 【補足】上とは逆に、インデックスが先に届き、後から受理（recordPromptAdmitted）が来た場合（競合 race の逆順）。
+  // 仮ターンは作らず、promptId が一致する turn-0 にライブブロックの位置（別名 alias）を直接結び付ける。
   it('attaches an exact live alias when metadata wins the admission race', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -1480,6 +1589,8 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】promptId が一致しなくても、仮ターンのブロック（live-user-1）が記録 ID turn-0 を持っていれば、
+  // インデックスの turn-0 と同一とみなして仮ターンを解消する（ターン数は 1 のまま二重に数えない）。
   it('reconciles a provisional by exact live record identity', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -1505,6 +1616,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().effectiveTurnCount).toBe(1);
   });
 
+  // 【補足】blockId 無しで受理された仮ターンは、同じ promptId を持つライブブロックが現れたときにその位置を得て、
+  // ブロックが消えると位置も外れる（仮ターン自体はインデックスに載るまで残る）。
   it('attaches and clears a provisional locator by exact live prompt identity', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -1527,6 +1640,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().provisionalTurns[0]?.blockId).toBeUndefined();
   });
 
+  // 【補足】インデックスに載らない仮ターンが上限（ここでは indexPageSize=1）を超えて溜まりそうになったら、
+  // メモリが際限なく増えるのを防ぐため 'legacy' モードへ退避し、仮ターンも捨てる。
   it('falls back before unreconciled provisional metadata can grow unbounded', async () => {
     const store = createDaemonTurnNavigationStore({ indexPageSize: 1 });
     const { client, getTurnIndexPage } = createClient();
@@ -1544,6 +1659,8 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】先頭の再取得で同じ序数 0 のターン ID が変わった（turn-old → turn-new。巻き戻し等で履歴が書き換わった）場合、
+  // 連続性（lineage）が失われたとみなしてキャッシュと仮ターンを捨て、新しいスナップショットで作り直す。
   it('resets cached lineage when a head refresh changes overlapping identity', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -1570,6 +1687,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().provisionalTurns).toHaveLength(0);
   });
 
+  // 【補足】同じターン ID が別の序数へ移動した（turn-a が序数 0 → 2）場合も履歴の書き換えとみなし、
+  // キャッシュをリセットして新しいページだけを保持することを検証する。
   it('resets cached lineage when a durable identity moves ordinal', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -1602,6 +1721,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().provisionalTurns).toHaveLength(0);
   });
 
+  // 【補足】ターンへのジャンプの応答待ち中に別セッション（session-2）へ切り替わったら、遅れて届いた応答は捨て、
+  // locate の Promise は 'Selection changed' で reject。新しいセッションの状態に古いページが混ざらない。
   it('drops a late selected-page result after the active session changes', async () => {
     const store = createDaemonTurnNavigationStore();
     const first = createClient();
@@ -1635,6 +1756,8 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】上の同一セッション版。応答待ち中に機能が無効化（supported=false）されたら、応答を捨てて 'legacy'
+  // （fallbackReason='unsupported'）になり、選択もエラーも残さない。
   it('drops a late selected-page result after capability is revoked', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1666,6 +1789,9 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().error).toBeUndefined();
   });
 
+  // 【補足】ターン 0 へのビューポートジャンプ（first）の途中でターン 1 へのジャンプ（second）を始め、その後 first が
+  // 無効化されて reject されても、新しい選択（ターン 1）は消されないことを検証する。
+  // second が応答待ち（loading）でも完了済み（ready）でも同様で、古い要求の後始末が新しい選択を壊さないことが要点。
   it.each(['loading', 'ready'] as const)(
     'does not clear a newer %s selection when an older viewport request is cancelled',
     async (status) => {
@@ -1729,6 +1855,8 @@ describe('createDaemonTurnNavigationStore', () => {
     },
   );
 
+  // 【補足】locateOrdinal(0) の応答待ち中に locateOrdinal(1) が先に完了したら、後の選択が勝つ。遅れて届いた
+  // ターン 0 の応答は捨てられ（'Selection changed'）、過去ページはターン 1 の 1 枚だけになる。
   it('drops an older locate result after a later selection wins', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1763,6 +1891,8 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().historicalPages.size).toBe(1);
   });
 
+  // 【補足】先頭インデックスの取得で 413 + transcript_too_large（セッション全体が大きすぎる）を受けたら 'legacy' へ退避し、
+  // その判定をラッチ（latch: 一度立てたら保持）する。再接続や巻き戻しイベントがあっても再取得しない（取得は 1 回のみ）。
   it('latches loaded-only fallback on a 413 response', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage } = createClient();
@@ -1788,6 +1918,7 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(store.getSnapshot().fallbackReason).toBe('too_large');
   });
 
+  // 【補足】インデックス 1 ページだけでローカルのバイト予算（maxIndexBytes=1）を超える場合も 'legacy' へ退避する。
   it('falls back when one turn-index page exceeds the local cache', async () => {
     const store = createDaemonTurnNavigationStore({ maxIndexBytes: 1 });
     const { client, getTurnIndexPage } = createClient();
@@ -1804,6 +1935,9 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】過去ページ 1 枚がローカル予算（maxHistoricalBytes=1）を超えるのは何度やっても同じ結果なので、
+  // 再試行不可（retryable=false）のエラーにし、そのターンだけ 'unavailable' にする（ターンナビ全体は ready のまま）。
+  // retry() を呼んでも再取得しない（getTranscriptPage は 1 回のまま）ことも確かめる。
   it('keeps a local historical-page overflow non-retryable', async () => {
     const store = createDaemonTurnNavigationStore({ maxHistoricalBytes: 1 });
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1834,6 +1968,10 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】MCP App（MCP サーバーが返す HTML ベースの UI。例: グラフ描画）の巨大な HTML を含む過去ページは、
+  // ページ全体を失敗させる代わりに HTML を丸ごと空にして予算内に収め、代替テキスト（fallbackText）を表示させる。
+  // fallbackText が空の場合は既定の「サイズ上限超過のため省略」メッセージに置き換わることも検証する。
+  // %j は it.each のタイトルで値を JSON 形式で埋め込む書式（空文字が "" と表示される）。
   it.each(['chart rendered', ''])(
     'degrades oversized MCP App HTML with fallback %j instead of failing the historical page',
     async (fallbackText) => {
@@ -1846,6 +1984,10 @@ describe('createDaemonTurnNavigationStore', () => {
       // Two documents at the 4 MiB ceiling: each estimates at two bytes per
       // UTF-16 code unit, so together they exceed the default 16 MiB
       // historical-page budget.
+      //
+      // 日本語
+      // 上限の 4 MiB ちょうどの HTML 文書を 2 つ用意する。メモリ見積りは UTF-16 の 1 コード単位あたり 2 バイトなので、
+      // 2 つ合わせると過去ページの既定予算 16 MiB を超える。
       const html = 'x'.repeat(4 * 1024 * 1024);
       const mcpAppBlock = (
         id: string,
@@ -1905,6 +2047,7 @@ describe('createDaemonTurnNavigationStore', () => {
       for (const output of appOutputs ?? []) {
         // Dropped whole, never truncated; the fallback keeps the turn
         // navigable.
+        // HTML は途中で切り詰めず丸ごと捨てる（壊れた HTML を描画しないため）。代替テキストがあるのでターンは辿れる。
         expect(output.html).toBe('');
         expect(output.fallbackText).toBe(
           fallbackText ||
@@ -1914,6 +2057,8 @@ describe('createDaemonTurnNavigationStore', () => {
     },
   );
 
+  // 【補足】413 でも code が transcript_page_too_large（そのページだけが大きい）なら、セッション全体の退避はせず
+  // ターンナビは ready のまま、そのターンだけ 'unavailable' にする（上の transcript_too_large との違い）。
   it('keeps index navigation ready when one transcript page is too large', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -1936,6 +2081,8 @@ describe('createDaemonTurnNavigationStore', () => {
     });
   });
 
+  // 【補足】キューから取り消されたプロンプトは、取り消し通知が受理（admission）の前に来ても後に来ても、
+  // 仮ターンとして残らず、ターン数にも数えない。前に来た場合に備えて取り消し済み ID を覚えておく必要がある。
   it.each(['before', 'after'] as const)(
     'removes a prompt removed %s its admission completed',
     async (order) => {
@@ -1957,6 +2104,12 @@ describe('createDaemonTurnNavigationStore', () => {
     },
   );
 
+  // 【補足】最大 2 ページで、選択中ページ（turn-3）を含む 2 枚がある状態から同じ方向へさらに読み込むと、選択中ページを
+  // 追い出せないので 'window is full' になる。older / newer の両方向で次を検証する:
+  //   - 1 回目の要求が方向に応じた形（older は beforeRecordId＋スナップショット、newer はカーソル）であること
+  //   - 失敗時はページ構成が元のまま（ロールバック）で、その方向の境界が再試行可能な 'error' になること
+  //   - retry() で実際に再要求される（通信回数が 1 増える）こと
+  // `store.loadOlder` をメソッド参照として変数に入れて呼んでいるのは、ストアがクロージャ実装で this に依存しないため可能。
   it.each(['older', 'newer'] as const)(
     'rolls back a selection-pinned %s admission with a retryable window error',
     async (direction) => {
@@ -2008,6 +2161,9 @@ describe('createDaemonTurnNavigationStore', () => {
     },
   );
 
+  // 【補足】過去ページのブロックとライブのブロックは、同じ採番規則（SDK の appendLocalUserTranscriptMessage）で作られて
+  // 元の ID が衝突し得る。過去ページ側は「ページ ID:」接頭辞で名前空間化されるので、React の key などで
+  // 2 つが取り違えられないことを検証する。
   it('uses distinct historical and live block identities in one epoch', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -2030,6 +2186,9 @@ describe('createDaemonTurnNavigationStore', () => {
     );
   });
 
+  // 【補足】ライブの echo（自分の送信直後の発言。まだ記録 ID を持たない）が promptId で turn-1 に結び付いている場合、
+  // turn-0 から newer を読み込んで turn-1 の永続記録に出会っても、それは echo の別名（alias）なので過去ページに入れず、
+  // 境界を 'live' にする（同じ発言が過去ページとライブに二重表示されない）。
   it('deduplicates a durable alias of a record-less live echo and ends at live', async () => {
     const store = createDaemonTurnNavigationStore();
     const { client, getTurnIndexPage, getTranscriptPage } = createClient();
@@ -2069,6 +2228,9 @@ describe('createDaemonTurnNavigationStore', () => {
     expect(snapshot.historicalRanges[0]?.newer).toEqual({ kind: 'live' });
   });
 
+  // 【補足】先頭インデックスの再取得（refreshHead）の失敗は、他の処理（locate の再試行成功 / older 読み込み成功）が
+  // うまくいっても忘れずに保持し、最終的な retry() で再取得されて totalTurns が 2 に更新されることを検証する。
+  // エラー表示が 1 つしか持てなくても、未解決の失敗が取りこぼされないことが要点。
   it.each(['locate', 'older'] as const)(
     'retains a failed head refresh across successful %s recovery',
     async (operation) => {
@@ -2107,6 +2269,11 @@ describe('createDaemonTurnNavigationStore', () => {
     },
   );
 
+  // 【補足】turn-1 のレンジで older 読み込みが失敗した後、turn-0 へジャンプする。
+  //   - overlap=true : turn-0 のページが turn-1 も含むので元のレンジは置き換えられて消える → そのエラーも消え、
+  //                    retry() は何も再要求しない
+  //   - overlap=false: 元のレンジは残る → エラーも残り、retry() で元の要求（turn-1 より古い記録）を再送する
+  // 存在しないレンジのエラーを表示し続けたり、残っているレンジのエラーを失ったりしないことを検証する。
   it.each([true, false])(
     'keeps boundary errors only for retained ranges after anchor overlap=%s',
     async (overlap) => {
@@ -2166,6 +2333,10 @@ describe('createDaemonTurnNavigationStore', () => {
     },
   );
 
+  // 【補足】序数 0 のインデックス取得（locateOrdinal / loadOrdinal）が応答待ちの間に、ライブにある序数 1 を選択して成功した後、
+  // 古い要求が失敗しても、その失敗をエラーとして公開せず新しい選択（ready）を保つことを検証する。
+  // `store[operation](0)` はメソッド名の文字列でメソッドを呼ぶブラケット記法。
+  // `pending.then(成功時, 失敗時)` で reject を値に変換し、未処理の Promise 拒否（unhandled rejection）警告を防いでいる。
   it.each(['locateOrdinal', 'loadOrdinal'] as const)(
     'does not publish an old %s failure over a newer successful selection',
     async (operation) => {

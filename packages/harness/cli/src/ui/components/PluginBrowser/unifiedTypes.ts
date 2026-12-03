@@ -26,6 +26,9 @@ import type {
 // ---------------------------------------------------------------------------
 // UnifiedInstalledCell が描画する項目の共用体
 
+// 【補足】このファイルの役割: インストール済みタブで使う型と、スコープ別グループの表示名・並び順の定数を定義する。
+// 型の実体は core パッケージにあり、ここでは UI 側の名前で別名（type alias）を付けているだけ。
+// 利用箇所: installedPluginPresentation.ts、useInstalledPluginItems.ts、UnifiedInstalledCell.tsx など。
 export type UnifiedPluginItem = InstalledPluginItem;
 export type UnifiedFailedPluginItem = FailedPluginItem;
 export type McpServerStatus = PluginMcpServerStatus;
@@ -46,6 +49,8 @@ export type ScopeGroup =
   | 'builtin'
   | 'removing';
 
+// 【補足】Record<ScopeGroup, string> にすると、ScopeGroup の全値にラベルが定義されていることをコンパイラが保証する
+// （1 つでも欠けると型エラーになる）。
 export const SCOPE_GROUP_LABELS: Record<ScopeGroup, string> = {
   flag: 'Flag',
   project: 'Project',
@@ -55,6 +60,7 @@ export const SCOPE_GROUP_LABELS: Record<ScopeGroup, string> = {
   removing: 'Removing',
 };
 
+// 【補足】一覧での表示順。起動フラグ指定 → プロジェクト → ローカル → ユーザー → 組み込み → 削除予定 の順に並ぶ。
 export const SCOPE_GROUP_ORDER: ScopeGroup[] = [
   'flag',
   'project',

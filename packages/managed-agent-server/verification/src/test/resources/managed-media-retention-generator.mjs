@@ -2,6 +2,14 @@ import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
+// 【補足】このファイルの役割: Java の SessionResourceCollectionCollectorTest から node で実行される生成スクリプト。
+// 本物の TypeScript 実装（packages/core と packages/cli のビルド済み dist）でホスト型ツールターンを 1 回動かし、
+// 「画像（PNG）を返すツール結果」がセッションジャーナルとチェックポイントにどう保存されるかを再現する。
+// 生成したトランザクション・ツール結果（outcome）・履歴メッセージを JSON に書き出し、Java 側の
+// リソース回収（collection）処理が、まだ参照されているメディアを誤って削除しないかの検証に使う。
+// 使い方: node managed-media-retention-generator.mjs <tenantId> <sessionId> <出力 JSON>（cwd はリポジトリルート）
+
+// 【補足】packages/<packageName>/dist/src/<name>.js を動的 import するヘルパー（事前ビルドが必要）。
 const load = (packageName, name) =>
   import(
     pathToFileURL(
@@ -42,6 +50,9 @@ const sessionKey = {
   sessionId: process.argv[3],
 };
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+// 【補足】メモリ上のリソースストア。publish で内容を保存して参照（ID・サイズ・SHA-256）を返し、
+// read では参照と内容の整合性を確認してから返す。ツール結果（managed-tool-outcome）の ID だけは
+// 固定値 media-outcome にして、Java 側テストから特定しやすくしている。
 const bodies = new Map();
 const resources = {
   async publish(kind, bytes) {
@@ -65,6 +76,10 @@ const resources = {
     return bytes;
   },
 };
+// 【補足】メモリ上のジャーナル（追記型の記録）。appendTransaction() は追記される記録から、
+// Java 側のコミット API（commit-v2）に送る形式のトランザクションを組み立てて transactions に貯める。
+// その際、記録が参照するリソースを入れ子の参照まで辿って（pending をスタックとして使う探索）
+// resources に同梱する（closure＝参照の閉包）。
 let journalBytes = Buffer.alloc(0);
 const transactions = [];
 const journal = {
@@ -112,6 +127,8 @@ const journal = {
   async seal() {},
   async abort() {},
 };
+// 【補足】セッションを作成し、アクティベーション（この Worker が書き込み権を持つ期間）を設定して、
+// 記録の書き込み口（sink）とハーネスを用意する。now を固定値にして出力を決定的にしている。
 const authority = await LocalManagedSessionAuthority.open({
   journal,
   sessionKey,
@@ -143,6 +160,10 @@ await harness.ensureCheckpoint();
 
 // Substitute only the external Runtime boundary; the ordinary Hosted turn
 // owns conversion, history, outcome publication and checkpoint references.
+// 差し替えるのは外部 Runtime との境界だけ。変換、履歴、結果の公開、チェックポイント参照は通常のホスト型
+// ターンが担当する。
+// 【補足】HostedWorkspaceBroker のプロトタイプ（Java でいうクラスのメソッド定義）を Object.assign で
+// 上書きし、Worker と通信せず固定の画像結果（PNG の inlineData）を返すスタブにしている。
 Object.assign(HostedWorkspaceBroker.prototype, {
   async warm() {},
   async acquire() {
@@ -161,6 +182,8 @@ Object.assign(HostedWorkspaceBroker.prototype, {
     };
   },
 });
+// 【補足】ホスト型ツールターンを作り、read_file 呼び出し 1 件を実行する。第 5 引数のコールバックは
+// メッセージ記録を sink に書き込み、その uuid を返す。
 const turn = new HostedWorkspaceToolTurn(
   { baseUrl: 'http://127.0.0.1:1', token: 'native-media-runtime' },
   session,
@@ -202,6 +225,8 @@ await turn.execute(
   'native-media-fixture',
   new AbortController().signal,
 );
+// 【補足】実行後、チェックポイントからツール結果の参照（outcomeRef）を、コミット済みトランザクションから
+// tool_result の履歴メッセージを取り出し、どちらかが無ければ失敗させる。最後に出力ファイルへ書き出す。
 const binding = authority.latestCheckpoint;
 if (!binding) throw new Error('Hosted media did not commit its checkpoint');
 const checkpoint = JSON.parse(await resources.read(binding.stateRef));

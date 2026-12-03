@@ -37,11 +37,31 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: QwenHostedHarnessConnector が「消えた接続（vanished attachment）」を
+// 正しく扱うことを再現・検証するテスト。
+// 消えた接続とは: コントロールプレーンがキャッシュしている HarnessSessionRef（Harness 上の Session への参照）が、
+// Harness 側ではもう存在しない状態（Harness の再起動・別プロセスへの移動など）。このとき Harness は
+// 404 hosted_session_not_found を返す。
+// 検証のポイント:
+// - ターン送信・継続は HarnessAttachmentLostFailure に変換し、後続の復旧（recoverManagedRuntime）で
+//   Harness が受け入れる種類の load（受動的 or 復旧駆動）で取り直せること。
+// - 承認回答・自動化・メッセージ・子エージェントなど「安全に再実行できる受付」は受動的 load で自動復旧すること。
+// - キャンセルや改名など受付以外の操作は、元の 404 をそのまま返すこと（勝手に再実行しない）。
+// - 古い参照の掃除（evictVanished / completeRecovery）が遅れて実行されても、新しい参照や
+//   復旧マーカー（pendingRecovery）を消さないこと（競合状態の防止）。
+// フィクスチャ（モックのクライアントやコネクター）は QwenHostedHarnessConnectorTest の private static
+// メソッドをリフレクションで呼んで共有している（末尾の fixture() を参照）。
 class QwenHostedVanishedAttachmentReproductionTest {
     private static final String SESSION = "33333333-3333-4333-8333-333333333333";
 
     @ParameterizedTest
     @ValueSource(strings = {"submit", "continue"})
+    // 【補足】手順:
+    // 1. 最初の load は古い参照 stale を返す。2 回目以降は、受動的（passive）か復旧駆動（driving）の load でなければ
+    //    409 hosted_session_already_attached で拒否する（＝常駐 Harness が受け付ける load の種類を模す）。
+    // 2. stale でのターン送信（submit）/継続（continue）が 404 になる → HarnessAttachmentLostFailure になり、
+    //    その時点では再 load していない（load 回数 1）。
+    // 3. recoverManagedRuntime が Harness に受け入れられる load で fresh を取得し、復旧情報を返す（load 回数 2）。
     void turnRecoveryUsesALoadTheResidentHarnessAccepts(String verb) {
         HostedHarnessClient client = fixture("harnessClient");
         var stale = mock(HarnessSessionRef.class);
@@ -89,6 +109,9 @@ class QwenHostedVanishedAttachmentReproductionTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"evict", "complete"})
+    // 【補足】既に新しい参照 fresh がキャッシュされている状態で、古い参照 stale についての後始末
+    // （evictVanished = 消えた接続の破棄 / completeRecovery = 復旧完了の記録）が遅れて届いても、fresh と
+    // その復旧マーカーが残ること。private メソッドは ReflectionTestUtils.invokeMethod で直接呼んでいる。
     void delayedCallbackPreservesANewerAttachmentAndItsRecoveryMarker(String callback) {
         HostedHarnessClient client = fixture("harnessClient");
         QwenHostedHarnessConnector connector = fixture("connector", client);
@@ -114,6 +137,12 @@ class QwenHostedVanishedAttachmentReproductionTest {
         verify(client).loadSession(any());
     }
 
+    // 【補足】競合状態（race condition）をスレッドとラッチで決定的に再現するテスト。手順:
+    // 1. attachments マップを、削除直後に release ラッチが開くまで待つ特製 ConcurrentHashMap に差し替える。
+    // 2. 別スレッド worker で古い参照の evictVanished を実行 → マップから削除した直後で一時停止する。
+    // 3. その隙にメインスレッドで createOrLoad を実行し、新しい参照 fresh と復旧マーカーを登録する。
+    // 4. worker を再開させ、終了後も fresh と復旧マーカーが残っていることを確認する。
+    // 古い削除処理が後から「マーカーも消す」と、新しい接続の復旧が行われなくなるバグを防ぐ。
     @Test
     @SuppressWarnings("unchecked")
     void oldEvictionPreservesMarkerPublishedWithANewerReference() throws Exception {
@@ -188,6 +217,7 @@ class QwenHostedVanishedAttachmentReproductionTest {
         assertThat(connector.recoverManagedRuntime("tenant-a", SESSION, false).runtimeRecovery()).isNotNull();
     }
 
+    // 【補足】スキル候補の読み取りが 404 になった場合は、自動復旧せずに元の例外（同一インスタンス）を返す。
     @Test
     void runtimeSkillReadKeepsItsCodedRefusal() {
         HostedHarnessClient client = fixture("harnessClient");
@@ -200,6 +230,8 @@ class QwenHostedVanishedAttachmentReproductionTest {
         assertThatThrownBy(() -> connector.runtimeSkillCandidates("tenant-a", SESSION)).isSameAs(vanished);
     }
 
+    // 【補足】Harness プール（複数インスタンス）構成で、配置（placement）を指定した再試行呼び出しのケース。
+    // 受動的 load で接続を取り直して 1 回だけ実行し、それでも 404 なら 2 回目の拒否をそのまま返す（無限に再試行しない）。
     @Test
     void aPoolRetryPassivelyLoadsAndPreservesASecondCodedRefusal() {
         HostedHarnessClient client = fixture("harnessClient");
@@ -228,6 +260,9 @@ class QwenHostedVanishedAttachmentReproductionTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"approval", "question", "automation", "message", "child"})
+    // 【補足】「受付（admission）」系の操作（承認回答・質問への回答・自動化・メッセージ・子エージェント操作）は
+    // 冪等に再実行できるので、stale が 404 なら受動的 load で fresh を取得して同じ操作を fresh で再実行する。
+    // 以後の操作（rename）も fresh を使うことで、キャッシュが更新されたことも確認する。
     void safeAdmissionsRecoverPassively(String verb) {
         HostedHarnessClient client = fixture("harnessClient");
         QwenHostedHarnessConnector connector = fixture("connector", client);
@@ -286,6 +321,9 @@ class QwenHostedVanishedAttachmentReproductionTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"cancel", "cancel_run", "stop", "child_cancel", "close_scope", "cancel_delivery", "rename"})
+    // 【補足】キャンセル・停止・スコープのクローズ・配送キャンセル・改名など受付以外の操作は、接続が消えていたら
+    // 自動復旧せず元の 404 をそのまま返す（load は最初の 1 回だけ）。消えた Session に対して取り消しを
+    // 再実行しても意味がなく、呼び出し側が状況を判断すべきため。
     void cancellationsAndOtherNonAdmissionsKeepTheOriginalRefusal(String verb) {
         HostedHarnessClient client = fixture("harnessClient");
         QwenHostedHarnessConnector connector = fixture("connector", client);
@@ -329,6 +367,8 @@ class QwenHostedVanishedAttachmentReproductionTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @SuppressWarnings("unchecked")
+    // 【補足】evictVanished は通常キャッシュと MCP 管理専用キャッシュの両方から古い参照を取り除くが、
+    // 管理専用キャッシュに既に新しい参照が入っていればそれは残す（参照が一致する場合だけ削除する）。
     void evictionHandlesBothCachesWithoutRemovingANewerManagementRef(boolean newerManagement) {
         HostedHarnessClient client = fixture("harnessClient");
         QwenHostedHarnessConnector connector = fixture("connector", client);
@@ -349,6 +389,8 @@ class QwenHostedVanishedAttachmentReproductionTest {
         }
     }
 
+    // 【補足】Harness デーモンからの HTTP エラー応答を模した例外を作る。コンストラクタが非公開なので
+    // setAccessible(true) で呼び出す。本文は {"code":"..."} 形式の JSON。
     private static DaemonHttpException refusal(int status, String code) {
         try {
             var constructor = DaemonHttpException.class.getDeclaredConstructor(String.class, int.class, String.class);
@@ -359,6 +401,8 @@ class QwenHostedVanishedAttachmentReproductionTest {
         }
     }
 
+    // 【補足】QwenHostedHarnessConnectorTest の private static なファクトリーメソッド（harnessClient / connector）を
+    // リフレクションで呼び出し、同じ設定のモックやコネクターを再利用する。
     private static <T> T fixture(String method, Object... arguments) {
         return ReflectionTestUtils.invokeMethod(QwenHostedHarnessConnectorTest.class, method, arguments);
     }

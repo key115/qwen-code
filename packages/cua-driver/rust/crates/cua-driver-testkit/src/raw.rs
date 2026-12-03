@@ -18,6 +18,15 @@
 //! ある。`RawDriver` がこの操作を提供するため、各 `protocol_*`
 //! テストファイルが `send_request` と `read_response` を再実装せずに済む。
 
+// 【補足】このファイルの役割: 結合テスト用の「低レベル MCP クライアント」。
+// cua-driver（PC の画面操作を AI エージェントに提供する MCP サーバー）を子プロセスとして起動し、
+// 標準入力に JSON-RPC を 1 行ずつ書き、標準出力から 1 行ずつ応答を読む。
+// 主な利用元: crates/cua-driver/tests/protocol_handshake_test.rs、protocol_schema_test.rs など
+// `protocol_*` / `policy_*` 系テスト。高レベルな McpDriver（mcp.rs）と違い、
+// 初期化ハンドシェイクを含む全メッセージをテスト側が自由に組み立てられる。
+// 子プロセスの後始末は reaper.rs の ChildReaper に任せている（Java でいう try-with-resources の
+// close に相当する処理を Rust では Drop トレイトで行う）。
+
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
@@ -33,6 +42,10 @@ use crate::reaper::{spawn_in_job, ChildReaper};
 /// 標準入出力に直接アクセスできる起動済みの cua-driver。
 /// ハンドシェイクは行っておらず、破棄時に終了する。
 pub struct RawDriver {
+    // 【補足】フィールド名の先頭 `_` は「直接は読まないが、保持しておくこと自体に意味がある」印。
+    // RawDriver が破棄（drop）されると、まず _reaper の Drop が子プロセス群を kill し、
+    // _daemon（テスト用デーモン）も一緒に片付けられる。Rust の構造体フィールドは宣言順に drop される。
+    // _daemon は spawn_direct 系（デーモンを介さない直接実行）では None になる。
     _reaper: ChildReaper,
     _daemon: Option<TestDaemon>,
     stdin: ChildStdin,
@@ -94,6 +107,14 @@ impl RawDriver {
     }
 
     fn spawn_daemon_backed(overlay_enabled: bool, env: &[(&str, &str)]) -> Option<Self> {
+        // 【補足】デーモン経由で起動する手順:
+        //   1. ビルド済みの cua-driver バイナリを探す（無ければ None を返してテストをスキップ扱いにする）
+        //   2. TestDaemon（daemon.rs）でデーモンを起動する。UI 状態はこのデーモンが持つ
+        //   3. `cua-driver mcp --socket <ソケット>` を起動する。この mcp プロセスは標準入出力の
+        //      JSON-RPC をデーモンのソケットへ中継する薄いフロントになる
+        //   4. stdin/stdout のパイプを取り出してから、子プロセス本体を reaper に預ける
+        // `?` は Option が None なら即座に None を返す演算子（Java の早期 return に相当）。
+        // stderr を null に捨てているのは、ログがテスト出力に混ざらないようにするため。
         let bin = driver_binary();
         if !bin.exists() {
             eprintln!("[testkit] driver binary not built at {bin:?} — skipping");
@@ -159,6 +180,8 @@ impl RawDriver {
             return None;
         }
         let mut reaper = ChildReaper::new();
+        // 【補足】直接実行モードではデーモンを使わず、mcp プロセス自身が UI 操作まで担う。
+        // テレメトリ（利用統計の送信）はテスト中に外部通信しないよう環境変数で無効化している。
         let mut command = Command::new(&bin);
         command
             .args(args)
@@ -183,6 +206,9 @@ impl RawDriver {
     /// Write one JSON-RPC frame (newline-delimited) and flush.
     ///
     /// 改行区切りの JSON-RPC フレームを 1 件書き込み、フラッシュする。
+    // 【補足】MCP の stdio トランスポートは「1 行 = 1 メッセージ」の JSON-RPC。
+    // そのため JSON を 1 行に直列化して改行を付け、flush で即座に子プロセスへ届ける
+    // （flush しないとバッファに溜まったままになり、recv が永遠に待つことがある）。
     pub fn send(&mut self, req: &Value) {
         writeln!(self.stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
         let _ = self.stdin.flush();
@@ -193,6 +219,9 @@ impl RawDriver {
     ///
     /// 次の応答行を読み取って解析する。読み取りや解析に失敗すると
     /// パニックになる。応答の欠落や形式不正はプロトコルテストの失敗である。
+    // 【補足】read_line はブロッキング読み取りで、タイムアウトは無い。応答が来ない場合は
+    // テストがハングするので、呼び出し側は必ず応答が返る要求の後にだけ recv を呼ぶ前提。
+    // 通知（id なしのメッセージ）には応答が返らない点に注意。
     pub fn recv(&mut self) -> Value {
         let mut line = String::new();
         self.stdout

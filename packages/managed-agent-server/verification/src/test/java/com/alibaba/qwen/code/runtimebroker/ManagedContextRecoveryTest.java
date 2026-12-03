@@ -39,6 +39,17 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: managed-context（新しい起動プロトコル）のランタイム起動が失敗・タイムアウトしたときに、
+// バインディングを RECOVERY_BLOCKED（自動復旧停止＝人手の確認が必要）にする仕組みを検証する単体テスト。
+// 背景: リソースハンドル（外部リソース作成済みの印）を保存した後に起動が「失敗したか成功したか分からない」状態になると、
+// 実はワーカーが動いていて作業領域に書き込んでいるかもしれない。そこで再起動を自動で試みず、ブロックして止める。
+// 主な論点:
+//   - 期限（deadline: 起動タイムアウト 1.5 秒）処理と、起動失敗ハンドラーのどちらが先に応答するかの競合（race）
+//   - ブロックの DB 書き込み自体が失敗した場合でも、応答を返し、例外情報を suppressed（抑制例外）として添付する
+//   - Broker の再起動（リポジトリを作り直し）後もブロックが維持され、二度と起動（launch）しない
+//   - 従来（legacy）の起動方式ではブロックせずタイムアウト応答のまま、という互換性
+// テストの多くは JDK 動的プロキシでリポジトリを包み、「RECOVERY_BLOCKED への書き込み」だけを狙って失敗/遅延させる。
+// FailingProvisioner（末尾）は起動を失敗させる、または pending を完了させるまで返さない（hang）スタブ。
 class ManagedContextRecoveryTest {
     private static final RuntimeProvisionRequest REQUEST = ManagedContextProtocolTest.request();
     private static final RuntimeResourceHandle HANDLE = new RuntimeResourceHandle(
@@ -46,6 +57,9 @@ class ManagedContextRecoveryTest {
     private static final SecretProtector PROTECTOR = new AesGcmSecretProtector(
             "test-key", new byte[32]);
 
+    // 【補足】起動がハングして期限切れになり、期限処理がブロックを書こうとしたら DB 書き込みが一時的に失敗するケース。
+    // それでも warm は provision_timeout で応答し、書き込み失敗は suppressed として添付される。
+    // 2 回目以降のブロック書き込みは成功し、操作所有者は解放され、以後の warm はブロック応答になる。起動は 1 回だけ。
     @Test
     void deadlineStillCompletesWhenPersistingTheBlockFails() throws Exception {
         DataSource source = database();
@@ -83,6 +97,8 @@ class ManagedContextRecoveryTest {
         }
     }
 
+    // 【補足】起動が失敗した後、同じ Broker で何度 warm してもブロック応答で、Broker を作り直しても同様。
+    // DB 上のバインディングは RECOVERY_BLOCKED・世代 1・元の要求・ハンドルありのまま。起動は合計 1 回だけ。
     @Test
     void failedLaunchRemainsBlockedAcrossWarmAndDatabaseReconstruction() throws Exception {
         DataSource source = database();
@@ -108,6 +124,12 @@ class ManagedContextRecoveryTest {
         assertNotNull(blocked.getResourceHandle());
     }
 
+    // 【補足】ブロック済みバインディングが、他の要求（別の分離キー harness-N）の新規作成をどこまで妨げるかを確認する。
+    //   1. 起動前（受付前・リースなし）にブロックされたバインディングは、同じ要求なら同じものが返り、別要求（second）は新規作成できる
+    //   2. 一度 READY（リースあり）になってからブロックされたものがあると、さらに別の要求（third）は
+    //      runtime_placement_recovery_required で拒否される（実際に動いた可能性のあるランタイムがあるため）
+    //   3. その後リースを null にしても（fourth）拒否は続く
+    //   4. 未知のプロビジョナー種別（custom）のブロックも、安全側に倒して拒否する
     @Test
     void unadmittedManagedStartupDoesNotBlockAnotherWorkspaceSession() {
         RuntimeScope base = REQUEST.getScope();
@@ -149,7 +171,7 @@ class ManagedContextRecoveryTest {
                     "owner", Duration.ofMinutes(1));
             RuntimeProvisionSeed seed = nextClaim.getProvisionSeed();
             RuntimeLease lease = new RuntimeLease(seed.getProvisionalRuntimeId(),
-                    URI.create("http://127.0.0.1:12345"), seed.getToken(),
+                    URI.create("http://127.0.0.1:12345"), seed.getToken(), // 【補足】テスト用のローカルアドレス
                     seed.getLeaseId(), seed.getEpoch());
             RuntimeBindingRecord ready = bindings.compareAndSet(nextClaim,
                     nextClaim.withAttestation(lease, HANDLE, Instant.now(), Instant.now()));
@@ -175,6 +197,7 @@ class ManagedContextRecoveryTest {
         }
     }
 
+    // 【補足】従来方式（ストレージ ID なし）の要求でも、上と同様の判定になることを確認する（ワークスペース単位）。
     @Test
     void unadmittedLegacyStartupDoesNotBlockAnotherWorkspace() {
         RuntimeScope base = REQUEST.getScope();
@@ -214,7 +237,7 @@ class ManagedContextRecoveryTest {
                     next.getBindingId(), "owner", Duration.ofMinutes(1));
             RuntimeProvisionSeed seed = nextClaim.getProvisionSeed();
             RuntimeLease lease = new RuntimeLease(seed.getProvisionalRuntimeId(),
-                    URI.create("http://127.0.0.1:12345"), seed.getToken(),
+                    URI.create("http://127.0.0.1:12345"), seed.getToken(), // 【補足】テスト用のローカルアドレス
                     seed.getLeaseId(), seed.getEpoch());
             RuntimeBindingRecord ready = bindings.compareAndSet(nextClaim,
                     nextClaim.withAttestation(lease, HANDLE, Instant.now(),
@@ -230,6 +253,8 @@ class ManagedContextRecoveryTest {
         }
     }
 
+    // 【補足】起動（spawn）前にハンドル（＝起動に着手した印）だけが保存され、Broker が落ちて再起動したケース。
+    // 再起動後の最初の warm から即ブロック応答になり、プロビジョナーの起動は一度も呼ばれない。
     @Test
     void persistedMarkerBeforeSpawnBlocksTheFirstCallAfterRestart() throws Exception {
         DataSource source = database();
@@ -247,6 +272,10 @@ class ManagedContextRecoveryTest {
         assertEquals(0, provisioner.launches.get());
     }
 
+    // 【補足】起動がタイムアウトしてブロックされた後で、遅れて起動が成功したケース。
+    // 偽ワーカー（正しい attest 応答を返す HttpServer）を立ててから pending を成功で完了させても、
+    // バインディングは READY に戻らず RECOVERY_BLOCKED のまま。遅れて来たリースは release で返却される。
+    // 無いと困ること: ブロック後に READY を公開すると、人が確認中のランタイムに新しい作業が流れ込む。
     @Test
     void timedOutLaunchIsBlockedAndLateCompletionCannotPublishReady() throws Exception {
         DataSource source = database();
@@ -270,7 +299,7 @@ class ManagedContextRecoveryTest {
             worker.start();
             try {
                 provisioner.pending.complete(new RuntimeLease(seed.getProvisionalRuntimeId(),
-                        URI.create("http://127.0.0.1:" + worker.getAddress().getPort()),
+                        URI.create("http://127.0.0.1:" + worker.getAddress().getPort()), // 【補足】テスト用のローカルアドレス
                         seed.getToken(), seed.getLeaseId(), seed.getEpoch()));
                 assertTrue(provisioner.released.await(5, TimeUnit.SECONDS));
                 assertBlocked(service);
@@ -283,6 +312,11 @@ class ManagedContextRecoveryTest {
         assertEquals(1, provisioner.launches.get());
     }
 
+    // 【補足】新規スキーマでバインディングの識別情報が正しく保存・復元されることを確認する。
+    //   1. 従来方式の要求は、initialize を再実行しても同じバインディングが返る
+    //   2. managed の要求を READY まで進め、別インスタンスで読み直しても要求・状態・seed が一致する
+    //   3. ストレージ ID が違えば別バインディングになる
+    //   4. DB 上の storage_id を直接改ざんすると、読み込み時に IllegalStateException で検出される（整合性検査）
     @Test
     void freshSchemaRoundtripsUnboundAndManagedReadyIdentity() throws Exception {
         {
@@ -298,7 +332,7 @@ class ManagedContextRecoveryTest {
             RuntimeBindingRecord created = repo.claimOperation(initial.getBindingId(), "setup", Duration.ofMinutes(1));
             RuntimeProvisionSeed seed = created.getProvisionSeed();
             RuntimeLease lease = new RuntimeLease(seed.getProvisionalRuntimeId(),
-                    URI.create("http://127.0.0.1:12345"), seed.getToken(), seed.getLeaseId(), seed.getEpoch());
+                    URI.create("http://127.0.0.1:12345"), seed.getToken(), seed.getLeaseId(), seed.getEpoch()); // 【補足】テスト用のローカルアドレス
             RuntimeBindingRecord ready = repo.compareAndSet(created,
                     created.withAttestation(lease, HANDLE, Instant.now(), Instant.now()));
             assertNotNull(ready);
@@ -319,6 +353,7 @@ class ManagedContextRecoveryTest {
         }
     }
 
+    // 【補足】warm が runtime_broker_recovery_blocked（再試行不可）で失敗することを確認する共通ヘルパー。
     private static void assertBlocked(RuntimeBrokerService service) {
         ExecutionException failure = assertThrows(ExecutionException.class,
                 () -> service.warm("harness").toCompletableFuture().get(8, TimeUnit.SECONDS));
@@ -327,6 +362,7 @@ class ManagedContextRecoveryTest {
         assertFalse(((RuntimeBrokerException) failure.getCause()).isRetryable());
     }
 
+    // 【補足】起動が再試行可能な理由で失敗しても、ハンドル保存後の失敗なので最初の応答からブロックになる。
     @Test
     void aRetryableFailedLaunchReportsTheBlock() throws Exception {
         DataSource source = database();
@@ -341,6 +377,8 @@ class ManagedContextRecoveryTest {
         assertEquals(1, provisioner.launches.get());
     }
 
+    // 【補足】期限処理のブロック書き込みが楽観ロック競合（compareAndSet が null）で負けた場合も、
+    // warm はタイムアウトで応答し、その後の呼び出しはブロック応答になる。
     @Test
     void aDeadlineWhoseBlockLosesItsWriteStillAnswersTheTimeout() throws Exception {
         DataSource source = database();
@@ -369,6 +407,8 @@ class ManagedContextRecoveryTest {
         assertEquals(1, provisioner.launches.get());
     }
 
+    // 【補足】失敗ハンドラーが先にブロックを書き込み、その DB 通信がまだ終わらないうちに期限処理もブロックを書こうとする競合。
+    // 期限処理は「既にブロック済み」を見つけるので、タイムアウトではなくブロックとして応答する。書き込み試行は計 2 回。
     @Test
     void aDeadlineThatFindsTheBindingAlreadyBlockedReportsTheBlock() throws Exception {
         DataSource source = database();
@@ -403,6 +443,7 @@ class ManagedContextRecoveryTest {
         assertEquals(1, provisioner.launches.get());
     }
 
+    // 【補足】期限処理がブロックを書いた直後（まだ応答前）に起動が失敗するケース。失敗ハンドラーが先にブロック応答を返す。
     @Test
     void aLateFailureAfterTheDeadlineBlockedReportsTheBlock() throws Exception {
         DataSource source = database();
@@ -434,6 +475,8 @@ class ManagedContextRecoveryTest {
         assertEquals(1, provisioner.launches.get());
     }
 
+    // 【補足】再試行不可の失敗（attestation_conflict: 別のランタイムが応答した）は、その失敗コードを最初の応答として返す。
+    // ただしバインディングはブロックされ、以後の呼び出しはブロック応答になる。
     @Test
     void aNonRetryableFailedLaunchKeepsItsOwnAnswer() throws Exception {
         DataSource source = database();
@@ -453,6 +496,8 @@ class ManagedContextRecoveryTest {
         assertEquals(1, provisioner.launches.get());
     }
 
+    // 【補足】期限前に再試行不可の失敗が起き、その失敗ハンドラーがブロックを書いた後、期限処理が応答するまで待つ競合。
+    // 再試行不可の失敗コードが応答として維持される。
     @Test
     void aDeadlineThatFindsTheBlockKeepsANonRetryableAnswer() throws Exception {
         assertEquals("runtime_broker_attestation_conflict",
@@ -462,6 +507,7 @@ class ManagedContextRecoveryTest {
         assertEquals(2, raceBlockWrites.get());
     }
 
+    // 【補足】同じ競合を従来方式の要求で実行すると、ブロック書き込みは失敗ハンドラーの 1 回だけで、応答はタイムアウトのまま。
     @Test
     void aLegacyDeadlineKeepsItsTimeoutAnswer() throws Exception {
         // Legacy startup is unchanged: its deadline records no block and
@@ -474,6 +520,7 @@ class ManagedContextRecoveryTest {
         assertEquals(1, raceBlockWrites.get());
     }
 
+    // 【補足】failBeforeTheDeadline() 内で発生したブロック書き込みの回数。テストごとにインスタンスが作られるので共有されない。
     private final AtomicInteger raceBlockWrites = new AtomicInteger();
 
     /**
@@ -483,6 +530,9 @@ class ManagedContextRecoveryTest {
      * 期限前に起動が失敗し、失敗ハンドラーはブロックを記録するが、期限処理が応答するまでは応答
      * しない。その結果を返す。
      */
+    // 【補足】手順: (1) warm を開始（起動はハング）→ (2) 直ちに起動を ATTESTATION_CONFLICT で失敗させる
+    // → (3) 失敗ハンドラーの最初のブロック書き込みは、warm が応答する（answered）まで戻らないよう止める
+    // → (4) その間に期限処理が応答する → (5) 応答の例外を返す。
     private RuntimeBrokerException failBeforeTheDeadline(RuntimeProvisionRequest request)
             throws Exception {
         DataSource source = database();
@@ -516,6 +566,8 @@ class ManagedContextRecoveryTest {
         }
     }
 
+    // 【補足】期限処理が先にブロックを書き、その最中に別スレッドで再試行不可の失敗が起きる競合。
+    // published / answered / held で両スレッドの進行順を固定している。期待される応答はブロック。
     @Test
     void aNonRetryableFailureAfterTheDeadlineFiredReportsTheBlock() throws Exception {
         DataSource source = database();
@@ -567,6 +619,7 @@ class ManagedContextRecoveryTest {
     private static final RuntimeBrokerException ATTESTATION_CONFLICT = new RuntimeBrokerException(
             409, "runtime_broker_attestation_conflict", "another Runtime answered", false);
 
+    // 【補足】RECOVERY_BLOCKED への compareAndSet 呼び出しかどうかを判定する。
     private static boolean isBlockWrite(java.lang.reflect.Method method, Object[] args) {
         return "compareAndSet".equals(method.getName())
                 && ((RuntimeBindingRecord) args[1]).getState()
@@ -577,6 +630,8 @@ class ManagedContextRecoveryTest {
         return java.util.Arrays.stream(failures).map(Throwable::getMessage).toList();
     }
 
+    // 【補足】起動失敗時のブロック書き込みが DB エラーになった場合、応答は元の失敗（provision_failed・再試行可）のまま、
+    // DB エラーは suppressed として添付される。ハンドルは保存済みなので、次の呼び出しで改めてブロックになる。
     @Test
     void aBlockThatCannotBeRecordedKeepsTheFailuresAnswer() throws Exception {
         DataSource source = database();
@@ -609,6 +664,7 @@ class ManagedContextRecoveryTest {
         assertEquals(1, provisioner.launches.get());
     }
 
+    // 【補足】期限切れに当たった呼び出し自体がブロックとして応答し、DB も RECOVERY_BLOCKED になっている。
     @Test
     void theCallThatHitsTheDeadlineReportsTheBlock() throws Exception {
         DataSource source = database();
@@ -624,6 +680,8 @@ class ManagedContextRecoveryTest {
         assertEquals(1, provisioner.launches.get());
     }
 
+    // 【補足】配置先を決められないスコープ（配置関数が null を返す）は、400・runtime_placement_invalid・再試行不可の
+    // 型付きエラーで拒否される（汎用の 500 エラーにしない）。
     @Test
     void unplaceableScopeIsATypedRefusal() throws Exception {
         DataSource source = database();
@@ -640,6 +698,8 @@ class ManagedContextRecoveryTest {
         }
     }
 
+    // 【補足】既に初期化済みのスキーマに initialize を再度呼んでも、検証のみで ALTER TABLE を一切実行しないことを、
+    // Connection/Statement をプロキシで包んで発行 SQL を監視して確認する。
     @Test
     void repeatInitializationValidatesWithoutAlteringTables() throws Exception {
         DataSource source = database();
@@ -678,6 +738,7 @@ class ManagedContextRecoveryTest {
                 });
     }
 
+    // 【補足】リフレクション呼び出しで包まれた例外（InvocationTargetException）を解いて元の例外を投げ直す。
     private static Object invoke(java.lang.reflect.Method method, Object target, Object[] args)
             throws Throwable {
         try {
@@ -687,6 +748,7 @@ class ManagedContextRecoveryTest {
         }
     }
 
+    // 【補足】テスト対象サービスを作る。起動タイムアウト（期限）と操作リースを 1.5 秒と短くし、期限切れを早く起こす。
     private static RuntimeBrokerService service(DataSource source, RuntimeBindingRepository bindings,
             RuntimeProvisioner provisioner) {
         return new RuntimeBrokerService(ignored -> CompletableFuture.completedFuture(REQUEST.getScope()),
@@ -706,6 +768,10 @@ class ManagedContextRecoveryTest {
         return source;
     }
 
+    // 【補足】起動を失敗させるプロビジョナーのスタブ。
+    //   - hang=true: provision が pending（テストが完了させるまで終わらない Future）を返す＝起動がハングする
+    //   - hang=false: 指定の failure で即失敗する
+    // ensureResource は常に HANDLE を返し（＝ハンドルが保存される）、launches は起動回数、released はリース返却の通知。
     private static final class FailingProvisioner implements RuntimeProvisioner {
         private final AtomicInteger launches = new AtomicInteger();
         private final CompletableFuture<RuntimeLease> pending = new CompletableFuture<>();

@@ -24,8 +24,21 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: CsiNativeActivationProof（contracts/.../CsiNativeActivationProof.java）が、
+// 「元の非公開 CSI セッションでの read_file ツール実行とモデル応答の続き」を正しく検証できるかを確かめる単体テスト。
+// 仕組みの概要:
+// 1. テストリソース /csi-native-read-continuation-fixture.json に、実際のセッションで記録されたトランザクション列
+//    （transactions[0..]、各々に recordBytesBase64・resources・メタデータを含む）が入っている。
+// 2. genesis()（セッション定義）と activation()（transactions[0]、ワーカー起動）を作り、
+//    prefix(n) で transactions[1..n-1] を順に advance() して「n 番目の直前までの状態（Prefix）」を再構築する。
+// 3. 各テストは n 番目のトランザクションを改変し、advance() が受理/拒否（RuntimeBrokerException）するかを見る。
+// 本番では Broker がワーカーから届くコミット要求をこの証明で検証し、改ざん・順序違反・サイズ超過を拒否する。
+// 用語: Prefix = ここまでに検証済みの会話状態、Receipt = ツール実行結果の受領記録、
+//       delta ordinal = モデルのストリーミング差分の通し番号、checkpoint = ツール状態のスナップショット。
 class CsiNativeReadContinuationProofTest {
     private static final ObjectMapper JSON = new ObjectMapper();
+    // 【補足】以下のフィールドはテストインスタンス生成時（JUnit は各 @Test ごとに新しいインスタンスを作る）に初期化される。
+    // bodies は resourceId → バイト列の疑似ストレージで、reader はそこからリソース本体を読む関数。
     private final JsonNode fixture = fixture();
     private final RuntimeProvisionRequest original = CsiFilesRetirementProfile.request(new ContextBinding(
             fixture.path("sessionKey").path("tenantId").textValue(),
@@ -40,6 +53,12 @@ class CsiNativeReadContinuationProofTest {
     private final CsiNativeActivationProof.Activation activation = CsiNativeActivationProof.activation(
             transaction(0), request(0), original, writer, genesis.definitionDigest(), null, reader);
 
+    // 【補足】ツール呼び出しの「受け付け拒否（non-admission）」結果は、実行（dispatch）前かつ決定的な理由の場合だけ受理されることを検証する:
+    // - 不正入力の呼び出し（calls[1]）に "CSI file input is invalid." を返す → 受理。拒否済み ID に記録され、
+    //   checkpoint・attempt は変わらず、intent（実行予定）や receipt（実行結果）は作られない。
+    // - 同じ拒否の二重登録、実行開始後（intent 作成後）の遅れた拒否 → 拒否。
+    // - 有効な呼び出し（calls[0]）への偽の拒否、理由文言の取り違え → 拒否。
+    // 拒否理由は CsiNativeToolContent.refusalReason() で再計算して照合されるため、ワーカーが任意に拒否を捏造できない。
     @Test
     void acceptsOnlyDeterministicNonAdmissionResultsBeforeDispatch() throws Exception {
         var before = prefix(9);
@@ -68,6 +87,8 @@ class CsiNativeReadContinuationProofTest {
         assertThrows(RuntimeBrokerException.class, () -> advance(wrongReason.transaction(), wrongReason.metadata(), before));
     }
 
+    // 【補足】呼び出しバッチの全件が拒否された場合、保留バッチと attempt が解放され（null）、
+    // checkpoint は変わらず、次のモデル呼び出し（transactions[18] の開始）だけが続行できることを検証する。
     @Test
     void aCompletelyRefusedBatchReleasesOnlyTheModelContinuation() throws Exception {
         var prior = prefix(9);
@@ -91,6 +112,10 @@ class CsiNativeReadContinuationProofTest {
         assertEquals("started", advance(start, request(18), after).attempt().stage());
     }
 
+    // 【補足】拒否理由の判定（CsiNativeToolContent.refusalReason）が、実行時と同じルート制約と容量上限を使うことを検証する:
+    // - file_path が "."・空白混じり・ワークスペース外（../）・絶対パス → "invalid"。
+    // - write_file の入力は、ラッパー JSON（harnessSessionId 等を含む正規化 JSON）全体で 64 KiB ちょうどまでは許可、
+    //   1 バイト超えると "exceeds the durable Session limit"。overhead を差し引いて境界値を正確に作っている。
     @Test
     void refusalUsesTheSameRootAndFullInputCapacityLimits() {
         var source = prefix(9).pendingBatch().calls().getFirst();
@@ -112,6 +137,9 @@ class CsiNativeReadContinuationProofTest {
         assertEquals("CSI file input exceeds the durable Session limit.", com.alibaba.qwen.code.runtimebroker.CsiNativeToolContent.refusalReason(original, call));
     }
 
+    // 【補足】指定した呼び出しに対する「拒否結果メッセージ」のコミット要求を合成するヘルパー。
+    // transactions[13] のイベントを雛形に、新しいメッセージ ID・次のシーケンス番号を付け、
+    // functionResponse.error に理由を入れたメッセージ本体を publish() して contentRef を差し替える。
     private Changed refusal(CsiNativeActivationProof.Prefix before, CsiNativeActivationProof.FunctionCall call,
             String reason) throws Exception {
         ObjectNode event = transaction(13).events().getFirst().deepCopy();
@@ -130,6 +158,9 @@ class CsiNativeReadContinuationProofTest {
         return new Changed(new CsiNativeActivationProof.Transaction(List.of(event), messageId), metadata);
     }
 
+    // 【補足】大きなツール結果（マルチバイト文字・絵文字を含む約 10,000 行）をチャンク分割で受け取り、
+    // 成功/エラーどちらでも、元のエンベロープと「モデル履歴用に変換した結果（convertedResult）」が
+    // 完全一致で保持されることを検証する。文字化けや切り詰めがあると会話の再開時に内容が食い違うため。
     @Test
     void acceptsChunkedFullResultsAndRetainsExactConvertedHistory() throws Exception {
         for (String status : List.of("success", "error")) {
@@ -148,6 +179,9 @@ class CsiNativeReadContinuationProofTest {
         }
     }
 
+    // 【補足】HTTP で受け取れる実行結果の最大サイズ（CsiNativeReadbackProtocol.EXECUTION_RESULT_LIMIT）ちょうどの
+    // エラー結果は受理され、1 バイト超えると receipt の作成段階で拒否されることを検証する（境界値テスト）。
+    // エラーメッセージが変換後の履歴に重複して入っても上限内に収まる設計であることの確認でもある。
     @Test
     void acceptsTheMaximumHttpResultIncludingDuplicatedRuntimeError() throws Exception {
         ObjectNode envelope = JSON.createObjectNode().put("executionStatus", "error");
@@ -162,6 +196,11 @@ class CsiNativeReadContinuationProofTest {
         assertThrows(RuntimeBrokerException.class, () -> receipt(envelope, true));
     }
 
+    // 【補足】チャンク化された receipt の後、続くトランザクションが正しく進むことを検証する:
+    // 1. transactions[12]: 40 KiB の結果を receipt として登録。
+    // 2. transactions[13]: 結果メッセージの parts を receipt の変換済み履歴に差し替えてコミット。
+    // 3. transactions[14]: checkpoint の該当ツール項目の outcomeRef を receipt の参照に差し替えてコミット。
+    // 最終的にツール項目が "settled"（決着）になり、outcomeRef が receipt を指すこと。
     @Test
     void advancesTheResultMessageAndCheckpointAfterAChunkedReceipt() throws Exception {
         ObjectNode envelope = JSON.createObjectNode().put("executionStatus", "success");
@@ -193,6 +232,11 @@ class CsiNativeReadContinuationProofTest {
         assertEquals(outcome.ref(), after.checkpoint().state().path("tools").path("items").get(0).path("outcomeRef"));
     }
 
+    // 【補足】不正な receipt を拒否することを検証する:
+    // - 分割せず 1 リソースで送った大きな結果（inline）→ 拒否。
+    // - チャンクのマニフェスト改ざん: パート欠落(missing)、本体 1 ビット反転でダイジェスト不一致(digest)、
+    //   同じパートの重複(duplicate)、短縮して長さ・ダイジェストを辻褄合わせ(short)、未知キー追加(extra)、
+    //   パート数を 70 以上に水増し(count) → いずれも拒否。
     @Test
     void refusesOversizedUnchunkedReceiptsAndMissingChangedOrRepeatedParts() throws Exception {
         ObjectNode envelope = JSON.createObjectNode().put("executionStatus", "success");
@@ -229,6 +273,9 @@ class CsiNativeReadContinuationProofTest {
         }
     }
 
+    // 【補足】transactions[12]（ツール結果の受領）を雛形に、任意のエンベロープで結果本体を作り直すヘルパー。
+    // chunked=true なら本体を 60 KiB ごとのパートに分けて publish し、パート一覧（マニフェスト）を toolOutcomeRef にする。
+    // false なら本体を 1 リソースとして publish する。metadata の contentDigest も新しい参照に合わせる。
     private Changed receipt(ObjectNode envelope, boolean chunked) throws Exception {
         var before = prefix(12);
         var tx = transaction(12);
@@ -257,6 +304,8 @@ class CsiNativeReadContinuationProofTest {
         return new Changed(new CsiNativeActivationProof.Transaction(List.of(event), tx.lastRecordUuid()), metadata);
     }
 
+    // 【補足】バイト列を疑似ストレージ（bodies）に保存し、本番と同形式のリソース参照
+    // （resourceId・kind・schemaVersion・byteLength・sha256 ダイジェスト）を返す。
     private JsonNode publish(String kind, byte[] bytes) {
         String resourceId = java.util.UUID.randomUUID().toString();
         bodies.put(resourceId, bytes);
@@ -264,6 +313,9 @@ class CsiNativeReadContinuationProofTest {
                 .put("byteLength", bytes.length).put("digest", CsiNativeActivationProof.sha256(bytes));
     }
 
+    // 【補足】元セッションの再生: 2 件の read 結果が揃い（receipts=2、continuation phase=results_ready）、
+    // 次のモデル差分は ordinal 1 から始まる。transactions[19] を適用すると ordinal 2 に進み、
+    // ストリームの最初のシーケンスが 21、テキストが記録どおりになることを確認する。
     @Test
     void replaysOriginalTwoReadResultsAndTheSecondModelDeltaAtOrdinalOne() {
         var before = prefix(19);
@@ -277,6 +329,8 @@ class CsiNativeReadContinuationProofTest {
         assertEquals(transaction(19).events().getFirst().path("payload").path("text").textValue(), continued.stream().text());
     }
 
+    // 【補足】まだ何も表示されていない段階では、モデル呼び出しの静かな再試行（silent retry）により
+    // ordinal が 0 に戻ることは許すが、それ以外の飛び（1 → 2 など）は csi_original_activation_unavailable で拒否する。
     @Test
     void acceptsTheSilentRetryResetButRefusesAnyOtherJump() {
         var before = prefix(19);
@@ -289,6 +343,9 @@ class CsiNativeReadContinuationProofTest {
                 () -> advance(jump.transaction(), jump.metadata(), before)).getCode());
     }
 
+    // 【補足】既にユーザーに見えているメッセージ（ストリームが始まった後）の途中では、ordinal を 0 に戻す
+    // リセットは許されないことを検証する。続きの ordinal 2 は受理されるが、0 への巻き戻しは拒否。
+    // 許してしまうと、表示済みのテキストと再生成テキストが混ざった履歴が確定してしまう。
     @Test
     void doesNotAllowResetInsideAnAlreadyVisibleMessage() {
         var before = advance(19, prefix(19));
@@ -304,6 +361,8 @@ class CsiNativeReadContinuationProofTest {
                 () -> advance(repeated.transaction(), repeated.metadata(), before)).getCode());
     }
 
+    // 【補足】ストリーム中のメッセージを正式に取り消す（assistantRetract → message.retracted イベント）と、
+    // ストリームが閉じられ ordinal が 0 に戻ることを検証する。取り消し後の再試行はこの経路でのみ許される。
     @Test
     void resetsTheOrdinalAfterAnOriginalStreamRetraction() {
         var before = advance(19, prefix(19));
@@ -321,6 +380,7 @@ class CsiNativeReadContinuationProofTest {
         assertEquals(0, retracted.nextDeltaOrdinal());
     }
 
+    // 【補足】コマンド ID 末尾の ":<ordinal>" を指定値に書き換え、イベント ID も揃えたトランザクションを作るヘルパー。
     private Changed changedOrdinal(CsiNativeActivationProof.Transaction tx, JsonNode metadata, int ordinal) {
         ObjectNode changed = metadata.deepCopy();
         String command = changed.path("commandId").textValue();
@@ -331,6 +391,7 @@ class CsiNativeReadContinuationProofTest {
         return new Changed(new CsiNativeActivationProof.Transaction(List.of(event), tx.lastRecordUuid()), changed);
     }
 
+    // 【補足】空の Prefix から transactions[1]〜[exclusive-1] を順に advance し、exclusive 番目の直前の状態を作る。
     private CsiNativeActivationProof.Prefix prefix(int exclusive) {
         var prefix = CsiNativeActivationProof.Prefix.empty();
         for (int index = 1; index < exclusive; index++) {
@@ -343,6 +404,8 @@ class CsiNativeReadContinuationProofTest {
         return advance(transaction(index), request(index), prefix);
     }
 
+    // 【補足】本体の CsiNativeActivationProof.advance() を呼ぶ。期待するジャーナル版とコミット済みシーケンスは
+    // metadata から取り、楽観的な順序チェック（前提とする版が一致しなければ拒否）に使われる。
     private CsiNativeActivationProof.Prefix advance(CsiNativeActivationProof.Transaction tx, JsonNode metadata,
             CsiNativeActivationProof.Prefix prefix) {
         return CsiNativeActivationProof.advance(tx, metadata, original, writer, genesis, activation,
@@ -350,6 +413,8 @@ class CsiNativeReadContinuationProofTest {
                 prefix, reader);
     }
 
+    // 【補足】フィクスチャの index 番目の記録バイト列からトランザクションを復元する。
+    // 直前のトランザクション（index 0 なら sessionCreate）の最後のレコード UUID を親として渡し、記録の連結を検証させる。
     private CsiNativeActivationProof.Transaction transaction(int index) {
         JsonNode prior = index == 0 ? fixture.path("sessionCreate") : request(index - 1);
         return CsiNativeActivationProof.transaction(records(request(index)), request(index), original,
@@ -364,6 +429,8 @@ class CsiNativeReadContinuationProofTest {
         return fixture.path("transactions").get(index);
     }
 
+    // 【補足】フィクスチャ内の全リソースを疑似ストレージに読み込む。bytesBase64 を持たない項目は既出リソースの再参照。
+    // 読み込み時にダイジェストと長さを検証し、フィクスチャ自体の破損を早期に検出する。
     private Map<String, byte[]> bodies() {
         Map<String, byte[]> result = new HashMap<>();
         addBodies(result, fixture.path("sessionCreate"));
@@ -394,6 +461,7 @@ class CsiNativeReadContinuationProofTest {
         }
     }
 
+    // 【補足】改変したトランザクションと、それに対応するコミット要求メタデータの組。
     private record Changed(CsiNativeActivationProof.Transaction transaction, JsonNode metadata) {
     }
 }

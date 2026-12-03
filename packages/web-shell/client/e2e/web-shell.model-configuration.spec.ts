@@ -4,8 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 設定画面の「Model」セクション（モデル管理 UI、data-testid="model-management"）と、
+// 「+ Add Model」から開くプロバイダー接続ウィザード（Connect a Provider）の Playwright E2E テスト。主な検証内容:
+// - 設定済みモデル一覧の表示（説明・コンテキスト長・API キーの環境変数名・対応入力種別）と「現在のモデル」の切り替え
+// - カスタムプロバイダー追加時の詳細設定（thinking・マルチモーダル・コンテキスト長・最大出力トークン・用途）の入力検証と保存リクエスト内容
+// - 役割別モデル（Advisor / Image / Voice）の選択が /workspace/settings にどう保存されるか
+// - 既存モデルのコンテキストウィンドウ上限（Provider window limit）の編集・失敗時の再試行・自動への戻し
+// デーモンは utils/mockDaemon.ts のモック。/workspace/models・/workspace/auth/provider(s)・/workspace/settings は
+// openModelSettings() やテスト内の page.route() で差し替え、送られたリクエスト本体を記録して検証する。
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 
+// 【補足】ウェルカム画面（セッション未選択の「/」）から開いた設定でも「Set current」でモデルを現在のモデルにでき、
+// 選んだ行に「Current」バッジが付き、元の現在のモデル（Qwen Test）側に「Set current」ボタンが現れることを検証する。
+// [class*="modelRow"] は CSS Modules のハッシュ付きクラス名を部分一致で探す指定。
 test('updates the current model badge when selecting from welcome settings', async ({
   page,
 }, testInfo) => {
@@ -28,6 +39,8 @@ test('updates the current model badge when selecting from welcome settings', asy
   ).toBeVisible();
 });
 
+// 【補足】import 文がテストの後ろにあるが、ESM の import は巻き上げ（hoisting）されてモジュール評価の最初に
+// 解決されるため、位置に関係なく動作する（Java の import と違い、本来はどこに書いても先頭扱い）。
 import type {
   DaemonAuthProviderCatalog,
   DaemonAuthProviderInstallRequest,
@@ -39,6 +52,15 @@ import {
   replayCompleteEvent,
 } from './utils/mockDaemon';
 
+// 【補足】ほぼ全テストが使う共通準備処理。次の状態を作って設定画面の Model セクションを開く:
+// 1. 役割別モデルの設定項目（fastModel / advisorModel / imageModel / voiceModel）と音声認識モデル 2 種を持つシナリオ
+// 2. 同じ modelId で接続先（baseUrl）だけ違う 2 つの設定（Configured Test Model / Configured Second Endpoint）
+// 3. /workspace/models の GET は configurations（チャット用 2・画像用 2・音声用 1）を返す
+// 4. /workspace/settings の POST はシナリオの設定値を書き換えた上でモックへ流し、settings_changed イベントも送る
+// 5. welcome=true ならウェルカム画面、false ならセッション画面（SSE 接続と replay 完了まで）を開く。
+//    幅 768px 未満ならメニューを開いてから More → Settings → Model の順に移動する
+// 最後に一覧の表示内容と、一覧が画面幅からはみ出していないことを確認する。
+// 戻り値の configurations はテスト側で中身を書き換え、「サーバー側の設定が変わった」状態を作るのにも使う。
 async function openModelSettings(
   page: Page,
   testInfo: TestInfo,
@@ -131,6 +153,9 @@ async function openModelSettings(
   await page.route('**/workspace/auth/providers', (route) =>
     route.fulfill({ json: catalog }),
   );
+  // 【補足】advisorModel / imageModel の値「openai:<modelId>\0<baseUrl>」は、認証種別・モデル ID・接続先を
+  // NUL 文字（\0）区切りで連結した選択値。同じ modelId でも接続先ごとに区別して保存できるようにするための形式。
+  // ...['one', 'two'].map(...) はスプレッド構文で、画像用の設定 2 件を配列に展開して埋め込んでいる。
   const configurations: DaemonModelConfiguration[] = [
     {
       key: 'configured-test-key',
@@ -180,6 +205,8 @@ async function openModelSettings(
       await route.fallback();
     }
   });
+  // 【補足】設定保存の横取り: POST 本体（key / value / scope）でシナリオ上の設定値を更新してからモックデーモンへ流し（fallback）、
+  // その後で settings_changed イベントを SSE で送る。実デーモンと同じく「保存 → 変更通知」の順で UI が更新されるかを再現する。
   await page.route('**/workspace/settings', async (route) => {
     let changed:
       | { key: string; value: unknown; scope: 'user' | 'workspace' }
@@ -270,12 +297,15 @@ async function openModelSettings(
   return { daemon, scenario, configurations };
 }
 
+// 【補足】設定画面から「+ Add Model」でウィザードを開き、カスタム接続の詳細設定（Context window 等）の画面まで進める。
 async function openAdvancedConfiguration(page: Page, testInfo: TestInfo) {
   await openModelSettings(page, testInfo);
   await page.getByRole('button', { name: '+ Add Model', exact: true }).click();
   await enterCustomConnection(page);
 }
 
+// 【補足】ウィザードの手順を進める: Custom providers → OpenAI 形式 → Base URL → API Key → Model IDs（重複を含む 3 件）
+// → 詳細設定画面（Context window 入力欄が出るまで待つ）。
 async function enterCustomConnection(page: Page) {
   await page.getByRole('button', { name: /Custom providers/ }).click();
   await page
@@ -296,6 +326,11 @@ async function enterCustomConnection(page: Page) {
   ).toBeVisible();
 }
 
+// 【補足】デスクトップ幅（1440px）とスマホ幅（390px）で、詳細設定の入力 → 確認画面 → 保存までを検証する:
+// 1. thinking とマルチモーダル（Image・Audio）を有効化し、コンテキスト長・最大出力トークンを入力（Tab で次の欄へ移る）
+// 2. 「previous」で戻っても入力値が保持され、確認画面では API キーを「Set (hidden)」と伏せて表示する
+// 3. 保存中は Save / previous ボタンが無効化される（saveGate で保存応答を保留して確認）
+// 4. 保存リクエストの中身: Model IDs の重複は除去され、advancedConfig に入力内容が入る
 for (const viewport of [
   { width: 1440, height: 1000 },
   { width: 390, height: 844 },
@@ -413,6 +448,10 @@ for (const viewport of [
   });
 }
 
+// 【補足】不正な数値（0、負数、小数、文字列、上限超過）は値を残したまま aria-invalid で示し、先へ進ませないこと、
+// マルチモーダルを有効にして入力種別を 1 つも選ばない場合はエラーを出すことを検証する。
+// さらに 1 回目の保存が 500 で失敗した後、エラー表示・入力値（未入力＝既定値のまま）が保たれ、
+// 再保存で 1 回目と同じリクエスト（advancedConfig は replaceExisting のみ）が送られることを確認する。
 test('keeps invalid values editable and preserves defaults on a failed save', async ({
   page,
 }, testInfo) => {
@@ -496,6 +535,9 @@ test('keeps invalid values editable and preserves defaults on a failed save', as
   ).toHaveCount(0);
 });
 
+// 【補足】詳細設定に値を入れた後、previous で最初まで戻ってカスタム接続をやり直すと、詳細設定が既定値に
+// リセットされる（前回の入力を引きずらない）ことを検証する。マルチモーダルを有効にした直後の既定の
+// 入力種別は Image と Video（Audio・PDF は未選択）。
 test('starts a fresh provider configuration with default limits and capabilities', async ({
   page,
 }, testInfo) => {
@@ -551,12 +593,15 @@ test('starts a fresh provider configuration with default limits and capabilities
   ).not.toBeChecked();
 });
 
+// 【補足】設定画面で、指定ラベル（例: Advisor Model）を持つ設定項目のグループ（role=group）を探すロケーター。
 function roleSetting(page: Page, name: string) {
   return page.getByRole('group').filter({
     has: page.locator('[data-slot="field-label"]').filter({ hasText: name }),
   });
 }
 
+// 【補足】役割別モデルの選択肢を開いたときの一覧取得（/workspace/models）が失敗したら、エラーを表示し、
+// 閉じて開き直すと再取得して選択肢が表示されることを検証する（失敗結果をキャッシュし続けない）。
 test('retries role configurations after closing and reopening a failed picker', async ({
   page,
 }, testInfo) => {
@@ -589,6 +634,11 @@ test('retries role configurations after closing and reopening a failed picker', 
   expect(reads).toBe(2);
 });
 
+// 【補足】役割別モデルの選択がワークスペース設定（scope: workspace）として保存される値を検証する:
+// - Advisor: 接続先まで含めた「openai:<id>\0<baseUrl>」で保存。「Use main model」を選ぶと空文字（＝メインモデルを使う）
+// - Image: 接続先ごとの 2 件から選べ、選択済みは aria-selected。「Disabled」で空文字
+// - Voice: 音声認識（ASR）モデルの候補だけが出て、選ぶとモデル ID がそのまま保存される。音声設定 API も呼ばれる
+// いずれも会話用モデルの切り替えリクエスト（modelRequests）は発生しない。
 test('selects Advisor defaults, endpoint-specific image routes, and voice-only ASR choices', async ({
   page,
 }, testInfo) => {
@@ -704,6 +754,9 @@ test('selects Advisor defaults, endpoint-specific image routes, and voice-only A
   });
 });
 
+// 【補足】用途が画像生成（image）・音声認識（voice）のカスタムモデルを追加する場合、会話用の設定項目
+// （thinking・最大出力トークン）は表示されず、保存リクエストの advancedConfig に purpose が入り、
+// 会話用モデルの切り替えリクエストは送られないことを検証する。
 for (const [purpose, label, modelId] of [
   ['image', 'Image generation', 'image-generation-test'],
   ['voice', 'Voice transcription', 'qwen3-asr-flash'],
@@ -768,6 +821,9 @@ for (const [purpose, label, modelId] of [
   });
 }
 
+// 【補足】既存モデルのコンテキスト上限を PATCH で保存した際、設定ファイルへの保存は成功したが実行中セッションへの反映
+// （runtimeSync）が失敗した場合に、「保存はできたが反映できなかったので qwen serve を再起動して」という状態表示を出すことを検証する。
+// configurations の値も書き換えておき、再度編集を開いたときに保存後の値が表示されることも確認する。
 test('reports a failed runtime sync after saving a context window', async ({
   page,
 }, testInfo) => {
@@ -810,6 +866,12 @@ test('reports a failed runtime sync after saving a context window', async ({
   ).toHaveValue('65536');
 });
 
+// 【補足】スマホ幅でコンテキスト上限の編集を一通り検証する:
+// 1. 既存値 131072 が表示され、0 は保存ボタンが無効（リクエストも送らない）
+// 2. 65536 の 1 回目の保存は失敗（エラー表示、入力値は保持）→ 再保存で成功し「再起動して反映」と表示
+// 3. 編集を開き直すとその表示は消える。リロード後も 65536 が保持されている
+// 4. 空欄で保存すると contextWindowSize: null（＝自動に戻す）が送られ、リロード後も空欄
+// updates.at(-1) は配列の最後の要素（Java の list.get(list.size() - 1) 相当）。
 test('edits a persisted context window, retries a failure, and resets to automatic', async ({
   page,
 }, testInfo) => {

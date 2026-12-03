@@ -1,5 +1,12 @@
 package com.alibaba.qwen.code.cli.protocol.message.assistant;
 
+// 【補足】このファイルの役割: CLI から届く type="assistant" のメッセージを表す SDK 側のクラス。
+// Session.java で jsonObject.to(SDKAssistantMessage.class) により生成され、
+// SessionEventConsumers.onAssistantMessage() などのイベントハンドラーへ渡される。
+// 実際の応答内容は入れ子の APIAssistantMessage（message フィールド）に入っており、
+// このクラス自体は uuid / session_id / parent_tool_use_id といった「どのセッションの・どの呼び出しの応答か」
+// を示すメタ情報を持つ。
+
 import com.alibaba.fastjson2.annotation.JSONField;
 import com.alibaba.fastjson2.annotation.JSONType;
 import com.alibaba.qwen.code.cli.protocol.message.MessageBase;
@@ -59,7 +66,9 @@ public class SDKAssistantMessage extends MessageBase {
         this.type = "assistant";
     }
 
-    /** {@inheritDoc} */
+    /** {@inheritDoc} （親クラス/インターフェースの説明を継承する） */
+    // 【補足】このクラスでは message_id フィールドではなく uuid をメッセージ ID として返す。
+    // CLI の assistant メッセージは識別子を "uuid" で送ってくるため、基底クラスの getMessageId() を上書きしている。
     @Override
     public String getMessageId() {
         return this.getUuid();

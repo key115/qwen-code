@@ -1,4 +1,11 @@
 use std::collections::HashMap;
+// 【補足】このファイルの役割: アプリが「今開いているポップアップメニュー（コンテキストメニュー等）」を
+// AX 通知（AXObserver）で追跡し、その AXMenu 要素を保持しておく。
+// - 起点: tools/mod.rs の watch_app() が track(pid) を呼び、アプリごとに監視スレッドを 1 本起動する
+// - 利用: bindings.rs の copy_open_menu_context() が copy_current() で「開いているメニュー」を取得し、
+//   exact_target.rs が contains() で「操作対象の要素がそのメニューの中にあるか」を判定する
+// AX ツリーからは開いているポップアップメニューを確実に辿れないことがあるため、
+// 開閉通知を受けて覚えておく方式にしている【推測】。
 use std::ffi::c_void;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -14,9 +21,12 @@ use core_foundation::string::{CFString, CFStringRef};
 
 use super::bindings::*;
 
+// 【補足】AXObserverRef（C の不透明ポインタ）と、通知時に呼ばれる C 形式のコールバック関数の型。
+// `extern "C"` は C の呼び出し規約で呼べる関数であることを示す（Java の JNI のネイティブ境界に近い）。
 type Observer = *mut c_void;
 type Callback = unsafe extern "C" fn(Observer, AXUIElementRef, CFStringRef, *mut c_void);
 
+// 【補足】AXObserver 関連の C 関数を ApplicationServices フレームワークから直接リンクする FFI 宣言。
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXObserverCreate(pid: i32, callback: Callback, observer: *mut Observer) -> AXError;
@@ -29,6 +39,9 @@ extern "C" {
     fn AXObserverGetRunLoopSource(observer: Observer) -> CFRunLoopSourceRef;
 }
 
+// 【補足】保持中の AXMenu 要素（ポインタを usize として格納）。Drop（Java の close / finalizer に相当し、
+// スコープを抜けたり上書きされたりした瞬間に確実に呼ばれる）で CFRelease し、参照カウントを戻す。
+// 生ポインタのままだとスレッド間で共有できないため、usize に変換して Mutex に入れている【推測】。
 struct MenuElement(usize);
 
 impl Drop for MenuElement {
@@ -39,6 +52,10 @@ impl Drop for MenuElement {
     }
 }
 
+// 【補足】監視スレッドと利用側で共有する状態。
+// - pid / stamp: 監視対象のプロセスと、その起動時刻スタンプ（PID 再利用で別プロセスを誤認しないため）
+// - menu: 今開いているメニュー（閉じていれば None）
+// - stopped: 監視を止める合図。AtomicBool はロック不要で複数スレッドから読み書きできるフラグ
 struct MenuState {
     pid: i32,
     stamp: (u64, u64),
@@ -46,9 +63,12 @@ struct MenuState {
     stopped: AtomicBool,
 }
 
+// 【補足】監視のハンドル。Arc（スレッド安全な参照カウント付き共有ポインタ）で共有され、
+// 最後の所有者が手放す（Drop される）と stopped を立てて監視スレッドを終了させる。
 pub(crate) struct MenuMonitor(Arc<MenuState>);
 
 impl MenuMonitor {
+    // 【補足】監視がまだ有効か: 停止しておらず、かつ同じ PID のプロセスが同じ起動時刻のまま存在すること。
     pub(crate) fn is_current(&self) -> bool {
         !self.0.stopped.load(Ordering::Acquire)
             && super::enablement::process_start_stamp(self.0.pid) == Some(self.0.stamp)
@@ -61,11 +81,17 @@ impl Drop for MenuMonitor {
     }
 }
 
+// 【補足】PID → 監視ハンドルのプロセス全体で 1 つのレジストリ（OnceLock で初回アクセス時に初期化する
+// static。Java の遅延初期化シングルトンに相当）。Weak で持つので、レジストリ自体は監視を延命しない。
 fn registry() -> &'static Mutex<HashMap<i32, Weak<MenuMonitor>>> {
     static REGISTRY: OnceLock<Mutex<HashMap<i32, Weak<MenuMonitor>>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// 【補足】AXObserver から呼ばれる通知コールバック（監視スレッドの run loop 上で実行される）。
+// context には MenuState へのポインタが入っている。
+// - AXMenuClosed: 保持していたメニューを捨てる（MenuElement の Drop で解放される）
+// - AXMenuOpened: 要素が対象 PID の AXMenu であることを確かめてから、CFRetain して保持する
 unsafe extern "C" fn notification(
     _observer: Observer,
     element: AXUIElementRef,
@@ -103,6 +129,9 @@ unsafe extern "C" fn notification(
 mod tests {
     use super::*;
 
+    // 【補足】AXMenuClosed 通知で、保持していたメニューが None になり参照カウントが 1 つ減る
+    // （＝リークしない）ことを確認する。要素引数は null で、フォーカス等の AX 問い合わせを
+    // 行わずに処理できることも同時に確かめている。
     #[test]
     fn closed_notification_releases_retained_menu_without_querying_focus() {
         let value = CFString::new("retained menu identity for close notification test");
@@ -132,6 +161,8 @@ mod tests {
         );
     }
 
+    // 【補足】MenuMonitor の複製が複数あるとき、最後の 1 つが drop されるまで stopped が立たないこと、
+    // 監視スレッドが MenuState を保持し続けていても最後の所有者の drop で停止できることを確認する。
     #[test]
     fn last_owner_stops_monitor_even_when_worker_keeps_state_alive() {
         let state = Arc::new(MenuState {
@@ -149,6 +180,16 @@ mod tests {
     }
 }
 
+// 【補足】指定 PID のメニュー監視を開始（または既存のものを再利用）して返す。手順:
+// 1. レジストリから死んだエントリを掃除し、有効な既存監視があればそれを返す
+// 2. プロセス起動時刻スタンプを取得（取れなければプロセスが存在しないのでエラー）
+// 3. 専用スレッド "cua-app-menus" を起動し、その中で
+//    a. AXObserver を作って AXMenuOpened / AXMenuClosed を登録し、run loop に接続する
+//    b. NSWorkspace の「アプリが非アクティブになった」通知でもメニューを破棄する
+//       （アプリ切り替えでメニューは閉じるが、Closed 通知が来ない場合への備え【推測】）
+//    c. 準備完了を channel で知らせ、停止またはプロセス終了まで 50ms 刻みで run loop を回す
+//    d. 終了時に通知登録を外し、observer を解放する
+// 4. 2 秒以内に準備完了の合図が来なければ「通知非対応」としてエラーにする
 pub(crate) fn track(pid: i32) -> anyhow::Result<Arc<MenuMonitor>> {
     let mut entries = registry()
         .lock()
@@ -277,6 +318,11 @@ pub(super) unsafe fn copy_current(pid: i32) -> Option<AXUIElementRef> {
     Some(element)
 }
 
+// 【補足】element が「今開いているメニュー」の内側にあるかを判定する。
+// element から AXParent を最大 40 階層たどり、途中でメニュー要素と一致すれば真。
+// 一致した場合も、判定の間にメニューが閉じた・差し替わった可能性があるため、
+// 最後にもう一度 copy_current() して同じメニューのままかを確認する（競合状態の対策）。
+// 取得した要素はすべて CFRelease して参照カウントを戻している。
 pub(super) unsafe fn contains(pid: i32, element: AXUIElementRef) -> bool {
     let Some(menu) = copy_current(pid) else {
         return false;

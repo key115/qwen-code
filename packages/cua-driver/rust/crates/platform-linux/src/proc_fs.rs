@@ -8,9 +8,19 @@
 //! 各 /proc/<pid>/status ファイルには Name:、Pid:、PPid: などが
 //! ある。/proc/<pid>/cmdline は NUL 区切りの完全なコマンドラインを保持する。
 
+// 【補足】このファイルの役割: Linux の /proc（カーネルがプロセス情報をファイルとして見せる仮想ファイルシステム）を
+// 読んで、プロセス一覧・生存確認・起動時刻を提供する小さなユーティリティ。
+// 主な利用箇所:
+// - `browser_platform.rs` が `list_processes()` でブラウザのプロセスを探す。
+// - `input/mpx_owner.rs` が `process_start_time_from_stat()` で PID 再利用を見分ける。
+// - `is_process_live()` は AT-SPI/X11 に問い合わせる前の生存確認に使われる。
+// 外部コマンド（ps 等）を起動せず、ファイル読み取りだけで済ませている。
+
 use std::fs;
 use std::path::Path;
 
+// 【補足】プロセス 1 件分の情報。`name` は /proc/<pid>/status の Name:（実行ファイル名、最大 15 文字に切り詰め）、
+// `cmdline` はコマンドラインの先頭要素（argv[0]、通常は実行ファイルのパス）のみ。
 #[derive(Debug, Clone)]
 pub struct ProcessInfo {
     pub pid: u32,
@@ -18,6 +28,9 @@ pub struct ProcessInfo {
     pub cmdline: String,
 }
 
+// 【補足】status ファイルの `State:` 行の先頭文字で生存を判定する純粋関数（テスト用に分離）。
+// Z = ゾンビ（終了済みだが親が未回収）、X = 終了済み。それ以外（R 実行中・S 待機 等）は生存。
+// `State:` 行が無い・空の場合も false（判断できないものは生存扱いしない = fail closed）。
 fn is_process_live_state(status: &str) -> bool {
     status
         .lines()
@@ -106,8 +119,11 @@ pub fn list_processes() -> Vec<ProcessInfo> {
     result
 }
 
+// 【補足】生存判定のテスト。ゾンビを生存と誤判定すると、既に応答しないプロセスに AT-SPI 等で
+// 問い合わせて待たされたり誤った結果を返したりするため、その境界を検証している。
 #[cfg(test)]
 mod tests {
+    // 【補足】State 行の各パターン（実行中・待機中・ゾンビ・終了・行なし・空）に対する判定を確認する。
     #[test]
     fn process_states_fail_closed() {
         assert!(super::is_process_live_state(
@@ -120,6 +136,10 @@ mod tests {
         assert!(!super::is_process_live_state("State:\t"));
     }
 
+    // 【補足】実際に fork() で子プロセスを作り即終了させてゾンビ状態を作る（モックなしの実機テスト）。
+    // 1. 子は `_exit(0)` で即終了し、親が waitpid するまでゾンビとして残る。
+    // 2. 最大 2 秒、/proc/<pid>/status が Z になるのを待つ。
+    // 3. ゾンビ中に `is_process_live` が false であること、waitpid で回収した後も false であることを確認する。
     #[test]
     fn real_zombie_is_not_live_and_disappears_after_reaping() {
         let child = unsafe { libc::fork() };
@@ -156,6 +176,9 @@ mod tests {
     }
 }
 
+// 【補足】/proc/<pid>/stat からプロセス起動時刻（starttime、22 番目のフィールド）を取り出す。
+// 2 番目のフィールド comm は `(名前)` 形式で、名前に空白や ')' を含み得るため、最後の ')' で分割してから
+// 数える。')' の後は 3 番目のフィールド（state）から始まるので、そこから数えて 20 個目（nth(19)）が starttime。
 pub(crate) fn process_start_time_from_stat(stat: &str) -> Option<u64> {
     stat.rsplit_once(')')?
         .1

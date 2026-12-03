@@ -28,6 +28,16 @@
 //! 操作できず、インデックスを割り当てない表示項目は、ロールに続けて値を記す。
 //! 階層が1段深くなるごとに、スペース2個分インデントする。
 
+// 【補足】このファイルの役割: `ax` モジュール群の入口（Java でいう package の package-info と
+// 公開窓口を兼ねたもの）。Rust では `mod x;` で同じディレクトリの x.rs をサブモジュールとして
+// 取り込み、`pub` / `pub(crate)` で公開範囲を決める（`pub(crate)` はこのクレート内だけに公開）。
+// - bindings.rs: AX の C API（ApplicationServices）を Rust から呼ぶための FFI 宣言と読み取りヘルパー
+// - tree.rs: ウィンドウの AX ツリーを走査して treeMarkdown と element_index を作る中核処理
+// - cache.rs: element_index → AX 要素の対応を保持し、click などの後続ツールが要素を引けるようにする
+// - enablement.rs / app_text.rs / exact_target.rs / dialogs.rs / menu.rs などは個別用途の補助
+// 主な利用元: platform-macos/src/tools/get_window_state.rs（ツリー取得）や click 系ツール。
+// `pub use` は再エクスポートで、利用側は `crate::ax::walk_tree` のように短い名前で使える。
+
 pub(crate) mod app_text;
 pub mod bindings;
 pub mod cache;

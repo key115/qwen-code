@@ -25,8 +25,31 @@ import { type DOMElement, Box, StaticRender,
   AFTER_LAYOUT_PRIORITY,
 } from 'ink';
 
+// 【補足】このファイルの役割: 長い一覧（主に会話履歴）を「画面に見えている項目＋前後少し」だけ描画する
+// 仮想化リスト（virtualized list）。Android の RecyclerView や Swing の大きな JList の遅延描画に近い考え方。
+// ./ScrollableList.tsx がこれを包んでキー操作・マウス操作を追加し、../MainContent.tsx が会話履歴に使う。
+// 仕組みの概要:
+// 1. 各項目の高さ（端末の行数）を heightCache に記録し、未測定なら estimatedItemHeight で推定する。
+// 2. 高さの累積和 offsets から、現在のスクロール位置（actualScrollTop）で見える範囲 startIndex〜endIndex を求める。
+// 3. 範囲外の項目は描画せず、上下に同じ高さの空 Box（スペーサー）を置いて全体の高さを保つ。
+// 4. 描画後（Yoga のレイアウト計算直後）に実際の高さを読み取ってキャッシュを更新し、必要なら再計算する。
+// 5. スクロール位置は「何番目の項目の何行目か」（scrollAnchor）で持つ。高さが後から変わっても
+//    見ている項目がずれにくい。末尾追従（isStickingToBottom）中は新しいメッセージが来ると自動で最下部へ移動する。
+// 【推測】「フェーズ2/3」は過去の性能改善の段階名で、2 は ResizeObserver を使わない高さ測定、
+// 3 は端末リサイズ時の再描画の連鎖防止を指す。
+
+// 【補足】「項目の末尾」「一覧の末尾」を表す特別な値。scrollTo などにこの値を渡すと最下部へ移動する。
 export const SCROLL_TO_ITEM_END = Number.MAX_SAFE_INTEGER;
 
+// 【補足】主な props:
+// - data / renderItem / keyExtractor: 表示データ、1 項目の描画関数、項目ごとの一意キー（高さキャッシュのキーにもなる）
+// - estimatedItemHeight: 未測定の項目の推定高さ
+// - initialScrollIndex / initialScrollOffsetInIndex: 初期スクロール位置（SCROLL_TO_ITEM_END で末尾から開始）
+// - targetScrollIndex: 親が明示的に制御するスクロール先。指定時は自動の末尾追従を行わない
+// - renderStatic / isStaticItem: 画面外・確定済みの項目を StaticRender で一度だけ出力し再描画しない
+// - overflowToBackbuffer: 上にはみ出した内容を端末のスクロールバック（画面外の履歴）へ流す
+// - fixedItemHeight / isStatic: 高さが変わらない前提で項目の高さ測定を省略する
+// - containerHeight: 表示領域の高さを親から与える（未指定なら実測）
 export type VirtualizedListProps<T> = {
   data: T[];
   renderItem: (info: { item: T; index: number }) => React.ReactElement;
@@ -48,6 +71,8 @@ export type VirtualizedListProps<T> = {
   containerHeight?: number;
 };
 
+// 【補足】ref 経由で親（ScrollableList）から呼べる命令的 API。viewPosition は表示領域内の位置の割合
+// （0 = 上端、0.5 = 中央、1 = 下端）、viewOffset は追加のずらし行数。
 export type VirtualizedListRef<T> = {
   scrollBy: (delta: number) => void;
   scrollTo: (offset: number) => void;
@@ -70,6 +95,7 @@ export type VirtualizedListRef<T> = {
   };
 };
 
+// 【補足】条件を満たす最後の要素のインデックスを返す（無ければ -1）。Array.prototype.findLastIndex の自前実装。
 function findLastIndex<T>(
   array: T[],
   predicate: (value: T, index: number, obj: T[]) => unknown,
@@ -82,6 +108,9 @@ function findLastIndex<T>(
   return -1;
 }
 
+// 【補足】1 項目分のラッパー。memo で包み、props が変わらない限り再描画しない。
+// - onSetRef で自分の DOM 要素（Ink の DOMElement）を親に登録し、親が yogaNode から実際の高さを読めるようにする。
+// - shouldBeStatic の項目は StaticRender で一度だけ出力して以後再描画しない。幅が変わったら key が変わるので作り直される。
 const VirtualizedListItem = memo(
   ({
     content,
@@ -156,6 +185,11 @@ function VirtualizedList<T>(
     dataRef.current = data;
   }, [data]);
 
+  // 【補足】スクロール位置を「index 番目の項目の先頭から offset 行下」で表す。
+  // offset が SCROLL_TO_ITEM_END なら「その項目の末尾が表示領域の下端に来る位置」。
+  // useState に関数を渡すと初回描画時だけ実行される（遅延初期化）。初期値の決め方:
+  // 1. 末尾から開始の指定 → 最後の項目の末尾 / 2. initialScrollIndex → その項目
+  // 3. targetScrollIndex → その項目 / 4. いずれも無ければ先頭。
   const [scrollAnchor, setScrollAnchor] = useState(() => {
     const scrollToEnd =
       initialScrollIndex === SCROLL_TO_ITEM_END ||
@@ -193,6 +227,8 @@ function VirtualizedList<T>(
     return { index: 0, offset: 0 };
   });
 
+  // 【補足】末尾追従モード。true の間は内容が増えても常に最下部を表示する（チャットの自動スクロール）。
+  // ユーザーが上へスクロールすると false になり、最下部まで戻すと再び true になる。
   const [isStickingToBottom, setIsStickingToBottom] = useState(() => {
     const scrollToEnd =
       initialScrollIndex === SCROLL_TO_ITEM_END ||
@@ -212,6 +248,8 @@ function VirtualizedList<T>(
   // フェーズ2は ref による高さの測定。
   // ResizeObserver を使わず、setState を連鎖させない。
   // resetAfterCommit から onComputeLayout() でコミットエフェクト前に Yoga を同期計算するため、useLayoutEffect 時には yogaNode の高さが最新になっている。
+  // 【補足】heightCache は「項目キー → 実測の高さ」。Map 自体は ref に入れて変更しても再描画しないので、
+  // 変更したら measureVersion を +1 して再描画と offsets の再計算を起こす（手動のバージョン番号による通知）。
   const containerHeightRef = useRef(0);
   const containerWidthRef = useRef(0);
   const heightCache = useRef(new Map<string, number>());
@@ -219,6 +257,8 @@ function VirtualizedList<T>(
 
   // Phase 3: resize cascade prevention
   // フェーズ3はサイズ変更の連鎖を防ぐ処理。
+  // 【補足】prevColumnsRef: 前回のコンテナー幅。skipMeasurementRef: 次回の高さ測定を 1 回飛ばすフラグ。
+  // freezeRendersRef: リサイズ後に描画範囲を固定する残りフレーム数。
   const prevColumnsRef = useRef(0);
   const skipMeasurementRef = useRef(false);
   const freezeRendersRef = useRef(0);
@@ -231,6 +271,8 @@ function VirtualizedList<T>(
     containerRef.current = node;
   }, []);
 
+  // 【補足】各項目の開始位置（累積和）を計算する。例: 高さが [3, 1, 5] なら offsets = [0, 3, 4, 9]、totalHeight = 9。
+  // offsets[i] は i 番目の項目の上端の行位置、最後の要素は全体の高さ。
   const { totalHeight, offsets } = useMemo(() => {
     const offsets: number[] = [0];
     let totalHeight = 0;
@@ -250,6 +292,8 @@ function VirtualizedList<T>(
   const scrollableContainerHeight =
     props.containerHeight ?? containerHeightRef.current;
 
+  // 【補足】行単位のスクロール位置 scrollTop を「項目番号＋項目内オフセット」のアンカーに変換する。
+  // 例: offsets = [0, 3, 4, 9] で scrollTop = 6 → index 2（開始 4）, offset 2。
   const getAnchorForScrollTop = useCallback(
     (
       scrollTop: number,
@@ -275,6 +319,8 @@ function VirtualizedList<T>(
   // We wait until offsets populate.
   // targetScrollIndex を渡されてもまだ項目を描いておらず offsets.length が 1 以下なら、実際の位置を actualScrollTop が把握できない。
   // オフセットがそろうまで scrollAnchor を設定しない。
+  // 【補足】描画中に state を更新するパターン（React 公式の「props 変化に応じて state を調整する」手法）。
+  // targetScrollIndex が変わった、または項目が初めて揃ったときに、アンカーをその項目へ移し末尾追従を解除する。
   if (
     (props.targetScrollIndex !== undefined &&
       props.targetScrollIndex !== prevTargetScrollIndex &&
@@ -293,6 +339,8 @@ function VirtualizedList<T>(
     prevOffsetsLength.current = offsets.length;
   }
 
+  // 【補足】アンカーから実際の行単位スクロール位置を求める。
+  // offset が SCROLL_TO_ITEM_END なら「項目の上端 + 項目の高さ − 表示領域の高さ」＝項目の末尾が下端に揃う位置。
   const actualScrollTop = useMemo(() => {
     const offset = offsets[scrollAnchor.index];
     if (typeof offset !== 'number') {
@@ -328,10 +376,12 @@ function VirtualizedList<T>(
     estimatedItemHeight,
   ]);
 
+  // 【補足】Ink の Box に渡すスクロール位置。末尾追従中は巨大な値を渡し、Ink 側で「最下部」に丸めさせる。
   const scrollTop = isStickingToBottom
     ? Number.MAX_SAFE_INTEGER
     : actualScrollTop;
 
+  // 【補足】前回描画時の値。次のエフェクトで「前は最下部にいたか」「項目が増えたか」を判定するために保持する。
   const prevDataLength = useRef(data.length);
   const prevTotalHeight = useRef(totalHeight);
   const prevScrollTop = useRef(actualScrollTop);
@@ -348,6 +398,13 @@ function VirtualizedList<T>(
   const isStickingToBottomRef = useRef(isStickingToBottom);
   isStickingToBottomRef.current = isStickingToBottom;
 
+  // 【補足】データや高さが変わった後のスクロール位置の自動調整。手順:
+  // 1. 前回「内容が全部収まっていた」か「最下部（誤差 2 行以内）にいた」かを判定する。
+  // 2. その状態で内容が収まっていた/項目が増えた場合は末尾追従を再開する。
+  // 3. 親が位置を管理していない（targetScrollIndex 未指定）とき、項目が増えて最下部にいた、
+  //    または追従中に表示領域の高さが変わったなら、アンカーを最後の項目の末尾へ移す（新着メッセージへの自動スクロール）。
+  // 4. それ以外でアンカーが範囲外（項目削除など）なら、最大スクロール位置に収め直す。データが空なら先頭に戻す。
+  // useLayoutEffect は描画内容が端末に出る前に同期実行されるため、ちらつき（一瞬違う位置が見える）を防げる。
   useLayoutEffect(() => {
     const curAnchor = scrollAnchorRef.current;
     const curSticking = isStickingToBottomRef.current;
@@ -439,6 +496,8 @@ function VirtualizedList<T>(
     props.targetScrollIndex,
   ]);
 
+  // 【補足】初期スクロール位置の適用（一度だけ）。項目の位置と表示領域の高さが確定するまで待ってから、
+  // initialScrollIndex の位置へ移動する。末尾指定なら末尾追従を有効にする。
   useLayoutEffect(() => {
     if (
       isInitialScrollSet.current ||
@@ -495,6 +554,10 @@ function VirtualizedList<T>(
     props.targetScrollIndex,
   ]);
 
+  // 【補足】描画する範囲を決める。startIndex は表示領域の上端を含む項目の 1 つ前（余裕を持たせる）、
+  // endIndex は表示領域の下端を越える最初の項目まで。表示領域の高さが未測定なら仮に 50 行とする。
+  // 上下のスペーサーの高さで描画しない項目分の空間を確保する。renderStatic / overflowToBackbuffer では
+  // 上側の項目も実際に描画（または静的出力）するので上スペーサーは 0。
   const startIndex = Math.max(
     0,
     findLastIndex(offsets, (offset) => offset <= actualScrollTop) - 1,
@@ -521,6 +584,8 @@ function VirtualizedList<T>(
   // to prevent massive mount/unmount churn during terminal resize.
   // フェーズ3では列幅の変化を検出して、キャッシュ内の高さを比例換算する。
   // 端末のサイズ変更で多数の項目が繰り返しマウント・アンマウントされるのを防ぐ。
+  // 【補足】例: 幅 100 → 50 に縮んだら ratio = 2 で、キャッシュ済みの高さをすべて 2 倍に見積もり直す
+  // （折り返しが増えて行数が増えるため）。直後の測定を 1 回飛ばし、2 フレームのあいだ描画範囲を固定する。
   const currentWidth = containerWidthRef.current;
   if (
     prevColumnsRef.current > 0 &&
@@ -545,6 +610,9 @@ function VirtualizedList<T>(
   // Priority 'items': depends on the container geometry measured before it.
   // フェーズ2では、この一覧にコミットがあったフレームで、そのフレームの Yoga 計算直後にコンテナーと項目の yogaNode の高さを直接読む。
   // 先に測定したコンテナーの寸法に依存するため、優先順位は items。
+  // 【補足】useAfterLayout は改造版 Ink（packages/harness/cli/src/ink/）独自のフックで、Yoga のレイアウト計算直後に呼ばれる。
+  // ここでコンテナーと描画中の各項目の実際の高さを読み、キャッシュと違えば measureVersion を上げて再計算させる。
+  // 高さ 0 でも幅があれば「本当に空の項目」として 0 を記録する（幅 0 の未レイアウト状態とは区別する）。
   useAfterLayout(() => {
     // Container measurement
     // コンテナーの測定。
@@ -632,6 +700,9 @@ function VirtualizedList<T>(
     process.env['NODE_ENV'] === 'test' ||
     (width !== undefined && typeof width === 'number');
 
+  // 【補足】実際に描画する項目要素の配列を作る。表示範囲外の項目は renderStatic 時に静的出力扱いとし、
+  // isStaticItem が true の項目（確定済みの履歴など）も静的出力にする。
+  // themeRevision を依存に入れているのは、テーマ切り替え時に色を解決し直して作り直すため。
   const renderedItems = useMemo(() => {
     // renderItem can resolve colors into cached JSX props.
     // renderItem は色を解決し、キャッシュする JSX の props に含めることがある。
@@ -684,8 +755,14 @@ function VirtualizedList<T>(
     onSetRef,
   ]);
 
+  // 【補足】useBatchedScroll は、同じフレーム内に連続したスクロール操作（ホイール連打など）を
+  // 正しく積み上げるため、まだ描画に反映されていない「保留中のスクロール位置」を保持する。
   const { getScrollTop, setPendingScrollTop } = useBatchedScroll(scrollTop);
 
+  // 【補足】親に公開するスクロール操作。共通の考え方:
+  // - 上方向へ動かしたら末尾追従を解除し、最大位置以上に達したら末尾追従を有効にする。
+  // - 位置は 0〜最大スクロール位置（全体の高さ − 表示領域の高さ）に収めてからアンカーに変換する。
+  // - scrollToIndex / scrollToItem は viewPosition と viewOffset で項目を表示領域内のどこに置くかを調整する。
   useImperativeHandle(
     ref,
     () => ({
@@ -813,6 +890,8 @@ function VirtualizedList<T>(
     ],
   );
 
+  // 【補足】外側の Box がスクロールコンテナー（縦スクロール、右端 1 桁をスクロールバー用に空ける）。
+  // 内側は「上スペーサー → 描画中の項目 → 下スペーサー」で、全体の高さが全項目分と一致するようにしている。
   return (
     <Box
       ref={containerRefCallback}
@@ -842,6 +921,8 @@ function VirtualizedList<T>(
   );
 }
 
+// 【補足】forwardRef はジェネリクスを保持できないため、型を付け直してジェネリックなコンポーネントとして export する
+// （./ScrollableList.tsx と同じ手法）。
 const VirtualizedListWithForwardRef = forwardRef(VirtualizedList) as <T>(
   props: VirtualizedListProps<T> & { ref?: React.Ref<VirtualizedListRef<T>> },
 ) => React.ReactElement;

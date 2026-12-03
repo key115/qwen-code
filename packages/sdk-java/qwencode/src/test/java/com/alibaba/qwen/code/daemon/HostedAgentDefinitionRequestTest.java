@@ -7,9 +7,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
+// 【補足】このファイルの役割: ホスト型（hosted）エージェント実行で、デーモンへ送るセッション作成要求
+// CreateHarnessSession と セッション読み込み要求 LoadHarnessSession の JSON（toJson() = 送信される wire 形式）
+// を検証するテスト。
+// LoadHarnessSession は withXxx() / forLifecycle() のたびに「設定を 1 つ足した新しいコピー」を返す
+// イミュータブル風の作り。コピーを作る際にフィールドを写し忘れると、デーモン側で拡張機能選択や
+// エージェント定義が黙って消える不具合になるため、「どのコピー経路でも値が残る」ことを繰り返し確認している。
 class HostedAgentDefinitionRequestTest {
+    // 【補足】テスト用のセッション ID（UUID v4 形式の固定値）。
     private static final String SESSION = "22222222-2222-4222-8222-222222222222";
 
+    // 【補足】初期拡張機能選択（initialSelection）について検証する:
+    //   1. 指定しなければ create 要求の JSON にキー自体が出ない（null を送らない）
+    //   2. 指定すれば create 要求にそのまま載る
+    //   3. LoadHarnessSession の各コピー（withChildWorkspaces, withForegroundOnly, forLifecycle,
+    //      withStoppedMessages）を経ても値が保持される
     @Test
     void initialExtensionSelectionSurvivesCreateAndEveryLoadCopy() {
         var selection = Map.<String, Object>of("operationId", SESSION, "actorKey", "a".repeat(64),
@@ -24,6 +36,8 @@ class HostedAgentDefinitionRequestTest {
         }
     }
 
+    // 【補足】セッション用スキル（skills）の参照 sessionSkillsRef（リソース ID・サイズ・digest で内容を特定する）
+    // が、create 要求と全ての load コピーで保持されることを検証する。
     @Test
     void sessionSkillReferencesSurviveEveryLoadCopy() {
         var ref = Map.<String, Object>of("resourceId", "skills", "kind", "managed-agent-skills",
@@ -37,6 +51,9 @@ class HostedAgentDefinitionRequestTest {
         }
     }
 
+    // 【補足】「ワークスペースシェル」用の load（toolProfile="hosted-workspace-shell/1"、子エージェント抑止、
+    // 各種リカバリーフラグ付き）が、コピーを重ねて（連鎖させても）エージェント定義とフラグを失わないことを検証する。
+    // フラグが落ちると、シェル専用セッションで子エージェントが起動するなど権限・挙動の境界が崩れる。
     @Test
     void shellLoadsRetainTheDefinitionAndSuppressionThroughEveryCopy() {
         Map<String, Object> identity = Map.of("agentId", "agent_" + "a".repeat(32),
@@ -60,6 +77,11 @@ class HostedAgentDefinitionRequestTest {
         }
     }
 
+    // 【補足】エージェント定義の送り分けを検証する:
+    //   - create 要求では「完全な定義」（model や instructionsRef を含む）と親子関係 lineage を送る
+    //   - ライフサイクル操作（close など）用の load では「識別情報だけ」（agentId / revision / digest）を送り、
+    //     model は含まない。加えて lifecycleAuthority（操作 ID と claimGeneration）を付ける
+    // 定義本体は作成時に一度固定（pin）すれば十分で、後続操作は digest で同一性を照合するだけでよいため。
     @Test
     void createDeliversTheFullPinAndLifecycleLoadRetainsOnlyTheIdentity() {
         Map<String, Object> identity = Map.of("agentId", "agent_" + "a".repeat(32),

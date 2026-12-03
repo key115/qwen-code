@@ -23,6 +23,13 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
+// 【補足】このファイルの役割: 設定に列挙された複数の常駐ワークスペース（Resident Workspace）それぞれについて
+// WorkspaceCsiRuntimeProvisioner を 1 つずつ作り、リクエストのスコープ（テナント等）に応じて
+// 適切なプロビジョナーへ処理を振り分ける「ルーター」役の RuntimeProvisioner。
+// KubernetesRuntimeProviderFactory.create() から生成され、Runtime Broker がランタイム（Pod）の
+// 予約・払い出し（provision）・照合（reconcile）・確認（confirm）に使う。
+// 常駐ワークスペースは解放（release）を許さず、release() は常に失敗を返す（退役は専用の保守コマンドで行う）。
+// このディレクトリはビルド対象外のアーカイブ（managed-kubernetes-archive/README.md 参照）。
 public final class ResidentWorkspaceProvisioner implements RuntimeProvisioner {
     private final ResidentWorkspaceCatalog residents;
     private final Map<ResidentWorkspace, WorkspaceCsiRuntimeProvisioner> providers = new LinkedHashMap<>();
@@ -39,6 +46,10 @@ public final class ResidentWorkspaceProvisioner implements RuntimeProvisioner {
                 || config.getResidentKubernetesCaFile().isBlank() || !storage.usesSameDataSource(bindings)) {
             throw new IllegalStateException("Resident Workspace requires exclusive CSI/files configuration");
         }
+        // 【補足】全ワークスペースで共有する Kubernetes API クライアントを作り、ワークスペースごとに
+        // CSI 登録の存在確認 → リソースガード作成 → プロビジョナー作成を行う（起動タイムアウトは 30 秒）。
+        // 途中で失敗したら、それまでに作ったプロビジョナーをすべて close() してから例外を再送出する
+        // （close 中の例外は addSuppressed で元の例外に添付し、原因が失われないようにする）。
         var api = new KubernetesHttpRuntimeClient(URI.create(config.getResidentKubernetesApiUrl()),
                 Path.of(config.getResidentKubernetesTokenFile()), Path.of(config.getResidentKubernetesCaFile()));
         try {
@@ -61,6 +72,8 @@ public final class ResidentWorkspaceProvisioner implements RuntimeProvisioner {
         }
     }
 
+    // 【補足】リクエストのスコープから担当ワークスペースを引き、隔離キーが無いこと・ストレージ ID と
+    // プロビジョナー種別が一致することを確認してから、対応するプロビジョナーを返す。
     private WorkspaceCsiRuntimeProvisioner selected(RuntimeProvisionRequest request) {
         var mapping = residents.require(request.getScope());
         if (request.getIsolationKey() != null || !mapping.registration().storageId().equals(request.getStorageId())
@@ -113,6 +126,7 @@ public final class ResidentWorkspaceProvisioner implements RuntimeProvisioner {
     }
 
     @Override
+    // 【補足】CompletionStage は Java の非同期処理の結果（JavaScript の Promise に相当）。ここでは即座に失敗済みの結果を返す。
     public CompletionStage<Void> release(RuntimeProvisionRequest request, RuntimeLease lease) {
         return CompletableFuture.failedFuture(WorkspaceExecutionStore.unavailable());
     }

@@ -14,6 +14,16 @@ import { SessionStatsProvider, useSessionStats } from './SessionContext.js';
 import { describe, it, expect, vi } from 'vitest';
 import { uiTelemetryService } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: SessionContext.tsx の SessionStatsProvider / useSessionStats の単体テスト。
+// SessionStatsProvider は core の uiTelemetryService（API 呼び出し回数・トークン数・ツール結果などを
+// 集計するシングルトン）の 'update' イベントを購読し、/stats 表示（StatsDisplay.tsx 等）用の状態に変換する。
+// 主な検証観点:
+//   1. 初期状態と 'update' イベントによる更新、値が同じなら再レンダリングしないこと
+//   2. sessionId 指定時はそのセッション専用の集計を読むこと
+//   3. セッション開始時刻（会話の「時計」）が /resume・リプレイ復元・新しい run 開始で正しく扱われること
+//   4. プロンプト ID 発行用カウンターと、ユーザーに見える Prompts 統計が分離されていること
+// uiTelemetryService は実物（モックしない）を使うため、各テストで reset() して状態の持ち越しを防いでいる。
+
 /**
  * A test harness component that uses the hook and exposes the context value
  * via a mutable ref. This allows us to interact with the context's functions
@@ -32,6 +42,7 @@ const TestHarness = ({
 };
 
 describe('SessionStatsContext', () => {
+  // 【補足】Provider 直下の初期状態: 開始時刻が Date で、モデル別メトリクスが空であること。
   it('should provide the correct initial state', () => {
     const contextRef: MutableRefObject<
       ReturnType<typeof useSessionStats> | undefined
@@ -50,6 +61,9 @@ describe('SessionStatsContext', () => {
     expect(stats?.metrics.models).toEqual({});
   });
 
+  // 【補足】uiTelemetryService が 'update' イベントを emit すると、Context の metrics と
+  // lastPromptTokenCount（直近プロンプトのトークン数）が反映されることを確認する。
+  // newMetrics は SessionMetrics 型の全フィールドを埋めたサンプル値。
   it('should update metrics when the uiTelemetryService emits an update', () => {
     const contextRef: MutableRefObject<
       ReturnType<typeof useSessionStats> | undefined
@@ -123,6 +137,10 @@ describe('SessionStatsContext', () => {
     expect(stats?.lastPromptTokenCount).toBe(100);
   });
 
+  // 【補足】同じ内容の 'update' が来ても再レンダリングしない（前回の state をそのまま返す）ことを、
+  // 描画回数 renderCount で確認する。テレメトリーはツール実行のたびに頻繁に発火するため、
+  // 値の深い比較（areMetricsEqual）で無駄な再描画を抑えるのが目的。
+  // 期待値: 初回描画 1 → 新しい値で 2 → 同じ値なので 2 のまま → 値が変わって 3。
   it('should not update metrics if the data is the same', () => {
     const contextRef: MutableRefObject<
       ReturnType<typeof useSessionStats> | undefined
@@ -209,6 +227,8 @@ describe('SessionStatsContext', () => {
     expect(renderCount).toBe(3);
   });
 
+  // 【補足】sessionId を渡した Provider は、そのセッション専用の集計（getMetricsForSession）を表示に使い、
+  // 他セッション（session-b）のスキル呼び出しが混ざらないことを確認する。
   it('should read metrics for the provided session id', () => {
     uiTelemetryService.reset();
     const contextRef: MutableRefObject<
@@ -236,6 +256,9 @@ describe('SessionStatsContext', () => {
     uiTelemetryService.reset();
   });
 
+  // 【補足】「会話の時計」（セッション開始時刻）の保持を確認する。resetLiveMetrics() で実行中の集計を
+  // リセットし startNewSession() でセッションを切り替えても、開始時刻は最初の会話開始時刻のまま残る。
+  // vi.useFakeTimers() / setSystemTime() で現在時刻を固定し、時刻が進んだ状況を再現している。
   it('preserves the conversation clock when a new run starts', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-06-05T00:00:00Z'));
@@ -261,6 +284,10 @@ describe('SessionStatsContext', () => {
     }
   });
 
+  // 【補足】購読（uiTelemetryService.on）を始める瞬間に開始時刻が書き換わる競合ケースを再現する。
+  // spyOn で on() に割り込み、'update' 購読の登録直前に restoredClock を設定する。
+  // Provider が購読後に現在値を取り直す（useEffect 内の初回 handleUpdate）ことで、
+  // この取りこぼしが起きないことを確認する。
   it('captures a clock that binds during the subscription setup', () => {
     const sessionId = 'target-session';
     const firstClock = new Date('2026-06-05T00:00:00Z');
@@ -295,6 +322,8 @@ describe('SessionStatsContext', () => {
     }
   });
 
+  // 【補足】初回描画の後で setSessionStartTime() により復元された開始時刻（/resume 時など）に
+  // Context が追従すること、かつ run の開始時刻（getRunStartTime）は変わらないことを確認する。
   it('follows a restored conversation clock bound after the initial render', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-06-05T00:00:00Z'));
@@ -319,6 +348,8 @@ describe('SessionStatsContext', () => {
     }
   });
 
+  // 【補足】uiTelemetryService.reset() による時計リセット（新しい開始時刻とメトリクスの通知）に
+  // Context が追従し、古い開始時刻が残らないことを確認する。
   it('follows the clock reset emitted with fresh metrics', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-06-05T00:00:00Z'));
@@ -344,6 +375,8 @@ describe('SessionStatsContext', () => {
     }
   });
 
+  // 【補足】uiTelemetryService はメトリクスオブジェクトをその場で書き換える（mutate）ことがある。
+  // 参照が同じでも、Provider が深いコピーと値比較をしていれば変化を検出して再レンダリングできることを確認する。
   it('should update when skill metrics are mutated in place', () => {
     uiTelemetryService.reset();
     const contextRef: MutableRefObject<
@@ -381,6 +414,8 @@ describe('SessionStatsContext', () => {
     uiTelemetryService.reset();
   });
 
+  // 【補足】生成速度メトリクス（generation: 最初のトークンまでの時間 TTFT など）でも同様に、
+  // 同じオブジェクトを書き換えて emit した変化が検出されることを確認する。
   it('should update when generation metrics are mutated in place', () => {
     uiTelemetryService.reset();
     const contextRef: MutableRefObject<
@@ -442,6 +477,9 @@ describe('SessionStatsContext', () => {
     uiTelemetryService.reset();
   });
 
+  // 【補足】課金対象出力トークン（billableOutputTokens）について、合計値や発生源別内訳（bySource）だけが
+  // 変わった場合も更新されること、そして Context が保持する値がコピーであり、
+  // 元オブジェクトを後から書き換えても以前の state（previous）が変化しないことを確認する。
   it('copies billing and updates when only the total or source attribution changes', () => {
     uiTelemetryService.reset();
     const { result, unmount } = renderHook(() => useSessionStats(), {
@@ -477,6 +515,9 @@ describe('SessionStatsContext', () => {
     uiTelemetryService.reset();
   });
 
+  // 【補足】promptCount（プロンプト ID を一意にするための発行カウンター）と
+  // userPromptCount（画面の Prompts 統計）が独立して増えることを確認する。
+  // startNewPrompt() は hooks/use-llm-stream.ts から ID 発行のたびに、recordUserPrompt() はユーザー入力時に呼ばれる。
   it('decouples the mint counter from the user-visible Prompts statistic (R9-5)', () => {
     const { result, unmount } = renderHook(() => useSessionStats(), {
       wrapper: SessionStatsProvider,
@@ -486,6 +527,10 @@ describe('SessionStatsContext', () => {
 
     // A background mint (notification/goal/retry) advances only the mint
     // counter, so the next minted id is unique without inflating the statistic.
+    //
+    // 日本語
+    // バックグラウンドでの ID 発行（通知・ゴール・リトライ）は発行カウンターだけを進める。
+    // これにより次の ID は一意になりつつ、ユーザー向け統計は水増しされない。
     act(() => {
       result.current.startNewPrompt();
     });
@@ -493,6 +538,7 @@ describe('SessionStatsContext', () => {
     expect(result.current.stats.userPromptCount).toBe(0);
 
     // A user-initiated turn advances both counters.
+    // ユーザーが始めたターンは両方のカウンターを進める。
     act(() => {
       result.current.startNewPrompt();
       result.current.recordUserPrompt();
@@ -501,6 +547,7 @@ describe('SessionStatsContext', () => {
     expect(result.current.stats.userPromptCount).toBe(1);
 
     // recordUserPrompt alone advances only the user statistic.
+    // recordUserPrompt 単独ではユーザー向け統計だけが進む。
     act(() => {
       result.current.recordUserPrompt();
     });
@@ -509,6 +556,8 @@ describe('SessionStatsContext', () => {
     unmount();
   });
 
+  // 【補足】/resume で再開したとき seedPromptCount(発行カウンター初期値, ユーザーターン数) が
+  // 2 つのカウンターを別々に底上げすること、第 2 引数省略時は従来どおり両方に同じ値を使うことを確認する。
   it('seeds the visible Prompts statistic from the user-turn count on resume (S1)', () => {
     const { result, unmount } = renderHook(() => useSessionStats(), {
       wrapper: SessionStatsProvider,
@@ -516,12 +565,17 @@ describe('SessionStatsContext', () => {
     // The mint-counter seed (10) can exceed the user-turn count (3) when
     // background mints claimed higher ids; the visible statistic must resume
     // from the user-turn count, not the mint seed.
+    //
+    // 日本語
+    // バックグラウンドの ID 発行が大きい ID を使っていた場合、発行カウンターの初期値（10）は
+    // ユーザーターン数（3）を上回り得る。表示用の統計は発行カウンターではなくユーザーターン数から再開すべき。
     act(() => {
       result.current.seedPromptCount(10, 3);
     });
     expect(result.current.stats.promptCount).toBe(10);
     expect(result.current.stats.userPromptCount).toBe(3);
     // Without an explicit user seed the legacy single-seed behavior holds.
+    // ユーザー用の初期値を明示しなければ、従来の「1 つの値で両方を初期化する」挙動のままになる。
     act(() => {
       result.current.seedPromptCount(12);
     });
@@ -530,6 +584,9 @@ describe('SessionStatsContext', () => {
     unmount();
   });
 
+  // 【補足】別セッション（target-session）の開始時刻が復元されても、表示中のセッション（old-session）の
+  // state は一切変わらない（同一参照のまま）こと、そして startNewSession('target-session') で切り替えた
+  // 瞬間に、開始時刻とメトリクスがそろって切り替わる（途中の混在状態が見えない）ことを確認する。
   it('commits a restored clock atomically with the target session switch', () => {
     uiTelemetryService.reset();
     const { result, unmount } = renderHook(() => useSessionStats(), {
@@ -588,6 +645,8 @@ describe('SessionStatsContext', () => {
     uiTelemetryService.reset();
   });
 
+  // 【補足】1 つの act() 内で複数の時計更新イベントが続けて来たとき、各イベントの時点の開始時刻が
+  // 使われることを確認する（後のイベントの時刻 targetClock が old-session に誤って適用されない）。
   it('captures each queued clock update at its event time', () => {
     uiTelemetryService.reset();
     const oldClock = new Date('2026-07-01T10:00:00.000Z');
@@ -617,6 +676,9 @@ describe('SessionStatsContext', () => {
     uiTelemetryService.reset();
   });
 
+  // 【補足】リプレイ用スナップショット（snapshotForReplay）からの復元（restoreFromReplaySnapshot）で、
+  // 開始時刻とメトリクスがスナップショット時点に戻り、途中で放棄されたリプレイ中の記録
+  // （abandoned-replay-only）が残らないことを確認する。
   it('applies the clock restored by a replay snapshot', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-07-01T00:00:00.000Z'));
@@ -672,12 +734,15 @@ describe('SessionStatsContext', () => {
     }
   });
 
+  // 【補足】Provider の外で useSessionStats() を使うと分かりやすいエラーで失敗することを確認する。
   it('should throw an error when useSessionStats is used outside of a provider', () => {
     // Suppress console.error for this test since we expect an error
+    // エラーが発生するのは想定どおりなので、このテストでは console.error の出力を抑制する
     const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     try {
       // Expect renderHook itself to throw when the hook is used outside a provider
+      // Provider の外でフックを使ったとき、renderHook 自体が例外を投げることを期待する
       expect(() => {
         renderHook(() => useSessionStats());
       }).toThrow('useSessionStats must be used within a SessionStatsProvider');

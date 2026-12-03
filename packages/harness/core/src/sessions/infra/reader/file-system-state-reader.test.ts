@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: FileSystemSessionWriterStateReader（file-system-state-reader.ts）のテスト。
+// 既存の transcript を読み込んで、書き込みを再開するのに必要な状態（記録済みメッセージ UUID 一覧、
+// 次のメッセージの親になる UUID、アクティブな末端、タイトル等のメタデータ）を復元する役。
+// DefaultSessionTranscriptStore が acquireWriter() で writer を作る際に使い、
+// これにより再開後のメッセージが正しく前のメッセージに繋がり、重複記録も防げる。
 import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -15,12 +20,18 @@ async function makeTempDir(): Promise<string> {
 }
 
 describe('FileSystemSessionWriterStateReader', () => {
+  // 【補足】ファイルが存在しなければ例外にせず、空の状態（新規セッション扱い）を返す。
   it('returns empty state for a missing file', async () => {
     const reader = new FileSystemSessionWriterStateReader();
     const state = await reader.load('/nonexistent/file.jsonl', 's1');
     expect(state.messageUuids).toEqual([]);
   });
 
+  // 【補足】メッセージ 2 件と各種メタデータを含む transcript から状態を復元する:
+  //   - messageUuids: 記録済みのメッセージ UUID（重複排除に使う）
+  //   - mainParentUuid: 本流の最後のメッセージ（次に書くメッセージの parentUuid になる）
+  //   - activeLeafUuid: active-leaf エントリが指す末端
+  //   - customTitle / lastPrompt / tag / workspaceDirectories: メタデータの最新値
   it('collects message uuids and metadata from a transcript', async () => {
     const dir = await makeTempDir();
     const filePath = path.join(dir, 's1.jsonl');

@@ -10,6 +10,13 @@ import {
   resolveBaseURL,
 } from './visuals/harness';
 
+// 【補足】このファイルの役割: デスクトップ（マウス操作）環境でのサイドバーのセッション一覧の基本挙動を
+// 検証する Playwright E2E テスト。タッチ端末向けの詳細な検証は web-shell.session-list.mobile.spec.ts にある。
+// シナリオは ./utils/sessionListDensityFixture.ts、起動は ./visuals/harness.ts の共通ヘルパーを使う。
+
+// 【補足】デスクトップでは、行のアクション（Pin/Archive 等）はホバーするまで透明かつクリック不可
+// （opacity 0 / pointer-events none）で、ホバーで現れること、そしてリンク等を含まない普通のタイトルを
+// ダブルクリックすると名前変更（Rename）入力欄が現在のタイトル入りで開くことを検証する。
 test('Desktop double-click on a plain session title starts Rename @smoke', async ({
   page,
 }, testInfo) => {
@@ -46,6 +53,12 @@ test('Desktop double-click on a plain session title starts Rename @smoke', async
   await expect(rename).toHaveValue(LONG_SESSION_TITLE);
 });
 
+// 【補足】幅 400px の狭い画面ではサイドバーがドロワーになる。その幅が入力デバイスによって変わることを検証する:
+// - fine pointer（マウス）: ドロワー幅の 70% を 220〜420px に収めた値（clamp）。
+// - coarse pointer（タッチ）: 画面の 85%（400 × 0.85 = 340px）。
+// CDP の Emulation.setTouchEmulationEnabled でタッチ端末かどうかをテスト中に切り替え、
+// ../hooks/useIsTouchComposer.ts の TOUCH_COMPOSER_QUERY（メディアクエリ）が実際に切り替わるのを待ってから測る。
+// 最後にマウスに戻すと元の幅に戻ることも確認する。
 test('Narrow drawers preserve fine-pointer width and use 85 percent only for touch @smoke', async ({
   page,
   context,

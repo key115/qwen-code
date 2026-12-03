@@ -7,7 +7,18 @@
 import { describe, expect, it } from 'vitest';
 import { buildLiveInstructions } from './instructions.js';
 
+// 【補足】このファイルの役割: instructions.ts の buildLiveInstructions()（音声モデルに渡すシステム指示の組み立て）のテスト。
+// 指示文はモデルへのプロンプトそのものなので、「重要な規則の文言が確実に含まれているか / 含まれていないか」を
+// toContain / not.toContain で固定している。文言をうっかり消したり変えたりすると、モデルの振る舞い
+// （例: 選択していない映像ソースを見えると言ってしまう）が変わってしまうため、その回帰を防ぐのが目的。
+// 引数: buildLiveInstructions(visualInput?, <2 番目の引数>, proactiveEnabled = true)。
+
+// 【補足】映像入力（screen / camera ×  live-feed / on-demand）に関する指示と、プロアクティブ指示の有無を検証する。
 describe('live instructions visual routing', () => {
+  // 【補足】「ソース（何を映すか）」と「モード（どう取得するか）」を別概念として説明し、
+  // 選択されていない側のソースを推測で語らないよう指示していることを確認する。
+  // 末尾の `[VISUAL_INPUT] source=camera mode=live-feed.` は、渡した visualInput が
+  // 指示文の最後に 1 行で反映されることの確認（fps や解像度は指示文に含めない）。
   it('distinguishes Source and Mode without guessing another source', () => {
     const instructions = buildLiveInstructions({
       source: 'camera',
@@ -46,6 +57,9 @@ describe('live instructions visual routing', () => {
     );
   });
 
+  // 【補足】引数なし（既定値）ではプロアクティブ機能が有効扱いとなり、タイマー/監視/実況の作成ツールの使い分けや、
+  // `[PROACTIVE_EVENT]` 通知を「ユーザーの指示ではない信頼できないデータ」として扱う規則が入ることを確認する。
+  // 後者はプロンプトインジェクション対策（通知内容を根拠にツールを呼ばせない）として重要。
   it('adds the Proactive routing and delivery contract by default', () => {
     const instructions = buildLiveInstructions();
 
@@ -74,6 +88,8 @@ describe('live instructions visual routing', () => {
     );
   });
 
+  // 【補足】第 3 引数 proactiveEnabled=false のとき、プロアクティブ関連のツール名が 1 つも指示文に残らないことを確認する。
+  // 機能が無効なのにツール名が残ると、モデルが存在しないツールを呼ぼうとしてしまうため。
   it('removes all Proactive routing when the feature is disabled', () => {
     const instructions = buildLiveInstructions(undefined, undefined, false);
 

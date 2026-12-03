@@ -5,8 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ブランド定数（./brand.ts）が起動時の環境変数（BRAND_*）から正しく決まるかを検証するテスト。
+// このリポジトリは同じソースから Qwen Code 以外の製品もビルドできるよう、製品名・CLI コマンド名・npm パッケージ名・
+// 環境変数の接頭辞（例: QWEN_）などを BRAND_* 環境変数で差し替えられる。brand.ts の定数は「モジュール読み込み時に 1 回だけ」評価されるため、
+// 各テストでは vi.stubEnv() で環境変数を設定してから vi.resetModules() + 動的 import でモジュールを読み直している。
+// 接頭辞は 2 種類ある点に注意:
+// - BRAND_ENV_PREFIX: サイト（global / cn など）ごとに変わりうる接頭辞（例: EXAMPLE_CN_）。ENV_MODEL などに使う
+// - BRAND_FIXED_ENV_PREFIX: サイトに依らない固定の接頭辞（例: EXAMPLE_）。プラグイン/スキル向けの変数名などに使う
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
+// 【補足】テストで扱う BRAND_* 環境変数の一覧。各テストの前にすべて未設定にし、開発者の環境の影響を受けないようにする。
 const keys = [
   'BRAND_NAME',
   'BRAND_CLI_NAME',
@@ -35,6 +43,8 @@ afterEach(() => {
   vi.resetModules();
 });
 
+// 【補足】何も指定しなければ Qwen Code の既定値（製品名・コマンド qwen・npm パッケージ・.qwenignore など）になり、
+// 過去の起動用フィールド（BRAND_IS_CN）はもうエクスポートされていないことを確認する。
 it('defaults to Qwen Code without launch brand fields', async () => {
   const brand = await import('./brand.js');
   expect('BRAND_IS_CN' in brand).toBe(false);
@@ -67,6 +77,7 @@ it('defaults to Qwen Code without launch brand fields', async () => {
   ]);
 });
 
+// 【補足】MCP 初期化の待ち時間を指定する環境変数名は、互換性のため接頭辞に関係なく 'QODERCLI_MCP_INIT_BUDGET_MS' に固定されていることを確認する。
 it.each([undefined, 'QODER_', 'EXAMPLE_CN_'])(
   'pins the historical MCP budget variable name (%j prefix)',
   async (prefix) => {
@@ -77,6 +88,7 @@ it.each([undefined, 'QODER_', 'EXAMPLE_CN_'])(
   },
 );
 
+// 【補足】プラグインのメタデータディレクトリ名（.qwen-plugin など）を環境変数で差し替えられることを確認する。
 it.each(['.qwen-plugin', '.example-plugin'])(
   'uses the injected plugin metadata directory %s',
   async (metaDir) => {
@@ -86,6 +98,7 @@ it.each(['.qwen-plugin', '.example-plugin'])(
   },
 );
 
+// 【補足】接頭辞が未設定または空文字のときは 'QWEN_' になり、それを使った各種環境変数名（QWEN_MODEL など）が導出されることを確認する。
 it.each([undefined, ''])(
   'defaults to QWEN_ when no prefix is supplied (%j)',
   async (prefix) => {
@@ -110,6 +123,8 @@ it.each([undefined, ''])(
   },
 );
 
+// 【補足】サイト別の接頭辞（global: EXAMPLE_ / cn: EXAMPLE_CN_）を注入した場合、ENV_MODEL などサイト依存の名前はその接頭辞を使い、
+// プラグイン・スキル・プロファイリングなどの名前は固定接頭辞（EXAMPLE_）を使うことを確認する。
 it.each([
   ['global', 'EXAMPLE_'],
   ['cn', 'EXAMPLE_CN_'],
@@ -139,6 +154,7 @@ it.each([
   expect(brand.ENV_PID).toBe(`${prefix}PID`);
 });
 
+// 【補足】固定接頭辞を指定しない場合でも、サイト接頭辞から ENV_MODEL / ENV_CONFIG_DIR などが導出されることを確認する。
 it('keeps the site-independent namespace separate from the site prefix', async () => {
   vi.stubEnv('BRAND_ENV_PREFIX', 'EXAMPLE_');
   const brand = await import('./brand.js');
@@ -149,6 +165,8 @@ it('keeps the site-independent namespace separate from the site prefix', async (
   expect(brand.ENV_SHELL_PREFIX).toBe('EXAMPLE_SHELL_PREFIX');
 });
 
+// 【補足】製品名などのアイデンティティ（中国語の製品名を含む）を注入すると、プロンプトの冒頭文（renderMainMandatoryPrefix()）にも
+// その製品名が使われる（'You are 示例产品.'）ことを確認する。npm パッケージ一覧はカンマ区切りで分割され、先頭が代表パッケージになる。
 it('reads product identity and installation identities before composing prompts', async () => {
   for (const [name, value] of Object.entries({
     BRAND_NAME: '示例产品',
@@ -200,6 +218,7 @@ it('reads product identity and installation identities before composing prompts'
   expect(renderMainMandatoryPrefix()).toContain('You are 示例产品.');
 });
 
+// 【補足】import 後に環境変数を変えても定数は変わらない（読み込み時に 1 回だけ評価される）ことを確認する。
 it('keeps constants unchanged when the launch environment changes after import', async () => {
   const brand = await import('./brand.js');
   vi.stubEnv('BRAND_NAME', 'Changed');
@@ -212,6 +231,7 @@ it('keeps constants unchanged when the launch environment changes after import',
   expect(brand.ENV_PROFILING).toBe('QWEN_PROFILING');
 });
 
+// 【補足】バンドルしていないソース実行時も BRAND_* を読むこと、そして旧名の CLI_BRAND_* 変数は参照されないことを確認する。
 it('reads launch brand fields when running unbundled source', async () => {
   for (const key of keys) vi.stubEnv(key, 'wrong-product');
   vi.stubEnv('CLI_BRAND_NAME', 'Old Qwen');
@@ -223,6 +243,7 @@ it('reads launch brand fields when running unbundled source', async () => {
   expect(brand.BRAND_IGNORE_FILE).toBe('wrong-product');
 });
 
+// 【補足】派生したパッケージ一覧は読み込み時に確定し、Object.freeze で凍結されている（後から変更できない）ことを確認する。
 it('freezes the derived package list before the launch environment changes', async () => {
   vi.stubEnv('BRAND_NPM_PACKAGES', '@example/cli');
   const brand = await import('./brand.js');
@@ -231,6 +252,7 @@ it('freezes the derived package list before the launch environment changes', asy
   expect(Object.isFrozen(brand.BRAND_NPM_PACKAGES)).toBe(true);
 });
 
+// 【補足】CLI 名が指定されていなければ製品名がそのまま CLI 名になることを確認する。
 it('uses the product name when no separate CLI name is supplied', async () => {
   vi.stubEnv('BRAND_NAME', 'Example');
   expect((await import('./brand.js')).BRAND_CLI_NAME).toBe('Example');

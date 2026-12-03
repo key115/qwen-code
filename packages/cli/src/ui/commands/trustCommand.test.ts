@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/trust` コマンド（trustCommand.ts）のテスト。
+// /trust はフォルダー信頼設定（そのフォルダーのプロジェクト設定やツールを信頼して有効にするか）を
+// 管理するダイアログを開く。ここでは名前・種別と、'trust' ダイアログを開くアクションを返すことを確認する。
 import { describe, it, expect, beforeEach } from 'vitest';
 import { trustCommand } from './trustCommand.js';
 import { type CommandContext, CommandKind } from './types.js';

@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /stats model で表示する「モデル別の利用統計」の表。
+// 列＝このセッションで実際に呼び出したモデル、行＝統計項目で、次のセクションに分かれる:
+// - API: リクエスト数、エラー数（エラー率）、平均レイテンシ
+// - Tokens: 合計 / 入力 / キャッシュ読み取り（ヒット率）/ 思考（thinking）/ ツール / 出力
+// - Roles: 呼び出し元の役割（LlmRole: main＝メイン会話、subagent、圧縮用 utility_compressor など）ごとの内訳
+// 統計値は contexts/SessionContext の useSessionStats() から取得（core の session-stats.ts が集計）。
+// 呼び出し元は components/HistoryItemDisplay.tsx（履歴項目として表示される）。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../semantic-colors.js';
@@ -28,6 +35,8 @@ import {
 } from '@qwen-code/core';
 import { BaseTabDialog } from './shared/BaseTabDialog.js';
 
+// 【補足】表の 1 行分。label 等の固定キーに加え、「モデル名 → セルの値」を動的キーで持つ。
+// `[key: string]: ...` はインデックスシグネチャで、Java の Map<String, Object> をオブジェクトに混ぜたような型。
 interface StatRowData {
   label: string;
   isSection?: boolean;
@@ -37,6 +46,8 @@ interface StatRowData {
   [key: string]: string | React.ReactNode | boolean | undefined | number;
 }
 
+// 【補足】ModelStats['roles'][LlmRole] から null/undefined を除いた型（＝ 1 つのロールの統計）。
+// NonNullable<T> は T から null と undefined を取り除くユーティリティ型。
 type RoleStats = NonNullable<NonNullable<ModelStats['roles']>[LlmRole]>;
 
 interface ModelStatsDisplayProps {
@@ -57,6 +68,7 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
   const { models } = stats.stats;
   const settings = useSettings();
   const showUserIdentity = settings.merged.ui.showUserIdentity;
+  // 【補足】1 回以上リクエストしたモデルだけを列にする。Object.entries は [キー, 値] の配列を返す。
   const activeModels = Object.entries(models).filter(
     ([, stats]) => stats.api.totalRequests > 0,
   );
@@ -78,6 +90,7 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
 
   const modelNames = activeModels.map(([name]) => name);
 
+  // 【補足】どのモデルでも 0 の項目（思考 / ツール / キャッシュ）は行ごと省き、表を簡潔にする。
   const hasThoughts = activeModels.some(
     ([, stats]) => stats.tokens.thoughts > 0,
   );
@@ -86,6 +99,8 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
     ([, stats]) => stats.tokens.cached > 0,
   );
 
+  // 【補足】全モデルに現れたロール名を重複なく集め（Set）、LlmRole として正しいものだけに絞り、
+  // main を先頭、残りをアルファベット順に並べる。filter の `role is LlmRole` は型ガードで、以降は LlmRole 型になる。
   const allRoles = [
     ...new Set(
       activeModels.flatMap(([, stats]) => Object.keys(stats.roles ?? {})),
@@ -147,7 +162,7 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
   );
 
   // Spacer
-  // 余白
+  // 余白（空行）を入れる。
   rows.push({ label: '' });
 
   // Tokens Section
@@ -233,7 +248,7 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
   // ロール別の項目
   if (allRoles.length > 0) {
     // Spacer
-    // 余白
+    // 余白（空行）を入れる。
     rows.push({ label: '' });
     rows.push({ label: 'Roles', isSection: true });
 
@@ -287,6 +302,8 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
     });
   }
 
+  // 【補足】列定義。先頭は項目名の列（サブ項目は「↳」で字下げ）、残りはモデルごとの列。
+  // セル値が文字列/数値なら Text で包み、すでに React 要素ならそのまま描画する。
   const columns: Array<Column<StatRowData>> = [
     {
       key: 'label',
@@ -319,6 +336,8 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
     })),
   ];
 
+  // 【補足】自動モデル選択（auto）を使っている場合は、タイトルを「<auto モデルの表示名> Stats」にする。
+  // 認証方式（とメールアドレス）は設定 ui.showUserIdentity が有効なときだけ表示する（個人情報への配慮）。
   const isAuto = currentModel && isAutoModel(currentModel);
   const statsTitle = isAuto
     ? `${getDisplayString(listed, currentModel)} Stats`

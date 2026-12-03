@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: subagents/builtin-agents.ts の BuiltinAgentRegistry（Qwen Code に最初から組み込まれている
+// サブエージェント定義の一覧）の単体テスト。general-purpose / Explore / statusline-setup / review-agent /
+// claude-code / codex などの定義が、期待するツール一覧・システムプロンプトの要点・実行方法を持つことを固定する。
+// レジストリは subagents/subagent-manager.ts から参照され、Agent ツールでサブエージェントを起動するときの定義になる。
+// システムプロンプトは文字列そのものではなく「契約となる重要な一文」を toContain で検証している
+// （文言の細かな調整では壊れず、重要な指示が消えたときだけ失敗させるため）。
 import { describe, it, expect } from 'vitest';
 import { ToolNames } from '../tools/tool-names.js';
 import {
@@ -15,6 +21,8 @@ import {
 describe('BuiltinAgentRegistry', () => {
   describe('getBuiltinAgents', () => {
     it('should return array of builtin agents with correct properties', () => {
+      // 【補足】すべての組み込みエージェントが level='builtin'、filePath='<builtin:名前>'（実ファイルを持たない印）を持つことを確認する。
+      // toMatchObject は指定したプロパティだけを部分一致で比べる（他のプロパティがあっても失敗しない）。
       const agents = BuiltinAgentRegistry.getBuiltinAgents();
 
       expect(agents).toBeInstanceOf(Array);
@@ -33,6 +41,8 @@ describe('BuiltinAgentRegistry', () => {
     });
 
     it('should include general-purpose agent', () => {
+      // 【補足】汎用サブエージェントのプロンプトに「親エージェントのために働く」「無関係な変更を保持する」
+      // 「報告前に事実確認する」などの行動規範が含まれていることを確認する。
       const agents = BuiltinAgentRegistry.getBuiltinAgents();
       const generalAgent = agents.find(
         (agent) => agent.name === 'general-purpose',
@@ -58,6 +68,7 @@ describe('BuiltinAgentRegistry', () => {
     });
 
     it('should let the Explore agent inherit the main model', () => {
+      // 【補足】model が undefined なら、親（メインセッション）のモデルをそのまま使う。
       const exploreAgent = BuiltinAgentRegistry.getBuiltinAgent('Explore');
 
       expect(exploreAgent).toBeDefined();
@@ -65,6 +76,9 @@ describe('BuiltinAgentRegistry', () => {
     });
 
     it('keeps the Explore agent read-only without banning shell pipelines', () => {
+      // 【補足】Explore（コード探索用）は状態を変えるツール（TODO 書き込み・メモリ保存・ユーザーへの質問）を持たない。
+      // 一方、読み取り専用コマンド同士のパイプ（`|`）は許可する文言になっていること、
+      // 旧来の「(>, >>, |) を禁止」という過剰な制限が戻っていないことを確認する。
       const exploreAgent = BuiltinAgentRegistry.getBuiltinAgent('Explore');
 
       expect(exploreAgent?.tools).not.toContain(ToolNames.TODO_WRITE);
@@ -92,6 +106,7 @@ describe('BuiltinAgentRegistry', () => {
     });
 
     it('reports a missing status-line input to the parent without asking the user', () => {
+      // 【補足】statusline-setup も人に質問せず、足りない情報は親エージェントへ報告して設定を変更せずに止まること。
       const statuslineAgent =
         BuiltinAgentRegistry.getBuiltinAgent('statusline-setup');
 
@@ -106,6 +121,8 @@ describe('BuiltinAgentRegistry', () => {
   });
 
   describe('getBuiltinAgent', () => {
+    // 【補足】claude-code / codex は内蔵エンジンではなく外部のネイティブエージェント（executor）として起動され、
+    // 既定ではバックグラウンドではなくフォアグラウンドで実行される。it.each は表形式のパラメータ化テスト。
     it.each([
       ['claude-code', 'acp', 'claude-agent-acp'],
       ['codex', 'codex', 'codex'],
@@ -131,6 +148,7 @@ describe('BuiltinAgentRegistry', () => {
     });
 
     it('should return null for invalid name', () => {
+      // 【補足】見つからない場合は undefined ではなく null を返す契約。
       expect(BuiltinAgentRegistry.getBuiltinAgent('invalid')).toBeNull();
       expect(BuiltinAgentRegistry.getBuiltinAgent('')).toBeNull();
     });
@@ -158,6 +176,7 @@ describe('BuiltinAgentRegistry', () => {
   });
 
   describe('consistency', () => {
+    // 【補足】一覧取得・名前取得・個別取得・存在判定の 4 つのメソッドが同じデータを返すこと（食い違いの防止）。
     it('should maintain consistency across all methods', () => {
       const agents = BuiltinAgentRegistry.getBuiltinAgents();
       const names = BuiltinAgentRegistry.getBuiltinAgentNames();
@@ -180,6 +199,9 @@ describe('BuiltinAgentRegistry', () => {
   });
 
   describe('review-agent', () => {
+    // 【補足】review-agent は /review スキルが観点ごとに並列起動するレビュー担当のサブエージェント。
+    // 以下のテストは、ツール一覧を絞ることでプロンプトのトークン量を抑えていること、
+    // システムプロンプトの重要な契約文が消えていないことを守る。
     // The whole point of this agent type is the `tools` field. A type that
     // declares none takes AgentCore.prepareTools' inherit-everything branch
     // and is handed every deferred schema on every turn — measured at 21,178
@@ -296,6 +318,13 @@ describe('BuiltinAgentRegistry', () => {
       // `run_shell_command(directory:)` fails the workspace check and `cd` is
       // the remaining way in. SKILL.md forbids only `cd` INTO the pinned
       // working directory, and this must not be broader than that.
+      //
+      // 日本語
+      // cwd（作業ディレクトリ）に関するルールは範囲を限定している。一律に「`cd` 禁止」とすると、Step 4 の検証役が
+      // スクラッチ用ツリーへ入る唯一の手段が塞がれる: そのツリーはレビュー用 worktree の「兄弟」
+      // （`<worktree>-scratch-<label>`）なので、`run_shell_command(directory:)` はワークスペース外として拒否され、
+      // 残る手段が `cd` になる。SKILL.md が禁じているのは固定された作業ディレクトリ「の中へ」`cd` することだけで、
+      // このプロンプトもそれより広く禁止してはならない。
       expect(prompt).not.toContain('Never `cd`');
       expect(prompt).toContain('that is where `cd` belongs');
 

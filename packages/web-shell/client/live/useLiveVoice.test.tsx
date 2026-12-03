@@ -1,5 +1,13 @@
 // @vitest-environment jsdom
 
+// 【補足】このファイルの役割: useLiveVoice.ts（Live 音声通話の状態を管理する React フック）のテスト。
+// フックはデーモンの liveStatus を 1 秒間隔でポーリングし、startLive/stopLive/setLiveMute で
+// 通話を操作する。ブラウザ自身が音声端末になる場合は useLiveBrowserHost から WebSocket 経由の
+// 状態プッシュ（onStatus）も受け取る。現在の状態は live-presence.ts の「プレゼンス」として公開され、
+// サイドバー等が通話中の表示に使う。
+// 検証の中心は「複数の情報源（ポーリング・プッシュ・操作の応答）が競合したとき、古い情報が
+// 新しい情報を上書きしないこと」と「デーモン停止中はポーリングを止めること」。
+// 依存するフック（useWorkspace・セッションカタログ・useLiveBrowserHost）はすべてモックに差し替える。
 import { act, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,10 +18,13 @@ import { offlineDaemon } from '../daemon/availability.test-fixtures.js';
 import { DaemonAvailabilityContext } from '../daemon/availability-context.js';
 import { I18nProvider } from '../i18n';
 
+// 【補足】React に act() を使うテスト環境であることを伝えるフラグ。
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】デーモン API クライアントとワークスペースのモック。capabilities.features に
+// 'realtime_voice' を入れて、ネイティブホスト対応のデーモンとして振る舞わせる。
 const mocks = vi.hoisted(() => {
   const liveStatus = vi.fn();
   const client = {
@@ -37,6 +48,7 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   useWorkspace: () => mocks.workspace,
 }));
 
+// 【補足】セッション一覧（サイドバー）への通知のモック。音声通話用セッションが作られたことを伝える先。
 const catalogMocks = vi.hoisted(() => ({
   sessionCreated: vi.fn(),
 }));
@@ -45,6 +57,8 @@ vi.mock('../session-catalog/session-catalog-hooks', () => ({
   useSessionCatalogController: () => catalogMocks,
 }));
 
+// 【補足】useLiveBrowserHost のモック。フックに渡された onStatus を保存し、テストから
+// 「ホストのソケット経由で状態がプッシュされた」状況を自由に発火できるようにする。
 const browserHostMock = vi.hoisted(() => ({
   onStatus: undefined as ((status: unknown) => void) | undefined,
 }));
@@ -64,6 +78,7 @@ vi.mock('./useLiveBrowserHost', () => ({
   },
 }));
 
+// 【補足】モジュール全体で共有されるプレゼンスと、差し替えた client を毎回元に戻す。
 afterEach(() => {
   setLivePresence(mocks.client as unknown as DaemonClient, undefined);
   document.body.replaceChildren();
@@ -72,6 +87,8 @@ afterEach(() => {
 });
 
 describe('useLiveVoice', () => {
+  // 【補足】デーモン停止中はポーリング・focus・refresh() のどれでも読み込まず、中国語の警告を表示する。
+  // 復帰時に 1 回再取得し、停止前に送った古い読み込みが後から届いても無視されることを確認する。
   it('parks offline polling, localizes the warning and ignores an old read after recovery', async () => {
     vi.useFakeTimers();
     const { server, availability } = offlineDaemon('https://daemon.example', [
@@ -127,6 +144,7 @@ describe('useLiveVoice', () => {
     }
   });
 
+  // 【補足】デーモンに到達できない間は、通話中（listening）のプレゼンスを取り下げる（古い表示を残さない）。
   it('retires the published presence while the daemon is unavailable', async () => {
     vi.useFakeTimers();
     const { server, availability } = offlineDaemon('https://daemon.example', [
@@ -172,6 +190,9 @@ describe('useLiveVoice', () => {
     }
   });
 
+  // 【補足】begin() で即座に connecting のプレゼンスを出し（UI に「接続中」の行を表示）、
+  // プッシュで coordinator（音声通話用のセッション情報）が届いたらセッション一覧に通知して
+  // capabilities を再取得する。ページを再読み込みしなくても新セッションが見えるようにするため。
   it('publishes a pending voice row immediately and discovers its session without reload', async () => {
     mocks.liveStatus.mockResolvedValue({
       v: 1,
@@ -224,6 +245,8 @@ describe('useLiveVoice', () => {
     ).toBe('voice-session');
     act(() => root.unmount());
   });
+  // 【補足】React の StrictMode は開発時に effect を「実行→破棄→再実行」する。その際に
+  // 非同期の結果が「アンマウント済み」と誤判定されて捨てられないこと、読み込みが 1 回で済むことを確認する。
   it('keeps asynchronous status updates mounted across StrictMode replay', async () => {
     let resolveStatus: ((value: unknown) => void) | undefined;
     mocks.liveStatus.mockReturnValue(
@@ -265,6 +288,8 @@ describe('useLiveVoice', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】start() を同期的に 2 回呼んでも API は 1 回だけ。React の state（mutating）は描画確定まで
+  // 反映されないので、state ではなく useLiveVoice.ts の mutationRef（useRef）で即時に排他しないと二重送信になる。
   it('serializes mutations before React can commit the mutating state', async () => {
     mocks.liveStatus.mockResolvedValue({
       v: 1,
@@ -316,6 +341,7 @@ describe('useLiveVoice', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】先に送ったポーリングの古い応答（idle）が、後から完了した start の結果（listening）を上書きしないこと。
   it('does not let an older status poll overwrite a completed mutation', async () => {
     let resolveStatus: ((value: unknown) => void) | undefined;
     mocks.liveStatus.mockReturnValue(
@@ -362,6 +388,7 @@ describe('useLiveVoice', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】ワークスペース切り替え等で client が置き換わった後、古い client の応答が届いても無視すること。
   it('ignores a status response from a replaced workspace client', async () => {
     let resolveOldStatus: ((value: unknown) => void) | undefined;
     const oldClient = {
@@ -443,6 +470,7 @@ describe('useLiveVoice', () => {
 
     // The daemon pushes "speaking" over the Host socket while the poll that
     // was sent earlier is still in flight...
+    // 先に送ったポーリングがまだ応答待ちの間に、デーモンがホストのソケット経由で "speaking" をプッシュする...
     act(() => {
       browserHostMock.onStatus?.({
         v: 1,
@@ -454,6 +482,7 @@ describe('useLiveVoice', () => {
     expect(container.textContent).toBe('speaking|false');
 
     // ...and that older answer finally arrives.
+    // ...そしてその古い応答がようやく届く。
     await act(async () => {
       resolvePoll?.({ v: 1, available: true, state: 'idle', shortcut: '' });
       await Promise.resolve();
@@ -504,6 +533,8 @@ describe('useLiveVoice', () => {
     // The daemon pushes the new Host state over the socket before the
     // mutation's HTTP response finishes; the push must not discard the
     // mutation's own outcome.
+    // 操作（mutation）の HTTP 応答が終わる前に、デーモンが新しいホスト状態をソケットでプッシュする。
+    // そのプッシュが操作自身の結果（ここではエラー）を捨ててしまってはならない。
     act(() => {
       browserHostMock.onStatus?.({
         v: 1,
@@ -561,11 +592,14 @@ describe('useLiveVoice', () => {
 
       // The 1 s poll interval fires while the mutation is still pending;
       // polling now would race the mutation's own delivered status.
+      // 操作がまだ保留中のうちに 1 秒のポーリング間隔が来る。ここでポーリングすると、
+      // 操作が返す状態と競合してしまう。
       await act(async () => {
         vi.advanceTimersByTime(1_100);
       });
 
       // The mutation settles only after that: its outcome must stand.
+      // 操作はその後に完了する。その結果がそのまま最終状態として残らなければならない。
       await act(async () => {
         resolveStart?.({
           v: 1,
@@ -588,6 +622,7 @@ describe('useLiveVoice', () => {
     vi.useFakeTimers();
     try {
       // A slow daemon: the poll never settles within the test.
+      // 遅いデーモン: このテスト中にポーリングは決して完了しない。
       mocks.liveStatus.mockReturnValue(new Promise(() => {}));
       const container = document.createElement('div');
       document.body.appendChild(container);
@@ -602,6 +637,9 @@ describe('useLiveVoice', () => {
       // Each push bumps the poll generation to retire stale answers; the
       // interval must not turn that into a new request while one is in
       // flight (a Host call pushes several times per second).
+      // プッシュのたびにポーリングの世代番号を進めて古い応答を無効化する。しかしポーリング間隔の
+      // タイマーが、それを理由に（まだ応答待ちのリクエストがあるのに）新しいリクエストを出してはならない
+      // （通話中のホストは毎秒何度もプッシュする）。
       for (let i = 0; i < 2; i++) {
         act(() => {
           browserHostMock.onStatus?.({

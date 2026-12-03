@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: MCP サーバーが公開する「リソース（resources）」（ファイルや DB レコードなど、
+// モデルが参照できるデータ）の一覧を取得する。読み取り自体は別の場所で行い、ここは resources/list のみ。
+// ページング（cursor）に対応し、McpCursorPager で無限ループを防ぐ。
+// 呼び出し元: packages/harness/core/src/mcp/client/mcpClient.ts（接続時・一覧更新時の検出）。
 import type { Client  } from '@modelcontextprotocol/client';
 import { ListResourcesResultSchema } from '@modelcontextprotocol/core';
 import { type Resource } from '@modelcontextprotocol/client';
@@ -13,6 +17,7 @@ import type { McpClientContext } from '../mcpClientContext.js';
 import { resolveMcpRequestTimeoutMs } from './mcp-timeouts.js';
 import { McpCursorPager } from './mcp-pagination.js';
 
+// 【補足】サーバーが resources 機能を宣言していない（capabilities に無い）場合は問い合わせずに空配列を返す。
 export async function discoverResources(
   mcpServerName: string,
   mcpClient: Client,
@@ -32,6 +37,9 @@ export async function discoverResources(
   return resources;
 }
 
+// 【補足】resources/list をページごとに取得して連結する。mcpClient.request() に応答スキーマ
+// （ListResourcesResultSchema）を渡すと、SDK が応答を検証して型付きで返してくれる。
+// どんなエラーでも例外にはせず、Method not found 以外は診断を出して空配列を返す。
 async function listResources(
   mcpServerName: string,
   mcpClient: Client,

@@ -6,6 +6,18 @@ import {
   replayCompleteEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: セッションの「Token 消耗（token usage）」パネルを検証する
+// Playwright の E2E テスト。パネルはデーモンの GET /session/:id/stats（DaemonSessionStatsStatus 型）
+// の集計値を表示し、次の要素を持つ:
+// - 総 Token（ヒーロー表示）と概要（入力 / 総出力 / 成功率 / 出力速度）
+// - モデル別の内訳カード（色付きの割合バー、初回トークンまでの時間 TTFT、出力速度、キャッシュ率など）
+// - 速度の時系列グラフ（Speed over time）と、エージェント別（By agent: メイン/サブエージェント）の内訳
+// 文言・数値・色・コントラスト比・ツールチップ・キーボード操作・リサイズ・更新ボタンまで、
+// 1 本のテストでまとめて確認している（長いので段階ごとに【補足】を付けた）。
+// stats 応答は page.route() で固定値を返し、それ以外のデーモン API は ./utils/mockDaemon.ts で模擬する。
+
+// 【補足】幅（デスクトップ 1200px / スマホ 390px）× 言語（英語 / 簡体字中国語）× テーマ（ライト / ダーク）
+// の代表的な 6 通りで、同じ検証を繰り返す（パラメータ化テスト）。
 for (const { width, language, theme } of [
   { width: 1200, language: 'en', theme: 'light' },
   { width: 1200, language: 'zh-CN', theme: 'light' },
@@ -15,12 +27,20 @@ for (const { width, language, theme } of [
   { width: 390, language: 'zh-CN', theme: 'dark' },
 ]) {
   test.describe(`token usage ${width}px ${language} ${theme}`, () => {
+    // 【補足】スマホ幅のときだけタッチ操作を有効にする（tap() を使うため）。タイムゾーンを UTC に
+    // 固定し、時刻表示が実行環境によって変わらないようにする。
     test.use({ hasTouch: width === 390, timezoneId: 'UTC' });
     test(`token usage disclosure ${width}px ${language} ${theme} @smoke`, async ({
       page,
     }, testInfo) => {
       await page.setViewportSize({ width, height: 960 });
+      // 【補足】ページ内の現在時刻（Date.now()）を固定し、時系列グラフや相対時刻を決定的にする。
       await page.clock.setFixedTime(new Date('2026-10-20T11:49:29Z'));
+      // 【補足】addInitScript はページのスクリプトより先に毎回実行されるコード。
+      // 1. localStorage に言語・テーマを入れて、アプリ起動時から指定の表示にする。
+      // 2. document.visibilityState を常に 'hidden' と返すよう上書きする。タブが非表示の間は
+      //    stats の自動ポーリング（定期再取得）が止まるはずなので、テスト末尾で「取得回数が 1 回だけ」
+      //    であることを確認でき、更新ボタンによる再取得だけを数えられる【推測】。
       await page.addInitScript(
         ({ language, theme }) => {
           localStorage.setItem('qwen-code-web-shell-language', language);
@@ -36,6 +56,9 @@ for (const { width, language, theme } of [
       const daemon = await installMockDaemon(page, scenario, {
         baseURL: String(testInfo.project.use.baseURL),
       });
+      // 【補足】モデル 1 件分の集計値（API 呼び出し回数・エラー数・合計レイテンシ、トークン内訳）を
+      // 作るヘルパー。prompt = 入力トークン、candidates = 出力トークン、cached = キャッシュヒットした
+      // 入力トークン、thoughts = 思考（reasoning）トークン（ここでは出力の半分と仮定）。
       const metrics = (
         prompt: number,
         candidates: number,
@@ -51,9 +74,13 @@ for (const { width, language, theme } of [
           thoughts: Math.floor(candidates / 2),
         },
       });
+      // 【補足】2026-10-20 11:20 UTC から minute 分後のエポックミリ秒を返す（月は 0 始まりなので 9 = 10 月）。
       const at = (minute: number) =>
         Date.UTC(2026, 9, 20, 11, 20) + minute * 60_000;
       // Deterministic per-request timing: a wobble around `speed` tok/s.
+      // リクエストごとの決定的な（毎回同じになる）計測値: `speed` tok/s を中心に揺らぐ値を作る。
+      // 【補足】乱数ではなく index の剰余と sin で変化をつけ、グラフ描画を毎回同じにする。
+      // 24 分間に count 件のサンプルを均等に並べ、出力トークン数 = 速度 ×（TTFT + 生成時間）で逆算する。
       const timeline = (count: number, speed: number, ttftMs: number) =>
         Array.from({ length: count }, (_, index) => {
           const generationMs = 2_000 + (index % 5) * 300;
@@ -68,6 +95,14 @@ for (const { width, language, theme } of [
             ),
           };
         });
+      // 【補足】パネルに表示させる統計データ。5 モデル分を用意し、それぞれ役割がある:
+      // - qwen3.8-flash: generation（平均の TTFT・速度）だけ持つ。最大シェア（71.3%）のモデル。
+      // - qwen3.8-max-0902: timingSamples（時系列グラフ用）と failures（429 ×5、timeout ×2）を持つ。
+      // - gpt-6.1-sol: timingSamples を持つ 2 本目のグラフ線。
+      // - gpt-5.6-sol: 最小限のデータ。
+      // - 長い名前のモデル: 名前が省略記号（…）で 1 行に収まるかのレイアウト確認用。
+      // sources はメインエージェント以外（サブエージェントや自動メモリ処理）のトークン消費の内訳。
+      // `: DaemonSessionStatsStatus` の型注釈により、SDK 側の型とずれたらコンパイルエラーになる。
       const stats: DaemonSessionStatsStatus = {
         v: 1,
         sessionId: scenario.sessionId,
@@ -139,6 +174,7 @@ for (const { width, language, theme } of [
           },
         ],
       };
+      // 【補足】stats が何回取得されたかを数える。末尾で「初回 1 回」「更新ボタンで +1 回」を検証する。
       let reads = 0;
       await page.route('**/session/*/stats', (route) => {
         reads++;
@@ -152,6 +188,8 @@ for (const { width, language, theme } of [
           replayedCount: 0,
         }),
       );
+      // 【補足】以降、期待する文言は言語に応じて中国語/英語を切り替える。
+      // まずヘッダーの「Session token usage」ボタンでパネルを開く。
       const zh = language === 'zh-CN';
       await page
         .getByRole('button', {
@@ -171,11 +209,16 @@ for (const { width, language, theme } of [
           : ['Input', 'Total output', 'Success rate', 'Output speed'],
       );
       // 7 failures in 525 requests across the session.
+      // セッション全体で 525 リクエスト中 7 件が失敗（105 リクエスト × 5 モデル = 525）。
+      // 【補足】toHaveText は子要素のテキストを連結して比較するので、ラベル・値・説明が
+      // 区切りなしで続いた文字列になる。
       await expect(overview.locator(':scope > div').nth(2)).toHaveText(
         zh
           ? '成功率98.7%525 次请求中 7 次失败'
           : 'Success rate98.7%7 of 525 requests failed',
       );
+      // 【補足】モデル別シェアの積み上げバー: 5 モデルの区間がすべて異なる色であり、
+      // その色が各モデルカード（data-color 属性付き）左端の色帯（::before 疑似要素）と同じ順・同じ色であること。
       const shares = panel.getByTestId('token-usage-model-shares');
       await expect(shares.locator('li')).toHaveCount(5);
       const segmentColors = await shares
@@ -198,6 +241,8 @@ for (const { width, language, theme } of [
         has: page.locator('[title="qwen3.8-flash"]'),
       });
       await expect(model).toContainText('71.3%');
+      // 【補足】qwen3.8-flash カードの計測値グリッドの期待値（ラベルと値の組）。
+      // 例: First token 1.2s = totalTtftMs 4800 / timedRequests 4、Avg latency 22.9s = 2404500ms / 105。
       const timing = zh
         ? [
             ['首 token', '1.2s'],
@@ -216,6 +261,8 @@ for (const { width, language, theme } of [
             ['Avg latency', '22.9s'],
           ];
       const timingText = timing.flat().join('');
+      // 【補足】モデルカード全体のテキスト（連結形）を組み立てる。キャッシュ率 = cached / prompt
+      // （例: 12.32M / 14M = 88.0%）。後半の更新ボタンのテストでも値を変えて再利用する。
       const modelText = (input: string, rate: string, share: string) =>
         `qwen3.8-flash${timingText}${zh ? '输入' : 'Input'}${zh ? `${input}（缓存率：${rate}%）` : `${input} (cache rate: ${rate}%)`}${zh ? '总输出' : 'Total output'}250K${share}%`;
       await expect(model).toHaveText(modelText('14M', '88.0', '71.3'));
@@ -231,6 +278,9 @@ for (const { width, language, theme } of [
         timing.map(([, value]) => value),
       );
       await expect(timingGrid).toHaveCSS('display', 'grid');
+      // 【補足】計測値グリッドの各セルが 1 行（nowrap）で表示され、はみ出して切れている場合は
+      // title 属性で全文をホバー表示できることを確認する。スマホ幅では値（DD）が切れてはならない。
+      // リサイズ後にも再利用するため関数にしている。
       const checkTimingOverflow = async () => {
         for (const text of await timingGrid.locator('dt, dd').all()) {
           await expect(text).toBeVisible();
@@ -251,6 +301,8 @@ for (const { width, language, theme } of [
         }
       };
       await checkTimingOverflow();
+      // 【補足】timingSamples だけで generation を持たないモデルには TTFT/速度/生成の列が出ず、
+      // リクエスト・成功率・平均レイテンシの 3 項目だけになることを確認する。
       const otherModel = panel
         .locator('[data-color]')
         .filter({ has: page.locator('[title="qwen3.8-max-0902"]') });
@@ -266,6 +318,12 @@ for (const { width, language, theme } of [
         path: timingPath,
         contentType: 'image/png',
       });
+      // 【補足】アクセシビリティ（WCAG）のコントラスト比を検査するヘルパー。手順:
+      // 1. 対象要素の文字色（または枠線色）を取得する。
+      // 2. 親要素をたどって、透明でない背景色を持つ最初の要素（surface）を見つける。
+      // 3. 色文字列（oklch など任意の CSS 色表記）を canvas に 1px 塗って RGBA 値に正規化する。
+      // 4. WCAG の相対輝度の式で両者の輝度を求め、(明るい方 + 0.05) / (暗い方 + 0.05) を計算する。
+      // 通常の文字は 4.5 以上、UI 部品の枠線などは 3 以上が WCAG AA の基準。
       const checkContrast = async (
         target: Locator,
         property: 'color' | 'outlineColor',
@@ -334,6 +392,7 @@ for (const { width, language, theme } of [
         .all()) {
         await checkContrast(label, 'color', 4.5);
       }
+      // 【補足】長いモデル名は折り返さず「…」で省略され、高さが 1 行分に収まることを確認する。
       const longName = panel.locator(
         '[data-color] [title="bailian/kimi-k3-with-a-very-long-model-name-for-layout"]',
       );
@@ -347,6 +406,9 @@ for (const { width, language, theme } of [
         ),
       ).toBe(true);
 
+      // 【補足】入力と総出力の 2 項目の行（tokenRow）の検証: 2 項目目の前に「·」区切りが
+      // ::before で入り、項目は 2 つだけ（キャッシュや思考トークンの値はここには出さず、
+      // 後述のツールチップで表示する）。
       expect(
         await tokenRow
           .locator(':scope > div')
@@ -367,6 +429,12 @@ for (const { width, language, theme } of [
       );
       await expect(model).not.toContainText(zh ? '思考' : 'Reasoning');
       await expect(model).not.toContainText('12.32M');
+      // 【補足】トークン行のツールチップ（詳細内訳）を検証するヘルパー。確認項目:
+      // 1. 行自体は 1 行・省略記号付きで、tabindex=0 によりキーボードでフォーカスできる。
+      // 2. マウスホバーでツールチップが開き、入力/キャッシュ/総出力/思考の 4 行が上から順に並ぶ。
+      // 3. マウスを外すと閉じ、フォーカスで開き、Escape キーで閉じる（キーボード操作対応）。
+      // 4. スマホ幅ではタップで開き、他の場所（hero）をタップすると閉じる（タッチ操作対応）。
+      // values は 4 行の期待値（例: ['14M', '12.32M (88.0%)', '250K', '125K']）。
       const checkMetricTooltip = async (row: Locator, values: string[]) => {
         await expect(row).toHaveCSS('cursor', 'default');
         await expect(row).toHaveCSS('white-space', 'nowrap');
@@ -434,6 +502,9 @@ for (const { width, language, theme } of [
         '250K',
         '125K',
       ]);
+      // 【補足】カード内の割合バー（role="img"、aria-label がシェア）のツールチップを検証する。
+      // 一度ツールチップを開いた直後に別のバーへ移ると、遅延なしで即座に開く
+      // （Radix Tooltip の data-state="instant-open"）ことも確認する。
       const modelShareLabel = zh ? 'Token 占比：71.3%' : 'Token share: 71.3%';
       const modelTrack = model.getByRole('img', { name: modelShareLabel });
       await modelTrack.hover();
@@ -456,6 +527,8 @@ for (const { width, language, theme } of [
         0,
       );
       await modelTrack.blur();
+      // 【補足】スマホではバーをタップしてツールチップを開き、そのツールチップが pointer-events: none
+      // （タップを横取りしない）なので、続けて下の tokenRow をタップできることを確認する。
       if (width === 390) {
         await modelTrack.tap();
         const popup = page.locator('[data-slot="tooltip-content"]');
@@ -474,6 +547,12 @@ for (const { width, language, theme } of [
         );
       }
 
+      // 【補足】速度の時系列グラフ（Speed over time）の検証:
+      // - 点（circle）は timingSamples の合計 24 + 16 = 40 個。
+      // - モデルごとの線（data-share-color 付き path）は 2 本で、色はそれぞれのモデルカードの色帯と一致。
+      // - それ以外の path（目盛り線など）は 7 本。
+      // - 点をホバー/タップすると、モデル名と tok/s を含むツールチップが出る。
+      // - 「First token」ボタンで指標を切り替えると、単位が「seconds」になる。
       const trend = panel.getByTestId('token-usage-trend');
       await expect(
         trend.getByText(zh ? '速度趋势' : 'Speed over time', { exact: true }),
@@ -524,6 +603,8 @@ for (const { width, language, theme } of [
         maxCard.getByTestId('token-usage-speed-spread'),
       ).toContainText('tok/s');
       // The card spread sits outside the chart, so it needs its own colors.
+      // カード内の速度分布（spread）表示はグラフの外にあるので、独自に色を指定する必要がある。
+      // 【補足】基準線が透明でないこと、文字色がグラフ注記と同じで、カード本文の色とは異なることを確認する。
       const spread = maxCard.getByTestId('token-usage-speed-spread');
       const spreadColors = await spread.evaluate((element) => {
         const track = element.firstElementChild!;
@@ -544,6 +625,12 @@ for (const { width, language, theme } of [
         zh ? '失败：429 ×5 · timeout ×2' : 'Failed: 429 ×5 · timeout ×2',
       );
 
+      // 【補足】「By agent」（エージェント別）セクションの検証。<details> 要素の summary を
+      // クリックして展開し、次を確認する:
+      // - メインエージェントの行が先頭にあり、全体の 95.7% を占める
+      //   （全モデル合計 - sources 合計で求めた値。入力 17.85M、総出力 1.28M）。
+      // - sources の 3 件がカードとして並び、ネストした <details> は無い。
+      // - data-color="4"（5 色目）のカードが 1 件だけ（色の割り当てが重複しない）。
       const subagents = panel
         .locator('details')
         .filter({
@@ -593,6 +680,8 @@ for (const { width, language, theme } of [
         path,
         contentType: 'image/png',
       });
+      // 【補足】パネル内の主要な文字のフォントサイズ 9 種類をまとめて取得する。
+      // ドッキング表示・リサイズ後・全画面表示でサイズが変わらない（レイアウトが崩れない）ことの比較に使う。
       const readFonts = () =>
         Promise.all([
           model
@@ -641,6 +730,10 @@ for (const { width, language, theme } of [
         '12px',
         '12px',
       ]);
+      // 【補足】デスクトップ幅のみ: パネルの境界（role="separator" のリサイズハンドル）をマウスで
+      // ドラッグし、最小幅 → 広げた幅 → 元の幅と変えても、フォントサイズとはみ出し処理が保たれることを確認。
+      // aria-valuenow/min/max は現在幅/最小幅/最大幅を示す ARIA 属性。パネルは右側にあるので、
+      // 左へドラッグするほど幅が広がる（currentWidth - targetWidth だけ移動）。
       if (width === 1200) {
         const resize = page.locator(
           '[role="separator"][aria-orientation="vertical"][aria-valuenow]',
@@ -690,6 +783,11 @@ for (const { width, language, theme } of [
                   // stays beside it, and on the zh-CN header the two states
                   // are a few pixels apart: host font metrics decide which one
                   // wins. Overlap is what this check guards, not the outcome.
+                  //
+                  // 日本語
+                  // 最小幅では、メタ情報（更新ボタンなど）が値の下に回り込むか横に並んだままになる。
+                  // zh-CN のヘッダーでは両状態の差が数ピクセルしかなく、どちらになるかは実行環境の
+                  // フォントのメトリクス次第。このチェックが守るのは「重ならないこと」で、どちらの結果かではない。
                   overlap: !stacked && meta.left < value.right - 1,
                   fits: header.scrollWidth <= header.clientWidth + 1,
                 };
@@ -699,6 +797,11 @@ for (const { width, language, theme } of [
             // differ across runner images (the hz ARM64 pool keeps them on
             // one line). The invariants are right alignment, no overlap, and no
             // overflow.
+            //
+            // 日本語
+            // 折り返すかどうか自体は固定しない。最小幅でメタ情報が値の横に収まるかは CJK（中日韓）文字の
+            // 字幅に依存し、CI ランナーのイメージごとに異なる（hz の ARM64 プールでは 1 行に収まる）。
+            // 不変条件は「右揃え」「重ならない」「はみ出さない」の 3 つ。
             expect(alignment.right).toBeLessThanOrEqual(1);
             expect(alignment.overlap).toBe(false);
             expect(alignment.fits).toBe(true);
@@ -712,6 +815,9 @@ for (const { width, language, theme } of [
           .click();
         expect(await readFonts()).toEqual(dockedFonts);
         // Wide cards leave enough space to detect lost right alignment.
+        // カードが広いと余白が十分にできるので、右揃えが崩れたことを検出できる。
+        // 【補足】全画面表示に切り替えた後、サブエージェント種別（General-purpose）のラベルが
+        // カード右端に揃っていること、トークン行がはみ出さずツールチップが機能することを確認する。
         const wideType = subagents
           .locator('[data-source-id]')
           .first()
@@ -760,6 +866,11 @@ for (const { width, language, theme } of [
           })
           .click();
       }
+      // 【補足】サブエージェント（sources）カードの詳細検証:
+      // - 1 件目は入力 500K・シェア 2.5%・キャッシュ率 70.0%。キャッシュの実数（350K）は
+      //   カードには出さず、ツールチップでだけ表示する。
+      // - 名前の右に種別ラベルが同じ行で並び、右端に揃う。
+      // - 名前と種別が同じ（managed-auto-memory-extractor）の場合は名前を 1 回だけ表示する。
       const cards = subagents.locator('[data-source-id]');
       await expect(cards).toHaveCount(3);
       await expect(cards.first()).toBeVisible();
@@ -835,6 +946,8 @@ for (const { width, language, theme } of [
         await checkContrast(heading, 'color', 4.5);
       }
       // Speed over time, By model, By agent and Tools.
+      // 見出しは「速度の推移」「モデル別」「エージェント別」「ツール」の 4 つ。
+      // 【補足】4 つの h3 見出しのサイズ・太さ・色がすべて同じ（スタイルの統一）であることを確認する。
       expect(headings).toHaveLength(4);
       for (const heading of headings.slice(1)) {
         expect(heading).toEqual(headings[0]);
@@ -843,6 +956,10 @@ for (const { width, language, theme } of [
         name: zh ? '刷新' : 'Refresh',
         exact: true,
       });
+      // 【補足】キーボード操作時のフォーカスリング検証。一度 Tab を押してブラウザを
+      // 「キーボード操作モード」にしてから各要素へフォーカスし、:focus-visible が効いて
+      // アウトラインが表示され、その色が背景に対しコントラスト比 3 以上あることを確認する。
+      // index > 1（ツールチップを持つ要素）は Escape で開いたツールチップを閉じてから次へ進む。
       await page.keyboard.press('Tab');
       for (const [index, target] of [
         subagents.locator(':scope > summary'),
@@ -865,6 +982,13 @@ for (const { width, language, theme } of [
       expect(await page.evaluate(() => document.visibilityState)).toBe(
         'hidden',
       );
+      // 【補足】更新ボタンの検証:
+      // 1. ここまでの取得は初回の 1 回だけ（非表示タブなので自動ポーリングは起きていない）。
+      // 2. 応答データ（stats オブジェクト）を書き換えて入力トークンを 15M に増やす。
+      //    route ハンドラーは同じオブジェクトを参照しているので、次の応答に反映される。
+      // 3. Refresh をクリックすると再取得が 1 回走り、表示（キャッシュ率 82.1%、シェア 72.7%、
+      //    総 Token 20.99M）が更新される。
+      // 4. 最後にパネル全体が横にはみ出していないことを確認する。
       expect(reads).toBe(1);
       const oldTokens = stats.models['qwen3.8-flash']!.tokens;
       stats.models['qwen3.8-flash']!.tokens = {

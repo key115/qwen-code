@@ -14,6 +14,17 @@ import {
   userTextEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: アシスタント応答内の Markdown 脚注（footnote, `[^id]` 記法）を
+// 「引用プレビュー」として表示する機能の E2E テスト（Playwright）。
+// - 本文中で隣り合う脚注参照（`[^1][^ticket]`）を 1 つのトリガーにまとめ（グループ化）、
+//   ホバー/クリック/キーボードで開くカードで「前へ / 次へ」とページ送りできること。
+// - 通常の脚注一覧（[data-footnotes]）は出さず、カード内にリンク・ドメイン・要約・サムネイル画像を出すこと。
+// - ストリーミング途中で脚注定義が後から届いても正しくグループ化されること、狭い画面・タッチ・
+//   中国語 UI・Shadow DOM 埋め込みでも動くこと、ホスト（組み込み先）がカード内容を差し替えられること。
+// デーモンは ./utils/mockDaemon のモックで、会話イベントを SSE で流して画面を再現する。
+//
+// 【補足】テスト用の Markdown。段落と表の両方に脚注参照があり、
+// 「隣接する参照（グループ化される）」「離れた参照（単独）」「中国語 ID の脚注」「リンク・画像なしの脚注」を含む。
 const fixture = `## Citation preview acceptance
 
 Adjacent sources[^1][^ticket] [^1][^说明]. Separated sources[^1], text[^ticket].
@@ -31,9 +42,14 @@ Ordinary explanation[^note].
 [^note]: This ordinary footnote also has a preview.
 `;
 
+// 【補足】脚注トリガー（本文中の引用ボタン）とプレビューカードを特定する data 属性のセレクター。
 const triggerSelector = '[data-web-shell-footnote-trigger]';
 const cardSelector = '[data-web-shell-footnote-card]';
 
+// 【補足】共通準備: モックデーモンを入れて fixture の会話を表示し、{ daemon, scenario, errors } を返す。
+// options で本文・テーマ・言語・Shadow DOM ハーネス・2 件目のメッセージ・狭い画面・画像読み込み失敗を切り替える。
+// errors にはページの例外とコンソールエラーを集め、各テストの最後に「空であること」を確認する
+// （画像を意図的に壊す brokenImage 時の画像エラーだけは除外）。
 async function openFixture(
   page: Page,
   testInfo: TestInfo,
@@ -47,6 +63,7 @@ async function openFixture(
     brokenImage?: boolean;
   } = {},
 ) {
+  // 【補足】モデル一覧 API は空配列で応答し、このテストに無関係なエラーが出ないようにする。
   await page.route('**/workspace/models', async (route) => {
     if (route.request().method() === 'GET')
       await route.fulfill({ json: { models: [] } });
@@ -70,6 +87,8 @@ async function openFixture(
       errors.push(message.text());
     }
   });
+  // 【補足】脚注内のポスター画像は 1x1 の PNG（base64）で返す。brokenImage なら
+  // route.abort() で通信失敗にし、サムネイルが消える（崩れない）ことを後のテストで確かめる。
   await page.route('**/e2e/footnote-concert.png', async (route) => {
     if (options.brokenImage) {
       await route.abort('failed');
@@ -88,6 +107,8 @@ async function openFixture(
       userTextEvent('Show citation preview acceptance.', { id: 1 }),
       assistantTextEvent(options.text ?? fixture, { id: 2 }),
       turnCompleteEvent('prompt-footnotes', { id: 3 }),
+      // 【補足】secondMessage 指定時は、同じ脚注 ID `[^1]` を持つ 2 件目の応答を追加する。
+      // メッセージをまたいで ID が衝突しても、カードの中身が混ざらないかを検証するため。
       ...(options.secondMessage
         ? [
             userTextEvent('Another message with the same note ID.', { id: 4 }),
@@ -103,6 +124,8 @@ async function openFixture(
   const daemon = await installMockDaemon(page, scenario, {
     baseURL: String(testInfo.project.use.baseURL),
   });
+  // 【補足】shadow 指定時は Shadow DOM 内に web-shell を埋め込むハーネスページを開き、
+  // セッションの「More actions」から会話を開く。通常は /session/:id を直接開く。
   if (options.shadow) {
     await page.goto('/e2e/session-overview-shadow-dom.html');
     await page
@@ -130,6 +153,9 @@ async function openFixture(
   return { daemon, scenario, errors };
 }
 
+// 【補足】変更前（グループ化プレビュー導入前）の見た目を撮るためだけのテスト。
+// 環境変数 FOOTNOTE_BASELINE=1 の時だけ動き、通常の脚注リンク 11 個と脚注一覧 4 件が出て、
+// ホバーしてもダイアログが出ないことを確認する（before/after 比較用スクリーンショット）。
 test('footnote baseline before grouped previews', async ({
   page,
 }, testInfo) => {
@@ -152,12 +178,17 @@ test('footnote baseline before grouped previews', async ({
   expect(errors).toEqual([]);
 });
 
+// 【補足】ここからが変更後の機能の受け入れテスト。FOOTNOTE_BASELINE=1 の時はまとめてスキップする。
 test.describe('footnote source previews', () => {
   test.skip(
     process.env['FOOTNOTE_BASELINE'] === '1',
     'After-change acceptance only.',
   );
 
+  // 【補足】段落・表の参照がグループ化され、ホバーで開いたカードをページ送りできることを検証する。
+  // 期待値の読み方: トリガーは 6 個で、グループの先頭は件数「3」、それ以外（単独参照）は数字なし。
+  // 1 ページ目はリンク・ドメイン・要約・画像（naturalWidth > 0 で実際に読み込めたこと）を表示し「前へ」は無効。
+  // カードにマウスを移しても閉じない、Escape・外側クリックで閉じる、表内のトリガーでも同じように動く。
   test('groups paragraph and table references and paginates on hover', async ({
     page,
   }, testInfo) => {
@@ -190,6 +221,7 @@ test.describe('footnote source previews', () => {
     await expect(
       card.getByRole('button', { name: /Previous/i }),
     ).toBeDisabled();
+    // 【補足】トリガーからカードへマウスを移動しても、閉じるまでの猶予時間内に消えないことを確認する。
     await card.hover();
     await page.waitForTimeout(300);
     await expect(card).toBeVisible();
@@ -236,6 +268,9 @@ test.describe('footnote source previews', () => {
     expect(errors).toEqual([]);
   });
 
+  // 【補足】フォーカスで開く（キーボード操作）こと、単独参照のカードにはページ送りボタンが無いこと、
+  // トリガーの DOM id がページ内で重複しないこと、2 件目のメッセージの `[^1]` が
+  // 1 件目の定義（Official concert details）と混ざらないことを検証する。
   test('keyboard opening and message citation lists stay isolated', async ({
     page,
   }, testInfo) => {
@@ -270,6 +305,7 @@ test.describe('footnote source previews', () => {
     expect(errors).toEqual([]);
   });
 
+  // 【補足】Enter / ArrowDown / Space のどれでカードを開いても、Tab で「次へ」ボタンに到達して操作できること。
   for (const key of ['Enter', 'ArrowDown', 'Space']) {
     test(`keyboard reaches pagination after opening a reference with ${key}`, async ({
       page,
@@ -285,6 +321,11 @@ test.describe('footnote source previews', () => {
       // Wait for that focus to land before tabbing: a Tab dispatched first
       // moves focus to the adjacent reference trigger, and this card
       // dismisses before its pagination can be reached.
+      // 日本語
+      // カードは次のアニメーションフレームでフォーカスを自分の中身へ移す。Tab を押す前に
+      // そのフォーカス移動を待つこと。先に Tab を送ると、フォーカスが隣の参照トリガーへ移ってしまい、
+      // このカードはページ送りボタンに届く前に閉じてしまう。
+      // 【補足】その後のループは、カード内のリンク等を Tab で最大 3 回たどって「次へ」ボタンにフォーカスを合わせる。
       await expect(
         card.locator('a[href], button:not(:disabled)').first(),
       ).toBeFocused();
@@ -304,6 +345,11 @@ test.describe('footnote source previews', () => {
     });
   }
 
+  // 【補足】ストリーミング中の挙動を検証する。手順:
+  // 1. 入力欄から送信し、本文（参照 3 つ、定義はまだ無い）を流す → 定義が無い間は生の `[^...]` 文字列のまま表示。
+  // 2. 定義 2 件を流す → 参照がトリガーになり件数「2」。カードを開いて 2 件目を選ぶ。
+  // 3. 3 件目の定義を流す → 件数が「3」に増えても、選択中の 2 件目（Second source）が維持される。
+  // daemon.sse.split() はイベントを分割送信し、ネットワーク上で細切れに届く状況を再現する【推測】。
   test('streaming definitions create a group and preserve a selected source', async ({
     page,
   }, testInfo) => {
@@ -351,6 +397,9 @@ test.describe('footnote source previews', () => {
     expect(errors).toEqual([]);
   });
 
+  // 【補足】ライトテーマ・幅 390px の画面でカードが画面内に収まること、
+  // トリガーのアイコン（CSS mask-image で描く SVG）が実際に読み込める URL であることを検証する。
+  // mask の値 `url("...")` から URL 部分を切り出して Image に読ませ、naturalWidth > 0 で確認している。
   test('light and narrow cards stay within the viewport and load the SVG', async ({
     page,
   }, testInfo) => {
@@ -386,6 +435,10 @@ test.describe('footnote source previews', () => {
     expect(errors).toEqual([]);
   });
 
+  // 【補足】タッチ端末（hasTouch/isMobile）用のブラウザコンテキストを別に作り、
+  // タップで開く・ページ送りできること、カード内タイトルのタップで出典 URL が新しいウィンドウ（popup）で開くことを検証する。
+  // 外部サイト（tickets.example.test）は context.route() で偽ページを返し、実ネットワークには出ない。
+  // try/finally で必ずコンテキストを閉じる（Java の try-finally と同じ）。
   test('touch taps open and paginate sources and the title opens its URL', async ({
     browser,
   }, testInfo) => {
@@ -428,6 +481,7 @@ test.describe('footnote source previews', () => {
     }
   });
 
+  // 【補足】UI 言語を zh-CN にした時、トリガー・ダイアログ・前後ボタン・「脚注 N」の見出しが中国語のアクセシブル名になることを検証する。
   test('Chinese language labels cover the trigger, pagination and plain-note title', async ({
     page,
   }, testInfo) => {
@@ -458,6 +512,8 @@ test.describe('footnote source previews', () => {
     expect(errors).toEqual([]);
   });
 
+  // 【補足】リンクの無い長い複数段落の脚注が、途中で切られず全文表示され、
+  // 要約エリアが縦スクロール可能（overflow-y: auto、End キーでスクロールする）であることを検証する。
   test('plain multiline notes preserve complete scrollable descriptions', async ({
     page,
   }, testInfo) => {
@@ -489,6 +545,9 @@ test.describe('footnote source previews', () => {
     expect(errors).toEqual([]);
   });
 
+  // 【補足】サムネイル画像の読み込みに失敗したら img を消して要約だけ表示すること、
+  // またプレビュー表示のために出典サイト（tourism/tickets.example.test）へ一切アクセスしないこと
+  // （OGP 等のメタデータ取得をしない = プライバシー・外部通信の抑制）を検証する。
   test('failed thumbnails collapse and previewing sources does not fetch website metadata', async ({
     page,
   }, testInfo) => {
@@ -511,6 +570,9 @@ test.describe('footnote source previews', () => {
     expect(errors).toEqual([]);
   });
 
+  // 【補足】Shadow DOM に埋め込まれた web-shell でも、カードが Shadow ルート内の
+  // ポータルルート（[data-web-shell-portal-root]）に描画されること（＝テーマ・スコープ付き CSS が効く）を検証する。
+  // ビルド済み成果物の検証時（FOOTNOTE_BUILT=1）は、ソース専用のハーネスが無いのでスキップ。
   test('shadow DOM basic-table previews use the shell portal', async ({
     page,
   }, testInfo) => {
@@ -540,6 +602,7 @@ test.describe('footnote source previews', () => {
   });
 });
 
+// 【補足】要素の外接矩形が画面内（左右 10px の余白を含む）に収まっているかを確認するヘルパー。`!` は TypeScript の非 null アサーション。
 async function expectInsideViewport(page: Page, locator: Locator) {
   const bounds = await locator.boundingBox();
   const viewport = page.viewportSize();
@@ -551,6 +614,12 @@ async function expectInsideViewport(page: Page, locator: Locator) {
   expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(viewport!.height);
 }
 
+// 【補足】組み込み先（ホスト）のデモページ footnote-citation-demo.html を使い、次を検証する:
+// 1. 脚注トリガーとターン下部の「N 个来源」（出典一覧）ボタンが表示され、通常の脚注一覧は出ない。
+// 2. フッターのアイコン寸法・縦位置が、隣の「コピー」アイコンとピクセル単位で揃っている
+//    （SVG をキャンバスに描いて不透明ピクセルの範囲・重心を測る）。
+// 3. カード内の出典リンクをクリックすると、ホスト側の処理（ロケーター）に委譲されてホストのパネルが開く。
+// 4. 出典一覧にはこのターンの出典だけ（前のターンの資料は含まない）4 件が出る。
 test('source locator demo delegates the card link to its host panel', async ({
   page,
 }, testInfo) => {
@@ -606,6 +675,9 @@ test('source locator demo delegates the card link to its host panel', async ({
   });
   expect(footerMetrics.iconCenterOffset).toBe(0);
   expect(footerMetrics.textCenterDelta).toBeLessThan(0.1);
+  // 【補足】ブラウザ内で 2 つのアイコン（コピー: インライン SVG、引用: mask-image の SVG）を
+  // 512x512 のキャンバスへラスタライズし、アルファ値 16 以上のピクセルの外接矩形と縦方向の重心を
+  // 実寸に換算して返す。幅・高さ・中心・重心の差が 0.5px/0.4px 未満なら「見た目が揃っている」と判定する。
   const painted = await assistantFooter.evaluate(async (footer) => {
     const copy = footer.querySelector<SVGElement>(
       'button[aria-label="复制内容"] svg',
@@ -691,6 +763,7 @@ test('source locator demo delegates the card link to its host panel', async ({
     Math.abs(painted.citation.centroidY - painted.copy.centroidY),
   ).toBeLessThan(0.4);
 
+  // 【補足】本文中のトリガーのアイコンが縦中央揃え（vertical-align: middle）であることを確認する。
   const inlineMetrics = await triggers.nth(1).evaluate((element) => {
     const icon = element.querySelector<HTMLElement>('[aria-hidden="true"]')!;
     const triggerRect = element.getBoundingClientRect();
@@ -705,6 +778,7 @@ test('source locator demo delegates the card link to its host panel', async ({
     };
   });
   expect(inlineMetrics).toEqual({ centerDelta: 0, verticalAlign: 'middle' });
+  // 【補足】3 種類のアイコンがそれぞれ別の SVG で、すべて読み込めることを確認する。
   const iconResources = await page
     .locator(`${triggerSelector} > span, ${footerSelectorForDemo} > span`)
     .evaluateAll(async (elements) =>
@@ -758,6 +832,11 @@ test('source locator demo delegates the card link to its host panel', async ({
   });
 });
 
+// 【補足】ホストがカードの中身を独自コンポーネントで差し替える「カスタムページスロット」（?preview=custom）の検証。
+// - 差し替えたコンテンツが同じマウントのまま（data-mount-id 不変）ページ送りされ、data-index が変わる。
+// - ホスト側のリンク（href="#"）がホストのパネルに委譲される。外部リンクは通常の href のまま。
+// - 狭い画面でも Enter で開くとカード内にフォーカスが入り、画面内に収まりスクロール可能。
+// - 「使用宿主卡片」を外すと既定のカード表示（要約エリア）に戻る。
 test('source locator demo custom page slot keeps grouping, pagination and host links', async ({
   page,
 }, testInfo) => {

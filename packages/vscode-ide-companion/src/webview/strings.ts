@@ -11,11 +11,31 @@
  *
  * Web Shell localizes its own surface from the same `language` signal, so
  * without this the panel renders a Chinese transcript under an English header.
+ *
+ * 日本語
+ * companion が Web Shell の周囲に描く VS Code ネイティブの外枠（chrome）用の文言集。
+ * 対象はビューのヘッダー、会話履歴のドロップダウン、オンボーディング、アカウントダイアログ、通知バー。
+ *
+ * Web Shell は同じ `language` シグナルから自分の画面を独自にローカライズするので、
+ * これが無いと「中国語の会話ログの上に英語のヘッダー」という不揃いな表示になってしまう。
  */
 
+// 【補足】このファイルの役割: 外枠 UI の簡易 i18n（国際化）テーブル。対応言語は英語・簡体字中国語・繁体字中国語の 3 つ。
+// 使い方: readLanguage() で言語を決め、createChromeStrings(language) で得た関数 t を t('session.new') のように呼ぶ。
+// 主な呼び出し元: webview/EmbeddedApp.tsx。
+// 【補足】日本語テーブルは無いので、日本語環境では英語（EN）が使われる。
+
+// 【補足】文字列リテラルのユニオン型（union type）。Java の enum に近いが、実体はただの文字列で、
+// これら 3 つ以外の値を代入するとコンパイルエラーになる。
 export type ChromeLanguage = 'en' | 'zh-CN' | 'zh-TW';
 
 /** Resolve the webview language the same way Web Shell's `language` prop does. */
+// webview の言語を、Web Shell の `language` prop と同じ規則で決定する。
+// 【補足】判定手順:
+// 1. HTML の <html lang> 属性（webview/providers/WebViewContent.ts が vscode.env.language を埋め込む）を優先し、
+//    無ければブラウザの navigator.language を使う。小文字化して比較する。
+// 2. 台湾・香港・マカオ・繁体字（zh-hant）なら 'zh-TW'。
+// 3. それ以外の 'zh' で始まる言語は 'zh-CN'、残りはすべて 'en'。
 export function readLanguage(): ChromeLanguage {
   const language = (
     document.documentElement.lang || navigator.language
@@ -31,6 +51,9 @@ export function readLanguage(): ChromeLanguage {
   return language.startsWith('zh') ? 'zh-CN' : 'en';
 }
 
+// 【補足】英語の文言テーブル。キーは「画面領域.用途」の形式（例: 'session.rename'）。
+// このオブジェクトがキー一覧の基準（ChromeStringKey）になるので、新しい文言はまずここに追加する。
+// `as const` により値が readonly のリテラル型になる。
 const EN = {
   'header.history': 'Past conversations',
   'header.newSession': 'New session',
@@ -121,8 +144,12 @@ const EN = {
   'common.close': 'Close',
 } as const;
 
+// 【補足】`keyof typeof EN` は「EN オブジェクトのキー名すべてのユニオン型」。
+// これにより t('typo.key') のような存在しないキーはコンパイル時に検出できる（Java には直接の対応物が無い）。
 export type ChromeStringKey = keyof typeof EN;
 
+// 【補足】簡体字中国語のテーブル。Record<ChromeStringKey, string> 型なので、EN にあるキーを
+// 1 つでも書き漏らすと型エラーになる（訳し忘れをコンパイラが検出する）。
 const ZH: Record<ChromeStringKey, string> = {
   'header.history': '历史会话',
   'header.newSession': '新建会话',
@@ -209,6 +236,7 @@ const ZH: Record<ChromeStringKey, string> = {
   'common.close': '关闭',
 };
 
+// 【補足】繁体字中国語（台湾・香港など）のテーブル。ZH と同様にすべてのキーが必須。
 const ZH_TW: Record<ChromeStringKey, string> = {
   'header.history': '歷史會話',
   'header.newSession': '新建會話',
@@ -295,9 +323,12 @@ const ZH_TW: Record<ChromeStringKey, string> = {
   'common.close': '關閉',
 };
 
+// 【補足】文言を引く関数の型（関数型）。Java の Function<ChromeStringKey, String> に相当する。
 export type ChromeStrings = (key: ChromeStringKey) => string;
 
 /** Build the lookup for one language. Falls back to English for any gap. */
+// 指定した 1 言語用の文言検索関数を作る。訳が欠けている（空文字など）場合は英語にフォールバックする。
+// 【補足】`table[key] || EN[key]` の `||` は、左辺が空文字 '' などの falsy 値でも右辺の英語を使う。
 export function createChromeStrings(language: ChromeLanguage): ChromeStrings {
   const table = language === 'zh-TW' ? ZH_TW : language === 'zh-CN' ? ZH : EN;
   return (key) => table[key] || EN[key];

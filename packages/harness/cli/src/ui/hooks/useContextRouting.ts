@@ -40,6 +40,17 @@
 // 一致する割り当てが1つもない場合、Chat のように未割り当てキーを受けるため、有効な各コンテキストのフォールバックを優先順に試す。
 // Ctrl+C の例では Chat の edit:clear が入力を消して false を返し、Chat のフォールバックと Global の edit:clear が処理しなければ、次に一致する Global の app:interrupt が true を返す。
 
+// 【補足】このファイルの役割（用語の整理）:
+// - 「キーボードコンテキスト」: 今どの画面要素が入力を受け付けているかを表す名前（Global、Chat、Dialog など）。
+//   同時に複数が有効（activeContexts）になり、KeyboardContextRegistry.tsx が管理する。
+// - 「割り当て（binding）」: キーとアクション名の対応（例: Chat で Ctrl+C → edit:clear）。../key/contextResolver.ts の
+//   resolveAll() が、押されたキーに一致する（コンテキスト, アクション）の組を優先順に返す。
+// - 「アクションハンドラー」: 各コンポーネントがコンテキスト＋アクション名に登録する処理（ActionHandlerRegistry.tsx）。
+//   true を返すと「処理済み（consumed）」で、それ以上の振り分けを止める。
+// - 「フォールバック」: 割り当てのないキー（文字入力など）をまとめて受ける、コンテキストごとの受け皿の処理。
+// - 呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx で 1 回だけ useContextRouting({ enabled, ... }) を呼ぶ。
+// - BTD はダイアログの基底コンポーネント BaseTabDialog の略。
+
 import { useCallback, useRef, useEffect } from 'react';
 import { runLogger } from '@qwen-code/core';
 
@@ -90,6 +101,8 @@ export function useContextRouting(options: ContextRoutingOptions): void {
   const contextRegistry = useKeyboardContextRegistry();
   const actionRegistry = useActionHandlerRegistry();
   const { subscribe, unsubscribe } = useKeypressContext();
+  // 【補足】debug を ref に入れることで、handleKeypress の依存配列に debug を含めずに最新値を読める
+  // （debug が変わるたびに購読し直さなくて済む）。
   const debugRef = useRef(debug);
   debugRef.current = debug;
 
@@ -168,6 +181,8 @@ export function useContextRouting(options: ContextRoutingOptions): void {
         // app:toggleBackgroundShellList but handler living in Global.
         // 次に、ほかの有効なコンテキストで同じアクション名を試す。
         // Chat で Ctrl+L を app:toggleBackgroundShellList に割り当て、ハンドラーは Global に置くような場合に対応する。
+        // 【補足】試す順番: まず Global（今の割り当て元が Global でなければ）、次に残りの有効なコンテキストを
+        // CONTEXT_DECLARATION_ORDER の値が大きい順（= 優先度が高い順）に並べたもの。
         const otherContexts = [
           ...(activeContexts.has('Global') && result.context !== 'Global'
             ? (['Global'] as KeyboardContextName[])
@@ -246,6 +261,9 @@ export function useContextRouting(options: ContextRoutingOptions): void {
       if (debugRef.current) {
         runLogger.log(`[ContextRouting] key not consumed`);
       }
+      // 【注意: 実装との差異】「silent drop」「sole subscriber」とあるが、ここで true 以外（undefined）を返すと、
+      // KeypressContext.tsx の振り分けループは次の購読者へ進む（handler(key) === true のときだけ止まる）。
+      // つまり上のコメントのとおり、useKeypress を直接使う未移行のコンポーネントにはキーが渡る。
       // Not consumed — silent drop. Context routing is the sole dispatcher.
       // 未処理のイベントは通知せず捨てる。
       // 振り分けを行うのはコンテキストルーティングだけ。

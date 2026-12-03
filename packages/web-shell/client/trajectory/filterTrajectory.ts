@@ -6,12 +6,22 @@
 
 import type { Trajectory, TrajectoryRow } from './types';
 
+// 【補足】このファイルの役割: トラジェクトリ表の検索・絞り込み機能。
+//   1. buildTrajectorySearchIndex() で各行の検索用テキスト（小文字化済み）を事前に抽出して索引を作る。
+//   2. filterTrajectory() で検索語・行の種類・実行ステータスに一致する行キーを返す。
+// - components/artifacts/TrajectoryPanel.tsx / TrajectoryToolbar.tsx から使われる。
+// - ツールの入出力は巨大になりうる（ファイル内容や画像の base64 など）ため、文字数・ノード数・深さに
+//   上限を設けてブラウザが固まらないようにしているのが実装の要点。
+
+// 【補足】ツールバーで選ぶ絞り込み条件。type は 'all' か TrajectoryRow['kind']（インデックス型で行の種類のユニオンを参照）。
 export interface TrajectoryFilter {
   query: string;
   type: 'all' | TrajectoryRow['kind'];
   status: 'all' | 'success' | 'error' | 'cancelled' | 'running' | 'unknown';
 }
 
+// 【補足】検索索引。truncatedCount は上限で切り詰められた行の数（UI で「一部のみ検索対象」と示すため）。
+// `Exclude<T, 'all'>` は ユニオン型 T から 'all' を除いた型を作るユーティリティ型。
 export interface TrajectorySearchIndex {
   rows: Array<{
     key: string;
@@ -22,6 +32,12 @@ export interface TrajectorySearchIndex {
   truncatedCount: number;
 }
 
+// 【補足】索引化の上限値:
+// - METADATA_LIMIT: 1 行のメタデータ（モデル名・ID 等）として保持する最大文字数。
+// - BODY_LIMIT: 1 行の本文（テキスト・ツール入出力）として保持する最大文字数。
+// - TOOL_SLOT_LIMIT: ツール行では入力と出力を別枠（slot）として、それぞれこの文字数まで保持。
+// - WINDOW_BODY_LIMIT: ウィンドウ全体（全行合計）で保持する本文の最大文字数（約 2M 文字）。
+// - MAX_DEPTH / MAX_NODES / TOOL_SLOT_NODES: JSON をたどる深さ・ノード数の上限。
 const METADATA_LIMIT = 2048;
 const BODY_LIMIT = 8192;
 const TOOL_SLOT_LIMIT = 4096;
@@ -30,8 +46,12 @@ const MAX_DEPTH = 8;
 const MAX_NODES = 512;
 const TOOL_SLOT_NODES = 256;
 // Excluded URI payloads can exceed the amount of text retained in the index.
+// （除外される data: URI の中身は、索引に残すテキスト量を超えうる。そのため走査量の上限は保持量とは別に設ける）
 const SOURCE_SCAN_LIMIT = 65_536;
 
+// 【補足】行を絞り込み用の実行ステータスに正規化する。リクエスト行は 'ok' → 'success'、
+// ツール行はプロトコルごとに異なる表記（completed/failed/canceled/in_progress 等）を統一する。
+// それ以外の行（ユーザー発言など）はステータスを持たない（undefined）。
 function executionStatus(
   row: TrajectoryRow,
 ): Exclude<TrajectoryFilter['status'], 'all'> | undefined {
@@ -58,6 +78,7 @@ function executionStatus(
   }
 }
 
+// 【補足】行の種類ごとに、検索対象とするメタデータ（ID・モデル名・ツール名など）を列挙する。
 function metadata(row: TrajectoryRow): Array<string | undefined> {
   switch (row.kind) {
     case 'request':
@@ -85,6 +106,8 @@ function metadata(row: TrajectoryRow): Array<string | undefined> {
   }
 }
 
+// 【補足】行の種類ごとに、検索対象とする本文を返す。ツール行は [入力, 出力] の 2 要素で、
+// 出力は rawOutput が無ければ表示用 content を使う。値は任意の JSON（unknown）でありうる。
 function body(row: TrajectoryRow): unknown[] {
   if (row.kind === 'request') return [];
   if (row.kind === 'tool') {
@@ -113,6 +136,15 @@ function body(row: TrajectoryRow): unknown[] {
   }
 }
 
+// 【補足】索引を作る。処理の要点:
+//   1. 行を新しい順（reverse）に処理する。ウィンドウ全体の上限 WINDOW_BODY_LIMIT を新しい行から
+//      優先的に使い切るため【推測】。最後に再度 reverse して元の順に戻す。
+//   2. append(): テキストから data: URI（画像の base64 等）を正規表現で取り除き、残りを上限まで小文字で保持。
+//   3. visit(): 本文の JSON を再帰的にたどり、キーと値の両方を append する。深さ・ノード数・残り文字数の
+//      いずれかが尽きたら打ち切って truncated を立てる。ancestors で循環参照を検出する。
+//      プレーンオブジェクトと配列以外（Date やクラスインスタンス等）は無視し、base64/blob/mimeType などの
+//      バイナリ系キーも飛ばす。
+//   4. 1 つでも切り詰めがあった行は truncatedCount に数える。
 export function buildTrajectorySearchIndex(
   trajectory: Trajectory,
 ): TrajectorySearchIndex {
@@ -249,6 +281,7 @@ export function buildTrajectorySearchIndex(
   return { rows: rows.reverse(), truncatedCount };
 }
 
+// 【補足】索引に対して条件を適用し、一致した行キーの配列を返す。検索語は部分一致（大文字小文字無視）。
 export function filterTrajectory(
   index: TrajectorySearchIndex,
   filter: TrajectoryFilter,

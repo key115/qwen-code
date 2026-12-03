@@ -15,6 +15,23 @@
  * - token-manager: cross-process token access for inference;
  * - model-catalog: qcode catalog mapping;
  * - client: QoderClient facade, API impls, and the outbound pipeline.
+ *
+ * 日本語
+ * Qoder のアカウント API とゲートウェイ API。
+ *
+ * 責務の境界:
+ * - regions: アカウントリージョンと接続先の値オブジェクト
+ * - account/credential-store: アカウントのドメインモデルと、そのファイル保存（リポジトリ）
+ * - oauth-client: デバイスフローの通信エンドポイント
+ * - auth-service: ログインの全体制御、ログイン状態の確認、トークン更新
+ * - token-manager: 推論のための、プロセスをまたいだトークン取得
+ * - model-catalog: qcode モデルカタログの変換
+ * - client: QoderClient ファサード、各 API の実装、出站パイプライン
+ *
+ * 【補足】このファイルの役割: 上記モジュールの公開シンボルを再エクスポートするバレル（barrel）ファイル。
+ * packages/harness/core/src/index.ts から `export * from './qoder/api/index.js'` で公開され、
+ * CLI 側（packages/harness/cli/src/auth/*）はここ経由で createQoderClient などを使う。
+ * `export type { ... }` は型だけを公開する構文で、実行時の JavaScript には残らない。
  */
 
 export type {

@@ -21,6 +21,20 @@ import {
   visibleTrajectoryRows,
 } from './buildTrajectoryLayout';
 
+// 【補足】このファイルの役割: trajectory/buildTrajectoryLayout.ts を検証する。
+// buildTrajectoryLayout() は Trajectory（buildTrajectory の結果）を、トラジェクトリパネルの表で
+// 折りたたみ（collapse）可能なツリー表示にするためのレイアウトに変換する:
+// - rows: ターン見出し行（キー 'turn:<user 行キー>' または 'turn:ordinal:<n>'）と各行を、元の到着順（wire order）で並べたもの
+// - ancestors: 行キー → 祖先キーの配列（[ターン, 所属するメインのリクエスト]）。祖先が折りたたまれていれば行を隠す
+// - groups: 子を持ち折りたためるキーの集合
+// - groupIdentities: 再読み込み後も折りたたみ状態を復元するための永続 ID（レコード ID 等）
+// - unresolvedParents: 親（起動元のツールやリクエスト）を一意に特定できなかった行
+// 補助関数: trajectoryRowsInRange（範囲選択された行とその祖先だけ残す）、visibleTrajectoryRows（折りたたみで隠れる行を除く）、
+// visibleTrajectoryAncestor（隠れた行の代わりに見えている最も近い祖先を返す）。
+// 【補足】サブエージェントの行は「親ツール → そのツールが属するメインのリクエスト」と親をたどってグループを決める。
+// 親が見つからない・複数候補がある・循環している場合は推測せず、ターン直下に置いて unresolvedParents に入れる。
+
+// 【補足】request / tool / windowOf はテスト入力のファクトリ。windowOf は全行を 1 つの部分ターンにまとめた Trajectory を作る。
 const request = (key: string, requestIndex = 1): TrajectoryRequestRow => ({
   kind: 'request',
   key,
@@ -63,6 +77,9 @@ function windowOf(rows: TrajectoryRow[]): Trajectory {
 }
 
 describe('trajectory layout', () => {
+  // 【補足】入れ子のサブエージェント（メイン → root ツール → 子エージェント → nested ツール → 孫エージェント）でも、
+  // 親ツールを順にたどって孫のリクエスト行がメインのリクエスト 'req:main' の下に入ることを確認する。
+  // req:main を折りたたむと子孫がすべて隠れ、範囲選択では孫の祖先（ターン・req:main）も一緒に残る。
   it('folds nested subagents into their main request through recorded tool parents', () => {
     const spawn = (callId: string, parent?: string): TrajectoryEntry => ({
       kind: 'block',
@@ -124,6 +141,8 @@ describe('trajectory layout', () => {
     ).toEqual(['turn:ordinal:1', 'req:main', 'req:grandchild']);
   });
 
+  // 【補足】ワークフロー（workflow ツール）が起動するエージェントは、ID の末尾に呼び出し元の callId
+  // （'-call_wf'）を持つので、そこから親を特定して入れ子にする。末尾が無い古い形式の ID は親不明として扱う。
   it('nests workflow agents under the Workflow tool call in their id', () => {
     const timing = (
       recordId: string,
@@ -155,6 +174,7 @@ describe('trajectory layout', () => {
       },
       timing('suffixed', 'workflow-agent-0123456789abcdef-call_wf'),
       // Before the call id was suffixed, nothing linked the agent to the call.
+      // call id を末尾に付けるようになる前は、エージェントと呼び出しを結び付ける情報が何も無かった。
       timing('bare', 'workflow-agent-0123456789abcdef'),
     ]);
     const layout = buildTrajectoryLayout(trajectory);
@@ -168,6 +188,9 @@ describe('trajectory layout', () => {
     expect([...layout.unresolvedParents]).toEqual(['req:bare']);
   });
 
+  // 【補足】親をたどる際の異常系: a と b が互いを親に指す循環、同じ callId を持つツールが 2 つあって親が
+  // 決まらない曖昧なケース、存在しない親。いずれもターン直下に置き unresolvedParents に入れる（無限ループもしない）。
+  // 一方 duplicate1 自身の親 root は一意に決まるので、duplicate1 は正しく r1 の下に入る。
   it('rejects cycles and ambiguous intermediate parents', () => {
     const nested = (key: string, parentToolCallId: string) => ({
       ...tool(key),
@@ -214,6 +237,9 @@ describe('trajectory layout', () => {
     ]);
   });
 
+  // 【補足】折りたたみ状態を再読み込み後に復元するための永続 ID（recordId → 'request-record:...'、
+  // responseId → 'request-response:...'）は、一意な場合だけ記録する。ID が無い r3（'req:0'）は対象外。
+  // 同じ recordId を持つ行が後から増えると曖昧になるので、r1 の記録も外れることを確認する。
   it('tracks only unique persisted identities for refreshing folds', () => {
     const trajectory = windowOf([
       { ...request('r1'), recordId: 'record' },
@@ -235,6 +261,9 @@ describe('trajectory layout', () => {
     );
   });
 
+  // 【補足】行は並べ替えず到着順のまま表示する。r2 の後ろに並んでいる child も、親ツール spawn が r1 に属するので
+  // r1 のグループに入り、r1 を折りたたむと spawn・child・last が隠れて r2 は残る。隠れた child の代わりに
+  // 見えている祖先は r1。元の trajectory.rows が書き換えられていないことも確認する。
   it('keeps interleaved wire order and collapses known request membership', () => {
     const child = { ...request('child'), depth: 1, parentToolCallId: 'spawn' };
     const trajectory = windowOf([
@@ -276,6 +305,8 @@ describe('trajectory layout', () => {
     ]);
   });
 
+  // 【補足】親が存在しない・重複している・別のターンにある場合、いずれも親を推測せずターン直下に置く
+  // （親の探索は同じターン内に限定される）。
   it('keeps missing, duplicate and cross-turn parents independent', () => {
     const children = ['missing', 'duplicate', 'elsewhere'].map(
       (parentToolCallId) => ({
@@ -304,6 +335,8 @@ describe('trajectory layout', () => {
     }
   });
 
+  // 【補足】タイムラインで範囲選択すると、該当行 a に加えて文脈として祖先（ターン・r1）も残す。範囲の計算は
+  // 折りたたみより前に行うので、折りたたみで隠れても範囲判定は変わらない。空集合なら何も残らない。
   it('preserves range context before folding without pretending context is a hit', () => {
     const trajectory = windowOf([request('r1'), tool('a'), request('r2', 2)]);
     const layout = buildTrajectoryLayout(trajectory);
@@ -317,6 +350,8 @@ describe('trajectory layout', () => {
     expect(trajectoryRowsInRange(layout, new Set())).toEqual([]);
   });
 
+  // 【補足】requestIndex が同じリクエスト行が 2 つある（曖昧）、または該当するリクエスト行が無い（9 番）場合、
+  // グループを作らずにツール行をターン直下に置く。
   it('does not invent a group for ambiguous request indices or absent headers', () => {
     const layout = buildTrajectoryLayout(
       windowOf([
@@ -331,6 +366,9 @@ describe('trajectory layout', () => {
     expect(layout.ancestors.get('orphan')).toEqual(['turn:ordinal:1']);
   });
 
+  // 【補足】折りたたみは表示だけの問題で、集計（summarizeTrajectory）やタイムライン（buildTimeline）の結果には
+  // 影響しないことを確認する。並列に動いたツール a・b の重なりも実測どおり保たれる。
+  // 経過 4500ms（0〜4500）、稼働 2100ms（0〜1600 と 4000〜4500）、メインのリクエスト合計 1500ms。
   it('keeps measured parallel timing and window metrics when records are folded', () => {
     const trajectory = windowOf([
       {
@@ -375,6 +413,8 @@ describe('trajectory layout', () => {
     expect(summarizeTrajectory(trajectory)).toEqual(summary);
   });
 
+  // 【補足】親の指定が parentBlockId（ブロック ID）だけでも親を特定できる。parentBlockId と parentToolCallId が
+  // 別々のツールを指して矛盾する場合は、親不明として扱う。
   it('matches parentBlockId and rejects conflicting parent references', () => {
     const good = {
       ...tool('good'),

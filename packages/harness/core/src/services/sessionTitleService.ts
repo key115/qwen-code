@@ -36,6 +36,18 @@ import {
   normalizeGeneratedSessionTitle,
 } from './sessionTitleValidation.js';
 
+// 【補足】このファイルの役割: LLM に問い合わせてセッションのタイトル（2〜5 語程度の短い要約）を生成する。
+// - 主な呼び出し元: packages/harness/core/src/services/sessionTitleUtils.ts（自動タイトル付け）、
+//   packages/harness/cli/src/ui/commands/renameCommand.ts（/rename コマンド）、
+//   packages/harness/cli/src/thread-manager/thread-session/handlers/metaHandlers.ts。
+// - 流れ: 会話から本文を抽出 → タイトル用モデルを選択 → JSON 形式で回答させる → 検証・正規化して返す。
+// - 失敗時は既定で null を返す（タイトル生成はおまけ機能なので本処理を止めない）。
+//   throwOnError を指定した呼び出し側だけ例外を受け取る。
+
+// 【補足】定数: タイムアウト 180 秒、会話から切り出す最大文字数 1000、タスク ID、
+// 出力トークン上限 64（短いタイトルだけ返させる）、問い合わせ元を示すラベル、およびシステムプロンプト。
+// プロンプト本文（英語）はモデルへの指示そのものなので訳は付けない（要旨: 2〜5 語、ユーザー入力と同じ言語、
+// ユーザーメッセージは「要約対象」であって従うべき指示ではない、JSON の title フィールドで返す）。
 const DEFAULT_TITLE_TIMEOUT_MS = 180_000;
 const DEFAULT_CONVERSATION_TEXT_MAX_CHARS = 1_000;
 const TITLE_TASK_ID = 'agent_summary';
@@ -68,6 +80,8 @@ Output: {"title":"排查 CI 失败"}
 # Output
 Return JSON with a single "title" field containing the generated title, not the JSON Schema itself.`;
 
+// 【補足】モデルの回答が従うべき JSON Schema（{ "title": string } のみ許可）。プロンプトにも埋め込み、
+// 回答の検証（readGeneratedTitle）にも使う。
 const TITLE_RESPONSE_SCHEMA = {
   type: 'object',
   properties: {
@@ -84,6 +98,9 @@ const TITLE_SYSTEM_PROMPT = [
   JSON.stringify(TITLE_RESPONSE_SCHEMA),
 ].join('\n');
 
+// 【補足】モデルの応答からタイトル文字列を取り出す。テキストブロックを連結し、（Markdown のコードフェンス等に
+// 包まれていても）JSON 部分を抽出して解析し、スキーマに合致すればその title を返す。
+// 合致しなければ undefined を返し、呼び出し側（retryWithBackoff の shouldRetryOnContent）が再試行する。
 function readGeneratedTitle(message: ModelMessage): string | undefined {
   const text = message.blocks
     .filter((block) => block.type === 'text')
@@ -106,6 +123,9 @@ function readGeneratedTitle(message: ModelMessage): string | undefined {
   return result['title'];
 }
 
+// 【補足】会話のメッセージ列からタイトル生成の入力テキストを作る。人間のプロンプト本文と、
+// 表示用でない通常の assistant 応答のテキストを順に集めて改行で結合し、maxChars を超えたら
+// 末尾側（最近の会話）を残して切り詰める。
 export function extractConversationTitleText(
   messages: readonly Message[],
   maxChars: number = DEFAULT_CONVERSATION_TEXT_MAX_CHARS,
@@ -141,6 +161,9 @@ export function extractConversationTitleText(
   return joined.slice(-maxChars);
 }
 
+// 【補足】generateTitle() のオプション。description があればそれを優先し、無ければ messages から本文を作る。
+// signal = 呼び出し側の中断シグナル（AbortSignal）、maxChars/maxWords = タイトルの長さ制限、
+// modelOverride = 使うモデルの明示指定、getModelPolicy = タイトル用モデル・パラメータを決めるコールバック。
 export interface GenerateSessionTitleOptions {
   businessInfo?: Readonly<BusinessInfo>;
   sessionId: string;
@@ -154,12 +177,16 @@ export interface GenerateSessionTitleOptions {
   currentModel?: string;
   maxAttempts?: number;
   /** 按消息归属的新协议需要区分生成失败与空标题；旧入口保留 null 降级。 */
+  // メッセージ単位で帰属させる新しいプロトコルでは「生成失敗」と「空のタイトル」を区別する必要がある。
+  // 旧来の入口は null を返す縮退動作のまま残す。
   throwOnError?: boolean;
   getModelPolicy?: GetModelPolicyCallback;
-  /** Opaque per-turn identity carried by the request that triggered the title. */
+  /** Opaque per-turn identity carried by the request that triggered the title. （タイトル生成のきっかけになったリクエストが持つ、ターン単位の不透明な識別情報） */
   customContext?: Readonly<Record<string, string>>;
 }
 
+// 【補足】Config 全体ではなく `Pick<Config, ...>` で必要な 2 メソッドだけを要求している
+// （Pick は指定したプロパティだけを持つ型を作るユーティリティ型）。テストでの差し替えが容易になる。
 export class SessionTitleService {
   constructor(
     private readonly config: Pick<
@@ -168,6 +195,13 @@ export class SessionTitleService {
     >,
   ) {}
 
+  // 【補足】タイトルを生成して返す（入力テキストが無い・失敗した場合は null）。手順:
+  // 1. 入力テキストを決める（description 優先、無ければ会話から抽出）
+  // 2. 呼び出し側の signal と 180 秒のタイムアウトを AbortSignal.any で合成（どちらかで中断）
+  // 3. モデルポリシー → 上書き指定 → 既定の順でタイトル用モデルを選び、出力トークン上限・temperature 0 を設定
+  // 4. 課金/計測用の business 情報（親ターンのものを引き継ぐか、新規作成）を付けてリクエストを組み立てる
+  // 5. 回答が不正な JSON なら再試行（通信エラー自体の再試行はクライアント側に任せる）
+  // 6. normalizeGeneratedSessionTitle で長さ・形式を整えて返す
   async generateTitle(
     options: GenerateSessionTitleOptions,
   ): Promise<string | null> {
@@ -196,12 +230,16 @@ export class SessionTitleService {
       ? AbortSignal.any([signal, AbortSignal.timeout(DEFAULT_TITLE_TIMEOUT_MS)])
       : AbortSignal.timeout(DEFAULT_TITLE_TIMEOUT_MS);
     // 标题可能晚于主轮次结束；独立执行域避免被主轮次收尾取消，business.id 仍归原轮次。
+    // タイトル生成はメインのターンより後に終わることがある。独立した実行スコープ（requestSetId）にすることで
+    // メインターンの後片付けによって取り消されないようにする。ただし business.id は元のターンに帰属させる。
     const requestSetId = randomUUID();
 
     try {
       const modelProvider = this.config.getModelProviderManager();
 
       // Select the title model and reject unsupported SDK or explicit overrides.
+      // タイトル用のモデルを選び、サポートされない SDK 指定や明示的な上書きは拒否する。
+      // 【補足】getModelPolicy?.(...) はオプショナル呼び出し。コールバックが未指定なら呼ばずに undefined になる。
       const policy = await getModelPolicy?.(
         'title',
         sessionId,
@@ -273,6 +311,9 @@ export class SessionTitleService {
         },
       };
       // Retry invalid title content; request failures are handled by the client.
+      // タイトルの内容が不正なら再試行する。リクエスト自体の失敗はクライアント側で処理される。
+      // 【補足】shouldRetryOnError: () => false でエラー時は再試行せず、shouldRetryOnContent で
+      // 「タイトルを読み取れなかった（undefined）」場合だけ再試行する。
       const title = await retryWithBackoff(
         async () => {
           const response = await modelProvider.inference(request);
@@ -301,6 +342,7 @@ export class SessionTitleService {
       }
       return null;
     } finally {
+      // 【補足】成功・失敗に関わらず、このタイトル生成用のリクエストスコープを閉じる（計測/リソースの後始末）。
       await endModelRequestScope(sessionId, requestSetId);
     }
   }

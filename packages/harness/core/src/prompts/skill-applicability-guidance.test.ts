@@ -17,15 +17,27 @@ import { SystemPromptAssembler } from './system-prompt-assembler.js';
 import { systemPromptToText } from './system-prompt.js';
 import { createTurnPromptResolver } from './turn-prompt-resolver.js';
 
+// 【補足】このファイルの役割: システムプロンプトの「# Session-specific guidance」内のスキル案内に、
+// 「スキル適用の判断基準」（キーワードが一致しただけで安易にスキルを使うな）という追加文を
+// モデルごとに付けるかどうかの出し分けを検証する。
+// 出し分けはリモートのプロンプトポリシー behaviorByModel[モデルキー].skillApplicabilityGuidance で決まり、
+// ターン開始時のスナップショットで固定される（ターン途中でポリシーが変わっても影響しない）。
+// 関連: prompts/turn-prompt-resolver.ts、prompts/render-inputs.ts、config-service/features/promptPolicy.ts。
+
+// 【補足】設定サービスをモック化し、getConfigValue() の戻り値でリモートポリシーを自由に差し替える。
 vi.mock('../config-service/index.js', () => ({
   getConfigValue: vi.fn(),
   subscribeConfigValue: vi.fn(),
 }));
 
+// 【補足】explicitSkillGuidance: スキルがあるとき常に入る基本の案内（`/<skill-name>` で呼び出す）。
+// skillApplicabilityGuidance: ポリシーで有効なモデルにだけ、基本案内の直後に続けて付く追加文。
 const explicitSkillGuidance = `When the user types \`/<skill-name>\`, invoke it via ${SKILL_TOOL_NAME}. Only use skills listed in the user-invocable skills section — don't guess.`;
 const skillApplicabilityGuidance =
   'When selecting a skill yourself, do not use a skill based solely on keywords, superficial relevance, or the availability of a potentially applicable skill.';
 
+// 【補足】偽の AgentLoopContext を作る。skillsAvailable=モデルに見せるスキルがあるか、
+// skillToolEnabled=Skill ツールが登録されているか。
 function context(
   skillsAvailable = true,
   skillToolEnabled = true,
@@ -55,6 +67,13 @@ afterEach(() => {
   _resetPromptPolicyForTesting();
 });
 
+// 【補足】full / lean それぞれで、次のシナリオを順に確認する:
+// 1. 1 つのターン内でモデルを切り替えても、有効なモデル（ultimate, smodel）にだけ追加文が付く。
+//    無効指定・未設定・大文字違い（'ULTIMATE'）のモデルには付かない。同じ assembler のキャッシュを共有していても
+//    モデル間で文面が混ざらない（安全なキャッシュ再利用）ことが重要。
+// 2. ポリシーを無効に変えても、既存ターン（resolve）は開始時のまま追加文が付く。新しいターンでは付かない。
+//    新ポリシーに smodel の設定が無いので smodel も付かない。
+// 3. 再び有効化すると新しいターンで付く。ただし固定本文（override）のプロンプトでは付かない。
 it.each(['full', 'lean'] as const)(
   'selects Skill applicability guidance by the effective model with safe %s cache reuse',
   async (bundle) => {
@@ -131,6 +150,8 @@ it.each(['full', 'lean'] as const)(
   },
 );
 
+// 【補足】スキルの案内は「モデルに見せるスキルがある」かつ「Skill ツールが有効」の両方が揃ったときだけ出る。
+// どちらか一方が欠けると、基本案内も追加文も出ないこと（使えないスキルをモデルに案内しないため）。
 it.each([
   { skillsAvailable: false, skillToolEnabled: true },
   { skillsAvailable: true, skillToolEnabled: false },

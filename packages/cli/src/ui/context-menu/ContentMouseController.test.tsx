@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ContentMouseController.tsx（VP モードでのリンククリックと右クリックメニューを
+// 扱う描画なしコンポーネント）のテスト。実際の端末を使わず、以下をモックして振る舞いだけを検証する:
+// - useMouseEvents: 登録されたマウスハンドラーを取り出し、テストから直接マウスイベントを送り込む
+// - getScreenBuffer: 画面に描画されたセル（文字と OSC 8 ハイパーリンク）を、テストで組み立てたフレームで差し替える
+// - openBrowserSecurely / copyToClipboard: ブラウザ起動やクリップボード書き込みを呼ばれたかどうかだけ記録する
+// - useStdout / useTerminalSize: 端末サイズを固定値（変更も可）にする
+// フェイクタイマー（vi.useFakeTimers）で、ダブルクリック判定の待ち時間（MULTI_CLICK_MS）を一瞬で進める。
+
 import { act, cleanup, render } from '@testing-library/react';
 import type { ReadonlyFrame } from 'ink';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +28,8 @@ import { MULTI_CLICK_MS } from '../selection/use-text-selection.js';
 import { ContentMouseController } from './ContentMouseController.js';
 import { ContextMenuProvider, useContextMenu } from './ContextMenuContext.js';
 
+// 【補足】vi.mock のファクトリーから参照する値は vi.hoisted() で作る（vi.mock はファイル先頭に巻き上げられるため）。
+// stdout/size は端末サイズ、warn はデバッグロガーの warn を記録するモック。
 const mocks = vi.hoisted(() => ({
   stdout: { rows: 24 },
   warn: vi.fn(),
@@ -53,8 +63,11 @@ vi.mock('../selection/screen-buffer.js', () => ({
   getScreenBuffer: vi.fn(),
 }));
 
+// 【補足】テストで使うリンク先 URL。
 const LINK_URL = 'https://example.com/';
 
+// 【補足】Ink の合成フレームの 1 セル分のデータを作る。osc8Url を渡すと、OSC 8 エスケープシーケンス
+// （端末でクリック可能なハイパーリンクを表す `ESC ] 8 ;; URL BEL`）のスタイル付きセルになる。
 function makeCell(
   value: string,
   osc8Url?: string,
@@ -77,7 +90,7 @@ function makeCell(
   };
 }
 
-/** Frame: row 0 = "link here", the word "link" (cols 0-3) is hyperlinked. */
+/** Frame: row 0 = "link here", the word "link" (cols 0-3) is hyperlinked. （フレーム: 行 0 は「link here」で、単語「link」（列 0〜3）にハイパーリンクが付いている） */
 function makeLinkFrame(): ReadonlyFrame {
   const text = 'link here';
   return {
@@ -91,7 +104,11 @@ function makeLinkFrame(): ReadonlyFrame {
 }
 
 /** Wide variant: the link sits at the left edge, plain cells beyond the
- * menu box's reach (used to hit the outside-press dismissal path). */
+ * menu box's reach (used to hit the outside-press dismissal path).
+ *
+ * 日本語
+ * 幅の広い版: リンクは左端にあり、その先はメニュー箱が届かない普通のセルが続く
+ * （メニューの外側を押して閉じる処理を通すために使う）。 */
 function makeWideLinkFrame(): ReadonlyFrame {
   const text = 'link' + ' '.repeat(26);
   return {
@@ -104,6 +121,7 @@ function makeWideLinkFrame(): ReadonlyFrame {
   } as unknown as ReadonlyFrame;
 }
 
+// 【補足】マウスイベントを作るヘルパー。col/row は端末座標（1 始まり）。name が right で始まれば右ボタン。
 const makeEvent = (
   name: MouseEvent['name'],
   col: number,
@@ -122,6 +140,8 @@ describe('ContentMouseController', () => {
   let frame: ReadonlyFrame;
   let viewportRect: { x: number; y: number; width: number; height: number };
 
+  // 【補足】各テストの前にモックとフレームを初期状態に戻し、フェイクタイマーを有効にする。
+  // getScreenBuffer() は getter で現在の frame 変数を返すので、テスト中に frame を差し替えると即座に反映される。
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useFakeTimers();
@@ -146,12 +166,15 @@ describe('ContentMouseController', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】mount() の戻り値。fire でマウスイベントを送り、getMenu / getSelectedIndex でメニュー状態を覗く。
   interface Mounted {
     fire: (event: MouseEvent) => void;
     getMenu: () => ReturnType<typeof useContextMenu>['menu'];
     getSelectedIndex: () => number;
   }
 
+  // 【補足】テスト対象を ContextMenuProvider の中に描画する。MenuProbe は描画せずに useContextMenu() の値を
+  // 外側の変数に書き出すだけの「覗き見用」コンポーネント。selectionRange を渡すとテキスト選択中の状態を再現できる。
   function mount(
     selectionRange?: {
       sx: number;
@@ -187,6 +210,11 @@ describe('ContentMouseController', () => {
       // Always dispatch through the handler from the LATEST render so the
       // closure sees current menu state (useMouseEvents is re-invoked with a
       // fresh handler each render).
+      //
+      // 日本語
+      // 常に「最新の描画」で登録されたハンドラー経由でイベントを送る。そうすればクロージャーが現在の
+      // メニュー状態を参照できる（useMouseEvents は描画のたびに新しいハンドラーで呼び直される）。
+      // 【補足】useMouseEvents はモックなので、mock.calls.at(-1)![0] で最後の呼び出しの第 1 引数（ハンドラー）を取り出している。
       fire: (event) =>
         act(() => {
           const handler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
@@ -197,12 +225,14 @@ describe('ContentMouseController', () => {
     };
   }
 
-  /** Advance past the multi-click window (fake timers). */
+  /** Advance past the multi-click window (fake timers). （マルチクリック判定の待ち時間をフェイクタイマーで経過させる） */
   const runOutWindow = () =>
     act(() => {
       vi.advanceTimersByTime(MULTI_CLICK_MS);
     });
 
+  // 【補足】左クリックでリンクを開く動作のテスト。ダブルクリック（単語選択）と区別するため、
+  // 離してから MULTI_CLICK_MS 経過するまで「開く」を保留する。ドラッグ・スクロール・連続クリックでは開かない。
   describe('single click opens links', () => {
     it('opens the URL under the pointer on press+release in the same cell', () => {
       const { fire } = mount();
@@ -278,6 +308,7 @@ describe('ContentMouseController', () => {
       fire(makeEvent('left-press', 2, 1));
       fire(makeEvent('left-release', 2, 1));
       // 窗口内的再次按下可能是双击的起始，必须取消挂起的打开。
+      // （上の中国語コメントの訳）ウィンドウ内での 2 回目の押下はダブルクリックの始まりかもしれないので、保留中の「開く」を取り消さなければならない。
       fire(makeEvent('left-press', 7, 1));
       runOutWindow();
       expect(openBrowserSecurely).not.toHaveBeenCalled();
@@ -292,6 +323,7 @@ describe('ContentMouseController', () => {
       expect(openBrowserSecurely).not.toHaveBeenCalled();
     });
 
+    // 【補足】ブラウザ起動が失敗（不正な URL など）したら、URL をクリップボードにコピーして警告を出すこと。
     it('falls back to clipboard when the launcher rejects a crafted http(s) URL', async () => {
       vi.mocked(openBrowserSecurely).mockRejectedValueOnce(
         new Error('Invalid URL: https://'),
@@ -307,6 +339,8 @@ describe('ContentMouseController', () => {
       runOutWindow();
       expect(openBrowserSecurely).toHaveBeenCalledWith('https://');
       // The .catch fallback runs on a microtask after the rejection settles.
+      // 拒否（reject）が確定した後、.catch のフォールバックはマイクロタスクで実行される。
+      // 【補足】await Promise.resolve() を 2 回挟んでマイクロタスクキューを進め、フォールバック処理の完了を待っている。
       await Promise.resolve();
       await Promise.resolve();
       expect(copyToClipboard).toHaveBeenCalledWith('https://');
@@ -316,6 +350,7 @@ describe('ContentMouseController', () => {
       warnSpy.mockRestore();
     });
 
+    // 【補足】http(s) 以外（mailto: など）のリンクはブラウザで開かず、クリップボードにコピーすること（安全のため）。
     it('copies non-http(s) links to the clipboard instead', async () => {
       frame = {
         ...frame,
@@ -336,6 +371,7 @@ describe('ContentMouseController', () => {
       warnSpy.mockRestore();
     });
 
+    // 【補足】クリップボードへのコピー自体が失敗した場合は「開けなかった」ではなく「コピーできなかった」と報告すること。
     it('reports a clipboard failure as a copy failure, not an open failure', async () => {
       frame = {
         ...frame,
@@ -362,6 +398,8 @@ describe('ContentMouseController', () => {
     });
   });
 
+  // 【補足】右クリックで開くコンテキストメニューのテスト。リンク上なら「リンクを開く/コピー」、
+  // テキスト選択中なら「選択範囲をコピー」の項目が出る。範囲外・スクロールバー上では開かない。
   describe('right-click context menu', () => {
     it('opens with link items over a hyperlink', () => {
       const { fire, getMenu } = mount();
@@ -402,6 +440,8 @@ describe('ContentMouseController', () => {
       expect(getMenu()).toBeNull();
     });
 
+    // 【補足】マウストラッキングのモード。通常は 'button'（ボタン押下時のみ通知）、メニュー表示中は
+    // ホバーを拾うため 'any'（移動も通知）を要求すること。
     it("requests 'button' tracking normally and 'any' while the menu is open", () => {
       const { fire } = mount();
       expect(vi.mocked(useMouseEvents).mock.calls.at(-1)![1]).toEqual({
@@ -417,9 +457,11 @@ describe('ContentMouseController', () => {
 
     it('clicking a menu item launches the browser and closes the menu', () => {
       const { fire, getMenu } = mount();
-      fire(makeEvent('right-press', 2, 1)); // opens the menu at grid (1,0)
+      fire(makeEvent('right-press', 2, 1)); // opens the menu at grid (1,0) （グリッド座標 (1,0) にメニューが開く）
       expect(getMenu()).not.toBeNull();
       // Item 0 sits at grid row position.y+1=1 → terminal row 2, col 2.
+      // 項目 0 はグリッドの行 position.y+1=1 にある → 端末の行 2、列 2。
+      // 【補足】端末のマウス座標は 1 始まり、グリッド（合成フレーム）座標は 0 始まりなので 1 ずれる。
       fire(makeEvent('left-press', 2, 2));
       expect(openBrowserSecurely).toHaveBeenCalledWith(LINK_URL);
       expect(getMenu()).toBeNull();
@@ -427,12 +469,14 @@ describe('ContentMouseController', () => {
 
     it('hovering a menu row updates the selected index', () => {
       const { fire, getMenu, getSelectedIndex } = mount();
-      fire(makeEvent('right-press', 2, 1)); // grid (1,0), 2 items
+      fire(makeEvent('right-press', 2, 1)); // grid (1,0), 2 items （グリッド (1,0) に項目 2 つのメニュー）
       expect(getSelectedIndex()).toBe(0);
       // Item 1 at grid row 2 → terminal row 3.
+      // 項目 1 はグリッドの行 2 → 端末の行 3。
       fire(makeEvent('move', 2, 3));
       expect(getSelectedIndex()).toBe(1);
       // Click then executes the hovered (second) item.
+      // その後のクリックで、ホバー中の（2 番目の）項目が実行される。
       fire(makeEvent('left-press', 2, 3));
       expect(copyToClipboard).toHaveBeenCalledWith(LINK_URL);
       expect(getMenu()).toBeNull();
@@ -440,12 +484,13 @@ describe('ContentMouseController', () => {
 
     it('a press outside the menu rect closes it', () => {
       // Wide frame so cells beyond the menu box are outside its rect.
+      // 幅の広いフレームを使い、メニュー箱より外のセルが矩形の外側になるようにする。
       frame = makeWideLinkFrame();
       viewportRect = { x: 0, y: 0, width: frame.width, height: 1 };
       const { fire, getMenu } = mount();
-      fire(makeEvent('right-press', 2, 1)); // menu at grid (1,0)
+      fire(makeEvent('right-press', 2, 1)); // menu at grid (1,0) （メニューはグリッド (1,0)）
       expect(getMenu()).not.toBeNull();
-      fire(makeEvent('left-press', 28, 1)); // grid x 27 > box width 21
+      fire(makeEvent('left-press', 28, 1)); // grid x 27 > box width 21 （グリッド x=27 はメニュー箱の幅 21 より外）
       expect(getMenu()).toBeNull();
     });
 
@@ -461,13 +506,13 @@ describe('ContentMouseController', () => {
 
     it('a right-press over another cell re-opens the menu there', () => {
       const { fire, getMenu } = mount({ sx: 5, sy: 0, ex: 8, ey: 0 });
-      fire(makeEvent('right-press', 2, 1)); // over the link
+      fire(makeEvent('right-press', 2, 1)); // over the link （リンクの上）
       expect(getMenu()!.items.map((item) => item.id)).toEqual([
         'open-link',
         'copy-link',
         'copy-selection',
       ]);
-      fire(makeEvent('right-press', 7, 1)); // plain cell, selection active
+      fire(makeEvent('right-press', 7, 1)); // plain cell, selection active （選択範囲がある状態で、リンクのない普通のセル）
       expect(getMenu()!.items.map((item) => item.id)).toEqual([
         'copy-selection',
       ]);
@@ -475,17 +520,22 @@ describe('ContentMouseController', () => {
 
     it('Copy Selection copies the text snapshotted at menu-open time', () => {
       const { fire, getMenu } = mount({ sx: 5, sy: 0, ex: 8, ey: 0 });
-      fire(makeEvent('right-press', 7, 1)); // menu at grid (6,0)
+      fire(makeEvent('right-press', 7, 1)); // menu at grid (6,0) （メニューはグリッド (6,0)）
       expect(getMenu()!.items.map((item) => item.id)).toEqual([
         'copy-selection',
       ]);
       // The frame keeps streaming while the menu is open: the snapshot must
       // win over a re-derivation against the new cells.
+      //
+      // 日本語
+      // メニューを開いている間もフレームはストリーミングで更新され続ける。新しいセルから選択テキストを
+      // 取り直すのではなく、メニューを開いた時点のスナップショットが優先されなければならない。
       frame = {
         ...frame,
         cells: [[...'xxxx erin'].map((ch) => makeCell(ch))],
       } as unknown as ReadonlyFrame;
       // Item 0 at grid row 1 → terminal row 2, col inside the box.
+      // 項目 0 はグリッドの行 1 → 端末の行 2。列はメニュー箱の内側。
       fire(makeEvent('left-press', 8, 2));
       expect(copyToClipboard).toHaveBeenCalledWith('here');
       expect(getMenu()).toBeNull();
@@ -500,6 +550,8 @@ describe('ContentMouseController', () => {
     });
   });
 
+  // 【補足】メニューの寿命のテスト。コントローラーのアンマウント・非アクティブ化・端末サイズ変更で
+  // メニューが閉じること、保留中のリンクオープンが取り消されることを確認する。
   describe('menu lifetime', () => {
     const mountWithProbe = () => {
       let latestMenu: ReturnType<typeof useContextMenu>['menu'] = null;
@@ -510,6 +562,10 @@ describe('ContentMouseController', () => {
       // Build fresh elements on every render: React bails out of re-rendering
       // a subtree handed the same element reference, which would hide
       // terminal-size changes from the controller.
+      //
+      // 日本語
+      // 描画のたびに新しい要素を作る。同じ要素の参照を渡された部分木について React は再描画を省略するため、
+      // 端末サイズの変化がコントローラーに伝わらなくなってしまう。
       const tree = (withController: boolean, active = true) => (
         <ContextMenuProvider>
           {withController ? (
@@ -540,6 +596,10 @@ describe('ContentMouseController', () => {
 
       // A view switch unmounts MainContent (and this controller) while the
       // provider-level menu would otherwise survive.
+      //
+      // 日本語
+      // 画面の切り替えで MainContent（とこのコントローラー）がアンマウントされても、プロバイダー側の
+      // メニュー状態はそのままでは残ってしまう。
       rerenderWith(false);
       expect(latestMenu()).toBeNull();
     });
@@ -550,6 +610,7 @@ describe('ContentMouseController', () => {
       expect(latestMenu()).not.toBeNull();
 
       // A dialog opening mid-interaction flips isActive to false.
+      // 操作の途中でダイアログが開くと isActive が false に切り替わる。
       rerenderWith(true, false);
       expect(latestMenu()).toBeNull();
     });

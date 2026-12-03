@@ -1,5 +1,15 @@
 package com.alibaba.qwen.code.managedagent.preflight;
 
+// 【補足】このファイルの役割: ResolvedConfiguration（アップグレードスクリプト
+// distribution/bin/qwen-managed-agent-upgrade.mjs が子プロセスとして実行し、サーバーが実際に使う
+// 状態ディレクトリ・認証モード・サーバー URL・ヘルスチェック URL・Harness URL の判定を 1 行の JSON で受け取る）
+// のテスト。サーバー本体と「同じ解決結果」になることが重要で、ずれるとアップグレード時に
+// 別のディレクトリを移行したり、起動確認で違う URL を叩いたりしてしまう。
+// そのため Spring Boot の設定解決の細かい挙動（spring.config.import、YAML のフロー形式・マージキー、
+// プロファイル別ファイル、緩やかなバインド（relaxed binding）、SPRING_APPLICATION_JSON、
+// 管理ポート・TLS の引き継ぎなど）をひとつずつ確認している。
+// テストではプロセス環境変数・システムプロパティを差し替え、実行環境に左右されない結果にしている。
+
 import com.alibaba.qwen.code.managedagent.config.ManagedAgentProperties;
 import com.alibaba.qwen.code.managedagent.contracts.session.AgentStateStore;
 import com.alibaba.qwen.code.managedagent.harness.QwenHostedHarnessConnector;
@@ -31,6 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
 class ResolvedConfigurationTest {
+    // 【補足】出力 JSON のうち状態ディレクトリを表すキー名。多くのテストでこの値を検証する。
     private static final String STATE = "runtimeStateDirectory";
 
     @TempDir
@@ -39,6 +50,9 @@ class ResolvedConfigurationTest {
     /** Resolves with these process variables and no system properties. （指定のプロセス環境変数を使い、システムプロパティなしで解決する。） */
     private static Map<String, String> resolve(Map<String, Object> variables,
             String... args) {
+        // 【補足】サーバー（SERVLET 型 Web アプリ）と同じ種類の Spring 環境を作り、
+        // 本物の OS 環境変数を variables で、システムプロパティを空 Map で差し替える。
+        // これにより開発者の端末や CI の環境変数がテスト結果に混ざらない。
         ConfigurableEnvironment environment = ApplicationContextFactory.DEFAULT
                 .createEnvironment(WebApplicationType.SERVLET);
         MutablePropertySources sources = environment.getPropertySources();
@@ -55,6 +69,7 @@ class ResolvedConfigurationTest {
         return ResolvedConfiguration.resolve(args, environment);
     }
 
+    // 【補足】一時ディレクトリ配下に設定ファイルを書き出すヘルパー（親ディレクトリも作成する）。
     private Path write(String name, String text) throws IOException {
         Path file = directory.resolve(name);
         Files.createDirectories(file.getParent());
@@ -70,6 +85,8 @@ class ResolvedConfigurationTest {
         return variables;
     }
 
+    // 【補足】同梱の既定設定が環境変数 QWEN_MANAGED_AGENT_RUNTIME_STATE_DIRECTORY を状態ディレクトリに
+    // 対応付けていること、値の出所（runtimeStateOrigin）として変数名が報告されること、未設定なら空文字になることを確認する。
     @Test
     void readsTheVariableTheShippedDefaultsMap() {
         Map<String, String> resolved = resolve(Map.of(
@@ -80,6 +97,8 @@ class ResolvedConfigurationTest {
         assertEquals("", resolve(Map.of()).get(STATE));
     }
 
+    // 【補足】ランチャー用の config/application.yml に spring.config.import で別ファイルを取り込んだ場合も、
+    // その取り込み先の値を読み、出所としてそのファイルを報告することを確認する。
     @Test
     void followsAnImportInTheLaunchersFile() throws IOException {
         Path imported = write("etc/runtime.yml", """
@@ -110,6 +129,8 @@ class ResolvedConfigurationTest {
         assertEquals("/srv/flow", resolve(additional(config)).get(STATE));
     }
 
+    // 【補足】YAML のアンカー（&defaults）とマージキー（<<: *defaults）で値を継承した場合も正しく読めることを確認する。
+    // 独自の行単位パーサーではなく Spring Boot と同じ読み方をしていることの裏付け。
     @Test
     void readsAMergeKey() throws IOException {
         Path config = write("config/application.yml", """
@@ -123,6 +144,8 @@ class ResolvedConfigurationTest {
         assertEquals("/srv/merged", resolve(additional(config)).get(STATE));
     }
 
+    // 【補足】SPRING_CONFIG_ADDITIONAL_LOCATION は既定の設定場所を「置き換える」のではなく「追加する」ことを確認する。
+    // プロファイル edge 用ファイルの値が効き、同梱 application.yml の既定値（authMode=open）も残る。
     @Test
     void addsTheAdditionalLocationToTheDefaults() throws IOException {
         Path config = write("config/application.yml", """
@@ -140,6 +163,7 @@ class ResolvedConfigurationTest {
         assertEquals("open", resolved.get("authMode"));
     }
 
+    // 【補足】SPRING_CONFIG_NAME で設定ファイル名を追加（application,server）すると server.properties も読むことを確認する。
     @Test
     void readsTheConfigurationNameAndPropertiesFiles() throws IOException {
         write("config/server.properties",
@@ -149,6 +173,9 @@ class ResolvedConfigurationTest {
         assertEquals("/srv/named", resolve(variables).get(STATE));
     }
 
+    // 【補足】Spring Boot の緩やかなバインド（relaxed binding）により、プロパティ名を大文字・アンダースコアで書いた
+    // 複数の綴り（区切りあり／なし）がどちらも効き、同梱の既定の変数より優先されることを確認する。
+    // SPRING_APPLICATION_JSON（JSON 文字列で設定を渡す環境変数）経由の指定も読めることを検証する。
     @Test
     void bindsEveryEnvironmentSpelling() {
         for (String name : new String[] {
@@ -164,6 +191,8 @@ class ResolvedConfigurationTest {
                         + "{\"state-directory\":\"/srv/json\"}}}}")).get(STATE));
     }
 
+    // 【補足】相対パスはサーバーと同じく作業ディレクトリを基準に絶対パス化・正規化（state/../runtime → runtime）され、
+    // コマンドライン引数（commandLineArgs）由来であると報告されることを確認する。
     @Test
     void resolvesARelativeDirectoryInTheWorkingDirectory() {
         Map<String, String> resolved = resolve(Map.of(),
@@ -174,6 +203,7 @@ class ResolvedConfigurationTest {
                 resolved.get("runtimeStateOrigin"));
     }
 
+    // 【補足】認証モードと信頼済みアクターヘッダーが起動時と同じ正規化（前後空白の除去、小文字化）で解決されることを確認する。
     @Test
     void readsTheAuthModeAndActorHeaderAsStartupDoes() {
         assertEquals("signed", resolve(Map.of(
@@ -186,6 +216,14 @@ class ResolvedConfigurationTest {
         assertEquals("", resolve(Map.of()).get("trustedActorHeader"));
     }
 
+    // 【補足】アップグレードコマンドが起動確認で接続する serverUrl / healthUrl / harnessBaseUrl が、
+    // サーバーが実際に待ち受けるアドレス・ポート・スキームと一致することを網羅的に確認する。
+    //   1. 既定値（127.0.0.1:8080、Harness は無効なので harnessOrigin=skip）
+    //   2. 設定ファイル・SERVER_PORT・コマンドライン引数によるポート指定
+    //   3. ワイルドカード（0.0.0.0 / ::）はループバックに読み替え、リンクローカルはゾーン付きで残す
+    //   4. TLS（server.ssl.*）が有効なら https になる
+    //   5. ポート 0（ランダム）や負値（待ち受けなし）では URL を決められないので空文字
+    // harnessOrigin は "true"/"false"/"skip" の文字列で、事前チェックの Harness URL 判定結果を表す。
     @Test
     void reachesTheServerWhereItsConfigurationBindsIt() throws IOException {
         Map<String, String> defaults = resolve(Map.of());
@@ -255,6 +293,10 @@ class ResolvedConfigurationTest {
         }
     }
 
+    // 【補足】様々な Harness URL（アンダースコアを含むホスト、ユーザー情報付き、クエリ・フラグメント付き、
+    // 空白入り、http(s) 以外など）について、harnessOrigin が事前チェックと同じ判定（true/false）になることを確認する。
+    // Harness が無効なら値は使われないので常に skip、プール構成（HARNESS_POOL_ENABLED）でも判定は行われる。
+    // LinkedHashMap を使っているのは、失敗時にケースが挿入順で評価され再現しやすくするため【推測】。
     @Test
     void passesOnThePreflightsVerdictOnTheHarnessUrl() {
         // With the single Harness enabled, the preflight's harness row fails
@@ -303,6 +345,9 @@ class ResolvedConfigurationTest {
                 .get("harnessOrigin"), url));
     }
 
+    // 【補足】事前チェックの判定 harnessUrlVerdict() が、実際に Harness へ接続する QwenHostedHarnessConnector の
+    // コンストラクタが受け入れるかどうかと完全に一致することを確認する。コネクターが例外を投げれば "false"、
+    // 構築できれば "true" が期待値。ストア類は Mockito の mock() で中身のないダミーにしている（構築時の URL 検証だけが目的）。
     @Test
     void judgesTheHarnessUrlAsTheConnectorThatDialsItDoes() {
         // The connector is built from the one base-url and refuses it by the
@@ -337,6 +382,9 @@ class ResolvedConfigurationTest {
         }
     }
 
+    // 【補足】Spring Boot Actuator のヘルスチェック URL を、Spring Boot と同じ規則で組み立てられることを確認する。
+    // 管理ポート（management.server.port）、管理アドレス、ベースパス（management.server.base-path /
+    // management.endpoints.web.base-path）、path-mapping、TLS の引き継ぎ・上書きの各組み合わせを検証している。
     @Test
     void readsTheHealthEndpointAsSpringBootPlacesIt() {
         // A management port of its own binds every interface unless told
@@ -395,6 +443,8 @@ class ResolvedConfigurationTest {
                 "--management.server.ssl.bundle=ops").get("healthUrl"));
     }
 
+    // 【補足】存在しないファイルを spring.config.import した場合、サーバーと同様に解決自体が例外で失敗することを確認する
+    // （誤った値で処理を続けないため）。
     @Test
     void refusesAConfigurationTheServerWouldRefuse() throws IOException {
         Path config = write("config/application.yml",
@@ -403,6 +453,9 @@ class ResolvedConfigurationTest {
                 () -> resolve(additional(config)));
     }
 
+    // 【補足】エントリーポイント run() の出力形式を確認する。成功時は終了コード 0 で、PREFIX で始まる 1 行に
+    // JSON を続けて標準出力へ書く（アップグレードスクリプトはこの PREFIX を目印に解析する）。失敗時は終了コード 1。
+    // System.setOut/setErr で標準出力・標準エラーを一時的に差し替え、finally で必ず元に戻している。
     @Test
     void printsOneMarkedLine() throws IOException {
         PrintStream out = System.out;

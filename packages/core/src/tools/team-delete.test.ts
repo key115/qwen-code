@@ -11,10 +11,21 @@ import * as path from 'node:path';
 import { TeamDeleteTool } from './team-delete.js';
 import { deleteTeamDirs } from '../agents/team/teamHelpers.js';
 
+// 【補足】このファイルの役割: TeamDeleteTool（team-delete.ts）の単体テスト。
+// team_delete は現在アクティブなエージェントチームを解散し、TeamManager の後始末（cleanup）と
+// チーム用ディレクトリの削除（deleteTeamDirs）を行い、Config 上のチーム状態を null に戻すツール。
+// 特に、ディレクトリ削除が失敗しても「チーム状態はリセットする」「成功とは報告しない」こと（#10210）、
+// 1 回目の削除が失敗しても遅延した 2 回目の削除（second sweep）が実行されることを検証する。
+
 // Mock at the tool boundary so cleanup-failure paths can be injected
 // without relying on real-fs permissions (which root bypasses). Keep the
 // rest of the module real: disposeInboxLocks (mailbox.ts) resolves
 // getInboxesDir through it.
+//
+// 日本語
+// ツールとの境界（deleteTeamDirs）でモックし、削除失敗の経路を注入できるようにする。
+// 実ファイルの権限で失敗を起こす方法は root 権限だと素通りしてしまうため使わない。
+// モジュールの他の部分は本物のまま残す: disposeInboxLocks（mailbox.ts）がこれを通じて getInboxesDir を解決するため。
 vi.mock('../agents/team/teamHelpers.js', async (importOriginal) => {
   const original =
     await importOriginal<typeof import('../agents/team/teamHelpers.js')>();
@@ -24,6 +35,7 @@ vi.mock('../agents/team/teamHelpers.js', async (importOriginal) => {
   };
 });
 
+// 【補足】グローバル設定ディレクトリを一時ディレクトリに差し替えるモック。
 vi.mock('../config/storage.js', () => {
   let mockDir = '/tmp/test';
   return {
@@ -41,6 +53,8 @@ const { __setMockGlobalDir } = (await import('../config/storage.js')) as any;
 
 let tmpDir: string;
 
+// 【補足】hasManager=true なら「チームがアクティブ」（TeamManager あり）の偽 Config を作る。
+// setTeamManager / setTeamContext は spy で、状態リセットが呼ばれたかを検証する。
 function makeConfig(opts?: { hasManager?: boolean }) {
   const teamManager = opts?.hasManager
     ? {
@@ -88,6 +102,8 @@ describe('TeamDeleteTool', () => {
     // Issue #10210's invariant at the tool boundary: a non-benign
     // cleanup failure must NOT be converted into complete success,
     // and it must NOT wedge the session ("team active" forever).
+    // 日本語: ツール境界での Issue #10210 の不変条件。無害でない後始末の失敗を「完全な成功」に
+    // 変換してはならず、かつセッションを行き詰まらせて（永遠に「チームがアクティブ」のまま）もいけない。
     const eacces = Object.assign(new Error('EACCES: permission denied'), {
       code: 'EACCES',
     });
@@ -99,9 +115,11 @@ describe('TeamDeleteTool', () => {
       .execute(new AbortController().signal);
 
     // The state-reset tail still ran...
+    // 日本語: 末尾の状態リセット処理はそれでも実行され……
     expect(config.setTeamManager).toHaveBeenCalledWith(null);
     expect(config.setTeamContext).toHaveBeenCalledWith(null);
     // ...and the result reports failure instead of complete deletion.
+    // 日本語: ……結果は「削除完了」ではなく失敗を報告する。
     expect(result.error).toBeDefined();
     expect(String(result.llmContent)).toContain('cleanup failed');
     expect(String(result.llmContent)).toContain('EACCES: permission denied');
@@ -114,6 +132,9 @@ describe('TeamDeleteTool', () => {
     // The second sweep exists to catch the straggler-writeMessage
     // race; a first-sweep throw must not cancel it. A retry that
     // succeeds means the directories are genuinely gone.
+    // 日本語: 2 回目の削除は、遅れて届いたメッセージ書き込み（straggler writeMessage）との競合を
+    // 拾うために存在する。1 回目が例外を投げても 2 回目を取りやめてはならない。
+    // 再試行が成功すれば、ディレクトリは本当に消えているので成功として報告してよい。
     vi.mocked(deleteTeamDirs)
       .mockRejectedValueOnce(
         Object.assign(new Error('ENOTEMPTY: directory not empty'), {

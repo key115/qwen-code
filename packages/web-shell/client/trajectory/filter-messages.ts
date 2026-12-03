@@ -4,12 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: トラジェクトリ表の検索・種類フィルター（components/artifacts/TrajectoryToolbar.tsx 等）で使う表示文字列（i18n 辞書）を
+// 英語（EN）/ 中国語（ZH）/ ロシア語（RU）の 3 定数で提供する。
+// - client/i18n.tsx・i18n-zh-cn.ts・i18n-ru.ts がメイン辞書にスプレッド（`...`）で合成する。
+// - 値は固定文字列か、変数（件数など）を受け取って文字列を返す関数。
+// - トランスクリプト（エクスポート）ビルドでは同名の *.transcript-stub.ts（空の辞書）に差し替えられ、
+//   読み取り専用表示に不要な文字列を同梱しない（vite.lib.config.ts の --mode transcript）。
 import { ruPlural } from '../utils/plural.js';
 
 type FilterMessage =
   | string
   | ((vars?: Record<string, string | number>) => string);
 
+// 【補足】英語の単数/複数（record / records）を件数で切り替える。
 function recordNoun(count: string | number | undefined) {
   return Number(count ?? 0) === 1 ? 'record' : 'records';
 }

@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 同梱スキル batch-api（大量の定型処理を、料金の安い非同期の Batch API で
+// 実行する /batch-api コマンド）の SKILL.md を検証するテスト。検証内容は次の 3 点:
+// 1. ユーザーだけが起動できる（モデルが勝手にタスクを Batch に切り替えられない）
+// 2. 自動許可されるのは読み取り系ツールだけで、計画ファイルの書き込みと課金が発生する実行は確認が残る
+// 3. 手順書が「準備確認→プレビュー→承認された内容と一致する実行」「バックグラウンドで待つ、再試行しない」を指示している
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +31,7 @@ function loadBatchApiSkill() {
   return { config, body: config.body };
 }
 
+// 【補足】設定由来のルールが無い PermissionManager にスキルの allowedTools だけを適用する（スキル実行中の権限を再現）。
 function grantedPermissionManager(allowedTools: string[] | undefined) {
   const pm = new PermissionManager({
     getPermissionsAllow: () => undefined,
@@ -52,6 +58,7 @@ describe('bundled batch-api skill', () => {
     const pm = grantedPermissionManager(config.allowedTools);
     // `read_file` expands to the read family in the permission rules;
     // every member of it is read-only.
+    // `read_file` は権限ルール上「読み取り系ツール群」に展開される。その全メンバーが読み取り専用である。
     for (const tool of ['list_directory', 'zoom_image']) {
       await expect(
         evaluatePermissionRules(
@@ -63,6 +70,7 @@ describe('bundled batch-api skill', () => {
     }
     // Writing the plan and `qwen batch run` (which spends money) must still
     // ask the user.
+    // 計画の書き込みと `qwen batch run`（費用が発生する）は、引き続きユーザーに確認しなければならない。
     for (const tool of ['write_file', 'edit']) {
       await expect(
         evaluatePermissionRules(
@@ -85,6 +93,7 @@ describe('bundled batch-api skill', () => {
     expect(body).toContain('"${QWEN_CODE_CLI:-qwen}" batch check');
     // An older CLI turns `batch check` into a billed prompt, so the install
     // is probed with --help first, which never calls a model.
+    // 古い CLI は `batch check` を課金されるプロンプトとして扱ってしまうため、まずモデルを呼ばない --help でインストール状況を確かめる。
     const probe = body.indexOf('"${QWEN_CODE_CLI:-qwen}" batch --help');
     expect(probe).toBeGreaterThan(-1);
     expect(probe).toBeLessThan(
@@ -92,8 +101,11 @@ describe('bundled batch-api skill', () => {
     );
     expect(body).toContain('Never fall back to doing the transform yourself');
     // Every executor call goes through the session's own CLI first.
+    // 実行系の呼び出しはすべて、まずこのセッション自身の CLI を通す。
     expect(body).toContain('"${QWEN_CODE_CLI:-qwen}" batch run');
     // The paid submission is approved against a preview it must still match.
+    // 課金される送信は、プレビュー（--dry-run）に対して承認され、実行時もそのプレビューと一致しなければならない。
+    // 【補足】--expect <digest> でプレビュー時のダイジェストを渡し、承認後に内容が変わっていたら実行を拒否する仕組み。
     const preview = body.indexOf('--dry-run');
     expect(preview).toBeGreaterThan(-1);
     expect(preview).toBeLessThan(body.indexOf('--expect <digest>'));

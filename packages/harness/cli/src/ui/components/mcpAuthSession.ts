@@ -37,6 +37,15 @@ import {
   type SessionMcpManager,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割（上の説明の補足）:
+// MCP（Model Context Protocol: 外部ツールサーバーとの接続規格）サーバーの OAuth 認証を、
+// React コンポーネントの外（モジュールのグローバル変数）で管理する小さな状態ストア。
+// 主な利用者は McpBrowser.tsx（/mcp ダイアログ）で、startMcpAuth() で認証を開始し、
+// subscribeMcpAuthSession() で変化を購読し、getMcpAuthSession() で現在状態を読む。
+// ES モジュールのトップレベル変数は 1 プロセスに 1 つだけなので、Java の static フィールドによるシングルトンに相当する。
+
+// 【補足】Pick<T, K> は型 T から指定したプロパティだけを抜き出す TypeScript のユーティリティ型。
+// テストで SessionMcpManager 全体をモックしなくて済むよう、必要なメソッドだけに依存している【推測】。
 type PresentationManager = Pick<
   SessionMcpManager,
   'getMcpServerPresentation'
@@ -57,20 +66,25 @@ function isHostIntegrated(
 // ─── Session state ──────────────────────────────────────────────────────────
 // セッションの状態
 
+// 【補足】判別可能なユニオン型（discriminated union）。state プロパティの値で形が決まり、
+// `if (s.state === 'error')` と書くとその分岐内では s.error が使えると型推論される（Java の sealed interface に近い）。
 export type McpAuthSessionState =
   | { state: 'idle' }
   | { state: 'running'; messages: string[]; startedAt: number }
   | { state: 'success'; finishedAt: number }
   | { state: 'error'; error: string; finishedAt: number };
 
+// 【補足】サーバー名 → 認証セッション状態。
 const sessions = new Map<string, McpAuthSessionState>();
 // Kept beyond task completion so a later reload/remove also retires terminal UI
 // state. The store owns the subscription, not the dialog (which can unmount).
 // 後の再読み込みや削除で完了後の表示状態も消去できるよう、タスクが完了しても購読を維持する。
 // 購読は、途中で閉じることがある画面に任せず、ストアが管理する。
 const lifecycles = new Map<string, { unsubscribe: () => void }>();
+// 【補足】状態変化を通知する購読者（主に McpBrowser の再描画用コールバック）。
 const listeners = new Set<() => void>();
 
+// 【補足】いずれかのセッションが変わったら全購読者に通知する（どのサーバーかは購読者側が読み直す）。
 function notify(): void {
   for (const listener of listeners) listener();
 }
@@ -79,6 +93,7 @@ export function getMcpAuthSession(serverName: string): McpAuthSessionState {
   return sessions.get(serverName) ?? { state: 'idle' };
 }
 
+// 【補足】購読を登録し、購読解除用の関数を返す（React の useEffect の後始末でそのまま呼べる形）。
 export function subscribeMcpAuthSession(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -86,6 +101,8 @@ export function subscribeMcpAuthSession(listener: () => void): () => void {
   };
 }
 
+// 【補足】サーバーの認証セッション表示状態と、認可無効化イベントの購読を破棄する。
+// 実行中の OAuth 自体は止めない（inFlight は finally でのみ解放される。下記参照）。
 export function clearMcpAuthSession(serverName: string): void {
   const lifecycle = lifecycles.get(serverName);
   lifecycles.delete(serverName);
@@ -116,6 +133,8 @@ export function isOAuthCapable(
   return false;
 }
 
+// 【補足】画面に出す認証情報の状態。authenticated=有効なトークンあり、expired=期限切れ、
+// unauthenticated=未取得または 401 で無効、not-configured=OAuth 対象外のサーバー。
 export type CredentialState =
   | 'authenticated'
   | 'expired'
@@ -137,6 +156,7 @@ export async function getMcpCredentialState(
     return 'not-configured';
   }
 
+  // 【補足】ホスト連携サーバーはトークンをこちらで保存しないため、401 記録の有無だけで判定する。
   if (isHostIntegrated(manager, serverConfig)) {
     return mcpServerRequiresOAuth.has(serverName)
       ? 'unauthenticated'
@@ -184,6 +204,13 @@ export async function startMcpAuth(
   config: Config,
 ): Promise<void> {
 
+  // 【補足】処理の流れ:
+  // 1. 二重実行防止（inFlight）と前回状態のクリア
+  // 2. lifecycle オブジェクトを作って登録。isCurrent() は「この実行が今も最新の登録か」を判定し、
+  //    途中で clear や再実行が起きたら古い実行の結果を画面状態に書き込まないためのガードになる
+  // 3. マネージャーが新方式の認可（prepareMcpAuthorization）に対応していればそちらを使う
+  // 4. 非対応（'unsupported'）なら従来の MCPOAuthProvider でブラウザー認証し、サーバーを再起動する
+  // 5. 成否を setSession で記録し、finally で inFlight を解放する
   if (inFlight.has(serverName)) return;
   inFlight.add(serverName);
   clearMcpAuthSession(serverName);
@@ -224,6 +251,9 @@ export async function startMcpAuth(
   };
 
   try {
+    // 【補足】新方式: マネージャーが認可の準備を行う。'unsupported' 以外のエラーは本物の失敗として外側の catch へ投げ直す。
+    // preparation.kind === 'action' のときは、同意確認 → ブラウザー起動 → 状態遷移の通知を伴う認可を実行する。
+    // それ以外（すでに認可済みなど）は認可操作なしでコンテキストの更新だけ行う。
     if (manager) {
       let preparation:
         | Awaited<ReturnType<typeof manager.prepareMcpAuthorization>>
@@ -272,6 +302,8 @@ export async function startMcpAuth(
       }
     }
 
+    // 【補足】従来方式: OAuth プロバイダーでブラウザーを開いて認可コードを受け取り、
+    // 取得したトークンをファイル/キーチェーンのトークンストアに保存する。
     const provider = new MCPOAuthProvider(
       MCPOAuthTokenStorage.forServer(serverName, serverConfig),
     );
@@ -338,6 +370,7 @@ export async function startMcpAuth(
 // ダイアログを最後に外したときに詳細を開いていたサーバー。
 // 同意の確認中は別の画面が表示されるため、McpBrowser は確認終了後にこの値を使って詳細画面を復元する。
 // ユーザーが Esc で詳細を閉じるか、ダイアログ全体を閉じたら消去する。
+// 【補足】モジュール変数に置くのは、McpBrowser がアンマウントされると React の state が消えるため。
 let preservedDetailServer: string | null = null;
 
 export function getPreservedDetailServer(): string | null {

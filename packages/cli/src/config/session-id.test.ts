@@ -11,6 +11,15 @@ import {
   parseCallerSuppliedSessionId,
 } from './session-id.js';
 
+// 【補足】このファイルの役割: セッション ID の検証・正規化（session-id.ts）の単体テスト。
+// 外部の呼び出し元（serve/ 配下の HTTP API など。例: serve/acp-http/dispatch.ts）から渡されるセッション ID は、
+// UUID（バージョン 1〜5、RFC バリアント）の形式だけを受け付ける。ID はファイルパスにも使われるため、
+// '../../' のようなパストラバーサルや、内部専用の '-agent-xxx' 付き ID を外部から指定されないようにする。
+// 一方、内部の Arena エージェント用 ID（UUID + '-agent-名前'）や旧形式の ID は、内部処理では有効なまま扱う。
+
+// 【補足】parseCallerSuppliedSessionId は結果を判別可能なユニオン型（kind: 'absent' | 'invalid' | 'valid'）で返す。
+// Java の例外や null の代わりに、呼び出し側が kind で分岐して「未指定」「不正」「正常」を区別できる。
+// 大文字の UUID は小文字に正規化され、同じセッションが別 ID と見なされるのを防ぐ。
 describe('parseCallerSuppliedSessionId', () => {
   it.each([
     '550e8400-e29b-11d4-a716-446655440000',
@@ -36,6 +45,8 @@ describe('parseCallerSuppliedSessionId', () => {
     expect(parseCallerSuppliedSessionId(null)).toEqual({ kind: 'absent' });
   });
 
+  // 【補足】拒否されるべき値: 文字列以外、nil UUID（全ゼロ、バージョン 0）、v6/v7 の UUID、
+  // バリアントが RFC でないもの（4 つ目のブロック先頭が c）、内部用の '-agent-' 付き、パストラバーサル付き。
   it.each([
     '',
     42,

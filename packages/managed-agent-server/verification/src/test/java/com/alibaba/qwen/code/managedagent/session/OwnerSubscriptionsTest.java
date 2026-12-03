@@ -21,6 +21,12 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: OwnerSubscriptions の単体テスト。OwnerSubscriptions は、イベント配送に使う
+// RocketMQ の LiteTopic（Session ごとの軽量トピック）について、「このノードの Harness が現在書き込んでいる
+// （＝所有している）Session だけを購読し、手放した Session は購読解除する」ことを定期 tick（reconcile）で保つ。
+// 所有の判定は Harness の接続一覧（キャッシュ）だけでなく、SQL（JdbcTransportConsumerStore.heldBy）で
+// 「今この Harness がジャーナルの書き手か」を確認して決める。
+// HarnessConnector・ストア・LitePushConsumer はすべて Mockito の mock。
 class OwnerSubscriptionsTest {
     private static final String WRITER = "harness-boot-1";
 
@@ -29,6 +35,7 @@ class OwnerSubscriptionsTest {
     private LitePushConsumer consumer;
     private OwnerSubscriptions owners;
 
+    // 【補足】既定ではこのノードの Harness の書き手 ID を WRITER とし、mock の consumer を OwnerSubscriptions に結び付ける。
     @BeforeEach
     void setUp() {
         harness = mock(HarnessConnector.class);
@@ -39,6 +46,8 @@ class OwnerSubscriptionsTest {
         owners.bind(com.alibaba.qwen.code.managedagent.adapters.event.RocketMqMessages.subscriptions(consumer));
     }
 
+    // 【補足】共有プール構成（ノード全体の書き手 ID が null）では、接続ごとに持つ書き手 ID（boot-a / boot-b）で
+    // それぞれ SQL を確認し、両方の Session を購読する。全体で 1 つの ID を前提にすると共有プールで誤判定するため。
     @Test
     void sharedPoolVerifiesEachAttachmentsOwnWriterInsteadOfOneGlobalIdentity() throws Exception {
         when(harness.writerIdentity()).thenReturn(null);
@@ -53,6 +62,8 @@ class OwnerSubscriptionsTest {
         verify(consumer).subscribeLite("second");
     }
 
+    // 【補足】差分購読の基本形: 新たに保持した "acquired" は購読、手放した "released" は解除、
+    // 引き続き保持している "held" には何もしない（無駄な再購読・解除をしない）。
     @Test
     void followsTheSessionsThisNodesHarnessWrites() throws Exception {
         when(consumer.getLiteTopicSet()).thenReturn(Set.of("held", "released"));
@@ -74,6 +85,8 @@ class OwnerSubscriptionsTest {
     // only SQL says whose Harness writes the journal now.
     // 接続情報はリースの失効や別ノードへの引き継ぎ後も残る。現在どの Harness がジャーナルを書いて
     // いるかを示すのは SQL 上の状態だけである。
+    // 【補足】"taken-over" は接続一覧には残っているが SQL 上は保持していない → 解除。
+    // 別テナントの "other-tenant" は SQL で保持が確認できる → 購読。テナントごとに heldBy を呼ぶことも確認している。
     @Test
     void anAttachmentSqlNoLongerShowsHeldHereIsUnsubscribed()
             throws Exception {
@@ -92,6 +105,7 @@ class OwnerSubscriptionsTest {
         verify(consumer).subscribeLite("other-tenant");
     }
 
+    // 【補足】Harness の書き手 ID が無いノードは何も保持していないとみなし、既存購読を解除する。SQL も読まない。
     @Test
     void aNodeWithoutAHarnessWriterHoldsNothing() throws Exception {
         when(harness.writerIdentity()).thenReturn(null);
@@ -112,6 +126,10 @@ class OwnerSubscriptionsTest {
     // 定期処理の2回の読み取りの間に、有効化が接続一覧へセッションを加え、購読を開始する。購読済み、
     // 保持中の順に読めば新たな保持と見なすだけで、再購読しても害はない。逆順では解放されたと誤認し、
     // 新しい所有者の購読を取り消してしまう。
+    // 【補足】mock の仕掛け: activatedYet フラグを「最初に読まれた方」が false→true に切り替える。
+    // 実装が「購読一覧 → 接続一覧」の順に読むと、購読一覧は空・接続一覧には s1 が見える＝新規保持として扱われ、
+    // 解除は起きない。逆順で読むと接続一覧は空・購読一覧に s1 が見える＝解放と誤認して unsubscribe してしまう。
+    // verify(never()).unsubscribeLite で、実装の読み取り順が正しいことを固定している。
     @Test
     void aSessionActivatedMidTickIsNeverTakenForReleased() throws Exception {
         AtomicBoolean activatedYet = new AtomicBoolean();
@@ -128,6 +146,8 @@ class OwnerSubscriptionsTest {
         verify(consumer, never()).unsubscribeLite(anyString());
     }
 
+    // 【補足】1 件の購読がクォータ超過などで拒否（ClientException）されても、tick は例外で中断せず、
+    // 他の処理（"released" の購読解除）は続行されることを確認する。
     @Test
     void aRefusedSubscriptionNeitherStopsTheTickNorEscapesIt()
             throws Exception {
@@ -144,6 +164,8 @@ class OwnerSubscriptionsTest {
         verify(consumer).unsubscribeLite("released");
     }
 
+    // 【補足】SQL が読めない（DB 停止）tick では、購読も解除も一切しない。誤って全購読を外すとイベントが届かなくなるため、
+    // 判断材料がないときは現状維持にする。
     @Test
     void aTickThatCannotReadTheHeldSetChangesNothing() throws Exception {
         when(consumer.getLiteTopicSet()).thenReturn(Set.of("s1"));
@@ -158,6 +180,7 @@ class OwnerSubscriptionsTest {
         verify(consumer, never()).subscribeLite(any());
     }
 
+    // 【補足】Session 有効化時の subscribe() は tick を待たず即座に購読し、既に購読済みなら二重に購読しない。
     @Test
     void anActivationSubscribesAtOnceAndOnlyOnce() throws Exception {
         when(consumer.getLiteTopicSet()).thenReturn(Set.of(), Set.of("s1"));
@@ -168,6 +191,7 @@ class OwnerSubscriptionsTest {
         verify(consumer).subscribeLite("s1");
     }
 
+    // 【補足】bind() で consumer が結び付けられる前は、reconcile も subscribe も何もしない（起動途中の安全策）。
     @Test
     void nothingRunsBeforeTheConsumerIsBound() throws Exception {
         OwnerSubscriptions unbound = new OwnerSubscriptions(harness, store);

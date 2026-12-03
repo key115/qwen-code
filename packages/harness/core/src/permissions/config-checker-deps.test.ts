@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: permissions/config-checker-deps.ts のテスト。
+// config-checker-deps.ts は、Config（巨大な設定/状態オブジェクト）を権限チェッカー群が必要とする依存（deps）に変換するアダプター。
+// ここでは次を検証する:
+//   - MCP ツールが「既知か」を、ツールレジストリではなく MCP マネージャーの遅延探索（lazy discovery）索引で答えること
+//   - 起動時に全ツールを登録する eager 方式の MCP ツールチェッカーの allow/ask/deny 判定と提案ルール
+//   - 検索ツールの作業ディレクトリ（CWD）がセッション/エージェント単位の上書きに従うこと
+//   - 中国語など Unicode を含む MCP サーバー名・ツール名でも、権限ルールが eager/lazy 両経路で同じく効くこと
+//   - Auto（LLM による自動判定）モードで、登録チェッカー経由と直接分類が同じエージェント単位の状態を共有すること
 import { describe, expect, it, vi } from 'vitest';
 import { PermissionManager } from './manager/permission-manager.js';
 import { LlmAutoJudge } from './permission-modes/auto/auto-judge.js';
@@ -30,7 +38,9 @@ import { createMcpCallToolChecker } from '../tools/tool-checkers/checkers/mcp-ca
 import { permissionRulesFromStartup } from './settings/startup-rules.js';
 import { settingsJsonToRules } from './settings/permissionsLoader.js';
 
-/** The minimum of Config the checker deps read. */
+/** The minimum of Config the checker deps read. （チェッカーの依存が読み取る Config の最小限の部分） */
+// 【補足】as unknown as Config は、型の合わない最小オブジェクトを Config として扱わせる二段キャスト（テスト用のスタブ）。
+// Partial<Config> の overrides で、テストごとに必要なメソッドだけ差し替える。
 function makeConfig(overrides: Partial<Config> = {}): Config {
   return {
     permission: { autoClassifier: new AutoClassifier() },
@@ -51,6 +61,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
   } as unknown as Config;
 }
 
+// 【補足】Default モード・作業ディレクトリ /repo の、ツール判定用コンテキスト（ToolCheckContext）を作るヘルパー。
 function contextFor(
   toolName: string,
   rules: PermissionRules,
@@ -71,6 +82,12 @@ describe('createCheckerDepsForConfig mcpCall.isKnownTool', () => {
     // answers "unknown" for every tool the dispatcher can dispatch. The
     // manager's lazy discovery index keeps existing regardless of registration,
     // and mirrors the view the dispatcher's execute reads.
+    //
+    // 日本語
+    // lazy（遅延）モードでは、ロック後に修飾名付きの MCP ツールの登録を解除するため、
+    // ディスパッチャー（mcp_call）が実行できるツールについても、レジストリは常に「不明」と答えてしまう。
+    // 一方 MCP マネージャーの遅延探索索引は登録の有無に関係なく存在し続け、
+    // ディスパッチャーの execute が参照するのと同じ情報を映している。
     const config = makeConfig({
       getMcpClientManager: (() => ({
         getLazyDiscoveredMcpToolByQualifiedName: vi.fn((name: string) =>
@@ -89,6 +106,7 @@ describe('createCheckerDepsForConfig mcpCall.isKnownTool', () => {
     expect(deps.mcpCall.isKnownTool('mcp__other__tool', ctx)).toBe(false);
   });
 
+  // 【補足】MCP クライアントマネージャーが無い（MCP 未設定）なら、どのツールも未知として false。
   it('answers false when no MCP client manager exists', () => {
     const deps = createCheckerDepsForConfig(makeConfig());
     const ctx = contextFor('mcp_call', { allow: {}, ask: {}, deny: {} });
@@ -96,6 +114,7 @@ describe('createCheckerDepsForConfig mcpCall.isKnownTool', () => {
   });
 });
 
+// 【補足】eager 方式（MCP ツールを個別ツールとして登録する方式）のチェッカー。FQN は完全修飾名（mcp__<サーバー>__<ツール>）。
 describe('createEagerMcpToolChecker', () => {
   const identity = { serverName: 'srv', toolName: 'tool' };
   const FQN = 'mcp__srv__tool';
@@ -105,6 +124,7 @@ describe('createEagerMcpToolChecker', () => {
     return checker.check({}, contextFor(FQN, rules));
   }
 
+  // 【補足】該当ルールが無ければ ask（ユーザー確認）になり、「このツールを許可」「このサーバー全体を許可（mcp__srv__*）」の 2 つのルール案を提示する。
   it('asks with this-tool and whole-server suggestions when no rule covers it', async () => {
     const result = await check({ allow: {}, ask: {}, deny: {} });
     expect(result.kind).toBe('ask');
@@ -116,6 +136,7 @@ describe('createEagerMcpToolChecker', () => {
     ).toEqual([FQN, 'mcp__srv__*']);
   });
 
+  // 【補足】サーバー単位のワイルドカード許可ルールで allow になる。
   it('honours a server-wildcard allow rule under the qualified name', async () => {
     const result = await check({
       allow: { session: ['mcp__srv__*'] },
@@ -125,6 +146,7 @@ describe('createEagerMcpToolChecker', () => {
     expect(result.kind).toBe('allow');
   });
 
+  // 【補足】サーバー全体の allow があっても、ツール単位の deny ルールが優先される。
   it('lets a tool-level deny rule settle before the MCP check', async () => {
     const result = await check({
       allow: { session: ['mcp__srv__*'] },
@@ -135,6 +157,8 @@ describe('createEagerMcpToolChecker', () => {
   });
 });
 
+// 【補足】検索ツール用の getSearchCwd が、runWithCwdOverride（非同期コンテキスト単位の CWD 上書き。サブエージェントの worktree 等で使う）
+// に従い、ネストした上書きの終了後は外側の値に戻ることを確認する。プロジェクトルート（getTargetDir）は動かさない。
 describe('search CWD dependency', () => {
   it('reads the session and agent CWD without moving the project root', () => {
     const config = makeConfig({
@@ -152,6 +176,9 @@ describe('search CWD dependency', () => {
   });
 });
 
+// 【補足】ASCII 名と中国語名の 2 種類の MCP サーバー名で同じテストを繰り返す（describe.each）。
+// ツール名も中国語（'文档格式转换_查询' = 文書形式変換_照会、'文档格式转换_提交' = 文書形式変換_送信）。
+// MCP 名の正規化（normalizeMcpSegment）で Unicode が変換されても、ルールの書き方によらず権限判定が一致することを確認する。
 describe.each(['cmapi00074846', '中文转换服务'])(
   'Unicode MCP permissions on %s',
   (serverName) => {
@@ -168,6 +195,7 @@ describe.each(['cmapi00074846', '中文转换服务'])(
       })) as never,
     });
 
+    // 【補足】同じ判定を 2 経路で行うヘルパー: eager はツール個別のチェッカー、lazy は mcp_call（名前指定で遅延呼び出し）のチェッカー。
     async function check(
       path: 'eager' | 'lazy',
       name: string,
@@ -186,6 +214,8 @@ describe.each(['cmapi00074846', '中文转换服务'])(
       );
     }
 
+    // 【補足】許可ルールの 4 つの書き方（サーバー設定の常時許可にツール名/完全修飾名、--allowed-tools 相当、settings.json の allow）の
+    // いずれでも、照会ツールだけが allow になり、送信ツールは ask のままであること。
     it.each(['eager', 'lazy'] as const)(
       '%s grants only the configured Chinese tool',
       async (path) => {
@@ -214,6 +244,7 @@ describe.each(['cmapi00074846', '中文转换服务'])(
       },
     );
 
+    // 【補足】サーバー全体の許可があっても、中国語ツール名の deny ルールが優先される。
     it.each(['eager', 'lazy'] as const)(
       '%s honours a Chinese deny over a server allow',
       async (path) => {
@@ -226,6 +257,8 @@ describe.each(['cmapi00074846', '中文转换服务'])(
       },
     );
 
+    // 【補足】ask 時に提案されるルール（ツール単位・正規化済みサーバー名のワイルドカード）が、そのまま使える形であること。
+    // 提案されたツールルールを実際に allowedTools に入れると allow になることまで確認する。
     it.each(['eager', 'lazy'] as const)(
       '%s suggests reusable tool and server rules',
       async (path) => {
@@ -257,7 +290,16 @@ describe.each(['cmapi00074846', '中文转换服务'])(
   },
 );
 
+// 【補足】Auto モード（LLM が操作の危険性を判定して自動で許可/拒否するモード）の統合テスト。
 describe('Permission Auto entry', () => {
+  // 【補足】常に「ブロック」と答える LLM 判定器（invoke モック）を使い、次を確認する:
+  //   1. check 経由（approve）でも、getAutoClassifier('child') による直接分類でも deny になり、
+  //      どちらも同じエージェント（child）の拒否カウンタを進める（同じ「エージェントビュー」を共有）。
+  //   2. 3 回目で連続拒否の上限（denial-tracking.ts の maxConsecutive=3）に達し、拒否ではなく ask に切り替わる
+  //      （keep_ask。自動拒否の無限ループを避け、人に判断を委ねる）。
+  //   3. LLM に渡した会話にそのエージェント固有のメッセージ（'child-only'）が含まれる。
+  //   4. 別エージェント（other）はカウンタが独立しているので、まだ deny になる。
+  // Classifier / Manager サブクラスは、設定ファイルを読まずに LLM 判定器を使わせるためのテスト用の差し替え。
   it('uses the same agent view for registered checkers and direct classification', async () => {
     class Classifier extends AutoClassifier {
       protected override readJevSettings() {

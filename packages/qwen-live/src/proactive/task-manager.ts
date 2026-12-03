@@ -6,9 +6,21 @@
  * Adapted to TypeScript from qwen-omni-realtime-agent; modified for Qwen Live.
  */
 
+// 【補足】このファイルの役割: Proactive（能動通知）タスクのメモリ上の台帳（ProactiveTaskManager）。
+// タスクは 2 種類: 知覚監視（perception_monitor。カメラ映像/マイク音声を監視し条件成立で通知、
+// または 'always' モードで実況）と、時刻リマインダー（time_reminder。N 秒後に通知）。
+// 役割: モデルのツール引数（unknown 型）の検証・正規化、作成/更新/取消/一覧、状態遷移の管理。
+// 実際の監視・タイマー実行はしない。それは scheduler.ts（ProactiveScheduler）が担当し、
+// new ProactiveTaskManager(undefined, onChange) で本クラスを保持して mutate()/beginDelivery() 等を呼ぶ。
+// 状態遷移: provisioning（起動中）→ running（監視/計時中）→ delivering（通知中・1 回限りのタスク）
+//   → completed。途中で cancelled / failed になりうる。この 3 つが終端状態（TERMINAL_STATUSES）。
+// generation（世代番号）は更新・取消のたびに増え、古い世代を前提にした非同期処理の書き込みを無効化する
+// （楽観的ロックのバージョン番号に相当）。
+
 import { randomUUID } from 'node:crypto';
 import type { ProactiveMonitorMode } from './monitor-protocol.js';
 
+// 【補足】タスクの状態。上記の状態遷移を参照。
 export type ProactiveTaskStatus =
   | 'provisioning'
   | 'running'
@@ -20,6 +32,8 @@ export type ProactiveTaskStatus =
 export type ProactiveTaskType = 'perception_monitor' | 'time_reminder';
 export type ProactiveModality = 'vision' | 'audio';
 
+// 【補足】全タスク共通の項目。triggerCount = 通知した回数、failureCount = 連続失敗回数、
+// lastSummary = 最後の通知内容、pendingDeliveryCount = 通知待ち/通知中の件数（scheduler が付与）。
 interface ProactiveTaskBase {
   taskId: string;
   title: string;
@@ -37,6 +51,8 @@ interface ProactiveTaskBase {
   pendingDeliveryCount?: number;
 }
 
+// 【補足】知覚監視タスク。taskDescription は監視条件（実況なら注目点）、interventionText は発火時の
+// 応答方針（実況なら実況スタイル）。同じフィールドをモードによって意味を変えて使っている点に注意。
 export interface PerceptionTask extends ProactiveTaskBase {
   taskType: 'perception_monitor';
   modalities: ProactiveModality[];
@@ -44,6 +60,8 @@ export interface PerceptionTask extends ProactiveTaskBase {
   interventionText: string;
 }
 
+// 【補足】時刻リマインダー。monitorMode は常に 'event'、repeat は常に false（リテラル型で固定）。
+// remainingSec は一覧表示用の残り秒数（scheduler が付与）。
 export interface TimerTask extends ProactiveTaskBase {
   taskType: 'time_reminder';
   monitorMode: 'event';
@@ -53,7 +71,12 @@ export interface TimerTask extends ProactiveTaskBase {
   remainingSec?: number;
 }
 
+// 【補足】判別可能なユニオン型（discriminated union）。taskType の値で分岐すると、TypeScript が
+// その分岐内では PerceptionTask / TimerTask のどちらかに自動で絞り込んでくれる（Java の sealed interface に近い）。
 export type ProactiveTask = PerceptionTask | TimerTask;
+
+// 【補足】以下の *Input 型はモデルのツール引数をそのまま受け取るため、全フィールドを unknown にしている。
+// 各メソッドが text()/positiveNumber()/modalities() で実行時に検証・変換する。
 
 export interface CreateMonitorInput {
   title: unknown;
@@ -76,6 +99,7 @@ export interface CreateTimerInput {
   reminderText: unknown;
 }
 
+// 【補足】操作対象タスクの選び方: 完全一致タイトル / 部分一致タイトル / 全件（all=true は取消のみ可）。
 export interface TaskSelector {
   targetTitle?: unknown;
   targetTitleContains?: unknown;
@@ -100,6 +124,7 @@ const TERMINAL_STATUSES = new Set<ProactiveTaskStatus>([
   'failed',
 ]);
 
+// 【補足】モデルが指定しうるモダリティ表記（英語・中国語の同義語）を 'vision' / 'audio' に正規化する表。
 const MODALITY_ALIASES = new Map<string, ProactiveModality>([
   ['vision', 'vision'],
   ['video', 'vision'],
@@ -122,6 +147,8 @@ const MODALITY_ALIASES = new Map<string, ProactiveModality>([
   ['语音', 'audio'],
 ]);
 
+// 【補足】空でない文字列であることを検証して trim した値を返す。違反時の英語メッセージは
+// tool-receipt.ts の classifyProactiveFailure() で 'validation_error' に分類される。
 function text(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.trim()) {
     throw new Error(`${field} must be a non-empty string.`);
@@ -136,6 +163,8 @@ function positiveNumber(value: unknown, field: string): number {
   return value;
 }
 
+// 【補足】モダリティ配列を検証・正規化する。小文字化し、空白/_/- を空白 1 つにそろえてから別名表を引き、
+// 重複を除いて返す。未知の値はエラー。
 function modalities(value: unknown): ProactiveModality[] {
   if (!Array.isArray(value) || value.length === 0) {
     throw new Error('modalities must be a non-empty array.');
@@ -158,6 +187,8 @@ function modalities(value: unknown): ProactiveModality[] {
   return result;
 }
 
+// 【補足】タスクのコピーを作る。外部に返す値や onChange に渡す値を内部状態と切り離し、
+// 呼び出し側の書き換えが台帳を壊さないようにする（防御的コピー）。配列 modalities も複製する。
 function copyTask<T extends ProactiveTask>(task: T): T {
   return {
     ...task,
@@ -167,14 +198,18 @@ function copyTask<T extends ProactiveTask>(task: T): T {
   } as T;
 }
 
+// 【補足】タスク台帳本体。tasks は taskId → タスク。終端状態のタスクも clear() まで残る。
 export class ProactiveTaskManager {
   private readonly tasks = new Map<string, ProactiveTask>();
 
+  // 【補足】第 1 引数は以前の「知覚タスクの同時実行上限」の名残で、現在は使われない（先頭 _ は未使用の慣習）。
+  // onChange はタスクが変わるたびにコピーを受け取るコールバック（scheduler.ts が状態変化の通知に使う）。
   constructor(
     _legacyMaxConcurrentPerceptionTasks?: number,
     private readonly onChange?: (task: ProactiveTask) => void,
   ) {}
 
+  // 【補足】条件監視タスク（event モード）を作成する。repeat は必須の boolean。
   createMonitor(input: CreateMonitorInput): PerceptionTask {
     if (typeof input.repeat !== 'boolean') {
       throw new Error('repeat must be a boolean.');
@@ -189,6 +224,7 @@ export class ProactiveTaskManager {
     });
   }
 
+  // 【補足】実況タスク（always モード）を作成する。実況は継続的なので repeat は常に true。
   createNarration(input: CreateNarrationInput): PerceptionTask {
     return this.createPerception({
       title: text(input.title, 'title'),
@@ -200,6 +236,7 @@ export class ProactiveTaskManager {
     });
   }
 
+  // 【補足】時刻リマインダーを作成する。状態は provisioning から始まり、scheduler がタイマーを設定して running にする。
   createTimer(input: CreateTimerInput): TimerTask {
     const now = Date.now();
     const title = text(input.title, 'title');
@@ -224,6 +261,11 @@ export class ProactiveTaskManager {
     return copyTask(task);
   }
 
+  // 【補足】タスクを更新する。手順:
+  // 1. セレクタで対象を 1 件に絞る（resolveOne）。起動中/通知中なら「ビジー」、終端状態なら更新不可。
+  // 2. セレクタ以外の変更項目が 1 つもなければエラー。
+  // 3. タスク種別/モードに合わない項目が指定されていればエラー（rejectPresent）、合う項目だけ反映する。
+  // 4. generation を増やし失敗情報をリセットして保存。scheduler は世代の変化を見て監視を作り直す【推測】。
   update(input: UpdateTaskInput): ProactiveTask {
     const existing = this.resolveOne(input);
     if (
@@ -316,6 +358,9 @@ export class ProactiveTaskManager {
     return copyTask(task);
   }
 
+  // 【補足】タスクを取り消す。all=true なら有効なタスクをすべて取消（タイトル指定との併用は不可）。
+  // それ以外はセレクタで 1 件に絞って取消する。すでに終端状態なら何もせずそのまま返す。
+  // 取り消したタスクのコピーの配列を返し、tool-receipt.ts の buildProactiveCancelReceipt() に渡される。
   cancel(selector: TaskSelector): ProactiveTask[] {
     if (selector.all === true) {
       if (
@@ -348,12 +393,14 @@ export class ProactiveTaskManager {
     return [copyTask(task)];
   }
 
+  // 【補足】終端状態でない（有効な）タスクの一覧。
   listActive(): ProactiveTask[] {
     return [...this.tasks.values()]
       .filter((task) => !TERMINAL_STATUSES.has(task.status))
       .map((task) => copyTask(task));
   }
 
+  // 【補足】ID 指定で取り消す（ツール経由ではなく内部処理用）。存在しなければ undefined。
   cancelById(taskId: string): ProactiveTask | undefined {
     const task = this.tasks.get(taskId);
     if (!task) return undefined;
@@ -371,6 +418,8 @@ export class ProactiveTaskManager {
     return task ? copyTask(task) : undefined;
   }
 
+  // 【補足】有効な知覚監視タスクだけを返す。filter のコールバックに型ガード `(task): task is PerceptionTask`
+  // を書くことで、結果の配列型が PerceptionTask[] に絞り込まれる。
   activePerceptionTasks(): PerceptionTask[] {
     return [...this.tasks.values()]
       .filter(
@@ -381,6 +430,10 @@ export class ProactiveTaskManager {
       .map((task) => copyTask(task));
   }
 
+  // 【補足】世代チェック付きの汎用更新。現在の世代が generation と一致するときだけ、コピーに mutation を
+  // 適用し、mutation が true を返したら保存して onChange を通知する。
+  // 例: 監視の非同期処理が終わる前にユーザーがタスクを更新/取消していたら世代がずれているので、
+  // 古い処理の結果は書き込まれず undefined が返る（競合状態の防止）。
   mutate(
     taskId: string,
     generation: number,
@@ -396,6 +449,8 @@ export class ProactiveTaskManager {
     return copyTask(next);
   }
 
+  // 【補足】通知の開始。running のときだけ有効。1 回限りのタスクは delivering に移り（通知完了待ち）、
+  // 繰り返しタスクは running のまま。発火回数を増やし、連続失敗数をリセットし、通知内容を記録する。
   beginDelivery(
     taskId: string,
     generation: number,
@@ -411,6 +466,7 @@ export class ProactiveTaskManager {
     });
   }
 
+  // 【補足】1 回限りタスクの通知完了。delivering → completed にする。scheduler.ts から呼ばれる。
   completeDelivery(
     taskId: string,
     generation: number,
@@ -422,6 +478,7 @@ export class ProactiveTaskManager {
     });
   }
 
+  // 【補足】タスクを失敗状態にする（終端状態なら何もしない）。エラー文は 300 文字に制限。
   fail(
     taskId: string,
     generation: number,
@@ -435,12 +492,14 @@ export class ProactiveTaskManager {
     });
   }
 
+  // 【補足】台帳を空にし、消す直前に有効だったタスクを返す（セッション終了時などに使う）。
   clear(): ProactiveTask[] {
     const active = this.listActive();
     this.tasks.clear();
     return active;
   }
 
+  // 【補足】知覚監視タスクの共通作成処理。タイトル重複を検査し、provisioning・世代 1 で登録する。
   private createPerception(input: {
     title: string;
     modalities: ProactiveModality[];
@@ -472,6 +531,10 @@ export class ProactiveTaskManager {
     return copyTask(task);
   }
 
+  // 【補足】セレクタから有効なタスクをちょうど 1 件選ぶ。
+  // - 完全一致と部分一致の同時指定、all の指定、どちらも未指定はエラー。
+  // - 大文字小文字を無視して照合し、0 件なら「該当なし」、2 件以上なら「曖昧」エラー。
+  // エラー文言は tool-receipt.ts の classifyProactiveFailure() で失敗コードに分類される。
   private resolveOne(selector: TaskSelector): ProactiveTask {
     const exact =
       selector.targetTitle === undefined
@@ -503,6 +566,8 @@ export class ProactiveTaskManager {
     return matches[0] as ProactiveTask;
   }
 
+  // 【補足】有効なタスク間でタイトルが重複しないことを保証する（大文字小文字は無視）。
+  // タイトルで対象を指定する設計なので、重複を許すと更新/取消の対象が曖昧になる。
   private assertUniqueTitle(title: string, excludeTaskId?: string): void {
     const normalized = title.toLocaleLowerCase();
     for (const task of this.tasks.values()) {
@@ -516,6 +581,8 @@ export class ProactiveTaskManager {
     }
   }
 
+  // 【補足】指定されてはいけない項目が入力にあればエラーにする。`field as keyof UpdateTaskInput` は
+  // 文字列を UpdateTaskInput のキー型として扱うための型アサーション（実行時の変換はない）。
   private rejectPresent(input: UpdateTaskInput, fields: string[]): void {
     const invalid = fields.filter(
       (field) => input[field as keyof UpdateTaskInput] !== undefined,
@@ -527,6 +594,7 @@ export class ProactiveTaskManager {
     }
   }
 
+  // 【補足】タスク ID を生成する。例: task_3f2a9c... （UUID からハイフンを除いた先頭 16 文字）。
   private newTaskId(): string {
     return `task_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
   }

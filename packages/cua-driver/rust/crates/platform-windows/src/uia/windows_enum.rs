@@ -33,6 +33,16 @@
 // 新しいローカル束縛で隠してしまい、パターン照合を壊す。overlay.rs の12行目と同じ事情。
 #![allow(non_upper_case_globals)]
 
+// 【補足】このファイルの役割（上の //! 説明の要約と、実装上の要点）:
+// UIA を使う 3 種類の処理をまとめている。
+// - enumerate_top_level_windows: トップレベルウィンドウ列挙（win32/windows.rs の一覧取得から呼ばれ、EnumWindows の結果と統合される）。
+// - try_invoke_in_window_at_point: 座標クリックを UIA Invoke で行う経路（tools/impl_.rs の click 実装から呼ばれる）。
+// - try_invoke_accelerator_in_window: ショートカットキーを UIA で実行する経路（tools/impl_.rs のキー入力実装から呼ばれる）。
+// - probe_desktop_availability: `cua-driver doctor` の診断（diagnostics.rs）から呼ばれる。
+// どれも UIA プロバイダー（対象アプリ側）が固まると呼び出しが戻らなくなるため、
+// 「別スレッドで実行し、時間切れなら諦める。ただし同時に走らせるのは 1 本だけ」という
+// UiaSingleFlight の仕組みを必ず通す。これがないと、固まったアプリ 1 つでツール全体が止まったり、
+// 戻らないスレッドが際限なく増えたりする。
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
@@ -81,8 +91,14 @@ const DESKTOP_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// 部分ツリーの走査には、従来の対話操作向けの制限時間を使う。
 const SUBTREE_OP_TIMEOUT: Duration = Duration::from_secs(4);
+// 【補足】タイムアウトしたプロバイダー呼び出しが後で戻ってきても、すぐには次の呼び出しを許さず
+// 30 秒待つ（回復直後にまた固まるのを繰り返さないため）。
 const UIA_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
+// 【補足】UIA 呼び出しを時間制限付きで実行したときの失敗の種類。
+// - Timeout: 制限時間内に結果が返らなかった（ワーカーはまだ動いている可能性がある）。
+// - Busy: 前の呼び出しが実行中、または回復待ち（クールダウン）中で、今回は実行しなかった。
+// - Unavailable: スレッドを起動できない、または結果を返さずに終了した。
 enum UiaDeadlineError {
     Timeout,
     Busy,
@@ -117,6 +133,15 @@ impl UiaSingleFlight {
         }
     }
 
+    // 【補足】f を専用スレッドで実行し、timeout まで結果を待つ。手順:
+    // 1. クールダウン中、または他の呼び出しが実行中（in_flight=true）なら即 Busy。
+    //    compare_exchange は「false なら true にする」を原子的（atomic）に行い、同時実行を 1 本に絞る。
+    // 2. スレッドを起動し、InFlightGuard を持たせて f を実行。結果は mpsc チャネル（スレッド間のキュー）で返す。
+    // 3. recv_timeout で待つ。時間切れなら cancelled フラグを立てて Timeout を返す。
+    //    ワーカーは止められないので動き続けるが、f 側は cancelled を見て副作用（クリック等）を控える。
+    // 4. in_flight の解除はワーカー終了時（InFlightGuard の Drop）に行われる。呼び出し元が先に諦めても、
+    //    ワーカーが戻るまでは次の呼び出しが始まらない。
+    // ジェネリクス境界 `T: Send + 'static` は「別スレッドに渡せて、借用を含まない型」を要求する。
     fn run<T, F>(
         self: &Arc<Self>,
         stage: &'static str,
@@ -182,6 +207,8 @@ impl UiaSingleFlight {
     }
 }
 
+// 【補足】ワーカースレッドが終わる（f が戻る、またはパニックする）と Drop が走り、実行枠を解放する。
+// タイムアウト扱いされていた場合は、解放と同時にクールダウン期限を設定する。
 struct InFlightGuard {
     gate: Arc<UiaSingleFlight>,
     cancelled: Arc<AtomicBool>,
@@ -204,6 +231,8 @@ impl Drop for InFlightGuard {
     }
 }
 
+// 【補足】プロセス全体で 1 つだけのゲート。OnceLock は初回アクセス時に一度だけ初期化される
+// グローバル変数（Java の static final の遅延初期化に近い）。
 fn uia_single_flight() -> &'static Arc<UiaSingleFlight> {
     static GATE: OnceLock<Arc<UiaSingleFlight>> = OnceLock::new();
     GATE.get_or_init(|| {
@@ -220,6 +249,7 @@ fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+// 【補足】キャンセルフラグを使わない処理向けの簡易版。読み取りだけの処理（列挙・診断）で使う。
 fn run_uia_with_deadline<T, F>(
     stage: &'static str,
     timeout: Duration,
@@ -233,6 +263,8 @@ where
     run_uia_with_deadline_cancelable(stage, timeout, fallback, |_| f())
 }
 
+// 【補足】キャンセルフラグを受け取る版。クリックやショートカット実行のように副作用がある処理は、
+// 実際に操作する直前にフラグを確認し、時間切れ後に遅れて入力が届くのを防ぐ。
 fn run_uia_with_deadline_cancelable<T, F>(
     stage: &'static str,
     timeout: Duration,
@@ -246,6 +278,8 @@ where
     uia_single_flight().run(stage, timeout, fallback, f)
 }
 
+// 【補足】RAII（スコープを抜けると自動で後片付け）で COM の初期化/終了を対にする。
+// このスレッドで新たに初期化できたときだけ（hr.is_ok()）、Drop で CoUninitialize する。
 struct ComInit {
     needs_uninit: bool,
 }
@@ -317,6 +351,8 @@ pub fn enumerate_top_level_windows() -> Vec<WindowInfo> {
     }
 }
 
+// 【補足】実際の列挙処理（ワーカースレッド内で実行される）。ルート要素の直下の子
+// （TreeScope_Children）を全件取得し、1 件ずつ WindowInfo に変換する。
 fn enumerate_top_level_windows_unbounded() -> Vec<WindowInfo> {
     // Keep this first so COM interfaces drop before CoUninitialize.
     // CoUninitialize の前に UIA インターフェースが解放されるよう、これを先に宣言する。
@@ -392,6 +428,8 @@ pub(crate) fn probe_desktop_availability() -> Result<(), String> {
     }
 }
 
+// 【補足】列挙と同じ API 呼び出し（ルート取得 → 条件作成 → 子の FindAll）だけを行い、結果は捨てる。
+// UIA が応答するかどうかの確認が目的。
 fn probe_desktop_availability_unbounded() -> Result<(), String> {
     // Declared first so UIA interfaces are released before COM is uninitialized.
     // COM の終了前に UIA インターフェースを解放できるよう、先頭で宣言する。
@@ -519,6 +557,8 @@ fn is_coord_independent_action(elem: &IUIAutomationElement) -> bool {
     )
 }
 
+// 【補足】GetCurrentPattern の結果を「パターンあり/なし/UIA 自体が使えない」の 3 つに分類する。
+// 未対応を示すエラーコードは Ok(false)、それ以外の想定外エラーは Unavailable として処理を打ち切る。
 fn point_pattern_available<T>(
     result: windows::core::Result<T>,
 ) -> Result<bool, PointInvokeOutcome> {
@@ -540,6 +580,14 @@ fn point_pattern_available<T>(
     }
 }
 
+// 【補足】座標 Invoke の結果。
+// - Invoked: 操作が成功した。
+// - Miss: 座標に該当する要素がない（呼び出し元は PostMessage 等の別経路へ進んでよい）。
+// - Busy / Timeout: 実行できなかった、または時間切れ。
+// - Unavailable: UIA が使えない（入力は送っていない）。
+// - Unconfirmed: 入力を送ったかもしれないが成否が不明。
+// tools/impl_.rs では Miss と Unavailable のときだけ別経路で再試行し、それ以外は二重クリックを
+// 避けるためエラー（uia_input_unconfirmed）を返す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PointInvokeOutcome {
     Invoked,
@@ -551,6 +599,8 @@ pub(crate) enum PointInvokeOutcome {
 }
 
 impl PointInvokeOutcome {
+    // 【補足】ワーカーが結果を返さずに終わった（Unavailable）場合は、入力が送られていないと証明できないので
+    // Unconfirmed に変換する（安全側に倒す）。
     fn from_worker(result: Result<Self, UiaDeadlineError>) -> Self {
         match result {
             Ok(outcome) => outcome,
@@ -561,6 +611,10 @@ impl PointInvokeOutcome {
     }
 }
 
+// 【補足】【注意: 実装との差異】この関数の説明（「hwnd をルートとする UIA 部分ツリー内で…」の部分）は、
+// 上の is_coord_independent_action の doc コメントの前半に置かれている。2 つの doc コメントが
+// 1 つにつながっているため、前半がこの関数、後半（「Returns `true` when ...」以降）が is_coord_independent_action の説明。
+// この関数自体は、時間制限（SUBTREE_OP_TIMEOUT）付きのワーカーで _unbounded 版を実行するだけ。
 pub(crate) fn try_invoke_in_window_at_point(hwnd: isize, sx: i32, sy: i32) -> PointInvokeOutcome {
     PointInvokeOutcome::from_worker(run_uia_with_deadline_cancelable(
         "window hit-test invoke",
@@ -613,6 +667,11 @@ fn try_invoke_in_window_at_point_unbounded(
             Ok(n) => n,
             Err(_) => return Unavailable,
         };
+        // 【補足】部分ツリーの全要素を走査し、次の条件をすべて満たす中で面積が最小の要素を選ぶ:
+        // 1. 境界矩形が (sx, sy) を含む。
+        // 2. InvokePattern か ExpandCollapsePattern を持つ。
+        // 3. 位置に依存しない主操作を持つコントロール種別（ボタン等）である。
+        // 途中で UIA エラーが出たら、誤った要素を押さないよう Unavailable で打ち切る。
         let mut best: Option<(IUIAutomationElement, i64)> = None;
         for i in 0..n {
             let elem = match arr.GetElement(i) {
@@ -692,6 +751,9 @@ fn try_invoke_in_window_at_point_unbounded(
                 return Miss;
             }
         };
+        // 【補足】時間切れで呼び出し元が既に諦めていたら、ここで操作をやめる。
+        // 遅れて操作すると、呼び出し元の別経路（PostMessage）と合わせて二重クリックになるため。
+        // 以降も、実際の操作の直前ごとに同じ確認を繰り返している。
         if cancelled.load(Ordering::Acquire) {
             tracing::debug!(target: "click", "UIA hit-test invoke cancelled before activation");
             return Timeout;
@@ -789,6 +851,7 @@ pub fn try_invoke_accelerator_in_window(hwnd: isize, combo: &str) -> anyhow::Res
     .map_err(accelerator_deadline_error)?
 }
 
+// 【補足】UiaDeadlineError を、原因が分かるエラーメッセージに変換する。
 fn accelerator_deadline_error(error: UiaDeadlineError) -> anyhow::Error {
     match error {
         UiaDeadlineError::Timeout => anyhow::anyhow!(
@@ -804,6 +867,12 @@ fn accelerator_deadline_error(error: UiaDeadlineError) -> anyhow::Error {
     }
 }
 
+// 【補足】ショートカット実行の本体。手順:
+// 1. 指定の combo を正規化（例: "Control+S" → "ctrl+s"）。
+// 2. ウィンドウの部分ツリーを全件取得し、各要素の AcceleratorKey（なければ名前中の "(Ctrl+B)"）を正規化して比較。
+// 3. 一致した要素に Invoke → Toggle の順で操作を試す。成功すれば (true, 走査件数) を返す。
+// 4. 一致したが操作できなかった場合はその理由をエラーにする。一致なしなら (false, 走査件数)。
+//    false の場合、呼び出し元は通常のキーボードメッセージ送信に進む【推測】。
 fn try_invoke_accelerator_in_window_unbounded(
     hwnd: isize,
     combo: &str,
@@ -920,6 +989,9 @@ fn try_invoke_accelerator_in_window_unbounded(
     }
 }
 
+// 【補足】UIA プロパティ値（VARIANT 型）を文字列として読む。vt == 8 は VT_BSTR（COM の文字列型）を表す。
+// BSTR の所有権は variant 側にあるので、from_raw で包んだ後 mem::forget して二重解放を防ぐ。
+// 空文字列は「値なし」として None を返す。
 fn read_current_bstr(
     element: &IUIAutomationElement,
     property_id: UIA_PROPERTY_ID,
@@ -942,6 +1014,10 @@ fn read_current_bstr(
     }
 }
 
+// 【補足】ショートカット文字列を比較用の正規形に変換する。
+// 例: "Shift+Control+S" → "ctrl+shift+s"、"Ctrl + PgDn" → "ctrl+pagedown"。
+// 修飾キーは ctrl → shift → alt → win の順に並べ、重複を除き、その後に通常キーを続ける。
+// 通常キーが 1 つもなければ None（修飾キーだけのショートカットは無効）。
 fn canonical_accelerator(value: &str) -> Option<String> {
     let mut modifiers: Vec<String> = Vec::new();
     let mut keys: Vec<String> = Vec::new();
@@ -968,6 +1044,8 @@ fn canonical_accelerator(value: &str) -> Option<String> {
     Some(modifiers.join("+"))
 }
 
+// 【補足】キー名 1 つを正規化する（小文字化、空白・ハイフン除去、別名の統一）。
+// "+" で分割した結果が " " だけの場合はスペースキーとみなす。
 fn canonical_accelerator_token(value: &str) -> String {
     if value == " " {
         return "space".to_owned();
@@ -1220,10 +1298,13 @@ unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<Wi
     })
 }
 
+// 【補足】幅と高さが正の矩形か。最小化中のウィンドウ等では無効な矩形が返ることがある。
 fn rect_is_valid(rect: RECT) -> bool {
     rect.right > rect.left && rect.bottom > rect.top
 }
 
+// 【補足】DWM の「クローク（cloaked）」状態か。別の仮想デスクトップにあるウィンドウや、UWP の待機中ウィンドウは、
+// 表示状態でも実際には画面に描画されていない。取得に失敗した場合も、安全側に倒して「隠れている」とみなす。
 fn window_is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     unsafe {
@@ -1238,6 +1319,9 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
     }
 }
 
+// 【補足】使う矩形を選ぶ純粋関数（テストしやすいように分離されている）。
+// prefer_win32=true なら Win32 の値だけを使い、無効なら None（fail closed）。
+// それ以外は DWM の値を優先し、無効なら Win32 の値にフォールバックする。
 fn select_window_rect(
     prefer_win32: bool,
     dwm_rect: Option<RECT>,
@@ -1301,6 +1385,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use windows::Win32::Foundation::RECT;
 
+    // 【補足】テスト共通の有効な矩形（1200×800）。
     fn rect() -> RECT {
         RECT {
             left: 200,
@@ -1311,12 +1396,14 @@ mod tests {
     }
 
     #[test]
+    // 【補足】UIA の座標が無効（prefer_win32=true）なら Win32 の矩形が採用されることを検証する。
     fn invalid_uia_bounds_prefer_the_reported_win32_rect() {
         let win32 = rect();
         assert_eq!(select_window_rect(true, None, Some(win32)), Some(win32));
     }
 
     #[test]
+    // 【補足】通常は DWM の矩形（影を含まない）が Win32 の矩形より優先されることを検証する。
     fn normal_windows_keep_valid_dwm_geometry() {
         let dwm = rect();
         let mut win32 = dwm;
@@ -1325,6 +1412,7 @@ mod tests {
     }
 
     #[test]
+    // 【補足】ワーカーが結果なしで終わった場合は Unconfirmed になり、呼び出し元が再クリックしないことを保証する。
     fn a_worker_without_a_result_cannot_prove_input_was_not_sent() {
         assert_eq!(
             PointInvokeOutcome::from_worker(Err(UiaDeadlineError::Unavailable)),
@@ -1333,6 +1421,7 @@ mod tests {
     }
 
     #[test]
+    // 【補足】タイムアウト/混雑/利用不可がそれぞれ区別できるメッセージになることを検証する。
     fn accelerator_deadline_errors_preserve_the_failure_class() {
         assert!(accelerator_deadline_error(UiaDeadlineError::Timeout)
             .to_string()
@@ -1346,6 +1435,7 @@ mod tests {
     }
 
     #[test]
+    // 【補足】DWM の矩形が空なら Win32 に進み、Win32 優先時に Win32 の矩形が空なら None になる（DWM には戻らない）ことを検証する。
     fn invalid_dwm_geometry_falls_through_and_invalid_win32_fails_closed() {
         let empty = RECT::default();
         let win32 = rect();
@@ -1357,6 +1447,11 @@ mod tests {
     }
 
     #[test]
+    // 【補足】固まったプロバイダーを、チャネルで止めたワーカーで模擬し、UiaSingleFlight の挙動を検証する:
+    // 1. 最初の呼び出しは 20ms で Timeout になり、呼び出し元はすぐに戻る。
+    // 2. ワーカーが止まっている間の 100 回の再試行はすべて Busy で即座に失敗し、新しいスレッドは起動しない（starts=1）。
+    // 3. ワーカーを解放すると in_flight が解除されるが、cancelled を見て副作用は起きない（side_effects=0）。
+    // 4. クールダウン中は Busy、クールダウン後は正常に実行できる（Ok(42)）。同時実行数は常に 1。
     fn wedged_provider_has_bounded_worker_growth_and_recovers() {
         let gate = Arc::new(UiaSingleFlight::new(40));
         let (started_tx, started_rx) = mpsc::channel();

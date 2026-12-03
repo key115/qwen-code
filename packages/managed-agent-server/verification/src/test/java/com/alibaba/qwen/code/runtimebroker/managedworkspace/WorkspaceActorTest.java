@@ -8,7 +8,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: WorkspaceActor（認証済みの操作者を表す値オブジェクト: テナント ID ＋ actor ID）の単体テスト。
+// 値の検証（長さ・使用可能な文字・末尾空白）と、equals/hashCode が全フィールドを大文字小文字まで区別して比較することを確認する。
+// actor ID は DB の VARCHAR(36) 列に保存されるため、DB に入らない値はここで先に拒否する。
 class WorkspaceActorTest {
+    // 【補足】ゲッターが渡した値をそのまま返すこと、equals/hashCode の振る舞いを確認する。
+    // copy() で別インスタンスの文字列を作り、== ではなく equals で比較していることも確かめる。
+    // テナント違い・actor 違い・大文字小文字違いは別人、末尾空白付きの actor は拒否される。
     @Test
     void keepsTheAuthenticatedIdentity() {
         WorkspaceActor actor = new WorkspaceActor("tenant-a", "alice@example.com");
@@ -67,6 +73,7 @@ class WorkspaceActorTest {
                 () -> new WorkspaceActor("tenant-a", "x".repeat(36) + " "));
     }
 
+    // 【補足】テナント ID が null・空・"/" や空白を含む・37 文字以上の場合に拒否することを確認する。
     @Test
     void rejectsAnInvalidTenant() {
         for (String tenantId : new String[] {null, "", "tenant/a", "tenant a",
@@ -77,6 +84,8 @@ class WorkspaceActorTest {
         }
     }
 
+    // 【補足】actor ID が null・空・改行や C1 制御文字（\u009b）を含む・不正なサロゲートを含む場合に拒否することを確認する。
+    // 制御文字はログ偽装の原因になり、不正なサロゲートは UTF-8 で正しく保存できないため。
     @Test
     void rejectsAnInvalidActorId() {
         for (String actorId : new String[] {null, "", "alice\n", "alice\u009b",

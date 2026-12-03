@@ -11,6 +11,10 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { canonicalizeTranscriptPath } from './paths.js';
 
+// 【補足】このファイルの役割: paths.ts の canonicalizeTranscriptPath（transcript ファイルパスの正規化）の単体テスト。
+// WriterCoordinator（append-coordinator.ts）は正規化したパスをキーにして「1 ファイル = 1 書き込みチャネル」を保証している。
+// シンボリックリンク経由の別名パスが別キーになると、同じファイルに 2 つのチャネルから無秩序に追記されてしまう。
+// まだ存在しないファイル（nested/ ディレクトリも未作成）でも、存在する上位ディレクトリまで実体パス（realpath）に解決して同じキーにできることを確認する。
 const tempDirs: string[] = [];
 
 afterEach(async () => {

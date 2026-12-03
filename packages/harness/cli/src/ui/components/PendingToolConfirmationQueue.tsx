@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: AI がツール（シェル実行・ファイル編集・MCP ツールなど）を呼ぼうとして
+// ユーザーの承認待ち（AwaitingApproval）になったとき、その承認ダイアログを画面下部に表示する。
+// - 呼び出し元: components/MainControls.tsx の PendingToolConfirmationQueueFromContext。
+// - 実際の承認/拒否ボタン部分は messages/ToolConfirmationMessage.tsx が担当し、ここは
+//   「どのツール呼び出しを確認するか」の選択と、ツール名・ファイル・コマンドなどの見出し表示を行う。
+// - 承認待ちが複数あるときは 1 件ずつ表示し、タイトルに「(2 of 3)」のような位置を付ける。
 import type React from 'react';
 import { useCallback, useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
@@ -41,6 +47,12 @@ interface PendingToolConfirmationQueueProps {
   pendingHistoryItems: HistoryItemWithoutId[];
 }
 
+// 【補足】保留中の履歴項目から「次に確認すべきツール呼び出し」を選ぶ純粋関数（テストしやすいよう export）。
+// 手順:
+//   1. 履歴内のすべてのツール呼び出しを取り出す
+//   2. 状態が AwaitingApproval のものだけに絞る（なければ null = ダイアログ非表示）
+//   3. correlationId を持つもの（権限キュー経由で相関付けされた呼び出し）を優先し、なければ先頭を選ぶ
+//   4. 全体の中での位置（1 始まり）と総数を返す。タイトルの「(index of total)」に使われる
 export function getPendingToolConfirmationState(
   pendingHistoryItems: HistoryItemWithoutId[],
 ): PendingToolConfirmationState | null {
@@ -86,6 +98,9 @@ export const PendingToolConfirmationQueue: React.FC<
     if (confirmingTool) setDismissedId(confirmingTool.tool.callId);
   }, [confirmingTool]);
 
+  // 【補足】以下は ToolActionsProvider に渡す「展開/折りたたみ」状態。callId の集合（Set）で管理し、
+  // 更新時は新しい Set を作って setState する（React は参照が変わらないと再描画しないため）。
+  // toggleAllExpansion は、全部展開済みなら全部畳み、そうでなければ全部展開する。
   const [expandedSet, setExpandedSet] = useState<Set<string>>(new Set());
   const isExpanded = useCallback(
     (callId: string) => expandedSet.has(callId),
@@ -125,6 +140,8 @@ export const PendingToolConfirmationQueue: React.FC<
 
   const { tool, index, total } = confirmingTool;
   const details: SerializableConfirmationDetails = confirmationDetails;
+  // 【補足】独自 UI を持つ確認種別（isOwnUITool が true）は、共通の枠（BaseTabDialog）や見出しを付けず
+  // ToolConfirmationMessage にそのまま描画を任せる。それ以外は下の共通レイアウトで包む。
   const isOwnUI = isOwnUITool(details.type);
 
   if (isOwnUI) {
@@ -163,6 +180,9 @@ export const PendingToolConfirmationQueue: React.FC<
     title = `${title} (${index} of ${total})`;
   }
 
+  // 【補足】枠線の左右 2 文字分を差し引いた内側の幅。
+  // 以下の JSX では確認種別（details.type）ごとに見出しを出し分ける:
+  // edit/file_read → ファイルパス、exec → 実行コマンド、mcp → サーバー名とツール名、info → 依頼内容（先頭 80 文字）。
   const contentWidth = mainAreaWidth - 2;
 
   return (

@@ -29,12 +29,22 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: 複数の Hosted Harness インスタンスをプール（pool）として運用する際の
+// HostedHarnessClient の機能を検証するテスト。具体的には:
+//   - セッションをどのインスタンスに配置したか（HostedHarnessPlacement: instanceId・bootId・epoch）の送信
+//   - インスタンス状態の取得と drain（新規受付を止めて退避させる操作）
+//   - セッション所有権の解放（release）応答の整合性チェック
+//   - 明示的な TLS 設定（相互 TLS 認証 + ホスト名検証）
+// 偽サーバーは JDK 標準の HttpServer / HttpsServer をテスト内で直接立てる。
 class HostedHarnessPoolClientTest {
+    // 【補足】偽サーバーの起動 ID（bootId）・セッション ID・操作 ID・機能 digest。テストごとではなくクラスで共通。
     private static final String BOOT = UUID.randomUUID().toString();
     private static final String SESSION = UUID.randomUUID().toString();
     private static final String OPERATION = UUID.randomUUID().toString();
     private static final String DIGEST = "sha256:" + "a".repeat(64);
 
+    // 【補足】配置情報 harnessPlacement が create 要求と全 load コピーで保持されること、指定しなければ
+    // キー自体を出さない（プール非対応の旧来要求の形を変えない）こと、epoch 0 は不正として拒否されることを検証する。
     @Test
     void placementSurvivesEveryLoadCopyWithoutChangingLegacyRequests() {
         var placement = new HostedHarnessPlacement("instance-a", BOOT, 7);
@@ -48,6 +58,10 @@ class HostedHarnessPoolClientTest {
         assertThrows(IllegalArgumentException.class, () -> new HostedHarnessPlacement("instance", BOOT, 0));
     }
 
+    // 【補足】インスタンス単位の操作（状態取得 readInstance、drainInstance）を検証する。drain 要求には
+    // X-Qwen-Harness-Boot-Id ヘッダーと本文の expectedBootId で「接続時に確認した起動 ID」を付ける。
+    // これにより、サーバーが再起動して別物になっていたら誤って drain しないようにできる。
+    // 偽サーバーには /session を用意していないので、これらの操作がセッション取得を伴わないことも確かめられる。
     @Test
     void instanceAndDrainUsePinnedBootAndDoNotAcquireSessions() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -70,6 +84,11 @@ class HostedHarnessPoolClientTest {
         }
     }
 
+    // 【補足】所有権解放 releaseOwnership の応答検証:
+    //   1. 要求した epoch(7) と一致し、ハッシュが正しい形式なら RELEASED を返す
+    //   2. 応答の epoch が違う(8) → 結果を信用できないので MutationOutcomeUnknownException
+    //   3. committedPrefixHash が 64 桁 hex でない → 同じく MutationOutcomeUnknownException
+    // 「成功したかどうか分からない」状態を明示的な例外にすることで、呼び出し側が安全側（再確認）に倒せる。
     @Test
     void releaseChecksItsEpochAndCommittedPrefix() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -89,6 +108,13 @@ class HostedHarnessPoolClientTest {
         }
     }
 
+    // 【補足】明示的に渡した SSLContext での TLS 接続を検証する。手順:
+    //   1. JDK 付属の keytool で 127.0.0.1 用（SAN=IP:127.0.0.1）の自己署名証明書を PKCS12 で生成
+    //   2. その証明書を鍵・信頼の両方に使う identity と、信頼だけの trustOnly の SSLContext を作る
+    //   3. クライアント証明書必須（setNeedClientAuth）の HttpsServer を起動
+    //   4. identity なら接続成功、trustOnly（クライアント証明書無し）なら失敗、
+    //      "localhost" で接続すると証明書の SAN と一致せずホスト名検証で失敗することを確認
+    // カスタム SSLContext を渡してもホスト名検証が無効化されないこと（中間者攻撃対策）が重要な点。
     @Test
     void explicitTlsContextAuthenticatesPeerAndKeepsHostnameVerification(@TempDir Path directory) throws Exception {
         Path storeFile = directory.resolve("identity.p12");
@@ -135,6 +161,9 @@ class HostedHarnessPoolClientTest {
         }
     }
 
+    // 【補足】以下はテスト用ヘルパー。builder() は短いタイムアウトでハートビート無効（Duration.ZERO）の
+    // クライアントビルダーを返す。capabilities() / instance() / release() は偽サーバーが返す JSON 文字列を作り、
+    // send() はそれを Boot-Id ヘッダー付きで返送する（drain だけは 202 Accepted を返す）。
     private static HostedHarnessClient.Builder builder(URI uri) {
         return HostedHarnessClient.builder().baseUri(uri).bearerToken("test-token").capabilityDigest(DIGEST)
                 .connectTimeout(Duration.ofSeconds(2)).requestTimeout(Duration.ofSeconds(3)).heartbeatInterval(Duration.ZERO);

@@ -23,6 +23,16 @@ use crate::window_change_detector::WindowChangeDetector;
 
 use super::ToolState;
 
+// 【補足】このファイルの役割: MCP ツール `press_key`（単一キーの押下・解放。修飾キー併用可）の macOS 実装。
+// 送り方（delivery_mode）は click / type_text / hotkey と共通の段階（ladder）に従う:
+//   - background（既定）: ウィンドウを前面に出さず、対象プロセス（pid）宛てにキーイベントを投稿する
+//   - foreground: 対象ウィンドウを一時的に最前面にして本物の HID キー入力を送り、元の前面アプリに戻す
+//   - scope=desktop（pid/window_id なし）: 現在の最前面アプリへ HID で送る
+// キーが「効いた」かは、送信前後で同じ AX 要素の値/選択状態が変わったか（AX オラクル）でのみ確定させる。
+// 変化を確認できなければ失敗ではなく effect=unverifiable として返す。
+// 登録元: tools/mod.rs。関連: tools/mod.rs の gate_background_window_action / focus_by_pixel、
+// input/keyboard.rs（キーイベント生成）、input/skylight.rs（バックグラウンド/前面の配送）。
+
 pub struct PressKeyTool {
     state: Arc<ToolState>,
 }
@@ -35,12 +45,16 @@ impl PressKeyTool {
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+// 【補足】キー送信前後に比較する AX 要素の状態。value=AXValue（テキスト欄の内容など）、
+// selected=AXSelected（チェック・選択状態）。どちらかが変われば「キーが効いた」と判断する。
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AxKeyState {
     value: Option<String>,
     selected: Option<bool>,
 }
 
+// 【補足】送信結果の 3 分類。Confirmed=AX で変化を確認 / Unverifiable=送信は試みたが効果を確認できない /
+// Failed=送信自体に失敗。Rust の enum はデータを持てる（Failed がエラーを保持）点が Java の enum と異なる。
 #[derive(Debug)]
 enum PressKeyDeliveryOutcome {
     Confirmed,
@@ -56,6 +70,8 @@ fn map_delivery_outcome(result: anyhow::Result<bool>) -> PressKeyDeliveryOutcome
     }
 }
 
+// 【補足】kill(pid, 0) はシグナルを送らずにプロセスの存在だけを調べる UNIX の定番イディオム。
+// 0 なら存在、EPERM（権限なし）でも存在はしている。それ以外（ESRCH 等）は既に終了しているとみなし、送信前に失敗させる。
 fn validate_post_target(pid: i32) -> anyhow::Result<()> {
     if pid <= 0 {
         anyhow::bail!("target pid {pid} is invalid");
@@ -80,6 +96,8 @@ fn validate_post_target(pid: i32) -> anyhow::Result<()> {
     }
 }
 
+// 【補足】要素の AX 状態を読み取る。Web コンテンツ（ブラウザの Web エリア）内の要素は AX の値が
+// 信頼できない・反映が遅いため対象外（None）にし、誤った確認を避ける。値も選択状態も取れなければ None。
 fn read_ax_key_state(pid: i32, window_id: Option<u32>, element_ptr: usize) -> Option<AxKeyState> {
     if super::type_text::target_in_web_area(pid, Some((element_ptr, None)), window_id) {
         return None;
@@ -92,6 +110,11 @@ fn read_ax_key_state(pid: i32, window_id: Option<u32>, element_ptr: usize) -> Op
     (state.value.is_some() || state.selected.is_some()).then_some(state)
 }
 
+// 【補足】キー送信を「前後の AX 状態比較」で包む関数（オラクル=判定役）。手順:
+//   1. 比較対象の要素を決める。明示指定があればそれ、無ければウィンドウ/プロセスのフォーカス中の要素
+//      （後者は自分で取得したので owns_element=true とし、最後に CFRelease で解放する）
+//   2. 送信前の状態を読む → dispatch() でキーを送る → 少し待って送信後の状態を読む
+//   3. 同じ要素で値か選択状態が変わっていれば Ok(true)、変化なし・読めなければ Ok(false)、送信失敗は Err
 fn dispatch_with_ax_oracle(
     pid: i32,
     window_id: Option<u32>,
@@ -130,11 +153,16 @@ fn dispatch_with_ax_oracle(
     Ok(matches!((before, after), (Some(before), Some(after)) if ax_state_changed(&before, &after)))
 }
 
+// 【補足】前後の両方で値が取れていて異なる、または選択状態が取れていて異なる場合だけ「変化あり」。
+// 片方が None の場合は判断材料が無いので変化とみなさない。
 fn ax_state_changed(before: &AxKeyState, after: &AxKeyState) -> bool {
     matches!((&before.value, &after.value), (Some(before), Some(after)) if before != after)
         || matches!((before.selected, after.selected), (Some(before), Some(after)) if before != after)
 }
 
+// 【補足】実行記録を作る。確認できたら証拠は AccessibilityReadback（AX 読み戻し）、
+// できなければ NativeApiResult（イベントを生成して投稿を試みた事実）を記録する。
+// 経路（transport）は foreground なら HID、background なら PID 宛て投稿。
 fn action_record(confirmed: bool, foreground: bool) -> ActionExecutionRecord {
     let effect = if confirmed {
         ActionEffect::Confirmed
@@ -177,6 +205,7 @@ fn action_record(confirmed: bool, foreground: bool) -> ActionExecutionRecord {
     record.build().expect("press_key record is valid")
 }
 
+// 【補足】送信失敗時のエラー結果（構造化コード delivery_failed 付き）。呼び出し側が機械的に判別できるようにする。
 fn delivery_failed(error: impl std::fmt::Display) -> ToolResult {
     let message = format!("press_key delivery failed: {error}");
     ToolResult::error(&message).with_structured(serde_json::json!({
@@ -241,6 +270,14 @@ impl Tool for PressKeyTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        // 【補足】処理の大きな流れ:
+        //   1. scope=desktop かつ pid/window_id なし → 最前面アプリへ HID で送って終了
+        //   2. pid・key・修飾キーの取得、element_token / element_index から対象要素とウィンドウを解決
+        //   3. プロセス存在確認、"+" の変換、delivery_mode の判定、引数の組み合わせ検証
+        //   4. 事前フォーカス対象要素の参照を確保 → バックグラウンド入力の可否判定（リース取得）
+        //   5. 座標指定ならその位置をクリックしてフォーカス
+        //   6. フォーカス奪取の抑制とウィンドウ変化の検出で囲んで、AX オラクル付きでキーを送信
+        //   7. 結果（確認済み/検証不能/失敗）とウィンドウ変化の要約を返す
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
             && args.get("window_id").is_none()
@@ -449,6 +486,8 @@ impl Tool for PressKeyTool {
         // AX の focus_element() による事前の書き込みもクロージャー内で行う。
         // これをきっかけとしたアクティブ化は、対象を限定しないスナップショットで
         // の抑制と対象別の FocusGuard リースの両方で捉える。
+        // 【補足】foreground 時は自分で前面化するので「前面の変化」を抑制しないスナップショットを使う。
+        // with_focus_suppressed の第 1 引数は抑制対象 pid（background のときだけ対象 pid のフォーカス奪取を抑える）。
         let prior_front = apps::frontmost_pid();
         let foreground = fg && window_id.is_some();
         let snapshot = if foreground {
@@ -537,6 +576,8 @@ impl Tool for PressKeyTool {
                                 crate::input::skylight::prepare_background_keyboard(pid, wid)?;
                             }
                         }
+                        // 【補足】キーイベントの受信先 pid を決める。Command を含むショートカット（メニュー経由で処理される）なら
+                        // アプリ pid にそのまま送り、それ以外は実際にキー入力を受け取るプロセス（別プロセスの入力欄等）を AX から特定する。
                         let recipient =
                             if crate::input::keyboard::uses_application_keyboard_target(fg, &m) {
                                 pid
@@ -557,6 +598,7 @@ impl Tool for PressKeyTool {
         )
         .await;
 
+        // 【補足】キー押下で開いた/閉じたウィンドウ等の変化を集め、結果メッセージの末尾に添える（result_suffix）。
         let changes = super::finish_window_observation(snapshot, &args).await;
 
         let delivery_outcome = match result {
@@ -594,8 +636,10 @@ impl Tool for PressKeyTool {
 
 #[cfg(test)]
 mod tests {
+    // 【補足】テスト: 送信結果の分類、実行記録の公開形式、終了済みプロセスへの送信が型付きの失敗になることを検証する。
     use super::*;
 
+    // 【補足】Ok(true)/Ok(false)/Err がそれぞれ Confirmed/Unverifiable/Failed に対応することを確認。
     #[test]
     fn delivery_outcome_mapper_distinguishes_confirmed_unverifiable_and_failed() {
         assert!(matches!(
@@ -610,6 +654,8 @@ mod tests {
         assert!(matches!(failed, PressKeyDeliveryOutcome::Failed(_)));
     }
 
+    // 【補足】確認できない場合も Unverifiable として返し、foreground への切り替え推奨（escalation）を付けないこと、
+    // AX 変化があれば Confirmed で証拠が 1 件付くことを確認。
     #[test]
     fn accepted_without_oracle_has_no_escalation_but_ax_change_confirms() {
         let unverifiable = action_record(false, false).public_result().unwrap();
@@ -632,6 +678,8 @@ mod tests {
         assert!(confirmed.escalation.is_none());
     }
 
+    // 【補足】すぐ終了する子プロセス（/usr/bin/true）を起動・終了待ちしてから、その pid への送信が
+    // delivery_failed コード付きのエラーになることを確認。
     #[test]
     fn definitely_dead_pid_is_a_typed_delivery_failure() {
         let child = std::process::Command::new("/usr/bin/true")

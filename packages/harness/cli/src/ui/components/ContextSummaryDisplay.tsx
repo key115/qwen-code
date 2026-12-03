@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 入力欄の下に出る 1 行の「コンテキスト要約」を作る。
+// 例:「2 AGENTS.md files · 1 MCP server · 25 skills · 1 background process」。
+// - computeContextSummaryParts(): 件数から表示用の各項目（文字列配列）を作る純粋関数。
+// - buildContextSummaryString(): それを 1 本の文字列にしたもの。
+// - ContextSummaryDisplay: Ink（ターミナル向け React レンダラー）で色付き表示するコンポーネント。
+// 主な呼び出し元は components/StatusDisplay.tsx。文字列版は「表示すべきものがあるか」の判定にも使われる。
+// 文言は i18n キー（status.summary.*）経由で取得し、単数/複数（.one / .many）を件数で切り替える。
 import type { I18nService } from '@qwen-code/core';
 
 import type React from 'react';
@@ -13,6 +20,8 @@ import { theme } from '../semantic-colors.js';
 import { type MCPServerConfig } from '@qwen-code/core';
 import { useI18nService } from '../i18n/index.js';
 
+// 【補足】表示に必要な件数一式。Java でいう DTO に近い。`?` 付きは省略可能（undefined 可）で、
+// 関数側で `= 0` のデフォルト値が補われる。
 interface ContextSummaryDisplayProps {
   memoryMdFileCount: number;
   contextFileNames: string[];
@@ -57,9 +66,14 @@ export function computeContextSummaryParts(
   }: ContextSummaryDisplayProps,
   t: I18nService['get'],
 ): ContextSummaryParts {
+  // 【補足】mcpServers は「サーバー名 → 設定」のオブジェクト（Java の Map 相当）なので、キー数＝サーバー数。
   const mcpServerCount = Object.keys(mcpServers || {}).length;
   const blockedMcpServerCount = blockedMcpServers?.length || 0;
 
+  // 【補足】`(() => { ... })()` は即時実行関数（IIFE）。分岐の多い値を const で 1 回だけ決めるための書き方。
+  // コンテキストファイル（AGENTS.md / QWEN.md など）の件数表示。読み込んだファイル名がすべて同じなら
+  // 「2 AGENTS.md files」のように名前を出し、名前が混在する場合は汎用の文言（contextFallback）にする。
+  // 変数名の geminiMdText は Gemini CLI からの派生時の名残【推測】。
   const geminiMdText = (() => {
     if (memoryMdFileCount === 0) {
       return '';
@@ -82,6 +96,9 @@ export function computeContextSummaryParts(
     );
   })();
 
+  // 【補足】MCP（Model Context Protocol）サーバーの項目。接続数に加え、接続失敗数・ブロック数を
+  // 「1 MCP server, 1 failed, 2 blocked」のようにカンマでつなぐ。接続数 0 でブロックだけある場合は
+  // 「2 blocked MCP servers」のように主語付きの文言に切り替える。
   const mcpText = (() => {
     if (mcpServerCount === 0 && blockedMcpServerCount === 0) {
       return '';
@@ -117,6 +134,7 @@ export function computeContextSummaryParts(
     return parts.join(', ');
   })();
 
+  // 【補足】OAuth 認証待ちのサーバーがあれば MCP 項目の後ろに警告色の「 !」を出すためのフラグ。
   const mcpNeedsAuth = needsAuthServerCount > 0 && mcpServerCount > 0;
 
   const skillText = (() => {
@@ -148,7 +166,7 @@ export function computeContextSummaryParts(
     mcpText,
     skillText,
     backgroundText,
-  ].filter(Boolean);
+  ].filter(Boolean); // 【補足】空文字列（＝表示しない項目）を取り除く。Boolean('') は false になる。
 
   return { summaryParts, mcpText, mcpNeedsAuth };
 }
@@ -169,6 +187,9 @@ export function buildContextSummaryString(
   return computeContextSummaryParts(props, t).summaryParts.join(' · ');
 }
 
+// 【補足】Ink の画面部品。高さ 1 行固定で、幅が足りなければ末尾を切り詰める（truncate-end）。
+// 項目の間に「 · 」を挟み、MCP 項目（part === mcpText）にだけ認証警告の「 !」を警告色で付ける。
+// 項目が 1 つもなければ null（何も描画しない）。
 export const ContextSummaryDisplay: React.FC<ContextSummaryDisplayProps> = (
   props,
 ) => {

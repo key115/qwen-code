@@ -13,10 +13,20 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: CsiFilesRetirementProfile（contracts/.../CsiFilesRetirementProfile.java）の単体テスト。
+// このプロファイルは「CSI ファイル退役用の非公開セッション」が使う Runtime 能力（read_file/write_file/edit と
+// ファイル履歴）を、JSON マニフェストの SHA-256 ダイジェスト（capability digest）で識別する。
+// プロファイルは 3 世代ある: /1（基本）、/2（diagnostics 付き）、/3（activityDiagnostics 付き）。
+// - ダイジェスト値を文字列で固定（pin）し、マニフェストをうっかり変更すると既存 DB 行と一致しなくなる事故を検出する。
+// - 各世代が受け付けるストレージ版（storage version 1/3/4）の対応表を確認する。
+// - request() が受け付ける ID（セッション UUID、マウントルート）が正規形に限られることを確認する。
+// DB は使わない純粋なロジックのテスト。
 class CsiFilesRetirementProfileTest {
+    // 【補足】共通のワークスペース束縛（ContextBinding）。cwd は "."、コンテキスト設定参照は本プロファイル専用値、世代 3。
     private final ContextBinding workspace = new ContextBinding("tenant", "workspace", 3,
             "storage", ".", CsiFilesRetirementProfile.CONTEXT_CONFIG_REF, 1);
 
+    // 【補足】/1 の capability digest とコンテキスト設定参照のハッシュ値を固定値で検証する（ゴールデン値テスト）。
     @Test
     void pinsTheReservedWorkerCapabilityDigest() {
         assertEquals("sha256:116dcd2afce7292bdf0bf4c76010964f7a7148ad512b2939e48e3d55ea91118d",
@@ -25,6 +35,10 @@ class CsiFilesRetirementProfileTest {
                 CsiFilesRetirementProfile.CONTEXT_CONFIG_REF);
     }
 
+    // 【補足】/2（diagnostics）は /1 とは別プロファイルであることを検証する:
+    // - ダイジェストが異なり、同じセッションでもリクエストキー（requestKey）が別になる（＝別 Runtime として扱われる）。
+    // - ストレージ版の対応: /1 は版 1 のみ、/2 は版 1 と 3（版 2 は不可）。
+    // - /1 のプロファイル名と /2 のダイジェストの組は matches() で一致しない（名前と中身の取り違え防止）。
     @Test
     void diagnosticsAreAnIndependentProfileWithAnExactStorageFloor() {
         String session = UUID.randomUUID().toString();
@@ -43,6 +57,8 @@ class CsiFilesRetirementProfileTest {
                 diagnostics.getScope().getCapabilityDigest()));
     }
 
+    // 【補足】/3（activity）は /2 の diagnostics を含みつつ activity 診断を追加し、ストレージ版 4 にも対応することを検証する。
+    // ツール構成（実行能力）は変えず、証跡（evidence）の記録だけを増やすプロファイルという位置付け。
     @Test
     void activityProfileAddsEvidenceWithoutChangingExecutionCapabilities() {
         String session = UUID.randomUUID().toString();
@@ -57,6 +73,9 @@ class CsiFilesRetirementProfileTest {
         assertNotEquals(previous.requestKey(), activity.requestKey());
     }
 
+    // 【補足】request() が作る RuntimeProvisionRequest の中身を検証する。分離単位は "session"、分離キーはセッション UUID、
+    // プロビジョナーは kubernetes-workspace。通常のワークスペース実行プロファイルとはダイジェストが異なり、
+    // セッション ID やマウントルートが違えば JdbcRepositorySupport.requestKey()（DB 上の重複排除キー）も変わる。
     @Test
     void pinsExactSessionAndUsesTheExistingManagedRequestEncoding() {
         String id = UUID.randomUUID().toString();
@@ -74,6 +93,11 @@ class CsiFilesRetirementProfileTest {
                 "/another", id)));
     }
 
+    // 【補足】正規形でない ID を拒否することを検証する:
+    // - cwd がサブディレクトリ、または別プロファイルの設定参照を持つワークスペース → 拒否。
+    // - マウントルートがルート "/"、相対パス、末尾スラッシュ、".."・"//"・"." を含む、バックスラッシュを含む → 拒否。
+    // - セッション ID が UUID でない、UUID 形式でも正規化表記（小文字・ハイフン位置）でない → 拒否。
+    // 同じ実体を別表記で表せると、重複排除キーがずれて同一セッションに Runtime が二重に作られるおそれがあるため。
     @Test
     void rejectsNoncanonicalOriginalIdentity() {
         String id = UUID.randomUUID().toString();

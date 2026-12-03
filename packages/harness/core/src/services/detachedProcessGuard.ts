@@ -8,8 +8,37 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { runLogger } from '../utils/runLogger.js';
 
+// 【補足】このファイルの役割: CLI が「切り離して（detached）」起動したバックグラウンドの子プロセス
+// （シェルツールの `cmd &` やフックのコマンドなど）が、CLI 本体が強制終了された後も
+// 孤児として残り続けるのを防ぐ「見張り役（guard）プロセス」を管理する。
+// 仕組み:
+// 1. 別の Node プロセス（guard）を起動し、標準入力（パイプ）で監視対象のプロセスグループ ID を送る
+// 2. CLI 本体がどんな理由で死んでもパイプは OS によって閉じられるので、guard は stdin の 'end' で検知できる
+// 3. guard は登録済みのプロセスグループにまとめて SIGKILL を送る
+// 使うのは ACP/SDK/Worker など「ホストが子より先に消えうる」モード（cli/src/startup/options/acp.ts,
+// sdk.ts, worker/workerRuntime.ts で enableDetachedProcessGuard()）。
+// 子の起動側は core/src/utils/Shell.ts と core/src/hooks/hookRunner.ts。
+// Windows ではプロセスグループの仕組みが異なるため何もしない。
+
 // A private pipe is also a death notification: unlike signals/exit callbacks it
 // closes when an IDE kills the CLI or a host terminates its Worker thread.
+//
+// 日本語
+// 専用のパイプは「死亡通知」にもなる: シグナルや exit コールバックと違い、IDE が CLI を強制終了したときや、
+// ホストが Worker スレッドを終了させたときでも、パイプは確実に閉じられる。
+//
+// 【補足】以下の DETACHED_PROCESS_GUARD_SOURCE は guard プロセス内で実行される JavaScript のソースコード文字列。
+// `node --eval <文字列>` で実行されるか、Bun でコンパイルされたバイナリでは
+// `--internal-process-guard` 引数で起動され cli/src/startup/runCli.ts が new Function() で実行する。
+// 文字列内のコメント（中国語）も実行コードの一部なので変更していない。中の処理の要点:
+// - snapshot(): `ps -axo pid=,pgid=,lstart=` で全プロセスを取得し、PGID → {"PID:起動時刻"} の集合を作る。
+//   PID だけでなく起動時刻も見るのは、PID 再利用で無関係なプロセスを殺さないため
+// - stdin の行プロトコル: `+<pgid>` = 新しいグループを登録、`-<pgid>` = 既存グループの再確認のみ
+//   （終了済みで再利用されたグループを新たに乗っ取らない）
+// - 1 秒ごとの refresh() で、メンバーが入れ替わり続けているグループを追跡し、消えたグループは忘れる。
+//   シェルが子を起動して自分は終了する「グループリーダーから子への引き継ぎ」も 1 回だけ許す
+// - stdin 終了（= 親 CLI が消えた）時に最新状態を確認し、残っているグループへ `kill(-pgid, SIGKILL)`。
+//   確認できない（ps 失敗）ときは誤爆を避けて何もしない
 export const DETACHED_PROCESS_GUARD_SOURCE = String.raw`
 void import('node:child_process').then(({ execFileSync }) => {
 // 同组后台进程可以比 Shell 活得久。用成员 PID + 启动时间识别组的连续存活，
@@ -87,18 +116,31 @@ process.stdin.on('end', () => {
 });
 `;
 
+// 【補足】モジュール内の状態（プロセス全体で 1 つ）。
+// - guard: 現在使用中の guard プロセス（無い／死んだら undefined。次の子起動時に作り直す）
+// - enabled: このホストで guard を使うか（enableDetachedProcessGuard() で true）
+// - pendingGuards: まだ終了・回収されていない guard プロセス → 終了時に resolve される Promise
+//   （置き換えられた古い guard も含む。drain 時に全部の終了を待つため）
+// - drainTask: drain 処理の Promise。複数回呼ばれても同じ処理を共有する
 let guard: ChildProcess | undefined;
 let enabled = false;
 const pendingGuards = new Map<ChildProcess, Promise<void>>();
 let drainTask: Promise<void> | undefined;
 
-/** Opt in for hosts that can disappear independently of their children. No spawn. */
+/** Opt in for hosts that can disappear independently of their children. No spawn. （子プロセスとは独立に消えうるホスト向けのオプトイン。この時点ではプロセスを起動しない） */
 export function enableDetachedProcessGuard(): void {
   enabled = true;
   drainTask = undefined;
 }
 
-/** Call immediately before spawning a detached task, then register that child. */
+/** Call immediately before spawning a detached task, then register that child. （切り離したタスクを起動する直前に呼び、その後で子を登録すること） */
+// 【補足】guard プロセスを必要になった時点で遅延起動する（既に生きていれば何もしない）。
+// - Bun でコンパイルされた単一バイナリ（main が /$bunfs/ 配下）では --eval が使えないため、
+//   自分自身を --internal-process-guard 付きで起動する
+// - detached: true で guard 自身も別プロセスグループにし、CLI と一緒にシグナルで殺されないようにする
+// - Electron 上で動く場合は ELECTRON_RUN_AS_NODE=1 を付けて素の Node として起動させる
+// - 最後の unref() 群で、guard の存在が CLI プロセスの終了を妨げないようにしている
+// `let reaped!: () => void;` の `!` は「後で必ず代入される」と TS に伝える確定代入アサーション。
 export function prepareDetachedProcessGuard(): void {
   if (!enabled || guard || process.platform === 'win32') return;
   const compiledBun =
@@ -134,6 +176,12 @@ export function prepareDetachedProcessGuard(): void {
   };
   // Old guards can emit error/exit/close after the next task has replaced them.
   // Retry lazily on that next task; never restart from an event callback.
+  //
+  // 日本語
+  // 古い guard は、次のタスクで置き換えられた後になって error/exit/close を発火することがある。
+  // 再起動は次のタスクのときに遅延して行い、イベントコールバックの中からは決して再起動しない。
+  // 【補足】release() は「今の guard が自分（instance）のときだけ」参照を外す。古い guard のイベントで
+  // 新しい guard の参照を誤って消さないための確認。
   const release = (): boolean => {
     if (guard !== instance) return false;
     guard = undefined;
@@ -162,19 +210,25 @@ export function prepareDetachedProcessGuard(): void {
   (instance.stdin as typeof instance.stdin & { unref?: () => void })?.unref?.();
 }
 
-/** The child must be a POSIX process-group leader (spawn detached:true). */
+/** The child must be a POSIX process-group leader (spawn detached:true). （子は POSIX のプロセスグループリーダーである必要がある（spawn の detached:true で起動）） */
+// 【補足】起動した子のプロセスグループ（PGID = 子の PID）を guard に登録する。
+// guard が無い・壊れている場合は黙って何もしない（保護はベストエフォート）。
 export function guardDetachedProcess(child: ChildProcess): void {
   const input = guard?.stdin;
   if (!input || input.destroyed || !child.pid) return;
   const pid = child.pid;
   input.write(`+${pid}\n`);
   // close 只通知守护重新检查进程组；重定向输出的后台子进程可能仍在运行。
+  // （中国語コメントの訳）close は guard にプロセスグループの再確認を促すだけ。出力をリダイレクトした
+  // バックグラウンドの孫プロセスがまだ動いている可能性があるため、ここで登録解除はしない。
   child.once('close', () => {
     if (!input.destroyed && !input.writableEnded) input.write(`-${pid}\n`);
   });
 }
 
-/** Release protection without adding a process-exit delay. */
+/** Release protection without adding a process-exit delay. （プロセス終了を遅らせずに保護を解除する） */
+// 【補足】guard の stdin を閉じる → guard 側は 'end' を受けて登録済みグループを SIGKILL して終了する。
+// つまり「保護の解除」= 「残っている子を片付けさせる合図」でもある。
 export function stopDetachedProcessGuard(): void {
   if (!enabled) return;
   enabled = false;
@@ -184,11 +238,13 @@ export function stopDetachedProcessGuard(): void {
       if (!child.stdin?.writableEnded) child.stdin?.end();
     } catch {
       /* Worker draining below can still wait for exit or kill. */
+      // （訳）ここで失敗しても、下の Worker 用 drain 処理で終了待ちや kill ができる。
     }
   }
 }
 
-/** Worker hosts must reap children before ending their own event loop. */
+/** Worker hosts must reap children before ending their own event loop. （Worker ホストは自身のイベントループを終える前に子プロセスを回収しなければならない） */
+// 【補足】`??=` は「左辺が null/undefined のときだけ代入」する演算子。2 回目以降の呼び出しは同じ Promise を返す。
 export function drainDetachedProcessGuard(): Promise<void> {
   stopDetachedProcessGuard();
   return (drainTask ??= drainGuards());
@@ -197,6 +253,12 @@ export function drainDetachedProcessGuard(): Promise<void> {
 async function drainGuards(): Promise<void> {
   // Include failed/replaced guards: clearing the current reference does not
   // mean its child has exited and been reaped by this Worker event loop.
+  //
+  // 日本語
+  // 失敗した guard や置き換えられた guard も含める: 現在の参照を外しただけでは、その子プロセスが
+  // 終了してこの Worker のイベントループに回収されたことにはならない。
+  // 【補足】手順: 1 秒待って全 guard が終わればおしまい。終わらなければ SIGKILL を送り、
+  // さらに 1 秒待っても終わらなければ例外を投げる。
   const children = [...pendingGuards.keys()];
   const exited = Promise.all(children.map((child) => pendingGuards.get(child)));
   const wait = async (): Promise<boolean> => {
@@ -219,6 +281,7 @@ async function drainGuards(): Promise<void> {
       child.kill('SIGKILL');
     } catch {
       /* A kill error is not an exit event. */
+      // （訳）kill のエラーは終了イベントではない（なので下でもう一度終了を待つ）。
     }
   }
   if (!(await wait()))

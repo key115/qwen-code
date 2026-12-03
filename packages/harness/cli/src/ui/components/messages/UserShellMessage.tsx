@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ユーザーが入力欄で「!」から始めて直接実行したシェルコマンド（シェルモード）を、
+// 会話履歴に「$ コマンド」の形で表示する。
+// 呼び出し元: ui/components/HistoryItemDisplay.tsx（履歴項目の種類が user_shell のとき）。
+// AI ツールが実行したシェルの表示は ShellToolMessage.tsx で、こちらとは別物。
 import type React from 'react';
 import { Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
@@ -22,6 +26,7 @@ export const UserShellMessage: React.FC<UserShellMessageProps> = ({
   width,
 }) => {
   const config = useConfig();
+  // 【補足】設定で背景色付き表示が有効なら、メッセージ行に背景色を付けてユーザー入力だと見分けやすくする。
   const useBackgroundColor = config.getUseBackgroundColor();
 
   // Remove leading '!' if present, as App.tsx adds it for the processor.

@@ -1,5 +1,12 @@
 package com.alibaba.qwen.code.cli.protocol.message;
 
+// 【補足】このファイルの役割: Qwen Code CLI が標準出力に流す JSON メッセージ（stream-json 形式）を
+// Java 側で受け取るための共通基底クラス。全メッセージが持つ "type"（種類）と "message_id" を保持する。
+// SDKAssistantMessage などのサブクラスがこれを継承し、Session.java が CLI からの 1 行 JSON を
+// fastjson2 で各サブクラスへ変換（jsonObject.to(...)）して利用する。
+// @JSONType(typeKey = "type") は「JSON の type フィールドの値で具象クラスを選ぶ」という fastjson2 の設定
+// （Jackson の @JsonTypeInfo に相当）。alphabetic = false はフィールドをアルファベット順に並べ替えない指定。
+
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.annotation.JSONField;
 import com.alibaba.fastjson2.annotation.JSONType;
@@ -46,7 +53,7 @@ public class MessageBase implements Message{
         return JSON.toJSONString(this);
     }
 
-    /** {@inheritDoc} */
+    /** {@inheritDoc} （親クラス/インターフェースの説明を継承する） */
     @Override
     public String getType() {
         return type;
@@ -66,7 +73,7 @@ public class MessageBase implements Message{
         this.type = type;
     }
 
-    /** {@inheritDoc} */
+    /** {@inheritDoc} （親クラス/インターフェースの説明を継承する） */
     @Override
     public String getMessageId() {
         return messageId;

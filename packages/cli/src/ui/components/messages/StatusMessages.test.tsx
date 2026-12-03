@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話履歴に出る情報/エラーなどのステータスメッセージ
+// （StatusMessages.tsx の InfoMessage / ErrorMessage）のテスト。
+// - サブスクリプションのクォータ超過エラーが CLI の表示言語（ここでは中国語）で整形されること
+// - ログイン成功時のサマリー（presentation="subscription-success"）が省略されずに全行出ること
+// - linkUrl/linkText を渡すと ink-link によるクリック可能なリンクとして描画されること
+// を検証する。
 import type React from 'react';
 import { render } from 'ink-testing-library';
 import { describe, expect, it, vi } from 'vitest';
@@ -11,6 +17,8 @@ import { ErrorMessage, InfoMessage } from './StatusMessages.js';
 import { initializeI18n, setLanguageAsync, t } from '../../../i18n/index.js';
 import { parseAndFormatApiError } from '@qwen-code/qwen-code-core/utils/errorParsing.js';
 
+// 【補足】ink-link（端末のハイパーリンク機能 OSC 8 を使うライブラリ）をモックし、子要素をそのまま
+// 返す。端末依存の制御文字を出さずに済み、どの url で呼ばれたかを mockLink で検証できる。
 const mockLink = vi.fn(
   ({ children }: { children: React.ReactNode; url: string }): React.ReactNode =>
     children,
@@ -22,6 +30,10 @@ vi.mock('ink-link', () => ({
 }));
 
 describe('InfoMessage', () => {
+  // 【補足】describe 名は InfoMessage だが、このケースは ErrorMessage を描画している。
+  // parseAndFormatApiError に i18n の翻訳関数 t を渡し、402（支払い/クォータ）エラーを
+  // 「週の枠を使い切った」「3 時間後に回復」「/upgrade」という案内文に変換できるかを確認する。
+  // 言語設定はグローバル状態なので、finally で必ず 'en' に戻して他テストへの影響を防ぐ。
   it('renders the shared quota guidance in the CLI language', async () => {
     await initializeI18n('zh');
     const { lastFrame, unmount } = render(

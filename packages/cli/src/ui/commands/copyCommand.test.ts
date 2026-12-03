@@ -12,6 +12,19 @@ import { createMockCommandContext } from '../../test-utils/mockCommandContext.js
 import { copyToClipboard } from '../utils/commandUtils.js';
 import { countMarkdownSourceBlocks } from '../utils/MarkdownDisplay.js';
 
+// 【補足】このファイルの役割: `/copy [N] [<lang>|code|latex|mermaid] [<index>]` コマンド
+// （copyCommand.ts）の単体テスト。/copy は AI の応答（role: 'model' の履歴）またはその一部
+// （コードブロック・LaTeX 数式・mermaid 図など）をクリップボードにコピーする。主な検証観点:
+//   1. 履歴が無い/AI 応答が無い場合のメッセージ
+//   2. 応答全体のコピー（複数テキストパートの連結、思考（thought）パート・非テキストパートの除外）
+//   3. コードブロック/LaTeX の抽出。Markdown のフェンス（``` や ~~~）の開始・終了判定が、画面の
+//      描画側（ui/utils/MarkdownDisplay.tsx の countMarkdownSourceBlocks）と一致すること
+//   4. 引数の解釈（`/copy 2` = 2 番目に新しい応答、`/copy code 2` = 2 個目のコードブロックなど）
+//   5. クリップボード書き込み失敗時のエラー処理
+// 実際のクリップボード操作（OS コマンド呼び出し）は副作用が大きいので vi.mock で差し替えている。
+
+// 【補足】ui/utils/commandUtils.js を丸ごとモックし、copyToClipboard を「何もしない vi.fn()」に置き換える。
+// これでテスト中に本物のクリップボードが書き換わらず、呼ばれた引数（コピー内容）だけを検証できる。
 vi.mock('../utils/commandUtils.js', () => ({
   copyToClipboard: vi.fn(),
 }));
@@ -21,8 +34,12 @@ describe('copyCommand', () => {
   let mockCopyToClipboard: Mock;
   let mockGetChat: Mock;
   let mockGetHistory: Mock;
+  // 【補足】/copy が実際に履歴の取得に使うのは getHistoryShallow()（浅いコピーで軽量）。
+  // 各テストではこれの戻り値に会話履歴を設定する。
   let mockGetHistoryShallow: Mock;
 
+  // 【補足】毎テスト前にモックの呼び出し記録をリセットし、
+  // config.getLlmClient().getChat() → { getHistory, getHistoryShallow } と辿れるコンテキストを作る。
   beforeEach(() => {
     vi.clearAllMocks();
 
@@ -53,6 +70,12 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】「偽のフェンス（false fence）」の後でも、/copy が画面の描画側と同じブロックを選ぶこと。
+  // 例: ```text で始まったコードブロック内の "```not-a-close" は（後ろに文字があるので）閉じフェンスでは
+  // ない。そのため直後の $$hidden$$ はまだコードブロックの中身であり、数式として扱ってはならない。
+  // 本当の閉じフェンス ``` の後の $$visible$$ が 1 番目の LaTeX ブロックになる。
+  // まず描画側の countMarkdownSourceBlocks で「描画側が認識するブロック」を確認し、
+  // 次に /copy が同じ内容をコピーすることを確かめている（両者の判定のずれを防ぐ）。
   it.each([
     {
       kind: 'latex',
@@ -108,6 +131,10 @@ describe('copyCommand', () => {
     },
   );
 
+  // 【補足】以下 3 件: チャットが無い / 履歴が空 / ユーザー発言しかない場合は、何もコピーせず
+  // 「No output in history」を返すこと。
+  // `if (!copyCommand.action) throw ...` は action が省略可能（optional）なプロパティであるため、
+  // 型を「必ず存在する」に絞り込む（型ガード）目的の定型句。
   it('should return info message when no history is available', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -163,6 +190,7 @@ describe('copyCommand', () => {
     expect(mockCopyToClipboard).not.toHaveBeenCalled();
   });
 
+  // 【補足】基本の成功ケース: 引数なしの /copy で直近の AI 応答のテキストをコピーし、成功メッセージを返す。
   it('should copy last AI message to clipboard successfully', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -193,6 +221,8 @@ describe('copyCommand', () => {
     );
   });
 
+  // 【補足】1 つの応答が複数のテキストパートに分かれている場合（ストリーミングで分割されて保存される等）、
+  // 区切り文字なしでそのまま連結してコピーすること。
   it('should handle multiple text parts in AI message', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -216,6 +246,8 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】thought: true のパート（モデルの内部推論 = 思考過程）はコピー対象から除外すること。
+  // ユーザーが欲しいのは画面に表示される最終回答なので。
   it('should not copy thought parts from the last AI message', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -242,6 +274,7 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】画像などテキスト以外のパートは無視し、テキストパートだけを連結すること。
   it('should filter out non-text parts', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -250,7 +283,7 @@ describe('copyCommand', () => {
         role: 'model',
         parts: [
           { text: 'Text part' },
-          { image: 'base64data' }, // Non-text part
+          { image: 'base64data' }, // Non-text part （テキストではないパート）
           { text: ' more text' },
         ],
       },
@@ -269,6 +302,7 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】AI 応答が複数あるときは、履歴の末尾に最も近い（最新の）応答をコピーすること。
   it('should get the last AI message when multiple AI messages exist', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -300,6 +334,8 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】`/copy code` は言語を問わず「最後の」コードブロック（ここでは 2 個目の mermaid）の中身を
+  // フェンス行を除いてコピーし、何番目のブロックだったかをメッセージに含めること。
   it('should copy the last fenced code block with /copy code', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -334,6 +370,11 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】コードブロック内の「フェンスに見えるが閉じフェンスではない行」は中身として残すこと
+  // （CommonMark の規則に沿った判定）:
+  //   - "```not-a-close"   : フェンス記号の後ろに文字があるので閉じない
+  //   - "~~~~ still-code"  : 同上（~~~ フェンス内）
+  //   - "``` "        : 後ろがノーブレークスペース（通常の空白ではない）なので閉じない
   it.each([
     ['```', '```not-a-close'],
     ['~~~', '~~~~ still-code'],
@@ -360,6 +401,8 @@ describe('copyCommand', () => {
     },
   );
 
+  // 【補足】開始フェンスより長い閉じフェンス（```` など）や、後ろに空白・タブだけが続く閉じフェンスは
+  // 正しく閉じフェンスとして認識すること。改行コードが CRLF（\r\n、Windows 形式）でも同様。
   it.each(['```', '~~~'])(
     'accepts a longer %s closing fence followed by spaces and tabs',
     async (fence) => {
@@ -376,6 +419,8 @@ describe('copyCommand', () => {
     },
   );
 
+  // 【補足】コードブロック内の LaTeX（$$...$$ や $...$）は数式として数えず、正しい閉じフェンスの後の
+  // ものだけを対象にすること。ブロック数式（latex）とインライン数式（inline-latex）の両方で確認する。
   it.each(['```', '~~~'])(
     'keeps LaTeX inside %s code until a valid closing fence',
     async (fence) => {
@@ -403,6 +448,8 @@ describe('copyCommand', () => {
     },
   );
 
+  // 【補足】"```still-code" のように文字付きのフェンスでしか終わっていないブロックは未完了とみなし、
+  // コピーせずに「該当するコードブロックが無い」と返すこと。
   it('does not copy an unfinished block closed only by a fence with text', async () => {
     mockGetHistoryShallow.mockReturnValue([
       { role: 'model', parts: [{ text: '```text\nalpha\n```still-code' }] },
@@ -416,6 +463,7 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】`/copy code 2` は先頭から数えて 2 番目のコードブロック（1 始まり）をコピーすること。
   it('should copy a numbered fenced code block with /copy code 2', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -452,6 +500,12 @@ describe('copyCommand', () => {
   // group optional, so "message N, block M" is a documented form. The leading
   // N is stripped as the message index, leaving a bare number as the whole
   // selector argument.
+  //
+  // 日本語
+  // 引数ヒントは `[N] [<lang>|code|latex|mermaid] [<index>]` で、どの部分も省略可能なので、
+  // 「N 番目の応答の M 番目のブロック」（例: `/copy 1 2`）は文書化された正しい書き方である。
+  // 先頭の N はメッセージ番号として取り除かれ、残った裸の数字だけがセレクター引数全体になる。
+  // 【補足】つまり `/copy 1 2` は「最新の応答の 2 番目のコードブロック」を意味する。
   it('should copy a numbered code block with /copy 1 2', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -484,6 +538,7 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】`/copy 1 1` = 最新の応答の 1 番目のコードブロック。
   it('should copy the first code block with /copy 1 1', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -519,6 +574,9 @@ describe('copyCommand', () => {
   // Passes before the fix as well, but for the wrong reason: the old code
   // filtered for a language named "9" and found nothing. Pinned so the
   // out-of-range path keeps reporting a miss now that the index is real.
+  // 修正前でもこのテストは通るが、理由が間違っていた: 古いコードは「9」という名前の言語で
+  // 絞り込み、何も見つからなかっただけだった。番号が本当の番号として扱われるようになった今も、
+  // 範囲外の番号では「見つからない」と報告し続けることを固定しておく。
   it('should report a missing block for an out-of-range index with /copy 1 9', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -542,6 +600,8 @@ describe('copyCommand', () => {
 
   // Over-correction guard: dropping the pre-assignment must not stop a bare
   // language from selecting. Passes both before and after.
+  // 修正しすぎの防止: 事前代入（数字以外も言語名として先に代入していた処理）を取り除いたことで、
+  // 裸の言語名（json）による選択ができなくなってはならない。修正前後どちらでも通るテスト。
   it('should still select by language with /copy 1 json', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -574,6 +634,9 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】以下 3 件は言語指定の選択: `/copy code mermaid` は mermaid ブロックのうち最後のもの、
+  // `/copy code mermaid 1` と `/copy mermaid 1` はその 1 番目。フェンスの情報文字列に
+  // title="First" のような属性が付いていても、先頭の単語を言語名として判定する。
   it('should copy the last matching language code block with /copy code mermaid', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -677,6 +740,9 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】LaTeX ブロック（$$ で囲まれた数式）の選択: `/copy latex` は最後のブロック、
+  // `/copy latex 1` は 1 番目。中身は $$ 行を除いた数式本体だけをコピーする。
+  // テスト中の '\\alpha' は JavaScript 文字列のエスケープで、実際の値は「\alpha」。
   it('should copy the last LaTeX block with /copy latex', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -741,6 +807,7 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】コードブロック（```md）の中に書かれた $$ ... $$ は数式ではなく「コードの例」なので数えないこと。
   it('should not copy LaTeX blocks from fenced code blocks', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -775,6 +842,8 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】インライン数式（文中の $...$）の選択: `/copy latex inline` は最後のインライン数式をコピーする。
+  // ブロック数式（$$...$$）はインライン数式として数えない。
   it('should copy the last inline LaTeX expression with /copy latex inline', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -805,6 +874,10 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】1 文字だけの数式（$x$）もインライン数式として拾い、一方で
+  //   - バックスラッシュでエスケープされた \$（ただのドル記号）
+  //   - インラインコード `$xy$` や ``a `$zz$` b``（コードの中身）
+  // は数式として扱わないこと。結果、1 番目は "x"、2 番目は "\alpha" になる。
   it('should copy single-character inline math and skip escaped/code spans', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -837,6 +910,11 @@ describe('copyCommand', () => {
     });
   });
 
+  // 【補足】エスケープされたドル記号（\$）を含む数式や、\$ と隣接する数式も正しく切り出すこと。
+  //   - "formula $x + \$5$"       → "x + \$5"（数式の中の \$ は数式の一部）
+  //   - "\$$x^2$"                 → "x^2"（先頭の \$ はただの文字、その後の $x^2$ が数式）
+  //   - "$x^2\$$"                 → "x^2\$"（末尾の \$ は数式の一部、最後の $ で閉じる）
+  // String.raw`...` はバックスラッシュをエスケープとして解釈しない「生の」テンプレート文字列。
   it('should copy formulas containing or adjacent to escaped dollars', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -862,6 +940,8 @@ math then literal: $x^2\$$`,
     }
   });
 
+  // 【補足】番号指定（`/copy latex inline 1`）と別名（`/copy inline-latex 1`）の両方の書き方で
+  // インライン数式を選べること。
   it('should copy a numbered inline LaTeX expression with /copy latex inline 1', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -913,6 +993,8 @@ math then literal: $x^2\$$`,
     });
   });
 
+  // 【補足】コードブロック内の $x^2$ も、ブロック数式（$$...$$）の中身も、インライン数式には
+  // 数えないこと。対象が無いので「見つからない」メッセージを返し、何もコピーしない。
   it('should not copy inline LaTeX from code fences or display math blocks', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -945,6 +1027,8 @@ math then literal: $x^2\$$`,
     expect(mockCopyToClipboard).not.toHaveBeenCalled();
   });
 
+  // 【補足】該当する LaTeX ブロック/コードブロックが無いときは、種類に応じた「見つからない」
+  // メッセージ（info）を返し、クリップボードには触れないこと。
   it('should report when /copy latex has no matching LaTeX block', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -985,6 +1069,9 @@ math then literal: $x^2\$$`,
     expect(mockCopyToClipboard).not.toHaveBeenCalled();
   });
 
+  // 【補足】クリップボードへの書き込みが失敗した場合（例: アクセス拒否、Linux で xclip 等が無い）、
+  // 例外を外に投げずに messageType: 'error' のメッセージとして返すこと。次のテストは
+  // Error 以外の値（文字列など）が throw された場合でも同様に扱えることを確認する。
   it('should handle clipboard copy error', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -1031,13 +1118,15 @@ math then literal: $x^2\$$`,
     });
   });
 
+  // 【補足】直近の AI 応答にテキストパートが 1 つも無い（画像だけ等）場合は、コピーせず
+  // 「コピーするテキストが無い」と返すこと。
   it('should return info message when no text parts found in AI message', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
     const historyWithEmptyParts = [
       {
         role: 'model',
-        parts: [{ image: 'base64data' }], // No text parts
+        parts: [{ image: 'base64data' }], // No text parts （テキストパートなし）
       },
     ];
 
@@ -1054,6 +1143,8 @@ math then literal: $x^2\$$`,
     expect(mockCopyToClipboard).not.toHaveBeenCalled();
   });
 
+  // 【補足】`/copy N` は「後ろから N 番目の AI 応答」（N=1 が最新）をコピーすること。
+  // ユーザーの発言は数えない。ここでは N=2 で真ん中の応答が選ばれる。
   it('should copy the Nth-last AI message with /copy N', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -1078,6 +1169,8 @@ math then literal: $x^2\$$`,
     });
   });
 
+  // 【補足】N を指定したときのエラーメッセージは「Last AI output」ではなく「AI message N」と
+  // 対象を明示すること（テキスト無し・セレクター不一致の両方）。どの応答の話か分かるようにするため。
   it('should label the error with AI message N when /copy N has no text', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -1120,6 +1213,7 @@ math then literal: $x^2\$$`,
     expect(mockCopyToClipboard).not.toHaveBeenCalled();
   });
 
+  // 【補足】`/copy 1` は引数なしの `/copy` と同じ（最新の応答、メッセージ文言も同じ）であること。
   it('should treat /copy 1 the same as /copy (last AI message)', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -1141,6 +1235,11 @@ math then literal: $x^2\$$`,
     });
   });
 
+  // 【補足】メッセージ番号 N とサブセレクター（code / 言語 / latex / ブロック番号）の組み合わせ:
+  //   - `/copy 2 code python`     → 2 番目に新しい応答の最後の python ブロック
+  //   - `/copy 3 code python 2`   → 3 番目に新しい応答の 2 個目の python ブロック
+  //   - `/copy 2 latex`           → 2 番目に新しい応答の最後の LaTeX ブロック
+  // 最新の応答にコードが無くても、指定した古い応答から探すことを確認する。
   it('should combine /copy N with a code sub-selector', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -1254,6 +1353,9 @@ math then literal: $x^2\$$`,
     });
   });
 
+  // 【補足】メッセージ番号の範囲チェック:
+  //   - `/copy 0` は不正（1 始まり）なので分かりやすい説明を返す
+  //   - AI 応答の数を超える番号は「このセッションには M 件しかない」と返す（単数/複数形も切り替える）
   it('should reject /copy 0 with a friendly error', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -1308,6 +1410,8 @@ math then literal: $x^2\$$`,
     expect(mockCopyToClipboard).not.toHaveBeenCalled();
   });
 
+  // 【補足】`/copy code python 2` の末尾の数字は、セレクターの後ろにあるのでメッセージ番号ではなく
+  // コードブロック番号として解釈すること（メッセージ番号として扱うのは先頭の数字だけ）。
   it('should preserve /copy code <lang> N as a code-block index, not message index', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 
@@ -1340,6 +1444,7 @@ math then literal: $x^2\$$`,
     });
   });
 
+  // 【補足】config サービスが null（初期化前など）でも例外にならず、適切なメッセージを返すこと。
   it('should handle unavailable config service', async () => {
     if (!copyCommand.action) throw new Error('Command has no action');
 

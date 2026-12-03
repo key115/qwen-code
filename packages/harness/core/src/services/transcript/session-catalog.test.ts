@@ -14,6 +14,16 @@ import {
   SESSION_CATALOG_MAX_READ_BYTES,
 } from './session-catalog.js';
 
+// 【補足】このファイルの役割: session-catalog.ts の readTranscriptSessionCatalogMetadata() の
+// 単体テスト。この関数はセッション一覧（/resume の候補リストなど）に表示するメタデータ
+// （表示名・最初のユーザー発言・AI が付けたタイトル・git ブランチ・cwd・再開可否）を、
+// トランスクリプト JSONL ファイルから「上限付きのバイト数だけ」読んで取り出す。
+// 本番の呼び出し元は packages/harness/core/src/services/transcriptSessionService.ts。
+// 巨大なファイルでも一覧表示が遅くならないよう、ファイルが SESSION_CATALOG_MAX_READ_BYTES
+// （64KiB×2）を超える場合は先頭 64KiB と末尾 64KiB だけを読む設計になっている。
+
+// 【補足】各テストは一時ディレクトリに本物のファイルを書いて関数に読ませる（fs のモックは使わない）。
+
 let tempDir: string;
 
 beforeEach(async () => {
@@ -24,6 +34,8 @@ afterEach(async () => {
   await fs.rm(tempDir, { recursive: true, force: true });
 });
 
+// 【補足】エントリの配列を 1 行 1 JSON の JSONL 形式で書き出し、パスとバイト数を返すヘルパー。
+// サイズは文字数ではなく UTF-8 のバイト数（Buffer.byteLength）で返す点に注意。
 async function writeEntries(
   sessionId: string,
   entries: readonly unknown[],
@@ -35,6 +47,10 @@ async function writeEntries(
 }
 
 describe('transcript session catalog', () => {
+  // 【補足】小さいファイル（全体を読める）で、既存のエントリ種別（user / ai-title /
+  // last-prompt / workspace-directories）から各メタデータが正しく抽出されることを確認する。
+  // 「一覧専用の新しいエントリ種別を追加せずに」既存データだけで足りる、という設計の確認でもある。
+  // displayName は ai-title が優先されている点に注目。
   it('extracts existing metadata without adding a catalog entry type', async () => {
     const sessionId = 'session-small';
     const { filePath, size } = await writeEntries(sessionId, [
@@ -79,6 +95,9 @@ describe('transcript session catalog', () => {
     });
   });
 
+  // 【補足】ユーザー発言が /resume などのスラッシュコマンドだけ（<command-name> タグのみ）の
+  // セッションは、再開しても意味がないため resumability が 'no' になることを確認する。
+  // ファイル全体が読み取り上限内に収まり「全部見た上で」判断できるケース。
   it('filters a complete command-only transcript within the fixed budget', async () => {
     const sessionId = 'session-command-only';
     const { filePath, size } = await writeEntries(sessionId, [
@@ -109,6 +128,9 @@ describe('transcript session catalog', () => {
     expect(metadata.resumability).toBe('no');
   });
 
+  // 【補足】最初のプロンプトが読み取り上限の 2 倍もある巨大ファイルの場合。
+  // 1 行目の JSON が先頭チャンクで途切れていても、途中までの文字列から表示名を取り出せること、
+  // かつ実際に読んだバイト数がちょうど上限（先頭＋末尾）で止まっていることを確認する。
   it('extracts a giant first prompt while reading at most the head and tail', async () => {
     const sessionId = 'session-large';
     const { filePath, size } = await writeEntries(sessionId, [
@@ -154,6 +176,9 @@ describe('transcript session catalog', () => {
     expect(metadata.bytesRead).toBe(SESSION_CATALOG_MAX_READ_BYTES);
   });
 
+  // 【補足】大きなファイルで、読めた範囲にユーザー発言が見つからず判断がつかない場合は、
+  // 'no' と決めつけて一覧から消すのではなく 'unknown'（不明）として残すことを確認する。
+  // 古い形式（legacy）のトランスクリプトを誤って隠さないための保守的な挙動。
   it('keeps a large legacy transcript when bounded metadata is inconclusive', async () => {
     const sessionId = 'session-unknown';
     const { filePath, size } = await writeEntries(sessionId, [

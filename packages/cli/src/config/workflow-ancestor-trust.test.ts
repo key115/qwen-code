@@ -36,6 +36,19 @@ import {
 } from './settings.js';
 import { isWorkflowAncestorDirectorySafe } from './workflow-ancestor-directory-safety.js';
 
+// 【補足】このファイルの役割: createLocalWorkflowAncestorTrustProvider()（trustedFolders.ts）の結合テスト。
+// 保存済みワークフロー（.qwen/workflows/*.js）は作業ディレクトリ（target）の祖先ディレクトリからも探索されるが、
+// 祖先のスクリプトを無条件に読むと、信頼していない上位ディレクトリのコードを実行してしまう恐れがある。
+// このプロバイダーは祖先ディレクトリの配列を受け取り、それぞれ読み込んでよいかを boolean 配列で返す
+// （core の agents/runtime/workflow-saved.ts の listSavedWorkflows / resolveSavedWorkflowScript から呼ばれる）。
+// 判定の流れ:
+//   1. フォルダ信頼機能が無効 → ディレクトリの安全性（world-writable でないか）だけで判定
+//   2. IDE がワークスペースを未信頼と報告 → すべて拒否（IDE の信頼は「拒否」方向にだけ効く）
+//   3. trustedFolders.json を毎回読み直し、不正・欠落・読み取り失敗ならすべて拒否（古いキャッシュは使わない）
+//   4. target 自体が信頼されていなければすべて拒否、信頼されていれば各祖先を個別に判定
+// テスト名の H02 / H03 / R1-xx は、設計・レビュー時の要件や指摘の番号と思われる【推測】。
+// 実際の一時ディレクトリに trustedFolders.json を書き、QWEN_CODE_TRUSTED_FOLDERS_PATH でそれを読ませている。
+
 describe('local workflow ancestor trust', () => {
   let directory: string;
   let rulesPath: string;
@@ -70,6 +83,8 @@ describe('local workflow ancestor trust', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
+  // 【補足】子ディレクトリ（target）を信頼しても、親（packages, repo）まで信頼したことにはならない。
+  // provider の戻り値は引数の祖先配列と同じ順序の boolean 配列。
   it('H02 does not turn a trusted child into an ancestor grant', async () => {
     writeRules({ [target]: TrustLevel.TRUST_FOLDER });
     const provider = createLocalWorkflowAncestorTrustProvider(enabled);
@@ -108,6 +123,9 @@ describe('local workflow ancestor trust', () => {
   it
     .skipIf(process.platform === 'win32')
     .each(['ancestor', 'qwen', 'workflows'] as const)(
+    // 【補足】攻撃シナリオの再現: リポジトリ境界（.git）を偽装し、誰でも書き込めるディレクトリに evil.js を置く。
+    // world-writable（0o1777: スティッキービット付き全員書き込み可）な間はワークフローとして見つからず読み込みも失敗し、
+    // 権限を 0o775 に戻すと読み込めることで、拒否の原因がディレクトリ権限であることを確かめている。
     'R1-30 rejects a forged Git boundary with world-writable %s',
     async (component) => {
       const workflowDirectory = path.join(repo, '.qwen', 'workflows');
@@ -163,6 +181,9 @@ describe('local workflow ancestor trust', () => {
     ]);
   });
 
+  // 【補足】フォルダ信頼機能の有効/無効はワークスペース（リポジトリ側）の設定では変えられず、運用者（ユーザー/システム）
+  // スコープの値に従うことの確認。リポジトリが自分で信頼チェックを無効化できると防御が無意味になるため。
+  // LoadedSettings のコンストラクター引数は順に system / systemDefaults / user / workspace の各設定ファイル、isTrusted、移行済みスコープ。
   it.each([false, true])(
     'R1-22 uses operator trust when workspace declares enabled=%s',
     async (workspaceEnabled) => {
@@ -223,6 +244,8 @@ describe('local workflow ancestor trust', () => {
     expect(fresh.isPathTrusted(repo)).not.toBe(true);
   });
 
+  // 【補足】外部で trustedFolders.json が書き換えられた（信頼の取り消し・復元）場合、プロバイダーは毎回読み直して即座に
+  // 反映する。一方、通常の loadTrustedFolders() のキャッシュ（同一オブジェクト）は変えずに残す。
   it('H02 re-reads external revocation and restoration without resetting the cached API', async () => {
     writeRules({ [repo]: TrustLevel.TRUST_FOLDER });
     const cached = loadTrustedFolders();
@@ -289,6 +312,8 @@ describe('local workflow ancestor trust', () => {
     ]);
   });
 
+  // 【補足】IDE（VS Code 拡張など）から届くワークスペースの信頼状態は、未信頼なら拒否に使うが、信頼済みでも
+  // trustedFolders.json の判定を上書きして許可することはない（deny-only）。フォルダ信頼機能が無効ならそもそも参照しない。
   it('H02 treats IDE trust as deny-only while folder trust is enabled', async () => {
     writeRules({ [repo]: TrustLevel.TRUST_FOLDER });
     const provider = createLocalWorkflowAncestorTrustProvider(enabled);

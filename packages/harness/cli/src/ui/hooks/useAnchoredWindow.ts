@@ -12,6 +12,11 @@ import {
   type AnchoredWindowResult,
 } from '../utils/anchoredWindow.js';
 
+// 【補足】このファイルの役割: ../utils/anchoredWindow.ts の純粋関数 anchoredWindow()（長い履歴の末尾側だけを
+// 表示する「窓」の計算）を React フックとして包み、前回のアンカー（窓の開始位置）を描画をまたいで保持する。
+// - 呼び出し元: hooks/useConversationContent.tsx、components/TranscriptHistoryView.tsx。
+// - これにより、履歴に 1 件追記されるたびに表示範囲がずれて全行が再描画される、という負荷を避ける。
+// - conversationKey（会話の識別子）が変わったら、前の会話のアンカーを使わず窓を最初から計算し直す。
 export type HistoryConversationKey = string | number;
 
 export interface UseAnchoredWindowOptions<Item, Key> {
@@ -37,6 +42,8 @@ export function useAnchoredWindow<Item, Key>(
   options: UseAnchoredWindowOptions<Item, Key>,
 ): AnchoredWindowResult<Item, Key> {
   const { capacity, step, keyOf, enabled = true } = options;
+  // 【補足】アンカーは useState ではなく useRef に保持する。ref の書き換えは再描画を起こさないので、
+  // 「前回の結果を次回の計算の入力にする」用途に向いている。
   const stateRef = useRef<AnchoredWindowState<Key>>({
     conversationKey,
     anchor: null,

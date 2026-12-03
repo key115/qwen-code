@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Qoder ゲートウェイが要求する識別用ヘッダー（クライアント種別・バージョン・
+// リクエスト ID・セッション ID・ターン ID）を付与するバルブ。outboundPipelineFactory.ts で retry の後、transport の直前に置かれる。
+// サーバー側はこれらで利用量の計上やログの相関を行う。
+
 import { randomUUID } from 'node:crypto';
 
 import { BaseValve } from '../../../../../client/pipeline/valve/valve.js';
@@ -22,6 +26,11 @@ export interface QoderAttributionValveOptions {
  * Sits after the retry stage so every physical send gets a fresh
  * `X-Request-Id`, while `X-Session-Id` and `X-Request-Set-Id` stay stable for
  * the session and user turn.
+ *
+ * 日本語
+ * Qoder の帰属（attribution）ヘッダーと、リクエストごとの相関ヘッダーを付ける。
+ * 再試行（retry）段の後ろに置かれているので、物理的な送信のたびに新しい `X-Request-Id` が振られる。
+ * 一方 `X-Session-Id` と `X-Request-Set-Id` はセッション・ユーザーターンの間は同じ値のまま。
  */
 export class QoderAttributionValve extends BaseValve {
   private readonly generateId: () => string;
@@ -41,6 +50,8 @@ export class QoderAttributionValve extends BaseValve {
     if (request.requestSetId) {
       request.setHeader('X-Request-Set-Id', request.requestSetId);
     }
+    // 【補足】`!` は非 null アサーション（「null ではない」とコンパイラに伝えるだけで実行時チェックはしない）。
+    // transport より前のバルブなので次段は必ず存在する。
     await this.getNext()!.invoke(request, response);
   }
 }

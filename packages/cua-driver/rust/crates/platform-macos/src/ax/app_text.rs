@@ -1,4 +1,12 @@
 use super::bindings::*;
+// 【補足】このファイルの役割: AX 要素からテキストを「書式付き」で読み取り、Markdown 風の文字列に変換する。
+// - read_rich_text(): AXTextArea の属性付き文字列（太字・斜体・下線・取り消し線・上付き/下付き・リンク）を
+//   Markdown に変換する。ax/tree.rs のツリー走査と tools/select_text.rs から呼ばれる
+// - associated_title(): ラベル要素（AXTitleUIElement）からタイトルを読む（ax/tree.rs）
+// - element_url() / markdown_link(): リンクの URL 取得と Markdown リンク生成（tree.rs, projection.rs, set_value.rs）
+// 重要なのは RichText::source_offsets で、Markdown 上の位置から元テキスト上の位置（UTF-16 単位）へ
+// 対応付けられる。select_text が Markdown で指定された範囲を、実際の AXSelectedTextRange に
+// 変換するのに使う。macOS の文字列位置は UTF-16 単位なので、Rust の UTF-8 文字列とは別に数える必要がある。
 use core_foundation::{
     attributed_string::{
         CFAttributedStringGetAttributes, CFAttributedStringGetLength, CFAttributedStringGetString,
@@ -12,6 +20,8 @@ use core_foundation::{
     url::{CFURLGetString, CFURLGetTypeID},
 };
 
+// 【補足】パラメータ付き属性（範囲を渡して属性付き文字列を得る等）の読み取り関数と、
+// 属性付き文字列に含まれる書式キー（フォント、下線、リンクなど）の定数を FFI で宣言する。
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCopyParameterizedAttributeValue(
@@ -29,12 +39,15 @@ extern "C" {
     static kAXLinkTextAttribute: CFStringRef;
 }
 
+// 【補足】フォント名から実際のフォントを作り、太字・斜体などの特性（symbolic traits）を調べるための CoreText 関数。
 #[link(name = "CoreText", kind = "framework")]
 extern "C" {
     fn CTFontCreateWithName(name: CFStringRef, size: f64, matrix: CFTypeRef) -> CFTypeRef;
     fn CTFontGetSymbolicTraits(font: CFTypeRef) -> u32;
 }
 
+// 【補足】以下の小さなヘルパーは CF の値を型を確認しながら Rust の値に変換する。
+// CF の値は「何でも入る」CFTypeRef（Java の Object に近い）なので、型 ID を比べてから変換する。
 unsafe fn copy_attribute(element: AXUIElementRef, name: &str) -> Option<CFType> {
     let name = CFString::new(name);
     let mut value = std::ptr::null();
@@ -50,6 +63,7 @@ unsafe fn string(value: CFTypeRef) -> Option<String> {
     Some(CFString::wrap_under_get_rule(value.cast()).to_string())
 }
 
+// 【補足】CFNumber だけでなく CFBoolean も 0.0 / 1.0 として受け付ける（アプリによって下線等の値の型が違うため）。
 unsafe fn number(value: CFTypeRef) -> Option<f64> {
     if value.is_null() {
         return None;
@@ -73,6 +87,9 @@ unsafe fn attribute(attributes: CFDictionaryRef, key: CFStringRef) -> CFTypeRef 
     CFDictionaryGetValue(attributes, key.cast())
 }
 
+// 【補足】入力欄などに付いたラベル要素（AXTitleUIElement）を読み、その要素の識別情報とタイトル文字列を返す。
+// タイトルは AXTitle を優先し、空なら AXValue を使う。`complete` は読み取りが途中で失敗していないかを
+// 呼び出し側に伝えるフラグで、`&=` で 1 つでも不完全なら false になる。
 pub(super) unsafe fn associated_title(
     element: AXUIElementRef,
     complete: &mut bool,
@@ -96,6 +113,7 @@ pub(crate) unsafe fn element_url(element: AXUIElementRef) -> Option<String> {
     url(value.as_CFTypeRef())
 }
 
+// 【補足】URL 値は CFURL の場合と単なる文字列の場合があるので、両方を文字列に変換する。
 unsafe fn url(value: CFTypeRef) -> Option<String> {
     if value.is_null() {
         None
@@ -106,6 +124,7 @@ unsafe fn url(value: CFTypeRef) -> Option<String> {
     }
 }
 
+// 【補足】Markdown で特別な意味を持つ文字の前に `\` を付けて、ただの文字として表示させる。
 fn escape_markdown(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -117,6 +136,7 @@ fn escape_markdown(text: &str) -> String {
     escaped
 }
 
+// 【補足】リンク先 URL は `<...>` で囲んで出力するので、それを壊す文字（`<` `>` `\` 改行）を % エンコードする。
 fn markdown_destination(url: &str) -> String {
     url.replace('\\', "%5C")
         .replace('<', "%3C")
@@ -133,6 +153,10 @@ pub(super) fn markdown_link(text: &str, url: &str) -> String {
     )
 }
 
+// 【補足】書式付きテキストの読み取り結果。
+// - text: 元のプレーンテキスト
+// - markdown: 書式を Markdown 記法にしたテキスト
+// - source_offsets: markdown の UTF-16 位置 i → text の UTF-16 位置 への対応表（長さは markdown の長さ + 1）
 #[derive(Debug, Clone)]
 pub struct RichText {
     pub text: String,
@@ -140,6 +164,9 @@ pub struct RichText {
     pub source_offsets: Vec<usize>,
 }
 
+// 【補足】変換中のテキストと位置対応表を一緒に持つ作業用の型。offsets[i] は、出力テキストの
+// UTF-16 位置 i が元テキストのどの位置に当たるかを表す。追加した記号（`*` や `<u>` など）の位置は、
+// 隣接する元テキストの位置に対応付ける。
 #[derive(Default)]
 struct MappedText {
     text: String,
@@ -147,6 +174,9 @@ struct MappedText {
 }
 
 impl MappedText {
+    // 【補足】プレーンテキストから MappedText を作る。escape が真なら Markdown の特殊文字をエスケープし、
+    // 追加した `\` は直後の文字と同じ元位置に対応付ける。絵文字など UTF-16 で 2 単位になる文字は
+    // len_utf16() の数だけ位置を進める。
     fn plain(text: &str, escape: bool) -> Self {
         let mut value = Self {
             text: String::new(),
@@ -167,6 +197,8 @@ impl MappedText {
         value
     }
 
+    // 【補足】前後に記号（例: `**` と `**`）を付ける。prefix の位置は元テキストの先頭（0）、
+    // suffix の位置は末尾に対応付ける。
     fn wrap(self, prefix: &str, suffix: &str) -> Self {
         let length = *self.offsets.last().unwrap_or(&0);
         let mut offsets = vec![0; prefix.encode_utf16().count()];
@@ -178,6 +210,8 @@ impl MappedText {
         }
     }
 
+    // 【補足】別の MappedText を後ろに連結する。other の位置は自分の末尾位置（base）だけずらして足す。
+    // other.offsets の先頭（0）は自分の末尾と同じ位置なので skip(1) で重複を避ける。
     fn append(&mut self, other: Self) {
         let base = *self.offsets.last().unwrap_or(&0);
         if self.offsets.is_empty() {
@@ -194,6 +228,8 @@ impl MappedText {
     }
 }
 
+// 【補足】1 区間（run）の書式。traits はフォント特性のビット（1 = 斜体、2 = 太字）、
+// script は 1 = 上付き、-1 = 下付き、0 = 通常。PartialEq を導出して、同じ書式の隣接区間をまとめるのに使う。
 #[derive(Default, PartialEq, Eq)]
 struct TextStyle {
     traits: u32,
@@ -204,6 +240,9 @@ struct TextStyle {
 }
 
 impl TextStyle {
+    // 【補足】1 区間のテキストを書式付き Markdown にする。行ごとに処理し、行頭・行末の空白は記号の外に出す
+    // （`** text**` のように空白が記号の内側に入ると Markdown として解釈されないため）。
+    // 内側から 斜体 → 太字 → 取り消し線 → 下線 → 上付き/下付き → リンク の順に包む。
     fn render_mapped(&self, text: &str) -> MappedText {
         let mut rendered = MappedText::default();
         for line in text.split_inclusive('\n') {
@@ -243,6 +282,8 @@ impl TextStyle {
     }
 }
 
+// 【補足】属性辞書（CFDictionary）から TextStyle を作る。フォントは名前とサイズから実フォントを作って
+// 太字/斜体のビットだけ取り出す（& 3）。リンクは AX 要素の場合と URL 値の場合の両方に対応する。
 unsafe fn text_style(attributes: CFDictionaryRef) -> TextStyle {
     let mut style = TextStyle::default();
     let font = attribute(attributes, kAXFontTextAttribute);
@@ -283,6 +324,12 @@ unsafe fn text_style(attributes: CFDictionaryRef) -> TextStyle {
     style
 }
 
+// 【補足】属性付き文字列（CFAttributedString）全体を RichText に変換する。手順:
+// 1. 文字列を UTF-16 に変換し、長さが CF 側の長さと一致することを確認する
+// 2. 先頭から順に「同じ属性が続く範囲（run）」を取得し、TextStyle に変換する。
+//    書式が同じ隣接 run は連結する（言語属性など無関係な境界で記号が分断されないように）
+// 3. どこにも書式がなければエスケープもしないプレーンテキストを、書式があれば run ごとに Markdown を生成する
+// 範囲が不正（サロゲートペアの途中で区切られる等）な場合は None を返し、呼び出し側は通常の値表示に戻る。
 unsafe fn render_attributed(value: CFTypeRef) -> Option<RichText> {
     if value.is_null() || CFGetTypeID(value) != CFAttributedStringGetTypeID() {
         return None;
@@ -332,6 +379,7 @@ unsafe fn render_attributed(value: CFTypeRef) -> Option<RichText> {
     })
 }
 
+// 【補足】パラメータ付き属性を読み、結果を RichText に変換する。
 unsafe fn parameterized(
     element: AXUIElementRef,
     name: &str,
@@ -352,6 +400,10 @@ unsafe fn parameterized(
     render_attributed(value?.as_CFTypeRef())
 }
 
+// 【補足】書式付きテキストを読む入口。現在は AXTextArea だけが対象で、ソースコード表示用の
+// テキストエリアは除外する（コードを Markdown として装飾すると誤解を招くため【推測】）。
+// 全文の範囲（0〜UTF-16 長）を AXValue で包んで AXAttributedStringForRange を読み、
+// 得たテキストが AXValue と一致するときだけ採用する（途中で値が変わった場合の不整合を避ける）。
 pub(crate) unsafe fn read_rich_text(
     element: AXUIElementRef,
     role: &str,
@@ -398,6 +450,8 @@ mod tests {
         number::CFNumber,
     };
 
+    // 【補足】書式記号やエスケープを付けた後も、source_offsets で絵文字・漢字・英字の位置が元テキストへ正しく
+    // 戻せること、対応表の長さと末尾値、単調増加であることを確認する（select_text の範囲変換の前提）。
     #[test]
     fn formatting_maps_visible_utf16_boundaries_to_source() {
         let style = TextStyle {
@@ -425,6 +479,8 @@ mod tests {
         assert!(mapped.offsets.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 
+    // 【補足】実際の CFAttributedString で、絵文字に下線、漢字に取り消し線を付けたとき、
+    // それぞれが独立した記号で囲まれ、Unicode が壊れないことを確認する。
     #[test]
     fn real_attributed_string_runs_preserve_unicode_and_independent_styles() {
         let mut value = CFMutableAttributedString::new();
@@ -460,6 +516,7 @@ mod tests {
         }
     }
 
+    // 【補足】書式が一切ない場合は Markdown エスケープを加えず、元テキストそのままになることを確認する。
     #[test]
     fn unstyled_attributed_text_does_not_add_markdown_escapes() {
         let value = core_foundation::attributed_string::CFAttributedString::new(&CFString::new(
@@ -470,6 +527,7 @@ mod tests {
         assert_eq!(rendered.text, "  x_[y]*\n");
     }
 
+    // 【補足】リンクのラベルは Markdown エスケープ、リンク先は `<>` 内を壊す文字を % エンコードすることを確認する。
     #[test]
     fn links_escape_labels_and_destination_boundaries() {
         assert_eq!(
@@ -478,6 +536,8 @@ mod tests {
         );
     }
 
+    // 【補足】太字斜体フォントとリンクが全体に付き、一部にだけ無関係な言語属性（AXLanguage）が付いても、
+    // 区間が分断されず 1 つの `[***...***](<url>)` になり、行頭の空白は記号の外に出ることを確認する。
     #[test]
     fn real_font_link_runs_keep_combined_styles_and_ignore_irrelevant_boundaries() {
         let mut value = CFMutableAttributedString::new();
@@ -533,6 +593,7 @@ mod tests {
         }
     }
 
+    // 【補足】上付き・下付きが <sup> / <sub> として区別されることを確認する（H2O と x² の意味が変わらないように）。
     #[test]
     fn real_superscript_and_subscript_preserve_distinct_formula_meaning() {
         let mut value = CFMutableAttributedString::new();
@@ -560,6 +621,8 @@ mod tests {
         }
     }
 
+    // 【補足】絵文字（UTF-16 で 2 単位）の途中で属性範囲が区切られた場合、テキストを壊さず None で
+    // フォールバックすることを確認する。
     #[test]
     fn invalid_unicode_attribute_boundary_falls_back_instead_of_changing_text() {
         let mut value = CFMutableAttributedString::new();

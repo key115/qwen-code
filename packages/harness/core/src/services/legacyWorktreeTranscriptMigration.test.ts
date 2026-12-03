@@ -22,6 +22,20 @@ import {
 import { makeFakeConfig } from '../test-utils/config.js';
 import { readAgentTaskRecord } from '../agents/agent-task-runtime.js';
 
+// 【補足】このファイルの役割: legacyWorktreeTranscriptMigration.ts の
+// migrateLegacyWorktreeTranscript() の統合寄りテスト（実ファイルを一時ディレクトリに作って検証）。
+// 旧バージョンではワークツリー内で開始したセッションの会話ログ（JSONL）が
+// ワークツリー側のバケット（プロジェクトごとの保存場所）に置かれていた。
+// この関数は、それを元のプロジェクト（originalCwd）側のバケットへ移す。ただし安全第一で、
+//   - 移動先に別の JSONL が既にあれば上書きしない
+//   - I/O 失敗時は元の JSONL を残し、例外も投げない（ログだけ）
+//   - サブエージェントの記録など関連成果物（artifacts）があるセッションは移動せず丸ごと残す
+// という方針になっている。実際の移動は呼び出し側から渡される relocate コールバック
+// （TranscriptWriter.relocate）が排他的に行う。
+
+// 【補足】HOME 環境変数を一時ディレクトリに差し替え（vi.stubEnv）、設定ホームのキャッシュもリセットして
+// 本物の ~/.qwen 配下を汚さないようにしている。afterEach で元に戻す。
+
 describe('legacyWorktreeTranscriptMigration', () => {
   let tempHome: string;
   let originalCwd: string;
@@ -40,6 +54,11 @@ describe('legacyWorktreeTranscriptMigration', () => {
     await fs.rm(originalCwd, { recursive: true, force: true });
   });
 
+  // 【補足】移動先に既にファイルがある場合の 2 パターン:
+  // - different-copy: 中身の違う別ファイル（'existing'）→ 上書きせず、Writer は元のパスのまま
+  // - same-inode: ハードリンク（fs.link）で同じ実体を指している → 実質同じファイルなので
+  //   移動が成立し、元パスは消え、Writer は移動先パスを指す
+  // どちらも例外を投げず resolves.toBeUndefined() になることを確認する。
   it.each(['different-copy', 'same-inode'] as const)(
     'handles an existing destination without overwriting another transcript: %s',
     async (kind) => {
@@ -104,6 +123,7 @@ describe('legacyWorktreeTranscriptMigration', () => {
     },
   );
 
+  // 【補足】relocate が I/O エラーで失敗しても、例外を外へ漏らさない（セッション再開を止めない）ことを確認。
   it('keeps the selected JSONL when exclusive relocation fails', async () => {
     const sessionId = 'session-io-failure';
     const selectedPath = path.join(tempHome, 'selected', `${sessionId}.jsonl`);
@@ -118,6 +138,7 @@ describe('legacyWorktreeTranscriptMigration', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】正常系。関連成果物が無ければ relocate が originalCwd を引数に呼ばれることを確認。
   it('relocates to the original bucket after exclusive relocation succeeds', async () => {
     const sessionId = 'session-migrated';
     const selectedPath = path.join(tempHome, 'selected', `${sessionId}.jsonl`);
@@ -134,6 +155,15 @@ describe('legacyWorktreeTranscriptMigration', () => {
     expect(relocate).toHaveBeenCalledWith(originalCwd);
   });
 
+  // 【補足】サブエージェント（子エージェント）の記録を持つ旧セッションのケース。
+  // メイン JSONL とサブエージェントの記録・タスクレコード（task-*.json）は一体なので、
+  // 一部だけ移すと復元元を失ったり、移動先の同じ ID の別コピーと混ざったりする。そこで:
+  //   1. 旧バケットにメイン会話とサブエージェント会話、完了済みタスクレコードを作る
+  //   2. 移動先の状態を 3 通り用意（空 / 実行中タスクレコードあり / 別の JSONL あり）
+  //   3. 移行を実行 → 関連成果物があるので移動されず、Writer は旧パスのまま
+  //   4. Writer の正確なパスからタスクレコード・サブエージェント記録を読め、追記（再開）もできる
+  //   5. 移動先の既存ファイルは一切変更されていない
+  // ことを確認する。
   it.each(['empty-target', 'existing-task', 'different-transcript'] as const)(
     'keeps a legacy session and its subagents together without mixing copies (%s)',
     async (target) => {
@@ -196,6 +226,10 @@ describe('legacyWorktreeTranscriptMigration', () => {
             }),
         });
         // 精确选择是关联产物的身份来源，不能从 originalCwd 的同 ID 副本混读。
+        // （訳）正確に選ばれた JSONL のパスこそが関連成果物の出所を決める。originalCwd 側にある
+        // 同じ ID の別コピーから混ぜて読んではならない。
+        // 【補足】そのため config に「現在の会話ログのパス＝Writer の実パス」を返すバインディングを登録し、
+        // readAgentTaskRecord / readSubagentTranscript がそこを基準に読むことを検証している。
         const config = makeFakeConfig({
           targetDir: originalCwd,
           cwd: originalCwd,

@@ -26,6 +26,19 @@ import static org.assertj.core.api.Assertions.assertThat;
  * cannot reproduce the gap-lock deadlock, so only MySQL witnesses the fix:
  * every concurrent registration must return, and the generations must be
  * exactly 1..N with no lost update.
+ *
+ * 日本語
+ * 実際の InnoDB（MySQL のストレージエンジン）上で、初回登録が同時に行われるケースを検証する。
+ * セッションのルート行に対するレコードロックが無いと、まだバインディング行が無いセッションを
+ * 2 つのタブが同時に登録したとき、両者が「存在しない行」に対して互いに衝突しないギャップロック
+ * （gap lock）を取り、その後の INSERT 同士がデッドロック（エラー 1213）する。結果は登録成功ではなく
+ * HTTP 500 になってしまう。H2 のテストではギャップロックのデッドロックを再現できないので、修正を
+ * 確認できるのは MySQL だけ。条件: 同時に行った登録がすべて返り、世代番号がちょうど 1..N で
+ * 更新の取りこぼし（lost update）が無いこと。
+ *
+ * 【補足】ClientFilesRelayStore は「クライアント（ブラウザー等）側のファイルシステムを、サーバー上の
+ * Runtime から読み書きするための中継接続」をセッションに紐付けて保存するストア。新しい登録は前の登録を
+ * 置き換え、世代番号（generation）を 1 増やす（古い接続からの遅れた応答を世代で弾くため）。
  */
 class ClientFilesRelayRegistrationMySqlIT {
     private static final String TENANT = "tenant-cf-register";
@@ -59,6 +72,12 @@ class ClientFilesRelayRegistrationMySqlIT {
         }
     }
 
+    // 【補足】手順:
+    // 1. 仮想スレッド（Java 21 の軽量スレッド, startVirtualThread）を 8 本起動し、全員 start ラッチで待機させる。
+    // 2. start.countDown() で一斉に registerCapturingPrevious（前の登録を取得しつつ新規登録）を実行させる。
+    // 3. done ラッチで全員の終了を待ち、例外ゼロ・世代番号が 1〜8 の重複なし連番であることを確認する。
+    // 4. 最終的に残る登録は世代 8 で、有効（active）であること。
+    // CountDownLatch は Java の同期プリミティブで、カウントが 0 になるまで await() が待つ。
     @Test
     @Timeout(60)
     void concurrentFirstRegistrationsSerializeWithoutDeadlock() throws Exception {

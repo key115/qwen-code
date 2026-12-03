@@ -17,6 +17,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** FG4: two Brokers on one database, and a database that goes away.
  * FG4。一つのデータベースを使う二つの Broker と、途中で利用できなくなるデータベースを扱う。
+ *
+ * 【補足】このファイルの役割: 「fault-gate」タグの障害注入テスト（FG4）。FaultGateRig が実際の Broker を
+ * 別プロセス（BrokerProcess）として起動し、Runtime との通信は FaultProxy、DB との通信は TcpRelay を経由させる。
+ * これにより「応答を保留する」「DB 接続を切断する」「プロセスを SIGSTOP で凍結する」といった障害を外から注入し、
+ * ツール実行記録（ToolExecutionRecord）が二重実行・上書き・誤報告を起こさないことを確かめる。
+ * 用語: dispatch lease / claim（操作権）= どの Broker がその実行を担当中かを示す期限付きの所有権。
+ * settle（確定）= 実行結果を最終状態として記録すること。
  */
 @Tag("fault-gate")
 class ConcurrencyStorageFaultGateTest {
@@ -27,6 +34,7 @@ class ConcurrencyStorageFaultGateTest {
         rig = FaultGateRig.open();
     }
 
+    // 【補足】各テストごとに新しい障害注入環境（DB・プロキシ・Broker プロセス群）を作り、終了時に破棄する。
     @AfterEach
     void closeRig() throws Exception {
         if (rig != null) {
@@ -43,6 +51,23 @@ class ConcurrencyStorageFaultGateTest {
      * Broker is asked afterwards may reach the Runtime. The unit test for
      * #12477 covers the narrower window between claim and execute, which a
      * signal cannot hit reliably.
+     *
+     * 日本語
+     * #12477 の趣旨に沿った、プロセス単位の引き継ぎ（takeover）の検証。ディスパッチ中の Broker が
+     * ディスパッチのリース期限を過ぎても凍結（SIGSTOP）されたままになり、2 つ目の Broker がワーカーを
+     * 引き取って証拠（evidence）から呼び出しを確定させる。その後、古い Broker を解凍し、まだ待っていた
+     * ワーカーの応答を渡す。この遅れて届いた応答が確定済みの記録を上書きしてはならず、その後古い Broker に
+     * 何を要求しても Runtime に到達してはならない。#12477 の単体テストは、claim から execute までの
+     * より狭い時間帯を対象とする（シグナルでは確実に狙えない区間のため）。
+     *
+     * 【補足】手順:
+     *   1. stale（古い）と takeover（引き継ぎ）の 2 つの Broker を同じ DB に向けて起動する。
+     *   2. stale でツール呼び出しを作成し、Runtime からの execute 応答をプロキシで保留する
+     *      （コマンド自体は実行済みで marker ファイルに "ran" が書かれている）。
+     *   3. stale を DB 呼び出しの合間で凍結し、ディスパッチリースの失効を待つ。
+     *   4. takeover が acquire すると、ワーカーの識別を 2 回検証したうえで記録を SETTLED にする。
+     *   5. stale を解凍して保留していた応答を渡しても、記録は SETTLED のまま・バージョンも変わらない。
+     *   6. stale への再要求はすべて確定記録から答え、Runtime への通信は 0 回、execute は全体で 1 回だけ。
      */
     @Test
     void aStaleBrokerStaysSilentAfterADispatchTakeover() throws Exception {
@@ -124,6 +149,13 @@ class ConcurrencyStorageFaultGateTest {
         assertEquals(0, takeoverProxy.count("execute"));
     }
 
+    // 【補足】実行結果をコミットする瞬間に DB が落ちた場合の検証。
+    //   1. execute 応答を保留した状態で DB への中継を切断（cut）し、その後で応答を通す。
+    //   2. Broker のコミット試行は数回（4 回以下）で止まり、無限リトライしないこと。
+    //   3. コミットできなかった結果を「成功」として報告しないこと（get が失敗する）。
+    //   4. DB 復旧後も記録は EXECUTING のまま残る（現状は自動再試行がない仕様）。
+    //   5. 操作権が失効した後、同じキーの要求で UNKNOWN → reconcile で RESOLVED となり、
+    //      Runtime 側の証拠から success で確定する。コマンドは再実行されない（execute 1 回）。
     @Test
     void aDatabaseOutageDuringTheResultCommitNeverSettles()
             throws Exception {
@@ -189,6 +221,13 @@ class ConcurrencyStorageFaultGateTest {
      * and wedge the takeover on them, which is not the fault under test.
      * Each repository call opens its own connection, so a relay with no open
      * connection means the Broker is between calls.
+     *
+     * 日本語
+     * DB トランザクションの途中で凍結された Broker は行ロックを保持したままになり、引き継ぎ側がそのロックで
+     * 止まってしまう。それは今回検証したい障害ではない。リポジトリ呼び出しはそれぞれ専用の接続を開くので、
+     * 中継（relay）に開いた接続が 1 つもなければ、Broker は呼び出しと呼び出しの合間にいると判断できる。
+     *
+     * 【補足】凍結 → 接続がアイドルか確認 → ダメなら解凍して少し待ち再挑戦、を最大 100 回繰り返す。
      */
     private static void freezeBetweenDatabaseCalls(BrokerProcess broker,
             TcpRelay database) throws InterruptedException {

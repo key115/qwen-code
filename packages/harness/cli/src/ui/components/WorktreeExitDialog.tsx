@@ -27,6 +27,14 @@ import {
 } from '@qwen-code/core';
 import { useConfig } from '../contexts/ConfigContext.js';
 
+// 【補足】このファイルの役割: ワークツリー（git worktree）セッションを終了するときに表示する確認ダイアログ。
+// ワークツリー = 同じリポジトリの別ブランチを別ディレクトリにチェックアウトした作業場所。
+// エージェントがメインの作業ツリーを汚さずに作業するために使われる。
+// 1. 表示直後に core の worktreeSessionService.finalize({action:'inspect'}) で未コミット変更数とコミット数を調べる
+// 2. ユーザーに「保持（keep）」か「削除（remove）」かを選ばせる（Esc は安全側の keep）
+// 3. 選択に応じて finalize({action:'keep'|'remove'}) を呼び、結果メッセージを onDone で返す
+// 呼び出し元: DialogManager.tsx が描画し、onDone は AppContainer.tsx の closeWorktreeExitDialog（終了フック実行→プロセス終了）。
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -62,6 +70,11 @@ export function WorktreeExitDialog({
 
   const { path: worktreePath, baseSha, originalHeadCommit } = worktreeSettings;
 
+  // 【補足】core の worktreeSessionService.finalize() に渡すコンテキストを作る。
+  // セッション ID や状態記録関数、（フックシステムがあれば）WorktreeRemove フックの実行アダプタを束ねる。
+  // `as const` は 'runtime' を string ではなくリテラル型として扱わせるための TypeScript 構文。
+  // `Parameters<typeof fn>` は関数の引数型をタプルで取り出すユーティリティ型（Java にはない仕組み）。
+
   function createServiceContext() {
     const hookSystem = config.getHookSystem();
     return {
@@ -82,6 +95,11 @@ export function WorktreeExitDialog({
 
   // ── Load change counts on mount ──
   // 初回表示時に変更件数を取得する。
+  // 【補足】useEffect は描画後に副作用を実行する React のフック。戻り値の関数はアンマウント時の後始末。
+  // cancelled フラグは、非同期処理の完了前にダイアログが閉じられた場合に state 更新や onDone を
+  // 二重に呼ばないための典型的なガード（AbortController を使わない簡易版）。
+  // 判定の流れ: inspect 失敗 → 安全側で keep / 所有者でない（attached）→ keep / 変更数不明 → フック管理なら選択させ、
+  // Git 管理なら keep / それ以外 → 変更数を表示して選択させる。
   useEffect(() => {
     let cancelled = false;
 
@@ -119,12 +137,17 @@ export function WorktreeExitDialog({
         try {
           // attached Worktree 也可能携带尚待释放的旧 owner 交接；在结束
           // 会话前结算它，避免删除 transcript 后丢失唯一的重试依据。
+          // （訳）attached（他セッションが所有する既存ワークツリーに接続しただけ）の場合でも、
+          // 解放待ちの旧 owner の引き継ぎ情報を持っていることがある。セッション終了前にそれを確定させ、
+          // transcript（会話記録）削除後に唯一の再試行の手がかりを失わないようにする。
           await worktreeSessionService.finalize(createServiceContext(), {
             action: 'keep',
           });
         } catch {
           // 保持既有“附着 Worktree 不做清理”的退出语义；失败时 transcript
           // 仍保留交接标记，删除路径会再次阻止不可恢复的丢失。
+          // （訳）「attached ワークツリーは後始末しない」という従来の終了時の意味を保つ。失敗しても
+          // transcript には引き継ぎマークが残り、削除処理の側で再度ブロックされるので復旧不能な損失は起きない。
         }
         onDone('keep', `Worktree left untouched at ${worktreePath}`);
         return;
@@ -212,11 +235,15 @@ export function WorktreeExitDialog({
         createServiceContext(),
         {
           action: 'remove',
+          // 【補足】変更がある（または不明な）場合は force で強制削除する。ユーザーは警告文を見たうえで
+          // 削除を選んでいるので、ここでの force は「確認済み」の意味。
           force:
             !changeSummaryKnown || changedFileCount > 0 || commitCount > 0,
         },
       );
     } catch (error) {
+      // 【補足】削除処理が例外になっても、ディレクトリ自体がもう無ければ「削除扱い」で報告し、
+      // まだ存在するなら keep 扱いで原因メッセージを返す。
       if (!existsSync(worktreePath)) {
         onDone(
           'remove',
@@ -265,7 +292,7 @@ export function WorktreeExitDialog({
   }
 
   // ── Render ──
-  // ── 描画 ──
+  // ── 描画（ここから下で画面を組み立てる） ──
 
   if (status === 'loading' || status === 'removing' || status === 'keeping') {
     const label =
@@ -286,7 +313,8 @@ export function WorktreeExitDialog({
   // 確認待ちの状態
 
   // Build subtitle
-  // 補足の見出しを組み立てる。
+  // サブタイトル（ダイアログ上部の説明文）を組み立てる。
+  // 【補足】未コミット変更・コミットの有無で、削除時に何が失われるかを具体的に警告する文面を選ぶ。
   const branchName = worktreeSettings.worktreeBranch ?? 'unknown';
   const hasUncommitted = changedFileCount > 0;
   const hasCommits = commitCount > 0;

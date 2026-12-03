@@ -503,14 +503,16 @@ describe('ManagedDingtalkStateStore', () => {
     expect(s.strandedLegacyLedger()).toBeUndefined();
   });
 
+  // 【補足】一度アップグレード済み（キー付き台帳あり）の環境で旧バージョンへ戻して動かし、再び新バージョンに
+  // 戻した場合でも、旧形式台帳に残った受信を検出して報告することを確認する。
   it('still reports a legacy ledger staged after a rollback (keyed ledger exists)', () => {
     const s = store();
     mkdirSync(s.directory, { recursive: true });
-    // （訳）キー付きの台帳が既に存在する（このエントリは一度アップグレード済み）……
     // A keyed ledger already exists (the entry upgraded once)...
+    // （訳）キー付きの台帳が既に存在する（このエントリは一度アップグレード済み）……
     s.save(baseState());
-    // （訳）……その後、アップグレード前のビルドへロールバックすると、新しい旧形式の受信が書き込まれる。
     // ...then a rollback to the pre-upgrade build stages fresh legacy claims.
+    // （訳）……その後、アップグレード前のビルドへロールバックすると、新しい旧形式の受信が書き込まれる。
     writeFileSync(
       join(s.directory, 'managed-state.json'),
       JSON.stringify({

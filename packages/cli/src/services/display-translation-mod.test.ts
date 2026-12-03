@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: display-translation-mod.ts（設定 general.displayLanguage に応じて、
+// アシスタント応答や思考の表示テキストだけを小型モデルで 'zh-CN'（簡体字中国語）/ 'en' へ翻訳する組み込み Mod）
+// の単体テスト。会話履歴（LLM に送る内容）は変えず、画面表示だけを差し替える機能である。
+// 主な検証観点:
+// 1. 設定の読み取り（displayTranslationTarget / modsWanted / drawsTranslatedRows）
+// 2. translateDisplayText の正常系: モデル呼び出しの引数、翻訳不要な入力のスキップ
+// 3. 安全策: 翻訳結果でコード・数式・HTML・リンク先・URL が少しでも変わっていたら翻訳を破棄し undefined を返す
+//    （ユーザーは表示されたコマンドや URL をそのままコピーするので、モデルが改ざんした内容を見せてはならない）
+// 4. 失敗・中断・不完全な応答では undefined（＝原文のまま表示）
+// モデル呼び出しは complete 関数（下の answer() で作る vi.fn()）として注入するので、実モデルには通信しない。
 import { describe, expect, it, vi } from 'vitest';
 import type {
   ModModelCompleteInput,
@@ -24,11 +34,18 @@ const usage = {
   cache_creation_input_tokens: 0,
 };
 
+// 【補足】END は本体と同じ終端マーカー。モデルには翻訳文の末尾にこの行を付けさせ、付いていない応答は
+// 途中で切れた不完全な翻訳とみなして破棄する。
 const END = '\n[QWEN_DISPLAY_END]';
 
+// 【補足】LoadedSettings のうち merged.general / merged.experimental だけを持つ最小のモックを作るヘルパー。
 const settings = (general: unknown, experimental: unknown = {}) =>
   ({ merged: { general, experimental } }) as unknown as LoadedSettings;
 
+// 【補足】設定まわりの小さな関数のテスト。
+// - displayTranslationTarget: displayLanguage が 'zh-CN' か 'en' のときだけその値、他（'off'・'fr'・'zh'・未設定）は undefined
+// - modsWanted: experimental.mods か displayLanguage（翻訳を使う設定）のどちらかが有効なら Mod セッションを起動する
+// - drawsTranslatedRows: 描画箇所の一覧に応答（AssistantMessage）か思考（Thinking）の行が含まれるときだけ翻訳を適用する
 describe('display translation settings', () => {
   it('reads the two targets and nothing else', () => {
     expect(
@@ -58,6 +75,11 @@ describe('display translation settings', () => {
   });
 });
 
+// 【補足】translateDisplayText(original, target, complete, signal, surface?) のテスト。
+// 戻り値は翻訳文、または undefined（翻訳しない＝原文を表示）。surface は 'desktop'（既定）か 'terminal'で、
+// ターミナルでは Ink の描画結果（リンクとして認識される URL など）の基準でも原文と比較する。
+// - answered(text): モデルが回答した結果オブジェクトを作る
+// - answer(translated): 常に translated + END を返すモデル呼び出しのモック（vi.fn）を作る
 describe('translateDisplayText', () => {
   const signal = new AbortController().signal;
   const answered = (text: string): ModModelCompleteResult => ({
@@ -70,6 +92,9 @@ describe('translateDisplayText', () => {
       answered(translated + END),
     );
 
+  // 【補足】正常系: 高速な小型モデル（'haiku' 指定）を 1 回だけ呼び、最大トークン数・タイムアウト（25 秒）・
+  // 「簡体字中国語へ翻訳し、最後に終端マーカー行を付けよ」というシステムプロンプトを渡すこと、
+  // 応答から END を取り除いた翻訳文が返ることを検証する。
   it('translates English into Simplified Chinese with the fast model', async () => {
     const complete = answer('运行测试。');
     await expect(
@@ -89,6 +114,9 @@ describe('translateDisplayText', () => {
     );
   });
 
+  // 【補足】翻訳不要な入力ではモデルを一度も呼ばないことを検証する（無駄な API 呼び出しを避ける）。
+  // 対象: 既に簡体字中国語の文、コードブロック（``` / ~~~ / 4 スペースインデント / 引用内）とインラインコードだけの文、
+  // 閉じていないコードフェンス、記号と数字だけの文（'42 → 43'）など、翻訳すべき地の文（prose）が無いもの。
   it('skips Simplified Chinese, code-only Markdown and empty prose', async () => {
     const complete = answer('运行测试。');
     for (const text of [
@@ -108,6 +136,8 @@ describe('translateDisplayText', () => {
     expect(complete).not.toHaveBeenCalled();
   });
 
+  // 【補足】コード内の中国語（コメントや識別子）は「地の文」として数えないことを検証する。
+  // 地の文 'Use ... here.' は英語なので翻訳が必要と判定され、コード部分は翻訳後もそのまま一致するので採用される。
   it('classifies prose independently from indented, fenced and inline code', async () => {
     const code =
       '\n\n    # 测试运行情况以及输出内容\n    npm test' +
@@ -122,6 +152,7 @@ describe('translateDisplayText', () => {
     expect(complete).toHaveBeenCalledOnce();
   });
 
+  // 【補足】語順の違いでインラインコードやリンクの「順番」が入れ替わるのは許容する（内容と集合が同じならよい）。
   it('accepts a translation that reorders inline code and links', async () => {
     const original =
       'Set `x` in `config.json`, see [docs](https://a.example) and [api](https://b.example).';
@@ -132,6 +163,10 @@ describe('translateDisplayText', () => {
     ).resolves.toBe(translated);
   });
 
+  // 【補足】URL の直後に句読点（中国語の「。」「，」など）が来る翻訳を受け入れるケース。各行は
+  // [原文, モデルの翻訳, 期待される表示（省略時は翻訳と同じ）]。デスクトップ表示では、URL 直後の
+  // CJK 句読点が URL の一部として誤認されないよう、間に半角空白を挟んだ文字列が返る。
+  // target は翻訳文に漢字（\p{Script=Han}）が含まれるかで 'zh-CN' / 'en' を切り替えている。
   it.each([
     [
       'See https://a.example/docs.',
@@ -178,6 +213,7 @@ describe('translateDisplayText', () => {
     },
   );
 
+  // 【補足】ターミナル表示では上記の空白挿入をせず、モデルの出力どおりの文字列を返す。
   it('keeps terminal bare-link text as emitted by the model', async () => {
     const translated = '详见 https://a.example/docs。';
     await expect(
@@ -191,6 +227,9 @@ describe('translateDisplayText', () => {
     ).resolves.toBe(translated);
   });
 
+  // 【補足】描画されるリンク/画像の飛び先が変わる翻訳を拒否する（undefined を返す）ケース。例:
+  // 参照ラベルを未定義の名前に変える、リンクを画像（![...]）に変える、参照定義の URL を入れ替える、重複定義の順序を変える。
+  // いずれも見た目の文章は自然でも、クリック先が原文と違ってしまう。
   it.each([
     [
       'See [the release notes][release].\n\n[release]: https://example.test/releases',
@@ -227,6 +266,8 @@ describe('translateDisplayText', () => {
     },
   );
 
+  // 【補足】一方、参照ラベルの大文字小文字の違い（Markdown では区別しない）や定義の並び順の違いは、
+  // 飛び先が同じなので受け入れる。
   it('accepts translated labels for references with the same destinations', async () => {
     const original =
       'See [release notes][Release] and ![the diagram][diagram].\n\n[release]: https://example.test/releases\n[diagram]: https://example.test/diagram.svg';
@@ -237,6 +278,9 @@ describe('translateDisplayText', () => {
     ).resolves.toBe(translated);
   });
 
+  // 【補足】ターミナルでクリック可能になる URL が変わる翻訳を拒否するケース。<https://...> の山括弧を外すと、
+  // ターミナルの URL 自動検出は末尾の「。」や '_' の扱いが変わり、クリック先が原文と異なってしまう。
+  // 表のセル内、強調（**）をまたぐ場合、リスト内、数式ブロック（$$）を挟む場合も同様に検出できることを確認する。
   it.each([
     [
       'See <https://example.test/releases_>.',
@@ -269,6 +313,7 @@ describe('translateDisplayText', () => {
     },
   );
 
+  // 【補足】繁体字中国語は「既に中国語」ではなく、簡体字へ翻訳すべき対象として扱う。
   it('translates Traditional Chinese when the target is Simplified Chinese', async () => {
     const complete = answer('请先确认这个文件是否存在。');
     await expect(
@@ -282,6 +327,8 @@ describe('translateDisplayText', () => {
     expect(complete).toHaveBeenCalledOnce();
   });
 
+  // 【補足】target が 'en' の場合: 中国語は英語へ翻訳し（システムプロンプトに 'into English'）、英語の文はスキップする。
+  // 次のテストは、ロシア語のような第三の文字体系の文も「空の文」と誤判定せず翻訳対象にすることを検証する。
   it('translates Chinese into English and leaves English alone', async () => {
     const complete = answer('Check this file first.');
     await expect(
@@ -305,6 +352,10 @@ describe('translateDisplayText', () => {
     ).resolves.toBe('Run the tests.');
   });
 
+  // 【補足】翻訳でコードやリンクが改ざんされた場合に原文を保つケース（各行は [原文, 悪い翻訳]）。
+  // コマンドの書き換え（npm test → npm run build）、リンク先の差し替え（evil.example）、画像の追加
+  // （外部 URL を読み込ませる）、全角ドットや後続の文字で URL のドメインを伸ばす偽装（github.com．ｅｖｉｌ．ｃｏｍ）、
+  // コードの削除・追加、表のセル内コードの変更などを検出できることを確認する。
   it.each([
     [
       'Run the command.\n\n~~~sh\nnpm test\n~~~',
@@ -335,6 +386,7 @@ describe('translateDisplayText', () => {
     },
   );
 
+  // 【補足】数式（$...$）の中身や HTML タグ（属性 onclick の追加など）が変わった翻訳も破棄する。
   it.each([
     ['The cost is $O(n^2)$.', '代价是 $O(n)$。'],
     ['Line one<br>line two.', '第一行<br onclick="x">第二行。'],
@@ -347,6 +399,9 @@ describe('translateDisplayText', () => {
     },
   );
 
+  // 【補足】インデントされた ~~~ は Markdown 上は段落の続き（コードではない）と解釈されうるが、ターミナルの
+  // 描画ではコードとして表示される。ターミナル基準の比較でもこの中身の変更を検出して破棄し、
+  // 変更がなければ翻訳を採用することを検証する。
   it('keeps terminal code that is fenced inside a Markdown paragraph', async () => {
     const original = 'Run this command:\n    ~~~sh\n    npm test\n    ~~~';
     const translated = '运行以下命令：\n    ~~~sh\n    npm test\n    ~~~';
@@ -366,6 +421,8 @@ describe('translateDisplayText', () => {
     ).resolves.toBe(translated);
   });
 
+  // 【補足】Markdown としてはリンクにならない書き方（エスケープした \[ や HTML ブロック内）でも、ターミナル描画では
+  // リンク先 URL が表示・クリック可能になり得るため、ターミナル向けでは攻撃者の URL 追加として拒否する。
   it.each([
     ['See the docs.', '参见\\[文档](https://attacker.example)。'],
     ['See the docs.', '<div>\n[文档](https://attacker.example)\n</div>'],
@@ -384,6 +441,9 @@ describe('translateDisplayText', () => {
     },
   );
 
+  // 【補足】裸の URL（リンク記法なしの URL・メールアドレス）が変わる翻訳を拒否するケース。ホスト・パス・クエリの変更、
+  // URL の追加・削除、句読点を URL の内側に取り込む（<foo:bar。>）、全角文字でドメインを伸ばす、
+  // 非 ASCII パスの訳語化、半角 ',' の後ろに続けて全角化した場合の URL 境界のずれ、などを検出する。
   it.each([
     [
       'Install from https://a.example/releases.',
@@ -418,6 +478,7 @@ describe('translateDisplayText', () => {
     },
   );
 
+  // 【補足】URL 末尾の '!' のように、句読点を切り離すと URL 自体の文字まで削れてしまう場合は、安全側に倒して原文を保つ。
   it('falls back if separating punctuation would also remove a URL character', async () => {
     await expect(
       translateDisplayText(
@@ -429,6 +490,7 @@ describe('translateDisplayText', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】http(s) 以外のスキーム（qwen-session:// など）のリンクを翻訳が勝手に追加した場合も拒否する。
   it('keeps the original when a translation adds a non-web bare link', async () => {
     await expect(
       translateDisplayText(
@@ -440,6 +502,10 @@ describe('translateDisplayText', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】以下 3 テスト: 失敗系。いずれも例外を投げずに undefined を返し、原文表示を続けさせる。
+  // - モデルが回答しなかった（isAnswered: false、例: 中断）／呼び出しが例外（モデル未設定など）
+  // - 空の翻訳、END マーカーなし（途中で切れた）、切り詰めマーカー（truncated for Mods）を含む翻訳
+  // - 回答は成功したが、その時点で既に中断（abort）されていた（表示行が不要になった等）
   it('keeps the original when the call is unanswered or throws', async () => {
     const unanswered: ModModelCompleteResult = {
       isAnswered: false,
@@ -496,6 +562,7 @@ describe('translateDisplayText', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】モデルの出力に含まれる CR（\r）は除去し、改行を LF に揃える（ターミナル描画の乱れを防ぐため）。
   it('drops carriage returns from the translation', async () => {
     await expect(
       translateDisplayText(

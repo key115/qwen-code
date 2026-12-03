@@ -56,6 +56,24 @@ import {
   requestSetIdContext,
 } from '../utils/sessionIdContext.js';
 
+// 【補足】このファイルの役割: promptSuggestionService.ts の PromptSuggestionService /
+// tryGeneratePromptSuggestion() / shouldFilterSuggestion() の単体テスト。
+// 「プロンプト提案（prompt suggestion）」とは、AI の応答が終わった直後に
+// 「ユーザーが次に入力しそうな 1 文」（例: 'run the tests'）を軽量モデルで予測し、入力欄に薄く表示する機能。
+// CLI では packages/harness/cli/src/ui/hooks/useLocalTuiSessionOrchestrator.ts や
+// cli/src/thread-manager/thread-session/query/sessionQueryRunner.ts から呼ばれる。
+// 生成方式は 2 通りある:
+// 1. 通常方式: 直近の会話を要約したテキスト（最大 4,000 文字）を作り、小さな「ユーティリティ」リクエストで予測する。
+// 2. fork 方式（forkEnabled）: 完了した親ターンのシステムプロンプト・会話・ツール定義をそのまま再利用
+//    （プロンプトキャッシュが効く完全一致の接頭辞）し、末尾に予測指示を足した 1 回だけのリクエストを送る。
+// さらに機能ゲート（リモート設定サービス、QCS: 設定配信サービス【推測】）で
+// enabled / mode（'legacy' = 旧ルール、'shared' = 統一ルール）/ forkEnabled が切り替わり、
+// 実行中に設定が変わったら予測を中断・破棄する。
+// テストの大半はモデル呼び出し（select / inference）をモックし、送信されたリクエストの中身と、
+// 中断・タイムアウト・重複呼び出し時の振る舞いを検証する。
+//
+// 【補足】以下はテスト用の会話メッセージ（transcript の Message 型）を組み立てるファクトリー関数群。
+// assistantMessage: テキスト 1 ブロックだけのアシスタント応答（stop_reason は end_turn）。
 function assistantMessage(uuid: string, text = 'done'): Message {
   return {
     type: 'assistant',
@@ -78,6 +96,8 @@ function assistantMessage(uuid: string, text = 'done'): Message {
   };
 }
 
+// 【補足】1 つの応答（同じ responseId）が複数メッセージに分割されて保存された状態を作る。
+// 最後のブロック以外は stop_reason が null で usage を持たない（ストリーミング途中の保存形式を再現）。
 function splitAssistantTextMessage(
   uuid: string,
   responseId: string,
@@ -99,6 +119,7 @@ function splitAssistantTextMessage(
   return message;
 }
 
+// 【補足】ツール呼び出し（tool_use）を 1 つ含むアシスタントメッセージ。
 function assistantToolUseMessage(
   uuid: string,
   toolUse: { id: string; name: string; input: Record<string, unknown> },
@@ -124,6 +145,7 @@ function assistantToolUseMessage(
   };
 }
 
+// 【補足】1 つのアシスタントメッセージに複数のツール呼び出し（並列ツール呼び出し）を含める。
 function assistantToolUseBatchMessage(
   uuid: string,
   toolUses: Array<{
@@ -148,6 +170,7 @@ function assistantToolUseBatchMessage(
   return message;
 }
 
+// 【補足】ユーザー発言。originKind が 'bridge' のものは外部連携（IDE 拡張など）経由の入力を表す。
 function userMessage(
   uuid: string,
   text: string,
@@ -165,6 +188,8 @@ function userMessage(
   };
 }
 
+// 【補足】ツール実行結果（tool_result）を 1 つ含むユーザーメッセージ。
+// LLM の API 仕様では、ツール結果は「user ロールのメッセージ」として返す。
 function toolResultMessage(
   uuid: string,
   toolUseId: string,
@@ -189,6 +214,7 @@ function toolResultMessage(
   };
 }
 
+// 【補足】複数のツール結果を 1 メッセージにまとめたもの（順序は呼び出し順と異なってもよい）。
 function toolResultBatchMessage(
   uuid: string,
   results: Array<{ toolUseId: string; content: string; isError?: boolean }>,
@@ -209,6 +235,12 @@ function toolResultBatchMessage(
   };
 }
 
+// 【補足】テスト全体で共有する変数:
+// - generateContent: モデルの出力テキストを決めるモック（既定 'run the tests'）。
+// - inference / select: ModelProviderManager の推論・モデル選択のモック。
+// - gateValue / gateListeners: 機能ゲートの現在値と、変更を購読しているリスナー。
+//   テスト終了時に gateListeners.size が 0 であることを多くのテストで確認しており、
+//   これは「購読を必ず解除している（リークしない）」ことの検証になっている。
 describe('promptSuggestionService', () => {
   let generateContent: ReturnType<
     typeof vi.fn<(request: ModelStreamRequest) => Promise<string>>
@@ -221,11 +253,16 @@ describe('promptSuggestionService', () => {
   let gateValue: unknown;
   let gateListeners: Set<ConfigValueListener>;
 
+  // 【補足】機能ゲートの値を変更し、購読中のリスナーへ通知する（リモート設定のホット変更を再現）。
   function updateGate(value: unknown): void {
     gateValue = value;
     for (const listener of gateListeners) listener(value);
   }
 
+  // 【補足】モデルのストリーミング応答（ModelStreamResponse）の偽物を作る。
+  // events は空のストリーム、completed は最終メッセージ（thinking ブロック + テキスト）、
+  // partial は途中結果。思考ブロック（thinking）が提案に混ざらないことも暗に検証している。
+  // `async *[Symbol.asyncIterator]() {}` は for await で回せる空の非同期イテレーターの定義。
   const response = (
     text: string,
     usage?: ModelMessage['usage'],
@@ -247,6 +284,8 @@ describe('promptSuggestionService', () => {
     };
   };
 
+  // 【補足】最初の推論リクエストから、user ロールのメッセージ（= 提案用に組み立てた会話コンテキスト）を
+  // 取り出すヘルパー。見つからなければ「標準リクエストで提案コンテキストを送るべき」というエラーにする。
   function suggestionContext(): string {
     const request = generateContent.mock.calls[0]?.[0];
     const message = request?.prompt.messages.find(
@@ -258,6 +297,11 @@ describe('promptSuggestionService', () => {
     return message.content;
   }
 
+  // 【補足】各テストの前に、モック一式と偽の設定サービスを用意する。
+  // 1. inference は generateContent の結果を response() で包んで返す。
+  // 2. select は overrideSelection があればそれを、無ければ baseSelection（lite モデル）を返す。
+  // 3. installConfigService() で、機能ゲート 'prompt_suggestion' だけに応答する偽の ConfigService を登録する。
+  //    gateValue が undefined（未設定）のときは「有効・legacy・fork なし」として扱われる。
   beforeEach(() => {
     generateContent = vi.fn().mockResolvedValue('run the tests');
     inference = vi.fn(async (request: ModelStreamRequest) =>
@@ -307,12 +351,21 @@ describe('promptSuggestionService', () => {
     installConfigService(source);
   });
 
+  // 【補足】設定サービスを停止し（リスナーも消える）、偽タイマーを使ったテストのために実タイマーへ戻す。
   afterEach(async () => {
     await stopConfigService();
     vi.useRealTimers();
   });
 
+  // 【補足】fork 方式（完了した親ターンを再利用して予測する方式）のテスト群。
   describe('completed-turn prediction forks', () => {
+    // 【補足】fork 方式のテスト前提を作るヘルパー。
+    // - ゲートを有効化し、mode に応じて統一ルール（shared）か旧ルール（legacy）を選ぶ。
+    // - 親ターン完了時点のスナップショット（CacheSafeQuerySnapshot）を作る。これは
+    //   「キャッシュが効くよう完全に同じ形で再送できる」親リクエストの情報
+    //   （システムプロンプト、会話、ツール定義、使用量、モデル解決結果など）。
+    // - getCronManager を呼ぶと例外を投げるようにし、予測処理が定期実行機能に触れないことを確認できるようにする。
+    // - capture() は capturePromptSuggestionForkSource() でスナップショットを取得し直す関数。
     function setupFork(mode: 'shared' | 'legacy' = 'shared') {
       updateGate({
         enabled: true,
@@ -389,6 +442,8 @@ describe('promptSuggestionService', () => {
       };
     }
 
+    // 【補足】スナップショットの作業ディレクトリ（workdirs）がモデル選択に渡され、
+    // 選択が拒否された場合（例: 利用制限 C4）は推論せず null を返すことを、許可・拒否の両方で確認する。
     it.each([false, true])(
       'passes snapshot workdirs to fork selection and honors its rejection (blocked=%s)',
       async (blocked) => {
@@ -415,13 +470,20 @@ describe('promptSuggestionService', () => {
       },
     );
 
+    // 【補足】fork 予測は「1 回だけのリクエスト（singleRequest）」として実行される。
+    // その安全策（タイムアウト、キャンセル、ツール実行の禁止、後片付け）を検証するテスト群。
     describe('fork single-request safeguards', () => {
+      // 【補足】fork 用の設定でサービスを作り直すヘルパー。
       function setupRequest() {
         const s = setupFork();
         service = new PromptSuggestionService(s.forkConfig);
         return s;
       }
 
+      // 【補足】タスクルーティング（課金・ルーティング用のタスク ID）は、提案用のポリシーがあっても
+      // 親ターンのものをそのまま使い、モデルも親のモデル解決結果を使うことを 3 パターンで確認する。
+      // キャッシュを効かせるには親と同じルート・モデルでなければならないため。
+      // $name は it.each のオブジェクトのプロパティを名前に埋め込む書式。
       it.each([
         { name: 'default', taskRouting: {} },
         { name: 'SDK policy', taskRouting: { policyTaskId: 'parent-task' } },
@@ -455,6 +517,9 @@ describe('promptSuggestionService', () => {
         },
       );
 
+      // 【補足】推論強度（reasoning effort）や思考設定（thinking）は、提案ポリシーの指定に関係なく親の設定を継承し、
+      // 変えるのは最大出力トークン（256）だけであることを確認する。
+      // 親と設定が違うとプロンプトキャッシュが効かず、コストが増えるため。
       it.each([
         { effort: 'xhigh', policyEffort: undefined, thinking: undefined },
         {
@@ -522,6 +587,9 @@ describe('promptSuggestionService', () => {
         },
       );
 
+      // 【補足】予測実行時に周囲の AsyncLocalStorage の customContext（tenant: 'unrelated'）が変わっていても、
+      // リクエストにはスナップショット取得時点の customContext（ここでは空）を使い、
+      // 周囲のコンテキストも書き換えないことを確認する。
       it('uses the parent context snapshot even when the ambient context changes', async () => {
         const s = setupRequest();
         const forkSource = capturePromptSuggestionForkSource(
@@ -546,6 +614,9 @@ describe('promptSuggestionService', () => {
         expect(inference).toHaveBeenCalledOnce();
       });
 
+      // 【補足】runForkedAgent() を呼び出し側の中断シグナルなしで直接呼んでも、独自の締め切りがあること。
+      // 偽タイマー（vi.useFakeTimers）で時間を進め、30 秒時点ではまだ中断されず、
+      // さらに 30 秒（計 60 秒）経過すると TimeoutError で失敗し、タイマーが残らないことを確認する。
       it('has a local deadline even when directly invoked without a caller signal', async () => {
         vi.useFakeTimers();
         const s = setupRequest();
@@ -573,6 +644,9 @@ describe('promptSuggestionService', () => {
         expect(vi.getTimerCount()).toBe(0);
       });
 
+      // 【補足】fork の仕組みはタイトル生成など他の用途でも使われる。提案機能が無効でも、
+      // querySource が 'generate_session_title' のリクエストは実行され、業務種別（title_generation）や
+      // ポリシーのタスク ID、リクエスト ID がその用途のものになり、完了通知（onCompleted）も 1 回呼ばれることを確認する。
       it('attributes another single-request fork to its own source with suggestions disabled', async () => {
         const s = setupRequest();
         updateGate({ enabled: false, forkEnabled: false });
@@ -612,6 +686,9 @@ describe('promptSuggestionService', () => {
         });
       });
 
+      // 【補足】予測リクエストは通常のエージェント実行機構（タスク登録、フック、スキル、メモリ、Cron）を
+      // 一切通らないこと。アクセスされたら例外を投げる getter を仕込み、呼ばれていないことを確認する。
+      // toolChoice: 'none' でツールを使わせず、PREDICTION_FORK_REQUEST という目印が付いていることも確認する。
       it('bypasses agent model defaults, Skill matching, hooks, memory and Cron', async () => {
         const s = setupRequest();
         const external = vi.fn(() => {
@@ -638,6 +715,10 @@ describe('promptSuggestionService', () => {
         );
       });
 
+      // 【補足】推論の開始（acquisition）がいつまでも応答しない場合でも、60 秒のタイムアウトで打ち切られ、
+      // null を返し、中断シグナルが発火し、ゲートの購読とタイマーが残らないこと。
+      // `using` は TypeScript 5.2 の明示的リソース管理構文で、スコープを抜けると spy が自動で元に戻る
+      // （Java の try-with-resources に近い）。
       it('bounds an inference acquisition that never responds to cancellation', async () => {
         vi.useFakeTimers();
         using timeout = vi.spyOn(AbortSignal, 'timeout');
@@ -653,6 +734,9 @@ describe('promptSuggestionService', () => {
         expect(vi.getTimerCount()).toBe(0);
       });
 
+      // 【補足】呼び出し側が先に中断して null を受け取った後で、遅れて応答が届いた場合、
+      // その応答を cancel() して捨て、失敗する completed / partial も未処理の Promise 拒否にならないよう
+      // きちんと受け止める（observe する）ことを確認する。
       it('cancels and observes a late response after the caller has already left', async () => {
         const s = setupRequest();
         let finish!: (result: ModelStreamResponse) => void;
@@ -682,6 +766,8 @@ describe('promptSuggestionService', () => {
         expect(gateListeners.size).toBe(0);
       });
 
+      // 【補足】応答オブジェクトの受け渡し直後（マイクロタスク）に中断が起きた競合状態でも、
+      // 受け取った応答を cancel() して null を返すこと。
       it('cancels a response when abort wins during acquisition handoff', async () => {
         const s = setupRequest();
         const controller = new AbortController();
@@ -704,6 +790,8 @@ describe('promptSuggestionService', () => {
         expect(inference).toHaveBeenCalledOnce();
       });
 
+      // 【補足】ストリームの next() も cancel() もイテレーターの return() も永遠に終わらない最悪の場合でも、
+      // 60 秒で打ち切り、cancel と close をそれぞれ 1 回呼んで処理が戻ってくることを確認する。
       it('bounds a stuck stream even when cancel and iterator return never settle', async () => {
         vi.useFakeTimers();
         const s = setupRequest();
@@ -727,6 +815,8 @@ describe('promptSuggestionService', () => {
         expect(vi.getTimerCount()).toBe(0);
       });
 
+      // 【補足】ストリームの最初のイベントで Skill ツールの呼び出しが始まったら、残りを読まずに即座に打ち切る。
+      // 予測リクエストでツールを実行させないための防御。
       it('rejects a streamed Skill call before consuming the rest of the stream', async () => {
         const s = setupRequest();
         const cancel = vi.fn(() => new Promise<never>(() => {}));
@@ -758,6 +848,7 @@ describe('promptSuggestionService', () => {
         expect(s.cron).not.toHaveBeenCalled();
       });
 
+      // 【補足】テキストの一部を受信した後に通信エラーが起きても、途中結果（partial）の救出を待たずに null を返す。
       it('does not wait for partial salvage after text delivery and a transport failure', async () => {
         const s = setupRequest();
         const cancel = vi.fn(() => new Promise<never>(() => {}));
@@ -787,6 +878,8 @@ describe('promptSuggestionService', () => {
         expect(inference).toHaveBeenCalledOnce();
       });
 
+      // 【補足】max_tokens（出力上限で打ち切り）、refusal（拒否）、tool_use、テキストとツールの混在といった
+      // 「完全な提案文と言えない」終了理由の応答は破棄し、再推論もしないこと。
       it.each(['max_tokens', 'refusal', 'tool_use', 'mixed_tool'] as const)(
         'discards %s without a second inference',
         async (kind) => {
@@ -812,6 +905,9 @@ describe('promptSuggestionService', () => {
         },
       );
 
+      // 【補足】リクエストスコープ終了時の後片付け（onModelRequestScopeEnd のリスナー）が終わらなくても
+      // 60 秒で打ち切られること、そして後片付けの対象が親の requestSetId（'source-request-set'）ではなく
+      // 予測用に新しく発行した ID であること（親の処理を誤って片付けないこと）を確認する。
       it('bounds scope cleanup and never cleans up the parent request domain', async () => {
         vi.useFakeTimers();
         const s = setupRequest();
@@ -837,6 +933,9 @@ describe('promptSuggestionService', () => {
       });
     });
 
+    // 【補足】業務情報（business）の種別は、親ターン由来・リクエスト引数由来のどちらでも
+    // 'prompt_suggestion' に固定され、その他の項目と親のタスクルーティングは引き継ぐ。
+    // 元のオブジェクト（スナップショットや business）は変更しない。
     it.each([
       ['agent', 'turn'],
       ['code_review', 'turn'],
@@ -884,6 +983,13 @@ describe('promptSuggestionService', () => {
       },
     );
 
+    // 【補足】fork 予測の中心となる検証:
+    // 1. 同じリクエストの同時呼び出し・再呼び出しは同じ結果オブジェクトを共有し、推論は 1 回だけ。
+    // 2. 新しいスナップショット（同じターンの差し替えチェックポイント）では結果が無効になり null。
+    // 3. リクエストは親と完全に同じ接頭辞（システムプロンプト → 親の会話 → 最後に予測指示の user メッセージ）
+    //    と同じツール定義を持ち、toolChoice: 'none'、出力上限 256 になっている。
+    // 4. 識別情報は親セッション・再開元セッションを引き継ぎつつ、requestSetId は新規発行。
+    // 5. 親のスナップショットは変更されない。
     it('reuses the exact prefix through the prediction fork, shares one candidate, and leaves the parent untouched', async () => {
       const s = setupFork();
       const parent = structuredClone(s.snapshot);
@@ -936,6 +1042,8 @@ describe('promptSuggestionService', () => {
       });
     });
 
+    // 【補足】同じ fork 応答（疑問文）でも、shared ルールでは受け入れ、legacy ルールでは除外されることを確認する。
+    // legacy ルールは疑問文を提案として認めないため。
     it.each(['shared', 'legacy'] as const)(
       'filters the same fork response using %s rules',
       async (mode) => {
@@ -953,6 +1061,9 @@ describe('promptSuggestionService', () => {
       },
     );
 
+    // 【補足】legacy モードではホスト（呼び出し側）が渡した独自プロンプト（systemPromptOverride）を
+    // 予測指示として末尾に使い、出力上限は 64。その後 shared に切り替えると、同じターンの結果は
+    // 再配信されず（キャッシュ済みの結果も方針が変わったため使わず）null になる。
     it('uses the legacy host prompt on fork and does not redeliver it after switching to shared rules', async () => {
       const s = setupFork('legacy');
       const request = {
@@ -974,6 +1085,9 @@ describe('promptSuggestionService', () => {
       expect(inference).toHaveBeenCalledOnce();
     });
 
+    // 【補足】使えない結果（各種終了理由、通信エラー、NO_SUGGESTION、複数行）は破棄し、
+    // その「空の結果」も共有・キャッシュされるので、2 回目の呼び出しでも再推論しないこと。
+    // 同じターンで何度も有料リクエストを送らないため。
     it.each([
       'max_tokens',
       'refusal',
@@ -1024,6 +1138,11 @@ describe('promptSuggestionService', () => {
       },
     );
 
+    // 【補足】fork 予測を行わない条件:
+    // - forkSource（スナップショット）が無い。
+    // - promptId や sessionId がスナップショットと一致しない（別ターン・別セッション）。
+    // - スナップショットに完了ターン情報が無い（capture 自体が undefined）。
+    // - ツール結果が欠けた不完全な会話履歴（tool_calls に対応する tool メッセージが無い）。
     it('skips missing or mismatched checkpoints and incomplete tool history', async () => {
       const s = setupFork();
       expect(
@@ -1057,6 +1176,8 @@ describe('promptSuggestionService', () => {
       expect(inference).not.toHaveBeenCalled();
     });
 
+    // 【補足】バックグラウンドの更新でライブのスナップショットが消えても（生成前・モデル選択中・推論中のどの時点でも）、
+    // 取得済み（captured）の接頭辞を使って予測を完了できることを確認する。
     it.each(['before_generation', 'during_selection', 'during_inference'])(
       'uses the captured prefix when background refresh clears the live snapshot %s',
       async (stage) => {
@@ -1094,6 +1215,8 @@ describe('promptSuggestionService', () => {
       },
     );
 
+    // 【補足】予測リクエストのクレジット（課金）は、結果が NO_SUGGESTION で除外されても親セッションに 1 回だけ計上される。
+    // 同時呼び出しや再呼び出しでも二重計上しない。
     it('attributes provider credits to the parent session exactly once, even for a filtered result', async () => {
       const s = setupFork();
       try {
@@ -1127,6 +1250,7 @@ describe('promptSuggestionService', () => {
       }
     });
 
+    // 【補足】失敗・キャンセルした予測試行も同時呼び出しの間で共有され、その後の呼び出しでも再試行しない。
     it.each(['failed', 'cancelled'] as const)(
       'shares one %s prediction attempt between concurrent callers',
       async (status) => {
@@ -1144,12 +1268,15 @@ describe('promptSuggestionService', () => {
           ]),
         ).toEqual([null, null]);
         // A caller can stop waiting before the shared attempt finishes its cleanup.
+        // 呼び出し側は、共有中の試行が後片付けを終える前に待つのをやめることがある。
         await vi.waitFor(() => expect(inference).toHaveBeenCalledOnce());
         expect(await service.tryGenerate(s.request)).toBeNull();
         expect(inference).toHaveBeenCalledOnce();
       },
     );
 
+    // 【補足】推論中に機能ゲートで fork が無効化（ロールバック）されたら、実行中の予測を中断して null を返す。
+    // その後再び有効にしても、同じターンについては空の結果がキャッシュされていて再推論しない。
     it('cancels an active fork on rollout rollback and caches the empty result', async () => {
       const s = setupFork();
       let ready!: () => void;
@@ -1180,6 +1307,8 @@ describe('promptSuggestionService', () => {
       expect(inference).toHaveBeenCalledOnce();
     });
 
+    // 【補足】共有中の予測から 2 人目の呼び出し側だけが中断して抜けても、1 人目は結果を受け取り続けられる
+    // （1 人の中断で共有リクエスト全体を止めない）。
     it('lets a second consumer leave while the first continues receiving the shared result', async () => {
       const s = setupFork();
       let finish!: (text: string) => void;
@@ -1203,6 +1332,8 @@ describe('promptSuggestionService', () => {
       expect(inference).toHaveBeenCalledOnce();
     });
 
+    // 【補足】モデルポリシーが別モデルを要求した場合（親と同じモデルを使えない）や、
+    // 親のコンテキスト長（260 トークン）に収まらない場合は、推論前に予測をあきらめる。
     it('honors model policy and skips over-budget prompts before inference', async () => {
       const s = setupFork();
       const policyService = new PromptSuggestionService(config, async () => ({
@@ -1220,6 +1351,10 @@ describe('promptSuggestionService', () => {
     });
   });
 
+  // 【補足】ここからは通常方式（fork なし）のテスト。
+  // 会話から作ったテキスト（'User: ...' / 'Assistant: ...' 形式、system-reminder は除去）を
+  // 1 つの user メッセージとして送り、lite モデル・推論なし・出力上限 64・temperature 0.3・
+  // タスク agent_summary・業務種別 prompt_suggestion・中断シグナル付きでリクエストすることを確認する。
   it('uses a small utility request for prompt suggestions', async () => {
     const suggestion = await service.tryGenerate({
       messages: [
@@ -1282,6 +1417,9 @@ describe('promptSuggestionService', () => {
     expect(content).not.toContain('internal hint');
   });
 
+  // 【補足】テスト名の意味: 「まず用途でモデルを選び、次に select で提案用の設定を確定させてから推論を始める」。
+  // select は 2 回呼ばれ、2 回目は提案用の設定（出力上限 64 等）を overrideSelection として渡す。
+  // 推論はその 2 回目の結果（resolution）をそのまま使い、select より後に実行される。
   it('先按用途选模，再经 select 确定建议配置后开始推理', async () => {
     await service.tryGenerate({
       messages: [assistantMessage('a1')],
@@ -1309,6 +1447,8 @@ describe('promptSuggestionService', () => {
     );
   });
 
+  // 【補足】SDK のポリシーが未対応のモデル（'sdk-suggestion'）を要求した場合、
+  // 勝手にプラットフォームの既定モデルで代用せず、推論しない。
   it.each([{ model: 'sdk-suggestion' }])(
     'does not infer with a platform model when SDK requests an unsupported override: %j',
     async (policy) => {
@@ -1327,6 +1467,8 @@ describe('promptSuggestionService', () => {
     },
   );
 
+  // 【補足】提案用の設定（出力上限はモデル上限 16 に合わせる等）を使うが、
+  // 元の選択結果オブジェクト（baseSelection）には何も書き足さない。
   it('uses suggestion generation settings without adding fields to the selection result', async () => {
     baseSelection = {
       model: {
@@ -1356,6 +1498,7 @@ describe('promptSuggestionService', () => {
     expect(baseSelection).toEqual(before);
   });
 
+  // 【補足】SDK のポリシー取得が失敗したら、モデル選択も推論もしない。
   it('skips suggestion inference when SDK policy fails', async () => {
     service = new PromptSuggestionService(
       config,
@@ -1376,6 +1519,7 @@ describe('promptSuggestionService', () => {
     expect(select).not.toHaveBeenCalled();
   });
 
+  // 【補足】外部連携（bridge）経由のユーザー入力も人間の発言として会話コンテキストに含める。
   it('keeps bridge-origin user text in the recent conversation', async () => {
     await service.tryGenerate({
       messages: [
@@ -1394,6 +1538,7 @@ describe('promptSuggestionService', () => {
     expect(content).toContain('Assistant: It is a Hello World C program.');
   });
 
+  // 【補足】上書き指定が無いときは旧来の GUI 用システムプロンプト（最大 3 件の提案）を使う。
   it('preserves the legacy GUI prompt when no override is provided', async () => {
     await service.tryGenerate({
       messages: [
@@ -1414,6 +1559,8 @@ describe('promptSuggestionService', () => {
     expect(systemPrompt?.content).not.toContain('exactly one suggestion');
   });
 
+  // 【補足】systemPromptOverride を指定すると、既定のプロンプトに追記するのではなく完全に置き換える
+  // （前後の空白・改行は除去される）。
   it('fully replaces the default suggestion prompt when an override is provided', async () => {
     const override = 'CUSTOM TUI PROMPT ONLY';
 
@@ -1435,6 +1582,8 @@ describe('promptSuggestionService', () => {
     );
   });
 
+  // 【補足】ツール呼び出しと結果を ID で対応付け、'Tool Read: {入力} -> ok' の形で、
+  // 読み取り結果の内容も上限付きでコンテキストに含める。
   it('pairs tool calls and keeps a bounded successful read result', async () => {
     await service.tryGenerate({
       messages: [
@@ -1460,6 +1609,9 @@ describe('promptSuggestionService', () => {
     expect(content).toContain('#include <stdio.h>');
   });
 
+  // 【補足】長い会話でもコンテキストは 4,000 文字以内に収める。そのとき
+  // 最新のユーザー依頼と、最後のアシスタント応答の先頭・末尾（選択肢や「番号で答えて」などの結び）を残し、
+  // 中間を '[...middle truncated...]' で省略する。次の入力の予測には応答の結びが特に重要なため。
   it('keeps the latest user request and both ends of the final assistant reply', async () => {
     const messages: Message[] = [
       userMessage('u-current', '迁移这个项目，但先让我选择执行方式'),
@@ -1503,6 +1655,7 @@ describe('promptSuggestionService', () => {
     expect(content).not.toMatch(/^\[truncated\]/);
   });
 
+  // 【補足】同じ応答 ID を持つ分割メッセージは 1 つの「Assistant:」応答としてまとめる。
   it('treats split text blocks with the same response id as one assistant reply', async () => {
     await service.tryGenerate({
       messages: [
@@ -1530,6 +1683,7 @@ describe('promptSuggestionService', () => {
     expect(content).toContain('请回复编号（1-3）。');
   });
 
+  // 【補足】応答 ID が無いメッセージ同士はまとめず、別々の応答として扱う。
   it('keeps assistant messages without response ids separate', async () => {
     const firstAssistant = assistantMessage('a1', '第一条独立响应');
     const secondAssistant = assistantMessage('a2', '第二条独立响应');
@@ -1556,6 +1710,8 @@ describe('promptSuggestionService', () => {
     expect(content).toContain('第二条独立响应');
   });
 
+  // 【補足】並列ツール呼び出しが別々のメッセージに分かれていても、tool_use_id で正しく結果と対応付け、
+  // 各結果の先頭と末尾を残す。内部 ID（toolu-a）自体はコンテキストに出さない。
   it('pairs split parallel tool messages by tool use id', async () => {
     await service.tryGenerate({
       messages: [
@@ -1609,6 +1765,8 @@ describe('promptSuggestionService', () => {
     expect(content).not.toContain('toolu-a');
   });
 
+  // 【補足】1 メッセージにまとめられ、順序も入れ替わったツール結果でも ID で対応付け、
+  // エラー（is_error）は '-> error' と表示する。
   it('pairs grouped and reordered tool result blocks by id', async () => {
     await service.tryGenerate({
       messages: [
@@ -1650,6 +1808,8 @@ describe('promptSuggestionService', () => {
     expect(content).toContain('raw config content');
   });
 
+  // 【補足】Bash のツール結果はプロトコル上は正常終了でも、コマンド自体が失敗している可能性があるので
+  // 'ok' ではなく 'completed' と表示し、終了コードなど末尾の詳細を残す。
   it('keeps shell exit details without treating protocol completion as success', async () => {
     await service.tryGenerate({
       messages: [
@@ -1690,6 +1850,7 @@ describe('promptSuggestionService', () => {
     expect(content).toContain('old_string was not found');
   });
 
+  // 【補足】Read 以外のツール（AskUserQuestion 等）は '-> ok; result:' の後に短い結果を付ける。
   it('keeps a compact successful result for non-Read tools', async () => {
     await service.tryGenerate({
       messages: [
@@ -1716,6 +1877,7 @@ describe('promptSuggestionService', () => {
     expect(content).toContain('部署到哪里？"="新加坡');
   });
 
+  // 【補足】読み取り結果がツール用の文字数予算を超えたら、先頭と末尾を残して中間を省略する。
   it('keeps both ends when a read result exceeds its tool budget', async () => {
     await service.tryGenerate({
       messages: [
@@ -1742,6 +1904,8 @@ describe('promptSuggestionService', () => {
     expect(content).toContain('READ_RESULT_TAIL');
   });
 
+  // 【補足】対応するツール呼び出しが見つからない結果（例: 再開で前半が欠けた履歴）も捨てずに
+  // 'Tool result <ID> -> ok' として残す。
   it('keeps an unmatched tool result as a graceful fallback', async () => {
     await service.tryGenerate({
       messages: [
@@ -1762,6 +1926,7 @@ describe('promptSuggestionService', () => {
     expect(content).toContain('restored tool output tail');
   });
 
+  // 【補足】最初のアシスタント応答の直後から提案を生成できる。
   it('generates after the first assistant turn', async () => {
     const suggestion = await service.tryGenerate({
       messages: [
@@ -1780,6 +1945,7 @@ describe('promptSuggestionService', () => {
     expect(generateContent).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】会話が空なら推論しない。
   it('does not generate without recent conversation content', async () => {
     const suggestion = await service.tryGenerate({
       messages: [],
@@ -1791,6 +1957,7 @@ describe('promptSuggestionService', () => {
     expect(generateContent).not.toHaveBeenCalled();
   });
 
+  // 【補足】モデル出力が除外対象（'looks good' のような感想）なら null。
   it('returns null when the utility response is filtered', async () => {
     generateContent.mockResolvedValueOnce('looks good');
 
@@ -1803,6 +1970,7 @@ describe('promptSuggestionService', () => {
     expect(suggestion).toBeNull();
   });
 
+  // 【補足】公開関数 tryGeneratePromptSuggestion() は config から ModelProviderManager を取得して使う。
   it('uses the model provider from config in the public wrapper', async () => {
     const getModelProviderManager = vi.fn(config.getModelProviderManager);
 
@@ -1817,6 +1985,8 @@ describe('promptSuggestionService', () => {
     expect(generateContent).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】推論は AsyncLocalStorage のセッション ID 文脈を提案対象のセッション ID にして実行される
+  // （ログや課金の帰属を正しくするため）。
   it('runs provider inference with the prompt suggestion session id', async () => {
     let requestSessionId: string | undefined;
     generateContent.mockImplementationOnce(async () => {
@@ -1833,6 +2003,7 @@ describe('promptSuggestionService', () => {
     expect(requestSessionId).toBe('session-1');
   });
 
+  // 【補足】プロバイダーが未準備で例外を投げても、提案はおまけ機能なので例外を伝播させず null を返す（fail open）。
   it('fails open when the model provider is unavailable', async () => {
     const suggestion = await tryGeneratePromptSuggestion({
       config: {
@@ -1850,6 +2021,8 @@ describe('promptSuggestionService', () => {
     expect(generateContent).not.toHaveBeenCalled();
   });
 
+  // 【補足】通常方式でも業務種別は 'prompt_suggestion' に固定し、requestSetId は親（周囲の文脈）のものを使う。
+  // 業務情報は周囲の文脈（ambient）由来・引数（explicit）由来のどちらでも同じ扱いで、元オブジェクトは変更しない。
   it.each([
     ['agent', 'ambient'],
     ['code_review', 'ambient'],
@@ -1893,6 +2066,8 @@ describe('promptSuggestionService', () => {
     },
   );
 
+  // 【補足】呼び出し側が中断したら、推論リクエストの中断シグナルも発火し、理由（reason）も同じものが伝わる。
+  // throw の中国語メッセージは「標準リクエストでキャンセルシグナルを渡すべき」という意味。
   it('cancels a pending provider response when the caller aborts', async () => {
     const controller = new AbortController();
     let requestSignal: AbortSignal | undefined;
@@ -1923,6 +2098,7 @@ describe('promptSuggestionService', () => {
     expect(requestSignal?.reason).toBe(controller.signal.reason);
   });
 
+  // 【補足】機能ゲートで無効化されていれば、ポリシー取得・モデル選択・推論のいずれも行わない。
   it('skips policy lookup and inference when QCS disables suggestions', async () => {
     updateGate({ enabled: false });
     const getModelPolicy = vi.fn();
@@ -1941,6 +2117,7 @@ describe('promptSuggestionService', () => {
     expect(gateListeners.size).toBe(0);
   });
 
+  // 【補足】無効時のリクエストは null のまま、有効化した後の新しいリクエストからだけ提案が生成される。
   it('enables only subsequent requests after a rollout change', async () => {
     updateGate(false);
     const params = {
@@ -1958,6 +2135,8 @@ describe('promptSuggestionService', () => {
     expect(gateListeners.size).toBe(0);
   });
 
+  // 【補足】ポリシー取得中（ホスト側が応答しない）に機能が無効化されたら、待たずに中断して null を返す。
+  // getModelPolicy の 5 番目の引数が中断シグナル。
   it('cancels a pending policy lookup on hot disable without waiting for the host', async () => {
     const getModelPolicy = vi.fn<GetModelPolicyCallback>(
       () => new Promise<never>(() => {}),
@@ -1979,6 +2158,7 @@ describe('promptSuggestionService', () => {
     expect(gateListeners.size).toBe(0);
   });
 
+  // 【補足】モデル選択中に無効化されたら、推論を始めずに終了する。
   it('cancels pending selection on hot disable before starting inference', async () => {
     let started!: () => void;
     const selectionStarted = new Promise<void>((resolve) => {
@@ -2002,6 +2182,7 @@ describe('promptSuggestionService', () => {
     expect(gateListeners.size).toBe(0);
   });
 
+  // 【補足】推論中に無効化→再有効化しても、中断した予測は復活しない。後から応答が届いても使われない。
   it('cancels a pending completion and never revives it after re-enabling', async () => {
     let finish!: (message: ModelMessage) => void;
     let started!: () => void;
@@ -2038,6 +2219,7 @@ describe('promptSuggestionService', () => {
     expect(inference).toHaveBeenCalledOnce();
   });
 
+  // 【補足】変更通知が届かないまま設定値が変わっていた場合でも、完了時に設定を再確認して結果を破棄する。
   it('discards completed output when the source changes without a notification', async () => {
     generateContent.mockImplementationOnce(async () => {
       gateValue = { enabled: false };
@@ -2054,6 +2236,7 @@ describe('promptSuggestionService', () => {
     expect(gateListeners.size).toBe(0);
   });
 
+  // 【補足】成功時も失敗時も、機能ゲートの購読を必ず解除する。
   it('releases the rollout listener on success and failure', async () => {
     const params = {
       messages: [assistantMessage('a1')],
@@ -2067,6 +2250,8 @@ describe('promptSuggestionService', () => {
     expect(gateListeners.size).toBe(0);
   });
 
+  // 【補足】統一ルール（mode: 'shared'）のテスト群。SDK でも TUI でも同じシステムプロンプトを使い、
+  // 出力上限 256、1 行・最大 240 文字の提案を 1 件だけ返す。
   describe('shared recommendation rules', () => {
     const params = {
       messages: [
@@ -2079,6 +2264,9 @@ describe('promptSuggestionService', () => {
 
     beforeEach(() => updateGate({ enabled: true, mode: 'shared' }));
 
+    // 【補足】shared モードでは systemPromptOverride を無視し、SDK と TUI で同一のプロンプトを使うこと、
+    // そしてプロンプトに含まれるべき主要な規則（新しい根拠を優先、分析のみの依頼は編集しない、
+    // 1 行の自然な発言を 1 つ、該当なしなら NO_SUGGESTION 等）と、legacy 由来の文言を含まないことを確認する。
     it('uses identical shared rules for SDK and TUI without accepting legacy overrides', async () => {
       await service.tryGenerate(params);
       await service.tryGenerate({
@@ -2134,6 +2322,7 @@ describe('promptSuggestionService', () => {
       expect(sdkPrompt.content).not.toContain('- Questions');
     });
 
+    // 【補足】shared モードで変わるのは出力上限（256）だけで、モデル・会話要約・課金の帰属は legacy と同じ。
     it('changes only the recommendation output budget, not model, summary or attribution', async () => {
       const business = {
         version: '1',
@@ -2172,6 +2361,8 @@ describe('promptSuggestionService', () => {
       expect(business).not.toHaveProperty('sub_task');
     });
 
+    // 【補足】モデルが複数行を返しても、番号・箇条書き記号・引用符を取り除き、
+    // NO_SUGGESTION 行を飛ばして、最初の有効な 1 件だけを返す。
     it('cleans candidates and returns only the first valid message', async () => {
       generateContent.mockResolvedValueOnce(
         [
@@ -2193,6 +2384,7 @@ describe('promptSuggestionService', () => {
       });
     });
 
+    // 【補足】NO_SUGGESTION、空白のみ、除外対象の行しかない出力では候補なし（null）。
     it.each(['NO_SUGGESTION', '\n  \n', 'looks good\nLet me check the config'])(
       'returns no candidate for unusable output: %j',
       async (text) => {
@@ -2201,6 +2393,7 @@ describe('promptSuggestionService', () => {
       },
     );
 
+    // 【補足】長すぎて除外される行（242 文字）は切り詰めて使うのではなく捨て、次の有効な疑問文を採用する。
     it('keeps a single valid question without padding or truncating rejected lines', async () => {
       const question = '哪种方案更容易回滚？';
       generateContent.mockResolvedValueOnce(
@@ -2211,6 +2404,7 @@ describe('promptSuggestionService', () => {
       });
     });
 
+    // 【補足】legacy・shared どちらのモードでも、結果は 1 件だけで改行を含まない。
     it.each(['legacy', 'shared'] as const)(
       'returns at most one cleaned suggestion in %s mode even when the model produces alternatives',
       async (mode) => {
@@ -2232,6 +2426,8 @@ describe('promptSuggestionService', () => {
       },
     );
 
+    // 【補足】legacy に戻すと、旧プロンプト（Questions 節・最大 3 件）・出力上限 64・旧フィルター
+    // （疑問文は除外）が復活し、systemPromptOverride も再び有効になる。ただし返すのは 1 件だけ。
     it('restores legacy prompt, budget and filters while retaining single-message output on rollback', async () => {
       updateGate({ enabled: true, mode: 'legacy' });
       generateContent.mockResolvedValueOnce(
@@ -2255,6 +2451,7 @@ describe('promptSuggestionService', () => {
       );
     });
 
+    // 【補足】shared でも enabled: false ならリクエストを開始しない。
     it('does not start a shared request when the feature is disabled', async () => {
       updateGate({ enabled: false, mode: 'shared' });
       expect(await service.tryGenerate(params)).toBeNull();
@@ -2262,6 +2459,7 @@ describe('promptSuggestionService', () => {
       expect(inference).not.toHaveBeenCalled();
     });
 
+    // 【補足】推論中にモードを切り替えて元に戻しても、開始時と方針が変わった予測は中断され、復活しない。
     it.each(['legacy', 'shared'] as const)(
       'cancels a pending request when switching away from %s and does not revive it',
       async (mode) => {
@@ -2300,6 +2498,7 @@ describe('promptSuggestionService', () => {
       },
     );
 
+    // 【補足】通知なしにモードが変わっていた場合も完了時に検知して結果を破棄する。
     it('discards a completed result when mode changes without notification', async () => {
       generateContent.mockImplementationOnce(async () => {
         gateValue = { enabled: true, mode: 'legacy' };
@@ -2309,6 +2508,9 @@ describe('promptSuggestionService', () => {
       expect(gateListeners.size).toBe(0);
     });
 
+    // 【補足】shared ルールで「受け入れられる」例: 根拠のある長めの依頼、疑問文、単語数の多い文、
+    // CJK 文字 240 文字以内（サロゲートペアの文字 \u{20000} でも 1 文字として数える）。
+    // shared ルールは単語数ではなく文字数で長さを判定する。
     it.each([
       '比较客户端热更新和云端灰度的行为，但先不要修改推荐链路的任何代码',
       'check a b c d e f g h i j k l m n o p q r s t',
@@ -2324,6 +2526,10 @@ describe('promptSuggestionService', () => {
       },
     );
 
+    // 【補足】shared ルールでも維持される安全・出力形式のフィルター（除外される例）:
+    // null、NO_SUGGESTION 系、「沈黙」系のメタ発言、API エラー、'Suggestion:' のようなラベル付き、
+    // 複数文、Markdown 装飾、感想（looks good）、アシスタント口調（Let me ...）、
+    // 個人的な行動（我先吃饭去 = 先にご飯に行く）、感嘆符付き、241 文字以上。
     it.each([
       null,
       'NO_SUGGESTION',
@@ -2346,6 +2552,10 @@ describe('promptSuggestionService', () => {
     });
   });
 
+  // 【補足】legacy（既定）ルールの shouldFilterSuggestion() の判定例。
+  // 除外: 感想、提案なし表明、疑問文、複数文、アシスタント口調、ラベル付き、単語 1 つの挨拶（hello）、
+  // NO_SUGGESTION 系、個人的な予定（那我就不出门了 = じゃあ外出しない）、相づち（好的 = 了解）。
+  // 許可: 短い作業依頼（提交一下 = コミットして、跑一下 test.py = test.py を実行して、run test.py）。
   it('filters unusable suggestion text', () => {
     expect(shouldFilterSuggestion('looks good')).toBe(true);
     expect(shouldFilterSuggestion('No suggestion')).toBe(true);

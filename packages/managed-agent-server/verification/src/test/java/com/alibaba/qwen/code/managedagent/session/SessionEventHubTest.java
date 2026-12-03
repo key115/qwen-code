@@ -15,7 +15,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: SessionEventHub の単体テスト。SessionEventHub はプロセス内のメモリ上で、
+// Session ごとに「DB にコミット済みの公開イベント」を一定件数（CAPACITY=512）だけリングバッファに保持し、
+// SSE で待機している購読者（Subscription）へ配る中継役。ManagedEventStreamService が SSE 送信ループの中で
+// subscription.await(最後に送った連番, 待ち時間) を呼び、新しいイベントを受け取る。
+// 返り値 Delivery は「events（続きのイベント）」か「overflowed=true（メモリ上では続きを保証できないので
+// DB から読み直せ、という合図）」のどちらか。検証の観点は、順序・欠番検知・容量超過・バッファの寿命（参照数）・
+// 待機者の起床・割り込み・他インスタンスのコミット通知（notifyCommitted）の扱い。
 class SessionEventHubTest {
+    // 【補足】連番 2 → 1 の順に公開しても、購読者には 1, 2 の連番順で渡す。
     @Test
     void returnsCommittedEventsInSequenceOrder() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -33,6 +41,8 @@ class SessionEventHubTest {
         }
     }
 
+    // 【補足】位置 0 の次に来るべき 1 がなく 2 しかない（欠番）場合は、イベントを渡さず overflowed=true を返し、
+    // DB（永続ストア）からの再生を促す。欠番を飛ばして渡すとクライアントがイベントを取りこぼす。
     @Test
     void requestsDurableReplayWhenASequenceIsMissing() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -48,6 +58,8 @@ class SessionEventHubTest {
         }
     }
 
+    // 【補足】100 件ずつ 6 回、計 600 件を公開する。容量 512 なので保持されるのは 89〜600、
+    // ウォーターマーク（watermark = 保持範囲の直前の位置）は 600 - 512 = 88 になる。
     @Test
     void evictsBeyondCapacityAndSignalsOverflowBelowTheWatermark()
             throws Exception {
@@ -92,6 +104,8 @@ class SessionEventHubTest {
         }
     }
 
+    // 【補足】最後の購読者が閉じたらバッファを破棄する（参照カウント方式）。破棄しないと、誰も見ていない
+    // Session のバッファがメモリに残り続ける（メモリリーク）うえ、後の購読者に古いイベントを渡してしまう。
     @Test
     void bufferIsEvictedWhenTheLastSubscriberCloses() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -117,6 +131,7 @@ class SessionEventHubTest {
         }
     }
 
+    // 【補足】2 人のうち 1 人が閉じてもバッファは残り、もう 1 人は以降のイベントを受け取れる。最後の 1 人が閉じたら破棄される。
     @Test
     void closingOneOfTwoSubscribersKeepsTheBuffer() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -157,6 +172,7 @@ class SessionEventHubTest {
         }
     }
 
+    // 【補足】同じ購読を 2 回 close しても参照数は 1 回分しか減らない（close の冪等性）ことを確認する。
     @Test
     void closingTheSameSubscriberTwiceKeepsTheBufferForTheOther()
             throws Exception {
@@ -188,6 +204,8 @@ class SessionEventHubTest {
         second.close();
     }
 
+    // 【補足】2 人の購読者を仮想スレッドで await させておき、1 回の publish で両方が 1 秒以内に起きることを確認する。
+    // SessionEventHubPinningTest の「公開で全待機者が起きる」前提をここで固定している。
     @Test
     void publishWakesEveryParkedSubscriber() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -224,6 +242,8 @@ class SessionEventHubTest {
         }
     }
 
+    // 【補足】await 中のスレッドに割り込む（interrupt）と、Object.wait と同様に InterruptedException を投げて戻る。
+    // 割り込みを握りつぶすと、サーバー停止時などに SSE スレッドが止まらなくなる。
     @Test
     void awaitPropagatesInterruptionLikeObjectWait() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -249,6 +269,8 @@ class SessionEventHubTest {
         }
     }
 
+    // 【補足】複数インスタンス構成では、他インスタンスがコミットしたイベントはこのインスタンスのメモリに無い。
+    // notifyCommitted(Session, 連番 3) の通知で待機者を起こし、overflowed=true（＝DB から読め）を返すことを確認する。
     @Test
     void anotherInstancesCommitWakesAWaitingSubscriberToReadTheStore() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -270,6 +292,8 @@ class SessionEventHubTest {
         }
     }
 
+    // 【補足】await の前に届いた通知も失わず、次の await で 1 回だけ overflowed=true を返す。
+    // 2 回目（位置 3 から）の await では通知は消費済みなので、overflowed=false・空の結果になる。
     @Test
     void aNoticeBeforeAwaitIsReadOnceAndNotLost() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -289,6 +313,8 @@ class SessionEventHubTest {
         }
     }
 
+    // 【補足】自インスタンスで公開済み（メモリに保持済み）の連番までのコミット通知は無視し、メモリ上のイベントをそのまま渡す。
+    // 無駄な DB 読み直しを避けるため。
     @Test
     void aNoticeForEventsTheHubAlreadyHoldsIsIgnored() throws Exception {
         SessionEventHub hub = new SessionEventHub();
@@ -304,6 +330,7 @@ class SessionEventHubTest {
         }
     }
 
+    // 【補足】subscribedSessions() は購読が開いている Session だけを返す（他インスタンスからの通知の転送先を絞るのに使う【推測】）。
     @Test
     void listsOnlySessionsWithAnOpenSubscription() {
         SessionEventHub hub = new SessionEventHub();
@@ -319,6 +346,7 @@ class SessionEventHubTest {
         hub.notifyCommitted(new SessionKey("tenant", "open"), 1);
     }
 
+    // 【補足】テスト用ヘルパー: 指定連番の最小限の公開イベントを作る。
     private static EventRecord event(long sequence) {
         return new EventRecord("tenant", "session", sequence,
                 "event-" + sequence, "turn", "type", Map.of(), false,

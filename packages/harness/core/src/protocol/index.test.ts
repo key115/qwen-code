@@ -14,6 +14,20 @@ import type {
   SDKMessage,
 } from './index.js';
 
+// 【補足】このファイルの役割: プロトコル公開エントリ（packages/harness/core/src/protocol/index.ts）の
+// 契約を検証するテスト。SDK 利用者（IDE 拡張や外部クライアント）が受け取る JSONL ワイヤープロトコル
+// （CLI と SDK の間で 1 行 1 JSON でやり取りするメッセージ形式）の型と Zod スキーマを対象にする。
+// 検証は 2 層に分かれている:
+// 1. 型レベル（コンパイル時）: 下の定数群は `tsc` の型チェックでのみ意味を持つ。
+//    「型エラーを期待する」特殊コメント（TypeScript の expect-error 指示）を付けた定数は、
+//    「必須フィールドが欠けているので型エラーになるはず」という宣言で、もし型定義が緩んで
+//    （フィールドが optional になって）エラーが出なくなると、逆に tsc が「不要な指示」として失敗する。Java でいえば「コンパイルが通らないこと」をテストする仕組み。
+// 2. 実行時（vitest）: describe/it でバージョン文字列とスキーマの parse 結果を確認する。
+// 型定義の本体は packages/harness/core/src/protocol/schemas/sdk-message.ts にある。
+
+// 【補足】kind: 'changed'（変更されたファイル）の Artifact で、必須フィールドだけを持つ最小例。
+// SDKArtifactInfo は共通部分と kind ごとの部分の交差型（&）+ 判別可能ユニオン（discriminated union）で、
+// kind が 'changed' のときだけ additions / deletions / is_new が必須になる。
 const minimalChangedArtifact: SDKArtifactInfo = {
   path: '/workspace/minimal.md',
   display_path: 'minimal.md',
@@ -32,8 +46,11 @@ const minimalArtifactUpdate: SDKArtifactUpdateMessage = {
   session_id: 'session-minimal',
 };
 
+// 【補足】artifacts_update メッセージが SDKMessage ユニオン型の一員として代入できることを、
+// 型チェックだけで確認している（代入できなければコンパイルエラーになる）。
 const minimalSDKMessage: SDKMessage = minimalArtifactUpdate;
 
+// 【補足】スラッシュコマンド一覧の変更通知（commands_changed）も SDKMessage に代入できることを確認する。
 const commandsChanged: SDKCommandsChangedMessage = {
   type: 'system',
   subtype: 'commands_changed',
@@ -45,6 +62,12 @@ const commandsChanged: SDKCommandsChangedMessage = {
 };
 const commandCatalogMessage: SDKMessage = commandsChanged;
 
+// 【補足】ここから下は「必須フィールドが 1 つ欠けた値」を並べ、型エラーになることを確認する。
+// 下に並ぶ各特殊コメント（expect-error 指示）の英文の訳:
+// - artifacts_update には artifacts / uuid / session_id が必須。
+// - すべての Artifact に path / display_path / name が必須。
+// - kind: 'changed' の Artifact には additions / deletions / is_new が必須。
+// （特殊コメントと直後の行の間にはコメントを挟めないため、訳はここにまとめている）
 // @ts-expect-error artifacts is required on artifacts_update.
 const missingArtifacts: SDKArtifactUpdateMessage = {
   type: 'system',
@@ -129,6 +152,8 @@ const missingIsNew: SDKArtifactInfo = {
   deletions: 0,
 };
 
+// 【補足】`void [...]` は、上の定数が「宣言されたが使われていない」として
+// noUnusedLocals（未使用ローカル変数の禁止）や lint に引っかからないようにするための参照。実行時の意味はない。
 void [
   minimalSDKMessage,
   missingArtifacts,
@@ -143,12 +168,20 @@ void [
   commandCatalogMessage,
 ];
 
+// 【補足】CLI が名乗るワイヤープロトコルのバージョンを固定値で確認する。
+// SDK 側はこの値で互換性を判断するため、意図せず変わると接続先とのバージョン不一致を招く。
+// プロトコルを変更したときは、このテストの期待値も意識的に更新する必要がある。
 describe('WIRE_PROTOCOL_VERSION', () => {
   it('announces the SDK protocol version bundled with this CLI', () => {
     expect(WIRE_PROTOCOL_VERSION).toBe('1.5.0');
   });
 });
 
+// 【補足】公開エントリから Artifact 関連の型とスキーマが使えること、そして実行時の Zod スキーマ
+// （SDKMessageSchema）が artifacts_update を正しく受け付けることを確認する。
+// 任意フィールド（group / relative_path / size / mime / mtime）をすべて持つ 'changed' と、
+// 追加フィールドを持たない 'presented' の 2 種類を混ぜ、parse 後に値が欠落・変形しないこと（toEqual）を見る。
+// 型定義と Zod スキーマは別々に書かれているので、両者のずれをこのテストで検出する。
 describe('Artifact protocol public entry', () => {
   it('exports Artifact types and accepts artifacts_update as an SDKMessage', () => {
     const artifacts: readonly SDKArtifactInfo[] = [

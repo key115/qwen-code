@@ -54,6 +54,17 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: 本物の MySQL（テストごとに隔離されたスキーマ）上で、JdbcWorkspaceExecutionStore の
+// 「ワークスペース実行メンバーシップ（membership）」の排他制御・ロック挙動を検証する統合テスト。
+// 用語:
+// - メンバーシップ: ランタイムセッション（ma_runtime_session.execution_storage_id）が物理ストレージを使用中であることの記録。
+//   物理ストレージごとの所有者行 ma_storage_owner.member_count がその人数を数える。
+// - claim / release: メンバーへの参加・離脱。beginRewind / endRewind: ファイルを巻き戻す（rewind）書き込み作業の開始・終了。
+// - フェンス（fence）/ 保守（holdForMaintenance）: ストレージ全体を排他的に使う「物理的な操作」。メンバーが居る間は拒否される。
+// 検証の観点は主に MySQL InnoDB の行ロックで、performance_schema.data_locks / data_lock_waits を読み、
+// 「どのロックで誰が待っているか」「デッドロックが起きないか」を直接確認する（H2 では再現できないため MySQL 専用）。
+// 各テストの最後の checkMembers() は、member_count と実際のメンバー数が一致する不変条件（invariant）の確認。
+// @Timeout(30): 各テストは 30 秒以内に終わらなければ失敗（ロック待ちで固まった場合の保険）。
 @Timeout(30)
 class WorkspaceExecutionMembershipMySqlIT {
     private IsolatedManagedSchemaMySqlTestDatabase database;
@@ -65,6 +76,7 @@ class WorkspaceExecutionMembershipMySqlIT {
     @TempDir
     private Path temp;
 
+    // 【補足】隔離された MySQL スキーマを作り、本番と同じスキーマ定義を流し込み、ストアと実行権限ストア（authority）を組み立てる。
     @BeforeEach
     void setUp() throws Exception {
         database = new IsolatedManagedSchemaMySqlTestDatabase();
@@ -84,6 +96,9 @@ class WorkspaceExecutionMembershipMySqlIT {
         }
     }
 
+    // 【補足】別トランザクションがテナントの配置ガード行（ma_tenant_guard, runtime_placement）を FOR UPDATE でロックしていても、
+    // claim / rewind / release（2 回ずつ呼んで冪等性も確認）が待たされずに 5 秒以内で完了することを検証する。
+    // メンバーシップ操作がテナント全体のロックに依存すると、配置処理と互いに詰まってしまうため。
     @Test
     void heldTenantGuardDoesNotBlockMembershipOrRewind() throws Exception {
         var fixture = new Fixture(source, jdbc, store);
@@ -112,6 +127,9 @@ class WorkspaceExecutionMembershipMySqlIT {
         }
     }
 
+    // 【補足】別々のディレクトリ（同一テナント / 別テナントの両方）への claim を、コミット直前で一時停止（CommitPause）させた状態で
+    // ロックを観察する。インデックス idx_ma_runtime_execution_storage へのロックは REC_NOT_GAP（行だけのロック、
+    // 範囲ロック gap lock ではない）で、ロック待ちが 0 件であること＝互いに無関係なディレクトリが干渉しないことを確認する。
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void distinctDirectoriesDoNotTakeMembershipRangeLocks(boolean sameTenant) throws Exception {
@@ -150,6 +168,12 @@ class WorkspaceExecutionMembershipMySqlIT {
         checkMembers(second);
     }
 
+    // 【補足】運用者の復旧準備（WorkspaceOperatorRecoveryStore.prepare）のロック順序を検証する:
+    //   1. 別接続で束縛行（ma_runtime_binding）をロックしておく
+    //   2. prepare は先にディレクトリ（ma_storage_owner）のロックを取得してから、束縛行の待ちに入る
+    //   3. 同時に来た claim は、prepare の後ろでディレクトリのロック待ちになる
+    //   4. 束縛行のロックを放すと prepare が成功し、claim は拒否される（OPERATOR_RECOVERY 状態のため）
+    // ロック順序が「ディレクトリ → 束縛」で統一されているのでデッドロックは 0 件のまま。
     @Test
     void operatorPreparationLocksTheDirectoryBeforeTheBinding() throws Exception {
         var fixture = new Fixture(source, jdbc, store);
@@ -196,6 +220,8 @@ class WorkspaceExecutionMembershipMySqlIT {
         checkMembers(fixture);
     }
 
+    // 【補足】コミット直前の claim と、同じストレージへのフェンス / 保守確保が競合した場合、物理的な操作はメンバーシップの
+    // コミットを待った上で拒否される。rewind 中も拒否され、release でメンバーが居なくなって初めて成功する。
     @ParameterizedTest
     @ValueSource(strings = {"fence", "maintenance"})
     void committedMembershipRefusesACompetingPhysicalStep(String kind) throws Exception {
@@ -246,6 +272,9 @@ class WorkspaceExecutionMembershipMySqlIT {
         checkMembers(fixture);
     }
 
+    // 【補足】所有者の beginRewind のトランザクションは短く、その間だけ隣のセッション（同じワークスペースの別セッション）の
+    // claim を待たせる。コミット後は隣も参加できる。各セッションの rewind 中フラグは独立して管理され、
+    // 片方の endRewind / release が他方のフラグに影響しないことを確認する。
     @Test
     void pendingRewindAllowsANeighborAfterItsShortAdmissionTransaction() throws Exception {
         var fixture = new Fixture(source, jdbc, store);
@@ -283,6 +312,8 @@ class WorkspaceExecutionMembershipMySqlIT {
         checkMembers(fixture);
     }
 
+    // 【補足】beginRewind と releaseMount（マウントの返却）が同時に起きた場合、必ずどちらか一方だけが勝つ（原子的な調停）。
+    // rewind が先なら返却は workspace_writer_unproven で拒否され保持が続く。返却が先なら rewind は workspace_unavailable で拒否される。
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void rewindAdmissionAndMountHandbackHaveOneAtomicWinner(boolean rewindFirst) throws Exception {
@@ -326,6 +357,8 @@ class WorkspaceExecutionMembershipMySqlIT {
         checkMembers(fixture);
     }
 
+    // 【補足】LOST になった束縛を復旧（recoverLost → releaseLost）すると、その束縛に属するメンバー（original と second）の
+    // 保持と rewind 中フラグがすべて解除される一方、別の束縛に属する隣のセッションの状態は保たれることを検証する。
     @Test
     void lostRecoveryClearsAllItsPendingMembersAndPreservesANeighbor() throws Exception {
         var fixture = new Fixture(source, jdbc, store);
@@ -355,6 +388,7 @@ class WorkspaceExecutionMembershipMySqlIT {
         checkMembers(fixture);
     }
 
+    // 【補足】同じテナント・ワークスペースに別のセッション（隣人 neighbor）を作成し、そのセッション ID を返す。
     private String neighbor(Fixture fixture) {
         return new org.springframework.transaction.support.TransactionTemplate(new DataSourceTransactionManager(source))
                 .execute(status -> store.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
@@ -367,6 +401,8 @@ class WorkspaceExecutionMembershipMySqlIT {
         return VerificationFixtures.configure(new JdbcWorkspaceExecutionStore(jdbc, manager));
     }
 
+    // 【補足】別の DB 接続でトランザクションを開始し、指定した SELECT ... FOR UPDATE で行ロックを保持したまま接続を返す。
+    // 呼び出し側は rollback() でロックを解放する。行が見つからなければ接続を閉じて失敗。
     private Connection lock(String sql, String value) throws Exception {
         var connection = source.getConnection();
         try {
@@ -384,6 +420,8 @@ class WorkspaceExecutionMembershipMySqlIT {
         }
     }
 
+    // 【補足】不変条件の確認: (1) 所有者行の member_count = 実際にそのストレージを使用中のランタイムセッション数、
+    // (2) ストレージを使っていないのに rewind 中のセッションは存在しない。
     private void checkMembers(Fixture fixture) {
         String key = jdbc.queryForObject("SELECT physical_id FROM ma_storage WHERE tenant_id = ? AND storage_id = ?", String.class,
                 fixture.tenant, fixture.session.workspace().getStorageId());
@@ -398,6 +436,9 @@ class WorkspaceExecutionMembershipMySqlIT {
         assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(RuntimeBrokerException.class);
     }
 
+    // 【補足】コミット直前で一時停止するトランザクションマネージャー。指定数（writers）のトランザクションが doCommit に到達すると
+    // reached が 0 になり、テストが resume を下げるまでコミットを止める。これで「ロックを取ったがまだコミットしていない」
+    // 瞬間を作り、他トランザクションがどう待つかを観察できる。
     private final class CommitPause extends DataSourceTransactionManager {
         private final CountDownLatch reached;
         private final CountDownLatch resume = new CountDownLatch(1);

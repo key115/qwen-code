@@ -12,10 +12,23 @@ import {
   type InstanceSlot,
 } from './instance-store';
 
+// 【補足】このファイルの役割: ./instance-store.ts の GeneratedUiInstanceStore（Generated UI カードの
+// iframe インスタンスを保持・再利用するストア）のテスト。検証の柱は次の 4 つ:
+//   1. インスタンスの同一性（instanceKey / resourceKey）: 何が同じなら同じカードとして再利用するか
+//   2. リース（lease）: カードがツール呼び出し・メッセージ送信をしてよい期間の管理と、失効時の中断（abort）
+//   3. 駐車（park）と保持上限: 画面から外れたカードを非表示領域へ退避し、最大 4 件・15 分で破棄
+//   4. 無効化（invalidate）と後片付け（clear）: セッション削除・認証失敗時などの一斉破棄
+// 実運用では generated-ui/GeneratedUiRuntimeProvider.tsx がストアを 1 つ持ち、GeneratedUiSlot が
+// attach / update / release を呼ぶ。
+
+// 【補足】Element.moveBefore() は、要素を「アンマウントせずに」移動する新しい DOM API。
+// 通常の insertBefore で iframe を移動すると中身が再読込されてしまうが、moveBefore なら状態を保てる。
+// jsdom には無いので beforeEach で差し替え、元の定義（有無を含む）をここで退避して afterEach で戻す。
 const moveBeforeDescriptor = Object.getOwnPropertyDescriptor(
   HTMLElement.prototype,
   'moveBefore',
 );
+// 【補足】テスト中に作ったストア。afterEach でまとめて clear() し、タイマーやインスタンスを残さない。
 const stores: GeneratedUiInstanceStore[] = [];
 
 beforeEach(() => {
@@ -23,6 +36,9 @@ beforeEach(() => {
   vi.setSystemTime(new Date('2026-10-26T00:00:00Z'));
   // This stub only tests the store's DOM operations. jsdom cannot establish
   // that a browser move preserves an iframe realm or Worker.
+  // このスタブはストアの DOM 操作だけをテストするためのもの。jsdom では、ブラウザでの移動が
+  // iframe の実行環境（realm）や Worker を保持するかまでは確認できない。
+  // 【補足】フェイクタイマーと固定時刻は、駐車 TTL（15 分）や parkedAt を決定的に検証するため。
   Object.defineProperty(HTMLElement.prototype, 'moveBefore', {
     configurable: true,
     value(this: HTMLElement, node: Node, before: Node | null) {
@@ -47,6 +63,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+// 【補足】外から resolve できる Promise（Deferred パターン）。「処理中の要求」を作るために使う。
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((res) => {
@@ -55,6 +72,8 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+// 【補足】同梱 Generated UI カードの表示データ（McpAppDisplay）のテスト用既定値。overrides で一部を上書きする。
+// Partial<T> は T の全プロパティを省略可能にした型。
 function display(overrides: Partial<McpAppDisplay> = {}): McpAppDisplay {
   return {
     type: 'mcp_app',
@@ -69,6 +88,10 @@ function display(overrides: Partial<McpAppDisplay> = {}): McpAppDisplay {
   };
 }
 
+// 【補足】カードの所有者情報（どのデーモン・セッション・クライアント・ワークスペース・イベント世代か）を作る。
+// captureOwner() は「今の所有者」を捕捉し、isCurrent() で後からそれがまだ最新かを判定する。
+// recover() を呼ぶと内部の owner オブジェクトが差し替わり、それ以前に捕捉したものは isCurrent()=false になる
+// （再接続などで所有者が更新された状況の再現）。
 function source(overrides: Partial<McpAppGeneratedUiOwnerSource> = {}) {
   let owner = {};
   const value: McpAppGeneratedUiOwnerSource = {
@@ -91,6 +114,10 @@ function source(overrides: Partial<McpAppGeneratedUiOwnerSource> = {}) {
   };
 }
 
+// 【補足】トランスクリプト上のカード表示位置（InstanceSlot）を作る。DOM 要素、ツール呼び出し
+// （callTool）とメッセージ送信（requestMessage）のモック、reset のモックを持つ。
+// token は「このスロットが今の持ち主か」をオブジェクトの同一性で表すための値。
+// receipt.status.enabled はこのセッションで Generated UI が有効かどうか。
 function slot(toolId = 'call-a', owner = source().value, app = display()) {
   const element = document.createElement('div');
   document.body.appendChild(element);
@@ -121,6 +148,7 @@ function slot(toolId = 'call-a', owner = source().value, app = display()) {
   return { value, callTool, requestMessage, reset };
 }
 
+// 【補足】ストアと、非表示（hidden + inert でフォーカス・操作も不可）の駐車場要素を作って結び付ける。
 function setup() {
   const store = new GeneratedUiInstanceStore();
   const parking = document.createElement('div');
@@ -132,6 +160,9 @@ function setup() {
   return { store, parking };
 }
 
+// 【補足】Shadow DOM 内に追加の駐車場を作って登録する。Web Shell をシャドウルート内に埋め込んだ場合、
+// カードは同じルート内でしか移動できないため、ルートごとに駐車場が必要になる。
+// 戻り値の unregister で登録解除する。
 function shadowParking(store: GeneratedUiInstanceStore) {
   const host = document.createElement('div');
   document.body.appendChild(host);
@@ -141,6 +172,7 @@ function shadowParking(store: GeneratedUiInstanceStore) {
   return { root, parking, unregister: store.registerParking(parking) };
 }
 
+// 【補足】カード（App）からのツール呼び出し要求とメッセージ送信要求のテスト用データ。
 function toolRequest() {
   return {
     serverName: 'qwen-code-generated-ui',
@@ -160,6 +192,8 @@ function messageRequest() {
 }
 
 describe('Generated UI instance identity', () => {
+  // 【補足】同じ HTML・引数のカードでも、ツール呼び出し ID が違えば別インスタンスになる。
+  // resourceKey（内容のキー）は同じでも key（論理キー）は異なり、片方の入力途中の値がもう片方に漏れない。
   it('keeps identical documents from different tool calls independent', () => {
     const { store } = setup();
     const owner = source().value;
@@ -180,6 +214,8 @@ describe('Generated UI instance identity', () => {
     expect(store.getEntries()).toHaveLength(2);
   });
 
+  // 【補足】同じツール ID でも、セッション・ワークスペース・デーモン（scope）が違えば別のキーになる。
+  // 別セッションのカードを取り違えて再利用しないため。
   it.each([
     { sessionId: 'session-b' },
     { workspaceCwd: '/workspace/b' },
@@ -192,6 +228,8 @@ describe('Generated UI instance identity', () => {
     );
   });
 
+  // 【補足】resourceKey はオブジェクトのキー順に依存せず値で比較する（{workers, limits} と {limits, workers} は同じ）。
+  // 一方、イベントエポック（epoch）が違えば別キー。
   it('compares nested resource objects by value instead of insertion order', () => {
     const first = display({
       toolArguments: { workers: 8, limits: { low: 1, high: 20 } },
@@ -205,6 +243,9 @@ describe('Generated UI instance identity', () => {
     );
   });
 
+  // 【補足】論理キーは同じでも、HTML やイベントエポックが変わった（内容が変わった）場合は、
+  // 古いインスタンスを黙って再利用せず、attach は undefined（再オープンが必要）を返す。
+  // その時点で古いインスタンスは中断・破棄され、attach(…, true)（明示的な再オープン）で新しく作り直される。
   it.each(['html', 'epoch'] as const)(
     'requires explicit reopening when %s changes under the same logical key',
     (change) => {
@@ -232,6 +273,9 @@ describe('Generated UI instance identity', () => {
 });
 
 describe('Generated UI active leases', () => {
+  // 【補足】同じスロット（token と element が同じ）の再レンダリングでは、リースを取り消さない。
+  // 処理中のメッセージ送信は中断されずに完了し、次の要求からは新しいホスト情報（freshHost の関数）が使われる。
+  // React の再レンダリングのたびにカードの処理が切れてしまうのを防ぐための検証。
   it('preserves an in-flight request across same-slot rerenders', async () => {
     const { store } = setup();
     const first = slot();
@@ -263,6 +307,9 @@ describe('Generated UI active leases', () => {
     expect(first.reset).not.toHaveBeenCalled();
   });
 
+  // 【補足】スロットから外れて駐車されたカードは、その場で（同期的に）シグナルが中断され、非表示扱いになる。
+  // 駐車中のツール呼び出しは 'inactive' で拒否、メッセージ送信は isError: true、reset も無視される。
+  // ユーザーに見えていないカードが勝手にモデルへ送信したりツールを実行したりしないための安全策。
   it('aborts synchronously on park and permits no hidden host actions', async () => {
     const { store, parking } = setup();
     const host = slot();
@@ -293,6 +340,9 @@ describe('Generated UI active leases', () => {
     expect(host.reset).not.toHaveBeenCalled();
   });
 
+  // 【補足】古いリース中に始まった要求が、新しいリースになってから完了した場合の扱い:
+  // 古い要求の結果はエラー（メッセージは isError、ツールは 'Generated UI owner changed'）にされ、
+  // しかも新しいリースのシグナルは巻き添えで中断されない。
   it('rejects old completions without revoking a newly attached lease', async () => {
     const { store } = setup();
     const first = slot();
@@ -331,6 +381,8 @@ describe('Generated UI active leases', () => {
     expect(second.requestMessage).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】メッセージ送信にはユーザーのレビュー（承認）が挟まる。リース終了後にレビュー結果が返った場合も、
+  // エラー扱い（isError: true）にしつつ、レビュー結果のメタデータ（'cancelled'）は失わずに返す。
   it('keeps the review outcome when the lease ends before the review settles', async () => {
     const { store } = setup();
     const host = slot();
@@ -354,6 +406,8 @@ describe('Generated UI active leases', () => {
     });
   });
 
+  // 【補足】所有者が回復（recover: 再接続などで更新）されると、古い所有者で捕捉したリースは無効になり要求は拒否される。
+  // store.update() で新しい所有者を反映すると、古いシグナルは中断され、新しいシグナルで再び要求できる。
   it('refreshes the owner after recovery and revokes the former signal', async () => {
     const { store } = setup();
     const owner = source();
@@ -377,6 +431,9 @@ describe('Generated UI active leases', () => {
     expect(host.requestMessage).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】同じキーの 2 つ目のスロット（例: 同じカードが二重に描画された）は attach を拒否され、
+  // その release も無視される。元のスロットが release した後は 2 つ目が引き継げ、
+  // その後に元のスロットが遅れて release を呼んでも（React のクリーンアップ順序のずれ）影響しない。
   it('rejects a duplicate slot and ignores its cleanup and the former slot cleanup', () => {
     const { store } = setup();
     const first = slot();
@@ -397,6 +454,8 @@ describe('Generated UI active leases', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  // 【補足】カードが折りたたまれて不可視（visible: false）になるとリースは取り消されるが、インスタンスは破棄されない。
+  // 再び可視になれば同じインスタンスのまま要求を再開できる。
   it('revokes folded slots and resumes them without replacing the instance', async () => {
     const { store } = setup();
     const host = slot();
@@ -415,6 +474,8 @@ describe('Generated UI active leases', () => {
     expect(host.requestMessage).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】attach を許可しない条件: イベントエポック無し、所有者が最新でない、Generated UI 無効、
+  // 受領情報（receipt）が別セッションのもの。いずれもインスタンスを作らず、ホスト機能も呼ばない。
   it.each(['missing-epoch', 'stale-owner', 'disabled', 'foreign-receipt'])(
     'denies admission for %s',
     (reason) => {
@@ -433,6 +494,8 @@ describe('Generated UI active leases', () => {
     },
   );
 
+  // 【補足】すでに動いているインスタンスでも、途中で条件を満たさなくなったら再 attach 時に破棄され、
+  // レコードの理由は 'unavailable' になる。
   it.each(['stale-owner', 'disabled', 'foreign-receipt'])(
     'releases an existing activation when admission becomes %s',
     (reason) => {
@@ -456,6 +519,10 @@ describe('Generated UI active leases', () => {
 });
 
 describe('Generated UI shadow parking', () => {
+  // 【補足】シャドウルート内のカードは、そのルート内の駐車場へ移される（メインの駐車場には行かない）。
+  // iframe は接続されたまま（再読込されない）で、再 attach すると同じインスタンスが戻る。
+  // moveBefore が「駐車場 → 元のスロット要素」の順に呼ばれたことを mock.contexts（this の記録）で確認する。
+  // 再 attach 済みなので期限タイマーは残らない。
   it('parks a populated shadow instance and reattaches the same entry within its root', () => {
     const { store, parking } = setup();
     const shadow = shadowParking(store);
@@ -492,6 +559,9 @@ describe('Generated UI shadow parking', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  // 【補足】駐車上限 4 件は、メインとシャドウの駐車場で共有される。5 件駐車すると最も古い 1 件が 'evicted'。
+  // 残り 4 件にはそれぞれ期限タイマーがあり、1 件を再 attach した後 TTL を進めると、
+  // 他の 3 件は 'expired' で破棄され、再 attach したものだけが残る。
   it('shares one four-card budget and expiry timers across main and shadow parking', () => {
     const { store, parking } = setup();
     const shadow = shadowParking(store);
@@ -537,6 +607,9 @@ describe('Generated UI shadow parking', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  // 【補足】シャドウ駐車場の登録を解除すると、そこに駐車中のカードだけが 'parking-removed' で破棄される
+  // （メインに駐車中・表示中のカードは無事）。その後、同じシャドウルート内のカードを release すると
+  // 移動先が無いので 'move-failed' で破棄される。
   it('unregisters only its parked shadow entries and refuses later moves without a matching host', () => {
     const { store, parking } = setup();
     const shadow = shadowParking(store);
@@ -568,6 +641,9 @@ describe('Generated UI shadow parking', () => {
 });
 
 describe('Generated UI retention budgets', () => {
+  // 【補足】上限超過時に追い出されるのは「最も昔に駐車された」もの（LRU 的）。
+  // parked[0] は一度再 attach して駐車し直したので新しい扱いになり、代わりに parked[1] が追い出される。
+  // 表示中（attached）のカードは上限の対象外。
   it('evicts only the least recently parked runtime when a fifth is parked', () => {
     expect(MAX_PARKED_INSTANCES).toBe(4);
     const { store } = setup();
@@ -598,6 +674,8 @@ describe('Generated UI retention budgets', () => {
     expect(vi.getTimerCount()).toBe(MAX_PARKED_INSTANCES);
   });
 
+  // 【補足】駐車から 15 分（TTL）ちょうどで 'expired' として破棄される。期限前に再 attach すると
+  // 期限タイマーは取り消されるので、時間が過ぎても破棄されない。破棄後は通常の attach では復活しない。
   it('expires at 15 minutes, while remount cancels the old expiry timer', () => {
     expect(PARKED_INSTANCE_TTL).toBe(15 * 60_000);
     const { store } = setup();
@@ -621,6 +699,9 @@ describe('Generated UI retention budgets', () => {
     expect(store.attach(host.value)).toBeUndefined();
   });
 
+  // 【補足】バックグラウンドのタブではタイマーが遅延・停止することがある。そのためタイマー任せにせず、
+  // attach 時に「駐車時刻からの実経過時間」でも期限切れを判定し、'expired-or-changed' として破棄する。
+  // vi.setSystemTime で時計だけ進め、タイマーは発火させない状況を作っている。
   it('uses absolute parked age when background expiry timers have not run', () => {
     const { store } = setup();
     const host = slot();
@@ -639,6 +720,9 @@ describe('Generated UI retention budgets', () => {
     expect(replacement!.id).not.toBe(entry.id);
   });
 
+  // 【補足】レコード（破棄済みも含む記録）は最大 128 件。満杯のとき未知のキーは attach できず記録も作られない
+  // （外側のフォールバック表示に任せる）。既存のレコードは理由付きで保持され、invalidate でスコープを
+  // 片付けて空きができれば新しいキーも attach できる。
   it('bounds released metadata and leaves saturated unknown keys for outer fallback', () => {
     expect(MAX_INSTANCE_RECORDS).toBe(128);
     const { store } = setup();
@@ -673,6 +757,8 @@ describe('Generated UI retention budgets', () => {
 });
 
 describe('Generated UI invalidation and cleanup', () => {
+  // 【補足】'cleared'（会話のクリア）による無効化では、表示中のカードは破棄せず駐車し（リースは中断）、
+  // 駐車済みの parkedAt や破棄済みレコードはそのまま残る。同じスロットが戻れば同じインスタンスを再利用できる。
   it('parks cleared attachments without losing parked or released records', async () => {
     const { store, parking } = setup();
     const attached = slot('attached');
@@ -706,6 +792,8 @@ describe('Generated UI invalidation and cleanup', () => {
     expect(store.attach(released.value)).toBeUndefined();
   });
 
+  // 【補足】スコープ全体の認証失敗（'auth-failed'）では全インスタンスを破棄するが、レコードは理由付きで残す。
+  // 通常の attach は拒否され、明示的な再オープン（attach(…, true)）なら reopened=true で作り直せる。
   it('keeps explicit-reopen records after scope-wide authentication failure', () => {
     const { store } = setup();
     const host = slot();
@@ -725,6 +813,9 @@ describe('Generated UI invalidation and cleanup', () => {
     }
   });
 
+  // 【補足】セッション削除（'deleted'）の無効化は、指定したスコープ＋セッションのカードだけに効く。
+  // 同じデーモンの別セッションや別デーモンのカードは残る。破棄したレコードは entry を持たず
+  // （大きな表示データへの参照を解放してメモリを空ける）、理由だけを保持する。
   it('invalidates only the requested owner and drops released payload references', async () => {
     const { store } = setup();
     const target = slot();
@@ -763,6 +854,9 @@ describe('Generated UI invalidation and cleanup', () => {
     expect(store.attach(target.value)).toBeUndefined();
   });
 
+  // 【補足】clear()（プロバイダのアンマウント時）で、表示中・駐車中のすべてのインスタンス、レコード、タイマーが消え、
+  // 以後のホスト機能呼び出しは拒否される。購読者（subscribe したリスナー）にも通知され、
+  // 購読解除後の clear では通知されないことも確認する。
   it('clears attached and parked entries, timers and subsequent host access', async () => {
     const { store, parking } = setup();
     const attached = slot('attached');
@@ -796,6 +890,9 @@ describe('Generated UI invalidation and cleanup', () => {
     expect(listener).not.toHaveBeenCalled();
   });
 
+  // 【補足】駐車場への DOM 移動に失敗するケース（moveBefore 未実装、例外、スロット要素が DOM から外れている、
+  // 駐車場が別のルートにある）では、「保持した」と偽らずに 'move-failed' で破棄する。
+  // 中途半端に残った iframe が見えないまま動き続けるのを防ぐため。
   it.each(['missing', 'throwing', 'detached', 'different-root'])(
     'disposes instead of claiming retention when a DOM move is %s',
     (failure) => {

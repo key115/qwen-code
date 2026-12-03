@@ -10,12 +10,31 @@ import {
   installMockDaemon,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 「Managed（マネージド）モード」の会話画面の E2E テスト。
+// Managed モードは、ローカルのデーモンではなくサーバー側の Java 製マネージドエージェントサービス
+// （packages/managed-agent-server、HTTP API /api/agent/web-shell/v1/*）にセッションとターンを預けて動かす形態。
+// URL の ?managed=1&managedProvider=java&managedSession=... で有効になる。
+// ここでは Java API を page.route で丸ごと偽装し、次を検証する:
+// - 長い会話でも一覧がスクロールでき、進捗表示（data-managed-progress）や最新の思考/ツール/回答が画面内に見える。
+// - ツールの詳細（入力・出力）は展開した時に初めて /tool-details/get で取得する（遅延読み込み）。
+// - 構造化されたシェル結果の表示、空出力と「出力なし（取得不可）」の区別、折りたたみ時の取得中断。
+// - キャンセルは確定（turn.cancelled）を待ってから次の送信を許す。作成が恒久的に失敗した時の破棄（Discard）経路。
+// いずれもローカルデーモンの prompt API は使われない（promptRequests が 0）ことも確かめる。
+//
+// 【補足】テスト対象のセッション ID と、過去ターンの長い回答（70 段落）。一覧をスクロール可能にするため。
 const SESSION_ID = 'managed-progress-session';
 const LONG_ANSWER = Array.from(
   { length: 70 },
   (_, index) => `Paragraph ${index}: a previous workspace inspection.`,
 ).join('\n\n');
 
+// 【補足】Managed 用のモック環境を作り、画面を開いて最初のイベントストリームを受け取るまで待つ。
+// 内部状態:
+// - events: セッションのイベント列（sequence 連番）。append() で追加する。
+// - summary: セッション概要（現在のターン activeTurn と lastSequence を含む）。
+// - prompts / cancellations / detailRequests / streamCursors: 送られた要求の記録（検証用）。
+// - toolDetails: /tool-details/get が返すツール詳細（itemId → 詳細）。テスト側で事前に set する。
+// 戻り値の emit() でイベントを追加すると、次回の /events/stream 要求で配信される。
 async function installManagedScenario(page: Page, testInfo: TestInfo) {
   const baseURL = String(testInfo.project.use.baseURL);
   const scenario = createWebShellDaemonScenario({ sessions: [] });
@@ -53,6 +72,8 @@ async function installManagedScenario(page: Page, testInfo: TestInfo) {
       workspaceTurns: false,
     },
   };
+  // 【補足】イベントを 1 件追加する。item.tool_* 系には itemId を付け、
+  // turn.completed / turn.cancelled は terminal（ターン終了）として印を付ける。
   function append(type: string, data: Record<string, unknown> = {}) {
     const sequence = events.length + 1;
     events.push({
@@ -76,6 +97,15 @@ async function installManagedScenario(page: Page, testInfo: TestInfo) {
   append('item.output_text.delta', { text: LONG_ANSWER });
   append('turn.completed');
 
+  // 【補足】Java の Managed API を偽装する。全要求が POST で、テナント ID ヘッダー（x-qwen-tenant-id）が付くことも確認する。
+  // パスごとの応答:
+  // - /sessions/query・/sessions/get: セッション一覧・概要。/transcript/query: これまでのイベント列。
+  // - /tool-details/get: toolDetails にあれば返し、無ければ 404（tool_details_not_found）。
+  // - /events/stream: afterSequence より後のイベントを SSE 形式（id/event/data）でまとめて返す。
+  //   受け取った afterSequence を streamCursors に記録し、「最新まで読んだか」の判定に使う。
+  // - /turns/submit: 新しいターン（p2, p3...）を running で開始し、turn.accepted/turn.started を追加して 202 を返す。
+  // - /turns/cancel: ターンを cancelling にし、turn.cancel.requested を追加する。/operations/query: 非同期操作の状態。
+  // `satisfies` は「値がその型を満たすか」だけを検査し、推論された型は変えない TypeScript の演算子。
   await page.route('**/api/agent/web-shell/v1/**', async (route) => {
     const request = route.request();
     expect(request.method()).toBe('POST');
@@ -185,12 +215,14 @@ async function installManagedScenario(page: Page, testInfo: TestInfo) {
     return respond({ error: `Unexpected Managed request: ${path}` }, 500);
   });
 
+  // 【補足】テストからイベントを流す。ターン終了イベントなら summary の activeTurn.status も completed/cancelled に更新する。
   async function emit(type: string, data?: Record<string, unknown>) {
     if (type === 'turn.completed' || type === 'turn.cancelled') {
       summary.activeTurn!.status = type.slice('turn.'.length);
     }
     append(type, data);
   }
+  // 【補足】クライアントが最新の lastSequence を起点に /events/stream を要求した（＝ここまでのイベントを受け取った）ことを待つ。
   async function waitForCurrentStream() {
     await expect
       .poll(() => streamCursors.includes(summary.lastSequence))
@@ -217,6 +249,8 @@ async function installManagedScenario(page: Page, testInfo: TestInfo) {
   };
 }
 
+// 【補足】会話一覧が「親の高さに収まり（bounded）」「親自体ははみ出さず（contained）」「中身は 100px 以上あふれてスクロールでき（overflowing）」
+// 「最下部までスクロールされている（atBottom）」ことを確認する。長い会話で画面全体が伸びてしまう回帰を防ぐ。
 async function expectScrollableTranscript(page: Page) {
   const list = page
     .getByRole('region', { name: 'Managed conversation' })
@@ -243,6 +277,7 @@ async function expectScrollableTranscript(page: Page) {
     });
 }
 
+// 【補足】画面幅 1000 / 1116 / 390px のいずれでも、メッセージ行の左右端がコンポーザーの左右端と 1px 以内で揃うことを検証する。
 test('Managed transcript matches composer edges across viewport widths @smoke', async ({
   page,
 }, testInfo) => {
@@ -275,6 +310,11 @@ test('Managed transcript matches composer edges across viewport widths @smoke', 
   expect(fixture.errors).toEqual([]);
 });
 
+// 【補足】長い会話の後に送信した時の進捗表示を検証する:
+// 1. 送信直後に「Thinking / responding」と経過秒数の進捗が画面内に表示され、送信ボタンは「esc to cancel」（キャンセル）に変わる。
+//    入力欄は編集可能なまま。
+// 2. 思考（reasoning）・ツール呼び出し（read_file）・長い回答が届くたびに、最新のものが画面内に見える（自動追従スクロール）。
+// 3. turn.completed で進捗表示が消える。送信は 1 件で、冪等キー（idempotencyKey）付き。
 test('Managed progress stays visible through a long transcript and live thought/tool events @smoke', async ({
   page,
 }, testInfo) => {
@@ -348,6 +388,9 @@ test('Managed progress stays visible through a long transcript and live thought/
   expect(fixture.errors).toEqual([]);
 });
 
+// 【補足】ツールの詳細はリロード後も、グループを展開しただけでは取得せず、個々のカードを開いた時に初めて
+// /tool-details/get を 1 件ずつ要求することを検証する。詳細が保存されていないツール（item-old-read）は
+// 「Output is unavailable for this tool call.」と表示する。大きな出力を一覧取得時に毎回送らないための遅延読み込み。
 test('Managed tool details load only after expansion and remain readable after refresh @smoke', async ({
   page,
 }, testInfo) => {
@@ -427,6 +470,9 @@ test('Managed tool details load only after expansion and remain readable after r
   expect(fixture.errors).toEqual([]);
 });
 
+// 【補足】構造化シェル結果（shellResult）の 4 種類の結末（成功 / 終了コード 7 / タイムアウト / キャンセル）それぞれで、
+// 共通の結果カードに状態・stdout・通知・「出力が切り詰められた」表示・実行ディレクトリ・出力ファイル・
+// 終了コードまたはシグナル・エラー内容が出て、旧形式の表示テキスト（legacy display text）は使わないことを検証する。
 for (const scenario of [
   { outcome: 'completed', exitCode: 0, signal: null, status: 'Succeeded' },
   {
@@ -514,6 +560,7 @@ for (const scenario of [
   });
 }
 
+// 【補足】出力が空文字として保存されたシェルは「No output」と表示し、「取得できない（unavailable）」とは区別すること、空の詳細リスト（dl）を出さないことを検証する。
 test('Managed details distinguish saved empty output from unavailable output @smoke', async ({
   page,
 }, testInfo) => {
@@ -547,6 +594,13 @@ test('Managed details distinguish saved empty output from unavailable output @sm
   expect(fixture.errors).toEqual([]);
 });
 
+// 【補足】詳細の取得中にカードを折りたたむと、その要求を中断（abort → requestfailed）し、
+// もう一度開くと新たに取得し直して表示することを検証する。手順:
+// 1. 1 回目の /tool-details/get は pending が解決されるまで応答を保留する。
+// 2. 開く → 要求 1 件 → すぐ閉じる → 要求が失敗（中断）として記録される。
+// 3. finally で保留を解放（中断済みなので fulfill は失敗するが catch で無視）。
+// 4. 再度開くと 2 回目の要求で詳細が表示される。
+// `let release!: () => void` の `!` は「後で必ず代入される」と TypeScript に伝える確定代入アサーション。
 test('collapsing a Managed card cancels its pending detail read @smoke', async ({
   page,
 }, testInfo) => {
@@ -612,6 +666,10 @@ test('collapsing a Managed card cancels its pending detail read @smoke', async (
   expect(fixture.errors).toEqual([]);
 });
 
+// 【補足】キャンセルの流れを検証する:
+// 1. 送信 → 「esc to cancel」でキャンセル要求（turnId p2）を送る → 進捗は「Cancelling」、送信ボタンは無効（入力欄は編集可）。
+// 2. turn.cancelled が届いて初めて進捗が消え、同じセッションで次のメッセージを送れる。
+// 3. 2 回の送信は別々の冪等キーを持ち、入力は input_text ブロックとして送られる。
 test('Managed cancellation waits for settlement before continuing the same session @smoke', async ({
   page,
 }, testInfo) => {
@@ -632,6 +690,8 @@ test('Managed cancellation waits for settlement before continuing the same sessi
   await fixture.waitForCurrentStream();
   // waitForCurrentStream can pass on the still-running turn's stale cursor
   // while the cancel POST is still on the wire: poll the actual list.
+  // waitForCurrentStream は、キャンセルの POST がまだ通信中でも、実行中ターンの古いカーソルで通ってしまうことがある。
+  // そのため実際の記録リストをポーリングして確認する。
   await expect.poll(() => fixture.cancellations).toEqual([{ turnId: 'p2' }]);
   await expect(page.locator('[data-managed-progress]')).toContainText(
     'Cancelling',
@@ -666,6 +726,9 @@ test('Managed cancellation waits for settlement before continuing the same sessi
   expect(fixture.errors).toEqual([]);
 });
 
+// 【補足】新規セッションの作成が恒久的に失敗する（500）場合に、エラーを表示して入力欄をロックしつつ、
+// 「Discard this request」で要求を破棄すると、下書き（Fragile draft）が入力欄に戻り編集可能になること、
+// 破棄しても再送（新しい冪等キーでの作成要求）は起きないことを検証する。
 test('a permanently failing pending create exposes a discard path @smoke', async ({
   page,
 }, testInfo) => {
@@ -673,6 +736,8 @@ test('a permanently failing pending create exposes a discard path @smoke', async
   // Registered after the scenario's catch-all, so it wins for this path:
   // the create fails permanently and the pending prompt would otherwise
   // wedge the whole composer on an indefinite retry.
+  // シナリオの全体ルート（catch-all）より後に登録しているので、このパスではこちらが優先される:
+  // 作成が恒久的に失敗し、そのままだと保留中のプロンプトが無期限の再試行でコンポーザー全体を詰まらせてしまう。
   const attempts: string[] = [];
   await page.route(
     '**/api/agent/web-shell/v1/sessions/create',
@@ -704,6 +769,7 @@ test('a permanently failing pending create exposes a discard path @smoke', async
 
   // Retry alone cannot resolve a permanent failure, so the conversation also
   // offers Discard: it is the only way back to the single copy of the draft.
+  // 再試行だけでは恒久的な失敗を解決できないので、会話には「破棄」も用意されている: 唯一残っている下書きの写しを取り戻す手段はこれしかない。
   await page.getByRole('button', { name: 'Discard this request' }).click();
   await expect(
     page
@@ -714,5 +780,6 @@ test('a permanently failing pending create exposes a discard path @smoke', async
   await expect(composer).toHaveText('Fragile draft');
 
   // Discard is quiet: no resubmission, no new idempotency key for the draft.
+  // 破棄は静かに行う: 再送もしないし、下書きに新しい冪等キー（idempotency key）を発行することもない。
   expect(attempts).toHaveLength(1);
 });

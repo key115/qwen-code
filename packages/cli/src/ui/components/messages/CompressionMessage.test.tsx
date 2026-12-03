@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話履歴の圧縮（コンテキストウィンドウ節約のため、古い履歴を LLM に
+// 要約させて置き換える処理。/compress コマンドや自動圧縮で実行）の結果を表示する
+// CompressionMessage.tsx のテスト。
+// - 圧縮中 / 成功（トークン数の変化）/ 効果なしでスキップ / 各種失敗（API エラー、入力過大、
+//   要約が空、要約が途中で切れた）の各ステータスごとに正しい文言が出ることを検証する。
+// - 推定値のトークン数には「~」を付けて、正確な値と区別できることを検証する。
+// CompressionStatus は core 側（packages/core）の圧縮処理が返す結果の列挙型。
 import { render } from 'ink-testing-library';
 import type { CompressionDisplayProps } from './CompressionMessage.js';
 import { CompressionMessage } from './CompressionMessage.js';
@@ -12,6 +19,7 @@ import type { CompressionProps } from '../../types.js';
 import { describe, it, expect } from 'vitest';
 
 describe('<CompressionMessage />', () => {
+  // 【補足】圧縮結果 props を作るヘルパー。既定は「完了・成功（COMPRESSED）・トークン数未設定」。
   const createCompressionProps = (
     overrides: Partial<CompressionProps> = {},
   ): CompressionDisplayProps => ({
@@ -53,8 +61,8 @@ describe('<CompressionMessage />', () => {
 
     it('renders success message for large successful compressions', () => {
       const testCases = [
-        { original: 50000, new: 25000 }, // Large compression
-        { original: 700000, new: 350000 }, // Very large compression
+        { original: 50000, new: 25000 }, // Large compression （大規模な圧縮）
+        { original: 700000, new: 350000 }, // Very large compression （非常に大規模な圧縮）
       ];
 
       testCases.forEach(({ original, new: newTokens }) => {
@@ -81,6 +89,9 @@ describe('<CompressionMessage />', () => {
   // (API-reported baseline vs local history-only estimate), so estimated
   // numbers must be visibly marked to keep consecutive banners from reading
   // as lost context.
+  // Issue #9309: /compress-fast と /compress はトークン数の基準が異なる
+  // （API が返した正確な値 vs ローカルで履歴だけから見積もった推定値）。そのため推定値には
+  // 目に見える印を付けないと、続けて出た 2 つのバナーの数字の差が「コンテキストが失われた」ように読めてしまう。
   describe('estimated token counts', () => {
     it('marks an estimated new count with a ~ prefix', () => {
       const props = createCompressionProps({
@@ -120,6 +131,8 @@ describe('<CompressionMessage />', () => {
     });
   });
 
+  // 【補足】要約した結果のほうがトークン数が多い（または同じ）なら、圧縮しても得がないので
+  // 履歴は置き換えずにスキップする。小さい履歴では「効果がなかった」という穏やかな文言を出す。
   describe('skipped compression (tokens increased or same)', () => {
     it('renders skip message when compression would increase token count', () => {
       const props = createCompressionProps({
@@ -191,9 +204,9 @@ describe('<CompressionMessage />', () => {
 
     it('shows skip message for small histories when new tokens >= original tokens', () => {
       const testCases = [
-        { original: 50, new: 60 }, // Increased
-        { original: 100, new: 100 }, // Same
-        { original: 49999, new: 50000 }, // Just under 50k threshold
+        { original: 50, new: 60 }, // Increased （増えた）
+        { original: 100, new: 100 }, // Same （同じ）
+        { original: 49999, new: 50000 }, // Just under 50k threshold （5 万の閾値の直前）
       ];
 
       testCases.forEach(({ original, new: newTokens }) => {
@@ -214,11 +227,13 @@ describe('<CompressionMessage />', () => {
       });
     });
 
+    // 【補足】元の履歴が 5 万トークン以上と大きいのに圧縮できなかった場合は、コンテキスト溢れの
+    // 危険があるため「効果なし」ではなく「圧縮で小さくならなかった」という失敗として表示する。
     it('shows compression failure message for large histories when new tokens >= original tokens', () => {
       const testCases = [
-        { original: 50000, new: 50100 }, // At 50k threshold
-        { original: 700000, new: 710000 }, // Large history case
-        { original: 100000, new: 100000 }, // Large history, same count
+        { original: 50000, new: 50100 }, // At 50k threshold （ちょうど 5 万の閾値）
+        { original: 700000, new: 710000 }, // Large history case （大きな履歴）
+        { original: 100000, new: 100000 }, // Large history, same count （大きな履歴で同数）
       ];
 
       testCases.forEach(({ original, new: newTokens }) => {
@@ -238,6 +253,7 @@ describe('<CompressionMessage />', () => {
       });
     });
 
+    // 【補足】side-query は、メインの会話とは別に要約生成のためだけに LLM へ送る問い合わせ。
     it('shows API error message when compression side-query fails', () => {
       const props = createCompressionProps({
         isPending: false,

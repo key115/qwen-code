@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SkillCommandLoader.ts の単体テスト。SkillCommandLoader は、ユーザー
+// （~/.qwen/skills）・プロジェクト（<project>/.qwen/skills）・拡張機能が提供するスキル（SKILL.md）を
+// /<スキル名> のスラッシュコマンドへ変換するローダー（同梱スキルは別の BundledSkillLoader が担当）。
+// 主な検証観点:
+// 1. どのレベルのスキルをどう一覧に出すか（bare モード、skills.disabled、拡張スキルの名前修飾）
+// 2. 実行時の結果（submit_prompt、引数ファイル、allowedTools の権限付与、frontmatter フック登録）
+// 3. セキュリティ: プロジェクトスキルの allowedTools は信頼済みフォルダでのみ付与し、trustGated で付与する
+// 4. recordAutoSkillCommandUsage(): プロジェクトスキルの使用記録（Auto Skill のキュレーター用）。
+//    ui/hooks/slashCommandProcessor.ts からスキル実行時に呼ばれる
+// SkillManager・PermissionManager・HookSystem はモック、core の recordAutoSkillUsage も差し替えている。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   recordAutoSkillCommandUsage,
@@ -20,12 +30,16 @@ import {
   type SkillConfig,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】core の recordAutoSkillUsage（スキル使用履歴をディスクに永続化する関数）だけをモックに差し替え、
+// 呼ばれたか・どんな引数かを検証する。vi.hoisted は vi.mock のファクトリより前に変数を用意するため。
 const recordAutoSkillUsageMock = vi.hoisted(() => vi.fn());
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@qwen-code/qwen-code-core')>()),
   recordAutoSkillUsage: recordAutoSkillUsageMock,
 }));
 
+// 【補足】テスト用スキル設定（既定はユーザーレベルの my-skill）を作るヘルパーと、
+// 期待するプロンプト本文を本番同様に buildSkillLlmContent で組み立てるヘルパー。
 function makeSkill(overrides: Partial<SkillConfig> = {}): SkillConfig {
   return {
     name: 'my-skill',
@@ -74,6 +88,11 @@ describe('SkillCommandLoader', () => {
       // SkillCommandLoader filters via this. Default to empty so existing
       // assertions about "all skills surface" stay true; per-test cases
       // override to verify the filter behavior.
+      //
+      // 日本語
+      // SkillCommandLoader はこれで絞り込む。既定は空にして「全スキルが一覧に出る」という既存の
+      // アサーションが成り立つようにし、絞り込みの動作を検証するテストでは個別に上書きする。
+      // 【補足】下の isSkillEnabled も getDisabledSkillNames を参照するよう実装し、両者の結果を一致させている。
       getDisabledSkillNames: vi.fn().mockReturnValue(new Set<string>()),
       isSkillEnabled: vi.fn(
         (skill: SkillConfig) =>
@@ -88,6 +107,9 @@ describe('SkillCommandLoader', () => {
 
   const signal = new AbortController().signal;
 
+  // 【補足】ツール実行サンドボックスが有効なときはスキルコマンドを 'not yet supported' エラーで拒否し、
+  // その前に副作用を一切起こさないことを検証する（BundledSkillLoader.test.ts の同名テストと同じ趣旨）:
+  // .qwen を作らない、既存の引数ファイルを消さない/上書きしない、使用記録・権限付与・フック登録をしない。
   it('rejects sandbox skill invocation before side effects or argument writes and removal', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sandbox-skill-command-'));
     const cwd = process.cwd();
@@ -129,6 +151,7 @@ describe('SkillCommandLoader', () => {
     }
   });
 
+  // 【補足】以下 3 テスト: config なし・SkillManager なし・bare モードでは空配列（bare では探索自体しない）。
   it('should return empty array when config is null', async () => {
     const loader = new SkillCommandLoader(null);
     expect(await loader.loadCommands(signal)).toEqual([]);
@@ -150,6 +173,8 @@ describe('SkillCommandLoader', () => {
     expect(mockSkillManager.listSkills).not.toHaveBeenCalled();
   });
 
+  // 【補足】以下 3 テスト: argumentHint / userInvocable がコマンドへ引き継がれること（既定は userInvocable: true）。
+  // listSkills の mockImplementation は level 引数を見て、'user' のときだけスキルを返すようにしている。
   it('should propagate argumentHint from skills to slash commands', async () => {
     const skill = makeSkill({ argumentHint: '[topic]' });
     mockSkillManager.listSkills.mockImplementation(
@@ -190,6 +215,8 @@ describe('SkillCommandLoader', () => {
     expect(commands[0]?.modelInvocable).toBe(true);
   });
 
+  // 【補足】SkillManager にユーザー・プロジェクト・拡張の 3 レベルを問い合わせることを検証する
+  // （'bundled' は BundledSkillLoader の担当なのでここでは問い合わせない）。
   it('should query user, project, and extension levels', async () => {
     const loader = new SkillCommandLoader(mockConfig);
     await loader.loadCommands(signal);
@@ -202,6 +229,8 @@ describe('SkillCommandLoader', () => {
     });
   });
 
+  // 【補足】ユーザースキルのコマンド属性: kind=SKILL、source='skill-dir-command'、表示ラベル 'User'、
+  // modelInvocable=true（モデルも Skill ツールで呼べる）。
   it('should load user skill as slash command with correct properties', async () => {
     const skill = makeSkill({ level: 'user' });
     mockSkillManager.listSkills.mockImplementation(
@@ -226,6 +255,8 @@ describe('SkillCommandLoader', () => {
   it('does not propagate skill.priority to completionPriority', async () => {
     // Priority is scoped to the `/skills` listing only; slash-completion /
     // `/help` ordering should be independent of any skill's priority value.
+    // priority は `/skills` 一覧だけに適用される。スラッシュ補完や `/help` の並び順は、
+    // スキルの priority 値とは無関係であるべき。
     const skill = makeSkill({ level: 'user', priority: 42 });
     mockSkillManager.listSkills.mockImplementation(
       ({ level }: { level: string }) =>
@@ -238,6 +269,8 @@ describe('SkillCommandLoader', () => {
     expect(commands[0].completionPriority).toBeUndefined();
   });
 
+  // 【補足】プロジェクトスキルは表示ラベル 'Project' になり、skillDetail.filePath を持つ。
+  // さらに recordAutoSkillCommandUsage() がプロジェクトルートとスキル情報で使用記録を残すことも確認する。
   it('should load project skill with sourceLabel "Project"', async () => {
     const skill = makeSkill({ level: 'project' });
     mockSkillManager.listSkills.mockImplementation(
@@ -262,6 +295,11 @@ describe('SkillCommandLoader', () => {
     });
   });
 
+  // 【補足】以下 3 テスト: recordAutoSkillCommandUsage() の記録条件。
+  // - Auto Skill 生成機能（getAutoSkillEnabled）が無効でも、使用記録（キュレーター用の利用統計）は残す
+  // - 記録対象は「プロジェクトレベル かつ filePath があるスキル」だけ。ユーザーレベルや filePath なしは記録しない
+  // - 永続化に失敗（例: ロック取得失敗 'lock busy'）しても例外を外に出さない（best-effort。warn ログのみ）
+  //   呼び出し側は `void recordAutoSkillCommandUsage(...)` と待たずに呼ぶので、reject するとハンドルされない拒否になるため
   it('records curator usage while Auto Skill generation is disabled', async () => {
     vi.mocked(mockConfig.getAutoSkillEnabled).mockReturnValue(false);
 
@@ -327,6 +365,9 @@ describe('SkillCommandLoader', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】プロジェクトスキル（リポジトリに置かれ、他人が書いた可能性がある）の allowedTools は、
+  // 明示的に信頼されたフォルダ（isExplicitlyTrustedFolder）でのみセッション許可ルールとして付与する。
+  // 未信頼のリポジトリをクローンしただけで 'Bash(curl *)' のような危険な許可が自動付与されるのを防ぐため。
   describe('project skill allowedTools require a trusted folder', () => {
     async function runProjectSkill(): Promise<void> {
       const skill = makeSkill({
@@ -358,6 +399,11 @@ describe('SkillCommandLoader', () => {
       // Exactly `{ trustGated: true }`: suspension keys solely off the
       // flag, so a `/my-skill`-invoked project skill whose grants shipped
       // ungated would silently escape the mid-session revocation.
+      //
+      // 日本語
+      // 厳密に `{ trustGated: true }` であること。許可の一時停止はこのフラグだけを見て判断するので、
+      // `/my-skill` で起動したプロジェクトスキルの許可がフラグなしで登録されると、セッション途中で
+      // フォルダ信頼が取り消されても、その許可だけが黙って取り消しを免れてしまう。
       expect(mockAddSessionAllowRule).toHaveBeenNthCalledWith(
         1,
         'Bash(curl *)',
@@ -369,6 +415,8 @@ describe('SkillCommandLoader', () => {
     });
   });
 
+  // 【補足】以下 2 テスト: 実行結果のプロンプト。引数なしならスキル本文のみ、引数ありなら生の呼び出し文字列が
+  // 付き、引数は .qwen/tmp 配下のファイルにも逐語的に書き出されて <skill-args> タグで本文に示される。
   it('should submit skill body as prompt', async () => {
     const skill = makeSkill();
     mockSkillManager.listSkills.mockImplementation(
@@ -392,6 +440,8 @@ describe('SkillCommandLoader', () => {
   it('should append raw invocation when args are provided', async () => {
     // The args file is written relative to the process's directory; without a
     // temp cwd this suite would write into the real repository.
+    // 引数ファイルはプロセスのカレントディレクトリ基準で書かれる。一時 cwd を使わないと、
+    // このテストが実リポジトリにファイルを書き込んでしまう。
     const dir = mkdtempSync(join(tmpdir(), 'skill-cmd-args-'));
     const cwd = process.cwd();
     process.chdir(dir);
@@ -412,6 +462,8 @@ describe('SkillCommandLoader', () => {
 
       // The arguments are written down for the skill to read, not transcribed
       // by the model. See BundledSkillLoader's tests for why.
+      // 引数はモデルに書き写させるのではなく、CLI がファイルに書き出してスキルに読ませる。
+      // 理由は BundledSkillLoader のテスト（'writes the arguments to a file the skill can read'）を参照。
       const path = skillArgsPath('my-skill');
       expect(readFileSync(path, 'utf8')).toBe('hello');
       expect(text).toContain('<skill-args>hello</skill-args>');
@@ -421,12 +473,17 @@ describe('SkillCommandLoader', () => {
     }
   });
 
+  // 【補足】スキル一覧の取得に失敗しても例外にせず空配列を返す（他のコマンドの読み込みを妨げないため）。
   it('should return empty array when listSkills throws', async () => {
     mockSkillManager.listSkills.mockRejectedValue(new Error('load failed'));
     const loader = new SkillCommandLoader(mockConfig);
     expect(await loader.loadCommands(signal)).toEqual([]);
   });
 
+  // 【補足】拡張機能が提供するスキルのグループ。source は 'plugin-command'、表示ラベルは
+  // 'Extension: <表示名>'（表示名がなければ拡張名、それもなければ 'unknown'）。
+  // 拡張スキルは description か whenToUse（いつ使うかの説明）があるときだけモデルから呼べる
+  // （説明がないとモデルが使いどころを判断できないため）。disableModelInvocation: true なら常に呼べない。
   describe('extension skills', () => {
     it('should be modelInvocable when description is present', async () => {
       const skill = makeSkill({
@@ -457,6 +514,12 @@ describe('SkillCommandLoader', () => {
       // legacy bare settings entries through skillDetail.authoredName; if the
       // loader stops propagating it, a bare `slashCommands.disabled` entry
       // silently stops gating the qualified command.
+      //
+      // 日本語
+      // 後段（セッションのスナップショットや commandRestrictionNames）は、旧来の修飾なしの設定エントリを
+      // skillDetail.authoredName を通して照合する。ローダーがこれを引き継がなくなると、修飾なしの
+      // `slashCommands.disabled` エントリ（例: 'tmux'）が、修飾されたコマンド（'superpowers-lab:tmux'）を
+      // 黙って無効化できなくなってしまう。
       const skill = makeSkill({
         name: 'superpowers-lab:tmux',
         authoredName: 'tmux',
@@ -549,6 +612,7 @@ describe('SkillCommandLoader', () => {
     });
   });
 
+  // 【補足】ユーザー/プロジェクトスキルでも disableModelInvocation: true ならモデルからは呼べない（/ でのみ起動）。
   describe('user/project skill disableModelInvocation', () => {
     it('user skill with disableModelInvocation:true should NOT be modelInvocable', async () => {
       const skill = makeSkill({ level: 'user', disableModelInvocation: true });
@@ -564,6 +628,8 @@ describe('SkillCommandLoader', () => {
     });
   });
 
+  // 【補足】3 レベルのスキルを ユーザー → プロジェクト → 拡張 の順にまとめて返すことを検証する。
+  // この順序は CommandService の後勝ちルールに効く（同名なら後の拡張側が残る、または改名される）。
   it('should aggregate skills from all levels', async () => {
     mockSkillManager.listSkills.mockImplementation(
       ({ level }: { level: string }) => {
@@ -598,6 +664,8 @@ describe('SkillCommandLoader', () => {
     ]);
   });
 
+  // 【補足】ユーザースキルの allowedTools は、実行時に trustGated: false のセッション許可ルールとして付与する
+  // （ユーザー自身のホームディレクトリにあるスキルなのでフォルダ信頼に依存しない）。
   describe('allowedTools grant', () => {
     it('grants allowedTools as session allow rules when the command runs', async () => {
       const skill = makeSkill({
@@ -627,7 +695,7 @@ describe('SkillCommandLoader', () => {
     });
 
     it('does not grant when the skill declares no allowedTools', async () => {
-      const skill = makeSkill({ level: 'user' }); // no allowedTools
+      const skill = makeSkill({ level: 'user' }); // no allowedTools （allowedTools を指定しない）
       mockSkillManager.listSkills.mockImplementation(
         ({ level }: { level: string }) =>
           Promise.resolve(level === 'user' ? [skill] : []),
@@ -641,6 +709,11 @@ describe('SkillCommandLoader', () => {
     });
   });
 
+  // 【補足】スキルの frontmatter に書かれた hooks を、/<スキル名> での起動時にセッションフックとして登録する
+  // ことを検証するグループ（Issue #11067）。gateHooks は「Shell ツール実行前に gate.sh で可否を判定する」例。
+  // 登録時、フックの env に QWEN_SKILL_ROOT（スキルのルートディレクトリ）が設定され、コマンド文字列中の
+  // $QWEN_SKILL_ROOT から同梱スクリプトを参照できる。プロジェクトスキルのフックは trustGated で登録し、
+  // 未信頼フォルダでは登録しない（許可ルールと同じセキュリティ方針）。
   describe('frontmatter hooks registration (#11067)', () => {
     const gateHooks = {
       PreToolUse: [
@@ -653,6 +726,7 @@ describe('SkillCommandLoader', () => {
       ],
     } as unknown as SkillConfig['hooks'];
 
+    // 【補足】指定スキルだけを（そのレベルで）返すようにして、読み込み → 引数なしで実行するヘルパー。
     async function runSkillCommand(skill: SkillConfig) {
       mockSkillManager.listSkills.mockImplementation(
         ({ level }: { level: string }) =>
@@ -667,6 +741,11 @@ describe('SkillCommandLoader', () => {
       // Regression: the slash-command path used to grant allowedTools but
       // never register hooks, so a skill's PreToolUse gate silently failed
       // open when the user started the skill by hand.
+      //
+      // 日本語
+      // 回帰テスト: 以前はスラッシュコマンド経由だと allowedTools は付与するのにフックを登録しておらず、
+      // ユーザーが手動でスキルを起動すると、スキルの PreToolUse ゲート（実行前チェック）が黙って
+      // 素通し（fail open）になっていた。
       await runSkillCommand(
         makeSkill({
           level: 'user',
@@ -731,7 +810,11 @@ describe('SkillCommandLoader', () => {
     });
   });
 
+  // 【補足】設定 skills.disabled による無効化を検証するグループ。
   describe('skills.disabled filter', () => {
+    // 【補足】コマンド読み込み後にスキルが無効化された（古い＝stale な action が残っている）場合、実行時の
+    // isSkillEnabled() 再確認でエラーを返し、許可付与・引数ファイル書き出しなどの副作用を起こさないこと、
+    // 次回のロードでは一覧から消えることを検証する。
     it('rejects a stale action before granting tools or writing arguments', async () => {
       const skill = makeSkill({
         name: 'stale-extension-action',
@@ -786,6 +869,8 @@ describe('SkillCommandLoader', () => {
       );
       // Disabled set is lower-case (matches Config.getDisabledSkillNames
       // contract). Loader compares with `.toLowerCase()`.
+      // 無効化セットは小文字（Config.getDisabledSkillNames の契約どおり）。ローダーはスキル名を
+      // `.toLowerCase()` して比較する。
       (
         mockConfig.getDisabledSkillNames as ReturnType<typeof vi.fn>
       ).mockReturnValue(new Set(['hideme']));
@@ -801,6 +886,11 @@ describe('SkillCommandLoader', () => {
       // CommandService rebuilds (triggered by `reloadCommands`) pick up
       // the latest `skills.disabled`. A frozen-at-construction snapshot
       // would be a silent regression.
+      //
+      // 日本語
+      // 回帰テスト: 無効化リストの提供元（getDisabledSkillNames）はロードのたびに呼ばれなければならず、
+      // キャッシュしてはならない。そうすれば `reloadCommands` による CommandService の再構築で最新の
+      // `skills.disabled` が反映される。コンストラクタ時点で固定したスナップショットだと、気付きにくい退行になる。
       mockSkillManager.listSkills.mockImplementation(
         ({ level }: { level: string }) =>
           level === 'user'

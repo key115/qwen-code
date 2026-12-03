@@ -11,6 +11,12 @@ import { useUIState } from '../../contexts/UIStateContext.js';
 import { PrefixedMessage } from './PrefixedMessage.js';
 import { INDENT } from '../../constants/messageLayout.js';
 
+// 【補足】このファイルの役割: 長い応答を分割したときの 2 つ目以降の断片を表示するコンポーネント。
+// 先頭マーカーの代わりに同じ幅の空白を置き、AssistantMessage と縦位置をそろえる。
+// 呼び出し元: HistoryItemDisplay.tsx（履歴項目の type が 'gemini_content' のとき）。
+// 【補足】Ink の <Static> は一度描画した要素を再描画しない（確定した履歴用）。巨大な 1 項目を何度も
+// 再描画するとちらつきや遅延が起きるため、確定部分を別項目に切り出して Static に送る設計になっている。
+
 interface AssistantMessageContentProps {
   text: string;
   isPending: boolean;
@@ -38,6 +44,7 @@ export const AssistantMessageContent: React.FC<
 
   // Don't render anything when there's no text content
   // 本文が空なら何も描画しない。
+  // 【補足】ストリーミング中（isPending）は空でも枠を確保して描画する。
   if (!text && !isPending) {
     return null;
   }

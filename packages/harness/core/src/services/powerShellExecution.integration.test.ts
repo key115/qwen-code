@@ -20,10 +20,25 @@ import * as windowsPaths from '../utils/windowsPaths.js';
 import * as envprep from '../utils/envprep/index.js';
 import { getCwd, setCwd, resetForTest } from '../utils/Shell.js';
 
+// 【補足】このファイルの役割: 本物の PowerShell（pwsh）を起動して、ShellExecutionService
+// （services/shellExecutionService.ts。Bash / PowerShell 共通のシェル実行基盤）と
+// PowerShellTool（tools/powerShell.ts。モデルが呼ぶ PowerShell ツール）を端から端まで検証する統合テスト。
+// 環境変数 CLI_TEST_PWSH_EXE に pwsh の実行ファイルパスが設定されているときだけ実行し、
+// 無ければ describe.skipIf で全体をスキップする（CI の Windows ジョブ等で設定される想定）。
+// 検証の主な観点:
+//   - PowerShell 実行が Git Bash の準備状況に依存しないこと
+//   - 標準出力/標準エラー/終了コード、日本語・絵文字などのマルチバイト文字が壊れないこと
+//   - タイムアウト・キャンセル・作業ディレクトリ（cwd）の隔離・大量出力のファイル退避
+//   - バックグラウンド実行時に、タスクレジストリ・SDK イベント・完了通知が同じタスク ID で結び付くこと
+//   - 他エージェントのバックグラウンドタスクを勝手に止められないこと（所有権チェック）
+
 const executable = process.env['CLI_TEST_PWSH_EXE'];
 describe.skipIf(!executable)('PowerShell real shared execution', () => {
   let cwd: string;
   let originalCwd: string;
+  // 【補足】テスト中に起動した実行 ID を記録し、afterEach で必ず kill する（プロセスの取り残し防止）。
+  // beforeEach では一時ディレクトリを作り、シェルの現在ディレクトリ状態をリセットし、
+  // PowerShell ランタイムをテスト用の実行ファイル（edition: 'core' = PowerShell 7 系）に固定する。
   const processes: number[] = [];
   beforeEach(async () => {
     cwd = await mkdtemp(path.join(os.tmpdir(), 'test-ps-exec-'));
@@ -39,6 +54,12 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     _resetPowerShellRuntimeForTest();
     await rm(cwd, { recursive: true, force: true });
   });
+  // 【補足】ShellExecutionService.execute を共通の既定オプションで呼ぶヘルパー。
+  // - Parameters<typeof fn>[4] は「execute の 5 番目の引数の型」を取り出す TypeScript の型演算
+  // - sanitizationConfig: 環境変数から秘密情報を取り除く設定
+  // - completionBehavior: 'silent' で完了通知をキューに積まない
+  // - preventCwdChanges: true でコマンド内の cd がエージェントの作業ディレクトリに波及しないようにする
+  // pid が無い（起動前に終了した）場合はエラーが無いことを確認しておく。
   async function start(
     command: string,
     options: Partial<Parameters<typeof ShellExecutionService.execute>[4]> = {},
@@ -65,6 +86,9 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     if (handle.pid !== undefined) processes.push(handle.pid);
     return handle;
   }
+  // 【補足】Windows では Bash ツール用に Git Bash の準備（envprep）を裏で行うが、PowerShell 実行は
+  // その状態（未着手・準備中で永遠に終わらない・失敗・成功）に関係なく即座に動き、
+  // findGitBashPath も呼ばないことを確認する。準備中の Promise を待ってハングするのを防ぐため。
   it.each(['idle', 'running', 'failed', 'succeeded'] as const)(
     'does not wait for or invoke Git Bash during PowerShell execution: %s',
     async (status) => {
@@ -88,6 +112,7 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     },
     10000,
   );
+  // 【補足】stdout（中国語＋絵文字のマルチバイト文字）・stderr・終了コード 7 がそのまま得られること。
   it('preserves stdout, stderr and exit status through the shared service', async () => {
     const handle = await start(
       'Write-Output "中文😀"; [Console]::Error.WriteLine("diagnostic"); exit 7',
@@ -97,6 +122,12 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     expect(result.stdout).toContain('中文😀');
     expect(result.stderr).toContain('diagnostic');
   }, 15000);
+  // 【補足】PowerShellTool 経由の実行結果が JSON シリアライズ（JSON.stringify → parse）を経ても
+  // 情報を失わないことを確認する（ツール結果はトランスクリプト保存や SDK 送信で JSON 化されるため）。
+  // 成功・存在しないコマンド・構文エラー（ParserError）の 3 パターンで、isError・llmContent（モデルに渡す文）・
+  // returnDisplay（画面表示）・data（構造化結果）が整合し、失敗時は警告ログが出ることを検証する。
+  // context は必要最小限のメソッドだけ持つ偽物を as unknown as で型変換して渡している。
+  // '$command' は it.each のオブジェクトのプロパティ値をテスト名に埋め込む書式。
   it.each([
     { command: 'Write-Output "中文😀"', expected: '中文😀', failure: false },
     {
@@ -157,6 +188,11 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     },
     15000,
   );
+  // 【補足】ツールの終了理由（タイムアウト／ユーザーキャンセル）が結果に正しく残ること。
+  // - timeout: 1 秒でタイムアウト → data.timedOut=true、'Command timed out'
+  // - cancelled: 実行 ID が通知された瞬間に AbortController.abort() → '[Command was interrupted]'
+  // どちらも自動バックグラウンド化はしない（disableShellAutoBackground）ので backgroundTaskId は無く、
+  // プロセスは停止済みであることも確認する。
   it.each(['timeout', 'cancelled'] as const)(
     'preserves the real tool termination reason: %s',
     async (phase) => {
@@ -208,6 +244,9 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     },
     15000,
   );
+  // 【補足】コマンド内の Set-Location（cd 相当）の影響範囲の確認。
+  // preventCwdChanges=true ならエージェント側の cwd は元のまま、false なら移動先に追従する。
+  // 空白・アポストロフィ・中国語を含むディレクトリ名で、引用符のエスケープ処理も同時に検証している。
   it.each([false, true])(
     'applies foreground cwd isolation (prevent changes: %s)',
     async (preventCwdChanges) => {
@@ -226,6 +265,7 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     10000,
   );
 
+  // 【補足】中断シグナル（AbortSignal）でフォアグラウンドの実プロセスを止められること。
   it('cancels a real foreground process', async () => {
     const controller = new AbortController();
     const handle = await start(
@@ -239,6 +279,8 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     expect(result.aborted).toBe(true);
     expect(ShellExecutionService.isActive(handle.pid!)).toBe(false);
   }, 15000);
+  // 【補足】autoBackgroundOnTimeout: タイムアウトしたら殺さずにバックグラウンドへ移す。
+  // 移した後もプロセスは生きており、それまでの出力（'before'）が出力ファイルに残っていることを確認する。
   it('moves a timed-out process to background without losing its output', async () => {
     const handle = await start('Write-Output before; Start-Sleep -Seconds 30', {
       absoluteTimeout: 1000,
@@ -258,6 +300,8 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     );
     await ShellExecutionService.kill(handle.pid!);
   }, 15000);
+  // 【補足】約 9MB の大量出力はメモリに抱えず出力ファイルへ退避（spill）し、
+  // ファイルサイズが正確で末尾まで欠けずに読めることを確認する。
   it('spills large pipe output to a readable file', async () => {
     const handle = await start(
       "[Console]::Write('x' * 9000000); [Console]::Write('END-MARKER')",
@@ -274,6 +318,10 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
       await rm(result.outputFilePath!, { force: true });
     }
   }, 20000);
+  // 【補足】pwsh の実行ファイルが存在しない場合、ENOENT エラーで終わり、タスクレジストリや SDK イベントに
+  // 「幽霊タスク（実体のないタスク）」が残らないことを確認する。バックグラウンド開始指定でも同様。
+  // bridgeExecutionLifecycleToRegistry は ExecutionLifecycleService のイベントを TaskRegistry に橋渡しする仕組みで、
+  // 戻り値の cleanup で解除する。
   it.each([false, true])(
     'reports a missing runtime without a ghost task (background: %s)',
     async (background) => {
@@ -321,6 +369,13 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     10000,
   );
 
+  // 【補足】バックグラウンド化の経路（model: 最初からバックグラウンド開始／user: 実行中にユーザーが移動）に関係なく、
+  // 1 つのタスク ID で以下がすべて結び付くことを確認する:
+  //   1. 実行結果（backgrounded / backgroundReason）
+  //   2. TaskRegistry のタスク（所有エージェント・toolUseId・running → completed、notified）
+  //   3. SDK イベント（task_started / task_updated）
+  //   4. メッセージキューの task-notification
+  // 最後に完了後のタスクへ再度 background() を呼んでも、状態が壊れずタスクが増えないことも確認する。
   it.each(['model', 'user'] as const)(
     'uses one task identity for real background execution, registry and SDK completion: %s',
     async (reason) => {
@@ -426,6 +481,8 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     15000,
   );
 
+  // 【補足】所有権の確認: 別エージェント（other-agent）からの stopTask は 'not_owner' で拒否されプロセスは生きたまま、
+  // 所有者（agent-owner）からなら停止でき、タスクは 'killed' になる。
   it('enforces ownership when stopping a real PowerShell background task', async () => {
     const { TaskRegistry } = await import('../tasks/task-registry.js');
     const { bridgeExecutionLifecycleToRegistry } = await import(
@@ -471,6 +528,7 @@ describe.skipIf(!executable)('PowerShell real shared execution', () => {
     }
   }, 15000);
 
+  // 【補足】最初からバックグラウンドで開始し、同じ ShellExecutionService.kill で止められること。
   it('starts in background and can be stopped through the same service', async () => {
     const handle = await start('Start-Sleep -Seconds 30', {
       startInBackground: { reason: 'model' },

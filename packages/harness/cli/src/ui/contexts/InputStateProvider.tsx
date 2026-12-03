@@ -15,6 +15,11 @@ import {
 } from '../components/shared/text-buffer.js';
 import { usePromptStash } from '../hooks/usePromptStash.js';
 
+// 【補足】このファイルの役割: InputContext（InputContext.tsx）に流す値を実際に組み立てる Provider コンポーネント。
+// 呼び出し元: ui/AppContainer.tsx が PendingHistoryContext.Provider の内側で `<InputStateProvider ...>` を描画する。
+// 入力欄のテキストバッファ（useTextBuffer）と、入力途中の文章の一時退避（usePromptStash）をここで生成し、
+// AppContainer から受け取った表示用の値（userMessages、shellModeActive など）と一緒に Context で配る。
+
 /**
  * Must be rendered inside a `UIStateContext.Provider`: the prompt stash reads
  * `isInputActive` and `conversationKey` from UI state.
@@ -46,6 +51,10 @@ export function InputStateProvider({
   getPreferredEditor,
   bufferRef,
 }: InputStateProviderProps): React.JSX.Element {
+  // 【補足】入力欄のテキスト・カーソル位置・折り返しなどを管理するバッファを作る。
+  // viewport は表示領域（高さ 10 行 × 入力欄の幅）。escapePastedPaths: true は、
+  // 貼り付けたファイルパスに含まれる空白などをエスケープする設定【推測】。
+  // stdin / setRawMode / getPreferredEditor は、外部エディターで入力を編集する機能に使う。
   const buffer = useTextBuffer({
     initialText: '',
     viewport: { height: 10, width: inputWidth },
@@ -56,12 +65,16 @@ export function InputStateProvider({
     getPreferredEditor,
   });
 
+  // 【補足】AppContainer 側からもバッファに触れるよう、親が渡した ref に最新のバッファを入れる。
+  // useLayoutEffect は描画結果が画面に反映される前に同期的に実行されるので、
+  // 親がこの ref を読むときに古いバッファを見てしまう時間差を最小にできる。
   useLayoutEffect(() => {
     bufferRef.current = buffer;
   }, [buffer, bufferRef]);
 
   const stash = usePromptStash({ buffer, bufferRef });
 
+  // 【補足】いずれかの値が変わったときだけ新しい InputState を作る。InputContext を読むコンポーネントの不要な再描画を防ぐ。
   const inputState: InputState = useMemo(
     () => ({
       buffer,

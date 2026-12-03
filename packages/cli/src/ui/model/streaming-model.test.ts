@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./streaming-model.ts のストリーミング状態モデル
+// （reducer 方式）の単体テスト。LLM 応答の細かいイベント（text 差分、thinking 差分、
+// ツール開始/出力/終了、サブエージェント task、user 入力、done）を順番に畳み込み（fold）、
+// 画面に表示する履歴アイテム（assistant / thinking / tool / task / user）の配列に変換する。
+// reduceStreamEvent(state, event) は「前の状態 + イベント → 新しい状態」を返す純粋関数で、
+// 元の状態を書き換えない（イミュータブル）。Java でいえば不変オブジェクトを毎回作り直す方式。
+// 主な利用元: packages/cli/src/ui/opentui/event-adapter.ts、live-session-model.ts。
 import { describe, expect, it } from 'vitest';
 import {
   initialStreamingModelState,
@@ -20,11 +27,14 @@ import type {
   StreamEvent,
 } from './streaming-model.js';
 
+// 【補足】初期状態からイベント列をまとめて畳み込むテスト用ヘルパー。
 function reduceAll(events: StreamEvent[]): StreamingModelState {
   return reduceStreamEvents(initialStreamingModelState, events);
 }
 
 describe('streamingModel', () => {
+  // 【補足】連続する text 差分を 1 つの assistant アイテムにまとめること、
+  // ツールで中断されたら次の text は新しい assistant アイテムになることを検証。
   describe('text merging', () => {
     it('merges consecutive text deltas into one streaming assistant item', () => {
       const state = reduceAll([
@@ -65,6 +75,9 @@ describe('streamingModel', () => {
     });
   });
 
+  // 【補足】thinking（モデルの思考過程）差分は thinking-end まで 1 ブロックに結合し、
+  // 終了後の thinking は新ブロックになること、アクティブなブロックがない thinking-end は
+  // 何もしない（no-op）ことを検証。
   describe('thinking start / end', () => {
     it('merges thinking deltas until thinking-end, then opens a new block', () => {
       const state = reduceAll([
@@ -95,6 +108,10 @@ describe('streamingModel', () => {
     });
   });
 
+  // 【補足】ツール呼び出しの表示: tool-output は差分ではなく「その時点の全出力スナップショット」
+  // として最新のもので置き換え、tool-end で成功/失敗と要約を記録する。
+  // 未知の id へのイベントは無視、ツール開始時に流れ中の assistant を確定させる、
+  // 同じ id の tool-start が再送されたら既存アイテムをリセットする、をそれぞれ検証。
   describe('tool start / output / end', () => {
     it('tracks the latest tool output snapshot by id and closes with success and summary', () => {
       const state = reduceAll([
@@ -155,6 +172,10 @@ describe('streamingModel', () => {
       // A retry/reconnect can re-emit a start whose id already exists; a
       // duplicate item would strand later events (first id hit) and leave
       // the ghost at done:false forever.
+      // 日本語
+      // リトライや再接続で、既に存在する id の start が再送されることがある。重複アイテムを
+      // 作ると、後続イベントは最初に一致した id の方に当たってしまい（新しい方が取り残され）、
+      // その幽霊アイテムは永遠に done:false のまま残ってしまう。
       const state = reduceAll([
         { type: 'tool-start', id: 't1', tool: 'Bash', title: 'ls' },
         { type: 'tool-output', id: 't1', output: 'stale' },
@@ -173,6 +194,8 @@ describe('streamingModel', () => {
     });
   });
 
+  // 【補足】ユーザー入力イベントは text / promptId / sentToModel を持つ user アイテムになり、
+  // 直前に流れていた assistant アイテムを確定（streaming:false）させることを検証。
   describe('user events', () => {
     it('produces a user item carrying text, promptId and sentToModel', () => {
       const state = reduceAll([
@@ -207,6 +230,9 @@ describe('streamingModel', () => {
     });
   });
 
+  // 【補足】サブエージェント（task）の進捗表示: 進捗行は末尾 3 行だけ保持（画面を
+  // 圧迫しないため）、未知 id は無視、task-start 再送でリセット、task-end でカード自体を
+  // 消すことを検証。
   describe('task progress / end', () => {
     it('keeps only the tail of task progress lines', () => {
       const events: StreamEvent[] = [
@@ -275,6 +301,9 @@ describe('streamingModel', () => {
     });
   });
 
+  // 【補足】done（ターン終了）で末尾 assistant を確定し streaming を解除すること、
+  // done の後もイベントを受け付けて次のターンを畳み込めること（複数ターン）、
+  // 全種類混在のシナリオで順序どおりに並ぶことを検証。
   describe('done', () => {
     it('finalizes the trailing assistant item and clears streaming', () => {
       const state = reduceAll([
@@ -335,10 +364,19 @@ describe('streamingModel', () => {
   });
 
   it('never mutates items held by earlier states on any updating branch', () => {
+    // 【補足】既存アイテムを書き換えるすべての分岐で、以前に返した状態のアイテムを
+    // 破壊的に変更していないことを検証。各ステップの state.items と、その時点の
+    // structuredClone（深いコピー）を保存し、全イベント適用後に両者が一致するかを比べる。
+    // どこかで push や代入による書き換えがあると、古いスナップショットが変わって検出できる。
     // Every branch that rewrites an existing item relies on
     // replace-not-mutate discipline over objects shared by reference with
     // every previously returned state, so fold one event per branch and
     // deep-check each captured snapshot after the whole fold.
+    // 日本語
+    // 既存アイテムを書き換えるすべての分岐は「書き換えずに置き換える（replace-not-mutate）」
+    // 規律に依存している。オブジェクトは以前に返したすべての状態と参照で共有されているため、
+    // 分岐ごとに 1 イベントずつ畳み込み、全体の畳み込み後に保存した各スナップショットを
+    // 深く検査する。
     const scenarios: StreamEvent[][] = [
       [
         { type: 'text', delta: 'a' },
@@ -367,12 +405,16 @@ describe('streamingModel', () => {
       // closeTrailingAssistant rewrites the streaming assistant when a
       // start/user/done event lands — pin the rewrite through a captured
       // snapshot that must survive the fold.
+      // 日本語
+      // closeTrailingAssistant は start/user/done イベントが来たときに流れ中の assistant を
+      // 書き換える。その書き換えを、畳み込み後も変化してはならない保存済みスナップショットで固定する。
       [
         { type: 'text', delta: 'a' },
         { type: 'tool-start', id: 't1', tool: 'Bash', title: 'ls' },
       ],
       [{ type: 'text', delta: 'a' }, { type: 'done' }],
       // thinking-end rewrites the trailing thinking item to done.
+      // 日本語: thinking-end は末尾の thinking アイテムを done に書き換える。
       [{ type: 'thinking', delta: 'a' }, { type: 'thinking-end' }],
     ];
     for (const events of scenarios) {
@@ -394,6 +436,8 @@ describe('streamingModel', () => {
     }
   });
 
+  // 【補足】reduceStreamEvent が前の状態（の items 配列とその要素）を変更しないことを検証。
+  // React は参照の同一性で変更を検出するため、破壊的変更があると再描画漏れの原因になる。
   it('never mutates the previous state', () => {
     const before = reduceAll([{ type: 'text', delta: 'a' }]);
     const beforeItems = selectItems(before);

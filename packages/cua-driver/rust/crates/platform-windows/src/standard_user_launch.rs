@@ -43,6 +43,19 @@
 //! 組み込んだプロセス（SDK ホストなど）はヘルパーを実行できない。そのようなホストが
 //! 昇格している場合は、昇格状態でアプリを起動せず、シェル経由の要求を拒否する。
 
+// 【補足】このファイルの役割:
+// `launch_app` ツールでアプリを起動するとき、「どのトークン（権限）で起動するか」と
+// 「実際にプロセスを作る処理」を担当する。
+// - app_launch_token(): 起動用トークンを決める入口。tools/impl_.rs の launch_app 処理から呼ばれる。
+// - create_process(): 実行ファイルのパスが分かっている場合の直接起動（CreateProcessAsUserW）。
+// - shell_execute(): PATH 検索や URL などシェルの解決が必要な場合。自分自身の exe を
+//   標準ユーザー権限のヘルパーとして起動し、その中で ShellExecuteExW を呼ばせる。
+// - run_shell_launch_helper_if_requested(): ヘルパー側の入口。crates/cua-driver/src/main.rs の
+//   main() の先頭で呼ばれ、ヘルパー用フラグ付きで起動されたときだけ処理して終了コードを返す。
+// トークン自体の生成・検証は browser_standard_user.rs / browser_launch_token.rs が行う。
+// Windows の「トークン」は Java でいうと「スレッドに紐づいた認証済みの Subject」に近く、
+// プロセスの権限（管理者かどうか、整合性レベル）を決めるもの。
+
 use std::ffi::{c_void, OsStr, OsString};
 use std::io::Read as _;
 use std::os::windows::ffi::OsStrExt;
@@ -80,6 +93,11 @@ pub const SHELL_LAUNCH_HELPER_FLAG: &str = "--cua-driver-standard-user-shell-lau
 ///
 /// Driver 自身のエントリーポイントがヘルパーのフラグを確認した時点で設定する。
 /// これがあれば、この実行ファイルをヘルパーとして使えることが分かる。
+///
+/// 【補足】`AtomicBool` はスレッド間で安全に読み書きできる真偽値（Java の `AtomicBoolean` 相当）。
+/// SDK ホストのように Driver の `main` を通らずにこのクレートを使うプロセスでは false のままになり、
+/// shell_execute() は「自分の exe はヘルパーとして動かない」と判断して起動を拒否する。
+/// 値は一度 true になるだけで他のデータとの順序関係が不要なので `Ordering::Relaxed` で十分。
 static SHELL_LAUNCH_HELPER_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 /// The token that runs apps started by `launch_app`.
@@ -102,6 +120,10 @@ pub(crate) enum AppLaunchToken {
 ///
 /// 起動用トークンを選ぶ。昇格した Driver が検証済みの標準ユーザートークンを
 /// 作れない場合は、アプリの昇格起動を避けるため要求を拒否する。
+///
+/// 【補足】`Result<T, String>` は Rust の「成功値またはエラー」を表す型で、Java の例外の代わりに
+/// 戻り値でエラーを返す。ここでは browser_standard_user.rs の browser_launch_context() の結果を
+/// そのまま起動用の型に置き換え、エラーだけ launch_app 向けの文言に包み直している。
 pub(crate) fn app_launch_token() -> Result<AppLaunchToken, String> {
     match browser_launch_context() {
         Ok(BrowserLaunchContext::Driver) => Ok(AppLaunchToken::Driver),
@@ -114,6 +136,8 @@ pub(crate) fn app_launch_token() -> Result<AppLaunchToken, String> {
     }
 }
 
+// 【補足】Win32 の `W` 付き API は UTF-16 文字列を受け取るため、OS 文字列を u16 の配列に変換する。
+// C の文字列として渡すには末尾に NUL（0）が必要なので、nul_terminated() で付け足す。
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().collect()
 }
@@ -128,6 +152,11 @@ fn nul_terminated(mut value: Vec<u16>) -> Vec<u16> {
 ///
 /// `token` の下で `application` を `command_line` 付きで作成し、最初の
 /// ウィンドウを `n_show` で表示する。子プロセスはハンドルを一切継承しない。
+///
+/// 【補足】戻り値は起動したプロセスの PID。CreateProcessAsUserW が返すプロセス／スレッドの
+/// ハンドルは使わないので、すぐ OwnedHandle に包んで drop（= CloseHandle）し、ハンドルの
+/// リークを防ぐ。ハンドルを閉じても子プロセス自体は動き続ける。
+/// `n_show` は SW_SHOWMINNOACTIVE などの ShowWindow 定数で、最小化起動などを指定する。
 pub(crate) fn create_process(
     token: &OwnedHandle,
     application: &str,
@@ -173,6 +202,18 @@ pub(crate) fn create_process(
 /// 実行する。起動したプロセスの ID を返す。すでに開いているブラウザーに URL を
 /// 渡す場合など、既存のプロセスにシェルが要求を渡したときは 0 を
 /// 返す。`timeout` 以内に終了しなければヘルパーを終了させる。
+///
+/// 【補足】処理の流れ:
+/// 1. ヘルパーを使える実行環境か（SHELL_LAUNCH_HELPER_AVAILABLE）を確認し、無理なら拒否する。
+/// 2. 自分自身の exe に `SHELL_LAUNCH_HELPER_FLAG n_show file parameters` を付けたコマンドラインを作る。
+/// 3. 結果を受け取る匿名パイプを作り、書き込み側だけを継承可能にする。
+/// 4. PROC_THREAD_ATTRIBUTE_HANDLE_LIST で「継承させるハンドルはこの 1 本だけ」と明示し、
+///    標準ユーザートークンでヘルパーを起動する（ウィンドウなし）。
+/// 5. ヘルパーの終了を `timeout` まで待ち、時間切れなら強制終了してエラーにする
+///    （シェルのダイアログで止まっている可能性が高いため）。
+/// 6. パイプから `ok <pid>` / `error <message>` の 1 行を読み、parse_helper_output() で解釈する。
+/// 呼び出し元は tools/impl_.rs の launch_app 処理（アプリ本体と追加 URL を開く箇所）で、
+/// 待ち時間には 10 秒が渡されている。
 pub(crate) fn shell_execute(
     token: &OwnedHandle,
     file: &str,
@@ -211,6 +252,10 @@ pub(crate) fn shell_execute(
     unsafe { SetHandleInformation(write.raw(), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
         .map_err(|error| format!("could not share the helper result pipe: {error}"))?;
 
+    // 【補足】属性リストのサイズは事前に分からないため、1 回目は NULL を渡して必要サイズだけ
+    // 取得する（この呼び出しは仕様上エラーを返すので結果は捨てる）。2 回目に確保した領域で初期化する。
+    // u64 の Vec で確保しているのは 8 バイト境界に揃えるため。
+    // 継承ハンドルを明示しないと、Driver が持つ他の継承可能ハンドルまでヘルパーに渡ってしまう。
     let mut attribute_size = 0usize;
     let _ = unsafe {
         InitializeProcThreadAttributeList(
@@ -262,6 +307,9 @@ pub(crate) fn shell_execute(
             &mut process,
         )
     });
+    // 【補足】プロセス作成が失敗しても属性リストは必ず解放したいので、エラー判定（`?`）より前に
+    // DeleteProcThreadAttributeList を呼んでいる。その後、親側の書き込みハンドルを閉じる。
+    // 親が書き込み側を持ったままだと、ヘルパー終了後もパイプが閉じず読み取りが終わらない。
     unsafe { DeleteProcThreadAttributeList(attributes) };
     created.map_err(|error| format!("could not start the standard-user launch helper: {error}"))?;
     drop(write);
@@ -300,6 +348,11 @@ pub(crate) fn shell_execute(
 /// Interpret the helper's single result line.
 ///
 /// ヘルパーが1行で返した結果を解釈する。
+///
+/// 【補足】ヘルパーとの取り決め（プロトコル）は 1 行目だけを見る:
+/// - `ok <pid>`      → Ok(pid)。既存プロセスに処理を渡した場合の pid は 0。
+/// - `error <msg>`   → Err(msg)。ShellExecuteExW のエラーメッセージをそのまま返す。
+/// - それ以外／空    → ヘルパーがクラッシュした等とみなし、終了コード付きのエラーにする。
 fn parse_helper_output(output: &str, exit_code: u32) -> Result<u32, String> {
     let line = output.lines().next().unwrap_or("").trim();
     if let Some(pid) = line.strip_prefix("ok ") {
@@ -321,6 +374,11 @@ fn parse_helper_output(output: &str, exit_code: u32) -> Result<u32, String> {
 ///
 /// ヘルパーのエントリーポイント。Driver の `main` は最初に
 /// これを呼ぶ。通常の呼び出しではすべて `None` を返す。
+///
+/// 【補足】先頭で SHELL_LAUNCH_HELPER_AVAILABLE を無条件に true にするのは、「この関数が
+/// 呼ばれた = Driver 本体の main を通っている = 自分の exe はヘルパーとして起動できる」ことを
+/// 記録するため。ヘルパーとして起動された場合は `Some(終了コード)` を返し、main はそのコードで
+/// 即終了する。結果は標準出力（親が用意したパイプ）に `ok`/`error` 形式で 1 行書く。
 pub fn run_shell_launch_helper_if_requested() -> Option<i32> {
     SHELL_LAUNCH_HELPER_AVAILABLE.store(true, Ordering::Relaxed);
     let mut args = std::env::args_os().skip(1);
@@ -347,6 +405,10 @@ pub fn run_shell_launch_helper_if_requested() -> Option<i32> {
     }
 }
 
+// 【補足】ヘルパープロセス内で実際に ShellExecuteExW を呼ぶ。SEE_MASK_NOCLOSEPROCESS で
+// 起動したプロセスのハンドルを受け取り PID を取得する。SEE_MASK_FLAG_NO_UI はエラー時の
+// ダイアログ表示を抑止する（ウィンドウなしのヘルパーが UI 待ちで固まらないように）。
+// hProcess が無効なら、既存プロセス（起動中のブラウザーなど）に要求が渡されたので 0 を返す。
 fn helper_shell_execute(file: &OsStr, parameters: &OsStr, n_show: i32) -> Result<u32, String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Com::{
@@ -394,6 +456,9 @@ fn helper_shell_execute(file: &OsStr, parameters: &OsStr, n_show: i32) -> Result
 mod tests {
     use super::parse_helper_output;
 
+    // 【補足】親とヘルパーの間の 1 行プロトコルの解釈を検証する。Windows API を使わない純粋関数なので
+    // 単体テストできる。成功（PID あり／既存プロセスへの委譲で 0）、シェルのエラー、出力なし
+    // （例: アクセス違反 0xC0000005 でクラッシュ）の 3 パターンを確認している。
     #[test]
     fn helper_output_reports_the_process_id_or_the_shell_error() {
         assert_eq!(parse_helper_output("ok 4242\r\n", 0), Ok(4242));

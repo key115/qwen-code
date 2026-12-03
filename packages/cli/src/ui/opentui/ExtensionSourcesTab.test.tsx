@@ -6,6 +6,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: OpenTUI 版 /extensions ダイアログの「Sources（取得元）」タブ
+// OpenTuiExtensionSourcesTab（./ExtensionSourcesTab.tsx）のテスト。
+// このタブは拡張機能のマーケットプレイス取得元（source）の一覧・追加・更新・削除と、
+// パス/URL を直接指定した拡張機能のインストールを扱う。画面のリストは上から
+// 「+ Install a new extension」「Add（取得元の追加）」「各 source」の順に並ぶ。
+// テストの重点: 入力欄の編集（Ctrl+C クリアと Ctrl+Z 取り消し、長い入力の表示）、
+// 失敗時に再試行できる状態に戻すこと、所有者差し替えや非アクティブ化の間の非同期処理の扱い、
+// 見えていない入力・削除確認を確定させないこと。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { cleanup, render, screen } from '@testing-library/react';
@@ -15,6 +23,7 @@ import {
 } from '../../test-utils/opentui-catalog.js';
 import type { ExtensionManager } from '@qwen-code/qwen-code-core/extension/extensionManager.js';
 
+// 【補足】キーボード／貼り付けハンドラーの登録先と疑似端末幅（vi.mock より先に初期化）。
 const mocks = vi.hoisted(() => {
   const state = {
     keyboard: [] as Array<(event: unknown) => void>,
@@ -49,6 +58,8 @@ import {
   type OpenTuiExtensionSourcesTabProps,
 } from './ExtensionSourcesTab.js';
 
+// 【補足】ReturnType<...>[number] は「getSources() が返す配列の要素型」を取り出す型演算。
+// source() はローカル取得元のテストデータ、marketplace は読み込みに成功した場合の内容。
 type Source = ReturnType<ExtensionManager['getSources']>[number];
 const source = (name: string): Source => ({
   name,
@@ -62,6 +73,7 @@ const marketplace = {
   plugins: [],
 };
 
+// 【補足】キー押下・貼り付けを、登録中の全ハンドラーへイベントとして送って再現する補助関数。
 async function press(...names: string[]) {
   for (const name of names)
     await act(async () => {
@@ -78,6 +90,8 @@ async function paste(text: string) {
     for (const handler of [...mocks.state.paste]) handler(event);
   });
 }
+// 【補足】（必要なら上下移動してから）Enter で入力欄を開き、値を貼り付けて Enter で送信する。
+// direction なしなら先頭の「Install a new extension」、'down' なら「Add」を開く。
 async function submitSource(value: string, direction?: 'up' | 'down') {
   if (direction) await press(direction);
   await press('return');
@@ -85,6 +99,9 @@ async function submitSource(value: string, direction?: 'up' | 'down') {
   await press('return');
 }
 
+// 【補足】テスト用の ExtensionManager モックと props を作る。sources はクロージャ内の可変配列で、
+// addSource / markSourceUpdated が呼ばれると中身が更新される（実物のレジストリの代用）。
+// replaceSources() でテストから一覧を差し替えられる。
 function fixture(initial: Source[] = []) {
   let sources = initial;
   const methods = {
@@ -135,6 +152,7 @@ function fixture(initial: Source[] = []) {
     },
   };
 }
+// 【補足】描画後、マウント時の非同期処理（一覧読み込み）を act で 1 回流してから返す。
 async function mount(props: OpenTuiExtensionSourcesTabProps) {
   const rendered = render(<OpenTuiExtensionSourcesTab {...props} />);
   await act(async () => {});
@@ -142,6 +160,7 @@ async function mount(props: OpenTuiExtensionSourcesTabProps) {
 }
 async function openSource(index = 0) {
   // Disabled headings are skipped: Install -> Add -> first source.
+  // 日本語: 無効な見出し行は飛ばされるので、Install → Add → 最初の source の順に移動する。
   for (let n = 0; n < index + 2; n++) await press('down');
   await press('return');
 }
@@ -154,6 +173,8 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('OpenTuiExtensionSourcesTab', () => {
+  // 【補足】「Add」入力欄と「Install」入力欄の両方に同じ Ctrl+C 系の仕様を適用する（describe.each）。
+  // Ctrl+C は入力中の文字を消す（問い合わせ自体は閉じない）、という所有関係を検証する。
   describe.each(['add', 'install-extension'] as const)(
     '%s Ctrl+C owner',
     (view) => {
@@ -185,6 +206,8 @@ describe('OpenTuiExtensionSourcesTab', () => {
         });
       }
 
+      // 【補足】Ctrl+C と Enter が同じ読み取りで届いても、先にクリアしてから Enter を処理する
+      // （古い値を送信しない）ことを検証。その後に入れた値だけが送信される。
       it('clears before same-read Enter and submits only the replacement', async () => {
         const f = await openInput();
         await paste('./old');
@@ -203,6 +226,8 @@ describe('OpenTuiExtensionSourcesTab', () => {
         expectSubmitted(f, './replacement');
       });
 
+      // 【補足】空欄で Ctrl+C を押してもクリア履歴を壊さず、Ctrl+Z で 1 回分戻せば
+      // 元の文字列（マルチバイト・絵文字を含む）がそのまま復元されることを検証。
       it('undoes one clear after an empty clear without losing the accepted text', async () => {
         const f = await openInput();
         await paste('./owned-界😀');
@@ -213,6 +238,7 @@ describe('OpenTuiExtensionSourcesTab', () => {
         expectSubmitted(f, './owned-界😀');
       });
 
+      // 【補足】Shift+Ctrl+C ではクリアしないことを検証。
       it('does not clear for shifted Ctrl+C', async () => {
         const f = await openInput();
         await paste('./unchanged');
@@ -222,6 +248,8 @@ describe('OpenTuiExtensionSourcesTab', () => {
       });
     },
   );
+  // 【補足】Add では前後の空白を除いた値と明示的な cwd で addSource を呼び、
+  // 一覧再読み込み後も選択位置が Add のまま（新しい行を飛ばさない）ことを検証。
   it('adds with the explicit cwd and keeps Add selected after refresh', async () => {
     const f = fixture();
     await mount(f.props);
@@ -232,6 +260,7 @@ describe('OpenTuiExtensionSourcesTab', () => {
     );
     expect(f.props.install).not.toHaveBeenCalled();
     // Reload must not silently reset selection to Install or skip the new row.
+    // 日本語: 再読み込みで選択が黙って Install に戻ったり、新しい行を飛ばしたりしてはならない。
     await press('down', 'return');
     expect(f.methods.loadSource).toHaveBeenCalledExactlyOnceWith(
       '/owned/added',
@@ -241,6 +270,8 @@ describe('OpenTuiExtensionSourcesTab', () => {
     expect(f.props.onBrowse).toHaveBeenCalledExactlyOnceWith('added');
   });
 
+  // 【補足】直接インストールは親から渡された install() に user スコープで委譲するだけで、
+  // 取得元の追加（addSource）はしないことを検証。
   it('delegates direct installation only to the parent with user scope', async () => {
     const f = fixture();
     await mount(f.props);
@@ -253,6 +284,7 @@ describe('OpenTuiExtensionSourcesTab', () => {
     expect(f.props.onChanged).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】インストールの Promise が拒否されたら、エラーを表示して同じ入力のまま再送信できる状態に戻すことを検証。
   it('re-arms the same input after a rejected installation promise', async () => {
     const f = fixture();
     const install = vi
@@ -274,6 +306,9 @@ describe('OpenTuiExtensionSourcesTab', () => {
     expect(f.props.onChanged).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】読み込み失敗（null）の取得元で R キーによる再読み込みをしても、
+  // 「更新日時」の記録（markSourceUpdated）はしないことを検証。長いパスや種別表示も確認する。
+  // expect.soft は失敗してもテストを止めずに続行するアサーション。
   it('R retries loading without stamping an update, including a null result', async () => {
     const sourcePath =
       '/owned/' + 'long-marketplace-directory/'.repeat(8) + 'alpha';
@@ -296,6 +331,7 @@ describe('OpenTuiExtensionSourcesTab', () => {
     expect(f.props.onChanged).not.toHaveBeenCalled();
   });
 
+  // 【補足】Update（更新）が失敗したら更新日時を記録せず、成功したときだけ記録することを検証。
   it('does not timestamp a failed Update and timestamps only a successful Update', async () => {
     const f = fixture([source('alpha')]);
     f.methods.loadSource
@@ -311,6 +347,7 @@ describe('OpenTuiExtensionSourcesTab', () => {
     });
     await press('r', 'escape', 'return');
     // Detail re-entry selects Browse, rather than retaining the old Update row.
+    // 日本語: 詳細画面に入り直すと、前回の Update 行ではなく Browse が選択される。
     await press('return');
     expect(f.props.onBrowse).toHaveBeenCalledExactlyOnceWith('alpha');
     expect(f.methods.markSourceUpdated).not.toHaveBeenCalled();
@@ -321,6 +358,8 @@ describe('OpenTuiExtensionSourcesTab', () => {
     expect(f.props.onChanged).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】削除処理が例外を投げてもエラー表示にとどめ、一覧はそのまま操作できることを検証。
+  // 'd' で削除、'y' で確認。
   it('contains a thrown remove failure and leaves the list usable', async () => {
     const f = fixture([source('alpha')]);
     f.methods.removeSource.mockImplementationOnce(() => {
@@ -338,6 +377,8 @@ describe('OpenTuiExtensionSourcesTab', () => {
     expect(f.methods.loadSource).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】インストール中に権限確認のオーバーレイ（同意画面）でタブが非アクティブ化されても、
+  // 進行中の操作は保持され、その間のキー入力はタブに届かず、完了結果は正しく反映されることを検証。
   it('retains a pending operation while the permission overlay deactivates the tab', async () => {
     const f = fixture();
     const pending = deferred<{ type: 'success'; text: string }>();
@@ -367,6 +408,8 @@ describe('OpenTuiExtensionSourcesTab', () => {
     expect(screen.getByText('+ Install a new extension')).toBeTruthy();
   });
 
+  // 【補足】所有者が差し替わった後、古い所有者の追加処理が遅れて完了しても、
+  // 後継の操作を完了扱いにしたりロックを解除したりしないことを検証。
   it('does not let a replaced owner settle or unlock the successor operation', async () => {
     const f = fixture();
     const old = deferred<Source>();
@@ -396,6 +439,7 @@ describe('OpenTuiExtensionSourcesTab', () => {
     });
   });
 
+  // 【補足】再読み込みで並び順が変わっても、選択は位置ではなく source のキー（名前）に追従することを検証。
   it('follows the source key across a reordered reload', async () => {
     const f = fixture([source('alpha'), source('beta')]);
     const ui = await mount(f.props);
@@ -410,6 +454,7 @@ describe('OpenTuiExtensionSourcesTab', () => {
     );
   });
 
+  // 【補足】高さ不足で入力欄や削除確認が見えていない間は、Enter や y で確定しないことを検証（誤操作防止）。
   it('does not submit a hidden input or confirm a hidden removal', async () => {
     const f = fixture([source('alpha')]);
     const ui = await mount(f.props);
@@ -437,6 +482,7 @@ describe('OpenTuiExtensionSourcesTab', () => {
     expect(f.methods.removeSource).toHaveBeenCalledExactlyOnceWith('alpha');
   });
 
+  // 【補足】狭い画面では長い入力の末尾とカーソル（caret）を表示し、途中の編集も実際の値に反映されることを検証。
   it('shows the long-input tail and caret, and submits an actual middle edit', async () => {
     mocks.state.width = 42;
     const f = fixture();

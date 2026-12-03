@@ -17,6 +17,21 @@ import {
   _resetQueueForTest,
 } from './messageQueueManager.js';
 
+// 【補足】このファイルの役割: executionLifecycleService.ts の ExecutionLifecycleService の単体テスト。
+// ExecutionLifecycleService は、シェルコマンドやサブエージェント等の「実行（execution）」を
+// 実行 ID（pid）単位で一元管理する static クラス（Java の static メソッドだけのユーティリティに近い）。
+// 主な責務:
+//   - 実行の登録（createExecution = 自前管理 / attachExecution = 外部プロセスを登録）と完了・中断（kill）
+//   - フォアグラウンド実行のバックグラウンド化（background）: handle.result はその時点で解決し、
+//     実行自体は裏で続く。完了時に messageQueueManager へ <task-notification> を積み、
+//     次のターンでモデルに「バックグラウンドの処理が終わった」と知らせる
+//   - 出力のストリーミング購読（subscribe）・終了通知（onExit）・バックグラウンド開始/完了リスナー
+// 完了時の挙動（CompletionBehavior）: 'inject'＝出力全体を会話へ注入、'notify'＝短い案内のみ注入、
+// 'silent'＝何も注入しない（内部タスク用）。
+// 呼び出し元は services/shellExecutionService.ts、agents/subagent-tool.ts、tasks/task-registry.ts など。
+
+// 【補足】テスト用の ExecutionResult（実行結果）を作るヘルパー。既定は正常終了（exitCode 0）で、
+// overrides に渡したプロパティだけ上書きする（Partial<T> は全プロパティを省略可能にする型）。
 function createResult(
   overrides: Partial<ExecutionResult> = {},
 ): ExecutionResult {
@@ -34,11 +49,15 @@ function createResult(
 }
 
 describe('ExecutionLifecycleService', () => {
+  // 【補足】サービスもメッセージキューもプロセス全体で共有される static 状態なので、毎回リセットする。
   beforeEach(() => {
     ExecutionLifecycleService.resetForTest();
     _resetQueueForTest();
   });
 
+  // 【補足】stopShellsForAgent(session, agent) が、指定セッションかつ指定エージェントが所有する
+  // 実行中シェルだけを止めることを確認する。兄弟エージェント・別セッション・メイン（所有者なし）・
+  // 完了済みのものには kill が呼ばれてはいけない（サブエージェント終了時に他の処理を巻き込まないため）。
   it('stops registered shells only for the requested session and agent', async () => {
     function attach(id: number, sessionId: string, ownerAgentId?: string) {
       const kill = vi.fn(async () => {});
@@ -66,6 +85,9 @@ describe('ExecutionLifecycleService', () => {
     }
   });
 
+  // 【補足】基本形: 出力を追記して完了すると handle.result が結合済み出力で解決し、
+  // onExit 購読者に終了コードが通知される。フォアグラウンド完了なので backgrounded は付かない。
+  // handle.pid が undefined の可能性があるため（型上 optional）、先に例外で絞り込んでいる（型ガード）。
   it('completes managed executions in the foreground and notifies exit subscribers', async () => {
     const handle = ExecutionLifecycleService.createExecution();
     if (handle.pid === undefined) {
@@ -110,6 +132,8 @@ describe('ExecutionLifecycleService', () => {
     expect(result.executionMethod).toBe('none');
   });
 
+  // 【補足】hasActiveNotifiableExecutions(): 完了時に通知が来る（notify/inject）実行がまだ動いているか。
+  // 【推測】非対話モードなどで「通知待ちの処理があるうちは終了しない」判断に使われる。
   it('reports active notifiable executions until they complete', async () => {
     expect(ExecutionLifecycleService.hasActiveNotifiableExecutions()).toBe(
       false,
@@ -139,6 +163,7 @@ describe('ExecutionLifecycleService', () => {
     );
   });
 
+  // 【補足】inject も通知対象としてカウントされ、silent はカウントされない（待つ必要がない）ことを確認。
   it('treats inject executions as notifiable and silent executions as non-blocking', async () => {
     const injectHandle = ExecutionLifecycleService.createExecution(
       '',
@@ -179,6 +204,9 @@ describe('ExecutionLifecycleService', () => {
     await silentHandle.result;
   });
 
+  // 【補足】background() した時点で handle.result は「途中までの出力 + backgrounded: true」で解決するが、
+  // 実行は続き、その後の出力もストリーム購読者に届き、最終的に onExit も呼ばれることを確認する。
+  // vi.waitFor は条件が満たされるまで繰り返し待つ（非同期に届く通知の検証用）。
   it('supports backgrounding managed executions and continues streaming updates', async () => {
     const handle = ExecutionLifecycleService.createExecution();
     if (handle.pid === undefined) {
@@ -223,6 +251,8 @@ describe('ExecutionLifecycleService', () => {
     unsubscribeExit();
   });
 
+  // 【補足】kill すると onKill コールバックが 1 回呼ばれ、結果は aborted・終了コード 130
+  // （Ctrl+C の SIGINT に相当する慣習的な値 128+2）・「ユーザーによるキャンセル」エラーになる。
   it('kills managed executions and resolves with aborted result', async () => {
     const onKill = vi.fn();
     const handle = ExecutionLifecycleService.createExecution('', onKill);
@@ -240,6 +270,8 @@ describe('ExecutionLifecycleService', () => {
     expect(result.error?.message).toContain('Operation cancelled by user');
   });
 
+  // 【補足】'none'（OS プロセスを持たない）実行の ID は本物の PID ではないので、isActive 判定で
+  // process.kill(pid, 0) のような OS 問い合わせをしてはいけない（無関係なプロセスに当たる恐れ）。
   it('does not probe OS process state for completed non-process execution IDs', async () => {
     const handle = ExecutionLifecycleService.createExecution();
     if (handle.pid === undefined) {
@@ -255,6 +287,9 @@ describe('ExecutionLifecycleService', () => {
     processKillSpy.mockRestore();
   });
 
+  // 【補足】attachExecution: 外部で起動したプロセス（PID 4321）を、出力取得・入力書き込み・生存確認の
+  // フック関数付きで登録する。writeInput / isActive / emitEvent / background / completeWithResult が
+  // フック経由で正しく動くこと、完了後に登録した onExit にも即座に終了コードが渡ることを確認する。
   it('manages external executions through registration hooks', async () => {
     const writeInput = vi.fn();
     const isActive = vi.fn().mockReturnValue(true);
@@ -315,6 +350,8 @@ describe('ExecutionLifecycleService', () => {
     unsubscribe();
   });
 
+  // 【補足】途中から購読した場合、最初の通知で「それまでの出力全体（スナップショット）」を受け取り、
+  // 以降は差分（' +live'）だけを受け取ることを確認する（UI を後から開いたときの追いつき表示用）。
   it('supports late subscription catch-up after backgrounding an external execution', async () => {
     let output = 'seed';
     const onExit = vi.fn();
@@ -368,6 +405,7 @@ describe('ExecutionLifecycleService', () => {
     unsubscribe();
   });
 
+  // 【補足】外部実行の kill: 渡した kill フックが呼ばれ、result と onExit（130）の両方が確定することを確認。
   it('kills external executions and settles pending promises', async () => {
     const terminate = vi.fn();
     const onExit = vi.fn();
@@ -388,6 +426,9 @@ describe('ExecutionLifecycleService', () => {
     expect(onExit).toHaveBeenCalledWith(130, undefined);
   });
 
+  // 【補足】onKill が Promise を返す（非同期に終了処理する）場合、それが完了するまでは isActive=true のまま。
+  // finishKill!: の「!」は確定代入アサーション（後で必ず代入されるとコンパイラに伝える）。
+  // await Promise.resolve() でマイクロタスクを 1 回進め、kill 処理が始まった状態を作っている。
   it('waits for an asynchronous kill callback before settling', async () => {
     let finishKill!: () => void;
     const onKill = vi.fn(
@@ -413,6 +454,8 @@ describe('ExecutionLifecycleService', () => {
     expect(ExecutionLifecycleService.isActive(executionId)).toBe(false);
   });
 
+  // 【補足】停止に失敗（Windows の 'Access is denied' 等）したら、実行を管理対象から外さず残しておき、
+  // セッション終了時の terminateAll() で再度停止を試みることを確認する（プロセスの取り残し防止）。
   it('retains external executions after a failed stop and retries at shutdown', async () => {
     const terminate = vi
       .fn()
@@ -436,6 +479,7 @@ describe('ExecutionLifecycleService', () => {
     expect(onExit).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】同時に 2 回 kill されても同じ Promise を返し、onKill は最初の理由（'user_stop'）で 1 回だけ呼ばれる。
   it('deduplicates concurrent kill requests', async () => {
     let finishKill!: () => void;
     const onKill = vi.fn(
@@ -461,6 +505,8 @@ describe('ExecutionLifecycleService', () => {
     await Promise.all([firstKill, secondKill, handle.result]);
   });
 
+  // 【補足】terminateAll()（セッション終了時）はフォアグラウンドもバックグラウンドも全部止め、
+  // 理由として 'session_shutdown' を渡すことを確認する。
   it('terminates both foreground and background executions', async () => {
     const foregroundKill = vi.fn();
     const backgroundKill = vi.fn();
@@ -489,6 +535,7 @@ describe('ExecutionLifecycleService', () => {
     expect(ExecutionLifecycleService.isActive(backgroundId)).toBe(false);
   });
 
+  // 【補足】実行中の ID を二重登録すると例外になる（状態の上書きによる追跡漏れを防ぐ）。
   it('rejects duplicate execution registration for active execution IDs', () => {
     ExecutionLifecycleService.attachExecution(4324, {
       executionMethod: 'child_process',
@@ -501,6 +548,8 @@ describe('ExecutionLifecycleService', () => {
     }).toThrow('Execution 4324 is already attached.');
   });
 
+  // 【補足】バックグラウンド開始リスナー（onBackground / offBackground）の検証。
+  // 【推測】UI がバックグラウンドタスク一覧に項目を追加するために購読する。
   describe('Background Start Listeners', () => {
     it('fires onBackground when an execution is backgrounded', async () => {
       const listener = vi.fn();
@@ -530,6 +579,7 @@ describe('ExecutionLifecycleService', () => {
       ExecutionLifecycleService.offBackground(listener);
     });
 
+    // 【補足】ラベル未指定時は実行方式と ID を含む既定ラベルが使われる。
     it('uses fallback label when none is provided', async () => {
       const listener = vi.fn();
       ExecutionLifecycleService.onBackground(listener);
@@ -576,6 +626,10 @@ describe('ExecutionLifecycleService', () => {
       expect(listener).not.toHaveBeenCalled();
     });
 
+    // 【補足】backgroundTasks(): toolUseId 指定ならそのツール呼び出しの実行だけ、無指定ならセッション内の全実行を
+    // バックグラウンド化する。ただし backgroundControlType: 'local_agent' が付いたもの（バックグラウンド化を
+    // 許可されたもの）だけが対象で、別セッション・許可なし（unrelated / monitor）は対象外。
+    // 該当がなければ false を返す。
     it('backgrounds one tool use or all foreground executions in a session', async () => {
       const first = ExecutionLifecycleService.createExecution(
         '',
@@ -665,6 +719,9 @@ describe('ExecutionLifecycleService', () => {
     });
   });
 
+  // 【補足】バックグラウンド完了リスナー（onBackgroundComplete）の検証。
+  // 完了情報には出力・エラー・会話へ注入するテキスト（injectionText、<output> タグで包まれる）・
+  // 完了時挙動（completionBehavior）が入る。formatInjection があれば既定は 'inject'、無ければ 'notify'。
   describe('Background Completion Listeners', () => {
     it('fires onBackgroundComplete with formatInjection text when backgrounded execution settles', async () => {
       const listener = vi.fn();
@@ -776,6 +833,7 @@ describe('ExecutionLifecycleService', () => {
       ExecutionLifecycleService.offBackgroundComplete(listener);
     });
 
+    // 【補足】kill による中断は「完了」ではないので完了リスナーは呼ばれない。
     it('does not fire onBackgroundComplete when execution is killed (aborted)', async () => {
       const listener = vi.fn();
       ExecutionLifecycleService.onBackgroundComplete(listener);
@@ -848,6 +906,7 @@ describe('ExecutionLifecycleService', () => {
       ExecutionLifecycleService.offBackgroundComplete(listener);
     });
 
+    // 【補足】'silent' 指定時は formatInjection 自体を呼ばず、injectionText は null になる。
     it('explicit silent behavior skips injection even when formatInjection is provided', async () => {
       const formatFn = vi.fn().mockReturnValue('should not appear');
       const listener = vi.fn();
@@ -901,6 +960,7 @@ describe('ExecutionLifecycleService', () => {
       ExecutionLifecycleService.offBackground(bgStartListener);
     });
 
+    // 【補足】createExecution だけでなく attachExecution で渡した completionBehavior も同様に反映されること。
     it('completionBehavior flows through attachExecution', async () => {
       const listener = vi.fn();
       ExecutionLifecycleService.onBackgroundComplete(listener);
@@ -931,6 +991,10 @@ describe('ExecutionLifecycleService', () => {
       // Notifications now go through messageQueueManager, not InjectionService.
       // Verify that a backgrounded execution with inject behavior enqueues to the
       // message queue instead.
+      //
+      // 日本語
+      // 通知は現在 InjectionService ではなく messageQueueManager を経由する。
+      // inject 挙動のバックグラウンド実行が、代わりにメッセージキューへ積まれることを確認する。
       const handle = ExecutionLifecycleService.createExecution(
         '',
         undefined,
@@ -948,6 +1012,7 @@ describe('ExecutionLifecycleService', () => {
       ExecutionLifecycleService.completeExecution(executionId);
 
       // Notification should be in messageQueueManager instead
+      // （訳）通知は代わりに messageQueueManager に入っているはず。
       expect(getCommandQueueLength()).toBe(1);
       expect(getCommandQueueSnapshot()[0]?.commandMode).toBe(
         'task-notification',
@@ -955,6 +1020,10 @@ describe('ExecutionLifecycleService', () => {
     });
   });
 
+  // 【補足】キュー経由のタスク完了通知の中身を検証する。通知は XML 形式の <task-notification> で、
+  // <task-id> / <status>（completed / failed 等）/ 要約文 / <output-file> を含む。
+  // 優先度は通常 'later'（ユーザー入力を優先）だが、bash の失敗・出力上限超過・Monitor 終了など
+  // すぐ知らせるべきものは 'next' になる。
   describe('Queue-based task notifications', () => {
     it('enqueues XML task-notification when backgrounded execution completes', async () => {
       const handle = ExecutionLifecycleService.createExecution(
@@ -973,6 +1042,7 @@ describe('ExecutionLifecycleService', () => {
       ExecutionLifecycleService.completeExecution(executionId);
 
       // Queue should have one notification
+      // （訳）キューには通知が 1 件あるはず。
       expect(getCommandQueueLength()).toBe(1);
       const snapshot = getCommandQueueSnapshot();
       expect(snapshot[0]?.commandMode).toBe('task-notification');
@@ -987,6 +1057,8 @@ describe('ExecutionLifecycleService', () => {
       );
     });
 
+    // 【補足】実行登録時の customContext（呼び出し元固有の付加情報、例: テナント）が通知にそのまま引き継がれること。
+    // 【推測】SDK 利用者が通知をどの文脈のものか識別するため。
     it('carries the originating customContext on the completion notification', async () => {
       const customContext = Object.freeze({ tenant: 'alpha' });
       const handle = ExecutionLifecycleService.attachExecution(9998, {
@@ -1039,6 +1111,7 @@ describe('ExecutionLifecycleService', () => {
       );
     });
 
+    // 【補足】出力ファイルが上限（5GB）を超えてシグナルで止められた場合、その理由を通知文に含める。
     it('reports the output cap when a background command is killed', async () => {
       const handle = ExecutionLifecycleService.createExecution(
         '',
@@ -1071,6 +1144,7 @@ describe('ExecutionLifecycleService', () => {
       });
     });
 
+    // 【補足】error が null でも終了コードが 0 以外なら failed 扱いになる（シェルコマンドの慣習どおり）。
     it('classifies a non-zero shell exit as failed without requiring an Error', async () => {
       const handle = ExecutionLifecycleService.createExecution(
         '',
@@ -1102,6 +1176,7 @@ describe('ExecutionLifecycleService', () => {
       });
     });
 
+    // 【補足】taskKind が 'monitor'（Monitor ツール）の場合は「stream ended」という専用の要約文になる。
     it('uses Monitor terminal summaries and next priority', async () => {
       const handle = ExecutionLifecycleService.createExecution(
         '',
@@ -1142,15 +1217,21 @@ describe('ExecutionLifecycleService', () => {
       await handle.result;
 
       // Complete twice (shouldn't happen in practice, but tests dedup)
+      // （訳）2 回完了させる（実際には起きないが、重複排除を確認するため）。
+      // 【注意: 実装との差異】コメントでは「2 回完了させる」とあるが、実際の呼び出しは
+      // completeWithResult の 1 回だけで、2 回目の完了は行っていない。
       ExecutionLifecycleService.completeWithResult(
         9999,
         createResult({ pid: 9999 }),
       );
 
       // Only 1 notification should be in the queue
+      // （訳）キュー内の通知は 1 件だけのはず。
       expect(getCommandQueueLength()).toBe(1);
     });
 
+    // 【補足】markNotified() で「通知済み」にすると、その後に完了しても通知を積まない。
+    // 【推測】TaskOutput 等で既に結果をモデルに渡した場合の二重通知防止。
     it('markNotified suppresses future notification', async () => {
       const handle = ExecutionLifecycleService.attachExecution(8888, {
         executionMethod: 'child_process',
@@ -1164,6 +1245,7 @@ describe('ExecutionLifecycleService', () => {
       await handle.result;
 
       // Mark as notified before completion
+      // （訳）完了前に通知済みとしてマークする。
       ExecutionLifecycleService.markNotified(8888);
 
       ExecutionLifecycleService.completeWithResult(
@@ -1172,6 +1254,7 @@ describe('ExecutionLifecycleService', () => {
       );
 
       // Queue should be empty — notification was suppressed
+      // （訳）キューは空のはず（通知が抑止された）。
       expect(getCommandQueueLength()).toBe(0);
     });
 
@@ -1206,6 +1289,8 @@ describe('ExecutionLifecycleService', () => {
       const executionId = handle.pid!;
 
       // Complete without backgrounding
+      // （訳）バックグラウンド化せずに完了させる。
+      // 【補足】フォアグラウンド完了の結果はツール結果としてそのまま返るので、別途の通知は不要。
       ExecutionLifecycleService.completeExecution(executionId);
       await handle.result;
 

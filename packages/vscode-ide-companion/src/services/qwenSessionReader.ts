@@ -14,6 +14,17 @@ import { getRuntimeBaseDir } from '../utils/paths.js';
 import { truncatePanelTitle } from '../webview/utils/panelTitleUtils.js';
 import { qwenContentToText, qwenRecordToText } from './qwenTranscriptText.js';
 
+// 【補足】このファイルの役割: CLI がディスクに保存したチャット履歴（セッション）を、VS Code 拡張から
+// 直接読み取る。チャット画面の「過去のセッション一覧」「セッションの再表示」「名前変更」「削除」に使われる。
+// 主な利用元: qwenAgentManager.ts の QwenAgentManager（ACP 経由で一覧を取れないときのフォールバックなど）。
+// 保存場所: `<ランタイムディレクトリ（既定 ~/.qwen）>/tmp/<プロジェクトハッシュ>/chats/` 配下。
+// 対応する 2 つの形式:
+// - 旧形式: `session-<ID>.json`（1 セッション = 1 つの JSON オブジェクト）
+// - 新形式: `<UUID>.jsonl`（JSON Lines。1 行 = 1 レコードの追記型ログ。CLI の ChatRecordingService が書く）
+// JSONL は大きくなりうるため、一覧表示ではメタデータだけを読み、本文は必要になったときに読む（遅延読み込み）。
+
+// 【補足】画面表示用に正規化した 1 メッセージ。type は 'user'（ユーザー）か 'qwen'（AI 側）の 2 値に絞っている
+// （'user' | 'qwen' は文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列）。
 export interface QwenMessage {
   id: string;
   timestamp: string;
@@ -30,6 +41,13 @@ export interface QwenMessage {
   model?: string;
 }
 
+// 【補足】1 セッションの情報。後半の省略可能（?）なフィールドは主に JSONL 形式から補う値:
+// - filePath: 元ファイルのパス（再読み込み・削除・名前変更に使う）
+// - messageCount: メッセージ数（uuid の重複を除いた user/assistant レコード数）
+// - firstUserText: 最初のユーザー発言（本文を読み込まなくてもタイトルを作れるようにキャッシュ）
+// - customTitle: /rename などで付けたタイトル
+// - cwd: セッションを開始した作業ディレクトリ
+// 時刻（startTime / lastUpdated）は ISO 8601 形式の文字列。
 export interface QwenSession {
   sessionId: string;
   projectHash: string;
@@ -44,12 +62,20 @@ export interface QwenSession {
 }
 
 export class QwenSessionReader {
+  // 【補足】`get` で定義したゲッター。`this.runtimeDir` とプロパティのように書くと毎回この関数が実行される。
+  // 環境変数（QWEN_RUNTIME_DIR）の変更にも追従できるよう、値をキャッシュせず毎回計算している。
   private get runtimeDir(): string {
     return getRuntimeBaseDir();
   }
 
   /**
    * Get all session list (optional: current project only or all projects)
+   *
+   * 日本語
+   * セッション一覧をすべて取得する（現在のプロジェクトのみ、または全プロジェクトを選べる）。
+   * 【補足】allProjects=false かつ workingDir 指定時は、そのプロジェクトの chats ディレクトリだけを読む。
+   * それ以外は tmp 配下の全プロジェクトを走査する。結果は最終更新日時の新しい順。
+   * エラー時は例外にせず空配列を返す（一覧表示が出ないだけで済ませるため）。
    */
   async getAllSessions(
     workingDir?: string,
@@ -60,6 +86,7 @@ export class QwenSessionReader {
 
       if (!allProjects && workingDir) {
         // Current project only
+        // 現在のプロジェクトのみ
         const projectHash = getProjectHash(workingDir);
         const chatsDir = path.join(
           this.runtimeDir,
@@ -71,6 +98,7 @@ export class QwenSessionReader {
         sessions.push(...projectSessions);
       } else {
         // All projects
+        // 全プロジェクト（tmp 配下の各ハッシュディレクトリを順に読む）
         const tmpDir = path.join(this.runtimeDir, 'tmp');
         if (!fs.existsSync(tmpDir)) {
           logger.log('[QwenSessionReader] Tmp directory not found:', tmpDir);
@@ -86,6 +114,7 @@ export class QwenSessionReader {
       }
 
       // Sort by last updated time
+      // 最終更新日時で並べ替える（新しいものが先頭）
       sessions.sort(
         (a, b) =>
           new Date(b.lastUpdated).getTime() - new Date(a.lastUpdated).getTime(),
@@ -100,6 +129,11 @@ export class QwenSessionReader {
 
   /**
    * Read all sessions from specified directory
+   *
+   * 日本語
+   * 指定ディレクトリからすべてのセッションを読み込む。
+   * 【補足】旧形式 `session-*.json` は全文を読み込む。新形式 `<UUID>.jsonl`（ファイル名がハイフン込み
+   * 32〜36 文字の 16 進数）はメタデータのみ読む（includeMessages=false）。壊れたファイルはログを出して飛ばす。
    */
   private async readSessionsFromDir(chatsDir: string): Promise<QwenSession[]> {
     const sessions: QwenSession[] = [];
@@ -135,6 +169,7 @@ export class QwenSessionReader {
     }
 
     // Support new JSONL session format produced by the CLI
+    // CLI が出力する新しい JSONL 形式のセッションにも対応する
     for (const file of jsonlSessionFiles) {
       const filePath = path.join(chatsDir, file);
       try {
@@ -156,12 +191,18 @@ export class QwenSessionReader {
 
   /**
    * Get details of specific session
+   *
+   * 日本語
+   * 特定のセッションの詳細（メッセージ本文を含む）を取得する。
+   * 【補足】_workingDir は使われていない（先頭の `_` は「未使用の引数」を表す慣習）。
+   * 全プロジェクトの一覧を作ってから ID で探すため、セッション数が多いと遅くなりうる。
    */
   async getSession(
     sessionId: string,
     _workingDir?: string,
   ): Promise<QwenSession | null> {
     // First try to find in all projects
+    // まず全プロジェクトの中から探す
     const sessions = await this.getAllSessions(undefined, true);
     const found = sessions.find((s) => s.sessionId === sessionId);
 
@@ -170,6 +211,8 @@ export class QwenSessionReader {
     }
 
     // If the session points to a JSONL file, load full content on demand
+    // セッションが JSONL ファイルを指している場合は、ここで初めて本文全体を読み込む（オンデマンド読み込み）
+    // 【補足】一覧取得時はメタデータのみで messages が空なので、もう一度 includeMessages=true で読み直す（hydrate）。
     if (
       found.filePath &&
       found.filePath.endsWith('.jsonl') &&
@@ -186,13 +229,20 @@ export class QwenSessionReader {
 
   /**
    * Get session title (based on first user message)
+   *
+   * 日本語
+   * セッションのタイトルを取得する（最初のユーザーメッセージを基にする）。
+   * 【補足】優先順位: 1) customTitle 2) firstUserText 3) messages 内の最初のユーザー発言 4) 'Untitled Session'。
+   * 長い文はパネルタイトル用に truncatePanelTitle で短くする。
    */
   getSessionTitle(session: QwenSession): string {
     // Prefer custom title set via /rename
+    // /rename で設定されたカスタムタイトルを最優先する
     if (session.customTitle) {
       return session.customTitle;
     }
     // Prefer cached prompt text to avoid loading messages for JSONL sessions
+    // JSONL セッションのメッセージ読み込みを避けるため、キャッシュ済みの最初のプロンプト文を優先して使う
     const text = session.firstUserText
       ? session.firstUserText
       : (session.messages.find((m) => m.type === 'user')?.content ?? '');
@@ -207,6 +257,17 @@ export class QwenSessionReader {
   /**
    * Parse a JSONL session file written by the CLI.
    * When includeMessages is false, only lightweight metadata is returned.
+   *
+   * 日本語
+   * CLI が書いた JSONL 形式のセッションファイルを解析する。
+   * includeMessages が false のときは、軽量なメタデータだけを返す（messages は空配列）。
+   * 【補足】処理の流れ:
+   * 1. readline でファイルを 1 行ずつストリーム読み込み（`for await` で非同期に反復。巨大ファイルでも全体をメモリに載せない）
+   * 2. 各行を JSON として解析（壊れた行は飛ばす）
+   * 3. 最初に見つかった sessionId / timestamp / cwd をセッション情報として採用
+   * 4. type が 'user' / 'assistant' のレコードを本文に変換（includeMessages 時のみ配列に追加）
+   * 5. type='system' かつ subtype='custom_title' のレコードからタイトルを取得（最後のものが有効）
+   * 6. sessionId が見つからなければ null。lastUpdated はファイルの更新時刻（mtime）を使う
    */
   private async readJsonlSession(
     filePath: string,
@@ -255,6 +316,10 @@ export class QwenSessionReader {
           cwd = obj.cwd;
         }
 
+        // 【補足】JSONL では 1 つの発言が複数レコードに分かれたり同じ uuid が繰り返されたりしうるため、
+        // メッセージ数は uuid の重複を除いた件数（seenUuids.size）で数える。
+        // ユーザーのレコードは qwenRecordToText、AI 側は message フィールドを qwenContentToText でテキスト化する
+        // （どちらも qwenTranscriptText.ts）。
         const type = typeof obj.type === 'string' ? obj.type : '';
         if (type === 'user' || type === 'assistant') {
           const uuid = typeof obj.uuid === 'string' ? obj.uuid : undefined;
@@ -281,6 +346,7 @@ export class QwenSessionReader {
         }
 
         // Extract custom title from system records (last one wins)
+        // system レコードからカスタムタイトルを取り出す（複数あれば最後のものを採用）
         if (
           type === 'system' &&
           obj.subtype === 'custom_title' &&
@@ -295,12 +361,15 @@ export class QwenSessionReader {
       }
 
       // Ensure stream is closed
+      // ストリームを確実に閉じる
       rl.close();
 
       if (!sessionId) {
         return null;
       }
 
+      // 【補足】cwd が記録されていればそこからプロジェクトハッシュを計算し、なければファイルパスの
+      // `<ハッシュ>/chats/<ファイル>` 構造から 2 階層上のディレクトリ名を使う。
       const projectHash = cwd
         ? getProjectHash(cwd)
         : path.basename(path.dirname(path.dirname(filePath)));
@@ -325,6 +394,12 @@ export class QwenSessionReader {
 
   /**
    * Reads the UUID of the last record in a JSONL file via tail-read.
+   *
+   * 日本語
+   * JSONL ファイルの末尾だけを読み（tail-read）、最後のレコードの UUID を取得する。
+   * 【補足】ファイル全体を読まず末尾 64 KiB だけを読むので、大きな履歴ファイルでも速い。
+   * 末尾の行から逆順に JSON 解析し、uuid を持つ最初のレコードを返す（切れた先頭行は解析失敗で飛ばされる）。
+   * 見つからない・エラー時は null。renameSession から呼ばれる。
    */
   private readLastRecordUuid(filePath: string): string | null {
     try {
@@ -365,6 +440,9 @@ export class QwenSessionReader {
 
   /**
    * Delete session file
+   *
+   * 日本語
+   * セッションファイルを削除する。成功時 true、見つからない・別プロジェクト・失敗時は false。
    */
   async deleteSession(sessionId: string, workingDir: string): Promise<boolean> {
     try {
@@ -373,6 +451,7 @@ export class QwenSessionReader {
         return false;
       }
       // Verify the session belongs to the current project
+      // セッションが現在のプロジェクトに属することを確認する（他プロジェクトの履歴を誤って消さないため）
       const expectedHash = getProjectHash(workingDir);
       if (session.projectHash && session.projectHash !== expectedHash) {
         return false;
@@ -387,6 +466,11 @@ export class QwenSessionReader {
 
   /**
    * Rename session by appending a custom_title system record to the JSONL file.
+   *
+   * 日本語
+   * JSONL ファイルに custom_title の system レコードを追記することで、セッション名を変更する。
+   * 【補足】既存の行は書き換えず、追記のみで実現する（追記型ログなので、最後の custom_title が有効になる）。
+   * CLI の /rename と同じ形式のレコードを書くので、CLI 側から見ても名前が変わる。
    */
   async renameSession(
     sessionId: string,
@@ -399,6 +483,7 @@ export class QwenSessionReader {
         return false;
       }
       // Verify the session belongs to the current project
+      // セッションが現在のプロジェクトに属することを確認する
       const expectedHash = getProjectHash(workingDir);
       if (session.projectHash && session.projectHash !== expectedHash) {
         return false;
@@ -406,6 +491,11 @@ export class QwenSessionReader {
 
       // Read the last record's UUID so the custom_title record is properly
       // chained into the parent history (reconstructHistory walks from tail).
+      //
+      // 日本語
+      // custom_title レコードが親の履歴に正しく連結されるよう、最後のレコードの UUID を読む
+      // （reconstructHistory は末尾から parentUuid をたどって履歴を再構築するため）。
+      // 【補足】parentUuid が途切れると、CLI 側で履歴を復元したときに会話が分断されてしまう。
       const lastUuid = this.readLastRecordUuid(session.filePath);
 
       const cwd = session.cwd || workingDir;

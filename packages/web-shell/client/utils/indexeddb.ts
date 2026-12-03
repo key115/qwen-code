@@ -6,7 +6,23 @@
  * page goes away. A `blocked` open is not terminal — a success can still
  * follow — so a success that arrives after the rejection closes that fresh
  * connection instead of leaking one that would block future upgrades.
+ *
+ * 日本語
+ * Web Shell で共有する IndexedDB（ブラウザ内蔵のキーバリュー型データベース）の基盤処理。
+ *
+ * 各操作は毎回新しい接続を開き、トランザクションのコミット完了時にだけ resolve する。
+ * `oncomplete` より前に「書き込み完了」と返してしまうと、ページが閉じられた場合にその書き込みが
+ * 失われる可能性があるためである。`blocked`（他の接続がバージョン更新を妨げている）状態の open は
+ * 最終結果ではなく、その後に success が来ることもある。そこで reject した後に success が届いた場合は、
+ * その新しい接続を閉じる。閉じずに放置すると、将来のバージョン更新（upgrade）をブロックする
+ * 接続が漏れてしまう。
+ * 【補足】主な呼び出し元: components/managed/managed-pending-storage.ts、
+ * hooks/composer-draft-attachments.ts（下書きの添付ファイル保存）、local-files/directory-handle-store.ts。
+ * IndexedDB の API はコールバック（onsuccess 等）ベースなので、ここで Promise に包んで
+ * async/await で扱えるようにしている。
  */
+
+// 【補足】DB 名・バージョン・オブジェクトストア（テーブルに相当）名・blocked 時のエラーメッセージ。
 
 export interface IndexedDbSchema {
   name: string;
@@ -15,6 +31,8 @@ export interface IndexedDbSchema {
   blockedMessage?: string;
 }
 
+// 【補足】DB を開く。初回またはバージョンが上がったときは onupgradeneeded でストアを作成する。
+// discarded フラグ: blocked で reject 済みなら、後から来た success の接続は即 close する。
 export function openIndexedDatabase(
   idb: IDBFactory,
   schema: IndexedDbSchema,
@@ -49,6 +67,10 @@ export function openIndexedDatabase(
   });
 }
 
+// 【補足】1 回のリクエスト（get / put / delete など）を 1 トランザクションで実行する。
+// issue コールバックがストアに対して実際のリクエストを発行する（例: store => store.get(key)）。
+// request.onsuccess では値を控えるだけで、resolve はトランザクション完了（tx.oncomplete）まで待つ。
+// 成否にかかわらず finally で接続を閉じる。
 export async function runIndexedDbRequest<T>(
   idb: IDBFactory,
   schema: IndexedDbSchema,

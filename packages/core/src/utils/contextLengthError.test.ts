@@ -11,7 +11,19 @@ import {
   statedContextWindows,
 } from './contextLengthError.js';
 
+// 【補足】このファイルの役割: contextLengthError.ts（LLM プロバイダーのエラーが「コンテキスト長超過」かを判定し、
+// 実トークン数・上限トークン数・上限の種類を抽出する処理）の単体テスト。
+// プロバイダーごと（OpenAI / vLLM、DashScope、Hugging Face TGI、llama.cpp、Kimi、SGLang など）に文言が違うため、
+// 実際のエラーメッセージ例を大量に並べて検証している。判定結果は次の 2 か所に効く:
+// - packages/core/src/core/llm-chat.ts: 超過時に会話履歴を圧縮（compaction）してリトライする「リアクティブ圧縮」。
+//   見逃すと同じ 400 エラーを無限に繰り返す（#13415 の事例）。
+// - packages/core/src/services/chatCompressionService.ts: statedContextWindows() の値で圧縮後の目標サイズを決める。
+//   誤った数値を「ウィンドウ」と見なすと要約の予算が不当に小さくなる（#13876 の事例）。
+// limitKind の意味: 'total' = コンテキストウィンドウ全体の上限、'input' = 入力（プロンプト）だけの上限、
+// undefined = 文言からは判断できない。
+
 describe('contextLengthError', () => {
+  // 【補足】コンテキスト長超過として判定されるべき各プロバイダーの代表的な文言（JSON 形式のエラー本文も含む）。
   it.each([
     "This model's maximum context length is 128000 tokens. However, your messages resulted in 135000 tokens.",
     'context_length_exceeded',
@@ -24,6 +36,9 @@ describe('contextLengthError', () => {
     expect(isContextLengthExceededError(new Error(message))).toBe(true);
   });
 
+  // 【補足】判定されてはならない紛らわしい文言: レート制限、タイムアウト（"context deadline exceeded" は
+  // Go のタイムアウトで "context" と "exceeded" を含むが無関係）、出力側の MAX_TOKENS など。
+  // 誤判定すると、不要な履歴圧縮が走って会話の文脈が失われてしまう。
   it.each([
     'rate limit exceeded',
     'Throttling: TPM(1/1)',
@@ -52,12 +67,20 @@ describe('contextLengthError', () => {
     // The range bounds the prompt, not the window: `prompt + max_tokens` may
     // exceed it, so a consumer sizing an output budget against a window must
     // not use it (#13876).
+    // 日本語: この範囲はプロンプトの上限であってウィンドウの上限ではない。`prompt + max_tokens` が
+    // それを超えることがあるので、ウィンドウを基準に出力予算を決める利用側はこの値を使ってはならない（#13876）。
     expect(info.limitKind).toBe('input');
   });
 
   // #13415: a local llama.cpp server names its REAL context ceiling in wording
   // none of the patterns above covered, so the reactive compaction path in
   // llm-chat never fired and the session looped on the same 400 forever.
+  //
+  // 日本語
+  // #13415: ローカルの llama.cpp サーバーは、本当のコンテキスト上限を上記のどのパターンにも当てはまらない
+  // 文言で示していた。そのため llm-chat のリアクティブ圧縮が一度も発動せず、セッションが同じ 400 エラーで
+  // 永遠にループしていた。
+  // 【補足】この describe は Hugging Face TGI（Text Generation Inference）サーバーの文言を対象とする。
   describe('Hugging Face TGI context overflow wording', () => {
     it('parses the total-token wording with the inputs count as the prompt size', () => {
       const info = getContextLengthExceededInfo(
@@ -116,12 +139,13 @@ describe('contextLengthError', () => {
       'request (279935 tokens) exceeds the available context size (262144 tokens), try increasing it';
 
     it.each([
-      // The raw server message.
+      // The raw server message. （サーバーが返す生のメッセージ）
       LLAMA_CPP_OVERFLOW,
       // The form the reporter actually saw: the CLI renders a caught request
       // failure as `[API Error: <status> <message>]`.
+      // 日本語: 報告者が実際に目にした形。CLI は捕捉したリクエスト失敗を `[API Error: <status> <message>]` として表示する。
       `[API Error: 400 ${LLAMA_CPP_OVERFLOW}]`,
-      // Same wording without the surrounding brackets.
+      // Same wording without the surrounding brackets. （同じ文言で、前後の角括弧がないもの）
       `API Error: 400 ${LLAMA_CPP_OVERFLOW}`,
     ])('detects overflow and parses both token counts: %s', (message) => {
       const info = getContextLengthExceededInfo(new Error(message));
@@ -131,6 +155,7 @@ describe('contextLengthError', () => {
       expect(info.limitTokens).toBe(262144);
       // "available context size" is the window itself, so the number may size
       // an output budget against it (#13432).
+      // 日本語: "available context size" はウィンドウそのものなので、この数値を基準に出力予算を決めてよい（#13432）。
       expect(info.limitKind).toBe('total');
     });
 
@@ -145,6 +170,8 @@ describe('contextLengthError', () => {
       expect(info.limitTokens).toBe(262144);
     });
 
+    // 【補足】ラップされたエラーの cause（原因）チェーンをたどって元のメッセージを見つけられること。
+    // Java の Throwable.getCause() と同様、Error の第 2 引数 { cause } で原因を連結できる。
     it('detects the wording through a wrapping cause chain', () => {
       const error = new Error('request failed', {
         cause: new Error(LLAMA_CPP_OVERFLOW),
@@ -158,6 +185,8 @@ describe('contextLengthError', () => {
     });
   });
 
+  // 【補足】Kimi の "longer than the model's context length" 形式。桁区切りのカンマや
+  // 全角風アポストロフィ（’）を含む変種も解釈できることを確認する。
   describe('Kimi / longer-than-context-length wording', () => {
     const KIMI_OVERFLOW =
       "The input (1347344 tokens) is longer than the model's context length (1048576 tokens).";
@@ -221,6 +250,8 @@ describe('contextLengthError', () => {
     // A bare `X tokens > M` does not say which quantity M bounds, so the kind
     // stays unset: consumers keep their previous behavior rather than treating
     // an unattested number as a window.
+    // 日本語: 単なる `X tokens > M` では M が何を制限しているのか分からないので、種類は未設定のままにする。
+    // 利用側は、根拠のない数値をウィンドウとして扱わず、従来の挙動を維持する。
     expect(info.limitKind).toBeUndefined();
   });
 
@@ -285,6 +316,8 @@ describe('contextLengthError', () => {
     expect(info.message).toContain('Input token length is too long');
   });
 
+  // 【補足】エラー本文を集める処理は文字列値だけを対象にし、オブジェクトのキー名（context / status など）を
+  // 判定対象に含めないこと。また別々のフィールドにまたがる単語を組み合わせて誤判定しないこと（次のテスト）。
   it('does not match object keys as context overflow text', () => {
     const info = getContextLengthExceededInfo({
       context: 'request body',
@@ -306,6 +339,9 @@ describe('contextLengthError', () => {
     expect(info.isExceeded).toBe(false);
   });
 
+  // 【補足】例外を投げる getter（アクセサープロパティ）があっても、判定処理全体が例外で落ちずに
+  // その項目だけを飛ばすこと。DOMException 由来のエラーなどで実際に起きうる。
+  // Object.defineProperty は getter 付きのプロパティを定義する API。
   it('skips accessor properties that throw while collecting error text', () => {
     const error = new Error('Connection error.');
 
@@ -350,6 +386,11 @@ describe('contextLengthError', () => {
   // A timeout phrase vetoes the fragment it appears in, not the whole error.
   // Provider SDKs routinely attach retry/attempt metadata to an error, so a
   // sibling field mentioning an earlier timeout must not hide a real overflow.
+  //
+  // 日本語
+  // タイムアウトの文言が拒否（veto）するのは、それが現れた断片（fragment）だけであり、エラー全体ではない。
+  // プロバイダーの SDK はリトライや試行回数のメタデータをエラーに付けるのが普通なので、
+  // 兄弟フィールドが以前のタイムアウトに触れていても、本物の超過を隠してはならない。
   describe('timeout veto scope', () => {
     const OVERFLOW =
       "This model's maximum context length is 128000 tokens, however you requested 200000 tokens";
@@ -364,6 +405,8 @@ describe('contextLengthError', () => {
       expect(info.isExceeded).toBe(true);
       // The token counts must survive too: they are parsed only when the
       // error is classified as an overflow, so a veto silently lost them.
+      // 日本語: トークン数も失われてはならない。数値は超過と分類されたときにしか解析されないので、
+      // 拒否が誤って効くと黙って失われてしまっていた。
       expect(info.actualTokens).toBe(200000);
       expect(info.limitTokens).toBe(128000);
     });
@@ -385,6 +428,9 @@ describe('contextLengthError', () => {
       // also satisfy the two tests above. Here the timeout phrase and the
       // context-length phrase are in the SAME fragment, so the veto applies
       // and the error stays classified as a timeout.
+      // 日本語: 修正しすぎを防ぐためのガード。拒否を丸ごとなくしても上の 2 つのテストは通ってしまう。
+      // ここではタイムアウトの文言とコンテキスト長の文言が「同じ」断片にあるので拒否が効き、
+      // エラーはタイムアウトとして分類されたままになる。
       expect(
         isContextLengthExceededError(
           new Error('request timed out while checking maximum context length'),
@@ -404,6 +450,8 @@ describe('contextLengthError', () => {
     expect(info.limitKind).toBe('total');
   });
 
+  // 【補足】statedContextWindows: エラーが示す「コンテキストウィンドウ」（limitKind === 'total' の値）だけを
+  // 配列で返す。chatCompressionService.ts が最小値を取り、圧縮後のリクエストサイズの上限に使う。
   describe('statedContextWindows', () => {
     const vllm = (window: number) =>
       `This model's maximum context length is ${window} tokens. However, your prompt contains 40000 input tokens.`;
@@ -435,13 +483,15 @@ describe('contextLengthError', () => {
     });
 
     it.each([
-      // An untyped "N > M" may be a rate limit or a quota, not a window.
+      // An untyped "N > M" may be a rate limit or a quota, not a window. （種類のない "N > M" はレート制限やクォータかもしれず、ウィンドウとは限らない）
       [
         'an untyped comparison',
         'prompt is too long: 210000 tokens > 200000 maximum',
       ],
       // An input bound lets `prompt + max_tokens` exceed it; sizing a
       // request's window by it floors the summary budget (#13876).
+      // 日本語: 入力上限は `prompt + max_tokens` がそれを超えることを許すので、それでリクエストの
+      // ウィンドウを見積もると要約の予算が最低値に張り付いてしまう（#13876）。
       ['an input bound', 'Range of input length should be [1, 196608]'],
       ['no figure', 'context_length_exceeded'],
     ])('reads no window from %s', (_label, message) => {
@@ -451,6 +501,8 @@ describe('contextLengthError', () => {
     it('reads a window from each rejection the error carries', () => {
       // An earlier attempt's window is still one the same server stated; the
       // caller takes the smallest, so it can only shrink the request.
+      // 日本語: 以前の試行で示されたウィンドウも同じサーバーが示したものである。呼び出し側は最小値を
+      // 採用するので、これによってリクエストが大きくなることはなく、小さくなる方向にしか働かない。
       const error = Object.assign(new Error(vllm(4_096)), {
         previousAttempt: { error: vllm(65_536) },
       });
@@ -458,6 +510,8 @@ describe('contextLengthError', () => {
       expect(statedContextWindows(error)).toEqual([4_096, 65_536]);
     });
 
+    // 【補足】拒否メッセージの横にある別フィールド（レート制限・タイムアウト・別試行の種類なし比較）からは
+    // ウィンドウを読み取らず、本体のメッセージが示す 32768 だけを返すこと。
     it.each([
       ['a rate-limit field', { quota: 'quota: 120 tokens > 60 per minute' }],
       [

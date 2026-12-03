@@ -4,6 +4,18 @@ import {
   installMockDaemon,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: Web Shell のサイドバー下部「フッター」（設定・テーマ切替・
+// 折りたたみ等のユーティリティボタン群）が、サイドバーの幅や高さが小さくてもはみ出さないことを
+// 検証する Playwright E2E テスト。実アプリではなく e2e/navigation-rail-harness.tsx（HTML ハーネス）を
+// クエリ ?rich-footer（ボタン多数）/ ?minimal（最小構成）で開き、各構成のレイアウトを確かめる。
+// daemon 通信は ./utils/mockDaemon.ts の installMockDaemon() でモックしている。
+
+// 【補足】フッター内のすべてのボタンがサイドバーの矩形（boundingBox）内に収まっているかを確認する
+// 共通アサーション。誤差 1px を許容する。さらに次の 2 点も確かめる:
+//   1. スクロール領域（sidebar-body）の下端がフッターの上端より上にある（重なっていない）
+//   2. バージョン表示（v0.0.0-e2e）が見えている場合、その上に body が被っていない
+// `!`（non-null assertion）は「null ではない」と TypeScript に伝える記法で、boundingBox() が
+// 非表示要素で null を返しうる型をテスト上の前提で打ち消している。
 async function expectContainedFooter(sidebar: Locator) {
   const bounds = (await sidebar.boundingBox())!;
   const footer = sidebar.locator('[data-web-shell-sidebar-footer]');
@@ -37,6 +49,10 @@ async function expectContainedFooter(sidebar: Locator) {
   }
 }
 
+// 【補足】保存済みサイドバー幅 220px（狭い）/ 300px（標準）の 2 パターンで同じテストを生成する。
+// addInitScript() でページ読み込み前に localStorage へ幅を書き込み、ユーザーが以前ドラッグで
+// 調整した幅が復元される状況を再現する。展開 → 折りたたみ（56px）→ 再展開の各状態で
+// フッターが収まっていることを確認する。タイトルの @smoke はスモークテスト対象を示すタグ。
 for (const width of [220, 300]) {
   test(`Home-only utility footer stays inside a ${width}px sidebar @smoke`, async ({
     page,
@@ -79,6 +95,8 @@ for (const width of [220, 300]) {
   });
 }
 
+// 【補足】最小構成のフッターでは「折りたたみ」ボタンがサイドバーの右下隅（右端・下端から 50px 以内）に
+// 配置されることを検証する。
 test('minimal footer keeps collapse at the bottom-right', async ({
   page,
   baseURL,
@@ -99,6 +117,10 @@ test('minimal footer keeps collapse at the bottom-right', async ({
   expect(button.y).toBeGreaterThanOrEqual(bounds.y + bounds.height - 50);
 });
 
+// 【補足】ビューポートの高さが低い（400px / 320px）場合でも、折りたたみ状態のフッターにある
+// 「展開」ボタンがサイドバー内に収まり押せることを検証する。320px ではフッター自体がはみ出すため、
+// マウスホイールでフッターがスクロールできる（scrollTop > 0）ことも確認する。
+// 最後に展開すると、既定幅 300px に戻ることを確かめる。
 test('rich footer keeps expansion reachable in a short container', async ({
   page,
   baseURL,

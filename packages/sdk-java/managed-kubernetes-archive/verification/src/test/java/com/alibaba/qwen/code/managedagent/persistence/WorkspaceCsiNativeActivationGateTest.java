@@ -62,6 +62,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Native SQL proof tests require built Node producer modules. （ネイティブ SQL の証明を検証するテストには、ビルド済みの Node の生成側モジュールが必要である。） */
+// 【補足】このファイルの役割: CSI プライベートセッションの「ネイティブアクティベーション」ゲートを検証するテスト。
+// 元のワーカー（Node 側の生成モジュール）が作ったセッションジャーナルのコミット要求を、Java 側の
+// JdbcManagedSessionStore.commit() がどこまで受け入れ、どこで拒否するかを確認する。
+// 【補足】用語:
+// - ジャーナル（journal）: セッションのイベント履歴。1 回のコミットが ma_session_journal_tx の 1 行になる。
+// - アクティベーション（activation）: 元のワーカーがセッションを処理し始めたことの記録。最初のアクティベーションを
+//   含むジャーナルリビジョンが binding の first_activation_journal_revision に「pin」として記録される（pin() で取得）。
+// - ネイティブ証明（native proof）: コミット要求の記録バイト・各リソースのダイジェスト・イベント内容が
+//   Node 側の生成物と意味的に一致していること。ダイジェストを付け直しても（resign）、意味が違えば拒否される。
+// 【補足】フィクスチャ生成: setUp で generate() が Node のスクリプト（テストリソースの csi-native-activation-generator.mjs）を
+// 子プロセスで実行し、実際の生成コードが出力したコミット要求列（nativeFixture.commits）を作る。
+// そのため実行にはビルド済みの Node モジュールが必要（クラスの JavaDoc 参照）。
+// テストメソッド名に含まれる語（textConversation / hostedTextConversation / LegacyProfile / Diagnostics など）で
+// 生成するフィクスチャの種類を切り替えている点に注意。
+// MySQL 版は WorkspaceCsiNativeActivationRenewalMySqlIT が dataSource() を上書きして同じテストを実行する。
 class WorkspaceCsiNativeActivationGateTest {
     private static final ObjectMapper JSON = new ObjectMapper()
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
@@ -85,6 +100,12 @@ class WorkspaceCsiNativeActivationGateTest {
     @TempDir
     Path directory;
 
+    // 【補足】準備手順:
+    // 1. StoreLockTrace（SQL とロック順序を記録するラッパー）付きの DB に Flyway でスキーマを作成し、トランザクションのタイムアウトを 10 秒にする。
+    // 2. CSI ストレージ・ワークスペース（世代 3）・OPERATOR 権限を用意し、PrivateCsiFixture でプライベートセッションを作成する。
+    // 3. テスト名に LegacyProfile を含む場合は、セッションを旧プロファイルのランタイム要求キーに差し替える。
+    // 4. binding を作って claim し、ストレージを予約し、attestation で稼働状態にする。
+    // 5. generate() で Node の生成スクリプトを実行してフィクスチャを作り、その書き込み者 ID・トークンで書き込み権を取得する。
     @BeforeEach
     void setUp(TestInfo info) throws Exception {
         String method = info.getTestMethod().orElseThrow().getName();
@@ -132,7 +153,7 @@ class WorkspaceCsiNativeActivationGateTest {
         binding = bindings.claimOperation(binding.getBindingId(), "operator", Duration.ofSeconds(120));
         reservation = reservations.reserve(registration, bindings, binding, UUID.randomUUID().toString());
         var seed = binding.getProvisionSeed();
-        var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("https://original.example.invalid"),
+        var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("https://original.example.invalid"), // 【補足】接続されないダミー URL
                 seed.getToken(), seed.getLeaseId(), seed.getEpoch());
         binding = bindings.compareAndSet(binding, binding.withAttestation(lease,
                 new RuntimeResourceHandle("kubernetes-workspace", 3, Map.of("podUid", "fixture-original")),
@@ -146,11 +167,15 @@ class WorkspaceCsiNativeActivationGateTest {
                 new ManagedSessionStoreModels.AcquireWriterRequest("workspace", writerId, 300_000L)));
     }
 
+    // 【補足】既定は H2（MySQL 互換）。MySQL 版のサブクラスが上書きする。
     protected DataSource dataSource() {
         return new DriverManagerDataSource("jdbc:h2:mem:csi-native-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】検証内容: 最初の 2 コミット（ready）はそれぞれ別トランザクションでルート→ヘッドの順にロックすること。
+    // コミット 1 の再実行（replay）は 1 トランザクション内で、マップ済みヘッドのロックは 1 回だけ、チェックポイント参照の読み取りと
+    // harness_session_id 付きの FOR UPDATE を決まった順序で行い、ルート行の読み取りも 1 回であること。
     @Test
     void csiCommitAndReplayKeepOneJournalHeadAndOrderedAuthorityChecks() throws Exception {
         trace.clear();
@@ -174,6 +199,9 @@ class WorkspaceCsiNativeActivationGateTest {
                 .startsWith("select tenant_id, session_id, is_csi_guard from ma_session "))).hasSize(1);
     }
 
+    // 【補足】検証内容: アイドル中のアクティベーション更新（renewWriter）を 100 回繰り返しても、ジャーナルには行が増えず
+    // （2 行のまま、記録バイトも不変）、ヘッドの有効期限と更新通番だけが進むこと（コンパクト化）。
+    // 同じ通番 100 の再送は同じ結果、古い 99 や飛んだ 102 は拒否される。その後の通常コミットは成功する。
     @Test
     void textConversationCompactsIdleActivationRenewalsAndKeepsNativeProof() throws Exception {
         ready();
@@ -220,6 +248,8 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(journal.restore("tenant", "workspace", sessionId, token).activationLease()).isEqualTo(lease);
     }
 
+    // 【補足】検証内容: ネイティブの書き込み者は、従来のツール公開用の書き込みロック（lockPublicationWriter）を取得できず
+    // 409 csi_managed_mutation_unavailable になること。全テーブルは変わらず、既存コミットの再実行は可能。
     @Test
     void privateNativeWriterCannotAuthorizeLegacyPublicationMutation() throws Exception {
         ready();
@@ -236,6 +266,9 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(allRows()).isEqualTo(before);
     }
 
+    // 【補足】検証内容: テキスト会話のフィクスチャ（33 コミット）のうち 0〜31 を順に受け入れ、途中の再実行（8）は何も変えない。
+    // pin はリビジョン 2、コミット済み通番は 41。全コミットの再実行は replayed=true で全テーブル不変。
+    // 最後の 32 番（新しい入力を解放する終端コミット）は拒否され、ライブのツール実行受け入れも csi_native_resources_required で拒否される。
     @Test
     void textConversationAcceptsFiveOriginalTurnsAndReplaysOldSettlementWithoutReleasingNewInput() throws Exception {
         ready();
@@ -266,6 +299,9 @@ class WorkspaceCsiNativeActivationGateTest {
         rejected(() -> admit("conversation-live"), "csi_native_resources_required");
     }
 
+    // 【補足】検証内容: 会話のリソース本文（contentRef / routeRef / usageRef / resultRef / stateRef）の項目を書き換え、
+    // ダイジェストを正しく付け直しても（整合性は有効）、意味が元と違えば拒否され、全テーブルが元に戻ること（ロールバック）。
+    // 各段階で正しいコミットを挟みながら、段階ごとに違う項目を検証している。
     @Test
     void textConversationDigestValidSemanticRefusalsRollbackAllTables() throws Exception {
         ready();
@@ -304,6 +340,8 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(commit(8).replayed()).isFalse();
     }
 
+    // 【補足】検証内容: 会話履歴のメッセージパーツ参照を古いリビジョンに付け替えて履歴の閉包（closure）を壊すと、
+    // 古いコミットの再実行もライブ実行の受け入れも拒否され、テーブルは変わらないこと。
     @Test
     void textConversationHistoryClosureCorruptionBlocksOldReplayAndLiveAdmission() throws Exception {
         ready();
@@ -324,6 +362,7 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(allRows()).isEqualTo(before);
     }
 
+    // 【補足】全テーブル（47 個）の全行を、列名順の JSON 文字列のソート済みリストにして返す（変更前後の比較用）。
     private Map<String, List<String>> allRows() {
         Map<String, List<String>> rows = new TreeMap<>();
         String schema = jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<String>) connection -> {
@@ -341,6 +380,8 @@ class WorkspaceCsiNativeActivationGateTest {
         return rows;
     }
 
+    // 【補足】指定コミットの、指定参照（field）が指すリソース本文を change で書き換え、長さとダイジェストを付け直した
+    // コミット要求を返す。routeRef / resultRef の場合は contentDigest も更新し、最後に resign() で全体を署名し直す。
     private ObjectNode changedConversationBody(int index, String field,
             java.util.function.Consumer<ObjectNode> change) throws Exception {
         ObjectNode request = nativeFixture.path("commits").get(index).path("request").deepCopy();
@@ -365,6 +406,9 @@ class WorkspaceCsiNativeActivationGateTest {
         return resign(request, records);
     }
 
+    // 【補足】検証内容: 入力受け入れコミット（5）の再実行は権限関連テーブルを変えず、チェックポイント参照と pin も保持されること。
+    // 未決着の入力がある間（入力フェンス）は次の入力コミット（7）を拒否する。退役後も既存コミット 5 の再実行は可能だが、
+    // 新しいコミットは runtime_admission_closed で拒否される。
     @Test
     void nativeInputReplayAndRenewalRetainCheckpointAndUnsettledInputFence() throws Exception {
         ready();
@@ -396,6 +440,9 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(authorityRows()).isEqualTo(before);
     }
 
+    // 【補足】検証内容: 入力本文（プロンプト）と受け入れ記録（admission）のバイト列が、決められた閉じた形式でなければ拒否すること:
+    // 空配列 / 空テキスト / 画像型 / 余分なキー / キー重複 / 末尾の余分な JSON / admission の promptId・digest・余分な項目の改変 / 不正 UTF-8。
+    // 64 KiB を超える本文は、無効化された OSS 経路が必要だとして拒否される。最後に正しいコミット 5 は受け入れられる。
     @Test
     void nativeInputRequiresClosedOriginalPromptAndAdmissionBytes() throws Exception {
         ready();
@@ -429,6 +476,9 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(commit(5).replayed()).isFalse();
     }
 
+    // 【補足】検証内容: 入力受け入れイベントと起床（wake）イベントの各項目（inputId / turnId / source / wakeId / reason /
+    // sourceEventId / subject / requiredSequence / occurredAt / deadline / 余分な項目）を書き換えると、トランザクションの整合性
+    // （ダイジェスト）が正しくても意味の不一致として拒否されること。
     @Test
     void nativeInputRefusesSemanticMismatchesEvenWithValidTransactionIntegrity() throws Exception {
         ready();
@@ -460,6 +510,8 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(commit(5).replayed()).isFalse();
     }
 
+    // 【補足】検証内容: 入力リソースの参照を古いリビジョンに付け替えると、入力コミットの再実行・次のコミット・
+    // ツール実行の受け入れのすべてが拒否され、権限関連テーブルは変わらないこと。
     @Test
     void corruptInputRevisionClosureRefusesReplayRenewalAndExecution() throws Exception {
         ready();
@@ -478,6 +530,9 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(authorityRows()).isEqualTo(before);
     }
 
+    // 【補足】検証内容: 最初のチェックポイント（コミット 3）の状態が「空の初期状態」と違えば、ダイジェストが正しくても拒否すること。
+    // JSON Pointer（/identity/... など）で指定した各項目を、文字列・数値の改変、配列への要素追加、オブジェクトの追加・削除、
+    // continuation の phase 変更、余分な項目、イベント側の activationId / coveredSequence 改変の各パターンで確認する。
     @Test
     void initialCheckpointRefusesNonemptyOrMismatchedStateWithValidIntegrity() throws Exception {
         ready();
@@ -527,6 +582,7 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(commit(3).replayed()).isFalse();
     }
 
+    // 【補足】検証内容: 退役でシールされた後は、最初のチェックポイントのコミットも runtime_admission_closed で拒否され、リソースは保持されること。
     @Test
     void sealedOriginalRefusesInitialCheckpointAndPreservesResources() throws Exception {
         ready();
@@ -540,6 +596,8 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(authorityRows()).isEqualTo(before);
     }
 
+    // 【補足】検証内容: ヘッドの最新チェックポイント参照（導出値）が消えて壊れている場合、次のコミット・再実行・
+    // ツール実行の受け入れがすべて拒否されること。
     @Test
     void corruptedDerivedCheckpointHeadRefusesRenewalReplayAndExecution() throws Exception {
         ready();
@@ -553,6 +611,9 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(authorityRows()).isEqualTo(before);
     }
 
+    // 【補足】検証内容: コミット 0 では pin はまだ無く binding のバージョンも変わらない。コミット 1（最初のアクティベーション）で
+    // pin=2 が設定され binding のバージョンが 1 つ上がる（同一トランザクションで原子的に）。再実行は読み取り専用でヘッドも
+    // バージョンも変えず、古い binding での CAS（compareAndSet）は失敗する（null）。以降のコミットでも pin は変わらない。
     @Test
     void firstPinAndOriginalRenewalAreAtomicReplayIsReadonlyAndStaleBindingCasFails() throws Exception {
         commit(0);
@@ -575,6 +636,8 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource_ref", Integer.class)).isEqualTo(4);
     }
 
+    // 【補足】検証内容: コミット 1 の最後（ジャーナル行の挿入）で失敗させると、pin・binding バージョン・ヘッド・
+    // 元のリソース参照がすべてロールバックされること。CHECK 制約をテスト中に追加して失敗を注入している。
     @Test
     void lateJournalFailureRollsBackPinVersionHeadAndOriginalResourceReference() throws Exception {
         commit(0);
@@ -594,6 +657,8 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource_ref", Integer.class)).isEqualTo(2);
     }
 
+    // 【補足】検証内容: pin されたリビジョンのリソース参照が削除されていると、ツール実行の受け入れは拒否され、
+    // 実行行は作られず、pin はそのまま残ること。
     @Test
     void missingPinnedOriginalReferenceBlocksSelectedAdmissionWithoutNewExecution() throws Exception {
         commit(0);
@@ -607,6 +672,7 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(pin()).isEqualTo(2);
     }
 
+    // 【補足】ランタイムセッションを READY にし、最初の 2 コミット（セッション開始と最初のアクティベーション）を適用する共通準備。
     private void ready() throws Exception {
         var runtime = bindings.admitSession(sessions, new RuntimeSessionRecord(
                 new RuntimeSession(sessionId, sessionId, "bootstrap", request.getScope()), binding.getBindingId(), 1,
@@ -616,6 +682,7 @@ class WorkspaceCsiNativeActivationGateTest {
         commit(1);
     }
 
+    // 【補足】ツール実行の受け入れを試みる短縮ヘルパー（引数 3 つの版はリポジトリを差し替えて使う）。
     private ToolExecutionRecord admit(String id) {
         return admit(id, bindings, executions);
     }
@@ -646,6 +713,10 @@ class WorkspaceCsiNativeActivationGateTest {
      * コールドリカバリー用のテストデータが要るため、このハーネスでは作らない。これらの
      * 経路にも、ここと CsiPackRecordsTest で検証する同じ読み取り処理が組み込まれている。
      */
+    // 【補足】手順: (1) 従来形式の遅延実行行を入れる → (2) ジャーナル先頭をパック化して SQL 上の記録バイトを削除（2 行が NULL）→
+    // (3) パック非対応のリポジトリでは 4 種の読み取りがすべて csi_original_activation_unavailable、
+    // (4) パック対応のリポジトリではジャーナルに依存しない本来の判定（resources_required / reservation_conflict /
+    // continuation_unavailable / file_dispatch_unavailable）に到達することを確認する。
     @Test
     void brokerRepositoriesResolveEvictedJournalBytesFromThePack() throws Exception {
         ready();
@@ -700,6 +771,8 @@ class WorkspaceCsiNativeActivationGateTest {
      * 同じ読み取りは拒否される。ここではメモリ上のストアで serve() から切り出した
      * 組み立て処理を検証する。Kubernetes での serve() のループ全体は対象にしない。
      */
+    // 【補足】手順: パック化と BLOB 削除の後、serve() と同じ組み立て（csiRuntimeGraph）でオブジェクトストアありの場合は
+    // 本来の判定（csi_native_resources_required）に到達し、オブジェクトストアが null の場合は拒否されることを確認する。
     @Test
     void serveStyleGraphResolvesEvictedJournalBytesFromThePack() throws Exception {
         ready();
@@ -728,6 +801,11 @@ class WorkspaceCsiNativeActivationGateTest {
     // writers before insert, and the native batch flow that creates qualified rows is not part of
     // this harness. The row only needs to parse and carry the legacy reference for the
     // continuation/dispatch gates above.
+    //
+    // 日本語
+    // 従来形式（legacy）の遅延実行（deferred execution）行を直接 INSERT する。CSI の admitExecution はネイティブの書き込み者を
+    // 挿入前に拒否し、条件を満たす行を作るネイティブのバッチ処理はこのテストハーネスに含まれていないため。
+    // この行は、パースでき、上記の続行（continuation）/ ディスパッチ判定のための従来形式の参照を持っていれば十分である。
     private void insertDeferredExecution(String id) throws Exception {
         jdbc.update("INSERT INTO ma_tool_execution (execution_call_id_hash, execution_call_id,"
                 + " idempotency_key_hash, idempotency_key, binding_id, runtime_generation,"
@@ -743,6 +821,8 @@ class WorkspaceCsiNativeActivationGateTest {
                 Instant.now().plusSeconds(60).toEpochMilli());
     }
 
+    // 【補足】パック化ジョブ用の設定を動的プロキシで作る。getSessionResources() だけが有効な設定（パック有効・削除有効・
+    // 猶予 0 など）を返し、他のメソッドは null を返す。
     private ManagedAgentSettings packSettings() {
         return (ManagedAgentSettings) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[] {ManagedAgentSettings.class},
@@ -758,22 +838,27 @@ class WorkspaceCsiNativeActivationGateTest {
                         } : null);
     }
 
+    // 【補足】ストレージ予約の退役を開始して、セッションをシールする。
     private WorkspaceCsiReservationStore.Retirement retire() {
         return reservations.beginRetirement(registration, bindings, bindings.findById(binding.getBindingId()), reservation, UUID.randomUUID().toString());
     }
 
+    // 【補足】フィクスチャの index 番目のコミット要求をそのままジャーナルにコミットする。
     private ManagedSessionStoreModels.CommitReceipt commit(int index) throws Exception {
         var value = JSON.treeToValue(nativeFixture.path("commits").get(index).path("request"),
                 ManagedSessionStoreModels.CommitTransactionRequest.class);
         return transaction.execute(status -> journal.commit("tenant", sessionId, token, value));
     }
 
+    // 【補足】コミット要求が csi_original_activation_unavailable で拒否されることを確認する。
     private void rejectedCommit(ObjectNode request) throws Exception {
         var value = JSON.treeToValue(request, ManagedSessionStoreModels.CommitTransactionRequest.class);
         rejected(() -> transaction.execute(status -> journal.commit("tenant", sessionId, token, value)),
                 "csi_original_activation_unavailable");
     }
 
+    // 【補足】最初のチェックポイントのコミット（3）を複製し、状態（state）とイベントを書き換え、ダイジェストを付け直して
+    // resign() で再署名した要求を返す。「整合性は正しいが意味が違う」要求を作るためのヘルパー。
     private ObjectNode changedCheckpoint(java.util.function.Consumer<ObjectNode> changeState,
             java.util.function.Consumer<ObjectNode> changeEvent) throws Exception {
         ObjectNode request = nativeFixture.path("commits").get(3).path("request").deepCopy();
@@ -792,6 +877,7 @@ class WorkspaceCsiNativeActivationGateTest {
         return resign(request, records);
     }
 
+    // 【補足】入力受け入れコミット（5）の受け入れイベントと起床イベントを書き換えて再署名した要求を返す。
     private ObjectNode changedInput(java.util.function.Consumer<ObjectNode> changeAccepted,
             java.util.function.Consumer<ObjectNode> changeWake) throws Exception {
         ObjectNode request = nativeFixture.path("commits").get(5).path("request").deepCopy();
@@ -801,6 +887,9 @@ class WorkspaceCsiNativeActivationGateTest {
         return resign(request, records);
     }
 
+    // 【補足】書き換えた記録に合わせて、イベントダイジェスト・コミットマーカー・コミットダイジェスト・記録バイトとそのダイジェストを
+    // 計算し直す（キーをソートした正規形で SHA-256 を取る）。最後に CsiNativeActivationProof.transaction() で、
+    // 整合性としては正しい要求になっていることを確認する。U+D800 の置換は、単独のサロゲート文字をエスケープ表記の文字列に揃えるため。
     private ObjectNode resign(ObjectNode request, List<JsonNode> records) throws Exception {
         var events = records.subList(0, records.size() - 1).stream()
                 .map(record -> sorted(record.path("managedSession"))).toList();
@@ -822,6 +911,8 @@ class WorkspaceCsiNativeActivationGateTest {
         return request;
     }
 
+    // 【補足】入力コミット（5）の入力本文と受け入れ記録（admission）のバイト列を差し替え、リソースと参照の長さ・ダイジェスト、
+    // contentDigest を付け直して再署名した要求を返す。
     private ObjectNode changedInputBytes(byte[] input, java.util.function.Consumer<ObjectNode> changeAdmission)
             throws Exception {
         ObjectNode request = nativeFixture.path("commits").get(5).path("request").deepCopy();
@@ -844,6 +935,7 @@ class WorkspaceCsiNativeActivationGateTest {
         return resign(request, records);
     }
 
+    // 【補足】JSON をキー順にソートした Map / List に変換する（ダイジェスト計算用の正規化）。
     private static Object sorted(JsonNode node) {
         if (node.isObject()) {
             Map<String, Object> result = new TreeMap<>();
@@ -858,6 +950,7 @@ class WorkspaceCsiNativeActivationGateTest {
         return JSON.convertValue(node, Object.class);
     }
 
+    // 【補足】権限・ジャーナル関連の 10 テーブルの全行を比較用に取得する（allRows より対象を絞った版）。
     private Map<String, List<String>> authorityRows() {
         Map<String, List<String>> rows = new TreeMap<>();
         for (String table : List.of(
@@ -877,6 +970,8 @@ class WorkspaceCsiNativeActivationGateTest {
         return rows;
     }
 
+    // 【補足】検証内容: アクティベーション履歴がコミット済みなのに pin が NULL に消されている場合、更新コミットで
+    // pin を「修復」することはできず拒否され、ヘッド・ジャーナル・参照は変わらないこと。
     @Test
     void pinNullWithCommittedActivationHistoryCannotBeRepairedByRenewal() throws Exception {
         commit(0);
@@ -891,6 +986,8 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource_ref", Integer.class)).isEqualTo(3);
     }
 
+    // 【補足】検証内容: 最初のアクティベーションより前に、この binding で既に完了（SETTLED）・認可済みのツール実行が存在する場合、
+    // 最初の pin は拒否され、インストール用リソースもロールバックされること（想定外の過去の実行がある状態を信用しない）。
     @Test
     void priorTerminalAuthorizationRefusesFirstPinAndRollsBackInstallResource() throws Exception {
         commit(0);
@@ -912,6 +1009,7 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource_ref", Integer.class)).isEqualTo(2);
     }
 
+    // 【補足】binding の pin（最初のアクティベーションを含むジャーナルリビジョン）を返す。未設定なら null。
     private Long pin() {
         return jdbc.queryForObject(
                 "SELECT first_activation_journal_revision FROM ma_runtime_binding WHERE binding_id"
@@ -919,10 +1017,13 @@ class WorkspaceCsiNativeActivationGateTest {
                 Long.class, binding.getBindingId());
     }
 
+    // 【補足】セッションヘッドの全行（比較用）。
     private List<Map<String, Object>> head() {
         return jdbc.queryForList("SELECT " + ManagedSchemaProjection.SESSION_HEAD.columns() + " FROM ma_session_head");
     }
 
+    // 【補足】検証内容: Hosted 版の実際の生成コード（extracted producer）が出力したバイト列を、終端の解放コミット以外すべて受け入れ、
+    // 再実行は全テーブルを変えないこと。各観測の終端状態は completed で、旧形式の daemonPromptId を含まない。終端の解放コミットは拒否される。
     @Test
     void hostedTextConversationAcceptsActualExtractedProducerBytesAndExactReplay() throws Exception {
         ready();
@@ -942,6 +1043,8 @@ class WorkspaceCsiNativeActivationGateTest {
         rejectedCommit((ObjectNode) nativeFixture.path("commits").get(terminalRelease).path("request"));
     }
 
+    // 【補足】検証内容: 診断情報（モデルのリクエスト統計など）を含むコミットを受け入れると、ヘッドの storage_version が 3 に上がり、
+    // 診断の統計（リクエスト総数 2）が読み出せること。再実行は全テーブルを変えない。
     @Test
     void hostedTextConversationDiagnosticsCommitsPromoteStorageAndKeepExactReplay() throws Exception {
         ready();
@@ -960,6 +1063,8 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(allRows()).isEqualTo(before);
     }
 
+    // 【補足】検証内容: 旧プロファイルのセッションでは、診断情報を含む最初のコミットで storage_version の引き上げが拒否され、
+    // 全テーブルが変わらないこと。生成物に診断情報が 1 つも無ければ、それ自体をテスト失敗とする。
     @Test
     void textConversationLegacyProfileRefusesDiagnosticsStoragePromotion() throws Exception {
         ready();
@@ -985,6 +1090,8 @@ class WorkspaceCsiNativeActivationGateTest {
         throw new AssertionError("The native producer must emit a diagnostics carrier");
     }
 
+    // 【補足】検証内容: 旧形式の終端フィールドを持つ生成物では、ターン決着（settleTurn）のコミットが、
+    // リソースのダイジェストが正しくても拒否されること。
     @Test
     void hostedTextConversationRejectsLegacyTerminalFieldsWithValidResourceDigests() throws Exception {
         ready();
@@ -998,6 +1105,12 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(allRows()).isEqualTo(before);
     }
 
+    // 【補足】Node の生成スクリプトを子プロセスで実行し、ネイティブのコミット要求列（native-fixture.json）を作る。
+    // 1. 入力 JSON（作業ディレクトリ、能力ダイジェスト、ツールプロファイル、診断の有無、会話モードかなど）を書き出す。
+    // 2. テストリソースから生成スクリプト（と会話用モジュール）を一時ディレクトリにコピーする。
+    // 3. 会話モードでは設定ファイルや Qwen/OpenAI 関連の環境変数をダミー値で用意し、実在の API に接続しないようにする（OPENAI_BASE_URL は削除）。
+    // 4. リポジトリのルートを作業ディレクトリにして node を起動し、30 秒以内に正常終了することを確認する。
+    // 5. 生成結果を読み込み、ワーカー ID と書き込み者 ID、セッション ID が想定どおりかを確認する。
     private void generate(boolean conversation, boolean extracted, boolean legacyTerminal, boolean diagnostics) throws Exception {
         Path root = VerificationFixtures.repositoryRoot().toRealPath();
         Path input = directory.resolve("input.json");
@@ -1056,6 +1169,7 @@ class WorkspaceCsiNativeActivationGateTest {
         assertThat(nativeFixture.path("input").path("sessionKey").path("sessionId").textValue()).isEqualTo(sessionId);
     }
 
+    // 【補足】RuntimeBrokerException が指定のエラーコードで投げられることを確認する。
     private static void rejected(Runnable action, String code) {
         assertThatThrownBy(action::run).isInstanceOfSatisfying(RuntimeBrokerException.class,
                 error -> assertThat(error.getCode()).isEqualTo(code));

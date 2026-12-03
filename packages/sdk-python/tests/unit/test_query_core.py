@@ -10,10 +10,31 @@ from qwen_code_sdk.json_lines import parse_json_line
 from qwen_code_sdk.query import Query
 from qwen_code_sdk.types import QueryOptions, TimeoutOptions
 
+# 【補足】このファイルの役割: Python SDK の中核クラス Query(src/qwen_code_sdk/query.py)
+# の単体テスト。 Query は CLI サブプロセスとの通信路(Transport)の上で、
+#  - 制御プロトコル(control_request / control_response / control_cancel_request)の送受信
+#    と request_id による対応付け
+#  - 受信メッセージの振り分け(_message_router)と、利用者向け非同期イテレータへの受け渡し
+#  - 権限確認コールバック(can_use_tool)の呼び出しとタイムアウト・キャンセル
+#  - セッション ID の決定(resume / fork_session)を担う。ここでは本物の CLI を起動せず、
+#    メモリ上のキューで動く FakeTransport を差し込んで、 CLI 側の振る舞い(応答・要求)を
+#    テストから push して再現する。この FakeTransport / _wait_for_request / VALID_UUID
+#    は test_initialization_cancellation.py からも import される。
+# 【補足】_EOF はストリーム終端を表す番兵(sentinel)オブジェクト。read_messages()がこれを
+# 受け取るとループを抜ける。
 VALID_UUID = "123e4567-e89b-12d3-a456-426614174000"
 _EOF = object()
 
 
+# 【補足】本物の ProcessTransport(src/qwen_code_sdk/transport.py、CLI を子プロセスとして
+# 起動)の代わりに使う偽物。
+#  - write(): SDK→CLI に送られた NDJSON 1 行を解析して writes に記録する(テストは
+#    writes を見て送信内容を検証)
+#  - push(): CLI→SDK 方向のメッセージをキューに積む(CLI からの応答・要求を模擬)
+#  - read_messages(): キューから取り出して非同期ジェネレータとして返す。close() で _EOF
+#    が積まれて終わる Python はダックタイピング(同じメソッドを持っていれば型として通る)
+#    なので、Transport を継承していなくても差し込める。ただし型チェッカー向けに呼び出し
+#    側で "# type: ignore[arg-type]" を付けている。
 class FakeTransport:
     def __init__(self) -> None:
         self.writes: list[dict[str, Any]] = []
@@ -52,6 +73,8 @@ class FakeTransport:
         self._queue.put_nowait(payload)
 
 
+# 【補足】条件が True になるまで 10ms 間隔でポーリングする補助関数(既定 1 秒でタイムアウ
+# トし AssertionError)。
 async def _wait_for(predicate: Callable[[], bool], timeout: float = 1.0) -> None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -62,6 +85,9 @@ async def _wait_for(predicate: Callable[[], bool], timeout: float = 1.0) -> None
     raise AssertionError("timed out waiting for test condition")
 
 
+# 【補足】SDK が指定 subtype の control_request を送信するまで待ち、その要求(request_id
+# を含む)を返す。テストはこの request_id を使って、CLI 側の応答(control_response)を
+# push する。
 async def _wait_for_request(
     transport: FakeTransport,
     subtype: str,
@@ -84,6 +110,8 @@ async def _wait_for_request(
     raise AssertionError(f"missing control request: {subtype}")
 
 
+# 【補足】CLI から送った要求(request_id)に対して、SDK が control_response を書き戻すまで
+# 待ってそれを返す。
 async def _wait_for_control_response(
     transport: FakeTransport,
     request_id: str,
@@ -106,6 +134,11 @@ async def _wait_for_control_response(
     raise AssertionError(f"missing control response: {request_id}")
 
 
+# 【補足】多くのテストの共通前処理。タイムアウトを 0.05 秒に短縮した Query を開始し、
+#  1. SDK が送る initialize 要求を待つ
+#  2. それに成功応答を push して初期化を完了させる
+#  3. プロンプト "hello" が user メッセージとして送信されるまで待つところまで進めた状態
+#     の Query を返す。
 async def _start_query(transport: FakeTransport) -> Query:
     query = Query(
         transport=transport,  # type: ignore[arg-type]
@@ -138,6 +171,9 @@ async def _start_query(transport: FakeTransport) -> Query:
     return query
 
 
+# 【補足】CLI から未知の subtype の control_request が来たら、SDK がエラーの
+# control_response を返すことを確認する。応答しないと CLI 側がその要求の応答を待ち続けて
+# しまうため。
 @pytest.mark.asyncio
 async def test_unknown_control_request_returns_error_response() -> None:
     transport = FakeTransport()
@@ -160,6 +196,8 @@ async def test_unknown_control_request_returns_error_response() -> None:
     await query.close()
 
 
+# 【補足】SDK→CLI の制御要求に CLI が応答しない場合、設定したタイムアウト(0.05 秒)で
+# ControlRequestTimeoutError(エラーメッセージに subtype 名を含む)になることを確認する。
 @pytest.mark.asyncio
 async def test_control_request_times_out() -> None:
     transport = FakeTransport()
@@ -171,6 +209,8 @@ async def test_control_request_times_out() -> None:
     await query.close()
 
 
+# 【補足】SDK が送った制御要求を CLI が control_cancel_request で取り消したら、待ってい
+# た呼び出し元に AbortError が伝わることを確認する。
 @pytest.mark.asyncio
 async def test_control_request_cancel_propagates_abort_error() -> None:
     transport = FakeTransport()
@@ -191,6 +231,15 @@ async def test_control_request_cancel_propagates_abort_error() -> None:
     await query.close()
 
 
+# 【補足】CLI から来た can_use_tool 要求の処理中(コールバックが待機中)にその要求がキャン
+# セルされても、メッセージルーター(受信ループ)が止まらず、並行して送った別の制御要求
+# (supported_commands)の応答を受け取れることを確認する。検証ポイント:
+#  - コールバックに渡される cancel_event は要求ごとの専用イベントで、Query 全体の
+#    _cancel_event とは別物
+#  - control_cancel_request を受けると cancel_event がセットされ、コールバックが中断を検
+#    知できる
+#  - キャンセル済みの要求(incoming-1)には control_response を返さないもしルーターがコー
+#    ルバックの完了を同期的に待つ実装だと、ここでデッドロックしてしまう。
 @pytest.mark.asyncio
 async def test_incoming_control_request_cancel_does_not_block_router() -> None:
     transport = FakeTransport()
@@ -298,6 +347,9 @@ async def test_incoming_control_request_cancel_does_not_block_router() -> None:
     await query.close()
 
 
+# 【補足】can_use_tool 要求に含まれる blocked_path(アクセスがブロックされたパス)や
+# suggestions、cancel_event がコールバックの context 引数に正しく渡され、コールバックの
+# 戻り値(deny とメッセージ)がそのまま成功応答として CLI に返ることを確認する。
 @pytest.mark.asyncio
 async def test_permission_request_passes_blocked_path_to_callback() -> None:
     transport = FakeTransport()
@@ -373,6 +425,9 @@ async def test_permission_request_passes_blocked_path_to_callback() -> None:
     await query.close()
 
 
+# 【補足】コールバック自身が CancelledError を投げた場合でも、SDK が例外で落ちずに
+# 「deny(Permission check failed: callback cancelled)」を CLI へ返すことを確認する。安全
+# 側(拒否)に倒す設計。
 @pytest.mark.asyncio
 async def test_permission_request_cancelled_callback_returns_deny() -> None:
     transport = FakeTransport()
@@ -442,6 +497,9 @@ async def test_permission_request_cancelled_callback_returns_deny() -> None:
     await query.close()
 
 
+# 【補足】致命的エラーで Query を終了させる内部処理 _finish_with_error() が、応答待ちの
+# 制御要求をそのエラーで失敗させ、 Query とトランスポートを閉じることを確認する。待機者
+# が永久に待ち続けないための保証。
 @pytest.mark.asyncio
 async def test_finish_with_error_closes_transport_and_fails_pending_requests() -> None:
     transport = FakeTransport()
@@ -459,6 +517,8 @@ async def test_finish_with_error_closes_transport_and_fails_pending_requests() -
     assert transport.closed is True
 
 
+# 【補足】close() 後に制御 API を呼ぶと「Query is closed」の RuntimeError になることを確
+# 認する。
 @pytest.mark.asyncio
 async def test_ensure_started_raises_after_close() -> None:
     transport = FakeTransport()
@@ -470,10 +530,14 @@ async def test_ensure_started_raises_after_close() -> None:
         await query.supported_commands()
 
 
+# 【補足】非同期イテレータを読み切った後に __anext__() を再度呼んでも、ブロックせず即座
+# に StopAsyncIteration になることを確認する。
 @pytest.mark.asyncio
 async def test_anext_after_exhaustion_raises_stop_async_iteration() -> None:
     """After the async iterator is exhausted, subsequent __anext__ calls must
     raise StopAsyncIteration immediately instead of blocking."""
+    # 非同期イテレータを読み切った後の __anext__ 呼び出しは、ブロックせず直ちに
+    # StopAsyncIteration を送出しなければならない。
     transport = FakeTransport()
     query = await _start_query(transport)
 
@@ -501,7 +565,8 @@ async def test_anext_after_exhaustion_raises_stop_async_iteration() -> None:
         }
     )
     # Signal end of transport stream so the router finishes naturally.
-    # トランスポートのストリーム終了を通知し、ルーターが自然に処理を終えられるようにする。
+    # トランスポートのストリーム終了を通知し、ルーターが自然に処理を終えられるようにする
+    # 。
     await transport.close()
 
     # Consume all messages until exhaustion.
@@ -514,18 +579,26 @@ async def test_anext_after_exhaustion_raises_stop_async_iteration() -> None:
     assert len(messages) >= 1
 
     # The iterator is now exhausted — a second call must raise immediately.
-    # イテレーターはすでに終端に達しているため、2 回目の呼び出しは直ちに例外を送出する必要が
+    # イテレーターはすでに終端に達しているため、2
+    # 回目の呼び出しは直ちに例外を送出する必要が
     # ある。
     with pytest.raises(StopAsyncIteration):
         await query.__anext__()
 
 
+# 【補足】initialize がタイムアウトして失敗した場合、エラーは利用者のイテレーション
+# (__anext__)に伝わり、かつ asyncio の「Task exception was never retrieved」警告(例外が
+# 誰にも回収されないタスクがあると出る)が出ないことを確認する。 recwarn は pytest が発生
+# した警告を記録するフィクスチャ。
 @pytest.mark.asyncio
 async def test_initialize_failure_no_unhandled_task_exception(
     recwarn: pytest.WarningsChecker,
 ) -> None:
     """When _initialize fails, no 'Task exception was never retrieved' warning
     should appear — _finish_with_error already surfaces the error."""
+    # _initialize が失敗しても「Task exception was never retrieved
+    # 」警告は出てはならない。
+    # エラーは _finish_with_error がすでに利用者側へ伝えているため。
     transport = FakeTransport()
     query = Query(
         transport=transport,  # type: ignore[arg-type]
@@ -568,6 +641,9 @@ async def test_initialize_failure_no_unhandled_task_exception(
     assert task_warnings == []
 
 
+# 【補足】set_effort("high") が effort 付きの set_effort 制御要求を送り、応答の
+# applied(実際に適用されたか)を bool で返すことを確認する。 effort は推論の思考量
+# (thinking budget 等)の段階指定。
 @pytest.mark.asyncio
 async def test_set_effort_sends_control_request() -> None:
     transport = FakeTransport()
@@ -602,6 +678,9 @@ async def test_set_effort_sends_control_request() -> None:
     await query.close()
 
 
+# 【補足】set_effort_status() は bool ではなく詳細(applied と、他の設定に上書きされた場
+# 合の override 情報)を返すことを確認する。例: extra_body の thinking_budget が明示され
+# ていると effort は適用されない(applied=False)。
 @pytest.mark.asyncio
 async def test_set_effort_status_returns_override() -> None:
     transport = FakeTransport()
@@ -638,6 +717,8 @@ async def test_set_effort_status_returns_override() -> None:
     await query.close()
 
 
+# 【補足】get_available_models() が対応する制御要求を送り、CLI の応答をそのまま返すこと
+# を確認する。
 @pytest.mark.asyncio
 async def test_get_available_models_sends_control_request() -> None:
     transport = FakeTransport()
@@ -665,6 +746,8 @@ async def test_get_available_models_sends_control_request() -> None:
     await query.close()
 
 
+# 【補足】get_context_usage(show_details=True) が show_details 付きの要求を送り、コンテ
+# キストウィンドウ使用量の応答を返すことを確認する。
 @pytest.mark.asyncio
 async def test_get_context_usage_sends_control_request() -> None:
     transport = FakeTransport()
@@ -692,6 +775,9 @@ async def test_get_context_usage_sends_control_request() -> None:
     await query.close()
 
 
+# 【補足】get_usage_info(time_range="week") が要求では "range" キーに変換して送られる
+# (Python 側の引数名とプロトコル上のキー名が異なる)ことと、応答がそのまま返ることを確認
+# する。
 @pytest.mark.asyncio
 async def test_get_usage_info_sends_control_request() -> None:
     transport = FakeTransport()
@@ -719,6 +805,9 @@ async def test_get_usage_info_sends_control_request() -> None:
     await query.close()
 
 
+# 【補足】QueryOptions の effort が initialize 要求に含まれ、initialize 応答の
+# effort_status が initial_effort_status プロパティとして(effort キーを除いた形で)参照で
+# きることを確認する。
 @pytest.mark.asyncio
 async def test_initialize_sends_effort() -> None:
     transport = FakeTransport()
@@ -772,6 +861,8 @@ async def test_initialize_sends_effort() -> None:
     await query.close()
 
 
+# 【補足】async with query as q: の形で使え、__aenter__ が自分自身を返し、ブロックを抜け
+# ると close されることを確認する。
 @pytest.mark.asyncio
 async def test_async_context_manager_closes_on_exit() -> None:
     transport = FakeTransport()
@@ -795,9 +886,14 @@ async def test_async_context_manager_closes_on_exit() -> None:
     assert query.is_closed() is True
 
 
+# 【補足】同期版 SyncQuery でも、読み切った後の next() がキュー待ちでブロックせず即
+# StopIteration になることを確認する。 object.__new__ で __init__ を呼ばずにインスタンス
+# を作り(スレッドを起動しない)、内部キューだけ手で用意している。
 def test_sync_next_after_exhaustion_raises_stop_iteration() -> None:
     """After the sync iterator is exhausted, subsequent __next__ calls must
     raise StopIteration immediately instead of blocking on queue.get()."""
+    # 同期イテレータを読み切った後の __next__ 呼び出しは、queue.get() で待たずに
+    # 直ちに StopIteration を送出しなければならない。
     from queue import Queue
 
     from qwen_code_sdk.sync_query import _STOP, SyncQuery
@@ -833,8 +929,12 @@ def test_sync_next_after_exhaustion_raises_stop_iteration() -> None:
         next(sq)
 
 
+# 【補足】fork_session=True + resume の場合、元セッションを分岐して新しいセッション
+# ID(UUID 形式)が採番されることを確認する。
 def test_fork_session_generates_new_session_id() -> None:
     """fork_session=True should produce a session ID different from resume."""
+    # fork_session=True では、resume で指定した ID とは異なるセッション ID
+    # が生成されるべき。
     from qwen_code_sdk.query import query as query_factory
 
     resume_id = VALID_UUID
@@ -852,8 +952,11 @@ def test_fork_session_generates_new_session_id() -> None:
     )
 
 
+# 【補足】fork_session=True で session_id も明示した場合は、その ID が分岐先として使われ
+# ることを確認する。
 def test_fork_session_uses_explicit_session_id() -> None:
     """fork_session=True with session_id should use the explicit ID."""
+    # fork_session=True かつ session_id 指定時は、明示した ID を使うべき。
     from qwen_code_sdk.query import query as query_factory
 
     resume_id = VALID_UUID
@@ -871,8 +974,13 @@ def test_fork_session_uses_explicit_session_id() -> None:
     assert q.get_session_id() != resume_id
 
 
+# 【補足】_session_id_locked は「SDK が決めたセッション ID を CLI からの報告で上書きさせ
+# ない」フラグ。 fork 時は CLI 側が実際の ID を確定させるため、ロックしない(False)ことを
+# 確認する。
 def test_fork_session_unlocks_session_id() -> None:
     """fork_session=True should not lock the session ID, allowing CLI to correct it."""
+    # fork_session=True ではセッション ID をロックせず、CLI 側が正しい ID
+    # に訂正できるようにするべき。
     transport = FakeTransport()
     query = Query(
         transport=transport,  # type: ignore[arg-type]
@@ -884,8 +992,11 @@ def test_fork_session_unlocks_session_id() -> None:
     assert query._session_id_locked is False
 
 
+# 【補足】fork を伴わない resume では、再開するセッション ID が確定しているのでロックさ
+# れる(True)ことを確認する。
 def test_resume_locks_session_id() -> None:
     """resume without fork_session should lock the session ID."""
+    # fork_session なしの resume ではセッション ID をロックするべき。
     transport = FakeTransport()
     query = Query(
         transport=transport,  # type: ignore[arg-type]

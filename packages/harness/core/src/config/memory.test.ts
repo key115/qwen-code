@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: config/memory.ts の flattenMemory() のテスト。
+// 「メモリ」とは AGENTS.md などから読み込んだ、システムプロンプトに埋め込む指示文のこと。
+// 階層（global=ユーザー全体 / plugin=プラグイン提供 / project=プロジェクト）ごとの内容を、
+// `--- Global ---` などの見出し付きで 1 つの文字列に連結する。空の階層は省略される。
+
 import { describe, it, expect } from 'vitest';
 import { flattenMemory } from './memory.js';
 
@@ -12,6 +17,8 @@ describe('memory', () => {
   describe('flattenMemory', () => {
     it('should return empty string for null or undefined', () => {
       expect(flattenMemory(undefined)).toBe('');
+      // 【補足】型上は null を渡せないため `as unknown as undefined` で型チェックをすり抜け、
+      // 実行時に null が来ても落ちないことを確認している。
       expect(flattenMemory(null as unknown as undefined)).toBe('');
     });
 
@@ -56,6 +63,7 @@ project content`,
       expect(result).not.toContain('--- Plugin ---');
     });
 
+    // 【補足】連結順が Global → Plugin → Project で、各ブロックが空行 1 つで区切られることを厳密に確認する。
     it('should include headers if all levels are present', () => {
       const result = flattenMemory({
         global: 'global content',
@@ -77,6 +85,7 @@ project content`,
       );
     });
 
+    // 【補足】前後空白は除去し、空白だけの階層（ここでは plugin）は見出しごと出力しない。
     it('should trim content and ignore empty strings', () => {
       const result = flattenMemory({
         global: '  trimmed global  ',

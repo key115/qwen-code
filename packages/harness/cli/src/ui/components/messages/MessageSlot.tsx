@@ -12,6 +12,10 @@ import {
   getSpacingGap,
 } from '../../constants/messageLayout.js';
 
+// 【補足】このファイルの役割: 会話履歴の各メッセージを包み、メッセージ同士の縦の間隔（marginTop）を決める枠コンポーネント。
+// 呼び出し元: HistoryItemDisplay.tsx。間隔は constants/messageLayout.ts の getSpacingGap(前の区分, 今の区分) で計算する。
+// 各メッセージが自分で外側余白を付けると、並び方によって空行が二重になったり欠けたりするため、ここに集約している。
+
 export interface MessageSlotProps {
   /** The spacing category of this message (defaults to 'system-notice') */
   // このメッセージで用いる余白の区分。

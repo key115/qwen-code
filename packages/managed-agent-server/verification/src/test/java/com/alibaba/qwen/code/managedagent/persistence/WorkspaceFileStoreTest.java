@@ -37,6 +37,14 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verifyNoInteractions;
 
+// 【補足】このファイルの役割: WorkspaceFileStore（Web UI などからワークスペースのファイル一覧・内容を閲覧する API の裏側）の単体テスト。
+// 実際のファイル読み取りは別プロセス（WorkspaceFileProcess、CLI の files サブコマンド）に任せ、このストアは
+// 「誰が・どのワークスペース/セッションの・どのディレクトリを見てよいか」（スコープと権限）を決めて検証する。
+// scopeRevision は「一覧を取った時点のスコープ（世代・作業ディレクトリ・コンテキスト）」を表す値で、
+// read() に渡されたものと現在の値が違えば workspace_file_scope_changed で拒否する（一覧と読み取りの間の変更検出）。
+// WorkspaceFileProcess の static メソッドは Mockito の mockStatic で差し替え、実プロセスを起動せずに
+// 呼ばれた引数の検証や、I/O 中の状態変更（権限取り消し・世代変更）を再現している。
+// サブクラス WorkspaceFileMySqlIT が source() を上書きして実 MySQL で再実行する。
 class WorkspaceFileStoreTest {
     @TempDir
     Path temp;
@@ -48,11 +56,14 @@ class WorkspaceFileStoreTest {
     ManagedAgentProperties properties;
     String workspace;
 
+    // 【補足】テストごとの H2 インメモリ DB（MySQL 互換モード）。MySQL 版の結合テストで上書きされる。
     protected DataSource source() {
         return new DriverManagerDataSource("jdbc:h2:mem:files-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】スキーマ作成後、WorkspaceCreationStore で実際にワークスペースを 1 つ作り（actor が OWNER）、
+    // そのルートに src ディレクトリを用意する。SSH 経由のリモートワークスペース用サービスはモック（呼ばれないことの確認用）。
     @BeforeEach
     void setUp() throws Exception {
         var source = source();
@@ -74,15 +85,19 @@ class WorkspaceFileStoreTest {
         Files.createDirectory(Path.of(guard.fileRoot(files.scope("tenant", "actor", workspace, ".").binding()).get("root")).resolve("src"));
     }
 
+    // 【補足】ファイルプロセスが返す一覧結果（a.txt 1 件）の偽データ。
     Map<String, Object> result() {
         return Map.of("files", Map.of("protocolVersion", 1, "entries", java.util.List.of(
                 Map.of("path", "a.txt", "name", "a.txt", "kind", "file")), "truncated", false));
     }
 
+    // 【補足】ワークスペースのルート直下を一覧するヘルパー。
     WorkspaceFileStore.QueryResult query() {
         return files.query("tenant", "actor", workspace, ".", ".", "", null);
     }
 
+    // 【補足】作業ディレクトリ src・コンテキストリビジョン 7 のセッション行を挿入し、そのセッションを指す Locator を返すヘルパー。
+    // セッション経由のファイル閲覧では、セッション作成時に保存されたコンテキストを使う。
     private WorkspaceFileStore.Locator session(String id) {
         var binding = files.scope("tenant", "actor", workspace, ".").binding();
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, gmt_create, gmt_modified, workspace_id, workspace_generation,"
@@ -93,6 +108,8 @@ class WorkspaceFileStoreTest {
         return new WorkspaceFileStore.Locator(id, null, null);
     }
 
+    // 【補足】本人専用（owner_only）のセッションは他のアクターからセッション経由では見えない（session_not_found）が、
+    // 同じワークスペースへの直接アクセス権には影響しないことを検証する。
     @Test
     void personalSessionLocatorDoesNotChangeSharedWorkspaceFileAccess() {
         var locator = session("personal");
@@ -106,6 +123,10 @@ class WorkspaceFileStoreTest {
                         error -> assertThat(error.getCode()).isEqualTo("session_not_found"));
     }
 
+    // 【補足】SSH ノード上のワークスペースでは、ノードの許可リスト（Access）に載っていないアクターは
+    // ワークスペースの権限を持っていても、一覧・読み取り・アップロードすべて runtime_node_forbidden で拒否され、
+    // SSH サービスにも一切触れないことを検証する。許可されたアクターはセッション保存時のコンテキスト（src, リビジョン 7）を使う。
+    // SSH 機能を無効にすると許可済みアクターも拒否される。
     @Test
     void sessionFilesPreservePinnedContextButRequireTheSshNodeActorAllowlist() {
         var locator = session("session");
@@ -140,6 +161,8 @@ class WorkspaceFileStoreTest {
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> assertThat(error.getCode()).isEqualTo("runtime_node_forbidden"));
     }
 
+    // 【補足】セッション経由の閲覧は、保存済みのコンテキスト（cwdRelative=src）を使い、現在のワークスペース設定から
+    // 組み立て直さないことを検証する。コンテキストリビジョンが変わると scope_changed、権限が消えると session_not_found になる。
     @Test
     void sessionUsesPersistedContextAndWorkspaceAccessInsteadOfReconstructingScope() {
         var locator = session("session");
@@ -163,6 +186,8 @@ class WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】同じワークスペースの OPERATOR 権限を持つ別アクターはセッションのファイルを読めるが、
+    // セッションが DELETED になったら、ファイルプロセスを呼ぶ前に拒否されることを検証する。
     @Test
     void anotherWorkspaceOperatorCanReadSessionFilesUntilTheSessionIsDeleted() {
         var locator = session("session");
@@ -179,6 +204,8 @@ class WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】セッション専用の worktree（git worktree による作業コピー）が準備できていない場合、
+    // ファイルプロセスを呼ばずに worktree_not_ready で拒否することを検証する。
     @Test
     void unreadySessionCannotReachTheFileProcess() {
         var locator = session("session");
@@ -191,6 +218,9 @@ class WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】worktree 内を見る場合、ファイルプロセスへの要求に「セッションファイルスコープの証明」
+    // （セッション ID、実際のコンテキストのダイジェスト、worktree のリビジョン、worktree ルートのデバイス番号と inode）を含めることを検証する。
+    // ファイルプロセス側はこの同一性で、ディレクトリがすり替わっていないかを確認できる。worktree のリビジョンが変わると scope_changed。
     @Test
     void worktreeFileScopeIncludesActualContextDigestAndFrozenDirectoryIdentity() throws Exception {
         var locator = session("session");
@@ -222,6 +252,7 @@ class WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】ワークスペースファイル機能が無効の設定では、ファイル I/O の前に workspace_files_disabled で拒否することを検証する。
     @Test
     void disabledDeploymentRefusesQueryAndReadBeforeFileIo() {
         try (var process = mockStatic(WorkspaceFileProcess.class)) {
@@ -235,6 +266,8 @@ class WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】ファイルプロセスの呼び出しは DB トランザクションの外で行われること（長時間ロックを持たない）、
+    // BOM・CRLF・日本語/中国語を含むテキストを改変せずそのまま返し、同じ scopeRevision で読めることを検証する。
     @Test
     void queriesOutsideTransactionsAndReadsExactBytesAtSameScope() {
         try (var process = mockStatic(WorkspaceFileProcess.class)) {
@@ -254,6 +287,8 @@ class WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】ファイル I/O の最中に権限が取り消された場合、I/O の後に再確認して結果を返さず拒否することを検証する
+    // （I/O 前の確認だけだと、取り消し後のデータが返ってしまう）。
     @Test
     void rechecksRevokedGrantAfterIo() {
         try (var process = mockStatic(WorkspaceFileProcess.class)) {
@@ -266,6 +301,8 @@ class WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】権限の無いアクターや別テナントには存在自体を隠し（workspace_not_found）、READER 権限には workspace_forbidden を返し、
+    // いずれもファイルプロセスを呼ばないことを検証する。
     @Test
     void hidesStrangersAndRejectsReadersBeforeFileIo() {
         try (var process = mockStatic(WorkspaceFileProcess.class)) {
@@ -280,6 +317,8 @@ class WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】I/O 中にワークスペースの世代が変わったら結果を捨てて scope_changed にすること、
+    // CSI（Kubernetes のストレージ）種別はこの方式に対応しておらず、別の方法にフォールバックせず workspace_files_unsupported で拒否することを検証する。
     @Test
     void rejectsGenerationChangesDuringIoAndNeverFallsBackForCsiStorage() {
         try (var process = mockStatic(WorkspaceFileProcess.class)) {
@@ -297,6 +336,8 @@ class WorkspaceFileStoreTest {
         }
     }
 
+    // 【補足】一覧後に世代が変われば read() は拒否、ストレージに移行などのフェンス（fence_operation_id）がある間も拒否、
+    // 古い CLI が files プロトコルに対応せず別形式の応答（qwenVersion のみ）を返した場合は「CLI の更新が必要」というエラーにすることを検証する。
     @Test
     void refusesNewGenerationOrFenceAndDoesNotAcceptOldProbeAsFileProtocol() {
         try (var process = mockStatic(WorkspaceFileProcess.class)) {

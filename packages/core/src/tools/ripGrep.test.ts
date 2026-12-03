@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Grep ツールの ripgrep 版（ripGrep.ts の RipGrepTool）の単体テスト。
+// 実際の rg プロセスは起動せず、runRipgrep()（packages/core/src/utils/ripgrepUtils.ts）をモック化して
+// 「rg がこう出力したら、ツールはどう報告するか」を検証する。テスト用ファイルは一時ディレクトリに作るが、
+// それは主にパス検証・ignore ファイルの存在確認・結果パスの解決に使われる（検索結果自体はモックの出力）。
+// 主な観点:
+//   1. パラメータ検証（pattern 必須、limit、パスの存在、正規表現の検証は rg に任せる）
+//   2. 出力のパース（--json の match イベント、区切り文字形式、パス:行:内容 形式）と結果メッセージ
+//   3. 途中失敗（incomplete）を「一致なし」と誤報しないこと、切り詰め表示、テレメトリ
+//   4. 複数ワークスペースディレクトリ、.qwenignore / .agentignore 等の ignore ファイルの扱いと後段フィルター
+//   5. 説明文（getDescription）と既定の権限（ワークスペース外は 'ask'）
 import {
   describe,
   it,
@@ -31,24 +41,29 @@ import type { ToolResult } from './tools.js';
 import { ToolErrorType } from './tool-error.js';
 
 // Mock ripgrepUtils
+// ripgrepUtils をモック化する（runRipgrep の戻り値を各テストで指定する）
 vi.mock('../utils/ripgrepUtils.js', () => ({
   runRipgrep: vi.fn(),
 }));
 
+// 【補足】rg 実行の回復処理（再試行など）のテレメトリ送信をモック化し、呼ばれたかどうかだけ確認する。
 vi.mock('../telemetry/loggers.js', () => ({
   logRipgrepRuntimeRecovery: vi.fn(),
 }));
 
 // Mock child_process for ripgrep calls
+// ripgrep 呼び出し用に child_process をモック化する（万一の実プロセス起動を防ぐ）
 vi.mock('child_process', () => ({
   spawn: vi.fn(),
 }));
 
 const mockSpawn = vi.mocked(spawn);
 const rg = runRipgrep as Mock;
+// 【補足】検索が途中で失敗したときに llmContent に付く注意書き。
 const INCOMPLETE_NOTE =
   '[Search did not complete: the results above may not include all matches.]';
 
+// 【補足】llmContent が has をすべて含み、lacks をどれも含まないことを確認するヘルパー。
 function expectLlm(result: ToolResult, has: string[], lacks: string[] = []) {
   for (const s of has) expect(result.llmContent).toContain(s);
   for (const s of lacks) expect(result.llmContent).not.toContain(s);
@@ -61,6 +76,8 @@ describe('RipGrepTool', () => {
   let fileReadCache: FileReadCache;
   const abortSignal = new AbortController().signal;
   const sep = '\x1f';
+  // 【補足】sep は ASCII のユニット区切り文字（US, 0x1F）。ripGrep.ts の RIPGREP_FIELD_SEPARATOR と同じで、
+  // パスや本文に含まれうるコロンと衝突しない「パス<US>行番号<US>内容」形式の出力を模すのに使う。
 
   const mockConfig = {
     getTargetDir: () => tempRootDir,
@@ -73,11 +90,11 @@ describe('RipGrepTool', () => {
     getTruncateToolOutputLines: () => 1000,
   } as unknown as Config;
 
-  /** One match line in the separator format the tool parses. */
+  /** One match line in the separator format the tool parses. （ツールがパースする区切り文字形式での一致 1 行分） */
   const hit = (file: string, line: number, text: string) =>
     `${file}${sep}${line}${sep}${text}${EOL}`;
   const jsonLine = (event: object) => `${JSON.stringify(event)}${EOL}`;
-  /** Plain ripgrep result: not truncated, no error unless `extra` overrides. */
+  /** Plain ripgrep result: not truncated, no error unless `extra` overrides. （通常の ripgrep 結果: `extra` で上書きしない限り、切り詰めなし・エラーなし） */
   const rgReturns = (stdout: string, extra: object = {}) =>
     rg.mockResolvedValue({
       stdout,
@@ -85,13 +102,14 @@ describe('RipGrepTool', () => {
       error: undefined,
       ...extra,
     });
-  /** Result with runtime-recovery details; an `error` marks it incomplete. */
+  /** Result with runtime-recovery details; an `error` marks it incomplete. （実行時の回復処理の詳細付きの結果。`error` を渡すと「未完了（incomplete）」扱いになる） */
   const rgRecovered = (stdout: string, recovery: object, error?: Error) =>
     rg.mockResolvedValue(
       error
         ? { stdout, incomplete: true, error, recovery }
         : { stdout, incomplete: false, recovery },
     );
+  // 【補足】search はツールを build して実行するだけ、searchWith は rg の出力を指定してから実行するショートカット。
   const search = (params: RipGrepToolParams, tool = grepTool) =>
     tool.build(params).execute(abortSignal);
   const searchWith = (
@@ -104,9 +122,11 @@ describe('RipGrepTool', () => {
   };
   const write = (rel: string, content: string) =>
     fs.writeFile(path.join(tempRootDir, rel), content);
-  /** `--ignore-file` values in `rgArgs` (default: the first ripgrep call). */
+  /** `--ignore-file` values in `rgArgs` (default: the first ripgrep call). （`rgArgs` 中の `--ignore-file` の値一覧。既定は 1 回目の ripgrep 呼び出しの引数） */
   const ignoreFileArgs = (rgArgs: string[] = rg.mock.calls[0][0]) =>
     rgArgs.filter((_, i) => i > 0 && rgArgs[i - 1] === '--ignore-file');
+  // 【補足】ファイルフィルタリング設定（.gitignore / .qwenignore を尊重するか、カスタム ignore ファイル）を差し替える。
+  // multiDirTool は複数のワークスペースディレクトリを持つ Config でツールを作る。
   const setFiltering = (options: object) =>
     Object.assign(mockConfig, {
       getFileFilteringOptions: () => ({ ...options }),
@@ -125,7 +145,7 @@ describe('RipGrepTool', () => {
   const makeSecondDir = () =>
     fs.mkdtemp(path.join(os.tmpdir(), 'grep-tool-second-'));
 
-  /** Only `kept` survives filtering API_KEY hits in `dropped` then `kept`. */
+  /** Only `kept` survives filtering API_KEY hits in `dropped` then `kept`. （`dropped`、`kept` の順に API_KEY の一致を返したとき、フィルター後に `kept` だけが残ることを確認する） */
   async function expectOnlyKept(
     kept: string,
     dropped: string,
@@ -141,6 +161,8 @@ describe('RipGrepTool', () => {
     expect(result.resultFilePaths).toEqual([path.join(tempRootDir, kept)]);
   }
 
+  // 【補足】各テスト前に、モックとツール内部のキャッシュ（_resetRipGrepCachesForTest）を初期化し、
+  // 一時ディレクトリ・FileReadCache・Config の差し替えを作り直す（テスト間で状態が漏れないように）。
   beforeEach(async () => {
     vi.clearAllMocks();
     vi.mocked(logRipgrepRuntimeRecovery).mockReset();
@@ -163,6 +185,7 @@ describe('RipGrepTool', () => {
     grepTool = new RipGrepTool(mockConfig);
 
     // Create some test files and directories
+    // テスト用のファイルとディレクトリを作る
     await write('fileA.txt', 'hello world\nsecond line with world');
     await write(
       'fileB.js',
@@ -177,6 +200,7 @@ describe('RipGrepTool', () => {
     await fs.rm(tempRootDir, { recursive: true, force: true });
   });
 
+  // 【補足】パラメータ検証。正規表現の文法チェックは rg 自身に任せる（(?i) などの rg 独自の記法を JS 側で誤って弾かないため）。
   describe('validateToolParams', () => {
     it.each([
       [
@@ -229,6 +253,7 @@ describe('RipGrepTool', () => {
     it('should return error if path does not exist', () => {
       const params = { pattern: 'hello', path: 'nonexistent' };
       // Check for the core error message, as the full path might vary
+      // 完全なパスは環境で変わるので、エラーメッセージの中核部分だけを確認する
       expect(grepTool.validateToolParams(params)).toContain(
         'Path does not exist:',
       );
@@ -245,6 +270,8 @@ describe('RipGrepTool', () => {
       'should unescape shell-escaped path',
       async () => {
         // Create a directory with a space so the unescaped path exists
+        // エスケープ解除後のパスが存在するよう、空白を含むディレクトリを作る
+        // 【補足】モデルがシェル風に 'sub\ dir' と書いても、検証時に 'sub dir' へ直して params.path を書き換える。
         const dirWithSpace = path.join(tempRootDir, 'sub dir');
         await fs.mkdir(dirWithSpace);
         const params: RipGrepToolParams = {
@@ -257,6 +284,7 @@ describe('RipGrepTool', () => {
     );
   });
 
+  // 【補足】検索実行。rg の出力（モック）をどうパースし、どんなメッセージ・表示・結果パスにするかを検証する。
   describe('execute', () => {
     it('should find matches for a simple pattern in all files', async () => {
       const result = await searchWith(
@@ -277,6 +305,7 @@ describe('RipGrepTool', () => {
         path.join(tempRootDir, 'sub/fileC.txt'),
       ]);
 
+      // 【補足】一致したファイルは FileReadCache に「部分的に読んだ（lastReadWasFull=false）」として記録される。
       for (const rel of ['fileA.txt', 'sub/fileC.txt']) {
         const read = fileReadCache.check(
           await fs.stat(path.join(tempRootDir, rel)),
@@ -289,6 +318,7 @@ describe('RipGrepTool', () => {
       }
     });
 
+    // 【補足】--json 出力で match イベントが無く summary だけなら「一致なし」。
     it('should treat summary-only JSON output as no matches', async () => {
       const result = await searchWith(
         jsonLine({ type: 'summary', data: { stats: { matches: 0 } } }),
@@ -320,6 +350,7 @@ describe('RipGrepTool', () => {
       ]);
     });
 
+    // 【補足】UTF-8 で表せないパスは rg が path.bytes（base64）で出力するので、それをデコードできること。
     it('parses JSON match events with byte-encoded paths', async () => {
       const bytePath = 'src/byte-path.ts';
       const bytes = Buffer.from(bytePath, 'utf8').toString('base64');
@@ -356,6 +387,8 @@ describe('RipGrepTool', () => {
       ]);
     });
 
+    // 【補足】出力バッファ超過などで rg が途中終了した場合、表示に「(incomplete)」、llmContent に注意書きを付ける。
+    // ただし表示上の切り詰め（lines truncated）とは区別する。
     it('surfaces incomplete ripgrep execution without reporting display truncation', async () => {
       rgRecovered(
         hit('fileA.txt', 1, 'hello world'),
@@ -373,6 +406,7 @@ describe('RipGrepTool', () => {
       expectLlm(result, [INCOMPLETE_NOTE], ['lines truncated']);
     });
 
+    // 【補足】テレメトリは「再試行が発生した」か「失敗した」ときだけ送り、問題のない検索では送らない。
     it('logs runtime recovery telemetry after a successful EAGAIN retry', async () => {
       rgRecovered(hit('fileA.txt', 1, 'hello world'), {
         selectionMode: 'builtin',
@@ -430,6 +464,7 @@ describe('RipGrepTool', () => {
       );
     });
 
+    // 【補足】途中で切れた JSON しか得られなかった場合も「一致なし」とは言わず、一致なしと扱わないよう明示する。
     it('does not report incomplete unparseable output as no matches', async () => {
       rgRecovered(
         '{"type":"match"',
@@ -471,6 +506,7 @@ describe('RipGrepTool', () => {
       expectLlm(result, ['line truncated', INCOMPLETE_NOTE]);
     });
 
+    // 【補足】rg が絶対パスで報告した場合（POSIX でも Windows 形式でも）はそのまま結果パスにする。
     it('should preserve absolute result paths reported by ripgrep', async () => {
       const absoluteMatchPath = path.join(
         tempRootDir,
@@ -495,6 +531,7 @@ describe('RipGrepTool', () => {
       expect(result.resultFilePaths).toEqual([absoluteMatchPath]);
     });
 
+    // 【補足】文字数上限で途中までしか表示されなかった行や、表示されなかった行のファイルも resultFilePaths には含める。
     it('includes result paths for partially rendered long file paths', async () => {
       Object.assign(mockConfig, { getTruncateToolOutputThreshold: () => 30 });
       const longPath = 'packages/core/src/skills/very-long-named-file.ts';
@@ -529,6 +566,7 @@ describe('RipGrepTool', () => {
 
     it('should find matches in a specific path', async () => {
       // Searching in 'sub' returns only matches from that directory.
+      // 'sub' を検索すると、そのディレクトリ内の一致だけが返る。
       const result = await searchWith(
         `fileC.txt:1:another world in sub dir${EOL}`,
         { pattern: 'world', path: 'sub' },
@@ -565,6 +603,7 @@ describe('RipGrepTool', () => {
       await write('sub/another.js', 'const greeting = "hello";');
 
       // Searching for 'hello' in 'sub' with the '*.js' filter.
+      // 'sub' 内を '*.js' フィルター付きで 'hello' を検索する。
       const result = await searchWith(
         `another.js:1:const greeting = "hello";${EOL}`,
         { pattern: 'hello', path: 'sub', glob: '*.js' },
@@ -576,6 +615,9 @@ describe('RipGrepTool', () => {
       expect(result.returnDisplay).toBe('Found 1 match');
     });
 
+    // 【補足】【注意: 実装との差異】テスト名は「.qwenignore を rg に渡す」だが、実際に確認しているのは
+    // 空出力時の「一致なし」メッセージだけで、--ignore-file 引数は検証していない（引数の検証は後半の
+    // multi-directory workspace の各テストで行っている）。
     it('should pass .qwenignore to ripgrep when respected', async () => {
       await write('.qwenignore', 'ignored.txt\n');
 
@@ -601,12 +643,14 @@ describe('RipGrepTool', () => {
       expect(result.returnDisplay).toBe('Found 1 match');
     });
 
+    // 【補足】【注意: 実装との差異】アサーションが無く、例外なく実行できることしか確認していない。
     it('should disable gitignore when configured', async () => {
       setFiltering({ respectGitIgnore: false, respectQwenIgnore: true });
 
       await searchWith('', { pattern: 'ignored' });
     });
 
+    // 【補足】30,000 文字の一致行は上限（25,000）で切り詰め、「[N lines truncated] ...」を付ける。
     it('should truncate llm content when exceeding maximum length', async () => {
       const longMatch = 'fileA.txt:1:' + 'a'.repeat(30_000);
 
@@ -620,6 +664,10 @@ describe('RipGrepTool', () => {
     it('declares its raw size unknown once it bounds its own output', async () => {
       // The scheduler measures an undeclared producer body itself. A bounded
       // render must not be offered as its own pre-reduction size (#13652 R2-5).
+      // スケジューラーは、サイズを申告しない出力元の本文を自分で計測する。上限付きで描画した結果を、
+      // 縮小前の元サイズとして申告してはならない（#13652 R2-5）。
+      // 【補足】切り詰めなし → rawOutputSize は undefined（スケジューラーが計測）、
+      // 切り詰めあり → rawOutputSize は null（元サイズ不明）で truncatedByProducer=true（自前で切り詰め済み）。
       const whole = await searchWith(`fileA.txt:1:keep me${EOL}`, {
         pattern: 'keep',
       });
@@ -642,6 +690,8 @@ describe('RipGrepTool', () => {
       expect(result.returnDisplay).toBe('No matches found');
     });
 
+    // 【補足】rg が正規表現の文法エラーを返したら「一致なし」ではなく GREP_EXECUTION_ERROR として報告する。
+    // runRipgrep の第 3 引数 true は「同梱の rg を使う」（getUseBuiltinRipgrep）設定。
     it.each(['[[', '(?=hello)'])(
       'should report ripgrep syntax errors for %s instead of no matches',
       async (pattern) => {
@@ -666,6 +716,7 @@ describe('RipGrepTool', () => {
 
     it('should handle regex special characters correctly', async () => {
       // 'foo.*bar' matches 'const foo = "bar";'
+      // 'foo.*bar' は 'const foo = "bar";' に一致する
       const result = await searchWith(`fileB.js:1:const foo = "bar";${EOL}`, {
         pattern: 'foo.*bar',
       });
@@ -675,6 +726,7 @@ describe('RipGrepTool', () => {
       ]);
     });
 
+    // 【補足】既定で大文字小文字を区別しない（rg に --ignore-case を渡す）。名前の「JS fallback」は旧実装の名残と思われる【推測】。
     it('should be case-insensitive by default (JS fallback)', async () => {
       const result = await searchWith(
         `fileA.txt:1:hello world${EOL}fileB.js:2:function baz() { return "hello"; }${EOL}`,
@@ -688,7 +740,7 @@ describe('RipGrepTool', () => {
     });
 
     it('should throw an error if params are invalid', async () => {
-      const params = { path: '.' } as unknown as RipGrepToolParams; // Invalid: pattern missing
+      const params = { path: '.' } as unknown as RipGrepToolParams; // Invalid: pattern missing （不正: pattern が無い）
       expect(() => grepTool.build(params)).toThrow(
         /params must have required property 'pattern'/,
       );
@@ -707,6 +759,7 @@ describe('RipGrepTool', () => {
       expect(result.returnDisplay).toBe('Found 2 matches');
     });
 
+    // 【補足】rg が見つからない場合は例外を投げるのではなく、エラー付きの ToolResult を返す（テスト名の throw は比喩的な表現）。
     it('should throw an error if ripgrep is not available', async () => {
       rgReturns('', { error: new Error('ripgrep binary not found.') });
 
@@ -741,6 +794,10 @@ describe('RipGrepTool', () => {
     });
   });
 
+  // 【補足】複数のワークスペースディレクトリと、ignore ファイルの扱い。
+  // 重要な設計: rg には --ignore-file で ignore ファイルを渡すが、rg は複数の ignore ファイルにまたがる否定パターン（!）を
+  // 期待どおりに扱えない場合がある。そのため rg の出力後に QwenIgnoreParser で .qwenignore を再適用する「後段フィルター」があり、
+  // 他のファイルの否定パターンで .qwenignore の除外が解除されないようにしている。
   describe('multi-directory workspace', () => {
     it('should search across all workspace directories when no path is specified', async () => {
       const secondDir = await makeSecondDir();
@@ -763,6 +820,7 @@ describe('RipGrepTool', () => {
       ]);
 
       // Verify both paths were passed to runRipgrep
+      // 両方のパスが runRipgrep に渡されたことを確認する
       expect(runRipgrep).toHaveBeenCalledWith(
         expect.arrayContaining([
           '--json',
@@ -800,6 +858,7 @@ describe('RipGrepTool', () => {
       await searchWith('', { pattern: 'test' }, multiDirTool(secondDir));
 
       // Verify both .qwenignore files were passed
+      // 両方の .qwenignore ファイルが渡されたことを確認する
       const ignoreFiles = ignoreFileArgs();
       expect(ignoreFiles).toContain(path.join(tempRootDir, '.qwenignore'));
       expect(ignoreFiles).toContain(path.join(secondDir, '.qwenignore'));
@@ -818,6 +877,8 @@ describe('RipGrepTool', () => {
       expect(ignoreFiles).toContain(path.join(tempRootDir, '.aiignore'));
     });
 
+    // 【補足】.agentignore などの .qwen 以外の ignore ファイルは加工せずそのまま rg に渡す（ファイル内の否定パターンを保つため）。
+    // 順序は .agentignore が先、.qwenignore が後（rg は後のファイルを優先するので、.qwenignore が最終的に勝つ）。
     it('should pass non-qwen ignore files unchanged so ripgrep preserves negations', async () => {
       const qwenIgnorePath = path.join(tempRootDir, '.qwenignore');
       const agentIgnorePath = path.join(tempRootDir, '.agentignore');
@@ -850,6 +911,7 @@ describe('RipGrepTool', () => {
       await expectOnlyKept('allowed.env', 'blocked.env');
     });
 
+    // 【補足】.agentignore の「!*.env」で、.qwenignore が除外した *.env が結果に出てしまわないこと（後段フィルターが除去する）。
     it('should not let a custom ignore negation expose .qwenignore matches in grep output', async () => {
       const qwenIgnorePath = path.join(tempRootDir, '.qwenignore');
       const agentIgnorePath = path.join(tempRootDir, '.agentignore');
@@ -866,6 +928,7 @@ describe('RipGrepTool', () => {
       expect(ignoreFileArgs()).toEqual([agentIgnorePath, qwenIgnorePath]);
     });
 
+    // 【補足】別ワークスペースの .qwenignore の否定パターンで、こちらのワークスペースの除外が解除されないこと。
     it('should post-filter matches ignored by another workspace .qwenignore', async () => {
       const secondDir = await makeSecondDir();
       await write('.qwenignore', '*.env\n');
@@ -918,6 +981,7 @@ describe('RipGrepTool', () => {
       expect(ignoreFiles).not.toContain(path.join(tempRootDir, '.agentignore'));
     });
 
+    // 【補足】サブディレクトリを検索しても、カスタム ignore ファイルはワークスペースルート基準で探す。
     it('should resolve ignore files from the workspace root for subdirectory searches', async () => {
       await write('.cursorignore', 'cursor-secret.txt\n');
       await write('sub/.cursorignore', 'sub-secret.txt\n');
@@ -932,6 +996,9 @@ describe('RipGrepTool', () => {
       );
     });
 
+    // 【補足】ワークスペース外の相対パスを検索する場合、そこにある ignore ファイルは読み込まない。
+    // 内部メソッド performRipgrepSearch を直接呼ぶため、型をキャストして公開メソッドのように扱っている。
+    // process.chdir でカレントディレクトリを変えるので、finally で必ず元に戻す。
     it('should not load ignore files from relative external search paths', async () => {
       const testCwd = await fs.mkdtemp(
         path.join(os.tmpdir(), 'grep-tool-cwd-'),
@@ -972,6 +1039,7 @@ describe('RipGrepTool', () => {
       }
     });
 
+    // 【補足】同じファイルの一致が 3 行あっても、相対パスの解決（existsSync での存在確認）は 1 回だけ（キャッシュされる）。
     it('should cache resolved relative result paths across filtering and result metadata', async () => {
       const existsSyncSpy = vi.spyOn(fsSync, 'existsSync');
       const repeatedLine = hit('fileA.txt', 1, 'hello world');
@@ -988,6 +1056,8 @@ describe('RipGrepTool', () => {
     it('should deduplicate matches from overlapping workspace directories', async () => {
       // Guards the dedup fix: with overlapping search paths (e.g. /parent and
       // /parent/sub) ripgrep may report the same file:line once per root.
+      // 重複除去の修正を守るテスト: 検索パスが重なっている場合（例: /parent と /parent/sub）、
+      // ripgrep は同じ ファイル:行 をルートごとに 1 回ずつ報告することがある。
       const subDir = path.join(tempRootDir, 'sub');
       const dupLine = hit(path.join(subDir, 'fileC.txt'), 1, 'hello world');
 
@@ -998,10 +1068,12 @@ describe('RipGrepTool', () => {
       );
 
       // Despite two identical lines in the raw output, only 1 match should be reported.
+      // 生の出力に同一の行が 2 つあっても、報告される一致は 1 件であるべき。
       expect(result.llmContent).toContain('Found 1 match');
     });
   });
 
+  // 【補足】中断済みのシグナルでも、例外で落ちずに何らかの結果を返すことだけを確認している。
   describe('abort signal handling', () => {
     it('should handle AbortSignal during search', async () => {
       const controller = new AbortController();
@@ -1017,6 +1089,7 @@ describe('RipGrepTool', () => {
   describe('error handling and edge cases', () => {
     it('should handle workspace boundary violations', async () => {
       // External paths are allowed; permission is deferred to getDefaultPermission()
+      // ワークスペース外のパスも許可される。可否の判断は getDefaultPermission() に委ねる（'ask' でユーザーに確認）
       const invocation = grepTool.build({
         pattern: 'test',
         path: '../outside',
@@ -1069,6 +1142,8 @@ describe('RipGrepTool', () => {
 
   // The ripgrep mock returns what a real run would, so these check how the
   // tool reports matches rather than rg's own regex and glob handling.
+  // ripgrep のモックは実際の実行と同じ出力を返すので、以下のテストは rg 自体の正規表現や glob の処理ではなく、
+  // ツールが一致をどう報告するかを確認している。
   describe('regex pattern validation', () => {
     it.each([
       ['(?i)hello', 'hello'],
@@ -1158,11 +1233,13 @@ describe('RipGrepTool', () => {
     });
   });
 
+  // 【補足】UI に表示する呼び出しの説明文。プロジェクト外のパスは相対化せず、ホームを ~ に置き換えた絶対パスで出す。
   describe('getDescription', () => {
     const appDir = path.join('src', 'app');
     const outside = path.resolve(os.tmpdir());
 
     // Rows: title, params, description. Rows naming `appDir` need it to exist.
+    // 各行: テスト名、パラメータ、期待する説明文。`appDir` を指定する行は、そのディレクトリが存在する必要がある。
     it.each([
       [
         'should generate correct description with pattern only',
@@ -1202,6 +1279,7 @@ describe('RipGrepTool', () => {
     });
   });
 
+  // 【補足】既定の権限: ワークスペース内なら 'allow'（確認なしで実行）、外なら 'ask'（ユーザーに確認）。
   describe('getDefaultPermission', () => {
     it.each([
       [

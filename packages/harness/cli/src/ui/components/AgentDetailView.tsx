@@ -19,8 +19,18 @@ import {
   createAgentExecutionFields,
 } from './agentDetailFields.js';
 
+// 【補足】このファイルの役割: CLI 版のエージェント詳細画面。表示・編集処理そのものは
+// 共通の AgentDetailEditor に任せ、ここでは「どの設定項目を並べるか（fields）」だけを決める。
+// DialogManager.tsx などから開かれる。
+
 export type AgentDetailViewProps = AgentDetailPageProps;
 
+// 【補足】CLI で編集できる項目一覧を組み立てる。
+// 有効/無効、モデル、LLM のサンプリングパラメータ（temperature: ランダム性、topP/topK: 候補の絞り込み、
+// maxOutputTokens: 1 回の応答の最大トークン数）、実行系の項目（最大ターン数など）の順。
+// path は definition 内の書き込み先で、例えば temperature は
+// definition.modelConfig.generateContentConfig.temperature に保存される。
+// value: undefined の「default」を選ぶと上書きを解除してモデル既定値に戻す。
 function buildCliAgentDetailFields(
   modelOptions: Array<{ label: string; value: unknown }>,
 ): AgentDetailField[] {
@@ -99,6 +109,9 @@ export function AgentDetailView(
     props.config,
     0,
   );
+  // 【補足】モデル選択肢は「inherit（親エージェントと同じモデルを使う）」＋有効な登録モデル。
+  // プラグイン提供のエージェントはプラグイン側が定義を管理するため、編集項目を出さない（空配列）。
+  // useMemo で、source やモデル一覧が変わった時だけ項目を作り直す。
   const fields = useMemo(() => {
     if (props.source === 'plugin') return [];
     return buildCliAgentDetailFields([

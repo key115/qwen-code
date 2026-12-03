@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: ./permission-card-controller.ts の PermissionCardController のテスト。
+// ツール実行の権限確認（「このコマンドを実行してよいか？」）を DingTalk のインタラクティブカードで提示し、
+// 利用者のカード操作（コールバック）を検証してエージェントへ回答を返す流れを確認する。
+// 主な検証点:
+// - present(): 提示可能な選択肢だけをフォーム（CHECKBOX_GROUP）にして配信する。英語/中国語の文言
+// - claim(): 許可・拒否・取消の受理、二重押下の無視、権限の無い他人（foreign actor）の操作の拒否、
+//   偽造されたフォーム値の無視
+// - タイムアウト時は自動で拒否（deny）し、カードを「失効（expired）」表示に更新する
+// - 他の経路で決着した場合や実行（run）終了時のカードの終了処理、未処理の Promise 拒否を出さないこと
+// 実際の呼び出し元は ./interaction-presenter.ts（present / cancelRun）と ./DingtalkAdapter.ts（claim）。
+// 権限確認はエージェントが危険な操作を勝手に実行しないための安全装置なので、取り違えは重大な問題になる。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   ChannelPermissionRequestContext,
@@ -9,6 +20,9 @@ import {
 } from './interactive-card-client.js';
 import { PermissionCardController } from './permission-card-controller.js';
 
+// 【補足】外から resolve / reject できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+// カード配信や更新の完了タイミングをテスト側で制御し、処理途中の状態を検証するのに使う。
+// `let resolve!:` の `!` は「後で必ず代入される」と TypeScript に伝える確定代入アサーション。
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   let reject!: (reason?: unknown) => void;
@@ -19,6 +33,11 @@ function deferred<T>() {
   return { promise, reject, resolve };
 }
 
+// 【補足】権限要求の文脈（ChannelPermissionRequestContext）を作るヘルパー。本番では
+// @qwen-code/channel-base の ChannelBase が作る。
+// - includeAlways: 「このプロジェクトでは常に許可」の選択肢を含めるか
+// - respond: 利用者の回答をエージェントへ返す関数（vi.fn() で呼び出しを記録）
+// - settle(reason): ChannelBase 側で要求が決着した（別経路で回答された等）ことを onSettled の購読者へ通知する
 function createContext(requestId = 'permission-1', includeAlways = true) {
   const listeners = new Set<(reason: UserInputSettlementReason) => void>();
   const respond = vi.fn().mockResolvedValue(true);
@@ -61,6 +80,9 @@ function createContext(requestId = 'permission-1', includeAlways = true) {
   };
 }
 
+// 【補足】テスト対象のコントローラーと、DingTalk のカード API クライアントのモックを組み立てる。
+// createAndDeliver: カード作成・配信 / updateInstance: カード内容の更新（終了表示など）。
+// timeoutMs は回答待ちのタイムアウト（既定 5 分）、locale は表示言語。
 function createHarness(timeoutMs = 300_000, locale: 'en' | 'zh' = 'en') {
   const client = {
     createAndDeliver: vi.fn().mockResolvedValue(undefined),
@@ -77,6 +99,9 @@ function createHarness(timeoutMs = 300_000, locale: 'en' | 'zh' = 'en') {
   return { client, controller, onError };
 }
 
+// 【補足】カード操作のコールバック（DingTalk から届く「フォーム送信」イベント）を作る。
+// 既定は owner-1 が submit ボタンで allow_once を選んだもの。overrides で一部を差し替える。
+// hasBusinessPayload は「フォーム値などの業務データを伴うか」を表す。
 function callback(
   outTrackId: string,
   decision: unknown = 'allow_once',
@@ -92,11 +117,14 @@ function callback(
   };
 }
 
+// 【補足】配信したカードの outTrackId（カードを識別する ID）を、createAndDeliver の 1 回目の呼び出し引数から取り出す。
 function deliveredOutTrackId(client: DingtalkInteractiveCardClient): string {
   const request = vi.mocked(client.createAndDeliver).mock.calls[0]![0];
   return request.outTrackId;
 }
 
+// 【補足】claim() の結果が accepted（受理）であることを確認し、実際の処理を行う execute 関数を返す。
+// claim は同期的に受理判定だけを行い、回答の送信など非同期の処理は execute() で行う 2 段階構成になっている。
 function acceptedExecution(
   result: ReturnType<PermissionCardController['claim']>,
 ) {
@@ -108,10 +136,13 @@ function acceptedExecution(
 }
 
 describe('PermissionCardController', () => {
+  // 【補足】タイマーを偽物にするテストがあるので、各テストの開始時に本物のタイマーへ戻す。
   beforeEach(() => {
     vi.useRealTimers();
   });
 
+  // 【補足】ChannelBase が提示した選択肢（ここでは allow_always を除いた 2 つ）だけがフォームに並ぶことを確認する。
+  // outTrackId は 'qwen-permission-' で始まるランダムな ID。
   it('renders only the permission decisions advertised by ChannelBase', async () => {
     const { client, controller } = createHarness();
     const { context } = createContext('permission-once', false);
@@ -147,6 +178,8 @@ describe('PermissionCardController', () => {
     });
   });
 
+  // 【補足】locale: 'zh' のとき、カードの固定文言（タイトル・送信ボタン・フォームのラベル）が中国語になる。
+  // 中国語文字列はテストデータなので翻訳しない（'需要授权' = 「承認が必要」など）。
   it('renders permission cards in Chinese', async () => {
     const { client, controller } = createHarness(300_000, 'zh');
     const { context } = createContext('permission-zh', false);
@@ -169,6 +202,11 @@ describe('PermissionCardController', () => {
     );
   });
 
+  // 【補足】4 種類の終了状態（承認・拒否・失効・取消）それぞれで、中国語の説明文とボタン文言にカードが
+  // 更新されることを確認する。状態の作り方:
+  // - approved / denied: 該当の選択肢でコールバックを受理して実行
+  // - expired: ChannelBase 側で別経路により決着した（settle）
+  // - cancelled: 実行（run-1）が終了し、cancelRun() で未回答のカードを取り消した
   it.each([
     ['approved', 'allow_once', '已授权。', '已授权'],
     ['denied', 'deny', '已拒绝授权。', '已拒绝'],
@@ -205,6 +243,8 @@ describe('PermissionCardController', () => {
     },
   );
 
+  // 【補足】同じカードへの 2 回目の操作（二重押下や DingTalk の再送）は ignored になり、respond は 1 回だけ。
+  // 選択肢に応じてカードの表示状態（approved / denied）が変わることも確認する。
   it.each([
     ['allow_once', 'approved'],
     ['allow_always', 'approved'],
@@ -231,6 +271,8 @@ describe('PermissionCardController', () => {
     },
   );
 
+  // 【補足】カードテンプレートの「取消」アクション（isCancel: true）は、権限を拒否（deny）として扱い、
+  // カードを cancelled 表示にする。
   it('cancels and denies the permission through the template cancel action', async () => {
     const { client, controller } = createHarness();
     const { context, respond } = createContext();
@@ -254,6 +296,9 @@ describe('PermissionCardController', () => {
     });
   });
 
+  // 【補足】権限要求の所有者（owner-1）以外が操作した場合は forbidden を返す（呼び出し元が「権限がありません」
+  // と返信するため）。同じ人物からの 2 回目は ignored にして、何度も警告を返さない
+  // （＝攻撃者に繰り返し利用できる応答を与えない）。別の人物なら再び forbidden。respond は一切呼ばれない。
   it('rejects foreign actors without exposing a reusable feedback response', async () => {
     const { client, controller } = createHarness();
     const { context, respond } = createContext();
@@ -286,6 +331,7 @@ describe('PermissionCardController', () => {
     expect(respond).not.toHaveBeenCalled();
   });
 
+  // 【補足】提示していない選択肢・複数選択・未知のフォーム項目は、偽造された送信とみなして無視する。
   it.each([
     ['unknown decision', 'not-advertised', {}],
     ['multiple decisions', ['allow_once', 'deny'], {}],
@@ -306,6 +352,8 @@ describe('PermissionCardController', () => {
     expect(respond).not.toHaveBeenCalled();
   });
 
+  // 【補足】カード配信に失敗したら unsupported を返し、呼び出し元にテキストでの確認など別の方法へ
+  // フォールバックさせる。要求自体は決着させない（respond を呼ばない）。
   it('returns unsupported without settling when card delivery fails', async () => {
     const { client, controller } = createHarness();
     vi.mocked(client.createAndDeliver).mockRejectedValue(
@@ -321,6 +369,7 @@ describe('PermissionCardController', () => {
     expect(client.updateInstance).not.toHaveBeenCalled();
   });
 
+  // 【補足】回答が無いままタイムアウトしたら、安全側に倒して自動で拒否（deny）し、カードを expired にする。
   it('expires and denies a timed-out permission', async () => {
     vi.useFakeTimers();
     const { client, controller } = createHarness(1_000);
@@ -337,6 +386,8 @@ describe('PermissionCardController', () => {
     );
   });
 
+  // 【補足】タイムアウト時の拒否（respond('deny')）は、カード更新（updateInstance）の完了を待たずに同期的に
+  // 確定させる。カード更新が遅れている間に利用者の操作が割り込んでも、二重に決着しないようにするため。
   it('claims the timeout denial before terminal card projection settles', async () => {
     vi.useFakeTimers();
     const projection = deferred<void>();
@@ -353,6 +404,8 @@ describe('PermissionCardController', () => {
     await vi.runAllTimersAsync();
   });
 
+  // 【補足】ChannelBase 側で要求が別経路で決着した（resolved_outside_presenter）場合、カードを expired にし、
+  // その後のカード操作は無視する。respond は呼ばない（既に決着済みなので）。
   it('terminalizes when ChannelBase settles the request elsewhere', async () => {
     const { client, controller } = createHarness();
     const { context, respond, settle } = createContext();
@@ -374,6 +427,8 @@ describe('PermissionCardController', () => {
     });
   });
 
+  // 【補足】カード配信の途中（createAndDeliver が完了する前）に要求が決着した場合、配信完了後に
+  // 回答待ち状態へ戻してはならず、すぐに expired 表示へ更新する。
   it('does not reactivate a request settled during delivery', async () => {
     const delivery = deferred<void>();
     const { client, controller } = createHarness();
@@ -396,6 +451,8 @@ describe('PermissionCardController', () => {
     );
   });
 
+  // 【補足】実行（run）が終了したら、その実行に属する未回答の権限カードをすべて cancelled にする。
+  // 実行が終わっているので回答を返す先が無く、respond は呼ばない。
   it('cancels every pending permission owned by a terminal run', async () => {
     const { client, controller } = createHarness();
     const first = createContext('permission-1');
@@ -422,6 +479,8 @@ describe('PermissionCardController', () => {
     expect(first.respond).not.toHaveBeenCalled();
     expect(second.respond).not.toHaveBeenCalled();
   });
+  // 【補足】DingTalk の CHECKBOX_GROUP は値を配列（['allow_once']）や { value: ... } の形で送ってくることがあるので、
+  // どちらの形でも 1 つの選択として受理することを確認する。
   it('accepts checkbox-shaped decision submissions', async () => {
     const { client, controller } = createHarness();
     const { context, respond } = createContext();
@@ -449,6 +508,8 @@ describe('PermissionCardController', () => {
     expect(second.respond).toHaveBeenCalledWith('allow_once');
   });
 
+  // 【補足】業務データを伴わない（hasBusinessPayload: false）cancel アクションだけのコールバックは、
+  // 利用者の明示的な操作ではない【推測】ので無視する。
   it('ignores a payload-less callback that only carries the cancel action', async () => {
     const { client, controller } = createHarness();
     const { context, respond } = createContext();
@@ -468,6 +529,7 @@ describe('PermissionCardController', () => {
     expect(respond).not.toHaveBeenCalled();
   });
 
+  // 【補足】テンプレートによっては送信ボタンの actionId が 'submit' ではなく requestId になるため、それも受理する。
   it('accepts a submit delivered with the requestId action id', async () => {
     const { client, controller } = createHarness();
     const { context, respond } = createContext();
@@ -484,6 +546,7 @@ describe('PermissionCardController', () => {
     expect(respond).toHaveBeenCalledWith('allow_once');
   });
 
+  // 【補足】actionId が 'cancel' でなくても、テンプレート組み込みの取消フラグ（isCancel: true）だけで拒否として扱う。
   it('denies through the template built-in cancel flag alone', async () => {
     const { client, controller } = createHarness();
     const { context, respond } = createContext();
@@ -509,6 +572,9 @@ describe('PermissionCardController', () => {
     );
   });
 
+  // 【補足】タイムアウト時の拒否で respond が reject（ブリッジがオフライン等）しても、未処理の Promise 拒否
+  // （unhandledRejection。Node.js ではプロセス異常終了の原因になり得る）を出さず、onError に報告するだけにする。
+  // process.on('unhandledRejection') で拒否を記録し、空であることを確認している。
   it('keeps a rejecting timeout denial off the unhandled rejection queue', async () => {
     const rejections: string[] = [];
     const onUnhandled = (reason: unknown) =>

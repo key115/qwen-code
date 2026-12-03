@@ -2,10 +2,24 @@
 //!
 //! `cua-driver dump-docs` の動作を参照実装と照合する。
 
+// 【補足】このファイルの役割:
+// Windows 版 cua-driver の CLI サブコマンド `dump-docs`（CLI とツール（MCP）の説明を JSON でまとめて出力する） について、出力形式と終了コードが
+// 参照実装である macOS 版（Swift 製）と一致するかを確かめる互換性（parity）チェック。
+// デーモンへのパイプ通信ではなく、ビルド済みの qwen-cua-driver.exe を子プロセスとして起動し、
+// 標準出力・標準エラー・終了コードを assert! で検証する。
+// 前提: 先に debug ビルド（cargo build）で rust/target/debug/qwen-cua-driver.exe を作っておく。
+// 実行方法: cargo run -p platform-windows --example <このファイル名（拡張子なし）>
+// cargo test ではビルドされるだけで実行されない。CLI 本体は crates/cua-driver/src/ にある。
+// ドキュメント生成などの外部ツールがこの JSON を読む想定【推測】。--type で出力範囲、--pretty で整形を選ぶ。
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
 fn main() {
+    // 【補足】テスト対象の実行ファイルのパスを組み立てる。
+    // `env!("CARGO_MANIFEST_DIR")` はコンパイル時に埋め込まれる、このクレート（crates/platform-windows）の場所。
+    // parent() を 2 回たどって rust/ に上がり、target/debug/qwen-cua-driver.exe を指す（release ビルドだけでは存在しない）。
+    // 以降の `Command::new(&exe).arg(..).output()` は Java の ProcessBuilder 相当で、子プロセスを起動して終了まで待ち、
+    // 終了コード・標準出力・標準エラーをまとめて受け取る。
     let exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -85,5 +99,9 @@ fn main() {
     println!("\n✅ PASS: dump-docs --type cli/mcp/all + --pretty all work");
 }
 
+// 【補足】Windows 以外でビルドしたときの空の main。
+// examples はワークスペースのビルドで全 OS 向けにコンパイルされるため、名前付きパイプや Win32 API に
+// 依存する本体は `#[cfg(target_os = "windows")]`（条件付きコンパイル。Java にはない仕組み）で
+// Windows 限定にし、他の OS では何もしない main を用意してビルドエラーを防ぐ。
 #[cfg(not(target_os = "windows"))]
 fn main() {}

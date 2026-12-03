@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: サイドバーの「Activity（アクティビティ）ビュー」の E2E テスト。
+// Activity ビューは複数ワークスペースのセッションを横断して「対応が必要なもの」
+// （ユーザー入力待ち・失敗・承認待ち・未読の完了結果・実行中など）を優先度順に並べる画面。
+// 検証している主な観点:
+// - 通常のセッション行と同じ見た目・寸法・選択表示を再利用しているか（レイアウトの一致）
+// - 優先度の並び順、プレビュー（アシスタント発言のみで思考テキストは出さない）、ワークスペースごとの識別
+// - 未読状態はメモリ上だけで管理しサーバーへ書き込まないこと、リロードで消えること
+// - ピン留め/スケジュール済みの絞り込み、セクションの折りたたみ、一括アーカイブと取り消し（Undo）
+// - 一部ワークスペースの取得失敗時の部分表示と再試行、表示件数の上限（10 行ずつ）
+// - 中国語 UI・ダークテーマでの表示崩れが無いこと
+// デーモンは ./utils/mockDaemon.ts のモックを使い、さらに page.route() で一部の REST API を
+// このファイル独自の応答に差し替えている（activityFixture() 参照）。
 import {
   expect,
   test,
@@ -15,10 +27,15 @@ import {
 } from './utils/mockDaemon';
 import { completeReplay } from './visuals/harness';
 
+// 【補足】テストで使う 2 つのワークスペース（作業ディレクトリ = cwd）。同じ sessionId が別ワークスペースに
+// 存在するケースを作り、行がワークスペース単位で区別されることを検証するために 2 つ用意している。
 const primary = '/tmp/activity-primary';
 const secondary = '/tmp/activity-secondary';
 type ActivitySession = DaemonSessionSummary;
 
+// 【補足】Activity ビュー内の 1 行を [cwd, sessionId] の組で特定するロケーター。
+// data-activity-key 属性には JSON 配列文字列（例: ["/tmp/activity-primary","unread-result"]）が入っているため、
+// CSS 属性セレクターの値として埋め込めるよう JSON.stringify を 2 回かけて引用符をエスケープしている。
 function row(page: Page, sessionId: string, cwd = primary) {
   return page
     .locator('[data-web-shell-activity]')
@@ -27,11 +44,24 @@ function row(page: Page, sessionId: string, cwd = primary) {
     );
 }
 
+// 【補足】行にマウスを乗せると現れる「More actions（…）」ボタンを押し、行のコンテキストメニューを開く。
 async function openMoreMenu(row: Locator) {
   await row.hover();
   await row.getByRole('button', { name: 'More actions', exact: true }).click();
 }
 
+// 【補足】各テストの共通準備（フィクスチャ）。次の手順でテスト用の状態を作る:
+// 1. 状態の異なるセッション群（入力待ち・承認待ち・失敗・未読・実行中・ピン留め・スケジュール実行・
+//    子セッション・アーカイブ済み・古いもの・別ワークスペースの同名セッション）を用意する。
+// 2. モックデーモンを組み込み、セッション一覧・ライブ状態・ピン留め・プレビュー（transcript）・
+//    アーカイブ/復元の各 API を page.route() でこのファイル用の応答に差し替える。
+//    送られたリクエストは配列に記録し、テスト側で「何が書き込まれたか」を検証できるようにする。
+// 3. 一部セッションを「実行中」にした状態で Activity ビューを開き、実行中表示を確認したあと
+//    実行完了に切り替える。アプリは「実行中→完了」の変化を観測したセッションだけを
+//    「未読の完了結果（completed unread）」として扱うため、この手順で未読状態を作り出している。
+// 4. ビューを閉じ、記録用配列を返す。
+// options: language/theme（UI 言語とテーマ）、unavailableCwd（取得を 503 で失敗させるワークスペース）、
+// extraRows（追加の未読セッション数）、noPreview（プレビュー本文を空にする）。
 async function activityFixture(
   page: Page,
   testInfo: TestInfo,
@@ -43,6 +73,7 @@ async function activityFixture(
     noPreview?: boolean;
   } = {},
 ) {
+  // 【補足】stamp(n) は「n 分前」の ISO 時刻文字列、make() はセッション要約データの生成ヘルパー。
   const now = Date.now();
   const stamp = (minutes: number) =>
     new Date(now - minutes * 60_000).toISOString();
@@ -83,6 +114,8 @@ async function activityFixture(
       make(`extra-result-${index}`, 20 + index),
     ),
   ];
+  // 【補足】未読の完了結果にしたいセッション群。いったん hasActivePrompt=true（実行中）にしておき、
+  // 後で false に戻すことで「完了した」とアプリに観測させる（上記手順 3）。
   const completed = sessions.filter(
     (session) =>
       ['unread-result', 'pinned-result', 'old-unread-result'].includes(
@@ -95,6 +128,8 @@ async function activityFixture(
     sessionId: 'current-chat',
     displayName: 'current-chat',
     sessions,
+    // 【補足】デーモンが対応する機能（feature フラグ）とワークスペース一覧。ライブ状態のポーリング間隔を
+    // 250ms に短縮し、テスト中の状態変化（実行中→完了）を素早く画面に反映させる。
     capabilities: {
       sessionLiveStatePollIntervalMs: 250,
       features: [
@@ -124,7 +159,10 @@ async function activityFixture(
   const unavailable = new Set<string>(
     options.unavailableCwd ? [options.unavailableCwd] : [],
   );
+  // 【補足】カタログのリビジョン番号。セッションの状態を変えたら増やし、アプリに「一覧が変わった」と伝える。
   let revision = 1;
+  // 【補足】ワークスペースごとのセッション一覧 API。unavailable に含まれる cwd は 503 を返して取得失敗を再現する。
+  // クエリ archiveState=archived / group=pinned でアーカイブ済み・ピン留めのみの絞り込みも模倣する。
   await page.route(/\/workspaces?\/[^/]+\/sessions(?:\?|$)/, async (route) => {
     const url = new URL(route.request().url());
     const cwd = decodeURIComponent(url.pathname.split('/')[2]!);
@@ -149,6 +187,7 @@ async function activityFixture(
       },
     });
   });
+  // 【補足】ライブ状態 API（実行中かどうか等をポーリングで取得）。アーカイブ済みを除いたセッションを返す。
   await page.route(
     /\/workspaces\/[^/]+\/sessions\/live-state(?:\?|$)/,
     async (route) => {
@@ -169,6 +208,9 @@ async function activityFixture(
   await page.route(/\/workspace\/models$/, (route) =>
     route.fulfill({ json: { models: [] } }),
   );
+  // 【補足】ピン留め（organization）書き込み API。リクエストを記録し、{ isPinned } だけの正しい書き込みなら
+  // セッションを更新して成功を返す。想定外の書き込み（グループ変更など）は 500 にしてテストで気付けるようにする。
+  // パスはワークスペース付き（/workspaces/<cwd>/session/<id>/...）と旧形式（/session/<id>/...）の両方に対応。
   await page.route(
     /\/(?:workspaces\/[^/]+\/)?session\/[^/]+\/organization$/,
     async (route) => {
@@ -213,6 +255,8 @@ async function activityFixture(
       }
     },
   );
+  // 【補足】行のプレビュー用に会話履歴（transcript）の末尾を取得する API。思考テキスト（thought）と
+  // アシスタント発言を返し、プレビューにはアシスタント発言だけが出ることを後で検証する。
   await page.route(
     /\/workspaces\/[^/]+\/session\/[^/]+\/transcript(?:\?|$)/,
     async (route) => {
@@ -234,6 +278,8 @@ async function activityFixture(
       });
     },
   );
+  // 【補足】一括アーカイブ/復元 API。archiveFailures に入っている ID はアーカイブ失敗として errors に返す。
+  // アーカイブすると実行中フラグも落とす（実行中のセッションは停止してからアーカイブされる仕様の模倣）。
   await page.route(
     /\/workspaces\/[^/]+\/sessions\/(archive|unarchive)$/,
     async (route) => {
@@ -273,6 +319,7 @@ async function activityFixture(
   await page.goto(
     `/session/current-chat?language=${options.language ?? 'en'}&theme=${options.theme ?? 'light'}`,
   );
+  // 【補足】ここから手順 3: Activity ビューを開いて「実行中」表示を確認 → 完了に切り替え → 未読表示を確認。
   await completeReplay(page, daemon, 'current-chat');
   await expect(
     page.getByRole('button', {
@@ -301,6 +348,7 @@ async function activityFixture(
     await expect(
       row(page, 'unread-result').locator('[data-web-shell-session-running]'),
     ).toHaveCount(0);
+  // 【補足】準備中に発生したプレビュー取得の記録は消し、テスト本体の操作分だけを検証できるようにする。
   await page.keyboard.press('Escape');
   previews.length = 0;
   return {
@@ -315,6 +363,7 @@ async function activityFixture(
   };
 }
 
+// 【補足】「View activity」ボタンで Activity ビューを開き、行が描画されるまで待つ。
 async function openActivity(page: Page) {
   await page
     .getByRole('button', { name: 'View activity', exact: true })
@@ -323,12 +372,17 @@ async function openActivity(page: Page) {
   await expect(row(page, 'input-needed')).toBeVisible();
 }
 
+// 【補足】Activity ビューの表示オプションメニュー（セクションの表示切替・一括操作など）を開く。
 async function openOptions(page: Page) {
   await page
     .getByRole('button', { name: 'Activity options', exact: true })
     .click();
 }
 
+// 【補足】画面の高さ 3 通り（スクロール無し / 中間 / スクロール有り）で、通常のセッション一覧と
+// Activity ビューとで「現在のセッション」行の寸法・位置・クラス名・背景色・選択マーカー（::before 疑似要素）・
+// スクロールバー領域の確保（scrollbar-gutter: stable）が完全に一致することを検証する。
+// ビューを切り替えたときに行がずれたり幅が変わったりする見た目の崩れを防ぐのが目的。
 for (const height of [1200, 720, 420]) {
   test(`activity reuses normal session row geometry, selection and idle status at ${height}px`, async ({
     page,
@@ -342,6 +396,8 @@ for (const height of [1200, 720, 420]) {
       .first();
     await expect(normalCurrent).toBeVisible();
     await expect(normalCurrent).toHaveAttribute('aria-current', 'page');
+    // 【補足】ブラウザ内で行の矩形・計算済みスタイルと、最も近いスクロールコンテナの情報を集める。
+    // 分割代入 `{ scroll: beforeScroll, ...before }` で scroll だけを別変数に取り出し、残りを before にまとめる。
     const { scroll: beforeScroll, ...before } = await normalCurrent.evaluate(
       (element) => {
         const box = element.getBoundingClientRect();
@@ -422,6 +478,7 @@ for (const height of [1200, 720, 420]) {
         };
       },
     );
+    // 【補足】切り替え前後で行の見た目が完全一致すること。スクロールの有無は高さに応じて期待値を変える。
     expect(after).toEqual(before);
     expect(beforeScroll.gutter).toBe('stable');
     expect(afterScroll.gutter).toBe('stable');
@@ -433,12 +490,14 @@ for (const height of [1200, 720, 420]) {
       expect(beforeScroll.overflowing).toBe(true);
       expect(afterScroll.overflowing).toBe(true);
     }
+    // 【補足】待機中（idle）のセッションには状態ドットを出さず、同じワークスペース名も繰り返し表示しない。
     await expect(current.locator('[class*="sessionStatusDot"]')).toHaveCount(0);
     await expect(current.locator('[data-state="idle"]')).toHaveCount(0);
     await expect(current).not.toContainText('activity-primary');
     const activityHeader = await page
       .getByRole('button', { name: 'Priority', exact: true })
       .boundingBox();
+    // 【補足】測定値を JSON としてテストレポートに添付（失敗時の調査用）。
     await testInfo.attach('shared-row-metrics', {
       body: JSON.stringify(
         {
@@ -472,6 +531,9 @@ for (const height of [1200, 720, 420]) {
 test('activity rows share hover details, scoped pin actions and the normal session menu', async ({
   page,
 }, testInfo) => {
+  // 【補足】同じ sessionId 'unread-result' が 2 つのワークスペースにある状況で、
+  // ホバー詳細（cwd とセッション ID）、ピン留めの書き込み先、メニュー項目が行ごとのワークスペースに
+  // 正しく紐づくことを確認する。別ワークスペースのセッションを誤ってピン留めするような取り違えを防ぐ。
   const fixture = await activityFixture(page, testInfo);
   await openActivity(page);
   const primaryRow = row(page, 'unread-result');
@@ -516,6 +578,7 @@ test('activity rows share hover details, scoped pin actions and the normal sessi
   ).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('menu')).toHaveCount(0);
+  // 【補足】Activity ビューを閉じた通常の一覧でも、ピン留めがピン留め一覧に反映されメニューが「Unpin」になること。
   await page
     .getByRole('button', { name: 'Close activity view', exact: true })
     .click();
@@ -536,6 +599,10 @@ test('activity rows share hover details, scoped pin actions and the normal sessi
 test('activity ranks attention, previews assistants and keeps source identities @smoke', async ({
   page,
 }, testInfo) => {
+  // 【補足】優先セクションの並び順が「入力待ち → 失敗 → 承認待ち → 未読結果（ピン留め含む）→ 実行中」に
+  // なること、既読の古いもの・スケジュール実行・子セッション・アーカイブ済みは出ないこと、
+  // プレビューは思考テキストを含まずアシスタント発言のみで limit=5 で取得していること、
+  // 表示しただけではサーバーへの書き込みが発生しないことを確認する。
   const fixture = await activityFixture(page, testInfo);
   await expect(
     page.locator('[data-web-shell-session-completed-unread]').first(),
@@ -595,6 +662,9 @@ test('activity ranks attention, previews assistants and keeps source identities 
 test('activity clears shared in-memory unread state without writes and keeps the open snapshot', async ({
   page,
 }, testInfo) => {
+  // 【補足】「すべて既読にする」はメモリ上の未読状態をクリアするだけでサーバーへ書き込まず、
+  // 開いている間は行の並び（スナップショット）を変えないこと。「既読をクリア」で既読行が消え、
+  // その結果はリロード後も（未読が復元されないため）同じ件数になることを確認する。
   const fixture = await activityFixture(page, testInfo);
   await openActivity(page);
   const priorityRows = page.locator(
@@ -640,6 +710,8 @@ test('activity clears shared in-memory unread state without writes and keeps the
 test('activity forgets unread completions after reload instead of treating history as unread', async ({
   page,
 }, testInfo) => {
+  // 【補足】未読状態は永続化されないので、リロード後は過去の完了済みセッションを未読扱いしないこと。
+  // （履歴全体を未読として大量に表示してしまうのを防ぐ）
   const fixture = await activityFixture(page, testInfo);
   await openActivity(page);
   await expect(
@@ -665,6 +737,9 @@ test('activity forgets unread completions after reload instead of treating histo
 test('activity filters pinned and scheduled rows and toggles with keyboard', async ({
   page,
 }, testInfo) => {
+  // 【補足】キーボードショートカット Ctrl+Alt+U で Activity ビューを開閉できること、
+  // オプションで Pinned セクション（ピン留めを優先セクションから分離）と Scheduled tasks（スケジュール実行の
+  // セッションを表示）を有効化でき、その設定が開き直しても保持されることを確認する。
   await activityFixture(page, testInfo);
   await page.keyboard.press('Control+Alt+u');
   await expect(page.locator('[data-web-shell-activity]')).toBeVisible();
@@ -697,6 +772,8 @@ test('activity filters pinned and scheduled rows and toggles with keyboard', asy
 test('activity shares the normal pinned fold state and keeps options on a folded section', async ({
   page,
 }, testInfo) => {
+  // 【補足】通常一覧の「Pinned」の折りたたみ状態を Activity ビューの Pinned セクションと共有すること、
+  // セクションを折りたたんでもヘッダーのオプションボタンは残ることを確認する。
   await activityFixture(page, testInfo);
   const normalPinned = page.getByRole('button', {
     name: 'Pinned',
@@ -745,6 +822,9 @@ test('activity shares the normal pinned fold state and keeps options on a folded
 test('activity moves options between section headers and resets with the header icon keyboard action', async ({
   page,
 }, testInfo) => {
+  // 【補足】オプションボタンは「表示中の先頭セクション」のヘッダーに移動すること
+  // （priority → pinned → recent）、既定から変えたときだけ「表示オプションをリセット」アイコンが現れ、
+  // キーボード（Enter）で実行するとメニューは開いたままフォーカスが先頭項目に移ることを確認する。
   await activityFixture(page, testInfo);
   await openActivity(page);
   const activity = page.locator('[data-web-shell-activity]');
@@ -821,6 +901,11 @@ test('activity moves options between section headers and resets with the header 
 test('activity archives only priority, retains failures and supports undo', async ({
   page,
 }, testInfo) => {
+  // 【補足】一括アーカイブの検証:
+  // - 対象は優先セクションのみ（Pinned セクションに分けたピン留めや現在のセッションは対象外）
+  // - 実行中のものがあれば確認ダイアログ（Stop and archive）を経る
+  // - アーカイブに失敗した行（failed-task）は残る、別ワークスペースにもリクエストが飛ぶ
+  // - Undo で復元され、復元後は実行中ではない（停止済み）状態になる
   const fixture = await activityFixture(page, testInfo);
   fixture.archiveFailures.add('failed-task');
   await openActivity(page);
@@ -868,6 +953,8 @@ test('activity archives only priority, retains failures and supports undo', asyn
 test('activity shows partial source failure and retries without losing healthy rows', async ({
   page,
 }, testInfo) => {
+  // 【補足】secondary ワークスペースの一覧取得だけ 503 で失敗させ、成功した primary 側の行は表示したまま
+  // 警告（alert）を出すこと、Retry で再取得して回復すると行が現れ警告が消えることを確認する。
   const fixture = await activityFixture(page, testInfo, {
     unavailableCwd: secondary,
   });
@@ -895,6 +982,8 @@ test('activity shows partial source failure and retries without losing healthy r
 test('activity uses one ten-row budget and previews only displayed rows', async ({
   page,
 }, testInfo) => {
+  // 【補足】全セクション合計で 10 行ずつ表示し（Show more で +10）、プレビュー取得も表示中の行に限ること。
+  // 件数が多いときに全セッションのプレビューを一斉に取得して負荷をかけるのを防ぐための検証。
   const fixture = await activityFixture(page, testInfo, { extraRows: 15 });
   await openActivity(page);
   const activity = page.locator('[data-web-shell-activity]');
@@ -913,6 +1002,8 @@ test('activity uses one ten-row budget and previews only displayed rows', async 
   ).toHaveCount(0);
 });
 
+// 【補足】中国語 UI × light/dark テーマで、行とメニューが画面内（1280x1000）に収まり、
+// 翻訳されたラベルで操作できることを確認する（スクリーンショットも保存）。
 for (const theme of ['light', 'dark'] as const) {
   test(`activity Chinese ${theme} sidebar and menu remain usable`, async ({
     page,

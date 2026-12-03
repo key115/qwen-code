@@ -4,6 +4,15 @@ import type {
 } from '@qwen-code/sdk/daemon';
 import type { ACPToolCall } from '../adapters/types';
 
+// 【補足】このファイルの役割: チャット中のツール呼び出し（ACPToolCall）と、デーモンが管理する
+// ワークフロータスク（バックグラウンド実行中のワークフロー）を対応付ける。
+// components/messages/ToolGroup.tsx が findWorkflowTaskForTool() を呼び、ワークフロー起動ツールの
+// 表示にそのタスクの実行グラフや進捗を出すのに使う。
+
+// 【補足】ツールの出力テキストからワークフローの run ID を推定して取り出す。
+// rawOutput（文字列または JSON）・subContent・content の各テキストを連結し、次の順で正規表現検索:
+//   1. JSON の "runId": "..."  2. "Run ID: xxx"  3. "Workflow xxx started" / "Workflow xxx — ..."
+// どれにも当たらなければ、実行中の再開（resume）呼び出しに限り引数 resumeFromRunId を返す。
 function workflowRunIdFromTool(tool: ACPToolCall): string | undefined {
   const rawOutput = (() => {
     if (typeof tool.rawOutput === 'string') return tool.rawOutput;
@@ -30,12 +39,25 @@ function workflowRunIdFromTool(tool: ACPToolCall): string | undefined {
   // in its text is the never-registered case — a compile error or a
   // cancel-before-start — and returning the SOURCE run there would render
   // that run's graph as this failed call's detail instead of its error.
+  //
+  // 日本語
+  // 呼び出しがまだ実行中の場合に限る。想定している用途は、実行中（ACTIVE）の再開呼び出しを、
+  // ライブ出力が届く前にその run と対応付けること（再開された run は同じ ID で登録される）。
+  // 一方、テキストに run の識別情報を持たない終了済み（TERMINAL）の呼び出しは、
+  // 一度も登録されなかったケース（コンパイルエラーや開始前キャンセル）であり、そこで再開元（SOURCE）
+  // の run を返すと、この失敗した呼び出しの詳細としてエラーではなく元 run のグラフが表示されてしまう。
   const active = tool.status === 'pending' || tool.status === 'in_progress';
   return active && typeof tool.args?.resumeFromRunId === 'string'
     ? tool.args.resumeFromRunId
     : undefined;
 }
 
+// 【補足】ツール呼び出しに対応するワークフロータスクを探す。
+//   1. task.toolUseId がツールの callId と一致するもの（確実な紐付け）を優先。
+//   2. 無ければ出力から推定した run ID と task.id が一致し、まだ toolUseId が無いものを探す
+//      （他のツールに紐付いた task を横取りしないため）。
+// `(task): task is DaemonSessionWorkflowTaskStatus => ...` は型ガード付きのコールバックで、
+// find() の戻り値の型をワークフロー用の型に絞り込む。
 export function findWorkflowTaskForTool(
   tasks: readonly DaemonSessionTaskWithWorkflowStatus[],
   tool: ACPToolCall,

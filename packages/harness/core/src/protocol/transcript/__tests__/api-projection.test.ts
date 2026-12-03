@@ -29,10 +29,25 @@ import type {
   TombstoneMessage,
 } from '../message.js';
 
+// 【補足】このファイルの役割: ../../provider/request-converter.ts の normalizeMessagesForAPI() のテスト。
+// この関数は、セッション内部で保持している会話履歴（トランスクリプトの Message[]。進捗・添付・システム通知
+// など API に送らない種類も混在する）を、LLM API に送れる「標準メッセージ」（role: 'user' | 'assistant' | 'tool'）
+// の配列へ射影（projection）する。本番では event-bus/llm/request-preparation-helpers.ts などが
+// モデル呼び出しの直前に呼ぶ。ここが壊れるとモデルに不正な履歴が送られ、API エラーや文脈の欠落を招く。
+// テストは関数内部の処理段階（Step 1〜5）ごとに describe を分けている:
+//   Step 1: API に送らない種類の除外と、user/assistant の標準形への変換
+//   Step 2: 連続する user メッセージの結合（tool 結果は user より前に並べる）
+//   Step 3: thinking（モデルの思考過程）ブロックの整理
+//   Step 4: 途中の assistant が空なら代替テキストを入れる
+//   Step 5: エラーのツール結果から画像などテキスト以外を取り除く
+
 // ---------------------------------------------------------------------------
 // Helpers — construct Message objects for tests
+// （ヘルパー：テスト用の Message オブジェクトを組み立てる）
 // ---------------------------------------------------------------------------
 
+// 【補足】以下の make* 関数は、各種類の Message を最小限のフィールドで作るテスト用ファクトリー。
+// makeUser: 文字列ならそのまま、ブロック配列ならトランスクリプト用ブロックに変換して user メッセージを作る。
 function makeUser(content: ModelStreamUserContent): UserMessage {
   return createUserMessage(
     typeof content === 'string'
@@ -41,6 +56,8 @@ function makeUser(content: ModelStreamUserContent): UserMessage {
   );
 }
 
+// 【補足】assistant メッセージを作る。overrides で message 内の任意フィールド（id, model, stop_reason 等）を上書きできる。
+// AssistantMessage['message']['content'] は「型のプロパティの型」を取り出すインデックスアクセス型（TS 固有の構文）。
 function makeAssistant(
   content: AssistantMessage['message']['content'],
   overrides?: Partial<AssistantMessage['message']>,
@@ -125,6 +142,9 @@ function makeTombstone(): TombstoneMessage {
   };
 }
 
+// 【補足】ツール実行結果（tool_result）を 1 つ持つ user メッセージを作る。
+// トランスクリプト上ではツール結果も user ロールのメッセージとして保存される（Anthropic 形式の慣習）が、
+// normalizeMessagesForAPI() は role: 'tool' の標準メッセージに変換する。
 function makeToolResultUser(
   toolUseId: string,
   content: ModelStreamToolResultContent,
@@ -145,13 +165,16 @@ function makeToolResultUser(
 
 // ---------------------------------------------------------------------------
 // Tests
+// （テスト本体）
 // ---------------------------------------------------------------------------
 
 describe('normalizeMessagesForAPI', () => {
   // =========================================================================
   // Step 1: Filter + Convert
+  // （ステップ 1: 除外 + 変換）
   // =========================================================================
   describe('Step 1: filter + convert', () => {
+    // 【補足】テスト名の訳:「ユーザーの文字列は標準のテキストブロックに変換される」。
     it('用户字符串转换为标准文本块', () => {
       const result = normalizeMessagesForAPI([makeUser('Hello')]);
       expect(result).toHaveLength(1);
@@ -161,6 +184,10 @@ describe('normalizeMessagesForAPI', () => {
       });
     });
 
+    // 【補足】テスト名の訳:「混在した履歴中のユーザーテキストとツール結果は、それぞれ別の標準メッセージになる」。
+    // 1 つの user メッセージにテキストと tool_result が混在していても、tool メッセージと user メッセージに
+    // 分割され、tool が先に並ぶ（API はツール呼び出しの直後にその結果を要求するため）。
+    // throw の中国語は「ツール結果の factory は構造化された内容を返さなければならない」の意。
     it('混合历史中的用户文本和工具结果分别生成标准消息', () => {
       const message = makeToolResultUser('tu_1', 'result');
       if (typeof message.message.content === 'string') {
@@ -189,6 +216,8 @@ describe('normalizeMessagesForAPI', () => {
       expect(result[0].content).toEqual([{ type: 'text', text: 'Reply' }]);
     });
 
+    // 【補足】API エラー時に CLI が表示用に合成した assistant メッセージ（model: '<synthetic>'、
+    // コンテンツフィルター由来）は、モデル自身の発言ではないので API に送ってはならない。
     it('synthetic content-filter API errors never reach the model', () => {
       const syntheticError = makeAssistant(
         [{ type: 'text', text: 'Dynamic 406 message' }],
@@ -203,6 +232,7 @@ describe('normalizeMessagesForAPI', () => {
       expect(normalizeMessagesForAPI([syntheticError])).toEqual([]);
     });
 
+    // 【補足】isVirtual のメッセージは画面表示用の仮想メッセージで、モデルには送らない。
     it('virtual user and assistant messages are filtered out', () => {
       const virtualUser = makeUser('hidden user');
       virtualUser.isVirtual = true;
@@ -219,6 +249,11 @@ describe('normalizeMessagesForAPI', () => {
       // local_command messages are now created with type: "user" at the source
       // (via createUserMessage/createSyntheticUserCaveatMessage). Any remaining
       // system/local_command entries in old transcripts are simply dropped.
+      //
+      // 日本語
+      // local_command（/vim などのローカルコマンド）のメッセージは、現在は生成元で type: "user" として作られる
+      // （createUserMessage / createSyntheticUserCaveatMessage 経由）。古いトランスクリプトに残っている
+      // system/local_command のエントリーは、単純に捨てられる。
       const result = normalizeMessagesForAPI([
         makeSystem('local_command', 'Command output here'),
       ]);
@@ -242,6 +277,7 @@ describe('normalizeMessagesForAPI', () => {
       const content = result[0].content;
       expect(content).toHaveLength(2);
       // NOTE: the merge pipeline appends \n to non-last text blocks — pre-existing behavior
+      // 注意: 結合処理は最後以外のテキストブロック末尾に \n を付け足す（以前からの挙動）。
       expect(content[0]).toEqual({ type: 'text', text: '/vim\n' });
       expect(content[1]).toEqual({ type: 'text', text: 'Entered Vim mode.' });
     });
@@ -266,6 +302,9 @@ describe('normalizeMessagesForAPI', () => {
       expect(result).toHaveLength(0);
     });
 
+    // 【補足】ほとんどの添付（attachment）は API に送らないが、スキル一覧（skill_listing）のように
+    // モデルに見せるべき添付はテキスト化され、ユーザーのプロンプトより前に置かれる。
+    // ここでは履歴上は user の後ろにある添付が、結合後の user メッセージの先頭ブロックになることを確認する。
     it('moves provider-visible attachments before the current user prompt', () => {
       const attachment: AttachmentMessage = {
         type: 'attachment',
@@ -310,8 +349,10 @@ describe('normalizeMessagesForAPI', () => {
 
   // =========================================================================
   // Step 2: Merge Adjacent Users
+  // （ステップ 2: 隣接する user メッセージの結合）
   // =========================================================================
   describe('Step 2: merge adjacent users', () => {
+    // 【補足】多くの LLM API は user / assistant が交互に並ぶことを要求するため、連続する user は 1 つにまとめる。
     it('consecutive user messages are merged', () => {
       const result = normalizeMessagesForAPI([
         makeUser('First'),
@@ -325,6 +366,8 @@ describe('normalizeMessagesForAPI', () => {
       ]);
     });
 
+    // 【補足】テスト名の訳:「標準のツール結果は、結合後のユーザーメッセージより前に並べる」。
+    // 履歴上はテキスト → ツール結果の順でも、出力は tool → user の順になる。
     it('标准工具结果排在合并后的用户消息之前', () => {
       const textUser = makeUser('Hello');
       const toolResultUser = makeToolResultUser('tu_123', 'result');
@@ -338,6 +381,8 @@ describe('normalizeMessagesForAPI', () => {
       ]);
     });
 
+    // 【補足】ストリーミング中に同じ API メッセージ（同じ id）が複数の断片として保存された場合、1 つの
+    // assistant メッセージに結合する。
     it('adjacent assistant fragments are merged', () => {
       const sharedId = randomUUID();
       const first = makeAssistant([{ type: 'text' as const, text: 'Part 1' }], {
@@ -379,6 +424,7 @@ describe('normalizeMessagesForAPI', () => {
       ]);
       expect(result).toHaveLength(1);
       // NOTE: the merge pipeline appends \n to non-last text blocks — pre-existing behavior
+      // 注意: 結合処理は最後以外のテキストブロック末尾に \n を付け足す（以前からの挙動）。
       expect(result[0].content).toEqual([
         { type: 'text', text: 'Before\n' },
         { type: 'text', text: 'ls output' },
@@ -388,8 +434,11 @@ describe('normalizeMessagesForAPI', () => {
 
   // =========================================================================
   // Step 3: Sanitize Thinking Blocks
+  // （ステップ 3: thinking（思考）ブロックの健全化）
   // =========================================================================
   describe('Step 3: sanitize thinking blocks', () => {
+    // 【補足】thinking / redacted_thinking（暗号化された思考）だけで本文が無い assistant は除去する。
+    // 思考だけの応答を送ると API エラーの原因になるため【推測】。
     it('all-thinking assistant messages removed', () => {
       const result = normalizeMessagesForAPI([
         makeUser('Hello'),
@@ -426,6 +475,8 @@ describe('normalizeMessagesForAPI', () => {
       });
     });
 
+    // 【補足】最後の assistant の末尾にある thinking は除去する（API は応答末尾が thinking で終わる履歴を嫌う【推測】）。
+    // 途中の assistant の末尾 thinking は残す（後の 'non-last assistant ...' テストで確認）。
     it('trailing thinking stripped from last assistant', () => {
       const result = normalizeMessagesForAPI([
         makeUser('Hello'),
@@ -513,6 +564,7 @@ describe('normalizeMessagesForAPI', () => {
       expect(result[1].content[1]).toMatchObject({ type: 'thinking' });
     });
 
+    // 【補足】最初から内容が空の assistant は「thinking だけ」ではないので除去されず残る（Step 4 で代替テキストが入る）。
     it('empty content assistant survives thinking sanitization', () => {
       const result = normalizeMessagesForAPI([
         makeUser('Hello'),
@@ -526,8 +578,10 @@ describe('normalizeMessagesForAPI', () => {
 
   // =========================================================================
   // Step 4: Ensure Non-Empty Assistant Content
+  // （ステップ 4: assistant の内容が空にならないようにする）
   // =========================================================================
   describe('Step 4: ensure non-empty assistant content', () => {
+    // 【補足】途中の空 assistant には '[No message content]' を入れる。空の content は API が拒否するため。
     it('empty assistant content gets placeholder', () => {
       const result = normalizeMessagesForAPI([
         makeUser('Hello'),
@@ -541,6 +595,8 @@ describe('normalizeMessagesForAPI', () => {
       ]);
     });
 
+    // 【補足】最後の assistant は「プレフィル（prefill：モデルの応答の書き出しを指定する用途）」の可能性が
+    // あるため、空でもプレースホルダーを入れずにそのままにする。
     it('last assistant skipped (prefill)', () => {
       const result = normalizeMessagesForAPI([
         makeUser('Hello'),
@@ -563,8 +619,11 @@ describe('normalizeMessagesForAPI', () => {
 
   // =========================================================================
   // Step 5: Sanitize Error Tool Results
+  // （ステップ 5: エラーになったツール結果の健全化）
   // =========================================================================
   describe('Step 5: sanitize error tool_results', () => {
+    // 【補足】エラーのツール結果からは画像を取り除きテキストだけ残す（エラー時の画像は不要で、
+    // 画像非対応モデルへの送信エラーも避けられる）。成功時の画像は次のテストのとおり残す。
     it('error tool_result with image content strips to text only', () => {
       const message = makeToolResultUser(
         'tu_err',
@@ -624,6 +683,7 @@ describe('normalizeMessagesForAPI', () => {
       });
     });
 
+    // 【補足】画像しか無いエラー結果は、除去の結果 content が空配列になる（代替テキストは入れない）。
     it('error tool_result with only image content results in empty text array', () => {
       const message = makeToolResultUser(
         'tu_img',
@@ -665,6 +725,7 @@ describe('normalizeMessagesForAPI', () => {
 
   // =========================================================================
   // Edge Cases
+  // （境界ケース）
   // =========================================================================
   describe('Edge cases', () => {
     it('empty array returns empty array', () => {
@@ -702,16 +763,21 @@ describe('normalizeMessagesForAPI', () => {
       expect(result).toEqual([]);
     });
 
+    // 【補足】除外・結合・thinking 整理を一度に通す総合テスト。期待結果:
+    //   1. Hello と ls output が結合された user
+    //   2. thinking + Reply の assistant（最後ではないので thinking は残る）
+    //   3. Follow up の user
+    //   4. 末尾 thinking が除去された Final の assistant
     it('mixed message types with filtering, merging, and sanitization', () => {
       const messages: Message[] = [
         makeUser('Hello'),
-        makeProgress(), // filtered
-        makeUser('ls output'), // local_command now stored as user type, merged with prev
+        makeProgress(), // filtered （除外される）
+        makeUser('ls output'), // local_command now stored as user type, merged with prev （local_command は現在 user 型で保存されるので、直前の user と結合される）
         makeAssistant([
           { type: 'thinking' as const, thinking: 'thought', signature: 'sig' },
           { type: 'text' as const, text: 'Reply' },
         ]),
-        makeAttachment(), // filtered
+        makeAttachment(), // filtered （除外される）
         makeUser('Follow up'),
         makeAssistant([
           { type: 'text' as const, text: 'Final' },
@@ -728,6 +794,7 @@ describe('normalizeMessagesForAPI', () => {
       expect(result).toHaveLength(4);
       expect(result[0].role).toBe('user');
       // NOTE: the merge pipeline appends \n to non-last text blocks — pre-existing behavior
+      // 注意: 結合処理は最後以外のテキストブロック末尾に \n を付け足す（以前からの挙動）。
       expect(result[0].content).toEqual([
         { type: 'text', text: 'Hello\n' },
         { type: 'text', text: 'ls output' },
@@ -752,6 +819,8 @@ describe('normalizeMessagesForAPI', () => {
       ]);
     });
 
+    // 【補足】テキストとツール結果が交互に並ぶ連続 user でも、ツール結果はすべて前に「巻き上げ（hoist）」られ、
+    // テキストは 1 つの user にまとめられる。
     it('tool_result hoisted in multi-user merge', () => {
       const result = normalizeMessagesForAPI([
         makeUser('Text first'),
@@ -791,6 +860,8 @@ describe('normalizeMessagesForAPI', () => {
       expect(result[2].role).toBe('user');
     });
 
+    // 【補足】assistant の tool_use ブロックは標準形の toolCalls に変換され、input は JSON 文字列の arguments になる
+    // （OpenAI 互換 API の tool_calls 形式に近い形）。
     it('assistant with tool_use content passes through', () => {
       const result = normalizeMessagesForAPI([
         makeUser('Do something'),
@@ -813,6 +884,7 @@ describe('normalizeMessagesForAPI', () => {
       });
     });
 
+    // 【補足】system メッセージはどの subtype でも API には送らない（UI・ログ向けの情報のため）。
     it('all system message subtypes are filtered (local_command now stored as user type)', () => {
       const subtypes: Array<SystemMessage['subtype']> = [
         'api_error',

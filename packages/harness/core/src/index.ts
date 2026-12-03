@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: packages/harness/core（npm パッケージ名 @qwen-code/core）の公開エントリーポイント
+// （バレルファイル / barrel）。package.json の "exports" の "." がこのファイル（ビルド後は dist/index.js）を指し、
+// CLI・SDK・各製品パッケージは `import { ... } from '@qwen-code/core'` でここから再エクスポートされた
+// シンボルを使う。実装はほぼ持たず、各サブモジュールの export を集約しているだけ。
+// 読み方のヒント:
+//   - `export * from './x.js'` は x の公開シンボルをすべてそのまま再公開する（Java にはない仕組み）。
+//   - `export type { ... }` は型だけの再公開で、コンパイル後の JS には残らない。
+//   - 同じ名前が複数の `export *` から届くと曖昧になるため、ところどころ明示的に再エクスポートしている。
+//   - import パスの末尾が `.js` なのは ESM の規約（TS ソースでも出力後のファイル名で書く）。
 export { INCOMPLETE_STREAM_CODE } from './client/clientError.js';
 export {
   isManagedResourceLocked,
@@ -240,6 +249,7 @@ export * from './client/transport/transport.js';
 export * from './client/transport/modelRequestPhysicalObservation.js';
 
 // Export bootstrap modules
+// 起動処理（bootstrap）関連モジュールのエクスポート
 export {
   PREDICTION_FORK_REQUEST,
   SINGLE_REQUEST_FORK,
@@ -266,6 +276,7 @@ export {
 } from './model-request/observation.js';
 
 // Export config
+// 設定（config）関連のエクスポート
 export * from './config/config.js';
 export * from './config/mcpServerScope.js';
 export * from './config/feature-flags.js';
@@ -278,6 +289,7 @@ export {
 
 export * from './config/agent-loop-context.js';
 // 单进程多会话改造：进程级 ResourceService 与会话级 SessionState（Config 的未来平替）。
+// （中国語コメントの訳）単一プロセス・複数セッション化の改修: プロセス単位の ResourceService と、セッション単位の SessionState（将来的に Config を置き換える予定のもの）。
 export * from './thread-manager/index.js';
 export * from './config/memory.js';
 export { getDefaultUtilityModel } from './config/defaultUtilityModel.js';
@@ -324,6 +336,7 @@ export {
   type ParsedTeammateMessage,
 } from './agents/teams/agent-team-peer-message.js';
 // Environment variable expansion
+// 環境変数の展開（設定値中の ${VAR} などを実際の値に置き換える）
 export { expandEnvVars } from './utils/envExpansion.js';
 export { expandMcpEnvVars } from './mcp/mcpEnvExpansion.js';
 export { detectContainer, detectRosetta } from './utils/hostEnvironment.js';
@@ -334,6 +347,7 @@ export {
 } from './utils/proxy.js';
 
 // Config load error types
+// 設定読み込みエラーの型
 export type { ConfigLoadError } from './utils/configLoadError.js';
 export {
   emitLoadErrorSummary,
@@ -370,8 +384,10 @@ export { getCwd as getShellCwd, setCwd as setShellCwd } from './utils/Shell.js';
 export * from './utils/resultErrorCode.js';
 
 // Brand constants — canonical source is config/brand.js, re-exported above.
+// ブランド定数 — 正となる定義は config/brand.js にあり、上で再エクスポート済み。
 
 // Runtime protocol — SDK message schemas, transcript types, provider layer
+// ランタイムプロトコル — SDK メッセージのスキーマ、トランスクリプト（会話記録）の型、プロバイダー層
 export * from './protocol/index.js';
 export type { Message } from './protocol/transcript/message.js';
 export {
@@ -448,6 +464,9 @@ export {
 } from './services/session-state-usage.js';
 
 // Agent loop runtime — query() async generator (runtime main loop)
+// エージェントループのランタイム — query() 非同期ジェネレーター（実行時のメインループ）
+// 【補足】query() は LLM 呼び出し → ツール実行 → 結果を LLM に返す、を繰り返すエージェントの中核。
+// async generator（async function*）なので、呼び出し側は for await でイベントを逐次受け取る。
 export {
   query,
   DEFAULT_MAX_TURNS,
@@ -466,6 +485,7 @@ export type {
 } from './core/agent-loop.js';
 
 // Query event bus — handler contract for products extending the loop
+// クエリイベントバス — ループを拡張する製品向けのハンドラー契約（インターフェース）
 export { ConversationHandler } from './event-bus/conversation/conversation-handler.js';
 export type { ConversationContext } from './event-bus/conversation/context.js';
 export type { TaskStartedFacts } from './event-bus/task-start.js';
@@ -622,6 +642,7 @@ export { normalizeLocale } from './utils/locale.js';
 export type { UiLocale } from './utils/locale.js';
 
 // Tool execution — session executor and agent schema registry
+// ツール実行 — セッション単位の実行器とエージェントのスキーマレジストリ
 export type { ToolResultBlock } from './core/tool-result.js';
 export {
   completedToolCallToResult,
@@ -640,6 +661,7 @@ export type {
 export type { CompletedToolCall } from './tool-executor/types.js';
 
 // Permission types — SDK bidirectional tool permission protocol
+// 権限の型 — SDK とやり取りする双方向のツール権限プロトコル
 export type {
   ToolPermissionDecision,
   ToolPermissionRequestContext,
@@ -657,6 +679,15 @@ export type {
 // Host settings persistence and rule-management helpers (the settings I/O trio,
 // shadowed-rule detection) are being restored as host modules and are therefore
 // not on this surface yet.
+//
+// 日本語
+// ── 権限（Permission） ──
+// 判定エンジンは `permissions/manager/decision/` にあり、その語彙と契約をここで再エクスポートして、
+// 利用者が 1 つの import で済むようにしている。この公開面で追加しているのは、モードの「振る舞い」層
+// （`permissions/permission-modes/`）と、ツールのチェック表（`tools/tool-checkers/checker-registry.ts`）。
+//
+// ホスト側の設定の永続化とルール管理のヘルパー（設定の入出力 3 点セット、他のルールに隠されたルールの検出）は
+// ホストモジュールとして復元中のため、まだこの公開面には含まれていない。
 export {
   PERMISSION_MODES,
   PermissionModes,
@@ -844,19 +875,24 @@ export {
 export type { PermissionModeDisplay } from './permissions/permission-modes/index.js';
 
 // QueryEngine — unified agent loop orchestrator
+// QueryEngine — 統合されたエージェントループのオーケストレーター
 export * from './engine/index.js';
 
 // Attachment pipeline — per-request context injection (file contents, IDE state, skills, etc.)
+// アタッチメントパイプライン — リクエストごとのコンテキスト注入（ファイル内容、IDE の状態、スキルなど）
 export * from './attachments/index.js';
 
 // Input processing pipeline — unified TUI/SDK input handling
+// 入力処理パイプライン — TUI と SDK で共通の入力処理
 export * from './input/index.js';
 export * from './commands/review.js';
 
 // StructuredIO — NDJSON stdin/stdout communication for SDK integration
+// StructuredIO — SDK 連携のための NDJSON（改行区切り JSON）による stdin/stdout 通信
 export * from './io/index.js';
 
 // NDJSON safe serialization
+// NDJSON の安全なシリアライズ
 export { ndjsonSafeStringify } from './output/ndjson-safe-stringify.js';
 export * from './protocol/transcript/conversation-history.js';
 
@@ -865,6 +901,7 @@ export { buildModelStreamTools } from './qoder/tools/function-declarations.js';
 
 export * from './qoder/index.js';
 // Qoder account and gateway API.
+// Qoder のアカウントとゲートウェイ API。
 export * from './qoder/api/index.js';
 export {
   REMOVED_GENERATION_FIELDS,
@@ -877,6 +914,7 @@ export {
 export { DEFAULT_CUSTOM_PROVIDER_MAX_OUTPUT_TOKENS } from './provider/custom/builtins.js';
 
 // Shared by product packages that talk to user-configured (custom provider) endpoints.
+// ユーザーが設定したエンドポイント（カスタムプロバイダー）と通信する製品パッケージ間で共有される。
 export { customProviderRequest } from './provider/custom/request.js';
 export {
   parseProviderErrorBody,
@@ -884,11 +922,13 @@ export {
 } from './utils/provider-error-body.js';
 
 // Export Commands logic
+// コマンド（スラッシュコマンド等）のロジックのエクスポート
 export * from './commands/init.js';
 export * from './commands/review.js';
 export * from './commands/types.js';
 
 // Export Core Logic
+// コアロジックのエクスポート
 export * from './judgment/index.js';
 export { AuthType } from '@qwen-code/resource';
 export * from './core/logger.js';
@@ -966,10 +1006,12 @@ export * from './core/llmRequest.js';
 export * from './tool-executor/types.js';
 
 // Export Routing
+// ルーティングのエクスポート
 
 export * from './fallback/types.js';
 
 // Export utilities
+// ユーティリティのエクスポート
 export * from './utils/fetch.js';
 export * from './utils/certificate-store.js';
 export { homedir, tmpdir } from './utils/paths.js';
@@ -1125,6 +1167,7 @@ export * from './utils/cache.js';
 export * from './utils/markdownUtils.js';
 
 // Export services
+// サービスのエクスポート
 export * from './services/fileDiscoveryService.js';
 export * from './services/FolderTrustDiscoveryService.js';
 export * from './services/fork-session-service.js';
@@ -1230,6 +1273,10 @@ export * from './services/keychainTypes.js';
 export * from './skills/skillManager.js';
 // Skill filesystem parsing is owned by @qwen-code/resource. Keep the established
 // core exports as compatibility forwards for CLI/SDK consumers.
+//
+// 日本語
+// スキルのファイルシステム解析は @qwen-code/resource パッケージが担当している。CLI/SDK の利用者のために、
+// 従来からある core のエクスポートは互換用の転送（forward）として残している。
 export {
   drainSkillLoadErrors,
   extractDescriptionFromBody,
@@ -1252,15 +1299,18 @@ export * from './skills/inlineSkillActivation.js';
 export * from './skills/selectedSkillActivation.js';
 
 // Export Shell Execution Service
+// シェル実行サービスのエクスポート
 export * from './services/shellExecutionService.js';
 
 // Export Task Output utilities
+// タスク出力ユーティリティのエクスポート
 export {
   getTaskOutputDir,
   MAX_TASK_OUTPUT_BYTES_DISPLAY,
 } from './utils/task/diskOutput.js';
 
 // Export Message Queue Manager
+// メッセージキューマネージャーのエクスポート
 export * from './services/messageQueueManager.js';
 export {
   disposeSessionEventQueue,
@@ -1278,6 +1328,7 @@ export {
 } from './services/queueProcessor.js';
 
 // Export Task Notification helpers
+// タスク通知ヘルパーのエクスポート
 export * from './services/taskNotification.js';
 export * from './services/stallDetection.js';
 export * from './constants/xmlTags.js';
@@ -1289,12 +1340,15 @@ export {
 } from './context/system-context.js';
 
 // Export Execution Lifecycle Service
+// 実行ライフサイクルサービスのエクスポート
 export * from './services/executionLifecycleService.js';
 
 // Export Injection Service
+// 注入（Injection）サービスのエクスポート
 export * from './config/injectionService.js';
 
 // Export base tool definitions
+// ツールの基底定義のエクスポート
 export * from './tools/tools.js';
 export * from './tools/file-tool-result-projection.js';
 export * from './tools/tool-error.js';
@@ -1346,22 +1400,27 @@ export {
 } from './utils/sessionIdInvariantError.js';
 
 // Export streaming tool executor
+// ストリーミング対応ツール実行器のエクスポート
 export * from './tools/streaming-tool-executor.js';
 export * from './tools/tool-execution-lifecycle.js';
 
 // Export streaming primitives
+// ストリーミング用の基本部品のエクスポート
 export * from './utils/stream.js';
 export * from './utils/generators.js';
 
 // Export prompt logic
+// プロンプト生成ロジックのエクスポート
 
 // Export agent definitions
+// エージェント定義のエクスポート
 export * from './agents/types.js';
 export * from './agents/agent-tool-result.js';
 export * from './agents/registry/agentLoader.js';
 export * from './agents/agent-setup.js';
 
 // Export specific tool logic
+// 個別ツールのロジックのエクスポート
 export * from './tools/read-file.js';
 export * from './tools/ripGrep.js';
 export * from './tools/glob.js';
@@ -1433,6 +1492,7 @@ export * from './tools/activate-skill.js';
 export * from './tools/ask-user.js';
 
 // MCP OAuth
+// MCP の OAuth 認証
 export {
   MCPOAuthProvider,
   setMcpOAuthBrowserOpener,
@@ -1460,6 +1520,7 @@ export type {
 export { OAuthUtils } from './mcp/connector/oauth/utils.js';
 
 // Export local session stats, prompt-token accounting and UI-facing stats types.
+// ローカルのセッション統計、プロンプトトークンの集計、UI 向けの統計型のエクスポート。
 export * from './services/session-stats.js';
 export { sessionId } from './utils/session.js';
 export * from './utils/compatibility.js';
@@ -1467,6 +1528,7 @@ export * from './utils/browser.js';
 export { Storage, ensureLocalFilesGitignored } from './config/storage.js';
 
 // Export plugins subsystem
+// プラグインサブシステムのエクスポート
 export * from './plugins/index.js';
 export {
   assertContainedSymlinks,
@@ -1475,9 +1537,11 @@ export {
 } from './utils/archiveUtils.js';
 
 // Export hooks system
+// フックシステムのエクスポート
 export * from './hooks/index.js';
 
 // Export stdio utils
+// stdio ユーティリティのエクスポート
 export * from './utils/stdio.js';
 export * from './utils/terminal.js';
 export {
@@ -1514,24 +1578,34 @@ export * from './services/worktree-discovery.js';
 export * from './services/worktree-owner-state.js';
 
 // Export types from @google/genai
+// @google/genai の型のエクスポート
 export type { Content, Part, FunctionCall } from '@google/genai';
 
 // Export context types and profiles
+// コンテキストの型とプロファイルのエクスポート
 export * from './context/types.js';
 export * from './context/profiles.js';
 
 // Export Goal system
+// Goal（目標）システムのエクスポート
 export * from './goal/index.js';
 
 // Export StatusLine
+// ステータスライン（StatusLine）のエクスポート
 export * from './statusline/index.js';
 
 export * from './qoder/types.js';
 // Explicit re-exports to resolve ambiguous `export *` when the same name is
 // reachable through both `./qoder/index.js` (line 222) and `./qoder/types.js`.
+//
+// 日本語
+// 同じ名前が `./qoder/index.js`（222 行目）と `./qoder/types.js` の両方から届いて `export *` が
+// 曖昧になるのを解消するための、明示的な再エクスポート。
+// 【注意: 実装との差異】「222 行目」は古い情報で、現在 `export * from './qoder/index.js'` はこのファイルのもっと前（Qoder のアカウント/ゲートウェイ API の箇所）にある。
 export type { QoderModelConfig } from './qoder/types.js';
 
 // Config Service
+// 設定サービス（Config Service）
 export {
   installConfigService,
   initializeConfigService,
@@ -1567,6 +1641,13 @@ export { BoundedLruMap } from './utils/boundedLruMap.js';
 // exported as free functions any more: they are per-session state and live on
 // `CronManager`, reached through `config.getCronManager()`. What remains
 // here is the stateless file store and the pure helpers.
+//
+// 日本語
+// Cron スケジューラー（定期実行）
+//
+// スケジューラー本体、その起床タイマー、永続化しないタスクストアは、もう独立した関数としては
+// エクスポートしていない: これらはセッションごとの状態であり、`config.getCronManager()` で到達する
+// `CronManager` 上にある。ここに残っているのは状態を持たないファイルストアと純粋なヘルパー関数だけ。
 export {
   hasCronTasksSync,
   countCronTasksSync,
@@ -1586,6 +1667,7 @@ export type {
 } from './cron/index.js';
 
 // Insights
+// Insights（利用状況の分析）
 export { generateInsights } from './insights/index.js';
 export type {
   GenerateInsightsOptions,
@@ -1596,6 +1678,7 @@ export type {
   InsightResults,
 } from './insights/index.js';
 // Unified Task system
+// 統合タスクシステム
 export {
   TaskRegistry,
   stopTask,
@@ -1626,6 +1709,7 @@ export type {
 } from './tasks/index.js';
 
 // /subtask — user-facing fork subagent spawn + helpers
+// /subtask — ユーザー向けのフォーク型サブエージェント起動とそのヘルパー
 export {
   spawnForkSubtask,
   buildForkSubtaskParams,
@@ -1674,6 +1758,7 @@ export type {
 } from './workflows/index.js';
 
 // Cross-session peer messaging (feature-gated; see src/messaging/index.ts).
+// セッションをまたいだピア間メッセージング（フィーチャーフラグで制御。src/messaging/index.ts を参照）。
 export * from './messaging/index.js';
 export * from './utils/errorPresentation.js';
 

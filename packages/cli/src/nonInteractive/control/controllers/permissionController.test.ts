@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./permissionController.ts（ツール実行の承認を SDK＝ホストアプリと橋渡しする
+// コントローラー）のユニットテスト。2 方向の処理を検証する:
+//   1. 受信（SDK → CLI）: can_use_tool / set_permission_mode リクエストへの応答（handleRequest）
+//   2. 送信（CLI → SDK）: ツール呼び出しが承認待ち（awaiting_approval）になったとき、getToolCallUpdateCallback() が
+//      SDK に can_use_tool を問い合わせ、結果に応じて confirmationDetails.onConfirm を呼ぶ流れ。
+//      ワークフロー（handleWorkflowApproval）やチームメイト（別プロセスのサブエージェント）の承認も同じ経路を使う。
+// 安全上の重要点は「SDK と対話できない／応答が無い／中断された場合は必ず拒否（fail closed）する」こと。
+// sendControlRequest（実際に stdout へ問い合わせを書き、応答を待つメソッド）は vi.spyOn で差し替え、
+// SDK の応答（allow / deny / タイムアウト / 中断）を擬似的に作っている。
 import { describe, expect, it, vi } from 'vitest';
 import {
   ApprovalMode,
@@ -17,6 +26,8 @@ import type { IControlContext } from '../ControlContext.js';
 import type { IPendingRequestRegistry } from './baseController.js';
 import { PermissionController } from './permissionController.js';
 
+// 【補足】テスト用の制御コンテキストを作る。canUseToolTimeoutMs は SDK が initialize で指定する
+// can_use_tool 問い合わせのタイムアウト（未指定なら既定値）。入力形式は STREAM_JSON（SDK と対話可能な状態）。
 function createContext(canUseToolTimeoutMs?: number): IControlContext {
   const abortController = new AbortController();
 
@@ -42,6 +53,7 @@ function createContext(canUseToolTimeoutMs?: number): IControlContext {
   };
 }
 
+// 【補足】保留中リクエスト登録簿のダミー（このテストでは登録内容は検証しない）。
 function createRegistry(): IPendingRequestRegistry {
   return {
     registerIncomingRequest: vi.fn(),
@@ -52,6 +64,10 @@ function createRegistry(): IPendingRequestRegistry {
 }
 
 describe('PermissionController', () => {
+  // 【補足】SDK から can_use_tool を受け取ったとき、現在の権限モードに応じた判定を返すことを確認する。
+  // DEFAULT（毎回確認するモード）だけは CLI 側で自動許可できないので 'deny'（ホストで承認してもらう必要がある）、
+  // それ以外の有効なモード（PLAN / AUTO_EDIT / AUTO / YOLO）は 'allow'。
+  // PLAN が allow なのは、プランモードの制限は別の層で行われるため【推測】。
   it.each([
     [ApprovalMode.PLAN, 'allow'],
     [ApprovalMode.DEFAULT, 'deny'],
@@ -88,6 +104,9 @@ describe('PermissionController', () => {
     },
   );
 
+  // 【補足】信頼されていないフォルダーで yolo などの特権モードへの変更が拒否された（TrustGateError）場合、
+  // コンテキストの permissionMode を書き換えずに 'default' のまま保ち、その後の can_use_tool も 'deny' になることを確認する。
+  // 拒否されたのにコンテキストだけ昇格して自動許可してしまう、という権限昇格バグを防ぐためのセキュリティテスト。
   it('keeps the control context unescalated when the trust gate refuses a mode change', async () => {
     const context = createContext();
     const trustGateError = new Error(
@@ -112,6 +131,10 @@ describe('PermissionController', () => {
 
     // The refused escalation must not leave the context certifying `allow`:
     // core Config is still in DEFAULT and the host was told it failed.
+    //
+    // 日本語
+    // 拒否された昇格のあとに、コンテキストが `allow` を保証する状態で残ってはならない。
+    // core の Config はまだ DEFAULT のままで、ホストには失敗が伝えられている。
     expect(context.permissionMode).toBe('default');
 
     await expect(
@@ -132,6 +155,11 @@ describe('PermissionController', () => {
     });
   });
 
+  // 【補足】ワークフロー実行中のツール承認を SDK に can_use_tool として問い合わせ、往復する流れの確認:
+  //   1. tool_use_id には承認 ID（wfap_1）、input には元の引数、permission_suggestions に allow/deny の候補を付けて送る
+  //   2. タイムアウトは SDK 指定値（120,000ms）を使う
+  //   3. SDK が allow + updatedInput（ホスト側で書き換えた安全な引数）を返したら、
+  //      WorkflowRunRegistry.resolvePendingApproval に ProceedOnce と updatedInput を渡して承認を確定させる
   it('round-trips workflow approval through can_use_tool with updated input', async () => {
     const context = createContext(120_000);
     const resolvePendingApproval = vi.fn().mockResolvedValue(true);
@@ -194,6 +222,7 @@ describe('PermissionController', () => {
     );
   });
 
+  // 【補足】SDK への問い合わせがタイムアウトした場合、承認ではなく Cancel で確定させる（fail closed）。
   it('cancels a workflow approval when the host channel times out', async () => {
     const context = createContext();
     const resolvePendingApproval = vi.fn().mockResolvedValue(true);
@@ -233,6 +262,7 @@ describe('PermissionController', () => {
     );
   });
 
+  // 【補足】SDK が deny を返した場合は Cancel。deny 応答に updatedInput が付いていても無視される（第 4 引数は undefined）。
   it('cancels a workflow approval when the host denies it', async () => {
     const context = createContext();
     const resolvePendingApproval = vi.fn().mockResolvedValue(true);
@@ -275,6 +305,8 @@ describe('PermissionController', () => {
     );
   });
 
+  // 【補足】deny 応答に message（拒否理由）があれば cancelMessage として渡し、ワークフローのサブエージェント
+  // （モデル）に「なぜ拒否されたか」が伝わるようにする。
   it('forwards the host deny message to the workflow subagent', async () => {
     const context = createContext();
     const resolvePendingApproval = vi.fn().mockResolvedValue(true);
@@ -317,6 +349,8 @@ describe('PermissionController', () => {
     );
   });
 
+  // 【補足】ワークフロー側で承認待ちが取り消された（approvalAbort.abort()）場合、SDK への問い合わせも中断され、
+  // 承認は Cancel として処理されることを確認する。sendControlRequest のモックは signal の abort で reject する。
   it('cancels a pending host request when the workflow approval is cleared', async () => {
     const context = createContext();
     const resolvePendingApproval = vi.fn().mockResolvedValue(false);
@@ -366,6 +400,9 @@ describe('PermissionController', () => {
     );
   });
 
+  // 【補足】exit_plan_mode（プランの承認を求めるツール）を SDK が allow した場合、ユーザーの明示的な承認として
+  // ProceedOnce で進めるが、SDK が updatedInput で別のプランを返してもツールの引数（承認されたプラン）は置き換えない。
+  // 承認されたものと違うプランが実行されることを防ぐ。`as never` はテスト用の不完全なオブジェクトを型検査から外すキャスト。
   it('treats stream-json can_use_tool allow as explicit interaction without replacing the plan', async () => {
     const context = createContext();
     const controller = new PermissionController(
@@ -412,6 +449,9 @@ describe('PermissionController', () => {
     expect(request.args).toEqual({ plan: 'Approved plan' });
   });
 
+  // 【補足】入力形式が text（SDK と対話できない）なら、yolo モードであってもユーザー操作が必要なツール
+  // （requiresUserInteraction が true の exit_plan_mode）は Cancel にし、理由に 'mode selector' を含めることを確認する。
+  // 承認できない環境で勝手に承認扱いにしないための fail closed の検証。
   it('fails closed without an interactive SDK even in yolo mode', async () => {
     const context = createContext();
     vi.mocked(context.config.getInputFormat).mockReturnValue('text');
@@ -453,6 +493,8 @@ describe('PermissionController', () => {
     });
   });
 
+  // 【補足】対話できない環境で ask_user_question（ユーザーへの質問ツール）が来た場合、
+  // ホストが質問を提示できない旨の具体的なメッセージで Cancel することを確認する。
   it('explains when ask_user_question has no interactive SDK', async () => {
     const context = createContext();
     vi.mocked(context.config.getInputFormat).mockReturnValue('text');
@@ -490,6 +532,8 @@ describe('PermissionController', () => {
     });
   });
 
+  // 【補足】CLI → SDK の承認問い合わせで、SDK が initialize で指定したタイムアウト（120,000ms）と
+  // セッションの abortSignal が sendControlRequest に渡され、allow なら ProceedOnce で onConfirm されることを確認する。
   it('uses SDK canUseTool timeout for outgoing permission requests', async () => {
     const context = createContext(120_000);
     const controller = new PermissionController(
@@ -539,6 +583,11 @@ describe('PermissionController', () => {
     });
   });
 
+  // 【補足】承認問い合わせは「コールバックを生成した時点のターン」の中断シグナルに結び付く。
+  // getToolCallUpdateCallback() を firstTurn 中に生成し、その後アクティブなターンを secondTurn に切り替えてから
+  // 承認待ちを通知しても、firstTurn を中断すれば問い合わせが中断され、'Error: Request aborted' で Cancel される。
+  // secondTurn には影響しない。古いターンの承認が新しいターンに紛れ込まないための検証。
+  // `satisfies IControlContext` はオブジェクトが型に適合するかだけを検査する構文。
   it('binds an outgoing permission request to the turn that created it', async () => {
     const firstTurn = new AbortController();
     const secondTurn = new AbortController();
@@ -599,6 +648,9 @@ describe('PermissionController', () => {
     expect(secondTurn.signal.aborted).toBe(false);
   });
 
+  // 【補足】ask_user_question（ユーザーへの質問ツール）では、ホストがユーザーの回答を updatedInput.answers に入れて返す。
+  // その answers が onConfirm のペイロード（payload.answers）に昇格され、ツールに届くことを確認する。
+  // ツールは回答を引数ではなくペイロードから読むため、これが無いと回答が失われる。
   it('routes ask_user_question answers from updatedInput into the confirmation payload', async () => {
     const context = createContext(120_000);
     const controller = new PermissionController(
@@ -645,9 +697,15 @@ describe('PermissionController', () => {
 
     // The leader path overrides the tool's in-process args with the
     // host's sanitized updatedInput before confirming.
+    //
+    // 日本語
+    // リーダー（メインエージェント）側の経路では、確認の前に、プロセス内のツール引数を
+    // ホストがサニタイズした updatedInput で上書きする。
     expect(toolCall.request.args).toEqual({ questions: [], answers });
   });
 
+  // 【補足】canAutoApproveOnAllow が false（単純な自動承認を辞退する＝ユーザー入力が必要）な任意のツールでも、
+  // ホストの updatedInput を onConfirm に渡し、ツールの引数自体も書き換えることを確認する（ask_user_question 専用ではない）。
   it('forwards host input for any interaction that opts out of bare auto-approval', async () => {
     const context = createContext(120_000);
     const controller = new PermissionController(
@@ -694,6 +752,7 @@ describe('PermissionController', () => {
     expect(toolCall.request.args).toEqual({ choice: 'safe' });
   });
 
+  // 【補足】updatedInput に answers が無ければ、ペイロードは { updatedInput } だけで answers キーを付けない。
   it('omits answers from the payload when updatedInput has none', async () => {
     const context = createContext(120_000);
     const controller = new PermissionController(
@@ -735,6 +794,8 @@ describe('PermissionController', () => {
     });
   });
 
+  // 【補足】ask_user_question 以外のツールの updatedInput にたまたま answers があっても、ペイロードの answers には昇格しない
+  // （updatedInput の中にそのまま残るだけ）。無関係なデータが回答として漏れ込むのを防ぐ。
   it('does not promote a same-named answers field for non-ask_user_question tools', async () => {
     const context = createContext(120_000);
     const controller = new PermissionController(
@@ -749,6 +810,8 @@ describe('PermissionController', () => {
         behavior: 'allow',
         // A non-ask_user_question tool happens to carry an `answers` field;
         // it must not leak into the confirmation payload.
+        // ask_user_question 以外のツールがたまたま `answers` フィールドを持っている。
+        // これが確認ペイロードに漏れ出してはならない。
         updatedInput: { command: 'ls', answers: { '0': 'leak' } },
       },
     });
@@ -782,6 +845,11 @@ describe('PermissionController', () => {
     );
   });
 
+  // 【補足】ホストから不正な形の updatedInput / answers が来たときの防御的な扱いをパラメーター化して確認する:
+  //   - updatedInput が配列や文字列（プレーンオブジェクトでない）→ ペイロード自体を付けずに通常の承認
+  //   - answers が配列や null → answers は昇格せず { updatedInput } のみ
+  //   - answers が空オブジェクト → 形は正しいので answers: {} として昇格
+  // 各行は [テスト名の説明, updatedInput, 期待する answers] の組。
   it.each([
     ['updatedInput is an array', ['ls'], undefined],
     ['updatedInput is a string', 'ls', undefined],
@@ -833,6 +901,8 @@ describe('PermissionController', () => {
       if (!isPlainObject) {
         // A non-object updatedInput (array or primitive) is rejected
         // wholesale — plain confirm, no payload.
+        // オブジェクトでない updatedInput（配列やプリミティブ値）は丸ごと拒否され、
+        // ペイロードなしの通常の確認になる。
         expect(payload).toBeUndefined();
       } else if (expectedAnswers === undefined) {
         expect(payload).toEqual({ updatedInput });
@@ -843,8 +913,9 @@ describe('PermissionController', () => {
     },
   );
 
+  // 【補足】SDK がタイムアウトを指定しなかった場合、既定値 60,000ms（DEFAULT_CAN_USE_TOOL_TIMEOUT_MS）が使われることを確認する。
   it('uses default timeout when SDK canUseTool timeout is undefined', async () => {
-    const context = createContext(); // undefined timeout
+    const context = createContext(); // undefined timeout （タイムアウト未指定）
     const controller = new PermissionController(
       context,
       createRegistry(),
@@ -881,7 +952,7 @@ describe('PermissionController', () => {
           subtype: 'can_use_tool',
           tool_name: 'ask_user_question',
         }),
-        60_000, // DEFAULT_CAN_USE_TOOL_TIMEOUT_MS
+        60_000, // DEFAULT_CAN_USE_TOOL_TIMEOUT_MS （既定のタイムアウト値）
         context.abortSignal,
       );
     });
@@ -892,6 +963,7 @@ describe('PermissionController', () => {
     });
   });
 
+  // 【補足】SDK への問い合わせ自体が失敗（タイムアウトなど）したら、エラー内容を含む cancelMessage で Cancel する（fail closed）。
   it('calls onConfirm with Cancel when sendControlRequest rejects', async () => {
     const context = createContext(120_000);
     const controller = new PermissionController(
@@ -930,6 +1002,9 @@ describe('PermissionController', () => {
     });
   });
 
+  // 【補足】ここからはチームメイト（別プロセスで動くサブエージェント）の承認要求を handleTeammateApproval で
+  // ホストに中継するテスト。結果は respond コールバックでチームメイトへ返す。
+  // まず、ask_user_question の回答（answers）がチームメイトにも届くことを確認する。
   it('forwards ask_user_question answers to a teammate approval', async () => {
     const context = createContext(120_000);
     const controller = new PermissionController(
@@ -962,6 +1037,8 @@ describe('PermissionController', () => {
     );
   });
 
+  // 【補足】セッションが既に中断済みなら、ホストに問い合わせず（send が呼ばれない）'was aborted' を含む理由で Cancel する。
+  // AbortSignal.abort() は最初から中断済みのシグナルを作る静的メソッド。
   it('explains when a teammate approval is already aborted', async () => {
     const context = {
       ...createContext(),
@@ -989,6 +1066,7 @@ describe('PermissionController', () => {
     });
   });
 
+  // 【補足】ホストが error 応答を返した（承認を提示できない）場合、分かりやすい定型メッセージで Cancel する。
   it('explains when the teammate host cannot answer the approval request', async () => {
     const controller = new PermissionController(
       createContext(),
@@ -1016,6 +1094,7 @@ describe('PermissionController', () => {
     });
   });
 
+  // 【補足】問い合わせ経路の例外（チャネルが閉じた等）は、そのエラー内容を Cancel の理由としてチームメイトに伝える。
   it('surfaces teammate approval pipeline failures as cancellation reasons', async () => {
     const controller = new PermissionController(
       createContext(),
@@ -1040,6 +1119,7 @@ describe('PermissionController', () => {
     });
   });
 
+  // 【補足】チームメイト経路でも、ask_user_question 以外のツールでは answers を昇格させないことを確認する。
   it('does not promote a same-named answers field for a non-ask_user_question teammate approval', async () => {
     const context = createContext(120_000);
     const controller = new PermissionController(
@@ -1074,6 +1154,7 @@ describe('PermissionController', () => {
     );
   });
 
+  // 【補足】allow 応答に updatedInput が無ければ、ペイロード undefined のまま ProceedOnce で承認する。
   it('confirms a teammate approval with no payload when updatedInput is absent', async () => {
     const context = createContext(120_000);
     const controller = new PermissionController(
@@ -1102,6 +1183,9 @@ describe('PermissionController', () => {
     );
   });
 
+  // 【補足】チームメイトの確認詳細に含まれる警告（warnings。例: プランモード中のシェル実行で「1 回限りの承認が必要」）が、
+  // ホストへ送る permission_suggestions の allow 候補の説明文に含まれることを確認する。
+  // ホストの UI でユーザーが警告を見たうえで判断できるようにするため。タイムアウト未指定なので第 2 引数は undefined。
   it('includes teammate Plan shell warnings in permission suggestions', async () => {
     const controller = new PermissionController(
       createContext(120_000),
@@ -1146,6 +1230,8 @@ describe('PermissionController', () => {
     );
   });
 
+  // 【補足】編集確認で hideModify: true（例: sed による編集で内容修正の操作を出せない）の場合、
+  // 提案候補は Allow / Deny の 2 つだけで、「修正して承認」の候補を含めないことを確認する。
   it('omits modify suggestions when edit confirmation hides modify actions', () => {
     const controller = new PermissionController(
       createContext(),

@@ -1134,6 +1134,10 @@ function DaemonStatusDialogInner({
     </Card>
   );
 
+  // 【補足】ここから表示の分岐:
+  // 1. connectionsOnly: 設定画面（DaemonConnectionsSettings）から使われ、接続関連のカードだけを出す。
+  // 2. report 未取得: 読み込み中表示。取得エラーなら理由と接続カードを出し、別の接続先へ切り替えられるようにする。
+  // 3. それ以外: 下の rollupReport 以降でダッシュボード全体を描画する。
   if (connectionsOnly) {
     return (
       <div className={styles.dialog}>

@@ -53,6 +53,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: QwenHostedHarnessConnector の「コールドキャンセル」（ハーネスとの接続がメモリ上に無い状態から
+// 実行中ターンを取り消す処理）と、回復失敗時のキャンセルに関する回帰テスト。
+// @SpringBootTest で実際の Spring コンテキストと H2（MySQL 互換モード）のマイグレーション済みスキーマを使い、
+// ワークスペースの権限判定は本物の DB 上で行う（「すべて許可するモック」では検出できない不具合を捕まえるため）。
+// ハーネス側（HostedHarnessClient）だけをモックにし、cancelTurn / loadSession が呼ばれたか（＝RPC が出たか）を検証する。
+// 共通の考え方: キャンセルは「DB に永続化されたキャンセル意図（cancel コマンド）」があって初めて許され、
+// いったん受理されたキャンセルは、その後に権限が降格・剥奪されたりワークスペースが変わったりしても実行され続ける。
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:cold-cancel;MODE=MySQL;"
                 + "DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
@@ -76,6 +83,17 @@ class QwenHostedHarnessColdCancelRegressionTest {
     @Qualifier("managedAgentTransactionManager")
     private PlatformTransactionManager transactionManager;
 
+    // 【補足】シナリオ:
+    //   1. ワークスペース（OPERATOR 権限）・セッション・ターンを作り、ターンを受付済み（admission 記録済み）まで進める
+    //   2. キャンセル意図が DB に無いうちは、キャンセル目的の回復（recoverManagedRuntime(cancellation=true)）は
+    //      workspace_unavailable で拒否される
+    //   3. 権限を READER に降格してからキャンセルコマンドを保存 → coordinator.cancel でハーネスの cancelTurn が呼ばれる
+    //   4. 接続キャッシュ（attachments）を消してコールド状態にし、cancelTurn が一時失敗しても、回復情報
+    //      （チェックポイント・アクティベーション）は取得でき、再試行で取り消せる
+    //   5. ターンは CANCELLING のまま、新しい submit は拒否される（READER なので）
+    //   6. アクセス削除・ワークスペース DRAINING・世代変更・ストレージ差し替えの各変更後も、コールドキャンセルは届く
+    //   7. 一方、権限を失ったアクターによる「新規の」キャンセル要求はサービス層で session_not_found とされ、コマンドも保存されない
+    // 受理済みのキャンセルが権限変更で止まると、暴走中のエージェントを止められなくなるため、この性質が重要。
     @Test
     @Transactional
     void coldCancellationRequiresPersistedIntentAndSurvivesMutableAuthorityChanges() {
@@ -135,6 +153,8 @@ class QwenHostedHarnessColdCancelRegressionTest {
             invocation.<Runnable>getArgument(0).run();
             return null;
         }).when(executor).execute(any(Runnable.class));
+        // 【補足】executor は渡された Runnable をその場で同期実行するモック（非同期処理をテスト内で決定的に動かすため）。
+        // coordinator は dispatch（ターン実行の開始）を空実装に上書きし、キャンセル経路だけを動かす。
         HarnessCoordinator coordinator = new HarnessCoordinator(store, connector,
                 new HarnessEventProjector(), null, executor, Clock.systemUTC(), properties) {
             @Override
@@ -182,6 +202,8 @@ class QwenHostedHarnessColdCancelRegressionTest {
                     .isInstanceOf(RuntimeBrokerException.class);
             verify(client, never()).submitTurn(any());
 
+            // 【補足】権限・ワークスペースの状態を 1 つずつ変え、そのたびに接続キャッシュを消して（コールド化）
+            // キャンセルがハーネスまで届くことを確認する。
             for (String change : List.of(
                     "DELETE FROM ma_workspace_access WHERE tenant_id = ?",
                     "UPDATE ma_workspace SET state = 'DRAINING' WHERE tenant_id = ?",
@@ -282,6 +304,12 @@ class QwenHostedHarnessColdCancelRegressionTest {
         }
     }
 
+    // 【補足】受付済みターンの所有者（owner）は、通常のキャンセル経路（recoverManagedCancellation：キャンセル意図が必要）を
+    // 開かずに、回復失敗時のキャンセル（recoverManagedFailureCancellation）を実行できることを検証する。
+    //   - 通常経路は意図が無いので拒否され、ハーネスへの RPC は一切出ない
+    //   - 失敗キャンセルは回復情報を返し、loadSession に cancellationTakeover / cancellationPromptId /
+    //     passiveManagedRuntimeRecovery を付ける（driveRuntimeRecovery は付けない＝回復を進めずに取り消しだけ行う）
+    //   - ターンはその時点では RUNNING のまま。failRecoveryBlockedTurn で FAILED になり、turn.failed イベントが 1 件出る
     @Test
     @Transactional
     void admittedOwnerCanForceFailureCancellationWithoutOpeningTheOrdinaryCancelGate() {
@@ -316,6 +344,9 @@ class QwenHostedHarnessColdCancelRegressionTest {
         }
     }
 
+    // 【補足】失敗キャンセルに必要な権限条件が 1 つでも欠けていれば、ハーネスへの RPC を出さずに拒否することを検証する。
+    // 欠ける条件（missing）: テナント違い・別セッション・別ターン・別所有者・ディスパッチのリース期限切れ・
+    // 受付 epoch なし・送信試行の記録なし。いずれも turn.failed イベントは出ない。
     @ParameterizedTest
     @ValueSource(strings = {"tenant", "session", "turn", "owner", "expired", "epoch", "attempted"})
     @Transactional
@@ -365,6 +396,8 @@ class QwenHostedHarnessColdCancelRegressionTest {
         }
     }
 
+    // 【補足】利用者のキャンセルが既に保存されていれば、それが優先される。失敗キャンセルも失敗確定（FAILED）も行わず、
+    // ターンは CANCELLING のまま（利用者の意図した「取り消し」という結末を「失敗」で上書きしない）。
     @Test
     @Transactional
     void persistedUserCancellationWinsOverFailureCleanupAndTerminalProjection() {
@@ -385,6 +418,9 @@ class QwenHostedHarnessColdCancelRegressionTest {
         }
     }
 
+    // 【補足】まだハーネスに受け付けられていない（ACCEPTED 状態の）ターンでも、所有者なら回復失敗を確定できる。
+    // 所有者違いは拒否、確定はちょうど 1 回だけ成功し（2 回目は false）、エラーコードは managed_runtime_recovery_blocked、
+    // turn.failed イベントは 1 件だけ。ハーネスへの RPC は不要。
     @Test
     @Transactional
     void anOwnedAcceptedTurnCanCommitTheRecoveryFailureExactlyOnce() {
@@ -406,12 +442,17 @@ class QwenHostedHarnessColdCancelRegressionTest {
         }
     }
 
+    // 【補足】このターンについて公開された turn.failed イベントの件数を数える（失敗の重複通知がないかの確認用）。
     private int failedEvents(RecoveryFixture fixture) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM ma_public_event WHERE tenant_id = ?"
                         + " AND session_id = ? AND turn_id = ? AND event_type = 'turn.failed'",
                 Integer.class, fixture.tenant(), fixture.session(), fixture.turn());
     }
 
+    // 【補足】回復系テストの共通フィクスチャを作る:
+    //   ワークスペース・セッション・ターンを作り、所有者 owner-a がリース lease でターンを取得してハーネスに束縛する。
+    //   attempted=true なら送信試行を記録、admitted=true なら受付（epoch）を記録する。
+    //   ハーネスのモックは回復情報として failure-checkpoint / failure-activation を返す。準備中の呼び出し記録は最後に消す。
     private RecoveryFixture recoveryFixture(boolean admitted, boolean attempted, String epoch, Duration lease) {
         String tenant = UUID.randomUUID().toString();
         String boot = "11111111-1111-4111-8111-111111111111";
@@ -468,6 +509,7 @@ class QwenHostedHarnessColdCancelRegressionTest {
         return new RecoveryFixture(tenant, session, turn, owner, store, connector, client);
     }
 
+    // 【補足】フィクスチャの構成要素をまとめた record。AutoCloseable なので try-with-resources でコネクターを確実に閉じる。
     private record RecoveryFixture(String tenant, String session, String turn, String owner,
             ManagedAgentStore store, QwenHostedHarnessConnector connector, HostedHarnessClient client) implements AutoCloseable {
         @Override

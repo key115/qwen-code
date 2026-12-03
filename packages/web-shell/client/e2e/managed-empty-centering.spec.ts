@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: Managed モード（ManagedAgentWebShell）で、メッセージが 1 件も無い
+// 空の会話画面（empty state）のレイアウトを実ブラウザーで E2E 検証する。
+// 空状態では入力欄などを縦中央に寄せるが、セッションヘッダーは上端に残り、画面が低くても
+// スクロールで必ず届くことを確認する。フィクスチャは fixtures/managed-empty-centering.html
+// （シェル外にナビゲーション用の要素を置き、home レイアウトにするページ）。
 import { expect, test } from '@playwright/test';
 import type { JavaAgentSession } from '../components/managed/java-managed-agent-client';
 
@@ -6,6 +11,11 @@ import type { JavaAgentSession } from '../components/managed/java-managed-agent-
 // a real browser and measure the pane, which is what the centering claim is
 // actually about — the header must stay at the top and stay reachable once the
 // centered group is taller than the pane.
+// 日本語
+// 空状態のルールはレイアウトの振る舞いだ。jsdom はレイアウト計算をしないので、コンポーネントの
+// テストでは `data-managed-empty` 属性を固定することしかできない。ここでは実ブラウザーで
+// ペインを実測する。中央寄せの主張が本当に問題にしているのはそこで、ヘッダーは上端に留まり、
+// 中央寄せのグループがペインより高くなってもヘッダーに届かなければならない。
 test('managed empty state keeps the session header at the top and reachable @smoke', async ({
   page,
 }) => {
@@ -54,6 +64,7 @@ test('managed empty state keeps the session header at the top and reachable @smo
       });
     if (path.endsWith('/events/stream'))
       return route.fulfill({ contentType: 'text/event-stream', body: '' });
+    // 【補足】上記以外の API は、要求本文をそのまま返す（このテストでは内容を問わないため）。
     return route.fulfill({ json: body ?? {} });
   });
 
@@ -65,6 +76,7 @@ test('managed empty state keeps the session header at the top and reachable @smo
   const header = pane.getByTestId('chat-context-header');
   await expect(header).toBeVisible();
 
+  // 【補足】ペインに対するヘッダーの相対位置と、ペインの高さ・スクロール量を測る関数。
   const measure = () =>
     pane.evaluate((element) => {
       const headerBox = element
@@ -82,12 +94,19 @@ test('managed empty state keeps the session header at the top and reachable @smo
   const roomy = await measure();
   // The header is the pane's first in-flow child, so centering must not push it
   // away from the top edge.
+  // 日本語
+  // ヘッダーはペインの最初の通常フロー（in-flow）の子要素なので、中央寄せでヘッダーが上端から
+  // 押し下げられてはならない。
   expect(roomy.headerTop).toBeGreaterThanOrEqual(0);
   expect(roomy.headerTop).toBeLessThan(roomy.paneHeight / 2);
 
   // Now make the centered group taller than the pane. `justify-content: center`
   // would overflow symmetrically and clamp scrollTop at 0, putting the header
   // permanently out of reach; auto margins collapse instead.
+  // 日本語
+  // 次に、中央寄せのグループをペインより高くする。`justify-content: center` だと上下対称に
+  // はみ出して scrollTop が 0 で頭打ちになり、ヘッダーに永久に届かなくなる。auto マージンなら
+  // （余白が 0 に縮むので）そうならない。
   await page.setViewportSize({ width: 1280, height: 240 });
   await expect
     .poll(async () => {

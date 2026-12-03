@@ -3,6 +3,18 @@
 //! Windows 用のツール実装。
 //! Windows をターゲットとする場合だけコンパイルする。
 
+// 【補足】このファイルの役割:
+// cua-driver（Computer Use Agent 用のデスクトップ操作ドライバー）の Windows 版ツール群の本体。
+// AI エージェントが MCP 経由で呼ぶ list_apps / get_window_state / launch_app / click / type_text /
+// press_key / hotkey / scroll / drag / set_value / kill_app / check_permissions などを、
+// それぞれ Tool トレイトを実装した構造体（ClickTool など）として定義する。
+// 末尾の build_registry_with_provider() がそれらをレジストリに登録し、
+// tools/mod.rs の build_registry 系関数から呼ばれる（非 Windows ビルドでは別実装が使われる）。
+// 全体を通した設計方針は「ユーザーの前面ウィンドウを奪わない（バックグラウンド配送）」で、
+// delivery_mode（background / foreground）に応じて UIA（UI Automation）・PostMessage・
+// SendInput・合成ペン注入などの配送手段を対象アプリの種類（Win32 / WPF / WinUI3 / Chromium 等）
+// ごとに振り分ける。届かないと分かっている場合は偽の成功を返さず構造化エラーで拒否する。
+
 use async_trait::async_trait;
 
 /// Pin the agent-cursor overlay above `hwnd` in the z-order, normalising to
@@ -101,6 +113,15 @@ fn resolve_onscreen_point_with_scroll(
     // the click is posted to coordinates no monitor covers — the tool reports
     // success and nothing happens. `capture.rs` already refuses iconic windows
     // outright; the input path must refuse them too rather than silently no-op.
+    //
+    // 日本語
+    // Issue #2015: 下の「ウィンドウ内に含まれるか」チェックより「前に」、最小化（iconic）の
+    // 番兵座標を拒否する。下のチェックでは構造的に検出できないため。最小化ウィンドウの
+    // GetWindowRect は画面外の (-32000, -32000)-(-31840, -31972) を返し、UIA も各要素の
+    // BoundingRectangle に同じ番兵値を反映する。すると point_in_window_bounds の両辺が同じように
+    // 汚染され、番兵の中心座標が番兵のウィンドウ矩形の「内側」と判定されてガードを通過し、
+    // どのモニターにも存在しない座標にクリックが送られる。結果、ツールは成功を報告するのに何も起きない。
+    // capture.rs はすでに最小化ウィンドウを拒否しているので、入力経路も黙って空振りせず拒否する必要がある。
     if let Some(refusal) = minimized_element_refusal(hwnd, idx, cx, cy, action_verb) {
         return Err(refusal);
     }
@@ -812,6 +833,9 @@ impl ZoomRegistry {
     }
 }
 
+// 【補足】全ツールで共有する状態。要素キャッシュ（get_window_state で採番した element_index →
+// UIA 要素の対応表）などを Arc（スレッド安全な参照カウント付き共有ポインタ）で保持し、
+// 各 *Tool 構造体が state フィールドとして参照する。
 pub struct ToolState {
     pub element_cache: Arc<ElementCache>,
     pub observation_revisions: Arc<crate::uia::revision::WindowsObservationRevisions>,
@@ -2344,6 +2368,19 @@ fn is_standalone_chromium_browser_process(pid: u32) -> bool {
 /// `--disable-backgrounding-*` flags backstop the same effect through the
 /// process-priority and renderer-throttling layers (Chromium suspends
 /// renderers on multiple signals).
+///
+/// 日本語
+/// 非表示で起動する Chromium に注入するスロットリング（throttling）回避フラグ（#1620）。
+///
+/// launch_app は SW_SHOWNOACTIVATE を使うため、起動したウィンドウは最初から前面にならない。
+/// Chromium の CalculateNativeWinOcclusion 機能はこれを「隠れている（occluded）」とみなし、
+/// タブが存在する間ずっとレンダラープロセスを停止させる。その結果、UIA ツリーにはブラウザの
+/// 枠（chrome）しか出ずページの DOM が見えず、PrintWindow も本文が真っ白になる。
+///
+/// 根本原因は CalculateNativeWinOcclusion。2 つの --disable-backgrounding-* フラグは、
+/// プロセス優先度とレンダラーのスロットリングという別の層から同じ現象を防ぐ保険
+/// （Chromium は複数のシグナルでレンダラーを停止させるため）。
+/// 【補足】下の inject_chromium_anti_throttling_flags() が LaunchAppTool の起動引数に混ぜ込む。
 const CHROMIUM_ANTI_THROTTLING_FLAGS: &[&str] = &[
     "--disable-features=CalculateNativeWinOcclusion",
     "--disable-backgrounding-occluded-windows",
@@ -2354,11 +2391,21 @@ const CHROMIUM_ANTI_THROTTLING_FLAGS: &[&str] = &[
 /// caller already has each one. Merges into an existing `--disable-features=`
 /// list rather than appending a second `--disable-features=` entry (Chromium
 /// has subtle merging rules across duplicate flags).
+///
+/// 日本語
+/// 呼び出し側がまだ指定していないフラグだけを extra_args の先頭に追加する。
+/// 既存の --disable-features= リストがあれば 2 つ目の --disable-features= を追加せずそこへ
+/// マージする（Chromium は重複フラグの統合ルールが分かりにくいため）。
+/// 【補足】Vec<String> を &mut で受け取り、呼び出し元の引数リストをその場で書き換える（Java の List を直接変更するのと同じ）。
 fn inject_chromium_anti_throttling_flags(extra_args: &mut Vec<String>) {
     const OCCLUSION_FEATURE: &str = "CalculateNativeWinOcclusion";
 
     // Merge `CalculateNativeWinOcclusion` into any existing
     // `--disable-features=` entry, or insert a fresh one at the front.
+    //
+    // 日本語
+    // CalculateNativeWinOcclusion を既存の --disable-features= に統合するか、
+    // なければ新しいエントリを先頭に挿入する。
     let has_occlusion = extra_args.iter().any(|a| {
         a.strip_prefix("--disable-features=")
             .map(|v| v.split(',').any(|f| f.trim() == OCCLUSION_FEATURE))
@@ -2376,6 +2423,7 @@ fn inject_chromium_anti_throttling_flags(extra_args: &mut Vec<String>) {
     }
 
     // Boolean toggles — insert at front only when not already present.
+    // ON/OFF 型のフラグ — まだ無い場合だけ先頭に挿入する。
     for flag in &[
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
@@ -2491,6 +2539,27 @@ async fn restore_after_input(
 /// than `HWND` directly) because `HWND` wraps `*mut c_void` which is
 /// `!Send` and would prevent this future from being scheduled on the
 /// multi-threaded tokio runtime.
+///
+/// 日本語
+/// 起動前に前面にあったウィンドウを、非同期ポーリングで前面に戻す（ベストエフォート）。
+/// LaunchAppTool が、従来の ShellExecuteExW による起動経路で macOS の FocusRestoreGuard と
+/// 同じ挙動を再現するために使う。UWP/AUMID 経路は launch_uwp::restore_foreground_best_effort で
+/// 独自に同期的に復元するので、ここは通らない。
+///
+/// 手順:
+/// 1. 起動したプロセス（pid）のハンドルが開ければ、短時間 WaitForInputIdle で待つ。
+///    新アプリのウィンドウ生成の最も不安定な時間帯をやり過ごしてから前面状態の観測を始めるため。
+/// 2. 100ms ごとに最大約 3 秒ポーリングし、GetForegroundWindow() が元の前面ウィンドウでなくなった
+///    （＝起動アプリが実際にフォーカスを奪った）時点で SetForegroundWindow(prior) を呼ぶ。
+///    先回りして戻すと、新アプリ自身のアクティブ化と競合して負けるため、奪われてから戻す。
+///
+/// UIAccess 権限のないプロセスからの SetForegroundWindow は Windows のフォアグラウンドロックで
+/// 制限され、黙って失敗することがある。失敗は trace レベルでログに残して続行する。
+/// 起動自体は成功しているのでエラーは返さない。
+///
+/// 注: prior_foreground_addr を HWND ではなく生の usize で受け取るのは、HWND が *mut c_void を
+/// 包んでいて !Send（スレッド間で移動できない型）であり、マルチスレッドの tokio ランタイムで
+/// この Future をスケジュールできなくなるため。
 async fn restore_foreground_polling_best_effort(prior_foreground_addr: usize, spawned_pid: u32) {
     use windows::Win32::Foundation::{CloseHandle, HWND};
     use windows::Win32::System::Threading::{
@@ -2530,12 +2599,23 @@ async fn restore_foreground_polling_best_effort(prior_foreground_addr: usize, sp
     // window creation. WaitForInputIdle returns when the process pumps
     // its first message — that's typically when the main window has
     // registered. Capped at 1s; the polling loop below covers the rest.
+    //
+    // 日本語
+    // フェーズ 1: 起動したプロセスが最初のウィンドウ生成を終えるのをベストエフォートで待つ。
+    // WaitForInputIdle はプロセスが最初のメッセージを処理した時点で戻る。通常はメインウィンドウが
+    // 登録されたタイミング。上限は 1 秒で、残りは下のポーリングループがカバーする。
     if spawned_pid != 0 {
         // PROCESS_SYNCHRONIZE is required by WaitForInputIdle;
         // PROCESS_QUERY_LIMITED_INFORMATION is a no-op extra that some
         // antivirus filters tolerate better than QUERY_INFORMATION.
         // OpenProcess result is also `!Send` (HANDLE), so do the open +
         // wait + close in one blocking task.
+        //
+        // 日本語
+        // WaitForInputIdle には PROCESS_SYNCHRONIZE が必要。PROCESS_QUERY_LIMITED_INFORMATION は
+        // 実質不要な追加権限だが、一部のウイルス対策フィルタは QUERY_INFORMATION より許容しやすい。
+        // OpenProcess の結果（HANDLE）も !Send なので、open・待機・close を 1 つのブロッキングタスク内で行う。
+        // 【補足】spawn_blocking は OS スレッドプールで同期処理を実行し、async ランタイムのワーカーを塞がない。
         let _ = tokio::task::spawn_blocking(move || unsafe {
             if let Ok(handle) = OpenProcess(
                 PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -2565,6 +2645,11 @@ async fn restore_foreground_polling_best_effort(prior_foreground_addr: usize, sp
     // Phase 2: poll for "spawned app became foreground", then flip back.
     // Reconstruct HWND only inside synchronous probes so the future state
     // never holds an `!Send` value across an await point.
+    //
+    // 日本語
+    // フェーズ 2: 「起動アプリが前面になった」ことをポーリングで検出し、元に戻す。
+    // HWND は同期的な確認処理の中でだけ組み立て、await をまたいで !Send な値を
+    // Future の状態に保持しないようにする。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         if std::time::Instant::now() >= deadline {
@@ -2739,6 +2824,13 @@ impl Tool for LaunchAppTool {
         // stays visually on top. UIA / PostMessage / set_value all keep
         // working against a minimized window; only screenshot and
         // delivery_mode:"foreground" pay a cost.
+        //
+        // 日本語
+        // ShellExecuteEx による起動で使う nShow。SW_SHOWNOACTIVATE は新ウィンドウにフォーカスを
+        // 奪わせないが、直前の最前面ウィンドウの上には描画される。SW_SHOWMINNOACTIVE はアクティブ化を
+        // せず、さらにウィンドウをタスクバーに最小化する。バックグラウンド作業をするエージェントには
+        // こちらが望ましい（ユーザーのターミナルが見た目上も前面に残る）。UIA / PostMessage / set_value は
+        // 最小化ウィンドウにも効く。コストがかかるのはスクリーンショットと delivery_mode:"foreground" だけ。
         let n_show: i32 = if start_minimized {
             windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE.0
         } else {
@@ -2858,6 +2950,16 @@ impl Tool for LaunchAppTool {
         // Skipped when `aumid` or `bundle_id` route through the UWP path
         // (packaged Edge is the exception; the desktop Edge channel is what
         // ships now and that goes through the ShellExecuteEx path below).
+        //
+        // 日本語
+        // #1620: 解決した起動対象が Chromium 系ブラウザ（Edge / Chrome / Brave / Vivaldi / Opera /
+        // Chromium / Arc / Thorium / Iridium / Yandex）なら、スロットリング回避フラグを自動注入する。
+        // launch_app は SW_SHOWNOACTIVATE でウィンドウを非アクティブのまま出すが、その場合 Chromium の
+        // 遮蔽（occlusion）判定がレンダラーを停止させ、UIA ツリーが空になり PrintWindow も真っ白になる。
+        // 下のフラグで、起動したプロセスが動いている間はこれを防ぐ。通常の対話的な利用には影響しない。
+        //
+        // aumid や bundle_id で UWP 経路を通る場合はスキップする（パッケージ版 Edge は例外。現在配布されて
+        // いるのはデスクトップ版 Edge で、それは下の ShellExecuteEx 経路を通る）。
         if launch_path_opt.is_some() || path_opt.is_some() || name_opt.is_some() {
             if let Some(t) = target.as_deref() {
                 if is_chromium_browser_target(t) {
@@ -3022,6 +3124,12 @@ impl Tool for LaunchAppTool {
         // Strict no-activation is available only for the desktop launch path.
         // UWP activation is broker-controlled and retains its existing
         // restore-after-activation behavior.
+        //
+        // 日本語
+        // 厳密な「アクティブ化しない」起動はデスクトップアプリの起動経路でのみ可能。
+        // UWP のアクティブ化はブローカー（OS 側）が制御するので、従来どおり
+        // 「アクティブ化後に前面を戻す」動作のままにする。
+        // 【補足】ForegroundLockGuard はスコープを抜けると（Drop で）ロックを解除する RAII ガード。
         let mut foreground_lock = if start_minimized && aumid_for_uwp.is_none() {
             Some(crate::input::ForegroundLockGuard::acquire())
         } else {
@@ -3097,6 +3205,14 @@ impl Tool for LaunchAppTool {
             // UI so that case fails fast with an error code; the timeout is the
             // backstop for any *other* blocking broker dialog (SmartScreen, an
             // elevation/consent surface) so a bad target can't hang the daemon.
+            //
+            // 日本語
+            // シェル起動にタイムアウトを設ける。未登録のプロトコルやファイル関連付けだと、ShellExecuteExW は
+            // 「これを開くには新しいアプリが必要です…」というモーダルダイアログを「セッション」のデスクトップに
+            // 出してブロックする。Session-0／ヘッドレスのデーモンはそれを見ることも閉じることもできず、
+            // 起動（とそのリクエスト）が永久に止まる。下の SEE_MASK_FLAG_NO_UI で関連付けなしのエラー UI を
+            // 抑止してその場合はエラーコードで即座に失敗させ、タイムアウトはそれ以外のブロックするダイアログ
+            // （SmartScreen、昇格／同意画面など）への保険として、不正な対象でデーモンが固まらないようにする。
             let launch = tokio::task::spawn_blocking(move || -> anyhow::Result<u32> {
                 use windows::core::{PCWSTR, PWSTR};
                 use windows::Win32::Foundation::CloseHandle;
@@ -3771,7 +3887,7 @@ impl Tool for LaunchAppTool {
             "bundle_id": bundle_id_response,
             "name":      display,
             "running":   true,
-            "active":    false,  // SW_SHOWNOACTIVATE — Swift's background-launch invariant
+            "active":    false,  // SW_SHOWNOACTIVATE — Swift's background-launch invariant （SW_SHOWNOACTIVATE — Swift 版の「バックグラウンド起動」不変条件）
             "windows":   windows_json,
         });
         ToolResult::text(summary).with_structured(structured)
@@ -3789,6 +3905,15 @@ fn posted_pixel_click_result(pid: u32, click_word: &str) -> ToolResult {
     }))
 }
 
+// 【補足】click ツール。指定方法は element_index（UIA 要素）か x,y（画像座標）の 2 通り。
+// invoke() の大まかな流れ:
+//   1. 引数検証（button / modifier / delivery_mode）と、必要なら NoActivateGuard で前面奪取を防止
+//   2. element_index 指定: MSAA 要素 → SendInput、UIA 要素 → Invoke/Toggle/SelectionItem/
+//      ExpandCollapse の順にパターンを試し、だめなら PostMessage や座標注入にフォールバック
+//   3. x,y 指定: UIA ヒットテスト → PostMessage の順に段階的に配送
+//   4. foreground 指定時は SendInput（前面を入れ替える本物のクリック）を使う
+// 結果は ToolResult の structured に path / verified / effect として返し、呼び出し側（エージェント）が
+// 次にどう確認・再試行すべきか判断できるようにする。
 pub struct ClickTool {
     state: Arc<ToolState>,
 }
@@ -3963,6 +4088,11 @@ impl Tool for ClickTool {
             // Click the HWND that owned the pixel before the driver overlay
             // moved there. The active SendInput path performs the foreground
             // swap and UIPI checks needed for Chromium and retained-mode apps.
+            //
+            // 日本語
+            // ドライバーのオーバーレイが移動してくる前にそのピクセルを所有していた HWND をクリックする。
+            // アクティブな SendInput 経路が、Chromium や retained-mode アプリに必要な前面の入れ替えと
+            // UIPI（権限レベル間の入力制限）チェックを行う。
             let send_result = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
                 let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::send_click_synthesized_active_mods(
@@ -4029,6 +4159,11 @@ impl Tool for ClickTool {
         // Surface 5: explicit rejection of unknown buttons so a typo doesn't fall
         // through to the SendInput `_ => MOUSEEVENTF_LEFTDOWN/UP` default and
         // silently emit a left-click. Empty / missing keeps back-compat.
+        //
+        // 日本語
+        // 対策箇所 5: 不明なボタン名は明示的に拒否する。タイプミスが SendInput の
+        // `_ => MOUSEEVENTF_LEFTDOWN/UP` というデフォルト分岐に落ちて黙って左クリックになるのを防ぐ。
+        // 空文字／未指定は後方互換のため従来どおり（左クリック）。
         let button_raw = args.str_or("button", "left").to_lowercase();
         if !matches!(button_raw.as_str(), "" | "left" | "right" | "middle") {
             return ToolResult::error(format!(
@@ -4046,6 +4181,12 @@ impl Tool for ClickTool {
         // window-less desktop-scope click above) can hold them; the background
         // UIA-Invoke / PostMessage rungs have no keyboard state to carry them, so
         // a modifier passed to a background click is necessarily ignored there.
+        //
+        // 日本語
+        // macOS の click の modifier 引数相当: 押したままにするキー（cmd/shift/option/ctrl）。
+        // これを保持できるのは SendInput 段（delivery_mode:"foreground" のピクセルタップと、上の
+        // ウィンドウなしデスクトップ全体クリック）だけ。バックグラウンドの UIA-Invoke / PostMessage 段には
+        // キーボード状態がないので、バックグラウンドクリックに渡した modifier は必然的に無視される。
         let modifiers: Vec<String> = args.str_array("modifier");
         let delivery = DeliveryMode::from_args(&args);
         if !modifiers.is_empty() && delivery != DeliveryMode::Foreground {
@@ -4070,6 +4211,14 @@ impl Tool for ClickTool {
         // foreground — the window still receives the click. Held for the whole
         // invoke; a no-op for delivery_mode:"foreground" (which wants the swap) and
         // when no window_id was given.
+        //
+        // 日本語
+        // 前面配送以外のすべてのクリックでは、処理中だけ対象ウィンドウを非アクティブ化可能
+        // （WS_EX_NOACTIVATE）にする。UIA-Invoke やクリックハンドラ内で自分をアクティブ化する対象
+        // （WPF の UIElement.Focus()、XAML、Tauri/WebView2）がユーザーの前面ウィンドウを奪えなくなる。
+        // クリック自体はウィンドウに届く。invoke の間ずっと保持する。delivery_mode:"foreground"
+        // （前面の入れ替えを望む）や window_id 未指定の場合は何もしない。
+        // 【補足】_noact 変数は使われないが、Drop されるまでガードを生かしておくために束縛している（RAII）。
         let mut _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
             (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
                 windows::Win32::Foundation::HWND(h as *mut _),
@@ -4124,6 +4273,16 @@ impl Tool for ClickTool {
             //     `accDoDefaultAction` here because LO's MSAA impl applies
             //     the change asynchronously and returns S_OK either way,
             //     so the visible behavior is the same as a center click.
+            //
+            // 日本語
+            // ── MSAA 経由の配送（SAL/VCL 系の対象）──
+            // MSAA 要素はロールに応じて振り分ける:
+            //   - BUTTONDROPDOWN への action:"expand" → キャッシュした矩形の右端（ドロップダウン矢印側）に
+            //     SendInput する。ピッカーが開く（例: LibreOffice Writer のフォントの色 → SALTMPSUBFRAME）。
+            //   - 既定のアクション／"invoke" → 中心に SendInput する（VCL コントロールの accDoDefaultAction と
+            //     同じ意味で、delivery_mode:"foreground" でも動く）。ここで accDoDefaultAction を呼ばないのは、
+            //     LibreOffice の MSAA 実装が変更を非同期に適用し常に S_OK を返すので、結果は中心クリックと同じだから。
+            // 【補足】MSAA は UIA より古い Windows のアクセシビリティ API。LibreOffice などは UIA ではなくこちらを公開する。
             if let Some((SnapshotKind::Msaa, role)) =
                 element_cache.get_element_kind_and_role(pid, hwnd, idx)
             {
@@ -4148,6 +4307,10 @@ impl Tool for ClickTool {
                             // arrow half. -4 puts the click safely inside
                             // the arrow region for the typical ~12-16 px
                             // arrow width VCL uses.
+                            //
+                            // 日本語
+                            // SplitButton の右端 — ドロップダウン矢印の部分。VCL の一般的な矢印幅（約 12〜16px）なら
+                            // -4 でクリック位置が確実に矢印領域内に入る。
                             (r - 4, (t + b) / 2)
                         }
                         None => {
@@ -4232,9 +4395,17 @@ impl Tool for ClickTool {
             // guard would wrongly block legitimate actions like opening a modal
             // from an off-screen button.
             // Step 2: pin overlay to target window, then animate to screen coords.
+            //
+            // 日本語
+            // 注: 画面外ガードはここではなく、下の配送経路ごと（前面の SendInput タップと、バックグラウンドの
+            // 座標注入）に適用する。バックグラウンドの UIA Invoke は要素がスクロールで見えているかに関係なく
+            // ハンドラを発火させるので、ここで一律にガードすると、画面外のボタンからモーダルを開くような
+            // 正当な操作まで誤って止めてしまう。
+            // 手順 2: オーバーレイを対象ウィンドウに固定し、画面座標までアニメーションさせる。
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, cx as f64, cy as f64).await;
             // Step 3: click pulse + actual click.
+            // 手順 3: クリックの波紋表示（pulse）と実際のクリック。
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -4249,6 +4420,12 @@ impl Tool for ClickTool {
             // even when foreground delivery was allowed; this reliably opens
             // WPF/WinUI menus and tree nodes whose visual click target is
             // transient or scroll-adjusted.
+            //
+            // 日本語
+            // 明示的なアクセシビリティ操作は意味的な要求であり、ピクセル操作のヒントではない。
+            // 前面配送が許可されていても expand は ExpandCollapsePattern 経由で行う。
+            // 見た目のクリック位置が一時的だったりスクロールでずれたりする WPF/WinUI のメニューや
+            // ツリーノードも、これなら確実に開ける。
             if action_req.as_deref() == Some("expand") {
                 let expand = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                     use windows::core::Interface;
@@ -4298,6 +4475,11 @@ impl Tool for ClickTool {
             // delivery; UIA Invoke would be background-safe (which they
             // rejected) and might fail on elements that don't support
             // InvokePattern anyway.
+            //
+            // 日本語
+            // delivery_mode:"foreground" — UIA Invoke を使わず、キャッシュした要素中心に SendInput する。
+            // 呼び出し側が明示的に前面配送を選んでいる。UIA Invoke はバックグラウンドでも安全な方法
+            // （呼び出し側はそれを選ばなかった）であり、そもそも InvokePattern 非対応の要素では失敗しうる。
             if delivery == DeliveryMode::Foreground {
                 // Foreground delivery is a real SendInput tap at (cx,cy); if the
                 // element is off-screen, scroll it into view and re-resolve so the
@@ -4306,6 +4488,13 @@ impl Tool for ClickTool {
                 // ScrollViewers report a clipped item as on-screen because its
                 // stale rectangle is still inside the outer HWND. Ask the item
                 // to scroll itself into view before trusting that rectangle.
+                //
+                // 日本語
+                // 前面配送は (cx,cy) への本物の SendInput タップ。要素が画面外ならスクロールで表示させて
+                // 座標を解決し直し、タップがタスクバーに落ちないようにする。それでも無理なら明確に失敗させる。
+                // 修飾キー付きの選択ではさらに強い事前確認が必要: 一部の WPF ScrollViewer は、古い矩形が外側の
+                // HWND 内にあるため、クリップされた項目を「画面上にある」と報告する。その矩形を信じる前に、
+                // 項目自身にスクロールして表示するよう依頼する。
                 let (cx, cy) = if !modifiers.is_empty() {
                     element_cache
                         .get_element_retained(pid, hwnd, idx)
@@ -4355,6 +4544,10 @@ impl Tool for ClickTool {
             // UIA and posted-message routes can report success without a
             // user-visible effect on an iconic target. Refuse before any
             // background route selects or dispatches its transport.
+            //
+            // 日本語
+            // UIA や PostMessage の経路は、最小化された対象ではユーザーに見える効果なしに成功を
+            // 報告しうる。バックグラウンド経路が配送手段を選んだり送ったりする前に拒否する。
             if let Some(result) = minimized_element_refusal(hwnd, idx, cx, cy, "clicking") {
                 return result;
             }
@@ -4362,6 +4555,11 @@ impl Tool for ClickTool {
             // left falls through to the UIA Invoke path below (already drives
             // WinUI3). Double-left lands via a double UIA Invoke; right/middle
             // can't both land and hold the contract → structured error.
+            //
+            // 日本語
+            // WinUI3 で delivery_mode:"background" のダブル／右／中クリック: 左シングルは下の UIA Invoke
+            // 経路に進む（既に WinUI3 を操作できる）。左ダブルは UIA Invoke 2 回で実現する。右／中クリックは
+            // 「確実に届く」と「前面を奪わない」の約束を両立できないので構造化エラーを返す。
             if delivery == DeliveryMode::Background
                 && (count > 1 || btn == "right" || btn == "middle")
             {
@@ -4377,6 +4575,12 @@ impl Tool for ClickTool {
             // changing foreground, z-order, or the real cursor. Keep AX for
             // target resolution and use the posted-message transport only for
             // the empirically verified single-left-click shape.
+            //
+            // 日本語
+            // Chromium の UIA Invoke は完全に隠れたレンダラーを前面に出してしまう。一方、対象を絞った
+            // PostMessage の左クリックなら前面ウィンドウ・重なり順・実カーソルを変えずにレンダラーへ届く。
+            // 対象の特定には AX（アクセシビリティ）を使い、PostMessage 配送は実測で確認済みの
+            // 「左シングルクリック」の形に限って使う。
             if delivery == DeliveryMode::Background
                 && btn == "left"
                 && count == 1
@@ -4410,6 +4614,14 @@ impl Tool for ClickTool {
             //     different patterns; keep PostMessage for now)
             //   - count > 1 (double-click semantics aren't an Invoke
             //     concept — PostMessage produces the actual WM_LBUTTONDBLCLK)
+            //
+            // 日本語
+            // まず UIA Invoke を試す（UWP / モダン XAML / Web コンテンツでは、PostMessage(WM_LBUTTONDOWN) が
+            // 外側の HWND に届いても内側の XAML/コンポジション要素には届かないため）。
+            // 次の場合は PostMessage にフォールバックする:
+            //   - 要素が InvokePattern 非対応（多くのテキスト入力、操作対象でない要素）
+            //   - 右クリック（UIA では ExpandCollapse / ShowContextMenu という別パターン。当面は PostMessage）
+            //   - count > 1（ダブルクリックは Invoke の概念にない。PostMessage なら実際に WM_LBUTTONDBLCLK を生成できる）
             let use_uia_invoke = (btn == "left" || btn == "middle") && count == 1;
             let observe_pending = use_uia_invoke && !crate::uia_worker::is_worker_process();
             let native_lifetime = cua_driver_core::tool::retain_dispatch_lifetime();
@@ -4425,6 +4637,11 @@ impl Tool for ClickTool {
                     // DOM event while occluded. Try the honest coordinate actuator
                     // first: it lands while visible and reports occlusion without
                     // raising the window when hidden.
+                    //
+                    // 日本語
+                    // Chromium への直接の UIA Invoke は、隠れていると DOM イベントを発火させずに S_OK を返すことがある。
+                    // そこで正直な座標アクチュエータを先に試す: 見えていれば確実に届き、隠れていれば
+                    // ウィンドウを前面に出さずに「遮蔽されている」と報告する。
                     if delivery == DeliveryMode::Background
                         && crate::input::is_chromium_target_window(hwnd)
                     {
@@ -4455,6 +4672,13 @@ impl Tool for ClickTool {
                         // is mid-flight (use-after-free → daemon crash). The guard
                         // lives to the end of this `if let` block, past every UIA
                         // pattern dispatch below; its Release fires when it drops.
+                        //
+                        // 日本語
+                        // 要素をキャッシュから「保持」して取り出す（キャッシュのロック下で AddRef）。同じ (pid, hwnd) への
+                        // 並行した get_window_state が、クリック処理中にこの要素を解放してしまう（use-after-free → デーモン
+                        // クラッシュ）のを防ぐため。ガードはこの if let ブロックの終わりまで（下のすべての UIA パターン
+                        // 呼び出しより後まで）生きており、Drop 時に Release される。
+                        // 【補足】AddRef/Release は COM の参照カウント。Java の GC と違い、手動で数を管理しないと解放済みメモリを触る。
                         if let Some(element_guard) =
                             element_cache.get_element_retained(pid, hwnd, idx)
                         {
@@ -4483,6 +4707,18 @@ impl Tool for ClickTool {
                             // fallthroughs, cua-driver couldn't drive WinUI3
                             // CheckBox / RadioButton / ComboBox because PostMessage
                             // doesn't reach their handlers (CoreInput dispatcher).
+                            //
+                            // 日本語
+                            // クリックの意味として具体的な順にパターンを試す:
+                            //   1. Invoke         - ボタン／ハイパーリンク（標準）
+                            //   2. Toggle         - チェックボックス（Invoke なし）
+                            //   3. SelectionItem  - ラジオボタン、リストボックスの項目
+                            //   4. ExpandCollapse - コンボボックス、ツリーノード
+                            // 各呼び出しは UWP の前面奪取回避（bypass）で包む。
+                            //
+                            // この順にした理由: PR #1699 の WinUI3 コントロール互換テストで、これらのパターン振り分けの抜けが
+                            // 見つかった。このフォールバックがないと、PostMessage が CoreInput ディスパッチャ経由のハンドラに
+                            // 届かないため、cua-driver は WinUI3 の CheckBox / RadioButton / ComboBox を操作できなかった。
                             if let Some(inv) = supported_click_pattern(
                                 unsafe { elem.GetCurrentPattern(UIA_InvokePatternId) }.and_then(
                                     |pattern| pattern.cast::<IUIAutomationInvokePattern>(),
@@ -4636,6 +4872,13 @@ impl Tool for ClickTool {
                 // confirms via screenshot. (The would_be_silently_dropped surfaces
                 // are diverted to `background_unavailable` below before reaching
                 // here, so a success here always means a real dispatch.)
+                //
+                // 日本語
+                // UIA の Invoke/Toggle/SelectionItem（または PostMessage／注入のフォールバック）は配送されたが、
+                // どれもドライバー側では結果を確認できない — UIA Invoke には読み戻し手段がない。
+                // そのため effect: unverifiable とし、呼び出し側がスクリーンショットで確認する。
+                // （黙って捨てられる would_be_silently_dropped な対象は、ここに来る前に下で background_unavailable へ
+                // 振り分けられるので、ここでの成功は必ず実際に配送されたことを意味する。）
                 Ok(Ok(msg)) => ToolResult::text(msg).with_structured(
                     json!({ "path": "ax", "verified": false, "effect": "unverifiable" }),
                 ),
@@ -4723,6 +4966,29 @@ impl Tool for ClickTool {
             // foreground delivery. Skip the UIA hit-test (UIA Invoke is
             // background-safe and would deliver the click without the
             // foreground swap the caller asked for).
+            //
+            // 日本語
+            // 画像座標（vision モードの x, y）によるクリックは「段階的」に配送する。trope-cua の参照実装
+            // （src/CuaDriver.Win/Tools/ClickTool.cs::InvokePixelClickAsync）と同じ構成:
+            //
+            //   1. 対象 HWND のサブツリーで UIA のヒットテストを行う。(sx, sy) にある最も深い
+            //      InvokePattern 対応要素が見つかれば Invoke() を呼ぶ。隠れていても動き、フォーカスも奪わない。
+            //      UWP / WebView2 / DirectComposition の描画面に届く「唯一の」経路（これらは入力を
+            //      WM_LBUTTONDOWN ではなく Windows.UI.Input 経由で受け取るため）。
+            //
+            //   2. UIA が false を返した場合（hwnd 内のそのピクセルに Invoke 可能な要素がない、または hwnd に
+            //      有用な UIA ツリーがない）、その画面座標にある最も深い子 HWND に
+            //      PostMessage(WM_LBUTTONDOWN/UP) を送る。UIA InvokePattern を持たない素の Win32 コントロール
+            //      （多くの編集フィールド、独自描画ウィジェット、ネイティブコンテナ）や UIA 非対応アプリに対応する。
+            //
+            // この組み合わせで、macOS が CGEventPostToPSN（pid 単位のイベント配送）で自然に得られる機能との
+            // 差を埋める: UIA は UWP 系を、PostMessage は素の Win32 を、どちらも重なり順の小細工なしで扱える。
+            // どちらの経路も OS のカーソルを動かさず、受信側をアクティブ化しない。
+            //
+            // UIA 経路は左／中のシングルクリックでのみ使う。右クリック（UIA に座標指定の ShowContextMenu はない）
+            // と複数回クリック（Invoke() は定義上 1 回きり）は直接 PostMessage に進む。
+            // delivery_mode:"foreground" の早期分岐 — 呼び出し側が明示的に前面配送を選んだ。UIA ヒットテストは
+            // 飛ばす（UIA Invoke はバックグラウンドでも安全に届いてしまい、要求された前面の入れ替えが起きないため）。
             if delivery == DeliveryMode::Foreground {
                 let mods_owned = modifiers.clone();
                 let send_result = tokio::task::spawn_blocking(move || {
@@ -4753,6 +5019,11 @@ impl Tool for ClickTool {
             // path, no element_index → no cached element to UIA-Invoke): these
             // can't both land and hold the contract on WinUI3 (posted input is
             // ignored, the pen injector steals foreground) → structured error.
+            //
+            // 日本語
+            // WinUI3 で delivery_mode:"background" のダブル／右／中クリック（ピクセル経路。element_index が
+            // ないので UIA-Invoke できるキャッシュ要素もない）: WinUI3 では「届く」と「約束を守る」を両立できない
+            // （PostMessage の入力は無視され、ペン入力注入は前面を奪う）→ 構造化エラーを返す。
             if delivery == DeliveryMode::Background
                 && (count > 1 || btn == "right" || btn == "middle")
             {
@@ -4765,6 +5036,10 @@ impl Tool for ClickTool {
             // Match the AX-addressed Chromium route above: the point remains
             // PX-resolved, but transport uses the background-safe posted
             // message path proven against the fully occluded fixture.
+            //
+            // 日本語
+            // 上の AX 指定の Chromium 経路と同じ: 座標は PX（ピクセル）で解決するが、配送には
+            // 完全に隠れたテスト環境で実証済みの、バックグラウンドでも安全な PostMessage 経路を使う。
             if delivery == DeliveryMode::Background
                 && btn == "left"
                 && count == 1
@@ -4792,6 +5067,11 @@ impl Tool for ClickTool {
             // the coordinate actuator before attempting any accessibility hit
             // test. The actuator itself distinguishes visible delivery from a
             // fully occluded structured refusal.
+            //
+            // 日本語
+            // 上と同様、Chromium の「偽の成功」を返す UIA Invoke を避け、アクセシビリティのヒットテストより
+            // 先に座標アクチュエータを使う。アクチュエータ自身が「見えていて届いた」か
+            // 「完全に隠れているので構造化して拒否」かを区別する。
             if delivery == DeliveryMode::Background && crate::input::is_chromium_target_window(hwnd)
             {
                 let btn2 = btn.clone();
@@ -4843,6 +5123,10 @@ impl Tool for ClickTool {
 
             // UIA did not land. Known dropped surfaces other than direct
             // Chromium (handled above) get one targeted injection attempt.
+            //
+            // 日本語
+            // UIA では届かなかった。直接の Chromium（上で処理済み）以外の「黙って捨てられる」既知の対象には、
+            // 対象を絞った入力注入を 1 回だけ試す。
             if delivery == DeliveryMode::Background
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -4871,9 +5155,19 @@ impl Tool for ClickTool {
             // foreground swap; the caller must verify the resulting fixture state.
             // Foreground was handled at the top, and known dropped surfaces use
             // the targeted-injection path above.
+            //
+            // 日本語
+            // delivery_mode:"background" で、黙って捨てられる対象でも UIA クリックでもない場合。素の Win32 や、
+            // UIA プロバイダーが一時的に使えない埋め込み Chromium が該当する。前面を入れ替えずに PostMessage を
+            // 試す。結果の状態は呼び出し側が確認する必要がある。前面配送は冒頭で処理済み、
+            // 既知の「捨てられる」対象は上の注入経路を使う。
 
             // bitmap pixels -> screen (DWM-frame origin + inset). Use
             // post_click_screen so we don't double-ClientToScreen.
+            //
+            // 日本語
+            // ビットマップのピクセル座標 → 画面座標（DWM フレームの原点 + インセット）。
+            // post_click_screen を使い、ClientToScreen の二重変換を避ける。
             let result = tokio::task::spawn_blocking(move || {
                 crate::input::post_click_screen(hwnd, sx_i, sy_i, count, &btn)
             })
@@ -4942,6 +5236,13 @@ mod pixel_click_transport_tests {
 /// translation + delivery_mode (UIA hit-test → PostMessage fallback), so it lands
 /// on the same pixel a px-click would. `Ok(())` on success; `Err(ToolResult)`
 /// short-circuits the caller. Mirrors macOS `tools::focus_by_pixel`.
+///
+/// 日本語
+/// キーボード系ツール（type_text / press_key / hotkey）用のピクセルフォーカス: キー入力の前に
+/// (x,y) をピクセルクリックして、レンダラーに本物のフォーカスを与える（キーボードツールの
+/// 「要素 px 操作」形式）。ClickTool と全く同じ座標変換と delivery_mode（UIA ヒットテスト →
+/// PostMessage フォールバック）を使うので、px クリックと同じピクセルに届く。成功時は Ok(())、
+/// Err(ToolResult) なら呼び出し側はそのまま返す。macOS の tools::focus_by_pixel に対応する。
 #[allow(clippy::too_many_arguments)]
 async fn focus_by_pixel(
     state: &Arc<ToolState>,
@@ -4987,6 +5288,7 @@ async fn focus_by_pixel(
         return Err(focus);
     }
     // Brief settle so the renderer registers focus before the keystrokes.
+    // キー入力の前にレンダラーがフォーカスを認識できるよう、少し待つ。
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     Ok(())
 }
@@ -5019,6 +5321,12 @@ fn wait_for_cached_element_keyboard_focus(
 /// in that case a real click at the accessibility-derived center is the
 /// bounded fallback. Both routes require `CurrentHasKeyboardFocus` read-back
 /// before any keyboard input is allowed to leave the driver.
+///
+/// 日本語
+/// 所有するトップレベル HWND が前面になったと確認できた後で、UIA の子要素に正確にフォーカスを当てる。
+/// Chromium のプロバイダーは UIA の SetFocus を拒否することがあり、その場合はアクセシビリティ情報から
+/// 求めた中心を実際にクリックするのが範囲を限ったフォールバック。どちらの経路でも、キーボード入力を
+/// ドライバーから送る前に CurrentHasKeyboardFocus の読み戻し確認を必須とする。
 fn focus_cached_element_for_foreground(
     element_cache: &crate::uia::cache::BoundElementCache,
     pid: u32,
@@ -5032,6 +5340,12 @@ fn focus_cached_element_for_foreground(
     // which would make the enclosing verify-before-SendInput transaction
     // fail closed. The foreground route has already activated the exact HWND,
     // so focus the cached element directly and verify it below.
+    //
+    // 日本語
+    // fg_bypass はバックグラウンド専用の盾: Chromium では UIA 実行中にトップレベル HWND を無効化し、
+    // プロバイダーが自分をアクティブ化できないようにする。しかし Windows では無効化された前面ウィンドウは
+    // すぐに前面を失うので、外側の「確認してから SendInput」トランザクションが安全側に失敗してしまう。
+    // 前面経路では正確な HWND を既にアクティブ化済みなので、キャッシュ要素へ直接フォーカスし、下で確認する。
     let set_focus = element_cache.focus_element(pid, hwnd, element_index);
     if set_focus.is_ok()
         && wait_for_cached_element_keyboard_focus(
@@ -5081,6 +5395,12 @@ impl Tool for TypeTextTool {
             // Windows uses character-by-character PostMessage(WM_CHAR) to the
             // window's focused child — there's no UIA equivalent of
             // AXSelectedText wired up yet, so it's always the synthesis path.
+            //
+            // 日本語
+            // 説明文は Swift の TypeTextTool.swift から移植し、Windows の配送方法の注記を加えたもの。
+            // Swift はまず AXSetAttribute(kAXSelectedText) を試し、だめなら CGEvent で 1 文字ずつ合成する。
+            // Windows ではウィンドウのフォーカス中の子に PostMessage(WM_CHAR) で 1 文字ずつ送る。
+            // AXSelectedText に当たる UIA の仕組みはまだ配線していないので、常に合成経路になる。
             description: "Insert text into the target pid via character-by-character \
                 PostMessage(WM_CHAR) to the focused window. No focus steal.\n\n\
                 Special keys (Return, Escape, arrows, Tab) go through `press_key` / \
@@ -5216,6 +5536,13 @@ impl Tool for TypeTextTool {
         // UIA/WM_CHAR path can't establish on its own, then fall through to the
         // focused-window WM_CHAR path below (which lands once focused). Reuses
         // ClickTool's exact coordinate translation + delivery_mode. Mirrors macOS.
+        //
+        // 日本語
+        // ── px 形式: ピクセルクリックでフォーカスし、フォーカス中の要素に入力する ──
+        // 「要素 px 操作」として x,y（element_index なし）を渡す: フィールドをピクセルクリックして
+        // Chromium/Electron のレンダラーに、UIA や WM_CHAR では作れない本物のキーボードフォーカスを与え、
+        // その後下のフォーカス中ウィンドウへの WM_CHAR 経路に進む（フォーカスがあれば届く）。
+        // ClickTool と同じ座標変換と delivery_mode を使う。macOS 版と同じ。
         {
             let px = args.get("x").and_then(|v| v.as_f64());
             let py = args.get("y").and_then(|v| v.as_f64());
@@ -5246,6 +5573,9 @@ impl Tool for TypeTextTool {
                 }
                 // elem_idx stays None → the type path below writes to the now-
                 // focused element via the WM_CHAR (key_events) rung.
+                //
+                // 日本語
+                // elem_idx は None のまま → 下の入力経路が、フォーカスされた要素へ WM_CHAR（key_events）段で書き込む。
             }
         }
 
@@ -5261,6 +5591,12 @@ impl Tool for TypeTextTool {
         // target makes that a no-op while the value still gets set. Safe because
         // type_text never uses the SendInput foreground-swap path. No-op for
         // delivery_mode:"foreground" and when no window_id was given.
+        //
+        // 日本語
+        // click と同じ「前面に出さない」ガード: XAML/WPF の ValuePattern.SetValue ハンドラは
+        // UIElement.Focus()→SetForegroundWindow を呼ぶが、対象に WS_EX_NOACTIVATE を付けておけば
+        // それは無効になり、値の設定だけが行われる。type_text は SendInput による前面入れ替え経路を
+        // 使わないので安全。delivery_mode:"foreground" と window_id 未指定の場合は何もしない。
         let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
             (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
                 windows::Win32::Foundation::HWND(h as *mut _),
@@ -5300,6 +5636,11 @@ impl Tool for TypeTextTool {
         // dropping the text at the prompt (observed on Windows 11 ARM64).
         // Classify terminal delivery before the foreground SendInput branch so
         // an explicit foreground retry cannot bypass the hard refusal.
+        //
+        // 日本語
+        // ネイティブの ConsoleHost は合成した Unicode イベントをすべて受け付けたうえで、プロンプトでは
+        // テキストを捨ててしまうことがある（Windows 11 ARM64 で観測）。前面の SendInput 分岐より前に
+        // ターミナルへの配送方針を判定し、明示的な前面リトライでも強制拒否を回避できないようにする。
         match crate::terminal::type_text_policy(hwnd, delivery.is_foreground()) {
             crate::terminal::TypeTextPolicy::Unsupported => {
                 return crate::terminal::native_consolehost_type_text_error(hwnd);
@@ -5316,6 +5657,11 @@ impl Tool for TypeTextTool {
         // Refuse known background drops before the final WM_CHAR path. WPF is
         // conditional: indexed text still has a working UIA ValuePattern route,
         // while unindexed text would be posted to the top-level and disappear.
+        //
+        // 日本語
+        // 最後の WM_CHAR 経路の前に、バックグラウンドで捨てられると分かっている対象を拒否する。
+        // WPF は条件付き: 要素番号付きのテキストには UIA ValuePattern という動く経路があるが、
+        // 番号なしのテキストはトップレベルに送られて消えてしまう。
         if delivery == DeliveryMode::Background
             && (crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
                 || (elem_idx.is_none() && crate::input::delivery::is_wpf_target_window(hwnd)))
@@ -5332,10 +5678,21 @@ impl Tool for TypeTextTool {
         // silently dropped. Honest by construction: if the foreground swap is
         // rejected (daemon not at UIAccess integrity), it returns an error
         // rather than a false success.
+        //
+        // 日本語
+        // delivery_mode:"foreground" — 短時間の前面入れ替え（send_text_synthesized）付きで明示的に
+        // SendInput の Unicode 入力を行う。press_key の前面経路と対になる。VCL/LibreOffice の文書グリッドなど、
+        // PostMessage WM_CHAR が黙って捨てられる対象に届く段。構造上正直で、前面の入れ替えが拒否された
+        // 場合（デーモンが UIAccess 整合性レベルでない）は偽の成功ではなくエラーを返す。
         if delivery == DeliveryMode::Foreground {
             // Resolve the optional click fallback before entering the atomic
             // activation/focus/input transaction. The focus itself happens
             // only after exact top-level foreground is confirmed.
+            //
+            // 日本語
+            // アクティブ化／フォーカス／入力をまとめた不可分のトランザクションに入る前に、
+            // 任意のクリックによるフォールバック先を解決しておく。フォーカス自体は、
+            // 正確なトップレベルが前面になったと確認できた後でのみ行う。
             let focus_target = if let Some(idx) = elem_idx {
                 let (cx, cy) = match element_cache.get_element_center(pid, hwnd, idx as usize) {
                     Some(center) => center,
@@ -5400,6 +5757,10 @@ impl Tool for TypeTextTool {
         // Pin the agent-cursor overlay above the target window so the synthetic
         // cursor stays sandwiched at z+1 of the type target for the full
         // duration of the keystrokes (both XAML/UIA and PostMessage paths).
+        //
+        // 日本語
+        // エージェントカーソルのオーバーレイを対象ウィンドウの上に固定し、キー入力の間ずっと
+        // （XAML/UIA 経路でも PostMessage 経路でも）合成カーソルが入力先の z+1 に挟まるようにする。
         pin_overlay_above(&cursor_key, hwnd);
 
         // Glide the agent cursor onto the field being typed into, so the viewer
@@ -5437,6 +5798,17 @@ impl Tool for TypeTextTool {
         //    guard blocks any self-foreground — so it never raises. Auto-falls-
         //    back to the WM_CHAR path below if the element has no ValuePattern
         //    (most legacy Win32 EDITs consume WM_CHAR fine without focus steal).
+        //
+        // 日本語
+        // CUA-543 の振り分け: PostMessage WM_CHAR はモダンな XAML / WinUI3 ホストに届かない。
+        // 対象がそれらで、かつ呼び出し側が element_index を指定している場合は、UIA の
+        // ValuePattern.SetValue を使う（set_value ツールと同じ処理で、モダン Notepad / WinUI3 で動作確認済み）。
+        // 従来の Win32 は「フォーカスを奪わない」性質を保つため PostMessage 経路のまま。
+        // ── 自動振り分け — 呼び出し側はフレームワークを知らなくてよい ──
+        // 1. element_index があれば、まず UIA ValuePattern.SetValue を試す: WPF / WinForms / UWP / XAML や
+        //    多くの Web 入力で動き、キー入力ではなくアクセシビリティ経由で値を設定し、_noact ガードが
+        //    自己前面化を防ぐので前面に出ることはない。要素に ValuePattern がなければ下の WM_CHAR 経路へ
+        //    自動でフォールバックする（従来の Win32 EDIT の多くはフォーカスを奪わずに WM_CHAR を受け付ける）。
         if let Some(idx) = elem_idx {
             let idx = idx as usize;
             let text_for_uia = text.clone();
@@ -5467,6 +5839,12 @@ impl Tool for TypeTextTool {
                     // does NOT stop; the EnableWindow shield does (disabled
                     // top-level can't be foregrounded) while the a11y-channel
                     // SetValue still lands. Same fix as the UIA Invoke path.
+                    //
+                    // 日本語
+                    // SetValue をホストの自己前面化から守る。Chromium/Electron（や XAML）の ValuePattern.SetValue
+                    // ハンドラは SetForegroundWindow(self) を呼び、これは WS_EX_NOACTIVATE では止められない。
+                    // EnableWindow による盾なら止められる（無効化されたトップレベルは前面になれない）一方、
+                    // アクセシビリティ経由の SetValue はちゃんと届く。UIA Invoke 経路と同じ対処。
                     crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
                         // ValuePattern has no caret/selection insertion API. Preserve
                         // the current document and append as the deterministic
@@ -5516,6 +5894,16 @@ impl Tool for TypeTextTool {
                 // types (WPF / WinForms / UWP / XAML) pay nothing. The signal is
                 // the window class — Chromium and every Electron host expose
                 // `Chrome_WidgetWin_*` (see `is_chromium_target_window`).
+                //
+                // 日本語
+                // 描画面を考慮した検証（macOS の type_text と同じ）。Electron/Chromium の Web 入力では、UIA 層が
+                // ValuePattern.SetValue を受け付け、ValuePattern.CurrentValue でそのまま返してくるのに、
+                // レンダラー／DOM は値を一度も受け取っていないことがある。つまり読み戻しの「確認」は中間層の
+                // こだまであって真実ではない（Slack 検索で AX が偽の確認を返した件の Windows 版）。
+                // そこでは verified と主張しない: 真実はスクリーンショットだけで、次の段は要素 px 操作。
+                // UIA の値経路で確認済みとしようとする場合だけ判定するので、ネイティブ UIA の型
+                // （WPF / WinForms / UWP / XAML）には負担がない。判定材料はウィンドウクラスで、Chromium と
+                // すべての Electron ホストは Chrome_WidgetWin_* を公開する（is_chromium_target_window 参照）。
                 let ax_echo_surface =
                     verify == "confirmed" && crate::input::is_chromium_target_window(hwnd);
                 let verified = verify == "confirmed" && !ax_echo_surface;
@@ -5556,6 +5944,10 @@ impl Tool for TypeTextTool {
                         // Electron UIA echo → the element px action is the next rung,
                         // not foreground (it's a renderer-focus problem, not an
                         // activation one).
+                        //
+                        // 日本語
+                        // Electron の UIA のこだま → 次の段は要素 px 操作であって前面配送ではない
+                        // （アクティブ化ではなくレンダラーのフォーカスの問題なので）。
                         s["escalation"] = serde_json::json!({
                             "recommended": "px",
                             "reason": "Electron/web surface — the UIA write was echoed \
@@ -5569,6 +5961,7 @@ impl Tool for TypeTextTool {
                 });
             }
             // ValuePattern unavailable → fall through to the WM_CHAR path.
+            // ValuePattern が使えない → WM_CHAR 経路に進む。
         }
 
         // 2. No element_index on a WPF target: WM_CHAR is dropped and there's no
@@ -5577,6 +5970,13 @@ impl Tool for TypeTextTool {
         //    background. Prefer supplying an element_index (path 1, UIA SetValue —
         //    never raises); otherwise surface background_unavailable so the agent
         //    escalates to delivery_mode:"foreground".
+        //
+        // 日本語
+        // 2. WPF 対象で element_index がない場合: WM_CHAR は捨てられ、SetValue する要素もない。
+        //    唯一のバックグラウンド手段は見えない形でフォーカスを奪う（SendInput）ことだったが、macOS に
+        //    合わせた約束ではバックグラウンドでそれを禁じている。element_index を渡すこと（手順 1 の
+        //    UIA SetValue — 前面に出ない）を推奨し、なければ background_unavailable を返して
+        //    エージェントに delivery_mode:"foreground" へ切り替えさせる。
         if elem_idx.is_none() && crate::input::delivery::is_wpf_target_window(hwnd) {
             return crate::input::delivery::background_unavailable_error(
                 hwnd,
@@ -5878,6 +6278,10 @@ impl Tool for PressKeyTool {
             name: "press_key".into(),
             // Description ported from Swift `PressKeyTool.swift` with
             // Windows-specific transport note (PostMessage WM_KEYDOWN/UP).
+            //
+            // 日本語
+            // 説明文は Swift の PressKeyTool.swift から移植し、Windows 固有の配送方法
+            // （PostMessage WM_KEYDOWN/UP）の注記を加えたもの。
             description: "Press and release a single key, delivered directly to the target pid's \
                 top-level window via PostMessage(WM_KEYDOWN/WM_KEYUP). The target does NOT need \
                 to be frontmost — no focus steal.\n\n\
@@ -6000,6 +6404,12 @@ impl Tool for PressKeyTool {
         // plain background post path (the focus-click already handled fronting if
         // foreground), so skip the background_unavailable check + foreground swap
         // below. Mirrors macOS press_key.
+        //
+        // 日本語
+        // px 形式: ピクセルクリックでフォーカスし、キーはフォーカス中の要素に送る。
+        // click の座標変換と delivery_mode を再利用する。その後は通常のバックグラウンド PostMessage 経路で
+        // 配送する（前面配送ならフォーカス用クリックがすでに前面化を済ませている）ので、下の
+        // background_unavailable チェックと前面入れ替えは飛ばす。macOS の press_key と同じ。
         let px_focus = {
             let px = args.get("x").and_then(|v| v.as_f64());
             let py = args.get("y").and_then(|v| v.as_f64());
@@ -6054,6 +6464,10 @@ impl Tool for PressKeyTool {
 
         // Classify known background drops before touching UIA focus. Focusing
         // first made an honest Chromium refusal transiently activate the target.
+        //
+        // 日本語
+        // UIA でフォーカスを触る前に、バックグラウンドで捨てられる既知の対象を判定する。
+        // 先にフォーカスすると、本来正直に拒否すべき Chromium の対象を一時的にアクティブ化してしまっていた。
         let event_kind = if mods.is_empty() {
             EventKind::Keystroke
         } else {
@@ -6071,6 +6485,12 @@ impl Tool for PressKeyTool {
         // WS_EX_NOACTIVATE. Their proven-safe pixel route establishes renderer
         // focus with a posted click, so reuse that route at the AX element's
         // cached center.
+        //
+        // 日本語
+        // W1: 要素を指定したキー入力には、トップレベル HWND だけでなくコントロール自身のフォーカス先が必要。
+        // 埋め込み WebView のホストは、WS_EX_NOACTIVATE 下でも UIA の SetFocus でフレームを
+        // アクティブ化しうる。安全が実証済みのピクセル経路は PostMessage のクリックでレンダラーに
+        // フォーカスを作るので、AX 要素のキャッシュ済み中心座標でその経路を再利用する。
         let background_webview_focus = elem_idx.is_some()
             && delivery == DeliveryMode::Background
             && crate::input::has_chromium_descendant(hwnd);
@@ -6108,6 +6528,12 @@ impl Tool for PressKeyTool {
             // owns a guard around the click itself, then releases it before its
             // renderer settle period. This is the exact route already proven by
             // the PX background cell, including targeted injection fallback.
+            //
+            // 日本語
+            // 共通のピクセル処理を呼ぶ前に外側のガードを解放する。ClickTool はクリック自体をガードで包み、
+            // レンダラーが落ち着くのを待つ前に解放する。これは PX バックグラウンドのテストセルで実証済みの
+            // 経路そのもの（対象を絞った注入フォールバックも含む）。
+            // 【補足】noact.take() は Option から中身を取り出して None にし、drop で即座にガードを解除する。
             drop(noact.take());
             if let Err(error) = focus_by_pixel(
                 &self.state,
@@ -6149,6 +6575,10 @@ impl Tool for PressKeyTool {
         // Foreground: send_key_synthesized takes the SetForegroundWindow path.
         // Skipped when px-focus already fronted/clicked the target — the key then
         // goes via the plain background post path below.
+        //
+        // 日本語
+        // 前面配送: send_key_synthesized は SetForegroundWindow を使う経路。px フォーカスですでに
+        // 前面化／クリック済みなら飛ばし、キーは下の通常のバックグラウンド PostMessage 経路で送る。
         if !px_focus && delivery == DeliveryMode::Foreground {
             let focus_target = elem_idx.map(|idx| {
                 let point = element_cache.get_element_center(pid, hwnd, idx as usize);
@@ -6224,6 +6654,11 @@ impl Tool for HotkeyTool {
             // Windows-specific dispatch (UIA accelerator for XAML; SendInput
             // for legacy Win32 with modifiers per #1614 / #1618; PostMessage
             // for modifier-less keys).
+            //
+            // 日本語
+            // 説明文は Swift の HotkeyTool.swift から移植し、Windows 固有の配送方法を加えたもの
+            // （XAML には UIA のアクセラレータ、修飾キー付きの従来 Win32 には SendInput（#1614 / #1618）、
+            // 修飾キーなしのキーには PostMessage）。
             description: "Press a combination of keys simultaneously — e.g. `[\"ctrl\", \"c\"]` \
                 for Copy, `[\"ctrl\", \"shift\", \"t\"]` for reopen-closed-tab. Dispatch is \
                 target-aware:\n\n\
@@ -6435,6 +6870,11 @@ impl Tool for HotkeyTool {
         // (e.g. Ctrl+V into a Chromium input). A background pixel focus does not
         // make Chromium's modifier PostMessage path reliable, so it still goes
         // through the capability guard below; foreground remains explicit.
+        //
+        // 日本語
+        // px 形式: ピクセルクリックでフォーカスし、キーの組み合わせはフォーカス中のフィールドに作用する
+        // （例: Chromium の入力欄への Ctrl+V）。バックグラウンドのピクセルフォーカスをしても Chromium の
+        // 修飾キー付き PostMessage 経路は信頼できないので、下の可否ガードは引き続き通す。前面配送は明示指定のみ。
         let px_focus = {
             let px = args.get("x").and_then(|v| v.as_f64());
             let py = args.get("y").and_then(|v| v.as_f64());
@@ -6590,6 +7030,34 @@ impl Tool for HotkeyTool {
         // still required after a PX focus click: PostMessage does not update
         // global modifier state, so Chromium never observes Ctrl+Shift+H as a
         // chord even though the renderer control is focused.
+        //
+        // 日本語
+        // XAML 以外の対象。振り分けの考え方は 3 つ:
+        //   1. PostMessage WM_KEYDOWN/UP — 前面の入れ替えもフォーカスの奪取もない。修飾キーの状態は
+        //      GetKeyState ではなく LPARAM のビットに入るので、メッセージから直接修飾キーを読むアプリ
+        //      （Chromium の Browser::HandleKeyboardEvent、Chromium レンダラーの入力処理、あらゆる Web アプリ）は
+        //      Ctrl+X を正しく認識する。TranslateAccelerator 経由で GetKeyState を見るアプリ
+        //      （LibreOffice、FAR、従来の Notepad）では修飾キーが押されていないように見え、アクセラレータが発火しない。
+        //   2. SendInput によるホットキー合成 — イベントを「システム入力キュー」に積む。システム全体の
+        //      GetKeyState が更新されるので、TranslateAccelerator 系アプリも Ctrl+S を本物のアクセラレータと
+        //      認識する。代償として、SendInput を正しい HWND に届けるため短時間前面を入れ替える。
+        //      **前面を奪わない約束に反する唯一の経路**なので、本当に必要なアプリに限って使う。
+        //
+        // 振り分け:
+        //   - 修飾キーなし → PostMessage（アクセラレータの心配がない）。
+        //   - 修飾キーあり + Chromium 系 → PostMessage。Chromium はアクセラレータを
+        //     Browser::HandleKeyboardEvent で処理し、修飾キーは GetKeyState ではなく WM_KEYDOWN の LPARAM から
+        //     直接読む。すべての Chromium ブラウザ（Chrome/Edge/Brave/Arc/Vivaldi）と Electron アプリ
+        //     （Slack/VS Code/Discord/Teams/Notion）は is_chromium_target_window で Chromium と判定され、
+        //     前面を奪わない経路になる。
+        //   - 修飾キーあり + Chromium 以外の Win32 → SendInput（TranslateAccelerator 経路）。前面入れ替えあり。
+        // delivery_mode:"foreground" — 明示的に SendInput で前面を入れ替える（TranslateAccelerator 型アプリを
+        // 動かす経路）。Background 呼び出しでここまで来たなら、このキーの組み合わせはこの対象で黙って捨てられない
+        // （捨てられるなら上の判定で早期 return している）ので、PostMessage のまま前面を奪わない約束を守る。
+        // 前面配送はシステムキュー経由の配送を明示的に要求するもの。PX フォーカスクリックの後でも必要:
+        // PostMessage はグローバルな修飾キー状態を更新しないので、レンダラーのコントロールにフォーカスが
+        // あっても Chromium は Ctrl+Shift+H を同時押しとして認識しない。
+        // 【補足】結果として現在の実装は「前面配送なら SendInput、それ以外は PostMessage」という単純な判定になっている。
         let use_send_input = delivery == DeliveryMode::Foreground;
         let focus_target = elem_idx.map(|idx| {
             let point = element_cache.get_element_center(pid, hwnd, idx);
@@ -7079,6 +7547,12 @@ impl Tool for SetValueTool {
         // the target makes that a no-op while the value is still set, so a
         // background SetValue can't steal the user's foreground. Held across the
         // whole write. (No-op for delivery_mode:"foreground".)
+        //
+        // 日本語
+        // 前面に出さないガード: WPF/XAML のオートメーションピアは ValuePattern.SetValue 中に
+        // UIElement.Focus() → SetForegroundWindow を呼ぶ。対象に WS_EX_NOACTIVATE を付けると値は設定
+        // されたままそれが無効になり、バックグラウンドの SetValue がユーザーの前面を奪えなくなる。
+        // 書き込みの間ずっと保持する（delivery_mode:"foreground" では何もしない）。
         let _noact = if crate::input::delivery::DeliveryMode::from_args(&args)
             != crate::input::delivery::DeliveryMode::Foreground
         {
@@ -7147,6 +7621,12 @@ impl Tool for SetValueTool {
             // SetForegroundWindow, which WS_EX_NOACTIVATE alone does not stop;
             // disabling the host for the duration does, while the a11y-channel
             // write still lands. (No-op shield for non-XAML/non-Chromium hosts.)
+            //
+            // 日本語
+            // まず ValuePattern を試す（テキスト入力、編集可能なコンボボックスなど）。
+            // SetValue は EnableWindow による回避策で守る: Chromium/Electron（や XAML）の SetValue ハンドラは
+            // SetForegroundWindow で自分を前面化し、WS_EX_NOACTIVATE だけでは止められない。処理中ホストを
+            // 無効化すれば止められ、アクセシビリティ経由の書き込みは届く（XAML/Chromium 以外では何もしない）。
             if let Ok(pattern) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) } {
                 if let Ok(vp) = pattern.cast::<IUIAutomationValuePattern>() {
                     let set =
@@ -7264,6 +7744,12 @@ impl Tool for ScrollTool {
         // event at the screen point via SendInput. The wheel routes to whatever
         // window is under (x,y). up/down map to a vertical wheel (sign), and
         // left/right to a horizontal wheel; `amount` is the tick count.
+        //
+        // 日本語
+        // ── ウィンドウなし・画面絶対座標の分岐（デスクトップが対象）──
+        // pid/window_id なし + 数値の x,y + デスクトップ範囲 → SendInput でその画面座標にホイールイベントを
+        // 合成する。ホイールは (x,y) の下にあるウィンドウに届く。up/down は縦ホイール（符号で向き）、
+        // left/right は横ホイールに対応し、amount はノッチ（tick）数。
         let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
         let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
         let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
@@ -7434,6 +7920,9 @@ impl Tool for ScrollTool {
                 if delivery == DeliveryMode::Background {
                     // Keep WS_EX_NOACTIVATE armed through any WebView handler
                     // queued by the UIA operation.
+                    //
+                    // 日本語
+                    // UIA 操作がキューに積んだ WebView のハンドラが実行される間も WS_EX_NOACTIVATE を有効にしておく。
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     if let Some(previous_addr) = prev_fg_addr {
                         use windows::Win32::Foundation::HWND;
@@ -7484,6 +7973,12 @@ impl Tool for ScrollTool {
         // delivery_mode:"foreground") is now a real recovery because scroll's
         // foreground path is implemented below (SendInput wheel reaches the
         // Chromium/GTK targets PostMessage can't).
+        //
+        // 日本語
+        // delivery_mode:"background" — WM_VSCROLL/HSCROLL は Chromium で黙って捨てられ、GTK でもそうなりうる。
+        // 標準の構造化エラー background_unavailable を返す。その対処法（bring_to_front +
+        // delivery_mode:"foreground"）は、下で scroll の前面経路が実装されている（PostMessage が届かない
+        // Chromium/GTK にも SendInput のホイールなら届く）ので、実際に回復手段として機能する。
         if delivery == DeliveryMode::Background
             && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseScroll)
         {
@@ -7498,6 +7993,12 @@ impl Tool for ScrollTool {
         // so it lands where PostMessage WM_*SCROLL is dropped. Mirrors the
         // desktop-scope wheel branch above; `by` (line/page) folds into the tick
         // count (page ≈ 3 detents).
+        //
+        // 日本語
+        // delivery_mode:"foreground" — 対象ウィンドウの画面中心で SendInput の MOUSEEVENTF_WHEEL を送る
+        // （send_wheel_synthesized）。ホイールはカーソル下のウィンドウに届く（Chromium/GTK が受け付ける
+        // キュー由来の入力）ので、PostMessage の WM_*SCROLL が捨てられる対象にも届く。上のデスクトップ範囲の
+        // ホイール分岐と同じ方式で、by（line/page）は tick 数に換算する（page ≈ 3 ノッチ）。
         if delivery == DeliveryMode::Foreground {
             let (horizontal, sign) = match direction.as_str() {
                 "up" => (false, 1),
@@ -7649,6 +8150,16 @@ impl Tool for ScrollTool {
 /// `(sx, sy)` via SendInput with foreground restoration before returning and return
 /// `Some(result)`. Returns `None` for non-Chromium targets so the caller
 /// proceeds to its normal PostMessage path.
+///
+/// 日本語
+/// Chromium/Electron のウィンドウは PostMessage のマウスイベントを黙って捨てる — 入力スレッドが
+/// SendInput 由来のイベントしか受け付けないため（#1623）。ClickTool は Chromium 対象を自動で
+/// SendInput に振り分けるが、DoubleClickTool / RightClickTool はそうしていなかったので、
+/// Electron アプリ（Obsidian、VS Code、Slack など）への要素／ピクセル操作は post_click_screen に
+/// 到達して黙って空振りしていた。これらのツール向けに同じ早期分岐を用意する（#1984）: hwnd が
+/// Chromium ウィンドウなら、画面座標 (sx, sy) に button のクリックを count 回 SendInput で送り、
+/// 戻る前に前面を元に戻して Some(result) を返す。Chromium 以外なら None を返し、
+/// 呼び出し側は通常の PostMessage 経路に進む。
 async fn chromium_click_short_circuit(
     hwnd: u64,
     sx: i32,
@@ -7668,6 +8179,10 @@ async fn chromium_click_short_circuit(
     // Capture the pre-click foreground so the poller can restore it even if
     // Chromium re-activates itself from a renderer-side handler (same pattern
     // and rationale as the ClickTool Chromium branch).
+    //
+    // 日本語
+    // クリック前の前面ウィンドウを記録し、Chromium がレンダラー側のハンドラから自分を再アクティブ化しても
+    // ポーラーが元に戻せるようにする（ClickTool の Chromium 分岐と同じパターン・理由）。
     let foreground_target = crate::win32::capture_foreground_target(hwnd);
     let prev_fg_addr =
         unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize };
@@ -7707,6 +8222,23 @@ async fn chromium_click_short_circuit(
 /// already relies on for single-click. Runs blocking COM, so call inside
 /// `spawn_blocking`. Returns `Some(Ok)` on success, `Some(Err)` if Invoke
 /// failed, `None` if the element isn't cached or has no InvokePattern.
+///
+/// 日本語
+/// キャッシュ済みの WinUI3 要素に対し、UIA の InvokePattern.Invoke() を count 回（最低 2 回）立て続けに呼ぶ。
+/// 素早い 2 回の Invoke はシステムのダブルクリック時間内に収まるので、Button の Click ハンドラが
+/// ダブルクリックとしてまとめる（テストハーネスは last_action=double_click を記録する）。
+///
+/// WinUI3 要素に届くバックグラウンドの手段はこれ**だけ**: コンテンツアイランドは PostMessage の
+/// WM_*BUTTON を無視し（実測: PostMessage の右クリックでは RightTapped が発火しない）、ペン／タッチの
+/// 合成入力はクリックでフレームをアクティブ化してしまう（8 回中 8 回前面を奪った）。UIA の配送は
+/// 入力キューではなくアクセシビリティ経由。
+///
+/// 約束: XAML の Invoke ハンドラは SetFocus() → SetForegroundWindow(self) を呼び、これは EnableWindow に
+/// よる UWP 回避策では止まらない（実測: 素のダブル Invoke で前面を奪った）。そこで連続呼び出しの間
+/// フレームを**非アクティブ化可能**（NoActivateGuard による WS_EX_NOACTIVATE）に保ち、Windows に
+/// 自己アクティブ化を拒否させる（ClickTool がシングルクリックで使っているのと同じガード）。
+/// ブロッキングする COM 呼び出しなので spawn_blocking 内で呼ぶこと。成功で Some(Ok)、Invoke 失敗で
+/// Some(Err)、要素がキャッシュにないか InvokePattern がなければ None を返す。
 fn winui3_uia_multi_invoke(
     element_cache: &crate::uia::cache::BoundElementCache,
     pid: u32,
@@ -7722,6 +8254,10 @@ fn winui3_uia_multi_invoke(
     };
     // Hold the frame non-activatable so the XAML Invoke handler's
     // SetFocus()→SetForegroundWindow(self) is refused for the whole burst.
+    //
+    // 日本語
+    // 連続呼び出しの間フレームを非アクティブ化可能に保ち、XAML の Invoke ハンドラによる
+    // SetFocus()→SetForegroundWindow(self) を拒否させる。
     let _noact =
         crate::input::NoActivateGuard::arm(windows::Win32::Foundation::HWND(hwnd as *mut _));
     let elem: IUIAutomationElement = unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
@@ -7830,6 +8366,11 @@ impl Tool for DoubleClickTool {
             // (two addressing modes, AXOpen analogue on Windows is not yet
             // wired up — element path always falls back to a stamped pixel
             // double-click via PostMessage).
+            //
+            // 日本語
+            // 説明文は Swift の DoubleClickTool.swift の仕様から移植したもの（指定方法は 2 通り。Windows では
+            // AXOpen に相当する仕組みをまだ配線していないので、要素指定でも常に PostMessage による
+            // ピクセル位置のダブルクリックにフォールバックする）。
             description: "Double-click against a target pid. Two addressing modes:\n\n\
                 - `element_index` + `window_id` (from the last `get_window_state` snapshot \
                 of that window) — synthesizes a stamped pixel double-click at the element's \
@@ -7987,6 +8528,14 @@ impl Tool for DoubleClickTool {
             // → last_action=double_click, held non-activatable so no foreground
             // swap. If the element has no InvokePattern, a background double-
             // click isn't expressible → structured error.
+            //
+            // 日本語
+            // WinUI3 で delivery_mode:"background"（既定）: ペン／タッチの注入はクリックでコンテンツアイランドを
+            // アクティブ化し（8 回中 8 回前面を奪う）、フレーム／アイランドへの PostMessage の WM_*BUTTON は
+            // 空振りする（実測）。キャッシュ要素への UIA Invoke 2 回だけが約束を守ってダブルクリックを届ける方法で、
+            // XAML の Click ハンドラが 2 回発火し last_action=double_click になる。非アクティブ化可能に保つので
+            // 前面の入れ替えもない。要素に InvokePattern がなければバックグラウンドのダブルクリックは表現できない
+            // → 構造化エラー。
             if delivery == DeliveryMode::Background {
                 if let Some(r) =
                     winui3_background_gesture(&element_cache, pid, hwnd, Some(idx), 2, "left").await
@@ -7999,6 +8548,11 @@ impl Tool for DoubleClickTool {
             // actuator (system input queue, NO foreground swap), exactly like
             // ClickTool, instead of refusing. Only error if injection can't
             // express this click (e.g. right/middle on such a target).
+            //
+            // 日本語
+            // delivery_mode:"background"（既定）: Chromium/Electron と GTK は PostMessage のクリックを黙って捨てる
+            // （#1984）ので、拒否せず ClickTool と同様に座標アクチュエータ（システム入力キュー、前面入れ替えなし）
+            // で注入する。注入でこのクリックを表現できない場合（例: その種の対象への右／中クリック）だけエラーにする。
             if delivery == DeliveryMode::Background
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -8019,6 +8573,7 @@ impl Tool for DoubleClickTool {
                 };
             }
             // delivery_mode:"foreground" — route through SendInput at the cached coords.
+            // delivery_mode:"foreground" — キャッシュ済み座標に SendInput で送る。
             if delivery == DeliveryMode::Foreground {
                 let send_result = tokio::task::spawn_blocking(move || {
                     crate::input::send_click_synthesized_active_mods(hwnd, cx, cy, 2, "left", &[])
@@ -8033,6 +8588,7 @@ impl Tool for DoubleClickTool {
                 };
             }
             // Chromium/Electron silently drops PostMessage clicks (#1984) — route via SendInput.
+            // Chromium/Electron は PostMessage のクリックを黙って捨てる（#1984）— SendInput に振り分ける。
             if let Some(r) =
                 chromium_click_short_circuit(hwnd, cx, cy, 2, "left", pid, "double-click").await
             {
@@ -8092,6 +8648,11 @@ impl Tool for DoubleClickTool {
             // background double-click on WinUI3 only lands via UIA Invoke on a
             // cached element, which the pixel path doesn't have → structured
             // error (caller retries with delivery_mode:foreground or uses element_index).
+            //
+            // 日本語
+            // WinUI3 で delivery_mode:"background"（ピクセル経路、element_index なし）: WinUI3 へのバックグラウンドの
+            // ダブルクリックはキャッシュ要素への UIA Invoke でしか届かないが、ピクセル経路にはそれがない
+            // → 構造化エラー（呼び出し側は delivery_mode:foreground で再試行するか element_index を使う）。
             if delivery == DeliveryMode::Background {
                 if let Some(r) =
                     winui3_background_gesture(&element_cache, pid, hwnd, None, 2, "left").await
@@ -8101,6 +8662,10 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"background" (default): inject via the coordinate actuator
             // (no foreground swap) for targets that drop posted clicks (#1984).
+            //
+            // 日本語
+            // delivery_mode:"background"（既定）: PostMessage のクリックを捨てる対象（#1984）には、
+            // 座標アクチュエータで注入する（前面入れ替えなし）。
             if delivery == DeliveryMode::Background
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -8121,6 +8686,7 @@ impl Tool for DoubleClickTool {
                 };
             }
             // delivery_mode:"foreground" — SendInput at screen coords with FG swap.
+            // delivery_mode:"foreground" — 前面を入れ替えて画面座標に SendInput する。
             if delivery == DeliveryMode::Foreground {
                 let send_result = tokio::task::spawn_blocking(move || {
                     crate::input::send_click_synthesized_active_mods(
@@ -8143,6 +8709,7 @@ impl Tool for DoubleClickTool {
             }
             let (xi, yi) = (px as i32, py as i32);
             // Chromium/Electron silently drops PostMessage clicks (#1984) — route via SendInput.
+            // Chromium/Electron は PostMessage のクリックを黙って捨てる（#1984）— SendInput に振り分ける。
             if let Some(r) =
                 chromium_click_short_circuit(hwnd, sx_i, sy_i, 2, "left", pid, "double-click").await
             {
@@ -8188,6 +8755,11 @@ impl Tool for RightClickTool {
             // Windows uses PostMessage(WM_RBUTTONDOWN/UP); the AXShowMenu
             // analogue (UIA ShowContextMenu) is not yet wired up, so element
             // path falls through to the pixel recipe at the cached center.
+            //
+            // 日本語
+            // 説明文は Swift の RightClickTool.swift の仕様から移植したもの。Windows では
+            // PostMessage(WM_RBUTTONDOWN/UP) を使う。AXShowMenu に相当する UIA の ShowContextMenu はまだ
+            // 配線していないので、要素指定でもキャッシュ済み中心座標でのピクセル方式に進む。
             description: "Right-click against a target pid. Two addressing modes:\n\n\
                 - `element_index` + `window_id` (from the last `get_window_state` snapshot \
                 of that window) — posts WM_RBUTTONDOWN/UP at the element's cached on-screen \
@@ -8340,6 +8912,12 @@ impl Tool for RightClickTool {
             // island ignores posted WM_RBUTTON (measured: RightTapped never
             // fired), and the pen-barrel injector click-activates the frame.
             // Return the structured error (retry with delivery_mode:foreground).
+            //
+            // 日本語
+            // WinUI3 で delivery_mode:"background": 右クリックは「届く」と「約束を守る」を両立できない — UIA には
+            // 右クリック用パターンがなく、コンテンツアイランドは PostMessage の WM_RBUTTON を無視し（実測:
+            // RightTapped が発火しない）、ペンのバレルボタン注入はクリックでフレームをアクティブ化する。
+            // 構造化エラーを返す（delivery_mode:foreground で再試行させる）。
             if delivery == DeliveryMode::Background {
                 if let Some(r) =
                     winui3_background_gesture(&element_cache, pid, hwnd, Some(idx), 1, "right")
@@ -8351,6 +8929,10 @@ impl Tool for RightClickTool {
             // delivery_mode:"background" (default): try coordinate injection (no
             // foreground swap) for drop-prone targets (#1984); a right-click
             // injection that the actuator can't express falls back to the error.
+            //
+            // 日本語
+            // delivery_mode:"background"（既定）: 入力が捨てられやすい対象（#1984）には座標注入を試す
+            // （前面入れ替えなし）。アクチュエータで表現できない右クリック注入はエラーにフォールバックする。
             if delivery == DeliveryMode::Background
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -8384,6 +8966,7 @@ impl Tool for RightClickTool {
                 };
             }
             // Chromium/Electron silently drops PostMessage clicks (#1984) — route via SendInput.
+            // Chromium/Electron は PostMessage のクリックを黙って捨てる（#1984）— SendInput に振り分ける。
             if let Some(r) =
                 chromium_click_short_circuit(hwnd, cx, cy, 1, "right", pid, "right-click").await
             {
@@ -8442,6 +9025,10 @@ impl Tool for RightClickTool {
             // delivery_mode:"background" on WinUI3: right-click can't land while
             // holding the contract (no UIA right-click, posted WM_RBUTTON
             // ignored, pen-barrel injector steals foreground) → structured error.
+            //
+            // 日本語
+            // WinUI3 で delivery_mode:"background": 右クリックは約束を守ったまま届けられない（UIA に右クリックがなく、
+            // PostMessage の WM_RBUTTON は無視され、ペンのバレルボタン注入は前面を奪う）→ 構造化エラー。
             if delivery == DeliveryMode::Background {
                 if let Some(r) =
                     winui3_background_gesture(&element_cache, pid, hwnd, None, 1, "right").await
@@ -8451,6 +9038,10 @@ impl Tool for RightClickTool {
             }
             // delivery_mode:"background" (default): try coordinate injection (no
             // foreground swap) for drop-prone targets (#1984).
+            //
+            // 日本語
+            // delivery_mode:"background"（既定）: 入力が捨てられやすい対象（#1984）には座標注入を試す
+            // （前面入れ替えなし）。
             if delivery == DeliveryMode::Background
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
@@ -8492,6 +9083,7 @@ impl Tool for RightClickTool {
             }
             let (xi, yi) = (px as i32, py as i32);
             // Chromium/Electron silently drops PostMessage clicks (#1984) — route via SendInput.
+            // Chromium/Electron は PostMessage のクリックを黙って捨てる（#1984）— SendInput に振り分ける。
             if let Some(r) =
                 chromium_click_short_circuit(hwnd, sx_i, sy_i, 1, "right", pid, "right-click").await
             {
@@ -8713,6 +9305,14 @@ impl Tool for DragTool {
         // the structured error so the caller retries with delivery_mode:foreground
         // (a WinUI3 Slider can also be set with the set_value tool, which uses
         // UIA RangeValuePattern and holds the contract).
+        //
+        // 日本語
+        // WinUI3 で delivery_mode:"background": ポインタのドラッグは「届く」と「約束を守る」を両立できない。
+        // コンテンツアイランドはシステムキュー経由の本物のポインタ入力しか受け付けず（ペン／タッチ注入なら
+        // 届くが、クリックでフレームをアクティブ化してしまう: 8 回中 8 回前面を奪った）、PostMessage の WM_*
+        // ドラッグメッセージは無視し、UIA にはドラッグに相当する仕組みがない。構造化エラーを返して
+        // delivery_mode:foreground で再試行させる（WinUI3 の Slider なら、UIA RangeValuePattern を使い
+        // 約束を守れる set_value ツールでも値を設定できる）。
         if delivery == DeliveryMode::Background {
             if let Some(r) = winui3_background_gesture(
                 &crate::uia::cache::BoundElementCache::from_resolved(
@@ -8736,6 +9336,12 @@ impl Tool for DragTool {
         // synthetic-pen drag injection instead of refusing. No foreground swap,
         // no cursor move; the target is held non-activatable + cloaked for the
         // stroke (mirrors the click pen path).
+        //
+        // 日本語
+        // delivery_mode:"background" — PostMessage のドラッグが黙って捨てられる場合（Chromium/WPF/GTK の
+        // キャンバスはウィンドウごとのキューではなくシステム入力キューからマウスを読む）は、拒否せずに
+        // 座標指定の合成ペンによるドラッグ注入にフォールバックする。前面入れ替えもカーソル移動もなく、
+        // ストローク中は対象を非アクティブ化可能 + クローク（cloak: 非表示化）状態に保つ（クリックのペン経路と同じ）。
         if delivery == DeliveryMode::Background
             && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseMove)
         {
@@ -8789,6 +9395,12 @@ impl Tool for DragTool {
         // state, so those targets see a button-up world during the drag
         // and never start tracking). Subject to the same UIAccess
         // foreground-lock constraint as send_click_synthesized.
+        //
+        // 日本語
+        // delivery_mode:"foreground" — SendInput によるドラッグ。WPF の Slider のつまみ（や、ドラッグ処理中に
+        // GetKeyState をポーリングするフレームワーク全般）に必要。PostMessage はスレッドごとの入力状態を
+        // 更新しないので、そうした対象はドラッグ中も「ボタンが離されている」と見なし追跡を始めない。
+        // send_click_synthesized と同じく UIAccess とフォアグラウンドロックの制約を受ける。
         if delivery == DeliveryMode::Foreground {
             let btn_fg = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
@@ -8836,6 +9448,13 @@ impl Tool for DragTool {
         // structured background_unavailable error so callers escalate to
         // delivery_mode:"foreground" per the documented ladder instead of
         // trusting a drag that did nothing.
+        //
+        // 日本語
+        // PostMessage によるバックグラウンドのドラッグでは、トップレベルウィンドウの移動やリサイズはできない。
+        // タイトルバー／枠のドラッグは OS の対話的な移動・リサイズ用モーダルループが処理し、それを動かせるのは
+        // 本物のポインタ入力だけ。PostMessage の WM_MOUSEMOVE は捨てられ、「成功」しても実際には何も起きない。
+        // 開始点をヒットテストし、構造化エラー background_unavailable で拒否する。呼び出し側は何もしなかった
+        // ドラッグを信じる代わりに、文書化された段階に従って delivery_mode:"foreground" に切り替える。
         let nc_hit = tokio::task::spawn_blocking(move || {
             crate::input::mouse::non_client_move_resize_hit(hwnd, sx_from, sy_from)
         })
@@ -8884,6 +9503,10 @@ impl Tool for DragTool {
             // Screen-coord, deepest-child variant: routes the gesture to the
             // child control under the start point (e.g. a WinForms Panel),
             // not the top-level frame that would ignore it.
+            //
+            // 日本語
+            // 画面座標・最も深い子ウィンドウ版: 操作を開始点の下にある子コントロール（例: WinForms の Panel）に
+            // 届ける。トップレベルのフレームに送るとそれは無視されてしまう。
             crate::input::mouse::post_drag_screen(
                 hwnd,
                 sx_from,
@@ -9528,6 +10151,34 @@ impl Tool for CheckPermissionsTool {
         // is one PowerShell spawn (~100-200ms) per check_permissions call,
         // which is acceptable — check_permissions is a low-frequency,
         // user-initiated diagnostic, not a hot path.
+        //
+        // 日本語
+        // elevated は、従来の UAC 昇格フラグ TokenIsElevated ではなく、デーモンの実際のトークン整合性レベル
+        // （integrity level, IL）を報告する。cua-driver にとって重要な 2 つのケースで両者は食い違う:
+        //
+        //   1. RID-500 の組み込み Administrator — RID 500 には UAC の分割トークンがない
+        //      （既定で FilterAdministratorToken=0）ので常に High IL で動く。TokenIsElevated は false
+        //      （UAC プロンプトを経ていない）だが、IL は High で管理者レベルの操作は問題なくできる。
+        //
+        //   2. RunLevel=Highest で登録され AtLogon で起動されるタスクスケジューラ経由のプロセス —
+        //      タスクスケジューラは UAC プロンプトを通さずにユーザーの完全な管理者トークンを渡すので、
+        //      IL は High なのに TokenIsElevated は false になる。RID-500 以外の管理者ユーザーでの
+        //      cua-driver 自動起動タスクはこれが普通 — デーモンは High IL（AppContainer をまたぐ UIA が動き、
+        //      電卓のような UWP アプリも問題なく操作できる）なのに、従来のフラグは「標準ユーザー」と報告し、
+        //      #1602 / #1601 を追っていた全員を混乱させた。issue #1640 参照。
+        //
+        // #1646 / dogfood 第 3 回: PR #1647 のプロセス内 windows-rs による TokenIntegrityLevel の実装でも
+        // IL を誤報告した。cuademo の dogfood VM で外部から確認したところ、明らかに High IL
+        // （デーモンの pid に対して PowerShell の C# から直接 Win32 で読むと RID 0x3000）のデーモンが、
+        // 自身の check_permissions では Medium IL（RID 0x2000）と報告した。どちらも同じ Win32 API
+        // （OpenProcess + OpenProcessToken + GetTokenInformation(TokenIntegrityLevel=25)）を使っているのに
+        // 結果が食い違った。根本原因は不明 — windows-rs クレートのバインディングと名前付きパイプサーバーの
+        // スレッドのセキュリティコンテキストの微妙な相互作用か、単体テストでは再現しない Vec バッファの
+        // アラインメント問題かもしれない。RevertToSelf + OpenProcess(GetCurrentProcessId()) でも直らなかった。
+        //
+        // 現実的な回避策: PowerShell を起動し、正しい IL を返すと確認済みの同じ C# Win32 ヘルパーを実行する。
+        // check_permissions 1 回につき PowerShell 起動 1 回（約 100〜200ms）のコストがかかるが、
+        // check_permissions は頻度の低い、ユーザー主導の診断なので許容できる（ホットパスではない）。
         const HIGH_IL_RID: u32 = 0x3000;
 
         let il_rid: Option<u32> = read_self_integrity_level_via_powershell();
@@ -9585,12 +10236,26 @@ impl Tool for CheckPermissionsTool {
 /// PowerShell exits non-zero or stdout isn't a u32. Spawns one short-lived
 /// `powershell.exe` process per call; only used from `check_permissions`,
 /// which is a low-frequency, user-initiated diagnostic.
+///
+/// 日本語
+/// PowerShell を起動し P/Invoke ベースの C# ヘルパーを実行して、現在のプロセスのトークン整合性
+/// レベル（RID）を読む。プロセス内の windows-rs 方式をやめた理由は CheckPermissionsTool::invoke の
+/// 長いコメントを参照（issue #1646 / dogfood 第 3 回）。
+///
+/// 成功時は Some(rid)（例: High なら 0x3000）、PowerShell が非 0 で終了したか標準出力が u32 で
+/// なければ None を返す。呼び出しごとに短命な powershell.exe を 1 つ起動する。使うのは
+/// 頻度の低いユーザー主導の診断である check_permissions からだけ。
 fn read_self_integrity_level_via_powershell() -> Option<u32> {
     let pid = std::process::id();
     // Inline the same C# helper we verified externally on the dogfood VM.
     // Heredoc-wrap (`@" ... "@`) avoids shell-escape acrobatics around the
     // C# braces / double-quotes. The `Write-Output` at the end is parsed
     // as a plain integer.
+    //
+    // 日本語
+    // dogfood VM で外部から検証したのと同じ C# ヘルパーを埋め込む。ヒアドキュメント（@" ... "@）で
+    // 包むことで、C# の波括弧やダブルクォートのエスケープの手間を避ける。末尾の Write-Output は
+    // 単なる整数として解析される。
     let script = format!(
         r#"
 $ErrorActionPreference = 'Stop'
@@ -10199,6 +10864,19 @@ impl Tool for TypeTextCharsTool {
 // `kill_app` is the force-terminate escalation — `taskkill /F` equivalent —
 // keyed on pid. Marked `destructive: true` so MCP clients with permission
 // gating prompt before invoking.
+//
+// 日本語
+// ── kill_app ──
+// pid を指定してプロセスを強制終了する。背景:
+//   * Win32 / GDI アプリは WM_CLOSE（PostMessage による Alt+F4）に素直に応じるので、
+//     X ボタンの click や自前のホットキー操作で足りる。
+//   * UWP / WinUI3 アプリ（電卓、フォト、モダンな設定、Win11 の Notepad）にはバックグラウンド化の
+//     仕組みがあり、WM_CLOSE を受け付けても終了せず「最小化して一時停止」の経路に回す。協調的な
+//     閉じるボタン操作では、どんな丁寧な終了要求にも生き残る孤児プロセスが残る。実際の再現は CUA-541
+//     （WINDOWS_CLAUDE_CODE_TEST_PLAN.md の Test G で CalculatorApp.exe が 3 つ残った）を参照。
+//
+// kill_app は強制終了への切り替え手段（taskkill /F 相当）で、pid をキーにする。
+// destructive: true を付けているので、権限確認のある MCP クライアントは実行前にユーザーへ確認する。
 
 // ── invoke_menu ───────────────────────────────────────────────────────────
 // メニュー項目の実行。
@@ -10236,6 +10914,13 @@ fn menu_refusal(message: String) -> ToolResult {
 /// no application meaning but makes this process the owner of the most recent
 /// input, allowing a bounded retry without sending a real shortcut or text to
 /// whichever application currently has focus.
+///
+/// 日本語
+/// ネイティブメニューを目に見える形で操作するためにウィンドウをアクティブ化する。テスト／ユーザーの
+/// セッションがしばらく操作されていないと、現在の前面スレッドにアタッチしていても Windows は最初の
+/// 前面化要求を拒否することがある。名前のない予約済みキーはアプリにとって意味を持たないが、
+/// このプロセスを「直近の入力の所有者」にできるので、現在フォーカスを持つアプリに本物のショートカットや
+/// 文字を送ることなく、回数を限って再試行できる。
 fn activate_window_for_menu(hwnd: windows::Win32::Foundation::HWND) -> Result<bool, String> {
     let (activated, assisted) = unsafe { crate::input::force_foreground_assisted(hwnd) };
     if activated {
@@ -10606,6 +11291,11 @@ impl Tool for BringToFrontTool {
         // trick mirrors `send_key_synthesized` (input/keyboard.rs:313-345)
         // and is validated by `flash-repro/16-edge-launch-fg.ps1` for the
         // Edge launch focus-steal recovery case.
+        //
+        // 日本語
+        // 前面の入れ替えはブロッキングスレッドで実行する。AttachThreadInput の手法は send_key_synthesized
+        // （input/keyboard.rs:313-345）と同じで、Edge 起動時のフォーカス奪取からの回復ケースについては
+        // flash-repro/16-edge-launch-fg.ps1 で検証済み。
         let outcome =
             tokio::task::spawn_blocking(move || -> Result<(u64, u64, bool, bool), String> {
                 use windows::Win32::Foundation::HWND;
@@ -10652,6 +11342,13 @@ impl Tool for BringToFrontTool {
                 // denies focus. SWP_NOACTIVATE → no focus steal; SetWindowPos z-order
                 // is not gated by the foreground-lock / UIAccess. This is the same
                 // technique the delivery_mode:"foreground" pointer path uses.
+                //
+                // 日本語
+                // まずロック不要の重なり順の引き上げを行う: ウィンドウを通常帯の最上位に上げ
+                // （HWND_TOPMOST→HWND_NOTOPMOST で強制的に最前面へ出す手法）、フォアグラウンドロックで
+                // フォーカスが拒否されても「見た目上は」最前面に出す。SWP_NOACTIVATE なのでフォーカスは奪わず、
+                // SetWindowPos による重なり順の変更はフォアグラウンドロックや UIAccess の制限を受けない。
+                // delivery_mode:"foreground" のポインタ経路と同じ手法。
                 let raised = unsafe {
                     let a = SetWindowPos(
                         target,
@@ -10678,6 +11375,10 @@ impl Tool for BringToFrontTool {
 
                 // The caller explicitly requested a visible transition, so the
                 // shared foreground helper may claim the most-recent-input token.
+                //
+                // 日本語
+                // 呼び出し側が明示的に目に見える切り替えを要求しているので、共通の前面化ヘルパーが
+                // 「直近の入力」トークンを取得してもよい。
                 let _ = unsafe { crate::input::force_foreground_assisted(target) };
                 let now_fg = unsafe { GetForegroundWindow() };
 
@@ -10830,6 +11531,10 @@ impl Tool for KillAppTool {
         // Run the syscalls on a blocking thread — TerminateProcess + the
         // WaitForSingleObject confirmation are both blocking, and we don't
         // want to stall the tokio reactor.
+        //
+        // 日本語
+        // システムコールはブロッキングスレッドで実行する — TerminateProcess と WaitForSingleObject による
+        // 確認はどちらもブロックするので、tokio のリアクター（イベントループ）を止めたくない。
         let outcome = tokio::task::spawn_blocking(move || -> Result<(), String> {
             use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
             use windows::Win32::System::Threading::{
@@ -10841,6 +11546,12 @@ impl Tool for KillAppTool {
             // PROCESS_TERMINATE | PROCESS_SYNCHRONIZE lets us both kill the
             // target AND wait for the OS to fully reap it (so the caller's
             // follow-up list_apps reflects the change immediately).
+            //
+            // 日本語
+            // SAFETY: windows-rs の OpenProcess は Result<HANDLE> を返す。
+            // PROCESS_TERMINATE | PROCESS_SYNCHRONIZE で、対象の終了と、OS による完全な回収の待機の両方ができる
+            // （呼び出し側の続く list_apps にすぐ反映されるように）。
+            // 【補足】Rust の慣習で、unsafe ブロックの安全性の根拠を SAFETY: コメントに書く。
             let h = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid_v) }
                 .map_err(|e| {
                 format!(
@@ -10858,12 +11569,18 @@ impl Tool for KillAppTool {
             // reap kernel structures. WAIT_TIMEOUT is treated as a soft
             // success (the kill request landed; the process may take a
             // little longer to disappear from list_apps).
+            //
+            // 日本語
+            // WaitForSingleObject で待ち、戻った時点でプロセスが確実に消えていると呼び出し側が仮定できるようにする。
+            // 上限は 2 秒 — TerminateProcess は実際には同期的だが、OS がカーネル構造を回収するのに少し時間がかかる。
+            // WAIT_TIMEOUT は「緩い成功」として扱う（終了要求は届いており、list_apps から消えるまで少し
+            // かかるかもしれないだけ）。
             let wait_status = unsafe { WaitForSingleObject(h, 2000) };
             let _ = unsafe { CloseHandle(h) };
 
             match (term_result, wait_status) {
                 (Ok(()), s) if s == WAIT_OBJECT_0 => Ok(()),
-                (Ok(()), _) => Ok(()), // killed, wait timed out — caller can re-check
+                (Ok(()), _) => Ok(()), // killed, wait timed out — caller can re-check （終了済み・待機はタイムアウト — 呼び出し側で再確認できる）
                 (Err(e), _) => Err(format!(
                     "TerminateProcess(pid={pid_v}) failed: {e}. The handle was opened \
                      successfully but the kill itself was rejected; this is unusual for \
@@ -11752,6 +12469,7 @@ mod chromium_flag_injection_tests {
         let mut args = vec!["--disable-features=Foo,Bar".to_string()];
         inject_chromium_anti_throttling_flags(&mut args);
         // Should NOT have two --disable-features= entries.
+        // --disable-features= のエントリが 2 つあってはならない。
         let dfe: Vec<_> = args
             .iter()
             .filter(|a| a.starts_with("--disable-features="))
@@ -11776,12 +12494,13 @@ mod chromium_flag_injection_tests {
 
     #[test]
     fn preserves_user_url_argument_after_flags() {
-        let mut args = vec!["file:///C:/test_page.html".to_string()];
+        let mut args = vec!["file:///C:/test_page.html".to_string()]; // 【補足】file:/// 形式のテスト用 URL を 1 つだけ含む引数リスト
         inject_chromium_anti_throttling_flags(&mut args);
         // URL must still be present.
         // URL が引き続き含まれていること。
         assert!(args.iter().any(|a| a == "file:///C:/test_page.html"));
         // All three flags now in args.
+        // 3 つのフラグがすべて args に含まれていること。
         assert!(args
             .iter()
             .any(|a| a == "--disable-features=CalculateNativeWinOcclusion"));

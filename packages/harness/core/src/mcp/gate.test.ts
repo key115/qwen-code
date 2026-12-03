@@ -19,8 +19,15 @@ import {
   type McpServerGate,
 } from './gate.js';
 
+// 【補足】このファイルの役割: ./gate.ts の MCP サーバー利用可否ゲートを検証する。
+// McpSettingsGate は設定の許可リスト（mcp.allowed）と除外リスト（mcp.excluded）だけを見て
+// 「このサーバーをこのセッションで使ってよいか」を決める既定実装。McpManager が生成し、
+// 各サーバーの接続前に evaluate() で判定される。企業ポリシー等でサーバーを禁止する入口なので、
+// 判定順・大文字小文字の扱い・別名（permissionAliases）の扱いを厳密に確認している。
+
 const gate = new McpSettingsGate();
 
+// 【補足】既定値（command: 'node' のサーバー 'docs'、リストは空）に overrides を重ねた判定リクエストを作る。
 function request(overrides: Partial<McpGateRequest> = {}): McpGateRequest {
   return {
     config: Object.assign(new MCPServerConfig(), { command: 'node' }),
@@ -36,6 +43,7 @@ describe('McpSettingsGate', () => {
     expect(gate.evaluate(request())).toEqual({ allowed: true });
   });
 
+  // 【補足】許可リストが空でなく、そこに名前が無ければ拒否。ユーザー向け文言は設定キー mcp.allowed を案内する。
   it('denies a server missing from a non-empty allowlist', () => {
     const decision = gate.evaluate(request({ allowList: ['other'] }));
 
@@ -46,6 +54,7 @@ describe('McpSettingsGate', () => {
     expect(gateDenyMessage(decision)).toContain('mcp.allowed');
   });
 
+  // 【補足】空の許可リストは「全て許可」の意味（「何も許可しない」ではない）。
   it('treats an empty allowlist as no restriction', () => {
     expect(gate.evaluate(request({ allowList: [] }))).toEqual({
       allowed: true,
@@ -64,6 +73,7 @@ describe('McpSettingsGate', () => {
 
   it('reports the allowlist before the excludelist', () => {
     // Order is observable: it decides which remediation the user is told about.
+    // 判定順は外から見える: どちらの対処法（どの設定を直すべきか）をユーザーに伝えるかが決まるため。
     const decision = gate.evaluate(
       request({ allowList: ['other'], excludeList: ['docs'] }),
     );
@@ -74,6 +84,8 @@ describe('McpSettingsGate', () => {
   it('matches list entries exactly, without case folding', () => {
     // Deliberate: folding case here would admit servers the runtime rejects
     // today. `canLoadServer` in the CLI folds case for display only.
+    // 意図的: ここで大文字小文字を同一視すると、現在ランタイムが拒否しているサーバーまで
+    // 許可してしまう。CLI の `canLoadServer` が大文字小文字を同一視するのは表示用途だけ。
     expect(gate.evaluate(request({ allowList: ['DOCS'] }))).toMatchObject({
       allowed: false,
       reason: MCP_GATE_DENY_ALLOWLIST,
@@ -83,6 +95,9 @@ describe('McpSettingsGate', () => {
     });
   });
 
+  // 【補足】企業管理（managed）サーバーは内部名（'enterprise_123'）と元の名前（別名 'docs'）の
+  // 2 つを持つ。許可はどちらの名前でも一致すればよく（ただし大文字小文字は区別）、
+  // 除外はどちらの名前で指定されていても優先して拒否される。
   it('matches canonical and original enterprise names exactly with either exclusion winning', () => {
     const managed = {
       serverName: 'enterprise_123',
@@ -121,6 +136,9 @@ describe('McpSettingsGate', () => {
   it('has no lifecycle of its own', () => {
     // The settings gate reads through to the caller's inputs, so there is
     // nothing to warm up, poll, or tear down.
+    // 設定ゲートは呼び出し側の入力をその場で読むだけなので、事前準備・ポーリング・後片付けが不要。
+    // 【補足】McpServerGate の initialize/start/stop は任意メソッド（`?`）。製品側の別実装では
+    // 使われうるが、既定実装は持たないことを確認する。
     const asGate: McpServerGate = gate;
     expect(asGate.initialize).toBeUndefined();
     expect(asGate.start).toBeUndefined();
@@ -128,6 +146,7 @@ describe('McpSettingsGate', () => {
   });
 });
 
+// 【補足】拒否理由（reason）の分類とメッセージ生成の検証。
 describe('gate deny reasons', () => {
   it('names the administrator-list reasons core reacts to', () => {
     expect(MCP_GATE_LIST_DENY_REASONS).toEqual([
@@ -136,6 +155,9 @@ describe('gate deny reasons', () => {
     ]);
     // A host policy reason is deliberately not named here: core only needs to
     // tell "the user's own lists rejected it" from "some host policy did".
+    // ホストポリシー由来の理由は意図的にここへ列挙しない: core が区別したいのは「ユーザー自身の
+    // リストが拒否した」のか「何らかのホストポリシーが拒否した」のか、だけだから。
+    // 【補足】isHostPolicyDeny() はリスト由来以外の拒否（例: 'enterprise'）を true にする。
     expect(MCP_GATE_LIST_DENY_REASONS).not.toContain('enterprise');
     expect(isHostPolicyDeny({ allowed: false, reason: 'enterprise' })).toBe(
       true,
@@ -146,6 +168,7 @@ describe('gate deny reasons', () => {
     expect(isHostPolicyDeny({ allowed: true })).toBe(false);
   });
 
+  // 【補足】未知の reason で detail も無ければ汎用メッセージ、detail があればその文言をそのまま使う。
   it('falls back to a generic message when a gate supplies no wording', () => {
     expect(gateDenyMessage({ allowed: false, reason: 'something-new' })).toBe(
       MCP_POLICY_BLOCKED_MESSAGE,

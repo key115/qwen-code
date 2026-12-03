@@ -9,6 +9,10 @@ import { describe, it, expect } from 'vitest';
 import { ToolsList } from './ToolsList.js';
 import { type ToolDefinition } from '../../types.js';
 
+// 【補足】このファイルの役割: `/tools` コマンドで表示するツール一覧（ToolsList.tsx）の表示テスト。
+// 説明文あり/なし/ツールなしの描画結果はスナップショット（__snapshots__ 内に保存した期待出力）と比較し、
+// 表示が意図せず変わったら失敗するようにしている。説明文に Markdown の箇条書きや強調を含め、
+// 幅 40 列での折り返しも確認できるようにしている。
 const mockTools: ToolDefinition[] = [
   {
     name: 'test-tool-one',
@@ -56,6 +60,8 @@ describe('<ToolsList />', () => {
     expect(lastFrame()).toMatchSnapshot();
   });
 
+  // 【補足】fixedOnly（メディア処理方針で固定的にしか使われないツール）には「[fixed-only」の目印を付け、
+  // 通常のツールには付けないこと。
   it('marks fixed-only media-policy tools and leaves others unmarked', () => {
     const tools: ToolDefinition[] = [
       {
@@ -70,6 +76,7 @@ describe('<ToolsList />', () => {
     );
     const frame = lastFrame() ?? '';
     // The marker must be attached to the fixed-only tool's line only.
+    // 目印は fixed-only のツールの行にだけ付いていなければならない。
     const downsampleLine = frame
       .split('\n')
       .find((line) => line.includes('DownsampleImage'));

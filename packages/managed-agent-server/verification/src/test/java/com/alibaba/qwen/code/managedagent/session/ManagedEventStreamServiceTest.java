@@ -34,11 +34,23 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ManagedEventStreamService（Session のイベントを SSE = Server-Sent Events で
+// クライアントへ流し続けるサービス）の単体テスト。publicStream()（公開 API 向け）と webShellStream()（Web Shell 向け）の
+// 2 つの入口があり、どちらも次の流れで動く:
+//   1. 受付時に Session の読み取り権限（Workspace の read grant）を確認
+//   2. DB から after 以降のイベントを読み出して送る（reconcile = 取りこぼし分の照合読み出し）
+//   3. 以降は SessionEventHub で新しいイベントを待って送る。終端イベント（Session 削除など）で完了
+// 検証の中心は「読み取り権限の再確認（recheck）」の頻度と、権限が取り消されたときにいつ止まるか。
+// 再確認間隔（readGrantRecheckInterval）内は確認済みの権限を再利用し、毎イベント DB を引かないことで負荷を抑える。
+// SseEmitter（Spring の SSE 送信オブジェクト）は匿名サブクラスで send/complete を差し替え、送信回数や終了を記録する。
+// 【補足】@CsvSource の (webShell, reconcile) は、2 つの入口 × 「イベントが初回 DB 読み出しで来るか（true）／
+// Hub への公開で来るか（false）」の 4 通りを総当たりするための指定。
 class ManagedEventStreamServiceTest {
     private static final SessionRecord SESSION = new SessionRecord("tenant",
             "session", "qwen-code", null, "ACTIVE", null, null, 0,
             2, 1, 1, null, 1);
 
+    // 【補足】負のカーソル（after=-1）は 400 invalid_event_cursor で拒否し、ストアを一切読まない。
     @Test
     void rejectsNegativeReconciliationCursorBeforeReadingEvents() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -54,6 +66,8 @@ class ManagedEventStreamServiceTest {
 
     // A zero recheck window re-verifies the grant before every event.
     // 再確認の時間枠をゼロにすると、イベントごとに配送前に許可を再確認する。
+    // 【補足】再確認間隔 0 で、1 件目を送った瞬間（send の中）に権限を取り消す。2 件目の前に再確認で取り消しを検出し、
+    // エラーではなく通常完了（complete）でストリームを閉じる → 送信は 1 件だけ。
     @ParameterizedTest
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void revocationStopsBeforeNextEvent(boolean webShell, boolean reconcile)
@@ -127,6 +141,8 @@ class ManagedEventStreamServiceTest {
     // revocation lands at the window's end instead of before the next event.
     // 再確認の時間枠内では確認済みの許可を再利用するため、取り消しが反映されるのは次のイベントの直前で
     // なく時間枠の終了時である。
+    // 【補足】再確認間隔 60 秒では、1 件目の直後に取り消しても 2 件目（終端）まで届く。権限確認は受付時と
+    // ループ内初回の計 2 回だけ（間隔内は再利用）であることを回数で確認する。
     @ParameterizedTest
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void readGrantIsRecheckedOnAWindow(boolean webShell, boolean reconcile)
@@ -209,6 +225,8 @@ class ManagedEventStreamServiceTest {
     // A revocation lands once the recheck window expires: the event after
     // the window is no longer delivered and the stream completes.
     // 再確認の時間枠が終わると取り消しが反映され、その後のイベントは配送されずストリームが完了する。
+    // 【補足】再確認間隔 500ms。1 件目を送った後に取り消し、1 秒待ってから 2 件目を公開すると、
+    // 間隔切れによる再確認で取り消しを検出して 2 件目は送らずに完了する。権限確認は 3 回ちょうど。
     @ParameterizedTest
     @CsvSource({"true", "false"})
     void revocationTakesEffectWhenTheWindowExpires(boolean webShell)
@@ -298,6 +316,10 @@ class ManagedEventStreamServiceTest {
     // アイドル中の取り消しはループ先頭の再確認で検出する。イベントを一切公開しなくても、時間枠を過ぎて
     // 最初に起きた時にストリームは完了する。ReadGrant の JavaDoc どおり、閉じるまでの上限は再確認間隔
     // とポーリング1周期の和である。
+    // 【補足】イベントが一切来ないアイドル状態でも、ポーリング周期（1 秒）ごとにループ先頭で起きて再確認し、
+    // 取り消しから「再確認間隔 + ポーリング 1 周期」以内にストリームを閉じることを確認する。
+    // Awaitility は「条件が成り立つまで最大 N 秒待つ」ためのテスト用ライブラリ。
+    // ここでは ManagedEventStreamService を匿名サブクラス化し、emitter() を差し替えてテスト用 emitter を返させている。
     @ParameterizedTest
     @CsvSource({"true", "false"})
     void idleStreamClosesAfterRevocationAtTheNextWake(boolean webShell)
@@ -383,6 +405,8 @@ class ManagedEventStreamServiceTest {
     // check rate stays bounded for the stream's whole life.
     // 再確認に成功するとその時点から時間枠を取り直す。これによりストリームの存続中、定常時の許可検査の
     // 頻度に上限を保てる。
+    // 【補足】間隔 500ms。最初の間隔が切れた後に 3 件まとめて公開すると、最初のイベントの前で 1 回だけ再確認し、
+    // その成功時点から間隔を取り直すので残り 2 件は再確認なしで送られる（権限確認は計 3 回、送信は計 4 件）。
     @Test
     void readGrantRecheckReanchorsAfterEachSuccess() throws Exception {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -464,6 +488,7 @@ class ManagedEventStreamServiceTest {
     // ManagedAgentPropertiesTest.
     // 配布時の既定値5秒なら、すぐに配送する2件目は初回検査の時間枠に収まる。既定値がゼロならイベント
     // ごとに再確認になる。値自体は ManagedAgentPropertiesTest で検証する。
+    // 【補足】間隔を指定しない（既定値 5 秒）場合、続けて届いた 2 件目は初回確認の間隔内に収まり、確認は 2 回だけ。
     @Test
     void readGrantRechecksOnTheDefaultWindow() throws Exception {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -530,6 +555,11 @@ class ManagedEventStreamServiceTest {
         }
     }
 
+    // 【補足】session.created → turn.completed → session.deleted（終端）の 3 件を送り、削除イベントで閉じることを確認する。
+    //   - SSE フレームのメタデータ部分（文字列）に "id:連番" と "event:種別" が入っていること
+    //   - ペイロードの型が入口ごとに WebShellEvent / PublicEvent であること
+    //   - createdAt の扱いの違い: Web Shell は記録の値（1234, 1, 1）、公開 API は Session 作成イベント以外を 0 にする
+    // send の中で Session を DELETED に差し替え、削除後に追加の DB ポーリングをせずに閉じることも見ている。
     @ParameterizedTest
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void deliversDeletionAndClosesWithoutAnotherPoll(boolean webShell,
@@ -624,6 +654,7 @@ class ManagedEventStreamServiceTest {
         }
     }
 
+    // 【補足】テスト用ヘルパー: terminal=true なら終端イベント session.deleted、false なら session.created を作る。
     private static EventRecord event(long sequence, boolean terminal) {
         return new EventRecord("tenant", "session", sequence,
                 "event-" + sequence, null,
@@ -632,6 +663,8 @@ class ManagedEventStreamServiceTest {
                 "source-" + sequence, 1);
     }
 
+    // 【補足】テスト用ヘルパー: 指定の emitter を返すように emitter() を上書きしたサービスを作る。
+    // readGrantRecheckInterval が null なら既定値（5 秒）のまま。
     private static ManagedEventStreamService streamService(
             ManagedAgentService agentService, SessionEventHub hub,
             ExecutorService executor, SseEmitter emitter) {
@@ -656,6 +689,8 @@ class ManagedEventStreamServiceTest {
         };
     }
 
+    // 【補足】Hub に公開されたコミット済みイベントは、次の DB ポーリング（5 秒）を待たずに即座に送信される。
+    // DB 読み出し（streamEvents）は初回の 1 回だけであることを確認する。
     @Test
     void pushesCommittedEventsWithoutWaitingForReconciliation()
             throws Exception {
@@ -699,6 +734,8 @@ class ManagedEventStreamServiceTest {
         assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
     }
 
+    // 【補足】クライアント切断（send が IOException）は異常ではなく通常の終了として扱い、completeWithError を呼ばない。
+    // エラー扱いにすると、ブラウザのタブを閉じるたびにエラーログやエラー応答処理が走ってしまう。
     @Test
     void treatsClientDisconnectAsACompletedStream() throws Exception {
         ManagedAgentService agentService = mock(ManagedAgentService.class);
@@ -726,6 +763,7 @@ class ManagedEventStreamServiceTest {
         assertThat(emitter.completedWithError).isFalse();
     }
 
+    // 【補足】テスト用の SseEmitter: send されると常に「クライアント切断」の IOException を投げる。
     private static final class DisconnectingEmitter extends SseEmitter {
         private final CountDownLatch sendAttempt = new CountDownLatch(1);
         private final AtomicBoolean completedWithError = new AtomicBoolean();

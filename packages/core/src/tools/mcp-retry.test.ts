@@ -4,10 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: mcp-retry.ts の単体テスト。
+//   - isTransientNetworkError(): エラーが「一時的なネットワーク障害（再試行すれば直る可能性がある）」かを判定する。
+//   - retryWithBackoff(): 一時的なエラーのときだけ指数バックオフ（exponential backoff）で再試行する。
+// mcp-client.ts の MCP サーバー接続処理から使われる。認証エラー（401/403）や JSON-RPC のプロトコルエラーは
+// 何度やっても失敗するので再試行しない、という線引きが重要。
 import { describe, expect, it, vi } from 'vitest';
 import { isTransientNetworkError, retryWithBackoff } from './mcp-retry.js';
 
 describe('isTransientNetworkError', () => {
+  // 【補足】一時的と判定されるべきもの: Node.js のソケット系エラーコード（ECONNRESET 等）、
+  // ゲートウェイ系 HTTP ステータス（502/503/504）の各種書式、接続断・トランスポートエラーの文言。
   it.each([
     ['returns true for ECONNRESET', 'ECONNRESET'],
     ['returns true for ETIMEDOUT', 'ETIMEDOUT'],
@@ -40,6 +47,9 @@ describe('isTransientNetworkError', () => {
     expect(isTransientNetworkError(new Error(message))).toBe(true);
   });
 
+  // 【補足】一時的と判定されてはいけないもの: 認証エラー、JSON-RPC エラーコード、null/undefined、
+  // 一般的なエラー、そして「502」「503」が単なる数値として現れるメッセージ（誤検知防止）。
+  // it.each<[string, unknown]> はテーブルの各行の型（タプル型）をジェネリクスで指定している。
   it.each<[string, unknown]>([
     ['returns false for 401 Unauthorized', new Error('401 Unauthorized')],
     ['returns false for 403 Forbidden', new Error('403 Forbidden')],
@@ -66,7 +76,7 @@ describe('isTransientNetworkError', () => {
 });
 
 describe('retryWithBackoff', () => {
-  /** A fn that throws a fresh `Error(message)` on every call. */
+  /** A fn that throws a fresh `Error(message)` on every call. （呼ばれるたびに新しい `Error(message)` を投げる関数） */
   const throwsEvery = (message: string) =>
     vi.fn(async () => {
       throw new Error(message);
@@ -90,6 +100,7 @@ describe('retryWithBackoff', () => {
     expect(fn).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】maxRetries=2 なら初回 + 再試行 2 回 = 合計 3 回呼ばれてから最後のエラーを投げること。
   it('retries up to maxRetries and then throws', async () => {
     const fn = throwsEvery('ECONNRESET');
 
@@ -117,6 +128,8 @@ describe('retryWithBackoff', () => {
     expect(fn).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】偽タイマーで待ち時間が 50ms → 100ms と倍々に伸びることを確認する。
+  // 手順: 1 回目の呼び出し → 50ms 進めて 2 回目 → 100ms 進めて 3 回目 → 再試行上限で reject。
   it('uses exponential backoff delay', async () => {
     vi.useFakeTimers();
     const fn = throwsEvery('ETIMEDOUT');
@@ -162,6 +175,8 @@ describe('retryWithBackoff', () => {
     expect(fn).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】バックオフ待機中（10 秒）に AbortSignal が発火したら、待ち切らずに即座に中断すること。
+  // ユーザーのキャンセルや CLI 終了時に、再試行の待機でハングしないようにするため。
   it('aborts immediately when signal fires during backoff', async () => {
     const controller = new AbortController();
     const fn = throwsEvery('ECONNRESET');
@@ -178,6 +193,7 @@ describe('retryWithBackoff', () => {
     expect(fn).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】すでに中断済みのシグナルなら、初回の失敗後に待機せず即座に中断エラーになること。
   it('rejects immediately when signal is already aborted', async () => {
     const controller = new AbortController();
     controller.abort();

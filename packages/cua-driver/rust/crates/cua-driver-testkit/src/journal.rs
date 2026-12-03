@@ -5,6 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+// 【補足】このファイルの役割: テスト用 Web ページ（fixture）が自分の DOM 状態を報告してくる
+// 小さな HTTP 受信サーバー `FixtureJournal` を提供する。
+// cua-driver が「クリックした」「入力した」と応答しても、それが本当にアプリに届いたかは
+// ドライバー自身の報告では証明できない。そこでページ側が状態を POST で送り、
+// テストはこの受信内容を「独立した判定基準（oracle）」として使う。
+// lib.rs で `pub use journal::FixtureJournal;` として公開され、Web 系ハーネスの E2E テストから使われる。
+// HTTP は最低限の手書き実装（ヘッダー末尾 \r\n\r\n と Content-Length だけを解釈）で、HTTP ライブラリに依存しない。
+
 /// Fixture-owned state receiver used as an oracle independently of cua-driver.
 ///
 /// Web fixtures POST their current DOM state to this loopback endpoint. Tests
@@ -24,6 +32,14 @@ pub struct FixtureJournal {
 }
 
 impl FixtureJournal {
+    // 【補足】127.0.0.1 の空きポート（0 指定で OS が割り当て）で待ち受けを始め、受信スレッドを起動する。
+    // 受信スレッドの流れ:
+    // 1. ノンブロッキングの accept をループで呼ぶ。接続が無ければ 10ms 待って再試行し、
+    //    stop フラグが立ったら終了する（Drop で join できるようにするため、ブロッキング accept にしない）。
+    // 2. 接続ごとに最大 1 秒のタイムアウトで読み込み、ヘッダー終端を見つけたら Content-Length を取り出す。
+    // 3. 本文が揃ったら JSON として解析し、成功すれば latest（最新状態）を丸ごと置き換える。
+    // 4. 常に 204 No Content を返す。CORS ヘッダーは、別オリジンのテストページからの POST を許可するため。
+    // latest は Arc<Mutex<..>>（Java でいう共有参照 + synchronized）で受信スレッドとテスト本体が共有する。
     pub fn start() -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fixture journal");
         listener
@@ -105,6 +121,7 @@ impl FixtureJournal {
         });
         Self {
             url: format!("http://{address}/state"),
+            // 【補足】テストページに渡す POST 先 URL。パスは表示用で、サーバー側はパスを見ずに受け付ける。
             latest,
             stop,
             worker: Some(worker),
@@ -115,6 +132,8 @@ impl FixtureJournal {
         &self.url
     }
 
+    // 【補足】最新状態の JSON 全体を文字列化し、marker を含むかで判定する簡易チェック。
+    // テストはこれをポーリングして「操作が届いた」ことを待つ。
     pub fn contains(&self, marker: &str) -> bool {
         self.latest
             .lock()
@@ -123,6 +142,7 @@ impl FixtureJournal {
             .contains(marker)
     }
 
+    // 【補足】状態が `{ "<id>": { "text": "..." } }` の形であることを前提に、要素 id の text を返す。
     pub fn text(&self, id: &str) -> Option<String> {
         self.latest
             .lock()
@@ -138,6 +158,7 @@ impl FixtureJournal {
     }
 }
 
+// 【補足】破棄時に stop フラグを立て、受信スレッドの終了を待つ（スレッドを残さないため）。
 impl Drop for FixtureJournal {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -154,6 +175,8 @@ mod tests {
     use std::net::TcpStream;
     use std::time::{Duration, Instant};
 
+    // 【補足】生の TCP で HTTP POST を手組みして送り、受信スレッドが JSON を解析して
+    // 1 秒以内に contains() で見えるようになることを確認する。ブラウザ無しで受信経路だけを検証する。
     #[test]
     fn receives_fixture_state_over_loopback() {
         let journal = FixtureJournal::start();

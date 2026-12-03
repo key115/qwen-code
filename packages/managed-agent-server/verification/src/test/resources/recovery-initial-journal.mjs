@@ -5,6 +5,19 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+// 【補足】このファイルの役割: Java の SessionRecoveryInitialStateTest（prepareGenesis()）から node で実行され、
+// Core（TypeScript 実装）が実際に作るのと同じ「初期ジャーナルのコミット一式」を生成して stdout に JSON で出す。
+// 使い方: node recovery-initial-journal.mjs <sessionId>（cwd はリポジトリルート、packages/core はビルド済み前提）
+// 手順:
+//   1. 一時ディレクトリにローカル JSONL ジャーナルとリソースストアを作る
+//   2. ジャーナルを observed でラップし、追記されるトランザクションを commits に写し取る
+//      （Java 側のコミット API に送れる形式: 記録バイト列・ダイジェスト・参照リソース同梱）
+//   3. セッション作成 → アクティベーション設定 → セッション名変更（renameSession）の 3 段階をコミット
+//   4. ジャーナルをいったん閉じて開き直し（cold open）、コミット済みシーケンスが 2、メタデータの
+//      リビジョンが 1、復元の基準（restoreBasis）が initial であることを assert で自己検証
+//   5. { coldOpened: true, commits } を出力（Java 側はこれを使って回復処理の初期状態を検証する）
+
+// 【補足】ビルド済み core の managed-runtime ディレクトリを基準 URL にして、各モジュールを動的 import する。
 const core = pathToFileURL(
   path.join(process.cwd(), 'packages/core/dist/src/managed-runtime/'),
 );
@@ -41,6 +54,9 @@ try {
   journal = await new LocalJsonlManagedSessionJournalStore(options).open({
     sessionKey,
   });
+  // 【補足】observed は本物のジャーナルへの委譲ラッパー。appendTransaction() では本物に追記する前に
+  // describeTransaction() で記述子を作り、参照リソースの中身を base64 で同梱して commits に保存する。
+  // activationEpoch は直前のトランザクションの値を引き継ぐ（記述子の計算に必要）。
   const commits = [];
   let activationEpoch = 0;
   const observed = {
@@ -114,6 +130,8 @@ try {
     },
     { class: 'trusted_entry' },
   );
+  // 【補足】ここからプロセス再起動を模擬する: 書き込み中のジャーナルを破棄し、同じファイルを開き直して
+  // 新しい Authority で読み込む（create を渡さない＝既存セッションの復元）。
   await journal.abort();
   journal = await new LocalJsonlManagedSessionJournalStore(options).open({
     sessionKey,

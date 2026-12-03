@@ -12,6 +12,11 @@ import { RadioButtonSelect } from './shared/RadioButtonSelect.js';
 import { BaseTabDialog } from './shared/BaseTabDialog.js';
 import { SHORTCUT_HINTS } from '../constants/shortcuts.js';
 
+// 【補足】このファイルの役割: 「この操作を許可しますか？」と Yes/No を尋ねる汎用の同意ダイアログ。
+// DialogManager.tsx から、スキルのリンクや拡張機能のインストールなど、ユーザーの明示的な同意が
+// 必要な場面で表示される。選んだ値（true/false）を onConfirm に渡す。
+// showCancelOption が false なら No を出さず、確認だけのダイアログになる
+// （その場合キーヒントに「Esc でキャンセル」を表示）。
 type ConsentPromptProps = {
   // If a simple string is given, it will render using markdown by default.
   // 文字列だけを渡した場合は、既定で Markdown として描画する。

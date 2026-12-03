@@ -4,11 +4,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: VS Code 拡張の Webview（サイドバーのチャット画面）で、
+// 未ログイン時に表示する「はじめに（オンボーディング）」画面の React コンポーネント。
+// - EmbeddedApp.tsx が authenticated === false のときに、Web Shell の代わりに描画する。
+// - 「Get started」ボタンで onGetStarted（EmbeddedApp の openAuthentication()）を呼び、認証フローを開始する。
+// - Qwen サブスクリプションのログイン中は children に QwenSubscriptionPanel が渡され、
+//   ボタンの代わりにそのパネルを同じ枠の中に表示する（見た目の枠を共通化するため）。
+// 色は `var(--vscode-*)` の CSS 変数を使うので、VS Code のテーマ（ライト/ダーク等）に自動追従する。
 import type { CSSProperties, ReactNode } from 'react';
 // eslint-disable-next-line import/no-internal-modules -- bundle the extension icon into the webview
 import iconUrl from '../../../assets/icon.png';
 import type { ChromeStrings } from '../strings.js';
 
+// 【補足】props（Java でいうコンストラクタ引数のようなもの）の定義。
+// - connecting: 認証処理中なら true。ボタンを無効化しスピナーを出す。
+// - error: 認証失敗時のメッセージ。あれば role="alert" で表示（スクリーンリーダーにも通知される）。
+// - t: UI 文言の翻訳関数（strings.ts の createChromeStrings() が生成）。
+// - onGetStarted: ボタン押下時のコールバック。
+// - children: 指定されるとボタン部分の代わりに表示する中身（サブスクリプションのログインパネル）。
+//   `?` はオプショナル（省略可能）を表す。
 interface QwenOnboardingProps {
   connecting: boolean;
   error?: string;
@@ -17,6 +31,8 @@ interface QwenOnboardingProps {
   children?: ReactNode;
 }
 
+// 【補足】ボタンの共通スタイル。色・カーソルは connecting 状態で変わるため、
+// 描画時にスプレッド構文（`...BUTTON_STYLE`）で展開してから上書きする。
 const BUTTON_STYLE: CSSProperties = {
   display: 'inline-flex',
   width: '100%',
@@ -38,6 +54,9 @@ export function QwenOnboarding({
   onGetStarted,
   children,
 }: QwenOnboardingProps) {
+  // 【補足】レイアウト: 外側の div が縦横中央寄せ＋スクロール可能な領域、内側が幅最大 300px のカード。
+  // children があればそれを左寄せで表示し、なければ「開始」ボタン（＋エラー表示）を出す。
+  // スピナーのアニメーション 'qwen-vscode-spin' の @keyframes は EmbeddedApp.tsx 側で定義している。
   return (
     <div
       style={{

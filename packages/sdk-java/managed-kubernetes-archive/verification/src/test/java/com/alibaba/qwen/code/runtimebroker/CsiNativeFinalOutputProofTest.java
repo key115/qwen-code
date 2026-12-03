@@ -22,7 +22,28 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: CsiNativeActivationProof（contracts/ 配下。TypeScript 側の managed セッションが
+// CSI ボリュームに書いたセッションジャーナルを Java の Broker が先頭から再生（replay）し、
+// 「元のワーカーが正しく書いた履歴か」を証明する検証器）のうち、モデルの最終出力（final output）
+// 部分を検証するテスト。
+// 【補足】用語:
+//   - ジャーナル: JSONL（1 行 1 レコード）の追記ログ。複数イベント + 末尾のコミットマーカーで 1 トランザクション。
+//   - requests: 各トランザクションのメタデータ（operation、シーケンス番号、ダイジェスト、recordBytesBase64 など）。
+//   - Prefix: 先頭から N 件のトランザクションを再生した時点の累積状態（入力、チェックポイント、試行、ツール意図/受領など）。
+//     advance() で 1 トランザクションずつ進める。不正があれば RuntimeBrokerException
+//     （コード csi_original_activation_unavailable）。
+//   - リソース: ジャーナルから ID + SHA-256 ダイジェストで参照される本文（メッセージ本体など）。bodies に保持する。
+// 【補足】フィクスチャ（src/test/resources/）は TypeScript の本番コード（packages/core の managed-runtime）を
+// 動かして生成したもの（csi-native-final-output-generator.mjs 参照）。先頭 18 件は
+// csi-native-read-continuation-fixture.json から、その後ろの「出力を確定するトランザクション」は
+// csi-native-final-output-fixture.json から取り、連結して使う。
+// 【補足】このディレクトリはビルド/CI 対象外の保管用ソース（README.md 参照）。
 class CsiNativeFinalOutputProofTest {
+    // 【補足】以下のフィールドはテストごとに作り直される（JUnit 5 はテストメソッドごとに新しいインスタンスを作る）。
+    //   original: 元のプロビジョニング要求（テナント/ワークスペース/セッション ID）。ジャーナルの各レコードがこれと一致するか検証に使う
+    //   reader: リソース参照（resourceId）から本文バイト列を引く関数
+    //   genesis: セッション作成時の 2 レコード（エンジン宣言 + ヘッダー）から得た起点情報
+    //   activation: 最初のトランザクション（index 0）から得た「このワーカーが書き手として有効化された」証明
     private static final ObjectMapper JSON = new ObjectMapper();
     private final JsonNode seed = fixture("csi-native-read-continuation-fixture.json");
     private final List<JsonNode> requests = requests();
@@ -39,6 +60,12 @@ class CsiNativeFinalOutputProofTest {
     private final CsiNativeActivationProof.Activation activation = CsiNativeActivationProof.activation(
             transaction(0), requests.getFirst(), original, writer, genesis.definitionDigest(), null, reader);
 
+    // 【補足】正常系: TypeScript が実際に書いた「分割（chunked）された最終出力」を受理し、その後の
+    // ツール結果消費 → ターン確定（turn_settled）まで再生できることを確認する:
+    //   1. 21 件目までで出力が確定（assistantCommitted）し、ストリーム途中状態が残っていない
+    //   2. 最終メッセージは managed-message-chunks（複数チャンク）で、連結すると「思考」×17000 の思考テキスト、
+    //      元の署名（thoughtSignature）、inlineData（Base64 "AQID" = バイト 1,2,3）が復元できる
+    //   3. completeOutputTail は「出力確定直後」でしか成立せず、消費後に呼ぶと拒否される
     @Test
     void validatesTheActualTypescriptAtomicChunkedOutputThenConsumesAndSettles() {
         var completed = prefix(21);
@@ -58,6 +85,12 @@ class CsiNativeFinalOutputProofTest {
         assertEquals("turn_settled", advance(22, consumed).checkpoint().state().path("continuation").path("phase").textValue());
     }
 
+    // 【補足】チェックポイントのページング（大きくなったツール項目・バインディングを別リソースの「ページ」に
+    // 追い出し、本体からは参照だけ持つ形式）を検証する。
+    //   - substitute = false: ページ化しても、論理的な状態は元の（ページ化しない）期待状態と正規形で一致する
+    //   - substitute = true: ページ内のツール項目の inputDigest をすり替えると拒否される
+    // 手順: 期待状態をコピー → items/bindings をページへ移す → 本体を差し替えたリソースを作る →
+    //       トランザクション 21 のイベントとメタデータ（ダイジェスト等）を新リソースに付け替えて再生する。
     @Test
     void pagedReceiptsPreserveTheNativeExpectedTransitionAndRejectSubstitution() {
         var before = prefix(21);
@@ -101,6 +134,8 @@ class CsiNativeFinalOutputProofTest {
         }
     }
 
+    // 【補足】JSON 本文を新しいリソースとして bodies に登録し、参照オブジェクト
+    // （resourceId / kind / schemaVersion / byteLength / digest）を返すヘルパー。
     private ObjectNode pagingResource(String kind, JsonNode body) {
         byte[] raw = CsiNativeActivationProof.utf8(body.toString());
         String id = java.util.UUID.randomUUID().toString();
@@ -109,6 +144,8 @@ class CsiNativeFinalOutputProofTest {
                 .put("byteLength", raw.length).put("digest", CsiNativeActivationProof.sha256(raw));
     }
 
+    // 【補足】旧形式（出力確定トランザクションが最初のマーカーイベントだけで、本文参照を持たない）も再生自体は
+    // 受理するが、finalMessageRef が無いので「完全な出力の証明」（completeOutputTail）は与えないことを確認する。
     @Test
     void retainsTheMarkerOnlyLegacyShapeWithoutGivingItCompleteOutputProof() {
         var tx = transaction(20);
@@ -120,6 +157,8 @@ class CsiNativeFinalOutputProofTest {
         assertThrows(RuntimeBrokerException.class, () -> CsiNativeActivationProof.completeOutputTail(marker, 22));
     }
 
+    // 【補足】試行（attempt）との紐付けを改ざんしたら拒否: modelAttemptId / parentMessageId の差し替え、
+    // イベントの subject.epoch 変更、メタデータの contentDigest 変更。
     @Test
     void refusesDifferentAttemptScopeAndDigestBindings() {
         for (String field : List.of("modelAttemptId", "parentMessageId")) {
@@ -135,6 +174,9 @@ class CsiNativeFinalOutputProofTest {
         refused(digest);
     }
 
+    // 【補足】ダイジェストを正しく再計算して付け替えた（rebound）出力レコードでも、中身が元の流れと矛盾すれば拒否:
+    // 親 UUID・モデル名・プロンプト ID の差し替え、画面に流したストリーム本文の変更、role を user に変更。
+    // ダイジェストだけでなく内容の整合性まで見ていることの確認。
     @Test
     void refusesAChangedParentModelStreamOrPromptInsideAReboundCompleteRecord() {
         for (String field : List.of("parentUuid", "model", "daemonPromptId")) {
@@ -144,6 +186,8 @@ class CsiNativeFinalOutputProofTest {
         refused(changedRecord(record -> ((ObjectNode) record.path("message")).put("role", "user")));
     }
 
+    // 【補足】inlineData（画像などのバイナリを Base64 で埋め込んだもの）は、識別子用の文字列長制限より長くても、
+    // 正規の Base64 なら受理される（8192 バイト → 約 11 KB の Base64）。
     @Test
     void acceptsCanonicalInlineDataBeyondTheIdentifierStringLimit() {
         String encoded = Base64.getEncoder().encodeToString(new byte[8192]);
@@ -152,6 +196,9 @@ class CsiNativeFinalOutputProofTest {
         assertNotNull(advance(changed.tx(), changed.metadata(), prefix(20)).attempt().finalMessageRef());
     }
 
+    // 【補足】拒否されるパーツ: 空/不正文字/パディング欠落（"AQI"）/非正規ビット（"AR=="）の Base64、
+    // 不正な mimeType、文字列の thought、数値の thoughtSignature、functionCall の混入、未知フィールド。
+    // 【補足】"AR==" は 1 バイトしか表さないのに余りビットが 0 でない、正規でない Base64 表記。
     @Test
     void refusesUnsupportedPartsAndNonCanonicalInlineData() {
         for (String encoded : List.of("", "%%%", "AQI", "AR==")) {
@@ -166,6 +213,8 @@ class CsiNativeFinalOutputProofTest {
         refused(changedRecord(record -> ((ObjectNode) record.path("message").path("parts").get(1)).put("unknown", true)));
     }
 
+    // 【補足】思考パーツの署名（thoughtSignature）が元と違っても、形式が正しければ受理する。
+    // Broker はモデルプロバイダーの署名を独自に検証できない（著者性までは主張しない）ため。
     @Test
     void doesNotClaimIndependentProviderAuthorshipOfLawfulThoughts() {
         Changed changed = changedRecord(record -> ((ObjectNode) record.path("message").path("parts").get(0))
@@ -173,6 +222,9 @@ class CsiNativeFinalOutputProofTest {
         assertNotNull(advance(changed.tx(), changed.metadata(), prefix(20)).attempt().finalMessageRef());
     }
 
+    // 【補足】ツール意図（intent）に対する受領（receipt）が 1 件でも欠けていたら、completeOutputTail は拒否する。
+    // 「コールド（cold）分類」＝停止中のセッションを外から完了扱いと判断する前に、全ツールの結果が揃っている必要があるため。
+    // Prefix は record（不変）なので、receipts だけ差し替えた新しい Prefix を作って試す。
     @Test
     void requiresCompleteIntentReceiptMembershipBeforeColdClassification() {
         var originalPrefix = prefix(21);
@@ -185,11 +237,18 @@ class CsiNativeFinalOutputProofTest {
         assertThrows(RuntimeBrokerException.class, () -> CsiNativeActivationProof.completeOutputTail(changed, 23));
     }
 
+    // 【補足】改ざん版トランザクション（20 件目）を再生すると csi_original_activation_unavailable で拒否されることを確認する。
     private void refused(Changed changed) {
         assertEquals("csi_original_activation_unavailable", assertThrows(RuntimeBrokerException.class,
                 () -> advance(changed.tx(), changed.metadata(), prefix(20))).getCode());
     }
 
+    // 【補足】20 件目（最終出力を書くトランザクション）の出力レコードを書き換えた改ざん版を作るヘルパー:
+    //   1. 出力レコードをコピーし、思考テキストを短くしたうえで mutate で任意の改変を加える
+    //   2. 単一リソース（managed-message）として bodies に登録し、イベントの contentRef を付け替える
+    //   3. TS 側と同じ規則（"managed-final-output/1" + 試行 ID + 各参照の 5 要素）でダイジェストを再計算し、
+    //      メタデータの contentDigest も整合させる
+    // こうしてダイジェスト上は辻褄が合った状態にし、「内容の検証」で拒否されるかを試せるようにする。
     private Changed changedRecord(Consumer<ObjectNode> mutate) {
         ObjectNode record = outputRecord().deepCopy();
         ((ObjectNode) record.path("message").path("parts").get(0)).put("text", "short lawful thought");
@@ -213,6 +272,7 @@ class CsiNativeFinalOutputProofTest {
         return new Changed(new CsiNativeActivationProof.Transaction(events, tx.lastRecordUuid()), metadata);
     }
 
+    // 【補足】20 件目の contentRef（チャンクのマニフェスト）を読み、各パートのバイト列を連結して出力レコード JSON を復元する。
     private JsonNode outputRecord() {
         JsonNode ref = transaction(20).events().get(1).path("payload").path("contentRef");
         JsonNode manifest = readJson(reader.apply(ref));
@@ -221,6 +281,7 @@ class CsiNativeFinalOutputProofTest {
         return readJson(bytes.toByteArray());
     }
 
+    // 【補足】トランザクション 1 〜 exclusive-1 を順に再生した Prefix を返す（0 件目は activation の生成に使用済み）。
     private CsiNativeActivationProof.Prefix prefix(int exclusive) {
         var prefix = CsiNativeActivationProof.Prefix.empty();
         for (int index = 1; index < exclusive; index++) {
@@ -240,6 +301,8 @@ class CsiNativeFinalOutputProofTest {
                 prefix, reader);
     }
 
+    // 【補足】index 件目のレコードを、直前トランザクション最後のレコード UUID を親として検証済み Transaction に変換する
+    // （レコードは parentUuid で鎖のようにつながっているため、親を指定して連続性を確認する）。
     private CsiNativeActivationProof.Transaction transaction(int index) {
         JsonNode prior = index == 0 ? seed.path("sessionCreate") : requests.get(index - 1);
         return CsiNativeActivationProof.transaction(records(requests.get(index)), requests.get(index), original,
@@ -250,6 +313,7 @@ class CsiNativeFinalOutputProofTest {
         return CsiNativeActivationProof.records(Base64.getDecoder().decode(request.path("recordBytesBase64").textValue()));
     }
 
+    // 【補足】読み込み済みシード（先頭 18 件）と final-output フィクスチャの後続トランザクションを連結する。
     private List<JsonNode> requests() {
         JsonNode tail = fixture("csi-native-final-output-fixture.json");
         assertEquals(18, tail.path("seedPrefixTransactions").intValue());
@@ -261,6 +325,8 @@ class CsiNativeFinalOutputProofTest {
         return List.copyOf(requests);
     }
 
+    // 【補足】全トランザクションに添付されたリソース本文を resourceId → バイト列で集める。
+    // bytesBase64 が無いものは以前に登録済みの同じ ID を再利用し、ダイジェストと長さが一致することも確認する。
     private Map<String, byte[]> bodies() {
         Map<String, byte[]> result = new HashMap<>();
         List<JsonNode> all = new ArrayList<>(requests);
@@ -298,6 +364,7 @@ class CsiNativeFinalOutputProofTest {
         }
     }
 
+    // 【補足】改ざん版のトランザクションとメタデータの組。record は Java 16+ の不変データクラス。
     private record Changed(CsiNativeActivationProof.Transaction tx, JsonNode metadata) {
     }
 }

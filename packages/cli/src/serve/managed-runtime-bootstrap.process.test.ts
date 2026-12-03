@@ -1031,6 +1031,8 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       expect(await readSshPrivateJson(file)).toEqual(value);
     });
 
+    // 【補足】launch.claim が壊れた内容（'{'）になっている場合、起動せず再試行不可のエラーで止まることを検証する。
+    // 他のランチャーが起動途中で落ちた可能性があり、勝手に起動すると二重起動の恐れがあるため。
     it('keeps an incomplete launch claim blocked without spawning', async () => {
       const request = ensureRequest();
       await bootstrap({ ...request, launch: false });
@@ -1050,6 +1052,8 @@ describe.skipIf(!['linux', 'darwin'].includes(process.platform))(
       });
     });
 
+    // 【補足】稼働中のワーカーの launch.claim が削除されても、新たに起動し直さず identity_conflict で拒否し、
+    // 既存ワーカーはそのまま生きていることを検証する（process.kill(pid, 0) はシグナルを送らず生存確認だけを行う）。
     it('never relaunches when an existing worker loses its launch claim', async () => {
       const request = ensureRequest();
       const original = await ready(request);

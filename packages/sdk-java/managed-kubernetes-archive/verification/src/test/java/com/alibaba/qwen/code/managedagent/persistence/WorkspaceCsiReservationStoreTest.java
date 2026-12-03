@@ -38,12 +38,28 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: WorkspaceCsiReservationStore（persistence/ 配下。CSI ボリューム
+// （Kubernetes の永続ディスク）をワークスペース用ストレージとして DB に登録し、どの Runtime バインディングが
+// 使用中かを「予約（reservation）」として記録するストア）の単体テスト。DB は H2 インメモリ（MySQL 互換モード）。
+// 【補足】主なテーブルと用語:
+//   - ma_storage: ストレージ登録。(テナント, storageId) ごとの別名キー aliasKey で 1 行
+//   - ma_storage_owner: 物理ディスク（physicalKey = バックエンド + ドライバー + volumeHandle のハッシュ）ごとの所有行。
+//     別テナント/別 storageId の「別名（alias）」でも、同じ物理ディスクなら所有行は 1 つを共有する
+//   - csi_phase: RELEASED（空き）/ RESERVED（予約中）など
+// 同じ物理ディスクを 2 つの Runtime が同時にマウントするとデータ破損につながるため、
+// 予約は物理キー単位で排他され、不整合を検出したら何も変更せずに workspace_csi_unavailable で拒否する。
+// 【補足】dataSource() は protected で、WorkspaceCsiReservationMySqlIT がこのクラスを継承して実 MySQL に差し替え、
+// 同じテストを MySQL でも流す（テンプレートメソッドパターン）。
+// 【補足】このディレクトリはビルド/CI 対象外の保管用ソース（README.md 参照）。
 class WorkspaceCsiReservationStoreTest {
     private DriverManagerDataSource source;
     private JdbcTemplate jdbc;
     private WorkspaceCsiReservationStore store;
     private JdbcRuntimeBindingRepository bindings;
 
+    // 【補足】テストごとに新しい DB を作り、スキーマ初期化・ストア・バインディングリポジトリを用意する。
+    // AesGcmSecretProtector はバインディングの秘密情報（プロビジョニング用シード）を AES-GCM で暗号化して保存する部品
+    // （テストではゼロ埋めの鍵を使用）。
     @BeforeEach
     void setUp() {
         source = dataSource();
@@ -58,6 +74,11 @@ class WorkspaceCsiReservationStoreTest {
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】登録の不変性と別名の共有:
+    //   1. 同じ登録の再実行は何も変えない（gmt_modified すら更新しない＝冪等）
+    //   2. 同じ別名キーで中身（handle やリビジョン）が違う登録は拒否、DB も不変
+    //   3. 別テナント/別 storageId でも同じ物理ディスクなら aliasKey は別、physicalKey は同じで、所有行は 1 行だけ
+    //   4. 登録直後の所有状態は RELEASED（未予約）
     @Test
     void registrationIsImmutableAndAliasesShareThePhysicalOwnershipRow() {
         var first = registration("tenant", "storage", "backend", "opaque-handle", 1);
@@ -79,6 +100,9 @@ class WorkspaceCsiReservationStoreTest {
         assertThat(store(source).inspect(first).phase()).isEqualTo("RELEASED");
     }
 
+    // 【補足】物理キーの計算は、区切り位置の違い（"a"+"bc" と "ab"+"c"）、大文字小文字、末尾空白を区別し、
+    // 勝手に正規化しない（不透明な ID として扱う）。マルチバイト文字でも 64 文字（SHA-256 の 16 進）になる。
+    // 孤立サロゲートを含む不正な文字列は拒否し、toString() にハンドルやバックエンド名を出さない（ログ漏えい防止）。
     @Test
     void keysHaveLengthBoundariesAndDoNotNormalizeOpaqueIdentities() {
         var first = registration("tenant", "storage", "a", "bc", 1);
@@ -91,6 +115,8 @@ class WorkspaceCsiReservationStoreTest {
         assertThat(first.toString()).doesNotContain("bc", "backend");
     }
 
+    // 【補足】先にストレージフェンス（requestStorageFence: 移行などで新規利用を止めるための仮の行）だけがある状態から
+    // 本登録すると、gmt_create（作成時刻）は保ち、gmt_modified（更新時刻）だけ進む。2 回目の登録は何も変えない。
     @Test
     void completingAFenceOnlyRegistrationAdvancesModificationTimeButPreservesCreation() {
         var registration = registration("tenant", "storage", "backend", "opaque-handle", 1);
@@ -105,6 +131,8 @@ class WorkspaceCsiReservationStoreTest {
         assertThat(jdbc.queryForObject("SELECT gmt_modified FROM ma_storage", Long.class)).isEqualTo(1);
     }
 
+    // 【補足】DB 上の登録行が壊れていたら（リビジョン・物理キー・テナントの書き換え、JSON の欠損/後続トークン/
+    // 余計なフィールド/先頭への改ざん）、inspect は拒否し、所有行（ma_storage_owner）は一切変更しない。
     @Test
     void corruptedRegistrationRefusesAdmissionWithoutMutatingOwnership() {
         var registration = registration("tenant", "storage", "backend", "sensitive-handle", 1);
@@ -127,6 +155,10 @@ class WorkspaceCsiReservationStoreTest {
         }
     }
 
+    // 【補足】予約の基本動作:
+    //   1. reserve で RESERVED・リビジョン 1 になり、バインディング ID とプロビジョニング要求 ID が記録される
+    //   2. 同じ予約 ID での再実行は、新しいストアインスタンスからでも同じ結果を返す（冪等、DB に永続化されている）
+    //   3. 同じ物理ディスクの別名から別バインディングで予約しようとすると workspace_csi_busy（再試行可能）で拒否、DB は不変
     @Test
     void committedReservationSurvivesNewStoreAndRejectsAnotherAlias() {
         var first = registration("tenant", "storage", "backend", "handle", 1);
@@ -151,6 +183,8 @@ class WorkspaceCsiReservationStoreTest {
         assertThat(jdbc.queryForList("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns() + " FROM ma_storage_owner")).isEqualTo(rows);
     }
 
+    // 【補足】操作リースを更新（renewOperation）してバインディングの version が進んだ後でも、
+    // 更新前のスナップショット（同じ操作の世代）で reserve を呼べ、既存の予約は変わらないことを確認する。
     @Test
     void sameOperationRenewalAdmitsTheEarlierSnapshotWithoutChangingTheReservation() {
         var registration = registration("tenant", "storage", "backend", "handle", 1);
@@ -168,6 +202,9 @@ class WorkspaceCsiReservationStoreTest {
         assertThat(jdbc.queryForMap("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns() + " FROM ma_storage_owner")).isEqualTo(before);
     }
 
+    // 【補足】DB 上のバインディングが、呼び出し側が持つスナップショットから変化していたら（操作の所有者・世代・
+    // リース期限・Runtime 世代・ワークスペース世代・要求 ID・ドレイン要求・状態）、古い情報での reserve は拒否し、
+    // 物理予約を変更も失効もさせない。各変更の後は snapshot から元の値に戻して次のパターンを試す。
     @Test
     void staleOperationAndDrainCannotModifyOrExpireThePhysicalReservation() {
         var registration = registration("tenant", "storage", "backend", "handle", 1);
@@ -194,6 +231,9 @@ class WorkspaceCsiReservationStoreTest {
         assertThat(store.inspect(registration)).isEqualTo(reserved);
     }
 
+    // 【補足】同じ物理ディスクの 2 つの別名に対し、別々の DB 接続（別スレッド）から同時に reserve する競合テスト。
+    // CyclicBarrier で 2 スレッドの開始をそろえ、成功がちょうど 1 件・RESERVED 行も 1 件であることを確認する
+    // （DB のロックで直列化されていることの検証）。
     @Test
     void separateConnectionsSerializeAliasContenders() throws Exception {
         var first = registration("tenant", "storage", "backend", "handle", 1);
@@ -214,6 +254,13 @@ class WorkspaceCsiReservationStoreTest {
                 + " WHERE csi_phase = 'RESERVED'", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】ローカルプロセス（local-process）のバインディングが、保持者（holder）なしのまま、
+    // 同じ storageId が後から CSI として登録された場合でも、正しく退役できることを確認する:
+    //   1. ローカルセッションを作る（この時点で所有行は 0 件）→ その storageId を CSI 登録、別の CSI 別名で予約
+    //   2. 回復証拠 JOURNAL_LOST（ジャーナル消失）だけでは releaseLost できない
+    //   3. WRITERS_STOPPED（書き手停止）の証拠も揃えると recoverLost → LOST、releaseLost、finishLostRecovery → RELEASED
+    //   4. その間、CSI の所有行・登録行は一切変わらない
+    //   5. CSI 登録済みの storageId に対して、ローカルで claim しようとすると workspace_unavailable
     @Test
     void lostLocalBindingWithoutAHolderCanRetireAfterItsAliasIsRegisteredAsCsi() {
         var registration = registration("tenant", "storage", "backend", "handle", 1);
@@ -263,6 +310,10 @@ class WorkspaceCsiReservationStoreTest {
         assertThat(jdbc.queryForMap("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns() + " FROM ma_storage_owner")).isEqualTo(csiOwner);
     }
 
+    // 【補足】ローカル保持（LOCAL ストレージ）と CSI 登録は相互に排他:
+    //   - ローカルで保持中、または解放後でも LOCAL として登録済みの storageId は CSI として登録できない
+    //   - CSI 登録済みの別名をローカルで claim することもできない
+    // いずれの場合も、どちらの所有行も変更されない。
     @Test
     void localHolderAndCsiRegistrationExcludeEachOtherWithoutChangingEitherOwner() {
         var registration = registration("tenant", "storage", "backend", "handle", 1);
@@ -294,6 +345,10 @@ class WorkspaceCsiReservationStoreTest {
         assertThat(jdbc.queryForList("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns() + " FROM ma_storage_owner")).isEqualTo(before);
     }
 
+    // 【補足】予約には、DB に保存された正しいプロビジョニングシード（暗号化済み）と CSI 種別が必要:
+    //   - トークンだけ違う偽造シード、provisioner 種別が local-process のバインディングは拒否
+    //   - DB の暗号文（provision_seed_ciphertext）や鍵 ID が欠落・破損・別物でも拒否（所有行は不変）
+    //   - 元に戻せば予約できる
     @Test
     void reservationRequiresTheCompleteAuthoritativeSeedAndCsiKind() {
         var registration = registration("tenant", "storage", "backend", "handle", 1);
@@ -327,6 +382,9 @@ class WorkspaceCsiReservationStoreTest {
         assertThat(store.reserve(registration, bindings, original, UUID.randomUUID().toString()).phase()).isEqualTo("RESERVED");
     }
 
+    // 【補足】登録やローカル claim は、自前でトランザクションを開始・ロック順序を管理するため、
+    // 呼び出し側のトランザクション内（TransactionTemplate の中）で呼ばれたら拒否する。
+    // 外側のトランザクションに巻き込まれると、ロック順序やコミットのタイミングが保証できなくなるため。
     @Test
     void aliasRegistrationAndLocalClaimRefuseAnExistingTransaction() {
         var registration = registration("tenant", "storage", "backend", "handle", 1);
@@ -347,6 +405,7 @@ class WorkspaceCsiReservationStoreTest {
         assertThat(store.inspect(registration).phase()).isEqualTo("RELEASED");
     }
 
+    // 【補足】local-process 種別のバインディングを READY まで進め、セッションを受け入れ（admitSession）たレコードを返すヘルパー。
     private RuntimeSessionRecord localSession(ContextBinding context) {
         var scope = new RuntimeScope(context.getTenantId(), context.getWorkspaceId(), "1", "/workspace",
                 WorkspaceExecutionProfile.CAPABILITY_DIGEST, "session");
@@ -364,6 +423,7 @@ class WorkspaceCsiReservationStoreTest {
                         ready.getBindingId(), ready.getGeneration(), RuntimeSessionRecord.State.ACQUIRING, 0, Instant.now()));
     }
 
+    // 【補足】競合テスト用: バリアで相手スレッドと足並みをそろえてから reserve し、成功なら 1、busy で負けたら 0 を返す。
     private static int contend(WorkspaceCsiReservationStore store, JdbcRuntimeBindingRepository bindings,
             WorkspaceCsiRegistration registration,
             RuntimeBindingRecord binding, CyclicBarrier barrier) throws Exception {
@@ -377,6 +437,7 @@ class WorkspaceCsiReservationStoreTest {
         }
     }
 
+    // 【補足】登録に対応する kubernetes-workspace 種別のバインディングを作り、操作リースを取得した状態で返す。
     private RuntimeBindingRecord binding(WorkspaceCsiRegistration registration, String workspace, String session) {
         var request = new RuntimeProvisionRequest(new RuntimeScope(registration.tenantId(), workspace, "1",
                 registration.mountRoot(), "sha256:" + "a".repeat(64), "session"), session,
@@ -385,6 +446,8 @@ class WorkspaceCsiReservationStoreTest {
         return bindings.claimOperation(created.getBindingId(), "coordinator", Duration.ofMinutes(5));
     }
 
+    // 【補足】テスト用の CSI 登録を作る（他のテストクラスからも使われる package-private ヘルパー）。
+    // backend（バックエンドドメイン）と handle（volumeHandle）が物理キーを決める主な要素。
     static WorkspaceCsiRegistration registration(String tenant, String storage, String backend, String handle, long revision) {
         return new WorkspaceCsiRegistration(tenant, storage, "cluster", "workspace-test", "claim", "pvc-uid",
                 "volume", "pv-uid", "diskplugin.csi.alibabacloud.com", handle, backend, "serial", "/workspace", revision);
@@ -395,6 +458,8 @@ class WorkspaceCsiReservationStoreTest {
                 new DataSourceTransactionManager(source), new ObjectMapper());
     }
 
+    // 【補足】workspace_csi_unavailable で拒否され、エラーメッセージにハンドル・バックエンド・シリアル等の
+    // 機微な識別子が含まれないことを確認する。
     private static void assertUnavailable(Runnable operation) {
         assertThatThrownBy(operation::run).isInstanceOfSatisfying(RuntimeBrokerException.class, error -> {
             assertThat(error.getCode()).isEqualTo("workspace_csi_unavailable");

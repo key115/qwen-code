@@ -40,6 +40,22 @@ import type { SessionWriterStateSource } from './transcript/store.js';
 
 import { beginResumeRead } from './transcript/resume-read-budget.js';
 
+// 【補足】このファイルの役割: fork-session-service.ts の ForkSessionService の統合寄りテスト。
+// 「フォーク（fork / ブランチ）」とは、既存の会話セッションをコピーして新しいセッション ID で
+// 分岐させる機能（/branch コマンド等）。呼び出し元は packages/harness/cli/src/ui/commands/branchCommand.ts、
+// packages/harness/cli/src/thread-manager/open/createForkTranscript.ts、
+// sessions/domain/impl/manager/standard-session-manager.ts など。
+// createFork() の主な仕事:
+//   1. 元セッションの会話ログ（JSONL）またはメモリ上の実行時スナップショットから会話の連鎖を取り出す
+//   2. resumeSessionAt が指定されていれば、そのメッセージまでで切る（過去時点からの分岐）
+//   3. 新しいセッション ID で JSONL を書き出す（forkedFrom で分岐元を記録、タイトル・モデル設定・
+//      コンテンツ置換・チェックポイント等のメタデータもコピー）
+//   4. ファイル変更履歴のバックアップ（チェックポイント）を新セッション側へコピー
+//   5. ワークスペースのディレクトリ設定（SessionStateStore）を保存。失敗したら作りかけを削除
+// テストは一時ディレクトリに実ファイルを作り、Storage.getGlobalConfigDir を spyOn で一時ディレクトリへ向けて
+// 本物の設定ディレクトリを汚さないようにしている。
+
+// 【補足】テストで使う固定のセッション ID。セッション ID は UUID 形式である必要があるため、読みやすい UUID を使う。
 const tempDirs: string[] = [];
 const SOURCE_SESSION_ID = '11111111-1111-4111-8111-111111111111';
 const FORK_SESSION_ID = '22222222-2222-4222-8222-222222222222';
@@ -50,6 +66,8 @@ interface TranscriptEntryWithUuid extends Record<string, unknown> {
   uuid: string;
 }
 
+// 【補足】`value is string` は TypeScript の型ガード（type predicate）。true を返したとき、
+// 呼び出し側でその値が string 型に絞り込まれる（Java の instanceof チェック後のキャストを自動化したもの）。
 function isString(value: unknown): value is string {
   return typeof value === 'string';
 }
@@ -60,6 +78,7 @@ function hasUuid(
   return isString(entry['uuid']);
 }
 
+// 【補足】各テストで作った一時ディレクトリをまとめて削除する（splice(0) で配列を空にしつつ取り出す）。
 afterEach(async () => {
   await Promise.all(
     tempDirs
@@ -74,6 +93,10 @@ async function createProjectRoot() {
   return projectRoot;
 }
 
+// 【補足】フォーク元となる標準的なセッションを作るヘルパー。
+// user（'hello'）→ 任意の添付メッセージ → assistant（'world'）を記録し、さらに
+// コンテンツ置換（大きなツール結果をスタブに差し替えた記録）・実行時設定（モデル名等）・
+// ワークスペースディレクトリも保存する。後続のテストはこれらがフォークへコピーされるかを検証する。
 async function createSourceSession(
   projectRoot: string,
   configHomeDir = path.join(projectRoot, '.config'),
@@ -141,6 +164,10 @@ async function createSourceSession(
 }
 
 describe('ForkSessionService', () => {
+  // 【補足】Compact（会話圧縮）をまたぐフォーク。Compact 後の会話は「compact_boundary（境界）＋要約＋以降」で始まる。
+  // - Compact 前の時点（oldAssistant）から分岐 → 圧縮前の元の履歴（oldUser, oldAssistant）が得られる
+  // - Compact 後の時点（postAssistant）から分岐 → 実行時のメッセージは境界以降だけ（圧縮前を展開しない）
+  //   ただし JSONL ファイルには圧縮前の祖先も含めて全部書かれる（後で過去時点へ戻れるようにするため）
   it('forks Compact ancestors from historical lineage without expanding post-Compact runtime', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -251,6 +278,12 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】再開読み込み（resume）には 64 MiB の上限がある。元の JSONL は 64 MiB ぎりぎり未満だが、
+  // フォーク時に各行へ forkedFrom が追加されて 64 MiB を超える。それでもフォークを再開でき、
+  // 実行時メッセージは Compact 境界以降（boundary, summary, tail）だけ、writer の既知 UUID には
+  // 圧縮前の履歴も含まれることを確認する。
+  // persisted＝ファイルから読むケース、runtime＝メモリ上のスナップショット（transcriptChain）から作るケース。
+  // 約 1 MiB × 64 行のメッセージを作り、1 行目をパディングして合計サイズを正確に調整している。
   it.each(['persisted', 'runtime'] as const)(
     'restarts a %s Compact fork whose lineage metadata crosses the 64 MiB resume cap',
     async (sourceMode) => {
@@ -302,6 +335,7 @@ describe('ForkSessionService', () => {
           }),
         );
         // forkedFrom pushes this source over the former cap. Each line stays ~1 MiB.
+        // （訳）forkedFrom の追加により、このソースは以前の上限を超える。各行は約 1 MiB のまま。
         const sourceSize = 64 * 1024 ** 2 - 4096;
         const padding =
           sourceSize -
@@ -361,6 +395,9 @@ describe('ForkSessionService', () => {
     },
   );
 
+  // 【補足】モデルに見える添付メッセージ（スキル一覧・フックの出力）もフォーク後に同じ順序・同じ内容で残り、
+  // API 送信用に正規化した結果（normalizeMessagesForAPI）が元と一致することを確認する。
+  // 【推測】「provider prefix」はプロンプトキャッシュが効く先頭部分のことで、内容が変わるとキャッシュが外れるため。
   it('preserves the provider prefix of model-visible attachments', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -412,6 +449,12 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】基本のフォーク。新しい JSONL について次を確認する:
+  // - 各メッセージの sessionId が新 ID、親子関係（parentUuid）が保たれ、forkedFrom で分岐元を指す
+  // - タイトル・コンテンツ置換・実行時設定（runtime-config）・relocated（作業ディレクトリ）・
+  //   worktree-state（ワークツリー無し＝null）が書かれる
+  // - workspace-directories は JSONL ではなく SessionStateStore 側に保存される
+  // - 戻り値の resumeState が、書いたファイルを読み直した結果と一致する（再読み込み不要で即再開できる）
   it('creates a forked transcript with fork lineage and copied metadata', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -533,6 +576,9 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】過去のメッセージ（1 往復目の assistant）から分岐する。2 往復目以降は捨てられ、
+  // ファイル変更履歴のスナップショット（チェックポイント）とコンテンツ置換も 1 往復目に関するものだけ残ることを確認する。
+  // resumeDropsTurn は「この分岐で捨てられるターンの先頭」を明示する安全確認用の引数。
   it('forks at a historical message, preserves checkpoints, and filters replacements', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -676,6 +722,8 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】チェックポイントのバックアップファイル（file-history/<セッションID>/ 配下）が
+  // 新セッション側のディレクトリへコピーされること。フォーク先から巻き戻し（rewind）できるようにするため。
   it('copies checkpoint backups into the fork before writing its transcript', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -751,6 +799,7 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】バックアップの実ファイルが失われていても、フォーク自体は失敗させずにスナップショット記録は残す。
   it('continues the fork when a checkpoint backup is missing', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -783,6 +832,7 @@ describe('ForkSessionService', () => {
           trackedFileBackups: {
             'src/file.ts': {
               // 源 blob 已丢失（跨 config root 的旧会话）；fork 仍应成立。
+              // （訳）元のバックアップ本体は失われている（別の設定ルートにある古いセッション）が、フォークは成立すべき。
               backupFileName: 'missing-backup',
               version: 1,
               backupTime: new Date('2026-08-12T00:00:00.000Z'),
@@ -814,6 +864,9 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】実行中の会話は、ファイルではなくメモリ上の実行時スナップショット（runtimeSnapshot）からフォークする。
+  // repository.readForFork を「呼ばれたら EPERM で失敗する」モックにして、ファイルを一切読まないことを確認する。
+  // 元セッションのファイルが存在しなくても成立し、cwd・version 等のメタデータもスナップショットから引き継ぐ。
   it('forks an active conversation from its runtime snapshot without reading the source transcript', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -853,6 +906,10 @@ describe('ForkSessionService', () => {
         projectRoot,
         // 源与目标可以不在同一个 project bucket；runtimeSnapshot 的会话信息必须
         // 按 sourceProjectRoot 投影，而不是误用目标的 projectRoot。
+        //
+        // 日本語
+        // 元と先は同じプロジェクトのバケット（保存場所）にあるとは限らない。runtimeSnapshot のセッション情報は
+        // 先の projectRoot を誤用せず、sourceProjectRoot を基準に組み立てなければならない。
         sourceProjectRoot: '/source-root',
         sourceSessionId: SOURCE_SESSION_ID,
         targetSessionId: FORK_SESSION_ID,
@@ -921,6 +978,8 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】ワークツリー（git worktree）内へフォークする場合、JSONL の保存場所は projectRoot 側のバケットだが、
+  // 実行時の作業ディレクトリ（relocated）とワークツリー状態（worktree-state）はワークツリーを指すことを確認する。
   it('stores a worktree fork in the artifact bucket while preserving its runtime checkout', async () => {
     const projectRoot = await createProjectRoot();
     const worktreeCwd = path.join(
@@ -987,6 +1046,10 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】captureActiveSessionSnapshot(): 実行中セッションの書き込み担当（writer）が持つ状態から
+  // スナップショットを取る。ファイルを開き直さず（readForFork は呼ばれない）、writer 状態の読み込みは 1 回だけ。
+  // 名前変更後のタイトル・タグ・モード（coordinator）・実行時設定・コンテンツ置換といった「生きている」メタデータが
+  // フォークへ引き継がれ、sourceSessionInfo も現在のセッションとして表示名が反映されることを確認する。
   it('captures the active writer state without reopening its transcript and copies live metadata', async () => {
     const projectRoot = await createProjectRoot();
     const worktreeCwd = path.join(
@@ -1136,6 +1199,8 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】実行中セッションのメモリ上のメッセージは Compact 後のもの（boundary 以降）だけだが、
+  // スナップショットの transcriptChain には圧縮前の祖先も含まれ、Compact 前の時点から分岐できることを確認する。
   it('captures pre-Compact lineage from an active writer for a historical fork', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -1238,6 +1303,10 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】64 MiB を超える実行中セッションでも、ファイル全体を一度にメモリへ読む readTranscriptSnapshot を
+  // 使わずに（呼ばれたら失敗するモック）スナップショットを取れること。さらに処理後、
+  // 再開読み込みの受付枠（beginResumeRead の admission）が解放されていて次の読み込みがすぐ始められること、
+  // writer が閉じられずに残っていることも確認する。
   it('active branch captures history above 64 MiB without whole-file allocation and releases admission', async () => {
     const projectRoot = await createProjectRoot();
     const sourcePath = path.join(projectRoot, 'source.jsonl');
@@ -1285,6 +1354,8 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】生きている writer が無いのに「実行中セッション」としてスナップショットを要求したら、
+  // ファイルを読みに行かず（loadSessionWriterState を呼ばず）に明確なエラーにする。
   it('rejects active snapshot capture when no live writer owns the transcript', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -1318,6 +1389,7 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】権限エラー（EPERM）等で読めないとき、「セッションが存在しない」と誤魔化さず元のエラーをそのまま投げる。
   it('surfaces a source transcript read failure instead of reporting that the session does not exist', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -1350,6 +1422,8 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】セキュリティ確認: '../outside' のようなパストラバーサル（path traversal）を含む ID や、
+  // セッション ID と一致しないファイルパスは、読み込み前に拒否する。
   it('rejects unsafe or mismatched historical source locations before reading', async () => {
     const projectRoot = await createProjectRoot();
     const repository = {
@@ -1377,6 +1451,8 @@ describe('ForkSessionService', () => {
     expect(repository.readForFork).not.toHaveBeenCalled();
   });
 
+  // 【補足】別のワークツリー（別バケット）のセッションからフォークする場合、指定された正確なパスから読み、
+  // 書き出し先は projectRoot 側のバケットになることを確認する。
   it('reads a cross-worktree fork from the exact resolved source bucket', async () => {
     const projectRoot = await createProjectRoot();
     const sourceProjectRoot = await createProjectRoot();
@@ -1419,6 +1495,8 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】JSONL を書いた後に SessionStateStore への保存が失敗したら、作りかけの JSONL を削除して
+  // 中途半端なセッションを残さない（ロールバック）。
   it('removes the target transcript when workspace state persistence fails', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -1456,6 +1534,8 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】後片付け（deleteForkArtifacts）自体も失敗した場合、元の失敗と後片付けの失敗の両方を
+  // errors 配列に持つ例外（AggregateError 相当）にまとめ、どちらの原因も失われないようにする。
   it('preserves the operation and cleanup failures when artifact removal fails', async () => {
     const projectRoot = await createProjectRoot();
     const store = new TranscriptStore();
@@ -1481,6 +1561,8 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】'Example (Branch)' が既にあれば 'Example (Branch 2)' のように番号付きの一意なタイトルを作る。
+  // セッション一覧の軽量なメタデータだけで判定し、各 JSONL を完全に解析（resolveSession）しないことも確認する。
   it('generates unique branch titles with numbered suffixes without parsing full transcripts', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -1539,6 +1621,7 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】以降は入力検証: フォーク先 ID が元と同じ／既存セッション／UUID でない場合は ForkSessionError で拒否する。
   it('rejects reusing the source session ID as the fork target', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');
@@ -1605,6 +1688,8 @@ describe('ForkSessionService', () => {
     }
   });
 
+  // 【補足】JSONL は無いが SessionStateStore に状態だけ残っている ID も「既存」とみなして拒否し、
+  // その既存状態を壊さず、JSONL も作らないことを確認する。
   it('preserves existing target state when no target transcript exists', async () => {
     const projectRoot = await createProjectRoot();
     const configHome = path.join(projectRoot, '.config');

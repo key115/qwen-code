@@ -12,6 +12,15 @@
 // 手書きのモックサーバー94個で共通した部分をフィクスチャにした。
 // SSE の形式が93%、[DONE] の終端が92%、/v1/chat/completions が73%、使用量のブロックが69%、リクエストログが62%。
 // ヘルパー同士の整合だけを確かめても通信するクライアントに通じるとは限らないので、実際の HTTP で検証する。
+//
+// 【補足】このファイルの役割: mock-provider.ts（`qwen review mock-provider` サブコマンド）のテスト。
+// mock-provider は、/review の検証時に本物の qwen を LLM API の代わりに接続させる偽の LLM サーバー
+// （OpenAI 互換 /v1/chat/completions と Anthropic 互換 /v1/messages）を起動し、受けたリクエストを JSONL に記録する。
+// 「何を返すか」は呼び出し側の responder（応答関数）が決め、「どう返すか（SSE の data: 行、chunk index、
+// finish_reason、[DONE] 終端など通信形式）」をこのコマンドが担う。
+// テストは startMockProvider() で実際に localhost の HTTP サーバーを立て、fetch() で叩いて応答の生バイトを検証する。
+// 観点: ポートの自動割り当て、両プロトコルの通信形式、不正リクエストの拒否、本文サイズ上限、
+// リクエスト記録（JSONL）、responder の異常への耐性、CLI エントリーポイント、混在リクエストでの不変条件。
 
 import { describe, it, expect, afterEach } from 'vitest';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -30,12 +39,17 @@ import {
   type Responder,
 } from './mock-provider.js';
 
+// 【補足】起動中のモックサーバーを止める関数。afterEach で毎回止め、テスト間でサーバー（ポート）が残らないようにする。
+// `stop?.()` はオプショナルチェーン。stop が null なら何もしない（Java の if (stop != null) stop.call() 相当）。
 let stop: (() => Promise<void>) | null = null;
 afterEach(async () => {
   await stop?.();
   stop = null;
 });
 
+// 【補足】テスト用ヘルパー: 一時ディレクトリに記録ファイル req.jsonl を用意し、指定の responder でサーバーを起動する。
+// ttl は必須オプションなので値を渡しているが、自動停止は CLI の handler 側の処理であり、ここでは afterEach の stop() で止める。
+// 戻り値の report には port / baseUrl などが入る。
 async function serve(respond: Responder) {
   const dir = mkdtempSync(join(tmpdir(), 'mp-'));
   const log = join(dir, 'req.jsonl');
@@ -44,6 +58,8 @@ async function serve(respond: Responder) {
   return { report, log };
 }
 
+// 【補足】OpenAI 互換エンドポイント（<baseUrl>/chat/completions）へ JSON を POST するヘルパー。
+// baseUrl は .../v1 で終わる形なので、実際のパスは /v1/chat/completions になる。
 const post = (base: string, body: unknown) =>
   fetch(`${base}/chat/completions`, {
     method: 'POST',
@@ -69,6 +85,9 @@ describe('the port', () => {
   });
 });
 
+// 【補足】OpenAI 互換プロトコルの「通信上の形式（wire format）」を検証する。
+// stream: true なら SSE（Server-Sent Events: `data: {...}` 行を空行区切りで送る形式）で、最後に `data: [DONE]`。
+// stream: false なら 1 つの completion JSON（usage 付き）で返す。
 describe('the wire', () => {
   it('streams a text reply as SSE chunks ending in [DONE]', async () => {
     const { report } = await serve(() => ({ text: 'hello there' }));
@@ -150,6 +169,8 @@ describe('the wire', () => {
   });
 });
 
+// 【補足】想定外のパス・メソッド・壊れた JSON には 400 等で拒否し、その拒否も記録に残すことを確認する。
+// 誤った URL に接続した検証実行を、後から記録で見分けられるようにするため。
 describe('what it refuses to answer', () => {
   it('400s a wrong endpoint, wrong method, or unparseable body', async () => {
     // Measured before this existed: each of these got back a plausible 200
@@ -227,6 +248,8 @@ describe('what it refuses to answer', () => {
   });
 });
 
+// 【補足】境界条件: リクエスト番号（r.n）の採番規則と、本文サイズの上限・記録サイズの抑制。
+// 番号がずれると「3 回目の呼び出しでツール呼び出しを返す」といったシナリオ型 responder が誤動作する。
 describe('the bounds', () => {
   it('numbers only the requests the RESPONDER saw — across every skip path', async () => {
     // Two passes to find them all. Round 1 stopped `/v1/models` from taking a
@@ -299,6 +322,10 @@ describe('the bounds', () => {
     // on the review's own machine. Refused, not trimmed: a truncated body
     // parses to different JSON, so the mock would answer a request the client
     // never sent, which is the one thing a harness must never do.
+    // 上限を設ける前に計測すると、40 MiB の POST が丸ごとメモリに読まれ、responder に渡され、JSONL に 2 回書かれて
+    // レビュー実行マシン上に 80 MiB のログができていた。
+    // 切り詰めずに拒否（413 Payload Too Large）する理由: 途中で切った本文は別の JSON として解釈され、
+    // クライアントが送っていないリクエストにモックが応答してしまう。これは検証用の仕掛け（harness）として最もやってはいけないこと。
     const { report } = await serve(() => ({ text: 'x' }));
     const res = await post(report.baseUrl, {
       stream: false,
@@ -333,6 +360,9 @@ describe('the bounds', () => {
   });
 });
 
+// 【補足】Anthropic Messages API 互換（/v1/messages）の通信形式を検証する。
+// ストリームでは message_start → content_block_start → content_block_delta → content_block_stop →
+// message_delta → message_stop の 6 種のイベントを順に送り、OpenAI と違って [DONE] は送らない。
 describe('the Anthropic wire', () => {
   // Shapes taken from this repo's own `anthropicContentGenerator`, not from
   // memory: the six events it parses, `input_json_delta`, the four usage
@@ -493,6 +523,7 @@ describe('the Anthropic wire', () => {
   });
 });
 
+// 【補足】リクエスト記録（JSONL: 1 行 1 JSON）の検証。検証実行後に「製品が実際に何を送ったか」を読むための証拠になる。
 describe('the record', () => {
   it('appends one parseable JSON line per request, in order', async () => {
     // This is where an A/B gets its evidence: the same drive against two trees,
@@ -550,6 +581,8 @@ describe('the record', () => {
   });
 });
 
+// 【補足】responder は利用者が書く外部モジュールなので、不正な値を返したり例外を投げたりしても
+// サーバーがハング（応答しないまま待ち続ける）せず、500 と問題の説明を返すことを確認する。
 describe("the responder is the caller's module, and is treated as one", () => {
   it('answers 500 for every malformed reply instead of HANGING', async () => {
     // Measured before this check existed: `undefined`, `null`, a bare string,
@@ -627,6 +660,7 @@ describe("the responder is the caller's module, and is treated as one", () => {
   });
 });
 
+// 【補足】--help の説明文と実装が提供するルートが食い違っていないか（ドキュメントの陳腐化）を検査する。
 describe('what --help claims', () => {
   it('names every route the implementation actually serves', () => {
     // The describe said "OPENAI-COMPATIBLE endpoint (that protocol only)"
@@ -847,6 +881,7 @@ describe('the invariants, over a mixed sequence', () => {
   }, 120_000);
 });
 
+// 【補足】ソケットを使わず、応答を組み立てる純粋関数（messagesText / chunksFor など）を直接検証する。
 describe('the pieces, without a socket', () => {
   it('flattens both message content shapes', () => {
     expect(

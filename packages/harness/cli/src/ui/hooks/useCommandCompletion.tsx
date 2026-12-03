@@ -32,6 +32,18 @@ import { parseSlashCommand } from '../../utils/commands.js';
 import { CommandService } from '../../services/CommandService.js';
 import { useI18nService } from '../i18n/index.js';
 
+// 【補足】このファイルの役割: 入力欄の補完機能全体の「司令塔」となるフック。カーソル位置の文字列から
+// どの種類の補完をすべきか（CompletionMode）を判定し、種類ごとの専用フックに処理を振り分ける。
+//   - AT: `@` に続くファイルパス／エージェント／ピアセッションの補完 → useAtCompletion.ts
+//   - SLASH: `/` で始まるスラッシュコマンドと引数の補完 → useSlashCompletion.ts
+//   - SHELL: シェルモード（!）でのコマンド・引数・パスの補完 → useShellCompletion.ts
+//   - PROMPT: プロンプト全体の補完（現在は isPromptCompletionEnabled = false で無効）
+// 候補一覧の状態（選択位置・読み込み中など）は useCompletion.ts が持ち、ここから各専用フックへ setter を渡す。
+// 候補の確定（Tab / Enter）時のテキスト置換（handleAutocomplete / getCompletedText）や、
+// 薄い文字で表示する「補完予告（ghost text）」、コマンド引数の案内（commandArgumentHint）もここで計算する。
+// 呼び出し元: packages/harness/cli/src/ui/components/InputPrompt.tsx。
+
+// 【補足】TypeScript の enum。値を文字列にしているので、デバッグ出力などで読みやすい（Java の enum に近い）。
 export enum CompletionMode {
   IDLE = 'IDLE',
   AT = 'AT',
@@ -159,6 +171,9 @@ export function useCommandCompletion({
   const cursorRow = buffer.cursor[0];
   const cursorCol = buffer.cursor[1];
 
+  // 【補足】補完モードの判定。優先順位は (1) シェルモード、(2) カーソル直前の `@`、(3) 行頭のスラッシュコマンド、
+  // (4) プロンプト補完（無効）、(5) どれでもなければ IDLE。
+  // completionStart / completionEnd は、候補を確定したときに置き換える行内の範囲（コードポイント単位）。
   const {
     completionMode,
     query: memoQuery,
@@ -185,6 +200,9 @@ export function useCommandCompletion({
     // triggers file completion, not just slash command completion.
     // 最初にカーソルから逆向きに調べ、@ の補完を判定する。
     // スラッシュコマンドを先に調べると /cmd @file のファイル補完を選べないため、この順にする。
+    // 【補足】空白が見つかったらそこで探索を終える。ただし直前のバックスラッシュが奇数個なら
+    // エスケープされた空白（例: `@my\ file`）なのでパスの一部とみなして続行する。
+    // `@` が見つかったら、カーソルから右へ同じ規則で次の（エスケープされていない）空白まで探し、そこまでを補完範囲にする。
     for (let i = cursorCol - 1; i >= 0; i--) {
       const char = codePoints[i];
 
@@ -382,6 +400,11 @@ export function useCommandCompletion({
     slashCommands,
   });
 
+  // 【補足】薄い文字で表示する補完予告（ghost text）の決定。優先順位:
+  // 1. シェルモードで候補がちょうど 1 件、かつそれが入力中の文字列を前方一致で延長するもの → その候補を予告として表示し、
+  //    Tab で確定できるようにする（accept() で範囲を置換）。
+  // 2. 入力途中の /command に対するインライン予告（inlineCommandGhost）。
+  // 3. どちらもなければ通常のプロンプト補完（basePromptCompletion）。
   const promptCompletion = useMemo(() => {
     if (
       completionMode === CompletionMode.SHELL &&
@@ -459,6 +482,7 @@ export function useCommandCompletion({
     shellCompletionRange,
   ]);
 
+  // 【補足】候補一覧が更新されるたびに、選択位置を先頭（候補がなければ -1）に戻し、表示のスクロール位置もリセットする。
   useEffect(() => {
     setActiveSuggestionIndex(suggestions.length > 0 ? 0 : -1);
     setVisibleStartIndex(0);
@@ -550,6 +574,9 @@ export function useCommandCompletion({
     ],
   );
 
+  // 【補足】Tab などで候補を確定したときに呼ばれ、入力バッファの補完範囲を候補の値で置き換える。
+  // getCompletedText() と似ているが、こちらはバッファを実際に書き換え、末尾に空白を足す点が異なる。
+  // insertValue があれば value より優先して挿入する（表示用の値と挿入用の値を分けたい候補のため）。
   const handleAutocomplete = useCallback(
     (indexToUse: number) => {
       if (indexToUse < 0 || indexToUse >= suggestions.length) {

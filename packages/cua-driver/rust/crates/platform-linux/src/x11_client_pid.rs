@@ -41,6 +41,15 @@
 //! X11 の入出力処理は `crate::x11` にある。ここにある判定は
 //! すべてプラットフォーム非依存で、各ホストで単体テストを実行する。
 
+// 【補足】このファイルの役割: X11 ウィンドウの所有プロセス（PID）を、X-Resource 拡張の応答から
+// 安全に決めるための「判定ルールだけ」を集めたもの。
+// - 呼び出し元: platform-linux/src/x11/mod.rs の OwnerResolver::xres_pid()。X サーバーとの通信は
+//   そちらで行い、ここは渡された値を検証する純粋関数のみ（だから X サーバーなしでテストできる）。
+// - なぜ必要か: ツールは「この PID のアプリのウィンドウ」を操作するので、所有者を誤認すると
+//   別アプリをクリック・入力してしまう。疑わしい場合は必ず None（不明）を返す fail-closed 設計。
+// - X11 の XID は「クライアントごとの基点（上位ビット）＋クライアント内の連番（下位ビット）」で
+//   構成される。例: mask=0x001f_ffff、XID=0x0120_0017 なら基点は 0x0120_0000。
+
 /// `XRES_CLIENT_ID_PID_MASK` (X-Resource 1.2, `LocalClientPID`).
 ///
 /// X-Resource 1.2 で `LocalClientPID` を要求するためのマスク `XRES_CLIENT_ID_PID_MASK`。
@@ -55,6 +64,9 @@ pub(crate) struct XresClientValue<'a> {
     ///
     /// サーバーが応答に返した、クライアントのリソース ID の基点（`clientAsMask`）。
     pub client: u32,
+    // 【補足】`mask` は値の種類（LOCAL_CLIENT_PID_MASK なら PID、1 なら CLIENT_XID）。
+    // `value` は応答の生データ（PID なら要素 1 つ）。`&'a [u32]` は応答バッファを
+    // コピーせずに借用するスライス（Java の配列ビューに近い）。
     pub mask: u32,
     pub value: &'a [u32],
 }
@@ -80,6 +92,10 @@ pub(crate) fn client_base(xid: u32, resource_id_mask: u32) -> u32 {
 /// The PID the server reported for `client`, if it reported exactly one.
 ///
 /// `client` に対してサーバーが PID をちょうど1つ返した場合の、その PID。
+// 【補足】`client` 宛て・PID 種別の値だけを抜き出し、それが「ちょうど 1 件・要素 1 つ・
+// 0 以外・i32 に収まる」ときだけ Some を返す。`pids.next()??` は「1 件目がない（None）」
+// または「1 件目が不正値（Some(None)）」のどちらでも None を返す二重の `?`。
+// 2 件目があれば曖昧なので None（`then_some` は条件が true のときだけ Some を作る）。
 fn reported_pid(values: &[XresClientValue<'_>], client: u32) -> Option<u32> {
     let mut pids = values
         .iter()
@@ -128,6 +144,9 @@ pub(crate) fn select_owner_pid(
 /// 判定する。この属性がないか空なら許容する（`_NET_WM_PID` を
 /// 省くクライアントの多くはこちらも省く）。値がある場合はローカルホスト名と
 /// の一致を必須とし、ローカル側のホスト名が分からなければ採用しない。
+///
+/// 【補足】比較は大文字小文字を無視し、完全一致に加えて「最初のドットより前の短いホスト名」
+/// 同士の一致も認める。例: "CI-Runner.example.com" と "ci-runner" は同じホストとみなす。
 pub(crate) fn client_machine_is_local(machine: Option<&str>, local_hostname: Option<&str>) -> bool {
     let Some(machine) = machine.map(str::trim).filter(|m| !m.is_empty()) else {
         return true;
@@ -139,15 +158,20 @@ pub(crate) fn client_machine_is_local(machine: Option<&str>, local_hostname: Opt
     machine.eq_ignore_ascii_case(local) || short(machine) == short(local)
 }
 
+// 【補足】単体テスト。X サーバーの応答を模した XresClientValue の配列を組み立て、
+// 「信頼できる場合だけ PID が決まり、少しでも怪しければ None になる」ことを網羅的に確認する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】テスト用の定数。ドライバー自身の接続の基点と PID、Tk アプリ（_NET_WM_PID を
+    // 出さない代表例）の基点、XID のクライアント内ビットのマスク。
     const OWN_BASE: u32 = 0x0060_0000;
     const OWN_PID: u32 = 4242;
     const TK_BASE: u32 = 0x0120_0000;
     const MASK: u32 = 0x001f_ffff;
 
+    // 【補足】正常系: 自分の PID が正しく返り、Tk の基点に PID 777 が 1 つだけあれば 777 に決まる。
     #[test]
     fn a_local_client_without_net_wm_pid_is_attributed_to_its_creator() {
         let own = [OWN_PID];
@@ -172,6 +196,7 @@ mod tests {
         );
     }
 
+    // 【補足】対象側に PID の値がない（TCP やリモートのクライアント）なら所有者不明のまま。
     #[test]
     fn a_remote_or_forwarded_target_without_a_pid_value_stays_unattributed() {
         // The server returns no LocalClientPID value for TCP clients.
@@ -185,6 +210,7 @@ mod tests {
         assert_eq!(select_owner_pid(&values, OWN_BASE, OWN_PID, TK_BASE), None);
     }
 
+    // 【補足】自分の PID が違う／返らない場合、対象の PID がそれらしくても信用しない。
     #[test]
     fn a_server_in_another_pid_namespace_or_host_is_never_trusted() {
         // Our own connection reports a different PID (container boundary) or
@@ -214,6 +240,7 @@ mod tests {
         assert_eq!(select_owner_pid(&remote, OWN_BASE, OWN_PID, TK_BASE), None);
     }
 
+    // 【補足】複数値・0・i32 範囲外・空・重複エントリ・PID 以外の種別は、すべて None になる。
     #[test]
     fn ambiguous_malformed_or_invalid_pid_values_fail_closed() {
         let own = [OWN_PID];
@@ -275,6 +302,7 @@ mod tests {
         );
     }
 
+    // 【補足】基点 0（X サーバー自身。ルートウィンドウなど）は PID があっても割り当てない。
     #[test]
     fn server_owned_resources_are_never_attributed() {
         let own = [OWN_PID];
@@ -294,6 +322,7 @@ mod tests {
         assert_eq!(select_owner_pid(&values, OWN_BASE, OWN_PID, 0), None);
     }
 
+    // 【補足】ドライバー自身が作ったウィンドウ（オーバーレイなど）は自分の PID に解決される。
     #[test]
     fn our_own_window_resolves_to_our_pid() {
         let own = [OWN_PID];
@@ -308,6 +337,7 @@ mod tests {
         );
     }
 
+    // 【補足】バージョン比較がタプルの辞書順で 1.2 以上を正しく判定すること。
     #[test]
     fn query_client_ids_requires_xres_1_2() {
         assert!(!xres_supports_client_ids(1, 0));
@@ -316,6 +346,7 @@ mod tests {
         assert!(xres_supports_client_ids(2, 0));
     }
 
+    // 【補足】WM_CLIENT_MACHINE の判定（未設定は許可、短縮名一致や末尾改行の除去、別ホストや自ホスト不明は拒否）。
     #[test]
     fn wm_client_machine_must_be_absent_or_this_host() {
         assert!(client_machine_is_local(None, Some("ci-runner")));

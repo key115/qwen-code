@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: LSTool（ls.ts、LLM 向けの「ディレクトリ一覧」ツール list_directory）の単体テスト。
+// 本物の一時ディレクトリ（メイン＋セカンダリのワークスペース）と本物の FileDiscoveryService
+// （services/fileDiscoveryService.ts、.gitignore / .qwenignore 等の無視設定を解釈する）を使い、
+// パラメータ検証・権限・キャンセル・無視ファイル・並び順・エラー処理・行数による切り詰め・説明文を検証する。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -24,6 +28,10 @@ describe('LSTool', () => {
   let mockConfig: Config;
   const abortSignal = new AbortController().signal;
 
+  // 【補足】テスト用ヘルパー:
+  //   - run: build（パラメータ検証）して execute する。
+  //   - toolWith: mockConfig の一部メソッドだけ差し替えた LSTool を作る（スプレッド構文で上書き）。
+  //   - writeFiles: ファイル名→内容のオブジェクトからまとめてファイルを作る。
   const run = (params: LSToolParams, tool = lsTool) =>
     tool.build(params).execute(abortSignal);
   const toolWith = (overrides: object) =>
@@ -34,6 +42,9 @@ describe('LSTool', () => {
     }
   }
 
+  // 【補足】毎回 2 つの一時ディレクトリを作り、メインとセカンダリのワークスペースとして登録する。
+  // storage.getUserSkillsDirs はユーザーのスキル置き場（~/.qwen/skills）。ls.ts の getDefaultPermission() が
+  // ワークスペース外でも確認なし（allow）で一覧を許すディレクトリとして参照する。
   beforeEach(async () => {
     tempRootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ls-tool-root-'));
     tempSecondaryDir = await fs.mkdtemp(
@@ -68,6 +79,8 @@ describe('LSTool', () => {
     await fs.rm(tempSecondaryDir, { recursive: true, force: true });
   });
 
+  // 【補足】build 時のパラメータ検証。パスは絶対パス必須で、ワークスペース外（/etc 等）も構築自体は許される
+  // （実行可否は後述の権限 getDefaultPermission で利用者に確認する）。
   describe('parameter validation', () => {
     it('should accept valid absolute paths within workspace', async () => {
       const testPath = path.join(tempRootDir, 'src');
@@ -92,6 +105,7 @@ describe('LSTool', () => {
     });
   });
 
+  // 【補足】ワークスペース内は確認なしで許可（allow）、外は利用者に確認（ask）。
   describe('getDefaultPermission', () => {
     it('should return allow for paths within workspace', async () => {
       const invocation = lsTool.build({ path: tempRootDir });
@@ -105,6 +119,8 @@ describe('LSTool', () => {
   });
 
   describe('execute', () => {
+    // 【補足】既に中断されたシグナルで実行したら、ファイルシステムに一切触れずに中断理由（reason）で reject する。
+    // AbortSignal.abort(reason) は「最初から中断済み」のシグナルを作る静的メソッド。
     it('does not read the filesystem if the invocation was cancelled', async () => {
       const invocation = lsTool.build({ path: tempRootDir });
       const stat = vi.spyOn(fs, 'stat');
@@ -120,6 +136,12 @@ describe('LSTool', () => {
       }
     });
 
+    // 【補足】各エントリの stat 待ちの最中に中断されたら、すぐに reject し、残りのエントリの stat は行わないことを確認する。
+    // 手順:
+    //   1. fs.stat をモックし、対象ファイルの stat を heldStat（手動で解決する Promise）で止める。
+    //   2. stat が始まった（statStarted）ら controller.abort('send-now') で中断する。
+    //   3. Promise.race で「結果」と「次のイベントループ周回（setImmediate）」を競わせ、待たずに reject されることを確認する。
+    //   4. 止めていた stat を解放した後も、対象 2 ファイルの stat 呼び出しが 1 回だけ（2 つ目は行われない）ことを確認する。
     it('cancels while an entry stat is pending and skips the remaining stats', async () => {
       const first = path.join(tempRootDir, 'first.txt');
       const second = path.join(tempRootDir, 'second.txt');
@@ -166,6 +188,7 @@ describe('LSTool', () => {
       }
     });
 
+    // 【補足】ディレクトリは `[DIR] 名前` と表示され、returnDisplay には件数が出る。セカンダリ側のファイルは含まれない。
     it('should list files in a directory', async () => {
       await writeFiles(tempRootDir, { 'file1.txt': 'content1' });
       await fs.mkdir(path.join(tempRootDir, 'subdir'));
@@ -198,6 +221,7 @@ describe('LSTool', () => {
       expect(result.returnDisplay).toBe('Directory is empty.');
     });
 
+    // 【補足】ignore パラメータ（glob パターン）で指定したファイルを除外する。
     it('should respect ignore patterns', async () => {
       await writeFiles(tempRootDir, {
         'file1.txt': 'content1',
@@ -211,6 +235,7 @@ describe('LSTool', () => {
       expect(result.returnDisplay).toBe('Listed 1 item(s)');
     });
 
+    // 【補足】.gitignore に書かれたファイルを除外し、除外数を「(N git-ignored)」として表示する。
     it('should respect gitignore patterns', async () => {
       await writeFiles(tempRootDir, {
         'file1.txt': 'content1',
@@ -223,9 +248,12 @@ describe('LSTool', () => {
       expect(result.llmContent).toContain('file1.txt');
       expect(result.llmContent).not.toContain('file2.log');
       // .git is always ignored by default.
+      // .git は既定で常に無視される。
+      // 【補足】そのため git-ignored は file2.log と .git の 2 件になる。
       expect(result.returnDisplay).toBe('Listed 2 item(s) (2 git-ignored)');
     });
 
+    // 【補足】.qwenignore（Qwen Code 専用の無視ファイル）の指定も除外され、「qwen-ignored」として数えられる。
     it('should respect qwenignore patterns', async () => {
       await writeFiles(tempRootDir, {
         'file1.txt': 'content1',
@@ -239,6 +267,7 @@ describe('LSTool', () => {
       expect(result.returnDisplay).toBe('Listed 2 item(s) (1 qwen-ignored)');
     });
 
+    // 【補足】.agentignore / .aiignore も Qwen 側の無視ファイルとして扱われる。
     it('should respect agent and ai ignore patterns', async () => {
       await writeFiles(tempRootDir, {
         'file1.txt': 'content1',
@@ -255,6 +284,8 @@ describe('LSTool', () => {
       expect(result.returnDisplay).toBe('Listed 3 item(s) (2 qwen-ignored)');
     });
 
+    // 【補足】設定 customIgnoreFiles で追加の無視ファイル（.cursorignore）を指定した場合は、
+    // その無視ファイルが使われ、既定の .agentignore は使われない（agent-secret.log が表示される）ことを確認する。
     it('should respect configured custom qwen ignore files', async () => {
       await writeFiles(tempRootDir, {
         'file1.txt': 'content1',
@@ -281,6 +312,7 @@ describe('LSTool', () => {
       expect(result.returnDisplay).toBe('Listed 4 item(s) (1 qwen-ignored)');
     });
 
+    // 【補足】ファイルのパスを渡したら PATH_IS_NOT_A_DIRECTORY エラーを返す。
     it('should handle non-directory paths', async () => {
       const testPath = path.join(tempRootDir, 'file1.txt');
       await fs.writeFile(testPath, 'content1');
@@ -292,6 +324,7 @@ describe('LSTool', () => {
       expect(result.error?.type).toBe(ToolErrorType.PATH_IS_NOT_A_DIRECTORY);
     });
 
+    // 【補足】存在しないパスは LS_EXECUTION_ERROR として扱う。
     it('should handle non-existent paths', async () => {
       const result = await run({
         path: path.join(tempRootDir, 'does-not-exist'),
@@ -302,6 +335,7 @@ describe('LSTool', () => {
       expect(result.error?.type).toBe(ToolErrorType.LS_EXECUTION_ERROR);
     });
 
+    // 【補足】並び順: ディレクトリが先、その後ファイル、それぞれ名前のアルファベット順。
     it('should sort directories first, then files alphabetically', async () => {
       await writeFiles(tempRootDir, {
         'a-file.txt': 'content1',
@@ -317,7 +351,7 @@ describe('LSTool', () => {
       )
         .split('\n')
         .filter((l) => l.trim() && l.trim() !== '---');
-      const entries = lines.slice(1); // Skip header
+      const entries = lines.slice(1); // Skip header （ヘッダー行を飛ばす）
 
       expect(entries[0]).toBe('[DIR] x-dir');
       expect(entries[1]).toBe('[DIR] y-dir');
@@ -325,11 +359,13 @@ describe('LSTool', () => {
       expect(entries[3]).toBe('b-file.txt');
     });
 
+    // 【補足】readdir が権限エラーになっても例外を外に投げず、エラー結果として返す。
     it('should handle permission errors gracefully', async () => {
       const restrictedDir = path.join(tempRootDir, 'restricted');
       await fs.mkdir(restrictedDir);
 
       // Cross-platform permission error: mock fs.readdir to throw.
+      // プラットフォームに依存しない権限エラー: fs.readdir をモックして例外を投げさせる。
       const error = new Error('EACCES: permission denied');
       vi.spyOn(fs, 'readdir').mockRejectedValueOnce(error);
 
@@ -347,6 +383,7 @@ describe('LSTool', () => {
       );
     });
 
+    // 【補足】個々のファイルの stat に失敗しても、そのファイルだけを除いて一覧化を続ける。
     it('should handle errors accessing individual files during listing', async () => {
       await fs.writeFile(path.join(tempRootDir, 'file1.txt'), 'content1');
       const problematicFile = path.join(tempRootDir, 'problematic.txt');
@@ -354,6 +391,10 @@ describe('LSTool', () => {
 
       // Fail fs.stat for one file: cross-platform, and avoids
       // platform-specific behavior with things like dangling symlinks.
+      //
+      // 日本語
+      // 1 つのファイルだけ fs.stat を失敗させる: プラットフォームに依存せず、壊れたシンボリックリンク（dangling symlink）などの
+      // プラットフォーム固有の挙動も避けられる。
       const originalStat = fs.stat;
       const statSpy = vi.spyOn(fs, 'stat').mockImplementation(async (p) => {
         if (p.toString() === problematicFile) {
@@ -365,6 +406,7 @@ describe('LSTool', () => {
       const result = await run({ path: tempRootDir });
 
       // Should still list the other files
+      // 他のファイルは引き続き一覧に出るべき
       expect(result.llmContent).toContain('file1.txt');
       expect(result.llmContent).not.toContain('problematic.txt');
       expect(result.returnDisplay).toBe('Listed 1 item(s)');
@@ -373,6 +415,8 @@ describe('LSTool', () => {
     });
   });
 
+  // 【補足】設定の出力行数上限（getTruncateToolOutputLines）を超えると、超過分を「[N items truncated]」として省略する。
+  // LLM のコンテキストを大きなディレクトリ一覧で圧迫しないための仕組み。
   describe('truncation', () => {
     it('should truncate when entries exceed config line limit', async () => {
       const lowLimitTool = toolWith({ getTruncateToolOutputLines: () => 5 });
@@ -394,6 +438,7 @@ describe('LSTool', () => {
       expect(result.returnDisplay).toBe('Listed 3 item(s)');
     });
 
+    // 【補足】省略件数が 1 件のときは単数形「item」になることを確認する。
     it('should use singular "entry" when exactly one entry is truncated', async () => {
       const lowLimitTool = toolWith({ getTruncateToolOutputLines: () => 2 });
       await writeNumbered(3, (i) => `file${i}.txt`);
@@ -403,6 +448,7 @@ describe('LSTool', () => {
       expect(result.llmContent).toContain('[1 item truncated]');
     });
 
+    // 【補足】番号付きのファイルを count 個作るヘルパー（関数宣言は巻き上げられるので describe の末尾に置いても使える）。
     async function writeNumbered(count: number, name: (i: number) => string) {
       for (let i = 0; i < count; i++) {
         await fs.writeFile(path.join(tempRootDir, name(i)), `content${i}`);
@@ -410,6 +456,7 @@ describe('LSTool', () => {
     }
   });
 
+  // 【補足】getDescription: 権限確認や UI 表示用の短い説明。ワークスペース内ならターゲットディレクトリからの相対パスになる。
   describe('getDescription', () => {
     it('should return shortened relative path', () => {
       const deeplyNestedDir = path.join(tempRootDir, 'deeply', 'nested');
@@ -431,6 +478,9 @@ describe('LSTool', () => {
   describe('workspace boundary validation', () => {
     // Accepting primary/secondary/external paths is covered by the identical
     // cases under 'parameter validation'.
+    //
+    // 日本語
+    // メイン・セカンダリ・外部パスを受け付けることは、'parameter validation' 内の同じケースでカバー済み。
     it('should list files from secondary workspace directory', async () => {
       await writeFiles(tempSecondaryDir, { 'secondary-file.txt': 'secondary' });
 
@@ -446,6 +496,8 @@ describe('LSTool', () => {
       'should unescape shell-escaped path',
       async () => {
         // Create a directory with a space so the unescaped path exists
+        // 空白を含むディレクトリを作り、エスケープ解除後のパスが実在するようにする
+        // 【補足】LLM がシェル風に `sub\ dir` と渡しても `sub dir` として扱い、params.path をその値に書き換えることを確認する。
         const dirWithSpace = path.join(tempRootDir, 'sub dir');
         await fs.mkdir(dirWithSpace);
         const params: LSToolParams = {

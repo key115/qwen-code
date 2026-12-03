@@ -17,6 +17,13 @@ import type {
 import { buildTranscriptIndex } from './index.js';
 import { EntryScanner } from './scanner.js';
 
+// 【補足】このファイルの役割: index.ts の buildTranscriptIndex（スキャン結果から transcript のインデックスを構築する関数）の単体テスト。
+// EntryScanner（scanner.ts）でファイルを 1 行ずつ読み、その結果から以下を作る:
+//   - entriesInFileOrder: 物理的な行の順のエントリ一覧
+//   - messagesByUuid / orderByUuid / childrenByParentUuid / leafUuids: 会話グラフ（親子関係と末端）
+//   - metadata: タイトル・現在の末端（active-leaf）・作業ディレクトリ移動・worktree 状態などの「最新値」への集約
+//   - diagnostics: 重複 uuid・親の欠落・壊れた行などの診断情報
+// TranscriptRepository（repository.ts）の loadIndex から使われ、resume や一覧表示の基礎になる。
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -27,6 +34,7 @@ afterEach(async () => {
   );
 });
 
+// 【補足】ユーザーメッセージを作るヘルパー。
 function user(
   uuid: string,
   parentUuid: string | null,
@@ -47,6 +55,13 @@ function user(
 }
 
 describe('buildTranscriptIndex', () => {
+  // 【補足】1 つのファイルに様々なエントリを混ぜて書き、最後に壊れた行（'{'）を付け足して以下を一度に確認する:
+  //   1. 物理順の一覧には正しいエントリがすべてその順で残る（壊れた行は除外）
+  //   2. 同じ uuid が 2 回あれば後の行（duplicate）が勝ち、順番も後の位置（3）になる
+  //   3. 親が見つからない message-3 も末端候補として残る
+  //   4. custom-title や active-leaf は「ファイル上で後に書かれたもの」が最新値になる
+  //      （lastActiveLeaf は timestamp が古いが、ファイル順で後なので採用される点に注意）
+  //   5. 重複・親欠落・壊れた行が diagnostics に記録される
   it('preserves file order, uses the last duplicate UUID and reduces metadata', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'transcript-index-'));
     tempDirs.push(root);

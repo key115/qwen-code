@@ -48,6 +48,15 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: Workspace に結び付いた Session（bound Session）に対する冪等な再送（replay）の
+// 振る舞いを、H2 インメモリ DB 上の実物の ManagedAgentStore / JdbcManagedWorkspaceRegistry で検証する結合寄りのテスト。
+// 背景: 各 API（ターン送信・キャンセル・名前変更など）は Idempotency-Key（冪等キー）付きで呼ばれ、同じキーの
+// 再送には記録済みの結果を返す。その際、次の「門（gate）」をどの順で評価するかが仕様の要点になる:
+//   - 論理削除（tombstone）の門: 削除済み Session は 404（記録者本人の再送だけは記録済み結果を返す）
+//   - アクター（権限・記録者・作成者）の門: 再送の判定より前に評価し、記録した本人と Session 作成者にだけ結果を返す
+//   - 可用性（Workspace ファイルが使えるか）の門: 再送の判定より後で評価し、障害中でも記録済み結果は返す
+// また、別スレッドで並行に記録中の要求と競合したときに、事前読み取りをすり抜けて記録済み結果が漏れないこと
+// （RaceGate / raceSecondCaller で競合を決定的に再現）も検証する。
 class ManagedAgentWorkspaceReplayTest {
     private JdbcTemplate jdbc;
     private TransactionTemplate transaction;
@@ -56,6 +65,7 @@ class ManagedAgentWorkspaceReplayTest {
     private ManagedAgentProperties properties;
     private HarnessCoordinator coordinator;
 
+    // 【補足】テスト対象サービスを作るヘルパー。files は Workspace ファイル機能が使えるかを外から切り替えるフラグ。
     private ManagedAgentService service(AtomicBoolean files) {
         return service(files, null);
     }
@@ -91,6 +101,9 @@ class ManagedAgentWorkspaceReplayTest {
         }
     }
 
+    // 【補足】常に利用可能と答える Harness のスタブ（UnavailableHarnessConnector の匿名サブクラス）を使ってサービスを作る。
+    // isWorkspaceFilesAvailable() の中で park(gate) を呼ぶので、競合テストではここで呼び出し元を止められる。
+    // HarnessCoordinator（ディスパッチ担当）は mock にして、再ディスパッチの有無を verify で確認できるようにする。
     private ManagedAgentService service(AtomicBoolean files, RaceGate gate) {
         UnavailableHarnessConnector harness =
                 new UnavailableHarnessConnector() {
@@ -126,6 +139,8 @@ class ManagedAgentWorkspaceReplayTest {
                 coordinator, harness, registry, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
     }
 
+    // 【補足】Workspace "ws-a" を作り、actor-a と actor-b に OPERATOR 権限を与え、actor-a を作成者として
+    // その Workspace に結び付いた Session を作る（Session ID を返す）。
     private String boundSession(String tenant) {
         jdbc.update("INSERT INTO ma_workspace (tenant_id,"
                         + " workspace_id, workspace_generation, storage_id,"
@@ -156,6 +171,8 @@ class ManagedAgentWorkspaceReplayTest {
                 .sessionId());
     }
 
+    // 【補足】テストごとに独立した H2 DB を作り、Workspace ファイル機能を有効にした設定で各ストアを組み立てる。
+    // TransactionTemplate は Spring のプログラム的トランザクション（コード中で明示的に開始・コミットする）用。
     private void freshDatabase() {
         JdbcDataSource source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:workspace-replay-" + UUID.randomUUID()
@@ -389,6 +406,10 @@ class ManagedAgentWorkspaceReplayTest {
     // recorded under a different SUBMIT_TURN digest answers the same 404 as
     // a fresh key — the read grant runs above the replay, so the digest
     // mismatch never reaches the 409 the replay branch would answer.
+    // Workspace の権限を持たない呼び出し元に、キーが有効かどうかを知られてはならない。論理削除済みの
+    // 接続 Session に対し、別の SUBMIT_TURN ダイジェストで記録済みの Idempotency-Key を使っても、
+    // 新しいキーと同じ 404 を返す。読み取り権限の検査は再送判定より前に行うため、ダイジェスト不一致で
+    // 再送分岐が返すはずの 409 には到達しない。
     @Test
     void aReusedKeyAgainstADeletedSessionAnswers404ToAGrantlessActor() {
         freshDatabase();
@@ -414,6 +435,7 @@ class ManagedAgentWorkspaceReplayTest {
                 "fresh-submit", bound, input));
     }
 
+    // 【補足】call がトランザクション内で 404 session_not_found を投げることを確認するヘルパー。
     private void assertNotFound(ThrowableAssert.ThrowingCallable call) {
         transaction.executeWithoutResult(status -> assertThatThrownBy(call)
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> {
@@ -749,6 +771,10 @@ class ManagedAgentWorkspaceReplayTest {
     // admission ungated. A non-creator OPERATOR losing that race must be
     // refused — the recorded outcome answers only to the actor who
     // recorded it and to the Session's creator.
+    // 記録者／作成者の門の「応答側」。事前読み取りは、記録者がまだ開いているトランザクション内で保持している
+    // キーを見落とすことがあり、その後のストア内の確認や重複キーの分岐が、門を通さずに記録済みの受付結果を
+    // 返してしまいうる。この競合に負けた作成者以外の OPERATOR は拒否されなければならない。記録済みの結果を
+    // 受け取れるのは、それを記録したアクターと Session の作成者だけである。
     @Test
     void aRecordedAdmissionRacedByANonCreatorOperatorIsRefused()
             throws Exception {
@@ -814,6 +840,11 @@ class ManagedAgentWorkspaceReplayTest {
     // already done — through only once the recorder has committed. The
     // racer's insert therefore meets the committed key with no chance for
     // the pre-read gate to have seen it.
+    // 記録側を、書き込み後も開いたままのトランザクション内で実行する。競合側はファイル可用性の確認で止まって
+    // いる（再送の事前読み取りは済んでいる）が、記録側がコミットしてから初めて通す。したがって競合側の挿入は
+    // コミット済みのキーにぶつかり、事前読み取りの門がそれを見る機会はない。
+    // 【補足】手順: 1) 記録側をトランザクション内で実行し書き込み後に待機 2) gate を有効化して競合側を開始
+    // 3) 競合側が park で止まったら記録側をコミット 4) 競合側を通し、その結果（戻り値または例外）を返す。
     private Object raceSecondCaller(ExecutorService threads, RaceGate gate,
             Supplier<Object> recorder, Supplier<Object> racer)
             throws Exception {

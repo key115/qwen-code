@@ -50,20 +50,35 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ResidentWorkspaceRetirementStore（常駐ワークスペース退役の状態を DB に記録・管理するストア）と
+// ResidentWorkspaceRetirementService（Kubernetes への Pod 削除・finalizer 操作・回収を進めるサービス）の振る舞いを確認するテスト群。
+// 【補足】退役の状態遷移（ma_operation の state）:
+//   NOT_STARTED → begin() → DRAINING（新規利用停止。「フェンス（fence）」を設置）
+//   → prepareReclamation()（finalizer で Pod を保護）→ deletePod()（Pod 削除要求、試行を記録）
+//   → reclaim() → PLATFORM_CLEANED（コンテナ・ボリュームの後始末を確認し受領記録を保存）→ RELEASED（ストレージ解放）
+// 共通方針: 少しでも不確実な状況（権限喪失・別の所有者・Pod の入れ替わり・応答喪失など）では先へ進まず拒否し、
+// 状態を壊さないこと。DB は既定で H2（MySQL 互換）、ResidentWorkspaceRetirementMySqlIT で MySQL でも実行される。
 class ResidentWorkspaceRetirementStoreTest {
     private ResidentRetirementFixture fixture;
 
+    // 【補足】DB 接続を返すフック。MySQL 版のサブクラスがオーバーライドする。
     protected DataSource dataSource() {
         return new DriverManagerDataSource("jdbc:h2:mem:resident-retirement-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】各テストの前に、稼働中の常駐ワークスペース（予約済みストレージ・Running の Pod）を用意する。
     @BeforeEach
     void setUp() {
         fixture = new ResidentRetirementFixture(dataSource());
         fixture.ready();
     }
 
+    // 【補足】検証内容: begin() で退役を開始すると、
+    // - 状態は DRAINING、binding も DRAINING（drain 要求あり、操作の所有者なし）になり、ワークスペースも DRAINING になる。
+    // - begin / inspect の再実行は同じ結果を返し、binding のバージョンも変わらない（冪等）。
+    // - 退役操作の記録は 1 件だけで、ストレージ予約は変わらない。
+    // - 以後このワークスペースで新しいセッションは作れない。
     @Test
     void beginPersistsOneFenceAndInspectReplaysItWithoutChangingStorageOrBinding() {
         var before = fixture.storage.inspect(fixture.mapping.registration());
@@ -88,6 +103,10 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThatThrownBy(() -> fixture.create("after-retirement")).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】検証内容: begin() のトランザクション開始直前（2 回目の doBegin）に、別のブローカー "new-broker" が
+    // binding の操作権（claim）を奪った場合、begin は失敗し、フェンスは設置されないこと。
+    // binding は READY のまま新しい所有者の claim が保たれ、ワークスペース・操作記録・予約・runtime slot も変化しない。
+    // 古い claim を根拠に退役を進めると、新しい所有者の作業と衝突するため。
     @Test
     void aMaintenanceClaimReplacedBeforeTheTransactionCannotInstallAFence() {
         var starts = new AtomicInteger();
@@ -123,6 +142,8 @@ class ResidentWorkspaceRetirementStoreTest {
                 .isEqualTo(fixture.original.getBindingId());
     }
 
+    // 【補足】検証内容: 別テナント・別世代・別アクターの要求、OWNER 以外（OPERATOR）の権限では begin できないこと。
+    // また一度 begin した後は、別の retirementId での begin（計画の差し替え）や、別のオーナーによる inspect も拒否されること。
     @Test
     void foreignIdentityAndNonOwnerCannotBeginOrReplaceAPlan() {
         for (var request : List.of(request("foreign", "workspace", 1, "owner", fixture.request.retirementId()),
@@ -143,6 +164,8 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.store().inspect(fixture.request)).isEqualTo(status);
     }
 
+    // 【補足】検証内容: ワークスペース上に終わっていない公開セッション（ACTIVE / CLOSING / DELETING）があれば
+    // 退役を拒否し、フェンスも設置しない（assertOpen）。CLOSED になれば begin できる。
     @Test
     void anUnfinishedPublicSessionRefusesRetirementWithoutInstallingAFence() {
         var session = fixture.create("active").sessionId();
@@ -155,6 +178,8 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.store().begin(fixture.request).state()).isEqualTo("DRAINING");
     }
 
+    // 【補足】検証内容: runtime slot が別の binding を指している、またはストレージ所有者の登録リビジョンが変わっている場合、
+    // 退役計画を保存せずに拒否すること（前提となる「元のランタイム・元の予約」が既に変わっているため）。
     @Test
     void changedOriginalSlotOrReservationRefusesRetirementWithoutSavingAPlan() {
         fixture.jdbc.update("UPDATE ma_runtime_slot SET active_binding_id = 'foreign'");
@@ -168,6 +193,8 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.storage.inspect(fixture.mapping.registration()).phase()).isEqualTo("RESERVED");
     }
 
+    // 【補足】検証内容: DB に保存された退役計画（request_json）が壊れている場合、inspect も deletePod も拒否し、
+    // Kubernetes への DELETE を一切送らないこと。改ざん・破損したデータを根拠に破壊的操作をしないための防御。
     @Test
     void malformedSavedPlanCannotAuthorizeInspectionOrDelete() {
         fixture.store().begin(fixture.request);
@@ -178,6 +205,8 @@ class ResidentWorkspaceRetirementStoreTest {
         verify(api, never()).deletePod(anyString(), anyString(), any(byte[].class));
     }
 
+    // 【補足】検証内容: セッション自体は CLOSED でも、セッションヘッド（ma_session_head）が SEALED になっていない、
+    // または書き込みリース（writer_lease_until）がまだ有効なら退役を拒否すること。リースが無くなれば begin できる。
     @Test
     void aTerminalPublicSessionWithAnUnsealedOrLiveWriterStillRefusesRetirement() {
         var session = fixture.create("writer").sessionId();
@@ -193,6 +222,8 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.store().begin(fixture.request).state()).isEqualTo("DRAINING");
     }
 
+    // 【補足】検証内容: 完全に削除済み（DELETED）のセッション履歴は、アイドルなワークスペースを「使用中」扱いにしないこと。
+    // ただし削除済みでも writer_id が残っている、または writer_lease_until が設定されている（0 でも未来でも）場合は拒否する。
     @Test
     void aPermanentlyDeletedJournalDoesNotKeepAnIdleWorkspaceBusy() {
         var session = fixture.create("deleted-history").sessionId();
@@ -222,6 +253,8 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.storage.inspect(fixture.mapping.registration()).phase()).isEqualTo("RESERVED");
     }
 
+    // 【補足】検証内容: 解放されていないランタイムセッション（ACQUIRING など）や、完了していないツール実行
+    // （prepared 状態）が残っている場合は退役を拒否すること。実行中の処理を途中で壊さないため。
     @Test
     void anUnreleasedRuntimeSessionAndUnsettledExecutionRefuseRetirement() {
         var sessions = new JdbcRuntimeSessionRepository(fixture.source);
@@ -237,6 +270,9 @@ class ResidentWorkspaceRetirementStoreTest {
         assertOpen();
     }
 
+    // 【補足】検証内容: 公開セッションの作成と退役の開始を CyclicBarrier で同時に走らせても、
+    // 受け付けられるのはちょうど片方だけ（true と false が 1 つずつ）であること。
+    // 退役が勝てば公開セッションは 0 件、作成が勝てばワークスペースは ACTIVE のまま 1 件。
     @Test
     @Timeout(30)
     void publicCreationAndRetirementHaveExactlyOneAdmissionWinner() throws Exception {
@@ -253,6 +289,9 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.storage.inspect(fixture.mapping.registration()).phase()).isEqualTo("RESERVED");
     }
 
+    // 【補足】検証内容: deletePod の応答（200 / 202 / 404 / 409 / 503）は、成功・失敗に関係なく実際の HTTP 状態と本文、
+    // その SHA-256 をそのまま記録すること（試行状態は RETURNED）。送信する削除オプションは、猶予 30 秒・Background 伝播・
+    // uid と resourceVersion の前提条件（preconditions）を正確に含むこと。ストレージ予約は変わらない。
     @Test
     void deleteRetainsActualRepliesAndExactNormalDeletePreconditions() throws Exception {
         fixture.store().begin(fixture.request);
@@ -282,6 +321,9 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.storage.inspect(fixture.mapping.registration())).isEqualTo(before);
     }
 
+    // 【補足】検証内容: DELETE の応答が失われた（IOException）場合は試行を UNKNOWN として記録し、
+    // 同じ resourceVersion での再実行では再送しないこと。resourceVersion が変われば（Pod が更新されたことを確認できれば）新しい試行として送る。
+    // 応答不明のまま同じ要求を再送すると、意図しない二重削除につながる恐れがあるため。
     @Test
     void aLostReplyStaysUnknownAcrossRestartAndTheSameVersionIsNeverResent() {
         fixture.store().begin(fixture.request);
@@ -296,6 +338,8 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.storage.inspect(fixture.mapping.registration()).phase()).isEqualTo("RESERVED");
     }
 
+    // 【補足】検証内容: Pod 削除の試行は永続化され、ストアのインスタンスを作り直しても通算で最大 8 回まで。
+    // 9 回目は拒否され、実際の DELETE 送信も 8 回で止まること（無限リトライの防止）。
     @Test
     void eightDurableAttemptsExhaustTheBudgetAcrossStoreInstances() {
         fixture.store().begin(fixture.request);
@@ -311,6 +355,8 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.store().inspect(fixture.request).attempts()).hasSize(8);
     }
 
+    // 【補足】検証内容: DELETE 送信中に別の所有者が操作の claim を引き継いだ（claim_generation が進んだ）場合、
+    // 古い送信者は応答を書き込めず失敗し、試行は UNKNOWN のまま、新しい claim も消さないこと。
     @Test
     void aSupersededSenderCannotWriteAReplyOrClearTheNewClaim() {
         fixture.store().begin(fixture.request);
@@ -327,6 +373,8 @@ class ResidentWorkspaceRetirementStoreTest {
                 String.class)).isEqualTo("new-owner");
     }
 
+    // 【補足】検証内容: オーナー権限が取り消された（READER になった）、Pod の uid が変わった（別の Pod に置き換わった）、
+    // Pod が存在しない、のいずれの場合も DELETE を送らず、試行も記録しないこと。
     @Test
     void revokedOwnerChangedPodAndMissingPodCannotSendDelete() {
         fixture.store().begin(fixture.request);
@@ -343,6 +391,7 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.store().inspect(fixture.request).attempts()).isEmpty();
     }
 
+    // 【補足】退役が始まっていない（フェンスが設置されていない）ことの共通確認: ワークスペース ACTIVE、binding READY・drain 要求なし・所有者なし。
     private void assertOpen() {
         assertThat(fixture.jdbc.queryForObject("SELECT state FROM ma_workspace", String.class)).isEqualTo("ACTIVE");
         var original = fixture.bindings.findById(fixture.original.getBindingId());
@@ -351,6 +400,12 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(original.getOperationOwner()).isNull();
     }
 
+    // 【補足】検証内容: 退役→再予約→退役…という引き継ぎ（handoff）を 3 サイクル繰り返し、
+    // - 後始末が完了する前の reclaim は拒否され、完了後は RELEASED になること（解放リビジョンは 2, 4, 6）。
+    // - 解放後は元の binding も RELEASED、runtime slot は空、元の runtimeRequest で binding を作り直せないこと。
+    // - 物理ディスクの所有テナントは変わらないこと。
+    // - 後のサイクルのストアからも、過去の退役の完了記録（completion）を同じ内容で読み戻せること。
+    // 最後のリビジョンは 7（3 回解放した後の 4 回目の予約）。
     @Test
     void originalCleanupAtomicallyReleasesAndThreeHandoffsKeepTerminalReadback() {
         var current = fixture;
@@ -386,6 +441,8 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(current.storage.inspect(current.mapping.registration()).revision()).isEqualTo(7);
     }
 
+    // 【補足】検証内容: 物理的に解放された後でも、物理ディスクの所有テナントは保持され、
+    // 別テナントによる同じ物理ディスクの別名登録は拒否されること（ma_storage の行も 1 件のまま）。
     @Test
     void physicalReleasePreservesTenantAndRefusesAForeignAlias() {
         var api = prepared(fixture);
@@ -401,6 +458,8 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage", Long.class)).isEqualTo(1);
     }
 
+    // 【補足】検証内容: 旧形式（version 1、mapping なし）の「Pod 削除のみ」の退役計画は inspect で読めるが、
+    // 回収準備（prepareReclamation）や解放（reclaim）の権限は持たないこと。旧データに新しい権限を与えないため。
     @Test
     void aLegacyDeletionOnlyPlanStaysReadableWithoutGainingReleaseAuthority() throws Exception {
         fixture.store().begin(fixture.request);
@@ -417,6 +476,11 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.storage.inspect(fixture.mapping.registration()).phase()).isEqualTo("RESERVED");
     }
 
+    // 【補足】検証内容: 後始末が完了したように見えても、次のどれか 1 つでも不確実な点があれば解放しないこと:
+    // Pod が見つからない / ノード UID が変わった / ノードが再起動した（bootID 変化）/ ノード Lease が古い / Lease の所有者が不明 /
+    // ハートビートが古い / コンテナが別物 / ボリュームがまだアタッチされている / 同じボリュームを指す PV が複数ある /
+    // 他の Pod がいる / API が利用不能 / 他者の finalizer が付いている。
+    // いずれの場合も予約・binding・退役状態は DRAINING のまま変わらない。データを誤って解放・再利用させないための重要な防御。
     @ParameterizedTest
     @ValueSource(strings = {"missing-pod", "node-uid", "node-boot", "stale-lease", "lease-owner", "stale-heartbeat",
             "container", "attachment", "pv-alias", "other-pod", "api-unavailable", "foreign-finalizer"})
@@ -451,6 +515,9 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(fixture.store().inspect(fixture.request).state()).isEqualTo("DRAINING");
     }
 
+    // 【補足】検証内容: finalizer の PATCH 応答が失われた場合、最新状態を読み直した上で同じ resourceVersion でも
+    // 1 回だけ再試行でき（試行は UNKNOWN → RETURNED の 2 件）、最初の UNKNOWN 記録は消さないこと。
+    // 再試行が成功した後は、さらに PATCH を送らないこと（合計 2 回）。
     @Test
     void freshReadAllowsBoundedMetadataRetryWithoutErasingUnknown() {
         fixture.preparePlatform();
@@ -471,6 +538,8 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(patches).hasValue(2);
     }
 
+    // 【補足】検証内容: DELETE の応答が失われ UNKNOWN になっていても、後始末の完了を独立に確認できれば RELEASED まで進めること。
+    // その際、UNKNOWN の試行記録を書き換えず、DELETE も再送しない（1 回のみ）。
     @Test
     void independentCleanupReceiptDoesNotRewriteALostDeleteResponse() {
         fixture.preparePlatform();
@@ -487,6 +556,9 @@ class ResidentWorkspaceRetirementStoreTest {
         verify(api, times(1)).deletePod(anyString(), anyString(), any(byte[].class));
     }
 
+    // 【補足】検証内容: 解放処理の 3 つの更新（ストレージ所有者の RELEASED 化 / 操作状態の RELEASED 化 / claim の解除）のどれで
+    // 失敗しても、すべてがまとめてロールバックされ（トランザクションの原子性）、PLATFORM_CLEANED の状態から再開できること。
+    // 失敗を注入するため、特定の SQL で例外を投げる JdbcTemplate のサブクラスを使う。最後に正常に解放し、再実行が同じ結果を返すことも確認する。
     @Test
     void everyReleaseWriteRollsBackTogetherAndCanResumeAfterPodCleanup() {
         var api = prepared(fixture);
@@ -516,6 +588,7 @@ class ResidentWorkspaceRetirementStoreTest {
         assertThat(new com.alibaba.qwen.code.managedagent.workspace.runtime.ResidentWorkspaceRetirementService(fixture.store()).reclaim(fixture.request, api)).isEqualTo(released);
     }
 
+    // 【補足】回収前の状態（退役開始・回収準備・Pod 削除要求済み）を作る共通手順。戻り値は Kubernetes API モック。
     private static KubernetesHttpRuntimeClient prepared(ResidentRetirementFixture current) {
         current.preparePlatform();
         current.store().begin(current.request);
@@ -525,6 +598,7 @@ class ResidentWorkspaceRetirementStoreTest {
         return api;
     }
 
+    // 【補足】バリアで同時スタートさせて操作を実行し、成功なら true、想定どおりの拒否例外なら false を返す。
     private static boolean race(CyclicBarrier barrier, Runnable operation) throws Exception {
         barrier.await(10, TimeUnit.SECONDS);
         try {
@@ -537,6 +611,7 @@ class ResidentWorkspaceRetirementStoreTest {
         }
     }
 
+    // 【補足】退役要求（Request）を作る短縮ヘルパー。
     private static ResidentWorkspaceRetirementStore.Request request(String tenant, String workspace, long generation,
             String actor, String id) {
         return new ResidentWorkspaceRetirementStore.Request(tenant, workspace, generation, actor, id);

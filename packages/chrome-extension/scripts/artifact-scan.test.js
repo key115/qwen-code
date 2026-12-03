@@ -25,9 +25,21 @@ import {
   scanZipArtifact,
 } from './artifact-scan.js';
 
+// 【補足】このファイルの役割: artifact-scan.js（リリース成果物に chrome-devtools-mcp / puppeteer-core の
+// コードやシンボリックリンクが紛れ込んでいないか検査するスクリプト）のテスト。
+// - scanArtifactRoots(): ディレクトリ内のファイルから禁止シグネチャ（"class McpContext" 等の文字列）を探す
+// - scanEsbuildMetafile(): esbuild のメタファイル（バンドルに含まれた入力ファイル一覧）から禁止依存を探す
+//   （minify された成果物では文字列が残らないため、由来情報で検出する）
+// - scanZipArtifact()/readZipEntries(): 配布用 zip の検査
+// - CLI としての実行（node artifact-scan.js <root>）の終了コードと出力
+// 各テストは一時ディレクトリに偽の成果物を作り、finally で必ず削除する（Java の try-finally と同じ）。
+
+// 【補足】zip コマンドが使える環境かを判定する。無い環境では zip を使うテストをスキップする。
 const zipAvailable = () =>
   spawnSync('zip', ['--version'], { stdio: 'ignore' }).status === 0;
 
+// 【補足】ディレクトリ・メタファイル・zip を対象とした検査関数の単体テスト。
+// 「きれいな成果物は空配列」「禁止シグネチャがあればファイルと該当シグネチャを列挙」「symlink や zip 欠落は例外」を確認する。
 describe('scanArtifactRoots', () => {
   it('accepts a generated payload without external adapter signatures', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'qwen-artifact-clean-'));
@@ -77,6 +89,8 @@ describe('scanArtifactRoots', () => {
     },
   );
 
+  // 【補足】メタファイルの inputs に node_modules/chrome-devtools-mcp/ 配下のファイルがあれば、
+  // "メタファイルのパス:入力ファイル" の形で報告されることを確認する。
   it('reports forbidden dependencies from the production esbuild metafile', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'qwen-artifact-meta-'));
     try {
@@ -117,6 +131,8 @@ describe('scanArtifactRoots', () => {
     }
   });
 
+  // 【補足】zip -y（symlink をリンクのまま格納）で作った zip を読み込むと、symlink のエントリーで拒否されることを確認する。
+  // zip 内の symlink は展開先によっては任意の場所を指せるため、配布物に含めない。
   it.skipIf(!zipAvailable())(
     'rejects symlinks inside a zip archive',
     async () => {
@@ -143,6 +159,10 @@ describe('scanArtifactRoots', () => {
   );
 });
 
+// 【補足】スクリプトを子プロセス（spawnSync で node を起動）として実行し、コマンドライン動作を検証する。
+// 位置引数で検査対象ディレクトリを渡すと、既定の成果物ではなくそのディレクトリを検査し、
+// 違反があれば終了コード 1 + stderr に詳細、無ければ 0 + "ARTIFACT-SCAN: PASS" になることを確認する。
+// 第 3 引数の 30_000 はテストのタイムアウト（ミリ秒）。子プロセス起動は時間がかかるため延ばしている。
 describe('artifact-scan.js command line', () => {
   const scanScript = fileURLToPath(
     new URL('./artifact-scan.js', import.meta.url),

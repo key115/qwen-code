@@ -33,12 +33,22 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: SshWorkspaceService（SSH 接続先ノード上のディレクトリを、マネージドエージェントの
+// ワークスペースとして登録する非同期サービス）の単体テスト。
+// - DB は UUID 付きの H2 インメモリ DB（MySQL 互換）をテストごとに新規作成し、ManagedSchema.initialize で本番と同じスキーマを作る。
+// - SSH 通信（SshConnectionManager.bootstrap）だけをモックにし、ノードが返す「識別情報 identity（root/hostId/device/inode/birthTime）」
+//   と「登録の印 marker（ノード上に書かれた登録 ID 入りの記録）」をテストから差し替える。
+// - 登録の流れ: create（操作 operation を pending で記録）→ バックグラウンドで register-storage → completed / failed。
+//   ノード応答が失われた等で結果不明になった操作は「保留（parked, 状態 recovery_blocked）」になり、
+//   後で read()（読み取り専用の probe で証拠収集）→ settle()（確定）で決着させる。
 class SshWorkspaceServiceTest {
     private ManagedAgentProperties properties;
     private JdbcSshWorkspaceStore store;
     private SshConnectionManager connections;
     private org.springframework.jdbc.core.JdbcTemplate jdbc;
 
+    // 【補足】ノード "mac"（許可ルート /work、Qwen 固定バージョン 0.25.1、tenant/actor にのみアクセス許可）を設定し、
+    // 新しい H2 DB とストアを用意する。runtime-broker は有効だが、SSH 受付（ssh.enabled）は既定で無効のまま。
     @BeforeEach
     void setup() {
         properties = new ManagedAgentProperties();
@@ -54,6 +64,8 @@ class SshWorkspaceServiceTest {
         connections = mock(SshConnectionManager.class);
     }
 
+    // 【補足】SSH 受付が無効な間は一覧が unsupported・check は拒否。有効化後は、アクセス許可されたアクター（actor）にだけ
+    // ノードが見え、許可されていないアクター（other）は一覧が空で create も拒否されることを検証する。
     @Test
     void requiresEnabledAdmissionAndExactActorGrant() {
         try (var service = new SshWorkspaceService(properties, store, connections)) {
@@ -68,6 +80,9 @@ class SshWorkspaceServiceTest {
         }
     }
 
+    // 【補足】ブローカー自体が無効化されても、既存の pending 操作は照会でき、同じ冪等キー（idempotency key "key"）での
+    // create は既存の操作 ID を返す（再送の再生 replay）。新しい処理はエグゼキューターに投入されず（taskCount=0）、
+    // 新しいキーでの create は拒否される。操作は pending のまま失敗扱いにならず、SSH にも触れない。
     @Test
     void aDisabledBrokerPreservesPendingRegistrationQueriesAndReplays() {
         var pending = store.begin("tenant", "actor", "key", "mac", "/work/project", "Project");
@@ -90,6 +105,8 @@ class SshWorkspaceServiceTest {
         verifyNoInteractions(connections);
     }
 
+    // 【補足】SSH ノード設定が外された（バックエンド未選択）間は、保留中の登録の判定は unknown のまま recovery_blocked を保ち、
+    // ストレージ所有者の行（ma_storage_owner）も消さない。ノード設定を戻すと probe で marker を確認でき、completed に確定する。
     @Test
     void anUnselectedSshBackendPreservesParkedRegistrationUntilItIsRestored() {
         var intent = parkedReservation();
@@ -110,6 +127,7 @@ class SshWorkspaceServiceTest {
         }
     }
 
+    // 【補足】サービスの close() は、借りているだけの SSH 接続マネージャーを閉じない（所有者は別の Bean のため）。
     @Test
     void closingTheServiceLeavesBorrowedConnectionsWithTheirOwner() {
         var service = new SshWorkspaceService(properties, store, connections);
@@ -117,6 +135,11 @@ class SshWorkspaceServiceTest {
         verify(connections, never()).close();
     }
 
+    // 【補足】正常系の登録の一連の流れを検証する:
+    //   1. bootstrap（SSH 呼び出し）が SQL トランザクションの外で実行されること（遅いネットワーク処理で DB ロックを握らない）
+    //   2. create 後、非同期処理をポーリングして completed になること
+    //   3. SSH 受付を無効化しても完了済み操作は照会でき、同じキー＋同じ内容の create は同じ操作を返す
+    //   4. 同じキーで別パスなら "another request" で拒否、新しいキーは拒否、他アクターからの照会も拒否
     @Test
     void completesRegistrationOutsideSqlTransactionsAndQueriesAfterAdmissionDisabled() throws Exception {
         properties.getRuntimeBroker().getSsh().setEnabled(true);
@@ -159,6 +182,7 @@ class SshWorkspaceServiceTest {
         }
     }
 
+    // 【補足】ノード側の Qwen バージョンが設定の固定バージョン（pinned version）と違えば check は拒否する。
     @Test
     void refusesAnUnmatchedQwenInstallation() {
         properties.getRuntimeBroker().getSsh().setEnabled(true);
@@ -173,6 +197,7 @@ class SshWorkspaceServiceTest {
     // from what the node holds; the node is never asked to register again.
     // D7-2。保留した登録は、そのノードを読み取り専用で調べ、そこに存在するものを証拠に確定する。
     // ノードに登録をやり直すよう求めることはない。
+    // 【補足】ノード上に自分の登録の marker が書かれていれば（＝登録は成功していた）、completed に確定する。
     @Test
     void aParkedRegistrationWhoseMarkerLandedCompletes() {
         var intent = parkedReservation();
@@ -186,6 +211,7 @@ class SshWorkspaceServiceTest {
         assertOnlyProbed();
     }
 
+    // 【補足】識別情報は一致するが marker が無ければ登録は失敗と確定し、予約していたディレクトリの所有者行も解放する。
     @Test
     void aParkedRegistrationWithoutItsMarkerFailsAndReleasesTheDirectory() {
         var intent = parkedReservation();
@@ -201,6 +227,7 @@ class SshWorkspaceServiceTest {
         assertOnlyProbed();
     }
 
+    // 【補足】同じパスでも inode が違う（ディレクトリが別物に置き換わった）なら identity 不一致で失敗と確定する。
     @Test
     void anotherDirectoryAtTheRootFailsTheRegistration() {
         var intent = parkedReservation();
@@ -218,6 +245,8 @@ class SshWorkspaceServiceTest {
     // admits the actor, and an unreadable node all leave it parked.
     // 別の登録の印しかない場合、ノードがそのアクターを受け付けなくなった場合、ノードを読めない場合は
     // いずれも証明にならず、保留を続ける。
+    // 【補足】前半: 他の登録の marker → unknown、ノードに到達できない → read が例外。
+    // 後半: ノードのアクセス許可から actor が外れた場合は、ノードに問い合わせすらせず unknown にとどめる。
     @Test
     void unprovenEvidenceKeepsTheRegistrationParked() {
         var intent = parkedReservation();
@@ -263,6 +292,8 @@ class SshWorkspaceServiceTest {
     private static final Map<String, Object> IDENTITY = Map.of("root", "/work/project", "hostId", "host",
             "device", "1", "inode", "2", "birthTime", "3");
 
+    // 【補足】保留中の登録を作るヘルパー: begin（操作作成）→ claim（処理権取得）→ reserve（ノード・識別情報・marker を予約記録）
+    // → fail(retryable=false)。予約済みの操作は FAILED にならず保留（recovery_blocked）になる。available_at=0 で即座に再処理対象にする。
     private JdbcSshWorkspaceStore.Intent parkedReservation() {
         var operation = store.begin("tenant", "actor", "key", "mac", "/work/project", "Project");
         var intent = store.claim("tenant", "actor", operation.operationId(), "owner");
@@ -273,6 +304,7 @@ class SshWorkspaceServiceTest {
         return intent;
     }
 
+    // 【補足】その登録に対応する正しい marker（識別情報 + version/tenantId/storageId/registrationId）を作る。
     private static Map<String, Object> marker(JdbcSshWorkspaceStore.Intent intent) {
         var marker = new LinkedHashMap<String, Object>(IDENTITY);
         marker.put("version", 2);
@@ -282,6 +314,7 @@ class SshWorkspaceServiceTest {
         return marker;
     }
 
+    // 【補足】ノードへの bootstrap（probe）呼び出しが、指定した identity と marker を返すようにスタブする。
     private void probeReturns(Map<String, Object> identity, Map<String, Object> marker) {
         when(connections.bootstrap(any(), any())).thenAnswer(invocation -> {
             var result = new LinkedHashMap<String, Object>();
@@ -293,6 +326,7 @@ class SshWorkspaceServiceTest {
         });
     }
 
+    // 【補足】保留中の操作がちょうど 1 件であることを確認し、read() で判定を得て settle() で確定させ、その判定を返す。
     private AcceptanceVerdict reconcile(SshWorkspaceService service, JdbcSshWorkspaceStore.Intent intent) {
         assertThat(service.parked(10)).extracting(ParkedOperation::operationId).containsExactly(intent.operationId());
         var parked = service.parked(10).getFirst();

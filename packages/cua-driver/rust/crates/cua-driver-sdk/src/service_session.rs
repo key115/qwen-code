@@ -7,6 +7,18 @@
 //!
 //! サービスが受け付けた接続は、信頼済みのセッションをちょうど一つ所有する。
 //! 権限を bearer 値として返すことはなく、別の接続に移すこともできない。
+//!
+//! 【補足】このファイルの役割:
+//! - SDK が「別プロセスで動くデーモン（サービス）」に接続して信頼済みセッションを使う場合の
+//!   クライアント実装。lib.rs の `CuaDriver::create_trusted_session()` 系で、バックエンドが
+//!   `DriverBackend::Daemon` のときに `ServiceSessionClient::connect_and_bind()` が呼ばれる。
+//! - 通信は Unix ドメインソケット（Windows では名前付きパイプ）上の「1 行 1 JSON」形式。
+//!   リクエストは `DaemonRequest`、レスポンスは `DaemonResponse`（cua_driver_core::daemon）。
+//! - メソッドの流れ: `trusted_session_begin`（接続とセッションを結び付け、再開用資格情報を受け取る）→
+//!   `trusted_session_call`（ツール呼び出し）→ `trusted_session_end`（終了）。
+//!   接続が切れた場合は `trusted_session_resume` で 1 回限りの資格情報を提示して再接続する。
+//! - 「bearer 値として返さない」とは、権限をトークン文字列として外に渡さず、接続そのものに
+//!   結び付けておくという意味（トークン漏えいによる権限の横取りを防ぐ）。
 
 use crate::{DriverError, TrustedSessionOptions};
 use cua_driver_core::daemon::{DaemonClientKind, DaemonRequest, DaemonResponse};
@@ -17,16 +29,26 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
+// 【補足】定数の意味:
+// - SERVICE_REQUEST_DEADLINE: 1 リクエストの送受信全体にかける上限時間（Unix のみ）。
+//   ソケット自体の読み取りタイムアウト（10 秒）は「待機のポーリング間隔」にすぎず、
+//   この期限を超えるまでは読み直しを続ける（read_response_line() 参照）。
+// - RESUME_REGISTRATION_RETRIES / DELAY: 再接続時に、デーモン側がまだ前の接続の切断を
+//   記録していない競合状態で「利用不能」と返されたときの再試行回数と間隔。
 #[cfg(unix)]
 const SERVICE_REQUEST_DEADLINE: Duration = Duration::from_secs(120);
 const RESUME_REGISTRATION_RETRIES: usize = 20;
 const RESUME_REGISTRATION_DELAY: Duration = Duration::from_millis(10);
 
+// 【補足】OS ごとの接続の型。Unix ではソケット、Windows では名前付きパイプをファイルとして開く。
 #[cfg(unix)]
 type ServiceStream = std::os::unix::net::UnixStream;
 #[cfg(target_os = "windows")]
 type ServiceStream = std::fs::File;
 
+// 【補足】1 本の接続の状態。reader / writer は同じ接続を複製した読み書き用ハンドル。
+// closed は「接続が使えなくなった（次の要求前に再開が必要）」を表し、
+// resume_credential は再接続時に提示する 1 回限りの資格情報（再開のたびに新しい値へ更新される）。
 struct ServiceConnection {
     reader: BufReader<ServiceStream>,
     writer: ServiceStream,
@@ -34,12 +56,19 @@ struct ServiceConnection {
     resume_credential: String,
 }
 
+// 【補足】接続は Mutex で守られており、同時に 1 リクエストだけが送受信される
+// （1 行 1 JSON の要求・応答が混ざらないようにするため）。
 pub(crate) struct ServiceSessionClient {
     socket_path: String,
     connection: Mutex<ServiceConnection>,
 }
 
 impl ServiceSessionClient {
+    // 【補足】接続してセッションを結び付ける。手順:
+    // 1. 別接続でデーモンのメタデータを取得し、互換性を検証する（validate_daemon_metadata）。
+    // 2. 本接続を開き、読み書き用にハンドルを複製する。
+    // 3. `trusted_session_begin` でセッション設定を送り、再開用資格情報を受け取って保存する。
+    //    資格情報が無い応答はプロトコル違反としてエラーにする。
     pub(crate) fn connect_and_bind(
         socket_path: String,
         options: TrustedSessionOptions,
@@ -89,6 +118,8 @@ impl ServiceSessionClient {
         Ok(client)
     }
 
+    // 【補足】ツール呼び出し。通信は同期（ブロッキング）I/O なので、spawn_blocking で
+    // 専用スレッドに逃がし、tokio の非同期ワーカースレッドを塞がないようにしている。
     pub(crate) async fn invoke(
         self: &Arc<Self>,
         name: &str,
@@ -112,6 +143,8 @@ impl ServiceSessionClient {
         })?
     }
 
+    // 【補足】正常終了。接続が切れていれば先に再開を試み（失敗したら諦める）、
+    // `trusted_session_end` を送って応答を 1 行読む。結果は無視する（ベストエフォート）。
     pub(crate) fn close(&self) {
         let mut connection = self.connection.lock().unwrap();
         if connection.closed {
@@ -132,12 +165,23 @@ impl ServiceSessionClient {
         connection.closed = true;
     }
 
+    // 【補足】終了メッセージを送らずに見捨てる（Drop から呼ばれる）。lock() が失敗する
+    // （他スレッドがロック保持中にパニックした「毒された」状態）場合でもパニックしない。
     pub(crate) fn abandon(&self) {
         if let Ok(mut connection) = self.connection.lock() {
             connection.closed = true;
         }
     }
 
+    // 【補足】1 回の要求・応答の往復。手順:
+    // 1. 接続が閉じていれば先に再開（resume_connection）する。
+    // 2. 要求を書き、応答を 1 行読む。途中で失敗したら closed = true にして次回再開させる。
+    // 3. 失敗の種類の扱い:
+    //    - 操作呼び出し（trusted_session_call）中の通信断・解析失敗は ActionInterrupted（完了状態 Unknown）。
+    //      操作がデーモン側で実行されたかどうか分からないため、SDK は自動再試行しない
+    //      （クリックの二重実行などを避ける）。呼び出し元が状態を確認してから判断する。
+    //    - それ以外（begin/end など）は Transport / Protocol エラー。
+    // 4. ok=false の応答はツールエラー（DriverError::Tool）として返す。
     fn request(&self, request: DaemonRequest) -> Result<Value, DriverError> {
         let mut connection = self.connection.lock().unwrap();
         if connection.closed {
@@ -192,6 +236,13 @@ impl ServiceSessionClient {
         Ok(response.result.unwrap_or(Value::Null))
     }
 
+    // 【補足】切れた接続を再開する。手順:
+    // 1. 資格情報が空（既に使い切った・失効した）なら Shutdown エラー。
+    // 2. 新しい接続を開いてハンドルを差し替え、`trusted_session_resume` で資格情報を提示する。
+    // 3. 成功したら、応答に含まれる新しい（ローテーションされた）資格情報に置き換えて終了。
+    // 4. 「unavailable or already used」はデーモンがまだ旧接続の切断を処理していない競合の
+    //    可能性があるため、資格情報を保持したまま少し待って再試行する（最大 20 回）。
+    // 5. それ以外の失敗、または再試行を使い切ったら資格情報を消して Transport エラー。
     fn resume_connection(&self, connection: &mut ServiceConnection) -> Result<(), DriverError> {
         if connection.resume_credential.is_empty() {
             return Err(DriverError::Shutdown);
@@ -274,6 +325,7 @@ impl ServiceSessionClient {
         unreachable!("bounded resume loop returns on its final attempt")
     }
 
+    // 【補足】通信失敗を、操作呼び出し中なら ActionInterrupted（完了不明）、それ以外なら Transport に変換する。
     fn connection_failure(&self, action_call: bool, reason: String) -> DriverError {
         if action_call {
             DriverError::ActionInterrupted {
@@ -295,6 +347,8 @@ impl Drop for ServiceSessionClient {
     }
 }
 
+// 【補足】要求を JSON 1 行（末尾に改行）として書き込む。Unix 版は書き込みタイムアウトで
+// 中断されても期限まで再試行する write_all_with_retry を使う。
 #[cfg(unix)]
 fn write_request(writer: &mut impl Write, request: &DaemonRequest) -> std::io::Result<()> {
     let mut frame = serde_json::to_vec(request).map_err(std::io::Error::other)?;
@@ -313,6 +367,10 @@ fn write_request(writer: &mut impl Write, request: &DaemonRequest) -> std::io::R
     writer.flush()
 }
 
+// 【補足】応答を 1 行読む。Ok(None) は相手が何も送らずに接続を閉じた（EOF）ことを表す。
+// ソケットの読み取りタイムアウト（WouldBlock / TimedOut）は「まだ届いていない」だけとみなし、
+// 120 秒の期限まで読み直す。途中まで読んだバイト列は bytes に保持したまま続きを読むので、
+// UTF-8 の多バイト文字が途中で分割されて届いても壊れない（テスト参照）。
 #[cfg(unix)]
 fn read_response_line(reader: &mut BufReader<ServiceStream>) -> std::io::Result<Option<String>> {
     let deadline = Instant::now() + SERVICE_REQUEST_DEADLINE;
@@ -353,6 +411,8 @@ fn read_response_line(reader: &mut BufReader<ServiceStream>) -> std::io::Result<
     }
 }
 
+// 【補足】Unix: ソケットに接続し、読み取り 10 秒・書き込み 5 秒のタイムアウトを設定する。
+// Windows: 名前付きパイプが使用中などで開けない場合、3 秒間 50ms 間隔で再試行する。
 #[cfg(unix)]
 fn connect(socket_path: &str) -> Result<ServiceStream, DriverError> {
     let stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|error| {
@@ -408,6 +468,8 @@ mod tests {
     use crate::{SessionPermissionMode, TrustedSessionOptions};
     use std::os::unix::net::UnixListener;
 
+    // 【補足】テスト用の偽デーモン側処理。最初の接続で "metadata" 要求を受け、現在の
+    // デーモンと同じ互換メタデータを返す（connect_and_bind() の手順 1 を通すため）。
     fn serve_compatible_metadata(listener: &UnixListener) {
         let (stream, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -427,6 +489,8 @@ mod tests {
         .unwrap();
     }
 
+    // 【補足】「€」（UTF-8 で 3 バイト）の 1 バイト目だけを送り、読み取りタイムアウト（20ms）を
+    // 何度か挟んでから残りを送る。途中のバイトを捨てずに 1 文字として復元できることを検証する。
     #[test]
     fn response_reader_preserves_partial_utf8_across_poll_timeouts() {
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -447,6 +511,8 @@ mod tests {
         server.join().unwrap();
     }
 
+    // 【補足】偽デーモンが操作要求を受け取った直後に応答せず接続を閉じた場合、
+    // クライアントが ActionInterrupted（完了状態 Unknown）を返すことを検証する。
     #[tokio::test]
     async fn lost_action_response_is_reported_with_unknown_completion() {
         let directory = tempfile::tempdir().unwrap();
@@ -507,6 +573,11 @@ mod tests {
         server.join().unwrap();
     }
 
+    // 【補足】接続断の後、次の呼び出しで自動的に再開されることを検証する。シナリオ:
+    // 1. begin → 操作要求に応答せず切断（クライアントは ActionInterrupted を受け、再試行しない）。
+    // 2. 次の呼び出しで resume が来るが、1 回目は「unavailable or already used」を返す（競合を再現）。
+    // 3. 2 回目の resume では元の資格情報がそのまま提示されること（消費されていないこと）を確認し、
+    //    新しい資格情報を返す。続く操作要求に応答し、呼び出しが成功する。
     #[tokio::test]
     async fn next_call_resumes_with_single_use_host_credential_after_disconnect() {
         let directory = tempfile::tempdir().unwrap();
@@ -627,6 +698,8 @@ mod tests {
         server.join().unwrap();
     }
 
+    // 【補足】読み取りタイムアウトを 20ms に縮め、偽デーモンが 80ms 遅れて応答しても
+    // 呼び出しが失敗しない（タイムアウトはポーリング間隔であり操作の期限ではない）ことを検証する。
     #[tokio::test]
     async fn transient_read_timeouts_are_poll_intervals_not_action_deadlines() {
         let directory = tempfile::tempdir().unwrap();

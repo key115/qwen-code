@@ -8,9 +8,22 @@ import {
   userTextEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: アシスタントの返信の一部をマウスで選択したときに出る
+// コピー用ポップオーバー（「Copy plain text」/「Copy Markdown」）と、返信全体の「Copy content」が
+// 正しい文字列をクリップボードに書き込むことを検証する Playwright E2E テスト。
+// 書式（太字・数式・画像）を含む返信を ./utils/mockDaemon.ts のモックデーモンから流し、
+// 実際のマウス操作（mouse.down/move/up）で選択を作り、navigator.clipboard.readText() で結果を確認する。
+// 2 本目のテストは Shadow DOM 内に埋め込まれた Web Shell と、Clipboard API が無い環境での
+// フォールバック（document.execCommand('copy') 系）を検証する。
+
+// 【補足】テスト用の返信本文（Markdown）。見出し・太字・インライン数式（$x^2 + 1$）・画像を含め、
+// プレーンテキストと Markdown でコピー結果が変わるケースを網羅する。
 const reply =
   '## Selection copying\n\nSelect **bold words** in this reply.\n\nThe result is $x^2 + 1$ units.\n\nBefore ![diagram](/e2e/selection-copy.png) after.';
 
+// 【補足】段落全体をマウスドラッグで選択する。ブラウザー内で Range を作って先頭 1 文字と末尾 1 文字の
+// 画面座標を求め、その間を実際のマウス操作でドラッグする（steps: 12 で途中の mousemove も発生させ、
+// 人の操作に近づける）。既存の選択は最初に removeAllRanges() で消しておく。
 async function dragParagraph(page: Page, paragraph: Locator) {
   await page.evaluate(() => window.getSelection()?.removeAllRanges());
   const start = await paragraph.evaluate((element) => {
@@ -35,6 +48,9 @@ async function dragParagraph(page: Page, paragraph: Locator) {
   await page.mouse.up();
 }
 
+// 【補足】太字部分（<strong>bold words</strong>）の 0〜4 文字目、つまり "bold" だけをドラッグ選択する。
+// releaseOutside=true のときは段落の右端より外でマウスを離す。ブラウザーの仕様上、選択範囲は
+// 段落の行末まで伸びるため、選択結果は "bold words in this reply." になる（範囲外で離すケースの検証用）。
 async function dragBoldSubstring(
   page: Page,
   paragraph: Locator,
@@ -73,6 +89,8 @@ test('@smoke partial mouse selection offers plain text and Markdown copying and 
   page,
   context,
 }, testInfo) => {
+  // 【補足】ヘッドレスブラウザーでクリップボードを読み書きするには権限付与が必要。
+  // 画像は 1x1 の SVG を返す route で用意し、読み込み完了（naturalWidth=1）を待ってから選択操作をする。
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.route('**/e2e/selection-copy.png', (route) =>
     route.fulfill({
@@ -90,6 +108,8 @@ test('@smoke partial mouse selection offers plain text and Markdown copying and 
   const daemon = await installMockDaemon(page, scenario, {
     baseURL: String(testInfo.project.use.baseURL),
   });
+  // 【補足】SSE（Server-Sent Events）の接続が張られるのを待ってから replayCompleteEvent を送る。
+  // これで「過去イベントの再生（replay）が終わった」とクライアントに伝わり、トランスクリプトが確定表示される。
   await page.goto(`/session/${scenario.sessionId}?theme=light&lang=en`);
   await daemon.sse.waitForConnection(scenario.sessionId);
   await daemon.sendEvent(
@@ -122,6 +142,10 @@ test('@smoke partial mouse selection offers plain text and Markdown copying and 
       exact: true,
     });
 
+  // 【補足】ケース 1: "bold" だけを選び、プレーンテキストなら 'bold'、Markdown なら '**bold**' がコピーされる。
+  // ボタンの mousedown 時点で選択が消えていないこと（ボタン押下でブラウザーが選択を解除しないこと）も確認する。
+  // ポップオーバーの表示アニメーションが終わってから押す（アニメーション中は座標がずれるため）。
+  // `as const` によりタプル [Locator, string] として型推論され、分割代入で button/expected を取り出せる。
   for (const [button, expected] of [
     [plain, 'bold'],
     [markdown, '**bold**'],
@@ -156,6 +180,8 @@ test('@smoke partial mouse selection offers plain text and Markdown copying and 
     );
   }
 
+  // 【補足】ケース 2: 段落の外でマウスを離した場合、選択は行末まで伸びる。Markdown では
+  // 太字の途中から始まっても '**bold words**' のように太字記号が正しく閉じられることを確認する。
   for (const [button, expected] of [
     [plain, 'bold words in this reply.'],
     [markdown, '**bold words** in this reply.'],
@@ -170,6 +196,8 @@ test('@smoke partial mouse selection offers plain text and Markdown copying and 
     );
   }
 
+  // 【補足】ケース 3: メニュー表示中に別の段落を選択し直すと、メニューが新しい選択位置に
+  // 追従して移動する（y 座標が 10px 以上変わる）ことを確認する。
   await dragBoldSubstring(page, paragraph);
   await expect(markdown).toBeVisible();
   const firstMenuBox = await markdown.boundingBox();
@@ -185,6 +213,8 @@ test('@smoke partial mouse selection offers plain text and Markdown copying and 
     .toBeGreaterThan(10);
   await page.keyboard.press('Escape');
 
+  // 【補足】ケース 4: Escape で閉じたメニューは、キーボードで選択を変えても再表示されないこと、
+  // および選択がプログラムから解除されたらメニューが消えることを確認する。
   await dragBoldSubstring(page, paragraph);
   await expect(plain).toBeVisible();
   await page.keyboard.press('Escape');
@@ -195,6 +225,8 @@ test('@smoke partial mouse selection offers plain text and Markdown copying and 
   await page.evaluate(() => window.getSelection()?.removeAllRanges());
   await expect(plain).toHaveCount(0);
 
+  // 【補足】ケース 5: 数式と画像を含む段落。プレーンテキストでは数式は中身（x^2 + 1）、画像は代替テキスト
+  // （diagram）になり、Markdown では元の記法（$...$、![...](...)）に復元されることを確認する。
   for (const [label, text, formatted] of [
     [
       'The result is',
@@ -220,6 +252,10 @@ test('@smoke partial mouse selection offers plain text and Markdown copying and 
     }
   }
 
+  // 【補足】ケース 6: コピー失敗時の挙動。navigator.clipboard.writeText を例外にし、
+  // フォールバックの document.execCommand も false を返すよう差し替えると、メニューは閉じず
+  // 選択も維持される（ユーザーが再試行できる）ことを確認する。evaluateHandle で元の関数を保持し、
+  // finally で必ず元に戻してから、正常にコピーできることを確かめる。
   await dragBoldSubstring(page, paragraph);
   await expect(plain).toBeVisible();
   const clipboardState = await page.evaluateHandle(() => ({
@@ -251,6 +287,7 @@ test('@smoke partial mouse selection offers plain text and Markdown copying and 
     'bold',
   );
 
+  // 【補足】ケース 7: 行をホバーすると出る「Copy content」は返信全体を書式なしテキストでコピーする。
   await row.hover();
   await row.getByRole('button', { name: 'Copy content', exact: true }).click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
@@ -258,6 +295,11 @@ test('@smoke partial mouse selection offers plain text and Markdown copying and 
   );
 });
 
+// 【補足】Web Shell を Shadow DOM（ShadowRoot）内に埋め込んだホストページ（table-fullscreen-shadow.html）で、
+// navigator.clipboard を undefined にして Clipboard API が無い環境を再現し、ブラウザー本来の
+// フォールバック経路（execCommand('copy')）で実際にクリップボードへ書けることを検証する。
+// 手順: 元の clipboard オブジェクトを保持 → 'SENTINEL' を書いておく → clipboard を消す →
+// コピー → 保持しておいた clipboard で読んで '**bold**' に変わっていれば成功。finally で clipboard を戻す。
 test('@smoke copies through the real clipboard fallback from a ShadowRoot menu', async ({
   page,
   context,

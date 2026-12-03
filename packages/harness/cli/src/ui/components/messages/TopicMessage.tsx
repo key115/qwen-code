@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: update_topic ツール（エージェントが「いま何の作業をしているか」の
+// トピック・意図・要約を宣言するツール）の呼び出しを、通常のツール行ではなく見出し風に表示する。
+// 呼び出し元: ToolGroupMessage.tsx（isTopicTool(name) が true のとき ToolMessage の代わりに使う）。
+// args（モデルが渡したツール引数）から title / strategic_intent / summary を取り出して表示する。
 import type React from 'react';
 import { useEffect, useId } from 'react';
 import { Box, Text } from 'ink';
@@ -46,10 +50,15 @@ export const TopicMessage: React.FC<TopicMessageProps> = ({
     (isExpandedInContext ? isExpandedInContext(callId) : false) ||
     availableTerminalHeight === undefined;
 
+  // 【補足】OverflowContext は「隠れた内容がある項目」の ID を集める仕組み。登録された項目があると
+  // 画面側で「Ctrl+O で展開」などのヒントを出せる。useId で React が発行する一意な ID を使い、
+  // 同じ画面に複数の TopicMessage があっても衝突しないようにしている。
   const overflowActions = useOverflowActions();
   const uniqueId = useId();
   const overflowId = `topic-${uniqueId}`;
 
+  // 【補足】args はモデル由来で型が保証されない（unknown 相当）ため、typeof で文字列か確認してから使う。
+  // ?. はオプショナルチェーン。args が undefined なら例外を出さず undefined を返す（Java の null チェック省略形）。
   const rawTitle = args?.[TOPIC_PARAM_TITLE];
   const title = typeof rawTitle === 'string' ? rawTitle : undefined;
 
@@ -84,6 +93,7 @@ export const TopicMessage: React.FC<TopicMessageProps> = ({
       overflowActions.removeOverflowingId(overflowId);
     }
 
+    // 【補足】アンマウント時（表示から消えたとき）に登録を解除し、存在しない項目のヒントが残らないようにする。
     return () => {
       overflowActions?.removeOverflowingId(overflowId);
     };

@@ -5,6 +5,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// 【補足】このファイルの役割:
+// ブラウザー操作の E2E テスト用に、127.0.0.1 上で動く最小限の HTTP サーバーを提供する。
+// - GET /fixture（または /）: テスト用 HTML を返す。<head> の直後に状態送信先 URL を
+//   `window.__CUA_E2E_FIXTURE_JOURNAL_URL` として埋め込む。
+// - POST /state: ページ側の JavaScript が自分の状態（各要素のテキストや値）を JSON で送ってくる。
+//   最新状態（latest）と履歴（observed）に保存し、テストはそれを見て操作結果を確かめる。
+// - GET /download: ダウンロード検証用の固定ファイルを添付ファイルとして返す。
+// cua-driver の応答とは別経路で「ページ上で本当に操作が起きたか」を確認する、独立した判定役（oracle）。
+// HTTP の解析は手書きの簡易実装で、外部ライブラリには依存しない。
+
 /// Loopback HTTP host for the repo-owned browser fixture and its state oracle.
 ///
 /// The page is served over HTTP so standalone browsers exercise an ordinary web
@@ -27,6 +37,12 @@ pub struct BrowserFixtureServer {
 }
 
 impl BrowserFixtureServer {
+    // 【補足】サーバーを起動する。手順:
+    // 1. ポート 0 で bind し、OS に空きポートを割り当てさせる（テストの並列実行で衝突しない）。
+    // 2. リスナーを非ブロッキングにする。accept 待ちで止まらず、10ms ごとに停止フラグを確認できる。
+    // 3. HTML に状態送信先 URL を埋め込む（<head> があればその直後、無ければ先頭）。
+    // 4. 受付スレッドを起動し、接続ごとに処理スレッドを作る（遊休接続が他の要求を塞がないように）。
+    // 5. 実際に GET /fixture が 200 を返すまで待ってから返す（wait_until_ready）。
     pub fn start(html: &str) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind browser fixture server");
         listener
@@ -35,9 +51,9 @@ impl BrowserFixtureServer {
         let address = listener
             .local_addr()
             .expect("read browser fixture server address");
-        let page_url = format!("http://{address}/fixture");
-        let journal_url = format!("http://{address}/state");
-        let download_url = format!("http://{address}/download");
+        let page_url = format!("http://{address}/fixture"); // 【補足】テストページの URL
+        let journal_url = format!("http://{address}/state"); // 【補足】状態受信の URL
+        let download_url = format!("http://{address}/download"); // 【補足】ダウンロードの URL
         let journal_script = format!(
             "<script>window.__CUA_E2E_FIXTURE_JOURNAL_URL={};</script>",
             serde_json::to_string(&journal_url).expect("serialize fixture journal URL")
@@ -123,6 +139,11 @@ impl BrowserFixtureServer {
         &self.download_url
     }
 
+    // 【補足】以下は、ページから最後に POST された状態（latest）を参照するアクセサー。
+    // - contains: 状態 JSON 全体の文字列に marker が含まれるか
+    // - text / value: 状態 JSON の `{ "<id>": { "text": ..., "value": ... } }` から取り出す
+    // - snapshot: 状態 JSON のコピー
+    // - has_observed: 過去に一度でも marker を含む状態が送られたか（途中経過の確認用）
     pub fn contains(&self, marker: &str) -> bool {
         self.latest
             .lock()
@@ -164,6 +185,8 @@ impl BrowserFixtureServer {
     }
 }
 
+// 【補足】起動確認。最大 2 秒間、実際に HTTP リクエストを送って 200 OK が返るまで 10ms 間隔で試す。
+// 起動直後にブラウザーがページを開いて失敗する、という不安定なテストを防ぐ。
 fn wait_until_ready(address: SocketAddr) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -192,6 +215,13 @@ fn wait_until_ready(address: SocketAddr) {
     }
 }
 
+// 【補足】1 接続分の HTTP 処理。流れ:
+// 1. 最大 1 秒のタイムアウト付きで要求を読み込む。ヘッダー終端（\r\n\r\n）を見つけたら
+//    Content-Length を取り出し、本文がそろった時点で読み込みを終える。
+// 2. 要求行（先頭行）でパスを判定し、ページ / ダウンロード / 状態受信 / 404 のいずれかを返す。
+// 3. POST /state の本文が JSON として読めれば latest と observed に保存する。
+//    CORS ヘッダー（Access-Control-Allow-Origin: *）は別オリジンの iframe からの送信も受けるため。
+// 環境変数 CUA_E2E_BROWSER_SERVER_LOG を設定すると、要求行を標準エラーに出力する（デバッグ用）。
 fn handle_connection(
     mut stream: TcpStream,
     page: &[u8],
@@ -297,6 +327,8 @@ fn handle_connection(
     }
 }
 
+// 【補足】破棄時に停止フラグを立て、受付スレッドの終了を待つ（join）。
+// 受付スレッドは 10ms ごとにフラグを見るので、すぐに終わる。
 impl Drop for BrowserFixtureServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -313,6 +345,7 @@ mod tests {
     use std::net::TcpStream;
     use std::time::{Duration, Instant};
 
+    // 【補足】"http://127.0.0.1:12345/fixture" から "127.0.0.1:12345" を取り出す補助関数。
     fn address(url: &str, suffix: &str) -> String {
         url.strip_prefix("http://")
             .and_then(|url| url.strip_suffix(suffix))
@@ -320,6 +353,9 @@ mod tests {
             .to_owned()
     }
 
+    // 【補足】3 つのエンドポイントの基本動作を検証する:
+    // ページに HTML 本文と状態送信先 URL が含まれること、ダウンロードが添付ファイルとして返ること、
+    // POST した状態が（非同期に）サーバーに反映されること。
     #[test]
     fn serves_fixture_and_receives_external_state() {
         let server = BrowserFixtureServer::start("<html><head></head><body>marker</body></html>");
@@ -373,6 +409,8 @@ mod tests {
         assert!(server.contains("last_action=left_click"));
     }
 
+    // 【補足】ブラウザーは先読みで何も送らない接続（preconnect）を張ることがある。
+    // そうした遊休接続があっても、別接続の要求が待たされずに処理されることを検証する（接続ごとのスレッド化の確認）。
     #[test]
     fn idle_preconnection_does_not_block_fixture_requests() {
         let server = BrowserFixtureServer::start("<html><body>concurrent-marker</body></html>");
@@ -395,6 +433,8 @@ mod tests {
         assert!(response.contains("concurrent-marker"));
     }
 
+    // 【補足】接続してから 50ms 遅れて要求を送っても、サーバーが先に接続を閉じずに応答することを検証する
+    // （handle_connection() で非ブロッキングを解除し、読み取りに待ち時間を設けている理由の確認）。
     #[test]
     fn accepts_request_bytes_after_a_short_client_delay() {
         let server = BrowserFixtureServer::start("<html><body>delayed-marker</body></html>");

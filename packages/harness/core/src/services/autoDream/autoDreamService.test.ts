@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: autoDreamService.ts の collectAutoMemoryWritePaths のテスト。
+// この関数は、AutoDream のフォークエージェントが出力したメッセージ列から
+// 「メモリディレクトリ内に実際に書き込みが成功したファイル」のパスを集める。
+// 結果は AutoDream の完了報告（どのメモリが更新されたか）に使われるため、
+// 失敗した書き込みや結果が無い書き込みを数えてしまうと誤った報告になる。
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { Message as TranscriptMessage } from '../../protocol/transcript/message.js';
@@ -14,6 +19,8 @@ import {
 } from '../../tools/tool-names.js';
 import { collectAutoMemoryWritePaths } from './autoDreamService.js';
 
+// 【補足】アシスタント（LLM）がツールを呼び出したメッセージ（tool_use ブロック）を作るヘルパー。
+// 下の toolResult はそれに対応するツール実行結果（tool_result、tool_use_id で紐づく）を作る。
 function assistantToolUse(
   id: string,
   name: string,
@@ -51,6 +58,11 @@ function toolResult(id: string, isError: boolean): TranscriptMessage {
 }
 
 describe('collectAutoMemoryWritePaths', () => {
+  // 【補足】3 つのツール呼び出しのうち:
+  //   - write-ok: 成功結果あり → 数える
+  //   - edit-failed: is_error: true の結果 → 数えない
+  //   - write-missing: 対応する結果が無い（途中で中断された等）→ 数えない
+  // 結果として ok.md だけが返ることを確認する。
   it('counts only write/edit tools with successful tool results', () => {
     const cwd = '/tmp/test-dream-project';
     const memoryDir = path.join(cwd, 'memory');

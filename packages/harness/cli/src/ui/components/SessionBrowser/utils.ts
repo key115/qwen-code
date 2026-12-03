@@ -5,12 +5,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッションブラウザー（../SessionBrowser.tsx）で使う純粋関数（副作用の少ない処理）群。
+// - sortSessions: 日付・メッセージ数・名前での並べ替え
+// - filterSessions / findTextMatches: 検索語でのセッション絞り込みと、本文中の一致箇所の抜粋作成
+// - splitTextMatches: 一致部分を強調表示するための文字列分割
+// UI から切り離してあるので単体テストしやすい。
 import {
   cleanMessage,
   type SessionInfo,
   type TextMatch,
 } from '../../../utils/sessionUtils.js';
 
+// 【補足】文字列を「一致部分 / 不一致部分」に分けた 1 区間。isMatch=true の区間を強調色で描画する。
 export interface TextMatchSegment {
   text: string;
   isMatch: boolean;
@@ -31,6 +37,11 @@ export const sortSessions = (
   sortBy: 'date' | 'messages' | 'name',
   reverse: boolean,
 ): SessionInfo[] => {
+  // 【補足】[...sessions] でコピーしてから sort する（JS の Array.sort は元配列を書き換えるため）。
+  // 比較関数は負なら a が先、正なら b が先。date と messages は b - a なので新しい順・多い順（降順）、
+  // name は a.localeCompare(b) なので名前の昇順（あいうえお・ABC 順）が既定になる。
+  // 【注意: 実装との差異】JSDoc は reverse を「降順ではなく昇順にする」と説明しているが、
+  // name の場合は既定が昇順なので、reverse=true で逆に降順（Z→A）になる。
   const sorted = [...sessions].sort((a, b) => {
     switch (sortBy) {
       case 'date':
@@ -67,6 +78,10 @@ export const findTextMatches = (
   const lowerQuery = query.toLowerCase();
   const matches: TextMatch[] = [];
 
+  // 【補足】各メッセージについて、一致位置を startIndex から順に探し続ける（1 メッセージに複数一致があれば全部拾う）。
+  // 例: 本文 "please fix the login bug now"、query "login" なら
+  //   before="…e fix the "（先頭を省略したので … を付ける）、match="login"、after=" bug now"。
+  // startIndex = matchIndex + 1 なので、"aa" 中の "a" のように重なり合う一致も数える。
   for (const message of messages) {
     const m = cleanMessage(message.content);
     const lowerContent = m.toLowerCase();
@@ -112,6 +127,9 @@ export const splitTextMatches = (
     return [{ text, isMatch: false }];
   }
 
+  // 【補足】小文字化した文字列で位置を探し、切り出しは元の text から行うことで元の大文字・小文字を保つ。
+  // 例: text="Fix the Bug", query="bug" → [{"Fix the ", false}, {"Bug", true}]。
+  // 【補足】toLowerCase で文字列長が変わる特殊な文字（一部の Unicode）では位置がずれる可能性がある【推測】。
   const lowerText = text.toLowerCase();
   const lowerQuery = query.toLowerCase();
   const segments: TextMatchSegment[] = [];
@@ -151,6 +169,8 @@ export const filterSessions = (
   sessions: SessionInfo[],
   query: string,
 ): SessionInfo[] => {
+  // 【補足】検索語が空なら全件を返す。前回の検索で付いた抜粋・件数を消すため、スプレッド構文 {...session} で
+  // コピーを作って matchSnippets / matchCount を undefined にしている（元オブジェクトは変更しない）。
   if (!query.trim()) {
     return sessions.map((session) => ({
       ...session,
@@ -159,6 +179,10 @@ export const filterSessions = (
     }));
   }
 
+  // 【補足】タイトル（表示名・ID・最初のユーザー発言）か本文全体（fullContent、読み込み済みの場合のみ）に
+  // 含まれていれば一致とみなす。fullContent?.toLowerCase() の ?. は、本文未読み込み（undefined）なら
+  // 例外にせず undefined を返すオプショナルチェーン。
+  // 【補足】一致したセッションには matchSnippets / matchCount を直接書き込む（引数のオブジェクトを変更する副作用がある）。
   const lowerQuery = query.toLowerCase();
   return sessions.filter((session) => {
     const titleMatch =

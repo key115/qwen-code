@@ -1,4 +1,10 @@
 // @vitest-environment jsdom
+// 【補足】このファイルの役割: useReportedArtifactRegistration.ts のうち「トランスクリプト購読の間引き
+// （throttle）」に特化したテスト。ストリーミング中はアシスタントの文章が 1 文字ずつのような細かい差分で
+// 何十回も更新されるため、そのたびにフックのホストが再描画されると重くなる。フックは
+// useAnimationFrameTranscriptSnapshot() で requestAnimationFrame 1 回分にまとめて購読しているので、
+// その挙動（再描画が増えないこと、間引かれても登録漏れが無いこと）を確認する。
+// 登録処理そのものの網羅的なテストは useReportedArtifactRegistration.test.tsx にある。
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +13,9 @@ import { useReportedArtifactRegistration } from './useReportedArtifactRegistrati
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+// 【補足】トランスクリプトストアの簡易な偽物（fake）。subscribe/getSnapshot という外部ストアの形
+// （React の useSyncExternalStore が要求する形）を持ち、notify(next) でブロック列を差し替えて
+// 購読者に通知する。vi.hoisted() にしているのは vi.mock() のファクトリから参照するため。
 const testStore = vi.hoisted(() => {
   let blocks: readonly DaemonTranscriptBlock[] = [];
   const blockIndexById: Readonly<Record<string, number>> = {};
@@ -29,6 +38,8 @@ const testStore = vi.hoisted(() => {
   };
 });
 
+// 【補足】daemon SDK のモック状態。addArtifact は登録 API、refresh はカタログ再取得、
+// guard/owner はセッション所有者判定、connection は「接続済み・追いつき中でない・成果物機能あり」の既定状態。
 const sdk = vi.hoisted(() => ({
   owner: 0,
   addArtifact: vi.fn(),
@@ -48,9 +59,12 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', async () => {
     useActions: () => ({ addArtifact: sdk.addArtifact }),
     useConnection: () => sdk.connection,
     useDaemonSessionOwnerGuard: () => sdk.guard,
+    // 【補足】useTranscriptStore は間引き購読の実装が使うストア本体として testStore を返す。
     useTranscriptStore: () => testStore,
     // Kept subscribed so this suite turns red if the hook regresses to the
     // raw, unthrottled `useTranscriptBlocks` subscription.
+    // このスイートを購読したままにしておくことで、フックが間引きの無い生の `useTranscriptBlocks`
+    // 購読へ退行（regress）した場合にこのテストが失敗するようにしている。
     useTranscriptBlocks: () =>
       React.useSyncExternalStore(
         (notify) => testStore.subscribe(notify),
@@ -59,8 +73,10 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', async () => {
   };
 });
 
+// 【補足】エラートーストの表示関数は副作用（DOM 操作）を避けるため空のモックにする。
 vi.mock('../components/ToastHost', () => ({ requestToast: vi.fn() }));
 
+// 【補足】renderCount は Host の描画回数。再描画が増えていないかを数えるために使う。
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 let renderCount = 0;
@@ -71,6 +87,9 @@ function Host() {
   return null;
 }
 
+// 【補足】テスト用のアシスタントブロックを作るヘルパー。reported を渡すと、スラッシュコマンドが
+// 書き込んだファイルの報告（meta.source='slash_command', meta.sessionArtifacts）を付ける。
+// `as unknown as` は型を強制変換する二段キャスト（必須項目を省いたテスト用オブジェクトのため）。
 function assistantBlock(
   id: string,
   text: string,
@@ -113,6 +132,10 @@ afterEach(async () => {
 });
 
 describe('useReportedArtifactRegistration transcript subscription', () => {
+  // 【補足】requestAnimationFrame をモックしてフレームを「保留」したまま、テキストが 1 文字ずつ伸びる
+  // 更新を 40 回通知する。フレームがまだ実行されていないので Host の描画回数は増えず、
+  // 次フレームの予約（pendingFrame）だけが残っていることを確認する。
+  // performance.now を固定しているのは、間引き実装の時間判定を決定的にするため【推測】。
   it('does not re-render its host once per streamed text delta', () => {
     let pendingFrame: FrameRequestCallback | null = null;
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
@@ -133,6 +156,9 @@ describe('useReportedArtifactRegistration transcript subscription', () => {
     expect(pendingFrame).not.toBeNull();
   });
 
+  // 【補足】間引かれた結果、登録すべきファイル報告を取りこぼさないことの確認。テキストの無い
+  // アシスタントブロックに報告だけが後から合流（late-merge）したケースで、保留フレームを手動実行すると
+  // addArtifact() がちょうど 1 回、報告どおりの内容で呼ばれること。
   it('still registers a descriptor delivered through a throttled frame', async () => {
     let pendingFrame: FrameRequestCallback | null = null;
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
@@ -151,6 +177,10 @@ describe('useReportedArtifactRegistration transcript subscription', () => {
 
     // A descriptor riding a late-merged, text-less assistant block must reach
     // the registrar once the coalesced frame lands.
+    //
+    // 日本語
+    // 後から合流した、テキストを持たないアシスタントブロックに載った成果物記述子（descriptor）も、
+    // まとめられたフレームが実行された時点で登録処理（registrar）まで届かなければならない。
     act(() => {
       testStore.notify([assistantBlock('a', '', [descriptor])]);
     });

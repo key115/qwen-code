@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: トラジェクトリの集計バー・読み込みウィンドウ表示（TrajectorySummaryBar.tsx / TrajectoryPanel.tsx 等）で使う表示文字列（i18n 辞書）を
+// 英語（EN）/ 中国語（ZH）/ ロシア語（RU）の 3 定数で提供する。
+// - client/i18n.tsx・i18n-zh-cn.ts・i18n-ru.ts がメイン辞書にスプレッド（`...`）で合成する。
+// - 値は固定文字列か、変数（件数など）を受け取って文字列を返す関数。
+// - トランスクリプト（エクスポート）ビルドでは同名の *.transcript-stub.ts（空の辞書）に差し替えられ、
+//   読み取り専用表示に不要な文字列を同梱しない（vite.lib.config.ts の --mode transcript）。
+// 【補足】plural/ruPlural は件数に応じて英語・ロシア語の名詞の単複形を選ぶヘルパー。
 import { plural, ruPlural } from '../utils/plural.js';
 
 type WindowMessage =

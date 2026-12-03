@@ -14,6 +14,13 @@ import React, {
 } from 'react';
 import type { ShortcutHint } from '../hooks/useContainerKeyboard.js';
 
+// 【補足】このファイルの役割: ダイアログのフッターに出すショートカット案内（例:「↑↓ navigate · Enter select」）を、
+// 子コンポーネントから親コンテナへ「下から上へ」集める仕組み。
+// 例: BaseTabDialog（コメント中の BTD）が子を HintRegistryProvider で包み、
+// 中の SettingsListPanel が useRegisterHints() で自分の案内を登録し、
+// BaseTabDialog が useRegisteredHints() で集まった案内を読んでフッターに表示する。
+// 通常の React のデータの流れ（親→子）とは逆向きなので、外部ストア＋購読（subscribe）方式で実装している。
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -59,6 +66,8 @@ export function HintRegistryProvider({
 }: {
   children: React.ReactNode;
 }): React.JSX.Element {
+  // 【補足】登録内容・購読者・スナップショットはすべて useRef に保持し、Provider 自体は再描画しない。
+  // 変更は notify() で購読者に知らせ、購読している側（useRegisteredHints を使うコンポーネント）だけが再描画される。
   const registryRef = useRef<Map<string, ShortcutHint[]>>(new Map());
   const listenersRef = useRef<Set<() => void>>(new Set());
   const snapshotRef = useRef<ShortcutHint[]>([]);
@@ -70,6 +79,7 @@ export function HintRegistryProvider({
     for (const hints of registryRef.current.values()) {
       all.push(...hints);
     }
+    // 【補足】order の小さい順に並べる。毎回新しい配列を作るので、useSyncExternalStore が「変化あり」と判定できる。
     snapshotRef.current = all.sort((a, b) => a.order - b.order);
     // Notify subscribers
     // 購読者に通知する。
@@ -99,6 +109,8 @@ export function HintRegistryProvider({
 
   const getSnapshot = useCallback(() => snapshotRef.current, []);
 
+  // 【補足】API オブジェクトを useRef で固定し、Context の value が描画のたびに変わらないようにする。
+  // register / subscribe / getSnapshot は依存が安定しているので、初回の関数を使い続けても問題ない。
   const api = useRef<HintRegistryAPI>({ register, subscribe, getSnapshot });
 
   return (
@@ -129,6 +141,9 @@ export function useRegisterHints(id: string, hints: ShortcutHint[]): void {
   // Serialize hints for dependency comparison
   // 依存値を比較するため、ヒントを直列化する。
   const hintsKey = JSON.stringify(hints);
+  // 【補足】hints 配列は描画のたびに新しく作られがちで、そのまま依存配列に入れると毎回登録し直してしまう。
+  // そこで JSON 文字列にして「内容が変わったときだけ」登録し直す。
+  // useEffect が返す unregister はクリーンアップとして、アンマウント時や再登録前に呼ばれる。
 
   React.useEffect(() => {
     if (!registry) return;
@@ -147,6 +162,8 @@ export function useRegisterHints(id: string, hints: ShortcutHint[]): void {
 // BTD などの親コンテナが自分のフッターに子のヒントも載せるために使う。
 export function useRegisteredHints(): ShortcutHint[] {
   const registry = useContext(HintRegistryContext);
+  // 【補足】useSyncExternalStore は React 外部のストアを購読する標準フック。subscribe で変更通知を受け、
+  // getSnapshot の戻り値が変わったら再描画する。Provider が無い場合は「何も購読せず常に空配列」を使う。
   return useSyncExternalStore(
     registry?.subscribe ?? (() => () => {}),
     registry?.getSnapshot ?? (() => []),

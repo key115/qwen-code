@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: extension-feature-builder.ts の captureExtensionExecution()
+// （拡張機能 = Skill / サブエージェント / MCP ツール / プラグインコマンドの 1 回の実行記録を、
+// Hook に渡す固定フィールド extensionExecution と、計測用属性 extensionFeatures のスナップショットに変換する関数）
+// と captureSkillFeatureFacts()（Skill 定義から実行記録の素材を取り出す関数）のテスト。
+// captureExtensionExecution(config, 種別, 生記録 rawRecord, ツール結果 result, 例外 error, イベント時刻) の
+// 引数の組み合わせを変えて、次を検証する:
+//   - マーケットプレイス情報（プラグインのファイル由来 / MCP の initialize 由来）の振り分け
+//   - 名前（name）や種別（kind）は extensionExecution 側にだけ置き、計測属性には含めない
+//   - 非同期処理の前に入力をコピーし、結果を凍結する（呼び出し側の後からの変更に影響されない）
+//   - 成功/失敗/タイムアウトの判定、エラーコードの抽出規則、エラーメッセージの機密情報の除去
 import { describe, it, expect, vi } from 'vitest';
 import type { Config } from '../config/config.js';
 import {
@@ -11,6 +21,7 @@ import {
   captureSkillFeatureFacts,
 } from './extension-feature-builder.js';
 import { ToolErrorType } from '../tools/tool-error.js';
+// 【補足】CLI バージョン取得を固定値に差し替え、共通属性（cliVersion）を安定させる。
 vi.mock(
   '../utils/version.js',
   () => ({
@@ -19,10 +30,13 @@ vi.mock(
   })
 );
 
+// 【補足】captureExtensionExecution が Config から使うのは getSessionId だけなので最小限の偽 Config で足りる。
 const config = { getSessionId: () => 's' } as Config;
 describe(
   'extension feature builder',
   () => {
+    // 【補足】plugin / skill / subagent では、ファイル由来のマーケットプレイス情報（pluginMarketplace）が
+    // 計測属性の marketSourceId / marketOrgId / extensionKind / extensionId / extensionVersion に名前を変えて写される。
     it.each(['plugin', 'skill', 'subagent'] as const)(
       'maps file marketplace metadata into %s features',
       async (kind) => {
@@ -55,6 +69,10 @@ describe(
       },
     );
 
+    // 【補足】MCP では、計測属性の marketItemId / displayName / version は MCP サーバーの initialize 応答
+    // 由来の値（gateway-id 等）を使い、所属プラグインのファイル由来の身元情報は extensionExecution の
+    // pluginMarketplaceFeatures に別枠で保持する（混ぜない）。また await 前に file.version を書き換えても
+    // 結果は変わらない＝呼び出し時点で値がコピーされていることも確認している。
     it('keeps MCP initialize identity separate from the owning plugin file identity', async () => {
       const file = {
         marketSourceId: 'file-market',
@@ -96,6 +114,8 @@ describe(
       });
     });
 
+    // 【補足】pluginName は Skill の source が 'plugin' のときだけ取り込む（プロジェクトローカルの Skill が
+    // たまたま pluginName を持っていても所属扱いしない）。`as never` は型チェックを黙らせるためのキャスト。
     it.each(['plugin', 'project'] as const)(
       'captures plugin ownership only from a plugin Skill definition (%s)',
       (source) => {
@@ -108,6 +128,7 @@ describe(
       },
     );
 
+    // 【補足】pluginName は前後の空白を除いて extensionExecution に保持するが、計測属性（extensionFeatures）には出さない。
     it.each(['skill', 'subagent', 'mcp'] as const)(
       'keeps the loaded plugin name in fixed %s execution facts',
       async (kind) => {
@@ -125,6 +146,9 @@ describe(
       },
     );
 
+    // 【補足】種別ごとに「名前」をどこから取るか: skill は skillName、subagent は subagentType、
+    // mcp は mcpTargetToolName（無ければ toolName）、plugin は pluginName。名前と kind は extensionExecution に入り、
+    // ツール実行の詳細系のキーは計測属性に一切含まれないことも確認する。
     it.each([
       ['skill', { skillName: 'review', toolName: 'Skill' }, 'review'],
       ['subagent', { subagentType: 'reviewer', toolName: 'Agent' }, 'reviewer'],
@@ -167,6 +191,8 @@ describe(
         }
       },
     );
+    // 【補足】遅延ロード（lazy）型 MCP の get 操作では、ツール結果の data（snake_case のキー）から
+    // サーバー名・トランスポート・操作種別を計測属性へ取り込み、実際の対象ツール名を name にする。
     it(
       'selects known lazy MCP get server and transport diagnostics',
       async () => {
@@ -195,6 +221,9 @@ describe(
         expect(result.extensionExecution.name).toBe('actual-tool');
       }
     );
+    // 【補足】await の前に rawRecord がコピーされるので、直後に durationMs を 900 に変えても結果は 100 のまま。
+    // finalStatus 'pending' や mcpListResultCount 0 のような「偽値に見える値」も捨てずに残す。
+    // contentLength は llmContent 'abc' の長さ 3。結果オブジェクトは両方とも凍結される。
     it(
       'copies facts before awaiting common fields and retains pending',
       async () => {
@@ -228,6 +257,8 @@ describe(
         expect(Object.isFrozen(result.extensionExecution)).toBe(true);
       }
     );
+    // 【補足】例外で失敗した場合: status は 'error'、ツール結果が無いので contentLength は ''（0 を捏造しない）、
+    // エラーメッセージ中の token= / password= の値は伏せ字にされる。元の Error オブジェクトは書き換えない。
     it(
       'uses original errors, sanitizes without mutating, and never fabricates result length',
       async () => {
@@ -251,6 +282,9 @@ describe(
         expect(error.message).toContain('secret');
       }
     );
+    // 【補足】ツール結果の失敗 2 種類: semantic（isError: true、結果としては返ったが内容が失敗）と
+    // hard（error オブジェクト付き、実行自体の失敗）。どちらも status 'error' だが、errorType は hard の場合のみ入る。
+    // contentLength は semantic なら llmContent 'semantic' の 8、hard なら error.message 'hard failure' の 12。
     it.each([false, true])(
       'handles hard/semantic failure with original result source: semantic=%s',
       async (semantic) => {
@@ -284,6 +318,7 @@ describe(
         expect(Object.keys(result.extensionFeatures)).toHaveLength(41);
       },
     );
+    // 【補足】例外に明示的な code（数値 1234）があれば文字列化して errorCode に入れる。
     it.each(['skill', 'mcp'] as const)(
       'captures explicit exception codes for %s',
       async (kind) => {
@@ -301,6 +336,8 @@ describe(
         expect(features.extensionExecution.errorCode).toBe('1234');
       },
     );
+    // 【補足】例外コードとして受け付けるのはスカラー値（文字列・数値）だけ。cause.code も見る。
+    // false やオブジェクトは無視され undefined になる（`expected || undefined` で '' を undefined に変換して比較）。
     it.each([
       [{ cause: { code: 'ECONNRESET' } }, 'ECONNRESET'],
       [{ code: 0 }, '0'],
@@ -323,6 +360,8 @@ describe(
         expect(features.extensionExecution.errorCode).toBe(expected || undefined);
       }
     );
+    // 【補足】MCP の診断情報（data.mcp_error）からは明示的なコード項目だけを使う。errorCode を errorCauseCode より
+    // 優先し、メッセージ文字列 'code=1234' から推測して作ることはしない。
     it.each([
       [{ errorCode: '-32603', errorCauseCode: 'ECONNRESET' }, '-32603'],
       [{ errorCauseCode: 'ECONNRESET' }, 'ECONNRESET'],
@@ -350,6 +389,8 @@ describe(
         expect(features.extensionExecution.errorCode).toBe(expected || undefined);
       },
     );
+    // 【補足】rawRecord に既に errorCode があればそれを優先し（例外の code より強い）、無い場合も
+    // llmContent の 'code=123' のような文字列から Skill のコードを合成しない。
     it(
       'preserves an existing code and does not synthesize missing Skill codes',
       async () => {
@@ -381,6 +422,8 @@ describe(
         expect(missing.extensionExecution.errorCode).toBe(undefined);
       }
     );
+    // 【補足】resultKind は、toolOrigin が 'mcp' なら即時（eager）に 'mcp'、組み込み（builtin）なら結果から遅延判定して
+    // 'text' になる。例外コード ETIMEDOUT は status 'timeout' として構造化され、contentLength は ''。
     it(
       'keeps eager MCP versus lazy builtin result_kind semantics and structured timeout status',
       async () => {

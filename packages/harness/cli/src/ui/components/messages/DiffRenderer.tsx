@@ -24,6 +24,16 @@ import {
   type DiffRenderCacheEntry,
 } from './diffRenderCore.js';
 
+// 【補足】このファイルの役割: unified diff 形式の差分文字列を、色付き・行番号付きでターミナルに描画する。
+// ファイル編集ツールの承認画面（confirmation-bodies.tsx）やツール結果（ToolResultDisplay.tsx）、
+// 差分ビュー（DiffFileView.tsx）、テーマ選択のプレビュー（ThemeDialog.tsx の renderDiffToLines）から使われる。
+// 処理の流れ:
+// 1. diffContent をハンク（hunk: `@@ -a,b +c,d @@` で始まる変更のかたまり）に分割する
+// 2. 新規ファイルなら追加行だけを取り出し、通常のソースとして構文強調して表示する
+// 3. それ以外はハンクごとに diffRenderCore.ts の renderHunkCached() で ANSI エスケープ付きの行に変換（キャッシュあり）し、
+//    RawAnsi でそのまま出力する。変換できなければ +/- に色を付けただけのプレーンな表示に切り替える
+// スクリーンリーダー有効時は色に頼らない「add: 内容」形式のテキストに切り替える。
+
 /**
  * Map our theme to color-diff's theme name string.
  * color-diff uses substring matching: 'dark' → Monokai, 'ansi' → 16-color,
@@ -50,6 +60,10 @@ interface DiffLine {
   content: string;
 }
 
+// 【補足】差分を 1 行ずつ解析し、旧ファイル/新ファイルそれぞれの行番号を付ける。
+// ハンク見出し `@@ -10,3 +12,4 @@` から開始行（旧 10、新 12）を読み、直後に 1 引いておくことで、
+// 以降の行で「先にインクリメントしてから使う」形にしている。'+' は新だけ、'-' は旧だけ、' '（文脈行）は両方を進める。
+// バックスラッシュで始まる行は「\ No newline at end of file」のような注記。最初のハンクより前のヘッダー行は捨てる。
 export function parseDiffWithLineNumbers(diffContent: string): DiffLine[] {
   const lines = diffContent.split(/\r?\n/);
   const result: DiffLine[] = [];
@@ -156,6 +170,8 @@ function resolveIsNewFile(
 // ---------------------------------------------------------------------------
 // 差分のハンクを扱う補助関数
 
+// 【補足】最初の追加行または文脈行の内容を返す。構文強調の言語判定や状態の手がかりに使われる【推測】
+// （renderHunkCached の firstLine 引数として渡される）。
 function extractFirstLine(hunks: Hunk[]): string | null {
   for (const hunk of hunks) {
     for (const line of hunk.lines) {
@@ -168,6 +184,7 @@ function extractFirstLine(hunks: Hunk[]): string | null {
   return null;
 }
 
+// 【補足】新規ファイル用: すべての追加行から先頭の '+' を外して連結し、ファイル本文を復元する。
 function extractAddedContentFromHunks(hunks: Hunk[]): string {
   return hunks
     .flatMap((h) => h.lines)
@@ -187,6 +204,7 @@ const NO_CHANGES = (
 // ---------------------------------------------------------------------------
 // ColorDiff.render() が null のときのプレーンテキストによる表示
 
+// 【補足】構文強調付きの描画ができないときの代替表示。追加行は成功色（緑系）、削除行はエラー色（赤系）にするだけ。
 function renderFallbackHunk(
   hunk: Hunk,
   hunkIndex: number,
@@ -359,7 +377,7 @@ function renderNewFile(
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
-// 公開 API
+// 公開 API（他のファイルから呼ばれる関数）
 
 export interface RenderDiffParams {
   diffContent: string;
@@ -389,6 +407,8 @@ export function renderDiffToBlocks(
   return renderDiffImpl(params, true);
 }
 
+// 【補足】renderDiffToLines / renderDiffToBlocks の共通実装。bulk=true ならハンク単位、false なら行単位の要素を返す。
+// 行単位はスクロール可能なリスト（ScrollableList）が 1 行ずつ表示位置を計算するために必要。
 function renderDiffImpl(
   {
     diffContent,
@@ -451,12 +471,15 @@ export const DiffRenderer: React.FC<DiffRendererProps> = ({
   disableColor = false,
   isNewFile,
 }) => {
+  // 【補足】isAlternateBuffer = 全画面（代替スクリーンバッファ）表示中か。その場合は行番号の欄（gutter）を
+  // 本文と分けて描画し（splitGutter）、noSelect により本文だけをマウスで選択・コピーできるようにする【推測】。
   const themeRevision = useThemeRevision();
   const screenReaderEnabled = useIsScreenReaderEnabled();
   const isAlternateBuffer = useAlternateBuffer();
 
   const colorDiffTheme = getColorDiffThemeName();
 
+  // 【補足】差分の描画は重いので useMemo で結果をキャッシュし、依存値（差分、幅、テーマなど）が変わったときだけ再計算する。
   const renderedOutput = useMemo(() => {
     void themeRevision;
     if (!diffContent || typeof diffContent !== 'string') {

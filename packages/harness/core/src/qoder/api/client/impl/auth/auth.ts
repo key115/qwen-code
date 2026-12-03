@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: QoderAuthApi の実装。実際のログイン/更新処理は auth-service.ts の関数群に委譲し、
+// このクラスはリージョン・資格情報ストア・テスト用の差し替えオプションを毎回渡すことと、
+// ログイン状態が変わった後に tokenProvider.invalidate() でトークンキャッシュを捨てることを担う。
+// qoderClientFactory.ts の createQoderClient() で生成される。
+
 import type {
   QoderAuthApi,
   QoderLoginOptions,
@@ -34,7 +39,7 @@ export interface QoderAuthApiOptions {
   readonly requestTimeoutMs?: number;
 }
 
-/** Account facade; delegates login/refresh to the auth domain services. */
+/** Account facade; delegates login/refresh to the auth domain services. （アカウント用ファサード。ログインや更新は認証ドメインのサービス（auth-service.ts）に委譲する。） */
 export class QoderAuthApiImpl implements QoderAuthApi {
   constructor(private readonly options: QoderAuthApiOptions) {}
 
@@ -47,6 +52,8 @@ export class QoderAuthApiImpl implements QoderAuthApi {
       credentialStore: this.options.credentialStore,
       ...options,
     });
+    // 【補足】ハンドルを包み直し、ログイン完了（completion の Promise が解決）したらトークンキャッシュを無効化する。
+    // これをしないと、パイプラインがログイン前にキャッシュした古い状態を使い続けてしまう。
     return {
       region: handle.region,
       authUrl: handle.authUrl,
@@ -95,6 +102,7 @@ export class QoderAuthApiImpl implements QoderAuthApi {
     });
   }
 
+  // 【補足】auth-service.ts の各関数に共通で渡すオプション。値が設定されているものだけを含めたオブジェクトを返す。
   private authOptions(): {
     fetchImpl?: typeof fetch;
     env?: NodeJS.ProcessEnv;

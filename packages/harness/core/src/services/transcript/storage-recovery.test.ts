@@ -13,6 +13,18 @@ import { TranscriptStore } from './store.js';
 import { nodeTranscriptFileSystem } from './append-channel.js';
 import type { Message } from '../../protocol/transcript/message.js';
 
+// 【補足】このファイルの役割: トランスクリプト（会話履歴 JSONL）の書き込みが、ディスク容量不足
+// （ENOSPC）・権限エラー（EACCES）・ファイル削除などのストレージ障害から回復できるかを確かめる
+// 結合寄りのテスト。TranscriptStore（store.ts）→ セッション Writer（session-writer.ts）→
+// 追記チャネル（append-channel.ts）を本物の一時ファイルで動かし、fs 操作の一部だけを差し替えて
+// 障害を注入する。主に確認しているのは次の 3 点:
+//   1. 失敗した書き込みが中途半端な行（torn write）としてファイルに残らないこと
+//      （append-channel.ts が書き込み前のサイズまで切り詰めるロールバックを行う）
+//   2. 再試行してもメッセージが重複せず、parentUuid の親子の鎖が壊れないこと
+//   3. 回復後に resolveSession() で再開（resume）すると正しい会話の鎖が得られること
+
+// 【補足】テストごとに作った一時ディレクトリと Store を記録し、afterEach で必ず close/削除する。
+// close の失敗は後片付けなので握りつぶす（.catch(() => {})）。
 const directories: string[] = [];
 const stores: TranscriptStore[] = [];
 afterEach(async () => {
@@ -26,6 +38,7 @@ afterEach(async () => {
   );
 });
 
+// 【補足】最小限のユーザーメッセージを作るヘルパー。parentUuid は Writer が書き込み時に自動で付ける。
 function user(uuid: string, content: string): Message {
   return {
     type: 'user',
@@ -35,6 +48,12 @@ function user(uuid: string, content: string): Message {
   };
 }
 
+// 【補足】障害注入可能な Store と Writer を用意する共通フィクスチャ。
+// fileSystem.appendFile を差し替え、setFailure() で渡した述語（predicate）が true を返す書き込みでは
+//   1. データの前半だけを実際にファイルへ書き込み（＝途中で容量が尽きた状況を再現）
+//   2. ENOSPC エラーを投げる
+// という動きをする。flushIntervalMs: 0 は書き込みをバッファに溜めずに即時実行させる設定。
+// entries() はファイルを読み、1 行ずつ JSON.parse した配列を返す。
 async function fixture() {
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), 'transcript-recovery-'),
@@ -92,6 +111,9 @@ async function fixture() {
 }
 
 describe('transcript storage recovery', () => {
+  // 【補足】書き込み中にトランスクリプトファイルが外部から削除されても、Writer は書き続けられ、
+  // 既に書いた古いメッセージ（first）を再度書き出さない（replay しない）ことを確認する。
+  // 新しいファイルの先頭 next の親は削除前の first のまま（parentUuid の鎖は Writer が記憶している）。
   it('continues an active writer after transcript deletion without replaying old messages', async () => {
     const f = await fixture();
     const first = user('first', 'start');
@@ -110,6 +132,9 @@ describe('transcript storage recovery', () => {
     ]);
   });
 
+  // 【補足】「materialization（実体化）」はセッションファイルを初めて作って書き込むこと。
+  // 最初の書き込みが容量不足で失敗しても、ファイル先頭に書くべき初期メタデータ
+  // （workspace-directories など）を失わず、再試行時に first とともに 1 回だけ書かれることを確認する。
   it('retains initial metadata when first materialization runs out of space', async () => {
     const f = await fixture();
     f.setFailure(() => true);
@@ -124,6 +149,12 @@ describe('transcript storage recovery', () => {
     ).toBe(true);
   });
 
+  // 【補足】ツール実行結果（tool_result）の書き込みが失敗したとき:
+  //   - ファイルは失敗前と完全に同じ内容（前半だけ書かれた部分はロールバック済み）
+  //   - 再試行で result は 1 回だけ書かれ、親は tool_use を出した assistant（call）のまま
+  //   - その後のメッセージ（next）も正しく result にぶら下がる
+  // ことを確認する。tool_use と tool_result の対応が崩れると、再開後に LLM API へ送る履歴が不正になる。
+  // `resumed!` の `!` は「null/undefined ではない」と型チェッカーに伝える非 null アサーション。
   it('retries saved tool results without duplicating history or changing their parent chain', async () => {
     const f = await fixture();
     const first = user('first', 'run a command');
@@ -182,6 +213,10 @@ describe('transcript storage recovery', () => {
     ]);
   });
 
+  // 【補足】ストリーミング中の途中経過（stop_reason: null の assistant 断片）を書いた後、
+  // 最終メッセージ（stop_reason: 'end_turn'）の書き込みが失敗しても、断片は消えずに残り、
+  // 再試行した最終メッセージが断片の子として正しくつながることを確認する。
+  // Extract<Message, { type: 'assistant' }> はユニオン型から assistant の型だけを取り出す TypeScript の型。
   it('preserves streaming fragments when the terminal assistant append fails', async () => {
     const f = await fixture();
     await f.writer.recordMessages([user('first', 'start')]);
@@ -217,6 +252,15 @@ describe('transcript storage recovery', () => {
     ]);
   });
 
+  // 【補足】ファイルを開く（open）こと自体が EACCES（権限なし）/ EBUSY / ETXTBSY（使用中）で失敗する
+  // ケースを、エラーコードごとに繰り返し検証する。同じファイルを 2 つの Writer（writer と、
+  // acquireExistingSessionWriter で得た shared）が共有している状況で:
+  //   1. 失敗中はどちらの Writer も書き込みを拒否し、メッセージを「書いた」扱いにしない（hasMessageUuid が false）
+  //   2. 復旧後はどちらから書いても重複せず、片方の書き込みがもう片方にも見える
+  //   3. worktree（git ワークツリー）の cwd / ブランチ情報やファイル履歴スナップショット
+  //      （file-history-snapshot）など、失敗前に設定した Writer の状態が失われない
+  //   4. 最終的に再開（resolveSession）すると first → next → after の鎖になる
+  // ことを確認する。Windows などでファイルが一時的にロックされる環境を想定した回復処理のテスト。
   it.each(['EACCES', 'EBUSY', 'ETXTBSY'])('recovers shared handles after %s without losing writer state or the resume chain', async (code) => {
     const directory = await fs.mkdtemp(
       path.join(os.tmpdir(), 'transcript-permission-recovery-'),
@@ -343,14 +387,21 @@ describe('transcript storage recovery', () => {
     ]);
   });
 
+  // 【補足】メッセージ本体の書き込みは成功（コミット済み）し、その後に追記されるメタデータ末尾
+  // （last-prompt など）の更新だけが失敗した場合のテスト。呼び出し元にはエラーが返るが、
+  //   - 続けて別のメッセージを書けば、親はコミット済みの summary になる
+  //   - 同じ [next, summary] を再送しても next は重複しない
+  // ことを確認する。「エラー＝何も書かれていない」と決めつけて再送すると重複する問題を防ぐ。
   it('does not duplicate committed messages when only the metadata tail failed', async () => {
     const f = await fixture();
     await f.writer.recordMessages([user('first', 'start')]);
     const next = user('next', 'continue');
     // Force a metadata refresh after the message batch has committed.
+    // （訳）メッセージのバッチがコミットされた後にメタデータの更新が走るよう強制する。
     await f.writer.recordCustomTitle('title');
     f.setFailure((text) => text.includes('"type":"last-prompt"'));
     // A completed assistant triggers the separate metadata-tail refresh.
+    // （訳）完了した assistant メッセージが、別処理としてのメタデータ末尾の更新を引き起こす。
     const summary = {
       type: 'assistant',
       uuid: 'summary',
@@ -367,6 +418,7 @@ describe('transcript storage recovery', () => {
     );
     f.setFailure(() => false);
     // Even a caller that proceeds directly has the committed parent cursor.
+    // （訳）（再送せずに）そのまま次へ進む呼び出し元でも、コミット済みの親カーソル（直前メッセージの位置）を使える。
     await f.writer.recordMessages([user('after', 'another request')]);
     expect(
       (await f.entries()).find((entry) => entry.uuid === 'after')?.parentUuid,

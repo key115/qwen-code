@@ -11,6 +11,18 @@ import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 import { Buffer } from 'node:buffer';
 
+// 【補足】このファイルの役割: Java 側 ManagedSessionStoreIntegrationTest
+// （acceptsClientBuiltCensusAfterTheDefinitionIsCommitted）から node で実行される生成スクリプト。
+// TypeScript 実装（packages/core の managed-runtime）が作る「セッションストアへのコミット要求」を本物の
+// コードで生成し、Java 側のサーバーがそれを受理するかを言語をまたいで検証するために使う。
+// 使い方: node hosted-definition-census.mjs <入力 JSON> <出力 JSON>（cwd はリポジトリルート）
+//   入力: [{ sessionKey, nested（agentDefinition に足す instructionsRef 等）, published（公開済みリソース） }]
+//   出力: 各要素に create（セッション作成トランザクション）と later（後続の model.attempt トランザクション）を追加
+// 前提: packages/core をビルド済みであること（dist/ の JS を動的 import するため）。
+
+// 【補足】ビルド済み core のモジュールを動的 import（await import()）で読み込む。テストリソースは
+// リポジトリ外の一時ディレクトリにコピーされて実行されるため、相対 import ではなく cwd からの絶対パスを
+// file:// URL に変換して指定している。
 const { createHttpManagedSessionStores, describeTransaction } = await import(
   pathToFileURL(
     `${process.cwd()}/packages/core/dist/src/managed-runtime/http-managed-session-store.js`,
@@ -38,6 +50,14 @@ const { SessionWriterLease } = await import(
 );
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const fixtures = JSON.parse(await readFile(process.argv[2], 'utf8'));
+// 【補足】フィクスチャ（セッション）ごとに次を行う:
+//   1. HTTP ストアのリソースストアを用意（baseUrl は接続しないダミー。読み取りは bind() で
+//      メモリ上の bytes から返すよう差し替え、publish も実通信せずに参照を得る）
+//   2. エージェント定義（managed-definition）とルートスナップショット（managed-root）を公開
+//   3. 一時ディレクトリでローカル JSONL ジャーナルを使って LocalManagedSessionAuthority.open() で
+//      セッションを作成し、書き出された記録から create トランザクションを describeTransaction() で組み立てる
+//   4. モデル呼び出しの回復情報（hosted-model-request）を公開し、model.attempt イベントと commit 記録から
+//      later トランザクションを組み立てる
 for (const fixture of fixtures) {
   const { sessionKey, nested, published } = fixture;
   const stores = createHttpManagedSessionStores({
@@ -73,6 +93,8 @@ for (const fixture of fixtures) {
       : {}),
   });
   const rootSnapshotRef = await publish('managed-root', { cwd: '/workspace' });
+  // 【補足】セッション作成は書き込みリース（SessionWriterLease）を取ってから行う。終了後は finally で
+  // リースを解放し一時ディレクトリを削除する。refs: _refs は「refs を取り除いた残り」を得るための分割代入。
   const directory = await mkdtemp(path.join(tmpdir(), 'definition-census-'));
   const transcriptPath = path.join(directory, 'session.jsonl');
   const lease = await SessionWriterLease.acquire({
@@ -118,6 +140,8 @@ for (const fixture of fixtures) {
     rootSnapshotRef,
   ]);
   resources.releaseCommitted(fixture.create.resources);
+  // 【補足】ここから後続トランザクション（later）。モデル要求の準備済み内容と、そのダイジェストを含む
+  // 回復用リソースを公開し、それを参照する model.attempt イベントを 1 件だけ持つトランザクションを作る。
   const prepared = {
     request: { model: 'fixture', contents: [], config: {} },
     history: [],

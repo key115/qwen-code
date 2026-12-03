@@ -10,6 +10,21 @@ import type { Config, ExtensionMutationEvent } from '@qwen-code/qwen-code-core';
 import { ExtensionFileWatcher } from './extension-file-watcher.js';
 import { ExtensionRefreshState } from './extension-refresh-state.js';
 
+// 【補足】このファイルの役割: extension-file-watcher.ts の ExtensionFileWatcher の単体テスト。
+// ExtensionFileWatcher は llm.tsx で生成され、拡張機能ディレクトリ（~/.qwen/extensions）、
+// 拡張ストアの state.json、link でインストールした拡張のソースを chokidar で監視する。
+// 変更されたファイルの種類に応じて ExtensionRefreshState に知らせる:
+//   - markExtensionsChanged()（stale）: マニフェスト、フック、有効化設定、コンテキストファイル等。
+//     ユーザーに再読み込みを促す。
+//   - markExtensionContentChanged()（content）: commands / skills / agents / workflows 配下。自動で読み直す。
+// また別プロセスによる変更を拾うため state.json の generation（世代番号）を 30 秒ごとにポーリングし、
+// CLI 自身による拡張の変更中（mutation）は通知を抑止する。
+//
+// 【補足】モックの意図:
+// - chokidar.watch() を偽物にし、生成した監視インスタンスを mockWatchers に記録する。
+//   各インスタンスの handlers['all'] を fireAllEvent() で呼べば、任意のファイルイベントを発生させられる。
+// - node:fs の existsSync / readFileSync を差し替え、ファイルの有無と state.json の内容
+//   （{"generation":N}）をテストから自由に変えられるようにする。
 type EventHandler = (...args: unknown[]) => void;
 
 interface MockWatcherEntry {
@@ -61,6 +76,7 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+// 【補足】指定した拡張一覧を返すだけの最小限の Config を作る補助関数。
 function configWithExtensions(extensions: unknown[]): Config {
   return {
     getExtensions: () => extensions,
@@ -71,6 +87,9 @@ function configWithExtensions(extensions: unknown[]): Config {
   } as unknown as Config;
 }
 
+// 【補足】ExtensionRefreshState の各メソッドを vi.fn() にした偽物。どのメソッドが何回呼ばれたかで
+// 「stale と判定されたか / content と判定されたか」を検証する。本物の状態遷移を確かめたいテストでは
+// new ExtensionRefreshState() を直接使っている。
 function createRefreshState(): ExtensionRefreshState {
   return {
     markExtensionContentChanged: vi.fn(),
@@ -81,6 +100,8 @@ function createRefreshState(): ExtensionRefreshState {
   } as unknown as ExtensionRefreshState;
 }
 
+// 【補足】watcherIndex 番目に作られた監視インスタンスに、chokidar の 'all' イベント
+// （event 名: add / change / unlink / addDir / unlinkDir など）を送る。
 function fireAllEvent(
   watcherIndex: number,
   event: string,
@@ -99,6 +120,8 @@ describe('ExtensionFileWatcher', () => {
     mockReadFileSync.mockReturnValue('{"generation":1}');
   });
 
+  // 【補足】監視対象は「拡張ディレクトリ、拡張ストアの state.json、link 拡張のソース（絶対パスに解決）」の 3 つ。
+  // ignoreInitial（開始時の既存ファイルをイベントにしない）、followSymlinks: false も確認する。
   it('watches the extensions directory and linked extension sources', () => {
     const linkedSource = path.resolve('relative-linked-extension');
     const refreshState = createRefreshState();
@@ -169,6 +192,8 @@ describe('ExtensionFileWatcher', () => {
     );
   });
 
+  // 【補足】ファイル監視はイベントを取りこぼすことがあるため、30 秒ごとに state.json を読み直す。
+  // 偽のタイマーで 30 秒進め、世代が変わっていれば stale 通知が出ることを確認する。
   it('polls generation every 30 seconds to recover missed file events', () => {
     vi.useFakeTimers();
     const refreshState = createRefreshState();
@@ -192,6 +217,9 @@ describe('ExtensionFileWatcher', () => {
     }
   });
 
+  // 【補足】CLI 自身の拡張インストール（mutation の start → end）直後は抑止期間中なので、
+  // state.json の変更イベントでは通知しない。しかし次のポーリングで同じ世代変更を改めて検出し、
+  // 再読み込み待ちにする（抑止で無視した変更を最終的に取りこぼさない）。
   it('retries a generation suppressed after an internal mutation', () => {
     vi.useFakeTimers();
     const refreshState = new ExtensionRefreshState();
@@ -243,6 +271,8 @@ describe('ExtensionFileWatcher', () => {
     }
   });
 
+  // 【補足】再読み込み中かつ抑止中にポーリングで見つけた世代変更は、その時点では反映されない。
+  // 再読み込み完了後の次のポーリングで再度検出され、再読み込み待ちになることを確認する。
   it('retries a suppressed generation after an active reload completes', () => {
     vi.useFakeTimers();
     const refreshState = new ExtensionRefreshState();
@@ -272,6 +302,7 @@ describe('ExtensionFileWatcher', () => {
     }
   });
 
+  // 【補足】最初の読み込みが失敗しても、後で初めて読めた値は「基準値」として扱い、変更とはみなさない。
   it('establishes baseline on first successful generation read and detects subsequent changes', () => {
     vi.useFakeTimers();
     mockReadFileSync.mockImplementationOnce(() => {
@@ -345,6 +376,7 @@ describe('ExtensionFileWatcher', () => {
     }
   });
 
+  // 【補足】ファイルイベントで既に検出した世代を記録しておき、直後のポーリングで同じ変更を二重に通知しない。
   it('records state-file event generations to avoid duplicate poll refreshes', () => {
     vi.useFakeTimers();
     const refreshState = createRefreshState();
@@ -370,6 +402,8 @@ describe('ExtensionFileWatcher', () => {
     }
   });
 
+  // 【補足】restartWatching() で監視を作り直しても、前回観測した世代を保持しているので、
+  // 再起動中に起きた世代変更を検出できる。
   it('preserves the observed generation across internal restarts', () => {
     const refreshState = createRefreshState();
     const watcher = new ExtensionFileWatcher(
@@ -391,6 +425,8 @@ describe('ExtensionFileWatcher', () => {
     }
   });
 
+  // 【補足】ファイル種別ごとの分類テスト。マニフェスト（qwen-extension.json）、hooks.json、
+  // 有効化設定（extension-enablement.json）は stale（ユーザーによる再読み込みが必要）。
   it('marks stale refresh needed for inventory and hook files', () => {
     const refreshState = createRefreshState();
     const watcher = new ExtensionFileWatcher(
@@ -415,6 +451,7 @@ describe('ExtensionFileWatcher', () => {
     expect(refreshState.markExtensionContentChanged).not.toHaveBeenCalled();
   });
 
+  // 【補足】ユーザーの好み設定やマーケットプレイスの情報は、実行中の拡張の動作に影響しないので無視する。
   it('does not mark preferences or marketplace metadata as stale', () => {
     const refreshState = createRefreshState();
     const watcher = new ExtensionFileWatcher(
@@ -431,6 +468,7 @@ describe('ExtensionFileWatcher', () => {
     expect(refreshState.markExtensionContentChanged).not.toHaveBeenCalled();
   });
 
+  // 【補足】コマンド・スキル・エージェント・ワークフローの中身の変更は content 扱いで自動反映する。
   it('auto-refreshes command, skill, agent, and workflow content changes', () => {
     const refreshState = createRefreshState();
     const watcher = new ExtensionFileWatcher(
@@ -449,6 +487,7 @@ describe('ExtensionFileWatcher', () => {
     expect(refreshState.markExtensionsChanged).not.toHaveBeenCalled();
   });
 
+  // 【補足】マニフェストが存在しない（拡張ごと削除された等）なら、中身の変更でも stale に格上げする。
   it('treats content events as stale when the extension manifest is gone', () => {
     mockExistsSync.mockImplementation(
       (filePath: string) =>
@@ -468,6 +507,8 @@ describe('ExtensionFileWatcher', () => {
     expect(refreshState.markExtensionContentChanged).not.toHaveBeenCalled();
   });
 
+  // 【補足】コンテキストファイル（モデルに渡す説明文書）の追加は stale。どのファイル名を対象にするかは
+  // 拡張の contextFileName 設定で決まり、未指定・空配列なら既定の QWEN.md と AGENTS.md になる。
   it.each([
     ['omitted', {}, ['QWEN.md', 'AGENTS.md']],
     ['empty array', { contextFileName: [] }, ['QWEN.md', 'AGENTS.md']],
@@ -502,6 +543,8 @@ describe('ExtensionFileWatcher', () => {
     },
   );
 
+  // 【補足】link 拡張のソース側でも同じ分類が適用される（マニフェストとコンテキストファイルは stale、
+  // commands は content）。
   it('marks refresh needed for linked source changes and context files', () => {
     const refreshState = createRefreshState();
     const watcher = new ExtensionFileWatcher(
@@ -526,6 +569,8 @@ describe('ExtensionFileWatcher', () => {
     expect(refreshState.markExtensionContentChanged).toHaveBeenCalledOnce();
   });
 
+  // 【補足】拡張の設定でフックや LSP 設定を外部ファイルとして指定した場合、そのファイル
+  // （相対パスは拡張ディレクトリ基準、絶対パスはそのまま）の変更も stale として扱う。
   it('marks refresh needed for file-backed hook and LSP config changes', () => {
     const refreshState = createRefreshState();
     const watcher = new ExtensionFileWatcher(
@@ -552,6 +597,8 @@ describe('ExtensionFileWatcher', () => {
     expect(refreshState.markExtensionContentChanged).not.toHaveBeenCalled();
   });
 
+  // 【補足】無効化された（getActiveExtensions に含まれない）link 拡張のソースは監視対象にせず、
+  // イベントが来ても無視する。
   it('does not watch inactive linked extension sources or context files', () => {
     const activeSource = path.resolve('/tmp/active-linked-extension');
     const inactiveSource = path.resolve('/tmp/inactive-linked-extension');
@@ -602,6 +649,8 @@ describe('ExtensionFileWatcher', () => {
     expect(refreshState.markExtensionContentChanged).not.toHaveBeenCalled();
   });
 
+  // 【補足】README や node_modules、.DS_Store などは無視する。chokidar に渡す ignored 関数が
+  // Windows 形式のパス（C:/...）でも .git や node_modules を除外することも確認する。
   it('ignores unrelated files', () => {
     const refreshState = createRefreshState();
     const watcher = new ExtensionFileWatcher(
@@ -628,6 +677,8 @@ describe('ExtensionFileWatcher', () => {
     ).toBe(true);
   });
 
+  // 【補足】拡張ディレクトリがまだ無い場合は、親ディレクトリ（~/.qwen）を depth: 0 で監視し、
+  // ディレクトリが作られるのを待つ（state.json の監視は別インスタンス）。
   it('bootstraps on the parent when the extensions directory does not exist', () => {
     mockExistsSync.mockReturnValue(false);
     const refreshState = createRefreshState();
@@ -653,6 +704,8 @@ describe('ExtensionFileWatcher', () => {
     );
   });
 
+  // 【補足】拡張マネージャーの変更（インストール等）が終わったら、監視対象が変わりうるので
+  // 監視を作り直す（古いインスタンスを close し、新しく watch する）。
   it('restarts watching after extension manager mutations settle', () => {
     const refreshState = createRefreshState();
     let mutationListener:
@@ -702,6 +755,7 @@ describe('ExtensionFileWatcher', () => {
     expect(mockWatchers[0].instance.close).toHaveBeenCalledOnce();
   });
 
+  // 【補足】作り直す前の古い監視インスタンスから遅れて届いたイベントは無視する。
   it('ignores buffered events from stopped watchers', () => {
     const refreshState = createRefreshState();
     const watcher = new ExtensionFileWatcher(
@@ -718,6 +772,7 @@ describe('ExtensionFileWatcher', () => {
     expect(refreshState.markExtensionsChanged).not.toHaveBeenCalled();
   });
 
+  // 【補足】複数の変更操作が重なっても、id で start と end を対応付け、それぞれの抑止を 1 回ずつ終了する。
   it('pairs overlapping extension manager mutations by id', () => {
     const refreshState = createRefreshState();
     let mutationListener:
@@ -771,6 +826,8 @@ describe('ExtensionFileWatcher', () => {
     expect(endSuppressions.get(2)).toHaveBeenCalledOnce();
   });
 
+  // 【補足】変更操作の途中で監視を止めた場合も、開始済みの抑止を終了させる（抑止が残りっぱなしになると
+  // 以降の通知がすべて無視されてしまうため）。
   it('ends pending mutation suppressions when watching stops', () => {
     const refreshState = createRefreshState();
     const endSuppression = vi.fn();

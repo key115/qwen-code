@@ -19,6 +19,16 @@ use crate::window_change_detector::WindowChangeDetector;
 
 use super::ToolState;
 
+// 【補足】このファイルの役割: macOS 向け CUA ドライバーの `scroll` ツール。
+// AI エージェントの「この要素/座標/画面をスクロールして」という依頼を、状況に応じて次の経路で実行する。
+//   1. scope=desktop（pid/window_id なし）→ デスクトップ座標でホイールイベント（HID 経路）を送る。
+//   2. Electron アプリをバックグラウンドで操作 → electron_reveal_scroll()（AX でコンテンツを表示させる）。
+//   3. ネイティブの AXTextArea で上下方向 → scroll_native_text_area()（スクロールバーのボタンを AXPress）。
+//   4. 要素または x,y の指定あり → 対象位置でマウスホイールの CGEvent を合成する。
+//   5. 対象指定なし → PageUp/PageDown や矢印キーを送る（フォーカス中の領域だけが動く）。
+// tools/mod.rs のツール登録処理で ScrollTool::new() として registry に登録される。
+// 関連: input/mouse.rs（ホイール送信）、ax/reveal_scroll.rs（Electron 用）、focus_guard.rs（フォーカス奪取の抑制）。
+
 /// Per-notch pixel step for the wheel path. `page` rolls a screenful-ish chunk,
 /// `line` a few text lines — tuned to feel like a real wheel notch. Runtime
 /// tuning deferred (host is screen-recording); centralized here for one-line edits.
@@ -41,6 +51,9 @@ struct WheelTarget {
     wid: Option<u32>,
 }
 
+// 【補足】「判定（gate）が Ok のときだけ action を実行する」小さなヘルパー。
+// `gate?` は Err ならその場で呼び出し元へ Err を返す Rust の `?` 演算子（Java の例外伝播に近い）。
+// 判定拒否時に AXScrollToVisible が実行されないことを tests モジュールで検証するため関数として切り出している。
 fn after_exact_target_gate<T>(
     gate: Result<(), ToolResult>,
     action: impl FnOnce() -> T,
@@ -59,6 +72,8 @@ impl ScrollTool {
     }
 }
 
+// 【補足】ツール定義（LLM に見せる名前・説明・JSON Schema）を一度だけ生成してキャッシュする。
+// description は LLM がどの経路（ホイール/キー操作）を選ぶか判断する材料になるため長めに書かれている。
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn def() -> &'static ToolDef {
@@ -135,6 +150,9 @@ impl Tool for ScrollTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        // 【補足】経路 1: デスクトップ全体のスクリーンショット座標でスクロールする場合。
+        // ScrollInput（cua_driver_contract の型付き入力）に変換してから、方向を変位の符号に変換し、
+        // 特定アプリを経由せずデスクトップ座標でホイールイベントを送る。
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
             && args.get("window_id").is_none()
@@ -189,6 +207,8 @@ impl Tool for ScrollTool {
         // 明示的に選ぶ最後の手段であり、この設定が効くのはピクセル単位のホイール経路だけである。
         // キー操作の経路はバックグラウンドでの使用を前提とし、この設定の影響を受けない。
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
+        // 【補足】Electron アプリ（VS Code、Slack 等）はバックグラウンドのホイールイベントを
+        // 取りこぼすため、foreground 指定でない限り専用の AX 経路（electron_reveal_scroll）に回す。
         let electron_background =
             !delivery_mode.is_foreground() && crate::browser::ElectronJs::is_electron(pid);
         let direction = match args.require_str("direction") {
@@ -260,6 +280,9 @@ impl Tool for ScrollTool {
             return electron_reveal_scroll(&self.state, pid, window_id, pre_focus_guard, &args)
                 .await;
         }
+        // 【補足】PID 単位の排他ロック（lease）。最初に必要になった経路で取得し、以降は
+        // gate_again() で操作種別ごとに再判定するだけにして、同じロックを使い回す。
+        // 先頭の `_` は未使用警告を抑える慣習だが、ここでは実際に読み書きしている。
         let mut _mutation_lease: Option<super::BackgroundMutationLease> = None;
 
         // AppKit exposes vertical scroll-bar buttons beneath the text area's
@@ -296,6 +319,9 @@ impl Tool for ScrollTool {
                         }
                     }
                 }
+                // 【補足】経路 3: scroll_native_text_area() はブロッキングの AX 呼び出しなので
+                // spawn_blocking で実行する。戻り値 (delivered, fronted) は「スクロールできたか」と
+                // 「前面化したか」。delivered=false（AXTextArea でない等）なら後続のホイール経路へ進む。
                 let native_element_guard = element_cache.get_element_retained(pid, wid, index);
                 let direction_for_ax = direction.clone();
                 let by_for_ax = by.clone();
@@ -671,6 +697,10 @@ impl Tool for ScrollTool {
             };
         }
 
+        // ── Keystroke path ──（【補足】経路 5: 対象指定なし）
+        // 【補足】by と direction から送るキー名を決める。`パターン | パターン if 条件` の
+        // ガード（if）は `|` で並べた両方のパターンに掛かる。by=page なら PageDown/PageUp、
+        // それ以外は矢印キー。左右は by に関係なく矢印キー。
         let key = match (by.as_str(), direction.as_str()) {
             ("page", "down") | (_, "down") if by == "page" => "pagedown",
             ("page", "up") | (_, "up") if by == "page" => "pageup",
@@ -773,6 +803,8 @@ impl Tool for ScrollTool {
     }
 }
 
+// 【補足】Electron 用経路でバックグラウンドのスクロールを実行できないときの共通エラー。
+// structured の sent=false で「何も送っていない（再試行しても二重送信にならない）」ことを示す。
 fn reveal_unavailable(reason: &str) -> ToolResult {
     ToolResult::error(format!("Background native scroll refused: {reason}")).with_structured(
         serde_json::json!({
@@ -781,6 +813,13 @@ fn reveal_unavailable(reason: &str) -> ToolResult {
     )
 }
 
+// 【補足】Electron アプリをバックグラウンドのままスクロールする経路。手順:
+//   1. 対象ウィンドウの境界を取得（取れなければ拒否）。
+//   2. 要素指定がなければ x,y（なければウィンドウ中心）を画面座標に変換して基準点にする。
+//   3. by/amount からおおよその移動距離（ピクセル）を計算する。
+//   4. reveal_scroll::prepare() で「現在表示範囲の外にあるコンテンツ」を探し、AX で表示させる対象を選ぶ。
+//   5. 送信直前に exact-target 判定（decide_background_input）をやり直し、許可されたら dispatch する。
+// 結果はホイール 1 回分ではなく「表示要求 1 回」なので、効果は未検証として返す。
 async fn electron_reveal_scroll(
     state: &ToolState,
     pid: i32,
@@ -900,6 +939,14 @@ async fn electron_reveal_scroll(
     }
 }
 
+// 【補足】ネイティブ AppKit のテキスト領域（AXTextArea）を、親の AXScrollArea 配下にある
+// スクロールバーのボタン（AXButton）を押すことでスクロールする。手順:
+//   1. 要素が AXTextArea で、親が AXScrollArea であることを確認（違えば false を返し他経路へ）。
+//   2. 子孫を最大深さ 4 まで探索し、ボタンを最大 4 個集める。
+//   3. 【推測】ボタンの並びは [行下, 行上, ページ下, ページ上] を想定し、by=page かつ 4 個あれば
+//      後半 2 個を使う。up なら +1 した位置のボタンを選ぶ。
+//   4. amount 回 AXPress する（失敗したら中断）。
+// CFRelease は Core Foundation オブジェクトの参照カウントを手動で減らす処理（Rust の所有権管理外のため）。
 unsafe fn scroll_native_text_area(
     element: AXUIElementRef,
     direction: &str,
@@ -946,6 +993,9 @@ unsafe fn scroll_native_text_area(
     delivered
 }
 
+// 【補足】AX ツリーを再帰的にたどって AXButton を集める。集めたボタンは呼び出し側で
+// CFRelease するため保持し、それ以外の子要素はここで解放する。深さと個数に上限を設け、
+// 大きなツリーでの探索コストを抑えている。
 unsafe fn collect_ax_buttons(
     element: AXUIElementRef,
     depth: usize,
@@ -975,6 +1025,10 @@ mod tests {
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    // 【補足】要素が対象ウィンドウ外（OutsideTargetWindow）にある事実を与えると判定が拒否になり、
+    // after_exact_target_gate() が action（本番では AXScrollToVisible）を実行しないことを検証する。
+    // AtomicBool で「action が呼ばれたか」を記録するのがモックの役割。拒否されたのに AX の状態変更が
+    // 走ると、別ウィンドウの内容を勝手にスクロールしてしまうため、この保証が重要。
     #[test]
     fn exact_target_refusal_prevents_ax_reveal() {
         let action_ran = AtomicBool::new(false);

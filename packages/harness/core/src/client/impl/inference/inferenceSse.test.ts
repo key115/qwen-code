@@ -296,6 +296,9 @@ describe('streamInferenceSse via CustomClientImpl', () => {
     expect(received[0].headers['authorization']).toBeUndefined();
   });
 
+  // 【補足】テスト名の意味:「2xx 以外なら ClientError を投げ、ステータスコードと応答本文の全文を持たせる」。
+  // 上位のリトライ判定やエラー表示が statusCode / responseBody を使うため、それらが欠けないことを確認する。
+  // `.catch((e) => e)` は reject された値を戻り値として受け取り、後で型や中身を検証するための書き方。
   it('非 2xx 抛 ClientError，携带状态码与完整响应体', async () => {
     reply = (res) => {
       res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -319,6 +322,7 @@ describe('streamInferenceSse via CustomClientImpl', () => {
     expect((error as Error).message).toContain('HTTP 401');
   });
 
+  // 【補足】テスト名の意味:「SSE フレームが JSON でなければ ClientError を投げる」（操作名入りのメッセージ）。
   it('SSE 帧不是 JSON 时抛 ClientError', async () => {
     reply = sse('not json');
 
@@ -333,6 +337,7 @@ describe('streamInferenceSse via CustomClientImpl', () => {
     ).rejects.toThrow('inference.responses.stream: invalid SSE event');
   });
 
+  // 【補足】テスト名の意味:「signal が既に中断済みならリクエストを送らない」。サーバーに 1 件も届かないことで確認する。
   it('signal 已中止时不发请求', async () => {
     const controller = new AbortController();
     controller.abort();
@@ -348,11 +353,15 @@ describe('streamInferenceSse via CustomClientImpl', () => {
     expect(received).toHaveLength(0);
   });
 
+  // 【補足】テスト名の意味:「ストリーミング中に中断するとイテレーションを終えて例外を投げる」。
+  // ユーザーが Esc 等で生成を止めたときに、届かない続きを待ち続けず即座に抜けられることの確認。
+  // 1 件目のイベントを受け取った時点で abort() し、それ以上イベントが来ずにエラーで終わることを見る。
   it('流式过程中中止会结束迭代并抛错', async () => {
     reply = (res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write('data: {"id":"a"}\n\n');
       // 保持连接不结束，等待客户端中止。
+      // 接続を終わらせずに保ち、クライアント側の中断を待つ。
     };
     const controller = new AbortController();
     const stream = client(`${origin}/v1`).api.inference.chatCompletions.stream(
@@ -372,6 +381,8 @@ describe('streamInferenceSse via CustomClientImpl', () => {
     expect(error).toBeDefined();
   });
 
+  // 【補足】ストリームのアイドルタイムアウト（イベントが一定時間届かなければ打ち切る）を 50ms に設定したストリームを作る。
+  // 応答が途中で止まったまま接続だけ生きている「ハング」状態から抜け出すための仕組み。
   const idleLimitedStream = () =>
     client(`${origin}/v1`, 'bearer', OPENAI_CHAT_COMPLETIONS, {
       streamIdleTimeoutMs: 50,
@@ -381,11 +392,14 @@ describe('streamInferenceSse via CustomClientImpl', () => {
       stream: true,
     });
 
+  // 【補足】テスト名の意味:「設定したストリームのアイドルタイムアウトは、最初のイベントの後から有効になる」。
+  // 1 件受け取った後に沈黙すると 'idle timeout' を含むエラーで終わる。
   it('配置的流空闲超时在首个事件之后生效', async () => {
     reply = (res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write('data: {"id":"a"}\n\n');
       // 首个事件之后保持静默，等待客户端按空闲超时结束。
+      // 最初のイベントの後は沈黙を続け、クライアントがアイドルタイムアウトで終了するのを待つ。
     };
 
     const events: unknown[] = [];
@@ -397,6 +411,9 @@ describe('streamInferenceSse via CustomClientImpl', () => {
     expect((error as Error).message).toContain('idle timeout');
   });
 
+  // 【補足】テスト名の意味:「最初のイベントより前の沈黙やハートビート（`: keep-alive` というコメント行）では
+  // アイドルタイムアウトは発動しない」。モデルが考え中で最初のトークンまで時間がかかる場合（150ms > 50ms）でも
+  // 誤って打ち切らないことの確認。
   it('首个事件之前的静默和心跳不触发流空闲超时', async () => {
     reply = (res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });

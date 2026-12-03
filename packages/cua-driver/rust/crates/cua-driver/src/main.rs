@@ -31,6 +31,18 @@
 //! ソケットループはバックグラウンドで動かす。MCP と CLI の
 //! クライアントプロセスはプラットフォームのツールレジストリを初期化しない。
 
+// 【補足】このファイルの役割: `qwen-cua-driver` バイナリのエントリーポイント（Java の main クラスに相当）。
+// cua-driver は、AI エージェントが PC の画面を見てマウス・キーボードを操作する（CUA: Computer Use Agent）
+// ためのドライバーで、MCP サーバーとして AI クライアントから使われる。main() の処理順:
+//   1. ログ初期化 → 特殊な起動モードの判定（プライベートワーカー `__private-worker`、テレメトリ送信用の
+//      裏方ワーカー、macOS の権限ヘルパーなど）。該当すればそれを実行して終了する
+//   2. maybe_wrap_finite_command: 短時間で終わる CLI コマンドを子プロセスで実行し、終了結果を記録
+//   3. cli::parse_command() で引数を解析し、サブコマンド（serve / mcp / call / doctor / update など）に振り分け
+// main() は macOS 用と非 macOS 用の 2 つがあり、`#[cfg(target_os = "macos")]`（条件付きコンパイル。
+// C の #ifdef に相当）でどちらか一方だけがビルドされる。macOS 版は AppKit（GUI）をメインスレッドで
+// 動かす必要があるため、デーモン処理を別スレッドに逃がす構成になっている。
+// 下の `mod xxx;` は同じディレクトリの xxx.rs をモジュールとして取り込む宣言（Java の package 内クラスに近い）。
+
 mod autostart;
 mod bundle;
 mod check_update_tool;
@@ -50,6 +62,8 @@ mod version_check;
 
 use std::sync::Arc;
 
+// 【補足】ログ出力の初期化。標準エラーに出力し（標準出力は MCP の JSON-RPC 通信に使うため汚せない）、
+// 環境変数 CUA_LOG でレベルを指定できる（既定は WARN 以上）。テレメトリ用の stdio 監視も登録する。
 fn init_logging() {
     use tracing_subscriber::EnvFilter;
     tracing_subscriber::fmt()
@@ -59,6 +73,14 @@ fn init_logging() {
     telemetry::register_stdio_observer();
 }
 
+// 【補足】起動時の権限モード関連の CLI フラグを、環境変数に変換して設定する。
+// 権限判定の本体（cua_driver_core::authorization）は環境変数を読むため、CLI 経由でも環境変数経由でも
+// 同じ経路で判定できるようにしている。手順:
+//   1. --permission-mode があればそれを、無く --dangerously-bypass-approvals があれば "unrestricted" を設定
+//   2. 危険フラグ・ケイパビリティマニフェスト（許可する機能の一覧ファイル）とその承認を環境変数に設定
+//   3. 最終的なモードを読み直し、--grant（起動時の個別許可）は standard モードでしか使えないことを検証
+//   4. 起動時の認可設定全体を検証し、unrestricted モードなら標準エラーに強い警告を表示
+// 呼び出し元: main() の Serve 分岐と Mcp 分岐（直接ランタイムを使う場合）。
 fn configure_startup_permission_mode(
     permission_mode: Option<&str>,
     dangerously_bypass_approvals: bool,
@@ -75,6 +97,9 @@ fn configure_startup_permission_mode(
         // the user's explicit launch-time risk acknowledgement. Embedded and
         // environment-driven launchers retain the two-part mode + acceptance
         // contract because they do not pass through this CLI normalization.
+        // 危険そうな名前のこの CLI フラグは、無制限モードの選択と、利用者が起動時に
+        // リスクを明示的に承諾したことの両方を兼ねる。埋め込みや環境変数で起動する側は
+        // この CLI の正規化を通らないため、「モード指定」と「承諾」の 2 段階の取り決めを維持する。
         std::env::set_var(
             cua_driver_core::authorization::PERMISSION_MODE_ENV,
             "unrestricted",
@@ -120,6 +145,11 @@ fn configure_startup_permission_mode(
 /// 実行後に終了するコマンドは子プロセスで動かし、検証失敗や従来の `process::exit` 経路を
 /// 含むすべての終了結果を親が観測できるようにする。子の終了後、配信は出力しない独立の
 /// ワーカーに委譲するため、フォアグラウンドのコマンドにネットワークの待ち時間は加わらない。
+// 【補足】具体的な流れ（テレメトリ有効時のみ）:
+//   1. 親プロセスが自分自身を同じ引数 + 「ラップ済み子」の目印の環境変数付きで子プロセスとして起動
+//   2. 子は通常どおりコマンドを実行（目印があるので再度ラップはしない）
+//   3. 親は子の終了コードと所要時間を取得し、送信用ワーカーを切り離して起動してから同じ終了コードで exit
+// 長時間動く serve / mcp などは対象外（cli::finite_command_name_from_argv が None を返す）。
 fn maybe_wrap_finite_command() {
     if telemetry::is_wrapped_cli_child() {
         return;
@@ -159,6 +189,7 @@ fn maybe_wrap_finite_command() {
     std::process::exit(exit_code);
 }
 
+// 【補足】`telemetry` サブコマンド（有効化・無効化・状態表示・ID リセット・送信内容の確認など）の処理。
 fn run_telemetry_command(command: cli::TelemetryCommand) {
     match command {
         cli::TelemetryCommand::InstallEvent => telemetry::capture_install(),
@@ -204,6 +235,9 @@ fn run_telemetry_command(command: cli::TelemetryCommand) {
     }
 }
 
+// 【補足】`cursor-theme` サブコマンド。実処理は同じディレクトリにある別バイナリ（サイドカー）
+// `cua-cursor-theme` に引数をそのまま渡して実行し、その終了コードで終了する。
+// 戻り値型 `!` は「決して戻らない」（必ず exit する）ことを表す Rust の型。
 fn run_cursor_theme_command(args: &[String]) -> ! {
     let executable = match std::env::current_exe() {
         Ok(path) => path,
@@ -243,6 +277,9 @@ fn run_cursor_theme_command(args: &[String]) -> ! {
 ///
 /// CLI またはデーモンホスト向けに、SDK が所有する標準のランタイムを構築する。
 /// 内部ソケットと MCP の各層は後続の処理でこのオブジェクトを使用する。
+// 【補足】引数: cursor = エージェントカーソル表示の設定、compatibility_mode = Claude Code の
+// computer-use 互換モード、host_owns_permission_ux = 権限ダイアログの UX をホスト側が担うか。
+// check_update ツール（更新確認）もここでホスト固有ツールとして登録する。
 fn build_driver(
     cursor: cursor_overlay::CursorConfig,
     compatibility_mode: bool,
@@ -260,6 +297,7 @@ fn build_driver(
     })
 }
 
+// 【補足】テスト用: カーソル表示を無効にしたドライバー（mcp_http.rs などのテストから使う）。
 #[cfg(test)]
 fn build_driver_without_cursor() -> Arc<cua_driver_sdk::CuaDriver> {
     build_driver(
@@ -300,12 +338,18 @@ fn inspect_tools_without_runtime() -> serde_json::Value {
     })
 }
 
+// 【補足】テスト用のグローバルロック。コアのセッション状態はプロセス全体で共有されるため、
+// ドライバーを生成するテスト同士を直列化して干渉を防ぐ。OnceLock は初回アクセス時に一度だけ
+// 初期化される（Java の遅延初期化シングルトンに相当）。
 #[cfg(test)]
 fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+// 【補足】デーモンを介さず、この MCP プロセス自身がドライバーランタイムを持って stdio で MCP を処理する
+// （proxy::run_direct）。macOS でネイティブ UI の処理が必要な場合は、AppKit のメインループを
+// メインスレッドで回し、MCP 処理は "cua-mcp" スレッドで行う。
 fn run_mcp_direct(compatibility_mode: bool) -> anyhow::Result<()> {
     // Validate immutable process policy before platform initialization. The
     // adapter repeats this check before reading stdin as defense in depth.
@@ -344,6 +388,12 @@ fn mcp_uses_direct_runtime(socket: Option<&str>, direct: bool) -> anyhow::Result
     )
 }
 
+// 【補足】`mcp` サブコマンドがランタイムを自分で持つ（true）か、デーモンへのプロキシになる（false）かの判定:
+//   - --direct と --socket の同時指定 → エラー
+//   - --direct → true
+//   - 埋め込みモードで --socket なし → エラー（ホストが用意した専用エンドポイントを必須にする）
+//   - macOS → false（TCC 権限をデーモン = アプリとして起動したプロセスに紐づけるため）
+//   - Linux / Windows → --socket が無ければ true、あればそのサービスへのプロキシ
 fn mcp_uses_direct_runtime_for(
     embedded: bool,
     socket: Option<&str>,
@@ -368,6 +418,8 @@ fn mcp_uses_direct_runtime_for(
     }
 }
 
+// 【補足】mcp_uses_direct_runtime_for の判定表をプラットフォーム・モード別に確認するテスト群。
+// 埋め込みモードで接続先が無い場合に安全側（エラー）に倒れること、macOS ではサービス境界を保つことなどを検証する。
 #[cfg(test)]
 mod mcp_runtime_selection_tests {
     use super::mcp_uses_direct_runtime_for;
@@ -405,6 +457,9 @@ mod mcp_runtime_selection_tests {
 // ── macOS entry-point ─────────────────────────────────────────────────────
 // macOS のエントリーポイント。
 
+// 【補足】macOS 版 main。プライベートワーカーとして起動された場合は、画面へのアクセスがあれば
+// カーソルオーバーレイと PiP（ピクチャーインピクチャーのプレビュー）を初期化し、ワーカー処理を別スレッドで
+// 実行する。初期化成功が通知されたらメインスレッドで AppKit のイベントループを回す（GUI はメインスレッド必須）。
 #[cfg(target_os = "macos")]
 fn main() {
     init_logging();
@@ -846,6 +901,9 @@ fn main() {
 // ── Non-macOS entry-point ─────────────────────────────────────────────────
 // macOS 以外のエントリーポイント。
 
+// 【補足】Windows / Linux 版 main。macOS 版と同じくワーカー判定 → ラップ → サブコマンド振り分けの順だが、
+// AppKit が無いので Serve でもメインスレッドの制約は無い。`anyhow::Result` を返すので、
+// `?` で伝播したエラーはプロセスの終了コード 1 とエラーメッセージになる。
 #[cfg(not(target_os = "macos"))]
 fn main() -> anyhow::Result<()> {
     #[cfg(windows)]

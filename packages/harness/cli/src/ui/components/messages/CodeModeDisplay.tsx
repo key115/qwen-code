@@ -23,6 +23,14 @@ import type { IndividualToolCallDisplay } from '../../types.js';
 import { useI18nService } from '../../i18n/index.js';
 import { sanitizeForDisplay } from '../../utils/textUtils.js';
 
+// 【補足】このファイルの役割: Code Mode スクリプトの中身（子ツール呼び出しの一覧、ツール検索の候補、
+// スクリプトの出力/エラー要約）を描画する CodeModeDisplayView を提供する。
+// 【補足】Code Mode とは: モデルがツールを 1 つずつ呼ぶ代わりに、JavaScript の非同期関数本体を書いて送り、
+// そのスクリプトの中から複数のツールをまとめて呼び出す実行方式（core: packages/harness/core/src/tools/code-mode.ts）。
+// スクリプトは長時間かかることがあるため、一定時間で「途中経過（yield）」を返し、モデルは wait ツールで
+// cell_id を指定して続きをポーリングする。CodeModeDisplay（core の tools.ts）がその進捗・結果の表示用データ。
+// 呼び出し元: CodeModeToolMessage.tsx（ツール行の本体部分）と ToolResultDisplay.tsx（結果表示が CodeModeDisplay の場合）。
+
 interface CodeModeDisplayViewProps {
   display: CodeModeDisplay;
   terminalWidth: number;
@@ -38,6 +46,10 @@ const isFailed = (status: CoreToolCallStatus) =>
 // 非表示の行数を示すラベルも、maxLines のうち 1 行を使う。
 const COLLAPSED_OUTPUT_LINES = TOOL_OUTPUT_COMPACT_MAX_LINES + 1;
 
+// 【補足】Code Mode の子呼び出し 1 件を、通常のツール呼び出し表示用の形（IndividualToolCallDisplay）に変換する。
+// こうすることで、子呼び出しも通常ツールと同じ DenseToolMessage（1 行の簡易表示）で描画できる。
+// 説明文には「引数が省略された」「注意書き」を括弧書きで追記する。
+// live=false（すでに確定した過去の表示）なら実行中のアニメーションを止めるため状態を Scheduled に置き換える。
 function projectChild(
   child: CodeModeChildDisplay,
   live: boolean,
@@ -77,6 +89,9 @@ export const CodeModeDisplayView: React.FC<CodeModeDisplayViewProps> = ({
   live = false,
 }) => {
   const { get: t } = useI18nService();
+  // 【補足】スクリプト自体が失敗したか全展開モードなら、出力要約を行数制限なしで表示する。
+  // ツール検索の候補一覧は全展開モードのときだけ表示する。
+  // t() は i18n（多言語化）のメッセージキーを現在の言語の文言に変換する関数。
   const scriptFailed =
     display.status !== undefined && isFailedScriptStatus(display.status);
   const outputExpanded = scriptFailed || foldLevel === FoldLevel.FullyExpanded;

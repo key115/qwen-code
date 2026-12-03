@@ -17,6 +17,19 @@ import {
   updateUserSkillSettingLists,
 } from './skill-settings.js';
 
+// 【補足】このファイルの役割: スキル（エージェントが使う手順書・機能パッケージ）の有効/無効設定を扱う
+// skill-settings.ts の単体テスト。設定は skills.disabled / skills.defaultDisabled / skills.enabled の 3 つのリストで表す:
+//   - disabled: 強制的な無効化（hard）。enabled に書いても解除できない
+//   - defaultDisabled: 既定で無効（default）。enabled に同じ名前を書けば有効にできる（opt-in）
+//   - enabled: 明示的な有効化
+// スキル名は大文字小文字・前後空白を無視して比較する。拡張機能（extension）由来のスキルは 'rust:pdf' のような
+// 接頭辞付きのレジストリ名（name）と、接頭辞の無い定義時の名前（authoredName: 'pdf'）の 2 つの表記を持ち、
+// 古い設定は後者で書かれている場合があるため、両方を考慮する必要がある。
+// 呼び出し元: ui/components/skills/SkillsManagerDialog.tsx（スキルのピッカー画面）、serve/workspace-skills-status.ts など。
+
+// 【補足】LoadedSettings の簡易スタブ。merged（全スコープをマージ済みの skills 設定）と、スコープごとの
+// skills 設定（forScope の戻り値）を個別に指定できる。どのスコープが制限の原因かを判定するテストで使う。
+// `as never` は戻り値の型チェックを事実上無効にしてどの型にも代入できるようにするテスト用の手法。
 function fakeSettings({
   merged,
   system = {},
@@ -47,6 +60,9 @@ function fakeSettings({
   } as never;
 }
 
+// 【補足】ユーザースコープのリスト更新。指定した 1 つの名前（大文字小文字違いを含む）だけを目的のリストへ移し、
+// 接頭辞無しの 'pdf' や別拡張の 'go:pdf' など、似ているが別のエントリには触れないことを確認する。
+// 入力の lists 自体は変更せず新しいオブジェクトを返す（イミュータブル）ことも確認している。
 describe('updateUserSkillSettingLists', () => {
   it.each([
     [{ state: 'enabled' }, 'enabled'],
@@ -104,6 +120,9 @@ describe('updateUserSkillSettingLists', () => {
   });
 });
 
+// 【補足】マージ済み設定から「最終的にどのスキルが無効か（disabledNames）」「なぜ無効か（disablements: hard/default と
+// どのスコープでロックされているか）」を解決する。hard の無効化が opt-in より常に優先されること、
+// 不正な値（文字列 'all' や null、数値）を無視して落ちないことを検証する。
 describe('resolveSkillSettings', () => {
   it('makes Browser Use and Computer Use available by default', () => {
     const result = resolveSkillSettings(fakeSettings({ merged: {} }));
@@ -187,6 +206,8 @@ describe('resolveSkillSettings', () => {
   });
 });
 
+// 【補足】ワークスペーススコープのリスト更新（ピッカーでのトグル 1 回分）。enabled=true なら disabled から除いて
+// enabled に追加、false なら逆。関係の無いエントリと既存の並び順は保ち、同じスキルの重複・表記揺れは正規化する。
 describe('updateWorkspaceSkillSettingLists', () => {
   it('persists a canonical opt-in for a default-disabled skill', () => {
     expect(
@@ -232,6 +253,9 @@ describe('updateWorkspaceSkillSettingLists', () => {
   });
 });
 
+// 【補足】ピッカーで複数のトグルをまとめて保存するときの計算。toggles には読み込み済みスキルの変更前後
+// （wasEnabled / isEnabled）が入る。現在読み込まれていないスキルのエントリ（orphan）は消さずに残し、
+// 変更有無（disabledChanged / enabledChanged）を返して、不要なファイル書き込みを避けられるようにする。
 describe('computeWorkspaceSkillListUpdates', () => {
   it('preserves orphaned workspace disables the picker does not manage', () => {
     // 'orphan' is not a loaded skill (different branch, uninstalled extension,
@@ -340,6 +364,9 @@ describe('computeWorkspaceSkillListUpdates', () => {
   });
 });
 
+// 【補足】あるスキルの無効化理由を、レジストリ名（'rust:pdf'）と定義時の名前（'pdf'）の両方で検索する。
+// 両方にある場合の優先順位: hard を default より優先し、hard 同士ならロック元スコープ（lockedScope）を持つ方を優先する。
+// これにより画面に「どのスコープのどの設定を編集すれば解除できるか」を正しく表示できる。
 describe('lookupSkillDisablement', () => {
   const hard: SkillDisablement = { reason: 'hard', lockedScope: 'user' };
   const byAuthored = new Map<string, SkillDisablement>([['pdf', hard]]);
@@ -436,6 +463,11 @@ describe('lookupSkillDisablement', () => {
   });
 });
 
+// 【補足】ワークスペースのトグルで変更できない（ロックされた）スキルを判定する。blockIn は構造化された理由
+// （reason / list / entry / scope）を、lockedIn は画面表示用のラベル文字列を返す。null ならロックされていない。
+// 例: ワークスペースに接頭辞無しの 'pdf' がある場合、'demo:pdf' をトグルで有効化しても 'pdf' の無効化が残って
+// 効かないため、ロックとして扱う。完全に同じ表記のエントリならトグルで取り除けるのでロックしない。
+// 未信頼ワークスペースの設定はマージ時に除かれるため、ロックの原因にもしない。
 describe('buildHigherDisabled', () => {
   const prefixed = { name: 'demo:pdf', authoredName: 'pdf' };
 
@@ -526,6 +558,8 @@ describe('buildHigherDisabled', () => {
   });
 });
 
+// 【補足】API などから名前だけでトグル要求が来た場合のロック判定。修飾名（'demo:pdf'）なら定義時の名前も
+// 調べるが、修飾無しの名前（'pdf'）では 'demo:pdf' の制限を引き継がない。
 describe('skillToggleBlockForName', () => {
   it('uses the resolved authored spelling for a qualified request name', () => {
     expect(

@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: QueryTurn（core/query-turn.ts、1 回の query() ＝ 1 ターンのフック窓口）の単体テスト。
+// 検証する主な性質:
+//   - ステップ番号（index）は「ストリームを実際に消費した順」に採番されること
+//   - 親エージェントとサブエージェントでステップ番号・クレジット集計が混ざらないこと
+//   - クレジット（課金単位）集計が中断・外側フックの失敗に対して頑健であること
+//   - turn.complete フックが 1 回だけ、正しい終了理由・最終回答・使用量で発火すること
+// 本番では event-bus/query/query-stream.ts の createQueryStream() が QueryTurn を生成し、
+// TaskRunStatsAccumulator（core/task-run-stats.ts）の turnHookModule を一緒に登録する。テストも同じ構成を再現する。
 import { describe, expect, it, vi } from 'vitest';
 import type { ModelRequestRunnerEvent } from '../model-request/types.js';
 import { cloneUsage } from '../protocol/provider/empty-usage.js';
@@ -20,6 +28,8 @@ import { QueryTurn } from './query-turn.js';
 import { TaskRunStatsAccumulator } from './task-run-stats.js';
 
 
+// 【補足】モデルから流れてくるストリーミングイベントの見本（テキスト差分 1 件）。
+// 「ステップのストリームがイベントを加工せず中継するか」を toBe（同一参照）で確かめるために使う。
 const event: ModelRequestRunnerEvent = {
   type: 'stream_event',
   event: {
@@ -29,6 +39,8 @@ const event: ModelRequestRunnerEvent = {
   },
 };
 const stepInput = { model: 'model', messageCount: 1 };
+// 【補足】ステップの最終結果（TurnStepResult）を作るヘルパー。usage に credits などを部分指定できる。
+// Partial<T> は T の全フィールドを省略可能にした型（Java にはない、型レベルの変換）。
 function summary(
   input: TurnStepInput,
   usage: Partial<NonNullableUsage> = {},
@@ -42,6 +54,9 @@ function summary(
     usage: { ...cloneUsage(), ...usage, model: input.model },
   };
 }
+// 【補足】テスト用の QueryTurn を作るヘルパー。本番と同様に TaskRunStatsAccumulator の統計モジュールを
+// 末尾（＝最も内側でモデル呼び出しに近い位置）に登録する。
+// Object.assign で turn に controller（中断用）と stats（集計結果）をくっつけて返し、テストから参照しやすくしている。
 function createTurn(
   modules: readonly TurnHookModule[] = [],
   isSubagent = false,
@@ -58,6 +73,8 @@ function createTurn(
   });
   return Object.assign(turn, { controller, stats });
 }
+// 【補足】1 ステップを最後まで実行するヘルパー。イベント 1 件を受け取り（中継されたか確認）、
+// 2 回目の next() でジェネレーターが完了（done=true）して TurnStepResult が返ることを確認する。
 async function execute(turn: QueryTurn, usage: Partial<NonNullableUsage> = {}) {
   const stream = turn.step(stepInput, async function* (input) {
     yield event;
@@ -70,6 +87,10 @@ async function execute(turn: QueryTurn, usage: Partial<NonNullableUsage> = {}) {
 }
 
 describe('QueryTurn', () => {
+  // 【補足】step() は呼んだ時点では何も実行しない（非同期ジェネレーターは next() されるまで本体が動かない）。
+  // そのため「先に消費された方が index 0」になることを確認する。ここでは second を先に消費するので
+  // second が index 0、first（effort: 'high' 付き）が index 1 になる。
+  // また、フックには turnId とターンの中断シグナル（AbortSignal）が渡されることも確かめる。
   it('allocates step indexes on consumption and supplies the turn identity and signal', async () => {
     const steps: Array<{ input: TurnStepInput; signal: AbortSignal }> = [];
     const turn = createTurn([
@@ -108,6 +129,9 @@ describe('QueryTurn', () => {
     expect(turn.stats.statisticsSnapshot().totalCredits).toBe(2);
   });
 
+  // 【補足】親エージェントとサブエージェント（子）が同じセッションで並行に動いても、
+  // ステップ番号・クレジットがそれぞれの QueryTurn に閉じていることを確認する。
+  // next() を交互に呼んでストリームを入り混ぜ（interleave）、親 2 回・子 1 回のステップ記録を検証する。
   it('keeps parent and child steps and credits isolated while streams interleave', async () => {
     const steps: Array<{ turnId: string; index: number; agentId?: string }> =
       [];
@@ -163,6 +187,12 @@ describe('QueryTurn', () => {
     expect(child.stats.statisticsSnapshot().totalCredits).toBe(4);
   });
 
+  // 【補足】クレジット集計の境界条件:
+  //   - 1.25 + 0.75 + 0 = 2（0 は有効な値として加算される）
+  //   - credits を持たない usage（{}）は無視
+  //   - NaN / Infinity は Number.isFinite で弾かれ加算されない（original_credits: 2 + 1.5 + 2 = 5.5）
+  //   - 別の QueryTurn（second）には一切影響しない
+  //   - statisticsSnapshot() は毎回新しいオブジェクトを返す（呼び出し側が書き換えても内部状態が壊れない）
   it('accumulates finite credits per query and preserves zero and missing fields', async () => {
     const first = createTurn();
     const second = createTurn();
@@ -182,6 +212,10 @@ describe('QueryTurn', () => {
     expect(first.stats.statisticsSnapshot()).not.toBe(first.stats.statisticsSnapshot());
   });
 
+  // 【補足】外側のフック（observer）が next() の完了後に例外を投げても、
+  // 内側の統計モジュールが記録済みのクレジットは失われず、モデル呼び出し（core）も再実行されないことを確認する。
+  // ストリームが例外で終わらず done=true になる点から、QueryTurn 側が観察者（observer）の失敗を握りつぶして
+  // 本来の結果を返す設計であることも読み取れる。
   it('retains completed credits when an outer observer fails without replaying the step', async () => {
     const core = vi.fn(async function* (input: TurnStepInput) {
       yield event;
@@ -205,6 +239,11 @@ describe('QueryTurn', () => {
     expect(turn.stats.statisticsSnapshot().totalCredits).toBe(1.25);
   });
 
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest に相当）。%s に各値が入る。
+  // モデル呼び出しの途中でターンが中断（abort）されたケースで、観察者フックの失敗の仕方を変えても
+  // 中断までに発生した使用量（credits 3 / original_credits 4）が結果と統計の両方に残ることを確認する。
+  //   none: 観察者なし / before-cancel: 下流を 1 件だけ読んで例外 /
+  //   after-cancel: 下流を最後まで読んでから例外 / invalid-after-cancel: turnId を改ざんした結果を返す
   it.each([
     'none',
     'before-cancel',
@@ -259,6 +298,12 @@ describe('QueryTurn', () => {
     },
   );
 
+  // 【補足】中断後の完了処理が 1 回だけ行われることを確認する（start / complete を 2 回ずつ呼んでも 1 回分）。
+  //   - サブエージェントでは turn.start フックが発火しない
+  //   - recordTerminal の reason 'abort' から、完了理由は 'aborted'・isAborted=true になる
+  //   - 完了フックの next.signal はターンの中断シグナルとは別物で、中断済みでも aborted=false
+  //     （中断後でも完了フックの後処理を最後まで実行させるため）
+  //   - 使用量には最後のステップのモデル名 'model' が付く
   it.each([false, true])(
     'finalizes once after cancellation with subagent=%s',
     async (isSubagent) => {
@@ -316,6 +361,7 @@ describe('QueryTurn', () => {
     },
   );
 
+  // 【補足】start() されていない（入力を受け付けていない）ターンでは complete() しても完了フックが発火しないこと。
   it('does not emit completion if input was never adopted', async () => {
     const complete = vi.fn();
     const turn = createTurn([
@@ -333,6 +379,8 @@ describe('QueryTurn', () => {
     expect(complete).not.toHaveBeenCalled();
   });
 
+  // 【補足】最終回答（answer）は「最後のモデル要求（request_start 以降）のアシスタント応答」だけから作られることを確認する。
+  // 1 つの応答が複数メッセージに分かれて届いても改行で連結され、前のステップのテキスト（'Earlier step'）は混ざらない。
   it('collects split assistant blocks without mixing model steps', async () => {
     const completions: TurnCompleteInput[] = [];
     const turn = createTurn([
@@ -346,6 +394,7 @@ describe('QueryTurn', () => {
         },
       },
     ]);
+    // 【補足】テスト用のアシスタントメッセージを作る。usage は空の使用量（snake_case）を camelCase に詰め替えて渡している。
     function assistant(text: string) {
       return createAssistantMessage({
         messageId: 'response',
@@ -372,6 +421,9 @@ describe('QueryTurn', () => {
     expect(completions[0].answer).toBe('First block\nSecond block');
   });
 
+  // 【補足】中断された親ターンの最終回答に、サブエージェント（子）のアシスタントメッセージ
+  // （parent_tool_use_id が設定されたもの）が混ざらないことを確認する。
+  // 親自身の回答があればそれが answer になり、無ければ空文字になる。
   it.each([false, true])(
     'excludes child assistant messages from an aborted parent with own answer=%s',
     async (hasParentAnswer) => {
@@ -422,6 +474,8 @@ describe('QueryTurn', () => {
     },
   );
 
+  // 【補足】完了フックが受け取る usage は terminal.usage の深いコピー（structuredClone）であり、
+  // フック内で書き換えても記録元の終了情報（terminal）が汚染されないことを確認する。
   it('isolates completion usage from the terminal result', async () => {
     const turn = createTurn([
       {
@@ -447,6 +501,10 @@ describe('QueryTurn', () => {
     expect(usage.cache_creation.ephemeral_1h_input_tokens).toBe(0);
   });
 
+  // 【補足】ステップのストリームを途中で return()（利用側が読むのをやめた）した場合:
+  //   - モデル側ジェネレーターの finally が 1 回実行され、リソースが閉じられる
+  //   - 完了していないステップのクレジット（5）は計上されない
+  //   - 終了情報が記録されていないので完了フックの usage は undefined になる
   it('closes a suspended source without charging an unfinished step', async () => {
     const closed = vi.fn();
     const completions: TurnCompleteInput[] = [];

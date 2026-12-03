@@ -11,6 +11,11 @@ import { CustomRequest } from '../../request/customRequest.js';
 import { CustomResponse } from '../../response/customResponse.js';
 import { TransportValve } from './transportValve.js';
 
+// 【補足】このファイルの役割: transportValve.ts の TransportValve（パイプライン終端で、リクエストのプロトコルに対応する
+// Transport 実装へ実際の送信を任せるバルブ）の単体テスト。本番では `{ http: new HttpTransport() }` が渡される。
+//
+// 【補足】RecordingTransport は実際の通信をせず、受け取ったリクエストの x-seen ヘッダーを記録し、
+// 指定のステータスで空の応答を返すテスト用 Transport。前段のバルブが整えたリクエストがそのまま届くかを確認できる。
 class RecordingTransport implements Transport {
   seen?: string;
 
@@ -24,7 +29,7 @@ class RecordingTransport implements Transport {
     output.raw = new Response(null, { status: this.status });
   }
 
-  /** The registry key this transport answers to. */
+  /** The registry key this transport answers to. （この Transport が対応する登録キー。） */
   get key(): string {
     return this.protocol;
   }
@@ -40,6 +45,8 @@ function request(): CustomRequest {
 }
 
 describe('TransportValve', () => {
+  // 【補足】CustomRequest.protocol は現状 URL に関係なく常に 'http' を返すため、`{ http: transport }` が選ばれ、
+  // リクエストが渡されて応答が出力に書き込まれる（URL の test:// はダミー）。
   it('delegates the request to the protocol transport', async () => {
     const transport = new RecordingTransport(200);
     const valve = new TransportValve({ http: transport });
@@ -51,6 +58,7 @@ describe('TransportValve', () => {
     expect(output.raw!.status).toBe(200);
   });
 
+  // 【補足】該当プロトコルの Transport が登録されていなければ、送信できないので明示的なエラーにする。
   it('rejects an unsupported protocol', async () => {
     const valve = new TransportValve({});
 

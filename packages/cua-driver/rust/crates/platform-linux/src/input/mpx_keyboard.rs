@@ -18,6 +18,35 @@
 //! is focused for that master only, keys are emitted, delivery is confirmed
 //! through the server's raw key events. The pair is retained until session
 //! cleanup; a keyboard with unconfirmed input cannot be reused meanwhile.
+//!
+//! XInput2 の MPX を使い、X11 でフォーカスを奪わずにキーボード入力を届ける。独自のフォーカスを
+//! 持つ 2 つ目のマスターキーボードを作り、uinput のスレーブデバイスから入力を流し込む。
+//!
+//! X11 の*コア*キーボードフォーカスはただ 1 つしかない。そのため XTest（本物の入力だが常にコアの
+//! フォーカス先に届く）では背面のウィンドウに入力できず、`send_event` 付きのイベントを無視する
+//! ツールキット（GTK、LibreOffice VCL、Qt、Chromium）では XSendEvent による代替も捨てられる。
+//! MPX はこの「フォーカスは 1 つ」という制限を外す。各マスターキーボードは独自のフォーカス先
+//! ウィンドウ（`XISetFocus`）を持ち、そのマスターに接続したスレーブからのキーイベントは、合成でない
+//! 本物の XI2 イベント*かつ*コアイベントとして、そのマスターのフォーカス先に届く。ユーザーのコア
+//! キーボード、そのフォーカス、ポインターには一切触れない。XTEST のスレーブは別のマスターに付け替え
+//! られないため、スレーブには udev/libinput 経由でホットプラグした uinput キーボードを使う。
+//!
+//! ライフサイクルは MPX ポインターのクリックと同じ。セッション用にマスターの組を作成（または再利用）し、
+//! キーボードのスレーブを接続し、そのマスターに限って対象ウィンドウにフォーカスを当て、キーを送り、
+//! サーバーの raw キーイベントで到達を確認する。マスターの組はセッションの後片付けまで保持する。
+//! その間、到達が確認できていない入力があるキーボードは再利用できない。
+
+// 【補足】このファイルの役割: 上記の仕組みで「背面ウィンドウへの文字入力・キー操作」を実装する。
+// 公開入口は `send_virtual_keyboard_text()`（type_text 用）と `send_virtual_keyboard_key()`（キー/ショートカット用）で、
+// `input/mod.rs` で再エクスポートされ、`tools/impl_.rs` の入力ツールから呼ばれる。
+// 全体の流れ:
+// 1. `ensure_master_keyboard()`: セッションごとのマスター組と uinput キーボードを用意（初回のみ作成＋ウォームアップ）。
+// 2. `Keymap::load()`: X サーバーのキーマップ（キーコード→keysym の対応表）を読む。
+// 3. `plan_text_with_fallback()` / `plan_chord()`: 文字列/ショートカットを evdev のキー押下・解放列（KeyStep）に変換。
+//    キーマップに無い文字（日本語の「界」等）は空きキーコードに一時的に割り当てる（remap）。
+// 4. `deliver()`: 仮想マスターのフォーカスを対象ウィンドウに当て、uinput からキーを送り、raw イベントで到達確認する。
+// 用語: keycode = 物理キーの番号、keysym = そのキーが表す記号（'a' や Return）、evdev = Linux カーネルの入力イベント層、
+// uinput = ユーザー空間から仮想入力デバイスを作るカーネル機能。
 
 use super::*;
 use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply};
@@ -59,12 +88,17 @@ struct UinputKeyboard {
     pending: bool,
 }
 
+// 【補足】セッション（cursor_id）ごとの uinput キーボードを保持するプロセス全体の表。
+// `OnceLock<Mutex<HashMap>>` は「遅延初期化される、ロック付きのグローバル Map」（Java の static final な
+// Collections.synchronizedMap に近い）。セッション終了時に `forget_uinput_keyboard()` で取り除く。
 static UINPUT_KEYBOARDS: OnceLock<Mutex<HashMap<String, UinputKeyboard>>> = OnceLock::new();
 
 fn uinput_keyboards() -> &'static Mutex<HashMap<String, UinputKeyboard>> {
     UINPUT_KEYBOARDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// 【補足】`input/mod.rs` のセッション片付け処理から呼ばれる。表から外すと VirtualDevice が Drop され、
+// カーネル側の仮想キーボードも削除される。
 pub(super) fn forget_uinput_keyboard(cursor_id: &str) {
     uinput_keyboards().lock().unwrap().remove(cursor_id);
 }
@@ -75,10 +109,18 @@ fn slave_keyboard_name(master_name: &str) -> String {
 
 /// The keyboard route needs exactly what the MPX pointer route needs: a real
 /// Xorg with udev/libinput hotplug and a writable `/dev/uinput`.
+///
+/// キーボード経路に必要な条件は MPX ポインター経路とまったく同じ。udev/libinput の
+/// ホットプラグに対応した本物の Xorg と、書き込み可能な `/dev/uinput` が必要。
+/// 【補足】`tools/impl_.rs` はこれが false のとき、XTest 等の別経路（またはエラー）に切り替える。
 pub fn real_keyboard_input_available() -> bool {
     real_pointer_input_available()
 }
 
+// 【補足】背面入力（background）を始めてよいかの事前チェック。`tools/impl_.rs` から入力前に呼ばれる。
+// - 前回の入力が未確認（pending）なキーボードは、遅れて届く可能性があり混線するので使わせない。
+// - ウィンドウマネージャーが Openbox の場合は、仮想マスターのフォーカスでもウィンドウ全体が
+//   アクティブ化してしまい「フォーカスを奪わない」前提が崩れるため、背面入力は不可として返す。
 pub(crate) fn check_keyboard_background(cursor_id: &str) -> Result<()> {
     if uinput_keyboards()
         .lock()
@@ -94,6 +136,8 @@ pub(crate) fn check_keyboard_background(cursor_id: &str) -> Result<()> {
     }
     // Xorg emits core FocusIn even for a master with send_core disabled.
     // Openbox treats that event as global activation; Mutter keeps it local.
+    // Xorg は send_core を無効にしたマスターでもコアの FocusIn を発行する。
+    // Openbox はそれを全体のアクティブ化として扱うが、Mutter はそのマスター内に留める。
     if crate::x11::window_manager_name()
         .is_some_and(|name| name.trim_end_matches('\0').eq_ignore_ascii_case("Openbox"))
     {
@@ -111,6 +155,7 @@ pub(super) struct KeyStep {
     pub press: bool,
 }
 
+// 【補足】evdev コードから X のキーコードへ（+8）。raw イベントとの照合に使う。
 impl KeyStep {
     fn x_keycode(self) -> u8 {
         (self.evdev_code + X_KEYCODE_OFFSET) as u8
@@ -297,12 +342,19 @@ pub struct KeyboardDeliveryReport {
     /// Route name: [`MPX_UINPUT_PATH`], or [`super::XTEST_CORE_GRAB_PATH`]
     /// when the target's own popup held the keyboard grab and the keys went
     /// through the core keyboard instead.
+    ///
+    /// 経路名。通常は [`MPX_UINPUT_PATH`]。対象アプリ自身のポップアップがキーボードを
+    /// グラブ（独占）していて、代わりにコアキーボード経由で送った場合は [`super::XTEST_CORE_GRAB_PATH`]。
     pub path: &'static str,
     /// The popup whose grab chose the core-keyboard route.
+    ///
+    /// コアキーボード経路を選ぶ原因となったグラブを持つポップアップ。
     pub grab_popup: Option<super::PopupWindow>,
 }
 
 impl KeyboardDeliveryReport {
+    // 【補足】ツール結果として AI に返す構造化 JSON を作る。フォーカスガードの情報があれば同じ階層に
+    // マージし、証拠（evidence）項目も付ける。空の項目（解放した入力なし等）は出力しない。
     pub fn to_json(&self) -> serde_json::Value {
         let mut json = serde_json::json!({
             "path": self.path,
@@ -331,6 +383,10 @@ impl KeyboardDeliveryReport {
 
     /// How the keys travelled, for the tool text: the virtual master
     /// keyboard, or the core keyboard under the target's own popup grab.
+    ///
+    /// ツールのテキストで使う、キーの届け方の説明文。仮想マスターキーボード経由か、
+    /// 対象アプリ自身のポップアップがグラブしているコアキーボード経由か。
+    /// 【補足】コア経由でフォーカスが変わっていた場合は「スクリーンショットで確認せよ」と AI に促す文言になる。
     pub fn route_phrase(&self) -> String {
         match &self.grab_popup {
             Some(popup) => format!(
@@ -372,11 +428,16 @@ impl KeyboardDeliveryReport {
     }
 }
 
+// 【補足】/dev/uinput に仮想キーボードを作る。`guarded_uinput_creation`（input/mod.rs）が名前の検証や
+// 作成時の排他などを担う。KEY_* だけを登録し BTN_* を含めないことで、libinput にマウスではなく
+// キーボードとして認識させる（MAX_EVDEV_KEY の説明参照）。
 fn create_uinput_keyboard(name: &str) -> Result<VirtualDevice> {
     guarded_uinput_creation(name, |name| {
         let mut keys = AttributeSet::<Key>::new();
         // Every KEY_* code the X keycode range can address, so any keycode the
         // server's keymap resolves to can be emitted, including the modifiers.
+        // X のキーコード範囲で表せる KEY_* をすべて登録し、修飾キーを含め、サーバーの
+        // キーマップが解決するどのキーコードでも送れるようにする。
         for code in 1..=MAX_EVDEV_KEY {
             keys.insert(Key::new(code));
         }
@@ -390,6 +451,18 @@ fn create_uinput_keyboard(name: &str) -> Result<VirtualDevice> {
 /// Make sure the session's master pair carries an attached uinput keyboard
 /// slave; creates the pair (pointer + keyboard master, uinput pointer) through
 /// `ensure_master_pointer` first when needed.
+///
+/// セッションのマスターの組に、uinput キーボードのスレーブが接続されていることを保証する。
+/// 必要なら先に `ensure_master_pointer` でマスターの組（ポインターとキーボードのマスター、
+/// uinput ポインター）を作る。
+/// 【補足】初回作成の手順:
+/// 1. マスターキーボードのデバイス名（"<base> keyboard"）から base を取り出し、スレーブ名を決める。
+/// 2. uinput キーボードを作り、X サーバーにスレーブとして現れるまで最大 5 秒待つ。
+/// 3. スレーブをマスターキーボードに接続し、ID を mpx_pointers の表に記録する。
+/// 4. pending=true で登録してからウォームアップし、成功したら pending=false にする
+///    （途中で失敗すると pending のまま残り、`check_keyboard_background` で再利用が拒否される）。
+/// `(|| -> Result<_> { ... })()` はクロージャを即時実行する書き方で、途中で `?` により抜けても
+/// 後続の `XCloseDisplay` を必ず実行するため（Java の try/finally の代わり）。
 fn ensure_master_keyboard(
     cursor_id: &str,
 ) -> Result<(MasterPointerIds, Arc<Mutex<VirtualDevice>>)> {
@@ -409,6 +482,8 @@ fn ensure_master_keyboard(
     let result = (|| -> Result<(MasterPointerIds, Arc<Mutex<VirtualDevice>>)> {
         // The master keyboard's device name is "<base> keyboard"; recover the
         // base to derive the slave's name so the reaper can pair them by eye.
+        // マスターキーボードのデバイス名は "<base> keyboard"。base を取り出してスレーブ名を作り、
+        // 回収処理（や人間）が名前を見て対応関係を判断できるようにする。
         let base = xi2_query_devices(display)?
             .into_iter()
             .find(|(id, _, _)| *id == ids.keyboard_id)
@@ -454,10 +529,19 @@ fn ensure_master_keyboard(
 
 /// evdev `KEY_UNKNOWN`: X keycode 248, normally `NoSymbol`. Warm up before
 /// the planner can borrow this keycode for a temporary mapping.
+///
+/// evdev の `KEY_UNKNOWN`。X のキーコードでは 248 で、通常は `NoSymbol`（記号なし）。
+/// 入力計画処理がこのキーコードを一時的な割り当てに借りる前に、これを使ってウォームアップする。
+/// 【補足】記号のないキーを押すので、ウォームアップでアプリに文字が入力されることはない。
 const WARM_UP_EVDEV_CODE: u16 = 240;
 
 // x11 exposes XkbClientMapRec as opaque. These complete C layouts are from
 // X11/extensions/XKBstr.h; KeySyms uses width * (group_info & 0x0f) entries.
+// x11 クレートは XkbClientMapRec を中身の見えない型として公開している。以下は
+// X11/extensions/XKBstr.h にある C の構造体レイアウトをそのまま写したもの。KeySyms は
+// width * (group_info & 0x0f) 個の要素を使う。
+// 【補足】`#[repr(C)]` は C と同じメモリ配置にする指定。C ライブラリが返したポインターを
+// この型として読むために必要（フィールドの順序・型を 1 つでも誤るとメモリを誤読する）。
 #[repr(C)]
 struct XkbSymMap {
     kt_index: [u8; 4],
@@ -485,6 +569,9 @@ unsafe fn warm_up_key_has_no_symbols(
     slave_keyboard_id: i32,
 ) -> bool {
     // XkbExplicitXIDevice allows only the low 8 bits; 0x100 selects core.
+    // XkbExplicitXIDevice は下位 8 ビットしか使えない。0x100 はコアキーボードを指してしまう。
+    // 【補足】この関数は、ウォームアップに使うキーコード 248 がスレーブのキーマップ上で本当に
+    // 記号なしかを、C のポインターを境界チェックしながら読んで確認する。どこかが想定外なら安全側で false。
     if !(1..=255).contains(&slave_keyboard_id) {
         return false;
     }
@@ -518,6 +605,8 @@ unsafe fn warm_up_key_has_no_symbols(
     (0..count).all(|index| unsafe { *map.syms.add(offset + index) == 0 })
 }
 
+// 【補足】スレーブのキーマップを XkbGetMap で取得し、`warm_up_key_has_no_symbols` で検証する。
+// 記号なしと確認できなければ、ウォームアップで意図しない文字が入力されるおそれがあるため入力を中止する。
 fn validate_warm_up_key(display: *mut x11::xlib::Display, slave_keyboard_id: i32) -> Result<()> {
     let safe = if (1..=255).contains(&slave_keyboard_id) {
         // A disappearing slave can produce BadDevice. GetMap waits for its
@@ -527,12 +616,14 @@ fn validate_warm_up_key(display: *mut x11::xlib::Display, slave_keyboard_id: i32
         let old_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
         let keyboard = unsafe {
             // XKB.h: XkbKeySymsMask = 1 << 1.
+            // XKB.h の定義で XkbKeySymsMask = 1 << 1（keysym の情報だけを取得する）。
             x11::xlib::XkbGetMap(display, 1 << 1, slave_keyboard_id as u32)
         };
         unsafe { x11::xlib::XSetErrorHandler(old_handler) };
         let safe = unsafe { warm_up_key_has_no_symbols(keyboard, slave_keyboard_id) };
         if !keyboard.is_null() {
             // XKB.h: XkbAllComponentsMask = 0x7f; also free the descriptor.
+            // XKB.h の定義で XkbAllComponentsMask = 0x7f。記述子自体も解放する。
             unsafe { x11::xlib::XkbFreeKeyboard(keyboard, 0x7f, x11::xlib::True) };
         }
         safe
@@ -555,6 +646,12 @@ fn validate_warm_up_key(display: *mut x11::xlib::Display, slave_keyboard_id: i32
 /// ahead of the keys). Tap a symbol-less key through the whole pipeline and
 /// wait until the server reports it back, so the real text starts on a warm
 /// device. Unconfirmed warm-up leaves the retained device unavailable.
+///
+/// 接続した直後のキーボードでは、最初のキーイベントが消えることが観測された（マスターは最初の
+/// イベントでスレーブのキーマップに切り替わり、クライアントは新しいマスターの存在をキーより前に
+/// 積まれた階層イベントで初めて知るため）。そこで記号のないキーを経路全体に通して押し、サーバーが
+/// それを報告するまで待つ。これで本来の文字列は準備の整ったデバイスから送り始められる。
+/// ウォームアップを確認できなければ、保持中のデバイスは使用不可のままになる。
 fn warm_up_keyboard(
     display: *mut x11::xlib::Display,
     device: &mut VirtualDevice,
@@ -619,12 +716,14 @@ fn shift_keycode(conn: &RustConnection) -> Option<u8> {
         .and_then(|shift| shift.iter().copied().find(|&keycode| keycode != 0))
 }
 
+// 【補足】指定マスターキーボード（device_id）のフォーカス先ウィンドウを返す（XI2 の機能）。
 fn xi_get_focus(display: *mut x11::xlib::Display, device_id: i32) -> Option<x11::xlib::Window> {
     let mut focus: x11::xlib::Window = 0;
     let rc = unsafe { x11::xinput2::XIGetFocus(display, device_id, &mut focus) };
     (rc == 0).then_some(focus)
 }
 
+// 【補足】ユーザーのコアキーボードのフォーカス先。入力前後で比較し、ユーザーの作業を乱していないかを確認する。
 fn core_focus(display: *mut x11::xlib::Display) -> x11::xlib::Window {
     let mut focus: x11::xlib::Window = 0;
     let mut revert_to = 0;
@@ -634,6 +733,9 @@ fn core_focus(display: *mut x11::xlib::Display) -> x11::xlib::Window {
 
 /// Select raw key events on the root window for `device_id` so the server's
 /// processing of our own key transitions can be observed on `display`.
+///
+/// ルートウィンドウで `device_id` の raw キーイベントを購読し、自分が送ったキーの状態変化を
+/// サーバーが処理したことを `display` 上で観測できるようにする。
 fn select_raw_key_events(display: *mut x11::xlib::Display, device_id: i32) -> Result<()> {
     let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
     let mut mask_bits = vec![0u8; xi_mask_len()];
@@ -657,6 +759,9 @@ fn select_raw_key_events(display: *mut x11::xlib::Display, device_id: i32) -> Re
 ///
 /// このバッチに含まれるすべてのキーの状態変化を順に確認する。先行する同じキーの
 /// 解放イベントが届いても、最後の uinput イベントまでサーバーに届いた証拠にはならない。
+/// 【補足】処理の流れ: X のイベントキューを 2ms 間隔で見て、自分のスレーブ（source_id）由来の raw キーイベントだけを
+/// 拾い、期待する KeyStep と順に照合する。順序やキーが食い違えば即 false、全部一致すれば true、期限切れも false。
+/// `unsafe` ブロックは C の Xlib 関数呼び出しや生ポインターの参照で、Rust コンパイラが安全性を保証できない箇所。
 fn wait_for_raw_keys(
     display: *mut x11::xlib::Display,
     xi_opcode: std::os::raw::c_int,
@@ -724,6 +829,10 @@ fn wait_for_raw_keys(
 /// Everything the planners need from the server's keymap, resolved once per
 /// call on a short-lived x11rb connection (the same helpers the XSendEvent and
 /// XTest routes use, so keycode choice is identical across routes).
+///
+/// 入力計画に必要なサーバーのキーマップ情報一式。呼び出しごとに一時的な x11rb 接続で 1 回だけ
+/// 解決する（XSendEvent 経路や XTest 経路と同じ補助関数を使うので、どの経路でも選ぶキーコードは同じ）。
+/// 【補足】`conn` は remap（キーマップの一時書き換え）にも使うため、送信完了までこの接続を保持する。
 struct Keymap {
     conn: RustConnection,
     mapping: GetKeyboardMappingReply,
@@ -745,6 +854,16 @@ impl Keymap {
 
 /// Deliver `steps` to `target_window` through the session's virtual master
 /// keyboard. Remaps stay live through server delivery and the client queue.
+///
+/// セッションの仮想マスターキーボードを通じて `steps` を `target_window` に届ける。
+/// 一時的なキー割り当て（remap）は、サーバーへの到達とクライアントのキュー処理が終わるまで有効なまま保つ。
+/// 【補足】処理の流れ:
+/// 1. XI2 のバージョン確認、コアフォーカスを記録、前回の中断で押しっぱなしの入力を解放。
+/// 2. 仮想マスターのフォーカスを対象ウィンドウに設定（最大 2 回試行）。取れなければ何も送らずエラー。
+/// 3. pending=true にしてから KeyStep を 1 つずつ uinput に送る（KEY_DELAY_MS 間隔）。
+/// 4. raw イベントで全キーの到達を確認し、仮想フォーカス維持・コアフォーカス不変を検証する。
+/// 5. barrier（キーマップ変更の同期点）があれば、未確認のままキーマップを戻すと別の文字に化けるので厳密に扱う。
+/// 6. 確認できた場合だけ pending=false に戻す。remap_guards の drop で一時割り当てを元に戻す。
 fn deliver(
     cursor_id: &str,
     target_window: u64,
@@ -783,6 +902,9 @@ fn deliver(
         // XISetFocus reports async BadWindow/BadMatch (window not viewable)
         // through the error handler, so a stale GetFocus is the real signal.
         // Retry once — a freshly mapped/raised toplevel can miss the first set.
+        // XISetFocus は BadWindow/BadMatch（ウィンドウが表示可能でない）をエラーハンドラー経由で
+        // 非同期に報告するため、GetFocus の結果が変わっていないことが本当の失敗の合図になる。
+        // 1 回だけ再試行する。表示・前面化した直後のトップレベルウィンドウは最初の設定を取りこぼすことがある。
         let mut focus_taken = false;
         for attempt in 0..2 {
             let rc = unsafe {
@@ -910,6 +1032,12 @@ fn deliver(
 
 /// Type `text` into `target_window` without touching the core focus or the
 /// user's pointer. See the module docs for the mechanism.
+///
+/// コアフォーカスやユーザーのポインターに触れずに、`target_window` へ `text` を入力する。
+/// 仕組みはモジュールの説明を参照。
+/// 【補足】`tools/impl_.rs` の type_text 処理（背面モード）から呼ばれる。KEYMAP_LOCK でキーマップ操作を
+/// プロセス内で直列化し、`mpx_op_guard` で同じセッションの他の MPX 操作（クリック等）と重ならないようにする。
+/// `_keymap` のように `_` で始まる変数は「使わないが、スコープ終了までロックを保持する」ための RAII ガード。
 pub fn send_virtual_keyboard_text(
     cursor_id: &str,
     target_window: u64,
@@ -957,6 +1085,11 @@ pub fn send_virtual_keyboard_text(
 
 /// Press `key` with `modifiers` held, into `target_window`, without touching
 /// the core focus or the user's pointer.
+///
+/// コアフォーカスやユーザーのポインターに触れずに、`modifiers` を押したまま
+/// `key` を `target_window` に押す。
+/// 【補足】例: key="s", modifiers=["ctrl"] で Ctrl+S。修飾キーやキーがキーマップに無ければ空きキーコードに
+/// 一時割り当てする。キーマップ上で Shift 側にある記号なら `plan_chord` が自動で Shift を加える。
 pub fn send_virtual_keyboard_key(
     cursor_id: &str,
     target_window: u64,
@@ -1010,6 +1143,9 @@ pub fn send_virtual_keyboard_key(
     )
 }
 
+// 【補足】入力計画（KeyStep 列の組み立て）とウォームアップ検証の単体テスト。X サーバー不要で、
+// 小さな疑似キーマップや C 構造体の模造品（with_warm_up_map）で検証する。
+// キーの順序や Shift の付け方を誤ると、別の文字が入力されたり修飾キーが押しっぱなしになったりするため重要。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1043,17 +1179,19 @@ mod tests {
         KeyStep { evdev_code, press }
     }
 
+    // 【補足】X キーコード ↔ evdev コードの変換（8 を引く/足す）と、8 未満が変換不可になることを確認する。
     #[test]
     fn x_keycodes_map_to_evdev_by_subtracting_eight() {
-        assert_eq!(evdev_code_for_x_keycode(38), Some(30)); // KEY_A
-        assert_eq!(evdev_code_for_x_keycode(50), Some(42)); // KEY_LEFTSHIFT
-        assert_eq!(evdev_code_for_x_keycode(37), Some(29)); // KEY_LEFTCTRL
+        assert_eq!(evdev_code_for_x_keycode(38), Some(30)); // KEY_A （A キー）
+        assert_eq!(evdev_code_for_x_keycode(50), Some(42)); // KEY_LEFTSHIFT （左シフトキー）
+        assert_eq!(evdev_code_for_x_keycode(37), Some(29)); // KEY_LEFTCTRL （左コントロールキー）
         assert_eq!(evdev_code_for_x_keycode(8), Some(0));
         assert_eq!(evdev_code_for_x_keycode(7), None);
         assert_eq!(evdev_code_for_x_keycode(0), None);
         assert_eq!(step(30, true).x_keycode(), 38);
     }
 
+    // 【補足】文字 → keysym 変換: Latin-1、Unicode（€）、改行・タブの特別扱い。
     #[test]
     fn characters_resolve_to_latin1_unicode_or_named_keysyms() {
         assert_eq!(keysym_for_char('a'), 0x61);
@@ -1063,6 +1201,8 @@ mod tests {
         assert_eq!(keysym_for_char('\t'), 0xff09);
     }
 
+    // 【補足】"aA1!\n" の計画で、大文字や記号のときだけ Shift で挟み、他は単純な押下・解放になること。
+    // remap は呼ばれないはずなので `unreachable!()`（呼ばれたら panic）を渡している。
     #[test]
     fn text_plan_taps_keys_and_wraps_shifted_glyphs_in_shift() {
         let (steps, _) =
@@ -1125,6 +1265,7 @@ mod tests {
             steps,
             vec![
                 // 'a'
+                // 【補足】文字 'a' の押下・解放。
                 step(30, true),
                 step(30, false),
                 // 'é' via the remapped spare keycode — must come BEFORE '1',
@@ -1140,6 +1281,9 @@ mod tests {
         );
     }
 
+    // 【補足】空きキーコードを 2 個だけ残し、別々の未登録文字（é と €）＋…で不足させる。
+    // 途中まで入力せず（typed 0 of 4）エラーになり、確保済みの一時割り当てが Drop で 1 回戻されることを確認する。
+    // `Restore` は Drop 回数を数えるだけのモックのガード。
     #[test]
     fn text_plan_fails_without_steps_and_restores_remaps_when_spares_run_out() {
         let mut keymap = mapping();
@@ -1175,6 +1319,7 @@ mod tests {
         }
     }
 
+    // 【補足】異なる未登録文字は別々のキーコード、同じ文字の 2 回目は同じキーコードを再利用すること。
     #[test]
     fn text_plan_gives_distinct_missing_characters_distinct_keycodes() {
         let mut remaps = Vec::new();
@@ -1196,6 +1341,7 @@ mod tests {
         assert_eq!(presses[0], presses[2]);
     }
 
+    // 【補足】ウォームアップ用の 248 しか空きが無い場合でも、一時割り当てにそのキーコードを借りられること。
     #[test]
     fn warm_up_keycode_can_be_the_only_spare_for_a_temporary_mapping() {
         let mut keymap = mapping();
@@ -1217,6 +1363,8 @@ mod tests {
         assert_eq!(borrowed, 248);
     }
 
+    // 【補足】XkbGetMap の結果を模した C 構造体一式をスタック上に作り、テスト本体（check）に生ポインターで渡す。
+    // 既定ではキーコード 248 が 4 グループ×幅 7、オフセット 3 で、記号はすべて 0（記号なし）。
     fn with_warm_up_map(
         check: impl FnOnce(
             *mut x11::xlib::_XkbDesc,
@@ -1255,6 +1403,7 @@ mod tests {
         );
     }
 
+    // 【補足】全グループ・全レベルのどこか 1 つにでも記号があれば「記号なし」と判定しないこと。
     #[test]
     fn warm_up_checks_every_group_and_level_in_the_slave_map() {
         with_warm_up_map(|keyboard, _, entry, symbols| unsafe {
@@ -1286,6 +1435,7 @@ mod tests {
         });
     }
 
+    // 【補足】デバイス ID が範囲外・コア・取得したマップと不一致の場合は検証を通さないこと。
     #[test]
     fn warm_up_rejects_core_wrong_or_invalid_device_ids() {
         with_warm_up_map(|keyboard, _, _, _| unsafe {
@@ -1297,6 +1447,7 @@ mod tests {
         });
     }
 
+    // 【補足】null ポインターやキーコード範囲・グループ数・オフセットなどの不正値で、範囲外メモリを読まずに false を返すこと。
     #[test]
     fn warm_up_rejects_unknown_or_out_of_bounds_maps() {
         assert!(!unsafe { warm_up_key_has_no_symbols(std::ptr::null_mut(), 6) });
@@ -1337,6 +1488,7 @@ mod tests {
     #[test]
     fn chord_plan_nests_modifiers_around_the_key_in_physical_order() {
         // ctrl+alt+a
+        // 【補足】Ctrl → Alt の順に押し、a を押して離し、Alt → Ctrl の逆順で離すこと（物理キーボードと同じ入れ子）。
         assert_eq!(
             plan_chord(&[37, 64], 38, false, Some(50)),
             vec![
@@ -1380,6 +1532,7 @@ mod tests {
         );
     }
 
+    // 【補足】レポートの JSON に経路名・件数・未入力文字・解放した入力が正しく出ること（AI が結果を判断する材料）。
     #[test]
     fn report_json_names_the_route() {
         let report = KeyboardDeliveryReport {
@@ -1402,6 +1555,7 @@ mod tests {
         assert!(report.delivery_notes().contains("button1"));
     }
 
+    // 【補足】所有者情報入りの最長のマスター名でも、スレーブ名が uinput のデバイス名上限に収まること。
     #[test]
     fn slave_keyboard_name_fits_the_uinput_limit_for_versioned_masters() {
         let owner = mpx_owner::Owner::current().expect("procfs identity");

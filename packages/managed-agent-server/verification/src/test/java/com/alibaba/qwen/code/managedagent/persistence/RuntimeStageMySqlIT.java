@@ -1,5 +1,13 @@
 package com.alibaba.qwen.code.managedagent.persistence;
 
+// 【補足】このファイルの役割: JdbcRuntimeStageStore（ランタイムステージ = ツール実行（シェルなど）の出力を、
+// セッションのライターが不在の間も一時保管しておく領域）を実 MySQL 8.4 で受け入れ検証する。
+// 登場人物:
+// - ライター（writer）: セッションのジャーナルに書き込む権利を持つプロセス。封印（seal）されると不在になる。
+// - プラー（puller）: ランタイム側からツール出力を引き取り、ステージに書き込むブローカー。claimBindingPuller で 1 つだけ担当を取る。
+// - 起床（wake）: ステージに未処理の出力が溜まったら is_wake_pending を立て、ライターを再び起こしてジャーナルへ取り込ませる仕組み。
+// 流れ: ツール出力をステージ → 起床フラグ → ライター再取得 → listStagedDeliveries で読む → acknowledge で削除。
+// 本番スキーマの符号なし（UNSIGNED）列や STRICT モードでの真偽値 CHECK 制約など、H2 では再現できない MySQL 固有の挙動も対象。
 import com.alibaba.qwen.code.managedagent.VerificationFixtures;
 import com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedSessionStoreModels.AcquireWriterRequest;
 import com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedSessionStoreModels.CommitTransactionRequest;
@@ -71,6 +79,11 @@ class RuntimeStageMySqlIT {
     private String runtimeSessionId;
     private long writerGeneration;
 
+    // 【補足】各テストの準備:
+    // 1. テスト専用 DB を作成しスキーマ初期化。ステージストアは stagedBytesWatermark=512（起床の閾値）, stagedBytesHardCap=1024（ハード上限）で作る。
+    // 2. セッション行を作り、ライター取得 → 最初のジャーナル commit（genesis）。
+    // 3. ランタイムのバインディング（実行環境の割り当て）とランタイムセッションを READY 状態で用意する。
+    // バインディングのシークレットは AES-GCM で暗号化して保存される（テストではゼロ鍵）。
     @BeforeEach
     void setUp() throws Exception {
         database = new IsolatedManagedSchemaMySqlTestDatabase();
@@ -101,6 +114,13 @@ class RuntimeStageMySqlIT {
         }
     }
 
+    // 【補足】一連の正常系を 1 トランザクションで処理できることの確認:
+    // 1. プラーの担当は 1 つだけ（broker-2 は取れない）。
+    // 2. ライターを封印（起床保留なし）した状態で、出力 1 件 + 終了（terminal）1 件をステージ。
+    //    → コミット成功、2 まで記録、実行行（ma_tool_execution 相当）が success で確定、起床フラグが立つ。
+    // 3. 同じ deliverySeq の再送は何も変えない（冪等）。
+    // 4. リソースは本文 PUBLISHED / マニフェスト REFERENCED、ステージからの参照は 3 件。
+    // 5. ライターを再取得してステージを読み、acknowledge すると一覧も参照も 0 件になる。
     @Test
     void stagesResourcesRowsWakeAndSettlementInOneMySqlTransaction() {
         String callId = "call-my-1";
@@ -156,6 +176,11 @@ class RuntimeStageMySqlIT {
                         + " AND owner_kind = 'RUNTIME_STAGE'", Integer.class, TENANT, session)).isZero();
     }
 
+    // 【補足】起床フラグが「誤って消されない」ことの確認:
+    // - 封印時に「保留中の起床なし」と申告しても、ステージに未処理分があれば is_wake_pending は 1 のままで、再試行時刻も「今」に保たれる。
+    // - 起床復旧ストア（JdbcWakeRecoveryStore）から見ても保留入力ありで、recordPending(false) で消そうとしても拒否される。
+    // - ライターが acknowledge で取り込み切った後の封印でようやく 0 になる。
+    // これが崩れると、ツール出力が取り込まれずにセッションが眠ったままになる。
     @Test
     void fencesSealAndRecordPendingThenClearsOnceDrainedOnMySql() {
         String callId = "call-my-fence";
@@ -191,6 +216,11 @@ class RuntimeStageMySqlIT {
         assertThat(headInt("is_wake_pending")).isZero();
     }
 
+    // 【補足】ステージ容量の制御:
+    // 1. 550 バイトの出力で起床閾値（512）を超え、起床フラグが立つ。
+    // 2. さらに 550 バイト + 小さな出力を送ると、合計がハード上限（1024）を超えるため seq 2 までで止まり hardCapReached=true。
+    // 3. それでも終了（terminal）イベントのための枠は予約されているので、seq 3 の終了は受け付けられ、実行は cancelled で確定する。
+    // → 出力が溢れても「終わった」という事実は必ず記録できる設計。
     @Test
     void enforcesTheWatermarkHardCapAndReservedTerminalSlotOnMySql() {
         String callId = "call-my-cap";
@@ -223,6 +253,9 @@ class RuntimeStageMySqlIT {
                 .isEqualTo("cancelled");
     }
 
+    // 【補足】セッションの廃止（retire）でステージの行と参照が全部消えること、その後に遅れて届いた終了バッチは
+    // ステージし直さずに実行行だけを確定（error）させることを確認する。
+    // deleteOwnerBatch は 1 回 10 件ずつ削除し、まだ残っていれば true を返すので、while で空になるまで回す。
     @Test
     void retirementClearsStagedRowsAndRefsOnMySql() {
         String callId = "call-my-retire";
@@ -263,17 +296,21 @@ class RuntimeStageMySqlIT {
                 .isEqualTo("error");
     }
 
+    // 【補足】ライターを（再）取得し、新しい世代番号を保存する。
     private void acquireWriter() {
         writerGeneration = tx.execute(status -> sessionStore.acquireWriter(
                 TENANT, session, TOKEN, new AcquireWriterRequest(WORKSPACE, "writer", 60_000L)))
                 .writerGeneration();
     }
 
+    // 【補足】ライターを封印する。WakeStamp は（版数, 保留中の起床があるか, 再試行時刻）を申告する情報。
     private void sealWriter(WakeStamp wake) {
         tx.execute(status -> sessionStore.sealWriter(TENANT, session, TOKEN,
                 new SealWriterRequest(WORKSPACE, "writer", writerGeneration, wake)));
     }
 
+    // 【補足】最初のジャーナル commit を JSON から CommitTransactionRequest に変換して実行する
+    // （本番の HTTP リクエスト経路と同じく Jackson でデシリアライズする形）。
     private void commitGenesis() throws Exception {
         String records = "{\"subtype\":\"session_execution_engine\"}\n"
                 + "{\"subtype\":\"managed_session_header_v1\"}\n";
@@ -300,6 +337,8 @@ class RuntimeStageMySqlIT {
         tx.execute(status -> sessionStore.commit(TENANT, session, TOKEN, request));
     }
 
+    // 【補足】ランタイムバインディングを作成 → 操作権を claim → READY に CAS 更新 → 操作権を解放し、
+    // 続いてランタイムセッションを ACQUIRING で登録して READY に更新する。ステージ処理が前提とする「実行環境が使える」状態を作る。
     private void seedReadyBindingAndSession() {
         RuntimeScope scope = new RuntimeScope(TENANT, WORKSPACE, "1", "/workspace",
                 "sha256:" + "1".repeat(64), "session");
@@ -309,7 +348,7 @@ class RuntimeStageMySqlIT {
                 bindingId, "owner-1", Duration.ofSeconds(60));
         Instant now = Instant.now();
         RuntimeLease lease = new RuntimeLease(
-                "inst-1", URI.create("http://127.0.0.1:9999"), "tok-1", "lease-1", 1L);
+                "inst-1", URI.create("http://127.0.0.1:9999"), "tok-1", "lease-1", 1L); // 実際には接続しないダミーのインスタンス URL
         bindingRepo.compareAndSet(claimed,
                 claimed.withState(RuntimeBindingRecord.State.READY, lease, now));
         bindingRepo.releaseOperation(bindingId, "owner-1", claimed.getOperationGeneration());
@@ -322,6 +361,7 @@ class RuntimeStageMySqlIT {
                 acquiring.withState(RuntimeSessionRecord.State.READY, now));
     }
 
+    // 【補足】シェル実行（kind=shell）のツール実行行を PREPARED 状態で登録する。ID には ":process" 接尾辞を付ける。
     private void seedPreparedProcess(String executionCallId) {
         String digest = "sha256:" + "2".repeat(64);
         ToolExecutionRecord candidate = new ToolExecutionRecord(
@@ -334,6 +374,7 @@ class RuntimeStageMySqlIT {
         bindingRepo.admitExecution(runtimeSessionRepo, executionRepo, candidate);
     }
 
+    // 【補足】ツール出力 1 件分のステージ要素（本文セグメント・ページ・マニフェストの 3 リソース）を組み立てる。
     private static Map<String, Object> outputEntry(
             String callId, long seq, String segId, String pageId, String manId, String content) {
         byte[] segment = content.getBytes(StandardCharsets.UTF_8);
@@ -354,6 +395,7 @@ class RuntimeStageMySqlIT {
         return entry;
     }
 
+    // 【補足】ツール実行の終了を表すステージ要素（封印済みマニフェスト 1 リソース + 終了状態）を組み立てる。
     private static Map<String, Object> terminalEntry(
             String callId, long seq, String manId, String executionStatus, boolean stopRequested) {
         byte[] manifest = ("{\"manifest\":\"" + manId + "\",\"sealed\":true}")
@@ -373,6 +415,7 @@ class RuntimeStageMySqlIT {
         return entry;
     }
 
+    // 【補足】リソース参照（ID・種類・長さ・SHA-256）を作る。
     private static Map<String, Object> ref(String id, String kind, byte[] bytes) {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("resourceId", id);
@@ -383,6 +426,7 @@ class RuntimeStageMySqlIT {
         return map;
     }
 
+    // 【補足】リソース参照に本体（Base64）を添えた要素を作る。
     private static Map<String, Object> resource(String id, String kind, byte[] bytes) {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("ref", ref(id, kind, bytes));
@@ -390,6 +434,7 @@ class RuntimeStageMySqlIT {
         return map;
     }
 
+    // 【補足】ma_session_head の指定列を読む（NULL は 0 扱い）。列名を文字列連結しているがテスト内の固定値のみ。
     private int headInt(String column) {
         Integer value = jdbc.queryForObject(
                 "SELECT " + column + " FROM ma_session_head WHERE session_id = ?",

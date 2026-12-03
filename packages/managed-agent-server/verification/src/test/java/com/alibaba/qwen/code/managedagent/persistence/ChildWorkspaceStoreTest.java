@@ -17,10 +17,18 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: JdbcChildWorkspaceStore.admit()（子エージェント実行（child run）用に、
+// 親ワークスペースから git worktree ベースの子ワークスペース（workspace_kind='CHILD_GIT'）を
+// 受け付ける処理）のテスト。
+// - 子ワークスペースは親と同じストレージ上に worktree を作るため、ローカルストレージでしか作れない。
+// - SSH 先や外部ストレージなど非ローカルの場合は、DB に何も書き込む前に拒否しなければならない。
+// - 同じ (parent, run) での再要求は冪等（idempotent）に同じ行を返す。
+// DB は H2 インメモリ（MySQL 互換モード）で、テストごとに新しく作る。
 class ChildWorkspaceStoreTest {
     private JdbcTemplate jdbc;
     private JdbcChildWorkspaceStore store;
 
+    // 【補足】本番スキーマを作り、親となるワークスペース 'workspace'（storage_id='storage'）を 1 件用意する。
     @BeforeEach
     void setup() {
         var source = new DriverManagerDataSource("jdbc:h2:mem:child-admission-" + UUID.randomUUID()
@@ -35,6 +43,9 @@ class ChildWorkspaceStoreTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"LOCAL", "UNREGISTERED"})
+    // 【補足】LOCAL（登録済みローカル）と UNREGISTERED（未登録＝暗黙のローカル扱い）のストレージでは受理され、
+    // 状態は PREPARING。2 回目の admit（時刻だけ違う）は最初の行をそのまま返し、
+    // 子ワークスペース行・操作（ma_operation）行が重複作成されないことを確認する。
     void admitsAndReplaysLocalChildWorkspaces(String kind) {
         alias("storage", kind);
         var first = store.admit("tenant", "parent", "run", binding("storage"), 1);
@@ -46,6 +57,7 @@ class ChildWorkspaceStoreTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"SSH_LOCAL", "EXTERNAL"})
+    // 【補足】SSH_LOCAL（SSH 先のディスク）や EXTERNAL（外部ストレージ）では拒否し、DB は一切変わらない。
     void refusesNonLocalStorageBeforeWritingAChildWorkspaceOrOperation(String kind) {
         alias("storage", kind);
         assertThatThrownBy(() -> store.admit("tenant", "parent", "run", binding("storage"), 1))
@@ -53,6 +65,9 @@ class ChildWorkspaceStoreTest {
         assertUnchanged();
     }
 
+    // 【補足】親が SSH 上のストレージなのに、呼び出し側がバインディングで別のローカルストレージ
+    // 'local-alias' を指定して制限をすり抜けようとしても拒否されること。判定は「親ワークスペースの
+    // 実際のストレージ」に基づかなければならない。
     @Test
     void cannotSubstituteALocalAliasForTheRemoteParentsStorage() {
         alias("storage", "SSH_LOCAL");
@@ -69,6 +84,8 @@ class ChildWorkspaceStoreTest {
                 .isEqualTo("storage");
     }
 
+    // 【補足】テスト用にストレージ行を作るヘルパー。LOCAL の場合は物理ストレージ（ma_storage_owner）も
+    // 作り、登録済み（REGISTERED）・マウント準備完了（READY）の状態にする。
     private void alias(String id, String kind) {
         jdbc.update("INSERT INTO ma_storage (tenant_id, storage_id, storage_kind) VALUES (?, ?, ?)",
                 "tenant", id, kind);

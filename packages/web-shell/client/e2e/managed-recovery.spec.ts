@@ -1,9 +1,24 @@
+// 【補足】このファイルの役割: Managed モード（ManagedAgentWebShell）のセッション「復旧（recovery）」を
+// E2E 検証する。Java サーバー側でターンが失敗したり、入力が実際に処理されたか確定しない
+// （input_unsettled）場合、サーバーは session.recovery で「次のターンを送ってよいか（nextTurnAllowed）」
+// を通知する。Web Shell はそれに従って送信ボタンを無効化し、取り消し（cancel）の完了確認や、
+// 送信失敗時の再試行をメッセージ一覧の中で扱う（入力欄の横に別のエラー箱を出さない）。
+// 画面は fixtures/managed-usability.html、API は page.route() で偽装する。
 import { expect, test, type Page } from '@playwright/test';
 import type {
   JavaAgentEvent,
   JavaAgentSession,
 } from '../components/managed/java-managed-agent-client';
 
+// 【補足】復旧シナリオを仕込んでセッション「Recover original task」を開くヘルパー。
+// - 既定: 2 ターン目（t2）が失敗し、recovery.state = awaiting_evidence（証拠待ち、送信不可）
+// - running=true: t2 が実行中（recovery なし）。キャンセル操作のテスト用
+// - options.state: 'ready'（送信可）/ 'operator_required'（運用者の対応が必要、送信不可）。
+//   このとき t2 のイベントを取り除き（events.splice(3)）、t1 までの履歴にする
+// - options.language / theme: 画面の言語とテーマ
+// API の振る舞い: /turns/cancel で cancelling に、/session-recovery/recheck で ready に変わる。
+// /sessions/create と /turns/submit は常に 503（ブラウザーのフィクスチャでは実際には実行しない）。
+// 戻り値の writes は書き込み系要求の記録、summary/operation はテスト中に書き換えて状態を進めるためのもの。
 async function installRecovery(
   page: Page,
   running = false,
@@ -81,6 +96,8 @@ async function installRecovery(
     replayed: false,
   };
   const operationReads: Record<string, unknown>[] = [];
+  // 【補足】トランスクリプトのイベント列。t1 は正常完了、t2 は途中まで出力して失敗（turn.failed）。
+  // map() で共通フィールド（eventId、terminal = 終端イベントかどうか）を付け足している。
   const events: JavaAgentEvent[] = [
     {
       sequence: 1,
@@ -246,6 +263,9 @@ async function installRecovery(
   return { errors, writes, summary, operation, operationReads };
 }
 
+// 【補足】Java 側でターンが失敗していても、送信可否はサーバーの復旧情報（recovery）が決めることを検証する。
+// awaiting_evidence の間は送信不可 → recovery を ready に書き換えると（再取得後に）送信可能になる。
+// 「Session recovery」の専用領域は表示しない（UI を増やさない方針）ことも確認する。
 test('recovery evidence controls sending even after Java failure @smoke', async ({
   page,
 }) => {
@@ -270,6 +290,10 @@ test('recovery evidence controls sending even after Java failure @smoke', async 
   expect(scenario.errors).toEqual([]);
 });
 
+// 【補足】実行中のターンを Cancel したあとページを再読み込みしても、新しいキャンセルを出し直さず、
+// 元のキャンセル操作（cancel-original）を /operations/query で追跡し続けることを検証する。
+// 確定するまでは「Stop requested; waiting for confirmation.」と送信不可を保ち、
+// 状態を cancelled / ready / completed に変えると表示が消えて送信可能になる。
 test('refresh tracks the original cancel operation until cancellation is confirmed @smoke', async ({
   page,
 }) => {
@@ -323,6 +347,9 @@ test('refresh tracks the original cancel operation until cancellation is confirm
   expect(scenario.errors).toEqual([]);
 });
 
+// 【補足】失敗表示がメッセージ一覧（ストリーム）の中だけにあり、入力欄の横などに
+// 別の復旧領域・alert・状態表示・ボタン（Check again 等）が出ていないことをまとめて確認する。
+// 英語と中国語（zh-CN）の両方の文言で検索している。
 async function expectNoExtraErrors(page: Page) {
   await expect(
     page.getByRole('region', { name: /Session recovery|会话恢复/ }),
@@ -330,6 +357,10 @@ async function expectNoExtraErrors(page: Page) {
   await expect(page.getByRole('alert')).toHaveCount(0);
   // No standalone failure/retry box beside the composer. Discard is allowed
   // inside the message stream, where it resolves the failed request.
+  // 日本語
+  // コンポーザーの横に独立した失敗/再試行の箱を出さない。Discard はメッセージストリーム内であれば
+  // 許される（そこで失敗した要求を解決する）。
+  // 【補足】ページ全体のボタン数とストリーム内のボタン数が一致すれば、ストリーム外には無いと言える。
   const stream = page.locator('[data-web-shell-message-list]');
   const requestAction =
     /^(Retry the same request|Discard this request|重试同一请求|丢弃本次请求)$/;
@@ -348,6 +379,9 @@ async function expectNoExtraErrors(page: Page) {
   ).toHaveCount(0);
 }
 
+// 【補足】メッセージ内の再試行（Ctrl+Y、keyboard=true ならキー操作）を実行し、
+// 再送された /turns/submit が元の要求と同じ sessionId・input・idempotencyKey であること
+// （サーバー側で同じ要求として重複排除できること）を確認する。
 async function retryInMessage(
   page: Page,
   scenario: Awaited<ReturnType<typeof installRecovery>>,
@@ -383,6 +417,7 @@ async function retryInMessage(
   });
 }
 
+// 【補足】環境変数 MANAGED_RECOVERY_SCREENSHOTS が指定されたときだけ、そのディレクトリへスクリーンショットを保存する。
 async function capture(page: Page, name: string) {
   const output = process.env['MANAGED_RECOVERY_SCREENSHOTS'];
   if (output)
@@ -392,6 +427,10 @@ async function capture(page: Page, name: string) {
     });
 }
 
+// 【補足】テーマ（light/dark）× 状態の組み合わせを中国語 UI で検証する:
+// - request-error: 送信すると 503 でメッセージ内にエラーが 1 つだけ出て、そこから再試行できる
+// - operator_required: 運用者向けの説明がエラーとして 1 つだけ出て、送信は無効
+// - ready: 送信可能で、エラーも書き込みも無い
 for (const theme of ['light', 'dark'] as const) {
   for (const state of [
     'request-error',
@@ -453,6 +492,9 @@ for (const theme of ['light', 'dark'] as const) {
   }
 }
 
+// 【補足】幅 390px の英語 UI で、送信失敗がメッセージ一覧の中に表示され画面内に見えること、
+// 再試行できることを検証する。再読み込み後は「The previous message was not confirmed」として
+// 未確認の要求が表示され、そこからも同じ要求を再試行できる。
 test('request failure stays in the message stream on a narrow English screen', async ({
   page,
 }) => {

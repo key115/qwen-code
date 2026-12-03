@@ -12,6 +12,16 @@ import {
   parseSubagentsSnapshot,
 } from './types.js';
 
+// 【補足】このファイルの役割: src/subagents/ledger.ts の SubagentsLedger（サブエージェント台帳）の単体テスト。
+// 台帳は orchestrator/live-session.ts から使われ、委譲ジョブ（harness）や監視タスク（proactive）の
+// 状態・出力を集計して Live Host の一覧ウィンドウへ送る。ここでは主に次を検証する:
+// - 状態ごとの件数（counts）が、表示対象から外れた（ページ外・アーカイブ済み）タスクも含めて正しいこと
+// - 終了済みタスクへの遅延イベント（late replay）を無視すること
+// - スナップショットのバイト数上限・制御文字除去・ページングの安定性
+// - 変更通知のデバウンス（150ms）と dispose() 後のタイマー停止
+
+// 【補足】最小構成の SubagentTask を作るヘルパー。status の型はリテラル型のユニオン
+// （'running' | 'completed' | ...）で、Java の enum に近いが実体はただの文字列。
 function task(
   id: string,
   status:
@@ -32,9 +42,13 @@ function task(
   };
 }
 
+// 【補足】最後のテストで偽タイマー（fake timers）を使うため、各テスト後に実タイマーへ戻す。
 afterEach(() => vi.useRealTimers());
 
 describe('SubagentsLedger', () => {
+  // 【補足】監視型 proactive タスク（source が audio/camera 等）が cancelled になった場合は
+  // 「ユーザーが監視を止めた＝正常終了」なので completed として数える。一方 timer 由来や harness の
+  // cancelled はそのまま cancelled。タスク自体の status 表示は 'cancelled' のまま残ることも確認する。
   it('counts cancelled monitors as completed while keeping their cancellation detail and other terminal outcomes', () => {
     const ledger = new SubagentsLedger();
     for (const [id, kind, source, status] of [
@@ -64,6 +78,10 @@ describe('SubagentsLedger', () => {
     ledger.dispose();
   });
 
+  // 【補足】監視タスクが一覧の 1 ページ目（最大 32 件）から押し出されて見えなくなっても、
+  // その cancelled→completed の集計が保たれること。cancel をページ外に押し出す前/後の両順序で確認する。
+  // その後に同じ cancelled を upsert/update で再送しても二重計上されない（counts が変わらない）ことも見る。
+  // 41 件中 32 件が表示されるので omitted（省略件数）は 9。
   it.each([false, true])(
     'retains cancelled monitor completion counts outside the first page (cancel first: %s)',
     (cancelFirst) => {
@@ -97,6 +115,9 @@ describe('SubagentsLedger', () => {
     },
   );
 
+  // 【補足】「Needs you（要対応）」の件数 needsAttention は、ユーザーの操作（権限承認など）を待つ
+  // 'waiting' のタスクだけを数える。通知待ちの監視タスク・読み上げ中・キュー待ち・失敗・中断は含めない
+  // （含めると UI に偽の要対応バッジが出る）。waiting が running に戻れば 0 になることも確認する。
   it('counts only actionable waiting tasks as Needs you, not queued announcements, failures or interruptions', () => {
     const ledger = new SubagentsLedger();
     ledger.upsert({
@@ -137,6 +158,8 @@ describe('SubagentsLedger', () => {
     ledger.dispose();
   });
 
+  // 【補足】一番古い waiting タスクが表示範囲外に押し出されても needsAttention に数え続けること、
+  // そして失敗/中断の件数は別枠として保たれることを確認する。
   it('preserves waiting attention outside detail retention while archived failures stay separate', () => {
     const ledger = new SubagentsLedger();
     ledger.upsert({ ...task('waiting:oldest'), status: 'waiting' });
@@ -166,6 +189,8 @@ describe('SubagentsLedger', () => {
     ledger.dispose();
   });
 
+  // 【補足】同じ id の upsert は 1 タスクとして扱い（重複排除）、終了状態は後から来た upsert で
+  // running に戻らないこと。件数は表示件数（32 件）とは独立に全 40 件分を集計する。
   it('deduplicates logical tasks, keeps terminal states and counts independently of visible retention', () => {
     const ledger = new SubagentsLedger();
     for (let i = 0; i < 40; i++) ledger.upsert(task(`harness:${i}`));
@@ -189,6 +214,10 @@ describe('SubagentsLedger', () => {
     expect(parseSubagentsSnapshot(snapshot)).toBeDefined();
   });
 
+  // 【補足】実行中タスクは 100 件あっても詳細（出力）をすべて保持し、page(offset) で 32 件ずつ
+  // 取り出せること。全ページ合わせて重複なく 100 件になること、出力追加で並び順が変わらないこと
+  // （UI のスクロール位置がずれないため）、返り値が内部状態のコピーであること（呼び出し側が
+  // 書き換えても台帳は汚れない）を検証する。
   it('retains every active detail and pages them without reordering on output', () => {
     const ledger = new SubagentsLedger();
     for (let index = 0; index < 100; index++)
@@ -224,6 +253,9 @@ describe('SubagentsLedger', () => {
     ledger.dispose();
   });
 
+  // 【補足】終了済みタスクの詳細は最大 32 件まで保持し、古いものは捨てるが completed 件数（40）は残す。
+  // 実行中タスク（active）は捨てない。捨てた done:00 に遅れて完了イベントが再送されても、
+  // 新規タスクとして復活しない（ページ内容が変わらない）ことを確認する。
   it('evicts only old terminal history, keeps archived counts, and ignores archived terminal replay', () => {
     const ledger = new SubagentsLedger();
     ledger.upsert(task('active'));
@@ -244,6 +276,8 @@ describe('SubagentsLedger', () => {
     ledger.dispose();
   });
 
+  // 【補足】completed になったタスクに対する遅延した出力・状態更新・重複 result はすべて無視する。
+  // バックエンドからのイベントは順不同で届き得るため、確定した結果を上書きさせない。
   it('ignores late output and status replay for completed tasks', () => {
     const ledger = new SubagentsLedger();
     ledger.upsert(task('job:1'));
@@ -255,6 +289,10 @@ describe('SubagentsLedger', () => {
     expect(ledger.snapshot()).toEqual(before);
   });
 
+  // 【補足】巨大な多バイト文字列（中文・絵文字）や大量の出力を入れても、JSON 化した
+  // スナップショットが MAX_SUBAGENTS_SNAPSHOT_BYTES 以内に収まること（Host への送信上限）、
+  // 出力が切り詰められたら outputTruncated が立つこと、ANSI エスケープ（\u001b[31m 等）が除去されることを確認。
+  // 最後に、管理側が行へ canStop/stopReason を付け足しても検証関数を通る（予算に余裕がある）ことを見る。
   it('bounds UTF-8 snapshots and public output, retains counts and strips terminal controls', () => {
     const ledger = new SubagentsLedger();
     for (let i = 0; i < 32; i++) {
@@ -283,6 +321,9 @@ describe('SubagentsLedger', () => {
     expect(parseSubagentsControlResult({ type: 'page', page })).toBeDefined();
   });
 
+  // 【補足】変更通知のデバウンス: 連続した append は 150ms 後に 1 回だけ通知され、その時点の最新出力
+  // （'hello world'）を含むこと。dispose() 後は保留中のタイマーが止まり、追加の通知が出ないこと。
+  // vi.useFakeTimers()/advanceTimersByTime() で時間を進めて検証する。
   it('coalesces updates, publishes latest state and stops timers on disposal', () => {
     vi.useFakeTimers();
     const changed = vi.fn();

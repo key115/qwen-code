@@ -17,9 +17,24 @@ import {
   TelemetryTarget,
 } from './index.js';
 
+// 【補足】このファイルの役割: telemetry/config.ts にある「テレメトリ設定を解決する」関数群の単体テスト。
+// - resolveTelemetrySettings(): CLI 引数（argv）・環境変数（env）・settings.json の 3 か所から
+//   テレメトリ設定を集め、優先順位「argv > env > settings > 既定値」で 1 つにまとめる。
+//   packages/cli/src/config/config.ts の loadCliConfig 系処理や
+//   packages/cli/src/serve/run-qwen-serve.ts（デーモン起動）から呼ばれる。
+// - resolveUsageStatisticsEnabled() / resolveExtensionTelemetryProxy(): 拡張機能の
+//   インストール等（packages/cli/src/commands/extensions/*.ts）で利用統計の送信可否と
+//   送信に使うプロキシを決める。
+// - 不正値は黙って無視せず例外にする（設定ミスに気付けるようにする）ことも検証している。
+
+// 【補足】resolveTelemetrySettings の第 1 引数の型を取り出している。
+// Parameters<typeof fn> は「関数 fn の引数の型をタプルで得る」TypeScript の組み込み型で、[0] は第 1 引数。
+// Java ではメソッドの引数型を型として再利用する手段がないので、TypeScript 特有の書き方。
 type Options = Parameters<typeof resolveTelemetrySettings>[0];
 
 describe('telemetry/config helpers', () => {
+  // 【補足】環境変数の文字列を真偽値に変換する関数。'true' と '1' だけが true で、
+  // 'TRUE' のような大文字表記も含めそれ以外はすべて false（未設定のみ undefined）という厳密な仕様を固定する。
   describe('parseBooleanEnvFlag', () => {
     it('returns undefined for undefined', () => {
       expect(parseBooleanEnvFlag(undefined)).toBeUndefined();
@@ -37,6 +52,8 @@ describe('telemetry/config helpers', () => {
     });
   });
 
+  // 【補足】利用統計（usage statistics）を送るかどうかの判定。
+  // 既定は true、settings で上書き可能、さらに環境変数 QWEN_USAGE_STATISTICS_ENABLED が最優先。
   describe('resolveUsageStatisticsEnabled', () => {
     it('defaults to true when neither env nor settings are set', () => {
       expect(resolveUsageStatisticsEnabled(undefined, {})).toBe(true);
@@ -66,6 +83,9 @@ describe('telemetry/config helpers', () => {
     });
   });
 
+  // 【補足】拡張機能まわりのテレメトリ送信で使うプロキシ URL を決める関数。
+  // 優先順位: settings.proxy → HTTPS_PROXY → https_proxy → HTTP_PROXY → http_proxy。
+  // 社内ネットワーク等でプロキシ経由でしか外に出られない環境で、送信が直接接続にならないようにするため。
   describe('resolveExtensionTelemetryProxy', () => {
     it('returns undefined when nothing is configured', () => {
       expect(resolveExtensionTelemetryProxy(undefined, {})).toBeUndefined();
@@ -92,6 +112,12 @@ describe('telemetry/config helpers', () => {
       // chain mirrors the session's (`packages/cli/src/config/config.ts`), so
       // dropping or swapping a middle term has to red here instead of only
       // changing which hosts reach the sanctioned egress.
+      //
+      // 日本語
+      // 残りの候補についても、隣り合う 2 つの優先関係を 1 つずつ個別に固定する。この優先順の連鎖は
+      // セッション側（`packages/cli/src/config/config.ts`）と同じ並びなので、途中の候補を消したり
+      // 入れ替えたりしたら、「許可された出口（egress）へ届くホストが黙って変わる」だけで終わらず、
+      // ここでテストが赤（失敗）になる必要がある。
       expect(
         resolveExtensionTelemetryProxy(undefined, {
           https_proxy: 'http://lower-https:2',
@@ -107,6 +133,8 @@ describe('telemetry/config helpers', () => {
       ).toBe('http://upper-http:3');
       // `HTTP_PROXY` alone is the corporate/CI shape that exports no
       // `HTTPS_PROXY`: dropping that term sends the upload direct.
+      // `HTTP_PROXY` だけが設定されているのは、`HTTPS_PROXY` を設定しない社内ネットワークや CI でよくある形。
+      // この候補を落とすと、送信がプロキシを通らず直接接続になってしまう。
       expect(
         resolveExtensionTelemetryProxy(undefined, {
           HTTP_PROXY: 'http://upper-http:3',
@@ -122,6 +150,8 @@ describe('telemetry/config helpers', () => {
     it('returns the raw value without normalizing (normalization lives in getTelemetryConfig)', () => {
       // A SOCKS value must pass through untouched: getTelemetryConfig drops
       // it in a try/catch so telemetry can never abort the mutation.
+      // SOCKS の値もそのまま通す必要がある。値の検査は getTelemetryConfig 側が try/catch の中で行い、
+      // 不正なら捨てるので、テレメトリの都合で本来の操作（拡張機能のインストール等）が中断されることはない。
       expect(resolveExtensionTelemetryProxy('socks5h://h:1', {})).toBe(
         'socks5h://h:1',
       );
@@ -129,6 +159,8 @@ describe('telemetry/config helpers', () => {
     });
   });
 
+  // 【補足】送信先（target）の文字列 'local' / 'gcp' を TelemetryTarget 列挙型（enum）へ変換する。
+  // 知らない値は undefined を返し、呼び出し側（resolveTelemetrySettings）がエラーにする。
   describe('parseTelemetryTargetValue', () => {
     it('parses string values', () => {
       expect(parseTelemetryTargetValue('local')).toBe(TelemetryTarget.LOCAL);
@@ -148,6 +180,8 @@ describe('telemetry/config helpers', () => {
   });
 
   describe('resolveTelemetrySettings', () => {
+    // 【補足】settings 側の全項目に値を入れたもの。各テストの基準データとして使う。
+    // `'grpc' as const` は型を string ではなくリテラル型 'grpc' に絞る指定（ユニオン型 'grpc' | 'http' に代入するため）。
     const allSettings = {
       enabled: false,
       target: TelemetryTarget.LOCAL,
@@ -160,6 +194,7 @@ describe('telemetry/config helpers', () => {
       outfile: 'settings.log',
     };
     // Resolved fields that none of the full-object cases set.
+    // オブジェクト全体を比較するテストで、どのケースも設定しない（＝解決後の既定値になる）項目。
     const unsetFields = {
       otlpTracesEndpoint: undefined,
       otlpLogsEndpoint: undefined,
@@ -176,6 +211,8 @@ describe('telemetry/config helpers', () => {
       expect(resolved).toEqual({ ...allSettings, ...unsetFields });
     });
 
+    // 【補足】優先順位の中核テスト。1) env と settings だけ → env が勝つ。
+    // 2) さらに argv を加える → argv に存在する項目だけ argv が勝ち、argv に無い項目は env の値が残る。
     it('uses env over settings and argv over env', async () => {
       const settings = {
         ...allSettings,
@@ -223,6 +260,7 @@ describe('telemetry/config helpers', () => {
         settings,
       });
       // argv has no userId or sensitive-span flags, so those stay from env.
+      // argv には userId や機密スパン属性のフラグが無いので、それらは env の値のまま残る。
       expect(resolvedArgv).toEqual({
         ...fromEnv,
         enabled: false,
@@ -234,12 +272,14 @@ describe('telemetry/config helpers', () => {
       });
     });
 
+    // 【補足】プロンプト本文などの機密データをスパン属性に含めるかどうかは、安全側（false）が既定であることを確認する。
     it('defaults includeSensitiveSpanAttributes to false', async () => {
       const resolved = await resolveTelemetrySettings({});
 
       expect(resolved.includeSensitiveSpanAttributes).toBe(false);
     });
 
+    // 【補足】userId は前後の空白を除去する（内部の空白はそのまま）。'0' のような falsy に見える文字列も有効値として扱う。
     it('resolves and normalizes the telemetry user ID', async () => {
       const resolvedFromSettings = await resolveTelemetrySettings({
         settings: { userId: '  user α  beta  ' },
@@ -271,6 +311,8 @@ describe('telemetry/config helpers', () => {
       expect(resolved.userId).toBeUndefined();
     });
 
+    // 【補足】settings.json は手書きされうるので、型定義上ありえない数値が入ってきても例外で知らせることを確認する。
+    // `@ts-expect-error` は「次の行は型エラーになるはず」という宣言で、わざと不正な値を渡すために使っている。
     it('rejects a non-string telemetry user ID setting', async () => {
       await expect(
         resolveTelemetrySettings({
@@ -282,6 +324,7 @@ describe('telemetry/config helpers', () => {
       ).rejects.toThrow(/telemetry\.userId.*must be a string.*number/);
     });
 
+    // 【補足】機密スパン属性 1 つあたりの最大文字数の既定値は 1MiB（1024 * 1024）。
     it('defaults sensitiveSpanAttributeMaxLength to 1MiB', async () => {
       const resolved = await resolveTelemetrySettings({});
       const resolvedMaxLength: number =
@@ -328,6 +371,7 @@ describe('telemetry/config helpers', () => {
       expect(resolvedFromEnv.sensitiveSpanAttributeMaxLength).toBe(131_072);
     });
 
+    // 【補足】境界値テスト: 上限値ちょうど（SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH_LIMIT）は settings でも env でも受け付ける。
     it('accepts sensitiveSpanAttributeMaxLength at the configured maximum', async () => {
       const max = SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH_LIMIT;
       for (const options of [
@@ -343,6 +387,8 @@ describe('telemetry/config helpers', () => {
       }
     });
 
+    // 【補足】0・小数・負数・上限+1・NaN をそれぞれ拒否し、エラーメッセージに実際の値が含まれることを確認する。
+    // `as const` によりタプルの各要素の型が保たれ、分割代入で [数値, 正規表現] として取り出せる。
     it('rejects invalid sensitiveSpanAttributeMaxLength settings', async () => {
       for (const [sensitiveSpanAttributeMaxLength, message] of [
         [0, /sensitiveSpanAttributeMaxLength.*got 0/i],
@@ -362,6 +408,8 @@ describe('telemetry/config helpers', () => {
       }
     });
 
+    // 【補足】it.each は同じテストを引数違いで繰り返す仕組み（JUnit の @ParameterizedTest に相当）。
+    // テスト名の %s に各行の先頭要素が埋め込まれる。ここでは数値以外の型（文字列・真偽値）を拒否するか確認する。
     it.each([
       ['string', '1024'],
       ['boolean', true],
@@ -388,6 +436,8 @@ describe('telemetry/config helpers', () => {
         ).rejects.toThrow(message);
 
       // None of these values holds a regex metacharacter.
+      // これらの値には正規表現のメタ文字が含まれないので、そのまま RegExp に埋め込んでよい。
+      // 【補足】'1e3'（指数表記）や 2^53（Number.MAX_SAFE_INTEGER + 1）も拒否される。env は整数の 10 進表記のみ許可。
       for (const value of ['', '   ', 'abc', '1e3', '0', '9007199254740992']) {
         await expectRejected(value, new RegExp(`${name}.*got '${value}'`));
       }
@@ -397,6 +447,8 @@ describe('telemetry/config helpers', () => {
       );
     });
 
+    // 【補足】独自の QWEN_TELEMETRY_OTLP_ENDPOINT が無ければ、OpenTelemetry 標準の環境変数を使う。
+    // テスト名の「GEMINI var」は fork 元（Gemini CLI）時代の名残で、現在の独自変数は QWEN_ 接頭辞。
     it('falls back to OTEL_EXPORTER_OTLP_ENDPOINT when GEMINI var is missing', async () => {
       const resolved = await resolveTelemetrySettings({
         env: { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://otel:4317' },
@@ -405,6 +457,7 @@ describe('telemetry/config helpers', () => {
       expect(resolved.otlpEndpoint).toBe('http://otel:4317');
     });
 
+    // 【補足】OTLP のプロトコルは 'grpc' / 'http' のみ。未知の値やターゲットは起動時に例外にする。
     it('throws on unknown protocol values', async () => {
       await expect(
         resolveTelemetrySettings({
@@ -419,6 +472,8 @@ describe('telemetry/config helpers', () => {
       ).rejects.toThrow(/Invalid telemetry target/i);
     });
 
+    // 【補足】OpenTelemetry では traces / logs / metrics の 3 種類のシグナル（signal）ごとに
+    // 別の送信先（endpoint）を指定できる。設定しなかったシグナルは undefined（共通 endpoint を使う）。
     it('resolves per-signal endpoints from OTEL_ env vars', async () => {
       const resolved = await resolveTelemetrySettings({
         env: {
@@ -462,6 +517,12 @@ describe('telemetry/config helpers', () => {
     });
   });
 
+  // 【補足】リソース属性（resource attributes）: OpenTelemetry で「どのサービス・環境から来たデータか」を
+  // 表すキー・値のラベル（例: service.name, team=platform）。全テレメトリデータに付与される。
+  // ここでは次のルールを検証する:
+  // 1. env の OTEL_RESOURCE_ATTRIBUTES（"k=v,k=v" 形式）と settings.resourceAttributes をマージし、settings が勝つ。
+  // 2. session.id と service.version はシステムが付けるので、ユーザー指定は捨てて警告を出す（なりすまし防止）。
+  // 3. service.name は OTEL_SERVICE_NAME > settings > OTEL_RESOURCE_ATTRIBUTES の順。
   describe('resolveTelemetrySettings — resource attributes', () => {
     it('returns undefined resourceAttributes when nothing set', async () => {
       const resolved = await resolveTelemetrySettings({});
@@ -549,6 +610,7 @@ describe('telemetry/config helpers', () => {
         env: { OTEL_SERVICE_NAME: '   ' },
       });
       // No user attrs → resourceAttributes stays undefined.
+      // ユーザー指定の属性が無い → resourceAttributes は undefined のまま。
       expect(resolved.resourceAttributes).toBeUndefined();
     });
 
@@ -567,6 +629,7 @@ describe('telemetry/config helpers', () => {
       });
       expect(resolved.resourceAttributeWarnings).toBeDefined();
       // Expect at least: malformed pair, reserved service.version, empty key, non-string value.
+      // 少なくとも次の 4 件を期待する: 形式不正のペア（'bogus'）、予約済みの service.version、空のキー、文字列でない値。
       expect(resolved.resourceAttributeWarnings!.length).toBeGreaterThanOrEqual(
         4,
       );
@@ -612,6 +675,8 @@ describe('telemetry/config helpers', () => {
     });
   });
 
+  // 【補足】メトリクスにセッション ID を付けるかどうか。セッション ID は値の種類が無限に増える
+  // （高カーディナリティ）ため、メトリクス基盤の負荷を考えて既定は false。env が settings を上書きする。
   describe('resolveTelemetrySettings — metrics.includeSessionId', () => {
     it.each<[string, Options, boolean]>([
       ['defaults to false', {}, false],

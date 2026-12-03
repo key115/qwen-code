@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 権限ルール（例: Bash(npm install:*)）が何を許可・拒否するのかを、
+// 人が読める英文 1 行で説明する小さな表示部品。
+// 呼び出し元: AddPermissionRules.tsx（保存先選択画面のルール一覧）と RuleDetails.tsx（ルール詳細画面）。
 import type React from 'react';
 import { Text } from 'ink';
 import type { PermissionRuleValue } from '@qwen-code/core';
@@ -28,6 +31,8 @@ interface PermissionRuleDescriptionProps {
 export function PermissionRuleDescription({
   ruleValue,
 }: PermissionRuleDescriptionProps): React.JSX.Element | null {
+  // 【補足】Bash ルールの書式: 末尾が ":*" なら前方一致（そのコマンドで始まる任意のコマンド）、
+  // それ以外は完全一致。slice(0, -2) で末尾 2 文字（:*）を除いて接頭辞を取り出す。
   if (ruleValue.toolName === 'Bash') {
     if (ruleValue.ruleContent) {
       if (ruleValue.ruleContent.endsWith(':*')) {
@@ -62,5 +67,6 @@ export function PermissionRuleDescription({
   // For non-Bash tools with ruleContent (e.g., Read with path patterns)
   // Bash 以外のツールで条件がある場合。
   // たとえば Read のパスパターン。
+  // 【補足】null を返すと何も描画しない（React の慣例）。呼び出し側はルール文字列だけを表示することになる。
   return null;
 }

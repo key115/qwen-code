@@ -26,6 +26,15 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ManagedAgentStore.findMessagePage()（セッションのメッセージ一覧 ma_message を
+// カーソル方式で前後にページングして返す API）の単体テスト。
+// 前提知識:
+//   - メッセージは公開イベントから「射影（projection）」で作られる。ma_event_stream.covered_sequence は
+//     射影済みのイベント番号、last_sequence は発行済みの最新番号。射影が追いついていない部分は読めない。
+//   - カーソルは (シーケンス, item_id) の組を含む文字列（Base64）で、セッションのスコープや方向、射影バージョンも埋め込まれる。
+//   - 読み取りは読み取り専用・REPEATABLE READ のトランザクション（view）で行い、1 回の一覧で一貫した状態を見る。
+// CountingJdbc は ma_message から実際に読んだ行数（messageReads）を数え、必要な行だけ読んでいるかを検証するための部品。
+// dataSource() は protected で、ManagedMessagePagingMySqlIT が実 MySQL に差し替える。
 class ManagedMessagePagingTest {
     private CountingJdbc jdbc;
     private ManagedAgentStore store;
@@ -55,6 +64,9 @@ class ManagedMessagePagingTest {
                 + "last_sequence,covered_sequence,gmt_modified) VALUES(?,?,'SESSION','',0,0,0)", "tenant", "session");
     }
 
+    // 【補足】seed(): count 件のメッセージを一括 INSERT し、射影の進捗を count まで進める。
+    // ties=true なら 2 件ずつ同じシーケンス番号にして「同順位（タイ）」を作る（カーソルが item_id まで含む必要があることの検証用）。
+    // progress(): 射影済み番号と最新番号を設定する。read(): 読み取り専用トランザクション内で 1 ページ取得する。
     private void seed(int count, boolean ties) {
         List<Object[]> rows = new ArrayList<>();
         for (int index = 1; index <= count; index++) {
@@ -76,6 +88,8 @@ class ManagedMessagePagingTest {
         return view.execute(status -> store.findMessagePage("tenant", "session", cursor, limit, backward));
     }
 
+    // 【補足】1 万件あっても最新ページ（後ろ向き、2 件）は 2 行しか読まない（全件読み込みやスナップショット作成をしない）こと、
+    // 返るリストは変更不可、次のページも 2 行だけ読むことを確認する。巨大セッションでも一覧が速いことの保証。
     @Test
     void latestPageReadsOnlySelectedMessagesWithoutAnySnapshot() {
         seed(10000, false);
@@ -90,6 +104,8 @@ class ManagedMessagePagingTest {
         assertThat(jdbc.messageReads).isEqualTo(4);
     }
 
+    // 【補足】同順位を含む 205 件を 7 件ずつ前向き・後ろ向きの両方でたどり、重複も欠落もなく全件が正しい順で得られること、
+    // hasMore と nextCursor の有無が常に一致することを確認する。カーソルがシーケンスだけだと同順位の行を飛ばしてしまう。
     @Test
     void fullTupleCursorPagesTiesWithoutDuplicatesInBothDirections() {
         seed(205, true);
@@ -109,6 +125,9 @@ class ManagedMessagePagingTest {
         }
     }
 
+    // 【補足】最新番号（20）が射影済み番号（2）より先に進んでいるとき:
+    // 後ろ向き（最新から）の読み取りは coveredSequence=2 を返し、クライアントは 3 以降をイベントストリームで受け取れる（引き継ぎ点）。
+    // 前向きで最後まで読む場合は、未射影の部分があるので 503 message_projection_pending（後で再試行）にする。
     @Test
     void streamHandoffUsesProjectionProgressRatherThanUnprojectedHead() {
         seed(2, false);
@@ -122,6 +141,8 @@ class ManagedMessagePagingTest {
                 }).hasMessageContaining("pending messages");
     }
 
+    // 【補足】射影済み番号（2）がリプレイ下限（replay_floor_sequence=10: これより前のイベントはもう再送できない）より低いと、
+    // 3〜9 の履歴がどこからも取得できず欠落する。黙って飛ばさず 503 で拒否することを確認する。
     @Test
     void refusesAProjectionBelowTheReplayFloorRatherThanSkippingHistory() {
         seed(2, false);
@@ -134,6 +155,9 @@ class ManagedMessagePagingTest {
                 }).hasMessageContaining("pending messages");
     }
 
+    // 【補足】前向きのエクスポート中に、既存メッセージが更新され新メッセージ（item 4）が追加された場合:
+    // 2 ページ目に含まれる「メンバー」は 1 ページ目時点の範囲（〜シーケンス 3）に固定され item 4 は含まれないが、
+    // 含まれる item 2 の内容は最新（in_progress、lastSequence=4）を返す。スナップショットのコピーは作らない。
     @Test
     void exportPinsMembershipButReadsUpdatedBodiesWithoutPublishingSnapshot() {
         seed(3, false);
@@ -152,6 +176,8 @@ class ManagedMessagePagingTest {
         assertThat(second.hasMore()).isFalse();
     }
 
+    // 【補足】不正なカーソルの拒否: 方向が違う、形式が壊れている、別セッションのスコープに改ざんされている、
+    // 射影バージョンが変わった（射影が作り直された後の古いカーソル）。カーソルは利用者から来るので改ざんを前提に検証する。
     @Test
     void rejectsWrongScopeDirectionMalformedAndRebuiltCursors() {
         seed(3, false);
@@ -168,6 +194,8 @@ class ManagedMessagePagingTest {
         assertThatThrownBy(() -> read(cursor, 1, true)).hasMessageContaining("projection changed");
     }
 
+    // 【補足】応答のバイト予算（8 MiB）を超える行は、本文を読み込む前に（サイズの先読みで）拒否し、ma_message の本文は 1 行も読まない。
+    // あわせて limit は 1〜100 の範囲であること、別テナントからは not found になることを確認する。
     @Test
     void rejectsOversizedLookaheadBeforeLoadingBodyAndValidatesLimitsAndTenant() {
         seed(2, false);
@@ -180,6 +208,8 @@ class ManagedMessagePagingTest {
                 .hasMessageContaining("not found");
     }
 
+    // 【補足】本文が別リソース（ma_resource）に保存されたメッセージは、そのリソースを読んで内容を返す。
+    // ダイジェスト（sha256）が違えば "digest differs"、リソースが別テナントに属していれば "unavailable" で拒否する。
     @Test
     void loadsSelectedResourcePartsWithTheirExistingScopeAndDigestChecks() throws Exception {
         seed(1, false);
@@ -196,6 +226,7 @@ class ManagedMessagePagingTest {
         assertThatThrownBy(() -> read(null, 1, true)).hasMessageContaining("unavailable");
     }
 
+    // 【補足】リソース行の byte_length が 1 と偽っていても、実際のバイト数で予算を判定して拒否する（申告値を信用しない）。
     @Test
     void budgetsActualResourceBytesBeforeLoadingASelectedBody() {
         seed(1, false);
@@ -215,6 +246,8 @@ class ManagedMessagePagingTest {
         return "page-parts";
     }
 
+    // 【補足】ページには、含まれるメッセージのターンについて最新の制御イベント（turn.completed 等の終端イベント）も添えて返す。
+    // クライアントがメッセージ一覧だけからターンの完了状態を判断できるようにするため【推測】。
     @Test
     void includesOnlyLatestControlStatesOfTheSelectedTurns() {
         seed(3, false);

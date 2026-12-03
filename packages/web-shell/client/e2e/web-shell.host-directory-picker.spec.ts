@@ -4,9 +4,26 @@ import {
   installMockDaemon,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 「ワークスペース追加（Add workspace）」ダイアログの「Browse…」で、
+// 埋め込み先ホストが提供するディレクトリ選択（onPickWorkspaceDirectory コールバック）を使う流れの E2E テスト。
+// ハーネス host-directory-picker-harness.tsx がホスト側の偽実装を提供し、テストは
+// 'host-picker-result' カスタムイベントで選択結果を返す（completePicker）。
+// 検証項目: キーボード操作とフォーカスの戻り先、選択待ち中のフォーカス退避、スクロール位置の保持、
+// 選んだだけでは登録せず「Add」で初めて POST /workspaces すること、ダイアログを閉じた後の遅れた結果の無視、
+// ホスト失敗時にネイティブピッカーへフォールバックしないこと、ホスト未提供時はネイティブピッカーを使うこと、
+// Git clone の親ディレクトリ選択。
+//
+// 【補足】REMOTE_ORIGIN はページとは別オリジンのデーモン（クロスオリジン接続）を模すためのアドレス。
 const REMOTE_ORIGIN = 'http://127.0.0.1:5199';
 const PICKED_PATH = '/srv/host-selected';
 
+// 【補足】ハーネスページを開く共通処理。options:
+// - remote: デーモンを別オリジン（REMOTE_ORIGIN）に置く。
+// - native: デーモンが OS ネイティブのディレクトリ選択（POST /workspace-directory-picker）に対応していると通知する。
+// - host: false ならホストのコールバックを渡さない。interactiveHost: ホスト側の選択画面を実際に表示する。
+// - gitClone: Git リポジトリを clone して追加する機能を有効にする。
+// ネイティブピッカー API の呼び出し回数を nativeRequests() で返し、「ホスト優先で呼ばれていない」ことを検証に使う。
+// `...(cond ? [x] : [])` は条件付きで配列要素を足すスプレッド構文。
 async function openHarness(
   page: Page,
   testInfo: TestInfo,
@@ -67,10 +84,12 @@ async function openHarness(
   return { daemon, scenario, nativeRequests: () => nativeRequests };
 }
 
+// 【補足】「Add workspace」ダイアログ本体のロケーター。
 function dialog(page: Page) {
   return page.locator('[data-web-shell-dialog-title="Add workspace"]');
 }
 
+// 【補足】「Add workspace」ボタンは親要素のホバーで表示されるため、先に親をホバーしてからクリックする【推測】。
 async function openDialog(page: Page) {
   const add = page.getByRole('button', { name: 'Add workspace', exact: true });
   await add.locator('../..').hover();
@@ -78,6 +97,7 @@ async function openDialog(page: Page) {
   await expect(dialog(page)).toBeVisible();
 }
 
+// 【補足】テスト側から 'host-picker-result' イベントを発火し、id 番目のホスト選択呼び出しに結果（パス/エラー、どちらも無ければキャンセル）を返す。
 async function completePicker(
   page: Page,
   result: { id: number; path?: string; error?: string },
@@ -87,6 +107,10 @@ async function completePicker(
   }, result);
 }
 
+// 【補足】Web Shell 外にあるホスト所有のダイアログを実際に操作できることを検証する。
+// Web Shell のダイアログはフォーカスを内側に閉じ込める（フォーカストラップ）ので、それがホストの入力欄への
+// フォーカスやクリックを奪わないこと、選択・キャンセル後にフォーカスが「Browse…」へ戻ること、
+// その後 Tab を 10 回押してもフォーカスがダイアログ内に留まる（トラップが復活している）ことを確認する。
 test('allows real interaction with a host-owned directory browser outside WebShell @smoke', async ({
   page,
 }, testInfo) => {
@@ -139,6 +163,9 @@ test('allows real interaction with a host-owned directory browser outside WebShe
   });
 });
 
+// 【補足】ホストが画面を出さずに選択待ちの間、フォーカスをダイアログ自体に退避（aria-busy=true）し、
+// 結果が返ったら「Browse…」に戻すこと、待機中や完了後の打鍵がパス欄に入り込まないことを検証する。
+// expect.soft は失敗してもテストを止めず、最後にまとめて失敗として報告する検証。
 test('parks focus for a pending host without browser UI and returns to Browse', async ({
   page,
 }, testInfo) => {
@@ -159,6 +186,7 @@ test('parks focus for a pending host without browser UI and returns to Browse', 
   await expect(page.locator('#add-workspace-path')).toHaveValue(PICKED_PATH);
 });
 
+// 【補足】画面の高さが低くダイアログ本文がスクロールしている時、ホスト選択の開始・完了でスクロール位置が先頭に戻らないことを検証する。
 test('preserves the scrolled Add Workspace body across host selection', async ({
   page,
 }, testInfo) => {
@@ -188,6 +216,10 @@ test('preserves the scrolled Add Workspace body across host selection', async ({
     .toBe(scrollTop);
 });
 
+// 【補足】クロスオリジンのデーモン + 画面を出さないホストで、選んだパスが入力欄に入るだけで登録はされず、
+// 送信（Add）ボタンを押して初めて POST /workspaces（persist: true で永続登録）が 1 回送られることを検証する。
+// ネイティブピッカーは呼ばれず、ページエラー・コンソールのエラー/警告も 0 件であること
+// （コンソールログは testInfo.attach でレポートに添付）。
 test('fills a headless cross-origin host path and registers only on Add', async ({
   page,
 }, testInfo) => {
@@ -237,6 +269,9 @@ test('fills a headless cross-origin host path and registers only on Add', async 
   expect(consoleLogs).toEqual([]);
 });
 
+// 【補足】ネイティブピッカーがあってもホストを優先すること、選択中にダイアログをキャンセルすると
+// ホスト呼び出しが中断（abort、ID 1）され、その後に遅れて届いた結果は新しいダイアログに反映されないことを検証する。
+// 2 回目の呼び出しで結果なし（キャンセル）が返った場合もエラーを出さず、Browse を再び押せる状態に戻る。
 test('prefers the host and ignores its late result after dialog close', async ({
   page,
 }, testInfo) => {
@@ -263,6 +298,7 @@ test('prefers the host and ignores its late result after dialog close', async ({
   expect(nativeRequests()).toBe(0);
 });
 
+// 【補足】ホストがエラーを返したらネイティブピッカーにフォールバックせずエラーを表示し、もう一度 Browse で選び直せる（エラー表示は消える）ことを検証する。
 test('reports host failures without falling back and permits another choice', async ({
   page,
 }, testInfo) => {
@@ -280,6 +316,7 @@ test('reports host failures without falling back and permits another choice', as
   expect(nativeRequests()).toBe(0);
 });
 
+// 【補足】ホストがコールバックを提供しない場合はネイティブピッカー（デーモン API）を 1 回使い、その結果を入力欄に入れる（まだ登録はしない）ことを検証する。
 test('retains native selection when no host callback is provided', async ({
   page,
 }, testInfo) => {
@@ -300,6 +337,9 @@ test('retains native selection when no host callback is provided', async ({
   ).toHaveLength(0);
 });
 
+// 【補足】Git clone モードの「clone 先の親ディレクトリ」選択もホストに任せ、選ぶと
+// clone 先パスが「親/リポジトリ名」（/srv/parent/repo）で埋まること、選択中は「Clone and add」が無効なこと、
+// Escape でダイアログを閉じると選択中のホスト呼び出しが中断され、遅れた結果では clone も登録も始まらないことを検証する。
 test('hands Git clone parent selection to the host without starting a clone', async ({
   page,
 }, testInfo) => {

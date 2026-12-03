@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: キー割り当て（キーバインド）を React の Context で UI 全体に配る仕組み。
+// - KeyMatchers: 「このキー入力は○○コマンドか」を判定する関数群（例: keyMatchers[Command.SUBMIT](key)）。
+// - KeyBindingConfig: 各コマンドにどのキーが割り当てられているかの設定（UI のヒント表示用）。
+// Context は「props を何段も受け渡さずに、下位のコンポーネントから値を取り出せる」仕組み（DI コンテナに少し近い）。
+// Provider の設置場所: packages/harness/cli/src/interactiveCli.tsx の <KeyMatchersProvider>。
+// useKeyMatchers() は InputPrompt.tsx、各種 Browser/Dialog コンポーネント、text-buffer.ts などから広く呼ばれる。
+
 import type React from 'react';
 import { createContext, useContext } from 'react';
 import { defaultKeyMatchers, type KeyMatchers } from '../key/keyMatchers.js';

@@ -5,6 +5,15 @@ import {
   replayCompleteEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 長い会話の「履歴ビューポート」の E2E テスト。web-shell は長い会話の全件を
+// 一度に読み込まず、最新部分（live）だけを表示し、古い部分は GET /session/:id/transcript でページ単位に取得する。
+// 右側の「グローバルターンナビゲーション（turn navigation rail）」で過去のターンを選ぶと、その位置を中心にした
+// 履歴ビュー（historical）に切り替わり、上下スクロールで前後のページを追加読み込みする。
+// ここでは、ページ追加読み込みの前後で「読んでいた行」の画面上の位置がずれない（スクロール位置の保持）こと、
+// 背景で新しいメッセージが届いても履歴閲覧中の表示が動かないことを検証する。
+//
+// 【補足】record 番号から会話記録 1 件分の SSE イベントを作る。奇数はアシスタント、偶数はユーザーの発話。
+// _meta の recordId / sourceRecordIds は、描画された行とサーバー側の記録を対応付けるための ID。
 function recordEvent(record: number, text = `HISTORY ${record}`) {
   return {
     v: 1 as const,
@@ -24,6 +33,8 @@ function recordEvent(record: number, text = `HISTORY ${record}`) {
   };
 }
 
+// 【補足】「今読んでいる行」を特定する: メッセージ一覧のスクロール領域内に見えている最初の行について、
+// 元記録 ID・行キー・スクロール領域上端からのオフセット（px）を返す。ページ追加の前後でこれを比べ、位置ずれを検出する。
 async function readingAnchor(viewport: Locator) {
   return viewport.evaluate((root) => {
     const scroll = root.querySelector<HTMLElement>(
@@ -45,6 +56,13 @@ async function readingAnchor(viewport: Locator) {
   });
 }
 
+// 【補足】履歴付きセッションのモック環境を作る。pageRecords は 1 ページ当たりの記録数で、総記録数 count はその 12 倍、
+// 最新 40 件を live として最初に流す。page.route でモックデーモンより優先して次の API を偽装する:
+// - /session/:id/load|resume: 最新 40 件と「もっと古い履歴がある（historyHasMore）」を返す。
+// - /turn-index: ナビゲーションレール用のターン一覧（2 記録 = 1 ターン）。
+// - /transcript: atRecordId（指定位置へジャンプ）/ beforeRecordId・afterRecordId / cursor（前後ページ）に応じて
+//   範囲を計算して返す。hold() 中はジャンプ以外の応答を release() まで保留し、「読み込み中」の状態を観察できるようにする。
+// 戻り値の requests には各 transcript 要求の範囲と、ジャンプ（anchored）かどうかが記録される。
 async function historyScenario(
   page: import('@playwright/test').Page,
   baseURL: string | undefined,
@@ -146,6 +164,7 @@ async function historyScenario(
   });
   await page.goto(`/session/${sessionId}`);
   // CPU-throttled browser startup can exceed the transport's default 10s.
+  // CPU を絞った（スロットリングした）ブラウザの起動は、トランスポートの既定 10 秒を超えることがある。
   await daemon.sse.waitForConnection(sessionId, { timeout: 30_000 });
   await daemon.sendEvent(
     replayCompleteEvent({ sessionId, replayedCount: live.length }),
@@ -166,6 +185,8 @@ async function historyScenario(
   };
 }
 
+// 【補足】ナビゲーションを使わず普通に上へスクロールした場合は、従来どおりの「上方向の追加読み込み」が働き、
+// 履歴スナップショット用の表示（Historical snapshot 等）を出さず live ビューのままであることを検証する。
 test('continuous history preserves the original upward loader with global navigation enabled @smoke', async ({
   page,
   baseURL,
@@ -186,6 +207,11 @@ test('continuous history preserves the original upward loader with global naviga
   await expect(page.locator('[data-history-viewport="live"]')).toBeVisible();
 });
 
+// 【補足】レールで過去のターンへジャンプ → 古い方へ 6 回・新しい方へ 2 回スクロールし、毎回
+// 1. 追加読み込み中は読み込み表示（status のピル）がメッセージ行とコンポーザーの中央に揃って出る。
+// 2. 応答後はピルもエラー（alert）も消え、読んでいた行の位置が 2px 以内で保たれる。
+// 最後に、背景で live のメッセージが届いても履歴ビューの位置・内容は変わらず、「最下部へ」で live に戻ると表示されることを確かめる。
+// pageRecords=200 は 2,400 件の大きな履歴で、CPU を 4 倍遅くして性能面の退行も見る。
 for (const pageRecords of [16, 200]) {
   test(`global turn navigation preserves the reading row across bounded ${pageRecords}-record pages @smoke`, async ({
     page,
@@ -197,11 +223,18 @@ for (const pageRecords of [16, 200]) {
       // 120s budget held on hosted runners but not on the loaded ECS pool —
       // on 2026-10-26 it timed out on all attempts of three unrelated PR runs
       // (40285903183, 40297391221, 40337428619), each 367/368 green otherwise.
+      // 2,400 件のフィクスチャに 4 倍の CPU スロットリングをかけると、共有の 60 秒の予算の 75〜91% を使い、
+      // CI では 3 回の試行すべてでタイムアウトした（#11736）。120 秒の予算はホスト型ランナーでは持ったが、
+      // 負荷の高い ECS プールでは持たなかった — 2026-10-26 には無関係な 3 つの PR の実行
+      // （40285903183, 40297391221, 40337428619）ですべての試行がタイムアウトした。どれもそれ以外は 367/368 件成功していた。
+      // 【補足】そのためタイムアウトを 300 秒にし、CDP（Chrome DevTools Protocol）で CPU を 4 倍遅くしている。
       test.setTimeout(300_000);
       const client = await page.context().newCDPSession(page);
       await client.send('Emulation.setCPUThrottlingRate', { rate: 4 });
     }
     const fixture = await historyScenario(page, baseURL, pageRecords);
+    // 【補足】ジャンプ先のターン番号。レールは仮想スクロール（表示範囲だけ描画）なので、
+    // まずレールのスクロール位置を「ターン番号 × 1 項目の高さ」に合わせてから、その項目をクリックする。
     const ordinal = (fixture.count - 2 * pageRecords) / 2;
     const rail = page.locator('[data-global-turn-navigation]');
     await expect(rail).toBeVisible();
@@ -232,6 +265,7 @@ for (const pageRecords of [16, 200]) {
       'newer',
       'newer',
     ] as const) {
+      // 【補足】test.step はレポート上で手順を区切るための Playwright の機能。
       await test.step(`scroll ${direction}`, async () => {
         fixture.hold();
         const previous = fixture.requests.length;
@@ -284,6 +318,7 @@ for (const pageRecords of [16, 200]) {
       });
     }
     await expect(rail).toBeVisible();
+    // 【補足】履歴閲覧中に live 側へ新しいメッセージが届いても、読み位置が変わらないことを確認する。
     const anchor = await readingAnchor(viewport);
     await fixture.daemon.sendEvent({
       ...recordEvent(fixture.count + 41, 'BACKGROUND LIVE answer'),

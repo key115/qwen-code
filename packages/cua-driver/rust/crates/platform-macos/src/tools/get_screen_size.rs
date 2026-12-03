@@ -7,6 +7,10 @@ use cua_driver_core::{
 };
 use serde_json::Value;
 
+// 【補足】このファイルの役割: MCP ツール `get_screen_size` の macOS 実装と、メインディスプレイの
+// 寸法/倍率を求める共通関数 main_screen_size()・get_backing_scale() を提供する。
+// 「ポイント」は論理座標（クリック座標に使う単位）、「ピクセル」は実画素で、Retina では 1pt = 2px。
+// main_screen_size() は get_desktop_state.rs からも使われる（use super::get_screen_size::main_screen_size）。
 pub struct GetScreenSizeTool;
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -99,6 +103,8 @@ pub(crate) fn get_backing_scale(display_id: u32) -> f64 {
     backing_scale_from_widths(mode.width(), mode.pixel_width())
 }
 
+// 【補足】ピクセル幅 ÷ ポイント幅で倍率を求める純粋関数（テストしやすいよう分離）。
+// 例: 1920pt / 3840px → 2.0、1920pt / 2880px → 1.5。どちらかが 0 なら安全側の 1.0 を返す。
 fn backing_scale_from_widths(point_width: u64, pixel_width: u64) -> f64 {
     if point_width == 0 || pixel_width == 0 {
         return 1.0;
@@ -114,6 +120,8 @@ mod tests {
     use super::*;
     use core_graphics::display::CGDisplay;
 
+    // 【補足】実機の Retina ディスプレイで get_backing_scale() が現在の表示モードと一致するかを確かめる。
+    // ディスプレイが必要なので通常は #[ignore] でスキップされ、明示的に実行したときだけ走る。
     #[test]
     #[ignore = "requires an attached macOS display; run explicitly on a native Retina host"]
     fn main_display_scale_matches_current_mode() {
@@ -139,6 +147,7 @@ mod tests {
         );
     }
 
+    // 【補足】倍率計算の丸め（0.5 刻み）と、幅 0 のときの 1.0 フォールバックを検証する。
     #[test]
     fn display_mode_widths_preserve_rounding_and_fallbacks() {
         assert_eq!(backing_scale_from_widths(1920, 3840), 2.0);

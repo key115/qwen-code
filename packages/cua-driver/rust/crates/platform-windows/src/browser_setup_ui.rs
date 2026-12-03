@@ -3,6 +3,18 @@
 //! Windows の UI Automation で対象を厳密に特定し、
 //! Chromium の既存プロファイルに接続するためのセットアップ。
 
+// 【補足】このファイルの役割:
+// 利用者が普段使っている Chrome/Edge（既存プロファイル）にエージェントが CDP で接続するには、
+// ブラウザー側で「リモートデバッグを許可する」チェックボックスを ON にする必要がある。
+// このファイルは UI Automation（UIA）を使って次を自動で行う:
+//   1. 新しいタブを開き、アドレスバーに設定ページ URL（例: chrome://inspect/#remote-debugging）を入れて移動
+//   2. 設定ページであることを URL・見出し・ページタイトルで厳密に確認
+//   3. 「Allow remote debugging for this browser instance」チェックボックスを ON にする
+//   4. 成功時は一時タブを閉じ、失敗時はチェックを元に戻してタブを閉じる（ロールバック）
+// 呼び出し元: browser_platform.rs の WindowsBrowserPlatform（enable / retain_pending /
+// commit_pending / abort_pending を順に呼ぶ）。Linux 版は platform-linux/src/browser_setup_ui.rs。
+// 対象が曖昧（候補が複数など）な場合は推測で操作せず、必ず BrowserRefusal で拒否する設計。
+
 use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
@@ -26,6 +38,8 @@ fn refusal(code: BrowserRefusalCode, message: impl Into<String>) -> BrowserRefus
     BrowserRefusal::new(code, message)
 }
 
+// 【補足】ノードの name/value/automation_id/help_text のいずれかが expected と
+// （前後空白を除き、大文字小文字を無視して）完全一致するか。部分一致は使わない。
 fn field_equals(node: &UiaNode, expected: &str) -> bool {
     [
         node.name.as_deref(),
@@ -38,12 +52,16 @@ fn field_equals(node: &UiaNode, expected: &str) -> bool {
     .any(|value| value.trim().eq_ignore_ascii_case(expected))
 }
 
+// 【補足】walk_tree() が保持する COM 要素ポインター（element_ptr）を解放する。
+// 各分岐で必ず呼ばないと COM 参照がリークする。
 fn release_nodes(nodes: &[UiaNode]) {
     for node in nodes.iter().filter(|node| node.element_ptr != 0) {
         unsafe { drop(IUIAutomationElement::from_raw(node.element_ptr as *mut _)) };
     }
 }
 
+// 【補足】指定のコントロール種別・ラベル・操作（invoke/toggle/set_value など）を満たす要素を探す。
+// 0 件 → Ok(None)、1 件 → Ok(Some(ptr))、複数 → 曖昧なので Err（誤操作防止）。
 fn unique_actionable(
     nodes: &[UiaNode],
     control_type: &str,
@@ -69,6 +87,11 @@ fn unique_actionable(
     }
 }
 
+// 【補足】現在の画面が本当にリモートデバッグ設定ページかを 3 条件の AND で確認する。
+// - アドレスバー（"Address and search bar"）の値が setup_url と一致
+// - Document（ページ本体）のタイトルが期待値のいずれかと一致
+// - 見出し（Header/Text）が期待値と一致
+// 別ページで同名のチェックボックスを押してしまう事故を防ぐため。
 fn setup_page_proven(nodes: &[UiaNode], descriptor: &BrowserSetupDescriptor) -> bool {
     let exact_url = nodes.iter().any(|node| {
         node.control_type == "Edit"
@@ -92,6 +115,7 @@ fn setup_page_proven(nodes: &[UiaNode], descriptor: &BrowserSetupDescriptor) -> 
     exact_url && exact_page && exact_heading
 }
 
+// 【補足】設定ページと確認できた場合のみ、対象チェックボックスを一意に特定して返す。
 fn exact_setup_checkbox(
     nodes: &[UiaNode],
     descriptor: &BrowserSetupDescriptor,
@@ -102,6 +126,10 @@ fn exact_setup_checkbox(
     unique_actionable(nodes, "CheckBox", descriptor.checkbox_label, "toggle")
 }
 
+// 【補足】以下の invoke / set_value / checkbox_state / toggle は、UIA の各パターン
+// （InvokePattern=押す、ValuePattern=値設定、TogglePattern=ON/OFF）を使う薄いラッパー。
+// from_raw で借りた COM 要素は mem::forget で drop させない（所有権は nodes 側にあり、
+// release_nodes() で解放されるため。ここで drop すると二重解放になる）。
 unsafe fn invoke(element_ptr: usize) -> Result<(), BrowserRefusal> {
     let element = IUIAutomationElement::from_raw(element_ptr as *mut _);
     let result = element
@@ -132,10 +160,20 @@ unsafe fn set_value(element_ptr: usize, value: &str) -> Result<(), BrowserRefusa
     })
 }
 
+// 【補足】ウィンドウを最前面にする。戻り値は (成功したか, グローバル入力を注入したか)。
+// Windows は他アプリの前面化を制限するため、必要に応じて補助的な入力注入を行う
+// （input モジュールの force_foreground_assisted）。注入した事実は副作用として報告に残す。
 fn force_setup_foreground(target: windows::Win32::Foundation::HWND) -> (bool, bool) {
     unsafe { crate::input::force_foreground_assisted(target) }
 }
 
+// 【補足】アドレスバーに入れた設定 URL を Enter で確定し、ページ移動させる。
+// UIA の SetValue だけでは移動しないため、実キー入力（Enter）が必要になる。手順:
+// 1. 元の前面ウィンドウ（prior）を記録
+// 2. ブラウザーを前面化 → アドレスバーにフォーカス → フォーカス取得を確認 → Enter 送信
+//    （即時実行クロージャ `(|| { ... })()` で囲み、途中の return でも後続の復元処理に進めるようにしている）
+// 3. 成否にかかわらず、元の前面ウィンドウを復元する
+// &mut bool 引数は「どんな副作用を起こしたか」を呼び出し元の SetupUiHandle に記録するための出力引数。
 fn confirm_setup_navigation(
     hwnd: u64,
     element_ptr: usize,
@@ -207,6 +245,7 @@ fn confirm_setup_navigation(
     navigation
 }
 
+// 【補足】チェックボックスの状態。UIA の「不定（indeterminate）」状態はエラーとして扱うため含めない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckboxState {
     Off,
@@ -249,6 +288,12 @@ unsafe fn toggle(element_ptr: usize) -> Result<(), BrowserRefusal> {
     })
 }
 
+// 【補足】進行中のセットアップが「何を変更したか」を記録するハンドル。
+// 失敗時に abort() で元に戻す範囲を判断し、エラー詳細（setup_side_effects）として報告するために使う。
+// - opened_setup_page: 一時タブを開いて設定ページへ移動した（後で Ctrl+W で閉じる必要がある）
+// - enabled_remote_debugging: 自分がチェックボックスを ON にした（ロールバック対象）
+// - focused_setup_address_field / foregrounded_window / injected_global_input: 利用者の画面に及ぼした副作用
+// - enable_attempted: すでに一度 toggle を試みた（二重に押して OFF に戻さないためのフラグ）
 pub struct SetupUiHandle {
     hwnd: u64,
     descriptor: &'static BrowserSetupDescriptor,
@@ -261,6 +306,8 @@ pub struct SetupUiHandle {
 }
 
 impl SetupUiHandle {
+    // 【補足】自分が ON にしたチェックボックスを OFF に戻す。戻せた（または戻す必要がない）なら true。
+    // 現在 ON であることを確認してから toggle する（OFF のものを押して ON にしてしまわないため）。
     fn rollback_remote_debugging(&mut self) -> bool {
         if !self.enabled_remote_debugging {
             return true;
@@ -280,6 +327,9 @@ impl SetupUiHandle {
         restored
     }
 
+    // 【補足】失敗時の後始末。チェックを戻し、一時タブを閉じ、元のエラーに
+    // 「どの副作用が起き、どれを戻せたか」を JSON の detail として付けて返す。
+    // `mut self`（所有権ごと受け取る）なので、abort 後このハンドルは使えない。
     pub fn abort(mut self, error: BrowserRefusal) -> BrowserRefusal {
         let enabled_remote_debugging = self.enabled_remote_debugging;
         let restored_remote_debugging = self.rollback_remote_debugging();
@@ -304,6 +354,9 @@ impl SetupUiHandle {
         }))
     }
 
+    // 【補足】成功時の後始末。まだ設定ページが表示されていることを確認してから Ctrl+W で一時タブを閉じる
+    // （別タブに切り替わっていたら、無関係なタブを閉じてしまうため確認が必須）。
+    // 戻り値: タブを開いていなければ None、閉じたら Some(true)。確認失敗時は abort してエラー。
     pub fn close_for_success(mut self) -> Result<Option<bool>, BrowserRefusal> {
         if !self.opened_setup_page {
             return Ok(None);
@@ -330,6 +383,7 @@ impl SetupUiHandle {
         Ok(Some(true))
     }
 
+    // 【補足】ベストエフォートでタブを閉じる（abort から呼ばれる）。エラーは返さず成否だけ返す。
     pub fn close(self) -> Option<bool> {
         if !self.opened_setup_page {
             return None;
@@ -344,11 +398,17 @@ impl SetupUiHandle {
     }
 }
 
+// 【補足】ウィンドウハンドル（hwnd）→ 後始末待ちの SetupUiHandle のプロセス全体の表。
+// セットアップ（enable）と CDP 接続の確認は別の呼び出しで行われるため、その間ハンドルを保持しておく。
+// OnceLock は初回アクセス時に一度だけ初期化される静的変数（Java の遅延初期化シングルトンに相当）。
 fn pending_setups() -> &'static Mutex<HashMap<u64, SetupUiHandle>> {
     static PENDING: OnceLock<Mutex<HashMap<u64, SetupUiHandle>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// 【補足】enable() の結果ハンドルを、接続確認が終わるまで保持する。
+// 同じウィンドウに別のセットアップが保留中なら、どちらの後始末か区別できなくなるので拒否する
+// （ロックを先に drop してから abort するのは、abort 中の処理でロックを長く持たないため）。
 pub fn retain_pending(hwnd: u64, handle: SetupUiHandle) -> Result<(), BrowserRefusal> {
     let mut pending = pending_setups().lock().unwrap();
     if pending.contains_key(&hwnd) {
@@ -362,6 +422,8 @@ pub fn retain_pending(hwnd: u64, handle: SetupUiHandle) -> Result<(), BrowserRef
     Ok(())
 }
 
+// 【補足】接続に成功したときに呼ばれる。保留中ハンドルを取り出し、一時タブを閉じる。
+// チェックボックスは ON のまま残す（接続を維持するため）。戻り値は一時タブを閉じたかどうか。
 pub fn commit_pending(hwnd: u64) -> Result<bool, BrowserRefusal> {
     let handle = pending_setups()
         .lock()
@@ -376,6 +438,8 @@ pub fn commit_pending(hwnd: u64) -> Result<bool, BrowserRefusal> {
     Ok(handle.close_for_success()?.unwrap_or(false))
 }
 
+// 【補足】接続に失敗したときに呼ばれる。保留中ハンドルがあればロールバックし、
+// 無ければ「後始末できなかった」旨を detail に付けて元のエラーを返す。
 pub fn abort_pending(hwnd: u64, error: BrowserRefusal) -> BrowserRefusal {
     match pending_setups().lock().unwrap().remove(&hwnd) {
         Some(handle) => handle.abort(error),
@@ -385,6 +449,19 @@ pub fn abort_pending(hwnd: u64, error: BrowserRefusal) -> BrowserRefusal {
     }
 }
 
+// 【補足】リモートデバッグ設定を有効化するメイン処理（同期・ブロッキング。
+// browser_platform.rs からは spawn_blocking 経由で別スレッドで呼ばれる）。手順:
+// 1. 現在のタブがすでに設定ページなら、そのまま使う（タブは開かない）
+// 2. そうでなければ:
+//    a. 現在のタブ数を数え、「New Tab」ボタンを押す
+//    b. タブ数がちょうど +1 になるまで最大 3 秒待つ
+//    c. アドレスバーに setup_url を SetValue し、値が保持されたことを再取得して確認
+//    d. confirm_setup_navigation() で Enter を押してページ移動
+// 3. 最大 EXISTING_PROFILE_SETUP_READY_TIMEOUT（12 秒）ポーリングし、チェックボックスを確認:
+//    - ON → 完了（自分で押した後なら enabled_remote_debugging=true を記録）
+//    - OFF かつ未操作 → toggle して次の周回で ON になったかを確認
+//    - OFF かつ操作済み → 反映待ち
+// どの段階で失敗しても handle.abort() で副作用を戻してからエラーを返す。
 pub fn enable(
     hwnd: u64,
     descriptor: &'static BrowserSetupDescriptor,
@@ -440,6 +517,8 @@ pub fn enable(
                 enable_attempted: false,
             };
 
+            // 【補足】`loop { ... break 値; }` は値を返すループ（Rust の式指向構文）。
+            // 新しいタブが 1 つ増えた時点の UIA ツリーを created として受け取る。
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut created = loop {
                 let tree = crate::uia::walk_tree(hwnd, None);
@@ -490,6 +569,8 @@ pub fn enable(
                 return Err(handle.abort(error));
             }
             release_nodes(&created.nodes);
+            // 【補足】SetValue 後にツリーを取り直し、アドレスバーが本当に setup_url を保持しているか確認する
+            // （オートコンプリート等で値が変わっていないか）。Enter はこの新しい要素に対して送る。
             created = crate::uia::walk_tree(hwnd, None);
             let refreshed_omnibox = created
                 .nodes
@@ -527,6 +608,7 @@ pub fn enable(
             return Err(error);
         }
     };
+    // 【補足】既存タブを使った分岐（1）では initial をまだ解放していないので、ここで解放する。
     if !handle.opened_setup_page {
         release_nodes(&initial.nodes);
     }
@@ -582,6 +664,7 @@ mod tests {
     use super::*;
     use cua_driver_core::browser::{existing_profile_setup_descriptor, BrowserProduct};
 
+    // 【補足】Google Chrome 用の設定ページ記述子（URL・見出し・ラベル）をテストで使う。
     fn descriptor() -> &'static BrowserSetupDescriptor {
         existing_profile_setup_descriptor(BrowserProduct::GoogleChrome).unwrap()
     }
@@ -609,6 +692,9 @@ mod tests {
         }
     }
 
+    // 【補足】URL・ページタイトル・見出しがすべて一致したときだけチェックボックス（ptr=7）が返り、
+    // アドレスバーの URL が違う（別ページ）だけで None になることを検証する。
+    // 同名チェックボックスが別ページにあっても操作しないことの保証。
     #[test]
     fn checkbox_requires_exact_url_heading_and_unique_toggle() {
         let nodes = vec![
@@ -625,7 +711,7 @@ mod tests {
         assert_eq!(exact_setup_checkbox(&nodes, descriptor()).unwrap(), Some(7));
 
         let mut wrong_url = nodes.clone();
-        wrong_url[0].value = Some("https://example.test/".to_owned());
+        wrong_url[0].value = Some("https://example.test/".to_owned()); // 【補足】URL だけ別物に差し替える
         assert_eq!(
             exact_setup_checkbox(&wrong_url, descriptor()).unwrap(),
             None

@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: AGENTS.md（モデルに常に読ませるプロジェクトの指示ファイル）の中の
+// `@import` がプロジェクト外のパス（例: @../../secret/notes.md）を参照していたとき、読み込んでよいか確認するダイアログ。
+// 【補足】なぜ必要か: 取り込んだ内容はそのまま LLM のコンテキストに入るため、悪意あるリポジトリが
+// ホームディレクトリの秘密ファイルなどをモデル（＝外部 API）へ送らせる危険がある。そこで core 側が
+// 外部参照をいったんブロックし（BlockedExternalImport）、ユーザーの承認を待つ。
+// 呼び出し元は components/DialogManager.tsx。結果は hooks/useLocalTuiSessionOrchestrator.ts の
+// handleExternalImportApproval() が受け取り、承認なら外部 import を解決し直す（常に許可ならプロジェクト設定に保存）。
 import { Box, Text } from 'ink';
 import type React from 'react';
 import { useCallback } from 'react';
@@ -16,6 +23,8 @@ import {
 } from './shared/RadioButtonSelect.js';
 import { BaseTabDialog } from './shared/BaseTabDialog.js';
 
+// 【補足】TypeScript の文字列 enum。APPROVE＝このセッションだけ許可、ALWAYS_APPROVE＝このプロジェクトでは
+// 今後も許可（設定に保存）、REJECT＝拒否（同じ内容では再度聞かない）。
 export enum ExternalImportApprovalChoice {
   APPROVE = 'approve',
   ALWAYS_APPROVE = 'always_approve',
@@ -40,6 +49,7 @@ interface ExternalImportApprovalDialogProps {
 export const ExternalImportApprovalDialog: React.FC<
   ExternalImportApprovalDialogProps
 > = ({ pendingImports, onComplete }) => {
+  // 【補足】Esc でダイアログを閉じた場合は「拒否」として扱う（安全側に倒す）。
   const handleReject = useCallback(() => {
     onComplete({ choice: ExternalImportApprovalChoice.REJECT });
   }, [onComplete]);

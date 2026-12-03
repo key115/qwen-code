@@ -18,6 +18,15 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 
+// 【補足】このファイルの役割: スラッシュコマンド `/directory`（directoryCommand.ts）と、そのパス補完関数
+// getDirPathCompletions() の単体テスト。`/directory add <path>[,<path>...]` はワークスペースにディレクトリを追加し、
+// `/directory show` は現在のワークスペースディレクトリ一覧を表示する。
+// add の主な処理（テストで検証する内容）:
+// 1. WorkspaceContext.addDirectory() でディレクトリを追加（存在しない等は例外 or スキップ）。
+// 2. 実際に追加されたパスだけをワークスペース設定 context.includeDirectories に永続化。
+// 3. LLM クライアントの addDirectoryContext() でモデルに新ディレクトリを通知。
+// 4. 設定次第で、追加ディレクトリも含めて QWEN.md などのメモリー（コンテキストファイル）を再読み込み。
+// loadServerHierarchicalMemory（メモリーファイルを階層的に読み込むコア関数）は実ファイル読み込みを避けるためモック化している。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -32,6 +41,7 @@ describe('directoryCommand', () => {
   let mockConfig: Config;
   let mockWorkspaceContext: WorkspaceContext;
   let mockWorkspaceDirectories: string[];
+  // 【補足】親コマンドの subCommands 配列から add / show サブコマンドを取り出しておく。
   const addCommand = directoryCommand.subCommands?.find(
     (c) => c.name === 'add',
   );
@@ -39,16 +49,19 @@ describe('directoryCommand', () => {
     (c) => c.name === 'show',
   );
 
+  // 【補足】ACP モードでも使えるよう、親・サブコマンドすべての supportedModes に 'acp' があることを確認する。
   it('declares acp in supportedModes for parent and subcommands', () => {
     expect(directoryCommand.supportedModes).toEqual(['interactive', 'acp']);
     expect(addCommand!.supportedModes).toEqual(['interactive', 'acp']);
     expect(showCommand!.supportedModes).toEqual(['interactive', 'acp']);
   });
 
+  // 【補足】入力補助として表示される引数ヒント（カンマ区切りで複数パス可）を確認する。
   it('add subcommand has argumentHint', () => {
     expect(addCommand!.argumentHint).toBe('<path>[,<path>,...]');
   });
 
+  // 【補足】サブコマンドなしの `/directory` は使い方（/directory add ...）を案内することを確認する。
   it('returns usage hint when invoked without a subcommand', async () => {
     const result = await directoryCommand.action?.({} as CommandContext, '');
     expect(result).toEqual({
@@ -58,6 +71,12 @@ describe('directoryCommand', () => {
     });
   });
 
+  // 【補足】各テスト共通のモック:
+  // - mockWorkspaceDirectories: ワークスペースのディレクトリ一覧（状態）。addDirectory モックは正規化したパスを重複なく追加する。
+  // - mockConfig: add の処理が参照する Config メソッドだけを最小限に用意（サンドボックス判定・LLM クライアント・メモリー関連など）。
+  // - mockContext.services.settings: setValue で設定の永続化を記録する。workspace.settings は解決済みの値、
+  //   originalSettings はファイルに書かれた元の値（環境変数表記などを含む）。
+  // path.normalize は Windows でも同じテストが通るようにパス区切りを OS に合わせるため。
   beforeEach(() => {
     mockWorkspaceDirectories = [
       path.normalize('/home/user/project1'),
@@ -108,7 +127,9 @@ describe('directoryCommand', () => {
     } as unknown as CommandContext;
   });
 
+  // 【補足】show サブコマンドのテスト群。
   describe('show', () => {
+    // 【補足】Config が無い場合はエラーを返すことを確認する。
     it('should return error when config is null', async () => {
       if (!showCommand?.action) throw new Error('No action');
       const nullConfigContext = {
@@ -122,6 +143,7 @@ describe('directoryCommand', () => {
       });
     });
 
+    // 【補足】ワークスペースのディレクトリ一覧を箇条書きで返すことを確認する。
     it('should return the list of directories', async () => {
       if (!showCommand?.action) throw new Error('No action');
       const result = await showCommand.action(mockContext, '');
@@ -136,7 +158,9 @@ describe('directoryCommand', () => {
     });
   });
 
+  // 【補足】add サブコマンドのテスト群。
   describe('add', () => {
+    // 【補足】Config が無い場合はエラーを返すことを確認する。
     it('should return error when config is null', async () => {
       if (!addCommand?.action) throw new Error('No action');
       const nullConfigContext = {
@@ -150,6 +174,7 @@ describe('directoryCommand', () => {
       });
     });
 
+    // 【補足】パス未指定ならエラーを返すことを確認する。
     it('should return an error if no path is provided', async () => {
       if (!addCommand?.action) throw new Error('No action');
       const result = await addCommand.action(mockContext, '');
@@ -160,6 +185,8 @@ describe('directoryCommand', () => {
       });
     });
 
+    // 【補足】制限の厳しいサンドボックス（isRestrictiveSandbox）ではディレクトリ追加を拒否することを確認する
+    // （サンドボックスにマウントされていない場所をモデルに触らせないため）。
     it('should return an error on restrictive sandbox', async () => {
       vi.mocked(mockConfig.isRestrictiveSandbox).mockReturnValue(true);
       if (!addCommand?.action) throw new Error('No action');
@@ -171,6 +198,7 @@ describe('directoryCommand', () => {
       });
     });
 
+    // 【補足】区切りはカンマだけで、空白を含むパスを分割しないことを確認する。
     it('should handle paths with spaces without splitting on space', async () => {
       const spacePath = path.normalize('/home/user/My Project');
       if (!addCommand?.action) throw new Error('No action');
@@ -185,6 +213,7 @@ describe('directoryCommand', () => {
       });
     });
 
+    // 【補足】単一パスの正常系: addDirectory が呼ばれ、成功メッセージが返る。
     it('should call addDirectory and return a success message for a single path', async () => {
       const newPath = path.normalize('/home/user/new-project');
       if (!addCommand?.action) throw new Error('No action');
@@ -199,6 +228,7 @@ describe('directoryCommand', () => {
       });
     });
 
+    // 【補足】`~\new-project` のような Windows 形式のホーム相対パスもホームディレクトリに展開してから追加することを確認する。
     it('should expand Windows-style home-relative paths before adding directories', async () => {
       const homeProject = path.join(os.homedir(), 'new-project');
 
@@ -210,6 +240,8 @@ describe('directoryCommand', () => {
       );
     });
 
+    // 【補足】追加したディレクトリが既存の値を残したままワークスペース設定 context.includeDirectories に保存されることを確認する
+    // （次回起動時にも同じディレクトリが含まれるようにするため）。
     it('should persist added directories to workspace settings', async () => {
       const existingPath = path.normalize('/home/user/existing-project');
       const newPath = path.normalize('/home/user/new-project');
@@ -230,6 +262,7 @@ describe('directoryCommand', () => {
       );
     });
 
+    // 【補足】既に設定にあるディレクトリを再度追加しても、設定値が重複しないことを確認する。
     it('should not duplicate existing workspace settings when persisting', async () => {
       const existingPath = path.normalize('/home/user/existing-project');
       mockContext.services.settings.workspace.settings = {
@@ -249,6 +282,9 @@ describe('directoryCommand', () => {
       );
     });
 
+    // 【補足】「include ディレクトリからもメモリーを読む」設定が有効なとき、追加後にメモリーを再読み込みし、
+    // その結果（メモリー本文・コンテキストファイルのパス一覧）が Config に反映されることを確認する。
+    // 拡張機能のルール定義元（extensionRuleSources）も読み込み処理へ渡されることを確認している。
     it('refreshes context file paths when reloading memory from include directories', async () => {
       vi.mocked(loadServerHierarchicalMemory).mockResolvedValue({
         memoryContent: 'reloaded memory',
@@ -277,6 +313,9 @@ describe('directoryCommand', () => {
 
       // Pin the CWD anchor (getWorkingDir, not process.cwd) and the new
       // directory so an anchor regression can't slip through green.
+      // 日本語
+      // 基準となる CWD（process.cwd ではなく getWorkingDir）と新ディレクトリを固定して検証する。
+      // 基準ディレクトリの取り違え（リグレッション）があってもテストが通ってしまう、ということを防ぐため。
       expect(loadServerHierarchicalMemory).toHaveBeenCalledWith(
         '/test/dir',
         expect.arrayContaining([path.normalize('/home/user/new-project')]),
@@ -294,6 +333,8 @@ describe('directoryCommand', () => {
       ]);
     });
 
+    // 【補足】WorkspaceContext が追加をスキップした（存在しない等で一覧が変化しない）ディレクトリは、
+    // 設定に保存せず、成功メッセージも出さないことを確認する。mockImplementation(() => undefined) で「何もしない」addDirectory にしている。
     it('should not persist directories skipped by the workspace context', async () => {
       const skippedPath = path.normalize('/home/user/missing-project');
       vi.mocked(mockWorkspaceContext.addDirectory).mockImplementation(
@@ -313,6 +354,7 @@ describe('directoryCommand', () => {
       );
     });
 
+    // 【補足】既にワークスペースにあるディレクトリは「already in workspace」と表示し、設定の書き込みも成功メッセージも出さない。
     it('should return already-added directories without a success message', async () => {
       const existingPath = path.normalize('/home/user/project1');
 
@@ -331,6 +373,8 @@ describe('directoryCommand', () => {
       );
     });
 
+    // 【補足】設定ファイル上で `$HOME/...` のような環境変数表記で書かれた既存エントリは、解決後の値ではなく
+    // 元の表記（originalSettings の値）のまま保存し直すことを確認する（ユーザーの書いた設定を勝手に書き換えないため）。
     it('should preserve env-var-form include directories when persisting', async () => {
       const originalExistingPath = '$HOME/existing-project';
       const resolvedExistingPath = path.normalize(
@@ -354,6 +398,8 @@ describe('directoryCommand', () => {
       );
     });
 
+    // 【補足】シンボリックリンク等で、入力パスと WorkspaceContext が実際に受け入れたパスが異なる場合、
+    // 受け入れられた側（実パス）を保存・表示することを確認する。
     it('should persist the directory path accepted by the workspace context', async () => {
       const inputPath = 'linked-project';
       const acceptedPath = path.normalize('/home/user/real-project');
@@ -378,6 +424,7 @@ describe('directoryCommand', () => {
       });
     });
 
+    // 【補足】カンマ区切りの複数パスそれぞれに addDirectory が呼ばれ、まとめて成功メッセージに並ぶことを確認する。
     it('should call addDirectory for each path and return a success message for multiple paths', async () => {
       const newPath1 = path.normalize('/home/user/new-project1');
       const newPath2 = path.normalize('/home/user/new-project2');
@@ -397,6 +444,7 @@ describe('directoryCommand', () => {
       });
     });
 
+    // 【補足】addDirectory が例外を投げたら、どのパスで何が起きたかを含むエラーを返すことを確認する。
     it('should return an error if addDirectory throws an exception', async () => {
       const error = new Error('Directory does not exist');
       vi.mocked(mockWorkspaceContext.addDirectory).mockImplementation(() => {
@@ -414,6 +462,7 @@ describe('directoryCommand', () => {
       });
     });
 
+    // 【補足】一部成功・一部失敗の場合: 成功分と失敗分の両方を表示し、成功分だけを設定に保存することを確認する。
     it('should handle a mix of successful and failed additions', async () => {
       const validPath = path.normalize('/home/user/valid-project');
       const invalidPath = path.normalize('/home/user/invalid-project');
@@ -436,6 +485,7 @@ describe('directoryCommand', () => {
       );
 
       // Mixed result should be warning type since some paths succeeded
+      // 日本語: 一部のパスは成功しているので、混在した結果は warning 種別になるはず
       expect(result).toMatchObject({
         type: 'message',
         messageType: 'warning',
@@ -454,6 +504,8 @@ describe('directoryCommand', () => {
       );
     });
 
+    // 【補足】ディレクトリ追加自体は成功したが、モデルへの通知（addDirectoryContext）が失敗した場合、
+    // 成功メッセージに加えて通知失敗を warning として伝えることを確認する（名前の gemini は上流 Gemini CLI 由来）。
     it('should warn when gemini.addDirectoryContext throws', async () => {
       vi.mocked(mockConfig.getLlmClient).mockReturnValue({
         addDirectoryContext: vi
@@ -474,6 +526,8 @@ describe('directoryCommand', () => {
       expect(content).toContain('Successfully added directories');
     });
   });
+  // 【補足】コアの expandHomeDir() が `%userprofile%\Documents` のような Windows 形式をホームディレクトリに展開することを確認する。
+  // path.win32 を使い、実行 OS に関係なく Windows のパス規則で比較している。
   it('should correctly expand a Windows-style home directory path', () => {
     const windowsPath = '%userprofile%\\Documents';
     const expectedPath = path.win32.join(os.homedir(), 'Documents');
@@ -484,83 +538,102 @@ describe('directoryCommand', () => {
   });
 });
 
+// 【補足】ディレクトリパスの補完候補を返す getDirPathCompletions() のテスト。
+// 実際の一時ディレクトリ（os.tmpdir() 配下）にファイルツリーを作って検証する（モックではなく本物のファイルシステム）。
 describe('getDirPathCompletions', () => {
   let tempTestDir = '';
 
   beforeEach(() => {
     // Clean up any previous test runs
+    // 日本語: 前回のテスト実行で作ったものがあれば片付ける
     if (tempTestDir) {
       try {
         fs.rmSync(tempTestDir, { recursive: true, force: true });
       } catch (err) {
         // ignore cleanup errors
+        // 日本語: 後片付けのエラーは無視する（`void err` は未使用変数の lint エラーを避けるための書き方）
         void err;
       }
     }
 
     tempTestDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-dir-test-'));
     // Create a nested directory structure: root/sub1, root/sub2, root/sub1/deep
+    // 日本語: 入れ子のディレクトリ構造を作る: root/sub1, root/sub2, root/sub1/deep
     fs.mkdirSync(tempTestDir, { recursive: true });
     fs.mkdirSync(path.join(tempTestDir, 'sub1'), { recursive: true });
     fs.mkdirSync(path.join(tempTestDir, 'sub2'), { recursive: true });
     fs.mkdirSync(path.join(tempTestDir, 'sub1', 'deep'), { recursive: true });
     // Add some non-directory files (should be filtered out)
+    // 日本語: ディレクトリでないファイルも置く（補完候補からは除外されるべき）
     fs.writeFileSync(path.join(tempTestDir, 'file.txt'), '');
     fs.writeFileSync(path.join(tempTestDir, 'sub1', 'nested.txt'), '');
   });
 
+  // 【補足】afterAll はこのファイルで import されていないが、packages/cli/vitest.config.ts の `globals: true` 設定によりグローバルに利用できる。
   afterAll(() => {
     // Cleanup after all tests
+    // 日本語: すべてのテストの後に片付ける
     if (tempTestDir) {
       try {
         fs.rmSync(tempTestDir, { recursive: true, force: true });
       } catch (err) {
         // ignore cleanup errors
+        // 日本語: 後片付けのエラーは無視する
         void err;
       }
     }
   });
 
   describe('directory completions should include isDirectory flag', () => {
+    // 【補足】末尾に `/` を付けると、そのディレクトリの「中」を候補として返す。各候補は isDirectory: true で、
+    // さらに下へ辿れるよう末尾にパス区切りが付く。先頭の候補は入力したディレクトリ自身（#7318 の対応）。
     it('should return suggestions with isDirectory: true and trailing /', () => {
       // Use "/" suffix so getDirPathCompletions searches INSIDE the directory
+      // 日本語: 末尾に "/" を付け、getDirPathCompletions がディレクトリの「中」を探すようにする
       const results = getDirPathCompletions(`${tempTestDir}/`);
 
       expect(results.length).toBeGreaterThan(0);
 
       // Each suggestion should be a CommandCompletionItem with isDirectory: true
+      // 日本語: 各候補は isDirectory: true を持つ CommandCompletionItem であるべき
       results.forEach((suggestion) => {
         expect(suggestion.value).toBeDefined();
         expect(suggestion.isDirectory).toBe(true);
 
         // Directory values should end with path separator for continued navigation
+        // 日本語: 続けて下の階層へ辿れるよう、ディレクトリの値はパス区切りで終わるべき
         expect(suggestion.value.endsWith(path.sep)).toBe(true);
       });
 
       // The first result should be the typed directory itself (#7318)
+      // 日本語: 最初の結果は入力したディレクトリ自身であるべき（#7318）
       const normalizedTempDir = tempTestDir.endsWith(path.sep)
         ? tempTestDir
         : tempTestDir + path.sep;
       expect(results[0].value).toBe(normalizedTempDir);
 
       // Remaining results should be child directories
+      // 日本語: 残りの結果は子ディレクトリであるべき
       const childBasenames = results
         .slice(1)
         .map((s) => path.basename(s.value.slice(0, -1)));
       expect(childBasenames).toEqual(expect.arrayContaining(['sub1', 'sub2']));
     });
 
+    // 【補足】途中まで入力した名前（su）で前方一致の絞り込みをし、ファイル（file.txt）や孫ディレクトリは含めないことを確認する。
     it('should filter by prefix while preserving isDirectory flag', () => {
       const results = getDirPathCompletions(`${tempTestDir}/su`);
 
       expect(results.length).toBeGreaterThan(0);
 
       // Only directories starting with "su" should be returned
+      // 日本語: "su" で始まるディレクトリだけが返るべき
       results.forEach((suggestion) => {
         expect(suggestion.isDirectory).toBe(true);
         const sepRe = path.sep === '\\' ? '\\\\' : path.sep;
         expect(suggestion.value).toMatch(new RegExp(`${sepRe}su.+$`));
         // Only top-level directories matching the prefix are returned
+        // 日本語: 前方一致した最上位（直下）のディレクトリだけが返る
         const basename = path.basename(suggestion.value.slice(0, -1));
         expect(basename).toMatch(/^su/);
         const dirname = path.dirname(suggestion.value);
@@ -568,6 +641,8 @@ describe('getDirPathCompletions', () => {
       });
     });
 
+    // 【補足】`~\名前の一部` のような Windows 形式のホーム相対パスでも補完できることを確認する。
+    // 実際のホームディレクトリに一時ディレクトリを作るため、finally で必ず削除する。
     it('should complete Windows-style home-relative paths', () => {
       const homeSubdir = fs.mkdtempSync(
         path.join(os.homedir(), `qwen-dir-complete-${process.pid}-`),
@@ -595,6 +670,7 @@ describe('getDirPathCompletions', () => {
       }
     });
 
+    // 【補足】カンマ区切りの複数パス入力では、最後の要素だけを補完対象にすることを確認する。
     it('should support comma-separated paths with isDirectory flag on last segment', () => {
       const multiPath = `${tempTestDir}, ${tempTestDir}/`;
       const results = getDirPathCompletions(multiPath);
@@ -602,6 +678,7 @@ describe('getDirPathCompletions', () => {
       expect(results.length).toBeGreaterThan(0);
 
       // Results should start with the prefix from first part
+      // 日本語: 結果は最初の要素のプレフィックスで始まるべき
       results.forEach((suggestion) => {
         expect(suggestion.isDirectory).toBe(true);
         expect(suggestion.value.startsWith(`${tempTestDir}`)).toBe(true);
@@ -609,17 +686,21 @@ describe('getDirPathCompletions', () => {
       });
     });
 
+    // 【補足】深い階層（sub1/）でも、自身 + 直下のディレクトリ（deep）が候補になることを確認する。
     it('should handle deeply nested directories with isDirectory flag', () => {
       // Navigate into sub1
+      // 日本語: sub1 の中へ移動する
       const deepResults = getDirPathCompletions(`${tempTestDir}/sub1/`);
 
       expect(deepResults.length).toBeGreaterThan(0);
 
       // First result should be the typed directory itself (#7318)
+      // 日本語: 最初の結果は入力したディレクトリ自身であるべき（#7318）
       const sub1Path = path.join(tempTestDir, 'sub1') + path.sep;
       expect(deepResults[0].value).toBe(sub1Path);
 
       // Remaining results should be directories inside sub1
+      // 日本語: 残りの結果は sub1 の中のディレクトリであるべき
       deepResults.slice(1).forEach((suggestion) => {
         expect(suggestion.isDirectory).toBe(true);
         expect(suggestion.value).toContain('sub1');

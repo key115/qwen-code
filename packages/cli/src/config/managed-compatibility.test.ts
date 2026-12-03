@@ -18,6 +18,19 @@ import {
   type ManagedCompatibilityRuntime,
 } from './managed-compatibility.js';
 
+// 【補足】このファイルの役割: managed-compatibility.ts の evaluateManagedCompatibility() の単体テスト。
+// `qwen serve`（デーモン）は新しいセッションを従来の「Legacy」エンジンと新しい「Managed」エンジンの
+// どちらで動かすかを選ぶ。この関数は serve/managed-execution-engine.ts から呼ばれ、ワークスペースの
+// 設定・環境変数・拡張機能などを読み取って、Managed で動かしてよいかを 3 種類で答える:
+//   - compatible: Managed で実行してよい
+//   - deferred: Managed が未対応の機能（MCP サーバー、フック、拡張、LSP、plan モード等）が
+//     使われているので Legacy に任せる（reason に理由）
+//   - unknown: 設定や環境が読めない・作業ディレクトリ次第で意味が変わる等、判断できない
+// テストは実際の一時ディレクトリにユーザー設定・ワークスペース設定・システム設定を書き、
+// 環境変数（QWEN_HOME 等）を runtime.environment で与えて、各状況の判定結果を検証する。
+//
+// 【補足】モックの意図: core の createDebugLogger を差し替え、タグ 'MANAGED_COMPATIBILITY' の
+// ロガーの warn だけを compatibilityLog.warn に置き換えて、警告ログの内容を検証できるようにする。
 const compatibilityLog = vi.hoisted(() => ({ warn: vi.fn() }));
 vi.mock(
   '@qwen-code/qwen-code-core/utils/debugLogger.js',
@@ -48,6 +61,9 @@ describe('evaluateManagedCompatibility', () => {
     liveMcpServers: boolean;
   };
 
+  // 【補足】各テストで新しい一時ディレクトリを作り、その下に workspace / qwen-home / system を用意する。
+  // realpathSync で macOS の /var → /private/var のようなシンボリックリンクを解決し、パス比較のずれを防ぐ。
+  // runtime は「セッションホスト（子プロセス）から見たランタイム」の情報で、各テストが必要に応じて書き換える。
   beforeEach(() => {
     compatibilityLog.warn.mockClear();
     root = fs.realpathSync(
@@ -88,6 +104,7 @@ describe('evaluateManagedCompatibility', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】設定ファイルの場所を返す小さな補助関数群と、拡張ストアを作る store()。
   const writeJson = (file: string, value: unknown) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(value));
@@ -124,6 +141,7 @@ describe('evaluateManagedCompatibility', () => {
     return result;
   };
 
+  // 【補足】何も設定していない信頼済みワークスペースは compatible。
   it('accepts an empty trusted workspace', async () => {
     await expect(evaluate()).resolves.toEqual({ status: 'compatible' });
   });
@@ -143,6 +161,10 @@ describe('evaluateManagedCompatibility', () => {
     });
   });
 
+  // 【補足】deferred になる状況の一覧。各行は [説明, 状況を作る関数 arrange, 期待する reason]。
+  // it.each<[...]> の型引数で各行のタプル型を指定している。
+  // 未信頼ワークスペース、デーモンが転送する特殊な引数、MCP サーバー（どのスコープの設定でも、
+  // 実行中に追加されたものも、.mcp.json も）、ツール探索コマンド、フック、plan モード、拡張機能など。
   it.each<[string, () => void | Promise<void>, string]>([
     [
       'an untrusted workspace',
@@ -326,6 +348,7 @@ describe('evaluateManagedCompatibility', () => {
     await expect(evaluate()).resolves.toEqual({ status: 'compatible' });
   });
 
+  // 【補足】以下 3 件は LSP の有効化判定（lsp-opt-in.ts の isLspOptedIn を使用）に関するテスト。
   it('defers when a user-scoped setting enables LSP', async () => {
     writeJson(userSettings(), { tools: { lspEnabled: true } });
 
@@ -369,6 +392,8 @@ describe('evaluateManagedCompatibility', () => {
     });
   });
 
+  // 【補足】plan モードは Managed エンジンが提供しないツールを必要とするので deferred。
+  // ただしセッション要求で別の承認モードを指定すれば、設定ファイルの plan モードは上書きされる。
   it('defers plan mode requested by the session', async () => {
     await expect(evaluate(ApprovalMode.PLAN)).resolves.toEqual({
       status: 'deferred',
@@ -394,6 +419,9 @@ describe('evaluateManagedCompatibility', () => {
     });
   });
 
+  // 【補足】unknown になる状況の一覧。ディレクトリやホームが解決できない、未知の引数、環境変数が読めない、
+  // 設定の場所が相対パス（＝子プロセスの作業ディレクトリ次第で別の場所を指す）、設定ファイルが壊れている、
+  // 拡張ストアがロックされている等。安全側に倒して「判断できない」と答える。
   it.each<[string, () => void | Promise<void>, string]>([
     [
       'a session directory that cannot be resolved',
@@ -649,6 +677,8 @@ describe('evaluateManagedCompatibility', () => {
     await expect(evaluate()).resolves.toEqual({ status: 'unknown', reason });
   });
 
+  // 【補足】QWEN_HOME が ~ / ~/ / ~\ で始まる場合はホームディレクトリ基準で展開して読むことを確認
+  // （ここでは拡張を置いて deferred になることで、正しい場所を読んだと判定している）。
   it.each([
     ['~/qwen-home', ''],
     ['~\\qwen-home', ''],
@@ -765,6 +795,7 @@ describe('evaluateManagedCompatibility', () => {
     });
   });
 
+  // 【補足】getter で例外を投げる環境変数を作り、unknown の理由と警告ログの内容を検証する。
   it('logs why the home directory or the environment could not be read', async () => {
     const environment = { ...runtime.environment };
     Object.defineProperty(environment, 'QWEN_HOME', {
@@ -788,6 +819,7 @@ describe('evaluateManagedCompatibility', () => {
     );
   });
 
+  // 【補足】読むたびに値が変わる getter を使い、環境変数を 1 回だけ読むこと（判定中に値が食い違わないこと）を確認。
   it('reads the environment once', async () => {
     // Read again, QWEN_HOME would name a relative directory.
     //
@@ -816,6 +848,8 @@ describe('evaluateManagedCompatibility', () => {
     expect(reads).toBe(1);
   });
 
+  // 【補足】os.homedir() を例外にして unknown になることを確認する。ESM では import した名前付き
+  // エクスポートが元の値を保持するため、syncBuiltinESMExports() で書き換えを反映させ、finally で元に戻す。
   it('reports a home directory that cannot be looked up as unknown', async () => {
     // As on Windows for a USERPROFILE shorter than three characters. Builtin
     // named exports follow the module object only after a sync.
@@ -878,6 +912,9 @@ describe('evaluateManagedCompatibility', () => {
     QWEN_CODE_SYSTEM_DEFAULTS_PATH: 'C:\\qwen-system\\system-defaults.json',
   };
 
+  // 【補足】Windows では、ドライブ名のない /path や C:path（ドライブ相対）は完全修飾パスではなく、
+  // また環境変数名は大文字小文字を区別しないため小文字の qwen_home も有効な設定として扱われる。
+  // そうした「作業ディレクトリ次第で意味が変わる」設定は unknown になることを確認する。
   it.each<[string, NodeJS.ProcessEnv]>([
     ['a rooted path without a drive', { QWEN_HOME: '/qwen-home' }],
     ['a rooted path with a backslash', { QWEN_HOME: '\\qwen-home' }],
@@ -938,6 +975,7 @@ describe('evaluateManagedCompatibility', () => {
     });
   });
 
+  // 【補足】C:\ のようなドライブルート付きの完全修飾パスなら問題なしとして compatible。
   it('does not count a Windows location with a drive root', async () => {
     stubWindowsHome();
     runtime = {

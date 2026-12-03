@@ -84,6 +84,20 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: control-plane の HarnessCoordinator（ターン＝利用者の 1 回の依頼に対する
+// エージェント実行を、外部ランタイム Hosted Harness 上で最後まで見届ける調整役）の単体テスト。
+// AgentStateStore（DB 永続化）・HarnessConnector（Harness との通信）・RuntimeWarmer（作業環境の事前起動）を
+// Mockito でモックし、coordinator.dispatch()/cancel()/warmSession()/recheckRecovery() を呼んだ結果、
+// 「ストアのどのメソッドが、どの順序・どの引数で呼ばれたか（verify / InOrder）」で振る舞いを検証する。
+// 主な検証テーマ:
+//   1. 設定値（再試行上限・リース更新間隔）の起動時検証
+//   2. セッション作成時の事前ウォームアップ（warm）とワークツリー状態による抑止
+//   3. 受付（admission）前/後の失敗分類: 再試行（scheduleTurnRetry/deferTurnRetry）・最終失敗（failTurn）・
+//      復旧待ち（parkTurnForRuntimeRecovery）のどれに振り分けるか
+//   4. キャンセル（CANCELLING）の処理経路、ランタイム復旧（recoverManagedRuntime）後の継続・ストリーム再接続
+// 【補足】Java の JUnit 5 と同じ書き方だが、Executor は directExecutor()（呼び出しスレッドで即実行）を使い、
+// 非同期処理を同期的に実行してテストを決定的にしている。
+// 関連: HarnessCoordinatorPullHeldTest.java（同じクラスの別観点のテスト）。
 class HarnessCoordinatorTest {
     // Pins the fail-fast validation of the dispatch retry budgets: any
     // negative budget — and a post-admission budget below the
@@ -146,6 +160,12 @@ class HarnessCoordinatorTest {
                 Clock.systemUTC(), properties).close();
     }
 
+    // 【補足】ここから warmSession()（セッション作成直後にランタイムを先行起動して初回ターンの待ち時間を
+    // 減らす最適化）のテスト群。ウォームアップは利用者に見える処理ではないため、成功しても失敗しても
+    // 公開イベント（appendPublicEventIfAbsent）を出さないことが共通の検証点。
+    // 正常系: 全ゲート（設定 ON・Warmer 有効・ファイル利用可・ワークツリー ready）が開いていれば、
+    // executor 経由で warm("session") を 1 回呼ぶ。findSessionWorktree が 2 回なのは、投入前と
+    // executor 内での実行直前の 2 回ワークツリー状態を確認するため（間に状態が変わる可能性への備え）。
     @Test
     void sessionCreateWarmWarmsTheSessionWithoutAPublicEvent() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -169,6 +189,9 @@ class HarnessCoordinatorTest {
         verifyNoMoreInteractions(store);
     }
 
+    // 【補足】3 つのゲート（設定 sessionCreateWarm・RuntimeWarmer.isEnabled()・Workspace ファイル利用可否）の
+    // どれか 1 つでも閉じていれば warm を呼ばず、ストアにも一切触れない（安価な判定で早期 return する）ことを、
+    // CSV の各行で 1 つずつゲートを閉じて検証する。
     @ParameterizedTest(name = "setting = {0}, warmer = {1}, files = {2}")
     @CsvSource({"false, true, true", "true, false, true", "true, true, false"})
     void sessionCreateWarmIsSkippedUnlessEveryGateIsOpen(boolean setting,
@@ -189,6 +212,10 @@ class HarnessCoordinatorTest {
         verifyNoInteractions(store);
     }
 
+    // 【補足】ウォームアップ失敗の 2 形態（warm() が同期的に例外を投げる / 失敗済みの CompletableFuture を返す）の
+    // どちらでも、WARN ログを出すだけで公開イベントやターン失敗にしないことを検証する。
+    // ログ検証には Logback の ListAppender をロガーに一時的に付け、記録されたイベントを直接調べる
+    // （finally で必ず外し、他テストへの影響を防ぐ）。
     @ParameterizedTest(name = "thrown = {0}")
     @ValueSource(booleans = {true, false})
     void aFailedSessionCreateWarmIsLoggedWithoutAPublicEvent(boolean thrown) {
@@ -228,6 +255,10 @@ class HarnessCoordinatorTest {
         verifyNoMoreInteractions(store);
     }
 
+    // 【補足】セッション用 Git ワークツリーが ready 以外（準備中・失敗・ブロック・削除中・削除済み）の間は、
+    // ウォームアップもディスパッチもしない。さらに再試行回数を消費せず（deferTurnRetry しない）、
+    // 失敗にもせず（failTurn しない）、リースだけ解放して後で再度拾われるのを待つことを検証する。
+    // 準備待ちで再試行上限を使い切ってターンが失敗するのを防ぐため。
     @ParameterizedTest
     @ValueSource(strings = {"preparing", "failed", "blocked", "removing", "removed"})
     void unreadyWorktreesNeverWarmOrSpendDispatchRetries(String state) {
@@ -256,6 +287,8 @@ class HarnessCoordinatorTest {
         verify(store).releaseTurnLease(eq("tenant"), eq("session"), eq("turn"), anyString());
     }
 
+    // 【補足】ワークツリーが準備中でも、キャンセル中（CANCELLING）のターンは Harness に何も送っていないので、
+    // ランタイムを起動せず cancelBeforeAdmission（受付前キャンセル）で即座に決着させることを検証する。
     @Test
     void cancellingAnUnpreparedWorktreeNeedsNoRuntime() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -279,6 +312,9 @@ class HarnessCoordinatorTest {
         verify(harness, never()).createOrLoad(anyString(), anyString(), anyBoolean());
     }
 
+    // 【補足】runtimeWarmResult() は、ランタイム起動（ウォーム）の結果を受け取る内部コールバック。
+    // macOS ホストのストレージ同一性確認（identity probe）がタイムアウトしただけの場合は一時的な問題とみなし、
+    // 利用者向けの environment.failed イベントを出さないことを検証する。
     @Test
     void identityProbeTimeoutDoesNotFailTheEnvironment() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -301,6 +337,8 @@ class HarnessCoordinatorTest {
                 anyString(), eq("environment.failed"), any(), anyBoolean(), anyString());
     }
 
+    // 【補足】上と対になる検証。ストレージの同一性が変わった・確認できない（IOException）場合は本物の環境異常として、
+    // コード runtime_warm_failed の environment.failed 公開イベントを 1 回だけ（IfAbsent・冪等キー付き）記録する。
     @Test
     void identityMismatchFailsTheEnvironment() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -321,11 +359,13 @@ class HarnessCoordinatorTest {
                 eq(false), eq("runtime:failed:turn"));
     }
 
+    // 【補足】テスト用ヘルパー: 指定した状態（"ready"・"preparing" など）のワークツリー記述子を作る。
     private static JdbcSessionWorktreeStore.Descriptor worktree(String state) {
         return new JdbcSessionWorktreeStore.Descriptor("worktree", "session", "workspace", state,
                 "qwen/session", "a".repeat(40), ".qwen-managed-worktrees/worktree", "operation", 1, null);
     }
 
+    // 【補足】テスト用ヘルパー: runtimeBroker.sessionCreateWarm 設定だけを切り替えたコーディネーターを作る。
     private static HarnessCoordinator sessionCreateWarmCoordinator(
             AgentStateStore store, HarnessConnector harness,
             RuntimeWarmer runtimeWarmer, ExecutorService executor,
@@ -337,6 +377,12 @@ class HarnessCoordinatorTest {
                 Clock.systemUTC(), properties);
     }
 
+    // 【補足】Workspace に接続済み（ContextBinding あり）で、送信試行が記録済み（submitted=true）のターンを
+    // 拾い直した場合の検証。送信済みかもしれないため、旧来の Harness 呼び出し（createOrLoad/submit 等）は
+    // 一切せず、inspectRecovery で状況確認だけ行い、
+    //   - ACCEPTED なら parkTurnForRuntimeRecovery（復旧待ちに置く）
+    //   - CANCELLING なら scheduleTurnRetry（キャンセル経路で再試行）
+    // に回し、失敗にも通常の延期にもしないことを、両状態についてループで確認する。
     @Test
     void recoveredBoundTurnParksBeforeAnyLegacyHarnessCall() {
         String tenantId = "tenant-bound";
@@ -790,6 +836,9 @@ class HarnessCoordinatorTest {
         }
     }
 
+    // 【補足】上のドレイン系とは逆に、プール構成の問題や分類できない失敗（503・403・各種 409・400）は
+    // 例外扱いにならず、通常どおり受付前の再試行上限（ここでは retryCount=100 で上限超過）に達したら
+    // hosted_harness_unavailable で失敗させることを検証する。例外扱いを広げすぎて永久に再試行し続けるのを防ぐ。
     @ParameterizedTest
     @CsvSource({"503,other_unavailable", "403,writer_credential_invalid", "409,harness_session_scope_ambiguous",
             "409,harness_placement_not_admitted", "409,harness_placement_epoch_exhausted", "400,harness_pool_unavailable"})
@@ -880,6 +929,8 @@ class HarnessCoordinatorTest {
                 anyString(), anyString(), anyString(), anyString());
     }
 
+    // 【補足】上のテストの続き。retryCount=5（既定の受付前上限）で同じ拒否を受けたら再試行せず、
+    // 失敗コードとして拒否元のコード managed_session_open_failed をそのまま記録する（原因を運用者が追えるように）。
     @Test
     void recordsTheLoadRefusalCodeWhenRetriesRunOut() {
         HarnessSessionRefusedFailure refusal = mock(
@@ -1646,6 +1697,13 @@ class HarnessCoordinatorTest {
                 anyString(), anyString(), anyString(), anyString());
     }
 
+    // 【補足】HARNESS_RECOVERY_BLOCKED（Harness 側の復旧待ち）で保留中のターンを拾い直したとき、コーディネーターは
+    // 元の実行を「観察するだけ」（pullHolderBoot と observeStream のみ。submit や cancel はしない）であることを検証する。
+    // mode ごとの期待:
+    //   - terminal: ストリームに完了イベントが届く → recordHarnessEvents で終端イベントを 1 件記録して決着
+    //   - それ以外（まだブロック中・ストリーム取得不可・epoch 変化・CAS 競合負け・トランスポート障害）
+    //     → markTurnRecoveryBlocked で保留状態を維持し、イベント記録も失敗も再試行もしない
+    // 二重実行や誤った失敗確定を避けるため、確証が得られるまで保留し続ける設計。
     @ParameterizedTest
     @ValueSource(strings = {"blocked", "terminal", "unavailable", "epoch-changed", "park-cas-lost", "transport-error"})
     void aHarnessParkOnlyObservesTheOriginalExecution(String mode) {
@@ -3056,6 +3114,12 @@ class HarnessCoordinatorTest {
         verifyWorkspaceCancellationIsTargeted(harness);
     }
 
+    // 【補足】Workspace 非接続（旧来 legacy 方式）のセッションで、Harness がランタイム復旧を拒否した
+    // （HostedHarnessRecoveryDeclinedException("model_start")）場合の検証。
+    //   - 復旧できないので failRecoveryBlockedTurn で「復旧不能」として確定し、拒否理由をメッセージに含める
+    //   - 通常の failTurn・再試行・リース解放は行わず、プロンプトの再送（submit）もしない
+    //   - 受付済み（admitted=true）なら、元の実行を止めるため cancel → recoverManagedCancellation を試みる
+    // テスト名の意味: ネイティブ側のキャンセル再試行予算に頼って待ち続けず、その場で決着させる。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void unsupportedLegacyRecoveryDoesNotUseNativeCancellationBudget(boolean admitted) {
@@ -3110,6 +3174,9 @@ class HarnessCoordinatorTest {
         }
     }
 
+    // 【補足】送信試行は記録済みだが、Harness からの受付（epoch）が無いままキャンセル中になったターンは、
+    // Harness に一切問い合わせず cancelUnadmittedTurn で決着させることを検証する。
+    // cancelBeforeAdmission（送信前キャンセル）とは別経路である点、リースも解放しない点（決着でリースも消えるため）に注意。
     @Test
     void settlesUnadmittedCancellationWithoutContactingHarness() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -3140,6 +3207,14 @@ class HarnessCoordinatorTest {
         verifyNoInteractions(harness, runtimeWarmer);
     }
 
+    // 【補足】Workspace 接続済みセッションで復旧が決着しない（未確定のまま再試行・保留になる）4 つの経路で、
+    // 「Managed Turn failed terminally」という最終失敗ログを誤って出さないことを検証する。
+    //   - missing-admission: 受付記録がない RUNNING ターン
+    //   - failure-takeover: 失敗時キャンセルの引き継ぎ（recoverManagedFailureCancellation）も拒否された
+    //   - cancel-takeover: キャンセル中ターンの復旧が拒否された
+    //   - unknown-cancellation: 復旧結果が不明（hasUnknownOutcome）なキャンセル中ターン
+    // 期待: キャンセル中なら scheduleTurnRetry、そうでなければ parkTurnForRuntimeRecovery に回し、
+    // failTurn/failRecoveryBlockedTurn は呼ばない。ログは運用者が障害判断に使うため、誤報は避けたい。
     @ParameterizedTest
     @ValueSource(strings = {"missing-admission", "failure-takeover", "cancel-takeover",
             "unknown-cancellation"})
@@ -3237,6 +3312,10 @@ class HarnessCoordinatorTest {
         verifyWorkspaceCancellationIsTargeted(harness);
     }
 
+    // 【補足】最終失敗ログは、DB への終端書き込み（failRecoveryBlockedTurn）が成功した場合だけ出すことを検証する。
+    //   - doAnswer 内で「書き込み時点ではまだログが 0 件」を確認し、ログが書き込みより後であることを保証
+    //   - written=true: WARN ログ 1 件（例外スタック付き）、リース解放なし
+    //   - written=false（他者が先に決着させた等で書き込み不成立）: ログなし、リースを解放して他者に任せる
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void terminalFailureLogRequiresSuccessfulTerminalWrite(boolean written) {
@@ -3290,6 +3369,9 @@ class HarnessCoordinatorTest {
         }
     }
 
+    // 【補足】旧来方式で受付済みターンの復旧が拒否されても、終端書き込みの前に必ず元の実行の停止
+    // （cancel → 409 hosted_turn_recovery_required → recoverManagedCancellation による引き継ぎ）を試みることを、
+    // InOrder で順序まで検証する。引き継ぎ自体が失敗しても（cancellationFails=true）復旧不能として確定する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void legacyRecoveryFailureStillAttemptsCancellationTakeover(
@@ -3349,6 +3431,14 @@ class HarnessCoordinatorTest {
                 anyString(), any(), anyString());
     }
 
+    // 【補足】Workspace 接続済みセッションで復旧が拒否されたとき、ターンの状態に応じて「正しい権限主体」で
+    // 元の実行を止めに行くことを検証する。
+    //   - RUNNING: recoverManagedFailureCancellation（失敗時キャンセルの引き継ぎ）→ cancelManagedRuntime
+    //     → parkTurnForRuntimeRecovery（停止を確認できるまで保留）
+    //   - CANCELLING: cancelOriginalTurn → 409 → recoverManagedCancellation（利用者キャンセルの引き継ぎ）
+    //     → cancelManagedRuntime → scheduleTurnRetry
+    // cancelManagedRuntime が失敗しても（cancellationFails=true）最終失敗にはしない。
+    // 停止できたか不明なまま失敗確定すると、裏で実行が続いてしまう恐れがあるため。
     @ParameterizedTest
     @CsvSource({"RUNNING,false", "RUNNING,true", "CANCELLING,false"})
     void workspaceRecoveryFailureUsesTheMatchingCancellationAuthority(
@@ -3444,6 +3534,9 @@ class HarnessCoordinatorTest {
         verifyWorkspaceCancellationIsTargeted(harness);
     }
 
+    // 【補足】復旧結果が不明（hasUnknownOutcome）で、キャンセルの準備もできていない（isCancellationReady=false）
+    // 場合、再試行せずに復旧待ちとして保留することを検証する。Clock.fixed で現在時刻を 1000ms に固定し、
+    // 次回確認時刻が「現在時刻 + OperationReconciler.RECHECK」になることまで確認している。
     @Test
     void parksARuntimeRecoveryThatCannotBeProvedInsteadOfRetryingIt() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -3497,6 +3590,8 @@ class HarnessCoordinatorTest {
         verifyWorkspaceCancellationIsTargeted(harness);
     }
 
+    // 【補足】定期回収 recoverExpiredTurns() が、保留中（findRuntimeRecoveryParked）のターンを再確認する経路の検証。
+    // findDispatchable は空にして、保留ターンの処理だけを切り出している。
     @Test
     void rechecksAParkedRuntimeRecoveryWithAFreshCancellationLoad() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -3546,6 +3641,13 @@ class HarnessCoordinatorTest {
         verifyWorkspaceCancellationIsTargeted(harness);
     }
 
+    // 【補足】保留中の復旧ターンを、ネイティブ側（Harness 内部）で停止が確定した証拠を得てから決着させる流れの検証。
+    //   1. recoverManagedFailureCancellation でキャンセル準備完了（checkpoint/activation ID 付き）を得る
+    //   2. cancelManagedRuntime で停止を指示
+    //   3. inspectRecovery は 1 回目「証拠待ち」、2 回目「ready」を返す（thenReturn に複数値を渡すと呼ぶたびに順に返る）
+    //   4. ストリームから stopReason=cancelled の turn_complete を受け取り、CANCELLED の終端イベントとして記録
+    // 期待: 復旧不能の失敗にも再保留にもせず、通常のキャンセル完了として終わる。
+    // SourceStream は匿名クラスで 1 件だけイベントを返す簡易実装にしている。
     @Test
     void settlesAParkedRuntimeRecoveryOnlyAfterNativeSettlementEvidence() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -3620,6 +3722,8 @@ class HarnessCoordinatorTest {
         verifyWorkspaceCancellationIsTargeted(harness);
     }
 
+    // 【補足】保留中ターンの再確認を始めたら、利用者のキャンセルが先に入って CANCELLING になっていた、という
+    // 競合状態の検証。この場合は復旧経路を使わず、キャンセル経路（別の処理）に任せる。
     @Test
     void leavesAConcurrentUserCancelToTheCancellationLane() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -3656,6 +3760,8 @@ class HarnessCoordinatorTest {
         verifyWorkspaceCancellationIsTargeted(harness);
     }
 
+    // 【補足】テスト用ヘルパー: Workspace に接続済み（ContextBinding あり）で、boot-old/epoch-old に紐づいた
+    // ACTIVE なセッション。復旧系テストの共通前提として使う。
     private static SessionRecord workspaceSession() {
         return new SessionRecord("tenant", "session", "qwen-code", null,
                 null, "ACTIVE", "boot-old", "epoch-old", 4, 4, 0, 1, 1, null, 1,
@@ -3763,6 +3869,12 @@ class HarnessCoordinatorTest {
                 session);
     }
 
+    // 【補足】失敗分類テストの共通ドライバー。手順:
+    //   1. ストアのモックが claimed のターンとセッションを返すよう設定する
+    //   2. harness.createOrLoad()（Harness セッションへの接続）が指定の例外 failure を投げるようにする
+    //   3. dispatch() を 1 回実行し、submit が呼ばれていない（接続段階で止まった）ことを確認する
+    //   4. ストアのモックを返し、呼び出し側が failTurn/scheduleTurnRetry/deferTurnRetry のどれが
+    //      呼ばれたかを verify する
     private AgentStateStore dispatchWithCreateOrLoadFailure(
             RuntimeException failure, TurnRecord claimed,
             SessionRecord session) {
@@ -3796,6 +3908,9 @@ class HarnessCoordinatorTest {
         return store;
     }
 
+    // 【補足】Workspace 接続済みターンのキャンセルは、Workspace ファイルが利用可能（isWorkspaceFilesAvailable が true）に
+    // なるまで待つことを検証する。モックの既定値 false のままなので、セッション確認と可用性確認だけで止まり、
+    // Harness への接続やキャンセル指示、ランタイム起動は一切行わない。
     @Test
     void boundCancellationWaitsForTheWorkspaceOptIn() {
         AgentStateStore store = boundCancellingStore();
@@ -3815,6 +3930,8 @@ class HarnessCoordinatorTest {
         }
     }
 
+    // 【補足】上と対になる検証。ファイルが利用可能なら、接続し直さずに cancelOriginalTurn で元のプロンプトだけを
+    // ピンポイントに止める（セッション全体を止める旧来の cancel は使わない）。
     @Test
     void cancelsABoundTurnThroughTheHarnessWithTheWorkspaceOptIn() {
         AgentStateStore store = boundCancellingStore();
@@ -3842,6 +3959,15 @@ class HarnessCoordinatorTest {
         verifyWorkspaceCancellationIsTargeted(harness);
     }
 
+    // 【補足】実スレッド（newCachedThreadPool）で動かす並行処理テスト。ターンを実行中の所有者が、ストリーム受信中に
+    // 別レプリカが DB に書いた CANCELLING を、リース更新（renewTurn、20ms 間隔に短縮）のついでに読み取って
+    // キャンセルを Harness に伝えることを検証する。
+    // CountDownLatch で「ストリーム開始」「キャンセル完了」を同期し、AtomicReference で DB の現在値を模擬している。
+    // mode ごとの期待:
+    //   - accepted: cancelOriginalTurn を 1 回呼ぶ
+    //   - retry: 1 回目の送信が失敗（lost）するので 2 回呼ぶ（次の更新周期で再送）
+    //   - lease-lost: リース更新に失敗 = もう所有者ではないので呼ばない
+    //   - completed: ターンが既に完了しているので呼ばない
     @ParameterizedTest
     @ValueSource(strings = {"accepted", "retry", "lease-lost", "completed"})
     void runningOwnerObservesCancellationAfterStreamingStarts(String mode)
@@ -3923,6 +4049,7 @@ class HarnessCoordinatorTest {
         }
     }
 
+    // 【補足】テスト用ヘルパー: 既定設定・即時実行 Executor・Warmer モックでコーディネーターを作る。
     private static HarnessCoordinator coordinator(AgentStateStore store,
             HarnessConnector harness) {
         return new HarnessCoordinator(store, harness,
@@ -3992,6 +4119,9 @@ class HarnessCoordinatorTest {
         });
     }
 
+    // 【補足】ストリームが終端イベントなしで閉じ、ストア側が「アクション待ち（例: 利用者の承認待ち）として保留できる」
+    // と判定した（parkTurnForAction が true）場合、一時障害扱いの再試行や失敗にせず、そこで処理を終えることを検証する。
+    // ArgumentCaptor で claimTurn に渡したリース所有者 ID を捕まえ、保留時に同じ ID を使っていることを確認する。
     @Test
     void aCertifiedActionParkEndsTheDriveWithoutATransientRetry() {
         AgentStateStore store = boundCancellingStore();
@@ -4031,6 +4161,13 @@ class HarnessCoordinatorTest {
         verify(stream).close();
     }
 
+    // 【補足】ストリームが静かになった（新しいイベントが来ない）とき、Harness 側の復旧ブロック状態
+    // （stream.recoveryBlocked）を確認し、ブロック中なら HARNESS_RECOVERY_BLOCKED として保留することを検証する。
+    // 仮想スレッド（newVirtualThreadPerTaskExecutor）で実際に並行実行し、複数の CountDownLatch で順序を制御する。
+    //   - idle: イベントが来ない → 保留
+    //   - controls: 制御用イベント（managed_journal_event）だけが流れ続ける → 実質無活動とみなし保留
+    //   - terminal / transport-error: 確認中に終端イベントが届く → 保留せず終端として記録
+    // どの場合も再試行・失敗・キャンセル・プロンプト再送・継続（continueManagedRuntime）はしない。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"idle", "controls", "terminal", "transport-error"})
     void anInactiveRecoveryBlockedStreamParksWithoutSettlingOrReplaying(String mode) throws Exception {
@@ -4119,6 +4256,8 @@ class HarnessCoordinatorTest {
         verify(harness, never()).continueManagedRuntime(anyString(), anyString(), anyString(), anyString(), anyString());
     }
 
+    // 【補足】共通検証ヘルパー: Workspace 接続済みセッションでは、セッション全体を止める旧来のキャンセル系 API
+    // （cancel・引数 2 個の recoverManagedCancellation 等）を使わず、プロンプト単位のキャンセルだけを使ったことを確認する。
     private static void verifyWorkspaceCancellationIsTargeted(HarnessConnector harness) {
         verify(harness, never()).cancel(anyString(), anyString());
         verify(harness, never()).recoverManagedCancellation(anyString(), anyString());
@@ -4126,6 +4265,8 @@ class HarnessCoordinatorTest {
         verify(harness, never()).recoverManagedRuntime(anyString(), anyString(), eq(true));
     }
 
+    // 【補足】テスト用ヘルパー: CANCELLING のターン（epoch 受付済み）と、Workspace 接続済みセッションを返す
+    // ストアのモック。キャンセル・ストリーム系テストの共通前提。
     private static AgentStateStore boundCancellingStore() {
         AgentStateStore store = mock(AgentStateStore.class);
         when(store.findTurn("tenant", "session", "turn")).thenReturn(Optional.of(
@@ -4139,6 +4280,14 @@ class HarnessCoordinatorTest {
         return store;
     }
 
+    // 【補足】旧来方式のセッションで、ランタイム復旧の結果が確定しておりキャンセル準備も完了している場合の
+    // キャンセル処理を検証する。流れ:
+    //   1. recoverManagedRuntime(..., true) で新しい起動インスタンス（boot-new / epoch-new）に復旧
+    //   2. bindRecoveredHarness で DB 上の接続先を boot-old → boot-new に付け替え
+    //   3. recordRecoveryAdmission で旧 epoch → 新 epoch の対応とイベント位置（7）を記録してから
+    //      cancelManagedRuntime（checkpoint/activation 指定）を呼ぶ（InOrder で順序確認）
+    //   4. ストリームから turn.cancelled（CANCELLED）イベントを受け取り記録する
+    // ウォームアップ・環境準備イベント・プロンプト継続は行わない（キャンセルが目的なので）。
     @Test
     void cancelsKnownSettledRecoveredRuntimeAndStreamsCancellation() {
         String tenantId = "tenant-recovery-cancel";
@@ -4219,6 +4368,8 @@ class HarnessCoordinatorTest {
                 anyString(), anyString(), anyString());
     }
 
+    // 【補足】上と同様だが、セッションにまだ epoch が無い（初回のターン）状態からの復旧キャンセル。
+    // 旧 epoch は null として recordRecoveryAdmission を記録し、イベント位置 0 からストリームを読むことを検証する。
     @Test
     void cancelsInitialResultsReadyRecoveryAndStreamsCancellation() {
         String tenantId = "tenant-results-ready-cancel";
@@ -4284,6 +4435,10 @@ class HarnessCoordinatorTest {
                         events.get(0).projection().type())));
     }
 
+    // 【補足】復旧後も epoch が変わらない（同じ epoch-new のまま）場合のキャンセル。epoch の付け替えが不要なので
+    // recordRecoveryAdmission は呼ばず、DB に保存済みの操作前カーソル（イベント位置 2）からストリームを読む。
+    // Harness が返した位置（5）ではなく保存済みの位置から読むことで、その間のイベントを取りこぼさない。
+    // 復旧結果が不明（unknownOutcome=true）でも、キャンセル準備が完了していれば同じく処理できることも確認する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void cancelsSameEpochInitialResultsReadyFromStoredPreOperationCursor(
@@ -4347,6 +4502,8 @@ class HarnessCoordinatorTest {
                         events.get(0).projection().type())));
     }
 
+    // 【補足】復旧結果が不明（hasUnknownOutcome=true）でキャンセル準備も無い場合、Harness に何も指示せず、
+    // 偽の終端イベント（「キャンセル済み」等）も作らずに、上限付きのキャンセル再試行へ回すことを検証する。
     @Test
     void blocksUnknownRecoveredRuntimeCancellationWithoutForgingTerminal() {
         String tenantId = "tenant-recovery-unknown";
@@ -4400,6 +4557,16 @@ class HarnessCoordinatorTest {
                 anyString(), anyString(), anyString(), any());
     }
 
+    // 【補足】送信（submit）または継続（continueManagedRuntime）の途中で Harness 側のセッションが消えた
+    // （404 hosted_session_not_found → HarnessAttachmentLostFailure）場合に、復旧をやり直して新しい
+    // 起動インスタンス（boot-new / epoch-new）とイベント位置（watermark=9）に正しく付け替えることを検証する。
+    // このテストはモックで DB の状態遷移を模擬している（AtomicReference の current/sessionBoot/sessionEpoch が
+    // DB の行に相当し、bindHarness 等の thenAnswer が条件付き更新（CAS）のルールを再現する）。
+    //   - path=submit: 未受付ターン。1 回目の submit が消失 → 再復旧 → 2 回目は 409（受付済みで復旧が必要）
+    //     → コード付き 409 の分岐が継続処理を行う
+    //   - path=continue: 受付済みターン。旧 checkpoint での継続が消失 → 再復旧 → 新 checkpoint で継続
+    //   - vanishesAgain=true: 2 回目も消失 → 通常の再試行（scheduleTurnRetry）に回しストリームは開かない
+    // どの場合も最終失敗（failTurn）にはしない。
     @ParameterizedTest
     @CsvSource({"submit,false", "continue,false", "submit,true", "continue,true"})
     void vanishedAdmissionReentersRecoveryAndBindsTheNewWatermark(String path, boolean vanishesAgain) {
@@ -4693,6 +4860,11 @@ class HarnessCoordinatorTest {
         verify(harness, never()).stream(anyString(), anyString(), anyLong(), anyString());
     }
 
+    // 【補足】受付済みターンのランタイムが落ちて復旧できた（継続準備完了 isContinuationReady=true）場合、
+    // プロンプトを再送（submit）せず、checkpoint/activation を指定した continueManagedRuntime で途中から続けることを検証する。
+    // 再送すると同じ依頼を二重に実行してしまう（ツール実行の重複など）ため。
+    // InOrder で「旧→新 epoch の対応記録 → 継続指示 → 継続の受付記録」の順序と、旧出力の取り消し
+    // （retractContinuationOutput）が行われることを確認する。
     @Test
     void continuesRecoveredRuntimeWithoutReplayingThePrompt() {
         String tenantId = "tenant-recovery";
@@ -4763,6 +4935,8 @@ class HarnessCoordinatorTest {
                 eq(turnId), anyString(), eq("boot-old"), eq("epoch-old"));
     }
 
+    // 【補足】上と同じ状況で、旧ランタイムが途中まで出力した文章（未確定のテキスト）を、継続指示より「前に」
+    // retractContinuationOutput で取り消すことを順序検証する。後だと、新旧の出力が混ざって利用者に見える恐れがある。
     @Test
     void retractsAdmittedContinuationTextBeforeReplacingTheStream() {
         String tenantId = "tenant-recovery";
@@ -4822,6 +4996,11 @@ class HarnessCoordinatorTest {
                 sessionId, promptId, "checkpoint-1", "activation-1");
     }
 
+    // 【補足】一時的な失敗（ここでは DB 読み込み失敗）で、次回の再試行時刻を DB に永続化した指数バックオフ
+    // （exponential backoff）で予約することを検証する。メモリ上のタイマーではなく DB に書くので、
+    // プロセスが再起動しても再試行が失われない。
+    // 計算例: 初期遅延 2 秒、retryCount=2 → 2 秒 × 2^2 = 8 秒（上限 30 秒以内）。
+    // 固定時刻 10,000ms + 8,000ms = 18,000ms が再試行時刻になる。
     @Test
     void schedulesPersistentBackoffForTransientFailure() {
         String tenantId = "tenant-retry";
@@ -4928,6 +5107,8 @@ class HarnessCoordinatorTest {
                 anyString(), anyString(), anyString());
     }
 
+    // 【補足】上の schedulesPersistentBackoffForTransientFailure と同じ失敗でも、未送信のターンが受付前の
+    // 再試行上限（既定 5）に達していれば、再試行せず hosted_harness_unavailable で最終失敗にすることを検証する。
     @Test
     void failsPreAdmissionTurnAfterRetryBudgetIsExhausted() {
         String tenantId = "tenant-retry";
@@ -4964,6 +5145,9 @@ class HarnessCoordinatorTest {
                 eq(turnId), anyString());
     }
 
+    // 【補足】復旧結果（Attachment）にイベント位置（watermark＝どこまでイベントを読んだか）と epoch が無い場合、
+    // どこから続ければよいか判断できないので、接続先の付け替え・継続・再送のいずれもせず
+    // managed_runtime_recovery_watermark_missing で最終失敗にすることを検証する。
     @Test
     void rejectsRecoveredRuntimeWithoutAnEventWatermark() {
         String tenantId = "tenant-recovery";
@@ -5011,6 +5195,8 @@ class HarnessCoordinatorTest {
                 any(), anyString());
     }
 
+    // 【補足】復旧はできたが継続の準備が整っていない（isContinuationReady=false）場合の検証。
+    // 期待するコードは managed_runtime_recovery_incomplete。
     @Test
     void failsTurnWhenARecoveredRuntimeIsNotReadyForContinuation() {
         String tenantId = "tenant-recovery-not-ready";
@@ -5062,6 +5248,8 @@ class HarnessCoordinatorTest {
                 anyString(), anyString(), anyLong(), anyBoolean());
     }
 
+    // 【補足】復旧後に bindRecoveredHarness（boot-old → boot-new の条件付き付け替え）が false を返した
+    // ＝DB 上の接続先世代が既に別の値に動いていた場合、hosted_harness_recovery_generation_mismatch で最終失敗にする。
     @Test
     void failsTerminallyWhenTheRecoveredGenerationMoved() {
         String tenantId = "tenant-recovery-generation";
@@ -5118,6 +5306,9 @@ class HarnessCoordinatorTest {
                 anyString(), anyString(), anyLong(), anyBoolean());
     }
 
+    // 【補足】継続指示（continueManagedRuntime）の応答 epoch が、復旧時に通知された epoch と食い違う場合の検証。
+    // 継続は 1 回だけ呼び、それ以上進めず（ストリームを読まず）通常の再試行（scheduleTurnRetry）に回す。
+    // 世代不一致（上のテスト）と違い、こちらは DB をまだ書き換えていないので再試行で安全にやり直せる。
     @Test
     void retriesTheTurnWhenTheRecoveryWatermarkMoved() {
         String tenantId = "tenant-recovery-watermark";
@@ -5181,6 +5372,9 @@ class HarnessCoordinatorTest {
                 anyString(), anyString(), anyString());
     }
 
+    // 【補足】継続指示の応答 epoch は同じだが、イベント位置が復旧時（9）より小さい（7）＝後退している場合も、
+    // カーソルを保存せず再試行に回すことを検証する。後退した位置を保存すると、既に記録したイベントを
+    // 重複して読み込んでしまうため。
     @Test
     void retriesTheTurnWhenTheRecoveredWatermarkRegresses() {
         String tenantId = "tenant-recovery-regression";
@@ -5497,6 +5691,13 @@ class HarnessCoordinatorTest {
                 anyString());
     }
 
+    // 【補足】ここから TurnRecord（ターンの DB 行）を作るテスト用ヘルパー。Java のオーバーロードで引数を省略でき、
+    // 省略時の既定値は status="RUNNING"・submissionAttempted=true（送信試行済み）・retryCount=0。
+    //   - eventEpoch: Harness が受け付けたときのイベント世代 ID（null = まだ受付されていない）
+    //   - lastEventId: どこまでイベントを取り込んだか（ストリーム再開位置 = watermark）
+    //   - submissionAttempted: Harness に送信を試みた印（true なら「受付済みかもしれない」扱い）
+    //   - retryCount: 消費した再試行回数（再試行上限の判定に使う）
+    // 4 番目の最終形だけが実際に new TurnRecord(...) を呼び、それ以外はこれに委譲する。
     private static TurnRecord turn(String tenantId, String sessionId,
             String turnId, String promptId, String eventEpoch,
             long lastEventId) {
@@ -5529,6 +5730,8 @@ class HarnessCoordinatorTest {
                 retryCount, retryCount, 0, null, null, null, 1, 1, null, 1);
     }
 
+    // 【補足】テスト用の SourceStream（Harness からのイベントストリーム）実装。匿名クラスで、
+    // 1 回目の next() で stopReason=cancelled の turn_complete（キャンセル完了）を 1 件返し、2 回目以降は null（終端）を返す。
     private static SourceStream cancelledStream(String promptId) {
         return new SourceStream() {
             private boolean emitted;
@@ -5555,6 +5758,7 @@ class HarnessCoordinatorTest {
         };
     }
 
+    // 【補足】上と同様だが、stopReason=end_turn（正常完了）の turn_complete を 1 件だけ返すストリーム。
     private static SourceStream terminalStream(String promptId) {
         return new SourceStream() {
             private boolean emitted;
@@ -5581,6 +5785,9 @@ class HarnessCoordinatorTest {
         };
     }
 
+    // 【補足】リース（ターン処理権の有効期間）の設定値を、コンストラクタ（起動時）で検証することを確認する。
+    // 更新間隔がゼロ・リース期間以上・1ms 未満などの不正値は IllegalStateException で起動を止める。
+    // 実行時に初めて壊れるより、起動時に失敗したほうが原因が分かりやすい（fail-fast）。
     @Test
     void rejectsInvalidLeaseRenewConfiguration() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -5669,6 +5876,9 @@ class HarnessCoordinatorTest {
                 Clock.systemUTC(), new ManagedAgentProperties()).close();
     }
 
+    // 【補足】CoordinatorTestSupport.directExecutor() は ExecutorService のモックで、execute()/submit() に渡された
+    // Runnable をその場（呼び出しスレッド）で実行する。非同期処理を同期化し、dispatch() から戻った時点で
+    // すべての処理が終わっているようにして、verify を待ち時間なしで書けるようにしている。
     private static ExecutorService directExecutor() {
         return CoordinatorTestSupport.directExecutor();
     }

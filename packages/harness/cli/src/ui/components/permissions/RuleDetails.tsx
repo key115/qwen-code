@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /permissions 画面でルールを選んだときの「詳細表示 / 削除確認」サブ画面。
+// ルールの出どころ（source）によって表示が変わる:
+// - 読み取り専用の出どころ（組織ポリシー、--settings フラグ、--allowed-tools などの起動引数）:
+//   詳細と「この画面からは変更できない。こうすれば外せる」という案内だけを出す。
+// - 編集可能な出どころ（ユーザー/プロジェクト/ローカル設定など）: 削除してよいか Yes/No で確認する。
+// 呼び出し元: PermissionRuleList.tsx。実際の削除は親の onDelete が行う。
 import type React from 'react';
 import { useCallback, useMemo } from 'react';
 import { Box, Text } from 'ink';
@@ -32,6 +38,7 @@ interface RuleDetailsProps {
   onCancel: () => void;
 }
 
+// 【補足】ここからは表示文言を作る補助関数の区画。
 // ── Helpers ──────────────────────────────────────────────────────────────────
 // ── 補助関数 ──────────────────────────────────────────────────────────────────
 
@@ -44,6 +51,7 @@ function getRuleBehaviorLabel(behavior: PermissionBehavior): string {
     case 'ask':
       return 'ask';
     default: {
+      // 【補足】網羅性チェック。PermissionBehavior に新しい値が増えて case を書き忘れると、ここが型エラーになる。
       const _exhaustive: never = behavior;
       return String(_exhaustive);
     }
@@ -63,6 +71,8 @@ function getReadOnlyMessage(source: PermissionRuleSource): string {
   }
 }
 
+// 【補足】ルールの出どころ（PermissionRuleSource）ごとに、どこで設定されたか・どの範囲に効くかの説明文を返す。
+// 'command' は /allow や /deny で追加したもの、'session' は承認ダイアログで「このセッション中は許可」を選んだもの。
 function getSourceDescription(source: PermissionRuleSource): string {
   switch (source) {
     case 'userSettings':

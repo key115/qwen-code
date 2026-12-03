@@ -38,6 +38,18 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ClientFilesRelayService（control-plane/.../session/ClientFilesRelayService.java）の
+// 結合寄りの単体テスト。「クライアントファイル中継（client files relay）」とは、クラウド上のエージェント
+// （Harness 内のランタイム）が、利用者のブラウザー側にあるローカルファイルを MCP（Model Context Protocol:
+// ツール呼び出しの標準プロトコル）経由で読めるようにする仕組み。流れは次のとおり:
+//   1. ブラウザーが register() で登録 → 一度限りのトークンと世代番号（generation）を受け取り、
+//      Harness に "local-files" という MCP サーバーとして登録される
+//   2. ランタイムが mcp() で JSON-RPC 要求を送る → DB のキュー（ma_client_files_request）に積まれる
+//   3. ブラウザーが requests() でキューを取り出し（drain）、respond() で応答を返す → mcp() の Future が確定
+// 「世代（generation）」と接続 ID（connectionId）は、古いタブや別クライアントが誤って応答・切断しないための
+// 柵（fence）として働く。DB は H2 のインメモリ DB（MySQL 互換モード）で本物のスキーマを使い、
+// ManagedAgentService・ワークスペース権限・Harness だけを Mockito でモックしている。
+// 呼び出し元: SessionLifecycleCoordinator（セッション終了時の closeForSession()）や Web API のコントローラー。
 class ClientFilesRelayServiceTest {
     private static final String CONNECTION = "conn-service";
     private static final String ACTOR = "operator";
@@ -52,6 +64,9 @@ class ClientFilesRelayServiceTest {
     private String tenant;
     private final String session = "session";
 
+    // 【補足】テストごとに独立した H2 データベース（URL に UUID を含めて衝突を防ぐ）を作り、本番スキーマを初期化する。
+    // モックは「セッションは読める」「アクターは OPERATOR 権限（実行権あり）」「Harness への登録は成功」という
+    // 正常系の状態にしておき、各テストで必要な部分だけ上書きする。tenant も毎回ランダムにする。
     @BeforeEach
     void setup() {
         var source = new JdbcDataSource();
@@ -94,6 +109,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】登録で一度限りのトークンが発行され、DB にはそのハッシュ（SHA-256）だけが保存されることを検証する。
+    // 平文トークンを DB に残すと、DB 漏洩時にそのまま中継へなりすませてしまうため。
     void registerIssuesOneTimeCredentialAndPersistsOnlyItsDigest() {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         assertThat(registration.serverId()).isEqualTo("local-files");
@@ -111,6 +128,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】機能フラグ（client-files.enabled）が無効なら登録を拒否し、バインディング行も作らないことを検証する。
     void registerRefusedWhileDisabled() {
         properties.getClientFiles().setEnabled(false);
         assertThatThrownBy(() -> service.register(tenant, ACTOR, session, CONNECTION))
@@ -119,6 +137,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】ワークスペースに対して READER（閲覧のみ）権限のアクターは登録できないことを検証する。
+    // ローカルファイルをエージェントに使わせるのはツール実行に相当するため、実行権限が必要。
     void registerRefusedBelowExecutionAuthority() {
         when(workspaces.accessOf(anyString(), anyString(), anyString())).thenReturn(WorkspaceAccess.READER);
         assertThatThrownBy(() -> service.register(tenant, ACTOR, session, CONNECTION))
@@ -126,6 +146,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】中継先 URL（relay-url: Harness から制御プレーンへ戻ってくる MCP エンドポイント）が未設定なら登録を拒否する。
     void registerRefusedWithoutRelayUrl() {
         properties.getClientFiles().setRelayUrl("");
         assertThatThrownBy(() -> service.register(tenant, ACTOR, session, CONNECTION))
@@ -134,6 +155,9 @@ class ClientFilesRelayServiceTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    // 【補足】登録時に Harness へ送るペイロード（中継 URL・トークン・世代など）が、共有フィクスチャ
+    // /clientfiles/dispatch-register.json と完全一致することを検証する（Java 側と CLI 側の契約テスト）。
+    // @SuppressWarnings("unchecked") は Map.class への読み込みで生じる型の未検査警告を抑えるためのもの。
     void registerDispatchesTheRelayEndpointAndTokenToTheHarness() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         // The CLI harness route test posts this same fixture, so a field
@@ -148,6 +172,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】Harness へのディスパッチが失敗したら、client_files_relay_unavailable で登録失敗とすることを検証する。
     void registerFailsWhenTheHarnessCannotBeReached() {
         when(harness.clientFilesOperation(anyString(), anyString(), any()))
                 .thenThrow(new UnsupportedOperationException("unavailable"));
@@ -156,6 +181,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】再登録が Harness に拒否された場合、以前のバインディング（世代・トークン）が元に戻ることを検証する。
+    // 新しい登録が失敗したせいで、動いていた古いブラウザー接続まで使えなくなるのを防ぐ（補償処理）。
     void refusedReRegisterRestoresThePreviousBinding() throws Exception {
         Registration first = service.register(tenant, ACTOR, session, CONNECTION);
         when(harness.clientFilesOperation(anyString(), anyString(), any()))
@@ -176,6 +203,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】再登録が拒否されても、処理中（in-flight）の要求が失敗扱いにされず、元の接続から応答できることを検証する。
     void refusedReRegisterKeepsTheInFlightCallsAnswerable() throws Exception {
         Registration first = service.register(tenant, ACTOR, session, CONNECTION);
         CompletableFuture<String> call =
@@ -198,6 +226,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】ブラウザーへの下りストリームが閉じたら、バインディングを閉じ、キュー内の要求を
+    // client_files_offline で失敗させ、Harness 側の登録も世代付きで解除することを検証する。
     void streamClosedTearsDownTheBindingAndQueue() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         mcpInBackground(registration.token(), request("1"));
@@ -214,6 +244,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】streamClosed は世代で柵がされており（違う世代では閉じない）、冪等（idempotent: 何度呼んでも結果が同じ）であることを検証する。
     void streamClosedIsGenerationFencedAndIdempotent() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         // A stale stream callback for an older generation must not close the
@@ -230,6 +261,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】再登録で世代が 1 → 2 に進み、古い世代のキューに残っていた要求は client_files_offline で失敗することを検証する。
+    // 古いブラウザーはもう応答できないので、ランタイムを待たせ続けないため。
     void reRegisterAdvancesGenerationAndFailsTheOldQueue() throws Exception {
         Registration first = service.register(tenant, ACTOR, session, CONNECTION);
         mcpInBackground(first.token(), request("1"));
@@ -243,6 +276,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】ランタイムからの mcp() 呼び出しは、正しいトークンが無ければ（誤り・null とも）拒否されることを検証する。
     void mcpRefusesWrongOrMissingCredential() {
         service.register(tenant, ACTOR, session, CONNECTION);
         assertThatThrownBy(() -> service.mcp(tenant, session, "wrong", request("1")))
@@ -252,6 +286,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】正常系の往復: mcp() → キューに積まれる → ブラウザーが取り出す → respond() → mcp() の Future が応答で確定。
+    // CompletableFuture は Java の非同期結果（JavaScript の Promise に相当）で、get(5秒) で完了を待つ。
     void mcpRoundTripsThroughTheBrowserQueue() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         CompletableFuture<String> call =
@@ -264,6 +300,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】ブラウザーが応答しないまま TTL を過ぎると、要求 ID を保った JSON-RPC エラー（client_files_offline）で
+    // 確定することを検証する。ランタイム側が永遠に待ち続けないための安全弁。
     void mcpExpiresToTheStructuredOfflineError() throws Exception {
         // This is the one test that needs a short TTL so the request expires
         // within the assertion window; the rest of the suite runs on the
@@ -278,6 +316,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】応答済みの要求 ID で再度 mcp() が来たら、ブラウザーに再送せず保存済みの応答を再生することを検証する。
+    // ランタイムの再試行でファイル操作が二重に実行されないようにするため。
     void mcpRetryOfAnAnsweredIdReplaysTheAnswer() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         CompletableFuture<String> call =
@@ -291,6 +331,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】tenant を渡さない mcpSession() は、トークンに対応するバインディングからテナントを解決することを検証する。
+    // 存在しないセッション名では認証情報エラーになる。
     void mcpSessionResolvesTheTenantFromTheBinding() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         CompletableFuture<String> call =
@@ -305,6 +347,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】id を持たない JSON-RPC 通知（notification）は応答を待たない「撃ちっぱなし」で、Future は null で即完了することを検証する。
+    // ただしブラウザーへ届けるため、キューには 1 行積まれる。
     void mcpNotificationIsFireAndForget() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         assertThat(service.mcp(tenant, session, registration.token(),
@@ -314,6 +358,11 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】respond() の入力検証をまとめて確認する:
+    //   - 応答本文とエラーの両方指定 / 両方なし → client_files_invalid
+    //   - 存在しない要求 ID → client_files_request_not_found
+    //   - 別アクター → client_files_not_found（他人の存在を明かさない）
+    //   - 世代不一致 → client_files_generation_conflict
     void respondValidatesShapeOwnershipAndGeneration() {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         long generation = registration.generation();
@@ -330,6 +379,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】応答には、登録した接続自身の connectionId が必要であることを検証する（同じアクターの別タブでも不可）。
     void respondRequiresTheOwnedConnectionIdentity() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         long generation = registration.generation();
@@ -360,6 +410,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】下りストリームへの接続（requireStreamConnection）も、所有する接続 ID と現行世代が揃わないと拒否されることを検証する。
     void streamRequiresTheOwnedConnectionIdentity() {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         long generation = registration.generation();
@@ -381,6 +432,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】status() は、所有を証明しない呼び出し元に世代・接続 ID を返さないことを検証する。
+    // 返してしまうと、それを使って別クライアントが応答や接続を横取りできてしまう（情報漏洩による柵の突破）。
     void statusDoesNotHandTheFenceIdentityToASecondSameActorClient() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         long generation = registration.generation();
@@ -392,6 +445,9 @@ class ClientFilesRelayServiceTest {
         // are the entire fence for the downlink and settlement. Removing the
         // server-side ownership comparison reds this: the response would carry
         // the identity and the attach/settle below would succeed.
+        // 同じアクターの別クライアントもセッションは読めるが、status は稼働中バインディングの世代や接続識別情報を
+        // 渡してはならない。これらは下りストリームと確定処理を守る柵（fence）のすべてだからである。
+        // サーバー側の所有者比較を取り除くとこの検証は失敗する（応答に識別情報が含まれ、下の接続・確定が成功してしまう）。
         Status leaked = service.status(tenant, ACTOR, session, null);
         assertThat(leaked.state()).isEqualTo("active");
         assertThat(leaked.owned()).isFalse();
@@ -426,6 +482,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】ブラウザーが返すエラーコードは 128 文字まで。129 文字は client_files_invalid で拒否されることを検証する。
     void respondRefusesAnOversizeErrorCode() {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         assertThatThrownBy(() -> service.respond(tenant, ACTOR, session, registration.generation(),
@@ -434,6 +491,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】登録解除でバインディングが閉じ、キュー内の要求は失敗し、古いトークンでの mcp() も拒否されることを検証する。
     void unregisterClosesTheBindingAndFailsQueuedRequests() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         mcpInBackground(registration.token(), request("1"));
@@ -446,6 +504,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】置き換えられた古いタブからの登録解除は、現行バインディングを閉じず、情報も漏らさないことを検証する。
     void staleUnregisterDoesNotCloseAReplacedBinding() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         // An old tab whose registration was replaced tears down with its own
@@ -466,6 +525,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】登録後にアクターが実行権限を失った（READER に降格）場合、キューの取り出しを拒否し、
+    // 要求を失敗させ、バインディングも閉じることを検証する。権限の剥奪が即座に効くようにするため。
     void deliveryRefusedAfterTheActorLosesExecutionAuthority() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         mcpInBackground(registration.token(), request("1"));
@@ -480,6 +541,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】上と同様に、権限を失った後の respond()（応答による確定）も拒否されることを検証する。
     void settlementRefusedAfterTheActorLosesExecutionAuthority() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         mcpInBackground(registration.token(), request("1"));
@@ -495,6 +557,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】max-payload-bytes を超える mcp() 本文は client_files_payload_too_large で拒否されることを検証する。
     void oversizePayloadIsRefused() {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         String body = "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/call\",\"params\":\""
@@ -504,6 +567,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】キューの深さ（queue-depth=1）を超える要求は client_files_queue_full で拒否されることを検証する。
     void queueDepthIsBounded() throws Exception {
         // A long TTL keeps the first row queued for the whole assertion: with the
         // old 300 ms TTL a slow machine expired the row before the second call,
@@ -520,11 +584,17 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】並行して要求が来てもキュー深さの上限が守られること（競合状態 race condition が無いこと）を検証する。
     void queueDepthBoundHoldsUnderConcurrentAdmission() throws Exception {
         // The depth check and the insert must be atomic: a bare count-then-insert
         // lets every concurrent caller read the same count and all insert,
         // over-admitting the bound. Removing the binding-row lock in
         // enqueueBounded turns this red (8 admitted at depth 2).
+        // 深さの確認と挿入は不可分（atomic）でなければならない。単純に「件数を数えてから挿入」すると、
+        // 並行する呼び出し元が全員同じ件数を読んで全員挿入し、上限を超えて受け付けてしまう。
+        // enqueueBounded のバインディング行ロックを取り除くと、この検証は失敗する（深さ 2 なのに 8 件受け付ける）。
+        // 【補足】手順: 8 本の仮想スレッド（virtual thread: Java 21 の軽量スレッド）を CountDownLatch で
+        // 一斉にスタートさせ、受け付け数がちょうど 2、拒否が 6 になることを確かめる。
         properties.getClientFiles().setRequestTtl(Duration.ofSeconds(60));
         properties.getClientFiles().setQueueDepth(2);
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
@@ -573,6 +643,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】保持期間を過ぎた確定済み行の掃除（expireRequests）が、1 回の削除上限（256 件）を超える量でも
+    // 1 回の実行（tick）で全部消せることを検証する。消し残しが溜まり続けるのを防ぐ。
     void retentionSweepDrainsTheSettledBacklogInOneTick() {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         // Seed more settled rows than a single bounded delete (256) can clear,
@@ -591,6 +663,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】機能を無効化した後も、期限切れの掃除は動き続けることを検証する（ファイル内容を含みうる行を残さないため）。
     void retentionSweepsStillRunAfterTheFeatureIsDisabled() {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         long old = System.currentTimeMillis() - 120_000;
@@ -613,6 +686,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】期限切れでバインディングを閉じたとき、Harness 側の登録も世代付きで解除することを検証する。
     void expirySweepDispatchesAGenerationFencedUnregister() {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         // A browser that vanished without an unregister: the deadline passes
@@ -629,6 +703,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】初回登録が Harness に拒否されたら、作ったバインディングを閉じておくことを検証する。
     void refusedFirstRegistrationDoesNotLeaveAnActiveBinding() {
         when(harness.clientFilesOperation(anyString(), anyString(), any()))
                 .thenThrow(new UnsupportedOperationException("unavailable"));
@@ -644,6 +719,7 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】登録解除時に Harness へ送る解除要求に世代が含まれることを検証する。
     void unregisterDispatchesTheGenerationFencedTeardown() {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         service.unregister(tenant, ACTOR, session, CONNECTION);
@@ -657,6 +733,8 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】セッション終了時に呼ばれる closeForSession()（SessionLifecycleCoordinator から呼ばれる）が、
+    // バインディングを閉じキュー内の要求を失敗させることを検証する。
     void closeForSessionClosesTheBindingAndFailsQueuedRequests() throws Exception {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         mcpInBackground(registration.token(), request("1"));
@@ -673,6 +751,9 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】HTTP 非同期応答（Spring の DeferredResult）のタイムアウトが、要求 TTL より必ず長くなることを検証する。
+    // 計算式は「TTL + 60 秒」（250ms → 60,250ms、120 秒 → 180 秒）。
+    // HTTP 側が先に切れると、TTL で確定する構造化エラーを返せずに接続が落ちてしまう。
     void mcpAsyncTimeoutOutlivesTheRequestTtl() {
         // The DeferredResult ceiling is derived from the request TTL so it always
         // outlives the TTL that settles the future, even when the operator raises
@@ -686,6 +767,10 @@ class ClientFilesRelayServiceTest {
     }
 
     @Test
+    // 【補足】再登録が拒否されたときの補償（元に戻す）処理が、並行して成功した別の登録（winner）を
+    // 古い値で上書きしないことを検証する。spy() は本物のオブジェクトを包み、一部のメソッドだけ振る舞いを
+    // 差し込める Mockito の機能。2 回目の registerCapturingPrevious 呼び出しの直前に、別接続の登録（世代 2）を
+    // 割り込ませて競合を再現している。
     void refusedReRegisterRestoresTheAtomicallyCapturedWinnerNotAStalePreLockRead() {
         // The compensation must restore the binding registerCapturingPrevious
         // atomically replaced, not a pre-lock read taken before a concurrent
@@ -728,12 +813,15 @@ class ClientFilesRelayServiceTest {
         assertThat(current.tokenHash()).isEqualTo(winnerHash);
     }
 
+    // 【補足】ランタイムからの mcp() 呼び出しを、結果を待たずに投げるヘルパー。
     private void mcpInBackground(String token, String body) {
         // mcp registers a waiter and returns immediately; no thread needed.
         // mcp は待機要求を登録してすぐ戻るため、スレッドは必要ない。
         service.mcp(tenant, session, token, body);
     }
 
+    // 【補足】ブラウザー側の取り出し（requests()）を 20ms 間隔で最大 5 秒ポーリングし、期待件数に達したら返すヘルパー。
+    // 要求の積み込みは非同期なので、固定 sleep ではなく条件待ちにしてテストの不安定さを避けている。
     private List<QueuedRequest> awaitQueue(long generation, int expected) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 5_000;
         while (System.currentTimeMillis() < deadline) {
@@ -746,10 +834,12 @@ class ClientFilesRelayServiceTest {
         throw new AssertionError("queue never reached " + expected);
     }
 
+    // 【補足】ツール一覧を問い合わせる最小の JSON-RPC 要求（tools/list）を作る。
     private static String request(String id) {
         return "{\"jsonrpc\":\"2.0\",\"id\":\"" + id + "\",\"method\":\"tools/list\"}";
     }
 
+    // 【補足】ワークスペースに紐づいた（ContextBinding を持つ）アクティブなセッションのレコードを作る。
     private static SessionRecord session(String tenant, String session) {
         return new SessionRecord(tenant, session, "qwen-code", "1", "title", "ACTIVE",
                 null, null, 0, 0, 0, 1, 1, null, 1,

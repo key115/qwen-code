@@ -14,6 +14,15 @@ import { createTestTranscriptWriter } from './testing/fixtures.js';
 import { createUserMessage } from '../../protocol/transcript/conversions.js';
 import { runLogger } from '../../utils/runLogger.js';
 
+// 【補足】このファイルの役割: 過去のバージョンが書いた（形の古い・一部壊れた）transcript を読むときの互換性テスト。
+// 対象は TranscriptRepository（repository.ts）の readForResume（セッション再開用の読み取り）と
+// resolveBoundedSession / loadBoundedIndex（有界読み取り）。共通する方針:
+//   - 現在の会話チェーン上に無い分岐の不正データは無視してよい（ただしグラフ上の uuid は保持する）
+//   - 古い形式（content が文字列など）は読み取り結果の投影（projection）でだけ正規化し、ファイルは書き換えない
+//   - 現在のチェーン上に読めないデータがあれば、黙って捨てずに RESUME_READ_UNSAFE エラーで止める
+//   - どのテストでも元ファイルが変更されていない（読み取りに副作用が無い）ことを確認する
+//
+// 【補足】ログ出力をモックに差し替え、警告ログが出たかを検証できるようにする（実際のログファイルにも書かせない）。
 vi.mock('../../utils/runLogger.js', () => ({
   runLogger: {
     log: vi.fn(),
@@ -24,6 +33,7 @@ vi.mock('../../utils/runLogger.js', () => ({
   },
 }));
 
+// 【補足】以下はテスト共通の固定データ。user → assistant の 2 メッセージと、assistant を現在の末端とする active-leaf マーカー。
 const directories: string[] = [];
 const sessionId = 'legacy-session';
 const repository = new TranscriptRepository();
@@ -68,6 +78,7 @@ afterEach(async () => {
   );
 });
 
+// 【補足】エントリ配列を一時ディレクトリの JSONL ファイルに書き、そのパスを返す。
 async function fixture(entries: readonly unknown[]) {
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), 'transcript-compatibility-'),
@@ -81,6 +92,8 @@ async function fixture(entries: readonly unknown[]) {
   return filePath;
 }
 
+// 【補足】readForResume を呼ぶヘルパー。読み取り許可（beginResumeRead）を取得し、終わったら finally で必ず解放する。
+// resumeSessionAt を指定すると、その uuid の時点から再開する。
 async function resume(filePath: string, resumeSessionAt?: string) {
   const attempt = await beginResumeRead();
   try {
@@ -96,6 +109,9 @@ async function resume(filePath: string, resumeSessionAt?: string) {
 
 describe('historical transcript read compatibility', () => {
   it.each(['resume', 'bounded'] as const)(
+    // 【補足】'resume' と 'bounded' の 2 つの読み取り経路で同じ検証を行う（as const で文字列リテラル型に固定）。
+    // 親が null の非アクティブな分岐に content が null などの不正メッセージを置いても、現在のチェーン（user → assistant）は読める。
+    // 一方で完全インデックスには不正メッセージの uuid も残る（グラフの同一性を失わない）。
     '%s ignores invalid content on inactive branches without losing graph identities',
     async (mode) => {
       const filePath = await fixture([
@@ -138,6 +154,10 @@ describe('historical transcript read compatibility', () => {
     },
   );
 
+  // 【補足】古い形式（assistant の content が配列でなく文字列）の場合、再開結果の messages では
+  // [{ type: 'text', ... }] 形式に正規化されるが、chain（生データ）は元のまま。
+  // その後 writer で追記すると、元ファイルの内容はそのまま（startsWith(original)）で、新メッセージの親が 'assistant' になり、
+  // 再度 resume すると 3 件のチェーンになることを確認する。
   it('normalizes legacy assistant text only in the projection and can append after recovery', async () => {
     const legacy = {
       ...assistant,
@@ -180,6 +200,8 @@ describe('historical transcript read compatibility', () => {
     ]);
   });
 
+  // 【補足】同じ uuid の行が複数あるときは、最後の行だけを有効とみなしてから中身を検査する。
+  // 壊れた版の後に正しい版があれば読めるが、さらに後ろに壊れた版を追記すると（古い正しい版に戻らず）RESUME_READ_UNSAFE になる。
   it('uses the last UUID version before inspecting content and does not resurrect overwritten data', async () => {
     const broken = {
       ...assistant,
@@ -193,6 +215,10 @@ describe('historical transcript read compatibility', () => {
     });
   });
 
+  // 【補足】file-history-snapshot（ファイル変更の巻き戻し用スナップショット）や content-replacement は任意の付加情報なので、
+  // 不正なものはスキップして再開を続ける（警告ログを出す）。ただし最新のスナップショットが不正なとき、
+  // それより古い正常なスナップショットを代わりに使うことはしない（古い状態への誤った巻き戻しを防ぐ）。
+  // replacements 配列の中の null や {} だけを捨て、正しい要素は残すことも確認する。
   it('skips unusable optional snapshots and replacements without reviving stale snapshots', async () => {
     const replacement = {
       messageUuid: 'assistant',
@@ -211,6 +237,7 @@ describe('historical transcript read compatibility', () => {
         snapshot: { trackedFileBackups: {}, timestamp: '2026-01-01' },
       },
       // The latest invalid snapshot must not resurrect an older rollback state.
+      // 最新のスナップショットが不正でも、それより古い巻き戻し状態を復活させてはならない。
       {
         type: 'file-history-snapshot',
         messageId: 'assistant',
@@ -236,6 +263,8 @@ describe('historical transcript read compatibility', () => {
   });
 
   it.each([null, [null]])(
+    // 【補足】現在のチェーン上の assistant の content が null や [null] の場合、メッセージを黙って落とさず、
+    // どのメッセージのどのフィールドが不正か（'assistant assistant, message.content'）を含むエラーで止めることを確認する。
     'reports the selected invalid content precisely without silently losing a message: %j',
     async (content) => {
       const filePath = await fixture([
@@ -254,6 +283,8 @@ describe('historical transcript read compatibility', () => {
     },
   );
 
+  // 【補足】resumeSessionAt で 'user' の時点から再開する場合、その先にある壊れた assistant は投影対象外なのでエラーにならない。
+  // 書き込み状態の親（mainParentUuid）も 'user' になる。存在しない uuid を指定すると RESUME_READ_UNSAFE。
   it('selects a historical resume point before projecting malformed future messages', async () => {
     const filePath = await fixture([
       user,

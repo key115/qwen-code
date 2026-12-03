@@ -54,6 +54,18 @@ import { getSendNowShortcut } from '../utils/sendNowShortcut.js';
 import { parseSlashCommand } from '../../utils/commands.js';
 import { useI18nService } from '../i18n/index.js';
 
+// 【補足】このファイルの役割: 画面下部の「入力エリア（Composer）」全体の組み立て。
+// MainControls.tsx から <Composer /> として描画される。上から順に:
+//   作業中トレイ（送信待ちキュー・TODO 等）→ ショートカット一覧 → StatusRow（状態行）
+//   → エラー詳細（デバッグコンソール）→ 入力欄 InputPrompt → フッター（補完候補 or StatusLine）
+//   → セッションレール（AgentSessionRail）
+// ロジックは useComposerContent() フックに集め、Composer コンポーネントはその結果を並べるだけにしている
+// （画面ごとに並べ方を変えたい場合にロジックを再利用できるようにするための分離）。
+
+// 【補足】useComposerContent の戻り値。
+// - 'replacement': 通常の入力エリアの代わりに element（null なら何も表示しない）を出す。
+//   例: ツール実行の承認待ち中に入力エリアを畳む場合や、ワークフロー詳細パネルを表示する場合。
+// - 'composer': 通常の入力エリアを構成する各パーツ。
 export type ComposerContent =
   | { kind: 'replacement'; element: ReactNode }
   | {
@@ -93,7 +105,13 @@ export const useComposerContent = ({
     useState<SuggestionsDisplayProps | null>(null);
   const [workflowKeywordStatus, setWorkflowKeywordStatus] =
     useState<WorkflowKeywordStatus | null>(null);
+  // 【補足】AgentSessionRail が「レールにフォーカスを移す関数」をここに入れる。
+  // 入力欄で履歴の末尾からさらに ↓ を押した時（handleHistoryDownOverflow）に呼ばれる。
   const agentRailFocusRef = useRef<(() => boolean) | null>(null);
+  // 【補足】表示中のワークフロータスクを探す。まず実行中のタスク（TaskRegistry）、
+  // 無ければ過去のワークフロー履歴から探す。
+  // registry.get() の結果はレジストリ内部の変化を React が検知できないため、
+  // registryVersion（変更ごとに増える番号）を依存配列に入れて再計算させている。
   const viewedWorkflowTask = useMemo(() => {
     // `registryVersion` intentionally invalidates this memo when TaskRegistry emits.
     // TaskRegistry からの通知でこのメモ化結果を作り直すため、registryVersion を依存値に含める。
@@ -119,6 +137,9 @@ export const useComposerContent = ({
     ? (uiState.workflowHistoryTasks ?? liveWorkflowTasks)
     : liveWorkflowTasks;
 
+  // 【補足】代替バッファ（alternate buffer: vim のように画面全体を占有する表示モード）では
+  // 補完候補を入力欄の上に、通常モードではフッター位置に表示する。
+  // 候補を上に出している間は、場所を空けるためコンテキスト使用量の要約などを隠す。
   const isAlternateBuffer = useAlternateBuffer();
   const showUiDetails = uiState.cleanUiDetailsVisible;
   const suggestionsPosition = isAlternateBuffer ? 'above' : 'footer';
@@ -189,6 +210,12 @@ export const useComposerContent = ({
       // 送信の制限は自動圧縮のしきい値より高く設定されているため、ターンを通せばループで先に圧縮が走る。
       // それでも大きければ、プロバイダーへ送る直前の再判定で、入力を失わずに拒否できる。
       // 上流でも同じ理由で先回りの判定を自動圧縮の後に置き、ここで止めると処理が進まなくなることをコメントに記している。
+      // 【補足】送信処理の流れ:
+      // 1. 入力がスラッシュコマンドかどうかを判定する（既知コマンドか、コマンド一覧の読み込み済みか、も考慮）。
+      // 2. コンテキスト上限（atBlockingLimit）に達していて、かつ通常のプロンプトなら警告だけ出す
+      //    （/compact などのコマンドは上限でも実行したいので警告しない）。
+      // 3. uiActions.handleFinalSubmit() で実際の送信（モデルへのリクエスト or コマンド実行）を行う。
+      // 4. フッターに確保していた補完候補の領域を解放する。
       const trimmed = input.trim();
       const parsedCommand = parseSlashCommand(
         trimmed,
@@ -225,6 +252,9 @@ export const useComposerContent = ({
     uiActions.handleClearScreen();
   }, [releaseFooterReserve, uiActions]);
 
+  // 【補足】入力履歴を ↓ で末尾より先に進めようとした時の処理。
+  // セッションレールが表示されていればそこへフォーカスを移し、無ければ実行中のバックグラウンド
+  // タスクがある場合にタスク一覧を開く。true を返すと「処理した」ことを InputPrompt に伝える。
   const handleHistoryDownOverflow = useCallback(() => {
     if (agentRailFocusRef.current?.()) {
       return true;
@@ -235,6 +265,9 @@ export const useComposerContent = ({
     return false;
   }, [uiActions, uiState.unifiedRunningCount]);
 
+  // 【補足】ユーザーの操作（ツール実行の承認など）が必要になったら、確認プロンプトが見えるよう
+  // 画面を最下部にスクロールさせるイベントを発行する。
+  // 次の useEffect は、入力待ちのアイドル状態でなくなったらショートカット一覧を自動で閉じる。
   useEffect(() => {
     if (hasPendingActionRequired) {
       appEvents.emit(AppEvent.ScrollToBottom);
@@ -255,6 +288,10 @@ export const useComposerContent = ({
     uiState.shortcutsHelpVisible &&
     uiState.streamingState === 'idle' &&
     !hasPendingActionRequired;
+  // 【補足】入力エリアを別の表示に差し替えるケース（優先順）:
+  // 1. 承認待ちで畳む設定 → 何も表示しない（承認ダイアログに場所を譲る）。
+  // 2. ワークフローを表示中 → そのワークフローの詳細パネル。
+  // 3. `/workflows` 選択モードなのにワークフローが 0 件 → 空のワークフローパネル。
   if (hasPendingActionRequired && shouldCollapseDuringApproval) {
     return { kind: 'replacement', element: null };
   }
@@ -312,6 +349,12 @@ export const useComposerContent = ({
       ? getSendNowShortcut(keyBindingConfig) || undefined
       : undefined;
 
+  // 【補足】通常の入力エリアの各パーツを返す。inputPromptProps は入力欄を表示する時だけ設定し、
+  // InputPrompt にはモデル送信・画面クリア・シェルモード切替・Esc 2 回で巻き戻しダイアログ・
+  // 応答中の入力をキューに積む処理などのコールバックを渡す。
+  // placeholder は Vim モード（INSERT 中なら「Esc でノーマルへ」、それ以外は「i で挿入へ」）、
+  // シェルモード、通常の順で文言を選ぶ。
+  // セッションレールはエージェントセッション機能が有効な時か、ワークフローがある時だけ表示する。
   return {
     kind: 'composer',
     terminalWidth: uiState.terminalWidth,

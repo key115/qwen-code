@@ -57,6 +57,14 @@ import {
   type BtwRetryState,
 } from '../state/btwHistoryStore.js';
 
+// 【補足】このファイルの役割（上の説明の補足）:
+// `/btw <質問>`（by the way = ついでに聞く）は、メインの会話の流れを止めずに脇で質問できるコマンド。
+// commands/btwCommand.tsx が質問を btwHistoryStore（ui/state/btwHistoryStore.ts）に登録して
+// モデルへの問い合わせを開始し、このダイアログを custom_dialog として表示する。
+// このコンポーネントはストアの状態を表示するだけで、問い合わせ処理自体は持たない。
+// 主な操作: Esc=閉じる（実行中なら中断）、↑↓=回答のスクロール、Shift+←/→ や [ ] / Tab=過去のやり取りの閲覧、
+// c=表示中の回答をクリップボードへコピー、x=開いた時点の過去履歴を削除。
+
 /** Earlier exchanges listed above the current question. */
 // 現在の質問の上に表示する、以前のやり取り。
 const HISTORY_WINDOW = 5;
@@ -95,12 +103,18 @@ export const BtwDialog: React.FC<BtwDialogProps> = ({
   const i18n = useI18nService();
   const settings = useSettings();
   const { columns, rows } = useTerminalSize();
+  // 【補足】useSyncExternalStore は React 外部のストア（ここでは btwHistoryStore）を購読する標準フック。
+  // ストアが変化すると getSnapshot の結果が変わり、このコンポーネントが再描画される。
+  // requests は実行中/結果待ちの依頼、exchanges は完了済みの質問と回答の組。
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
 
   const request = snapshot.requests.find((entry) => entry.id === requestId);
   const exchange = snapshot.exchanges.find((entry) => entry.id === requestId);
   const question = request?.question ?? exchange?.question;
 
+  // 【補足】過去履歴として扱うやり取りの ID 集合を、マウント時に 1 回だけ確定させる
+  // （useState に関数を渡すと初回描画時のみ実行される「遅延初期化」）。
+  // 表示中に新しく完了した回答はこの集合に含まれないので、x で消されることも閲覧対象になることもない。
   const [historyIds] = useState(
     () =>
       new Set(
@@ -141,6 +155,7 @@ export const BtwDialog: React.FC<BtwDialogProps> = ({
     if (isMissing) onClose();
   }, [isMissing, onClose]);
 
+  // 【補足】「コピーしました/失敗しました」のヒント表示を 2 秒後に元に戻すタイマー。
   useEffect(() => {
     if (!copyFeedback) return;
     const timer = setTimeout(() => setCopyFeedback(null), COPY_FEEDBACK_MS);
@@ -151,11 +166,15 @@ export const BtwDialog: React.FC<BtwDialogProps> = ({
     ? selected.response
     : answerOf(request, exchange);
 
+  // 【補足】Esc で閉じる時だけ実行中の依頼を中断（abort）する。
+  // 他のダイアログに置き換わってアンマウントされた場合は、この関数を通らないので依頼は継続する。
   const handleClose = useCallback(() => {
     store.abort(requestId);
     onClose();
   }, [store, requestId, onClose]);
 
+  // 【補足】履歴を 1 つ前/後に移動する。現在値は state ではなく ref から読む（連続キー入力対策、上記参照）。
+  // 移動したら回答欄のスクロールを先頭に戻す（大きな負数分だけ上へスクロール）。
   const browse = useCallback(
     (direction: 'older' | 'newer', wrap = false) => {
       const count = history.length;
@@ -243,6 +262,9 @@ export const BtwDialog: React.FC<BtwDialogProps> = ({
 
   if (question === undefined) return null;
 
+  // 【補足】レイアウト計算: 表示する履歴行数（「N earlier」「N later」の行を含む）を求め、
+  // 端末の行数から固定部分と履歴を引いた残りを回答本文の高さにする。
+  // 本文が MIN_BODY_ROWS 未満になるなら履歴一覧を隠す。
   const window = historyWindow(history.length, selected ? selectedIndex : null);
   const historyRows =
     window.end -
@@ -296,6 +318,11 @@ export const BtwDialog: React.FC<BtwDialogProps> = ({
     />
   );
 
+  // 【補足】回答欄の表示内容を決める:
+  // 1. 表示すべき回答（履歴で選択中のもの、または完了した回答）があれば Markdown で表示。
+  // 2. まだ結果が出ていない（outcome === null）なら、ストリーミング途中の文章があればそれを、
+  //    無ければ「回答中…」またはリトライ待ちの表示（BtwWaiting）。
+  // 3. 結果が空 / 失敗 / キャンセルならそれぞれのメッセージ。
   const renderBody = (): React.ReactNode => {
     if (displayedAnswer !== undefined) {
       return renderMarkdown(displayedAnswer, false);
@@ -393,6 +420,9 @@ const HistoryRow: React.FC<{ entry: BtwExchange; isSelected: boolean }> = ({
   </Text>
 );
 
+// 【補足】回答待ちの表示。API がエラー（レート制限 429、過負荷 529、認証 401/403 など）を返して
+// 自動リトライ待ちの場合は、理由と「あと N 秒・試行 M/最大回数」を表示する。
+// useTimer で定期的に再描画させ、残り秒数のカウントダウンを進める。
 const BtwWaiting: React.FC<{ retry: BtwRetryState | null }> = ({ retry }) => {
   const i18n = useI18nService();
   useTimer(retry !== null, retry);
@@ -428,6 +458,8 @@ const BtwWaiting: React.FC<{ retry: BtwRetryState | null }> = ({ retry }) => {
   );
 };
 
+// 【補足】表示する回答文を取り出す。依頼（request）が残っていればその結果（answered/synthetic の場合のみ）、
+// 依頼が無ければ完了済みやり取り（exchange）の回答を使う。結果未確定なら undefined。
 function answerOf(
   request: BtwRequest | undefined,
   exchange: BtwExchange | undefined,
@@ -442,6 +474,9 @@ function answerOf(
   return request ? undefined : exchange?.response;
 }
 
+// 【補足】HTTP ステータスコードから、リトライ理由を表す i18n（多言語化）メッセージのキーを選ぶ。
+// `as const` を付けると戻り値の型が string ではなく具体的な文字列リテラル型になり、
+// i18n.get() に存在するキーだけを渡していることを型でチェックできる。
 function retryStatusKey(status: number | null) {
   switch (status) {
     case 429:
@@ -481,6 +516,7 @@ function nextHistoryIndex(
 
 /** The slice of history rows to show; it follows the selection. */
 // 選択位置に合わせて表示する履歴行の範囲。
+// 【補足】未選択なら最新の HISTORY_WINDOW 件、選択中なら選択行が窓の末尾に入るよう範囲をずらす。
 function historyWindow(
   count: number,
   selectedIndex: number | null,

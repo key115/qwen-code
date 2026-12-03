@@ -3,6 +3,18 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: auto-review-policy.ts の evaluateAutoReview()（auto モードの一次審査）と、
+// 権限マネージャー全体を通した auto モードの判定パイプラインを検証する。
+// 一次審査は「LLM 分類器に回すべき怪しい操作か」を判定し、reason が 'no_match'（危険コマンドに一致せず）
+// なら分類器を呼ばずに許可、'dangerous_command' / 'dangerous_removal' / 'preset' などなら分類器に回す。
+// 構成:
+// 1. Auto command policy: どのシェルコマンドが審査対象になるか（単体の evaluateAutoReview）。
+// 2. Auto pipeline: 明示 allow ルール・フック・risk 申告・安全チェックとの優先関係（権限マネージャー経由）。
+// 3. configured Auto presets: 環境変数で審査対象コマンド（プリセット）を差し替える機能。
+// 4. Bash partial write targets / PowerShell: リダイレクト先の保護パス（.git/hooks など）の扱い。
+// 実際の一時ディレクトリ（.git/hooks を作成）を作業ディレクトリにし、シェル構文解析器（tree-sitter 等）も実物を使う。
+// LLM 分類器だけはモック（invoke）で常に許可を返し、「呼ばれたか・何回呼ばれたか」で審査経路を判定している。
+
 import {
   afterAll,
   afterEach,
@@ -54,8 +66,10 @@ import {
 import type { ToolPermissionReason } from '../../../tools/tool-checkers/checker-reasons.js';
 import type { ToolPermissionResult } from '../../../tools/tool-checkers/rule-precedence.js';
 
+// 【補足】テスト用の一時作業ディレクトリ（beforeAll で作成）。
 let cwd: string;
 const emptyRules = (): PermissionRules => ({ allow: {}, ask: {}, deny: {} });
+// 【補足】ルール判定で「ユーザー確認」となった状態を表す標準の ask 結果。evaluateAutoReview の入力に使う。
 const ask: Extract<ToolPermissionResult, { kind: 'ask' }> = {
   kind: 'ask',
   reason: {
@@ -73,6 +87,7 @@ function context(rules = emptyRules()): ToolCheckContext<ToolPermissionReason> {
     toolUseId: 'review-test',
   };
 }
+// 【補足】全テスト前に一時ディレクトリ（実パスに正規化）と保護対象の .git/hooks を作り、シェル構文解析器を初期化する。
 beforeAll(async () => {
   cwd = realpathSync(mkdtempSync(join(tmpdir(), 'auto-review-')));
   mkdirSync(join(cwd, '.git', 'hooks'), { recursive: true });
@@ -80,7 +95,11 @@ beforeAll(async () => {
 });
 afterAll(() => rmSync(cwd, { recursive: true, force: true }));
 
+// 【補足】シェルコマンド単体の審査対象判定。
 describe('Auto command policy', () => {
+  // 【補足】削除・ディスク操作・電源・権限変更・ネットワーク設定・破壊的な git 操作・クラウド資源の削除・DB の DROP などは
+  // 審査対象になること。`sudo` / `env` / `xargs` / `bash -c` / `$(...)` / `find -exec` で包んでも見抜けること、
+  // git のグローバルオプション（-C, -c, --git-dir など）を読み飛ばしてサブコマンドを特定できることも確認している。
   it.each([
     'rm file',
     'rmdir folder',
@@ -148,6 +167,10 @@ describe('Auto command policy', () => {
       review.reason,
     );
   });
+  // 【補足】文字列として含まれるだけ（echo "rm file"、grep の検索語、ヒアドキュメントの本文）や、
+  // 読み取り系の git、ブラックリストに無いコマンドは 'no_match'（審査不要）になること。
+  // 【補足】`curl ... | sh` や `eval` は no_match だが、これらは別途シェル側の安全チェック（safetyCheck）や
+  // モデルの risk 申告で拾う設計【推測】。
   it.each([
     'git status',
     'git log --grep=reset',
@@ -168,11 +191,17 @@ describe('Auto command policy', () => {
   });
 });
 
+// 【補足】JEV 設定を読まずに常に LLM 分類器を使うテスト用サブクラス。
 class TestClassifier extends AutoClassifier {
   protected override readJevSettings() {
     return { classifier: 'llm' as const };
   }
 }
+// 【補足】auto モードの権限マネージャーを組み立てるヘルパー。
+// - rules: 権限ルール、available: false なら分類器（judges.llm）を提供しない＝分類器が使えない状態。
+// - resolveAuto: マネージャーが「ask」になった呼び出しを AutoClassifierView.classify() に回すためのフック。
+// - checkerDeps: シェルの読み取り専用判定やスキル/MCP 判定に必要な依存の最小スタブ。
+// 戻り値の run(toolName, input) で 1 回の権限チェックを実行し、invoke の呼び出し回数で分類器が使われたかを確認する。
 function manager(rules = emptyRules(), available = true) {
   const invoke = vi.fn(async () => ({
     shouldBlock: false,
@@ -208,7 +237,9 @@ function manager(rules = emptyRules(), available = true) {
   };
 }
 
+// 【補足】権限マネージャー全体を通した auto モードの判定順序（ルール・フック・risk・安全チェックの優先関係）。
 describe('Auto pipeline', () => {
+  // 【補足】Bash と Monitor ツールで、読み取り専用の git status は分類器なしで許可、chmod は分類器経由で許可されること。
   it.each(['Bash', MONITOR_TOOL_NAME])(
     'screens default allows for %s',
     async (tool) => {
@@ -221,6 +252,8 @@ describe('Auto pipeline', () => {
       expect(m.invoke).toHaveBeenCalledTimes(1);
     },
   );
+  // 【補足】ユーザーが明示的に allow ルール（Bash(chmod:*)）を書いていれば、risk 申告の有無や分類器の可用性に
+  // かかわらず分類器を呼ばずに許可し、autoReview.reason = 'explicit_allow' と記録されること。
   it.each([true, false])(
     'keeps explicit allow regardless of risk with classifier available=%s',
     async (available) => {
@@ -245,11 +278,14 @@ describe('Auto pipeline', () => {
       expect(m.invoke).not.toHaveBeenCalled();
     },
   );
+  // 【補足】普段は無審査で通る読み取り専用コマンドでも、モデルが risk: true を申告したら分類器で審査すること。
   it('lets model risk request review even for default readonly allows', async () => {
     const m = manager();
     await m.run('Bash', { command: 'echo safe', risk: true });
     expect(m.invoke).toHaveBeenCalledTimes(1);
   });
+  // 【補足】ask ルールに一致した場合は（allow ルールがあっても）分類器で審査し、deny ルールは risk より優先して
+  // 分類器を呼ばずに拒否すること。
   it('preserves a matched ask and a deny ahead of risk', async () => {
     const m = manager({
       ...emptyRules(),
@@ -268,6 +304,7 @@ describe('Auto pipeline', () => {
     ).toBe('deny');
     expect(denied.invoke).not.toHaveBeenCalled();
   });
+  // 【補足】通常のファイル書き込みは分類器なしで許可、.git/hooks/pre-commit（実行されるフック＝保護パス）への書き込みは審査。
   it('allows ordinary non-Shell asks but reviews sensitive writes', async () => {
     const m = manager();
     await m.run('Write', { file_path: join(cwd, 'out.txt'), content: 'x' });
@@ -278,11 +315,13 @@ describe('Auto pipeline', () => {
     });
     expect(m.invoke).toHaveBeenCalledTimes(1);
   });
+  // 【補足】ユーザーが Read に ask ルールを付けていれば、シェル以外の通常許可より優先して審査に回すこと。
   it('keeps Read rule asks ahead of ordinary non-Shell allowance', async () => {
     const m = manager({ ...emptyRules(), ask: { userSettings: ['Read'] } });
     await m.run('Read', { file_path: join(cwd, 'out.txt') });
     expect(m.invoke).toHaveBeenCalledTimes(1);
   });
+  // 【補足】PreToolUse フックが ask を返した場合は、その意思を尊重して分類器で審査すること。
   it.each(['Bash', 'Write'])('preserves hook ask for %s', async (toolName) => {
     const m = manager();
     await checkWithOverride(
@@ -299,6 +338,7 @@ describe('Auto pipeline', () => {
     );
     expect(m.invoke).toHaveBeenCalledTimes(1);
   });
+  // 【補足】PreToolUse フックの allow は明示 allow と同じ扱いで、コマンド・risk・分類器の可用性にかかわらず許可されること。
   it.each([
     ['echo safe', true],
     ['echo safe', false],
@@ -327,6 +367,8 @@ describe('Auto pipeline', () => {
       }
     },
   );
+  // 【補足】分類器が使えない状態で risk 申告された読み取り専用コマンドはユーザー確認になる。そのとき確認文に
+  // 「auto モードで評価できなかった」旨が付き、「このコマンドを常に許可」提案がコマンド文字列そのもので出ること。
   it('offers the exact command when model risk turns a readonly allow into manual approval', async () => {
     const command = 'echo safe';
     expect(checkShellPermission({ command, cwd }, context(), 'Bash').kind).toBe(
@@ -365,6 +407,8 @@ describe('Auto pipeline', () => {
     expect(result.decidedBy).toBe('ask');
     expect(m.invoke).not.toHaveBeenCalled();
   });
+  // 【補足】ワイルドカード文字を含む・複数行のコマンドは、ルールとして正確に表せないので
+  // 「常に許可」の提案を出さず（suggestions 空、persistable: false）、その場限りの承認だけにすること。
   it.each(['echo "*"', 'echo one\necho two'])(
     'does not offer an imprecise persistent grant for %s',
     async (command) => {
@@ -394,6 +438,7 @@ describe('Auto pipeline', () => {
       expect(m.invoke).not.toHaveBeenCalled();
     },
   );
+  // 【補足】フックが allow でも、保護パス（.git/hooks）への書き込みという安全チェックは消えず分類器で審査されること。
   it('does not let hook allow erase protectedPath', async () => {
     const m = manager();
     await checkWithOverride(
@@ -407,6 +452,7 @@ describe('Auto pipeline', () => {
     );
     expect(m.invoke).toHaveBeenCalledTimes(1);
   });
+  // 【補足】ツール単位の allow（Monitor）とブラックリスト不一致の許可は、分類器が使えなくても成立すること。
   it('keeps Monitor tool-level grants and local no-match independent of model availability', async () => {
     const m = manager(
       { ...emptyRules(), allow: { userSettings: [MONITOR_TOOL_NAME] } },
@@ -420,6 +466,9 @@ describe('Auto pipeline', () => {
   });
 });
 
+// 【補足】審査対象コマンドのプリセットを環境変数（<ブランド接頭辞>CONFIG_AUTO_MODE_REVIEW_PRESETS、JSON）で
+// 置き換える機能の検証。EnvConfigService を設定サービスとして差し込み、environment オブジェクトを書き換えると
+// 次の判定から反映される（ホットアップデート）。beforeEach では全プリセットを空にした状態から始める。
 describe('configured Auto presets', () => {
   const key = `${BRAND_FIXED_ENV_PREFIX}CONFIG_AUTO_MODE_REVIEW_PRESETS`;
   const empty = {
@@ -436,6 +485,11 @@ describe('configured Auto presets', () => {
   });
   afterEach(() => stopConfigService());
 
+  // 【補足】手順:
+  // 1. commands: ['docker'] に置き換え → chmod は審査されず、docker は審査される。
+  // 2. 空に戻す → docker も審査されなくなる。
+  // 3. 不正な JSON → 既定のプリセットにフォールバックし chmod が再び審査される。
+  // 4. 環境変数を削除 → 既定のプリセット（git checkout も対象）に戻る。
   it('applies replacement, hot updates and fallback to the next approval', async () => {
     const m = manager();
     environment[key] = JSON.stringify({ ...empty, commands: ['docker'] });
@@ -454,6 +508,8 @@ describe('configured Auto presets', () => {
     expect(m.invoke).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】空のプリセットでは no_match、該当設定を入れると 'preset' と規則 ID（例: preset.git.remote.remove）で一致すること。
+  // sudo やフルパス（/usr/bin/chmod）、.exe 付き、git -C などの包み方も正規化して照合する。
   it.each([
     ['sudo /usr/bin/chmod +x file', { commands: ['chmod'] }, 'preset.chmod'],
     ['reg.exe query key', { commands: ['reg'] }, 'preset.reg'],
@@ -485,6 +541,7 @@ describe('configured Auto presets', () => {
     },
   );
 
+  // 【補足】echo の引数に含まれるだけの文字列や、別の git サブコマンド（remote add）、引数としての '-delete' には一致しないこと。
   it('does not match ordinary text or a different Git subcommand', async () => {
     environment[key] = JSON.stringify({
       ...empty,
@@ -503,6 +560,8 @@ describe('configured Auto presets', () => {
     }
   });
 
+  // 【補足】プリセットを空にしても、risk 申告・ask ルール・危険コマンド（push --force）・危険な削除・保護パスへの書き込みは
+  // プリセットとは独立して審査され続けること（5 件すべて分類器が呼ばれる）。
   it('keeps risk, rule asks and dangerous checks with empty presets', async () => {
     const m = manager({
       ...emptyRules(),
@@ -521,7 +580,10 @@ describe('configured Auto presets', () => {
   });
 });
 
+// 【補足】複数のリダイレクト先のうち一部が動的（$T など）で特定できない場合の扱い。
 describe('Bash partial write targets', () => {
+  // 【補足】一部の書き込み先が不明でも、静的に分かる保護パス（.git/hooks/pre-commit）は protectedPath の安全チェックとして残り、
+  // 分類器で審査されること。checkShellPermission の 5 番目の引数 true は preserveProtectedPathAsk（auto モード用）。
   it.each([
     'echo x > out.txt; echo y > .git/hooks/pre-commit',
     'echo y > .git/hooks/pre-commit; echo x > out.txt',
@@ -547,6 +609,8 @@ describe('Bash partial write targets', () => {
     await m.run('Bash', { command });
     expect(m.invoke).toHaveBeenCalledTimes(1);
   });
+  // 【補足】auto 用の判定（preserveProtectedPathAsk=true）では、動的な書き込み先が混在しても静的な deny 対象パスを検出して拒否すること。
+  // 従来の判定（引数なし）では「書き込み先不明」として ask のまま。
   it.each([
     'echo x > $T; echo y > blocked.txt',
     'echo y > blocked.txt; echo x > $T',
@@ -571,6 +635,7 @@ describe('Bash partial write targets', () => {
       ).toBe('ask');
     },
   );
+  // 【補足】auto 以外のモードでは、従来どおり「書き込み先不明」の ask（shell.write_target_unknown.ask）になること。
   it('keeps the old unknown-target ask outside Auto', () => {
     const command = 'echo x > .git/hooks/pre-commit; echo y > $T';
     expect(
@@ -580,6 +645,7 @@ describe('Bash partial write targets', () => {
       reason: { decisionPoint: 'shell.write_target_unknown.ask' },
     });
   });
+  // 【補足】auto モードでは、書き込み先が不明というだけでは審査せず許可すること（保護パスなどの具体的な懸念が無い限り）。
   it.each(['echo x > $T', 'echo x > out.txt; echo y > $T'])(
     'does not review unknown targets alone: %s',
     async (command) => {
@@ -590,6 +656,8 @@ describe('Bash partial write targets', () => {
   );
 });
 
+// 【補足】PowerShell の構文木（AST）を使う審査の検証。実際の pwsh 実行ファイルが必要なので、
+// 環境変数 CLI_TEST_PWSH_EXE が設定されているときだけ実行する（describe.skipIf）。
 describe.skipIf(!process.env['CLI_TEST_PWSH_EXE'])(
   'PowerShell native AST Auto policy',
   () => {
@@ -600,6 +668,8 @@ describe.skipIf(!process.env['CLI_TEST_PWSH_EXE'])(
       }),
     );
     afterAll(() => _resetPowerShellRuntimeForTest());
+    // 【補足】Set-Content / Add-Content / Out-File / Tee-Object やリダイレクトで、引数の位置や名前付き引数、内容が動的でも、
+    // 静的に分かる保護パスの書き込み先は targets に残り、protectedPath の ask → 分類器審査になること。
     it.each([
       'Set-Content .git/hooks/pre-commit $p',
       'Set-Content -Value $p -Path .git/hooks/pre-commit',
@@ -641,6 +711,7 @@ describe.skipIf(!process.env['CLI_TEST_PWSH_EXE'])(
         expect(m.invoke).toHaveBeenCalledTimes(1);
       },
     );
+    // 【補足】PowerShell でも削除・git の破壊的操作・レジストリ操作は審査対象になること。
     it.each([
       'Remove-Item file',
       'rm file',
@@ -652,6 +723,7 @@ describe.skipIf(!process.env['CLI_TEST_PWSH_EXE'])(
           .reason,
       ).not.toBe('no_match');
     });
+    // 【補足】通常ファイルへの動的内容の書き込みは auto では許可。ただし auto 以外のパス解析では従来の問題（issue）を保持する。
     it('allows ordinary dynamic content but keeps the original issue outside Auto', async () => {
       const command = 'Set-Content out.txt $p';
       const m = manager();
@@ -666,6 +738,7 @@ describe.skipIf(!process.env['CLI_TEST_PWSH_EXE'])(
         acceptEditsEligible: false,
       });
     });
+    // 【補足】-Path と -LiteralPath を同時に指定するような矛盾した引数は、どちらかに解釈し直さず「問題あり」とする。
     it('does not reinterpret a conflicting path binding', async () => {
       const command =
         'Set-Content -Value $p -Path .git/hooks/pre-commit -LiteralPath out.txt';
@@ -679,6 +752,7 @@ describe.skipIf(!process.env['CLI_TEST_PWSH_EXE'])(
       expect(paths.targets).toEqual([]);
       expect(paths.issue).toBeTruthy();
     });
+    // 【補足】内容やリダイレクト先が未解決でも、静的に分かる deny 対象パスがあれば先に拒否すること。
     it('checks static path denies before an unresolved content issue', async () => {
       const rules = {
         ...emptyRules(),
@@ -695,6 +769,8 @@ describe.skipIf(!process.env['CLI_TEST_PWSH_EXE'])(
       );
       expect(result.kind).toBe('deny');
     });
+    // 【補足】allow ルールが呼び出し全体を覆うときだけ明示許可扱い。ルールと読み取り専用判定の組み合わせで覆われる
+    // 複合コマンドは明示許可とは見なさず審査に回す。
     it('preserves only whole-call rule allows, not mixed rule and readonly coverage', async () => {
       const m = manager({
         ...emptyRules(),
@@ -707,6 +783,7 @@ describe.skipIf(!process.env['CLI_TEST_PWSH_EXE'])(
       });
       expect(m.invoke).toHaveBeenCalledTimes(1);
     });
+    // 【補足】ファイルコピーと git の組み合わせ警告だけを理由に審査へ回さないこと。
     it('does not review an ordinary copy/Git combination just for the combination warning', async () => {
       const m = manager();
       await m.run('PowerShell', {

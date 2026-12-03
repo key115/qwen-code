@@ -7,6 +7,15 @@
 import { describe, expect, it } from 'vitest';
 import { buildSessionPathname, parseSessionId } from './sessionPath';
 
+// 【補足】このファイルの役割: utils/sessionPath.ts のテスト。
+// Web Shell の URL パスは「<ベースパス>/session/<セッション ID>」の形で、開いているセッションを表す
+// （ブックマークやリロードで同じセッションに戻れるようにするため）。
+// - buildSessionPathname(現在のパス, 新しいセッション ID): 既存の /session/... 部分を差し替えたパスを作る。
+//   ID が undefined ならセッション部分を外したベースパスを返す。
+// - parseSessionId(パス): パスからセッション ID を取り出す（なければ undefined）。
+// /app のようなサブパス配置（リバースプロキシ配下など）でもベースパスを壊さないことが重要。
+// 呼び出し元: config/daemon.ts、ManagedStandaloneApp.tsx、utils/splitUrl.ts など。
+
 describe('buildSessionPathname', () => {
   it('replaces an existing session segment at the root', () => {
     expect(buildSessionPathname('/session/old', 'new')).toBe('/session/new');
@@ -37,6 +46,7 @@ describe('buildSessionPathname', () => {
     );
   });
 
+  // 【補足】ID に空白やスラッシュが含まれてもパスが壊れないよう、パーセントエンコードする。
   it('encodes the session id', () => {
     expect(buildSessionPathname('/', 'a b/c')).toBe('/session/a%20b%2Fc');
   });
@@ -68,6 +78,8 @@ describe('parseSessionId', () => {
     expect(parseSessionId('/session/a%20b%2Fc')).toBe('a b/c');
   });
 
+  // 【補足】不正なパーセントエンコードでは decodeURIComponent が例外を投げるが、
+  // それを握って undefined を返す（URL を手で壊されても画面が落ちないように）。
   it('returns undefined for malformed percent-encoding', () => {
     expect(parseSessionId('/session/%E0%A4%A')).toBeUndefined();
   });
@@ -82,6 +94,8 @@ describe('parseSessionId', () => {
   });
 });
 
+// 【補足】build で書いた ID が parse で必ず読み戻せること（往復一致）。
+// ベースパスが "/session/" で終わる紛らわしいケースでも、最後の session セグメントを読む。
 describe('build/parse round-trip', () => {
   it('reads back the written session id', () => {
     for (const base of ['/', '/app', '/app/', '/app/session/old']) {
@@ -97,6 +111,8 @@ describe('build/parse round-trip', () => {
   });
 });
 
+// 【補足】/plugins や /settings のような画面ルートにいる状態からセッションリンクを作っても、
+// そのページ名をベースパスと誤認せず取り除くこと（例: /agentic-code/plugins → /agentic-code/session/next）。
 describe('page route base compatibility', () => {
   it.each(['plugins', 'channels', 'scheduled-tasks', 'goals', 'settings'])(
     'keeps page %s alongside sessions when building links',

@@ -8,6 +8,17 @@
 import { createHash } from 'node:crypto';
 import type { PromptSectionDescriptor } from '../types.js';
 
+// 【補足】このファイルの役割: モデルの「振る舞い」を調整する節（behavior.*）を定義する。
+// 下の英語定数はすべて LLM に渡すプロンプト本文（実行時の値）。要旨:
+// - FRONTEND_DESIGN_GUIDANCE: UI 実装時、利用者の目的を軸に設計し、プレビューで実際に操作確認する
+// - ACT_DONT_REDERIVE: 必要な情報が揃ったら行動する。確定済みの事実や決定を蒸し返さない
+// - DELIVERING_WORK: 依頼された範囲そのものが成果物。勝手に狭めたり広げたりしない。不確実な点の扱い方
+// - OVERCORRECTION: 不要な自己訂正をしない。結論を変える誤りだけ訂正する
+// - TOOL_ARGUMENT_JSON: オブジェクト/配列型のツール引数は単一の JSON 値で書く
+// - AUTONOMY: ユーザーがリアルタイムで見ていない前提で自律的に最後までやり切る
+// remoteGate を持つ節は、リモート設定（promptPolicy）でそのゲートが有効になったときだけ出力される
+// （../system-prompt-assembler.ts の isEligible）。モデルごとの癖を調整するためのスイッチ【推測】。
+// ./index.ts で一覧に登録される。
 const FRONTEND_DESIGN_GUIDANCE = `- Use the brief and project context to identify who the interface serves and what they need to do or understand. Let that goal guide layout and implementation effort. Make the starting point and success criteria clear to users.
 - Make the details users need to distinguish or understand clear in context.
 - Follow the project’s design patterns and typography. Carry the chosen visual style through the details, from restrained to richly layered. Use borders, textures, and backgrounds when they support that style. Show controls, supporting information, and feedback when users need them.
@@ -44,6 +55,11 @@ export const BEHAVIOR_SECTIONS: readonly PromptSectionDescriptor[] = [
     version: 10,
     systemBlock: 'stable',
     order: 116,
+    // 【補足】frontendGuidance は ../turn-prompt-resolver.ts がモデル別設定から決める（システムカタログの
+    // モデルで有効化されている時だけ存在）。キャッシュキーは次の 3 通り:
+    // - 無効 → 'disabled'（本文 null = 節を出さない）
+    // - 有効・本文指定なし → 'builtin'（上の FRONTEND_DESIGN_GUIDANCE を使う）
+    // - 有効・カスタム本文あり → 本文の SHA-256 ハッシュ（長い本文そのものをキーにしないため）
     cacheVariant: ({ frontendGuidance }) => {
       if (!frontendGuidance) return 'disabled';
       return frontendGuidance.text === undefined

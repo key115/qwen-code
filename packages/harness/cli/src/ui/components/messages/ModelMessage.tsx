@@ -12,6 +12,10 @@ import { getDisplayString } from '@qwen-code/core';
 import { useConfig, useModel } from '../../contexts/ConfigContext.js';
 import { INDENT } from '../../constants/messageLayout.js';
 
+// 【補足】このファイルの役割: 「Responding with <モデル名>」と、どのモデルが応答しているかを履歴に表示する小さな通知。
+// 呼び出し元: HistoryItemDisplay.tsx（履歴項目の type が 'model' のとき）。
+// useModel() で設定上のモデル一覧から該当モデルを引き、getDisplayString() で表示名（なければ model ID そのもの）を作る。
+
 interface ModelMessageProps {
   model: string;
 }

@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /permissions 画面の「Recently denied（最近拒否された操作）」タブ。
+// 自動モード（auto mode）では、AI の分類器（classifier）がツール実行の安全性を判定し、危険と見なした操作を止める。
+// このタブはその止められた操作を一覧表示し、ユーザーが「やはり許可する」「許可して再実行する」と印を付けられる。
+// 呼び出し元: PermissionRuleList.tsx。印の付いた結果は onStateChange で親に渡り、
+// 画面を閉じるときに親が「Approved: ...」や再試行メッセージとして反映する。
 import type React from 'react';
 import { useState, useCallback, useEffect, useMemo } from 'react';
 import { Box, Text } from 'ink';
@@ -16,6 +21,7 @@ import { useKeypress, type Key } from '../../hooks/useKeypress.js';
 // ── Types ────────────────────────────────────────────────────────────────────
 // ── 型 ────────────────────────────────────────────────────────────────────
 
+// 【補足】approved / retry は denials 配列のインデックス（番号）の集合。Set<number> で重複なく管理する。
 export interface RecentDenialsState {
   approved: Set<number>;
   retry: Set<number>;
@@ -54,6 +60,9 @@ export function RecentDenialsTab({
   initialDenials,
   onStateChange,
 }: RecentDenialsTabProps): React.JSX.Element {
+  // 【補足】denials は開いた時点の一覧で固定する（setter を受け取らない）。表示中に一覧が変わって
+  // インデックスと項目の対応がずれ、別の操作を許可してしまうのを防ぐ。
+  // useState に関数を渡すと初回描画時だけ実行される（遅延初期化）。
   const [denials] = useState<readonly AutoModeDenial[]>(() => initialDenials);
   const [approved, setApproved] = useState<Set<number>>(() => new Set());
   const [retry, setRetry] = useState<Set<number>>(() => new Set());
@@ -70,6 +79,8 @@ export function RecentDenialsTab({
   const handleRetryKey = useCallback(
     (key: Key) => {
       if (key.sequence === 'r') {
+        // 【補足】React の状態は不変（immutable）として扱うため、Set を直接変更せず new Set(prev) で複製してから変更する。
+        // 同じオブジェクトを変更しても React は変化を検知できず再描画されない。
         setRetry((prev) => {
           const next = new Set(prev);
           if (next.has(focusedIdx)) {
@@ -111,6 +122,7 @@ export function RecentDenialsTab({
     [denials, retry],
   );
 
+  // 【補足】Enter で選択項目の許可（✓）と不許可（✗）を切り替える。
   const handleSelect = useCallback((value: number) => {
     setApproved((prev) => {
       const next = new Set(prev);

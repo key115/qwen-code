@@ -11,6 +11,17 @@ import {
 } from '@qwen-code/sdk/daemon';
 import { parseBackgroundTurn } from './background-turn';
 
+// 【補足】このファイルの役割: utils/background-turn.ts の parseBackgroundTurn() の単体テスト。
+// バックグラウンドターン（サブエージェント・モニター・シェル・ワークフロー等がバックグラウンドで
+// 動いている状態の情報）を、受信した未検証データ（unknown）から安全に取り出すパーサー。
+// 同じ処理は SDK（@qwen-code/sdk/daemon）の parseDaemonBackgroundTurn にもあるが、
+// managed-host 向けバンドルに daemon 側の実行時コードを持ち込まないため web-shell 側に複製している。
+// そこでこのテストは「正常値・異常値のどちらでも SDK 版と同じ結果になること」を検証し、
+// 2 つの実装がずれる（片方だけ仕様変更される）のを検出する。
+// 呼び出し元: components/messages/SystemMessage.tsx。
+
+// 【補足】任意フィールド（toolUseId / sourceTurnId / label）まで埋めた正しいバックグラウンドターン。
+// 異常系はこれをスプレッド構文でコピーし、1 項目だけ壊して作る。
 const validTurn: DaemonBackgroundTurn = {
   turnId: 'turn-1',
   taskId: 'task-1',
@@ -76,6 +87,7 @@ describe('parseBackgroundTurn', () => {
       label: 'non-string label',
       value: { ...validTurn, label: ['Explore'] },
     },
+    // 【補足】`$label` はテスト名に各ケースの label プロパティを埋め込む書式。
   ])('matches SDK parser on $label', ({ value }) => {
     expect(parseBackgroundTurn(value)).toEqual(
       parseDaemonBackgroundTurn(value),

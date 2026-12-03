@@ -5,6 +5,14 @@
  * Copyright 2026 Qwen
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: OpenTUI 版 /memory ダイアログ OpenTuiMemoryDialog（./MemoryDialog.tsx）のテスト。
+// このダイアログはメモリ（QWEN.md 等のユーザー/プロジェクト用メモファイル、および
+// 管理された自動メモリ managed auto-memory のディレクトリ）を外部エディタやファイラーで開く操作と、
+// 自動メモリ関連の 4 つの設定（auto-memory / auto-dream / auto-skill / auto-skill 確認）の切替を提供する。
+// ファイルシステム（node:fs, node:fs/promises）、プロセス起動（node:child_process）、
+// 設定・i18n・パス解決などはすべてモックにし、どのファイルに何を書き、どのコマンドを起動したかを検証する。
+// 重点: 設定書き込み失敗時に状態を変えないこと、エディタ起動の前後で端末の制御を正しく
+// 手放して戻すこと（suspend/resume）、セッションや Config が替わった後に古い非同期結果を反映しないこと。
 import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '@qwen-code/qwen-code-core/config/config.js';
@@ -15,6 +23,9 @@ import {
   catalogDeferred,
 } from '../../test-utils/opentui-catalog.js';
 
+// 【補足】全モックが共有する可変状態（キーハンドラー、端末サイズ、存在するファイル集合、
+// 各 I/O 関数のスパイ）。vi.hoisted() で vi.mock() ファクトリより先に作る。
+// rawHandlers は useKeyboard に登録された生のハンドラーを残し、古いハンドラーを後から直接呼ぶテストに使う。
 const state = vi.hoisted(() => ({
   keyboard: [] as Array<(key: unknown) => void>,
   rawHandlers: [] as Array<(key: unknown) => void>,
@@ -45,6 +56,7 @@ vi.mock('@opentui/react/jsx-runtime', async () =>
 vi.mock('@opentui/react/jsx-dev-runtime', async () =>
   (await import('../../test-utils/opentui-catalog.js')).catalogRuntime(),
 );
+// 【補足】useRenderer の suspend/resume は、外部エディタ実行中に OpenTUI が端末を手放す／取り戻す処理。
 vi.mock('@opentui/react', async () => {
   const hooks = (
     await import('../../test-utils/opentui-catalog.js')
@@ -61,6 +73,7 @@ vi.mock('@opentui/react', async () => {
     useRenderer: () => ({ suspend: state.suspend, resume: state.resume }),
   };
 });
+// 【補足】ファイル I/O をモック化。existsSync は state.existing に登録したパスだけ「存在する」と答える。
 vi.mock('node:fs/promises', () => ({
   default: {
     readFile: state.read,
@@ -74,6 +87,7 @@ vi.mock('node:fs', async (original) => {
   const existsSync = (file: string) => state.existing.has(file);
   return { ...actual, existsSync, default: { ...actual, existsSync } };
 });
+// 【補足】spawn（非同期起動: ファイラー用）と spawnSync（同期起動: エディタ用）をモック化。
 vi.mock('node:child_process', () => ({
   spawn: state.spawn,
   spawnSync: state.spawnSync,
@@ -101,10 +115,13 @@ vi.mock('@qwen-code/qwen-code-core/memory/paths.js', () => ({
 vi.mock('@qwen-code/qwen-code-core/utils/editor.js', () => ({
   getEditorExecutable: state.editor,
 }));
+// 【補足】releaseProgramStatus/restoreProgramStatus は端末のプログラム状態（端末モード等）を
+// 外部プログラム起動の前に解放し、終了後に復元する処理【推測】。
 vi.mock('../../utils/program-status.js', () => ({
   releaseProgramStatus: state.release,
   restoreProgramStatus: state.restore,
 }));
+// 【補足】翻訳関数 t は {{name}} を変数で置換するだけの簡易版にする。
 vi.mock('../../i18n/index.js', () => ({
   t: (text: string, variables?: Record<string, string>) =>
     text.replace(/{{(\w+)}}/g, (_, name: string) => variables?.[name] ?? name),
@@ -115,6 +132,8 @@ afterEach(() => {
   cleanup();
   vi.unstubAllEnvs();
 });
+// 【補足】各テスト前にモックを初期化する。spawn は 'spawn' イベント（起動成功）を
+// マイクロタスクで発火する子プロセス風オブジェクトを返す。
 beforeEach(() => {
   vi.clearAllMocks();
   state.keyboard.length = 0;
@@ -144,6 +163,9 @@ beforeEach(() => {
     };
   });
 });
+// 【補足】テスト用の Config・設定（LoadedSettings）・ホストを作る。live の値を書き換えると
+// Config のゲッターが返す値（セッション ID、cwd など）も変わるので、所有者の切替を再現できる。
+// setValue は渡された guard() を先に呼んでから設定値を書き換える（実物の書き込み前チェックの再現）。
 function fixture() {
   const live = {
     session: 'A',
@@ -194,6 +216,7 @@ function fixture() {
   };
   return { live, settings, config, host, onClose, props };
 }
+// 【補足】キー押下の再現と、ダイアログを描画して初期の非同期処理を流すヘルパー。
 async function key(name: string, sequence = '') {
   await act(async () => {
     for (const handler of [...state.keyboard])
@@ -212,6 +235,9 @@ async function open(f = fixture(), availableTerminalHeight?: number) {
 }
 
 describe('Native Memory', () => {
+  // 【補足】4 つの設定をそれぞれ切り替え、Workspace スコープの正確なキーへ（書き込み失敗時は例外を投げる
+  // throwOnWriteFailure 付きで）保存すること、auto-skill だけは実行中の Config にも即反映することを検証。
+  // 再度開いたときに保存済みの値が表示されることも確認する。
   it('persists all four exact Workspace keys and only drives successful auto-skill live', async () => {
     const f = await open();
     for (let index = 0; index < 4; index++) {
@@ -240,6 +266,7 @@ describe('Native Memory', () => {
     ).toBeTruthy();
     expect(screen.getByText(/Auto-skill: on/)).toBeTruthy();
   });
+  // 【補足】設定の書き込みが失敗したら、画面の状態も実行中の Config も変えずにエラーを表示することを検証。
   it('keeps local state and live Config unchanged when the settings writer rejects', async () => {
     const f = await open();
     f.settings.setValue.mockImplementation(() => {
@@ -252,6 +279,8 @@ describe('Native Memory', () => {
     expect(screen.getByText(/Auto-skill: off/)).toBeTruthy();
     expect(f.config.setAutoSkillEnabled).not.toHaveBeenCalled();
   });
+  // 【補足】bare モード等の表示制限に従うこと、managed（自動メモリ）かどうかは起動時の Config の値で
+  // 固定されることを検証。
   it('honors bare/safe display gates and leaves managed kind on the startup Config snapshot', async () => {
     const f = fixture();
     f.live.bare = true;
@@ -266,6 +295,8 @@ describe('Native Memory', () => {
     await key('return', '\r');
     expect(screen.getByText(/managed\/user/)).toBeTruthy();
   });
+  // 【補足】ユーザー用メモファイルは設定された候補名のうち最初に存在するもの（SECOND.md）を開き、
+  // エディタ起動の前後で端末を suspend→release→（エディタ）→restore→resume と正しく戻すことを検証。
   it('opens the first existing configured User filename and resumes the real terminal boundary', async () => {
     state.existing.add('/owned/user/SECOND.md');
     const f = await open();
@@ -281,6 +312,7 @@ describe('Native Memory', () => {
     expect(state.resume).toHaveBeenCalledOnce();
     expect(f.onClose).toHaveBeenCalledOnce();
   });
+  // 【補足】数字キー 2 で Project を選ぶと、ファイルが無ければ候補先頭名の空ファイルを作ってから開くことを検証。
   it('numeric Project selection ensures its actual fallback file, without editing User', async () => {
     state.access.mockRejectedValue(new Error('ENOENT'));
     const f = await open();
@@ -297,6 +329,8 @@ describe('Native Memory', () => {
     );
     expect(f.onClose).toHaveBeenCalledOnce();
   });
+  // 【補足】エディタが異常終了したらパネル内にエラーを残し（閉じない）、状態復元でエラーが出ても
+  // 必ず resume（端末の制御を戻す）することを検証。
   it('retains editor failures in the panel and always resumes after status restore errors', async () => {
     state.spawnSync.mockReturnValue({ status: 7 });
     const f = await open();
@@ -313,6 +347,7 @@ describe('Native Memory', () => {
     await key('escape', '\x1b');
     expect(f.onClose).toHaveBeenCalledOnce();
   });
+  // 【補足】ファイラー（xdg-open 等）の起動自体が失敗したら、閉じずにエラーを表示することを検証。
   it('reports opener spawn failure without closing or pretending its exit was observed', async () => {
     vi.stubEnv('DISPLAY', ':owned');
     const f = fixture();
@@ -334,6 +369,8 @@ describe('Native Memory', () => {
     expect(f.onClose).not.toHaveBeenCalled();
     expect(state.spawnSync).not.toHaveBeenCalled();
   });
+  // 【補足】managed 自動メモリの場合、ユーザー/プロジェクトのディレクトリを OS 標準のファイラーで
+  // 開き（detached で切り離して起動）、meta.json の最終 dream 時刻を相対時間で表示することを検証。
   it('opens both actual managed directories and loads their known dream metadata', async () => {
     vi.stubEnv('DISPLAY', ':owned');
     state.read.mockResolvedValue('{"lastDreamAt":"2020-01-01T00:00:00.000Z"}');
@@ -370,6 +407,7 @@ describe('Native Memory', () => {
       { detached: true, stdio: 'ignore' },
     );
   });
+  // 【補足】meta.json が不正なら「never（未実行）」扱いにし、safe モードでは 4 つの設定の初期値をすべてオフにすることを検証。
   it('leaves invalid metadata as unknown/never and lets safe mode gate all four initial values', async () => {
     state.read.mockResolvedValue('not JSON');
     const f = fixture();
@@ -381,6 +419,8 @@ describe('Native Memory', () => {
       screen.getByText(/Confirm auto-skills before saving: off/),
     ).toBeTruthy();
   });
+  // 【補足】Linux でディスプレイ（GUI）が無い環境では、ファイラーではなく MEMORY.md をエディタで開くことを検証。
+  // it.skipIf で Linux 以外ではスキップする。
   it.skipIf(process.platform !== 'linux')(
     'uses headless managed MEMORY.md and the existing editor rather than opening a temporary buffer',
     async () => {
@@ -403,6 +443,7 @@ describe('Native Memory', () => {
       );
     },
   );
+  // 【補足】対象ファイルの確認中に Enter を連打しても、処理は 1 回しか走らないことを検証。
   it('suppresses repeated actions while resolving an existing target', async () => {
     const pending = catalogDeferred<void>();
     state.access.mockReturnValue(pending.promise);
@@ -416,6 +457,8 @@ describe('Native Memory', () => {
     expect(state.spawnSync).toHaveBeenCalledOnce();
     expect(f.onClose).toHaveBeenCalledOnce();
   });
+  // 【補足】確認中にセッションが A→B→A と替わった場合、元の A に戻っても古い操作のコールバックは
+  // 永久に無効のままにし、新しい所有者（別の props）なら改めて操作できることを検証。
   it('permanently revokes getter-only A→B→A callbacks and permits a fresh replacement owner', async () => {
     const pending = catalogDeferred<void>();
     state.access.mockReturnValue(pending.promise);
@@ -437,6 +480,7 @@ describe('Native Memory', () => {
     expect(state.spawnSync).toHaveBeenCalledOnce();
     expect(next.onClose).toHaveBeenCalledOnce();
   });
+  // 【補足】Config が差し替わった後、古いメタデータ読み込みや古い操作の失敗を新しい画面に出さないことを検証。
   it('never publishes old metadata or late target failure into a replacement Config', async () => {
     const oldRead = catalogDeferred<string>();
     state.read.mockReturnValue(oldRead.promise);
@@ -457,6 +501,8 @@ describe('Native Memory', () => {
     expect(state.spawnSync).not.toHaveBeenCalled();
     expect(next.onClose).not.toHaveBeenCalled();
   });
+  // 【補足】設定書き込み時に渡した guard は、所有者（cwd）が一度でも変わったら、元に戻しても
+  // 例外を投げ続けることを検証（古い書き込みが新しいワークスペースの設定を壊さないため）。
   it('rejects a retained settings commit guard after selected owner change', async () => {
     const f = await open();
     await key('up');
@@ -467,6 +513,8 @@ describe('Native Memory', () => {
     f.live.cwd = '/owned/project';
     expect(guard).toThrow('Memory owner changed');
   });
+  // 【補足】同じ読み取りで届いた「下矢印→Enter」が順に処理されること、キーを離した（release）
+  // イベントは無視されることを検証。
   it('preserves same-read arrow→Enter selection and ignores release events', async () => {
     const f = await open();
     await act(async () => {
@@ -487,6 +535,7 @@ describe('Native Memory', () => {
     });
     expect(f.onClose).not.toHaveBeenCalled();
   });
+  // 【補足】高さ 0 や極端に狭い表示領域では操作を受け付けないが、Escape で閉じることはできることを検証。
   it('prevents actions in zero-height or unusably narrow regions and still permits Escape', async () => {
     const f = await open(fixture(), 0);
     await key('return', '\r');
@@ -500,6 +549,8 @@ describe('Native Memory', () => {
     await key('escape', '\x1b');
     expect(f.onClose).toHaveBeenCalledOnce();
   });
+  // 【補足】ホスト未指定（無効な状態の通知画面）で、古い Escape ハンドラーが差し替え後の画面を閉じたり、
+  // アンマウント後に動いたりしないことを検証。
   it('does not let an old invalid Escape close a replacement or fire after unmount', async () => {
     const f = fixture();
     const view = render(<OpenTuiMemoryDialog {...f.props} host={undefined} />);
@@ -517,6 +568,7 @@ describe('Native Memory', () => {
     invalid(catalogKey('escape', '\x1b'));
     expect(next.onClose).not.toHaveBeenCalled();
   });
+  // 【補足】同じ読み取りで Escape が連続しても、閉じる処理は 1 回だけであることを検証。
   it('closes the current invalid notice only once for a same-read Escape burst', async () => {
     const f = fixture();
     render(<OpenTuiMemoryDialog {...f.props} host={undefined} />);
@@ -528,6 +580,7 @@ describe('Native Memory', () => {
     });
     expect(f.onClose).toHaveBeenCalledOnce();
   });
+  // 【補足】一致するホストが無いときは process.cwd() に頼らず、安全側に倒して何もしない（fail closed）ことを検証。
   it('fails closed without a selected matching host instead of process.cwd fallback', async () => {
     const f = fixture();
     render(<OpenTuiMemoryDialog {...f.props} host={undefined} />);

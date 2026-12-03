@@ -12,8 +12,15 @@ import { Storage } from '@qwen-code/qwen-code-core';
 import { AcpDispatcher } from './dispatch.js';
 import { RPC } from './json-rpc.js';
 
+// 【補足】このファイルの役割: AcpDispatcher（serve/acp-http/dispatch.ts。ACP over HTTP/WS で届く JSON-RPC 要求を
+// 処理する振り分け役）のうち、ワークスペースのサブエージェント定義を作成/更新する
+// `_qwen/workspace/agents/create|update` が、デーモンでは未対応の executionBackend 指定を拒否することを検証する。
+// 拒否はファイルシステムを書き換える前に行われなければならない（中途半端なエージェント定義ファイルを残さないため）。
+
 describe('ACP HTTP agent backend rejection', () => {
   let directory: string;
+  // 【補足】各テストで一時ディレクトリを作り、Storage のグローバル/ランタイム用ディレクトリをそこへ差し替える
+  // （vi.spyOn(...).mockReturnValue で静的メソッドの戻り値を偽装）。本物のホームディレクトリを汚さないため。
   beforeEach(async () => {
     directory = await fs.mkdtemp(join(tmpdir(), 'qwen-acp-agent-backend-'));
     vi.spyOn(Storage, 'getGlobalQwenDir').mockReturnValue(
@@ -28,6 +35,11 @@ describe('ACP HTTP agent backend rejection', () => {
     await fs.rm(directory, { recursive: true, force: true });
   });
 
+  // 【補足】AcpDispatcher を最小限の依存で組み立てる。コンストラクタ引数が多いため、
+  // `ConstructorParameters<typeof AcpDispatcher>`（コンストラクタの引数型のタプル）で各引数の型を取り出し、
+  // 使わない依存は空オブジェクトを型キャストして渡している。
+  // trusted でワークスペースの信頼状態を切り替え、assertOpen（書き込み前の「受付中か」確認）が呼ばれた回数も検証できるようにする。
+  // connection はループバック接続の偽物で、応答は sendConn モックに記録される。
   function setup(trusted = true) {
     type Dependencies = ConstructorParameters<typeof AcpDispatcher>;
     const publishWorkspaceEvent = vi.fn();
@@ -61,6 +73,10 @@ describe('ACP HTTP agent backend rejection', () => {
     };
   }
 
+  // 【補足】executionBackend に 'container' / 'local' / null のいずれを指定しても（キーが存在するだけで）、
+  // create と update の両方が INVALID_PARAMS で拒否され、既存のエージェント定義ファイルが変更されず、
+  // 新しいファイルも作られず、ワークスペースイベントも発行されないことを確認する。
+  // assertOpen が 2 回呼ばれている＝拒否は受付確認の後、ファイル書き込みの前に行われている。
   it.each(['container', 'local', null])(
     'rejects create and mixed update with executionBackend=%j before filesystem mutation',
     async (executionBackend) => {
@@ -107,6 +123,8 @@ describe('ACP HTTP agent backend rejection', () => {
     },
   );
 
+  // 【補足】ワークスペースが信頼されていない場合は、executionBackend の検査より先に「信頼されていない」エラー（-32003）を返すこと。
+  // 検査の順序を固定し、信頼されていないワークスペースには内容に関する情報を返さないことを保証する。
   it('keeps the workspace trust refusal before the backend declaration guard', async () => {
     const { dispatcher, connection, sendConn, publishWorkspaceEvent } =
       setup(false);

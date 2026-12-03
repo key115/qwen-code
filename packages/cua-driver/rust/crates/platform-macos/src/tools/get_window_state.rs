@@ -9,6 +9,16 @@ use std::sync::Arc;
 
 use super::ToolState;
 
+// 【補足】このファイルの役割: MCP ツール `get_window_state` の macOS 実装。AI エージェントが画面を「読む」中心ツール。
+// 指定した (pid, window_id) のウィンドウについて、AX（Accessibility）ツリーを走査し、
+// - 構造化配列 `elements`（element_index・role・label・value・frame 等。推奨の読み方）
+// - 同じ内容の Markdown（tree_markdown。旧来の呼び出し元向け）
+// - 必要に応じてスクリーンショット
+// を返す。ここで振られた element_index / element_token を click・type_text・hotkey などが受け取って要素を特定する。
+// そのため「スナップショットごとにインデックスが入れ替わる」「ウィンドウを取り違えたら拒否する」点が重要。
+// 関連: ax/tree.rs（ツリー走査）、cua_driver_core::element_token（トークン登録）、
+// cua_driver_core::observation_revision（差分観測）、tools/mod.rs（登録）。
+// ToolState は要素キャッシュ等、複数ツールで共有する状態。
 pub struct GetWindowStateTool {
     state: Arc<ToolState>,
 }
@@ -123,6 +133,9 @@ fn def() -> &'static ToolDef {
     })
 }
 
+// 【補足】Chromium 系ブラウザのウィンドウが別の Space（仮想デスクトップ）にある場合だけ注意書きを返す。
+// Chromium は非表示中に描画・AX 更新を止めることがあり、取得結果が古い可能性をエージェントに伝えるため。
+// `bool::then_some(x)` は「true なら Some(x)、false なら None」を返す。
 fn off_space_staleness_note(
     on_current_space: Option<bool>,
     chromium: bool,
@@ -134,6 +147,8 @@ fn off_space_staleness_note(
     )
 }
 
+// 【補足】アプリ名と bundle_id を英数字以外で区切った単語に、既知の Chromium 系ブラウザ名が含まれるかで判定する。
+// 例: "Google Chrome com.google.Chrome" → chrome が含まれるので true。
 fn chromium_browser_window(pid: i32) -> bool {
     let identity = format!(
         "{} {}",
@@ -166,6 +181,12 @@ impl Tool for GetWindowStateTool {
         def()
     }
 
+    // 【補足】ツール本体（長いので要点のみ）。おおまかな流れ:
+    // 1. 引数を解析し、要求ウィンドウを WindowServer で事前確認（存在しない/他 pid 所有なら window_scope_refusal で拒否）。
+    // 2. 設定（引数 > セッション設定 > グローバル設定）を解決し、走査上限（要素数・深さ）を決める。
+    // 3. AX ツリーを走査（ブロッキング処理）し、必要ならスクリーンショットを撮る。
+    // 4. スナップショットをトークンレジストリに登録し、各要素に element_token を付けて elements 配列を作る。
+    // 5. 制限状態（degraded）・背景入力の可否・注意書きなどを付けて、テキスト/画像/構造化データで返す。
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         let pid = match args.require_i32("pid") {
@@ -1190,6 +1211,10 @@ pub(crate) fn build_elements_array_with_token(
         .collect()
 }
 
+// 【補足】observation_revision（差分観測）モード用の elements 配列を作る。
+// まず通常の build_elements_array_with_token で配列を作り、各要素に観測系列内の element_id を付与する。
+// stable_element_ids が true（ID が観測をまたいで安定）なら、element_token もリビジョン用トークンに差し替える。
+// これにより、再観測しても同じ要素を同じトークンで指し続けられる。
 pub(crate) fn build_revision_elements_array(
     nodes: &[crate::ax::tree::AXNode],
     revision: &cua_driver_core::observation_revision::ObservationRevisionResult,
@@ -1269,6 +1294,7 @@ mod window_scope_contract_tests {
     use super::*;
     use crate::ax::WindowScope;
 
+    // 【補足】テスト用データ: サンドボックス化アプリの「開く/保存」パネルは別プロセス（pid 900）が所有する、という状況を作る。
     fn panel_mismatch() -> WindowScope {
         WindowScope::OwnerPidMismatch {
             owner_pid: 900,
@@ -1276,6 +1302,7 @@ mod window_scope_contract_tests {
         }
     }
 
+    // 【補足】テスト用ヘルパー: 結果がエラーであることを確認し、構造化データ部分を取り出す。
     fn structured(result: ToolResult) -> serde_json::Value {
         assert_eq!(result.is_error, Some(true), "must be an error result");
         result
@@ -1283,6 +1310,7 @@ mod window_scope_contract_tests {
             .expect("refusals carry structured content")
     }
 
+    // 【補足】テスト: 閉じられた/古い window_id は window_id_not_found として拒否され、list_windows の再呼び出しを提案すること。
     #[test]
     fn stale_window_id_is_a_structured_not_found() {
         let s = structured(
@@ -1322,6 +1350,8 @@ mod window_scope_contract_tests {
         );
     }
 
+    // 【補足】テスト: 正常に解決できたウィンドウや、同一 pid だが AX で解決できないだけのウィンドウは拒否しないこと
+    // （後者はエラーではなく degraded 付きの応答になる）。
     #[test]
     fn resolvable_scopes_are_not_refused() {
         assert!(window_scope_refusal(800, 11, &WindowScope::Matched).is_none());
@@ -1361,6 +1391,7 @@ mod window_scope_contract_tests {
         );
     }
 
+    // 【補足】テスト: ウィンドウを解決でき要素もある通常ケースでは degraded にならないこと。
     #[test]
     fn resolved_window_with_elements_is_not_degraded() {
         assert_eq!(
@@ -1369,11 +1400,14 @@ mod window_scope_contract_tests {
         );
     }
 
+    // 【補足】テスト: スクリーンショットだけを要求した（走査しない）場合、要素 0 件でも degraded にしないこと。
     #[test]
     fn screenshot_only_path_does_not_degrade() {
         assert_eq!(degradation_for(false, 0, None), Degradation::None);
     }
 
+    // 【補足】テスト: ツール説明文に拒否・制限時のエラーコードが書かれていること。LLM が説明文を読んで
+    // エラー時の対処（list_windows の再呼び出し等）を判断できるようにするため。
     #[test]
     fn schema_advertises_the_window_scope_error_codes() {
         let description = def().description.clone();
@@ -1396,6 +1430,7 @@ mod tests {
     use crate::ax::tree::AXNode;
     use cua_driver_core::element_query::project_elements_for_query;
 
+    // 【補足】テスト用ヘルパー: 必要なフィールドだけ指定して AXNode を作り、残りは空/None で埋める。
     fn node(
         idx: Option<usize>,
         role: &str,
@@ -1484,6 +1519,8 @@ mod tests {
         );
     }
 
+    // 【補足】テスト: query で絞り込んだ場合、Markdown に描画された行（一致した "Left" とその祖先）の要素だけが残り、
+    // 無関係なボタン（Unrelated）は除外されること。
     #[test]
     fn query_projection_keeps_only_rendered_actionable_rows() {
         let nodes = vec![
@@ -1517,6 +1554,7 @@ mod tests {
         assert_eq!(indices, vec![0, 1, 2, 3]);
     }
 
+    // 【補足】テスト: query に一致する行が無ければ elements も空になること。
     #[test]
     fn query_projection_returns_no_elements_when_markdown_has_no_match() {
         let nodes = vec![node(Some(0), "AXButton", Some("Unrelated"), 0, None, None)];
@@ -1527,6 +1565,7 @@ mod tests {
         assert!(projected.is_empty());
     }
 
+    // 【補足】テスト: query なしなら全要素がそのまま残ること。
     #[test]
     fn unfiltered_projection_preserves_every_element() {
         let nodes = vec![
@@ -1540,6 +1579,7 @@ mod tests {
         assert_eq!(projected.len(), 2);
     }
 
+    // 【補足】テスト: 各要素に element_index・role・label・depth・parent_index・frame（x/y/w/h）が正しく入ること。
     #[test]
     fn elements_shape_carries_role_label_frame_parent_depth() {
         let nodes = vec![node(
@@ -1623,6 +1663,8 @@ mod tests {
         assert_eq!(entry["actions"], serde_json::json!(["AXIncrement"]));
     }
 
+    // 【補足】テスト: Web コンテンツ内の要素には in_web_content=true が出力されること。
+    // Web ページ由来の文字列は信頼できない（プロンプトインジェクションの可能性）ことを区別する目印【推測】。
     #[test]
     fn elements_surface_inherited_web_content_trust_marker() {
         let mut nodes = vec![node(
@@ -1638,6 +1680,7 @@ mod tests {
         assert_eq!(entry["in_web_content"], true);
     }
 
+    // 【補足】テスト: チェックボックスの値 "0" が selected=false に正規化されること。
     #[test]
     fn checkbox_value_state_normalizes_to_selected() {
         let mut nodes = vec![node(Some(0), "AXCheckBox", Some("I agree"), 0, None, None)];
@@ -1693,6 +1736,7 @@ mod tests {
         assert!(entry.get("value").is_none(), "empty value must be omitted");
     }
 
+    // 【補足】テスト: label・frame・parent_index は値が無ければキーごと省略し、role と depth は常に出ること。
     #[test]
     fn elements_omit_optional_fields_when_missing() {
         let nodes = vec![node(Some(0), "AXUnknown", None, 0, None, None)];
@@ -1794,6 +1838,8 @@ mod tests {
         );
     }
 
+    // 【補足】テスト: 安定 ID が有効な差分観測では、element_id が付与され、element_token が
+    // リビジョン用（"rv1:系列ID:ID の16進" 形式。例: 37 → 25）に置き換わること。
     #[test]
     fn revision_elements_use_stable_ids_and_revision_tokens() {
         let nodes = vec![node(Some(4), "AXButton", Some("Save"), 1, None, None)];
@@ -1826,6 +1872,8 @@ mod tests {
         assert_eq!(entries[0]["element_token"], "rv1:lineage-a:25");
     }
 
+    // 【補足】テスト: 安定 ID が使えない（一時的な）観測では、element_id はテキスト表示の番号と一致するが、
+    // element_token は通常のスナップショット用トークン（snapshot_id + element_index）のままであること。
     #[test]
     fn transient_revision_ids_match_text_but_tokens_use_snapshot_indices() {
         use cua_driver_core::observation_revision::{

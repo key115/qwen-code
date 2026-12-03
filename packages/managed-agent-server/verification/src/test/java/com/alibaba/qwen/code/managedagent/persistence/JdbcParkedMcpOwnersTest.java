@@ -16,6 +16,10 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: JdbcParkedMcpOwners（ジャーナルが封印（seal）されたセッションのために、
+// ワークスペースのマウントを握ったまま残っている MCP 所有者の Runtime セッションを探すクエリ）を H2 で検証する。
+// 見つかった所有者は、長く封印されていれば回収（マウント解放）の候補になる。回収の判断材料が sealedFor()。
+// dataSource() は protected で、JdbcParkedMcpOwnersMySqlIT が実 MySQL に差し替えて同じテストを流す。
 class JdbcParkedMcpOwnersTest {
     private static final String TENANT = "tenant";
 
@@ -37,6 +41,8 @@ class JdbcParkedMcpOwnersTest {
         owners = new JdbcParkedMcpOwners(jdbc);
     }
 
+    // 【補足】ヘルパー: runtimeSession() は Runtime セッション行を、head() はセッションのジャーナル先頭行
+    // （state と、封印された時刻 = 現在 - sealedForMillis、待機中プロンプト ID）を直接 INSERT する。
     private void runtimeSession(String id, String state, String storageKey) {
         jdbc.update("INSERT INTO ma_runtime_session (scope_id, runtime_session_id, tenant_id, workspace_id,"
                 + " workspace_generation, canonical_cwd, capability_digest, isolation_class, harness_session_id,"
@@ -64,6 +70,9 @@ class JdbcParkedMcpOwnersTest {
         return new ParkedMcpOwners.Owner(1, TENANT, "session", "binding", 1, "mcp-owner", "b".repeat(64));
     }
 
+    // 【補足】候補になるのは「READY」かつ「マウントを保持（execution_storage_id あり）」かつ
+    // 「永続的な所有者（ID が mcp- または extensions-components- で始まる）」の行だけ。
+    // マウント無し・解放中（RELEASING）・ターン単位の一時セッションは除外されることを確認する。
     @Test
     void listsOnlyReadyDurableOwnersThatHoldAMount() {
         String storage = "b".repeat(64);
@@ -76,6 +85,7 @@ class JdbcParkedMcpOwnersTest {
                 owners.candidates(0, 10).stream().map(ParkedMcpOwners.Owner::runtimeSessionId).toList());
     }
 
+    // 【補足】candidates(afterId, limit) がキーセット方式（前ページ最後の ID より後を取る）でページングできることを確認する。
     @Test
     void pagesByIdWithinTheLimit() {
         String storage = "b".repeat(64);
@@ -95,6 +105,8 @@ class JdbcParkedMcpOwnersTest {
                 .map(ParkedMcpOwners.Owner::runtimeSessionId).toList());
     }
 
+    // 【補足】sealedFor() は封印からの経過時間を返す。45 分前に封印 → 45 分以上 46 分未満であること。
+    // 以下の 3 テストは「空」になるケース（ターン待機中・ACTIVE・head 行なし）で、いずれも回収対象にしない。
     @Test
     void reportsHowLongAHeadHasBeenSealed() {
         head("SEALED", Duration.ofMinutes(45).toMillis());

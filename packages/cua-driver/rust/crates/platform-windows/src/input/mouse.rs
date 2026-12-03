@@ -3,7 +3,22 @@
 //! All clicks target the **deepest child** HWND at the click point
 //! (via ChildWindowFromPointEx), so the message never reaches the top-level
 //! chrome that would call SetForegroundWindow in response to WM_LBUTTONDOWN.
+//!
+//! PostMessage によるバックグラウンドへのマウス入力。
+//!
+//! クリックはすべて、クリック位置にある**最も深い子** HWND（ChildWindowFromPointEx で求める）に
+//! 送る。そうすれば、WM_LBUTTONDOWN を受けて SetForegroundWindow を呼んでしまう
+//! トップレベルの外枠（chrome）にメッセージが届かない。
 
+// 【補足】このファイルの役割:
+// - マウス入力の 2 系統を提供する。
+//   (a) 背面配送（PostMessage）: `post_click*` / `post_drag*`。対象を前面化しないが、
+//       Chromium/WPF などは無視する（その判定は delivery.rs、代替は inject.rs の合成ペン/タッチ）。
+//   (b) 前面配送（SendInput）: `send_click_synthesized*` / `send_drag_synthesized` / `send_wheel_synthesized`。
+//       システム入力キュー経由なので確実に届くが、カーソル移動や前面切り替えが伴う。
+// - 対象フレームワークの判定（`is_chromium_target_window` / `has_chromium_descendant`）と、
+//   タイトルバー/枠のドラッグ判定（`non_client_move_resize_hit`）もここにある。
+// - 呼び出し元は platform-windows/src/tools/impl_.rs の click / double_click / right_click / drag / scroll ツール。
 use anyhow::{bail, Result};
 use std::thread::sleep;
 use std::time::Duration;
@@ -25,12 +40,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
 };
 
+// 【補足】WM_*BUTTONDOWN の WPARAM に入れる「押されているボタン」フラグ（winuser.h の MK_* 値）。
 const MK_LBUTTON: u32 = 0x0001;
 const MK_MBUTTON: u32 = 0x0010;
 const MK_RBUTTON: u32 = 0x0002;
 
+// 【補足】ボタン押下と解放の間の待ち時間（ミリ秒）。短すぎるとアプリがクリックとして認識しないことがある。
 const CLICK_DELAY_MS: u64 = 35;
 
+// 【補足】連続クリックの i 回目に送る「押下」メッセージを決める。対象クラスがダブルクリック対応
+// （CS_DBLCLKS）なら、2 回目・4 回目…（i が奇数）を WM_*BUTTONDBLCLK にする。
+// 例: count=2 → [DOWN, DBLCLK]、count=3 → [DOWN, DBLCLK, DOWN]。
 fn posted_press_message(down: u32, double: u32, click_index: usize, wants_double: bool) -> u32 {
     if wants_double && click_index % 2 == 1 {
         double
@@ -47,6 +67,11 @@ fn posted_press_message(down: u32, double: u32, click_index: usize, wants_double
 ///
 /// `root` を起点に、画面上の点 `screen_pt` を含む可視の子ウィンドウを最も深い階層までたどる。
 /// trope-cua の DeepestChildFromScreenPoint と同じ処理。
+///
+/// 最も深い子へ送ることで、トップレベルウィンドウが WM_LBUTTONDOWN に反応して
+/// 自分をアクティブにする（フォーカスを奪う）のを避けられる。
+///
+/// 【補足】戻り値は（見つかった子 HWND, その子のクライアント座標）。探索は最大 16 段で打ち切る（無限ループ防止）。
 fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
     let mut current = root;
     for _ in 0..16 {
@@ -87,6 +112,11 @@ fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
 ///
 /// Resolves to the deepest child HWND at the click point before posting,
 /// so top-level browser/chrome windows don't activate in response.
+///
+/// `root_hwnd` の**クライアント領域**座標でクリックを送る。
+///
+/// 送る前にクリック位置の最も深い子 HWND を求めるので、ブラウザーなどの
+/// トップレベルウィンドウがそれに反応してアクティブになることはない。
 pub fn post_click(root: u64, x: i32, y: i32, count: usize, button: &str) -> Result<()> {
     let root_hwnd = HWND(root as *mut _);
 
@@ -106,6 +136,9 @@ pub fn post_click(root: u64, x: i32, y: i32, count: usize, button: &str) -> Resu
 
 /// Post a click at **screen** coordinates, resolving the deepest child of
 /// `root_hwnd` at that point.  Call this when you already have screen coords.
+///
+/// **画面**座標でクリックを送る。その位置にある `root_hwnd` の最も深い子を求めて使う。
+/// すでに画面座標を持っている場合に呼ぶ。
 pub fn post_click_screen(root: u64, sx: i32, sy: i32, count: usize, button: &str) -> Result<()> {
     let root_hwnd = HWND(root as *mut _);
     let screen_pt = POINT { x: sx, y: sy };
@@ -114,10 +147,18 @@ pub fn post_click_screen(root: u64, sx: i32, sy: i32, count: usize, button: &str
 }
 
 /// Internal: post click messages to `hwnd` using its own client coordinates.
+/// （内部用: `hwnd` 自身のクライアント座標を使って、クリックのメッセージを送る。）
+///
+/// 【補足】手順: (1) UIPI チェック → (2) ボタン別のメッセージを選択 → (3) 現在の前面ウィンドウを記憶し、
+/// NoActivateGuard で対象をアクティブ化不可に → (4) count 回 MOUSEMOVE→押下→35ms→解放 を送信
+/// → (5) 50ms 待って、それでも対象が前面を奪っていたら利用者の前面ウィンドウを再設定する。
 fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Result<()> {
     // UIPI check — Medium-IL daemon → High-IL target silently drops mouse
     // messages just like keyboard ones. Surface an actionable error before
     // PostMessage returns its misleading TRUE. See post_message_blocked_by_uipi.
+    // UIPI チェック。Medium 整合性のデーモンから High 整合性の対象へのマウスメッセージも、
+    // キーボードと同じく黙って捨てられる。PostMessage が誤解を招く TRUE を返す前に、
+    // 対処可能なエラーを返す。post_message_blocked_by_uipi を参照。
     if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd.0 as u64) {
         anyhow::bail!(msg);
     }
@@ -144,14 +185,20 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
     // Posted pointer messages are normally non-activating, but WebView hosts can
     // call SetForegroundWindow from their event handlers. Keep the top-level
     // categorically non-activatable until the complete burst has settled.
+    // 送信したポインターメッセージは通常アクティブ化を伴わないが、WebView のホストは
+    // イベントハンドラーから SetForegroundWindow を呼ぶことがある。一連のクリックが落ち着くまで、
+    // トップレベルを確実にアクティブ化不可にしておく。
     let _noact = crate::input::NoActivateGuard::arm(hwnd);
     for i in 0..count {
         let press_msg = posted_press_message(down_msg, double_msg, i, wants_double);
         unsafe {
             // WM_MOUSEMOVE first so hover state is correct before the click.
+            // クリック前のホバー状態を正しくするため、先に WM_MOUSEMOVE を送る。
             PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), lparam)?;
             // Win32 controls do not infer a double-click from two posted DOWN
             // messages. The second press must use WM_*BUTTONDBLCLK.
+            // Win32 のコントロールは、送られてきた 2 回の DOWN からダブルクリックを推測しない。
+            // 2 回目の押下は WM_*BUTTONDBLCLK にする必要がある。
             PostMessageW(hwnd, press_msg, wdown, lparam)?;
             sleep(Duration::from_millis(CLICK_DELAY_MS));
             PostMessageW(hwnd, up_msg, wup, lparam)?;
@@ -175,7 +222,12 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
 ///
 /// Coordinates are root-hwnd client-area relative.
 ///
+/// PostMessage で押下→ドラッグ→解放の操作を送る。
+///
 /// 座標の基準はルート HWND のクライアント領域。
+///
+/// 【補足】移動は `steps` 回に分けて直線補間し、各ステップ間で `duration_ms / steps` 待つ。
+/// 移動中の WM_MOUSEMOVE にはボタン押下中フラグ（MK_*BUTTON）を付ける。
 pub fn post_drag(
     hwnd: u64,
     from_x: i32,
@@ -233,6 +285,15 @@ pub fn post_drag(
 /// under the start point and targets that HWND for the whole gesture (a drag
 /// stays within one control), with each point converted to the child's own
 /// client space. Endpoints are given in **screen** coordinates.
+///
+/// PostMessage による押下→ドラッグ→解放。ドラッグ開始の画面座標にある**最も深い子**を求め、
+/// その子のクライアント座標で送る。
+///
+/// 上の `post_drag` はトップレベルのフレームに送るため、子ウィンドウとして実装されたコントロール
+/// （WinForms の `Panel`、Win32 の子キャンバスなど）にはドラッグが届かない。フレームは自分が所有しない
+/// 領域へのメッセージを受け取っても無視するからである。この版は `post_click` と同様に、開始点の下にある
+/// 最も深い子孫までヒットテストし、操作全体でその HWND を宛先にする（ドラッグは 1 つのコントロール内に
+/// 収まる前提）。各点はその子自身のクライアント座標に変換する。端点は**画面**座標で指定する。
 pub fn post_drag_screen(
     root: u64,
     sx_from: i32,
@@ -272,6 +333,7 @@ pub fn post_drag_screen(
     };
     unsafe {
         // Pre-drag MOUSEMOVE (wParam=0, no buttons down yet) then DOWN at from.
+        // ドラッグ前の MOUSEMOVE（wParam=0、まだボタンは押していない）を送り、開始点で DOWN を送る。
         PostMessageW(
             target,
             WM_MOUSEMOVE,
@@ -325,6 +387,8 @@ pub fn post_drag_screen(
 /// 変換したウィンドウ内の座標で、必ず `i16` に収まる。
 /// 将来、幅が 32k ピクセルを超える仮想デスクトップの画面座標がそのまま渡されても、
 /// 値が黙って折り返すことはなく、範囲内に収めたことがログに残る。
+// 【補足】`match` は Java の switch 式に近い。`pack_xy` が Ok なら詰めた値を、Err なら警告ログを出して
+// i16 の範囲に丸めて（clamp）から詰め直す。
 fn make_lparam(x: i32, y: i32) -> LPARAM {
     match crate::lparam::pack_xy(x, y) {
         Ok(packed) => LPARAM(packed as isize),
@@ -362,6 +426,14 @@ fn make_lparam(x: i32, y: i32) -> LPARAM {
 /// 対象には Edge、Chrome、Brave、Vivaldi、Opera、Chromium、Arc、
 /// Thorium、Iridium、Yandex などの Chromium 派生ブラウザーを含む。
 /// ウィンドウクラス名はバージョン間で安定しており、派生ブラウザー間でも共通なので、これを照合する。
+///
+/// Chromium はウィンドウクラス `Chrome_WidgetWin_1`（プロセス内の子フレームでは
+/// `Chrome_WidgetWin_0`。どちらも同じ扱いにすべき）を使う。Chromium を埋め込んだ Electron アプリも
+/// このクラスを使うため、Electron アプリへの座標クリックも SendInput 経路に回る。根本原因が同じ
+/// （#1623）なので、これは意図どおりである。
+///
+/// 【注意: 実装との差異】「32 文字のバッファー」とあるが、実装のバッファーは 64 要素（u16）。
+/// また `matches!` ではなく `starts_with` で接頭辞を照合している。
 ///
 /// 処理は軽く、`GetClassNameW` でクラス名を 32 文字のバッファーに
 /// 一度だけ読み取り、`matches!` で既知の接頭辞と照合するだけ。
@@ -402,6 +474,14 @@ pub fn is_chromium_target_window(hwnd: u64) -> bool {
 /// Keep this separate from [`is_chromium_target_window`]: embedded WebView2
 /// surfaces support some UIA/top-level background routes that direct Chromium
 /// frames do not, so delivery policy needs to distinguish the two shapes.
+///
+/// `hwnd` 自身のトップレベルクラスがフレームワーク固有（例: Tauri のホスト）でも、
+/// Chromium/WebView2 のレンダラーを子に持つなら真を返す。[`is_chromium_target_window`] とは
+/// 分けておくこと。埋め込み WebView2 は、Chromium の直接のフレームでは使えない UIA/トップレベル経由の
+/// バックグラウンド経路の一部に対応するため、配送方針で 2 つの形を区別する必要がある。
+///
+/// 【補足】EnumChildWindows で全子孫を列挙し、Chromium 系クラス名が見つかった時点で FALSE を返して列挙を打ち切る。
+/// 結果は LPARAM 経由で渡した `Scan` 構造体に書き込む（C コールバックに状態を渡す定番の方法）。
 pub fn has_chromium_descendant(hwnd: u64) -> bool {
     use windows::Win32::Foundation::{BOOL, FALSE, LPARAM, TRUE};
     use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW};
@@ -459,6 +539,24 @@ pub fn has_chromium_descendant(hwnd: u64) -> bool {
 /// wrong window. Callers should funnel Chromium coord clicks through the
 /// uia worker (the MCP proxy already prefers the uia pipe over the regular
 /// pipe when both are running).
+///
+/// **画面**座標 `(sx, sy)` に、システム入力キューへの `SendInput` でクリックする。
+/// クリックが `target` に届くよう、一時的にそこへフォーカスを移す。
+///
+/// `post_click_screen` と別にこれが必要な理由: Chromium 系ブラウザーのトップレベルフレーム HWND
+/// （または子孫の Chrome_RenderWidgetHostHWND）へ PostMessage(WM_LBUTTONDOWN) を送っても、DOM の
+/// `onclick` / `mousedown` ハンドラーは発火しない。Chromium の入力スレッド構成は、`SendInput` のキュー
+/// 由来のイベントを要求する。修飾キー状態のホットキー配送を壊したのと同じ制約（#1614/#1618）が、
+/// Chromium コンテンツへの座標クリックにも当てはまる（#1623）。
+///
+/// `SendInput` は合成したマウスイベントを**システム入力キュー**に置き、Chromium の入力フィルターは
+/// それを受け付ける。代償は一時的な前面切り替えと目に見えるカーソルの跳びで、クリック後に元の前面
+/// HWND とカーソル位置を復元して影響を抑える。
+///
+/// UIAccess の制約: UIAccess を持たないプロセスは、ユーザー入力が起点でない場合 `SetForegroundWindow` を
+/// 制限される。`cua-driver-uia` ワーカーはこの制限を外すため UIAccess の整合性で動く。ワーカー以外では
+/// 前面切り替えが黙って失敗し、SendInput が別のウィンドウに届くおそれがある。呼び出し元は Chromium への
+/// 座標クリックを uia ワーカー経由にすべきである（両方動いていれば MCP プロキシはすでに uia パイプを優先する）。
 pub fn send_click_synthesized(
     target: u64,
     sx: i32,
@@ -476,6 +574,15 @@ pub fn send_click_synthesized(
 /// path can carry modifiers — the background UIA-Invoke and PostMessage paths
 /// have no keyboard state to hold them, so a `modifier` passed to a background
 /// pixel/element click is necessarily ignored on those rungs.
+///
+/// [`send_click_synthesized`] と同様だが、クリックの間、指定した修飾キー（cmd/shift/option/ctrl）を
+/// 押し続ける。クリック列の前に SendInput で修飾キーを押し、後で離す。macOS のクリックの `modifier`
+/// 引数に対応する。修飾キーを伴えるのはこの SendInput（前面/デスクトップ範囲）経路だけで、
+/// バックグラウンドの UIA-Invoke や PostMessage 経路には押し続けるキーボード状態がないため、
+/// バックグラウンドのピクセル/要素クリックに渡された `modifier` は必然的に無視される。
+///
+/// 【補足】内部では `send_click_synthesized_mods_impl(..., activate=false)` を呼ぶ。
+/// activate=false は「前面化せず、一時的に最前面（TOPMOST）表示にして座標で届ける」方式。
 pub fn send_click_synthesized_mods(
     target: u64,
     sx: i32,
@@ -491,6 +598,16 @@ pub fn send_click_synthesized_mods(
 /// z-order-assisted path, this activates the target and does not add
 /// `WS_EX_NOACTIVATE`, so retained-mode frameworks such as WPF process the
 /// system-queue pointer event. The caller owns any later foreground restore.
+///
+/// 明示的な前面配送の要求に対する SendInput クリック。従来の重ね順（z-order）補助の経路と違い、
+/// 対象をアクティブにし `WS_EX_NOACTIVATE` も付けないので、WPF のような保持モード（retained-mode）
+/// フレームワークでもシステムキューのポインターイベントが処理される。その後の前面復元は呼び出し元の責任。
+///
+/// 【注意: 実装との差異】最後の一文に反し、実装は `with_confirmed_foreground` を使うため、
+/// 前面の復元はこの関数の中で行われる。
+///
+/// 【補足】処理: 前面化を確認 → 修飾キー押下 → クリックごとに物理入力割り込みと前面維持を確認し、
+/// カーソル移動 + 押下/解放を SendInput → 修飾キー解放（失敗時も必ず実行）。
 pub fn send_click_synthesized_active_mods(
     target: u64,
     sx: i32,
@@ -561,6 +678,12 @@ pub fn send_click_synthesized_active_mods(
     )
 }
 
+// 【補足】`send_click_synthesized_mods` の実装本体。`activate` で 2 方式を切り替える:
+// - activate=true: force_foreground_assisted で本当に前面化し、確認できなければ何も送らずエラー。
+// - activate=false: 前面化はせず、SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE) で一時的に最前面表示にし、
+//   NoActivateGuard でクリックによるアクティブ化を防ぐ。終了後は TOPMOST を戻し、元の前面ウィンドウを
+//   重ね順の先頭に戻し、カーソル位置も復元する。
+// 現在の公開関数からは activate=false でのみ呼ばれる。
 fn send_click_synthesized_mods_impl(
     target: u64,
     sx: i32,
@@ -660,6 +783,7 @@ fn send_click_synthesized_mods_impl(
 
     unsafe {
         // Save previous foreground + cursor position so we can restore.
+        // 後で復元できるよう、元の前面ウィンドウとカーソル位置を保存する。
         let prev_fg = GetForegroundWindow();
         let mut prev_cursor = POINT::default();
         let _ = GetCursorPos(&mut prev_cursor);
@@ -676,6 +800,16 @@ fn send_click_synthesized_mods_impl(
         // foreground still needs *real* focus; only pointer can be z-routed.)
         // Capture whether the target was ALREADY always-on-top so we don't strip
         // that state on restore — only demote below if WE promoted it.
+        // 座標で振り分けられる SendInput のクリックが対象に届くよう、フォーカスを奪わずに
+        // 対象を「見えている」重ね順の先頭に出す。`SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` は
+        // **ロックの影響を受けない**: 前面ロックが最大でも UIAccess のないプロセスから動作し
+        // （ロックに拒否される `SetForegroundWindow` と違う）、WM_ACTIVATE も送らない。さらに
+        // `NoActivateGuard` がクリック自体による対象のアクティブ化を防ぐ。これはポインター入力における
+        // macOS と揃えた「前に出す → 操作 → 戻す」を、UIAccess 不要な唯一の Windows の方法で行うもので、
+        // 初期の GTK 経路が使っていた手法である（キーボードの前面配送には*本当の*フォーカスが要り、
+        // 重ね順で振り分けられるのはポインターだけ）。
+        // 対象が元々「常に手前に表示」だったかを記録し、復元時にその状態を消さないようにする。
+        // 自分が TOPMOST にした場合だけ後で元に戻す。
         let was_topmost = (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
         if activate && !crate::input::force_foreground_assisted(target).0 {
             let actual = GetForegroundWindow();
@@ -709,12 +843,17 @@ fn send_click_synthesized_mods_impl(
         // Move the cursor so the OS hover state matches before the click; the
         // MOUSEEVENTF_MOVE input ensures Chromium's input filter sees a
         // coordinated move event.
+        // クリック前に OS のホバー状態を合わせるためカーソルを動かす。MOUSEEVENTF_MOVE の入力により、
+        // Chromium の入力フィルターにも座標の揃った移動イベントが見える。
         let _ = SetCursorPos(sx, sy);
 
         // Hold modifier keys (ctrl/shift/alt/win) across the click — the macOS
         // `modifier` surface. Pressed via the system input queue so apps that
         // poll GetKeyState (WPF, Chromium) observe the held state, then released
         // after the click loop below.
+        // クリックの間、修飾キー（ctrl/shift/alt/win）を押し続ける（macOS の `modifier` 引数に対応）。
+        // システム入力キュー経由で押すので、GetKeyState を調べるアプリ（WPF、Chromium）にも押下状態が見え、
+        // 下のクリックループの後で離す。
         let (mod_downs, mod_ups) = crate::input::keyboard::modifier_hold_inputs(modifiers);
         let mut sent_ok = true;
         if !mod_downs.is_empty() {
@@ -731,6 +870,8 @@ fn send_click_synthesized_mods_impl(
             // Only the move record carries absolute coordinates. Button-only
             // records act at the current pointer position; adding ABSOLUTE to
             // them can prevent retained-mode controls from seeing the press.
+            // 絶対座標を持つのは移動のレコードだけ。ボタンだけのレコードは現在のポインター位置で作用し、
+            // そこに ABSOLUTE を付けると保持モードのコントロールが押下を認識しないことがある。
             let events = [move_input, down_input, up_input];
             let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
             if sent as usize != events.len() {
@@ -743,11 +884,14 @@ fn send_click_synthesized_mods_impl(
         }
 
         // Release any held modifiers (reverse order) before restoring z-order.
+        // 重ね順を戻す前に、押し続けていた修飾キーを（逆順で）離す。
         if !mod_ups.is_empty() {
             let released = SendInput(&mod_ups, std::mem::size_of::<INPUT>() as i32);
             if released as usize != mod_ups.len() {
                 // A second release attempt is safe and reduces the chance of a
                 // partially inserted chord leaving system modifier state held.
+                // 2 回目の解放を試しても安全で、一部だけ挿入された組み合わせのせいで
+                // システムの修飾キーが押されたまま残る可能性を下げられる。
                 let _ = SendInput(&mod_ups, std::mem::size_of::<INPUT>() as i32);
                 sent_ok = false;
             }
@@ -757,6 +901,9 @@ fn send_click_synthesized_mods_impl(
         // Retained-mode frameworks establish capture/focus on mouse-down and can
         // lose the click if the real cursor is warped away while those queued
         // messages are still being dispatched.
+        // バックグラウンド経路の復元を行う前に、対象プロセスにマウス解放を処理させる。保持モードの
+        // フレームワークはマウス押下でキャプチャやフォーカスを確立するため、キューのメッセージを
+        // まだ処理している間に実カーソルを別の場所へ動かすと、クリックを取りこぼすことがある。
         sleep(Duration::from_millis(if activate { 120 } else { 40 }));
         if !was_topmost && !activate {
             let _ = SetWindowPos(
@@ -795,6 +942,9 @@ fn send_click_synthesized_mods_impl(
         // action is committed. A click may synchronously open a modal, popup,
         // or another application window, so post-action foreground state must
         // not retroactively turn the committed input into a refusal.
+        // SendInput の前に対象が前面であることを確認し、要求したマウスのレコードもすべて受理された。
+        // この時点で操作は確定している。クリックによってモーダル、ポップアップ、別アプリのウィンドウが
+        // 同期的に開くこともあるので、操作後の前面状態を理由に、確定済みの入力をさかのぼって拒否扱いにしてはならない。
     }
 
     Ok(())
@@ -818,6 +968,22 @@ fn send_click_synthesized_mods_impl(
 /// `SetForegroundWindow` swap is rejected from non-UIAccess processes
 /// when foreground-lock is active; route through `qwen-cua-driver-uia.exe`
 /// for reliable operation.
+///
+/// `SendInput` による押下→保持→移動→解放のドラッグ。`drag` ツールの
+/// `delivery_mode:"foreground"` 経路向けで、[`send_click_synthesized`] の相方。
+///
+/// そもそも SendInput のドラッグが必要な理由: PostMessage のドラッグ経路は `WM_LBUTTONDOWN` + 複数の
+/// `WM_MOUSEMOVE` + `WM_LBUTTONUP` を対象 HWND に送る。PostMessage は `GetKeyState(VK_LBUTTON)` が読む
+/// スレッドごとのキーボード状態を更新しないので、ドラッグ処理中にボタンの押下状態を調べるフレームワーク
+/// （WPF の Thumb.IsDragging は GetKeyState を調べる Mouse.LeftButton を使う）にはボタンが押されて見えず、
+/// ドラッグは何も起こさない。SendInput はシステム入力キューを通り GetKeyState も更新するので、
+/// WPF の Slider のつまみが実際にドラッグに追従する。
+///
+/// UIAccess の制約は [`send_click_synthesized`] と同じで、前面ロックが有効なとき UIAccess のないプロセスからの
+/// `SetForegroundWindow` 切り替えは拒否される。安定して動かすには `qwen-cua-driver-uia.exe` 経由にする。
+///
+/// 【補足】処理: 前面化を確認 → 始点へカーソル移動・押下 → `steps` 回、物理入力割り込みと前面維持を確認しつつ
+/// 補間位置へ移動 → 成否にかかわらず必ず解放を送る（ボタン押しっぱなしを防ぐ）。
 pub fn send_drag_synthesized(
     target: u64,
     sx_from: i32,
@@ -934,6 +1100,16 @@ fn wheel_mouse_data(ticks: i32) -> u32 {
 /// Unlike [`send_click_synthesized`] this does NOT do a foreground swap: wheel
 /// delivery follows the cursor, so positioning the cursor is sufficient. The
 /// cursor is restored to its previous position afterward.
+///
+/// 画面座標 `(sx, sy)` で、`SendInput` によりマウスホイールのイベントを 1 回合成する。
+///
+/// OS はホイール入力を前面ウィンドウではなく**カーソルの下**のウィンドウに送るので、先に
+/// `SetCursorPos(sx, sy)` でホイールを目的の対象の上に置く。`ticks` は大きさと向きの両方を表し、
+/// 正なら上（縦）/右（横）、負なら下/左へスクロールする。これは `mouseData = WHEEL_DELTA * ticks` とする
+/// `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` の慣例に合わせている。
+///
+/// [`send_click_synthesized`] と違い前面切り替えはしない。ホイールの配送はカーソルに従うので、
+/// カーソルを置くだけで十分である。終わったらカーソルを元の位置に戻す。
 pub fn send_wheel_synthesized(sx: i32, sy: i32, ticks: i32, horizontal: bool) -> Result<()> {
     super::user_input::checkpoint()?;
     let flag = if horizontal {
@@ -962,6 +1138,7 @@ pub fn send_wheel_synthesized(sx: i32, sy: i32, ticks: i32, horizontal: bool) ->
         let _ = GetCursorPos(&mut prev_cursor);
 
         // Wheel routes to the window under the cursor — place it on the target.
+        // ホイールはカーソル下のウィンドウに届くので、カーソルを対象の上に置く。
         let _ = SetCursorPos(sx, sy);
 
         let events = [wheel_input];
@@ -972,6 +1149,7 @@ pub fn send_wheel_synthesized(sx: i32, sy: i32, ticks: i32, horizontal: bool) ->
         }
 
         // Brief settle, then restore the cursor.
+        // 少し待ってからカーソルを戻す。
         sleep(Duration::from_millis(20));
         let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
     }
@@ -1032,6 +1210,13 @@ pub fn move_cursor_desktop(x: i32, y: i32) -> Result<()> {
 /// Posted `WM_MOUSEMOVE` streams are simply discarded, so background
 /// delivery must refuse with `background_unavailable` instead of reporting
 /// a success that moved nothing.
+///
+/// `WM_NCHITTEST` の結果を、PostMessage のドラッグでは決して動かせない非クライアント領域に分類する。
+/// タイトルバーや枠のドラッグは OS の対話的な移動/サイズ変更モーダルループ
+/// （`WM_NCLBUTTONDOWN` → `DefWindowProc` → `WM_SYSCOMMAND SC_MOVE/SC_SIZE`）が処理し、
+/// これを動かせるのはシステム入力キューからの実際のポインター入力だけである。送られた
+/// `WM_MOUSEMOVE` の列は単に捨てられるので、バックグラウンド配送は何も動かなかったのに成功と報告せず、
+/// `background_unavailable` で拒否しなければならない。
 pub fn classify_nc_move_resize_hit(hit: isize) -> Option<&'static str> {
     // Constant values per winuser.h; kept as literals because the windows
     // crate exposes hit-test codes as u32 while SendMessage returns LRESULT.
@@ -1039,9 +1224,9 @@ pub fn classify_nc_move_resize_hit(hit: isize) -> Option<&'static str> {
     // windows クレートが返すヒットテストのコードは u32 だが、
     // SendMessage の戻り値は LRESULT なので、ここではリテラルのまま使う。
     match hit {
-        2 => Some("caption / title bar"), // HTCAPTION
-        4 => Some("size box"),            // HTGROWBOX / HTSIZE
-        10..=17 => Some("resize border"), // HTLEFT..HTBOTTOMRIGHT
+        2 => Some("caption / title bar"), // HTCAPTION （タイトルバー）
+        4 => Some("size box"),            // HTGROWBOX / HTSIZE （サイズ変更グリップ）
+        10..=17 => Some("resize border"), // HTLEFT..HTBOTTOMRIGHT （左端〜右下隅のサイズ変更用の枠）
         _ => None,
     }
 }
@@ -1052,6 +1237,15 @@ pub fn classify_nc_move_resize_hit(hit: isize) -> Option<&'static str> {
 /// `None`. Uses `SendMessageTimeoutW(SMTO_ABORTIFHUNG)` so a hung target
 /// cannot wedge the daemon; timeouts fail open (`None`) — the posted drag
 /// then proceeds exactly as before this check existed.
+///
+/// ドラッグ対象のトップレベルウィンドウに画面座標で `WM_NCHITTEST` を行う。点がタイトルバーや
+/// サイズ変更の枠（PostMessage のドラッグでは動かせない領域）にあれば、人が読める領域名を返し、
+/// そうでなければ `None`。`SendMessageTimeoutW(SMTO_ABORTIFHUNG)` を使うので、応答しない対象が
+/// デーモンを固まらせることはない。タイムアウト時は許可側に倒し（`None`）、PostMessage のドラッグは
+/// このチェックが無かったときと同じように進む。
+///
+/// 【補足】呼び出し元: tools/impl_.rs の drag ツールが、背面ドラッグの前にこれで判定し、
+/// 該当すれば `background_unavailable` を返す。
 pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'static str> {
     use windows::Win32::UI::WindowsAndMessaging::{
         SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_NCHITTEST,
@@ -1086,11 +1280,13 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
         )
     };
     if ok.0 == 0 {
-        return None; // timed out / hung target: fail open, post as before
+        return None; // timed out / hung target: fail open, post as before （タイムアウト/応答なしの対象: 許可側に倒し、従来どおり送る）
     }
     classify_nc_move_resize_hit(result as isize)
 }
 
+// 【補足】テスト: ヒットテスト値の分類が、タイトルバー・サイズ変更グリップ・枠だけを「背面ドラッグ不可」とし、
+// クライアント領域（HTCLIENT）やシステムメニュー、サイズ変更不可の縁などは対象外にすることを確認する。
 #[cfg(test)]
 mod nc_hit_tests {
     use super::classify_nc_move_resize_hit;
@@ -1098,25 +1294,27 @@ mod nc_hit_tests {
     #[test]
     fn caption_and_borders_refuse_posted_drags_client_area_does_not() {
         assert_eq!(
-            classify_nc_move_resize_hit(2), // HTCAPTION
+            classify_nc_move_resize_hit(2), // HTCAPTION （タイトルバー）
             Some("caption / title bar")
         );
-        assert_eq!(classify_nc_move_resize_hit(4), Some("size box")); // HTGROWBOX
+        assert_eq!(classify_nc_move_resize_hit(4), Some("size box")); // HTGROWBOX （サイズ変更グリップ）
         for border in 10..=17 {
-            // HTLEFT..HTBOTTOMRIGHT
+            // HTLEFT..HTBOTTOMRIGHT （左端〜右下隅の枠）
             assert_eq!(classify_nc_move_resize_hit(border), Some("resize border"));
         }
-        assert_eq!(classify_nc_move_resize_hit(1), None); // HTCLIENT
-        assert_eq!(classify_nc_move_resize_hit(0), None); // HTNOWHERE
+        assert_eq!(classify_nc_move_resize_hit(1), None); // HTCLIENT （クライアント領域）
+        assert_eq!(classify_nc_move_resize_hit(0), None); // HTNOWHERE （どこにも該当しない）
         assert_eq!(classify_nc_move_resize_hit(3), None); // HTSYSMENU (click, not drag-move)
                                                           // HTSYSMENU はクリックの対象。
                                                           // ドラッグによる移動の対象外。
-        assert_eq!(classify_nc_move_resize_hit(-1), None); // HTERROR
+        assert_eq!(classify_nc_move_resize_hit(-1), None); // HTERROR （エラー）
         assert_eq!(classify_nc_move_resize_hit(18), None); // HTBORDER (non-resizable edge)
                                                            // HTBORDER はサイズを変更できない縁。
     }
 }
 
+// 【補足】テスト: (1) 背面ダブルクリックで 2 回目の押下が WM_LBUTTONDBLCLK になること（CS_DBLCLKS 非対応なら常に DOWN）、
+// (2) ホイールの mouseData が ticks × 120 を u32 にビット変換した値になること（負数は 2 の補数表現）を検証する。
 #[cfg(test)]
 mod wheel_tests {
     use super::{posted_press_message, wheel_mouse_data, WHEEL_DELTA};

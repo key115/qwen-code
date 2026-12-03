@@ -10,6 +10,15 @@ import { HooksConfigSource, HookType } from '@qwen-code/qwen-code-core';
 import { HandlerListBody } from './HandlerListBody.js';
 import type { HookConfigDisplayInfo } from './types.js';
 
+// 【補足】このファイルの役割:
+// /hooks 管理ダイアログで、あるイベント・マッチャーに登録されたフック（ハンドラー）の一覧を
+// 表示する HandlerListBody.tsx のテスト。フックの種類（command / http / function / prompt）ごとに
+// 行ラベルに何を表示するか（名前を優先し、無ければ URL・ID・プロンプト本文へフォールバック）、
+// 設定元（ソース）列の表示、番号付きの行・選択中の行の矢印・フッターのヒントを検証する。
+// フック（hook）は、ツール実行前後などのイベントで外部コマンドや HTTP 呼び出しを走らせる仕組み。
+
+// 【補足】i18n の t() はキーをそのまま返すモックにして、英語の文言キーで検証できるようにする。
+// 端末サイズと配色テーマも固定値にして、描画結果を環境に依存させない。
 vi.mock('../../../i18n/index.js', () => ({
   t: vi.fn((key: string) => key),
 }));
@@ -24,6 +33,10 @@ vi.mock('../../semantic-colors.js', () => ({
   },
 }));
 
+// 【補足】以下 4 つはフック種類ごとの表示用設定（HookConfigDisplayInfo）を作るファクトリー。
+// いずれもユーザー設定（User Settings）由来の有効なフックとして作る。
+// `...(cond ? { name } : {})` は「name が指定されたときだけプロパティを足す」スプレッド構文の定番パターン。
+// `Partial<...>` は全プロパティを省略可能にする TypeScript の型ユーティリティ。
 function commandConfig(
   command = '/cmd.sh',
   async = false,
@@ -88,6 +101,11 @@ describe('HandlerListBody', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】行ラベル（describeHook の結果）のテスト群。種類ごとの表示優先順位は
+  // - command: コマンドパス（非同期なら種類欄が [command async]）
+  // - http: name → URL
+  // - function: name → id → 'function-hook'（プレースホルダー）
+  // - prompt: name → プロンプト本文（50 文字を超えたら '...' で切り詰め）
   describe('describeHook (rendered as the row label)', () => {
     it('renders the command path for command hooks', () => {
       const { lastFrame } = render(
@@ -214,6 +232,8 @@ describe('HandlerListBody', () => {
     });
   });
 
+  // 【補足】設定元（ソース）列のテスト群。拡張機能由来なら「Extensions」に拡張名を添え、
+  // セッション限定のフックは長いラベル「Session (temporary)」を使うことを確認する。
   describe('source column', () => {
     it('appends the extension name for Extensions-source configs', () => {
       const config: HookConfigDisplayInfo = {
@@ -248,6 +268,8 @@ describe('HandlerListBody', () => {
     });
   });
 
+  // 【補足】行に「1.」「2.」の番号が付き、見出しとフッターの操作ヒントが出ること、
+  // そして selectedIndex=1 の行（/second.sh）にだけ選択矢印 ❯ が付くことを確認する。
   it('renders numbered rows and footer hint, places arrow on selected', () => {
     const configs = [commandConfig('/first.sh'), commandConfig('/second.sh')];
     const { lastFrame } = render(

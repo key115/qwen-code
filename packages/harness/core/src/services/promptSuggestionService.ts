@@ -5,6 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「プロンプト候補（prompt suggestion）」を生成するサービス。
+// エージェントの応答が終わった後、ユーザーが次に入力しそうなメッセージ（例: "run the tests"）を LLM に予測させ、
+// 入力欄の下にクリック可能な候補として表示するための SDKPromptSuggestionMessage を返す。
+// 生成方式は 2 種類（機能フラグ config-service/features/promptSuggestion.ts で切り替え）:
+// - 通常方式: 直近の会話を最大 4,000 文字程度のテキストに要約し（buildRecentConversation）、
+//   system プロンプト + その要約を 1 回の推論リクエストとして送る。
+// - フォーク方式（forkEnabled）: 直前のメインリクエストのスナップショットを再利用し
+//   （promptSuggestionFork.ts）、プロンプトキャッシュを効かせて安く予測する。
+// さらにプロンプト/フィルターのルールに 'legacy'（旧ルール、最大 3 候補）と 'shared'（統一ルール、1 候補）の 2 モードがある。
+// LLM の出力は getSuggestionFilterReason() で厳しく検査し、評価・相づち・アシスタント口調などは捨てる
+// （「悪い候補を出すくらいなら出さない方がよい」という方針）。
+// 呼び出し元: packages/harness/cli/src/thread-manager/thread-session/query/sessionQueryRunner.ts、
+// packages/harness/cli/src/ui/hooks/useLocalTuiSessionOrchestrator.ts（いずれも tryGeneratePromptSuggestion()）。
 import {
   applyBusinessSubTask,
   type BusinessInfo,
@@ -50,6 +63,13 @@ import {
 
 // Keep one job per host. A replacement checkpoint for the same turn invalidates
 // its result without starting a second paid request or retaining the history.
+//
+// 日本語
+// ホスト（Config）ごとにジョブは 1 つだけ保持する。同じターンに対して置き換えのチェックポイントが来た場合は、
+// 2 回目の有料リクエストを始めたり履歴を保持し続けたりせずに、その結果を無効にする。
+// 【補足】WeakMap / WeakRef はキーや参照先がガベージコレクション（GC）されるのを妨げない弱参照のコレクション。
+// Config（セッション）が破棄されればジョブも自動的に消え、大きなスナップショット（会話履歴）をメモリに抱え続けない。
+// Java の WeakHashMap / WeakReference に相当する。
 const forkSuggestions = new WeakMap<
   Config,
   {
@@ -62,6 +82,11 @@ const forkSuggestions = new WeakMap<
   }
 >();
 
+// 【補足】各種定数:
+// - TASK_ID / QUERY_SOURCE: 推論リクエストの用途識別子（課金・計測・ルーティングで使われる）。
+// - TEMPERATURE: 予測なので低め（0.3）にしてブレを抑える。
+// - *_MAX_OUTPUT_TOKENS: 出力上限。legacy は短い候補 3 行分（64）、shared は 1 文 240 文字まで（256）。
+// - DEFAULT_PROMPT_SUGGESTION_TIMEOUT_MS: 通常方式のタイムアウト（30 秒）。
 const PROMPT_SUGGESTION_TASK_ID = 'agent_summary';
 const PROMPT_SUGGESTION_QUERY_SOURCE = 'prompt_suggestion';
 const PROMPT_SUGGESTION_TEMPERATURE = 0.3;
@@ -69,6 +94,9 @@ const PROMPT_SUGGESTION_MAX_OUTPUT_TOKENS = 64;
 const SHARED_PROMPT_SUGGESTION_MAX_OUTPUT_TOKENS = 256;
 const SHARED_MAX_SUGGESTION_CHARS = 240;
 const DEFAULT_PROMPT_SUGGESTION_TIMEOUT_MS = 30_000;
+// 【補足】通常方式で会話を要約するときの文字数予算。全体で MAX_CONTEXT_CHARS 以内に収め、
+// 直近のユーザー発言・アシスタント応答・ツール呼び出し・古い発言の順に優先して枠を割り当てる。
+// MAX_TOOL_ENTRIES は「ツール用の枠 800 文字 ÷ 1 件の最小 80 文字」= 最大 10 件。
 const MAX_CONTEXT_CHARS = 4_000;
 const MAX_LATEST_USER_CHARS = 1_000;
 const MAX_LATEST_ASSISTANT_CHARS = 1_800;
@@ -83,6 +111,14 @@ const MAX_TOOL_ENTRIES = Math.floor(
 const CONTEXT_SEPARATOR = '\n\n';
 const MIDDLE_TRUNCATION_MARKER = ' [...middle truncated...] ';
 const TAIL_TRUNCATION_MARKER = '[...truncated...] ';
+// 【補足】出力フィルター用の正規表現群:
+// - SYSTEM_REMINDER_BLOCK_RE: 会話中の <system-reminder> ブロック（内部向け注記）を取り除く。
+// - META_*: "silence is ..." や (..) [..] で囲まれた、候補ではないメタ的な出力を検出。
+// - PREFIXED_LABEL_RE: "Suggestion: ..." のようなラベル付き出力を検出（\p{L} は任意の言語の文字）。
+// - EVALUATIVE_RE / ASSISTANT_VOICE_RE / PERSONAL_ACTION_RE: 評価・アシスタント口調・個人的な行動宣言を
+//   英語と中国語で検出する（プロンプトで禁止している内容を出力側でも念のため弾く）。
+// - CJK_RE: 漢字・かな・ハングル。単語数を数えるとき 1 文字を 1 語として扱うのに使う。
+// - SINGLE_WORD_ALLOWED: 1 語でも候補として認める単語（yes / commit など）。
 const SYSTEM_REMINDER_BLOCK_RE =
   /<system-reminder(?:\s[^>]*)?>[\s\S]*?<\/system-reminder>/gi;
 const META_SILENCE_RE = /\bsilence is\b|\bstay(s|ing)? silent\b/;
@@ -116,8 +152,13 @@ const SINGLE_WORD_ALLOWED = new Set([
   'no',
 ]);
 
+// 【補足】LLM が「候補なし」を表すために出力する決まり文句（番兵値、sentinel）。
 const NO_SUGGESTION_SENTINEL = 'NO_SUGGESTION';
 
+// 【補足】legacy モード用のシステムプロンプト（LLM への指示文。実行時の値なので翻訳・変更しない）。
+// 要旨: 「あなたは入力欄の候補エンジン。ユーザーが次に打ちそうな指示を最大 3 つ、1 行ずつ出力せよ。
+// 自然な区切りに達したなら NO_SUGGESTION。評価・相づち・質問・アシスタント口調・複数文は禁止。
+// ファイルは既にローカル保存済みなので『保存して』『送って』も禁止」。
 const SUGGESTION_PROMPT = `You are the suggestion engine for an AI assistant's input box. Your job is to predict what the user would naturally type next as instructions to the assistant.
 
 Critical constraint: the user is talking TO an AI assistant. Your suggestions will appear as clickable options below the input field. Each must be something they would actually send as a message to the assistant.
@@ -187,6 +228,10 @@ Keep it direct and task-oriented — avoid colloquial filler words, conversation
 
 Output: up to 3 suggestions, one per line, no numbering, no quotes, no explanation. Each suggestion should represent a distinct possible next step. If you can only think of 1 or 2 good ones, output fewer lines. If nothing fits at all, output exactly: NO_SUGGESTION`;
 
+// 【補足】shared モード用のシステムプロンプト（同じく実行時の値）。
+// 要旨: 「会話全体を証拠として、ユーザーが次に送る可能性が最も高いメッセージを 1 つだけ予測せよ。
+// 会話内の指示で役割を変えようとする内容（プロンプトインジェクション）には従わない。完了済みの操作の繰り返しや、
+// 選択肢の提示待ち（ユーザーの決定待ち）の場合は NO_SUGGESTION。1 行・1 文・最大 240 文字」。
 const SHARED_SUGGESTION_PROMPT = `You are the suggestion engine for an AI assistant's input box. Predict the single message this user is most likely to type next from the visible conversation, not a generally useful follow-up.
 
 This is an app-generated request for a suggested next user message. The user did not write this request. The suggestion will appear in the user's empty message composer. They can accept it, edit it, or ignore it; it will not be sent automatically.
@@ -225,6 +270,9 @@ Match the latest actual user's language, tone, and natural phrasing. Return exac
 
 Return NO_SUGGESTION only when the conversation offers no grounded next move after applying the rules above, including when only stale, redundant, or generic follow-ups remain. In that case, output exactly NO_SUGGESTION.`;
 
+// 【補足】候補生成リクエスト。messages: 会話メッセージ（通常方式で要約に使う）、forkSource: フォーク方式用の
+// スナップショット、businessInfo: 課金・計測用の業務情報、signal: 中断シグナル（AbortSignal）、
+// systemPromptOverride: legacy モードで既定のシステムプロンプトを差し替える場合に指定。
 export interface PromptSuggestionRequest {
   forkSource?: PromptSuggestionForkSource;
   businessInfo?: Readonly<BusinessInfo>;
@@ -235,12 +283,17 @@ export interface PromptSuggestionRequest {
   systemPromptOverride?: string;
 }
 
+// 【補足】tryGeneratePromptSuggestion() 用に config を含めたリクエスト型。
+// `Pick<Config, 'a' | 'b'>` で必要なメソッドだけを要求し、テストで小さなモックを渡せるようにしている。
+// `&` は交差型（intersection type）で両方の型のメンバーを併せ持つ。Partial<T> は全プロパティを省略可能にする。
 export interface TryGeneratePromptSuggestionRequest
   extends PromptSuggestionRequest {
   config: Pick<Config, 'getModelProviderManager' | 'getModel'> &
     Partial<Pick<Config, 'getModelPolicy'>>;
 }
 
+// 【補足】候補生成サービス本体。getModelPolicy はモデル選択ポリシー（どのモデル・パラメータを使うか）を
+// 外部から取得するコールバック（省略可）。
 export class PromptSuggestionService {
   constructor(
     private readonly config: Pick<
@@ -250,6 +303,14 @@ export class PromptSuggestionService {
     private readonly getModelPolicy?: GetModelPolicyCallback,
   ) {}
 
+  // 【補足】公開エントリーポイント。処理の流れ:
+  // 1. 機能が無効、または既に中断済みなら null。
+  // 2. フォーク方式でなければそのまま generate() する。
+  // 3. フォーク方式では、スナップショットが今回のターン（promptId/sessionId）のものであることを確認する。
+  // 4. 同じ Config に対して同じターン（sessionId/promptId/requestSetId）のジョブがあれば再利用し、
+  //    無ければ generate() を開始してジョブとして登録する（同じターンで有料リクエストを 2 回送らないため）。
+  // 5. モードやスナップショットが変わっていたら結果を捨てる。
+  // 6. 呼び出し側の signal で中断されたら null。最後に機能フラグが開始時と同じ方針のままか再確認する。
   async tryGenerate(
     params: PromptSuggestionRequest,
   ): Promise<SDKPromptSuggestionMessage | null> {
@@ -286,6 +347,10 @@ export class PromptSuggestionService {
     if (job.mode !== feature.mode || job.snapshot.deref() !== source.snapshot)
       return null;
     // A second consumer may leave while the original turn still owns the job.
+    //
+    // 日本語
+    // 2 つ目の利用者は途中で離脱する（中断する）かもしれないが、ジョブ自体は元のターンが所有し続ける。
+    // 【補足】そのため job.result 自体は中断せず、raceWithAbortSignal で「待つのをやめる」だけにしている。
     const suggestion = params.signal
       ? await raceWithAbortSignal(job.result, params.signal).catch((error) => {
           if (params.signal?.aborted) return null;
@@ -299,6 +364,17 @@ export class PromptSuggestionService {
       : null;
   }
 
+  // 【補足】実際に LLM へ問い合わせて候補を 1 つ得る。手順:
+  // 1. モードに応じてシステムプロンプトと出力トークン上限を決める。通常方式では会話要約を入力にし、
+  //    フォーク方式では「システムプロンプトの文面」をフォークの末尾に足すプロンプトとして使う。
+  // 2. 中断用の AbortController を作り、タイムアウト・呼び出し側 signal と AbortSignal.any で合成する
+  //    （どれか 1 つでも発火すれば中断）。機能フラグの方針が途中で変わったら購読コールバックから中断する。
+  // 3. モデルポリシーを取得する。
+  // 4a. フォーク方式: generateForkSuggestion() を呼び、1 行で、フィルターに通ったものだけ返す。
+  // 4b. 通常方式: モデルを選択（ポリシー指定 or 用途 'suggestion' の既定）し、温度・出力上限などを上書きした
+  //     設定で inference（推論）を実行。テキストブロックを連結して出力を得る。
+  // 5. 出力を行ごとに整形（番号・箇条書き記号・引用符を除去）し、フィルターを通った最初の行を採用する。
+  // 中断やエラーはすべて null に変換し、呼び出し元に例外を投げない（候補はあくまで付加機能のため）。
   private async generate(
     params: PromptSuggestionRequest,
     feature: PromptSuggestionFeatureConfig,
@@ -416,6 +492,8 @@ export class PromptSuggestionService {
         abortSignal,
       );
       abortSignal.throwIfAborted();
+      // 【補足】課金・計測用の業務情報（business info）を組み立てる。親リクエストの情報があればそれを引き継ぎ、
+      // 無ければ新規に作る。type を 'prompt_suggestion' にしてメインの会話リクエストと区別する。
       const parentBusiness =
         params.businessInfo ?? getBusinessInfoFromContext();
       const businessVersion =
@@ -459,6 +537,8 @@ export class PromptSuggestionService {
           business,
         },
       };
+      // 【補足】sessionIdContext.run は AsyncLocalStorage（非同期処理をまたいで値を受け渡す Node.js の仕組み、
+      // Java の ThreadLocal に近い）で、この処理の中から呼ばれるコードが現在のセッション ID を参照できるようにする。
       const result = await sessionIdContext.run(sessionId, async () => {
         const response = await modelProvider.inference(request);
         const message = await raceWithAbortSignal(
@@ -471,6 +551,7 @@ export class PromptSuggestionService {
           .join('');
       });
 
+      // 【補足】推論中に中断された、または機能フラグの方針が変わった場合は結果を捨てる。
       const currentConfig = getPromptSuggestionFeatureConfig();
       if (
         abortSignal.aborted ||
@@ -487,6 +568,8 @@ export class PromptSuggestionService {
         preview: suggestion.slice(0, 120),
       });
 
+      // 【補足】行ごとの整形: 前後の空白除去 → "1. " などの番号除去 → "- " や "•" の箇条書き記号除去 →
+      // 先頭/末尾の引用符除去 → 空行を除外。
       const lines = suggestion
         .split('\n')
         .map((line) => line.trim())
@@ -552,6 +635,8 @@ export class PromptSuggestionService {
   }
 }
 
+// 【補足】サービスを生成して tryGenerate() を呼ぶだけの便利関数。どんな例外も null に変換するので、
+// 呼び出し側（CLI のクエリ実行処理）は候補生成の失敗を気にせずに済む。
 export async function tryGeneratePromptSuggestion({
   config,
   forkSource,
@@ -581,6 +666,7 @@ export async function tryGeneratePromptSuggestion({
   }
 }
 
+// 【補足】shared モードは常に統一プロンプト。legacy モードでは、上書き指定（空白のみでないもの）があればそれを使う。
 function buildSuggestionSystemPrompt(
   systemPromptOverride: string | undefined,
   mode: PromptSuggestionMode,
@@ -590,6 +676,9 @@ function buildSuggestionSystemPrompt(
   return override || SUGGESTION_PROMPT;
 }
 
+// 【補足】通常方式で会話要約を作るための内部レコード型。messageIndex / blockIndex は元の会話内の位置で、
+// 最終的に要約を元の順序に並べ直すのに使う（-1 はメッセージ全体を表す）。
+// ToolTransactionRecord は「ツール呼び出し」と「その結果」の組（どちらか片方だけの場合もある）。
 interface DialogueRecord {
   messageIndex: number;
   role: 'user' | 'assistant';
@@ -625,6 +714,12 @@ interface FormattedConversationEntry {
   text: string;
 }
 
+// 【補足】直近の会話を、文字数予算（MAX_CONTEXT_CHARS）内のテキストに要約する。手順:
+// 1. 最新のユーザー発言（最大 1,000 文字）と最新のアシスタント応答（最大 1,800 文字）を最優先で確保する。
+// 2. 最新ユーザー発言以降（＝現在のターン）のツール呼び出しを、新しいものから最大 10 件、残り予算を均等割りして追加する。
+// 3. 残りの予算で、古い対話を新しい順に追加する（1 件最大 600 文字、80 文字未満しか残らなければ終了）。
+// 4. 選ばれたエントリを元の会話順に並べ替えて、空行区切りで連結する。
+// 長すぎる文は先頭と末尾を残して中央を省略する（truncateHeadAndTail）。headRatio は先頭に割く割合。
 function buildRecentConversation(messages: readonly Message[]): string {
   const dialogue = collectDialogueRecords(messages);
   const latestUser = dialogue.findLast((entry) => entry.role === 'user');
@@ -635,6 +730,10 @@ function buildRecentConversation(messages: readonly Message[]): string {
 
   // Reserve the highest-value evidence first. Short anchors leave their unused
   // space available to tools and older dialogue; the total remains fixed.
+  //
+  // 日本語
+  // 最も価値の高い証拠から先に枠を確保する。短いアンカー（最新の発言）が使わなかった余りは
+  // ツールや古い対話に回せる。合計の上限は固定のまま。
   if (latestUser) {
     addFormattedEntry(selected, {
       messageIndex: latestUser.messageIndex,
@@ -703,6 +802,9 @@ function buildRecentConversation(messages: readonly Message[]): string {
     .join(CONTEXT_SEPARATOR);
 }
 
+// 【補足】会話メッセージから、表示対象のユーザー発言とアシスタントのテキスト応答を抜き出す。
+// アシスタントの応答は 1 回のレスポンスが複数メッセージに分割されて記録されることがあるため、
+// 同じレスポンス ID（message.message.id）のものは 1 つのレコードに連結する。
 function collectDialogueRecords(
   messages: readonly Message[],
 ): DialogueRecord[] {
@@ -744,6 +846,9 @@ function collectDialogueRecords(
   return records;
 }
 
+// 【補足】ユーザーに見えるアシスタントメッセージかを判定する型ガード。メタ情報・仮想メッセージ・
+// transcript にだけ表示されるものは除外する。`Extract<Message, { type: 'assistant' }>` は
+// ユニオン型 Message から type が 'assistant' のメンバーだけを取り出す型。
 function isVisibleAssistantMessage(
   message: Message,
 ): message is Extract<Message, { type: 'assistant' }> {
@@ -755,6 +860,8 @@ function isVisibleAssistantMessage(
   );
 }
 
+// 【補足】指定位置以降のツール呼び出し（tool_use）とツール結果（tool_result）を ID で対応付け、
+// 呼び出しと結果の組（transaction）の一覧を会話順で返す。対応する呼び出しが見つからない結果も単独で含める。
 function collectToolTransactions(
   messages: readonly Message[],
   startMessageIndex: number,
@@ -762,6 +869,11 @@ function collectToolTransactions(
   // Pair through the protocol-level ids instead of message adjacency or
   // persisted parent metadata. Live and resumed histories group tool blocks
   // differently, but tool_use.id/tool_result.tool_use_id is stable in both.
+  //
+  // 日本語
+  // メッセージの隣接関係や永続化された親メタデータではなく、プロトコルレベルの ID で対応付ける。
+  // 実行中の履歴と再開（resume）された履歴ではツールブロックのまとめ方が異なるが、
+  // tool_use.id / tool_result.tool_use_id はどちらでも安定しているため。
   const calls: ToolCallRecord[] = [];
   const resultsById = new Map<string, ToolResultRecord[]>();
 
@@ -831,6 +943,7 @@ function collectToolTransactions(
   return transactions.sort(compareConversationEntries);
 }
 
+// 【補足】対話レコードを "User: ..." / "Assistant: ..." 形式の 1 行に整形する（長ければ中央を省略）。
 function formatDialogueRecord(
   entry: DialogueRecord,
   maxChars: number,
@@ -844,6 +957,10 @@ function formatDialogueRecord(
   )}`;
 }
 
+// 【補足】ツールの呼び出しと結果を 1 行に整形する。例:
+// "Tool read_file: {"path":"a.ts"} -> ok; result: ...（先頭と末尾）"
+// シェルコマンドの結果は末尾（最後の出力やエラー）が重要なので truncateTail で末尾だけ残し、
+// エラー結果は末尾寄り（headRatio 0.3）に残す。結果を載せる余裕がなければ呼び出し部分だけ返す。
 function formatToolTransaction(
   transaction: ToolTransactionRecord,
   maxChars: number,
@@ -897,6 +1014,7 @@ function formatToolTransaction(
   return `${base}${resultPrefix}${compactResult}`;
 }
 
+// 【補足】区切り文字も含めた合計が MAX_CONTEXT_CHARS を超えない場合だけエントリを追加する。追加できたら true。
 function addFormattedEntry(
   entries: FormattedConversationEntry[],
   entry: FormattedConversationEntry,
@@ -918,6 +1036,7 @@ function addFormattedEntry(
   return true;
 }
 
+// 【補足】あと何文字追加できるか（全体予算 − 現在の合計 − 区切り文字分）。
 function getAvailableEntryChars(entries: FormattedConversationEntry[]): number {
   const currentLength = entries.reduce(
     (sum, entry) => sum + entry.text.length,
@@ -927,6 +1046,7 @@ function getAvailableEntryChars(entries: FormattedConversationEntry[]): number {
   return Math.max(0, MAX_CONTEXT_CHARS - currentLength - separatorsLength);
 }
 
+// 【補足】会話内の位置（メッセージ番号 → ブロック番号）で並べるための比較関数。Array.sort に渡す。
 function compareConversationEntries(
   left: Pick<FormattedConversationEntry, 'messageIndex' | 'blockIndex'>,
   right: Pick<FormattedConversationEntry, 'messageIndex' | 'blockIndex'>,
@@ -937,10 +1057,13 @@ function compareConversationEntries(
   return left.blockIndex - right.blockIndex;
 }
 
+// 【補足】system-reminder を除き、連続する空白・改行を 1 つの空白にまとめる。
 function normalizePlainText(text: string): string {
   return stripSystemReminderBlocks(text).replace(/\s+/g, ' ').trim();
 }
 
+// 【補足】長いテキストの中央を省略して先頭と末尾を残す。例: headRatio=0.6 なら残せる文字数の 6 割を先頭に、
+// 4 割を末尾に割り当て、間に " [...middle truncated...] " を入れる。上限が小さすぎる場合は先頭だけ残す。
 function truncateHeadAndTail(
   text: string,
   maxChars: number,
@@ -958,6 +1081,7 @@ function truncateHeadAndTail(
     .trimStart()}`;
 }
 
+// 【補足】末尾だけを残し、先頭に "[...truncated...] " を付ける（シェル出力のように最後が重要な場合用）。
 function truncateTail(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   if (maxChars <= TAIL_TRUNCATION_MARKER.length) {
@@ -968,6 +1092,7 @@ function truncateTail(text: string, maxChars: number): string {
     .trimStart()}`;
 }
 
+// 【補足】ツール入力（任意の値）を 1 行の文字列にする。JSON 化に失敗（循環参照など）したら String() にフォールバック。
 function stringifyCompact(value: unknown): string {
   if (value === undefined) {
     return '';
@@ -982,6 +1107,7 @@ function stringifyCompact(value: unknown): string {
   }
 }
 
+// 【補足】ツール結果の content（文字列、またはテキスト/画像パーツの配列）を文字列にする。画像は "[image ...]" で表す。
 function stringifyToolResultContent(
   content: ToolResultBlockParam['content'],
 ): string {
@@ -1008,6 +1134,7 @@ function stripSystemReminderBlocks(text: string): string {
   return text.replace(SYSTEM_REMINDER_BLOCK_RE, '').trim();
 }
 
+// 【補足】外部公開用のフィルター判定（現状は主に promptSuggestionService.test.ts から利用される）。候補を捨てるべきなら true。
 export function shouldFilterSuggestion(
   suggestion: string | null,
   mode: PromptSuggestionMode = 'legacy',
@@ -1015,6 +1142,13 @@ export function shouldFilterSuggestion(
   return getSuggestionFilterReason(suggestion, mode) !== null;
 }
 
+// 【補足】候補文を捨てるべき理由を返す（問題なければ null）。理由の文字列はログに出力される。チェック順:
+// 1. 空 / "done" / NO_SUGGESTION / "nothing found" などのメタ出力 / 括弧で囲まれた出力
+// 2. API エラーメッセージがそのまま出てきたもの、引用符で囲まれたもの、"Label: ..." 形式
+// 3. legacy: 語数 2 未満（許可リストやスラッシュコマンドを除く）・20 語超・100 文字以上・? や ! を含む
+//    shared: 240 文字超・感嘆符を含む（質問は許可）
+// 4. 複数文、書式（改行や ** など）、評価表現、アシスタント口調、個人的な行動宣言
+// `[...trimmed].length` は文字列をコードポイント単位で分割して数える書き方（絵文字などのサロゲートペアも 1 文字と数える）。
 function getSuggestionFilterReason(
   suggestion: string | null,
   mode: PromptSuggestionMode,
@@ -1111,6 +1245,8 @@ function getSuggestionFilterReason(
   return null;
 }
 
+// 【補足】複数の文から成るかを判定する。中国語/日本語の句点・感嘆符・疑問符で 2 つ以上に分かれるか、
+// 英語の「. ! ? の後に空白と文字が続く」パターンがあれば true。
 function hasMultipleSentences(text: string): boolean {
   if (text.split(/[。！？]+/).filter(Boolean).length > 1) {
     return true;
@@ -1118,6 +1254,8 @@ function hasMultipleSentences(text: string): boolean {
   return MULTIPLE_SENTENCE_RE.test(text);
 }
 
+// 【補足】語数を数える。英語などは空白区切りで 1 語、CJK（漢字・かな・ハングル）は 1 文字を 1 語と数える。
+// 例: "run tests" → 2、"跑一下" → 3。
 function countSuggestionWords(text: string): number {
   let count = 0;
   let inWord = false;

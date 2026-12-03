@@ -42,13 +42,24 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: Runtime Broker の JDBC リポジトリ群を本物の MySQL に対して検証する結合テスト（IT）。
+// Runtime Broker は、エージェントのツールを実行する実行環境（runtime）を確保・割り当てる部品で、
+// その状態（binding = スコープと runtime の対応、runtime session、tool execution）を MySQL に保存する。
+// 多くのテストは H2 で動く他テストの static な verify*() メソッド（RuntimeBrokerHttpControllerTest、
+// JdbcRepositoryContract、RuntimeMaintenanceRecoveryTest など）を MySQL 上で再実行する形になっている。
+// それに加えて、行ロック・待機・大文字小文字の区別（照合順序 collation）・タイムゾーンなど、
+// H2 では MySQL と挙動が違いうる点をここで直接検証する。
+// 接続先はシステムプロパティ mysql.url / mysql.user / mysql.password で渡す。
 class JdbcRuntimeBrokerMySqlIT {
+    // 【補足】複数のブローカーレプリカ（同じ DB を共有する複数プロセス）をまたいでも、
+    // 外部ファイル履歴の要求が元の runtime に届くことを MySQL で検証する。
     @Test
     void externalFileHistoryReachesTheOriginalRuntimeAcrossBrokerReplicas() throws Exception {
         inIsolatedSchema("broker_file_history_",
                 RuntimeBrokerHttpControllerTest::verifyExternalFileHistoryAcrossBrokerReplicas);
     }
 
+    // 【補足】物理ストレージの別名（alias）を解放するとき、一致する保持者（holder）の分だけが解放されることを検証する。
     @Test
     void physicalAliasesReleaseOnlyTheirMatchingHolder() throws Exception {
         inIsolatedSchema("broker_physical_", JdbcPhysicalStorageReleaseTest::verify);
@@ -88,6 +99,9 @@ class JdbcRuntimeBrokerMySqlIT {
         inIsolatedSchema("broker_candidates_", RuntimeMaintenanceRecoveryTest::verifyRecoveryCandidates);
     }
 
+    // 【補足】MySQL のセッションタイムゾーン（SET time_zone）を変えても、DB 時計の読み取り結果が
+    // 実時刻と一致する（タイムゾーンの影響を受けない）ことを確認する。
+    // databaseNowPrecise() は UNIX_TIMESTAMP()（UTC 基準の epoch 秒）を使うので time_zone に左右されないはず、という検証。
     @Test
     void databaseClockIgnoresSessionTimeZone() throws Exception {
         DataSource dataSource = dataSource();
@@ -104,6 +118,19 @@ class JdbcRuntimeBrokerMySqlIT {
         }
     }
 
+    // 【補足】「クローズフェンス（close fence）」の検証。ハーネスセッションの drain（新規受付を止めて片付ける）要求と、
+    // 遅れて来た binding 作成・セッション受付・ツール実行受付が、同じ配置ロック（placement lock）を取り合うことを確認する。
+    // 手順:
+    //   1. binding を READY にし、既存のセッションと実行（existing）を受付済みにしておく
+    //   2. 別接続 lock で lockPlacementDomain() を取り、トランザクションを開いたまま保持する
+    //   3. drain 要求・findOrCreate・admitSession・admitExecution の 4 つを別スレッドで同時に開始する
+    //   4. 4 つとも 100ms 以内に終わらない（= ロック待ちでブロックされている）ことを確認する
+    //   5. ロック保持中に ma_session_head へ DRAINING 行を入れてからコミットしてロックを解放する
+    //   6. drain 要求は成功し、他の 3 つは runtime_admission_closed（受付終了）で拒否されることを確認する
+    //   7. 新しいリポジトリインスタンスから見ても drain 状態が永続化されており、新規の受付は拒否、
+    //      既に受付済みの実行（receipt）の再受付は冪等に成功することを確認する
+    // ハーネス ID の大文字小文字（"harness" と "Harness"）は別物として扱われることも確認している。
+    // try-with-resources に ExecutorService を入れられるのは Java 19 以降（close() で終了を待つ）。
     @Test
     void closeFenceSharesPlacementLockWithLateBindingSessionAndExecutionAdmission() throws Exception {
         DataSource source = dataSource();
@@ -167,6 +194,11 @@ class JdbcRuntimeBrokerMySqlIT {
                 .stream().map(RuntimeBindingRecord::getBindingId).toList());
     }
 
+    // 【補足】テナント A の配置ロックを持ったまま「A に drain があるか」を調べても（行が無い = absent）、
+    // テナント B の drain 要求がブロックされないことを確認する。
+    // MySQL の InnoDB では存在しない行の検索でギャップロック（gap lock）が取られ、無関係なテナントの INSERT まで
+    // 待たされることがあるため、その回帰を防ぐテスト【推測】。
+    // hasHarnessDrain は private なので、リフレクション（getDeclaredMethod + setAccessible）で直接呼んでいる。
     @Test
     void absentCloseFenceDoesNotBlockAnotherTenantsFence() throws Exception {
         String schema = "broker_close_" + UUID.randomUUID().toString().replace("-", "");
@@ -202,6 +234,13 @@ class JdbcRuntimeBrokerMySqlIT {
         }
     }
 
+    // 【補足】ブローカー 1 号機の操作リース（operation lease）が期限切れになった後の引き継ぎを検証する。
+    //   1. first が binding の操作権を取得（claim）して DRAINING にする
+    //   2. SQL で operation_lease_until を DB 時刻より過去に書き換え、リース切れを擬似的に起こす
+    //   3. first はリース更新（renewOperation）も drain 受領証（receipt）の書き込みもできない（null = 失敗）
+    //   4. second が操作権を取り直すと世代番号（operation generation）が増え、受領証を書いて RELEASED にできる
+    //   5. 最終状態は first から読んでも RELEASED で、受領証が正しく、喪失証跡（loss evidence）は無い
+    // 世代番号が増えることで、遅れて動いた古い所有者の書き込みが確実に弾かれる（フェンシング）。
     @Test
     void secondBrokerRejectsExpiredStopClaimAndRestoresTheOriginalReceipt() throws Exception {
         DataSource source = dataSource();
@@ -244,6 +283,10 @@ class JdbcRuntimeBrokerMySqlIT {
         assertThrows(RuntimeBrokerException.class, () -> first.findOrCreate(request));
     }
 
+    // 【補足】findByHarnessSession() による列挙が、大文字小文字だけ違うテナント ID（mysql-… と MySQL-…）や
+    // ハーネスセッション ID（harness と Harness）を混同しないことを確認する。
+    // MySQL の既定照合順序は大文字小文字を区別しないため、識別子列で区別できているかを本物の MySQL で確かめる必要がある。
+    // 最後の 2 つの assert は件数上限（limit=1）とカーソル（直前の bindingId の次から）によるページングの確認。
     @Test
     void directedCloseEnumerationDoesNotMixCaseDistinctTenantsOrHarnessSessions() {
         DataSource source = dataSource();
@@ -268,6 +311,8 @@ class JdbcRuntimeBrokerMySqlIT {
         assertTrue(bindings.findByHarnessSession(tenant, "harness", original.getBindingId(), 1).isEmpty());
     }
 
+    // 【補足】並行テスト用のラッパー。開始したことを started ラッチに通知してから operation を実行し、
+    // RuntimeBrokerException は例外として投げずに戻り値として返す（Future.get() で拒否理由を検査しやすくするため）。
     private static Callable<Object> waiter(CountDownLatch started, Callable<Object> operation) {
         return () -> {
             started.countDown();
@@ -279,6 +324,9 @@ class JdbcRuntimeBrokerMySqlIT {
         };
     }
 
+    // 【補足】binding を READY 状態まで進めるテスト用ヘルパー。
+    // findOrCreate → 操作権の取得（claim）→ runtime のリースとリソースハンドルで証明（attestation）→ 操作権の解放、の順。
+    // 実際の runtime プロセスは起動せず、ダミーの URI（127.0.0.1:9999）を使う。
     private static RuntimeBindingRecord ready(RuntimeBindingRepository bindings, RuntimeProvisionRequest request) {
         var initial = bindings.findOrCreate(request);
         var claim = bindings.claimOperation(initial.getBindingId(), "setup", Duration.ofSeconds(10));
@@ -291,11 +339,13 @@ class JdbcRuntimeBrokerMySqlIT {
         return bindings.releaseOperation(ready.getBindingId(), "setup", ready.getOperationGeneration());
     }
 
+    // 【補足】binding に紐づく ACQUIRING（取得中）状態の runtime セッションレコードを作る。
     private static RuntimeSessionRecord session(RuntimeBindingRecord binding, String id) {
         return new RuntimeSessionRecord(new RuntimeSession("harness", id, "bootstrap", binding.getRequest().getScope()),
                 binding.getBindingId(), binding.getGeneration(), RuntimeSessionRecord.State.ACQUIRING, 0, Instant.now());
     }
 
+    // 【補足】binding に紐づく PREPARED 状態のツール実行レコードを作る。ID は bindingId-id で一意にする。
     private static ToolExecutionRecord execution(RuntimeBindingRecord binding, String id) {
         String key = binding.getBindingId() + "-" + id;
         return ToolExecutionRecord.prepared(key, key, binding.getBindingId(), binding.getGeneration(), "harness",
@@ -307,6 +357,9 @@ class JdbcRuntimeBrokerMySqlIT {
         void run(DataSource source) throws Exception;
     }
 
+    // 【補足】使い捨てのデータベース（スキーマ）を作って check を実行し、最後に必ず DROP する。
+    // JDBC URL を「場所」と「?以降のオプション」に分け、末尾のデータベース名だけを差し替えて接続する。
+    // utf8mb4_bin（バイナリ照合）を指定し、大文字小文字を区別するスキーマにしている。
     private static void inIsolatedSchema(String prefix, SchemaCheck check) throws Exception {
         String schema = prefix + UUID.randomUUID().toString().replace("-", "");
         String url = required("mysql.url");

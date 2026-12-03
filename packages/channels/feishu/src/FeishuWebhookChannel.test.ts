@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: FeishuWebhookChannel.ts（Feishu グループのカスタムボット Webhook へ
+// 一方向に送るだけの送信専用チャネル）の単体テスト。プロキシ経由の経路は別ファイル FeishuWebhookChannel.proxy.test.ts。
+// 検証の柱:
+// 1. 設定検証（parseFeishuWebhookConfig）: webhookUrl を open.feishu.cn の決まったパスだけに限定し（SSRF 防止）、
+//    エラーメッセージに URL やトークンを漏らさないこと
+// 2. 送信（deliverProactive → sendMessage → post）: カード形式の本文・署名・20,000 バイト上限・宛先の厳格な判定・
+//    エラーの transient（再試行可）/permanent（再試行不可）分類・秘密情報を漏らさないこと
+// 3. ライフサイクル: connect/disconnect と実行中リクエストの中断・完了待ち（drain）・タイムアウト
+// グローバル fetch を vi.fn（fetchMock）に差し替えて、実際の通信なしで検証する（一部は本物のローカル HTTP サーバーを使う）。
 import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -18,11 +27,14 @@ import {
   parseFeishuWebhookConfig,
 } from './FeishuWebhookChannel.js';
 
+// 【補足】テスト共通の定数。TARGET は ChannelBase.deliverProactive() に渡す能動送信の宛先（このチャネルの固定宛先 'default'）。
 const WEBHOOK_URL =
   'https://open.feishu.cn/open-apis/bot/v2/hook/private-token';
 const SIGNING_SECRET = 'test-secret';
 const TARGET = { channelName: 'robot', type: 'chat' as const, id: 'default' };
 
+// 【補足】protected な宛先判定メソッドをテストから呼べるようにするためのサブクラス。
+// source で 'delivery'（配信先）/'loop'（通常の会話相手）/'webhook'（チャネル Webhook 設定）のどの判定を呼ぶか切り替える。
 class TestChannel extends FeishuWebhookChannel {
   accepts(target: SessionTarget, source: 'delivery' | 'loop' | 'webhook') {
     if (source === 'delivery')
@@ -32,10 +44,15 @@ class TestChannel extends FeishuWebhookChannel {
   }
 }
 
+// 【補足】作成したチャネルを記録して afterEach でまとめて切断する。realFetch は本物の fetch を退避しておき、
+// 実サーバーを使うテスト（リダイレクト検証）で使う。
 const channels: FeishuWebhookChannel[] = [];
 const fetchMock = vi.fn<typeof fetch>();
 const realFetch = globalThis.fetch;
 
+// 【補足】テスト用チャネルの生成ヘルパー。bridge（エージェントとの橋渡し）は EventEmitter に
+// newSession/prompt/loadSession のスパイを足した偽物で、「送信専用なのでセッションを作らない」ことの確認に使う。
+// extra で設定値（webhookUrl, signingSecret など）を上書きできる。
 function make(extra: Record<string, unknown> = {}) {
   const bridge = Object.assign(new EventEmitter(), {
     newSession: vi.fn(),
@@ -63,6 +80,8 @@ function make(extra: Record<string, unknown> = {}) {
   return { channel, bridge };
 }
 
+// 【補足】期待される送信本文（JSON）を組み立てるヘルパー。マークダウン要素 1 つのインタラクティブカードで、
+// 署名ありなら timestamp と sign をトップレベルに含める（`...undefined` は何も足さない）。
 function expectedPayload(
   content: string,
   signature?: { timestamp: string; sign: string },
@@ -77,6 +96,8 @@ function expectedPayload(
   };
 }
 
+// 【補足】各テスト前に fetchMock をリセットし、既定では Feishu の成功応答 { code: 0 } を返すようにしてグローバル fetch を差し替える。
+// 各テスト後はチャネルを切断・完了待ちし、偽タイマーとグローバルの差し替えを元に戻す。
 beforeEach(() => {
   fetchMock.mockReset();
   fetchMock.mockImplementation(async () => Response.json({ code: 0 }));
@@ -92,7 +113,12 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+// 【補足】設定値の検証（parseFeishuWebhookConfig と connect()）のテスト群。
 describe('Feishu webhook configuration', () => {
+  // 【補足】不正な webhookUrl をすべて同じ汎用メッセージで拒否すること（メッセージに入力値を含めない）。
+  // 対象例: 空・非文字列・前後空白・パーセントエンコードによる偽装（%70 = 'p' など）・パスの過不足・
+  // . や ..・バックスラッシュ・クエリ/フラグメント・http・別ホスト（偽装ドメイン、larksuite）・ポート指定・ユーザー情報付き。
+  // ホストとパスを厳密に固定するのは、任意の宛先に POST させる SSRF を防ぐため。
   it.each([
     undefined,
     '',
@@ -131,6 +157,7 @@ describe('Feishu webhook configuration', () => {
     },
   );
 
+  // 【補足】トークン部分は UUID 形式を強制せず、URL 安全な文字（英数字 . _ ~ -）なら受け付けること。
   it('accepts a URL-safe token without requiring an undocumented UUID shape', () => {
     const webhookUrl =
       'https://open.feishu.cn/open-apis/bot/v2/hook/Token_123.~-';
@@ -139,6 +166,8 @@ describe('Feishu webhook configuration', () => {
     );
   });
 
+  // 【補足】信頼できない宛先の設定で connect() すると失敗し、エラーにトークン（private-token）が含まれず、
+  // その後の送信も「準備未完了」で拒否され fetch が呼ばれないこと。
   it('rejects an untrusted endpoint while connecting and stays unready', async () => {
     const { channel } = make({
       webhookUrl:
@@ -159,6 +188,7 @@ describe('Feishu webhook configuration', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】任意設定の署名用シークレット（signingSecret）が空・空白のみ・前後空白付き・非文字列なら拒否すること。
   it.each(['', '   ', ' secret ', `${SIGNING_SECRET}\n`, 42, null])(
     'rejects an invalid optional signing secret',
     (signingSecret) => {
@@ -170,6 +200,7 @@ describe('Feishu webhook configuration', () => {
     },
   );
 
+  // 【補足】connect() は設定検証だけで、リモートへの接続確認もエージェントセッションの作成もしないこと。
   it('does not verify remote credentials or create a session while connecting', async () => {
     const { channel, bridge } = make();
     await channel.connect();
@@ -179,7 +210,10 @@ describe('Feishu webhook configuration', () => {
   });
 });
 
+// 【補足】送信処理（deliverProactive → sendMessage → post）のテスト群。
 describe('Feishu webhook delivery', () => {
+  // 【補足】中国語・絵文字・マークダウン・長文（4,000 文字）を、そのまま 1 つのマークダウン要素のカードとして
+  // 1 回の POST で送ること。リダイレクト禁止（redirect: 'error'）と中断用シグナル（AbortSignal）が付くことも確認。
   it.each([
     '完成报告 😀\nsecond line',
     '## Daily report\n\n**Completed**\n> Summary\n[Details](https://example.com/report)',
@@ -205,6 +239,9 @@ describe('Feishu webhook delivery', () => {
     },
   );
 
+  // 【補足】テーブルは独立したマークダウン要素に分割されつつ 1 回のリクエストに収まり、
+  // <at id=all></at>（全員へのメンション）は HTML 実体参照 &#60; &#62; でエスケープされて文字どおり表示されること
+  // （AI の出力で意図せず全員に通知が飛ぶのを防ぐ）。変換は webhook-card.ts の buildFeishuWebhookCard() が行う。
   it('keeps tables and surrounding text in one request with literal mentions', async () => {
     const { channel } = make();
     const text = [
@@ -235,6 +272,8 @@ describe('Feishu webhook delivery', () => {
     });
   });
 
+  // 【補足】Feishu の署名方式を独立に計算した既知の値（テストベクター）と一致すること。
+  // 秒単位のタイムスタンプを使う（ミリ秒の 987 は切り捨てられる）。本文にシークレット自体が含まれないことも確認。
   it.each([
     {
       timestamp: '1599360473',
@@ -264,6 +303,7 @@ describe('Feishu webhook delivery', () => {
     },
   );
 
+  // 【補足】送信のたびに現在時刻からタイムスタンプと署名を作り直すこと（1 秒進むと別の署名になる）。
   it('refreshes the seconds timestamp and signature on each send', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_599_360_473_999);
@@ -280,6 +320,9 @@ describe('Feishu webhook delivery', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】シリアライズ後の JSON 全体（署名フィールド込み）がちょうど 20,000 バイトなら送信でき、
+  // 1 バイトでも超えたら送信せずに permanent エラーになること（境界値テスト）。
+  // 入力のエスケープ（<at> → &#60;at&#62;、JSON の \" や \\）でバイト数が増える分も含めて計算している。
   it.each([false, true])(
     'enforces the complete serialized 20,000-byte local boundary (signed=%s)',
     async (signed) => {
@@ -321,6 +364,8 @@ describe('Feishu webhook delivery', () => {
     },
   );
 
+  // 【補足】受け付ける宛先は「このチャネル・グループ・ID が 'default'・スレッドなし」の 1 つだけで、
+  // 他の宛先や Webhook URL そのものを宛先にした送信、通常の会話相手（loop）やチャネル Webhook 設定（webhook）としての利用は拒否すること。
   it('accepts only its exact logical group target and excludes execution targets', async () => {
     const { channel } = make();
     await channel.connect();
@@ -351,6 +396,8 @@ describe('Feishu webhook delivery', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】HTTP 200 でも Feishu の業務コード（code）が 0 以外なら拒否すること。11232（【推測】送信頻度制限）だけ transient で、他は permanent。
+  // 応答の msg（URL・シークレット・本文を含めてある）をエラーメッセージや cause に漏らさないことも確認。
   it.each([
     [9499, 'permanent'],
     [19024, 'permanent'],
@@ -380,6 +427,8 @@ describe('Feishu webhook delivery', () => {
     },
   );
 
+  // 【補足】HTTP エラーステータスの分類（408/425/429/5xx は transient、それ以外は permanent）。
+  // 応答本文は読まずに cancel（接続を解放）し、自動リトライもしない（fetch は 1 回だけ）こと。
   it.each([
     [400, 'permanent'],
     [403, 'permanent'],
@@ -408,6 +457,9 @@ describe('Feishu webhook delivery', () => {
     },
   );
 
+  // 【補足】本物のローカル HTTP サーバーで 302 リダイレクトを返し、redirect: 'error' によって追従しないこと
+  // （サーバーへのリクエストは '/hook' の 1 回だけ）、エラーにリダイレクト先（シークレット入り）を含めないことを確認。
+  // リダイレクトで別ホストへ誘導されると、本文が意図しない宛先に送られる危険がある。
   it('rejects a real redirect without following it or exposing its destination', async () => {
     const requests: string[] = [];
     const server = createServer((request, response) => {
@@ -442,6 +494,8 @@ describe('Feishu webhook delivery', () => {
     }
   });
 
+  // 【補足】HTTP 200 だが応答本文が不正（JSON でない・code が無い/整数でない/安全な整数範囲外など）の場合は
+  // transient の「不正な応答」として扱うこと。
   it.each([
     'not-json',
     'null',
@@ -467,6 +521,7 @@ describe('Feishu webhook delivery', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】応答本文がちょうど上限の 16,384 バイトなら正常に読み取れること（境界値）。
   it('accepts numeric success at the response byte limit', async () => {
     const { channel } = make();
     const body = JSON.stringify({ code: 0, StatusCode: 0 });
@@ -478,6 +533,8 @@ describe('Feishu webhook delivery', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】上限を超える応答本文（中国語 5,500 文字 ≒ 16.5KB）は読み取りを打ち切り、ストリームを cancel すること。
+  // 文字数ではなくバイト数で数えていることの確認にもなっている。
   it('bounds response reading in bytes and cancels an oversized body', async () => {
     const cancel = vi.fn();
     const body = new ReadableStream<Uint8Array>({
@@ -504,6 +561,7 @@ describe('Feishu webhook delivery', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】1 チャンク（8KB）ずつは小さくても、累積で上限を超えた時点で打ち切ること。
   it('bounds the cumulative response size across individually small chunks', async () => {
     const bytes = new TextEncoder().encode(
       JSON.stringify({ code: 0 }) + ' '.repeat(3 * 8_192),
@@ -534,6 +592,7 @@ describe('Feishu webhook delivery', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】送信本文を切り詰めないこと、通信例外のメッセージ（URL・シークレット入り）を外に出さず汎用メッセージに置き換えることを確認。
   it('does not truncate outgoing text or expose a transport exception', async () => {
     const text = 'x'.repeat(10_000);
     fetchMock.mockRejectedValueOnce(
@@ -555,7 +614,9 @@ describe('Feishu webhook delivery', () => {
   });
 });
 
+// 【補足】接続・切断のライフサイクルと、実行中リクエストの中断・完了待ち（drain）のテスト群。
 describe('Feishu webhook lifecycle', () => {
+  // 【補足】fetch を「中断シグナルが来るまで永遠に終わらない」実装に差し替えるヘルパー（応答待ちで止まった通信の再現）。
   function stall() {
     fetchMock.mockImplementation(
       (_url, options) =>
@@ -569,6 +630,7 @@ describe('Feishu webhook lifecycle', () => {
     );
   }
 
+  // 【補足】connect() の完了前に disconnect() されたら、その connect は取り消しエラーになり、準備完了にならないこと。
   it('does not become ready after disconnect interrupts startup', async () => {
     const { channel } = make();
     const connecting = channel.connect();
@@ -584,6 +646,8 @@ describe('Feishu webhook lifecycle', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】未接続なら送信を拒否し、接続後に応答が返らないリクエストは 15 秒ちょうどでタイムアウト中断されること。
+  // 偽タイマーで 14,999ms 時点ではまだ中断されず、1ms 進めると中断されて「タイムアウト（配信済みかもしれない）」の transient になる。
   it('requires readiness and aborts an actual pending request at its timeout', async () => {
     vi.useFakeTimers();
     const { channel } = make();
@@ -595,6 +659,7 @@ describe('Feishu webhook lifecycle', () => {
     await channel.connect();
     stall();
     const pending = channel.deliverProactive(TARGET, 'text');
+    // 【補足】pending が決着したかどうかを記録する。`void` は Promise を意図的に待たないことを示す（未処理 Promise の lint 回避）。
     let settled = false;
     void pending.then(
       () => {
@@ -618,6 +683,8 @@ describe('Feishu webhook lifecycle', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  // 【補足】2 件送信し、1 件目が（成功または拒否で）決着した後に disconnect() すると、
+  // まだ実行中の 2 件目だけが中断（abort）されること。また waitForDisconnect() は 2 件目が実際に終わる（release）まで解決しないこと。
   it.each([true, false])(
     'only cancels and drains the pending request after another settles (success=%s)',
     async (success) => {
@@ -625,6 +692,7 @@ describe('Feishu webhook lifecycle', () => {
       fetchMock.mockResolvedValueOnce(
         Response.json({ code: success ? 0 : 19024 }),
       );
+      // 【補足】`let release!: () => void` は確定代入アサーション。Promise コンストラクター内で代入される外部から呼べる「解放」関数。
       let release!: () => void;
       fetchMock.mockImplementationOnce(
         () =>
@@ -656,6 +724,7 @@ describe('Feishu webhook lifecycle', () => {
         });
         expect(firstSignal?.aborted).toBe(false);
         expect(secondSignal?.aborted).toBe(true);
+        // 【補足】`await new Promise(setImmediate)` はイベントループを 1 周進めて、保留中のマイクロタスク等を処理させる定番の書き方。
         await new Promise(setImmediate);
         expect(drained).toBe(false);
         release();
@@ -669,6 +738,8 @@ describe('Feishu webhook lifecycle', () => {
     },
   );
 
+  // 【補足】disconnect() 直後に connect() しても、前の世代の実行中リクエストが終わる（drain）まで接続完了しないこと。
+  // その間の送信は「準備未完了」で拒否され、drain 完了後に接続されて送信できるようになる。
   it('keeps reconnect pending until the previous lifecycle has drained', async () => {
     let release!: () => void;
     fetchMock.mockImplementationOnce(
@@ -710,6 +781,8 @@ describe('Feishu webhook lifecycle', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】並行する複数の送信が disconnect() ですべて中断され、全部が終わるまで drain が完了しないこと、
+  // 切断後は送信できず、再接続すれば再び送信できることを確認。
   it('cancels and drains concurrent sends on disconnect, then can reconnect', async () => {
     const { channel } = make();
     await channel.connect();

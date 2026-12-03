@@ -8,7 +8,17 @@ import { describe, expect, it, vi } from 'vitest';
 import { DaemonClient } from '../../src/daemon/DaemonClient.js';
 import type { DaemonTransport } from '../../src/daemon/DaemonTransport.js';
 
+// 【補足】このファイルの役割: ワークスペース単位のファイル書き込み・ディレクトリ作成・
+// ディレクトリ削除 API（WorkspaceDaemonClient の writeWorkspaceFile / createWorkspaceDirectory /
+// deleteWorkspaceDirectory。src/daemon/DaemonClient.ts）のテスト。
+// これらはトランスポートが ACP でも素の REST（restFetch）で
+// `POST /workspaces/<cwd>/<操作>` を送ること、そして失敗時に別経路
+// （legacy-primary: ワークスペース指定なしの旧来ルート）へ勝手に再試行しないことを確認する。
+
 describe('workspace file and directory mutations', () => {
+  // 【補足】3 種類の操作を同じ手順で検証する。transportFetch（JSON-RPC 経路）は 404 を返すよう
+  // にしてあり、呼ばれていないことを確認することで「REST 経路を使っている」ことを保証する。
+  // 非 ASCII（'新 item'）と空白入りのパスも正しく本文・URL に載ることを見ている。
   it.each(['file', 'directory', 'directory deletion'])(
     'uses authenticated qualified REST for %s',
     async (kind) => {
@@ -83,6 +93,8 @@ describe('workspace file and directory mutations', () => {
     },
   );
 
+  // 【補足】既に存在する（409）場合は、そのままエラーとして返し、fetch は 1 回だけ
+  // （別ルートでの再試行をしない）。再試行すると別のワークスペースに作ってしまう恐れがある。
   it('surfaces directory collisions without a legacy-primary retry', async () => {
     const fetch = vi.fn(
       async () =>
@@ -101,6 +113,7 @@ describe('workspace file and directory mutations', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】削除対象が無い（404）場合も同様に、再試行せずそのままエラーとして返す。
   it('surfaces directory deletion failures without a legacy-primary retry', async () => {
     const fetch = vi.fn(
       async () =>

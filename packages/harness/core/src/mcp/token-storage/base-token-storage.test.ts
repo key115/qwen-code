@@ -9,6 +9,14 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { BaseTokenStorage } from './base-token-storage.js';
 import type { OAuthCredentials, OAuthToken } from './types.js';
 
+// 【補足】このファイルの役割: MCP サーバーの OAuth トークン保存先の抽象基底クラス BaseTokenStorage
+// （base-token-storage.ts）が提供する共通ヘルパー（入力検証・有効期限判定・サーバー名の変換）のテスト。
+// 実際の保存先（キーチェーン／暗号化ファイル）は KeychainTokenStorage 等のサブクラスが担う。
+
+// 【補足】抽象クラスは直接 new できないので、Map にメモリ保存するだけのテスト用サブクラスを作る。
+// 基底クラスの protected メソッドを `override` して super を呼ぶだけの実装にしているのは、
+// テストから public メソッドとして呼べるようにするため（TypeScript ではオーバーライドで可視性を広げられる）。
+
 class TestTokenStorage extends BaseTokenStorage {
   private storage = new Map<string, OAuthCredentials>();
 
@@ -57,10 +65,14 @@ class TestTokenStorage extends BaseTokenStorage {
 describe('BaseTokenStorage', () => {
   let storage: TestTokenStorage;
 
+  // 【補足】引数はキーチェーン上のサービス名（保存エントリのグループ名）。
   beforeEach(() => {
     storage = new TestTokenStorage('gemini-cli-mcp-oauth');
   });
 
+  // 【補足】保存前の入力チェック。必須項目（サーバー名・トークン・アクセストークン・トークン種別）が
+  // 欠けていたら、それぞれ分かりやすいメッセージで例外を投げることを確認する。
+  // it.each にオブジェクト配列を渡すと、テスト名の `$desc` がそのプロパティ値に置き換わる。
   describe('validateCredentials', () => {
     it('should validate valid credentials', () => {
       const credentials: OAuthCredentials = {
@@ -128,6 +140,9 @@ describe('BaseTokenStorage', () => {
     });
   });
 
+  // 【補足】有効期限の判定。expiresAt が無ければ期限切れ扱いしない。期限の 5 分前から「期限切れ」とみなす
+  // バッファがあるので、残り 4 分のトークンは true になる（使用中に失効するのを避け、早めに更新させるため）。
+  // `...(cond && { expiresAt })` は条件が true のときだけプロパティを追加する TypeScript/JS の慣用句。
   describe('isTokenExpired', () => {
     it.each([
       ['tokens without expiry', undefined, false],
@@ -153,6 +168,8 @@ describe('BaseTokenStorage', () => {
     });
   });
 
+  // 【補足】旧方式のサーバー名変換。英数字・`-`・`_`・`.` 以外を `_` に置き換える。
+  // 異なる名前が同じ結果になりうる（情報が欠落する）ため、現在は移行時の読み取りにのみ使われる。
   describe('sanitizeServerName', () => {
     it.each([
       [
@@ -175,6 +192,9 @@ describe('BaseTokenStorage', () => {
     });
   });
 
+  // 【補足】現行方式のアカウント名（キーチェーンのキー）生成。安全な名前はそのまま、それ以外は
+  // `~` + base64url で可逆的に符号化する。旧方式だと中国語の名前同士が同じキーに潰れて
+  // 互いのトークンを上書きしてしまう問題があったため、それが起きないことを確認する。
   describe('accountNameFor', () => {
     it('keeps safe names unchanged', () => {
       expect(storage.accountNameFor('test-server.example_123')).toBe(
@@ -193,6 +213,8 @@ describe('BaseTokenStorage', () => {
       ).toBe('语雀个人|abc123');
     });
 
+    // 【補足】`~` は安全な文字に含まれないので、符号化済みの名前を再度渡しても必ず再符号化され、
+    // 「生の名前」と「符号化済みの名前」が同じキーになることはない。
     it('keeps encoded and raw spellings in disjoint ranges', () => {
       const encoded = storage.accountNameFor('语雀个人');
       expect(storage.accountNameFor(encoded)).not.toBe(encoded);

@@ -11,7 +11,14 @@ import {
   type PermissionRuleSource,
 } from '../manager/decision/index.js';
 
-/** 企业策略要求只认托管规则时，普通设置里的权限规则一律不生效。 */
+// 【補足】このファイルの役割: 起動時に読み込み済みの設定（LoadedSettings: user / project /
+// local / flag の各層）から権限ルールを集める。permissionsLoader.ts がファイルを読み直すのに対し、
+// こちらはすでにメモリ上にある設定オブジェクトを使う。
+// 呼び出し元: packages/harness/core/src/config/config.ts（セッション開始時の rulesFromSettings）。
+// 引数を unknown で受け取り typeof で一つずつ確認しているのは、ユーザーが手書きした設定 JSON に
+// 想定外の型（文字列でない要素など）が混じっていても例外を出さず無視するため。
+
+/** 企业策略要求只认托管规则时，普通设置里的权限规则一律不生效。 （企業ポリシーが「管理ルールのみ」を要求しているとき、通常の設定の権限ルールはすべて無効になる） */
 export function hasManagedPermissionRulesOnly(settings: unknown): boolean {
   return (
     typeof settings === 'object' &&
@@ -21,7 +28,7 @@ export function hasManagedPermissionRulesOnly(settings: unknown): boolean {
   );
 }
 
-/** 把一层设置的 permissions 映射成带来源的规则。 */
+/** 把一层设置的 permissions 映射成带来源的规则。 （1 層分の設定の permissions を、出所付きのルールに変換する） */
 export function settingsToPermissionRules(
   settings: unknown,
   source: PermissionRuleSource,
@@ -55,7 +62,9 @@ export function settingsToPermissionRules(
   return rules;
 }
 
-/** 按 user → project → local → flag 顺序汇总会话启动规则。 */
+/** 按 user → project → local → flag 顺序汇总会话启动规则。 （user → project → local → flag の順でセッション開始時のルールを集める） */
+// 【補足】merged（全層をマージした設定）で管理ルールのみが有効なら空配列を返す。
+// policySettings のルールはここでは扱わず、別経路で読み込まれる。【推測】
 export function loadPermissionRulesFromLoadedSettings(
   loadedSettings: LoadedSettings,
 ): PermissionRule[] {

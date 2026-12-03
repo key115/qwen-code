@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: query-recovery.ts のリカバリー用関数を検証するテスト。
+// モデル応答が「失敗に近い形」で終わったとき（壊れたツール呼び出し、出力トークン上限到達、
+// プロンプト長超過 = PTL: prompt too long）に、ループを止めずに立て直すための「次のループ状態」が
+// 正しく組み立てられるかを確認する。どの関数も元の状態を書き換えず、新しい状態オブジェクトを返す。
 import { describe, expect, it } from 'vitest';
 import { cloneUsage } from '../protocol/provider/empty-usage.js';
 import {
@@ -21,6 +25,8 @@ import {
 import type { QueryRuntimeState } from './query-runtime-state.js';
 import { MAX_PTL_RETRIES } from '../compression-v2/ptl-retry.js';
 
+// 【補足】makeAssistant: 指定テキストを持つアシスタントメッセージを作るヘルパー。
+// usage は即時実行関数で snake_case のトークン使用量を camelCase 形式に詰め替えている。
 function makeAssistant(text: string) {
   return createAssistantMessage({
     messageId: `assistant-${text}`,
@@ -40,6 +46,11 @@ function makeAssistant(text: string) {
 }
 
 describe('query-recovery', () => {
+  // 【補足】壊れたツール呼び出し（malformed tool use）の回復:
+  // 壊れたアシスタント応答は履歴に残したまま、その後ろに「ツール呼び出しが解析できなかったので再試行して」
+  // という是正メッセージ（isMeta = システムが自動で足したメッセージ）を追加する。
+  // 再試行回数が 1 増え、是正メッセージが次の「保留中ユーザーメッセージ」になることも確認する。
+  // 壊れた応答を残すのは、モデルが自分の誤りを見て直せるようにするため【推測】。
   it('preserves the malformed assistant and appends a corrective meta message', () => {
     const originalUser = createUserMessage('Run the tool');
     const malformedAssistant = makeAssistant('<invoke>');
@@ -82,6 +93,8 @@ describe('query-recovery', () => {
     );
   });
 
+  // 【補足】呼び出し側が明示的に出力上限（requestedMaxOutputTokens）を指定している場合は、
+  // 勝手に上限を引き上げない（null = 引き上げなし）ことを確認する。
   it('does not escalate an explicit output token limit from the caller', () => {
     expect(
       getEscalatedMaxOutputTokens({
@@ -92,6 +105,8 @@ describe('query-recovery', () => {
     ).toBeNull();
   });
 
+  // 【補足】内部で設けた上限（256）で打ち切られた場合は、モデルが許す最大値（1024）まで引き上げて再試行する。
+  // すでに最大値に達していれば null（これ以上引き上げられない）を返す。
   it('escalates an internal output token cap when the model allows a larger limit', () => {
     expect(
       getEscalatedMaxOutputTokens({
@@ -110,6 +125,9 @@ describe('query-recovery', () => {
     ).toBeNull();
   });
 
+  // 【補足】出力上限に達した後の回復: 「謝罪や要約なしで直前の続きから再開し、残りを小分けにして」という
+  // メタメッセージを末尾に追加し、遷移理由と回復回数（attempt）が記録されることを確認する。
+  // 期待値のテンプレートリテラル内の文字列は、実際にモデルへ送られるプロンプトそのもの。
   it('appends a recovery user message after hitting the output token limit', () => {
     const state: QueryRuntimeState = {
       messages: [createUserMessage('Earlier prompt'), makeAssistant('Partial')],
@@ -147,6 +165,8 @@ Break the remaining work into smaller pieces.`,
     });
   });
 
+  // 【補足】出力上限で途中で切れて実行されなかったツール呼び出しがあれば、その一覧（id と名前）を
+  // 回復プロンプトに含めることを確認する。id が空なら名前だけ、名前も空のものは表示しない。
   it('includes abandoned tool call details in the max output tokens recovery prompt', () => {
     const state: QueryRuntimeState = {
       messages: [createUserMessage('Earlier prompt')],
@@ -184,6 +204,9 @@ Reissue them in smaller pieces if still needed.`,
     });
   });
 
+  // 【補足】プロンプト長超過（PTL）からの回復で実行時の履歴が切り詰められたら、
+  // 事前変換済みの履歴キャッシュ（preProjectedMessages）を破棄することを確認する。
+  // 残すと、切り詰め前の古い履歴がそのまま要求に使われてしまう。保留中のユーザーメッセージは末尾に残る。
   it('drops the projected prefix after prompt-too-long recovery truncates runtime history', () => {
     const firstUser = createUserMessage('Earlier prompt');
     const assistant = makeAssistant('Earlier response');
@@ -226,6 +249,9 @@ Reissue them in smaller pieces if still needed.`,
     expect(nextState?.messages.at(-1)?.uuid).toBe(pendingUser.uuid);
   });
 
+  // 【補足】PTL のリトライ回数が上限（MAX_PTL_RETRIES）に達していれば、それ以上は切り詰めず null（回復不可）を返す。
+  // リアクティブ圧縮（エラー後の緊急圧縮）を行った後もリトライ回数はリセットされず引き継がれ、
+  // やはり null になることを確認する（圧縮と切り詰めを無限に繰り返さないため）。
   it('rejects another truncation after three retries without a successful main response, including after compaction', () => {
     const firstUser = createUserMessage('Earlier prompt');
     const assistant = makeAssistant('Earlier response');

@@ -16,6 +16,10 @@ import {
   BRAND_CLI_NAME,
 } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: `/about` コマンド（commands/aboutCommand.tsx）が表示する
+// 「バージョン情報」ダイアログ。CLI バージョン・Git コミット・使用モデル・OS を表形式で並べる。
+// children で呼び出し側が追加の行（AboutRow）を差し込める。
+
 export interface AboutBoxProps {
   cliVersion: string;
   osVersion: string;
@@ -55,6 +59,9 @@ export const AboutBox: React.FC<AboutBoxProps> = ({
   onClose,
 }) => {
   const config = useConfig();
+  // 【補足】モデル ID から登録済みモデル情報を引き、getDisplayString() で表示名に変換する
+  // （登録が無ければ ID をそのまま表示）。Git コミット情報はビルド時生成の値で、
+  // 取得できなかった場合の 'N/A' なら行ごと表示しない。
   const listed = useModel(config, modelVersion);
 
   return (

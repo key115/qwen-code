@@ -1,5 +1,10 @@
 package com.alibaba.qwen.code.cli.protocol.message.assistant.block;
 
+// 【補足】このファイルの役割: モデルの「思考（thinking / reasoning）」部分（type="thinking"）を表すブロック。
+// 最終回答とは別に、モデルが回答前に出力した推論過程を保持する。
+// signature はプロバイダーが思考内容に付ける署名で、【推測】次のリクエストで思考内容を送り返す際に
+// 改ざんされていないことを検証するために使われる（Anthropic の extended thinking と同じ仕組み）。
+
 import com.alibaba.fastjson2.annotation.JSONType;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ThinkingAssistantContent;
 
@@ -18,14 +23,14 @@ public class ThinkingBlock extends ContentBlock<String> implements ThinkingAssis
      * The thinking content.
      *
      * 日本語
-     * 思考内容。
+     * 思考内容（モデルが回答前に出力した推論のテキスト）。
      */
     private String thinking;
     /**
      * The signature.
      *
      * 日本語
-     * 署名。
+     * 署名（思考内容が改ざんされていないことを示すための値）。
      */
     private String signature;
 
@@ -85,7 +90,7 @@ public class ThinkingBlock extends ContentBlock<String> implements ThinkingAssis
         this.signature = signature;
     }
 
-    /** {@inheritDoc} */
+    /** {@inheritDoc} （親クラス/インターフェースの説明を継承する） */
     @Override
     public String getContentOfAssistant() {
         return thinking;

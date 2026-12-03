@@ -20,12 +20,27 @@ import { WriteFileTool } from './write-file.js';
 import { ToolNames } from './tool-names.js';
 import { ToolConfirmationOutcome, type AnyDeclarativeTool } from './tools.js';
 
+// 【補足】このファイルの役割: wrapExecutionTool()（execution-tool.ts）が作る「ファサード（facade）」ツールの
+// 単体テスト。ファサードは read_file / write_file / edit 等の通常ツールの見た目（名前・スキーマ）を保ったまま、
+// 実処理を ExecutionEnvironment（コンテナ・SSH・ワーカープロセス等の別実行環境）に委譲する。
+// 環境側では prepare → permission → confirm → execute → release というライフサイクルで呼び出しを管理する。
+// 主な検証観点:
+//  - 権限フックやプランモードで引数が後から変わったら、新しい id で再 prepare し、古い準備を release する
+//  - 引数が変わらなければ prepare は 1 回だけ（キー順序の違いは同一とみなす）
+//  - ホスト側の build やファイルシステムを一切使わないこと（隔離の保証）
+//  - 中断（abort）や release 時に保留中の prepare/permission を確実にキャンセルし、release は 1 回だけ
+//  - エディタで修正して承認（ModifyWithEditor）した内容の扱い
+//  - リモート結果からホストのパスやモデル上書き等の制御情報を取り除くこと
+// 実環境として LocalExecutionEnvironment（同一プロセス内の実装）や execution-worker（別プロセス）を使う。
+
 describe('execution tool facade', () => {
   let workspace: string;
   let config: Config;
   let environment: LocalExecutionEnvironment;
   const signal = new AbortController().signal;
 
+  // 【補足】一時ワークスペースを作り、ホスト側 Config と、実行環境用の別 Config を持つ
+  // LocalExecutionEnvironment を用意する（ホストと環境の状態が混ざらないことを確かめるため別インスタンス）。
   beforeEach(async () => {
     workspace = await mkdtemp(path.join(os.tmpdir(), 'execution-tool-'));
     const options = {
@@ -44,6 +59,8 @@ describe('execution tool facade', () => {
     await rm(workspace, { recursive: true, force: true });
   });
 
+  // 【補足】テスト用ヘルパー: wrap はツールをファサード化（既定は read_file）、run は file_path を渡して実行、
+  // writeWorkspaceFile はワークスペースにファイルを作ってパスを返す。
   const wrap = (tool: AnyDeclarativeTool = new ReadFileTool(config)) =>
     wrapExecutionTool(tool, environment, config);
 
@@ -56,7 +73,8 @@ describe('execution tool facade', () => {
     return file;
   };
 
-  /** Stays pending until `signal` aborts (later), then rejects with its reason. */
+  /** Stays pending until `signal` aborts (later), then rejects with its reason. （signal が中断されるまで保留し、中断されたらその理由で reject する Promise を返す） */
+  // 【補足】onReject を渡すと reject 関数を外に取り出せるので、テスト側から任意のタイミングで失敗させられる。
   const pendingUntilAbort = (
     signal: AbortSignal,
     onReject?: (reject: (error: Error) => void) => void,
@@ -68,6 +86,10 @@ describe('execution tool facade', () => {
       });
     });
 
+  // 【補足】getDefaultPermission で一度 prepare した後に引数が差し替えられた場合、execute は新しい引数で動き、
+  //  1. prepare が新しい id でもう一度呼ばれる
+  //  2. 最初の準備（first.id）は release される
+  // ことを確認する。古い引数で実行されると、フックが書き換えた入力が無視されてしまう。
   it('runs the parameters a hook or plan mode changed after preparation', async () => {
     const original = await writeWorkspaceFile('original.txt', 'original\n');
     const updated = await writeWorkspaceFile('updated.txt', 'updated\n');
@@ -78,6 +100,7 @@ describe('execution tool facade', () => {
     const [[first]] = prepare.mock.calls;
 
     // As Session applies a permission hook's updated input.
+    // Session が権限フックの更新後の入力を適用するのと同じように、params を直接差し替える。
     invocation.params = { file_path: updated };
     const result = await invocation.execute(signal);
 
@@ -90,6 +113,7 @@ describe('execution tool facade', () => {
     expect(release).toHaveBeenCalledWith(first.id, expect.any(AbortSignal));
   });
 
+  // 【補足】確認ダイアログ（getConfirmationDetails）の前に引数が変わった場合も、変更後の引数で確認・実行される。
   it('confirms the parameters that changed after preparation', async () => {
     const original = await writeWorkspaceFile('original.txt', 'original\n');
     const updated = await writeWorkspaceFile('updated.txt', 'updated\n');
@@ -97,6 +121,7 @@ describe('execution tool facade', () => {
     const invocation = wrap().build({ file_path: original });
     await invocation.getDefaultPermission(signal);
     // As plan mode adds a directory before it asks.
+    // プランモードが確認前にディレクトリを追加するような変更を模している。
     invocation.params = { file_path: updated };
     await invocation.getConfirmationDetails(signal);
     expect(invocation.params).toMatchObject({ file_path: updated });
@@ -105,6 +130,8 @@ describe('execution tool facade', () => {
     expect(prepare).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】スケジューラが付けた callId（モデルのツール呼び出し ID）は prepare 要求に callId として渡すが、
+  // 環境との対応付けに使う id はファサード独自の UUID のままであることを確認する。
   it("prepares with the scheduler's call id the invocation carries", async () => {
     const file = await writeWorkspaceFile('call-id.txt', 'content\n');
     const prepare = vi.spyOn(environment, 'prepare');
@@ -118,6 +145,7 @@ describe('execution tool facade', () => {
       callId: 'model-call-1',
     });
     // The environment-facing id stays the invocation's own.
+    // 環境側に見せる id は invocation 自身のものを使い続ける。
     expect(prepare.mock.calls[0]![0].id).not.toBe('model-call-1');
   });
 
@@ -127,6 +155,7 @@ describe('execution tool facade', () => {
     const invocation = wrap().build({ file_path: file });
     await invocation.getDefaultPermission(signal);
     // The same parameters in another key order.
+    // キーの順序だけが違う同じ引数。安定化 JSON（stableJson）で比較するので「変更なし」と判定され、再 prepare されない。
     invocation.params = Object.fromEntries(
       Object.entries(invocation.params).reverse(),
     );
@@ -144,6 +173,10 @@ describe('execution tool facade', () => {
     expect(prepare).toHaveBeenCalledOnce();
   });
 
+  // 【補足】write_file の「書いた HTML 等をセッションのアーティファクトとして自動登録する」機能は、
+  // 別プロセスの実行環境経由では使えない。ファサードはその旨を説明文で正直に伝え、
+  // リモート結果には artifacts を付けない。一方でホスト側の元ツールの挙動や設定値は変えない
+  // （artifactEnabled の true/false 両方で確認）。
   it.each([true, false])(
     'reports the container artifact limit without changing local registration (%s)',
     async (artifactEnabled) => {
@@ -192,6 +225,9 @@ describe('execution tool facade', () => {
     },
   );
 
+  // 【補足】ファサードはスキーマ・出力上限・自動承認用分類器入力（toAutoClassifierInput）を元ツールと同じに保つが、
+  // 元ツールの build やホストのファイルシステムサービスは絶対に呼ばない（呼ばれたら例外になるよう spy で仕掛ける）。
+  // ホスト側に触れると、隔離した実行環境の意味が無くなるため。
   it('preserves schema and classifier metadata while never calling host build or filesystem', async () => {
     const file = await writeWorkspaceFile('file.txt', 'before\n');
     const original = new ReadFileTool(config);
@@ -230,6 +266,8 @@ describe('execution tool facade', () => {
     );
   });
 
+  // 【補足】read_file は同じファイルを再読込すると「Wasted call（無駄な呼び出し）」と返す読み取りキャッシュを持つ。
+  // ホスト側でキャッシュがクリアされたら（例: 会話の圧縮後）、次の実行前に環境側のキャッシュも無効化されることを確認する。
   it('propagates host cache clears before the next execution', async () => {
     const file = await writeWorkspaceFile('file.txt', 'read me\n');
     const facade = wrap();
@@ -239,6 +277,8 @@ describe('execution tool facade', () => {
     expect((await run(facade, file)).llmContent).toContain('read me');
   });
 
+  // 【補足】環境側キャッシュ無効化（invalidateReadCache）が失敗したら、その呼び出しは prepare せずに失敗し、
+  // 次の呼び出しで無効化を再試行する（失敗を握りつぶすと古いキャッシュで「Wasted call」と誤答してしまう）。
   it('retries failed invalidation before preparing another invocation', async () => {
     const file = await writeWorkspaceFile('file.txt', 'read me');
     const facade = wrap();
@@ -254,6 +294,11 @@ describe('execution tool facade', () => {
     expect(invalidate).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】prepare または permission が環境側で保留中のときに、
+  //  - 呼び出し元の AbortSignal が中断された場合
+  //  - invocation.release() が呼ばれた場合（呼び出し元シグナルあり/なし）
+  // のいずれでも、保留中の要求に渡したシグナルが中断されて reject され、release() を 2 回呼んでも
+  // 環境側の release は 1 回だけであることを、6 通りの組み合わせで確認する。
   it.each([
     ['prepare', 'caller abort'],
     ['prepare', 'release'],
@@ -287,6 +332,7 @@ describe('execution tool facade', () => {
     expect(release).toHaveBeenCalledOnce();
   });
 
+  // 【補足】シグナル無しで権限が deny になった場合も、release は正確に 1 回だけ行われる。
   it('releases a no-argument permission denial exactly once', async () => {
     vi.spyOn(environment, 'permission').mockResolvedValue('deny');
     const release = vi.spyOn(environment, 'release');
@@ -298,6 +344,10 @@ describe('execution tool facade', () => {
     expect(release).toHaveBeenCalledOnce();
   });
 
+  // 【補足】権限要求がキャンセルされ、さらに後片付けの release も環境から応答が返らない場合でも、
+  // release は 30 秒のタイムアウト（AbortSignal.timeout(30_000)）で打ち切られることを確認する。
+  // AbortSignal.timeout をモックして、テスト内で手動でタイムアウトを発火させている（実際に 30 秒待たない）。
+  // これが無いと、環境が無応答のときにツール呼び出しの後片付けが永遠に終わらない。
   it('bounds release when a cancelled permission request also loses its cleanup reply', async () => {
     const file = await writeWorkspaceFile('file.txt', 'content');
     const deadline = new AbortController();
@@ -341,6 +391,11 @@ describe('execution tool facade', () => {
     }
   });
 
+  // 【補足】「エディタで修正して承認」の流れ:
+  //  1. 最初の invocation で確認ダイアログを出し、ModifyWithEditor を選ぶ
+  //  2. ユーザーが編集した内容で、同じ callId の invocation が作り直される
+  //  3. 最初に受け取った onConfirm コールバックで ProceedOnce すると、作り直した invocation 側に届く
+  // 最終的にユーザー編集後の内容が書き込まれ、引き継がれた準備は二重に release されないことを確認する。
   it('routes the retained editor confirmation callback to the rebuilt invocation', async () => {
     const file = path.join(workspace, 'edited.txt');
     const facade = wrap(new WriteFileTool(config));
@@ -364,6 +419,8 @@ describe('execution tool facade', () => {
     expect(release).not.toHaveBeenCalled();
   });
 
+  // 【補足】エディタで修正した後に、さらに権限フックが入力を置き換えた場合は、エディタの修正ではなく
+  // 最新の（フックが設定した）入力で実行されることを確認する。
   it('drops an editor modification once the parameters change again', async () => {
     const file = path.join(workspace, 'modified.txt');
     const facade = wrap(new WriteFileTool(config));
@@ -380,11 +437,15 @@ describe('execution tool facade', () => {
     updated.setCallId('modify-call');
     await updated.getDefaultPermission(signal);
     // As a permission hook replaces the input after that.
+    // その後で権限フックが入力を置き換えたことを模している。
     updated.params = { file_path: file, content: 'from hook' };
     expect((await updated.execute(signal)).error).toBeUndefined();
     expect(await readFile(file, 'utf8')).toBe('from hook');
   });
 
+  // 【補足】環境（信頼できない可能性がある）から返った結果のうち、出力サイズ情報（outputBudgetApplied）は残し、
+  // ホスト上のパス（persistedOutputFiles / resultFilePaths / artifacts）や制御情報
+  // （modelOverride / terminateTurn）は取り除く。環境側がモデル切替やターン終了を勝手に指示できないようにするため。
   it('preserves output sizing while filtering worker paths and control metadata', async () => {
     const file = await writeWorkspaceFile('file.txt', 'content');
     vi.spyOn(environment, 'execute').mockResolvedValueOnce({
@@ -431,6 +492,10 @@ describe('execution tool facade', () => {
 
       // Byte-for-byte, including `null`: the wrapper must not coalesce the
       // producer's declared pre-reduction size (#13652 R4-4).
+      //
+      // 日本語
+      // null も含めて値をそのまま一致させる。ラッパーは、出力を作った側が申告した縮小前のサイズ（rawOutputSize）を
+      // `??` などで別の値に置き換えてはならない（#13652 R4-4）。null は「サイズ不明」を明示する意味がある。
       expect(result.rawOutputSize).toEqual(rawOutputSize);
     },
   );
@@ -449,10 +514,18 @@ describe('execution tool facade', () => {
 
     // The SSH environment bounds its own body; dropping this bit at the facade
     // is what losing the truncation fact looked like (#14742).
+    //
+    // 日本語
+    // SSH 実行環境は自分で本文を切り詰める。ファサードでこの truncatedByProducer フラグを落とすと、
+    // 「切り詰められた」という事実が失われる不具合になった（#14742）。
     expect(result.rawOutputSize).toBeNull();
     expect(result.truncatedByProducer).toBe(true);
   });
 
+  // 【補足】notebook_edit（Jupyter ノートブック編集）でエディタ修正した内容は、その callId の呼び出しにだけ効く。
+  //  - abandoned=false: 同じ callId で実行 → 修正後の print(3) が書かれる
+  //  - abandoned=true: 元の呼び出しを release して破棄し、別 callId で実行 → 修正は適用されず元の print(2)
+  // structuredClone で引数を複製しても（参照が変わっても）正しく対応付けられることも確認する。
   it.each([false, true])(
     'scopes cloned notebook edits to their call (abandoned=%s)',
     async (abandoned) => {
@@ -473,6 +546,7 @@ describe('execution tool facade', () => {
         nbformat_minor: 5,
       };
       await writeFile(file, JSON.stringify(notebook));
+      // 【補足】編集系ツールは事前に read が必要（prior-read enforcement）なので、まず read_file で読む。
       expect((await run(wrap(), file)).error).toBeUndefined();
       const facade = wrap(new NotebookEditTool(config));
       if (!isModifiableDeclarativeTool(facade))
@@ -511,6 +585,7 @@ describe('execution tool facade', () => {
           abandoned ? 'print(2)' : 'print(3)',
         ),
       });
+      // 【補足】修正内容が残留していないことを、別の prepare/release が問題なく通ることで確認する（後片付けも兼ねる）。
       await environment.prepare(
         { id: 'later', toolName: ToolNames.NOTEBOOK_EDIT, params },
         signal,

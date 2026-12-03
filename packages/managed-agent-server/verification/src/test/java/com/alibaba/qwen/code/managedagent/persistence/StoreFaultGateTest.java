@@ -10,10 +10,19 @@ import java.util.function.Function;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: 障害注入用のテスト部品 StoreFaultGate 自体のテスト。
+// StoreFaultGate は「Hook（ユーザー定義のフック）や MCP の記録の状態遷移のうち、指定した 1 段階（Phase）だけ」を失敗させる仕掛けで、
+// - arm(): コミット前（inspect）に例外を投げ、コミット全体をロールバックさせる通常モード
+// - armAck(): コミット後（afterApply）に例外を投げ、「保存は成功したが応答が失われた」状況を作る ack 喪失モード
+// を持つ。ここでは各フェーズが「狙った記録だけ」に反応し、関係ない記録（__plan__ マーカーや別イベント）は素通りさせることを確認する。
+// 狙いを外すと、障害注入テストが意図しない段階で失敗し、検証したい復旧経路を通らなくなるため。
+// INSTANCE は全テスト共有のシングルトンなので、@AfterEach で必ず clear() して他のテストへ状態を持ち越さない。
 class StoreFaultGateTest {
+    // 【補足】hook_execution（フック実行記録 r1）がコミットされたことを表すジャーナルイベント。
     private static final byte[] EVENT = ("{\"managedSession\":{\"kind\":\"domain.committed\","
             + "\"payload\":{\"domain\":\"hook_execution\",\"recordRef\":{\"resourceId\":\"r1\"}}}}")
             .getBytes(StandardCharsets.UTF_8);
+    // 【補足】hook_registration（フック登録記録 r2）がコミットされたことを表すジャーナルイベント。
     private static final byte[] REGISTRATION_EVENT = ("{\"managedSession\":{\"kind\":"
             + "\"domain.committed\",\"payload\":{\"domain\":\"hook_registration\","
             + "\"recordRef\":{\"resourceId\":\"r2\"}}}}")
@@ -24,6 +33,7 @@ class StoreFaultGateTest {
         StoreFaultGate.INSTANCE.clear();
     }
 
+    // 【補足】HOOK_INTENT フェーズは、フック計画全体を表す特別な記録（hookId "__plan__"）には反応しない（試行回数 0）。
     @Test
     void hookIntentPhaseSkipsThePlanMarker() {
         StoreFaultGate.INSTANCE.arm(StoreFaultGate.Phase.HOOK_INTENT, null);
@@ -31,6 +41,7 @@ class StoreFaultGateTest {
         assertThat(StoreFaultGate.INSTANCE.attempts()).isZero();
     }
 
+    // 【補足】通常のフック実行記録（"pre"）が intent 段階なら例外を投げ、試行回数が 1 になる。
     @Test
     void hookIntentPhaseRejectsTheHookExecution() {
         StoreFaultGate.INSTANCE.arm(StoreFaultGate.Phase.HOOK_INTENT, null);
@@ -40,6 +51,7 @@ class StoreFaultGateTest {
         assertThat(StoreFaultGate.INSTANCE.attempts()).isEqualTo(1);
     }
 
+    // 【補足】HOOK_DISPATCH_STARTED も __plan__ マーカーには反応しない。
     @Test
     void hookDispatchPhaseSkipsThePlanMarker() {
         StoreFaultGate.INSTANCE.arm(
@@ -49,6 +61,7 @@ class StoreFaultGateTest {
         assertThat(StoreFaultGate.INSTANCE.attempts()).isZero();
     }
 
+    // 【補足】通常のフック実行記録が dispatch_started 段階なら例外を投げる。
     @Test
     void hookDispatchPhaseRejectsTheHookExecution() {
         StoreFaultGate.INSTANCE.arm(
@@ -59,6 +72,7 @@ class StoreFaultGateTest {
         assertThat(StoreFaultGate.INSTANCE.attempts()).isEqualTo(1);
     }
 
+    // 【補足】HOOK_PLAN_SETTLED は PreToolUse の計画マーカーだけを狙うので、SessionStart の計画マーカーは素通りさせる。
     @Test
     void hookPlanSettledPhaseSkipsAnotherEventsMarker() {
         StoreFaultGate.INSTANCE.arm(
@@ -68,6 +82,7 @@ class StoreFaultGateTest {
         assertThat(StoreFaultGate.INSTANCE.attempts()).isZero();
     }
 
+    // 【補足】PreToolUse の計画マーカーが settled になったときに例外を投げる。
     @Test
     void hookPlanSettledPhaseRejectsThePreToolUseMarker() {
         StoreFaultGate.INSTANCE.arm(
@@ -78,6 +93,7 @@ class StoreFaultGateTest {
         assertThat(StoreFaultGate.INSTANCE.attempts()).isEqualTo(1);
     }
 
+    // 【補足】ack 喪失モードでは、コミット前の inspect では何もせず、コミット後の afterApply で "Store ack lost" 例外を投げる。
     @Test
     void ackModeSkipsThePreCommitHookAndThrowsInAfterApply() {
         StoreFaultGate.INSTANCE.armAck(
@@ -91,6 +107,7 @@ class StoreFaultGateTest {
         assertThat(StoreFaultGate.INSTANCE.attempts()).isEqualTo(1);
     }
 
+    // 【補足】ack 喪失モードでも __plan__ マーカー（SessionStart）には反応しない。
     @Test
     void ackModeLeavesThePlanMarkerAlone() {
         StoreFaultGate.INSTANCE.armAck(
@@ -100,6 +117,7 @@ class StoreFaultGateTest {
         assertThat(StoreFaultGate.INSTANCE.attempts()).isZero();
     }
 
+    // 【補足】HOOK_REGISTRATION_SETTLED の ack 喪失モードは、登録が admitted（受付）段階のコミットには反応しない。
     @Test
     void registrationAckModeSkipsTheAdmissionCommit() {
         StoreFaultGate.INSTANCE.armAck(
@@ -115,6 +133,7 @@ class StoreFaultGateTest {
         assertThat(StoreFaultGate.INSTANCE.attempts()).isZero();
     }
 
+    // 【補足】登録が settled 段階のコミットでは、コミット後に "Store ack lost" を投げる。
     @Test
     void registrationAckModeThrowsAfterTheSettleLands() {
         StoreFaultGate.INSTANCE.armAck(
@@ -129,6 +148,8 @@ class StoreFaultGateTest {
         assertThat(StoreFaultGate.INSTANCE.attempts()).isEqualTo(1);
     }
 
+    // 【補足】リソース ID を受け取り、指定状態のフック登録記録（JSON）を返す関数を作る。
+    // inspect/afterApply はイベント中の recordRef から記録本体を引くため、その読み出し関数をテスト側で差し替えている。
     private static Function<String, StoredResource> registration(
             String state) {
         byte[] bytes = ("{\"registrationId\":\"occ-2\",\"catalogId\":\"fg13-hooks\","
@@ -139,11 +160,13 @@ class StoreFaultGateTest {
                 bytes.length, "sha256:x", bytes);
     }
 
+    // 【補足】イベント名を PreToolUse に固定した版。
     private static Function<String, StoredResource> record(
             String hookId, String execution) {
         return record(hookId, execution, "PreToolUse");
     }
 
+    // 【補足】フック実行記録（hookId・イベント名・実行段階 execution を指定）を返す関数を作る。
     private static Function<String, StoredResource> record(
             String hookId, String execution, String eventName) {
         byte[] bytes = ("{\"hookExecutionId\":\"occ-1\",\"hookId\":\""

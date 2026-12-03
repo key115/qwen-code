@@ -12,6 +12,15 @@ import {
   getWritableScopes,
 } from './modelProvidersScope.js';
 
+// 【補足】このファイルの役割: modelProvidersScope.ts の「設定をどのスコープ（User / Workspace）に
+// 書き込むべきか」を決めるヘルパーの単体テスト。
+// - getPersistScopeForModelSelection: モデル選択（/model コマンドや ModelDialog.tsx）を保存する先のスコープ
+// - getWritableScopes: 書き込み可能なスコープの一覧（優先順）
+// - getOwnKeyScope: あるキーを実際に定義している（所有している）スコープ
+// 共通の前提として、信頼されていない（untrusted）ワークスペースの設定はマージ時に無視されるため、
+// そこへ書き込んでも効果がない。よって untrusted のときは常に User スコープを選ぶことを検証している。
+// LoadedSettings は本物を作ると設定ファイルの読み込みが必要になるため、必要なプロパティだけ持つスタブで代用する。
+
 // A LoadedSettings stub exposing forScope()/user/workspace/isTrusted — enough
 // for the scope-resolution helpers, which only read those.
 //
@@ -38,6 +47,9 @@ function makeLoaded({
   } as unknown as LoadedSettings;
 }
 
+// 【補足】makeLoaded との違い: forScope() を持たず、modelProviders キーの有無だけを切り替えられる簡易スタブ。
+// `as unknown as X` は、型が合わないオブジェクトを一度 unknown を経由して強制的に X とみなす TypeScript の
+// 二段キャスト（実行時の検査はない）。テスト用スタブでよく使う。
 function makeSettings({
   isTrusted,
   userModelProviders,
@@ -70,6 +82,10 @@ function makeSettings({
   } as unknown as import('./settings.js').LoadedSettings;
 }
 
+// 【補足】モデル選択の保存先スコープの決定ルール:
+// 1. 信頼済みワークスペースが認証方式（qwen-subscription など）を持つならワークスペースに保存
+// 2. 信頼済みワークスペースが modelProviders を定義していればワークスペース
+// 3. それ以外（未信頼、またはどこにも定義がない）は User
 describe('getPersistScopeForModelSelection', () => {
   it.each([true, false])(
     'keeps subscription selection in its owning workspace only when trusted (%s)',
@@ -187,6 +203,8 @@ describe('getOwnKeyScope', () => {
     expect(getOwnKeyScope(loaded, 'modelFallbacks')).toBeUndefined();
   });
 
+  // 【補足】空文字 '' は JavaScript では falsy（if で偽扱い）だが、明示的に設定された値なので「所有している」とみなす。
+  // truthy 判定で実装すると、ユーザーがあえて空にした設定を見落とすため、その回帰を防ぐテスト。
   it('treats an explicitly-set falsy value as owned (hasOwnProperty, not truthiness)', () => {
     const loaded = makeLoaded({
       isTrusted: true,

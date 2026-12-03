@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ツール呼び出し 1 件分の表示枠（見出し・結果・追加本文・フッター）を
+// 決まったインデントで並べる共通レイアウト部品。
+// 利用元: ToolMessage.tsx、ShellToolMessage.tsx、DenseToolMessage.tsx、CodeModeToolMessage.tsx、
+// SubagentProgressDisplay.tsx など。各ツール表示がインデント値を個別に持たずに済み、見た目が揃う。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { INDENT } from '../../constants/messageLayout.js';
@@ -12,6 +16,8 @@ import { FEED_MARKER } from '../../constants/feedGrammar.js';
 import { theme } from '../../semantic-colors.js';
 import { StickyHeader } from '../StickyHeader.js';
 
+// 【補足】StickyHeader（スクロールしても見出しを上端に固定する部品）へ渡す枠線の設定。
+// isFirst はツールグループ内で最初の項目かどうか（枠の上辺を描くかの判断に使う）。
 export interface ToolContainerStickyProps {
   isFirst: boolean;
   borderColor: string;
@@ -66,9 +72,13 @@ export const ToolContainer: React.FC<ToolContainerProps> = ({
   sticky,
   stickyProps,
 }) => {
+  // 【補足】結果本文の幅は端末幅から TOOL_PAYLOAD 分のインデントを引いたもの。最低 1 にして負の幅を防ぐ。
   const headerContent = <Box paddingLeft={INDENT.TOOL_HEADER}>{header}</Box>;
   const resultBodyWidth = Math.max(1, terminalWidth - INDENT.TOOL_PAYLOAD);
 
+  // 【補足】戻り値はフラグメント（<>...</>）で、余計な Box を挟まない。
+  // Box で包むと StickyHeader が「その Box」に固定されてしまい、親（ツールグループ）基準で固定できなくなるため。
+  // children が null/undefined のときは結果行（接続線 + 本文）自体を出さない。
   return (
     <>
       {sticky && stickyProps ? (

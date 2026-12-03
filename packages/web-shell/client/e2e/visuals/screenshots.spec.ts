@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Web Shell の主要画面を一通り撮影する visuals スイートの本体（最大のスクリーンショット集）。
+// - playwright.visuals.config.ts で実行され、captureScreenshot() が `<output>/screenshots/<name>.png` に保存する。
+//   CI（.github/workflows/web-shell-visuals.yml）は PR の変更前（base）と変更後（head）で同じテストを走らせ、
+//   画像の差分（閾値 0.02%）を before/after プレビューとして PR に載せる。
+// - バックエンドは ../utils/mockDaemon.ts のモックデーモン。各テストは createWebShellDaemonScenario() で
+//   シナリオ（セッション・イベント列・設定など）を作り、必要に応じて page.route() で個別 API を追加偽装する。
+// - 撮影結果を安定（決定的）させるため、時計の固定・アニメーション停止・フォーカス解除・非同期描画の完了待ちを
+//   徹底している。各テスト内の expect は「撮る前に正しい画面になっているか」のゲート（関門）でもある。
+// - 下の for ループでダーク/ライトの両テーマについて同じ describe ブロックを生成する。
 import { devices, expect, test, type Page } from '@playwright/test';
 import { plugin as githubChannelPlugin } from '@qwen-code/channel-github';
 import type {
@@ -41,6 +50,9 @@ const THEMES: readonly VisualTheme[] = ['dark', 'light'];
 
 // The action-template editor captures use the plugin's own descriptor so the
 // screenshots show the production key vocabulary, not a hand-pruned fixture.
+// アクションテンプレート編集画面の撮影には、プラグイン自身の記述子（descriptor）を使う。
+// こうすることで、手で間引いたフィクスチャではなく本番のキー語彙がスクリーンショットに写る。
+// 【補足】management が未定義ならテスト以前の前提が崩れているので、モジュール読み込み時点で例外にする。
 const githubManagement = githubChannelPlugin.management;
 if (!githubManagement) {
   throw new Error('@qwen-code/channel-github declares no management metadata.');
@@ -49,8 +61,11 @@ if (!githubManagement) {
 test.use({ viewport: { ...VISUAL_VIEWPORT } });
 
 /** Fixed so the subagent prompt ids below can name it before it is built. */
+// 【補足】（上の訳）値を固定しておくことで、下のサブエージェントの promptId がシナリオ構築前にこの ID を参照できる。
 const TRAJECTORY_SESSION_ID = 'web-shell-trajectory-session';
 
+// 【補足】trajectory（実行の軌跡: リクエストやツール実行の時間をタイムライン表示する画面）用の
+// session_update イベントを作るヘルパー。型定義より緩い形を渡すため `as unknown as` で二段キャストしている。
 function trajectoryUpdate(update: Record<string, unknown>): DaemonEvent {
   return {
     v: 1,
@@ -59,6 +74,7 @@ function trajectoryUpdate(update: Record<string, unknown>): DaemonEvent {
   } as unknown as DaemonEvent;
 }
 
+// 【補足】トランスクリプトの元記録 ID とセグメント ID を表す _meta を作る。リプレイ時の表示のまとまりを決める。
 function trajectoryRecordMeta(recordId: string): Record<string, unknown> {
   return {
     qwenTranscript: { sourceRecordIds: [recordId], segmentId: `${recordId}:0` },
@@ -71,12 +87,21 @@ function trajectoryRecordMeta(recordId: string): Record<string, unknown> {
  * table has to say something about: a request that failed and was retried, a
  * tool with its own duration, and a delegated round rolled up onto the call
  * that spawned it.
+ *
+ * 日本語
+ * ページ単位のリプレイが生成するのと同じ形のトランスクリプトページ。表が何か言及すべきものを網羅している:
+ * 失敗して再試行されたリクエスト、自身の所要時間を持つツール、そして委任されたラウンド
+ * （サブエージェントの処理）を、それを生み出した呼び出しにまとめて表示するもの。
+ * 【補足】timing.kind が 'request'（LLM へのリクエスト）か 'tool'（ツール実行）かで行の種類が決まり、
+ * promptId に subagentId を含むものはサブエージェント内部の処理として親の Agent 呼び出しに紐づく。
  */
 function trajectoryTranscriptEvents(sessionId: string): DaemonEvent[] {
   const agentCallId = 'call_delegate01';
   const subagentId = `general-purpose-${agentCallId}`;
   // Recorded start times, in ms from the first request. The second turn opens
   // over a minute later, which the overview cuts out of its axis.
+  // 記録された開始時刻（最初のリクエストからのミリ秒）。2 ターン目は 1 分以上後に始まるが、
+  // 概要（overview）の時間軸ではその空白が切り詰められる。
   const at = (offset: number) => 1_760_000_000_000 + offset;
   return [
     trajectoryUpdate({
@@ -246,6 +271,8 @@ function trajectoryTranscriptEvents(sessionId: string): DaemonEvent[] {
   ];
 }
 
+// 【補足】ターンがエラー（turn_error イベント）で終わったセッションのシナリオ。
+// 下の `terminal turn error` テストで、エラー行の Copy 操作の表示/非表示を検証するのに使う。
 function createTerminalTurnErrorScenario(sessionId: string) {
   return createWebShellDaemonScenario({
     sessionId,
@@ -266,6 +293,9 @@ function createTerminalTurnErrorScenario(sessionId: string) {
   });
 }
 
+// 【補足】「ゴール」（長時間の自律作業の目標）が終了状態になったことを示すイベントを作る。
+// status は 'blocked'（行き詰まり）か 'usage_limited'（トークン予算などの上限到達）。
+// 新しい V2 形式の goalState と、互換用の古い goalStatus カードの両方を同じイベントに載せている。
 function createTerminalGoalStatusEvent(
   status: 'blocked' | 'usage_limited',
   objective: string,
@@ -318,6 +348,13 @@ function createTerminalGoalStatusEvent(
  * the `settings` prop, which the standalone entry never does — so these
  * scenarios render the shell through the settings harness page, which maps
  * `?exclude=` onto that prop.
+ *
+ * 日本語
+ * 設定パネルの「ホスト側からの除外」は、ホストが `settings` プロパティを渡したときにしか存在しない。
+ * スタンドアロンのエントリはそれを決して渡さないので、これらのシナリオでは `?exclude=` をそのプロパティに
+ * 対応付ける設定ハーネスページ経由でシェルを描画する。
+ * 【補足】ここで作るのは設定項目の記述子（キー・型・ラベル・カテゴリ・現在値）の一覧で、
+ * モックデーモンの設定 API がそのまま返す。テーマ設定の現在値は撮影テーマに合わせる。
  */
 function createSettingsPanelScenario(
   theme: VisualTheme,
@@ -362,6 +399,7 @@ function createSettingsPanelScenario(
       label: 'Show Timestamps',
       // The real schema files this under General; the panel must render the
       // category set a daemon actually serves.
+      // 実際のスキーマはこれを General に分類している。パネルはデーモンが実際に返すカテゴリ構成で描画できなければならない。
       category: 'General',
       requiresRestart: false,
       default: false,
@@ -400,6 +438,7 @@ function createSettingsPanelScenario(
   });
 }
 
+// 【補足】`/settings` コマンドで設定パネルを開き、設定の取得が終わる（General のナビボタンが出る）まで待つ。
 async function openSettingsPanel(page: Page): Promise<void> {
   await submitLocalCommand(page, '/settings');
   const nav = page.getByRole('navigation', { name: 'Settings' });
@@ -408,11 +447,18 @@ async function openSettingsPanel(page: Page): Promise<void> {
   // follows the fixture's descriptor order — gate on a descriptor-derived nav
   // button instead, which renders for every group. Only a General descriptor
   // creates one, so this still cannot resolve before the settings fetch lands.
+  // 行は選択中のカテゴリ分しか描画されず、どのカテゴリが選択されるかはフィクスチャの記述子の順序に従う。
+  // そこで、全グループについて描画される「記述子由来のナビボタン」を待つ。General の記述子があるときだけ
+  // このボタンが作られるので、設定の取得が完了する前にこの待機が解決してしまうことはない。
   await expect(nav.getByRole('button', { name: /^General/ })).toBeVisible();
 }
 
 for (const theme of THEMES) {
   test.describe(`web-shell screenshots (${theme})`, () => {
+    // 【補足】Android（Pixel 7）相当の専用コンテキストで「シンプル版」入力欄を撮影する。
+    // composer-layout-harness.html（入力欄だけを描画するテスト用ページ）を開き、
+    // 空のときはマイク（音声入力）ボタン、文字があるときは送信ボタンに切り替わること、
+    // 展開/折りたたみ操作で入力が保たれることを確認してから撮影する。
     test('simple mobile composer', async ({ browser }, testInfo) => {
       const baseURL = resolveBaseURL(testInfo);
       const context = await browser.newContext({
@@ -472,6 +518,7 @@ for (const theme of THEMES) {
       }
     });
 
+    // 【補足】モバイル幅の通常入力欄（複数行の下書き入り）と、「Add to message」メニュー（ファイル参照の追加など）を撮影する。
     test('mobile composer controls', async ({ browser }, testInfo) => {
       const baseURL = resolveBaseURL(testInfo);
       const context = await browser.newContext({
@@ -504,6 +551,11 @@ for (const theme of THEMES) {
       }
     });
 
+    // 【補足】コンテキスト使用量パネル（モデルのコンテキストウィンドウのうち、システムプロンプト・ツール・
+    // メモリ・メッセージ等が何トークンずつ使っているかの内訳）を撮影する。
+    // /context-usage API を固定値でモックし（10 万トークン中 6 万使用 → 残り 40.0k）、Advanced を開いて
+    // 「Compress context」（/compress コマンドで履歴を要約して空きを作る）ボタンが押せることを確認する。
+    // `satisfies DaemonSessionContextUsageStatus` は値の型を変えずに SDK の型に適合するかだけを検査する構文。
     test('context usage', async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         supportedCommands: {
@@ -572,6 +624,8 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `context-usage-${theme}`);
     });
 
+    // 【補足】コンテキスト内訳のうち「Instruction files」（AGENTS.md などの指示ファイル）の一覧と、
+    // それをクリックしたときのファイル内容プレビューを撮影する。モックの workspaceFiles に AGENTS.md の本文を置いている。
     test('context instruction file preview', async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         workspaceCwd: '/workspace',
@@ -650,6 +704,8 @@ for (const theme of THEMES) {
       );
     });
 
+    // 【補足】右パネルの trajectory 画面（LLM リクエストとツール実行の時間をガントチャート風に並べた表示）を 4 状態で撮影する:
+    // (1) 通常表示 (2) 概要上でドラッグして範囲選択 (3) マウスホイールでズーム (4) 実時間（clock）モードへの切り替え。
     test('trajectory', async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         transcriptPage: {
@@ -673,10 +729,14 @@ for (const theme of THEMES) {
       // The failed request and its retry, the read, the delegation, the
       // subagent's own request and the second turn. The subagent's glob has
       // no row in the window, so it has nowhere to be drawn.
+      // 失敗したリクエストとその再試行、ファイル読み込み、委任（Agent）、サブエージェント自身のリクエスト、
+      // そして 2 ターン目。サブエージェントの glob はこの表示範囲に行が無いので、描画される場所が無い（計 6 本）。
       await expect(page.getByTestId('trajectory-span')).toHaveCount(6);
       await captureScreenshot(page, `trajectory-${theme}`);
 
       // The same run with a stretch of it selected on the overview.
+      // 同じ実行を、概要上で一部の区間を選択した状態で。
+      // 【補足】マウスを押したまま横に動かす（steps で途中経過も発生させる）ことでドラッグ選択を再現する。
       const plot = await page.getByTestId('trajectory-plot').boundingBox();
       expect(plot).not.toBeNull();
       const y = plot!.y + 10;
@@ -689,6 +749,7 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `trajectory-range-${theme}`);
 
       // Zoomed in on the middle of the run, the selection still drawn.
+      // 実行の中央付近にズームイン。選択範囲は描画されたまま。
       await page.mouse.move(plot!.x + plot!.width * 0.5, y);
       await page.mouse.wheel(0, -900);
       await expect(page.getByTestId('trajectory-domain')).toHaveAttribute(
@@ -700,6 +761,8 @@ for (const theme of THEMES) {
       // The whole run again, over real time: the wait before the retry and
       // the pause between turns stay on the axis. Switching drops the zoom
       // and the selection, which belong to the other axis.
+      // 実時間の軸で実行全体をもう一度。再試行前の待ち時間とターン間の休止も軸上に残る。
+      // 切り替えるとズームと選択は破棄される（それらはもう一方の軸に属するため）。
       const clock = page.getByTestId('trajectory-mode-clock');
       await clock.click();
       await expect(clock).toHaveAttribute('aria-pressed', 'true');
@@ -709,6 +772,8 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `trajectory-clock-${theme}`);
     });
 
+    // 【補足】セッション概要（Session Overview: 全セッションを表形式で一覧する画面）と、行の詳細ダイアログを撮影する。
+    // 1 件目は承認待ち、ブランチ名を非常に長くして、狭い領域でもメタデータが崩れないかを見る。
     test('session overview', async ({ page }, testInfo) => {
       const workspaceCwd = '/workspace/session-overview';
       const scenario = createWebShellDaemonScenario({
@@ -767,6 +832,8 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `session-overview-details-${theme}`);
     });
 
+    // 【補足】途中で打ち切られたセッション（needsContinuation: true）に、サイドバーで「Continue」バッジが付くことを撮影する。
+    // 実行中・通常のセッションも並べ、バッジが打ち切られたものにだけ出る状況を作っている。
     test('sidebar continuation badge', async ({ page }, testInfo) => {
       const workspaceCwd = '/workspace/continuation-badge';
       const scenario = createWebShellDaemonScenario({
@@ -803,11 +870,17 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `sidebar-continuation-badge-${theme}`);
     });
 
+    // 【補足】セッション概要で 101 件を一括削除したとき、クライアントが削除 API の上限（1 回 100 件）に合わせて
+    // 100 件 + 1 件の 2 回に分けて送ることを検証する（撮影も兼ねる）。
+    // - /sessions/delete のモックは 100 件を超える要求を 400 で拒否し、それ以外は実際にシナリオから削除する。
+    // - 現在開いているセッション（使用中）は削除対象に含めず、最後まで残ることを確認する。
+    // - ブラウザのコンソールのエラー/警告と未捕捉例外も集め、空であることを確認する。
     test('session overview bulk delete batches at the route limit', async ({
       page,
     }, testInfo) => {
       const workspaceCwd = '/workspace/session-overview-bulk-delete';
       // The mock catalog deliberately exceeds the real daemon's 100-row page cap.
+      // モックのカタログは、実際のデーモンの 1 ページ 100 行という上限をわざと超えている。
       const sessions = Array.from({ length: 101 }, (_, index) => ({
         sessionId: `bulk-delete-${index}`,
         displayName: `Bulk delete fixture ${index}`,
@@ -940,6 +1013,9 @@ for (const theme of THEMES) {
       expect(browserErrors).toEqual([]);
     });
 
+    // 【補足】会話内検索: 12 往復の会話を作り、3 番目の回答にだけ 'search-marker' を含める。
+    // 検索ボタン（入口）と、検索ダイアログで一致箇所が <mark> で強調表示された状態を撮影する。
+    // `Array.from({ length: 12 }, ...)` は長さ 12 の配列を生成する定番の書き方、`.flat()` で二重配列を平坦化する。
     test('conversation search', async ({ page }, testInfo) => {
       const events = Array.from({ length: 12 }, (_, index) => [
         userTextEvent(`Explain synthetic example ${index + 1}.`, {
@@ -975,6 +1051,7 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `conversation-search-dialog-${theme}`);
     });
 
+    // 【補足】基本的な会話画面（ユーザー発話、太字とコードブロックを含む AI の返答）を撮影する。
     test(`session transcript`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         events: [
@@ -1000,12 +1077,21 @@ for (const theme of THEMES) {
       );
       // Shiki swaps in `<pre class="shiki">` asynchronously; wait for it so the
       // code block is captured highlighted (not the plain fallback) every run.
+      // Shiki（シンタックスハイライトのライブラリ）は `<pre class="shiki">` を非同期に差し替える。それを待つことで、
+      // コードブロックが毎回（素の代替表示ではなく）ハイライト済みの状態で撮影される。
       await expect(
         page.locator('[data-web-shell-message-list] pre.shiki').first(),
       ).toBeVisible();
       await captureScreenshot(page, `session-transcript-${theme}`);
     });
 
+    // 【補足】右から左に書く言語（ヘブライ語）と左から右の英語・パス・URL・コードが混在する Markdown の表示を検証する。
+    // 1. プロンプトを送り、モックデーモンからヘブライ語混じりの返答をストリーミングで流す
+    // 2. ストリーミング中（まだハイライト前）: メッセージ・インラインコード・コードブロックに dir="auto" が付き、
+    //    CSS の unicode-bidi / direction が期待どおり（本文は rtl、インラインコードは ltr で隔離）であることを確認して撮影
+    // 3. ターン完了後: Shiki のハイライト済みコードに差し替わっても同じ bidi 設定が保たれ、
+    //    1 行目（ヘブライ語コメント）は右寄せ、2 行目（英語コード）は左寄せになっていることを座標で確認して撮影
+    // expect.poll() で、CSS が適用されるまで値を繰り返し取得して待っている。
     test(`bidirectional Markdown`, async ({ page }, testInfo) => {
       const response = [
         'שלום, פתחו את `/workspace/docs/readme.md` ואת https://example.com/docs.',
@@ -1104,9 +1190,13 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `markdown-bidirectional-settled-${theme}`);
     });
 
+    // 【補足】ゴールが利用上限（トークン予算）で止まったときのステータスカードを撮影する。
+    // 理由文（Token budget reached）は最初は折りたたまれ、「Expand details」で表示されることを確認する。
     test(`usage-limited goal status`, async ({ page }, testInfo) => {
       // Seed the compatibility card together with its canonical V2 state, as
       // emitted by both live goal updates and transcript replay.
+      // 互換用カードを、その正規の V2 状態と一緒に投入する。ライブのゴール更新とトランスクリプトのリプレイは
+      // どちらもこの形で出力するため。
       const usageLimitedGoalEvent = createTerminalGoalStatusEvent(
         'usage_limited',
         'Finish the evaluation suite',
@@ -1136,6 +1226,8 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `goal-usage-limited-${theme}`);
     });
 
+    // 【補足】ゴールが行き詰まり（blocked: ユーザーの権限が必要）になったときのステータスカードを撮影する。
+    // 内部的には互換カードの kind が 'aborted' でも、表示は「Goal aborted」ではなく「Goal blocked」になることを確認する。
     test(`blocked goal status`, async ({ page }, testInfo) => {
       const blockedGoalEvent = createTerminalGoalStatusEvent(
         'blocked',
@@ -1184,6 +1276,22 @@ for (const theme of THEMES) {
     // The reveal/hide behaviour is pinned by the opacity assertions below on
     // every viewport and on touch; the captures added a misleading preview,
     // not coverage.
+    //
+    // 日本語
+    // assert のみで撮影はしない。このシナリオは偽の turn_error を注入し、エラー行の Copy 操作（#10001）を試す。
+    // メッセージ行に「意図的に」ホバーする唯一の visual テストであり、以前の 4 枚の撮影のせいで、PR が何を
+    // 変更したかに関係なく、すべての web-shell プレビューが画面いっぱいの赤いエラー画像から始まっていた。
+    // 読み手はそのプレビューを実際の失敗だと何度も誤解した。
+    //
+    // 撮影をやめても、ホバー時のタイムスタンプが完全に見えなくなるわけではない: parallel agents のテストは
+    // `summary.click()` の後にカーソルをグループの見出し上に残すので、`parallel-agents-expanded` は残ったホバーで
+    // チップを描画し、チップが動けば差分が出る。ただしそれは偶然の副産物であって意図したカバレッジではなく、
+    // チップの位置と背景を実際に固定しているのは `visual-capture-contracts.test.ts` である。
+    //
+    // 表示/非表示の挙動は、下の opacity の assert があらゆるビューポートとタッチ環境で固定している。
+    // 撮影は誤解を招くプレビューを増やしただけで、カバレッジにはなっていなかった。
+    // 【補足】手順: (1) デスクトップ: 通常は操作ボタンが透明（opacity 0）、フォーカスやホバーで表示（1）
+    // (2) 幅 720px でも同様 (3) タッチ端末（hover: none）では常に表示されることを確認する。
     test(`terminal turn error`, async ({ browser, page }, testInfo) => {
       const baseURL = resolveBaseURL(testInfo);
       const scenario = createTerminalTurnErrorScenario(
@@ -1251,6 +1359,10 @@ for (const theme of THEMES) {
         // at 0% diff. The assertions above are what guard the touch behaviour
         // (#10001: actions stay visible without hover); the captures only added
         // two full-height error screenshots to every preview.
+        // ここではわざと撮影しない。タッチは `hover: none` なので、ホバー時のタイムスタンプチップは描画されず、
+        // この画面はそのチップを一切カバーしない。実際、チップを動かした実行でもこの 2 枚の撮影は差分 0% だった。
+        // タッチ時の挙動（#10001: ホバーなしでも操作ボタンが表示されたまま）を守っているのは上の assert であり、
+        // 撮影は全プレビューに画面いっぱいのエラー画像を 2 枚追加していただけだった。
       } finally {
         await touchContext.close();
       }
@@ -1260,6 +1372,9 @@ for (const theme of THEMES) {
       // The group renders only when a turn carries two or more background
       // Agent tool calls; seed both as completed so the rows are static and
       // leave no final answer, which keeps the turn expanded around them.
+      // このグループは、1 ターンにバックグラウンドの Agent ツール呼び出しが 2 つ以上あるときにだけ描画される。
+      // 両方を完了済みとして投入して行を静的にし、最終回答は置かない。そうするとターンはそれらを囲んで展開されたままになる。
+      // 【補足】折りたたみ状態（Parallel agents の見出し）と、クリックして展開した状態の 2 枚を撮影する。
       const agentToolCallEvent = (
         id: number,
         toolCallId: string,
@@ -1314,6 +1429,9 @@ for (const theme of THEMES) {
       // Seed a few extensions so the full-page manager renders real cards —
       // enabled + disabled, marketplace + local, with varied capability counts
       // — instead of its empty state. `capabilities` is required on every entry.
+      // 拡張機能（extension: MCP サーバーやスキル、コマンドをまとめて追加するプラグイン）をいくつか投入し、
+      // 全画面の管理画面が空状態ではなく実際のカード（有効 + 無効、マーケットプレイス + ローカル、能力の数もさまざま）を
+      // 描画するようにする。`capabilities` はすべてのエントリで必須。
       const scenario = createWebShellDaemonScenario({
         extensions: {
           extensions: [
@@ -1398,6 +1516,12 @@ for (const theme of THEMES) {
       // marketplace one and the disabled, local-source one, so a regression
       // that hides `isActive: false` or local rows fails an assertion rather
       // than only differing in the (visually reviewed) screenshot.
+      // `/extensions` コマンドで全画面の拡張機能管理画面を開く。
+      // ページ見出しを待つ: 見出しは安定した構造上のロールであり、リファクタで形が変わったりトーストやサイドバーにも
+      // 一致しうるカードの文言とは違う。これで管理「ページ」（トランスクリプトやダイアログではない）に到達できることを
+      // 証明する。次に、投入したカードがボタンのロールで描画されたことを確認する。有効なマーケットプレイスのものと、
+      // 無効でローカル由来のものの両方を確認するので、`isActive: false` やローカルの行を隠してしまうリグレッションは、
+      // （目視レビューされる）スクリーンショットの差分だけでなく assert の失敗として表れる。
       await submitLocalCommand(page, '/extensions');
       await expect(
         page.getByRole('heading', { name: 'Manage Extensions' }),
@@ -1411,6 +1535,12 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `extensions-manager-${theme}`);
     });
 
+    // 【補足】「チャンネル」= DingTalk・WeCom・Feishu・Telegram・GitHub などの外部チャット/サービスから
+    // エージェントに話しかけられるようにする接続設定。このテストはチャンネル管理画面を 3 状態で撮影する:
+    // (1) 設定済みチャンネル一覧（接続中・エラー・非表示のもの）(2) DingTalk の新規設定ダイアログ
+    // (3) 既存 dingtalk の編集画面（ペアリング要求 = 未承認ユーザーからの接続申請コード、承認済みユーザー一覧）。
+    // channelTypes は各チャンネル種別の入力フィールド定義（文字列・秘密値・列挙など）で、フォームはこれから自動生成される。
+    // addInitScript でページ読み込み前に sessionStorage へデーモン認証トークンを置き、管理 API を使える状態にする。
     test(`Channel manager`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         capabilities: {
@@ -1650,6 +1780,10 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `channel-editor-existing-${theme}`);
     });
 
+    // 【補足】GitHub チャンネルの「アクションテンプレート」（PR の CI 失敗やコメントなどのイベントごとに、
+    // 紐づいたセッションへ送るプロンプトの雛形）編集 UI を撮影する。
+    // 空の状態 → 追加ピッカーを開いた状態 → 2 件設定した状態 → 全画面表示、の 4 枚。
+    // フィールド定義は本物の GitHub チャンネルプラグインのもの（githubManagement.fields）を使う。
     test(`Channel action template editor`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         capabilities: {
@@ -1698,6 +1832,9 @@ for (const theme of THEMES) {
       // fresh draft. The pre-change renderer (one input per key, no picker
       // control behind the label) fails here instead of silently shipping an
       // old-UI capture.
+      // 基準となる確認: オンデマンド型のエディタは、新規の下書きでは追加ピッカーを表示し、行は 0 件。
+      // 変更前のレンダラー（キーごとに入力欄が 1 つずつあり、ラベルの裏にピッカーが無い）はここで失敗するので、
+      // 古い UI のキャプチャを黙って出荷してしまうことがない。
       const addPicker = editor.getByLabel('Bound Session Actions');
       await addPicker.scrollIntoViewIfNeeded();
       await expect(addPicker).toBeVisible();
@@ -1737,6 +1874,8 @@ for (const theme of THEMES) {
       );
     });
 
+    // 【補足】GitHub チャンネルのリポジトリフィルタ（どのリポジトリのイベントを受け付けるか）の編集 UI を撮影する。
+    // 既定の Off ではリポジトリ一覧欄が無く、Blocklist（列挙したもの以外すべて）を選ぶと一覧欄が出ることを確認する。
     test(`Channel repository filter editor`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         capabilities: {
@@ -1781,6 +1920,8 @@ for (const theme of THEMES) {
       // Anchors: the filter defaults to Off and the repository list stays
       // hidden until a mode is chosen. A renderer that always shows the list
       // (or lacks the field) fails here instead of shipping a stale capture.
+      // 基準となる確認: フィルタの既定値は Off で、モードを選ぶまでリポジトリ一覧は隠れたまま。
+      // 常に一覧を表示する（あるいはフィールド自体が無い）レンダラーはここで失敗し、古いキャプチャを出荷しない。
       const modeSelect = editor.getByLabel('Repository Filter');
       await modeSelect.scrollIntoViewIfNeeded();
       await expect(editor.getByLabel('Filtered Repositories')).toHaveCount(0);
@@ -1800,6 +1941,9 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `channel-repo-filter-blocklist-${theme}`);
     });
 
+    // 【補足】チャンネルイベント履歴（ポーリング・受信・タスク実行・投稿・スキップなどのジャーナル）画面を撮影する。
+    // GitHub 関連の行は PR/Issue へのリンクになり、正しい URL（pull と issues の区別を含む）を持つこと、
+    // GitHub 以外（DingTalk）の行はプレーンテキストのままであることを確認する。
     test(`Channel events`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         capabilities: {
@@ -1847,6 +1991,10 @@ for (const theme of THEMES) {
       // so this route wins. `user-gh` is deliberately absent from the channel
       // listing: it mirrors a channel inherited from user settings, whose
       // link metadata rides on the journal response instead.
+      // 共有のモックデーモンはまだジャーナルのルートを提供していない。そこで、GitHub 中心の固定ジャーナルを返すルートを
+      // 汎用ルート（catch-all）より後に登録し、こちらが優先されるようにする。`user-gh` はわざとチャンネル一覧に含めていない:
+      // これはユーザー設定から継承したチャンネルを模したもので、そのリンク用メタデータは代わりにジャーナルの応答に載って届く。
+      // 【補足】Playwright の page.route() は後から登録したものが先に評価される。
       await page.route('**/channels/events*', async (route) => {
         await route.fulfill({
           json: {
@@ -1946,6 +2094,7 @@ for (const theme of THEMES) {
       await expect(list).toBeVisible();
       // Anchored assertions: the GitHub targets must render as links with the
       // right web URLs, and the non-GitHub row must stay plain text.
+      // 基準となる確認: GitHub の対象は正しい Web URL を持つリンクとして描画され、GitHub 以外の行はプレーンテキストのままでなければならない。
       await expect(
         list
           .getByRole('link', {
@@ -1967,6 +2116,7 @@ for (const theme of THEMES) {
         'https://github.com/QwenLM/qwen-code/issues/16171',
       );
       // The inherited user-scope channel links through journal metadata.
+      // ユーザースコープから継承したチャンネルは、ジャーナルのメタデータ経由でリンクになる。
       await expect(
         list
           .getByRole('link', {
@@ -1982,6 +2132,11 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `channel-events-github-links-${theme}`);
     });
 
+    // 【補足】GitHub チャンネルの新規設定ダイアログを段階的に撮影する:
+    // (1) 既定のすっきりした表示（詳細設定は折りたたみ）(2) 詳細設定を開き、反応理由（mention 等）のチェックリスト
+    // (3) PR 監視イベントが「PR に紐づくセッションへの配信」が OFF のため無効化された状態 (4) 配信を ON にして選択した状態
+    // (5) 認証情報なしで保存して出るエラー (6) ローカル gh CLI 認証を ON にして保存すると、
+    //     PUT /channels/github-bot に useLocalGh: true が送られダイアログが閉じること。
     test(`GitHub channel editor`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         capabilities: {
@@ -2106,6 +2261,8 @@ for (const theme of THEMES) {
       // Anchor the slim default view: tuning lives behind the collapsed
       // advanced panel, so a regression that flattens it back out fails here
       // instead of shipping a stale picture.
+      // すっきりした既定表示を基準として確認する: 細かな調整項目は折りたたまれた詳細設定パネルの中にあるので、
+      // それを平らに展開し直してしまうリグレッションは、古い画像を出荷する代わりにここで失敗する。
       const advancedTrigger = page.getByRole('button', {
         name: 'Advanced settings',
       });
@@ -2113,6 +2270,7 @@ for (const theme of THEMES) {
       await expect(advancedTrigger).toHaveAttribute('data-state', 'closed');
       // The panel title must be reachable by heading navigation (a real h3
       // wrapping the trigger, not a span inside the button).
+      // パネルのタイトルは見出しナビゲーションで到達できなければならない（ボタン内の span ではなく、トリガーを包む本物の h3）。
       await expect(
         page.getByRole('heading', { name: 'Advanced settings' }),
       ).toBeVisible();
@@ -2121,6 +2279,7 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `github-channel-editor-${theme}`);
       // Expand the panel and anchor the capture to the checklist so a
       // regression that falls back to a free-text filter fails here too.
+      // パネルを開き、チェックリストを基準に撮影する。自由入力のフィルタに戻ってしまうリグレッションもここで失敗する。
       await advancedTrigger.click();
       await expect(reasonFilter.getByRole('checkbox')).toHaveCount(4);
       await expect(
@@ -2131,6 +2290,8 @@ for (const theme of THEMES) {
       // The dialog body scrolls, and the checklist sits below the fold at this
       // viewport. Capture it separately and pin that it is fully on screen, so
       // the published picture cannot quietly omit the feature it documents.
+      // ダイアログ本体はスクロールし、このビューポートではチェックリストが画面外（下）にある。別途撮影し、
+      // それが画面内に完全に収まっていることを固定する。こうすれば公開される画像が、説明すべき機能を黙って写し漏らすことはない。
       await page
         .getByText('Reason Filter', { exact: true })
         .first()
@@ -2140,6 +2301,8 @@ for (const theme of THEMES) {
       // The bound-session panel gates watch events on delivery. Capture the
       // gated state (disabled boxes + hint), then enabled with a selection,
       // so the published pictures document the dependency itself.
+      // 紐づきセッション用のパネルは、監視イベントの選択を「配信」設定に依存させている。制限された状態（無効なチェックボックス
+      // + ヒント）を撮影し、次に有効化して選択した状態を撮影する。こうして公開画像がその依存関係そのものを示すようにする。
       const watchGroup = page.getByRole('group', { name: 'PR Watch Events' });
       await watchGroup.scrollIntoViewIfNeeded();
       await expect(watchGroup).toBeInViewport({ ratio: 1 });
@@ -2205,6 +2368,9 @@ for (const theme of THEMES) {
         ]);
     });
 
+    // 【補足】既存の GitHub チャンネルを編集し、リポジトリ単位の設定行（メンション必須か・誰が話せるか・許可ユーザー）を撮影する。
+    // config.groups の '*' がチャンネル全体の既定、'qwenlm/qwen-code' が個別にカスタマイズした行、
+    // 'acme/widgets' は空（= 既定を継承）の行。各行の表示値がそれぞれ正しいかを行ごとに確認する。
     test(`GitHub channel repository settings`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         capabilities: {
@@ -2326,6 +2492,7 @@ for (const theme of THEMES) {
 
       // Anchor the capture to the rows themselves: a regression that drops them
       // must fail here rather than republish a picture of the old form.
+      // 撮影を行そのものに結び付ける: 行を落としてしまうリグレッションは、古いフォームの画像を再公開するのではなくここで失敗しなければならない。
       await expect(page.getByText('Per-repository settings')).toBeVisible();
       await expect(page.getByLabel('Require a mention')).toHaveCount(2);
       await expect(page.getByLabel('Who may speak')).toHaveCount(2);
@@ -2333,6 +2500,8 @@ for (const theme of THEMES) {
       // Scope every assertion to its own row: counting controls alone would
       // still pass if the rows were wired to the wrong repository, or if the
       // speaker boxes all showed the channel-wide list.
+      // 各 assert を自分の行に限定する: コントロールの数を数えるだけでは、行が誤ったリポジトリに紐づいていたり、
+      // 発言者欄がすべてチャンネル全体のリストを表示していたりしても通ってしまう。
       const customized = page.getByRole('group', { name: 'qwenlm/qwen-code' });
       const inheriting = page.getByRole('group', { name: 'acme/widgets' });
       await expect(customized.getByLabel('Require a mention')).toContainText(
@@ -2356,6 +2525,9 @@ for (const theme of THEMES) {
       // Browser-side proof of the auto-open mitigation: this instance stores
       // an advanced value, so the panel must open on edit, and collapsing it
       // must report the configured count instead of hiding the value silently.
+      // 自動展開による緩和策をブラウザ側で証明する: このインスタンスは詳細設定の値（pollInterval）を保存しているので、
+      // 編集時にはパネルが開いていなければならない。また折りたたんだときは、値を黙って隠すのではなく設定済みの件数
+      // （'1 configured'）を表示しなければならない。
       const advancedTrigger = page.getByRole('button', {
         name: /Advanced settings/,
       });
@@ -2371,6 +2543,9 @@ for (const theme of THEMES) {
       // row is required to fit — at this viewport the two rows together are
       // taller than the dialog body, so demanding both would fail on geometry
       // rather than on a regression.
+      // セクションのタイトルだけでなく、最後の行を画面内に入れる: そうしないと、見出しだけが写り行はすべて画面外、という
+      // 撮影になりうる。画面に収まる必要があるのは最後の行だけ。このビューポートでは 2 行合わせるとダイアログ本体より高いので、
+      // 両方を要求するとリグレッションではなく寸法の都合で失敗してしまう。
       await inheriting.evaluate((element) =>
         element.scrollIntoView({ block: 'center', inline: 'nearest' }),
       );
@@ -2378,6 +2553,8 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `github-channel-repositories-${theme}`);
     });
 
+    // 【補足】AI の返答に含まれる ```mermaid コードブロック（テキストでフローチャート等を記述する Mermaid 記法）が
+    // SVG の図として描画されることを撮影する。
     test(`mermaid diagram`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         events: [
@@ -2411,12 +2588,18 @@ for (const theme of THEMES) {
       // ~150ms timer), swapping a "rendering…" placeholder for the injected
       // `<svg id="mermaid-N">`. Wait for that SVG so the diagram is captured
       // rendered — not the placeholder — on every run.
+      // MermaidBlock は `mermaid` を遅延 import（必要になってから読み込む）し、非同期に描画する（約 150ms のタイマー後）。
+      // その際「rendering…」のプレースホルダーを、注入された `<svg id="mermaid-N">` に差し替える。
+      // その SVG を待つことで、毎回プレースホルダーではなく描画済みの図が撮影される。
       await expect(
         page.locator('[data-web-shell-message-list] svg[id^="mermaid-"]'),
       ).toBeVisible();
       await captureScreenshot(page, `mermaid-diagram-${theme}`);
     });
 
+    // 【補足】分割表示（2 つのセッションを左右に並べる）を撮影する。
+    // `?split=a,b` の URL で分割に入り、両ペインのリプレイ完了を待って撮影 → 1 つ目を最大化して撮影 →
+    // 元に戻す（こちらは撮影せず挙動だけ確認）。
     test(`split view`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         events: [
@@ -2424,6 +2607,8 @@ for (const theme of THEMES) {
           // Pane-neutral copy: the mock replays these same events into *both*
           // panes, so wording that names "the first pane" would read wrong in
           // the second one.
+          // どちらのペインにも当てはまる文言にする: モックは同じイベントを「両方」のペインにリプレイするので、
+          // 「最初のペイン」と名指しする文言だと 2 つ目のペインでおかしく読めてしまう。
           assistantTextEvent('Here are the two sessions, side by side.', {
             id: 2,
           }),
@@ -2434,6 +2619,9 @@ for (const theme of THEMES) {
       // rather than hardcoding an id: a rename/removal of the default entry
       // would otherwise surface here as a confusing SSE connection timeout
       // instead of a clear, self-explaining error.
+      // 2 つ目のペインのセッションは、ID をハードコードせずシナリオ「自身の」セッション一覧から導く:
+      // そうしないと既定エントリの名前変更や削除が、分かりやすい自己説明的なエラーではなく、
+      // 紛らわしい SSE 接続タイムアウトとしてここに表れてしまう。
       const secondSessionId = scenario.sessions.find(
         (s) => s.sessionId !== scenario.sessionId,
       )?.sessionId;
@@ -2449,6 +2637,8 @@ for (const theme of THEMES) {
       );
       // Load the primary session (this also primes the theme), then enter the
       // split via the `?split=a,b` deep link so two panes render side by side.
+      // 主セッションを読み込み（これでテーマも仕込まれる）、次に `?split=a,b` のディープリンクで分割に入り、
+      // 2 つのペインを左右に並べて描画させる。
       await gotoSession(page, scenario, daemon, theme);
       await page.goto(
         `/session/${encodeURIComponent(scenario.sessionId)}` +
@@ -2458,6 +2648,7 @@ for (const theme of THEMES) {
       await expect(page.locator('[data-testid="split-view"]')).toBeVisible();
       // Both panes reconnect on the split navigation; settle each replay so
       // neither pane is stuck on the loading state.
+      // 分割への遷移で両ペインとも再接続する。それぞれのリプレイを完了させ、どちらのペインも読み込み中で止まらないようにする。
       await completeReplay(
         page,
         daemon,
@@ -2467,6 +2658,7 @@ for (const theme of THEMES) {
       await completeReplay(page, daemon, secondSessionId, 0);
       // The maximize control only appears with 2+ panes (#6951); waiting on it
       // confirms the split actually rendered both panes.
+      // 最大化ボタンはペインが 2 つ以上あるときだけ表示される（#6951）。これを待つことで、分割が実際に両ペインを描画したと確認できる。
       await expect(
         page.getByRole('button', { name: 'Maximize pane' }).first(),
       ).toBeVisible();
@@ -2474,6 +2666,7 @@ for (const theme of THEMES) {
 
       // Maximize the first pane (#6951): it fills the split and the other pane
       // hides; the button flips to "Restore pane".
+      // 1 つ目のペインを最大化する（#6951）: 分割領域いっぱいに広がり、もう一方のペインは隠れる。ボタンは「Restore pane」に切り替わる。
       await page.getByRole('button', { name: 'Maximize pane' }).first().click();
       await expect(
         page.getByRole('button', { name: 'Restore pane' }),
@@ -2488,12 +2681,19 @@ for (const theme of THEMES) {
       // just after this click, so the capture is byte-nondeterministic between
       // identical runs — a flaky, redundant view that surfaces false-positive
       // "changed" previews unrelated to the PR under review.
+      // タイル状のレイアウトに戻す（#6951）: 単独表示のペインが分割に戻り、隠れていたペインが再表示されるので、
+      // 最大化ボタンが両ペインに戻る。復元の経路は assert する（挙動のカバレッジ）が、スクリーンショットは撮らない:
+      // 復元後のレイアウトは上の `split view` の撮影と見た目が同一であり、再表示されたペインはこのクリック直後に内容を
+      // 再描画するため、同一の実行どうしでもキャプチャがバイト単位で一致しない。それは、レビュー対象の PR と無関係な
+      // 「変更あり」の偽陽性プレビューを生む、不安定で冗長な画面になってしまう。
       await page.getByRole('button', { name: 'Restore pane' }).click();
       await expect(
         page.getByRole('button', { name: 'Maximize pane' }).first(),
       ).toBeVisible();
     });
 
+    // 【補足】サイドバーで「ユーザーの対応待ち」のセッション（権限の承認待ち・AI からの質問待ち）に
+    // 注意を引くピル（小さなラベル）が付く表示を撮影する。実行中とアイドルのセッションも並べて比較できるようにしている。
     test(`sidebar attention`, async ({ page }, testInfo) => {
       const stamp = '2026-07-03T00:00:00.000Z';
       const base = {
@@ -2545,12 +2745,18 @@ for (const theme of THEMES) {
       // ones waiting on the user. Assert on session names (present on both
       // `main` and the PR) so the frame is the same shape either way — the pill
       // itself is the PR's diff that the before/after preview surfaces.
+      // サイドバーは全セッションを一覧表示し、#6956 でユーザー待ちのものに注意ピルが追加された。セッション名
+      // （`main` にも PR にも存在する）で assert するので、どちらでも画面の形は同じになる。ピル自体が、
+      // before/after プレビューで浮かび上がる PR の差分である。
       await expect(page.getByText('Deploy to staging')).toBeVisible();
       await expect(page.getByText('Refactor auth module')).toBeVisible();
       // Assert all four sessions render (not just the two waiting ones), so a
       // regression that truncates the running or idle session is caught. The
       // running session is also the loaded one, so its name shows in the main
       // view too — scope to the sidebar landmark to keep the match unambiguous.
+      // 4 つのセッションすべて（待ち状態の 2 つだけでなく）が描画されることを assert し、実行中やアイドルのセッションを
+      // 切り詰めてしまうリグレッションを捕まえる。実行中のセッションは読み込み中のセッションでもあるので、その名前は
+      // メイン画面にも表示される。一致を一意にするため、サイドバーのランドマーク（complementary ロール）に範囲を絞る。
       const sidebar = page.getByRole('complementary');
       await expect(sidebar.getByText('Run test suite')).toBeVisible();
       await expect(sidebar.getByText('Draft release notes')).toBeVisible();
@@ -2565,6 +2771,12 @@ for (const theme of THEMES) {
       // basename ("qwen-web-shell-e2e") and the settle-wait below both depend on
       // them, so a rename of those defaults in mockDaemon.ts would otherwise
       // turn this into a cryptic "not visible" failure.
+      // 日本語
+      // Workspace が 2 つあると、サイドバーはセッションを Workspace ごとにグループ化する。
+      //
+      // 主 Workspace の cwd と読み込むセッション名は、createWebShellDaemonScenario の既定値に頼らず明示的に固定する:
+      // ベース名（"qwen-web-shell-e2e"）と下の完了待ちはどちらもそれらに依存しているので、mockDaemon.ts の既定値が
+      // 名前変更されると、この部分が意味不明な「not visible」の失敗になってしまう。
       const primaryCwd = '/tmp/qwen-web-shell-e2e';
       const primarySessionName = 'Run auth migration';
       const secondaryCwd = '/tmp/qwen-api-service';
@@ -2618,6 +2830,7 @@ for (const theme of THEMES) {
       );
       await gotoSession(page, scenario, daemon, theme);
       // Each workspace renders a section headed by its basename.
+      // 各 Workspace は、そのベース名（パスの最後の部分）を見出しにしたセクションを描画する。
       const sidebar = page.getByRole('complementary');
       await expect(
         sidebar.getByText('qwen-web-shell-e2e', { exact: true }),
@@ -2629,6 +2842,9 @@ for (const theme of THEMES) {
       // per-workspace fetch. Wait for the loaded session's row before capturing
       // so the async load has settled — otherwise the row list races the
       // screenshot and the capture differs between runs.
+      // 主 Workspace は自動で展開され、Workspace ごとの取得でセッション行を順次読み込む。撮影前に読み込み中セッションの行を
+      // 待ち、非同期の読み込みを完了させる。そうしないと行の一覧と撮影が競合し、実行ごとにキャプチャが変わってしまう。
+      // 【補足】`locator('..')` は親要素（行）を指し、aria-current="page" で現在開いているセッションだと分かる。
       const sessionRow = (name: string) =>
         sidebar.locator('[data-web-shell-session-title]').filter({
           hasText: name,
@@ -2649,6 +2865,11 @@ for (const theme of THEMES) {
       // view of the popover — without a scenario the whole selector (and the
       // empty-state composer around it) is invisible to the before/after
       // preview.
+      // 新規セッションの入力欄は、次のセッションが使う Workspace が信頼済み（trusted）かつ git リポジトリであるときだけ
+      // git モードの選択（現在のブランチ / 新しいブランチ / worktree）を提供する。また App.tsx は、セッションが
+      // 読み込まれていない間だけ意図（intent）のプロパティを配線する。そのためこの空状態がスイートで唯一のポップオーバーの
+      // 画面であり、このシナリオが無いと選択 UI 全体（とそれを囲む空状態の入力欄）が before/after プレビューから見えなくなる。
+      // 【補足】worktree = 同じリポジトリの別ブランチを別ディレクトリに展開して並行作業する git の機能。
       const workspaceCwd = '/tmp/qwen-web-shell-e2e';
       const scenario = createWebShellDaemonScenario({
         workspaceCwd,
@@ -2663,6 +2884,7 @@ for (const theme of THEMES) {
       await gotoNewSession(page, theme);
 
       // Closed: the composer chip advertising the current git mode.
+      // 閉じた状態: 現在の git モードを示す入力欄のチップ。
       const chip = page.locator('[data-testid="git-mode-chip"]');
       await expect(chip).toBeVisible();
       await captureScreenshot(page, `git-mode-chip-${theme}`);
@@ -2671,6 +2893,9 @@ for (const theme of THEMES) {
       // an option is visible (not just the chip's aria-label) so a regression
       // that fails to open the popover fails here, not only in the visually
       // reviewed screenshot.
+      // 開いた状態: 3 モード（現在 / 新ブランチ / worktree）のポップオーバー。（チップの aria-label だけでなく）選択肢が
+      // 見えていることを assert するので、ポップオーバーが開かないリグレッションは、目視レビューされるスクリーンショット
+      // だけでなくここでも失敗する。
       await chip.click();
       await expect(
         page.getByText('Current branch', { exact: true }),
@@ -2679,6 +2904,8 @@ for (const theme of THEMES) {
 
       // #7668 keeps this sub-state open. Match the option by role — its label
       // spans a name + description span, so getByText is ambiguous.
+      // #7668 によりこのサブ状態は開いたまま保たれる。選択肢はロールで一致させる。ラベルが名前と説明の 2 つの span に
+      // またがっているので、getByText では曖昧になる。
       const popover = page.locator('[data-slot="popover-content"]');
       await popover.getByRole('radio', { name: /New branch/ }).click();
       const branchInput = page.locator('[data-testid="git-mode-branch-input"]');
@@ -2688,6 +2915,9 @@ for (const theme of THEMES) {
       // pre-fix dismissal landed ~100ms later, so an immediate assertion still
       // passed. Settle past that window and re-assert, so a re-dismissal hard-fails
       // here — mirroring the functional web-shell.git-mode.spec.ts.
+      // #7668 のリグレッション防止: 入力欄はクリック時に一瞬表示されるが、修正前は約 100ms 後に閉じてしまっていたため、
+      // 直後の assert は通ってしまった。その時間帯をやり過ごしてから再度 assert し、再び閉じてしまう場合はここで確実に
+      // 失敗させる。機能テスト web-shell.git-mode.spec.ts と同じ考え方。
       await page.waitForTimeout(300);
       await expect(popover).toBeVisible();
       await expect(branchInput).toBeVisible();
@@ -2697,6 +2927,7 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `git-mode-branch-${theme}`);
     });
 
+    // 【補足】入力欄に `/` を入れたときに出るスラッシュコマンドのメニューを撮影する。
     test(`slash menu`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario();
       const daemon = await installScenario(
@@ -2711,11 +2942,18 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `slash-menu-${theme}`);
     });
 
+    // 【補足】PR 監視ページ（3 件の監視、うち 1 件は人の判断待ち）と、予約タスク画面に出る PR 監視カードを撮影する。
+    // watch() は既定値に上書き分（over）をスプレッドで合成する小さなファクトリ関数、ago(分) は固定時刻から遡った ISO 文字列を返す。
+    // /scheduled-tasks のモックは、一定間隔で `/autofix-pr tick` を実行する予約タスク（gate コマンドで実行要否を判定）を返す。
     test(`PR watches`, async ({ page }, testInfo) => {
       // The PR watches page and a watch's scheduled-task card render only
       // from `GET /autofix-pr/watches`, which no other scenario answers. One
       // watch fixes in the background with an item for a person, one runs in
       // a terminal, one's PR merged with nothing running it.
+      // PR 監視ページと、監視の予約タスクカードは `GET /autofix-pr/watches` からしか描画されず、他のどのシナリオもそれに
+      // 応答しない。1 つ目の監視は人向けの項目を伴ってバックグラウンドで修正中、2 つ目は端末で実行中、3 つ目は PR が
+      // マージ済みで何も実行していない。
+      // 【補足】PR 監視（autofix PR watch）= 指定した PR の CI 失敗やレビューコメントを監視し、AI が自動で修正を試みる機能。
       const scenario = createWebShellDaemonScenario({
         capabilities: {
           features: [
@@ -2852,6 +3090,7 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `scheduled-task-pr-watch-${theme}`);
     });
 
+    // 【補足】`/model` コマンドで開くモデル選択ダイアログを撮影する。
     test(`model dialog`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario();
       const daemon = await installScenario(
@@ -2866,6 +3105,7 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `model-dialog-${theme}`);
     });
 
+    // 【補足】`/theme` コマンドで開くテーマ選択ダイアログを撮影する。
     test(`theme dialog`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario();
       const daemon = await installScenario(
@@ -2880,6 +3120,9 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `theme-dialog-${theme}`);
     });
 
+    // 【補足】設定パネルの「Archived conversations（アーカイブ済みの会話）」画面を撮影する。
+    // セッション一覧 API をモックし、クエリ archiveState=archived のときだけアーカイブ済みセッションを 1 件返す。
+    // URL のパスから Workspace の cwd をデコードして、応答のセッションに埋め込んでいる。
     test('archived conversations settings', async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         capabilities: {
@@ -2926,6 +3169,8 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `archived-settings-${theme}`);
     });
 
+    // 【補足】設定パネル全体を撮影する。設定ハーネスページ（gotoSettingsHarness）経由で開き、
+    // UI・Tools・Model などのカテゴリが並び、Model カテゴリでモデル管理ブロックが表示されることを確認する。
     test(`settings panel`, async ({ page }, testInfo) => {
       const scenario = createSettingsPanelScenario(theme);
       const daemon = await installScenario(
@@ -2935,6 +3180,9 @@ for (const theme of THEMES) {
       );
       // The mock daemon has no GET /workspace/models route; answer with an
       // empty list so the model block renders providers without an error hint.
+      // モックデーモンには GET /workspace/models のルートが無い。空の一覧で応答し、モデルブロックがエラーヒントなしで
+      // プロバイダーを描画するようにする。
+      // 【補足】GET 以外は route.fallback() で、先に登録された（モックデーモン側の）ハンドラに処理を委ねる。
       await page.route('**/workspace/models', async (route) => {
         if (route.request().method() === 'GET') {
           await route.fulfill({ json: { models: [] } });
@@ -2954,6 +3202,9 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `settings-panel-${theme}`);
     });
 
+    // 【補足】ホストがモデル管理の「追加」「削除」を許可しない（allowAdd/allowDelete: false）場合の設定パネルを撮影する。
+    // 管理対象のモデル（Managed Test Model）を 1 件追加し、モデルは一覧表示されるが「+ Add Model」や「Delete」ボタンが
+    // 出ないこと、一方で許可されている操作のボタンは表示されることを確認する。
     test('settings panel with model management disabled', async ({
       page,
     }, testInfo) => {
@@ -3040,6 +3291,9 @@ for (const theme of THEMES) {
       );
     });
 
+    // 【補足】ホスト（Web Shell を埋め込むアプリ）が特定の設定項目を除外した場合の設定パネルを撮影する。
+    // 除外: チャット幅・モデル管理・Fast Model・タイムスタンプ表示・Web 検索。
+    // 除外された行が消え、表示項目が無くなったカテゴリ（Tools）はナビから消え、一部だけ除外されたカテゴリは残ることを確認する。
     test(`settings panel with host exclusions`, async ({ page }, testInfo) => {
       const scenario = createSettingsPanelScenario(theme);
       const daemon = await installScenario(
@@ -3065,10 +3319,13 @@ for (const theme of THEMES) {
 
       // Excluded rows vanish, and a category left with nothing visible —
       // here Tools — drops out of the nav entirely.
+      // 除外された行は消え、表示するものが何も残らないカテゴリ（ここでは Tools）はナビゲーションから丸ごと消える。
       const nav = page.getByRole('navigation', { name: 'Settings' });
       await expect(nav.getByRole('button', { name: /^Tools/ })).toHaveCount(0);
       // Rows render only for the active category, so the chat-width absence
       // is observable only after opening UI — pin the category itself first.
+      // 行は選択中のカテゴリ分しか描画されないので、チャット幅が無いことは UI カテゴリを開いて初めて観測できる。
+      // まずカテゴリ自体を確定させる。
       await nav.getByRole('button', { name: /^UI/ }).click();
       await expect(page.getByText('Theme', { exact: true })).toBeVisible();
       await expect(page.getByText('Chat width', { exact: true })).toHaveCount(
@@ -3076,6 +3333,7 @@ for (const theme of THEMES) {
       );
       // General lost only `setting:timestamps`, so the category keeps its nav
       // button and its surviving rows while the excluded row leaves.
+      // General が失ったのは `setting:timestamps` だけなので、カテゴリはナビボタンと残りの行を保ち、除外された行だけが消える。
       await nav.getByRole('button', { name: /^General/ }).click();
       await expect(
         page.getByText('Auto-update', { exact: true }),
@@ -3094,6 +3352,7 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `settings-panel-exclusions-${theme}`);
     });
 
+    // 【補足】ツール実行の許可を求めるパネル（permission request: AI がファイル編集やコマンド実行をする前にユーザーへ承認を求める）を撮影する。
     test(`permission panel`, async ({ page }, testInfo) => {
       const scenario = createWebShellDaemonScenario({
         events: [permissionRequestEvent('perm-visual', { id: 1 })],
@@ -3111,6 +3370,7 @@ for (const theme of THEMES) {
       await captureScreenshot(page, `permission-panel-${theme}`);
     });
 
+    // 【補足】ファイル編集の承認カードに、変更差分（diff）と Workspace 外への書き込み警告が両方表示されることを撮影する。
     test(`edit approval diff`, async ({ page }, testInfo) => {
       // Edit permission_request payloads carry the change as a `{ type: 'diff',
       // path, oldText, newText }` content block alongside outside-workspace
@@ -3119,6 +3379,11 @@ for (const theme of THEMES) {
       // change without seeing it (#11966). Seed the exact shape
       // `permissionUtils.buildPermissionRequestContent` emits so a regression
       // in either the adapter or the approval card resurfaces here.
+      // ファイル編集の permission_request のペイロードは、変更内容を `{ type: 'diff', path, oldText, newText }` の
+      // コンテンツブロックとして、Workspace 外への書き込み警告と一緒に運ぶ。以前の Web Shell のアダプターは diff ブロックを
+      // 捨てていたため、承認カードには警告しか表示されず、ユーザーは変更内容を見ないままファイル変更を承認していた（#11966）。
+      // `permissionUtils.buildPermissionRequestContent` が出力するのとまったく同じ形を投入し、アダプターと承認カードの
+      // どちらかでリグレッションが起きればここで再発が見えるようにする。
       const scenario = createWebShellDaemonScenario({
         events: [
           {
@@ -3171,17 +3436,24 @@ for (const theme of THEMES) {
       ).toBeVisible();
       // The diff renderer paints deletion/addition rows before any option is
       // chosen — this is exactly what the pre-fix approval card was missing.
+      // diff の描画は、どの選択肢も選ばれる前に削除行/追加行を表示する。これこそ修正前の承認カードに欠けていたもの。
       await expect(page.getByText('hello world')).toBeVisible();
       await expect(page.getByText('hello Qwen')).toBeVisible();
       await captureScreenshot(page, `edit-approval-diff-${theme}`);
     });
 
+    // 【補足】コードレビュー結果の成果物を専用画面で開いた状態と、その全画面表示を撮影する。
     test(`code review artifact`, async ({ page }, testInfo) => {
       // The dedicated code-review renderer is gated three ways: the
       // `session_artifacts` capability, an artifact whose metadata marks it
       // `code_review`, and a readable workspace file behind it. Without a
       // scenario seeding all three, the whole detail view stays invisible to
       // the before/after preview.
+      // 専用のコードレビュー表示は 3 つの条件で有効になる: `session_artifacts` 機能、メタデータで `code_review` と
+      // 示された成果物（artifact）、そしてその裏にある読み取り可能な Workspace のファイル。この 3 つをすべて投入する
+      // シナリオが無いと、詳細画面全体が before/after プレビューから見えないままになる。
+      // 【補足】artifact = エージェントが record_artifact ツールで「成果物」として登録したファイル。ここではレビュー結果の JSON。
+      // reviewDocument は判定（verdict）、指摘（findings）、件数集計（counts）を含むレビュー結果の本体。
       const reviewPath = '.qwen/reviews/pr-1234.json';
       const reviewDocument = {
         schemaVersion: 1,
@@ -3305,6 +3577,8 @@ for (const theme of THEMES) {
       // Open the artifact card the turn outputs render for the recorded
       // artifact; the right panel then loads the workspace file and renders
       // the dedicated detail view instead of the generic file preview.
+      // 記録された成果物についてターンの出力に描画される成果物カードを開く。すると右パネルが Workspace のファイルを読み込み、
+      // 汎用のファイルプレビューではなく専用の詳細画面を描画する。
       await page
         .locator('[data-web-shell-message-list]')
         .getByRole('button', { name: 'Open', exact: true })
@@ -3321,12 +3595,16 @@ for (const theme of THEMES) {
       // The witness row — the executed evidence the witness rule delivers to
       // the author; gating the shot on it keeps this scenario a coverage
       // witness for the field, not just for the card.
+      // witness の行（witness ルールが作成者に届ける、実際に実行して得た証拠）。撮影をこれにゲートすることで、
+      // このシナリオがカードだけでなくこのフィールドのカバレッジの証人にもなる。
       await expect(page.getByText('forced a 1ms timeout')).toBeVisible();
       await captureScreenshot(page, `code-review-artifact-${theme}`);
 
       // Fullscreen is only reachable once the panel is open; without
       // expanding it here, the toggle and the fullscreen surface stay
       // invisible to the before/after preview.
+      // 全画面表示はパネルを開いて初めて到達できる。ここで展開しないと、切り替えボタンと全画面表示は
+      // before/after プレビューから見えないままになる。
       await page
         .getByRole('button', { name: 'Fullscreen', exact: true })
         .click();
@@ -3341,6 +3619,8 @@ for (const theme of THEMES) {
       // Escape shrinks the panel back to its dock. Assert the restore
       // path without a second capture: the docked layout is the same
       // view as the code-review-artifact shot above.
+      // Escape でパネルはドック位置に戻る。復元の経路は 2 枚目の撮影なしで assert する: ドック表示は
+      // 上の code-review-artifact の撮影と同じ画面だからである。
       await page.keyboard.press('Escape');
       await expect(
         page.locator('[class*="artifactPanelFullscreen"]'),
@@ -3350,10 +3630,13 @@ for (const theme of THEMES) {
       ).toBeVisible();
     });
 
+    // 【補足】狭い画面（390px）でドロワーとして浮動表示される右パネルを全画面化した状態を撮影する。
     test(`drawer fullscreen`, async ({ page }, testInfo) => {
       // The floating drawer's fullscreen path is styled independently of the
       // docked surface (width, rounding, borders, safe-area padding); at a
       // narrow viewport the panel floats, so capture it there.
+      // 浮動ドロワーの全画面表示は、ドック表示とは独立にスタイルが定義されている（幅、角丸、枠線、セーフエリアの余白）。
+      // 狭いビューポートではパネルが浮動表示になるので、そこで撮影する。
       const reportPath = 'reports/summary.json';
       const reportJson = JSON.stringify({
         summary: 'Drawer fullscreen visual check',
@@ -3412,6 +3695,8 @@ for (const theme of THEMES) {
 
       // Below the (min-width: 1001px) dock breakpoint the panel floats in a
       // drawer instead of docking.
+      // （min-width: 1001px）のドック切り替え幅より狭いと、パネルはドックせずドロワー内に浮動表示される。
+      // 【補足】ドロワーはポータル（data-web-shell-portal-root: 本体 DOM の外に描画する領域）内に出るので、そこから探す。
       await page.setViewportSize({ width: 390, height: 844 });
       await page
         .locator('[data-web-shell-message-list]')
@@ -3432,6 +3717,7 @@ for (const theme of THEMES) {
 
       // Escape shrinks the surface back to the drawer width; the drawer
       // itself stays open.
+      // Escape で表示はドロワーの幅に戻る。ドロワー自体は開いたまま。
       await page.keyboard.press('Escape');
       await expect(page.locator('aside[class*="panelFullscreen"]')).toHaveCount(
         0,

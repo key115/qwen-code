@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: createSessionManager()（session-manager-factory.ts）のスモークテスト。
+// 既定構成（FileSystemSessionReader + transcript ストア）の StandardSessionManager が組み立てられ、
+// SessionManager インターフェースの主要メソッドを備えていることだけを確認する（動作の詳細は
+// domain/impl/manager/standard-session-manager.test.ts が担当）。
 import { describe, expect, it } from 'vitest';
 import { createSessionManager } from './session-manager-factory.js';
 

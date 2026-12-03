@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: request_shutdown ツール（request-shutdown.ts の RequestShutdownTool）の単体テスト。
+// このツールはチームリーダーが特定のチームメイト（エージェント）に終了を要求するための制御用ツールで、
+// 実処理は TeamManager.requestShutdown() に委譲される。主な検証点:
+//   - TeamManager への委譲、チーム無し/存在しない宛先のエラー化
+//   - スキーマに message フィールドが無いこと（本文を運べない＝send_message と役割を分離）
+//   - チームメイトやワークフローのサブエージェントからは呼べないこと（権限の多層防御）
+//   - 既定の権限が 'ask' であること、空文字の宛先を拒否すること
 import { describe, it, expect, vi } from 'vitest';
 import { RequestShutdownTool } from './request-shutdown.js';
 import { BackgroundTaskRegistry } from '../agents/background-tasks.js';
@@ -13,6 +20,8 @@ import { runWithAgentContext } from '../agents/runtime/agent-context.js';
 
 const DEFAULT_MODE = 'default' as ApprovalMode;
 
+// 【補足】テスト用の最小 Config。teamManager を渡さなければ null（＝チームが無い状態）になる。
+// `opts?.x ?? 既定値` は「opts が undefined なら undefined、さらに null/undefined なら既定値」の意味。
 function makeTeamConfig(opts?: {
   teamManager?: {
     requestShutdown: (...args: unknown[]) => Promise<void>;
@@ -51,6 +60,9 @@ describe('RequestShutdownTool', () => {
     // The whole point of splitting this out of send_message (#9276): this tool
     // cannot carry text, and send_message cannot carry control. Neither can
     // impersonate the other.
+    // send_message からこのツールを分けた理由そのもの（#9276）: このツールは本文を運べず、
+    // send_message は制御（終了要求）を運べない。どちらも相手になりすますことはできない。
+    // 【補足】そのためパラメータスキーマのプロパティが 'to' だけであることを確認している。
     const tool = new RequestShutdownTool(makeTeamConfig());
     const schema = tool.schema.parametersJsonSchema as {
       properties: Record<string, unknown>;
@@ -63,6 +75,11 @@ describe('RequestShutdownTool', () => {
     // this path should be unreachable. Kept as defence in depth: reaching it
     // would mean a registry was built without `forSubAgent`, and requestShutdown
     // writes the mailbox entry as `from: LEADER_NAME`.
+    // 登録の段階で、サブエージェント用コンテキストのレジストリにはこのツールが入らないので、
+    // この経路には本来到達しないはず。多層防御として残している: ここに到達するということは
+    // `forSubAgent` なしでレジストリが作られたことを意味し、requestShutdown は
+    // メールボックスに `from: LEADER_NAME`（リーダー名義）で書き込んでしまうからだ。
+    // 【補足】runWithTeammateIdentity でチームメイト（attacker）として実行し、拒否されることを確認する。
     const requestShutdown = vi.fn().mockResolvedValue(undefined);
     const tool = new RequestShutdownTool(
       makeTeamConfig({ teamManager: { requestShutdown } }),
@@ -84,6 +101,7 @@ describe('RequestShutdownTool', () => {
     expect(requestShutdown).not.toHaveBeenCalled();
   });
 
+  // 【補足】TeamManager が null（チーム未作成）なら「No active team」エラーになる。
   it('errors without an active team', async () => {
     const tool = new RequestShutdownTool(makeTeamConfig());
     const invocation = tool.build({ to: 'bob' });
@@ -93,6 +111,7 @@ describe('RequestShutdownTool', () => {
     expect(result.llmContent).toContain('No active team');
   });
 
+  // 【補足】TeamManager が例外を投げた場合、例外を外に漏らさずツールエラー（result.error）に変換する。
   it('surfaces an unknown teammate as a tool error', async () => {
     const requestShutdown = vi
       .fn()
@@ -112,6 +131,10 @@ describe('RequestShutdownTool', () => {
   // `forSubAgent`. The workflow fast path reuses the leader's own registry
   // untouched, and that one does contain this tool — so the runtime check has
   // to catch any subagent-like context, not just a teammate identity.
+  // サブエージェント用レジストリにこのツールが無いことで守れるのは、`forSubAgent` 付きで
+  // 作られたレジストリだけだ。ワークフローの高速経路（fast path）はリーダー自身のレジストリを
+  // そのまま再利用し、そこにはこのツールが含まれる。だから実行時チェックは、チームメイト身元だけでなく
+  // サブエージェント的なコンテキスト全般を捕まえなければならない。
   it('refuses a workflow subagent reusing the leader registry', async () => {
     const requestShutdown = vi.fn().mockResolvedValue(undefined);
     const tool = new RequestShutdownTool(
@@ -128,6 +151,8 @@ describe('RequestShutdownTool', () => {
   // Pinned because the value is deliberate: 'allow' would let AUTO
   // short-circuit the classifier for an action that ends another agent's
   // participation.
+  // 意図的な値なので固定している: 'allow' にすると、AUTO モードで分類器（classifier）による判定を
+  // 素通りしてしまう。他エージェントの参加を終わらせる操作なのでそれは避けたい。
   it('defaults to ask so AUTO still routes through the classifier', async () => {
     const tool = new RequestShutdownTool(makeTeamConfig());
     const invocation = tool.build({ to: 'bob' });
@@ -136,6 +161,8 @@ describe('RequestShutdownTool', () => {
 
   // The schema accepts '' and '   ' — `type: string` plus `required` does not
   // exclude them — so the guard is reachable.
+  // スキーマは '' や '   ' を受け付けてしまう（`type: string` と `required` だけでは除外できない）ので、
+  // 実装側のガードに実際に到達しうる。
   it('rejects an empty or whitespace-only recipient', async () => {
     const requestShutdown = vi.fn().mockResolvedValue(undefined);
     const tool = new RequestShutdownTool(

@@ -16,9 +16,19 @@ import {
 } from './agent.js';
 import type { HttpRequest } from './http.js';
 
+// 【補足】このファイルの役割: agent.ts（デスクトップリレーのループバック HTTP エンドポイント
+// GET /status・POST /connect・POST /disconnect の処理）の単体テスト。
+// OS 依存の処理（承認ダイアログ・プロセス終了・状態ファイル・リレー起動）は AgentContext として注入される設計なので、
+// ここでは vi.fn() のモックやメモリ上の record 変数に差し替えて、HTTP の振る舞いだけを検証する。
+// 重点はセキュリティ: 別サイトのページや DNS リバインディングからの操作を拒否し、
+// 手元の人の承認なしにこのコンピューターでコードを実行させないこと。
+//
+// 【補足】ORIGIN は接続元の Web Shell ページのオリジン、HOST はリレーが待ち受けるループバックのアドレス。
 const ORIGIN = 'https://devbox.example:4170';
 const HOST = '127.0.0.1:47821';
 
+// 【補足】既定の AgentContext を作るヘルパー。承認は常に許可、プロセスは常に自分のもの、時刻は固定。
+// record（active.json に相当するリレーの状態）はクロージャ内の変数に保持し、record() / setRecord() で読み書きする。
 function context(overrides: Partial<AgentContext> = {}) {
   let record: RelayRecord | undefined;
   const ctx: AgentContext = {
@@ -47,6 +57,7 @@ function context(overrides: Partial<AgentContext> = {}) {
   };
 }
 
+// 【補足】HttpRequest を組み立てるヘルパー。Host ヘッダーは既定で正しいループバックアドレスを入れる。
 function req(
   method: string,
   path: string,
@@ -63,6 +74,13 @@ const connectBody = JSON.stringify({
 });
 
 describe('handleHttpRequest', () => {
+  // 【補足】承認ダイアログの同時実行を防ぐロック（acquireConsentLock）の検証:
+  // 1. 1 件目の /connect で承認ダイアログを表示中（answer が呼ばれるまで未決）
+  // 2. その間に別ページから来た 2 件目は、ダイアログを出さずに 409 consent_busy で拒否
+  // 3. 1 件目を拒否（false）すると 403 になり、ロックが解放される
+  // 4. ダイアログ自体が例外になった場合も例外を伝えつつロックを解放し、リレーは起動しない
+  // ダイアログの連打で利用者に誤って許可させる攻撃を防ぐための仕組み。
+  // let answer!: の ! は「後で必ず代入される」と型チェッカーに伝える明確な代入アサーション（definite assignment）。
   it('rejects concurrent approvals before prompting and releases admission after denial', async () => {
     let held = false;
     let answer!: (allowed: boolean) => void;
@@ -104,6 +122,8 @@ describe('handleHttpRequest', () => {
     expect(ctx.startRelay).not.toHaveBeenCalled();
   });
 
+  // 【補足】Host ヘッダーが 127.0.0.1:47821 でない（例: evil.example が DNS リバインディングで 127.0.0.1 を指している）場合は
+  // 421 Misdirected Request で拒否し、CORS ヘッダーも返さないこと。
   it('refuses a foreign Host so a rebound DNS name cannot reach the relay', async () => {
     const { ctx } = context();
     const outcome = await handleHttpRequest(
@@ -117,6 +137,8 @@ describe('handleHttpRequest', () => {
     expect(outcome.headers['access-control-allow-origin']).toBeUndefined();
   });
 
+  // 【補足】ブラウザーの CORS プリフライト（OPTIONS）に、許可オリジンと Private Network Access の許可ヘッダー
+  // （公開サイトからローカルネットワーク宛てのリクエストを許すための opt-in）を返すこと。
   it('answers the preflight with CORS and the private-network opt-in', async () => {
     const { ctx } = context();
     const outcome = await handleHttpRequest(
@@ -130,6 +152,9 @@ describe('handleHttpRequest', () => {
     });
   });
 
+  // 【補足】正常系: 承認ダイアログに「このコンピューターでコードを実行できる」旨を表示し、許可されたら 202 を返す。
+  // 状態ファイルには connecting として記録するがトークン（secret）は保存しない。
+  // リレーの起動は応答を返した後（outcome.after）に行う（ブラウザーを待たせないため）。
   it('asks the person at the computer, records the relay, and starts it after the reply', async () => {
     const { ctx, record } = context();
     const outcome = await handleHttpRequest(
@@ -156,6 +181,7 @@ describe('handleHttpRequest', () => {
     );
   });
 
+  // 【補足】202 を返した後のリレー起動に失敗した場合、after() 自体は例外を投げず、状態ファイルに failed とエラーメッセージを記録すること（/status でページに伝わる）。
   it('records a relay startup failure after returning the accepted response', async () => {
     const { ctx, record } = context({
       startRelay: vi.fn(async () => {
@@ -176,6 +202,7 @@ describe('handleHttpRequest', () => {
     });
   });
 
+  // 【補足】利用者が拒否したら 403 denied を返し、リレーも起動せず状態も記録しないこと。
   it('reports a declined request and starts nothing', async () => {
     const { ctx, record } = context({ askConsent: vi.fn(async () => false) });
     const outcome = await handleHttpRequest(
@@ -188,6 +215,7 @@ describe('handleHttpRequest', () => {
     expect(record()).toBeUndefined();
   });
 
+  // 【補足】Origin ヘッダーの無いリクエスト（ブラウザー以外からの呼び出し等）では承認ダイアログすら出さずに拒否すること。
   it('never asks for a request without an Origin', async () => {
     const { ctx } = context();
     const outcome = await handleHttpRequest(
@@ -198,6 +226,7 @@ describe('handleHttpRequest', () => {
     expect(ctx.askConsent).not.toHaveBeenCalled();
   });
 
+  // 【補足】既にリレーが動いているときに新しい接続が承認されたら、古いリレープロセスを終了させてから置き換えること。
   it('replaces a running relay once the new one is approved', async () => {
     const { ctx, setRecord } = context();
     setRecord({
@@ -216,6 +245,7 @@ describe('handleHttpRequest', () => {
     expect(ctx.terminate).toHaveBeenCalledWith(42);
   });
 
+  // 【補足】/status の active（接続中のセッション情報）は、接続を開始したページと同じオリジンにだけ見せる。他サイトにはバージョンしか返さない。
   it('shows the connection only to the page that started it', async () => {
     const { ctx, setRecord } = context();
     setRecord({
@@ -243,6 +273,7 @@ describe('handleHttpRequest', () => {
     expect(JSON.parse(other.body)).toEqual({ ok: true, version: '0.1.5' });
   });
 
+  // 【補足】記録上は connected でも、そのプロセスがもう存在しない（ownsProcess が false）なら stopped として報告すること。
   it('reads a relay that died without saying so as stopped', async () => {
     const { ctx, setRecord } = context({ ownsProcess: () => false });
     setRecord({
@@ -261,6 +292,7 @@ describe('handleHttpRequest', () => {
     expect(JSON.parse(outcome.body).active.phase).toBe('stopped');
   });
 
+  // 【補足】/disconnect は接続を開始したページのオリジンからだけ受け付け、他サイトからは 409 で拒否してプロセスに触れないこと。
   it('disconnects only for the page that connected', async () => {
     const { ctx, setRecord, record } = context();
     setRecord({
@@ -288,6 +320,8 @@ describe('handleHttpRequest', () => {
     expect(record()).toMatchObject({ pid: null, phase: 'stopped' });
   });
 
+  // 【補足】記録に processIdentity が無い場合、pid が OS により別プロセスへ再利用されている可能性があるので、
+  // 誤って無関係なプロセスを終了させないよう terminate を呼ばないこと。
   it('does not signal a reused pid without the recorded relay identity', async () => {
     const { ctx, setRecord } = context({ ownsProcess: () => true });
     setRecord({
@@ -308,6 +342,7 @@ describe('handleHttpRequest', () => {
 });
 
 describe('parseConnectBody / consentMessage', () => {
+  // 【補足】/connect の本文検証: JSON でない、http(s) 以外のスキーム、URL 内の認証情報をそれぞれ理由付きの文字列で拒否し、正しければ workspace 指定も含めて返すこと。
   it('validates the daemon URL, session and workspace', () => {
     expect(parseConnectBody('{')).toBe('body is not JSON');
     expect(
@@ -335,6 +370,7 @@ describe('parseConnectBody / consentMessage', () => {
     });
   });
 
+  // 【補足】ページのオリジンと接続先デーモンが別サイトの場合、承認ダイアログで両方を明示して利用者に注意を促すこと。
   it('names both sites when the page and the session differ', () => {
     const message = consentMessage('https://page.example', {
       daemonUrl: 'https://devbox.example:4170/',
@@ -345,10 +381,13 @@ describe('parseConnectBody / consentMessage', () => {
   });
 });
 
+// 【補足】テスト用のメモリ上の双方向ストリーム（Duplex、Java でいう入出力ストリームのペア）。
+// push() で受信データを流し込み、_write で書き込まれた応答を written に溜める。本物の TCP ソケットの代わりに使う。
 class MemorySocket extends Duplex {
   readonly written: string[] = [];
   override _read(): void {
     // Data is pushed by the test.
+    // データはテストから push される。
   }
   override _write(
     chunk: Buffer,
@@ -361,6 +400,8 @@ class MemorySocket extends Duplex {
 }
 
 describe('serveConnection', () => {
+  // 【補足】承認ダイアログ表示中にブラウザー側が接続を切った（ソケット破棄）後で利用者が許可しても、
+  // 既存のリレーを止めたり新しいリレーを起動したりせず、状態ファイルも変えないこと（応答を受け取れない要求を実行しない）。
   it('leaves the working relay untouched when approval arrives after disconnecting the request', async () => {
     let approve!: (allowed: boolean) => void;
     const { ctx, record, setRecord } = context({
@@ -396,6 +437,7 @@ describe('serveConnection', () => {
     expect(record()).toBe(previous);
   });
 
+  // 【補足】ソケットから HTTP リクエストを読み、HTTP/1.1 の応答（CORS ヘッダー付き）を書いてから閉じること。
   it('answers an HTTP request and closes', async () => {
     const { ctx } = context();
     const socket = new MemorySocket();

@@ -29,8 +29,25 @@ import type { PermissionCheckContext } from '../permissions/types.js';
 import { PermissionManager } from '../permissions/permission-manager.js';
 import { buildPermissionCheckContext } from '../core/permission-helpers.js';
 
+// 【補足】このファイルの役割: cron_create ツールの「ゲート（gate）」機能のテスト。
+// ゲートとは、ジョブが発火するたびにモデルの外で実行されるシェルコマンドで、何か出力したときだけ
+// プロンプトを届ける（出力が無ければその回はスキップ）。無人で繰り返し実行されるため、
+// 登録時の権限確認が安全上とても重要になる。このファイルでは主に次を検証する:
+// - 確認ダイアログが Monitor ツールと同じ exec 形式で出ること
+// - 承認モード（DEFAULT / AUTO / YOLO）ごとに、ゲートが確認・許可されていなければ登録を拒否すること
+//   （cron-create.ts の assertGateApproved()）
+// - 明示的な deny ルールがあればどのモードでも拒否すること
+// - デーモン経由（sessionMode: 'current'）でもゲートと承認状態が引き継がれること
+// - シェルでの包み込みやバックグラウンド実行など危険・無意味なゲートを検証段階で弾くこと
+// 仕様の背景は docs/design/2026-10-21-scheduled-task-gate.md を参照。
+
 let tmpDir: string;
 
+// 【補足】Config スタブを作る。over で上書きできる項目:
+// - mode: 承認モード（既定 DEFAULT）
+// - evaluate: PermissionManager.evaluate() の代わり。未指定なら権限マネージャー無し（null）
+// - creator: デーモン側のタスク作成関数（sessionMode: 'current' 用）
+// `over: {...} = {}` は引数のデフォルト値（省略時は空オブジェクト）。
 function makeConfig(
   over: {
     mode?: ApprovalMode;
@@ -54,6 +71,7 @@ function makeConfig(
   } as unknown as Config & { _scheduler: CronScheduler };
 }
 
+// 【補足】各テスト共通の引数: 2 分ごとに ./probe.sh をゲートとして実行し、出力があればプロンプトを届ける。
 const params = {
   cron: '*/2 * * * *',
   prompt: 'Handle the events below.',
@@ -68,16 +86,21 @@ describe('CronCreateTool gate', () => {
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cron-create-gate-'));
     Storage.setRuntimeBaseDir(tmpDir);
+    // 【補足】既定は YOLO モード（確認なしで全承認）にし、権限以外の仕様を単純に検証できるようにする。
+    // 権限が関わるテストは個別に makeConfig() し直す（その前に古いスケジューラを destroy() してタイマーを止める）。
     config = makeConfig({ mode: ApprovalMode.YOLO });
     tool = new CronCreateTool(config);
   });
 
   afterEach(async () => {
+    // 【補足】スケジューラ内部のタイマーを止めないと、テスト終了後も動き続けて他のテストに影響する。
     config._scheduler.destroy();
     Storage.setRuntimeBaseDir(null);
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】ゲート付きのセッション内限定ジョブが作られ、このプロセス内では gateApproved: true
+  // （登録時に確認済み）として記録されることを確認する。これが無いと初回発火時に再度ブロックされる。
   it('creates a session-only gated job and marks it confirmed in this process', async () => {
     const result = await tool.build(params).execute(signal());
     expect(result.error).toBeUndefined();
@@ -91,6 +114,9 @@ describe('CronCreateTool gate', () => {
     });
   });
 
+  // 【補足】永続ジョブでは gate と同じ値が condition にも書かれる（ダウングレード用ヒューズ）。
+  // 古いバイナリは gate を知らず無条件に発火させてしまうが、空でない condition があれば安全側に倒して
+  // 実行しないため。現バージョンでは gate があるので「旧形式の condition 付きタスク」とは見なされない。
   it('persists a durable gated task with its downgrade fuse', async () => {
     const result = await tool
       .build({ ...params, durable: true })
@@ -101,6 +127,9 @@ describe('CronCreateTool gate', () => {
     expect(taskHasLegacyCondition(task!)).toBe(false);
   });
 
+  // 【補足】ゲートがあると確認ダイアログは exec 形式（コマンド実行の承認）になり、「常に許可」で保存される
+  // 権限ルールは Monitor(...) 形式、警告には無人実行される旨とスケジュールが入る。
+  // ゲートが無ければ通常の info ダイアログのまま。
   it('shows the exec dialog with Monitor rules for a gate and the info dialog otherwise', async () => {
     const details = (await tool
       .build(params)
@@ -118,6 +147,7 @@ describe('CronCreateTool gate', () => {
     expect(plain.type).not.toBe('exec');
   });
 
+  // 【補足】DEFAULT モード（都度確認）: ダイアログで承認したか、保存済みルールで許可されたゲートだけを受け付ける。
   describe('in default mode', () => {
     beforeEach(() => {
       config._scheduler.destroy();
@@ -133,6 +163,8 @@ describe('CronCreateTool gate', () => {
       expect(config._scheduler.list()).toHaveLength(0);
     });
 
+    // 【補足】getConfirmationDetails() で得たダイアログの onConfirm を ProceedOnce で呼び、
+    // ユーザーが承認した状況を再現してから execute() する。
     it('accepts the gate once the exec dialog was answered', async () => {
       const invocation = tool.build(params);
       const details = await invocation.getConfirmationDetails(signal());
@@ -142,6 +174,8 @@ describe('CronCreateTool gate', () => {
       expect(config._scheduler.list()[0]?.gateApproved).toBe(true);
     });
 
+    // 【補足】ゲートの権限判定は cron_create ではなく「monitor ツールでこのコマンドを実行する」として
+    // 問い合わせることを、evaluate に渡されたコンテキストで確認する。
     it('accepts a gate that a saved rule allows, evaluated as a monitor call', async () => {
       const evaluate = vi.fn(async () => 'allow');
       config._scheduler.destroy();
@@ -162,6 +196,13 @@ describe('CronCreateTool gate', () => {
     // takes the allow fast path around it, in which case nobody has looked
     // at the command. `evaluate` answers the tool-only lookup and the
     // monitor lookup separately.
+    //
+    // 日本語
+    // AUTO モードでは分類器（classifier）が入力に含まれるゲートを見て判断する ―― ただし、素の allow ルールが
+    // 許可の高速経路で分類器を素通りさせた場合は、誰もコマンドを見ていないことになる。
+    // `evaluate` はツール名だけの問い合わせ（cron_create）と monitor の問い合わせに別々の答えを返す。
+    // 【補足】rules(tool, monitor) は「cron_create への答え」と「monitor への答え」を指定して
+    // evaluate のモック（vi.fn）を作るヘルパー。withRules() はそれを使って Config とツールを作り直す。
     const rules = (tool: string, monitor: string) =>
       vi.fn(async (ctx: PermissionCheckContext) =>
         ctx.toolName === 'cron_create' ? tool : monitor,
@@ -175,6 +216,8 @@ describe('CronCreateTool gate', () => {
 
     it('accepts the gate the classifier saw when no bare rule skipped it', async () => {
       // `ask` on the monitor lookup: only a deny there would refuse it.
+      // monitor の問い合わせは `ask`: そこが deny のときだけ拒否される。
+      // 【補足】cron_create 側は 'default'（ルール無し）なので分類器が実際にゲートを見た扱いになり、受理される。
       const evaluate = withRules(rules('default', 'ask'));
       const result = await tool.build(params).execute(signal());
       expect(result.error).toBeUndefined();
@@ -190,6 +233,8 @@ describe('CronCreateTool gate', () => {
     it('refuses a gate an explicit Monitor deny rule covers, with no cron_create rule', async () => {
       // A real permission manager: no `cron_create` rule, so the classifier
       // path would otherwise accept the gate before ever asking about it.
+      // 本物の権限マネージャーを使う: `cron_create` のルールは無いので、deny を確認しなければ
+      // 分類器の経路がゲートについて尋ねる前に受理してしまうところ。
       const pm = new PermissionManager({
         getPermissionsAllow: () => undefined,
         getPermissionsAsk: () => undefined,
@@ -212,6 +257,8 @@ describe('CronCreateTool gate', () => {
       expect(config._scheduler.list()).toHaveLength(0);
     });
 
+    // 【補足】cron_create の素の allow ルールで高速経路を通った（＝分類器がゲートを見ていない）場合は、
+    // monitor として許可されていない限り拒否する。
     it('refuses a gate that a bare cron_create allow rule let through unseen', async () => {
       withRules(rules('allow', 'ask'));
       const result = await tool.build(params).execute(signal());
@@ -225,6 +272,11 @@ describe('CronCreateTool gate', () => {
       // A real permission manager: `cron_create(prompt:…)` grants this very
       // call, so the flow took the allow fast path and no classifier ran. A
       // name-only lookup would miss it; the gate must still pass on its own.
+      // 本物の権限マネージャーを使う: `cron_create(prompt:…)` はまさにこの呼び出しを許可するので、
+      // 権限フローは許可の高速経路を通り分類器は走らなかった。ツール名だけの問い合わせではこれを見逃すが、
+      // それでもゲートは単独で（monitor として）審査を通らなければならない。
+      // 【補足】前半の 2 つの expect で「引数付きなら allow、名前だけなら default」という前提を確かめてから、
+      // ツール側が引数付きのコンテキスト（buildPermissionCheckContext）で判定し拒否することを確認する。
       const pm = new PermissionManager({
         getPermissionsAllow: () => [
           'cron_create(prompt:Handle the events below.)',
@@ -257,6 +309,7 @@ describe('CronCreateTool gate', () => {
       expect(config._scheduler.list()).toHaveLength(0);
     });
 
+    // 【補足】cron_create が allow でも、monitor としても allow されていれば受理される。
     it('accepts that gate once a Monitor rule covers the command', async () => {
       withRules(rules('allow', 'allow'));
       const result = await tool.build(params).execute(signal());
@@ -265,6 +318,8 @@ describe('CronCreateTool gate', () => {
     });
   });
 
+  // 【補足】monitor として deny されたゲートは、YOLO モードでもダイアログで承認しても拒否する。
+  // 実行時のランナーは毎回の発火で最初に deny を確認するため、登録しても永遠にブロックされるだけだから。
   it.each([
     ['yolo mode', ApprovalMode.YOLO, false],
     ['the exec dialog', ApprovalMode.DEFAULT, true],
@@ -290,6 +345,8 @@ describe('CronCreateTool gate', () => {
     },
   );
 
+  // 【補足】ダイアログに表示するコマンドと、保存・実行されるゲート文字列が完全に一致することを確認する。
+  // 表示用に正規化したものと実際に実行するものがずれると、ユーザーが承認していないコマンドが走りかねない。
   it.each([
     'FOO=1 ./probe.sh',
     '  ./probe.sh  ',
@@ -308,6 +365,7 @@ describe('CronCreateTool gate', () => {
     },
   );
 
+  // 【補足】sessionMode: 'current' では、ゲートがデーモン側の作成関数への依頼にそのまま渡ることを確認する。
   it('threads the gate to the current-session creator', async () => {
     const requests: Array<Parameters<CurrentSessionScheduledTaskCreator>[0]> =
       [];
@@ -347,6 +405,13 @@ describe('CronCreateTool gate', () => {
     // run unattended. The daemon writes the task file and returns its id; this
     // session's scheduler installs the job on its next reload, and that job
     // must carry the confirmation or its first fire is blocked.
+    //
+    // 日本語
+    // DEFAULT モードでゲートを許可するルールも無い: 無人実行を許すのはダイアログでの確認だけ。
+    // デーモンがタスクファイルを書いて ID を返し、このセッションのスケジューラは次の再読み込みでジョブを組み込む。
+    // そのジョブは確認済みの状態を引き継いでいなければならず、さもないと初回の発火がブロックされる。
+    // 【補足】creator のモックは updateCronTasks() で実際にタスクファイルへ書き込み、デーモンの動作を再現する。
+    // 最後に enableDurable() でファイルを読み込ませ、gateApproved が true になっていることを確かめる。
     config._scheduler.destroy();
     config = makeConfig({
       mode: ApprovalMode.DEFAULT,
@@ -397,6 +462,8 @@ describe('CronCreateTool gate', () => {
   it('removes the task and refuses when the daemon drops a requested gate', async () => {
     // A daemon that predates gated tasks stores the task without its gate and
     // echoes none back: left alone, the task would run at every slot.
+    // ゲート付きタスクに未対応の古いデーモンは、ゲート無しでタスクを保存し、ゲートを返さない:
+    // 放置するとタスクは毎スロット実行されてしまう。そのためツールはタスクを削除してエラーを返す。
     config._scheduler.destroy();
     config = makeConfig({
       mode: ApprovalMode.YOLO,
@@ -427,6 +494,8 @@ describe('CronCreateTool gate', () => {
     expect(await readCronTasks(tmpDir)).toEqual([]);
   });
 
+  // 【補足】上のケースで削除にも失敗した場合（removeDurable を EACCES で失敗させる）、残ってしまった
+  // タスク ID と「cron_delete で消すまで毎スロット実行される」旨をエラーに含め、モデルが対処できるようにする。
   it('names the ungated task left behind when removing it fails', async () => {
     config._scheduler.destroy();
     config = makeConfig({
@@ -452,6 +521,8 @@ describe('CronCreateTool gate', () => {
   it('refuses a gate wrapped in a shell, whose rebuilt script the rules would read', () => {
     // Adjacent quotes end the script early: the rules would see `cat` and
     // the shell would run `touch`.
+    // 隣接するクォートでスクリプトが早く終わってしまう: 権限ルールは `cat` を見るが、
+    // シェルは `touch` を実行してしまう。そのため `bash -c` 等でシェルに包んだゲートは検証段階で拒否する。
     expect(() =>
       tool.build({
         ...params,
@@ -461,6 +532,8 @@ describe('CronCreateTool gate', () => {
     expect(config._scheduler.list()).toHaveLength(0);
   });
 
+  // 【補足】単発ジョブにゲートは付けられない。ゲートが何も出力しなければ、唯一の発火機会が
+  // 何も届けずに消費されてしまうため。
   it('rejects a gate on a one-shot task, which a quiet gate would consume', async () => {
     const result = await tool
       .build({ ...params, cron: '30 14 28 2 *', recurring: false })
@@ -469,6 +542,9 @@ describe('CronCreateTool gate', () => {
     expect(config._scheduler.list()).toHaveLength(0);
   });
 
+  // 【補足】build() 時の検証で拒否されるゲートの例: 空文字・空白のみ、`&` によるバックグラウンド実行
+  // （シェルに包んだ場合や nohup/sudo/command/env を前置した場合も含む）。バックグラウンド実行では
+  // ゲートの出力・終了コードで発火を判断できないため。
   it.each([
     '',
     '   ',
@@ -484,6 +560,7 @@ describe('CronCreateTool gate', () => {
     expect(() => tool.build({ ...params, gate })).toThrow(/gate/);
   });
 
+  // 【補足】長さ上限（2048 文字）超過と、コメントだけで何も実行しないゲートは、それぞれ専用の理由で拒否される。
   it.each([
     ['past the cap', 'x'.repeat(2049), 'must be at most 2048 characters'],
     [
@@ -495,6 +572,8 @@ describe('CronCreateTool gate', () => {
     expect(() => tool.build({ ...params, gate })).toThrow(reason);
   });
 
+  // 【補足】AUTO モードの分類器に渡す入力（toAutoClassifierInput）にゲートが含まれることを確認する。
+  // 分類器がゲートを見られないと、危険なコマンドを含むタスクを見逃してしまう。
   it('forwards the gate to the auto-mode classifier', () => {
     expect(tool.toAutoClassifierInput(params)).toMatchObject({
       gate: './probe.sh',

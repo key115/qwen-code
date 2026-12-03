@@ -3,6 +3,18 @@
 //! Chromium の既存プロファイルへの接続に向けて、
 //! Linux の AT-SPI で対象を厳密に特定してセットアップする。
 
+// 【補足】このファイルの役割:
+// 利用者が普段使っている Chrome/Edge 等（既存プロファイル）に AI エージェントが CDP で接続できるよう、
+// ブラウザの設定ページ（Chrome なら chrome://inspect/#remote-debugging）を開き、
+// 「このブラウザインスタンスでリモートデバッグを許可」チェックボックスを AT-SPI 経由で ON にする。
+// - 呼び出し元: platform-linux/src/browser_platform.rs の setup_existing_profile_endpoint()
+//   （enable）、commit_existing_profile_setup()（commit_pending）、abort_existing_profile_setup()（abort_pending）。
+// - 製品ごとの URL・見出し・チェックボックス文言は cua-driver-core/src/browser/setup_descriptor.rs の
+//   BrowserSetupDescriptor にまとまっている。
+// - 安全のため「承認されたウィンドウの、本物の設定ページの、ただ 1 つのチェックボックス」と証明できたときだけ操作し、
+//   失敗時は SetupUiHandle を使って副作用（開いたタブ・ON にした設定）を巻き戻す。
+// - ここの関数はブロッキング処理（sleep や AT-SPI 呼び出し）なので、呼び出し側が spawn_blocking で実行する。
+
 use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
@@ -20,6 +32,7 @@ fn refusal(code: BrowserRefusalCode, message: impl Into<String>) -> BrowserRefus
     BrowserRefusal::new(code, message)
 }
 
+// 【補足】ノードの name / value / description のいずれかが expected と（前後空白・大文字小文字を無視して）一致するか。
 fn field_equals(node: &AtspiNode, expected: &str) -> bool {
     [
         node.name.as_deref(),
@@ -36,6 +49,14 @@ fn role_is(node: &AtspiNode, accepted: &[&str]) -> bool {
     accepted.iter().any(|candidate| role == *candidate)
 }
 
+// 【補足】現在の AT-SPI ツリーが「本物の設定ページ」を表示していると証明できるかを判定する。
+// 条件は「ページの身元（exact_identity）」と「見出しの一致（exact_heading）」の両方。
+// ページの身元は次のどちらかで証明する:
+// (a) アドレスバーの値が設定 URL と完全一致（exact_url）
+// (b) 自分で設定 URL へ移動した直後（trusted_navigation）で、ページタイトルが一致し、
+//     かつアドレスバーに矛盾する別 URL が表示されていない
+// (b) は、アドレスバーの値を AT-SPI で読めないブラウザがあるための代替手段。
+// 見出しだけ・タイトルだけでは Web ページに偽装されうるので不十分としている。
 fn setup_page_proven(
     nodes: &[AtspiNode],
     descriptor: &BrowserSetupDescriptor,
@@ -73,6 +94,9 @@ fn setup_page_proven(
     exact_identity && exact_heading
 }
 
+// 【補足】本物の設定ページ上の「リモートデバッグ許可」チェックボックスを一意に特定する。
+// ページが未証明・見つからない → Ok(None)、1 つ → Ok(Some)、複数 → 誤操作を避けるため Err。
+// `<'a>` はライフタイム引数で、「戻り値の参照は引数 nodes と同じ期間だけ有効」とコンパイラに伝えている。
 fn exact_setup_checkbox<'a>(
     nodes: &'a [AtspiNode],
     descriptor: &BrowserSetupDescriptor,
@@ -100,6 +124,9 @@ fn exact_setup_checkbox<'a>(
     }
 }
 
+// 【補足】設定ページが期限内に準備完了しなかったときのエラーメッセージ。
+// Linux の Chromium は既定ではページ内容（レンダラー）のアクセシビリティツリーを公開しないため、
+// --force-renderer-accessibility 付き起動かスクリーンリーダー利用が必要だと案内する。
 fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
     format!(
         "the exact {} remote-debugging setup page did not become ready; on Linux, existing-profile setup requires the browser's complete AT-SPI tree (launch Chromium-family browsers with --force-renderer-accessibility, or use a screen reader that enables full renderer accessibility)",
@@ -107,6 +134,8 @@ fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
     )
 }
 
+// 【補足】対象ウィンドウを前面化した状態で body を実行する（XTest のキー/マウス入力は前面ウィンドウに届くため）。
+// browser_consent_ui.rs にも同じヘルパーがある。
 fn with_target_foreground<T>(
     _pid: u32,
     window_id: u64,
@@ -117,6 +146,7 @@ fn with_target_foreground<T>(
     }
 }
 
+// 【補足】Ctrl+W を送って現在のタブ（一時的に開いた設定タブ）を閉じる。
 fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
     with_target_foreground(pid, window_id, || {
         {
@@ -161,6 +191,9 @@ fn exact_omnibox<'a>(
 /// Whether the omnibox currently holds exactly the fixed setup URL.
 ///
 /// アドレスバーの現在の値が、設定ページの固定 URL と完全に一致するかどうか。
+///
+/// 【補足】現在この関数を呼んでいるのはテストだけで、本番の trusted_setup_navigation() では使われていない
+/// （Linux の Chromium はアドレスバーの値を AT-SPI で読めないため、読み戻しの代わりに移動先ページを確認している）。
 fn omnibox_holds_setup_url(node: &AtspiNode, descriptor: &BrowserSetupDescriptor) -> bool {
     node.value
         .as_deref()
@@ -187,6 +220,30 @@ fn omnibox_holds_setup_url(node: &AtspiNode, descriptor: &BrowserSetupDescriptor
 /// accurate refusal.
 ///
 /// 承認済みのウィンドウで所定の設定ページへ移動する。
+///
+/// macOS・Windows のアダプターと同様に、URL を 1 文字ずつキー入力で合成するのではなく、
+/// アクセシビリティ API で URL 全体をアドレス欄に書き込み、読み戻して反映を確認してから
+/// Enter を 1 回だけ押して確定する。`set_text_contents` は UIA の `ValuePattern::SetValue`、
+/// AppKit の `AXValue` に相当する AT-SPI の機能である。
+///
+/// ここでは 1 文字ずつの合成は不適切だった。XTEST のキーシンボル検索はキーボード配列に依存し、
+/// wlroots の仮想キーボードは記号を落とすため、`chrome://inspect` が `inspect` として届くことがあった。
+/// アドレスバーはそれを検索語と解釈し、黙って検索エンジンの結果ページへ移動してしまう。
+/// 後続の処理はこれを「読み込みの遅い設定ページ」と区別できず、利用者を他人の Web サイトに
+/// 置き去りにしたまま準備待ちのタイムアウトを報告していた。値を一括で書けば配列依存がなくなり、
+/// 読み戻しで残った文字化けも即座に正確な拒否に変えられる。
+///
+/// 【注意: 実装との差異】上の説明（アクセシビリティ API で書き込み、アドレス欄を読み戻す）は
+/// 現在の実装と異なる。実装はクリップボード経由の貼り付け（Ctrl+A → Ctrl+V）で URL を入力し、
+/// アドレス欄の読み戻しは行わず、移動先のページタイトルを確認している（関数内のコメント参照）。
+/// 「URL を一括で渡してキー配列依存をなくす」という目的は同じ。
+///
+/// 【補足】処理の流れ:
+/// 1. Ctrl+T で新しいタブを開き、Ctrl+L でアドレス欄にフォーカス
+/// 2. アドレス欄が AT-SPI ツリーに現れるまで待つ（1 つに特定できなければ失敗）
+/// 3. 利用者のクリップボードを退避 → 設定 URL を書き込み → Ctrl+A, Ctrl+V で貼り付け → クリップボードを復元
+/// 4. Enter で移動を確定
+/// 5. ページタイトルが設定ページのものになるまで待つ。期限切れなら実際に表示中のページ名を添えて失敗
 fn trusted_setup_navigation(
     pid: u32,
     window_id: u64,
@@ -195,6 +252,9 @@ fn trusted_setup_navigation(
     // A fresh tab, so the setup page never displaces a page the user was on.
     // `ctrl+l` then focuses the address field. Both are single letters, so
     // neither depends on the keyboard layout the way punctuation does.
+    // 新しいタブを開くので、利用者が見ていたページが設定ページに置き換わることはない。
+    // 続いて `ctrl+l` でアドレス欄にフォーカスする。どちらも 1 文字の英字キーなので、
+    // 記号のようにキーボード配列に左右されることはない。
     let focus_omnibox = || -> anyhow::Result<()> {
         with_target_foreground(pid, window_id, || {
             {
@@ -241,6 +301,17 @@ fn trusted_setup_navigation(
     // arrives in one operation, with no per-keysym synthesis to be mistranslated
     // by the active layout or dropped by a virtual-keyboard seat. `ctrl+a` and
     // `ctrl+v` are plain letters, so they carry no layout dependency of their own.
+    //
+    // 日本語
+    // URL はキーボードではなくクリップボード経由で渡す。
+    //
+    // Chromium の AT-SPI ブリッジはアドレスバーへの EditableText 書き込みを受け付けないため、
+    // macOS（`AXValue`）や Windows（`ValuePattern::SetValue`）が頼るアクセシビリティ経由の値設定は
+    // ここでは使えない。貼り付けなら本当に重要な性質は保てる: 正確な文字列が 1 回の操作で届き、
+    // キーシンボル単位の合成がないので、現在のキー配列による誤変換や仮想キーボードによる欠落が起きない。
+    // `ctrl+a` と `ctrl+v` も単なる英字なので、それ自体はキー配列に依存しない。
+    // 【補足】`use` を関数の途中に書くと、そのスコープ内だけで有効なインポートになる
+    // （read_text / write_text はトレイトのメソッドなので、トレイトを use しないと呼べない）。
     use cua_driver_core::clipboard::ClipboardBackend;
     let clipboard = crate::clipboard::LinuxClipboard::new();
     let restore = clipboard.read_text().ok().flatten();
@@ -262,6 +333,7 @@ fn trusted_setup_navigation(
 
     // Commit. Enter is the one synthesized keystroke left, and it carries no
     // layout dependency.
+    // 確定する。Enter が残る唯一の合成キー入力で、これもキー配列に依存しない。
     with_target_foreground(pid, window_id, || {
         {
             crate::input::send_key_xtest("enter", &[])
@@ -275,6 +347,14 @@ fn trusted_setup_navigation(
     // Proving the tab actually arrived at the fixed setup page is the stronger
     // check anyway: it fails for a mistyped URL, a hijacked search, and a
     // redirect alike, and it names what was reached instead of timing out.
+    //
+    // 日本語
+    // 入力内容ではなく移動先を検証する。Chromium はアドレスバーの読み取れるテキストを AT-SPI で
+    // 一切公開しない（URL が入っていても Value インターフェースも Text の内容も無い）ため、
+    // Windows・macOS のアダプターが行うアドレス欄の読み戻しはここでは使えない。
+    // いずれにせよ「タブが実際に固定の設定ページへ到達した」ことの証明の方が強い確認である:
+    // URL の打ち間違い、検索への乗っ取り、リダイレクトのどれでも失敗し、タイムアウトではなく
+    // 実際に到達したページ名を示せる。
     let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
     loop {
         let tree =
@@ -319,6 +399,16 @@ fn trusted_setup_navigation(
 ///
 /// 対象ウィンドウのアクセシビリティーツリーをたどる。スナップショットがその
 /// 一つのウィンドウだけに限られていると確認できない場合は、処理を拒否する。
+///
+/// AT-SPI はプロセスごとに 1 つのツリーを公開するため、複数ウィンドウを表示しているブラウザでは
+/// 全ウィンドウのコントロールがまとめて見える（開いている設定ページごとに「このブラウザインスタンスで
+/// リモートデバッグを許可」チェックボックスが 1 つずつ見えることもある）。そのためツリー全体から
+/// ラベルでコントロールを探すと、呼び出し元が指定していないウィンドウのものを見つけてしまいうる。
+/// ウィンドウ単位に限定されていることを証明して初めて、「指定ウィンドウだけを操作する」という
+/// 約束が仮定ではなく実際のものになる。
+///
+/// 【補足】tree.trusted は AT-SPI バスに到達でき信頼できるツリーが取れたか、tree.window_scoped は
+/// ツリーが window_id のトップレベルだけに絞り込めたかを表す（crate::atspi::walk_tree が設定）。
 fn window_scoped_tree(
     pid: u32,
     window_id: u64,
@@ -344,6 +434,13 @@ fn window_scoped_tree(
     Ok(tree)
 }
 
+// 【補足】セットアップ操作の状態と「行った副作用」を記録するハンドル。後から巻き戻し（abort）や
+// 後始末（close_for_success）をするために使う。
+// - trusted_setup_navigation: 自分で設定ページへ移動したか（setup_page_proven の証明方法に影響）
+// - enable_attempted: チェックボックスの AT-SPI アクションを実行済みか
+// - trusted_checkbox_fallback_attempted: Edge 向けの実クリック代替を試したか
+// - pub の各フラグ（opened_setup_page 等）: 呼び出し側へ報告する副作用（タブを開いた・設定を ON にした・
+//   ウィンドウを前面化した・OS 全体へ入力を注入した 等）
 pub struct SetupUiHandle {
     pid: u32,
     window_id: u64,
@@ -359,6 +456,8 @@ pub struct SetupUiHandle {
 }
 
 impl SetupUiHandle {
+    // 【補足】自分が ON にしたリモートデバッグ設定を OFF に戻す。ON にしていなければ何もせず true。
+    // チェック済みのチェックボックスを再特定できた場合だけアクションを実行し、成功したかを返す。
     fn rollback_remote_debugging(&mut self) -> bool {
         if !self.enabled_remote_debugging {
             return true;
@@ -377,6 +476,9 @@ impl SetupUiHandle {
         restored
     }
 
+    // 【補足】失敗時の巻き戻し。設定を元に戻し、一時タブを閉じ、行った副作用と巻き戻し結果を
+    // setup_side_effects として error の detail に添えて返す（元の detail は "cause" に移す）。
+    // `mut self`（所有権ごと受け取る）なので、abort 後にハンドルは使えなくなる＝二重巻き戻しを型で防いでいる。
     pub fn abort(mut self, error: BrowserRefusal) -> BrowserRefusal {
         let enabled_remote_debugging = self.enabled_remote_debugging;
         let restored_remote_debugging = self.rollback_remote_debugging();
@@ -401,6 +503,9 @@ impl SetupUiHandle {
         }))
     }
 
+    // 【補足】成功時の後始末。設定は残したまま、一時的に開いた設定タブだけを閉じる。
+    // 閉じる前に「今の前面タブが本当に設定ページか」を再確認し、違えば利用者のタブを閉じないよう abort する。
+    // 戻り値: タブを開いていなければ None、閉じたら Some(true)。
     pub fn close_for_success(mut self) -> Result<Option<bool>, BrowserRefusal> {
         if !self.opened_setup_page {
             return Ok(None);
@@ -424,6 +529,8 @@ impl SetupUiHandle {
         Ok(Some(true))
     }
 
+    // 【補足】abort から使われるベストエフォートのタブクローズ。設定ページと確認できたときだけ閉じ、
+    // 閉じられたかを返す（タブを開いていなければ None）。
     pub fn close(self) -> Option<bool> {
         if !self.opened_setup_page {
             return None;
@@ -436,13 +543,20 @@ impl SetupUiHandle {
     }
 }
 
+// 【補足】保留中セットアップのキー (pid, window_id)。
 type PendingSetupKey = (u32, u64);
 
+// 【補足】成功したが commit/abort 待ちのセットアップを保持するプロセス全体で共有の表。
+// OnceLock は「最初のアクセス時に一度だけ初期化される」静的変数（Java の遅延初期化シングルトンに相当）。
+// setup_existing_profile_endpoint() と commit/abort の呼び出しが別リクエストになるため、間でハンドルを保持する必要がある。
 fn pending_setups() -> &'static Mutex<HashMap<PendingSetupKey, SetupUiHandle>> {
     static PENDING: OnceLock<Mutex<HashMap<PendingSetupKey, SetupUiHandle>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// 【補足】ハンドルを保留表に登録する。同じウィンドウで既に保留中のセットアップがあれば、
+// 新しい方を巻き戻して BrowserBindingAmbiguous を返す（どちらを確定すべきか曖昧になるため）。
+// drop(pending) で先にロックを解放してから abort しているのは、abort 中の UI 操作の間ロックを握り続けないため【推測】。
 pub fn retain_pending(
     pid: u32,
     window_id: u64,
@@ -460,6 +574,7 @@ pub fn retain_pending(
     Ok(())
 }
 
+// 【補足】保留中のハンドルを取り出して close_for_success() で確定する。戻り値は設定タブを閉じたか。
 pub fn commit_pending(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> {
     let handle = pending_setups()
         .lock()
@@ -474,6 +589,7 @@ pub fn commit_pending(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> 
     Ok(handle.close_for_success()?.unwrap_or(false))
 }
 
+// 【補足】保留中のハンドルを取り出して巻き戻す。ハンドルが無ければその旨を detail に記録して error を返す。
 pub fn abort_pending(pid: u32, window_id: u64, error: BrowserRefusal) -> BrowserRefusal {
     match pending_setups().lock().unwrap().remove(&(pid, window_id)) {
         Some(handle) => handle.abort(error),
@@ -483,6 +599,17 @@ pub fn abort_pending(pid: u32, window_id: u64, error: BrowserRefusal) -> Browser
     }
 }
 
+// 【補足】リモートデバッグ設定を有効化するメイン処理。
+// 1. ウィンドウ単位のツリーを取得し、既に設定ページが表示されているかを確認
+//    - 表示済み → 新しいタブは開かない（副作用なしのハンドル）
+//    - 未表示 → trusted_setup_navigation() で新規タブに設定ページを開く（副作用フラグを立てたハンドル）
+// 2. 期限（EXISTING_PROFILE_SETUP_READY_TIMEOUT）まで 100ms 間隔でチェックボックスの状態を見る:
+//    - ON → 完了。自分が操作して ON になったなら enabled_remote_debugging = true
+//    - OFF で未操作 → AT-SPI のアクションでトグル
+//    - OFF のまま（Edge のみ）→ 前面化して XTest で実クリックを 1 回だけ試す
+//      （Edge は AT-SPI のアクションでは切り替わらない場合があるため【推測】）
+//    - 状態不明 → 拒否
+// 3. どの失敗でも handle.abort() で副作用を巻き戻してからエラーを返す
 pub fn enable(
     pid: u32,
     window_id: u64,
@@ -639,6 +766,7 @@ mod tests {
     use super::*;
     use cua_driver_core::browser::{existing_profile_setup_descriptor, BrowserProduct};
 
+    // 【補足】テストでは Google Chrome 用の設定手順（URL・見出し・チェックボックス文言）を使う。
     fn descriptor() -> &'static BrowserSetupDescriptor {
         existing_profile_setup_descriptor(BrowserProduct::GoogleChrome).unwrap()
     }
@@ -663,6 +791,12 @@ mod tests {
         }
     }
 
+    // 【補足】setup_page_proven の証明ルールを網羅的に検証する:
+    // - URL + タイトル + 見出しがそろえばチェックボックスが見つかる
+    // - タイトルが無くても、URL と見出しが一致すれば可
+    // - アドレスバーが無くページ表示だけでは不可（偽装対策）。ただし自分で移動した直後（true）なら可
+    // - アドレスバーの値が取得できない（None）だけなら矛盾とはみなさない
+    // - アドレスバーに別 URL が見えている場合は、自分で移動した直後でも不可
     #[test]
     fn checkbox_requires_exact_url_heading_and_unique_action() {
         let mut checkbox = node("check box", descriptor().checkbox_label, None, &["toggle"]);
@@ -727,6 +861,8 @@ mod tests {
         );
     }
 
+    // 【補足】タイムアウト時のメッセージに、Linux で必要な前提（完全な AT-SPI ツリーと
+    // --force-renderer-accessibility）が書かれていることを検証する。利用者が自力で解決できるようにするため。
     #[test]
     fn setup_timeout_explains_linux_renderer_accessibility_precondition() {
         let message = setup_not_ready_message(descriptor());
@@ -738,6 +874,7 @@ mod tests {
         node("entry", "Address and search bar", value, &["activate"])
     }
 
+    // 【補足】アドレス欄の特定が「1 つなら成功・無ければ None・複数なら拒否」であることを検証する。
     #[test]
     fn omnibox_selection_is_exact_or_refused() {
         let nodes = vec![
@@ -760,6 +897,11 @@ mod tests {
     /// `chrome://inspect` reached the omnibox as `inspect`, which Chrome
     /// submitted as a search query. The read-back has to reject that before it
     /// is ever committed.
+    ///
+    /// 書き直しのきっかけになった不具合の回帰テスト: XTEST が文字を落とし、`chrome://inspect` が
+    /// `inspect` としてアドレスバーに届き、Chrome がそれを検索語として送信してしまった。
+    /// 読み戻しは、確定される前にそれを拒否しなければならない。
+    /// 【補足】途中までの URL・フラグメント（#remote-debugging）欠落・空・検索結果 URL をすべて不一致と判定することを確認する。
     #[test]
     fn partially_applied_setup_url_is_not_accepted() {
         assert!(!omnibox_holds_setup_url(
@@ -777,6 +919,7 @@ mod tests {
         ));
     }
 
+    // 【補足】正しい設定 URL は、前後の空白や大文字小文字の違いがあっても一致と判定されることを検証する。
     #[test]
     fn fully_applied_setup_url_is_accepted() {
         assert!(omnibox_holds_setup_url(

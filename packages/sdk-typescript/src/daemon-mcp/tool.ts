@@ -7,9 +7,26 @@
 /**
  * Tool definition helper for SDK-embedded MCP servers
  */
+/**
+ * 日本語
+ * SDK 内に埋め込む MCP サーバー用のツール定義ヘルパー。
+ *
+ * 【補足】このファイルの役割: tool() 関数で「名前・説明・Zod スキーマ・ハンドラー」をまとめ、
+ * スキーマから引数の型を自動推論させる。createSdkMcpServer.ts がこの定義を受け取って登録する。
+ * 前半の型定義はすべて「Zod スキーマ → ハンドラー引数の型」を計算するための型レベルの処理。
+ */
 
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
+// 【補足】以下は型レベルの計算（実行時には消える）。Java のジェネリクスより強力で、
+// 型そのものを条件分岐・マッピングできる。
+// - ToolSchemaField: Zod のフィールド 1 つ。Standard Schema の '~standard' を持ち、
+//   Zod v4（_zod）または v3（_def / _output）のどちらかの形を持つもの（`&` は交差型、`|` はユニオン型）。
+// - ToolFieldOutput: そのフィールドを parse した後の出力型。
+// - OptionalToolKeys: 出力型に undefined を含む（= .optional() 等）キーだけを取り出す。
+//   `undefined extends X ? Key : never` は条件型（conditional type）。
+// - ToolArgs: 必須キーは通常プロパティ、任意キーは `?:` にしたオブジェクト型を組み立てる。
+//   例: { a: z.number(), b: z.string().optional() } → { a: number } & { b?: string }
 type ToolSchemaField = {
   readonly '~standard': {
     readonly types?: { readonly output: unknown } | undefined;
@@ -37,6 +54,10 @@ type ToolArgs<Schema extends ToolSchema> = {
 
 /**
  * SDK MCP Tool Definition with Zod schema type inference
+ *
+ * 日本語
+ * Zod スキーマから型推論される SDK MCP ツール定義。
+ * 【補足】handler の第 2 引数 extra は MCP SDK から渡される付加情報（中断シグナル等）で、型は unknown のまま扱う。
  */
 export type SdkMcpToolDefinition<Schema extends ToolSchema = ToolSchema> = {
   name: string;
@@ -47,6 +68,12 @@ export type SdkMcpToolDefinition<Schema extends ToolSchema = ToolSchema> = {
 
 /**
  * Create an SDK MCP tool definition with Zod schema inference
+ *
+ * 日本語
+ * Zod スキーマ推論付きで SDK MCP ツール定義を作成する。
+ * 【補足】実行時に行うのは引数の簡易検証（空文字・型違いの検出）だけで、名前の形式チェックは
+ * createSdkMcpServer() 側の validateToolName() で行う。例中の args は { a: number, b: number } と推論される。
+ *
  *
  * @example
  * ```typescript
@@ -89,6 +116,9 @@ export function tool<Schema extends ToolSchema>(
   return { name, description, inputSchema, handler };
 }
 
+// 【補足】ツール名の形式チェック。createSdkMcpServer() から呼ばれる。
+// 先頭は英字、以降は英数字とアンダースコアのみ、最大 64 文字（LLM プロバイダー側の
+// ツール名制約に合わせたもの【推測】）。
 export function validateToolName(name: string): void {
   if (!name) {
     throw new Error('Tool name cannot be empty');

@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: subagents/agent-frontmatter-schema.ts の単体テスト。宣言型エージェント
+// （`.qwen/agents/<name>.md` の YAML frontmatter）の各フィールドを解析する定数・パーサーを検証する。
+// このスキーマは Claude Code（CC）2.1.168 のエージェント定義と互換にしてあり、テスト名に出てくる
+// DL7 / kc / _Y / gS8 / TKO などは Claude Code 内部の（難読化された）識別子名。対応関係は
+// docs/design/declarative-agents-port.md を参照。方針は「不正な任意フィールドは例外にせず undefined にする（寛容）」。
+// 主な利用元は subagents/subagent-manager.ts（エージェント定義ファイルの読み込み）。
 import { describe, it, expect } from 'vitest';
 import {
   PERMISSION_MODE_VALUES,
@@ -18,6 +24,7 @@ import {
 } from './agent-frontmatter-schema.js';
 
 describe('agent-frontmatter-schema', () => {
+  // 【補足】列挙値の並びまで完全一致で固定し、Claude Code 側との互換性が崩れたらすぐ気づけるようにする。
   describe('enum constants — Claude Code 2.1.168 parity', () => {
     it('PERMISSION_MODE_VALUES matches DL7 $E / kc constant exactly', () => {
       expect([...PERMISSION_MODE_VALUES]).toEqual([
@@ -44,6 +51,8 @@ describe('agent-frontmatter-schema', () => {
     });
   });
 
+  // 【補足】Claude Code の permissionMode を Qwen Code の承認モード（ApprovalMode: default / plan / auto-edit / yolo）へ
+  // 変換する橋渡し関数のテスト。CC の定義ファイルをそのまま使ったときの権限の強さが変わらないことが重要。
   describe('claudePermissionModeToApprovalMode bridge', () => {
     it('maps all 6 CC permissionMode values', () => {
       expect(claudePermissionModeToApprovalMode('default')).toBe('default');
@@ -94,6 +103,8 @@ describe('agent-frontmatter-schema', () => {
     });
   });
 
+  // 【補足】maxTurns（サブエージェントの最大ターン数）は数値でも数値文字列（'50'）でも受け付ける。
+  // 正の整数以外は undefined（＝指定なし扱い）にし、例外にはしない。
   describe('parseMaxTurns — DL7 number-or-numeric-string lenience', () => {
     it('accepts positive integer number', () => {
       expect(parseMaxTurns(50)).toBe(50);
@@ -125,6 +136,8 @@ describe('agent-frontmatter-schema', () => {
     });
   });
 
+  // 【補足】型ガード（type guard）: `v is PermissionModeValue` のような戻り値型を持つ関数で、true のとき
+  // 呼び出し側で値の型が絞り込まれる。Java の instanceof チェック後のキャストに相当する仕組み。
   describe('type guards', () => {
     it('isPermissionMode — accepts every PERMISSION_MODE_VALUES, rejects others', () => {
       for (const v of PERMISSION_MODE_VALUES) {
@@ -145,6 +158,8 @@ describe('agent-frontmatter-schema', () => {
     });
   });
 
+  // 【補足】エージェント定義の mcpServers（そのエージェント専用の MCP サーバー設定）の浅い（shallow）検証。
+  // 中身の詳細は後段に任せ、ここでは「オブジェクトのオブジェクト」という形だけを確認する。
   describe('parseAgentMcpServers — CC gS8 shallow validation', () => {
     it('keeps a record-of-records as-is', () => {
       const input = {
@@ -190,6 +205,14 @@ describe('agent-frontmatter-schema', () => {
       // `Object.prototype` setter. Reproduce that input shape exactly here —
       // an object-literal `{ __proto__: X }` invokes the setter instead of
       // defining an own property, which is NOT what `yaml.parse` produces.
+      //
+      // 日本語
+      // このリポジトリの yaml-parser は解析結果を `Object.create(null)` で包む（`yaml-parser.ts:stripNullValues` 参照）。
+      // そのため YAML のキー `__proto__` は `Object.prototype` のセッターを起動せず、自身のプロパティとして残る。
+      // ここではその入力の形を正確に再現する — オブジェクトリテラル `{ __proto__: X }` は自身のプロパティを
+      // 定義せずセッターを起動してしまい、`yaml.parse` が生成するものとは異なるため使わない。
+      // 【補足】プロトタイプ汚染（prototype pollution）: JS のオブジェクトはプロトタイプ連鎖で親のプロパティを
+      // 継承するため、`__proto__` を書き換えられると無関係なオブジェクトの挙動まで変わる攻撃になる。
       const input = Object.create(null) as Record<string, unknown>;
       input['good'] = { type: 'stdio', command: 'good' };
       input['__proto__'] = { type: 'stdio', command: 'evil' };
@@ -197,9 +220,17 @@ describe('agent-frontmatter-schema', () => {
       expect(result).toBeDefined();
       // A plain `{}` result would now have its prototype set to the evil
       // spec; the null-prototype defense keeps the chain clean.
+      //
+      // 日本語
+      // 結果が普通の `{}` だったら、そのプロトタイプが悪意ある設定に置き換わってしまう。
+      // null プロトタイプによる防御で、プロトタイプ連鎖は汚染されないままになる。
       expect(Object.getPrototypeOf(result!)).toBeNull();
       // The polluted key is preserved as an own property so the caller
       // sees the attack surface; it just can't reach via prototype walk.
+      //
+      // 日本語
+      // 汚染を狙ったキーは自身のプロパティとして残すので、呼び出し側は攻撃の痕跡を確認できる。
+      // ただしプロトタイプを辿って到達することはできない。
       expect(Object.hasOwn(result!, '__proto__')).toBe(true);
       // Object.prototype must remain untouched.
       //
@@ -209,6 +240,8 @@ describe('agent-frontmatter-schema', () => {
     });
   });
 
+  // 【補足】エージェント定義の hooks（PreToolUse など、イベント名 → フック設定配列）の浅い検証。
+  // イベントごとに値が配列でなければそのイベントだけ捨てる。
   describe('parseAgentHooks — CC TKO shallow validation', () => {
     it('keeps a record-of-arrays as-is', () => {
       const input = {
@@ -249,6 +282,7 @@ describe('agent-frontmatter-schema', () => {
 
     it('returns a null-prototype object so a literal __proto__ key cannot pollute the prototype chain', () => {
       // See parseAgentMcpServers's __proto__ test for the rationale.
+      // 理由は parseAgentMcpServers の __proto__ テストを参照。
       const input = Object.create(null) as Record<string, unknown>;
       input['PreToolUse'] = [{ matcher: 'Bash', hooks: [] }];
       input['__proto__'] = [{ matcher: 'Evil', hooks: [] }];
@@ -259,6 +293,9 @@ describe('agent-frontmatter-schema', () => {
     });
   });
 
+  // 【補足】executor は Qwen Code 独自の拡張（Claude Code にはない）。サブエージェントを内蔵エンジンではなく、
+  // ACP（Agent Client Protocol）や Codex など外部のネイティブエージェントのプロセスとして起動する設定。
+  // command/args はそのまま子プロセス起動に使われるため、少しでも不正なら丸ごと undefined にする厳しい検証になっている。
   describe('parseAgentExecutor — qwen-code extension (not mirrored from CC)', () => {
     it.each(['acp', 'codex'] as const)('parses a minimal %s spec', (kind) => {
       expect(parseAgentExecutor({ kind, command: 'native-agent' })).toEqual({
@@ -287,6 +324,7 @@ describe('agent-frontmatter-schema', () => {
       ).toEqual({ kind: 'acp', command: 'x', args: [] });
     });
 
+    // 【補足】kind は大文字小文字も含めて完全一致（'ACP' は不可）。
     it('drops the whole field for an unrecognized or missing kind', () => {
       expect(
         parseAgentExecutor({ kind: 'subprocess', command: 'npx' }),

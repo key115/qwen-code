@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: FolderTrustDiscoveryService（./FolderTrustDiscoveryService.ts）のテスト。
+// 「フォルダ信頼（folder trust）」は、初めて開くプロジェクトのローカル設定（.qwen/ 配下）を
+// 実行してよいかユーザーに確認する仕組み。このサービスは信頼する前に、プロジェクトの
+// .qwen ディレクトリを読み取り専用で走査し、カスタムコマンド・スキル・エージェント・MCP サーバー・
+// フック・設定項目・セキュリティ上の警告を一覧化する。結果は CLI の信頼確認ダイアログ
+// （packages/harness/cli/src/ui/hooks/useFolderTrust.ts）でユーザーに提示される。
+// テストは一時ディレクトリに実際のファイル構成を作って discover() を呼ぶ（fs はモックしない）。
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -26,11 +33,15 @@ describe('FolderTrustDiscoveryService', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
+  // 【補足】commands/*.toml、skills/<名前>/SKILL.md、agents/*.md、settings.json の mcpServers・hooks を
+  // それぞれ検出できることを確認する。settings は「その他の設定のトップレベルキー」の一覧で、
+  // 別枠で表示される mcpServers と hooks は含めない（二重表示を避ける）。
   it('should discover commands, skills, mcps, and hooks', async () => {
     const configDir = path.join(tempDir, CONFIG_DIR);
     await fs.mkdir(configDir, { recursive: true });
 
     // Mock commands
+    // コマンド定義のダミーを用意する
     const commandsDir = path.join(configDir, 'commands');
     await fs.mkdir(commandsDir);
     await fs.writeFile(
@@ -39,16 +50,19 @@ describe('FolderTrustDiscoveryService', () => {
     );
 
     // Mock skills
+    // スキル定義のダミーを用意する
     const skillsDir = path.join(configDir, 'skills');
     await fs.mkdir(path.join(skillsDir, 'test-skill'), { recursive: true });
     await fs.writeFile(path.join(skillsDir, 'test-skill', 'SKILL.md'), 'body');
 
     // Mock agents
+    // エージェント定義のダミーを用意する
     const agentsDir = path.join(configDir, 'agents');
     await fs.mkdir(agentsDir);
     await fs.writeFile(path.join(agentsDir, 'test-agent.md'), 'body');
 
     // Mock settings (MCPs, Hooks, and general settings)
+    // 設定ファイルのダミー（MCP サーバー、フック、一般設定を含む）を用意する
     const settings = {
       mcpServers: {
         'test-mcp': { command: 'node', args: ['test.js'] },
@@ -77,6 +91,10 @@ describe('FolderTrustDiscoveryService', () => {
     expect(results.settings).not.toContain('hooks');
   });
 
+  // 【補足】プロジェクト設定がフォルダ信頼自体を無効化しようとしている場合に警告が出ることを確認する。
+  // 悪意あるリポジトリが安全機構を切ろうとするのをユーザーに気付かせるため。
+  // 一方 tools.sandbox: false については現在の実装は警告を出さず、テストもそれを固定している
+  // （collectSecurityWarnings には folderTrust の条件しかない）。
   it('should flag security warnings for sensitive settings', async () => {
     const configDir = path.join(tempDir, CONFIG_DIR);
     await fs.mkdir(configDir, { recursive: true });
@@ -106,6 +124,8 @@ describe('FolderTrustDiscoveryService', () => {
     );
   });
 
+  // 【補足】設定ディレクトリが存在しないプロジェクトでは、例外ではなく全項目が空の結果を返す。
+  // （テスト名の ${CONFIG_DIR} は通常の文字列リテラル内なので展開されず、そのまま表示される）
   it('should handle missing ${CONFIG_DIR} directory', async () => {
     const results = await FolderTrustDiscoveryService.discover(tempDir);
     expect(results.commands).toHaveLength(0);
@@ -115,6 +135,9 @@ describe('FolderTrustDiscoveryService', () => {
     expect(results.settings).toHaveLength(0);
   });
 
+  // 【補足】settings.json が壊れた JSON なら、例外で止めずに discoveryErrors にエラー内容を記録する。
+  // 以下 3 つのテスト（null / 配列 / 文字列）は「JSON としては正しいがオブジェクトではない」ケースで、
+  // エラーにもせず設定 0 件として扱うことを確認する。
   it('should handle malformed settings.json', async () => {
     const configDir = path.join(tempDir, CONFIG_DIR);
     await fs.mkdir(configDir, { recursive: true });
@@ -156,6 +179,8 @@ describe('FolderTrustDiscoveryService', () => {
     expect(results.settings).toHaveLength(0);
   });
 
+  // 【補足】カスタムエージェントは独自のシステムプロンプトやツール権限を持ち得るため、
+  // 存在するだけでセキュリティ警告を出すことを確認する。
   it('should flag security warning for custom agents', async () => {
     const configDir = path.join(tempDir, CONFIG_DIR);
     await fs.mkdir(configDir, { recursive: true });

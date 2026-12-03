@@ -11,12 +11,24 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useDaemonResource } from './useDaemonResource.js';
 
+// 【補足】このファイルの役割: useDaemonResource.ts（デーモンから非同期に取得するリソースの data / loading / error を
+// 管理する汎用 React フック。useDaemonMcp・useDaemonSkills・useDaemonProviders など多くのフックの土台）の単体テスト。
+// 検証の観点:
+//   1. autoLoad / enabled による読み込みの有無
+//   2. デーモン利用不可（availability）中はリクエストを出さず、キャッシュを保持し、復帰後に自動再取得すること
+//   3. エラーの保持と、再試行成功でのクリア
+//   4. 競合状態（race condition）対策: 古いリクエストの結果（成功・失敗とも）が新しい状態を上書きしないこと
+// 非同期の完了順を制御するため、外部から resolve/reject できる Promise（createDeferred）を多用している。
+
+// 【補足】デーモンの可用性（'available' / 'unavailable' など）を返すコンテキストをモックする。
+// state を書き換えて再描画すると、接続断・復帰を再現できる。
 const availability = vi.hoisted(() => ({ state: 'available' }));
 vi.mock('../../availability-context', () => ({
   useDaemonAvailability: () => availability.state,
   useDaemonAvailabilityController: () => undefined,
 }));
 
+// 【補足】外部から resolve/reject できる Promise を作るヘルパー（Java の CompletableFuture に相当）。
 function createDeferred<T>() {
   let resolve!: (v: T) => void;
   let reject!: (e: Error) => void;
@@ -43,6 +55,7 @@ describe('useDaemonResource', () => {
     container.remove();
   });
 
+  // 【補足】autoLoad: true なら描画時に load() を呼び、結果が data に入り loading が false に戻ること。
   it('loads data on autoLoad', async () => {
     const load = vi.fn().mockResolvedValue('hello');
     let result: ReturnType<typeof useDaemonResource<string>> | undefined;
@@ -60,6 +73,10 @@ describe('useDaemonResource', () => {
     expect(result?.loading).toBe(false);
   });
 
+  // 【補足】デーモンが利用不可の間:
+  //   - reload() してもリクエストを出さない（load は 1 回のまま）
+  //   - 取得済みのデータ（'cached'）を保持し、エラーにもしない
+  // 利用可能に戻ると reload が作り直され、autoLoad の effect で自動的に再取得する（'fresh'）。
   it('keeps cached data while paused and refreshes automatically after recovery', async () => {
     const load = vi
       .fn()
@@ -92,6 +109,7 @@ describe('useDaemonResource', () => {
     expect(result?.data).toBe('fresh');
   });
 
+  // 【補足】enabled: false なら autoLoad: true でも読み込まないこと。
   it('does not load when enabled is false', async () => {
     const load = vi.fn().mockResolvedValue('hello');
     let result: ReturnType<typeof useDaemonResource<string>> | undefined;
@@ -109,6 +127,10 @@ describe('useDaemonResource', () => {
     expect(result?.data).toBeUndefined();
   });
 
+  // 【補足】reloadWithOutcome() は「取得できなかった」理由が「より新しい要求に追い越された（superseded）」のか
+  // 「そもそも実行できない（無効化中・利用不可）」のかを区別して返す。後者の 2 パターンで
+  // superseded: false・load 未呼び出し・エラー無しになることを検証する。呼び出し側はこの区別で
+  // 「結果を待ち直すべきか」を判断する【推測】。
   it.each([
     { enabled: false, availability: 'available' },
     { enabled: true, availability: 'unavailable' },
@@ -133,6 +155,8 @@ describe('useDaemonResource', () => {
     },
   );
 
+  // 【補足】load が失敗したら error に入り loading が false になること。reload() 自体は reject せず
+  // undefined で解決する（エラーは状態として扱う）ことも確認している。
   it('reports error on load failure', async () => {
     const load = vi.fn().mockRejectedValue(new Error('network error'));
     let result: ReturnType<typeof useDaemonResource<string>> | undefined;
@@ -154,6 +178,9 @@ describe('useDaemonResource', () => {
     expect(result?.loading).toBe(false);
   });
 
+  // 【補足】失敗後の再試行が処理中（loading=true）の間も、確定済みのエラーを消さずに保持し、
+  // 再試行が成功した時点でエラーをクリアしてデータを入れることを検証する。
+  // useDaemonOverloadPause はこの性質に依存し、再試行中に古い過負荷データを復活させないようにしている。
   it('keeps a settled failure through a pending retry until recovery', async () => {
     const retry = createDeferred<string>();
     const load = vi
@@ -190,6 +217,11 @@ describe('useDaemonResource', () => {
     });
   });
 
+  // 【補足】2 つの reloadWithOutcome() を続けて呼び（older → newer）、それぞれの結果が自分のものになることを検証する:
+  //   1. newer が失敗 → newer の結果に latestError が入る（superseded: false）
+  //   2. 後から older が失敗 → older は superseded: true で、エラーは返さず状態も上書きしない
+  //   3. 利用不可になってからの呼び出しは load を呼ばず、error: undefined を返す（直前のエラーを流用しない）
+  // finally で保留中の Promise をすべて解決し、次のテストに未完了の処理を残さないようにしている。
   it('keeps errors specific to each reload outcome', async () => {
     const olderRequest = createDeferred<string>();
     const newerRequest = createDeferred<string>();
@@ -251,6 +283,9 @@ describe('useDaemonResource', () => {
     }
   });
 
+  // 【補足】読み込み中に replaceData() でデータを差し替えた場合（例: 保存直後に保存結果を反映）、
+  // 後から完了した読み込みの古い値（'stale values'）で上書きしないことを検証する。
+  // 実装は replaceData でリクエスト番号を進め、進行中の読み込みの結果を捨てる。
   it('keeps replacement data when an in-flight read settles', async () => {
     const pending = createDeferred<string>();
     const load = vi.fn(() => pending.promise);
@@ -270,6 +305,8 @@ describe('useDaemonResource', () => {
     expect(result?.error).toBeUndefined();
   });
 
+  // 【補足】2 回連続で reload し、新しい方（2 回目）が先に完了した後に古い方（1 回目）が完了しても、
+  // 古い結果でデータを上書きしないことを検証する（リクエスト番号 requestSeqRef による制御）。
   it('stale response does not overwrite fresh data', async () => {
     const deferred1 = createDeferred<string>();
     const deferred2 = createDeferred<string>();
@@ -294,6 +331,7 @@ describe('useDaemonResource', () => {
     });
 
     // Fire two reloads in quick succession
+    // 2 回の reload を立て続けに発行する
     let p1: Promise<string | undefined> | undefined;
     let p2: Promise<string | undefined> | undefined;
     act(() => {
@@ -302,6 +340,7 @@ describe('useDaemonResource', () => {
     });
 
     // Resolve the second (newer) request first
+    // 2 回目（新しい方）のリクエストを先に完了させる
     await act(async () => {
       deferred2.resolve('fresh');
     });
@@ -312,6 +351,7 @@ describe('useDaemonResource', () => {
     expect(result?.data).toBe('fresh');
 
     // Now resolve the first (stale) request — it should be ignored
+    // 次に 1 回目（古い方）を完了させる —— その結果は無視されるはず
     await act(async () => {
       deferred1.resolve('stale');
     });
@@ -322,6 +362,8 @@ describe('useDaemonResource', () => {
     expect(result?.data).toBe('fresh');
   });
 
+  // 【補足】上と同様だが、古い方のリクエストが失敗した場合。古いエラーで error を立てたり
+  // データを消したりしないことを検証する。
   it('stale error does not overwrite fresh data', async () => {
     const deferred1 = createDeferred<string>();
     const deferred2 = createDeferred<string>();
@@ -353,6 +395,7 @@ describe('useDaemonResource', () => {
     });
 
     // Resolve the second request successfully
+    // 2 回目のリクエストを成功させる
     await act(async () => {
       deferred2.resolve('fresh');
     });
@@ -364,6 +407,7 @@ describe('useDaemonResource', () => {
     expect(result?.error).toBeUndefined();
 
     // First request fails — should not set error state
+    // 1 回目のリクエストが失敗する —— エラー状態にしてはならない
     await act(async () => {
       deferred1.reject(new Error('stale error'));
     });

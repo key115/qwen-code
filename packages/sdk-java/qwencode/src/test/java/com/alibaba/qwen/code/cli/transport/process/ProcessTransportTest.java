@@ -42,15 +42,23 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: Java SDK が qwen CLI を子プロセスとして起動し、標準入出力で
+// 1 行 1 JSON（stream-json 形式）のメッセージをやり取りする ProcessTransport のテスト。
+// - @Tag("integration") のテストは実際に qwen コマンドが PATH 上にあり、モデルへ接続できる環境が前提
+//   （通常の単体テスト実行では除外される想定）。
+// - それ以外は、CLI の代わりに一時ディレクトリへ書き出した小さなシェルスクリプトを起動して、
+//   環境変数の受け渡しや制御メッセージ処理を CLI 無しで検証する。
 class ProcessTransportTest {
 
     private static final Logger logger = LoggerFactory.getLogger(ProcessTransportTest.class);
+    // 【補足】子プロセスへ環境変数が渡るかを確認するための変数名と値。
     private static final String CUSTOM_ENV_NAME = "QWEN_SDK_TEST_ENV";
     private static final String CUSTOM_ENV_VALUE = "from-set-env";
 
     @TempDir
     Path tempDir;
 
+    // 【補足】既定設定（PATH 上の qwen）でプロセスを起動し、close() で正常終了できることだけを確認する統合テスト。
     @Test
     @Tag("integration")
     void shouldStartAndCloseSuccessfully() throws IOException {
@@ -59,6 +67,9 @@ class ProcessTransportTest {
         transport.close();
     }
 
+    // 【補足】TransportOptions.setEnv() で指定した環境変数が子プロセスに渡ることを検証する。
+    // 起動するのは環境変数を 1 行出力するだけのスクリプト（createEnvPrinter()）で、その出力を
+    // processOutput（子プロセスの標準出力）から読んで比較する。
     @Test
     @DisabledOnOs(OS.WINDOWS)
     void shouldPassCustomEnvToProcess() throws IOException {
@@ -77,6 +88,14 @@ class ProcessTransportTest {
         }
     }
 
+    // 【補足】現状の挙動を記録する「特性テスト（characterization test）」。偽 CLI スクリプトは次の順で動く:
+    //   1. SDK からの initialize 要求を 1 行読み、成功応答を返す
+    //   2. プロンプトを 1 行読み、ツール実行許可を求める control_request（can_use_tool）を送る
+    //   3. 続けて result メッセージを送る
+    // SDK 側の onControlRequest で子プロセスの標準入力を閉じてしまうと、許可応答の書き込みに失敗する。
+    // 現状はその失敗を例外にせず握りつぶし（sendPrompt は例外を投げない）、読み取りループも止まるため、
+    // 後続の result は消費されない（resultConsumed=false、isReading()=false）。
+    // メソッド名の "currently" は「望ましい仕様ではなく、今の制限を固定している」ことを表す。
     @Test
     @DisabledOnOs(OS.WINDOWS)
     @org.junit.jupiter.api.Timeout(value = 10, unit = TimeUnit.SECONDS)
@@ -129,6 +148,7 @@ class ProcessTransportTest {
         }
     }
 
+    // 【補足】Windows 専用。.cmd ラッパーではないネイティブ実行ファイル（where.exe）を起動・終了できることを確認する。
     @Test
     @EnabledOnOs(OS.WINDOWS)
     void shouldStartAndCloseNativeWindowsProcess() throws IOException {
@@ -138,6 +158,8 @@ class ProcessTransportTest {
         transport.close();
     }
 
+    // 【補足】以下 3 つは実 CLI を使う統合テスト（アサーションは少なく、主に手動確認用のログ出力）。
+    // inputWaitForOneLine: 1 行送って応答 1 行を待つ。initialize 制御要求の往復に使う。
     @Test
     @Tag("integration")
     void shouldInputWaitForOneLineSuccessfully() throws IOException, ExecutionException, InterruptedException, TimeoutException {
@@ -148,6 +170,8 @@ class ProcessTransportTest {
         System.out.println(transport.inputWaitForOneLine(message));
     }
 
+    // 【補足】initialize 要求を送り、応答 JSON を CLIControlResponse<CLIControlInitializeResponse> に
+    // デシリアライズできることを確認する。TypeReference はジェネリクスの型情報を実行時に渡すための fastjson2 の仕組み。
     @Test
     @Tag("integration")
     void shouldInitializeSuccessfully() throws IOException, ExecutionException, InterruptedException, TimeoutException {
@@ -161,6 +185,9 @@ class ProcessTransportTest {
         logger.info("response: {}", response);
     }
 
+    // 【補足】同じセッション ID で複数ターンの会話を送り、それぞれ type="result" の行（1 ターン終了の合図）が
+    // 来るまで出力を読み続ける（inputWaitForMultiLine）。途中で別セッション ID や再 initialize も試し、
+    // 1 つのプロセスで会話を続けられることを確認する。
     @Test
     @Tag("integration")
     void shouldSdkMessageSuccessfully() throws IOException, ExecutionException, InterruptedException, TimeoutException {
@@ -195,6 +222,7 @@ class ProcessTransportTest {
                 line -> "result".equals(JSON.parseObject(line).getString("type")));
     }
 
+    // 【補足】CUSTOM_ENV_NAME の値を 1 行出力するだけの偽 CLI スクリプトを一時ディレクトリに作り、実行権限を付けて返す。
     private Path createEnvPrinter() throws IOException {
         boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
         Path executable = tempDir.resolve(isWindows ? "print-env.cmd" : "print-env.sh");

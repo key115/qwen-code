@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: テストファイルが node:path を自動モック（vi.mock('node:path')。全関数が undefined を返す）
+// していても、arePermissionBitsEnforced() が判定不能にならず、カーネルどおりの答えを返し、警告も出さないことを検証する。
+
 import { createRequire } from 'node:module';
 import mockedPathDefault, * as mockedPath from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -14,8 +17,14 @@ import { arePermissionBitsEnforced } from './permission-bits.js';
 // must not break the probe into returning false via an inconclusive TypeError.
 // The probe resolves node:path outside vitest's module graph so chmod-gated
 // tests still run there instead of silently skipping.
+//
+// 日本語
+// node:path を自動モックするテストファイル（例: sessionService.test.ts）が、プローブを
+// 判定不能の TypeError に陥らせて false を返させてはならない。プローブは vitest のモジュールグラフの外で
+// node:path を解決するので、そうしたファイルでも chmod 依存のテストは黙ってスキップされず実行される。
 vi.mock('node:path');
 
+// 【補足】テスト側でも本物の fs/os/path を require 経由で取得し、カーネルの正解を自前で計算する。
 const nodeRequire = createRequire(import.meta.url);
 const realFs = nodeRequire('node:fs') as typeof import('node:fs');
 const realOs = nodeRequire('node:os') as typeof import('node:os');
@@ -33,6 +42,8 @@ function refusedWithEacces(attempt: () => unknown): boolean {
 it.skipIf(process.platform === 'win32')(
   'answers for the kernel without going inconclusive while the test file mocks node:path',
   () => {
+    // 【補足】まず自動モックが効いている（join が undefined を返す）ことを確認する。効いていなければ検証にならない。
+    // 次に本物の fs で chmod 000 を試して正解 enforced を求め、プローブの答えが一致し、警告が出ないことを確認する。
     expect(mockedPath.join('a', 'b')).toBeUndefined();
     expect(mockedPathDefault.join('a', 'b')).toBeUndefined();
 

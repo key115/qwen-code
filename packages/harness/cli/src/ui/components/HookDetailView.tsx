@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /hooks ブラウザーで 1 つのフックを選んだときの詳細画面。
+// フック（hook）は「ツール実行前（PreToolUse）」などのイベントで自動実行されるシェルコマンド /
+// HTTP 呼び出し / ランタイム関数で、settings.json の hooks に定義する。
+// この画面ではイベント名・定義元・種類・コマンド・matcher・if 条件などを一覧表示し、
+// 「Edit Source」（定義元の settings.json を外部エディタで開く）と「Delete Hook」（削除）を実行できる。
+// 呼び出し元は components/DialogManager.tsx（HooksBrowser で項目を選ぶと開く）。
+// 削除は utils/hookSettings.ts の removeHook() で設定ファイルを書き換え、config.reloadHooks() で反映する。
 import type React from 'react';
 import { useState, useCallback, useMemo } from 'react';
 import { Box, Text, useStdin } from 'ink';
@@ -62,7 +69,7 @@ export interface HookDetailViewProps {
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
-// ─── 定数 ──────────────────────────────────────────────────────────────
+// ─── 定数の定義 ──────────────────────────────────────────────────────────────
 
 /** Map ConfigSource to display label for breadcrumb titles */
 // パンくずに表示する見出し用に ConfigSource を見やすい名前に変換する。
@@ -94,10 +101,12 @@ function getSourceFileDescription(source: ConfigSource): string {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-// ─── 補助関数 ─────────────────────────────────────────────────────────────────
+// ─── 補助となる関数 ─────────────────────────────────────────────────────────────────
 
 /** Whether the hook can be deleted (only Project and User scoped hooks) */
 // 削除できるのはプロジェクトとユーザーの範囲で定義されたフックだけ。
+// 【注意: 実装との差異】コメントは Project と User のみとしているが、実装は Local（settings.local.json）も削除可能に含めている。
+// プラグイン・--settings フラグ・組み込みのフックはユーザーの設定ファイルに無いので編集/削除できない。
 function isDeletable(source: ConfigSource): boolean {
   return (
     source === ConfigSource.Project ||
@@ -108,6 +117,8 @@ function isDeletable(source: ConfigSource): boolean {
 
 /** Build fields dynamically from hook entry */
 // フックの定義を基に、表示する項目を組み立てる。
+// 【補足】値が無い項目（sequential / async / timeout / matcher / if）は行ごと省き、画面を短く保つ。
+// 末尾に操作行（type: 'action'）を置き、描画時はその前に区切り線を入れる。
 function buildFields(entry: HookRegistryEntry): HookDetailField[] {
   const fields: HookDetailField[] = [];
   const isPlugin = entry.source === ConfigSource.Plugins;
@@ -244,6 +255,9 @@ function buildFields(entry: HookRegistryEntry): HookDetailField[] {
 // ─── Field Row ───────────────────────────────────────────────────────────────
 // 詳細項目の行
 
+// 【補足】1 行分の表示部品。選択中の行には先頭にポインタ記号を付け、色を強調する。
+// 値の色は種類で変える（操作行は選択中だけ赤＝危険操作の強調、boolean は Yes が緑）。
+// ネストした三項演算子（a ? b : c ? d : e）は if-else if の連鎖と同じ意味。
 const HookDetailFieldRow = ({
   field,
   isActive,
@@ -314,6 +328,8 @@ export function HookDetailView({
   onSave,
 }: HookDetailViewProps): React.JSX.Element {
   const { columns: terminalWidth } = useTerminalSize();
+  // 【補足】外部エディタを起動する間は、Ink が握っている標準入力（raw モード）を一時的に解放する必要があるため、
+  // stdin と setRawMode を openFileInEditor() に渡す。
   const { stdin, setRawMode } = useStdin();
 
   // Field navigation state
@@ -344,6 +360,10 @@ export function HookDetailView({
   // ─── Keyboard Handler ────────────────────────────────────────────────────
   // ─── キー入力の処理 ────────────────────────────────────────────────────
 
+  // 【補足】'Dialog' キーボードコンテキストのアクション名 → 処理関数の対応表。
+  // 削除確認中（isDeleteConfirmMode）は上下/Enter を false（未処理）で返し、DeleteConfirmation 側に任せる。
+  // Esc は確認中なら確認を取り消すだけ、通常時は詳細画面を閉じる。
+  // Enter は選択中の操作行に応じて「エディタで定義元を開く」か「削除確認モードへ入る」。
   const actionHandlers = useMemo<Record<string, ActionHandler>>(
     () => ({
       'dialog:escape': () => {
@@ -420,15 +440,18 @@ export function HookDetailView({
   );
 
   // ─── Render ───────────────────────────────────────────────────────────────
-  // ─── 描画 ───────────────────────────────────────────────────────────────
+  // ─── 描画する部分 ───────────────────────────────────────────────────────────────
 
+  // 【補足】タイトルはパンくず形式（例: Hooks > Project > my-hook）。SOURCE_LABELS に無い source は組み込み扱い。
+  // JSX 内のコメント「Detail fields」は詳細項目の一覧、「Footer separator and auto-save message」は
+  // フッターの区切り線と「変更は自動保存される」旨のメッセージ部分を指す。
   const sourceLabel = SOURCE_LABELS[hookEntry.source] ?? 'Built-in';
   const hookName = getHookDisplayName(hookEntry);
   const detailTitle = `Hooks > ${sourceLabel} > ${hookName}`;
 
   return (
     <BaseTabDialog title={detailTitle} isActive={true} extraHints={extraHints}>
-      {/* Detail fields（詳細項目） */}
+      {/* Detail fields */}
       {isDeleteConfirmMode ? (
         <DeleteConfirmation
           itemLabel={`hook "${getHookDisplayName(hookEntry)}"`}
@@ -470,7 +493,7 @@ export function HookDetailView({
         </Box>
       )}
 
-      {/* Footer separator and auto-save message（フッターの区切りと自動保存のメッセージ） */}
+      {/* Footer separator and auto-save message */}
       <Box marginTop={1}>
         <Text color={Colors.Gray}>
           {'─'.repeat(Math.min(50, terminalWidth - 4))}

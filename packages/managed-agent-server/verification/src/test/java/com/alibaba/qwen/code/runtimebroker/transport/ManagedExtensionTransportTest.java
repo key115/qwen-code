@@ -38,12 +38,21 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: HttpRuntimeTransport（Broker から Worker への HTTP クライアント）のうち、
+// 管理対象拡張機能（managed extension）関連の通信を、実際の HTTP で検証する結合寄りの単体テスト。
+// JDK 標準の com.sun.net.httpserver.HttpServer を 127.0.0.1 のランダムポート（0 指定）で起動し、
+// Worker の振りをさせる。これにより次を確認する:
+//   - Worker が返すスキル関連の拒否コード（409）を、プロトコル境界内のときだけ信用して透過すること
+//   - attest（起動証明）で実際の起動設定（拡張キャッシュディレクトリ）を送り、異なる応答を拒否すること
+//   - パッケージのバイナリをそのままストリーム送信し、準備操作には毎回非公開設定を注入すること
 class ManagedExtensionTransportTest {
     private static final String OPERATION = "550e8400-e29b-41d4-a716-446655440000";
     private static final RuntimeScope SCOPE = new RuntimeScope("tenant", "workspace", "1", "/workspace",
             ManagedExtensionExecutionProfile.DEVELOPER_CAPABILITY_DIGEST, "session");
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】Worker が規定内の形式で返したスキル関連の拒否コード（9 種）は、そのまま 409・同じ code・
+    // 再試行不可（isRetryable=false）として呼び出し元に伝わることを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"source_changed", "skill_source_unavailable", "skill_source_busy",
         "skill_snapshot_unavailable", "skill_snapshot_capacity", "skill_snapshot_pending",
@@ -55,6 +64,12 @@ class ManagedExtensionTransportTest {
         assertFalse(failure.isRetryable());
     }
 
+    // 【補足】応答が規定の境界から外れている場合は Worker のコードを信用しないことを確認する。mode の意味:
+    //   unknown=未知のコード / extra=余分なフィールド / wrong-path=スキル以外の操作（extensionStop）への応答 /
+    //   wrong-status=409 以外の HTTP ステータス（500）/ cacheable=Cache-Control がキャッシュ可 /
+    //   non-json=Content-Type が JSON でない / encoded=gzip 圧縮 / overflow=応答サイズ上限超過
+    // 500 は managed_runtime_unavailable（Worker 不調）、それ以外は managed_runtime_identity_conflict
+    // （相手が正しい Worker か信用できない）として扱われる。
     @ParameterizedTest
     @ValueSource(strings = {"unknown", "extra", "wrong-path", "wrong-status", "cacheable", "non-json", "encoded", "overflow"})
     void doesNotTrustSkillCodesOutsideTheirProtocolBoundary(String mode) throws Exception {
@@ -62,6 +77,9 @@ class ManagedExtensionTransportTest {
         assertEquals("wrong-status".equals(mode) ? "managed_runtime_unavailable" : "managed_runtime_identity_conflict", failure.getCode());
     }
 
+    // 【補足】mode に応じて壊れ方を変えた 409 応答を返す偽 Worker を立て、extensionControl（スキル候補取得）
+    // または extensionStop を呼んで、失敗の原因（RuntimeBrokerException）を取り出して返すヘルパー。
+    // CompletableFuture.get() は失敗を ExecutionException で包むので getCause() で中身を取り出している。
     private RuntimeBrokerException skillFailure(String code, String mode) throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
@@ -88,6 +106,7 @@ class ManagedExtensionTransportTest {
         });
         server.start();
         try {
+            // 【補足】起動した偽 Worker のポートを指すリース（Worker への接続情報と認証トークン）を作る。
             var lease = new RuntimeLease("worker", URI.create("http://127.0.0.1:" + server.getAddress().getPort()), "token", "lease", 1);
             var binding = new RuntimeBindingRecord("binding", new RuntimeProvisionRequest(SCOPE, "harness"), 1,
                     RuntimeBindingRecord.State.READY, lease, false, null, null, 0, 0, Instant.now(), Instant.now());
@@ -103,6 +122,12 @@ class ManagedExtensionTransportTest {
         }
     }
 
+    // 【補足】起動証明（attestation）の検証。手順:
+    //   1. 拡張キャッシュディレクトリ未設定の HttpRuntimeTransport は attest を拒否（IllegalArgumentException）
+    //   2. withManagedExtensionCacheDirectory() で設定すれば attest が成功し、送信した要求が
+    //      ManagedContextProtocol.attestationRequest() で期待する JSON と一致する
+    //   3. Worker が別ディレクトリ（other）の拡張設定を返したら、起動設定と食い違うので失敗する
+    // Worker が実際に Broker の想定どおりの構成で起動したかを確かめる仕組みのテスト。
     @Test
     void extendedAttestationUsesTheActualLaunchConfigurationAndRejectsADifferentCache(@TempDir Path directory) throws Exception {
         var request = new RuntimeProvisionRequest(SCOPE, "harness", "local-process", "storage");
@@ -124,6 +149,7 @@ class ManagedExtensionTransportTest {
         });
         server.start();
         try {
+            // 【補足】プロビジョニング時のシード（seed）から得た仮ランタイム ID・トークンで偽 Worker 向けリースを作る。
             var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
                     seed.getToken(), seed.getLeaseId(), seed.getEpoch());
             assertThrows(IllegalArgumentException.class, () -> new HttpRuntimeTransport().attest(lease, request, seed));
@@ -140,6 +166,15 @@ class ManagedExtensionTransportTest {
         }
     }
 
+    // 【補足】次の 3 つの通信を 1 つの偽 Worker で順に検証する:
+    //   1. installExtensionPackage: 128KiB の乱数バイナリを PUT /.../packages/<sha256> に
+    //      application/gzip で「バイト列そのまま」送ること（文字コード変換で壊れないこと）
+    //   2. extensionControl(extension-prepare): configureExtensionPreparation() で登録した解決関数が
+    //      毎回（2 回送れば 2 回）呼ばれ、非公開設定（API_TOKEN など）が送信 JSON に注入されること。
+    //      呼び出し元の operation 自体には settings が含まれない（秘密情報を外部入力に混ぜない設計）
+    //      また sessionKey は harness セッション ID、contextBinding には cwd とリビジョンが入る
+    //   3. extensionStop: POST /.../extensions/retire に retirementId だけを送ること
+    // リース ID・エポックが毎回ヘッダー（X-Qwen-Managed-Lease-*）で送られることもサーバー側で検証している。
     @Test
     void streamsBinaryBytesAndInjectsPrivateSettingsOnEveryExactPreparation(@TempDir Path directory) throws Exception {
         AtomicReference<byte[]> requestBytes = new AtomicReference<>();
@@ -164,6 +199,7 @@ class ManagedExtensionTransportTest {
         });
         server.start();
         try {
+            // 【補足】偽 Worker のポートを指すリースと、READY 状態のバインディングを用意する。
             var lease = new RuntimeLease("worker", URI.create("http://127.0.0.1:" + server.getAddress().getPort()), "token", "lease", 1);
             var binding = new RuntimeBindingRecord("binding", new RuntimeProvisionRequest(SCOPE, "harness"), 1,
                     RuntimeBindingRecord.State.READY, lease, false, null, null, 0, 0, Instant.now(), Instant.now());

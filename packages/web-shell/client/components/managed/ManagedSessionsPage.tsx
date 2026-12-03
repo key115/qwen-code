@@ -3110,6 +3110,8 @@ function ManagedSessionsContent({
                 }}
                 decisionClassName={home ? shellStyles.footer : 'shrink-0'}
                 decisionTestId="managed-approval"
+                // 【補足】承認/質問カードの上部: 応答待ちアクションの一覧（親セッション分と子エージェント分）を
+                // ボタンで並べ、選択したものをカードに表示する。期限切れかどうかもここで示す。
                 decisionHeader={
                   <>
                     <section
@@ -3175,6 +3177,7 @@ function ManagedSessionsContent({
                     )}
                   </>
                 }
+                // 【補足】カードの下部: 期限切れ・回答サイズ超過・ツール引数を表示できない理由（プレビューの切り詰め等）を示す。
                 decisionFooter={
                   <>
                     {actionExpired && (
@@ -3226,6 +3229,8 @@ function ManagedSessionsContent({
                 questionKey={
                   approvals.action && managedActionKey(approvals.action)
                 }
+                // 【補足】Plan モード終了（exit_plan_mode）の承認が現在のターンのものなら、承認後に使う承認モードを
+                // カードへ渡す（計画を実行するモードをユーザーに見せるため）。
                 planExecutionMode={
                   approvals.action?.sessionId === sessionId &&
                   approvals.action?.toolName === 'exit_plan_mode' &&
@@ -3240,6 +3245,8 @@ function ManagedSessionsContent({
                   actionExpired
                 }
                 approvalKeyboardActive={false}
+                // 【補足】aria-describedby 用に、引数の注意書きと応答エラー通知の要素 ID を空白区切りで連結する
+                // （該当なしなら undefined）。上で定義した argumentsCaveatId / answerNoticeId を参照。
                 approvalExtraDescriptionId={
                   [
                     pendingApproval?.rawInput === undefined
@@ -3264,6 +3271,8 @@ function ManagedSessionsContent({
                   // Managed 画面では、アクションとキャンセルのエラーは専用のステータス行に表示する
                   // （そのため ChatSurface 側のエラー通知は何もしない）。
                 }}
+                // 【補足】入力欄の上に出すパネル群: 別セッションの未確定送信バナー、承認一覧の読込エラー、
+                // 応答拒否/失敗の通知（再試行ボタン付き）、セッション進捗表示。
                 panels={
                   <>
                     {pendingElsewhereBanner}
@@ -3549,6 +3558,8 @@ function ManagedSessionsContent({
                             );
                         }
                       : undefined,
+                  // 【補足】承認モード選択肢。サーバーから一覧が取れなければ現在のモードだけを出す。
+                  // liveSupported でない限り、ターン実行中や承認待ちの間はモード変更を受け付けない。
                   availableModes:
                     approvalChange.options?.availableApprovalModes ??
                     (summary?.approvalMode ? [summary.approvalMode] : []),
@@ -3634,6 +3645,9 @@ function ManagedSessionsContent({
                         : 'managed.prompt',
                   ),
                 }}
+                // 【補足】入力欄の下に出すフッター: ユーザーメッセージのキュー、コンテキスト圧縮・モデル変更・
+                // 承認モード変更の進行状況とエラー、権限ルール編集ダイアログ、ホスト提供のカスタムフッター、キャンセルボタン。
+                // 各エラーコードは i18n キーに変換して表示する（三項演算子の連鎖は if/else if と同じ意味）。
                 composerFooter={
                   <>
                     {userMessages.snapshot && (
@@ -3864,6 +3878,8 @@ function ManagedSessionsContent({
                     )}
                   </>
                 }
+                // 【補足】フッター右端のトークン使用量表示。refreshSignal（圧縮リビジョン・観測時刻・ターン ID・フェーズの連結）
+                // が変わるたびに統計を取り直す。クリックで診断パネルの統計タブを開く。
                 footerTrailing={
                   diagnosticsAvailable && currentSummary ? (
                     <ComposerUsageStats

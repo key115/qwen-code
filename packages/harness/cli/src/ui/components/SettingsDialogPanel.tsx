@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /settings で開く設定ダイアログ（SettingsDialog.tsx）を、
+// 画面の空き高さに合わせて配置し、「再起動が必要な設定」を変えたときの再起動要求を処理するパネル。
+// DialogManager.tsx が設定ダイアログ表示中にこのコンポーネントを描画する。
+// 実際の設定項目の一覧・編集ロジックは SettingsDialog.tsx 側にある。
 import type React from 'react';
 import { Box } from 'ink';
 import { gracefulExit } from '../../utils/cleanup.js';
@@ -31,10 +35,15 @@ export function SettingsDialogPanel({
 }: SettingsDialogPanelProps): React.JSX.Element {
   const i18n = useI18nService();
   const { terminalHeight, staticExtraHeight } = useUIState();
+  // 【補足】「再起動」を選ばれたら、案内メッセージを標準エラー出力に書き、gracefulExit（utils/cleanup.ts）で
+  // 後片付け（セッション保存などの終了処理）を済ませてからプロセスを終了する。CLI 自身は再起動しないので、
+  // ユーザーが再度コマンドを実行することで新しい設定が反映される。
   const handleRestart = async () => {
     process.stderr.write(`\n${i18n.get('settings.restartApplyResult')}\n`);
     await gracefulExit(0, { exitReason: 'user_quit' });
   };
+  // 【補足】availableTerminalHeight は「端末の高さ − 履歴（Static 領域）が使う高さ」。ダイアログが
+  // 画面からはみ出さないよう、残りの行数をダイアログに伝える。
   return (
     <Box flexDirection="column">
       <SettingsDialog

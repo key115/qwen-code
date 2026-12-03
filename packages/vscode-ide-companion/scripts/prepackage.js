@@ -15,7 +15,27 @@
  *   like optional node-pty are present inside the VSIX payload.
  *
  * Then we generate notices and build the extension.
+ *
+ * 日本語
+ * VS Code 拡張機能のパッケージング手順をまとめて実行する（オーケストレーション）。
+ *
+ * ユーザーがグローバルインストールしなくて済むよう、CLI を拡張機能に同梱する。
+ * 公開版 CLI と同じ配置にするため、次のことが必要になる:
+ * - ルートのバンドルをビルドする（dist/cli.js + vendor/ + サンドボックスプロファイル）
+ * - ルートの prepare:package を実行する（dist/package.json + ロケール + README/LICENSE）
+ * - ルート dist/ に本番用依存をインストールする（dist/node_modules）。これにより、
+ *   オプション依存の node-pty のような実行時依存が VSIX の中身に含まれる。
+ *
+ * そのうえでライセンス表記（notices）を生成し、拡張機能をビルドする。
  */
+
+// 【補足】このファイルの役割: package.json の "prepackage" スクリプト。`npm run package`
+// （vsce package）の直前に npm が自動実行する（pre〜 という名前のスクリプトは npm の慣例で
+// 本体の前に走る）。処理の流れは main() を参照。
+// 環境変数:
+//   VSCODE_TARGET   … プラットフォーム別 VSIX のターゲット（例: 'darwin-arm64'）。
+//                     指定時は他プラットフォーム用の ripgrep / OpenTUI バイナリを削除して VSIX を小さくする。
+//   UNIVERSAL_BUILD … 'true' なら全プラットフォーム対応 VSIX。バイナリは削除せず、node-pty も入れない。
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,10 +49,13 @@ const extensionRoot = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(extensionRoot, '..', '..');
 const bundledCliDir = path.join(extensionRoot, 'dist', 'qwen-cli');
 
+// 【補足】Windows では npm の実体が npm.cmd なので、spawn 時のコマンド名を切り替える。
 function npmBin() {
   return process.platform === 'win32' ? 'npm.cmd' : 'npm';
 }
 
+// 【補足】コマンドを同期実行し（出力はそのまま端末へ流す）、失敗したら例外を投げてスクリプト全体を止める。
+// Windows では .cmd を実行するため shell: true が必要。
 function run(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, {
     stdio: 'inherit',
@@ -49,6 +72,7 @@ function run(cmd, args, opts = {}) {
   }
 }
 
+// 【補足】'linux-x64' のような vsce のターゲット文字列を { platform, arch } に分解する。形式が違えば null。
 function parseVsceTarget(target) {
   if (!target) return null;
   const parts = target.split('-');
@@ -57,6 +81,9 @@ function parseVsceTarget(target) {
   return { platform, arch };
 }
 
+// 【補足】残すべき ripgrep ディレクトリ名（例: 'arm64-darwin'）を求める。
+// VSCODE_TARGET が無ければ今動いているマシンの platform/arch を使う。未対応の組み合わせなら null。
+// ripgrep は CLI の検索ツール（grep 相当）が使うネイティブバイナリで、プラットフォームごとに別物。
 function getExpectedRipgrepDirName() {
   const target = parseVsceTarget(process.env.VSCODE_TARGET);
   const platform = target?.platform ?? process.platform;
@@ -72,6 +99,8 @@ function getExpectedRipgrepDirName() {
   return `${normalizedArch}-${normalizedPlatform}`;
 }
 
+// 【補足】同梱 CLI の vendor/ripgrep から、対象プラットフォーム以外のバイナリを削除する。
+// ユニバーサルビルドやターゲット未指定時は何もしない（どの環境でも動けるよう全部残す）。
 function pruneBundledRipgrep() {
   const isUniversalBuild = process.env.UNIVERSAL_BUILD === 'true';
   if (isUniversalBuild) {
@@ -126,6 +155,8 @@ function pruneBundledRipgrep() {
   );
 }
 
+// 【補足】ripgrep と同じ考え方で、OpenTUI（端末 UI ライブラリ）のネイティブ部品
+// opentui-assets/@opentui/core-<platform>-<arch> のうち、対象以外を削除する。
 function pruneBundledOpenTui() {
   if (process.env.UNIVERSAL_BUILD === 'true' || !process.env.VSCODE_TARGET) {
     return;
@@ -149,6 +180,8 @@ function pruneBundledOpenTui() {
   }
 }
 
+// 【補足】Windows 限定の回避策。dist/qwen-cli/node_modules に自パッケージ自身への参照
+// （ジャンクション）ができていたら削除する。理由は関数内の英語コメントを参照。
 function removeSelfReferenceFromNodeModules() {
   if (process.platform !== 'win32') return;
 
@@ -167,6 +200,10 @@ function removeSelfReferenceFromNodeModules() {
 
   // Some npm installations on Windows can create a junction in node_modules
   // pointing back to the package itself. vsce/yazl can't zip that reliably.
+  // Windows の一部の npm では、node_modules 内にパッケージ自身を指すジャンクション
+  // （ディレクトリへのリンク）が作られることがある。vsce/yazl はそれを確実に zip 化できない。
+  // 【補足】'@scope/name' 形式のパッケージ名なら node_modules/@scope/name を、そうでなければ
+  // node_modules/name を削除対象とする。
   let selfPath;
   if (packageName.startsWith('@')) {
     const [scope, name] = packageName.split('/');
@@ -184,6 +221,7 @@ function removeSelfReferenceFromNodeModules() {
   );
 
   // Cleanup empty scope directory (cosmetic).
+  // 空になったスコープディレクトリを片付ける（見た目上の整理のみ）。
   try {
     const parentDir = path.dirname(selfPath);
     if (
@@ -195,9 +233,19 @@ function removeSelfReferenceFromNodeModules() {
     }
   } catch {
     // Best-effort cleanup only.
+    // 失敗しても構わない、できる範囲での後始末。
   }
 }
 
+// 【補足】パッケージングの全体手順:
+//   1. ルートで npm run bundle（CLI を dist/cli.js に esbuild でバンドル）
+//   2. ルートで prepare:package --host-runtime（dist/package.json 等の配布用メタデータ生成）
+//   3. packages/web-shell をビルド（Webview で使う WebShell 部品）
+//   4. generate:notices（サードパーティライセンス表記 NOTICES.txt の生成）
+//   5. build:prod（esbuild.js --production で拡張機能本体と Webview をビルド）
+//   6. copy-bundled-cli.js（ルート dist/ を dist/qwen-cli/ にコピー）
+//   7. dist/qwen-cli で本番依存を npm install（ワークスペース機能は無効化）
+//   8. Windows の自己参照除去、不要な ripgrep / OpenTUI バイナリの削除
 function main() {
   const npm = npmBin();
 
@@ -206,6 +254,12 @@ function main() {
   // Calling `npm run build` here would trigger tsc --build a second time
   // (after the initial `prepare` in npm ci) and fail with TS5055 when the
   // version bump made source files diverge from the stale tsbuildinfo.
+  //
+  // 日本語
+  // CLI のバンドルは esbuild が TypeScript ソースから直接作る
+  // （entryPoint: packages/cli/index.ts）ので、tsc による完全ビルドは不要。
+  // ここで `npm run build` を呼ぶと tsc --build が（npm ci 時の `prepare` に続いて）2 回目に走り、
+  // バージョン更新でソースが古い tsbuildinfo と食い違っている場合に TS5055 エラーで失敗する。
   console.log('[prepackage] Bundling root CLI...');
   run(npm, ['--prefix', repoRoot, 'run', 'bundle'], { cwd: repoRoot });
 
@@ -255,6 +309,8 @@ function main() {
 
   // For universal build, exclude optional dependencies (node-pty native binaries)
   // This ensures the universal VSIX works on all platforms using child_process fallback
+  // ユニバーサルビルドではオプション依存（node-pty のネイティブバイナリ）を除外する。
+  // これにより、ユニバーサル VSIX は child_process によるフォールバックで全プラットフォームで動作する。
   if (isUniversalBuild) {
     installArgs.push('--omit=optional');
     console.log(
@@ -262,6 +318,9 @@ function main() {
     );
   }
 
+  // 【補足】dist/qwen-cli はモノレポ内にあるため、そのままだと npm がルートのワークスペース設定を
+  // 拾ってしまう。npm_config_* 環境変数でワークスペース関連の機能を無効化し、
+  // 単独パッケージとして依存をインストールさせている。
   run(npm, installArgs, {
     cwd: bundledCliDir,
     env: {

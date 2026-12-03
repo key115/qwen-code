@@ -10,6 +10,13 @@ import { act } from '@testing-library/react';
 import { PluginChoicePrompt } from './PluginChoicePrompt.js';
 import { useKeypress } from '../hooks/useKeypress.js';
 
+// 【補足】このファイルの役割: PluginChoicePrompt（拡張機能のマーケットプレイスに複数プラグインが
+// 含まれるとき、インストールするプラグインを 1 つ選ばせるプロンプト。DialogManager.tsx などから表示される）のテスト。
+// 検証項目: タイトル・一覧・説明・操作ヘルプの描画、長い一覧でのスクロール表示（more above/below, (1/15)）、
+// キー操作（Esc でキャンセル、Enter / 数字キーで選択、Ctrl+N/P で上下移動）。
+
+// 【補足】useKeypress をモック化し、コンポーネントが登録したキー処理関数を mock.calls から取り出して
+// 疑似的なキーイベントを直接渡せるようにする（実際の stdin を使わずにキー操作をテストするため）。
 vi.mock('../hooks/useKeypress.js', () => ({
   useKeypress: vi.fn(),
 }));
@@ -73,6 +80,7 @@ describe('PluginChoicePrompt', () => {
       );
 
       // First plugin is selected by default, should show its description
+      // （既定では先頭のプラグインが選択されているので、その説明が表示されるはず）
       expect(lastFrame()).toContain('First plugin description');
     });
 
@@ -93,6 +101,8 @@ describe('PluginChoicePrompt', () => {
     });
   });
 
+  // 【補足】一覧が表示可能行数を超えると一部だけを表示し、上下に「more above / more below」と
+  // 現在位置「(n/全件)」を出すスクロール表示の検証。
   describe('scrolling behavior', () => {
     it('does not show scroll indicators for small lists', () => {
       const { lastFrame } = render(
@@ -129,6 +139,7 @@ describe('PluginChoicePrompt', () => {
       );
 
       // At the beginning, should show "more below" but not "more above"
+      // （先頭にいる間は「more below」だけを表示し、「more above」は出さない）
       expect(lastFrame()).not.toContain('more above');
       expect(lastFrame()).toContain('more below');
     });
@@ -149,11 +160,14 @@ describe('PluginChoicePrompt', () => {
       );
 
       // Should show progress like "(1/15)"
+      // （「(1/15)」のような現在位置表示が出るはず）
       expect(lastFrame()).toContain('(1/15)');
     });
   });
 
+  // 【補足】キー操作の検証。`as never` は Key 型の必須項目を省略するための強制キャスト（テスト専用の手抜き）。
   describe('keyboard navigation', () => {
+    // 【補足】プロンプト表示中は isActive: true でキー購読が有効になっていることを確認する。
     it('registers keypress handler', () => {
       render(
         <PluginChoicePrompt
@@ -225,6 +239,9 @@ describe('PluginChoicePrompt', () => {
       expect(onSelect).toHaveBeenCalledWith('plugin2');
     });
 
+    // 【補足】Ctrl+N（次）/ Ctrl+P（前）は readline / Emacs 系の上下移動キー。矢印キーと同様に動くことを検証。
+    // act() は React の状態更新を確定させてから検証するためのラッパー（state 変更後に再描画を待つ）。
+    // '\u000E' / '\u0010' はそれぞれ Ctrl+N / Ctrl+P を押したときに端末が送る制御文字。
     it('navigates with Ctrl+N/P readline aliases', () => {
       const { lastFrame } = render(
         <PluginChoicePrompt

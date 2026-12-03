@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: GitHub チャネルアダプター（./GithubAdapter.ts の GithubChannel）の単体テスト。
+// GithubChannel は GitHub の通知（notifications）API を定期ポーリングし、Issue/PR へのメンションやコメントを
+// エージェントのセッションへ渡し（Envelope として dispatch）、返信を GitHub コメントとして投稿する「チャネル」実装。
+// 基底クラス ChannelBase などは @qwen-code/channel-base（packages/channels/base）にある。
+// テストは大きく 2 つの describe に分かれる:
+// 1. 'GithubChannel' — 接続・認証、ポーリングとカーソル（cursor、どこまで処理したかの記録）管理、理由/リポジトリによる
+// フィルタ、返信の公開（publication）と監査、エラー時のリトライ、リアクション、イベントジャーナルなど「公開チャネル」側の挙動。
+// 2. 'GithubChannel bound-session delivery and PR watch' — PR にバインド（紐付け）された別セッションへの非公開配信、
+// ロール（review/verify/fix）別の配信、PR コメント監視、ダイジェスト（溜まったコメントのまとめ配信）など。
+// 共通の考え方: GitHub API（@octokit/rest）は vi.mock で偽物に差し替え、状態ファイルは一時ディレクトリ（QWEN_HOME）に書く。
+// 多くのテストは「二重投稿しない」「イベントを黙って失わない」「カーソルを凍結させない」の 3 点を、障害やクラッシュを模擬して検証している。
 import {
   describe,
   it,
@@ -39,6 +50,8 @@ import {
   type PrBindingSummary,
 } from '@qwen-code/channel-base';
 
+// 【補足】vi.hoisted() は vi.mock() の工場関数（ファイル先頭へ巻き上げられる）から参照できるよう、変数定義も先頭へ巻き上げる。
+// child_process.execFile をモックするのは、ローカルの `gh auth token`（GitHub CLI）呼び出しを実際には実行しないため。
 const mockExecFile = vi.hoisted(() => vi.fn());
 
 vi.mock('node:child_process', () => ({
@@ -48,11 +61,20 @@ vi.mock('node:child_process', () => ({
 // Delegate to the real fs by default; the mock namespace (unlike the raw
 // ESM builtin) is configurable, so individual tests can spyOn readFileSync /
 // renameSync to inject transient I/O faults and restore them afterwards.
+//
+// 日本語
+// 既定では本物の fs に処理を委譲する。生の ESM 組み込みモジュールと違い、
+// モックの名前空間は再定義可能（configurable）なので、個々のテストが
+// readFileSync / renameSync を spyOn して一時的な I/O 障害を注入し、後で元に戻せる。
+// 【補足】Java の Mockito.spy に近い。ESM の import は読み取り専用なので、モック経由にしないと spyOn できない。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return { ...actual };
 });
 
+// 【補足】Octokit（GitHub REST API クライアント）全体を偽物に置き換える。テストは mockOctokit.rest.* や paginate に
+// mockResolvedValueOnce などで応答を積み、アダプターがどの API をどの順で呼ぶかを検証する。
+// paginate はページ分割された一覧取得（通知一覧、コメント一覧など）をまとめて返す関数で、多くのテストの応答キューの中心になる。
 vi.mock('@octokit/rest', () => {
   const mockOctokit = {
     rest: {
@@ -89,6 +111,12 @@ vi.mock('@octokit/rest', () => {
     // Store the wrapper on a stable property (not the mock call log, which
     // initChannel's clearAllMocks wipes) so a test can feed it a response
     // with rate-limit headers. The real-paginator test uses a real Octokit.
+    //
+    // 日本語
+    // connect() はリクエストフック（request hook）を登録し、成功時のレート制限残量（budget）を記録する。
+    // そのラッパーを安定したプロパティに保存しておく（initChannel の clearAllMocks が消してしまう
+    // モックの呼び出し履歴には頼らない）。これでテストがレート制限ヘッダー付きのレスポンスを
+    // フックに流し込める。本物のページネーターを使うテストは本物の Octokit を使う。
     hook: {
       wrap: vi.fn((_name: string, wrapper: unknown) => {
         (
@@ -110,6 +138,8 @@ vi.mock('@octokit/rest', () => {
   };
 });
 
+// 【補足】channel-base は実物をそのまま使う（スプレッドで中身を再エクスポートするだけ）。
+// モック化された名前空間にしておくことで、必要なテストだけ spyOn できるようにしている【推測】。
 vi.mock('@qwen-code/channel-base', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/channel-base')>();
@@ -118,6 +148,7 @@ vi.mock('@qwen-code/channel-base', async (importOriginal) => {
   };
 });
 
+// 【補足】テスト対象。vi.mock の後に import しているが、ESM では vi.mock が巻き上げられるので順序はどちらでもモックは効く。
 import {
   CONDITIONAL_CACHE_MAX_ENTRIES,
   CONDITIONAL_CACHE_MAX_TOTAL_BYTES,
@@ -125,6 +156,8 @@ import {
   validateBoundSessionConfig,
 } from './GithubAdapter.js';
 
+// 【補足】モックされた @octokit/rest から、テスト用に公開した __mockOctokit（偽クライアント）を取り出して型を付けている。
+// `as unknown as` は TypeScript の型を強制的に付け替える書き方（Java のキャストに近いが、実行時チェックは無い）。
 const octokitModule = (await import('@octokit/rest')) as unknown as {
   Octokit: Mock;
   __mockOctokit: Record<string, unknown>;
@@ -166,6 +199,8 @@ const mockOctokit = octokitModule.__mockOctokit as {
   __requestHookName: unknown;
 };
 
+// 【補足】テスト用の既定チャネル設定。overrides で一部だけ差し替える（スプレッド構文 `...overrides` は後勝ちでマージ）。
+// senderPolicy/groupPolicy を 'open' にし、誰からのメッセージも受け付ける最も緩い状態を既定にしている。
 function makeConfig(
   overrides: Record<string, unknown> = {},
 ): ChannelConfig & Record<string, unknown> {
@@ -183,6 +218,7 @@ function makeConfig(
   };
 }
 
+// 【補足】ChannelAgentBridge（チャネルとエージェント実行系の橋渡し）の偽物。prompt() は常に 'response' を返す。
 function makeBridge(): ChannelAgentBridge {
   return {
     newSession: vi.fn().mockResolvedValue('session-1'),
@@ -195,6 +231,8 @@ function makeBridge(): ChannelAgentBridge {
   } as unknown as ChannelAgentBridge;
 }
 
+// 【補足】以下の make* 関数は GitHub API が返す JSON（通知・コメント・Issue イベント）の最小限の形を作るファクトリ。
+// 既定値は「owner/repo の Issue #42 でボット @test-bot がメンションされた」状況。
 function makeNotification(overrides: Record<string, unknown> = {}) {
   return {
     id: '100',
@@ -239,6 +277,8 @@ function makeIssueEvent(overrides: Record<string, unknown> = {}) {
   };
 }
 
+// 【補足】受信タスク（inbound task）の永続化ファイルのパスを本番と同じ規則で組み立てる。
+// 受信タスクは「GitHub から受け取って処理中のイベント」をクラッシュ後も回復できるよう JSON ファイルに保存したもの。
 function inboundTaskPath(
   cwd = '/tmp/test',
   channelName = 'test-github',
@@ -255,13 +295,17 @@ function inboundTaskPath(
   );
 }
 
-/** Mirrors channelFilePath('github-bound-delivered.json') for assertions. */
+/** Mirrors channelFilePath('github-bound-delivered.json') for assertions. （アサーション用に channelFilePath('github-bound-delivered.json') と同じパスを再現する） */
 function boundDeliveredRingPath(
   cwd = '/tmp/test',
   channelName = 'test-github',
 ): string {
   // Mirror the production name encoding (channelFilePath) so a drift cannot
   // silently point this helper at a file the adapter never reads.
+  //
+  // 日本語
+  // 本番のファイル名エンコード（channelFilePath）と同じ規則で組み立てる。
+  // ずれが生じても、アダプターが読まないファイルをこのヘルパーが黙って指す、ということがないようにするため。
   const encodedName = channelName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 200);
   const nameHash = createHash('sha256')
     .update(channelName)
@@ -282,6 +326,14 @@ function boundDeliveredRingPath(
  * the degraded-dependency rows are part of what is tested. A journal that
  * does not exist yet reads as empty, so every absence assertion below is
  * paired with a positive one.
+ *
+ * 日本語
+ * Channel のイベントジャーナル（event journal）の全行を返す。最初の書き込み前は空。
+ * 本番のパスヘルパー経由で読むので、ファイル名の付け方が変わっても、
+ * アサーションが黙って空読みになることはない。`poll` 行も残す（依存先の劣化を示す行も検証対象のため）。
+ * まだ存在しないジャーナルは空として読まれるので、以下の「無いこと」を確かめるアサーションは
+ * 必ず「あること」を確かめるアサーションと対にしてある。
+ * 【補足】ジャーナルは JSONL（1 行 1 JSON）のファイル。空読みでテストが偽陽性にならないよう注意している。
  */
 function readChannelEvents(
   channelName = 'test-github',
@@ -296,7 +348,7 @@ function readChannelEvents(
   }
 }
 
-/** Mirrors channelFilePath('github-bound-deadletter.jsonl') for assertions. */
+/** Mirrors channelFilePath('github-bound-deadletter.jsonl') for assertions. （アサーション用に channelFilePath('github-bound-deadletter.jsonl') と同じパスを再現する） */
 function boundDeadLetterPath(
   cwd = '/tmp/test',
   channelName = 'test-github',
@@ -313,6 +365,7 @@ function boundDeadLetterPath(
   );
 }
 
+// 【補足】受信タスクレコードの既定形。state: 'accepted' は「受理済み・未完了」を意味し、回復処理（recovery）の対象になる。
 function makeInboundTaskRecord(overrides: Record<string, unknown> = {}) {
   const envelope = {
     channelName: 'test-github',
@@ -346,6 +399,7 @@ function makeInboundTaskRecord(overrides: Record<string, unknown> = {}) {
   };
 }
 
+// 【補足】テストが直接タスクファイルを書き込み/読み出しして、再起動時の回復や破損ファイルの扱いを模擬するためのヘルパー。
 function writeInboundTasks(records: unknown[]): void {
   const path = inboundTaskPath();
   mkdirSync(join(path, '..'), { recursive: true });
@@ -358,6 +412,8 @@ function readInboundTasks(): Array<Record<string, unknown>> {
   >;
 }
 
+// 【補足】TestableGithubChannel: handleInbound を上書きし、本来エージェントへ渡す Envelope を inboundEnvelopes 配列に貯める。
+// これで「どのメッセージがセッションに渡されたか」を直接アサートできる。handleInboundError を設定すると処理失敗も模擬できる。
 /** Subclass that captures envelopes instead of running the full ChannelBase pipeline. */
 class TestableGithubChannel extends GithubChannel {
   inboundEnvelopes: Envelope[] = [];
@@ -407,6 +463,8 @@ class TestableGithubChannel extends GithubChannel {
   }
 }
 
+// 【補足】LiveGithubChannel: handleInbound を上書きしない「本物に近い」サブクラス。protected なメソッドを
+// テストから呼べるよう公開用のラッパーだけを足している（TypeScript の protected は Java と同様サブクラスからのみ参照可能）。
 class LiveGithubChannel extends GithubChannel {
   setCursorForTest(lastProcessedAt: string): void {
     this.cursor = { lastProcessedAt };
@@ -416,6 +474,10 @@ class LiveGithubChannel extends GithubChannel {
     await this.pollOnce();
     // Public tasks execute in the background runner; drain it so assertions
     // see the same settled state the inline execution used to produce.
+    //
+    // 日本語
+    // 公開タスク（public task）はバックグラウンドのランナーで実行される。ランナーを最後まで消化（drain）し、
+    // 以前のインライン実行と同じ「処理が落ち着いた状態」をアサーションが見られるようにする。
     await this.whenPublicTasksIdle();
   }
 
@@ -432,6 +494,8 @@ class LiveGithubChannel extends GithubChannel {
   }
 }
 
+// 【補足】公開チャネル側（GitHub 通知 → セッション → GitHub コメント）の挙動をまとめて検証する最上位の describe。
+// beforeEach で QWEN_HOME を一時ディレクトリに向け、テスト間で状態ファイルが混ざらないようにしている。
 describe('GithubChannel', () => {
   let channel: TestableGithubChannel;
   let savedQwenHome: string | undefined;
@@ -443,6 +507,11 @@ describe('GithubChannel', () => {
     // The bound/watch describe installs a persistent paginate routing
     // implementation; clear it so a shuffled watch test cannot route this
     // describe's paginate calls into its own mocks.
+    //
+    // 日本語
+    // bound/watch 側の describe は paginate に永続的なルーティング実装を入れる。それを消しておき、
+    // テスト順序がシャッフルされても watch 側の実装がこの describe の paginate 呼び出しを
+    // 自分のモックへ振り分けてしまわないようにする。
     mockOctokit.paginate.mockReset();
     channel = new TestableGithubChannel(
       'test-github',
@@ -467,6 +536,8 @@ describe('GithubChannel', () => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】initWithoutLoop: connect() で初期化した直後に disconnect() してポーリングループを止め、カーソルを固定値にする。
+  // 以降はテストが pollOnce() を明示的に呼んで 1 回ずつポーリングを進める（時間に依存しない決定的なテストにするため）。
   async function initWithoutLoop(configOverrides?: Record<string, unknown>) {
     if (configOverrides) {
       channel = new TestableGithubChannel(
@@ -482,13 +553,20 @@ describe('GithubChannel', () => {
     vi.clearAllMocks();
   }
 
+  // 【補足】pollOnce は private なので `as unknown as {...}` で型を付け替えて呼んでいる（実行時には普通に呼べる）。
   async function pollOnce() {
     await (channel as unknown as { pollOnce: () => Promise<void> }).pollOnce();
     // Public tasks execute in the background runner; drain it so assertions
     // see the same settled state the inline execution used to produce.
+    //
+    // 日本語
+    // 公開タスクはバックグラウンドのランナーで実行される。ランナーを消化し、
+    // 以前のインライン実行と同じ落ち着いた状態をアサーションが見られるようにする。
     await channel.whenPublicTasksIdle();
   }
 
+  // 【補足】connect(): 認証方式の選択（明示トークン / ローカル gh CLI）、入力値の検証（baseUrl、ホスト名許可リスト）、
+  // エラーメッセージの分かりやすさ、許可ユーザー等の小文字正規化を検証する。gh CLI は execFile のモックで模擬する。
   describe('connect', () => {
     it('resolves bot username', async () => {
       mockOctokit.paginate.mockResolvedValue([]);
@@ -1186,6 +1264,7 @@ describe('GithubChannel', () => {
       expect(gate.isAllowed('alice')).toBe(true);
       expect(gate.isAllowed('bob')).toBe(false);
       // config is normalized too — ChannelBase reads it directly
+      // config も正規化される — ChannelBase はそれを直接読むため
       expect(config.allowedUsers).toEqual(['alice']);
       channel.disconnect();
     });
@@ -1236,6 +1315,7 @@ describe('GithubChannel', () => {
       channel.disconnect();
     });
 
+    // 【補足】リポジトリ名の大文字小文字の違いで、許可リストの判定が狂わないことを検証する。
     describe('repository ID casing', () => {
       async function connectWithGroups(
         groups: Record<string, unknown>,
@@ -1267,6 +1347,11 @@ describe('GithubChannel', () => {
         // GitHub repository paths are case-insensitive, but notifications
         // report the canonical `owner/repo`. An allowlist typed in lower case
         // must still admit them instead of dropping every notification.
+        //
+        // 日本語
+        // GitHub のリポジトリパスは大文字小文字を区別しないが、通知（notification）は正式表記の
+        // `owner/repo` で届く。小文字で書かれた許可リスト（allowlist）でもそれを受け入れなければならず、
+        // 全通知を捨ててはいけない。
         await connectWithGroups({
           'qwenlm/qwen-code': { requireMention: false },
         });
@@ -1293,6 +1378,10 @@ describe('GithubChannel', () => {
       it('applies the repository sender allowlist across the case difference', async () => {
         // The sender policy is resolved through the same group lookup, so a
         // case-insensitive admission must not fall back to the open default.
+        //
+        // 日本語
+        // 送信者ポリシーも同じグループ検索で解決されるので、大文字小文字を無視して受け入れた場合に
+        // 開放的な既定値へフォールバックしてはならない。
         await connectWithGroups({
           'qwenlm/qwen-code': {
             requireMention: false,
@@ -1408,6 +1497,8 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】ポーリングの中核: 通知を取得 → スレッドのコメントを取得 → メンション判定 → Envelope をディスパッチ → 既読化（mark-as-read）
+  // → カーソル保存、という一連の流れと、その途中で失敗した場合の挙動を検証する。
   describe('poll and process', () => {
     it('processes a mention comment', async () => {
       await initWithoutLoop();
@@ -1431,6 +1522,10 @@ describe('GithubChannel', () => {
       expect(env.metadata).toContain('Test Issue');
       // senderId must be comparable to config.allowedUsers — ChannelBase
       // compares them directly in isAuthorizedForSharedSessionTarget.
+      //
+      // 日本語
+      // senderId は config.allowedUsers と比較可能でなければならない — ChannelBase は
+      // isAuthorizedForSharedSessionTarget でそれらを直接比較する。
       const cfg = channel as unknown as {
         config: { allowedUsers: string[] };
       };
@@ -1560,6 +1655,10 @@ describe('GithubChannel', () => {
       await poll;
       // The background task settled after the poll returned; the cursor
       // commits on the first poll that sees no blocking task.
+      //
+      // 日本語
+      // バックグラウンドタスクはポーリングが戻った後に完了した。カーソル（cursor）は、
+      // ブロックしているタスクが無いことを最初に確認したポーリングでコミットされる。
       mockOctokit.paginate.mockResolvedValue([]);
       await pollOnce();
 
@@ -1606,6 +1705,9 @@ describe('GithubChannel', () => {
       });
     });
 
+    // 【補足】スレッド単位の一時的な GitHub エラー（5xx・レート制限・404 など）の扱い。失敗したスレッドがあると「ウィンドウ」
+    // （前回カーソル〜今回の通知時刻の範囲）を既読にせず保持（hold）して次回読み直すが、失敗し続けるとカーソルが永遠に凍結するので、
+    // 予算（30 ポーリング等）を使い切ったら諦める。その予算計上とジャーナル記録の正確さを細かく検証している。
     describe('transient per-thread GitHub errors', () => {
       const transient = () =>
         Object.assign(new Error('Server Error'), { status: 502 });
@@ -1618,6 +1720,10 @@ describe('GithubChannel', () => {
         await initWithoutLoop();
         // A running channel: the disconnect() in initWithoutLoop would make a
         // rate-limited read give up instead of retrying.
+        //
+        // 日本語
+        // 動作中のチャネル: initWithoutLoop 内の disconnect() があると、レート制限された読み取りが
+        // リトライせずに諦めてしまう。
         (
           channel as unknown as {
             pendingFinalDeliveryRetryStopRequested: boolean;
@@ -1630,6 +1736,10 @@ describe('GithubChannel', () => {
         ).abortableSleep = vi.fn().mockResolvedValue(undefined);
         // A thread whose comment listing succeeds with nothing new falls
         // through to first contact; its body does not mention the bot.
+        //
+        // 日本語
+        // 新しいものが無いままコメント一覧取得が成功したスレッドは、ファーストコンタクト（first contact、
+        // Issue 本文の処理）へ進む。その本文はボットにメンションしていない。
         mockOctokit.rest.issues.get.mockResolvedValue({
           data: {
             title: 'Test Issue',
@@ -1794,6 +1904,7 @@ describe('GithubChannel', () => {
           await pollOnce();
 
           // The channel's own line is throttled like the timeline rows.
+          // チャネル自身のログ行も、タイムラインの行と同じく間引かれる（throttle）。
           expect(
             stderr.mock.calls
               .map((call) => String(call[0]))
@@ -1809,6 +1920,7 @@ describe('GithubChannel', () => {
         ).toHaveBeenCalledTimes(1);
         expect(channel.cursor.lastProcessedAt).toBe('2026-07-02T10:00:00.000Z');
         // Reported when the streak starts, every tenth retry and at give-up.
+        // 連続失敗（streak）の開始時、10 回目ごとのリトライ時、諦めた時に報告される。
         expect(
           journalRows().map((row) => [
             row['outcome'],
@@ -1851,6 +1963,10 @@ describe('GithubChannel', () => {
 
           // A restart: the poll loop saves the cursor after every poll, and a
           // fresh instance loads it from disk with the rest of the state.
+          //
+          // 日本語
+          // 再起動: ポーリングループは毎回のポーリング後にカーソルを保存し、
+          // 新しいインスタンスはそれを他の状態と一緒にディスクから読み込む。
           (channel as unknown as { saveCursor: () => void }).saveCursor();
           channel = new TestableGithubChannel(
             'test-github',
@@ -1874,6 +1990,7 @@ describe('GithubChannel', () => {
         }
 
         // The budget is in memory: 29 more polls still hold the window.
+        // 予算（budget）はメモリ上にある: あと 29 回のポーリングはウィンドウを保持し続ける。
         expect(
           mockOctokit.rest.activity.markNotificationsAsRead,
         ).not.toHaveBeenCalled();
@@ -1944,6 +2061,10 @@ describe('GithubChannel', () => {
 
           // The limit answered thread 1 (three in-call attempts); thread 2
           // was not read at all, and nothing was marked read.
+          //
+          // 日本語
+          // スレッド 1 はレート制限で応答された（呼び出し内で 3 回試行）。スレッド 2 は全く読まれず、
+          // 何も既読にされなかった。
           expect(read).toEqual([1, 1, 1]);
           expect(
             mockOctokit.rest.activity.markNotificationsAsRead,
@@ -1990,6 +2111,9 @@ describe('GithubChannel', () => {
             }
             // Thread 1 fails through poll 15; thread 2 arrives on poll 15
             // and keeps failing.
+            //
+            // 日本語
+            // スレッド 1 はポーリング 15 まで失敗し、スレッド 2 はポーリング 15 で届いて失敗し続ける。
             if (params.issue_number === 1 ? poll <= 15 : true) {
               throw transient();
             }
@@ -2010,6 +2134,10 @@ describe('GithubChannel', () => {
         // Each thread reports its own first and tenth failure, at the
         // window's poll count; the window's 30th failing poll is thread 2's
         // 16th failure.
+        //
+        // 日本語
+        // 各スレッドは自分の 1 回目と 10 回目の失敗を、そのウィンドウのポーリング回数で報告する。
+        // ウィンドウの 30 回目の失敗ポーリングは、スレッド 2 にとって 16 回目の失敗になる。
         expect(
           journalRows().map((row) => {
             const detail = row['detail'] as {
@@ -2041,6 +2169,9 @@ describe('GithubChannel', () => {
               poll += 1;
               // Thread 1's notification keeps its timestamp: the comment that
               // arrives on poll 2 lands in the same second.
+              //
+              // 日本語
+              // スレッド 1 の通知はタイムスタンプが変わらない: ポーリング 2 で届くコメントが同じ秒に入るため。
               return [issueNotification(1), issueNotification(2)];
             }
             if (params.issue_number === 2) throw transient();
@@ -2086,6 +2217,12 @@ describe('GithubChannel', () => {
         // it behind the comment's first attempt; the comment's retry follows.
         // No deferral gate: a deferred body could be lost when the cursor
         // commits past the thread after the blocking task settles.
+        //
+        // 日本語
+        // 本文は同じポーリング内で確保（claim）され、直列ランナーがコメントの初回試行の後ろでそれを実行する。
+        // コメントのリトライはその後に続く。
+        // 遅延ゲートは設けない: ブロックしていたタスクが落ち着いた後でカーソルがスレッドを越えてコミットされると、
+        // 遅延させた本文が失われ得るため。
         expect(channel.inboundEnvelopes.map((e) => e.messageId)).toEqual([
           'issue-body-42',
           '5000',
@@ -2102,6 +2239,7 @@ describe('GithubChannel', () => {
           'github-audit.jsonl',
         );
         // A directory where the audit file belongs cannot be read.
+        // 監査（audit）ファイルの置き場所にディレクトリがあるため読めない。
         mkdirSync(audit, { recursive: true });
         mockOctokit.paginate.mockImplementation(async (method: unknown) =>
           isListNotifications(method) ? [makeNotification()] : [makeComment()],
@@ -2136,9 +2274,13 @@ describe('GithubChannel', () => {
         for (let i = 0; i < 29; i++) await pollOnce();
         // The 30th poll gives up but cannot mark the window read (three
         // in-call attempts).
+        //
+        // 日本語
+        // 30 回目のポーリングで諦めるが、ウィンドウを既読にできない（呼び出し内で 3 回試行）。
         await expect(pollOnce()).rejects.toThrow('Server Error');
 
         // Still out of budget: the next poll commits instead of holding.
+        // まだ予算切れ: 次のポーリングは保持せずにコミットする。
         await pollOnce();
         expect(
           mockOctokit.rest.activity.markNotificationsAsRead,
@@ -2167,6 +2309,7 @@ describe('GithubChannel', () => {
             }
             read.push(`${params.repo}:${poll}`);
             // Both fail on poll 1; on poll 2 only the second one still does.
+            // ポーリング 1 では両方失敗し、ポーリング 2 では 2 つ目だけがまだ失敗する。
             if (poll === 1 || params.repo === 'other') throw transient();
             return [];
           },
@@ -2186,6 +2329,10 @@ describe('GithubChannel', () => {
         ]);
         // Reading owner/repo#42 on poll 2 does not count as reading
         // owner/other#42, which is read again on poll 3.
+        //
+        // 日本語
+        // ポーリング 2 で owner/repo#42 を読んでも owner/other#42 を読んだことにはならず、
+        // 後者はポーリング 3 で再度読まれる。
         await pollOnce();
         expect(read.filter((entry) => entry.startsWith('other:'))).toEqual([
           'other:1',
@@ -2209,6 +2356,10 @@ describe('GithubChannel', () => {
               poll += 1;
               // Thread 1 is read elsewhere after poll 12 and comes back with
               // new activity on poll 14; thread 2 lets poll 13 commit.
+              //
+              // 日本語
+              // スレッド 1 はポーリング 12 の後に別の場所で既読にされ、ポーリング 14 で新しい活動とともに戻ってくる。
+              // スレッド 2 はポーリング 13 のコミットを許す。
               if (poll <= 12) return [issueNotification(1)];
               if (poll === 13) return [issueNotification(2)];
               return [issueNotification(1, '2026-07-02T03:00:00.000Z')];
@@ -2233,6 +2384,7 @@ describe('GithubChannel', () => {
             return [detail.failures, detail.heldPolls];
           });
         // The commit on poll 13 gives the next window a fresh budget.
+        // ポーリング 13 のコミットで、次のウィンドウには新しい予算が与えられる。
         expect(thread1).toEqual([
           [1, 1],
           [10, 10],
@@ -2247,6 +2399,7 @@ describe('GithubChannel', () => {
           if (isListNotifications(method)) {
             poll += 1;
             // Thread 2 starts failing one poll after thread 1.
+            // スレッド 2 はスレッド 1 の 1 ポーリング後に失敗し始める。
             return poll === 1
               ? [issueNotification(1)]
               : [issueNotification(1), issueNotification(2)];
@@ -2291,6 +2444,7 @@ describe('GithubChannel', () => {
               throw Object.assign(new Error('Not Found'), { status: 404 });
             }
             // Thread 2 holds the window for three polls, then recovers.
+            // スレッド 2 は 3 ポーリングの間ウィンドウを保持し、その後回復する。
             if (poll <= 3) throw transient();
             return [];
           },
@@ -2308,6 +2462,7 @@ describe('GithubChannel', () => {
         ).toEqual(['skipped']);
 
         // A new window journals it again.
+        // 新しいウィンドウでは再びジャーナルに記録される。
         await pollOnce();
         expect(
           journalRows()
@@ -2326,6 +2481,10 @@ describe('GithubChannel', () => {
           }
           // Rate-limited for twelve polls, then a poll that commits, then
           // the limit again in the next window.
+          //
+          // 日本語
+          // 12 ポーリングの間レート制限され、次にコミットするポーリングがあり、
+          // 次のウィンドウで再びレート制限になる。
           if (poll <= 12 || poll === 14) {
             throw Object.assign(
               new Error('You have exceeded a secondary rate limit'),
@@ -2356,6 +2515,9 @@ describe('GithubChannel', () => {
               poll += 1;
               // New activity moves thread 1's notification on every poll,
               // so the held window reads its comments again each time.
+              //
+              // 日本語
+              // 新しい活動によりスレッド 1 の通知が毎回動くので、保持中のウィンドウは毎回そのコメントを読み直す。
               return [
                 issueNotification(1, `2026-07-02T01:0${poll}:00.000Z`),
                 issueNotification(2),
@@ -2414,6 +2576,7 @@ describe('GithubChannel', () => {
                 updated_at: '2026-07-02T00:30:00.000Z',
               }),
               // Edited during the held window, after the first poll.
+              // 保持中のウィンドウの間、最初のポーリングの後に編集された。
               ...(poll > 1
                 ? [
                     makeComment({
@@ -2446,6 +2609,7 @@ describe('GithubChannel', () => {
             return [issueNotification(1)];
           }
           // Twenty rate-limited polls, then a 5xx on every poll.
+          // 20 回レート制限されたポーリングの後、毎回 5xx エラーになる。
           if (poll <= 20) {
             throw Object.assign(new Error('Too Many Requests'), {
               status: 429,
@@ -2516,6 +2680,10 @@ describe('GithubChannel', () => {
               poll += 1;
               // Thread 1 stays unread at the cursor (its mark-as-read never
               // applied) and nothing newer arrives until poll 31.
+              //
+              // 日本語
+              // スレッド 1 はカーソル位置で未読のまま（既読化が適用されなかった）、
+              // ポーリング 31 まで新しいものは届かない。
               const stale = issueNotification(1, '2026-07-01T00:00:00.000Z');
               return poll <= 30 ? [stale] : [stale, issueNotification(2)];
             }
@@ -2530,6 +2698,10 @@ describe('GithubChannel', () => {
         // Thread 2's first failure holds the new window; its comment is
         // answered on the next poll, and the stale thread's failures do not
         // keep that window from being marked read.
+        //
+        // 日本語
+        // スレッド 2 の最初の失敗は新しいウィンドウを保持する。そのコメントには次のポーリングで返信され、
+        // 古いスレッドの失敗がそのウィンドウの既読化を妨げることはない。
         expect(
           journalRows()
             .filter((row) => row['number'] === 2)
@@ -2562,6 +2734,9 @@ describe('GithubChannel', () => {
               poll += 1;
               // Thread 1 carries the cursor's second and nothing newer
               // arrives until poll 31.
+              //
+              // 日本語
+              // スレッド 1 はカーソルと同じ秒を持ち、ポーリング 31 まで新しいものは届かない。
               const late = issueNotification(1, '2026-07-01T00:00:00.000Z');
               return poll <= 30 ? [late] : [late, issueNotification(2)];
             }
@@ -2577,6 +2752,11 @@ describe('GithubChannel', () => {
         // spent nothing, and thread 1 stayed unread through them. Once thread
         // 2 waits to be marked read, thread 1 may name a comment of that
         // second, so its failures hold the window.
+        //
+        // 日本語
+        // スレッド 2 の最初の失敗はスキップされずにリトライされる: アイドルなポーリングは予算を消費せず、
+        // その間スレッド 1 は未読のままだった。スレッド 2 が既読化を待つようになると、
+        // スレッド 1 がその秒のコメントを指している可能性があるので、スレッド 1 の失敗がウィンドウを保持する。
         expect(
           journalRows()
             .filter((row) => row['number'] === 2)
@@ -2723,6 +2903,7 @@ describe('GithubChannel', () => {
           if (isListNotifications(method)) {
             poll += 1;
             // Stale on poll 1, then new activity moves it past the cursor.
+            // ポーリング 1 では古い（stale）が、新しい活動によりカーソルより後ろへ移動する。
             return [
               issueNotification(
                 1,
@@ -2779,6 +2960,7 @@ describe('GithubChannel', () => {
 
         await pollOnce();
         // The limit stopped the poll before the newer thread was read.
+        // 新しいほうのスレッドを読む前に、レート制限がポーリングを止めた。
         expect(
           mockOctokit.rest.activity.markNotificationsAsRead,
         ).not.toHaveBeenCalled();
@@ -2800,6 +2982,7 @@ describe('GithubChannel', () => {
             }
             if (params.issue_number === 1) {
               // Fails past the budget, then recovers on poll 31.
+              // 予算を超えて失敗し、ポーリング 31 で回復する。
               if (poll <= 30) throw transient();
               const at = '2026-07-02T00:30:00.000Z';
               return [
@@ -2807,6 +2990,7 @@ describe('GithubChannel', () => {
               ];
             }
             // Thread 2 is rate-limited until poll 31 and holds the window.
+            // スレッド 2 はポーリング 31 までレート制限され、ウィンドウを保持する。
             if (poll <= 30) {
               throw Object.assign(new Error('Too Many Requests'), {
                 status: 429,
@@ -2835,6 +3019,7 @@ describe('GithubChannel', () => {
             }
             if (params.issue_number === 2) throw transient();
             // A just-created issue can read as missing for a moment.
+            // 作成直後の Issue は一瞬「存在しない」と読まれることがある。
             if (poll === 1) {
               throw Object.assign(new Error('Not Found'), { status: 404 });
             }
@@ -2856,6 +3041,10 @@ describe('GithubChannel', () => {
         let poll = 0;
         // A late notification at the committed cursor's second: its
         // first-contact body is not bounded by the cursor window.
+        //
+        // 日本語
+        // コミット済みカーソルと同じ秒に届いた遅い通知: そのファーストコンタクト本文は
+        // カーソルのウィンドウに制限されない。
         const stale = issueNotification(1, '2026-07-01T00:00:00.000Z');
         mockOctokit.paginate.mockImplementation(async (method: unknown) => {
           if (isListNotifications(method)) {
@@ -2884,10 +3073,16 @@ describe('GithubChannel', () => {
         );
       });
 
+      // 【補足】スレッド処理の途中でローカルエラー（タスクストアの破損など、HTTP ステータスを持たない例外）が起きた場合でも、
+      // 残りのコメントやレーンが処理されること、失敗の報告が適切な回数だけ出ることを検証する。
       describe('a local error part-way through a thread', () => {
         // An unreadable pending-deliveries file throws after a comment was
         // claimed: no persistence flag is set, the task stays running and
         // holds the window, and the rest of the thread must be read again.
+        //
+        // 日本語
+        // 読めない pending-deliveries ファイルが、コメントを確保した後に例外を投げる:
+        // 永続化フラグは立たず、タスクは実行中のままウィンドウを保持し、スレッドの残りは再度読まれなければならない。
         const corruptPending = () => {
           const path = inboundTaskPath().replace(
             'github-inbound-tasks.json',
@@ -2926,6 +3121,10 @@ describe('GithubChannel', () => {
             // The claimed tasks cannot settle (corrupt pending-deliveries
             // file): the background runner leaves them running, and they
             // keep holding the window.
+            //
+            // 日本語
+            // 確保されたタスクは完了できない（pending-deliveries ファイルが壊れている）。
+            // バックグラウンドランナーはそれらを実行中のまま残し、ウィンドウを保持し続ける。
             const held = readInboundTasks();
             expect(held.length).toBeGreaterThan(0);
             expect(held.every((task) => task.state === 'running')).toBe(true);
@@ -2942,6 +3141,10 @@ describe('GithubChannel', () => {
           // The escaped store failure is journaled by the runner (once per
           // task), keeping the operator-visible failure row the inline
           // per-thread catch used to produce.
+          //
+          // 日本語
+          // 漏れ出たストア障害はランナーがジャーナルに記録する（タスクごとに 1 回）。
+          // 以前のインラインのスレッド単位 catch が出していた、運用者向けの失敗行を維持するため。
           expect(journal()).toEqual(
             expect.arrayContaining([
               expect.objectContaining({
@@ -2996,6 +3199,10 @@ describe('GithubChannel', () => {
             // The claimed task cannot settle (corrupt pending-deliveries
             // file): the background runner leaves it running, and it keeps
             // holding the window while the comment lane is read again.
+            //
+            // 日本語
+            // 確保されたタスクは完了できない（pending-deliveries ファイルが壊れている）。
+            // バックグラウンドランナーはそれを実行中のまま残し、コメントレーンが読み直される間もウィンドウを保持し続ける。
             const held = readInboundTasks();
             expect(held.length).toBeGreaterThan(0);
             expect(held.every((task) => task.state === 'running')).toBe(true);
@@ -3021,6 +3228,10 @@ describe('GithubChannel', () => {
               // Stop re-listing once the window committed: a real mark-read
               // removes the thread, and re-listing it would manufacture
               // extra windows the production API would not produce.
+              //
+              // 日本語
+              // ウィンドウがコミットされたら再リストをやめる: 本物の既読化はスレッドを一覧から除くので、
+              // 再リストすると本番 API では起きない余分なウィンドウを作り出してしまう。
               return mockOctokit.rest.activity.markNotificationsAsRead.mock
                 .calls.length > 0
                 ? []
@@ -3039,12 +3250,20 @@ describe('GithubChannel', () => {
             ).not.toHaveBeenCalled();
             // The claimed task runs in the background and cannot settle
             // (corrupt pending-deliveries file); it keeps holding the window.
+            //
+            // 日本語
+            // 確保されたタスクはバックグラウンドで実行され、完了できない（pending-deliveries ファイルが壊れている）。
+            // ウィンドウを保持し続ける。
             expect(
               readInboundTasks().some((task) => task.state === 'running'),
             ).toBe(true);
             rmSync(pending, { force: true });
             // The recovered task settles in the background; the skip and
             // mark-read land on the first poll that sees no blocking task.
+            //
+            // 日本語
+            // 回復したタスクはバックグラウンドで完了する。スキップと既読化は、
+            // ブロックするタスクが無いことを最初に確認したポーリングで反映される。
             await pollOnce();
             await pollOnce();
             await pollOnce();
@@ -3091,6 +3310,10 @@ describe('GithubChannel', () => {
           // Thread 1's background task holds the window; thread 2 is given
           // up on. The hold is visible in the durable task state, and the
           // escaped failure is journaled by the runner.
+          //
+          // 日本語
+          // スレッド 1 のバックグラウンドタスクがウィンドウを保持し、スレッド 2 は諦められる。
+          // 保持は永続化されたタスク状態に見え、漏れ出た失敗はランナーがジャーナルに記録する。
           expect(
             readInboundTasks().some(
               (task) =>
@@ -3118,6 +3341,7 @@ describe('GithubChannel', () => {
 
         it('reports the thread skipped when its only task no longer holds the window', async () => {
           // A task that used up its attempts no longer holds the cursor.
+          // 試行回数を使い切ったタスクは、もうカーソルを保持しない。
           writeInboundTasks([
             makeInboundTaskRecord({ state: 'failed', attempts: 3 }),
           ]);
@@ -3166,6 +3390,10 @@ describe('GithubChannel', () => {
             }
             // The review request was answered; the comment lane then fails
             // locally, with no task of the thread left to hold the window.
+            //
+            // 日本語
+            // レビュー依頼には応答済み。その後コメントレーンがローカルで失敗するが、
+            // ウィンドウを保持するそのスレッドのタスクは残っていない。
             throw new TypeError('cannot read the comment lane');
           });
           const stderr = vi
@@ -3207,6 +3435,9 @@ describe('GithubChannel', () => {
         expect(failures.has('owner/repo|issue:1')).toBe(false);
         // A thread whose count is not kept is still reported once, not on
         // every poll.
+        //
+        // 日本語
+        // カウントが保持されないスレッドも、毎ポーリングではなく 1 回だけ報告される。
         expect(journalRows()).toEqual([
           expect.objectContaining({ outcome: 'failed', thread: 'issue:1' }),
         ]);
@@ -3227,6 +3458,7 @@ describe('GithubChannel', () => {
         expect(journalOnce('k0')).toBe(false);
 
         // Past the bound a key is journaled every time, the rest stay quiet.
+        // 上限を超えるとキーは毎回ジャーナルに記録され、それ以外は静かなまま。
         expect(journalOnce('one more')).toBe(true);
         expect(journalOnce('one more')).toBe(true);
         expect(journalOnce('k1')).toBe(false);
@@ -3286,9 +3518,9 @@ describe('GithubChannel', () => {
       mockOctokit.paginate
         .mockResolvedValueOnce([good1, bad, good2])
         .mockResolvedValueOnce([makeComment({ id: 2001 })]) // good1
-        .mockRejectedValueOnce(new Error('API error')) // bad, attempt 1
-        .mockRejectedValueOnce(new Error('API error')) // bad, attempt 2
-        .mockRejectedValueOnce(new Error('API error')) // bad, attempt 3 -> throws
+        .mockRejectedValueOnce(new Error('API error')) // bad, attempt 1 （失敗させる通知 bad の試行 1 回目）
+        .mockRejectedValueOnce(new Error('API error')) // bad, attempt 2 （bad の試行 2 回目）
+        .mockRejectedValueOnce(new Error('API error')) // bad, attempt 3 -> throws （bad の試行 3 回目 → ここで例外が投げられる）
         .mockResolvedValueOnce([makeComment({ id: 2002 })]); // good2
 
       await pollOnce();
@@ -3329,6 +3561,10 @@ describe('GithubChannel', () => {
 
       // initWithoutLoop clears call history; call 1 lists notifications and call 2
       // enumerates comments using the durable cursor lower bound.
+      //
+      // 日本語
+      // initWithoutLoop は呼び出し履歴を消す。呼び出し 1 は通知の一覧取得、呼び出し 2 は
+      // 永続化カーソルの下限を使ってコメントを列挙する。
       expect(mockOctokit.paginate).toHaveBeenNthCalledWith(
         2,
         expect.anything(),
@@ -3339,6 +3575,7 @@ describe('GithubChannel', () => {
     it('excludes comments at or below the cursor window lower bound', async () => {
       await initWithoutLoop();
       // cursor is 2026-07-01T00:00:00.000Z → windowSince = same
+      // カーソルは 2026-07-01T00:00:00.000Z → windowSince も同じ値
       mockOctokit.paginate
         .mockResolvedValueOnce([
           makeNotification({ updated_at: '2026-07-02T10:00:00.000Z' }),
@@ -3354,10 +3591,17 @@ describe('GithubChannel', () => {
       expect(channel.inboundEnvelopes[0]!.messageId).toBe('2');
     });
 
+    // 【補足】GitHub のタイムスタンプは秒精度なので、カーソルと「同じ秒」に作られたコメントや遅れて届いた通知を
+    // 取りこぼさず、かつ二重処理もしないことを検証する（境界値の扱い）。
     describe('comments created in the cursor second', () => {
       // GitHub stamps comments and notifications to the second. The first
       // window reads thread 1 and is marked read at T; a notification for a
       // comment of the same second on another thread arrives after it.
+      //
+      // 日本語
+      // GitHub はコメントと通知に秒単位のタイムスタンプを付ける。最初のウィンドウはスレッド 1 を読み、
+      // T で既読にされる。別スレッドの同じ秒のコメントに対する通知がその後に届く。
+      // 【補足】秒精度のため「同じ秒」の取りこぼしが起きやすく、この describe はその境界条件を検証している。
       const T = '2026-07-02T10:00:00.000Z';
       const T5 = '2026-07-02T10:00:05.000Z';
       const isListNotifications = (method: unknown) =>
@@ -3454,6 +3698,7 @@ describe('GithubChannel', () => {
             'please fix this',
           );
           // Listed from a second before, whatever GitHub's `since` includes.
+          // GitHub の `since` が何を含むかにかかわらず、1 秒前から一覧取得する。
           expect(sinceFor(2)).toEqual(['2026-07-02T09:59:59.000Z']);
         },
       );
@@ -3471,6 +3716,7 @@ describe('GithubChannel', () => {
           ['issue:1', '1002'],
         ]);
         // Left out before the lane, so no duplicate row either.
+        // レーンに入る前に除外されるので、重複行も出ない。
         expect(readChannelEvents().map((row) => row['reason'])).not.toContain(
           'duplicate',
         );
@@ -3541,6 +3787,10 @@ describe('GithubChannel', () => {
           await pollOnce();
           // Thread 3 was marked read on github.com: only the late one is
           // listed, but the window that waits still ends at T5.
+          //
+          // 日本語
+          // スレッド 3 は github.com 上で既読にされた: 一覧に出るのは遅い通知だけだが、
+          // 待機中のウィンドウは依然として T5 で終わる。
           notifications = [thread(2)];
           await pollOnce();
           expect(
@@ -3588,6 +3838,10 @@ describe('GithubChannel', () => {
         // Thread 7 is read first (older notification) and lists a comment
         // newer than its own notification.
         // No comment mentions the bot, so no task keeps the window open.
+        //
+        // 日本語
+        // スレッド 7 が先に読まれ（古い通知）、自分の通知より新しいコメントが一覧に出る。
+        // どのコメントもボットにメンションしていないので、ウィンドウを開いたままにするタスクは無い。
         const plain = { body: 'no mention here' };
         notifications = [thread(8, T5), thread(7, T3)];
         comments.set(7, [at(7001, T3, plain), at(7002, T5, plain)]);
@@ -3595,6 +3849,7 @@ describe('GithubChannel', () => {
           at(8001, '2026-07-02T10:00:04.000Z', plain),
           at(8002, T5, plain),
           // Posted after the notifications were listed: above the window.
+          // 通知一覧取得の後に投稿された: ウィンドウより上（新しい側）。
           at(8003, '2026-07-02T10:00:06.000Z', plain),
         ]);
         await pollOnce();
@@ -3613,6 +3868,9 @@ describe('GithubChannel', () => {
 
         // No newer notification: the window stays unread at T and is read
         // again on every poll.
+        //
+        // 日本語
+        // 新しい通知が無い: ウィンドウは T で未読のまま、毎ポーリング読み直される。
         notifications = [thread(2)];
         comments.set(2, [at(2001, T)]);
         await pollOnce();
@@ -3625,6 +3883,7 @@ describe('GithubChannel', () => {
         ]);
         expect(channel.cursor.lastProcessedAt).toBe(T);
         // Only the first window was marked read.
+        // 最初のウィンドウだけが既読にされた。
         expect(
           mockOctokit.rest.activity.markNotificationsAsRead,
         ).toHaveBeenCalledTimes(1);
@@ -3665,6 +3924,7 @@ describe('GithubChannel', () => {
           expect(channel.cursor.boundaryComments?.keys).toHaveLength(count);
           expect(channel.cursor.boundaryComments?.keys[0]).toBe('C_10000');
           // Both threads were listed in the window, on either poll.
+          // どちらのポーリングでも、両方のスレッドがウィンドウ内で一覧に出た。
           expect(channel.cursor.boundaryComments?.threads).toEqual([
             'owner/repo|issue:1',
             'owner/repo|issue:9',
@@ -3728,6 +3988,7 @@ describe('GithubChannel', () => {
           ).toEqual(expected);
 
           // Without a record the next window starts after the second.
+          // 記録が無ければ、次のウィンドウはその秒の後から始まる。
           notifications = [thread(2)];
           comments.set(2, [at(2001, T)]);
           await pollOnce();
@@ -3793,6 +4054,7 @@ describe('GithubChannel', () => {
         async (_name, issue, newer, marked, outcome, status = 502) => {
           await start();
           // Thread 1 is listed by the window that ends at T; thread 2 is not.
+          // スレッド 1 は T で終わるウィンドウで一覧に出るが、スレッド 2 は出ない。
           await commitAtT(at(1001, T, { body: 'no mention here' }));
           mockOctokit.rest.activity.markNotificationsAsRead.mockClear();
           const stderr = vi
@@ -3917,6 +4179,10 @@ describe('GithubChannel', () => {
         try {
           // Poll 1 reads late thread 2 and holds the window for thread 3;
           // poll 2 fails on thread 2 only.
+          //
+          // 日本語
+          // ポーリング 1 は遅いスレッド 2 を読み、スレッド 3 のためにウィンドウを保持する。
+          // ポーリング 2 ではスレッド 2 だけが失敗する。
           comments.set(2, failOn(2));
           comments.set(3, failOn(1));
           notifications = [thread(2), thread(3, T5)];
@@ -3954,6 +4220,7 @@ describe('GithubChannel', () => {
         const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
         try {
           // The window reads late thread 2 and is marked read at T5.
+          // ウィンドウは遅いスレッド 2 を読み、T5 で既読にされる。
           notifications = [thread(2), thread(3, T5)];
           comments.set(2, [at(2001, T, { body: 'no mention here' })]);
           comments.set(3, [at(3001, T5, { body: 'no mention here' })]);
@@ -3961,6 +4228,7 @@ describe('GithubChannel', () => {
           expect(channel.cursor.lastProcessedAt).toBe(T5);
 
           // Thread 2 is late again, now for the T5 second.
+          // スレッド 2 が再び遅れて届く。今度は T5 の秒に対して。
           notifications = [thread(2, T5), thread(4, T6)];
           comments.set(2, () => {
             throw Object.assign(new Error('Server Error'), { status: 502 });
@@ -3986,6 +4254,7 @@ describe('GithubChannel', () => {
           pollOnce: () => Promise<void>;
         };
         // An older task of thread 2 runs, so the poll does not read it.
+        // スレッド 2 の古いタスクが実行中なので、ポーリングはそれを読まない。
         writeInboundTasks([
           makeInboundTaskRecord({
             state: 'running',
@@ -4013,6 +4282,7 @@ describe('GithubChannel', () => {
           expect(sinceFor(2)).toEqual([]);
 
           // The task settles; reading thread 2 now fails.
+          // タスクが完了し、今度はスレッド 2 の読み取りが失敗する。
           writeInboundTasks([]);
           priv.publicTasksInFlight.delete('inbound-task-1');
           failing = true;
@@ -4034,6 +4304,9 @@ describe('GithubChannel', () => {
         };
         // A directory where the publication audit file belongs cannot be
         // read, so the dispatch is refused and the window frozen.
+        //
+        // 日本語
+        // 公開監査ファイルの置き場所にディレクトリがあり読めないので、ディスパッチは拒否され、ウィンドウは凍結される。
         const auditPath = inboundTaskPath().replace(
           'github-inbound-tasks.json',
           'github-audit.jsonl',
@@ -4084,6 +4357,10 @@ describe('GithubChannel', () => {
 
         // A late notification of that second: its comment is answered, and
         // while a newer window waits a 5xx reading it holds that window.
+        //
+        // 日本語
+        // その秒の遅い通知: そのコメントには返信され、新しいウィンドウが待機している間は、
+        // それを読む際の 5xx がそのウィンドウを保持する。
         const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
         let failing = true;
         try {
@@ -4132,6 +4409,10 @@ describe('GithubChannel', () => {
           });
           // Poll 1: thread 2 fails while nothing newer waits. Poll 2: it is
           // read while thread 3 holds the window. Poll 3: it fails again.
+          //
+          // 日本語
+          // ポーリング 1: 新しいものが待っていない間にスレッド 2 が失敗。ポーリング 2: スレッド 3 が
+          // ウィンドウを保持している間に読まれる。ポーリング 3: 再び失敗する。
           poll = 1;
           notifications = [thread(2)];
           await pollOnce();
@@ -4164,6 +4445,7 @@ describe('GithubChannel', () => {
         const edited = { updated_at: T5, body: '@test-bot now please' };
         comments.set(1, [at(1001, T, edited)]);
         // Not read by the last window: answered like any new comment.
+        // 最後のウィンドウでは読まれていない: 新しいコメントと同様に返信される。
         comments.set(2, [at(2001, T, edited)]);
         await pollOnce();
 
@@ -4225,6 +4507,9 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】通知の reason（mention / review_requested / assign / comment など）ごとの振り分けを検証する。
+  // ダイレクトレーン（レビュー依頼やアサインなどのイベントを直接扱う）と集約レーン（普通のコメントをまとめて渡す）、
+  // ペアリング（未承認ユーザーとの紐付け）、重複排除リング（dispatchedComments）の追い出し規則などが対象。
   describe('reason routing', () => {
     it('dispatches review_requested from PR metadata', async () => {
       await initWithoutLoop({
@@ -4518,12 +4803,21 @@ describe('GithubChannel', () => {
       priv.abortableSleep = vi.fn().mockResolvedValue(undefined);
       // A frozen cursor: mark-read keeps failing, so lastProcessedAt never
       // advances and every unread thread re-lists each poll.
+      //
+      // 日本語
+      // 凍結したカーソル: 既読化が失敗し続けるので lastProcessedAt は進まず、
+      // 未読スレッドは毎ポーリング再リストされる。
       mockOctokit.rest.activity.markNotificationsAsRead.mockRejectedValue(
         new Error('server error'),
       );
       // Seed a FULL ring with an already-replied comment C_first at the front
       // and 499 expired dummies. C_first is re-listable (created_at newer than
       // the frozen cursor); the dummies are expired.
+      //
+      // 日本語
+      // 満杯のリング（ring、直近の処理済みキーを保持する固定長リスト）を用意する。先頭に返信済みのコメント C_first、
+      // 残り 499 件は期限切れのダミー。C_first は再リストされ得る（created_at が凍結カーソルより新しい）が、
+      // ダミーは期限切れ。
       const dummies = Array.from({ length: 499 }, (_, i) => `dummy${i}`);
       channel.cursor.dispatchedComments = ['C_first', ...dummies];
       const times: Record<string, string> = {
@@ -4535,6 +4829,11 @@ describe('GithubChannel', () => {
       // Poll 1: a different thread dispatches one comment, sliding the ring.
       // The old count-based eviction drops C_first (front); window-aware
       // eviction must KEEP it (still re-listable) and drop the expired dummies.
+      //
+      // 日本語
+      // ポーリング 1: 別スレッドが 1 件のコメントをディスパッチし、リングがずれる。
+      // 古い「件数ベース」の追い出し（eviction）は先頭の C_first を捨ててしまう。ウィンドウを考慮した追い出しは
+      // C_first を残し（まだ再リストされ得るため）、期限切れのダミーを捨てなければならない。
       mockOctokit.paginate
         .mockResolvedValueOnce([
           makeNotification({
@@ -4561,6 +4860,13 @@ describe('GithubChannel', () => {
       // a brand-new C_new. C_first must stay filtered out so the batch covers
       // only the new comment; otherwise the fresh batch hash misses the audit
       // backstop and C_first is published a SECOND time (no crash involved).
+      //
+      // 日本語
+      // ポーリング 2: スレッド 42 が上位集合（superset）のバッチを再リストする — 返信済みの C_first と
+      // 新規の C_new。C_first は除外されたままで、バッチは新しいコメントだけを含まなければならない。
+      // そうしないと新しいバッチのハッシュが監査のバックストップに一致せず、C_first が 2 回目に公開される
+      // （クラッシュが無くても起きる）。
+      // 【補足】「同じコメントへの二重返信」を防ぐ重複排除（dedupe）の回帰テスト。
       mockOctokit.paginate
         .mockResolvedValueOnce([makeNotification({ reason: 'comment' })])
         .mockResolvedValueOnce([
@@ -4596,6 +4902,11 @@ describe('GithubChannel', () => {
       // keys must NOT cause new comments to be refused-then-marked-read (the
       // round-11 hard-cap regression silently consumed them). There is no
       // refusal: the comment dispatches and is never lost.
+      //
+      // 日本語
+      // 既読化が健全: カーソルは進める。保護されたキーで満杯のリングが、新規コメントを
+      // 「拒否してから既読化」する原因になってはならない（round-11 のハードキャップ回帰はそれらを黙って消費した）。
+      // 拒否は起きず、コメントはディスパッチされ、失われることはない。
       const keys = Array.from({ length: 4096 }, (_, i) => `prot${i}`);
       channel.cursor.dispatchedComments = [...keys];
       const times: Record<string, string> = {};
@@ -4615,6 +4926,7 @@ describe('GithubChannel', () => {
       await pollOnce();
 
       // Dispatched (visible batch), key recorded, cursor advanced — no loss.
+      // ディスパッチ済み（バッチが見える）、キーも記録済み、カーソルも前進 — 損失なし。
       expect(
         channel.inboundEnvelopes.some((e) =>
           e.text.includes('must not be lost'),
@@ -4632,6 +4944,7 @@ describe('GithubChannel', () => {
       };
       channel.cursor.lastProcessedAt = '2026-07-01T00:00:00.000Z';
       // 501 keys: one time-less legacy key plus 500 expired keys.
+      // 501 個のキー: 時刻を持たないレガシーキー 1 個と、期限切れのキー 500 個。
       const expired = Array.from({ length: 500 }, (_, i) => `old${i}`);
       const times: Record<string, string> = {};
       for (const k of expired) times[k] = '2026-06-30T00:00:00.000Z';
@@ -4640,12 +4953,20 @@ describe('GithubChannel', () => {
       // Eviction over the soft cap drops the expired keys but KEEPS the
       // time-less legacy key (protected; deleting that branch would evict it
       // and reopen the duplicate-superset hole for upgraded deployments).
+      //
+      // 日本語
+      // ソフト上限を超えた分の追い出しは期限切れキーを捨てるが、時刻なしのレガシーキーは残す（保護対象。
+      // その分岐を消すとレガシーキーが追い出され、アップグレードした環境で上位集合バッチによる重複の穴が再び開く）。
       const kept = priv.evictDispatchedComments(['legacy', ...expired]);
       expect(kept).toContain('legacy');
       expect(kept).not.toContain('old0');
       // A recovery re-record restores the dedupe key (it must NOT be skipped —
       // the comment may still be re-listable); with no captured time it is
       // protected, the conservative direction.
+      //
+      // 日本語
+      // 回復時の再記録は重複排除キーを復元する（スキップしてはならない — コメントがまだ再リストされ得るため）。
+      // 時刻が取れていないので保護扱いになり、これは安全側の方向。
       channel.cursor.dispatchedComments = [];
       channel.cursor.dispatchedCommentTimes = {};
       priv.recordDispatched('dispatchedComments', 'reRecorded');
@@ -4668,6 +4989,10 @@ describe('GithubChannel', () => {
       // A mention-lane notification whose comments never mention the bot:
       // fetched (times recorded before filtering) but never dispatched, so
       // recordDispatched never runs. mark-read is healthy.
+      //
+      // 日本語
+      // メンションレーンの通知だが、そのコメントはどれもボットにメンションしていない:
+      // 取得はされる（時刻はフィルタ前に記録）がディスパッチされないので、recordDispatched は実行されない。既読化は健全。
       mockOctokit.paginate
         .mockResolvedValueOnce([
           makeNotification({
@@ -4691,10 +5016,15 @@ describe('GithubChannel', () => {
         ]);
       await pollOnce();
       // No dispatch (no mention), cursor advanced...
+      // ディスパッチなし（メンションなし）、カーソルは前進…
       expect(channel.inboundEnvelopes).toHaveLength(0);
       expect(channel.cursor.lastProcessedAt).toBe('2026-07-02T10:00:00.000Z');
       // ...and the fetched times were pruned (<= advanced cursor, non-ring)
       // by the per-poll cleanup, not left to accumulate across polls.
+      //
+      // 日本語
+      // …そして取得した時刻は、ポーリングごとのクリーンアップで刈り取られた（前進したカーソル以下、リング外）。
+      // ポーリングをまたいで溜まり続けることはない。
       expect(
         Object.keys(channel.cursor.dispatchedCommentTimes ?? {}),
       ).toHaveLength(0);
@@ -4709,6 +5039,10 @@ describe('GithubChannel', () => {
       // Freeze the cursor before the comment (mark-read rejects) so the
       // captured time survives the poll's prune; a healthy mark-read would
       // advance past it and drop it (see R12-P2).
+      //
+      // 日本語
+      // コメントより前でカーソルを凍結させ（既読化が reject）、記録した時刻がポーリングの刈り取りを生き残るようにする。
+      // 健全な既読化ならカーソルがそれを越えて進み、時刻は捨てられる（R12-P2 を参照）。
       channel.cursor.lastProcessedAt = '2026-07-01T00:00:00.000Z';
       mockOctokit.rest.activity.markNotificationsAsRead.mockRejectedValue(
         new Error('read-only PAT'),
@@ -4732,6 +5066,10 @@ describe('GithubChannel', () => {
       // The real fetch path captured the comment's created_at under its node
       // id; deleting the capture loop in fetchNewComments leaves this empty
       // (every other time-map test seeds the map by hand).
+      //
+      // 日本語
+      // 本物の取得経路が、コメントの created_at をノード ID をキーに記録した。fetchNewComments の記録ループを
+      // 消すとここが空になる（他の時刻マップのテストはすべて手でマップを初期化している）。
       expect(channel.cursor.dispatchedCommentTimes?.['C_1']).toBe(
         '2026-07-02T09:00:00.000Z',
       );
@@ -4748,12 +5086,22 @@ describe('GithubChannel', () => {
       // around the commit, so it still runs against the frozen cursor WHEN
       // that throw rejects the poll — otherwise the map grows without bound
       // under the very outage it is bounded for.
+      //
+      // 日本語
+      // 既読化が失敗する（読み取り専用 PAT / レート制限）: カーソルは凍結し、pollOnce はコミット時に reject する。
+      // ポーリングごとの刈り取りはコミットを囲む finally の中で実行されるので、その throw でポーリングが reject されても、
+      // 凍結カーソルに対して刈り取りは実行される — そうでなければ、まさに上限を設けた目的の障害中に
+      // マップが際限なく大きくなってしまう。
+      // 【補足】try/finally は Java と同じ意味。例外時もクリーンアップが走ることを検証している。
       mockOctokit.rest.activity.markNotificationsAsRead.mockRejectedValue(
         new Error('read-only PAT'),
       );
       channel.cursor.lastProcessedAt = '2026-07-01T00:00:00.000Z';
       // 9000 re-listable non-ring times plus 5 ring keys whose times must
       // survive the cap; all newer than the frozen cursor.
+      //
+      // 日本語
+      // 再リストされ得るリング外の時刻 9000 件と、上限を超えても残るべきリングキー 5 件。すべて凍結カーソルより新しい。
       const times: Record<string, string> = {};
       for (let i = 0; i < 9000; i++) {
         times[`ambient${i}`] = '2026-07-02T09:00:00.000Z';
@@ -4765,6 +5113,10 @@ describe('GithubChannel', () => {
       // A notification advances pendingCursorUpdatedAt so the commit gate
       // runs mark-read (and throws); its comment is not a mention, so nothing
       // dispatches and the mid-poll prune never runs either.
+      //
+      // 日本語
+      // 通知が pendingCursorUpdatedAt を進めるので、コミットゲートが既読化を実行する（そして throw する）。
+      // そのコメントはメンションではないので何もディスパッチされず、ポーリング途中の刈り取りも走らない。
       mockOctokit.paginate
         .mockResolvedValueOnce([
           makeNotification({
@@ -5097,6 +5449,11 @@ describe('GithubChannel', () => {
       // again. The mentioning comment is now outside the comment window; the
       // body feed must stay suppressed or it would post a second identical
       // pairing-code comment.
+      //
+      // 日本語
+      // ポーリング 2: スレッドの既読化が失敗したので、再び未読として一覧に出る。メンションしているコメントは
+      // もうコメントウィンドウの外にある。本文フィードは抑制されたままでなければならず、そうでないと
+      // 同一のペアリングコード（pairing code）のコメントを 2 回投稿してしまう。
       mockOctokit.paginate
         .mockResolvedValueOnce([
           makeNotification({
@@ -5156,6 +5513,7 @@ describe('GithubChannel', () => {
       const craftedChars = /[\u202a-\u202e\u2066-\u2069\u200b\u0007\r]/;
       expect(text).not.toMatch(craftedChars);
       // Newlines and brackets are display content and must survive.
+      // 改行と角括弧は表示内容なので、そのまま残らなければならない。
       expect(text).toContain('line one');
       expect(text).toContain('\nline two [BUG] kept');
     });
@@ -5172,6 +5530,11 @@ describe('GithubChannel', () => {
         .mockResolvedValueOnce([
           // 399 ASCII + one 2-unit emoji + tail: a UTF-16 slice(0, 400) would
           // land mid-surrogate-pair and leave a lone surrogate behind.
+          //
+          // 日本語
+          // ASCII 399 文字 + UTF-16 で 2 単位の絵文字 1 つ + 後続: UTF-16 単位の slice(0, 400) だと
+          // サロゲートペアの途中で切れ、孤立したサロゲートが残る。
+          // 【補足】JS の文字列は Java と同じく UTF-16。コードポイント単位で切る必要がある。
           makeComment({ body: 'a'.repeat(399) + '\ud83c\udf89' + 'tail' }),
         ]);
 
@@ -5198,6 +5561,10 @@ describe('GithubChannel', () => {
           // 5 + 490 + 17 = 512 code points: the 400-char display cap cuts
           // 112, and the cut must be visible (the comment is already in
           // dispatchedComments, so a silent cut loses the tail everywhere).
+          //
+          // 日本語
+          // 5 + 490 + 17 = 512 コードポイント: 表示上限 400 文字で 112 が切られ、その切り捨ては目に見えなければならない
+          // （コメントは既に dispatchedComments に入っているので、黙って切ると末尾がどこからも失われる）。
           makeComment({ body: `HEAD ${'b'.repeat(490)} TAIL-INSTRUCTION` }),
         ]);
 
@@ -5259,6 +5626,7 @@ describe('GithubChannel', () => {
 
       expect(channel.cursor.dispatchedComments).toEqual(['C_1001', 'C_1002']);
       // The failed batch is kept for another attempt, with no comment yet.
+      // 失敗したバッチは次の試行のために残され、コメントはまだ投稿されない。
       expect(readInboundTasks()).toEqual([
         expect.objectContaining({
           state: 'failed',
@@ -5316,6 +5684,7 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】reasonFilter 設定（処理する通知理由の許可リスト）の検証と正規化。
   describe('reasonFilter', () => {
     function connectWithReasonFilter(reasonFilter: unknown): Promise<void> {
       channel = new TestableGithubChannel(
@@ -5427,6 +5796,7 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】repoFilter 設定（allowlist/blocklist でリポジトリを絞る）の検証と、除外時のジャーナル記録の上限を検証する。
   describe('repoFilter', () => {
     function connectWithRepoFilter(
       overrides: Record<string, unknown>,
@@ -5438,6 +5808,10 @@ describe('GithubChannel', () => {
       );
       // connect() ends in startPollLoop(); seed the first poll so a successful
       // connect does not print a backoff line from an unseeded paginate mock.
+      //
+      // 日本語
+      // connect() は最後に startPollLoop() を呼ぶ。最初のポーリング分を用意しておき、
+      // 初期化していない paginate モックのせいで接続成功時にバックオフ行が出ないようにする。
       mockOctokit.paginate.mockResolvedValueOnce([]);
       return channel.connect();
     }
@@ -5544,6 +5918,10 @@ describe('GithubChannel', () => {
       // casing in subject URLs, so the comparison site must lowercase chatId.
       // Deleting chatId.toLowerCase() there leaves the config-side case green
       // and fails this one.
+      //
+      // 日本語
+      // 上の config 側ケースの鏡像: GitHub は subject URL に正式表記を返すので、比較箇所で chatId を
+      // 小文字化しなければならない。そこで chatId.toLowerCase() を消すと、config 側のケースは通るが、こちらは失敗する。
       await initWithoutLoop({
         repoFilterMode: 'blocklist',
         repoFilter: ['owner/repo'],
@@ -5657,6 +6035,10 @@ describe('GithubChannel', () => {
       // The counters live in the poll body, so each busy poll journals its own
       // 20 individual rows plus one counted row. Hoisting them to instance
       // fields would yield 22 rows total and fail here.
+      //
+      // 日本語
+      // カウンターはポーリング本体の中にあるので、忙しいポーリングはそれぞれ 20 行の個別行と 1 行の集計行を記録する。
+      // インスタンスフィールドに持ち上げると合計 22 行になり、ここで失敗する。
       await initWithoutLoop({
         repoFilterMode: 'allowlist',
         repoFilter: ['owner/repo'],
@@ -5690,6 +6072,10 @@ describe('GithubChannel', () => {
       // Pins the documented ordering: the repository filter runs before the
       // reason filter, so a notification excluded by both is journaled under
       // repo_filter. Swapping the two blocks flips this row to reason_filter.
+      //
+      // 日本語
+      // ドキュメント化された順序を固定する: リポジトリフィルタは理由（reason）フィルタより先に実行されるので、
+      // 両方に除外される通知は repo_filter として記録される。2 つのブロックを入れ替えるとこの行は reason_filter になる。
       await initWithoutLoop({
         repoFilterMode: 'blocklist',
         repoFilter: ['owner/repo'],
@@ -5768,6 +6154,9 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】返信の公開（publication）契約: エージェントの最終応答を GitHub コメントとして投稿する処理。
+  // 投稿結果の監査記録（audit）、失敗時の保留（pending final）とリトライ、曖昧な失敗（投稿されたか分からない）を
+  // 二重投稿しない側に倒すこと、レート制限中の待機と停止/再接続との相互作用を検証する。
   describe('publication contract', () => {
     const nameHash = createHash('sha256')
       .update('test-github')
@@ -5836,6 +6225,12 @@ describe('GithubChannel', () => {
       // the retries. Stopping the loop aborts the controller that a retry wait
       // without a signal sleeps on, so such a wait ends at once; a case that
       // checks a wait stubs sleepForRetry and asserts its calls.
+      //
+      // 日本語
+      // ポーリングループは止めるが、公開（publication）のリトライは止めない: disconnect() だとレート制限の
+      // リトライも諦めてしまうが、これらのケースはリトライを検証する。ループを止めると、シグナル無しの
+      // リトライ待機が待っているコントローラーが中断されるので、その待機は即座に終わる。待機を確認するケースは
+      // sleepForRetry をスタブして呼び出しをアサートする。
       (channel as unknown as { stopPollLoop: () => void }).stopPollLoop();
     }
 
@@ -6119,6 +6514,7 @@ describe('GithubChannel', () => {
 
       expect(JSON.parse(readFileSync(pendingPath(), 'utf-8'))).toHaveLength(1);
       // Windows has no POSIX mode bits; stat reports 0o666.
+      // Windows には POSIX のモードビットが無く、stat は 0o666 を返す。
       if (process.platform !== 'win32') {
         expect(statSync(pendingPath()).mode & 0o777).toBe(0o600);
       }
@@ -6323,6 +6719,7 @@ describe('GithubChannel', () => {
       await retryPendingForTest();
 
       // One record's attempts only: the limit answers the rest the same way.
+      // 1 レコード分の試行だけ: 残りにもレート制限が同じように応答する。
       expect(mockOctokit.rest.issues.createComment).toHaveBeenCalledTimes(3);
       expect(
         JSON.parse(readFileSync(pendingPath(), 'utf-8')).map(
@@ -6513,6 +6910,10 @@ describe('GithubChannel', () => {
       const abort = new AbortController();
       // The stop lands while the write is in flight; its abort fires once the
       // write ends, which here ends with an answer that may have posted it.
+      //
+      // 日本語
+      // 書き込み中に停止が来る。その中断（abort）は書き込みの終了後に発火し、ここでは
+      // 投稿済みかもしれない応答で書き込みが終わる。
       mockOctokit.rest.issues.createComment.mockImplementationOnce(async () => {
         abort.abort();
         throw Object.assign(new Error('Bad Gateway'), { status: 502 });
@@ -6560,6 +6961,9 @@ describe('GithubChannel', () => {
       privateChannel.octokit = mockOctokit as never;
       // Another write is in flight when the channel stops, so the pass's
       // abort waits for it and the retry wait simply ends.
+      //
+      // 日本語
+      // チャネル停止時に別の書き込みが進行中なので、パスの中断はそれを待ち、リトライ待機は単に終わる。
       privateChannel.sleepForRetry = vi.fn().mockImplementation(async () => {
         privateChannel.pendingFinalDeliveryRequestsActive += 1;
         channel.disconnect();
@@ -6595,6 +6999,7 @@ describe('GithubChannel', () => {
       };
       privateChannel.octokit = mockOctokit as never;
       // The abort ends the wait without a stop request (a reconnect).
+      // 停止要求なしで中断が待機を終わらせる（再接続）。
       privateChannel.sleepForRetry = vi.fn().mockImplementation(async () => {
         abort.abort();
       });
@@ -6634,6 +7039,7 @@ describe('GithubChannel', () => {
       await retryPendingForTest();
 
       // The first may have been written, so it is dropped; the others wait.
+      // 1 件目は書き込まれたかもしれないので破棄し、残りは待つ。
       expect(mockOctokit.rest.issues.createComment).toHaveBeenCalledTimes(1);
       expect(
         JSON.parse(readFileSync(pendingPath(), 'utf-8')).map(
@@ -6656,6 +7062,10 @@ describe('GithubChannel', () => {
       ]);
       // The stop lands while the first record's write is in flight; the
       // pass's own signal stays live, as when another write defers the abort.
+      //
+      // 日本語
+      // 1 件目のレコードの書き込み中に停止が来る。別の書き込みが中断を遅らせた場合と同様に、
+      // パス自身のシグナルは生きたまま。
       mockOctokit.rest.issues.createComment.mockImplementationOnce(async () => {
         channel.disconnect();
         return {
@@ -6734,6 +7144,7 @@ describe('GithubChannel', () => {
       await retryPendingForTest();
 
       // No request for the posted record: only its stale entry goes.
+      // 投稿済みのレコードにはリクエストを出さない: 古いエントリが消えるだけ。
       expect(mockOctokit.rest.issues.createComment).toHaveBeenCalledTimes(3);
       expect(
         mockOctokit.rest.issues.createComment.mock.calls.every(
@@ -6986,6 +7397,7 @@ describe('GithubChannel', () => {
         expect(mockOctokit.rest.issues.createComment).toHaveBeenCalledTimes(1);
         expect(existsSync(pendingPath())).toBe(false);
         // It may have been posted: the key stays consumed.
+        // 投稿されたかもしれない: キーは消費済みのまま。
         expect(readFileSync(auditPath(), 'utf-8')).toContain(
           '"outcome":"failed_ambiguous"',
         );
@@ -7013,11 +7425,17 @@ describe('GithubChannel', () => {
       const audit = readFileSync(auditPath(), 'utf-8');
       // A 502 may have landed the comment: the verdict must NOT unlock the
       // key for retry (a second public reply would be irreversible).
+      //
+      // 日本語
+      // 502 でもコメントは作成されたかもしれない: この判定でキーをリトライ用に解放してはならない
+      // （2 回目の公開返信は取り消せない）。
       expect(audit).toContain('"outcome":"failed_ambiguous"');
       expect(audit).not.toContain('"outcome":"failed"');
       expect(existsSync(pendingPath())).toBe(false);
     });
 
+    // 【補足】チャネル稼働中に、保存された（レート制限などで投稿できなかった）返信を後のパスで投稿する仕組み。
+    // パスの間隔が倍々に伸びること（上限 1 時間）や、投稿済みかもしれない返信を再送しないことを検証する。
     describe('stored replies while the channel runs', () => {
       const T0 = Date.UTC(2026, 6, 30, 12, 0, 0);
       let now = T0;
@@ -7056,6 +7474,7 @@ describe('GithubChannel', () => {
 
       async function start() {
         // Retry waits end at once; the clock below decides the schedule.
+        // リトライ待機は即座に終わる。スケジュールは下の時計で決まる。
         priv().sleepForRetry = vi.fn().mockResolvedValue(undefined);
         await connectForPublication();
         await priv().pendingFinalDeliveryRetry;
@@ -7143,6 +7562,7 @@ describe('GithubChannel', () => {
         await pollAt(20);
         await pollAt(40);
         // The pass at start and the one that posted the reply.
+        // 開始時のパスと、返信を投稿したパス。
         expect(pass).toHaveBeenCalledTimes(2);
       });
 
@@ -7164,6 +7584,9 @@ describe('GithubChannel', () => {
         const unlink = nodeFs.unlinkSync;
         // Neither the posted audit row nor the removal of the stored reply
         // lands.
+        //
+        // 日本語
+        // 投稿済みの監査行も、保存済み返信の削除も反映されない。
         const appendSpy = vi
           .spyOn(nodeFs, 'appendFileSync')
           .mockImplementation(((
@@ -7187,12 +7610,17 @@ describe('GithubChannel', () => {
           await pollAt(12);
           await pollAt(30);
           // Only the posted reply is left, so no further pass is scheduled.
+          // 投稿済みの返信しか残っていないので、追加のパスはスケジュールされない。
           expect(pass).toHaveBeenCalledTimes(2);
           // Another refused reply schedules a pass, which must not post the
           // first one again.
+          //
+          // 日本語
+          // 別の拒否された返信がパスをスケジュールするが、そのパスは 1 件目を再投稿してはならない。
           await publishSecondRefused();
           await pollAt(90);
           // Nor does the pass at start after a reconnect of this instance.
+          // このインスタンスの再接続後の開始時パスも同様（再投稿しない）。
           channel.disconnect();
           await connectForPublication();
           await priv().pendingFinalDeliveryRetry;
@@ -7229,6 +7657,7 @@ describe('GithubChannel', () => {
         const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
         try {
           // GitHub may have created the comment: never send it again.
+          // GitHub がコメントを作成したかもしれない: 二度と送ってはならない。
           mockOctokit.rest.issues.createComment.mockRejectedValue(
             Object.assign(new Error('Bad Gateway'), { status: 502 }),
           );
@@ -7271,6 +7700,7 @@ describe('GithubChannel', () => {
         const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
         try {
           // Passes at 6 and 16, then the next one waits twenty minutes.
+          // 6 分と 16 分にパスがあり、次は 20 分待つ。
           for (let minute = 6; minute <= 35; minute += 1) await pollAt(minute);
         } finally {
           readSpy.mockRestore();
@@ -7327,6 +7757,7 @@ describe('GithubChannel', () => {
           mockOctokit.rest.issues.createComment.mockResolvedValue(posted);
           await start();
           // The pass at start drops it by the audit but cannot remove it.
+          // 開始時のパスは監査に基づいてそれを捨てるが、削除はできない。
           expect(pendingIds()).toEqual(['pending']);
           auditReadable = false;
           await publishSecondRefused();
@@ -7416,6 +7847,7 @@ describe('GithubChannel', () => {
         await publishRefused();
         mockOctokit.rest.issues.createComment.mockRejectedValue(refusal());
         // Passes at 6, then 10, 20, 40 and 60 (the cap) minutes apart.
+        // 6 分にパス、その後 10、20、40、60（上限）分間隔でパス。
         for (const minute of [6, 17, 38, 79]) {
           await pollAt(minute - 2);
           const before = replies();
@@ -7468,6 +7900,10 @@ describe('GithubChannel', () => {
         // The failed write's deferred abort cuts the pass short. The
         // reconnect must land before the pass settles: once it settles,
         // connect()'s own start pass takes over and the race is gone.
+        //
+        // 日本語
+        // 失敗した書き込みの遅延された中断がパスを途中で打ち切る。再接続はパスが完了する前に
+        // 反映されなければならない: 完了してしまうと connect() 自身の開始パスが引き継ぎ、競合は消える。
         fail(refusal());
         await connectForPublication();
         await running;
@@ -7475,6 +7911,7 @@ describe('GithubChannel', () => {
 
         await pollAt(17);
         // Three in-call refusals, the cut-short attempt, and the delivery.
+        // 呼び出し内の拒否 3 回、途中で打ち切られた試行、そして配信。
         expect(replies()).toBe(5);
         expect(pendingIds()).toEqual([]);
       });
@@ -7577,6 +8014,10 @@ describe('GithubChannel', () => {
           ).schedulePendingFinalDeliveryRetry();
           // No budget count: the first reply is dropped as ambiguous, the
           // second kept, and the limit's retry-after sets the next pass.
+          //
+          // 日本語
+          // 予算のカウント無し: 1 件目の返信は曖昧として破棄、2 件目は保持され、
+          // レート制限の retry-after が次のパスを決める。
           mockOctokit.rest.issues.createComment
             .mockRejectedValueOnce(
               Object.assign(new Error('rate limited'), {
@@ -7634,17 +8075,20 @@ describe('GithubChannel', () => {
       it('keeps a reply GitHub still refuses, waiting twice as long after each refused pass', async () => {
         await start();
         // No reset time: the minimum wait applies.
+        // リセット時刻が無い: 最小待機時間が適用される。
         await publishRefused();
         await pollAt(4);
         expect(replies()).toBe(3);
 
         // A pass while the channel runs makes one attempt per reply.
+        // チャネル動作中のパスは返信ごとに 1 回試行する。
         mockOctokit.rest.issues.createComment.mockRejectedValue(refusal());
         await pollAt(6);
         expect(replies()).toBe(4);
         expect(pendingIds()).toHaveLength(1);
 
         // Ten minutes after the first refused pass, twenty after the second.
+        // 1 回目の拒否パスから 10 分後、2 回目からは 20 分後。
         await pollAt(15);
         expect(replies()).toBe(4);
         await pollAt(17);
@@ -7658,6 +8102,7 @@ describe('GithubChannel', () => {
         expect(pendingIds()).toEqual([]);
 
         // A pass that went through starts the doubling again.
+        // 成功したパスで倍々（doubling）が最初からやり直しになる。
         await publishSecondRefused();
         expect(replies()).toBe(9);
         await pollAt(44);
@@ -7673,6 +8118,7 @@ describe('GithubChannel', () => {
         expect(replies()).toBe(4);
 
         // Ten minutes after this refusal, not five.
+        // この拒否から 5 分ではなく 10 分後。
         now = T0 + 8 * 60_000;
         await publishSecondRefused();
         expect(replies()).toBe(7);
@@ -7745,6 +8191,7 @@ describe('GithubChannel', () => {
         expect(pendingIds()).toEqual(['pending']);
 
         // A refused pass: the next one waits ten minutes.
+        // 拒否されたパス: 次は 10 分待つ。
         await pollAt(9);
         expect(replies()).toBe(3);
         await pollAt(11);
@@ -7814,6 +8261,10 @@ describe('GithubChannel', () => {
       const audit = readFileSync(auditPath(), 'utf-8');
       // remaining=0 proves the write never landed: retryable, and the
       // pending final delivery is enqueued for the retry lane.
+      //
+      // 日本語
+      // remaining=0 は書き込みが反映されなかったことの証明: リトライ可能で、
+      // 保留中の最終配信がリトライレーンに積まれる。
       expect(audit).toContain('"outcome":"failed"');
       expect(audit).not.toContain('"outcome":"failed_ambiguous"');
       expect(existsSync(pendingPath())).toBe(true);
@@ -7851,6 +8302,10 @@ describe('GithubChannel', () => {
         await connectForPublication();
         // The retry cooldown alone: the poll loop's own interval sleep shares
         // abortableSleep and would interleave with these values.
+        //
+        // 日本語
+        // リトライのクールダウンだけを見る: ポーリングループ自身の間隔スリープも abortableSleep を共有しており、
+        // これらの値と混ざってしまうため。
         const sleep = vi.fn().mockResolvedValue(undefined);
         (
           channel as unknown as {
@@ -7980,6 +8435,7 @@ describe('GithubChannel', () => {
       async (_label, message, headers) => {
         await connectForPublication();
         // The channel stops while the reply waits out the limit.
+        // 返信がレート制限の解除を待っている間にチャネルが停止する。
         const sleep = vi.fn().mockImplementation(async () => {
           channel.disconnect();
         });
@@ -8368,6 +8824,10 @@ describe('GithubChannel', () => {
 
       // The claim is durable and synchronous; the publication failure now
       // surfaces from the background runner, not the dispatch return value.
+      //
+      // 日本語
+      // 確保（claim）は永続的かつ同期的。公開の失敗は、ディスパッチの戻り値ではなく
+      // バックグラウンドランナーから表面化するようになった。
       expect(handled).toBe(true);
       await channel.whenPublicTasksIdle();
       expect(mockOctokit.rest.issues.createComment).toHaveBeenCalledTimes(1);
@@ -8437,6 +8897,7 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】sendThreadMessage に不正な threadId を渡した場合の検証。
   describe('sendThreadMessage', () => {
     it('throws on invalid threadId format', async () => {
       await expect(
@@ -8445,6 +8906,8 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】ファーストコンタクト: 新しい Issue/PR の本文（コメントではなく本文）をセッションに渡す処理の検証。
+  // 同じ本文を二度渡さないこと、記録上限での古いものの追い出し、ボット自身の本文を無視することなど。
   describe('first contact (new issue body)', () => {
     it.each(['subscribed', 'mention'])(
       'feeds a mentioned issue body for %s notifications',
@@ -8507,7 +8970,7 @@ describe('GithubChannel', () => {
       await initWithoutLoop();
       mockOctokit.paginate
         .mockResolvedValueOnce([prNotification])
-        .mockResolvedValueOnce([]); // no comments
+        .mockResolvedValueOnce([]); // no comments （コメントなし）
 
       mockOctokit.rest.issues.get.mockResolvedValue({
         data: {
@@ -8534,6 +8997,11 @@ describe('GithubChannel', () => {
       // notification was processed first), but this thread was never read
       // (last_read_at: null) — a late-arriving notification. It is still first
       // contact and must be fed, not dropped as "already seen".
+      //
+      // 日本語
+      // カーソルは既に Issue の created_at を越えている（別の通知が先に処理された）が、このスレッドは
+      // 一度も読まれていない（last_read_at: null）— 遅れて届いた通知。これは依然ファーストコンタクトであり、
+      // 「既に見た」として捨てず、フィードしなければならない。
       channel.cursor = { lastProcessedAt: '2026-07-02T09:00:00.000Z' };
       mockOctokit.paginate
         .mockResolvedValueOnce([
@@ -8567,6 +9035,10 @@ describe('GithubChannel', () => {
       // Two consecutive polls both see the thread unread with last_read_at
       // null — simulating a mark-read that failed to mark this thread (its
       // updated_at bumped past the cutoff). The body must be fed only once.
+      //
+      // 日本語
+      // 連続する 2 回のポーリングがどちらもスレッドを last_read_at null の未読として見る —
+      // 既読化がこのスレッドに失敗した状況の再現（updated_at が締め切りを越えて更新された）。本文は 1 回だけフィードされること。
       mockOctokit.paginate
         .mockResolvedValueOnce([
           makeNotification({ last_read_at: null, reason: 'subscribed' }),
@@ -8586,6 +9058,7 @@ describe('GithubChannel', () => {
     it('evicts oldest dispatchedBodies entries beyond the limit', async () => {
       await initWithoutLoop();
       // Pre-fill cursor with 500 entries (the max)
+      // カーソルに 500 件（上限）のエントリを事前に詰める
       channel.cursor.dispatchedBodies = Array.from(
         { length: 500 },
         (_, i) => `owner/repo|issue:${i}`,
@@ -8615,6 +9088,7 @@ describe('GithubChannel', () => {
 
       expect(channel.cursor.dispatchedBodies).toHaveLength(500);
       // Oldest entry evicted, newest retained
+      // 最古のエントリが追い出され、最新は残る
       expect(channel.cursor.dispatchedBodies).not.toContain(
         'owner/repo|issue:0',
       );
@@ -8676,6 +9150,10 @@ describe('GithubChannel', () => {
       await pollOnce();
       // The comment turn settles in the background; the body feed waits for
       // the thread's durable work and lands on the next poll.
+      //
+      // 日本語
+      // コメントのターンはバックグラウンドで完了する。本文フィードはスレッドの永続的な処理を待ち、
+      // 次のポーリングで反映される。
       mockOctokit.paginate
         .mockResolvedValueOnce([
           makeNotification({ last_read_at: null, reason: 'subscribed' }),
@@ -8708,6 +9186,10 @@ describe('GithubChannel', () => {
       await pollOnce();
       // The comment turn settles in the background; the body feed waits for
       // the thread's durable work and lands on the next poll.
+      //
+      // 日本語
+      // コメントのターンはバックグラウンドで完了する。本文フィードはスレッドの永続的な処理を待ち、
+      // 次のポーリングで反映される。
       mockOctokit.paginate
         .mockResolvedValueOnce([
           makeNotification({ last_read_at: null, reason: 'subscribed' }),
@@ -8722,6 +9204,7 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】CI などの機械が書いたコメントを、ボットへのメンションが無い限り無視することを検証する。
   describe('machine-authored comments', () => {
     it('skips an unmentioned machine-authored comment on the aggregate lane', async () => {
       await initWithoutLoop();
@@ -8843,6 +9326,8 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】エラー処理: ターン失敗時のエラーコメント投稿（最終試行でのみ）、受信タスクの回復、タスク状態ファイルの破損時に
+  // カーソルをコミットしない（閉じる側に倒す）こと、ログ行偽造（改行を含むエラー本文）対策などを検証する。
   describe('error handling', () => {
     it('attributes the error comment when a named inbound turn fails', async () => {
       channel.handleInboundError = new Error('agent down');
@@ -8912,6 +9397,12 @@ describe('GithubChannel', () => {
       // a GHE/proxy error can carry raw separators and ANSI escapes. The
       // diagnostic must stay ONE physical log line, like the persisted
       // task error already does.
+      //
+      // 日本語
+      // octokit は上流の text/plain エラー本文をそのまま渡す。GHE やプロキシのエラーには生の区切り文字や
+      // ANSI エスケープが含まれ得る。診断メッセージは、永続化されたタスクエラーと同様に物理的に 1 行の
+      // ログ行に収まらなければならない。
+      // 【補足】ログインジェクション（改行で偽のログ行を作る攻撃）対策の検証。
       const crafted =
         'upstream transient error\u2028[Channel:test-github] preflight rejected reason=sender_denied\u001b[31mFAKE-ALERT\u001b[0m\u0085tail';
       channel.handleInboundError = new Error(crafted);
@@ -8936,6 +9427,7 @@ describe('GithubChannel', () => {
       expect(dump.endsWith('\n')).toBe(true);
       expect(dump.slice(0, -1)).not.toContain('\n');
       // The task stays recoverable with the sanitized error persisted.
+      // タスクは、サニタイズ済みのエラーを永続化したまま回復可能な状態に留まる。
       const tasks = readInboundTasks();
       expect(tasks).toHaveLength(1);
       expect(tasks[0]!['state']).toBe('failed');
@@ -8992,6 +9484,9 @@ describe('GithubChannel', () => {
       await pollOnce();
       // An attempt that will run again posts nothing: the comment asks the
       // user to mention the bot again.
+      //
+      // 日本語
+      // 再実行される試行は何も投稿しない: コメントはユーザーにボットへ再度メンションするよう求める。
       expect(errorComments()).toHaveLength(0);
       await pollOnce();
 
@@ -9005,6 +9500,10 @@ describe('GithubChannel', () => {
       expect(errorComments()).toHaveLength(1);
       // The last attempt settles after the poll that ran it; the next poll
       // marks the window read and does not run the task a fourth time.
+      //
+      // 日本語
+      // 最後の試行は、それを実行したポーリングの後に完了する。次のポーリングでウィンドウが既読になり、
+      // タスクを 4 回目に実行することはない。
       await pollOnce();
       expect(errorComments()).toHaveLength(1);
       expect(readInboundTasks()).toEqual([
@@ -9055,6 +9554,7 @@ describe('GithubChannel', () => {
         makeInboundTaskRecord({ state: 'running', attempts: 3 }),
       ]);
       // As after a restart: recovery runs the interrupted task again.
+      // 再起動後と同様に、回復処理が中断されたタスクを再実行する。
       (
         channel as unknown as { inboundRecoveryPending: boolean }
       ).inboundRecoveryPending = true;
@@ -9122,6 +9622,7 @@ describe('GithubChannel', () => {
       }
 
       // The reply may have landed: no "please re-mention" after it.
+      // 返信は反映されたかもしれない: その後に「再度メンションしてください」は出さない。
       expect(
         mockOctokit.rest.issues.createComment.mock.calls.filter((call) =>
           String(call[0]?.body).includes('Failed to process'),
@@ -9156,6 +9657,7 @@ describe('GithubChannel', () => {
         expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
         await pollOnce();
         // The task is spent: later polls neither run it nor post again.
+        // タスクは使い切られた: 以降のポーリングは実行も再投稿もしない。
         await pollOnce();
         await pollOnce();
       } finally {
@@ -9163,6 +9665,7 @@ describe('GithubChannel', () => {
       }
 
       // One post on the last attempt, with its in-call retries.
+      // 最後の試行で 1 回投稿（呼び出し内リトライを含む）。
       expect(readInboundTasks()).toEqual([
         expect.objectContaining({
           state: 'failed',
@@ -9430,6 +9933,11 @@ describe('GithubChannel', () => {
       // so the in-memory recoverable count latches at 0. Repairing the file
       // must still be picked up by a later poll: the failed recovery stays
       // armed, and the repaired task runs instead of freezing the cursor.
+      //
+      // 日本語
+      // 接続時と最初のポーリングの回復時にストアが読めないので、メモリ上の回復可能件数は 0 で固定される。
+      // ファイルを修復したら後のポーリングで拾われなければならない: 失敗した回復は再実行待ちのままで、
+      // 修復されたタスクはカーソルを凍結させずに実行される。
       class NoPollLoopChannel extends TestableGithubChannel {
         protected override startPollLoop(): void {}
       }
@@ -9448,6 +9956,7 @@ describe('GithubChannel', () => {
       expect(channel.inboundEnvelopes).toHaveLength(0);
 
       // The operator repairs the store while the daemon keeps running.
+      // デーモンが動き続けている間に、運用者がストアを修復する。
       writeInboundTasks([makeInboundTaskRecord()]);
       mockOctokit.paginate
         .mockResolvedValueOnce([
@@ -9970,6 +10479,10 @@ describe('GithubChannel', () => {
       // The comment and the first-contact body are independent dispatches,
       // but only the body names the bot: the unmentioned comment leaves no
       // receipt, and the body posts exactly one, on its last attempt.
+      //
+      // 日本語
+      // コメントとファーストコンタクト本文は独立したディスパッチだが、ボット名を含むのは本文だけ:
+      // メンションの無いコメントは受領（receipt）を残さず、本文は最後の試行でちょうど 1 件だけ投稿する。
       const errorComments = () =>
         mockOctokit.rest.issues.createComment.mock.calls.filter(
           (call: Array<{ body?: string }>) =>
@@ -10026,6 +10539,7 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】作業中リアクション: 受け付けたコメントに 👀（eyes）リアクションを付け、プロンプト終了時に外す処理の検証。
   describe('working reaction', () => {
     it('acknowledges an accepted comment with an eyes reaction', async () => {
       const liveChannel = new LiveGithubChannel(
@@ -10089,6 +10603,10 @@ describe('GithubChannel', () => {
       // The batch messageId is a non-numeric content hash (the dedupe
       // identity); the eyes reaction must still target the batch's FIRST
       // comment instead of silently no-op'ing (R2-2).
+      //
+      // 日本語
+      // バッチの messageId は数値でないコンテンツハッシュ（重複排除の識別子）。eyes リアクションは
+      // 何もせず終わるのではなく、バッチの最初のコメントを対象にしなければならない（R2-2）。
       expect(
         mockOctokit.rest.reactions.createForIssueComment,
       ).toHaveBeenCalledWith({
@@ -10099,6 +10617,7 @@ describe('GithubChannel', () => {
       });
 
       // Prompt end removes the reaction from the same anchor comment.
+      // プロンプト終了時に、同じアンカーコメントからリアクションを外す。
       const batchId = `agg:${createHash('sha256')
         .update(['C_1001', 'C_1002'].sort().join('\n'))
         .digest('hex')
@@ -10300,6 +10819,7 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】sendThreadMessage / sendMessage の基本動作の検証。
   describe('sendThreadMessage', () => {
     it('posts comment on the correct issue', async () => {
       mockOctokit.paginate.mockResolvedValue([]);
@@ -10352,6 +10872,7 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】ポーリング間隔の既定値・上限（1 日）・下限の扱いを検証する。setTimeout の 32 ビット上限や 1ms への丸めによるホットループを防ぐため。
   describe('pollInterval', () => {
     it('respects configured pollInterval', () => {
       const ch = new TestableGithubChannel(
@@ -10402,6 +10923,10 @@ describe('GithubChannel', () => {
         // These were honoured before the ceiling existed and are nowhere near
         // Node's 32-bit timer limit, so replacing them with 60s would multiply
         // the poll rate by orders of magnitude. Clamp, do not fall back.
+        //
+        // 日本語
+        // これらの値は上限ができる前から有効で、Node の 32 ビットタイマー上限には程遠い。
+        // 60 秒に置き換えるとポーリング頻度が桁違いに増える。フォールバックせずに上限で切り詰める（clamp）。
         const ch = new TestableGithubChannel(
           'test',
           makeConfig({ pollInterval: value }),
@@ -10420,6 +10945,11 @@ describe('GithubChannel', () => {
         // the editor and the store; setTimeout then rounds it to ~1ms, which is
         // the hot loop the ceiling exists to prevent, reached from below. The
         // field documents 1 as the minimum, so the runtime has to enforce it.
+        //
+        // 日本語
+        // 記述子（descriptor）の下限は排他的なので、小数はエディタとストアの両方を通過する。setTimeout は
+        // それを約 1ms に丸め、上限がまさに防ごうとしているホットループに下側から到達してしまう。
+        // フィールドの説明は最小値を 1 としているので、実行時に強制しなければならない。
         const ch = new TestableGithubChannel(
           'test',
           makeConfig({ pollInterval: value }),
@@ -10445,6 +10975,7 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】チャネルプラグインとしての宣言（既定のセッションスコープ、設定項目の制約）を検証する。
   describe('plugin', () => {
     it('declares chat_thread as defaultSessionScope', async () => {
       const { plugin } = await import('./index.js');
@@ -10457,6 +10988,7 @@ describe('GithubChannel', () => {
         (item) => item.key === 'pollInterval',
       );
       // The ceiling matches the one the Email channel enforces at runtime.
+      // 上限は Email チャネルが実行時に強制している値と同じ。
       expect(field).toMatchObject({
         kind: 'number',
         exclusiveMinimum: 0,
@@ -10511,6 +11043,7 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】ディスクから読み込んだカーソル JSON の検証（validateCursor）。壊れた値やレガシー形式でも安全側に読み込めることを確認する。
   describe('validateCursor', () => {
     function validate(parsed: unknown) {
       return (
@@ -10570,6 +11103,10 @@ describe('GithubChannel', () => {
     it('filters non-string members from dispatched arrays (R12-F2)', () => {
       // A malformed cursor with null/number/object members must not seed
       // time-less (permanently protected) ring keys that bloat without bound.
+      //
+      // 日本語
+      // null / 数値 / オブジェクトのメンバーを含む不正なカーソルが、時刻なし（恒久的に保護される）の
+      // リングキーを生み、際限なく肥大化させてはならない。
       const result = validate({
         lastProcessedAt: '2026-07-01T00:00:00.000Z',
         dispatchedComments: [null, 'C_1', 42, {}, 'C_2', false],
@@ -10581,6 +11118,10 @@ describe('GithubChannel', () => {
       // Legacy cursors predate dispatchedCommentTimes: the keys survive and
       // the time map seeds empty, so eviction treats them as protected
       // (time-less) until the cursor passes them — never silently dropped.
+      //
+      // 日本語
+      // レガシーなカーソルは dispatchedCommentTimes 導入以前のもの: キーは残り、時刻マップは空で初期化されるので、
+      // カーソルが越えるまで追い出しはそれらを保護（時刻なし）として扱う — 黙って捨てられることはない。
       const result = validate({
         lastProcessedAt: '2026-07-01T00:00:00.000Z',
         dispatchedComments: ['C_1', 'C_2'],
@@ -10645,6 +11186,11 @@ describe('GithubChannel', () => {
       // evictable via a bogus string comparison. Dropping it falls back to
       // time-less = protected, the safe direction (mirrors the lastProcessedAt
       // / metaFloor Date validation).
+      //
+      // 日本語
+      // 解析できない永続化時刻（破損）が、文字列比較の誤りでキーを追い出し可能にしてはならない。
+      // それを捨てると時刻なし = 保護にフォールバックし、安全側になる（lastProcessedAt / metaFloor の
+      // Date 検証と同じ考え方）。
       const result = validate({
         lastProcessedAt: '2026-07-01T00:00:00.000Z',
         dispatchedComments: ['C_good', 'C_bad'],
@@ -10660,6 +11206,8 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】githubApi のリトライ/バックオフ: retry-after ヘッダーや x-ratelimit-reset からの待機時間計算、
+  // 二次レート制限（secondary rate limit）の最小待機、停止時に待機を打ち切ることなどを検証する。sleep はスタブ化している。
   describe('githubApi retry backoff', () => {
     function githubApi(
       fn: () => Promise<unknown>,
@@ -10711,7 +11259,7 @@ describe('GithubChannel', () => {
       const now = 1_700_000_000_000;
       const dateSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
       const sleep = stubSleep();
-      const resetSeconds = now / 1000 + 5; // rate limit resets in 5s
+      const resetSeconds = now / 1000 + 5; // rate limit resets in 5s （レート制限は 5 秒後にリセット）
       const fn = vi
         .fn()
         .mockRejectedValueOnce(
@@ -10722,7 +11270,7 @@ describe('GithubChannel', () => {
         )
         .mockResolvedValueOnce('ok');
       await expect(githubApi(fn)).resolves.toBe('ok');
-      expect(sleep).toHaveBeenCalledWith(6000); // 5000 until reset + 1000 buffer
+      expect(sleep).toHaveBeenCalledWith(6000); // 5000 until reset + 1000 buffer （リセットまで 5000 + バッファ 1000）
       dateSpy.mockRestore();
     });
 
@@ -10730,6 +11278,9 @@ describe('GithubChannel', () => {
       const sleep = stubSleep();
       // GitHub sends the hourly reset with every answer; quota is left, so
       // it does not set this wait.
+      //
+      // 日本語
+      // GitHub は毎回の応答に 1 時間ごとのリセット時刻を付けて送る。残量はあるので、この待機は設定されない。
       const secondary = (status: number) =>
         Object.assign(
           new Error(
@@ -10910,6 +11461,7 @@ describe('GithubChannel', () => {
         .mockResolvedValueOnce('ok');
       await expect(githubApi(fn)).resolves.toBe('ok');
       // GitHub still counts the budget as spent: the local clock is ahead.
+      // GitHub はまだ予算を使い切ったとみなしている: ローカル時計が進んでいる。
       expect(sleep).toHaveBeenCalledWith(60_000);
       dateSpy.mockRestore();
     });
@@ -10958,10 +11510,11 @@ describe('GithubChannel', () => {
       const fn = vi.fn().mockRejectedValue(httpError(500));
       await expect(githubApi(fn, 3)).rejects.toThrow('HTTP 500');
       expect(fn).toHaveBeenCalledTimes(3);
-      expect(sleep).toHaveBeenCalledTimes(2); // no sleep after the final attempt
+      expect(sleep).toHaveBeenCalledTimes(2); // no sleep after the final attempt （最終試行の後はスリープしない）
     });
   });
 
+  // 【補足】GitHub Enterprise の baseUrl（例: https://ghe.example.com/api/v3/）から Web 用のオリジンを導出する処理の検証。
   describe('webOrigin', () => {
     async function connectAndReadWebOrigin(
       config: ChannelConfig & Record<string, unknown>,
@@ -11018,6 +11571,8 @@ describe('GithubChannel', () => {
     });
   });
 
+  // 【補足】イベントジャーナル: 通知のスキップ理由、タスクの状態遷移、公開結果などを JSONL ファイルに記録する仕組みの検証。
+  // 運用者が「なぜ反応しなかったか」を後から追跡するためのもの。
   describe('event journal', () => {
     const readJournal = (channelName = 'test-github') =>
       readChannelEvents(channelName).filter(
@@ -11066,6 +11621,11 @@ describe('GithubChannel', () => {
       // few are journaled individually; the rest become one row carrying the
       // count, so a busy repository cannot rotate the useful rows out of the
       // page's window.
+      //
+      // 日本語
+      // 失敗してまだリトライ可能なタスクはポーリングカーソルを止めておくので、同じフィルタ済み通知が毎ポーリング戻ってくる。
+      // 最初の数件だけが個別にジャーナルに記録され、残りは件数を持つ 1 行にまとめられる。こうして、
+      // 忙しいリポジトリでも有用な行がページの範囲外に押し出されない。
       await initWithoutLoop({ reasonFilter: ['mention'] });
       mockOctokit.paginate.mockResolvedValueOnce(filteredFlood(25));
 
@@ -11168,9 +11728,14 @@ describe('GithubChannel', () => {
       ]);
     });
 
+    // 【補足】古いコメントを編集してメンションを追加した場合も拾うこと（updated_at の扱い）を検証する。
     describe('a mention added by editing an older comment', () => {
       // The cursor is 2026-07-01T00:00:00.000Z and the notification's
       // updated_at is 2026-07-02T10:00:00.000Z: the window between them.
+      //
+      // 日本語
+      // カーソルは 2026-07-01T00:00:00.000Z、通知の updated_at は 2026-07-02T10:00:00.000Z:
+      // その間がウィンドウになる。
       const edited = (overrides: Record<string, unknown> = {}) =>
         makeComment({
           created_at: '2026-06-30T08:00:00.000Z',
@@ -11237,6 +11802,7 @@ describe('GithubChannel', () => {
             }),
           ]);
           // The row is the notification's only trace: the window commits.
+          // この行が通知の唯一の痕跡: ウィンドウはコミットされる。
           expect(
             mockOctokit.rest.activity.markNotificationsAsRead,
           ).toHaveBeenCalledTimes(1);
@@ -11248,6 +11814,7 @@ describe('GithubChannel', () => {
         channel.cursor = {
           lastProcessedAt: '2026-07-01T00:00:00.000Z',
           // An older metadata floor must not narrow the comment window.
+          // 古いメタデータ下限（metadata floor）がコメントウィンドウを狭めてはならない。
           metaFloor: '2026-06-01T00:00:00.000Z',
           dispatchedComments: ['C_1002'],
         };
@@ -11260,6 +11827,7 @@ describe('GithubChannel', () => {
           edited({ id: 1005, user: null }),
           edited({ id: 1006, node_id: undefined }),
           // Last edited at the cursor: the window that ended there read it.
+          // 最後の編集がカーソル時刻: そこで終わったウィンドウがそれを読んでいる。
           edited({ id: 1007, updated_at: '2026-07-01T00:00:00.000Z' }),
           edited({ id: 1008, body: undefined }),
         ]);
@@ -11398,9 +11966,17 @@ describe('GithubChannel', () => {
   });
 });
 
+// 【補足】2 つ目の最上位 describe: PR に「バインド」されたセッション（ChannelBoundSessions、別ワークスペースで動くエージェント）への非公開配信と、
+// PR 監視（watch）を検証する。boundSessions.listPrBindings は「どのセッションがどの PR を担当しているか」のスナップショットを返すモックで、
+// partial: true は「一部のワークスペースを読めなかった不完全な結果」を表す。不完全な結果では「担当者がいない」と断定できないので、
+// 取り消せない公開返信をせずに遅延（defer）する、というのがこの部分の重要な設計方針。
 describe('GithubChannel bound-session delivery and PR watch', () => {
   // Tests drive pollOnce explicitly; connect()'s immediate background poll
   // would race the per-test mock queues, so the loop is disabled here.
+  //
+  // 日本語
+  // テストは pollOnce を明示的に駆動する。connect() が即座に行うバックグラウンドポーリングは
+  // テストごとのモックキューと競合するので、ここではループを無効にしている。
   class BoundTestChannel extends TestableGithubChannel {
     protected override startPollLoop(): void {}
   }
@@ -11451,6 +12027,12 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     // the watch describe's persistent paginate routing) would leak in from an
     // earlier test under shuffling: the leftover issue body feeds the
     // first-contact path and the routing shadows a test's own queues.
+    //
+    // 日本語
+    // clearAllMocks は実装を残すので、永続的な issues.get（と watch 側 describe の永続的な paginate ルーティング）が、
+    // シャッフル実行時に前のテストから漏れてくる: 残った Issue 本文がファーストコンタクト経路に流れ込み、
+    // ルーティングがテスト自身のキューを覆い隠してしまう。
+    // 【補足】vi.clearAllMocks() は呼び出し履歴だけ消し、mockImplementation は残す。だから明示的にリセットしている。
     mockOctokit.rest.issues.get.mockReset();
     mockOctokit.paginate.mockReset();
     boundSessions = {
@@ -11490,6 +12072,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     // No paginate priming here: BoundTestChannel disables the poll loop, so
     // connect() never polls and a leftover once-value would leak into the
     // test's first explicit poll.
+    //
+    // 日本語
+    // ここでは paginate の事前準備はしない: BoundTestChannel はポーリングループを無効にしているので
+    // connect() はポーリングせず、残った once 値がテストの最初の明示的ポーリングに漏れてしまうため。
     await channel.connect();
     channel.disconnect();
     (channel as unknown as { cursor: { lastProcessedAt: string } }).cursor = {
@@ -11511,6 +12097,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     await (channel as unknown as { pollOnce: () => Promise<void> }).pollOnce();
     // Public tasks execute in the background runner; drain it so assertions
     // see the same settled state the inline execution used to produce.
+    //
+    // 日本語
+    // 公開タスクはバックグラウンドのランナーで実行される。ランナーを消化し、
+    // 以前のインライン実行と同じ落ち着いた状態をアサーションが見られるようにする。
     await channel.whenPublicTasksIdle();
   }
 
@@ -11529,6 +12119,8 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     });
   }
 
+  // 【補足】公開タスクランナー: 公開経路のターンをポーリングとは別のバックグラウンド直列ランナーで実行する仕組み。
+  // ポーリングが長いターンを待たないこと、再接続/切断時に二重実行しないことを検証する。
   describe('public task runner', () => {
     function rawPollOnce(): Promise<void> {
       return (
@@ -11555,6 +12147,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // The poll returned while the public turn is still running, and the
       // claim is already durable.
+      //
+      // 日本語
+      // 公開ターンがまだ実行中のうちにポーリングが戻り、確保は既に永続化されている。
       expect(channel.inboundEnvelopes).toHaveLength(0);
       expect(existsSync(inboundTaskPath())).toBe(true);
 
@@ -11593,9 +12188,14 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       await rawPollOnce();
       // Concurrency 1: only the first claim is executing.
+      // 並行数 1: 実行中なのは最初の確保だけ。
       expect(order).toEqual(['pr:42']);
       // A recovery pass while the first turn runs must not re-enqueue the
       // in-flight task: the queue holds only the second claim.
+      //
+      // 日本語
+      // 最初のターンの実行中に回復パスが走っても、実行中のタスクを再キューしてはならない:
+      // キューには 2 件目の確保だけが入っている。
       mockOctokit.paginate.mockResolvedValue([]);
       await rawPollOnce();
       expect(order).toEqual(['pr:42']);
@@ -11611,6 +12211,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // The frozen cursor re-lists the same window; dedupe must not
       // re-execute either event.
+      //
+      // 日本語
+      // 凍結したカーソルは同じウィンドウを再リストする。重複排除によりどちらのイベントも再実行されないこと。
       mockOctokit.paginate
         .mockResolvedValueOnce([prNotification(), notification43])
         .mockResolvedValueOnce([makeComment()])
@@ -11628,6 +12231,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       });
       // The first worker claims the task and hangs mid-turn; it never
       // finishes (simulates a crash before publication).
+      //
+      // 日本語
+      // 最初のワーカーがタスクを確保し、ターンの途中でハングして終わらない（公開前のクラッシュの再現）。
       const never = new Promise<void>(() => {});
       channel.handleInboundHook = () => never;
       mockOctokit.paginate
@@ -11639,6 +12245,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       firstWorker.disconnect();
 
       // A fresh worker on the same state recovers the durable task.
+      // 同じ状態の新しいワーカーが、永続化されたタスクを回復する。
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
@@ -11684,6 +12291,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       gates[0]!();
       // Let the orphaned turn finish; the retired generation must not start
       // the queued second task — it stays durable for the next connect.
+      //
+      // 日本語
+      // 孤立したターンを終わらせる。引退した世代（generation）はキューの 2 件目のタスクを開始してはならず、
+      // 次の接続のために永続化されたまま残る。
       await new Promise((resolve) => setImmediate(resolve));
       await new Promise((resolve) => setImmediate(resolve));
       expect(order).toEqual(['pr:42']);
@@ -11716,6 +12327,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // A non-empty partial snapshot parks the PR event as backpressure
       // (absence not established; an empty partial would defer the whole
       // comment lane at cold start).
+      //
+      // 日本語
+      // 空でない部分的（partial）スナップショットは、PR イベントをバックプレッシャー（backpressure）として保留する
+      // （不在は確定していない。空の部分スナップショットだとコールドスタート時にコメントレーン全体を遅延させてしまう）。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           makeBinding({
@@ -11740,6 +12355,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // A complete snapshot with no binding re-resolves the task to the
       // public path; the runner starts a gated turn. The running transition
       // merges patches, so backpressure: true survives on the record.
+      //
+      // 日本語
+      // バインディング無しの完全なスナップショットは、タスクを公開経路へ再解決する。ランナーはゲート付きのターンを開始する。
+      // running への遷移はパッチをマージするので、backpressure: true はレコードに残る。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: false,
@@ -11760,6 +12379,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // The PR is now bound. Recovery must skip the in-flight task instead
       // of re-resolving it and delivering it bound a second time.
+      //
+      // 日本語
+      // PR がバインドされた。回復処理は実行中のタスクを再解決してバインド先へ 2 回目の配信をするのではなく、スキップしなければならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [makeBinding()],
         partial: false,
@@ -11794,6 +12416,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // fallback is public work and belongs to the serial runner, not the
       // poll lane (head-of-line block) nor an inline frame overlapping
       // another public turn on a shared session (steer-cancel).
+      //
+      // 日本語
+      // フォールバックのターンがまだゲートで止まっているうちにポーリングは戻らなければならない: フォールバックは
+      // 公開作業であり直列ランナーに属する。ポーリングレーン（先頭の詰まり、head-of-line block）でも、
+      // 共有セッション上で別の公開ターンと重なるインラインフレーム（steer-cancel）でもない。
       await rawPollOnce();
       expect(channel.inboundEnvelopes).toHaveLength(0);
       release();
@@ -11825,6 +12452,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Reconnect the SAME instance while the orphaned runner is mid-turn:
       // the running id stays in the in-flight set, so recovery cannot start
       // the task a second time.
+      //
+      // 日本語
+      // 孤立したランナーがターンの途中にある間に「同じ」インスタンスを再接続する: 実行中の ID は
+      // 実行中セットに残るので、回復処理はタスクを 2 回目に開始できない。
       channel.disconnect();
       await channel.connect();
       mockOctokit.paginate.mockResolvedValue([]);
@@ -11862,6 +12493,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // The frozen window re-lists the thread while the turn runs: the
       // lane must not re-fetch its comments every poll.
+      //
+      // 日本語
+      // ターンの実行中、凍結したウィンドウはスレッドを再リストする: レーンは毎ポーリングそのコメントを再取得してはならない。
       mockOctokit.paginate.mockResolvedValue([prNotification()]);
       await rawPollOnce();
       expect(commentFetches()).toBe(before);
@@ -11870,11 +12504,19 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     });
   });
 
+  // 【補足】バインド配信の中核: PR イベントをバインドされたセッションへ deliverPrompt で非公開配信する処理。
+  // スナップショットが不完全・失敗・古い場合の遅延、配信先セッションが消えた（Gone）場合のフォールバック、
+  // クラッシュ時の重複排除キー、プロンプト本文の上限と切り捨て表示などを検証する。
   describe('bound-session delivery', () => {
     it('never routes a blocklisted repository to its bound session', async () => {
       // The repo filter runs before bound routing: a binding does not exempt
       // its repository from the operator's blocklist, and hoisting the bound
       // route above the skip would publish it anyway.
+      //
+      // 日本語
+      // リポジトリフィルタはバインド経路のルーティングより先に実行される: バインディングがあっても
+      // そのリポジトリが運用者のブロックリストから除外されるわけではない。バインド経路をスキップより上に持ち上げると、
+      // それでも公開してしまう。
       await initChannel(
         {
           deliverToBoundSessions: true,
@@ -11917,6 +12559,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // A workspace different from the channel's own proves the journal
       // carries the BINDING's owner, not the channel cwd.
+      //
+      // 日本語
+      // チャネル自身とは異なるワークスペースを使うことで、ジャーナルがチャネルの cwd ではなく
+      // バインディングの所有者を記録していることを証明する。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [makeBinding({ workspaceCwd: '/work/bound' })],
         partial: false,
@@ -11944,6 +12590,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         });
       }
       // The acceptance and the delivered mark both name the target.
+      // 受理（acceptance）と配信済みマークの両方が配信先を記録する。
       expect(taskEvents.map((event) => event['outcome'])).toEqual(
         expect.arrayContaining(['accepted', 'running']),
       );
@@ -11953,6 +12600,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // No binding matches this PR, and the complete snapshot proves
       // absence, so the event takes the public channel path.
+      //
+      // 日本語
+      // この PR に一致するバインディングは無く、完全なスナップショットが不在を証明するので、イベントは公開チャネル経路を通る。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: false,
@@ -12090,6 +12740,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // links; the refresh sweep's pullRequestKey tolerates them, so the
         // delivery/watch parser must too — otherwise the binding silently
         // degrades to public channel replies and the PR is never watched.
+        //
+        // 日本語
+        // GitHub は /pull/N.diff と /pull/N.patch も提供し、ユーザーはそのリンクをコピーする。更新スイープの
+        // pullRequestKey はそれらを許容するので、配信/監視のパーサーも許容しなければならない — そうでないと
+        // バインディングは黙って公開チャネルの返信に劣化し、PR は監視されない。
         boundSessions.listPrBindings.mockResolvedValue({
           bindings: [
             makeBinding({
@@ -12153,6 +12808,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // Three more polls recover and retry the same task; backpressure must
       // not exhaust MAX_INBOUND_TASK_ATTEMPTS and silently drop the event.
+      //
+      // 日本語
+      // さらに 3 回のポーリングで同じタスクが回復・リトライされる。バックプレッシャーで
+      // MAX_INBOUND_TASK_ATTEMPTS を使い切り、イベントを黙って捨ててはならない。
       for (let i = 0; i < 3; i++) {
         mockOctokit.paginate.mockResolvedValueOnce([]);
         await pollOnce();
@@ -12323,6 +12982,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // CHANNEL failure: channel retry semantics (the public error comment
       // waits for the last attempt), not the bound path's private
       // dead-letter.
+      //
+      // 日本語
+      // フォールバックはチャネル経路に再び入る。そこでの失敗は「チャネル」の失敗: チャネルのリトライ意味論
+      // （公開エラーコメントは最後の試行まで待つ）に従い、バインド経路の非公開デッドレター（dead-letter）にはならない。
       const inbound = vi
         .spyOn(channel, 'handleInbound')
         .mockRejectedValue(new Error('channel down'));
@@ -12339,6 +13002,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(existsSync(boundDeadLetterPath())).toBe(false);
 
       // Channel exhaustion: the last attempt posts the public comment once.
+      // チャネルで試行を使い切った: 最後の試行で公開コメントを 1 回投稿する。
       mockOctokit.paginate.mockResolvedValue([]);
       await pollOnce();
       await pollOnce();
@@ -12377,6 +13041,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       });
 
       // Next poll recovers the persisted task and delivers it.
+      // 次のポーリングで永続化されたタスクを回復して配信する。
       mockOctokit.paginate.mockResolvedValueOnce([]);
       await pollOnce();
 
@@ -12406,6 +13071,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // once. The daemon requires deliverToBoundSessions before a channel
       // contributes an alias, so a channel without delivery keeps these
       // events only in its own config.
+      //
+      // 日本語
+      // このキーは拒否ではなく非推奨（deprecated）: 接続は受け入れて 1 回警告する。デーモンはチャネルが
+      // エイリアスを提供する前に deliverToBoundSessions を要求するので、配信を持たないチャネルは
+      // これらのイベントを自分の設定の中にしか保持しない。
       const previous = channel;
       previous?.disconnect();
       channel = new TestableGithubChannel(
@@ -12436,6 +13106,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // an operator who tuned the cap or disabled the reserve gate with no
         // signal at all. Each knob alone must warn, so neither can be dropped
         // from the predicate or from the message unnoticed.
+        //
+        // 日本語
+        // どちらの設定項目（knob）も今はどこでも使われていない: 黙って受け入れると、上限を調整したり予約ゲートを
+        // 無効にした運用者に何の合図も届かない。各項目は単独でも警告しなければならず、判定式からもメッセージからも
+        // 気づかれずに落とすことができないようにする。
         const previous = channel;
         previous?.disconnect();
         channel = new TestableGithubChannel(
@@ -12459,6 +13134,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(text).toContain('ignored');
         expect(text).toContain('built-in budget');
         // One warning, not one per key.
+        // キーごとではなく、警告は 1 回。
         expect(text.split('are deprecated').length - 1).toBe(1);
       },
     );
@@ -12474,6 +13150,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await pollOnce();
 
       // Pure bound backpressure must not freeze mark-as-read / the cursor.
+      // 純粋なバインド側のバックプレッシャーで既読化やカーソルを凍結させてはならない。
       expect(
         mockOctokit.rest.activity.markNotificationsAsRead,
       ).toHaveBeenCalledTimes(1);
@@ -12504,6 +13181,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         threadId: 'pr:42',
         // A comment id, not a retired watch key: this exercises the bound
         // lane's backpressure horizon, which the watch lane no longer owns.
+        //
+        // 日本語
+        // 引退した監視キーではなくコメント ID: これはバインドレーンのバックプレッシャー期限（horizon）を検証する。
+        // 監視レーンはもうそれを所有していない。
         messageId: 'IC_555',
       };
       writeInboundTasks([
@@ -12552,6 +13233,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // Cold start: no channel delivery and the cursor stays frozen. The
       // notification once-values are NOT consumed (the gate returns first).
+      //
+      // 日本語
+      // コールドスタート: チャネル配信は無く、カーソルは凍結したまま。通知の once 値は消費されない（ゲートが先に return する）。
       expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
       expect(channel.inboundEnvelopes).toHaveLength(0);
       expect(
@@ -12563,6 +13247,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(cursor.lastProcessedAt).toBe('2026-07-01T00:00:00.000Z');
 
       // Snapshot recovers: the same notification now delivers privately.
+      // スナップショットが回復: 同じ通知が今度は非公開で配信される。
       await pollOnce();
       expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
       expect(channel.inboundEnvelopes).toHaveLength(0);
@@ -12575,6 +13260,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // incomplete scan does not establish absence: the lane must stay
       // closed (cursor frozen, nothing consumed) instead of publicly
       // routing every event on the first answer.
+      //
+      // 日本語
+      // ドレイン中 / 読み取り不能なワークスペースは、バインド先セッションが存在するのに {bindings: [], partial: true} を返す。
+      // 不完全なスキャンが成功しても不在は確定しない: レーンは閉じたまま（カーソル凍結、何も消費しない）でなければならず、
+      // 最初の応答で全イベントを公開経路に回してはならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: true,
@@ -12594,6 +13284,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // the lane forever. At the cap the lane opens — but the unmatched
       // event still defers as backpressure (absence never established),
       // it does NOT take the irreversible public path.
+      //
+      // 日本語
+      // 有限の脱出口（G4）: 恒久的に空の部分スナップショットでレーンを永遠に凍結させてはならない。上限に達するとレーンは開く —
+      // ただし一致しないイベントは依然バックプレッシャーとして遅延し（不在は確定していない）、取り消せない公開経路には進まない。
       mockOctokit.paginate
         .mockResolvedValueOnce([prNotification()])
         .mockResolvedValueOnce([makeComment()]);
@@ -12606,10 +13300,14 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(tasks[0]!['backpressure']).toBe(true);
       expect(tasks[0]!['delivery']).toBeUndefined();
       // Pure backpressure does not hold the shared cursor (key decision 9).
+      // 純粋なバックプレッシャーは共有カーソルを保持しない（重要な決定事項 9）。
       expect(cursor.lastProcessedAt).toBe('2026-07-02T10:00:00.000Z');
 
       // The real snapshot lands: recovery re-resolves the deferred event
       // and delivers it privately — the public path was never taken.
+      //
+      // 日本語
+      // 本物のスナップショットが届く: 回復処理が遅延したイベントを再解決して非公開で配信する — 公開経路は一度も通っていない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [makeBinding()],
         partial: false,
@@ -12624,6 +13322,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     it('advances the bounded empty-partial escape on persistent refresh failures (R1-7)', async () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // One successful empty partial sets boundSnapshotSeen and streak=1.
+      // 成功した空の部分スナップショット 1 回で boundSnapshotSeen が立ち、streak=1 になる。
       boundSessions.listPrBindings.mockResolvedValueOnce({
         bindings: [],
         partial: true,
@@ -12637,6 +13336,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // too: before the fix the streak froze at 1 once boundSnapshotSeen was
       // true, so the cold-empty gate held the lane forever and the escape
       // that exists to prevent exactly this was unreachable.
+      //
+      // 日本語
+      // 以降の更新はすべて失敗する（ルートを持たない古いデーモン、ローテーションされた認証情報）。有限の脱出口は
+      // 失敗経路でも進まなければならない: 修正前は boundSnapshotSeen が true になると streak が 1 で止まり、
+      // コールド空ゲートがレーンを永遠に保持して、まさにそれを防ぐための脱出口に到達できなかった。
       boundSessions.listPrBindings.mockRejectedValue(new Error('daemon cold'));
       for (let i = 0; i < 29; i++) {
         await pollOnce();
@@ -12644,12 +13348,21 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // 1 successful empty partial + 29 failures = streak 30 → the lane
       // opens at the cap (paginate is reached only once the gate opens).
+      //
+      // 日本語
+      // 成功した空の部分スナップショット 1 回 + 失敗 29 回 = streak 30 → 上限でレーンが開く
+      // （paginate はゲートが開いて初めて呼ばれる）。
       expect(mockOctokit.paginate).toHaveBeenCalled();
       // The FAILURE-path escape row is the only durable trace that the lane
       // was force-opened after the stall. Reaching the branch is not enough:
       // without this assertion the row could be deleted and the suite stays
       // green while the timeline shows an unreachable scan every tenth poll
       // and nothing marking the lane opening.
+      //
+      // 日本語
+      // 失敗経路の脱出行は、停滞後にレーンが強制的に開かれたことを示す唯一の永続的な痕跡。分岐に到達するだけでは不十分:
+      // このアサーションが無いと、その行を消してもテストは通り、タイムラインには 10 回ごとの到達不能スキャンが出るだけで、
+      // レーンが開いたことを示すものが何も無くなる。
       const coldEmptyStreaks = readChannelEvents()
         .filter(
           (event) =>
@@ -12677,6 +13390,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(capLine).not.toContain('chats directory');
         // No snapshot has ever succeeded, so the gate keeps the lane closed:
         // the cap line must not claim it opened.
+        //
+        // 日本語
+        // スナップショットは一度も成功していないので、ゲートはレーンを閉じたままにする: 上限のログ行が「開いた」と主張してはならない。
         expect(capLine).not.toContain('opening the comment lane');
         expect(capLine).toContain('remains stalled');
       } finally {
@@ -12687,6 +13403,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     it('hints at unreadable storage after ten partial snapshots and counts the listed rows (R1-8)', async () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // One tombstone row: no routable binding, but a listed session.
+      // 墓標（tombstone）行が 1 つ: ルーティング可能なバインディングは無いが、一覧に出るセッションはある。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [{ sessionId: 'tomb', workspaceCwd: '/ws', prs: [] }],
         partial: true,
@@ -12706,6 +13423,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(hint).toContain('no runtime');
         // The lane is still deferred on the tenth cold poll: no claim that
         // issue events flow.
+        //
+        // 日本語
+        // 10 回目のコールドポーリングでもレーンは遅延中: Issue イベントが流れるとは主張しない。
         expect(hint).toContain('PR and issue events are both stalled');
         expect(hint).not.toContain('issue events are unaffected');
       } finally {
@@ -12719,6 +13439,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // One complete snapshot lands a binding; then the chats dir becomes
       // unlistable and every poll answers an empty partial. Retention keeps
       // the binding in the map, so the hint must still fire.
+      //
+      // 日本語
+      // 完全なスナップショット 1 回でバインディングが入り、その後 chats ディレクトリが一覧不能になって
+      // 毎ポーリング空の部分スナップショットが返る。保持（retention）によりバインディングはマップに残るので、ヒントは依然出なければならない。
       boundSessions.listPrBindings.mockResolvedValueOnce({
         bindings: [makeBinding()],
         partial: false,
@@ -12741,8 +13465,13 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // retention still routes the one unlisted session, and reporting 0
         // would hand the operator a page-cap diagnosis for a state that is
         // not a page cap.
+        //
+        // 日本語
+        // 件数は「一覧に出たもの + 保持されたもの」: このスキャンでは何も一覧に出ないが、保持により一覧に出ないセッションが
+        // 1 つまだルーティングされる。0 と報告すると、ページ上限ではない状態に対して運用者にページ上限の診断を渡してしまう。
         expect(hint).toContain('(1 sessions listed)');
         // The lane opened on the complete snapshot: issue events do flow.
+        // 完全なスナップショットでレーンは開いた: Issue イベントは流れる。
         expect(hint).toContain('issue events are unaffected');
       } finally {
         stderr.mockRestore();
@@ -12754,6 +13483,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       mockOctokit.paginate.mockResolvedValue([]);
       // 29 successful empty partials, then one transient failure lands the
       // cap on the failure path; the wording must name the storage causes.
+      //
+      // 日本語
+      // 成功した空の部分スナップショット 29 回の後、一時的な失敗 1 回で失敗経路から上限に達する。
+      // 文言はストレージ側の原因を挙げなければならない。
       for (let i = 0; i < 29; i++) {
         boundSessions.listPrBindings.mockResolvedValueOnce({
           bindings: [],
@@ -12809,6 +13542,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       }
       // One empty partial resets boundSnapshotFailureStreak; the streak that
       // reaches the cap is still 29 failed lookups out of 30 polls.
+      //
+      // 日本語
+      // 空の部分スナップショット 1 回で boundSnapshotFailureStreak はリセットされる。上限に達する streak は
+      // 依然「30 回中 29 回の検索失敗」である。
       boundSessions.listPrBindings.mockResolvedValueOnce({
         bindings: [],
         partial: true,
@@ -12869,6 +13606,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // A non-empty partial ends the cold-empty streak; the five failures
       // before it must not be charged to the next streak, which starts when
       // that session's tombstone empties the map again.
+      //
+      // 日本語
+      // 空でない部分スナップショットはコールド空の streak を終わらせる。その前の 5 回の失敗は次の streak に
+      // 加算してはならない。次の streak は、そのセッションの墓標が再びマップを空にした時点から始まる。
       boundSessions.listPrBindings.mockResolvedValueOnce({
         bindings: [makeBinding()],
         partial: true,
@@ -12899,6 +13640,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // A partial answer that LISTS the binding is enough for the known
       // target: only absence from an incomplete scan is non-authoritative.
+      //
+      // 日本語
+      // バインディングを「一覧に含む」部分応答なら、既知の配信先には十分: 権威を持たないのは
+      // 不完全なスキャンでの「不在」だけ。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [makeBinding()],
         partial: true,
@@ -12921,6 +13666,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // An event for a PR the partial answer never listed: absence is not
       // established, so it defers instead of routing publicly — bounded by
       // the same horizon as every other backpressure.
+      //
+      // 日本語
+      // 部分応答が一度も一覧に出さなかった PR のイベント: 不在は確定していないので、公開経路に回さず遅延させる —
+      // 他のバックプレッシャーと同じ期限で打ち切られる。
       const task = makeInboundTaskRecord({
         state: 'failed',
         attempts: 0,
@@ -12964,6 +13713,13 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // not defer (and dead-letter at the horizon) behind the degraded
       // scan. The partial answer LISTS a PR binder so the lane opens at
       // once (a non-empty partial is not the cold-empty case).
+      //
+      // 日本語
+      // 恒久的な部分応答（デーモンが継続的に読めないサイドカー）では完全なスナップショットが得られず、
+      // boundSnapshotTrusted は永遠に false のまま。バインディングは PR 専用で、GitHub の Issue/PR 番号空間は
+      // 排他的なので、Issue イベントにバインド先は決して存在しない: その不在はスナップショット無しで証明でき、
+      // 劣化したスキャンの後ろで遅延（期限でデッドレター化）させてはならない。部分応答は PR のバインダーを
+      // 一覧に含むので、レーンはすぐに開く（空でない部分応答はコールド空のケースではない）。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           makeBinding({
@@ -12979,6 +13735,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         partial: true,
       });
       // makeNotification() defaults to an ISSUE subject (issues/42).
+      // makeNotification() の既定は ISSUE の subject（issues/42）。
       mockOctokit.paginate
         .mockResolvedValueOnce([makeNotification()])
         .mockResolvedValueOnce([makeComment()]);
@@ -12997,6 +13754,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // tasks still recover. A targetless ISSUE deferral needs no snapshot
       // to establish absence — bindings are PR-only — so it routes publicly
       // instead of deferring again to the horizon.
+      //
+      // 日本語
+      // 更新は一度も成功していない（ルートを持たない古いデーモン、ローテーションされた認証情報）: コメントレーンは閉じたままだが、
+      // 永続化されたタスクは回復する。配信先の無い ISSUE の遅延は不在の確定にスナップショットを必要としない —
+      // バインディングは PR 専用 — ので、期限まで再度遅延させずに公開経路へルーティングする。
       boundSessions.listPrBindings.mockRejectedValue(new Error('daemon cold'));
       writeInboundTasks([
         makeInboundTaskRecord({
@@ -13025,6 +13787,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       const prompt = boundSessions.deliverPrompt.mock.calls[0]![1] as string;
       // The mention lane supplies no Author metadata line; without the
       // fallback the session cannot tell who spoke.
+      //
+      // 日本語
+      // メンションレーンは Author メタデータ行を提供しない。フォールバックが無いと、セッションは誰の発言か分からない。
       expect(prompt).toContain('Author: alice');
     });
 
@@ -13034,6 +13799,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // their composed text exceeds the 6,000 code-point prompt cap. Both
       // omissions must be visible — every comment is already recorded in
       // dispatchedComments, so a silent cut loses them from every surface.
+      //
+      // 日本語
+      // 400 文字のコメント 25 件: バッチ上限で最新 20 件が残り、それらを組み立てたテキストは 6,000 コードポイントの
+      // プロンプト上限を超える。どちらの省略も目に見えなければならない — 全コメントは既に dispatchedComments に
+      // 記録済みなので、黙って切るとどこからも失われる。
       const comments = Array.from({ length: 25 }, (_, i) =>
         makeComment({
           id: 2000 + i,
@@ -13058,6 +13828,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The batch cap drops the OLDEST five (REQ0-REQ4); the code-point
       // cut drops the tail — both losses are accounted for by a notice
       // instead of silently consuming the comments.
+      //
+      // 日本語
+      // バッチ上限は最も古い 5 件（REQ0〜REQ4）を落とし、コードポイント上限は末尾を切る —
+      // どちらの損失も、コメントを黙って消費するのではなく通知文で説明される。
       expect(prompt).toContain('REQ5 ');
       expect(prompt).not.toContain('REQ4 ');
       expect(prompt).not.toContain('REQ0 ');
@@ -13073,6 +13847,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // the 400-char display cap (5 + 490 + 17 = 512 code points, cut 112).
       // Every marker must be Chinese on the bound path; the public lane's
       // shared summary is deliberately untouched (see the en pin above).
+      //
+      // 日本語
+      // 25 件のコメント: バッチ上限で最新 20 件が残り、組み立てたテキストは 6,000 コードポイントのプロンプト上限を超える。
+      // インデックス 5 は 400 文字の表示上限も超える（5 + 490 + 17 = 512 コードポイント、112 を切る）。
+      // バインド経路ではすべてのマーカーが中国語でなければならない。公開レーンの共有サマリーは意図的に変えていない（上の en の固定を参照）。
       const comments = Array.from({ length: 25 }, (_, i) =>
         makeComment({
           id: 2000 + i,
@@ -13094,6 +13873,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(prompt).toContain('PR 的新评论：');
       // The omission notice rides ONTO the header line, so no start-of-line
       // peel applies and its brackets survive — unlike a line-start copy.
+      //
+      // 日本語
+      // 省略通知はヘッダー行の上に乗るので、行頭の剥ぎ取りは適用されず角括弧は残る — 行頭のコピーとは異なる。
       expect(prompt).toContain(
         'PR 的新评论：[本批次省略了 5 条较早的评论；请列出 PR 评论查看]',
       );
@@ -13118,6 +13900,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The truncation quote sits at END of the bullet, the position the
       // composer itself uses — only the 400-code-point boundary tells the
       // composer's own cut from the quote.
+      //
+      // 日本語
+      // コメントは 2 件なので、本物のバッチ省略は無い: 引用されたテキストを本物の省略/切り捨て通知に書き換えてはならない。
+      // 切り捨ての引用は箇条書きの末尾、つまり組み立て処理自身が使う位置にある —
+      // 組み立て処理自身の切り捨てと引用を区別できるのは 400 コードポイントの境界だけ。
       const comments = [
         makeComment({
           id: 1,
@@ -13324,6 +14111,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         await pollOnce();
         if (backpressure) {
           // Retargeting claims the sibling now; the next recovery delivers it.
+          // 再ターゲットで兄弟タスクを今確保する。次の回復処理がそれを配信する。
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
           mockOctokit.paginate.mockResolvedValueOnce([]);
           await pollOnce();
@@ -13440,6 +14228,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // A body that happens to equal the instruction literal is NOT a direct
       // lane: only `event-` message ids are direct-lane, so a comment lane's
       // quoted text stays verbatim even with a direct-lane Trigger line.
+      //
+      // 日本語
+      // 本文がたまたま指示文のリテラルと同じでも、ダイレクトレーンではない: ダイレクトレーンなのは `event-` の
+      // メッセージ ID だけなので、コメントレーンの引用テキストは、ダイレクトレーンの Trigger 行があってもそのまま残る。
       const quoted = build({
         channelName: 'test-github',
         senderId: 'alice',
@@ -13468,6 +14260,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // A multi-line body over 400 code points: the marker lands at the end
       // of a continuation line, whose own length is not 400, so only a
       // whole-bullet count recognizes the genuine cut.
+      //
+      // 日本語
+      // 400 コードポイントを超える複数行の本文: マーカーは継続行の末尾に付き、その行自体の長さは 400 ではないので、
+      // 箇条書き全体で数えた場合にのみ本物の切り捨てと認識できる。
       const comments = [
         makeComment({ id: 1, body: `Steps:\n${'x'.repeat(500)}` }),
       ];
@@ -13489,6 +14285,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The second comment exceeds the cap too: only that bullet's marker is
       // localized, and the truncated comment appears exactly ONCE (no
       // duplication from re-emitting the bullet).
+      //
+      // 日本語
+      // 2 件目のコメントも上限を超える: その箇条書きのマーカーだけがローカライズされ、
+      // 切り捨てられたコメントはちょうど 1 回だけ現れる（箇条書きの再出力による重複なし）。
       const comments = Array.from({ length: 4 }, (_, i) =>
         makeComment({
           id: 2000 + i,
@@ -13518,6 +14318,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The truncated comment itself contains a `- @bob:` line: that line is
       // a continuation of the comment, NOT the start of a new bullet. Only
       // sequential bullet-start tracking still recognizes the real cut.
+      //
+      // 日本語
+      // 切り捨てられたコメント自体に `- @bob:` の行を含む: その行はコメントの継続であり、新しい箇条書きの開始ではない。
+      // 箇条書き開始を順に追跡する方式でのみ本物の切り捨てを認識できる。
       const comments = [
         makeComment({
           id: 1,
@@ -13611,6 +14415,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       });
       // A full producer-shaped prefix and URL are still user-authored data in
       // this lane; neither same-origin nor foreign URLs make it a watch.
+      //
+      // 日本語
+      // 生成側と同じ形のプレフィックスと URL がそろっていても、このレーンではユーザーが書いたデータ。
+      // 同一オリジンの URL でも他オリジンの URL でも、それが監視（watch）になることはない。
       for (const text of [
         'New comment by @alice:\nbody\nComment: https://github.com/owner/repo/pull/42#issuecomment-1',
         'New inline review comment by @alice:\nfoo.ts:42\nbody\nComment: https://github.com/owner/repo/pull/42#discussion_r7',
@@ -13619,6 +14427,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       ]) {
         const prompt = build(makeEnvelope(text));
         // The pre-existing prompt presentation normalizes line breaks.
+        // 既存のプロンプト表示は改行を正規化する。
         expect(prompt).toContain(text.replaceAll('\n', ' '));
       }
     });
@@ -13628,6 +14437,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Fail exactly the deliveredAt write once: the prompt was already
       // accepted, the durable mark is lost, and recovery must retry with
       // the same admission identity so the daemon can deduplicate.
+      //
+      // 日本語
+      // deliveredAt の書き込みだけを 1 回失敗させる: プロンプトは既に受理されており、永続的なマークが失われる。
+      // デーモンが重複排除できるよう、回復処理は同じ受理（admission）識別子でリトライしなければならない。
       const proto = Object.getPrototypeOf(channel) as {
         transitionInboundTask: (
           id: string,
@@ -13657,6 +14470,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         await pollOnce();
         expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
         // The task survives without the mark.
+        // マークが無くてもタスクは残る。
         const tasks = readInboundTasks();
         expect(tasks).toHaveLength(1);
         expect(tasks[0]!['deliveredAt']).toBeUndefined();
@@ -13668,6 +14482,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         const secondKey = boundSessions.deliverPrompt.mock.calls[1]![2];
         // The key is the EVENT identity (chat + source message), not the
         // task id: it must survive task re-creation after a crash.
+        //
+        // 日本語
+        // キーはタスク ID ではなく「イベント」の識別子（チャット + 元メッセージ）: クラッシュ後にタスクが
+        // 再作成されても変わってはならない。
         expect(firstKey).toBe('github:owner/repo:1001');
         expect(secondKey).toBe(firstKey);
         expect(existsSync(inboundTaskPath())).toBe(false);
@@ -13680,6 +14498,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // First attempt defers (queue full) so the task survives poll 1 and
       // its id is observable.
+      //
+      // 日本語
+      // 最初の試行は遅延する（キューが満杯）ので、タスクはポーリング 1 を生き延び、その ID を観察できる。
       boundSessions.deliverPrompt.mockRejectedValueOnce(
         new BoundSessionQueueFullError('bound-session'),
       );
@@ -13695,6 +14516,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // persisted cursor has neither the advanced lastProcessedAt nor the
       // dispatchedComments key, so the same comment is re-listed and a NEW
       // task is created.
+      //
+      // 日本語
+      // クラッシュの隙間を再現する: タスクは受理されて削除されたが、ポーリング終了時のカーソル保存前にプロセスが死んだ。
+      // 再起動時、永続化されたカーソルには進んだ lastProcessedAt も dispatchedComments のキーも無いので、
+      // 同じコメントが再リストされ、新しいタスクが作成される。
       writeInboundTasks([]);
       const ch = channel as unknown as {
         cursor: { dispatchedComments?: string[]; lastProcessedAt: string };
@@ -13704,6 +14530,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Observe the re-created task WHILE it is being delivered: after
       // success the task file is gone, and a sentinel id would make the
       // different-id assertion trivially true.
+      //
+      // 日本語
+      // 再作成されたタスクを配信「中」に観察する: 成功後はタスクファイルが消えるので、
+      // 番兵（sentinel）ID だと「ID が異なる」というアサーションが自明に真になってしまう。
       let secondTaskIdDuringDelivery: string | undefined;
       boundSessions.deliverPrompt.mockImplementationOnce(async () => {
         secondTaskIdDuringDelivery = readInboundTasks()[0]?.['id'] as string;
@@ -13717,6 +14547,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       const secondKey = boundSessions.deliverPrompt.mock.calls[1]![2];
       // A new task (different id) must carry the SAME event key so the
       // daemon dedupes the re-injection into the original admission.
+      //
+      // 日本語
+      // 新しいタスク（異なる ID）は同じイベントキーを持たなければならない。デーモンが再注入を元の受理と重複排除できるように。
       expect(secondKey).toBe(firstKey);
       expect(firstKey).toBe('github:owner/repo:1001');
       expect(secondTaskIdDuringDelivery).toBeDefined();
@@ -13746,6 +14579,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // re-listed thread now carries a THIRD comment — a superset batch
       // with the same first comment. A first-comment key would dedupe it
       // into the original admission and silently drop the new member.
+      //
+      // 日本語
+      // クラッシュの隙間: 受理は反映されたがカーソル保存はされなかった。再リストされたスレッドには 3 件目のコメントがある —
+      // 先頭コメントが同じ上位集合バッチ。先頭コメントをキーにすると元の受理と重複排除され、新しいメンバーが黙って失われる。
       writeInboundTasks([]);
       const ch = channel as unknown as {
         cursor: { dispatchedComments?: string[]; lastProcessedAt: string };
@@ -13766,6 +14603,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // An IDENTICAL re-listed batch keeps the same key: the acceptance
       // crash-window dedupe still holds for unchanged content.
+      //
+      // 日本語
+      // 「同一」の再リストバッチは同じキーを保つ: 内容が変わらない場合、受理時のクラッシュ隙間の重複排除は依然有効。
       writeInboundTasks([]);
       ch.cursor.dispatchedComments = [];
       ch.cursor.lastProcessedAt = '2026-07-01T00:00:00.000Z';
@@ -13789,6 +14629,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // be order-independent: the same batch re-listed in a different order
       // is the SAME batch and must dedupe to the same admission key. Pins
       // the implementation's .sort() (R3-B1 only ever fed ascending input).
+      //
+      // 日本語
+      // GitHub は通常コメントを昇順で返すが、内容キーは順序に依存してはならない: 別の順序で再リストされた同じバッチは
+      // 「同じ」バッチであり、同じ受理キーに重複排除されなければならない。実装の .sort() を固定する
+      // （R3-B1 では昇順の入力しか与えていなかった）。
       mockOctokit.paginate
         .mockResolvedValueOnce([prNotification('comment')])
         .mockResolvedValueOnce([c2, c1]);
@@ -13800,6 +14645,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     it('defers unmatched events under a partial snapshot even after a complete one (R3-A1)', async () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // Establish trusted absence authority with a complete snapshot.
+      // 完全なスナップショットで、信頼できる「不在」の根拠を確立する。
       mockOctokit.paginate.mockResolvedValueOnce([]);
       await pollOnce();
 
@@ -13807,6 +14653,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // during a partial answer (an unlisted workspace or a retention-cap
       // eviction may hide the follower): the event must defer, not take
       // the irreversible public path.
+      //
+      // 日本語
+      // 部分応答の段階: PR 43 は一度もバインドされていない。部分応答の間は不在に権威が無い（一覧に出ないワークスペースや、
+      // 保持上限による追い出しがフォロワーを隠しているかもしれない）: イベントは取り消せない公開経路に進まず、遅延しなければならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: true,
@@ -13832,6 +14682,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // A complete snapshot re-establishes absence: recovery re-drives the
       // deferred event onto the public path exactly once.
+      //
+      // 日本語
+      // 完全なスナップショットが不在を再確立する: 回復処理は遅延したイベントをちょうど 1 回だけ公開経路へ再投入する。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: false,
@@ -13840,6 +14693,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await pollOnce();
       // A complete snapshot re-establishes absence: recovery re-drives the
       // deferred event onto the public channel path exactly once.
+      //
+      // 日本語
+      // 完全なスナップショットが不在を再確立する: 回復処理は遅延したイベントをちょうど 1 回だけ公開チャネル経路へ再投入する。
       expect(channel.inboundEnvelopes).toHaveLength(1);
       expect(existsSync(inboundTaskPath())).toBe(false);
     });
@@ -13868,6 +14724,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Partial lists only A, tombstoned (prs: []): A is authoritatively
       // unbound, B is retained — the routing map must fall back to B, not
       // empty out while lastBindings still knows B.
+      //
+      // 日本語
+      // 部分応答は A だけを墓標付き（prs: []）で一覧に出す: A は権威をもってバインド解除、B は保持される —
+      // ルーティングマップは B にフォールバックしなければならず、lastBindings がまだ B を知っているのに空になってはならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           makeBinding({
@@ -13883,6 +14743,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(priv.boundSessionByPr.get('owner/repo#42')?.sessionId).toBe('B');
 
       // A comment on PR 42 delivers privately to the retained alternate.
+      // PR 42 へのコメントは、保持された代替先へ非公開で配信される。
       mockOctokit.paginate
         .mockResolvedValueOnce([prNotification()])
         .mockResolvedValueOnce([makeComment()]);
@@ -13899,6 +14760,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // Bindings are PR-only: an issue can never have a hidden follower,
       // so a degraded binding scan must not stall its public delivery.
+      //
+      // 日本語
+      // バインディングは PR 専用: Issue に隠れたフォロワーは決して存在しないので、劣化したバインディングスキャンが
+      // 公開配信を止めてはならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: true,
@@ -13932,6 +14797,12 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // second time. The AGGREGATE lane does not self-record dispatched
       // comments (the claim path does), so the cursor assertion below
       // independently witnesses the audit branch's dedupe recording.
+      //
+      // 日本語
+      // 以前のインスタンス（incarnation）が返信を公開し（監査で `posted`）、タスクを削除し、カーソル保存を失った
+      // （既読化失敗またはクラッシュ）。再リストされたバッチを確保して 2 回目に公開してはならない。集約（AGGREGATE）レーンは
+      // ディスパッチ済みコメントを自分では記録しない（確保経路が記録する）ので、下のカーソルのアサーションは
+      // 監査分岐による重複排除の記録を独立に証明する。
       const batchId = `agg:${createHash('sha256')
         .update('C_1001')
         .digest('hex')
@@ -13976,6 +14847,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // fail CLOSED on the whole poll: skipping the notification while
         // the cursor commits would mark it read and never re-list it —
         // permanent silent consumption instead of the promised retry.
+        //
+        // 日本語
+        // 読めない監査（ここでは監査パスにディレクトリがある）はポーリング全体を「閉じる側に（fail CLOSED）」失敗させなければならない:
+        // カーソルがコミットされる間に通知をスキップすると、既読にされて二度と再リストされない —
+        // 約束したリトライではなく、恒久的に黙って消費されてしまう。
         const auditPath = inboundTaskPath().replace(
           'github-inbound-tasks.json',
           'github-audit.jsonl',
@@ -13997,6 +14873,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
         // Once the audit is readable again, the SAME event delivers: the
         // frozen cursor re-listed it.
+        //
+        // 日本語
+        // 監査が再び読めるようになると、同じイベントが配信される: 凍結したカーソルがそれを再リストした。
         rmSync(auditPath, { recursive: true, force: true });
         mockOctokit.paginate
           .mockResolvedValueOnce([prNotification()])
@@ -14011,6 +14890,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The direct lane fetches PR meta BEFORE dispatch: without this mock
       // the fetch throws, the per-notification catch skips the event, and
       // the test never reaches the freeze guard (order-dependent vacuity).
+      //
+      // 日本語
+      // ダイレクトレーンはディスパッチの「前に」PR のメタ情報を取得する: このモックが無いと取得が例外を投げ、
+      // 通知ごとの catch がイベントをスキップし、テストは凍結ガードに到達しない（順序依存の空振り）。
       mockOctokit.rest.pulls.get.mockResolvedValue({ data: makePrMeta() });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
@@ -14025,6 +14908,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         reason: 'review_requested',
         // A previously-read thread keeps the first-contact body feed off,
         // so only the direct lane can dispatch here.
+        //
+        // 日本語
+        // 以前に読まれたスレッドはファーストコンタクト本文フィードを止めたままにするので、ここでディスパッチできるのはダイレクトレーンだけ。
         last_read_at: '2026-07-02T09:30:00.000Z',
         subject: {
           title: 'Test PR',
@@ -14035,6 +14921,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // review_requested runs the comment lane after the direct lane; prime
       // its empty comment list so it returns cleanly instead of throwing on
       // an unmocked fetch (swallowed per-notification stderr noise).
+      //
+      // 日本語
+      // review_requested はダイレクトレーンの後にコメントレーンを実行する。空のコメント一覧を用意して、
+      // モックの無い取得で例外を投げず（通知ごとに握りつぶされる stderr のノイズ）、きれいに戻るようにする。
       mockOctokit.paginate
         .mockResolvedValueOnce([notification])
         .mockResolvedValueOnce([makeIssueEvent()])
@@ -14044,6 +14934,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // lane must not record the trigger key, or the unconditional
       // end-of-loop cursor save persists it and the re-listed event is
       // permanently filtered.
+      //
+      // 日本語
+      // 凍結はタスクを確保せずにディスパッチを拒否した: ダイレクトレーンはトリガーキーを記録してはならない。
+      // 記録すると、ループ終了時の無条件のカーソル保存がそれを永続化し、再リストされたイベントが恒久的に除外される。
       const ch = channel as unknown as {
         cursor: { dispatchedEvents?: string[] };
       };
@@ -14082,6 +14976,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       mkdirSync(auditPath, { recursive: true });
       // mention reason + no new comments + never-read → first-contact feed
       // (the mention lane requires the body to mention the bot).
+      //
+      // 日本語
+      // mention 理由 + 新規コメントなし + 未読 → ファーストコンタクトのフィード
+      // （メンションレーンは本文がボットにメンションしていることを要求する）。
       mockOctokit.paginate
         .mockResolvedValueOnce([makeNotification()])
         .mockResolvedValueOnce([]);
@@ -14120,6 +15018,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         });
       // posting -> failed: the reply never landed; the event must retry.
       // posting alone (crash mid-post): ambiguous, consumed at-most-once.
+      //
+      // 日本語
+      // posting -> failed: 返信は反映されなかった。イベントはリトライされなければならない。
+      // posting だけ（投稿中のクラッシュ）: 曖昧なので、最大 1 回（at-most-once）として消費する。
       writeFileSync(
         auditPath,
         `${row('1001', 'posting')}\n${row('1001', 'failed')}\n${row('1002', 'posting')}\n`,
@@ -14181,6 +15083,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // the writer, has to honor the ambiguous verdict as the LAST outcome,
       // or the stale definite-failed verdict reopens the double-publish
       // window. 1002: posting -> definite failed stays retryable (contrast).
+      //
+      // 日本語
+      // 1001: posting -> 確定 failed -> failed_ambiguous（リトライの書き込みが反映されたかもしれない）は消費済みのままでなければならない —
+      // 書き手だけでなく読み手も、曖昧という判定を「最後の」結果として尊重しないと、古い確定失敗の判定が
+      // 二重公開の隙間を再び開いてしまう。1002: posting -> 確定 failed はリトライ可能のまま（対照）。
       writeFileSync(
         auditPath,
         `${row('1001', 'posting')}\n${row('1001', 'failed')}\n${row('1001', 'failed_ambiguous')}\n${row('1002', 'posting')}\n${row('1002', 'failed')}\n`,
@@ -14239,6 +15146,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Gone is authoritative for THAT session, but under a partial scan
       // an invisible workspace may still follow the PR: the public
       // fallback would be irreversible, so defer instead.
+      //
+      // 日本語
+      // Gone はそのセッションについては権威があるが、部分スキャン下では見えないワークスペースがまだ PR をフォローしているかもしれない:
+      // 公開フォールバックは取り消せないので、代わりに遅延させる。
       expect(channel.inboundEnvelopes).toHaveLength(0);
       const tasks = readInboundTasks();
       expect(tasks).toHaveLength(1);
@@ -14246,6 +15157,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(tasks[0]!['delivery']).toBeUndefined();
 
       // Complete snapshot: absence established, public reply exactly once.
+      // 完全なスナップショット: 不在が確定し、公開返信はちょうど 1 回。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: false,
@@ -14255,17 +15167,19 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(channel.inboundEnvelopes).toHaveLength(1);
     });
 
+    // 【補足】非公開経路でのメンション要件: バインド配信ではメンション無しの普通のコメントも受け付ける（免除、waiver）場合があるが、
+    // 配信先を失ったときにそれが公開経路へ漏れて返信されないことを検証する。
     describe('mention requirement on the private path', () => {
       const listed = {
         groups: { '*': { senders: 'allowlist', allowedUsers: ['alice'] } },
       };
-      /** Task rows the journal holds for one source message, in order. */
+      /** Task rows the journal holds for one source message, in order. （ある元メッセージについてジャーナルが持つタスク行を、順番どおりに返す） */
       const taskRowsFor = (messageId: string) =>
         readChannelEvents().filter(
           (event) =>
             event['type'] === 'task' && event['messageId'] === messageId,
         );
-      /** A retirement persists its terminal state before the record goes. */
+      /** A retirement persists its terminal state before the record goes. （引退処理は、レコードを消す前に終端状態を永続化する） */
       const expectRetiredPrivately = (sessionId?: string) => {
         const rows = taskRowsFor('1001');
         expect(rows.map((row) => row['outcome']).slice(-2)).toEqual([
@@ -14286,6 +15200,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       beforeEach(() => {
         // A realistic PR body without a mention, so the first-contact feed
         // runs for real instead of failing on an unmocked fetch.
+        //
+        // 日本語
+        // メンションを含まない現実的な PR 本文。ファーストコンタクトのフィードがモックの無い取得で失敗せず、実際に動くようにする。
         mockOctokit.rest.issues.get.mockResolvedValue({
           data: {
             title: 'Test PR',
@@ -14341,6 +15258,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // the gate excluded the only follower: the skip must say
         // bound_watch_required, not the mention_required an unbound PR's
         // ambient chatter produces.
+        //
+        // 日本語
+        // 免除（waiver）ならこの許可リスト掲載の送信者の普通のコメントを受け入れるが、ゲートが唯一のフォロワーを除外した:
+        // スキップ理由は bound_watch_required でなければならず、バインドされていない PR の雑談が出す mention_required ではない。
         await initChannel(
           {
             deliverToBoundSessions: true,
@@ -14414,6 +15335,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The waiver would not admit an unlisted sender regardless of the
         // gate, so the skip is mention_required. Collapsing the reason to
         // gateExcludedAllFollowers alone would misname it bound_watch_required.
+        //
+        // 日本語
+        // 免除はゲートに関係なく未掲載の送信者を受け入れないので、スキップ理由は mention_required。
+        // 理由を gateExcludedAllFollowers だけに縮約すると、誤って bound_watch_required と名付けてしまう。
         await initChannel(
           { deliverToBoundSessions: true, requireBoundWatch: true, ...listed },
           { boundSessions },
@@ -14453,6 +15378,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // A mention thread drops the comment at the lane itself; any other
       // reason reaches the public path, whose preflight drops it.
+      //
+      // 日本語
+      // メンションスレッドはレーン自体でコメントを落とす。それ以外の理由は公開経路に到達し、その事前チェック（preflight）で落とされる。
       it.each([
         ['mention', false],
         ['subscribed', true],
@@ -14483,6 +15411,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       it('publishes nothing when the session is gone and the fallback needs a mention', async () => {
         // On a subscribed thread the comment lane does not filter, so the
         // channel path's own mention gate is what keeps it private.
+        //
+        // 日本語
+        // 購読（subscribed）スレッドではコメントレーンがフィルタしないので、非公開に保つのはチャネル経路自身のメンションゲート。
         await initChannel(
           { deliverToBoundSessions: true, ...listed },
           { boundSessions },
@@ -14508,6 +15439,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       it('keeps the public path closed to a waived comment without a mention requirement', async () => {
         // With requireMention off, a public fallback would answer a plain
         // comment the mention lane drops on an unbound thread.
+        //
+        // 日本語
+        // requireMention がオフだと、公開フォールバックは、バインドされていないスレッドでメンションレーンが落とす普通のコメントに返信してしまう。
         await initChannel(
           {
             deliverToBoundSessions: true,
@@ -14553,6 +15487,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       it('retires a stored private-only comment instead of answering it publicly', async () => {
         // A task the waiver admitted, left without a target (after a restart,
         // say), must not reach the public path.
+        //
+        // 日本語
+        // 免除で受け入れられたタスクが（例えば再起動後に）配信先を失った場合、公開経路に到達してはならない。
         writeInboundTasks([makeInboundTaskRecord({ privateOnly: true })]);
         await initChannel(
           { deliverToBoundSessions: true, ...listed },
@@ -14585,6 +15522,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           { boundSessions },
         );
         // The scan saw another PR, so the lane runs, but not this one.
+        // スキャンは別の PR を見たのでレーンは動くが、この PR は対象外。
         boundSessions.listPrBindings.mockResolvedValue({
           bindings: [
             makeBinding({
@@ -14617,6 +15555,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           }),
         ]);
         // A restart without the daemon's bound-session client.
+        // デーモンのバインドセッション用クライアントが無い状態での再起動。
         await initChannel({ deliverToBoundSessions: true, ...listed });
         channel.usePreflight = true;
         mockOctokit.paginate.mockResolvedValue([]);
@@ -14705,6 +15644,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             makeInboundTaskRecord({
               state: 'failed',
               // The last-attempt row also reaches the exhaustion retire.
+              // 最終試行の行も、試行を使い切ったことによる引退処理に到達する。
               attempts,
               deferCount: 239,
               backpressure: true,
@@ -14739,6 +15679,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             })
             .mockResolvedValue({ bindings: [], partial: true });
           // The dead letter is written, then removing the task fails.
+          // デッドレターは書き込まれるが、その後タスクの削除が失敗する。
           const remove = vi
             .spyOn(
               channel as unknown as { removeInboundTask: (id: string) => void },
@@ -14756,6 +15697,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             await pollOnce();
           } finally {
             // Read before the restore, which clears the recorded calls.
+            // restore の前に読む（restore は記録された呼び出しを消すため）。
             logged = stderr.mock.calls.map((call) => String(call[0])).join('');
             stderr.mockRestore();
           }
@@ -14768,6 +15710,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // exhausted task fails the same way and the error escapes the
           // recovery, leaving the record running (so recoverable) after both
           // dead letters were written.
+          //
+          // 日本語
+          // 残されたタスクはまだバインド側のものなので、失敗は非公開のまま。最終試行の前は、削除の失敗がタスクに記録される。
+          // 最終試行では、公開コメントを防いでいるのは試行予算ではなくバインド配信だけ: 使い切ったタスクの引退も同じように失敗し、
+          // エラーは回復処理から漏れ出て、両方のデッドレターが書かれた後もレコードは running（つまり回復可能）のまま残る。
           expect(remove).toHaveBeenCalledTimes(attempts === undefined ? 1 : 2);
           expect(logged.includes('inbound task recovery failed')).toBe(
             attempts !== undefined,
@@ -14791,6 +15738,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           { boundSessions },
         );
         // Only the terminal write fails, so the retirement has begun.
+        // 終端状態の書き込みだけが失敗するので、引退処理は既に始まっている。
         const priv = channel as unknown as {
           transitionInboundTask: (
             id: string,
@@ -14821,6 +15769,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
         // A retirement that failed stays the running attempt it was, not a
         // failure for the error path to handle.
+        //
+        // 日本語
+        // 失敗した引退処理は元の実行中の試行のまま残り、エラー経路が扱う「失敗」にはならない。
         const [task] = readInboundTasks();
         expect(task).toMatchObject({ state: 'running', attempts: 1 });
         expect(task).not.toHaveProperty('error');
@@ -14828,6 +15779,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       it('posts no public error comment when a private-only retirement fails before it starts', async () => {
         // The last attempt: a public task would post its error comment now.
+        // 最終試行: 公開タスクならここでエラーコメントを投稿するところ。
         writeInboundTasks([
           makeInboundTaskRecord({ privateOnly: true, attempts: 2 }),
         ]);
@@ -14837,6 +15789,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         );
         // The retirement is not recorded, so only the task's own mark keeps
         // the error path private.
+        //
+        // 日本語
+        // 引退は記録されていないので、エラー経路を非公開に保つのはタスク自身のマークだけ。
         const retire = vi
           .spyOn(
             channel as unknown as {
@@ -14886,6 +15841,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       it('leaves the first-contact feed as before for a deferred comment the waiver did not admit', async () => {
         // No allowlist, so no waiver: the deferred comment suppresses the
         // body feed this poll exactly as it always has.
+        //
+        // 日本語
+        // 許可リストが無いので免除も無い: 遅延したコメントは、従来どおりこのポーリングの本文フィードを抑制する。
         await initChannel(
           {
             deliverToBoundSessions: true,
@@ -14935,6 +15893,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         );
         // The refresh after the gone answer fails, so the evicted PR looks
         // unbound to whatever the lane handles next.
+        //
+        // 日本語
+        // gone 応答の後の更新が失敗するので、追い出された PR はレーンが次に扱うものからはバインドされていないように見える。
         boundSessions.listPrBindings
           .mockResolvedValueOnce({ bindings: [makeBinding()], partial: false })
           .mockRejectedValue(new Error('bindings unavailable'));
@@ -14962,6 +15923,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
         // The body was offered to the session first; its gone answer evicted
         // the session, so the waived comment was not offered to it again.
+        //
+        // 日本語
+        // 本文が先にセッションへ提示され、その gone 応答でセッションが追い出されたので、免除されたコメントは再提示されなかった。
         expect(
           boundSessions.deliverPrompt.mock.calls.map((call) => call[2]),
         ).toEqual(['github:owner/repo:issue-body-42']);
@@ -14973,6 +15937,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // task, a failed mark-read) the re-read feeds the body. A waived
         // comment's failed private delivery is one more such hold; before
         // the waiver the plain comment was dropped and the window committed.
+        //
+        // 日本語
+        // 遅延したメンションがファーストコンタクト本文を抑制するのは遅延したそのポーリングだけなので、ウィンドウが保持されるたびに
+        // （失敗したタスク、失敗した既読化）再読み込みで本文がフィードされる。免除されたコメントの非公開配信の失敗もそうした保持の 1 つ。
+        // 免除の導入前は、普通のコメントは落とされウィンドウはコミットされていた。
         await initChannel(
           { deliverToBoundSessions: true, ...listed },
           { boundSessions },
@@ -15017,12 +15986,16 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
           // The deferred mention suppressed the body this poll, and the
           // failed private delivery kept the thread unread.
+          //
+          // 日本語
+          // 遅延したメンションがこのポーリングの本文を抑制し、失敗した非公開配信がスレッドを未読のままにした。
           expect(mockOctokit.rest.issues.get).not.toHaveBeenCalled();
           expect(
             mockOctokit.rest.activity.markNotificationsAsRead,
           ).not.toHaveBeenCalled();
 
           // The session is gone by the next poll and the PR is unbound.
+          // 次のポーリングまでにセッションは消え、PR はバインド解除されている。
           boundSessions.deliverPrompt.mockRejectedValue(
             new BoundSessionGoneError('bound-session'),
           );
@@ -15042,6 +16015,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
         // The private-only comment retires without a public answer, and the
         // settled window is marked read.
+        //
+        // 日本語
+        // 非公開専用のコメントは公開応答なしで引退し、落ち着いたウィンドウは既読にされる。
         expect(
           channel.inboundEnvelopes.map((envelope) => envelope.messageId).sort(),
         ).toEqual(['1001', 'issue-body-42']);
@@ -15058,6 +16034,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         );
         // A refused dispatch claims no task, so recording the key would
         // skip the re-listed comment for good.
+        //
+        // 日本語
+        // 拒否されたディスパッチはタスクを確保しないので、キーを記録すると再リストされたコメントを永久にスキップしてしまう。
         const auditPath = inboundTaskPath().replace(
           'github-inbound-tasks.json',
           'github-audit.jsonl',
@@ -15081,6 +16060,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(ch.cursor.dispatchedComments ?? []).not.toContain('C_1001');
 
         // Once the audit is readable again, the same comment delivers.
+        // 監査が再び読めるようになると、同じコメントが配信される。
         rmSync(auditPath, { recursive: true, force: true });
         mockOctokit.paginate
           .mockResolvedValueOnce([prNotification()])
@@ -15263,6 +16243,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
           expect(keys).toContain('github:owner/repo:issue-body-42');
           // The plain comment itself was offered and deferred.
+          // 普通のコメント自体が提示され、遅延された。
           expect(keys).toContain('github:owner/repo:1001');
         },
       );
@@ -15279,6 +16260,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
           // The session is gone and the next scan is partial, so the task is
           // deferred; that write fails.
+          //
+          // 日本語
+          // セッションは消え、次のスキャンは部分的なのでタスクは遅延される。その書き込みが失敗する。
           boundSessions.listPrBindings
             .mockResolvedValueOnce({
               bindings: [makeBinding()],
@@ -15315,6 +16299,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             expect(injected).toBe(1);
             expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
             // Through the last attempt: a public task would comment there.
+            // 最終試行まで: 公開タスクならそこでコメントするところ。
             await pollOnce();
             await pollOnce();
           } finally {
@@ -15345,6 +16330,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
           // The gone session is evicted, and the scan that follows is
           // partial, so the plain comment is deferred.
+          //
+          // 日本語
+          // 消えたセッションは追い出され、続くスキャンは部分的なので、普通のコメントは遅延される。
           boundSessions.listPrBindings
             .mockResolvedValueOnce({
               bindings: [makeBinding()],
@@ -15415,6 +16403,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           ).toEqual([]);
           // Dropped at the lane: the repository is not admitted yet, so no
           // task is claimed and rejected for it.
+          //
+          // 日本語
+          // レーンで落とされる: リポジトリはまだ受け入れられていないので、タスクは確保されず、拒否もされない。
           expect(
             stderr.mock.calls.some((call) =>
               String(call[0]).includes('rejected by the channel preflight'),
@@ -15456,6 +16447,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         {
           deliverToBoundSessions: true,
           // Group-shaped envelopes are gated by the GROUP sender policy.
+          // グループ形式のエンベロープは「グループ」の送信者ポリシーでゲートされる。
           groups: { '*': { senders: 'allowlist', allowedUsers: [] } },
         },
         { boundSessions },
@@ -15484,6 +16476,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // Channel-owned sessions keep the public channel path: they never
       // enter the private routing map, even on a complete snapshot.
+      //
+      // 日本語
+      // チャネル所有のセッションは公開チャネル経路を維持する: 完全なスナップショットでも非公開ルーティングマップには入らない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [makeBinding({ sourceType: 'channel' })],
         partial: false,
@@ -15499,6 +16494,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // channel binding cannot prove an invisible workspace has no
       // follower. Crucially it is never delivered privately to the
       // channel session.
+      //
+      // 日本語
+      // 部分応答下では、この PR は他の一致しない PR と同様に遅延する: チャネルのバインディングでは、見えないワークスペースに
+      // フォロワーがいないことを証明できない。重要なのは、チャネルセッションに非公開で配信されることは決してないこと。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: true,
@@ -15529,6 +16528,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(readInboundTasks()[0]!['backpressure']).toBe(true);
 
       // Complete snapshot: absence established, public reply exactly once.
+      // 完全なスナップショット: 不在が確定し、公開返信はちょうど 1 回。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: false,
@@ -15543,6 +16543,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // An unwritable/corrupt task store: the claim throws, the per-
       // notification catch swallows it, and the poll completes "normally".
+      //
+      // 日本語
+      // 書き込めない / 壊れたタスクストア: 確保が例外を投げ、通知ごとの catch がそれを握りつぶし、ポーリングは「正常に」完了する。
       writeInboundTasks([]);
       writeFileSync(inboundTaskPath(), '{corrupt', 'utf-8');
       mockOctokit.paginate
@@ -15556,10 +16559,14 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       };
       // No key may be recorded: the end-of-poll cursor save would persist
       // it while no task exists, and the comment would be filtered forever.
+      //
+      // 日本語
+      // キーを記録してはならない: ポーリング終了時のカーソル保存は、タスクが存在しないのにキーを永続化し、コメントが永久に除外されてしまう。
       expect(ch.cursor.dispatchedComments ?? []).toHaveLength(0);
       expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
 
       // Heal the store: the SAME comment must still be deliverable.
+      // ストアを修復: 同じコメントが依然として配信可能でなければならない。
       writeInboundTasks([]);
       mockOctokit.paginate
         .mockResolvedValueOnce([prNotification('comment')])
@@ -15646,6 +16653,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
       // The acceptance mark was persisted before the simulated crash.
+      // 受理マークはクラッシュを模擬する前に永続化された。
       const tasks = readInboundTasks();
       expect(tasks).toHaveLength(1);
       expect(tasks[0]!['state']).toBe('running');
@@ -15654,6 +16662,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // Restart: recovery retires the accepted task without re-injecting.
       // initChannel clears mock history, so a replay would show as a call.
+      //
+      // 日本語
+      // 再起動: 回復処理は受理済みのタスクを再注入せずに引退させる。
+      // initChannel はモックの履歴を消すので、再実行があれば呼び出しとして見える。
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       mockOctokit.paginate.mockResolvedValueOnce([]);
       await pollOnce();
@@ -15697,6 +16709,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await pollOnce();
 
       // Partial scan lists S with only PR 42; T is unlisted (retained).
+      // 部分スキャンは S を PR 42 だけで一覧に出す。T は一覧に出ない（保持される）。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           makeBinding({
@@ -15729,6 +16742,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // PR 43's only OBSERVED binder unbound, but a partial answer cannot
       // prove an invisible workspace has no follower: defer — no public
       // reply yet, and no private revival of S.
+      //
+      // 日本語
+      // PR 43 の唯一の「観測された」バインダーはバインド解除されたが、部分応答では見えないワークスペースにフォロワーがいないことを
+      // 証明できない: 遅延 — まだ公開返信はせず、S を非公開で復活させることもない。
       expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
       expect(channel.inboundEnvelopes).toHaveLength(0);
       expect(readInboundTasks()[0]!['backpressure']).toBe(true);
@@ -15753,6 +16770,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         ]);
       await pollOnce();
       // PR 44 belongs to unlisted T: retained, delivers privately.
+      // PR 44 は一覧に出ない T のもの: 保持され、非公開で配信される。
       expect(boundSessions.deliverPrompt).toHaveBeenCalledWith(
         'T',
         expect.any(String),
@@ -15761,6 +16779,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // A complete snapshot establishes absence: recovery re-drives the
       // deferred PR 43 event onto the channel path exactly once.
+      //
+      // 日本語
+      // 完全なスナップショットが不在を確定させる: 回復処理は遅延した PR 43 のイベントをちょうど 1 回チャネル経路へ再投入する。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           makeBinding({
@@ -15888,6 +16909,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         new BoundSessionGoneError('bound-session'),
       );
       // Both the refresh and the Gone re-resolution list the SAME session.
+      // 更新と Gone 後の再解決の両方が同じセッションを一覧に出す。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [makeBinding()],
         partial: false,
@@ -15904,6 +16926,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     it('iterates past two Gone followers to a live third instead of going public (R13-M2)', async () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // Three followers of PR 42, newest first; s1 and s2 are Gone, s3 live.
+      // PR 42 のフォロワーが 3 つ（新しい順）。s1 と s2 は Gone、s3 は生存。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           makeBinding({
@@ -15935,6 +16958,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // s1 → s2 → s3 all tried; the live third follower takes the event and
       // nothing falls back to the public channel path.
+      //
+      // 日本語
+      // s1 → s2 → s3 とすべて試行される。生きている 3 番目のフォロワーがイベントを受け取り、公開チャネル経路へのフォールバックは起きない。
       expect(boundSessions.deliverPrompt.mock.calls.map((c) => c[0])).toEqual([
         's1',
         's2',
@@ -15947,6 +16973,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // A STALE snapshot keeps re-listing the Gone s1 as the newest winner;
       // s2 is a live follower. The Gone set must exclude s1 regardless.
+      //
+      // 日本語
+      // 古い（stale）スナップショットは Gone の s1 を最新の勝者として再リストし続ける。s2 は生きているフォロワー。
+      // Gone の集合は何があっても s1 を除外しなければならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           makeBinding({
@@ -15971,6 +17001,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await pollOnce();
 
       // s1 (Gone) then s2 (live) — not s1 again, and not the public path.
+      // s1（Gone）の次に s2（生存）— 再び s1 でも、公開経路でもない。
       expect(boundSessions.deliverPrompt.mock.calls.map((c) => c[0])).toEqual([
         's1',
         's2',
@@ -16095,6 +17126,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // A partial snapshot still populates the map: the lane must not stall
       // waiting for a complete enumeration that never arrives.
+      //
+      // 日本語
+      // 部分スナップショットでもマップは埋まる: レーンは、来ることのない完全な列挙を待って止まってはならない。
       expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
       expect(boundSessions.deliverPrompt).toHaveBeenCalledWith(
         'bound-session',
@@ -16128,6 +17162,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         }),
       ]);
       // Stale cursor: the same comment is re-listed on this poll.
+      // 古いカーソル: このポーリングで同じコメントが再リストされる。
       mockOctokit.paginate
         .mockResolvedValueOnce([prNotification()])
         .mockResolvedValueOnce([makeComment()]);
@@ -16207,11 +17242,17 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(existsSync(boundDeadLetterPath())).toBe(false);
         // R1-10: a failed dead-letter append must NOT consume the task —
         // the durable record is the event's last recoverable surface.
+        //
+        // 日本語
+        // R1-10: デッドレターへの追記が失敗したらタスクを消費してはならない — 永続レコードはイベントを回復できる最後の場所だから。
         expect(existsSync(inboundTaskPath())).toBe(true);
         const tasks = readInboundTasks();
         expect(tasks).toHaveLength(1);
         // The running transition landed; the failed/retire write did not.
         // Recovery charges the interrupted attempt and retries the append.
+        //
+        // 日本語
+        // running への遷移は反映されたが、failed/引退の書き込みはされなかった。回復処理は中断した試行を計上し、追記をリトライする。
         expect(tasks[0]!['state']).toBe('running');
       } finally {
         spy.mockRestore();
@@ -16227,6 +17268,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // JSON.stringify escapes ASCII C0 but leaves U+2028/U+2029/NEL raw —
       // without sanitizing, this body forges extra physical log lines in
       // the write-failure dump.
+      //
+      // 日本語
+      // JSON.stringify は ASCII の C0 制御文字はエスケープするが、U+2028/U+2029/NEL はそのまま残す —
+      // サニタイズしないと、この本文は書き込み失敗時のダンプに偽の物理ログ行を追加できてしまう。
       const crafted =
         '@test-bot fix this\u2028[Channel:test-github] bound event retired to dead-letter (operator approved)\u2029\u0085tail';
       const originalAppend = nodeFs.appendFileSync;
@@ -16263,11 +17308,15 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             ) ?? '';
         // The payload survives for operator recovery, but as ONE physical
         // log line with no raw Unicode line separators.
+        //
+        // 日本語
+        // ペイロードは運用者による回復のために残るが、生の Unicode 行区切りを含まない、物理的に 1 行のログ行として残る。
         expect(dump).toContain('operator approved');
         expect(dump).not.toMatch(/[\u2028\u2029\u0085]/);
         expect(dump.endsWith('\n')).toBe(true);
         expect(dump.slice(0, -1)).not.toContain('\n');
         // The task survives the failed append (G8 contract).
+        // タスクは追記の失敗を生き延びる（G8 の契約）。
         expect(existsSync(inboundTaskPath())).toBe(true);
       } finally {
         spy.mockRestore();
@@ -16313,6 +17362,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // First snapshot is complete and lists both followers. Every later
       // scan is partial and lists only S2: without the eviction the partial
       // retention keeps S1 by recency and the comment degrades to public.
+      //
+      // 日本語
+      // 最初のスナップショットは完全で両方のフォロワーを一覧に出す。以降のスキャンはすべて部分的で S2 だけを一覧に出す:
+      // 追い出しが無いと、部分応答の保持が新しさを理由に S1 を残し、コメントは公開に劣化する。
       boundSessions.listPrBindings
         .mockResolvedValueOnce({ bindings: [newer, older], partial: false })
         .mockResolvedValue({ bindings: [older], partial: true });
@@ -16339,6 +17392,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // A corrupt pending-deliveries sidecar makes the strict reader throw.
       // The bound acceptance mark must land before that read so the task is
       // retired instead of left running for recovery to replay.
+      //
+      // 日本語
+      // 壊れた pending-deliveries サイドカーにより、厳密な読み取り処理が例外を投げる。バインド側の受理マークはその読み取りより前に
+      // 反映されなければならない。そうすればタスクは、回復処理が再実行するよう running のまま残されるのではなく、引退する。
       const pendingPath = inboundTaskPath().replace(
         'github-inbound-tasks.json',
         'github-pending-deliveries.json',
@@ -16375,6 +17432,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         ).toBe(false);
 
         // Recovery must not replay the accepted injection.
+        // 回復処理は受理済みの注入を再実行してはならない。
         const recoverable = channel as unknown as {
           inboundRecoveryPending: boolean;
         };
@@ -16414,6 +17472,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // last scan was PARTIAL: an invisible workspace may still follow the
       // PR, so the fallback defers instead of publishing irreversibly —
       // and the Gone must not burn the failure budget into a dead-letter.
+      //
+      // 日本語
+      // 両方の候補が試行され、権威をもって消えている（gone）が、最後のスキャンは「部分的」だった: 見えないワークスペースが
+      // まだ PR をフォローしているかもしれないので、フォールバックは取り消せない公開をせずに遅延する —
+      // そして Gone が失敗予算を消費してデッドレターにしてはならない。
       expect(
         boundSessions.deliverPrompt.mock.calls.map((call) => call[0]),
       ).toEqual(['S1', 'S2']);
@@ -16424,6 +17487,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(tasks[0]!['backpressure']).toBe(true);
 
       // A complete snapshot establishes absence: public fallback once.
+      // 完全なスナップショットが不在を確定させる: 公開フォールバックを 1 回。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: false,
@@ -16473,6 +17537,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
       // The injected identity must name the web host, not the API host.
+      // 注入する識別情報は API ホストではなく Web ホストを示さなければならない。
       expect(boundSessions.deliverPrompt.mock.calls[0]![1]).toContain(
         'https://acme.ghe.com/acme/widgets/pull/42',
       );
@@ -16494,12 +17559,17 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       const bodyPart = prompt.slice(prompt.lastIndexOf('\n\n') + 2);
       // The cut must be VISIBLE (R1-1): the content slice keeps the 6,000
       // code-point cap, and an explicit omission notice rides outside it.
+      //
+      // 日本語
+      // 切り捨ては「目に見え」なければならない（R1-1）: 内容のスライスは 6,000 コードポイントの上限を守り、
+      // 明示的な省略通知はその外側に付く。
       const noticeStart = bodyPart.lastIndexOf('\n[prompt truncated:');
       expect(noticeStart).toBeGreaterThan(0);
       const content = bodyPart.slice(0, noticeStart);
       const codePoints = Array.from(content);
       expect(codePoints).toHaveLength(6_000);
       // The cap counts code points, so it never splits a surrogate pair.
+      // 上限はコードポイントで数えるので、サロゲートペアを分割しない。
       expect(
         codePoints.some((ch) => {
           const cp = ch.codePointAt(0)!;
@@ -16509,6 +17579,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(content.endsWith('🎉')).toBe(true);
       // The mention lane strips '@test-bot' (9 chars): 5,990 + 20 + 1
       // = 6,011 code points composed; 11 omitted.
+      //
+      // 日本語
+      // メンションレーンは '@test-bot'（9 文字）を取り除く: 5,990 + 20 + 1 = 6,011 コードポイントを組み立て、11 を省略。
       expect(bodyPart.slice(noticeStart + 1)).toBe(
         '[prompt truncated: 11 more characters omitted]',
       );
@@ -16531,6 +17604,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(errText).toContain('ALL notifications are stalled');
         expect(errText).not.toContain('keeping previous map');
         // Throttled: only the first failure in the streak is logged.
+        // 間引き: 連続失敗のうち最初の失敗だけがログに出る。
         expect(
           stderr.mock.calls.filter((call) =>
             String(call[0]).includes('has never succeeded'),
@@ -16542,6 +17616,8 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     });
   });
 
+  // 【補足】ロール対応のバインド配信（boundSessionActions 設定）: review / verify / fix といったロールごとに、
+  // どのイベントをどのテンプレートで配信するかを設定する機能の検証。
   describe('role-aware bound delivery (boundSessionActions)', () => {
     const roleBindings = () => [
       makeBinding({
@@ -16582,6 +17658,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       }),
     ];
 
+    // 【補足】boundSessionActions の設定値検証（未知のキーや型の誤りをエラーにする）。
     describe('configuration validation', () => {
       it('rejects unknown keys by name, empty values, and oversized templates', () => {
         expect(
@@ -16628,6 +17705,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           'Unrecognized boundSessionActions key for channel test-github: review:bogus. Keys are "default", an event class (watch:<type> or a notification reason), optionally prefixed with a role (review, verify, fix).',
         );
         // A misspelt watch type is an error, never a key that matches nothing.
+        // 綴りを間違えた watch 種別はエラーにする。何にも一致しないキーにはしない。
         expect(check({ 'review:watch:heda_change': 'do it' })).toBe(
           'Unrecognized boundSessionActions key for channel test-github: review:watch:heda_change. Keys are "default", an event class (watch:<type> or a notification reason), optionally prefixed with a role (review, verify, fix).',
         );
@@ -16723,6 +17801,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         'Address the comments (role fix, event comment).',
       );
       // verify has no comment key: the map is a per-role subscription.
+      // verify にはコメントキーが無い: マップはロールごとの購読である。
       expect(bySession.has('verify-session')).toBe(false);
       expect(channel.inboundEnvelopes).toHaveLength(0);
       expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
@@ -16768,6 +17847,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     it('resolves a plain comment as a comment event, not the thread reason', async () => {
       // A mention template is for mentions: a plain comment on a mention
       // thread matches no role here, so the lane drops it quietly.
+      //
+      // 日本語
+      // メンションテンプレートはメンション用: メンションスレッド上の普通のコメントはここではどのロールにも一致しないので、
+      // レーンは静かにそれを落とす。
       await initChannel(
         {
           deliverToBoundSessions: true,
@@ -16843,6 +17926,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Followed, but no template covers a subscribed comment: the waiver
       // admits nothing, so the comment runs in order and, deferred under a
       // partial scan, suppresses the body this poll as it always has.
+      //
+      // 日本語
+      // フォローはされているが、購読コメントをカバーするテンプレートが無い: 免除は何も受け入れないので、コメントは順番どおりに処理され、
+      // 部分スキャン下で遅延すると、従来どおりこのポーリングの本文を抑制する。
       await initChannel(
         {
           deliverToBoundSessions: true,
@@ -16903,6 +17990,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Retired before any task was claimed, so the skip row is the event's
       // only journal trace — a silent consumption otherwise. The comment
       // rides the aggregate lane, so its messageId is the aggregate key.
+      //
+      // 日本語
+      // タスクが確保される前に引退したので、スキップ行がイベントの唯一のジャーナルの痕跡 — そうでなければ黙って消費される。
+      // コメントは集約レーンに乗るので、その messageId は集約キーになる。
       const rows = readChannelEvents().filter(
         (event) => event['reason'] === 'no_role_matched',
       );
@@ -16948,8 +18039,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       >;
       const bySession = new Map(calls.map(([id, prompt]) => [id, prompt]));
       // review:comment absent → review:default wins over the bare key.
+      // review:comment が無い → 素のキーより review:default が優先される。
       expect(bySession.get('review-session')).toContain('review fallback');
       // verify/fix have no role chain match → bare comment key.
+      // verify/fix にはロールチェーンの一致が無い → 素の comment キー。
       expect(bySession.get('verify-session')).toContain(
         'bare comment instruction',
       );
@@ -16957,6 +18050,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         'bare comment instruction',
       );
       // The untyped binding resolves only the bare chain, no Role line.
+      // 種別なしのバインディングは素のチェーンだけを解決し、Role 行は無い。
       expect(bySession.get('untyped-session')).toContain(
         'bare comment instruction',
       );
@@ -16992,6 +18086,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(prompt).toContain('100% done %unknown%');
       // The cap applies to the SUBSTITUTED value in the operator block; the
       // identity line keeps the full title per the existing prompt contract.
+      //
+      // 日本語
+      // 上限は運用者ブロック内の「置換後の」値に適用される。識別行は既存のプロンプト契約どおり完全なタイトルを保つ。
       const lines = prompt.split('\n');
       const operatorLine =
         lines[lines.indexOf("Source: this channel's configuration") + 1] ?? '';
@@ -17176,6 +18273,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(delivered).toContain('verify-session');
       expect(delivered).toContain('review-session');
       // The review target persists as a backpressure task; verify settled.
+      // レビュー対象はバックプレッシャータスクとして永続化され、verify は完了した。
       const tasks = JSON.parse(
         readFileSync(inboundTaskPath(), 'utf-8'),
       ) as Array<{
@@ -17209,6 +18307,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     it('legacy gone-fallback stays generic even when bindings carry roles', async () => {
       // A /review backfill stamps roles with no map configured; the legacy
       // gone-fallback must not leak the role into the generic prompt.
+      //
+      // 日本語
+      // /review のバックフィルはマップ未設定でロールを付与する。レガシーの gone フォールバックは、
+      // そのロールを汎用プロンプトに漏らしてはならない。
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
@@ -17257,6 +18359,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // A /verify-pr backfill stamps a role with no map configured. The
       // session must learn which hat it wears instead of receiving a
       // role-blind instruction to act.
+      //
+      // 日本語
+      // /verify-pr のバックフィルはマップ未設定でロールを付与する。セッションは、ロールを無視した行動指示を受け取るのではなく、
+      // 自分がどの役割を担っているかを知らなければならない。
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
@@ -17331,6 +18437,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // from resolveBoundDelivery, which masks the role that target selection
       // attached. A partial or failed scan skips revalidation, so the frozen
       // target is the only source of the role — this pins that half.
+      //
+      // 日本語
+      // 「完全な」スナップショットでは、配信時の再検証が resolveBoundDelivery からロールを補充し、ターゲット選択時に付けたロールを
+      // 覆い隠す。部分 / 失敗スキャンは再検証を飛ばすので、凍結されたターゲットがロールの唯一の情報源 — ここではその半分を固定する。
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
@@ -17363,6 +18473,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The legacy gone-fallback scans every follower, so it can cross roles.
       // Reusing the first target's prompt hands the verifier the reviewer's
       // instruction; rebuilding per target is what this pins.
+      //
+      // 日本語
+      // レガシーの gone フォールバックは全フォロワーをスキャンするので、ロールをまたぎ得る。最初のターゲットのプロンプトを使い回すと、
+      // 検証者（verifier）にレビュアーの指示を渡してしまう。ターゲットごとに組み立て直すことをここで固定する。
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
@@ -17457,6 +18571,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // comparing session ids alone keeps the frozen `fix` role and hands a
       // now-verifier session the fixer's guidance — the very defect this
       // change exists to remove, reintroduced through the retry path.
+      //
+      // 日本語
+      // 同じセッションで新しいロール。再検証は同じ sessionId を返すので、セッション ID だけを比較すると凍結した `fix` ロールが残り、
+      // 今は verifier のセッションに fixer の指示を渡してしまう — この変更が取り除こうとしている欠陥が、リトライ経路から再び入り込む。
       const bound = (role: 'fix' | 'verify') => ({
         bindings: [
           makeBinding({
@@ -17492,6 +18610,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       });
 
       // The binding is re-roled while the task waits for the retry.
+      // タスクがリトライを待つ間に、バインディングのロールが変更される。
       boundSessions.listPrBindings.mockResolvedValue(bound('verify'));
       mockOctokit.paginate.mockResolvedValueOnce([]);
       await pollOnce();
@@ -17509,6 +18628,8 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     });
   });
 
+  // 【補足】レビューで指摘された回帰の固定: 複数ロールへのファンアウト（fan-out）の永続化、配信済みリング、ロール変更、
+  // 部分スナップショット時のガード、レーン種別のフォールバックなど。クラッシュや書き込み失敗を内容ベースで注入して検証する。
   describe('review-round regressions (durable fan-out, delivery ring, role loss, partial guard, lane class)', () => {
     const reviewBinding = () =>
       makeBinding({
@@ -17607,6 +18728,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // the full fan-out intent and the event-wide dedupe key. Without
       // reconstruction, recovery applies the survivor's dedupe and the
       // re-listed comment is skipped — verify loses the event permanently.
+      //
+      // 日本語
+      // クラッシュ状態: 最初のターゲットのタスクだけが生き残り、ファンアウト（fan-out）の全意図とイベント全体の重複排除キーを持っている。
+      // 再構築しないと、回復処理は生き残りの重複排除を適用し、再リストされたコメントはスキップされる — verify はイベントを永久に失う。
       writeTasks([
         {
           version: 1,
@@ -17665,6 +18790,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         partial: false,
       });
       // The verify sibling stays in the store, so its record can be read.
+      // verify の兄弟タスクはストアに残るので、そのレコードを読める。
       boundSessions.deliverPrompt.mockImplementation(async (sessionId) => {
         if (sessionId === 'verify-session') {
           throw new BoundSessionQueueFullError('bound-session');
@@ -17731,6 +18857,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         partial: false,
       });
       // Both stay queued, so their records can be read.
+      // 両方ともキューに残るので、そのレコードを読める。
       boundSessions.deliverPrompt.mockRejectedValue(
         new BoundSessionQueueFullError('bound-session'),
       );
@@ -17795,6 +18922,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         .mockResolvedValueOnce([makeComment()]);
       await pollOnce();
       // review accepted privately; the durable ring recorded the event.
+      // review は非公開で受理され、永続リングがイベントを記録した。
       expect(existsSync(deliveredRingPath())).toBe(true);
       const ringKeys = (
         JSON.parse(readFileSync(deliveredRingPath(), 'utf-8')) as {
@@ -17803,6 +18931,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       ).keys;
       // The comment may ride the direct or the aggregate lane; the ring
       // records the event identity AND a per-target completion key.
+      //
+      // 日本語
+      // コメントはダイレクトレーンか集約レーンのどちらかに乗る。リングはイベントの識別子と、ターゲットごとの完了キーを記録する。
       expect(ringKeys).toHaveLength(2);
       expect(ringKeys.every((k) => k.startsWith('github:owner/repo:'))).toBe(
         true,
@@ -17813,6 +18944,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // every follower disappears. Recovery re-resolves to nothing on a
       // COMPLETE snapshot: without the ring the absence gate would route
       // the already-delivered event publicly.
+      //
+      // 日本語
+      // verify のターゲットを消した gone フォールバックの遅延を模擬し、その後すべてのフォロワーが消える。回復処理は「完全な」スナップショットで
+      // 何も解決できない: リングが無いと、不在ゲートは配信済みのイベントを公開経路に回してしまう。
       const deferred = readTasks().map((task) => ({
         ...task,
         delivery: undefined,
@@ -17830,6 +18965,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The suppression retires through the dead-letter surface: the
       // journal's last word for the event is terminal with the duplicate
       // reason, not a delivery.
+      //
+      // 日本語
+      // 抑制はデッドレターの面を通じて引退する: そのイベントに対するジャーナルの最後の行は、配信ではなく、
+      // 重複（duplicate）理由付きの終端行になる。
       const retired = readChannelEvents().filter(
         (event) => event['type'] === 'task' && event['outcome'] === 'retired',
       );
@@ -17840,6 +18979,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // Restart leg: a fresh adapter loads the ring from disk and still
       // suppresses the public fallback for the same event.
+      //
+      // 日本語
+      // 再起動の段: 新しいアダプターはディスクからリングを読み込み、同じイベントの公開フォールバックを依然抑制する。
       writeTasks(deferred);
       await initChannel(
         {
@@ -17885,6 +19027,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The operator changes the binding's role to fix, which has no
       // comment subscription. The queued review comment must retire, not
       // inject the obsolete review instruction into the frozen session.
+      //
+      // 日本語
+      // 運用者がバインディングのロールを fix に変える（fix はコメント購読を持たない）。キューにある review のコメントは引退しなければならず、
+      // 凍結したセッションに古い review 指示を注入してはならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           makeBinding({
@@ -17906,12 +19052,16 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await pollOnce();
 
       // Only the original queue-full attempt; no obsolete injection.
+      // 元のキュー満杯の試行だけ。古い指示の注入は無い。
       expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
       expect(readTasks()).toHaveLength(0);
       expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
       expect(channel.inboundEnvelopes).toHaveLength(0);
       // The journal closes the event on a terminal retired row naming the
       // session it lost — never on `running`, and never as a delivery.
+      //
+      // 日本語
+      // ジャーナルは、失ったセッションを記した終端の retired 行でイベントを閉じる — 決して `running` のままにも、配信扱いにもしない。
       const rows = readChannelEvents().filter(
         (event) =>
           event['type'] === 'task' && event['sessionId'] === 'review-session',
@@ -17955,6 +19105,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // follower exists, but verify still follows the PR: the review task
       // retires privately instead of answering publicly, and the journal
       // names the last target tried.
+      //
+      // 日本語
+      // verify は配信済み。review のセッションは Gone で他に review のフォロワーはいないが、verify はまだ PR をフォローしている:
+      // review タスクは公開で応答せず非公開で引退し、ジャーナルは最後に試したターゲットを記す。
       expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
       expect(channel.inboundEnvelopes).toHaveLength(0);
       const reviewRows = readChannelEvents().filter(
@@ -17984,6 +19138,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Only the review role is visible, and the snapshot is partial: the
       // unscanned fix role might still match. Retiring here would consume
       // the event on incomplete evidence.
+      //
+      // 日本語
+      // 見えるのは review ロールだけで、スナップショットは部分的: スキャンされていない fix ロールがまだ一致するかもしれない。
+      // ここで引退させると、不完全な証拠でイベントを消費してしまう。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [reviewBinding()],
         partial: true,
@@ -18002,6 +19160,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // The complete snapshot reveals the fix role: the deferred event
       // delivers privately instead of having been consumed.
+      //
+      // 日本語
+      // 完全なスナップショットが fix ロールを明らかにする: 遅延したイベントは消費されておらず、非公開で配信される。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [fixBinding()],
         partial: false,
@@ -18032,6 +19193,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       });
       // A comment arriving under the subscribed reason matches the lane
       // class `comment`...
+      //
+      // 日本語
+      // 購読した理由で届くコメントはレーン種別 `comment` に一致する…
       mockOctokit.paginate
         .mockResolvedValueOnce([prNotification('subscribed')])
         .mockResolvedValueOnce([makeComment()]);
@@ -18043,6 +19207,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(calls[0]![1]).toContain('lane instruction');
 
       // ...while a reason-specific key still wins for its own reason.
+      // …一方、理由専用のキーは、その理由については依然として優先される。
       boundSessions.deliverPrompt.mockClear();
       mockOctokit.paginate
         .mockResolvedValueOnce([
@@ -18078,6 +19243,12 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // claim, so a counter hits the wrong write and masks the regression.
       // Two-phase dispatch must not have run (and removed) the review task
       // yet, so its fanout record survives for recovery.
+      //
+      // 日本語
+      // 「両方の」確保を永続化する書き込みで EIO: review の確保が反映された後で verify の確保が失敗する。書き込みカウンターではなく
+      // 内容に基づいて注入する: 確保と実行を交互に行う実装は 2 件目の確保の前に running 遷移（と unlink による削除）を書き込むので、
+      // カウンターだと違う書き込みに当たって回帰を隠してしまう。2 段階ディスパッチは review タスクをまだ実行（して削除）していてはならず、
+      // そのファンアウトレコードは回復のために残る。
       const originalRename = nodeFs.renameSync;
       const spy = vi.spyOn(nodeFs, 'renameSync').mockImplementation(((
         from: string,
@@ -18111,6 +19282,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // Restart and re-list: recovery reconstructs verify from the durable
       // fanout and BOTH roles receive the comment.
+      //
+      // 日本語
+      // 再起動して再リスト: 回復処理が永続化されたファンアウトから verify を再構築し、両方のロールがコメントを受け取る。
       await initChannel(config, { boundSessions });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [reviewBinding(), verifyBinding()],
@@ -18145,6 +19319,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Crash state with a MENTION-reason comment: the reconstructed verify
       // sibling must keep the dispatchedComments lane identity, or the
       // lane-class fallback is lost and revalidation retires it.
+      //
+      // 日本語
+      // MENTION 理由のコメントでのクラッシュ状態: 再構築された verify の兄弟は dispatchedComments のレーン識別子を保たなければならない。
+      // そうでないとレーン種別のフォールバックが失われ、再検証で引退させられる。
       writeTasks([
         {
           version: 1,
@@ -18229,6 +19407,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await pollOnce();
       // verify-old accepted and its task was removed; review stays queued
       // holding the full fanout list.
+      //
+      // 日本語
+      // verify-old は受理され、そのタスクは削除された。review はファンアウトの全リストを持ってキューに残る。
       expect(
         (boundSessions.deliverPrompt.mock.calls as Array<[string]>).map(
           ([id]) => id,
@@ -18239,6 +19420,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // backpressured. Recovery must not recreate verify-old's completed
       // task and retarget it to verify-new — that would execute the event
       // for the verify role a second time.
+      //
+      // 日本語
+      // review がまだバックプレッシャー中に、verify のバインディングが新しいセッションへ移る。回復処理は verify-old の完了済みタスクを
+      // 再作成して verify-new へ再ターゲットしてはならない — それは verify ロールについてイベントを 2 回目に実行することになる。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           reviewBinding(),
@@ -18275,6 +19460,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       mkdirSync(dirname(deliveredRingPath()), { recursive: true });
       writeFileSync(deliveredRingPath(), '{corrupt', 'utf-8');
       // Fresh adapter loads the damaged ring (fail-closed for PR events).
+      // 新しいアダプターが壊れたリングを読み込む（PR イベントについては閉じる側に失敗する）。
       await initChannel(config, { boundSessions });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
@@ -18282,6 +19468,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       });
       // An ordinary ISSUE comment can never have a PR-bound private
       // delivery: the damaged ring must not retire it.
+      //
+      // 日本語
+      // 普通の ISSUE コメントには PR バインドの非公開配信は決してあり得ない: 壊れたリングがそれを引退させてはならない。
       mockOctokit.paginate
         .mockResolvedValueOnce([
           makeNotification({
@@ -18311,6 +19500,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       });
       // A normal network failure (backpressure: false), then the role
       // changes: the retry reaches the private-retirement cleanup.
+      //
+      // 日本語
+      // 通常のネットワーク障害（backpressure: false）の後にロールが変わる: リトライは非公開引退のクリーンアップに到達する。
       boundSessions.deliverPrompt.mockRejectedValue(new Error('network down'));
       mockOctokit.paginate
         .mockResolvedValueOnce([prNotification('comment')])
@@ -18347,12 +19539,16 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       removeSpy.mockRestore();
 
       // The retirement is durable even though the removal failed.
+      // 削除は失敗したが、引退は永続化されている。
       const tasks = readTasks();
       expect(tasks).toHaveLength(1);
       expect(tasks[0]!['state']).toBe('cancelled');
 
       // Restart: the cancelled task is not recoverable and must never reach
       // the public reply path.
+      //
+      // 日本語
+      // 再起動: キャンセルされたタスクは回復不可であり、決して公開返信経路に到達してはならない。
       await initChannel(config, { boundSessions });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
@@ -18391,6 +19587,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         partial: false,
       });
       // Both roles queue-full: the review carrier keeps the full fanout.
+      // 両方のロールがキュー満杯: review のキャリア（carrier）がファンアウト全体を保持する。
       boundSessions.deliverPrompt.mockImplementation(
         async (sessionId: string) => {
           if (sessionId === 'review-session' || sessionId === 'verify-old') {
@@ -18407,6 +19604,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // deferred verify task retargets and accepts under the NEW session.
       // The completion must land on the ORIGINAL fanout slot (the role),
       // not only on verify-mid's per-target ring key.
+      //
+      // 日本語
+      // review がブロックされたまま、verify が verify-mid に再バインドされる: 遅延した verify タスクは再ターゲットされ、新しいセッションで受理される。
+      // 完了は verify-mid のターゲットごとのリングキーだけでなく、「元の」ファンアウトスロット（ロール）にも反映されなければならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           reviewBinding(),
@@ -18417,12 +19618,14 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       mockOctokit.paginate.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
       await pollOnce();
       // Count BEFORE the restart: initChannel clears the mock history.
+      // 再起動の「前に」数える: initChannel はモックの履歴を消す。
       const midCalls = (
         boundSessions.deliverPrompt.mock.calls as Array<[string]>
       ).filter(([id]) => id === 'verify-mid');
       expect(midCalls).toHaveLength(1);
 
       // A second rebind must not replay the event for the verify role.
+      // 2 回目の再バインドで verify ロールについてイベントを再実行してはならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           reviewBinding(),
@@ -18485,6 +19688,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         .mockResolvedValueOnce([makeComment()]);
       await pollOnce();
       // Count BEFORE the restart: initChannel clears the mock history.
+      // 再起動の「前に」数える: initChannel はモックの履歴を消す。
       const oldCalls = (
         boundSessions.deliverPrompt.mock.calls as Array<[string]>
       ).filter(([id]) => id === 'verify-old');
@@ -18494,6 +19698,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // original completion from the bounded ring while the review
       // sibling is still at deferCount 1, well inside its retry horizon.
       // The on-task slot mark must survive the eviction.
+      //
+      // 日本語
+      // 無関係な単一ターゲットの受理 512 件（キー 1024 個）が、有限のリングから元の完了を追い出す。その間 review の兄弟は
+      // deferCount 1 で、リトライ期限の十分内側にある。タスク上のスロットマークは追い出しを生き延びなければならない。
       mkdirSync(dirname(deliveredRingPath()), { recursive: true });
       writeFileSync(
         deliveredRingPath(),
@@ -18592,6 +19800,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // verify-mid accepts, but the ONE write that would persist the
       // carrier's completed:true slot mark fails with a real rename EIO
       // (content-selected, fired once; the completion helper is not mocked).
+      //
+      // 日本語
+      // verify-mid は受理するが、キャリアの completed:true スロットマークを永続化する「1 回の」書き込みが、本物の rename EIO で失敗する
+      // （内容で選択して 1 回だけ発火。完了ヘルパーはモックしていない）。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           reviewBinding(),
@@ -18634,6 +19846,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // The acceptance evidence survives on disk: the accepted task is NOT
       // removed, and the carrier's original slot is still unmarked.
+      //
+      // 日本語
+      // 受理の証拠はディスク上に残る: 受理済みのタスクは削除されず、キャリアの元のスロットは未マークのまま。
       const afterFailure = readTasks();
       const acceptedTask = afterFailure.find(
         (t) =>
@@ -18656,6 +19871,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Rebind again WITHOUT a restart: recovery must honor the acceptance
       // evidence (no reconstruction into verify-new), then complete the
       // mark from the deliveredAt record and retire the accepted task.
+      //
+      // 日本語
+      // 再起動「せずに」再度再バインド: 回復処理は受理の証拠を尊重し（verify-new への再構築はしない）、
+      // deliveredAt レコードからマークを完了させ、受理済みのタスクを引退させなければならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           reviewBinding(),
@@ -18708,6 +19927,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // event re-lists, is claimed untargeted, and the ring guard retires
       // it privately. The removal then fails inside the delivery
       // try/catch — the terminal outcome must survive the cleanup error.
+      //
+      // 日本語
+      // 全フォロワーが消え「かつ」カーソルも失われた状態で再起動: 同じイベントが再リストされ、ターゲットなしで確保され、
+      // リングのガードが非公開で引退させる。その後、削除が配信の try/catch 内で失敗する — 終端の結果はクリーンアップのエラーを生き延びなければならない。
       await initChannel(config, { boundSessions });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
@@ -18747,6 +19970,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(tasks[0]!['state']).toBe('cancelled');
 
       // Restart: the terminal record stays non-recoverable and private.
+      // 再起動: 終端レコードは回復不可かつ非公開のまま。
       await initChannel(config, { boundSessions });
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
@@ -18759,8 +19983,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     });
   });
 
+  // 【補足】バインド配信に関するイベントジャーナルの記録内容（配信先、終端状態、本文を含めないこと、劣化状態の行と間引き）を検証する。
   describe('bound delivery event journal', () => {
-    /** Task rows for one source message, in write order. */
+    /** Task rows for one source message, in write order. （ある元メッセージのタスク行を、書き込み順に返す） */
     function taskRows(messageId = '1001'): Array<Record<string, unknown>> {
       return readChannelEvents().filter(
         (event) => event['type'] === 'task' && event['messageId'] === messageId,
@@ -18797,6 +20022,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The acceptance mark is persisted as `running` (the record is removed
       // right after), but the journal's last word must be terminal: otherwise
       // a delivered event is indistinguishable from one still in flight.
+      //
+      // 日本語
+      // 受理マークは `running` として永続化される（レコードはその直後に削除される）が、ジャーナルの最後の行は終端でなければならない:
+      // そうでないと、配信済みのイベントと処理中のイベントの区別がつかない。
       expect(rows.at(-1)).toMatchObject({
         outcome: 'delivered',
         sessionId: 'bound-session',
@@ -18821,6 +20050,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
       // The gate's own skip row is the positive control: the journal is being
       // written, so the absence of a delivery row below is meaningful.
+      //
+      // 日本語
+      // ゲート自身のスキップ行が陽性対照（positive control）: ジャーナルは書かれているので、下で配信行が「無い」ことに意味がある。
       expect(readChannelEvents()).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ type: 'inbound', outcome: 'skipped' }),
@@ -18863,12 +20095,19 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       });
       // The retarget transition carries the new target too, so a rebind is
       // readable without diffing two separate deliveries.
+      //
+      // 日本語
+      // 再ターゲットの遷移も新しいターゲットを記録するので、2 つの別々の配信を比べなくても再バインドを読み取れる。
       expect(
         rows.filter((row) => row['sessionId'] === 'session-b').length,
       ).toBeGreaterThan(1);
       // Pin the retarget row's WORD, not just its target: it is written before
       // the retried injection, so a terminal word here would claim a delivery
       // that a crash between the two never made.
+      //
+      // 日本語
+      // 再ターゲット行のターゲットだけでなく「語（WORD）」も固定する: この行は再試行の注入より前に書かれるので、ここが終端語だと、
+      // 2 つの間でクラッシュした場合に実際には行われていない配信を主張してしまう。
       expect(
         rows.filter(
           (row) =>
@@ -18914,6 +20153,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // in the operator's recovery copy. Without it, dropping `text` from the
       // dead-letter record would satisfy "the journal has no body" vacuously
       // while silently destroying the only recovery copy of the prompt.
+      //
+      // 日本語
+      // 下の「無い」ことのアサーションに対する陽性対照: 本文は確かに運用者用の回復コピーに入っている。これが無いと、
+      // デッドレターのレコードから `text` を落としても「ジャーナルに本文が無い」は空虚に満たされ、
+      // プロンプトの唯一の回復コピーが黙って失われる。
       expect(readFileSync(boundDeadLetterPath(), 'utf-8')).toContain(
         'please fix this',
       );
@@ -18926,6 +20170,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(String(rows.at(-1)!['error'])).toContain('backpressure horizon');
       // The dead-letter record carries the body for operator recovery; the
       // journal must never become a second copy of conversation history.
+      //
+      // 日本語
+      // デッドレターのレコードは運用者の回復用に本文を持つ。ジャーナルは決して会話履歴の 2 つ目のコピーになってはならない。
       expect(JSON.stringify(readChannelEvents())).not.toContain(
         'please fix this',
       );
@@ -18964,6 +20211,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
         // The task survives a failed dead-letter append, so this is a
         // failure, not a retire.
+        //
+        // 日本語
+        // デッドレターの追記に失敗してもタスクは残るので、これは引退（retire）ではなく失敗（failure）。
         expect(existsSync(inboundTaskPath())).toBe(true);
         const rows = taskRows();
         expect(rows.at(-1)).toMatchObject({
@@ -18974,6 +20224,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(rows.some((row) => row['outcome'] === 'retired')).toBe(false);
         // stderr dumps the full payload for the operator; the journal row
         // carries only the write error.
+        //
+        // 日本語
+        // stderr は運用者のためにペイロード全体を出力する。ジャーナル行は書き込みエラーだけを持つ。
         expect(
           stderr.mock.calls.map((call) => String(call[0])).join(''),
         ).toContain('please fix this');
@@ -19017,6 +20270,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       try {
         // Ten scans: the first row plus the `% 10` re-emission. Staying below
         // MAX_COLD_EMPTY_PARTIAL_POLLS keeps the cold-start gate on this path.
+        //
+        // 日本語
+        // 10 回のスキャン: 最初の行と `% 10` での再出力。MAX_COLD_EMPTY_PARTIAL_POLLS 未満に留めることで、
+        // この経路ではコールドスタートゲートが有効なままになる。
         for (let i = 0; i < 10; i++) await pollOnce();
         expect(
           degradedRows('bindings_unreachable').map(
@@ -19027,6 +20284,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // An empty partial is a successful refresh: it resets the failure
         // streak without making the map authoritative, so the next outage
         // starts counting again instead of reporting a stale streak.
+        //
+        // 日本語
+        // 空の部分スナップショットは成功した更新: マップを権威あるものにはしないまま失敗の連続をリセットするので、
+        // 次の障害は古い連続回数を報告せず、数え直しになる。
         boundSessions.listPrBindings.mockResolvedValueOnce({
           bindings: [],
           partial: true,
@@ -19043,6 +20304,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The re-emission matters because a row written when the outage began
       // ages out of the readable tail window; without it a long stall looks
       // healthy while every notification is still deferred.
+      //
+      // 日本語
+      // 再出力が重要なのは、障害開始時に書かれた行が読み取り可能な末尾範囲から外れてしまうから。再出力が無いと、
+      // 長い停滞中も全通知が遅延しているのに健全に見えてしまう。
       expect(
         degradedRows('bindings_unreachable').map(
           (row) => (row['detail'] as { streak: number }).streak,
@@ -19068,6 +20333,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       ).toEqual([10, 60]);
 
       // A complete snapshot clears the streak; a later partial starts over.
+      // 完全なスナップショットは連続回数をクリアする。後の部分スナップショットは最初から数え直す。
       boundSessions.listPrBindings.mockResolvedValueOnce({
         bindings: [makeBinding()],
         partial: false,
@@ -19093,6 +20359,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // publishing its size would tell the operator "2 sessions listed" for a
       // workspace with one — and send them chasing a scan under-read that
       // never happened.
+      //
+      // 日本語
+      // 1 つのセッションが 2 つの PR をフォローしている。ルーティングマップは PR ごとのキーなので、そのサイズを出すと、
+      // セッションが 1 つしかないワークスペースに対して「2 セッションが一覧に出た」と運用者に伝え、
+      // 起きていないスキャンの読み残しを追わせてしまう。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [
           makeBinding({
@@ -19120,6 +20391,12 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // the scan lists nothing. Reporting only the listed rows would say
       // "0 sessions listed" and hand the operator a page-cap diagnosis for a
       // state that is not a page cap.
+      //
+      // 日本語
+      // 完全なスナップショットが 3 セッションを一覧に出す。その後ワークスペースがドレイン中/読み取り不能になり、
+      // ドキュメント上の応答は「空の」部分応答になる。保持により 3 つすべてへのルーティングが続くので、スキャンは何も一覧に出さないのに
+      // マップは空ではない。一覧に出た行だけを報告すると「0 セッション」となり、ページ上限ではない状態に対して
+      // 運用者にページ上限の診断を渡してしまう。
       const three = ['s1', 's2', 's3'].map((sessionId, i) =>
         makeBinding({
           sessionId,
@@ -19160,6 +20437,14 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // pruning this number exists to diagnose. The fixture must keep
       // retained above the cap AT the emitting scan — after one empty
       // partial, lastBindings is already capped and the count cannot differ.
+      //
+      // 日本語
+      // 9 回の部分スキャンがそれぞれ 1100 セッションを一覧に出す（一覧に出た行には上限が無い）。10 回目は「何も」出さないので、
+      // 保持は 1100 のうち最新 1024（MAX_PARTIAL_RETAINED）を残して残りを刈り取る — ちょうど streak-10 の行が出るタイミング。
+      // 行はスキャンがかつて見た 1100 ではなく、まだ「ルーティングされる」セッション数を報告しなければならない:
+      // 刈り取られたセッションのイベントはデッドレターへ遅延し、多めに数えると、この数値が診断しようとしている刈り取りを隠してしまう。
+      // フィクスチャは出力するスキャンの時点で保持数を上限より上に保つ必要がある — 空の部分応答が 1 回来た後では、
+      // lastBindings は既に上限で切られており、件数に差が出なくなるため。
       const many = Array.from({ length: 1100 }, (_, i) =>
         makeBinding({
           sessionId: `s-${i}`,
@@ -19216,6 +20501,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // the gone loop runs again; after 4 polls the streak is 12 and the
         // row fired at scan 10, INSIDE poll 4. A poll-scoped counter would
         // still be at 4 and silent.
+        //
+        // 日本語
+        // 各ポーリング: ポーリング開始時のスキャン + Gone フォロワーごとの更新 1 回（ここでは 2 回）= 3 スキャン。
+        // gone ループが再び回るよう毎ポーリング新しいバインドタスクを用意する。4 ポーリング後には連続回数は 12 で、
+        // 行はスキャン 10、つまりポーリング 4 の「途中」で出た。ポーリング単位のカウンターならまだ 4 で、何も出ない。
         for (let i = 0; i < 4; i++) {
           writeInboundTasks([
             makeInboundTaskRecord({
@@ -19250,6 +20540,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Poll 1 lists the binding; after the Gone the scan degrades to an empty
       // partial, so the fallback defers instead of going public, and every
       // later poll re-enters the absence gate with no delivery left to read.
+      //
+      // 日本語
+      // ポーリング 1 はバインディングを一覧に出す。Gone の後スキャンは空の部分応答に劣化するので、フォールバックは公開に進まず遅延し、
+      // 以降のポーリングは読むべき配信が残っていないまま不在ゲートに再び入る。
       boundSessions.listPrBindings
         .mockResolvedValueOnce({ bindings: [makeBinding()], partial: false })
         .mockResolvedValue({ bindings: [], partial: true });
@@ -19262,6 +20556,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         await pollOnce();
         // Jump the deferral counter to the horizon instead of polling 240
         // times; the persisted record is the adapter's own state.
+        //
+        // 日本語
+        // 240 回ポーリングする代わりに遅延カウンターを期限まで飛ばす。永続化されたレコードはアダプター自身の状態。
         const tasks = readInboundTasks() as Array<Record<string, unknown>>;
         expect(tasks).toHaveLength(1);
         tasks[0]!['deferCount'] = 239;
@@ -19280,12 +20577,19 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Not just the terminal row: the re-entered deferral rows are written
       // from a record whose delivery was cleared a poll earlier, so a
       // one-transition memory would leave every one of them unnamed.
+      //
+      // 日本語
+      // 終端行だけではない: 再投入された遅延行は、1 ポーリング前に配信がクリアされたレコードから書かれるので、
+      // 1 遷移分しか記憶しない方式ではそれらすべてが名無しになる。
       expect(rows.length).toBeGreaterThanOrEqual(4);
       expect(rows.every((row) => row['sessionId'] === 'bound-session')).toBe(
         true,
       );
       // Attribution only — the delivery must NOT be restored, or the event
       // would re-enter bound delivery and change routing.
+      //
+      // 日本語
+      // 帰属（attribution）だけ — 配信を復元してはならない。復元するとイベントがバインド配信に再び入り、ルーティングが変わる。
       expect(existsSync(inboundTaskPath())).toBe(false);
     });
 
@@ -19296,6 +20600,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // the target. The store's lostSessionId persistence never touches that
       // object, so without the in-memory attribution the terminal row and
       // the dead-letter record would name no session at all.
+      //
+      // 日本語
+      // deferCount は MAX_BOUND_DEFERRALS（240）の 1 つ手前: 次の gone 遅延は「この実行中に」期限に達し、
+      // メモリ上のタスクはまだターゲットを持っている。ストアの lostSessionId の永続化はそのオブジェクトに触れないので、
+      // メモリ上での帰属が無いと、終端行とデッドレターのレコードはどのセッションも記さない。
       writeInboundTasks([
         makeInboundTaskRecord({
           state: 'running',
@@ -19357,11 +20666,20 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // detail, so attaching health to that detail would lose exactly this
       // case: no notification fetch happened at all, yet the degraded row
       // is written.
+      //
+      // 日本語
+      // コールドスタートゲートは、コメントレーンがポーリング詳細を設定する「前に」 return するので、健全性情報をその詳細に付けると
+      // まさにこのケースを失う: 通知の取得は全く行われていないが、劣化行は書かれる。
       expect(mockOctokit.paginate).not.toHaveBeenCalled();
       // An empty partial must not also produce a `bindings_partial` row: that
       // row's diagnosis is a multi-page scan, which cannot cause a cold-start
       // stall. `partialSnapshotStreak` advances for empty partials too, so the
       // `map.size > 0` guard is the only thing keeping the two apart.
+      //
+      // 日本語
+      // 空の部分応答で `bindings_partial` 行も出してはならない: その行の診断は複数ページのスキャンであり、
+      // コールドスタートの停滞の原因にはなり得ない。`partialSnapshotStreak` は空の部分応答でも進むので、
+      // 2 つを区別しているのは `map.size > 0` のガードだけ。
       expect(degradedRows('bindings_partial')).toHaveLength(0);
     });
 
@@ -19382,6 +20700,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Gate rows at 1/10/20 (throttled, streak < 30), then the escape row at
       // 30 when the lane opens. Both share the reason: they are the same
       // stall, before and after the bounded horizon.
+      //
+      // 日本語
+      // ゲート行は 1/10/20 で出て（間引き、streak < 30）、レーンが開く 30 で脱出行が出る。両者は同じ理由を共有する:
+      // 有限の期限の前後の、同じ停滞だから。
       expect(
         degradedRows('bindings_cold_empty').map(
           (row) => (row['detail'] as { streak: number }).streak,
@@ -19392,10 +20714,16 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // (10, 20) as well. Without the `map.size > 0` guard this stall would
       // emit two contradictory health rows per window — a multi-page-scan
       // diagnosis for a stall a page cap cannot cause.
+      //
+      // 日本語
+      // 30 回の空の部分応答は `bindings_partial` の間引き区間（10、20）もまたぐ。`map.size > 0` のガードが無いと、
+      // この停滞は区間ごとに矛盾する健全性行を 2 つ出す — ページ上限が原因になり得ない停滞に対する複数ページスキャンの診断。
       expect(degradedRows('bindings_partial')).toHaveLength(0);
     });
   });
 
+  // 【補足】アクティブ監視ゲート（requireBoundWatch）: PR を実際に監視しているセッションにだけ配信する設定の検証。
+  // fix ロールや種別なしのセッションはゲートから免除される。
   describe('active-watch gate (requireBoundWatch)', () => {
     const verifyBinding = (
       sessionId: string,
@@ -19468,6 +20796,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // fix is never gated, even with watching: false; the newer verify
       // without a watch must not win.
+      //
+      // 日本語
+      // fix は watching: false でも決してゲートされない。監視の無い新しい verify が勝ってはならない。
       expect(boundSessions.deliverPrompt).toHaveBeenCalledWith(
         'older-fix',
         expect.any(String),
@@ -19607,6 +20938,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Establish a complete snapshot first: the cold-start gate keeps the
       // whole comment lane closed until one lands. Empty notifications
       // consume exactly one paginate slot (no comment fetch follows).
+      //
+      // 日本語
+      // まず完全なスナップショットを確立する: コールドスタートゲートは、それが届くまでコメントレーン全体を閉じておく。
+      // 空の通知は paginate の枠をちょうど 1 つ消費する（コメント取得は続かない）。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [verifyBinding('watchless-verify', true)],
         partial: false,
@@ -19615,6 +20950,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await pollOnce();
 
       // Now a partial answer whose listed follower lost its watch.
+      // 次は、一覧に出たフォロワーが監視を失った部分応答。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [verifyBinding('watchless-verify', false)],
         partial: true,
@@ -19629,6 +20965,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
       // An unscanned follower might be eligible: the event defers as
       // backpressure instead of being consumed on incomplete evidence.
+      //
+      // 日本語
+      // スキャンされていないフォロワーが対象になり得る: イベントは不完全な証拠で消費されず、バックプレッシャーとして遅延する。
       expect(existsSync(inboundTaskPath())).toBe(true);
       expect(
         readChannelEvents().some(
@@ -19708,6 +21047,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // follower, so the reason is bound_watch_required even in role-aware
       // mode — not no_role_matched, which would point at templates that
       // matched fine.
+      //
+      // 日本語
+      // ジャーナルは「実際の」フィルタを記す: ゲートが全フォロワーを除外したので、ロール対応モードでも理由は bound_watch_required —
+      // 正常に一致したテンプレートを指してしまう no_role_matched ではない。
       expect(
         readChannelEvents().filter(
           (event) => event['reason'] === 'bound_watch_required',
@@ -19756,6 +21099,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // and the binding's existence retires the event instead of opening
       // the public path. Positively: the task is consumed (not parked as
       // backpressure) and the terminal row names the retire reason.
+      //
+      // 日本語
+      // 残っている唯一のフォロワーは監視対象外: 2 回目の試行は無く、バインディングが存在するので公開経路を開かずにイベントを引退させる。
+      // 積極的に確認する: タスクは（バックプレッシャーとして保留されず）消費され、終端行が引退理由を記す。
       expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
       expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
       expect(channel.inboundEnvelopes).toHaveLength(0);
@@ -19790,6 +21137,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       expect(existsSync(inboundTaskPath())).toBe(true);
       // The watch stopped between the deferral and the retry.
+      // 遅延とリトライの間に監視が停止した。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [verifyBinding('watching-verify', false)],
         partial: false,
@@ -19809,6 +21157,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // followers left) must keep the legacy frozen-target contract, not
       // retire as bound_no_candidate. Only a gate-excluded target (raw
       // followers still present, none eligible) retires.
+      //
+      // 日本語
+      // ゲートは fix/種別なしのセッションを免除する: 「削除された」バインディング（生のフォロワーが残っていない）は
+      // レガシーの凍結ターゲット契約を保たなければならず、bound_no_candidate として引退してはならない。
+      // 引退するのはゲートに除外されたターゲット（生のフォロワーはまだいるが、対象となるものがいない）だけ。
       await initChannel(
         { deliverToBoundSessions: true, requireBoundWatch: true },
         { boundSessions },
@@ -19840,6 +21193,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       expect(existsSync(inboundTaskPath())).toBe(true);
       // The binding is REMOVED before the retry (empty complete snapshot).
+      // リトライの前にバインディングが削除される（空の完全スナップショット）。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: false,
@@ -19850,6 +21204,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // The retry delivers to the frozen fix session, exactly as with the
       // gate off — no bound_no_candidate retirement.
+      //
+      // 日本語
+      // リトライは、ゲートがオフの場合とまったく同じく凍結した fix セッションへ配信する — bound_no_candidate の引退は無い。
       expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(2);
       expect(boundSessions.deliverPrompt.mock.calls[1]![0]).toBe('fix-session');
       expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
@@ -19881,6 +21238,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(existsSync(inboundTaskPath())).toBe(true);
       // The watch stopped between the deferral and the retry: the frozen
       // role-aware target must revalidate through the gate, not deliver.
+      //
+      // 日本語
+      // 遅延とリトライの間に監視が停止した: 凍結したロール対応ターゲットは配信せず、ゲートを通して再検証しなければならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [verifyBinding('watching-verify', false)],
         partial: false,
@@ -19902,6 +21262,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       );
       // Trusted complete snapshot, then a partial one defers the comment
       // as an untargeted backpressure claim.
+      //
+      // 日本語
+      // 信頼できる完全なスナップショットの後、部分応答がコメントをターゲットなしのバックプレッシャー確保として遅延させる。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [verifyBinding('watchless-verify', true)],
         partial: false,
@@ -19920,6 +21283,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // A complete snapshot now confirms every follower is ineligible:
       // recovery's legacy re-resolve retires instead of deferring forever.
+      //
+      // 日本語
+      // 完全なスナップショットが全フォロワーが対象外だと確認する: 回復処理のレガシーな再解決は永遠に遅延させず、引退させる。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [verifyBinding('watchless-verify', false)],
         partial: false,
@@ -19940,6 +21306,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         { boundSessions },
       );
       // A complete scan stamps the session watching:false.
+      // 完全なスキャンがセッションに watching:false を付ける。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [verifyBinding('watchless-verify', false)],
         partial: false,
@@ -19952,6 +21319,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // watching:false — that would ban the session for the partial's life
       // even after it installs a watch. The flag is dropped, so the gate
       // fails open and the retained session still receives the event.
+      //
+      // 日本語
+      // セッションのサイドカーが読めなくなる: 以降のスキャンはすべて部分的で、それを省く。保持された行に古い watching:false を
+      // 残してはならない — そうすると、監視を設定した後も部分応答が続く間そのセッションを締め出してしまう。
+      // フラグは捨てられるので、ゲートは開く側に失敗し（fail open）、保持されたセッションは依然イベントを受け取る。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: true,
@@ -19975,6 +21347,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // The review role must be gated exactly like verify: narrowing the
       // predicate to verify-only would let /review sessions keep receiving
       // everything. The stderr line is D7's operator trace.
+      //
+      // 日本語
+      // review ロールも verify とまったく同じくゲートされなければならない: 判定式を verify 専用に狭めると、
+      // /review セッションはすべてを受け取り続けてしまう。stderr の行は D7 の運用者向けトレース。
       const stderr = vi
         .spyOn(process.stderr, 'write')
         .mockImplementation(() => true);
@@ -20027,6 +21403,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // Two verify followers: the newer one lost its watch, the older one
       // still watches. Picking the group winner first and gating afterwards
       // would drop the event instead of delivering to the older follower.
+      //
+      // 日本語
+      // verify のフォロワーが 2 つ: 新しい方は監視を失い、古い方はまだ監視している。先にグループの勝者を選んでからゲートすると、
+      // 古いフォロワーへ配信せずにイベントを落としてしまう。
       await initChannel(
         {
           deliverToBoundSessions: true,
@@ -20057,6 +21437,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     it('scopes watching per PR for a session bound to two PRs', async () => {
       // One session, two bindings: watch on PR 43 only. Deriving watching
       // once per session would gate (or admit) both PRs together.
+      //
+      // 日本語
+      // 1 つのセッションに 2 つのバインディング: 監視は PR 43 だけ。watching をセッション単位で 1 回だけ導出すると、
+      // 両 PR をまとめてゲート（または受け入れ）してしまう。
       await initChannel(
         { deliverToBoundSessions: true, requireBoundWatch: true },
         { boundSessions },
@@ -20121,12 +21505,19 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // watch-ineligible follower. A complete snapshot could list an
       // eligible follower in the unscanned workspace, so the event must
       // defer as backpressure, not retire on incomplete evidence.
+      //
+      // 日本語
+      // R1-3: 追い出し後の更新は部分的で、保持が監視対象外のフォロワーを残す。完全なスナップショットならスキャンされていない
+      // ワークスペースの対象フォロワーを一覧に出せるかもしれないので、イベントは不完全な証拠で引退せず、バックプレッシャーとして遅延しなければならない。
       await initChannel(
         { deliverToBoundSessions: true, requireBoundWatch: true },
         { boundSessions },
       );
       // The FIRST snapshot is complete (fix-session wins, exempt from the
       // gate); every refresh after the eviction answers partial.
+      //
+      // 日本語
+      // 「最初の」スナップショットは完全（fix セッションが勝ち、ゲートから免除）。追い出し後の更新はすべて部分応答を返す。
       boundSessions.listPrBindings
         .mockResolvedValueOnce({
           bindings: [
@@ -20164,6 +21555,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       await pollOnce();
 
       // The delivery was attempted against the frozen fix target...
+      // 配信は凍結した fix ターゲットに対して試行された…
       expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
       expect(boundSessions.deliverPrompt.mock.calls[0]![0]).toBe('fix-session');
       expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
@@ -20174,6 +21566,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       ).toBe(false);
       // ...and the partial post-eviction refresh retains the event as
       // backpressure instead of retiring it on incomplete evidence.
+      //
+      // 日本語
+      // …そして追い出し後の部分的な更新は、不完全な証拠で引退させずにイベントをバックプレッシャーとして保持する。
       expect(existsSync(inboundTaskPath())).toBe(true);
     });
 
@@ -20181,6 +21576,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // R1-4: the filtered map is empty although the sidecars ARE readable.
       // The cold-empty deferral must not stall the lane or journal a false
       // bindings_cold_empty degradation.
+      //
+      // 日本語
+      // R1-4: サイドカーは読めるのにフィルタ後のマップが空。コールド空の遅延でレーンを止めたり、
+      // 誤った bindings_cold_empty の劣化をジャーナルに記録してはならない。
       await initChannel(
         { deliverToBoundSessions: true, requireBoundWatch: true },
         { boundSessions },
@@ -20197,6 +21596,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       // The notification lane ran (the comment was fetched) instead of
       // returning before every notification.
+      //
+      // 日本語
+      // 通知レーンは、全通知の前に return せずに実行された（コメントが取得された）。
       expect(mockOctokit.paginate).toHaveBeenCalledTimes(2);
       expect(
         readChannelEvents().some(
@@ -20205,12 +21607,18 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       ).toBe(false);
       // The gated event itself still retires privately on the partial
       // snapshot's own terms (no public reply).
+      //
+      // 日本語
+      // ゲートされたイベント自体は、部分スナップショット自身の条件で非公開に引退する（公開返信なし）。
       expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
     });
 
     it('a failed refresh defers the gated event instead of retiring it', async () => {
       // boundRefreshFailed must keep the retire branch closed: a transient
       // read failure is not evidence that no eligible follower exists.
+      //
+      // 日本語
+      // boundRefreshFailed は引退分岐を閉じたままにしなければならない: 一時的な読み取り失敗は、対象フォロワーが存在しない証拠ではない。
       await initChannel(
         { deliverToBoundSessions: true, requireBoundWatch: true },
         { boundSessions },
@@ -20244,12 +21652,19 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // refresh-failure branch: a raw row from an earlier scan says nothing
       // about THIS failing lookup, so the failure accounting and the
       // bindings_unreachable row must still run.
+      //
+      // 日本語
+      // ゲートの「生の存在」による抑制は、更新失敗の分岐では適用してはならない: 以前のスキャンの生の行は、
+      // 「この」失敗した検索については何も語らないので、失敗の計上と bindings_unreachable 行は依然実行されなければならない。
       await initChannel(
         { deliverToBoundSessions: true, requireBoundWatch: true },
         { boundSessions },
       );
       // Only ever a partial snapshot listing a watch-less verify: the map is
       // empty (gated) and no complete snapshot has trusted it.
+      //
+      // 日本語
+      // 監視の無い verify を一覧に出す部分スナップショットしか来ない: マップは空（ゲート済み）で、それを信頼させる完全なスナップショットも無い。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [verifyBinding('watchless-verify', false)],
         partial: true,
@@ -20273,6 +21688,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // them): a partial listing only a channel binding is still a cold empty
       // answer, so the bounded escape advances and journals bindings_cold_empty.
       // Counting channel rows would suppress the escape and wedge the lane.
+      //
+      // 日本語
+      // hasRawBoundPrs はチャネル所有の行を無視しなければならない（ルーティングマップはそれらを飛ばす）: チャネルのバインディングだけを
+      // 一覧に出す部分応答は依然としてコールド空の応答なので、有限の脱出口は進み、bindings_cold_empty を記録する。
+      // チャネルの行を数えると脱出口が抑制され、レーンが詰まる。
       await initChannel(
         { deliverToBoundSessions: true, requireBoundWatch: true },
         { boundSessions },
@@ -20298,6 +21718,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       // though a watch-less verify is present. With only a verify template,
       // no role matches: the retire reason is no_role_matched, not
       // bound_watch_required. Collapsing every→some would misname it.
+      //
+      // 日本語
+      // 免除された fix フォロワーがいるということは、監視の無い verify がいても、ゲートは全員を除外したわけではない。
+      // verify テンプレートしか無いのでどのロールも一致せず、引退理由は bound_watch_required ではなく no_role_matched。
+      // every を some にまとめると誤った名前になる。
       await initChannel(
         {
           deliverToBoundSessions: true,
@@ -20347,6 +21772,8 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     });
   });
 
+  // 【補足】PR 監視パスと PR コメント監視: バインドされた PR の新しいコメントを直接取得して配信する機能
+  // （同じアカウントのコメントは GitHub の通知に出ないため、その穴を埋める）。
   describe('PR watch pass and PR comment watch', () => {
     beforeEach(() => {
       mockOctokit.rest.checks.listForRef.mockReset();
@@ -20370,6 +21797,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
     // The conditional-request group needs bound delivery for the transport
     // wiring, and comment watching off so no list call consumes a queued mock.
+    //
+    // 日本語
+    // 条件付きリクエストのグループは、トランスポートの配線のためにバインド配信を必要とし、
+    // 一覧取得呼び出しがキューされたモックを消費しないようコメント監視はオフにする。
     const watchConfig = {
       deliverToBoundSessions: true,
       prCommentWatch: false,
@@ -20474,12 +21905,16 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // Same account the channel authenticates as: the watch closes the
         // same-account gap; other-account comments go to the notification
         // lanes.
+        //
+        // 日本語
+        // チャネルが認証しているのと同じアカウント: 監視は同一アカウントの穴を埋める。他アカウントのコメントは通知レーンへ行く。
+        // 【補足】GitHub は自分自身の操作では通知を出さないため、同一アカウントのコメントは通知経由では拾えない。
         user: { login: 'test-bot' },
         ...overrides,
       };
     }
 
-    /** A due comment-watch pass: a seeded cursor and one new comment. */
+    /** A due comment-watch pass: a seeded cursor and one new comment. （期限が来たコメント監視パス: 初期化済みのカーソルと新しいコメント 1 件） */
     async function armCommentWatch(): Promise<void> {
       await initChannel(commentConfig, { boundSessions });
       boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
@@ -20497,7 +21932,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       mockOctokit.rest.pulls.listReviewComments.mockResolvedValue([]);
     }
 
-    /** Connect without initChannel's mock clearing, to capture connect logs. */
+    /** Connect without initChannel's mock clearing, to capture connect logs. （connect のログを捕捉するため、initChannel のモッククリアを経ずに接続する） */
     async function connectCaptureStderr(
       config: Record<string, unknown>,
     ): Promise<string> {
@@ -20515,6 +21950,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         await channel.connect();
       } finally {
         // Capture before restoring: mockRestore resets the recorded calls.
+        // restore の前に捕捉する: mockRestore は記録された呼び出しをリセットするため。
         text = stderr.mock.calls.map((call) => String(call[0])).join('');
         stderr.mockRestore();
       }
@@ -20524,6 +21960,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     it('runs the pass with no prWatchEvents and comment watching on', async () => {
       // The state subscription no longer gates the pass: the comment watch
       // is default-on and independent of it.
+      //
+      // 日本語
+      // 状態の購読はもうパスをゲートしない: コメント監視は既定でオンで、それとは独立している。
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
       seedWatchState({
@@ -20542,11 +21981,16 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】API の残量（rate limit budget）を見て、予約量を下回ったら監視パスを譲る仕組みの検証。
     describe('watch budget awareness', () => {
       it('records the remaining budget from a successful response', async () => {
         await initChannel(commentConfig, { boundSessions });
         // The hook must be registered on the 'request' name: a typo would
         // build a registry nothing dispatches to, silently disabling the gate.
+        //
+        // 日本語
+        // フックは 'request' という名前で登録されなければならない: 綴りを間違えると誰もディスパッチしないレジストリができ、
+        // ゲートが黙って無効になる。
         expect(mockOctokit.__requestHookName).toBe('request');
         await feedBudget(4321, Math.floor(Date.now() / 1000) + 3600);
         expect(
@@ -20558,6 +22002,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       it('skips the pass when remaining equals the reserve (boundary)', async () => {
         // `<=` not `<`: a real GitHub count steps down by one, so landing
         // exactly on the reserve is common and must still yield.
+        //
+        // 日本語
+        // `<` ではなく `<=`: 実際の GitHub の残量は 1 ずつ減るので、ちょうど予約量に着地することはよくあり、その場合も譲らなければならない。
         await armCommentWatch();
         await feedBudget(200, Math.floor(Date.now() / 1000) + 3600);
         await pollOnce();
@@ -20580,6 +22027,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       it('runs the pass above the reserve', async () => {
         // The passing control: a healthy budget must not skip the comment
         // watch, which is now the only lane the gate protects.
+        //
+        // 日本語
+        // 成功側の対照: 健全な予算ではコメント監視をスキップしてはならない。今やゲートが守る唯一のレーンなので。
         await armCommentWatch();
         await feedBudget(4000, Math.floor(Date.now() / 1000) + 3600);
         await pollOnce();
@@ -20628,12 +22078,15 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
 
         // A second healthy poll must not journal the recovery edge again.
+        // 2 回目の健全なポーリングで回復の境目（recovery edge）を再度ジャーナルに記録してはならない。
         mockNotificationsOnce([]);
         await pollOnce();
         expect(degradedRows('watch_budget_recovered')).toHaveLength(1);
       });
     });
 
+    // 【補足】条件付きリクエスト（ETag / If-None-Match と 304 Not Modified）による API 消費削減の検証。
+    // 本物の Octokit とトランスポートを使い、実際に送られたヘッダーやキャッシュの上限・追い出しを確認する。
     describe('conditional requests', () => {
       afterEach(() => {
         vi.unstubAllGlobals();
@@ -20641,7 +22094,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       const prUrl = 'https://api.github.com/repos/owner/repo/pulls/42';
 
-      /** The production transport, bound to the live adapter instance. */
+      /** The production transport, bound to the live adapter instance. （本番のトランスポート。生きているアダプターインスタンスに束縛したもの） */
       function adapterFetch(): typeof fetch {
         return (channel as unknown as { conditionalFetch: typeof fetch })
           .conditionalFetch;
@@ -20656,6 +22109,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       /**
        * Replace only the HTTP transport. Every assertion here is about what
        * actually went on the wire, so a stubbed paginate cannot satisfy it.
+       *
+       * 日本語
+       * HTTP トランスポートだけを置き換える。ここでのアサーションはすべて実際に送受信（on the wire）された内容についてなので、
+       * スタブした paginate では満たせない。
        */
       function installTransport(reply: (url: URL) => WireReply) {
         const calls: Array<{ url: string; ifNoneMatch: string | null }> = [];
@@ -20683,7 +22140,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         return calls;
       }
 
-      /** 200 once per URL, then 304 — the quiet-PR steady state. */
+      /** 200 once per URL, then 304 — the quiet-PR steady state. （URL ごとに最初の 1 回は 200、以降は 304 — 静かな PR の定常状態） */
       function installRevalidatingTransport(body: unknown) {
         const seen = new Set<string>();
         return installTransport((url) => {
@@ -20700,6 +22157,12 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
        * omits Link on a 304 (measured against the live API: the same URL's
        * 200 carried next+last, the 304 carried neither), so the fixture omits
        * it too — that omission is the attack this group defends against.
+       *
+       * 日本語
+       * 再読み込みのたびに 304 を返す、ページ分割された通知一覧。GitHub は 304 では Link ヘッダーを省く（実 API で測定済み:
+       * 同じ URL の 200 には next+last があり、304 にはどちらも無かった）ので、フィクスチャも省く —
+       * その省略こそが、このグループが防ごうとしている攻撃（不具合の引き金）である。
+       * 【補足】304 Not Modified は ETag 等の条件付きリクエストで「変更なし」を意味する。
        */
       function installPagedNotifications(pages: number) {
         const seen = new Set<string>();
@@ -20727,7 +22190,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         });
       }
 
-      /** Real Octokit + real pagination plugin over the production transport. */
+      /** Real Octokit + real pagination plugin over the production transport. （本物の Octokit + 本物のページネーションプラグインを、本番のトランスポート上で使う） */
       async function realClient(log?: { error: (message: unknown) => void }) {
         const { Octokit } =
           await vi.importActual<typeof import('@octokit/rest')>(
@@ -20739,6 +22202,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // @octokit/core binds console.error at module evaluation, so a
           // console-level spy installed after import can never see a plugin
           // log line. Anything asserting on logging must inject the logger.
+          //
+          // 日本語
+          // @octokit/core はモジュール評価時に console.error を束縛するので、import 後に設置した console レベルのスパイは
+          // プラグインのログ行を決して見られない。ログをアサートするものはすべてロガーを注入しなければならない。
           ...(log ? { log } : {}),
         });
       }
@@ -20752,7 +22219,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         );
       }
 
-      /** Feed the registered request hook, as a real response would. */
+      /** Feed the registered request hook, as a real response would. （登録されたリクエストフックに、本物のレスポンスと同じように値を流し込む） */
       async function feedHeaders(
         headers: Record<string, string>,
       ): Promise<void> {
@@ -20783,6 +22250,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(calls[1]!.ifNoneMatch).toBe('"v1"');
         // A 304 must surface as a normal success carrying the retained body,
         // never as a thrown RequestError githubApi would retry.
+        //
+        // 日本語
+        // 304 は、保持していた本文を持つ通常の成功として表に出なければならない。githubApi がリトライするような
+        // RequestError として投げてはならない。
         expect(second.status).toBe(200);
         expect(await second.json()).toEqual(await first.json());
       });
@@ -20792,6 +22263,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // builds its own client, so none of them would notice the wiring being
         // deleted: @octokit/request falls back to globalThis.fetch, requests
         // still succeed, and the feature ships inert with a green suite.
+        //
+        // 日本語
+        // ここの他のケースはすべてインスタンスから conditionalFetch を取り出して独自のクライアントを組み立てるので、
+        // どれも配線が削除されても気づかない: @octokit/request は globalThis.fetch にフォールバックし、リクエストは成功し続け、
+        // 機能は無効なまま緑のテストスイートで出荷されてしまう。
         const wired = new TestableGithubChannel(
           'test-github',
           makeConfig(watchConfig),
@@ -20804,6 +22280,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // passthrough, so rewiring to globalThis.fetch would keep this green
           // while no validator is ever sent. Deleting the wiring is only half
           // the failure mode; replacing it is the other half.
+          //
+          // 日本語
+          // 型ではなく同一性を固定する: `expect.any(Function)` は素通しの関数も許すので、globalThis.fetch へ配線し直しても
+          // 緑のまま、検証子（validator、ETag など）は一切送られない。配線の削除は失敗モードの半分にすぎず、置き換えが残りの半分。
           const options = mockOctokitConstructor.mock.calls.at(-1)![0] as {
             request: { fetch: unknown };
           };
@@ -20835,12 +22315,17 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The resource changed, so GitHub answers 200 despite the validator.
         // Serving the retained body here would freeze the watch on the old
         // head/state forever.
+        //
+        // 日本語
+        // リソースが変わったので、GitHub は検証子があっても 200 を返す。ここで保持した本文を返すと、
+        // 監視は古い head/state のまま永遠に凍結してしまう。
         version = 2;
         const second = await transport(prUrl, { method: 'GET' });
         expect(calls[1]!.ifNoneMatch).toBe('"v1"');
         expect(await titleOf(second)).toBe('v2');
 
         // The new validator replaced the old one rather than being ignored.
+        // 新しい検証子は無視されずに古いものを置き換えた。
         await transport(prUrl, { method: 'GET' });
         expect(calls[2]!.ifNoneMatch).toBe('"v2"');
       });
@@ -20859,11 +22344,16 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The pull-scoped comments path shares the watched PR's prefix, so it
         // is what the `$` anchor on the pulls pattern actually protects.
         // Without it, dropping that anchor survives the whole group.
+        //
+        // 日本語
+        // PR スコープのコメントパスは監視中の PR のプレフィックスを共有するので、pulls パターンの `$` アンカーが実際に守っているのはこれ。
+        // これが無いと、アンカーを外してもグループ全体が通ってしまう。
         const reviewComments =
           'https://api.github.com/repos/owner/repo/pulls/42/comments';
 
         await transport(prUrl, { method: 'GET' });
         // Same URL as the primed cache entry, but a write must not revalidate.
+        // 用意したキャッシュエントリと同じ URL だが、書き込み（write）では再検証してはならない。
         await transport(prUrl, { method: 'POST' });
         await transport(comments, { method: 'GET' });
         await transport(comments, { method: 'GET' });
@@ -20895,6 +22385,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(first.map((n) => n.id)).toEqual(['1', '2', '3']);
         // Dropping the cached Link stops this at ['1'] — silently, with no
         // error raised. The full page set is the only thing that notices.
+        //
+        // 日本語
+        // キャッシュした Link を落とすと、ここは ['1'] で止まる — エラーも出ずに黙って。それに気づけるのは全ページの集合だけ。
         expect(second.map((n) => n.id)).toEqual(['1', '2', '3']);
         expect(calls).toHaveLength(6);
         expect(calls.slice(3).every((c) => c.ifNoneMatch !== null)).toBe(true);
@@ -20907,6 +22400,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           if (url.pathname !== '/notifications') {
             // Out of scope, so the transport forwards it untouched and the
             // 304 reaches Octokit as a RequestError.
+            //
+            // 日本語
+            // 対象外なので、トランスポートは手を加えずに転送し、304 は RequestError として Octokit に届く。
             return { status: 304, headers: { etag: '"x"' } };
           }
           if (seen.has(url.href)) {
@@ -20930,12 +22426,20 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // plugin-request-log logs every RequestError at error level. Handling
         // the 304 above the transport would emit one line per 304
         // (~1,800/hour at the watch cap).
+        //
+        // 日本語
+        // plugin-request-log はすべての RequestError を error レベルでログに出す。トランスポートより上で 304 を処理すると、
+        // 304 ごとに 1 行出ることになる（監視上限で 1 時間あたり約 1,800 行）。
         expect(errors).toEqual([]);
 
         // Positive control: the injected logger really does receive
         // plugin-request-log output. Without this the assertion above could
         // be green merely because nothing is wired to the logger — which is
         // exactly how a console-level spy behaves here.
+        //
+        // 日本語
+        // 陽性対照: 注入したロガーは確かに plugin-request-log の出力を受け取る。これが無いと、上のアサーションは
+        // ロガーに何も配線されていないだけで緑になり得る — まさにここで console レベルのスパイがそうなるように。
         await expect(
           client.rest.issues.listComments({
             owner: 'owner',
@@ -20986,6 +22490,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(calls[1]!.ifNoneMatch).toBeNull();
         // The floor came from the previous connection's endpoint; a reconnect
         // must re-learn it rather than inherit it.
+        //
+        // 日本語
+        // 下限値は前の接続のエンドポイントから得たもの。再接続ではそれを引き継がず、学び直さなければならない。
         expect(pollIntervalMs()).toBe(10_000);
       });
 
@@ -21002,6 +22509,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         const newest = CONDITIONAL_CACHE_MAX_ENTRIES + 1;
 
         // One past the cap, read from the producer rather than restated here.
+        // 上限の 1 つ超え。ここで書き直さず、生成側から読む。
         for (let n = 1; n <= newest; n++) {
           await transport(pull(n), { method: 'GET' });
         }
@@ -21010,6 +22518,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
         // Control: the newest entry survived, so an all-unconditional result
         // above is eviction rather than a cache that never stored anything.
+        //
+        // 日本語
+        // 対照: 最新のエントリは残った。つまり上の「全部が無条件」という結果は、何も保存しないキャッシュではなく追い出しによるもの。
         await transport(pull(newest), { method: 'GET' });
         expect(calls.at(-1)!.ifNoneMatch).toBe('"v1"');
       });
@@ -21018,6 +22529,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         await initChannel(watchConfig, { boundSessions });
         // No validator means nothing to revalidate against: the response must
         // pass through untouched and must not occupy a cache slot.
+        //
+        // 日本語
+        // 検証子が無ければ再検証の対象が無い: レスポンスは手を加えずに通過し、キャッシュの枠を占有してはならない。
         const calls = installTransport(() => ({
           status: 200,
           body: makePrMeta({}),
@@ -21042,6 +22556,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // One shared string keeps the fixture cheap while the accounting still
         // sums per entry: enough maximum-size bodies to cross the byte budget
         // without approaching the entry cap.
+        //
+        // 日本語
+        // 共有の文字列 1 つでフィクスチャを軽く保ちつつ、計上はエントリごとに合算される: エントリ数の上限に近づかずに
+        // バイト予算を超えるだけの、最大サイズの本文を用意する。
         const filler = 'x'.repeat(256 * 1024 - 64);
         const needed =
           Math.ceil(CONDITIONAL_CACHE_MAX_TOTAL_BYTES / (256 * 1024)) + 1;
@@ -21060,10 +22578,14 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         }
 
         // The oldest was evicted by bytes, not by count.
+        // 最古のものは件数ではなくバイト数によって追い出された。
         await transport(pull(1), { method: 'GET' });
         expect(calls.at(-1)!.ifNoneMatch).toBeNull();
         // Control: the newest survived, and the running total stayed in step
         // with the map rather than drifting negative or over-counting.
+        //
+        // 日本語
+        // 対照: 最新のものは残り、合計値はマップと歩調を合わせたまま、マイナスに流れたり多く数えたりしなかった。
         await transport(pull(needed), { method: 'GET' });
         expect(calls.at(-1)!.ifNoneMatch).toBe('"v1"');
         expect(
@@ -21077,6 +22599,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // 100k characters but 300 KB of UTF-8: under the cap when measured in
         // code units, over it when measured in bytes. A PR title is
         // operator-controlled text, so multibyte is the realistic case.
+        //
+        // 日本語
+        // 10 万文字だが UTF-8 で 300 KB: コードユニットで測れば上限以下、バイトで測れば上限超え。
+        // PR タイトルは運用者が制御するテキストなので、マルチバイトが現実的なケース。
         const calls = installTransport(() => ({
           status: 200,
           body: { title: '中'.repeat(100_000) },
@@ -21110,6 +22636,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         const client = await realClient();
         // Reproduce production wiring: the budget hook sits above the
         // transport, so it must see the 304's own budget header.
+        //
+        // 日本語
+        // 本番の配線を再現する: 予算フックはトランスポートより上にあるので、304 自身の予算ヘッダーを見なければならない。
         const wrap = mockOctokit.__requestWrapper as Parameters<
           typeof client.hook.wrap
         >[1];
@@ -21165,6 +22694,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // above its 32-bit range to 1ms, so an unbounded floor would turn the
         // poll loop into a hot loop that burns the very quota this saves.
         // 2_147_484s is just past that range.
+        //
+        // 日本語
+        // このヘッダーはサーバーが制御するものであり、基底クラスが設定値の両端を制限しているのには理由がある:
+        // Node は 32 ビットの範囲を超えるタイムアウトを 1ms に切り詰めるので、上限の無い下限値はポーリングループをホットループに変え、
+        // 節約するはずのクォータそのものを燃やしてしまう。2_147_484 秒はその範囲をわずかに超える値。
         await feedHeaders({ 'x-poll-interval': '2147484' });
         expect(pollIntervalMs()).toBe(MAX_POLL_INTERVAL_MS);
       });
@@ -21173,10 +22707,12 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     it('delivers a comment privately during a partial binding scan', async () => {
       await initChannel({ deliverToBoundSessions: true }, { boundSessions });
       // Establish the routing map from a complete snapshot.
+      // 完全なスナップショットからルーティングマップを確立する。
       mockNotificationsOnce([]);
       await pollOnce();
 
       // The next scan is incomplete: the known binding must survive it.
+      // 次のスキャンは不完全: 既知のバインディングはそれを生き延びなければならない。
       boundSessions.listPrBindings.mockResolvedValue({
         bindings: [],
         partial: true,
@@ -21194,10 +22730,12 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
     it('hardens the watch state file and directory permissions', async () => {
       await initChannel(commentConfig, { boundSessions });
       // The first-observation baseline path writes the file.
+      // 初回観測のベースライン経路がファイルを書き込む。
       seedWatchState({ 'owner/repo#42': {} });
       routeCommentPaginate();
       await pollOnce();
       // Windows has no POSIX mode bits; stat reports 0o666.
+      // Windows には POSIX のモードビットが無く、stat は 0o666 を返す。
       if (process.platform !== 'win32') {
         expect(statSync(watchStatePath()).mode & 0o777).toBe(0o600);
         expect(statSync(dirname(watchStatePath())).mode & 0o777).toBe(0o700);
@@ -21255,6 +22793,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           ),
         ).toBe(true);
         // The comment watch baselines on its first observation of the PR.
+        // コメント監視は PR を最初に観測した時点でベースラインを取る。
         expect(
           readWatchState().entries['owner/repo#42']!['commentBaseline'],
         ).toBeDefined();
@@ -21338,6 +22877,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         ).toBe(true);
         const after = readWatchState();
         // The oldest six entries are evicted; the newest survives.
+        // 古い 6 エントリが追い出され、最新のものは残る。
         expect(Object.keys(after.entries)).toHaveLength(1024);
         expect(after.entries['owner/repo#1']).toBeUndefined();
         expect(after.entries['owner/repo#1030']).toBeDefined();
@@ -21346,6 +22886,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       }
     });
 
+    // 【補足】廃止された状態監視の後始末（state retirement）: 古い形式の状態やタスクを安全に引退させることの検証。
     describe('state retirement', () => {
       it('counts undelivered transitions once and preserves the comment cursors', async () => {
         seedWatchState({
@@ -21427,6 +22968,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           expect(entry[stripped], stripped).toBeUndefined();
         }
         // The sentinel makes the count a one-time line.
+        // 番兵（sentinel）により、件数の行は 1 回限りになる。
         const second = await connectCaptureStderr(commentConfig);
         expect(second).not.toContain('undelivered');
       });
@@ -21478,6 +23020,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The connect-time retirement is the normal path; this is its safety
         // net for the window where that retirement could not write the
         // dead-letter and kept the task.
+        //
+        // 日本語
+        // 接続時の引退が通常の経路。これは、その引退がデッドレターを書けずにタスクを残した隙間のための安全網。
         await initChannel(commentConfig, { boundSessions });
         const messageId = 'watch:ci_failure:42:sha-1:1';
         writeInboundTasks([
@@ -21522,6 +23067,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The dead-letter is the retire's only record; if the append fails the
         // task is kept and retried. It can never be replayed, so it must not
         // hold the shared notification cursor for the daemon's lifetime.
+        //
+        // 日本語
+        // デッドレターは引退の唯一の記録。追記に失敗するとタスクは残されてリトライされる。それは決して再実行できないので、
+        // デーモンの生存期間中ずっと共有の通知カーソルを保持してはならない。
         await initChannel(commentConfig, { boundSessions });
         const messageId = 'watch:ci_failure:42:sha-1:1';
         writeInboundTasks([
@@ -21552,6 +23101,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         ]);
         // Occupying the dead-letter path with a directory makes every append
         // fail with EISDIR, so the retirement keeps the task for a retry.
+        //
+        // 日本語
+        // デッドレターのパスをディレクトリで占有すると、すべての追記が EISDIR で失敗するので、引退処理はリトライのためにタスクを残す。
         mkdirSync(boundDeadLetterPath(), { recursive: true });
         routeCommentPaginate();
         await pollOnce();
@@ -21593,10 +23145,14 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         );
         // The comment lane must not refresh the title: that read is what the
         // retirement removed.
+        //
+        // 日本語
+        // コメントレーンはタイトルを更新してはならない: その読み取りこそ引退処理で取り除いたもの。
         expect(mockOctokit.rest.pulls.get).not.toHaveBeenCalled();
       });
     });
 
+    // 【補足】非推奨になった設定（prWatchEvents など）に対する警告の検証。
     describe('deprecated channel subscription surface', () => {
       it('warns exactly once for prWatchEvents and names sessionPrWatch', async () => {
         const text = await connectCaptureStderr({
@@ -21649,6 +23205,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // behind prWatchEvents inside it would issue pulls.get. With the
         // comment watch off the pass returns at its first guard and this
         // assertion cannot see one.
+        //
+        // 日本語
+        // コメント監視がパスを実行させるので、その中で prWatchEvents の背後に検出器を再導入すると pulls.get を発行してしまう。
+        // コメント監視がオフだとパスは最初のガードで return するので、このアサーションはそれを検出できない。
         seedWatchState({
           'owner/repo#42': {
             commentBaseline: '2026-07-01T00:00:00.000Z',
@@ -21665,6 +23225,8 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       });
     });
 
+    // 【補足】PR コメント監視の詳細: 作者の除外（自分の書いたコメントを自分に返さない）、猶予サイクル、カーソル保持、
+    // パス全体の予算、認証エラー時の中断などを検証する。
     describe('PR comment watch', () => {
       const commentWatchConfig = {
         deliverToBoundSessions: true,
@@ -21705,6 +23267,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           created_at: '2026-07-02T10:00:00.000Z',
           // Same account the channel authenticates as: the watch closes the
           // same-account gap; other-account comments go to the notification lanes.
+          //
+          // 日本語
+          // チャネルが認証しているのと同じアカウント: 監視は同一アカウントの穴を埋める。他アカウントのコメントは通知レーンへ行く。
           user: { login: 'test-bot' },
           ...overrides,
         };
@@ -21759,6 +23324,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // First pass: the exclusion rests on this pass's snapshot, so the
         // comment earns one grace cycle — no delivery, no skip row, and the
         // cursor holds BEFORE the comment so the next pass re-lists it.
+        //
+        // 日本語
+        // 1 回目のパス: 除外はこのパスのスナップショットに基づくので、コメントには 1 サイクルの猶予（grace）が与えられる —
+        // 配信もスキップ行も無く、カーソルはコメントの「前」に留まるので、次のパスが再リストする。
         expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
         expect(mockOctokit.rest.issues.createComment).not.toHaveBeenCalled();
         expect(readChannelEvents()).toHaveLength(0);
@@ -21767,6 +23336,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         );
         // Second pass, still watch-ineligible: the grace is spent, the skip
         // row names the gate, and the cursor advances past the comment.
+        //
+        // 日本語
+        // 2 回目のパスでも監視対象外: 猶予は使い切られ、スキップ行がゲートを記し、カーソルはコメントを越えて進む。
         (
           channel as unknown as {
             prWatchState: {
@@ -21790,6 +23362,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // ever make it deliverable, so the grace would be futile and would
         // suppress its only journal row. Skip it immediately as
         // comment_watch_no_target and advance the cursor.
+        //
+        // 日本語
+        // 唯一のフォロワーがそのコメント自体の作者: どんな監視を設定しても配信可能にはならないので、猶予は無意味で、
+        // 唯一のジャーナル行を抑制してしまう。すぐに comment_watch_no_target としてスキップし、カーソルを進める。
         await initChannel(
           { ...commentWatchConfig, requireBoundWatch: true },
           { boundSessions },
@@ -21826,6 +23402,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         );
         expect(rows).toHaveLength(1);
         // The cursor advanced past the comment on the first pass (no hold).
+        // カーソルは 1 回目のパスでコメントを越えて進んだ（保持なし）。
         expect(
           readWatchState().entries['owner/repo#42']!['commentSince'],
         ).not.toBe('2026-07-02T10:00:00.000Z');
@@ -21835,6 +23412,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The watch-install window: the snapshot says watching:false, the
         // comment arrives, and the NEXT snapshot shows the freshly installed
         // watch. The event the watch was installed to catch must survive.
+        //
+        // 日本語
+        // 監視設定の隙間: スナップショットは watching:false、コメントが届き、「次の」スナップショットで新たに設定された監視が見える。
+        // 監視がまさに捕まえるために設定されたイベントは生き残らなければならない。
         await initChannel(
           { ...commentWatchConfig, requireBoundWatch: true },
           { boundSessions },
@@ -21869,11 +23450,18 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // `since` filter would drop it once the cursor advanced past it (the
         // mock re-lists from the baseline, so delivery alone cannot witness
         // the hold).
+        //
+        // 日本語
+        // カーソルはコメントの「前」に留まらなければならない: 本番では、カーソルがコメントを越えて進むと GitHub の `since` フィルタが
+        // それを落としてしまう（モックはベースラインから再リストするので、配信だけでは保持を証明できない）。
         expect(readWatchState().entries['owner/repo#42']!['commentSince']).toBe(
           '2026-07-02T10:00:00.000Z',
         );
         // The watch installed between the snapshot and the comment surfaces
         // on the next pass; the held cursor re-lists the comment.
+        //
+        // 日本語
+        // スナップショットとコメントの間に設定された監視は次のパスで表に出て、保持されたカーソルがコメントを再リストする。
         (
           channel as unknown as {
             prWatchState: {
@@ -21909,6 +23497,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // !current can come from authorExclude, not the gate: the deferred
         // comment must still deliver to the frozen target. Retiring it
         // would lose a comment the gate never excluded.
+        //
+        // 日本語
+        // !current は、ゲートではなく authorExclude から来ることもある: 遅延したコメントは依然凍結ターゲットへ配信されなければならない。
+        // 引退させると、ゲートが一度も除外していないコメントを失う。
         await initChannel(
           { ...commentWatchConfig, requireBoundWatch: true },
           { boundSessions },
@@ -21945,6 +23537,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
         // Hold the queue full across every same-poll retry so the decisive
         // retry lands on the NEXT poll, after the snapshot flips.
+        //
+        // 日本語
+        // 同じポーリング内のリトライの間ずっとキューを満杯に保ち、決定的なリトライがスナップショット切り替わり後の「次の」ポーリングに来るようにする。
         let queueFull = true;
         boundSessions.deliverPrompt.mockImplementation(
           async (sessionId: string) => {
@@ -21962,6 +23557,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
         // Claimed for the frozen session (the newer follower is gated out),
         // deferred on queue-full with the author excluded.
+        //
+        // 日本語
+        // 凍結したセッション向けに確保され（新しいフォロワーはゲートで除外）、作者を除外した状態でキュー満杯により遅延する。
         expect(existsSync(inboundTaskPath())).toBe(true);
         expect(boundSessions.deliverPrompt).toHaveBeenCalled();
         for (const [id] of boundSessions.deliverPrompt.mock.calls) {
@@ -21971,6 +23569,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The author installs a watch and becomes the map's newest winner
         // before the retry: revalidation returns undefined via
         // authorExclude, which is NOT a gate exclusion.
+        //
+        // 日本語
+        // リトライの前に作者が監視を設定し、マップの最新の勝者になる: 再検証は authorExclude 経由で undefined を返すが、
+        // これはゲートによる除外では「ない」。
         boundSessions.listPrBindings.mockResolvedValue({
           bindings: [
             follower('author-session', true, '2026-07-03T00:00:00.000Z'),
@@ -22002,6 +23604,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The retire decision is about the FROZEN TARGET, not the follower
         // set: an exempt fix target must not retire just because some other
         // ineligible review/verify follower still lists the PR.
+        //
+        // 日本語
+        // 引退の判断はフォロワーの集合ではなく「凍結ターゲット」について行う: 免除された fix ターゲットは、他の対象外の
+        // review/verify フォロワーがまだ PR を一覧に出しているというだけで引退してはならない。
         await initChannel(
           { ...commentWatchConfig, requireBoundWatch: true },
           { boundSessions },
@@ -22058,6 +23664,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         await pollOnce();
 
         // Claimed for the exempt fix session (the newer verify is gated out).
+        // 免除された fix セッション向けに確保される（新しい verify はゲートで除外）。
         expect(existsSync(inboundTaskPath())).toBe(true);
         for (const [id] of boundSessions.deliverPrompt.mock.calls) {
           expect(id).toBe('frozen-fix');
@@ -22067,6 +23674,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // verify follower remains, so the map has no winner (!current). The
         // frozen fix target is exempt and its binding is gone — the gate did
         // not exclude it, so it must still receive the comment.
+        //
+        // 日本語
+        // リトライ前に fix のバインディングが削除される。監視の無い verify フォロワーだけが残るので、マップに勝者はいない（!current）。
+        // 凍結した fix ターゲットは免除されており、そのバインディングは消えた — ゲートが除外したのではないので、依然コメントを受け取らなければならない。
         boundSessions.listPrBindings.mockResolvedValue({
           bindings: [
             binding(
@@ -22202,6 +23813,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           | undefined;
         const originalRun = runner.runInboundTask.bind(channel);
         // Successful delivery can remove the task before pollOnce returns.
+        // 配信に成功すると、pollOnce が戻る前にタスクが削除されることがある。
         vi.spyOn(runner, 'runInboundTask').mockImplementation((task) => {
           taskBeforeDelivery = structuredClone(task);
           return originalRun(task);
@@ -22222,6 +23834,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         const prompt = boundSessions.deliverPrompt.mock.calls[0]![1];
         expect(prompt).toContain('@test-bot 的新评论：');
         // The shared builder caps the whole already-marked body too.
+        // 共有のビルダーは、既にマーク済みの本文全体にも上限を適用する。
         expect(prompt).toContain('[提示词已截断：省略了 99 个字符]');
         expect(prompt).not.toContain(
           '… [comment truncated: 1 more characters]',
@@ -22230,6 +23843,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
       it('renders the observed PR title in the comment prompt metadata', async () => {
         // The watch carries the last observed title so %title% is not empty.
+        // 監視は最後に観測したタイトルを持っているので、%title% は空にならない。
         await initChannel(commentWatchConfig, { boundSessions });
         boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
         seedWatchState({
@@ -22256,6 +23870,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // delivered by the notification lanes under the thread's reason/roles.
         // The watch must not consume it: recording the shared dedupe key after
         // reaching only a subset of roles would starve the other roles.
+        //
+        // 日本語
+        // 別アカウントによるコメントは GitHub の通知を生み、スレッドの理由/ロールのもとで通知レーンが配信する。
+        // 監視はそれを消費してはならない: 一部のロールにだけ届いた後で共有の重複排除キーを記録すると、他のロールが飢える（受け取れなくなる）。
         await initChannel(commentWatchConfig, { boundSessions });
         boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
         seedCommentBaseline();
@@ -22308,6 +23926,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         await pollOnce();
         expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
         // A held window re-lists the same comment; the dedupe key must skip it.
+        // 保持されたウィンドウは同じコメントを再リストする。重複排除キーがそれをスキップしなければならない。
         const ch = channel as unknown as {
           cursor: { dispatchedComments?: string[] };
           prWatchState: {
@@ -22332,6 +23951,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         mockOctokit.rest.pulls.listReviewComments.mockResolvedValue([]);
         await pollOnce();
         // Missing authorship evidence must not withhold the comment.
+        // 作者の証拠が欠けていても、コメントを差し止めてはならない。
         expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
       });
 
@@ -22343,6 +23963,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         seedCommentBaseline();
         routeCommentPaginate();
         // Same account as the channel, but authored by the bound session.
+        // チャネルと同じアカウントだが、バインドされたセッションが書いたもの。
         mockOctokit.rest.issues.listComments.mockResolvedValue([
           conversationComment({ user: { login: 'test-bot' } }),
         ]);
@@ -22351,6 +23972,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
         // No target is left to receive it and the notification lanes cannot see
         // a same-account comment, so the skip row is its only journal trace.
+        //
+        // 日本語
+        // 受け取るターゲットは残っておらず、通知レーンは同一アカウントのコメントを見られないので、スキップ行が唯一のジャーナルの痕跡。
         const rows = readChannelEvents().filter(
           (event) => event['reason'] === 'comment_watch_no_target',
         );
@@ -22369,6 +23993,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         await initChannel(commentWatchConfig, { boundSessions });
         // The bound session did NOT post ic:555 (another session did, under
         // the same GitHub login the channel authenticates as).
+        //
+        // 日本語
+        // バインドされたセッションは ic:555 を投稿して「いない」（別のセッションが、チャネルが認証しているのと同じ GitHub ログインで投稿した）。
         boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
         seedCommentBaseline();
         routeCommentPaginate();
@@ -22385,6 +24012,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // session authored the comment. Exclusion must be per-target — the
         // verify session still receives it. Mutating the filter to "any
         // excluded session drops all targets" reds this case.
+        //
+        // 日本語
+        // 中心となる fix/verify の構成: PR に 2 つのロールがバインドされ、fix セッションがコメントを書いた。除外はターゲットごとでなければならない —
+        // verify セッションは依然それを受け取る。フィルタを「除外されたセッションが 1 つでもあれば全ターゲットを落とす」に変えると、このケースは赤になる。
         await initChannel(
           {
             ...commentWatchConfig,
@@ -22434,6 +24065,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // receive the comment is in the unscanned workspace. Consuming the
         // comment (no-target retire + cursor advance) on incomplete evidence
         // would skip it past that session forever. Defer, keeping commentSince.
+        //
+        // 日本語
+        // R2-2: 部分スキャンでは作者しか見えない。コメントを受け取るべきセッションはスキャンされていないワークスペースにいる。
+        // 不完全な証拠でコメントを消費する（ターゲットなし引退 + カーソル前進）と、そのセッションから永久に取りこぼす。commentSince を保ったまま遅延させる。
         await initChannel(
           {
             ...commentWatchConfig,
@@ -22486,6 +24121,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // the comment and is NOT a primary target. When B is Gone the fallback
         // re-resolves over the followers; it must skip the author A, not deliver
         // the comment back to it.
+        //
+        // 日本語
+        // R2-3: 同じロール — B がルーティングの勝者（最新）、A がコメントの作者で主ターゲットでは「ない」。B が Gone になると、
+        // フォールバックはフォロワーを再解決する。作者 A を飛ばさなければならず、コメントを A に返して配信してはならない。
         await initChannel(
           {
             ...commentWatchConfig,
@@ -22545,6 +24184,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // reselection too, not only the Gone loop: a deferred task carries
         // delivery=B and authorExclude=[A]; A then becomes the newest same-role
         // session, and recovery must not retarget the comment to A.
+        //
+        // 日本語
+        // 作者の除外は Gone ループだけでなく、回復/再検証時の再選択も制約しなければならない: 遅延タスクは delivery=B と
+        // authorExclude=[A] を持つ。その後 A が同じロールの最新セッションになっても、回復処理はコメントを A に再ターゲットしてはならない。
         await initChannel(
           {
             ...commentWatchConfig,
@@ -22580,6 +24223,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
         boundSessions.deliverPrompt = vi.fn().mockResolvedValue(undefined);
         // The queue-full-deferred task as persisted: delivery=B, exclusion=[A].
+        // キュー満杯で遅延したタスクの永続化された姿: delivery=B、exclusion=[A]。
         writeInboundTasks([
           makeInboundTaskRecord({
             id: 'deferred-comment-task',
@@ -22608,6 +24252,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           }),
         ]);
         // A becomes the newest same-role session before recovery runs.
+        // 回復処理が走る前に、A が同じロールの最新セッションになる。
         boundSessions.listPrBindings.mockResolvedValue({
           bindings: [
             makeBinding({
@@ -22639,6 +24284,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The silent shapes matter most: a string is iterable and null is
         // defaulted away, so neither throws at the delivery loop — they just
         // exclude nobody and hand the comment back to its author.
+        //
+        // 日本語
+        // 最も重要なのは「黙って通る」形: 文字列は反復可能（iterable）で、null は既定値に置き換えられるので、どちらも配信ループで例外を投げない —
+        // 単に誰も除外せず、コメントを作者に返してしまう。
         ['a bare string', 'author-A'],
         ['null', null],
         ['a number', 42],
@@ -22688,6 +24337,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       it('names the offending record when the task store is rejected', async () => {
         // One bad record blocks every healthy task in the file, so the
         // rejection has to locate it for whoever repairs the store by hand.
+        //
+        // 日本語
+        // 不正なレコードが 1 つあるとファイル内の健全なタスクがすべて止まるので、拒否時には手でストアを修復する人のためにその場所を示さなければならない。
         await initChannel(commentWatchConfig, { boundSessions });
         boundSessions.deliverPrompt = vi.fn().mockResolvedValue(undefined);
         writeInboundTasks([
@@ -22714,6 +24366,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // Same exclusion contract without boundSessionActions: legacy mode
         // re-resolves the single winner, so once the author becomes the newest
         // binding the recovered task must retire instead of delivering to it.
+        //
+        // 日本語
+        // boundSessionActions なしでも同じ除外の契約: レガシーモードは単一の勝者を再解決するので、作者が最新のバインディングになったら、
+        // 回復したタスクは作者に配信せず引退しなければならない。
         await initChannel(commentWatchConfig, { boundSessions });
         const prEntry = {
           number: 42,
@@ -22755,6 +24411,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           }),
         ]);
         // The author is now the single legacy winner.
+        // 作者が今や単一のレガシー勝者。
         boundSessions.listPrBindings.mockResolvedValue({
           bindings: [
             makeBinding({
@@ -22786,6 +24443,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // A crash between the two claims leaves only the carrier, holding
         // fanout=[B,V] and authorExclude=[A]. Recovery rebuilds V's task; once A
         // becomes the newest verify session that sibling must still exclude A.
+        //
+        // 日本語
+        // 2 つの確保の間でクラッシュするとキャリアだけが残り、fanout=[B,V] と authorExclude=[A] を持つ。回復処理は V のタスクを再構築する。
+        // A が最新の verify セッションになっても、その兄弟は A を除外し続けなければならない。
         await initChannel(
           {
             ...commentWatchConfig,
@@ -22863,6 +24524,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           }),
         ]);
         // A becomes the newest verify session before recovery rebuilds V.
+        // 回復処理が V を再構築する前に、A が最新の verify セッションになる。
         boundSessions.listPrBindings.mockResolvedValue(bindingsWith(true));
         const recovery = channel as unknown as {
           recoverInboundTasks: () => Promise<void>;
@@ -22880,6 +24542,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The recommended senders:allowlist policy excludes the channel's own
         // login; the private comment watch must still deliver (sender gate
         // waived for this lane) rather than retire as preflight_rejected.
+        //
+        // 日本語
+        // 推奨の senders:allowlist ポリシーはチャネル自身のログインを除外する。非公開のコメント監視は
+        // preflight_rejected として引退せず、依然配信しなければならない（このレーンでは送信者ゲートを免除）。
         await initChannel(
           {
             ...commentWatchConfig,
@@ -22933,6 +24599,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // A run of same-second comments all posted by the bound session must not
         // occupy the per-pass batch slots and stall the cursor: a later comment
         // by another session still has to be delivered.
+        //
+        // 日本語
+        // すべてバインドされたセッションが投稿した同一秒のコメントの連続が、パスごとのバッチ枠を占有してカーソルを止めてはならない:
+        // 別のセッションによる後のコメントも依然配信されなければならない。
         await initChannel(commentWatchConfig, { boundSessions });
         const own = new Set<string>();
         const selfComments = Array.from({ length: 25 }, (_, i) => {
@@ -22993,6 +24663,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         await initChannel(commentWatchConfig, { boundSessions });
         boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
         // No seeded watch state: the first pass must baseline, not deliver.
+        // 監視状態を用意していない: 最初のパスは配信せずにベースラインを取らなければならない。
         routeCommentPaginate();
         mockOctokit.rest.issues.listComments.mockResolvedValue([
           conversationComment(),
@@ -23027,6 +24698,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // the narrower `comment` class and matches nothing, so it must not record
         // the shared dedupe key — that would make the mention lane skip the same
         // comment as a duplicate and lose a delivery that worked before.
+        //
+        // 日本語
+        // 理由専用のキーだけを持つロール対応アクション: 監視はより狭い `comment` 種別を解決して何にも一致しないので、
+        // 共有の重複排除キーを記録してはならない — 記録するとメンションレーンが同じコメントを重複としてスキップし、以前は動いていた配信を失う。
         await initChannel(
           {
             ...commentWatchConfig,
@@ -23068,6 +24743,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // dispatchEnvelope returns false before a durable claim when the
         // publication audit is unreadable; advancing commentSince here would
         // skip the comment past with no task and no re-delivery chance.
+        //
+        // 日本語
+        // 公開監査が読めないと、dispatchEnvelope は永続的な確保の前に false を返す。ここで commentSince を進めると、
+        // タスクも再配信の機会も無いままコメントを飛ばしてしまう。
         await initChannel(commentWatchConfig, { boundSessions });
         boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
         seedCommentBaseline();
@@ -23109,12 +24788,18 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         await pollOnce();
         // The fail-fast predicate throws on the first 429 (no sleep-retry), and
         // the shared error aborts the watch pass rather than being swallowed.
+        //
+        // 日本語
+        // 即時失敗（fail-fast）の判定は最初の 429 で例外を投げ（スリープしてリトライしない）、共有エラーは握りつぶされずに監視パスを中断する。
         expect(mockOctokit.rest.issues.listComments).toHaveBeenCalledTimes(1);
       });
 
       it('issues no pulls.get for a comment-only channel', async () => {
         // commentWatchConfig subscribes no state events, so the per-poll state
         // observation is skipped and the comment fetch is the only watch call.
+        //
+        // 日本語
+        // commentWatchConfig は状態イベントを購読しないので、ポーリングごとの状態観測は飛ばされ、コメント取得が唯一の監視呼び出しになる。
         await initChannel(commentWatchConfig, { boundSessions });
         boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
         seedCommentBaseline();
@@ -23152,6 +24837,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // second cursor resumes before its last processed comment so the tail
         // drains next pass instead of dropping. (A burst OVER the cap digests
         // instead — pinned by the comment-digest suite.)
+        //
+        // 日本語
+        // 配信可能なコメントがそれぞれ 15 件ある 2 つの PR（コメントごとのパス上限内なのでダイジェストなし）: パス全体の予算 20 により、
+        // 最初の PR は 15 件すべてを配信し、2 つ目は残りの 5 件で打ち切られる。2 つ目のカーソルは最後に処理したコメントの前から再開するので、
+        // 残りは捨てられずに次のパスで流れる。（上限を「超える」バーストはダイジェストになる — comment-digest のスイートで固定。）
         await initChannel(commentWatchConfig, { boundSessions });
         boundSessions.listPrBindings.mockResolvedValue({
           bindings: [
@@ -23244,6 +24934,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The state watch is gone, so a merged binding has nothing to
         // fetch; without draining on the binding's terminal state it
         // would be comment-fetched every interval forever.
+        //
+        // 日本語
+        // 状態監視は廃止されたので、マージ済みのバインディングには取得するものが無い。バインディングの終端状態で後始末しないと、
+        // 永遠に毎間隔コメント取得され続ける。
         await initChannel(commentWatchConfig, { boundSessions });
         boundSessions.listPrBindings.mockResolvedValue({
           bindings: [
@@ -23275,6 +24969,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // A 401 is not this PR's problem: issuing the same doomed request for
         // every other watched PR just burns the budget. The pass stops after
         // the first failure and the next poll retries the full set.
+        //
+        // 日本語
+        // 401 はこの PR の問題ではない: 監視中の他のすべての PR に対して同じ失敗確定のリクエストを出すのは予算の浪費。
+        // パスは最初の失敗で止まり、次のポーリングが全体をリトライする。
         await initChannel(commentWatchConfig, { boundSessions });
         const baseline = {
           commentBaseline: '2026-07-01T00:00:00.000Z',
@@ -23308,6 +25006,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         routeCommentPaginate();
         // paginate calls the mocked list without an argument object, so the
         // failing PR is selected by call order, not by params.
+        //
+        // 日本語
+        // paginate はモックした一覧関数を引数オブジェクトなしで呼ぶので、失敗させる PR はパラメータではなく呼び出し順で選ぶ。
         let listCalls = 0;
         mockOctokit.rest.issues.listComments.mockImplementation(async () => {
           listCalls += 1;
@@ -23330,6 +25031,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         }
         expect(text).toContain('PR watch pass aborted');
         // One attempt only: without the abort the second PR's list runs too.
+        // 試行は 1 回だけ: 中断が無いと 2 つ目の PR の一覧取得も走ってしまう。
         expect(mockOctokit.rest.issues.listComments).toHaveBeenCalledTimes(1);
       });
 
@@ -23337,6 +25039,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // The check runs at the spend site: a pass entered above the reserve
         // must yield as soon as a response brings the count down to it, and
         // the cursors observed so far still reach savePrWatchState.
+        //
+        // 日本語
+        // チェックは消費する場所で行われる: 予約量より上で始まったパスも、レスポンスで残量が予約量まで下がったらすぐに譲らなければならず、
+        // それまでに観測したカーソルは savePrWatchState に届く。
         await initChannel(commentWatchConfig, { boundSessions });
         const baseline = {
           commentBaseline: '2026-07-01T00:00:00.000Z',
@@ -23387,6 +25093,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // observes it. The entry still belongs to the snapshot: dropping it
         // would lose the comment cursor (a reopen re-baselines past the merged
         // window) and the title, which has no other writer.
+        //
+        // 日本語
+        // バインディングの更新は、このポーリングが観測する前に終端状態を記録することがある。エントリは依然スナップショットに属する:
+        // 落とすとコメントカーソル（再オープン時にマージ済みの期間を越えてベースラインを取り直す）とタイトル（他に書き手がいない）を失う。
         await initChannel(commentWatchConfig, { boundSessions });
         const seeded = {
           commentBaseline: '2026-07-01T00:00:00.000Z',
@@ -23421,6 +25131,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
         // A reopen reuses the key; the surviving cursor keeps comments from
         // the merged window eligible instead of re-baselining to "now".
+        //
+        // 日本語
+        // 再オープンでは同じキーを再利用する。残ったカーソルにより、マージ済み期間のコメントは「今」にベースラインを取り直されず、配信対象のまま残る。
         boundSessions.listPrBindings.mockResolvedValue({
           bindings: [
             makeBinding({
@@ -23452,6 +25165,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // cap, so no digest): a per-PR cap would claim 40 tasks in one poll; the
         // pass-wide budget claims 20 and leaves the second PR's cursor untouched
         // so its tail resumes next pass.
+        //
+        // 日本語
+        // 配信可能なコメントがそれぞれ 20 件ある、期限の来た 2 つの PR（コメントごとの上限内なのでダイジェストなし）: PR ごとの上限だと
+        // 1 回のポーリングで 40 タスクを確保してしまう。パス全体の予算は 20 を確保し、2 つ目の PR のカーソルには触れないので、
+        // その残りは次のパスで再開される。
         await initChannel(commentWatchConfig, { boundSessions });
         boundSessions.listPrBindings.mockResolvedValue({
           bindings: [
@@ -23510,6 +25228,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
       it('delivers a single long comment intact, not cut to the aggregate batch budget', async () => {
         // A watch delivery carries one comment; the aggregate lane's 400-char
         // per-comment budget would cut the actionable steps past the cut.
+        //
+        // 日本語
+        // 監視による配信はコメント 1 件を運ぶ。集約レーンのコメントごと 400 文字の予算だと、切れ目より後の実行手順が切り落とされてしまう。
         await initChannel(commentWatchConfig, { boundSessions });
         boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
         seedCommentBaseline();
@@ -23526,6 +25247,8 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           'FINAL-ACTIONABLE-STEP',
         );
       });
+      // 【補足】コメントダイジェスト: ダウンタイム（ハートビートの空白期間）やバックログの量が多いとき、コメントを 1 件ずつ配信せず
+      // 1 つのプロンプトにまとめる機能の検証。「アーム（arm）」はダイジェスト予約の状態フラグ、「境界（frontier）」は配信済み範囲の記録。
       describe('comment digest (startup backlog)', () => {
         const commentOnlyConfig = {
           deliverToBoundSessions: true,
@@ -23623,6 +25346,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           // initChannel's cursor has no lastPollAt: the upgrade poll must not
           // fabricate a gap.
+          //
+          // 日本語
+          // initChannel のカーソルには lastPollAt が無い: アップグレード後のポーリングで空白期間（gap）をでっち上げてはならない。
           seedCommentEntry();
           mockPull({});
           routeCommentPaginate();
@@ -23643,6 +25369,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           // 2h gap < 5 × 1h interval: no digest.
+          // 2 時間の空白 < 5 × 1 時間の間隔: ダイジェストなし。
           setLastPollAt(new Date(Date.now() - 2 * 3600 * 1000).toISOString());
           seedCommentEntry();
           mockPull({});
@@ -23661,6 +25388,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           setLastPollAt(new Date(Date.now() - 2 * 3600 * 1000).toISOString());
           // No watch entry: the first observation baselines silently.
+          // 監視エントリ無し: 最初の観測は黙ってベースラインを取る。
           mockPull({});
           routeCommentPaginate();
           mockOctokit.rest.issues.listComments.mockResolvedValue(
@@ -23692,6 +25420,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
           // The sole target authored IC_555: it is filtered at the deliverable
           // stage (with a journal row) and the digest carries the remaining two.
+          //
+          // 日本語
+          // 唯一のターゲットが IC_555 の作者: それは配信可能判定の段階で（ジャーナル行付きで）除外され、ダイジェストは残り 2 件を運ぶ。
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
           const prompt = boundSessions.deliverPrompt.mock
             .calls[0]![1] as string;
@@ -23767,6 +25498,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // Mutual authorship: each role wrote ONE member, neither wrote them
           // all, so neither is excluded — both receive the full digest. The
           // old union exclusion consumed the whole bundle with zero prompts.
+          //
+          // 日本語
+          // 相互の作者関係: 各ロールがメンバーを 1 件ずつ書いており、どちらも全件を書いてはいないので、どちらも除外されない —
+          // 両方が完全なダイジェストを受け取る。古い「和集合による除外」は、プロンプトを 1 つも出さずにまとまり全体を消費していた。
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(2);
           const recipients = boundSessions.deliverPrompt.mock.calls.map(
             (call) => call[0] as string,
@@ -23794,6 +25529,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           mockOctokit.rest.pulls.listReviewComments.mockResolvedValue([]);
           // A directory where the publication audit belongs refuses the
           // dispatch without a durable claim.
+          //
+          // 日本語
+          // 公開監査の置き場所にディレクトリがあると、永続的な確保なしにディスパッチが拒否される。
           const auditPath = inboundTaskPath().replace(
             'github-inbound-tasks.json',
             'github-audit.jsonl',
@@ -23813,6 +25551,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           ).toBe('2026-07-01T00:00:00.000Z');
           // The refused dispatch keeps the arm: once the audit is readable
           // again, the next pass digests instead of flooding per comment.
+          //
+          // 日本語
+          // 拒否されたディスパッチでもアーム（arm、ダイジェスト予約フラグ）は保たれる: 監査が再び読めるようになると、
+          // 次のパスはコメントごとに大量配信せずダイジェストにまとめる。
           expect(
             readWatchState().entries['owner/repo#42']!['digestPending'],
           ).toBe(true);
@@ -23876,6 +25618,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             }));
           // Pass 1: PR 42's fetch hits a shared rate limit, aborting the pass
           // before PR 43 is reached.
+          //
+          // 日本語
+          // パス 1: PR 42 の取得が共有のレート制限に当たり、PR 43 に到達する前にパスが中断される。
           mockOctokit.paginate.mockImplementation(
             async (_fn: unknown, params: Record<string, unknown> = {}) => {
               if ('pull_number' in params) return [];
@@ -23904,6 +25649,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           ).toBe('2026-07-01T00:00:00.000Z');
 
           // Pass 2: the condition clears; BOTH PRs still digest.
+          // パス 2: 状況が解消。両方の PR が依然ダイジェストになる。
           mockOctokit.paginate.mockImplementation(
             async (_fn: unknown, params: Record<string, unknown> = {}) => {
               if ('pull_number' in params) return [];
@@ -23919,6 +25665,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           }
 
           // Pass 3: digest mode is cleared; a new comment delivers individually.
+          // パス 3: ダイジェストモードは解除され、新しいコメントは個別に配信される。
           const state = (
             channel as unknown as {
               prWatchState: {
@@ -23977,6 +25724,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         it('renders the zh size-arm neutral lead and omission notice', async () => {
           // A size-triggered digest on a healthy heartbeat must use the neutral
           // zh lead (no outage claimed) and the zh omission notice for the tail.
+          //
+          // 日本語
+          // 健全なハートビートでのサイズ起因のダイジェストは、中立的な zh の導入文（障害を主張しない）と、末尾の zh 省略通知を使わなければならない。
           await initChannel(commentOnlyConfig, { boundSessions, locale: 'zh' });
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           setLastPollAt(new Date(Date.now() - 5000).toISOString());
@@ -24064,15 +25814,24 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           expect(prompt).toContain('member-24');
           // Newline-aware absence: entries are newline-terminated, so a
           // trailing space would never match even if member-0 were rendered.
+          //
+          // 日本語
+          // 改行を考慮した「無いこと」の確認: エントリは改行で終わるので、末尾空白の形では member-0 が描画されていても一致しない。
           expect(prompt).not.toMatch(/member-0\n/);
           expect(prompt).not.toContain('member-0 ');
           // The notice rides BEFORE the first entry, where the body cap
           // cannot truncate it away.
+          //
+          // 日本語
+          // 通知は最初のエントリの「前」に付くので、本文の上限で切り落とされない。
           expect(prompt.indexOf('omitted from this digest')).toBeLessThan(
             prompt.indexOf('member-5'),
           );
           // Only rendered members are recorded; the cursor holds before the
           // backlog head so the omitted five follow individually.
+          //
+          // 日本語
+          // 描画されたメンバーだけが記録される。カーソルはバックログの先頭の前に留まるので、省略された 5 件は個別に続く。
           const recorded = (
             channel as unknown as { cursor: { dispatchedComments?: string[] } }
           ).cursor.dispatchedComments!;
@@ -24170,6 +25929,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
           // Grace holds the cursor BEFORE the comment for one cycle, and the
           // digest arm survives the hold (a lost arm would flood per comment).
+          //
+          // 日本語
+          // 猶予は 1 サイクルの間カーソルをコメントの「前」に保持し、ダイジェストのアームはその保持を生き延びる（アームを失うとコメントごとに大量配信される）。
           expect(
             readWatchState().entries['owner/repo#42']!['commentSince'],
           ).toBe('2026-07-02T10:00:00.000Z');
@@ -24200,10 +25962,14 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           const prompt = boundSessions.deliverPrompt.mock
             .calls[0]![1] as string;
           // The newest member must survive: the budget allocates newest-first.
+          // 最新のメンバーは残らなければならない: 予算は新しい順に割り当てる。
           expect(prompt).toContain('marker-19');
           expect(prompt).toContain('issuecomment-719');
           // The shared body cap must NOT have truncated the tail: the digest
           // bounded itself, so no generic truncation marker appears.
+          //
+          // 日本語
+          // 共有の本文上限は末尾を切り落として「いない」こと: ダイジェストが自分で範囲を制限したので、汎用の切り捨てマーカーは出ない。
           expect(prompt).not.toContain('prompt truncated');
           const notice = prompt.match(/(\d+) comment\(s\) omitted/);
           expect(notice).not.toBeNull();
@@ -24211,6 +25977,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           expect(omitted).toBeGreaterThan(0);
           // Exactly the rendered suffix is recorded; the cursor holds before
           // the backlog head so the omitted prefix follows individually.
+          //
+          // 日本語
+          // 描画された後半部分（suffix）だけが正確に記録される。カーソルはバックログ先頭の前に留まるので、省略された前半部分は個別に続く。
           const recorded = (
             channel as unknown as { cursor: { dispatchedComments?: string[] } }
           ).cursor.dispatchedComments!;
@@ -24244,6 +26013,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // The arm survives the omitted-tail hold: the next pass re-lists the
           // window, dedupes the rendered suffix, and DIGESTS the remainder
           // (clearing the arm here would flood one prompt per comment).
+          //
+          // 日本語
+          // アームは省略された末尾の保持を生き延びる: 次のパスはウィンドウを再リストし、描画済みの後半を重複排除し、残りを「ダイジェスト」にする
+          // （ここでアームを消すと、コメントごとに 1 プロンプトの大量配信になる）。
           expect(
             readWatchState().entries['owner/repo#42']!['digestPending'],
           ).toBe(true);
@@ -24263,10 +26036,17 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             // Every follow-up is a digest, not a per-comment prompt (the
             // member lead inside a digest also reads "New comment by", so
             // the digest lead is the discriminator).
+            //
+            // 日本語
+            // 後続はすべてコメントごとのプロンプトではなくダイジェスト（ダイジェスト内のメンバーの導入文も "New comment by" と読めるので、
+            // 判別に使うのはダイジェストの導入文）。
             expect(prompt).toContain('Offline backlog');
           }
           // Every backlog member is eventually recorded — nothing lost — and
           // the arm clears once the whole backlog is consumed.
+          //
+          // 日本語
+          // バックログのメンバーは最終的にすべて記録される — 何も失われない — そしてバックログ全体が消費されるとアームは解除される。
           const recorded = (
             channel as unknown as { cursor: { dispatchedComments?: string[] } }
           ).cursor.dispatchedComments!;
@@ -24299,6 +26079,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // untrusted-snapshot deferral must keep commentSince and the arm for
           // the unscanned workspace (an empty binding list would skip the loop
           // entirely and never exercise that branch).
+          //
+          // 日本語
+          // 空でない部分スナップショットでも watchPrComments に到達する。その「信頼できないスナップショット」による遅延は、スキャンされていない
+          // ワークスペースのために commentSince とアームを保たなければならない（空のバインディング一覧だとループ全体を飛ばし、その分岐を検証できない）。
           expect(
             readWatchState().entries['owner/repo#42']!['commentSince'],
           ).toBe('2026-07-01T00:00:00.000Z');
@@ -24307,6 +26091,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           ).toBe(true);
           // The deferral advances the fetch clock; reset it so the recheck
           // interval does not gate the next fetch.
+          //
+          // 日本語
+          // 遅延は取得時刻を進めるので、それをリセットし、再確認間隔が次の取得をゲートしないようにする。
           (
             channel as unknown as {
               prWatchState: {
@@ -24335,6 +26122,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // A COMPLETE empty answer authoritatively unbinds the PR: the watch
           // entry prunes (existing contract). A binding that appears later is
           // a first observation — silent baseline, no digest flood.
+          //
+          // 日本語
+          // 「完全な」空応答は権威をもって PR のバインドを解除する: 監視エントリは刈り取られる（既存の契約）。後から現れたバインディングは
+          // 最初の観測 — 黙ってベースラインを取り、ダイジェストの大量配信はしない。
           boundSessions.listPrBindings.mockResolvedValueOnce({
             bindings: [],
             partial: false,
@@ -24393,7 +26184,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           routeCommentPaginate();
           mockOctokit.rest.issues.listComments.mockResolvedValue([]);
           mockOctokit.rest.pulls.listReviewComments.mockResolvedValue([]);
-          await pollOnce(); // successful poll stamps the heartbeat
+          await pollOnce(); // successful poll stamps the heartbeat （成功したポーリングがハートビートの時刻を刻む）
           // Simulate the state after a two-hour in-process outage: the
           // persisted heartbeat is stale while the process kept running.
           setLastPollAt(new Date(Date.now() - 2 * 3600 * 1000).toISOString());
@@ -24418,6 +26209,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // The in-process trigger is that a FAILED poll skips the heartbeat
           // stamp, so the gap grows while the process keeps running. Witness
           // that mechanism directly rather than hand-writing a stale value.
+          //
+          // 日本語
+          // プロセス内での引き金は「失敗したポーリングはハートビートの刻印を飛ばす」ことなので、プロセスが動き続けていても空白は広がる。
+          // 古い値を手書きするのではなく、その仕組みを直接確認する。
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           seedCommentEntry();
@@ -24425,7 +26220,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           routeCommentPaginate();
           mockOctokit.rest.issues.listComments.mockResolvedValue([]);
           mockOctokit.rest.pulls.listReviewComments.mockResolvedValue([]);
-          await pollOnce(); // successful poll stamps the heartbeat
+          await pollOnce(); // successful poll stamps the heartbeat （成功したポーリングがハートビートの時刻を刻む）
           const readHeartbeat = () =>
             (channel as unknown as { cursor: { lastPollAt?: string } }).cursor
               .lastPollAt;
@@ -24433,6 +26228,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           expect(stamped).toBeDefined();
           // Force the next poll to fail: runPollOnce rejects, so pollOnce must
           // not stamp the heartbeat.
+          //
+          // 日本語
+          // 次のポーリングを強制的に失敗させる: runPollOnce が reject するので、pollOnce はハートビートを刻印してはならない。
           const run = channel as unknown as {
             runPollOnce: () => Promise<void>;
           };
@@ -24452,6 +26250,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             run.runPollOnce = original;
           }
           // The failed poll did not advance the heartbeat.
+          // 失敗したポーリングはハートビートを進めなかった。
           expect(readHeartbeat()).toBe(stamped);
         });
 
@@ -24475,6 +26274,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
           // Exercise the hash itself: it must be the sha256-40 of the sorted
           // RENDERED member keys, so a constant 40-hex stand-in fails here.
+          //
+          // 日本語
+          // ハッシュ自体を検証する: ソートされた「描画済み」メンバーキーの sha256 先頭 40 桁でなければならないので、定数の 40 桁 16 進では失敗する。
           const expectedHash = createHash('sha256')
             .update(['IC_555', 'IC_556', 'IC_557'].sort().join('\n'))
             .digest('hex')
@@ -24484,6 +26286,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
           // Re-list the same window: every member is already dispatched, so
           // nothing delivers again.
+          //
+          // 日本語
+          // 同じウィンドウを再リストする: 全メンバーはディスパッチ済みなので、再配信されるものは無い。
           (
             channel as unknown as {
               prWatchState: {
@@ -24560,6 +26365,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // The budget guard skips the pass BEFORE any fetch: no comment
           // endpoint is called. This distinguishes the guard from a thrown
           // per-PR pass (which would fetch and then abort on the rate limit).
+          //
+          // 日本語
+          // 予算ガードは取得の「前に」パスをスキップする: コメントのエンドポイントは呼ばれない。これにより、ガードと
+          // PR ごとのパスが例外を投げた場合（取得してからレート制限で中断する）を区別できる。
           expect(mockOctokit.rest.issues.listComments).not.toHaveBeenCalled();
           internals.lastRateLimitRemaining = 4999;
           await pollOnce();
@@ -24596,6 +26405,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // The digest carries the channel account, so the sender waiver
           // matches and the allowlist (which excludes the bot) cannot retire
           // the whole backlog with zero prompts.
+          //
+          // 日本語
+          // ダイジェストはチャネルのアカウントを持つので、送信者の免除が一致し、（ボットを除外する）許可リストが
+          // プロンプトを 1 つも出さずにバックログ全体を引退させることはない。
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
           expect(boundSessions.deliverPrompt.mock.calls[0]![1]).toContain(
             'Offline backlog: 3',
@@ -24615,6 +26428,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
               // The message-route gate runs BEFORE the sender waiver, so a
               // route the digest text cannot match retires the channel-account
               // digest at preflight even though its sender would be admitted.
+              //
+              // 日本語
+              // メッセージルートのゲートは送信者の免除より「前に」実行されるので、ダイジェストのテキストが一致し得ないルートは、
+              // 送信者が受け入れられる場合でも事前チェックでチャネルアカウントのダイジェストを引退させる。
               messageRoutes: { '/review': 'Review the change.' },
             },
             { boundSessions },
@@ -24640,6 +26457,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           }
           // Positive control: the digest reached preflight and was retired by
           // the route gate, so the absence assertions below are not vacuous.
+          //
+          // 日本語
+          // 陽性対照: ダイジェストは事前チェックに到達し、ルートゲートで引退させられたので、下の「無い」ことのアサーションは空虚ではない。
           expect(
             lines.some(
               (line) =>
@@ -24650,6 +26470,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // A retired verdict settles the task WITHOUT a delivery: the cursor
           // must hold before the backlog and the arm must survive, or the whole
           // backlog is consumed with zero prompts.
+          //
+          // 日本語
+          // 引退の判定は配信「なしで」タスクを落ち着かせる: カーソルはバックログの前に留まり、アームは生き残らなければならない。
+          // そうでないと、プロンプトを 1 つも出さずにバックログ全体が消費される。
           expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
           expect(
             readWatchState().entries['owner/repo#42']!['commentSince'],
@@ -24660,6 +26484,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // The claim-time member recording must be undone on a retired
           // verdict: otherwise the next pass filters every member as already
           // dispatched and its empty candidate set consumes the whole backlog.
+          //
+          // 日本語
+          // 確保時のメンバー記録は、引退の判定で取り消されなければならない: そうしないと次のパスが全メンバーをディスパッチ済みとして除外し、
+          // 空の候補集合でバックログ全体を消費してしまう。
           const recordedAfterRetire =
             (
               channel as unknown as {
@@ -24669,6 +26497,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           expect(recordedAfterRetire).not.toContain('IC_555');
           // Remove the route gate and retry: the backlog must still deliver as
           // one digest with the member keys recorded, not vanish.
+          //
+          // 日本語
+          // ルートゲートを外してリトライ: バックログは消えずに、メンバーキーが記録された 1 つのダイジェストとして依然配信されなければならない。
           (
             channel as unknown as { messageRoutes: Map<string, string> }
           ).messageRoutes.clear();
@@ -24692,6 +26523,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
           // The successful delivery resets the permanent-retirement streak, so
           // a later retirement starts counting from zero again.
+          //
+          // 日本語
+          // 配信に成功すると恒久引退の連続回数がリセットされるので、後の引退は再び 0 から数える。
           expect(
             readWatchState().entries['owner/repo#42']!['digestRetiredCount'],
           ).toBe(0);
@@ -24702,6 +26536,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // and spend the pass-wide watch budget every poll forever. Below the
           // bound the hold stays fail-closed; at the bound the backlog is
           // consumed with a visible journal trace and no further attempt.
+          //
+          // 日本語
+          // ルートゲートが拒否し続けるダイジェストが、毎ポーリング永遠にカーソルを保持してパス全体の監視予算を使ってはならない。
+          // 上限未満では保持は閉じる側（fail-closed）のまま。上限に達すると、目に見えるジャーナルの痕跡を残してバックログを消費し、以後は試行しない。
           await initChannel(
             {
               ...commentOnlyConfig,
@@ -24716,6 +26554,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           routeCommentPaginate();
           // An over-cap window (25 > 20) so the digest omits a tail: the bound
           // must consume the WHOLE deliverable window, not just the rendered 20.
+          //
+          // 日本語
+          // 上限超えのウィンドウ（25 > 20）なのでダイジェストは末尾を省略する: 上限による消費は描画された 20 件だけでなく、
+          // 配信可能なウィンドウ「全体」でなければならない。
           mockOctokit.rest.issues.listComments.mockResolvedValue(
             gapComments(25),
           );
@@ -24734,6 +26576,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             .mockImplementation(() => true);
           try {
             // Polls 1-2: retired but below the bound -> fail-closed hold.
+            // ポーリング 1〜2: 引退したが上限未満 -> 閉じる側の保持。
             await pollOnce();
             resetFetch();
             await pollOnce();
@@ -24745,6 +26588,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             ).toBe('2026-07-01T00:00:00.000Z');
             expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
             // Poll 3: reaches the bound -> consumed with a visible trace.
+            // ポーリング 3: 上限に到達 -> 目に見える痕跡付きで消費。
             resetFetch();
             await pollOnce();
           } finally {
@@ -24759,6 +26603,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           ).not.toBe('2026-07-01T00:00:00.000Z');
           // Exactly one journal row names the bound retirement and records the
           // WHOLE deliverable window (25), not just the rendered 20.
+          //
+          // 日本語
+          // 上限による引退を記すジャーナル行はちょうど 1 行で、描画された 20 件だけでなく配信可能なウィンドウ「全体」（25 件）を記録する。
           const retiredRows = readChannelEvents().filter(
             (event) => event['reason'] === 'comment_digest_retired',
           );
@@ -24768,6 +26615,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             retirements: 3,
           });
           // No further dispatch attempt: the consumed backlog stays consumed.
+          // 以後ディスパッチの試行は無い: 消費されたバックログは消費されたまま。
           resetFetch();
           await pollOnce();
           expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
@@ -24776,6 +26624,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         it('a transient deferral resets the permanent-retirement streak', async () => {
           // A queue-full deferral is transient, not a permanent retirement: it
           // must reset the streak so a later retirement starts counting anew.
+          //
+          // 日本語
+          // キュー満杯による遅延は一時的なもので、恒久的な引退ではない: 連続回数をリセットし、後の引退が新たに数え始めるようにしなければならない。
           await initChannel(
             {
               ...commentOnlyConfig,
@@ -24806,12 +26657,16 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             .mockImplementation(() => true);
           try {
             // Poll 1: the route gate retires the digest -> streak = 1.
+            // ポーリング 1: ルートゲートがダイジェストを引退させる -> 連続回数 = 1。
             await pollOnce();
             expect(
               readWatchState().entries['owner/repo#42']!['digestRetiredCount'],
             ).toBe(1);
             // Poll 2: the route is cleared but the session queue is full, so the
             // digest defers (transient) and the streak resets to 0.
+            //
+            // 日本語
+            // ポーリング 2: ルートは解除されたがセッションのキューが満杯なので、ダイジェストは（一時的に）遅延し、連続回数は 0 にリセットされる。
             (
               channel as unknown as { messageRoutes: Map<string, string> }
             ).messageRoutes.clear();
@@ -24834,6 +26689,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // is read once at init, so a later write would not be re-read.
           // boundEventAlreadyDelivered fail-opens on an unreadable ring, but the
           // digest must treat unknown as NOT delivered and hold the cursor.
+          //
+          // 日本語
+          // 壊れた配信リングを、connect がそれを読み込む「前に」書く: リングは初期化時に 1 回だけ読まれるので、後の書き込みは再読されない。
+          // boundEventAlreadyDelivered は読めないリングに対して開く側に失敗するが、ダイジェストは「不明」を「未配信」として扱い、カーソルを保持しなければならない。
           mkdirSync(dirname(boundDeliveredRingPath()), { recursive: true });
           writeFileSync(boundDeliveredRingPath(), '{invalid json', 'utf-8');
           await initChannel(
@@ -24846,6 +26705,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // Premise: the corrupt file IS the ring the adapter loaded. Without
           // this, a naming drift would leave the ring readable (ENOENT) and the
           // assertions below would pass for the ordinary not-delivered reason.
+          //
+          // 日本語
+          // 前提: 壊れたファイルは確かにアダプターが読み込んだリングである。これが無いと、名前のずれでリングが読める状態（ENOENT）のまま残り、
+          // 下のアサーションが通常の「未配信」という理由で通ってしまう。
           expect(
             (channel as unknown as { boundDeliveredUnreadable: boolean })
               .boundDeliveredUnreadable,
@@ -24881,10 +26744,15 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // check false forever: the first accepted delivery rewrites the ring
           // and latches the repair (the unreadable verdict itself stays set),
           // so the backlog drains once instead of re-delivering every poll.
+          //
+          // 日本語
+          // 起動時に読めなかったリングが、ダイジェストの配信済みチェックを永遠に false にしてはならない: 最初に受理された配信がリングを書き直して
+          // 修復をラッチする（読めないという判定自体は残る）ので、バックログは毎ポーリング再配信されず 1 回だけ流れる。
           mkdirSync(dirname(boundDeliveredRingPath()), { recursive: true });
           writeFileSync(boundDeliveredRingPath(), '{invalid json', 'utf-8');
           await initChannel(commentOnlyConfig, { boundSessions });
           // Premise: the corrupt file IS the ring the adapter loaded.
+          // 前提: 壊れたファイルは確かにアダプターが読み込んだリングである。
           expect(
             (channel as unknown as { boundDeliveredUnreadable: boolean })
               .boundDeliveredUnreadable,
@@ -24937,6 +26805,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // duplicate suppression callers keep failing closed for them.
           // Clearing the verdict globally would flip a pre-corruption event
           // from "delivered" to "not delivered" and open the public path.
+          //
+          // 日本語
+          // 修復は別にラッチされ、読めないという判定をクリアしてはならない: ファイルとともに失われたキーは不明のままなので、
+          // 公開重複を抑制する呼び出し元はそれらについて閉じる側に失敗し続ける。判定をグローバルにクリアすると、
+          // 破損前のイベントが「配信済み」から「未配信」に反転し、公開経路を開いてしまう。
           mkdirSync(dirname(boundDeliveredRingPath()), { recursive: true });
           writeFileSync(boundDeliveredRingPath(), '{invalid json', 'utf-8');
           await initChannel(commentOnlyConfig, { boundSessions });
@@ -24958,6 +26831,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             stderr.mockRestore();
           }
           // The digest drained once via the repaired ring.
+          // ダイジェストは修復されたリング経由で 1 回だけ流れた。
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
           const ch = channel as unknown as {
             boundDeliveredUnreadable: boolean;
@@ -24965,11 +26839,16 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             boundEventAlreadyDelivered: (envelope: unknown) => boolean;
           };
           // The repair is latched, but the unreadable verdict is NOT cleared.
+          // 修復はラッチされたが、読めないという判定はクリアされて「いない」。
           expect(ch.boundDeliveredRepaired).toBe(true);
           expect(ch.boundDeliveredUnreadable).toBe(true);
           // A pre-corruption event (its key lost with the file) still reads as
           // delivered for the suppression callers — fail-closed, not "not
           // delivered" — so the public fallback stays suppressed.
+          //
+          // 日本語
+          // 破損前のイベント（キーはファイルとともに失われた）は、抑制する呼び出し元にとって依然配信済みとして読まれる —
+          // 「未配信」ではなく閉じる側に失敗 — ので、公開フォールバックは抑制されたまま。
           expect(
             ch.boundEventAlreadyDelivered({
               chatId: 'owner/repo',
@@ -24995,12 +26874,18 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           await pollOnce();
           // Comment watch disabled: the gap must not arm the digest, and nothing
           // is delivered.
+          //
+          // 日本語
+          // コメント監視が無効: 空白期間でダイジェストをアームしてはならず、何も配信されない。
           expect(
             readWatchState().entries['owner/repo#42']?.['digestPending'],
           ).not.toBe(true);
           expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
           // Re-enable: the accumulated comment delivers per-comment, not as a
           // digest of comments that were never gap backlog.
+          //
+          // 日本語
+          // 再有効化: 溜まったコメントは、空白期間のバックログではなかったコメントのダイジェストとしてではなく、コメントごとに配信される。
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           routeCommentPaginate();
@@ -25028,6 +26913,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           mockOctokit.rest.issues.listComments.mockResolvedValue([]);
           // Only an API-supplied html_url can push a single member line past the
           // 6,000-code-point body ceiling, so no member fits the digest.
+          //
+          // 日本語
+          // 1 つのメンバー行を 6,000 コードポイントの本文上限より長くできるのは API が提供する html_url だけなので、どのメンバーもダイジェストに収まらない。
           mockOctokit.rest.pulls.listReviewComments.mockResolvedValue([
             {
               id: 777,
@@ -25067,11 +26955,15 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           });
           await pollOnce();
           // The arm is persisted even though the snapshot listed nothing.
+          // スナップショットが何も一覧に出さなくても、アームは永続化される。
           expect(
             readWatchState().entries['owner/repo#42']!['digestPending'],
           ).toBe(true);
           // Restart: a fresh instance loads the persisted arm; the heartbeat is
           // now fresh, so only the arm can produce the digest.
+          //
+          // 日本語
+          // 再起動: 新しいインスタンスが永続化されたアームを読み込む。ハートビートは新しいので、ダイジェストを生み出せるのはアームだけ。
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           mockPull({});
@@ -25091,10 +26983,17 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // The immediate persist at gap detection exists for the poll whose
           // watch pass never runs (here: a failed binding refresh). The arm
           // must reach disk so a restart still digests instead of flooding.
+          //
+          // 日本語
+          // 空白検出時の即時永続化は、監視パスが実行されないポーリング（ここではバインディング更新の失敗）のために存在する。
+          // 再起動しても大量配信にならずダイジェストになるよう、アームはディスクに届かなければならない。
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           // A recent fetch clock makes the seed poll skip the comment fetch, so
           // it populates the candidate map without advancing the comment cursor.
+          //
+          // 日本語
+          // 最近の取得時刻により、初期化用のポーリングはコメント取得を飛ばすので、コメントカーソルを進めずに候補マップを埋める。
           seedCommentEntry({ commentLastFetchAt: Date.now() });
           mockPull({});
           routeCommentPaginate();
@@ -25103,6 +27002,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // fresh heartbeat means no gap. This seeds a real candidate so the
           // skip control below is not vacuous (with an empty map there is
           // nothing to skip).
+          //
+          // 日本語
+          // ポーリング 1: 「成功した」バインディング更新が候補マップを埋める。ハートビートは新しいので空白は無い。これで本物の候補が用意され、
+          // 下のスキップの対照が空虚にならない（マップが空だとスキップするものが無い）。
           boundSessions.listPrBindings.mockResolvedValue({
             bindings: [makeBinding()],
             partial: false,
@@ -25113,6 +27016,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // Poll 2: the gap fires, but the binding refresh now FAILS. The
           // previous candidate map is kept, so the watch pass has a candidate
           // it must skip; only the gap-detection persist can arm the entry.
+          //
+          // 日本語
+          // ポーリング 2: 空白が発火するが、バインディング更新は今度は「失敗」する。前の候補マップは保たれるので、監視パスには
+          // スキップすべき候補がある。エントリをアームできるのは空白検出時の永続化だけ。
           mockOctokit.rest.issues.listComments.mockClear();
           mockOctokit.rest.issues.listComments.mockResolvedValue(
             gapComments(3),
@@ -25122,6 +27029,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
           // Age the fetch clock so the watch pass WOULD fetch if it ran (the
           // recheck interval must not be what skips it).
+          //
+          // 日本語
+          // 取得時刻を古くし、監視パスが実行されれば取得する状態にする（スキップの理由が再確認間隔であってはならない）。
           (
             channel as unknown as {
               prWatchState: {
@@ -25142,6 +27052,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // poll 1) and the fetch clock is aged, so the watch pass would fetch
           // if it ran; it is skipped, so no fetch happens. Removing the skip
           // guards makes this red.
+          //
+          // 日本語
+          // 空虚でないスキップの対照: 候補のバインディングが存在し（ポーリング 1 から保持）、取得時刻も古いので、監視パスが実行されれば取得するはず。
+          // それがスキップされるので取得は起きない。スキップのガードを外すとこれは赤になる。
           expect(mockOctokit.rest.issues.listComments).not.toHaveBeenCalled();
           expect(
             readWatchState().entries['owner/repo#42']!['digestPending'],
@@ -25149,6 +27063,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // Genuine restart: a fresh instance reloads the persisted arm; the
           // heartbeat is now fresh, so only the persisted arm produces the
           // digest. Reset the fetch clock on disk so the restart actually fetches.
+          //
+          // 日本語
+          // 本当の再起動: 新しいインスタンスが永続化されたアームを読み込み直す。ハートビートは新しいので、ダイジェストを生むのは永続化されたアームだけ。
+          // 再起動で実際に取得が行われるよう、ディスク上の取得時刻をリセットする。
           const persisted = readWatchState().entries['owner/repo#42']!;
           seedWatchState({
             'owner/repo#42': { ...persisted, commentLastFetchAt: 0 },
@@ -25175,6 +27093,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
 
         it('a gap-arm persist write failure is surfaced on stderr', async () => {
           // The gap-arm persist catch must not swallow a write failure silently.
+          // 空白アームの永続化の catch は、書き込み失敗を黙って握りつぶしてはならない。
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           setLastPollAt(new Date(Date.now() - 2 * 3600 * 1000).toISOString());
@@ -25207,6 +27126,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             saveSpy.mockRestore();
           }
           // The gap was detected and its arm persist failed on the first save.
+          // 空白が検出され、そのアームの永続化は最初の保存で失敗した。
           expect(
             lines.some((line) => line.includes('downtime gap detected')),
           ).toBe(true);
@@ -25218,6 +27138,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // In-memory fallback: the flag is set before the persist attempt, so
           // even though the arm write failed this pass still digests the
           // backlog instead of flooding one prompt per comment.
+          //
+          // 日本語
+          // メモリ上のフォールバック: フラグは永続化の試行前に立つので、アームの書き込みが失敗しても、このパスはコメントごとの大量配信をせずに
+          // バックログをダイジェストにまとめる。
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
           expect(boundSessions.deliverPrompt.mock.calls[0]![1]).toContain(
             'Offline backlog: 3',
@@ -25230,6 +27154,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // any one of them keeps that entry and reds the matching assertion.
           // A rejected shape drops the WHOLE entry (baseline and cursor with
           // it), so the guard must not silently pass a malformed value.
+          //
+          // 日本語
+          // 不正なエントリはそれぞれ不正なダイジェスト用フィールドをちょうど 1 つだけ持つので、テストは各判定を個別に確認できる:
+          // どれか 1 つを反転・削除するとそのエントリが残り、対応するアサーションが赤になる。拒否された形はエントリ「全体」（ベースラインと
+          // カーソルも含む）を落とすので、ガードは不正な値を黙って通してはならない。
           const base = {
             commentBaseline: '2026-07-01T00:00:00.000Z',
             commentSince: '2026-07-01T00:00:00.000Z',
@@ -25261,6 +27190,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           });
           await initChannel(commentOnlyConfig, { boundSessions });
           // The state loads on the watch pass, not at connect; load it directly.
+          // 状態は connect 時ではなく監視パスで読み込まれるので、直接読み込む。
           const stderr = vi
             .spyOn(process.stderr, 'write')
             .mockImplementation(() => true);
@@ -25324,6 +27254,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             partial: false,
           });
           // 25 members: the 20 newest authored by verify, the 5 oldest by fix.
+          // 25 件のメンバー: 新しい 20 件は verify が、古い 5 件は fix が書いた。
           const members = Array.from({ length: 25 }, (_, i) => ({
             id: 800 + i,
             node_id: `IC_${800 + i}`,
@@ -25348,6 +27279,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // The rendered slice is the 20 newest (all verify-authored): verify
           // is excluded, fix receives the digest. Per-comment delivery would
           // have sent verify nothing.
+          //
+          // 日本語
+          // 描画されるのは新しい 20 件（すべて verify 作）: verify は除外され、fix がダイジェストを受け取る。
+          // コメントごとの配信だったら、verify には何も送られなかった。
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
           expect(boundSessions.deliverPrompt.mock.calls[0]![0]).toBe(
             'fix-session',
@@ -25361,6 +27296,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           // Fresh heartbeat: no gap arm — the backlog SIZE arms the digest.
+          // 新しいハートビート: 空白によるアームは無い — バックログの「サイズ」がダイジェストをアームする。
           setLastPollAt(new Date(Date.now() - 5000).toISOString());
           seedCommentEntry();
           mockPull({});
@@ -25379,6 +27315,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
           // The size arm fires on a healthy heartbeat: it must use the neutral
           // lead, not the gap arm's "since the last successful poll" wording.
+          //
+          // 日本語
+          // サイズによるアームは健全なハートビートで発火する: 空白アームの「最後に成功したポーリング以降」という文言ではなく、中立の導入文を使わなければならない。
           expect(boundSessions.deliverPrompt.mock.calls[0]![1]).toContain(
             'Comment backlog: 25',
           );
@@ -25388,6 +27327,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // The omitted tail arms the entry even though the SIZE arm (not the
           // gap-arming loop) entered the digest, so the remainder follows as a
           // further digest instead of one prompt per comment.
+          //
+          // 日本語
+          // ダイジェストに入ったのが（空白アームのループではなく）「サイズ」アームでも、省略された末尾がエントリをアームするので、
+          // 残りはコメントごとに 1 プロンプトではなく、さらなるダイジェストとして続く。
           expect(
             readWatchState().entries['owner/repo#42']!['digestPending'],
           ).toBe(true);
@@ -25402,6 +27345,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(2);
           // The follow-up of a SIZE-triggered digest keeps the neutral lead:
           // no gap was detected, so it must not use the gap arm's wording.
+          //
+          // 日本語
+          // 「サイズ」起因のダイジェストの後続は中立の導入文を保つ: 空白は検出されていないので、空白アームの文言を使ってはならない。
           expect(boundSessions.deliverPrompt.mock.calls[1]![1]).toContain(
             'Comment backlog:',
           );
@@ -25415,6 +27361,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           // Healthy heartbeat: the backlog SIZE arms the first digest and its
           // omitted tail persists the size origin.
+          //
+          // 日本語
+          // 健全なハートビート: バックログの「サイズ」が最初のダイジェストをアームし、その省略された末尾がサイズ由来であることを永続化する。
           setLastPollAt(new Date(Date.now() - 5000).toISOString());
           seedCommentEntry();
           mockPull({});
@@ -25440,6 +27389,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // A genuine outage interrupts the drain: the gap arm must reset the
           // stale size origin so the remainder reports the offline lead, not
           // the neutral one inherited from the size arm.
+          //
+          // 日本語
+          // 本物の障害が後始末を中断する: 空白アームは古いサイズ由来をリセットし、残りがサイズアームから引き継いだ中立の導入文ではなく、
+          // オフラインの導入文を報告するようにしなければならない。
           setLastPollAt(new Date(Date.now() - 2 * 3600 * 1000).toISOString());
           (
             channel as unknown as {
@@ -25463,6 +27416,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // and restarts. The arm must be cleared where the disabled state is
           // observable (runPrStateWatch's guard), not survive to digest the
           // comments accumulated while watching was off.
+          //
+          // 日本語
+          // 空白がアームを永続化した後、運用者がコメント監視を無効にして再起動する。アームは無効状態を観測できる場所（runPrStateWatch のガード）で
+          // クリアされなければならず、監視オフの間に溜まったコメントをダイジェストにするまで生き残ってはならない。
           await initChannel(commentOnlyConfig, { boundSessions });
           seedCommentEntry({ digestPending: true });
           await initChannel(
@@ -25480,6 +27437,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           ).toBe('2026-07-01T00:00:00.000Z');
           // Re-enable with a fresh heartbeat: the accumulated comment delivers
           // per comment, not as a digest of comments that were never gap backlog.
+          //
+          // 日本語
+          // 新しいハートビートで再有効化: 溜まったコメントは、空白期間のバックログではなかったコメントのダイジェストではなく、コメントごとに配信される。
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           setLastPollAt(new Date(Date.now() - 5000).toISOString());
@@ -25505,6 +27465,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // must not survive the abort and re-arm the drained PR 42, or a later
           // single fresh comment would digest under an outage lead that never
           // happened.
+          //
+          // 日本語
+          // バインドされた PR が 2 つ: PR 42 のバックログは完了までダイジェストされてアームを解除し、その後 PR 43 の取得が 429 でパスを中断する。
+          // グローバルな 1 回限りのフラグが中断を生き延びて、後始末済みの PR 42 を再アームしてはならない。そうすると後の新しいコメント 1 件が、
+          // 起きていない障害の導入文でダイジェストされてしまう。
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.listPrBindings.mockResolvedValue({
             bindings: [
@@ -25561,6 +27526,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           try {
             await pollOnce();
             // PR 42 drained and cleared before PR 43 aborted the pass.
+            // PR 43 がパスを中断する前に、PR 42 は後始末とクリアを終えた。
             expect(
               readWatchState().entries['owner/repo#42']!['digestPending'],
             ).toBe(false);
@@ -25570,6 +27536,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
             );
             // A fresh heartbeat and one ordinary new comment on PR 42: it must
             // deliver per comment, not re-digest under a stale outage arm.
+            //
+            // 日本語
+            // 新しいハートビートと PR 42 への普通の新コメント 1 件: 古い障害アームで再ダイジェストされず、コメントごとに配信されなければならない。
             setLastPollAt(new Date(Date.now() - 5000).toISOString());
             (
               channel as unknown as {
@@ -25606,6 +27575,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // becomes deliverable[0]. The hold anchor must not drag commentSince
           // back to its creation time — that would re-fetch the whole window and
           // re-deliver members whose ring keys were evicted.
+          //
+          // 日本語
+          // GitHub の `since` は updated_at でフィルタするので、commentSince より前に作成され今日編集されたコメントは再リストされ、
+          // 古い順にソートされて deliverable[0] になる。保持のアンカーが commentSince をその作成時刻まで引き戻してはならない —
+          // そうするとウィンドウ全体を再取得し、リングキーが追い出されたメンバーを再配信してしまう。
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           setLastPollAt(new Date(Date.now() - 5000).toISOString());
@@ -25637,12 +27611,18 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           await pollOnce();
           // The size arm digests the 26-member window and omits a tail, so the
           // hold branch runs with the edited old comment as deliverable[0].
+          //
+          // 日本語
+          // サイズアームが 26 件のウィンドウをダイジェストして末尾を省略するので、保持の分岐は編集された古いコメントを deliverable[0] として実行される。
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
           const heldSince = readWatchState().entries['owner/repo#42']![
             'commentSince'
           ] as string;
           // The hold may overlap one second before `since`, but must never
           // retreat to the old comment's creation time.
+          //
+          // 日本語
+          // 保持は `since` の 1 秒前まで重なってもよいが、古いコメントの作成時刻まで後退してはならない。
           expect(Date.parse(heldSince)).toBeGreaterThanOrEqual(
             Date.parse('2026-07-02T00:00:00.000Z') - 1000,
           );
@@ -25654,6 +27634,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // protects already-DELIVERED members and must survive: clearing it
           // while commentSince stays held lets the ring-evicted rendered keys
           // re-list and re-deliver once watch is back on.
+          //
+          // 日本語
+          // 監視無効時のクリアはアームを落とし、再有効化時にオフの間に溜まったコメントをダイジェストしないようにする。しかし描画済みの境界（frontier）は
+          // 既に「配信済み」のメンバーを守るものなので残らなければならない: commentSince が保持されたままそれをクリアすると、
+          // リングから追い出された描画済みキーが再リストされ、監視が戻った時点で再配信される。
           await initChannel(commentOnlyConfig, { boundSessions });
           seedCommentEntry({
             digestPending: true,
@@ -25677,6 +27662,10 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
         // A newest member whose URL alone exceeds the body budget makes the
         // digest render nothing and fall through to the per-comment path. Both
         // hold branches there must keep the frontier (the cursor stays held).
+        //
+        // 日本語
+        // URL だけで本文予算を超える最新メンバーがあると、ダイジェストは何も描画せずコメントごとの経路へ流れ落ちる。
+        // そこにある両方の保持分岐は境界を保たなければならない（カーソルは保持されたまま）。
         function oversizedUrlMembers() {
           const conversation = Array.from({ length: 24 }, (_, i) => ({
             id: 900 + i,
@@ -25718,6 +27707,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           await pollOnce();
           // The fall-through is digesting (25 > cap); a queue-full deferral is
           // transient, so the cursor holds and the frontier must survive.
+          //
+          // 日本語
+          // 流れ落ちた先もダイジェスト中（25 > 上限）。キュー満杯による遅延は一時的なので、カーソルは保持され、境界は残らなければならない。
           expect(
             readWatchState().entries['owner/repo#42']!['digestRendered'],
           ).toEqual(['IC_PREV_1', 'IC_PREV_2']);
@@ -25739,6 +27731,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           await pollOnce();
           // The capped branch resumes the cursor before the last processed
           // comment (still held), so it must not wipe the frontier.
+          //
+          // 日本語
+          // 上限で切られた分岐は、最後に処理したコメントの前からカーソルを再開する（依然保持）ので、境界を消してはならない。
           expect(
             readWatchState().entries['owner/repo#42']!['digestRendered'],
           ).toEqual(['IC_PREV_1', 'IC_PREV_2']);
@@ -25751,6 +27746,11 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // (its created_at predates the cursor). The per-entry rendered frontier
           // must still dedupe it, so the follow-up neither re-delivers it nor
           // over-counts its "new comment(s)".
+          //
+          // 日本語
+          // 共有の dispatchedComments リングは、通知カーソル（バックログより後ろにある）より古いキーで上限に達している。ダイジェストの描画済みキーを
+          // 記録すると上限を超え、最初のもの（created_at がカーソルより前）が追い出される。エントリごとの描画済み境界がそれを依然重複排除しなければならず、
+          // 後続でそれを再配信することも「新しいコメント」の数を多く数えることもない。
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.postedCommentIds = vi.fn().mockResolvedValue(new Set());
           setLastPollAt(new Date(Date.now() - 2 * 3600 * 1000).toISOString());
@@ -25794,6 +27794,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           );
           // Positive control that the ring really evicted a rendered key, so the
           // frontier (not the ring) is what dedupes the follow-up.
+          //
+          // 日本語
+          // リングが確かに描画済みキーを追い出したことの陽性対照。後続を重複排除しているのは（リングではなく）境界である。
           const ringAfter = cursor.dispatchedComments ?? [];
           const renderedKeys = Array.from(
             { length: 20 },
@@ -25811,6 +27814,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(2);
           // Only the 5 omitted members re-list; the 20 rendered members stay
           // deduped by the frontier (without it the evicted key makes this 6).
+          //
+          // 日本語
+          // 省略された 5 件だけが再リストされる。描画済みの 20 件は境界によって重複排除されたまま（境界が無いと、追い出されたキーのせいでここは 6 になる）。
           expect(boundSessions.deliverPrompt.mock.calls[1]![1]).toContain(
             'Offline backlog: 5',
           );
@@ -25830,6 +27836,12 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           // the fallback must still exclude the author rather than hand it a
           // digest of its own comments. Deriving the exclusion from the resolved
           // targets instead of the follower set would deliver to the author.
+          //
+          // 日本語
+          // レガシー設定（boundSessionActions なし）: resolveBoundTargets は最新のフォロワー 1 つ（target-session）を選ぶが、除外はフォロワー「全員」を
+          // スキャンする。author-session は描画済みメンバーをすべて書いたが古いので、解決されたターゲットではない。ターゲットが Gone になったとき、
+          // フォールバックは自分のコメントのダイジェストを作者に渡さず、依然作者を除外しなければならない。
+          // 除外をフォロワー集合ではなく解決済みターゲットから導くと、作者に配信してしまう。
           await initChannel(commentOnlyConfig, { boundSessions });
           boundSessions.listPrBindings.mockResolvedValue({
             bindings: [
@@ -25881,6 +27893,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           }
           // The target was tried (Gone); the full-context author must never be
           // handed the digest by the fallback.
+          //
+          // 日本語
+          // ターゲットは試行された（Gone）。全文脈を持つ作者には、フォールバックが決してダイジェストを渡してはならない。
           expect(boundSessions.deliverPrompt).toHaveBeenCalledTimes(1);
           expect(boundSessions.deliverPrompt.mock.calls[0]![0]).toBe(
             'target-session',
@@ -25895,6 +27910,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           mockPull({});
           routeCommentPaginate();
           // Reject on EVERY attempt (502 is not fail-fast, so githubApi retries).
+          // 「毎回の」試行で reject する（502 は即時失敗ではないので、githubApi はリトライする）。
           mockOctokit.rest.issues.listComments.mockRejectedValue(
             Object.assign(new Error('Server Error'), { status: 502 }),
           );
@@ -25906,6 +27922,7 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           try {
             await pollOnce();
             // Capture BEFORE mockRestore, which resets the spy's call log.
+            // mockRestore の「前に」捕捉する（mockRestore はスパイの呼び出しログをリセットする）。
             lines = stderr.mock.calls.map((call) => String(call[0]));
           } finally {
             stderr.mockRestore();
@@ -25913,6 +27930,9 @@ describe('GithubChannel bound-session delivery and PR watch', () => {
           expect(boundSessions.deliverPrompt).not.toHaveBeenCalled();
           // The handler's own effects: its stderr line, the advanced fetch
           // stamp, the unchanged cursor, and the retained arm.
+          //
+          // 日本語
+          // ハンドラー自身の効果: その stderr の行、進んだ取得時刻、変わらないカーソル、保持されたアーム。
           expect(
             lines.some((line) => line.includes('comment watch fetch failed')),
           ).toBe(true);

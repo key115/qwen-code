@@ -55,6 +55,16 @@ use core_foundation::base::{CFEqual, CFRelease, CFTypeRef, TCFType};
 
 use super::ToolState;
 
+// 【補足】このファイルの役割: MCP ツール `click` の macOS 実装（この crate で最大級のツール）。
+// 登録は tools/mod.rs。double_click.rs / drag.rs / right_click 等からも共通関数
+// （libreoffice_pixel_refusal、invoke_app_click など）が呼ばれる。invoke() の大まかな分岐:
+//   1. app_context=true → invoke_app_click()（アプリ単位の「ネイティブ」クリック経路）。
+//   2. pid/window_id なしで x,y + scope="desktop" → 画面全体座標のグローバル HID クリック。
+//   3. element_token / element_index → AX 経路（AXPress 等のアクセシビリティ操作。最前面化不要）。
+//   4. x,y（ウィンドウ内スクリーンショット座標）→ ピクセル経路（CGEvent を合成して対象 pid に送る）。
+// 各経路で「操作先が本当に目的のウィンドウか」を確かめるバックグラウンド判定（gate）、
+// フォーカス奪取の抑制（focus_guard）、エージェントカーソルのアニメーション、結果の記録
+// （ActionExecutionRecord: 何を・どの経路で・効果を確認できたか）を行う。
 pub struct ClickTool {
     state: Arc<ToolState>,
 }
@@ -65,6 +75,10 @@ pub(super) fn libreoffice_pixel_refusal(bundle_id: Option<&str>) -> Option<ToolR
     }
     // VCL's sendMouseEventToFrame reads NSEvent.mouseLocation rather than
     // the routed event's coordinates, so it can select another Calc cell.
+    // LibreOffice の UI ツールキット VCL は、sendMouseEventToFrame で送られたイベントの座標ではなく
+    // NSEvent.mouseLocation（実マウスの現在位置）を読むため、Calc で別のセルを選んでしまうことがある。
+    // 【補足】そのため PID 宛てのピクセルクリックは送る前に拒否し（"sent": false）、AX 操作を使うよう促す。
+    // 呼び出し元: このファイルのピクセル経路、double_click.rs など。
     Some(
         ToolResult::error(
             "LibreOffice PID-routed pixel clicks cannot reliably reach the requested position. \
@@ -80,6 +94,10 @@ pub(super) fn libreoffice_pixel_refusal(bundle_id: Option<&str>) -> Option<ToolR
     )
 }
 
+// 【補足】AX 操作（AXPress 等）がエラーコードを返したことを表すエラー型。thiserror の derive で
+// Display/Error トレイトを自動実装している（Java で Exception のサブクラスを作るのに近い）。
+// AX のエラーは「実際には効いているのに失敗を返す」こともあるため、失敗と断定せず
+// unconfirmed_ax_result() で「効果未確認」として報告する。
 #[derive(Debug, thiserror::Error)]
 #[error("{action} returned AX error {status}")]
 struct UnconfirmedAxAction {
@@ -125,17 +143,23 @@ impl ClickTool {
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 /// Focus posture for the raw pixel transport after AX hit-testing has failed.
+/// （AX のヒットテストが失敗し、生のピクセル送信に切り替えたときのフォーカスの扱い方）
+/// 【補足】pixel_activation_policy() で決まり、focus_guard による前面化の抑制方法を切り替える。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PixelActivationPolicy {
     /// Standard background delivery: suppress activation of the target.
+    /// （標準のバックグラウンド配送: 対象アプリのアクティブ化を抑制する）
     SuppressTarget,
     /// Left-click with a concrete window: intentionally make the target
     /// AppKit-active without raising it, while suppressing every other app.
+    /// （ウィンドウ指定の左クリック: 対象を前面に上げずに AppKit 上アクティブにし、他アプリのアクティブ化は抑える）
     AllowTargetWithoutRaise,
     /// Explicit foreground rung owns its brief activation and restoration.
+    /// （明示的な foreground 指定: 一時的な前面化と元への復帰をその経路自身が担う）
     ForegroundAssist,
 }
 
+// 【補足】リスト行などの「選択」をピクセルクリックで行う際の座標（画面座標とウィンドウ内座標の組）。
 #[derive(Clone, Copy, Debug)]
 struct SelectionPixelTarget {
     screen_x: f64,
@@ -144,6 +168,9 @@ struct SelectionPixelTarget {
     window_y: f64,
 }
 
+// 【補足】app_context クリックの実行記録を作る。使った経路（AX 操作 / HID / PID 宛て CGEvent）と、
+// 要求した配送方法（前面/背面）・実際の配送方法を記録する。効果は常に Unverifiable（確認不能）。
+// AX 操作を前面指定で行った場合、実際に前面化されたかは分からないので Unknown とする。
 fn app_click_record(accessibility: bool, foreground: bool) -> ActionExecutionRecord {
     ActionExecutionRecord::builder(
         ActionEffect::Unverifiable,
@@ -171,6 +198,9 @@ fn app_click_record(accessibility: bool, foreground: bool) -> ActionExecutionRec
     .expect("app click record is valid")
 }
 
+// 【補足】要素の矩形 rect とウィンドウの矩形 window（どちらも [x, y, 幅, 高さ]）の「重なり部分」の中心を返す。
+// 例: 長い文書のテキスト領域は画面外まで伸びているので、単純な中心だとウィンドウ外を押してしまう。
+// 値が NaN/無限大、幅や高さが 0 以下、重なりが無い場合は None（クリック不能）。
 fn app_element_click_point(rect: [f64; 4], window: [f64; 4]) -> Option<(f64, f64)> {
     if !rect.iter().chain(window.iter()).all(|v| v.is_finite())
         || rect[2] <= 0.0
@@ -192,6 +222,13 @@ fn app_element_click_point(rect: [f64; 4], window: [f64; 4]) -> Option<(f64, f64
         .then_some((left + (right - left) / 2.0, top + (bottom - top) / 2.0))
 }
 
+// 【補足】app_context のフォアグラウンドクリック前に「この座標を押すと確かに対象ウィンドウに当たる」ことを
+// 確認する安全装置（drag.rs の prepare_foreground_drag と同じ考え方）。手順:
+//   1. 対象アプリのフォーカス中ウィンドウを取得し、pid と window_id が期待どおりか確認、AXRaise で前面へ。
+//   2. 最大 900ms、20ms 間隔で (x, y) の AX 要素を取得し、AXParent を最大 40 段たどって対象ウィンドウの
+//      子孫かを確認（ファイル選択パネルのように別ウィンドウ ID を持つ部品にも対応するため）。
+//   3. 加えて最前面プロセス・フォーカス中ウィンドウが対象と一致したら Ok。期限切れならマウス入力を送らずエラー。
+// CFType::wrap_under_create_rule は取得した CF オブジェクトをスコープ終了時に自動解放させるラッパー（RAII）。
 fn prepare_app_pointer(pid: i32, window_id: u32, x: f64, y: f64) -> anyhow::Result<()> {
     use crate::ax::bindings::*;
     use core_foundation::base::CFType;
@@ -262,6 +299,10 @@ fn prepare_app_pointer(pid: i32, window_id: u32, x: f64, y: f64) -> anyhow::Resu
     }
 }
 
+// 【補足】クリック前後の AXSelected（選択状態）を比べて「選択できた」と確認できるか判定する。
+// - 修飾キーなし: クリック後に選択されていれば成功。
+// - 修飾キーあり（cmd/shift で複数選択）: 選択状態が変化し、かつ既に選ばれていた他の行が保たれていること。
+//   修飾キーが効かず普通のクリックになると他の選択が外れるので、それを失敗として検出できる。
 fn selection_readback_confirms(
     before: bool,
     after: bool,
@@ -275,6 +316,7 @@ fn selection_readback_confirms(
     }
 }
 
+// 【補足】要素が公開している AX 操作のうち、クリック相当として使うものを選ぶ（AXPick を AXPress より優先）。
 fn preferred_click_action(actions: &[String]) -> Option<&'static str> {
     ["AXPick", "AXPress"]
         .into_iter()
@@ -285,6 +327,9 @@ fn is_editable_focus_role(role: &str) -> bool {
     matches!(role, "AXComboBox" | "AXTextField")
 }
 
+// 【補足】選択状態の読み戻し（read-back）のタイミング設定: 最大 500ms 待つ、25ms ごとに確認、
+// 最初に 200ms 落ち着くのを待つ、成功を観測したら 250ms 後にもう一度確認して安定を確かめる。
+// 使用箇所はこのファイル後半の選択読み戻しループ（AX 経路のピクセル選択フォールバック）。
 const SELECTION_READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 const SELECTION_READBACK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 const SELECTION_READBACK_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
@@ -311,6 +356,15 @@ fn pixel_activation_policy(
 /// than the private focus recipe's return value. The recipe can be unavailable
 /// or partially fail while the raw click still makes the target AppKit-active;
 /// in that case the allow-target suppression lease will not restore it for us.
+///
+/// 日本語
+/// 背面へのピクセルクリックの後に、元に戻すべき「直前の最前面アプリ」の pid を返す。
+///
+/// この判断は、非公開のフォーカス操作手順（private focus recipe）の戻り値ではなく、実際に観測した
+/// アプリの状態に基づく。その手順は使えなかったり一部失敗したりしても、生のクリック自体で対象が
+/// AppKit 上アクティブになることがある。その場合、allow-target の抑制リースは元に戻してくれない。
+/// 【補足】AllowTargetWithoutRaise ポリシーで、もともと前面でなかった対象がクリック後に前面になっていたら、
+/// 元の最前面アプリ（prior_front）を返して呼び出し側に復帰させる。それ以外は None（何もしない）。
 fn background_pixel_restore_pid(
     activation_policy: PixelActivationPolicy,
     prior_front: Option<i32>,
@@ -428,6 +482,7 @@ impl Tool for ClickTool {
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
 
+        // 【補足】app_context=true はアプリ単位のクリック経路（このファイル後半の invoke_app_click）へ丸ごと委譲する。
         if args.bool_or("app_context", false) {
             return invoke_app_click(Arc::clone(&self.state), args).await;
         }
@@ -529,6 +584,9 @@ impl Tool for ClickTool {
                 // at the global HID tap so WindowServer delivers to the window
                 // actually visible at this point. PID-posting here would silently
                 // turn the foreground contract back into background delivery.
+                // desktop スコープは明示的に前面・画像ベースの操作なので、グローバル HID タップに送り、
+                // WindowServer がその位置に実際に見えているウィンドウへ配送するようにする。
+                // ここで PID 宛てに送ると、前面で操作するという約束がこっそり背面配送に戻ってしまう。
                 let modifier_refs: Vec<&str> =
                     desktop_modifiers.iter().map(String::as_str).collect();
                 crate::input::mouse::click_at_xy_desktop_with_modifiers(
@@ -645,6 +703,11 @@ impl Tool for ClickTool {
         // collapse to a plain click once AppKit resolves the gesture. Refuse
         // that false-success path. The explicit foreground rung uses physical
         // HID modifier transitions under an exact-window activation guard.
+        // PID 宛てに送ったキーの状態変化は、一度の AX 確認では正しく見えても、AppKit がジェスチャーを
+        // 解釈した時点で普通のクリックに崩れることがある。この「見かけだけ成功」を避けるため拒否する。
+        // 明示的な foreground 指定では、対象ウィンドウを厳密に確認したうえで物理的な HID の修飾キー操作を使う。
+        // 【補足】つまり macOS では cmd/shift 付きクリックは delivery_mode=foreground かつ window_id 必須。
+        // 拒否結果の "escalation" は、次にどの配送方法で再試行すべきかをエージェントに伝える。
         if !modifiers.is_empty() && (!delivery_mode.is_foreground() || window_id.is_none()) {
             return ToolResult::error(
                 "click modifiers require delivery_mode:\"foreground\" and window_id on macOS; \
@@ -666,6 +729,10 @@ impl Tool for ClickTool {
             // concurrent get_window_state on the same (pid, window_id) while
             // this click is mid-flight (use-after-free → daemon crash). The
             // guard lives to the end of this method, past the AX action below.
+            // AX 要素指定の経路。要素をキャッシュから取り出す際に参照を保持（retain）する。これにより、
+            // 同じ (pid, window_id) に対する並行の get_window_state が、クリック処理中に要素を解放する
+            // （解放済みメモリの使用 → デーモンのクラッシュ）ことを防ぐ。このガードは下の AX 操作が終わるまで、
+            // このメソッドの最後まで生存する。
             let element_guard = match element_cache.get_element_retained(pid, wid, idx) {
                 Some(e) => e,
                 None => {
@@ -704,6 +771,8 @@ impl Tool for ClickTool {
                 None
             };
 
+            // 【補足】中央ボタンは下でピクセルクリックになるため、LibreOffice ならここで拒否する。
+            // 左/右ボタンは AX 操作なので拒否しないが、pixel_refusal は後の選択フォールバック可否の判定にも使う。
             let pixel_refusal = libreoffice_pixel_refusal(apps::bundle_id_for_pid(pid).as_deref());
             if button_str == "middle" {
                 if let Some(refusal) = pixel_refusal {
@@ -885,6 +954,10 @@ impl Tool for ClickTool {
             // itself via FocusGuard. After the action returns, detect any
             // new-window / foreground side-effects and append a one-liner
             // suffix matching Swift's wording.
+            // フォーカス抑制の囲み処理（Swift の WindowChangeDetector + FocusGuard に相当）。
+            // 操作前の最前面アプリを記録し、スナップショット時に全体向け（ワイルドカード）の抑制を有効化し、
+            // さらに AX 操作の間は FocusGuard で対象を絞った抑制を有効にする。操作後は新しいウィンドウの出現や
+            // 前面化といった副作用を検出し、Swift と同じ文言の 1 行を結果の末尾に付け足す。
             let prior_front = apps::frontmost_pid();
             let foreground = delivery_mode.is_foreground();
             let snapshot = if foreground {
@@ -907,6 +980,13 @@ impl Tool for ClickTool {
             // ないセッションが共有の default のカーソルを誤って光らせたり状態を上書きしたりしないようにする。
             let ck = cursor_key.clone();
             let selection_modifiers = modifiers.clone();
+            // 【補足】perform_ax_click() の戻り値は (メッセージ, WebKit 待機が必要か, 空振りの疑いがあるか,
+            // 効果を読み戻しで確認できたか, ピクセル選択で実行したか) のタプル。foreground 時はこれに
+            // 「実際に前面化できたか（fronted）」を加えた組を返す。
+            // foreground では修飾キーの有無で前面化の方式を変える:
+            //   - 修飾キーあり → with_foreground_hid_activation（物理 HID の修飾キー状態を相手に見せるため）
+            //   - 修飾キーなし → with_foreground_assist（一時的に前面化して操作後に元へ戻す。前面化できたかを返す）
+            // 操作後 150ms 待つのは、元のアプリへ戻す前に一時的な UI（メニュー等）が落ち着くのを待つため【推測】。
             let result = focus_guard::with_focus_suppressed(
                 if foreground { None } else { Some(pid) },
                 prior_front,
@@ -1168,6 +1248,13 @@ impl Tool for ClickTool {
             // hit-test or routed events land on a same-process sibling. Gate
             // BEFORE the AX hit-test backend and any cursor/dispatch work.
             // delivery_mode:"foreground" stays the explicit last resort.
+            // macOS のバックグラウンド入力 v1 による「対象ウィンドウの厳密確認」。ウィンドウを指定した
+            // 背面のピクセル操作は座標を対象にしており、その座標は対象ウィンドウが現在のもので、かつ
+            // 最小化・非表示でないときにしか意味を持たない。古い対象のままだと、PID 単位のヒットテストや
+            // 送ったイベントが同じプロセスの別ウィンドウに当たってしまう。そのため AX ヒットテストや
+            // カーソル移動・送信より前に判定する。delivery_mode:"foreground" は引き続き明示的な最後の手段。
+            // 【補足】held_by_current_task: invoke_app_click 等の呼び出し元が既に同じ PID の利用権（リース）を
+            // 持っている場合は二重取得（自分自身との待ち合わせ＝デッドロック）を避けるため判定を省く。
             let mutation_lease_held = crate::background_mutation::held_by_current_task(pid);
             let _mutation_lease = if !delivery_mode.is_foreground() && !mutation_lease_held {
                 if let Some(wid) = window_id {
@@ -1193,6 +1280,13 @@ impl Tool for ClickTool {
             // backend after resolving the requested screen point. This keeps
             // targeting (PX) orthogonal to delivery (AX) and avoids making a
             // Chromium/AppKit window key merely to satisfy first-mouse rules.
+            // 背面のピクセル（PX）操作でも、指定した画面上の点を解決した後は、アクセシビリティ（AX）による
+            // 配送手段を使える。こうして「どこを狙うか（PX）」と「どう届けるか（AX）」を独立させ、
+            // first-mouse の規則（非アクティブウィンドウへの最初のクリックはアクティブ化に使われる）を満たすためだけに
+            // Chromium/AppKit のウィンドウをキーウィンドウにすることを避ける。
+            // 【補足】条件は「背面・ウィンドウ指定・左ボタン・1 回・修飾キーなし」。その座標にある AX 要素へ
+            // AXPress（action="focus" ならフォーカス設定）を行い、成功すればマウスイベントは送らずに終える。
+            // 要素が見つからない・別ウィンドウのもの等で Ok(None) のときは、下の通常のピクセル経路に進む。
             if !delivery_mode.is_foreground()
                 && window_id.is_some()
                 && button_str == "left"
@@ -1343,6 +1437,10 @@ impl Tool for ClickTool {
             // A pixel click can land on a "Sign In" button that opens a sheet
             // or a Safari link that activates a new tab — same side-effect
             // shape as the AX path, so we wrap identically.
+            // ピクセルクリックでも、シートを開く「Sign In」ボタンや、新しいタブを開く Safari のリンクに
+            // 当たることがある。AX 経路と同じ種類の副作用なので、同じように囲む。
+            // 【補足】activation_policy ごとにスナップショットの抑制方法を変える: SuppressTarget は全面抑制、
+            // AllowTargetWithoutRaise は対象 pid のアクティブ化だけ許可、ForegroundAssist は抑制しない。
             let prior_front = apps::frontmost_pid();
             let snapshot = match activation_policy {
                 PixelActivationPolicy::SuppressTarget => {
@@ -1362,6 +1460,11 @@ impl Tool for ClickTool {
             // is required by Chromium gates and remote-HID proxies such as
             // iPhone Mirroring. Re-pin after the focus record because changing
             // AppKit active state can disturb overlay ordering.
+            // 元の Rust 移植で切り離されたままだった、Swift 版の背面クリックの前処理を復活させる。これは
+            // ウィンドウを前面に上げたり重なり順を変えたりせずに、対象を AppKit 上アクティブにするもので、
+            // Chromium の判定や iPhone ミラーリングのようなリモート HID プロキシで必要になる。
+            // AppKit のアクティブ状態を変えるとオーバーレイの重なり順が乱れることがあるため、
+            // フォーカス記録の後でオーバーレイを再固定（PinAbove）する。
             let focus_without_raise =
                 if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
                     let wid = window_id.expect("activation policy requires window_id");
@@ -1402,6 +1505,10 @@ impl Tool for ClickTool {
             // Surface 5: route to the right/middle CGEvent primitives when
             // button != left. Left-button path stays on the existing Chromium-
             // routed `click_at_xy_with_window_local` for back-compat.
+            // Surface 5: button が left 以外なら、右/中央ボタン用の CGEvent プリミティブに振り分ける。
+            // 左ボタンは後方互換のため、既存の Chromium 向け click_at_xy_with_window_local 経路のまま。
+            // 【補足】focus_guard への第 1 引数は「前面化を抑えたい pid」。SuppressTarget のときだけ対象を抑え、
+            // それ以外（対象のアクティブ化を許す/明示的に前面化する）では None を渡す。
             let button_kind = button_str.clone();
             let result = focus_guard::with_focus_suppressed(
                 if activation_policy == PixelActivationPolicy::SuppressTarget {
@@ -1443,11 +1550,15 @@ impl Tool for ClickTool {
                                     crate::input::mouse::middle_click_at_xy(pid, screen_x, screen_y, &m)
                                 }
                                 // "left" (default) or anything else — preserve legacy left-click path.
+                                // "left"（既定）またはそれ以外 — 従来の左クリック経路を維持する。
                                 _ => {
                                     // When we know the window_id, pass the window-local coordinates so
                                     // `click_at_xy_with_window_local` can stamp `CGEventSetWindowLocation`
                                     // and Chromium-specific fields (f40, f51, f58, f91, f92) onto events
                                     // for better backgrounded-target delivery.
+                                    // window_id が分かっていればウィンドウ内座標を渡す。これにより
+                                    // CGEventSetWindowLocation と Chromium 固有のフィールド（f40, f51, f58, f91, f92）を
+                                    // イベントに書き込み、背面の対象へ届きやすくする。
                                     if let Some(wid) = window_id {
                                         return crate::input::mouse::click_at_xy_with_window_delivery(
                                             pid, screen_x, screen_y,
@@ -1463,6 +1574,8 @@ impl Tool for ClickTool {
                         // Foreground rung: brief front → click → restore.
                         // Returns whether the window was ACTUALLY fronted, so the
                         // reported `path` honestly reflects the rung that ran.
+                        // 前面化の段階: 一時的に前面化 → クリック → 元に戻す。
+                        // ウィンドウが「実際に」前面化されたかを返し、結果の `path` が実際に使った段階を正直に示すようにする。
                         match (fg, window_id, has_modifiers) {
                             (true, Some(wid), true) => {
                                 crate::input::skylight::with_foreground_hid_activation(
@@ -1496,6 +1609,13 @@ impl Tool for ClickTool {
             // self-activate even when that recipe is unavailable. Do not
             // overwrite a different app here; the wildcard suppression lease
             // handles genuine side effects.
+            // 前面に上げない（no-raise）フォーカス記録により、ウィンドウの重なり順は変わっていないのに
+            // NSWorkspace が対象をアクティブと報告することがある。クリックをキューに入れた後も対象が最前面と
+            // 報告されていれば、元のアプリに戻す。判断は focus_without_raise ではなく観測した状態に基づく:
+            // 非公開の手順は対象を一部アクティブにした後で失敗を返すことがあり、その手順が使えなくても生のクリックで
+            // 対象が自らアクティブになることもあるため。ここで別のアプリを上書きしてはならない。本物の副作用は
+            // ワイルドカードの抑制リースが扱う。
+            // 【補足】50ms 待つのは、クリックによるアクティブ化が NSWorkspace に反映されるのを待つため。
             if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
                 && prior_front != Some(pid)
             {
@@ -1522,6 +1642,9 @@ impl Tool for ClickTool {
                     // `with_foreground_assist` returns `false` when the fronting SPIs
                     // were unavailable and it clicked WITHOUT activation — report the
                     // background path in that case so `path` reflects the rung that ran.
+                    // 前面化用の SPI（非公開 API）が使えず、アクティブ化せずにクリックした場合、
+                    // with_foreground_assist は false を返す。その場合は背面経路として報告し、
+                    // `path` が実際に使った段階を示すようにする。
                     let (path, mode_label) = if fg && fronted {
                         ("cgevent_fg", "foreground CGEvent")
                     } else {
@@ -1550,6 +1673,9 @@ impl Tool for ClickTool {
     }
 }
 
+// 【補足】app_context クリックで AX 操作（AXPick/AXPress）を使えるか判定する。
+// 「左ボタン・1 回・修飾キーなし」の素朴なクリックだけが AX 操作に置き換え可能で、
+// それ以外（右クリック、ダブルクリック、修飾キー付き）はポインター操作が必要なので None を返す。
 fn app_semantic_action(
     actions: &[String],
     button: &str,
@@ -1563,6 +1689,18 @@ fn app_semantic_action(
     }
 }
 
+// 【補足】app_context=true のクリック本体。click / double_click（count=2 を付けて委譲）から呼ばれる。
+// 通常経路より「必ず正確なウィンドウを要求し、送る手段を事前に 1 つに決める」厳格な設計。手順:
+//   1. pid・要素指定を解決し、window_id が無ければ拒否。button/count を検証。
+//   2. 要素があれば AX 操作一覧を読む（完全に読めなければ拒否）。AX 操作で済むか（action）、
+//      編集可能なテキスト欄へのフォーカス設定で済むか（editable_focus）を判定。
+//   3. どちらでもなければポインター操作。要素の見えている部分の中心または x,y を画面座標に変換し、
+//      ウィンドウ外なら拒否する。
+//   4. 背面なら gate_background_window_action で可否判定し、カーソル演出の後に gate_again で再確認
+//      （演出の間に状況が変わっていないか）。
+//   5. focus_guard で囲んで送信。AX 操作 / フォーカス設定 / ポインター（前面は HID、背面は app_pointer）。
+//   6. ウィンドウ変化を観測し、結果と ActionExecutionRecord を返す。AX 操作がエラーを返しても
+//      新しいウィンドウが開いていれば「アプリは変化した」として成功扱いにする。
 pub(super) async fn invoke_app_click(state: Arc<ToolState>, args: Value) -> ToolResult {
     use cua_driver_core::background_input::BackgroundAction;
     use cua_driver_core::element_token::{resolve_element_args, ResolvedElement};
@@ -1861,6 +1999,8 @@ pub(super) async fn invoke_app_click(state: Arc<ToolState>, args: Value) -> Tool
 // AX によるクリックの実装。
 // ブロッキング処理。
 
+// 【補足】テキスト欄/コンボボックスに AXFocused=true を設定し、実際にフォーカスが移ったかを読み戻して確認する。
+// 戻り値の bool は「フォーカス移動を確認できたか」。設定自体がエラーなら UnconfirmedAxAction を返す。
 fn focus_editable_control(element: AXUIElementRef, pid: i32, role: &str) -> anyhow::Result<bool> {
     let before = unsafe { copy_string_attr(element, "AXValue") }
         .ok_or_else(|| anyhow::anyhow!("editable control value unavailable before focus"))?;
@@ -2231,6 +2371,8 @@ fn perform_ax_click(
 
 #[cfg(test)]
 mod selection_fallback_tests {
+    // 【補足】選択状態の読み戻し判定 selection_readback_confirms() の真理値表テスト。
+    // 引数は (クリック前の選択, クリック後の選択, 修飾キーあり, 他の選択行が保たれたか)。
     use super::selection_readback_confirms;
 
     #[test]
@@ -2286,6 +2428,8 @@ mod tests {
         }
     }
 
+    // 【補足】AX 操作がエラーを返したとき、「エラー」ではなく「送信済みだが効果不明」と報告することを検証する。
+    // 背面なら配送方法は background、前面なら実際に前面化できたか不明なので unknown になる。
     #[test]
     fn attempted_ax_error_publishes_uncertainty_without_confirming_delivery() {
         let error = UnconfirmedAxAction {
@@ -2305,6 +2449,8 @@ mod tests {
         }
     }
 
+    // 【補足】app_click_record() が要求した配送方法をそのまま記録し、効果の証拠（evidence）を持たないこと、
+    // AX 操作 + 前面指定のときだけ実際の配送が unknown になることを 4 通りの組み合わせで確認する。
     #[test]
     fn app_click_records_the_selected_delivery_without_effect_evidence() {
         for (accessibility, foreground, expected) in [
@@ -2329,6 +2475,8 @@ mod tests {
         }
     }
 
+    // 【補足】要素がウィンドウからはみ出している場合（縦長のテキスト領域、上にはみ出した要素など）に、
+    // ウィンドウ内に見えている部分の中心が選ばれることを具体的な座標で確認する。
     #[test]
     fn app_element_click_uses_the_part_inside_its_window() {
         let window = [195.0, 92.0, 656.0, 422.0];
@@ -2346,6 +2494,8 @@ mod tests {
         );
     }
 
+    // 【補足】ウィンドウと重ならない矩形（下端・右端にちょうど接するだけのものを含む）、幅や高さが 0 以下、
+    // NaN/無限大の矩形では None になる（＝誤った場所をクリックしない）ことを確認する。
     #[test]
     fn app_element_click_rejects_non_overlapping_and_invalid_frames() {
         let window = [195.0, 92.0, 656.0, 422.0];
@@ -2361,6 +2511,7 @@ mod tests {
         }
     }
 
+    // 【補足】要素が公開する操作に応じて AXPick > AXPress の優先順で選ばれ、どちらも無ければ None になることを確認する。
     #[test]
     fn implicit_click_selects_an_advertised_action_before_dispatch() {
         for (actions, expected) in [
@@ -2375,6 +2526,7 @@ mod tests {
         }
     }
 
+    // 【補足】右/中央ボタン、ダブルクリック、修飾キー付きは AX 操作に置き換えない（ポインター操作が必要）ことを確認する。
     #[test]
     fn only_single_unmodified_left_clicks_use_advertised_semantic_actions() {
         let press = vec!["AXPress".to_owned()];
@@ -2395,6 +2547,8 @@ mod tests {
         }
     }
 
+    // 【補足】フォーカス設定だけで済ませる対象は 1 行入力（AXTextField）とコンボボックスに限ることを確認する。
+    // 一般のテキスト領域（AXTextArea）は LibreOffice Writer の特別扱いを除き対象外。
     #[test]
     fn generic_text_areas_do_not_use_field_focus_shortcut() {
         assert!(!is_editable_focus_role("AXTextArea"));
@@ -2500,6 +2654,10 @@ mod tests {
     /// click with an exact window may intentionally activate the target
     /// without raising it. Other background buttons retain strict suppression,
     /// and the explicit foreground rung owns its separate activation.
+    ///
+    /// Swift から Rust への移植時の抜けに対する回帰テスト。正確なウィンドウ指定付きの生の背面左クリックだけが、
+    /// 対象を前面に上げずに意図的にアクティブ化してよい。他のボタンの背面クリックは厳格な抑制を保ち、
+    /// 明示的な foreground 指定は独自のアクティブ化を行う。
     #[test]
     fn raw_background_left_click_restores_focus_without_raise_policy() {
         assert_eq!(
@@ -2528,6 +2686,11 @@ mod tests {
     /// recipe reporting full success. If that recipe is unavailable or only
     /// partially succeeds but the target is nevertheless observed frontmost,
     /// restore the user's prior app.
+    ///
+    /// 「前面に出さない」という約束は、非公開のアクティブ化手順が完全成功を報告するかどうかに依存してはならない。
+    /// その手順が使えない・一部しか成功しない場合でも、対象が最前面になったと観測されたら、
+    /// ユーザーが元々使っていたアプリに戻す。
+    /// 【補足】一方で、無関係なアプリが最前面になった場合や SuppressTarget の経路では None（何もしない）ことも確認する。
     #[test]
     fn failed_private_activation_still_restores_observed_target_focus() {
         assert_eq!(

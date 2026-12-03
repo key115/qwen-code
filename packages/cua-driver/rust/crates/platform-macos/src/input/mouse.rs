@@ -9,6 +9,32 @@
 //! (Swift reference: `attachAuthMessage: false`) — the auth envelope routes
 //! events through a direct Mach delivery path that bypasses
 //! cgAnnotatedSessionEventTap, which Chromium's window handler subscribes to.
+//!
+//! 日本語
+//! SLEventPostToPid（SkyLight の非公開 API＝SPI）を使って、バックグラウンドのアプリへ
+//! マウスイベントを合成して送る。古い OS では公開 API の CGEvent::post_to_pid にフォールバックする。
+//!
+//! SLEventPostToPid は IOHIDPostEvent の経路を通るため、次の利点がある。
+//! - CGSTickleActivityMonitor が呼ばれる（Catalyst / Chromium が入力を「本物」と認めるのに必要）
+//! - CGEventPostToPid では届かない Mac Catalyst のウィンドウにも届く
+//!
+//! マウスイベントには SLSEventAuthenticationMessage（認証エンベロープ）を付けない
+//! （Swift 参照実装でも `attachAuthMessage: false`）。認証エンベロープを付けると、イベントは
+//! Mach の直接配送経路を通り、Chromium のウィンドウハンドラーが購読している
+//! cgAnnotatedSessionEventTap を素通りしてしまうため。
+//!
+//! 【補足】このファイルの役割: クリック・ドラッグ・スクロールなどのマウス操作を
+//! macOS のネイティブイベント（CGEvent）として組み立て、対象プロセス（pid）へ送る低水準層。
+//! - 主な呼び出し元: src/tools/click.rs, right_click.rs, double_click.rs, drag.rs, scroll.rs
+//!   （エージェントが呼ぶ「ツール」の実装）、src/browser/setup_ui.rs。
+//! - 送信方式は大きく 2 種類ある。
+//!   1. PID 宛て（バックグラウンド操作）: ユーザーの作業中ウィンドウを前面に出さずに、
+//!      特定アプリへだけイベントを届ける。SkyLight SPI と公開 API の 2 経路を使い分ける。
+//!   2. グローバル HID タップ宛て（`*_desktop` / `*_foreground*`）: 本物のマウス操作と同じく、
+//!      画面上で一番手前にあるものへ届く。実カーソルも動く。
+//! - CGEvent の整数フィールド（f40, f51, f58, f91, f92 など）に値を書き込む「スタンプ」処理で、
+//!   Chromium や AppKit がイベントを正しいウィンドウ・正しいジェスチャーとして扱えるようにしている。
+//! - SkyLight 関数の解決（dlsym）は src/input/skylight.rs が担当する。
 
 use core_graphics::{
     event::{CGEvent, CGEventFlags, CGEventType, CGMouseButton},
@@ -17,6 +43,11 @@ use core_graphics::{
 };
 use foreign_types::ForeignType;
 
+// 【補足】マウスイベントをどの経路で送るかの方針。
+// - Both: SkyLight と公開 API の両方で送る（従来の「念のため両方」方式）。
+// - SkyLightPreferred: SkyLight が使えればそれだけ、使えなければ公開 API だけ（1 回だけ送る）。
+// - PublicOnly: 公開 API（CGEvent::post_to_pid）だけを使う。
+// Rust の enum は Java の enum と似ているが、`#[derive(...)]` で比較・コピー・デバッグ表示を自動実装している。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MousePostMode {
     Both,
@@ -24,6 +55,9 @@ enum MousePostMode {
     PublicOnly,
 }
 
+// 【補足】ウィンドウ指定クリックの配送方式。ツール引数の delivery_mode（background / foreground）に対応する。
+// Background は Chromium 互換のスタンプ付きレシピ（click_at_xy_chromium）、
+// Foreground は公開 API だけを使う通常のクリック（click_at_xy_inner）に振り分けられる。
 #[derive(Clone, Copy)]
 pub enum WindowClickDelivery {
     Background,
@@ -40,6 +74,7 @@ impl WindowClickDelivery {
     }
 }
 
+// 【補足】MousePostMode と SkyLight の利用可否から決まる「実際の送信経路」。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PostRoute {
     SkyLight,
@@ -47,6 +82,8 @@ enum PostRoute {
     Both,
 }
 
+// 【補足】送信方針（mode）と SkyLight SPI が解決できたかどうかから、実際の送信経路を決める純粋関数。
+// `MousePostMode::SkyLightPreferred if skylight_available` の `if` はマッチガード（条件付きの分岐）。
 fn post_route(mode: MousePostMode, skylight_available: bool) -> PostRoute {
     match mode {
         MousePostMode::Both => PostRoute::Both,
@@ -55,6 +92,10 @@ fn post_route(mode: MousePostMode, skylight_available: bool) -> PostRoute {
     }
 }
 
+// 【補足】すべての PID 宛てマウスイベントの最終的な送信口。
+// テストビルド（`#[cfg(test)]`）のときは、同名の変数 `available` を再定義（シャドーイング）して
+// テストが指定した SkyLight 可否を使い、さらに post_sink にイベントを記録して実際の送信を省く。
+// これにより、macOS の実イベント送信をせずに「どの経路で何回送ったか」をテストで検証できる。
 fn dispatch_mouse_event(mode: MousePostMode, pid: i32, event: &CGEvent) {
     let available = crate::input::skylight::is_available();
     #[cfg(test)]
@@ -88,6 +129,11 @@ fn dispatch_mouse_event(mode: MousePostMode, pid: i32, event: &CGEvent) {
 /// 背面にある対象用のウィンドウ内座標。`window_local` が `Some((wx, wy))` の
 /// 場合、SPI の `CGEventSetWindowLocation` でウィンドウ内の点をイベントに
 /// 記録し、WindowServer がその点を直接ヒットテストに使えるようにする。
+///
+/// 【注意: 実装との差異】上の説明は `window_local` 引数に触れているが、この関数には
+/// その引数が無く、ウィンドウ内座標は常に None で送る。ウィンドウ内座標を指定したい場合は
+/// `click_at_xy_with_window_local` / `click_at_xy_with_window_delivery` を使う。
+/// 【補足】送信方針は MousePostMode::Both（SkyLight と公開 API の両方に送る）。
 pub fn click_at_xy(
     pid: i32,
     x: f64,
@@ -119,6 +165,7 @@ pub fn click_at_xy(
 /// PID 宛ての `click_at_xy` と異なり、実際の最前面と重なり順に従い、
 /// その点で見た目に一番上にあるものへ届く。これはバックグラウンド操作の
 /// 仕様を補完する、画面を見てフォアグラウンドを操作する方式である。
+// 【補足】修飾キー無し・カーソルを元に戻さない版。実処理は click_at_xy_desktop_inner。
 pub fn click_at_xy_desktop(x: f64, y: f64, count: usize, button: &str) -> anyhow::Result<()> {
     click_at_xy_desktop_inner(x, y, count, button, &[], false)
 }
@@ -154,6 +201,13 @@ pub fn click_at_xy_desktop_with_modifiers_preserving_cursor(
     click_at_xy_desktop_inner(x, y, count, button, modifiers, true)
 }
 
+// 【補足】グローバル HID クリックの共通実装。処理手順:
+//   1. preserve_cursor が true なら、現在のカーソル位置（prior）を記録しておく。
+//   2. ボタン種別から「押下イベント型・解放イベント型・ボタン」を決める。
+//   3. 実カーソルを対象点へワープさせ、40ms 待って WindowServer に反映させる。
+//   4. 修飾キーを実際に押した状態にしたうえで、押下→28ms→解放 を count 回送る（ダブルクリック等）。
+//   5. 40ms 待ってから、必要なら記録しておいたカーソル位置へ戻す。
+// HID タップ宛てなので pid 指定は無く、画面上で一番手前のウィンドウが受け取る。
 fn click_at_xy_desktop_inner(
     x: f64,
     y: f64,
@@ -166,6 +220,7 @@ fn click_at_xy_desktop_inner(
     use core_graphics::event::CGEventTapLocation;
     let source = crate::input::new_event_source()
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    // 【補足】空のイベントを 1 つ作り、その location() で現在のカーソル位置を取得するテクニック。
     let prior = if preserve_cursor {
         Some(
             CGEvent::new(source.clone())
@@ -210,6 +265,9 @@ fn click_at_xy_desktop_inner(
     // ヒットテストが移動前ではなく移動後の点で行われるようにする。
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
     std::thread::sleep(std::time::Duration::from_millis(40));
+    // 【補足】with_global_modifier_keys（src/input/keyboard.rs）は、指定の修飾キーを HID で押下し、
+    // クロージャー実行後に必ず解放するヘルパー。クロージャーには修飾キーのフラグ（flags）が渡される。
+    // MOUSE_EVENT_CLICK_STATE に 1, 2, ... を設定すると、OS はそれをシングル／ダブルクリックとして解釈する。
     let result = super::keyboard::with_global_modifier_keys(modifiers, |flags| {
         for pair_index in 0..count.max(1) {
             let down = CGEvent::new_mouse_event(source.clone(), down_ty, point, btn)
@@ -267,6 +325,9 @@ pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
 /// グローバル HID キューを通じて、論理画面座標の指定点にあるフォアグラウンドの
 /// 画面をスクロールする。方向と量を明示する cua-driver の契約を
 /// 保ち、computer-server の pynput によるホイール動作に合わせる。
+///
+/// 【補足】主な呼び出し元は src/tools/scroll.rs（デスクトップ対象のスクロール）。
+/// 実カーソルを指定点へ移動してから、ticks 回だけホイールイベントを HID タップへ送る。
 pub fn scroll_wheel_desktop(
     x: f64,
     y: f64,
@@ -288,6 +349,8 @@ pub fn scroll_wheel_desktop(
         // 処理できない。macOS のデスクトップで動作実績のある pynput は、ピクセル単位（PIXEL）、
         // null のソースを使い、ホイールの論理的な1目盛りを10ピクセルに換算する。この規約を
         // そのまま使い、直接移動した実際のポインターと無関係な合成ソースの状態を添えない。
+        // 【補足】1 目盛りあたりの移動量を 12 で割ってピクセル量にし、±100 に制限する
+        // （例: 120 → 10 ピクセル。120 は Windows の WHEEL_DELTA に合わせた単位と思われる【推測】）。
         let wheel_y = (delta_y_per_tick / 12).clamp(-100, 100);
         let wheel_x = (delta_x_per_tick / 12).clamp(-100, 100);
         let event_ref = unsafe {
@@ -322,10 +385,14 @@ pub fn scroll_wheel_desktop(
 /// 公開のデスクトップクリック経路よりも意図的に用途を絞っている。
 /// 承認済みで範囲の限られたセットアップ手順で、アクセシビリティ要素によって
 /// 対象の点とウィンドウを厳密に確認した後にだけ使用する。
+// 【補足】呼び出し元は src/browser/setup_ui.rs（ブラウザ拡張のセットアップ画面で、
+// アクセシビリティで位置を確認したボタンを押す処理）。
 pub fn click_at_xy_desktop_preserving_cursor(x: f64, y: f64) -> anyhow::Result<()> {
     click_at_xy_desktop_inner(x, y, 1, "left", &[], true)
 }
 
+// 【補足】`extern "C"` ブロックは C 関数（ここでは CoreGraphics フレームワーク）の宣言。
+// Java の JNI の native メソッド宣言に近く、呼び出しは `unsafe` ブロック内で行う必要がある。
 extern "C" {
     /// Quartz's non-variadic scroll-event constructor. The public desktop
     /// path intentionally passes a null source to match real mouse-controller
@@ -381,6 +448,10 @@ pub fn click_at_xy_with_window_local(
     )
 }
 
+/// 【補足】ウィンドウ指定クリックの振り分け口。
+/// delivery が Background なら Chromium 互換の 5〜7 イベントのレシピ（click_at_xy_chromium）、
+/// Foreground なら公開 API だけを使う通常クリック（click_at_xy_inner, MousePostMode::PublicOnly）。
+/// 主な呼び出し元: src/tools/click.rs, src/tools/double_click.rs。
 #[allow(clippy::too_many_arguments)]
 pub fn click_at_xy_with_window_delivery(
     pid: i32,
@@ -410,6 +481,12 @@ pub fn click_at_xy_with_window_delivery(
     }
 }
 
+// 【補足】PID 宛ての左クリックの共通実装。手順:
+//   1. イベントソースと修飾キーフラグを用意する。
+//   2. window_id が分かっていればクリックグループ ID を作る（全イベントで共通の値）。
+//   3. 修飾キーを対象 pid に押した状態にして、mouseMoved（プライマー）を送る。
+//   4. 押下→28ms→解放 の組を count 回送る。click_state を 1, 2, ... と増やしてダブルクリック等を表す。
+// `|| { ... }` は引数無しのクロージャー（Java のラムダ式に相当）。
 fn click_at_xy_inner(
     pid: i32,
     x: f64,
@@ -429,6 +506,10 @@ fn click_at_xy_inner(
 
     // Shared click-group ID (f58) when window_id is known: keeps all pairs
     // in one gesture so WindowServer / Chromium coalesce them correctly.
+    // 日本語
+    // window_id が分かっているときは、共通のクリックグループ ID（フィールド f58）を付ける。
+    // これで全ての押下・解放の組が 1 つのジェスチャーとして扱われ、WindowServer / Chromium が正しくまとめられる。
+    // 【補足】値は現在時刻のナノ秒部分を使っており、呼び出しごとにほぼ一意になる。
     let click_group_id: Option<i64> = wid.map(|_| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -441,6 +522,10 @@ fn click_at_xy_inner(
         // mouseMoved so an AppKit NSButton / NSView hit-tests the down at the
         // right point. Without it the synthetic mouseDown on a backgrounded
         // AppKit control is silently ignored.
+        // 日本語
+        // 最初に mouseMoved を送り、対象ウィンドウのカーソル追跡状態を整えておく。これにより
+        // AppKit の NSButton / NSView が押下を正しい位置でヒットテストする。これが無いと、
+        // バックグラウンドにある AppKit コントロールへの合成 mouseDown は黙って無視される。
         post_mouse_moved_primer_with_mode(
             pid,
             &source,
@@ -522,10 +607,25 @@ fn click_at_xy_inner(
 ///
 /// Returns whether the private focus-without-raise recipe succeeded. Event
 /// posting remains best-effort when the private APIs are unavailable.
+///
+/// 日本語
+/// 生のピクセル座標によるバックグラウンドクリックの準備として、対象アプリを
+/// AppKit 上でアクティブにする（ウィンドウを前面に出したり重なり順を変えたりはしない）。
+///
+/// Swift 実装では、スタンプ付きイベント列を送る直前にこれを実行していた。最初の Rust 移植版は
+/// SkyLight のプリミティブは残したものの、カーソルオーバーレイの再配置が未完成だったため
+/// この呼び出しを省いていた。呼び出し元はこの関数から戻った後でオーバーレイを再配置し、
+/// それからクリックのイベント列を送ること。
+///
+/// 戻り値は、非公開 API による「前面に出さずにフォーカスする」手順が成功したかどうか。
+/// 非公開 API が使えない場合でも、イベント送信はベストエフォートで続行する。
+/// 【補足】呼び出し元は src/tools/click.rs。実処理は skylight::activate_without_raise。
 pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
     let activated = crate::input::skylight::activate_without_raise(pid as libc::pid_t, wid);
     // Match Swift's settle interval so AppKit updates its active/key-window
     // routing before the mouseMoved + primer + target stream arrives.
+    // Swift と同じ待ち時間を取り、mouseMoved・プライマー・本番のイベント列が届く前に
+    // AppKit がアクティブ／キーウィンドウの配送先を更新できるようにする。
     std::thread::sleep(std::time::Duration::from_millis(50));
     activated
 }
@@ -552,6 +652,31 @@ pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
 ///  - `CGEventSetWindowLocation` per-event (window-local point)
 ///
 /// Posts through SkyLight once, with the public API used only when the SPI is absent.
+///
+/// 日本語
+/// Chromium 互換の左クリック手順のうち、スタンプ付きイベントを送る後半部分。
+/// Swift の `clickViaAuthSignedPost` に対応する。
+///
+/// イベント列は最初から最後まで PID／ウィンドウ指定で送る。バックグラウンド配送の場合、
+/// 呼び出し元は先に [`prepare_background_pixel_click`] を実行し、カーソルオーバーレイを
+/// 再配置してからこのイベント列に入ること。
+///  1. 対象座標でスタンプ付き `mouseMoved` を送る（f0=2、カーソル状態の下準備）。
+///  2. 画面外の (-1, -1) でプライマーの押下・解放を送る（f0=1/2）。DOM 要素に当てずに、
+///     Chromium のユーザーアクティベーション（user activation）の条件を満たすため。
+///  3. 実座標で本番の押下・解放の組を送る（f0=3/3）。clickState は 1→N。
+///
+/// すべてのイベントに付けるフィールド:
+///  - f0  = ジェスチャーの段階（移動=2、プライマー押下=1、プライマー解放=2、本番=3）
+///  - f1  = mouseEventClickState（シングルは 1、ダブルは 1→2）
+///  - f3  = 0（左ボタン）
+///  - f7  = 3（NSEventSubtypeTouch）
+///  - f40 = 対象 pid（Chromium の合成イベントフィルター用）
+///  - f51 / f91 / f92 = CGWindowID（ウィンドウへの振り分け用）
+///  - f58 = 全イベント共通のクリックグループ ID（ジェスチャーのまとめ用）
+///  - イベントごとに `CGEventSetWindowLocation`（ウィンドウ内座標）
+///
+/// SkyLight で 1 回だけ送る。SPI が無い場合にだけ公開 API を使う。
+/// 【補足】ダブルクリックより多い回数は 2 組に切り詰められる（count.clamp(1, 2)）。
 // The flattened arguments mirror the native event fields used by existing callers.
 // 引数を個別に並べた形は、既存の呼び出し元が
 // 使うネイティブイベントの各フィールドに対応する。
@@ -580,6 +705,9 @@ pub fn click_at_xy_chromium(
 
     // All 5 events share the same click-group ID so WindowServer / Chromium
     // treat the sequence as one gesture (Swift: field 58).
+    // 日本語
+    // 5 つのイベントすべてで同じクリックグループ ID を共有し、WindowServer / Chromium が
+    // 一連の操作を 1 つのジェスチャーとして扱うようにする（Swift ではフィールド 58）。
     let click_group_id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -594,26 +722,29 @@ pub fn click_at_xy_chromium(
         let set = |f: u32, v: i64| {
             crate::input::skylight::set_integer_field(ptr, f, v);
         };
-        set(0, phase); // kCGMouseEventNumber (gesture phase)
-        set(1, click_state); // kCGMouseEventClickState
-        set(3, 0); // kCGMouseEventButtonNumber (left)
-        set(7, 3); // kCGMouseEventSubtype (NSEventSubtypeTouch)
-        set(40, pid as i64); // Chromium synthetic-event filter
+        set(0, phase); // kCGMouseEventNumber (gesture phase) （ジェスチャーの段階）
+        set(1, click_state); // kCGMouseEventClickState （クリック回数の状態）
+        set(3, 0); // kCGMouseEventButtonNumber (left) （ボタン番号: 左）
+        set(7, 3); // kCGMouseEventSubtype (NSEventSubtypeTouch) （サブタイプ: タッチ）
+        set(40, pid as i64); // Chromium synthetic-event filter （Chromium の合成イベントフィルター）
         if window_id != 0 {
-            set(51, window_id); // windowNumber (NSEvent bridge equivalent)
-            set(91, window_id); // kCGMouseEventWindowUnderMousePointer
-            set(92, window_id); // kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent
+            set(51, window_id); // windowNumber (NSEvent bridge equivalent) （ウィンドウ番号。NSEvent へのブリッジ相当）
+            set(91, window_id); // kCGMouseEventWindowUnderMousePointer （マウス直下のウィンドウ）
+            set(92, window_id); // kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent （マウス直下でこのイベントを処理できるウィンドウ）
         }
-        set(58, click_group_id); // click-group ID (gesture coalescing)
+        set(58, click_group_id); // click-group ID (gesture coalescing) （クリックグループ ID。ジェスチャーのまとめ用）
         crate::input::skylight::set_window_location(ptr, local.0, local.1);
         event.set_flags(flags);
     };
 
+    // 【補足】送信は SkyLightPreferred（SkyLight があればそれだけ、無ければ公開 API だけ）で 1 回だけ。
+    // 両方に送ると Chromium が同じクリックを 2 回処理するおそれがあるため。【推測】
     let post = |event: &CGEvent| {
         dispatch_mouse_event(MousePostMode::SkyLightPreferred, pid, event);
     };
 
     // Step 1: mouseMoved at target (phase=2, clickState=0).
+    // 手順 1: 対象位置で mouseMoved を送る（phase=2、clickState=0）。
     let move_event = CGEvent::new_mouse_event(
         source.clone(),
         CGEventType::MouseMoved,
@@ -627,6 +758,8 @@ pub fn click_at_xy_chromium(
 
     // Step 2: off-screen primer click — opens Chromium user-activation gate
     // at an off-screen coordinate that can't hit any DOM element.
+    // 手順 2: 画面外でのプライマークリック。DOM 要素に当たらない画面外の座標で、
+    // Chromium のユーザーアクティベーションの条件を満たしておく。
     let primer_down = CGEvent::new_mouse_event(
         source.clone(),
         CGEventType::LeftMouseDown,
@@ -648,10 +781,13 @@ pub fn click_at_xy_chromium(
     stamp(&primer_up, off_local, 1, 2);
     post(&primer_up);
     // ≥1 frame so Chromium sees primer + target as separate gestures, not run-on.
+    // 1 フレーム以上空け、Chromium がプライマーと本番を別々のジェスチャーとして扱うようにする。
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     // Step 3: target click pair(s) with clickState stepped 1→N for double-click
     // coalescing (Chromium renderer coalesces pairs into dblclick when state=1→2).
+    // 手順 3: 本番のクリック（押下・解放の組）。ダブルクリックをまとめてもらうため clickState を 1→N と進める
+    // （Chromium のレンダラーは state が 1→2 の組を dblclick にまとめる）。
     for pair_index in 1..=click_pairs {
         let click_state = pair_index as i64;
 
@@ -754,6 +890,11 @@ pub fn drag_at_xy(
 /// カーソルオーバーレイがこれを使う理由は [`drag_at_xy_foreground_observed`] と
 /// 同じ。合成カーソルはボタンを離した後で終点に飛ぶの
 /// ではなく、実際に送った経路に沿って動く必要がある。
+///
+/// 【補足】主な呼び出し元は src/tools/drag.rs。`F: FnMut(f64, f64)` は「座標を受け取る、
+/// 状態を変更してよいクロージャー」を表すジェネリクス（Java の BiConsumer<Double, Double> に近い）。
+/// 処理手順: 始点で押下 → steps 回の補間ドラッグイベント → 50ms 待機 → 終点で解放
+/// →（foreground_release なら HID でも解放を再送）→ 100ms 待機。
 #[allow(clippy::too_many_arguments)]
 pub fn drag_at_xy_observed<F>(
     pid: i32,
@@ -809,6 +950,7 @@ where
         DragButton::Middle => 2,
     };
 
+    // 【補足】window_id が分かっている場合だけ、全イベント共通のクリックグループ ID を作る。
     let click_group_id: Option<i64> = wid.map(|_| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -816,6 +958,7 @@ where
             .subsec_nanos() as i64
     });
 
+    // 【補足】steps は最低 1。1 ステップあたりの待ち時間 = 全体時間 / ステップ数。
     let steps = steps.max(1);
     let step_delay_ms = if steps > 1 {
         duration_ms / steps as u64
@@ -877,6 +1020,8 @@ where
         // A frontmost Chromium surface can consume PID-routed down/move
         // events yet filter the synthetic release. Re-post only the release
         // through the HID tap while the foreground assist still holds focus.
+        // 最前面の Chromium の画面は、PID 宛ての押下・移動は受け取るのに、合成された解放イベントだけを
+        // 除外することがある。フォアグラウンド補助でフォーカスを保っている間に、解放だけを HID タップ経由で再送する。
         up.post(CGEventTapLocation::HID);
     }
     // Chromium may process the final pointerup on the next run-loop turn. In
@@ -940,6 +1085,10 @@ pub fn drag_at_xy_foreground(
 ///
 /// カーソルオーバーレイはこれを使い、実際のポインターがドラッグを終えてから
 /// 動き始めるのではなく、HID ジェスチャーと同じ補間経路を同じタイミングでたどる。
+///
+/// 【補足】主な呼び出し元は src/tools/drag.rs（フォアグラウンド配送のドラッグ）。
+/// 実カーソルを始点へワープ → HID の mouseMoved → 押下 → 補間ドラッグ → 解放、の順に
+/// グローバル HID タップへ送る。PID 宛てではないので、呼び出し元が対象を前面に出しておく必要がある。
 #[allow(clippy::too_many_arguments)]
 pub fn drag_at_xy_foreground_observed<F>(
     from_x: f64,
@@ -1082,6 +1231,8 @@ pub fn middle_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyho
     right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Center)
 }
 
+/// 【補足】`middle_click_at_xy` のウィンドウ指定版。ウィンドウ内座標 `(wx, wy)` と
+/// ウィンドウ ID `wid` をスタンプし、バックグラウンドのウィンドウへ中央クリックを届ける。
 #[allow(clippy::too_many_arguments)]
 pub fn middle_click_at_xy_with_window_local(
     pid: i32,
@@ -1119,6 +1270,17 @@ pub fn right_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow
 /// (backgrounded) windows, so the right-down never reached the NSView — the
 /// reported "right-click does not fire rightMouseDown" bug. The left-click path
 /// already threaded `wid`; right-click did not, which is why it broke.
+///
+/// 日本語
+/// `right_click_at_xy` と同様だが、ウィンドウ内座標 `(wx, wy)` を `CGEventSetWindowLocation` で
+/// 設定し、さらにウィンドウ振り分け用フィールド（f51/f91/f92）も設定する。これにより
+/// `rightMouseDown` がバックグラウンドの `NSView` に届く。
+///
+/// 振り分け用フィールドには `wid` が必須。ウィンドウ番号が無いと、WindowServer は画面座標による
+/// ヒットテストに切り替え、キーウィンドウでない（バックグラウンドの）ウィンドウを飛ばしてしまう。
+/// その結果、右ボタンの押下が NSView に届かなかった（「右クリックで rightMouseDown が発火しない」不具合）。
+/// 左クリックの経路は既に `wid` を渡していたが、右クリックは渡しておらず、それが原因だった。
+/// 【補足】呼び出し元は src/tools/right_click.rs, src/tools/click.rs。
 pub fn right_click_at_xy_with_window_local(
     pid: i32,
     x: f64,
@@ -1139,6 +1301,9 @@ pub fn right_click_at_xy_with_window_local(
     )
 }
 
+// 【補足】右クリック・中央クリック共通の実装。button が Center なら Other 系のイベント型と
+// ボタン番号 2、それ以外は Right 系と番号 1 を使う（番号は f3 にスタンプされる）。
+// 送信方針は SkyLightPreferred で、各イベントを 1 回だけ送る（下のテストで検証）。
 fn right_click_at_xy_inner(
     pid: i32,
     x: f64,
@@ -1168,6 +1333,8 @@ fn right_click_at_xy_inner(
 
     // Prime cursor-tracking state at the target so AppKit hit-tests the
     // right-down at the right NSView (same rationale as the left path).
+    // 対象位置でカーソル追跡状態を整え、AppKit が右ボタンの押下を正しい NSView で
+    // ヒットテストするようにする（理由は左クリックの経路と同じ）。
     post_mouse_moved_primer_with_mode(
         pid,
         &source,
@@ -1242,6 +1409,24 @@ fn right_click_at_xy_inner(
 /// `pid` 宛てにマウスイベントを送る。
 ///
 /// もう一方の送信が成功したかどうかにかかわらず、両方とも決まった順序で必ず送る。
+///
+/// Swift の `MouseInput.postBoth(_:toPid:)` に対応する。
+/// - `SLEventPostToPid` を送る（SkyLight 経路。バックグラウンドの Chromium/Catalyst に届く）。
+/// - `CGEvent::post_to_pid` も送る（公開経路。SkyLight のマウス配送が落ちる AppKit の対象に届く）。
+///
+/// 常に設定するフィールド:
+/// - f40 = `pid`（Chromium の合成イベントフィルター）
+/// - `CGEventSetWindowLocation` = ウィンドウ内座標（指定された場合）
+///
+/// `wid` が指定された場合に追加するフィールド（Chromium のウィンドウ振り分け用）:
+/// - f1 = `click_state`、f3 = `button_number`（0=左, 1=右, 2=中央）、f7 = 3（タッチ）、
+///   f51 = window_id、f58 = click_group_id、f91 / f92 = window_id
+///
+/// `button_number` はイベント型が表すボタンと必ず一致させること（右ボタンの押下に f3=0 を
+/// 付けると受信側で左クリックとして扱われる。これが「右クリックが何も起こさない」不具合の原因だった）。
+/// 【注意: 実装との差異】f7 は実際には引数 `subtype` の値（ドラッグでは 0）で、常に 3 ではない。
+/// また追加フィールドは `wid` と `click_group_id` の両方が Some のときだけ設定される。
+/// 【補足】呼び出し元はドラッグ（drag_at_xy_observed）。クリック系は *_with_mode を直接使う。
 // These arguments are the individual CGEvent fields stamped by this low-level primitive.
 // これらの引数は、この低水準の処理が CGEvent に設定する個々のフィールドに対応する。
 #[allow(clippy::too_many_arguments)]
@@ -1268,6 +1453,9 @@ pub(super) fn post_mouse_event(
     );
 }
 
+// 【補足】post_mouse_event の本体。ウィンドウ内座標とフィールドをスタンプしてから、
+// dispatch_mouse_event で mode に応じた経路へ送る。`event.as_ptr()` で生の CGEventRef を取り出し、
+// SkyLight の C 関数に渡している。
 #[allow(clippy::too_many_arguments)]
 fn post_mouse_event_with_mode(
     pid: i32,
@@ -1283,28 +1471,31 @@ fn post_mouse_event_with_mode(
     let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
 
     // Stamp window-local point for backgrounded window targeting.
+    // バックグラウンドのウィンドウを狙うため、ウィンドウ内座標を設定する。
     if let Some((wx, wy)) = window_local {
         crate::input::skylight::set_window_location(event_ptr, wx, wy);
     }
 
     // Chromium / AppKit window-routing fields — stamp when window_id is known.
+    // Chromium / AppKit 用のウィンドウ振り分けフィールド。window_id が分かっている場合に設定する。
     if let (Some(wid), Some(cgid)) = (wid, click_group_id) {
         let window_id = wid as i64;
         let set = |f: u32, v: i64| {
             crate::input::skylight::set_integer_field(event_ptr, f, v);
         };
-        set(1, click_state); // kCGMouseEventClickState
+        set(1, click_state); // kCGMouseEventClickState （クリック回数の状態）
         set(3, button_number); // kCGMouseEventButtonNumber (0=left, 1=right, 2=middle)
                                // kCGMouseEventButtonNumber の 0 は左ボタン、1 は右ボタン、2 は中央ボタンを表す。
         set(7, subtype); // kCGMouseEventSubtype (touch for clicks, normal for drags)
                          // kCGMouseEventSubtype はクリックではタッチ、ドラッグでは通常のマウス操作を表す。
-        set(51, window_id); // windowNumber
-        set(58, cgid); // click-group ID (gesture coalescing)
-        set(91, window_id); // kCGMouseEventWindowUnderMousePointer
-        set(92, window_id); // kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent
+        set(51, window_id); // windowNumber （ウィンドウ番号）
+        set(58, cgid); // click-group ID (gesture coalescing) （クリックグループ ID。ジェスチャーのまとめ用）
+        set(91, window_id); // kCGMouseEventWindowUnderMousePointer （マウス直下のウィンドウ）
+        set(92, window_id); // kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent （マウス直下でこのイベントを処理できるウィンドウ）
     }
 
     // Always stamp f40 = target pid (Chromium synthetic-event filter).
+    // f40 には常に対象 pid を設定する（Chromium の合成イベントフィルター用）。
     crate::input::skylight::set_integer_field(event_ptr, 40, pid as i64);
 
     dispatch_mouse_event(mode, pid, event);
@@ -1321,6 +1512,17 @@ fn post_mouse_event_with_mode(
 /// default Rust pixel path had dropped. Click-state 0 / no button (move events
 /// carry no button); window-routing fields still stamped so the move reaches the
 /// right backgrounded window.
+///
+/// 日本語
+/// 押下・解放の組の前に、スタンプ付きの `mouseMoved` を `pid` の `point` へ送る。
+///
+/// AppKit はボタンや `NSView` のヒットテストを、ウィンドウが最後に受け取ったカーソル追跡状態に
+/// 基づいて行う。移動イベントを一度も受け取っていないバックグラウンドのウィンドウは追跡状態が古く、
+/// 合成の `mouseDown` がコントロールの「外」と判定されて `-mouseDown:` が呼ばれない
+/// （合成クリックが NSButton に無視される不具合）。先に対象位置で `mouseMoved` を送ると状態が整う。
+/// これは Swift の `clickViaAuthSignedPost` の手順 3 の `mouseMoved` そのもので、既定の Rust の
+/// ピクセル経路では抜け落ちていた。click-state は 0、ボタン無し（移動イベントはボタンを持たない）。
+/// それでも正しいバックグラウンドウィンドウに届くよう、振り分けフィールドは設定する。
 fn post_mouse_moved_primer(
     pid: i32,
     source: &CGEventSource,
@@ -1340,6 +1542,8 @@ fn post_mouse_moved_primer(
     );
 }
 
+// 【補足】post_mouse_moved_primer の送信方針指定版。クリック系は SkyLightPreferred や
+// PublicOnly を渡し、二重送信を避ける。
 #[allow(clippy::too_many_arguments)]
 fn post_mouse_moved_primer_with_mode(
     pid: i32,
@@ -1429,6 +1633,10 @@ pub fn scroll_wheel_at_xy(
     // gesture. Background windows can retain a stale hit-test location; a
     // nested overflow scroller then receives the wheel nowhere even though
     // the event is successfully posted to the target pid.
+    // 日本語
+    // ホイール操作の前に、対象位置で AppKit/WebKit の追跡状態を整える。バックグラウンドの
+    // ウィンドウは古いヒットテスト位置を保持していることがあり、その場合、イベント自体は対象 pid に
+    // 正常に送れても、入れ子のスクロール領域（overflow）がホイールを受け取らない。
     let primer_source = crate::input::new_event_source()
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     post_mouse_moved_primer(
@@ -1471,6 +1679,7 @@ pub fn scroll_wheel_at_xy(
         unsafe { CGEventSetLocation(event_ptr, screen_x, screen_y) };
 
         // Background-delivery stamps (mirror post_mouse_event).
+        // バックグラウンド配送用のスタンプ（post_mouse_event と同じ）。
         if let Some((wx, wy)) = window_local {
             crate::input::skylight::set_window_location(event_ptr, wx, wy);
         }
@@ -1479,15 +1688,18 @@ pub fn scroll_wheel_at_xy(
             let set = |f: u32, v: i64| {
                 crate::input::skylight::set_integer_field(event_ptr, f, v);
             };
-            set(51, window_id); // windowNumber
-            set(91, window_id); // kCGMouseEventWindowUnderMousePointer
-            set(92, window_id); // ...ThatCanHandleThisEvent
+            set(51, window_id); // windowNumber （ウィンドウ番号）
+            set(91, window_id); // kCGMouseEventWindowUnderMousePointer （マウス直下のウィンドウ）
+            set(92, window_id); // ...ThatCanHandleThisEvent （同、このイベントを処理できるウィンドウ）
         }
         // f40 = target pid (Chromium synthetic-event filter).
+        // f40 = 対象 pid（Chromium の合成イベントフィルター用）。
         crate::input::skylight::set_integer_field(event_ptr, 40, pid as i64);
 
         // Belt+suspenders post: SkyLight reaches backgrounded Chromium/Catalyst;
         // the public path lands on AppKit/WKWebView. Mouse-class → no auth envelope.
+        // 念には念を入れて両方の経路で送る。SkyLight はバックグラウンドの Chromium/Catalyst に、
+        // 公開経路は AppKit/WKWebView に届く。マウス系なので認証エンベロープは付けない。
         crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
         event.post_to_pid(pid as libc::pid_t);
 
@@ -1511,6 +1723,9 @@ extern "C" {
     fn CGEventSetLocation(event: *mut std::ffi::c_void, x: f64, y: f64);
 }
 
+// 【補足】"cmd" / "shift" / "option" / "ctrl"（別名含む、大文字小文字は無視）といった修飾キー名の
+// 配列を、CGEvent に設定するフラグのビット和に変換する。未知の名前は黙って無視する。
+// `pub(super)` は「親モジュール（input）からだけ見える」可視性で、Java のパッケージプライベートに近い。
 pub(super) fn parse_modifier_flags(modifiers: &[&str]) -> CGEventFlags {
     let mut flags = CGEventFlags::CGEventFlagNull;
     for m in modifiers {
@@ -1525,11 +1740,15 @@ pub(super) fn parse_modifier_flags(modifiers: &[&str]) -> CGEventFlags {
     flags
 }
 
+// 【補足】テスト専用の送信記録器（シンク）。テスト中は dispatch_mouse_event がここへイベントを記録し、
+// 実際の OS への送信を行わない。thread_local を使うので、並列実行されるテスト同士で記録が混ざらない。
 #[cfg(test)]
 mod post_sink {
     use super::*;
     use std::cell::RefCell;
 
+    // 【補足】記録される 1 イベント分の情報: イベント型、送信経路、
+    // ルーティング用フィールド [f51, f91, f92, f58]、ボタン番号（f3）、修飾キーフラグ。
     #[derive(Clone, Debug, PartialEq)]
     pub(super) struct Posted {
         pub event: u32,
@@ -1541,6 +1760,8 @@ mod post_sink {
     thread_local! {
         static STATE: RefCell<Option<(bool, Vec<Posted>)>> = const { RefCell::new(None) };
     }
+    // 【補足】記録の開始〜終了を表すガード。start() で記録を有効にし、
+    // スコープを抜けて Drop されると自動で無効化される（Java の try-with-resources に近い RAII パターン）。
     pub(super) struct Capture;
     impl Capture {
         pub fn start(available: bool) -> Self {
@@ -1577,11 +1798,18 @@ mod post_sink {
     }
 }
 
+// 【補足】post_sink を使い、各クリック関数が「どの経路で・何回・どのフィールド値で」
+// イベントを送ったかを、実際に OS へ送らずに検証するユニットテスト。
 #[cfg(test)]
 mod tests {
     use super::post_sink::Capture;
     use super::*;
 
+    // 【補足】ウィンドウ指定の右クリック／中央クリックについて、SkyLight の有無の両方で次を確認する。
+    // - 送られるのは mouseMoved・押下・解放の 3 イベントだけ（二重送信しない）。
+    // - 全イベントが同じ単一経路（SkyLight があれば SkyLight、無ければ公開 API）で送られる。
+    // - f51/f91/f92 が指定ウィンドウ（7）になり、クリックグループ ID が 0 以外で全イベント共通。
+    // - 押下・解放のボタン番号と修飾キーフラグ（cmd+shift）が正しい。0x001e_0000 は修飾キーのビットのマスク。
     #[test]
     fn window_button_clicks_keep_one_transport_and_exact_window() {
         for available in [true, false] {
@@ -1622,6 +1850,9 @@ mod tests {
         }
     }
 
+    // 【補足】ウィンドウ指定の左ダブルクリックで、各組が 1 回ずつだけ送られることを確認する。
+    // フォアグラウンドは公開 API のみ、バックグラウンドは SkyLight（無ければ公開 API）で、
+    // 先頭が mouseMoved、その後が押下・解放の組の並びになっていることを検証する。
     #[test]
     fn window_left_double_click_posts_each_pair_once() {
         for foreground in [true, false] {
@@ -1640,7 +1871,7 @@ mod tests {
                 )
                 .unwrap();
                 let events = capture.events();
-                let expected = if foreground { 5 } else { 7 }; // Background adds an off-screen primer pair.
+                let expected = if foreground { 5 } else { 7 }; // Background adds an off-screen primer pair. （バックグラウンドでは画面外のプライマー用の押下・解放の組が加わる）
                 assert_eq!(events.len(), expected);
                 let route = if foreground || !available {
                     PostRoute::PublicPid

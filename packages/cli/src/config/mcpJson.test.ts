@@ -10,6 +10,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { loadProjectMcpServers, PROJECT_MCP_FILENAME } from './mcpJson.js';
 
+// 【補足】このファイルの役割: mcpJson.ts の loadProjectMcpServers() の単体テスト。
+// この関数はプロジェクト直下の .mcp.json（Claude Code 由来の慣例ファイル）から MCP サーバー定義を
+// 読み込み、scope: 'project' を付けて返す。呼び出し元は mcpServers.ts と managed-compatibility.ts。
+// 実際の一時ディレクトリに .mcp.json を書き、正常系・異常系（壊れた JSON、BOM、不正なエントリ等）で
+// 例外を投げずに servers / errors / path を返すことを確認する。
 describe('loadProjectMcpServers', () => {
   let dir: string;
 
@@ -31,6 +36,8 @@ describe('loadProjectMcpServers', () => {
     expect(result.errors).toEqual([]);
   });
 
+  // 【補足】ファイルが無いときに返す空の結果が毎回新しいオブジェクトであることを確認する。
+  // 共有の定数を返していると、呼び出し元が書き換えた内容が次回の結果に漏れてしまうため。
   it('returns a fresh empty result when .mcp.json is absent', () => {
     const first = loadProjectMcpServers(dir);
     first.servers['stale'] = { command: 'node' };
@@ -64,6 +71,8 @@ describe('loadProjectMcpServers', () => {
     });
   });
 
+  // 【補足】Claude 形式の { type: 'http' | 'sse' | 'stdio', url } を Qwen Code の形式に変換する。
+  // http → httpUrl、sse → url、stdio → command/args のみ（type フィールドは取り除かれる）。
   it('normalizes Claude-style type-based transports (.mcp.json is a Claude convention)', () => {
     write(
       JSON.stringify({
@@ -92,6 +101,8 @@ describe('loadProjectMcpServers', () => {
     });
   });
 
+  // 【補足】ファイル内で scope: 'system' と書かれていても project に上書きする。
+  // リポジトリに置かれたファイルが権限の高いスコープを名乗れないようにするため（セキュリティ上の理由）。
   it('forces .mcp.json server scope to project', () => {
     write(
       JSON.stringify({
@@ -108,6 +119,8 @@ describe('loadProjectMcpServers', () => {
     });
   });
 
+  // 【補足】__proto__ という名前は普通のオブジェクトに代入するとプロトタイプの書き換えになり、
+  // キーとして見えなくなる。それでもサーバー名として列挙され、承認チェックをすり抜けないことを確認する。
   it('keeps __proto__ server names visible to approval checks', () => {
     write('{"mcpServers":{"__proto__":{"command":"node"}}}');
     const { servers, errors } = loadProjectMcpServers(dir);
@@ -119,6 +132,8 @@ describe('loadProjectMcpServers', () => {
     });
   });
 
+  // 【補足】下のテンプレートリテラル内の `// a project server` はコードのコメントではなく、
+  // .mcp.json に書き込む文字列の一部（JSON 内コメントの許容を試すためのデータ）。
   it('tolerates JSON comments (strip-json-comments)', () => {
     write(`{
       // a project server
@@ -129,6 +144,8 @@ describe('loadProjectMcpServers', () => {
     expect(servers['a']).toMatchObject({ command: 'x', scope: 'project' });
   });
 
+  // 【補足】BOM（Byte Order Mark, \uFEFF）は Windows のエディタがファイル先頭に付けることがある。
+  // 付いていても JSON として読めることを、通常モードと strict モードの両方で確認する。
   it('tolerates a UTF-8 BOM written by editors on Windows', () => {
     write('\uFEFF' + JSON.stringify({ mcpServers: { a: { command: 'x' } } }));
     const { servers, errors } = loadProjectMcpServers(dir);
@@ -143,6 +160,7 @@ describe('loadProjectMcpServers', () => {
     expect(servers['a']).toMatchObject({ command: 'x', scope: 'project' });
   });
 
+  // 【補足】以下は異常系。いずれも例外を投げず、errors に理由を入れて返す（起動を止めないため）。
   it('reports malformed JSON without throwing, and loads nothing', () => {
     write('{ not valid json');
     const result = loadProjectMcpServers(dir);
@@ -166,6 +184,7 @@ describe('loadProjectMcpServers', () => {
     expect(result.errors[0]).toContain('no "mcpServers" object');
   });
 
+  // 【補足】一部のエントリが不正でも全体を捨てず、正しいものだけを読み込み、不正な件数分のエラーを返す。
   it('skips non-object server entries but keeps the valid ones', () => {
     write(
       JSON.stringify({

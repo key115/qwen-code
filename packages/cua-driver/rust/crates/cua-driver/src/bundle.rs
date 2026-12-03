@@ -12,6 +12,13 @@
 //! 切り替え可能な「有効バージョン」の設定を持たずに、MCP プロキシ、
 //! デーモン、状態照会、自動起動など、すべての実行経路で同じ名前空間を使う。
 
+// 【補足】このファイルの役割: 「自分はリリース版か、ソースからビルドしてインストールした -local 版か」を
+// 実行ファイルのパスから判定し、それに応じた名前（CLI 名、アプリ名、bundle ID、状態ディレクトリ、
+// 自動起動タスク名など）を返す。両方を同じ PC に入れても、ソケット・設定・自動起動が衝突しない。
+// 主な利用元: autostart.rs（自動起動の登録名）、daemon 関連、main.rs の CLI 表示など。
+// 設定ファイルで切り替えるのではなく実行ファイル名で決めるので、「どちらを起動したか」と
+// 「どの名前空間を使うか」が常に一致する。
+
 use std::path::Path;
 
 pub const RELEASE_CLI_NAME: &str = "qwen-cua-driver";
@@ -22,6 +29,9 @@ pub const LOCAL_APP_NAME: &str = "QwenCuaDriverLocal";
 pub const RELEASE_BUNDLE_ID: &str = "com.qwencode.cua-driver";
 pub const LOCAL_BUNDLE_ID: &str = "com.qwencode.cua-driver.local";
 
+// 【補足】ファイル名が qwen-cua-driver-local(.exe) であるか、パスのどこかに
+// QwenCuaDriverLocal.app というディレクトリ（macOS のアプリバンドル）を含めば -local 版とみなす。
+// 単に "local" を含むだけの名前（例: /tmp/qwen-cua-driver-local-test）は対象外（下のテスト参照）。
 pub(crate) fn path_is_local(path: &Path) -> bool {
     let file_name = path
         .file_name()
@@ -37,6 +47,8 @@ pub(crate) fn path_is_local(path: &Path) -> bool {
 /// Whether this process is the explicitly-installed source-build product.
 ///
 /// このプロセスが、明示的にインストールしたソースビルドの製品に属するかどうか。
+// 【補足】canonicalize でシンボリックリンクを解決してから判定する。PATH 上のリンク名ではなく
+// 実体の場所で決めるため、リンク経由で起動しても判定がぶれない。
 pub fn is_local_installation() -> bool {
     std::env::current_exe()
         .ok()
@@ -52,6 +64,9 @@ pub fn cli_name() -> &'static str {
     }
 }
 
+// 【補足】以下の関数群は判定結果に応じて名前を返すだけ。state_namespace は状態ファイルやソケット名の
+// 接頭辞、user_home_subdirectory はホーム直下の設定ディレクトリ名（リリース版は歴史的経緯で
+// `.cua-driver` のまま【推測】）。
 pub fn state_namespace() -> &'static str {
     if is_local_installation() {
         "qwen-cua-driver-local"
@@ -140,6 +155,8 @@ pub fn is_env_truthy(name: &str) -> bool {
     }
 }
 
+// 【補足】単体テスト: -local 判定が明示的な製品名だけに反応すること、環境変数の真偽判定が
+// 1/true/yes/on（前後空白・大文字小文字は無視）だけを真とすることを確認する。
 #[cfg(test)]
 mod tests {
     use super::*;

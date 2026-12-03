@@ -2,6 +2,19 @@
 //!
 //! デスクトップ E2E の各テスト条件に対する型付きの契約と結果報告。
 
+// 【補足】このファイルの役割: デスクトップ E2E テストの「セル（cell）」を型で表し、
+// 宣言・実行・結果記録・検証・Markdown レポート化までを担う。
+// 「セル」= (プラットフォーム, ハーネスアプリ, 操作, 対象の指定方法, 配信方式) の 1 組み合わせで、
+// 例: "windows-wpf-left-click-ax-background"（WPF アプリで、AX 要素指定の左クリックを背面配信）。
+// 全体の流れ:
+// 1. 各テストが CaseSpec（期待する契約）を作り、execute_case() で本体を実行する。
+// 2. 宣言（CUA_E2E_DECLARATIONS_FILE）と結果（CUA_E2E_RESULTS_FILE）を JSON Lines で追記する。
+// 3. CI 終了後、bin/cua-e2e-report.rs が両ファイルを読み、validate_catalog_with_evidence() で
+//    「宣言漏れ・結果漏れ・ステータス改ざん・録画/証跡の欠落」を検査し、Markdown サマリーを出力する。
+// 呼び出し元の例: crates/cua-driver/tests/harness_wpf_test.rs、harness_web_test.rs など。
+// serde の derive により、各 enum/struct は snake_case の JSON として読み書きされる
+// （Java の Jackson アノテーションに相当）。
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -12,6 +25,8 @@ use std::time::{Duration, Instant};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
+// 【補足】JSON 成果物に埋め込むスキーマ識別子。形式を変えたらバージョンを上げ、
+// 検証側で古い形式を拒否または互換扱いできるようにする（環境記録は v2 も読み込み可）。
 pub const DECLARATION_SCHEMA: &str = "cua-e2e-case/v2";
 pub const ENVIRONMENT_SCHEMA_V2: &str = "cua-e2e-environment/v2";
 pub const ENVIRONMENT_SCHEMA: &str = "cua-e2e-environment/v3";
@@ -26,6 +41,8 @@ pub enum Platform {
 }
 
 impl Platform {
+    // 【補足】`#[cfg(target_os = ...)]` はコンパイル時の条件分岐（Java には無い仕組み）。
+    // ビルド対象 OS のブロックだけが残るので、実行時の分岐コストは無い。
     pub fn current() -> Self {
         #[cfg(target_os = "windows")]
         {
@@ -75,6 +92,8 @@ impl DisplayServer {
     }
 }
 
+// 【補足】操作対象の指定方法。Ax = アクセシビリティ要素（UIA/AX/AT-SPI）で指定、
+// Px = 画面座標（ピクセル）で指定、Page = ブラウザのページ要素（CDP）で指定。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Targeting {
@@ -84,6 +103,8 @@ pub enum Targeting {
     NotApplicable,
 }
 
+// 【補足】入力の配信方式。Background = 対象ウィンドウを前面に出さず（ユーザーの作業を
+// 邪魔せず）に届ける、Foreground = 前面化して実際の入力イベントとして届ける。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
@@ -100,6 +121,11 @@ pub enum Scope {
     NotApplicable,
 }
 
+// 【補足】ドライバーが内部で使う実装経路。OS ごとの API 名に対応する。
+// 例: UiaInvoke = Windows UI Automation の Invoke パターン、PostMessage = ウィンドウメッセージ送信、
+// MacosCgEventPid = 特定プロセス宛ての CGEvent、LinuxXTest = X11 の XTest 拡張による合成入力、
+// Cdp = Chrome DevTools Protocol、Composite = 複数経路の組み合わせ。
+// どの経路を通ったかを宣言しておくことで、レポートで経路ごとの網羅状況を確認できる。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverRoute {
@@ -132,6 +158,14 @@ pub enum DriverRoute {
     Composite,
 }
 
+// 【補足】Web 系ハーネス（ブラウザ/Electron など共通の操作セット）で、
+// (OS, 表示サーバー, 操作, 指定方法, 配信方式) からドライバーが通るはずの経路を決める対応表。
+// - type_submit（入力 + 送信）は AX/PX どちらでも複合経路。
+// - PX 指定は「背面ならプロセス宛て注入、前面なら OS の実入力」という対で決まる
+//   （pointer_or_key_route クロージャがこの対を配信方式で選ぶ）。
+// - AX 指定は操作ごとに専用 API（Invoke/Value/Scroll 等）か、キー/右クリック系は PX と同様の対。
+// 表に無い組み合わせは Err にし、未定義の組み合わせを黙ってテストしないようにする。
+// 呼び出し元: crates/cua-driver/tests/harness_web_test.rs など。
 pub fn shared_web_route(
     platform: Platform,
     display_server: DisplayServer,
@@ -235,6 +269,12 @@ pub fn shared_web_route(
     }
 }
 
+// 【補足】「操作が正しく行われたか」を判定する独立した観測手段（oracle）の種類。
+// FixtureState = テストアプリ自身が報告した状態、AxState = アクセシビリティツリー、
+// Pixels = 画面のピクセル、Focus = フォーカスが奪われていないこと、ZOrder = ウィンドウの重なり順が
+// 変わっていないこと、Cursor = ユーザーのマウスカーソルが動いていないこと、
+// NoLeakedInput = 他のウィンドウに入力が漏れていないこと、Protocol = 応答プロトコルの検証。
+// 背面配信では Focus/ZOrder/NoLeakedInput/Cursor が「ユーザーを邪魔していない」ことの証明になる。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OracleKind {
@@ -248,6 +288,8 @@ pub enum OracleKind {
     Protocol,
 }
 
+// 【補足】ドライバーが操作を「正直に拒否」したときの構造化コード。黙って失敗する代わりに
+// 理由付きで断ることが仕様上許されるケース（背面配信できない、ウィンドウが最小化中など）を表す。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalCode {
@@ -271,6 +313,8 @@ pub enum RefusalCode {
 }
 
 impl RefusalCode {
+    // 【補足】ドライバー応答に含まれる文字列コードを enum に変換する。未知のコードは None とし、
+    // 「拒否」とは認めない（テスト unknown_background_error_is_not_a_refusal_code で検証）。
     pub fn from_driver_code(code: &str) -> Option<Self> {
         match code {
             "background_unavailable" => Some(Self::BackgroundUnavailable),
@@ -295,6 +339,9 @@ impl RefusalCode {
     }
 }
 
+// 【補足】セルの期待値。Deliver = 必ず届けること、Refuse = 許可されたコードでの拒否を期待。
+// `tag = "kind"` により JSON は {"kind":"refuse","allowed_codes":[...]} の形になる
+// （Rust の enum はデータを持てる＝Java の sealed interface + record に近い）。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum ContractExpectation {
@@ -318,6 +365,10 @@ pub enum EnvironmentStatus {
     Error,
 }
 
+// 【補足】E2E を実行した環境の記録（CUA_E2E_ENVIRONMENT_FILE に書く）。レポートの
+// 「Environment」行に使われ、どの OS/コンポジター/入力バックエンドで得た結果かを残す。
+// `#[serde(default, skip_serializing_if = ...)]` は、値が空なら JSON に出力せず、読み込み時に
+// 欠けていれば既定値にする指定（古い v2 形式との互換のため）。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EnvironmentRecord {
     pub schema: String,
@@ -368,6 +419,8 @@ pub fn environment_schema_supported(schema: &str) -> bool {
     matches!(schema, ENVIRONMENT_SCHEMA | ENVIRONMENT_SCHEMA_V2)
 }
 
+// 【補足】環境変数 CUA_E2E_COMPOSITOR / CUA_E2E_INPUT_BACKENDS があればそれを使い、
+// 無ければ OS ごとの既定値を返す。入力バックエンドは整列・重複除去して比較しやすくする。
 fn compositor_from_env() -> Option<String> {
     if let Ok(value) = std::env::var("CUA_E2E_COMPOSITOR") {
         if !value.trim().is_empty() {
@@ -415,6 +468,7 @@ fn source_sha_from_env() -> Option<String> {
         .filter(|sha| !sha.is_empty())
 }
 
+// 【補足】実際に観測された振る舞い。期待（ContractExpectation）と突き合わせて合否を決める。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObservedBehavior {
@@ -425,6 +479,7 @@ pub enum ObservedBehavior {
     NotRun,
 }
 
+// 【補足】証跡ファイルへの相対パス（成果物ルートからの位置）。録画動画や trajectory.json など。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Evidence {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -437,6 +492,8 @@ pub struct Evidence {
     pub log: Option<String>,
 }
 
+// 【補足】1 セルの「契約」。テスト実行前に宣言し、結果にもそのまま埋め込む。
+// 検証時に宣言と結果の CaseSpec が一致しなければ「契約が途中で変わった」としてエラーにする。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CaseSpec {
     pub cell_id: String,
@@ -454,6 +511,8 @@ pub struct CaseSpec {
 }
 
 impl CaseSpec {
+    // 【補足】「必ず届ける」契約のセルを作る。OS と表示サーバーは実行環境から自動で埋める。
+    // `impl Into<String>` は &str でも String でも受け取れる引数型（Java のオーバーロードの代わり）。
     #[allow(clippy::too_many_arguments)]
     pub fn delivered(
         cell_id: impl Into<String>,
@@ -482,11 +541,18 @@ impl CaseSpec {
         }
     }
 
+    // 【補足】ビルダー風に期待値を「拒否」へ差し替える（self を消費して返す）。
     pub fn expecting_refusal(mut self, allowed_codes: Vec<RefusalCode>) -> Self {
         self.expected_behavior = ContractExpectation::Refuse { allowed_codes };
         self
     }
 
+    // 【補足】契約そのものの妥当性チェック:
+    // 1. cell_id がファイル名に使える文字だけか（証跡パスに使うため）。
+    // 2. 判定手段（oracle）が 1 つ以上あるか（ドライバーの自己申告だけで合格させない）。
+    // 3. 拒否を許す契約は背面配信に限り、許可コードが 1 つ以上あり、かつ
+    //    Focus / ZOrder / NoLeakedInput の oracle を持つこと
+    //    （「拒否した」と言いつつ実はユーザー側に入力を漏らしていないかを必ず確認するため）。
     pub fn validate(&self) -> Result<(), String> {
         if self.cell_id.is_empty()
             || !self
@@ -526,6 +592,8 @@ impl CaseSpec {
     }
 }
 
+// 【補足】ネイティブアプリ用セルの ID を "<os>-<toolkit>-<action>-<targeting>-<delivery>" の形で作る。
+// `_` は `-` に置換する。例: ("wpf", "left_click", Ax, Background) → "windows-wpf-left-click-ax-background"
 fn native_cell_id(toolkit: &str, action: &str, targeting: Targeting, delivery: Delivery) -> String {
     let targeting = match targeting {
         Targeting::Ax => "ax",
@@ -545,6 +613,11 @@ fn native_cell_id(toolkit: &str, action: &str, targeting: Targeting, delivery: D
     .replace('_', "-")
 }
 
+// 【補足】ネイティブアプリ向けのセル生成ヘルパー（3 種類）:
+// - background: アプリ状態に加え、Focus/ZOrder/NoLeakedInput/Cursor の 4 つで「邪魔していない」ことも要求。
+// - foreground: アプリ状態（FixtureState）だけを要求。
+// - readonly: 配信を伴わない読み取り系操作（スクリーンショット等）。oracle は呼び出し側が指定。
+// 呼び出し元: crates/cua-driver/tests/harness_wpf_test.rs、harness_gtk3_test.rs、harness_appkit_test.rs など。
 pub fn native_background_case(
     toolkit: &str,
     action: &str,
@@ -610,6 +683,8 @@ pub fn native_readonly_case(
     )
 }
 
+// 【補足】宣言ファイルに書く 1 行分。`#[serde(flatten)]` で CaseSpec のフィールドを
+// 入れ子にせず同じ階層に展開し、先頭に schema を付けた平らな JSON にする。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CaseDeclaration {
     pub schema: String,
@@ -626,6 +701,8 @@ impl From<CaseSpec> for CaseDeclaration {
     }
 }
 
+// 【補足】テスト本体が返す「観測結果」。どの oracle が合格したか、拒否ならそのコード、証跡を持つ。
+// 合否の判定はしない（CaseResult::evaluate が契約と照合して決める）。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Observation {
     pub behavior: ObservedBehavior,
@@ -647,6 +724,8 @@ impl Observation {
         }
     }
 
+    // 【補足】FixtureState を合格 oracle に加えた「配信成功」。sort + dedup で重複を除く
+    // （呼び出し側が既に FixtureState を含めていても二重にならない）。
     pub fn delivered_with_fixture_state(mut passed_oracles: Vec<OracleKind>) -> Self {
         passed_oracles.push(OracleKind::FixtureState);
         passed_oracles.sort();
@@ -696,6 +775,16 @@ pub struct CaseResult {
 }
 
 impl CaseResult {
+    // 【補足】契約（case）と観測（observation）を照合して合否を決める中心ロジック。
+    // 失敗理由を failures に集め、1 つでもあれば Fail:
+    // 1. 契約自体が不正（validate エラー）。
+    // 2. 宣言した oracle のうち観測で合格していないものがある。
+    // 3. 期待と振る舞いの組み合わせが不一致:
+    //    - Deliver なのに Refused → 失敗（正直な拒否でも、届けるべきセルでは不合格）。
+    //    - Refuse で Refused → コードが許可リストにあれば OK、無ければ/コード無しなら失敗。
+    //    - Refuse なのに Delivered → 失敗（契約の見直しが必要という意味）。
+    //    - それ以外（NoEffect/Error/NotRun）→ 失敗。
+    // 検証時（validate_catalog_with_evidence）にも同じ関数で再評価し、記録されたステータスと照合する。
     pub fn evaluate(case: CaseSpec, observation: Observation, duration: Duration) -> Self {
         let mut failures = Vec::new();
         if let Err(error) = case.validate() {
@@ -748,6 +837,11 @@ impl CaseResult {
     }
 }
 
+// 【補足】検証後の集計（配信成功・拒否・失敗・スキップの件数）と、Markdown レポートの生成。
+// markdown* は引数の多さ違いの段階的なオーバーロード相当で、最終的に
+// markdown_with_declarations_source_and_environment() に集約される。
+// 出力は「結果行 → Source SHA → 環境 → 宣言カバレッジ表 → 詳細結果表」の順。
+// 呼び出し元: src/bin/cua-e2e-report.rs（CI のジョブサマリー生成）。
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct ValidationSummary {
     pub delivered: usize,
@@ -870,6 +964,7 @@ fn markdown_inline_code(value: &str) -> String {
     value.replace('`', "\\`").replace('\n', " ")
 }
 
+// 【補足】カバレッジ表の列（AX/PX × 背面/前面の 4 マス + Page + NotApplicable）。
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum CoverageColumn {
     AxBackground,
@@ -889,6 +984,10 @@ const COVERAGE_COLUMNS: [CoverageColumn; 6] = [
     CoverageColumn::NotApplicable,
 ];
 
+// 【補足】宣言されたセルを (ハーネス, 操作) の行 × CoverageColumn の列に並べた表を作る。
+// 各マスには結果ステータス（PASS/REFUSED/FAIL/SKIP/INVALID、結果が無ければ MISSING）を入れる。
+// Page 列と NotApplicable 列は複数セルが同じマスに入りうるので、配信方式などの補助ラベルを付ける。
+// BTreeMap（Java の TreeMap 相当）を使い、出力順を安定させている。
 fn declared_coverage_markdown(declarations: &[CaseSpec], results: &[CaseResult]) -> String {
     let results_by_cell = results
         .iter()
@@ -947,6 +1046,7 @@ fn coverage_column(case: &CaseSpec) -> CoverageColumn {
     }
 }
 
+// 【補足】Pass なのに振る舞いが配信/拒否以外という矛盾は "INVALID" と表示する。
 fn coverage_status(result: &CaseResult) -> &'static str {
     match (result.test_status, result.observed_behavior) {
         (TestStatus::Pass, ObservedBehavior::Delivered) => "PASS",
@@ -957,6 +1057,7 @@ fn coverage_status(result: &CaseResult) -> &'static str {
     }
 }
 
+// 【補足】同じマスに入ったラベルを数え上げ、"PASS (3)" のように件数付きで <br> 区切りにする。
 fn render_coverage_cell(labels: Option<&Vec<String>>) -> String {
     let Some(labels) = labels else {
         return "-".to_owned();
@@ -982,6 +1083,9 @@ fn markdown_table_text(value: &str) -> String {
     value.replace('|', "\\|").replace('\n', " ")
 }
 
+// 【補足】JSON Lines（1 行 1 JSON）形式でファイルに追記する。複数のテストプロセスが同じファイルに
+// 書き足していけるよう、上書きではなく append で開く。
+// 下の write_*_from_env は、対応する環境変数が無ければ何もしない（ローカル実行では成果物を作らない）。
 pub fn append_json_line<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1010,6 +1114,14 @@ pub fn write_result_from_env(result: &CaseResult) -> io::Result<()> {
 ///
 /// 宣言済みの E2E ケースを 1 件実行する。本体がパニックになっても
 /// 型付きの結果を保存し、テストの失敗は Cargo にそのまま伝える。
+///
+/// 【補足】手順:
+/// 1. 実行前に宣言を書き出す（本体が落ちても「宣言はあるのに結果が無い」と検出できるように）。
+/// 2. `catch_unwind` でパニックを捕まえる（Java の try-catch で RuntimeException を捕捉するのに近い）。
+///    パニック時は Observation::error に変換し、それまでに集めた証跡は残す。
+/// 3. 本体が証跡を設定しなかった場合は、引数で渡した `&mut Evidence` に集めたものを使う。
+/// 4. evaluate で合否を決めて結果を書き出し、最後に assert_eq! で不合格なら改めてパニックさせ、
+///    cargo test に失敗を伝える。
 pub fn execute_case(case: CaseSpec, test: impl FnOnce(&mut Evidence) -> Observation) -> CaseResult {
     write_declaration_from_env(&case).expect("write E2E case declaration");
     let started = Instant::now();
@@ -1036,6 +1148,9 @@ pub fn execute_case(case: CaseSpec, test: impl FnOnce(&mut Evidence) -> Observat
     result
 }
 
+// 【補足】McpDriver::recording_dir() の絶対パスから、成果物内の相対パス
+// "recordings/<録画ルートからの相対>/recording.mp4" などを組み立てる。
+// Windows の `\` は `/` に統一する（レポートやリンクで OS 非依存にするため）。
 pub fn recording_evidence(recording_dir: Option<&Path>) -> Evidence {
     let Some(recording_dir) = recording_dir else {
         return Evidence::default();
@@ -1059,6 +1174,8 @@ pub fn recording_evidence(recording_dir: Option<&Path>) -> Evidence {
     }
 }
 
+// 【補足】パニックの payload は型不明（dyn Any）なので、String か &str に downcast して
+// メッセージを取り出す。panic!("...{}", x) は String、panic!("固定文字列") は &str になる。
 fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     payload
         .downcast_ref::<String>()
@@ -1078,6 +1195,8 @@ pub fn write_environment_from_env(record: &EnvironmentRecord) -> io::Result<()> 
     append_json_line(&PathBuf::from(path), record)
 }
 
+// 【補足】JSON Lines を読み込む。空行は無視し、壊れた行は「ファイル:行番号: エラー」として
+// すべて集めてから返す（最初の 1 件で止めず、まとめて報告するため）。
 pub fn read_json_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, Vec<String>> {
     let file = File::open(path).map_err(|error| vec![format!("{}: {error}", path.display())])?;
     let mut values = Vec::new();
@@ -1116,6 +1235,16 @@ pub fn validate_catalog(
     )
 }
 
+// 【補足】E2E カタログ（宣言一覧 + 結果一覧）全体の整合性検査。エラーはすべて集めて返す。
+// 1. ポリシー（CUA_E2E_EXPECTED_MIN_CELLS / CUA_E2E_FORBID_SKIPS）を読み、宣言数の下限を確認。
+// 2. 各宣言を validate し、cell_id の重複を検出。
+// 3. 各結果について: スキーマ、結果の重複、未宣言の結果、宣言との契約差分を確認し、
+//    evaluate で再評価したステータスが記録と一致するか（手書き改ざんや旧ロジックの結果を検出）。
+// 4. ステータスごとに集計。正規カタログでスキップ禁止ならスキップもエラー。
+// 5. require_video なら録画ファイルが存在し空でないこと、require_turn_evidence なら
+//    録画ディレクトリ内の turn-* 証跡（validate_turn_evidence）を確認。
+// 6. 宣言されたのに結果が無いセルを報告。
+// 呼び出し元: src/bin/cua-e2e-report.rs。validate_catalog() は 2 つの要求フラグを同じ値にした簡易版。
 pub fn validate_catalog_with_evidence(
     declarations: &[CaseSpec],
     results: &[CaseResult],
@@ -1248,6 +1377,7 @@ pub fn validate_catalog_with_evidence(
     }
 }
 
+// 【補足】CI の正規実行で使う厳格さの設定。不正な値は黙って既定値にせずエラーとして報告する。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct CatalogPolicy {
     minimum_cells: Option<usize>,
@@ -1290,6 +1420,9 @@ impl CatalogPolicy {
     }
 }
 
+// 【補足】そのセルで「操作 1 回分の証跡（turn-* ディレクトリ）」が必須かどうか。
+// 読み取り専用の経路（キャプチャ範囲チェック・AX 読み取り・ウィンドウ状態）やスクリーンショットは
+// 操作を伴わないので不要。
 fn case_requires_action_turn(case: &CaseSpec) -> bool {
     !matches!(
         case.driver_route,
@@ -1305,6 +1438,11 @@ fn recording_directory(evidence: &Evidence) -> Option<&Path> {
         .and_then(|path| Path::new(path).parent())
 }
 
+// 【補足】録画ディレクトリ単位の証跡検査:
+// 1. trajectory.json（mcp.rs が書く）で、録画が finalized、開始→ベースライン準備まで 250ms 以上、
+//    終了がベースライン以降、ランナーのコンソール片付けが成功していることを確認。
+// 2. "turn-" で始まるサブディレクトリ（ドライバーが操作ごとに作る証跡）を名前順に集め、
+//    無ければ require_turn のときだけエラー。あれば各々を validate_one_turn で検査する。
 fn validate_turn_evidence(
     recording_dir: &Path,
     cell_id: &str,
@@ -1377,6 +1515,21 @@ fn validate_turn_evidence(
     }
 }
 
+// 【補足】操作 1 回分（turn-*）の証跡検査。ディレクトリには通常
+// action.json（呼んだツールと結果）、evidence.json（各キャプチャの成否と分類）、
+// before.png / after.png / screenshot.png、before_state.json / after_state.json / app_state.json、
+// クリック系なら click.png がある。
+// 検査の流れ:
+// 1. action.json と evidence.json（スキーマ cua-turn-evidence/v1）を読む。
+// 2. 前後のスクリーンショットが captured で、PNG が空でないこと。ただし次の「撮れなくて当然」の
+//    ケースは免除する（expected_unavailable_screenshot）:
+//    - 既存プロファイルを使う browser_prepare でプライバシー保護のため撮影抑制された場合。
+//    - bring_to_front で、操作前は最小化中、操作後は復元成功・状態取得済みだが撮影だけ失敗した場合。
+//    - window_minimized で拒否された操作で、対象が最小化中だった場合。
+// 3. 引数に pid がある操作は、前後のアプリ状態 JSON も必須。
+// 4. click/double_click/right_click は click.png が必須。ただし対象解決前や配信前に拒否された
+//    クリックは、evidence.json の click が not_applicable + 正しい分類であることを要求する。
+// エラーメッセージの "classified ..." は、ドライバーが付けた失敗分類を添えて原因調査を助けるため。
 fn validate_one_turn(turn: &Path, cell_id: &str, errors: &mut Vec<String>) {
     let turn_name = turn
         .file_name()
@@ -1556,6 +1709,9 @@ fn validate_one_turn(turn: &Path, cell_id: &str, errors: &mut Vec<String>) {
     }
 }
 
+// 【補足】evidence.json 内の path（例: ["before", "screenshot"]）をたどり、status が captured か確認する。
+// manifest 自体が読めなかった場合は既にエラー済みなので、二重報告を避けて何もしない。
+// serde_json::Value の `value["key"]` は、キーが無くても Null を返しパニックしない。
 fn validate_capture_status(
     manifest: Option<&Value>,
     path: &[&str],
@@ -1624,9 +1780,14 @@ fn read_json_value(path: &Path) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    // 【補足】このテスト群は、合否判定（evaluate）・カタログ検証（validate_catalog）・
+    // 証跡検査（validate_one_turn）・Markdown 出力・経路表（shared_web_route）が
+    // 「不正な結果を合格扱いしない（fail closed）」ことと、正当な例外だけを許すことを確かめる。
+    // 実機の GUI は使わず、一時ディレクトリに偽の証跡ファイルを置いて検証する。
     use super::*;
     use tempfile::TempDir;
 
+    // 【補足】最小限の「配信必須」セルを作るテスト用ヘルパー。
     fn delivered_case(id: &str) -> CaseSpec {
         CaseSpec::delivered(
             id,
@@ -1641,6 +1802,7 @@ mod tests {
         )
     }
 
+    // 【補足】カバレッジ表のテスト用に、ハーネス・操作・指定方法・配信方式を自由に指定できるヘルパー。
     fn coverage_case(
         id: &str,
         harness: &str,
@@ -1661,6 +1823,10 @@ mod tests {
         )
     }
 
+    // 【補足】厳格検証にそのまま合格する「完全な証跡一式」を一時ディレクトリに作る。
+    // recordings/cell-pid1-001/ に録画・trajectory.json、turn-00001/ に action.json・evidence.json・
+    // 状態 JSON・PNG を置く。各テストはここから 1 か所だけ壊して（または例外条件に書き換えて）、
+    // 検証が正しく失敗/合格するかを見る。TempDir は戻り値として返し、Drop で自動削除されるまで保持させる。
     fn complete_turn_fixture() -> (TempDir, CaseSpec, CaseResult, PathBuf) {
         let root = tempfile::tempdir().expect("create artifact root");
         let recording = root.path().join("recordings/cell-pid1-001");
@@ -1720,6 +1886,7 @@ mod tests {
         (root, case, result, turn)
     }
 
+    // 【補足】配信必須のセルでは、理由付きの拒否であっても不合格になることを確認する。
     #[test]
     fn required_delivery_rejects_honest_refusal() {
         let case = delivered_case("required-delivery");
@@ -1737,6 +1904,8 @@ mod tests {
         assert!(result.message.contains("required delivery was refused"));
     }
 
+    // 【補足】拒否を許す契約は Focus/ZOrder/NoLeakedInput の oracle が無いと不正になり、
+    // それらを揃えて許可コードで拒否すれば合格になることを確認する。
     #[test]
     fn refusal_requires_explicit_code_and_side_effect_oracles() {
         let case = delivered_case("expected-refusal")
@@ -1769,6 +1938,7 @@ mod tests {
         assert_eq!(result.observed_behavior, ObservedBehavior::Refused);
     }
 
+    // 【補足】未知のエラーコード（例: background_timeout）を拒否コードとして扱わないことを確認する。
     #[test]
     fn unknown_background_error_is_not_a_refusal_code() {
         assert_eq!(
@@ -1778,6 +1948,7 @@ mod tests {
         assert_eq!(RefusalCode::from_driver_code("background_timeout"), None);
     }
 
+    // 【補足】同じセルの結果が 2 件ある場合と、宣言に対する結果が無い場合の両方を検出することを確認する。
     #[test]
     fn validator_rejects_missing_and_duplicate_results() {
         let case = delivered_case("one");
@@ -1802,6 +1973,7 @@ mod tests {
         assert!(errors.iter().any(|error| error.contains("missing result")));
     }
 
+    // 【補足】宣言が 0 件のカタログは「何もテストしていない」ので合格させないことを確認する。
     #[test]
     fn validator_rejects_empty_catalog() {
         let errors = validate_catalog(&[], &[], None, false)
@@ -1809,6 +1981,8 @@ mod tests {
         assert!(errors.iter().any(|error| error.contains("no declarations")));
     }
 
+    // 【補足】ポリシーの正しい値は反映され、不正な値（0 や "sometimes"）は既定値に戻しつつ
+    // エラーを 2 件報告することを確認する（環境変数を使わず parse を直接呼ぶ）。
     #[test]
     fn strict_catalog_policy_is_explicit_and_rejects_invalid_values() {
         let mut errors = Vec::new();
@@ -1823,6 +1997,8 @@ mod tests {
         assert_eq!(errors.len(), 2);
     }
 
+    // 【補足】エラーの結果を手で Pass に書き換えても再評価で見破れること、
+    // 録画必須モードで録画パスが無ければ失敗することを確認する。
     #[test]
     fn validator_rejects_contradictory_status_and_missing_video() {
         let case = delivered_case("contradiction");
@@ -1848,6 +2024,7 @@ mod tests {
             .any(|error| error.contains("missing video evidence")));
     }
 
+    // 【補足】完全な証跡一式なら厳格検証に合格すること（他のテストの基準点）を確認する。
     #[test]
     fn validator_accepts_complete_pre_and_post_turn_evidence() {
         let (root, case, result, _) = complete_turn_fixture();
@@ -1855,6 +2032,7 @@ mod tests {
             .expect("complete turn evidence should pass strict validation");
     }
 
+    // 【補足】録画が pending のまま（操作前の準備段階で終わった）なら失敗することを確認する。
     #[test]
     fn validator_rejects_unreached_behavior_video_boundary() {
         let (root, case, result, turn) = complete_turn_fixture();
@@ -1875,6 +2053,8 @@ mod tests {
             .any(|error| error.contains("behavioral video phase is not finalized")));
     }
 
+    // 【補足】読み取り専用セル（AX ツリー取得）には turn-* が無くても合格することを確認する
+    // （存在しない操作の証跡を要求しない）。
     #[test]
     fn strict_readonly_cell_does_not_invent_an_action_turn() {
         let root = tempfile::tempdir().expect("create artifact root");
@@ -1916,6 +2096,7 @@ mod tests {
             .expect("readonly cells have no action turn to capture");
     }
 
+    // 【補足】背面スクリーンショットは操作を伴わないので turn 証跡が不要と判定されることを確認する。
     #[test]
     fn strict_background_screenshot_does_not_invent_an_action_turn() {
         let case = CaseSpec::delivered(
@@ -1932,6 +2113,8 @@ mod tests {
         assert!(!case_requires_action_turn(&case));
     }
 
+    // 【補足】配信方式が NotApplicable でも、画面を変化させる操作（カーソルのオーバーレイ等）は
+    // turn 証跡が必須であることを確認する。
     #[test]
     fn strict_not_applicable_mutation_still_requires_an_action_turn() {
         let root = tempfile::tempdir().expect("create artifact root");
@@ -1980,6 +2163,7 @@ mod tests {
             .any(|error| error.contains("missing turn evidence")));
     }
 
+    // 【補足】キャプチャ範囲チェック（CaptureScopeGate）経路は turn 証跡不要と判定されることを確認する。
     #[test]
     fn strict_capture_scope_gate_does_not_invent_an_action_turn() {
         let case = CaseSpec::delivered(
@@ -1996,6 +2180,7 @@ mod tests {
         assert!(!case_requires_action_turn(&case));
     }
 
+    // 【補足】互換用の screenshot.png と click.png が欠けると、それぞれのファイル名入りで失敗することを確認する。
     #[test]
     fn validator_exposes_missing_legacy_modal_images() {
         let (root, case, result, turn) = complete_turn_fixture();
@@ -2012,6 +2197,8 @@ mod tests {
             .any(|error| error.contains("turn-00001/click.png")));
     }
 
+    // 【補足】対象座標を決める前に拒否されたクリックは、click.png が無くても
+    // click が not_applicable + 正しい分類なら合格することを確認する。
     #[test]
     fn validator_accepts_click_refused_before_target_resolution_without_marker() {
         let (root, case, result, turn) = complete_turn_fixture();
@@ -2040,6 +2227,7 @@ mod tests {
             .expect("a pre-target refusal must not invent click evidence");
     }
 
+    // 【補足】成功したクリックを not_applicable と記録しても免除されないことを確認する（抜け道の防止）。
     #[test]
     fn validator_rejects_successful_click_marked_not_applicable() {
         let (root, case, result, turn) = complete_turn_fixture();
@@ -2061,6 +2249,8 @@ mod tests {
             .any(|error| error.contains("turn-00001/click")));
     }
 
+    // 【補足】キャプチャ失敗に分類（capture_failed）が付いていても失敗のままで、
+    // エラーメッセージにその分類が含まれることを確認する。
     #[test]
     fn validator_reports_capture_classification_for_missing_phase() {
         let (root, case, result, turn) = complete_turn_fixture();
@@ -2083,6 +2273,9 @@ mod tests {
         }));
     }
 
+    // 【補足】既存ブラウザプロファイルを使う browser_prepare では、プライバシー保護で画像・状態が
+    // 無くても合格し、同じ証跡でも strategy を isolated_new に変えると失敗する
+    // （免除は既存プロファイルのときだけ）ことを確認する。
     #[test]
     fn validator_accepts_private_existing_profile_prepare_turn() {
         let (root, case, result, turn) = complete_turn_fixture();
@@ -2141,6 +2334,7 @@ mod tests {
             .any(|error| error.contains("classified privacy_suppressed")));
     }
 
+    // 【補足】最小化ウィンドウを復元する bring_to_front では、操作前の画像が無くても合格することを確認する。
     #[test]
     fn validator_accepts_minimized_preimage_for_restore_action() {
         let (root, case, result, turn) = complete_turn_fixture();
@@ -2168,6 +2362,7 @@ mod tests {
             .expect("a minimized target cannot provide a pre-restore screenshot");
     }
 
+    // 【補足】window_minimized コードで拒否された操作では、対象画像が一切無くても合格することを確認する。
     #[test]
     fn validator_accepts_missing_images_for_typed_minimized_refusal() {
         let (root, case, result, turn) = complete_turn_fixture();
@@ -2204,6 +2399,8 @@ mod tests {
             .expect("a typed minimized refusal cannot provide target images");
     }
 
+    // 【補足】復元が成功し UIA 状態も取得できていれば、ホスト側の画面キャプチャが失敗していても
+    // 合格することを確認する。
     #[test]
     fn validator_accepts_restored_state_when_host_capture_remains_unavailable() {
         let (root, case, result, turn) = complete_turn_fixture();
@@ -2236,6 +2433,7 @@ mod tests {
             .expect("a successful restore remains valid with captured UIA state and video");
     }
 
+    // 【補足】上と対になるテスト。復元が成功していなければ操作後の画像欠落は失敗になることを確認する。
     #[test]
     fn validator_rejects_missing_after_image_when_restore_did_not_succeed() {
         let (root, case, result, turn) = complete_turn_fixture();
@@ -2270,6 +2468,7 @@ mod tests {
             .any(|error| error.contains("turn-00001/after.png")));
     }
 
+    // 【補足】録画・証跡を要求しない非厳格モードでは、証跡の無い旧来の結果も合格することを確認する。
     #[test]
     fn non_strict_validation_keeps_legacy_results_compatible() {
         let case = delivered_case("legacy");
@@ -2282,6 +2481,7 @@ mod tests {
             .expect("non-canonical legacy results remain valid");
     }
 
+    // 【補足】未知のスキーマバージョンの結果を拒否することを確認する。
     #[test]
     fn validator_rejects_unknown_result_schema() {
         let case = delivered_case("unknown-schema");
@@ -2298,6 +2498,8 @@ mod tests {
             .any(|error| error.contains("unsupported result schema")));
     }
 
+    // 【補足】集計が Markdown に出ること、結果 JSON が flatten により "case" で入れ子にならず
+    // cell_id などが最上位に並ぶことを確認する。
     #[test]
     fn valid_catalog_renders_delivered_rollup_and_flat_schema() {
         let case = delivered_case("rendered");
@@ -2324,6 +2526,8 @@ mod tests {
         assert!(value.get("case").is_none());
     }
 
+    // 【補足】カバレッジ表で PASS/REFUSED/FAIL が正しい列に入り、(ハーネス, 操作) ごとに行がまとまることを
+    // 期待する表の行文字列で確認する。
     #[test]
     fn declared_coverage_distinguishes_statuses_and_groups_harness_actions() {
         let delivered = coverage_case(
@@ -2403,6 +2607,7 @@ mod tests {
         assert!(markdown.contains("| tauri | type_text | PASS | - | - | - | - | - |"));
     }
 
+    // 【補足】レポートに検証対象のコミット SHA がそのまま記載されることを確認する。
     #[test]
     fn summary_records_the_exact_source_sha() {
         let case = delivered_case("source-sha");
@@ -2428,6 +2633,7 @@ mod tests {
         assert!(markdown.contains(&format!("**Source SHA:** `{sha}`")));
     }
 
+    // 【補足】Page と NotApplicable のセルは AX/PX の 4 マスに混ざらず、専用列に補助ラベル付きで入ることを確認する。
     #[test]
     fn declared_coverage_keeps_page_and_not_applicable_out_of_the_ax_px_grid() {
         let page = coverage_case(
@@ -2464,6 +2670,7 @@ mod tests {
         ));
     }
 
+    // 【補足】native_*_case の 3 つのヘルパーが、配信方式・cell_id・必須 oracle を正しく設定することを確認する。
     #[test]
     fn native_case_builders_encode_delivery_and_oracle_contracts() {
         let background =
@@ -2505,6 +2712,7 @@ mod tests {
         readonly.validate().expect("read-only case is valid");
     }
 
+    // 【補足】FixtureState を既に含む一覧に追加しても重複せず、enum の順序で整列されることを確認する。
     #[test]
     fn delivered_with_fixture_state_deduplicates_the_oracle() {
         let observation = Observation::delivered_with_fixture_state(vec![
@@ -2517,6 +2725,8 @@ mod tests {
         );
     }
 
+    // 【補足】現在の Web 操作マトリクス（40 セル）すべてに、3 OS それぞれで経路が定義されていることを確認する。
+    // 新しい操作を追加して経路表の更新を忘れると、このテストが落ちる。
     #[test]
     fn shared_routes_are_explicit_for_the_current_matrix() {
         let mut cells = Vec::new();
@@ -2554,6 +2764,7 @@ mod tests {
         }
     }
 
+    // 【補足】Windows の PX 指定・背面配信が、OS 全体への SendInput ではなく対象限定の注入経路であり続けることを確認する。
     #[test]
     fn windows_pixel_background_route_remains_targeted_injection() {
         assert_eq!(
@@ -2568,6 +2779,7 @@ mod tests {
         );
     }
 
+    // 【補足】compositor/input_backends を持たない旧 v2 形式の環境記録も読み込めることを確認する。
     #[test]
     fn environment_v2_artifacts_remain_readable() {
         let record: EnvironmentRecord = serde_json::from_value(serde_json::json!({

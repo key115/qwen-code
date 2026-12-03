@@ -20,6 +20,13 @@
 //! 要素の境界は、記録対象の操作に結び付いたスナップショットから求める。
 //! 別の観測が並行しても、位置マーカーに使う要素は入れ替わらない。
 
+// 【補足】このファイルの役割:
+// - 操作録画（recording）機能のうち、macOS 固有の部分を提供するフック関数群。
+//   録画はエージェントの操作 1 回（ターン）ごとにフォルダーを作り、画面・状態・クリック位置を保存する。
+// - 呼び出し元: cua-driver-sdk/src/runtime.rs が、OS ごとの recording_hooks（macOS/Windows/Linux）を
+//   cua_driver_core::recording に登録し、録画時にここが呼ばれる。
+// - Linux 版は platform-linux/src/recording_hooks.rs、Windows 版は platform-windows 側にある。
+
 use crate::ax::bindings::{element_screen_center, AXUIElementRef};
 
 /// Build `app_state.json` bytes for the turn folder. Walks the AX tree for
@@ -44,6 +51,10 @@ pub fn app_state_json_for(window_id: Option<u64>, pid: Option<i64>) -> Option<Ve
     recording_tree_json(pid, resolved_wid, result, started)
 }
 
+// 【補足】AX ツリー走査結果を JSON にする（テストしやすいよう app_state_json_for から分離）。
+// 出力する主な項目: element_count（操作可能な要素数）、tree_markdown（ツリーの Markdown 表現）、
+// truncated/read_complete/incomplete_notes（走査が予算切れなどで不完全だったかの情報）、
+// walk_elapsed_ms（走査にかかった時間）。
 fn recording_tree_json(
     pid: i32,
     window_id: u32,
@@ -134,6 +145,9 @@ mod tests {
         }
     }
 
+    // 【補足】完全/部分的な走査のどちらでも、走査時に増やした参照カウント（CFRetain）が
+    // 録画処理で解放され元に戻ること、既存の要素トークンが置き換わらないことを検証する。
+    // 参照カウントのリークは長時間動くデーモンのメモリ増加につながるため重要。
     #[test]
     fn complete_and_partial_recordings_release_actionable_retains_without_replacing_tokens() {
         let pid = 9_802_601;
@@ -163,6 +177,8 @@ mod tests {
         registry.clear_pid(pid);
     }
 
+    // 【補足】element_index を持たない表示専用ノードは参照を引き渡さない（解放しない）ことを検証する。
+    // 誤って解放すると、所有していない参照を減らして解放後利用（use-after-free）を招く。
     #[test]
     fn display_nodes_do_not_transfer_an_unowned_reference() {
         let value = CFString::new("unindexed recording fixture with a separate heap allocation");
@@ -178,6 +194,7 @@ mod tests {
         assert_eq!(payload["element_count"], 0);
     }
 
+    // 【補足】要素が 0 件でも pid などのメタデータは JSON に出ることを検証する。
     #[test]
     fn empty_recording_keeps_its_metadata() {
         let bytes = recording_tree_json(101, 501, tree(vec![], false), Instant::now()).unwrap();

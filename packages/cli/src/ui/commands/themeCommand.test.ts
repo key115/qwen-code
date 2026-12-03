@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/theme` コマンド（themeCommand.ts）のテスト。
+// /theme は色テーマ選択ダイアログを開くアクション（type: 'dialog'）を返す。
+// ただし環境変数 NO_COLOR（色出力を無効にする慣習的な設定）が設定されていればダイアログを開かず案内メッセージを返す。
+// process.env を書き換えるため、元の値を保存して afterEach で戻している（他テストへの影響防止）。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import process from 'node:process';
 import { themeCommand } from './themeCommand.js';
@@ -45,6 +49,7 @@ describe('themeCommand', () => {
     });
   });
 
+  // 【補足】NO_COLOR が設定されていると色テーマは意味を持たないため、ダイアログの代わりに情報メッセージを返す。
   it('returns a message instead of opening the dialog when NO_COLOR is set', () => {
     if (!themeCommand.action) {
       throw new Error('The theme command must have an action.');

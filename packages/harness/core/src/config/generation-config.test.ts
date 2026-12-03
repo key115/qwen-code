@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: config/generation-config.ts のテスト。LLM の生成設定
+// （temperature・topP・topK・maxTokens と、推論/思考 reasoning の設定）を扱う関数群を検証する。
+// 用語:
+//   - reasoning.enabled: 思考（thinking）の有効/無効
+//   - reasoning.effort: 推論強度（none/low/medium/high/xhigh/max）。思考の有効化とは独立した設定
+//   - reasoning.budgetTokens: 思考に使うトークン予算。内部では thinking: { type: 'enabled', budgetTokens } に正規化
+//   - reasoning.preserve: 前ターンの思考内容を保持して送り返すか【推測】
+//   - wire: API に実際に送る JSON のフィールド名（snake_case。例: top_p, enable_thinking）
+// 設定は複数の層（既定 → ユーザー設定 → モデル別設定など）をマージして決まるため、マージ規則のテストが多い。
+
 import { describe, it, expect } from 'vitest';
 import {
   generationConfigFromLegacyFields,
@@ -27,11 +37,13 @@ describe('normalizeReasoningConfig', () => {
       enabled: false,
     });
     // Disabling drops budget.
+    // 思考を無効にすると予算（budgetTokens）は捨てられる。
     expect(
       normalizeReasoningConfig({ enabled: false, budgetTokens: 1000 }),
     ).toEqual({ enabled: false });
   });
 
+  // 【補足】effort だけを指定しても thinking は自動では有効化されない（両者は独立）ことを確認。
   it('keeps an explicit effort independent from thinking', () => {
     expect(normalizeReasoningConfig({ effort: 'high' })).toEqual({
       effort: 'high',
@@ -88,6 +100,8 @@ describe('resolveEffectiveReasoningEffort', () => {
       resolveEffectiveReasoningEffort({ reasoning: { effort: 'high' } }),
     ).toBe('high');
   });
+  // 【補足】予算だけが指定されている場合は、互換のため予算から effort を逆算する（2048 → 'medium'）。
+  // 対応表は config/model-values.ts の reasoningEffortFromThinkingBudget()。
   it('derives a compatibility effort from a fixed token budget', () => {
     expect(
       resolveEffectiveReasoningEffort({ reasoning: { budgetTokens: 2048 } }),
@@ -99,6 +113,8 @@ describe('resolveEffectiveReasoningEffort', () => {
 });
 
 describe('normalizeLlmGenerationConfig', () => {
+  // 【補足】未知のフィールド（topKBad）や不正値を捨て、正しいフィールドだけを残すことを確認。
+  // 有効なフィールドが 1 つも残らなければ undefined を返す。
   it('validates and drops invalid fields', () => {
     expect(
       normalizeLlmGenerationConfig({
@@ -133,6 +149,8 @@ describe('normalizeLlmGenerationConfig', () => {
 });
 
 describe('mergeLlmGenerationConfigs', () => {
+  // 【補足】引数は優先度の低い層 → 高い層の順。temperature などは後勝ち（last-writer-wins）、
+  // reasoning はフィールド単位で深くマージ（deep-merge）される。
   it('uses last-writer-wins for sampling and deep-merges reasoning', () => {
     expect(
       mergeLlmGenerationConfigs(
@@ -154,6 +172,7 @@ describe('mergeLlmGenerationConfigs', () => {
     });
   });
 
+  // 【補足】上位層で思考を無効化すると予算は消えるが、effort と preserve は残る。
   it('keeps effort independent when a higher-priority layer disables thinking', () => {
     expect(
       mergeLlmGenerationConfigs(
@@ -169,6 +188,7 @@ describe('mergeLlmGenerationConfigs', () => {
     });
   });
 
+  // 【補足】下位層で無効化されていても、上位層が予算を指定すれば思考は再び有効になる。
   it('lets a higher-priority budget re-enable inherited disabled reasoning', () => {
     expect(
       mergeLlmGenerationConfigs(
@@ -183,6 +203,7 @@ describe('mergeLlmGenerationConfigs', () => {
     });
   });
 
+  // 【補足】一方、preserve だけの上書きでは思考は有効にならない（意図しない有効化を防ぐ）。
   it('does not let a preserve-only override re-enable reasoning', () => {
     expect(
       mergeLlmGenerationConfigs(
@@ -195,6 +216,10 @@ describe('mergeLlmGenerationConfigs', () => {
   });
 });
 
+// 【補足】wire projection: 内部の camelCase の設定を、送信先ごとの API パラメータ名へ変換（投影）する。
+//   - toRemoteWireParameters(): リモート API 向け（reasoning_effort, enable_thinking, reasoning_budget_tokens 等）
+//   - toCustomProviderWireFields(): Custom Provider 向け（予算は thinking_budget という名前）
+//   - generationConfigFromWireParameters(): 逆変換（API パラメータ → 内部形式）
 describe('wire projection', () => {
   it('projects a fixed budget for remote and custom provider transports', () => {
     expect(
@@ -249,6 +274,7 @@ describe('wire projection', () => {
     });
   });
 
+  // 【補足】内部形式 → wire → 内部形式 と往復しても元に戻る（情報が失われない）ことを確認。
   it('round-trips through wire parameters', () => {
     const gen = {
       temperature: 0.7,
@@ -269,6 +295,8 @@ describe('wire projection', () => {
   });
 });
 
+// 【補足】withReasoningEffortOverride(): ユーザーが一時的に推論強度を指定した場合（例: コマンドで effort を切り替え）に、
+// 保存済み設定へ上書きを適用する。'none' なら思考を無効化、それ以外なら有効化し、継承した予算は捨てる。
 describe('withReasoningEffortOverride', () => {
   it('overrides effort and enables thinking', () => {
     expect(withReasoningEffortOverride({ temperature: 1 }, 'high')).toEqual({
@@ -307,12 +335,14 @@ describe('withReasoningEffortOverride', () => {
       reasoning: { enabled: true, effort: 'low', preserve: true },
     });
   });
+  // 【補足】上書きなしなら同じオブジェクト（toBe は参照の同一性）をそのまま返し、無駄なコピーをしない。
   it('undefined effort leaves config unchanged', () => {
     const gen = { temperature: 1 };
     expect(withReasoningEffortOverride(gen, undefined)).toBe(gen);
   });
 });
 
+// 【補足】旧形式の設定フィールド（reasoningEffort）を新しい generation.reasoning 形式へ移す互換処理のテスト。
 describe('generationConfigFromLegacyFields', () => {
   it('maps a legacy reasoning effort into generation.reasoning', () => {
     expect(

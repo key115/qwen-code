@@ -18,6 +18,31 @@
 // This class holds no session state and writes to no registry — it only manages
 // connections and their catalogs, and reports changes to listeners (each session's
 // SessionMcpManager subscribes and reacts for the keys it registered).
+//
+// 日本語
+// プロセス全体で共有する MCP 接続プール。
+//
+// 1 プロセスに 1 つの McpManager がすべての MCP 接続を所有し、そのプロセス内のセッション間で共有する。
+// 接続のキーは McpServerKey（出どころ＋名前）なので、ユーザースコープのサーバーは全セッションが使う
+// 1 本の接続になり、一方で 2 つのプロジェクトの `.mcp.json` にある同名のサーバーは別々のままになる。
+// セッションは接続を所有しない: 使いたいサーバーを登録するだけで、マネージャーが必要に応じて接続し、
+// 参照カウント（refcount）を管理し、最後のセッションがいなくなったときだけ接続を閉じる
+// （起動時に事前接続したユーザーレベルのサーバーはプロセス終了まで残る）。
+//
+// このクラスはセッションの状態を持たず、どのレジストリにも書き込まない — 接続とそのカタログ
+// （ツール・プロンプト・リソースの一覧）を管理し、変化をリスナーに通知するだけである
+// （各セッションの SessionMcpManager が購読し、自分が登録したキーについて反応する）。
+//
+// 【補足】このファイルの役割と関係:
+// - 生成: config/config.ts（CLI 本体）と harness/cli の src/mcp/framework.ts（デーモン等）が new McpManager(...)
+// - セッション側: sessionMcpManager/sessionMcpManager.ts の SessionMcpManager が registerMcpServers() で
+//   必要なサーバーを登録し、ツール一覧を受け取ってツールレジストリに反映する
+// - 接続処理: client/mcpClient.ts の McpClient（1 サーバー＝1 クライアント）と connector/*（接続方式ごと）
+// 典型的な流れ:
+// 1. init() でユーザースコープのサーバーをバックグラウンドで事前接続（prewarm）
+// 2. セッション開始時に registerMcpServers() → 未接続なら接続・ツール探索、接続済みなら再利用
+// 3. ツール呼び出しは McpClient 経由で行い、状態変化は listeners に通知
+// 4. セッション終了で unregisterSession() → 参照カウントが 0 になった接続を閉じる
 
 import { isDeepStrictEqual } from 'node:util';
 import stableStringify from 'json-stable-stringify';
@@ -63,7 +88,7 @@ import type {
 } from './sessionMcpManager/types.js';
 import { mcpServerKeyId, type McpServerKey } from './server-key.js';
 
-/** One server a session (or the startup prewarm) asks the pool to hold. */
+/** One server a session (or the startup prewarm) asks the pool to hold. （セッション（または起動時の事前接続）がプールに保持を依頼するサーバー 1 件分の登録情報） */
 export interface McpServerRegistration {
   readonly key: McpServerKey;
   readonly config: MCPServerConfig;
@@ -71,36 +96,44 @@ export interface McpServerRegistration {
    * Directory of this server's config source; it becomes the connection's MCP
    * `roots`. User-scope servers root at the user config dir, project-scope at the
    * project cwd, and so on — the roots follow where the config actually lives.
+   *
+   * 日本語
+   * このサーバーの設定の出どころとなるディレクトリ。接続の MCP `roots` になる。ユーザースコープのサーバーは
+   * ユーザー設定ディレクトリ、プロジェクトスコープはプロジェクトの cwd というように、roots は設定が
+   * 実際に置かれている場所に従う。
    */
   readonly rootsDir: string;
-  /** Control-protocol bridge for `sdk-hosted` servers; ignored by other transports. */
+  /** Control-protocol bridge for `sdk-hosted` servers; ignored by other transports. （`sdk-hosted` サーバー用の制御プロトコルの橋渡し。他のトランスポートでは無視） */
   readonly sdkBridge?: SendMcpMessageCallback;
-  /** Session-owned servers only; drives elicitation capability and handling. */
+  /** Session-owned servers only; drives elicitation capability and handling. （セッション所有のサーバー専用。Elicitation 機能の宣言と処理を決める） */
   readonly elicitationHandler?: McpElicitationHandler;
 }
 
+// 【補足】init() の引数。signal が中断されるとプロセス停止中とみなし、新しい接続を張らなくなる。
 export interface McpManagerInitOptions {
-  /** User-scope servers warmed at process startup. */
+  /** User-scope servers warmed at process startup. （プロセス起動時に事前接続するユーザースコープのサーバー） */
   readonly userServers?: readonly McpServerRegistration[];
   readonly signal?: AbortSignal;
 }
 
-/** Reacts to a pooled connection's status or catalog change. */
+/** Reacts to a pooled connection's status or catalog change. （プール内の接続の状態やカタログ（ツール等の一覧）の変化に反応するリスナー） */
 export type McpManagerListener = (
   serverKey: McpServerKey,
   event: McpClientEvent,
 ) => void | Promise<void>;
 
+// 【補足】プール内の 1 接続分のエントリ。clients Map（キーは mcpServerKeyId() の文字列）の値になる。
 interface PoolEntry {
   readonly client: McpClient;
   readonly key: McpServerKey;
-  /** Kept so a reconnect (restart / post-auth) can rebuild the same connection. */
+  /** Kept so a reconnect (restart / post-auth) can rebuild the same connection. （再接続（再起動・認証後）で同じ接続を作り直せるよう保持する） */
   readonly registration: McpServerRegistration;
-  /** Prewarmed user-level servers stay for the process life; others refcount. */
+  /** Prewarmed user-level servers stay for the process life; others refcount. （事前接続したユーザーレベルのサーバーはプロセス終了まで残す。それ以外は参照カウントで管理） */
   userLevel: boolean;
   refCount: number;
 }
 
+// 【補足】registerMcpServers() の集計結果: 登録サーバー数、新規接続数、既存接続の再利用数。
 export interface McpRegistrationStats {
   readonly serverCount: number;
   readonly newConnectionCount: number;
@@ -109,6 +142,7 @@ export interface McpRegistrationStats {
 
 type McpConnectionOutcome = 'connected' | 'auth_required' | 'failed';
 
+// 【補足】ユーザースコープのサーバー 1 件を読み込んだ結果（起動時のマイルストーン記録やログに使う）。
 export interface McpUserServerLoadResult {
   readonly name: string;
   readonly transport: McpClientTransportType;
@@ -131,6 +165,12 @@ function registrationsEqual(
   // `scope` is runtime-only source metadata: the prewarm reads the raw user
   // config while the session reads the same server after scope tagging. It
   // must not make the manager tear down and reconnect the pooled client.
+  // （`scope` は実行時専用の出どころメタデータ: 事前接続は生のユーザー設定を読み、セッションは
+  // スコープのタグ付け後の同じサーバーを読む。この差でマネージャーがプール内のクライアントを
+  // 閉じて再接続してしまってはならない）
+  // 【補足】「同じ登録か」の判定。true なら既存接続を再利用し、false なら設定が変わったとみなして接続し直す。
+  // isDeepStrictEqual は Node.js 標準の深い比較（Java の equals をフィールド全体に再帰適用するイメージ）。
+  // sdkBridge・elicitationHandler は関数なので参照（同一インスタンスか）で比較する。
   const { scope: _leftScope, ...leftConfig } = withoutMcpRuntimeMetadata(
     left.config,
   );
@@ -145,6 +185,13 @@ function registrationsEqual(
   );
 }
 
+// 【補足】主なフィールド:
+// - clients: 接続プール本体（キー ID → PoolEntry）
+// - sessionRegistry: セッション ID → そのセッションが登録したキー ID の集合（参照カウントの元）
+// - userRegistrations / userAttempts: 事前接続するユーザーサーバーの登録と、進行中の接続試行（中断用の AbortController 付き）
+// - sessionManagers: セッション ID → SessionMcpManager
+// - listeners / listenerQueues: 変化通知の購読者と、リスナーごとの直列実行キュー（Promise チェーン）
+// - initializationLocks: キーごとの初期化中 Promise（同じキーの同時初期化を 1 回にまとめる）
 export class McpManager {
   private readonly clients = new Map<string, PoolEntry>();
   private readonly clientVersion: string;
@@ -158,7 +205,7 @@ export class McpManager {
   >();
   private readonly sessionManagers = new Map<string, SessionMcpManager>();
   private readonly listeners = new Set<McpManagerListener>();
-  /** Order is preserved per listener; one slow listener no longer blocks others. */
+  /** Order is preserved per listener; one slow listener no longer blocks others. （リスナーごとに通知順を保つ。遅いリスナーが他のリスナーを止めることはない） */
   private readonly listenerQueues = new WeakMap<
     McpManagerListener,
     Promise<void>
@@ -168,16 +215,20 @@ export class McpManager {
    * Set as soon as shutdown starts, including the prewarm signal abort that
    * happens before dispose(). Queued session registrations must not dial a new
    * transport after this point.
+   *
+   * 日本語
+   * 停止処理が始まった時点で立てるフラグ。dispose() より前に起きる事前接続の signal の中断も含む。
+   * この時点以降、待ち行列にあるセッション登録が新しいトランスポートを接続してはならない。
    */
   private stopping = false;
-  /** Process-level `_meta` contributor applied to every pooled connection. */
+  /** Process-level `_meta` contributor applied to every pooled connection. （プール内の全接続に適用される、プロセス単位の `_meta` 提供者） */
   private callMetadataProvider: McpClientCallMetadataProvider | undefined;
-  /** Per-session request `_meta`, resolved from the active tool-call context. */
+  /** Per-session request `_meta`, resolved from the active tool-call context. （セッションごとのリクエスト `_meta`。実行中のツール呼び出しの文脈から解決する） */
   private readonly sessionRequestMeta = new Map<
     string,
     Record<string, unknown>
   >();
-  /** Host-declared MCP client capabilities applied to pooled connections. */
+  /** Host-declared MCP client capabilities applied to pooled connections. （ホストが宣言する MCP クライアント機能。プール内の接続に適用する） */
   private mcpClientCapabilities: Record<string, unknown> | undefined;
   private initPromise: Promise<void> | undefined;
   private prewarmPromise: Promise<void> | undefined;
@@ -185,6 +236,11 @@ export class McpManager {
    * One in-flight initialization per server key. Sessions share a pooled
    * connection, so two sessions registering the same key must await one
    * connect + discovery pass instead of racing the same McpClient.
+   *
+   * 日本語
+   * サーバーキーごとに、進行中の初期化を 1 つだけにする。セッションはプール内の接続を共有するので、
+   * 同じキーを登録する 2 つのセッションは、同じ McpClient に対して競合するのではなく、
+   * 1 回の接続＋探索（discovery）処理を一緒に待つ必要がある。
    */
   private readonly initializationLocks = new Map<string, Promise<unknown>>();
 
@@ -205,6 +261,14 @@ export class McpManager {
    * in the background. A session that registers a server awaits its per-key
    * initialization, so a slow server only delays the session using it. Settings
    * hot reload is intentionally not wired yet; user-scope changes apply on
+   *
+   * 日本語
+   * プロセス起動時の処理: 製品固有の配線を組み込み、ユーザーレベルの事前接続をバックグラウンドで開始する。
+   * サーバーを登録するセッションはそのキーの初期化だけを待つので、遅いサーバーはそれを使うセッションだけを遅らせる。
+   * 設定のホットリロードは意図的にまだ組み込んでいない。ユーザースコープの変更は再起動時に反映される。
+   *
+   * 【補足】何度呼んでも初期化は 1 回だけ（initPromise をキャッシュして同じ Promise を返す）。
+   * 事前接続そのものの完了は待たない（startUserPrewarm は Promise を保持するだけ）。
    * restart.
    */
   init(options: McpManagerInitOptions = {}): Promise<void> {
@@ -218,11 +282,14 @@ export class McpManager {
     return this.initPromise;
   }
 
-  /** Override to install product auth wiring before the pool starts. */
+  /** Override to install product auth wiring before the pool starts. （プール開始前に製品固有の認証配線を組み込むためにサブクラスでオーバーライドする） */
   protected async initImpl(options: McpManagerInitOptions): Promise<void> {
     this.startUserPrewarm(options.userServers ?? [], options.signal);
   }
 
+  // 【補足】ユーザースコープのサーバーを事前接続する。signal が中断されたら stopping フラグを立てる
+  // （`{ once: true }` でリスナーは 1 回呼ばれたら自動解除）。完了時は接続結果の内訳を
+  // 起動マイルストーン（startupTrace）に記録する。
   private startUserPrewarm(
     servers: readonly McpServerRegistration[],
     signal?: AbortSignal,
@@ -258,15 +325,21 @@ export class McpManager {
         throw error;
       },
     );
+    // 【補足】誰も await しない Promise が reject されると「未処理の reject（unhandled rejection）」として
+    // Node.js が警告・終了しうるため、空の catch を付けておく（whenPrewarmed() で待つ側には reject が伝わる）。
     void this.prewarmPromise.catch(() => {});
   }
 
-  /** Product-owned static configuration rules, also used before project approval. */
+  /** Product-owned static configuration rules, also used before project approval. （製品側が持つ静的な設定検証ルール。プロジェクト承認前にも使われる。既定実装は何もしない） */
   validateServerConfig(_config: MCPServerConfig): void {}
 
   /**
    * Creates the session view over this pool. The product subclass replaces the
    * gate (and may replace the connector map) without touching the session code.
+   *
+   * 日本語
+   * このプールに対するセッション側のビュー（SessionMcpManager）を作る。製品側のサブクラスは、セッションの
+   * コードに手を入れずにゲートを差し替えられる（コネクター Map を差し替えることもある）。
    */
   createSessionMcpManager(
     context: McpSessionContext,
@@ -282,19 +355,19 @@ export class McpManager {
     return manager;
   }
 
-  /** The session view over this pool, by session id. */
+  /** The session view over this pool, by session id. （セッション ID から、このプールに対するセッション側のビュー（SessionMcpManager）を取得する） */
   getSession(sessionId: string): SessionMcpManager | undefined {
     return this.sessionManagers.get(sessionId);
   }
 
-  /** Detaches a session view; only when it is the one still registered. */
+  /** Detaches a session view; only when it is the one still registered. （セッションのビューを切り離す。登録されているのがまさにそのインスタンスの場合だけ） */
   detachSession(sessionId: string, manager: SessionMcpManager): void {
     if (this.sessionManagers.get(sessionId) === manager) {
       this.sessionManagers.delete(sessionId);
     }
   }
 
-  /** Management owns a separate lifecycle for the same product gate. */
+  /** Management owns a separate lifecycle for the same product gate. （管理操作用に、同じ製品ゲートを別のライフサイクルで生成する） */
   createManagementGate(): McpServerGate {
     return this.createMcpServerGate();
   }
@@ -303,21 +376,22 @@ export class McpManager {
     return new McpSettingsGate();
   }
 
-  /** Resolves when {@link init} has installed its wiring. Never starts init implicitly. */
+  /** Resolves when {@link init} has installed its wiring. Never starts init implicitly. （init の配線が完了したら解決する。init を暗黙に開始することはない） */
   ready(): Promise<void> {
     return this.initPromise ?? Promise.resolve();
   }
 
-  /** Resolves when the background user-level prewarm settled. */
+  /** Resolves when the background user-level prewarm settled. （バックグラウンドのユーザーレベル事前接続が決着したら解決する） */
   whenPrewarmed(): Promise<void> {
     return this.prewarmPromise ?? Promise.resolve();
   }
 
-  /** The process-global resource service this manager was initialized after. */
+  /** The process-global resource service this manager was initialized after. （このマネージャーより先に初期化された、プロセス全体のリソースサービス） */
   getResourceService(): ResourceService {
     return this.resourceService;
   }
 
+  // 【補足】リスナーを登録し、登録解除用の関数を返す（呼ぶと解除される。React の useEffect のクリーンアップと同じ形）。
   addListener(listener: McpManagerListener): () => void {
     this.listeners.add(listener);
     return () => {
@@ -325,7 +399,7 @@ export class McpManager {
     };
   }
 
-  /** Sets the process-level `_meta` contributor applied to every tool call. */
+  /** Sets the process-level `_meta` contributor applied to every tool call. （全ツール呼び出しに適用する、プロセス単位の `_meta` 提供者を設定する。既存の接続にも即反映） */
   setCallMetadataProvider(
     provider: McpClientCallMetadataProvider | undefined,
   ): void {
@@ -346,7 +420,7 @@ export class McpManager {
     );
   }
 
-  /** Every pooled connection, for status views. */
+  /** Every pooled connection, for status views. （状態表示用に、プール内の全接続を返す） */
   getClients(): readonly McpClient[] {
     return [...this.clients.values()].map((entry) => entry.client);
   }
@@ -354,6 +428,12 @@ export class McpManager {
   /**
    * Force a fresh connection for a pooled server (explicit restart, or a retry
    * after the user completed an authorization flow). No-op for an unknown key.
+   *
+   * 日本語
+   * プール内のサーバーに新しい接続を強制的に張り直す（明示的な再起動や、ユーザーが認可フローを
+   * 完了した後の再試行）。プールにないキーなら何もしない。
+   * 【補足】同じキーの初期化と排他にするため runInitializationExclusive の中で、切断 → 再接続を行う。
+   * 切断を待つ間にエントリが入れ替わっていたら（別処理が先に作り直した等）何もしない。
    */
   async reconnect(
     key: McpServerKey,
@@ -391,6 +471,16 @@ export class McpManager {
    * Select the first stdio declaration in each config source. Sessions use
    * this on their complete eligible set before incremental reload filtering.
    * Different sources, working directories and injected owners stay separate.
+   *
+   * 日本語
+   * 各設定の出どころの中で、最初の stdio 宣言だけを選ぶ（重複した stdio サーバーを除外する）。
+   * セッションは、差分リロードの絞り込みより前に、対象となる完全な集合に対してこれを使う。
+   * 出どころ・作業ディレクトリ・注入元が異なるものは別扱いのまま残す。
+   *
+   * 【補足】同じコマンド・引数・環境変数・作業ディレクトリのサーバーが別名で 2 回書かれていると、
+   * 同じ子プロセスを 2 つ起動してツールが重複してしまう。それを防ぐため「署名（signature）」が同じものは
+   * 最初の 1 件だけ残す。対象はファイル（file:）とフラグ（flag:）由来の stdio サーバーのみ。
+   * `<T extends McpServerRegistration>` はジェネリクスで、渡した配列の要素型をそのまま戻り値に保つ。
    */
   filterDuplicateStdioMcpServers<T extends McpServerRegistration>(
     servers: readonly T[],
@@ -406,6 +496,9 @@ export class McpManager {
       }
       // Preserve argument boundaries and ignore env key order. Absent and
       // empty env both inherit the same environment.
+      // （引数の区切りを保ち（配列のまま比較）、env のキー順は無視する。env が無い場合と空の場合は
+      // どちらも同じ環境を継承するので同一扱い）
+      // 末尾の `!` は stableStringify の戻り値が undefined でないことを示す非 null アサーション。
       const signature = stableStringify([
         key.source,
         rootsDir,
@@ -426,12 +519,12 @@ export class McpManager {
     });
   }
 
-  /** The user-level servers this pool was last given. */
+  /** The user-level servers this pool was last given. （このプールに最後に渡されたユーザーレベルのサーバー一覧） */
   getUserRegistrations(): readonly McpServerRegistration[] {
     return this.userRegistrations;
   }
 
-  /** How this pool classifies a server's authorization; product subclasses override. */
+  /** How this pool classifies a server's authorization; product subclasses override. （サーバーの認可方式の分類。URL 系なら 'oauth'。製品側のサブクラスがオーバーライドする） */
   authMethodOf(config: MCPServerConfig): 'none' | 'oauth' | 'brokered' {
     return config.url !== undefined || config.httpUrl !== undefined
       ? 'oauth'
@@ -443,13 +536,26 @@ export class McpManager {
    * the whole process and are shared by every session. A server that needs
    * authorization parks in AUTH_REQUIRED rather than failing, so it can be
    * connected later once the user authenticates.
+   *
+   * 日本語
+   * 起動時の事前接続: ユーザーレベルのサーバーに積極的に接続する。これらはプロセスが動いている間ずっと
+   * プールに残り、すべてのセッションで共有される。認可が必要なサーバーは失敗扱いにせず AUTH_REQUIRED 状態で
+   * 待機させ、ユーザーが認証した後で接続できるようにする。
+   *
+   * 【補足】処理の流れ:
+   * 1. 重複 stdio を除外し、今回有効なキー集合 activeIds を作る
+   * 2. 進行中の接続試行のうち、登録内容が変わった/無くなったものは中断（abort）する
+   * 3. connectOnly で許可されたサーバーについて並行に ensureConnected() し、結果（connected / auth_required /
+   *    failed）を集める。個々の失敗は診断を出すだけで全体は止めない
+   * 4. 今回のリストから消えたユーザーレベル接続は、ユーザーレベル扱いを外し、どのセッションも使っていなければ閉じる
+   * 5. waitFor の指定があればそのサーバーだけを待ち、残りはバックグラウンドで続行
    */
   async reloadUserMcpServers(
     servers: readonly McpServerRegistration[],
     signal?: AbortSignal,
-    /** Only these pool ids are awaited; the rest connect in the background. */
+    /** Only these pool ids are awaited; the rest connect in the background. （これらのプール ID だけを待ち、残りはバックグラウンドで接続する） */
     waitFor?: ReadonlySet<string>,
-    /** Ownership is complete; only these keys may start/restart a connection. */
+    /** Ownership is complete; only these keys may start/restart a connection. （所有権は確定済み。接続の開始・再開を許すのはこれらのキーだけ） */
     connectOnly?: ReadonlySet<string>,
   ): Promise<readonly McpUserServerLoadResult[]> {
     this.userRegistrations = servers;
@@ -492,6 +598,8 @@ export class McpManager {
             };
             this.userAttempts.set(id, attempt);
           }
+          // 【補足】AbortSignal.any() は複数の signal のどれかが中断されたら中断される signal を作る
+          // （プロセス停止の signal と、このサーバー個別の試行の signal を合成）。
           const connectionSignal = signal
             ? AbortSignal.any([signal, attempt.controller.signal])
             : attempt.controller.signal;
@@ -536,8 +644,11 @@ export class McpManager {
       const closing = entry.client.disconnect().catch(() => {});
       // Begin closing immediately, but the next connection of this key must
       // wait for it. Other keys and ownership updates remain independent.
+      // （すぐに切断を始めるが、同じキーの次の接続はその完了を待つ必要がある。他のキーや所有権の更新は独立のまま）
       void this.runInitializationExclusive(id, () => closing).catch(() => {});
     }
+    // 【補足】waitFor に含まれないサーバーの Promise は待たずに放置する（reject 警告を防ぐため空の catch だけ付ける）。
+    // `connecting[index]!` の `!` は配列要素が必ず存在することを示す非 null アサーション。
     const outcomes: McpUserServerLoadResult[] = [];
     const awaited: Array<Promise<void>> = [];
     for (const [index, promise] of work.entries()) {
@@ -564,6 +675,14 @@ export class McpManager {
   /**
    * A session starts using these servers. Connects any not yet pooled and
    * refcounts them so a connection outlives a single session that shares it.
+   *
+   * 日本語
+   * セッションがこれらのサーバーを使い始める。まだプールにないものは接続し、参照カウントを増やす。
+   * これにより、共有している 1 つのセッションが終わっても接続は生き残る。
+   *
+   * 【補足】主な呼び出し元は sessionMcpManager/sessionMcpManager.ts。同じセッションが同じキーを 2 回登録しても
+   * 参照カウントは 1 回しか増えない（owned 集合で管理）。個々のサーバーの失敗は診断を出すだけで、
+   * 他のサーバーの登録は続行する。allowAuthentication が false なら認証フローを起動しない。
    */
   async registerMcpServers(
     sessionId: string,
@@ -587,6 +706,9 @@ export class McpManager {
     // server from delaying the rest. Per-key initialization is single-flight,
     // so a server another session is already connecting is awaited, not dialed
     // twice.
+    // （各接続は互いに独立しているので、まとめて開始し、遅いサーバー 1 つが他を遅らせないようにする。
+    // キーごとの初期化は single-flight（同時に 1 つだけ）なので、別のセッションが既に接続中のサーバーは
+    // 二重に接続せずにその完了を待つ）
     await Promise.all(
       uniqueServers.map(async (server) => {
         const id = mcpServerKeyId(server.key);
@@ -634,7 +756,7 @@ export class McpManager {
     };
   }
 
-  /** A session stops using these servers; disconnects any it was the last to hold. */
+  /** A session stops using these servers; disconnects any it was the last to hold. （セッションがこれらのサーバーの利用をやめる。そのセッションが最後の保持者だった接続は切断する） */
   async unregisterMcpServers(
     sessionId: string,
     keys: readonly McpServerKey[],
@@ -661,7 +783,7 @@ export class McpManager {
     );
   }
 
-  /** A session ends: release everything it registered. */
+  /** A session ends: release everything it registered. （セッション終了: そのセッションが登録したものをすべて解放する） */
   async unregisterSession(sessionId: string): Promise<void> {
     const startedAt = Date.now();
     const registered = this.sessionRegistry.get(sessionId);
@@ -683,6 +805,8 @@ export class McpManager {
   }
 
   // ── session-facing catalog access ────────────────────────────────────────
+  // （── セッション向けのカタログ（ツール・プロンプト・リソース一覧）へのアクセス ──）
+  // 【補足】いずれもそのセッションが登録した接続だけを対象に、各 McpClient が探索済みの一覧を集めて返す。
 
   async discoverTools(
     sessionId: string,
@@ -720,7 +844,7 @@ export class McpManager {
     return this.requireClient(serverKey).getPrompt(name, args);
   }
 
-  /** Replaces one session's request `_meta` snapshot; undefined clears it. */
+  /** Replaces one session's request `_meta` snapshot; undefined clears it. （1 セッション分のリクエスト `_meta` を置き換える。undefined（または空）ならクリア） */
   setSessionRequestMeta(
     sessionId: string,
     meta: Record<string, unknown> | undefined,
@@ -735,6 +859,10 @@ export class McpManager {
   /**
    * Host client capabilities for the initialize handshake. Set before
    * `init()` so the startup prewarm uses the same capabilities.
+   *
+   * 日本語
+   * initialize ハンドシェイクで使うホストのクライアント機能。起動時の事前接続も同じ機能を使うよう、
+   * `init()` より前に設定すること。
    */
   setMcpClientCapabilities(
     capabilities: Record<string, unknown> | undefined,
@@ -742,6 +870,9 @@ export class McpManager {
     this.mcpClientCapabilities = capabilities;
   }
 
+  // 【補足】mcpModelContext は AsyncLocalStorage（非同期処理をまたいで値を受け渡す Node.js の仕組み。
+  // Java の ThreadLocal に近い）で、「今どのセッションのツール呼び出しを実行中か」を取り出せる。
+  // プールの接続は複数セッションで共有されるため、リクエストごとにそのセッション用の `_meta` を引く必要がある。
   private requestMetaForActiveSession(): Record<string, unknown> | undefined {
     const sessionId = mcpModelContext.getStore()?.sessionId;
     return sessionId ? this.sessionRequestMeta.get(sessionId) : undefined;
@@ -755,6 +886,8 @@ export class McpManager {
     return this.requireClient(serverKey).getResource(uri, options);
   }
 
+  // 【補足】プロセス終了時の後始末。停止フラグを立て、進行中の接続試行を中断し、初期化と事前接続の
+  // 決着を待ってから、全接続を並行して切断する。以後このマネージャーは使えない。
   async dispose(): Promise<void> {
     const startedAt = Date.now();
     const count = this.clients.size;
@@ -778,13 +911,16 @@ export class McpManager {
     );
   }
 
-  /** In-flight connection and discovery, without starting or retrying it. */
+  /** In-flight connection and discovery, without starting or retrying it. （進行中の接続＋探索の Promise を返す。開始や再試行はしない） */
   getPendingDiscovery(key: McpServerKey): Promise<unknown> | undefined {
     return this.initializationLocks.get(mcpServerKeyId(key));
   }
 
   // ── internals ────────────────────────────────────────────────────────────
+  // （── 内部処理（internals）: ここから下は非公開のヘルパー ──）
 
+  // 【補足】`function*` / `*メソッド名` はジェネレーター（Generator）。yield で値を 1 つずつ返す遅延イテレーターで、
+  // for...of で回せる（Java の Iterator を簡潔に書ける構文）。
   private *sessionClients(sessionId: string): Generator<McpClient> {
     const registered = this.sessionRegistry.get(sessionId);
     if (!registered) return;
@@ -804,6 +940,7 @@ export class McpManager {
     return client;
   }
 
+  // 【補足】参照カウントを 1 減らし、0 になってかつユーザーレベル（プロセス常駐）でなければプールから外して切断する。
   private async release(id: string): Promise<void> {
     const entry = this.clients.get(id);
     if (!entry) return;
@@ -824,6 +961,17 @@ export class McpManager {
    * callers wait for that attempt and then observe its result (usually a
    * CONNECTED client), so the same McpClient is never connected or discovered
    * twice concurrently.
+   *
+   * 日本語
+   * サーバーキーごとに初期化を直列化する。最初の呼び出し側が接続し、後から来た呼び出し側はその試行を待ってから
+   * 結果（通常は CONNECTED のクライアント）を観測する。これにより同じ McpClient が同時に 2 回接続・探索されることはない。
+   *
+   * 【補足】Promise チェーンによる「キーごとのミューテックス」。Java の synchronized や ReentrantLock の代わりに、
+   * 「前の Promise の完了後に task を実行する Promise」を Map に積んでいく:
+   * 1. 前回の Promise（無ければ解決済み Promise）を取り出す
+   * 2. 前回の失敗は無視（catch）したうえで、その後に task を実行する run を作り Map に登録
+   * 3. run が終わったとき、Map の値がまだ自分なら削除する（後続が積まれていれば残す）
+   * JavaScript はシングルスレッドなので、Map の読み書き自体に競合は起きない（await の間に他の処理が割り込むだけ）。
    */
   private runInitializationExclusive<T>(
     id: string,
@@ -842,10 +990,14 @@ export class McpManager {
     return run;
   }
 
+  // 【補足】McpClient の生成。テストや製品側サブクラスで差し替えられるよう protected メソッドにしている（Factory Method）。
   protected createMcpClient(init: McpClientInit): McpClient {
     return new McpClient(init);
   }
 
+  // 【補足】新しい McpClient を作り、プールのエントリに包む。listener はクライアントからのイベント（状態変化・
+  // ツール一覧の変化など）を受け取り、そのクライアントがまだプール上の現役なら fanOut() で全リスナーに配る
+  // （置き換え済みの古いクライアントからのイベントは捨てる）。
   private createPoolEntry(
     registration: McpServerRegistration,
     userLevel: boolean,
@@ -875,6 +1027,8 @@ export class McpManager {
     };
   }
 
+  // 【補足】キー単位の排他の中で ensureConnectedLocked() を実行する入口。既に初期化中なら待ち行列に入ったことをログに出す。
+  // allowAuthentication の既定値は `!userLevel`: 事前接続（userLevel=true）では対話的な認証フローを起動しない。
   private ensureConnected(
     registration: McpServerRegistration,
     userLevel: boolean,
@@ -899,6 +1053,16 @@ export class McpManager {
     );
   }
 
+  // 【補足】接続処理の本体（runInitializationExclusive の中でのみ呼ぶこと）。流れ:
+  // 1. 停止中なら新しい接続は張らない（既存エントリがあればそれを返す）
+  // 2. 既存エントリの登録内容が変わっていれば、切断して新しいクライアントで作り直す（参照カウントは引き継ぐ）。
+  //    無ければ新規作成。あればユーザーレベル扱いに格上げするだけ
+  // 3. AUTH_REQUIRED で待機中かつ認証を許可するなら、一度切断して認証ありでやり直す
+  // 4. 既に接続中/接続済みなら何もせず返す（DISCONNECTED のときだけ接続する）
+  // 5. コネクターを選んで connect()。失敗は診断を出してエントリを返す（例外にはしない）
+  // 6. 接続できたら discover() でツール・プロンプト・リソースを探索し、リスナーへ通知する
+  // 各 await の後で「エントリが置き換えられていないか」「中断されていないか」を確認しているのは、
+  // await の間に別の処理（再接続や dispose）が状態を変えている可能性があるため。
   private async ensureConnectedLocked(
     registration: McpServerRegistration,
     userLevel: boolean,
@@ -912,6 +1076,8 @@ export class McpManager {
       // A session registration can be queued behind the prewarm lock and run
       // after shutdown aborts the prewarm. Do not start another transport; the
       // pooled entry (if any) is disconnected by dispose().
+      // （セッションの登録は事前接続のロックの後ろに並び、停止処理が事前接続を中断した後に実行されることがある。
+      // その場合は新しいトランスポートを開始しない。プール内のエントリ（あれば）は dispose() が切断する）
       if (entry) return entry;
       throw new Error('McpManager is shutting down');
     }
@@ -935,6 +1101,8 @@ export class McpManager {
     // A prewarm parks AUTH_REQUIRED instead of running the interactive flow.
     // A session registration is an explicit request to finish authentication,
     // so reset the parked client and reconnect with auth enabled.
+    // （事前接続では対話的な認証フローを走らせずに AUTH_REQUIRED で待機させる。セッションによる登録は
+    // 認証を完了させたいという明示的な要求なので、待機中のクライアントをリセットし、認証ありで再接続する）
     if (
       client.getStatus() === MCPServerStatus.AUTH_REQUIRED &&
       allowAuthentication
@@ -985,6 +1153,8 @@ export class McpManager {
     );
     // A server needing auth parks in AUTH_REQUIRED (connect resolved without a
     // live socket); only discover when actually connected.
+    // （認証が必要なサーバーは AUTH_REQUIRED で待機する（connect は接続が確立されないまま正常終了する）。
+    // 実際に接続できたときだけ探索する）
     if (this.clients.get(id) !== entry || signal?.aborted) return entry;
     if (client.getStatus() === MCPServerStatus.CONNECTED) {
       const discoverStartedAt = Date.now();
@@ -1018,6 +1188,7 @@ export class McpManager {
     return entry;
   }
 
+  // 【補足】接続 1 本分の McpClientContext（mcpClientContext.ts）を作る。roots はその登録の rootsDir だけ。
   private buildHostContext(
     registration: McpServerRegistration,
   ): McpClientContext {
@@ -1027,12 +1198,15 @@ export class McpManager {
         this.emitDiagnostic(severity, message, error, serverName),
       // Folder trust is enforced when a session registers non-dynamic servers,
       // before they reach the pool.
+      // （フォルダーの信頼チェックは、セッションが動的でないサーバーを登録するとき、プールに届く前に行われる。
+      // そのためここでは常に true を返す）
       isTrustedFolder: () => true,
       getRoots: () => [registration.rootsDir],
       getMcpClientCapabilities: () => this.mcpClientCapabilities,
     });
   }
 
+  // 【補足】プールの診断メッセージは UI ではなく実行ログ（runLogger）に重大度別で出す。
   private emitDiagnostic(
     severity: 'info' | 'warning' | 'error',
     message: string,
@@ -1049,6 +1223,9 @@ export class McpManager {
     }
   }
 
+  // 【補足】登録に対応するコネクターを選ぶ。sdkBridge があれば SDK ホスト用コネクターをその場で作り、
+  // それ以外はトランスポート種別でコネクター Map から引く。最後に withConnectorOverrides() で
+  // 進捗通知の受け手（progressReporter）を補う（コネクターが持っていなければ McpProgressTracker を使う）。
   private connectorFor(
     registration: McpServerRegistration,
   ): McpConnector | undefined {
@@ -1067,6 +1244,12 @@ export class McpManager {
     });
   }
 
+  // 【補足】イベントを全リスナーに配る。
+  // - event.generation が現在のクライアントの接続世代と違えば、古い接続からの遅れて届いたイベントなので捨てる
+  // - リスナーごとに Promise チェーン（listenerQueues）へ積み、同じリスナーにはイベントが届いた順に 1 つずつ渡す。
+  //   リスナー同士は並行に動くので、遅いリスナーが他を止めない
+  // - リスナーの例外はデバッグログに出すだけで、他のリスナーや呼び出し側には伝えない
+  // listenerQueues が WeakMap なのは、リスナーが解除されて参照されなくなったら自動的に GC されるようにするため。
   private async fanOut(
     serverKey: McpServerKey,
     event: McpClientEvent,

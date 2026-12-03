@@ -1,9 +1,20 @@
+// 【補足】このファイルの役割:
+// Resident 受け入れ試験用の偽 LLM サーバー（OpenAI 互換 /v1/chat/completions、SSE 応答）を作る。
+// hosted-and-model.mjs から createResidentModel() が呼ばれ、127.0.0.1:4191 で待ち受ける。
+// ユーザー入力に含まれるマーカー（K2_RESIDENT_ACK_FIRST / SECOND）で 1 回目・2 回目のセッションを見分け、
+// 決め打ちのツール呼び出しを 1 つずつ返す:
+//   1 回目: write_file（before:<run> を書く）→ edit（first:<run> に置換）→ read_file → 完了メッセージ
+//   2 回目: read_file（1 回目の内容が残っているか確認）→ edit（second:<run> に置換）→ read_file → 完了メッセージ
+// ＝「常駐ワークスペースのファイルがセッションをまたいで保持されること」を確かめるシナリオ。
+// 最後に resident-tool-evidence.mjs でツール呼び出しと結果のペアを証跡として保存する。
 import { Buffer } from 'node:buffer';
 import process from 'node:process';
 import { saveResidentToolEvidence } from './resident-tool-evidence.mjs';
 import http from 'node:http';
 export const MODEL_PORT = 4191;
 export const MODEL_BASE_URL = 'http://127.0.0.1:' + MODEL_PORT + '/v1';
+// 【補足】引数: run=実行 ID（マーカーと証跡に埋め込む）、evidenceDirectory=証跡の保存先。
+// 戻り値: まだ listen していない http.Server（起動は呼び出し側が行う）。
 export function createResidentModel(run, evidenceDirectory) {
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(run))
     throw new Error('Invalid model run ID');
@@ -16,6 +27,8 @@ export function createResidentModel(run, evidenceDirectory) {
         ++requests > 24
       )
         throw new Error('Unexpected model route/count');
+      // 【補足】リクエスト検証: ルート・回数上限（24 回）、本文サイズ上限（2 MiB）、モデル名とストリーミング指定、
+      // 宣言ツールが edit / read_file / write_file の 3 つちょうどであること。
       let size = 0;
       const chunks = [];
       for await (const chunk of req) {
@@ -32,6 +45,8 @@ export function createResidentModel(run, evidenceDirectory) {
         JSON.stringify(['edit', 'read_file', 'write_file'])
       )
         throw new Error('Unexpected tool profile');
+      // 【補足】会話履歴を走査し、最後に現れたマーカー付きユーザー入力でどちらのセッションかを決め、
+      // それ以降のツール結果（role: tool）の数を数える。step はツール結果の数＝次に返すべき手順の番号。
       let which = '';
       let results = [];
       for (const message of body.messages ?? []) {
@@ -46,6 +61,8 @@ export function createResidentModel(run, evidenceDirectory) {
       }
       const step = results.length;
       if (!which || step > 3) throw new Error('Unexpected model progression');
+      // 【補足】進行の整合性チェック: 2 回目の最初の read_file に 1 回目の内容（first:<run>）が見えること、
+      // 最後の read_file に今回の編集結果が見えること。見えなければ「ファイルが保持・更新されていない」として失敗。
       const first = 'first:' + run;
       const second = 'second:' + run;
       if (
@@ -59,6 +76,7 @@ export function createResidentModel(run, evidenceDirectory) {
         !JSON.stringify(results[2]).includes(which === 'first' ? first : second)
       )
         throw new Error('Real final read not observed');
+      // 【補足】step 0〜2 はツール呼び出しを返し、step 3 で証跡を保存して完了メッセージを返す。
       const tool = step < 3;
       let delta;
       if (tool) {
@@ -112,11 +130,14 @@ export function createResidentModel(run, evidenceDirectory) {
       );
     } catch {
       // No request payloads, tool results, tokens or file contents enter logs.
+      // リクエスト本文・ツール結果・トークン・ファイル内容はログに出さない。
+      // 【補足】失敗時は 422 を返し、プロセスの終了コードを 1 にして試験全体を失敗扱いにする。
       res.writeHead(422, { 'content-type': 'application/json' });
       res.end('{"error":"resident model contract rejected"}');
       process.exitCode = 1;
     }
   });
+  // 【補足】タイムアウトとヘッダー数の上限。想定外に遅い・大きいリクエストで試験が止まらないようにする。
   model.requestTimeout = 15000;
   model.headersTimeout = 10000;
   model.maxHeadersCount = 32;

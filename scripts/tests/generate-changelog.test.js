@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: scripts/generate-changelog.js の単体テスト。
+// このスクリプトは GitHub Release の本文（JSONL で受け取る）から CHANGELOG.md を生成する。主な流れ:
+//   1. parseJsonl でリリース一覧を読み、selectStableReleases で安定版（semver・非プレリリース・非ドラフト）に絞る
+//   2. toReleaseModel で各リリースを { version, date, htmlUrl, body, entries } に変換
+//      （entries は parseReleaseEntries が "What's Changed" の箇条書きから抽出した PR 一覧）
+//   3. formatRelease で 1 リリース分の Markdown を作り（categorize で Conventional Commits の型ごとに分類）、
+//      buildChangelog で全体のヘッダーと結合する
+// 手書きで整えられたリリースノート（qwen-release-notes:v1/v2 マーカー付き）はそのまま見出しレベルを下げて保持する。
+
 import { describe, it, expect } from 'vitest';
 import {
   categorize,
@@ -17,8 +26,11 @@ import {
   parseJsonl,
 } from '../generate-changelog.js';
 
+// 【補足】PR 番号から PR の URL を作るテスト用ヘルパー。
 const PR = (n) => `https://github.com/QwenLM/qwen-code/pull/${n}`;
 
+// 【補足】categorize: Conventional Commits 形式のタイトル（例 `feat(cli)!: ...`）を
+// 型・スコープ・説明・破壊的変更フラグに分解する。
 describe('categorize', () => {
   it('splits type, scope, and description', () => {
     expect(categorize('feat(cli): add x')).toEqual({
@@ -66,6 +78,8 @@ describe('categorize', () => {
   });
 });
 
+// 【補足】isNoiseEntry: リリースボットによるバージョン上げ（chore(release)）のような、
+// CHANGELOG に載せる価値のないエントリかを判定する。
 describe('isNoiseEntry', () => {
   it('drops the release bot version bump', () => {
     expect(isNoiseEntry(categorize('chore(release): v0.17.0'))).toBe(true);
@@ -82,6 +96,8 @@ describe('isNoiseEntry', () => {
   });
 });
 
+// 【補足】parseReleaseEntries: GitHub の自動生成リリースノートの "* タイトル by @作者 in PRのURL" 形式の行を解析する。
+// "New Contributors" 節などは除外する。
 describe('parseReleaseEntries', () => {
   it('extracts only "What\'s Changed" bullets', () => {
     const body = [
@@ -136,6 +152,7 @@ describe('parseReleaseEntries', () => {
     ]);
   });
 
+  // 【補足】タイトル自体に " by " が含まれても誤分割しないよう、末尾の " by @… in …" に結び付けることを確認する。
   it('binds the trailing " by @… in …" to the last occurrence', () => {
     const body = '* fix: stop saying "done" by @carol in ' + PR(5);
     expect(parseReleaseEntries(body)).toEqual([
@@ -158,6 +175,7 @@ describe('parseReleaseEntries', () => {
   });
 });
 
+// 【補足】formatEntry: 1 エントリを Markdown の箇条書き 1 行に整形する（型の接頭辞は除き、スコープは残す）。
 describe('formatEntry', () => {
   it('strips a recognised type prefix but keeps the scope', () => {
     expect(
@@ -188,6 +206,7 @@ describe('formatEntry', () => {
   });
 });
 
+// 【補足】formatRelease: 1 リリース分のブロック（見出し + 節ごとの箇条書き、または手書きリリースノート）を生成する。
 describe('formatRelease', () => {
   it('groups entries into ordered sections and drops noise', () => {
     const block = formatRelease({
@@ -206,11 +225,13 @@ describe('formatRelease', () => {
       '## [1.2.3](https://example.com/v1.2.3) - 2026-01-02',
     );
     // Added before Fixed before Documentation.
+    // 節の順序は Added → Fixed → Documentation。
     expect(block.indexOf('### Added')).toBeLessThan(block.indexOf('### Fixed'));
     expect(block.indexOf('### Fixed')).toBeLessThan(
       block.indexOf('### Documentation'),
     );
     // The release bot bump is excluded.
+    // リリースボットのバージョン上げは除外される。
     expect(block).not.toContain('v1.2.3 (');
     expect(block).not.toContain('### Other');
   });
@@ -228,6 +249,8 @@ describe('formatRelease', () => {
     expect(block).not.toContain('###');
   });
 
+  // 【補足】本文に `<!-- qwen-release-notes:v1 -->` マーカーがあれば手書きのノートとみなし、
+  // CHANGELOG のバージョン見出し（##）の下に収まるよう見出しを 1 段ずつ下げて保持する。
   it('preserves curated release notes below the changelog version heading', () => {
     const block = formatRelease({
       version: '1.2.3',
@@ -256,6 +279,9 @@ describe('formatRelease', () => {
     expect(block).not.toContain('_See [GitHub release]');
   });
 
+  // 【補足】セキュリティ上の確認: 普通の PR タイトルにマーカー文字列を仕込んでも、手書きノート扱いに
+  // 昇格させてはならない（本文先頭のマーカーだけを信頼する）。
+  // `${'<'}!-- ... --${'>'}` と分割しているのは、このテストファイル自体にマーカーが現れないようにするため【推測】。
   it('does not trust a curated marker embedded in an ordinary PR title', () => {
     const block = formatRelease({
       version: '1.2.3',
@@ -295,6 +321,8 @@ describe('formatRelease', () => {
     expect(block).toContain('Easier session recovery.');
   });
 
+  // 【補足】v2 形式: <details> で折りたたまれた付録を通常の見出しに展開し、スクリーンショット画像
+  // （user-attachments）や区切り線（---）などリリースページ用の装飾を取り除く。
   it('unwraps the v2 digest appendix and drops its screenshots', () => {
     const block = formatRelease({
       version: '1.2.3',
@@ -340,6 +368,8 @@ describe('formatRelease', () => {
     expect(block).toContain('#### 亮点');
     // The collapsed appendix becomes a plain heading and keeps its entries,
     // landing at the same sibling rank v1's Complete Change List reaches.
+    // 折りたたまれていた付録は普通の見出しになり、中のエントリも保持される。
+    // 見出しの階層は、v1 の Complete Change List が到達するのと同じ兄弟レベルになる。
     expect(block).toContain('\n### Complete Change List (2 pull requests)\n');
     expect(block).toContain('\n#### Features\n');
     expect(block).not.toContain('#### Complete Change List');
@@ -352,6 +382,7 @@ describe('formatRelease', () => {
     expect(block).not.toContain('<summary>');
     expect(block).not.toContain('user-attachments');
     // The release-page divider before the Chinese block is release chrome.
+    // 中国語ブロックの前の区切り線はリリースページ用の装飾（chrome）なので取り除かれる。
     expect(block).not.toContain('\n---\n');
     expect(block).not.toContain('qwen-release-notes:v2');
   });
@@ -371,6 +402,8 @@ describe('selectStableReleases', () => {
 
     // Drops the preview/nightly pre-releases, the non-semver tag, and the
     // draft; sorts the survivors newest-first (1.10.0 > 1.2.0).
+    // preview/nightly のプレリリース、semver でないタグ、ドラフトを除外し、残りを新しい順に並べる
+    // （文字列比較ではなく semver 比較なので 1.10.0 > 1.2.0）。
     expect(releases.map((r) => r.version)).toEqual(['1.10.0', '1.2.0']);
   });
 });
@@ -402,6 +435,8 @@ describe('parseJsonl', () => {
   });
 });
 
+// 【補足】buildChangelog: ファイル全体のヘッダー（Keep a Changelog 形式の説明）と各リリースを結合する。
+// 末尾改行があり、3 行以上の連続空行が無いことも確認している（Markdown lint 対策）。
 describe('buildChangelog', () => {
   it('renders the header and each release once', () => {
     const out = buildChangelog([

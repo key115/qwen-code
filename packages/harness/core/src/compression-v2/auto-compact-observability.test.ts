@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: runAutoCompactStage()（./auto-compact.ts）の「観測性
+// （observability）」＝ログ出力のテスト。自動圧縮の判定結果（閾値未満でスキップ、圧縮実行、
+// サーキットブレーカー作動、PreCompact フックによるブロック）がログに残ること、そして
+// 具体的なトークン数やフックの理由文など機密になり得る値がログに漏れないこと（マスキング）を検証する。
+// 実際の圧縮処理（runForkCompact）・閾値計算（getAutoCompactThreshold）・ロガーはモックに置き換える。
 import {
   testProviderModelResolution,
   testCompressionConfig,
@@ -18,6 +23,8 @@ import { runAutoCompactStage } from './auto-compact.js';
 import { createEmptyCompressionPipelineState } from './state-store.js';
 import type { CompressionStageContext } from './types.js';
 
+// 【補足】vi.hoisted() で作った値は vi.mock() のファクトリ（ファイル先頭へ巻き上げられる）
+// からも参照できる。通常の const だと巻き上げ時点で未初期化になるためこの書き方をする。
 const mocks = vi.hoisted(() => ({
   runLogger: {
     log: vi.fn(),
@@ -42,6 +49,10 @@ vi.mock('./thresholds.js', () => ({
   getAutoCompactThreshold: mocks.getAutoCompactThreshold,
 }));
 
+// 【補足】runAutoCompactStage() に渡すステージコンテキストを組み立てるヘルパー。
+// promptTokenCount（現在のプロンプトのトークン数）と、強制実行フラグ・連続失敗回数などの
+// オプションだけを変えられるようにし、他はテスト用の固定値（コンテキストウィンドウ 128,000）を使う。
+// force: true は手動圧縮（/compress など）に相当し、trigger も 'manual' になる。
 function createContext(
   promptTokenCount: number,
   options: {
@@ -100,6 +111,8 @@ function createContext(
   };
 }
 
+// 【補足】モックロガーの全レベル（log/warn/debug/error）に渡された引数をすべて連結し、
+// 1 つの文字列にする。「ログのどこかに含まれる／含まれない」を検査するためのヘルパー。
 function collectLogText(): string {
   return [
     ...mocks.runLogger.log.mock.calls,
@@ -112,12 +125,16 @@ function collectLogText(): string {
 }
 
 describe('runAutoCompactStage observability', () => {
+  // 【補足】各テスト前にモックの呼び出し履歴をリセットし、閾値を 1,000 トークンに固定する。
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.getAutoCompactThreshold.mockReturnValue(1_000);
   });
 
   // skip: 现存失败
+  // （既存の失敗があるためスキップ中）
+  // 【補足】900/1000 トークン（閾値未満）ではスキップされ、ログには使用率を「90〜100%」の
+  // ような帯（bucket）で出し、900・1000 という具体値は出さないことを検証する（現在は skip）。
   it.skip('logs skip reason without exposing concrete token counts', async () => {
     const context = createContext(900);
     const thresholdObserver = vi.fn();
@@ -138,6 +155,8 @@ describe('runAutoCompactStage observability', () => {
     expect(logs).not.toMatch(/\b900\b|\b1000\b/);
   });
 
+  // 【補足】閾値通知コールバック（onAutoCompactThresholdResolved）が例外を投げても、
+  // 圧縮判定そのもの（ここでは NOOP）には影響しないこと。観測用フックが本処理を壊さない保証。
   it('does not let threshold observers affect the compression decision', async () => {
     const context = createContext(900);
     context.input.onAutoCompactThresholdResolved = () => {
@@ -150,6 +169,9 @@ describe('runAutoCompactStage observability', () => {
   });
 
   // skip: 现存失败
+  // （既存の失敗があるためスキップ中）
+  // 【補足】閾値超過で圧縮を実行した場合、経路と結果（削減率の帯）がログに出て、
+  // 具体的なトークン数は出ないことを検証する（現在は skip）。
   it.skip('logs compaction path and outcome without exposing concrete token counts', async () => {
     mocks.runForkCompact.mockResolvedValue({
       newHistory: [],
@@ -173,6 +195,9 @@ describe('runAutoCompactStage observability', () => {
     expect(logs).not.toMatch(/\b1500\b|\b1000\b|\b300\b/);
   });
 
+  // 【補足】連続失敗回数が上限（3）に達するとサーキットブレーカー（circuit breaker:
+  // 失敗が続く処理を一時的に止める仕組み）が開き、圧縮を試みずに NOOP になる。
+  // その状態・スコープ（現在のクエリ単位）・最後の失敗種別がログに残ることを確認する。
   it('logs the query-scoped circuit state and last failure class', async () => {
     const context = createContext(1_500, {
       consecutiveFailures: 3,
@@ -189,6 +214,10 @@ describe('runAutoCompactStage observability', () => {
   });
 
   // skip: 现存失败
+  // （既存の失敗があるためスキップ中）
+  // 【補足】PreCompact フック（圧縮前にユーザー定義コマンドを実行する仕組み）が圧縮をブロックした
+  // 場合、ブロックした事実はログに残すが、フックが返した理由文（個人情報等を含み得る）は
+  // ログに出さないことを検証する（現在は skip）。
   it.skip('does not log PreCompact block reason content', async () => {
     const hookSystem = () => ({
       firePreCompactEvent: vi.fn().mockResolvedValue({
@@ -214,6 +243,8 @@ describe('runAutoCompactStage observability', () => {
   });
 });
 
+// 【補足】閾値がおかしい時に原因をログだけで特定できるよう、診断用の情報
+// （コンテキストウィンドウの値とその出所、トークン数の出所）が記録されることを検証する。
 describe('runAutoCompactStage threshold diagnostics', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -221,12 +252,20 @@ describe('runAutoCompactStage threshold diagnostics', () => {
   });
 
   // skip: 现存失败
+  // （既存の失敗があるためスキップ中）
   it.skip('records the window source and the numerator source', async () => {
     // Both fields are what make a systematically-low threshold diagnosable
     // from a run log alone: `window_source=global-fallback` means the gate
     // resolved its own window (and may disagree with the status line / wall);
     // `anchor=staged-estimate` means the number came from local estimation
     // rather than server-reported usage.
+    //
+    // 日本語
+    // この 2 つのフィールドがあれば、閾値が系統的に低すぎる問題を実行ログだけで診断できる。
+    // `window_source=global-fallback` は、判定ロジック（gate）が自前でコンテキストウィンドウを
+    // 解決したことを意味する（ステータスラインや表示上の値と食い違う可能性がある）。
+    // `anchor=staged-estimate` は、トークン数がサーバー報告の使用量ではなく
+    // ローカル推定から来たことを意味する。
     const context = createContext(900);
     context.input.promptTokenSource = 'staged-estimate';
 
@@ -238,9 +277,12 @@ describe('runAutoCompactStage threshold diagnostics', () => {
     expect(logs).toContain('anchor=staged-estimate');
     expect(logs).toContain('model=test-model');
     // Concrete counts stay masked unless ENV_EXPOSE_TOKEN_USAGE is set.
+    // （環境変数 ENV_EXPOSE_TOKEN_USAGE を設定しない限り、具体的な数値は伏せられたままになる。）
     expect(logs).not.toMatch(/\btokens=900\b|\bthreshold=1000\b/);
   });
 
+  // 【補足】モデル設定にコンテキストウィンドウが無い場合、グローバルの既定値に
+  // フォールバックしたこと（window_source=global-fallback）がログで分かること。
   it('flags a gate that resolved its own context window', async () => {
     const context = createContext(900);
     context.input.modelResolution = {

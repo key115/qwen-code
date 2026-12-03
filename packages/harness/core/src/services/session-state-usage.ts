@@ -15,21 +15,41 @@ import type {
   SessionStateStore,
 } from './session-state-store.js';
 
+// 【補足】このファイルの役割: セッション単位の「トークン使用量（usage）」と「クレジット（credits:
+// サーバー側が計算する課金量）」を集計し、セッション状態ファイル（./session-state-store.ts）の
+// セグメント 's0' に暗号化して保存/復元する。
+// - トークン使用量: LLM 応答ごとの input/output/キャッシュのトークン数。最新値（latest）は
+//   セッション再開時のコンテキスト使用量の基準（anchor）に、合計（total）は統計表示に使う。
+//   読み出し側: packages/harness/core/src/event-bus/llm/request-preparation.ts、
+//   packages/harness/cli/src/services/contextUsage/contextUsageCollector.ts など。
+// - クレジット: リクエストごとにサーバーが返す計量（metering）情報を、プロセス内メモリ
+//   （sessionCreditsById）で重複なく累計し、バインドされたストアに書き出す。
+//   バインド: packages/harness/cli/src/thread-manager/thread-session/query/sessionQueryRunner.ts の
+//   bindSessionCreditsPersistence() 呼び出し。
+// - 書き込みはメモリ上のキャッシュ（WeakMap）に溜めて flushSessionUsage() でまとめて永続化する
+//   （応答ごとにファイルを書くと I/O が多すぎるため）。
+
+// 【補足】使用量を保存するセグメント名。短い名前にしてファイル上で中身を推測されにくくしている【推測】。
 export const SESSION_USAGE_SEGMENT_KEY = 's0';
 
+// 【補足】UI などに渡すクレジット集計のスナップショット（コピー）。observed は「一度でも計量を観測したか」
+// （false なら「0 クレジット」ではなく「不明/未計測」と表示できる）。byModel はモデル名ごとの内訳。
 export interface SessionCreditsSnapshot {
   observed: boolean;
-  /** Historical usage could not be restored; totals cover only new requests. */
+  /** Historical usage could not be restored; totals cover only new requests. （過去の使用量を復元できなかった。合計は新しいリクエスト分だけ） */
   historyIncomplete?: true;
   totalCredits: number;
   byModel: Record<string, { credits: number }>;
 }
 
+// 【補足】ファイルに保存するクレジット集計の形。
 export interface PersistedSessionCredits {
   total: number;
   byModel: Record<string, { credits: number }>;
 }
 
+// 【補足】保存するトークン数カウンタ。キー名は Anthropic API の usage 形式（snake_case）に合わせている。
+// cache_creation / cache_read はプロンプトキャッシュの書き込み/読み込みに使われたトークン数。
 export interface SessionUsageCounters {
   input_tokens: number;
   cache_creation_input_tokens: number;
@@ -37,22 +57,28 @@ export interface SessionUsageCounters {
   output_tokens: number;
 }
 
+// 【補足】セグメント 's0' に保存される内容全体。latest = 直近 1 応答の使用量、total = 累計、
+// credits = クレジット集計、historyIncomplete = 過去分が失われた印（session-state-store.ts の復旧処理参照）。
 export interface SessionUsageState {
   updatedAt: string;
   latest?: SessionUsageCounters;
   historyIncomplete?: true;
-  /** Identifies the response whose private usage may anchor a resumed request. */
+  /** Identifies the response whose private usage may anchor a resumed request. （再開後のリクエストで、その使用量を基準点（anchor）として使ってよい応答を識別する） */
   latestRequestId?: string;
   total: SessionUsageCounters;
   credits?: PersistedSessionCredits;
 }
 
+// 【補足】セッションごとのプロセス内追跡状態。recordedRequestIds は「計上済みリクエスト ID → 計上額」で、
+// 同じリクエストを二重に計上しないために使う。
 interface SessionCreditsTrackerState {
   snapshot: SessionCreditsSnapshot;
   recordedRequestIds: Map<string, number>;
   /** 服务端完整计量字段，供 transcript 恢复消息级 usage。 */
+  // サーバーが返した計量フィールドをそのまま保持したもの。トランスクリプトでメッセージ単位の usage を復元するために使う。
   recordedRequestMetering: Map<string, MeteredRequestUsage>;
   /** 逻辑请求 ID → 最终落地的物理请求 ID（排队/重试会更换物理 ID）。 */
+  // 論理リクエスト ID → 最終的に確定した物理リクエスト ID の対応表（キュー再投入やリトライで物理 ID が変わるため）。
   meteringAliases: Map<string, string>;
 }
 
@@ -61,6 +87,11 @@ interface BoundCreditsStore {
   sessionId: string;
 }
 
+// 【補足】モジュールレベルの状態（Java の static フィールドに相当。プロセス内で共有される）:
+// - sessionCreditsById: セッション ID → クレジット追跡状態
+// - boundCreditsStores: クレジットの変化を書き出す先として紐付けられたストアの集合
+// - activeCreditsRequestsBySession: 計量結果待ちの実行中リクエスト（symbol で 1 件ずつ識別）
+// - activeCreditsRequestWaiters: 「実行中リクエストが無くなる」のを待っているコールバック
 const sessionCreditsById = new Map<string, SessionCreditsTrackerState>();
 const boundCreditsStores = new Set<BoundCreditsStore>();
 const activeCreditsRequestsBySession = new Map<string, Set<symbol>>();
@@ -68,21 +99,29 @@ const activeCreditsRequestWaiters = new Map<
   string,
   Set<(settled: boolean) => void>
 >();
+// 【補足】終了時に実行中リクエストの計量結果を待つ最大時間（30 秒）。数値中の _ は桁区切り（Java と同じ）。
 export const CREDITS_REQUEST_SETTLE_TIMEOUT_MS = 30_000;
 /**
  * Interactive session swaps (rewind, `/resume`, history reloads) must not stall
  * the TUI while credits settle. The full budget above stays reserved for
  * process shutdown, where losing in-flight metering actually matters.
+ *
+ * 日本語
+ * 対話中のセッション切り替え（巻き戻し rewind、`/resume`、履歴の再読み込み）では、クレジットの
+ * 確定待ちで TUI を止めてはならない。上の長い待ち時間はプロセス終了時のために取っておく。
+ * 終了時こそ、実行中の計量を失うことが実際に問題になるからである。
  */
 export const INTERACTIVE_CREDITS_REQUEST_SETTLE_TIMEOUT_MS = 1_500;
 export const INTERACTIVE_USAGE_REQUEST_SETTLE_TIMEOUT_MS =
   INTERACTIVE_CREDITS_REQUEST_SETTLE_TIMEOUT_MS;
 
 export interface SessionCreditsDisposeOptions {
-  /** Defaults to {@link CREDITS_REQUEST_SETTLE_TIMEOUT_MS}. */
+  /** Defaults to {@link CREDITS_REQUEST_SETTLE_TIMEOUT_MS}. （既定値は CREDITS_REQUEST_SETTLE_TIMEOUT_MS） */
   settleTimeoutMs?: number;
 }
 
+// 【補足】バインド解除関数の型。呼ぶと実行中リクエストの完了を待ってから最終 flush し、バインドを外す。
+// SessionUsage* は同じものの旧名（互換のための別名）。
 export type SessionCreditsPersistenceDisposer = (
   options?: SessionCreditsDisposeOptions,
 ) => Promise<void>;
@@ -97,6 +136,7 @@ function emptySessionCreditsSnapshot(): SessionCreditsSnapshot {
   };
 }
 
+// 【補足】スナップショットの深いコピー。外部に渡した値を書き換えられても内部状態が壊れないようにする。
 function cloneSessionCreditsSnapshot(
   snapshot: SessionCreditsSnapshot,
 ): SessionCreditsSnapshot {
@@ -129,6 +169,7 @@ function getOrCreateSessionCreditsState(
   return state;
 }
 
+// 【補足】現在のクレジット集計のコピーを返す（未追跡のセッションなら空のスナップショット）。
 export function getSessionCreditsSnapshot(
   sessionId: string,
 ): SessionCreditsSnapshot {
@@ -138,6 +179,7 @@ export function getSessionCreditsSnapshot(
     : emptySessionCreditsSnapshot();
 }
 
+// 【補足】セッションの追跡状態を破棄し、統計サービス（./session-stats.ts）にも空を通知する。
 export function clearSessionCredits(sessionId: string): void {
   sessionCreditsById.delete(sessionId);
   sessionStatsService.setSessionCreditsSnapshot(
@@ -146,7 +188,7 @@ export function clearSessionCredits(sessionId: string): void {
   );
 }
 
-/** Authoritative charge for a request observed in this process; missing is unknown. */
+/** Authoritative charge for a request observed in this process; missing is unknown. （このプロセスで観測したリクエストの確定課金額。無い場合は「不明」を意味する） */
 export function getRequestCredits(
   sessionId: string,
   requestId: string,
@@ -174,6 +216,8 @@ function buildSessionCreditsSnapshot(
   return snapshot;
 }
 
+// 【補足】保存済みのクレジット集計からメモリ上の追跡状態を復元（hydrate）する。
+// 計上済みリクエスト ID などはプロセスをまたいで保存していないのでクリアする。
 export function hydrateSessionCredits(
   sessionId: string,
   persisted?: PersistedSessionCredits | null,
@@ -187,13 +231,21 @@ export function hydrateSessionCredits(
   sessionStatsService.setSessionCreditsSnapshot(sessionId, state.snapshot);
 }
 
-/** Server-provided metering for one completed request. */
+/** Server-provided metering for one completed request. （完了した 1 リクエストについてサーバーが返した計量情報） */
+// 【補足】credits = 実際の課金額、originalCredits = 割引等の適用前の額、billable = 課金対象か。
 export interface MeteredRequestUsage {
   credits?: number;
   originalCredits?: number;
   billable?: boolean;
 }
 
+// 【補足】完了したリクエストのクレジットを計上する。計上したら true を返す。
+// 手順:
+// 1. 計量フィールドを（検証済みの値だけ）メッセージ単位の usage 復元用に保存
+// 2. billable が無い・課金対象なのに credits が不正、などの不完全な計量は計上しない
+// 3. 同じリクエスト ID が既に計上済みなら何もしない（二重計上防止）
+// 4. 課金対象なら credits を、そうでなければ 0 を合計とモデル別内訳に加算
+// 5. バインド済みストアのキャッシュと統計サービスに最新スナップショットを反映
 export function recordCompletedRequest(params: {
   sessionId: string;
   requestId: string;
@@ -206,6 +258,10 @@ export function recordCompletedRequest(params: {
   }
   // 先逐字段保留服务端计费事实，供 transcript 恢复消息级 usage；
   // 是否纳入累计扣费仍由下方严格校验单独决定。同一物理请求的重发以最后一次为准。
+  //
+  // 日本語
+  // まずサーバーの課金事実をフィールド単位で保存し、トランスクリプトでメッセージ単位の usage を復元できるようにする。
+  // 累計の課金に含めるかどうかは、この下の厳格なチェックで別途判断する。同じ物理リクエストの再送は最後のものを正とする。
   const metering = sanitizeMeteredRequestUsage(usage);
   if (metering) {
     getOrCreateSessionCreditsState(sessionId).recordedRequestMetering.set(
@@ -283,6 +339,7 @@ export function recordCompletedRequest(params: {
 }
 
 /** 消息级 transcript usage 使用的计费字段（服务端 snake_case 口径）。 */
+// メッセージ単位のトランスクリプト usage で使う課金フィールド（サーバー側の snake_case 表記に合わせる）。
 export interface RequestUsageBilling {
   credits?: number;
   original_credits?: number;
@@ -293,6 +350,11 @@ export interface RequestUsageBilling {
  * 读取本进程为该逻辑请求记录的服务端计费字段。
  * 排队重投或重试会更换物理请求 ID，由 linkRequestMeteringId 完成映射。
  * 缺少计量时返回 undefined，不根据 token 或价格推算。
+ *
+ * 日本語
+ * このプロセスがその論理リクエストについて記録したサーバーの課金フィールドを読む。
+ * キューへの再投入やリトライで物理リクエスト ID が変わるので、その対応付けは linkRequestMeteringId が行う。
+ * 計量が無い場合は undefined を返し、トークン数や単価から推定はしない。
  */
 export function getRequestUsageBilling(
   sessionId: string,
@@ -302,6 +364,7 @@ export function getRequestUsageBilling(
   if (!state) return undefined;
   const aliasedRequestId = state.meteringAliases.get(requestId);
   // 逻辑 ID 可能恰好是首次尝试的物理 ID；结算后的映射优先于旧尝试计量。
+  // 論理 ID がたまたま初回試行の物理 ID と同じこともある。確定後の対応付けを古い試行の計量より優先する。
   const metering = aliasedRequestId
     ? state.recordedRequestMetering.get(aliasedRequestId)
     : state.recordedRequestMetering.get(requestId);
@@ -316,6 +379,7 @@ export function getRequestUsageBilling(
 }
 
 /** 记录逻辑请求 ID 与最终物理请求 ID 的对应关系，供 transcript 读回计费字段。 */
+// 論理リクエスト ID と最終的な物理リクエスト ID の対応を記録し、トランスクリプトが課金フィールドを読み戻せるようにする。
 export function linkRequestMeteringId(
   sessionId: string,
   logicalRequestId: string,
@@ -329,6 +393,8 @@ export function linkRequestMeteringId(
 }
 
 /** 将已记录的服务端计费字段补回请求级 usage。 */
+// 記録済みのサーバー課金フィールドを、リクエスト単位の usage オブジェクトに書き戻す（引数 usage を直接変更する）。
+// 【補足】呼び出し元: packages/harness/core/src/event-bus/llm/llm-handler.ts。
 export function attachRequestUsageBilling(
   usage: NonNullableUsage,
   sessionId: string,
@@ -343,6 +409,10 @@ export function attachRequestUsageBilling(
   if (billing.billable !== undefined) usage.billable = billing.billable;
 }
 
+// 【補足】セッションのクレジット追跡をストア（state.json）に紐付ける。
+// 1. ストアの 's0' から保存済みの集計を読み、メモリ上の追跡状態を復元
+// 2. binding を登録し、以後 recordCompletedRequest() のたびにストアのキャッシュへ反映されるようにする
+// 3. 解除関数（disposer）を返す。解除時は実行中リクエストの計量を待ってから最終 flush する
 export async function bindSessionCreditsPersistence(
   sessionId: string,
   store: SessionStateStore,
@@ -358,6 +428,12 @@ export async function bindSessionCreditsPersistence(
   // ever reachable from one budget: interactive rebuilds dispose the previous
   // disposer and install a new one, while shutdown disposes whichever one is
   // current.
+  //
+  // 日本語
+  // 最初の呼び出しが優先され、その待ち時間の予算（settle budget）も最初のものが使われる。
+  // 1 つの disposer に届く予算は常に 1 種類だけ: 対話中の再構築では前の disposer を解除して新しいものを
+  // 設置し、プロセス終了時はその時点の disposer を解除する。
+  // 【補足】`??=` は「左辺が null/undefined の時だけ代入」。2 回目以降の呼び出しは同じ Promise を返す。
   return (options) => {
     const settleTimeoutMs =
       options?.settleTimeoutMs ?? CREDITS_REQUEST_SETTLE_TIMEOUT_MS;
@@ -391,6 +467,13 @@ export const bindSessionUsagePersistence = bindSessionCreditsPersistence;
 /**
  * Marks one metered request in flight so a final persistence flush waits for
  * its credits; the returned callback releases it exactly once.
+ *
+ * 日本語
+ * 計量対象のリクエスト 1 件を「実行中」として印を付け、最終的な永続化 flush がそのクレジットを
+ * 待つようにする。返されるコールバックはその印をちょうど 1 回だけ解除する。
+ *
+ * 【補足】Symbol は毎回一意な値なので、同じセッションの複数リクエストを区別するトークンとして使える。
+ * 最後の 1 件が解除されたら、待っている waitForActiveCreditsRequests() に true を通知する。
  */
 export function beginActiveCreditsRequest(sessionId: string): () => void {
   const requestToken = Symbol(sessionId);
@@ -419,6 +502,9 @@ export function beginActiveCreditsRequest(sessionId: string): () => void {
   };
 }
 
+// 【補足】セッションの実行中リクエストがすべて解除されるのを待つ。解除されたら true、
+// timeoutMs 経過で false を返す（Promise とタイマーを組み合わせた「タイムアウト付き待機」）。
+// waiter を登録した直後に再確認しているのは、登録前に最後の 1 件が解除された場合の取りこぼし防止。
 function waitForActiveCreditsRequests(
   sessionId: string,
   timeoutMs: number,
@@ -452,6 +538,8 @@ function waitForActiveCreditsRequests(
   });
 }
 
+// 【補足】1 応答分の使用量を即座にストアへ書き込む（latest を更新し total に加算）。
+// メモリにまとめて後で書く場合は recordSessionUsageInMemory() + flushSessionUsage() を使う。
 export async function recordSessionUsage(
   store: SessionStateStore,
   usage: NonNullableUsage,
@@ -483,6 +571,8 @@ export async function recordSessionUsage(
   return nextState;
 }
 
+// 【補足】保存されている直近の使用量を Anthropic 形式の usage として返す（無ければ null）。
+// セッション再開直後、まだ新しい応答が無い時点でもコンテキスト使用量を表示/判断できるようにするため。
 export async function loadLatestSessionUsage(
   store?: SessionStateStore | null,
 ): Promise<NonNullableUsage | null> {
@@ -506,6 +596,9 @@ export async function loadLatestSessionUsage(
 /**
  * Read persisted session credits from a `SessionStateStore` without mutating
  * in-memory tracking state.
+ *
+ * 日本語
+ * メモリ上の追跡状態を変更せずに、`SessionStateStore` から保存済みのセッションクレジットを読む。
  */
 export async function loadSessionCreditsSnapshot(
   store?: SessionStateStore | null,
@@ -519,6 +612,7 @@ export async function loadSessionCreditsSnapshot(
   return buildSessionCreditsSnapshot(state?.credits, state?.historyIncomplete);
 }
 
+// 【補足】まだ書き出していない使用量のキャッシュ。totalDelta は前回 flush 以降の増分、dirty は未保存の変更があるか。
 interface UsageCache {
   latestRequestId?: string;
   latestUsage: SessionUsageCounters;
@@ -526,6 +620,8 @@ interface UsageCache {
   dirty: boolean;
 }
 
+// 【補足】WeakMap はキー（ストア）が他から参照されなくなると自動的にエントリも GC される Map。
+// ストアの破棄忘れでメモリリークしないよう、ストアごとのキャッシュをここに持つ。
 const usageCacheMap = new WeakMap<SessionStateStore, UsageCache>();
 
 interface CreditsCache {
@@ -545,6 +641,7 @@ function recordSessionCreditsInMemory(
   });
 }
 
+// 【補足】使用量をメモリ上のキャッシュに記録するだけ（ディスクには書かない）。後で flushSessionUsage() で保存する。
 export function recordSessionUsageInMemory(
   store: SessionStateStore,
   usage: NonNullableUsage,
@@ -561,6 +658,9 @@ export function recordSessionUsageInMemory(
   cache.dirty = true;
 }
 
+// 【補足】メモリ上のキャッシュ（使用量・クレジット）に未保存の変更があればストアへ書き出す。
+// 既存の保存値と合成する: latest は新しい値で上書き、total は増分を加算、credits はスナップショットで置換。
+// 書き出し後はキャッシュの増分をリセットする。
 export async function flushSessionUsage(
   store: SessionStateStore,
   now: Date = new Date(),
@@ -638,6 +738,7 @@ export function cloneUsageForSessionState(
   };
 }
 
+// 【補足】's0' セグメントに状態を入れ、暗号化対象のセグメント一覧にも 's0' を加える（重複は Set で除去）。
 function setPrivateRuntimeSegment(
   payload: SessionStatePayload,
   state: SessionUsageState,
@@ -648,6 +749,9 @@ function setPrivateRuntimeSegment(
   ].sort();
 }
 
+// 【補足】ストアから読んだ unknown 型の値を検証して SessionUsageState にする。
+// latest・credits・historyIncomplete のどれも無い、または updatedAt が無い場合は「保存値なし」として null。
+// total が無い古い形式なら latest（それも無ければ 0）で代用する。
 function parseSessionUsageState(value: unknown): SessionUsageState | null {
   if (!isRecord(value)) {
     return null;
@@ -677,6 +781,7 @@ function parseSessionUsageState(value: unknown): SessionUsageState | null {
   };
 }
 
+// 【補足】保存されたクレジット集計を検証して読む。負数や非有限数のモデル別内訳は捨てる。
 function parsePersistedSessionCredits(
   value: unknown,
 ): PersistedSessionCredits | undefined {
@@ -730,6 +835,7 @@ function addUsageCounters(
   };
 }
 
+// 【補足】保存用カウンタを、空の usage（cloneUsage()）をベースにした完全な usage オブジェクトへ戻す。
 function usageCountersToAnthropicUsage(
   counters: SessionUsageCounters,
 ): NonNullableUsage {
@@ -753,6 +859,7 @@ function readNonNegativeNumber(value: unknown): number | undefined {
 }
 
 /** 逐字段保留合法的服务端计费事实；缺失或非法字段不推断。 */
+// サーバーの課金事実のうち正当なものだけをフィールド単位で残す。欠けている/不正なフィールドは推定しない。
 function sanitizeMeteredRequestUsage(
   usage: MeteredRequestUsage,
 ): MeteredRequestUsage | undefined {

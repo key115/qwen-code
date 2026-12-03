@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: query-result-collector.ts の collectQueryResults() を検証するテスト。
+// collectQueryResults() は query() の非同期ジェネレーター（AsyncGenerator）を最後まで回し、
+// 永続メッセージ（assistant / user）・最終テキスト・トークン使用量・終了情報（Terminal）を集める共有ヘルパー。
+// runForkedAgent()（core/forkedAgent.ts）や runSubagent()（agents/run-subagent.ts）から使われる。
 import { describe, expect, it, vi } from 'vitest';
 import { cloneUsage } from '../protocol/provider/empty-usage.js';
 import {
@@ -14,6 +18,7 @@ import {
 import type { QueryEvent, Terminal } from './query-event.js';
 import { collectQueryResults } from './query-result-collector.js';
 
+// 【補足】assistant: 指定テキストのアシスタントメッセージを作るヘルパー（usage は形式を詰め替えた空の使用量）。
 function assistant(text: string) {
   return createAssistantMessage({
     messageId: `assistant-${text}`,
@@ -32,6 +37,9 @@ function assistant(text: string) {
   });
 }
 
+// 【補足】fakeQuery: 壊れたツール呼び出しからの再試行を模した偽のクエリ。
+// `async function*` は非同期ジェネレーター関数で、yield ごとにイベントを 1 件流し、return の値が最終結果になる。
+// 1 回目の応答 'malformed' の後に result_text_reset（集めたテキストを捨てる合図）を流し、再試行で 'recovered' を返す。
 async function* fakeQuery(): AsyncGenerator<QueryEvent, Terminal> {
   yield { type: 'request_start' };
   yield assistant('malformed');
@@ -50,6 +58,11 @@ async function* fakeQuery(): AsyncGenerator<QueryEvent, Terminal> {
 }
 
 describe('collectQueryResults', () => {
+  // 【補足】isVisibleInTranscriptOnly（画面の会話履歴表示専用）なイベントの扱いを確認する:
+  // - アシスタントの再生（replay）イベントは onEvent には転送するが、結果のメッセージ・テキストには含めない（二重計上を防ぐ）
+  // - 同じフラグを持つユーザーメッセージは結果に残す
+  // - 元のメッセージオブジェクトにはフラグが付かない（スプレッド構文 `{...original}` でコピーしているため）
+  // 終了情報（terminal）と使用量がそのまま結果に入ることも確認する。
   it('forwards replay Assistant events without collecting them and preserves transcript-only User messages', async () => {
     const original = assistant('Previous answer.');
     const replay = { ...original, isVisibleInTranscriptOnly: true as const };
@@ -87,6 +100,9 @@ describe('collectQueryResults', () => {
     expect(original).not.toHaveProperty('isVisibleInTranscriptOnly');
   });
 
+  // 【補足】onEvent / onMessage コールバックが例外を投げたら、ジェネレーターを閉じて（finally を実行させて）から
+  // 元の例外を呼び出し側へ返すことを確認する。finally 内の後片付けがさらに失敗しても、元の例外が優先される。
+  // 閉じないとジェネレーター側のリソース（実行中のリクエストなど）が解放されない。
   it.each(['event', 'message'] as const)(
     'closes the generator on %s callback failure',
     async (kind) => {
@@ -125,6 +141,7 @@ describe('collectQueryResults', () => {
     },
   );
 
+  // 【補足】result_text_reset を受けたら集計テキストはリセットするが、すでに集めた永続メッセージは消さないことを確認する。
   it('resets aggregate text without removing durable messages', async () => {
     const result = await collectQueryResults(fakeQuery());
 
@@ -132,6 +149,8 @@ describe('collectQueryResults', () => {
     expect(result.textContent).toBe('recovered');
   });
 
+  // 【補足】リセットで消えるのは「壊れた応答を出したリクエスト」の分のテキストだけで、それより前のリクエストで
+  // 集めたテキスト（'earlier'）は残ることを確認する。request_start がリクエストの区切りになる。
   it('preserves text collected before the malformed request', async () => {
     async function* multiRequestQuery(): AsyncGenerator<QueryEvent, Terminal> {
       yield { type: 'request_start' };

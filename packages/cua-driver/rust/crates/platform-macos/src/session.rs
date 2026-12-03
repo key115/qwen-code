@@ -24,6 +24,12 @@
 //! その結果に応じてオーバーレイを初期化すれば、GUI がない場合もヘッドレスの MCP
 //! サーバーとして動作できる。Windows でセッション 0 の場合に初期化を省く処理に相当する。
 
+// 【補足】このファイルの役割:
+// - 「このプロセスは GUI（Window Server）を使えるか」を、AppKit に触れずに判定する関数を提供する。
+// - 呼び出し元: cua-driver/src/main.rs（PiP / AppKit のメインループを起動するか判断）、
+//   platform-macos/src/lib.rs と cursor/overlay.rs（カーソルオーバーレイを初期化するか判断）。
+// - これが false のとき、上記はオーバーレイや PiP を省き、MCP サーバーとしての機能だけで動く。
+
 // `SecuritySessionId` and `SessionAttributeBits` are both 32-bit ints in
 // <Security/AuthSession.h>.
 // Security/AuthSession.h では `SecuritySessionId`
@@ -63,6 +69,8 @@ extern "C" {
 pub fn has_graphic_access() -> bool {
     let mut session_id: SecuritySessionId = 0;
     let mut attributes: SessionAttributeBits = 0;
+    // 【補足】C 関数に可変参照を渡し、出力引数（Java にはない「ポインタ経由で値を書き戻す」仕組み）として
+    // attributes を受け取る。成功（0）かつグラフィックアクセスのビットが立っていれば true。
     let status =
         unsafe { SessionGetInfo(CALLER_SECURITY_SESSION, &mut session_id, &mut attributes) };
     status == 0 && (attributes & SESSION_HAS_GRAPHIC_ACCESS) != 0

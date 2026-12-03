@@ -11,6 +11,16 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: scripts/check-failsafe-reports.js のテスト。
+// managed-agent-server（Java）の統合テストは、Maven Failsafe プラグインが
+// target/failsafe-reports/TEST-<クラス名>.xml にレポートを書く。Maven は -Dit.test などで
+// 実行対象が絞り込まれても成功扱いにしてしまうため、このスクリプトがジョブ後に
+// 「ソースツリーにある対象ファミリーの *IT クラスが全部 1 件以上テストを実行したか」
+// 「他ファミリーのクラスが紛れ込んでいないか」「実行が絞り込まれていないか」を検査する。
+// 使い方: node check-failsafe-reports.js <family> <maven-module-dir>...
+// family の例: hosted（Hosted*IT）, non-hosted（それ以外の *IT）, hosted-gates（Hosted*Gate）,
+// o4-mysql 等のオプトイン（明示的に有効化する）ゲート。
+// 終了コード: 0＝合格、1＝不合格、2＝使い方の誤り。
 const script = join(
   dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -26,6 +36,15 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 // A Maven module holding test sources and the failsafe reports of a run.
 // Each report lists `[ran, skipped]` test cases as failsafe writes them, with
 // a passing test's log in CDATA, where markup is only text.
+//
+// 日本語
+// テストソースと、ある実行の failsafe レポートを持つ Maven モジュールを一時ディレクトリに作る。
+// 各レポートには failsafe が書くのと同じ形で `[実行数, スキップ数]` 個のテストケースを並べる。
+// 成功したテストのログは CDATA に入れる（CDATA 内のマークアップはただの文字列）。
+// 【補足】CDATA 内にわざと <skipped/><failure/><error/> を入れているのは、スクリプトが XML を
+// 単純な文字列検索で見て、ログ中の文字列をスキップ／失敗と誤認しないかを確かめるため。
+// 引数: name＝モジュールのディレクトリ名、sources＝src/test/java に作る空の .java（完全修飾クラス名）、
+// reports＝クラス名 → [ran, skipped]、properties＝レポートの <properties> に入れる XML（Maven のユーザープロパティ）。
 function module(name, sources, reports = {}, properties = '') {
   const dir = join(root, name);
   mkdirSync(join(dir, 'src', 'test', 'java'), { recursive: true });
@@ -54,6 +73,7 @@ function module(name, sources, reports = {}, properties = '') {
   return dir;
 }
 
+// 【補足】スクリプトを同期実行し、終了コードと stdout+stderr の結合を返す。
 function check(...args) {
   const result = spawnSync(process.execPath, [script, ...args], {
     encoding: 'utf8',
@@ -62,6 +82,9 @@ function check(...args) {
 }
 
 describe('check-failsafe-reports', () => {
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest に相当）。%s に各値が入る。
+  // オプトインのゲートクラスが failure / error になったら、レポートに
+  // maven.test.failure.ignore=true（失敗を無視して Maven を成功させる設定）があっても不合格にすること。
   it.each([
     ['o4-mysql', 'O4MySqlGate', 'failure'],
     ['o4-mysql', 'O4MySqlGate', 'error'],
@@ -83,6 +106,13 @@ describe('check-failsafe-reports', () => {
     expect(result.output).toContain('skipped or failed gate case');
   });
 
+  // 【補足】オプトインファミリーの「完全な実行の証拠」を要求しつつ、通常ファミリー（non-hosted）の
+  // 判定は変えないこと。以下を順に確認する:
+  //   complete: ゲートが 3 件成功 → 合格
+  //   ordinary: 通常の IT だけ実行 → non-hosted では合格、オプトインファミリーでは不合格
+  //   skipped : ゲートにスキップがある → 不合格
+  //   narrowed: it.test でメソッドを絞って実行 → 不合格
+  //   absent  : ゲートのソース自体が無い → 不合格
   it.each([
     ['o4-mysql', 'O4MySqlGate'],
     ['o4-oss', 'O4OssGate'],
@@ -125,6 +155,9 @@ describe('check-failsafe-reports', () => {
     },
   );
 
+  // 【補足】event-transport-multi-node ファミリーでは、GC（セッション資源回収）の MQ 用テスト
+  // SessionResourceCollectionMySqlIT の特定メソッド rocketMqWakeupsAndPolling が成功している必要がある。
+  // スキップ・失敗・エラー・別メソッド・レポート欠如はいずれも不合格になることを確認する。
   it.each([
     ['passes', 'rocketMqWakeupsAndPolling(Path)', '', 0],
     ['skipped', 'rocketMqWakeupsAndPolling(Path)', '<skipped/>', 1],
@@ -146,6 +179,8 @@ describe('check-failsafe-reports', () => {
     expect(checked.status, checked.output).toBe(status);
   });
 
+  // 【補足】ファミリーの全 IT が実行されていれば、他ファミリーがどうであれ合格すること。
+  // ネストクラス（OrdersIT$Retry）のレポートは外側クラス OrdersIT の実行数に合算される（2+1=3）。
   it('passes when every integration test of the family ran, whatever the other family did', () => {
     const sources = [
       'com.example.OrdersIT',
@@ -172,6 +207,11 @@ describe('check-failsafe-reports', () => {
     // The real module name, because the exemption is keyed on it: the pom binds
     // ManagedAgentPackagingIT to a surefire execution and excludes it from the
     // mysql-integration failsafe, so it can never satisfy the non-hosted roster.
+    //
+    // 日本語
+    // 免除はモジュール名をキーにしているので、実際のモジュール名を使う。この pom は
+    // ManagedAgentPackagingIT を surefire（単体テスト用プラグイン）の実行に結び付け、
+    // mysql-integration の failsafe からは除外している。そのため non-hosted の名簿を満たすことは決してない。
     const name = 'packages/managed-agent-server/verification';
     const sources = [
       'com.example.ManagedAgentPackagingIT',
@@ -189,6 +229,7 @@ describe('check-failsafe-reports', () => {
     expect(exempt.status).toBe(0);
 
     // Drift guard: the exemption is only valid while the pom keeps both bindings.
+    // ずれ（drift）の検知: 免除が有効なのは、pom が include と exclude の両方の結び付けを保っている間だけ。
     writeFileSync(
       join(bound, 'pom.xml'),
       '<project><plugin><configuration><excludes><exclude>**/ManagedAgentPackagingIT.java</exclude></excludes></configuration></plugin></project>',
@@ -200,6 +241,8 @@ describe('check-failsafe-reports', () => {
     expect(drifted.status).toBe(1);
   });
 
+  // 【補足】failsafe はネストクラスのテストケースを外側クラスのレポートにまとめることがある。
+  // tests="0" でも testcase 要素を数えて実行数とすること。
   it('counts the test cases failsafe folds into an outer report', () => {
     const dir = module('nested', ['com.example.OrdersIT']);
     writeFileSync(
@@ -211,6 +254,7 @@ describe('check-failsafe-reports', () => {
     expect(result.status).toBe(0);
   });
 
+  // 【補足】1 件も実行されなかった IT クラス（実行 0、または全件スキップ）をすべて名指しで報告すること。
   it('names every integration test of the family that ran no test', () => {
     const dir = module(
       'narrowed',
@@ -232,6 +276,9 @@ describe('check-failsafe-reports', () => {
     );
   });
 
+  // 【補足】-Dit.test や -Dfailsafe.includesFile で実行が絞り込まれていたら、全クラスが
+  // 何かしら実行していても不合格（各クラス 1 メソッドだけ実行して通す抜け道を塞ぐ）。
+  // 絞り込みの有無はレポートの <properties> に記録された Maven のユーザープロパティで判定する。
   it('rejects a run under -Dit.test even when every class ran a test', () => {
     const dir = module(
       'filtered',
@@ -258,6 +305,7 @@ describe('check-failsafe-reports', () => {
     );
   });
 
+  // 【補足】<properties> の無いレポートは、絞り込みの有無を確認できないので不合格。
   it('rejects a report that records no properties', () => {
     const dir = module('bare', ['com.example.OrdersIT']);
     writeFileSync(
@@ -271,6 +319,8 @@ describe('check-failsafe-reports', () => {
     expect(result.status).toBe(1);
   });
 
+  // 【補足】他ファミリーの IT や、どのファミリーにも属さない *Test クラスが実行されていたら不合格
+  // （実行範囲が想定より広がっている＝ジョブの分担が崩れている）。
   it('rejects a test class of the other family, or no family at all', () => {
     const mariadb = module('mariadb', ['com.example.HostedFlowIT'], {
       'com.example.HostedFlowIT$Retry': [1, 0],
@@ -303,6 +353,7 @@ describe('check-failsafe-reports', () => {
     expect(widened.status).toBe(1);
   });
 
+  // 【補足】複数モジュールを渡したら全部を検査すること。対象ファミリーのソースが 1 つも無い場合も不合格。
   it('checks every module it is given', () => {
     const complete = module('complete', ['com.example.OrdersIT'], {
       'com.example.OrdersIT': [1, 0],
@@ -319,6 +370,8 @@ describe('check-failsafe-reports', () => {
     );
   });
 
+  // 【補足】Hosted*Gate は独立した hosted-gates ファミリー。ファミリー外のクラスが実行された場合も、
+  // ゲートが実行されなかった場合も、どちらの方向のずれも不合格にする。
   it('hosts admission gates as their own family and rejects drift in both directions', () => {
     const gates = module('gates', ['com.example.HostedAdmissionGate'], {
       'com.example.HostedAdmissionGate': [1, 0],
@@ -341,6 +394,8 @@ describe('check-failsafe-reports', () => {
     expect(check('hosted-gates', unrun).status).toBe(1);
   });
 
+  // 【補足】未知のファミリー名やモジュール未指定は終了コード 2。'constructor' は Map ではなく
+  // 素のオブジェクトで引くとプロトタイプのプロパティに当たってしまう名前で、その罠が無いことを確認している。
   it('refuses an unknown family or a missing module', () => {
     expect(check('mariadb', root).status).toBe(2);
     expect(check('constructor', root).status).toBe(2);

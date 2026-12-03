@@ -17,6 +17,31 @@
 //! fall back to the public `CGEvent::post_to_pid`.
 //!
 //! SkyLight の SPI ブリッジ。Swift の `SkyLightEventPost` を Rust に移植したもの。
+//!
+//! 2 層構成（Swift の参照実装と完全に同じ）:
+//!
+//! 1. **送信経路** — `SLEventPostToPid` は `SLEventPostToPSN` → `CGSTickleActivityMonitor` →
+//!    `SLSUpdateSystemActivityWithLocation` → `IOHIDPostEvent` の順に処理される。公開 API の
+//!    `CGEventPostToPid` はアクティビティモニターへの通知（tickle）を省くため、Chromium/Catalyst の
+//!    対象はそのイベントを実際の入力として受け付けない。
+//!
+//! 2. **認証**（キーボードのみ）— macOS 14 以降、WindowServer は Chromium 系の対象への合成キーボード
+//!    イベントについて、`SLSEventAuthenticationMessage` が付いているかを確認する。ここでは ObjC の
+//!    ファクトリーでそれを作り、送信前に `SLEventSetAuthenticationMessage` で添付する。
+//!
+//! すべてのシンボルは初回使用時に一度だけ `dlopen` + `dlsym` で解決する。
+//! 解決できないものがあれば関数は `false` を返し、呼び出し元は公開 API の
+//! `CGEvent::post_to_pid` にフォールバックする。
+//!
+//! 【補足】このファイルの役割: macOS の非公開フレームワーク SkyLight（WindowServer との通信を担う）の
+//! 関数を実行時に探して呼び出す橋渡し層。リンク時に依存せず dlsym で探すので、将来の macOS で関数が
+//! 消えてもクラッシュせず「使えない（None/false）」として扱える。主な用途:
+//! - PID 宛てイベント送信と認証メッセージ添付（mouse.rs / keyboard.rs / app_pointer.rs から使用）
+//! - イベントへのフィールド書き込み（ウィンドウ内座標、整数フィールド）
+//! - 操作スペース（Space＝仮想デスクトップ）の照会（windows.rs の SpaceQuery 利用）
+//! - 前面に出さずにフォーカス／一時的な前面化と復元（tools/click.rs, browser/setup_ui.rs など）
+//! - キーフォーカスの奪取・解放（key_focus_guard.rs）、ウィンドウの HW キャプチャ（capture.rs）
+//! PSN（ProcessSerialNumber）は旧 Carbon 時代のプロセス識別子（8 バイト）で、多くの SPI が pid ではなくこれを使う。
 
 use libc::pid_t;
 use std::ffi::{c_void, CStr};
@@ -27,9 +52,11 @@ use std::sync::OnceLock;
 // ── 関数ポインターの型定義 ──
 
 /// `void SLEventPostToPid(pid_t, CGEventRef)`
+/// （SkyLight の関数: 指定 pid のプロセスへ CGEvent を送る）
 type PostToPidFn = unsafe extern "C" fn(pid_t, *mut c_void);
 
 /// `void SLEventSetAuthenticationMessage(CGEventRef, id)`
+/// （SkyLight の関数: CGEvent に認証メッセージオブジェクトを添付する）
 type SetAuthMsgFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
 /// `void CGEventSetWindowLocation(CGEventRef, double x, double y)`
@@ -42,59 +69,78 @@ type SetAuthMsgFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type SetWindowLocFn = unsafe extern "C" fn(*mut c_void, f64, f64);
 
 /// `void SLEventSetIntegerValueField(CGEventRef, uint32_t field, int64_t value)`
+/// （イベントの整数フィールドに値を書き込む。field は生のフィールド番号）
 type SetIntFieldFn = unsafe extern "C" fn(*mut c_void, u32, i64);
 
 /// `uint32_t CGSMainConnectionID(void)`
+/// （このプロセスの WindowServer へのメイン接続 ID を返す）
 type ConnectionIDFn = unsafe extern "C" fn() -> u32;
 
 /// `uint64_t CGSGetActiveSpace(uint32_t cid)`
+/// （接続 ID から、現在アクティブな操作スペース（Space）の ID を返す）
 type GetActiveSpaceFn = unsafe extern "C" fn(u32) -> u64;
 
 /// `CFArrayRef SLSCopySpacesForWindows(uint32_t cid, int selector, CFArrayRef windowIDs)`
+/// （指定ウィンドウ ID 群が属する Space の ID 配列を返す。selector は対象 Space の種類を表すビットマスク）
 type CopySpacesForWindowsFn = unsafe extern "C" fn(u32, i32, *const c_void) -> *mut c_void;
 
 /// `CFStringRef SLSCopyManagedDisplayForWindow(uint32_t cid, uint32_t wid)`
+/// （ウィンドウが表示されている管理対象ディスプレイの識別文字列を返す）
 type CopyManagedDisplayForWindowFn = unsafe extern "C" fn(u32, u32) -> *mut c_void;
 
 /// `uint64_t SLSManagedDisplayGetCurrentSpace(uint32_t cid, CFStringRef display)`
+/// （そのディスプレイで現在表示中の Space の ID を返す）
 type ManagedDisplayGetCurrentSpaceFn = unsafe extern "C" fn(u32, *const c_void) -> u64;
 
 // ── NSMenu shortcut activation SPIs ──────────────────────────────────────────
+// ── NSMenu のショートカット起動に使う SPI ──
 
 /// `OSStatus SLPSSetFrontProcessWithOptions(const void *psn, uint32_t windowID, uint32_t options)`
+/// （プロセスを WindowServer 上の最前面にする。options でウィンドウの扱いを指定）
 type SetFrontProcessFn = unsafe extern "C" fn(*const c_void, u32, u32) -> i32;
 
 /// `OSStatus SLSGetWindowOwner(uint32_t cid, uint32_t wid, uint32_t *out_cid)`
+/// （ウィンドウを所有している接続 ID を取得する）
 type GetWindowOwnerFn = unsafe extern "C" fn(u32, u32, *mut u32) -> i32;
 
 /// `OSStatus SLSGetConnectionPSN(uint32_t cid, void *psn)`
+/// （接続 ID から、そのプロセスの PSN を取得する）
 type GetConnectionPSNFn = unsafe extern "C" fn(u32, *mut c_void) -> i32;
 
 // ── Focus-without-raise SPIs ──────────────────────────────────────────────────
+// ── 前面に出さずにフォーカスする（focus-without-raise）ための SPI ──
 
 /// `OSStatus SLPSPostEventRecordTo(const void *psn, const uint8_t *bytes)`
 /// Posts a 248-byte synthetic event record into the target process's Carbon
 /// event queue. Build the buffer with bytes[0x04]=0xf8, bytes[0x08]=0x0d,
 /// target window id at bytes 0x3c–0x3f (little-endian), focus/defocus marker
 /// at bytes[0x8a] (0x01 = focus, 0x02 = defocus), all other bytes zero.
+/// （日本語）248 バイトの合成イベントレコードを対象プロセスの Carbon イベントキューに送る。
+/// バッファは bytes[0x04]=0xf8、bytes[0x08]=0x0d、対象ウィンドウ ID を bytes 0x3c〜0x3f に
+/// リトルエンディアンで、フォーカス／フォーカス解除の印を bytes[0x8a]（0x01=フォーカス、
+/// 0x02=解除）に置き、それ以外はすべて 0 にして組み立てる。
 type PostEventRecordToFn = unsafe extern "C" fn(*const c_void, *const u8) -> i32;
 
 /// `OSStatus _SLPSGetFrontProcess(void *psn)`
 /// Writes the current frontmost process's 8-byte PSN into `psn`.
+/// （現在最前面のプロセスの 8 バイトの PSN を `psn` に書き込む）
 type GetFrontProcessFn = unsafe extern "C" fn(*mut c_void) -> i32;
 
 /// `OSStatus GetProcessForPID(pid_t, void *psn)`
 /// Deprecated but still resolves. Writes the target pid's 8-byte PSN.
+/// （非推奨だが今も解決できる。対象 pid の 8 バイトの PSN を書き込む）
 type GetProcessForPIDFn = unsafe extern "C" fn(pid_t, *mut c_void) -> i32;
 
 /// Factory: `+[SLSEventAuthenticationMessage messageWithEventRecord:pid:version:]`
 /// ObjC send: `(id self, SEL _cmd, void* record, int32 pid, uint32 version) -> id`
+/// （ファクトリーメソッド。ObjC のメッセージ送信 objc_msgSend を、この引数並びの
+/// 関数型として呼ぶ。可変長引数の objc_msgSend は呼び出しごとに正しい型へキャストして使う必要がある）
 type FactoryMsgSendFn = unsafe extern "C" fn(
-    *mut c_void, // Class (receiver)
-    *mut c_void, // SEL
-    *mut c_void, // SLSEventRecord*
+    *mut c_void, // Class (receiver) （クラス＝受信側）
+    *mut c_void, // SEL （セレクター）
+    *mut c_void, // SLSEventRecord* （イベントレコードへのポインター）
     c_int,       // pid
-    c_uint,      // version
+    c_uint,      // version （バージョン）
 ) -> *mut c_void;
 
 // ── Symbol resolution ──────────────────────────────────────────────────────
@@ -144,6 +190,10 @@ unsafe fn as_fn<T: Copy>(ptr: *mut c_void) -> T {
 // ── Lazily-resolved handles ────────────────────────────────────────────────
 // ── 必要になってから解決するハンドル ──
 
+// 【補足】以下の *_fn() はすべて同じパターン: 関数内の static な OnceLock に、初回呼び出し時だけ
+// dlsym の結果（Option<関数ポインター>）を保存し、以後はキャッシュを返す。OnceLock はスレッド安全な
+// 遅延初期化（Java の「ダブルチェックロッキングによるシングルトン」相当）。
+// Space 系は新しい "SLS..." 名を優先し、見つからなければ旧名 "CGS..." を試す。
 fn post_to_pid_fn() -> Option<PostToPidFn> {
     static SYM: OnceLock<Option<PostToPidFn>> = OnceLock::new();
     *SYM.get_or_init(|| find_sym(b"SLEventPostToPid\0").map(|p| unsafe { as_fn(p) }))
@@ -241,12 +291,15 @@ fn get_process_for_pid_fn() -> Option<GetProcessForPIDFn> {
 }
 
 /// `true` when `SLEventPostToPid` resolved.
+/// （`SLEventPostToPid` が解決できたとき `true`。mouse.rs の送信経路選択に使われる）
 pub fn is_available() -> bool {
     post_to_pid_fn().is_some()
 }
 
 /// `true` when the focus-without-raise SPIs resolved, including either the
 /// modern window-owner PSN lookup or the deprecated pid fallback.
+/// （前面に出さずにフォーカスするための SPI 群が解決できたとき `true`。PSN の取得は、
+/// 新しいウィンドウ所有者経由の方法か、非推奨の pid 経由のフォールバックのどちらかがあればよい）
 pub fn is_focus_without_raise_available() -> bool {
     let has_psn_lookup = (connection_id_fn().is_some()
         && get_window_owner_fn().is_some()
@@ -256,6 +309,7 @@ pub fn is_focus_without_raise_available() -> bool {
 }
 
 // ── ObjC runtime helpers ───────────────────────────────────────────────────
+// ── Objective-C ランタイムの補助関数 ──
 
 /// Look up an ObjC class by C-string name via `objc_getClass`.
 ///
@@ -304,6 +358,7 @@ fn class_responds_to_selector(cls: *mut c_void, sel: *mut c_void) -> bool {
 }
 
 // ── SLSEventRecord extraction ──────────────────────────────────────────────
+// ── SLSEventRecord の取り出し ──
 
 /// Extract the embedded `SLSEventRecord *` from a `CGEvent`.
 ///
@@ -311,6 +366,13 @@ fn class_responds_to_selector(cls: *mut c_void, sel: *mut c_void) -> bool {
 ///   `{CFRuntimeBase, uint32_t, SLSEventRecord *}`
 /// On 64-bit: CFRuntimeBase=16, uint32=4, 4 bytes pad → record pointer at offset 24.
 /// We probe offsets 24, 32, 16 for resilience across OS versions (same as Swift).
+///
+/// 日本語
+/// `CGEvent` に埋め込まれた `SLSEventRecord *` を取り出す。
+/// `__CGEvent` の構造（SkyLight の ObjC 型エンコーディング）は `{CFRuntimeBase, uint32_t, SLSEventRecord *}`。
+/// 64 ビットでは CFRuntimeBase=16、uint32=4、パディング 4 バイトなので、レコードへのポインターはオフセット 24。
+/// OS バージョン差に備え、Swift と同じくオフセット 24, 32, 16 の順に試す。
+/// 【補足】非公開構造体のメモリを直接読むため `unsafe`。最初に見つかった非 null の値を返す。
 unsafe fn extract_event_record(event_ptr: *mut c_void) -> *mut c_void {
     for &offset in &[24usize, 32, 16] {
         let slot = (event_ptr as *const u8).add(offset).cast::<*mut c_void>();
@@ -332,6 +394,16 @@ unsafe fn extract_event_record(event_ptr: *mut c_void) -> *mut c_void {
 ///
 /// Returns `true` when `SLEventPostToPid` resolved and the post was attempted.
 /// Returns `false` when the SPI is absent — caller falls back to `CGEvent::post_to_pid`.
+///
+/// 日本語
+/// 生の `CGEventRef` である `event_ptr` を、`SLEventPostToPid` で `pid` へ送る。
+///
+/// `attach_auth_message`: キーボードイベント（Chromium 向け経路）では `true`、
+/// マウスイベントでは `false` を渡す（Swift の `postToPid` のドキュメントコメント参照）。
+///
+/// `SLEventPostToPid` が解決でき、送信を試みたときは `true` を返す。
+/// SPI が無いときは `false` を返し、呼び出し元は `CGEvent::post_to_pid` にフォールバックする。
+/// 【補足】認証メッセージの作成に失敗しても、メッセージ無しでそのまま送る（ベストエフォート）。
 pub(super) fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_message: bool) -> bool {
     let post_fn = match post_to_pid_fn() {
         Some(f) => f,
@@ -344,6 +416,12 @@ pub(super) fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_messag
         // SkyLight factories vary across OS versions. An interned selector
         // does not prove availability; keep missing factories on the plain
         // PID-post path instead of raising an unrecognized-selector exception.
+        // 日本語
+        // SLSEventAuthenticationMessage を作って添付する。
+        //
+        // SkyLight のファクトリーは OS バージョンによって異なる。セレクターを登録できても、そのメソッドが
+        // 存在する証明にはならない。ファクトリーが無い場合は、認識できないセレクターの例外を起こさずに、
+        // 通常の PID 送信の経路を使う。
         let cls = objc_class(c"SLSEventAuthenticationMessage");
         let sel = sel_register(c"messageWithEventRecord:pid:version:");
         let factory = factory_msg_send_fn();
@@ -369,6 +447,8 @@ pub(super) fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_messag
 
 /// Stamp a window-local `(x, y)` point onto `event_ptr` via the private
 /// `CGEventSetWindowLocation` SPI. Returns `true` when the SPI resolved.
+/// （非公開 SPI の `CGEventSetWindowLocation` で、ウィンドウ内座標 `(x, y)` を `event_ptr` に
+/// 設定する。SPI が解決できたとき `true` を返す）
 pub(super) fn set_window_location(event_ptr: *mut c_void, x: f64, y: f64) -> bool {
     match set_window_loc_fn() {
         Some(f) => {
@@ -381,6 +461,8 @@ pub(super) fn set_window_location(event_ptr: *mut c_void, x: f64, y: f64) -> boo
 
 /// Stamp `value` onto `event_ptr` at raw SkyLight field index `field` via
 /// `SLEventSetIntegerValueField`. Returns `false` when SPI absent.
+/// （`SLEventSetIntegerValueField` で、SkyLight の生のフィールド番号 `field` に `value` を書き込む。
+/// SPI が無いときは `false` を返す）
 pub(super) fn set_integer_field(event_ptr: *mut c_void, field: u32, value: i64) -> bool {
     match set_int_field_fn() {
         Some(f) => {
@@ -392,6 +474,7 @@ pub(super) fn set_integer_field(event_ptr: *mut c_void, field: u32, value: i64) 
 }
 
 /// Return the Skylight main connection ID for the current process.
+/// （現在のプロセスの SkyLight メイン接続 ID を返す）
 pub fn main_connection_id() -> Option<u32> {
     connection_id_fn().map(|f| unsafe { f() })
 }
@@ -400,11 +483,16 @@ pub fn main_connection_id() -> Option<u32> {
 ///
 /// Uses the private `CGSGetActiveSpace` SPI from SkyLight.  Returns `None`
 /// when the symbol is unavailable (future macOS version that removes it).
+///
+/// （日本語）現在アクティブな macOS の操作スペース（Space＝仮想デスクトップ）の ID を返す。
+/// SkyLight の非公開 SPI `CGSGetActiveSpace` を使う。シンボルが使えない場合（将来の macOS で
+/// 削除された場合など）は `None` を返す。
 pub fn get_active_space() -> Option<u64> {
     let cid = main_connection_id()?;
     nonzero_space_id(get_active_space_fn().map(|f| unsafe { f(cid) }))
 }
 
+// 【補足】Space ID 0 は「不明・無効」とみなし None に変換する。
 fn nonzero_space_id(space_id: Option<u64>) -> Option<u64> {
     space_id.filter(|id| *id != 0)
 }
@@ -413,6 +501,13 @@ fn nonzero_space_id(space_id: Option<u64>) -> Option<u64> {
 /// enumeration. Space membership must be queried one window at a time:
 /// `SLSCopySpacesForWindows` returns the set union for its input window list,
 /// not a positionally aligned result.
+///
+/// 日本語
+/// 1 回のウィンドウ列挙の間、WindowServer への接続とアクティブな Space を一貫して保持するスナップショット。
+/// Space への所属は 1 ウィンドウずつ問い合わせる必要がある。`SLSCopySpacesForWindows` は入力した
+/// ウィンドウ一覧全体の Space の和集合を返し、ウィンドウごとの位置対応した結果は返さないため。
+/// 【補足】利用側は src/windows.rs（ウィンドウ一覧に Space 情報を付ける処理）。
+/// 関数ポインターを事前に取っておくことで、ウィンドウごとのループ内で再解決しない。
 pub(crate) struct SpaceQuery {
     connection_id: u32,
     current_space_id: Option<u64>,
@@ -422,6 +517,7 @@ pub(crate) struct SpaceQuery {
 }
 
 impl SpaceQuery {
+    // 【補足】メイン接続 ID が取れなければ None（SkyLight 自体が使えない）。
     pub(crate) fn new() -> Option<Self> {
         let connection_id = main_connection_id()?;
         let current_space_id =
@@ -440,6 +536,7 @@ impl SpaceQuery {
     }
 
     /// Return every Space containing `window_id`.
+    /// （`window_id` を含むすべての Space の ID を返す。取得できない・空なら None）
     pub(crate) fn window_space_ids(&self, window_id: u32) -> Option<Vec<u64>> {
         use core_foundation::{
             array::CFArray,
@@ -447,6 +544,11 @@ impl SpaceQuery {
             number::CFNumber,
         };
 
+        // 【補足】手順: (1) ウィンドウ ID を CFNumber にして 1 要素の CFArray を作る →
+        // (2) SLSCopySpacesForWindows を呼ぶ（0x7 は対象 Space の種類を表すマスクで、全種類を指定していると
+        // 思われる【推測】） → (3) 戻り値の CFArray を Create Rule（所有権を受け取る＝解放責任あり）で包む →
+        // (4) 各要素が CFNumber であることを確認して u64 に変換し、0 以外を集める。
+        // 想定外の型が混ざっていたら結果全体を信用せず None を返す。
         let copy_spaces = self.copy_spaces_for_windows?;
         let window_number = CFNumber::from(window_id as i64);
         let window_ref = window_number.as_concrete_TypeRef() as *const c_void;
@@ -483,6 +585,10 @@ impl SpaceQuery {
     /// Return the active Space on the display WindowServer associates with
     /// `window_id`. This avoids comparing every window against the main
     /// display's active Space when displays use independent Spaces.
+    ///
+    /// （日本語）WindowServer が `window_id` に関連付けているディスプレイ上のアクティブな Space を返す。
+    /// ディスプレイごとに独立した Space を使う設定のとき、すべてのウィンドウをメインディスプレイの
+    /// アクティブな Space と比べてしまう誤りを避けるため。
     pub(crate) fn current_space_for_window(&self, window_id: u32) -> Option<u64> {
         use core_foundation::{base::TCFType, string::CFString};
 
@@ -503,6 +609,7 @@ impl SpaceQuery {
 }
 
 // ── Focus-without-raise ───────────────────────────────────────────────────────
+// ── 前面に出さずにフォーカスする（focus-without-raise） ──
 
 /// Activate `target_pid`'s window `target_wid` without raising any windows
 /// or triggering Space-follow. Ported from yabai's
@@ -511,6 +618,15 @@ impl SpaceQuery {
 /// Post a target-only synthetic focus record. The user's front app never
 /// receives a deactivation notice (#4943). Global foreground and Space stay put.
 /// Returns true when the target PSN resolves and the focus post succeeds.
+///
+/// 日本語
+/// `target_pid` のウィンドウ `target_wid` を、どのウィンドウも前面に出さず、Space の切り替えも
+/// 起こさずにアクティブにする。yabai の `window_manager_focus_window_without_raise` からの移植。
+///
+/// 対象だけに合成のフォーカスレコードを送る。ユーザーの最前面アプリは非アクティブ化の通知を
+/// 受け取らない（#4943）。全体の最前面と Space はそのまま。
+/// 対象の PSN が解決でき、フォーカスの送信が成功したとき true を返す。
+/// 【補足】呼び出し元: mouse.rs の prepare_background_pixel_click、document_edit.rs。
 pub fn activate_without_raise(target_pid: pid_t, target_wid: u32) -> bool {
     let post_fn = match post_event_record_to_fn() {
         Some(f) => f,
@@ -523,16 +639,19 @@ pub fn activate_without_raise(target_pid: pid_t, target_wid: u32) -> bool {
     }
 
     // Build the 248-byte event buffer.
+    // 248 バイトのイベントバッファを組み立てる。
     let mut buf = [0u8; 0xF8];
     buf[0x04] = 0xF8;
     buf[0x08] = 0x0D;
     // Stamp target window id in little-endian at bytes 0x3c–0x3f.
+    // 対象ウィンドウ ID をバイト 0x3c〜0x3f にリトルエンディアンで書き込む。
     buf[0x3C] = (target_wid & 0xFF) as u8;
     buf[0x3D] = ((target_wid >> 8) & 0xFF) as u8;
     buf[0x3E] = ((target_wid >> 16) & 0xFF) as u8;
     buf[0x3F] = ((target_wid >> 24) & 0xFF) as u8;
 
     // Focus only the target.
+    // 対象だけをフォーカスする（0x01＝フォーカス）。
     buf[0x8A] = 0x01;
     let focus_ok = unsafe { post_fn(target_psn.as_ptr() as *const c_void, buf.as_ptr()) == 0 };
 
@@ -540,12 +659,19 @@ pub fn activate_without_raise(target_pid: pid_t, target_wid: u32) -> bool {
 }
 
 // ── NSMenu shortcut activation ────────────────────────────────────────────────
+// ── NSMenu のショートカット起動 ──
 
 /// Gets the PSN for the process that owns `window_id`.
 /// Uses `CGSMainConnectionID` + `SLSGetWindowOwner` + `SLSGetConnectionPSN`.
 /// Falls back to `GetProcessForPID(pid)` when the SkyLight path fails.
+///
+/// （日本語）`window_id` を所有するプロセスの PSN を取得する。
+/// `CGSMainConnectionID` + `SLSGetWindowOwner` + `SLSGetConnectionPSN` を使い、
+/// SkyLight の経路が失敗したら `GetProcessForPID(pid)` にフォールバックする。
+/// 【補足】結果は out_psn（8 バイトの配列への可変参照）に書き込まれ、戻り値は成否。
 pub fn get_process_psn_for_window(window_id: u32, pid: libc::pid_t, out_psn: &mut [u8; 8]) -> bool {
     // Try modern path: CGSMainConnectionID → SLSGetWindowOwner → SLSGetConnectionPSN
+    // 新しい経路: メイン接続 ID → ウィンドウ所有者の接続 ID → その接続の PSN
     if let (Some(get_owner), Some(get_psn), Some(conn_id_fn)) = (
         get_window_owner_fn(),
         get_connection_psn_fn(),
@@ -562,6 +688,7 @@ pub fn get_process_psn_for_window(window_id: u32, pid: libc::pid_t, out_psn: &mu
         }
     }
     // Fallback: GetProcessForPID
+    // フォールバック: GetProcessForPID
     if let Some(get_pid_psn) = get_process_for_pid_fn() {
         return unsafe { get_pid_psn(pid, out_psn.as_mut_ptr() as *mut c_void) } == 0;
     }
@@ -590,6 +717,14 @@ pub fn front_process_matches(target_pid: libc::pid_t, target_wid: u32) -> Option
 
 /// Prime AppKit's application-active state without making the process frontmost.
 /// This notification precedes input; it must never replay an unconfirmed action.
+///
+/// （日本語）プロセスを最前面にせずに、AppKit 上の「アプリがアクティブ」状態を準備する。
+/// この通知は入力より前に送るもので、確認されていない操作を再実行してはならない。
+/// 【補足】呼び出し元は src/tools/paste.rs, src/tools/hotkey.rs。手順:
+///   1. キーボード入力先として妥当なウィンドウか検証（ax::exact_target）。
+///   2. app_focus::prepare が必要な準備（なし／キーフォーカス返却／アクティブ化）を判定し、
+///      post_focus_preparation で通知を送る。送った場合は true。
+///   3. 送った場合は 100ms 待ち、もう一度検証してから呼び出し元がキーを送る。
 pub(crate) fn prepare_background_keyboard(pid: pid_t, window_id: u32) -> anyhow::Result<()> {
     crate::ax::exact_target::validate_keyboard_target(pid, window_id)?;
     let sent = super::app_focus::prepare(pid, window_id, |preparation| {
@@ -597,12 +732,17 @@ pub(crate) fn prepare_background_keyboard(pid: pid_t, window_id: u32) -> anyhow:
     })?;
     // PID posts are asynchronous. Let AppKit consume the notification before
     // validating its current first responder and sending the requested keys.
+    // PID 宛ての送信は非同期。AppKit が通知を処理するのを待ってから、現在のファーストレスポンダーを
+    // 検証し、要求されたキーを送る。
     if sent {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     crate::ax::exact_target::validate_keyboard_target(pid, window_id)
 }
 
+// 【補足】prepare_background_keyboard のポインター（クリック等）版。core の decide_background_input で
+// 「このウィンドウへバックグラウンドのポインター操作をしてよいか」を判定し、拒否なら理由付きのエラーにする。
+// 呼び出し元は src/input/app_pointer.rs。準備通知の前後で 2 回検証する点はキーボード版と同じ。
 pub(crate) fn prepare_background_pointer(pid: pid_t, window_id: u32) -> anyhow::Result<()> {
     use cua_driver_core::background_input::{
         decide_background_input, BackgroundAction, BackgroundInputDecision, ExactWindowTarget,
@@ -628,6 +768,8 @@ pub(crate) fn prepare_background_pointer(pid: pid_t, window_id: u32) -> anyhow::
     validate()
 }
 
+// 【補足】WindowServer 上でキーフォーカスを持っているプロセスが、指定ウィンドウのプロセスと
+// 同じかどうか。判定できなければ None。src/input/app_focus.rs の prepare() から使われる。
 pub(super) fn key_focus_matches(pid: pid_t, window_id: u32) -> Option<bool> {
     type GetKeyFocus = unsafe extern "C" fn(*mut c_void, *mut u8) -> i32;
     static GET: OnceLock<Option<GetKeyFocus>> = OnceLock::new();
@@ -644,6 +786,11 @@ pub(super) fn key_focus_matches(pid: pid_t, window_id: u32) -> Option<bool> {
     Some(focused == target)
 }
 
+// 【補足】app_focus::prepare から渡された準備内容（Preparation）に応じて、対象アプリへ通知を送る。
+//   1. 対象ウィンドウの PSN を取得。
+//   2. app_pointer::focus_events で通知イベントを作り、対象 pid に送る。
+//   3. キーウィンドウ化のレコード（0x01 と 0x02 の 2 種）を対象 PSN にだけ送る。
+// WindowServer の最前面プロセスは変えないので、ユーザーの入力は奪わない。
 fn post_focus_preparation(
     pid: pid_t,
     window_id: u32,
@@ -661,6 +808,8 @@ fn post_focus_preparation(
     }
     // AppKit activation alone leaves keyWindow unset. Address only the native
     // target window; changing WindowServer's front process would take user input.
+    // AppKit のアクティブ化だけでは keyWindow が未設定のまま。ネイティブの対象ウィンドウだけを
+    // 宛先にする。WindowServer の最前面プロセスを変えると、ユーザーの入力を奪ってしまうため。
     for kind in [0x01, 0x02] {
         let record = make_key_window_record(window_id, kind);
         if unsafe { post(target_psn.as_ptr() as *const c_void, record.as_ptr()) } != 0 {
@@ -678,6 +827,16 @@ fn post_focus_preparation(
 ///
 /// Returns `true` only when the target PSN resolved and WindowServer accepted
 /// `SLPSSetFrontProcessWithOptions`.
+///
+/// 日本語
+/// `target_pid` と `target_wid` を WindowServer 上の最前面にし、そのままにする。
+/// [`with_foreground_assist`] と異なり、意図的に前のプロセスを保存・復元しない。本当に最前面に
+/// あるときだけ入力チャネルが有効になる「フォーカス代理」型の画面のための、永続版の前面化である。
+///
+/// 対象の PSN が解決でき、WindowServer が `SLPSSetFrontProcessWithOptions` を受け付けた場合にだけ `true`。
+/// 【補足】呼び出し元は src/tools/bring_to_front.rs, src/input/interactive.rs。
+/// note_intentional_activation で「ドライバー自身が意図したアクティブ化」と記録し、
+/// window_change_detector や key_focus_guard がこれを対象アプリの勝手なアクティブ化と誤認しないようにする。
 pub fn set_front_process_persistently(target_pid: libc::pid_t, target_wid: u32) -> bool {
     crate::window_change_detector::note_intentional_activation();
     let Some(set_front) = set_front_process_fn() else {
@@ -690,9 +849,15 @@ pub fn set_front_process_persistently(target_pid: libc::pid_t, target_wid: u32) 
 
     // kCPSNoWindows = 0x400. Supplying the exact target window still makes
     // that window's process frontmost while avoiding a broad all-window raise.
+    // kCPSNoWindows = 0x400。対象ウィンドウを正確に指定することで、そのウィンドウのプロセスを
+    // 最前面にしつつ、全ウィンドウをまとめて前面に出す動作は避ける。
     unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) == 0 }
 }
 
+// 【補足】キーウィンドウ化用の 248 バイト（0xF8）のイベントレコードを作る。
+// [0x04]=0xF8（レコード長）、[0x08]=種類（0x01 / 0x02 の組で送る）、[0x3A]=0x10、
+// [0x3C..0x40]=ウィンドウ ID（リトルエンディアン）、[0x20..0x30]=0xFF で埋める。
+// 各バイトの意味は yabai 等の既存ツールに倣った値と思われる【推測】。
 fn make_key_window_record(window_id: u32, event_kind: u8) -> [u8; 0xF8] {
     let mut record = [0u8; 0xF8];
     record[0x04] = 0xF8;
@@ -712,6 +877,17 @@ fn make_key_window_record(window_id: u32, event_kind: u8) -> [u8; 0xF8] {
 /// mark the front-process request as user generated, synthesize the paired
 /// make-key records for the requested WindowServer id, then let the caller
 /// raise the matching AX window. No other application window is addressed.
+///
+/// 日本語
+/// アプリケーションの特定のウィンドウ 1 つを、ネイティブのキーウィンドウかつ最前面にする。
+///
+/// アクセシビリティの `AXFocusedWindow` は、AppKit が対応する `NSWindow` をキーにしないまま
+/// 変わることがある。ネイティブのメニュー検証が見るのは後者なので、その食い違った状態では
+/// フォーカスに依存するコマンドが無効のままになる。これは既存の macOS ウィンドウツールが使う、
+/// 範囲を限定した手順である: 前面化要求をユーザー操作によるものとして印を付け、指定した
+/// WindowServer の ID に対するキーウィンドウ化レコードの組を合成し、最後に呼び出し元が
+/// 対応する AX ウィンドウを前面に出す。他のウィンドウは一切対象にしない。
+/// 【補足】呼び出し元は src/tools/invoke_menu.rs、key_focus_guard.rs、下の with_foreground_* 関数。
 pub fn make_exact_window_key(target_pid: libc::pid_t, target_wid: u32) -> bool {
     let Some(set_front) = set_front_process_fn() else {
         return false;
@@ -726,6 +902,8 @@ pub fn make_exact_window_key(target_pid: libc::pid_t, target_wid: u32) -> bool {
 
     // kCPSUserGenerated = 0x200. Unlike kCPSNoWindows, this permits AppKit to
     // establish the requested native key window before it validates NSMenu.
+    // kCPSUserGenerated = 0x200。kCPSNoWindows と異なり、AppKit が NSMenu を検証する前に、
+    // 要求されたネイティブのキーウィンドウを確立できる。
     if unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x200) } != 0 {
         return false;
     }
@@ -769,6 +947,35 @@ pub fn make_exact_window_key(target_pid: libc::pid_t, target_wid: u32) -> bool {
 ///
 /// Returns `Ok(true)` when the brief activation happened, `Ok(false)` when the
 /// fronting SPIs are unavailable (the body still ran, just without a front).
+///
+/// 日本語
+/// ツールに依存しないフォアグラウンド補助: `window_id` を一時的に前面に出し、アクティブ化が実際に
+/// 反映されるのを待ってから `body`（合成入力を送る処理）を実行し、その後で元の最前面プロセスに戻す。
+///
+/// これは「できる限りバックグラウンドで」という段階的な方針のうち `delivery_mode:"foreground"` の段で、
+/// `type_text` と `click` が共有する。エージェントがバックグラウンドの段で失敗を確認した場合（クリック）、
+/// または入力欄が検証できずフォーカスに依存する場合（Catalyst での入力）にだけ使われる。
+///
+/// ## なぜ [`with_menu_shortcut_activation`] に処理を委ねないのか
+///
+/// 以前は委ねていた。あちらの関数は `set_front` を送ってすぐ `action` を呼ぶ。これは本来の目的には
+/// 正しい。NSMenu のキー処理では、キーイベントが対象のランループのキューに*入って*いればよく、
+/// ファーストレスポンダーが誰かは関係ないので、1ms 未満で 前面化 → 実行 → 復元 できるのは利点になる。
+///
+/// 入力の配送では要件が逆になる。`set_front` は非同期なので、すぐ body を実行すると、body の
+/// `AXFocused` の書き込みが AppKit 自身のアクティブ化と競合する。勝つのは AppKit で、アクティブ化が
+/// 終わるとウィンドウが記憶していたファーストレスポンダーを設定し直し、書き込みを上書きする。
+/// するとキー入力はアプリが選んだ場所に入る。WhatsApp のような Catalyst アプリでは入力欄ではなく
+/// メッセージ一覧に入り、文字入力の代わりに会話履歴が黙ってスクロールされる。
+///
+/// そのため、body を実行する前にアクティブ化が観測できるまで待つ。[`with_foreground_hid_activation`] が
+/// 既に前提にしている順序と同じである。待機は固定の sleep ではなく上限付きのポーリングで、10ms で
+/// アクティブになるアプリは 10ms だけ待ち、遅い Catalyst/RDP の画面でも上限まで待てる。
+///
+/// 一時的なアクティブ化が行われたら `Ok(true)`、前面化の SPI が使えない場合は `Ok(false)`
+/// （その場合も body は前面化無しで実行される）。
+/// 【補足】`impl FnOnce() -> anyhow::Result<()>` は「1 回だけ呼べる、Result を返すクロージャー」。
+/// 呼び出し元は src/tools/click.rs、src/browser/setup_ui.rs など。body が失敗しても元のプロセスへの復元は行う。
 pub fn with_foreground_assist(
     target_pid: libc::pid_t,
     target_wid: u32,
@@ -779,6 +986,7 @@ pub fn with_foreground_assist(
         Some(f) => f,
         None => {
             // SPIs unavailable — run body anyway without activation.
+            // SPI が使えない — アクティブ化無しで body をそのまま実行する。
             body()?;
             return Ok(false);
         }
@@ -801,6 +1009,10 @@ pub fn with_foreground_assist(
     // key window. Without this the app is "frontmost" to WindowServer while
     // remaining, from AppKit's point of view, unfocused — so the AXFocused
     // write in the body has no responder chain to attach to.
+    // `set_front` は WindowServer の最前面プロセスを移すが、対象の NSWindow をキーにはしない。
+    // そして AppKit はキーウィンドウにしかファーストレスポンダーを設定しない。これが無いと、
+    // WindowServer から見れば「最前面」でも AppKit から見ればフォーカスの無い状態のままになり、
+    // body の AXFocused の書き込みが結び付くレスポンダーチェーンが存在しない。
     make_exact_window_key(target_pid, target_wid);
     await_window_focused(target_pid, target_wid);
 
@@ -846,6 +1058,19 @@ const ACTIVATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// A `false` return is not fatal: the caller proceeds with delivery regardless,
 /// because a target that never reports focus is exactly the case the pre-existing
 /// best-effort contract already covered.
+///
+/// 日本語
+/// `target_wid` がアプリのフォーカス中の AX ウィンドウになるか、タイムアウトするまで待つ。
+/// その状態を観測できたかどうかを返す。
+///
+/// 判定条件には意図的に `NSWorkspace.frontmostApplication` ではなく `AXFocusedWindow` を使う。前者は
+/// SkyLight レベルの最前面プロセスの変化を全く観測しない。WhatsApp に対するフォアグラウンドの
+/// `type_text` の間ずっと 15ms ごとに調べても、対象が実際に前面化されているのに変化はゼロだった。
+/// つまり最前面を基準にした待機は常にタイムアウトまで待ち、何の判定にもならない。`AXFocusedWindow` は、
+/// [`preserves_exact_existing_focus`] がウィンドウのフォーカス判定に既に使っているのと同じ根拠である。
+///
+/// `false` が返っても致命的ではない。呼び出し元はそのまま配送を続ける。フォーカスを報告しない
+/// 対象こそ、従来のベストエフォートの取り決めが既に想定していたケースだからである。
 fn await_window_focused(pid: libc::pid_t, window_id: u32) -> bool {
     let deadline = std::time::Instant::now() + ACTIVATION_WAIT_TIMEOUT;
     loop {
@@ -867,6 +1092,17 @@ fn await_window_focused(pid: libc::pid_t, window_id: u32) -> bool {
 /// currently frontmost. The short settles keep the target frontmost until
 /// WindowServer has routed both sides of the key chord, then restore the prior
 /// process even when the action fails.
+///
+/// 日本語
+/// グローバル HID のキーボード操作のために、指定した対象ウィンドウをアクティブにする。
+///
+/// [`with_menu_shortcut_activation`] と異なり、非公開の前面化 SPI が使えないときは `action` を
+/// 実行してはならない。グローバル HID イベントには pid の宛先が無く、そうしないと今たまたま最前面に
+/// あるアプリに入力されてしまう。短い待機で、WindowServer がキーの組み合わせ（押下と解放の両方）を
+/// 振り分け終えるまで対象を最前面に保ち、action が失敗しても元のプロセスに戻す。
+/// 【補足】呼び出し元は src/tools/drag.rs や src/input/keyboard.rs 経由のホットキー送信。
+/// 手順: 前の最前面 PSN を記録 → 対象 PSN を取得 → 既に対象がキーなら何もせず action →
+/// そうでなければ前面化・キーウィンドウ化・フォーカス待ち（失敗なら復元してエラー）→ action → 40ms → 復元。
 pub fn with_foreground_hid_activation(
     target_pid: libc::pid_t,
     target_wid: u32,
@@ -893,6 +1129,9 @@ pub fn with_foreground_hid_activation(
         // renderer focus even though WindowServer keeps the app frontmost.
         // The AX window proof lets us deliver directly without weakening the
         // exact-window guard or disturbing the current key target.
+        // 既にキーになっている対象ウィンドウを再度アクティブにすると、WindowServer がアプリを最前面に
+        // 保っていても、Chromium のレンダラーのフォーカスが外れることがある。AX ウィンドウによる確認があれば、
+        // 対象ウィンドウのガードを弱めず、現在のキー対象も乱さずに、直接配送できる。
         return action();
     }
 
@@ -919,6 +1158,9 @@ pub fn with_foreground_hid_activation(
     result
 }
 
+// 【補足】「何もしなくても既に正しい状態か」を判定する純粋関数（テストあり）。
+// 前の最前面プロセスが分かっていて、それが対象と同じ PSN で、かつ AX 上のフォーカスウィンドウが
+// 対象ウィンドウそのものである場合だけ true。1 つでも不確かなら false（＝通常の前面化手順を踏む）。
 fn preserves_exact_existing_focus(
     previous_process_known: bool,
     previous_psn: [u8; 8],
@@ -939,6 +1181,15 @@ fn preserves_exact_existing_focus(
 /// key event is already enqueued in the target's run-loop queue before we restore.
 ///
 /// Returns `Ok(true)` when activation succeeded, `Ok(false)` when SPIs unavailable.
+///
+/// 日本語
+/// NSMenu のキー処理のために `target_pid` のウィンドウ `target_wid` をアクティブにして `action` を実行し、
+/// すぐに元の最前面プロセスに戻す。
+///
+/// アクティブ化 → action → 復元 の全体は 1ms 未満で終わり、5ms 間隔の UX 監視でも途中の最前面状態は
+/// 観測されない。復元前にキーイベントが対象のランループのキューに入っているので、NSMenu は発火する。
+///
+/// アクティブ化に成功したら `Ok(true)`、SPI が使えなければ `Ok(false)` を返す。
 pub fn with_menu_shortcut_activation(
     target_pid: libc::pid_t,
     target_wid: u32,
@@ -949,18 +1200,21 @@ pub fn with_menu_shortcut_activation(
         Some(f) => f,
         None => {
             // SPIs unavailable — run action anyway without activation.
+            // SPI が使えない — アクティブ化無しで action をそのまま実行する。
             action()?;
             return Ok(false);
         }
     };
 
     // Capture prior frontmost PSN.
+    // 現在の最前面プロセスの PSN を記録しておく。
     let mut prev_psn = [0u8; 8];
     let prev_ok = get_front_process_fn()
         .map(|f| unsafe { f(prev_psn.as_mut_ptr() as *mut c_void) } == 0)
         .unwrap_or(false);
 
     // Resolve target PSN.
+    // 対象の PSN を解決する。
     let mut target_psn = [0u8; 8];
     let target_ok = get_process_psn_for_window(target_wid, target_pid, &mut target_psn);
     if !target_ok {
@@ -969,12 +1223,15 @@ pub fn with_menu_shortcut_activation(
     }
 
     // Make target WindowServer-frontmost (kCPSNoWindows = 0x400).
+    // 対象を WindowServer 上の最前面にする（kCPSNoWindows = 0x400）。
     unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) };
 
     // Run action then restore — even if action fails.
+    // action を実行してから復元する — action が失敗しても復元する。
     let result = action();
 
     // Restore prior frontmost (windowID=0, options=0x400).
+    // 元の最前面プロセスに戻す（windowID=0, options=0x400）。
     if prev_ok {
         unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
     }
@@ -983,6 +1240,7 @@ pub fn with_menu_shortcut_activation(
     Ok(true)
 }
 
+// 【補足】テスト。実際の macOS ランタイム（objc_getClass 等）を呼ぶものと、純粋関数を検証するものがある。
 #[cfg(test)]
 mod tests {
     use super::{
@@ -990,6 +1248,9 @@ mod tests {
         preserves_exact_existing_focus, sel_register,
     };
 
+    // 【補足】class_responds_to_selector が「クラスメソッド（+）だけ」を true にすることを確認する。
+    // NSString の +stringWithUTF8String: は true、インスタンスメソッドの UTF8String や存在しないセレクター、
+    // null のクラス・セレクターは false。認証メッセージのファクトリーが無い OS で例外を起こさないための保証。
     #[test]
     fn class_factory_guard_distinguishes_class_and_instance_methods() {
         let class = objc_class(c"NSString");
@@ -1013,6 +1274,8 @@ mod tests {
         assert!(!class_responds_to_selector(class, std::ptr::null_mut()));
     }
 
+    // 【補足】キーウィンドウ化レコードのバイト配置（長さ、種類、ウィンドウ ID のリトルエンディアン配置、
+    // 0xFF の領域）を確認する。ウィンドウ ID 以外の宛先情報を含まないことの検証でもある。
     #[test]
     fn make_key_records_address_only_the_exact_window() {
         let press = make_key_window_record(0x7856_3412, 0x01);
@@ -1026,12 +1289,15 @@ mod tests {
         assert!(press[0x20..0x30].iter().all(|byte| *byte == 0xFF));
     }
 
+    // 【補足】前のプロセス＝対象、かつフォーカスウィンドウ＝対象 のときは再アクティブ化しない（Chromium のフォーカス保護）。
     #[test]
     fn exact_existing_focus_avoids_reactivation() {
         let psn = [1, 2, 3, 4, 5, 6, 7, 8];
         assert!(preserves_exact_existing_focus(true, psn, psn, Some(42), 42));
     }
 
+    // 【補足】前のプロセス不明・別プロセス・別ウィンドウ・フォーカス不明 のいずれかなら、
+    // 安全側に倒してガード付きのアクティブ化手順を踏むことを確認する。
     #[test]
     fn process_or_window_uncertainty_requires_guarded_activation() {
         let target = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -1063,6 +1329,8 @@ mod tests {
     }
 }
 
+// 【補足】SLSHWCaptureWindowList（旧名 CGSHWCaptureWindowList）の関数型。
+// 引数は (接続 ID, ウィンドウ ID 配列, 個数, オプション) で、CGImage の CFArray を返す。
 type HwCaptureWindowListFn = unsafe extern "C" fn(c_int, *mut u32, c_int, u32) -> *const c_void;
 
 fn hw_capture_window_list_fn() -> Option<HwCaptureWindowListFn> {
@@ -1074,6 +1342,8 @@ fn hw_capture_window_list_fn() -> Option<HwCaptureWindowListFn> {
     })
 }
 
+// 【補足】非公開 SPI で 1 ウィンドウの画像を直接キャプチャする。他の Space にある・隠れているウィンドウでも
+// 取得できる場合がある。呼び出し元は src/capture.rs。失敗時は None で、呼び出し元が別手段を使う。
 pub(crate) fn hw_capture_window(window_id: u32) -> Option<core_graphics::image::CGImage> {
     use core_foundation::{
         array::CFArray,
@@ -1089,6 +1359,7 @@ pub(crate) fn hw_capture_window(window_id: u32) -> Option<core_graphics::image::
     let cid = c_int::try_from(main_connection_id()?).ok()?;
     let mut window = window_id;
     // Ignore global Space clipping and request backing-store (Retina) pixels.
+    // 全体の Space によるクリッピングを無視し、バッキングストア（Retina）解像度のピクセルを要求する。
     let images = unsafe { capture(cid, &mut window, 1, (1 << 11) | (1 << 8)) };
     if images.is_null() {
         return None;
@@ -1107,11 +1378,16 @@ pub(crate) fn hw_capture_window(window_id: u32) -> Option<core_graphics::image::
 }
 
 // ── Key-focus theft ───────────────────────────────────────────────────────────
+// ── キーフォーカスの奪取（key-focus theft） ──
+// 【補足】以下は key_focus_guard.rs が使う。メニューを開いたアプリがキーフォーカスを「奪う」仕組みを、
+// ID 付きで奪取・解放する SPI。
 
 /// `CGError SLPSStealKeyFocusReturningID(uint32_t cid, uint32_t options, int32_t *theft_id)`
+/// （このプロセスの接続でキーフォーカスを奪い、奪取 ID を theft_id に返す）
 type StealKeyFocusReturningIdFn = unsafe extern "C" fn(u32, u32, *mut i32) -> i32;
 
 /// `CGError SLPSReleaseKeyFocusWithID(int32_t theft_id)`
+/// （奪取 ID を指定してキーフォーカスの奪取を解除する）
 type ReleaseKeyFocusWithIdFn = unsafe extern "C" fn(i32) -> i32;
 
 fn steal_key_focus_fn() -> Option<StealKeyFocusReturningIdFn> {
@@ -1126,9 +1402,11 @@ fn release_key_focus_fn() -> Option<ReleaseKeyFocusWithIdFn> {
 
 /// `OSStatus SLPSGetKeyFocusProcess(ProcessSerialNumber *psn, uint32_t *connection)`.
 /// Both are out-parameters; the second must be a valid pointer.
+/// （キーフォーカスを持つプロセスの PSN と接続を取得する。どちらも出力引数で、2 つ目も有効なポインターが必須）
 type GetKeyFocusProcessFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 
 /// `OSStatus GetProcessPID(const ProcessSerialNumber *psn, pid_t *pid)`
+/// （PSN から pid を取得する）
 type GetProcessPidFn = unsafe extern "C" fn(*const c_void, *mut pid_t) -> i32;
 
 fn get_key_focus_process_fn() -> Option<GetKeyFocusProcessFn> {
@@ -1194,6 +1472,7 @@ pub fn front_process_pid() -> Option<pid_t> {
 }
 
 /// Whether the key-focus theft SPIs resolve on this system.
+/// （キーフォーカス奪取用の SPI がこのシステムで解決できるかどうか）
 pub fn key_focus_theft_available() -> bool {
     steal_key_focus_fn().is_some()
         && release_key_focus_fn().is_some()
@@ -1205,6 +1484,12 @@ pub fn key_focus_theft_available() -> bool {
 /// WindowServer numbers thefts from one session-wide counter, so the id tells
 /// the caller which id the next theft will get. AppKit uses the same call,
 /// with the same options, when it opens a menu in an app that is not active.
+///
+/// （日本語）このプロセス自身の接続でキーフォーカスを奪い、奪取 ID を返す。
+/// WindowServer は奪取に対してセッション全体で 1 つのカウンターから番号を振るので、この ID から
+/// 次の奪取が何番になるかが分かる。AppKit も、アクティブでないアプリでメニューを開くとき、
+/// 同じオプションで同じ呼び出しを行う。
+/// 【補足】0xC80 は AppKit が使うオプション値と同じ。key_focus_guard.rs の release_target_theft から呼ばれる。
 pub fn steal_key_focus() -> Option<i32> {
     let steal = steal_key_focus_fn()?;
     let cid = main_connection_id()?;
@@ -1215,6 +1500,8 @@ pub fn steal_key_focus() -> Option<i32> {
 
 /// Release a key-focus theft by id, whichever connection made it.
 /// Returns the CGError (0 on success; 1010 when no such theft is live).
+/// （奪取 ID を指定してキーフォーカスの奪取を解除する。どの接続が奪ったものでもよい。
+/// CGError を返す: 成功なら 0、その ID の奪取が存在しなければ 1010。SPI が無ければ -1）
 pub fn release_key_focus(theft_id: i32) -> i32 {
     match release_key_focus_fn() {
         Some(release) => unsafe { release(theft_id) },
@@ -1222,6 +1509,9 @@ pub fn release_key_focus(theft_id: i32) -> i32 {
     }
 }
 
+/// 【補足】`pid` のキーウィンドウの ID を返す。まず AX の `AXFocusedWindow` から取得し、
+/// 取れなければ、そのプロセスの画面上にある通常レベル（layer 0）のウィンドウのうち最も手前のものを使う。
+/// 呼び出し元は key_focus_guard.rs の revert_self_activation。
 pub fn key_window_of_pid(pid: pid_t) -> Option<u32> {
     use crate::ax::bindings::{ax_get_window_id, copy_element_attr, AXUIElementCreateApplication};
     let focused = unsafe {

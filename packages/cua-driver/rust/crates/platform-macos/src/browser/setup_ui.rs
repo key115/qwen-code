@@ -3,6 +3,27 @@
 //! Chrome のインスタンスごとのリモートデバッグ
 //! 切り替えを macOS 上で正確に扱うためのセットアップ。
 
+// 【補足】このファイルの役割:
+// - ユーザーが普段使っている Chrome / Edge（既存プロファイル）を CDP（Chrome DevTools Protocol）で
+//   操作するには、新しめの Chrome では chrome://inspect/#remote-debugging ページの
+//   「Allow remote debugging for this browser instance」チェックボックスを ON にする必要がある。
+//   このファイルは、その画面操作を macOS のアクセシビリティ API（AX API）で自動化する。
+// - 呼び出し元: 同じディレクトリの platform.rs（prepare/commit/abort_existing_profile_setup）が
+//   enable() → retain_pending() → commit_pending() / abort_pending() の順に使う。
+//   どれも同期（ブロッキング）処理なので、呼び出し側は tokio::task::spawn_blocking で実行する。
+// - 方針は「正確に一致するものだけを操作し、曖昧なら拒否（fail closed）」。
+//   候補が 0 件なら待機・再試行、2 件以上なら BrowserRefusal（拒否エラー）を返す。
+//   ユーザーのブラウザを誤操作しないための安全側の設計。
+// - AX で取れない場合の最終手段として、ウィンドウのスクリーンショットからチェックボックスの
+//   形をピクセル単位で探してクリックする「ピクセルフォールバック」も持つ。
+// - 失敗時はチェックを元に戻し（ロールバック）、開いた一時タブを閉じ、
+//   実際に起きた副作用（タブを開いた・前面化した等）をエラー詳細に記録する。
+//
+// 【補足】メモリ管理の前提: walk_tree() が返す AXNode のうち element_index が Some の
+// （操作可能な）ノードは、element_ptr に CoreFoundation の参照（参照カウント付き）を保持している。
+// 使い終わったら release_actionable_nodes() で CFRelease しないとリークする。後で使い続ける要素は
+// 先に CFRetain してから一覧を解放する。Java の GC と違い手動の参照カウント管理である点に注意。
+
 use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
@@ -21,10 +42,15 @@ use crate::ax::bindings::{
 };
 use crate::ax::tree::{walk_tree, AXNode, TreeWalkResult};
 
+// 【補足】BrowserRefusal（操作を拒否した理由を表すエラー型）を作る短縮ヘルパー。
+// message は impl Into<String> なので &str でも String でも渡せる（Java のオーバーロードの代わり）。
 fn refusal(code: BrowserRefusalCode, message: impl Into<String>) -> BrowserRefusal {
     BrowserRefusal::new(code, message)
 }
 
+// 【補足】ノードの title / value / description / help のいずれかが expected と
+// （前後空白を除き大文字小文字を無視して）完全一致するか。部分一致は採用しない。
+// `.flatten()` は Option の None を読み飛ばし Some の中身だけを取り出すイディオム。
 fn field_equals(node: &AXNode, expected: &str) -> bool {
     [
         node.title.as_deref(),
@@ -41,12 +67,17 @@ fn has_action(node: &AXNode, action: &str) -> bool {
     node.actions.iter().any(|value| value == action)
 }
 
+// 【補足】walk_tree() が保持した AX 要素の参照を解放する（ファイル冒頭のメモリ管理の補足を参照）。
+// unsafe ブロックは「コンパイラが安全性を保証できない FFI 呼び出し」を明示する Rust の構文。
 fn release_actionable_nodes(nodes: &[AXNode]) {
     for node in nodes.iter().filter(|node| node.element_index.is_some()) {
         unsafe { CFRelease(node.element_ptr as CFTypeRef) };
     }
 }
 
+// 【補足】role・ラベル・実行可能アクションがすべて一致するノードを 1 つだけ探す。
+// 戻り値: 0 件 → Ok(None)（まだ表示されていない可能性があるので呼び出し側で待つ）、
+// 1 件 → Ok(Some(element_ptr))、2 件以上 → Err（どれが正しいか判断できないので拒否）。
 fn unique_actionable(
     nodes: &[AXNode],
     role: &str,
@@ -68,6 +99,12 @@ fn unique_actionable(
     }
 }
 
+// 【補足】AX ツリーから「今まさに正しい設定ページを表示している」ことを証明する。
+// 次の 3 条件がすべて揃ったときだけ真:
+// 1. アドレスバー（"Address and search bar"）の値が setup_url と一致
+// 2. Web コンテンツ領域（AXWebArea）のタイトルが期待するページタイトルのいずれか
+// 3. ページ内に期待する見出し（AXHeading）がある
+// 偽のページや別タブを誤って操作しないための確認で、AX 経由でチェックボックスを押す前提条件。
 fn setup_page_proven(nodes: &[AXNode], descriptor: &BrowserSetupDescriptor) -> bool {
     let exact_url = nodes.iter().any(|node| {
         node.role == "AXTextField"
@@ -90,6 +127,11 @@ fn setup_page_proven(nodes: &[AXNode], descriptor: &BrowserSetupDescriptor) -> b
     exact_url && exact_page && exact_heading
 }
 
+// 【補足】ピクセルフォールバック用の、より弱い（ページ内容が AX に出ない場合向けの）証明。
+// ブラウザ本体（ネイティブ UI）の情報だけで判定する:
+// - setup_url を持つアドレスバーがちょうど 1 つ
+// - 選択中のタブ（AXRadioButton, selected=true）のタイトルが期待どおりのものがちょうど 1 つ
+// - アドレスバーの候補ポップアップ（"Omnibox Popup"）が開いていない（入力途中ではない）
 fn native_setup_page_proven(nodes: &[AXNode], descriptor: &BrowserSetupDescriptor) -> bool {
     let exact_urls = nodes
         .iter()
@@ -119,6 +161,9 @@ fn native_setup_page_proven(nodes: &[AXNode], descriptor: &BrowserSetupDescripto
     exact_urls == 1 && exact_selected_tabs == 1 && !omnibox_popup_open
 }
 
+// 【補足】native_setup_page_proven() に加え、アドレスバーにキーボードフォーカスが
+// 残っていないことを確認する。フォーカスが残っている＝まだ URL 入力中で遷移が確定
+// （commit）していない可能性があるため、その状態ではピクセルクリックをしない。
 fn native_setup_page_committed(
     pid: i32,
     nodes: &[AXNode],
@@ -148,6 +193,9 @@ fn native_setup_page_committed(
     !omnibox_focused
 }
 
+// 【補足】AX 経由で操作できる設定チェックボックスを探す。ツリーが途中で打ち切られて
+// いる（truncated）と「他に候補がない」ことを証明できないので拒否する。
+// ページが証明できなければ Ok(None)（まだ読み込み中かもしれない）。
 fn exact_setup_checkbox(
     tree: &TreeWalkResult,
     descriptor: &BrowserSetupDescriptor,
@@ -168,6 +216,7 @@ fn exact_setup_checkbox(
     unique_actionable(nodes, "AXCheckBox", descriptor.checkbox_label, "AXPress")
 }
 
+// 【補足】アドレスバー（Chrome 内部名 omnibox）を 1 つだけ特定する。見つからなければ拒否。
 fn unique_omnibox(
     nodes: &[AXNode],
     descriptor: &BrowserSetupDescriptor,
@@ -183,6 +232,9 @@ fn unique_omnibox(
     })
 }
 
+// 【補足】アドレスバー候補の文字列が setup_url そのもの（または Chrome が付ける
+// 「, press Tab then Enter to Remove Suggestion.」という読み上げ用の接尾辞付き）かを判定する。
+// "…, Google Search" のような検索候補は除外し、誤って Web 検索しないようにする。
 fn is_exact_setup_suggestion(value: &str, setup_url: &str) -> bool {
     let value = value.trim();
     value.eq_ignore_ascii_case(setup_url)
@@ -203,6 +255,14 @@ fn node_is_exact_setup_suggestion(node: &AXNode, setup_url: &str) -> bool {
     .any(|value| is_exact_setup_suggestion(value, setup_url))
 }
 
+// 【補足】AXConfirm（Enter 相当）が使えないときの代替として、アドレスバーの候補ポップアップから
+// setup_url そのものの候補項目（AXMenuItem）を 1 つだけ探す。
+// 手順:
+// 1. setup_url を値に持つアドレスバーがちょうど 1 つあるか確認（0 件なら Ok(None)）
+// 2. "Omnibox Popup" の AXWebArea をちょうど 1 つ特定
+// 3. nodes は深さ優先順なので、ポップアップの直後から「深さがポップアップ以下になる直前」までが
+//    ポップアップの子孫範囲になる。その範囲内だけで候補を探す（範囲外の同名項目は無視）
+// 4. 一致が 1 件なら Some、複数なら拒否
 fn exact_omnibox_suggestion(
     nodes: &[AXNode],
     descriptor: &BrowserSetupDescriptor,
@@ -277,6 +337,7 @@ fn exact_omnibox_suggestion(
     }
 }
 
+// 【補足】タブバーの「New Tab」ボタン（+ ボタン）を 1 つだけ特定する。
 fn new_tab_button(
     nodes: &[AXNode],
     descriptor: &BrowserSetupDescriptor,
@@ -292,10 +353,17 @@ fn new_tab_button(
     })
 }
 
+// 【補足】2 つの AX 要素参照が同じ UI 要素を指すかを CFEqual で比べる。
+// ツリーを取り直すとポインタ値は変わりうるため、単純な == 比較では判定できない。
 fn is_same_element(left: usize, right: usize) -> bool {
     unsafe { CFEqual(left as CFTypeRef, right as CFTypeRef) != 0 }
 }
 
+// 【補足】New Tab を押す前後の AX ツリーを比べ、新しく増えたタブを 1 つだけ特定し、
+// その子孫にある「閉じる」ボタンを返す。後で一時タブを閉じる（後片付け）ために使う。
+// same_element を引数で受け取るのはテストで CFEqual の代わりに単純比較を差し込むため
+// （依存性注入。Java でインターフェースを渡すのと同じ発想）。
+// 新規タブ 0 件 → Ok(None)（まだ現れていない）、複数 → 拒否。閉じるボタンが 0 件・複数も拒否。
 fn select_new_tab_close_button(
     before: &[AXNode],
     after: &[AXNode],
@@ -368,6 +436,8 @@ fn select_new_tab_close_button(
     }
 }
 
+// 【補足】本番用ラッパー。見つけた閉じるボタンは呼び出し側がツリーを解放した後も使うので
+// CFRetain で参照を保持しておく（解放は SetupUiHandle::close() / Drop が行う）。
 fn new_tab_close_button(
     before: &[AXNode],
     after: &[AXNode],
@@ -380,12 +450,19 @@ fn new_tab_close_button(
     Ok(element)
 }
 
+// 【補足】チェックボックスの状態。AX の AXValue（0/1）やピクセル解析の結果をこの型に正規化する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckboxState {
     Off,
     On,
 }
 
+// 【補足】ピクセル解析で見つけたチェックボックスの情報。
+// - screen_x/y: 画面全体の座標（ポイント単位）。クリック位置に使う
+// - window_local_x/y: ウィンドウ左上からの相対座標
+// - window_frame: 検出時のウィンドウ位置とサイズ [x, y, 幅, 高さ]
+// - state: 検出時の ON/OFF
+// クリック直前に再検出した結果と same_control_as() で比べ、同じ部品かを確かめる。
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PixelCheckbox {
     screen_x: f64,
@@ -397,6 +474,8 @@ struct PixelCheckbox {
 }
 
 impl PixelCheckbox {
+    // 【補足】ウィンドウ内の位置とウィンドウ枠が誤差 tolerance 以内なら同じ部品とみなす。
+    // ウィンドウが移動・リサイズされていたら別物扱いになり、誤クリックを防ぐ。
     fn same_control_as(self, other: Self, tolerance: f64) -> bool {
         (self.window_local_x - other.window_local_x).abs() <= tolerance
             && (self.window_local_y - other.window_local_y).abs() <= tolerance
@@ -404,6 +483,9 @@ impl PixelCheckbox {
     }
 }
 
+// 【補足】スクリーンショット上でチェックボックスを探す範囲と、座標変換用の倍率。
+// - search: 探索矩形 (left, top, right, bottom)。単位はスクリーンショットのピクセル
+// - scale_x/y: 「ピクセル / ポイント」の倍率。Retina ディスプレイでは約 2.0 になる
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SetupGeometry {
     search: (u32, u32, u32, u32),
@@ -417,6 +499,14 @@ fn frames_agree(left: [f64; 4], right: [f64; 4], tolerance: f64) -> bool {
         .all(|(left, right)| (left - right).abs() <= tolerance)
 }
 
+// 【補足】ウィンドウ枠・アドレスバー枠・スクショサイズから探索範囲を計算する。
+// 手順:
+// 1. 値が有限・正であること、アドレスバーがウィンドウ内にあることを検証
+// 2. スクショサイズ ÷ ウィンドウサイズで倍率を求め、縦横の倍率差が 0.15 を超えたら拒否
+//    （スクショとウィンドウが対応していない疑いがあるため）
+// 3. 探索範囲を「横: ウィンドウ幅の 15%〜40%、縦: アドレスバー下端 +30〜+150 ポイント」に限定。
+//    chrome://inspect のチェックボックスが表示される位置を想定した経験的な範囲で、
+//    範囲を絞ることでページ内の無関係なチェックボックス状の図形を拾わないようにしている
 fn setup_geometry(
     window_frame: [f64; 4],
     omnibox_frame: [f64; 4],
@@ -473,6 +563,7 @@ fn setup_geometry(
     })
 }
 
+// 【補足】スクショのピクセル座標を、画面座標とウィンドウ内座標（どちらもポイント単位）に変換する。
 fn pixel_to_screen(
     window_frame: [f64; 4],
     pixel: (u32, u32),
@@ -488,6 +579,9 @@ fn pixel_to_screen(
     )
 }
 
+// 【補足】ピクセル検出結果が「ちょうど 1 個」のときだけ PixelCheckbox を返す。
+// 0 個は Ok(None)（まだ描画されていない可能性）、複数は曖昧なので拒否。
+// `let [x] = slice else { ... }` はスライスパターンで「要素がちょうど 1 つ」を判定する Rust の構文。
 fn unique_pixel_checkbox(
     matches: &[(u32, u32, CheckboxState)],
     window_frame: [f64; 4],
@@ -518,6 +612,9 @@ fn unique_pixel_checkbox(
     }))
 }
 
+// 【補足】チェックボックスの枠線らしい色か判定する。
+// - 無彩色（RGB の差が小さい）で中間の明るさ → OFF 時の灰色の枠線（ライト/ダークモード両対応）
+// - 青が強い → ON 時の Chrome の青色塗りつぶしやフォーカスリング
 fn is_checkbox_edge_pixel(pixel: image::Rgba<u8>) -> bool {
     let [red, green, blue, _] = pixel.0;
     let max = red.max(green).max(blue);
@@ -527,11 +624,15 @@ fn is_checkbox_edge_pixel(pixel: image::Rgba<u8>) -> bool {
     neutral_outline || chrome_blue
 }
 
+// 【補足】ON 状態の Chrome の青色らしいピクセルか判定する。
 fn is_chrome_blue(pixel: image::Rgba<u8>) -> bool {
     let [red, green, blue, _] = pixel.0;
     blue > 140 && blue > red.saturating_add(35) && blue > green
 }
 
+// 【補足】連結成分（つながったピクセルの塊）の外接矩形の上下左右 4 辺それぞれに、
+// 角の丸み部分（corner_inset）を除いて 2/3 以上ピクセルが乗っているか確認する。
+// 四角い枠線だけを通し、「O」「D」のような文字の輪郭を誤検出しないためのフィルター。
 fn has_checkbox_border_coverage(
     component: &[(u32, u32)],
     bounds: (u32, u32, u32, u32),
@@ -572,6 +673,15 @@ fn has_checkbox_border_coverage(
     horizontal_edges && vertical_edges
 }
 
+// 【補足】スクショの探索範囲からチェックボックス状の図形を探す簡易画像認識。
+// 手順:
+// 1. 枠線色のピクセルを起点に、8 近傍の幅優先探索（BFS, VecDeque をキューに使う）で
+//    連結成分を集める（visited で同じピクセルを二度処理しない）
+// 2. 外接矩形がほぼ正方形で、一辺が約 9〜30 ポイント（倍率で換算）の範囲にあるものだけ残す
+// 3. ピクセル数が外周長の 1/3 以上あり、4 辺が十分に埋まっている（has_checkbox_border_coverage）こと
+// 4. 矩形内の青ピクセルが面積の 1/4 以上なら ON、そうでなければ中心が白（ライト）または
+//    黒っぽい（ダーク）なら OFF、どちらでもなければチェックボックスではないとして捨てる
+// 戻り値は候補の (中心 x, 中心 y, 状態) の一覧。一意性の判定は呼び出し側が行う。
 fn detect_checkbox_pixels(
     image: &image::RgbaImage,
     search: (u32, u32, u32, u32),
@@ -683,6 +793,15 @@ fn detect_checkbox_pixels(
     candidates
 }
 
+// 【補足】ピクセルフォールバックの入口。AX でチェックボックスが取れないときに使う。
+// 安全確認を重ねてからスクショ解析する:
+// 1. setup ページへの遷移が確定済み（navigation_committed）でなければ何もしない
+// 2. AX ツリーが完全で、native_setup_page_committed() でページが証明できること
+// 3. AXWindow の枠とアドレスバーの枠がそれぞれちょうど 1 つ
+// 4. AX のウィンドウ枠と、ウィンドウサーバー（CGWindow）から取った枠が一致すること
+// 5. ウィンドウをスクショし、setup_geometry() の範囲で detect_checkbox_pixels() を実行
+// 6. 候補がちょうど 1 つなら PixelCheckbox を返す
+// 呼び出し元: enable() のメインループと rollback_remote_debugging()。
 fn exact_pixel_setup_checkbox(
     pid: i32,
     tree: &TreeWalkResult,
@@ -808,6 +927,14 @@ fn exact_pixel_setup_checkbox(
     unique_pixel_checkbox(matches.as_slice(), capture_frame, geometry, descriptor)
 }
 
+// 【補足】ピクセル検出したチェックボックスを実際にマウスクリックする。
+// AX のアクションではなく合成マウスイベント（グローバル入力）を使うため、
+// with_foreground_assist でブラウザを一時的に前面化してからクリックする。
+// クリック直前に AX ツリーとスクショを取り直し、次をすべて再確認する（TOCTOU 対策:
+// 確認してから使うまでの間に状態が変わる問題を防ぐ）:
+// - ブラウザが最前面のまま / 設定ページが確定状態のまま / ウィンドウが動いていない
+// - クリック位置がウィンドウ内 / 再検出したチェックボックスが同じ位置・同じ状態
+// 戻り値の bool は前面化が実際に行われたか（with_foreground_assist の戻り値）。
 fn press_pixel_checkbox(
     pid: i32,
     window_id: u32,
@@ -878,6 +1005,8 @@ fn press_pixel_checkbox(
     })
 }
 
+// 【補足】AX の AXValue（数値）を CheckboxState に変換する。0 → Off、1 → On。
+// それ以外（混在状態や取得失敗）は状態不明として拒否する。
 fn checkbox_state(value: Option<f64>) -> Result<CheckboxState, BrowserRefusal> {
     match value {
         Some(value) if value.abs() < f64::EPSILON => Ok(CheckboxState::Off),
@@ -889,6 +1018,15 @@ fn checkbox_state(value: Option<f64>) -> Result<CheckboxState, BrowserRefusal> {
     }
 }
 
+// 【補足】enable() が返す「セットアップ操作のハンドル」。後片付けに必要な情報と、
+// 実際に起きた副作用の記録を持つ。
+// - 非公開フィールド: 閉じるボタンの参照（一時タブを開いた場合）、各フォールバックを
+//   試したかどうかのフラグ、遷移確定フラグ、チェック状態を変えた可能性があるか
+//   （remote_debugging_mutation_possible）、ピクセル検出した元のチェックボックス
+// - pub フィールド: 呼び出し元（platform.rs）が ExistingProfileSetupOutcome として
+//   ユーザーに報告する副作用（設定ページを開いた、リモートデバッグを有効化した、
+//   ピクセルフォールバックを使った、ウィンドウを前面化した、グローバル入力を注入した 等）
+// Drop を実装しているので、どの経路で破棄されても一時タブは閉じられる。
 pub struct SetupUiHandle {
     descriptor: &'static BrowserSetupDescriptor,
     close_button: Option<usize>,
@@ -906,11 +1044,21 @@ pub struct SetupUiHandle {
     pub injected_global_input: bool,
 }
 
+// 【補足】ロールバック（チェックを OFF に戻す）が必要か。確実に ON にした場合だけでなく、
+// クリックを試みて結果が不明な場合（mutation_possible）も安全側に倒して必要と判断する。
 fn remote_debugging_cleanup_required(enabled: bool, mutation_possible: bool) -> bool {
     enabled || mutation_possible
 }
 
 impl SetupUiHandle {
+    // 【補足】このセットアップで ON にした（可能性がある）リモートデバッグを OFF に戻す。
+    // 最大 2 秒間ループし、各周回で AX ツリーを取り直して状態を確認する:
+    // - AX でチェックボックスが取れる: OFF なら成功。ON なら 1 回だけ AXPress。それでも ON のままで
+    //   Edge の場合は、AX の押下が効かないことがあるため、要素中心を実マウスでクリックする
+    // - AX で取れない: ピクセルフォールバックで確認。OFF かつ元と同じ部品なら成功、
+    //   ON なら 1 回だけピクセルクリック
+    // 戻り値: true = 元に戻せた（または戻す必要がなかった）、false = 失敗/タイムアウト。
+    // 結果の match が Some(done) なら終了、None なら少し待って次の周回へ、という制御になっている。
     fn rollback_remote_debugging(&mut self, pid: i32, window_id: u32) -> bool {
         if !remote_debugging_cleanup_required(
             self.enabled_remote_debugging,
@@ -1047,6 +1195,10 @@ impl SetupUiHandle {
         }
     }
 
+    // 【補足】失敗時の後片付け。ロールバックと一時タブのクローズを行い、元のエラーに
+    // "setup_side_effects"（実際に起きた副作用と、元に戻せたか）と "cause"（元の詳細）を
+    // JSON で付けて返す。self を値で受け取る（所有権を消費する）ので、呼び出し後ハンドルは使えない。
+    // close() が self を消費するため、必要なフィールドは先にローカル変数へ退避している。
     pub fn abort(mut self, pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
         let enabled_remote_debugging =
             self.enabled_remote_debugging || self.remote_debugging_mutation_possible;
@@ -1074,6 +1226,9 @@ impl SetupUiHandle {
         }))
     }
 
+    // 【補足】成功時の後片付け。一時タブを閉じるだけで、リモートデバッグは ON のまま残す。
+    // Ok(None) = タブを開いていない、Ok(Some(true)) = 閉じた。閉じるボタンが無効になっていたら
+    // abort() でロールバックしてエラーを返す。呼び出し元: commit_pending()。
     pub fn close_for_success(
         mut self,
         pid: i32,
@@ -1114,6 +1269,9 @@ impl SetupUiHandle {
     }
 }
 
+// 【補足】Drop は Java の try-with-resources の close() に近い、破棄時に必ず呼ばれる処理。
+// close() / close_for_success() を経由せずにハンドルが捨てられても、一時タブを閉じ、
+// 保持していた参照を解放する（take() で取り出すので二重に閉じることはない）。
 impl Drop for SetupUiHandle {
     fn drop(&mut self) {
         if let Some(element) = self.close_button.take() {
@@ -1123,6 +1281,10 @@ impl Drop for SetupUiHandle {
     }
 }
 
+// 【補足】(pid, window_id) をキーに、確定待ち（pending）のハンドルを保持するグローバル表。
+// platform.rs は enable() の後、CDP エンドポイントが実際に使えるかを確認してから
+// commit / abort を決めるため、その間ハンドル（＝後片付けの責任）をここに預ける。
+// OnceLock は初回アクセス時に一度だけ初期化される静的変数（Java の遅延初期化シングルトン相当）。
 type PendingSetupKey = (i32, u32);
 
 fn pending_setups() -> &'static Mutex<HashMap<PendingSetupKey, SetupUiHandle>> {
@@ -1130,6 +1292,9 @@ fn pending_setups() -> &'static Mutex<HashMap<PendingSetupKey, SetupUiHandle>> {
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// 【補足】ハンドルを確定待ち表に登録する。同じウィンドウに既に確定待ちがあれば、
+// 2 つのセットアップが競合しているので、新しい方を abort してエラーを返す。
+// `drop(pending)` で先にロックを解放しているのは、abort() 内の処理中にロックを持ち続けないため。
 pub fn retain_pending(
     pid: i32,
     window_id: u32,
@@ -1151,6 +1316,8 @@ pub fn retain_pending(
     Ok(())
 }
 
+// 【補足】確定待ちのハンドルを取り出して成功として後片付けする（一時タブを閉じる）。
+// 戻り値: 一時タブを閉じたなら true。呼び出し元: platform.rs の commit_existing_profile_setup()。
 pub fn commit_pending(pid: i32, window_id: u32) -> Result<bool, BrowserRefusal> {
     let handle = pending_setups()
         .lock()
@@ -1165,6 +1332,9 @@ pub fn commit_pending(pid: i32, window_id: u32) -> Result<bool, BrowserRefusal> 
     Ok(handle.close_for_success(pid, window_id)?.unwrap_or(false))
 }
 
+// 【補足】確定待ちのハンドルを取り出して失敗として後片付けする（ロールバック＋タブを閉じる）。
+// ハンドルが見つからなければ、その旨を詳細に付けて元のエラーを返す。
+// 呼び出し元: platform.rs の abort_existing_profile_setup()。
 pub fn abort_pending(pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
     match pending_setups().lock().unwrap().remove(&(pid, window_id)) {
         Some(handle) => handle.abort(pid, window_id, error),
@@ -1174,11 +1344,27 @@ pub fn abort_pending(pid: i32, window_id: u32, error: BrowserRefusal) -> Browser
     }
 }
 
+// 【補足】このファイルの中心処理。承認済みブラウザウィンドウでリモートデバッグを ON にする。
+// 呼び出し元: platform.rs の prepare_existing_profile_setup()（spawn_blocking 内）。
+// 全体の流れ:
+// 1. ウィンドウの AX ツリーを取得し、すでに設定ページが表示されていればそのまま使う
+//    （タブは開かないので close_button は None）
+// 2. そうでなければ:
+//    a. New Tab ボタンを押し、最大 2 秒待って新しいタブとその閉じるボタンを特定
+//    b. アドレスバーを AXPress してから AXValue に setup_url を書き込み、値が残ったか確認
+//    c. 遷移: AXConfirm が使えればそれで確定。使えなければ候補ポップアップの正確な候補を押す。
+//       それもなければ前面化して Cmd+A → URL をタイプ → Return（グローバル入力）
+// 3. 最大 EXISTING_PROFILE_SETUP_READY_TIMEOUT（12 秒）ループしてチェックボックスを探す:
+//    - AX で取れる: ON なら完了。OFF なら 1 回 AXPress。Edge で効かなければ実マウスクリック
+//    - AX で取れない: ピクセルフォールバックで ON なら完了、OFF なら 1 回ピクセルクリック
+// 4. 途中で失敗したら handle.abort() で副作用を戻してエラーを返す
+// 成功時は SetupUiHandle を返し、呼び出し側は retain_pending() で確定待ちに預ける。
 pub fn enable(
     pid: i32,
     window_id: u32,
     descriptor: &'static BrowserSetupDescriptor,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
+    // 【補足】手順 1: 現在のウィンドウがすでに設定ページを表示しているか確認する。
     let initial = walk_tree(pid, Some(window_id), None);
     let initial_checkbox = exact_setup_checkbox(&initial, descriptor);
     let mut handle = match initial_checkbox {
@@ -1218,6 +1404,8 @@ pub fn enable(
                     ),
                 ));
             }
+            // 【補足】手順 2a: New Tab 押下後、新しいタブが AX ツリーに現れるまで最大 2 秒ポーリングする。
+            // この時点ではタブが開いたか確定できないので、失敗時の副作用は "unknown" と報告する。
             let deadline = Instant::now() + Duration::from_secs(2);
             let (created, close_button) = loop {
                 let created = walk_tree(pid, Some(window_id), None);
@@ -1275,6 +1463,7 @@ pub fn enable(
                 foregrounded_window: false,
                 injected_global_input: false,
             };
+            // 【補足】手順 2b: ここから先の失敗は handle.abort() で一時タブを閉じてから返す。
             let omnibox = unique_omnibox(&created.nodes, descriptor);
             let omnibox = match omnibox {
                 Ok(element) => element,
@@ -1318,6 +1507,8 @@ pub fn enable(
             }
             let exact_value = unsafe { copy_string_attr(omnibox as AXUIElementRef, "AXValue") }
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case(descriptor.setup_url));
+            // 【補足】手順 2c: AXConfirm（Enter 相当の AX アクション）で URL 遷移を確定させる。
+            // omnibox はこの後 created を解放しても使い続けるので、先に CFRetain している。
             let can_confirm = created
                 .nodes
                 .iter()
@@ -1344,6 +1535,7 @@ pub fn enable(
             if confirmed {
                 unsafe { CFRelease(omnibox as CFTypeRef) };
             } else {
+                // 【補足】AXConfirm が使えない場合: 候補ポップアップに正確な候補が出るまで最大 2 秒待つ。
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let suggestion = loop {
                     let popup = walk_tree(pid, Some(window_id), None);
@@ -1383,6 +1575,9 @@ pub fn enable(
                             ));
                         }
                     }
+                    // 【補足】候補も出ない場合の最終手段: ブラウザを一時的に前面化し、
+                    // アドレスバーにフォーカスがあることを確認してから、実キー入力で
+                    // Cmd+A（全選択）→ URL 入力 → Return を送る。各段階で値・フォーカスを再確認する。
                     Ok(None) => {
                         handle.foregrounded_window = true;
                         handle.injected_global_input = true;
@@ -1492,6 +1687,9 @@ pub fn enable(
         release_actionable_nodes(&initial.nodes);
     }
 
+    // 【補足】手順 3: 設定ページの読み込みを待ちながらチェックボックスを ON にするループ。
+    // enable_attempted 等のフラグで「各手段は 1 回だけ試す」ようにし、同じクリックを
+    // 繰り返して ON/OFF を往復させてしまうことを防ぐ。
     let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
     loop {
         let tree = walk_tree(pid, Some(window_id), None);
@@ -1500,6 +1698,8 @@ pub fn enable(
             Ok(Some(element)) => {
                 let value = unsafe { copy_number_attr(element as AXUIElementRef, "AXValue") };
                 match checkbox_state(value) {
+                    // 【補足】ON を確認。自分で押した場合だけ enabled_remote_debugging を立てる
+                    // （元から ON だった場合は、失敗時に OFF へ戻してはいけないため）。
                     Ok(CheckboxState::On) => {
                         if handle.enable_attempted || handle.remote_debugging_mutation_possible {
                             handle.enabled_remote_debugging = true;
@@ -1523,6 +1723,8 @@ pub fn enable(
                             continue;
                         }
 
+                        // 【補足】Edge では AXPress が状態を変えないことがあるため、
+                        // 要素の画面中心を実マウスでクリックするフォールバックを 1 回だけ試す。
                         if descriptor.product == BrowserProduct::MicrosoftEdge
                             && !handle.trusted_checkbox_fallback_attempted
                         {
@@ -1589,6 +1791,8 @@ pub fn enable(
                     }
                 }
             }
+            // 【補足】AX でチェックボックスが見つからない場合はピクセルフォールバックを試す。
+            // `checkbox @ PixelCheckbox { state: On, .. }` は「パターンに一致した値全体を checkbox に束縛する」構文。
             Ok(None) => match exact_pixel_setup_checkbox(
                 pid,
                 &tree,
@@ -1690,6 +1894,11 @@ mod tests {
     use super::*;
     use cua_driver_core::browser::{existing_profile_setup_descriptor, BrowserProduct};
 
+    // 【補足】テスト方針: 実際の AX API やスクリーンショットは使わず、AXNode や画像を手作りして
+    // 純粋なロジック（一致判定・曖昧さの拒否・ピクセル検出・座標計算）を検証する。
+    // 以下のヘルパーはテストデータ生成用: chrome() は Chrome の設定記述子、node() は AXNode の
+    // 最小構成（actions があれば操作可能とみなし element_ptr=7）、tree_node() はポインタと深さ指定版、
+    // tree() は完全な（打ち切られていない）走査結果を作る。
     fn chrome() -> &'static BrowserSetupDescriptor {
         existing_profile_setup_descriptor(BrowserProduct::GoogleChrome).unwrap()
     }
@@ -1745,6 +1954,8 @@ mod tests {
         }
     }
 
+    // 【補足】ページの証明（URL・ページタイトル・見出し）が揃えばチェックボックスが返り、
+    // URL が違うだけで None になること（別サイトの同名チェックボックスを押さない）を確認する。
     #[test]
     fn checkbox_requires_exact_internal_page_proof() {
         let nodes = vec![
@@ -1769,13 +1980,14 @@ mod tests {
         );
 
         let mut wrong_url = nodes.clone();
-        wrong_url[2].value = Some("https://example.test/".to_owned());
+        wrong_url[2].value = Some("https://example.test/".to_owned()); // URL だけ別サイトに変える
         assert_eq!(
             exact_setup_checkbox(&tree(wrong_url), chrome()).unwrap(),
             None
         );
     }
 
+    // 【補足】一致するチェックボックスが 2 つあるときは推測せず拒否することを確認する。
     #[test]
     fn checkbox_matcher_refuses_ambiguity() {
         let nodes = vec![
@@ -1808,6 +2020,8 @@ mod tests {
         );
     }
 
+    // 【補足】ピクセル用の証明（native_setup_page_proven）が、URL 一致＋タブ選択中のときだけ真になり、
+    // タブ非選択・URL 違い・候補ポップアップ表示中では偽になることを確認する。
     #[test]
     fn pixel_fallback_requires_exact_url_and_selected_internal_tab() {
         let omnibox = node(
@@ -1834,7 +2048,7 @@ mod tests {
             chrome()
         ));
         let mut wrong_url = omnibox;
-        wrong_url.value = Some("https://example.test/".to_owned());
+        wrong_url.value = Some("https://example.test/".to_owned()); // URL だけ別サイトに変える
         assert!(!native_setup_page_proven(&[wrong_url], chrome()));
 
         let mut popup = node("AXWebArea", Some("Omnibox Popup"), None, &[]);
@@ -1863,6 +2077,7 @@ mod tests {
         ));
     }
 
+    // 【補足】遷移未確定なら何もせず None、確定後でも AX ツリーが打ち切られていれば拒否されることを確認する。
     #[test]
     fn pixel_fallback_requires_committed_navigation_and_complete_ax_proof() {
         let truncated = TreeWalkResult {
@@ -1891,6 +2106,7 @@ mod tests {
         );
     }
 
+    // 【補足】灰色の枠だけの四角は OFF、青く塗られた四角は ON と判定されることを、合成画像で確認する。
     #[test]
     fn pixel_checkbox_detector_distinguishes_off_and_on() {
         let mut unchecked =
@@ -1921,6 +2137,7 @@ mod tests {
         );
     }
 
+    // 【補足】正方形でない図形（横長の線など）はチェックボックスとして検出されないことを確認する。
     #[test]
     fn pixel_checkbox_detector_refuses_non_square_noise() {
         let mut image = image::RgbaImage::from_pixel(400, 250, image::Rgba([255, 255, 255, 255]));
@@ -1930,6 +2147,7 @@ mod tests {
         assert!(detect_checkbox_pixels(&image, (50, 50, 200, 150), 1.0).is_empty());
     }
 
+    // 【補足】正方形に近い文字の輪郭を誤検出しないこと（4 辺の被覆チェックの効果）を確認する。
     #[test]
     fn pixel_checkbox_detector_rejects_square_text_glyphs() {
         let mut image = image::RgbaImage::from_pixel(400, 250, image::Rgba([255, 255, 255, 255]));
@@ -1987,6 +2205,7 @@ mod tests {
         );
     }
 
+    // 【補足】実際の描画に近い、角が丸くアンチエイリアスのかかった枠線も検出できることを確認する。
     #[test]
     fn pixel_checkbox_detector_accepts_rounded_antialiased_outlines() {
         fn rounded_outline(
@@ -2053,6 +2272,7 @@ mod tests {
         );
     }
 
+    // 【補足】候補が複数あるときに 1 つに絞り込まず全件返すこと（一意性判断を呼び出し側に任せる）を確認する。
     #[test]
     fn pixel_checkbox_detector_preserves_ambiguity() {
         let mut image = image::RgbaImage::from_pixel(400, 250, image::Rgba([255, 255, 255, 255]));
@@ -2074,6 +2294,7 @@ mod tests {
         );
     }
 
+    // 【補足】Retina（倍率 2）、ダークモード、フォーカスリング付きでも検出できることを確認する。
     #[test]
     fn pixel_checkbox_detector_supports_retina_dark_mode_and_focus_ring() {
         let mut retina = image::RgbaImage::from_pixel(600, 400, image::Rgba([32, 33, 36, 255]));
@@ -2101,6 +2322,7 @@ mod tests {
         );
     }
 
+    // 【補足】倍率から想定されるサイズ範囲を外れた大きさ・小ささの四角は検出しないことを確認する。
     #[test]
     fn pixel_checkbox_detector_enforces_bounded_zoom_geometry() {
         fn outlined_box(side: u32) -> image::RgbaImage {
@@ -2131,6 +2353,7 @@ mod tests {
         assert!(detect_checkbox_pixels(&outlined_box(40), (0, 0, 100, 100), 1.0).is_empty());
     }
 
+    // 【補足】倍率の検証と、ピクセル座標 → 画面座標の変換が Retina でも正しく往復することを確認する。
     #[test]
     fn setup_geometry_validates_scale_and_round_trips_retina_coordinates() {
         let frame = [-100.0, 50.0, 400.0, 250.0];
@@ -2151,6 +2374,7 @@ mod tests {
         assert!(setup_geometry(frame, [-90.0, 290.0, 380.0, 30.0], (800, 500)).is_err());
     }
 
+    // 【補足】候補が複数なら拒否し、位置がずれた候補は same_control_as() で別部品と判定されることを確認する。
     #[test]
     fn unique_pixel_checkbox_preserves_ambiguity_and_control_identity() {
         let geometry = SetupGeometry {
@@ -2193,6 +2417,8 @@ mod tests {
         assert!(!original.same_control_as(wrong_on, 3.0));
     }
 
+    // 【補足】同一部品判定の許容誤差（近い/遠い/リサイズ）、枠の一致判定、
+    // 「変更した可能性がある」だけでもロールバック対象になることを確認する（安全側に倒す設計）。
     #[test]
     fn pixel_control_correspondence_and_mutation_accounting_fail_closed() {
         let original = PixelCheckbox {
@@ -2233,6 +2459,8 @@ mod tests {
         assert!(!remote_debugging_cleanup_required(false, false));
     }
 
+    // 【補足】既存タブの閉じるボタンではなく、新しく増えたタブの閉じるボタンだけを選ぶことを確認する。
+    // （ユーザーの既存タブを誤って閉じないため）
     #[test]
     fn new_tab_cleanup_selects_only_the_new_tabs_close_control() {
         let before = vec![
@@ -2252,6 +2480,7 @@ mod tests {
         );
     }
 
+    // 【補足】新しいタブが 2 つ増えた場合はどれが自分のものか判断できないので拒否することを確認する。
     #[test]
     fn new_tab_cleanup_refuses_multiple_new_tabs() {
         let before = vec![tree_node("AXRadioButton", Some("Original"), 10, 1)];
@@ -2270,6 +2499,7 @@ mod tests {
         );
     }
 
+    // 【補足】候補ポップアップ内の正確な URL 候補だけを選び、検索候補やポップアップ外の同名項目は無視することを確認する。
     #[test]
     fn setup_navigation_selects_only_the_exact_omnibox_suggestion() {
         let omnibox = node(
@@ -2295,7 +2525,7 @@ mod tests {
         exact.depth = 3;
         let mut search = node(
             "AXMenuItem",
-            Some("chrome://inspect/#remote-debugging search, Google Search"),
+            Some("chrome://inspect/#remote-debugging search, Google Search"), // 選ばれてはいけない検索候補
             None,
             &["AXPress"],
         );
@@ -2316,14 +2546,16 @@ mod tests {
         );
     }
 
+    // 【補足】「…search, Google Search」のような検索候補は正確な候補と見なさないことを確認する。
     #[test]
     fn setup_navigation_rejects_search_suggestion() {
         assert!(!is_exact_setup_suggestion(
-            "chrome://inspect/#remote-debugging search, Google Search",
+            "chrome://inspect/#remote-debugging search, Google Search", // 検索候補の表示文字列
             chrome().setup_url
         ));
     }
 
+    // 【補足】正確な候補が 2 つある場合は拒否することを確認する。
     #[test]
     fn setup_navigation_refuses_multiple_exact_suggestions() {
         let omnibox = node(
@@ -2347,6 +2579,7 @@ mod tests {
         );
     }
 
+    // 【補足】AXValue が 0/1 以外（None や 0.5）なら状態不明として拒否することを確認する。
     #[test]
     fn unknown_checkbox_values_refuse() {
         assert_eq!(checkbox_state(Some(0.0)).unwrap(), CheckboxState::Off);

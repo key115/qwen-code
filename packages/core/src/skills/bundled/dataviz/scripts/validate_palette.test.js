@@ -3,6 +3,14 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: 同梱スキル dataviz が使うカラーパレット検証スクリプト
+// validate_palette.js のテスト。グラフの系列色（categorical palette）について、HEX 形式の妥当性、
+// 背景（light/dark）とのコントラスト、OKLCH 色空間での明度・彩度（chroma）、色覚多様性
+// （colorblind）シミュレーション後の見分けやすさを判定し、PASS / WARN / FAIL を返すことを確認する。
+// 前半は関数 validatePalette() を直接呼ぶ単体テスト、後半（'CLI usage' 系）は execFileSync で
+// スクリプトを別プロセスとして起動し、コマンドライン引数の解釈・終了コード・stdout/stderr を検証する。
+// スキル実行時にモデルがシェルからこのスクリプトを実行するので、CLI の挙動も契約の一部になっている。
+// （直下の `/* global process */` は ESLint に process をグローバル変数として認識させる指示。）
 /* global process */
 
 import { execFileSync } from 'node:child_process';
@@ -10,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { validatePalette } from './validate_palette.js';
 
+// 【補足】このテストファイルのパスの末尾 `.test.js` を `.js` に置き換えて、検証対象スクリプトのパスを得る。
 const scriptPath = fileURLToPath(import.meta.url).replace(/\.test\.js$/, '.js');
 
 describe('validate_palette', () => {
@@ -73,6 +82,8 @@ describe('validate_palette', () => {
     expect(result.failures).toEqual(['No colors provided.']);
   });
 
+  // 【補足】mode に '__proto__' を渡しても、オブジェクトのプロトタイプを辿って誤った設定を読まないこと
+  // （プロトタイプ汚染対策）を確認する。mode ごとの設定を普通のオブジェクトで引いていると起こりうる。
   it('fails unsupported modes without reading object prototypes', () => {
     const result = validatePalette(['#2563eb'], { mode: '__proto__' });
 
@@ -99,6 +110,7 @@ describe('validate_palette', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】色の組み合わせを総当たり（O(n^2)）で比較するため、色数に上限（50）を設けていることを確認する。
   it('rejects palettes that are too large for pairwise checks', () => {
     const result = validatePalette(Array(51).fill('#2563eb'), {
       mode: 'light',
@@ -124,6 +136,7 @@ describe('validate_palette', () => {
     expect(result.warnings.join('\n')).toMatch(/contrast/i);
   });
 
+  // 【補足】ここからは CLI としての挙動。process.execPath は現在実行中の node 本体のパス。
   it('accepts --mode before the palette in CLI usage', () => {
     const output = execFileSync(process.execPath, [
       scriptPath,
@@ -153,6 +166,8 @@ describe('validate_palette', () => {
     ).toThrow();
   });
 
+  // 【補足】終了コードの規約: 使い方の誤りは 2、検証失敗（FAIL）は 1。execFileSync は非 0 終了で例外を投げ、
+  // その例外オブジェクトに status / stdout / stderr が入る。コマンドが成功してしまった場合は自前で例外を投げてテストを落とす。
   it('treats invalid CLI modes as usage errors', () => {
     try {
       execFileSync(process.execPath, [

@@ -15,10 +15,26 @@ import java.util.Map;
 
 import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.digest;
 import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.map;
+// 【補足】このファイルの役割: 常駐（Resident）ワークスペースの「退役（retirement）」手順を進めるサービス。
+// 使われなくなったワークスペースの Pod を安全に削除し、ボリュームの所有権を解放するまでを、
+// 失敗・再実行に耐える形（各段階を ResidentRetirementRepository に永続化）で実行する。
+// 全体の流れ（呼び出し側が段階ごとに呼ぶ）:
+// 1. prepareReclamation(): 状態が DRAINING のとき、Pod の基準状態（Baseline）を記録し、Pod に専用の finalizer を付ける
+//    （finalizer があると Kubernetes は Pod オブジェクトを即座には消さないので、削除後の状態を観測できる）
+// 2. deletePod(): 保護設定と Pod・Node の状態を厳密に確認してから、UID と resourceVersion を前提条件にして Pod を削除
+// 3. reclaim(): 後片付けの受領証（Receipt）を記録し、finalizer を外して Pod が消えたら所有権を解放（release）
+// 想定と少しでも違えば 409（resident_retirement_unavailable）で中断する。
+// 【補足】このディレクトリ（managed-kubernetes-archive）はビルド対象外の保管用ソース（同ディレクトリの README.md 参照）。
 public final class ResidentWorkspaceRetirementService {
     private final ResidentRetirementRepository repository;
     public ResidentWorkspaceRetirementService(ResidentRetirementRepository repository) { this.repository = repository; }
 
+    // 【補足】Pod を削除する段階。手順:
+    // 1. resourceVersion を検証し、(podUid, resourceVersion) から作業キー workKey を作る
+    // 2. 同じ workKey の削除試行が既にあれば何もせず現状を返す（冪等性: 再実行しても二重削除しない）
+    // 3. ボリューム保護設定、Pod の同一性（UID・spec のダイジェスト・コンテナ ID 等）、Node が Ready であることを確認
+    // 4. DeleteOptions（猶予 30 秒、UID と resourceVersion の前提条件付き）を作り、試行を先に永続化してから削除 API を呼ぶ
+    // 5. 結果を completeDeletion() で記録して現状を返す
     public Status deletePod(
             Request request, String resourceVersion, KubernetesMaintenanceClient api) {
         require(resourceVersion != null && resourceVersion.matches("[\\x21-\\x7e]{1,256}"));
@@ -59,6 +75,9 @@ public final class ResidentWorkspaceRetirementService {
         return repository.inspect(request);
     }
 
+    // 【補足】回収準備の段階。状態が DRAINING 以外ならそのまま返す（NOT_STARTED なら不正として 409）。
+    // 既に基準状態が記録済みで Pod に finalizer が付いていれば、Pod を再検証して終わる（再実行時）。
+    // そうでなければ基準状態を観測・記録し、finalizer を追加するパッチを当てる。
     public Status prepareReclamation(
             Request request, String resourceVersion, KubernetesMaintenanceClient api) {
         require(resourceVersion != null && resourceVersion.matches("[\\x21-\\x7e]{1,256}"));
@@ -88,6 +107,11 @@ public final class ResidentWorkspaceRetirementService {
         return repository.inspect(request);
     }
 
+    // 【補足】回収完了の段階。既に RELEASED なら何もしない。
+    // DRAINING 中なら、削除試行があることを確認したうえで後片付けの受領証を観測・記録する。
+    // Pod がまだ存在する場合は、それが元の Pod で削除中（deletionTimestamp あり）であることを確認し、
+    // 自分の finalizer を外す。外した後も Pod が残っていれば現状を返し、次回の呼び出しで再確認する。
+    // Pod が消えていれば、受領証を証拠として所有権を解放する。
     public Status reclaim(Request request, KubernetesMaintenanceClient api) {
         var prior = repository.inspect(request);
         if ("RELEASED".equals(prior.state())) {
@@ -132,6 +156,10 @@ public final class ResidentWorkspaceRetirementService {
         return repository.release(request, selected, proof);
     }
 
+    // 【補足】Pod の finalizer を JSON Patch で追加（ADD）または削除（REMOVE）する。
+    // パッチ先頭の "test" 操作で UID・resourceVersion・現在の finalizers が想定どおりかを検査させ、
+    // 途中で Pod が変わっていればパッチ全体が失敗するようにしている（楽観的排他制御）。
+    // 試行を先に永続化（beginFinalizer）してから API を呼び、結果を completeFinalizer で記録する。
     private void patchFinalizer(
             Request request,
             ResidentWorkspace selected,
@@ -172,6 +200,9 @@ public final class ResidentWorkspaceRetirementService {
         api.verifyProtection(selected.registration(), selected.protection()).toCompletableFuture().join();
     }
 
+    // 【補足】Pod が「退役対象として記録した元の Pod そのもの」で、正常稼働中であることを厳密に確認する。
+    // 名前・namespace・UID・resourceVersion・spec のダイジェストが一致し、削除中でなく、所有者なし、
+    // finalizers が期待どおり、Running で Pod IP が一致、コンテナが 1 つで ID・イメージが一致し、再起動 0 回で ready。
     private static void verifyPod(
             RuntimeBindingRecord original,
             Map<String, Object> pod,
@@ -196,6 +227,8 @@ public final class ResidentWorkspaceRetirementService {
                 && Boolean.TRUE.equals(container.get("ready")) && map(container.get("state")).containsKey("running"));
     }
 
+    // 【補足】この退役手順専用の finalizer 名。テナント・退役 ID・バインディング ID から決まるので、
+    // 再実行しても同じ名前になり、他の手順の finalizer と衝突しない。
     private static String finalizer(Request request, RuntimeBindingRecord original) {
         return "qwen.ai/retirement-" + com.alibaba.qwen.code.runtimebroker.schema.ManagedSchemaKeys.key(request.tenantId(), request.retirementId(), original.getBindingId()).substring(0, 40);
     }

@@ -22,6 +22,17 @@ import {
   type ConsolidationSnapshot,
 } from './updater.js';
 
+// 【補足】このファイルの役割: 記憶の統合処理 updater（memory/updater.ts）のテスト。
+// 通話が終わると、ワーキングメモリ（WM: 通話中にモデルが書いたユーザーについてのメモ）と既存の記憶を
+// LLM に渡し、長期記憶 LTM（プロフィール）と短期記憶 STM（進行中の事柄・予定）への差分（patch: JSON）を返させる。
+// - parsePatch() / isEmptyPatch(): LLM の返答から patch を取り出す・空かどうかを判定する
+// - formatUpdaterInput(): LLM に渡す入力文を作る
+// - applyPatch(): patch を DB に反映する
+// - consolidateSnapshot(): 1 回分の統合（LLM 呼び出し → 反映 → updater_log に記録）
+// - MemoryConsolidationQueue: 統合をライブラリごとに直列実行するキュー
+// LLM の返答は形式が崩れたり想定外の値を含んだりするので、寛容に解析しつつ不正な部分だけを拒否する設計を検証する。
+
+// 【補足】スキーマ適用済みのインメモリ SQLite を作るヘルパー（afterEach で閉じる）。
 const databases: DatabaseSync[] = [];
 function database() {
   const db = new DatabaseSync(':memory:');
@@ -34,6 +45,9 @@ const connection = {
   baseUrl: 'https://memory.example/compatible-mode/v1',
   apiKey: 'test-key',
 };
+// 【補足】統合 1 回分の入力（ConsolidationSnapshot）を作るヘルパー。
+// reply は LLM の代わりに返答文字列を返す関数（transport の差し替え）で、ネットワーク通信なしに
+// 任意の返答・失敗・遅延を再現できる。wmSeq は WM の版番号（同じ版を二重に統合しないための識別子）。
 function snapshot(
   db: DatabaseSync,
   reply: (prompt: string, input: string) => Promise<string>,
@@ -60,12 +74,16 @@ afterEach(() => {
 });
 
 describe('memory updater', () => {
+  // 【補足】統合用プロンプト（UPDATER_PROMPT）の SHA-256 を固定値と比較し、意図しない変更を検出する。
+  // 試作版で効果を計測（measured）して調整したプロンプトなので、1 文字の変更でも気付けるようにしている。
   it('preserves the complete measured prototype prompt', () => {
     expect(createHash('sha256').update(UPDATER_PROMPT).digest('hex')).toBe(
       '2e2d37e496c017061e4c7e6465d35c991b43820d0d66ed0eb89b7e4ed3fb7fba',
     );
   });
 
+  // 【補足】LLM の返答は、素の JSON、```json コードフェンス付き、前後に説明文付き、のいずれでも
+  // patch を取り出せることを確認する（実際に観測された返答の形式）。
   it.each([
     '{"ltm_patch":{}}',
     '```json\n{"ltm_patch":{}}\n```',
@@ -73,6 +91,9 @@ describe('memory updater', () => {
   ])('accepts measured JSON wrapper format: %s', (text) => {
     expect(parsePatch(text)).toEqual({ ltm_patch: {} });
   });
+  // 【補足】オブジェクトでない JSON（配列）や JSON を含まない返答は undefined（解析失敗）。
+  // isEmptyPatch() は入れ子の中身がすべて空の「骨組みだけ」の patch を空と判定する（無駄な DB 更新を避ける）。
+  // env_add に値がある patch は空ではない（ただし env 系は後で無視される。下のテスト参照）。
   it('rejects malformed replies and recognizes a deep empty skeleton', () => {
     expect(parsePatch('[]')).toBeUndefined();
     expect(parsePatch('I cannot help')).toBeUndefined();
@@ -85,6 +106,11 @@ describe('memory updater', () => {
     expect(isEmptyPatch({ stm_patch: { env_add: ['厨房'] } })).toBe(false);
   });
 
+  // 【補足】LLM への入力文の形式を確認する:
+  // - LTM は固定の項目すべてを出し（空の項目は []）、name のような単一値は文字列で表す
+  // - STM は "stm_<id>" という ID 付きで出す（LLM が update/remove で項目を指定できるように）
+  // - 予定日（event_date）と期限（expires）を区別して出し、今日の日付も含める
+  // - 記憶が何も無い場合は「（空，用户是全新用户）」（空。まったく新しいユーザー）と明示する
   it('renders fixed LTM fields, addressable STM and two distinct dates', () => {
     const input = formatUpdaterInput({
       ltmValues: { name: ['小王'], preferences: ['咖啡'] },
@@ -111,6 +137,11 @@ describe('memory updater', () => {
     ).toContain('（空，用户是全新用户）');
   });
 
+  // 【補足】applyPatch() の LTM 部分を確認する:
+  // - remove は完全一致した値だけを削除する（'跑步' は消えるが '跑步和游泳' は残る。'游泳' は該当なしで removeMissed）
+  // - set は単一値の項目（name）の置き換え。複数値の項目（routines）への set は拒否して rejected に記録
+  // - 未知の項目（alien_field）は無視して unknownFields に記録
+  // 不正な部分があっても、同じ patch 内の正しい操作（add 陶艺、set name）は適用する。
   it('applies exact profile replacements and rejects unsupported fields without dropping valid siblings', () => {
     const db = database();
     applyPatch(
@@ -154,6 +185,12 @@ describe('memory updater', () => {
     expect(report.rejected).toEqual(['set on multi-valued field routines']);
   });
 
+  // 【補足】applyPatch() の STM 部分を確認する:
+  // 1. 予定日（event_date）と期限（expires → expires_at 列）を別々に保存・更新する
+  // 2. update で created_at（作成日）のような変更不可の項目を書き換えようとしても無視する
+  // 3. env_add / env_remove（視覚観察メモ）は updater からは書き込まない（観察メモは observer だけが書く）
+  // 4. remove は行を削除せず active=0 + expired_at を付ける「論理削除」。
+  //    存在しない ID（stm_999）や不正な形式（数値 1）は unknownIds として数える
   it('keeps STM event/expiry dates separate, makes removals soft, and ignores updater env writes', () => {
     const db = database();
     applyPatch(
@@ -216,6 +253,9 @@ describe('memory updater', () => {
     ).toMatchObject({ active: 0, expired_at: '2026-09-05' });
   });
 
+  // 【補足】LLM が個人情報を誤って項目名にしてしまう場合がある。そうした未知の項目名は、
+  // 実行時ログには件数だけを出し（項目名そのものは出さない）、DB の監査記録（updater_log）にだけ残す。
+  // 実行時ログが外部に共有されても個人情報が漏れないようにするため。
   it('keeps unknown model field names in local audit without writing them to runtime logs', async () => {
     const db = database();
     const privateField = '用户的私人事实被模型误写成字段名';
@@ -243,6 +283,9 @@ describe('memory updater', () => {
     expect(audit.unknownFields).toEqual([privateField]);
   });
 
+  // 【補足】normalizeDate() は日付を 'YYYY-MM-DD' に正規化する。
+  // 'YYYY-MM' のように日が無い場合は月末日にする（閏年の 2024 年 2 月は 29 日）。
+  // 存在しない月・日（13 月、平年の 2/29）や 'tomorrow' のような文字は null（日付なし）にする。
   it.each([
     ['2024-02', '2024-02-29'],
     ['2026-02', '2026-02-28'],
@@ -254,6 +297,9 @@ describe('memory updater', () => {
     expect(normalizeDate(value)).toBe(expected);
   });
 
+  // 【補足】同じ WM 版（wmSeq=1）の統合を 2 回呼んでも、LLM 呼び出しは 1 回だけ（2 回目は記録済みとして applied を返す）。
+  // 再接続で WM が増えた新しい版（wmSeq=2）は改めて統合する。
+  // updater_log の session_id は 'セッション ID#wm_版' の形、LTM の src_session は元のセッション ID になる。
   it('records successful consolidation once per WM version and processes a later reconnect version', async () => {
     const db = database();
     const reply = vi.fn(async () =>
@@ -282,6 +328,10 @@ describe('memory updater', () => {
     ).toBe('s1');
   });
 
+  // 【補足】統合の結果ステータスの確認:
+  // - LLM の返答が JSON でなければ 'failed'。失敗は記録済み扱いにしないので、再実行（リトライ）できる
+  // - 再実行で空の patch が返れば 'empty'。試行回数（attempts）は 2
+  // - WM が空なら LLM を呼ばずに 'skipped'（無駄な API 呼び出しを避ける。呼び出しは合計 2 回のまま）
   it('keeps failures retryable and avoids calling the model with empty WM', async () => {
     const db = database();
     const reply = vi
@@ -304,6 +354,9 @@ describe('memory updater', () => {
     expect(reply).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】記憶の更新と updater_log（この版を統合済みという記録）は 1 つのトランザクションで行う。
+  // SQLite のトリガーで stm_items への INSERT をわざと失敗させると、LTM の変更も updater_log もロールバックされ、
+  // どちらも 0 件になることを確認する（「記憶は更新されたが記録が無い」で二重適用される、またはその逆を防ぐ）。
   it('commits the profile and version audit together or rolls both back', async () => {
     const db = database();
     db.exec(
@@ -324,6 +377,10 @@ describe('memory updater', () => {
     ).toBe(0);
   });
 
+  // 【補足】UpdaterClient の HTTP リクエストを確認する:
+  // - 設定の baseUrl に '/chat/completions' を付けた URL に送る（OpenAI 互換 API）
+  // - apiKeyEnv で指定した環境変数の値を Bearer トークンとして使う（vi.stubEnv で一時的に設定）
+  // - モデルは既定の 'qwen3.7-plus' で、音声出力用の voice / modalities は付けない（テキストだけ欲しいため）
   it('uses the configured public text completion model and named endpoint credential', async () => {
     vi.stubEnv('MEMORY_TEST_API_KEY', 'override-key');
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
@@ -359,6 +416,8 @@ describe('memory updater', () => {
     expect(body).not.toHaveProperty('modalities');
   });
 
+  // 【補足】apiKeyEnv で指定した環境変数が未設定なら、共有の API キー（connection.apiKey）で代用せず利用不可にする。
+  // 別のエンドポイント（other.example）に本来のキーを送ってしまう資格情報の漏えいを防ぐため。
   it('does not fall back to a shared credential when an override variable is absent', () => {
     vi.stubEnv('MISSING_MEMORY_API_KEY', undefined);
     const client = new UpdaterClient({
@@ -376,7 +435,14 @@ describe('memory updater', () => {
   });
 });
 
+// 【補足】統合キュー MemoryConsolidationQueue のテスト。MemoryService が通話終了ごとに submit() する。
 describe('MemoryConsolidationQueue', () => {
+  // 【補足】同じライブラリの統合は直列に実行されることを確認する:
+  // 1. 1 件目（first）の LLM 応答を保留している間、2 件目（second）の LLM は呼ばれない（seen が空）
+  // 2. 同じ版の再投入は同じ Promise を返す（重複排除）
+  // 3. drain(1) は 1ms 以内に終わらなければ false（まだ処理中）
+  // 4. 1 件目が完了すると 2 件目が実行され、その入力には 1 件目で設定した name（'小王'）が含まれる
+  //    （前の統合結果を読んでから次を統合するので、更新が失われない）
   it('serializes a library so later updates read earlier commits while deduplicating a version', async () => {
     const db = database();
     let finish!: (value: string) => void;
@@ -411,6 +477,9 @@ describe('MemoryConsolidationQueue', () => {
     queue.close();
   });
 
+  // 【補足】ライブラリが違えば、同じセッション ID でも別の統合として扱い並行して進む（b は a を待たずに完了）。
+  // また、キューを close() した後に遅れて届いた LLM 応答は反映せず 'failed' とし、DB には書かない
+  // （終了処理中のデータベースに書き込まないため）。
   it('allows the same session id in two libraries and discards a late shutdown result', async () => {
     const db1 = database();
     const db2 = database();

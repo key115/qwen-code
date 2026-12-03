@@ -4,6 +4,13 @@
 //! Windows 以外の環境では、未実装であることを伝えるスタブを返す。プラットフォーム共通の
 //! インターフェースとして、スキーマを macOS の platform-macos 実装と揃える。
 
+// 【補足】このファイルの役割: Windows 以外（Linux/macOS など）で platform-windows クレートを
+// ビルドしたときに使われるダミーのツール群。tools/mod.rs の build_registry_with_provider() から
+// `#[cfg(not(target_os = "windows"))]` のときだけ build_registry() が呼ばれる。
+// ツール名・説明・入力スキーマ（JSON Schema）は本物と同じ形で公開するので、ツール一覧の取得や
+// スキーマ検証は動くが、実行（invoke）すると not_impl() のエラー結果が返る。
+// これにより CI など非 Windows 環境でもクレート全体のコンパイルとテストが通せる。
+
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::ToolResult,
@@ -11,12 +18,19 @@ use cua_driver_core::{
 };
 use serde_json::Value;
 
+// 【補足】スタブツールが invoke されたときに返す共通のエラー結果。例外ではなく
+// ToolResult::error（エラーフラグ付きの結果値）として返すので、エージェントにはメッセージとして届く。
 fn not_impl(name: &str) -> ToolResult {
     ToolResult::error(format!(
         "{name}: Windows implementation is only available when compiled for Windows (target_os = \"windows\")."
     ))
 }
 
+// 【補足】stub_tool! はスタブツール 1 個分のコード（専用モジュール・構造体・ToolDef・Tool 実装）を
+// まとめて生成するマクロ（macro_rules!）。Java には無い仕組みで、コンパイル時にコードを展開する。
+// 引数: モジュール名, 構造体名, ツール名, 説明文, 入力スキーマ。
+// ToolDef は OnceLock（初回アクセス時に一度だけ初期化される static。Java の遅延初期化シングルトンに相当）に保持し、
+// def() は毎回同じ参照を返す。
 macro_rules! stub_tool {
     ($mod_name:ident, $struct_name:ident, $tool_name:literal, $desc:expr, $schema:expr) => {
         mod $mod_name {
@@ -50,6 +64,9 @@ macro_rules! stub_tool {
     };
 }
 
+// 【補足】contract_stub_tool! は、ToolDef を手書きせず cua_driver_contract の共通契約
+// （tool_contract(ツール名)）から生成するスタブ。カーソル系や invoke_menu のように、
+// 全プラットフォームで定義を一元管理しているツールに使う。契約が無ければ expect() で panic する。
 macro_rules! contract_stub_tool {
     ($mod_name:ident, $struct_name:ident, $tool_name:literal) => {
         mod $mod_name {
@@ -255,6 +272,9 @@ stub_tool!(
 
 // move_cursor and set_agent_cursor_enabled route through the overlay channel.
 // move_cursor と set_agent_cursor_enabled はオーバーレイのチャネルを経由する。
+// 【補足】move_cursor だけはスタブではなく実際に動く。本物のマウスではなく、画面上に描く
+// 「エージェント用カーソル」のオーバーレイ（crate::overlay）へ MoveTo コマンドを送るだけなので、
+// OS 固有 API が無くても実装できるため。
 
 mod move_cursor_m {
     use super::*;
@@ -299,6 +319,10 @@ mod move_cursor_m {
 }
 pub use move_cursor_m::MoveCursorTool;
 
+// 【補足】非 Windows 用のツールレジストリを組み立てる。tools/mod.rs の build_registry_with_provider() から呼ばれる。
+// verify_state（VerifyStateTool）は list_windows / get_window_state を使って状態を確認する
+// 汎用ツールで、ここではスタブを渡しているため実質的には動かない。
+// 末尾の register_recording_tools / register_session_tools は core 側の共通ツール（録画・セッション管理）を追加する。
 pub fn build_registry() -> cua_driver_core::tool::ToolRegistry {
     let mut r = cua_driver_core::tool::ToolRegistry::new();
     r.register(Box::new(ListAppsTool));

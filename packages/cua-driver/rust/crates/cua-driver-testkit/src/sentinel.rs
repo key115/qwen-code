@@ -2,6 +2,17 @@
 //!
 //! バックグラウンド動作の E2E ケースが、デスクトップ全体の前面に置く監視用ウィンドウ。
 
+// 【補足】このファイルの役割: 「バックグラウンド操作がユーザーの作業を邪魔しないこと」を検証する仕組み。
+// cua-driver はウィンドウを前面に出さずに裏側（background）のアプリをクリック・キー入力できることを
+// 売りにしている。それを証明するため、テストは次のように組み立てる:
+//   1. 監視用（sentinel = 見張り番）の Electron ウィンドウを最前面に置き、操作対象アプリを完全に隠す
+//   2. sentinel は自分が受けたフォーカス喪失（blur）や入力イベントを JSONL ファイル（journal）に書き出す
+//   3. 対象アプリへのバックグラウンド操作を実行する
+//   4. journal と OS のウィンドウ状態（observer.rs）を調べ、sentinel がフォーカスを奪われず、
+//      入力が漏れてこなかったことを確認する。漏れていれば「ユーザーの操作中の画面を乱した」と判定する
+// 主な利用元: crates/cua-driver/tests/harness_web_test.rs、harness_wpf_test.rs など harness_* の E2E テスト。
+// 「判定項目（oracle）」は e2e.rs の OracleKind（Focus=フォーカス維持、NoLeakedInput=入力漏れなし 等）。
+
 use std::fs;
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
@@ -24,6 +35,10 @@ pub struct ForegroundSentinel {
 }
 
 impl ForegroundSentinel {
+    // 【補足】sentinel を起動する。GUI の起動は環境要因で一時的に失敗しうるので最大 2 回まで試し、
+    // それでも駄目なら panic（テスト失敗）にする。`impl Driver` は「Driver トレイトを実装した任意の型」
+    // を受け取るジェネリクスの省略記法（Java の `<T extends Driver>` に近い）で、MCP・CLI どちらの
+    // ドライバーでも使える。
     pub fn launch(driver: &mut impl Driver) -> Self {
         let mut last_error = None;
         for attempt in 1..=2 {
@@ -46,6 +61,16 @@ impl ForegroundSentinel {
         );
     }
 
+    // 【補足】1 回分の起動処理:
+    //   1. Electron の検証用アプリ（harness-electron）の存在を確認
+    //   2. 一時ディレクトリ（Electron のユーザーデータ用）と空の journal ファイルを作る
+    //   3. ポート 0 で bind して OS に空きポートを選ばせ、CDP（Chrome DevTools Protocol）用に使う。
+    //      ポート番号をウィンドウタイトルに含めることで、並行して動く他の Electron と区別できる
+    //   4. 環境変数で journal の場所などを渡して起動し、list_windows ツールでタイトルが一致する
+    //      ウィンドウが現れるまで最大 15 秒ポーリングする
+    //   5. bring_to_front で前面化し、"ready" と "focus"（macOS は準備用 "click"）が journal に
+    //      出るまで待つ。最後に journal を空にして、準備中のイベントを検証対象から外す
+    // `?` は Err ならその場で呼び出し元に返す演算子（Java の throws に近い使い方）。
     fn try_launch(driver: &mut impl Driver) -> Result<Self, String> {
         let electron = electron_fixture();
         if !electron.path.exists() {
@@ -146,6 +171,12 @@ impl ForegroundSentinel {
         })
     }
 
+    // 【補足】journal を読み、(合格した判定項目, 違反メッセージ) の組を返す。
+    //   - heartbeat が 1 件も無い → sentinel が固まった／落ちたとみなし違反
+    //   - blur（フォーカス喪失）や visibility=hidden がある → フォーカスを奪われたので違反、無ければ Focus 合格
+    //   - キー・マウス・入力系イベントがある → 対象アプリ宛ての入力が前面に漏れたので違反、
+    //     無ければ NoLeakedInput 合格
+    // 先頭の 200ms 待ちは、非同期に書き込まれる最後のイベントを取りこぼさないための猶予。
     pub fn observe(&self) -> (Vec<OracleKind>, Vec<String>) {
         std::thread::sleep(Duration::from_millis(200));
         let events = match read_journal_events(&self.journal_path) {
@@ -211,6 +242,12 @@ impl ForegroundSentinel {
     /// 標準の各テスト環境で、前面の監視が意図しない入力と一時的なフォーカス喪失の
     /// 両方を検出できることを一度確認する。意図的に発生させた違反すら観測
     /// できない仕組みに、バックグラウンド操作の検証を任せてはならない。
+    // 【補足】「カナリア」テスト: 監視が本当に機能しているかを、わざと違反を起こして確かめる。
+    //   1. sentinel 自身に foreground モードでキー "a" を送り、"received input events" 違反が
+    //      検出されることを確認（入力漏れ検出の動作確認）
+    //   2. 背後の対象を bring_to_front し、"lost focus" 違反が検出されることを確認（フォーカス喪失検出の動作確認）
+    //   3. sentinel を前面に戻し、journal をリセットし、対象が再び完全に隠れていることを確認
+    // 検出器が壊れていると全テストが「違反なし」で誤って合格してしまうので、それを防ぐための自己診断。
     pub fn assert_guard_canaries(
         &self,
         driver: &mut impl Driver,
@@ -374,6 +411,13 @@ impl ForegroundSentinel {
         self.observe_target(self.target, false, action)
     }
 
+    // 【補足】observe_background / observe_desktop の共通実装。手順:
+    //   1. 操作前のデスクトップ状態を撮る（require_occluded_target なら対象が隠れていることを要求）
+    //   2. observer.observe で action（クロージャ = 実際のツール呼び出し）を実行しつつ、
+    //      フォーカス・Z 順序（ウィンドウの重なり順）・カーソル位置の変化を計測
+    //   3. その OS では観測できない項目があればエラー（ensure_supported）
+    //   4. OS 側の結果と sentinel の journal の結果を合算し、違反が 1 つでもあれば Err にする
+    // ジェネリクス R は action の戻り値の型で、成功時はそのまま呼び出し元に返される。
     fn observe_target<R>(
         &self,
         target: TargetWindow,
@@ -421,6 +465,8 @@ impl ForegroundSentinel {
     }
 }
 
+// 【補足】journal に指定文字列（例: `"kind":"ready"`）が現れるまで 100ms 間隔で待つ。
+// 期限を過ぎたら assert で panic し、その時点の journal 内容をメッセージに含めて原因調査しやすくする。
 fn wait_for_journal(path: &std::path::Path, deadline: Instant, marker: &str, state: &str) {
     loop {
         let journal = fs::read_to_string(path).unwrap_or_default();
@@ -439,6 +485,9 @@ fn reset_journal(path: &std::path::Path) -> Result<(), String> {
     fs::write(path, "").map_err(|error| format!("reset foreground sentinel journal: {error}"))
 }
 
+// 【補足】journal は JSON Lines 形式（1 行 1 JSON）。空行を除き、各行を JSON として解析する。
+// 最後の collect は Result のイテレーターを「全行成功なら Ok(Vec)、1 行でも失敗なら最初の Err」に
+// まとめる Rust の定番の書き方。
 fn read_journal_events(path: &std::path::Path) -> Result<Vec<serde_json::Value>, String> {
     let journal =
         fs::read_to_string(path).map_err(|error| format!("read {}: {error}", path.display()))?;
@@ -477,6 +526,9 @@ fn activate_native_foreground(driver: &mut impl Driver, target: TargetWindow) {
         .unwrap_or_else(|error| panic!("could not activate foreground sentinel: {error}"));
 }
 
+// 【補足】sentinel を最前面に戻す。bring_to_front ツールに加え、OS ごとの追加処理を行う:
+// Windows は物理的なクリックでフォーカスを確定させ、macOS はレンダラー（Web 部分）にキーボード
+// フォーカスを渡すための準備クリックを送る。Linux は bring_to_front だけで足りる。
 fn try_activate_native_foreground(
     driver: &mut impl Driver,
     target: TargetWindow,
@@ -530,6 +582,9 @@ fn focus_macos_sentinel_contents(
     Ok(())
 }
 
+// 【補足】Windows 用: Win32 API の SendInput で本物のマウス左クリックを sentinel の中央に送る。
+// Windows は「前面化を許可するプロセス」の制約が厳しく、API 呼び出しだけではフォーカスが
+// 移らないことがあるため【推測】、実際のクリックで確実にする。クリック後はカーソル位置を元に戻す。
 #[cfg(target_os = "windows")]
 fn physically_focus_windows_sentinel(target: TargetWindow) {
     use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -582,6 +637,9 @@ fn physically_focus_windows_sentinel(target: TargetWindow) {
     }
 }
 
+// 【補足】OS から見て sentinel が「300ms 連続で」最前面であることを確認する（最大 3 秒）。
+// 一瞬だけ前面になってすぐ別ウィンドウに奪われるケースを除外するため、連続時間で判定している。
+// macOS では何もしない（下の空実装）。
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn wait_for_native_focus_stable(target: TargetWindow) {
     use crate::observer::{ObserverBackend, TargetZ};
@@ -613,6 +671,10 @@ fn wait_for_native_focus_stable(target: TargetWindow) {
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn wait_for_native_focus_stable(_target: TargetWindow) {}
 
+// 【補足】テストから使う一括ヘルパー。sentinel 起動 → 対象が隠れていることを確認 → 録画開始
+// → 観測の開始点を整える → action を実行して判定、までを 1 回の呼び出しで行う。
+// `D: Driver + BehaviorRecording` は「両方のトレイトを実装した型」という制約（Java の
+// `<D extends Driver & BehaviorRecording>` に相当）。
 pub fn run_with_background_oracles<D: Driver + BehaviorRecording, R>(
     driver: &mut D,
     target: TargetWindow,
@@ -630,6 +692,9 @@ struct ElectronFixture {
     args: Vec<&'static str>,
 }
 
+// 【補足】OS ごとの Electron 検証用アプリの実行ファイルパスと起動引数。
+// --force-renderer-accessibility は Web 内容をアクセシビリティツリーに公開させる指定で、
+// cua-driver が UI 要素を読み取れるようにするため。
 fn electron_fixture() -> ElectronFixture {
     #[cfg(target_os = "windows")]
     {

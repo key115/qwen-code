@@ -28,6 +28,10 @@
  * IN THE SOFTWARE.
  */
 
+// 【補足】このファイルの役割: 処理中に回るスピナー（⠋⠙⠹… のようなアニメーション文字）を描く Ink 部品。
+// OSS の ink-spinner を TypeScript に移植して取り込んだもの。主な利用元は components/CliSpinner.tsx。
+// 仕組み: cli-spinners が持つ「フレーム文字の配列」と「切替間隔（ms）」を使い、setInterval で
+// フレーム番号を 1 つずつ進め、最後まで行ったら 0 に戻す。React の state が変わるたびに再描画される。
 import { useEffect, useState } from 'react';
 import { Text } from 'ink';
 import spinners, { type SpinnerName } from 'cli-spinners';
@@ -53,6 +57,9 @@ function Spinner({ type = 'dots' }: Props) {
   const [frame, setFrame] = useState(0);
   const spinner = spinners[type];
 
+  // 【補足】アンマウント時やスピナー種類の変更時に clearInterval でタイマーを止める（止めないと
+  // 部品が消えた後もタイマーが動き続け、メモリリークや不要な再描画の原因になる）。
+  // setFrame((previousFrame) => ...) は直前の値を元に更新する関数形式で、古い値を参照する不具合を防ぐ。
   useEffect(() => {
     const timer = setInterval(() => {
       setFrame((previousFrame) => {

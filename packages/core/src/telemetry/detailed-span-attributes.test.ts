@@ -24,6 +24,16 @@ import {
 } from './detailed-span-attributes.js';
 import { DEFAULT_SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH } from './constants.js';
 
+// 【補足】このファイルの役割: detailed-span-attributes.ts の単体テスト。このモジュールは、ユーザーの
+// プロンプト・システムプロンプト・ツール定義・ツール引数/結果・モデルの最終応答といった「機密になりうる中身」を、
+// OpenTelemetry の GenAI セマンティック規約のキー（gen_ai.input.messages, gen_ai.output.messages,
+// gen_ai.tool.call.arguments など）でスパン属性に書き込む。
+// - 書き込むのは「機密スパン属性を含める」設定が有効、かつ SDK が初期化済みのときだけ。
+// - 上限長を超える JSON は途中で切らず丸ごと省略する（壊れた JSON を出さない）。
+// - 書き込み失敗や循環参照があっても呼び出し側（packages/core/src/core/client.ts など）に例外を伝えない。
+
+// 【補足】vi.hoisted() で作った値は vi.mock のファクトリより先に初期化されるので、モック内から参照できる。
+// テストごとに書き換えて「機密属性の有効/無効」「SDK 初期化の有無」「上限長」を切り替えるための共有状態。
 const mockState = vi.hoisted(() => ({
   sdkInitialized: true,
   sensitiveEnabled: true,
@@ -34,10 +44,13 @@ vi.mock('./sdk.js', () => ({
   isTelemetrySdkInitialized: () => mockState.sdkInitialized,
 }));
 
+// 【補足】書き込まれた属性を attrs で後から確認できるようにした Span のテスト用実装。
+// span() はメソッドの大半を「何もせず this を返す」形で実装し、setAttribute(s) だけ attrs に記録する。
 interface MockSpan extends Span {
   attrs: Record<string, unknown>;
 }
 
+// 【補足】機密属性の有効/無効と上限長だけを返す最小限の Config モック。
 function config(): Config {
   return {
     getTelemetryIncludeSensitiveSpanAttributes: () =>
@@ -97,6 +110,8 @@ describe('detailed span attributes', () => {
     mockState.maxLength = DEFAULT_SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH;
   });
 
+  // 【補足】文字列を上限長に切り詰める関数。切り詰めたかどうか（truncated）も返す。
+  // 第 3 引数は「事前に切り詰め済みの文字列」の元の長さ。上限 0・負数・NaN・無限大は TypeError。
   describe('truncateContent', () => {
     it('preserves content at or below the limit', () => {
       expect(truncateContent('hello', 5)).toEqual({
@@ -148,12 +163,15 @@ describe('detailed span attributes', () => {
     );
   });
 
+  // 【補足】ここからはスパンへの書き込み関数のテスト。
+  // 対話（interaction）スパンの new_context 属性は、従来どおり '[USER PROMPT]\n' を前置した形式であることを確認する。
   it('keeps interaction new_context behavior unchanged', () => {
     const target = span();
     addUserPromptAttributes(config(), target, 'hello');
     expect(target.attrs['new_context']).toBe('[USER PROMPT]\nhello');
   });
 
+  // 【補足】エージェント呼び出しの入力は、@file 展開前の生のプロンプトを user メッセージ 1 件として書く。
   it('writes one raw user message for an agent invocation', () => {
     const target = span();
     addAgentInputMessageAttributes(config(), target, 'raw @file prompt');
@@ -167,6 +185,8 @@ describe('detailed span attributes', () => {
     );
   });
 
+  // 【補足】最終応答は assistant メッセージ 1 件。終了理由（finish reason）はプロバイダー固有の
+  // 'STOP' から GenAI 規約の 'stop' へ正規化する。
   it('writes one normalized final agent output message', () => {
     const target = span();
     addAgentOutputMessageAttributes(config(), target, '{"ok":true}', 'STOP');
@@ -181,6 +201,7 @@ describe('detailed span attributes', () => {
     ]);
   });
 
+  // 【補足】プロバイダー固有の終了理由と規約上の値の対応表。安全フィルター系はすべて 'content_filter' にまとめる。
   it.each([
     ['MAX_TOKENS', 'length'],
     ['SAFETY', 'content_filter'],
@@ -204,6 +225,7 @@ describe('detailed span attributes', () => {
     ).toMatchObject([{ finish_reason: expected }]);
   });
 
+  // 【補足】空白だけの入力・終了理由なし・終了理由が未指定（UNSPECIFIED）・空白だけの出力は「不完全」として書かない。
   it('omits empty or incomplete agent messages', () => {
     const target = span();
     addAgentInputMessageAttributes(config(), target, ' \n\t ');
@@ -218,6 +240,7 @@ describe('detailed span attributes', () => {
     expect(target.attrs).toEqual({});
   });
 
+  // 【補足】上限 20 文字では JSON 全体が収まらないので、切り詰めずに属性ごと省略する。
   it('omits complete agent message JSON when it exceeds the limit', () => {
     mockState.maxLength = 20;
     const target = span();
@@ -226,6 +249,9 @@ describe('detailed span attributes', () => {
     expect(target.attrs).toEqual({});
   });
 
+  // 【補足】AgentOutputMessageCapture はストリーミング応答のテキスト片を溜めて最終応答を組み立てるクラス
+  // （client.ts から使われる）。手順: beginResponse() → appendText() を繰り返す → observeFinishReason()
+  // → commitResponse(ツール呼び出しの有無) → writeToSpan()。ツール呼び出しが無い完了応答だけを記録する。
   it('captures only a completed response without pending tools', () => {
     const target = span();
     const capture = new AgentOutputMessageCapture(config());
@@ -246,6 +272,8 @@ describe('detailed span attributes', () => {
     ]);
   });
 
+  // 【補足】リトライ時の扱い: restartAttempt(false) は失敗した試行のテキストを捨て、
+  // restartAttempt(true) は途中までのテキストを残して続き（continuation）を連結する。
   it('resets failed attempts and preserves continuation fragments', () => {
     const target = span();
     const capture = new AgentOutputMessageCapture(config());
@@ -268,6 +296,8 @@ describe('detailed span attributes', () => {
     ]);
   });
 
+  // 【補足】一度コミットした古い応答があっても、次の応答がツール呼び出しを含めば記録は無効になる
+  // （ツール呼び出し付きの応答は「最終応答」ではないので、古い応答を最終応答として出してはいけない）。
   it('invalidates stale, tool, and incomplete captures', () => {
     const target = span();
     const capture = new AgentOutputMessageCapture(config());
@@ -283,6 +313,7 @@ describe('detailed span attributes', () => {
     expect(target.attrs).toEqual({});
   });
 
+  // 【補足】上限を超えたテキストはメモリに溜め続けず、記録自体を諦める（巨大な応答でのメモリ消費を防ぐ）。
   it('bounds oversized output capture in memory', () => {
     mockState.maxLength = 10;
     const target = span();
@@ -295,6 +326,7 @@ describe('detailed span attributes', () => {
     expect(target.attrs).toEqual({});
   });
 
+  // 【補足】機密属性が無効、または SDK 未初期化なら何も書かない（プライバシー保護の最重要条件）。
   it('omits agent messages when sensitive telemetry is disabled or inactive', () => {
     const target = span();
     mockState.sensitiveEnabled = false;
@@ -317,6 +349,7 @@ describe('detailed span attributes', () => {
     expect(target.attrs).toEqual({});
   });
 
+  // 【補足】setAttribute が例外を投げても呼び出し側へ伝播しない（テレメトリの失敗で本処理を止めない）。
   it('does not let agent-message Span API failures affect the caller', () => {
     const target = span();
     target.setAttribute = () => {
@@ -330,6 +363,7 @@ describe('detailed span attributes', () => {
     ).not.toThrow();
   });
 
+  // 【補足】対話スパンの new_context は JSON ではないので切り詰めて書き、切り詰めた事実と元の長さも属性に残す。
   it('keeps interaction truncation metadata', () => {
     mockState.maxLength = 20;
     const target = span();
@@ -351,6 +385,8 @@ describe('detailed span attributes', () => {
     expect(target.attrs).toEqual({});
   });
 
+  // 【補足】旧来の互換用ヘルパー（addSystemPromptAttributes など）も、今は標準 GenAI キーにだけ書き込み、
+  // 旧キー（system_prompt, tools, tool_input など）は使わないことを確認する。
   it('writes compatibility helpers only to standard GenAI keys', () => {
     const target = span();
     addSystemPromptAttributes(config(), target, 'system');
@@ -389,6 +425,7 @@ describe('detailed span attributes', () => {
     );
   });
 
+  // 【補足】ストリーミングでは終了理由の後にも理由なしのチャンクが届くことがある。後から来た空の理由で上書きしない。
   it('retains an explicit finish reason across later incomplete chunks', () => {
     const target = span();
     const capture = new AgentOutputMessageCapture(config());
@@ -410,6 +447,7 @@ describe('detailed span attributes', () => {
     expect(target.attrs['gen_ai.output.messages']).toBeUndefined();
   });
 
+  // 【補足】ツール引数・結果は JSON オブジェクトであることが規約上の前提。配列や文字列は書かない。空オブジェクト {} は有効。
   it('requires object roots for tool arguments and results', () => {
     const target = span();
     addToolArgumentsAttributes(config(), target, []);
@@ -433,6 +471,7 @@ describe('detailed span attributes', () => {
     expect(target.attrs['gen_ai.tool.call.arguments']).toBeUndefined();
   });
 
+  // 【補足】循環参照は JSON.stringify で例外になるが、それを捕まえて属性を省略し、呼び出し側には影響させない。
   it('omits cyclic values without affecting the caller', () => {
     const value: Record<string, unknown> = {};
     value['self'] = value;
@@ -443,6 +482,8 @@ describe('detailed span attributes', () => {
     expect(target.attrs['gen_ai.tool.call.arguments']).toBeUndefined();
   });
 
+  // 【補足】Proxy（オブジェクト操作を横取りできる JS の仕組み）で、キー列挙時に例外を投げる値を作り、
+  // シリアライザーが失敗しても呼び出し側へ例外が漏れないことを確認する。
   it('does not let serializer or Span API failures affect the caller', () => {
     const uninspectable = new Proxy(
       {},
@@ -475,6 +516,7 @@ describe('detailed span attributes', () => {
     expect(target.attrs).toEqual({});
   });
 
+  // 【補足】以前は内部状態を持っていた名残の関数。外部から呼ばれても壊れないよう、何もしない関数として残している。
   it('keeps the old state reset export as a no-op', () => {
     expect(() => clearDetailedSpanState()).not.toThrow();
   });

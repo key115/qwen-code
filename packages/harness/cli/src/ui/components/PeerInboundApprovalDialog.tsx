@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 別の Qwen Code セッション（ピア peer）から届いたメッセージが、
+// 受信ゲート（inbound gate）で「保留（held）」された場合に、ユーザーへ配送してよいかを尋ねるダイアログ。
+// - 呼び出し元: components/DialogManager.tsx が描画し、状態は hooks/usePeerInboundApproval.ts が管理する。
+// - 承認（APPROVE）するとメッセージ全体がこのセッションに届き、拒否（DENY）すると破棄され送信者へ通知される。
+// - 送信者名・アドレスは送信側の自己申告なので、「検証されていない」ことを画面上で明示するのが設計の要点。
+// - Ink は React でターミナル UI を描く仕組み。<Box> は div 相当、<Text> は文字列表示に当たる。
 import { Box, Text } from 'ink';
 import type React from 'react';
 import { useCallback } from 'react';
@@ -22,6 +28,7 @@ import {
 } from './shared/RadioButtonSelect.js';
 import { BaseTabDialog } from './shared/BaseTabDialog.js';
 
+// 【補足】ユーザーの選択肢。TypeScript の文字列 enum は Java の enum に近いが、実体は 'approve' などの文字列値。
 export enum PeerInboundApprovalChoice {
   APPROVE = 'approve',
   DENY = 'deny',
@@ -31,6 +38,7 @@ export interface PeerInboundApprovalResult {
   choice: PeerInboundApprovalChoice;
 }
 
+// 【補足】ダイアログに渡す「1 件分の承認リクエスト」の状態。usePeerInboundApproval.ts が組み立てる。
 export interface PeerInboundApprovalRequestState {
   /** Held-message id, used to resolve the message when the user answers. */
   // 保留中のメッセージの ID。
@@ -51,6 +59,13 @@ interface PeerInboundApprovalDialogProps {
   onComplete: (result: PeerInboundApprovalResult) => void;
 }
 
+// 【補足】保留理由（HoldCause）ごとの説明文。Record<string, string> は Java の Map<String, String> 相当の
+// オブジェクト型。各理由の意味:
+//   1. no-mode-asserted   … 本セッションが権限チェックを省略するモードで、送信側が自分のモードを申告していない
+//   2. mode-mismatch      … 送信側と本セッションで権限モード（permission posture）が異なる
+//   3. unregistered-sender… 送信元アドレスがローカルのセッション登録簿（registry）にない
+//   4. repo-setting       … リポジトリの設定ファイルが「受信メッセージを保留せよ」と指定している
+// 未知の理由ではキーが見つからず undefined になり、説明文は表示されない（下の explanation ? ... : null）。
 const CAUSE_EXPLANATIONS: Record<string, string> = {
   'no-mode-asserted':
     'This session bypasses permission checks, and the sender did not declare its own. Anything it asks for would run without a further prompt.',
@@ -58,6 +73,7 @@ const CAUSE_EXPLANATIONS: Record<string, string> = {
     'The sending session runs with a different permission posture than this one, so it may be asking this session to do something it could not do itself.',
   // Read on access so the explanation names the installed product.
   // 実際にインストールされている製品名を説明に入れるため、参照時に読み取る。
+  // 【補足】`get 'key'()` はゲッター（getter）。プロパティを読むたびに関数が実行される。
   get 'unregistered-sender'() {
     return `The sender's address does not match any registered session on this machine, so it may not be a ${BRAND_CLI_NAME} session at all.`;
   },
@@ -79,6 +95,8 @@ const CAUSE_EXPLANATIONS: Record<string, string> = {
 export const PeerInboundApprovalDialog: React.FC<
   PeerInboundApprovalDialogProps
 > = ({ request, onComplete }) => {
+  // 【補足】useCallback は関数を再レンダリングのたびに作り直さないためのフック（React hook）。
+  // Esc などでダイアログを閉じた場合（onClose）も「拒否」扱いにする。安全側に倒す設計。
   const handleDeny = useCallback(() => {
     onComplete({ choice: PeerInboundApprovalChoice.DENY });
   }, [onComplete]);
@@ -117,9 +135,13 @@ export const PeerInboundApprovalDialog: React.FC<
       claimedName: summary.claimedName,
     }),
   });
+  // 【補足】`...(cond && {...})` は条件付きスプレッド。claimedName があるときだけプロパティを足す書き方。
   const sender = joinPeerAttribution(attribution);
   const explanation = CAUSE_EXPLANATIONS[request.cause];
 
+  // 【補足】表示内容: 送信者（未検証である旨）→ 保留理由の説明 → 本文（行ごと）→
+  // 切り詰め・添付ファイル・他の保留件数の注意書き → 承認/拒否の選択肢。
+  // 添付ファイルは保留時点で既にセッションへコピー済みで、拒否すると削除される点を警告している。
   return (
     <BaseTabDialog
       title="Another session sent this one a message"

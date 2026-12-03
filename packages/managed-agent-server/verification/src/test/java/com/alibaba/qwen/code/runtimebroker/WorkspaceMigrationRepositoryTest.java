@@ -9,7 +9,18 @@ import java.time.Instant;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+// 【補足】このファイルの役割: ワークスペース移行（migration）時にリポジトリ層が提供する 2 つの機能を検証する。
+// 1. ストレージフェンス（storage fence）: 移行中のストレージに新しいバインディングが作られないよう塞ぐ仕組み。
+//    JdbcRuntimeBindingRepository.requestStorageFence() / isStorageFenced() / findByStorage()。
+// 2. 履歴検索（findHistorical）: スコープ（パス等）が変わった後でも、元のスコープで記録された Session を探せること。
+//    JdbcRuntimeSessionRepository.findHistorical()。
+// どちらも H2 インメモリ DB（MySQL 互換モード）上で実際の SQL を動かして確認する。
 class WorkspaceMigrationRepositoryTest {
+    // 【補足】フェンスは「そのテナントのそのストレージ」だけに効くことを確認する:
+    // - フェンス後、同じストレージへの findOrCreate は拒否されるが、既存バインディングは findByStorage で見える
+    // - Harness Session 自体はドレインされない（isHarnessDraining は false）= 他ストレージでの作業は続けられる
+    // - 別の操作 ID（"other"）による二重フェンスは拒否（移行操作は同時に 1 つだけ）
+    // - 別ストレージ・別テナントには影響しない
     @Test
     void fencesOnlyTheExactStorageWithoutClosingTheHarness() {
         var source = new org.h2.jdbcx.JdbcDataSource();
@@ -30,6 +41,11 @@ class WorkspaceMigrationRepositoryTest {
         assertTrue(repository.findByStorage("other-tenant", "storage", null, 50).isEmpty());
     }
 
+    // 【補足】findHistorical はスコープを知らずに (tenant, harness, runtimeId) で探す:
+    // - 元のスコープ（/old）がそのまま返る。別テナント・別 Harness の同名 ID は混ざらない
+    // - 新しいスコープ（/target）での findById は見つからない（スコープ一致が必要なため）
+    // - 同じ (tenant, harness, runtimeId) で /target 側にも行ができると、どちらか決められないので
+    //   runtime_session_ambiguous（409、リトライ不可）で拒否する。誤った Session を返すより安全側に倒す設計。
     @Test
     void historicalLookupKeepsOriginalScopeAndRejectsAmbiguity() {
         var source = new org.h2.jdbcx.JdbcDataSource();

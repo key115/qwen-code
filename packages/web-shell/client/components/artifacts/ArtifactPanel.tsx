@@ -1101,6 +1101,17 @@ export function ArtifactPanel({
   //    （ただし差分を持つ review、previewOnly の file、Web プレビューのスナップショット、
   //     非永続の定期実行タスクは actions 無しでも表示できるので除外）
   // 7. 以降 kind ごとの詳細コンポーネント。最後の else は scheduled_task。
+  // 【補足】JSX 内の主な分岐の補足（JSX 内にはコメントを置けないためここにまとめる）:
+  // - 空状態のサイドタスク項目: 既存サイドタスクが 0 件なら「新規作成」ボタン 1 つ、
+  //   1 件以上ならホバーで開くドロップダウン（開く/アーカイブ/アーカイブ済みの復元/新規）。
+  // - file タブ: 添付由来でまだバイト列が届いていなければ読み込み中表示。sourcePreview の Blob が
+  //   docx/Excel/PDF/テキストのいずれでもなければ SourceBlobPreview（画像 or ダウンロード）、
+  //   それ以外は WorkspaceFilePreview に委ねる。`activeWorkspaceActions!` の `!` は
+  //   「null/undefined ではない」と型チェッカーに伝える非 null アサーション（実行時チェックはしない）。
+  // - scheduled_task タブ: 親から届いたライブ状態のうち、このタスクに該当するものだけを
+  //   scheduledTaskRuntimeKey()（scope/source/id を連結したキー）や
+  //   JSON.stringify([workspaceId, id]) のキーで引き当てて ScheduledTaskDetail に渡す。
+  //   cron が '@wakeup' のものは一度きりの「起床（wakeup）」タスクとして区別される。
   return (
     <aside
       className={`${styles.panel} ${variant === 'drawer' ? styles.panelDrawer : ''} ${fullscreen ? styles.panelFullscreen : ''}`}
@@ -2458,6 +2469,12 @@ function ScheduledTaskDetail({
   onMutated?: () => void;
 }) {
   const { t } = useI18n();
+  // 【補足】主な state:
+  // - loadedTask: デーモンから読み直した最新の永続タスク（null なら未取得または現存しない）。
+  // - name / prompt / builder: 編集フォームの入力値（builder は cron 式を頻度・時刻などに分解したもの）。
+  // - busy: 有効切替・削除・停止の実行中、submitting: 編集保存の実行中（二重送信防止）。
+  // - stopConfirmed / durableDeletionConfirmed: このパネル内で停止・削除が成功したことを示し、
+  //   親のライブ状態が追いつく前でも「停止済み/削除済み」表示にするために使う。
   const [loadedTask, setLoadedTask] = useState<DaemonScheduledTask | null>(
     null,
   );
@@ -3125,6 +3142,16 @@ function ScheduledTaskDetail({
   const previewCron = buildCron(builder);
   const previewLabel = previewCron ? describeCron(previewCron, t) : null;
 
+  // 【補足】描画構成（JSX 内にはコメントを置けないためここに記す）:
+  // 1. 状態メッセージ: 読み込み中 / 読み込みエラー / 削除済み / 履歴スナップショット /
+  //    セッションスコープ時の状態（停止済み・一時停止中・実行中・スナップショット）。
+  // 2. 詳細フィールド: 名前・タスク ID・スケジュール（cron の説明文）・cron 式・単発/繰り返し・有効状態、
+  //    続いてプロンプト本文。
+  // 3. 操作ボタン: セッションスコープで停止可能なら「停止」のみ。それ以外は「編集」「有効/無効」「削除」
+  //    （canEdit が false、または busy 中は無効化）。
+  // 4. 削除確認ダイアログと編集ダイアログ（DialogShell）。編集フォームでは頻度（frequency）に応じて
+  //    時刻・曜日・分間隔・任意 cron 式の入力欄を切り替え、previewCron/previewLabel で結果を即時表示する。
+  //    頻度を hourly に変えたときは time を '00:00' にリセットしている（毎時は「分」だけが意味を持つため）。
   return (
     <div
       ref={detailRef}
@@ -3513,6 +3540,11 @@ function ReviewChanges({
   onDownloadError: (error: unknown) => void;
 }) {
   const { t } = useI18n();
+  // 【補足】UI 状態: isTreeOpen=ファイルツリー表示、isFileListOpen=一覧の折りたたみ、
+  // isReviewStacked=狭幅で縦積み表示中か、reviewListWidth=一覧の幅（px、ドラッグで変更）、
+  // expandedPath=差分を展開中のファイル（同時に 1 つだけ）、downloadingPaths=ダウンロード中のパス集合。
+  // reviewListWidthRef はドラッグ開始時に最新幅を読むための ref（コールバックを再生成しないため）。
+  // mountedRef はアンマウント後に非同期ダウンロードの結果で state を触らないためのフラグ。
   const [isTreeOpen, setIsTreeOpen] = useState(false);
   const [isFileListOpen, setIsFileListOpen] = useState(true);
   const [isReviewStacked, setIsReviewStacked] = useState(false);
@@ -3544,6 +3576,7 @@ function ReviewChanges({
     [changes, workspaceCwd],
   );
 
+  // 【補足】親で選択パスが変わったら（例: チャット上のファイル変更カードをクリック）、その差分を展開する。
   useEffect(() => {
     setExpandedPath(selectedPath);
   }, [selectedPath]);
@@ -3565,6 +3598,7 @@ function ReviewChanges({
     return () => observer.disconnect();
   }, [isFileListOpen]);
 
+  // 【補足】ドラッグ中にアンマウントされても、window のリスナーや body のスタイルが残らないよう後始末する。
   useEffect(() => () => reviewResizeCleanupRef.current?.(), []);
 
   // 【補足】区切り線のドラッグによる幅変更。手順:
@@ -3657,6 +3691,11 @@ function ReviewChanges({
     }
   };
 
+  // 【補足】描画構成: ツールバー（前ターンの合計 +/- 行数、ファイル数ボタン＝一覧の開閉、ツリー表示切替）→
+  // 一覧（各行: 拡張子ラベル・パス・プレビュー/ダウンロードボタン・+/- 行数、クリックで差分展開）→
+  // ツリー表示時のみ区切り線（縦積み時は出さない）とファイルツリー。
+  // 一覧幅は CSS カスタムプロパティ --review-list-width で CSS 側に渡している
+  // （`as CSSProperties` は独自プロパティ名を style 型に通すための型アサーション）。
   return (
     <div className={styles.review}>
       <div className={styles.reviewToolbar}>

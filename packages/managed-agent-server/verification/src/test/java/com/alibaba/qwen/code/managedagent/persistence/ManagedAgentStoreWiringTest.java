@@ -37,7 +37,15 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
+// 【補足】このファイルの役割: ManagedAgentStore（セッション・ターン・イベントを DB に保存する中心的なストア）の
+// Spring での組み立て（DI 配線）を検証するテスト。DB には接続せず、ApplicationContextRunner（Spring Boot の
+// 軽量なコンテキスト起動ヘルパー）と Mockito のモックで依存 Bean を用意する。確認する点:
+//   - 必須の協力オブジェクトが揃えば起動でき、@Transactional の AOP プロキシとして登録される
+//   - 必須の協力オブジェクトが欠けたら起動に失敗する（別のコンストラクタに黙って切り替わらない）
+//   - 循環参照を禁止（setAllowCircularReferences(false)）しても、@Lazy の逆参照で循環を解決できる
+//   - 依存フィールドはすべて final で、setter/フィールドインジェクションが無い（コンストラクタインジェクションのみ）
 class ManagedAgentStoreWiringTest {
+    // 【補足】テスト用コンテキストの組み立て。missing に名前を渡すと、その協力オブジェクトだけ登録しない。
     private ApplicationContextRunner runner(String missing) {
         ApplicationContextRunner runner = new ApplicationContextRunner()
                 .withInitializer(context -> ((DefaultListableBeanFactory) context.getBeanFactory())
@@ -65,6 +73,9 @@ class ManagedAgentStoreWiringTest {
         return runner;
     }
 
+    // 【補足】全部揃った状態で起動し、プロキシの中身（実体）の各フィールドにコンテキストの Bean が注入されていること、
+    // 任意の協力オブジェクト（lifecycle 等）は null のままでもよいこと、configRecords は遅延解決用のプロキシであることを確認する。
+    // 「standalone constructor」はテスト等で使う簡易コンストラクタで、Spring がそちらを選んでしまうと注入が抜けるため。
     @Test
     void optionalCollaboratorsCanBeAbsentWithoutSelectingTheStandaloneConstructor() {
         runner("").run(context -> {
@@ -87,6 +98,8 @@ class ManagedAgentStoreWiringTest {
         });
     }
 
+    // 【補足】必須の 4 つのうち 1 つを欠かすと、起動が "No qualifying bean of type <その型>" で失敗することを確認する。
+    // 欠けたまま起動できてしまうと、本番で機能が黙って無効になる。
     @ParameterizedTest
     @ValueSource(strings = {"worktreeFiles", "creationSkills", "extensionPackages", "modelConfigs"})
     void missingRequiredCollaboratorsStillFailSpringStartup(String missing) {
@@ -103,6 +116,9 @@ class ManagedAgentStoreWiringTest {
         });
     }
 
+    // 【補足】recordStore（拡張レコードストア）は ManagedAgentStore を逆参照する循環関係にある。@Lazy により
+    // 起動時点では生成されず（containsSingleton が false）、初めて使うときに生成され、その逆参照 sessions が
+    // 完成済みのトランザクションプロキシ（store）を指すことを確認する。生の実体を指すとトランザクションが効かない。
     @Test
     void lazyRecordStoreResolvesItsBackReferenceToTheCompletedTransactionProxy() {
         runner("").withUserConfiguration(RecordConfiguration.class).run(context -> {
@@ -119,6 +135,9 @@ class ManagedAgentStoreWiringTest {
         });
     }
 
+    // 【補足】リフレクションで構造を検査する: 依存フィールドがすべて final で @Autowired が付いていないこと、
+    // 旧来の setter 系メソッド（configureWorktreeFiles 等）が残っていないこと、@Autowired コンストラクタがちょうど 1 つであること。
+    // 生成後に依存が差し替えられる余地をなくし、注入漏れを起動時に必ず検出するための構造的な保証。
     @Test
     void dependencyReferencesAreFinalAndHaveNoPostConstructionInjection() throws Exception {
         var store = new ManagedAgentStore(new JdbcTemplate(mock(DataSource.class)), new ObjectMapper(),
@@ -141,6 +160,8 @@ class ManagedAgentStoreWiringTest {
                 .filter(constructor -> constructor.isAnnotationPresent(Autowired.class))).hasSize(1);
     }
 
+    // 【補足】StoreConfiguration: ManagedAgentStore を登録し、トランザクション管理（CGLIB によるクラスプロキシ）を有効にする。
+    // RecordConfiguration: 循環参照を @Lazy で解く recordStore Bean を追加する（lazy テストでのみ使用）。
     @Configuration(proxyBeanMethods = false)
     @EnableTransactionManagement(proxyTargetClass = true)
     @Import(ManagedAgentStore.class)

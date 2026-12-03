@@ -19,6 +19,17 @@ import type { StatusMessage } from '../ExtensionsManagerDialog.js';
 import type { PluginDetailAction } from './PluginDetailView.js';
 import { ExtensionActionsView } from './ExtensionActionsView.js';
 
+// 【補足】このファイルの役割:
+// インストール済み拡張の詳細画面で各操作（スコープ変更・有効/無効切替・更新・アンインストール）を
+// 実行する ExtensionActionsView.tsx の単体テスト。共通の検証観点は次のとおり:
+// - 操作が「確定（committed）したが警告あり」の場合は error ではなく warning を表示し、
+//   画面を再読み込み（onReload）する
+// - 操作そのものが失敗した場合は error を表示し、後続の設定保存や再読み込みを行わない
+// 子コンポーネント（PluginDetailView・RadioButtonSelect・UninstallConfirmStep）は
+// null を返すモックに置き換え、渡された props のコールバック（onAction / onSelect / onConfirm）を
+// mock.calls から取り出して直接呼ぶことでユーザー操作を再現している。
+
+// 【補足】vi.mock のファクトリーから参照するため vi.hoisted でモックを作成する。
 const mockPluginDetailView = vi.hoisted(() => vi.fn((_props: unknown) => null));
 const mockRadioButtonSelect = vi.hoisted(() =>
   vi.fn((_props: unknown) => null),
@@ -43,6 +54,8 @@ vi.mock('../steps/UninstallConfirmStep.js', () => ({
   UninstallConfirmStep: mockUninstallConfirmStep,
 }));
 
+// 【補足】モックされた子コンポーネントの props から、テストで呼びたいコールバックだけを
+// 型付けして取り出すための最小限のインターフェース。
 interface DetailProps {
   onAction: (action: PluginDetailAction) => void;
 }
@@ -71,6 +84,9 @@ const extension = {
   contextFiles: [],
 } as unknown as Extension;
 
+// 【補足】ExtensionManager のモック。既定ではすべての変更系操作が警告なし（warnings: []）で
+// 成功する。各テストで mockResolvedValueOnce / mockRejectedValueOnce を使い、
+// 1 回だけ警告付き成功や失敗を返すよう上書きする。
 function createManager() {
   return {
     isFavorite: vi.fn(() => false),
@@ -87,6 +103,7 @@ function createManager() {
   };
 }
 
+// 【補足】ExtensionActionsView を描画し、検証用に onReload / onExit のモックを返すヘルパー。
 function renderView(
   manager: ReturnType<typeof createManager>,
   onStatus: (status: StatusMessage | null) => void,
@@ -109,6 +126,8 @@ function renderView(
   return { onReload, onExit };
 }
 
+// 【補足】詳細画面で「change-scope」操作を実行してスコープ選択画面を開き、
+// そこで描画された RadioButtonSelect の props（onSelect を含む）を返す。
 async function openScopeSelect(): Promise<SelectProps> {
   const detail = mockPluginDetailView.mock.calls.at(-1)?.[0] as
     | DetailProps
@@ -124,6 +143,10 @@ describe('ExtensionActionsView', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】スコープを project に変更すると、まず setExtensionActivationScope() で
+  // 有効化範囲（ワークスペース単位）を一括（アトミック）に変更し、その後で表示用の
+  // スコープ設定 setExtensionScope('demo', 'project') を保存すること。
+  // 変更が警告付きで確定した場合は warning を表示して onReload することも確認する。
   it('commits a scope change atomically and surfaces committed warnings', async () => {
     const manager = createManager();
     manager.setExtensionActivationScope.mockResolvedValueOnce({
@@ -153,6 +176,9 @@ describe('ExtensionActionsView', () => {
     });
   });
 
+  // 【補足】有効化範囲の変更自体が失敗（reject）した場合は error を表示し、
+  // スコープ設定の保存も再読み込みも行わないこと。保存してしまうと、実際の有効化状態と
+  // 画面上のスコープ表示が食い違ってしまう。
   it('does not update scope preferences when the atomic mutation fails', async () => {
     const manager = createManager();
     manager.setExtensionActivationScope.mockRejectedValueOnce(
@@ -176,6 +202,8 @@ describe('ExtensionActionsView', () => {
     expect(onReload).not.toHaveBeenCalled();
   });
 
+  // 【補足】有効化範囲の変更は成功（確定）したが、その後のスコープ設定の保存だけが失敗した場合、
+  // 変更は既に反映済みなので warning を出しつつ再読み込みすること。
   it('reloads committed scope changes when saving the preference fails', async () => {
     const manager = createManager();
     manager.setExtensionActivationScope.mockResolvedValueOnce({});
@@ -197,6 +225,8 @@ describe('ExtensionActionsView', () => {
     });
   });
 
+  // 【補足】有効な拡張に 'toggle' 操作を行うと、現在のスコープ（User）で disableExtension が呼ばれ、
+  // 返された警告が warning として表示され、画面が再読み込みされること。
   it('surfaces committed activation warnings and reloads the view', async () => {
     const manager = createManager();
     manager.disableExtension.mockResolvedValueOnce({
@@ -225,6 +255,9 @@ describe('ExtensionActionsView', () => {
     });
   });
 
+  // 【補足】更新（'update'）が警告付きで成功した場合は、警告コード（例:
+  // extension_settings_legacy_sync_failed = 旧形式設定の同期失敗）とエラー内容を含む
+  // 更新専用の文言で warning を表示し、再読み込みすること。
   it('surfaces update warnings distinctly and reloads the view', async () => {
     const manager = createManager();
     manager.updateExtension.mockResolvedValueOnce({
@@ -252,6 +285,11 @@ describe('ExtensionActionsView', () => {
     });
   });
 
+  // 【補足】'uninstall' → 確認画面で onConfirm、の流れでアンインストールし、
+  // 警告付き成功なら warning を表示したうえで、再読み込み（onReload）と
+  // 詳細画面からの退出（onExit）を両方行うこと。拡張はもう存在しないので詳細画面に留まれない。
+  // uninstallExtension の第 2 引数 false は isUpdate（更新に伴う一時的なアンインストールか）で、
+  // ここでは通常のアンインストールなので false。
   it('surfaces committed uninstall warnings and reloads before exiting', async () => {
     const manager = createManager();
     manager.uninstallExtension.mockResolvedValueOnce({

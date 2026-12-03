@@ -20,12 +20,20 @@ import { useUIState } from '../../contexts/UIStateContext.js';
 import { useOverflowActions } from '../../contexts/OverflowContext.js';
 import { figures } from '../../utils/figures.js';
 
+// 【補足】このファイルの役割: エージェントチーム機能で、同じプロセス内の「チームメイト」エージェントから
+// メールボックス経由で届いたメッセージを会話履歴に表示する（別セッションからのメッセージは PeerMessage.tsx が担当）。
+// 呼び出し元: hooks/useLocalTuiSessionOrchestrator.ts と AppContainer.tsx の buildTeammateMessageHistoryItem()。
+// メッセージ本文が JSON のプロトコルメッセージの場合は特別扱いする:
+// - idle_notification: チームメイトが作業を終えて待機状態になった通知 → 「Teammate @名前 finished/failed」の 1 行
+// - shutdown_approved / teammate_terminated: 内部の制御用 → 表示しない
+
 interface IdleNotification {
   type: 'idle_notification';
   idleReason?: 'available' | 'interrupted' | 'failed';
   failureReason?: string;
 }
 
+// 【補足】本文が JSON として解析でき、type が内部制御用のものなら true。JSON でなければ普通のメッセージとして false。
 function isHiddenProtocolMessage(value: string): boolean {
   try {
     const parsed = JSON.parse(value) as { type?: unknown };
@@ -38,6 +46,8 @@ function isHiddenProtocolMessage(value: string): boolean {
   }
 }
 
+// 【補足】本文を idle_notification として解析する。外部から来る値なので、`as` による型の主張（キャスト）だけに頼らず、
+// 各フィールドが想定した値・型かを実行時にも検査し、合わなければ null にする（TypeScript の型は実行時には消えるため）。
 function parseIdleNotification(value: string): IdleNotification | null {
   try {
     const parsed = JSON.parse(value) as Partial<IdleNotification>;
@@ -62,6 +72,7 @@ function parseIdleNotification(value: string): IdleNotification | null {
   }
 }
 
+// 【補足】文字列が定義済みのエージェント色のいずれかなら AgentColor 型として返し、そうでなければ undefined。
 function toAgentColor(value: string | undefined): AgentColor | undefined {
   return AGENT_COLORS.find((color) => color === value);
 }
@@ -87,6 +98,10 @@ export const TeammateMessage: FC<TeammateMessageProps> = ({
     ? isHiddenProtocolMessage(message.text)
     : false;
 
+  // 【補足】通常メッセージは、高さ制限モード（constrainHeight）で本文を隠して要約だけ出すことがあるため、
+  // 「この項目には省略された内容がある」とオーバーフロー管理（OverflowContext）に登録する。
+  // これにより画面下部に「展開するには…」のようなヒントが出る【推測】。アンマウント時に登録を外す。
+  // useId() はコンポーネントごとに一意な ID を生成する React のフック。
   useEffect(() => {
     if (!message || idle || hiddenProtocol || !overflowActions) return;
     overflowActions.addOverflowingId(overflowId);
@@ -128,6 +143,7 @@ export const TeammateMessage: FC<TeammateMessageProps> = ({
     );
   }
 
+  // 【補足】通常メッセージ: 見出し行に送信者を表示し、高さ制限中は要約だけ、そうでなければ本文全体を字下げして表示する。
   return (
     <Box flexDirection="column">
       <Text>
@@ -148,6 +164,7 @@ export const TeammateMessage: FC<TeammateMessageProps> = ({
   );
 };
 
+// 【補足】チームメイトのメッセージを custom_content の履歴項目にする。解析できない、または内部制御用なら null（履歴に追加しない）。
 export function buildTeammateMessageHistoryItem(
   value: string,
   summary?: string,

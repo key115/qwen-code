@@ -11,6 +11,14 @@ import { promisify } from 'node:util';
 import type { ShellCompletionProvider, CompletionResult } from './types.js';
 import { escapeShellPath } from '../useShellCompletion.js';
 
+// 【補足】このファイルの役割: シェルモードで `git ` と入力したときの引数補完プロバイダー。
+// - 第 1 引数: よく使うサブコマンド一覧（GIT_SUBCOMMANDS）から前方一致で候補を出す。
+// - 第 2 引数: checkout / switch / merge / branch のときは、実際に `git branch` を実行してローカルブランチ名を候補にする。
+// - それ以外は exclusive: false を返し、汎用のファイル名補完に任せる。
+// - ./index.ts の providers 配列に登録され、useShellCompletion.ts から使われる。
+
+// 【補足】promisify() はコールバック形式の execFile を Promise を返す関数に変換する（await で使えるようにする）。
+// execFile はシェルを経由せずにコマンドを直接起動するので、引数がシェルに解釈される心配がない。
 const execFileAsync = promisify(execFile);
 
 const GIT_SUBCOMMANDS = [
@@ -63,6 +71,10 @@ export const gitProvider: ShellCompletionProvider = {
       ) {
         const partial = tokens[2] || '';
         try {
+          // 【補足】internalGitArgs() / internalGitEnv() は core の utils/gitCommandPolicy.ts が提供する、内部用 git 実行の
+          // 共通オプション（git フックを無効化し、危険な ext プロトコルを禁止する -c 設定や、バックグラウンドの
+          // インデックス更新を避ける環境変数）。リポジトリ側のフックが補完のたびに走らないようにする。signal を渡すと、入力が変わって補完が
+          // 不要になったときに子プロセスを中止できる。--format=%(refname:short) でブランチ名だけを 1 行ずつ出力させる。
           const { stdout } = await execFileAsync(
             'git',
             [...internalGitArgs(), 'branch', '--format=%(refname:short)'],
@@ -79,6 +91,7 @@ export const gitProvider: ShellCompletionProvider = {
               .filter((b) => b.startsWith(partial))
               .map((b) => ({
                 label: b,
+                // 【補足】ブランチ名に空白などが含まれてもシェルで正しく扱えるよう、挿入値はエスケープする。
                 value: escapeShellPath(b),
                 description: 'branch',
               })),

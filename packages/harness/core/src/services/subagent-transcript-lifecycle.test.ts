@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サブエージェントのトランスクリプト記録（createSubagentTranscriptRecorder）の
+// ライフサイクルを、本物の TranscriptStore と一時ディレクトリの実ファイルを使って検証する結合寄りのテスト。
+// 確認したいこと: 書き込みに失敗した writer（ファイルへの追記チャネル）がストアに残り続けると、
+// 権限が回復した後の新しいタスクまで失敗し続けてしまう。失敗した writer は捨てられ、次回は新しく作り直されること。
 import { getSessionTranscriptPath } from './transcript-paths.js';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -21,6 +25,8 @@ import { TranscriptStore } from './transcript/store.js';
 import { createSubagentTranscriptRecorder } from './subagent-transcript.js';
 import { setConfigHomeDirOverride } from '../utils/paths.js';
 
+// 【補足】テストで作った一時ディレクトリの一覧。afterEach でまとめて削除し、設定ホームの上書きも解除する。
+// splice(0) は配列を空にしつつ取り出した要素を返す（削除対象の一覧を取りつつリセットする）。
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -39,6 +45,12 @@ function errnoError(code: string): NodeJS.ErrnoException {
 }
 
 describe('subagent transcript recorder lifecycle', () => {
+  // 【補足】手順:
+  // 1. appendFile を差し替えたファイルシステムを用意し、accessDenied が true の間は EACCES を投げるようにする。
+  // 2. 1 つ目のレコーダーで書き込み → 失敗しても例外にならず null、close も成功、onUnavailable が 1 回呼ばれる。
+  // 3. accessDenied を false に戻し（権限回復）、同じエージェントで 2 つ目のレコーダーを作る。
+  // 4. 今度は書き込みが成功し、メッセージ UUID が返る＝失敗した古い writer を再利用していないことの確認。
+  // flushIntervalMs: 0 は、書き込みをまとめて遅延させずすぐにファイルへ反映させる設定。
   it('evicts a failed writer and creates a fresh channel after access is restored', async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), 'subagent-transcript-lifecycle-'),

@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: transcript（会話履歴 JSONL）に永続化された worktree の所有権を
+// 「確定（settle）」させる処理の単体テスト。対象は次の 3 つ:
+//   - releasePersistedWorktreeOwnerHandoff: 保存された引き継ぎマーカー（pendingOwnerReleasePath）が指す
+//     前の worktree の所有権を解放する
+//   - releasePersistedWorktreeSessionOwnership: セッションが現在所有している worktree の所有権を解放する
+//   この 2 つは packages/harness/cli/src/utils/sessionTranscriptDeletion.ts から、セッション履歴を
+//   削除する前に呼ばれる（履歴を消すと所有権を解放する手がかりが失われるため）。
+//   - worktreeSessionService.restore: セッション再開時に未完了の引き継ぎを完了させる
+// 安全性の観点で、引き継ぎ先が「現在の worktree 自身」や「別の git リポジトリの worktree」を指す
+// 不正な（改ざん・破損した）記録を拒否することも検証する。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -60,6 +70,8 @@ vi.mock('../utils/gitUtils.js', () => ({
   resolveGitRepositoryLayout: vi.fn(),
 }));
 
+// 【補足】transcript に保存される worktree 状態（TranscriptWorktreeSession）を作るヘルパー。
+// overrides で一部の項目だけ上書きできる（Partial<T> は「T の全プロパティを省略可能にした型」）。
 function makeTranscriptState(
   worktreePath: string,
   originalCwd: string,
@@ -84,6 +96,9 @@ describe('WorktreeSessionService ownership settlement', () => {
   let worktreePath: string;
   let processCwd: string;
 
+  // 【補足】enter/leave のテストと同様の準備。resolveGitRepositoryLayout は、worktree 配下のパスなら
+  // worktree のルートを、それ以外の未知のパスなら cwd 自身を worktreeRoot として返し、
+  // commonDir はすべて同じリポジトリ（repo/.git）とする（＝既定では同一リポジトリ扱い）。
   beforeEach(async () => {
     vi.clearAllMocks();
     processCwd = process.cwd();
@@ -133,6 +148,7 @@ describe('WorktreeSessionService ownership settlement', () => {
     await fs.rm(temporaryRoot, { recursive: true, force: true });
   });
 
+  // 【補足】履歴削除前に、検証済みの引き継ぎマーカーが指す前の worktree の所有権を解放すること。
   it('releases a validated persisted handoff before its transcript can be deleted', async () => {
     const previousWorktreePath = path.join(
       temporaryRoot,
@@ -161,6 +177,9 @@ describe('WorktreeSessionService ownership settlement', () => {
     );
   });
 
+  // 【補足】履歴削除前に、現在所有している worktree の所有権を解放すること。
+  // 解放しないと、所有者ファイルに存在しないセッション ID が残り、他のセッションがその worktree を
+  // 削除・再利用できなくなる。
   it('releases the current durable owner before its transcript can be deleted', async () => {
     const currentWorktreePath = path.dirname(path.dirname(worktreePath));
 
@@ -181,6 +200,9 @@ describe('WorktreeSessionService ownership settlement', () => {
     );
   });
 
+  // 【補足】未解決の引き継ぎ（前の worktree の解放）が失敗したら、現在の worktree の所有権は解放せず
+  // エラーにする（解放呼び出しは前の worktree への 1 回だけ）。順序を守らないと、前の worktree の
+  // 解放を再試行する手がかりが失われる。
   it('keeps the current owner when a pending handoff cannot be settled', async () => {
     const currentWorktreePath = path.dirname(path.dirname(worktreePath));
     const previousWorktreePath = path.join(temporaryRoot, 'previous-worktree');
@@ -212,6 +234,7 @@ describe('WorktreeSessionService ownership settlement', () => {
     );
   });
 
+  // 【補足】引き継ぎマーカーが現在の worktree 自身を指している不正な記録は拒否する。
   it('rejects a deletion handoff that targets its current worktree', async () => {
     const currentWorktreePath = path.dirname(path.dirname(worktreePath));
 
@@ -227,6 +250,8 @@ describe('WorktreeSessionService ownership settlement', () => {
     expect(releaseWorktreeOwnershipForHandoff).not.toHaveBeenCalled();
   });
 
+  // 【補足】フック方式の worktree からの引き継ぎでも、前の worktree が同じ git リポジトリ（commonDir が一致）に
+  // 属することを要求する。別リポジトリ（other-repo）の worktree の所有権を誤って解放しないため。
   it('requires same-repository identity for a handoff from a hook worktree', async () => {
     const currentWorktreePath = path.dirname(path.dirname(worktreePath));
     const previousWorktreePath = path.join(
@@ -271,6 +296,9 @@ describe('WorktreeSessionService ownership settlement', () => {
     expect(releaseWorktreeOwnershipForHandoff).not.toHaveBeenCalled();
   });
 
+  // 【補足】セッション再開（restore）時に、保存されていた引き継ぎを完了させる。解放結果が
+  // 'released'（今解放した）でも 'already-released'（既に解放済み）でも成功とみなし、
+  // マーカーを外した状態を設定と transcript に反映する。
   it.each(['released', 'already-released'] as const)(
     'completes a persisted owner handoff during resume when the previous owner is %s',
     async (handoffOutcome) => {
@@ -320,6 +348,8 @@ describe('WorktreeSessionService ownership settlement', () => {
     },
   );
 
+  // 【補足】以下 2 つは restore 時の不正マーカー（現在の worktree 自身 / 別リポジトリの worktree を指す）。
+  // 例外ではなく status: 'failed' を返し、worktree に入らず、解放も記録もしないこと。
   it('rejects a persisted handoff that points back to the current worktree', async () => {
     const { config, state } = createRuntimeConfig(originalCwd);
     const record = vi.fn().mockResolvedValue(undefined);

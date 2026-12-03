@@ -11,6 +11,16 @@ import type { Config } from '../config/config.js';
 import { activateSelectedSkills } from './selectedSkillActivation.js';
 import { businessInfoContext } from '../utils/sessionIdContext.js';
 
+// 【補足】このファイルの役割: selectedSkillActivation.ts の activateSelectedSkills() の単体テスト。
+// この関数は、ユーザーがプロンプト入力と一緒に UI などで「選択したスキル」（selected_skills）を
+// まとめて起動する処理で、input/processor.ts から呼ばれる。各スキルは inlineSkillActivation.ts の
+// activateInlineSkill()（スラッシュコマンドやモデルの Skill ツールと同じ実装）で起動され、
+// SkillCallLifecycle（skillCallLifecycle.ts）で Pre/PostToolUse フックの発火も行う。
+// 主な仕様: 全選択を先に検証 → 順番に起動 → 1 件目の失敗はターン全体を失敗させるが、
+// 2 件目以降の失敗はエラーメッセージを残して残りを続行する。
+
+// 【補足】テスト用スキル定義を作るヘルパー。本文に $ARGUMENTS を含めておき、
+// 引数が本文に正しく埋め込まれたかを検証できるようにしている。
 function skill(
   name: string,
   overrides: Partial<SkillDefinition> = {},
@@ -25,6 +35,11 @@ function skill(
   } as SkillDefinition;
 }
 
+// 【補足】Config と SkillManager の偽オブジェクトを作る。
+//   - getSkill は大文字小文字を無視して検索（本物の SkillManager と同じ挙動に合わせる）
+//   - activateSkill / recordUsage はモック関数で、呼び出し順や引数を検証に使う
+//   - renderedBodies は前回描画した本文のキャッシュ（重複排除の判定に使われる）
+// getHookSystem や getConversationMessages は必要なテストで Object.assign により後から追加する。
 function setup(skills: SkillDefinition[]) {
   const renderedBodies = new Map<string, string>();
   const activateSkill = vi.fn((name: string, body: string) => {
@@ -51,6 +66,9 @@ function setup(skills: SkillDefinition[]) {
 }
 
 describe('activateSelectedSkills', () => {
+  // 【補足】選択スキルでも本文の重複排除が効くことを検証する。
+  // 1 回目の本文メッセージ（messages[1]、isMeta=true）が会話履歴にあれば 2 回目は 'instructions unchanged' に、
+  // 履歴に無ければ全文（'Review carefully.'）を再送する。
   it.each([false, true])(
     'deduplicates selected skill instructions (body in context=%s)',
     async (hasBody) => {
@@ -68,6 +86,11 @@ describe('activateSelectedSkills', () => {
       );
     },
   );
+  // 【補足】複数スキルを選択したとき、スキルごとに Pre → Post の順でフックイベントが発火し、
+  // Post 側のコンテキストに skill_name / activation_source='selected_skills' / skill_activated が入ることを検証する。
+  // また businessInfoContext（AsyncLocalStorage = 非同期処理をまたいで値を引き回す仕組み、
+  // Java の ThreadLocal に近い）に設定した businessId が、各スキルの帰属情報（attribution）に引き継がれることも確認する。
+  // args[7] / args[9] / args[11] は fire*Event の引数位置（コンテキストや帰属情報が入る位置）に依存した参照。
   it('runtime hook businessId: reports each selected skill with its construction attribution', async () => {
     const { config } = setup([skill('review'), skill('explain')]);
     const events: Array<{ event: string; context: unknown }> = [];
@@ -113,6 +136,12 @@ describe('activateSelectedSkills', () => {
       skill_activated: true,
     });
   });
+  // 【補足】ユーザーが選んだスキルは、disable-model-invocation（モデルからの起動禁止）が付いていても起動できる
+  // （ユーザー自身の明示的な選択なので、モデル向けの制限だけを迂回する）ことを検証する。併せて:
+  //   - allowedTools はスキル間で和集合（重複除去、順序維持）になる
+  //   - メッセージはスキルごとに 2 件: [メタデータ（/review など、isMeta でない）, 本文（isMeta=true）]
+  //   - 引数 '--strict' は本文側にだけ展開され、メタデータ側には本文が混ざらない
+  //   - activateSkill は選択順に 'main' エージェントとして呼ばれる
   it('activates multiple user-selected skills in order and bypasses only the model gate', async () => {
     const first = skill('review', {
       disableModelInvocation: true,
@@ -166,6 +195,8 @@ describe('activateSelectedSkills', () => {
     );
   });
 
+  // 【補足】1 件でも存在しないスキルが含まれていれば、どのスキルも起動せずに全体をエラーにすることを検証する。
+  // 途中まで起動してから失敗すると、状態が中途半端に残るため。
   it('validates every selection before activating any skill', async () => {
     const { config, activateSkill } = setup([skill('review')]);
 
@@ -178,6 +209,10 @@ describe('activateSelectedSkills', () => {
     expect(activateSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】1 件目のスキルの本文展開が失敗した場合:
+  //   - 失敗フック（firePostToolUseFailureEvent）に businessId と success:false 付きの帰属情報が渡る
+  //   - 1 件目の失敗はターン全体を失敗させ（例外を再送出）、2 件目の準備（getBody）は行われない
+  //   - どのスキルも起動済み（activateSkill）にならない
   it('runtime hook businessId: preserves selected Skill failure attribution', async () => {
     const preparationOrder: string[] = [];
     const firstBody = vi.fn(async () => {
@@ -214,6 +249,9 @@ describe('activateSelectedSkills', () => {
     expect(activateSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】2 件目以降（積み重ね = stacked）のスキルが失敗した場合は、system メッセージ（level: 'error'）で
+  // 失敗を報告し、残り（third）の起動は続ける。失敗したスキルの allowedTools / model は結果に反映されない。
+  // メッセージ数 5 = first の 2 件 + エラー 1 件 + third の 2 件。
   it('reports a later failure and continues activating remaining Skills', async () => {
     const secondBody = vi.fn(async () => {
       throw new Error('second body failed');
@@ -269,6 +307,8 @@ describe('activateSelectedSkills', () => {
     ]);
   });
 
+  // 【補足】複数スキルが model / effort（推論の手間の度合い）を指定している場合、
+  // 最後に成功したスキルの値で上書きされる（後勝ち）ことを検証する。
   it('uses the last successful Skill model and effort overrides', async () => {
     const { config, activateSkill } = setup([
       skill('review', { effort: 'low', model: 'model-a' }),
@@ -285,6 +325,10 @@ describe('activateSelectedSkills', () => {
     expect(activateSkill).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】入力検証の 2 ケース:
+  //   - 大文字小文字だけが違う同名スキルの重複選択は拒否（'appears more than once'）
+  //   - context: 'fork'（別エージェントで実行するスキル）は他のプロンプト入力と組み合わせられないので拒否し、
+  //     スラッシュコマンドとして実行するよう案内する
   it('rejects duplicate and fork-scoped selections', async () => {
     const { config } = setup([skill('review'), skill('forked', { context: 'fork' })]);
 

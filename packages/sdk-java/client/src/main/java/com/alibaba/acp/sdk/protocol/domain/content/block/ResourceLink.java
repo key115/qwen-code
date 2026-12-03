@@ -2,6 +2,9 @@ package com.alibaba.acp.sdk.protocol.domain.content.block;
 
 import com.alibaba.fastjson2.annotation.JSONType;
 
+// 【補足】このファイルの役割: 外部リソース（ファイルなど）への「リンク」を表す ContentBlock（"type":"resource_link"）。
+// 内容そのものは含まず、uri・名前・サイズなどのメタ情報だけを渡す。
+// 内容を埋め込んで渡す場合は embedded/EmbeddedResource（"type":"resource"）を使う。
 @JSONType(typeKey = "type", typeName = "resource_link")
 public class ResourceLink extends ContentBlock {
     private String name;

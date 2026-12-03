@@ -38,6 +38,17 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+// 【補足】このファイルの役割: macOS アプリを AppleScript（Apple Events）経由で操作する経路をまとめたもの。
+// - 主な呼び出し元:
+//   - src/tools/set_value.rs: Finder のファイル名セルへの値設定を finder_rename() に置き換える。
+//   - src/tools/menu_equivalent.rs: 「保存」メニュー相当の操作を save_document() で行う。
+//   - src/document_edit.rs: 文書の未保存状態を document_modified() で確認する。
+// - 実際の送信は `/usr/bin/osascript` を子プロセスとして起動し、標準入力にスクリプトを流し込む方式。
+// - ユーザーが使っている最前面アプリを奪わずに操作できるのが利点だが、macOS の
+//   「オートメーション」許可（アプリごとの同意）が必要になる。
+// - 失敗は ScriptRefusal（機械判定用の code ＋ 人間向けの reason）で返し、
+//   エージェント（LLM）が次の行動を判断できるようにしている。
+
 /// Whether this process may send Apple Events to an app.
 ///
 /// このプロセスがアプリに Apple Events を送ることを許可されているかどうか。
@@ -58,9 +69,13 @@ pub enum AutomationPermission {
     ///
     /// 対象アプリが起動していない。
     NotRunning,
+    // 【補足】上記以外の OSStatus。数値をそのまま保持する（Rust の enum はこのように値を持てる。
+    // Java の enum よりも代数的データ型に近い）。
     Unknown(i32),
 }
 
+// 【補足】Apple Event の記述子（AEDesc）の C 構造体と同じ配置。`#[repr(C)]` で C 互換のメモリ配置にし、
+// CoreServices フレームワークの C 関数（下の extern "C" ブロック）に直接渡せるようにする。
 #[repr(C)]
 struct AeDesc {
     descriptor_type: u32,
@@ -84,9 +99,14 @@ extern "C" {
     ) -> i32;
 }
 
+// 【補足】Apple の「4 文字コード」（FourCC）。"bund" の 4 バイトをビッグエンディアンの u32 に詰めた値。
+// TYPE_WILDCARD（"****"）は「どのイベントクラス・ID でも」を意味する。
 const TYPE_APPLICATION_BUNDLE_ID: u32 = u32::from_be_bytes(*b"bund");
 const TYPE_WILDCARD: u32 = u32::from_be_bytes(*b"****");
 
+// 【補足】AEDeterminePermissionToAutomateTarget の戻り値を enum に変換する。
+// 0=許可、-1743=errAEEventNotPermitted（拒否）、-1744=errAEEventWouldRequireUserConsent（未確認）、
+// -600=procNotFound（対象アプリが起動していない）。
 fn permission_from_status(status: i32) -> AutomationPermission {
     match status {
         0 => AutomationPermission::Granted,
@@ -100,6 +120,10 @@ fn permission_from_status(status: i32) -> AutomationPermission {
 /// Read this process's Automation permission for `bundle_id` without asking.
 ///
 /// `bundle_id` に対するこのプロセスのオートメーション許可を、プロンプトを出さずに読む。
+///
+/// 【補足】手順: 1) バンドル ID から対象アプリの AEDesc を作る → 2) 最後の引数 0
+/// （ask_user_if_needed=false）で許可状態を問い合わせる → 3) AEDesc を解放する。
+/// 解放（AEDisposeDesc）は Rust の自動解放の対象外なので、手動で呼ぶ必要がある。
 pub fn automation_permission(bundle_id: &str) -> AutomationPermission {
     let mut desc = AeDesc {
         descriptor_type: 0,
@@ -128,6 +152,8 @@ pub fn automation_permission(bundle_id: &str) -> AutomationPermission {
 /// 実行しなかった経路を、呼び出し元が対応を判断できる言葉で示す。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRefusal {
+    // 【補足】`code` は "automation_denied"、"automation_timeout"、"name_taken" など機械判定用の短い識別子。
+    // `&'static str` はプログラム全体の寿命を持つ文字列リテラルへの参照。
     pub code: &'static str,
     pub reason: String,
 }
@@ -139,6 +165,13 @@ pub struct ScriptRefusal {
 /// `osascript` で `script` を実行し、`on run argv` ハンドラーに `args` を渡す。
 /// 引数がスクリプトのソースに埋め込まれることはないため、ファイル名から
 /// AppleScript が挿入されることはない。スクリプトの結果をテキストで返す。
+///
+/// 【補足】処理の流れ:
+/// 1. `osascript - arg1 arg2 ...` を起動する（`-` は「スクリプトを標準入力から読む」の意味）。
+/// 2. スクリプト本文を標準入力に書き込み、`take()` で stdin を取り出してドロップ＝閉じる（EOF を伝える）。
+/// 3. 25ms 間隔で終了を確認し、`timeout` を過ぎたらプロセスを kill して automation_timeout を返す。
+///    初回の同意ダイアログでユーザーの応答待ちになると osascript が戻らないため、この上限が必要。
+/// 4. 正常終了なら標準出力を、失敗なら標準エラーを script_error_refusal() で分類して返す。
 pub fn run_script(script: &str, args: &[&str], timeout: Duration) -> Result<String, ScriptRefusal> {
     let mut child = Command::new("/usr/bin/osascript")
         .arg("-")
@@ -241,6 +274,8 @@ fn ensure_permitted(bundle_id: &str, app_name: &str) -> Result<(), ScriptRefusal
 
 const FINDER_BUNDLE_ID: &str = "com.apple.finder";
 
+// 【補足】Finder に改名させる AppleScript。argv[1]=対象の POSIX パス、argv[2]=新しい名前。
+// `r#"..."#` は Rust の生文字列リテラルで、中の `"` やバックスラッシュをエスケープせずに書ける。
 const FINDER_RENAME_SCRIPT: &str = r#"on run argv
 	set theItem to (POSIX file (item 1 of argv)) as alias
 	tell application id "com.apple.finder"
@@ -265,6 +300,14 @@ pub fn valid_file_name(name: &str) -> bool {
 ///
 /// Finder で `path` のファイルまたはフォルダーを `new_name` に改名し、その
 /// フォルダーを読み直す。新しいパスが存在し、古い名前がなくなったら新しいパスを返す。
+///
+/// 【補足】処理の流れ:
+/// 1. 新しい名前が単独のファイル名か検証する（"a/b" のようなパスは invalid_file_name）。
+/// 2. 現在と同じ名前ならイベントを送らず成功扱い。
+/// 3. 大文字小文字だけの違いでなく、同名の項目が既にあれば name_taken で拒否（上書き事故を防ぐ）。
+/// 4. オートメーション許可を確認し、Finder にスクリプトを送る（最大 30 秒）。
+/// 5. 最大 2 秒間、親フォルダを読み直して「新しい名前がある・古い名前がない」ことを確認する。
+///    確認できなければ rename_unconfirmed を返す（Finder が受け付けただけでは成功とみなさない）。
 pub fn finder_rename(path: &Path, new_name: &str) -> Result<std::path::PathBuf, ScriptRefusal> {
     if !valid_file_name(new_name) {
         return Err(ScriptRefusal {
@@ -325,6 +368,8 @@ pub fn finder_rename(path: &Path, new_name: &str) -> Result<std::path::PathBuf, 
     }
 }
 
+// 【補足】フォルダの実際の一覧に `name` と完全一致（大文字小文字も区別）する項目があるか。
+// `Path::exists` は大文字小文字を区別しないボリュームで旧名でも true になり得るため、一覧で確認する。
 fn folder_lists(folder: &Path, name: &str) -> bool {
     std::fs::read_dir(folder).is_ok_and(|entries| {
         entries
@@ -416,6 +461,10 @@ const EXCEL_DOCUMENT_SCRIPT: &str = r#"on run argv
 end run
 "#;
 
+// 【補足】アプリに応じて文書スクリプトを選んで実行する。Excel だけは専用スクリプト
+// （ファイル名でブックを探し、フルパスを照合してから保存/読み取り）を使い、
+// それ以外は Standard Suite 準拠の汎用スクリプト（save=true なら保存、false なら変更フラグの読み取り）を使う。
+// 戻り値は "true"/"false"（未保存の変更があるか）または "no-document"。
 fn run_document_script(
     bundle_id: &str,
     path: &Path,
@@ -480,6 +529,14 @@ pub struct SavedDocument {
     pub file_written: bool,
 }
 
+/// 【補足】アプリ `bundle_id` で開いている `path` の文書を、アプリをアクティブにせず保存する。
+/// menu_equivalent.rs が「保存」ショートカット相当の操作で呼ぶ。手順:
+/// 1. オートメーション許可を確認する。
+/// 2. 保存前のファイル更新時刻を記録し、保存スクリプトを実行する。
+/// 3. 応答が "false"（未保存の変更なし）なら成功。"true" は保存後も変更が残っている（save_unconfirmed）、
+///    "no-document" はその文書が開かれていない、それ以外は想定外の応答としてエラーにする。
+/// 4. 最大 1.5 秒、ファイルの更新時刻が変わるのを待ち、実際に書き込まれたかを `file_written` に入れる
+///    （変更がない文書の保存ではファイルが書き換わらないこともあるため、エラーにはしない）。
 pub fn save_document(
     bundle_id: &str,
     app_name: &str,
@@ -516,6 +573,7 @@ pub fn save_document(
     Ok(SavedDocument { file_written })
 }
 
+// 【補足】ファイルの最終更新時刻。取得できなければ None。
 pub fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
@@ -546,6 +604,10 @@ pub fn wait_for_new_mtime(
 /// report them.
 ///
 /// `AXDocument` と `AXURL` が報告する `file://` 形式の URL 文字列に対応するファイルパス。
+///
+/// 【補足】CoreFoundation の CFURL を使ってパーセントエンコーディング（%20 など）を正しく解く。
+/// 例: "file:///a%20b.txt" → "/a b.txt"。`wrap_under_create_rule` は「Create 系 API で得た
+/// 参照の所有権を Rust 側が引き取り、ドロップ時に解放する」ことを表す。
 pub fn file_url_to_path(url: &str) -> Option<std::path::PathBuf> {
     use core_foundation::{base::TCFType, string::CFString, url::CFURL};
     if !url.starts_with("file://") {
@@ -566,10 +628,13 @@ pub fn file_url_to_path(url: &str) -> Option<std::path::PathBuf> {
     url.to_path()
 }
 
+// 【補足】単体テスト。osascript を実際に起動せずに済む部分（コード変換、エラー分類、
+// 名前検証、URL 変換、事前チェックでの拒否、スクリプトが引数経由で値を受け取ること）を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】OSStatus の数値が正しい許可状態に変換されること。
     #[test]
     fn permission_codes_map_to_states() {
         assert_eq!(permission_from_status(0), AutomationPermission::Granted);
@@ -588,6 +653,8 @@ mod tests {
         );
     }
 
+    // 【補足】-1743 は automation_denied に、それ以外は automation_failed になり、
+    // reason から "execution error: " より前の位置情報が取り除かれること。
     #[test]
     fn script_errors_name_a_denied_permission() {
         let denied = script_error_refusal(
@@ -601,6 +668,7 @@ mod tests {
         assert!(other.reason.starts_with("Finder got an error"));
     }
 
+    // 【補足】空文字・"."・".."・スラッシュ・NUL を含む名前を拒否し、空白や非 ASCII は許すこと。
     #[test]
     fn file_names_are_single_path_components() {
         assert!(valid_file_name("renamed.txt"));
@@ -614,11 +682,15 @@ mod tests {
     fn file_urls_decode_to_paths() {
         assert_eq!(
             file_url_to_path("file:///Users/lume/xfb/te/a%20main.txt"),
+            // 【補足】%20 が空白に復号されることを確認する。
             Some("/Users/lume/xfb/te/a main.txt".into())
         );
         assert_eq!(file_url_to_path("https://example.com/a"), None);
+        // 【補足】file:// 以外の URL はパスに変換しない。
     }
 
+    // 【補足】一時ディレクトリに a.txt と b.txt を作り、Apple Event を送る前の事前チェックだけで
+    // 拒否・成功が決まるケースを確認する（Finder や許可ダイアログなしでテストできる）。
     #[test]
     fn a_rename_onto_an_existing_name_is_refused_before_any_event() {
         let dir = std::env::temp_dir().join(format!("cua-ae-test-{}", std::process::id()));
@@ -640,6 +712,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // 【補足】AppleScript インジェクション対策の回帰テスト。値が argv 経由で渡され、
+    // スクリプト本文に format! 用の `{` プレースホルダーが紛れ込んでいないことを確認する。
     #[test]
     fn scripts_pass_values_as_arguments_only() {
         // Values reach the scripts through argv, never through the source.

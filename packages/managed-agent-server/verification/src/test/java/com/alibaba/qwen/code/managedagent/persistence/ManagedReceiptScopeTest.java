@@ -17,7 +17,14 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: 要求の受領記録（request receipt: 冪等性キーごとに「この要求はもう処理済みで、
+// 結果はこのセッション」と記録する ma_request_receipt の行）が、操作者（actor）ごとに正しく区別されることを検証する。
+// ConsolidatedStoreFixture により、通常は H2、managed.schema.mysql.port 指定時は実 MySQL で動く。
 class ManagedReceiptScopeTest {
+    // 【補足】操作者名の長さ上限（36 コードポイント）ぎりぎりの名前（漢字 35/36 文字、絵文字 18 文字）でも、
+    // セッション作成とその再送（同じ冪等性キー）が成功し、再送は同じセッションを返してセッションは 1 件だけ、
+    // 受領記録は 2 件（作成用とワークスペース用など【推測】）、ManagedReceipts.creation で引けることを確認する。
+    // 長い多バイト名で DB 列の長さ制限に引っかかると、作成はできても再送時の照合が壊れるおそれがある。
     @Test
     void workspaceCreationAndReplaySupportTheFullUnicodeActorLimit() {
         try (var fixture = ConsolidatedStoreFixture.open("receipt_scope")) {
@@ -69,6 +76,9 @@ class ManagedReceiptScopeTest {
         }
     }
 
+    // 【補足】"actor" と "Actor" は別人として扱い、同じ冪等性キーでも受領記録が混ざらないこと（大文字小文字を区別）、
+    // 末尾に空白のある操作者名はそもそも作れないことを確認する。MySQL の既定照合順序は大文字小文字や末尾空白を
+    // 無視して比較することがあるため、別人の受領記録を取り違えないかを検証している【推測】。
     @Test
     void actorReceiptScopesPreserveCaseAndRejectTrailingSpace() {
         try (var fixture = ConsolidatedStoreFixture.open("receipt_identity")) {

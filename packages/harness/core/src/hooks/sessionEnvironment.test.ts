@@ -22,6 +22,15 @@ import {
 } from './sessionEnvironment.js';
 import { HookEventName } from './types.js';
 
+// 【補足】このファイルの役割: hooks/sessionEnvironment.ts（セッション環境スクリプトの管理）を検証する。
+// 仕組みのおさらい: Setup / SessionStart / CwdChanged / FileChanged のフックは、渡された env ファイル
+// （<設定ホーム>/session-env/<sessionId>/<イベント名>-hook-<番号>.sh）に `export FOO=bar` などを書き込む。
+// 以降のシェルツール実行時に utils/shell/bashProvider.ts が getSessionEnvScript() でそれらを連結して
+// source するため、venv の有効化などが各コマンドへ引き継がれる。
+// ここでは実際の一時ディレクトリを使い、パスの組み立て・ファイル作成と権限・連結順序・
+// セッション別キャッシュ・cwd 変更時のクリア・古いディレクトリの掃除を確認する。
+//
+// 【補足】ログ出力をモックにしてテスト出力を静かにする。
 vi.mock('../utils/runLogger.js', () => ({
   runLogger: {
     log: vi.fn(),
@@ -31,6 +40,9 @@ vi.mock('../utils/runLogger.js', () => ({
   },
 }));
 
+// 【補足】設定ホーム（getConfigHomeDir）を各テストの一時ディレクトリへ向けるための変数。
+// 下の vi.mock のファクトリはテスト実行時に testDir を参照するので、beforeEach で値を入れ替えれば
+// 実際のユーザー設定ディレクトリ（~/.qwen など）を汚さずに済む。
 let testDir: string;
 
 vi.mock('../utils/paths.js', () => ({
@@ -40,19 +52,25 @@ vi.mock('../utils/paths.js', () => ({
 describe('sessionEnvironment', () => {
   const testSessionId = 'test-session-abc123';
 
+  // 【補足】モジュール内の Map キャッシュはテスト間で共有されるため、毎回全セッション分を無効化してから
+  // 新しい一時ディレクトリを作る。
   beforeEach(() => {
     invalidateSessionEnvCache();
     testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'session-env-test-'));
   });
 
+  // 【補足】一時ディレクトリを削除する。削除失敗（Windows のロック等）はテスト結果に影響させない。
   afterEach(() => {
     try {
       fs.rmSync(testDir, { recursive: true, force: true });
     } catch {
       // ignore
+      // 無視する（削除失敗は致命的ではない）
     }
   });
 
+  // 【補足】env ファイルを用意する対象イベントが 4 種類だけであることを確認する。
+  // PreToolUse などの頻繁に発火するイベントは対象外（環境を勝手に変えられないようにするため）。
   describe('ENV_FILE_EVENTS', () => {
     it('includes Setup, SessionStart, CwdChanged, FileChanged', () => {
       expect(ENV_FILE_EVENTS.has(HookEventName.Setup)).toBe(true);
@@ -77,6 +95,8 @@ describe('sessionEnvironment', () => {
     });
   });
 
+  // 【補足】ファイル名は「イベント名の小文字-hook-番号.sh」。この形式は読み込み側の正規表現
+  // （HOOK_ENV_REGEX）と一致している必要がある。
   describe('getEnvFilePath', () => {
     it('returns correct filename with event name and index', () => {
       const filePath = getEnvFilePath(
@@ -104,6 +124,9 @@ describe('sessionEnvironment', () => {
     });
   });
 
+  // 【補足】フック実行前に空の env ファイルを作る関数。権限 0o600（所有者のみ読み書き）であること、
+  // 親ディレクトリを自動作成すること、既存ファイルは空に上書きすること（前回の内容を持ち越さない）を確認する。
+  // `stats.mode & 0o777` はファイル種別ビットを除いた権限ビットだけを取り出すビット演算。
   describe('createEnvFile', () => {
     it('creates empty file with correct permissions', () => {
       const filePath = createEnvFile(
@@ -143,6 +166,13 @@ describe('sessionEnvironment', () => {
     });
   });
 
+  // 【補足】env ファイル群を連結して 1 つのスクリプト文字列にする関数の検証。
+  //   - ディレクトリ無し／空／全ファイルが空 → null（source するものが無い）
+  //   - 連結順序: イベントの優先度（setup → sessionstart → cwdchanged → filechanged）→ 同一イベント内は番号順
+  //     （後のものが前の export を上書きできる順序）
+  //   - キャッシュ: 一度読んだらディスクを再読込しない（シェルコマンドごとにファイル I/O しないため）。
+  //     null（ファイル無し）もキャッシュされ、invalidateSessionEnvCache() で再読込させる
+  //   - キャッシュはセッションごとに独立（1 プロセスで複数セッションを扱うデーモン等のため）
   describe('getSessionEnvScript', () => {
     it('returns null when directory does not exist', async () => {
       const result = await getSessionEnvScript(testSessionId);
@@ -242,6 +272,7 @@ describe('sessionEnvironment', () => {
       const result1 = await getSessionEnvScript(testSessionId);
       expect(result1).toBe('export CACHED=yes\n');
 
+      // ディスク上のファイルを書き換えても、キャッシュされた値が返るはず
       // Modify file on disk — cached value should be returned
       fs.writeFileSync(f1, 'export CACHED=no');
       const result2 = await getSessionEnvScript(testSessionId);
@@ -272,6 +303,7 @@ describe('sessionEnvironment', () => {
       const result1 = await getSessionEnvScript(testSessionId);
       expect(result1).toBeNull();
 
+      // ファイルを作っても、（null がキャッシュされているので）null のままのはず
       // Create a file — should still return null (cached)
       const f1 = createEnvFile(
         testSessionId,
@@ -296,6 +328,7 @@ describe('sessionEnvironment', () => {
       expect(await getSessionEnvScript(otherSessionId)).toBe(
         'export FROM=second\n',
       );
+      // （中国語コメントの訳）交互に呼んでも、それぞれ自分のエントリにヒットし、ディスク読み込みには戻らない
       // 交替调用各自命中自己的条目，不会退回读盘
       expect(await getSessionEnvScript(testSessionId)).toBe(
         'export FROM=first\n',
@@ -317,10 +350,13 @@ describe('sessionEnvironment', () => {
       invalidateSessionEnvCache(testSessionId);
 
       expect(await getSessionEnvScript(testSessionId)).toBe('export V=2\n');
+      // （中国語コメントの訳）もう一方のセッションのフックは実行されていないので、他セッションの無効化に巻き込まれてはいけない
       // 另一个会话的 hook 没有跑，不该被别人的失效波及
       expect(await getSessionEnvScript(otherSessionId)).toBe('export V=1\n');
     });
 
+    // 【補足】命名規則に合わないファイル（random-file.txt）は、たとえ export 文が書かれていても読み込まない。
+    // 想定外のファイルが source されるのを防ぐため。
     it('skips non-matching files', async () => {
       const dir = getSessionEnvDir(testSessionId);
       fs.mkdirSync(dir, { recursive: true });
@@ -338,6 +374,10 @@ describe('sessionEnvironment', () => {
     });
   });
 
+  // 【補足】作業ディレクトリ（cwd）が変わったときに呼ばれ、cwd 依存の env ファイル（cwdchanged / filechanged）
+  // だけを空にする関数の検証。Setup / SessionStart の内容はセッション全体で有効なので残す。
+  // 例: 以前のディレクトリの venv 有効化が、移動先でも残ってしまうのを防ぐ。
+  // ファイル削除ではなく中身を空にする（truncate）点と、キャッシュも無効化される点を確認する。
   describe('clearCwdEnvFiles', () => {
     it('truncates cwdchanged and filechanged files', () => {
       const f1 = createEnvFile(
@@ -404,13 +444,16 @@ describe('sessionEnvironment', () => {
       );
       fs.writeFileSync(f2, 'export B=2');
 
+      // キャッシュを温めておく（一度読み込ませる）
       // Prime cache
       const result1 = await getSessionEnvScript(testSessionId);
       expect(result1).toBe('export A=1\nexport B=2\n');
 
+      // cwd 依存ファイルをクリアする（キャッシュも無効化される）
       // Clear cwd files (also invalidates cache)
       clearCwdEnvFiles(testSessionId);
 
+      // 再読込すると sessionstart の内容だけになるはず
       // Re-read should show only sessionstart content
       const result2 = await getSessionEnvScript(testSessionId);
       expect(result2).toBe('export A=1\n');
@@ -421,6 +464,7 @@ describe('sessionEnvironment', () => {
     });
   });
 
+  // 【補足】セッション終了時にそのセッションの env ディレクトリを丸ごと削除する。存在しなくても例外にしない。
   describe('cleanupSessionEnvDir', () => {
     it('removes the session env directory', () => {
       createEnvFile(testSessionId, HookEventName.SessionStart, 0);
@@ -438,6 +482,9 @@ describe('sessionEnvironment', () => {
     });
   });
 
+  // 【補足】異常終了などで残った古いセッションディレクトリを、更新時刻（mtime）が指定期間（既定 7 日）より
+  // 古いものだけ削除する。fs.utimesSync で mtime を 10 日前に偽装して判定を確認する。
+  // 戻り値 true は「掃除処理が正常に完了した」ことを表す（ベースディレクトリが無い場合も true）。
   describe('cleanupOldSessionEnvDirs', () => {
     it('removes directories older than max age', () => {
       const baseDir = path.join(testDir, 'session-env');
@@ -447,6 +494,7 @@ describe('sessionEnvironment', () => {
       fs.mkdirSync(oldDir, { recursive: true });
       fs.mkdirSync(newDir, { recursive: true });
 
+      // old-session ディレクトリの更新時刻を 10 日前に設定する
       // Set old dir's mtime to 10 days ago
       const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
       fs.utimesSync(oldDir, tenDaysAgo, tenDaysAgo);

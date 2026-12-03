@@ -9,6 +9,17 @@
 //! 直接起動した子プロセス内で、ワーカーが一つのランタイムを所有する。
 //! 制御には子が継承した標準入力・標準出力の組だけを使う。ソケットパス、
 //! 待ち受け、検出、再接続、再接続先への再登録のためのプロトコルはない。
+//!
+//! 【補足】このファイルの役割:
+//! - SDK 利用側（親プロセス）が cua-driver バイナリを `__private-worker` サブコマンドで子プロセスとして
+//!   起動し、その子に実際のドライバーランタイムを持たせる「プライベートワーカー」方式のクライアント。
+//!   lib.rs の `create_private_worker_for_client()` から `validate_worker_options()` →
+//!   `PrivateWorkerClient::spawn()` の順に呼ばれる。子側の実装は
+//!   packages/cua-driver/rust/crates/cua-driver/src/private_worker.rs。
+//! - 通信は子の stdin に `ChannelRequest` を JSON 1 行で書き、stdout から `ChannelResponse` を 1 行読む。
+//! - `generation`（起動ごとの UUID）と `request_id` を応答と照合し、別の起動世代や
+//!   別リクエストの応答を取り違えないようにしている。
+//! - ソケットを使わないので、他プロセスがワーカーに接続して操作を横取りすることができない。
 
 use crate::{
     embedded::{allowed_environment_name, safe_environment},
@@ -23,10 +34,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
+// 【補足】親子間プロトコルのバージョンと、起動待ち（10 秒）・終了待ち（2 秒）の既定タイムアウト。
 pub const PRIVATE_WORKER_PROTOCOL_VERSION: u32 = 1;
 const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 2_000;
 
+// 【補足】操作が実際に実行されたかどうかの状態。
+// - NotStarted: 確実に実行されていない（安全に再試行できる）
+// - Completed: 実行が完了した
+// - Unknown: 通信断などで実行されたか分からない（再試行すると二重実行の恐れがある）
+// SDK 全体のエラー DriverError::ActionInterrupted でも使われ、呼び出し側の再試行判断に使う。
+// #[serde(rename_all = "snake_case")] により JSON では "not_started" のような名前になる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionCompletion {
@@ -35,6 +53,10 @@ pub enum ActionCompletion {
     Unknown,
 }
 
+// 【補足】親 → 子の要求。operation は "initialize" / "metadata" / "list" / "sessions_list" /
+// "call" / "bind_session" / "close_session" / "shutdown" のいずれか。name はツール名、
+// session_handle は bind_session で得たセッションの識別子。
+// skip_serializing_if = "Option::is_none" により None のフィールドは JSON に出力されない。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelRequest {
     pub protocol_version: u32,
@@ -49,6 +71,8 @@ pub struct ChannelRequest {
     pub session_handle: Option<String>,
 }
 
+// 【補足】子 → 親の応答。request_id / generation は要求と同じ値を返す必要があり、
+// completion で操作の実行状態を伝える。ok() / error() は子側で応答を作るための補助コンストラクター。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelResponse {
     pub protocol_version: u32,
@@ -98,12 +122,16 @@ impl ChannelResponse {
     }
 }
 
+// 【補足】"initialize" 要求の引数。子はこの設定でランタイムを作り、host_bundle_id を
+// 応答に含めて返す（spawn() の起動確認で照合される）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerInitialization {
     pub configured_driver: ConfiguredDriverOptions,
     pub host_bundle_id: String,
 }
 
+// 【補足】validate_worker_options() で検証済みの起動設定。この型を経由させることで、
+// 未検証の設定で spawn() が呼ばれないことを型で保証している。
 #[derive(Debug, Clone)]
 pub(crate) struct ValidatedWorkerOptions {
     pub binary_path: String,
@@ -115,6 +143,8 @@ pub(crate) struct ValidatedWorkerOptions {
     pub inherit_stderr: bool,
 }
 
+// 【補足】子プロセスとその入出力。stdout が Option なのは、読み取り中は別スレッドに
+// 所有権を一時的に渡す（take()）ため（request_with_timeout() 参照）。
 struct WorkerProcess {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -124,6 +154,8 @@ struct WorkerProcess {
 }
 
 impl WorkerProcess {
+    // 【補足】子を停止して回収する。stdin を閉じ（子は EOF を受け取る）、まだ動いていれば
+    // kill して wait する。wait で回収しないと終了済みプロセスがゾンビとして残る。
     fn stop_and_reap(&mut self) {
         self.stdin.take();
         match self.child.try_wait() {
@@ -144,6 +176,14 @@ pub(crate) struct PrivateWorkerClient {
 }
 
 impl PrivateWorkerClient {
+    // 【補足】子プロセスを起動して初期化する。手順:
+    // 1. 世代 ID（UUID）を作り、`<binary> __private-worker --generation <id>` で起動する。
+    //    stdin/stdout はパイプ、stderr は設定により継承または破棄。
+    // 2. env_clear() で親の環境変数を一切引き継がず、許可リストを通った安全な変数だけを渡す
+    //    （親の秘密情報や、認可ポリシーを上書きする変数が子に漏れないようにする）。
+    // 3. "initialize" 要求を起動タイムアウト付きで送る。
+    // 4. 応答が「ready=true」「pid が親自身と異なる」「host_bundle_id が一致」をすべて満たすか確認し、
+    //    満たさなければ別物の応答とみなしてエラーにする。
     pub(crate) fn spawn(options: ValidatedWorkerOptions) -> Result<Arc<Self>, DriverError> {
         let generation = Uuid::new_v4().to_string();
         let mut command = Command::new(&options.binary_path);
@@ -214,6 +254,7 @@ impl PrivateWorkerClient {
         Ok(client)
     }
 
+    // 【補足】子がまだ生きているか。try_wait() は終了していれば Some(終了状態)、生きていれば None を返す（非ブロッキング）。
     pub(crate) fn is_available(&self) -> bool {
         let mut process = self.process.lock().unwrap();
         if process.stopped {
@@ -258,6 +299,8 @@ impl PrivateWorkerClient {
         .await
     }
 
+    // 【補足】子の中で信頼済みセッションを作り、そのセッションハンドル（文字列）を返す。
+    // 以降の invoke() に session_handle として渡す。
     pub(crate) fn bind_session(
         self: &Arc<Self>,
         options: TrustedSessionOptions,
@@ -288,6 +331,8 @@ impl PrivateWorkerClient {
             })?
     }
 
+    // 【補足】"shutdown" 要求を送り、stdin を閉じてから子の終了を最大 shutdown_timeout 待つ。
+    // 待つ間はロックを手放して 20ms ごとに確認し、期限を過ぎたら強制終了（kill）する。
     fn shutdown_sync(&self) -> Result<(), DriverError> {
         let response = self.request_sync("shutdown", None, None, None);
         let mut process = self.process.lock().unwrap();
@@ -318,6 +363,7 @@ impl PrivateWorkerClient {
         }
     }
 
+    // 【補足】同期版 request_sync() を spawn_blocking で専用スレッドに逃がす async ラッパー。
     async fn request_async(
         self: &Arc<Self>,
         operation: &str,
@@ -336,6 +382,7 @@ impl PrivateWorkerClient {
         })?
     }
 
+    // 【補足】連番の request_id を採番し、120 秒のタイムアウトで要求する（0 は initialize 専用）。
     fn request_sync(
         &self,
         operation: &str,
@@ -363,6 +410,14 @@ impl PrivateWorkerClient {
         )
     }
 
+    // 【補足】1 回の要求・応答の往復。プロセスのロックを保持したまま行うので、要求は直列に処理される。
+    // 1. 停止済みなら Shutdown。書き込み前に子が終了していれば NotStarted（未実行が確定）。
+    // 2. 要求を 1 行書く。失敗したら子を止めて Unknown（届いたか不明）。
+    // 3. 読み取りを別スレッドで行い、タイムアウト付きで結果を待つ。期限切れなら子を止めて Unknown。
+    // 4. EOF・解析失敗・プロトコルバージョン/request_id/generation の不一致は子を止めてエラー。
+    //    （応答がずれた子とは以後安全に通信できないため、使い捨てにする）
+    // 5. 応答の completion が Unknown なら ActionInterrupted、ok なのに Completed でなければ
+    //    プロトコル違反、ok=false なら Worker エラーとして返す。
     fn request_with_timeout(
         &self,
         request: ChannelRequest,
@@ -486,6 +541,8 @@ impl PrivateWorkerClient {
     }
 }
 
+// 【補足】クライアントが破棄されたら子プロセスも必ず止める（孤児プロセスを残さない）。
+// get_mut() は &mut self を持つので他スレッドとの競合がなくロック不要。ロックが毒されていれば何もしない。
 impl Drop for PrivateWorkerClient {
     fn drop(&mut self) {
         let Ok(process) = self.process.get_mut() else {
@@ -495,6 +552,11 @@ impl Drop for PrivateWorkerClient {
     }
 }
 
+// 【補足】公開 API から受け取ったワーカー設定を検証する。
+// - binary_path: 空でない絶対パス（相対パスだと PATH や作業ディレクトリ次第で別のバイナリが動く恐れがある）
+// - host_bundle_id: 1〜255 文字で、空白・制御文字を含まない
+// - タイムアウト: 未指定なら既定値、0 は不可
+// - environment: 許可リスト（allowed_environment_name）にある名前だけ。'=' や NUL 文字は不可
 pub(crate) fn validate_worker_options(
     binary_path: String,
     host_bundle_id: String,
@@ -557,6 +619,9 @@ pub(crate) fn validate_worker_options(
 mod tests {
     use crate::embedded::{allowed_environment_name, inherited_managed_environment_name};
 
+    // 【補足】管理者が設定する認可ポリシー関連の環境変数は子プロセスに継承されるが、
+    // SDK 利用者が environment で渡して上書きすることはできない（許可リスト外）ことを検証する。
+    // 利用者が勝手にポリシーを緩めるのを防ぐためのセキュリティ上の確認。
     #[test]
     fn managed_authorization_is_inherited_but_cannot_be_overridden() {
         for name in [

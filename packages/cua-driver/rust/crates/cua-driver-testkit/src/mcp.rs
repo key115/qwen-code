@@ -2,6 +2,16 @@
 //!
 //! MCP による通信。標準入出力で JSON-RPC をやり取りする `cua-driver` サーバーを一つ起動し、接続を保つ。
 
+// 【補足】このファイルの役割: テストから cua-driver を MCP（Model Context Protocol）経由で
+// 操作するクライアント `McpDriver` を提供する。
+// 構成は「テスト専用デーモン（daemon.rs の TestDaemon）」+「`cua-driver mcp --socket <sock>`
+// という標準入出力プロキシ」の 2 プロセス。テストはプロキシの stdin に JSON-RPC を 1 行ずつ書き、
+// stdout から 1 行ずつ応答を読む（読み取りは別スレッド → mpsc チャネル経由）。
+// 主な利用者は `crates/cua-driver/tests/*.rs` の統合テスト・E2E テストで、
+// `Driver` トレイト（driver.rs）を通じて CLI 版（cli.rs の CliDriver）と同じ書き方で使える。
+// 環境変数 `CUA_E2E_RECORDINGS_ROOT` があると、テストごとに録画ディレクトリと
+// trajectory.json（証跡マニフェスト）を作り、操作の様子を動画として残す。
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
@@ -29,6 +39,14 @@ use crate::CALL_TIMEOUT;
 /// 状態は、この接続が続く間保持される。設定スコープのテストが
 /// 一つの `McpDriver` を使い続けるのはこのためである。この値を破棄すると
 /// サーバーを終了し、[`reaper`] を使って起動したアプリも回収する。
+//
+// 【補足】各フィールドの役割:
+// - reaper: 起動した子プロセス（デーモン・プロキシ・テスト対象アプリ）を Drop 時にまとめて終了させる。
+// - _daemon: テスト専用デーモン。先頭の `_` は「読まないが所有して寿命を保つ」ための Rust の慣習
+//   （Java と違い GC ではなく所有権でリソース解放時期が決まるため、保持しておく必要がある）。
+// - stdin / rx: プロキシへの書き込み口と、読み取りスレッドから届く応答行の受信口。
+// - next_id: JSON-RPC のリクエスト ID。1 は initialize 用なので 2 から始める。
+// - recording_dir / recording_started: E2E 録画の保存先と、録画を開始済みかどうか。
 pub struct McpDriver {
     reaper: ChildReaper,
     _daemon: Option<TestDaemon>,
@@ -39,6 +57,8 @@ pub struct McpDriver {
     recording_started: bool,
 }
 
+// 【補足】プロセス内で録画ディレクトリ名を一意にする連番。テストは並列スレッドで動くため
+// アトミック変数（Java の AtomicLong 相当）で採番する。
 static RECORDING_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 impl McpDriver {
@@ -89,6 +109,14 @@ impl McpDriver {
         Self::spawn_internal(env, &[], None, false)
     }
 
+    // 【補足】全 spawn_* の共通実装。処理の流れ:
+    // 1. 環境変数 CUA_E2E_UNRESTRICTED_GUI があれば、デーモン用に権限モードを unrestricted にする。
+    // 2. ドライバーのバイナリが無ければ None（＝テストはスキップ）。
+    // 3. args が空なら専用デーモンを起動し、`cua-driver mcp --socket <sock>` をプロキシとして起動。
+    //    args があれば（macOS の既存デーモン利用時）その引数でプロキシを起動する。
+    // 4. stdout を 1 行ずつ読むスレッドを立て、mpsc チャネルで本体に渡す。
+    // 5. MCP の initialize を送り、必要なら録画ディレクトリを準備する。
+    // 戻り値の Option は Java の Optional に近い。途中の `?` は None を即座に返す早期 return。
     fn spawn_internal(
         env: &[(&str, &str)],
         args: &[&str],
@@ -167,6 +195,9 @@ impl McpDriver {
         let stdout = driver.stdout.take().unwrap();
         reaper.push(driver);
 
+        // 【補足】stdout の読み取りは別スレッドで行う。本体スレッドで直接 read_line すると
+        // ドライバーが無応答のとき永遠にブロックするが、チャネル経由なら recv_timeout で
+        // CALL_TIMEOUT（25 秒）を超えたら諦められる。プロセス終了（Ok(0)）か受信側の破棄で終了する。
         let (tx, rx) = channel::<String>();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -242,6 +273,8 @@ impl McpDriver {
         Self::spawn_internal(&[], &["mcp", "--socket", &socket], recording_label, false)
     }
 
+    // 【補足】MCP の初期化ハンドシェイク（id=1 の initialize）。応答の中身は使わず、
+    // 1 行受け取るまで（最大 CALL_TIMEOUT）待つだけ。
     fn initialize(&mut self) {
         self.send(serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
@@ -249,11 +282,19 @@ impl McpDriver {
         let _ = self.rx.recv_timeout(CALL_TIMEOUT);
     }
 
+    // 【補足】JSON-RPC を 1 行の JSON として書き込む（改行区切りのプロトコル）。書き込み失敗は無視し、
+    // 応答待ちのタイムアウトとして表面化させる。
     fn send(&mut self, req: Value) {
         let _ = writeln!(self.stdin, "{}", serde_json::to_string(&req).unwrap());
         let _ = self.stdin.flush();
     }
 
+    // 【補足】E2E 録画の下準備。環境変数 CUA_E2E_RECORDINGS_ROOT が無ければ何もしない。
+    // 1. ラベル（明示指定かテストスレッド名）+ PID + 連番でディレクトリ名を作る。
+    // 2. CI のホステッドランナーのコンソール窓を最小化する（windows_setup.rs）。録画に映り込むのを防ぐ。
+    // 3. trajectory.json に behavior_video.status = "pending" を書く。
+    //    実際の録画開始は、テストアプリの準備後に start_behavior_recording() で行う。
+    // コンソール最小化の失敗は、マニフェストに記録したうえでパニックにする（証跡が汚れるため）。
     fn prepare_e2e_recording(&mut self, explicit_label: Option<&str>) {
         let Some(root) = std::env::var_os("CUA_E2E_RECORDINGS_ROOT") else {
             return;
@@ -342,6 +383,11 @@ impl McpDriver {
         );
     }
 
+    // 【補足】Drop 時に呼ばれ、録画を終了して結果を trajectory.json に記録する。
+    // - 録画開始前に終わった（準備段階で失敗した）場合は recording-error.txt を残すだけ。
+    // - stop_recording の応答が成功し、recording.mp4 が空でなければ "finalized"。
+    // - それ以外は "error" とし、理由を recording-error.txt に書く。
+    // Drop 中なのでパニックはせず、成果物ファイルで失敗を伝える。
     fn stop_e2e_recording(&mut self) {
         let Some(output_dir) = self.recording_dir.take() else {
             return;
@@ -424,6 +470,10 @@ impl McpDriver {
     /// Raw JSON-RPC response envelope, for the rare assertion needing it.
     ///
     /// 応答の外枠自体を検証する場合のための、生の JSON-RPC エンベロープ。
+    // 【補足】MCP の tools/call を送り、応答 1 行を待つ。応答が壊れた JSON やタイムアウトの場合も
+    // パニックせず `{"error": ...}` を返すので、呼び出し側（ToolResponse::from_mcp）でエラーとして扱える。
+    // 【注意】ID の照合はしていない。1 リクエストずつ同期的に待つ前提のため、前の呼び出しが
+    // タイムアウトした後に遅れて届いた応答を次の呼び出しが受け取る可能性がある。【推測】
     pub fn call_raw(&mut self, tool: &str, args: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -441,12 +491,17 @@ impl McpDriver {
     }
 }
 
+// 【補足】Drop は Java の try-with-resources の close() に近く、値がスコープを抜けると自動で呼ばれる。
+// 先に録画を確定させ、その後フィールドの Drop（ChildReaper による子プロセス終了）が走る。
 impl Drop for McpDriver {
     fn drop(&mut self) {
         self.stop_e2e_recording();
     }
 }
 
+// 【補足】テスト名をファイル名に使える形に変換する。英数字と `-` `_` `.` 以外は `-` に置き換え、
+// 前後の `-` を除き、最大 96 文字に切り詰める。空になったら "unnamed-test"。
+// 例: "module::test name/windows" → "module--test-name-windows"
 fn recording_label(name: &str) -> String {
     let label: String = name
         .chars()
@@ -478,6 +533,8 @@ impl BehaviorRecording for McpDriver {
     }
 }
 
+// 【補足】trajectory.json の behavior_video.status を更新し、状態に応じた時刻（UNIX ミリ秒）を記録する。
+// 読み書きに失敗しても黙って戻る（証跡の更新失敗でテスト自体を落とさないため）。
 fn update_behavior_video_status(output_dir: &std::path::Path, status: &str) {
     let path = output_dir.join("trajectory.json");
     let Ok(bytes) = std::fs::read(&path) else {
@@ -502,6 +559,8 @@ fn update_behavior_video_status(output_dir: &std::path::Path, status: &str) {
     );
 }
 
+// 【補足】録画開始後の安定待ち（300ms）が終わった時刻を記録する。動画のどこからが
+// 「操作前の初期状態」として使えるかを後段の証跡解析が判断するための目印。【推測】
 fn mark_behavior_video_baseline_ready(output_dir: &std::path::Path) {
     let path = output_dir.join("trajectory.json");
     let Ok(bytes) = std::fs::read(&path) else {
@@ -528,6 +587,8 @@ fn unix_ms() -> u64 {
 mod tests {
     use super::recording_label;
 
+    // 【補足】記号を含むテスト名がファイル名として安全な形になること、
+    // 記号だけの名前は "unnamed-test" になることを確認する。
     #[test]
     fn recording_label_is_artifact_safe() {
         assert_eq!(
@@ -535,5 +596,6 @@ mod tests {
             "module--test-name-windows"
         );
         assert_eq!(recording_label("///"), "unnamed-test");
+        // 【補足】上の "///" は文字列リテラルで、コメントではない。
     }
 }

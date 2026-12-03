@@ -1,3 +1,5 @@
+// 【補足】このファイルの役割: resident-tool-evidence.mjs の saveResidentToolEvidence() の単体テスト。
+// Node 標準のテストランナー（node:test。`node --test` で実行）を使う。vitest ではない。
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,6 +8,8 @@ import { test } from 'node:test';
 import { saveResidentToolEvidence } from './resident-tool-evidence.mjs';
 
 const run = 'unit_synthetic_owned_run';
+// 【補足】テスト用の合成会話履歴を作る。system → マーカー付き user → 3 組の（assistant のツール呼び出し, tool の結果）。
+// 本番の偽 LLM（resident-model.mjs）が返す手順と同じ形にしてある。system の内容は証跡に入ってはいけない目印。
 function transcript(which) {
   const names =
     which === 'first'
@@ -58,6 +62,8 @@ function transcript(which) {
   ];
 }
 
+// 【補足】正常系: first / second の両方で 3 ペアだけが保存され、system の内容が混入しないこと、
+// 同じ内容で 2 回呼んでも同じダイジェストが返る（冪等）ことを確認する。t.after() で一時ディレクトリを後始末する。
 test('captures the observed pairs without system or user content', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'resident-evidence-'));
   t.after(() => rmSync(directory, { recursive: true }));
@@ -81,6 +87,8 @@ test('captures the observed pairs without system or user content', (t) => {
   }
 });
 
+// 【補足】異常系: 呼び出し ID の不一致、想定外のファイルパス、結果への余分なキー、read 結果の 1 バイト違い、
+// 8192 バイト超の結果、ペアの欠落、のそれぞれで例外になり、証跡ファイルが作られないことを確認する。
 test('rejects wrong identity, path, result shape and inexact read bytes', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'resident-evidence-'));
   t.after(() => rmSync(directory, { recursive: true }));
@@ -103,6 +111,8 @@ test('rejects wrong identity, path, result shape and inexact read bytes', (t) =>
   assert.throws(() => readFileSync(join(directory, 'first-tools.json')));
 });
 
+// 【補足】安全性: 内容を変えた再実行は拒否されること、保存先に既にシンボリックリンクがあっても辿らず失敗すること
+// （O_EXCL / O_NOFOLLOW の効果）を確認する。
 test('refuses altered retries and does not follow existing symlinks', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'resident-evidence-'));
   t.after(() => rmSync(directory, { recursive: true }));

@@ -14,6 +14,17 @@ import { mcpServerKey } from '../server-key.js';
 import { discoverPrompts } from './mcp-prompt.js';
 import { discoverResources } from './mcp-resource.js';
 
+// 【補足】このファイルの役割: MCP サーバーの検出（discovery）で「一部の一覧取得の失敗が他を巻き込まない」
+// ことを検証する。実例として、ツールは正常に提供するが resources/list や prompts/list で
+// "Invalid endpoint" エラーを返すサーバー（OSS 系の MCP サーバー）があった。
+// そのとき、リソース／プロンプトの取得失敗で接続全体が失敗扱いになると、使えるはずのツールまで失われる。
+// 検証内容:
+//   1. discoverResources()/discoverPrompts() は失敗を診断ログに出して空配列を返す
+//   2. McpClient.discover() は失敗しても例外にならず、取得できたツールは保持される
+
+// 【補足】vi.hoisted() は vi.mock() より先に評価される値を作るための仕組み。
+// vi.mock() はファイル先頭に巻き上げ（hoist）られるため、通常の const をモック定義内で参照できない。
+
 const mocks = vi.hoisted(() => ({ connectToMcpServer: vi.fn() }));
 
 vi.mock('../connector/connectMcpServer.js', async (importOriginal) => {
@@ -21,8 +32,10 @@ vi.mock('../connector/connectMcpServer.js', async (importOriginal) => {
   return { ...actual, connectToMcpServer: mocks.connectToMcpServer };
 });
 
+// 【補足】connectMcpServer.js のモックを適用した状態で McpClient を読み込むため、トップレベル await の動的 import を使う。
 const { McpClient } = await import('../client/mcpClient.js');
 
+// 【補足】実際に報告されたエラーを再現したもの。Object.assign で Error に code プロパティを追加している。
 const endpointError = Object.assign(
   new Error('MCP error 0: Invalid endpoint: oss-cn-shenzhen.aliyuncs.com'),
   { code: 0 },
@@ -40,6 +53,8 @@ function createContext(): McpClientContext {
   } as unknown as McpClientContext;
 }
 
+// 【補足】MCP SDK の Client を模したオブジェクトを作る。ツール一覧は常に成功し、
+// listPrompts（prompts/list）と request（resources/list に使われる）だけを差し替えて失敗させられる。
 function createSdkClient(overrides: {
   listPrompts?: () => Promise<unknown>;
   request?: () => Promise<unknown>;
@@ -70,6 +85,8 @@ beforeEach(() => {
 });
 
 describe('MCP discovery failure isolation', () => {
+  // 【補足】resources/list が失敗しても discoverResources() は例外を投げず空配列を返し、
+  // 原因（サーバー名付きメッセージと元のエラー）を emitMcpDiagnostic でユーザーに報告することを確認。
   it('reports a resources/list failure and returns no resources', async () => {
     const context = createContext();
     const client = createSdkClient({
@@ -87,6 +104,7 @@ describe('MCP discovery failure isolation', () => {
     );
   });
 
+  // 【補足】prompts/list についても同じ振る舞い（空配列 + 診断ログ）を確認。
   it('reports a prompts/list failure and returns no prompts', async () => {
     const context = createContext();
     const client = createSdkClient({
@@ -104,6 +122,9 @@ describe('MCP discovery failure isolation', () => {
     );
   });
 
+  // 【補足】McpClient 全体を通した結合テスト。resources/list または prompts/list が失敗するサーバーでも、
+  // connect() → discover() が正常終了し、ツール（list_buckets）は検出済みとして残ることを確認する。
+  // connectToMcpServer をモックして実プロセス起動や通信は行わない。
   it.each([
     [
       'resources/list',

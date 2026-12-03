@@ -6,14 +6,24 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: サイドバーでワークスペースごとに表示されるセッションのプレビュー一覧が、
+// 最初は 5 件、「Show N more」で 10 件ずつ追加表示され、ワークスペースを折りたたんで再展開すると
+// 5 件表示に戻ることを検証する Playwright E2E テスト。中国語 UI でのボタン文言も確認する。
+// モックデーモン（./utils/mockDaemon.ts）で 3 つのワークスペースを用意し、primary には 16 セッション、
+// 他は 2 セッションずつ置く（16 = 5 + 10 + 1 で、10 件ずつの増分と端数の両方を検証できる）。
+
+// 【補足】3 つのワークスペース定義。先頭（index 0）だけを primary にする。
 const workspaces = ['primary', 'second', 'third'].map((name, index) => ({
   id: `expansion-${name}`,
   cwd: `/tmp/expansion-${name}`,
   primary: index === 0,
   trusted: true,
 }));
+// 【補足】beforeEach で作ったシナリオを各テストから参照するためのモジュール変数（中国語テストで sessionId を使う）。
 let scenario: WebShellDaemonScenario;
 
+// 【補足】以下 3 つはロケーター取得のヘルパー: ワークスペースの行全体、その開閉ボタン（aria-expanded を持つ
+// 最初のボタン）、その中のセッションタイトル一覧。
 function workspaceRow(page: Page, index: number) {
   return page.locator(`[data-sidebar-workspace="${workspaces[index]!.cwd}"]`);
 }
@@ -26,6 +36,9 @@ function sessionTitles(page: Page, index: number) {
   return workspaceRow(page, index).locator('[data-web-shell-session-title]');
 }
 
+// 【補足】共通準備: シナリオを作ってセッション画面を開き、SSE 接続後に replayCompleteEvent を送って
+// 読み込み完了状態にする。primary ワークスペースが折りたたまれていれば展開しておく
+// （展開状態は保存されている可能性があるので、aria-expanded を見てから必要なときだけクリックする）。
 test.beforeEach(async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 1200 });
   scenario = createWebShellDaemonScenario({
@@ -66,6 +79,8 @@ test.beforeEach(async ({ page }, testInfo) => {
   await expect(header(page, 0)).toHaveAttribute('aria-expanded', 'true');
 });
 
+// 【補足】5 件 →「Show 10 more」で 15 件 → 残り 1 件なので「Show 1 more」で 16 件（ボタン消滅）→
+// 折りたたんで再展開すると 5 件に戻る、という流れを検証する。
 test('expands the session preview ten at a time and resets on collapse', async ({
   page,
 }) => {
@@ -107,6 +122,8 @@ test('expands the session preview ten at a time and resets on collapse', async (
   ).toBeVisible();
 });
 
+// 【補足】?language=zh-CN で開き直し、展開ボタンの文言が中国語（「再显示 10 个」等）で、件数の差し込みも
+// 正しいことを検証する。確認用にスクリーンショットをテスト出力に保存する。
 test('labels the expansion step in Chinese', async ({ page }, testInfo) => {
   await page.goto(`/session/${scenario.sessionId}?language=zh-CN`);
   await expect(header(page, 0)).toBeVisible();

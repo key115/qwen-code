@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話履歴に表示されるアシスタントの返答（AssistantMessage）と
+// モデルの思考過程（ThinkMessage。reasoning/thinking 出力）、およびそれらの続き部分
+// （*Content。長い出力が複数の履歴項目に分割されたときの 2 つ目以降）を描画する
+// ConversationMessages.tsx のテスト。
+// - アシスタントが返した画像を TerminalImage で表示し、表示しきれない枚数を「+N more images」と出すこと
+// - ストリーミング中（isPending）は画像の高さ予算を分け合うこと
+// - 思考ブロックは既定で折りたたまれ、展開キー（toggleKeyHint）の案内と所要時間（Thought for 15s 等）を出すこと
+// を検証する。
+// describe/it/expect は import していないが、vitest の globals 設定でグローバルに使える。
 import { render } from 'ink-testing-library';
 import { Text } from 'ink';
 import { vi } from 'vitest';
@@ -15,6 +24,8 @@ import {
   toggleKeyHint,
 } from './ConversationMessages.js';
 
+// 【補足】端末に画像を描く TerminalImage をモックし、MIME タイプと渡された高さ予算だけを文字列で出す。
+// 実際の画像プロトコル（iTerm2/Kitty 等）に依存せず、「どの高さが渡されたか」を検証できるようにするため。
 vi.mock('../TerminalImage.js', () => ({
   TerminalImage: ({
     image,
@@ -57,6 +68,8 @@ describe('<AssistantMessage />', () => {
     expect(lastFrame()).toContain('[+2 more images]');
   });
 
+  // 【補足】ストリーミング中はテキストの行も表示するため、残り高さ 20 から本文分などを差し引き、
+  // 2 枚の画像で分け合った結果が 1 枚あたり 6 行になることを確認する。
   it('shares the pending height budget across assistant images', () => {
     const { lastFrame } = render(
       <AssistantMessage
@@ -74,6 +87,7 @@ describe('<AssistantMessage />', () => {
     expect(lastFrame()).toContain('MockTerminalImage:image/png:height=6');
   });
 
+  // 【補足】テキストが無く画像だけの確定済みメッセージでは、高さ予算を画像に全部回す（1 枚 10 行）。
   it('gives image-only assistant messages the full image height budget', () => {
     const { lastFrame } = render(
       <AssistantMessage
@@ -132,6 +146,8 @@ describe('<ThinkMessage />', () => {
     expect(output).not.toContain('Analyzing the code structure');
   });
 
+  // 【補足】VP モード（マウス操作が可能な表示モード）で clickable=true のときだけ「click」の案内を足す。
+  // クリックできない環境で click を案内するとユーザーを混乱させるため。
   it('advertises click in the collapsed hint only when clickable (VP mode)', () => {
     const withoutClick = render(
       <ThinkMessage {...defaultProps} isPending={false} expanded={false} />,
@@ -183,6 +199,9 @@ describe('<ThinkMessage />', () => {
     expect(output).toContain(`${toggleKeyHint} to expand`);
   });
 
+  // 【補足】it.each は同じテストを引数を変えて繰り返す（JUnit の @ParameterizedTest に相当）。
+  // 1 秒未満の思考は「0s」と出すと不自然なので「Thought briefly」と表現することを、
+  // 折りたたみ/展開の両方で確認する。
   it.each([0, 999])(
     'should describe a %dms completed thought as brief',
     (durationMs) => {
@@ -275,6 +294,7 @@ describe('<ThinkMessage />', () => {
     const output = lastFrame();
     expect(output).toContain('Thinking');
     // No thinking body content when collapsed — prevents height flicker.
+    // 折りたたみ時は思考の本文を出さない — 高さが変動してちらつくのを防ぐ。
     expect(output).not.toContain('Line 20');
     expect(output).not.toContain('Line 1');
   });
@@ -298,6 +318,8 @@ describe('<ThinkMessage />', () => {
   });
 });
 
+// 【補足】ThinkMessageContent は思考ブロックの続き部分。見出しを持たないので、折りたたみ時は
+// 何も描画しない（空文字）ことが重要。描画すると折りたたんだはずの本文が見えてしまう。
 describe('<ThinkMessageContent />', () => {
   const defaultProps = {
     text: 'Continuation of the reasoning',

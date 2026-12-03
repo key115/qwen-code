@@ -5,6 +5,15 @@
  */
 // @vitest-environment jsdom
 
+// 【補足】このファイルの役割: 選択リスト（上下キーで項目を選び Enter で決定する UI）の
+// 状態管理フック useSelectionList（./useSelectionList.ts）の単体テスト。
+// - 呼び出し元: packages/cli/src/ui/components/shared/BaseSelectionList.tsx、MultiSelect.tsx など。
+//   各種ダイアログ（モデル選択・権限確認など）の選択肢はこのフックで動いている。
+// - 検証範囲: 初期位置の決定、無効（disabled）項目のスキップ、端での回り込み、
+//   Enter による決定、数字キーによるクイック選択（タイマー付き）、フォーカス制御、
+//   items が変わったときの追従、Vim 風キー（j/k）の無効化、クリックでの選択。
+// - キー入力は useKeypress をモックし、フックが登録したハンドラーを直接呼んで再現する。
+
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useEffect, useState } from 'react';
 import { renderHook, act } from '@testing-library/react';
@@ -18,14 +27,20 @@ import type { KeypressHandler, Key } from '../contexts/KeypressContext.js';
 
 type UseKeypressMockOptions = { isActive: boolean };
 
+// 【補足】useKeypress を自動モック化する（中身は beforeEach で差し替える）。
+// 本物は端末の stdin からキー入力を受けるが、テストでは使えないため。
 vi.mock('./useKeypress.js');
 
+// 【補足】フックが「現在有効」として登録したキー入力ハンドラーを保持する。
+// isActive: false で登録された場合は null（= キー入力を受け付けない状態）になる。
 let activeKeypressHandler: KeypressHandler | null = null;
 
 describe('useSelectionList', () => {
   const mockOnSelect = vi.fn();
   const mockOnHighlight = vi.fn();
 
+  // 【補足】共通のテストデータ。B だけ無効（disabled）なので、上下移動では B を飛ばして
+  // A(0) → C(2) → D(3) と動くのが期待値になる。
   const items: Array<SelectionListItem<string>> = [
     { value: 'A', key: 'A' },
     { value: 'B', disabled: true, key: 'B' },
@@ -33,6 +48,8 @@ describe('useSelectionList', () => {
     { value: 'D', key: 'D' },
   ];
 
+  // 【補足】各テストの前に useKeypress のモック実装を設定し直す。フックが isActive: true で
+  // 呼んだときだけハンドラーを activeKeypressHandler に保存し、テストから直接呼べるようにする。
   beforeEach(() => {
     activeKeypressHandler = null;
     vi.mocked(useKeypress).mockImplementation(
@@ -48,6 +65,9 @@ describe('useSelectionList', () => {
     mockOnHighlight.mockClear();
   });
 
+  // 【補足】キー押下を再現するヘルパー。Key オブジェクトを組み立てて登録済みハンドラーに渡す。
+  // ハンドラーが未登録（フォーカスが無い・リストが空）なら例外にして、テストの前提ミスを早く気付けるようにする。
+  // overrides で ctrl などの修飾キーを上書きできる（Partial<Key> は Key の全プロパティを省略可能にした型）。
   const pressKey = (
     name: string,
     sequence: string = name,
@@ -73,6 +93,9 @@ describe('useSelectionList', () => {
     });
   };
 
+  // 【補足】初期の選択位置（activeIndex）の決め方を検証する。
+  // initialIndex が無効項目なら下方向に次の有効項目を探し（末尾まで無ければ先頭へ回り込む）、
+  // 範囲外なら 0、全項目が無効なら指定位置のまま、というルール。
   describe('Initialization', () => {
     it('should initialize with the default index (0) if enabled', () => {
       const { result } = renderHook(() =>
@@ -162,6 +185,9 @@ describe('useSelectionList', () => {
     });
   });
 
+  // 【補足】上下移動のキー操作。矢印キーに加えて Vim 風の j/k、readline（bash などの行編集）
+  // 風の Ctrl+N/Ctrl+P でも動くこと、無効項目のスキップ、端での回り込み、
+  // 位置が変わったときだけ onHighlight（ハイライト変更通知）が呼ばれることを確認する。
   describe('Keyboard Navigation (Up/Down/J/K)', () => {
     it('should move down with "j" and "down" keys, skipping disabled items', () => {
       const { result } = renderHook(() =>
@@ -191,6 +217,7 @@ describe('useSelectionList', () => {
       );
       expect(result.current.activeIndex).toBe(0);
 
+      // 【補足】'\u000E' / '\u0010' は端末が Ctrl+N / Ctrl+P で送る制御文字。
       pressKey('n', '\u000E', { ctrl: true });
       expect(result.current.activeIndex).toBe(2);
 
@@ -260,6 +287,7 @@ describe('useSelectionList', () => {
     });
   });
 
+  // 【補足】Enter（キー名 'return'）での決定。無効項目の上では onSelect を呼ばないこと。
   describe('Selection (Enter)', () => {
     it('should call onSelect when "return" is pressed on enabled item', () => {
       renderHook(() =>
@@ -289,17 +317,24 @@ describe('useSelectionList', () => {
     });
   });
 
+  // 【補足】素早い連続入力でも「古い state（stale state）」を参照しないことを検証する。
+  // React の state 更新は次の描画まで反映されないため、ハンドラーが描画時点の activeIndex を
+  // クロージャで掴んでいると、連打したときに古い位置（A）で Enter が処理されてしまう。
+  // フック側は ref や reducer で最新値を参照してこれを防いでいる。
   describe('Keyboard Navigation Robustness (Rapid Input)', () => {
     it('should handle rapid navigation and selection robustly (avoiding stale state)', () => {
       const { result } = renderHook(() =>
         useSelectionList({
-          items, // A, B(disabled), C, D. Initial index 0 (A).
+          items, // A, B(disabled), C, D. Initial index 0 (A). （A、B（無効）、C、D。初期位置は 0（A）。）
           onSelect: mockOnSelect,
           onHighlight: mockOnHighlight,
         }),
       );
 
       // Simulate rapid inputs with separate act blocks to allow effects to run
+      // 素早い入力を再現する。effect が実行できるよう、act ブロックは押下ごとに分ける。
+      // 【補足】ハンドラーは最初に取得したものを使い続ける（再描画で差し替わったハンドラーを使わない）。
+      // 実際の端末でも、再描画が追いつく前に同じハンドラーへ複数のキーが届きうるため。
       if (!activeKeypressHandler) throw new Error('Handler not active');
 
       const handler = activeKeypressHandler;
@@ -317,6 +352,7 @@ describe('useSelectionList', () => {
       };
 
       // 1. Press Down. Should move 0 (A) -> 2 (C).
+      // 1. 下矢印を押す。0（A）から 2（C）へ移動するはず。
       act(() => {
         press('down');
       });
@@ -328,6 +364,7 @@ describe('useSelectionList', () => {
         press('down');
       });
       // 3. Press Enter. Should select D.
+      // 3. Enter を押す。D が選択されるはず。
       act(() => {
         press('return');
       });
@@ -346,13 +383,14 @@ describe('useSelectionList', () => {
     it('should handle ultra-rapid input (multiple presses in single act) without stale state', () => {
       const { result } = renderHook(() =>
         useSelectionList({
-          items, // A, B(disabled), C, D. Initial index 0 (A).
+          items, // A, B(disabled), C, D. Initial index 0 (A). （A、B（無効）、C、D。初期位置は 0（A）。）
           onSelect: mockOnSelect,
           onHighlight: mockOnHighlight,
         }),
       );
 
       // Simulate ultra-rapid inputs where all keypresses happen faster than React can re-render
+      // React が再描画するより速く、すべてのキー押下が起きる超高速入力を再現する
       act(() => {
         if (!activeKeypressHandler) throw new Error('Handler not active');
 
@@ -371,9 +409,10 @@ describe('useSelectionList', () => {
         };
 
         // All presses happen in same render cycle - React batches the state updates
-        press('down'); // Should move 0 (A) -> 2 (C)
-        press('down'); // Should move 2 (C) -> 3 (D)
-        press('return'); // Should select D
+        // すべての押下が同じ描画サイクル内で起きる — React は state 更新をまとめて（バッチ処理して）反映する
+        press('down'); // Should move 0 (A) -> 2 (C) （0（A）→ 2（C）へ移動するはず）
+        press('down'); // Should move 2 (C) -> 3 (D) （2（C）→ 3（D）へ移動するはず）
+        press('return'); // Should select D （D が選択されるはず）
       });
 
       expect(result.current.activeIndex).toBe(3);
@@ -384,6 +423,8 @@ describe('useSelectionList', () => {
     });
   });
 
+  // 【補足】isFocused とリストの空/非空に応じて、キー入力ハンドラーが有効/無効になることを検証する。
+  // 画面に複数のリストがあるとき、フォーカスの無いリストがキー入力を奪わないようにするため。
   describe('Focus Management (isFocused)', () => {
     it('should activate the keypress handler when focused (default) and items exist', () => {
       const { result } = renderHook(() =>
@@ -434,6 +475,13 @@ describe('useSelectionList', () => {
     });
   });
 
+  // 【補足】showNumbers: true のとき、数字キーで「n 番目の項目」を直接選べる機能のテスト。
+  // 仕組み:
+  // 1. 押された数字をバッファーに貯め、該当項目をハイライトする。
+  // 2. その数字の後ろにさらに桁を足すと別の項目になりうる（例: 15 件中の「1」→「10〜15」）なら、
+  //    1000ms（NUMBER_INPUT_TIMEOUT_MS）待ってから決定する。
+  // 3. これ以上桁を足しても範囲外（例: 4 件中の「3」→「30」は無い）なら即座に決定する。
+  // タイマーを扱うため vi.useFakeTimers() で時間を手動で進める。
   describe('Numeric Quick Selection (showNumbers=true)', () => {
     beforeEach(() => {
       vi.useFakeTimers();
@@ -534,6 +582,7 @@ describe('useSelectionList', () => {
         }),
       );
 
+      // 【補足】4 件しかないリストで「5」は範囲外なので、バッファーは破棄され何も起きない。
       pressNumber('5');
 
       expect(result.current.activeIndex).toBe(0);
@@ -563,6 +612,7 @@ describe('useSelectionList', () => {
       expect(vi.getTimerCount()).toBe(1);
 
       // Press '1', then '0' (Item 10, index 9)
+      // '1'、続けて '0' を押す（Item 10、インデックス 9）
       pressNumber('1');
       pressNumber('0');
 
@@ -580,19 +630,19 @@ describe('useSelectionList', () => {
       );
 
       pressNumber('0');
-      act(() => vi.advanceTimersByTime(1000)); // Timeout the '0' input
+      act(() => vi.advanceTimersByTime(1000)); // Timeout the '0' input （'0' の入力をタイムアウトさせる）
 
       pressNumber('1');
       expect(mockOnSelect).not.toHaveBeenCalled(); // Should be waiting for second digit（2桁目の入力を待っているはずです。）
 
-      act(() => vi.advanceTimersByTime(1000)); // Timeout '1'
+      act(() => vi.advanceTimersByTime(1000)); // Timeout '1' （'1' をタイムアウトさせる）
       expect(mockOnSelect).toHaveBeenCalledWith('Item 1');
     });
 
     it('should highlight but not select a disabled item (immediate selection case)', () => {
       const { result } = renderHook(() =>
         useSelectionList({
-          items: shortList, // B (index 1, number 2) is disabled
+          items: shortList, // B (index 1, number 2) is disabled （B（インデックス 1、番号 2）は無効）
           onSelect: mockOnSelect,
           onHighlight: mockOnHighlight,
           showNumbers: true,
@@ -663,6 +713,7 @@ describe('useSelectionList', () => {
 
       pressNumber('3');
       // Should select '3', not '13'
+      // '13' ではなく '3' が選ばれるはず
       expect(result.current.activeIndex).toBe(2);
     });
 
@@ -677,6 +728,7 @@ describe('useSelectionList', () => {
 
       pressNumber('1');
 
+      // 【補足】Enter で即決定し、保留中のタイマーも消えるので、時間が経っても二重に onSelect されない。
       pressKey('return');
       expect(mockOnSelect).toHaveBeenCalledTimes(1);
 
@@ -689,6 +741,11 @@ describe('useSelectionList', () => {
     });
   });
 
+  // 【補足】props（initialIndex や items）が後から変わったときの追従を検証する。
+  // - initialIndex が変われば、ユーザー操作後でも新しい値に合わせる。
+  // - items が「内容は同じだが別の配列」で渡されても選択位置をリセットしない（深い比較で判定）。
+  //   呼び出し側が描画ごとに配列を作り直すのはよくあるため、これが無いと操作のたびに選択が戻ってしまう。
+  // - items の内容が変われば、範囲外・無効化に応じて位置を補正する。
   describe('Reactivity (Dynamic Updates)', () => {
     it('should update activeIndex when initialIndex prop changes', () => {
       const { result, rerender } = renderHook(
@@ -769,7 +826,7 @@ describe('useSelectionList', () => {
         { value: 'X', key: 'X' },
         { value: 'Y', key: 'Y' },
       ];
-      rerender({ items: shorterItems }); // Length 2
+      rerender({ items: shorterItems }); // Length 2 （長さ 2）
 
       // The useEffect syncs based on the initialIndex (3) which is now out of bounds. It defaults to 0.
       //
@@ -981,9 +1038,14 @@ describe('useSelectionList', () => {
 
       rerender({ items: newItems });
 
+      // 【補足】先頭に D が追加されて既存項目が 1 つずつ後ろにずれたので、
+      // 選択中だった A（旧 1）も新しい位置 2 に移る。
+      // フックは移動後の項目を key（activeKey）で追跡し、items が変わっても同じ項目を選び続ける。
       expect(result.current.activeIndex).toBe(2);
     });
 
+    // 【補足】描画のたびに同じ内容の items 配列を新規作成しても、無限再描画や選択位置のリセットが
+    // 起きないことを確認する。useEffect で tick を 1 回だけ進めて再描画を強制している。
     it('should handle equivalent items regenerated on each render', () => {
       const { result } = renderHook(() => {
         const [tick, setTick] = useState(0);
@@ -1034,6 +1096,8 @@ describe('useSelectionList', () => {
     });
   });
 
+  // 【補足】アンマウント（コンポーネントが画面から消える）時に、数字入力の待機タイマーが
+  // 解除されることを確認する。解除しないと、消えたダイアログに対して後から onSelect が発火してしまう。
   describe('Cleanup', () => {
     beforeEach(() => {
       vi.useFakeTimers();
@@ -1077,6 +1141,9 @@ describe('useSelectionList', () => {
     });
   });
 
+  // 【補足】disableVimNav: true のとき、修飾キー無しの j/k による移動を無効にする。
+  // 文字入力を伴う画面（検索欄付きのリストなど）で j/k を文字として入力できるようにするため。
+  // Ctrl+N や矢印キーでの移動は引き続き使えることも確認する。
   describe('disableVimNav', () => {
     it('bare j does NOT dispatch MOVE_DOWN when disableVimNav is true', () => {
       const { result } = renderHook(() =>
@@ -1134,6 +1201,8 @@ describe('useSelectionList', () => {
     });
   });
 
+  // 【補足】selectIndex はマウスクリックなどで「その行を選んで即決定」するための API。
+  // 無効項目を指定した場合は移動も決定もしない。
   describe('selectIndex (click-to-choose)', () => {
     it('moves the active index to the target and selects it', () => {
       const { result } = renderHook(() =>
@@ -1167,7 +1236,7 @@ describe('useSelectionList', () => {
         useSelectionList({ items, onSelect: mockOnSelect }),
       );
       act(() => {
-        result.current.selectIndex(1); // 'B' is disabled
+        result.current.selectIndex(1); // 'B' is disabled （'B' は無効）
       });
       expect(result.current.activeIndex).toBe(0);
       expect(mockOnSelect).not.toHaveBeenCalled();

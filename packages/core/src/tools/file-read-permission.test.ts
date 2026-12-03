@@ -27,12 +27,24 @@ import {
 import { WorkspaceContext } from '../utils/workspaceContext.js';
 import { getFileReadDefaultPermission } from './file-read-permission.js';
 
+// 【補足】このファイルの役割: getFileReadDefaultPermission()（file-read-permission.ts）の単体テスト。
+// この関数は read_file などの読み取り系ツールが、確認なしで読んでよい（'allow'）か、ユーザーに確認する
+// （'ask'）かを決める。ワークスペース内と、許可リストのルート（プロジェクト一時ディレクトリ、スキル、
+// 拡張機能、計画、ワークフロー、自動メモリ等）配下は 'allow'、それ以外は 'ask'。
+// 最重要の検証は「許可リストのルート内に置かれたシンボリックリンク経由で、外部の秘密ファイル
+// （secretFile）を確認なしに読めてはいけない」こと。各テストは一時ディレクトリに実ファイル・
+// 実シンボリックリンクを作って判定する（Windows ではシンボリックリンクのテストをスキップ）。
+
 const skipOnWindows = process.platform === 'win32';
 
 /**
  * Layout built once for the whole suite. The temp base is realpath'd up front
  * so assertions do not depend on macOS resolving `/var` to `/private/var`
  * partway through a comparison.
+ *
+ * 日本語
+ * スイート全体で一度だけ作るディレクトリ構成。一時ディレクトリの基点は最初に realpath で実パスに解決しておく。
+ * macOS では `/var` が途中で `/private/var` に解決されることがあり、比較結果がそれに左右されないようにするため。
  */
 interface Layout {
   base: string;
@@ -46,7 +58,7 @@ interface Layout {
   userWorkflowsDir: string;
   workflowRunsDir: string;
   memoryBaseDir: string;
-  /** Outside the workspace and outside every allow-listed root. */
+  /** Outside the workspace and outside every allow-listed root. （ワークスペース外かつ、どの許可リストのルートにも属さない場所。秘密ファイルの置き場） */
   secretsDir: string;
   secretFile: string;
 }
@@ -54,6 +66,7 @@ interface Layout {
 let layout: Layout;
 let originalMemoryBaseDir: string | undefined;
 
+// 【補足】判定関数が参照する Config のメソッドだけを持つモック。各許可ルートのパスを layout から返す。
 function makeConfig(overrides: { plansDir?: string } = {}): Config {
   const workspaceContext = new WorkspaceContext(layout.workspace);
   return {
@@ -73,6 +86,10 @@ function permissionFor(requestedPath: string) {
   return getFileReadDefaultPermission(makeConfig(), requestedPath);
 }
 
+// 【補足】ターンごとのスキルスナップショット（runWithTurnSkillSnapshot）の検証。スキルの SKILL.md は
+// ターン開始時に別の場所（turn-skills/）へ複製（staged）されることがある。複製先は通常 'ask' だが、
+// そのターンの中では元ファイル（sourceFilePath）と同じ判定（ここではワークスペース内なので 'allow'）になる。
+// ターンの外に出れば再び 'ask' に戻り、関係ない秘密ファイルは中でも 'ask' のまま。
 it('uses the original Skill file policy only inside the captured turn', () => {
   const original = path.join(layout.workspace, 'fixture', 'SKILL.md');
   const staged = path.join(layout.base, 'turn-skills', 'SKILL.md');
@@ -106,6 +123,8 @@ it('uses the original Skill file policy only inside the captured turn', () => {
   expect(permissionFor(staged)).toBe('ask');
 });
 
+// 【補足】スイート開始時に一度だけ、ワークスペース・各許可ルート・秘密ディレクトリを作り、
+// 秘密ファイル（中身 'SENTINEL-SECRET'）を置く。
 beforeAll(() => {
   const base = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-file-read-perm-')),
@@ -145,11 +164,16 @@ beforeAll(() => {
 
   // Keep the auto-memory branch hermetic: point it at an empty temp base so no
   // candidate below can accidentally land inside a real ~/.qwen/memories.
+  //
+  // 日本語
+  // 自動メモリの判定を外部環境から切り離す（hermetic にする）: 空の一時ディレクトリを指すようにし、
+  // 以下のテスト対象パスが誤って本物の ~/.qwen/memories 内に該当しないようにする。
   originalMemoryBaseDir = process.env['QWEN_CODE_MEMORY_BASE_DIR'];
   process.env['QWEN_CODE_MEMORY_BASE_DIR'] = layout.memoryBaseDir;
   clearAutoMemoryRootCache();
 });
 
+// 【補足】環境変数を元に戻し、メモリルートのキャッシュを消して一時ディレクトリを削除する。
 afterAll(() => {
   if (originalMemoryBaseDir === undefined) {
     delete process.env['QWEN_CODE_MEMORY_BASE_DIR'];
@@ -160,6 +184,7 @@ afterAll(() => {
   fs.rmSync(layout.base, { recursive: true, force: true });
 });
 
+// 【補足】Storage の静的メソッド（ホームディレクトリ配下の実パスを返す）を一時ディレクトリに差し替える。
 beforeEach(() => {
   vi.spyOn(Storage, 'getGlobalTempDir').mockReturnValue(layout.globalTempDir);
   vi.spyOn(Storage, 'getUserExtensionsDir').mockReturnValue(
@@ -176,6 +201,7 @@ afterEach(() => {
 });
 
 describe('getFileReadDefaultPermission', () => {
+  // 【補足】基本の包含判定: 許可された場所の中なら allow、外なら ask。
   describe('baseline containment', () => {
     it('allows a real file inside the workspace', () => {
       const file = path.join(layout.workspace, 'src.ts');
@@ -189,6 +215,9 @@ describe('getFileReadDefaultPermission', () => {
       expect(permissionFor(file)).toBe('allow');
     });
 
+    // 【補足】worktree に移動した後でも、プロジェクトメモリは起動時に紐付いた所有者（owner: 起動時の cwd と
+    // メモリ基点）で解決したパスなら allow、現在のワークスペースから素朴に解決した別のパスは ask。
+    // vi.stubEnv で環境変数 QWEN_CODE_MEMORY_LOCAL を未設定にしている（afterEach で unstubAllEnvs により復元）。
     it('allows project memory through the bound owner after a worktree move', () => {
       vi.stubEnv('QWEN_CODE_MEMORY_LOCAL', undefined);
       const config = makeConfig();
@@ -213,6 +242,10 @@ describe('getFileReadDefaultPermission', () => {
     it('allows a not-yet-created file under a real allow-listed root', () => {
       // The nearest-existing walk must not downgrade a legitimate root just
       // because the leaf is absent — write/edit pre-reads hit this constantly.
+      //
+      // 日本語
+      // 「存在する最も近い祖先までさかのぼる」処理は、末端のファイルが無いという理由だけで正当なルートを
+      // ask に格下げしてはいけない。write/edit の事前読み込みはこのケースに頻繁に当たる。
       expect(
         permissionFor(path.join(layout.projectTempDir, 'absent.txt')),
       ).toBe('allow');
@@ -221,6 +254,10 @@ describe('getFileReadDefaultPermission', () => {
     // Every workflow result and completion notification names a path under
     // the run dir — the resume journal above all — so reading one back must
     // not stall on a confirmation prompt the model cannot answer.
+    //
+    // 日本語
+    // ワークフローの結果や完了通知はすべて実行ディレクトリ配下のパス（特に再開用のジャーナル）を示す。
+    // それを読み返すときに、モデルには答えられない確認プロンプトで止まってはいけない。
     it('allows a workflow run journal', () => {
       const journal = path.join(
         layout.workflowRunsDir,
@@ -263,6 +300,12 @@ describe('getFileReadDefaultPermission', () => {
   // a symlink by where it SITS, and every root below is agent-writable — so
   // the old check handed out a silent `allow` for any file on the host, with
   // no confirmation prompt at all.
+  //
+  // 日本語
+  // このスイートが存在する理由となった回帰。文字列上の `path.resolve` は、シンボリックリンクを「置かれている場所」で
+  // 判定してしまう。そして以下のルートはすべてエージェントが書き込める場所である。そのため以前の判定は、
+  // エージェントがルート内にリンクを作るだけで、ホスト上の任意のファイルを確認プロンプト一切なしに 'allow' していた。
+  // 【補足】正しくはリンク先を realpath で解決した実体の場所で判定する。describe.skipIf は条件が真ならスキップする。
   describe.skipIf(skipOnWindows)(
     'symlinks planted inside an allow-listed root',
     () => {
@@ -277,6 +320,7 @@ describe('getFileReadDefaultPermission', () => {
         ['workflow-runs-dir', () => layout.workflowRunsDir],
       ];
 
+      // 【補足】各ルート内に秘密ファイルへのファイルシンボリックリンクを作り、それが ask になることを確認する。
       it.each(roots)('asks for a file symlink under the %s', (name, root) => {
         const link = path.join(root(), `escape-${name}`);
         fs.symlinkSync(layout.secretFile, link);
@@ -292,11 +336,17 @@ describe('getFileReadDefaultPermission', () => {
       it('asks for a dangling symlink whose target is outside', () => {
         // fs.existsSync() follows links and reports a dangling one as missing,
         // so a naive nearest-existing walk would stop at the root and allow it.
+        //
+        // 日本語
+        // fs.existsSync() はリンクをたどるので、リンク先が存在しない（dangling）リンクを「存在しない」と報告する。
+        // そのため素朴に「存在する最も近い祖先」をさかのぼると、ルートで止まって allow してしまう。
+        // 後でリンク先にファイルが作られると、外部ファイルを読めてしまうため ask にする必要がある。
         const link = path.join(layout.plansDir, 'dangling');
         fs.symlinkSync(path.join(layout.secretsDir, 'not-yet-created'), link);
         expect(permissionFor(link)).toBe('ask');
       });
 
+      // 【補足】外部を指すディレクトリリンクの先にある、まだ存在しないファイルも ask になる。
       it('asks for a not-yet-created file behind an escaping dir symlink', () => {
         const realNested = path.join(layout.base, 'real-nested');
         fs.mkdirSync(realNested, { recursive: true });
@@ -307,6 +357,8 @@ describe('getFileReadDefaultPermission', () => {
     },
   );
 
+  // 【補足】逆に、許可ルート自体がシンボリックリンクとして設定されている場合は、ルート側も要求パス側も
+  // 実パスに正規化（canonicalize）して比較するので、正当なアクセスは allow のままであることを確認する。
   describe.skipIf(skipOnWindows)(
     'symlinked roots still match, because both sides are canonicalized',
     () => {
@@ -321,8 +373,10 @@ describe('getFileReadDefaultPermission', () => {
         const config = makeConfig({ plansDir: linkedPlans });
 
         // Requested by real path while the configured root is the symlink.
+        // 設定上のルートがリンクで、要求は実パスで来た場合。
         expect(getFileReadDefaultPermission(config, file)).toBe('allow');
         // ...and by the symlink while the file resolves to the real path.
+        // …そして要求がリンク経由で来て、ファイルは実パスに解決される場合。
         expect(
           getFileReadDefaultPermission(
             config,

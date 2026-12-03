@@ -30,11 +30,18 @@
  * IN THE SOFTWARE.
  */
 
+// 【補足】このファイルの役割: 子要素のテキストにグラデーション色を付ける Ink 部品（OSS の ink-gradient を
+// 取り込んで（vendored）改変したもの）。起動ロゴなどの装飾に使われ、主な利用元は
+// components/ThemedGradient.tsx と components/ColorsDisplay.tsx。
+// 仕組み: Ink の <Transform> は子要素を描画した後の文字列を受け取って加工できる。ここで
+// 1) 既存の ANSI 色コードを stripAnsi で除去 → 2) gradient-string で 1 文字ずつ色を付け直す。
+// ライブラリ本体ではなく取り込み版を使うのは、CLI が独自に同梱する Ink と組み合わせるため（ヘッダー参照）。
 import type { FC, ReactNode } from 'react';
 import { Transform } from 'ink';
 import gradientString from 'gradient-string';
 import stripAnsi from 'strip-ansi';
 
+// 【補足】gradient-string に組み込まれているグラデーションの名前一覧（文字列リテラルのユニオン型）。
 export type GradientName =
   | 'cristal'
   | 'teen'
@@ -72,6 +79,8 @@ export type Props = {
   readonly colors?: GradientColors;
 };
 
+// 【補足】name と colors はどちらか一方だけ必須。両方/どちらも無しは描画時に例外を投げる
+// （元ライブラリでは propTypes で実行時検査していた制約を、ここで手動検査している）。
 const Gradient: FC<Props> = (props) => {
   if (props.name && props.colors) {
     throw new Error('The `name` and `colors` props are mutually exclusive');

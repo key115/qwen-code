@@ -29,11 +29,28 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: 常駐ワークスペースの回収（reclaim）処理を行うプロセスが、DB コミットの直前/直後で
+// 強制終了（kill -9 相当）されても、DB 上の状態が「全部保持」か「全部解放」のどちらかに必ずそろう
+// （中途半端な状態が残らない＝原子性）ことを、実際の MySQL と子プロセスで確認するクラッシュテスト。
+// このクラス自身が main() を持ち、子プロセス側の処理（回収の実行と、指定タイミングでの停止）も担う。
 class ResidentWorkspaceReclamationProcessMySqlIT {
     private static final ObjectMapper JSON = new ObjectMapper();
     @TempDir
     private Path directory;
 
+    // 【補足】パラメーター cut は子プロセスを止めるタイミング:
+    // - "before-receipt" / "after-receipt": 後始末の受領記録（PLATFORM_CLEANED）をコミットする直前 / 直後
+    // - "before" / "after": 最終的な解放（RELEASED）をコミットする直前 / 直後
+    // 手順:
+    // 1. 親（このテスト）で稼働状態→退役開始→回収準備→Pod 削除→後始末完了まで進める。
+    //    finalizer 更新は 503 を返すようにして、親側では最終段階まで進まないようにする。
+    //    "before"/"after" の場合は親で reclaim して PLATFORM_CLEANED まで進めておく。
+    // 2. 状態を JSON ファイルに書き出し、子プロセス（main）を起動して reclaim させる。
+    // 3. 子は指定タイミングで "cut" ファイルを作って待機し、親はそれを検知して子を強制終了する。
+    // 4. 親で DB 状態を確認: after なら全て RELEASED、それ以外は直前の状態のまま（ストレージは RESERVED、
+    //    バインディングは DRAINING）。
+    // 5. 未完了なら親で reclaim を再実行して RELEASED に到達できること（再開可能性）、
+    //    完了後の reclaim は Kubernetes API に一切触れずに RELEASED を返すこと（冪等性）を確認する。
     @ParameterizedTest
     @ValueSource(strings = {"before-receipt", "after-receipt", "before", "after"})
     @Timeout(45)
@@ -64,6 +81,7 @@ class ResidentWorkspaceReclamationProcessMySqlIT {
             command.environment().put("RECLAMATION_MYSQL_PASSWORD", System.getProperty("mysql.password", ""));
             var child = command.redirectErrorStream(true).redirectOutput(log.toFile()).start();
             try {
+                // 【補足】子が "cut" ファイルを作る（＝指定タイミングに到達する）まで最大 20 秒ポーリングで待つ。
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
                 while (!Files.exists(directory.resolve("cut")) && child.isAlive() && System.nanoTime() < deadline) {
                     Thread.sleep(25);
@@ -83,6 +101,7 @@ class ResidentWorkspaceReclamationProcessMySqlIT {
                 }
                 assertThat(fixture.jdbc.queryForObject("SELECT active_binding_id FROM ma_runtime_slot", String.class)).isNull();
                 assertThat(fixture.storage.inspect(fixture.mapping.registration()).revision()).isEqualTo(2);
+                // 【補足】すべてのメソッド呼び出しを記録するだけのモックを渡し、呼ばれなかったことを verifyNoInteractions で確認する。
                 var unused = ResidentRetirementFixture.maintenanceMethods(mock(KubernetesHttpRuntimeClient.class));
                 assertThat(new com.alibaba.qwen.code.managedagent.workspace.runtime.ResidentWorkspaceRetirementService(fixture.store()).reclaim(fixture.request, unused).state()).isEqualTo("RELEASED");
                 verifyNoInteractions(unused);
@@ -94,6 +113,10 @@ class ResidentWorkspaceReclamationProcessMySqlIT {
         }
     }
 
+    // 【補足】子プロセス側の入口。親が書いた JSON（マッピング・要求・cut・疑似クラスタ状態）を読み込み、
+    // コミット処理を横取りする DataSourceTransactionManager のサブクラスを使って reclaim を実行する。
+    // doCommit() をオーバーライドし、ma_operation の状態を見て指定タイミングなら awaitKill() で停止する。
+    // DB 接続情報は環境変数 RECLAMATION_MYSQL_* で受け取る。
     public static void main(String[] args) throws Exception {
         Path input = Path.of(args[0]);
         var document = JSON.readTree(input.toFile());
@@ -122,6 +145,7 @@ class ResidentWorkspaceReclamationProcessMySqlIT {
         var api = ResidentRetirementFixture.maintenanceMethods(mock(KubernetesHttpRuntimeClient.class));
         var objects = JSON.convertValue(document.get("objects"),
                 new com.fasterxml.jackson.core.type.TypeReference<Map<String, Map<String, Object>>>() { });
+        // 【補足】"before"/"after" の場合は Pod などの個別取得で null（＝既に存在しない）を返し、最終解放まで進ませる。
         when(api.get(anyString(), anyString(), anyString())).thenAnswer(call -> CompletableFuture.completedFuture(
                 cut.endsWith("receipt") ? objects.get(call.<String>getArgument(0)) : null));
         when(api.getCluster(anyString(), anyString())).thenAnswer(call -> CompletableFuture.completedFuture(objects.get(call.<String>getArgument(0))));
@@ -132,6 +156,7 @@ class ResidentWorkspaceReclamationProcessMySqlIT {
         new com.alibaba.qwen.code.managedagent.workspace.runtime.ResidentWorkspaceRetirementService(new ResidentWorkspaceRetirementStore(jdbc, manager, bindings, List.of(selected), JSON)).reclaim(request, api);
     }
 
+    // 【補足】"cut" ファイルを作って親に合図し、親に強制終了されるのを待つ。30 秒以内に殺されなければ例外で失敗させる。
     private static void awaitKill(Path input) {
         try {
             Files.writeString(input.resolveSibling("cut"), "ready");

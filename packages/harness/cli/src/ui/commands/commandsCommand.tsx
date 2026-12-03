@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド /commands の定義。カスタムコマンド
+// （ユーザーが用意したコマンド定義ファイル）を読み直したうえで、利用可能な全スラッシュコマンドを
+// CommandsList ダイアログで一覧表示する。
 import {
   type CommandContext,
   type SlashCommand,

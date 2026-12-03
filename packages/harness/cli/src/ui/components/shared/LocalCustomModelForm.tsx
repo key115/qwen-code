@@ -32,6 +32,18 @@ import { useRegisterHints } from '../../contexts/HintRegistryContext.js';
 import { useI18nService } from '../../i18n/index.js';
 import { theme } from '../../semantic-colors.js';
 
+// 【補足】このファイルの役割: カスタムモデル（ユーザーが登録する OpenAI / Anthropic / Gemini 互換の
+// LLM エンドポイント）を新規登録・編集するための多画面フォーム。
+// - 新規登録: ./CustomModelWizard.tsx から開かれ、保存時に createLocalProviderFromTui() が
+//   実際にエンドポイントへ確認リクエストを送り（接続チェック）、成功したらユーザー設定に保存する。
+// - 編集: edit を渡して開かれ（../ModelSelector.tsx から）、updateLocalModelFromTui() で上書きする。
+// 画面（Page）の遷移:
+//   form（基本項目一覧）─ 項目選択 → input（1 項目のテキスト入力）→ form に戻る
+//   form → capabilities（コンテキスト長・最大出力・画像入力・思考制御）→ thinking → modes / levels
+//   form → review（確認）→ 保存。コンテキスト長が未設定なら budget（128K 既定値を使う警告）を挟む。
+// 状態はすべて useReducer の 1 つの State にまとめ、ページ切り替えも state.page の書き換えで表現する。
+
+// 【補足】form 画面で編集できるテキスト項目。ユニオン型なので、これ以外の文字列はコンパイルエラーになる。
 type Field =
   | 'baseUrl'
   | 'model'
@@ -48,11 +60,20 @@ type Page =
   | 'levels'
   | 'review'
   | 'budget';
+// 【補足】設定スキーマの型から「思考（thinking / extended reasoning）設定」部分の型を取り出している。
+// NonNullable<X> は X から null / undefined を除いた型。capabilities も thinking も省略可能なので 2 回剥がす。
+// Level は supportedEffortLevels 配列の要素型（[number] で配列の要素型を参照する TypeScript の書き方）。
 type Thinking = NonNullable<
   NonNullable<CustomProviderModelSetting['capabilities']>['thinking']
 >;
 type Level = NonNullable<Thinking['supportedEffortLevels']>[number];
 const levels: Level[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+// 【補足】フォーム全体の状態。
+// - page / field: 表示中の画面と、input 画面で編集中の項目
+// - focus: 各メニューの初期カーソル位置
+// - selections: ページごとに最後にハイライトした項目キー（戻ってきたときにカーソル位置を復元する）
+// - baseUrl / apiKey: プロバイダー単位の設定。model: モデル単位の設定（モデル ID・表示名・能力など）
+// - saving / checking: 保存中 / 接続チェック中（checking 中だけ Esc でチェックを中断できる）
 interface State {
   page: Page;
   field: Field;
@@ -69,6 +90,11 @@ type Action =
   | { type: 'remember'; page: Page; key: string }
   | { type: 'patch'; patch: Partial<State> }
   | { type: 'model'; patch: Partial<CustomProviderModelSetting> };
+// 【補足】アクションは判別可能なユニオン（discriminated union）。type の値で中身の形が決まる。
+// - remember: ページごとの最終ハイライト位置を記録
+// - patch: State の一部を上書き
+// - model: state.model の一部を上書きし、モデル設定が変わったのでエラー表示を消す
+// いずれも既存オブジェクトを変更せずスプレッド構文で新しいオブジェクトを作る（React の不変更新の作法）。
 function reducer(state: State, action: Action): State {
   if (action.type === 'remember')
     return {
@@ -115,13 +141,21 @@ export function LocalCustomModelForm({
     saving: false,
     checking: false,
   });
+  // 【補足】新規登録時のプロバイダー ID は「custom-<UUID>」のようにランダム生成し、useRef で再描画をまたいで固定する
+  // （描画のたびに UUID が変わると、保存時の ID が画面表示時と食い違うため）。
   const providerId = useRef(
     edit?.providerId ?? `${providerIdPrefix}-${randomUUID()}`,
   );
+  // 【補足】saving は二重保存防止フラグ（state.saving は表示用、こちらは即時判定用）。
+  // checkController は接続チェック中の HTTP リクエストを中断するための AbortController。
   const saving = useRef(false);
   const checkController = useRef<AbortController | undefined>(undefined);
   const keyMatchers = useKeyMatchers();
+  // 【補足】アンマウント時（フォームが閉じられたとき）に実行中の接続チェックを中断するクリーンアップ。
+  // useEffect のコールバックが返す関数がクリーンアップとして呼ばれる。
   useEffect(() => () => checkController.current?.abort(), []);
+  // 【補足】接続チェック中（state.checking）だけ有効なキー処理。Esc でチェックを中断する。
+  // 中断されると save() の catch でフォーム画面に戻る。
   useKeypress(
     (key) => {
       if (keyMatchers[Command.ESCAPE](key)) {
@@ -132,6 +166,7 @@ export function LocalCustomModelForm({
     },
     { isActive: state.checking },
   );
+  // 【補足】dispatch を短く呼ぶための小さなヘルパー群。go(page) はページ遷移でエラーとカーソル位置をリセットする。
   const patch = (patch: Partial<State>) => dispatch({ type: 'patch', patch });
   const modelPatch = (patch: Partial<CustomProviderModelSetting>) =>
     dispatch({ type: 'model', patch });
@@ -141,6 +176,8 @@ export function LocalCustomModelForm({
     modelPatch({
       capabilities: { ...state.model.capabilities, thinking: value },
     });
+  // 【補足】以下は表示用の文字列: api（API 種別の表示名）、context（コンテキスト長。未設定なら既定 128K の旨）、
+  // thinkingLabel（思考制御の要約。未設定なら「—」、努力レベルがあればその一覧）、labels（項目名）。
   const api =
     protocol === 'anthropic'
       ? 'Anthropic · Messages'
@@ -181,6 +218,15 @@ export function LocalCustomModelForm({
   ]);
   const beginField = (field: Field, focus: number) =>
     patch({ page: 'input', field, focus, error: undefined });
+  // 【補足】保存処理。手順:
+  // 1. 二重実行を防ぎ、新規登録なら接続チェック中断用の AbortController を作る（編集時はチェックしない）。
+  // 2. 表示名が空ならモデル ID を表示名として使う。
+  // 3. 編集なら updateLocalModelFromTui()（API キーは入力があったときだけ上書き）、
+  //    新規なら createLocalProviderFromTui() を呼ぶ。新規では protocol に応じて認証方式を決める
+  //    （Anthropic: 'api-key'、Gemini: 'google-api-key'、OpenAI 系: 'bearer'＝Authorization: Bearer ヘッダー）。
+  //    接続チェックが終わり設定ファイルへの書き込みが始まる直前に onPersist が呼ばれ、以降は中断不可になる。
+  // 4. 成功したら onSaved(モデルキー, 適用できたか) で呼び出し元に通知する。
+  // 5. Esc で中断された場合はエラーにせずフォーム画面へ戻る。それ以外はエラー内容に応じたメッセージを表示。
   const save = async () => {
     if (saving.current) return;
     saving.current = true;
@@ -248,6 +294,11 @@ export function LocalCustomModelForm({
       patch({ saving: false, checking: false });
     }
   };
+  // 【補足】「確認して保存」選択時の入力検証。問題なければ review 画面へ進む。
+  // - Base URL: http/https のみ。ユーザー名・パスワード・クエリ・フラグメントを含む URL は拒否する
+  //   （認証情報を URL に埋め込ませない・API パスの組み立てを壊さないため）。new URL() が例外を投げる不正形式も同様。
+  // - モデル ID は必須。
+  // - Anthropic で努力レベルだけ選んで思考モードが未選択の設定は不完全として拒否する。
   const review = () => {
     try {
       // Existing environment references stay intact unless the URL was changed.
@@ -281,6 +332,12 @@ export function LocalCustomModelForm({
     }
     go('review');
   };
+  // 【補足】各ページ共通のメニュー描画ヘルパー。項目ごとに run（選択時の処理）を持たせ、
+  // RadioButtonSelect には value として key を渡し、選択されたら key から run を引いて実行する。
+  // - key に page と focus を含めることで、ページが変わるとコンポーネントを作り直し初期位置を反映させる。
+  // - 'capabilities' / 'review' / 'done' 項目の直前には 1 行の余白を入れてグループを区切る。
+  // - valueText（現在値）があれば項目名を 20 桁幅に揃え、その右に灰色で値を表示する。
+  // - 初期位置は「このページで最後にハイライトした項目」を優先し、無ければ initialIndex。
   const menu = (
     items: Array<{
       key: string;
@@ -346,12 +403,28 @@ export function LocalCustomModelForm({
       }}
     />
   );
+  // 【補足】テキスト項目 1 行分のメニュー項目を作る。必須項目（Base URL とモデル ID）には「 *」を付け、
+  // 選択されたら input ページへ遷移する。index は input から戻ったときのカーソル位置計算に使う。
   const fieldRow = (field: Field, value: string, index: number) => ({
     key: field,
     label: `${labels[field]}${field === 'baseUrl' || field === 'model' ? ' *' : ''}`,
     valueText: value || '—',
     run: () => beginField(field, index),
   });
+  // 【補足】以下の JSX は state.page ごとに表示内容を切り替える（`条件 && <要素>` は条件が真のときだけ描画）。
+  // - form: 編集時はモデル ID を変更不可として表示し、モデル ID 行を出さない（変えたい場合は新規登録する）。
+  //   API キーは入力済み・既存キーありなら伏せ字で表示する。
+  // - input: 1 項目の入力。数値項目（コンテキスト長・最大出力）は正の整数のみ受け付け、
+  //   コンテキスト長は空欄可（既定値扱い）、最大出力は必須。確定後は次の項目にカーソルを進めて form に戻る。
+  //   API キーは貼り付けた値をそのまま保持し、他の項目は前後の空白を除く。
+  // - capabilities: コンテキスト長・最大出力・画像入力（Vision）の切り替え・思考制御。ハイライト中の項目の説明を下に出す。
+  // - thinking: Anthropic のみ思考モード（modes）の設定があり、全プロトコル共通で努力レベル（levels）を選ぶ。
+  // - modes: adaptive / enabled のチェック切り替え。enabled なら思考トークン予算（budget_tokens）必須か、
+  //   両方選んだ場合は優先モードも選べる。外したモードに依存する設定は undefined に戻す。
+  // - levels: low〜max の努力レベルを複数選択。Anthropic 以外ではモード未設定なら 'enabled' を自動で補い、
+  //   順序は levels 配列の順に揃える。最後の 1 つを外すと supportsEffort を false にする。
+  // - review / budget: 入力内容の要約と保存ボタン。コンテキスト長未設定なら一度 budget ページで
+  //   「128K の予算を使うが、プロバイダーの上限は検証しない」と警告し、再度選択で保存する。
   return (
     <Box flexDirection="column">
       <Text bold>
@@ -807,6 +880,9 @@ export function LocalCustomModelForm({
     </Box>
   );
 }
+// 【補足】input ページで使う 1 項目分のテキスト入力。初期値 value からバッファを作る。
+// 呼び出し側で key={state.field} を指定しているため、編集項目が変わるとバッファごと作り直される。
+// mask は伏せ字表示用のオプションだが、現状このファイル内の呼び出しでは指定されていない（API キー入力中も伏せ字にならない）。
 function LocalTextInput({
   value,
   mask,
@@ -828,6 +904,7 @@ function LocalTextInput({
     />
   );
 }
+// 【補足】review 画面の「ラベル: 値」1 行。ラベルは 18 桁幅で揃え、長い値は折り返す。
 function Summary({ label, value }: { label: string; value: string }) {
   return (
     <Box>

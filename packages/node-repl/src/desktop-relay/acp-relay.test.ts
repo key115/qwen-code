@@ -13,6 +13,15 @@ import {
 } from './acp-relay.js';
 import { DESKTOP_RELAY_SERVER_NAME } from './constants.js';
 
+// 【補足】このファイルの役割: acp-relay.ts の AcpRelay（デスクトップ上の node_repl を、`qwen serve` デーモンへ
+// 逆方向の MCP サーバーとして公開する WebSocket クライアント）と buildAcpUrl() の単体テスト。
+// 本物の WebSocket は使わず、openSocket オプションに偽のソケットを注入して、送信フレーム・接続 URL・ヘッダーを記録する。
+// 検証するのは接続手順（initialize → mcp_register → mcp_registered）、MCP メッセージの中継、
+// キャンセル時の応答、登録の再試行上限、切断時に再接続しないこと、stop 時の登録解除。
+//
+// 【補足】Harness: テスト用の操作ハンドル。sent=リレーが送ったフレーム（JSON を解析済み）、handlers()=リレーが登録した
+// ソケットイベントハンドラ（open / message / close をテストから発火させる）、deliver()=デーモンからのフレーム受信を模擬して
+// 非同期処理が進むまで待つ。
 interface Harness {
   relay: AcpRelay;
   sent: Array<Record<string, unknown>>;
@@ -23,8 +32,10 @@ interface Harness {
   deliver: (frame: unknown) => Promise<void>;
 }
 
+// 【補足】setTimeout(0) で 1 ティック待ち、受信処理内の await（rpc.handle など）を進ませるヘルパー。
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+// 【補足】既定値で AcpRelay を組み立て、overrides で一部のオプションだけ差し替えられるようにする（Partial<T> は全プロパティを省略可能にした型）。
 function harness(overrides: Partial<AcpRelayOptions> = {}): Harness {
   const sent: Array<Record<string, unknown>> = [];
   let handlers: RelaySocketHandlers | undefined;
@@ -69,6 +80,7 @@ function harness(overrides: Partial<AcpRelayOptions> = {}): Harness {
   };
 }
 
+// 【補足】接続完了までの定型手順を進めるヘルパー: ソケット open → initialize の成功応答 → mcp_registered 受信。
 async function connect(h: Harness): Promise<void> {
   h.handlers().open();
   await h.deliver({
@@ -84,6 +96,7 @@ async function connect(h: Harness): Promise<void> {
 }
 
 describe('buildAcpUrl', () => {
+  // 【補足】http(s) → ws(s) への変換、ベースパスの保持、cwd 指定時はディレクトリを URL エンコードして /workspaces/<cwd>/acp ルートを選ぶこと。
   it('keeps the base path and picks the route for the workspace', () => {
     expect(buildAcpUrl('https://host:4170/base')).toBe(
       'wss://host:4170/base/acp',
@@ -98,6 +111,13 @@ describe('buildAcpUrl', () => {
 });
 
 describe('AcpRelay', () => {
+  // 【補足】正常な接続手順の確認:
+  // 1. run() で wss://.../acp に Bearer トークン付きで接続
+  // 2. open 後に ACP の initialize リクエストを送る
+  // 3. initialize 成功後、mcp_register（サーバー名 desktop-node-repl とセッション ID）を送る
+  // 4. mcp_registered を受けたら接続完了
+  // onPhase には connecting → registering → connected の順で状態が通知される。
+  // void h.relay.run() は Promise を待たずに走らせる（終了するのはリレーが止まったとき）。
   it('initializes, registers for the session, and reports connected', async () => {
     const phases: string[] = [];
     const h = harness({ onPhase: (phase) => phases.push(phase) });
@@ -127,6 +147,7 @@ describe('AcpRelay', () => {
     expect(phases).toEqual(['connecting', 'registering', 'connected']);
   });
 
+  // 【補足】デーモンからの mcp_message の payload（JSON-RPC リクエスト）を rpc.handle に渡し、その応答を同じ外側 id（corr-1）の mcp_message として返すこと。
   it('answers mcp_message frames through the rpc handler', async () => {
     const handle = vi.fn(async (message: unknown) => ({
       jsonrpc: '2.0',
@@ -155,6 +176,9 @@ describe('AcpRelay', () => {
     });
   });
 
+  // 【補足】既定の rpc.handle は undefined を返す（＝子プロセスの応答が無い、キャンセルされた呼び出しを模擬）。
+  // id 付きのリクエストなら、デーモン側のタイムアウトで MCP サーバーごと切断されないよう -32800（Request cancelled）で外側フレームを決着させる。
+  // 一方、id の無い通知（notifications/cancelled）には何も返さない（送信数が増えない）ことを確認する。
   it('settles the outer frame for a cancelled request but not a notification', async () => {
     const h = harness();
     void h.relay.run();
@@ -185,6 +209,7 @@ describe('AcpRelay', () => {
     h.relay.stop();
   });
 
+  // 【補足】登録失敗（mcp_error register_failed）を受けると mcp_register を再送し、maxRegisterAttempts 回失敗したら試行回数付きのメッセージで失敗終了し、ソケットを閉じること。
   it('retries a failed registration, then gives up', async () => {
     const h = harness({ maxRegisterAttempts: 2 });
     const ended = h.relay.run();
@@ -215,6 +240,11 @@ describe('AcpRelay', () => {
     expect(h.closed()).toBe(true);
   });
 
+  // 【補足】偽タイマー（vi.useFakeTimers）で時間を手動で進めて検証する:
+  // 1. initialize 後に登録応答が来ないまま 100ms 経過 → タイムアウトで 2 回目の mcp_register を送る
+  // 2. already_registered（前の登録がまだ処理中）を受けたら即失敗せず、もう一度タイムアウトまで待つ
+  // 3. 99ms ではまだ終わらず、100ms ちょうどで試行回数上限により失敗終了する
+  // 「処理中」の応答が続いても再試行が無限に延びない（上限内に収まる）ことを確認している。
   it('bounds retries while an earlier registration is still in flight', async () => {
     vi.useFakeTimers();
     const h = harness({ maxRegisterAttempts: 2, registerTimeoutMs: 100 });
@@ -254,6 +284,7 @@ describe('AcpRelay', () => {
     }
   });
 
+  // 【補足】ACP initialize がエラー応答なら acp_initialize_failed で終了すること。
   it('fails when the daemon rejects ACP initialize', async () => {
     const h = harness();
     const ended = h.relay.run();
@@ -270,6 +301,8 @@ describe('AcpRelay', () => {
     });
   });
 
+  // 【補足】接続後にソケットが閉じたら再接続せずに終了すること（再接続しない設計: このコンピューターの操作権が、
+  // 手元での再承認なしに復活しないようにするため）。1000（正常）/1001（離脱）は closed、1006（異常切断）は failed として報告する。
   it.each([1000, 1001, 1006])(
     'ends on close %s without reconnecting',
     async (code) => {
@@ -289,6 +322,7 @@ describe('AcpRelay', () => {
     },
   );
 
+  // 【補足】stop() でデーモンに mcp_unregister を送ってからソケットを閉じ、run() の Promise が stopped で解決すること。
   it('unregisters and closes on stop', async () => {
     const h = harness();
     const ended = h.relay.run();

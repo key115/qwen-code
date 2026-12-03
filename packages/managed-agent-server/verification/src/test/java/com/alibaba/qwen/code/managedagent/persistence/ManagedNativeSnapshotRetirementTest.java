@@ -13,7 +13,13 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: ネイティブジャーナルスナップショット（拡張機能の writer が公開する、ジャーナルの
+// ある時点の状態を表すスナップショット。ManagedNativeJournalSnapshots）の所有参照が、セッションの恒久退役時に
+// ManagedSessionRetirementStore.deleteOwnerBatch() で「上限付きのバッチ」で少しずつ解放されることを検証する。
 class ManagedNativeSnapshotRetirementTest {
+    // 【補足】retiring / protected の 2 セッションにスナップショットを 2 つずつ公開（retiring 側の参照は計 4 件になる）し、retiring だけ退役させる。
+    // バッチサイズ 1 で実行すると、参照数が 4 → 3 → 2 → 1 → 0 と 1 件ずつ減ることを確認し、
+    // 最後に protected のスナップショットは問題なく読めることを確認する（他セッションを巻き込まない）。
     @Test
     void permanentRetirementReleasesNativeOwnersInBoundedBatchesOnlyForItsSession() {
         var source = new JdbcDataSource();

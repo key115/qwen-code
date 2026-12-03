@@ -8,6 +8,10 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
+// 【補足】このファイルの役割: セッションに保存されたスキル（skills）のスナップショット JSON を読み戻す
+// JdbcManagedSessionSkills.decode() のエラー処理を検証する単体テスト。
+// 壊れた保存データはどんな壊れ方でもエラーコード session_skills_conflict に統一されること、そして
+// 診断のために元の原因（cause）が適切につながっていることを、3 種類の壊れ方で確認する。
 class JdbcManagedSessionSkillsDecodeTest {
     private final ObjectMapper json = new ObjectMapper();
     private final RequestDigests digests = new RequestDigests();

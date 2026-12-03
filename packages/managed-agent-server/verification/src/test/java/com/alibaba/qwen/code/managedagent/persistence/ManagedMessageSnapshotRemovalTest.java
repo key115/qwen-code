@@ -26,6 +26,12 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: 以前存在した「公開メッセージのスナップショット」（ma_snapshot テーブルや
+// managed-snapshot-page 等のリソースに一覧のコピーを保存する仕組み）が撤去された後の状態を検証するテスト。
+//   - スキーマにスナップショット用のテーブル・列が残っていないこと
+//   - スナップショットのコピー無しで、メッセージの具体化（materialize）とリプレイ範囲の計算が正しく動くこと
+//   - 置き換わった古いメッセージ本文リソースは回収（GC）され、ネイティブジャーナルのスナップショット（別物）は回収されないこと
+// keepAlive は H2 のインメモリ DB を保持するための接続（URL に DB_CLOSE_DELAY が無いので、全接続が閉じると DB が消える）。
 class ManagedMessageSnapshotRemovalTest {
     private static final String TENANT = "snapshot-removal-tenant";
     private final ObjectMapper json = new ObjectMapper();
@@ -58,6 +64,8 @@ class ManagedMessageSnapshotRemovalTest {
         keepAlive.close();
     }
 
+    // 【補足】初期化したスキーマを information_schema で調べ、必要なテーブル・列は残り、スナップショット用だけが無いこと、
+    // そして ManagedSchema.validate() が通ることを確認する。
     @Test
     void initializedSchemaOmitsOnlyPublicMessageSnapshotStorage() {
         assertThat(jdbc.queryForList("SELECT table_name FROM information_schema.tables"
@@ -74,6 +82,9 @@ class ManagedMessageSnapshotRemovalTest {
         ManagedSchema.validate(jdbc.getDataSource());
     }
 
+    // 【補足】イベント "before" を具体化 → "after" を追加（未具体化）した時点では、リプレイ範囲と射影済み番号は
+    // 具体化済みの位置（covered）を指す。再度具体化すると最新（head）まで進み、メッセージ本文は "beforeafter" に連結される。
+    // 回収対象は無く（runOnce が false）、スナップショットのコピーも作られない。
     @Test
     void materializationAndReplayCoverageWorkWithoutPersistedSnapshotCopies() throws Exception {
         event("message", "before");
@@ -100,6 +111,12 @@ class ManagedMessageSnapshotRemovalTest {
         assertNoPublicSnapshotCopies();
     }
 
+    // 【補足】手順:
+    //   1. 70,000 文字の大きな本文を具体化（本文は別リソースに保存される）→ 追記して再具体化すると本文リソースが新しくなる
+    //   2. 古い本文リソースは参照が外れ、保持期限（retention_until）が現在以前に設定される（回収待ち）
+    //   3. 参照付きのネイティブスナップショットのマニフェストを追加し、現在の本文の保持期限もわざと 0 にしておく
+    //   4. 回収器（ManagedProjectionResourceCollector）を実行 → 古い本文だけ COLLECTED（本文 NULL）になり、
+    //      参照が残る現在の本文は REFERENCED のまま（保持期限も解除）、ネイティブスナップショットは無傷
     @Test
     void collectorReclaimsReplacedMessageBodiesAndPreservesNativeSnapshotReferences() {
         event("large", "a".repeat(70_000));
@@ -148,6 +165,8 @@ class ManagedMessageSnapshotRemovalTest {
         assertNoPublicSnapshotCopies();
     }
 
+    // 【補足】ヘルパー: event() はテキスト差分の公開イベントを追加、materialize() はイベントをメッセージへ具体化（最大 100 件）、
+    // bodyKey()/bodyResourceId() は "large" メッセージの本文リソース参照とそのリソース ID を取り出す。
     private List<String> columns(String table) {
         return jdbc.queryForList("SELECT column_name FROM information_schema.columns"
                 + " WHERE table_schema = 'public' AND table_name = ?", String.class, table);

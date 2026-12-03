@@ -27,6 +27,37 @@
 //! exactly in lock-step with what `scripts/install.ps1` does (literally
 //! the same command). When `install.ps1` evolves, this code follows it
 //! for free.
+//!
+//! 日本語
+//! `qwen-cua-driver autostart {enable|disable|status|kick}` は、各 OS 標準の自動起動の仕組みを
+//! 登録・確認・即時実行するサブコマンド。これにより、利用者が起動用のコマンドを貼り付けなくても、
+//! 対話ログオンのたびに `qwen-cua-driver serve` が立ち上がる。
+//!
+//! ## プラットフォームごとの対応
+//!
+//! - **Windows**: タスクスケジューラに `qwen-cua-driver-serve` タスクを `LogonType: Interactive` で
+//!   登録する。これによりセッション 1 以降（利用者のデスクトップがあるセッション）で起動し、
+//!   セッション 0（サービス専用で画面を持たない）では起動しない。`scripts/install.ps1 -AutoStart`
+//!   と同じ処理で、インストールスクリプトがこのサブコマンドを呼べば登録ロジックを 1 か所にまとめられる。
+//! - **macOS / Linux**: 未実装。手動の手順（`launchctl` / `systemctl --user`）を案内するエラーを返す。
+//!   現状は `scripts/install-local.sh --autostart` が手動での登録を担う。
+//!
+//! ## なぜ外部コマンドを呼ぶのか（Windows）
+//!
+//! タスクスケジューラ 2.0 の COM API（`ITaskService`、`ITaskDefinition`、`ITaskFolder`、
+//! `IPrincipal` など）を Rust から直接使うと、実行主体（principal）を設定するまでに約 10 段の
+//! COM ラッパー呼び出しが必要で、BSTR の変換や「このメソッドは VARIANT、あちらは BSTR」といった
+//! 落とし穴も多い。PowerShell の `Register-ScheduledTask` コマンドレット（内部でタスクスケジューラ 2.0
+//! を使う）を呼べば 5 行で同じ動作になり、`scripts/install.ps1` と文字どおり同じコマンドなので
+//! 常に足並みがそろう。install.ps1 が変われば、このコードもそのまま追従できる。
+
+// 【補足】このファイルの役割: 自動起動（autostart）サブコマンドの実装。main.rs の CLI 引数処理から
+// run_autostart_cmd() が呼ばれる。構成は次のとおり:
+//   - 公開 API（enable/disable/status/kick）: OS 共通の入口。中身は `platform` モジュールに委譲する
+//   - `mod platform`: #[cfg] で Windows 版（PowerShell / schtasks を呼ぶ）と非 Windows 版（常にエラー）を
+//     切り替える。Java でいえば、同じインターフェースの実装クラスをコンパイル時に選ぶイメージ
+//   - run_autostart_cmd: CLI 表示と終了コードの決定
+// 登録されたタスクは `serve`（常駐デーモン）を起動し、MCP クライアントはそのデーモンに接続して PC を操作する。
 
 use anyhow::{anyhow, Result};
 
@@ -137,6 +168,9 @@ fn classify_task_query(success: bool, exit_code: Option<i32>) -> TaskQueryOutcom
 
 /// Register the platform-native autostart entry for `qwen-cua-driver serve`.
 /// Idempotent: any existing entry with the same name is replaced.
+///
+/// `qwen-cua-driver serve` を OS 標準の自動起動に登録する。
+/// 冪等（idempotent）で、同名の既存項目があれば置き換える。
 pub fn enable() -> Result<()> {
     let exe = current_exe_for_autostart()?;
     platform::enable(&exe)
@@ -158,6 +192,8 @@ pub fn status() -> Result<Status> {
 
 /// Run the autostart entry immediately without waiting for a fresh logon.
 /// Errors if the entry isn't registered.
+///
+/// 再ログオンを待たずに自動起動の項目をすぐ実行する。未登録ならエラーになる。
 pub fn kick() -> Result<()> {
     platform::kick()
 }
@@ -175,6 +211,15 @@ pub fn kick() -> Result<()> {
 ///
 /// Elsewhere the path is canonicalised (best-effort — on error the path is
 /// used as invoked) to resolve symlink chains.
+///
+/// 自動起動の項目に書き込む qwen-cua-driver 実行ファイルのパスを求める。この結果が
+/// スケジュールされたタスク／LaunchAgent／unit ファイルに保存される。
+///
+/// Windows では、起動時のパスを**正規化せずそのまま**使う。正規化すると
+/// `bin -> current -> releases/<version>` というジャンクション（ディレクトリの別名）の連鎖が
+/// 解決され、バージョン付きのリリースパスがタスクに書き込まれてしまう。すると次のアップグレード
+/// （`current` の向き先を切り替えるだけ）の後も、タスクは古いビルドを起動し続ける。
+/// ジャンクションのパスを保つことで、アップグレードが登録済みタスクから透過的になる。
 ///
 /// ほかの OS では、シンボリックリンクの連鎖を解決するため
 /// パスの正規化を試みる。エラー時は呼び出し時のパスを使う。
@@ -195,11 +240,22 @@ fn current_exe_for_autostart() -> Result<String> {
     // still fits MAX_PATH: `\\?\UNC\server\share\...` is a different namespace
     // (stripping it yields a bogus `UNC\server\...`), and a path longer than
     // 260 chars needs the prefix to remain addressable.
+    //
+    // 日本語
+    // 念のための処理: パスが `\\?\C:\...` という拡張長（extended-length）形式で来た場合は、
+    // 読みやすさのため接頭辞を外す。PowerShell もタスクスケジューラの XML スキーマも両形式を
+    // 正しく扱えるが、接頭辞付きは `schtasks /Query` の出力で異様に見える。
+    //
+    // 外すのは通常のドライブ文字形式で、かつ結果が MAX_PATH（260 文字）に収まる場合だけ。
+    // `\\?\UNC\server\share\...` は別の名前空間なので外すと不正な `UNC\server\...` になり、
+    // 260 文字を超えるパスは接頭辞が無いとアクセスできなくなる。
     #[cfg(target_os = "windows")]
     let path = windows_task_path(path);
     Ok(path)
 }
 
+// 【補足】上記ルールの実装。例: `\\?\C:\Users\a\x.exe` → `C:\Users\a\x.exe`、
+// `\\?\UNC\srv\share\x.exe` や 260 文字以上のパスはそのまま返す（下の tests で検証）。
 #[cfg(any(target_os = "windows", test))]
 fn windows_task_path(path: String) -> String {
     match path.strip_prefix(r"\\?\") {
@@ -220,6 +276,10 @@ fn starts_with_drive_letter(path: &str) -> bool {
     matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
 
+// 【補足】権限昇格（UAC プロンプト表示）用の PowerShell スクリプトのひな形。
+// Start-Process -Verb RunAs で管理者として PowerShell を起動し、終了まで待って（-Wait）その終了コードを
+// そのまま返す。UAC を拒否された・終了コードが取れない場合は 1 で終了する。
+// __INNER_COMMAND__ は elevation_script() で実際のコマンドに置き換えられる。
 #[cfg(any(target_os = "windows", test))]
 const ELEVATE_PS: &str = r#"
 $p = $null
@@ -236,6 +296,10 @@ if ($null -eq $p -or $null -eq $p.ExitCode) {
 exit $p.ExitCode
 "#;
 
+// 【補足】昇格後に実行するコマンド `& '<exe>' autostart enable` を作り、ELEVATE_PS に埋め込む。
+// PowerShell の単一引用符文字列ではエスケープが `'` → `''` の 1 種類だけで、`$` や `` ` `` は展開されない。
+// 文字列が 2 段（内側のコマンド、それを -Command に渡す引数）に入れ子になるので、2 回エスケープする。
+// パスに `'` や `$` が含まれていてもコマンド注入にならないことを tests の 1 本目が確認している。
 #[cfg(any(target_os = "windows", test))]
 fn elevation_script(exe: &str) -> String {
     let inner = format!("& '{}' autostart enable", exe.replace('\'', "''"));
@@ -289,6 +353,39 @@ mod platform {
     /// $domain selector below picks USERDOMAIN when it's a real
     /// (non-WORKGROUP, non-COMPUTERNAME) domain and falls back to
     /// COMPUTERNAME otherwise, covering both shapes.
+    ///
+    /// 日本語
+    /// `install.ps1::Register-CuaDriverAutostart` とまったく同じ処理を行うインラインの PowerShell。
+    /// install.ps1 との差分が blame ですぐ分かるよう 1 つのまとまりにしてある。install.ps1 の形が
+    /// 変わったら、このスクリプトにも同じ修正が必要になる。
+    ///
+    /// **コンソールを隠して起動（issue #1645）:** タスクの実行内容は `cua-driver.exe serve` を
+    /// `powershell -WindowStyle Hidden` と `Start-Process -WindowStyle Hidden` で包む。これが無いと、
+    /// `cua-driver.exe` はコンソールサブシステムのバイナリなので、タスクスケジューラが新しいコンソール
+    /// ウィンドウを割り当て、デーモンが動いている間ずっとデスクトップに表示されたままになる。
+    /// PowerShell のラッパーは子を起動した直後に終了し、プロセスツリーには `cua-driver.exe` だけが残る。
+    ///
+    /// **RunLevel = Highest**（2026-05-21 以降）: デーモンを、権限を制限した標準ユーザーのトークンではなく
+    /// 利用者の昇格済み（管理者）トークンで動かす。これによりデーモンは UWP / AppContainer アプリ
+    /// （電卓、新しい設定、フォトなど）を操作できる。整合性レベル（IL）が Medium だと、AppContainer を
+    /// またぐ UIA の RPC はスタブしか返さない（完全なツリーではなく要素 1 個程度。#1602 / #1601 参照）。
+    /// High IL ならこの境界を正しく越えられる。代償として、`Register-ScheduledTask -RunLevel Highest`
+    /// は呼び出し元がすでに High IL であることを要求するため、昇格していないシェルから呼ぶと
+    /// 対処方法を示すエラーになる。利用者はインストーラーの `-AutoStart` か
+    /// `qwen-cua-driver autostart enable` で自動起動を選び、どちらも必要に応じて昇格を求める。
+    ///
+    /// **アカウント名の形式**: ドメイン参加の PC では USERDOMAIN に AD ドメイン名（例: CORP）が入り、
+    /// 実行主体は `CORP\username` でなければならない。ワークグループの PC では USERDOMAIN に
+    /// "WORKGROUP" という文字列か COMPUTERNAME が入り、実行主体は `COMPUTERNAME\username` で
+    /// なければならない（`WORKGROUP\username` だと「アカウント名とセキュリティ ID の間のマッピングは
+    /// 実行されませんでした」というエラーになる）。下の $domain の選択は、USERDOMAIN が本物のドメイン
+    /// （WORKGROUP でも COMPUTERNAME でもない）ならそれを使い、そうでなければ COMPUTERNAME を使うので
+    /// 両方の形に対応できる。
+    ///
+    /// 【補足】スクリプト内の `#` 行は PowerShell のコメント（文字列リテラルの一部なので訳は付けない）。
+    /// その要旨: 「コンソールを出さないため隠し PowerShell 経由で起動する」「uiAccess ワーカーはこのタスクでは
+    /// 起動しない（公開経路は無く、将来も認可済みの親デーモン経由でのみ使う）」。
+    /// 値は環境変数 CUA_DRIVER_AS_EXE / _TASK / _CLI で渡す（enable() 参照）。
     const REGISTER_PS: &str = r#"
 $ErrorActionPreference = 'Stop'
 if ($env:USERDOMAIN -and $env:USERDOMAIN -ne 'WORKGROUP' -and $env:USERDOMAIN -ne $env:COMPUTERNAME) {
@@ -326,6 +423,9 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
         // or a user running qwen-cua-driver autostart enable from an admin
         // PowerShell). Pass the binary path via env var so the script
         // doesn't need shell-quoting acrobatics for paths with spaces.
+        // 1 回目: そのまま登録を試みる。すでに昇格済みの状況（install.ps1 が自己昇格した子シェルや、
+        // 管理者 PowerShell から qwen-cua-driver autostart enable を実行した場合）ならこれで成功する。
+        // バイナリのパスは環境変数で渡すので、空白を含むパスでもシェルの引用符処理に悩まずに済む。
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", REGISTER_PS])
             .env("CUA_DRIVER_AS_EXE", exe)
@@ -337,6 +437,8 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
             return confirm_registered();
         }
 
+        // 【補足】失敗理由が「権限不足」らしいかを標準エラーの文字列で推定する。権限不足なら
+        // 下で UAC による昇格を試み、それ以外の失敗はそのままエラーとして返す。
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stderr_lower = stderr.to_lowercase();
         let looks_like_access_denied = stderr_lower.contains("access is denied")
@@ -357,6 +459,12 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
         // prompt. The elevated child runs the same registration via
         // powershell -Command, with the registered binary path injected as
         // an env var (durable across the elevation boundary).
+        // 権限不足: 呼び出し元は Medium IL だが、タスクは Highest を要求している。
+        // ShellExecute の "runas" 動詞で自己昇格し、UAC プロンプトを表示する。昇格した子プロセスが
+        // powershell -Command で同じ登録を行う。
+        // 登録するバイナリのパスは環境変数で注入される（昇格の境界をまたいでも確実に渡る）。
+        // 【補足】正確には、昇格プロセスへは elevation_script() がパスを引用符エスケープしてコマンド文字列で渡し、
+        // 昇格後の子が自分の enable() 内で REGISTER_PS に環境変数 CUA_DRIVER_AS_EXE として渡す、という 2 段構え。
         eprintln!("cua-driver: registering autostart at RunLevel=Highest needs admin.");
         eprintln!("cua-driver: triggering UAC prompt — accept it to register the task.");
 
@@ -365,6 +473,7 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
             // CREATE_NO_WINDOW = 0x08000000 — keep the elevated child's
             // console out of the foreground; PowerShell already runs hidden
             // via Start-Process -Verb RunAs's WindowStyle Hidden.
+            // CREATE_NO_WINDOW = 0x08000000。昇格用の子のコンソールを前面に出さないための指定。
             const CREATE_NO_WINDOW: u32 = 0x08000000;
 
             // PowerShell incantation: Start-Process -Verb RunAs to elevate,
@@ -372,6 +481,9 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
             // happens INSIDE the elevated process (where it'll succeed on
             // the first attempt and not re-enter this branch). -Wait so we
             // can capture the child's exit code.
+            // PowerShell の呼び出し方: Start-Process -Verb RunAs で昇格し、自分自身の exe を
+            // `autostart enable` 付きで実行する。登録は昇格したプロセスの中で行われるので 1 回目で成功し、
+            // この分岐に再び入ることはない。-Wait で子の終了コードを受け取る。
             let outer = elevation_script(exe);
             Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &outer])
@@ -393,6 +505,8 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
         }
     }
 
+    // 【補足】登録コマンドが成功を返しても、実際にタスクが存在するかを status() で再確認する。
+    // 確認できなければ「成功」とは報告しない（誤った成功表示を防ぐ）。
     fn confirm_registered() -> Result<()> {
         match status() {
             Ok(Status::NotRegistered) => Err(anyhow!(
@@ -486,6 +600,9 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
         // Avoid invoking `tasklist` (slow ~200ms on first run); use the
         // same registry the daemon's own status command uses via a
         // direct check on the named pipe.
+        // 登録済み。次に `qwen-cua-driver serve` が動いているかを調べる。
+        // `tasklist` は初回に約 200ms かかって遅いので使わず、デーモン自身の status コマンドと同じく
+        // 名前付きパイプに直接接続できるかで判定する。
         if crate::serve::is_daemon_listening(&crate::serve::default_socket_path()) {
             Ok(Status::RegisteredRunning)
         } else {
@@ -546,6 +663,8 @@ mod platform {
 /// `qwen-cua-driver autostart <subcommand>` のエントリーポイント。
 /// 利用者向けの出力を表示し、`std::process::exit` でプロセスを終了する。
 /// 呼び出し側の main がサブコマンドごとの終了コードを受け渡す必要はない。
+// 【補足】終了コード: 成功 0、処理失敗 1、不明なサブコマンド 64（sysexits の EX_USAGE 相当）。
+// status だけは結果の表示形式が違うため、match の中で直接表示して終了している。
 pub fn run_autostart_cmd(subcommand: &str) {
     let (verb_result, success_text): (Result<()>, String) = match subcommand {
         "enable" => (
@@ -599,6 +718,14 @@ pub fn run_autostart_cmd(subcommand: &str) {
     }
 }
 
+// 【補足】単体テストの概要:
+//   - elevation_*: 昇格スクリプトが特殊文字を含むパスを安全に引用すること、Start-Process をスタブに
+//     差し替えて UAC 拒否・終了コード欠落・正常終了のそれぞれで正しい終了コードを返すことを確認
+//   - windows_task_path_*: `\\?\` 接頭辞の除去ルール（短いドライブ形式だけ外す）を確認
+//   - current_exe_*: ジャンクション（bin → current → releases/probe-v1）経由で起動したとき、
+//     current_exe がジャンクション側のパスを返すことを確認。テスト用バイナリ自身をコピーして子として
+//     起動し、子テスト child_reports_current_exe_for_junction_probe に結果をファイルへ書かせる
+//   - classify_task_query 系: schtasks の HRESULT を登録済み／未登録／権限不足／不明に正しく分類すること
 #[cfg(test)]
 mod tests {
     use super::*;

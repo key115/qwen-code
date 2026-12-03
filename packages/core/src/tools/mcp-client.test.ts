@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: mcp-client.ts（MCP サーバーとの接続・ツール発見・認証・トランスポート生成の中核）の
+// 大規模な単体テスト。主なテスト対象:
+//   - 専用 undici fetch（MCP 通信用の HTTP クライアント）の配線
+//   - connectToMcpServer(): 接続、OAuth の自動検出、HTTP→SSE フォールバック
+//   - McpClient クラス: connect/discover、ツール・プロンプト・リソースの発見と登録、エラー時の挙動
+//   - listMcpPrompts / listMcpResources などの純粋ヘルパー
+//   - createTransport(): 設定（httpUrl / url / command / 認証プロバイダー）からトランスポートを作る処理
+//   - isEnabled / ステータス管理 / hasNetworkTransport
+// MCP SDK の Client・stdio トランスポート・@google/genai・OAuth 関連は vi.mock でモック化し、
+// ネットワークや子プロセスを使わずに mcp-client.ts のロジックだけを検証する（一部は本物のローカル HTTP サーバーを使う）。
+// 呼び出し元の本番コード: mcp-client-manager.ts（全 MCP サーバーの管理）や tool-registry.ts。
 import * as GenAiLib from '@google/genai';
 import * as ClientLib from '@modelcontextprotocol/client';
 import {
@@ -73,6 +84,8 @@ import {
 import type { DiscoveredMCPTool } from './mcp-tool.js';
 import type { ToolRegistry } from './tool-registry.js';
 
+// 【補足】vi.hoisted() で作った値は vi.mock() のファクトリーより先に初期化されるので、モックの中から参照できる。
+// existsSync は常に true（ファイルが存在する扱い）、debugLogger はログ出力を検証できるスパイの集合。
 const mockExistsSync = vi.hoisted(() => vi.fn(() => true));
 const mockDebugLogger = vi.hoisted(() => ({
   debug: vi.fn(),
@@ -83,6 +96,8 @@ const mockDebugLogger = vi.hoisted(() => ({
 const ORIGINAL_ENV = process.env;
 const TEST_MCP_TOOL_IDLE_TIMEOUT_MS = 300000;
 
+// 【補足】モジュール単位の差し替え。MCP SDK の Client は vi.fn() に置き換え、各テストで mockReturnValue により
+// 任意の偽クライアントを返させる（下の mockSdkClient）。それ以外の SDK の実装（エラークラス等）は本物を使う。
 vi.mock('node:fs', () => ({
   existsSync: mockExistsSync,
 }));
@@ -105,6 +120,11 @@ type Obj = Record<string, unknown>;
  * Minimal Config stub for the non-pool `discover()` path, which reads
  * `cliConfig.getResourceRegistry()` to register discovered resources. By
  * default the registry only has to accept calls; pass one to assert on it.
+ *
+ * 日本語
+ * プールを使わない `discover()` 経路向けの最小の Config スタブ。この経路は発見したリソースを登録するために
+ * `cliConfig.getResourceRegistry()` を読む。既定ではレジストリは呼び出しを受け付けるだけでよい。
+ * 呼び出しを検証したい場合はレジストリを渡す。
  */
 function cfgWithResources(
   registry: Obj = {
@@ -118,7 +138,7 @@ function cfgWithResources(
   } as unknown as Config;
 }
 
-/** Makes `new Client()` return `client`; returns it. */
+/** Makes `new Client()` return `client`; returns it. （`new Client()` が `client` を返すようにし、それを返す） */
 function mockSdkClient<T extends Obj>(client: T): T {
   vi.mocked(ClientLib.Client).mockReturnValue(
     client as unknown as ClientLib.Client,
@@ -126,7 +146,7 @@ function mockSdkClient<T extends Obj>(client: T): T {
   return client;
 }
 
-/** Makes `new Client()` return a connectable client plus `extra`. */
+/** Makes `new Client()` return a connectable client plus `extra`. （`new Client()` が、接続可能な最小クライアントに `extra` を足したものを返すようにする） */
 function mockClient<T extends Obj>(extra: T) {
   return mockSdkClient({
     connect: vi.fn(),
@@ -137,7 +157,7 @@ function mockClient<T extends Obj>(extra: T) {
   });
 }
 
-/** Stubs the stdio transport constructor to return `transport`. */
+/** Stubs the stdio transport constructor to return `transport`. （stdio トランスポートのコンストラクターが `transport` を返すようスタブ化する） */
 function stubStdio(transport: Obj = {}) {
   return vi
     .spyOn(SdkClientStdioLib, 'StdioClientTransport')
@@ -146,13 +166,13 @@ function stubStdio(transport: Obj = {}) {
     );
 }
 
-/** mockClient() behind a stubbed stdio transport. */
+/** mockClient() behind a stubbed stdio transport. （stdio トランスポートをスタブ化した上で mockClient() を行う） */
 function mockStdioClient<T extends Obj>(extra: T, transport?: Obj) {
   stubStdio(transport);
   return mockClient(extra);
 }
 
-/** Makes `mcpToTool().tool()` resolve these declarations (a name is `{ name }`). */
+/** Makes `mcpToTool().tool()` resolve these declarations (a name is `{ name }`). （`mcpToTool().tool()` がこれらの関数宣言を返すようにする。文字列は `{ name }` として扱う） */
 function mockToolDecls(...decls: Array<string | Obj>) {
   return vi.mocked(GenAiLib.mcpToTool).mockReturnValue({
     tool: () =>
@@ -171,6 +191,15 @@ function mockToolDecls(...decls: Array<string | Obj>) {
  * hang, and makes the adapter's terminal page (`nextCursor: undefined`)
  * load-bearing — a live cursor here re-enters the adapter and duplicates every
  * declaration.
+ *
+ * 日本語
+ * `mcpToTool().tool()` が @google/genai と同じ方法でアダプターを変換するようにする:
+ * `nextCursor` が偽になるまでたどり、その後で名前の重複を拒否する。ページ数の上限により、終わらない
+ * アダプターはハングではなく失敗になる。また、アダプターの最終ページ（`nextCursor: undefined`）が
+ * 意味を持つようになる — ここでカーソルが生きたままだとアダプターに再突入し、すべての宣言が重複する。
+ *
+ * 【補足】mcpToTool は MCP クライアントを Gemini 形式の関数宣言（functionDeclarations）に変換する @google/genai の関数。
+ * mcp-client.ts はページングを自前で処理するアダプターを渡しているため、その終端処理の正しさをこのモックで検証できる。
  */
 function mockGenAiDiscovery() {
   const maxPages = 20;
@@ -213,7 +242,7 @@ function mockGenAiDiscovery() {
   );
 }
 
-/** An McpClient (stdio `test-command` by default), not in debug mode. */
+/** An McpClient (stdio `test-command` by default), not in debug mode. （デバッグモードでない McpClient を作る。既定は stdio の `test-command`） */
 function newClient(
   name: string,
   config: MCPServerConfig = { command: 'test-command' },
@@ -224,14 +253,14 @@ function newClient(
   return new McpClient(name, config, tools, prompts, workspaceContext, false);
 }
 
-/** newClient() after a successful connect(). */
+/** newClient() after a successful connect(). （connect() 成功後の newClient()） */
 async function connectedClient(...args: Parameters<typeof newClient>) {
   const client = newClient(...args);
   await client.connect();
   return client;
 }
 
-/** newClient() whose workspace has no directories. */
+/** newClient() whose workspace has no directories. （ワークスペースにディレクトリが無い newClient()） */
 const clientInWorkspace = (name: string, config?: MCPServerConfig) =>
   newClient(name, config, undefined, undefined, workspace(false));
 
@@ -239,7 +268,7 @@ const toolReg = () => ({ registerTool: vi.fn() }) as unknown as ToolRegistry;
 const promptReg = () =>
   ({ registerPrompt: vi.fn() }) as unknown as PromptRegistry;
 
-/** A workspace with no directories; `watch` adds onDirectoriesChanged. */
+/** A workspace with no directories; `watch` adds onDirectoriesChanged. （ディレクトリが無いワークスペース。`watch` が true なら onDirectoriesChanged も持たせる） */
 function workspace(watch = true) {
   return {
     getDirectories: vi.fn().mockReturnValue([]),
@@ -249,6 +278,8 @@ function workspace(watch = true) {
   } as unknown as WorkspaceContext;
 }
 
+// 【補足】OAuth トークン保存領域（MCPOAuthTokenStorage）を、指定した getCredentials だけを持つ偽物にする。
+// noStoredCredentials() は「保存済みトークンなし」の状態を作る。
 function mockTokenStorage(getCredentials: Mock) {
   vi.mocked(MCPOAuthTokenStorage).mockImplementation(
     () => ({ getCredentials }) as unknown as MCPOAuthTokenStorage,
@@ -266,7 +297,7 @@ function mockOAuthProvider<T extends Obj>(provider: T): T {
   return provider;
 }
 
-/** Stubs OAuth discovery with the test authorization server. */
+/** Stubs OAuth discovery with the test authorization server. （OAuth 設定の自動検出を、テスト用の認可サーバーを返すようスタブ化する） */
 function mockDiscoveredOAuth(scopes: string[] = []) {
   return vi.spyOn(OAuthUtils, 'discoverOAuthConfig').mockResolvedValue({
     authorizationUrl: 'https://auth.example/authorize',
@@ -275,13 +306,13 @@ function mockDiscoveredOAuth(scopes: string[] = []) {
   });
 }
 
-/** Stubs globalThis.fetch with an empty response of `status`. */
+/** Stubs globalThis.fetch with an empty response of `status`. （globalThis.fetch を、指定ステータスの空レスポンスを返すようスタブ化する） */
 const stubGlobalFetch = (status: number) =>
   vi
     .spyOn(globalThis, 'fetch')
     .mockResolvedValue(new Response(null, { status }));
 
-/** A 401 response carrying an OAuth resource-metadata challenge. */
+/** A 401 response carrying an OAuth resource-metadata challenge. （OAuth の resource_metadata チャレンジを WWW-Authenticate ヘッダーに含む 401 応答） */
 const challenge401 = (resourceMetadata: string) =>
   new Response(null, {
     status: 401,
@@ -293,7 +324,7 @@ const challenge401 = (resourceMetadata: string) =>
 const unauthorized = () =>
   Object.assign(new Error('unauthorized'), { status: 401 });
 
-/** vi.fn() resolving each value once in order (an Error rejects instead). */
+/** vi.fn() resolving each value once in order (an Error rejects instead). （呼ばれるたびに値を順番に 1 回ずつ resolve する vi.fn()。Error の場合は reject する） */
 function sequence(...values: unknown[]) {
   const fn = vi.fn();
   for (const value of values) {
@@ -303,6 +334,7 @@ function sequence(...values: unknown[]) {
   return fn;
 }
 
+// 【補足】SDK のトランスポートの非公開フィールド（`_url` など）を読むための型。テストで内部状態を検査するためだけに使う。
 type TransportInternals = {
   _url: URL;
   _fetch: typeof fetch;
@@ -310,12 +342,14 @@ type TransportInternals = {
   _oauthProvider?: unknown;
 };
 
-/** createTransport() cast so tests can inspect SDK-private fields. */
+/** createTransport() cast so tests can inspect SDK-private fields. （SDK の非公開フィールドを検査できるようキャストした createTransport()） */
 async function transportFor(config: MCPServerConfig, name = 'test-server') {
   const transport = await createTransport(name, config, false);
   return transport as unknown as TransportInternals;
 }
 
+// 【補足】「アプリ UI 専用ツール（visibility: ['app']）しか持たない」MCP サーバーを模擬する。
+// プロンプト等の任意メソッドは Method not found（-32601）で拒否する。モデルに見えるツールが 0 個のケースの検証用。
 function mockAppOnlyMcpServer(): void {
   const methodNotFound = Object.assign(new Error('Method not found'), {
     code: -32601,
@@ -336,6 +370,9 @@ function mockAppOnlyMcpServer(): void {
   mockToolDecls('internal_refresh');
 }
 
+// 【補足】古いサーバーが任意メソッド（prompts/list など）を HTTP エラー（既定 400）+ JSON-RPC エラー本文で拒否した時に、
+// Streamable HTTP トランスポートが投げる SdkHttpError を再現する。
+// code=-32601 は「Method not found」、それ以外は「Session not found」の文言になる。
 function legacyOptionalMethodTransportError(
   status = 400,
   code = -32601,
@@ -357,6 +394,7 @@ function legacyOptionalMethodTransportError(
   );
 }
 
+// 【補足】上と同じ状況を SSE トランスポート版で再現する。SSE 側は普通の Error で、メッセージに HTTP ステータスが入る/入らない両方がある。
 function legacyOptionalMethodSseTransportError(
   status?: number,
   code = -32601,
@@ -376,12 +414,17 @@ function legacyOptionalMethodSseTransportError(
 }
 
 describe('mcp-client', () => {
+  // 【補足】テスト用に差し替えた fetch・dispatcher（undici の接続プール）・環境変数を毎回元に戻す。
   afterEach(() => {
     _setMcpFetchForTest(undefined);
     _resetMcpFetchDispatcherForTest();
     vi.unstubAllEnvs();
   });
 
+  // 【補足】MCP 通信用の専用 undici fetch の配線テスト（#7147）。Node 組み込み fetch では、Streamable HTTP の
+  // 長時間 GET SSE ストリームの後ろで後続 POST が詰まる問題があったため、mcp-client.ts は専用ディスパッチャー付きの
+  // undici fetch を使う。ここでは本物のローカル HTTP/HTTPS サーバーに対して、その fetch が実際に通信できることと、
+  // TLS 検証無効化スイッチ（QWEN_TLS_INSECURE）が効くことを確認する。
   describe('dedicated undici fetch (#7147)', () => {
     const okHandler = (_req: IncomingMessage, res: ServerResponse) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -391,6 +434,11 @@ describe('mcp-client', () => {
      * Listens `srv` on loopback and hands `body` a POST through the fetch of
      * a transport built for it (createMcpStreamableHttpFetch is private, so
      * this exercises the same wiring), then closes the server.
+     *
+     * 日本語
+     * `srv` をループバックで待ち受けさせ、そのサーバー用に作ったトランスポートの fetch で POST する関数を
+     * `body` に渡し（createMcpStreamableHttpFetch は非公開なので、同じ配線を通すためにこうしている）、
+     * 最後にサーバーを閉じる。
      */
     async function withServer(
       srv: Server,
@@ -413,6 +461,7 @@ describe('mcp-client', () => {
         await new Promise<void>((resolve) => srv.close(() => resolve()));
       }
     }
+    // 【補足】okHandler が返す 200 + {ok:true} を受け取れたことを確認するヘルパー。
     async function expectOk(res: Response) {
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ ok: true });
@@ -423,6 +472,12 @@ describe('mcp-client', () => {
     // undici fetch performs real requests end to end. The stall this
     // guards against only manifests with specific server/undici-version
     // combinations (see #7147), so this pins the plumbing, not the stall.
+    //
+    // 日本語
+    // 本物のローカル HTTP サーバーに対する契約テスト: 専用 undici fetch の上に
+    // createStreamableHttpCompatibilityFetch で組み立てたトランスポート用 fetch が、端から端まで実際に
+    // リクエストを行えること。防ぎたい詰まり自体は特定のサーバーと undici バージョンの組み合わせでしか
+    // 起きない（#7147 参照）ので、このテストは詰まりではなく配線（plumbing）を固定する。
     it('performs real requests through the dedicated dispatcher', async () => {
       const http = await import('node:http');
       await withServer(
@@ -435,6 +490,8 @@ describe('mcp-client', () => {
 
     // Self-signed pair generated for this test (CN/SAN 127.0.0.1, 100-year
     // validity) — it never leaves the local loopback server below.
+    // このテスト用に生成した自己署名の鍵と証明書のペア（CN/SAN は 127.0.0.1、有効期間 100 年）。
+    // 下のローカルなループバックサーバーの外には出ない（テスト専用で、秘密情報ではない）。
     const SELF_SIGNED_KEY = `-----BEGIN PRIVATE KEY-----
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDQgVXO0KxbNqR8
 QpXVihSXYn/q9CkzT74dLRtDzYZnhD89XhICg9vW6KhRbB7L6MTKQ0Lg501AC74f
@@ -487,6 +544,11 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     // env probe uses QWEN_TLS_INSECURE (read only by that helper) rather
     // than NODE_TLS_REJECT_UNAUTHORIZED, which Node's own TLS layer also
     // honors and would make the positive phase pass without our branch.
+    //
+    // 日本語
+    // ディスパッチャーの isTlsVerificationDisabled() 分岐を固定する: 環境変数の確認には
+    // NODE_TLS_REJECT_UNAUTHORIZED ではなく QWEN_TLS_INSECURE（このヘルパーだけが読む）を使う。
+    // 前者は Node 自身の TLS 層も従うため、我々の分岐が無くても接続成功側のテストが通ってしまうからだ。
     it('honors the TLS-insecure switch for self-signed MCP endpoints', async () => {
       const https = await import('node:https');
       const srv = https.createServer(
@@ -495,11 +557,14 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       );
       await withServer(srv, 'https', 'undici-tls-contract', async (post) => {
         // Default dispatcher: certificate verification stays ON.
+        // 既定のディスパッチャー: 証明書の検証は有効のまま（自己署名なので接続は失敗する）。
         _resetMcpFetchDispatcherForTest();
         await expect(post()).rejects.toThrow();
 
         // TLS-insecure switch set when the dispatcher is (re)built: the
         // self-signed endpoint connects.
+        // ディスパッチャーを（再）生成する時点で TLS 検証無効化スイッチが立っていれば、
+        // 自己署名のエンドポイントに接続できる。
         vi.stubEnv('QWEN_TLS_INSECURE', '1');
         _resetMcpFetchDispatcherForTest();
         await expectOk(await post());
@@ -507,6 +572,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     });
   });
 
+  // 【補足】全テスト共通: モックの呼び出し記録を消し、終了時に偽タイマー・spyOn・環境変数を元に戻す。
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -517,6 +583,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     process.env = ORIGINAL_ENV;
   });
 
+  // 【補足】OAuth 認証が必要な時にユーザーへ示す案内文（対話セッションでは /mcp ダイアログ、
+  // ヘッドレス/SDK では事前設定が必要）の文言を固定する。エラーメッセージの一部として多用される。
   describe('getMcpOAuthDialogInstruction', () => {
     it('builds an authenticate instruction for the named MCP server', () => {
       expect(getMcpOAuthDialogInstruction('authenticate', 'foo')).toBe(
@@ -531,6 +599,10 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     });
   });
 
+  // 【補足】connectToMcpServer() の OAuth 関連の失敗経路を検証する。
+  // SSE サーバー: 401 を受けた時、保存済みトークンの有無・有効性に応じて適切な案内付きエラーになること。
+  // HTTP サーバー: 401 を受けたら OAuth 設定を自動検出（WWW-Authenticate の resource_metadata、無ければベース URL）し、
+  // 認証してから Bearer トークン付きで再接続すること。各段階の失敗が「どこで失敗したか + 対処法」のメッセージになること。
   describe('connectToMcpServer', () => {
     afterEach(() => {
       vi.mocked(MCPOAuthProvider).mockReset();
@@ -541,12 +613,12 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     const SSE_EXPIRED =
       "Stored OAuth tokens for SSE server 'sse-server' are expired or could not be refreshed. " +
       getMcpOAuthDialogInstruction('re-authenticate', 'sse-server');
-    /** "<prefix> for server 'http-server'. <authenticate instruction>" */
+    /** "<prefix> for server 'http-server'. <authenticate instruction>" （HTTP サーバー向けの「<接頭辞> + 認証案内」形式の期待メッセージを作る） */
     const httpGuidance = (prefix: string) =>
       `${prefix} for server 'http-server'. ` +
       getMcpOAuthDialogInstruction('authenticate', 'http-server');
 
-    /** Makes the SDK client's connect() be `connect`. */
+    /** Makes the SDK client's connect() be `connect`. （SDK クライアントの connect() を指定のモックにする） */
     function mockConnect(connect: Mock) {
       mockSdkClient({
         connect,
@@ -566,7 +638,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     const connectHttp = (config = { httpUrl: 'http://test-server/mcp' }) =>
       connectToMcpServer('http-server', config, false, workspace());
 
-    /** Connects the SSE server through a 401 with these token-store mocks. */
+    /** Connects the SSE server through a 401 with these token-store mocks. （connect() が必ず 401 で失敗する状態で、指定のトークン保存モックを使い SSE サーバーへ接続する） */
     function sse401(getCredentials: Mock, provider?: Obj) {
       mockConnect(
         vi.fn().mockRejectedValue(new Error('HTTP 401 Unauthorized')),
@@ -576,7 +648,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       return connectSse();
     }
 
-    /** HTTP server failing connect() once with `connectError`, then OAuth. */
+    /** HTTP server failing connect() once with `connectError`, then OAuth. （1 回目の connect() は `connectError` で失敗し、OAuth 後の 2 回目は成功する HTTP サーバーの準備） */
     function setupHttpOAuthRetry(connectError: Error) {
       const connect = mockConnect(
         vi
@@ -610,6 +682,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         'http://test-server/mcp',
       );
 
+    // 【補足】保存済みトークンを付けて接続したのに 401 → 「トークンが拒否された、再認証せよ」と案内すること。
     it('reports rejected stored OAuth tokens for SSE servers', async () => {
       await expect(
         sse401(vi.fn().mockResolvedValue(creds()), {
@@ -621,6 +694,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       );
     });
 
+    // 【補足】以下 4 件: トークンが期限切れ・更新不能・検証時に例外・再読込で消失/破損、のいずれでも
+    // 同じ「期限切れまたは更新できない（SSE_EXPIRED）」案内になり、原因はログに残ること。
     it('reports unusable stored OAuth tokens for SSE servers', async () => {
       await expect(
         sse401(sequence(creds(), creds(), null), {
@@ -661,6 +736,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mockDebugLogger.warn).toHaveBeenCalledWith(SSE_EXPIRED);
     });
 
+    // 【補足】トークンが一切無い SSE サーバーで 401 → 「OAuth 未設定、認証せよ」と案内すること。
     it('reports missing OAuth configuration for SSE servers without stored credentials', async () => {
       await expect(sse401(vi.fn().mockResolvedValue(null))).rejects.toThrow(
         "401 error received for SSE server 'sse-server' without OAuth configuration. " +
@@ -668,6 +744,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       );
     });
 
+    // 【補足】接続前のトークン事前読み込みが失敗しても、警告ログだけ出して接続は続行すること（読めないことは致命的でない）。
     it('continues connecting when the SSE OAuth credential pre-read fails', async () => {
       const connect = mockConnect(vi.fn());
       mockTokenStorage(
@@ -684,6 +761,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       );
     });
 
+    // 【補足】ここから HTTP サーバーの自動 OAuth。OAuth 設定を検出できない（null）場合は案内付きで失敗すること。
     it('reports OAuth guidance when automatic OAuth handling fails', async () => {
       mockConnect(
         vi
@@ -702,6 +780,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mockDebugLogger.error).toHaveBeenCalledWith(oauthMessage);
     });
 
+    // 【補足】エラーに WWW-Authenticate が含まれない場合: サーバーに直接問い合わせて 401 を確認し、
+    // ベース URL（http://test-server）から OAuth 設定を検出 → 認証 → 2 回目の接続では
+    // Authorization: Bearer ヘッダー付きのトランスポートで接続されること。
     it('retries HTTP connections after base-url OAuth discovery without www-authenticate', async () => {
       const { authenticate, connect, discoverOAuthConfig, getValidToken } =
         setupHttpOAuthRetry(
@@ -725,6 +806,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
     });
 
+    // 【補足】WWW-Authenticate はあるが resource_metadata が無い場合も、ベース URL からの検出にフォールバックすること。
     it('falls back to base-url OAuth discovery when www-authenticate lacks resource metadata', async () => {
       const { authenticate, connect, discoverOAuthConfig } =
         setupHttpOAuthRetry(
@@ -740,6 +822,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(connect).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】以下 3 件: OAuth 検出後の各段階（トランスポート生成・トークン取得・保存済み資格情報の取得）が
+    // 失敗した場合、それぞれ固有の接頭辞 + 認証案内のエラーになり、同じ文言がエラーログにも出ること。
+    // この 1 件目は getValidToken の中で設定の URL を壊し、トランスポート生成を失敗させている。
     it('reports OAuth guidance when post-discovery transport creation fails', async () => {
       const config = { httpUrl: 'http://test-server/mcp' };
       const { connect, discoverOAuthConfig, getValidToken } =
@@ -785,6 +870,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mockDebugLogger.error).toHaveBeenCalledWith(oauthMessage);
     });
 
+    // 【補足】OAuth 設定の検出自体が例外（タイムアウト等）になった場合、元のエラー内容を含めて案内付きで包むこと。
     it('wraps OAuth discovery errors with remediation guidance', async () => {
       mockConnect(
         vi.fn().mockRejectedValue(new Error('HTTP 401 Unauthorized')),
@@ -803,7 +889,11 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     });
   });
 
+  // 【補足】McpClient クラス（1 つの MCP サーバーとの接続を表す）のテスト群。接続・発見・エラー処理・状態遷移など多数。
   describe('McpClient', () => {
+    // 【補足】古いサーバーが任意メソッドに「Method not found（-32601）」を HTTP 400/404/405/422/501 で返すと、
+    // トランスポートが onerror に通知してくる。これは「そのメソッドに非対応」というだけで接続自体は健全なので、
+    // CONNECTED のまま維持すべき（切断すると使えるツールまで使えなくなる）。HTTP / SSE 両形式のエラーで検証する。
     it.each(
       ([400, 404, 405, 422, 501] as const).flatMap((status) => [
         {
@@ -936,6 +1026,11 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
           ),
       },
     ])('still disconnects for $description', async ({ error }) => {
+      // 【補足】上の「切断しない」判定が広すぎないことの裏返しのテスト。無関係なネットワークエラー、
+      // セッション消失（-32001）、認証系ステータス（401/403）、ステータス不明、サーバーが自由に
+      // 書き換えられるメタデータ（偽の status や HTTP_STATUS マーカー）、JSON-RPC として不正な本文などは、
+      // 「単なる非対応メソッド」と断定できないので従来どおり DISCONNECTED にすること。
+      // サーバー側の細工で切断判定を回避されないための、セキュリティ寄りの検証でもある。
       const mockedClient = {
         connect: vi.fn(),
         registerCapabilities: vi.fn(),
@@ -970,6 +1065,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       removeMCPServerStatus(serverName);
     });
 
+    // 【補足】connectAndDiscover()（接続 + 発見を一括で行う単体経路）でも、任意メソッドの -32601 エラーで
+    // 切断されないこと。request() は同期的に onerror を呼んで失敗し、listTools() は非同期（setTimeout）で onerror を
+    // 呼ぶ — どちらのタイミングでも CONNECTED が維持され、その後の本物の ECONNRESET ではきちんと切断されることを確認する。
     it('keeps standalone discovery connected for a legacy -32601 error', async () => {
       const methodNotFoundTransportError =
         legacyOptionalMethodSseTransportError(
@@ -1036,6 +1134,12 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       removeMCPServerStatus(serverName);
     });
 
+    // 【補足】SDK のエラーに 401 というステータスが含まれない場合の回復フロー:
+    //   1. connect() 失敗の時点では OAuth 要否を決めつけない（fetch もしない）
+    //   2. probeMcpServerForOAuth() が HEAD リクエスト（設定済みヘッダー付き・リダイレクト非追従）で 401 を確認する。
+    //      同時に 2 回呼ばれても実際の HEAD は 1 回だけ（重複排除）
+    //   3. attemptAutomaticMcpOAuth(..., false)（ブラウザ認証を許可しない）では認証しない
+    //   4. 許可あり（true）で同時 2 回呼んでも認証は 1 回だけ。その後の再接続が成功し、OAuth 必要フラグは消える
     it('recovers HTTP connections when the SDK omits the 401 status', async () => {
       const { connect } = mockClient({
         connect: vi
@@ -1109,6 +1213,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mcpServerRequiresOAuth.has(serverName)).toBe(false);
     });
 
+    // 【補足】SDK のエラーには「401」しか残らなくても、互換 fetch が通信時に捕捉した WWW-Authenticate の
+    // resource_metadata URL を保持し、それを使って OAuth 設定を検出すること（追加の probe 通信はしない）。
     it('preserves a captured OAuth challenge when the SDK error only reports 401', async () => {
       const serverName = 'status-only-http-oauth-server';
       const serverConfig = { httpUrl: 'https://example.com/mcp' };
@@ -1116,6 +1222,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         'https://example.com/.well-known/oauth-protected-resource';
       // The MCP transport uses a dedicated undici fetch (#7147); stub it via
       // the test seam instead of globalThis.fetch.
+      // MCP のトランスポートは専用の undici fetch を使う（#7147）ので、globalThis.fetch ではなく
+      // テスト用の差し込み口（_setMcpFetchForTest）でスタブ化する。
       const fetchSpy = vi
         .fn()
         .mockResolvedValue(challenge401(resourceMetadataUrl));
@@ -1144,6 +1252,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(fetchSpy).toHaveBeenCalledOnce();
     });
 
+    // 【補足】403（スコープ不足）など 401 以外の失敗は OAuth 必要とは判定せず、事前に立っていたフラグも消すこと。
     it('does not classify a non-401 HTTP failure as OAuth', async () => {
       mockClient({
         connect: vi
@@ -1173,6 +1282,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mcpServerRequiresOAuth.has(serverName)).toBe(false);
     });
 
+    // 【補足】ブラウザを開く OAuth 認証は複数サーバー間で直列化（同時に 1 つだけ）すること。ブラウザのタブが
+    // 一斉に開いてユーザーが混乱するのを防ぐ。また OAuth 必要フラグは URL 単位なので、同名でも URL が違う設定では
+    // 認証しない（false）こと。
     it('serializes browser OAuth across servers and isolates requirements by URL', async () => {
       const firstConfig = { httpUrl: 'https://first.example/mcp' };
       const secondConfig = { httpUrl: 'https://second.example/mcp' };
@@ -1215,6 +1327,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(maxActiveAuthentications).toBe(1);
     });
 
+    // 【補足】ユーザーがブラウザで認証を完了しないなど authenticate() が終わらない場合でも、60 秒でタイムアウトして
+    // false を返すこと。そうしないとサーバー発見全体が永久に完了しない。
     it('times out automatic OAuth so discovery can settle', async () => {
       vi.useFakeTimers();
       const serverName = 'hanging-oauth-server';
@@ -1231,6 +1345,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       await expect(recovery).resolves.toBe(false);
     });
 
+    // 【補足】probe（HEAD）の応答待ちの間に clearOAuthState() で状態が消去された場合、遅れて届いた 401 で
+    // OAuth 必要フラグを復活させないこと（古い結果による競合状態の防止）。
     it('ignores stale OAuth probe results after the requirement is cleared', async () => {
       let resolveProbe!: (response: Response) => void;
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockReturnValue(
@@ -1256,6 +1372,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mcpServerRequiresOAuth.has(serverName)).toBe(false);
     });
 
+    // 【補足】同じサーバー名で URL 違いの OAuth 必要記録が 2 つある場合、clearOAuthState() は自分の URL の分だけ消し、
+    // 両方消えた時点で初めてサーバー名単位のマーカーが消えること。
     it('clears only the matching URL from the name-level OAuth marker', async () => {
       const serverName = 'shared-name-oauth-server';
       const firstConfig = { httpUrl: 'https://first.example/mcp' };
@@ -1272,6 +1390,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mcpServerRequiresOAuth.has(serverName)).toBe(false);
     });
 
+    // 【補足】ここから discover()（ツール・プロンプト・リソースの発見）の基本動作。
+    // mcpToTool（@google/genai）でツール定義の変換が 1 回行われること。
     it('should discover tools', async () => {
       mockStdioClient({
         discover: vi.fn(),
@@ -1286,6 +1406,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mockedMcpToTool).toHaveBeenCalledOnce();
     });
 
+    // 【補足】初期化時にサーバーが返す instructions（LLM 向けの使い方の指示文）を保持し、後で取り出せること。
     it('stores server instructions returned during initialization', async () => {
       mockStdioClient({
         getInstructions: vi.fn().mockReturnValue('Use concise replies.'),
@@ -1302,7 +1423,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(client.getInstructions()).toBe('Use concise replies.');
     });
 
-    /** A connected 'srv' client whose SDK client is `extra`; reads res://doc. */
+    /** A connected 'srv' client whose SDK client is `extra`; reads res://doc. （SDK クライアントを `extra` にした接続済みの 'srv' クライアントで res://doc を読む） */
     async function readDoc<T extends Obj>(extra: T) {
       const mockedClient = mockStdioClient(extra);
       const client = await connectedClient('srv');
@@ -1314,6 +1435,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     }
     const docContents = (text: string) =>
       vi.fn().mockResolvedValue({ contents: [{ uri: 'res://doc', text }] });
+    // 【補足】SDK の汎用 request() で resources/read を直接送った場合の期待引数（型付きヘルパーを経由しない経路）。
     const rawReadCall = [
       { method: 'resources/read', params: { uri: 'res://doc' } },
       expect.anything(),
@@ -1324,14 +1446,17 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // Regression guard for the discover/read parity bug: a server that
       // answers resources/read but under-declares the `resources` capability
       // must still be readable (matching the lenient `listMcpResources`).
+      // 発見と読み取りの挙動不一致バグに対する回帰防止: resources/read には応答するが `resources`
+      // ケイパビリティの宣言が不十分なサーバーでも、読み取れなければならない（寛容な `listMcpResources` と揃える）。
       const { mockedClient, text } = await readDoc({
-        getServerCapabilities: vi.fn().mockReturnValue({}), // not declared
+        getServerCapabilities: vi.fn().mockReturnValue({}), // not declared （宣言なし）
         request: docContents('BODY'),
       });
       expect(mockedClient.request).toHaveBeenCalledWith(...rawReadCall);
       expect(text).toBe('BODY');
     });
 
+    // 【補足】modern セッションかつ resources 宣言ありなら、SDK のキャッシュ対応ヘルパー readResource() を使うこと。
     it('readResource uses the cache-aware helper for modern sessions', async () => {
       const { mockedClient, text } = await readDoc({
         getProtocolEra: vi.fn().mockReturnValue('modern'),
@@ -1345,6 +1470,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(text).toBe('BODY');
     });
 
+    // 【補足】modern でも resources を宣言していなければ、型付きヘルパー（宣言を要求する）ではなく生の request() に戻ること。
     it('readResource falls back to a raw request when a modern server omits resources', async () => {
       const { mockedClient, text } = await readDoc({
         getProtocolEra: vi.fn().mockReturnValue('modern'),
@@ -1357,6 +1483,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(text).toBe('BODY');
     });
 
+    // 【補足】パラメータに type が無い（スキーマが不完全な）ツールでも捨てずに登録すること。
+    // 現実の MCP サーバーにはスキーマが雑なものが多く、厳しく弾くと使えるツールが減るため。
     it('should not skip tools even if a parameter is missing a type', async () => {
       mockStdioClient({
         discover: vi.fn(),
@@ -1382,6 +1510,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(toolRegistry.registerTool).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】プロンプト取得が失敗し、ツールも 0 個なら「何も見つからない」エラーで discover() 全体が失敗すること。
     it('should handle errors when discovering prompts', async () => {
       mockStdioClient({
         discover: vi.fn(),
@@ -1404,6 +1533,13 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // must be marked DISCONNECTED before the error propagates. Otherwise it
       // stays CONNECTED in the global registry, the non-interactive failure
       // banner omits it, and the Footer's MCP health pill counts it healthy.
+      //
+      // 日本語
+      // `Config.getFailedMcpServerNames()` は `status !== CONNECTED` で絞り込むので、接続には成功したが
+      // その後の `discover()` が落ちたサーバー（例: tools/list が reject、または「プロンプトもツールも無い」
+      // ガードが発動）は、エラーが伝播する前に DISCONNECTED にしなければならない。さもないとグローバルな
+      // レジストリで CONNECTED のまま残り、非対話モードの失敗バナーに載らず、フッターの MCP ヘルス表示でも
+      // 健全と数えられてしまう。
       mockStdioClient({
         discover: vi.fn(),
         disconnect: vi.fn(),
@@ -1416,6 +1552,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       const serverName = `discover-error-${Date.now()}`;
       const client = await connectedClient(serverName);
       // Sanity: connect succeeded, so CONNECTED before the discover failure.
+      // 前提確認: 接続は成功しているので、discover の失敗前は CONNECTED。
       expect(client.getStatus()).toBe(MCPServerStatus.CONNECTED);
 
       await expect(client.discover(cfgWithResources())).rejects.toThrow();
@@ -1424,7 +1561,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(getMCPServerStatus(serverName)).toBe(MCPServerStatus.DISCONNECTED);
     });
 
-    /** Server declaring prompts whose prompts/list returns `prompts`. */
+    /** Server declaring prompts whose prompts/list returns `prompts`. （prompts ケイパビリティを宣言し、prompts/list が `prompts` を返すサーバー） */
     const promptServer = (prompts: Obj[], extra: Obj = {}) =>
       mockStdioClient({
         getServerCapabilities: vi.fn().mockReturnValue({ prompts: {} }),
@@ -1438,6 +1575,12 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // snapshot once; per-session SessionMcpView instances each register a
       // filtered copy. The bare method must therefore NOT touch any registry,
       // or sharing a snapshot would double-register or cross-contaminate.
+      //
+      // 日本語
+      // F2（#4175）のプール経路: 共有された 1 つの McpClient がこのスナップショットを 1 回だけ作り、
+      // セッションごとの SessionMcpView インスタンスがそれぞれフィルター済みのコピーを登録する。
+      // したがってこのメソッド単体はどのレジストリにも触れてはならない。触れると、スナップショットの共有で
+      // 二重登録や、セッション間の混入が起きる。
       promptServer([{ name: 'pure-prompt', description: 'p' }]);
       mockToolDecls('pure-tool');
       const toolRegistry = toolReg();
@@ -1458,10 +1601,13 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(snapshot.prompts[0].serverName).toBe('pure-server');
       expect(typeof snapshot.prompts[0].invoke).toBe('function');
       // The critical assertion: registries untouched.
+      // 最重要の検証: レジストリには触れていないこと。
       expect(toolRegistry.registerTool).not.toHaveBeenCalled();
       expect(promptRegistry.registerPrompt).not.toHaveBeenCalled();
     });
 
+    // 【補足】サーバー設定の alwaysLoadTools: true が、発見した各ツールの alwaysLoad フラグに反映されること。
+    // 【推測】alwaysLoad のツールは遅延読み込み（ツール検索）の対象外で、常にモデルへ提示される。
     it('marks discovered tools alwaysLoad when the MCP server config requests it', async () => {
       mockToolDecls('chrome_tool');
 
@@ -1478,6 +1624,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(tools[0].alwaysLoad).toBe(true);
     });
 
+    // 【補足】ここから tools/list のページングと重複名の扱い（mockGenAiDiscovery で本物の変換を再現）。
+    // 同名ツールが複数あると、どれを tools/call で呼べばよいか特定できない。そこでその名前の宣言は全部捨て、
+    // 他のツールは残すこと（以前は 1 つの重複で @google/genai の変換全体が失敗し、サーバーごと使えなくなっていた）。
     it('drops every declaration of a duplicated name instead of discarding the server', async () => {
       const listed = (name: string, description: string) => ({
         name,
@@ -1495,6 +1644,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       } as unknown as ClientLib.Client;
       // Mirror @google/genai: one duplicated declaration fails the whole
       // conversion, so the discovery adapter must never hand it a duplicate.
+      // @google/genai と同じ挙動: 重複した宣言が 1 つでもあると変換全体が失敗するので、
+      // 発見用アダプターは重複を決して渡してはならない。
       mockGenAiDiscovery();
 
       const tools = await discoverTools(
@@ -1506,12 +1657,15 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
 
       // No single command sits behind `tools/call` for a duplicated name, so
       // none of its declarations may be offered.
+      // 重複した名前の背後には `tools/call` で呼べる単一のコマンドが存在しないので、
+      // その宣言はどれも提供してはならない。
       expect(tools.map((tool) => tool.serverToolName)).toEqual(['other']);
       expect(mockDebugLogger.warn).toHaveBeenCalledWith(
         expect.stringContaining("'create' (2 conflicting declarations)"),
       );
     });
 
+    // 【補足】重複は別ページにまたがっていても検出し、各カーソルのページは 1 回ずつしか要求しないこと。
     it('counts duplicates across pages and requests each cursor once', async () => {
       const listed = (name: string, description: string) => ({
         name,
@@ -1545,6 +1699,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(listTools).toHaveBeenNthCalledWith(2, { cursor: 'c2' });
     });
 
+    // 【補足】一時的なネットワークエラー（ECONNRESET）で一覧取得を最初からやり直す場合、失敗した試行で見た名前を
+    // 引き継がないこと。引き継ぐと 1 ページ目のツールが「重複」と誤判定されて消える。
     it('restarts the duplicate bookkeeping when a transient failure retries listing', async () => {
       const listed = (name: string, description: string) => ({
         name,
@@ -1576,10 +1732,12 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
 
       // The retry re-reads page 1; its names must not be treated as duplicates
       // of the failed attempt's.
+      // 再試行では 1 ページ目を読み直すが、その名前を失敗した試行の名前と重複として扱ってはならない。
       expect(tools.map((tool) => tool.serverToolName)).toEqual(['a', 'b']);
       expect(listTools).toHaveBeenCalledTimes(4);
     });
 
+    // 【補足】サーバーが同じカーソルを返し続ける（無限ループになる）場合、ページングを止めて警告を出すこと。
     it('stops paging when a server repeats a cursor', async () => {
       const listed = (name: string, description: string) => ({
         name,
@@ -1601,9 +1759,11 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
 
       // Two declarations of the same name, both dropped; the important part is
       // that discovery returned at all.
+      // 同名の宣言が 2 つになり両方捨てられるが、重要なのは発見処理がそもそも戻ってきたこと。
       expect(tools).toEqual([]);
       expect(listTools).toHaveBeenCalledTimes(2);
       // A truncated listing must not look like a complete one.
+      // 途中で打ち切った一覧を、完全な一覧のように見せてはならない（警告を出す）。
       expect(mockDebugLogger.warn).toHaveBeenCalledWith(
         expect.stringContaining("repeated cursor 'same'"),
       );
@@ -1617,6 +1777,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
       // ListToolsResultSchema accepts `nextCursor: ''`; the pager this walk
       // replaced stopped on any falsy cursor.
+      // ListToolsResultSchema は `nextCursor: ''` を許容する。この走査が置き換えた以前のページャーは、
+      // 偽と評価される（falsy な）カーソルなら何でも終端として止まっていた（その挙動を維持する）。
       const listTools = vi.fn().mockResolvedValue({
         tools: [listed('a', 'a tool')],
         nextCursor: '',
@@ -1634,6 +1796,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(listTools).toHaveBeenCalledTimes(1);
     });
 
+    // 【補足】毎回新しいカーソルを発行し続けるサーバーでも、MCP_MAX_TOOL_LIST_PAGES ページで打ち切ること。
+    // 重複カーソル検出だけでは防げない無限ページングへの対策。
     it('bounds the page walk when a server keeps minting new cursors', async () => {
       const listed = (name: string, description: string) => ({
         name,
@@ -1658,6 +1822,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       );
 
       // Without the cap this walk never terminates.
+      // 上限が無ければ、この走査は永遠に終わらない。
       expect(listTools).toHaveBeenCalledTimes(MCP_MAX_TOOL_LIST_PAGES);
       expect(tools).toHaveLength(MCP_MAX_TOOL_LIST_PAGES);
       expect(mockDebugLogger.warn).toHaveBeenCalledWith(
@@ -1665,6 +1830,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       );
     });
 
+    // 【補足】全ツールが名前衝突で除外された場合でも、「何も見つからない」エラーで切断せず CONNECTED を維持すること。
+    // ユーザーには衝突の警告ログで理由を伝える。
     it('reports an all-collision server as discovered instead of empty', async () => {
       const listed = (name: string, description: string) => ({
         name,
@@ -1672,6 +1839,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         inputSchema: { type: 'object', properties: {} },
       });
       // Every advertised name collides, so nothing survives the conversion.
+      // 公開された名前がすべて衝突しているので、変換後に残るものは何もない。
       promptServer([], {
         listTools: vi.fn().mockResolvedValue({
           tools: [listed('create', 'create A'), listed('create', 'create B')],
@@ -1685,12 +1853,16 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(snapshot.tools).toEqual([]);
       // Not "No prompts, tools, or resources found" — the server stays
       // connected, and the collision warning is what tells the user why.
+      // 「No prompts, tools, or resources found」にはしない — サーバーは接続されたままで、
+      // ユーザーに理由を伝えるのは衝突の警告である。
       expect(client.getStatus()).toBe(MCPServerStatus.CONNECTED);
       expect(mockDebugLogger.warn).toHaveBeenCalledWith(
         expect.stringContaining("'create' (2 conflicting declarations)"),
       );
     });
 
+    // 【補足】MCP Apps: visibility が 'app' のツール（UI からだけ呼ぶ）も捨てずに残し、isModelVisible=false 等の
+    // フラグで区別すること。モデル向けとは別の App 用レジストリで使われるため。
     it('preserves App-only tools for the separate App registry', async () => {
       const appTool = (
         name: string,
@@ -1732,6 +1904,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         visibility,
       })),
     )('rejects unsupported visibility $visibility', async ({ visibility }) => {
+      // 【補足】visibility が空配列・未知の値・null・配列でない文字列・数値などの不正値なら、そのツールは
+      // モデルにもアプリにも公開しない（安全側に倒して除外する）こと。
       const client = {
         listTools: vi.fn().mockResolvedValue({
           tools: [{ name: 'private', _meta: { ui: { visibility } } }],
@@ -1750,6 +1924,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       ).toEqual([]);
     });
 
+    // 【補足】resources/list の各リソースに付いた UI メタデータ（CSP の接続許可ドメインや権限）を、
+    // そのリソースを指すツール（_meta.ui.resourceUri）に紐付けること。また App リソース取得の制限値
+    // （最大サイズ・タイムアウト）と、ユーザーが明示した timeout もツールに持たせること。
     it('attaches listing-level app resource UI onto discovered tools', async () => {
       const ui = {
         csp: { connectDomains: ['https://api.example.com'] },
@@ -1794,6 +1971,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
 
       // The raw written `timeout` rides along (not the defaulted
       // `mcpTimeout`), so App warnings can tell it from the default.
+      // 設定に書かれたままの `timeout`（既定値補完済みの `mcpTimeout` ではない）を一緒に運ぶので、
+      // App の警告はそれが既定値か明示指定かを区別できる。
       expect(snapshot.tools[0]?.appResourceLimits).toEqual({
         appResourceMaxBytes: 2_097_152,
         appResourceTimeoutMs: 30_000,
@@ -1806,6 +1985,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
     });
 
+    // 【補足】上の対になるケース: 設定に timeout が無ければ、appResourceLimits に timeout キー自体を含めないこと。
     it('App resource limits carries no timeout key when the server config omits one', async () => {
       const ui = {
         csp: { connectDomains: ['https://api.example.com'] },
@@ -1850,12 +2030,16 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // Nothing was written, so no `timeout` key rides along. Defaulting the
       // field at the construction site would restore the defect this PR fixes
       // for the majority configuration, and only this case witnesses it.
+      // 何も書かれていないので `timeout` キーは運ばれない。生成箇所でこのフィールドに既定値を入れてしまうと、
+      // 多数派の設定においてこの PR が直した不具合が復活し、それを検出できるのはこのケースだけである。
       expect(snapshot.tools[0]?.appResourceLimits).toEqual({
         appResourceMaxBytes: 2_097_152,
         appResourceTimeoutMs: 30_000,
       });
     });
 
+    // 【補足】modern サーバーが tools ケイパビリティを宣言していなくても、生の request() で tools/list を送って取得すること。
+    // SDK の listTools() は宣言が無いと使えない（または空になる）ため、寛容に扱う。
     it('lists tools via request when a modern server omits the tools capability', async () => {
       const mockedClient = {
         getProtocolEra: vi.fn().mockReturnValue('modern'),
@@ -1883,13 +2067,13 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
 
     const okCallTool = () =>
       vi.fn().mockResolvedValue({ content: [{ type: 'text', text: 'ok' }] });
-    /** A client without capabilities or listed tools, plus `extra`. */
+    /** A client without capabilities or listed tools, plus `extra`. （ケイパビリティもツール一覧も無いクライアントに `extra` を足したもの） */
     const bareServer = (extra: Obj = {}) => ({
       getServerCapabilities: vi.fn().mockReturnValue({}),
       listTools: vi.fn().mockResolvedValue({ tools: [] }),
       ...extra,
     });
-    /** Executes `tool` under a fixed invocation context; returns the context. */
+    /** Executes `tool` under a fixed invocation context; returns the context. （固定の呼び出しコンテキスト内で `tool` を実行し、そのコンテキストを返す） */
     async function runInContext(tool: DiscoveredMCPTool) {
       const context: InvocationContextV1 = {
         version: 1,
@@ -1902,6 +2086,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       return context;
     }
 
+    // 【補足】ここから呼び出しコンテキスト（セッション ID・プロンプト ID）を tools/call の _meta に載せるかの検証。
+    // これは内部情報なので、自分で起動した stdio サーバー（ローカルの信頼できる子プロセス）にだけ送ること。
+    // リモートの HTTP/SSE サーバーや、内部で生成したトランスポートに紐付いていないクライアントには送らない（情報漏えい防止）。
     it('allows invocation context only for a client bound to a created stdio transport', async () => {
       const callTool = okCallTool();
       mockStdioClient(bareServer({ callTool }));
@@ -1953,7 +2140,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       },
     );
 
-    /** A connected client including 'allowed', excluding 'filtered_out', trusted. */
+    /** A connected client including 'allowed', excluding 'filtered_out', trusted. （includeTools=['allowed']、excludeTools=['filtered_out']、trust=true の接続済みクライアント） */
     function filteredClient(name: string, toolRegistry: ToolRegistry) {
       mockStdioClient(bareServer());
       mockToolDecls('allowed', 'filtered_out');
@@ -1986,6 +2173,13 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // false`. Default `discoverAndReturn(cliConfig)` (no opts) applies
       // them, matching the legacy `discover()` semantics non-pool consumers
       // expect.
+      //
+      // 日本語
+      // R23 T1: プールの呼び出し側は `applyConfigFilters: false` でフィルターを無効化する。既定の
+      // `discoverAndReturn(cliConfig)`（オプションなし）はフィルターを適用し、プール以外の利用側が期待する
+      // 従来の `discover()` の意味に合わせる。
+      // 【補足】プールでは 1 つの接続を複数セッションで共有するため、セッションごとに異なりうる
+      // フィルター・trust は共有スナップショットに焼き込まず、後で各セッション側で適用する。
       const snapshot = await client.discoverAndReturn(cfgWithResources(), {
         applyConfigFilters: false,
       });
@@ -2006,18 +2200,27 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // delegates here) silently lost filtering and trust: operators with
       // `trust: true` saw unexpected permission prompts, and `excludeTools`
       // was ignored.
+      //
+      // 日本語
+      // R23 T1 の回帰テスト: 修正前の `discoverAndReturn` は `{ applyConfigFilters: false }` を固定で
+      // 使っていたため、ここに処理を委譲する従来の `discover()` は黙ってフィルターと trust を失っていた:
+      // `trust: true` を設定した運用者に予期しない許可確認が出たり、`excludeTools` が無視されたりした。
       const client = await filteredClient('legacy-filter-server', toolReg());
 
       // No opts → default applyConfigFilters=true → filters applied.
+      // オプションなし → 既定の applyConfigFilters=true → フィルターが適用される。
       const snapshot = await client.discoverAndReturn(cfgWithResources());
 
       // `excludeTools: ['filtered_out']` excludes the second tool;
       // `includeTools: ['allowed']` keeps the first.
+      // `excludeTools: ['filtered_out']` が 2 つ目のツールを除外し、`includeTools: ['allowed']` が 1 つ目を残す。
       expect(snapshot.tools.map((tool) => tool.serverToolName)).toEqual([
         'allowed',
       ]);
       // `trust: true` → tools carry trust=true (pre-fix always undefined
       // because discoverAndReturn forced applyConfigFilters=false).
+      // `trust: true` → ツールは trust=true を持つ（修正前は discoverAndReturn が applyConfigFilters=false を
+      // 強制していたため常に undefined だった）。
       expect(snapshot.tools[0].trust).toBe(true);
     });
 
@@ -2027,11 +2230,15 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // Preserves the discover() pre-F2 invariant — the wrapping
       // McpClientManager / pool entry uses this signal to mark the
       // entry as failed (vs "server up, just empty").
+      // F2 以前の discover() の不変条件を保つ — これを包む McpClientManager やプールのエントリは、この合図で
+      // エントリを失敗扱いにする（「サーバーは動いているが空なだけ」とは区別する）。
       promptServer([]);
       mockToolDecls();
       // Forward defense (per code-reviewer P2.4): registries must stay
       // untouched on the throw path too, catching a refactor that registers
       // a partial batch before the "no prompts or tools" guard fires.
+      // 先回りの防御（コードレビュアー指摘 P2.4 による）: 例外を投げる経路でもレジストリは手付かずでなければ
+      // ならない。「プロンプトもツールも無い」ガードの発動前に一部だけ登録してしまうリファクタリングを検出する。
       const toolRegistry = toolReg();
       const promptRegistry = promptReg();
       const client = await connectedClient(
@@ -2044,8 +2251,10 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         client.discoverAndReturn(cfgWithResources()),
       ).rejects.toThrow(EMPTY);
       // Status flipped to DISCONNECTED (same as discover() path).
+      // ステータスは DISCONNECTED に切り替わる（discover() 経路と同じ）。
       expect(client.getStatus()).toBe(MCPServerStatus.DISCONNECTED);
       // Registries strictly untouched even on throw — pure method invariant.
+      // 例外時でもレジストリには一切触れない — 副作用のないメソッドとしての不変条件。
       expect(toolRegistry.registerTool).not.toHaveBeenCalled();
       expect(promptRegistry.registerPrompt).not.toHaveBeenCalled();
     });
@@ -2056,6 +2265,12 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // the manager swallows for best-effort discovery. `qwen mcp reconnect`
       // relies on `getMCPServerLastError` to print the cause — the status
       // enum alone only says DISCONNECTED.
+      //
+      // 日本語
+      // connect() の catch と同じ伝達経路: 接続はできたがディスカバリーに失敗した（起動しているが空の）サーバーは
+      // discoverAndReturn() の catch に到達し、マネージャーはベストエフォートの発見のためにそれを握りつぶす。
+      // `qwen mcp reconnect` は原因を表示するのに `getMCPServerLastError` を頼りにしている —
+      // ステータスの列挙値だけでは DISCONNECTED としか分からない。
       promptServer([]);
       mockToolDecls();
 
@@ -2074,6 +2289,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       removeMCPServerStatus('discovery-cause-server');
     });
 
+    // 【補足】モデルに見えるツールが 0 個でも、アプリ用ツールがあれば「空のサーバー」ではないので CONNECTED を維持すること。
+    // 次のテストは同じことを connectAndDiscover()（単体経路）でも確認し、ツールがレジストリに登録されることを見る。
     it('keeps a server with only app-visible tools connected', async () => {
       mockAppOnlyMcpServer();
       const client = await connectedClient('app-only-server');
@@ -2117,6 +2334,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       const client = newClient('unconnected-server');
       // Status starts DISCONNECTED; discoverAndReturn must reject without
       // hitting the network.
+      // ステータスは DISCONNECTED から始まる。discoverAndReturn はネットワークに触れずに reject しなければならない。
       await expect(
         client.discoverAndReturn(cfgWithResources()),
       ).rejects.toThrow('Client is not connected.');
@@ -2127,6 +2345,11 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // produces side effects in BOTH registries. Prompt registration used
       // to be a side effect inside discoverPrompts; post-F2-1 it is an
       // explicit step in discover() after discoverAndReturn returns.
+      //
+      // 日本語
+      // 後方互換の確認: 従来からの discover() の入口は、今も「両方の」レジストリに副作用を起こす。
+      // プロンプトの登録は以前は discoverPrompts 内部の副作用だったが、F2-1 以降は discoverAndReturn が
+      // 戻った後に discover() 内で明示的に行う手順になっている。
       promptServer([{ name: 'p1' }, { name: 'p2' }]);
       mockToolDecls('t1');
       const toolRegistry = toolReg();
@@ -2146,7 +2369,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       registerResource: vi.fn(),
       removeResourcesByServer: vi.fn(),
     });
-    /** request() answering resources/list with res://a and prompts with []. */
+    /** request() answering resources/list with res://a and prompts with []. （resources/list には res://a を、それ以外（prompts/list）には空配列を返す request()） */
     const resourceRequest = () =>
       vi
         .fn()
@@ -2155,7 +2378,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
             ? Promise.resolve({ resources: [{ uri: 'res://a', name: 'a' }] })
             : Promise.resolve({ prompts: [] }),
         );
-    /** Connected 'srv' client declaring resources, with fresh registries. */
+    /** Connected 'srv' client declaring resources, with fresh registries. （resources を宣言し、新しいレジストリを持つ接続済みの 'srv' クライアント） */
     function resourceClient(extra: Obj) {
       mockStdioClient({
         getServerCapabilities: vi.fn().mockReturnValue({ resources: {} }),
@@ -2171,6 +2394,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       await client.discover(cfgWithResources(registry));
       // Clear-then-register so re-discovery (reconnect) is idempotent and a
       // dropped resource doesn't linger.
+      // 「消去してから登録」するので、再発見（再接続）しても結果は同じ（冪等）で、サーバーから消えたリソースが残り続けない。
       expect(registry.removeResourcesByServer).toHaveBeenCalledWith('srv');
       expect(registry.registerResource).toHaveBeenCalledWith(
         expect.objectContaining({ uri: 'res://a', serverName: 'srv' }),
@@ -2181,8 +2405,11 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // listMcpResources swallows a transient resources/list failure to [].
       // With tools present (discovery still succeeds), an empty resource list
       // must NOT wipe the registry.
+      // listMcpResources は一時的な resources/list の失敗を握りつぶして [] にする。ツールがある
+      // （発見自体は成功する）場合に、リソース一覧が空だからといってレジストリを消去してはならない。
       const registry = resourceRegistry();
       // A tool exists so discovery does not fail with "no prompts/tools/resources".
+      // ツールが 1 つあるので、発見は「プロンプト/ツール/リソースなし」では失敗しない。
       mockToolDecls('t1');
       const client = await resourceClient({
         request: vi.fn().mockResolvedValue({ resources: [], prompts: [] }),
@@ -2195,6 +2422,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     it('discoverAndReturn connects a resource-only server (does not throw)', async () => {
       // The failed-discovery guard now counts resources: a server exposing
       // only resources (no tools/prompts) is a successful discovery.
+      // 発見失敗のガードは今ではリソースも数えるので、リソースだけを公開する（ツールもプロンプトも無い）
+      // サーバーも発見成功となる。
       mockStdioClient({
         getServerCapabilities: vi.fn().mockReturnValue({ resources: {} }),
         request: resourceRequest(),
@@ -2209,14 +2438,15 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     });
   });
 
-  /** A raw SDK client declaring `caps` whose request() is `request`. */
+  // 【補足】以下は listMcpPrompts / listMcpResources などの純粋ヘルパーのテストで共有する、SDK クライアントのモック生成ヘルパー。
+  /** A raw SDK client declaring `caps` whose request() is `request`. （ケイパビリティ `caps` を宣言し、request() が `request` である素の SDK クライアント） */
   const listClient = (caps: Obj, request: Mock, extra: Obj = {}) =>
     ({
       getServerCapabilities: vi.fn().mockReturnValue(caps),
       request,
       ...extra,
     }) as unknown as ClientLib.Client;
-  /** listClient() for a modern-era session. */
+  /** listClient() for a modern-era session. （modern 世代のセッション用の listClient()） */
   const modernClient = (caps: Obj, request: Mock, extra: Obj) =>
     listClient(caps, request, {
       getProtocolEra: vi.fn().mockReturnValue('modern'),
@@ -2225,13 +2455,15 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
   const rejects = (message: string) =>
     vi.fn().mockRejectedValue(new Error(message));
   const methodNotFound = () => rejects('MCP error -32601: Method not found');
-  /** Fails with ECONNRESET once, then resolves `result`. */
+  /** Fails with ECONNRESET once, then resolves `result`. （1 回目は ECONNRESET で失敗し、2 回目に `result` を返す） */
   const flakyOnce = (result: Obj) =>
     vi
       .fn()
       .mockRejectedValueOnce(new Error('read ECONNRESET'))
       .mockResolvedValueOnce(result);
 
+  // 【補足】listMcpPrompts(): プロンプト一覧を取得し、serverName と呼び出し用の invoke 関数を付けて返す純粋ヘルパー
+  // （レジストリには登録しない）。宣言が無くても試す寛容さ、エラー時は [] を返すこと、一時的エラーの再試行を検証する。
   describe('listMcpPrompts (F2 pure helper)', () => {
     const PROMPTS = () => ({ prompts: {} });
 
@@ -2258,6 +2490,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // Regression guard: the v2 typed helper returns [] WITHOUT a request
       // when `capabilities.prompts` is absent. Modern under-declared servers
       // must still hit the wire.
+      // 回帰防止: v2 の型付きヘルパーは `capabilities.prompts` が無いとリクエストせずに [] を返す。
+      // 宣言が不十分な modern サーバーに対しても、実際に通信しなければならない。
       const mockClient = modernClient({}, methodNotFound(), {
         listPrompts: vi.fn().mockResolvedValue({ prompts: [] }),
       });
@@ -2280,6 +2514,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(vi.mocked(mockClient.listPrompts)).not.toHaveBeenCalled();
     });
 
+    // 【補足】modern で prompts を宣言済みなら、キャッシュ対応の型付きヘルパー listPrompts() を使い、生の request() は使わないこと。
     it('uses the typed helper when a modern server declares prompts', async () => {
       const mockClient = modernClient(PROMPTS(), vi.fn(), {
         listPrompts: vi
@@ -2299,6 +2534,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(result).toEqual([]);
     });
 
+    // 【補足】HTTP エラーに包まれた -32601（非対応メソッド）は、メッセージの文言が違っても「プロンプト非対応」として
+    // 黙って [] を返し、エラーログを出さないこと（ノイズになるだけなので）。次のテストは SSE 形式版。
     it('swallows a transport-wrapped -32601 body regardless of message wording', async () => {
       const mockClient = {
         getServerCapabilities: vi.fn().mockReturnValue({ prompts: {} }),
@@ -2344,6 +2581,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mockDebugLogger.error).not.toHaveBeenCalled();
     });
 
+    // 【補足】一時的エラーは再試行して成功すること、ずっと失敗するなら再試行上限（初回 + 2 回）で諦めて [] を返すこと。
     it('retries on transient ECONNRESET and succeeds on second attempt', async () => {
       const mockClient = listClient(
         PROMPTS(),
@@ -2360,10 +2598,13 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       const result = await listMcpPrompts('always-failing', mockClient);
       expect(result).toEqual([]);
       // 1 initial + 2 retries = 3 total calls
+      // 初回 1 回 + 再試行 2 回 = 合計 3 回の呼び出し
       expect(vi.mocked(mockClient.request)).toHaveBeenCalledTimes(3);
     });
   });
 
+  // 【補足】listMcpResources(): リソース一覧版。基本はプロンプトと同じだが、-32601 の判定方法（数値コード優先、
+  // メッセージ一致は完全一致に近い形に限定）をより細かく検証する。
   describe('listMcpResources', () => {
     const RESOURCES = () => ({ resources: {} });
     const fileA = () => ({ uri: 'file:///a.txt', name: 'a' });
@@ -2385,6 +2626,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(result[0].uri).toBe('file:///a.txt');
       expect(result[1].mimeType).toBe('text/plain');
       // Resources carry no bound invoke (unlike prompts).
+      // リソースには（プロンプトと違って）呼び出し用の invoke 関数は付かない。
       expect((result[0] as Record<string, unknown>)['invoke']).toBeUndefined();
     });
 
@@ -2420,6 +2662,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // numeric code; the message text is not guaranteed (it may be
       // localized or worded "Method not implemented"). It must not be
       // logged as an error.
+      // 仕様に準拠したサーバーは、未実装メソッドを数値コードで知らせる。メッセージ文言は保証されない
+      // （ローカライズされていたり「Method not implemented」と書かれていたりする）。これをエラーとして
+      // ログに出してはならない。
       const err = Object.assign(new Error('Método no implementado'), {
         code: -32601,
       });
@@ -2429,6 +2674,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mockDebugLogger.error).not.toHaveBeenCalled();
     });
 
+    // 【補足】HTTP 401 の応答本文に「Method not found」が含まれていても、認証エラーなので非対応扱いで握りつぶさず、
+    // エラーログを出すこと（認証の問題をユーザーが気付けるように）。
     it('does not swallow a method-not-found phrase inside an HTTP 401 body', async () => {
       const mockClient = {
         getServerCapabilities: vi.fn().mockReturnValue({ resources: {} }),
@@ -2462,6 +2709,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       ],
       // Regression guard for the message-substring narrowing: the old broad
       // /method not found/i would have hidden this genuine failure.
+      // メッセージ部分一致の判定を狭めたことに対する回帰防止: 以前の広い /method not found/i では、
+      // この本物の失敗が隠れてしまっていた。
       [
         'does NOT swallow an unrelated error that merely contains "method not found" (case-sensitive)',
         'weird',
@@ -2492,10 +2741,12 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       const result = await listMcpResources('always-failing', mockClient);
       expect(result).toEqual([]);
       // 1 initial + 2 retries = 3 total calls
+      // 初回 1 回 + 再試行 2 回 = 合計 3 回の呼び出し
       expect(vi.mocked(mockClient.request)).toHaveBeenCalledTimes(3);
     });
   });
 
+  // 【補足】discoverResources / discoverPrompts: 純粋ヘルパーを呼んだ上でレジストリへの登録まで行う従来互換のラッパー。
   describe('discoverResources wrapper', () => {
     it('registers discovered resources into the supplied ResourceRegistry', async () => {
       const mockClient = listClient(
@@ -2535,11 +2786,15 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(out).toHaveLength(1);
       expect(out[0].name).toBe('register-me');
       // Historical contract: return type strips serverName/invoke.
+      // 従来からの契約: 戻り値の型からは serverName と invoke が取り除かれている。
       expect((out[0] as Record<string, unknown>)['serverName']).toBeUndefined();
       expect((out[0] as Record<string, unknown>)['invoke']).toBeUndefined();
     });
   });
 
+  // 【補足】populateMcpServerCommand(): 設定の mcpServerCommand（コマンド文字列 1 本で MCP サーバーを指定する旧来の方法）を
+  // 'mcp' という名前のサーバー設定に展開し、さらに cwd（作業ディレクトリ）未指定のローカル stdio サーバーに
+  // セッションの作業ディレクトリ（worktree）を補う。リモート・SDK・TCP サーバーには cwd を付けない。入力は変更しない（不変）。
   describe('appendMcpServerCommand', () => {
     it('should do nothing if no MCP servers or command are configured', () => {
       const out = populateMcpServerCommand({}, undefined);
@@ -2559,6 +2814,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
     });
 
+    // 【補足】`&&` などシェル構文を含む文字列は安全に分解できないので例外にすること。
     it('should handle error if mcpServerCommand parsing fails', () => {
       expect(() => populateMcpServerCommand({}, 'derp && herp')).toThrowError();
     });
@@ -2602,6 +2858,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     });
   });
 
+  // 【補足】createTransport(): サーバー設定から MCP SDK のトランスポートを作る。
+  //   httpUrl → StreamableHTTPClientTransport、url → SSEClientTransport、command → StdioClientTransport。
+  // ヘッダー・OAuth・Google 認証などの付与や、互換 fetch ラッパーの挙動も検証する。
   describe('createTransport', () => {
     describe('should connect via httpUrl', () => {
       it('without headers', async () => {
@@ -2626,9 +2885,13 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         expect(transport._fetch).toEqual(expect.any(Function));
       });
 
+      // 【補足】最初の HTTP ハンドシェイクで 401 + WWW-Authenticate を受けたら、互換 fetch がそれを捕捉して
+      // OAuth 必要フラグを立てること。その後の probe は追加の通信なしで true を返す（fetch は 1 回だけ）。
       it('captures OAuth challenges from the initial HTTP handshake', async () => {
         // The MCP transport uses a dedicated undici fetch (#7147), so stub
         // it via the test seam instead of globalThis.fetch.
+        // MCP のトランスポートは専用の undici fetch を使う（#7147）ので、globalThis.fetch ではなく
+        // テスト用の差し込み口でスタブ化する。
         const fetchSpy = vi
           .fn()
           .mockResolvedValue(
@@ -2656,6 +2919,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         expect(fetchSpy).toHaveBeenCalledTimes(1);
       });
 
+      // 【補足】Agent Plugin かつ「設定済みヘッダー」または「Authorization ヘッダー（init でも Request オブジェクトでも）」が
+      // ある場合だけ、内側の fetch に redirect: 'manual'（リダイレクトに自動追従しない）を指定すること。
+      // 普通のサーバー（ordinary）では init をそのまま渡す。認証情報がリダイレクト先に漏れるのを防ぐため。
       it('stops Agent Plugin redirects when headers or authorization are present', async () => {
         const fetchFn = vi
           .fn<typeof fetch>()
@@ -2699,6 +2965,11 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // The SDK resolves redirects outside it, against `requestInit`, so the
       // transport has to carry the same answer or a same-origin 30x is
       // replayed with the credential attached.
+      //
+      // 日本語
+      // 上の検証は、内側の fetch に「止まれ」と伝えたことしか証明しない。SDK はリダイレクトをその外側で
+      // `requestInit` に従って解決するので、トランスポートも同じ答えを持たなければ、同一オリジンの 30x が
+      // 認証情報付きで再送されてしまう。
       it('carries the Agent Plugin redirect refusal into the transport', async () => {
         const plugin = await transportFor(
           {
@@ -2723,6 +2994,14 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       /**
        * Sends `init` (the optional GET/SSE probe by default) to /mcp through
        * the compatibility fetch over a stub answering `body` with `status`.
+       *
+       * 日本語
+       * `body` と `status` で応答するスタブの上に互換 fetch を組み、`init`（既定は任意の GET/SSE 問い合わせ）を
+       * /mcp に送る。
+       *
+       * 【補足】以下のテスト群は createStreamableHttpCompatibilityFetch の「GET 非対応の正規化」を検証する。
+       * 書き換え対象は「Accept に text/event-stream を含む GET（任意の SSE ストリーム）」で 400/404/422/501 が返った時だけで、
+       * それを SDK が理解する 405 に変換する。POST・非 SSE の GET・5xx・再開（Last-Event-ID）・既に 405 の応答は書き換えない。
        */
       async function compatFetch(
         name: string,
@@ -2746,12 +3025,14 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         method: 'GET',
         headers: { Accept: 'application/json' },
       });
+      // 【補足】合成された 405（本文なし）に変換されたことを確認するヘルパー。
       async function expectUnsupported(fetchFn: Mock, response: Response) {
         expect(fetchFn).toHaveBeenCalledTimes(1);
         expect(response.status).toBe(405);
         expect(response.statusText).toBe('Method Not Allowed');
         expect(await response.text()).toBe('');
       }
+      // 【補足】元の応答がそのまま（ステータス・本文とも）通過したことを確認するヘルパー。
       async function expectPassedThrough(
         response: Response,
         status: number,
@@ -2760,11 +3041,13 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         expect(response.status).toBe(status);
         expect(await response.text()).toBe(text);
       }
+      // 【補足】警告ログに応答本文の抜粋（Response body:）が含まれていないことを確認するヘルパー。
       const expectNoBodyDiagnostics = () =>
         expect(mockDebugLogger.warn).toHaveBeenCalledWith(
           expect.not.stringContaining('Response body:'),
         );
 
+      // 【補足】Spring AI のサーバーは任意の GET SSE を 400 で拒否する（#4521）。
       it('treats 400 from optional GET SSE stream as unsupported', async () => {
         const { fetchFn, response } = await compatFetch(
           'spring-ai',
@@ -2782,6 +3065,13 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         // the unhandled GET (#8784). (Note: context7 returns a raw 405, which
         // the SDK tolerates natively — the earlier claim that it returned 404
         // was retracted in the issue as a reporter-side misconfiguration.)
+        //
+        // 日本語
+        // GET ルートを一切持たない Streamable HTTP サーバーは、任意のスタンドアロン GET/SSE 通知ストリームを
+        // 404 で拒否する — 例: Express の背後で、公式 MCP SDK が文書化しているステートレスな
+        // StreamableHTTPServerTransport のパターンを使う場合、処理されない GET に対して Express 自身の既定の
+        // フォールスルーが 404 を返す（#8784）。（注: context7 は生の 405 を返し、SDK はそれをそのまま許容する —
+        // 404 を返すという以前の主張は、報告者側の設定ミスだったとして Issue 内で撤回された。）
         const { fetchFn, response } = await compatFetch(
           'no-get-route',
           'not found',
@@ -2790,6 +3080,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         await expectUnsupported(fetchFn, response);
       });
 
+      // 【補足】一部のゲートウェイは任意の GET を 422 や 501 に変換するので、それらも非対応として扱うこと。
       it.each([422, 501])(
         'treats %i from optional GET SSE stream as unsupported',
         async (status) => {
@@ -2829,6 +3120,12 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         // the only thing standing between a genuine tool-call 404 and being
         // silently rewritten into a synthetic 405 — the Accept header alone
         // does not disambiguate POST from the optional GET/SSE probe.
+        //
+        // 日本語
+        // SDK の実際の POST リクエストはまさにこの Accept ヘッダーを付ける（streamableHttp.ts のトランスポートは常に
+        // 'application/json, text/event-stream' を送る）ので、本物のツール呼び出しの 404 が合成の 405 へ
+        // 黙って書き換えられるのを防いでいるのはメソッドの判定だけである — Accept ヘッダーだけでは POST と
+        // 任意の GET/SSE 問い合わせを区別できない。
         const { response } = await compatFetch('post-404', 'not found', 404, {
           method: 'POST',
           headers: {
@@ -2844,11 +3141,17 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         // then never sends a body chunk must not park the diagnostics read
         // forever: the MCP dispatcher runs with `headersTimeout: 0,
         // bodyTimeout: 0` and nothing above this wrapper bounds the body.
+        //
+        // 日本語
+        // 任意の GET/SSE 問い合わせに 404 のヘッダーを返したきり本文を 1 チャンクも送らないサーバーに対して、
+        // 診断用の本文読み取りを永久に止めてはならない: MCP のディスパッチャーは `headersTimeout: 0,
+        // bodyTimeout: 0`（タイムアウト無効）で動いており、このラッパーより上に本文の読み取りを制限するものは無い。
         vi.useFakeTimers();
         try {
           const pending = compatFetch(
             'stalled-404-body',
             // Headers are already delivered; the body never yields.
+            // ヘッダーは届いているが、本文は決して流れてこない。
             new ReadableStream({ pull: () => new Promise<void>(() => {}) }),
             404,
           );
@@ -2869,6 +3172,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         expectNoBodyDiagnostics();
       });
 
+      // 【補足】ログに出す本文の抜粋は 512 文字で切り詰めること（巨大な HTML エラーページ等でログが溢れないように）。
       it('truncates Streamable HTTP GET SSE error body diagnostics', async () => {
         const { response } = await compatFetch(
           'large-error-body',
@@ -2887,6 +3191,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         );
       });
 
+      // 【補足】Accept に charset などのパラメータが付いていても SSE の GET と判定すること。
       it('treats parameterized GET SSE Accept headers as unsupported', async () => {
         const { response } = await compatFetch('spring-ai', 'bad method', 400, {
           method: 'GET',
@@ -2898,6 +3203,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         expect(response.status).toBe(405);
       });
 
+      // 【補足】502 などのサーバーエラーは「非対応」ではなく本当の障害なので隠さないこと。
       it('does not hide Streamable HTTP GET SSE server errors', async () => {
         const { response } = await compatFetch(
           'server-error',
@@ -2917,6 +3223,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         await expectPassedThrough(response, 405, 'method not allowed');
       });
 
+      // 【補足】Last-Event-ID 付きの GET はストリームの再開要求であり、その 400（例: 不正なカーソル）は意味のあるエラーなので書き換えないこと。
       it('does not rewrite resumable GET SSE errors with Last-Event-ID', async () => {
         const body = '{"error":"invalid cursor"}';
         const { response } = await compatFetch('resume-error', body, 400, {
@@ -2976,7 +3283,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
     });
 
-    /** Creates a stdio transport for `config`; returns the constructor spy. */
+    // 【補足】ここから stdio（子プロセス起動）トランスポートの検証。子プロセスに渡す環境変数（env）の扱いが中心で、
+    // 秘密情報の除去や Windows の PATH 正規化など、セキュリティと移植性に関わる。
+    /** Creates a stdio transport for `config`; returns the constructor spy. （`config` で stdio トランスポートを作り、コンストラクターのスパイを返す） */
     async function spawnStdio(
       config: MCPServerConfig = { command: 'test-command' },
     ) {
@@ -2984,7 +3293,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       await createTransport('test-server', config, false);
       return mockedTransport;
     }
-    /** The env handed to the stdio child spawned for `config`. */
+    /** The env handed to the stdio child spawned for `config`. （`config` で起動される stdio 子プロセスに渡される環境変数） */
     const spawnedEnv = async (config?: MCPServerConfig) =>
       (await spawnStdio(config)).mock.calls[0]?.[0]?.env ?? {};
     const setEnv = (env: NodeJS.ProcessEnv) => {
@@ -3005,11 +3314,15 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         cwd: 'test/cwd',
         // Use objectContaining because normalizePathEnvForWindows deduplicates
         // PATH entries on Windows, so the env won't be an exact spread match.
+        // normalizePathEnvForWindows が Windows で PATH の重複を除くため、env は単純な展開結果と完全一致しない。
+        // そこで objectContaining（部分一致）を使う。
         env: expect.objectContaining({ FOO: 'bar' }),
         stderr: 'pipe',
       });
     });
 
+    // 【補足】Qwen 内部のデーモン用トークンは、エージェントが起動する stdio サーバー（第三者のコードかもしれない）に
+    // 決して渡さないこと。一方 GH_TOKEN のようにサーバーが正当に必要とする第三者の資格情報は残す。
     it('strips Qwen-internal daemon secrets from the stdio child env (#6601)', async () => {
       setEnv({
         QWEN_SERVER_TOKEN: 'serve-secret',
@@ -3019,12 +3332,17 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
 
       const transportEnv = await spawnedEnv();
       // Internal daemon secrets must never reach an agent-launched stdio server.
+      // 内部のデーモン用秘密情報は、エージェントが起動した stdio サーバーに決して届いてはならない。
       expect(transportEnv['QWEN_SERVER_TOKEN']).toBeUndefined();
       expect(transportEnv['QWEN_DAEMON_TOKEN']).toBeUndefined();
       // Third-party credentials the server may legitimately need are preserved.
+      // サーバーが正当に必要としうる第三者の資格情報は保持される。
       expect(transportEnv['GH_TOKEN']).toBe('gh-abc');
     });
 
+    // 【補足】Linux の AppImage 版デスクトップアプリは、同梱 Python 用の PYTHONHOME/PYTHONPATH を設定して起動される。
+    // それが子の MCP サーバー（Python 製が多い）に継承されるとユーザーの Python が壊れるので、
+    // デスクトップシェル配下（QWEN_CODE_DESKTOP=1）でだけ取り除くこと。以下 3 件はその境界条件。
     it('strips the AppImage Python environment from stdio children only under the desktop shell (#11718)', async () => {
       setEnv({
         QWEN_CODE_DESKTOP: '1',
@@ -3046,6 +3364,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
       // An explicit per-server override still wins — the strip only covers
       // the inherited (AppImage) value, not an operator's deliberate setting.
+      // サーバーごとの明示的な上書きは引き続き優先される — 除去の対象は（AppImage から）継承した値だけで、
+      // 運用者が意図して設定した値ではない。
       expect(transportEnv['PYTHONHOME']).toBe('/home/user/py313');
     });
 
@@ -3057,7 +3377,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(transportEnv['PYTHONHOME']).toBe('/home/user/py313');
     });
 
-    /** Simulates Windows with both PATH and Path in the parent env. */
+    /** Simulates Windows with both PATH and Path in the parent env. （親の環境変数に PATH と Path の両方がある Windows を模擬する） */
     function mockWindowsPaths() {
       vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
       setEnv({
@@ -3066,6 +3386,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
     }
 
+    // 【補足】Windows の環境変数名は大文字小文字を区別しないが、Node の process.env をコピーすると PATH と Path が
+    // 別キーとして並び、子プロセスでどちらが使われるか不定になる。そこで PATH 1 つに統合（重複は除去）すること。
     it('should normalize PATH-like env keys on Windows for stdio transport', async () => {
       mockWindowsPaths();
       const mockedTransport = await spawnStdio({
@@ -3095,6 +3417,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
 
       // Server-provided PATH should fully replace the parent PATH, not merge
+      // サーバー設定の PATH は親の PATH とマージせず、完全に置き換えるべき。
       expect(transportEnv['PATH']).toBe('C:\\ServerToolchain\\bin');
       expect(transportEnv['Path']).toBeUndefined();
     });
@@ -3114,6 +3437,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
     });
 
+    // 【補足】設定された cwd が存在しなければ、子プロセス起動時の分かりにくいエラーではなく、
+    // サーバー名と cwd を含む明確なエラーにすること（mockExistsSync を 1 回だけ false にする）。
     it('should throw if cwd does not exist', async () => {
       mockExistsSync.mockReturnValueOnce(false);
 
@@ -3128,6 +3453,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       );
     });
 
+    // 【補足】authProviderType に応じた認証プロバイダーの付与。GOOGLE_CREDENTIALS は Google の ADC（Application Default
+    // Credentials）、SERVICE_ACCOUNT_IMPERSONATION はサービスアカウントのなりすまし（ID トークン発行）を使う。
+    // どちらも URL（httpUrl または url）が必須で、無ければエラー。
     describe('useGoogleCredentialProvider', () => {
       const googleAuth = () => ({
         authProviderType: AuthProviderType.GOOGLE_CREDENTIALS,
@@ -3209,6 +3537,9 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
     });
 
+    // 【補足】OAuth・サービスアカウント認証付きの httpUrl トランスポートでも、互換 fetch（GET 非対応の正規化等）が
+    // 配線されていること、およびトークンが得られない場合の扱い（OAuth 設定ありならエラー、保存済み資格情報だけなら
+    // 警告して認証なしで作成し 401 を想定）を検証する。
     describe('authenticated Streamable HTTP compatibility fetch', () => {
       afterEach(() => {
         vi.mocked(MCPOAuthProvider).mockReset();
@@ -3298,6 +3629,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       });
     });
   });
+  // 【補足】isEnabled(): includeTools / excludeTools によるツールの有効判定。exclude が最優先、include があれば
+  // そこに含まれるものだけ有効。include の 'myTool()' のような括弧付き表記も同名として扱う。名前の無い宣言は無効。
   describe('isEnabled', () => {
     const funcDecl = { name: 'myTool' };
     const serverName = 'myServer';
@@ -3342,9 +3675,12 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     });
   });
 
+  // 【補足】MCP サーバーのステータスはモジュールレベルのグローバル Map で管理され、UI などがリスナーで変化を購読する。
+  // removeMCPServerStatus() がエントリを消し、リスナーに undefined（＝削除）を通知することを検証する。
   describe('removeMCPServerStatus', () => {
     afterEach(() => {
       // Clean up any state left in the module-level registry between tests.
+      // テスト間でモジュールレベルのレジストリに残った状態を掃除する。
       for (const name of getAllMCPServerStatuses().keys()) {
         removeMCPServerStatus(name);
       }
@@ -3359,6 +3695,8 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(getAllMCPServerStatuses().has('srv-a')).toBe(false);
       // getMCPServerStatus falls back to DISCONNECTED for unknown servers,
       // but the snapshot map should no longer include the entry.
+      // getMCPServerStatus は未知のサーバーに対して DISCONNECTED を返す（フォールバック）が、
+      // スナップショットの Map にはもうエントリが含まれていないはず。
       expect(getMCPServerStatus('srv-a')).toBe(MCPServerStatus.DISCONNECTED);
     });
 
@@ -3390,7 +3728,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(listener).not.toHaveBeenCalled();
     });
 
-    /** A stdio client with close() (plus `extra`) over `transport`. */
+    /** A stdio client with close() (plus `extra`) over `transport`. （`transport` 上の、close() を持つ（`extra` も足した）stdio クライアント） */
     const closableClient = (transport: Obj, extra: Obj = {}) =>
       mockStdioClient({ close: vi.fn(), ...extra }, transport);
 
@@ -3399,6 +3737,12 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // but `McpClient.connect()`'s catch block could still fire afterwards
       // and call `updateStatus(DISCONNECTED)`. The `isDisconnecting` guard
       // inside `McpClient.updateStatus` must prevent that resurrection.
+      //
+      // 日本語
+      // PR レビューで指摘された競合（race）のシナリオ: `disableMcpServer` がエントリを削除したのに、
+      // その後で `McpClient.connect()` の catch ブロックが発火して `updateStatus(DISCONNECTED)` を
+      // 呼ぶ可能性がある。`McpClient.updateStatus` 内の `isDisconnecting` ガードが、この「復活」を
+      // 防がなければならない。
       closableClient(
         { close: vi.fn() },
         { connect: vi.fn().mockRejectedValue(new Error('connect failed')) },
@@ -3407,16 +3751,20 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
 
       // Kick off connect() but don't await it; it will reject and run its
       // catch block which calls updateStatus(DISCONNECTED).
+      // connect() を開始するが await はしない。それは reject され、updateStatus(DISCONNECTED) を呼ぶ catch ブロックを実行する。
       const connectPromise = client.connect();
 
       // Simulate the disable path running before connect's catch fires.
+      // connect の catch が発火する前に、無効化の処理経路が走る状況を模擬する。
       await client.disconnect();
       removeMCPServerStatus('racy-server');
 
       // Now let the rejected connect propagate.
+      // ここで reject された connect を伝播させる。
       await expect(connectPromise).rejects.toThrow('connect failed');
 
       // The entry must remain absent — no resurrection.
+      // エントリは無いままでなければならない — 復活しない。
       expect(getAllMCPServerStatuses().has('racy-server')).toBe(false);
       // Same invariant for the failure-cause map: the status write is
       // suppressed by the `isDisconnecting` guard, and the lastError record
@@ -3424,6 +3772,12 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // doomed in-flight connect resurrects an orphan cause entry that
       // `removeMCPServerStatus` already dropped (persisting until process
       // exit and misattributing to a later re-added incarnation).
+      //
+      // 日本語
+      // 失敗原因の Map にも同じ不変条件: ステータスの書き込みは `isDisconnecting` ガードで抑止されるので、
+      // connect() の catch での lastError の記録も同じ条件で抑止しなければならない — さもないと、
+      // 打ち切られる運命の進行中の connect が、`removeMCPServerStatus` で消したはずの原因エントリを
+      // 孤立した状態で復活させる（プロセス終了まで残り、後で再追加された同名サーバーの原因と誤認される）。
       expect(getMCPServerLastError('racy-server')).toBeUndefined();
     });
 
@@ -3436,11 +3790,19 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // `status !== CONNECTED`) omitted timeout-disconnected servers from
       // the non-interactive failure banner and the Footer's MCP health
       // pill kept counting them as healthy.
+      //
+      // 日本語
+      // 回帰テスト: 以前の版は `updateStatus(DISCONNECTED)` を呼ぶ「前に」`isDisconnecting = true` を設定しており、
+      // （古い `connect()` の catch による更新を止めるための）`updateStatus` のガードがその書き込みを黙って
+      // 握りつぶしていた。グローバルなレジストリは永遠に CONNECTED のままになり、`status !== CONNECTED` で
+      // 絞り込む `Config.getFailedMcpServerNames()` がタイムアウトで切断されたサーバーを非対話モードの失敗バナーから
+      // 漏らし、フッターの MCP ヘルス表示もそれらを健全と数え続けた。
       closableClient({ close: vi.fn().mockResolvedValue(undefined) });
       const client = clientInWorkspace('healthy-server');
 
       await client.connect();
       // After connect, the registry should show CONNECTED.
+      // 接続後、レジストリは CONNECTED を示すはず。
       expect(getMCPServerStatus('healthy-server')).toBe(
         MCPServerStatus.CONNECTED,
       );
@@ -3449,11 +3811,14 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // After an intentional disconnect, the global registry MUST reflect
       // DISCONNECTED — otherwise downstream code (failure banner, health
       // pill) treats the server as still healthy.
+      // 意図的に切断した後は、グローバルなレジストリが DISCONNECTED を反映しなければならない — さもないと
+      // 下流のコード（失敗バナー、ヘルス表示）がサーバーをまだ健全だと扱う。
       expect(getMCPServerStatus('healthy-server')).toBe(
         MCPServerStatus.DISCONNECTED,
       );
 
       // Cleanup the registry entry so this test doesn't leak.
+      // このテストの状態が漏れないよう、レジストリのエントリを片付ける。
       removeMCPServerStatus('healthy-server');
     });
 
@@ -3463,6 +3828,11 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // (`terminateSession()`). An abandoned session keeps occupying
       // single-session servers, which then reject every later `initialize`
       // with "Server already initialized".
+      //
+      // 日本語
+      // SDK の `transport.close()` はローカルの状態を片付けるだけで、仕様の DELETE（`terminateSession()`）を
+      // 送らない限りサーバー側のセッションは生き続ける。放置されたセッションは単一セッションしか持てないサーバーを
+      // 占有し続け、以後のすべての `initialize` が「Server already initialized」で拒否される。
       const callOrder: string[] = [];
       const mockedTransport = {
         terminateSession: vi.fn().mockImplementation(async () => {
@@ -3481,6 +3851,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(mockedTransport.terminateSession).toHaveBeenCalledTimes(1);
       // Termination must happen while the transport can still send
       // requests — i.e. before `close()` aborts it.
+      // セッション終了は、トランスポートがまだリクエストを送れる間 — つまり `close()` が中断する前 — に行わなければならない。
       expect(callOrder).toEqual(['terminateSession', 'close']);
 
       removeMCPServerStatus('http-server');
@@ -3489,6 +3860,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     it('disconnect() swallows session-termination failures (issue #9944)', async () => {
       // A dead server must not block teardown: the DELETE fails, but
       // disconnect still completes and closes the transport.
+      // 死んだサーバーが後片付けを妨げてはならない: DELETE は失敗するが、disconnect は完了しトランスポートを閉じる。
       const mockedTransport = {
         terminateSession: vi.fn().mockRejectedValue(new Error('ECONNREFUSED')),
         close: vi.fn().mockResolvedValue(undefined),
@@ -3511,10 +3883,16 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // aborted by `close()` — which runs after the await. `disconnect()`
       // therefore bounds the call and proceeds to `close()`, which aborts
       // the still-in-flight request.
+      //
+      // 日本語
+      // 生きているが応答しないサーバー（TCP は開いているが DELETE に答えない）が後片付けを妨げてはならない:
+      // SDK の `terminateSession()` 自体にはタイムアウトがなく、トランスポートの中断コントローラー（AbortController）は
+      // `close()` でしか中断されない — そして close() は await の後に実行される。そのため `disconnect()` は
+      // この呼び出しに時間制限を設けて `close()` へ進み、close() がまだ進行中のリクエストを中断する。
       vi.useFakeTimers();
       try {
         const mockedTransport = {
-          terminateSession: vi.fn(() => new Promise<void>(() => {})), // never settles
+          terminateSession: vi.fn(() => new Promise<void>(() => {})), // never settles （決して完了しない）
           close: vi.fn().mockResolvedValue(undefined),
         };
         closableClient(mockedTransport);
@@ -3524,6 +3902,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
         const disconnected = client.disconnect();
         // The bounded wait fires, and teardown completes even though the
         // DELETE never got an answer.
+        // 時間制限付きの待機が発火し、DELETE に応答が無くても後片付けは完了する。
         await vi.advanceTimersByTimeAsync(2_000);
         await expect(disconnected).resolves.toBeUndefined();
         expect(mockedTransport.close).toHaveBeenCalledTimes(1);
@@ -3540,6 +3919,11 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       // catch logs them via debugLogger only), so the status enum alone
       // cannot tell a consumer WHY a server is not CONNECTED. connect() must
       // record the cause so `qwen mcp reconnect` can print it.
+      //
+      // 日本語
+      // ディスカバリーはベストエフォートで接続エラーを握りつぶす（マネージャーの catch は debugLogger に出すだけ）ので、
+      // ステータスの列挙値だけでは、サーバーが CONNECTED でない「理由」を利用側に伝えられない。
+      // `qwen mcp reconnect` が表示できるよう、connect() は原因を記録しなければならない。
       const cause = 'connect ECONNREFUSED 127.0.0.1:3939';
       const mockedClient = closableClient(
         { close: vi.fn().mockResolvedValue(undefined) },
@@ -3551,6 +3935,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
       expect(getMCPServerLastError('cause-recording-server')).toBe(cause);
 
       // A recovered connection clears the stale cause.
+      // 接続が回復したら、古くなった原因は消去される。
       mockedClient.connect.mockResolvedValue(undefined);
       await client.connect();
       expect(getMCPServerLastError('cause-recording-server')).toBeUndefined();
@@ -3559,6 +3944,7 @@ lOTTGqPpwFUbw2EMOOpFYuIyzGMIpUNMBjE2gvJiqFQ=
     });
   });
 
+  // 【補足】hasNetworkTransport(): url（SSE）または httpUrl（Streamable HTTP）があればネットワーク経由のサーバーと判定する。
   describe('hasNetworkTransport', () => {
     it.each<[string, MCPServerConfig, boolean]>([
       [

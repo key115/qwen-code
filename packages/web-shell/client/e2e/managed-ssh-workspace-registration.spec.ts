@@ -1,5 +1,19 @@
+// 【補足】このファイルの役割: Managed モード（ManagedAgentWebShell）で、リモートマシン
+// （runtime node、例: SSH 先の Mac）上の既存フォルダーをワークスペースとして登録する操作を E2E 検証する。
+// 登録は非同期の操作（operation）として受け付けられ、/workspaces/operations/get で完了を確認する。
+// 画面は fixtures/managed-usability.html、API は page.route() で偽装する。
 import { expect, test } from '@playwright/test';
 
+// 【補足】デスクトップ幅とスマホ幅（390px）で次の流れを検証する:
+// 1. Workspace > New workspace > 「Use an existing folder…」で登録ダイアログを開く
+// 2. マシン（Remote Mac）とディレクトリ（/projects/link）を指定し「Check directory」で
+//    正規化されたパス（/projects/example、シンボリックリンク解決後）を表示させる
+// 3. 「Register Workspace」で /workspaces/register に正規化後のパスが送られる
+// 4. 390px のときだけ最初の応答を失わせ（route.abort）、「unconfirmed（未確認）」表示 → ページ再読み込み後も
+//    ダイアログが入力を保持（入力欄は無効化）し、「Continue confirming registration」で同じ要求を再送する
+//    （requestId 以外は 1 回目と完全一致。サーバーは replayed: true を返し重複登録を防ぐ）
+// 5. 完了後、Workspace ボタンに「Remote project · Managed」が表示される
+// すべての要求にテナントヘッダー（x-qwen-tenant-id）が付いていることも確認する。
 for (const width of [1280, 390]) {
   test(`Managed remote Workspace registration preserves its request at ${width}px @smoke`, async ({
     page,
@@ -143,6 +157,7 @@ for (const width of [1280, 390]) {
       displayName: 'Remote project',
     });
     if (width === 390) {
+      // 【補足】分割代入の残余（...rest）で requestId を除いた部分同士を比較する。_ 始まりは未使用変数の慣習。
       const { requestId: _first, ...first } = creates[0];
       const { requestId: _second, ...second } = creates[1];
       expect(second).toEqual(first);

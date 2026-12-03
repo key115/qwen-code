@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /plan スラッシュコマンドの定義。計画モード（Plan Mode）の切り替えと、計画ファイルの操作を行う。
+// 計画モードでは、エージェントはファイル編集などを行わず、調査して実装計画を立てることに専念する。
+//   - /plan [依頼文] … 計画モードの ON/OFF を切り替える。ON にする際に依頼文があれば、それをモデルへ送信する
+//   - /plan copy     … 承認済みの計画ファイルをクリップボードにコピー
+//   - /plan open     … 計画ファイルを $EDITOR で開いて編集
+// 計画状態の管理は core の PlanStateManager（config.planStateManager）が担う。
+// BuiltinCommandLoader.ts で組み込みコマンドとして登録される。
+
 import {
   type CommandContext,
   CommandKind,
@@ -24,6 +32,7 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { copyToClipboard } from '../utils/commandUtils.js';
 
+// 【補足】coreEvents.emitFeedback() は core 側のイベントを通じて UI に通知（info / warning / error）を表示させる仕組み。
 async function copyAction(context: CommandContext) {
   const config = context.services.agentContext?.config;
   if (!config) {
@@ -73,6 +82,9 @@ async function openAction(context: CommandContext) {
     return;
   }
 
+  // 【補足】環境変数 EDITOR → VISUAL → vi の順で使うエディターを決める。
+  // spawnSync は子プロセスの終了まで Node.js の処理全体を止める同期実行。stdio: 'inherit' で
+  // ターミナルの入出力をエディターに引き渡すため、その間 CLI の画面は操作できない。
   const editor = process.env['EDITOR'] || process.env['VISUAL'] || 'vi';
 
   try {
@@ -146,10 +158,12 @@ export const planCommand: SlashCommand = {
     // Enter plan state via PlanStateManager (not setPermissionMode).
     // setPermissionMode ではなく PlanStateManager を介して計画状態を開始する。
     config.planStateManager.enter();
+    // 【補足】以前に事前承認したプロンプトを取り消す。【推測】計画モードに入る際に過去の承認を持ち越さないため。
     config.resetPreApprovedPrompts?.();
     config.notifyPlanStateChanged();
     coreEvents.emitFeedback('info', 'Switched to Plan Mode.');
 
+    // 【補足】"/plan ログイン機能を追加したい" のように依頼文があれば、計画モードに入ったうえでそれをモデルへ送る。
     if (context.invocation?.args) {
       return {
         type: 'submit_prompt',
@@ -157,6 +171,7 @@ export const planCommand: SlashCommand = {
       };
     }
 
+    // 【補足】依頼文がなく、既に承認済みの計画があれば、その内容を画面に表示して確認できるようにする。
     const approvedPlanPath = config.getApprovedPlanPath();
 
     if (!approvedPlanPath) {

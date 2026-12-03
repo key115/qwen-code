@@ -12,6 +12,10 @@
  */
 // ローカルのプラグインディレクトリまたはマニフェストファイルを検証し、CLI や SDK の入口と同じ構造のレポートを表示する。
 
+// 【補足】このファイルの役割: `/plugins validate <path>` で開かれる検証結果画面。
+// - 呼び出し元: PluginSettings.tsx（parseArgs.ts が type: 'validate' を返したとき）。
+// - 実際の検証は core の validatePlugin() が行い、ここは非同期に結果を受け取って表示するだけ。
+// - 画面状態は loading（検証中）/ no-path（パス未指定）/ done（結果あり）/ error（例外）の 4 通り。
 import type React from 'react';
 import { useState, useEffect } from 'react';
 import { Box, Text } from 'ink';
@@ -38,8 +42,10 @@ export interface ValidatePluginProps {
 // ---------------------------------------------------------------------------
 // Internal state
 // ---------------------------------------------------------------------------
-// 内部状態
+// 内部の状態
 
+// 【補足】status の値で種類を判別する共用体型。`state.status === 'done'` を確認した後は
+// TypeScript が自動的に state.report が存在すると推論してくれる（型の絞り込み narrowing）。
 type ValidateState =
   | { status: 'loading' }
   | { status: 'no-path' }
@@ -59,6 +65,12 @@ export function ValidatePlugin({
     inputPath ? { status: 'loading' } : { status: 'no-path' },
   );
 
+  // 【補足】非同期処理とキャンセルの定番パターン:
+  //   1. 描画後に useEffect 内で async 関数 run() を起動する（useEffect 自体は async にできないため）
+  //   2. 検証中に画面が閉じられたり path が変わったりすると cleanup で cancelled = true にする
+  //   3. 完了時に cancelled なら setState しない（破棄済みコンポーネントの更新や古い結果の上書きを防ぐ）
+  // `void run()` は Promise を意図的に待たないことを明示する書き方。`inputPath!` の `!` は
+  // 「null/undefined ではない」とコンパイラに伝える非 null アサーション（直前の if で確認済み）。
   useEffect(() => {
     if (!inputPath) return;
 
@@ -135,7 +147,9 @@ export function ValidatePlugin({
   }
 
   // -- Results --
-  // 検証結果
+  // 検証結果の表示
+  // 【補足】各診断（diagnostic）を 1 行ずつ表示する。error は ✗、warning は ⚠。
+  // location が '.'（プラグインのルート自体）なら場所の表示を省く。
   const { report } = state;
   const { errorCount, warningCount, componentCount } = report.summary;
 

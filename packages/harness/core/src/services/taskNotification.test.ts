@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: taskNotification.ts の単体テスト。
+// バックグラウンドタスク（シェルコマンド・サブエージェント・monitor）の完了や出来事を、モデルに伝えるための
+// <task-notification> 形式の XML 風テキストを組み立てる / 解析する関数群を検証する。
+// この文字列はコマンドキューに積まれ、次のターンでモデルへのメッセージとして渡される
+// （例: shellExecutionService.ts のバックグラウンド完了通知、stallDetection.ts の入力待ち通知）。
+// 書式が少しでも崩れるとモデルや UI 側の解析が失敗するため、行構成やエスケープを厳密に確認している。
 import { describe, it, expect } from 'vitest';
 import {
   buildMonitorEventNotificationXml,
@@ -15,7 +21,11 @@ import {
 } from './taskNotification.js';
 
 describe('taskNotification', () => {
+  // 【補足】monitor ツール（コマンド出力を監視してイベントを通知する）の 1 イベント分の通知。
   describe('buildMonitorEventNotificationXml', () => {
+    // 【補足】出力全体が期待どおり完全一致すること、& < > が &amp; &lt; &gt; にエスケープされることを確認する。
+    // 特に '</event>' のような終了タグに見える文字列がエスケープされないと、XML 構造が壊れ、
+    // 悪意ある出力で通知内容を偽装される（プロンプトインジェクション）恐れがある。
     it('matches the monitor event envelope exactly', () => {
       expect(
         buildMonitorEventNotificationXml({
@@ -32,7 +42,9 @@ describe('taskNotification', () => {
 
   });
 
+  // 【補足】タスク完了などの通知 XML を組み立てる関数のテスト群。
   describe('buildTaskNotificationXml', () => {
+    // 【補足】完了タスクの通知に task-id・output-file・status・summary の各要素が含まれること。
     it('should produce valid XML for a completed task', () => {
       const xml = buildTaskNotificationXml({
         taskId: 12345,
@@ -53,6 +65,7 @@ describe('taskNotification', () => {
       expect(xml).toContain('</task-notification>');
     });
 
+    // 【補足】toolUseId（どのツール呼び出しで始めたタスクか）は、指定時のみ出力する。
     it('should include tool-use-id when provided', () => {
       const xml = buildTaskNotificationXml({
         taskId: 'task-1',
@@ -76,6 +89,7 @@ describe('taskNotification', () => {
       expect(xml).not.toContain('<tool-use-id>');
     });
 
+    // 【補足】パスや要約中の < > & はエスケープする。ダブルクォート " はテキスト中なのでエスケープ不要（そのまま残る）。
     it('should escape XML special characters in outputPath and summary', () => {
       const xml = buildTaskNotificationXml({
         taskId: 1,
@@ -90,6 +104,7 @@ describe('taskNotification', () => {
       expect(xml).toContain('Command with &lt;special&gt; &amp; "chars"');
     });
 
+    // 【補足】1 要素 1 行の固定レイアウトであること（行単位で順番まで確認）。
     it('should match expected format exactly (multiline with newlines)', () => {
       const xml = buildTaskNotificationXml({
         taskId: 99,
@@ -107,6 +122,7 @@ describe('taskNotification', () => {
       expect(lines[5]).toBe('</task-notification>');
     });
 
+    // 【補足】サブエージェントの最終結果（result）もエスケープして含める。
     it('should include escaped result when provided', () => {
       const xml = buildTaskNotificationXml({
         taskId: 'agent-1',
@@ -119,6 +135,8 @@ describe('taskNotification', () => {
       expect(xml).toContain('<result>Done &lt;ok&gt; &amp; ready</result>');
     });
 
+    // 【補足】サブエージェントの使用量（トークン数・ツール使用回数・所要時間）を 1 行の <usage> 要素で出力し、
+    // parseTaskNotificationXml() で snake_case のフィールドとして読み戻せること（往復の整合性）。
     it('should include subagent usage in the reference layout', () => {
       const xml = buildTaskNotificationXml({
         taskId: 'agent-1',
@@ -137,7 +155,9 @@ describe('taskNotification', () => {
     });
   });
 
+  // 【補足】通知 XML を構造化データに戻す関数のテスト群（UI やセッション処理側で通知の中身を判別するために使う）。
   describe('parseTaskNotificationXml', () => {
+    // 【補足】終了状態（terminal: completed/failed など）の通知の各フィールドを正しく読み取る。
     it('parses terminal task notification fields', () => {
       const xml = buildTaskNotificationXml({
         taskId: 'task-1',
@@ -156,6 +176,7 @@ describe('taskNotification', () => {
       });
     });
 
+    // 【補足】status が無い通知（入力待ちや途中経過）は status: undefined＝まだ終わっていない、として扱う。
     it('keeps statusless task notifications non-terminal', () => {
       const xml = buildTaskNotificationXml({
         taskId: 'task-1',
@@ -171,6 +192,7 @@ describe('taskNotification', () => {
       });
     });
 
+    // 【補足】output-file が空文字でも undefined に変えず空文字のまま保持する。
     it('preserves empty output file fields', () => {
       const xml = buildTaskNotificationXml({
         taskId: 'task-1',
@@ -188,6 +210,7 @@ describe('taskNotification', () => {
       });
     });
 
+    // 【補足】停止（stopped）状態の通知も解析できること。
     it('parses stopped task notifications', () => {
       const xml = buildTaskNotificationXml({
         taskId: 'agent-1',
@@ -205,6 +228,8 @@ describe('taskNotification', () => {
     });
   });
 
+  // 【補足】バックグラウンドシェルコマンドの完了要約文（summary 要素に入る英文）を作る関数。
+  // 状態（completed / failed / killed）と終了コードの有無で文言が変わる。killed は終了コードを無視して「was stopped」。
   describe('buildCompletionSummary', () => {
     it('should build completed summary with exit code', () => {
       expect(buildCompletionSummary('npm test', 'completed', 0)).toBe(
@@ -237,6 +262,7 @@ describe('taskNotification', () => {
     });
   });
 
+  // 【補足】monitor タスク終了時の要約文。正常終了は「stream ended」、失敗は終了コード付き、停止は「stopped」。
   describe('buildMonitorCompletionSummary', () => {
     it('builds the reference terminal summaries', () => {
       expect(

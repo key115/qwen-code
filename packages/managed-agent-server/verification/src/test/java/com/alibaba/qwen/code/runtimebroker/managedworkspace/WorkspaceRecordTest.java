@@ -11,7 +11,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: WorkspaceRecord（DB に保存する Workspace 1 件分の値オブジェクト）の単体テスト。
+// 8 つのフィールド（テナント ID・Workspace ID・世代・ストレージ ID・表示名・状態・ポリシー参照・設定参照）について、
+// 値の保持、文字種と長さの上限（DB 列の長さに対応）、equals/hashCode を検証する。
+// 上限: テナント ID 36 文字、Workspace ID 128 文字、ストレージ ID 256 文字、ポリシー/設定参照 512 文字（印字可能 ASCII のみ）、
+// 表示名 512 コードポイント（制御文字なし。空白は保持する）。
+// テスト末尾の Values は既定値を持つビルダーで、1 フィールドだけ変えて build() する。
 class WorkspaceRecordTest {
+    // 【補足】全フィールドが渡した値のまま取得できること、状態の通信用名称（wireName）が小文字（"draining" 等）になることを確認する。
     @Test
     void keepsEveryField() {
         WorkspaceRecord record = new WorkspaceRecord("tenant.a:1",
@@ -21,7 +28,7 @@ class WorkspaceRecordTest {
         assertEquals("tenant.a:1", record.getTenantId());
         assertEquals("ws_project-a", record.getWorkspaceId());
         assertEquals(7, record.getWorkspaceGeneration());
-        assertEquals("pvc://ns/claim-a", record.getStorageId());
+        assertEquals("pvc://ns/claim-a", record.getStorageId()); // 【補足】URI 形式のストレージ ID もそのまま保持
         assertEquals("项目 A", record.getDisplayName());
         assertEquals(WorkspaceState.DRAINING, record.getState());
         assertEquals("policy:strict", record.getPolicyRef());
@@ -31,6 +38,8 @@ class WorkspaceRecordTest {
         assertEquals("removed", WorkspaceState.REMOVED.wireName());
     }
 
+    // 【補足】テナント ID / Workspace ID が null・空・"/" や空白・非 ASCII を含む場合、または上限超過の場合に拒否することを確認する。
+    // ID はパスや URL の一部にもなり得るため、使える文字を限定している。
     @Test
     void rejectsInvalidIdentifiers() {
         for (String id : new String[] {null, "", "a/b", "a b", "é"}) {
@@ -41,6 +50,7 @@ class WorkspaceRecordTest {
         assertInvalid(values -> values.workspaceId = "w".repeat(129));
     }
 
+    // 【補足】境界値テスト。上限ちょうど（テナント 36 文字・Workspace 128 文字）は受け付けることを確認する（上の上限+1 の拒否と対になる）。
     @Test
     void acceptsIdentifiersAtTheLengthLimit() {
         Values values = new Values();
@@ -51,12 +61,15 @@ class WorkspaceRecordTest {
         assertEquals(128, record.getWorkspaceId().length());
     }
 
+    // 【補足】Workspace の世代（作り直すたびに増える番号）は 1 以上でなければならない。
     @Test
     void rejectsANonPositiveGeneration() {
         assertInvalid(values -> values.generation = 0);
         assertInvalid(values -> values.generation = -1);
     }
 
+    // 【補足】ストレージ ID・ポリシー参照・設定参照は印字可能な ASCII（空白や DEL \u007f、é などを含まない）で、
+    // 空でなく上限以内であることを確認する。表示名も null は不可。
     @Test
     void requiresPrintableAsciiReferences() {
         assertInvalid(values -> values.storageId = "storage a");
@@ -72,6 +85,7 @@ class WorkspaceRecordTest {
         assertInvalid(values -> values.displayName = null);
     }
 
+    // 【補足】各参照が上限ちょうど（256 / 512 / 512 文字）なら受け付けることを確認する境界値テスト。
     @Test
     void acceptsEachReferenceAtItsLimit() {
         Values values = new Values();
@@ -85,6 +99,9 @@ class WorkspaceRecordTest {
         assertEquals(512, record.getConfigRef().length());
     }
 
+    // 【補足】表示名の検証。空・改行・C1 制御文字・不正サロゲート・513 文字以上は拒否する。
+    // 長さは UTF-16 の単位ではなくコードポイント数で数えるので、補助面の文字（2 単位）512 個＝ length() 1024 でも受け付ける。
+    // 空白も 1 文字として数えて保持する（空白だけの名前や末尾空白も可）。末尾空白を含めて 513 文字になれば上限超過で拒否される。
     @Test
     void requiresBoundedDisplayTextWithoutControls() {
         assertInvalid(values -> values.displayName = "");
@@ -110,6 +127,8 @@ class WorkspaceRecordTest {
         assertInvalid(values -> values.state = null);
     }
 
+    // 【補足】equals/hashCode が全フィールドを大文字小文字まで区別して比較すること、
+    // copy() による別インスタンスの文字列でも等しいこと、null や別の型とは等しくないことを確認する。
     @Test
     void comparesByEveryField() {
         assertEquals(new Values().build(), new Values().build());

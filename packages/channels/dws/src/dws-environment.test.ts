@@ -4,10 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: dws-environment.ts の dwsProcessEnvironment() が、外部 CLI `dws` に渡す
+// 環境変数を許可リスト方式で絞り込めているかを検証するテスト。
+// 子プロセスに親の環境変数を丸ごと渡すと、モデルの API キー等が dws 側に漏れるため重要なセキュリティ検査。
 import { describe, expect, it } from 'vitest';
 import { dwsProcessEnvironment } from './dws-environment.js';
 
 describe('DWS process environment', () => {
+  // 【補足】入力には「残すべきもの」と「捨てるべきもの」を混ぜている:
+  // - 残す: HOME / Path（Windows 風の大小文字混在名でも大文字比較で通る）/ プロキシ / ロケール /
+  //   CA 証明書 / DWS_* / XDG_* / AONE_SANDBOX_ID。
+  // - 捨てる: OPENAI_API_KEY・QWEN_SERVER_TOKEN・OTHER_CHANNEL_SECRET（無関係な秘密情報）。
+  // さらに DWS_AGENT_PRODUCT は入力の 'openclaw' ではなく常に 'qwen-code' で上書きされ、
+  // NO_COLOR=1（カラー出力を抑えて JSON 解析を安定させる）が追加されることも確認している。
   it('keeps runtime and DWS settings without forwarding unrelated secrets', () => {
     expect(
       dwsProcessEnvironment({

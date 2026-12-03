@@ -26,6 +26,20 @@ import {
 } from './peer-listing.js';
 import type { LivePeerSession } from './session-registry.js';
 
+// 【補足】このファイルの役割: peer-listing.ts（他セッション＝ピアの一覧作成・命名・宛先解決）を検証する。
+// 主な概念:
+// - 表示名（displayName）: タイトルがあればタイトル、無ければ「作業ディレクトリ名-ハンドル」（例: `api-4f`）
+// - ハンドル（handle）: ソケットパスのハッシュから作る 2 桁の 16 進。マシン上のどの一覧でも同じ値になる
+// - ref: 同じく 6 桁の 16 進（ハンドルが衝突したとき用のより長い識別子）
+// - ラベルラダー（label ladder）: 一覧で名前が衝突したら「名前 → 名前-ハンドル → 名前-ref」と段階的に長くして一意にする
+// - resolvePeerRecipient(): SendMessage の宛先文字列（名前・ハンドル・ref・uds: アドレス）からピアを特定する。
+//   一意に決まらなければ推測せず ambiguous を返す（誤送信防止）
+// 一覧に表示した文字列は必ず同じピアに解決し戻せる（往復できる）こと、が全体を通した最重要の性質。
+// [ACn] [RAn] は受け入れ条件・レビュー指摘の管理番号と思われる【推測】。
+
+// 【補足】モック: boundMessagingSocket は「このプロセスが bind したソケットのパス」、
+// listLivePeerSessions はセッションレジストリから生存セッション一覧を読む関数。
+// どちらも実際のソケット/ファイルに触れずに結果を制御するため差し替える。
 const mocks = vi.hoisted(() => ({
   boundMessagingSocket: vi.fn<() => string | undefined>(() => undefined),
   listLivePeerSessions: vi.fn(),
@@ -43,6 +57,7 @@ vi.mock('./session-registry.js', async (importOriginal) => {
 
 const FEATURE_ENV = `${ENV_FEATURE_PREFIX}${CROSS_SESSION_FEATURE_NAME}`;
 
+// 【補足】生存ピアセッション 1 件のテストデータ（既定は /home/dev/project で待機中の対話型セッション）。
 function session(overrides: Partial<LivePeerSession> = {}): LivePeerSession {
   return {
     pid: 100,
@@ -57,6 +72,7 @@ function session(overrides: Partial<LivePeerSession> = {}): LivePeerSession {
   };
 }
 
+// 【補足】本物の命名関数を使ってピア一覧の 1 件を作る。name を undefined にするとタイトル無しのセッションになる。
 function peer(
   name: string | undefined,
   socketPath: string,
@@ -78,17 +94,19 @@ function peer(
   };
 }
 
-/** An untitled session in `cwd`, which is how a peer is normally named. */
+/** An untitled session in `cwd`, which is how a peer is normally named. （`cwd` で動くタイトル無しのセッション。ピアは通常この形で名付けられる） */
 function untitled(cwd: string, socketPath: string): PeerEntry {
   return peer(undefined, socketPath, { cwd });
 }
 
 describe('peer listing', () => {
+  // 【補足】セッション 1 件から表示名を作る規則の検証。
   describe('displayNameForSession', () => {
     it('[AC2] prefers the session name, unsuffixed', () => {
       expect(displayNameForSession(session({ name: 'worker' }))).toBe('worker');
     });
 
+    // 【補足】タイトル無しなら作業ディレクトリ名の末尾（basename）にハンドルを付ける。
     it('[AC1] suffixes the working directory basename with the handle', () => {
       const live = session();
       expect(displayNameForSession(live)).toBe(
@@ -96,6 +114,7 @@ describe('peer listing', () => {
       );
     });
 
+    // 【補足】同じディレクトリで 2 つ起動しても、ソケットが違えばハンドルが違うので表示名が区別される。
     it('[AC1] two untitled sessions in one directory are named apart', () => {
       const first = session({ messagingSocketPath: '/tmp/socks/1.sock' });
       const second = session({ messagingSocketPath: '/tmp/socks/2.sock' });
@@ -105,6 +124,7 @@ describe('peer listing', () => {
       );
     });
 
+    // 【補足】作業ディレクトリが不明（'?'）なら '(untitled)' を基本名にする。
     it('falls back again when there is no cwd', () => {
       const live = session({ cwd: '?' });
       expect(displayNameForSession(live)).toBe(
@@ -114,6 +134,7 @@ describe('peer listing', () => {
 
     // A session that failed to bind can still send, cannot be replied to, and
     // has no handle to offer.
+    // ソケットの bind に失敗したセッションでも送信はできるが、返信は受けられず、示せるハンドルも無い。
     it('omits the handle when the session never bound a socket', () => {
       expect(displayNameForSession({ cwd: '/home/dev/project' })).toBe(
         'project',
@@ -122,6 +143,8 @@ describe('peer listing', () => {
 
     it('reads the base name from the record, not from a rendering', () => {
       // A title ending in a handle-shaped suffix must not be mistaken for one.
+      // ハンドルのような形のサフィックス（-9c）で終わるタイトルを、ハンドルと取り違えてはならない。
+      // 【補足】表示名を分解して基本名を推測するのではなく、レジストリの記録（name）から直接読むことで誤認を防ぐ。
       expect(baseNameForSession(session({ name: 'Fix login bug-9c' }))).toBe(
         'Fix login bug-9c',
       );
@@ -129,6 +152,7 @@ describe('peer listing', () => {
   });
 
   describe('peerHandle', () => {
+    // 【補足】ハンドルは 16 進 2 桁で、同じソケットの ref（6 桁）の先頭 2 桁と一致する（同じハッシュから作るため）。
     it('is two hex digits and a prefix of the ref', () => {
       const handle = peerHandle('/tmp/a.sock');
       expect(handle).toMatch(/^[0-9a-f]{2}$/);
@@ -137,6 +161,8 @@ describe('peer listing', () => {
 
     // [AC10] The property that makes it safe for one session to tell another,
     // in prose, to ask `-46`: the handle is a function of the socket alone.
+    // [AC10] あるセッションが別のセッションに文章で「`-46` に聞いて」と伝えても安全である理由となる性質。
+    // ハンドルはソケットだけから決まる関数である（誰が計算しても同じ値になる）。
     it('[AC10] is the same in every listing on the machine', () => {
       expect(peerHandle('/tmp/a.sock')).toBe(peerHandle('/tmp/a.sock'));
       expect(peerHandleFromAddress('uds:/tmp/a.sock')).toBe(
@@ -144,11 +170,13 @@ describe('peer listing', () => {
       );
     });
 
+    // 【補足】UDS 以外のアドレスにはハンドルが無い。
     it('has no handle for an address that is not a socket', () => {
       expect(peerHandleFromAddress('bridge:abc')).toBeUndefined();
     });
   });
 
+  // 【補足】boundPeerIdentity(): このセッション自身の身元（アドレス・ハンドル・ref）。送信者名や /status 表示に使う。
   describe('boundPeerIdentity', () => {
     let previousFeature: string | undefined;
 
@@ -182,6 +210,9 @@ describe('peer listing', () => {
     // ref every peer computes for it must be the same string. Asserting through
     // the real listAllPeers is what makes a change to either derivation fail
     // here rather than silently desynchronizing the two.
+    // これを core で導出する狙い: セッションが自己申告する ref と、各ピアがそのセッションについて計算する ref は
+    // 同じ文字列でなければならない。本物の listAllPeers を通して検証することで、どちらかの導出方法が変わったときに、
+    // 2 つが黙ってずれるのではなく、ここでテストが失敗するようになる。
     it('reports the same ref a peer computes for the same socket', async () => {
       process.env[FEATURE_ENV] = '1';
       const socketPath = '/tmp/socks/42.sock';
@@ -198,6 +229,7 @@ describe('peer listing', () => {
     });
   });
 
+  // 【補足】shortRef(): 16 進 6 桁の安定した（同じ入力なら常に同じ）識別子。
   describe('shortRef', () => {
     it('is stable and six hex digits', () => {
       const ref = shortRef('session', '/tmp/a.sock');
@@ -207,18 +239,22 @@ describe('peer listing', () => {
     });
   });
 
+  // 【補足】addressLabel() / assignPeerLabels(): 一覧の中で各ピアに一意なラベルを割り当てる（ラベルラダー）。
   describe('addressLabel', () => {
     it('[AC2] leaves a unique title alone', () => {
       const peers = [peer('alpha', '/tmp/a.sock'), peer('beta', '/tmp/b.sock')];
       expect(addressLabel(peers, peers[0])).toBe('alpha');
     });
 
+    // 【補足】同じタイトルが 2 つあれば、1 段上げて「タイトル-ハンドル」にする。
     it('escalates a shared title to the handle rung', () => {
       const peers = [peer('twin', '/tmp/a.sock'), peer('twin', '/tmp/b.sock')];
       expect(addressLabel(peers, peers[0])).toBe(`twin-${peers[0].handle}`);
       expect(addressLabel(peers, peers[1])).toBe(`twin-${peers[1].handle}`);
     });
 
+    // 【補足】ハンドル（2 桁）まで衝突したら、さらに上げて「タイトル-ref（6 桁）」にする。
+    // 衝突は実際のパスからは作りにくいので、handle を 'aa' に上書きして人工的に作っている。
     it('escalates to the ref rung when handles collide too', () => {
       const collided = (name: string, socketPath: string) => ({
         ...peer(name, socketPath),
@@ -233,6 +269,7 @@ describe('peer listing', () => {
       expect(addressLabel(peers, peers[1])).toBe(`twin-${peers[1].ref}`);
     });
 
+    // 【補足】タイトル無しのピアは表示名に既にハンドルが入っているので、同じディレクトリでも段を上げる必要がない。
     it('[AC1] untitled peers in one directory need no escalation', () => {
       const peers = [
         untitled('/home/dev/api', '/tmp/a.sock'),
@@ -246,6 +283,9 @@ describe('peer listing', () => {
 
     // A title can spell exactly what another peer's suffixed name spells. The
     // rung the untitled peer already occupies is not taken from it.
+    // タイトルが、別のピアのサフィックス付きの名前とまったく同じ綴りになることがある。
+    // タイトル無しのピアが既に使っている段（ラベル）は、そのピアから奪われない。
+    // 【補足】なりすまし（impostor）の方が段を上げられる。
     it('escalates the title that collides with a suffixed name', () => {
       const plain = untitled('/home/dev/api', '/tmp/a.sock');
       const impostor = peer(plain.displayName, '/tmp/b.sock');
@@ -258,6 +298,7 @@ describe('peer listing', () => {
     });
   });
 
+  // 【補足】handleFact(): 一覧の行に「handle -xx」という補足を付けるか。ラベルが既にハンドルや ref を含むなら付けない。
   describe('handleFact', () => {
     it('states the handle for a label that does not carry it', () => {
       const alpha = peer('alpha', '/tmp/a.sock');
@@ -271,6 +312,7 @@ describe('peer listing', () => {
     });
   });
 
+  // 【補足】formatPeersForModel(): ListAgents ツールがモデルに返す一覧テキストを作る。
   describe('formatPeersForModel', () => {
     it('says so when nothing is reachable', () => {
       expect(formatPeersForModel([], { localAgents: [] })).toContain(
@@ -278,6 +320,7 @@ describe('peer listing', () => {
       );
     });
 
+    // 【補足】プロセス内のエージェント（チームメイト等）と、他セッション（Peer sessions）は別のグループとして表示する。
     it('lists local agents separately from peers', () => {
       const output = formatPeersForModel([peer('alpha', '/tmp/a.sock')], {
         localAgents: ['Reviewer'],
@@ -287,6 +330,7 @@ describe('peer listing', () => {
       expect(output).toContain('Peer sessions');
     });
 
+    // 【補足】各ピアの状態（idle/busy）と作業ディレクトリも載せ、モデルがどの相手か判断できるようにする。
     it('includes status and working directory', () => {
       const output = formatPeersForModel([peer('alpha', '/tmp/a.sock')], {
         localAgents: [],
@@ -295,6 +339,7 @@ describe('peer listing', () => {
       expect(output).toContain('/home/dev/project');
     });
 
+    // 【補足】タイトル付きピアは名前にハンドルが含まれないので、行にハンドルを明記する（改名後も届く宛先として使える）。
     it('[AC3] states the handle of a titled peer, whose name omits it', () => {
       const alpha = peer('alpha', '/tmp/a.sock');
       const output = formatPeersForModel([alpha], { localAgents: [] });
@@ -303,6 +348,7 @@ describe('peer listing', () => {
       expect(output).toContain('its handle does not');
     });
 
+    // 【補足】名前に既にハンドルが入っている行では繰り返さない。
     it('[AC3] does not repeat the handle when the name already carries it', () => {
       const peers = [
         untitled('/home/dev/api', '/tmp/a.sock'),
@@ -331,6 +377,7 @@ describe('peer listing', () => {
       }
     });
 
+    // 【補足】以前の形式 `ref [xxxxxx]` はもう一覧に出さない（解決側では後方互換として受け付ける）。
     it('no longer publishes the bracketed ref', () => {
       const output = formatPeersForModel([peer('alpha', '/tmp/a.sock')], {
         localAgents: [],
@@ -339,6 +386,9 @@ describe('peer listing', () => {
     });
   });
 
+  // 【補足】resolvePeerRecipient(): 宛先文字列からピアを特定する。戻り値は次のどれか（ユニオン型）:
+  //   { peer } 一意に特定 / { ambiguous: true, count, candidates } 複数一致 / { staleAddress: true } 終了済みのアドレス / undefined 不明
+  // `'peer' in match` は、ユニオン型のどれかをプロパティの有無で見分ける TypeScript の型の絞り込み（narrowing）。
   describe('resolvePeerRecipient', () => {
     it('resolves a unique name', () => {
       const peers = [peer('alpha', '/tmp/a.sock')];
@@ -356,6 +406,7 @@ describe('peer listing', () => {
       expect(match).toMatchObject({ ambiguous: true, count: 2 });
     });
 
+    // 【補足】`名前 [ref]` の形で書けば同名のピアを区別できる。
     it('disambiguates with the ref form', () => {
       const peers = [peer('twin', '/tmp/a.sock'), peer('twin', '/tmp/b.sock')];
       const match = resolvePeerRecipient(peers, `twin [${peers[1].ref}]`);
@@ -364,6 +415,7 @@ describe('peer listing', () => {
       );
     });
 
+    // 【補足】`[ref]` だけでも宛先になる。
     it('accepts a bare ref', () => {
       const peers = [peer('twin', '/tmp/a.sock')];
       const match = resolvePeerRecipient(peers, `[${peers[0].ref}]`);
@@ -376,6 +428,8 @@ describe('peer listing', () => {
 
       // Same session, same socket, new name — what `/rename` or a `SetTopic`
       // now produces in a peer's next listing.
+      // 同じセッション・同じソケットで名前だけ新しい。`/rename` や `SetTopic` を実行すると、ピアの次の一覧はこうなる。
+      // 【補足】ref はソケットから決まるので、改名前に控えた ref でも届く。
       const after = peer('implementing', '/tmp/a.sock');
       expect(after.displayName).not.toBe(before.displayName);
 
@@ -392,6 +446,7 @@ describe('peer listing', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】`-ハンドル` だけでも宛先になる。
     it('[AC4] resolves the handle alone', () => {
       const peers = [
         untitled('/home/dev/api', '/tmp/a.sock'),
@@ -403,6 +458,7 @@ describe('peer listing', () => {
       );
     });
 
+    // 【補足】ハンドルも改名に影響されない。古い表示名ではもう届かないが、ハンドルなら届く。
     it('[AC6] the handle still reaches the session after it is renamed', () => {
       const before = untitled('/home/dev/api', '/tmp/a.sock');
       const captured = `-${before.handle}`;
@@ -416,6 +472,7 @@ describe('peer listing', () => {
       );
     });
 
+    // 【補足】基本名（ディレクトリ名、例 'api'）に一致するピアが 1 つだけなら、それに解決する。
     it('[AC4] resolves a base name that only one peer answers to', () => {
       const peers = [
         untitled('/home/dev/api', '/tmp/a.sock'),
@@ -427,6 +484,7 @@ describe('peer listing', () => {
       );
     });
 
+    // 【補足】基本名が同じピアが複数あれば曖昧（ambiguous）として返し、推測で選ばない。
     it('[AC5] refuses to guess between peers sharing a base name', () => {
       const peers = [
         untitled('/home/dev/api', '/tmp/a.sock'),
@@ -442,6 +500,9 @@ describe('peer listing', () => {
     // untitled whose suffixed name spells it. The listing gives that row to the
     // untitled peer and escalates the other, and the input resolves to whichever
     // row was labelled with it.
+    // 2 つのピアが同じ表示名になることがある。一方は `api-46` というタイトル付き、もう一方はサフィックス付きの名前が
+    // たまたまそう綴られるタイトル無しのピア。一覧ではその行をタイトル無しのピアに与え、もう一方の段を上げる。
+    // そして入力は、そのラベルが付けられた行のピアに解決される。
     it('[AC7] resolves the label the listing showed, not the collision', () => {
       const plain = untitled('/home/dev/api', '/tmp/a.sock');
       const impostor = peer(plain.displayName, '/tmp/b.sock');
@@ -454,6 +515,7 @@ describe('peer listing', () => {
       );
 
       // …and the escalated peer is reachable at the label it was given.
+      // …そして段を上げられたピアも、割り当てられたラベルで到達できる。
       const escalated = assignPeerLabels(peers).get(impostor) as string;
       const other = resolvePeerRecipient(peers, escalated);
       expect(other && 'peer' in other && other.peer.address).toBe(
@@ -465,6 +527,8 @@ describe('peer listing', () => {
       // Refs are a truncated hash, so a collision is possible. Producing one
       // from real socket paths would mean finding a SHA-256 prefix collision,
       // so the entries are built with equal refs directly.
+      // ref は切り詰めたハッシュなので衝突はありうる。実際のソケットパスから衝突を作るには SHA-256 の先頭部分が
+      // 一致する組を探す必要があるので、同じ ref を持つエントリを直接組み立てている。
       const collided = (name: string, socketPath: string) => ({
         ...peer(name, socketPath),
         ref: 'aaaaaa',
@@ -479,6 +543,7 @@ describe('peer listing', () => {
         expect(match).toMatchObject({ ambiguous: true, count: 2 });
       });
 
+      // 【補足】ref が衝突していても、`名前 [ref]` の名前部分で区別できれば解決する。
       it('still resolves when the display name disambiguates', () => {
         const peers = [
           collided('alpha', '/tmp/a.sock'),
@@ -501,6 +566,7 @@ describe('peer listing', () => {
       });
     });
 
+    // 【補足】曖昧な場合に返す候補（candidates）の中身の検証。SendMessage のエラーメッセージで候補ラベルを示すのに使う。
     describe('ambiguity candidates', () => {
       it('carries every peer the winning tier matched', () => {
         const peers = [peer('twin', '/tmp/a.sock'), peer('twin', '/tmp/b.sock')];
@@ -516,6 +582,12 @@ describe('peer listing', () => {
        * one directory share a base name but *not* a display name, so recovering
        * the candidates by filtering the listing on `displayName` finds one peer
        * for a two-peer ambiguity — and names it with a label that resolves.
+       *
+       * 日本語
+       * `displayName` だけでは表現できないケース。同じディレクトリのタイトル無しセッション 2 つは基本名を共有するが、
+       * 表示名は共有 *しない*。そのため一覧を `displayName` で絞り込んで候補を復元すると、2 つのピアの曖昧さに対して
+       * 1 つしか見つからず、しかもそれを（実際には解決できてしまう）ラベルで示してしまう。
+       * 【補足】だから解決器自身が、一致した段のピアをすべて candidates として返す。
        */
       it('carries both peers when the matched tier was the bare base name', () => {
         const peers = [
@@ -531,11 +603,13 @@ describe('peer listing', () => {
         expect(new Set(match.candidates.map((c) => c.displayName)).size).toBe(2);
         // What the old re-derivation would have recovered: one peer for a
         // two-peer ambiguity.
+        // 古い再導出方式で復元できたはずのもの: 2 つのピアの曖昧さに対して 1 つのピアだけ。
         expect(
           peers.filter((p) => p.displayName === match.displayName),
         ).toHaveLength(1);
       });
 
+      // 【補足】各候補の addressLabel() は、それぞれちょうどそのピアに解決できること。
       it('offers candidates that each resolve uniquely', () => {
         const peers = [
           untitled('/home/dev/peer-cli-4', '/tmp/a.sock'),
@@ -559,6 +633,10 @@ describe('peer listing', () => {
      * The reply handle, which is the form the envelope hands the model and the
      * `SendMessage` description tells it to copy back. Nothing resolved it, so
      * the documented way to answer a peer failed every time.
+     *
+     * 日本語
+     * 返信用ハンドル。エンベロープがモデルに渡し、`SendMessage` の説明文が「そのままコピーして返せ」と指示する形式。
+     * 以前はこれを解決する処理が無かったため、ドキュメントどおりにピアへ返信しようとすると毎回失敗していた。
      */
     describe('a uds: address', () => {
       it('[RA1] resolves the address the envelope carries', () => {
@@ -570,6 +648,7 @@ describe('peer listing', () => {
       });
 
       // The wire form is percent-encoded; the same session has to answer to it.
+      // 通信上の形式はパーセントエンコードされている。同じセッションがその形でも応答しなければならない。
       it('[RA1] resolves a percent-encoded address', () => {
         const socketPath = '/tmp/test socks/100.sock';
         const peers = [peer('alpha', socketPath)];
@@ -582,6 +661,8 @@ describe('peer listing', () => {
       // An address names one socket, so it outranks the naming ladder: a peer
       // that happens to be *called* another peer's address must not intercept a
       // reply meant for that peer.
+      // アドレスは 1 つのソケットを指すので、名前のラダーより優先される。別のピアのアドレスと同じ *名前* を
+      // たまたま持つピアが、そのピア宛ての返信を横取りしてはならない。
       it('[RA1] outranks a peer named after the address', () => {
         const peers = [
           peer('uds:/tmp/b.sock', '/tmp/a.sock'),
@@ -595,6 +676,8 @@ describe('peer listing', () => {
 
       // Distinguished from an unknown name: the caller copied this string out of
       // a message it received, so "check the spelling" is the wrong answer.
+      // 未知の名前とは区別する。呼び出し側はこの文字列を受信したメッセージからコピーしたので、「綴りを確認して」は誤った答えになる。
+      // 【補足】staleAddress: true を返し、「相手は終了した」と案内できるようにする。
       it('[RA2] reports a well-formed address that nobody answers', () => {
         const peers = [peer('alpha', '/tmp/a.sock')];
         expect(resolvePeerRecipient(peers, 'uds:/tmp/gone.sock')).toEqual({
@@ -605,6 +688,7 @@ describe('peer listing', () => {
 
       // The case a caller most often hits, and the one an early "no peers, give
       // up" return used to swallow.
+      // 呼び出し側が最もよく遭遇するケースであり、以前は「ピアがいないので諦める」早期 return に握りつぶされていたケース。
       it('[RA2] reports a stale address even when no peer is left', () => {
         expect(resolvePeerRecipient([], 'uds:/tmp/gone.sock')).toEqual({
           staleAddress: true,
@@ -615,6 +699,8 @@ describe('peer listing', () => {
       // A session is free to be named something starting with `/`, and
       // parsePeerAddress reads a bare absolute path as an address. Only the
       // explicit `uds:` form may leave the naming ladder.
+      // セッションは `/` で始まる名前を自由に付けられるし、parsePeerAddress は素の絶対パスをアドレスとして読む。
+      // 名前のラダーから外れて（アドレスとして）扱ってよいのは、明示的な `uds:` 形式だけである。
       it('[RA2] leaves a name that looks like a path in the ladder', () => {
         const peers = [peer('/tmp/notes.sock', '/tmp/a.sock')];
         const match = resolvePeerRecipient(peers, '/tmp/notes.sock');
@@ -623,6 +709,7 @@ describe('peer listing', () => {
         );
       });
 
+      // 【補足】空・長すぎる・URL 形式・相対パスなど不正な uds: アドレスは undefined（終了済みとは扱わない）。
       it('[RA2] returns undefined for a malformed address', () => {
         const peers = [peer('alpha', '/tmp/a.sock')];
         for (const bad of [
@@ -645,6 +732,15 @@ describe('peer listing', () => {
    * generated listings — including ones that force each rung of the ladder — is
    * what catches an escalation rule that renders something nothing can resolve,
    * which an example-based test only catches if someone thought of the example.
+   *
+   * 日本語
+   * 上で列挙した個々のケースは、この性質の具体例である。
+   *
+   * 一覧はアドレス帳なので、2 つの半分（ラベル割り当てと宛先解決）は一致していなければならない。一覧が表示する
+   * どの文字列も、それを表示した行に戻ってこなければならない。ラダーの各段を強制的に使わせるものを含む、
+   * 用意した複数の一覧に対してこれを検証することで、「何にも解決できないものを表示してしまう段上げ規則」を検出できる。
+   * 例ベースのテストでは、誰かがその例を思いついた場合にしか検出できない。
+   * 【補足】性質ベーステスト（property-based testing）に近い考え方。listings の各一覧ごとに 2 つの it を動的に生成する。
    */
   describe('[AC7] round trip', () => {
     const listings: Array<[string, PeerEntry[]]> = [
@@ -711,6 +807,7 @@ describe('peer listing', () => {
 
           if (sharesHandle) {
             // Fails closed rather than guessing; the row's label still works.
+            // 推測せず安全側に倒して失敗する（fail closed）。その行のラベルなら引き続き使える。
             expect(match).toMatchObject({ ambiguous: true });
             expect(labels.get(entry)).toBeDefined();
             continue;

@@ -2,6 +2,12 @@ package com.alibaba.qwen.code.managedagent.config.runtime;
 
 import com.alibaba.qwen.code.managedagent.persistence.JdbcWorkspaceExecutionStore;
 
+// 【補足】このファイルの役割: テスト専用の生成ヘルパー。EmbeddedRuntimeBroker（サーバープロセス内に
+// 組み込まれたランタイムブローカー。セッションとランタイム/ツール実行の結び付けを管理する）の
+// コンストラクタはパッケージプライベートと思われるため【推測】、同じパッケージ
+// （config.runtime）に置いたこのクラス経由で別パッケージのテストから生成できるようにしている。
+// 主な呼び出し元: workspace/runtime/ResidentHostedRuntimeFixture.java。
+// 引数はブローカーが依存するストア/リポジトリ群をそのまま受け渡すだけで、ロジックは持たない。
 public final class EmbeddedBrokerFixture {
     private EmbeddedBrokerFixture() { }
     public static EmbeddedRuntimeBroker create(com.alibaba.qwen.code.managedagent.contracts.session.AgentStateStore store,

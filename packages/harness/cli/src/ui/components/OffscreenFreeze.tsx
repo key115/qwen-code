@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 画面外（端末のスクロールバック）に流れた履歴行の再描画を止める性能最適化用の部品。
+// 【補足】なぜ必要か: 通常モードの Ink は履歴全体を毎回描き直そうとするため、会話が長くなると
+// 画面に見えていない古い行の React 処理だけで重くなる。そこで画面外の行は「前回の要素をそのまま返す」ことで
+// React に差分なしと判断させ、子要素の再計算をスキップさせる。
+// 呼び出し元は components/HistoryItemDisplay.tsx と components/AppHeader.tsx（layoutKey に端末幅を渡す）。
 import type React from 'react';
 import { useRef } from 'react';
 import { useThemeRevision } from '../hooks/useThemeRevision.js';
@@ -33,6 +38,13 @@ type Props = {
 // 同じ参照を返すことで、その行が再び見えるまで React が子要素の処理を省ける。
 export function OffscreenFreeze({ children, layoutKey }: Props): React.ReactNode {
   'use no memo';
+  // 【補足】上の 'use no memo' は React Compiler に「この関数を自動メモ化しない」と伝えるディレクティブ。
+  // ここでは ref の値を描画中に読み書きする意図的な実装なので、自動最適化で挙動が変わらないようにしている。
+  // 処理の流れ:
+  // 1. useTerminalViewport で、この行が端末の表示範囲内にあるか（isVisible）を調べる。
+  // 2. 次のいずれかなら、新しい children をキャッシュに入れ直す（＝通常どおり描画する）:
+  //    見えている / 代替画面バッファ（全体を自前で管理するので凍結不要）/ 端末幅が変わった / テーマが変わった。
+  // 3. それ以外（画面外で変化なし）は前回の children をそのまま返し、React に再描画を省かせる。
 
   const themeRevision = useThemeRevision();
   const cachedThemeRevision = useRef(themeRevision);

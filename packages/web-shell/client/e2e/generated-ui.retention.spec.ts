@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Generated UI カード（MCP App として表示される生成 UI）の
+// 「保持（retention）」を E2E 検証する。カードがスクロールの仮想化で DOM から外れたり、
+// 別セッションへ移動して戻ったり、/load が失敗したりしても、中の App iframe と QuickJS Worker
+// （生成 JS を動かす Web Worker）が作り直されず、ユーザーの入力値が残ることを確かめる。
+// また非表示中のカードがホスト権限（メッセージ送信・ツール呼び出し）を使えないことも検証する。
+// デーモンの HTTP/SSE だけを ./utils/mockDaemon.ts で偽装し、サンドボックス・App・Worker は本番コード。
+// 関連: generated-ui.continue.spec.ts（続きの分析機能）、./utils/generatedUiSandbox.ts。
 import { startGeneratedUiSandbox } from './utils/generatedUiSandbox';
 import {
   expect,
@@ -25,6 +32,9 @@ import {
   userTextEvent,
 } from './utils/mockDaemon';
 
+// 【補足】input は生成 UI のテスト用ドキュメント。Apply を押すたびに rounds が増え、
+// answer に「回数:rate の値」を表示するので、Worker が作り直されたか（回数が 0 に戻るか）を判定できる。
+// Insert controls は radio と select を動的挿入し、Fail runtime は Worker 内で例外を起こす。
 const resourceUri = 'ui://qwen-code-generated-ui/view-v1.html';
 const frameSelector = 'iframe[title="Interactive view"]';
 const input = {
@@ -51,6 +61,9 @@ const input = {
     'ui.on("fail", "click", () => { throw new Error("retention fixture failure"); });',
 };
 
+// 【補足】RealmProbe は各ブラウザーの実行環境（realm = ウィンドウ/iframe ごとのグローバル）に
+// 付ける識別子と、Worker へ init を送った回数。値が同じなら「同じ App iframe が生き続けている」と判断できる。
+// LifecycleEvent は init 送信と pagehide（ページ破棄）をテスト側へ記録するためのイベント。
 interface RealmProbe {
   id: string;
   inits: number;
@@ -61,6 +74,9 @@ interface LifecycleEvent {
   realm: string;
 }
 
+// 【補足】addInitScript でウィンドウに生やすテスト用プロパティの型（`Window & {...}` は交差型で、
+// Java でいえば Window を拡張したインターフェース）。__pr03ReplyGate は Worker からの返信を
+// 一時的に保留して「応答待ち」状態を作るための仕掛け（hold 中は返信を held 配列に溜める）。
 type ProbeWindow = Window & {
   __pr03Realm: RealmProbe;
   __pr03Record(event: LifecycleEvent): Promise<void>;
@@ -99,11 +115,27 @@ test.afterAll(async () => {
 // until the test times out — no wheel is ever sent. Aim inside the list's own
 // right padding, below the conversation-search trigger's 32px box, so the
 // list itself is the hit target.
+// 日本語
+// セッションのタイムラインレールはトランスクリプト（会話一覧）の子ではなく兄弟要素で、そのボタンが
+// 左側の余白でポインターイベントを受け取る。そこへ hover すると Playwright の操作可能性チェック
+// （actionability check）に失敗して実行されず、テストがタイムアウトするまで再試行し続ける
+// （ホイールは一度も送られない）。そこで一覧自身の右パディング内、会話検索ボタンの 32px の枠より下を
+// 狙い、一覧そのものがヒット対象になるようにする。
 async function hoverForTranscriptWheel(scroll: Locator) {
   const width = await scroll.evaluate((element) => element.clientWidth);
   await scroll.hover({ position: { x: width - 10, y: 40 } });
 }
 
+// 【補足】App iframe と Worker の生存を観測する仕掛けをページへ入れる。
+// 1. exposeFunction で、ページ内から呼べる __pr03Record（ライフサイクル記録）を用意する
+// 2. addInitScript で各フレームに realm ID を付け、pagehide を記録する
+// 3. Worker.prototype の onmessage セッターを横取りし、__pr03ReplyGate.hold 中は返信を保留する
+//    （holdMilliseconds 経過で expired=true にして自動解放）
+// 4. Worker.prototype.postMessage を横取りし、type:'init' の送信回数を数える（init が増えたら作り直し）
+// 5. page.on('worker') で Worker ごとに乱数の nonce を Worker 内に保存し、close も記録する
+// 戻り値の snapshot() で「realm・生存 Worker の nonce・作成/終了数・pagehide」をまとめて取得し、
+// 前後で toEqual 比較すれば、何も作り直されていないことを確認できる。
+// holdInit=true のときは最初の init 応答も保留し、起動中（starting）の状態を作る。
 async function observeRuntime(page: Page, holdInit = false) {
   const lifecycle: LifecycleEvent[] = [];
   const workers: Array<{ nonce: Promise<string>; closed: boolean }> = [];
@@ -237,6 +269,16 @@ async function observeRuntime(page: Page, holdInit = false) {
   };
 }
 
+// 【補足】生成 UI カードを含むセッションを開くヘルパー。オプション:
+// - count: カード数
+// - virtualized: 前に 120 往復の会話を置き、スクロールでカードが仮想リストから外れるようにする
+// - moveBefore: false なら Element.prototype.moveBefore を消し、DOM 移動 API が無いブラウザーを模擬する
+//   【推測】moveBefore があれば iframe を再読み込みせずに DOM 内で移動できるため、無い場合の代替経路を試す
+// - dataMode: サンドボックス URL に mode=data を付ける
+// - holdInit: Worker の初期化応答を保留し、starting 状態でカードを開く
+// - history: ターン一覧・トランスクリプトのページング機能を有効にし、履歴ジャンプを試せるようにする
+// 戻り値の park() はホイールで最上部へスクロールしてカードを画面外（仮想化で非表示）にし、
+// returnToCard() は最下部へ戻してカードを再表示する。changeEpoch() は次の /load の eventEpoch を変える。
 async function openCards(
   page: Page,
   testInfo: TestInfo,
@@ -331,6 +373,11 @@ async function openCards(
   let loadCount = 0;
   // HTTP/SSE data are fixtures. React, transcript projection, the cross-origin
   // sandbox, fixed App, bridge, and QuickJS Worker are production components.
+  // 日本語
+  // HTTP/SSE のデータはフィクスチャ。React、トランスクリプトの投影、クロスオリジンのサンドボックス、
+  // 固定 App、ブリッジ、QuickJS Worker は本番のコンポーネント。
+  // 【補足】eventEpoch はデーモン側のイベント列の世代。changeEpoch() で変えると、
+  // クライアントは履歴が別物になったと判断する【推測】。
   await page.route('**/session/*/load', (route) => {
     loadCount += 1;
     return route.fulfill({
@@ -381,6 +428,9 @@ async function openCards(
       const at = new URL(route.request().url()).searchParams.get('atRecordId');
       // The initial underfill request must not prepend the navigation target
       // into the live list; the anchored request below rebuilds MessageList.
+      // 日本語
+      // 最初の「画面を埋めるための」要求（underfill）では、ナビゲーション先をライブ一覧の先頭に
+      // 差し込んではならない。下の atRecordId 付き要求が MessageList を作り直す。
       if (!at)
         return route.fulfill({
           json: {
@@ -452,6 +502,7 @@ async function openCards(
       body: await response.text(),
     });
   });
+  // 【補足】ページを開いて SSE 接続を待ち、replay_complete を送って「履歴の再生が終わった」状態にする。
   await page.goto(`/session/${scenario.sessionId}?language=en`);
   await daemon.sse.waitForConnection(scenario.sessionId);
   await daemon.sendEvent(
@@ -502,6 +553,10 @@ async function openCards(
 // Reads the parameters the continue action would send, without sending:
 // the prompt is refused at the daemon boundary, so the card reports that
 // nothing was sent and stays available.
+// 日本語
+// 「続きの分析」が送るはずのパラメーターを、実際には送らずに読み取る。プロンプトはデーモンの
+// 境界で拒否（409）されるので、カードは「送信されなかった」と表示し、再度使える状態のまま残る。
+// 【補足】戻り値の documentId/activationId で、カードの App が同一か（再起動されていないか）を判定する。
 async function reviewSnapshot(page: Page, app: FrameLocator) {
   let text: string | undefined;
   const capture = async (route: Route) => {
@@ -516,6 +571,11 @@ async function reviewSnapshot(page: Page, app: FrameLocator) {
   // and no error: the nightly run failed on the missing dispatch, not on the
   // copy below. Wait for the button the app gates continuations on, then give
   // dispatch a CI-sized budget so a loaded host is not read as a broken card.
+  // 日本語
+  // 復元されたカードは最初の描画を非同期に終える。ホストが続きの送信を受け付ける前に届いたクリックは、
+  // 要求もエラーも無く握りつぶされる。nightly 実行は下の文言ではなく、送信が起きないことで失敗していた。
+  // アプリが送信可否の判断に使うボタンが有効になるのを待ち、送信には CI 向けの猶予
+  // （CI では 20 秒、ローカルでは 5 秒）を与えて、負荷の高いホストを壊れたカードと誤判定しないようにする。
   await expect(app.locator('#continue-analysis')).toBeEnabled();
   await page.route('**/session/*/prompt', capture);
   try {
@@ -553,6 +613,7 @@ async function reviewSnapshot(page: Page, app: FrameLocator) {
   return { ...payload.snapshot, rejectedEvents: payload.rejectedEvents };
 }
 
+// 【補足】App → ホストへの JSON-RPC 呼び出しの返信。3 秒以内に返信が無ければ timedOut: true。
 interface HostRpcReply {
   result?: {
     isError?: boolean;
@@ -569,6 +630,10 @@ async function appRpc(
 ): Promise<HostRpcReply> {
   // This adversarial request tests the real host lease. It is sent from the
   // actual fixed App through its sandbox proxy, not used to click hidden UI.
+  // 日本語
+  // この攻撃的な（意図的に不正な）要求は、本物のホストのリース（lease = 権限の貸与）を試すもの。
+  // 隠れた UI をクリックするためではなく、実際の固定 App からサンドボックスのプロキシ経由で送る。
+  // 【補足】App フレーム内で window.parent へ JSON-RPC を postMessage し、同じ id の返信を待つ。
   return app.locator('body').evaluate(
     (_body, { method, params }) =>
       new Promise<HostRpcReply>((resolve) => {
@@ -592,6 +657,7 @@ async function appRpc(
   );
 }
 
+// 【補足】ナビゲーションレールの More から、指定名のページ（例: 設定など）を開く。
 async function openNavigationPage(page: Page, name: string) {
   await page
     .locator('[data-web-shell-navigation-rail]')
@@ -603,6 +669,7 @@ async function openNavigationPage(page: Page, name: string) {
     .click();
 }
 
+// 【補足】非表示のカードから送ろうとするメッセージ。届いてはいけない内容であることを文面で示している。
 const hiddenMessage = {
   role: 'user',
   content: [
@@ -613,6 +680,12 @@ const hiddenMessage = {
   ],
 };
 
+// 【補足】仮想リストでカードの行がアンマウントされても、App と Worker が保持されることを検証する。
+// 1. App フレームから window.top にアクセスできない（クロスオリジンで隔離されている）ことを確認
+// 2. 値入力・Apply・radio/select の挿入と操作を行い、未確定（dirty）状態にする
+// 3. park() でカードを画面外へ → returnToCard() で戻す
+// 4. snapshot（realm、Worker nonce 等）が完全一致し、入力値・選択状態・dirty も残っていること
+// 5. Apply の回数が 2 になる（Worker の状態 rounds が保持されている）ことを確認
 test('retains the actual App and Worker across virtual row unmounts @smoke', async ({
   page,
 }, testInfo) => {
@@ -637,6 +710,9 @@ test('retains the actual App and Worker across virtual row unmounts @smoke', asy
   await view.getByRole('button', { name: 'Insert controls' }).click();
   // Nested iframe layout can move during pointer dispatch; this case tests
   // retained input state, so select through the radio's keyboard interaction.
+  // 日本語
+  // 入れ子の iframe のレイアウトはポインター操作の最中に動くことがある。このケースは入力状態の保持を
+  // 試すものなので、radio の選択はキーボード操作（フォーカス + Space）で行う。
   await view.locator('#two').focus();
   await view.locator('#two').press('Space');
   await expect(view.locator('#two')).toBeChecked();
@@ -671,6 +747,11 @@ test('retains the actual App and Worker across virtual row unmounts @smoke', asy
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】別セッションへ移動した後、元セッションへ戻る際の /load が失敗した場合の保持を検証する
+// パラメーター化テスト（for ループで test を複数生成する）。
+// - 404/401: セッションが無い・認証失敗なので、カードを破棄して Worker も終了する。戻った後は
+//   「Reopen interactive view」で作り直す（stopped は停止済みカードの場合）
+// - 503: 一時的な障害なので、カード・Worker・入力値をそのまま保持し、再表示時に同じものを見せる
 for (const { status, stopped } of [
   { status: 404, stopped: false },
   { status: 401, stopped: false },
@@ -736,6 +817,8 @@ for (const { status, stopped } of [
     await expect(cards).toBeHidden();
     expect(await probe.snapshot(app())).toEqual(before);
 
+    // 【補足】元セッションの /load だけを指定ステータスで失敗させ、サイドバーから戻る。
+    // 503 ならカードは非表示のまま保持、それ以外ならカード破棄と全 Worker 終了を確認する。
     const failurePath = `/session/${scenario.sessionId}/load`;
     const errorMessage = `Retention load failure ${status}`;
     await page.route(`**${failurePath}`, (route) =>
@@ -761,6 +844,8 @@ for (const { status, stopped } of [
         .poll(() => probe.workers.every(({ closed }) => closed))
         .toBe(true);
     }
+    // 【補足】失敗ルートを外して再度移動し直し、新しい SSE 接続（以前の接続と url/connectedAt が
+    // 異なるもの）ができるまで待ってから replay_complete を送る。
     await page.unroute(`**${failurePath}`);
     await sidebar.getByText('Previous Session', { exact: true }).click();
     await daemon.sse.waitForConnection('previous-session');
@@ -788,6 +873,9 @@ for (const { status, stopped } of [
     await expect(
       page.locator('[data-web-shell-composer-surface] .cm-content'),
     ).toBeEditable();
+    // 【補足】503: 同じ App/Worker が再表示され入力値も残る。404/401: 「Reopen interactive view」で
+    // 元の内容から新しく作り直し（realm ID が変わる）、入力値は初期値 2 に戻る。
+    // どちらの場合もメインページの realm は変わらない（ページ全体の再読み込みは起きていない）。
     if (status === 503) {
       await expect(cards).toBeVisible();
       expect(await probe.snapshot(app())).toEqual(before);
@@ -820,6 +908,9 @@ for (const { status, stopped } of [
   });
 }
 
+// 【補足】幅 375px でカードを折りたたみ（Collapse）→ 展開（Expand）しても、状態が保持され、
+// キーボードフォーカスが正しく戻ることを検証する。折りたたみ中は inert（操作・フォーカス不可）な
+// 祖先の中に置かれることも確認する。最後に page.close() で全 Worker が終了することを確かめる（リーク防止）。
 test('folding preserves state and returns keyboard focus at narrow width @smoke', async ({
   page,
 }, testInfo) => {
@@ -859,6 +950,9 @@ test('folding preserves state and returns keyboard focus at narrow width @smoke'
     .toBe(true);
 });
 
+// 【補足】「New session（新しいタスク）」でカードが駐車（park = 非表示で保持）され、その間は
+// ホスト権限が取り消される（ui/message が isError で拒否される）こと、元のセッションに戻ると
+// 同じ App/Worker と入力値が再表示されることを検証する。
 test('New task parks the same App and Worker and revokes host authority @smoke', async ({
   page,
 }, testInfo) => {
@@ -893,6 +987,8 @@ test('New task parks the same App and Worker and revokes host authority @smoke',
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】存在しない（404）セッションへ移動したとき、前のカードは駐車されたまま保持され、
+// tools/call・ui/message のどちらもホストへ届かない（calls が空、promptRequests が 0）ことを検証する。
 test('a missing session leaves the previous App parked without host authority @smoke', async ({
   page,
 }, testInfo) => {
@@ -929,6 +1025,8 @@ test('a missing session leaves the previous App parked without host authority @s
   expect(await probe.snapshot(app())).toEqual(before);
 });
 
+// 【補足】Split View（分割表示）のペインに出ているカードは、表示中は tools/call が通るが、
+// 別パネルを全画面にして隠れた瞬間に権限を失うこと、全画面を解除すると作り直さずに再表示されることを検証する。
 test('a fullscreen artifact panel revokes split-card authority without rebuilding it @smoke', async ({
   page,
 }, testInfo) => {
@@ -977,6 +1075,9 @@ test('a fullscreen artifact panel revokes split-card authority without rebuildin
   await expect(app().frameLocator('#view').locator('#rate')).toHaveValue('9');
 });
 
+// 【補足】テスト用の返信ゲート（__pr03ReplyGate）が、App 側のイベント監視タイマー（watchdog）より
+// 先に自動解放されることを確認する。ゲートの保留が長すぎると、テスト用の仕掛けのせいで
+// App がエラー扱いになり、他のテストの前提が崩れるため。
 test('the reply gate automatically releases before the event watchdog', async ({
   page,
 }, testInfo) => {
@@ -1012,6 +1113,9 @@ test('the reply gate automatically releases before the event watchdog', async ({
   expect(await probe.snapshot(app())).toEqual(before);
 });
 
+// 【補足】ターンナビゲーションで過去の履歴へジャンプすると MessageList は作り直されるが、
+// ライブ側のカード（App/Worker）は作り直されず、最下部へ戻ると同じ状態で再表示されることを検証する。
+// 履歴表示（historical）の中にはカードが複製されないことも確認する。
 test('history navigation rebuilds MessageList without rebuilding the live card @smoke', async ({
   page,
 }, testInfo) => {
@@ -1044,6 +1148,8 @@ test('history navigation rebuilds MessageList without rebuilding the live card @
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】Worker の初期化応答を保留したままカードを駐車し、駐車中に応答を解放しても
+// 初期化が正しく完了して ready になることを検証する（駐車中もメッセージ配送が続く必要がある）。
 test('a real initialization reply can finish while its frame is parked', async ({
   page,
 }, testInfo) => {
@@ -1089,6 +1195,13 @@ test('a real initialization reply can finish while its frame is parked', async (
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】Apply を 20 回連打してイベントキューを満杯にした状態で駐車しても、受け付け済みの処理は
+// 保持され、拒否されたイベント数（rejectedEvents）も正しく残ることを検証する。
+// キューは「処理中 1 件 + 待機 16 件 = 17 件」まで受け付け、それ以上は拒否される。
+// 1. App 側で信頼された（isTrusted）Apply クリックを数え、18 回目で親ページへ駐車を依頼する
+// 2. 親ページ側は scrollTop=0 でカードを駐車させ、駐車完了を App へ通知する
+// 3. App 側は駐車完了の通知を受けた瞬間のゲート状態・status・notice を記録してからゲートを解放する
+// 4. 戻った後、answer が「17:2」（17 件処理）で、rejectedEvents が「届いたクリック数 - 17」であること
 test('parking with a full queue preserves admitted work and rejected-event count', async ({
   page,
 }, testInfo) => {
@@ -1102,6 +1215,7 @@ test('parking with a full queue preserves admitted work and rejected-event count
       const target = window as Window & { __pr03ApplyClicks: number };
       target.__pr03ApplyClicks = 0;
       // Register from the fixed App: #view deliberately disallows scripts.
+      // 固定 App 側から登録する: #view（ユーザー HTML の iframe）は意図的にスクリプト実行を禁止している。
       const body =
         document.querySelector<HTMLIFrameElement>('#view')!.contentDocument!
           .body;
@@ -1117,6 +1231,8 @@ test('parking with a full queue preserves admitted work and rejected-event count
       });
     });
   // Keep cross-origin parking and reply delivery within the browser's budget.
+  // クロスオリジンの駐車と返信の配送を、ブラウザーの時間予算内に収める。
+  // 【補足】Playwright 経由の往復を挟まず、ページ内の postMessage と MutationObserver だけで駐車を完結させる。
   await page.evaluate((selector) => {
     const frame = document.querySelector(selector)!;
     const park = (event: MessageEvent) => {
@@ -1168,6 +1284,8 @@ test('parking with a full queue preserves admitted work and rejected-event count
     });
   // Delay delivery only: the real Worker computes its unchanged response.
   // Native clicks fill the existing one-in-flight + 16 waiting queue.
+  // 配送を遅らせるだけ: 本物の Worker は変わらない応答を計算する。
+  // ネイティブのクリックで、既存の「処理中 1 件 + 待機 16 件」のキューを埋める。
   await app()
     .frameLocator('#view')
     .getByRole('button', { name: 'Apply', exact: true })
@@ -1195,6 +1313,8 @@ test('parking with a full queue preserves admitted work and rejected-event count
   });
   // The queue notice changes the frame's layout mid-burst. Count actual
   // trusted clicks reaching Apply instead of assuming every mouse-up hits it.
+  // キューの通知表示が連打の途中でフレームのレイアウトを変える。マウスアップが毎回 Apply に
+  // 当たると仮定せず、Apply に実際に届いた信頼済みクリックの数を数える。
   expect(deliveredClicks).toBeGreaterThan(17);
   await expect(app().locator('#status')).toHaveAttribute('data-state', 'ready');
   await fixture.returnToCard();
@@ -1220,6 +1340,8 @@ test('parking with a full queue preserves admitted work and rejected-event count
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】mode=data のサンドボックスでは App のオリジンが不透明（opaque、window.origin が 'null'）になる。
+// その状態でも駐車をまたいで App と Worker が保持されることを検証する。
 test('retains the opaque data-mode App and its Worker across parking', async ({
   page,
 }, testInfo) => {
@@ -1245,6 +1367,10 @@ test('retains the opaque data-mode App and its Worker across parking', async ({
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】駐車して保持できるランタイム（App + Worker）には上限があり（【推測】4 個まで）、5 枚目を
+// 駐車すると最も古い 1 枚（0 番目）だけが破棄されることを検証する。破棄されたカードは
+// 「Reopen interactive view」で初期値から作り直し、残り 4 枚は realm と入力値がそのまま残る。
+// 【補足】Worker やフレームはメモリを消費するので、無制限に保持しないための上限。
 test('parking a fifth card evicts only the oldest runtime and requires reopening', async ({
   page,
 }, testInfo) => {
@@ -1298,6 +1424,8 @@ test('parking a fifth card evicts only the oldest runtime and requires reopening
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】「続きの分析」で受理（accepted）された送信が、駐車→再表示を経ても再送されないことを検証する
+// （再表示のたびにプロンプトが二重送信される事故を防ぐ）。
 test('parking never repeats an accepted request', async ({
   page,
 }, testInfo) => {
@@ -1333,6 +1461,8 @@ test('parking never repeats an accepted request', async ({
   expect(daemon.promptRequests()).toHaveLength(1);
 });
 
+// 【補足】同じ内容（documentId が同じ）でも、別のツール呼び出しから生まれたカードは
+// activationId・realm・Worker が別々で、入力状態も混ざらないことを検証する。
 test('identical content from different tool calls has separate activations and state @smoke', async ({
   page,
 }, testInfo) => {
@@ -1356,6 +1486,9 @@ test('identical content from different tool calls has separate activations and s
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】停止（stopped）・エラー（error）という終端状態は、駐車をまたいでも勝手に復活しないこと、
+// 「Reopen and reset」を明示的に押したときだけ新しい activation・realm・Worker で作り直されることを検証する。
+// `as const` は配列要素の型を 'stopped' | 'error' のリテラル型に固定する TypeScript の構文。
 for (const terminal of ['stopped', 'error'] as const) {
   test(`${terminal} stays terminal across parking until an explicit host reset @smoke`, async ({
     page,
@@ -1407,6 +1540,9 @@ for (const terminal of ['stopped', 'error'] as const) {
   });
 }
 
+// 【補足】Element.prototype.moveBefore が無いブラウザーでは iframe を再読み込みせずに DOM 移動できないため、
+// 行のアンマウントでカードは破棄され、「Reopen interactive view」による明示的なコールドスタート
+// （初期値からの作り直し）を提示することを検証する。
 test('missing moveBefore offers an explicit cold start after a row unmount', async ({
   page,
 }, testInfo) => {
@@ -1435,6 +1571,8 @@ test('missing moveBefore offers an explicit cold start after a row unmount', asy
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】駐車中に設定変更（settings_changed）で Generated UI が無効化されたら、保持していた
+// ランタイムを解放（Worker 終了）し、何も送信せず、カードの代わりに summary（代替テキスト）を表示することを検証する。
 test('observed policy revocation releases a parked runtime without dispatch', async ({
   page,
 }, testInfo) => {
@@ -1459,6 +1597,9 @@ test('observed policy revocation releases a parked runtime without dispatch', as
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】デーモンから state_resync_required（epoch_reset）が届き、/load で別の eventEpoch が返った場合、
+// 以前のランタイムを再接続せず破棄することを検証する。イベント列の世代が変わると、古いカードが
+// 新しい履歴の内容と一致する保証が無いため。
 test('epoch reset never reattaches the previous runtime', async ({
   page,
 }, testInfo) => {
@@ -1498,6 +1639,8 @@ test('epoch reset never reattaches the previous runtime', async ({
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】設定画面（Settings）を開いてメインのカードが隠れている間はホスト権限を失い（ui/message が
+// isError、ダイアログも出ない）、Home に戻るとランタイムを保持したまま再表示・再操作できることを検証する。
 test('a main card hidden by Settings loses host authority and keeps its runtime @smoke', async ({
   page,
 }, testInfo) => {
@@ -1540,6 +1683,8 @@ test('a main card hidden by Settings loses host authority and keeps its runtime 
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】Split View に入る/出るとき、同じカード（App/Worker）を表示中の面（Split のペイン ⇔ 通常画面）へ
+// 受け渡し、作り直さないことを検証する。
 test('entering and leaving Split View hands the same card to the visible surface @smoke', async ({
   page,
 }, testInfo) => {
@@ -1584,6 +1729,10 @@ test('entering and leaving Split View hands the same card to the visible surface
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】Split View で 2 つのセッションを並べ、片方のペインを最大化して他方を隠したとき:
+// - 隠れたペインのカードは駐車領域（[data-generated-ui-parking]）へ移り、tools/call はエラーで拒否される
+//   （タイムアウトではなく即時エラー。デーモンへは届かない）
+// - 元に戻すと同じ App で再表示され、再び tools/call がデーモンへ届く
 test('maximizing another split pane revokes hidden tool RPCs without recreating the App', async ({
   page,
 }, testInfo) => {
@@ -1591,6 +1740,9 @@ test('maximizing another split pane revokes hidden tool RPCs without recreating 
   await page.setViewportSize({ width: 1600, height: 1000 });
   // Only the HTTP daemon is a fixture. Each real split provider receives its
   // requested session/client and epoch, so its attached owner can be verified.
+  // 日本語
+  // フィクスチャなのは HTTP デーモンだけ。各 Split の本物のプロバイダーは、要求したセッション/クライアントと
+  // epoch を受け取るので、アタッチされた所有者を検証できる。
   await page.route('**/session/*/load', (route) => {
     const sessionId = new URL(route.request().url()).pathname.split('/')[2];
     return route.fulfill({
@@ -1646,6 +1798,9 @@ test('maximizing another split pane revokes hidden tool RPCs without recreating 
     card.contentFrame().frameLocator('iframe').locator('#status'),
   ).toHaveAttribute('data-state', 'ready');
   // Keep the actual Frame handle while its slot disappears into parking.
+  // スロットが駐車領域へ消えても、実際の Frame ハンドルを保持し続ける。
+  // 【補足】FrameLocator はセレクターで毎回探し直すため、駐車後は見つからなくなる。そこで
+  // elementHandle() → contentFrame() で Frame オブジェクト自体を掴んでおく。
   const appElement = await card
     .contentFrame()
     .locator('iframe')
@@ -1705,6 +1860,13 @@ test('maximizing another split pane revokes hidden tool RPCs without recreating 
   });
 });
 
+// 【補足】サブエージェントの詳細を右パネルで開き、その中のカードを操作してからパネルを閉じても、
+// App と Worker が駐車されて保持され、再度開くと同じ状態で表示されることを検証する。
+// shadowPortals=true では Shadow DOM 内のポータルで描画される構成（Web Shell を他ページに埋め込む場合）を試す。
+// 1. main.tsx の配信内容を書き換え、webShellProps に shadowDom.portals を注入する
+// 2. 子セッション（retained-child）の /load と subagents API を偽装する
+// 3. 親セッションに agent ツール呼び出しを流し、そのボタンから右パネルを開く
+// 4. パネルを閉じてもフレームは DOM に接続されたまま、inert な駐車領域に入っていることを確認する
 for (const shadowPortals of [false, true]) {
   test(`retains the subagent App and Worker after panel close with shadow portals ${shadowPortals} @smoke`, async ({
     page,

@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /add-dir（作業ディレクトリ追加）で、まだ信頼されていない
+// ディレクトリを追加しようとしたときに出す「どう信頼するか」の選択ダイアログ。
+// addDirCommand.tsx から custom_dialog として表示され、選択結果は onSelect で呼び出し元に返る。
+// 関連: components/permissions/TrustTab.tsx・AddWorkspaceDirectory.tsx も選択値の型を共有する。
 import { Box, Text } from 'ink';
 import type React from 'react';
 import { theme } from '../semantic-colors.js';
@@ -15,6 +19,9 @@ import {
 import { BaseTabDialog } from '../components/shared/BaseTabDialog.js';
 import { SHORTCUT_HINTS } from '../constants/shortcuts.js';
 
+// 【補足】文字列リテラルのユニオン型（Java の enum に近いが、実体は単なる文字列）。
+// 'memory' = 今回のセッションだけ信頼（ディスクに保存しない）
+// 'persist' = settings.local.json に保存して次回以降も信頼する
 export type AddDirTrustChoice = 'memory' | 'persist';
 
 interface AddDirTrustSelectorProps {
@@ -28,6 +35,7 @@ export const AddDirTrustSelector: React.FC<AddDirTrustSelectorProps> = ({
   onSelect,
   onClose,
 }) => {
+  // 【補足】ラジオボタンの選択肢。value が onSelect に渡される値になる。
   const options: Array<RadioSelectItem<AddDirTrustChoice>> = [
     {
       label: 'Trust (this session only)',
@@ -44,6 +52,8 @@ export const AddDirTrustSelector: React.FC<AddDirTrustSelectorProps> = ({
     },
   ];
 
+  // 【補足】BaseTabDialog は共通のダイアログ枠。ここではタブを使わないため tabs は空配列、
+  // onTabChange は何もしない関数を渡している。Esc 等で閉じると onClose が呼ばれる。
   return (
     <BaseTabDialog
       title="Add Directory"

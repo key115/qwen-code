@@ -9,6 +9,12 @@ import { createContext, useContext } from 'react';
 import type { TextBuffer } from '../components/shared/text-buffer.js';
 import type { PromptStashState } from '../hooks/usePromptStash.js';
 
+// 【補足】このファイルの役割: プロンプト入力欄まわりの状態（入力中テキストのバッファ、過去の送信メッセージ、
+// シェルモードかどうか、Esc 案内を出すか、入力欄の幅など）を配る Context の型と読み取りフックを定義する。
+// 値を実際に組み立てて Provider に渡すのは同じフォルダーの InputStateProvider.tsx。
+// 読み取り側の例: components/toast.ts の getToastMessage() が showEscapePrompt と buffer を参照する。
+// stash は入力途中の文章を一時退避する機能（hooks/usePromptStash.ts）の状態。
+
 export interface InputState {
   buffer: TextBuffer;
   userMessages: string[];

@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /goal スラッシュコマンドの定義。
+// 「目標（goal）」はセッションをまたいで保持される長期タスクで、設定するとエージェントが
+// 目標用ツール（UpdateGoal など）を使いながら、上限ターン数まで自律的に作業を続ける。
+// 使い方: /goal <目標文> [--turns N] | /goal status | clear | pause | resume
+// 目標の状態管理そのものは packages/harness/core/src/goal/GoalManager.ts、モデルへ送る文面は
+// core/src/goal/template-renderer.ts が担当し、このファイルは引数の解析と結果表示・プロンプト送信を行う。
+// BuiltinCommandLoader.ts で組み込みコマンドとして登録される。
+
 import {
   GoalStatus,
   renderFirstTurnTemplate,
@@ -15,6 +23,11 @@ import {
 } from '@qwen-code/core';
 import { CommandKind, type CommandContext, type SlashCommand } from './types.js';
 
+// 【補足】コマンドの戻り値 3 種類。type プロパティの値で区別する「判別可能ユニオン（discriminated union）」で、
+//   'message'              … 画面にメッセージを表示するだけ
+//   'local_command_result' … コマンド結果として表示する（ローカル処理の完了報告）
+//   'submit_prompt'        … content をモデルへ送信してエージェントを動かす（isMeta: true はユーザー発言ではない内部メッセージ扱い）
+// 受け取って処理するのは ui/hooks/slashCommandProcessor.ts。
 type GoalMessageResult = {
   type: 'message';
   messageType: 'info' | 'error';
@@ -59,6 +72,7 @@ function formatTime(seconds: number): string {
   return `${h}h ${m}m`;
 }
 
+// 【補足】上限ターン数の表示用ラベル。未設定なら undefined、-1（無制限を表す特別値）なら 'unlimited'。
 function goalMaxTurnsLabel(maxTurns: number | undefined): string | undefined {
   if (maxTurns === undefined) return undefined;
   return isUnlimitedGoalTurns(maxTurns) ? 'unlimited' : String(maxTurns);
@@ -82,6 +96,9 @@ function parseSetArgs(raw: string): {
   // --turns の値が正の整数でない場合に設定する。
   invalidTurnsValue?: string;
 } {
+  // 【補足】例: raw = 'テストを全部通す --turns 20' → objective = 'テストを全部通す', maxTurns = 20。
+  // '--turns -1' は無制限として許可。'--turns abc' や '--turns 0' は invalidTurnsValue に元の文字列を入れて返し、
+  // 呼び出し側（handleSet）でエラー表示する。
   const turnsMatch = raw.match(/--turns\s+(\S+)/);
   let maxTurns: number | undefined;
   let invalidTurnsValue: string | undefined;
@@ -134,6 +151,11 @@ function invalidateGoalToolSchema(context: CommandContext): void {
 // ── Sub-command handlers ────────────────────────────────────────────────────
 // サブコマンドの処理
 
+// 【補足】/goal <目標文> の処理。手順:
+//   1. 旧形式 "/goal set ..." なら set を取り除き、非推奨の注意を表示
+//   2. 引数を解析し、目標文が空・--turns が不正ならエラー
+//   3. GoalManager.setGoal() で目標を登録し、目標用ツールが見えるようスキーマキャッシュを無効化
+//   4. 初回ターン用テンプレートを含むプロンプトを submit_prompt で返し、モデルに作業を開始させる
 async function handleSet(
   context: CommandContext,
   args: string,
@@ -205,6 +227,8 @@ async function handleSet(
           ? 'unlimited'
           : `${maxTurnsLabel} turns — when the limit is reached the goal is force-paused automatically`;
 
+    // 【補足】as const は 'submit_prompt' を string ではなくリテラル型として扱わせ、戻り値の型に合致させるため。
+    // プロンプト末尾で「既に登録済みなので create_goal を再度呼ぶな」とモデルに明示している。
     return {
       type: 'submit_prompt' as const,
       isMeta: true,
@@ -221,6 +245,8 @@ The goal is ALREADY registered in the goal system — do NOT call create_goal ag
   }
 }
 
+// 【補足】/goal status（および引数なしの /goal）: 目標文・状態・使用ターン数・経過時間を表示する。
+// refresh() で永続化された最新状態を読み直してから表示する。
 async function handleStatus(
   context: CommandContext,
 ): Promise<GoalMessageResult> {
@@ -250,6 +276,7 @@ async function handleStatus(
   return messageResult(lines.join('\n'));
 }
 
+// 【補足】/goal clear: 目標を削除する。削除できたときだけ目標用ツールを隠すためスキーマを更新する。
 async function handleClear(
   context: CommandContext,
 ): Promise<GoalMessageResult | GoalLocalCommandResult> {
@@ -272,6 +299,7 @@ async function handleClear(
     : messageResult('No active goal to clear.');
 }
 
+// 【補足】/goal pause: 目標を一時停止する（自律的な継続ターンが止まる）。
 async function handlePause(
   context: CommandContext,
 ): Promise<GoalMessageResult | GoalLocalCommandResult> {
@@ -301,6 +329,11 @@ async function handlePause(
   );
 }
 
+// 【補足】/goal resume: 目標を再開する。状況により 2 通り:
+//   A. 状態が Active のまま実行だけ中断された場合 → 状態は変えず、続きを促すプロンプトを送る
+//   B. Paused / Blocked の場合 → activateAfterResume() で Active に戻し、必要なら計画モードも復元してから送る
+// 目標文は wrapUntrustedObjective() で <untrusted_objective> タグに包む。ユーザー入力の目標文を
+// 「上位の指示」ではなく「データ」としてモデルに扱わせる、プロンプトインジェクション対策。
 async function handleResume(
   context: CommandContext,
 ): Promise<GoalCommandResult> {
@@ -423,6 +456,7 @@ export const goalCommand: SlashCommand = {
   takesArgs: true,
   argumentHint:
     '<objective> [--turns <number>] | status | clear | pause | resume',
+  // 【補足】引数ありなら目標の設定、引数なしなら状態表示。'status' 等の語はまず subCommands 側で照合される。
   action: async (ctx, args) =>
     args?.trim() ? handleSet(ctx, args) : handleStatus(ctx),
   subCommands: [
@@ -458,6 +492,7 @@ export const goalCommand: SlashCommand = {
       description: 'Resume a paused goal',
       kind: CommandKind.BUILT_IN,
       autoExecute: true,
+      // 【補足】resume はモデルへプロンプトを送るため、他と違い isSafeConcurrent を付けていない（応答中は実行不可）。
       takesArgs: false,
       action: async (ctx) => handleResume(ctx),
     },

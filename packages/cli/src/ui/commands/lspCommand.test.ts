@@ -4,12 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /lsp コマンド（lspCommand.ts）の単体テスト。
+// /lsp は LSP（Language Server Protocol。clangd や pyright などの言語サーバー）の接続状態を表示するコマンド。
+// LSP 機能は実験的で、--experimental-lsp で有効化する。実行モードごとに出力先が異なる:
+// - 非対話 / ACP モード: 状態を Markdown の表にして戻り値のメッセージで返す（絵文字は使わない）
+// - 対話モード: 戻り値は undefined で、表を履歴（ui.addItem）に追加する
 import { describe, expect, it, vi } from 'vitest';
 import type { LspClient } from '@qwen-code/qwen-code-core';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 import { MessageType } from '../types.js';
 import { lspCommand } from './lspCommand.js';
 
+// 【補足】LSP の有効／無効と LSP クライアントを差し替えられる Config のモックを作るヘルパー。
+// Partial<LspClient> により、getServerStatus を持たないクライアントも表現できる。
 const createConfig = ({
   enabled = true,
   client,
@@ -22,6 +29,7 @@ const createConfig = ({
 });
 
 describe('lspCommand', () => {
+  // 状態表示のみを行うので、ACP を含む 3 つのモードすべてに対応していること。
   it('declares ACP support for the status-only path', () => {
     expect(lspCommand.supportedModes).toEqual([
       'interactive',
@@ -30,10 +38,12 @@ describe('lspCommand', () => {
     ]);
   });
 
+  // ストリーミング中（モデル応答中）でも実行できること。
   it('opts in to running during streaming', () => {
     expect(lspCommand.canRunDuringStreaming).toBe(true);
   });
 
+  // 非対話モードで Config が無ければエラーを返し、履歴には追加しないこと。
   it('returns an error when config is unavailable in non-interactive mode', async () => {
     if (!lspCommand.action) {
       throw new Error('lspCommand must have an action');
@@ -53,6 +63,7 @@ describe('lspCommand', () => {
     expect(context.ui.addItem).not.toHaveBeenCalled();
   });
 
+  // LSP が無効なら、有効化の方法（--experimental-lsp）を案内すること。
   it('returns disabled guidance in non-interactive mode', async () => {
     if (!lspCommand.action) {
       throw new Error('lspCommand must have an action');
@@ -74,6 +85,7 @@ describe('lspCommand', () => {
     expect(context.ui.addItem).not.toHaveBeenCalled();
   });
 
+  // 【補足】LSP は有効だがクライアントが接続されていない場合、調査のヒント（QWEN_RUNTIME_DIR）を含む案内を返すこと。
   it('returns guidance when LSP is enabled but no client is connected', async () => {
     if (!lspCommand.action) {
       throw new Error('lspCommand must have an action');
@@ -95,6 +107,7 @@ describe('lspCommand', () => {
     expect(context.ui.addItem).not.toHaveBeenCalled();
   });
 
+  // サーバー状態を取得する getServerStatus を持たないクライアントでも落ちずに案内を返すこと。
   it('handles clients that do not expose server status', async () => {
     if (!lspCommand.action) {
       throw new Error('lspCommand must have an action');
@@ -116,6 +129,7 @@ describe('lspCommand', () => {
     expect(context.ui.addItem).not.toHaveBeenCalled();
   });
 
+  // LSP サーバーが 1 つも設定されていなければ、その旨を伝えること。
   it('reports when no LSP servers are configured', async () => {
     if (!lspCommand.action) {
       throw new Error('lspCommand must have an action');
@@ -139,6 +153,8 @@ describe('lspCommand', () => {
     expect(context.ui.addItem).not.toHaveBeenCalled();
   });
 
+  // 【補足】正常なサーバーと起動失敗したサーバーが混在する場合の表示。名前・コマンド・言語・状態の表になり、
+  // 失敗時は理由（startup failed）も併記する。非対話モードでは絵文字（✅ 等）を含めないことも確認する。
   it('renders mixed server status without emoji in non-interactive mode', async () => {
     if (!lspCommand.action) {
       throw new Error('lspCommand must have an action');
@@ -186,6 +202,7 @@ describe('lspCommand', () => {
     expect(context.ui.addItem).not.toHaveBeenCalled();
   });
 
+  // ACP モードでも状態の表をメッセージとして返すこと。
   it('returns server status as a message in ACP mode', async () => {
     if (!lspCommand.action) {
       throw new Error('lspCommand must have an action');
@@ -220,6 +237,7 @@ describe('lspCommand', () => {
     expect(context.ui.addItem).not.toHaveBeenCalled();
   });
 
+  // 対話モードでは表を履歴に追加し、戻り値は返さないこと。
   it('adds the rendered status to history in interactive mode', async () => {
     if (!lspCommand.action) {
       throw new Error('lspCommand must have an action');

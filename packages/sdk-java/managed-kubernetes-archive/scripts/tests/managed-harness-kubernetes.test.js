@@ -24,6 +24,19 @@ import {
   renderQualification,
 } from '../render-managed-harness-kubernetes.mjs';
 
+// 【補足】このファイルの役割: Harness 検定（qualification）環境を Kubernetes 上に用意するための 3 つの運用スクリプトのテスト。
+// 1. ../build-managed-harness-images.mjs: コンテナイメージのビルド計画・実行（imageBuildPlan()）
+// 2. ../render-managed-harness-kubernetes.mjs: マニフェスト（YAML）の生成（renderQualification() / eligibleWorker()）
+// 3. ../harness-kubernetes-preflight.py: デプロイ済みリソースの読み取り専用の事前確認
+// いずれも「可変な参照（latest タグ・ブランチ名）を使わない」「秘密情報を扱わない・漏らさない」
+// 「業務用ノード以外に載せない」「クラスターを書き換えない」といった安全性の約束を検証している。
+// docker や kubectl は本物を使わず、呼び出しを記録するだけの偽コマンド（Node スクリプト）を PATH や引数で差し込む。
+// 【注意】このディレクトリはビルド・CI 対象外の保管用アーカイブ（managed-kubernetes-archive/README.md）。
+// root は現在の配置では managed-kubernetes-archive/ を指すため、packages/managed-agent-server/... を
+// 参照するテストは元の配置（リポジトリ直下の scripts/tests）に戻さないとパスが解決できない。
+
+// 【補足】テスト用の固定値: 40 桁のコミット SHA、ダイジェスト固定のイメージ名、2 台の Ready な業務ノード
+// （kubectl get nodes -o json の形を模したもの）、レンダリング用の設定一式。
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const sha = 'a'.repeat(40);
 const image = `example.test/harness@sha256:${'b'.repeat(64)}`;
@@ -55,6 +68,9 @@ const config = {
 };
 
 describe('qualification image build planning', () => {
+  // 【補足】imageBuildPlan() は計画を作るだけ（buildStatus: PLANNED_NOT_EXECUTED、公開済みダイジェストなし）。
+  // 3 つの docker build コマンドすべてに同じコミット SHA の OCI ラベルが付き、linux/amd64 向けで、
+  // 3 つ目（worker イメージ）は前の 2 つ（harness / java）のイメージ名を --build-arg で参照することを確認する。
   it('pins every image to one source and plans without executing a builder', () => {
     const plan = imageBuildPlan(sha, 'example.test/qualification');
     expect(plan.buildStatus).toBe('PLANNED_NOT_EXECUTED');
@@ -69,6 +85,8 @@ describe('qualification image build planning', () => {
     expect(plan.commands[2]).toContain(`SERVER_IMAGE=${plan.images.java}`);
   });
 
+  // 【補足】ブランチ名（main）のような可変な参照や、docker のオプションに化ける接頭辞（--push、改行入り）は拒否する。
+  // 引数注入でイメージが勝手に公開（push）されるのを防ぐため。
   it.each([
     ['main', 'example.test/repo'],
     [sha, '--push'],
@@ -77,6 +95,8 @@ describe('qualification image build planning', () => {
     expect(() => imageBuildPlan(source, prefix)).toThrow();
   });
 
+  // 【補足】CLI として既定モード（--execute なし）で実行しても docker も git も呼ばないこと。
+  // PATH を空にして起動し、外部コマンドを呼べば失敗する状態で計画ファイルだけが書かれることを確認する。
   it('default CLI mode never invokes Docker or Git and does not publish', () => {
     const temp = mkdtempSync(path.join(os.tmpdir(), 'harness-build-plan-'));
     try {
@@ -103,6 +123,12 @@ describe('qualification image build planning', () => {
     }
   });
 
+  // 【補足】--execute 時の検証（Windows ではシェルスクリプト風の偽コマンドが動かないので除外）:
+  // 1. 一時ディレクトリに git リポジトリを作って 1 コミットし、その後に未追跡ファイル private-token を置く。
+  // 2. 呼ばれた引数と作業ディレクトリのファイル一覧を JSONL に記録するだけの偽 docker を PATH の先頭に置く。
+  // 3. ビルドを実行し、docker build が 3 回呼ばれ、ビルドコンテキストに private-token や .git が
+  //    含まれない（git archive でコミット済みの内容だけを使っている）ことを確認する。
+  // 4. 結果は BUILT_NOT_PUBLISHED（ビルドはしたが公開はしていない）。
   it.skipIf(process.platform === 'win32')(
     'builds only an immutable archive and excludes untracked credentials',
     () => {
@@ -197,6 +223,10 @@ describe('qualification image build planning', () => {
 });
 
 describe('existing-node deployment rendering', () => {
+  // 【補足】検定用のサーバー設定例（server.example.yaml）で、ワークスペースシェルとツール結果の公開
+  // （tool-publication、OSS 経由）が有効になっており、各値は環境変数プレースホルダーで与えられること。
+  // さらに Envoy の設定（server-envoy.yaml）で、先頭ルートが既定で 403 を返し、公開用の内部パスだけが
+  // ローカルのストア（127.0.0.1:4183）へリトライなしで転送されることを確認する。
   it('uses real v3 publication for foreground Shell across Pods', () => {
     const directory = path.join(
       root,
@@ -233,6 +263,8 @@ describe('existing-node deployment rendering', () => {
       retry_policy: { retry_on: '', num_retries: 0 },
     });
   });
+  // 【補足】設定例に workspace-id を書かず、ローカル Broker が既定ワークスペースの ID を自分で導出すること、
+  // 既定ワークスペースと新規作成先のディレクトリが期待どおりであることを確認する。
   it('lets the local Broker derive its canonical default Workspace identity', () => {
     const settings = parse(
       readFileSync(
@@ -252,6 +284,13 @@ describe('existing-node deployment rendering', () => {
       '/data/workspaces',
     );
   });
+  // 【補足】renderQualification() が実テンプレートから生成するリソースの検証:
+  // - Secret / HPA（自動スケール）/ PVC / Node のようなインフラ系・秘密系リソースは生成しない
+  // - Deployment は 2 レプリカ、ローリング更新は「停止 0・追加 1」、他を押しのけない低優先度の PriorityClass
+  // - nodeAffinity で選んだ 2 ノードのいずれかに限定し、topologySpread で 2 ノードに分散させる
+  // - readinessProbe、イメージ、Envoy サイドカー（restartPolicy: Always の initContainer）
+  // - RoleBinding と NetworkPolicy は control ネームスペースの managed-agent-server だけを許可し、外向きは 443/8443
+  // - 全リソースに実行 ID のラベルを付ける（後片付けや preflight での所有確認に使う）
   it('fills actual templates without Secrets, HPA or infrastructure resources', () => {
     const resources = renderQualification(config, nodes);
     expect(
@@ -335,6 +374,8 @@ describe('existing-node deployment rendering', () => {
       );
   });
 
+  // 【補足】ダイジェスト固定でないイメージ、同じノードの重複指定、可変な sourceSha、HTTP の Broker URL、
+  // 認証情報付きのモデル URL、不正なネームスペース名など、不完全・危険な入力では生成自体を拒否する。
   it.each([
     { harnessImage: 'example.test/harness:latest' },
     { envoyImage: 'example.test/envoy:latest' },
@@ -349,6 +390,8 @@ describe('existing-node deployment rendering', () => {
     ).toThrow();
   });
 
+  // 【補足】選んだノードがシステム用ノードプール、CriticalAddonsOnly の taint 付き、スケジュール不可、
+  // NotReady、削除中のいずれかなら eligibleWorker() が false を返し、生成も拒否する（業務以外のノードに載せない）。
   it.each([
     (node) => {
       node.metadata.labels = { 'alibabacloud.com/system-nodepool': 'true' };
@@ -375,6 +418,10 @@ describe('existing-node deployment rendering', () => {
   });
 });
 
+// 【補足】preflight 用の「健全なクラスター状態」の偽データを作る。実際に生成したマニフェストを元に、
+// Deployment / ReplicaSet / Pod / Service / EndpointSlice の uid・ownerReferences・状態を矛盾なく繋げてある
+// （Pod → ReplicaSet → Deployment の所有関係、EndpointSlice のアドレス = Pod の IP など）。
+// 各テストはこれを 1 箇所だけ壊して、preflight がその不整合を検出するかを確かめる。
 function preflightFixture() {
   const resources = renderQualification(config, nodes);
   const deployment = resources.find((item) => item.kind === 'Deployment');
@@ -479,10 +526,22 @@ function preflightFixture() {
   };
 }
 
+// 【補足】harness-kubernetes-preflight.py を偽の kubectl に対して実行するテスト群。
+// it.each の各行は [ケース名, 偽データを壊す関数, 合格すべきか]。手順:
+// 1. preflightFixture() を作って mutate で壊し、JSON ファイルに書く。
+// 2. 偽 kubectl（Node スクリプト）を作る: 引数の 5 番目（--context x --namespace y の後）が 'get' 以外なら
+//    終了コード 90 で失敗し（書き込み系コマンドの検出）、呼び出し引数を reads.jsonl に記録して、
+//    リソース種別に対応する偽データを JSON で返す（kube-system ネームスペースの取得はクラスター識別用）。
+// 3. Python スクリプトを実行し、合格なら終了コード 0・不合格なら 2、レポートの preflightPassed が期待どおりで、
+//    executionAcceptance は常に NOT_RUN（事前確認であって実行の受け入れ判定ではない）であることを確認する。
+// 4. kubectl の呼び出しはすべて get で、secrets は一度も読まないこと。クラスター違いなら最初の 1 回、
+//    予約ノードなら 2 回目で読み取りを打ち切ること（無関係なクラスターを読み続けない）も確認する。
 describe.skipIf(process.platform === 'win32')(
   'read-only live preflight through a kubectl fixture',
   () => {
     it.each([
+      // 【補足】合格すべきケース: 健全な状態、API が false の globalDefault を省略した場合、
+      // nodeSelectorTerms の順序が入れ替わっただけの場合。それ以外は不合格になるべき不整合・危険な構成。
       ['healthy metadata is not execution acceptance', () => {}, true],
       [
         'API omits the false global default field',

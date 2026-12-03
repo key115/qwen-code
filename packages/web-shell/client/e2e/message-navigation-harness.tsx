@@ -25,6 +25,9 @@ Object.assign(window, {
   navigateSyntheticMessage: (request: WebShellMessageNavigationRequest) =>
     api?.navigateToMessage(request),
 });
+// 【補足】shellRef はコールバック ref。Web Shell がマウントされると公開 API（WebShellApi）が渡され、
+// 上で window に公開した関数がそれを経由して概要パネルを開いたり、指定メッセージへ移動したりする。
+// sessionId の `!` は「クエリに必ずある」という前提の非 null アサーション（実行時チェックは無い）。
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <WebShellWithProviders
     baseUrl={window.location.origin}

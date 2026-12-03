@@ -11,13 +11,31 @@ import {
   replayCompleteEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: Issue #17918 の回帰テスト。スマホなどタッチ端末にはカーソルキーが
+// 無いため、Web Shell の入力欄（コンポーザー）の上に「↑ / ↓ / →」のカーソル移動ボタン
+// （mobile caret keys）を表示している。このボタンでキャレット（文字入力位置）を動かしたとき、
+// 物理キーボードの矢印キーと同じ位置に移動すること（キャレット契約）を検証する。
+// 実装は client/utils/touchCaret.ts。テキストエリアと同じスタイルを複製した非表示の
+// 「ミラー要素」（`data-web-shell-caret-mirror`）に文字列を流し込み、ソフトラップ（自動折り返し）
+// 後の「見た目上の行」の開始位置を計測して上下移動先を計算する。
+// 多くのテストは「矢印キーを押した結果（native）」と「タッチボタンを押した結果（touch）」を比べる。
+// 注意: 物理キーとタッチでは列の扱いが異なる。ネイティブはピクセル x 座標を保とうとし、
+// タッチ実装は書記素（grapheme、見た目上の 1 文字）単位の列番号を保つ。
+
+// 【補足】テスト対象の入力欄。CodeMirror ではなく素の <textarea> 版のコンポーザーを使う。
 const TEXTAREA = 'textarea[data-web-shell-composer-editor]';
+// 【補足】矢印キー名 → 対応するタッチ用カーソルボタンのセレクター。
+// `Record<string, string>` は Java の Map<String, String> に相当するオブジェクト型。
 const keySelectors: Record<string, string> = {
   ArrowDown: '[data-web-shell-mobile-caret-down]',
   ArrowRight: '[data-web-shell-mobile-caret-right]',
   ArrowUp: '[data-web-shell-mobile-caret-up]',
 };
 
+// 【補足】パラメータ化テストの 1 ケース。
+// - text: 入力欄に入れる文字列、caret: 開始キャレット位置（文字オフセット）
+// - keys: 順に押すキー、width: ビューポート幅（折り返し位置を変えたいとき）
+// - expected: タッチ操作後の各キャレット位置。省略時は「ネイティブの矢印キーと同じ」を期待する。
 interface CaretCase {
   name: string;
   text: string;
@@ -27,6 +45,12 @@ interface CaretCase {
   expected?: number[];
 }
 
+// 【補足】各ケースの意図:
+// 1. 短い行で列が詰められた（clamp された）後に → を押すと、上下移動の目標列（vertical anchor）がリセットされる。
+// 2. → で進めた後の上下移動は、→ 後の列を基準にする。
+// 3. 次の論理行（改行で区切られた行）が折り返している場合、その最初の折り返し境界が移動先候補になる。
+// 4. 折り返された短い行を経由して ↓↓ と移動しても、元の列を覚えている。
+// 5. 折り返された短い行へ ↓ した後、↑ で元の位置に戻れる。
 const cases: CaretCase[] = [
   {
     name: 'right clears the vertical anchor after a short-line clamp',
@@ -41,6 +65,8 @@ const cases: CaretCase[] = [
     keys: ['ArrowDown', 'ArrowRight', 'ArrowDown'],
     // Touch restarts from the post-Right caret; native Chromium may retain
     // its earlier vertical goal. Before the fix touch regressed to offset 14.
+    // タッチは → 後のキャレット位置から計算し直す。ネイティブの Chromium は以前の上下移動の
+    // 目標位置を保持することがある（そのため期待値を明示している）。修正前のタッチは 14 に戻ってしまっていた。
     expected: [8, 9, 16],
   },
   {
@@ -57,6 +83,8 @@ const cases: CaretCase[] = [
     width: 346,
     // Preserve the grapheme column from the short wrapped line (43+25).
     // Native pixel-x positioning may select 67; neither choice lands at 93.
+    // 折り返された短い行から、書記素単位の列（43+25）を保持する。
+    // ネイティブのピクセル x 座標による位置決めでは 67 になることもあるが、どちらも 93 にはならない。
     expected: [43, 68],
   },
   {
@@ -68,6 +96,8 @@ const cases: CaretCase[] = [
   },
 ];
 
+// 【補足】各ケースについて、同じ操作を物理キー（native）とタッチボタン（touch）で行い、
+// タッチの結果が expected（無ければネイティブの結果）と一致することを検証する。
 for (const caretCase of cases) {
   test(`@smoke touch caret: ${caretCase.name}`, async ({ page }, testInfo) => {
     if (caretCase.width) {
@@ -75,6 +105,8 @@ for (const caretCase of cases) {
     }
     await openLayoutComposer(page, testInfo.project.use.baseURL);
     // Isolate navigation state from native pixel-x versus grapheme columns.
+    // ネイティブのピクセル x 座標と書記素の列番号の違いの影響を排除し、ナビゲーション状態だけを比較する。
+    // 【補足】等幅フォントにすれば「x 座標が同じ」＝「列番号が同じ」になるため、比較が公平になる。
     await page.addStyleTag({
       content: `${TEXTAREA} { font-family: monospace !important; }`,
     });
@@ -88,6 +120,12 @@ for (const caretCase of cases) {
   });
 }
 
+// 【補足】1 ケース分の操作を実行し、各キー操作後のキャレット位置の配列を返す。
+// 1. 入力欄に text を入れ、setSelectionRange で開始位置にキャレットを置く。
+//    'select' イベントを発火するのは、アプリ側がキャレット移動を検知して内部状態
+//    （上下移動の目標列など）を更新するため【推測】。
+// 2. touch=true ならタッチボタンを tap()、false なら press() で物理キーを送る。
+// 3. 最後に文字列自体が変わっていないこと（カーソル移動ボタンが文字を挿入していない）を確認する。
 async function exercise(
   page: Page,
   caretCase: CaretCase,
@@ -114,6 +152,8 @@ async function exercise(
   return positions;
 }
 
+// 【補足】現在のキャレット位置（選択範囲の開始オフセット selectionStart）を返す。
+// `ReturnType<Page['locator']>` は「page.locator() の戻り値の型」＝ Locator 型を型演算で取り出したもの。
 async function caretAtStart(
   textarea: ReturnType<Page['locator']>,
 ): Promise<number> {
@@ -122,6 +162,8 @@ async function caretAtStart(
   );
 }
 
+// 【補足】入力欄を画面左上に固定し、余白・枠線なし、フォント・行の高さ・幅を固定値にする。
+// 折り返し位置を決定的にして、期待値（オフセット）を数値で書けるようにするための準備。
 async function setTouchLayoutStyle(
   textarea: ReturnType<Page['locator']>,
   overrides: { width?: string; textIndent?: string } = {},
@@ -141,6 +183,8 @@ async function setTouchLayoutStyle(
   }, overrides);
 }
 
+// 【補足】選択範囲（start〜end）と選択方向を設定する。direction が 'backward' の場合、
+// 「動く側の端（active end）」は start 側になる。
 async function setTouchSelection(
   textarea: ReturnType<Page['locator']>,
   start: number,
@@ -157,6 +201,8 @@ async function setTouchSelection(
   );
 }
 
+// 【補足】後ろ向き選択（右から左へドラッグした選択）中に ↓ を押すと、選択の動く端
+// （ここでは 8）を基準に移動すること。ネイティブとタッチのどちらも 15 になることを確認する。
 test('@smoke touch caret uses the active end of a backward selection', async ({
   page,
 }, testInfo) => {
@@ -173,6 +219,9 @@ test('@smoke touch caret uses the active end of a backward selection', async ({
   });
 });
 
+// 【補足】入力欄の幅が小数（99.6px / 99.8px）でも、ミラー要素の幅が入力欄の幅と 1/16px 未満の差で
+// 一致し、ミラーが 1 個だけ（幅が変わったら古いミラーを捨てて作り直す）であることを検証する。
+// 幅を整数に丸めると折り返し位置がずれ、移動先が狂うため。
 test('@smoke touch caret accounts for fractional layout widths', async ({
   page,
 }, testInfo) => {
@@ -207,6 +256,9 @@ test('@smoke touch caret accounts for fractional layout widths', async ({
   expect(Math.abs(second.mirror! - second.source)).toBeLessThan(1 / 16);
 });
 
+// 【補足】CSS transform: scale(0.95) で見た目だけ縮小されていても、折り返し計算には
+// レイアウト上の幅（transform 前）を使うこと。getBoundingClientRect() は transform 後の
+// 大きさを返すので、それを使うと誤る。見た目上の行の開始位置が [0, 10, 20] で、↓ で 10 に移動する。
 test('@smoke touch caret separates layout width from painted transforms', async ({
   page,
 }, testInfo) => {
@@ -225,6 +277,9 @@ test('@smoke touch caret separates layout width from painted transforms', async 
   expect(await caretAtStart(textarea)).toBe(10);
 });
 
+// 【補足】text-indent（1 行目の字下げ）をミラーにも複製すること。字下げ 30px があると
+// 見た目上の行の開始位置が [0, 7, 17] になる。ネイティブは字下げ分ずれたピクセル x を保つため
+// タッチ（列 3 を保ち 10 へ移動）より先へ進む。字下げを 0 に戻すとネイティブも 13 になる。
 test('@smoke touch caret copies inherited text indentation', async ({
   page,
 }, testInfo) => {
@@ -240,6 +295,7 @@ test('@smoke touch caret copies inherited text indentation', async ({
   await expect(page.locator('[data-web-shell-caret-mirror]')).toHaveCount(1);
   expect(await visualStarts(textarea)).toEqual([0, 7, 17]);
   // Native keeps the indented pixel-x goal; touch keeps grapheme column 3.
+  // ネイティブは字下げを含むピクセル x の目標を保ち、タッチは書記素の列 3 を保つ。
   const native = await caretAtStart(textarea);
   expect(touch).toBe(10);
   expect(native).toBeGreaterThan(touch);
@@ -254,6 +310,9 @@ test('@smoke touch caret copies inherited text indentation', async ({
   expect(await caretAtStart(textarea)).toBe(13);
 });
 
+// 【補足】空行が連続するテキストで、キャレットを表示範囲内にスクロールさせる処理
+// （touchCaret.ts の revealCaret()）が、ネイティブのスクロール量と 1px 以内で一致することを検証する。
+// 比較用に、アプリとは無関係な素の <textarea> をページに追加してネイティブ挙動の基準にする。
 test('@smoke touch caret reveal uses the target among consecutive empty lines', async ({
   page,
 }, testInfo) => {
@@ -263,6 +322,7 @@ test('@smoke touch caret reveal uses the target among consecutive empty lines', 
     control.dataset.emptyLineCaretControl = 'true';
     control.value = 'aa\n\nbb\n\n\ncc\n';
     // Preserve native textarea padding and border geometry.
+    // ネイティブの textarea の padding と border の形状をそのまま残す（上書きしない）。
     control.style.cssText =
       'position:fixed;left:220px;top:0;width:100px;height:60px;font:16px/20px monospace;';
     document.body.appendChild(control);
@@ -280,6 +340,10 @@ test('@smoke touch caret reveal uses the target among consecutive empty lines', 
     clientHeight: el.clientHeight,
     scrollHeight: el.scrollHeight,
   }));
+  // 【補足】ページ内でアプリのモジュール touchCaret.ts を動的 import して関数を直接呼ぶ。
+  // Vite 開発サーバーが配信したモジュールの URL を、Resource Timing API（読み込み済みリソース一覧）から
+  // hooks/useComposerCore.ts の URL として探し、そこからの相対パス '../utils/touchCaret.ts' で解決する。
+  // こうするとアプリが使っているのと同じモジュールを呼べる。
   const direct = await control.evaluate(async (el) => {
     const entry = performance
       .getEntriesByType('resource')
@@ -298,6 +362,9 @@ test('@smoke touch caret reveal uses the target among consecutive empty lines', 
   expect(native.caret).toBe(8);
   expect(native.scrollHeight).toBeGreaterThan(native.clientHeight);
   // Native character rects can report a fractional line position.
+  // ネイティブの文字矩形は行の位置を小数で返すことがある（そのため 1px の誤差を許容する）。
+  // 【補足】後半は、すでに表示範囲内にあるキャレットを ↑ で動かしたとき、スクロール量が
+  // 負の値にならず 0 のままであることを確認している。
   expect(Math.abs(direct.scroll - native.scroll)).toBeLessThanOrEqual(1);
 
   const negative = await control.evaluate((el) => {
@@ -314,6 +381,10 @@ test('@smoke touch caret reveal uses the target among consecutive empty lines', 
   await control.evaluate((el) => el.remove());
 });
 
+// 【補足】高さの上限（max-height 60px）があるスクロール領域内で、空行にあるキャレットへ
+// ↓ ボタンで移動したとき、その行が見える位置までスクロールされることを検証する。
+// ミラー要素上で Range を使ってキャレット位置の文字矩形を測り、行の上端〜下端が
+// scrollTop〜scrollTop+clientHeight の範囲に収まっていることを確認する。
 test('@smoke touch caret reveals a blank-line caret inside a capped scrollport', async ({
   page,
 }, testInfo) => {
@@ -374,6 +445,8 @@ test('@smoke touch caret reveals a blank-line caret inside a capped scrollport',
   );
 
   // A logical-line end must keep the previous-line affinity instead.
+  // 論理行の末尾にあるキャレットは、代わりに前の行に属するもの（previous-line affinity）として扱う必要がある。
+  // 【補足】オフセット 14 は「l4」の直後（改行の直前）。次の行の先頭とみなすと余分にスクロールしてしまう。
   const affinityScroll = await textarea.evaluate(async (el) => {
     const entry = performance
       .getEntriesByType('resource')
@@ -392,6 +465,10 @@ test('@smoke touch caret reveals a blank-line caret inside a capped scrollport',
   expect(Math.abs(affinityScroll - 46)).toBeLessThanOrEqual(1);
 });
 
+// 【補足】幅は同じでもフォントサイズが変わったら、ミラーのキャッシュを捨てて折り返しを計算し直すこと。
+// touchCaret.ts はレイアウトの指紋（touchLayoutFingerprint: 幅・スタイル・フォント読み込み状態）で
+// キャッシュを判定する。変更後の結果（cached）が、新しい textarea で一から計算した結果（fresh）と一致し、
+// 変更前（before）とは異なることを確認する。
 test('@smoke touch caret recalculates after font size changes at fixed width', async ({
   page,
 }, testInfo) => {
@@ -436,6 +513,8 @@ test('@smoke touch caret recalculates after font size changes at fixed width', a
   expect(cached).toEqual(fresh);
 });
 
+// 【補足】word-spacing（単語間隔）の変更もキャッシュ無効化の対象になること。
+// 一度計測してキャッシュを作った後に単語間隔を広げ、タッチの ↓ の結果がネイティブと一致するか確認する。
 test('@smoke touch caret recalculates word spacing under cached layout', async ({
   page,
 }, testInfo) => {
@@ -468,6 +547,8 @@ test('@smoke touch caret recalculates word spacing under cached layout', async (
   expect(touch).toBe(await caretAtStart(textarea));
 });
 
+// 【補足】box-sizing: content-box で左右に枠線がある場合でも、ミラーの幅計算が正しく
+// （枠線を二重に引いたり漏らしたりせず）、タッチの ↓ がネイティブと一致することを検証する。
 test('@smoke touch caret accounts for horizontal textarea borders', async ({
   page,
 }, testInfo) => {
@@ -493,6 +574,10 @@ test('@smoke touch caret accounts for horizontal textarea borders', async ({
   expect(touch).toBe(await caretAtStart(textarea));
 });
 
+// 【補足】test.extend() で page フィクスチャ（テストに渡される page）を差し替えた専用の test 関数。
+// 通常の設定はスクロールバーを隠す（--hide-scrollbars）ため、それを外した Chromium を自前で起動し、
+// 実際にスクロールバー領域（track）が幅を占有する環境を作る。providePage() でテストに page を渡し、
+// テスト終了後（finally）にブラウザを閉じる。
 const nativeTrackTest = test.extend({
   page: async ({ playwright }, providePage) => {
     const browser = await playwright.chromium.launch({
@@ -513,6 +598,10 @@ test.describe('native scrollbar geometry', () => {
     'content-box does not subtract the native track twice',
     async ({ page }, testInfo) => {
       // A desktop-only scrollbar control, not a mobile overlay-scrollbar claim.
+      // デスクトップ専用のスクロールバーの対照実験であり、モバイルのオーバーレイスクロールバーについての主張ではない。
+      // 【補足】幅 100px・スクロールバー 15px の textarea で、border-box / content-box のどちらでも
+      // ミラー幅が 85px（スクロールバー分を一度だけ引いた値）になり、行の開始位置が [0, 8, 16] で
+      // ネイティブの ↓ と同じく 8 に移動することを確認する（スクロールバー幅を二重に引かない）。
       const scenario = createWebShellDaemonScenario();
       const daemon = await installMockDaemon(page, scenario, {
         baseURL: String(testInfo.project.use.baseURL),
@@ -589,6 +678,7 @@ test.describe('native scrollbar geometry', () => {
   );
 });
 
+// 【補足】上の padding があるとき、キャレット位置へのスクロール量に padding を含めて計算すること。
 test('@smoke touch caret reveal includes the top padding', async ({
   page,
 }, testInfo) => {
@@ -606,10 +696,15 @@ test('@smoke touch caret reveal includes the top padding', async ({
   await page.locator('[data-web-shell-mobile-caret-down]').tap();
   // Reveal the 100px of text after the 20px top padding. The bottom
   // padding need not scroll into view too, so the intended target is 20.
+  // 上 padding 20px の後ろにある 100px 分のテキストを表示させる。下 padding までスクロールで
+  // 見せる必要はないので、目標のスクロール量は 20。
   expect(await textarea.evaluate((el) => el.clientHeight)).toBe(100);
   expect(await textarea.evaluate((el) => el.scrollTop)).toBe(20);
 });
 
+// 【補足】全画面の拡大エディタ（Expand editor）でタッチカーソルを使うとミラーが作られ、
+// 拡大エディタを閉じる（Done）とそのミラーが破棄されること（メモリリーク防止）を検証する。
+// ミラーは下書き全文のコピーを持つため、残り続けるとページの寿命の間メモリを占有してしまう。
 test('@smoke touch caret drops expanded textarea mirrors on close', async ({
   page,
 }, testInfo) => {
@@ -622,6 +717,8 @@ test('@smoke touch caret drops expanded textarea mirrors on close', async ({
   await expanded.evaluate((el) => el.setSelectionRange(3, 3));
   // Expanded textarea takes precedence even while this inline control is
   // covered. Invoke its handler without faking a pointer gesture at the overlay.
+  // このインラインのボタンが（拡大エディタに）覆われている間も、拡大エディタの textarea が優先される。
+  // オーバーレイ上のポインター操作を偽装せず、ボタンのハンドラーを直接呼び出す。
   await page
     .locator('[data-web-shell-mobile-caret-down]')
     .evaluate((el: HTMLButtonElement) => el.click());
@@ -637,6 +734,9 @@ test('@smoke touch caret drops expanded textarea mirrors on close', async ({
   expect(await mirrorCount()).toBe(1);
 });
 
+// 【補足】プログラムから setSelectionRange() でキャレットを末尾に動かしただけではスクロールしない
+// （画面外に残る）ケースでも、タッチの → ボタンはキャレットが見える位置（最下部）までスクロールすること。
+// 前半では比較として、物理キーの → ならブラウザが自動でスクロールすることを確認している。
 test('touch caret right reveals a caret that programmatic selection alone leaves offscreen', async ({
   page,
 }, testInfo) => {
@@ -669,6 +769,7 @@ test('touch caret right reveals a caret that programmatic selection alone leaves
   });
   expect((await read()).scrollTop).toBe(0);
   // The native setter is insufficient here: retain the bounded reveal.
+  // ここではネイティブの setter（setSelectionRange）だけでは不十分なので、範囲を限定した reveal 処理を残す。
   await page.locator('[data-web-shell-mobile-caret-right]').tap();
   const revealed = await read();
   expect(revealed.scrollTop).toBe(
@@ -676,6 +777,10 @@ test('touch caret right reveals a caret that programmatic selection alone leaves
   );
 });
 
+// 【補足】共通準備: モックデーモンを取り付け、コンポーザー単体のハーネス
+// （e2e/composer-layout-harness.html、tags=false で素の textarea 版）を開く。
+// SSE 接続後に replayComplete を送って初期化を終わらせ、CodeMirror（.cm-editor）ではなく
+// textarea が使われていることを確認してから、その Locator を返す。
 async function openLayoutComposer(page: Page, baseURL: unknown) {
   const scenario = createWebShellDaemonScenario();
   const daemon = await installMockDaemon(page, scenario, {
@@ -700,6 +805,8 @@ async function openLayoutComposer(page: Page, baseURL: unknown) {
   return textarea;
 }
 
+// 【補足】touchCaret.ts の visualLineStartsAround() をページ内で直接呼び、キャレット位置 5 の
+// 周辺にある「見た目上の行」の開始オフセットの配列（例: [0, 10, 20]）を返す。
 async function visualStarts(
   textarea: ReturnType<Page['locator']>,
 ): Promise<number[]> {

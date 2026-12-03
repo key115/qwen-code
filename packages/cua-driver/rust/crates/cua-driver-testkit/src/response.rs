@@ -2,6 +2,13 @@
 //!
 //! 正規化したツール応答。どちらの通信方式もこの共通形式で結果を返す。
 
+// 【補足】このファイルの役割: テストで cua-driver のツール（click, get_window_state など）を
+// 呼んだ結果を、通信方式に依存しない 1 つの型 ToolResponse にまとめる。
+// cua-driver は同じツールを「MCP サーバー（JSON-RPC）」と「CLI コマンド」の 2 通りで呼べるので、
+// テストは両方で同じ検証を書きたい。mcp.rs（McpDriver）は from_mcp で、cli.rs（CLI 実行）は
+// new で ToolResponse を作り、テスト本体は text()/structured()/is_error() などだけを見る。
+// serde_json::Value は JSON を表す列挙型（Java でいう Jackson の JsonNode に近い）。
+
 use serde_json::Value;
 
 /// A tool-call result, normalized across the MCP and CLI transports.
@@ -49,6 +56,11 @@ impl ToolResponse {
     /// Build from an MCP JSON-RPC response envelope.
     ///
     /// MCP の JSON-RPC 応答エンベロープから構築する。
+    // 【補足】取り出しの優先順:
+    //   text  = result.content[0].text → error.message → error（文字列の場合）→ 空文字
+    //   is_error = result.isError が true、または error キーが存在する
+    // `raw["a"]["b"]` は存在しないキーでも panic せず Null を返すので、欠けた応答でも安全に辿れる。
+    // ツール実行の失敗は isError、JSON-RPC 自体の失敗（不正メソッドなど）は error で返るため両方を見る。
     pub(crate) fn from_mcp(raw: Value) -> Self {
         let text = raw["result"]["content"][0]["text"]
             .as_str()
@@ -89,6 +101,8 @@ impl ToolResponse {
     /// 古い MCP や直接実行型の MCP は、レンダリング済みツリーをテキストコンテンツに
     /// 含めることが多い。デーモンを経由する応答は短い概要をテキストに
     /// 格納し、ツリーを `structuredContent.tree_markdown` に格納する。
+    // 【補足】tree_markdown が無い・空なら text にフォールバックする。こうしておくと、
+    // 直接実行／デーモン経由のどちらで動かしてもテストは同じ tree_text() で全文を得られる。
     pub fn tree_text(&self) -> &str {
         self.structured
             .get("tree_markdown")
@@ -154,6 +168,10 @@ impl ToolResponse {
     ///
     /// 数値で指定する要素インデックスと対になるスナップショットのハンドル。0.17 の
     /// 契約では、要素を対象にする呼び出しはこの値を `element_index` とともに送信する。
+    // 【補足】snapshot_id が無ければ panic（expect）させる。get_window_state の応答に必須の値であり、
+    // 欠けていればテストを即座に失敗させるのが正しい、という判断。
+    // 典型的な流れ: get_window_state で snapshot_id と要素一覧を得る → click などに
+    // snapshot_id と element_index を渡す（古いスナップショットの番号で誤操作しないための対）。
     pub fn snapshot_id(&self) -> &str {
         self.structured
             .get("snapshot_id")
@@ -162,6 +180,9 @@ impl ToolResponse {
     }
 }
 
+// 【補足】単体テスト: JSON-RPC の error がオブジェクト（{message}）でも単なる文字列でも、
+// is_error が true になりエラーメッセージが text() で取れることを確認する。
+// 実装やバージョンによって error の形が揺れても、テストの失敗理由を読めるようにするため。
 #[cfg(test)]
 mod tests {
     use super::ToolResponse;

@@ -20,6 +20,29 @@
  * / IDE / channel) renders the same transcript identically." TUI uses
  * `terminal.ts`'s ANSI projection; this module is the equivalent for the
  * other surfaces.
+ *
+ * 日本語
+ * PR-D — 描画（render）の契約。
+ *
+ * `DaemonTranscriptBlock`（または単独の `DaemonToolPreview`）を描画可能な文字列に
+ * 射影（変換）するヘルパー群:
+ *
+ * - `daemonBlockToMarkdown` — Web / ドキュメント向けの GFM（GitHub Flavored Markdown）互換 Markdown
+ * - `daemonBlockToHtml` — SSR / Webview 向けのサニタイズ済み HTML
+ * - `daemonBlockToPlainText` — コピー＆ペースト / ログ向けのプレーンテキスト
+ * - `daemonToolPreviewToMarkdown` — 上位の描画関数すべてが使うプレビュー→Markdown 変換
+ *   （利用側も自由に組み合わせられる）
+ *
+ * この描画契約は「どのアダプタ（TUI / Web / IDE / チャネル）でも同じトランスクリプトを
+ * 同じように描画する」ために欠けていた部品である。TUI は `terminal.ts` の ANSI 変換を使い、
+ * このモジュールはそれ以外の表示面向けの同等品にあたる。
+ *
+ * 【補足】このファイルの役割（まとめ）: 会話履歴ブロックを Markdown / HTML / プレーン
+ * テキストに変換する純粋関数を提供する。index.ts から SDK の公開 API として再エクスポートされる。
+ * 全変換で共通して、(1) sanitizeTerminalText() で ANSI エスケープや双方向制御文字（bidi）を除去、
+ * (2) maxFieldLength で長すぎる文字列を切り詰め、(3) 出力形式ごとのエスケープ（Markdown 記号・
+ * HTML 特殊文字）を行い、(4) URL 中の認証情報や危険なスキーム（javascript: 等）を除去する。
+ * LLM やツールの出力は信頼できない入力なので、XSS や秘密情報漏えいを防ぐのが主眼。
  */
 
 import type {
@@ -33,17 +56,29 @@ export interface DaemonRenderOptions {
   /**
    * When true, image / file URLs are stripped of authentication tokens
    * before rendering. Default: false (caller responsibility).
+   *
+   * 日本語
+   * true のとき、画像 / ファイルの URL から認証トークンを除去してから描画する。
+   * 既定値: false（除去は呼び出し側の責任）。
    */
   sanitizeUrls?: boolean;
   /**
    * Locale for date formatting in any embedded timestamps. Default:
    * runtime default.
+   *
+   * 日本語
+   * 埋め込まれたタイムスタンプの日付書式に使うロケール。既定値: 実行環境の既定。
+   * 【補足】このファイル内では現在参照されていない（将来用の予約オプション）【推測】。
    */
   locale?: string;
   /**
    * Max length of any single rendered text field. Strings longer than this
    * are truncated with an ellipsis. Default: 8192. Set to `Infinity` to
    * disable.
+   *
+   * 日本語
+   * 描画する 1 つのテキスト項目の最大長。これより長い文字列は省略記号付きで切り詰める。
+   * 既定値: 8192。`Infinity` を指定すると無効化する。
    */
   maxFieldLength?: number;
 }
@@ -52,6 +87,7 @@ const DEFAULT_MAX_FIELD_LENGTH = 8192;
 
 /* ──────────────────────────────────────────────────────────────────────────
  * Markdown
+ * （Markdown 形式での出力）
  * ──────────────────────────────────────────────────────────────────────── */
 
 /**
@@ -59,6 +95,14 @@ const DEFAULT_MAX_FIELD_LENGTH = 8192;
  *
  * Producers should call this per block and join with `\n\n` between blocks
  * to produce a full transcript document.
+ *
+ * 日本語
+ * トランスクリプトのブロック 1 件を GFM 互換の Markdown として描画する。
+ * 呼び出し側はブロックごとにこれを呼び、ブロック間を `\n\n` で連結すれば
+ * トランスクリプト全体の文書になる。
+ * 【補足】ブロック種別（kind）ごとの出力: user は「**You**」見出し付き、thought は引用、
+ * tool は見出し + プレビュー + 状態（+ 詳細）、shell はコードフェンス、
+ * permission は選択肢リスト、error は GitHub の警告記法（> [!CAUTION]）になる。
  */
 export function daemonBlockToMarkdown(
   block: DaemonTranscriptBlock,
@@ -74,6 +118,8 @@ export function daemonBlockToMarkdown(
     case 'thought':
       // Blockquote each line so multi-line
       // reasoning traces don't escape the `>` indent on newline.
+      // 各行を引用にして、複数行の思考（reasoning）が改行で `>` の引用から
+      // はみ出さないようにする。
       return blockquote(`*thought:* ${text(block.text)}`);
     case 'tool': {
       const header = renderToolHeader(block, opts);
@@ -89,6 +135,15 @@ export function daemonBlockToMarkdown(
       // asymmetry leaked credentials. When `sanitizeUrls: true`,
       // run a URL-credential-stripping pass over the details string so
       // markdown matches the other render paths' safety baseline.
+      //
+      // 日本語
+      // 注意: `block.details` はシリアライズ済みの `rawInput`（ツールへの生の入力）JSON。
+      // `rawInput.url` に認証情報（userinfo 部の Basic 認証 / `#fragment` 内の OAuth /
+      // 署名付き URL のクエリパラメータ）が含まれる場合、プレビュー側は `sanitizeUrl` で
+      // 正しく除去していたが、details の出力は ANSI/bidi しか処理しない `text()` を
+      // 通すだけだった。HTML とプレーンテキストは details を一切出さないので、
+      // Markdown だけが非対称に認証情報を漏らしていた。`sanitizeUrls: true` のときは
+      // details 文字列にも URL 認証情報の除去処理をかけ、他の描画経路と同じ安全水準にそろえる。
       const detailsText = block.details
         ? opts.sanitizeUrls
           ? sanitizeUrlsInText(block.details)
@@ -134,6 +189,7 @@ export function daemonBlockToMarkdown(
   }
 }
 
+// 【補足】ツールブロックの見出し行「### タイトル `toolName` (toolKind)」を作る。
 function renderToolHeader(
   block: Extract<DaemonTranscriptBlock, { kind: 'tool' }>,
   opts: DaemonRenderOptions = {},
@@ -143,6 +199,10 @@ function renderToolHeader(
   // uncapped while every other text field hit the 8192 default).
   // `escapeMarkdownText` / `inlineCode` apply `capLength` internally when
   // `opts` is provided.
+  // `opts` を渡して、ツールのタイトル / 種別にも `maxFieldLength` が効くようにする
+  // （以前は素通りしており、他のテキスト項目は既定の 8192 で切られるのに 20KB の
+  // タイトルだけ切り詰められずに描画されていた）。`escapeMarkdownText` / `inlineCode` は
+  // `opts` を渡すと内部で `capLength` を適用する。
   const parts: string[] = [`### ${escapeMarkdownText(block.title, opts)}`];
   if (block.toolName) parts.push(inlineCode(block.toolName, opts));
   if (block.toolKind)
@@ -154,6 +214,12 @@ function renderToolHeader(
  * Project a `DaemonToolPreview` into markdown. Each kind gets a dedicated
  * shape — diffs become fenced unified-diff blocks, file reads become
  * `path:line-range` lines, etc.
+ *
+ * 日本語
+ * `DaemonToolPreview` を Markdown に変換する。プレビューの種類ごとに専用の形がある —
+ * 差分は unified diff 形式のコードフェンスに、ファイル読み込みは `path:行範囲` の行に、など。
+ * 【補足】プレビュー（preview）は、ツール呼び出しの内容をユーザーに見せるための
+ * 構造化データ（toolPreview.ts で ACP のツール呼び出しから生成される）。
  */
 export function daemonToolPreviewToMarkdown(
   preview: DaemonToolPreview,
@@ -282,7 +348,12 @@ export function daemonToolPreviewToMarkdown(
           ? `_model: ${escapeMarkdownText(preview.model, opts)}_`
           : null,
         preview.thumbnailUrl
-          ? // Always protocol-validate image
+          ? // 【補足】下の英語コメントの訳: sanitizeUrls の指定に関係なく、画像 URL は
+            // 常にプロトコルを検証する。`<img src>` に `javascript:` / `vbscript:` が
+            // 入る正当な理由は無く、多くの Markdown レンダラーは
+            // `![image](javascript:...)` を攻撃者が制御する `<img src>` に変換してしまう。
+            // `sanitizeUrls: true` の場合はさらにクエリのトークンと Basic 認証も除去する。
+            // Always protocol-validate image
             // URLs regardless of `sanitizeUrls` opt-in. `javascript:` /
             // `vbscript:` in `<img src>` is never legitimate; the markdown
             // pipeline will convert `![image](javascript:...)` into an
@@ -336,6 +407,10 @@ export function daemonToolPreviewToMarkdown(
  * Prefix every line of `raw` with `> ` so a markdown blockquote stays
  * intact across newlines. The naive `> ${text}` form only quotes the
  * first line; subsequent lines render as bare markdown.
+ *
+ * 日本語
+ * `raw` の各行の先頭に `> ` を付け、改行をまたいでも Markdown の引用が崩れないようにする。
+ * 単純な `> ${text}` では最初の行しか引用にならず、2 行目以降は素の Markdown として描画される。
  */
 function blockquote(raw: string): string {
   return raw
@@ -344,6 +419,9 @@ function blockquote(raw: string): string {
     .join('\n');
 }
 
+// 【補足】コードフェンス（```）で囲む。本文中に連続するバッククォートがあると
+// フェンスが途中で閉じてしまうため、本文中の最長連続数 + 1 個（最低 3 個）の
+// バッククォートをフェンスとして使う（CommonMark の仕様に沿った回避策）。
 function markdownFence(language: string, raw: string): string {
   const maxRun = Math.max(
     2,
@@ -353,6 +431,8 @@ function markdownFence(language: string, raw: string): string {
   return [`${fence}${language}`, raw, fence].join('\n');
 }
 
+// 【補足】ask_user_question（ユーザーへの質問ツール）の質問 1 件を
+// 「見出し + 質問文 + 選択肢の箇条書き」の Markdown にする。
 function renderQuestion(
   question: DaemonTranscriptQuestion,
   opts: DaemonRenderOptions,
@@ -375,11 +455,16 @@ function renderQuestion(
 
 /* ──────────────────────────────────────────────────────────────────────────
  * Plain text
+ * （プレーンテキスト出力）
  * ──────────────────────────────────────────────────────────────────────── */
 
 /**
  * Render a transcript block as plain text (no markdown formatting, no
  * ANSI). Use for copy-paste, log lines, accessibility-friendly output.
+ *
+ * 日本語
+ * トランスクリプトのブロックをプレーンテキスト（Markdown 書式も ANSI も無し）で描画する。
+ * コピー＆ペースト、ログ行、アクセシビリティに配慮した出力に使う。
  */
 export function daemonBlockToPlainText(
   block: DaemonTranscriptBlock,
@@ -390,6 +475,10 @@ export function daemonBlockToPlainText(
   // and HTML (via defaultEscapeHtml). Without this, terminal escapes and
   // bidi overrides survived into plaintext output — contradicting the
   // "for copy-paste / logs" JSDoc intent.
+  // プレーンテキストでも ANSI / bidi 制御文字を除去し、Markdown（`text()` 経由で
+  // sanitizeTerminalText を呼ぶ）や HTML（defaultEscapeHtml 経由）とそろえる。
+  // これが無いと端末エスケープや bidi の上書き文字がプレーンテキスト出力に残り、
+  // 「コピー＆ペースト / ログ向け」という JSDoc の意図に反していた。
   const cap = capLength(opts);
   const clean = (raw: string) => cap(sanitizeTerminalText(raw));
   switch (block.kind) {
@@ -402,6 +491,8 @@ export function daemonBlockToPlainText(
     case 'tool': {
       // Cap header fields. Markdown + HTML
       // paths cap; plainText path previously rendered uncapped titles.
+      // 見出しの各項目を切り詰める。Markdown と HTML の経路は切り詰めていたが、
+      // プレーンテキスト経路は以前タイトルを無制限に描画していた。
       const header = [
         clean(block.title),
         block.toolName ? `[${clean(block.toolName)}]` : null,
@@ -414,6 +505,11 @@ export function daemonBlockToPlainText(
       // (web_fetch URL, image_generation thumbnailUrl). The HTML path at
       // line 509 already did this; plainText was missed in the prior
       // Fix:
+      // `opts` を渡して、`sanitizeUrls` と `maxFieldLength` がプレビューの URL 項目
+      // （web_fetch の URL、image_generation の thumbnailUrl）にも届くようにする。
+      // HTML 経路では既にそうしていたが、前回の修正でプレーンテキストが漏れていた。
+      // 【注意: 実装との差異】英語コメント中の「line 509」は古い行番号で、
+      // 現在の HTML 経路は daemonBlockToHtml() 内の 'tool' ケースにある。
       const preview = daemonToolPreviewToPlainText(block.preview, opts);
       const status = `status: ${clean(block.status)}`;
       return [header, preview, status].filter(Boolean).join('\n');
@@ -422,6 +518,7 @@ export function daemonBlockToPlainText(
       return `[shell ${block.stream ?? 'stdout'}]\n${clean(block.text)}`;
     case 'permission': {
       // Cap permission fields for parity.
+      // 他と同様に、権限確認ブロックの各項目も切り詰める。
       const optionList = block.options
         .map(
           (opt) =>
@@ -446,6 +543,8 @@ export function daemonBlockToPlainText(
   }
 }
 
+// 【補足】プレビューをプレーンテキストに変換する（非公開）。daemonBlockToPlainText() と、
+// HTML 経路の daemonBlockToHtml()（<pre> 内に入れる前に HTML エスケープする）から使われる。
 function daemonToolPreviewToPlainText(
   preview: DaemonToolPreview,
   opts: DaemonRenderOptions = {},
@@ -460,6 +559,15 @@ function daemonToolPreviewToPlainText(
   // parity with markdown's `text()` wrapper. Previously plaintext /
   // HTML preview content was uncapped while every other field hit the
   // 8192 default.
+  //
+  // 日本語
+  // `sanitizeUrls` を内部まで引き回す。HTML 経路はこのヘルパーでツールのプレビューを
+  // `<pre>` ブロック内に描画するが、以前このヘルパーは opts を受け取らなかった。
+  // そのため呼び出し側が URL の認証トークンを除去するよう `sanitizeUrls: true` を
+  // 指定しても、HTML 経路ではトークンが DOM に漏れていた（Markdown 経路は既に安全だった）。
+  //
+  // Markdown の `text()` ラッパーとそろえて `maxFieldLength` も適用する。以前は
+  // プレーンテキスト / HTML のプレビュー内容が無制限で、他の項目だけ既定の 8192 で切られていた。
   const url = (u: string) => (opts.sanitizeUrls ? sanitizeUrl(u) : u);
   const cap = (raw: string) => capLength(opts)(sanitizeTerminalText(raw));
   switch (preview.kind) {
@@ -524,9 +632,14 @@ function daemonToolPreviewToPlainText(
       // payloads, so capping here would truncate valid images into broken
       // ones, and it would have to run on the validator's output anyway to
       // change the protocol verdict.
+      // `cap` ではなく `sanitizeTerminalText` で包む理由: プロトコル検証は意図的に
+      // 任意長の `data:image/*` を許可しているため、ここで切り詰めると正しい画像が
+      // 壊れた画像になってしまう。また、切り詰めでプロトコル判定を変えたいなら
+      // 検証後の出力に対して行う必要があり、意味が無い。
       const thumb = preview.thumbnailUrl
         ? // Image URLs also get protocol validation even when sanitizeUrls
           // is false (XSS defense for img-src contexts).
+          // sanitizeUrls が false でも画像 URL はプロトコル検証する（img-src での XSS 対策）。
           ` [${sanitizeTerminalText(
             opts.sanitizeUrls
               ? sanitizeUrl(preview.thumbnailUrl)
@@ -551,6 +664,7 @@ function daemonToolPreviewToPlainText(
 
 /* ──────────────────────────────────────────────────────────────────────────
  * HTML (with conservative sanitization)
+ * （保守的なサニタイズ付き HTML 出力）
  * ──────────────────────────────────────────────────────────────────────── */
 
 export interface DaemonHtmlRenderOptions extends DaemonRenderOptions {
@@ -559,6 +673,12 @@ export interface DaemonHtmlRenderOptions extends DaemonRenderOptions {
    * `'`, `"` and rejects `javascript:` URLs. Consumers wanting markdown→
    * HTML should pre-render via `daemonBlockToMarkdown` and pass a real
    * markdown→HTML pipeline (e.g., markdown-it + DOMPurify).
+   *
+   * 日本語
+   * 独自の HTML サニタイザー。省略時の既定は `<`, `>`, `&`, `'`, `"` をエスケープし、
+   * `javascript:` URL を拒否する。Markdown→HTML 変換をしたい利用者は、
+   * `daemonBlockToMarkdown` で先に Markdown 化し、本物の Markdown→HTML パイプライン
+   * （例: markdown-it + DOMPurify）に通すこと。
    */
   sanitizer?: (raw: string) => string;
 }
@@ -572,6 +692,17 @@ export interface DaemonHtmlRenderOptions extends DaemonRenderOptions {
  * Renderers that want richer HTML (collapsible code blocks, syntax
  * highlighting, image rendering) should layer those on top — this is the
  * safe baseline shared across SSR / webview / dashboard surfaces.
+ *
+ * 日本語
+ * トランスクリプトのブロックを保守的にエスケープした HTML として描画する。既定の実装は
+ * Markdown を解釈しない — 特殊文字をエスケープし、意味のあるタグで内容を包むだけ。
+ * Markdown→HTML がほしい場合は `daemonBlockToMarkdown` + 好みの Markdown パイプラインを使う。
+ *
+ * よりリッチな HTML（折りたたみ可能なコードブロック、シンタックスハイライト、画像表示）を
+ * 求めるレンダラーは、この上に重ねて実装すること — これは SSR / Webview / ダッシュボードで
+ * 共有する安全な基準線である。
+ * 【補足】ツールのプレビューは HTML タグを組み立てず、プレーンテキスト化したものを
+ * エスケープして <pre> に入れる（最も安全な方法）。class 名は利用側の CSS で装飾する想定。
  */
 export function daemonBlockToHtml(
   block: DaemonTranscriptBlock,
@@ -600,6 +731,8 @@ export function daemonBlockToHtml(
       // Apply `cap()` for parity with every
       // other block kind in this function. The tool block's `cap(title)`
       // was added in the prior round; permission was overlooked.
+      // この関数内の他のブロック種別とそろえて `cap()` を適用する。ツールブロックの
+      // `cap(title)` は前回追加されたが、permission は見落とされていた。
       const optionList = block.options
         .map(
           (opt) =>
@@ -626,8 +759,12 @@ export function daemonBlockToHtml(
 
 /* ──────────────────────────────────────────────────────────────────────────
  * Internal utilities
+ * （内部ユーティリティ）
  * ──────────────────────────────────────────────────────────────────────── */
 
+// 【補足】maxFieldLength に基づく「切り詰め関数」を返す高階関数。
+// 上限が無効（Infinity / 0 以下 / NaN）なら何もしない関数を返す。
+// 切り詰めた場合は末尾に「… [truncated]」を付けて省略を明示する。
 function capLength(opts: DaemonRenderOptions): (s: string) => string {
   const max = opts.maxFieldLength ?? DEFAULT_MAX_FIELD_LENGTH;
   if (!Number.isFinite(max) || max <= 0) return (s) => s;
@@ -646,9 +783,18 @@ function escapeMarkdownText(
   // escapes via `defaultEscapeHtml`; this brings the markdown path to
   // the same safety baseline. Pure-markdown consumers see `\<` which
   // renders as `<` — no visual change.
+  // `<` もエスケープ対象に含める。Markdown 出力を markdown-it（`html: true`）などの
+  // HTML ベースのレンダラーに通す利用者のところで、生の `<script>` や `<img onerror>` などが
+  // DOM まで生き残らないようにするため。HTML 描画経路は既に `defaultEscapeHtml` で
+  // エスケープしており、これで Markdown 経路も同じ安全水準になる。純粋な Markdown の
+  // 利用者には `\<` が `<` として表示されるので、見た目は変わらない。
+  // 【補足】正規表現は Markdown の記号（\ ` * _ { } [ ] ( ) # + ! > < -）の前に \ を付ける。
   return capped.replace(/([\\`*_{}[\]()#+!><-])/g, '\\$1');
 }
 
+// 【補足】インラインコード（`...`）にする。値の中にバッククォートがあっても壊れない
+// よう、値中の最長連続数 + 1 個のバッククォートで囲む。値の先頭・末尾がバッククォートや
+// 空白の場合は、CommonMark の規則に合わせて前後に空白を 1 つずつ入れる。
 function inlineCode(raw: string, opts: DaemonRenderOptions = {}): string {
   const value = capLength(opts)(sanitizeTerminalText(raw));
   const maxRun = Math.max(
@@ -666,10 +812,13 @@ function inlineCode(raw: string, opts: DaemonRenderOptions = {}): string {
   return `${delimiter}${padded}${delimiter}`;
 }
 
+// 【補足】表のセル用。Markdown エスケープに加え、列区切りの `|` もエスケープする。
 function escapeTableCell(raw: string, opts: DaemonRenderOptions = {}): string {
   return escapeMarkdownText(raw, opts).replace(/\|/g, '\\|');
 }
 
+// 【補足】コードフェンスの言語名に使える安全な文字（英数字と _ + . -）だけを残す。
+// 言語名に改行やバッククォートが入るとフェンスが壊れ、Markdown を注入されるため。
 function escapeFenceLanguage(raw: string): string {
   return sanitizeTerminalText(raw).replace(/[^A-Za-z0-9_+.-]/g, '');
 }
@@ -677,6 +826,8 @@ function escapeFenceLanguage(raw: string): string {
 function defaultEscapeHtml(raw: string): string {
   // Strip any ANSI / control chars first (defense against agents emitting
   // terminal escapes into HTML); then HTML-escape special characters.
+  // まず ANSI / 制御文字を除去し（エージェントが端末エスケープを HTML に出すことへの対策）、
+  // 次に HTML の特殊文字をエスケープする。
   const sanitized = sanitizeTerminalText(raw);
   return sanitized
     .replace(/&/g, '&amp;')
@@ -689,6 +840,16 @@ function defaultEscapeHtml(raw: string): string {
 /**
  * Strip auth query params commonly used in image / CDN URLs and reject
  * non-web protocols. Best-effort — opts-in via `sanitizeUrls`.
+ *
+ * 日本語
+ * 画像 / CDN の URL でよく使われる認証用クエリパラメータを除去し、Web 以外の
+ * プロトコルを拒否する。ベストエフォート（完璧ではない）— `sanitizeUrls` で有効化する。
+ * 【補足】処理の流れ:
+ *   1. URL として解析できなければ '#'（無害なリンク先）を返す。
+ *   2. http / https / mailto 以外のプロトコルなら '#' を返す。
+ *   3. userinfo（user:pass@）を消す。
+ *   4. 認証系に見えるクエリパラメータ（token, key, X-Amz-*, Azure SAS 等）を消す。
+ *   5. フラグメント（#...）を消す。
  */
 function sanitizeUrl(url: string): string {
   try {
@@ -706,6 +867,10 @@ function sanitizeUrl(url: string): string {
     // previously passed through with `userinfo` intact, leaking secrets
     // into rendered markdown / HTML / plaintext output. Sanitization
     // must cover both query-param tokens AND the userinfo component.
+    // HTTP Basic 認証の資格情報を消す。`https://admin:sk-abc123@api.example.com/v1/models`
+    // のような URL は以前 userinfo 部分がそのまま残り、描画された Markdown / HTML /
+    // プレーンテキストに秘密情報が漏れていた。サニタイズはクエリのトークンと userinfo の
+    // 両方を対象にしなければならない。
     u.username = '';
     u.password = '';
     // Widen regex to catch additional cloud
@@ -717,6 +882,15 @@ function sanitizeUrl(url: string): string {
     // `Expires` is included because in signed-URL contexts it pairs with
     // the credential; non-signed URLs typically don't include it as a
     // top-level query param so the false-positive risk is bounded.
+    //
+    // 日本語
+    // 正規表現の対象を広げ、クラウド各社の資格情報 / 署名付き URL のパラメータも捕捉する:
+    //   - AWS S3 の署名付き URL: `AWSAccessKeyId`（大文字小文字を無視して `aws` 始まり）、
+    //     `X-Amz-*`（既に対象）
+    //   - GCP の署名付き URL: `GoogleAccessId`、`Signature`（既に対象）、`Expires`
+    //   - Azure SAS: 短いコード `sv`/`se`/`sr`/`sp`/`st`/`spr`/`sip`/`ss`/`srt`/`sig`
+    // `Expires` を含めるのは、署名付き URL では資格情報と対になるため。署名付きでない URL が
+    // トップレベルのクエリに `Expires` を持つことは通常無いので、誤検知のリスクは限定的。
     const AZURE_SAS_KEYS = new Set([
       'sv',
       'se',
@@ -754,6 +928,13 @@ function sanitizeUrl(url: string): string {
     // even when the query path was scrubbed. The fragment is for
     // client-side state only; for rendered output, dropping it is safe
     // and removes the leak surface entirely.
+    //
+    // 日本語
+    // URL のフラグメントを消す。OAuth 2.0 のインプリシットグラントフローは `access_token` を
+    // 直接 `#fragment` に入れる（例: `https://app/#access_token=gho_xxx&token_type=bearer`）。
+    // Azure SAS の一部の変種も同様にフラグメントを使う。以前のシリアライズは `u.hash` を
+    // 残していたので、クエリ側を消しても資格情報が漏れていた。フラグメントはクライアント側の
+    // 状態専用なので、描画出力では捨てても安全で、漏えい経路を丸ごと無くせる。
     u.hash = '';
     return u.toString();
   } catch {
@@ -771,6 +952,15 @@ function sanitizeUrl(url: string): string {
  * userinfo / `#fragment` / signed-URL query params, the preview path
  * sanitizes correctly but the details dump in markdown leaked through.
  * Apply this helper when `sanitizeUrls: true`.
+ *
+ * 日本語
+ * 自由形式の文字列（例: `block.details` として公開されるシリアライズ済み `rawInput` の JSON）に
+ * 埋め込まれた `http://` / `https://` の URL すべてに `sanitizeUrl` をかける。対象は URL の形を
+ * した部分文字列だけで、URL 以外のテキストはそのまま通す。
+ *
+ * `rawInput.url` が userinfo / `#fragment` / 署名付き URL のクエリパラメータに資格情報を
+ * 持つ場合、プレビュー経路は正しくサニタイズしていたが、Markdown の details 出力からは
+ * 漏れていた。`sanitizeUrls: true` のときにこのヘルパーを適用する。
  */
 function sanitizeUrlsInText(text: string): string {
   return text.replace(/https?:\/\/[^\s"'<>\\]+/gi, (url) => sanitizeUrl(url));
@@ -789,6 +979,18 @@ function sanitizeUrlsInText(text: string): string {
  * Added because `sanitizeUrls` is opt-in and
  * defaults to false, but image-URL XSS exposure has no legitimate
  * use-case that would justify opt-in. Always run for image renderings.
+ *
+ * 日本語
+ * 呼び出し側が完全なサニタイズを有効にしていなくても XSS 対策が必要な URL 向けの、
+ * プロトコルだけの検証。`<img src>` / `![image]()` の文脈で `javascript:` / `vbscript:` の
+ * URL が正当なことは決して無いので、`sanitizeUrls` に関係なく最初に拒否する。`data:` URI は
+ * 画像のメディアタイプを持つ場合に限り許可する — 最近のブラウザは
+ * `<img src="data:text/html,...">` を実行しないが、許可リストを `data:image/*` に絞ることで、
+ * マージ後の監査で指摘された多層防御（defense-in-depth）の穴をふさぐ。
+ *
+ * 追加理由: `sanitizeUrls` はオプトインで既定は false だが、画像 URL 経由の XSS 露出には
+ * オプトインを正当化するような正当な用途が無い。画像の描画では常に実行する。
+ * 【補足】戻り値は安全なら元の URL、そうでなければ '#'。
  */
 function ensureSafeImageUrl(url: string): string {
   try {
@@ -803,6 +1005,10 @@ function ensureSafeImageUrl(url: string): string {
       // `data:text/html,<script>` which (while not directly executed by
       // browsers as `<img>` content) shouldn't be normalized as a valid
       // image source.
+      // `<img>` の文脈で受け入れてよいのは `data:image/<subtype>[;base64],<payload>` だけ。
+      // 他の MIME タイプは `data:text/html,<script>` のような攻撃の糸口になる
+      // （ブラウザが `<img>` の中身として直接実行はしないとしても）ので、
+      // 正当な画像ソースとして扱うべきではない。
       const mediaType =
         parsed.pathname.split(',')[0]?.split(';')[0]?.toLowerCase() ?? '';
       if (mediaType.startsWith('image/')) {

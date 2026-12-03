@@ -14,6 +14,20 @@ import { PluginComponentsDisplay } from './PluginComponentsDisplay.js';
 import { UnifiedInstalledCell } from './UnifiedInstalledCell.js';
 import type { InstalledPluginsController } from './useInstalledPluginsController.js';
 
+// 【補足】このファイルの役割: インストール済みタブの「見た目」だけを担当する View コンポーネント。
+// 状態やキー操作はすべて useInstalledPluginsController.ts（controller）が持ち、ここは viewMode に応じて
+// 画面を切り替えて描画するだけ（呼び出し元: ManagePlugins.tsx）。
+// viewMode ごとの画面:
+//   - 'confirm-uninstall'       … アンインストールの y/n 確認
+//   - 'confirm-data-cleanup'    … プラグインが保存したデータ（API キー等）も消すかの y/n 確認
+//   - 'plugin-details'          … プラグイン詳細（操作可能な行 + PluginComponentsDisplay）
+//   - 'failed-plugin-details'   … 読み込み失敗したプラグインのエラー詳細（最大 5 件）
+//   - 'mcp-detail'              … プラグイン提供の MCP サーバーの状態
+//   - 'pending-plugin-details'  … インストール済みだが未読み込み（/plugins reload 待ち）
+//   - それ以外（一覧）          … 検索欄・スコープ別見出し付きの一覧・スクロール表示
+
+// 【補足】詳細画面の 1 行（ラベル + 値）。選択中の行は「❯」とフォーカス色、操作行（isAction）は
+// 選択時に強調し、危険な操作（アンインストール）は赤色、無効（disabled）な行は灰色にする。
 interface DetailRowProps {
   label: string;
   value: string;
@@ -347,9 +361,17 @@ export function InstalledPluginsView({
 
   // --- List View ---
   // --- 一覧表示 ---
+  // 【補足】下の JSX の構成（JSX 内のコメントの訳）:
+  //   Search bar = 検索欄（検索中は入力枠、検索語確定後は「Filter: ... (n results)」）
+  //   Item list = 項目の一覧（visibleItems はページングで切り出した表示中の範囲だけ）
+  //   Scroll-up / Scroll-down indicator = 上/下にまだ項目があることを示す印
+  //   Status message = 操作結果などの状態メッセージ
+  //   Position indicator = 現在位置（例: 3/12）
+  // スコープ見出し（Project / User など）は検索中は出さない。scopeGroupBoundaries は
+  // 「グループが始まる行の位置 → 見出し文字列」の Map。
   return (
     <Box flexDirection="column">
-      {/* Search bar（検索欄） */}
+      {/* Search bar */}
       <Box marginBottom={1}>
         {isSearching ? (
           <InputFrame active>
@@ -367,13 +389,13 @@ export function InstalledPluginsView({
         ) : null}
       </Box>
 
-      {/* Item list（項目の一覧） */}
+      {/* Item list */}
       <Box flexDirection="column" paddingX={1}>
         {filteredItems.length === 0 ? (
           <Text dimColor>No plugins match &apos;{searchQuery}&apos;.</Text>
         ) : (
           <>
-            {/* Scroll-up indicator（上にスクロールできることを示す印） */}
+            {/* Scroll-up indicator */}
             {pagination.scrollPosition.canScrollUp && (
               <Text dimColor> ↑ more above</Text>
             )}
@@ -405,7 +427,7 @@ export function InstalledPluginsView({
               );
             })}
 
-            {/* Scroll-down indicator（下にスクロールできることを示す印） */}
+            {/* Scroll-down indicator */}
             {pagination.scrollPosition.canScrollDown && (
               <Text dimColor> ↓ more below</Text>
             )}
@@ -413,14 +435,14 @@ export function InstalledPluginsView({
         )}
       </Box>
 
-      {/* Status message（状態を示すメッセージ） */}
+      {/* Status message */}
       {statusMessage && (
         <Box paddingX={1} marginTop={1}>
           <Text color={theme.text.secondary}>{statusMessage}</Text>
         </Box>
       )}
 
-      {/* Position indicator（現在位置の表示） */}
+      {/* Position indicator */}
       {pagination.needsPagination && (
         <Box paddingX={1}>
           <Text dimColor>

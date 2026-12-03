@@ -7,6 +7,10 @@ use cua_driver_core::{
 };
 use serde_json::Value;
 
+// 【補足】このファイルの役割: MCP ツール `get_cursor_position` の macOS 実装。
+// 本物のマウスカーソルの現在位置をスクリーン座標（ポイント単位、左上が原点）で返す。
+// エージェントカーソル（オーバーレイ）の位置ではない点に注意（そちらは get_agent_cursor_state）。
+// 元の Swift 実装（GetCursorPositionTool.swift）と出力形式を揃えている。登録は tools/mod.rs。
 pub struct GetCursorPositionTool;
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -42,6 +46,9 @@ impl Tool for GetCursorPositionTool {
         // 空のイベントを作成し、その位置を問い合わせてカーソル位置を取得する。
         use core_graphics::event::CGEvent;
 
+        // 【補足】CoreGraphics の呼び出しは同期（ブロッキング）API なので、tokio の非同期ワーカースレッドを
+        // 塞がないよう spawn_blocking で専用スレッドに逃がす。結果は二重の Result になる:
+        // 外側 = タスク自体の失敗（panic 等、JoinError）、内側 = CGEvent 作成の失敗。下の match で両方を処理する。
         let result = tokio::task::spawn_blocking(|| {
             let source = crate::input::new_event_source()
                 .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;

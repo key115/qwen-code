@@ -9,6 +9,15 @@ import { vi } from 'vitest';
 import { validateAuthMethod } from './auth.js';
 import * as settings from './settings.js';
 
+// 【補足】このファイルの役割: auth.ts の validateAuthMethod(authType, config?) の単体テスト。
+// validateAuthMethod は選んだ認証方式（OpenAI 互換 / Gemini / Anthropic / Vertex AI など）について、
+// 必要な API キーや設定が揃っているかを調べ、問題なければ null、足りなければ利用者向けのエラーメッセージを返す。
+// 主な呼び出し元: packages/cli/src/validateNonInterActiveAuth.ts（非対話モード起動時）、
+// packages/cli/src/ui/commands/doctorChecks.ts（`/doctor` の診断）、packages/cli/src/llm.tsx。
+// APIキーの探し方は「modelProviders で指定された envKey」→「settings.env」→「既定の環境変数」などがあり、
+// 同じモデル ID が複数プロバイダーにある場合は baseUrl / wireApi で絞り込む。テストはこれらの探索規則を網羅する。
+// 【補足】settings.js をモックし、loadSettings() が返す「マージ済み設定（merged）」を各テストで差し替える。
+// これにより実際の settings.json を読まずに、任意の設定状態を再現できる。
 vi.mock('./settings.js', () => ({
   loadEnvironment: vi.fn(),
   loadSettings: vi.fn().mockReturnValue({
@@ -16,6 +25,9 @@ vi.mock('./settings.js', () => ({
   }),
 }));
 
+// 【補足】afterEach で、各テストが process.env に直接書いた API キーを削除する
+// （vi.stubEnv で入れた値は vi.unstubAllEnvs で戻るが、直接代入したものは手動で消す必要がある）。
+// テスト間で環境変数が残ると、別のテストが偶然成功してしまうため。
 describe('validateAuthMethod', () => {
   beforeEach(() => {
     vi.resetModules();
@@ -43,6 +55,8 @@ describe('validateAuthMethod', () => {
     delete process.env['TOKEN_PLAN_KEY'];
   });
 
+  // 【補足】ここから 4 件: OpenAI 互換（Chat Completions / Responses API の両方）は既定で OPENAI_API_KEY を見ること、
+  // 無ければ設定方法を示すエラー文を返すことを確認する。
   it('should return null for USE_OPENAI with default env key', () => {
     process.env['OPENAI_API_KEY'] = 'fake-key';
     expect(validateAuthMethod(AuthType.USE_OPENAI)).toBeNull();
@@ -66,6 +80,8 @@ describe('validateAuthMethod', () => {
     );
   });
 
+  // 【補足】modelProviders の各モデル定義には envKey（API キーを読む環境変数名）を指定できる。
+  // 現在のモデル（model.name）に対応する envKey の値が、環境変数または settings.env にあれば合格。
   it('should return null for USE_OPENAI with custom envKey from modelProviders', () => {
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {
@@ -94,6 +110,8 @@ describe('validateAuthMethod', () => {
     expect(validateAuthMethod(AuthType.USE_OPENAI)).toBeNull();
   });
 
+  // 【補足】独自プロバイダー名（idealab）でも providerProtocol で 'openai' 互換と宣言すれば、
+  // OpenAI 認証の検証時にそのプロバイダーのモデル定義と envKey が探索対象になることを確認する。
   it('uses providerProtocol mappings to find custom provider env keys', () => {
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {
@@ -109,6 +127,8 @@ describe('validateAuthMethod', () => {
     expect(validateAuthMethod(AuthType.USE_OPENAI)).toBeNull();
   });
 
+  // 【補足】wireApi: 'responses'（OpenAI Responses API）のモデル定義でも、Chat 用・Responses 用どちらの認証方式の
+  // 事前チェックでも同じ定義を見つけて envKey を確認できることを検証する。
   it('finds the canonical Responses entry during OpenAI preflight', () => {
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {
@@ -126,6 +146,8 @@ describe('validateAuthMethod', () => {
     expect(validateAuthMethod(AuthType.USE_OPENAI_RESPONSES)).toBeNull();
   });
 
+  // 【補足】同じ ID・同じ URL で wireApi だけ異なる 2 定義がある場合、認証方式に対応する方の envKey を確認する。
+  // Chat 用のキーだけ設定されていれば、Responses 側の検証は RESPONSES_KEY の不足を報告する。
   it('checks the effective API credential when both API routes share an id and URL', () => {
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {
@@ -226,6 +248,7 @@ describe('validateAuthMethod', () => {
     expect(result).not.toContain('TOKEN_PLAN_KEY');
   });
 
+  // 【補足】envKey が宣言されているのに値が無い場合、エラー文にその変数名を含めて利用者に分かるようにする。
   it('should return error with custom envKey hint when modelProviders envKey is set but env var is missing', () => {
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {
@@ -240,6 +263,7 @@ describe('validateAuthMethod', () => {
     expect(result).toContain('CUSTOM_API_KEY');
   });
 
+  // 【補足】Gemini 方式でも modelProviders.gemini の envKey が使われることを確認する（次のテストはその不足時のエラー）。
   it('should return null for USE_GEMINI with custom envKey', () => {
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {
@@ -272,6 +296,7 @@ describe('validateAuthMethod', () => {
     expect(result).toContain('GEMINI_API_KEY_ALTERED');
   });
 
+  // 【補足】Qwen OAuth の無料枠は終了したため、選ばれた場合は終了日を含むエラーを返す。
   it('should return an error for QWEN_OAUTH (free tier discontinued)', () => {
     const result = validateAuthMethod(AuthType.QWEN_OAUTH);
     expect(result).toContain('discontinued on 2026-04-15');
@@ -283,6 +308,7 @@ describe('validateAuthMethod', () => {
     );
   });
 
+  // 【補足】Anthropic 方式ではキーに加えて baseUrl も必須。次のテストは baseUrl 欠落時に設定箇所を示すエラーになることを確認する。
   it('should return null for USE_ANTHROPIC with custom envKey and baseUrl', () => {
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {
@@ -318,6 +344,9 @@ describe('validateAuthMethod', () => {
     expect(result).toContain('modelProviders[].baseUrl');
   });
 
+  // 【補足】ここから Vertex AI。Vertex は API キー（Express モード）か、GOOGLE_CLOUD_PROJECT を設定して
+  // ADC（Application Default Credentials: gcloud 等で設定した Google の既定認証情報）を使うかのどちらかで認証できる。
+  // ただし独自 envKey を宣言した定義は ADC に切り替えない（別の主体として認証されるのを防ぐため）。
   it('should return null for USE_VERTEX_AI with custom envKey', () => {
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {
@@ -390,6 +419,7 @@ describe('validateAuthMethod', () => {
     expect(result).not.toContain('GOOGLE_CLOUD_PROJECT');
   });
 
+  // 【補足】空白だけのプロジェクト ID は未設定とみなす（trim してから判定している）。
   it('should not treat a whitespace-only project as configured', () => {
     process.env['GOOGLE_CLOUD_PROJECT'] = '   ';
 
@@ -398,6 +428,8 @@ describe('validateAuthMethod', () => {
     );
   });
 
+  // 【補足】Config を渡した場合、設定ファイルの model.name ではなく実行時の Config が持つモデル
+  // （CLI の --model などで上書きされたもの）を基準に envKey を探すことを確認する。
   it('should use config.getModelsConfig().getModel() when Config is provided', () => {
     // Settings has a different model
     //
@@ -581,6 +613,8 @@ describe('validateAuthMethod', () => {
   });
 });
 
+// 【補足】Qwen サブスクリプション認証は API キー不要。DEV 環境変数（開発モード）の有無・値に関係なく合格することを確認する。
+// vi.stubEnv('DEV', false) で一度登録しておくと、afterEach の vi.unstubAllEnvs() で元の値に戻せる。
 describe('Qwen Subscription authentication', () => {
   afterEach(() => vi.unstubAllEnvs());
 

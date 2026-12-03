@@ -14,6 +14,15 @@ import type { Key } from '../../../hooks/useKeypress.js';
 import type { StatusMessage } from '../ExtensionsManagerDialog.js';
 import { SourcesTab } from './SourcesTab.js';
 
+// 【補足】このファイルの役割:
+// 拡張機能管理ダイアログの Sources（Marketplaces）タブ（SourcesTab.tsx）の単体テスト。
+// 「Install a new extension」からインストール元を入力して実行したとき、
+// installExtension() が「コミット済みだが警告あり」（extension_committed_with_warnings）の
+// エラーで reject されても失敗扱いせず、警告表示・onChanged 通知・一覧再読み込みを行うことを検証する。
+// このエラーは「拡張のインストール自体は確定（committed）したが、後処理で問題があった」ことを表す。
+
+// 【補足】vi.mock のファクトリーから参照できるよう vi.hoisted でモックを作る。
+// mockTextInput は描画せず null を返し、渡された onChange/onSubmit を取り出すために使う。
 const mockUseKeypress = vi.hoisted(() => vi.fn());
 const mockTextInput = vi.hoisted(() => vi.fn((_props: unknown) => null));
 const mockParseInstallSource = vi.hoisted(() =>
@@ -41,6 +50,7 @@ interface TextInputProps {
   onSubmit: () => void;
 }
 
+// 【補足】isActive: true で登録された最新のキーハンドラー（今入力を受け付けているもの）を返す。
 function activeKeypress(): (key: Key) => void {
   const call = mockUseKeypress.mock.calls.findLast(
     (args) => (args[1] as { isActive: boolean }).isActive,
@@ -48,6 +58,9 @@ function activeKeypress(): (key: Key) => void {
   return call?.[0] as (key: Key) => void;
 }
 
+// 【補足】core の「コミット済みだが警告あり」エラーを模した Error。Object.assign で
+// code / committed / identity / warnings プロパティを足し、本物の判定関数
+// （isExtensionCommittedWithWarningsError）がこのエラーとして認識できる形にしている。
 function committedWarning(): Error {
   return Object.assign(new Error('committed with warnings'), {
     code: 'extension_committed_with_warnings',
@@ -64,6 +77,13 @@ describe('SourcesTab', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】手順:
+  // 1. 初回読み込み（refreshCache）を待つ
+  // 2. 先頭行（Install a new extension）で Enter → 入力画面へ
+  // 3. TextInput の onChange で 'owner/demo' を入力し、再描画後の最新 props の onSubmit で確定
+  //    （onChange 後は state が変わり新しい props で再描画されるため、mock.calls.at(-1) を取り直す）
+  // 4. 警告ステータスが出ること、installExtension に解析済みメタデータが渡ること、
+  //    onChanged が 1 回呼ばれ一覧が再読み込みされる（refreshCache 2 回目）ことを確認
   it('reports a committed install warning without treating it as failure', async () => {
     const manager = {
       refreshCache: vi.fn().mockResolvedValue(undefined),

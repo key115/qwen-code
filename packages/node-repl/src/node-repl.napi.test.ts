@@ -20,13 +20,31 @@ import { NodeReplSecurityPolicy } from './security-policy.js';
 //
 // If a C toolchain / node-gyp is unavailable, compilation fails and the addon
 // test is skipped with a logged reason (the fixture is real, not synthesized).
+//
+// 日本語
+// Issue #9333 の受け入れ条件 6: 特定製品に依存しない中立的なフィクスチャで、N-API（ネイティブアドオン
+// `.node` ファイル）のパッケージ読み込みをカバーすること。node-gyp で最小限の N-API アドオンを
+// その場でコンパイルし、REPL のセルから createRequire(import.meta.url) 経由で読み込む。これは
+// ロードマップ上の Computer Use SDK（cua-driver、N-API 製）が使うのと同じネイティブ読み込み経路である。
+//
+// C コンパイラ等のツールチェーンや node-gyp が使えない環境ではコンパイルが失敗し、理由をログに出して
+// アドオンのテストをスキップする（フィクスチャは本物のアドオンであり、偽物で代用はしない）。
+//
+// 【補足】このファイルの役割: ESM（import）しか使えない REPL セルからでも、CommonJS の require を
+// 作ればネイティブアドオンを読み込めることを保証する結合テスト。フィクスチャのソースは src/fixtures/napi/。
 
 const fixtureDir = fileURLToPath(new URL('./fixtures/napi', import.meta.url));
+// 【補足】Windows でビルドのプロセスツリーごと強制終了するための taskkill.exe の絶対パス。
 const windowsTaskkill = `${process.env['SystemRoot'] || 'C:\\Windows'}\\System32\\taskkill.exe`;
 let builtAddonPath: string | null = null;
 let buildError: string | null = null;
 let manager: NodeReplKernelManager | null = null;
 
+// 【補足】タイムアウトしたビルドを子孫プロセスごと強制終了する。node-gyp は make/コンパイラ等の
+// 孫プロセスを起動するので、親だけ kill すると孫が残る。
+// - Windows: taskkill /t（ツリー全体）/f（強制）。失敗したら直接 SIGKILL。
+// - POSIX: detached で起動して独立したプロセスグループにしてあるので、負の PID（-pid）で
+//   グループ全体に SIGKILL を送る。
 function terminateBuild(child: ChildProcess): void {
   if (child.exitCode !== null || child.signalCode !== null) return;
   if (!child.pid) {
@@ -51,6 +69,10 @@ function terminateBuild(child: ChildProcess): void {
   }
 }
 
+// 【補足】`node-gyp rebuild` を実行し、成功で resolve、失敗（非 0 終了・シグナル・起動失敗）で reject する
+// Promise を返す。コールバック型の子プロセス API を async/await で扱えるよう Promise で包んでいる。
+// stderr は失敗理由の表示用に末尾 16KiB だけ保持し、110 秒で強制終了する（beforeAll の 120 秒より短くして、
+// テストランナー側のタイムアウトより先に理由付きで失敗させるため）。
 function rebuildAddon(nodeGyp: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(nodeGyp, ['rebuild'], {
@@ -85,6 +107,8 @@ function rebuildAddon(nodeGyp: string): Promise<void> {
   });
 }
 
+// 【補足】全テストの前に 1 度だけアドオンをビルドする。失敗しても例外を投げず buildError に記録し、
+// テスト側でスキップ判断する（ツールチェーンがない CI でもスイート全体を失敗させないため）。
 beforeAll(async () => {
   try {
     const nodeGyp = fileURLToPath(
@@ -110,9 +134,11 @@ beforeAll(async () => {
 afterAll(async () => {
   await manager?.dispose();
   // Clean the build output so it isn't left dirtying the tree.
+  // （ビルド成果物を削除し、作業ツリーを汚したままにしない）
   fs.rmSync(path.join(fixtureDir, 'build'), { recursive: true, force: true });
 });
 
+// 【補足】readableRoots にフィクスチャのディレクトリを含め、カーネルがビルド済みアドオンを読めるようにする。
 function makeManager(): NodeReplKernelManager {
   manager = new NodeReplKernelManager({
     cwd: process.cwd(),
@@ -133,6 +159,8 @@ describe('node_repl N-API loading', () => {
       return;
     }
     const m = makeManager();
+    // 【補足】セル内で node:module の createRequire を使って require 関数を作り、.node ファイルを読み込む。
+    // アドオンの add(19, 23) の結果 42 を nodeRepl.write() で出力し、テキストイベントとして受け取る。
     const code = [
       "const { createRequire } = await import('node:module');",
       'const require = createRequire(import.meta.url);',

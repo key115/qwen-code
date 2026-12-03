@@ -16,6 +16,18 @@ import {
 } from './settings.js';
 import type { SettingsChangeEvent } from './settingsWatcher.js';
 
+// 【補足】このファイルの役割: SettingsWatcher（settingsWatcher.ts）の単体テスト。
+// SettingsWatcher は CLI 実行中に settings.json（ユーザー: ~/.qwen、ワークスペース: <project>/.qwen）を
+// chokidar（Node.js のファイル監視ライブラリ）で監視し、外部から編集されたら再読み込みして
+// リスナーに変更イベントを通知する（ホットリロード）。llm.tsx の起動処理で new SettingsWatcher(settings) される。
+// 処理の流れ:
+//   1. chokidar の 'all' イベントで settings.json の変更を受け取る（.tmp や無関係ファイルは無視）
+//   2. デバウンス（debounce: 短時間の連続イベントを 1 回にまとめる。DEBOUNCE_MS = 300ms）
+//   3. reloadScopeFromDisk() で再読み込みし、前後の設定を比較（semantic diff）
+//   4. 実際に変わったキーがあり、かつ再起動不要（requiresRestart: false）のキーを含む場合だけ通知
+// テストでは chokidar・node:fs・ロガーをモックし、イベントを手動で発火させ（fireAllEvent）、
+// vi.useFakeTimers() で時間を進めてデバウンスを再現する。実ファイルは一切使わない。
+
 type EventHandler = (...args: unknown[]) => void;
 
 interface MockWatcherEntry {
@@ -27,6 +39,10 @@ interface MockWatcherEntry {
   };
 }
 
+// 【補足】vi.hoisted() 内で作った値は、ファイル先頭へ巻き上げられる vi.mock() のファクトリからも参照できる。
+// mockWatch は chokidar.watch の偽物で、呼ばれるたびに監視対象ディレクトリと登録されたイベントハンドラーを
+// mockWatchers 配列に記録する。テストは mockWatchers[i].handlers['all'] を直接呼んでファイル変更を模擬する。
+// on() が instance 自身を返すのは、chokidar の watch(...).on(...).on(...) というメソッドチェーンに合わせるため。
 const { mockWatchers, mockExistsSync, mockMkdirSync, mockWatch } = vi.hoisted(
   () => {
     const mockWatchers: MockWatcherEntry[] = [];
@@ -55,6 +71,7 @@ const { mockDebugWarn } = vi.hoisted(() => ({
   mockDebugWarn: vi.fn(),
 }));
 
+// 【補足】core のロガーだけ差し替え、warn の呼び出しを mockDebugWarn で検証できるようにする（他の export は本物のまま）。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -74,6 +91,7 @@ vi.mock('chokidar', () => ({
   watch: mockWatch,
 }));
 
+// 【補足】existsSync（.qwen ディレクトリの有無）と mkdirSync（ディレクトリを勝手に作らないことの確認）だけ差し替える。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -97,6 +115,9 @@ function makeSettingsFile(overrides: Partial<SettingsFile> = {}): SettingsFile {
   };
 }
 
+// 【補足】LoadedSettings のスタブ。user と workspace の SettingsFile を持ち、reloadScopeFromDisk は vi.fn() なので、
+// 各テストが mockImplementation で「再読み込み後にメモリ上の設定がどう変わるか」を自由に設定できる。
+// workspaceSettingsActive が false のとき（未信頼ワークスペースなど）はワークスペース側を監視しない。
 function makeLoadedSettings(
   overrides: {
     user?: Partial<SettingsFile>;
@@ -125,6 +146,8 @@ function makeLoadedSettings(
   } as unknown as LoadedSettings;
 }
 
+// 【補足】watcherIndex 番目に作られたウォッチャーの 'all' ハンドラーを呼び、chokidar からのイベント
+// （'change' / 'add' / 'unlink' / 'addDir' / 'unlinkDir' など）を模擬する。通常は 0 がユーザー、1 がワークスペース。
 function fireAllEvent(
   watcherIndex: number,
   event: string,
@@ -154,7 +177,12 @@ describe('SettingsWatcher', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】監視の開始・停止、監視対象ディレクトリ、ignored フィルターの設定内容を検証する。
   describe('lifecycle', () => {
+    // 【補足】macOS ではプロセス終了時にネイティブのファイル監視（FSEvents）を close() すると問題が起きる【推測】ため、
+    // prepareFileWatchersForProcessExit() 後の停止では close() を呼ばずにリスナーだけ外すことを確認する。
+    // 'error' リスナーは残す（終了間際のエラーで未処理例外にならないように）。
+    // vi.resetModules() で core のクリーンアップ状態を新しく読み込み直し、他のテストへ影響させない。
     it('detaches settings events without native close during macOS process exit', async () => {
       vi.resetModules();
       const { SettingsWatcher: FreshSettingsWatcher } = await import(
@@ -280,6 +308,9 @@ describe('SettingsWatcher', () => {
       );
     });
 
+    // 【補足】ignored は chokidar に渡す除外判定関数（true を返したパスは監視しない）。
+    // .qwen 内の sessions など無関係なファイルや、保存時の一時ディレクトリ（.write-private）まで監視すると
+    // 無駄なイベントやファイルハンドル消費が発生するため、settings.json とその親ディレクトリだけを許可する。
     it('watches only the settings file and its parent directory', () => {
       watcher.startWatching();
 
@@ -346,6 +377,8 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】イベントのパスが settings.json そのものの場合だけ再読み込みすること（エディタやアトミック書き込みが作る
+  // .tmp / .orig などの一時ファイルでは反応しない）を確認する。
   describe('path filtering', () => {
     it('should trigger refresh only for settings.json basename', async () => {
       watcher.startWatching();
@@ -403,6 +436,8 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】vi.advanceTimersByTimeAsync(DEBOUNCE_MS + 10) で偽タイマーを進め、デバウンス期間の経過を再現する。
+  // エディタの保存は短時間に複数イベントを出すことがあるため、まとめて 1 回だけ再読み込みする。
   describe('debouncing', () => {
     it('should coalesce multiple rapid events into one reload', async () => {
       watcher.startWatching();
@@ -449,6 +484,8 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】ファイルイベントが来ても、再読み込み前後で設定の中身（解決後の値）が同じなら通知しない。
+  // CLI 自身の setValue() による保存は、先にメモリを書き換えてからディスクに書くため、差分ゼロとなり自然に抑制される。
   describe('semantic diff', () => {
     it('should not notify when content is unchanged', async () => {
       watcher.startWatching();
@@ -514,6 +551,7 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】自分の保存（theme: 'dark'）と同時に外部エディタが別の値（'light'）を書いた場合は、差分があるので通知する。
   describe('self-write with concurrent external edit', () => {
     it('should notify when external edit changes content beyond the self-write', async () => {
       watcher.startWatching();
@@ -537,6 +575,9 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】スキーマで requiresRestart: true のキー（env、認証情報など起動時に一度だけ読むもの）だけが変わった場合は
+  // 通知しない。通知すると、反映されない値をリスナーが「更新した」と誤解するため。
+  // 一方、スキーマに無い未知のキーや、ホットリロード可能なキーが 1 つでも含まれていれば通知する（安全側）。
   describe('restart-required suppression', () => {
     it('should suppress when only restart-required keys change (env)', async () => {
       watcher.startWatching();
@@ -692,6 +733,8 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】通知イベントの changeType（'created' / 'modified' / 'deleted'）は、再読み込み前後で
+  // rawJson（ファイルの生テキスト）が存在したかどうかで判定される。
   describe('change type classification', () => {
     it('should report created when file appears', async () => {
       const noFileSettings = makeLoadedSettings({
@@ -753,6 +796,8 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】リスナーの登録解除、1 つのリスナーの失敗が他に波及しないこと、ハングするリスナーに
+  // タイムアウト（LISTENER_TIMEOUT_MS = 30 秒）を設けて監視処理全体が止まらないことを検証する。
   describe('listener management', () => {
     it('should support unsubscribe', async () => {
       watcher.startWatching();
@@ -821,6 +866,7 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】権限エラーなどで一方のスコープの監視作成に失敗しても、もう一方のスコープは監視を続けること。
   describe('watcher creation failure', () => {
     it('should continue with remaining scopes when chokidar throws', () => {
       let callCount = 0;
@@ -875,6 +921,12 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】.qwen ディレクトリがまだ無い場合の「遅延監視」の検証。ディレクトリを勝手に作らず、
+  // 1. 親ディレクトリ（例: /home/user）を「ブートストラップ監視」し、.qwen の作成だけを待つ
+  // 2. .qwen が作られたら（addDir）ブートストラップ監視を閉じ、.qwen 自体の監視へ昇格（promote）する
+  // 3. .qwen が削除されたら（unlinkDir）親の監視へ降格（demote）する
+  // TOCTOU（Time Of Check To Time Of Use: 存在確認から監視開始までの隙間に状態が変わる競合）への対策と、
+  // 古いウォッチャーから遅れて届くイベントを世代（generation）番号で無視する仕組みもテストしている。
   describe('lazy directory watching', () => {
     // promote/demote await chokidar's async close(); flush microtasks/timers.
     //
@@ -1124,6 +1176,8 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】再読み込みの失敗時: 内部で例外を捕捉して旧状態を保った場合は差分が無いので通知しない。
+  // 例外が外に漏れた場合はデバッグログに警告を出し、監視自体は止めない。
   describe('reloadScopeFromDisk failure', () => {
     it('should not notify when reload preserves old state (internal catch)', async () => {
       watcher.startWatching();
@@ -1155,6 +1209,7 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】デバウンス待ちの最中に停止したら、保留中のタイマーも取り消され、停止後に再読み込みや通知が起きないこと。
   describe('stopWatching clears pending state', () => {
     it('should cancel pending debounce timer on stop', async () => {
       watcher.startWatching();
@@ -1196,6 +1251,8 @@ describe('SettingsWatcher', () => {
     });
   });
 
+  // 【補足】変更処理（handleChange）は非同期なので、前の処理が終わる前に次のイベントが来ても並行実行せず、
+  // 順番に処理する（processing フラグと pendingScopeChanges のキューで直列化）。
   describe('serialization', () => {
     it('should not overlap handleChange runs', async () => {
       watcher.startWatching();

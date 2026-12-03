@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「いま画面に出すべきダイアログ」を 1 つだけ選んで描画する振り分け役。
+// UIState（contexts/UIStateContext.tsx）の各種フラグ（isThemeDialogOpen など）を上から順に調べ、
+// 最初に該当したダイアログを返す。if の並び順がそのまま優先順位になる
+// （例: 管理者設定の変更通知 > worktree 終了 > フォルダ信頼 > MCP 承認 > … > ピアからの受信承認）。
+// 呼び出し元は components/MainControls.tsx（uiState.dialogsVisible が true のとき入力欄の代わりに表示）。
+// ダイアログの開閉・結果の処理は UIActions（contexts/UIActionsContext.tsx）のコールバックが担う。
 import { Box, Text } from 'ink';
 import { FolderTrustDialog } from './FolderTrustDialog.js';
 import { ConsentPrompt } from './ConsentPrompt.js';
@@ -78,11 +84,16 @@ export const DialogManager = ({ terminalWidth }: DialogManagerProps) => {
     uiState.isPluginBrowserOpen ||
     uiState.peerInboundApprovalRequest
   );
+  // 【補足】ダイアログ表示中は 'Dialog' キーボードコンテキストを有効にし、キー入力がチャット入力欄ではなく
+  // ダイアログ側のハンドラーに届くようにする（contexts/KeyboardContextRegistry.tsx）。
+  // 【注意: 実装との差異】上の判定には isMcpApprovalDialogOpen / isExternalImportApprovalOpen が含まれておらず、
+  // 下の分岐と完全には一致していない（この 2 つが単独で開いている場合、'Dialog' コンテキストは登録されない）。
   useRegisterKeyboardContext('Dialog', isDialogOpen);
 
   if (uiState.adminSettingsChanged) {
     return <AdminSettingsChangedDialog />;
   }
+  // 【補足】worktree 設定が取れない場合は表示せず、次の分岐へ進む（フラグが立っていても何も出さない）。
   if (uiState.isWorktreeExitDialogOpen) {
     const worktreeSettings = config?.getWorktreeSettings();
     if (worktreeSettings) {
@@ -155,6 +166,7 @@ export const DialogManager = ({ terminalWidth }: DialogManagerProps) => {
       />
     );
   }
+  // 【補足】拡張機能の更新確認は複数たまり得るキュー。先頭の 1 件だけを表示し、回答すると次が出る。
   if (uiState.confirmUpdateExtensionRequests.length > 0) {
     const request = uiState.confirmUpdateExtensionRequests[0];
     return (
@@ -183,6 +195,7 @@ export const DialogManager = ({ terminalWidth }: DialogManagerProps) => {
           onCancel={uiActions.closeThemeDialog}
           onHighlight={uiActions.handleThemeHighlight}
           settings={settings}
+          // 【補足】高さ制限モードのときは、画面高さから固定表示部分を引いた残りをテーマ一覧のプレビューに使う。
           availableTerminalHeight={
             constrainHeight ? terminalHeight - staticExtraHeight : undefined
           }
@@ -306,6 +319,8 @@ export const DialogManager = ({ terminalWidth }: DialogManagerProps) => {
         onOpenConfig={(name, definition) => {
           uiActions.openAgentConfigDialog(name, definition);
         }}
+        // 【補足】「新規作成」はダイアログを閉じたうえで、作成依頼のプロンプトを通常のチャット入力として
+        // モデルに送る（handleFinalSubmit）。エージェント/スキル/MCP/フックの各ブラウザーで共通のパターン。
         onCreateAgent={(prompt) => {
           uiActions.closeAgentBrowser();
           uiActions.closeAgentConfigDialog();

@@ -26,7 +26,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: ツール実行の「ディスパッチ許可（dispatch admission）」の単体テスト。
+// ディスパッチ = Broker が記録済みのツール実行要求（ToolExecutionRecord）を実際にランタイムへ送り出すこと。
+// 送り出す直前に RuntimeBindingRepository.authorizeDispatch() が、親であるバインディング・セッション・
+// 実行記録の 3 つを同じ DB トランザクション内でロック（SELECT ... FOR UPDATE）して検査し、
+// 条件を満たすときだけ実行記録を DISPATCHING → EXECUTING に進める。
+// 許可しない例: 所有者（owner）や世代番号が違う、バインディングがドレイン（退避）中、セッションが解放中、キャンセル要求済み。
+// 共通の準備（バインディング/セッション/実行記録の作成）は RuntimeRecoveryContract.Fixture を使う。
 class RuntimeDispatchAdmissionTest {
+    // 【補足】H2 上の JDBC 実装で verify()（許可・拒否の各シナリオ）を一通り検証する。
     @Test
     void jdbcAdmissionUsesTheSameParentSessionAndExecutionTransaction() {
         var source = new JdbcDataSource();
@@ -37,6 +45,10 @@ class RuntimeDispatchAdmissionTest {
                 new JdbcRuntimeSessionRepository(source), new JdbcToolExecutionRepository(source));
     }
 
+    // 【補足】authorizeDispatch が発行する行ロック（FOR UPDATE）クエリが、
+    // binding → session → tool_execution の順に 3 本だけで、それぞれクエリタイムアウト 10 秒が設定されていることを確認する。
+    // 無いと困ること: タイムアウトが無いと、他トランザクションがロックを握ったままのとき無期限に待ち続けてしまう。
+    // 順序が一定でないとデッドロックの原因になる。
     @Test
     void jdbcDispatchAdmissionCapsTheBindingSessionAndExecutionLockQueries() {
         var source = new JdbcDataSource();
@@ -45,6 +57,9 @@ class RuntimeDispatchAdmissionTest {
         com.alibaba.qwen.code.runtimebroker.managedschema.ManagedSchema.initialize(source);
         var queries = new ArrayList<String>();
         var timeouts = new ArrayList<Integer>();
+        // 【補足】JDK の動的プロキシ（java.lang.reflect.Proxy）で DataSource → Connection → PreparedStatement を
+        // 3 段に包み、" FOR UPDATE" で終わる SQL の executeQuery が呼ばれたときだけ、SQL 文とタイムアウト値を記録する。
+        // それ以外の呼び出しは本物のオブジェクトへそのまま委譲する（Mockito 等を使わない軽量な盗聴）。
         var recording = (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
                 new Class<?>[] {DataSource.class}, (proxy, method, arguments) -> {
                     Object result = invoke(source, method, arguments);
@@ -73,6 +88,7 @@ class RuntimeDispatchAdmissionTest {
         var executions = new JdbcToolExecutionRepository(recording);
         var fixture = new RuntimeRecoveryContract.Fixture(bindings, sessions, executions, UUID.randomUUID().toString());
         var claimed = executions.claimDispatch(fixture.prepare("timeout").getExecutionCallId(), "owner", Duration.ofMinutes(1));
+        // 【補足】準備段階（claimDispatch など）で記録されたクエリは対象外なので消し、authorizeDispatch の分だけを見る。
         queries.clear();
         timeouts.clear();
         assertEquals(ToolExecutionRecord.State.EXECUTING, bindings.authorizeDispatch(
@@ -83,6 +99,8 @@ class RuntimeDispatchAdmissionTest {
         assertEquals(List.of(10, 10, 10), timeouts);
     }
 
+    // 【補足】リフレクション呼び出しのヘルパー。Method.invoke は対象メソッドの例外を InvocationTargetException に包むので、
+    // 中身（getCause）を取り出して再送出し、プロキシ越しでも元の例外型が呼び出し元に見えるようにする。
     private static Object invoke(Object target, Method method, Object[] arguments) throws Throwable {
         try {
             return method.invoke(target, arguments);
@@ -91,8 +109,15 @@ class RuntimeDispatchAdmissionTest {
         }
     }
 
+    // 【補足】ディスパッチ許可の契約を検証する本体。リポジトリ実装を引数で受け取るので、別実装にも流用できる。
     private static void verify(RuntimeBindingRepository bindings, RuntimeSessionRepository sessions,
             ToolExecutionRepository executions) {
+        // 【補足】シナリオ 1（draining=false/true の 2 回）:
+        // (1) 所有者違い（foreign）や世代番号違い（+1）は null（＝許可しない、例外ではない）
+        // (2) 正しい所有者・世代なら EXECUTING に進む
+        // (3) その後バインディングを「ドレイン要求済み」または「DRAINING 状態」に封印（seal）すると、
+        //     遅れて来た実行（late）は runtime_admission_closed で拒否され、記録は DISPATCHING のまま・version も不変
+        // (4) 既に許可済みの実行（executing）は封印後も正常に SETTLED まで完了できる（実行中の処理は止めない）
         for (boolean draining : new boolean[] {false, true}) {
             var fixture = new RuntimeRecoveryContract.Fixture(bindings, sessions, executions, UUID.randomUUID().toString());
             var prepared = fixture.prepare("call");
@@ -117,6 +142,8 @@ class RuntimeDispatchAdmissionTest {
                     "owner", executing.getDispatchGeneration()).getState());
         }
 
+        // 【補足】シナリオ 2: キャンセル要求済みの実行。古い claim では null（許可せず）、
+        // キャンセル意図を持つ記録（intent）を渡すと IllegalArgumentException。状態は DISPATCHING のまま。
         var cancelled = new RuntimeRecoveryContract.Fixture(bindings, sessions, executions, UUID.randomUUID().toString());
         var claim = executions.claimDispatch(cancelled.prepare("cancel").getExecutionCallId(), "owner", Duration.ofMinutes(1));
         var intent = executions.requestCancel(claim.getExecutionCallId(), claim.getVersion());
@@ -125,6 +152,7 @@ class RuntimeDispatchAdmissionTest {
                 sessions, executions, intent, "owner", intent.getDispatchGeneration()));
         assertEquals(ToolExecutionRecord.State.DISPATCHING, intent.getState());
 
+        // 【補足】シナリオ 3: 親セッションが RELEASING（解放中）になったら、そのセッションの実行は runtime_admission_closed で拒否。
         var released = new RuntimeRecoveryContract.Fixture(bindings, sessions, executions, UUID.randomUUID().toString());
         var old = executions.claimDispatch(released.prepare("session").getExecutionCallId(), "owner", Duration.ofMinutes(1));
         sessions.compareAndSet(released.session, released.session.withState(RuntimeSessionRecord.State.RELEASING, Instant.now()));

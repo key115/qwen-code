@@ -6,7 +6,13 @@
 
 import type { GoalSnapshotV2, GoalStatus } from '@qwen-code/sdk/daemon';
 
-/** The slice of the daemon connection the Goal gate reads. */
+// 【補足】このファイルの役割: 「ゴール（Goal）」機能の状態に基づく操作可否の判定。
+// ゴール: ユーザーが目標を設定すると、エージェントが達成まで自律的にターンを回し続ける機能。
+// ゴールが実行中のセッションでは、別のコマンドや自動実行が割り込まないようにブロックする。
+// 主な呼び出し元: App.tsx、components/ChatPane.tsx、hooks/useContextUsageControls.ts、
+// components/GoalStatusStrip.tsx、components/dialogs/GoalsDialog.tsx。
+
+/** The slice of the daemon connection the Goal gate reads. （ゴールゲートが参照するデーモン接続情報の一部） */
 export interface GoalGateConnection {
   sessionId?: string | undefined;
   goalState?: GoalSnapshotV2 | undefined;
@@ -23,6 +29,17 @@ export interface GoalGateConnection {
  *
  * Command and automatic/manual run guards go through here. Ordinary chat
  * submissions are routed only by the session's streaming state.
+ *
+ * 日本語
+ * ゴールがセッションを占有しているために、ローカルの操作を保留すべきかを返す。
+ *
+ * `goalState` の読み込み（hydrate）中は「安全側に倒して（fail closed）」ブロックする。
+ * セッション読み込みは `goal()` の取得が終わる前に `loadingTranscript` を解除して入力欄を
+ * 書き込み可能にするため、実在するセッションでゴール状態が不明なら「ゴールが動いているかもしれない」
+ * と解釈する必要がある。占有状態が不明なまま、コマンドや自動実行を始めてはならない。
+ *
+ * コマンドと自動/手動実行のガードはここを通る。通常のチャット送信は、セッションの
+ * ストリーミング状態だけで振り分ける。
  */
 export function isGoalGateBlocked(connection: GoalGateConnection): boolean {
   return (
@@ -32,7 +49,7 @@ export function isGoalGateBlocked(connection: GoalGateConnection): boolean {
   );
 }
 
-/** The slice of a Goal record the resume gate reads. */
+/** The slice of a Goal record the resume gate reads. （再開ゲートが参照するゴールレコードの一部） */
 export interface GoalResumeGateRecord {
   status: GoalStatus;
 }
@@ -46,6 +63,16 @@ export interface GoalResumeGateRecord {
  * 409 that the UI itself promised would not happen. The reducer accepts resume
  * for every stopped status -- an evidence-limited Goal resumes by restarting
  * its evidence window -- so status is the whole contract.
+ *
+ * 日本語
+ * このゴールに対する `resume`（再開）が、reducer に受け入れられる状態遷移かを返す。
+ *
+ * reducer（`reduceGoalControl`）の規則をそのまま表現したもので、近似ではない。クライアント内の
+ * ゴール再開 UI はすべてここを通るので、表示された「再開」ボタンを押したら、UI 自身が起きないと
+ * 約束したはずの無効遷移エラー（HTTP 409）で行き止まる、ということが起きない。reducer は
+ * 停止状態のすべてで再開を受け付ける（証拠数の上限で止まったゴールは証拠ウィンドウを
+ * リセットして再開する）ので、判定は status だけで完結する。
+ * 【補足】complete（完了）と active（実行中）以外なら再開可能。
  */
 export function canResumeGoal(goal: GoalResumeGateRecord): boolean {
   if (goal.status === 'complete' || goal.status === 'active') return false;

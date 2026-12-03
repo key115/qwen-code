@@ -55,8 +55,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * JDBC リポジトリの契約。managed-agent-server からもその Flyway スキーマに対して実行できるよう
  * 公開している。
+ *
+ * 【補足】このファイルの役割: Runtime Broker の永続化層（JDBC 実装の 3 つの Repository）が満たすべき振る舞いを
+ * まとめた「契約テスト（contract test）」。
+ * - JdbcRuntimeBindingRepository: ランタイムのバインディング（Broker とワーカーの結び付き）
+ * - JdbcRuntimeSessionRepository: ランタイム上の Session
+ * - JdbcToolExecutionRepository: ツール実行の台帳
+ * JUnit のテストクラスではなく static メソッド verify(DataSource, prefix) を提供し、DB の種類だけを変えて同じ検証を流す。
+ * 呼び出し元: runtimebroker/JdbcRepositoryTest.java（H2）、persistence/JdbcRuntimeBrokerMySqlIT.java（本物の MySQL）、
+ * managedagent/RuntimeBrokerFlywaySchemaTest.java（Flyway で作ったスキーマ）、managedagent/ManagedAgentMySqlIT.java。
+ * 主な検証観点は、複数インスタンス（＝複数 Broker プロセス相当）からの同時実行での一意性、
+ * 操作権・配送権のリース（期限付きの排他）と世代番号によるフェンシング（古い所有者の書き込みを拒否する仕組み）、
+ * 楽観的ロック（compareAndSet: 版数が一致したときだけ更新）、秘密情報の暗号化保存、偽装記録の拒否。
+ * prefix は書き込む全行の ID に付ける接頭辞で、同じ DB で複数回実行しても衝突しないようにする。
  */
 public final class JdbcRepositoryContract {
+    // 【補足】テストで使う固定時刻（START: 基準時刻、HEALTH: ヘルスチェック時刻）。ミリ秒まで保存されるかの確認にも使う。
     private static final Instant START = Instant.parse(
             "2026-09-20T00:00:00.123Z");
     private static final Instant HEALTH = Instant.parse(
@@ -74,6 +88,11 @@ public final class JdbcRepositoryContract {
      */
     public static void verify(DataSource dataSource, String prefix)
             throws Exception {
+        // 【補足】検証は次の順に行う（各メソッドの先頭コメント参照）:
+        // スキーマ初期化 → バインディング → プロビジョナー種別の往復 → seed 暗号文の不変性 → Session →
+        // ツール実行 → 実行のフェンシング → 偽装記録の拒否 → バックグラウンド実行（保持行）→
+        // 実行の引き継ぎ（ExecutionTakeoverContract）→ リース期限 → 障害回復（RuntimeRecoveryContract の 3 種）。
+        // 回復系の契約は別ファイルに定義され、ここでは JDBC 実装を渡して実行しているだけ。
         verifySchema(dataSource);
         verifyBinding(dataSource, prefix);
         verifyProvisionerKindRoundTrip(dataSource, prefix);
@@ -101,6 +120,9 @@ public final class JdbcRepositoryContract {
     }
 
     /** Writes the pre-recovery schema directly, without using new repositories. （新しいリポジトリを使わず、回復導入前のスキーマを直接書き込む。） */
+    // 【補足】Repository を通さず、SQL の INSERT で「回復機能導入前の形」の行（スロット・バインディング・Session・
+    // PREPARED/UNKNOWN/SETTLED のツール実行 3 件）を直接作る。古い Broker が書いたデータを新しいコードが
+    // 正しく読めるか・移行できるかを検証するテストの前準備として使われる。戻り値はそのバインディングを作った要求。
     public static RuntimeProvisionRequest writeLegacyRows(DataSource source, String prefix) throws SQLException {
         RuntimeScope scope = scope(prefix + "-tenant");
         RuntimeProvisionRequest request = new RuntimeProvisionRequest(scope, prefix + "-harness", "legacy");
@@ -171,6 +193,8 @@ public final class JdbcRepositoryContract {
         return request;
     }
 
+    // 【補足】Map のキーを列名、値をバインド値として "INSERT INTO table (列...) VALUES (?, ...)" を組み立てて実行する。
+    // LinkedHashMap を使っているので列の順序と値の順序が一致する。
     private static void insertLegacy(Connection connection, String table, Map<String, Object> values)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("INSERT INTO " + table + " ("
@@ -188,6 +212,9 @@ public final class JdbcRepositoryContract {
     // at least the configured duration after the precise database clock.
     // すべての操作権の取得と更新で、秒単位の期限を永続化する。その期限はデータベースの精密な現在時刻
     // から少なくとも設定済みの期間だけ先でなければならない。
+    // 【補足】バインディングの操作権（claimOperation / renewOperation）と、ツール実行の配送権（claimDispatch / renewDispatch）の
+    // 4 つについて確認する。期限は秒単位に切り上げて保存され（DB 列が秒精度でも誤差が出ない）、
+    // 切り上げのせいで期限が「設定値より短く」なることがあってはならない（他者に早く奪われると二重実行の原因になる）。
     private static void verifyLeaseDeadlines(DataSource dataSource,
             String prefix) throws Exception {
         Duration lease = Duration.ofMinutes(30);
@@ -232,6 +259,7 @@ public final class JdbcRepositoryContract {
         }
     }
 
+    // 【補足】期限 deadline がちょうど秒単位（ナノ秒部分が 0）で、操作前の DB 時刻 before + リース期間 以上であることを確認する。
     private static void assertLeaseDeadline(Instant before, Duration lease,
             Instant deadline) {
         assertEquals(0, deadline.getNano(), () -> deadline
@@ -240,11 +268,22 @@ public final class JdbcRepositoryContract {
                 + " is shorter than " + lease + " after " + before);
     }
 
+    // 【補足】スキーマ初期化を 2 回行い、2 回目が既存スキーマの検証だけで成功する（冪等である）ことを確認する。
     private static void verifySchema(DataSource dataSource) {
         com.alibaba.qwen.code.runtimebroker.managedschema.ManagedSchema.initialize(dataSource);
         com.alibaba.qwen.code.runtimebroker.managedschema.ManagedSchema.initialize(dataSource);
     }
 
+    // 【補足】バインディング Repository の契約。2 つのインスタンス（first / second ＝別々の Broker 相当）を使って:
+    // 1. 32 並列で同じ要求の findOrCreate → 作られるバインディングは 1 つだけ（世代 1、seed も 1 つ）
+    // 2. 操作権の取得: 極端に短いリース（1ns）は不正。A が取得すると世代 1、A の更新は版数だけ +1、B の取得は null（排他）
+    // 3. A のリースを期限切れにすると B が取得でき世代 2 に。以後 A の更新・古い記録での CAS は null（フェンシング）
+    // 4. B がワーカーのリース・リソースハンドル・実体検証を記録 → 別インスタンスから読んでも同じ値で、seed は暗号化保存
+    // 5. RELEASED にすると有効なバインディングが無くなり、次の findOrCreate で世代 2 の新バインディングができる
+    // 6. releaseOperation は所有者と世代の両方が一致したときだけ成功し、失敗時は記録を一切変えない
+    // 7. 隔離キー（isolation key）での検索はテナント（スコープ）ごとに分かれる
+    // 8. RELEASED の記録を READY に偽装した CAS は IllegalArgumentException
+    // 9. seed を持たない旧方式（legacy）でも、ワーカーのトークンは暗号化して保存される
     private static void verifyBinding(DataSource dataSource, String prefix)
             throws Exception {
         RuntimeScope scope = scope(prefix + "-tenant");
@@ -309,7 +348,7 @@ public final class JdbcRepositoryContract {
         RuntimeProvisionSeed seed = renewedB.getProvisionSeed();
         assertNotNull(seed);
         RuntimeLease lease = new RuntimeLease(seed.getProvisionalRuntimeId(),
-                URI.create("http://127.0.0.1:4096"), seed.getToken(),
+                URI.create("http://127.0.0.1:4096"), seed.getToken(), // 【補足】seed のトークンでワーカーのリースを作る
                 seed.getLeaseId(), seed.getEpoch());
         RuntimeResourceHandle handle = new RuntimeResourceHandle(
                 "local-process", 1, Map.of("pid", 42,
@@ -398,7 +437,7 @@ public final class JdbcRepositoryContract {
                 Duration.ofMinutes(30));
         assertNotNull(legacyClaim);
         RuntimeLease legacyLease = new RuntimeLease(prefix + "-legacy",
-                URI.create("http://127.0.0.1:4097"), prefix + "-legacy-token",
+                URI.create("http://127.0.0.1:4097"), prefix + "-legacy-token", // 【補足】seed を使わない旧方式のトークン
                 prefix + "-legacy-lease", 1);
         RuntimeBindingRecord legacyReady = first.compareAndSet(legacyClaim,
                 legacyClaim.withState(RuntimeBindingRecord.State.READY,
@@ -411,6 +450,7 @@ public final class JdbcRepositoryContract {
                 prefix + "-legacy-token");
     }
 
+    // 【補足】200 文字のプロビジョナー種別名が切り詰められずに保存・読み出しできる（列の長さが十分）ことを確認する。
     private static void verifyProvisionerKindRoundTrip(DataSource dataSource,
             String prefix) {
         String provisionerKind = "0123456789".repeat(20);
@@ -431,6 +471,8 @@ public final class JdbcRepositoryContract {
                 active.getRequest().getProvisionerKind());
     }
 
+    // 【補足】プロビジョニング seed の暗号文は作成時に一度だけ書き込まれ、操作権の取得・更新で書き直されない
+    // （AES-GCM は毎回 IV が変わるので、再暗号化されれば暗号文が変わってしまう）ことを確認する。
     private static void verifySeedCiphertextIsImmutable(
             DataSource dataSource, String prefix) throws Exception {
         RuntimeProvisionRequest request = new RuntimeProvisionRequest(
@@ -474,6 +516,7 @@ public final class JdbcRepositoryContract {
         }
     }
 
+    // 【補足】DB の生の列を読み、旧方式のトークンが暗号文として保存され（平文を含まない）、暗号鍵 ID も記録されていることを確認する。
     private static void assertLegacyTokenEncrypted(DataSource dataSource,
             String bindingId, String token) throws SQLException {
         try (Connection connection = dataSource.getConnection();
@@ -492,6 +535,11 @@ public final class JdbcRepositoryContract {
         }
     }
 
+    // 【補足】Session Repository の契約:
+    // 1. 16 並列で同じ Session の findOrCreate → 1 件だけ作られ、バインディングの有効 Session 数は 1
+    // 2. 同じ Session ID で Harness が違う要求は IllegalArgumentException（別人による乗っ取りを防ぐ）
+    // 3. テナント（スコープ）が違えば同じ Session ID でも別の Session として共存でき、findById もスコープごとに区別する
+    // 4. RELEASED にすると有効数は 0。RELEASED を READY に偽装した記録での CAS は IllegalArgumentException
     private static void verifySession(DataSource dataSource, String prefix)
             throws Exception {
         JdbcRuntimeSessionRepository first =
@@ -549,6 +597,7 @@ public final class JdbcRepositoryContract {
                                 START)));
     }
 
+    // 【補足】テナント ID だけを変えたテスト用スコープを作る（他の項目は固定値）。テナントを変えれば別の配置単位になる。
     private static RuntimeScope scope(String tenant) {
         return new RuntimeScope(tenant, "workspace", "generation",
                 "/workspace", "capability", "session");
@@ -564,6 +613,10 @@ public final class JdbcRepositoryContract {
      * Broker 再起動後に保持行を再発見する永続ストアの走査は、両方の保持種別を対象にする（#13889
      * レビュー R1-47）。1 行ずつのページ送りで、確定済みの非保持行しかないページでもカーソルを進める
      * 規則を確認する。進めなければ、もう一方の種別に届く前に走査が終わる。
+     *
+     * 【補足】保持行の 2 種類は、バックグラウンドの Shell プロセス（background_v3_process）と
+     * モニター（background_v3_monitor）。確定済みのプロセス行 3 件と PREPARED の通常行 1 件を「ノイズ」として混ぜ、
+     * 1 件ずつ最大 20 ページ走査した結果が、未確定の 2 件（shell と monitor）とちょうど一致することを確認する。
      */
     private static void verifyBackgroundProcesses(DataSource dataSource,
             String prefix) {
@@ -602,6 +655,11 @@ public final class JdbcRepositoryContract {
         assertEquals(Set.of(shell, monitor), found);
     }
 
+    // 【補足】保持行を 1 件作る補助メソッド。
+    // 1. 起動要求のツール実行（invocation）を作り、すぐに確定させる（ツール呼び出し自体は「起動した」で終わる）
+    // 2. その実行から派生したプロセス行（ID は "<invocation>:process"、dispatchMode と processOf を持つ）を受け入れる
+    // 3. settle=true なら、プロセス行も確定済み（終了済み）にする
+    // 戻り値はプロセス行の実行 ID。
     private static String admitHoldRow(RuntimeBindingRepository bindings,
             RuntimeSessionRepository sessions,
             ToolExecutionRepository executions,
@@ -632,6 +690,8 @@ public final class JdbcRepositoryContract {
         return processId;
     }
 
+    // 【補足】prefix の UTF-8 バイト列を繰り返して 32 バイトの鍵を作り、AES-GCM の SecretProtector を返す。
+    // 同じ prefix なら同じ鍵になるので、別インスタンスの Repository 同士でも暗号文を相互に復号できる。
     private static SecretProtector protector(String prefix) {
         byte[] key = new byte[32];
         byte[] source = prefix.getBytes(java.nio.charset.StandardCharsets
@@ -642,6 +702,7 @@ public final class JdbcRepositoryContract {
         return new AesGcmSecretProtector(prefix + "-key", key);
     }
 
+    // 【補足】DB の生の列を読み、プロビジョニング seed が暗号文で保存され（トークンの平文を含まない）、鍵 ID が記録されていることを確認する。
     private static void assertSeedEncrypted(DataSource dataSource,
             String bindingId, String token) throws SQLException {
         try (Connection connection = dataSource.getConnection();
@@ -659,6 +720,15 @@ public final class JdbcRepositoryContract {
         }
     }
 
+    // 【補足】ツール実行 Repository の中核の契約。長いので段落ごとに【補足】を付けている。大まかな流れ:
+    // 1. 冪等性: 同じ冪等性キーで 32 並列に findOrCreate → 実行は 1 件だけ
+    // 2. 配送権（claimDispatch）の排他・再取得・更新と、状態遷移の制約（EXECUTING から PREPARED/DISPATCHING へ戻せない）
+    // 3. 楽観的ロック: 古い版数や別の配送役による CAS は null
+    // 4. キャンセル要求 → 配送リース切れで UNKNOWN（結果不明）へ → resolveUnknown で確定
+    // 5. 冪等性キーで再検索でき、内容の違う再要求は元の実行を返す（sameRequest は false）
+    // 6. 実行 ID の大文字小文字を区別する
+    // 7. 参照（reference）・結果（result）の JSON が型・null・巨大な数値まで含めて正確に往復する
+    // 8. 以降、結果の確定・ジャーナル・保持行などの詳細（後半の【補足】参照）
     private static void verifyExecution(DataSource dataSource, String prefix)
             throws Exception {
         JdbcToolExecutionRepository first =
@@ -680,6 +750,8 @@ public final class JdbcRepositoryContract {
                 () -> first.claimDispatch(executionId,
                         prefix + "-dispatcher-a", Duration.ofNanos(1)));
 
+        // 【補足】配送権の取得: A が取得すると配送世代 1。A の再取得は同じ世代・同じ版数（冪等）。B の取得は null で、
+        // 記録は A 所有の DISPATCHING のまま。A の更新（renewDispatch）は世代を変えず版数だけ +1。
         ToolExecutionRecord ownerA = first.claimDispatch(executionId,
                 prefix + "-dispatcher-a", Duration.ofMinutes(30));
         assertEquals(1, ownerA.getDispatchGeneration());
@@ -701,6 +773,8 @@ public final class JdbcRepositoryContract {
         assertEquals(ownerA.getDispatchGeneration(),
                 renewedA.getDispatchGeneration());
         assertEquals(ownerA.getVersion() + 1, renewedA.getVersion());
+        // 【補足】EXECUTING へ進めた後は、PREPARED や DISPATCHING へ戻す遷移を IllegalArgumentException で拒否する（後戻り禁止）。
+        // 版数が古い記録での CAS、別の配送役（dispatcher-b）名義での CAS は、競合として null（更新なし）になる。
         ToolExecutionRecord executing = first.compareAndSet(renewedA,
                 renewedA.withState(ToolExecutionRecord.State.EXECUTING,
                         false),
@@ -729,6 +803,9 @@ public final class JdbcRepositoryContract {
                         false),
                 prefix + "-dispatcher-b",
                 executing.getDispatchGeneration()));
+        // 【補足】キャンセル要求: 実行中の行は CANCEL_REQUESTED になる（古い版数での要求は null）。
+        // キャンセル要求中も「稼働中」とみなされ、hasActiveByRuntimeSession / hasActiveByBinding は該当 Session・
+        // バインディング・世代でだけ true を返す。
         ToolExecutionRecord cancelling = second.requestCancel(executionId,
                 executing.getVersion());
         assertEquals(ToolExecutionRecord.State.CANCEL_REQUESTED,
@@ -744,6 +821,10 @@ public final class JdbcRepositoryContract {
         assertTrue(second.hasActiveByBinding(prefix + "-binding", 1));
         assertFalse(second.hasActiveByBinding(prefix + "-other-binding", 1));
         assertFalse(second.hasActiveByBinding(prefix + "-binding", 2));
+        // 【補足】A の配送リースを期限切れにする。実行中だった（ツールが本当に動いたか分からない）行は、
+        // 他者に引き継がれて再実行されるのではなく UNKNOWN（結果不明）になり、配送役は A のまま記録される。
+        // 以後は誰も配送権を取れず、A の更新や古い記録での結果書き込みも null。resolveUnknown で結果を確定させると稼働中ではなくなる。
+        // 二重実行を避けるため「分からないものは再実行しない」という安全側の設計。
         expire(dataSource, "ma_tool_execution",
                 "dispatch_lease_until", "execution_call_id", executionId);
 
@@ -773,6 +854,9 @@ public final class JdbcRepositoryContract {
         assertNull(first.claimDispatch(executionId,
                 prefix + "-dispatcher-a", Duration.ofMinutes(1)));
 
+        // 【補足】新しいインスタンスから読み直しても確定結果が残っていること、冪等性キーで同じ実行が見つかること、
+        // 同じ冪等性キーで内容（digest）の違う要求を出すと新規作成されず元の実行が返り、sameRequest() が false になる
+        // （呼び出し側はこれで「キーの使い回し」を検出できる）ことを確認する。
         JdbcToolExecutionRepository reconstructed =
                 new JdbcToolExecutionRepository(dataSource);
         ToolExecutionRecord restored = reconstructed
@@ -787,6 +871,7 @@ public final class JdbcRepositoryContract {
         assertEquals(executionId, original.getExecutionCallId());
         assertFalse(original.sameRequest(changed));
 
+        // 【補足】大文字小文字だけが違う実行 ID は別の実行として共存できる（MySQL の照合順序で同一視しない）。
         String lowercaseId = prefix + "-case-execution";
         String uppercaseId = prefix + "-CASE-EXECUTION";
         ToolExecutionRecord lowercase = first.findOrCreate(execution(
@@ -802,6 +887,10 @@ public final class JdbcRepositoryContract {
         assertEquals(uppercaseId, second.findByExecutionCallId(uppercaseId)
                 .getExecutionCallId());
 
+        // 【補足】参照（reference）JSON の型の往復。long、null 値、"$ref" や "@type" を含む Map（JSON ライブラリが
+        // 特別扱いしがちなキー）、巨大・高精度の BigDecimal、float/double、入れ子の Map・null を含むリストを入れて、
+        // 保存→別インスタンスで読み直し後も sameRequest() が true になる（＝同じ要求と判定される）ことを確認する。
+        // 一方、NaN・無限大（JSON で表現できない）や、小数部 2049 桁（読み戻せない長さ）の値は作成時点で拒否する。
         String typesKey = prefix + "-types-idempotency";
         Map<String, Object> typedReference = new LinkedHashMap<>();
         typedReference.put("sessionId", prefix + "-types-runtime-session");
@@ -912,6 +1001,8 @@ public final class JdbcRepositoryContract {
                     prefix + "-types-digest", reshaped.getValue())),
                     reshaped.getKey());
         }
+        // 【補足】結果（result）JSON についても同様に、"$ref" を含む値、1E+400 のような double を超える数値、
+        // 長い小数を含めて正確に往復することを確認する（読み戻せない 2049 桁は withResult の時点で拒否）。
         ToolExecutionRecord typedClaim = rereader.claimDispatch(
                 typedCandidate.getExecutionCallId(),
                 prefix + "-dispatcher-a", Duration.ofMinutes(30));
@@ -945,6 +1036,9 @@ public final class JdbcRepositoryContract {
                 typedRestored.getResult()));
         assertTrue(typedRestored.sameRequest(typedCandidate));
 
+        // 【補足】配送の引き継ぎ（takeover）: PREPARED→DISPATCHING のまま（まだ実行開始前に）A のリースが切れた場合は、
+        // B が配送権を取り直せて配送世代 2 になる（実行前なので再配送しても二重実行にならない）。
+        // 以後、A の名義や世代 1 での更新・結果書き込みはすべて null（フェンシング）で、B の結果だけが確定する。
         String takeoverKey = prefix + "-takeover-idempotency";
         ToolExecutionRecord takeoverCreated = first.findOrCreate(execution(
                 prefix + "-takeover-execution", takeoverKey,
@@ -991,6 +1085,9 @@ public final class JdbcRepositoryContract {
                 secondClaim.getDispatchGeneration());
         assertEquals("success", takeoverSettled.getExecutionStatus());
 
+        // 【補足】EXECUTING の行: 同じ配送役 A が再度 claimDispatch しても記録は変わらない（版数・期限そのまま）、B は取得できない。
+        // リース切れ後も B は取得できず、行は UNKNOWN（キャンセル要求なし）になる。A の古い記録からの結果書き込みは null で、
+        // resolveUnknown でのみ確定できる。
         String executingKey = prefix + "-executing-idempotency";
         ToolExecutionRecord executingCreated = first.findOrCreate(execution(
                 prefix + "-executing-execution", executingKey,
@@ -1047,6 +1144,8 @@ public final class JdbcRepositoryContract {
         assertEquals("cancelled",
                 executingResolved.getExecutionStatus());
 
+        // 【補足】配送役自身が「結果不明」と報告した場合（withUnknown）の扱い。CAS で配送役や配送世代を書き換えることはできず、
+        // UNKNOWN は通常の CAS では確定できない。キャンセル要求は UNKNOWN のまま意図だけ記録し、版数を上げる。
         String reportedKey = prefix + "-reported-idempotency";
         ToolExecutionRecord reported = first.findOrCreate(execution(
                 prefix + "-reported-execution", reportedKey,
@@ -1104,6 +1203,8 @@ public final class JdbcRepositoryContract {
         assertEquals("cancelled", second.resolveUnknown(reportedCancel,
                 result("cancelled"), START).getExecutionStatus());
 
+        // 【補足】まだ配送されていない PREPARED の行をキャンセルすると、何も実行されていないことが確実なので
+        // 即座に SETTLED（executionStatus="cancelled"）になり、稼働中ではなくなり、以後は配送できない。
         String preparedKey = prefix + "-prepared-idempotency";
         ToolExecutionRecord prepared = first.findOrCreate(execution(
                 prefix + "-prepared-execution", preparedKey,
@@ -1120,6 +1221,8 @@ public final class JdbcRepositoryContract {
         assertNull(second.claimDispatch(prepared.getExecutionCallId(),
                 prefix + "-dispatcher-a", Duration.ofMinutes(30)));
 
+        // 【補足】ランタイムプロトコル v3 の実行を PREPARED のままキャンセルした場合、結果は "not_started" になり、
+        // 参照の runtimeProtocol / inputDigest が保持され、結果には値が null の "capture" キーが入ることを確認する。
         ToolExecutionRecord v3 = first.findOrCreate(ToolExecutionRecord.prepared(
                 prefix + "-v3-execution", prefix + "-v3-idempotency", prefix + "-v3-binding", 1,
                 prefix + "-v3-harness", prefix + "-v3-runtime", prefix + "-v3-turn", prefix + "-v3-call", "outer-digest",
@@ -1133,6 +1236,7 @@ public final class JdbcRepositoryContract {
         assertTrue(v3Restored.getResult().containsKey("capture"));
         assertNull(v3Restored.getResult().get("capture"));
 
+        // 【補足】キャンセル要求フラグは「張り付く（sticky）」: 一度立ったフラグを、フラグなしの記録に偽装して CAS で消すことはできない。
         String stickyKey = prefix + "-sticky-idempotency";
         ToolExecutionRecord sticky = first.findOrCreate(execution(
                 prefix + "-sticky-execution", stickyKey,
@@ -1162,6 +1266,8 @@ public final class JdbcRepositoryContract {
                 prefix + "-collision-runtime-session"));
     }
 
+    // 【補足】配送権のフェンシング（古い所有者・古い世代の書き込みを確実に拒否する仕組み）の契約。
+    // 並行競争での一意な取得、同じ所有者 ID がリース切れ後に取り直した場合のゾンビ書き込み拒否などを確認する。
     private static void verifyExecutionFences(DataSource dataSource,
             String prefix) throws Exception {
         JdbcToolExecutionRepository first =
@@ -1174,6 +1280,10 @@ public final class JdbcRepositoryContract {
         // one of them claim a fresh execution. A missing row lock only shows up
         // when two claims interleave, so the race is repeated; with few CPUs
         // a single round rarely interleaves.
+        // 2 つのインスタンスを通じて配送役同士が競合する。行ロックにより、新しい実行の操作権を取得できるのは
+        // ちょうど 1 つだけになる。行ロックの欠落は 2 つの取得処理が交互に進んだときにしか表れないため、
+        // 競合を繰り返す。CPU 数が少ないと、1 回だけでは交互に進むことはまれである。
+        // 【補足】40 ラウンド × 32 並列で claimDispatch し、各ラウンドで成功（非 null）が 1 件だけであることを確認する。
         for (int round = 0; round < 40; round++) {
             String raced = first.findOrCreate(execution(
                     prefix + "-race-execution-" + round,
@@ -1191,6 +1301,9 @@ public final class JdbcRepositoryContract {
         // holding generation 1 is refused even after re-reading the row.
         // 同じ所有者 ID がリース失効後に操作権を取り直す。世代 1 を持ったままの書き込み元は、
         // 行を読み直しても拒否される。
+        // 【補足】「ゾンビ」＝リースが切れたことに気付かず動き続けている古い配送役。所有者 ID が同じでも、
+        // 配送世代（1 → 2）で区別するので、世代 1 のつもりで書き込む古い処理は拒否される。所有者 ID だけで判定すると、
+        // 同じプロセスの古いスレッドと新しいスレッドを区別できない。
         String zombie = first.findOrCreate(execution(
                 prefix + "-zombie-execution", prefix + "-zombie-idempotency",
                 prefix + "-zombie-digest")).getExecutionCallId();
@@ -1211,6 +1324,7 @@ public final class JdbcRepositoryContract {
 
         // A settled result is final, also for the owner that wrote it.
         // 確定した結果は書き込んだ所有者自身にとっても最終結果である。
+        // 【補足】確定後は、結果の上書き・キャンセル要求・リース更新・resolveUnknown のすべてが null（何も変わらない）。
         ToolExecutionRecord settled = second.compareAndSet(generationTwo,
                 generationTwo.withResult(result("success"), 0, START), owner,
                 2);
@@ -1228,6 +1342,7 @@ public final class JdbcRepositoryContract {
         // only resolveUnknown at the current version leaves that state.
         // 所有者が自分の呼び出しを UNKNOWN で保留しても操作権は維持する。ただしその状態から抜けるには、
         // 現在のバージョンで resolveUnknown を実行する必要がある。
+        // 【補足】キャンセル要求を 2 回出しても 2 回目は版数を変えない（冪等）ことも、ここで確認している。
         String parked = first.findOrCreate(execution(
                 prefix + "-parked-execution", prefix + "-parked-idempotency",
                 prefix + "-parked-digest")).getExecutionCallId();
@@ -1259,6 +1374,8 @@ public final class JdbcRepositoryContract {
         // that belongs to another request is refused loudly.
         // 新規の PREPARED 候補だけを挿入する。別の要求に属する executionCallId は明示的なエラーで拒否
         // する。
+        // 【補足】拒否されるのは: 既存の実行 ID を別の冪等性キーで使い回す、版数が新規作成時の値でない、状態が PREPARED でない、
+        // 結果を持っている、配送役が付いている、のいずれかの「新規でない」候補。
         assertThrows(IllegalArgumentException.class,
                 () -> first.findOrCreate(execution(zombie,
                         prefix + "-reused-idempotency",
@@ -1290,6 +1407,9 @@ public final class JdbcRepositoryContract {
                                 1, ToolExecutionRecord.State.PREPARED)));
     }
 
+    // 【補足】偽装した記録（スナップショット）による更新を拒否する契約。版数・所有者・世代を合わせていても、
+    // 要求内容（digest）・参照・冪等性キー・バインディング・ランタイム世代・Harness・リース期限のどれかが
+    // DB と食い違う記録での CAS は null になる。また DB の値を直接改ざんした行を読み出さないことも確認する。
     private static void verifyExecutionForgeries(DataSource dataSource,
             String prefix) throws Exception {
         JdbcToolExecutionRepository repository =
@@ -1307,6 +1427,7 @@ public final class JdbcRepositoryContract {
         // match the stored identity, reference, and lease.
         // 保存済みのバージョン、所有者、世代と一致するスナップショットでも、さらに識別情報、参照、
         // リースの一致が必要である。
+        // 【補足】forgeries の各要素は「1 項目だけ DB と違う偽装記録」。どれを期待値にして CAS しても null になることを確認する。
         ToolExecutionRecord otherDigest = execution(id, key,
                 prefix + "-other-digest").withDispatch(owner,
                         claim.getDispatchLeaseUntil(), generation,
@@ -1353,6 +1474,9 @@ public final class JdbcRepositoryContract {
         // and its result sequence never moves backwards.
         // 置換後もスナップショットの識別情報、操作権、バージョンを保ち、結果のシーケンスを後戻りさせ
         // ない。
+        // 【補足】こちらは「更新後の値」側の検査で、識別情報やリースの変更、版数の手動変更、結果シーケンスの後退を
+        // 含む置換は（競合ではなく呼び出しの誤りとして）IllegalArgumentException になる。
+        // 最後に、識別情報の違う記録での resolveUnknown も null になることを確認する。
         ToolExecutionRecord executing = claim.withState(
                 ToolExecutionRecord.State.EXECUTING, false);
         assertThrows(IllegalArgumentException.class,
@@ -1384,6 +1508,8 @@ public final class JdbcRepositoryContract {
         // H2 は末尾空白を区別するが、MySQL の utf8mb4_bin は PAD SPACE である。SQL で同じとみなされた別
         // の表記は Java の識別情報検査で拒否し、データベースで完全に不一致なら null を返す。
         // どちらの経路も改変された行は返さない。
+        // 【補足】冪等性キーや実行 ID の末尾に空白を足す改ざんをし、H2 なら検索結果が null、MySQL など PAD SPACE の DB なら
+        // SQL では一致してしまうが Java 側の完全一致検査が「ハッシュ衝突」として IllegalStateException を投げることを確認する。
         boolean padSpace;
         try (Connection connection = dataSource.getConnection()) {
             padSpace = !"H2".equals(connection.getMetaData().getDatabaseProductName());
@@ -1421,6 +1547,11 @@ public final class JdbcRepositoryContract {
         // reading the record validates it before the reference guard runs. A
         // valid identity that disagrees with the reference still trips the
         // guard, and the raw exact lookup now finds the active row under it.
+        // runtime-session の改ざん値は（末尾空白を含まない）受理可能な値のままにしておく必要がある。
+        // 記録の読み込みでは参照の検査より前に値の妥当性を検証するためである。参照と食い違う正当な識別情報は
+        // それでも検査に引っかかり、生の値での完全一致検索では、改ざん後の値の下で有効な行が見つかる。
+        // 【補足】つまり findByExecutionCallId は「列の runtime_session_id と参照 JSON の sessionId の不一致」を検出して拒否し、
+        // hasActiveByRuntimeSession は列の値だけで検索するので改ざん後の Session ID で稼働中の行が見つかる。
         tamper(dataSource, "runtime_session_id", "execution_call_id", id,
                 prefix + "-other-session");
         assertEquals("reference identity does not match execution identity",
@@ -1431,6 +1562,8 @@ public final class JdbcRepositoryContract {
                 prefix + "-other-session"));
     }
 
+    // 【補足】PREPARED のツール実行候補を作る。冪等性キー "<接頭辞>-idempotency" から接頭辞を取り出し、
+    // バインディング・Harness・Session・ターン・ツール呼び出しの ID をその接頭辞から機械的に作る。
     private static ToolExecutionRecord execution(String executionCallId,
             String idempotencyKey, String digest) {
         String prefix = idempotencyKey.substring(0,
@@ -1449,6 +1582,7 @@ public final class JdbcRepositoryContract {
                 List.of("durable", "result"));
     }
 
+    // 【補足】指定行のリース期限列を 2000 年に書き換え、リースを強制的に期限切れにする（時間経過を待たずに失効を再現する）。
     private static void expire(DataSource dataSource, String table,
             String leaseColumn, String idColumn, String id)
             throws SQLException {
@@ -1464,6 +1598,7 @@ public final class JdbcRepositoryContract {
         }
     }
 
+    // 【補足】ma_tool_execution の 1 行の任意の列を SQL で直接書き換える（DB 上の改ざん・破損を再現する）。
     private static void tamper(DataSource dataSource, String column,
             String selectorColumn, String selectorValue, String value) throws SQLException {
         try (Connection connection = dataSource.getConnection();
@@ -1476,6 +1611,8 @@ public final class JdbcRepositoryContract {
         }
     }
 
+    // 【補足】operation を count 回、8 スレッドのプールで並行実行し、結果を index 順のリストで返す。
+    // invokeAll は全タスクの完了を待つ。いずれかが例外なら future.get() が ExecutionException を投げてテストが失敗する。
     private static <T> List<T> invokeConcurrently(int count,
             IndexedOperation<T> operation) throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(8);
@@ -1496,6 +1633,7 @@ public final class JdbcRepositoryContract {
         }
     }
 
+    // 【補足】番号を受け取って値を返し、検査例外も投げられる関数型インターフェース（java.util.function.IntFunction は例外を投げられないため）。
     @FunctionalInterface
     private interface IndexedOperation<T> {
         public T run(int index) throws Exception;

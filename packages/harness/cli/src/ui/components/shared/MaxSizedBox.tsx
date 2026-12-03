@@ -14,6 +14,13 @@ import { isNarrowWidth } from '../../utils/isNarrowWidth.js';
 import { Command } from '../../key/keyBindings.js';
 import { formatCommand } from '../../key/keybindingUtils.js';
 
+// 【補足】このファイルの役割: 長いツール出力などを決められた高さに収めて表示する箱。
+// はみ出した部分は隠し、「... first N lines hidden (キー to show) ...」のような省略表示を出す。
+// - 何行隠れるかは自分では測らず、呼び出し側（主に ./SlicingMaxSizedBox.tsx）が事前に行を切り詰めて
+//   その数を additionalHiddenLinesCount で渡す設計になっている。
+// - 隠れた行があるあいだは OverflowContext に自分の ID を登録する。これにより画面全体で
+//   「どこかが省略されている」ことが分かり、../ShowMoreLines.tsx が「全文表示」キーの案内を出す。
+
 /**
  * Minimum height for the MaxSizedBox component.
  * This ensures there is room for at least one line of content as well as the
@@ -51,6 +58,9 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
   additionalHiddenLinesCount = 0,
   paddingX = 0,
 }) => {
+  // 【補足】useId() はコンポーネントインスタンスごとに一意で安定した ID を生成する React のフック。
+  // OverflowContext の Provider 外で使われると useOverflowActions() は undefined を返すので、
+  // `|| {}` で空オブジェクトにし、以降は `?.()`（存在すれば呼ぶ）で安全に呼び出す。
   const id = useId();
   const { addOverflowingId, removeOverflowingId } = useOverflowActions() || {};
 
@@ -72,6 +82,8 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
   const isNarrow = maxWidth !== undefined && isNarrowWidth(maxWidth);
   const showMoreKey = formatCommand(Command.SHOW_MORE_LINES);
 
+  // 【補足】隠れた行の有無が変わるたびに OverflowContext への登録/解除を行う。
+  // 2 つ目の useEffect はアンマウント時の解除専用（登録したままだと「省略あり」が残り続けるため）。
   useEffect(() => {
     if (totalHiddenLines > 0) {
       addOverflowingId?.(id);
@@ -87,6 +99,10 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
     [id, removeOverflowingId],
   );
 
+  // 【補足】高さ制限なしなら単に幅だけ指定して全部表示する。
+  // 制限ありなら、外側 Box で全体の最大高さ、内側 Box（overflow="hidden"）で本文の最大高さを指定し、
+  // overflowDirection に応じて省略表示を上（先頭が隠れた）または下（末尾が隠れた）に置く。
+  // 端末幅が狭いときは省略表示を短い文言にする。
   if (effectiveMaxHeight === undefined) {
     return (
       <Box flexDirection="column" width={maxWidth}>

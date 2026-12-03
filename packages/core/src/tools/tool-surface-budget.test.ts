@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 組み込みツールの「宣言サイズ予算」を固定（pin）するテスト。
+// LLM API ではツールの名前・説明文・引数スキーマ（= ツール宣言）を毎リクエスト送るため、
+// 説明文が少しずつ膨らむとコンテキストウィンドウ（トークン）とコストを毎ターン消費する。
+// そこで各ツールの JSON.stringify(tool.schema).length に上限を設け、増やすときはレビューで
+// 意識的に判断されるようにしている。また、「遅延読み込み（deferred）」のツール一覧も固定し、
+// 新しいツールの追加時にどちらかへ分類し忘れると失敗する網羅性チェックも持つ。
+// 説明文を削りすぎて重要な指示が消えないよう、残すべき文言の存在も最後に確認する。
 import { describe, expect, it } from 'vitest';
 import type { Config } from '../config/config.js';
 import type { AnyDeclarativeTool } from './tools.js';
@@ -86,12 +93,37 @@ import { OmniRecallMediaMemoryTool } from '../omni/recall-media-memory-tool.js';
  * The deferred half pins which tools stay out of the first request. A tool
  * flipping from deferred to resident is the largest per-turn cost change a
  * one-line diff can make, and it should be a visible decision in review.
+ *
+ * 日本語
+ * 残りの組み込みツール群について、1 ターンあたりのサイズ予算を定める（#12054）。
+ *
+ * 常駐（resident）ツールの説明文と引数スキーマは毎リクエスト送られるので、それぞれに予算を持たせる。
+ * これは最大の 3 ツールに対して `workflow.test.ts`・`agent-description-budget.test.ts`・
+ * `shell.test.ts` が既に課している規律と同じである。それらは各自の予算を持つのでここでは繰り返さない。
+ * このファイルはそれ以外の全組み込みツールを対象とし、末尾の網羅性チェックは、ここに分類されないまま
+ * ツールが追加されると失敗する。
+ *
+ * 計測値は `JSON.stringify(tool.schema).length` — リクエストにシリアライズされるときの宣言 — で、
+ * 下の最小構成の config で生成したツールについて測る。予算は計測値に約 2% を足して 50 単位に切り上げたもの:
+ * 一節を足す程度なら収まるが、段落を貼り付けると収まらない。ガイダンスを追加する変更で予算を上げるのは
+ * 普通のことで、気付かないうちに増えることこそがこのテストで固定したいものである。
+ * 設定によって変わる説明文は、この config で生成される形で予算を決める: ここでの `read_file` は
+ * テキスト専用の形であり、マルチモーダルなモデルにはより長い説明文が渡る。
+ *
+ * 後半の deferred（遅延）一覧は、最初のリクエストに含めないツールを固定する。ツールが deferred から
+ * resident に変わるのは、1 行の差分で起こしうる 1 ターンあたりのコスト変化として最大のものであり、
+ * レビューで目に見える判断であるべきだ。
  */
 
 /**
  * The fewest config answers that let every tool below build its declaration.
  * Anything not listed returns `undefined`, which each constructor treats as
  * "feature unconfigured" — the shape a default install presents.
+ *
+ * 日本語
+ * 下のすべてのツールが宣言を生成できるのに必要な、最小限の config の応答。
+ * ここに無いものは `undefined` を返し、各コンストラクタはそれを「機能が未設定」として扱う —
+ * デフォルトのインストール状態と同じ形である。
  */
 function minimalConfig(): Config {
   const answers: Record<string, unknown> = {
@@ -116,6 +148,10 @@ function minimalConfig(): Config {
     },
     getAgentsSettings: {},
   };
+  // 【補足】Proxy（Java の動的プロキシ java.lang.reflect.Proxy に相当）で、任意のメソッド名の呼び出しに対し
+  // answers の値を返す関数を返す。Config の全メソッドをモックしなくて済む。
+  // 'then' だけ undefined にするのは、then メソッドを持つオブジェクトは Promise とみなされ（thenable）、
+  // await や Promise.resolve に渡したときに誤って呼ばれてしまうのを防ぐため。
   return new Proxy(
     {},
     {
@@ -127,6 +163,7 @@ function minimalConfig(): Config {
   ) as Config;
 }
 
+// 【補足】宣言サイズ = スキーマ（名前・説明・引数定義）を JSON 化した文字数。実際の送信形に近い指標。
 function declarationSize(tool: AnyDeclarativeTool): number {
   return JSON.stringify(tool.schema).length;
 }
@@ -137,6 +174,13 @@ type Build = (config: Config) => AnyDeclarativeTool;
  * Tools whose schema is sent on every request whenever they are registered:
  * not deferred, or deferred but `alwaysLoad` (`exit_plan_mode` must stay
  * declared so plan mode can call it directly, #5210).
+ *
+ * 日本語
+ * 登録されている限り、毎リクエストでスキーマが送られるツール: deferred でないもの、または
+ * deferred だが `alwaysLoad` のもの（`exit_plan_mode` は plan モードから直接呼べるよう、
+ * 常に宣言されていなければならない。#5210）。
+ * 【補足】要素は [名前, 生成関数, 予算（文字数）] のタプル。`[name: string, ...]` はラベル付きタプル型で、
+ * ラベルは可読性のためだけのもの。
  */
 const RESIDENT: ReadonlyArray<[name: string, build: Build, budget: number]> = [
   ['team_create', (c) => new TeamCreateTool(c), 7_800],
@@ -171,7 +215,7 @@ const RESIDENT: ReadonlyArray<[name: string, build: Build, budget: number]> = [
   ['team_delete', (c) => new TeamDeleteTool(c), 300],
 ];
 
-/** Tools that stay out of the first request until `tool_search` loads them. */
+/** Tools that stay out of the first request until `tool_search` loads them. （`tool_search` で読み込まれるまで最初のリクエストに含めないツール。） */
 const DEFERRED: ReadonlyArray<[name: string, build: Build]> = [
   ['get_goal', (c) => new GetGoalTool(c)],
   ['list_agents', (c) => new ListAgentsTool(c)],
@@ -201,7 +245,7 @@ const DEFERRED: ReadonlyArray<[name: string, build: Build]> = [
   ['zoom_image', (c) => new ZoomImageTool(c)],
 ];
 
-/** Built-in tool names that are measured elsewhere, or not measurable here. */
+/** Built-in tool names that are measured elsewhere, or not measurable here. （別のテストで計測している、またはここでは計測できない組み込みツール名。値はその理由・計測場所。） */
 const NOT_BUDGETED_HERE: Readonly<Record<string, string>> = {
   [ToolNames.AGENT]: 'agent-description-budget.test.ts',
   [ToolNames.SHELL]: 'shell.test.ts, per shell shape',
@@ -212,13 +256,15 @@ const NOT_BUDGETED_HERE: Readonly<Record<string, string>> = {
   [ToolNames.MEMORY]: 'legacy name, no longer registered as a tool',
 };
 
-/** Media-policy tools are generated from settings, so their size is not fixed. */
+/** Media-policy tools are generated from settings, so their size is not fixed. （メディアポリシー系ツールは設定から生成されるのでサイズが固定でない。） */
 function isMediaPolicyTool(name: string): boolean {
   return (
     name.startsWith('omni_') && name !== ToolNames.OMNI_RECALL_MEDIA_MEMORY
   );
 }
 
+// 【補足】describe.each で RESIDENT の各ツールごとに describe ブロックを作り、
+// 「常駐していること（deferred でない、または alwaysLoad）」と「宣言サイズが予算以内」を検証する。
 describe('built-in tool surface budget (#12054)', () => {
   describe.each(RESIDENT)('%s', (_name, build, budget) => {
     it('is sent with every request', () => {
@@ -233,12 +279,17 @@ describe('built-in tool surface budget (#12054)', () => {
     });
   });
 
+  // 【補足】DEFERRED のツールは shouldDefer が true かつ alwaysLoad が false（最初のリクエストに含まれない）ことを確認する。
+  // deferred ツールは、モデルが tool_search ツールで検索して初めてスキーマが読み込まれる。
   it.each(DEFERRED)('%s stays deferred', (_name, build) => {
     const tool = build(minimalConfig());
     expect(tool.shouldDefer).toBe(true);
     expect(tool.alwaysLoad).toBe(false);
   });
 
+  // 【補足】網羅性チェック: ToolNames の全ツール名が RESIDENT・DEFERRED・NOT_BUDGETED_HERE のどれかに
+  // 分類されていることを確認する（設定から生成される omni_ 系メディアポリシーツールは除く）。
+  // 新しいツールを追加したのに予算を付け忘れると、ここで失敗して気付ける。
   it('places every built-in tool name', () => {
     const placed = new Set<string>([
       ...[...RESIDENT, ...DEFERRED].map(
@@ -259,6 +310,11 @@ describe('built-in tool surface budget (#12054)', () => {
  * #12054 removed restatements from these descriptions; what remains is the
  * contract the model calls against, and a smaller declaration would pass
  * every ceiling above.
+ *
+ * 日本語
+ * 予算のもう半分: 予算を満たすために説明文を削るとき、削ってはいけない一節。
+ * #12054 でこれらの説明文から言い換え・重複が取り除かれた。残っているのはモデルが呼び出しの拠り所に
+ * する契約であり、宣言を小さくするだけなら上のすべての上限をすり抜けてしまう（ので内容でも確認する）。
  */
 describe('trimmed descriptions keep their load-bearing clauses (#12054)', () => {
   it.each([

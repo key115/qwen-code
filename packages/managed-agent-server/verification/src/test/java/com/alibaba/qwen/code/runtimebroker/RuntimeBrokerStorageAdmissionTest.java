@@ -31,11 +31,26 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: ランタイム作成前の「ストレージ受付（admission）」段階でのエラー処理を検証する単体テスト。
+// warm（ランタイムの準備）の流れは大まかに:
+//   (1) DB にバインディング（PROVISIONING 状態・seed 付き）を作る/見つける
+//   (2) reserveResource（受付・予約: ストレージの空きや混雑を確認。ここではまだ何も作らない＝pre-create）
+//   (3) ensureResource（外部リソースを実際に作る/確保する）→ (4) provision（ワーカー起動）
+// 確認したいのは主に次の 2 点:
+// - (2) で「混雑中/容量不足/一時的に利用不可」など再試行可能な理由で断られたら、バインディングを PROVISIONING のまま、
+//   同じ seed（起動用の識別情報）・同じ世代番号で残し、何度リトライしても Broker を再起動しても同じ ID で再開できる。
+// - (3) に入った後の失敗は、リソースが半端に作られた可能性があるので、種類によっては RECOVERY_BLOCKED（自動復旧停止）にする。
+// AdmissionProvisioner（ファイル末尾）は admit / ensureFailure を差し替えて各段階の失敗を再現するスタブ。
 class RuntimeBrokerStorageAdmissionTest {
     private static final RuntimeScope SCOPE = new RuntimeScope("tenant", "workspace", "1", "/workspace",
             WorkspaceExecutionProfile.CAPABILITY_DIGEST, "session");
     private static final AesGcmSecretProtector PROTECTOR = new AesGcmSecretProtector("test-key", new byte[32]);
 
+    // 【補足】受付段階で workspace_busy（他の操作が使用中）を返し続けるケース。
+    // Broker を 2 回作り直し（＝再起動）、各回で 2 回ずつ warm しても、状態・世代・seed は元のまま、
+    // 操作所有者もハンドルも残らず、ensureResource は一度も呼ばれない（何も作らない）。
+    // 最後に受付を通すと ensure が 1 回だけ呼ばれ、そのとき使われる seed が最初に作った seed と同一であることを確認する。
+    // （ensureFailure の既定値 workspace_migrating により warm 自体はそこで失敗するが、ここでは seed の同一性が目的）
     @Test
     void preCreateBusyPreservesTheOriginalIdentityAcrossRetriesAndBrokerRestart() {
         DataSource source = database();
@@ -68,6 +83,8 @@ class RuntimeBrokerStorageAdmissionTest {
         assertEquals(original.getProvisionSeed(), provisioner.createdWith);
     }
 
+    // 【補足】プロビジョナー種別ごとの「容量不足（503・再試行可）」でも、上と同じく元の seed が保たれることを確認する。
+    // @CsvSource は 1 行が 1 回分の引数（kind, code）になる。
     @ParameterizedTest
     @CsvSource({
             "ssh-process, ssh_runtime_busy",
@@ -103,6 +120,7 @@ class RuntimeBrokerStorageAdmissionTest {
         assertEquals(original.getProvisionSeed(), provisioner.createdWith);
     }
 
+    // 【補足】外部ランタイム提供元が一時的に利用不可（runtime_external_unavailable）の場合も、受付段階なら元の seed を保つ。
     @Test
     void preCreateUnavailablePreservesTheOriginalSeedAcrossRetriesAndBrokerRestart() {
         DataSource source = database();
@@ -135,6 +153,9 @@ class RuntimeBrokerStorageAdmissionTest {
         assertEquals(original.getProvisionSeed(), provisioner.createdWith);
     }
 
+    // 【補足】external-scratch 種別で、ensureResource に入った後に「利用不可（再試行可）」が起きるケース。
+    // この種別は ensure 後でも RECOVERY_BLOCKED にせず PROVISIONING のまま再試行可能（ensure が毎回呼ばれ計 2 回）。
+    // 最後に再試行不可（retryable=false）の workspace_migrating にすると RECOVERY_BLOCKED になる。
     @Test
     void externalUnavailableAfterEnteringEnsurePreservesTheOriginalSeedAcrossBrokerRounds() {
         DataSource source = database();
@@ -168,6 +189,9 @@ class RuntimeBrokerStorageAdmissionTest {
         assertEquals(original.getProvisionSeed(), provisioner.createdWith);
     }
 
+    // 【補足】既にリソースハンドルが DB に保存済み（＝外部リソース作成済み）のバインディングで、受付が再試行可能エラーになるケース。
+    // ハンドルは消されず残り、後で同じリソースを引き継ぎ（adopt）できる状態が Broker を跨いでも保たれることを確認する。
+    // 準備: claimOperation（操作権取得）→ ハンドル書き込み → releaseOperation（操作権返却）で「作成済み」状態を作る。
     @ParameterizedTest
     @CsvSource({
             "runtime_external_unavailable",
@@ -234,6 +258,8 @@ class RuntimeBrokerStorageAdmissionTest {
         assertEquals(1, provisioner.ensureCalls);
     }
 
+    // 【補足】ensure に入った後で workspace_busy が来た場合は、受付段階用の「再試行してよい」扱いを受けず、
+    // runtime_broker_recovery_blocked（自動復旧停止）になることを確認する。リソースが半端に作られた可能性があるため。
     @Test
     void busyAfterEnteringEnsureDoesNotReceiveThePreCreateRetryException() {
         DataSource source = database();
@@ -251,6 +277,12 @@ class RuntimeBrokerStorageAdmissionTest {
         assertEquals(1, provisioner.ensureCalls);
     }
 
+    // 【補足】受付処理中に操作リース（operation lease: 操作権の有効期限）が切れた場合の安全性テスト。
+    // - 受付中に 200ms 待つ間、リース更新（renewal）が DB 行を書き換えていない（version 不変）＝受付と更新が競合しない
+    // - 受付の最後に DB 上のリース期限を過去日付に書き換え、「期限切れ」を強制する
+    // 期待: warm は runtime_provision_fenced（期限切れで操作権を失った＝フェンスされた）で失敗し、
+    // ensure は呼ばれず何も作られない。バインディングは PROVISIONING・元の seed のまま残る。
+    // 無いと困ること: 期限切れ後も処理を続けると、操作権を引き継いだ別 Broker と二重にリソースを作ってしまう。
     @Test
     void admissionDoesNotCompeteWithRenewalAndExpiredAdmissionCreatesNothing() {
         DataSource source = database();
@@ -276,6 +308,8 @@ class RuntimeBrokerStorageAdmissionTest {
         assertEquals(RuntimeBindingRecord.State.PROVISIONING, bindings.findById(original.getBindingId()).getState());
     }
 
+    // 【補足】テスト用の Broker サービスを作る。BrokerServiceTestAccess はテスト専用の生成口で、
+    // 時計（Clock）や操作リース期間（duration）、実行 ID 生成器を外から注入できる。
     private static RuntimeBrokerService broker(RuntimeProvisioner provisioner,
             RuntimeBindingRepository bindings, DataSource source, Clock clock, Duration duration) {
         return com.alibaba.qwen.code.runtimebroker.service.BrokerServiceTestAccess.create(ignored -> CompletableFuture.completedFuture(SCOPE), provisioner,
@@ -291,6 +325,7 @@ class RuntimeBrokerStorageAdmissionTest {
         return source;
     }
 
+    // 【補足】DB を直接 UPDATE して、バインディングの操作リース期限を 2000 年に設定する（＝強制的に期限切れにする）。
     private static void expireOperationLease(DataSource source, String bindingId) {
         try (Connection connection = source.getConnection();
                 PreparedStatement statement = connection.prepareStatement(
@@ -303,6 +338,7 @@ class RuntimeBrokerStorageAdmissionTest {
         }
     }
 
+    // 【補足】join() は失敗を CompletionException に包むので、その原因（RuntimeBrokerException）を取り出す。
     private static RuntimeBrokerException failure(CompletionStage<?> stage) {
         return (RuntimeBrokerException) assertThrows(CompletionException.class,
                 () -> stage.toCompletableFuture().join()).getCause();
@@ -312,6 +348,10 @@ class RuntimeBrokerStorageAdmissionTest {
         return new RuntimeBrokerException(409, "workspace_busy", "Workspace is not available for this operation.", true);
     }
 
+    // 【補足】受付と作成の各段階の挙動を差し替え可能なプロビジョナーのスタブ。
+    // - admit: reserveResource（受付）で呼ばれる処理。例外を投げると受付拒否を再現できる
+    // - ensureFailure: ensureResource が返す失敗（既定は再試行不可の workspace_migrating）。呼ばれた回数と seed を記録する
+    // - provision（ワーカー起動）は呼ばれてはならない
     private static final class AdmissionProvisioner implements RuntimeProvisioner {
         private String provisionerKind = "local-process";
         private Consumer<RuntimeBindingRecord> admit = binding -> { };

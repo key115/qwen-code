@@ -8,6 +8,12 @@
 import { themeManager } from './themes/theme-manager.js';
 import type { ColorsTheme } from './themes/theme.js';
 
+// 【補足】このファイルの役割: UI 全体で使う色のパレット Colors を提供する。
+// 各プロパティは getter（`get X()`）になっており、参照されるたびに themeManager から
+// 「現在アクティブなテーマ」の色を読み出す。そのため /theme でテーマを切り替えると、
+// Colors を参照しているコンポーネントは再描画時に自動的に新しい色になる（固定値だと切り替わらない）。
+// Background / DarkGray / InputBackground / MessageBackground だけは getColors() 経由で、
+// 実際の端末背景色に合わせて補正した値（背景色そのもの・灰色との中間色）を返す。
 export const Colors: ColorsTheme = {
   get type() {
     return themeManager.getActiveTheme().colors.type;

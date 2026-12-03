@@ -34,13 +34,31 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: SshConnectionManager（runtime-ssh モジュール）の単体テスト。
+// SshConnectionManager はブローカーとリモート SSH ノードの間の接続を管理する部品で、
+// OpenSSH の ControlMaster（1 本のマスター接続を複数コマンドで共有する多重化機能）を使い、
+// (a) リモートの `managed-runtime-bootstrap` に JSON を stdin で渡す bootstrap()、
+// (b) リモートワーカーのポートへのローカル転送（ssh -O forward -L）を張る resolveEndpoint()、
+// (c) ツール公開エンドポイントへの逆方向転送（-R）、を担う。
+// 実際の ssh は実行せず、CommandRunner（ssh コマンドの引数リストと stdin を受け取るラムダ）を差し替えて、
+// 「どの ssh コマンドが何回発行されたか」「状態ファイル（*.forwards.json の転送一覧）に何が書かれたか」を検証する。
+// 主な観点: ブローカー再起動後に既存の転送を引き継ぐ（adopt）、秘密情報をコマンドライン引数に載せない、
+// 1 つのノードの遅延が他の処理を止めない、転送の後始末を確実に行う、など。
 @DisabledOnOs(OS.WINDOWS)
 class SshConnectionManagerTest {
     @TempDir
     Path controlDirectory;
+    // 【補足】テスト用ノード。qwenEntry にわざとシングルクォート（qwen's）と空白を含め、
+    // リモートシェル用のクォート処理が正しいかを keepsCredentials... のテストで確認する。
     private static final SshRuntimeNode NODE = new SshRuntimeNode("linux", "Linux", "worker-linux", "/opt/node",
             "/opt/qwen's cli/cli.js", "/var/tmp/qwen", List.of("/workspace"), 34561);
 
+    // 【補足】ブローカー再起動後に、前回の転送（forward）を状態ファイルから引き継ぐ（adopt）ことを確認する。
+    // 1. 1 つ目のマネージャーで 2 つのリースの転送を張り、close する（survivingMaster によりマスター接続は生き残る）。
+    // 2. 同じ制御ディレクトリで新しいマネージャーを作り、同じリースを登録し直す。
+    // 3. first を forget すると、元のローカルポートの転送が cancel される（引き継いだ情報で後片付けできる）。
+    // 4. peer は再転送せず元のエンドポイントのまま。forward は合計 2 回、マスター接続（-N）の確立は 1 回だけ。
+    // 引き継げないと、再起動のたびに古い転送ポートがリークし、接続先 URL も変わってしまう。
     @Test
     void adoptsPersistedForwardsAndRetiresTheOriginalPortWithoutResolvingItAgain() {
         var commands = new ArrayList<List<String>>();
@@ -69,6 +87,12 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】転送を張る前に「意図（ready:false）」を状態ファイルへ書き、応答が失われた場合も再起動後に整合を取ることを確認する。
+    // 1. 最初の forward コマンドは実行はされるが、応答が失われた（例外）ことにする。その時点で状態ファイルには ready:false がある。
+    // 2. 再起動後のマネージャーは、失われた古い転送をまず cancel してから forward し直す（forward → cancel → forward の順）。
+    // 3. 成功後は ready:true、forget 後は転送一覧が空になる。
+    // 先に意図を書かないと、応答喪失時に「張られたかもしれない転送」を把握できず、ポートがリークする。
+    // 下の runner は survivingMaster をラップ（デコレート）し、最初の forward だけ応答喪失を模擬する。
     @Test
     void persistsIntentBeforeForwardingAndReconcilesALostReplyAfterAdoption() throws Exception {
         var commands = new ArrayList<List<String>>();
@@ -106,6 +130,9 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】状態ファイル（転送一覧）が壊れている（"{}"）場合、生きているマスター接続の引き継ぎを拒否し
+    // "ssh_runtime_identity_conflict" で失敗すること、新たな転送（リスナー）を作らないことを確認する。
+    // 内容が不明なまま進めると、把握できない転送が増え続けるため fail-closed にしている。
     @Test
     void corruptInventoryRefusesLiveMasterAdoptionWithoutCreatingMoreListeners() throws Exception {
         var commands = new ArrayList<List<String>>();
@@ -124,12 +151,18 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】制御ディレクトリ内の転送一覧ファイル（*.forwards.json）のパスを返すヘルパー。
     private Path inventory() throws java.io.IOException {
         try (var files = Files.list(controlDirectory)) {
             return files.filter(file -> file.getFileName().toString().endsWith(".forwards.json")).findFirst().orElseThrow();
         }
     }
 
+    // 【補足】「マネージャーを閉じてもマスター接続が生き残る」状況を模擬する偽 CommandRunner。
+    // - 全コマンドを commands に記録する。
+    // - マスター接続の確立（-N を含む）では、-S で指定された制御ソケットのパスに所有者専用のファイルを作る
+    //   （＝ソケットが存在する状態）。
+    // - "-O exit"（マスター終了）だけは失敗（255）を返すので、close 後も制御ソケットが残る。
     private static SshConnectionManager.CommandRunner survivingMaster(List<List<String>> commands) {
         return (command, input, timeout) -> {
             commands.add(command);
@@ -145,6 +178,10 @@ class SshConnectionManagerTest {
         };
     }
 
+    // 【補足】(1) 同じ制御ディレクトリを使えるマネージャー（コントローラー）は 1 つだけであること、
+    // (2) 前回と設定が変わったノード（ホスト名や状態ディレクトリの変更＝構成のずれ）は、ssh を一切実行せずに拒否すること、を確認する。
+    // (1) は controller.lock のファイルロックで実現され、2 つ目は "ssh_runtime_controller_busy" になる。
+    // (2) で ssh を呼ぶと、素性の分からない既存マスター接続に別ホスト向けの操作をしてしまう危険がある。
     @Test
     void admitsOneControllerAndRejectsConfigurationDriftBeforeTouchingSsh() {
         Path shared = controlDirectory.resolve("stable");
@@ -173,6 +210,11 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】close() は実行中の bootstrap が終わるまでコントローラーの所有権（ロック）を手放さないことを確認する。
+    // 1. bootstrap を別スレッドで開始し、CountDownLatch で途中停止させる。
+    // 2. close() を呼ぶと 100ms では終わらず（TimeoutException）、その間に新しいマネージャーを作ると busy で拒否される。
+    // 3. bootstrap を解放すると close も完了し、その後は新しいマネージャーで正常に bootstrap できる。
+    // 実行中に所有権を手放すと、2 つのブローカーが同じ SSH 状態を同時に操作してしまうため。
     @Test
     void closeRetainsControllerOwnershipUntilTheInFlightBootstrapFinishes() throws Exception {
         var entered = new CountDownLatch(1);
@@ -216,6 +258,10 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】HostCommandRunner（実プロセスを起動する本物の実行器）の確認。
+    // `sleep 2 &` のようにバックグラウンドへ切り離された子プロセスが stdout を継承していても、
+    // 親シェルの終了時点で結果を返し、子が終わるまで（パイプが閉じるまで）待ち続けないことを確認する。
+    // `ssh -f`（バックグラウンド化するマスター接続）を起動したときに呼び出しがハングしないために必要。
     @Test
     void aDetachedControlProcessCannotKeepAJavaStdoutPipeOpen() {
         var result = HostCommandRunner.run(List.of("/bin/sh", "-c", "sleep 2 &"),
@@ -224,6 +270,11 @@ class SshConnectionManagerTest {
         assertEquals(0, result.stdout().length);
     }
 
+    // 【補足】ForkJoinPool の共通プール（common pool）がほぼ埋まっていても、HostCommandRunner が
+    // 子プロセスへ stdin を書き込めることを確認する。
+    // 共通プールの並列度を 2 に絞った別の JVM（java -cp ... StdinProbe）を起動し、その中で検証する
+    // （並列度は JVM 起動時にしか設定できないため、テスト本体の JVM では再現できない）。
+    // 共通プールに依存して stdin を書く実装だと、プールが埋まったときにデッドロックしてしまう。
     @Test
     void writesStdinWhenTheCommonPoolHasOnlyOneFreeWorker() throws Exception {
         Process probe = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
@@ -239,6 +290,8 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】上のテストが別 JVM で実行するエントリーポイント。共通プールのワーカー 1 つを意図的に塞いだ状態で
+    // /bin/cat に入力を渡し、同じ内容が stdout に戻ってくるかを確かめる。失敗時は例外で終了コードが非 0 になる。
     public static final class StdinProbe {
         public static void main(String[] arguments) throws Exception {
             var entered = new CountDownLatch(1);
@@ -268,6 +321,14 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】bootstrap の安全性に関わるコマンド組み立てを確認する。
+    // - トークン等の秘密情報は stdin の JSON でのみ渡し、ssh の引数（ps などで他ユーザーから見える）には含めない。
+    // - ssh オプション: StrictHostKeyChecking=yes（未知のホスト鍵を拒否）、BatchMode=yes（パスワード入力待ちをしない）、
+    //   ForwardAgent=no（SSH エージェントをリモートへ転送しない）。
+    // - リモートで実行するコマンドは、信頼済みの設定パス（node と cli.js）だけをシングルクォートで安全にクォートする。
+    //   ' を含むパスは '\'' の形にエスケープされる（シェルの定番の書き方）。
+    // - 最初のコマンド（マスター接続）に逆方向転送 34561→8080 が含まれ、ワーカーから見た公開 URL は 127.0.0.1:34561 になる。
+    // - close では自分のマスター接続を exit するだけで、リモートのワーカーは stop しない。
     @Test
     void keepsCredentialsInStdinAndQuotesOnlyTrustedRemoteEntryPaths() {
         var commands = new ArrayList<List<String>>();
@@ -299,6 +360,9 @@ class SshConnectionManagerTest {
         assertFalse(commands.getLast().contains("stop"), "Broker close only closes its own SSH connection");
     }
 
+    // 【補足】マスター接続が切れた（-O check が 255 を返した）場合に、接続と転送を張り直すだけで
+    // リースの識別情報（エンドポイント等）は変えず、ワーカーの起動（managed-runtime-bootstrap）もしないことを確認する。
+    // 接続が健全な間は 2 回目の resolveEndpoint で同じ URL を再利用し、forward を増やさないことも確認している。
     @Test
     void reconnectsTunnelsWithoutChangingLeaseIdentityOrLaunchingAWorker() {
         var commands = new ArrayList<List<String>>();
@@ -326,6 +390,9 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】別ノードのワーカーが同じリモートポート（41234）を使っていても、ノードごとに別の転送として扱うことを確認する。
+    // forward コマンドの最後の引数（接続先ホスト）がそれぞれ worker-linux / worker-mac になる。
+    // また、登録済みリースを別ノードに登録し直すことは拒否する（リースとノードの対応を勝手に変えない）。
     @Test
     void routesTwoNodesWithTheSameRemotePortIndependently() {
         var commands = new ArrayList<List<String>>();
@@ -348,6 +415,9 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】未登録のリースはエンドポイントを解決せず拒否し、registerDirect()（ローカルのワーカー用。転送不要）で
+    // 明示的に登録したリースだけをそのまま返すことを確認する。direct 登録済みのリースを SSH ノードに登録し直すのも拒否する。
+    // runner は呼ばれたら失敗するので、これらがすべて ssh を使わずに判定されることも保証される。
     @Test
     void refusesEveryUnknownLeaseAndDirectsOnlyExplicitlyRegisteredLocalLeases() {
         var lease = new RuntimeLease("unknown", URI.create("http://127.0.0.1:41234"), "token", "lease", 1);
@@ -360,6 +430,9 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】同じノードで bootstrap（ワーカー起動などの制御）が長時間止まっていても、
+    // そのノード上の既存ワーカーへの通信（resolveEndpoint）は待たされずに 1 秒以内に返ることを確認する。
+    // 制御処理とランタイム通信が同じロックを共有していると、起動待ちの間に全 Session の通信が止まってしまうため。
     @Test
     void aBlockedBootstrapDoesNotBlockRuntimeTrafficOnTheSameNode() throws Exception {
         var entered = new CountDownLatch(1);
@@ -394,6 +467,9 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】同じリモートエンドポイントを共有する 2 つのリースは 1 つの転送を共用し、
+    // forget() で cancel されるのは「その転送を使う最後のリース」が忘れられたときだけであることを確認する（参照カウント的な動き）。
+    // 2 回目の forget(second) は何もしない（冪等）。registerDirect したリースも forget で解決不能になる。
     @Test
     void forgetCancelsOnlyTheLastRouteUsingAForwardAndRemovesDirectLeases() {
         var commands = new ArrayList<List<String>>();
@@ -425,6 +501,12 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】転送の cancel に失敗した場合の扱いを確認する。
+    // 偽 runner は forward 時に実際にそのローカルポートで ServerSocket を開き（＝転送のリスナーが存在する状態）、
+    // cancel は常に失敗（255）させる。
+    // 1. リスナーが残っている間は forget() が例外になり、転送は保持されたまま（同じ URL で解決できる）。
+    // 2. リスナーを閉じた後の forget() は、cancel が失敗しても「ポートが既に閉じている」ので成功扱いになる。
+    // 実際に閉じたか確認せずに忘れると、残ったリスナーにより別リースが誤って古いワーカーへつながる恐れがある。
     @Test
     void failedCancellationRetainsTheForwardUntilItsListenerIsGone() throws Exception {
         var listener = new AtomicReference<java.net.ServerSocket>();
@@ -455,6 +537,9 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】1 つのノード（NODE）へのマスター接続確立が応答しないまま止まっていても、
+    // 別ノード（second）の bootstrap は 1 秒以内に完了することを確認する（接続ロックはノード単位）。
+    // 全ノード共通のロックだと、1 台のホストの障害で全ノードが使えなくなるため。
     @Test
     void anUnresponsiveNodeDoesNotHoldTheConnectionLockForAnotherNode() throws Exception {
         var entered = new CountDownLatch(1);
@@ -488,6 +573,10 @@ class SshConnectionManagerTest {
         }
     }
 
+    // 【補足】bootstrap の応答の検証を確認する。
+    // 1. 上限（64KiB）を 1 バイト超える出力・JSON でない出力・未知のプロトコルバージョン（2）は、すべて例外で拒否する。
+    // 2. リモートが返したエラーは、既知のエラーコード（ssh_runtime_directory_conflict）と retryable だけを引き継ぎ、
+    //    message（"secret" のような機微情報を含み得る）は例外メッセージに含めない（サニタイズ）。
     @Test
     void boundsBootstrapOutputAndPreservesOnlyKnownSanitizedErrors() {
         for (byte[] output : List.of(new byte[65537], "not json".getBytes(java.nio.charset.StandardCharsets.UTF_8),
@@ -514,6 +603,8 @@ class SshConnectionManagerTest {
         return new HostCommandRunner.Result(0, new byte[0]);
     }
 
+    // 【補足】テストごとに独立した制御ディレクトリ（ランダムな UUID 名）を使うマネージャーを作るヘルパー。
+    // 同じディレクトリを共有するとコントローラーロックが衝突するため。
     private SshConnectionManager manager(URI endpoint, SshConnectionManager.CommandRunner runner) {
         return new SshConnectionManager(endpoint, controlDirectory.resolve(java.util.UUID.randomUUID().toString()), runner);
     }

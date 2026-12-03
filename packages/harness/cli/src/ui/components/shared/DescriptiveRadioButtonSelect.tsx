@@ -11,6 +11,14 @@ import { theme } from '../../semantic-colors.js';
 import { BaseSelectionList } from './BaseSelectionList.js';
 import type { SelectionListItem } from '../../hooks/useSelectionList.js';
 
+// 【補足】このファイルの役割: 各選択肢を「タイトル＋その下の説明文（灰色）」の 2 行で表示するラジオ選択。
+// キー操作・スクロール・番号表示などの共通ロジックは ./BaseSelectionList.tsx に任せ、
+// ここでは各項目の見た目（renderItem）だけを定義している。
+// 例: ../permissions/AddPermissionRules.tsx で権限ルールの保存先を選ぶ画面に使われる。
+// `<T>` はジェネリクスで、選択肢の value の型を呼び出し側が自由に決められる（Java のジェネリクスと同様）。
+
+// 【補足】SelectionListItem（key・value・disabled などの共通項目）を継承し、表示用の title と description を足した型。
+
 export interface DescriptiveRadioSelectItem<T> extends SelectionListItem<T> {
   title: string;
   description?: string;
@@ -62,6 +70,8 @@ export function DescriptiveRadioButtonSelect<T>({
   showScrollArrows = false,
   maxItemsToShow = 10,
 }: DescriptiveRadioButtonSelectProps<T>): React.JSX.Element {
+  // 【補足】renderItem の第 2 引数 titleColor は BaseSelectionList が「選択中 / 無効 / 通常」に応じて決めた色。
+  // `<BaseSelectionList<T, DescriptiveRadioSelectItem<T>>` は JSX 上で型引数を明示する書き方。
   return (
     <BaseSelectionList<T, DescriptiveRadioSelectItem<T>>
       items={items}

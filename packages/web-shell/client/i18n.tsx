@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: Web Shell（ブラウザ UI）の国際化（i18n）の中核。
+// 1. 英語メッセージカタログ EN（キー → 文字列 or 文字列生成関数）を定義する。各機能の *-messages.ts の
+//    英語辞書もスプレッド構文（`...X_MESSAGES_EN`）でここに合流させ、英語の「正本」を 1 つにまとめる。
+// 2. 英語以外（zh-CN / zh-TW / ru）は i18n-catalogs.ts の lazyCatalogs で必要時に動的 import して読み込む。
+// 3. React 向けに I18nProvider / useI18n() / useTranslator() を提供し、コンポーネントは `t('key', vars)` で文言を得る。
+// 4. ブラウザ言語や設定値（'auto', 'zh_TW', '中文' など）を対応言語コードへ正規化する関数も持つ。
+// 主な利用元: client/App.tsx・ManagedAgentWebShell.tsx・components/WebShellTranscript.tsx（I18nProvider で全体を包む）、
+// 各コンポーネントの useI18n()。React の外（通知など）では getTranslator() を直接使う
+// （例: client/browser-turn-notifications.tsx）。
+// 【補足】ファイルの大半は巨大な EN 辞書。ロジックはファイル末尾（LOCAL_FILES_MESSAGE_KEYS 以降）にある。
 import { MANAGED_EXTENSION_MESSAGES_EN } from './components/managed/managed-extension-messages.js';
 import { MANAGED_LIFECYCLE_MESSAGES_EN } from './components/managed/managed-lifecycle-messages.js';
 import { plural } from './utils/plural.js';
@@ -34,12 +44,20 @@ import { WEB_SHELL_LANGUAGES, type WebShellLanguage } from './i18n-language.js';
 
 export { WEB_SHELL_LANGUAGES, type WebShellLanguage } from './i18n-language.js';
 
+// 【補足】1 件の翻訳メッセージの型。固定文字列か、差し込み変数 vars を受け取って文字列を返す関数のどちらか
+// （ユニオン型 `|`。Java ならインターフェースで包むところを型レベルで「どちらか」と表現する）。
+// 例: 'turnOutputs.filesEdited': (v) => `Edited ${v?.count ?? 0} files` のように件数などを埋め込む。
+// `v?.count ?? 0` は「v が undefined なら undefined、さらに undefined/null なら 0」という安全な既定値指定。
 export type MessageValue =
   | string
   | ((vars?: Record<string, string | number>) => string);
 
+// 【補足】言語 1 つ分のカタログ（キー文字列 → MessageValue の辞書。Java の Map<String, MessageValue> 相当）。
 export type Messages = Record<string, MessageValue>;
 
+// 【補足】英語カタログ。全言語のフォールバック（他言語に訳が無いキーはここの英語が表示される）で、
+// キー一覧の基準でもある（i18n.test.ts のロケール整合テストが EN のキーと他言語を突き合わせる）。
+// キーには 'chat.xxx' のようなドット区切り ID と、英文そのものをキーにしたもの（下の先頭数件）が混在する。
 const EN: Messages = {
   "You've used up your weekly credits.{{reset}} You can wait or run /upgrade to get more credits.":
     (v) =>
@@ -1181,6 +1199,8 @@ const EN: Messages = {
   'assistant.satisfied': 'Satisfied',
   // A workspace agent's reply in a chat session. These render in exported
   // transcripts too, so they live here rather than in the collab dictionary.
+  // ワークスペースエージェントがチャットセッション内で返した返信用の文言。エクスポートされた
+  // トランスクリプト（会話記録）にも表示されるため、collab 辞書ではなくここ（本体の EN）に置いている。
   'agentMessage.status.failed': 'Failed',
   'agentMessage.status.cancelled': 'Stopped',
   'agentMessage.status.offline': 'Runtime offline',
@@ -1987,6 +2007,7 @@ Write the explanation as a self-contained single-file HTML (inline CSS, no exter
   'workspace.loadFailedDescription':
     'The workspace service could not be reached. Check the daemon and try again.',
   // Scheduled tasks page
+  // スケジュール済みタスク（定期実行タスク）画面
   'scheduledTasks.title': 'Scheduled Tasks',
   'scheduledTasks.subtitle':
     'Run tasks automatically on a schedule, or trigger them manually anytime.',
@@ -2340,6 +2361,8 @@ Write the explanation as a self-contained single-file HTML (inline CSS, no exter
   'turnOutputs.viewChanges': 'View changes',
   // Key keeps its historical `review` name; the label moved to "Changes" when
   // the code-review result view (`codeReview.*`) took over the word.
+  // キー名は歴史的経緯で `review` のまま。コードレビュー結果画面（`codeReview.*`）が
+  // 「Review」という語を使うようになったため、表示ラベルだけ "Changes" に変えた。
   'turnOutputs.review': 'Changes',
   'turnOutputs.reviewLatest': 'View recent file changes',
   'changeOverview.title': 'Change overview',
@@ -5242,6 +5265,8 @@ Write the explanation as a self-contained single-file HTML (inline CSS, no exter
     'Add template…',
   // Generic defaults for every record field; template-worded fields override
   // them through their field label key (messageRoutes is routes, not templates).
+  // すべてのレコード型フィールドに共通する既定文言。テンプレート系の文言を持つフィールドは、
+  // フィールドのラベルキーを通じてこれを上書きする（messageRoutes はテンプレートではなくルートなので既定のまま）。
   'channels.editor.record.addPlaceholder': 'Add entry…',
   'channels.editor.record.empty': 'No entries configured yet.',
   'channels.editor.record.remove': (v) => `Remove ${v?.key ?? ''}`,
@@ -5532,6 +5557,11 @@ Write the explanation as a self-contained single-file HTML (inline CSS, no exter
  * Every local-files message key, derived from the EN catalog so the
  * locale-parity test covers new keys automatically instead of drifting
  * behind a hardcoded subset.
+ *
+ * 日本語
+ * ローカルファイル機能（'localFiles.' で始まる）のメッセージキー一覧。EN カタログから自動導出するので、
+ * キーを追加すればロケール整合テストが自動的に対象に含める（手書きの一部リストが古くなる心配がない）。
+ * 【補足】下の RESTART_RECOVERY_MESSAGE_KEYS / CHAT_MESSAGE_KEYS も同じ考え方。主な利用元は client/i18n.test.ts。
  */
 export const LOCAL_FILES_MESSAGE_KEYS = Object.keys(EN).filter((key) =>
   key.startsWith('localFiles.'),
@@ -5545,11 +5575,17 @@ export const CHAT_MESSAGE_KEYS = Object.keys(EN).filter((key) =>
   key.startsWith('chat.'),
 );
 
+// 【補足】モジュールレベル（シングルトン）の状態。
+// - catalogs: 読み込み済みカタログ（言語 → Messages）。英語は常に登録済み。eagerCatalogs は通常ビルドでは空、
+//   トランスクリプト用ビルドでは全言語が最初から入る（i18n-catalogs.eager.ts に差し替わる）。
+// - pendingCatalogs: 読み込み中の Promise。同じ言語を同時に複数回要求されても import を 1 回にまとめるため。
+// - catalogListeners: カタログが増えたことを React に知らせる購読者（useSyncExternalStore 用）。
 const catalogs = new Map(eagerCatalogs);
 catalogs.set('en', EN);
 const pendingCatalogs = new Map<WebShellLanguage, Promise<void>>();
 const catalogListeners = new Set<() => void>();
 
+// 【補足】useSyncExternalStore に渡す購読関数。戻り値は購読解除関数（React がアンマウント時に呼ぶ）。
 function subscribeToCatalogs(listener: () => void) {
   catalogListeners.add(listener);
   return () => {
@@ -5557,6 +5593,14 @@ function subscribeToCatalogs(listener: () => void) {
   };
 }
 
+// 【補足】指定言語のカタログを（未読込なら）非同期で読み込む。手順:
+// 1. 読み込み済みなら何もしない（undefined を返す）。
+// 2. 読み込み中なら、その Promise を返して重複読み込みを防ぐ。
+// 3. lazyCatalogs にローダーが無い言語（英語など）なら何もしない。
+// 4. 動的 import を開始し、成功したら catalogs に登録して全購読者へ通知（→ 画面が再描画され訳文に切り替わる）。
+//    失敗時は警告ログだけ出し、英語表示のまま動き続ける（例外は投げない）。finally で読み込み中の印を外す。
+// 呼び出し元: 下の useTranslator() の useEffect、client/main.tsx（起動時に初回描画前の事前読み込み）、
+// client/browser-turn-notifications.tsx（通知文言を出す前に読み込みを待つ）。
 export function loadLanguage(
   language: WebShellLanguage,
 ): Promise<void> | undefined {
@@ -5587,6 +5631,8 @@ const LANGUAGE_LABELS: Record<WebShellLanguage, string> = {
   ru: 'Русский [ru]',
 };
 
+// 【補足】言語と翻訳関数 t を配下のコンポーネントへ渡す React Context。
+// Provider の外で useI18n() を呼んだ場合の既定値は「英語・キーをそのまま返す t」。
 const Context = createContext<{
   language: WebShellLanguage;
   t: (key: string, vars?: Record<string, string | number>) => string;
@@ -5595,6 +5641,8 @@ const Context = createContext<{
   t: (key) => key,
 });
 
+// 【補足】小文字・ハイフン区切りに正規化済みの言語タグが繁体字中国語か判定する。
+// 台湾（tw）・繁体（hant）・香港（hk）・マカオ（mo）と、その後ろにサブタグが続く形（例: zh-hant-tw）を対象にする。
 function isTraditionalChineseTag(normalized: string): boolean {
   return (
     normalized === 'zh-tw' ||
@@ -5608,6 +5656,7 @@ function isTraditionalChineseTag(normalized: string): boolean {
   );
 }
 
+// 【補足】同様に簡体字中国語（地域なしの zh・中国本土 cn・簡体 hans・シンガポール sg）か判定する。
 function isSimplifiedChineseTag(normalized: string): boolean {
   return (
     normalized === 'zh' ||
@@ -5620,23 +5669,35 @@ function isSimplifiedChineseTag(normalized: string): boolean {
   );
 }
 
+// 【補足】任意の言語タグ（navigator.language や URL パラメータ等）を、対応言語のどれかに必ず変換する。
+// 'zh_TW' → 'zh-TW'、'ru-UA' → 'ru'、'ja' や空値 → 'en'（未対応言語は英語にフォールバック）。
+// 繁体字判定を簡体字判定より先に行い、台湾・香港向けの指定が簡体字に寄せられないことを明示している。
 export function normalizeLanguage(
   value: string | undefined | null,
 ): WebShellLanguage {
   const normalized = value?.trim().toLowerCase().replace(/_/g, '-');
   if (!normalized) return 'en';
   // zh-TW is a full catalog. Do not fold it into zh-CN or English.
+  // zh-TW は独立した完全なカタログを持つ。zh-CN や英語にまとめてしまわないこと。
   if (isTraditionalChineseTag(normalized)) return 'zh-TW';
   if (isSimplifiedChineseTag(normalized)) return 'zh-CN';
   // Prefix match: ru, region-qualified ru (ru-RU, ru-UA, ru-KZ, …) and the
   // underscore form all resolve to ru — region-qualified Russian speakers
   // must not fall through to en.
+  // 前方一致で判定: ru、地域付きの ru（ru-RU, ru-UA, ru-KZ など）、アンダースコア形式はすべて ru にする。
+  // 地域指定付きのロシア語話者が英語に落ちてしまわないようにするため。
   if (normalized.startsWith('ru') || normalized === 'русский') {
     return 'ru';
   }
   return 'en';
 }
 
+// 【補足】ユーザー設定（Qwen Code の settings の言語設定値など）を Web Shell の言語へ変換する。
+// normalizeLanguage との違い: 認識できない値は 'en' ではなく undefined を返す（呼び出し側が別の既定へ
+// フォールバックできるように）。'auto' はブラウザの言語（navigator.language）から決める。
+// 'chinese' / '中文' / '繁體中文' / 'english' のような表示名も受け付ける。
+// 引数が unknown 型なのは、設定ファイル由来で型が保証されない値をそのまま受けるため（先頭で string か確認）。
+// `typeof navigator !== 'undefined'` はブラウザ以外（Node のテストや SSR）でも落ちないためのガード。
 export function languageSettingToWebShellLanguage(
   value: unknown,
 ): WebShellLanguage | undefined {
@@ -5664,6 +5725,7 @@ export function languageSettingToWebShellLanguage(
   }
   // Same prefix match as normalizeLanguage: region-qualified settings
   // (ru-UA, …) map to ru instead of an unknown setting.
+  // normalizeLanguage と同じ前方一致: 地域付きの設定値（ru-UA など）も「不明な設定」ではなく ru にする。
   if (normalized.startsWith('ru') || normalized === 'русский') {
     return 'ru';
   }
@@ -5681,6 +5743,9 @@ export function languageLabel(language: WebShellLanguage): string {
   return LANGUAGE_LABELS[language];
 }
 
+// 【補足】翻訳関数 t(key, vars) を作る。探索順: 現在言語のカタログ → 英語 EN → キー文字列そのもの。
+// これにより訳が欠けていても英語が出て、英語にも無ければキーが表示される（画面が空白にならない）。
+// 値が関数なら vars を渡して呼び、文字列を組み立てる（例: t('turnOutputs.filesEdited', { count: 3 })）。
 function createTranslator(messages: Messages) {
   return (key: string, vars?: Record<string, string | number>) => {
     const message = messages[key] ?? EN[key] ?? key;
@@ -5692,10 +5757,16 @@ function getCatalog(language: WebShellLanguage) {
   return catalogs.get(language) ?? EN;
 }
 
+// 【補足】React の外で使う同期版の翻訳関数取得。未読込の言語ならその時点では英語になり、自動読み込みもしない点に注意。
 export function getTranslator(language: WebShellLanguage) {
   return createTranslator(getCatalog(language));
 }
 
+// 【補足】React フック版。流れ:
+// 1. useSyncExternalStore でモジュール外部の catalogs を「外部ストア」として購読し、現在のカタログを得る
+//    （未読込なら英語）。第 3 引数はサーバーレンダリング用スナップショット。
+// 2. useEffect で言語カタログの読み込みを開始。完了すると listener 経由で再描画され、訳文に切り替わる。
+// 3. カタログが変わったときだけ翻訳関数を作り直す（useMemo）ので、t を依存に持つ子の無駄な再計算を防ぐ。
 export function useTranslator(language: WebShellLanguage) {
   const getSnapshot = () => getCatalog(language);
   const messages = useSyncExternalStore(
@@ -5709,6 +5780,8 @@ export function useTranslator(language: WebShellLanguage) {
   return useMemo(() => createTranslator(messages), [messages]);
 }
 
+// 【補足】アプリのルート付近で配下を包み、言語と t を Context で配る Provider コンポーネント。
+// value を useMemo で固定し、言語/t が変わらない限り配下を不要に再描画させない。
 export function I18nProvider({
   language,
   children,
@@ -5719,6 +5792,7 @@ export function I18nProvider({
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 
+// 【補足】コンポーネントから `const { t, language } = useI18n();` の形で使う。
 export function useI18n() {
   return useContext(Context);
 }

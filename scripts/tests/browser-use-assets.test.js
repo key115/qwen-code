@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Browser Use（ブラウザ操作スキル）の実行時ファイルを、ビルド時に
+// バンドル済みスキルのディレクトリへコピーするスクリプト群のテスト。対象は
+// scripts/copy-browser-use-assets.js（copyBrowserUseAssets）、scripts/copy_bundle_assets.js、
+// scripts/copy_files.js。一時ディレクトリに packages/browser-use の dist や node_modules/playwright-core を
+// 模したファイルを作り、必要なファイルだけが正しくコピーされるか、古い生成物が残らないかを検証する。
+// 後半は package.json / pnpm-lock.yaml / リリース用ワークフローを読み、依存のピン留めやビルド順序が
+// 守られているかを確かめるメタテストになっている。
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -15,6 +22,8 @@ import { copyBundleAssets } from '../copy_bundle_assets.js';
 import { copyFiles } from '../copy_files.js';
 import { getWorkflowJob } from './workflow-helpers.js';
 
+// 【補足】コピー先になるバンドル済みスキルのパスと、実行時に必須の 3 ファイル、
+// browser-use パッケージ専用の playwright-core の場所（ホイストされたルート node_modules ではない）。
 const skillPath = 'packages/core/src/skills/bundled/browser-use';
 const runtimeFiles = [
   'index.js',
@@ -24,6 +33,10 @@ const runtimeFiles = [
 const playwrightPath = 'packages/browser-use/node_modules/playwright-core';
 // GHSA-mrhx-c7xc-m3w5 (high) affects zod < 4.6.6; the pin below must not
 // resolve, or declare a range that starts, below this floor.
+//
+// 日本語
+// GHSA-mrhx-c7xc-m3w5（深刻度 high）は zod < 4.6.6 に影響する。下のピン留めは、この下限より低い
+// バージョンに解決されたり、この下限より低い値から始まる範囲を宣言したりしてはならない。
 const zodAdvisoryFloor = '4.6.6';
 const browserUseManifest = JSON.parse(
   fs.readFileSync(
@@ -35,9 +48,14 @@ const workspaceLock = parse(
   fs.readFileSync(new URL('../../pnpm-lock.yaml', import.meta.url), 'utf8'),
 );
 
+// 【補足】一時ディレクトリ上に「隔離されたフィクスチャ」を作ってコピー処理を検証するテスト群。
 describe('isolated browser runtime fixtures', () => {
   let root;
 
+  // 【補足】各テストの前に、本物のリポジトリ構成を最小限まねたファイル群を root 以下に作る。
+  // コピー処理が出すログで出力が汚れないよう console.log / console.warn をモックで黙らせている。
+  // dist/index.d.ts や dist/scripts/smoke.js、playwright-core の型定義などは「コピーされてもされなくてもよい/
+  // されるべきでない」ファイルの見本として置いている。
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(tmpdir(), 'qwen-browser-use-assets-'));
     vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -78,6 +96,9 @@ describe('isolated browser runtime fixtures', () => {
     fs.rmSync(root, { force: true, recursive: true });
   });
 
+  // 【補足】コピー結果に必要なファイル（実行ファイル 3 つ、NOTICE、playwright-core 一式）だけが入り、
+  // コピー先に以前から残っていた古いファイル（stale.json）が消えていることを確認する。
+  // 型定義（index.d.ts）や開発用スクリプト（smoke.js）はコピーされない。
   it('copies an isolated runtime fixture and removes stale generated files', () => {
     const target = 'isolated-fixture';
     write(`${target}/runtime/stale.json`, '{}\n');
@@ -118,6 +139,9 @@ describe('isolated browser runtime fixtures', () => {
     );
   });
 
+  // 【補足】廃止されたスキル（browser-use, computer-use）は、ソース側や出力先に古いファイルが残っていても、
+  // core 用コピー（copyFiles）とバンドル用コピー（copyBundleAssets）のどちらでも出力から除外されること。
+  // 現役のスキル（current）は通常どおりコピーされる。
   it.each(['core', 'bundle'])(
     'excludes retired skills from %s even with stale source and output assets',
     (mode) => {
@@ -152,6 +176,8 @@ describe('isolated browser runtime fixtures', () => {
     },
   );
 
+  // 【補足】実行時に必須のファイルが欠けている場合、どのコマンドでビルドすればよいかを示す
+  // エラーメッセージで失敗すること（開発者が原因を自力で特定できるようにするため）。
   it.each(runtimeFiles)(
     'fails with build advice when %s is missing',
     (file) => {
@@ -163,6 +189,8 @@ describe('isolated browser runtime fixtures', () => {
     },
   );
 
+  // 【補足】ルートの node_modules にホイストされた別バージョン（9.9.9）があっても、
+  // browser-use パッケージがピン留めしたローカルの playwright-core（1.2.3）をコピーすること。
   it('uses the SDK-local pinned Playwright instead of the hoisted version', () => {
     write(
       'node_modules/playwright-core/package.json',
@@ -187,6 +215,7 @@ describe('isolated browser runtime fixtures', () => {
     expect(copied.version).toBe('1.2.3');
   });
 
+  // 【補足】実際に解決された playwright-core のバージョンがピン留めと異なれば、エラーで止めること。
   it('rejects a resolved Playwright version different from the SDK pin', () => {
     write(
       `${playwrightPath}/package.json`,
@@ -201,6 +230,8 @@ describe('isolated browser runtime fixtures', () => {
     ).toThrow('Browser-use requires playwright-core 1.2.3, but resolved 9.9.9');
   });
 
+  // 【補足】core が browser-use に依存していると package.json で宣言されていること。これにより
+  // ワークスペースの再帰ビルド（pnpm -r）で browser-use が core より先にビルドされる。
   it('declares the browser-use build dependency for recursive scheduling', () => {
     const core = JSON.parse(
       fs.readFileSync(
@@ -214,6 +245,8 @@ describe('isolated browser runtime fixtures', () => {
     ).toBe('file:../browser-use');
   });
 
+  // 【補足】Live Host のリリース用ワークフローでも、browser-use を core より前にビルドしていること
+  // （順序が逆だと core のコピー処理が browser-use の dist を見つけられない）。
   it('builds browser-use before core when publishing Live Host', () => {
     const publish = getWorkflowJob(
       fs.readFileSync(
@@ -234,6 +267,8 @@ describe('isolated browser runtime fixtures', () => {
     );
   });
 
+  // 【補足】playwright-core が厳密なバージョン（^ や ~ なし）で指定され、lockfile の内容と一致し、
+  // bundledDependencies を使わずに通常のワークスペース依存としてインストールできること。
   it('keeps the pinned Playwright installable as a workspace dependency', () => {
     const manifest = browserUseManifest;
     const lock = workspaceLock;
@@ -255,6 +290,12 @@ describe('isolated browser runtime fixtures', () => {
   // build resolve comes from the hoisted tree. Pin the major and the advisory
   // floor here: a root bump alone must not move this package back onto a zod
   // whose recursive locator schema hangs on the second parse (#16816).
+  //
+  // 日本語
+  // SDK は zod を dist/index.js にバンドルし、本番用ソースから import しているのに devDependency として
+  // 宣言している。そのため、テストやビルドが解決する zod はホイストされた依存ツリーから来る。
+  // ここでメジャーバージョンと脆弱性の下限を固定しておく: ルート側のバージョン変更だけで、
+  // 再帰的なロケータースキーマが 2 回目の parse でハングする zod に戻ってしまってはならない（#16816）。
   it('resolves the browser-use zod to a major-4 release above the advisory floor', () => {
     const manifest = browserUseManifest;
     const lock = workspaceLock;
@@ -268,6 +309,11 @@ describe('isolated browser runtime fixtures', () => {
     expect(zod?.version ?? '').toMatch(/^4\./);
     // GHSA-mrhx-c7xc-m3w5 affects zod < 4.6.6, so the major check alone would
     // pass a `^4.0.0` range and a 4.0.0 resolve that both reopen the advisory.
+    //
+    // 日本語
+    // GHSA-mrhx-c7xc-m3w5 は zod < 4.6.6 に影響するので、メジャーバージョンの確認だけでは、
+    // `^4.0.0` という範囲指定や 4.0.0 への解決が通ってしまい、どちらも脆弱性を再発させる。
+    // 【補足】semver.minVersion で範囲指定の下限を求め、それと実際のバージョンの両方を下限と比較している。
     expect(semver.gte(semver.minVersion(declared), zodAdvisoryFloor)).toBe(
       true,
     );
@@ -275,6 +321,8 @@ describe('isolated browser runtime fixtures', () => {
     expect(lock.packages[`zod@${zod.version}`]).toBeDefined();
   });
 
+  // 【補足】root からの相対パスにファイルを書く（中間ディレクトリも作成する）ヘルパー。
+  // 関数宣言は巻き上げ（hoisting）されるので、beforeEach など定義より上の位置からも呼べる。
   function write(relativePath, contents) {
     const file = path.join(root, relativePath);
     fs.mkdirSync(path.dirname(file), { recursive: true });

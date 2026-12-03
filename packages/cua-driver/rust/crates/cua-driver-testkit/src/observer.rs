@@ -2,17 +2,34 @@
 //!
 //! E2E テストでデスクトップ上の副作用をドライバーとは独立に観測する。
 
+// 【補足】このファイルの役割: 背面配信（Delivery::Background）のテストで、ドライバーが
+// 「ユーザーの作業を邪魔しなかった」ことを OS の API で直接確かめる観測器を提供する。
+// 確認する副作用（e2e.rs の OracleKind に対応）:
+// - Focus: 前面ウィンドウ・入力フォーカスが変わっていない（一瞬でも変わったら違反）。
+// - ZOrder: 対象ウィンドウが重なり順で上に上がっていない。
+// - Cursor: 実際のマウスカーソルが動いていない。
+// - NoLeakedInput: 前面の監視用ウィンドウ（sentinel.rs）に入力が漏れていない。
+// 構成: OS 非依存の DesktopObserver<B> が「操作前スナップショット → 記録開始 → 操作 →
+// 安定待ち → 記録回収 → 操作後スナップショット」を行い、evaluate() で違反を判定する。
+// OS 依存部分は ObserverBackend トレイトの実装（下の windows / macos / linux モジュール）に分離。
+// 呼び出し元: crates/cua-driver/tests/ の背面配信 E2E（例: harness_wpf_test.rs、harness_appkit_test.rs）。
+
 use std::fmt;
 use std::time::Duration;
 
 use crate::e2e::OracleKind;
 
+// 【補足】観測対象のウィンドウ。native_id は OS ごとのウィンドウ識別子
+// （Windows は HWND、macOS は CGWindowID、Linux は X11 の Window ID）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TargetWindow {
     pub pid: u32,
     pub native_id: u64,
 }
 
+// 【補足】バックエンドが観測できる項目。false の項目を要求されたら「合格」ではなく
+// unsupported として区別し、観測できないのに合格扱いすることを防ぐ。
+// supports() は副作用系以外の oracle（FixtureState 等）は観測器の担当外なので true を返す。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ObserverCapabilities {
     pub focus: bool,
@@ -33,6 +50,8 @@ impl ObserverCapabilities {
     }
 }
 
+// 【補足】対象ウィンドウの重なり順の状態。rank() は比較用の順位
+// （背面で隠れている 0 < 背面だが見えている 1 < 前面 2）。最小化・見つからない場合は比較不能（None）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TargetZ {
     BackgroundOccluded,
@@ -53,6 +72,8 @@ impl TargetZ {
     }
 }
 
+// 【補足】ある時点のデスクトップ状態: 前面ウィンドウ、入力フォーカスを持つウィンドウ、
+// 対象ウィンドウの重なり順、カーソル座標。操作の前後で 2 回取得して比較する。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DesktopSnapshot {
     pub foreground: Option<u64>,
@@ -67,6 +88,8 @@ pub struct FocusEvent {
     pub to: Option<u64>,
 }
 
+// 【補足】操作中に記録した出来事。前後のスナップショットだけでは見逃す
+// 「一瞬だけ前面が切り替わって戻った」ような一時的な変化を捕まえるためのもの。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DesktopJournal {
     pub focus_events: Vec<FocusEvent>,
@@ -94,6 +117,11 @@ impl fmt::Display for ObserverError {
 
 impl std::error::Error for ObserverError {}
 
+// 【補足】OS ごとの観測処理のインターフェース（Java の interface に相当）。
+// - capabilities: 観測可能な項目を返す。
+// - snapshot: 現在のデスクトップ状態を取得する。
+// - start_journal / drain_journal: 操作中の出来事の記録を開始し、終了して回収する。
+// テストでは偽の実装（モック）に差し替えて evaluate のロジックだけを検証できる。
 pub trait ObserverBackend {
     fn capabilities(&self) -> ObserverCapabilities;
     fn snapshot(&self, target: TargetWindow) -> Result<DesktopSnapshot, ObserverError>;
@@ -101,6 +129,8 @@ pub trait ObserverBackend {
     fn drain_journal(&mut self) -> Result<DesktopJournal, ObserverError>;
 }
 
+// 【補足】1 回の観測結果。合格した oracle（passed）、観測できなかった oracle（unsupported）、
+// 違反の説明（violations）を持つ。passed() の値を e2e.rs の Observation に渡して合否判定に使う。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObservationDelta {
     pub before: DesktopSnapshot,
@@ -136,6 +166,9 @@ impl ObservationDelta {
     }
 }
 
+// 【補足】OS 非依存の観測器。`<B>` はジェネリクス（Java の型パラメーターと同様）で、
+// 実際のバックエンド（WindowsObserver 等）を静的に差し込む。
+// settle は操作後の安定待ち時間（既定 150ms）。非同期に遅れて起きるフォーカス変化なども拾うため。
 pub struct DesktopObserver<B> {
     backend: B,
     target: TargetWindow,
@@ -160,6 +193,10 @@ impl<B: ObserverBackend> DesktopObserver<B> {
         self.backend.snapshot(self.target)
     }
 
+    // 【補足】action（ドライバーへの操作を行うクロージャ）を観測付きで実行する。
+    // 1. 操作前スナップショット → 2. 記録開始 → 3. action 実行 → 4. settle だけ待つ →
+    // 5. 記録回収 → 6. 操作後スナップショット → 7. evaluate で判定。
+    // action の戻り値（例: ドライバーの応答）と判定結果を組で返す。
     pub fn observe<R>(
         &mut self,
         requested: &[OracleKind],
@@ -184,6 +221,13 @@ impl<B: ObserverBackend> DesktopObserver<B> {
     }
 }
 
+// 【補足】要求された oracle ごとに違反の有無を判定する:
+// - Focus: 前面ウィンドウ、入力フォーカスのどちらかが前後で違う、または記録に
+//   フォーカス変化イベントがあれば違反。
+// - ZOrder: 操作後の順位が操作前以下なら OK。上がったら違反。比較不能（最小化/消失）も違反。
+// - Cursor: 前後で 1px 以内なら OK（座標の丸め誤差を許容）。動いた・取得できないなら違反。
+// - NoLeakedInput: 監視用ウィンドウが受け取った入力があれば違反。
+// - それ以外の oracle は観測器の担当外なので passed にも violations にも入れない（continue）。
 fn evaluate(
     capabilities: ObserverCapabilities,
     requested: &[OracleKind],
@@ -290,6 +334,10 @@ pub mod windows {
         ObserverError, TargetWindow, TargetZ,
     };
 
+    // 【補足】Windows 用バックエンド。Win32 API（GetForegroundWindow 等）で状態を取得し、
+    // 操作中は別スレッド（sampler）で前面ウィンドウを短い間隔でポーリングして変化を events に記録する。
+    // leaked_input は観測できない（false）。入力漏れの確認は sentinel.rs の前面監視ウィンドウが担う。
+    // 他 OS の実装（MacosObserver / LinuxObserver）も同じ構造。
     pub struct WindowsObserver {
         stop: Arc<AtomicBool>,
         events: Arc<Mutex<Vec<FocusEvent>>>,
@@ -322,6 +370,10 @@ pub mod windows {
             }
         }
 
+        // 【補足】重なり順の判定順: ウィンドウが無い → NotFound、最小化（IsIconic）→ Minimized、
+        // 前面ウィンドウとルートが同じ → Foreground、他のウィンドウに完全に覆われている → BackgroundOccluded、
+        // それ以外 → BackgroundVisible。Win32 API 呼び出しは FFI なので `unsafe` ブロックが必要。
+        // Windows では前面ウィンドウ＝入力フォーカスとして同じ値を入れている。
         fn snapshot(&self, target: TargetWindow) -> Result<DesktopSnapshot, ObserverError> {
             let hwnd = HWND(target.native_id as *mut _);
             let target_z = unsafe {
@@ -352,6 +404,9 @@ pub mod windows {
             })
         }
 
+        // 【補足】10ms 間隔で前面ウィンドウをポーリングするスレッドを起動し、変化を FocusEvent として記録する。
+        // イベントフック（SetWinEventHook）ではなくポーリングなので、10ms 未満の極短い切り替えは見逃しうる。
+        // stop フラグの Release/Acquire は、別スレッド間で書き込みを確実に見せるためのメモリ順序指定。
         fn start_journal(&mut self) -> Result<(), ObserverError> {
             if self.sampler.is_some() {
                 return Err(ObserverError::new("Windows focus journal already active"));
@@ -400,6 +455,8 @@ pub mod windows {
         }
     }
 
+    // 【補足】子ウィンドウ（ボタン等）の HWND を最上位のウィンドウに正規化する。前面判定の比較を
+    // 同じ粒度で行うため。root() / raw() は HWND（ポインター型）を比較・記録しやすい u64 に変換する補助。
     unsafe fn root(hwnd: HWND) -> HWND {
         if hwnd.0.is_null() {
             hwnd
@@ -412,6 +469,11 @@ pub mod windows {
         (!hwnd.0.is_null()).then_some(hwnd.0 as usize as u64)
     }
 
+    // 【補足】対象ウィンドウが「1 枚の別ウィンドウに完全に覆われているか」を判定する:
+    // 1. 対象の四隅（2〜3px 内側）と中心の 5 点で WindowFromPoint を呼び、その点の最上位ウィンドウを調べる。
+    // 2. どこか 1 点でも対象自身が見えている、または点ごとに覆っているウィンドウが違えば「覆われていない」。
+    // 3. 5 点すべてが同じウィンドウなら、その矩形が対象を（許容 2px で）包含するかを最終確認する。
+    // 極小（4px 以下）のウィンドウは判定不能として false。
     unsafe fn is_occluded(hwnd: HWND) -> Result<bool, ObserverError> {
         let mut rect = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut rect) }
@@ -492,9 +554,13 @@ pub mod macos {
         ObserverError, TargetWindow, TargetZ,
     };
 
+    // 【補足】CGWindowListCopyWindowInfo のオプション値（kCGWindowListOptionOnScreenOnly /
+    // kCGWindowListExcludeDesktopElements）。画面上のウィンドウだけを、デスクトップ要素を除いて取得する。
     const WINDOW_LIST_ON_SCREEN: u32 = 1;
     const WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 16;
 
+    // 【補足】macOS のフレームワーク関数を C の FFI として直接宣言している（Java の JNI に近い）。
+    // `#[repr(C)]` の構造体は C と同じメモリ配置にするための指定で、CGPoint/CGRect を受け取るのに使う。
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
@@ -564,6 +630,7 @@ pub mod macos {
         }
     }
 
+    // 【補足】CGWindowList の 1 行（1 ウィンドウ）。一覧は前面から背面の順に並ぶ。
     struct WindowRow {
         id: u64,
         pid: u32,
@@ -603,6 +670,10 @@ pub mod macos {
             }
         }
 
+        // 【補足】macOS 版のスナップショット。Windows と違い foreground / input_focus には
+        // ウィンドウ ID ではなく最前面アプリの PID を入れる（NSWorkspace はアプリ単位でしか分からないため）。
+        // 重なり順: 一覧に無い → NotFound、画面外 → Minimized、前面アプリが対象の PID → Foreground、
+        // 一覧で対象より前にある別 PID のウィンドウが対象を覆う → BackgroundOccluded、それ以外 → BackgroundVisible。
         fn snapshot(&self, target: TargetWindow) -> Result<DesktopSnapshot, ObserverError> {
             let rows = window_rows();
             let target_index = rows.iter().position(|row| row.id == target.native_id);
@@ -707,6 +778,8 @@ pub mod macos {
         }
     }
 
+    // 【補足】cover が target を覆っているか。完全包含なら true。そうでなくても、cover が
+    // ディスプレイ全幅・上端の最大化ウィンドウなら、target の見えている部分に重なれば true（下の英語コメント参照）。
     fn row_occludes_target(cover: Bounds, target: Bounds, display: Bounds, tolerance: f64) -> bool {
         if cover.fully_contains(target, tolerance) {
             return true;
@@ -733,6 +806,8 @@ pub mod macos {
                 .is_some_and(|visible_target| visible_target.area() > 0.0)
     }
 
+    // 【補足】空の CGEvent を作ってその位置を読むことで、現在のマウスカーソル座標を得る定番の方法。
+    // Core Foundation のオブジェクトは手動で CFRelease しないとメモリリークになる。
     fn cursor_position() -> Option<(f64, f64)> {
         unsafe {
             let event = CGEventCreate(std::ptr::null_mut());
@@ -745,6 +820,9 @@ pub mod macos {
         }
     }
 
+    // 【補足】画面上のウィンドウ一覧を取得し、各辞書（CFDictionary）から ID・PID・表示状態・矩形を取り出す。
+    // wrap_under_create_rule は「Copy/Create で得た所有権を引き取り、Drop で解放する」、
+    // wrap_under_get_rule は「借りた参照なので参照カウントを増やして保持する」という Core Foundation の規約に対応。
     fn window_rows() -> Vec<WindowRow> {
         let raw = unsafe {
             CGWindowListCopyWindowInfo(WINDOW_LIST_ON_SCREEN | WINDOW_LIST_EXCLUDE_DESKTOP, 0)
@@ -829,6 +907,7 @@ pub mod macos {
     mod tests {
         use super::*;
 
+        // 【補足】一部だけ重なる矩形は「完全に覆う」と判定されず、全体を含む矩形は判定されることを確認する。
         #[test]
         fn partial_overlap_is_not_full_occlusion() {
             let target = Bounds {
@@ -853,6 +932,8 @@ pub mod macos {
             assert!(full.fully_contains(target, 2.0));
         }
 
+        // 【補足】1024x768 の画面で、Dock 分だけ高さの足りない最大化ウィンドウ（1024x682）が、
+        // 画面外にはみ出した大きな対象を覆っていると判定されること、全幅でない場合は判定されないことを確認する。
         #[test]
         fn maximized_workspace_occludes_the_visible_part_of_an_oversized_target() {
             let target = Bounds {
@@ -884,6 +965,8 @@ pub mod macos {
             assert!(!row_occludes_target(partial, target, display, 2.0));
         }
 
+        // 【補足】実機の macOS API を呼ぶテスト。存在しない対象でも NotFound を返し、
+        // 前面アプリとカーソル位置は取得できることを確認する。
         #[test]
         fn native_snapshot_reads_desktop_without_a_target() {
             let snapshot = MacosObserver::new()
@@ -917,6 +1000,9 @@ pub mod linux {
         ObserverError, TargetWindow, TargetZ,
     };
 
+    // 【補足】Linux のセッション種別。DISPLAY があり EWMH 対応のウィンドウマネージャーが動いていれば X11、
+    // それ以外（Wayland のみ・ヘッドレス等）は Missing とし、全 capability を false にして
+    // 「観測できない」ことを unsupported として正直に報告させる。
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum SessionKind {
         X11,
@@ -1046,6 +1132,10 @@ pub mod linux {
             .map_err(|error| ObserverError::new(format!("X11 connect failed: {error}")))
     }
 
+    // 【補足】X11 版のスナップショット。呼ぶたびに X サーバーへ新しく接続する（単純さ優先）。
+    // foreground は EWMH の _NET_ACTIVE_WINDOW、input_focus は XGetInputFocus で、どちらも最上位ウィンドウに正規化する。
+    // 対象の最上位ウィンドウが辿れなければ NotFound。表示されていなければ Minimized、
+    // アクティブかフォーカスなら Foreground、覆われていれば BackgroundOccluded。
     fn x11_snapshot(target: TargetWindow) -> Result<DesktopSnapshot, ObserverError> {
         let (connection, screen_index) = x11_connection()?;
         let root = connection.setup().roots[screen_index].root;
@@ -1089,6 +1179,9 @@ pub mod linux {
             .map(u64::from))
     }
 
+    // 【補足】EWMH の規約に従い、ルートの _NET_SUPPORTING_WM_CHECK が指すウィンドウが自分自身を
+    // 同じプロパティで指していれば「対応ウィンドウマネージャーが稼働中」と判断する。
+    // WM が無いと _NET_ACTIVE_WINDOW が更新されず、フォーカス判定が信用できないため。
     fn x11_window_manager_ready() -> bool {
         let Ok((connection, screen_index)) = x11_connection() else {
             return false;
@@ -1157,6 +1250,8 @@ pub mod linux {
         }
     }
 
+    // 【補足】親をたどってルート直下（＝最上位。通常は WM の枠ウィンドウ）を返す。
+    // 異常な木構造で無限ループしないよう、最大 32 階層で打ち切る。
     fn top_level(
         connection: &RustConnection,
         mut window: Window,
@@ -1209,6 +1304,9 @@ pub mod linux {
         })
     }
 
+    // 【補足】Windows 版の is_occluded と同じ考え方（四隅 + 中心の 5 点が同じ別ウィンドウなら、
+    // その矩形が対象を包含するか確認）。X11 ではルート座標で translate_coordinates を呼ぶと、
+    // その点にあるルート直下の子ウィンドウが child として返ることを利用している。
     fn is_occluded(
         connection: &RustConnection,
         root: Window,
@@ -1257,6 +1355,8 @@ pub mod linux {
             && cover_bottom >= target_bottom - tolerance
     }
 
+    // 【補足】判定に使う 5 点（四隅の 2〜3px 内側と中心）。X11 の座標は i16 なので、
+    // i32 で計算してから範囲内に clamp し、オーバーフローを防ぐ。
     fn sample_points(bounds: Rectangle) -> [(i16, i16); 5] {
         let left = bounds.x.saturating_add(2);
         let top = bounds.y.saturating_add(2);
@@ -1303,6 +1403,7 @@ pub mod linux {
     mod tests {
         use super::*;
 
+        // 【補足】画面左外に負の座標ではみ出したウィンドウでも、5 点が期待どおり計算されることを確認する。
         #[test]
         fn occlusion_samples_corners_and_center() {
             let bounds = Rectangle {
@@ -1317,6 +1418,7 @@ pub mod linux {
             );
         }
 
+        // 【補足】X11 版の包含判定で、部分的な重なりは「覆う」と判定されないことを確認する。
         #[test]
         fn x11_partial_overlap_is_not_full_occlusion() {
             let target = Rectangle {
@@ -1343,6 +1445,8 @@ pub mod linux {
     }
 }
 
+// 【補足】ビルド対象 OS の実装を NativeObserver という共通名で公開する。テストは OS を意識せず
+// `DesktopObserver::new(NativeObserver::new(), target)` のように書ける。
 #[cfg(target_os = "linux")]
 pub use linux::LinuxObserver as NativeObserver;
 #[cfg(target_os = "macos")]
@@ -1354,6 +1458,9 @@ pub use windows::WindowsObserver as NativeObserver;
 mod tests {
     use super::*;
 
+    // 【補足】OS 非依存の evaluate() だけを検証するテスト群。実際の OS API は使わず、
+    // 手で作ったスナップショットとジャーナルを渡して判定ロジックを確かめる。
+    // snapshot() は前面ウィンドウ＝入力フォーカスのスナップショットを作るヘルパー。
     fn snapshot(foreground: u64, target_z: TargetZ, cursor: (f64, f64)) -> DesktopSnapshot {
         DesktopSnapshot {
             foreground: Some(foreground),
@@ -1363,6 +1470,8 @@ mod tests {
         }
     }
 
+    // 【補足】前後のスナップショットが同じでも、途中で前面が 10→20→10 と切り替わった記録があれば
+    // Focus 違反になることを確認する（一瞬のフォーカス奪取もユーザーには迷惑なため）。
     #[test]
     fn transient_focus_change_fails_even_when_pre_and_post_match() {
         let before = snapshot(10, TargetZ::BackgroundOccluded, (100.0, 100.0));
@@ -1393,6 +1502,7 @@ mod tests {
         assert!(delta.violations()[0].contains("transiently"));
     }
 
+    // 【補足】前面ウィンドウが変わらなくても、入力フォーカスだけが移れば違反になることを確認する。
     #[test]
     fn input_focus_change_fails_when_foreground_is_stable() {
         let before = snapshot(10, TargetZ::BackgroundOccluded, (100.0, 100.0));
@@ -1412,6 +1522,8 @@ mod tests {
         assert!(delta.violations()[0].contains("input focus changed"));
     }
 
+    // 【補足】対象の浮上・カーソル移動（2px）・入力漏れの 3 つが、それぞれ独立した違反として数えられ、
+    // 問題の無い Focus だけが合格に残ることを確認する。
     #[test]
     fn target_raise_cursor_move_and_input_leak_are_independent_failures() {
         let delta = evaluate(
@@ -1438,6 +1550,7 @@ mod tests {
         assert_eq!(delta.violations().len(), 3);
     }
 
+    // 【補足】観測できない oracle は合格扱いされず unsupported に入り、ensure_supported() がエラーを返すことを確認する。
     #[test]
     fn unsupported_oracle_is_never_counted_as_passed() {
         let state = snapshot(10, TargetZ::BackgroundOccluded, (100.0, 100.0));

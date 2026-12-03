@@ -115,10 +115,26 @@
 //! つまりそのエージェントがインストールされている場合にだけ処理する。
 //! 開発者が自分で用意したリンクを保つため、エージェント側にある既存の cua-driver リンクを上書きしない。
 
+// 【補足】このファイルの役割:
+// - CUA（Computer Use Agent、画面操作エージェント）ドライバーの CLI サブコマンド
+//   `qwen-cua-driver skills ...` の実装。エントリーポイントは公開関数 run() だけで、
+//   main.rs の `cli::Command::Skills { subcommand, flags }` 分岐から呼ばれる。
+// - 「スキルパック」とは、AI エージェント（Claude Code など）が読み込む Markdown 群
+//   （SKILL.md、OS 別解説など）。エージェントはこれを読んで cua-driver の使い方を学ぶ。
+// - 全体の流れ: ① GitHub リリースから tar.gz を取得 → ② `<HomeDir>/skills/cua-driver/` に展開
+//   → ③ 各エージェントのスキルディレクトリにシンボリックリンク（Windows はジャンクション）を張る。
+//   実体は 1 か所だけに置き、各エージェントからはリンクで参照するので、更新は 1 回で全エージェントに反映される。
+// - 旧名 cua-driver-rs / 旧ホーム ~/.cua-driver-rs からの移行処理（sweep_legacy_skill_pack）も含む。
+// - Rust の `Result<T>` は anyhow クレートの型で、Java のチェック例外の代わりに戻り値でエラーを返す。
+//   `?` 演算子は「エラーなら即 return」の糖衣構文。
+
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// 【補足】SKILL_PACK_NAME はローカル配置先とエージェント側リンクのディレクトリ名。
+// 2 つの *_RELEASE_TAG_PREFIX は GitHub リリースタグの接頭辞で、skill_release_url() が
+// バージョン文字列と連結してダウンロード URL を組み立てる（安定版とナイトリー版でタグ名が異なる）。
 const SKILL_PACK_NAME: &str = "cua-driver";
 const STABLE_RELEASE_TAG_PREFIX: &str = "cua-driver-rs-v";
 const NIGHTLY_RELEASE_TAG_PREFIX: &str = "nightly-cua-driver-rs-v";
@@ -134,6 +150,10 @@ const NIGHTLY_RELEASE_TAG_PREFIX: &str = "nightly-cua-driver-rs-v";
 /// スキルディレクトリとローカルの配置先からこの名前を取り除く。
 /// 旧版を使っていたユーザーにも、現在のバイナリと同じ命名のパックが一つだけ残るようにする。
 const LEGACY_SKILL_PACK_NAME: &str = "cua-driver-rs";
+// 【補足】スキルパックを構成する Markdown ファイルの一覧。
+// `--from main` 指定時に fetch_into() がこの一覧どおりに 1 ファイルずつ取得する。
+// リポジトリの Skills/cua-driver/ に .md を追加したらここにも足す必要があり、
+// テスト from_main_manifest_matches_canonical_markdown_files が漏れを検出する。
 const SKILL_FILES: &[&str] = &[
     "README.md",
     "SKILL.md",
@@ -163,6 +183,10 @@ const SKILL_FILES: &[&str] = &[
 ///
 /// skills install に --all-platforms を付けると、どの OS の解説も残せる。
 /// 1台のマシンで異なる OS のユーザーを支援するときに使える。
+///
+/// 【補足】`#[cfg(target_os = "...")]` はコンパイル時の条件分岐で、ビルド対象 OS に
+/// 一致するブロックだけがバイナリに残る（Java の実行時 if とは違い、他 OS 分はコンパイルされない）。
+/// 各ブロックが関数の戻り値式になるので、OS ごとに返す配列が変わる。
 fn excluded_platform_docs(all_platforms: bool) -> &'static [&'static str] {
     if all_platforms {
         return &[];
@@ -214,6 +238,10 @@ fn local_skill_dir() -> Result<PathBuf> {
 ///
 /// ホームディレクトリの決定には serve.rs と同じ環境変数による上書きを
 /// 使い、指定がなければ各プラットフォームの慣例に従う。
+///
+/// 【補足】解決順: ① 環境変数 CUA_DRIVER_RS_HOME → ② HOME（Windows は USERPROFILE）配下の
+/// サブディレクトリ。サブディレクトリ名は bundle.rs の user_home_subdirectory() が決め、
+/// 通常は `.cua-driver`、リポジトリ内のローカルビルドから実行した場合は `.qwen-cua-driver-local`。
 fn home_dir() -> Result<PathBuf> {
     if let Ok(h) = std::env::var("CUA_DRIVER_RS_HOME") {
         return Ok(PathBuf::from(h));
@@ -238,6 +266,10 @@ fn home_dir() -> Result<PathBuf> {
 /// ディスクに存在すれば改名前のホームディレクトリ ~/.cua-driver-rs/ を返す。
 /// CUA_DRIVER_RS_HOME が設定されている場合は None。
 /// その環境変数が新旧両方の既定値に優先するため、配置先の管理は呼び出し側に委ねる。
+///
+/// 【補足】ローカルビルド（bundle::is_local_installation() が true）のときも None を返し、
+/// 開発用の実行がユーザー本来の旧ホームを削除しないようにしている。
+/// 戻り値の Option は Java の Optional に相当し、`.ok()?` は「取得できなければ None を返して終了」の意味。
 fn legacy_home_dir() -> Option<PathBuf> {
     if std::env::var("CUA_DRIVER_RS_HOME").is_ok() || crate::bundle::is_local_installation() {
         return None;
@@ -254,6 +286,9 @@ fn legacy_home_dir() -> Option<PathBuf> {
     }
 }
 
+// 【補足】スキルをリンクする対象の AI エージェント 1 件分の定義。
+// label は表示名、parent はそのエージェントがスキルを探す親ディレクトリ。
+// Copy を derive しているので値渡しで気軽に複製できる（Java の不変値オブジェクトに近い）。
 #[derive(Debug, Clone, Copy)]
 struct Agent {
     label: &'static str,
@@ -264,6 +299,8 @@ struct Agent {
     parent: AgentParent,
 }
 
+// 【補足】親ディレクトリの基準位置を表す列挙型。Rust の enum はバリアントごとに値を持てる
+// （ここではパス文字列）ため、Java の enum より「型付きユニオン」に近い。
 #[derive(Debug, Clone, Copy)]
 enum AgentParent {
     /// `<HOME or USERPROFILE>/<segment>`.
@@ -291,6 +328,9 @@ enum AgentParent {
     AppData(&'static str),
 }
 
+// 【補足】対応エージェントの一覧。install / uninstall / status / sweep_legacy_skill_pack が
+// すべてこの配列を順に走査する。対応エージェントを増やすときはここに 1 件追加するだけでよい。
+// OpenCode だけは OS によって置き場所が違うため、`#[cfg]` で要素ごとに切り替えている。
 const AGENTS: &[Agent] = &[
     Agent {
         label: "Claude Code",
@@ -347,6 +387,10 @@ const AGENTS: &[Agent] = &[
     },
 ];
 
+// 【補足】parent_path() はエージェントのスキル親ディレクトリの絶対パスを返し、
+// link_path() はその下の `cua-driver`（実際に作る/消すリンクのパス）を返す。
+// 定義中の '/' は OS の区切り文字（Windows なら '\'）に置き換えてから結合する。
+// AppData バリアントは Windows 以外では生成されないが、match を網羅させるため HOME で代用している。
 impl Agent {
     fn parent_path(&self) -> Result<PathBuf> {
         match self.parent {
@@ -375,6 +419,10 @@ impl Agent {
 // ── Public dispatcher ─────────────────────────────────────────────────────
 // 公開サブコマンドの振り分け。
 
+// 【補足】skills サブコマンドの入口。main.rs の `cli::Command::Skills` 分岐から
+// サブコマンド名と残りのフラグ列を受け取り、各処理関数に振り分ける。
+// 戻り値は返さず、失敗時はここでメッセージを出してプロセスを終了する。
+// 終了コード 64 は Unix 慣例の EX_USAGE（使い方の誤り）、1 は一般的な実行時エラー。
 pub fn run(subcommand: &str, flags: &[String]) {
     let result = match subcommand {
         "install" => install(flags, false),
@@ -406,6 +454,13 @@ pub fn run(subcommand: &str, flags: &[String]) {
 // ── install / update ──────────────────────────────────────────────────────
 // インストールと更新。
 
+// 【補足】install / update の本体（update は force=true で呼ばれる）。処理手順:
+// 1. フラグ解析: `--from=main` と `--from main`（2 トークン）の両形式を受け付ける。
+//    zip(skip(1)) で「隣り合う 2 要素の組」を作り、("--from", "main") の並びを探している。
+// 2. 旧名パックの掃除（sweep_legacy_skill_pack）。
+// 3. ローカルに SKILL.md が無い、または force 指定なら fetch_into() で取得・展開する。
+//    既にあれば取得を省略する（これが「冪等」の理由）。
+// 4. AGENTS の各エージェントに link_agent() でリンクを張る。1 件の失敗は警告だけで続行する。
 fn install(flags: &[String], force: bool) -> Result<()> {
     let from_main = flags.iter().any(|f| f == "--from=main")
         || (flags.iter().any(|f| f == "--from")
@@ -582,6 +637,10 @@ fn sweep_legacy_skill_pack() {
 ///
 /// 新しいリンクを作成したら Ok(true) を返す。
 /// 親ディレクトリがない、すでにリンクがあるなどの理由で省略した場合は Ok(false) を返す。
+///
+/// 【補足】install() から AGENTS の各要素について呼ばれる。親ディレクトリが無い
+/// ＝そのエージェントが未インストールとみなし、勝手にディレクトリを作らない。
+/// 戻り値の true/false は install() が「1 件もリンクできなかった」案内を出すかの判定に使う。
 fn link_agent(agent: Agent, local_skill_dir: &Path) -> Result<bool> {
     let parent = agent.parent_path()?;
     if !parent.exists() {
@@ -650,6 +709,9 @@ fn link_agent(agent: Agent, local_skill_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+// 【補足】ディレクトリへのリンクを作る関数を OS 別に 2 つ定義し、`#[cfg]` でどちらか一方だけを
+// コンパイルする（同名関数が両方存在するわけではない）。Unix は通常のシンボリックリンク、
+// Windows は権限不要なジャンクション（junction）を使う。
 #[cfg(windows)]
 fn make_dir_symlink(target: &Path, link: &Path) -> Result<()> {
     // NTFS directory junction: works without admin/Developer Mode,
@@ -680,6 +742,12 @@ fn make_dir_symlink(target: &Path, link: &Path) -> Result<()> {
 // ── fetch ──────────────────────────────────────────────────────────────────
 // パックの取得。
 
+// 【補足】スキルパックを dest（通常は local_skill_dir()）に取得する。install() から呼ばれる。
+// - from_main=true: main ブランチの raw ファイルを SKILL_FILES の一覧どおり 1 つずつ取得する。
+// - from_main=false（既定）: このバイナリのバージョン（ビルド時に埋め込まれる CARGO_PKG_VERSION）
+//   に対応するリリースの tar.gz を 1 回で取得し、extract_tar_gz() で展開する。
+// 取得前に dest を丸ごと削除するため、途中で失敗すると空または不完全な状態が残る点に注意
+// （次回 install 時に SKILL.md が無ければ再取得されるので自己修復はされる）。
 fn fetch_into(dest: &Path, from_main: bool, all_platforms: bool) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -715,6 +783,11 @@ fn fetch_into(dest: &Path, from_main: bool, all_platforms: bool) -> Result<()> {
     Ok(())
 }
 
+// 【補足】リリース配布物の URL を組み立てる。具体例:
+// - "0.19.3" → タグ `cua-driver-rs-v0.19.3`、ファイル `cua-driver-rs-v0.19.3-skills.tar.gz`
+// - "0.19.4-nightly.20260812.3097" → タグ `nightly-cua-driver-rs-v0.19.4-...`
+// ファイル名側は常に安定版の接頭辞を使う（ナイトリーでも配布物の命名は共通）。
+// 文字列末尾の `\` は Rust の行継続で、改行と次行の先頭空白を取り除いて 1 行の文字列にする。
 fn skill_release_url(version: &str) -> String {
     let tag_prefix = if is_nightly_version(version) {
         NIGHTLY_RELEASE_TAG_PREFIX
@@ -727,6 +800,10 @@ fn skill_release_url(version: &str) -> String {
     )
 }
 
+// 【補足】バージョン文字列がナイトリー版の形式かを判定する。条件:
+// semver として解釈でき、ビルドメタデータ（`+...`）が無く、プレリリース部が
+// `nightly.<8 桁の日付>.<先頭 0 でない数字の実行番号>` の 3 要素であること。
+// matches! と `if` ガードで、スライスの形と各要素の条件を一度に検査している。
 fn is_nightly_version(version: &str) -> bool {
     let Ok(version) = semver::Version::parse(version) else {
         return false;
@@ -743,6 +820,9 @@ fn is_nightly_version(version: &str) -> bool {
             && run.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+// 【補足】http_get_text / http_get_bytes は ureq（同期 HTTP クライアント）で GET し、
+// ステータス 200 以外はエラーにする。前者は Markdown 本文の取得、後者は tar.gz の取得に使う。
+// 非同期ランタイムは使わず、呼び出し元のスレッドで完了までブロックする。
 fn http_get_text(url: &str) -> Result<String> {
     let resp = ureq::get(url)
         .call()
@@ -766,6 +846,10 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+// 【補足】メモリ上の tar.gz（bytes）を dest に展開する。fetch_into() とテストから呼ばれる。
+// 各エントリについて: ① 先頭の外側ディレクトリを除去 → ② 2 段目が旧ラッパー名なら除去
+// → ③ 他 OS の解説ファイルなら省略 → ④ 親ディレクトリを作って書き出す。
+// 例: `cua-driver-rs-v0.2.18-skills/cua-driver-rs/SKILL.md` → `dest/SKILL.md`。
 fn extract_tar_gz(bytes: &[u8], dest: &Path, all_platforms: bool) -> Result<()> {
     let gz = flate2::read::GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(gz);
@@ -798,6 +882,8 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path, all_platforms: bool) -> Result<()> 
         // Peek the next component; if it's an unambiguous skill-pack
         // wrapper, drop it too.
         // 次のパス要素を先読みし、スキルパックのラッパーだと明確に分かる場合はそれも除く。
+        // 【補足】イテレーターを clone して先読みし、元の components は進めない。
+        // ラッパー名だった場合だけ components.next() で 1 段読み飛ばす。
         let mut peek = components.clone();
         if let Some(next) = peek.next() {
             let name = next.as_os_str();
@@ -827,11 +913,18 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path, all_platforms: bool) -> Result<()> 
     Ok(())
 }
 
+// 【補足】http_get_bytes() の read_to_end() を使うためのトレイト（Java のインターフェースに近い）の import。
+// Rust ではトレイトのメソッドを呼ぶにはトレイトがスコープ内にある必要がある。
 use std::io::Read;
 
 // ── uninstall ──────────────────────────────────────────────────────────────
 // アンインストール。
 
+// 【補足】uninstall の本体。安全のため 3 段階で確認してからリンクを消す:
+// ① パスが存在する → ② 実ディレクトリではなくリンク/ジャンクションである
+// → ③ そのリンク先がこのインストーラーの管理下（link_points_to_managed_skill）である。
+// 上流 Cua の同名スキル（`cua-driver`）を別途入れているユーザーのリンクを誤って消さないための設計。
+// `--all` 指定時のみローカルのパック実体（新旧ホーム両方）も削除する。
 fn uninstall(flags: &[String]) -> Result<()> {
     let remove_local = flags.iter().any(|f| f == "--all");
     let mut removed_any = false;
@@ -918,6 +1011,8 @@ fn uninstall(flags: &[String]) -> Result<()> {
     Ok(())
 }
 
+// 【補足】リンクがこのインストーラーの管理するパック（新旧ホーム × 新旧パック名の最大 4 か所）
+// のいずれかを指しているかを判定する。uninstall() から呼ばれる。
 fn link_points_to_managed_skill(link: &Path) -> bool {
     let mut candidates = Vec::new();
     if let Ok(home) = home_dir() {
@@ -933,6 +1028,9 @@ fn link_points_to_managed_skill(link: &Path) -> bool {
     link_points_to_any(link, &candidates)
 }
 
+// 【補足】リンクと候補パスをどちらも canonicalize（リンク解決済みの絶対パス化）してから比較する。
+// 文字列比較では相対パスや経由リンクの違いで誤判定するため。リンク先が存在しない
+// （canonicalize が失敗する）場合は false＝管理外として扱い、削除しない側に倒している。
 fn link_points_to_any(link: &Path, candidates: &[PathBuf]) -> bool {
     let Ok(actual) = fs::canonicalize(link) else {
         return false;
@@ -944,6 +1042,9 @@ fn link_points_to_any(link: &Path, candidates: &[PathBuf]) -> bool {
     })
 }
 
+// 【補足】is_symlink_or_junction / remove_link も OS 別実装。リンクだけを対象にし、
+// ユーザーの実ディレクトリを誤って消さないための判定・削除に使う。
+// symlink_metadata() はリンクをたどらずリンク自体の情報を返す（Java の NOFOLLOW_LINKS に相当）。
 #[cfg(windows)]
 fn is_symlink_or_junction(p: &Path) -> bool {
     if let Ok(md) = p.symlink_metadata() {
@@ -982,6 +1083,9 @@ fn remove_link(p: &Path) -> Result<()> {
 // ── status ─────────────────────────────────────────────────────────────────
 // インストール状態の表示。
 
+// 【補足】status の本体。ローカルのパック有無（SKILL.md の存在で判定）と、
+// エージェントごとのリンク状態（親ディレクトリ無し / 未リンク / リンク済み / リンクでない実体）を表示する。
+// 読み取りのみで、ファイルを変更しない。
 fn status() -> Result<()> {
     let local = local_skill_dir()?;
     if local.exists() && local.join("SKILL.md").exists() {
@@ -1036,6 +1140,12 @@ fn print_path() -> Result<()> {
     Ok(())
 }
 
+// 【補足】単体テスト。`#[cfg(test)]` によりテストビルド（cargo test）でのみコンパイルされる。
+// 検証対象は大きく 3 種類:
+// - エージェント定義とリリース URL の組み立て
+// - tar.gz 展開時のラッパー除去と OS 別フィルター（tempdir で一時ディレクトリに実際に展開して確認）
+// - リポジトリ内の正規スキル文書（Skills/cua-driver/*.md）に必須の文言が残っているか
+//   （文書の改稿でエージェント向けの重要な指示が消える回帰を防ぐ）
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1044,6 +1154,8 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::tempdir;
 
+    // 【補足】Prime Agent のリンク先が公式のグローバルスキルディレクトリ（~/.prime/agent/skills）
+    // のままであることを確認する。AGENTS の誤編集で対象が消えたりパスが変わったりするのを防ぐ。
     #[test]
     fn prime_agent_target_matches_its_native_global_skill_directory() {
         let target = AGENTS
@@ -1057,6 +1169,9 @@ mod tests {
         ));
     }
 
+    // 【補足】次の 2 テストは skill_release_url() の URL 組み立てを検証する。
+    // 安定版は安定版タグ、ナイトリー版はナイトリータグを使い、ファイル名はどちらも
+    // `cua-driver-rs-v<v>-skills.tar.gz` になること（リリースワークフローの命名と一致させる必要がある）。
     #[test]
     fn stable_skill_pack_uses_the_stable_release_tag() {
         assert_eq!(
@@ -1080,6 +1195,9 @@ mod tests {
     /// `(path, contents)` pairs. Returns the raw `.tar.gz` bytes.
     ///
     /// パスと内容の組で指定した項目から gzip 圧縮の tar アーカイブを作り、.tar.gz のバイト列をそのまま返す。
+    ///
+    /// 【補足】ネットワークを使わずに extract_tar_gz() をテストするためのヘルパー。
+    /// 各バージョンの配布アーカイブ構成をメモリ上で再現するのに使う。
     fn build_tarball(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut gz_buf = Vec::new();
         {
@@ -1097,6 +1215,9 @@ mod tests {
         gz_buf
     }
 
+    // 【補足】uninstall の所有判定（link_points_to_any）の検証。同じ `cua-driver` という名前でも
+    // 管理外（上流 Cua など）のディレクトリを指すリンクは false、管理下を指すリンクだけ true になること。
+    // シンボリックリンクを実際に作るので Unix でのみ実行する。
     #[cfg(unix)]
     #[test]
     fn skill_link_ownership_requires_an_exact_managed_target() {
@@ -1117,6 +1238,8 @@ mod tests {
         assert!(link_points_to_any(&link, &[managed]));
     }
 
+    // 【補足】リポジトリの Skills/cua-driver/ にある .md の一覧と SKILL_FILES が完全一致することを確認する。
+    // 新しい文書を追加して SKILL_FILES の更新を忘れると、`--from main` で取得されない不具合になるため。
     #[test]
     fn from_main_manifest_matches_canonical_markdown_files() {
         let skill_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Skills/cua-driver");
@@ -1140,6 +1263,10 @@ mod tests {
         );
     }
 
+    // 【補足】ここから 4 つのテストは、スキル文書（エージェントに渡すプロンプト的な文書）の内容検査。
+    // 文書の改稿で重要な指示文が消えないよう、必須フレーズの存在（と一部は禁止フレーズの不在）を確認する。
+    // このテストは macOS 用文書に、権限ダイアログを出さずに使うための指針
+    // （アクセシビリティ（AX）操作のみ、スクリーンショット無効など）が残っていることを確認する。
     #[test]
     fn macos_skill_keeps_ax_only_and_non_prompting_permission_guidance() {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1159,6 +1286,8 @@ mod tests {
         }
     }
 
+    // 【補足】SKILL.md に、ファイル操作の結果確認の手順（GUI 操作より先にファイルシステムで確認する等）
+    // の記述が残っていることを確認する。
     #[test]
     fn bundled_skill_keeps_filesystem_outcome_ladder_and_gui_proof_boundaries() {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1180,6 +1309,8 @@ mod tests {
         }
     }
 
+    // 【補足】SKILL.md と BROWSER.md に、クリップボード操作の結果確認の指針
+    // （clipboard_write / clipboard_read ツールの利用など）が残っていることを確認する。
     #[test]
     fn bundled_skill_keeps_semantic_clipboard_outcome_ladder() {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1211,6 +1342,8 @@ mod tests {
         }
     }
 
+    // 【補足】セッション（操作の文脈を束ねるラベル）と権限（authorization）が別概念として説明されていることを確認する。
+    // 必須フレーズの存在に加え、forbidden 配列で「旧仕様の誤った説明」が復活していないことも検査する。
     #[test]
     fn bundled_skill_keeps_sessions_and_authorization_as_separate_concepts() {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1405,6 +1538,8 @@ mod tests {
         }
     }
 
+    // 【補足】all_platforms=true のときは 3 OS 分の文書がすべて展開されることを確認する
+    // （--all-platforms フラグの挙動の検証）。
     #[test]
     fn extract_all_platforms_flag_keeps_every_platform_doc() {
         let bytes = build_tarball(&[

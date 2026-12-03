@@ -11,6 +11,12 @@
  */
 // TUI の表示変換層などで共有するストリーミング状態の補助処理。
 
+// 【補足】このファイルの役割: UI 上の「ストリーミング状態」（Idle / Responding / WaitingForConfirmation）を
+// 計算する純粋関数と、読み込み中インジケーター（スピナー）を出すかの判定関数。
+// - 呼び出し元: calculateStreamingState() は useRuntimeProjection.ts、shouldShowLoadingIndicator() は
+//   AppContainer.tsx と useComposerStatus.ts。
+// - ツール呼び出しの状態（承認待ち・実行中・完了したが結果をまだモデルへ返していない等）を見て、
+//   ユーザーに入力を許すか、応答中として待たせるかを決める重要な判定。
 import { CoreToolCallStatus, ROOT_TOOL_CALL_SCOPE_ID } from '@qwen-code/core';
 import { StreamingState } from '../types.js';
 import type {
@@ -76,6 +82,8 @@ export function calculateStreamingState(
       if (!isResponding && tc.status === CoreToolCallStatus.Cancelled) {
         return false;
       }
+      // 【補足】TrackedToolCall はユニオン型で、responseSubmittedToAssistant は完了・取り消し状態の型にしかないため、
+      // 直前の status 判定を前提に `as` で型を絞り込んでいる。結果をまだ返していなければ true（= 処理中）。
       return !(tc as TrackedCompletedToolCall | TrackedCancelledToolCall)
         .responseSubmittedToAssistant;
     }
@@ -105,6 +113,8 @@ export function shouldShowLoadingIndicator(
   isCommandProgressActive: boolean,
   hasPendingActionRequired: boolean,
 ): boolean {
+  // 【補足】3 条件をすべて満たすときだけスピナーを出す: (1) 応答中、(2) モデルのターン中か
+  // ローカルコマンドが進捗を出している、(3) ユーザーの操作待ち（承認ダイアログなど）がない。
   return (
     streamingState === StreamingState.Responding &&
     (isModelTurnActive || isCommandProgressActive) &&

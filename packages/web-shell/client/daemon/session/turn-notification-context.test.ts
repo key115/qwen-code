@@ -382,6 +382,9 @@ describe('turn notification content', () => {
     updatedAt: 1,
   });
 
+  // 【補足】承認要求を UI と同じ判定で分類する: AskUserQuestion ツール、またはツール名の無い旧形式で input.questions を
+  // 持つものは question、それ以外（Bash や、questions を持っていても別名のツール）は approval。
+  // 通知内容にはコマンドや質問文などの詳細を含めない（ロック画面等に機密情報を出さないため）ことも検証する。
   it.each([
     [{ name: 'Bash', input: { command: 'private command' } }, 'approval'],
     [
@@ -397,8 +400,6 @@ describe('turn notification content', () => {
       'approval',
     ],
   ] as const)(
-    // 【補足】UI と同じ判定（AskUserQuestion ツールや questions 入力なら question、それ以外は approval）で分類し、
-    // 通知内容にはコマンドや質問文などの詳細を含めない（ロック画面等に機密情報を出さないため）ことを検証する。
     'classifies the same pending request as the UI without copying its details (%s)',
     (toolCall, attention) => {
       const content = getTurnNotificationContent(

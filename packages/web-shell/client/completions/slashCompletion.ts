@@ -17,6 +17,18 @@ import {
   type CommandDisplayCategoryOrder,
 } from '../utils/commandDisplay';
 
+// 【補足】このファイルの役割:
+// 入力欄でのスラッシュコマンド（`/model` や `/export md` など）の補完ロジック一式。
+// - getSlashCommandCompletionResult(): 表示中のスラッシュメニュー（React の SlashCommandPanel）用の候補を作る。
+//   呼び出し元: hooks/useComposerCore.ts、components/composer/AddMenu.tsx。
+// - getSlashCommandArgumentHint(): 入力中コマンドの引数ヒント（例: `<language>`）を出す。
+//   呼び出し元: extensions/inputHighlight.ts（入力欄に薄く表示するヒント）。
+// - getImplicitTabCompletion() / getMissingSlashPrefixCompletion(): Tab キーでの補完（useComposerCore.ts）。
+// - slashCompletionSource(): CodeMirror の補完ソース形式（現在はライブのエディタには接続されていない）。
+// サブコマンドの候補は、下の静的なツリー（言語別）と、サーバーから届くコマンド情報（CommandInfo.subcommands）、
+// スキル一覧から組み立てる。
+
+// 【補足】スキル（skill）の情報。`/skills` のサブコマンド候補として使う。
 export interface SkillInfo {
   name: string;
   description: string;
@@ -24,8 +36,15 @@ export interface SkillInfo {
   extensionName?: string;
 }
 
+// 【補足】'command' はトップレベルのコマンド名の補完、'subcommand' はコマンドの後ろの引数の補完。
 export type SlashCommandCompletionKind = 'command' | 'subcommand';
 
+// 【補足】補完メニューの 1 行分。
+// - apply: 選択したときに入力欄の [from, to) 範囲を置き換える文字列。
+// - argumentHint: 選択後に表示する引数ヒント。
+// - category / section: 「カスタム／スキル／システム」の分類と見出し。
+// - type: 'command-info' は説明を詳しく出す行、'skill' はスキル一覧の行。
+// - autoSubmit: 選択したら引数入力を待たずに即送信してよいコマンドか。
 export interface SlashCommandCompletionItem {
   id: string;
   label: string;
@@ -38,6 +57,7 @@ export interface SlashCommandCompletionItem {
   autoSubmit?: boolean;
 }
 
+// 【補足】補完結果。from/to は置き換える範囲（文書内の文字オフセット）、query は絞り込みに使った入力文字列。
 export interface SlashCommandCompletionResult {
   kind: SlashCommandCompletionKind;
   from: number;
@@ -53,13 +73,22 @@ type Translate = (key: string) => string;
  * (workspaces, sessions). Gets the line up to the cursor; returns `undefined`
  * when the line is not its command, `null` for no menu. `from`/`to` are
  * offsets within the line.
+ *
+ * 日本語
+ * 静的なツリーでは持てないデータ（ワークスペース、セッション）から、1 つのコマンドの引数を補完する。
+ * カーソルまでの行テキストを受け取り、その行が自分のコマンドでなければ `undefined`、メニュー無しなら
+ * `null` を返す。`from`/`to` は行内のオフセット。
+ * 【補足】実装例は completions/sendCompletion.ts の createSendArgumentCompleter()（`/send` 用）。
  */
 export type SlashArgumentCompleter = (
   lineTextBeforeCursor: string,
 ) => SlashCommandCompletionResult | null | undefined;
 
+// 【補足】コマンド名にマッチする正規表現の断片（空白とスラッシュ以外の 1 文字以上）。
+// String.raw はバックスラッシュをエスケープせずにそのまま文字列にするタグ付きテンプレート。
 const COMMAND_NAME_PATTERN = String.raw`([^\s/]+)`;
 
+// 【補足】サブコマンドのツリーの節点。children があればさらに下の階層を持つ（例: /language ui <言語>）。
 interface SubcommandNode {
   name: string;
   description: string;
@@ -72,6 +101,9 @@ const LANGUAGE_OPTIONS: SubcommandNode[] = WEB_SHELL_LANGUAGES.map((l) => ({
   description: languageLabel(l),
 }));
 
+// 【補足】以下は言語別（簡体字中国語・繁体字中国語・英語）の静的なサブコマンドツリー。
+// キーはコマンド名。SUBCOMMAND_TREE_* は「コマンド名の後に空白を打った時点で候補を出す」明示的なツリー。
+// 日本語など他の言語では英語版が使われる（commandTree() 参照）。
 const SUBCOMMAND_TREE_ZH: Record<string, SubcommandNode[]> = {
   agents: [
     { name: 'manage', description: '管理现有 subagents' },
@@ -183,6 +215,9 @@ const SUBCOMMAND_TREE_EN: Record<string, SubcommandNode[]> = {
   ],
 };
 
+// 【補足】IMPLICIT_SUBCOMMAND_TREE_* は「暗黙の」サブコマンド。引数無しでも動くコマンドに付く任意の
+// サブコマンドで、空白を打っただけでは候補を出さず、文字を入力し始めたときだけ候補を出す。
+// また Tab キー補完（getImplicitTabCompletion）や引数ヒント `[a|b]` の表示にも使う。
 const IMPLICIT_SUBCOMMAND_TREE_ZH: Record<string, SubcommandNode[]> = {
   context: [{ name: 'detail', description: '显示详细上下文信息' }],
   copy: [
@@ -267,6 +302,12 @@ function implicitCommandTree(language: WebShellLanguage) {
   return IMPLICIT_SUBCOMMAND_TREE_EN;
 }
 
+// 【補足】コマンド名と入力済みの引数（parts）から、次に候補として出すサブコマンド一覧を求める。
+// 優先順位:
+// 1. `/skills` の最初の引数ならスキル一覧
+// 2. 静的ツリー → 暗黙ツリー
+// 3. どちらにも無く最初の引数なら、サーバーが送ってきた commandSubcommands（引数ヒントから補足情報を抽出）
+// その後 parts を 1 つずつたどって children に降りる。途中で見つからなければ null（候補無し）。
 function resolveSubcommands(
   cmdName: string,
   parts: string[],
@@ -313,11 +354,14 @@ function resolveSubcommands(
   return nodes;
 }
 
+// 【補足】文字列を正規表現内でリテラルとして使えるよう、特殊文字をエスケープする。
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Preserve an argument-bearing suffix from a server command's hint. */
+/** Preserve an argument-bearing suffix from a server command's hint. （サーバーのコマンドのヒントから、そのサブコマンドが取る引数部分を取り出して保持する） */
+// 【補足】例: argumentHint が `add <name> | remove <name>` で name が 'add' なら `<name>` を返す。
+// 区切り（先頭・`|`・`[`）の直後にサブコマンド名があり、その後ろの `|` か `]` までが引数部分。
 function getSubcommandArgumentHint(
   argumentHint: string | undefined,
   name: string,
@@ -330,6 +374,7 @@ function getSubcommandArgumentHint(
   return suffix || undefined;
 }
 
+// 【補足】並べ替え用の比較関数（Java の Comparator 相当）。query で始まるものを先に、その後は辞書順。
 function comparePrefixFirst(a: string, b: string, query: string): number {
   const aLower = a.toLowerCase();
   const bLower = b.toLowerCase();
@@ -339,6 +384,7 @@ function comparePrefixFirst(a: string, b: string, query: string): number {
   return a.localeCompare(b);
 }
 
+// 【補足】トップレベルのコマンドの並び順: completionPriority（小さいほど前）→ カテゴリ順 → 前方一致優先。
 function compareSlashCommands(
   a: CommandInfo,
   b: CommandInfo,
@@ -352,6 +398,7 @@ function compareSlashCommands(
   return query ? comparePrefixFirst(a.name, b.name, query) : 0;
 }
 
+// 【補足】そのコマンドが（選択後に）サブコマンド選択メニューを持つか。持つなら autoSubmit しない。
 function hasSubcommandPicker(
   command: CommandInfo,
   language: WebShellLanguage,
@@ -364,6 +411,7 @@ function hasSubcommandPicker(
   );
 }
 
+// 【補足】カテゴリ → 見出しの翻訳キー。COMPLETION_ITEM_LIMIT はメニューに出す最大件数。
 const COMMAND_SECTION_KEYS: Record<CommandDisplayCategory, string> = {
   custom: 'slash.category.custom',
   skill: 'slash.category.skill',
@@ -371,6 +419,7 @@ const COMMAND_SECTION_KEYS: Record<CommandDisplayCategory, string> = {
 };
 const COMPLETION_ITEM_LIMIT = 50;
 
+// 【補足】CodeMirror の補完メニュー用の見出し要素を DOM で作る（slashCompletionSource 用）。
 function renderCommandSectionHeader(section: CompletionSection): HTMLElement {
   const header = document.createElement('completion-section');
   header.className = 'cm-command-section-header';
@@ -391,6 +440,8 @@ function getCommandSection(
   };
 }
 
+// 【補足】先頭の `/` を付け忘れた入力（例: `mod`）に対して、前方一致するコマンドがあれば `/model ` を返す。
+// 空白を含む・既に `/` `@` `!` `?` で始まる入力は対象外。Tab キー補完で使う（hooks/useComposerCore.ts）。
 export function getMissingSlashPrefixCompletion(
   text: string,
   commands: CommandInfo[],
@@ -404,6 +455,8 @@ export function getMissingSlashPrefixCompletion(
   return `/${match.name} `;
 }
 
+// 【補足】`/stats ` のように「コマンド名＋空白」だけの入力で Tab を押したとき、暗黙サブコマンドの
+// 先頭候補を補う（例: `/stats model `）。明示的なサブコマンドを持つコマンドやスキルは対象外（null）。
 export function getImplicitTabCompletion(
   text: string,
   commands: CommandInfo[],
@@ -427,6 +480,11 @@ export function getImplicitTabCompletion(
   return `/${cmdName} ${nodes[0].name} `;
 }
 
+// 【補足】入力中のスラッシュコマンドに対して、次に入力すべき引数のヒント文字列を返す（無ければ null）。
+// 判定の流れ:
+// 1. スキル由来のコマンド: 引数ヒントのテンプレートと入力済み語を照合し、残りの部分だけを返す。
+// 2. サブコマンドが入力済み: ツリーをたどり、選ばれたサブコマンドの argumentHint を返す。
+// 3. コマンド名だけ: コマンド自身の argumentHint。無ければ暗黙ツリーから `[a|b|c]` 形式を作る。
 export function getSlashCommandArgumentHint(
   text: string,
   commands: CommandInfo[],
@@ -447,6 +505,9 @@ export function getSlashCommandArgumentHint(
   // the shared 'plugin-command' label (and synthesized entries with no
   // source at all), so only availableSkills tells them apart from ordinary
   // plugin commands.
+  // 日本語: セッションのスキル一覧が正（authoritative）。拡張機能のスキルは共通の 'plugin-command'
+  // ラベルで届き（合成されたエントリは source 自体が無い）、通常のプラグインコマンドと区別できるのは
+  // availableSkills（ここでは skillNames）だけだから。
   const isSkillBacked =
     skillNames?.has(cmdName.toLowerCase()) === true ||
     (cmd.source !== undefined && SKILL_BACKED_SOURCES.has(cmd.source));
@@ -498,6 +559,10 @@ export function getSlashCommandArgumentHint(
   return `[${nodes.map((node) => node.name).join('|')}]`;
 }
 
+// 【補足】スキルの引数ヒントを分解したトークン（判別可能なユニオン型。kind で種類を見分ける）:
+// - placeholder: `<name>` や `[name]`。中に空白があれば自由記述（freeText）とみなす。
+// - flag: `[--force]` や `[--mode|-m <value>]` のようなフラグ。値が必要なら valueHint を持つ。
+// - literal: 固定の語。`status|stop` のように `|` で代替語を持てる。
 type SkillHintToken =
   | { kind: 'placeholder'; text: string; freeText: boolean }
   | { kind: 'flag'; text: string; flags: string[]; valueHint: string | null }
@@ -509,12 +574,20 @@ type SkillHintToken =
 // the pre-session workspace bootstrap. Extension skills share
 // 'plugin-command' with ordinary plugin commands and are recognized via
 // skillNames instead.
+//
+// 日本語
+// これらの source ラベルのコマンドは、常に自由形式の引数ヒントの処理経路を通る: 'skill-dir-command'
+// （プロジェクト／ユーザーのスキルと、カスタム Markdown コマンドの両方）、'bundled-skill'、そして
+// セッション開始前のワークスペース初期化で合成される 'skill' ラベル。拡張機能のスキルは通常の
+// プラグインコマンドと 'plugin-command' を共有しているので、代わりに skillNames で識別する。
 const SKILL_BACKED_SOURCES = new Set([
   'skill',
   'skill-dir-command',
   'bundled-skill',
 ]);
 
+// 【補足】`<...>` や `[...]` の括弧の中は無視しつつ、トップレベルの区切り文字（isSeparator）で分割する。
+// 例: `foo [--a <x y>] | bar` を `|` で分ける → ['foo [--a <x y>] ', ' bar']（括弧内の空白は分割しない）。
 function splitHintParts(
   text: string,
   isSeparator: (ch: string) => boolean,
@@ -536,6 +609,7 @@ function splitHintParts(
   return parts;
 }
 
+// 【補足】1 つのトークン文字列を SkillHintToken に変換する（括弧の種類と `--` の有無で判定）。
 function parseSkillHintToken(text: string): SkillHintToken {
   if (text.startsWith('<') && text.endsWith('>')) {
     return {
@@ -561,6 +635,15 @@ function parseSkillHintToken(text: string): SkillHintToken {
   return { kind: 'literal', text, alternatives: text.split('|') };
 }
 
+// 【補足】ヒントのトークン列（1 つの分岐）と、ユーザーが入力済みの語（typed）を照合する。
+// 戻り値: まだ入力されていない残りのヒント（remaining）と、固定語・フラグの一致数（literals）。
+// 照合できない入力があれば null。手順:
+// 1. `--` で始まる語はフラグとして未使用のフラグトークンに対応付ける。値が必要なら次の語を値として消費する
+//    （次の語が無ければ「値待ち」として記録）。
+// 2. フラグの途中入力（前方一致）が最後の語なら入力中とみなして終了、それ以外は照合失敗。
+// 3. それ以外の語は、未使用の非フラグトークンに順に対応付ける。literal なら代替語に含まれる必要がある。
+// 4. 自由記述プレースホルダーは、次のフラグまでの語をまとめて吸収する。
+// 5. 残り = 値待ちのフラグの valueHint（先頭）＋未消費トークン。
 function matchSkillHintBranch(
   tokens: SkillHintToken[],
   typed: string[],
@@ -594,6 +677,8 @@ function matchSkillHintBranch(
       );
       // Only a trailing prefix is still being typed; a prefix followed by
       // more words is a completed, unmatchable argument.
+      // 日本語: まだ入力中なのは末尾の前方一致だけ。前方一致の後にさらに語が続くなら、
+      // それは入力完了済みで照合できない引数である。
       if (prefixIdx !== -1 && ti === typed.length - 1) break;
       return null;
     }
@@ -609,11 +694,15 @@ function matchSkillHintBranch(
     if (token.kind === 'placeholder' && token.freeText) {
       // Free text absorbs prose, but a flag typed after it goes back through
       // the normal flag path instead of being advertised as still missing.
+      // 日本語: 自由記述は文章を吸収するが、その後に入力されたフラグは通常のフラグ処理に戻し、
+      // 「まだ未入力」として表示されないようにする。
       while (ti < typed.length && !typed[ti].startsWith('--')) ti++;
     }
   }
   // The value a just-typed flag still needs comes first: it is what the
   // matcher consumes next, regardless of its position in the template.
+  // 日本語: 直前に入力したフラグがまだ必要としている値を先頭に置く。テンプレート上の位置に関係なく、
+  // 照合処理が次に消費するのはそれだから。
   const pending: string[] = [];
   const rest: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
@@ -627,6 +716,8 @@ function matchSkillHintBranch(
   return { remaining: [...pending, ...rest], literals };
 }
 
+// 【補足】スキルの引数ヒント全体と入力済みの引数文字列から、残りのヒントを求める。
+// 例: ヒント `<pr> [--force]`、入力 `123` → `[--force]`。
 function getRemainingSkillArgumentHint(
   argumentHint: string,
   argsText: string,
@@ -636,12 +727,17 @@ function getRemainingSkillArgumentHint(
   // autofix-pr's "... | status [<pr>] | stop [<pr>]"). Prefer the branch with
   // the most literal matches so a mode word like "status" is not swallowed by
   // an earlier branch's optional placeholder.
+  // 日本語: ヒントはトップレベルの '|' で区切られた代替モードを記述していることがある（例: autofix-pr の
+  // "... | status [<pr>] | stop [<pr>]"）。固定語の一致数が最も多い分岐を優先し、"status" のような
+  // モード名が前の分岐の任意プレースホルダーに飲み込まれないようにする。
   let best: { remaining: string[]; literals: number } | null = null;
   for (const branch of splitHintParts(argumentHint, (ch) => ch === '|')) {
     const tokens = splitHintParts(branch.trim(), (ch) => /\s/.test(ch))
       .map(parseSkillHintToken)
       // Empty groups — including whitespace-only ones like '[ ]' — are
       // malformed metadata and must not survive as renderable leftovers.
+      // 日本語: 空のグループ（'[ ]' のような空白だけのものを含む）は不正なメタデータなので、
+      // 表示用の残りヒントとして残してはならない。
       .filter(
         (token) =>
           !(
@@ -656,6 +752,8 @@ function getRemainingSkillArgumentHint(
   return best.remaining.join(' ');
 }
 
+// 【補足】入力欄は複数行になり得るため、カーソルのある「行」の範囲を求める。
+// lineStart/lineEnd は文書内オフセット、textBefore は行頭〜カーソルまでの文字列。cursor は範囲内に丸める。
 function getLineBounds(text: string, cursor: number) {
   const safeCursor = Math.max(0, Math.min(cursor, text.length));
   const lineStart = text.lastIndexOf('\n', Math.max(0, safeCursor - 1)) + 1;
@@ -678,6 +776,16 @@ function getLineBounds(text: string, cursor: number) {
 // command set rather than on every keystroke. (slashCompletionSource, the
 // CodeMirror source below, is not wired into the live editor and still does
 // substring filtering.)
+//
+// 日本語
+// 表示中のスラッシュメニュー（React の SlashCommandPanel）は、トップレベルのコマンド一覧を
+// getSlashCommandCompletionResult で作る。クエリが空でなければ fzf（TUI と同じあいまい検索エンジン）で
+// 順位付けするので、"mdl" で "model"、"arf" で "agent-reproduce-feature" のような省略入力でも見つかる。
+// インデックスの構築は commands 配列の同一性（参照）をキーにしているので、キー入力のたびではなく
+// コマンドセットごとに 1 回で済む。（下にある CodeMirror 用の slashCompletionSource はライブのエディタには
+// 接続されておらず、今も部分文字列でのフィルタリングを行う。）
+// 【補足】WeakMap はキー（配列）が他から参照されなくなれば GC で自動的にエントリも消えるので、
+// コマンド一覧が更新されても古いインデックスがメモリに残り続けない。
 const commandFzfCache = new WeakMap<
   readonly CommandInfo[],
   { fzf: Fzf<readonly string[]>; byName: Map<string, CommandInfo> }
@@ -702,6 +810,8 @@ function getCommandFzf(commands: CommandInfo[]) {
   return entry;
 }
 
+// 【補足】fzf であいまい検索し、関連度の高い順にコマンドを返す。fzf が例外を投げた場合は
+// 部分一致フィルターに縮退する（補完が完全に使えなくなるのを防ぐ）。
 function fuzzyRankCommands(
   commands: CommandInfo[],
   query: string,
@@ -726,6 +836,14 @@ function fuzzyRankCommands(
   }
 }
 
+// 【補足】スラッシュメニューの補完結果を作るメイン関数。処理の流れ:
+// 1. カーソル行を取り出し、argumentCompleter（例: `/send` 用）があれば最優先で使う。
+//    undefined なら担当外として次へ、null ならメニュー無し、結果なら行内オフセットを文書オフセットに直して返す。
+// 2. `/コマンド 引数...` の形ならサブコマンド補完。サブコマンドを持たないコマンドやスキルは null。
+//    暗黙ツリーしか無いコマンドは、文字を打ち始めるまで候補を出さない。
+// 3. `/xxx`（空白なし）ならトップレベルのコマンド補完。空なら全件をカテゴリ順に見出し付きで、
+//    文字があれば fzf で関連度順に並べる。
+// includeEmpty が true のときは候補 0 件でも結果を返す（メニューに「該当なし」を出すため【推測】）。
 export function getSlashCommandCompletionResult(
   text: string,
   cursor: number,
@@ -838,6 +956,8 @@ export function getSlashCommandCompletionResult(
   // Empty query: browse the full list grouped and ordered by category.
   // Non-empty query: fuzzy-rank by relevance (best match first), matching the
   // TUI, so partial or abbreviated input surfaces the command the user means.
+  // 日本語: クエリが空なら、カテゴリでまとめて並べた全件を一覧表示する。空でなければ TUI と同様に
+  // 関連度（最良一致が先頭）で並べ、部分的・省略的な入力でもユーザーが意図したコマンドが出るようにする。
   const isBrowsing = prefix.length === 0;
   const filteredCommands = isBrowsing
     ? [...commands].sort((a, b) =>
@@ -863,6 +983,8 @@ export function getSlashCommandCompletionResult(
         // Section headers only make sense while browsing the category-ordered
         // list; a relevance-ranked result set interleaves categories, so headers
         // would appear before nearly every row. Drop them during search.
+        // 日本語: セクション見出しは、カテゴリ順に並べた一覧を眺めるときにしか意味が無い。関連度順の
+        // 結果ではカテゴリが入り混じり、ほぼ全行の前に見出しが出てしまうので、検索中は付けない。
         ...(isBrowsing
           ? {
               section:
@@ -889,6 +1011,9 @@ export function getSlashCommandCompletionResult(
   };
 }
 
+// 【補足】CodeMirror の補完ソース（CompletionContext を受けて CompletionResult を返す関数）を作る。
+// getSlashCommandCompletionResult とほぼ同じ判定だが、上のコメントのとおり現在ライブのエディタには
+// 接続されておらず、トップレベルは部分一致フィルターのまま。引数は最新値を得るためのゲッター関数で渡す。
 export function slashCompletionSource(
   getCommands: () => CommandInfo[],
   getSkills: () => SkillInfo[] = () => [],
@@ -902,6 +1027,7 @@ export function slashCompletionSource(
     const textBefore = line.text.slice(0, context.pos - line.from);
 
     // Sub-command completion: "/command arg1 arg2..."
+    // 日本語: サブコマンドの補完（"/command arg1 arg2..." の形）。
     const subMatch = textBefore.match(
       new RegExp(`^/${COMMAND_NAME_PATTERN}\\s+(.*)$`),
     );
@@ -919,11 +1045,13 @@ export function slashCompletionSource(
         return null;
 
       // Split rest into completed parts and current typing
+      // 日本語: 残りを「入力済みの部分」と「入力中の語」に分ける。
       const tokens = rest.split(/\s+/);
       const currentTyping = tokens.pop() || '';
       const completedParts = tokens;
 
       // Implicit sub-commands: only show when user starts typing (not on space alone)
+      // 日本語: 暗黙のサブコマンドは、ユーザーが文字を打ち始めたときだけ表示する（空白だけでは出さない）。
       if (
         !cmd?.subcommands?.length &&
         !hasTree &&
@@ -984,6 +1112,8 @@ export function slashCompletionSource(
     // Top-level command completion: "/" or "/ex".
     // Use the whole line so moving the cursor before or inside the command
     // still offers the same completions and replaces the full command token.
+    // 日本語: トップレベルのコマンド補完（"/" や "/ex"）。行全体を使うので、カーソルをコマンドの前や途中に
+    // 動かしても同じ候補が出て、コマンドのトークン全体が置き換えられる。
     const match = line.text.match(/^\/([^\s/]*)$/);
     if (!match) return null;
 

@@ -35,6 +35,13 @@
 //! `PermissionsGate.swift` の処理は `permissions::gate`
 //! と `permissions::panel` に対応する。
 
+// 【補足】このファイルの役割:
+// - permissions モジュールの入口（Java のパッケージの package-info + 公開 API の再エクスポートに相当）。
+//   `pub use` で gate/status の主要な型・関数を `crate::permissions::...` から直接使えるようにしている。
+// - 主な利用元: cua-driver/src/main.rs が起動時に run_if_needed_with_observer() で権限案内を実行し、
+//   tools/check_permissions.rs や tools/health_report.rs が status の関数で現在の許可状態を読む。
+// - `#[cfg(target_os = "macos")]` は条件付きコンパイル（macOS でビルドするときだけ panel を含める）。
+
 pub mod gate;
 pub mod status;
 
@@ -53,6 +60,8 @@ pub use status::{current_status, PermissionsStatus};
 /// プロセス全体の環境変数を変更するテストを直列化する、クレート共通のロック。
 /// `gate` と `check_permissions` のテストが `CUA_DRIVER_EMBEDDED` を
 /// 共有するので、モジュールごとにロックしても十分ではない。
+// 【補足】OnceLock で一度だけ Mutex を作り、そのロックを返す。テスト中に別テストが panic して
+// ロックが「ポイズン（poisoned）」状態になっても、into_inner() で中身を取り出して続行する。
 #[cfg(test)]
 pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();

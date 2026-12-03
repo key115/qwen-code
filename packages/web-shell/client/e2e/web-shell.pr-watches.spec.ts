@@ -7,6 +7,14 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 「PR 監視（PR watches）」機能の Web Shell 表示を確かめる Playwright E2E テスト。
+// PR 監視とは /autofix-pr コマンドで登録する仕組みで、スケジュールタスク（cron）が定期的に PR のレビュー・CI を
+// 確認し、必要ならエージェントが自動修正を push する。ここでは監視一覧ページと、スケジュールタスクのカード上の
+// 監視状態表示、および「Stop watch」で所有セッションへ停止コマンドが送られることを検証する。
+// デーモンは utils/mockDaemon.ts のモックで、/autofix-pr/watches と /scheduled-tasks は page.route() で固定応答を返す。
+
+// 【補足】モックデーモンが「対応している」と宣言する機能（capabilities.features）。autofix_pr_watches で
+// PR 監視 UI が、scheduled_task_gate でスケジュールタスクのゲート（実行前判定）表示が有効になる。
 const FEATURES = [
   'session_events',
   'permission_vote',
@@ -19,6 +27,10 @@ const FEATURES = [
   'autofix_pr_watches',
 ];
 
+// 【補足】PR 監視 1 件分のテストデータを作る。既定は「PR #12、push 3/10 回、6 分前から修正中（fix）、
+// 人間の判断待ち（needsHuman）1 件」の状態。over で一部のフィールドを上書きでき、
+// 末尾の `...over`（スプレッド構文）が後勝ちで既定値を置き換える。
+// Record<string, unknown> は「任意の文字列キー → 型不明の値」のマップ型（Java の Map<String, Object> に近い）。
 function watch(sessionId: string, over: Record<string, unknown> = {}) {
   return {
     pr: 12,
@@ -54,6 +66,9 @@ function watch(sessionId: string, over: Record<string, unknown> = {}) {
   };
 }
 
+// 【補足】PR 監視に対応するスケジュールタスク 1 件のテストデータ。2 分ごとに /autofix-pr tick を実行し、
+// gate のコマンド（autofix-pr snapshot --gate）で「新しい変化が無ければ実行しない」判定をする想定。
+// gateStatus.lastOutcome: 'quiet' は前回のゲート判定で変化が無かったことを表す。
 function task(sessionId: string) {
   return {
     id: 'watch-task',
@@ -81,6 +96,9 @@ function task(sessionId: string) {
   };
 }
 
+// 【補足】モックデーモンを導入し、PR 監視一覧 API とスケジュールタスク API を固定応答で差し替える準備処理。
+// 監視は 3 件: (1) このセッションが所有する PR #12 (2) Web Shell 外のセッション（ターミナル等）が所有する PR #40
+// (3) マージ済みで停止した PR #7。
 async function setup(
   page: Page,
   testInfo: TestInfo,
@@ -96,6 +114,8 @@ async function setup(
   });
   const origin = new URL(String(testInfo.project.use.baseURL)).origin;
   // Registered after the mock daemon, so these answer first.
+  // 日本語訳: モックデーモンの後に登録しているので、こちらのルートが先に応答する。
+  // 【補足】Playwright の page.route() は後から登録したハンドラが優先される。
   await page.route(`${origin}/autofix-pr/watches`, (route) =>
     route.fulfill({
       json: {
@@ -137,6 +157,7 @@ async function setup(
   return { scenario, daemon };
 }
 
+// 【補足】セッション画面を開き、SSE 接続 → replay_complete 送信 → Loading 表示が消えるまで待つ共通準備処理。
 async function gotoSession(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -153,6 +174,9 @@ async function gotoSession(
   await expect(page.getByText('Loading...')).toHaveCount(0);
 }
 
+// 【補足】PR 監視ページに 3 件が並び、修正中の経過時間・判断待ち件数・外部セッション所有・マージ済みの各状態が
+// 表示されることを確認する。続けて「Stop watch」を押すと、監視を所有するセッションへ
+// `/autofix-pr stop 12` というプロンプトが送られる（＝停止はエージェント経由で行う）ことを検証する。
 test('lists the PR watches and stops one in the session that owns it', async ({
   page,
 }, testInfo) => {
@@ -193,6 +217,8 @@ test('lists the PR watches and stops one in the session that owns it', async ({
   );
 });
 
+// 【補足】スケジュールタスク一覧側でも、PR 監視に紐づくタスクのカードに監視状態（PR 名・push 回数 3/10・
+// Stop watch ボタン）が表示されることを検証する。カードは所有セッションのタスク 1 件分だけ出る。
 test("shows a watch's state on its scheduled task's card", async ({
   page,
 }, testInfo) => {

@@ -9,6 +9,20 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 「ワークスペースなし（No workspace）セッション」＝ standalone セッションの
+// Playwright E2E テスト。通常のセッションは特定のプロジェクトディレクトリ（ワークスペース）に紐づくが、
+// standalone セッションはプロジェクトに属さない単発の会話で、デーモンの専用 API
+// （/standalone/sessions 系）で作成・一覧・名前変更・アーカイブ・削除する。
+// 主な検証内容:
+// - 入力欄の「Workspace」ピッカーで「No workspace」を選ぶと POST /standalone/sessions で作成されること
+// - サイドバーの「No-workspace sessions」グループの表示・折りたたみ・永続化
+// - 作成結果が不明（ネットワーク断など）な場合に二重作成せず、状態確認で回復できること
+// - デーモンが standalone_sessions_v1 に対応していなければ入口自体を隠すこと
+// - デスクトップ版（Tauri）でのサブスクリプション有効化が、ワークスペース用 API を使わないこと
+// デーモン API は ./utils/mockDaemon.ts でモックし、送信された要求は daemon.requests で検証する。
+
+// 【補足】standalone セッションを扱うテストで共通に広告する機能フラグ。
+// standalone_sessions_v1 が standalone 機能そのものの有効化スイッチ。
 const standaloneFeatures = [
   'session_events',
   'permission_vote',
@@ -20,6 +34,12 @@ const standaloneFeatures = [
 
 const WORKSPACE_CWD = '/tmp/qwen-web-shell-e2e';
 
+// 【補足】デスクトップ版でのサブスクリプション（Qwen アカウントの有料プラン）有効化テストを 2 パターン生成する:
+// - 'draft': まだセッションを作っていない下書き状態（No workspace を選んだ新規チャット画面）
+// - 'session': 既存の standalone セッションを開いた状態
+// どちらでも `/auth` → 「Qwen Account with Subscription」を選ぶと、ワークスペース単位の
+// 有効化 API（/workspaces/*/auth/subscription）は呼ばれず、アカウント単位の
+// /auth/subscription/model が 1 回だけ呼ばれることを確認する（standalone にはワークスペースが無いため）。
 for (const target of ['draft', 'session'] as const) {
   test(`desktop activates subscription in a no-workspace ${target}`, async ({
     page,
@@ -33,6 +53,9 @@ for (const target of ['draft', 'session'] as const) {
       standaloneSessions: [standaloneSummary(sessionId, 'No-workspace chat')],
     });
     const daemon = await installScenario(page, scenario, testInfo);
+    // 【補足】window.__TAURI__ を偽装し、デスクトップアプリ（Tauri 製）内で動いていると UI に判定させる。
+    // 以下の page.route() 群は、認証プロバイダー一覧・standalone のモデル設定・サブスクリプションの
+    // 状態とサインインフロー（すでにサインイン済み ready を返す）をモックする。
     await page.addInitScript(() => {
       Object.assign(window, {
         __TAURI__: { core: { invoke: async () => undefined } },
@@ -96,6 +119,8 @@ for (const target of ['draft', 'session'] as const) {
     await page.route('**/auth/subscription/flows/signed-in', (route) =>
       route.fulfill({ status: 204 }),
     );
+    // 【補足】ワークスペース単位の有効化 API は呼ばれてはいけないので、呼ばれたら記録して 403 を返す。
+    // アカウント単位のモデル設定 API は呼ばれた回数を数え、モデル一覧を新しいモデルに更新する。
     const workspaceActivations: string[] = [];
     let accountModelRequests = 0;
     await page.route('**/workspaces/*/auth/subscription', async (route) => {
@@ -132,6 +157,8 @@ for (const target of ['draft', 'session'] as const) {
       })
       .click();
 
+    // 【補足】成功表示か再試行ボタンのどちらか先に出た方（`.or()`）を結果として待ち、
+    // 会員種別「Qwen Pro」が表示されていることを確認する。
     const success = page.locator('[data-subscription-success]');
     const retry = page.getByRole('button', { name: 'Try again', exact: true });
     const outcome = success.or(retry).first();
@@ -146,6 +173,8 @@ for (const target of ['draft', 'session'] as const) {
           path: `/session/${sessionId}/model`,
           // #16738 made desktop subscription activation opt out of
           // persisting the activated model as the workspace default.
+          // #16738 で、デスクトップのサブスクリプション有効化は、有効化したモデルを
+          // ワークスペースの既定モデルとして永続化しない（オプトアウトする）ようになった。
           body: {
             modelId,
             _meta: { 'qwen.session.modelPersistDefault': false },
@@ -154,6 +183,9 @@ for (const target of ['draft', 'session'] as const) {
       ]);
       expect(scenario.currentModel).toBe(modelId);
     } else {
+      // 【補足】下書きの場合はまだセッションが無いので、選択したモデルは画面側に保持され、
+      // 最初のメッセージ送信時の POST /standalone/sessions の modelServiceId として渡される。
+      // その後、作成されたセッションへ prompt が送られることも確認する。
       await page
         .getByRole('dialog')
         .getByRole('button', { name: 'close' })
@@ -187,6 +219,10 @@ test('hides the empty no-workspace group while keeping New session available @sm
     capabilities: { features: standaloneFeatures },
     standaloneSessions: [],
   });
+  // 【補足】standalone セッションが 0 件なら、サイドバーの「No-workspace sessions」グループ自体を隠す。
+  // ただし一覧の取得（GET /standalone/sessions）が終わってから判定しないと、
+  // 「まだ読み込み中で出ていないだけ」と区別できないため、先に要求を待つ。
+  // グループが無くても、New session → No workspace 選択で standalone セッションを作れること。
   const daemon = await installScenario(page, scenario, testInfo);
   await page.goto('/');
   await waitForRequest(
@@ -208,7 +244,7 @@ test('hides the empty no-workspace group while keeping New session available @sm
   );
 });
 
-/** Standalone creation calls, ignoring the Recents list reads. */
+/** Standalone creation calls, ignoring the Recents list reads. （standalone セッションの作成要求だけを抽出する。最近の一覧の読み込み要求は除外する。） */
 function standaloneCreates(
   daemon: MockDaemonController,
 ): DaemonRequestRecord[] {
@@ -218,6 +254,13 @@ function standaloneCreates(
   );
 }
 
+// 【補足】新規 standalone セッションが「最初のターンが終わる前から」サイドバーに出ることを確認する。
+// 入口は 2 種類: 入力欄のワークスペースピッカー（composer）と、サイドバーのグループの New session（sidebar）。
+// 流れ:
+// 1. 入口を操作しただけでは作成要求は出ない（下書き状態。グループの行は既存の 1 件のまま）。
+// 2. 送信すると POST /standalone/sessions → SSE 接続 → prompt 送信。応答待ち中（esc to cancel 表示）に
+//    仮の名前「Standalone 2」の行がグループに出る。
+// 3. ターン完了（turn_complete）後、一覧を再取得して自動生成タイトル（ここでは 'Completed conversation'）に更新される。
 for (const entry of ['composer', 'sidebar'] as const) {
   test(`lists a new standalone session before its first turn finishes from the ${entry} @smoke`, async ({
     page,
@@ -310,6 +353,10 @@ test('the composer no-workspace target creates an exact standalone session @smok
     (request) =>
       request.method === 'POST' && request.path === '/standalone/sessions',
   );
+  // 【補足】作成要求の本文は approvalMode と sessionId の 2 つのキーだけ（余計な情報を送らない）。
+  // sessionId はクライアント側で生成した UUID v4 形式。クライアントが ID を決めるので、
+  // 応答が失われても同じ ID で状態を照会できる（下の「結果不明」テストの前提）。
+  // 通常セッション用の POST /session は呼ばれず、URL は /session/<id>?context=standalone になる。
   const body = requestBody(create);
   expect(Object.keys(body).sort()).toEqual(['approvalMode', 'sessionId']);
   expect(body['approvalMode']).toBe('default');
@@ -350,6 +397,9 @@ test('the sidebar New session keeps the primary workspace route on a capable dae
         exact: true,
       }),
   ).toBeVisible();
+  // 【補足】standalone 対応デーモンでも、サイドバーの New session は従来どおりプライマリワークスペースで
+  // 通常セッション（POST /session、cwd = ワークスペース）を作ること。
+  // また通常セッション作成時に standalone 一覧を余計に再取得しない（GET 回数が増えない）ことも確認する。
   const standaloneReadsBeforeCreate = daemon.requests.filter(
     (request) =>
       request.method === 'GET' && request.path === '/standalone/sessions',
@@ -400,6 +450,7 @@ test('keeps workspace navigation reachable inside a standalone chat @smoke', asy
 
   // The workspace row survives the projectless context: without it there is no
   // route back to a workspace.
+  // プロジェクトなしの画面でもワークスペースの行は残る: これが無いとワークスペースへ戻る経路がない。
   const sidebar = page.getByRole('complementary');
   const workspaceRow = sidebar.getByRole('button', {
     name: /^qwen-web-shell-e2e/,
@@ -407,6 +458,7 @@ test('keeps workspace navigation reachable inside a standalone chat @smoke', asy
   await expect(workspaceRow).toBeVisible();
 
   // Row actions are hidden until the row is hovered.
+  // 行のアクションボタンはホバーするまで隠れている。
   await workspaceRow.hover();
   await workspaceRow
     .locator('..')
@@ -435,6 +487,8 @@ test('hides the standalone entry point without the capability @smoke', async ({
   ).toBeVisible();
   // A single workspace with no creation capabilities and no standalone
   // support hides the composer picker entirely.
+  // ワークスペースが 1 つだけで、作成機能も standalone 対応も無い場合は、入力欄のピッカー自体を隠す。
+  // 【補足】その場合でも New session は従来の POST /session で通常セッションを作る（後方互換）。
   await expect(page.locator('button[aria-label="Workspace"]')).toHaveCount(0);
 
   await clickNewTask(page);
@@ -448,6 +502,14 @@ test('hides the standalone entry point without the capability @smoke', async ({
   expect(standaloneCreates(daemon)).toEqual([]);
 });
 
+// 【補足】作成結果が「不明」なケースのテスト（アーカイブ済み/未アーカイブの 2 パターン）。
+// デーモンが 500 + standalone_creation_outcome_unknown を返す＝作成に成功したかどうか分からない状況
+// （例: タイムアウトで応答だけ失われた）。ここで自動再試行すると同じ会話が二重に作られうるので:
+// 1. 「Creation may have succeeded」を表示し、作成要求は 1 回だけ。送信ボタンは無効化される。
+// 2. ワークスペースピッカーも隠し、New session も回復ガードで止めて、2 回目の作成を起こさない。
+// 3. 実はデーモン側に作成されていた（scenario に追加）として「Check status」を押すと、一覧を照会して回復する。
+// 4. アーカイブ済みで見つかった場合は「Unarchive」で復元（POST /standalone/sessions/unarchive）してから表示する。
+// 最後まで作成要求が 1 回のままであることを確認する。
 for (const isArchived of [false, true]) {
   test(`an uncertain ${isArchived ? 'archived ' : ''}standalone create stays recoverable and is never retried @smoke`, async ({
     page,
@@ -483,6 +545,8 @@ for (const isArchived of [false, true]) {
     // The composer picker is not offered while the outcome is unknown, and a
     // plain new task is blocked by the recovery guard, so neither path may
     // start a second create.
+    // 結果が不明な間は入力欄のピッカーを出さず、通常の新規作成も回復ガードでブロックされるため、
+    // どちらの経路からも 2 回目の作成は始まらない。
     await expect(page.locator('button[aria-label="Workspace"]')).toHaveCount(0);
     await clickNewTask(page);
     expect(
@@ -543,6 +607,12 @@ test('no-workspace sessions remain visible beside collapsed Workspaces and persi
       standaloneSummary(sessionId, 'Independent conversation'),
     ],
   });
+  // 【補足】サイドバーの折りたたみ状態の独立性と永続化のテスト:
+  // 1. 「Workspaces」セクションを折りたたんでも、「No-workspace sessions」グループは別枠なので見え続ける。
+  // 2. 折りたたみ状態はリロード後も保持される（localStorage に保存）。
+  // 3. No-workspace グループ側を折りたたむと、Workspaces を開閉しても影響されない（それぞれ独立して保存）。
+  // 4. セッション検索ダイアログでは折りたたまれたグループのセッションも見つかり、検索しても
+  //    グループが勝手に展開されない。結果クリックで standalone の URL へ遷移する。
   await installScenario(page, scenario, testInfo);
   await page.goto('/');
 
@@ -626,6 +696,11 @@ test('no-workspace category matches peer header geometry and expansion affordanc
     },
     standaloneSessions: [standaloneSummary('standalone-header', 'Standalone')],
   });
+  // 【補足】No-workspace グループの見出しが、他の見出し（Pinned / Workspaces / Recent）と
+  // 同じ見た目・操作感になっていることを確認する。Pinned 見出しを出すため既存セッションをピン留めする。
+  // - 全見出しが開閉でき、高さ 32px・ラベル位置・文字色が揃う
+  // - 開閉を示す山形アイコン（chevron）はラベルの右にあり、通常は透明、ホバーかフォーカスで表示される
+  // - Enter / Space キーでも開閉でき、アイコンの形（path の d 属性）が変わる
   scenario.sessions[0].isPinned = true;
   await installScenario(page, scenario, testInfo);
   await page.goto('/');
@@ -696,6 +771,10 @@ test('no-workspace category matches peer header geometry and expansion affordanc
 test('standalone Recents keeps lifecycle actions on exact standalone routes @smoke', async ({
   page,
 }, testInfo) => {
+  // 【補足】standalone セッションのライフサイクル操作（名前変更・エクスポート・アーカイブ・復元・削除）が、
+  // すべて standalone 専用 API（/standalone/sessions/...）に送られることを確認する。
+  // 通常セッション用の API に送ると、ワークスペースが無いため失敗または別のセッションを操作してしまう。
+  // また一覧に内部的な作業ディレクトリ（/tmp/standalone/<id>）を表示しないことも確認する。
   const currentSessionId = '11111111-1111-4111-8111-111111111111';
   const otherSessionId = '22222222-2222-4222-8222-222222222222';
   const scenario = createWebShellDaemonScenario({
@@ -807,6 +886,8 @@ async function installScenario(
   });
 }
 
+// 【補足】以下はテスト用ヘルパー群。
+// clickNewTask: サイドバー等の最初の「New session」ボタンが押せるようになってから押す。
 async function clickNewTask(page: Page): Promise<void> {
   const newTask = page
     .getByRole('button', { name: 'New session', exact: true })
@@ -823,6 +904,7 @@ async function gotoNewTask(page: Page): Promise<void> {
   await clickNewTask(page);
 }
 
+// 【補足】入力欄の「Workspace」ピッカーを開き、「No workspace」（standalone）を選ぶ。
 async function selectNoWorkspaceTarget(page: Page): Promise<void> {
   await page.locator('button[aria-label="Workspace"]').click();
   await page
@@ -847,6 +929,7 @@ async function fillComposer(page: Page, text: string): Promise<void> {
   await page.keyboard.type(text);
 }
 
+// 【補足】サイドバーのセッション行にホバーして More actions メニューを開き、指定の項目を選ぶ。
 async function openSessionAction(
   page: Page,
   sessionName: string,
@@ -860,6 +943,9 @@ async function openSessionAction(
   await page.getByRole('menuitem', { name: actionName, exact: true }).click();
 }
 
+// 【補足】モックデーモンが返す standalone セッション一覧の 1 件を作る。
+// sourceType / context.kind が 'standalone' であることで UI は standalone と判定する。
+// workspaceCwd はデーモン内部の作業ディレクトリで、UI には表示されてはいけない値。
 function standaloneSummary(sessionId: string, displayName: string) {
   return {
     sessionId,
@@ -875,6 +961,7 @@ function standaloneSummary(sessionId: string, displayName: string) {
   };
 }
 
+// 【補足】条件に合う要求がモックデーモンに記録されるまで expect.poll で待ち、最初の 1 件を返す。
 async function waitForRequest(
   daemon: MockDaemonController,
   predicate: (request: DaemonRequestRecord) => boolean,
@@ -885,6 +972,8 @@ async function waitForRequest(
   return request;
 }
 
+// 【補足】記録された要求の本文がオブジェクトであることを確かめてから返す（型の絞り込み）。
+// body は unknown 型なので、配列や null でないことを確認しないと `body['key']` でアクセスできない。
 function requestBody(request: DaemonRequestRecord): Record<string, unknown> {
   if (
     typeof request.body !== 'object' ||

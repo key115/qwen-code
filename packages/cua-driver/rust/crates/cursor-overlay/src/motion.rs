@@ -2,6 +2,13 @@
 //!
 //! 動きとタイミングの設定。`AgentCursorMotion.cs` の実装をそのまま移植したもの。
 
+// 【補足】このファイルの役割:
+// - エージェント用カーソルが「人間らしく」動くための数値パラメーター（曲がり具合・速度・ばね・
+//   クリック後の停止時間・自動非表示までの時間など）をまとめた MotionConfig と、到着後のばね運動の
+//   状態 Spring を定義する。もとは C#（Windows 版）の AgentCursorMotion.cs を移植したもの。
+// - 既定値は CursorConfig（src/lib.rs）が持ち、CLI の --glide-ms 等や、MCP ツール経由の
+//   with_overrides()（例: crates/platform-macos/src/tools/cursor_tools.rs）で実行中に変更される。
+// - 経路計算そのものは path_planner.rs / bezier.rs、描画時の時間計算は render_state.rs が行う。
 use serde::{Deserialize, Serialize};
 
 /// Runtime-tunable timing and path-shape parameters.
@@ -36,6 +43,9 @@ pub struct MotionConfig {
     ///
     /// 主移動の所要時間（ミリ秒）。従来方式の上書き指定にのみ使用する。
     /// 値が 0 以下なら、描画エンジンは速度を基準に時間を決める。[50, 5000]
+    ///
+    /// 【注意: 実装との差異】コメントでは範囲を [50, 5000] としているが、with_overrides() の clamp は
+    /// 0.0〜5000.0 で、既定値も 0.0（= 速度基準モード）である。実際には 0 以下 = 速度基準、と読むのが正しい。
     pub glide_duration_ms: f64,
     /// Post-click dwell in milliseconds. [0, 5000]
     ///
@@ -92,6 +102,12 @@ impl Default for MotionConfig {
 }
 
 impl MotionConfig {
+    // 【補足】MCP ツール（カーソルの動きを調整するツール）から呼ばれ、指定された項目だけ上書きした
+    // 新しい MotionConfig を返す（self は変更しない = イミュータブルな更新）。
+    // - 引数が None の項目は現在値をそのまま使う（unwrap_or）。
+    // - 値は各フィールドのコメントにある範囲へ clamp で強制的に収める（異常値でアニメが壊れるのを防ぐ）。
+    // - peak_speed / min_start_speed / min_end_speed はここでは変更できない（常に現在値を引き継ぐ）。
+    // 呼び出し元: platform-macos/src/tools/cursor_tools.rs、platform-linux / platform-windows の tools/impl_.rs。
     #[allow(clippy::too_many_arguments)]
     pub fn with_overrides(
         &self,
@@ -158,6 +174,9 @@ impl MotionConfig {
 /// 2026 年 5 月に重複を整理するまでは 3 か所に同じ実装があった。
 ///
 /// `(ox, oy)` はばねの目標点からの変位、`(vx, vy)` は速度を表す。
+// 【補足】ばね・ダンパー（spring-damper）は「目標からのずれに比例して引き戻す力」と「速度に比例して
+// 減速させる力」で動く単純な物理モデル。MotionConfig::spring（減衰率）が小さいほど行き過ぎて揺れる。
+// Default を derive しているので Spring::default() で全値 0（ずれも速度もない静止状態）になる。
 #[derive(Clone, Copy, Default)]
 pub struct Spring {
     pub ox: f64,

@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: worktree-snapshot-service.ts（worktree のスナップショット取得／復元）
+// のテスト。スナップショットとは、管理対象の worktree を削除する前に、その作業内容を `tar.gz` と
+// JSON メタデータ（HEAD・ブランチ・未コミットの削除一覧など）として保存したもの。チャットを開き直した
+// ときに、記録された HEAD で worktree を作り直し、その上にアーカイブを展開して作業を復元する。
+// 本番の主な呼び出し元は packages/cli/src/serve/server/ 配下の worktree-orphan-cleanup.ts（取得）と
+// session-worktree-restore.ts（選択・復元・検証）。
+// テストの主な観点:
+//   1. 往復の正しさ: 取得 → 復元で、変更済み・未追跡・ファイルモード・削除が正しく戻る。
+//      node_modules などの再生成可能な出力、`.git`、セッションマーカーは含めない。
+//   2. 安全性: 改ざんされたアーカイブ／メタデータ（`..`、絶対パス、シンボリックリンク経由の脱出、
+//      `.git` の上書きなど）を拒否する。アーカイブは作成時から 0600 で他ユーザーに読ませない。
+//   3. 競合: 取得中にファイルが変わった場合などに、検証が「チェックアウトと一致しない」と正しく報告する。
+//   4. 性能: 大量ファイルでもイベントループを長時間止めない。
+// 本物の git リポジトリと本物の node-tar を使い、一部の内部関数だけを観測用にラップしている。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -33,6 +47,17 @@ import {
 // the archive world-readable for the whole capture; only a pre-created 0600
 // temp file is private from the first byte. -1 means the file did not exist
 // when tar was called (node-tar would create it at 0666 & ~umask).
+// R5-1: node-tar が呼ばれた瞬間の出力ファイルのモード（パーミッション）を記録する。書き込み後に
+// chmod しても最終的には同じ 0600（下の P2 のケース）になるが、取得処理の間ずっとアーカイブが
+// 誰でも読める状態になってしまう。最初の 1 バイト目から非公開にできるのは、事前に 0600 で作成した
+// 一時ファイルだけ。-1 は tar 呼び出し時にファイルが存在しなかったことを意味する（その場合 node-tar は
+// 0666 & ~umask で作成してしまう）。
+// 【補足】以下の 3 つはいずれも vi.hoisted() で作るので、下の vi.mock() ファクトリから参照できる。
+//   - tarCreateEntryModes: tar.create 呼び出し時点の出力ファイルのモードを記録する配列
+//   - lsFilesProbeBuffers: `git ls-files -v` 実行時に runGit へ渡された第 4 引数
+//     （maxBuffer: 子プロセス出力の上限バイト数）を記録する配列
+//   - captureTiming: tar がファイルを読んだ直後・アーカイブ作成の直前・直後に呼ばれるフック。
+//     テストがここに関数を入れると、取得の途中でファイルを書き換えて競合を再現できる。
 const tarCreateEntryModes = vi.hoisted(() => [] as number[]);
 const lsFilesProbeBuffers = vi.hoisted(() => [] as Array<number | undefined>);
 const captureTiming = vi.hoisted(() => ({
@@ -40,6 +65,7 @@ const captureTiming = vi.hoisted(() => ({
   beforeCreate: undefined as undefined | (() => void),
   afterCreate: undefined as undefined | (() => Promise<unknown>),
 }));
+// 【補足】runGit を「ラップ」して、`ls-files -v` の呼び出しだけ引数を記録し、実際の処理は本物に委ねる。
 vi.mock('../utils/git-branches.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../utils/git-branches.js')>();
@@ -55,6 +81,9 @@ vi.mock('../utils/git-branches.js', async (importOriginal) => {
 });
 // Wrapped (not replaced) so every other case keeps the real implementation;
 // the scaling case below swaps in repeated genuine identities for one call.
+// 置き換えではなくラップにしているので、他のケースはすべて本物の実装のまま動く。下の
+// 規模（スケーリング）のケースだけが、1 回の呼び出しで本物の識別子を繰り返したものに差し替える。
+// 【補足】vi.fn(本物の関数) は「本物を呼ぶが呼び出しを記録でき、後で mockImplementation で差し替え可能」なスパイ。
 vi.mock('./gitWorktreeService.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('./gitWorktreeService.js')>();
@@ -63,6 +92,15 @@ vi.mock('./gitWorktreeService.js', async (importOriginal) => {
     computeCarriedIdentities: vi.fn(actual.computeCarriedIdentities),
   };
 });
+// 【補足】node-tar（'tar' パッケージ）の部分モック。目的は 2 つ:
+//   1. WriteEntry（アーカイブに 1 ファイルを書き込む内部クラス）の非公開メソッド `onread`
+//      （Symbol をキーにしたメソッド）を探してラップし、ファイルを読んだ直後に
+//      captureTiming.afterRead を呼ぶ。取得の途中でファイルを書き換える競合テストに使う。
+//      見つからなければ（node-tar の内部構造が変わったら）即座に例外を投げ、テストが黙って
+//      無意味にならないようにしている。
+//   2. tar.create をラップし、呼び出し時点の出力ファイルのモードを記録し、作成の前後にフックを呼ぶ。
+//      afterRead が設定されているときは maxReadSize を 4 MiB にして、1 ファイルを複数回に分けて
+//      読むように（途中で割り込めるように）する【推測】。
 vi.mock('tar', async (importOriginal) => {
   const actual = await importOriginal<typeof import('tar')>();
   const { statSync } = await import('node:fs');
@@ -97,6 +135,10 @@ vi.mock('tar', async (importOriginal) => {
   });
   // The service only ever calls create(options-with-file, entries); narrow
   // the overloaded command to that shape for the delegating call.
+  // サービスは create(file を含む options, entries) の形でしか呼ばないので、委譲呼び出しのために
+  // オーバーロードされた関数型をその形に絞り込む。
+  // 【補足】tar.create は関数でありながら syncFile 等のプロパティも持つので、Object.assign で
+  // それらを付け直し、本物と同じ形に見せている。
   const createFile = actual.create as (
     options: { file: string; maxReadSize?: number },
     entries: string[],
@@ -129,6 +171,8 @@ vi.mock('tar', async (importOriginal) => {
   return { ...actual, create };
 });
 
+// 【補足】git を実行するときの環境変数。システム設定と利用者のグローバル設定（~/.gitconfig）を
+// 無効化し、開発者や CI の設定（core.autocrlf、デフォルトブランチ名など）にテストが左右されないようにする。
 const gitEnv = {
   ...process.env,
   GIT_CONFIG_NOSYSTEM: '1',
@@ -143,6 +187,12 @@ function git(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
+// 【補足】tar の 1 エントリ分のバイト列（512 バイトのヘッダー＋内容＋512 境界までのパディング）を
+// 手で組み立てる。node-tar の作成 API では作れない「悪意あるアーカイブ」（`../` を含む名前、
+// シンボリックリンク '2'、ハードリンク '1'、ディレクトリ '5' など）を作って、復元処理が拒否するかを
+// 検証するために使う。type は tar のエントリ種別（'0' = 通常ファイル）。ヘッダーの各オフセット
+// （100=モード、124=サイズ（8 進数）、148=チェックサム、156=種別、157=リンク先、257='ustar'）は
+// POSIX ustar 形式の仕様どおり。チェックサムは、その欄を空白で埋めた状態で全バイトを合計して書き戻す。
 function rawTarMember(
   name: string,
   type: '0' | '1' | '2' | '5' = '0',
@@ -175,11 +225,14 @@ function rawTarMember(
   return chunks;
 }
 
+// 【補足】P6 U1 は【推測】設計ドキュメント上のフェーズ／作業単位の番号。
 describe('worktreeSnapshotService (P6 U1)', () => {
   let root: string;
   let worktree: string;
   let snapshotDir: string;
 
+  // 【補足】各テストの前に、一時ディレクトリに `wt`（main ブランチ、committed.txt を 1 コミット）と
+  // スナップショット保存先 `snapshots` を用意する。afterEach でフックを解除し一時ディレクトリごと消す。
   beforeEach(async () => {
     root = await fs.realpath(
       await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-wt-snap-')),
@@ -203,6 +256,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
+  // 【補足】captureWorktreeSnapshot に渡すメタデータの標準形。HEAD は呼び出し時点の値を取る。
   const meta = () => ({
     sessionId: 'session-snap',
     slug: 'snap',
@@ -214,6 +268,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
 
   // Recreate a checkout at the recorded HEAD the way U5 restore will, then
   // lay the archive over it and re-apply deletions.
+  // U5 の復元処理と同じやり方で、記録された HEAD にチェックアウトを作り直し、その上にアーカイブを
+  // 展開して、削除を再適用する。
+  // 【補足】`git worktree add --detach` で新しい worktree（ブランチ無し）を作り、メタデータを読んで
+  // restoreWorktreeSnapshot を呼ぶ。戻り値は復元先のパス。
   async function restoreOverHead(
     snapshotPath: string,
     metaPath: string,
@@ -226,6 +284,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     return restored;
   }
 
+  // 【補足】基本の往復テスト: 変更した追跡ファイルと未追跡ファイルは復元される。無視された
+  // node_modules、セッションマーカー（WORKTREE_SESSION_FILE）は復元されない。`.git` は作り直した
+  // worktree 自身のものが残る（アーカイブで上書きされない）。メタデータファイルも作られている。
   it('captures work and excludes ignored regenerable dirs, .git, and the marker', async () => {
     await fs.writeFile(path.join(worktree, 'committed.txt'), 'dirty-tracked\n');
     await fs.writeFile(
@@ -267,6 +328,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     await expect(fs.access(metaPath)).resolves.toBeUndefined();
   });
 
+  // 【補足】実行ビットの往復: コミット時と取得時でモード（0644 ⇔ 0755）が違う場合、復元後は
+  // 取得時のモードになること（HEAD のモードで上書きされたままにならないこと）。
+  // Windows には POSIX のモードが無いのでスキップ。`$committedMode` はテスト名に値を埋め込む書式。
   it.skipIf(process.platform === 'win32').each([
     { committedMode: 0o644, capturedMode: 0o755 },
     { committedMode: 0o755, capturedMode: 0o644 },
@@ -316,6 +380,15 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // not evidence of the fix — the capture's own async work (git status,
     // hashing, tar) ticks the timer regardless, so `ticks > 0` held with the
     // scan reverted too. What the fix changes is the *longest* synchronous gap.
+    // 取得後の検査では、エントリごとに `regularFiles.includes(entry.path)` を使っていた: これは
+    // 1 つのマイクロタスク内で中断点の無い O(N^2) の処理で、30 万ファイルのチェックアウトでは
+    // デーモンのイベントループを数分間止めていた。タイマーが何回動いたか（tick 数）は修正の証拠に
+    // ならない ── 取得処理自身の非同期処理（git status、ハッシュ計算、tar）の合間にタイマーは
+    // どうせ動くので、走査を元に戻しても `ticks > 0` は成り立ってしまう。修正で変わるのは
+    // 「同期的に止まっている時間の *最大値*」である。
+    // 【補足】Node.js はシングルスレッドのイベントループで動くため、長い同期ループは他の全処理
+    // （HTTP 応答など）を止めてしまう。20ms 間隔の setInterval が実際に何 ms 間隔で動けたかを測り、
+    // 最大の間隔（maxGapMs）が 200ms 未満であることを確認する。
     const bulk = path.join(worktree, 'bulk');
     await fs.mkdir(bulk);
     const FILES = 3000;
@@ -332,6 +405,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // the archive comparison still matches) while the loop runs
     // FILES * REPEAT times. A 300k-file checkout is large in both factors;
     // this fixture reproduces the quadratic factor at a size that stays fast.
+    // 本物の識別子を繰り返して、メンバーシップ検査（含まれるかの判定）にファイル数よりはるかに多くの
+    // 識別子を渡す: ハッシュは本物のままなので（取得は完了し、アーカイブとの比較も一致する）、ループは
+    // FILES * REPEAT 回まわる。30 万ファイルのチェックアウトは両方の因子が大きい。このフィクスチャは
+    // 速く終わる規模で 2 乗の因子を再現する。
     const REPEAT = 100;
     const gitService = await import('./gitWorktreeService.js');
     const genuineImpl = (
@@ -362,6 +439,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
         // array are already in memory, so the timer window spans ONLY the
         // membership check loop + tar verification rather than disk I/O or
         // child-process scheduling under heavy CI contention (R1-3).
+        // 本物の hash-object 一括処理と 30 万要素の配列が既にメモリ上にある段階で初めてタイマーを
+        // 起動する。こうするとタイマーの計測範囲がメンバーシップ検査のループと tar の検証「だけ」に
+        // なり、CI が高負荷のときのディスク I/O や子プロセスのスケジューリングを含まない（R1-3）。
+        // 【補足】`genuine ??= ...` は「genuine が null/undefined のときだけ代入」（初回だけ本物を計算）。
         armMembershipTimer();
         return repeated;
       },
@@ -383,13 +464,22 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     expect(ticks).toBeGreaterThan(0);
     // With `regularFileSet.has` the membership loop is ~15-40ms; mutating it
     // back to `regularFiles.includes` blocks synchronously for >500ms.
+    // `regularFileSet.has`（Set による O(1) 検索）ならメンバーシップのループは約 15〜40ms。
+    // `regularFiles.includes`（配列の線形探索）に戻すと 500ms 超、同期的に止まる。
     expect(maxGapMs).toBeLessThan(200);
     // The assertion above bounds a STALL, not the test's duration: total time
     // scales with the fixture and the capture path, so the runner's default
     // timeout must not become a second, implicit assertion. Explicit headroom
     // keeps a slow host from reading as a regression to the linear scan.
+    // 上のアサーションが制限するのは「停止時間」であって、テスト全体の所要時間ではない: 全体時間は
+    // フィクスチャと取得処理の経路に比例するので、テストランナーの既定タイムアウトが 2 つ目の暗黙の
+    // アサーションになってはいけない。明示的に余裕（60 秒）を取り、遅いマシンが線形走査への退行と
+    // 誤読されないようにする。
   }, 60_000);
 
+  // 【補足】`git add -f` で無視ディレクトリ（dist/）の中のファイルを強制的に追跡させた場合、それは
+  // 作業なので取得・復元される。一方、同じく無視された coverage/ の中の未追跡ファイルは取得されず、
+  // 検証でも「余分なファイル」として扱わない（チェックアウトとの一致判定を壊さない）。
   it.skipIf(process.platform === 'win32')(
     'verifies force-added ignored bytes without adopting ignored extra files',
     async () => {
@@ -434,6 +524,11 @@ describe('worktreeSnapshotService (P6 U1)', () => {
         }),
       ).resolves.toBe(true);
 
+      // 【補足】復元後の検証（verifyRestoredWorktreeSnapshot）の挙動を順に確かめる:
+      //   1. 名前付きパイプ（FIFO）のような通常ファイル以外のエントリがあれば例外で拒否する
+      //      （読むとブロックしうる特殊ファイルを扱わない）。
+      //   2. 取得されなかった無視ディレクトリ coverage/ を消しても一致（true）のまま。
+      //   3. 取得したファイル（dist/forced.txt）を後から書き換えると不一致（false）。
       execFileSync('mkfifo', [path.join(restored, 'dist', 'late-pipe')]);
       await expect(
         verifyRestoredWorktreeSnapshot({
@@ -469,6 +564,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】空ディレクトリも作業の一部として検証対象になる。取得した空ディレクトリが消えると不一致、
+  // 戻すと一致、取得に無かった空ディレクトリが増えると不一致、消すと再び一致。
   it('verifies missing and newly added empty directories', async () => {
     await fs.mkdir(path.join(worktree, 'empty', 'nested'), {
       recursive: true,
@@ -505,6 +602,11 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     await expect(verify()).resolves.toBe(true);
   });
 
+  // 【補足】selectWorktreeSnapshot: 保存先ディレクトリにある同じセッション・slug のスナップショット組
+  // （`<sessionId>.<stem>.worktree-snapshot.tar.gz` と `.json` のペア）から復元に使う 1 組を選ぶ。
+  // 選択順は (1) ヘッダーの createdAt が新しい順、(2) 同点ならアーカイブの mtime が新しい順、
+  // (3) それも同点ならフルパスで決める（決定的にするため）。未対応のスキーマ版を持つ組があれば
+  // 黙って無視せず例外にする。mtimeNs はナノ秒精度のため bigint で返る。
   it('selects the newest pair by header time, mtime, then full path', async () => {
     const writePair = async (
       stem: string,
@@ -578,6 +680,13 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).rejects.toThrow(/Unsupported worktree snapshot version/);
   });
 
+  // 【補足】archiveKey（サイドカーの worktreeRemoved.archiveKey に記録されたファイル名）を指定した
+  // 場合の選択規則を順に確認する:
+  //   1. 指定したキーの組だけを選ぶ。`../` を含むキーは拒否（パストラバーサル防止）。
+  //   2. .json だけで .tar.gz が無い片割れがあると、キー無しの選択は ENOENT で失敗するが、
+  //      キー指定ならその片割れに影響されず目的の組を選べる。壊れた JSON の組も同様。
+  //   3. ファイル名はこのセッションのものでもヘッダーの slug が違う組（他所の組）をキーで指定すると
+  //      'identity mismatch' で拒否。キー無しなら正しい組が選ばれる。
   it('selects only the exact archive key and rejects missing or foreign pairs', async () => {
     for (let index = 0; index < 2; index++) {
       await fs.writeFile(path.join(worktree, 'committed.txt'), `edit-${index}`);
@@ -697,6 +806,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     });
   });
 
+  // 【補足】メタデータの .json が外部ファイルへのシンボリックリンクなら 'owned regular file'
+  // （自分が所有する通常ファイル）ではないとして拒否する。
   it.skipIf(process.platform === 'win32')(
     'rejects linked snapshot pair inputs',
     async () => {
@@ -723,6 +834,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】復元先が意図的に detached HEAD（branch: ''）でも、内容が一致すれば検証は true。
+  // 復元後にファイルを編集すると false になる。
   it('verifies restored content and accepts an intentional detached branch', async () => {
     await fs.writeFile(path.join(worktree, 'committed.txt'), 'draft\n');
     await fs.writeFile(path.join(worktree, 'untracked.txt'), 'new.txt\n');
@@ -754,6 +867,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).toBe(false);
   });
 
+  // 【補足】同じ実体（inode）を共有するハードリンクの 2 ファイルは、tar 内で片方が通常ファイル（File）、
+  // もう片方がそれを指すハードリンク（Link）として格納され、復元後も同じ inode を共有し、内容（8 MiB の
+  // ランダムデータ）も一致すること。tar.t() はアーカイブの中身を一覧する（展開はしない）。
   it('captures and restores hardlinked file pairs correctly', async () => {
     const left = path.join(worktree, 'left-hardlink.bin');
     const right = path.join(worktree, 'right-hardlink.bin');
@@ -813,6 +929,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     );
   });
 
+  // 【補足】アーカイブ作成の直後（captureTiming.afterCreate）に HEAD を進める／ブランチを切り替えると、
+  // メタデータに記録した HEAD・ブランチと実際のチェックアウトがずれる。その場合、取得結果を
+  // 「チェックアウトと一致」と認定（certify）してはいけない。
+  // `as const` は配列を読み取り専用のリテラル型（'HEAD' | 'branch'）として扱わせる指定。
   it.each(['HEAD', 'branch'] as const)(
     'does not certify a late %s change',
     async (scenario) => {
@@ -843,6 +963,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】シンボリックリンク（alias.txt → committed.txt）はリンクとして取得され、一致と認定される。
+  // ところがアーカイブ作成直後にリンク先を alternate.txt に差し替えると、不一致と判定されること。
+  // シンボリックリンクを作れない環境（Windows の非特権ユーザー）では ctx.skip() で実行時にスキップする。
   it('captures symlinks and rejects a later target change', async (ctx) => {
     const alias = path.join(worktree, 'alias.txt');
     const alternate = path.join(worktree, 'alternate.txt');
@@ -877,6 +1000,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     expect(changed.checkoutMatchesCapture).toBe(false);
   });
 
+  // 【補足】手作りの tar で、名前の末尾が `/`（ディレクトリのように見える）なのに種別はハードリンク
+  // ('1') またはシンボリックリンク ('2') のエントリ `ghost/` を作る。worktree 側の ghost は本物の
+  // ディレクトリだが、名前の見た目でディレクトリ扱いして「一致」としてはいけない（false を期待）。
   it.each(['1', '2'] as const)(
     'does not treat a type-%s link with a directory suffix as a directory',
     async (type) => {
@@ -904,6 +1030,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】同じ論理パスを指す 2 エントリ（`ghost/` のシンボリックリンクと `ghost` のディレクトリ）が
+  // あるとき、後のディレクトリでリンクを「隠して」一致と判定してはいけない（false）。対照として、
+  // ディレクトリ 1 つだけのアーカイブなら一致（true）になることも確認する。
   it('does not let a directory alias hide a link with the same logical path', async () => {
     await fs.mkdir(path.join(worktree, 'ghost'));
     await fs.mkdir(snapshotDir, { recursive: true });
@@ -947,6 +1076,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe(true);
   });
 
+  // 【補足】リンク先が UTF-8 として不正なバイト列（latin1 の 0xFF）のシンボリックリンクは、tar に
+  // バイト単位で正確に保存できないため、アーカイブ作成前に例外で拒否する。元のリンクはそのまま、
+  // 保存先ディレクトリも作られない（readdir が失敗する）ことを確認する。
   it.skipIf(process.platform === 'win32')(
     'refuses a non-UTF-8 symlink target before archiving',
     async () => {
@@ -968,6 +1100,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】同じ不正リンクがアーカイブ作成の「後」に現れた場合も拒否し、既に作ったアーカイブは
+  // 削除して保存先を空に戻す。'�' は不正バイトを文字列として読んだときの置換文字。
   it.skipIf(process.platform === 'win32')(
     'refuses a non-UTF-8 symlink target introduced after capture',
     async () => {
@@ -988,6 +1122,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】内容は同じでも、所有者の実行ビット（0o100）がアーカイブ作成後に変わったら不一致と判定する。
   it.skipIf(process.platform === 'win32')(
     'does not certify a changed owner-exec bit',
     async () => {
@@ -1013,6 +1148,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】worktree に FIFO（名前付きパイプ）があると、黙ってアーカイブから省くのではなく取得自体を
+  // 拒否する。省いて「取得成功」とすると、後で worktree を削除したときに内容が失われるため。
   it.skipIf(process.platform === 'win32')(
     'refuses a FIFO rather than silently omitting it from the archive',
     async () => {
@@ -1029,6 +1166,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】アーカイブ作成後（この時点で保存先にファイルが 1 つある）に FIFO が現れた場合も拒否し、
+  // 作成済みのアーカイブを片付けて保存先を空にする。
   it.skipIf(process.platform === 'win32')(
     'refuses a FIFO and cleans the archive created before its arrival',
     async () => {
@@ -1047,6 +1186,13 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】ABA 問題の検出: ファイルが A → B → A と変わると、前後で比べるだけでは「変化なし」に見える。
+  // 手順:
+  //   1. 20 MiB の original（A）を置く。tar は 4 MiB ずつ読む（モックで maxReadSize を設定）。
+  //   2. tar が最初の塊を読んだ直後（afterRead）に intermediate（B）へ書き換える。
+  //   3. 5 回目の読み取りの後で original（A）に戻す。
+  // 結果、アーカイブには A の先頭と B の後半が混ざった内容が入るが、取得後のファイルは A に戻っている。
+  // それでも checkoutMatchesCapture は false になること（アーカイブの中身自体と比較して検出する）。
   it('detects when tar captures an intermediate ABA file version', async () => {
     const target = path.join(worktree, '000-target.txt');
     const original = randomBytes(20 * 1024 * 1024);
@@ -1103,6 +1249,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     expect(result.checkoutMatchesCapture).toBe(false);
   });
 
+  // 【補足】アーカイブ作成の直前に `.GIT`（大文字小文字を区別しないファイルシステムでは `.git` と
+  // 同一視される保護対象のパス）を作る。これが取得に紛れ込んだ場合でも、一致と認定してはいけない。
+  // 既に `.GIT` が存在する（大文字小文字を区別しない FS で `.git` が見える）環境ではスキップ。
   it('does not let a late protected path escape through an archive callback', async (ctx) => {
     const upperGit = path.join(worktree, '.GIT');
     const aliasExists = await fs.lstat(upperGit).then(
@@ -1121,6 +1270,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     expect(result.checkoutMatchesCapture).toBe(false);
   });
 
+  // 【補足】20 MiB のゼロ埋めファイルは極端に圧縮される（圧縮率が非常に高い）。復元時は「zip 爆弾」
+  // 対策として展開後サイズ／圧縮率に上限を設けているので、その上限を超えるアーカイブは取得時点で
+  // 拒否し、保存先に何も残さない（後で復元できないスナップショットを作らないため）。
   it('does not return an archive that exceeds the bounded restore ratio', async () => {
     await fs.writeFile(
       path.join(worktree, 'zeros.bin'),
@@ -1143,6 +1295,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】対照ケース: ランダムな（圧縮できない）20 MiB のファイルは上限内なので、取得・復元・検証が
+  // すべて成功する。
   it('captures and restores a large file within bounded decompression limits', async () => {
     const payload = randomBytes(20 * 1024 * 1024);
     await fs.writeFile(path.join(worktree, 'large.bin'), payload);
@@ -1170,6 +1324,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe(true);
   });
 
+  // 【補足】900 個の長いパスのファイルを削除すると、メタデータの削除一覧（dirty.deleted）が 64 KiB を
+  // 超える。その場合はアーカイブを作る前に例外で拒否し、保存先も worktree も変更しない。
   it('rejects oversized metadata before creating an archive', async () => {
     const files = Array.from(
       { length: 900 },
@@ -1207,6 +1363,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe('base\n');
   });
 
+  // 【補足】キー指定で選んだ組が存在しない、または .tar.gz だけで .json が無い場合は、例外ではなく
+  // undefined（スナップショット無し）を返す。
   it('returns undefined for an explicitly requested missing pair', async () => {
     const archiveKey = 'session-snap.1.1.worktree-snapshot.tar.gz';
     await fs.mkdir(snapshotDir, { recursive: true });
@@ -1222,6 +1380,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     await expect(select()).resolves.toBeUndefined();
   });
 
+  // 【補足】オブジェクト ID が SHA-1（40 桁）ではなく SHA-256（64 桁）のリポジトリでも、取得と
+  // 一致判定が正しく動くこと（ハッシュ長を 40 桁と決め打ちしていないことの確認）。
   it('matches an unchanged sha256 repository', async () => {
     const shaRepo = path.join(root, 'sha256-repo');
     await fs.mkdir(shaRepo);
@@ -1248,6 +1408,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     expect(result.checkoutMatchesCapture).toBe(true);
   });
 
+  // 【補足】対照（control）ケース: デーモンのマーカーだけが未追跡でも取得自体は成功し、
+  // 復元結果にマーカーは含まれない。
   it('captures the checkout when only the daemon marker is untracked (R8-7 control)', async () => {
     await fs.writeFile(path.join(worktree, WORKTREE_SESSION_FILE), 'marker\n');
     const { snapshotPath, metaPath } = await captureWorktreeSnapshot({
@@ -1268,6 +1430,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】メタデータヘッダーが現在のスキーマ版で書かれ、書いた値がそのまま読み戻せること。
   it('round-trips the metadata header with the current schema version', async () => {
     const m = meta();
     const { metaPath } = await captureWorktreeSnapshot({
@@ -1285,6 +1448,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     expect(typeof read.createdAt).toBe('number');
   });
 
+  // 【補足】未来の（未知の）スキーマ版のヘッダーは、解釈を誤って壊れた復元をしないよう読み取りを拒否する。
   it('refuses an unknown schema version', async () => {
     const { metaPath } = await captureWorktreeSnapshot({
       worktreePath: worktree,
@@ -1299,6 +1463,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     );
   });
 
+  // 【補足】旧版（version 1）のヘッダーには削除一覧（dirty.deleted）が無く、削除したファイルが復元で
+  // 復活してしまうため、忠実に復元できないとして拒否する。
   it('refuses a version 1 header (cannot faithfully restore deletions)', async () => {
     const { metaPath } = await captureWorktreeSnapshot({
       worktreePath: worktree,
@@ -1314,6 +1480,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     );
   });
 
+  // 【補足】削除一覧に `../escape.txt` のような worktree 外を指すパスがあれば、復元時に外部ファイルを
+  // 消されかねないので、ヘッダー自体を malformed（不正）として拒否する。
   it('refuses a header with a traversal path in dirty.deleted', async () => {
     const { metaPath } = await captureWorktreeSnapshot({
       worktreePath: worktree,
@@ -1328,6 +1496,11 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     );
   });
 
+  // 【補足】ここから「(audit security)」の付いたテストは、セキュリティ監査で指摘された攻撃パターンへの防御。
+  // このケース: 復元先に既に `link` → 外部ディレクトリのシンボリックリンクがある状態で、アーカイブの
+  // `link/victim.txt` を展開すると、リンクを辿って外部の victim.txt を上書きしてしまう。
+  // これを 'outside worktree root' として拒否し、外部ファイルが無傷であることを確認する。
+  // （アーカイブに `link/` ディレクトリのエントリ自体は含まれないことも前提として確かめている。）
   it.skipIf(process.platform === 'win32')(
     'refuses to extract a file through a pre-existing parent symlink (audit security)',
     async () => {
@@ -1364,6 +1537,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】アーカイブ自身が先に `link` → `../outside-created-link` のシンボリックリンクを作り、続く
+  // エントリ `link/victim.txt` でそのリンク越しに外部へ書き込もうとする 2 段階攻撃。これも拒否する。
   it.skipIf(process.platform === 'win32')(
     'refuses to write through an archive-created parent symlink (audit security)',
     async () => {
@@ -1399,6 +1574,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】`../outside-directory` のようなディレクトリだけのエントリ（中身のファイル無し）でも、
+  // 展開を始める前に 'Unsafe path' で拒否し、復元先には何も書かない。
   it('refuses a directory-only traversal member before extraction (audit security)', async () => {
     const source = path.join(root, 'directory-archive-source');
     const outside = path.join(root, 'outside-directory');
@@ -1426,6 +1603,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     await expect(fs.readdir(restored)).resolves.toEqual([]);
   });
 
+  // 【補足】ハードリンクのリンク先が復元先の外（`../outside-link-target`）を指すエントリを拒否する。
+  // 許すと外部ファイルと実体を共有するファイルが worktree 内にでき、後の書き込みで外部が書き換わる。
   it('refuses a hardlink target escaping the restore root (audit security)', async () => {
     const archive = path.join(root, 'hardlink-escape.tar');
     const outsideTarget = path.join(root, 'outside-link-target');
@@ -1454,6 +1633,12 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     async () => {
       // The marker is protected case-folded on restore but can be tracked in
       // a real Git tree, so a clean variant reaches tar without any status row.
+      // マーカーは復元時に大文字小文字を同一視して保護されるが、実際の Git ツリーでは（大文字小文字
+      // 違いの名前で）追跡できてしまう。そのため変更の無い（clean な）変種は、git status に 1 行も
+      // 出ないまま tar に到達しうる。
+      // 【補足】`.QWEN-SESSION` を追跡させた状態での取得は 'case-variant protected path' で拒否し、
+      // worktree の他の作業（unique-work.txt）は変更せず、保存先も作らない。大文字小文字を区別しない
+      // ファイルシステムが既定の Windows と macOS ではこの状況を作れないのでスキップする。
       await fs.writeFile(
         path.join(worktree, '.QWEN-SESSION'),
         'tracked variant\n',
@@ -1486,9 +1671,12 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).rejects.toThrow();
     // A failed capture must not leave a final archive behind, whatever its
     // unique per-capture suffix is.
+    // 失敗した取得は、取得ごとに付く一意な接尾辞が何であれ、最終的なアーカイブを残してはならない。
+    // 【補足】ここでは保存先ディレクトリ自体が作られていない（readdir が失敗する）ことで確認している。
     await expect(fs.readdir(snapshotDir)).rejects.toThrow();
   });
 
+  // 【補足】変更の無い（コミット済みのままの）ツリーでも、取得・復元で内容が変わらないこと。
   it('restores a clean committed tree faithfully', async () => {
     const { snapshotPath, metaPath } = await captureWorktreeSnapshot({
       worktreePath: worktree,
@@ -1505,6 +1693,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe('base\n');
   });
 
+  // 【補足】buildWorktreeSnapshotMeta: git の状態から HEAD・ブランチ・変更数（追跡ファイルの変更数、
+  // 未追跡ファイル数、削除一覧）を集計してメタデータを作る。マーカーは未追跡として数えない。
   it('builds a meta header from HEAD and dirty counts, excluding the marker (P6 U3)', async () => {
     await fs.writeFile(path.join(worktree, 'committed.txt'), 'dirty\n');
     await fs.writeFile(path.join(worktree, 'untracked.txt'), 'new\n');
@@ -1521,11 +1711,15 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     expect(m.baseCommit).toBe(head);
     expect(m.branch).toBe('main');
     // One tracked edit + one untracked file; the marker is not counted.
+    // 追跡ファイルの編集 1 件 + 未追跡ファイル 1 件。マーカーは数えない。
     expect(m.dirty).toEqual({ tracked: 1, untracked: 1, deleted: [] });
   });
 
   // F2: an uncommitted tracked deletion must survive restore — extraction
   // over a recreated HEAD would otherwise resurrect the deleted file.
+  // F2: 未コミットの追跡ファイル削除は復元後も保たれなければならない ── そうしないと、作り直した
+  // HEAD（削除前のファイルを含む）の上に展開するだけでは、削除したファイルが復活してしまう。
+  // 【補足】tar には「削除」を表現できないので、削除一覧をメタデータに記録し、展開後に再適用する。
   it('records and re-applies an unstaged tracked deletion on restore', async () => {
     await fs.rm(path.join(worktree, 'committed.txt'));
     await fs.writeFile(path.join(worktree, 'keep.txt'), 'kept\n');
@@ -1553,6 +1747,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe('kept\n');
   });
 
+  // 【補足】削除を再適用するとき、削除したファイルの親ディレクトリ（deletion-dir/nested）も空になれば
+  // 片付けるが、アーカイブに含まれていた空ディレクトリ（preserved-empty）や、他のファイルを含む
+  // ディレクトリ（keep-dir）は消さない。結果は検証でも一致（true）になること。
   it('removes only empty, unarchived ancestors of tracked deletions on restore', async () => {
     await fs.mkdir(path.join(worktree, 'deletion-dir', 'nested'), {
       recursive: true,
@@ -1609,6 +1806,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe(true);
   });
 
+  // 【補足】作業ツリーでの削除だけでなく、`git add` でステージ済みの削除も削除一覧に記録される。
   it('records a staged tracked deletion on restore', async () => {
     await fs.rm(path.join(worktree, 'committed.txt'));
     git(worktree, 'add', 'committed.txt');
@@ -1633,6 +1831,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】`git mv` によるリネームは、元の名前（committed.txt）を削除として記録する。復元後は
+  // 新しい名前だけが存在し、元の名前は復活しない。
   it('records a rename source as a deletion so restore does not resurrect it', async () => {
     git(worktree, 'mv', 'committed.txt', 'renamed.txt');
     const m = await buildWorktreeSnapshotMeta(worktree, {
@@ -1663,6 +1863,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // file→directory replacement: the tracked file is deleted and a folder of
     // the same name holds new untracked work. Restore must not delete the
     // folder while re-applying the recorded deletion.
+    // ファイル → ディレクトリへの置き換え: 追跡ファイルが削除され、同じ名前のフォルダーに新しい
+    // 未追跡の作業がある。復元では、記録された削除を再適用するときにそのフォルダーを消してはいけない。
     await fs.rm(path.join(worktree, 'committed.txt'));
     await fs.mkdir(path.join(worktree, 'committed.txt', 'drafts'), {
       recursive: true,
@@ -1699,6 +1901,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // git rm stages the deletion; writing the path again creates untracked
     // content at the same name. The recorded deletion must not remove the
     // archive's new content on restore.
+    // git rm は削除をステージする。その後同じパスに書き込むと、同名の未追跡の内容ができる。
+    // 記録された削除によって、復元時にアーカイブの新しい内容を消してはいけない。
     git(worktree, 'rm', '-q', 'committed.txt');
     await fs.writeFile(path.join(worktree, 'committed.txt'), 'session-new\n');
     const m = await buildWorktreeSnapshotMeta(worktree, {
@@ -1722,6 +1926,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe('session-new\n');
   });
 
+  // 【補足】ディレクトリ → ファイルへの置き換え: 追跡ディレクトリ dir/（中に a.txt）を消して同名の
+  // ファイル dir を作った場合、削除一覧には dir/a.txt が記録され、復元後は dir がファイルとして戻る。
   it('restores a file that replaced a tracked directory (dir→file)', async () => {
     await fs.mkdir(path.join(worktree, 'dir'));
     await fs.writeFile(path.join(worktree, 'dir', 'a.txt'), 'base\n');
@@ -1750,6 +1956,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     );
   });
 
+  // 【補足】上の入れ子版（deep/nested/leaf.txt → ファイル deep）。復元・検証とも成功すること。
   it('restores a file that replaced a nested tracked directory (deep dir→file)', async () => {
     await fs.mkdir(path.join(worktree, 'deep', 'nested'), { recursive: true });
     await fs.writeFile(
@@ -1791,6 +1998,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe(true);
   });
 
+  // 【補足】追跡ディレクトリ deep/ を消して、同名のシンボリックリンク deep → other に置き換えた場合。
+  // 削除（deep/nested/leaf.txt）を再適用する際にリンクを辿って other/nested を「空になった親」として
+  // 消してしまわないこと（リンク先のサブディレクトリを刈り取らない）を確認する。
   it.skipIf(process.platform === 'win32')(
     'restores a symlink replacing a nested tracked directory without pruning target subdirectories',
     async () => {
@@ -1846,6 +2056,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】コミット済みのシンボリックリンク（ファイルを指す link-file、ディレクトリを指す link-dir）を
+  // 同名の実ディレクトリに置き換えた場合。作り直した HEAD ではまだリンクなので、そのまま展開すると
+  // リンクを辿ってリンク先（target-dir）に書き込んでしまう。復元後はリンクではなくディレクトリになり、
+  // リンク先の target-dir は変更されていない（note.txt が紛れ込まない）ことを確認する。
   it.skipIf(process.platform === 'win32')(
     'restores a directory that replaced an in-root committed symlink (file target and directory target)',
     async () => {
@@ -1895,6 +2109,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
         ).resolves.toBe(`replaced-${name}\n`);
       }
       // The in-repo target directory was not traversed or modified.
+      // リポジトリ内のリンク先ディレクトリは辿られず、変更もされていない。
       await expect(
         fs.readFile(
           path.join(restored, 'target-dir', 'sub', 'keep.txt'),
@@ -1917,6 +2132,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】自分自身（worktree ルート '.'）を指すコミット済みのリンク `link` を実ディレクトリに置き換えた
+  // ケース。リンクのままだと link/draft.txt はルートの draft.txt と同じ場所になってしまうが、復元後は
+  // link が実ディレクトリとして作り直され、その中に draft.txt が戻ること。
   it.skipIf(process.platform === 'win32')(
     'restores a directory that replaced a recursive symlink alias',
     async () => {
@@ -1953,6 +2171,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】上と同じ置き換えだが、置き換えたディレクトリ link の中で `git init` しているため、
+  // アーカイブに `link/.git` が含まれる。作り直した HEAD では link はまだルートへのリンクなので、
+  // そのまま展開すると link/.git ＝ 復元先の `.git`（worktree の gitfile）を上書きしてしまう。
+  // 'protected path' として拒否し、復元先の `.git` と link のリンクが元のままであることを確認する。
   it.skipIf(process.platform === 'win32')(
     'refuses a directory alias that targets the worktree gitfile',
     async () => {
@@ -2017,6 +2239,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】コミット済みのリンク link → '.' を経由して `.git` を狙う 2 つの攻撃をどちらも拒否する:
+  //   1) 細工したアーカイブに通常ファイル `link/.git` を入れて上書きさせる。
+  //   2) 空のアーカイブだが、メタデータの削除一覧に `link/.git` を入れて削除させる。
+  // どちらでも復元先の `.git` は変更されない。
   it.skipIf(process.platform === 'win32')(
     'refuses a file archive member or tracked deletion that targets .git through a committed symlink',
     async () => {
@@ -2042,6 +2268,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
       };
 
       // 1) A crafted archive containing a regular File member at link/.git.
+      // 1) link/.git に通常ファイルのエントリを含む、細工したアーカイブ。
       await fs.mkdir(snapshotDir, { recursive: true });
       const staging = path.join(root, 'staging-symlink-git-bypass');
       await fs.mkdir(path.join(staging, 'link'), { recursive: true });
@@ -2056,6 +2283,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
       ).resolves.toBe(originalGitfile);
 
       // 2) A clean archive whose meta.dirty.deleted names link/.git.
+      // 2) 中身は無害だが、meta.dirty.deleted に link/.git を挙げたアーカイブ。
       const emptyStaging = path.join(root, 'staging-empty-bypass');
       await fs.mkdir(emptyStaging, { recursive: true });
       const emptyTar = path.join(snapshotDir, 'crafted-link-git-delete.tar.gz');
@@ -2072,6 +2300,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】ルート "/" そのものを指すディレクトリエントリ（絶対パス）を含む細工したアーカイブは、
+  // 展開前に 'Unsafe path in snapshot archive' で拒否する。
   it('refuses a crafted archive with an absolute root "/" directory entry before extraction', async () => {
     await fs.mkdir(snapshotDir, { recursive: true });
     const restored = path.join(root, 'restored-root-slash-entry');
@@ -2111,6 +2341,11 @@ describe('worktreeSnapshotService (P6 U1)', () => {
       // the snapshot code runs; that is an unsupported fixture, not a failure
       // of the guard. Skip there, keep the rejection assertion where the
       // fixture can be created (P2 macOS).
+      // 一部のファイルシステム（例: APFS）は、スナップショットのコードが動く前に UTF-8 でない名前を
+      // EILSEQ で拒否する。それは対応外のフィクスチャであってガードの失敗ではない。そこではスキップし、
+      // フィクスチャを作れる環境では拒否のアサーションを維持する（P2 macOS）。
+      // 【補足】削除されたファイル名が UTF-8 として不正だと、メタデータ（JSON）に正確に記録できず
+      // 復元で再適用できないので、buildWorktreeSnapshotMeta が 'not valid UTF-8' で拒否する。
       try {
         await fs.writeFile(badPath, 'x\n');
       } catch (error) {
@@ -2137,6 +2372,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // git add stages A, then the worktree is edited to B (status MM). The tar
     // would hold only B; the staged A lives only in the index, so the capture
     // must refuse and let the caller preserve the checkout.
+    // git add で A をステージし、その後作業ツリーを B に編集する（status は MM）。tar に入るのは B だけで、
+    // ステージした A はインデックスにしか存在しない。だから取得は拒否し、呼び出し側にチェックアウトを
+    // 残させなければならない（取得して worktree を消すと A が失われる）。
     await fs.writeFile(path.join(worktree, 'committed.txt'), 'staged-A\n');
     git(worktree, 'add', 'committed.txt');
     await fs.writeFile(path.join(worktree, 'committed.txt'), 'worktree-B\n');
@@ -2149,6 +2387,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).rejects.toThrow(/staged content differs/);
   });
 
+  // 【補足】モノレポの入れ子の node_modules（packages/app/node_modules）も、無視された使い捨て出力として
+  // アーカイブから除外される。
   it('excludes nested ignored disposable output from the archive (R2-1)', async () => {
     await fs.writeFile(path.join(worktree, '.gitignore'), 'node_modules/\n');
     git(worktree, 'add', '.gitignore');
@@ -2183,6 +2423,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】削除一覧に `.git`、`.git/config`、マーカー、`../escape.txt` のいずれかがあれば、
+  // 復元はすべて例外で拒否する（保護対象の削除・worktree 外の削除を防ぐ）。
   it('refuses restore deletion paths naming .git, the marker, or escaping the root (R2-4)', async () => {
     const m = await buildWorktreeSnapshotMeta(worktree, {
       sessionId: 'session-confine',
@@ -2218,6 +2460,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // A committed symlink points outside the worktree; a deletion path under
     // it is lexically inside but resolves outside. The guard must refuse and
     // the outside file must survive (fs.rm would otherwise follow the link).
+    // コミット済みのシンボリックリンクが worktree の外を指している。その下の削除パスは字面上は内側だが、
+    // 解決すると外側になる。ガードは拒否しなければならず、外部のファイルは残っていなければならない
+    // （そうしないと fs.rm がリンクを辿ってしまう）。
     const outside = path.join(root, 'outside');
     await fs.mkdir(outside);
     await fs.writeFile(path.join(outside, 'victim.txt'), 'PRECIOUS\n');
@@ -2250,6 +2495,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe('PRECIOUS\n');
   });
 
+  // 【補足】`./.git/config` のように `./` を前置して保護対象の判定（文字列比較）をすり抜けようとする
+  // 削除パスも、正規化した上で 'protected' として拒否する。
   it('refuses ./-prefixed protected deletion paths (F4-0)', async () => {
     const m = await buildWorktreeSnapshotMeta(worktree, {
       sessionId: 'session-dotgit',
@@ -2275,6 +2522,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
       ).rejects.toThrow(/protected/);
     }
     // The worktree's .git link survives (no deletion detached the checkout).
+    // worktree の .git リンクは残っている（どの削除もチェックアウトを git から切り離していない）。
     await expect(
       fs.access(path.join(restored, '.git')),
     ).resolves.toBeUndefined();
@@ -2283,6 +2531,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
   it('refuses capture when an index flag hides a second file version (P1)', async () => {
     // Stage a draft, set assume-unchanged, then edit again: status hides the
     // worktree column, so the tar + header cannot represent the staged draft.
+    // 下書きをステージし、assume-unchanged を設定してから再び編集する: status は作業ツリー側の列を
+    // 隠すので、tar とヘッダーではステージした下書きを表現できない。
+    // 【補足】assume-unchanged は「このファイルは変更されていないとみなせ」という git のインデックスフラグ。
+    // 変更が見えないまま取得すると作業を取りこぼすので、'index flag hides' として拒否する。
     await fs.writeFile(path.join(worktree, 'committed.txt'), 'staged-draft\n');
     git(worktree, 'add', 'committed.txt');
     git(worktree, 'update-index', '--assume-unchanged', 'committed.txt');
@@ -2301,6 +2553,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // with a real directory containing a FILE x; the archive carries link/x as
     // a File. The conflict-clearing loop lstat follows the intermediate symlink
     // and sees outside/x as a directory — it must refuse, not rm outside/x.
+    // link -> outside（中にディレクトリ x がある）。セッションは link を実ディレクトリに置き換え、その中に
+    // ファイル x を作った。アーカイブは link/x を通常ファイルとして持つ。競合を片付けるループの lstat は
+    // 途中のシンボリックリンク（作り直した HEAD ではまだ link はリンク）を辿り、outside/x をディレクトリと
+    // 見てしまう ── そこで outside/x を rm するのではなく、拒否しなければならない。
     const outside = path.join(root, 'outside-conflict');
     await fs.mkdir(path.join(outside, 'x'), { recursive: true });
     await fs.writeFile(path.join(outside, 'x', 'inner.txt'), 'OUTSIDE\n');
@@ -2335,6 +2591,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe('OUTSIDE\n');
   });
 
+  // 【補足】アーカイブとメタデータは umask（新規ファイルの既定権限を決めるマスク）にかかわらず 0600
+  // （所有者だけ読み書き可）で作られる。秘密情報を含みうる作業内容を他ユーザーに読ませないため。
   it.skipIf(process.platform === 'win32')(
     'creates snapshot files owner-only regardless of umask (P2)',
     async () => {
@@ -2373,6 +2631,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
       // The temp archive must already exist at 0600 when tar opens it; a
       // chmod only after the write would record -1 (or a umask-derived mode)
       // here while still ending at 0600.
+      // tar がファイルを開く時点で、一時アーカイブは既に 0600 で存在していなければならない。書き込み後に
+      // 初めて chmod する実装だと、最終的には 0600 になっても、ここには -1（または umask 由来のモード）が
+      // 記録される（ファイル冒頭の tar モックが記録している）。
       expect(tarCreateEntryModes.length).toBeGreaterThan(0);
       expect(tarCreateEntryModes.every((mode) => mode === 0o600)).toBe(true);
     },
@@ -2385,6 +2646,12 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // would collapse at .../node_modules/ (disposable → excluded). The
     // capture must use the gate's own geometry or it drops the very content
     // that made the gate say "work", and the checkout is then deleted.
+    // `packages/app/node_modules/**` は「中身」を無視する。ゲート（worktreeHasWork）の
+    // status --ignored=matching は .../node_modules/x/ で畳む（末尾セグメント 'x' は使い捨てではない →
+    // 作業あり）が、ls-files --directory なら .../node_modules/ で畳む（使い捨て → 除外）。取得はゲートと
+    // 同じ畳み方を使わなければならない。さもないと、ゲートに「作業あり」と言わせた内容そのものを取りこぼし、
+    // その後チェックアウトが削除されてしまう。
+    // 【補足】つまり「残す/消すの判定」と「何を保存するか」の基準を一致させることが要点。
     await fs.writeFile(
       path.join(worktree, '.gitignore'),
       'packages/app/node_modules/**\n',
@@ -2427,6 +2694,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // On APFS/NTFS '.GIT/config' aliases '.git/config'; the reader and the
     // restore confine must refuse it case-insensitively so a restore cannot
     // remove the git link through a case variant.
+    // APFS/NTFS では '.GIT/config' は '.git/config' の別名になる。読み取り側と復元時の閉じ込め検査は、
+    // 大文字小文字を区別せずにこれを拒否しなければならない。さもないと、大文字小文字違いの名前を通じて
+    // 復元が git リンクを削除できてしまう。
     const m = await buildWorktreeSnapshotMeta(worktree, {
       sessionId: 'session-case',
       slug: 'case',
@@ -2455,6 +2725,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
   it('never records a protected rename source in the header (round-6 witness)', async () => {
     // A tracked marker renamed away: the source is a deletion, but recording
     // it would make the reader refuse the whole header (protected path).
+    // 追跡されていたマーカーを別名にリネームした場合: 元の名前は削除にあたるが、それを記録すると
+    // 読み取り側がヘッダー全体を拒否してしまう（保護パスのため）。だから書き込み側は記録しない。
     await fs.writeFile(path.join(worktree, WORKTREE_SESSION_FILE), 'marker\n');
     git(worktree, 'add', WORKTREE_SESSION_FILE);
     git(worktree, 'commit', '-qm', 'track marker', '--no-verify');
@@ -2477,6 +2749,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // A tracked case-variant of the marker, deleted: the reader refuses
     // protected deletions case-insensitively, so the writer must apply the
     // same policy or it produces a header its own reader rejects.
+    // 追跡されていたマーカーの大文字小文字違い（.QWEN-SESSION）を削除した場合: 読み取り側は保護パスの
+    // 削除を大文字小文字を区別せずに拒否するので、書き込み側も同じ方針を適用しなければならない。
+    // さもないと、自分の読み取り側が拒否するヘッダーを作ってしまう。
     await fs.writeFile(
       path.join(worktree, '.QWEN-SESSION'),
       'tracked-marker\n',
@@ -2498,6 +2773,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     await expect(readWorktreeSnapshotMeta(metaPath)).resolves.toBeTruthy();
   });
 
+  // 【補足】インデックスフラグ（assume-unchanged / skip-worktree）を調べる `git ls-files -v` は、
+  // 大きなリポジトリでは出力が既定の上限（10 MiB）を超えうるので、64 MiB の出力バッファを渡していること。
+  // 上限を超えると子プロセスの出力が切り捨てられ、検査が失敗する。
   it('gives the hidden-index ls-files probe a 64 MiB capture buffer (R8-8)', async () => {
     lsFilesProbeBuffers.length = 0;
     await buildWorktreeSnapshotMeta(worktree, {
@@ -2508,6 +2786,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     expect(lsFilesProbeBuffers).toEqual([64 * 1024 * 1024]);
   });
 
+  // 【補足】sparse-checkout（リポジトリの一部のディレクトリだけをチェックアウトする機能）で、
+  // チェックアウト範囲外（skip-worktree）の one/note にステージ済みの編集がある場合、その内容は
+  // ディスク上に無く tar に入らないので、取得を拒否する。対照として、何もステージしていない
+  // sparse worktree は取得できる（回収対象のまま）。
   it('refuses a staged edit hidden on a skip-worktree path (P1 sparse cone)', async () => {
     await fs.mkdir(path.join(worktree, 'one'));
     await fs.mkdir(path.join(worktree, 'two'));
@@ -2521,6 +2803,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     git(worktree, 'sparse-checkout', 'set', 'two');
     // The sparse worktree never materialized the edit: Y=' ' cannot prove
     // the index matches the disk, so the capture must refuse (P1).
+    // sparse worktree はその編集を一度もディスクに展開していない: 作業ツリー側の列 Y=' ' は
+    // インデックスとディスクが一致する証明にならないので、取得は拒否しなければならない（P1）。
     expect(git(worktree, 'status', '--porcelain')).toContain('M  one/note');
     await expect(
       buildWorktreeSnapshotMeta(worktree, {
@@ -2530,6 +2814,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
       }),
     ).rejects.toThrow(/skip-worktree/);
     // A clean sparse worktree with nothing staged stays collectible.
+    // 何もステージされていないクリーンな sparse worktree は、引き続き回収できる。
     git(worktree, 'reset', '--hard', 'HEAD');
     git(worktree, 'clean', '-fdx');
     await captureWorktreeSnapshot({
@@ -2546,6 +2831,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     });
   });
 
+  // 【補足】上と同様に、範囲外へのステージ済みの「追加」（`git add --sparse` 後に reapply で
+  // ディスクから消えたファイル）も拒否する。
   it('refuses a staged addition hidden on a skip-worktree path (R8-3)', async () => {
     await fs.mkdir(path.join(worktree, 'two'));
     await fs.writeFile(path.join(worktree, 'two', 'b.txt'), 'two\n');
@@ -2567,6 +2854,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).rejects.toThrow(/skip-worktree/);
     // Removing the staged addition must preserve the clean-sparse carve-out:
     // the same skip-worktree set is not itself a reason to refuse collection.
+    // ステージした追加を取り除けば、クリーンな sparse の例外扱いは保たれなければならない:
+    // skip-worktree の集合があること自体は、回収を拒否する理由にならない。
     git(worktree, 'reset', '--hard', 'HEAD');
     await expect(
       buildWorktreeSnapshotMeta(worktree, {
@@ -2577,6 +2866,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toMatchObject({ dirty: { tracked: 0, untracked: 0 } });
   });
 
+  // 【補足】絶対パスや `../` を含むリンク先を持つシンボリックリンクも、リンク先の文字列をそのまま
+  // 保って復元する（node-tar の既定のサニタイズで書き換えられたり、拒否されたりしないこと）。
+  // リンクを作るだけでリンク先へ書き込むわけではないので、安全上の問題はない。
   it.skipIf(process.platform === 'win32')(
     'preserves absolute and parent-relative symlink targets on restore (R8-5)',
     async () => {
@@ -2611,6 +2903,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】未追跡の `.GIT` ファイル（大文字小文字違いで `.git` と衝突しうる保護パス）があると、取得を
+  // 拒否する。復元先が大文字小文字を区別しない FS だと `.git` を上書きしかねないため。ユーザーの
+  // ファイル自体は変更しない。大文字小文字を区別しない Windows/macOS では作れないのでスキップ。
   it.skipIf(process.platform === 'win32' || process.platform === 'darwin')(
     'refuses to archive a case-variant protected path (R8-7)',
     async () => {
@@ -2631,6 +2926,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     },
   );
 
+  // 【補足】同じセッション ID で 2 回取得しても、ファイル名に取得ごとの一意な接尾辞が付くので、
+  // 先のアーカイブが上書きされず 2 組とも残り、それぞれ復元できること。
+  // 15ms の待機は【推測】ファイル名に含まれる時刻を確実に変えるため。
   it('keeps both archives when a session UUID is reused (P1 collision)', async () => {
     await fs.writeFile(path.join(worktree, 'first.txt'), 'first\n');
     const m1 = await buildWorktreeSnapshotMeta(worktree, {
@@ -2659,6 +2957,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
       (n) => n.startsWith('session-reused.') && n.endsWith('.tar.gz'),
     );
     // Never overwrite an earlier archive pair of the same sessionId.
+    // 同じ sessionId の以前のアーカイブ組を決して上書きしない。
     expect(archives.length).toBe(2);
     const firstContents: string[] = [];
     for (const name of archives) {
@@ -2673,6 +2972,12 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     expect(firstContents).toContain('second.txt');
   });
 
+  // 【補足】`git status --porcelain -z` の出力解析を悪用する攻撃の検証。ファイル名 `!! node_modules`
+  // （無視エントリの行と同じ見た目）のディレクトリから作業ツリー側でリネームすると、出力は
+  // ` R renamed.txt\0!! node_modules/source.txt\0` になる。2 つ目の NUL 区切りは「リネーム元」だが、
+  // パーサーがこれを独立した行と誤読すると「`!! node_modules` ＝ 無視された使い捨て出力」とみなし、
+  // 本物の node_modules/source.txt の編集までアーカイブから除外してしまう。
+  // 復元後に両方の内容（edited / rename-me）が戻ることで、誤読していないことを確認する。
   it('does not let a Y=R bare source inject disposable exclusions (audit capture)', async () => {
     await fs.mkdir(path.join(worktree, '!! node_modules'));
     await fs.mkdir(path.join(worktree, 'node_modules'));
@@ -2734,6 +3039,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
   it('records a worktree-side rename source so restore does not resurrect it', async () => {
     // `mv` + `git add -N` yields Y='R' with a source record, not X='R': the
     // parser must consume both forms or the old name is resurrected (P1).
+    // `mv` + `git add -N` は X='R'（インデックス側のリネーム）ではなく、リネーム元の記録付きの
+    // Y='R'（作業ツリー側のリネーム）になる: パーサーは両方の形を処理しなければならず、さもないと
+    // 古い名前が復活してしまう（P1）。
+    // 【補足】`git add -N`（intent-to-add）は「中身は追加せず、追跡予定であることだけ登録する」操作。
     await fs.rename(
       path.join(worktree, 'committed.txt'),
       path.join(worktree, 'renamed.txt'),
@@ -2741,6 +3050,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     git(worktree, 'add', '-N', 'renamed.txt');
     // Pin the worktree-side R/C arm itself; a plain D plus ?? pair would
     // exercise the ordinary deletion path instead (round-8 deferred witness).
+    // 作業ツリー側の R/C（リネーム/コピー）の分岐そのものを固定する。単なる D と ?? の組だと、
+    // 代わりに通常の削除の経路を通ってしまう（round-8 で後回しにした検証）。
     expect(
       execFileSync('git', ['status', '--porcelain', '-z'], {
         cwd: worktree,
@@ -2774,6 +3085,10 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     // tree it cannot describe (the reaper then preserves the checkout).
     // Build the enclosing repository so the guard is witnessed against the
     // actual discovery hazard, not a bare directory.
+    // 自分の .git が無いと、git は上位ディレクトリへ遡って外側のリポジトリについて答えてしまう。取得は、
+    // 記述できないツリーをアーカイブするのではなく拒否しなければならない（そうすれば回収処理は
+    // チェックアウトを残す）。外側のリポジトリを実際に作り、ただのディレクトリではなく本物の
+    // 「遡って見つけてしまう」危険に対してガードが働くことを確認する。
     git(root, 'init', '-q', '-b', 'main');
     git(root, 'config', 'user.email', 't@e.com');
     git(root, 'config', 'user.name', 't');
@@ -2798,6 +3113,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
   it('records the branch actually checked out at capture (P2)', async () => {
     // A session created detached may `git switch -c` later; the header must
     // record the real branch even though the sidecar still says detached ('').
+    // detached で作られたセッションが後で `git switch -c` するかもしれない。サイドカーがまだ detached（''）
+    // と言っていても、ヘッダーには実際のブランチを記録しなければならない。
     git(worktree, 'switch', '-c', 'real-branch');
     const m = await buildWorktreeSnapshotMeta(worktree, {
       sessionId: 'session-branch',
@@ -2810,6 +3127,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
   // F3: the exclusion must match the gate's ignored-only geometry — a
   // tracked or non-ignored file under a regenerable directory name is work
   // and must be archived, not silently dropped.
+  // F3: 除外はゲートの「無視されたものだけ」という形に一致しなければならない ── 再生成可能な
+  // ディレクトリ名（dist など）の下にあっても、追跡済みまたは無視されていないファイルは作業であり、
+  // 黙って捨てずにアーカイブしなければならない。
   it('archives a tracked edit under dist/ instead of dropping it', async () => {
     await fs.mkdir(path.join(worktree, 'dist'));
     await fs.writeFile(path.join(worktree, 'dist', 'tracked.js'), 'base\n');
@@ -2859,6 +3179,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).resolves.toBe('mine\n');
   });
 
+  // 【補足】無視されていても使い捨てでないもの（*.secret の秘密ファイル）はアーカイブし、無視された
+  // 使い捨て出力（node_modules）だけを除外する。「無視＝捨ててよい」ではない点が重要。
   it('archives ignored non-disposable work but excludes ignored disposable output', async () => {
     await fs.writeFile(
       path.join(worktree, '.gitignore'),
@@ -2897,6 +3219,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
   // repository is present so that, without the .git pin, git would discover
   // it and capture would proceed about the wrong repo — the refusal must come
   // from the pin itself, not from git simply failing to find any repository.
+  // F4: 自分の .git を失った worktree は取得を拒否しなければならない。外側のリポジトリを置いてあるので、
+  // .git の固定（pin）が無ければ git はそれを見つけ、誤ったリポジトリについて取得が進んでしまう ──
+  // 拒否は、git がリポジトリを見つけられずに単に失敗したことではなく、固定そのものから来なければならない。
   it('rejects capture and meta build when the worktree .git is missing', async () => {
     git(root, 'init', '-q', '-b', 'main');
     git(root, 'config', 'user.email', 't@e.com');
@@ -2932,6 +3257,11 @@ describe('worktreeSnapshotService (P6 U1)', () => {
 
   // F5: the meta builder must not execute a repository-configured fsmonitor
   // hook (NO_EXEC_CONFIG hardening), unlike a plain `git status`.
+  // F5: メタデータ作成処理は、普通の `git status` と違い、リポジトリに設定された fsmonitor フックを
+  // 実行してはいけない（NO_EXEC_CONFIG による堅牢化）。
+  // 【補足】core.fsmonitor はリポジトリの .git/config に書ける任意コマンドで、git status 時に実行される。
+  // 細工されたリポジトリでデーモンが任意コード実行されるのを防ぐ。canary（PWNED ファイル）が作られない
+  // ことで確認し、対照として通常の git status ではフックが実行されることも先に確かめている。
   it('does not execute a core.fsmonitor hook when building meta', async () => {
     const canary = path.join(root, 'PWNED');
     const helper = path.join(root, 'plant.sh');
@@ -2939,6 +3269,7 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     await fs.chmod(helper, 0o755);
     git(worktree, 'config', 'core.fsmonitor', helper);
     // Positive control: a plain status refreshes the index and runs the hook.
+    // 陽性対照: 普通の status はインデックスを更新し、フックを実行する。
     git(worktree, 'status');
     await expect(fs.access(canary)).resolves.toBeUndefined();
     await fs.rm(canary, { force: true });
@@ -2951,6 +3282,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     await expect(fs.access(canary)).rejects.toThrow();
   });
 
+  // 【補足】アーカイブに `<マーカー名>/evil.txt`（マーカーのパスをディレクトリとして使うエントリ）が
+  // あれば 'protected' で拒否し、マーカーのパスに何も作らない。
   it('refuses an archive member nested under the protected session marker path', async () => {
     const stage = path.join(root, 'marker-subdir-stage');
     await fs.mkdir(path.join(stage, WORKTREE_SESSION_FILE), {
@@ -2984,6 +3317,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】tar のハードリンク（Link）エントリが、コミット済みの相対シンボリックリンク
+  // （a/b/c/rel → ../../.. や sub/self → .）や、アーカイブに含まれないファイルを指す場合は拒否する。
+  // ハードリンク経由でシンボリックリンクを複製し、その下にファイルを書いて worktree 外へ脱出する攻撃を防ぐ。
   it('refuses tar Link entries targeting committed relative symlinks or non-archived files', async () => {
     await fs.mkdir(path.join(worktree, 'a', 'b', 'c'), { recursive: true });
     await fs.symlink('../../..', path.join(worktree, 'a', 'b', 'c', 'rel'));
@@ -3020,6 +3356,9 @@ describe('worktreeSnapshotService (P6 U1)', () => {
       fs.lstat(path.join(path.dirname(worktree), 'pwned.txt')),
     ).rejects.toMatchObject({ code: 'ENOENT' });
 
+    // 【補足】2 つ目の攻撃: sub/self（→ '.'、worktree ルート自身）へのハードリンク escape を作り、
+    // escape/<マーカー名> を書いてルートのマーカーを乗っ取ろうとする。これも拒否され、マーカーは
+    // 作られず、`.git` もディレクトリのまま残る。
     const gitOverwriteTar = path.join(root, 'hardlink-overwrite-git.tar');
     await fs.writeFile(
       gitOverwriteTar,
@@ -3045,6 +3384,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     );
   });
 
+  // 【補足】`sub/./file.txt` のように途中に `.` を含むエントリは、`sub/file.txt` と同じ場所を別名で
+  // 指せてしまい（同じパスへの 2 回目の書き込みで検証をすり抜けうる）、'Unsafe path' として拒否する。
   it('refuses archive members containing internal dot segments', async () => {
     const head = git(worktree, 'rev-parse', 'HEAD');
     const meta: WorktreeSnapshotMeta = {
@@ -3071,6 +3412,8 @@ describe('worktreeSnapshotService (P6 U1)', () => {
     ).rejects.toThrow(/Unsafe path/i);
   });
 
+  // 【補足】baseCommit が空文字などの不正なコミット ID なら、メタデータ作成も取得も拒否し、
+  // スナップショット保存先ディレクトリすら作らない（後で復元できないスナップショットを残さない）。
   it('rejects invalid or empty baseCommit before writing any snapshot files', async () => {
     await expect(
       buildWorktreeSnapshotMeta(worktree, {

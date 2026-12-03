@@ -13,17 +13,38 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use super::state::{self, Motion};
 use super::{PipSink, Scene, CONTROLLER};
 
+// 【補足】このファイルの役割:
+// - PiP プレビューの「窓」を AppKit（macOS の GUI フレームワーク）で実際に作って描画する層。
+//   objc2 クレートの msg_send! マクロで Objective-C のメソッドを直接呼んでいる
+//   （例: `msg_send![panel, close]` は Objective-C の `[panel close]` = Java の panel.close() 相当）。
+// - pip/mod.rs から draw()/close() が任意のスレッドで呼ばれ、GCD（Grand Central Dispatch）の
+//   メインキュー経由でメインスレッドに処理を移してから AppKit を操作する（AppKit はメインスレッド専用）。
+// - 1 セッションにつき 1 つのフローティングパネル（NSPanel）を持ち、最大 2 枚のカード（ウィンドウ画像）と
+//   閉じる/移動ボタンを表示する。マウスを乗せるとボタンが現れ、背面のカードに乗せると前後が入れ替わる。
+// - 配置計算やばねアニメーションは pip/state.rs の layout()/Motion を使う。
+// - unsafe ブロックが多いのは、Objective-C の生ポインタ（*mut AnyObject）を扱うため。
+//   retain/release による手動の参照カウント管理（Java の GC とは異なる）も行っている。
+
+// 【補足】パネルの「スペース（仮想デスクトップ）」上での振る舞い。全スペースに表示し、
+// スペース切り替えで動かず、Cmd+` のウィンドウ巡回対象外、フルスクリーンアプリの横にも補助窓として出せる。
 const COLLECTION_BEHAVIOR: NSWindowCollectionBehavior =
     NSWindowCollectionBehavior::CanJoinAllSpaces
         .union(NSWindowCollectionBehavior::Stationary)
         .union(NSWindowCollectionBehavior::IgnoresCycle)
         .union(NSWindowCollectionBehavior::FullScreenAuxiliary);
 
+// 【補足】カード 1 枚分の AppKit ビュー。shell=角丸の背景箱（NSBox）、image=画像ビュー（NSImageView）。
 struct CardViews {
     shell: *mut AnyObject,
     image: *mut AnyObject,
 }
 
+// 【補足】パネル内の表示状態（アニメーションの現在値と目標値）。
+// - ids/sizes: 表示中カードのウィンドウ ID と元サイズ。front は前面のカード番号。
+// - motions/targets: 各カードの現在位置（ばね）と目標位置。controls/controls_target はボタン領域。
+// - opacity/opacity_target: ボタン領域の不透明度（マウスが乗ると 1、離れると 0 へフェード）。
+// - last_tick: 前回アニメーションを進めた時刻。last_pointer: 前回のマウス位置（重複イベント除去用）。
+// - hover_armed: 背面カードへのホバーで前後入れ替えを 1 回だけ許可するためのフラグ。
 struct Presentation {
     ids: Vec<u32>,
     sizes: Vec<(u32, u32)>,
@@ -41,6 +62,9 @@ struct Presentation {
 }
 
 impl Presentation {
+    // 【補足】マウス位置 point（パネル内座標）が背面カード上にあれば、そのカードを前面にして true を返す。
+    // 前面カード上またはカード外に出たら再び入れ替え可能（hover_armed=true）になる。
+    // これにより、カードが動いている最中にマウスが少し動いただけで何度も入れ替わる現象を防ぐ。
     fn hover_rear(&mut self, point: (f64, f64)) -> bool {
         if self
             .targets
@@ -71,6 +95,8 @@ impl Presentation {
         }
     }
 
+    // 【補足】目標値を変更する前に、ここまでの経過時間で古い目標に向けてアニメーションを進めておく。
+    // こうしないと、次の step_at() で「目標変更前の待ち時間」まで新しい目標に向けて消費されてしまう。
     fn retarget<R>(&mut self, now: Instant, change: impl FnOnce(&mut Self) -> R) -> R {
         // Elapsed time belongs to the old targets, including an interrupted motion's velocity.
         // 経過時間は変更前のターゲットに対して適用する。
@@ -79,6 +105,9 @@ impl Presentation {
         change(self)
     }
 
+    // 【補足】now までアニメーションを進め、まだ動いているなら true。dt は最大 0.05 秒に制限し、
+    // 長時間止まっていた後に一気に跳ぶのを防ぐ。reduced（OS の「視差効果を減らす」設定）なら
+    // アニメーションせずに目標へ即移動する。不透明度は時定数 0.07 秒の指数補間で近づける。
     fn step_at(&mut self, now: Instant, reduced: bool) -> bool {
         let dt = now.duration_since(self.last_tick).as_secs_f64().min(0.05);
         self.last_tick = now;
@@ -105,6 +134,10 @@ impl Presentation {
     }
 }
 
+// 【補足】1 つのプレビューパネルに属する AppKit オブジェクトと状態の束。
+// メインスレッド専用なので、Rc（単一スレッド用の参照カウント）と Cell/RefCell（実行時に借用を
+// 確認する内部可変性。Java では普通のフィールド書き換えに相当）を使っている。
+// slot は既定配置の段（0〜4）で、複数パネルを少しずつずらして重ならないようにする。
 struct Handles {
     session: String,
     slot: usize,
@@ -131,10 +164,14 @@ impl Drop for Handles {
     }
 }
 
+// 【補足】セッション ID → パネル の表。メインスレッドからしか触らないので thread_local
+// （Java の ThreadLocal 相当）で持ち、ロックを不要にしている。
 thread_local! {
     static WINDOWS: RefCell<HashMap<String, Rc<Handles>>> = RefCell::new(HashMap::new());
 }
 
+// 【補足】GCD の C API を直接宣言している。_dispatch_main_q はメインキュー、
+// dispatch_async_f はそのキューに関数ポインタ + コンテキストを非同期で積む関数。
 #[link(name = "dispatch", kind = "dylib")]
 extern "C" {
     static _dispatch_main_q: u8;
@@ -145,6 +182,8 @@ extern "C" {
     );
 }
 
+// 【補足】value（セッション ID）を Box でヒープに置いて生ポインタ化し、メインスレッドで callback に渡す。
+// callback 側で Box::from_raw によって所有権を取り戻し、解放する（受け渡しの間はリークしない約束）。
 fn dispatch(value: String, callback: unsafe extern "C" fn(*mut c_void)) {
     unsafe {
         dispatch_async_f(
@@ -155,6 +194,8 @@ fn dispatch(value: String, callback: unsafe extern "C" fn(*mut c_void)) {
     }
 }
 
+// 【補足】pip/mod.rs から呼ばれる入口。draw はパネルの描画更新、close はパネルを閉じる。
+// どちらもすぐ戻り、実処理はメインスレッドで後から行われる。
 pub(super) fn draw(session: String) {
     dispatch(session, draw_callback);
 }
@@ -162,6 +203,8 @@ pub(super) fn close(session: String) {
     dispatch(session, close_callback);
 }
 
+// 【補足】AppKit からのコールバック（self として渡される Objective-C オブジェクト）が、
+// どのパネルに属するかを探す。パネル/ルート/ボタン/カードのいずれかとポインタが一致すれば該当。
 fn lookup(object: *const AnyObject) -> Option<Rc<Handles>> {
     WINDOWS.with(|windows| {
         windows
@@ -182,6 +225,14 @@ fn lookup(object: *const AnyObject) -> Option<Rc<Handles>> {
     })
 }
 
+// 【補足】メインスレッドで実行される描画処理。
+// 1. state からフレームを取り出す。セッションが消えていれば閉じる。Pending なら何もしない、Invalid なら閉じる。
+// 2. カードが空・画面収録権限なし・対象の認可切れなら、状態を消してパネルを閉じる。
+// 3. 世代が古い（取り出した後に新しい観測が来た）なら、既存パネルを残したまま次のフレームを待つ。
+// 4. パネルがなければ create() で作る。作成中に世代が変わった・別の呼び出しが先に作った場合は
+//    作ったものを閉じて捨てる（二重パネル防止）。
+// 5. update() で内容を反映し、まだ有効なら orderFrontRegardless で最前面に出す。
+// autoreleasepool は Objective-C の一時オブジェクトをこのブロック終了時に解放するための枠。
 unsafe extern "C" fn draw_callback(context: *mut c_void) {
     let session = *Box::from_raw(context as *mut String);
     objc2::rc::autoreleasepool(|_| {
@@ -266,6 +317,7 @@ unsafe extern "C" fn close_callback(context: *mut c_void) {
     objc2::rc::autoreleasepool(|_| close_now(&session));
 }
 
+// 【補足】表から取り除いてパネルを閉じる。shut() は 2 回目以降の呼び出しを無視する（冪等）。
 unsafe fn close_now(session: &str) {
     let handles = WINDOWS.with(|windows| windows.borrow_mut().remove(session));
     if let Some(handles) = handles {
@@ -282,6 +334,7 @@ unsafe fn shut(handles: &Handles) {
     let _: () = msg_send![handles.panel, close];
 }
 
+// 【補足】Rust の文字列から NSString を作る（encoding 4 = UTF-8）。autorelease で寿命を pool に任せる。
 unsafe fn string(value: &str) -> *mut AnyObject {
     let bytes = value.as_bytes();
     let value: *mut AnyObject = msg_send![class!(NSString), alloc];
@@ -296,6 +349,7 @@ fn rect(value: [f64; 4]) -> NSRect {
     )
 }
 
+// 【補足】点が矩形 [x, y, 幅, 高さ] の内側にあるか。
 fn contains(frame: [f64; 4], point: (f64, f64)) -> bool {
     point.0 >= frame[0]
         && point.1 >= frame[1]
@@ -303,6 +357,9 @@ fn contains(frame: [f64; 4], point: (f64, f64)) -> bool {
         && point.1 < frame[1] + frame[3]
 }
 
+// 【補足】パネルの初期位置（左下原点。macOS の座標系は y が上向き）。
+// 設定で x/y が指定されていればそれを使う（y は画面上端からの距離として扱い変換する）。
+// 未指定なら画面右下から 24px 内側に置き、slot ごとに左へ 18px・上へ 36px ずらす（5 段で一巡）。
 fn initial_origin(
     config: &pip_preview::PipConfig,
     screen: NSRect,
@@ -321,6 +378,7 @@ fn initial_origin(
     }
 }
 
+// 【補足】使われていない最小の slot（0〜4）を選ぶ。全部埋まっていれば個数を 5 で割った余り。
 fn preview_slot(occupied: impl Iterator<Item = usize>) -> usize {
     let occupied: Vec<_> = occupied.collect();
     (0..5)
@@ -328,6 +386,7 @@ fn preview_slot(occupied: impl Iterator<Item = usize>) -> usize {
         .unwrap_or(occupied.len() % 5)
 }
 
+// 【補足】パネルがある画面（なければメイン画面）の、メニューバーや Dock を除いた表示可能領域。
 unsafe fn available(panel: *mut AnyObject) -> Option<NSRect> {
     let mut screen: *mut AnyObject = if panel.is_null() {
         std::ptr::null_mut()
@@ -344,6 +403,9 @@ unsafe fn available(panel: *mut AnyObject) -> Option<NSRect> {
     }
 }
 
+// 【補足】カード領域の大きさを決める。設定サイズを基本にし、画面（周囲 24px ずつの余白を除く）に
+// パネル全体が収まらない場合は、二分探索（20 回）で収まる最大の縮小率を求める。
+// 重ね表示のずらし量は layout() の中で幅に比例して決まるため、単純な計算ではなく探索している。
 fn card_bounds(
     config: &pip_preview::PipConfig,
     sizes: &[(u32, u32)],
@@ -381,6 +443,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    // 【補足】フルスクリーン関連のフラグが「補助窓（Auxiliary）」だけであること、全スペース表示・
+    // ウィンドウ巡回除外が付いていることを検証する。
     #[test]
     fn preview_joins_fullscreen_as_an_auxiliary_window_only() {
         let fullscreen = NSWindowCollectionBehavior::FullScreenPrimary
@@ -394,6 +458,7 @@ mod tests {
         assert!(COLLECTION_BEHAVIOR.contains(NSWindowCollectionBehavior::IgnoresCycle));
     }
 
+    // 【補足】テスト用の最小 Presentation（カード 1 枚、すべて原点）。
     fn presentation(now: Instant) -> Presentation {
         Presentation {
             ids: vec![1],
@@ -418,6 +483,10 @@ mod tests {
         }
     }
 
+    // 【補足】draw_callback() の検証。テスト用の偽パネルクラス（orderOut/close/frame だけ持つ）を
+    // 実行時に定義して使う。
+    // - フレームを取り出した後に新しい観測で世代が進んだ場合、既存パネルは閉じず位置も保たれる。
+    // - 明示的に無効（None）なフレームが来たらパネルを閉じ、表からも消える。
     #[test]
     fn superseded_draw_preserves_the_existing_panel_until_the_next_frame() {
         use std::sync::{Arc, Mutex};
@@ -507,6 +576,8 @@ mod tests {
         controller.sessions.lock().unwrap().entries.remove(session);
     }
 
+    // 【補足】背面カード上でマウスを細かく動かし続けても入れ替えは 1 回だけ、
+    // 一度外に出てから戻れば再び入れ替わることを検証する。
     #[test]
     fn hovering_the_rear_slot_swaps_once_until_the_pointer_leaves() {
         let start = Instant::now();
@@ -529,6 +600,7 @@ mod tests {
         assert!(state.hover_rear((30.0, 180.0)));
     }
 
+    // 【補足】既定配置は slot ごとにずれ、5 段で一巡すること、明示指定の位置は slot に関係なく固定であることを検証する。
     #[test]
     fn default_owners_are_staggered_but_explicit_positions_are_unchanged() {
         let mut config = pip_preview::PipConfig::default();
@@ -545,6 +617,7 @@ mod tests {
         assert_eq!(initial_origin(&config, screen, size, 1), explicit);
     }
 
+    // 【補足】古いパネルが閉じると、その slot が再利用され、残っているパネルと位置が重ならないことを検証する。
     #[test]
     fn closing_an_older_owner_frees_its_default_placement_slot() {
         let mut owners = vec![0, 1];
@@ -561,6 +634,8 @@ mod tests {
         assert!(preview_slot(0..5) < 5);
     }
 
+    // 【補足】長い待ち時間（250ms）の後に目標を変えても、その待ち時間が新しい動きに使われず、
+    // 次のフレームから少しずつ動き始めることを検証する（retarget の目的）。
     #[test]
     fn idle_time_is_not_consumed_by_new_motion_or_fade_targets() {
         let start = Instant::now();
@@ -580,6 +655,8 @@ mod tests {
         assert!(state.opacity > 0.0 && state.opacity < 1.0);
     }
 
+    // 【補足】動きの途中で目標を逆向きに変えても、それまでの区間は古い目標で計算され、
+    // 速度が引き継がれることを、Motion を直接動かした期待値と比べて検証する。
     #[test]
     fn a_mid_motion_reversal_keeps_the_old_interval_and_velocity() {
         let start = Instant::now();
@@ -600,6 +677,7 @@ mod tests {
         assert_frame(state.motions[0].value, expected.value);
     }
 
+    // 【補足】設定サイズが画面より大きくても、card_bounds() の結果でパネル全体が画面に収まることを検証する。
     #[test]
     fn card_envelope_fits_available_screen_without_assuming_stack_offsets() {
         let mut config = pip_preview::PipConfig::default();
@@ -618,6 +696,12 @@ mod tests {
     }
 }
 
+// 【補足】Scene の内容をパネルに反映する。
+// 1. カード構成（ウィンドウ ID の並び）が変わったら、最新のカードを前面にし、同じ ID のカードは
+//    アニメーション状態（Motion）を引き継ぐ。新規カードは目標位置から開始。
+// 2. パネルサイズが変われば、右端を固定したまま大きさを変える。
+// 3. 各カードに PNG から作った NSImage を設定し、アクセシビリティ用ラベル/ツールチップを付ける。
+// 4. 構成が変わったら重なり順を直し（reorder）、アニメーションを進める（advance）。
 unsafe fn update(handles: &Rc<Handles>, scene: &Scene, config: &pip_preview::PipConfig) {
     if handles.closed.get() {
         return;
@@ -713,6 +797,8 @@ unsafe fn update(handles: &Rc<Handles>, scene: &Scene, config: &pip_preview::Pip
     advance(handles);
 }
 
+// 【補足】ビューの重なり順を「背面カード → 前面カード → ボタン領域」にする
+// （addSubview:positioned: 1 = 最前面に追加し直す）。
 unsafe fn reorder(handles: &Handles) {
     if handles.closed.get() {
         return;
@@ -730,6 +816,9 @@ unsafe fn reorder(handles: &Handles) {
     let _: () = msg_send![handles.root, addSubview: handles.controls positioned: 1isize relativeTo: std::ptr::null_mut::<AnyObject>()];
 }
 
+// 【補足】アニメーションを 1 フレーム進めてビューの位置と不透明度を反映する。
+// CATransaction で暗黙アニメーションを無効にし、自前のばね計算の値をそのまま適用する。
+// まだ動いていれば 60fps のタイマーを動かし、止まったらタイマーを止める（無駄な再描画を避ける）。
 unsafe fn advance(handles: &Rc<Handles>) {
     if handles.closed.get() {
         return;
@@ -773,6 +862,8 @@ unsafe fn advance(handles: &Rc<Handles>) {
     }
 }
 
+// 【補足】1/60 秒ごとにパネルの previewTick: を呼ぶ NSTimer を作り、メインの RunLoop に登録する。
+// CommonModes で登録するので、ドラッグ中などのモードでもアニメーションが止まらない。
 unsafe fn start_timer(handles: &Handles) {
     if handles.closed.get() || !handles.timer.get().is_null() {
         return;
@@ -793,6 +884,8 @@ unsafe fn stop_timer(handles: &Handles) {
     }
 }
 
+// 【補足】以下の extern "C" fn は、実行時に定義する Objective-C クラスのメソッド実装として
+// 登録される関数（panel_class()/surface_class()/button_class() 参照）。this は呼ばれたオブジェクト。
 extern "C" fn timer_tick(this: &AnyObject, _selector: Sel, _timer: *mut AnyObject) {
     let Some(handles) = lookup(this) else {
         return;
@@ -802,6 +895,8 @@ extern "C" fn timer_tick(this: &AnyObject, _selector: Sel, _timer: *mut AnyObjec
     });
 }
 
+// 【補足】マウス移動/進入/退出時の処理。パネル上にマウスがあればボタン領域を表示（opacity 1）し、
+// 背面カード上なら前後を入れ替える。ドラッグ中や同じ位置の重複イベントは無視する。
 extern "C" fn pointer_moved(this: &AnyObject, _selector: Sel, _event: *mut AnyObject) {
     let Some(handles) = lookup(this) else {
         return;
@@ -836,6 +931,9 @@ extern "C" fn pointer_moved(this: &AnyObject, _selector: Sel, _event: *mut AnyOb
     }
 }
 
+// 【補足】カードや移動ボタンを押したときにパネルのドラッグ移動を開始する。
+// performWindowDragWithEvent はドラッグ終了まで戻らない（入れ子のイベントループ）ため、
+// その間にパネルが閉じられる可能性があり、戻った後に closed を再確認している。
 extern "C" fn drag_preview(this: &AnyObject, _selector: Sel, event: *mut AnyObject) {
     let Some(handles) = lookup(this) else {
         return;
@@ -860,6 +958,8 @@ extern "C" fn drag_preview(this: &AnyObject, _selector: Sel, event: *mut AnyObje
     }
 }
 
+// 【補足】利用者が閉じるボタンを押したとき。Controller からセッションを消して（キャプチャ停止）、
+// パネルを閉じる。次にエージェントが同じセッションで観測すれば、新しいパネルが開く。
 fn request_close(handles: &Rc<Handles>) {
     if handles.closed.get() {
         return;
@@ -892,6 +992,8 @@ extern "C" fn close_button(this: &AnyObject, _selector: Sel) -> *mut AnyObject {
         .map_or(std::ptr::null_mut(), |handles| handles.button)
 }
 
+// 【補足】パネルがキーウィンドウ/メインウィンドウにならないようにする（フォーカスを奪わない）。
+// accepts_mouse は非アクティブ状態でも最初のクリックを受け付けるためのもの。
 extern "C" fn never_key(_this: &AnyObject, _selector: Sel) -> Bool {
     Bool::NO
 }
@@ -899,6 +1001,8 @@ extern "C" fn accepts_mouse(_this: &AnyObject, _selector: Sel, _event: *mut AnyO
     Bool::YES
 }
 
+// 【補足】NSPanel を継承した独自クラス "QwenCuPreviewPanel" を実行時に定義する（初回のみ）。
+// Rust から Objective-C のサブクラスを作り、メソッドを上の extern "C" fn で上書き/追加している。
 fn panel_class() -> &'static AnyClass {
     static CLASS: std::sync::OnceLock<&AnyClass> = std::sync::OnceLock::new();
     CLASS.get_or_init(|| {
@@ -923,6 +1027,8 @@ fn panel_class() -> &'static AnyClass {
     })
 }
 
+// 【補足】ルートビュー（NSView 継承、マウス追跡あり）とカード画像（NSImageView 継承）の独自クラス。
+// どちらもクリックでドラッグ移動を開始する。
 fn surface_class(image: bool) -> &'static AnyClass {
     static ROOT: std::sync::OnceLock<&AnyClass> = std::sync::OnceLock::new();
     static IMAGE: std::sync::OnceLock<&AnyClass> = std::sync::OnceLock::new();
@@ -957,6 +1063,8 @@ fn surface_class(image: bool) -> &'static AnyClass {
     })
 }
 
+// 【補足】閉じるボタンと移動ボタンの独自クラス（NSButton 継承）。
+// 移動ボタンは押すとドラッグ、閉じるボタンは VoiceOver などの支援技術からの押下にも対応する。
 fn button_class(mover: bool) -> &'static AnyClass {
     static CLOSE: std::sync::OnceLock<&AnyClass> = std::sync::OnceLock::new();
     static MOVE: std::sync::OnceLock<&AnyClass> = std::sync::OnceLock::new();
@@ -1007,6 +1115,13 @@ unsafe fn background(view: *mut AnyObject, white: f64, alpha: f64, radius: f64) 
     let _: () = msg_send![view, setFillColor: color];
 }
 
+// 【補足】セッション用のパネルを新規作成する。
+// 1. 画面の表示可能領域とカードサイズから配置を計算し、空いている slot から初期位置を決める。
+// 2. ボーダーなし（styleMask 128 = NonactivatingPanel）のフローティングパネルを作り、
+//    フォーカスを奪わない・アプリ非アクティブでも隠れない・影なし・透明背景などを設定する。
+// 3. マウス追跡領域付きのルートビュー、カード 2 枚分のビュー（角丸 + 影）、
+//    閉じる「×」/「Move」ボタンを持つボタン領域を組み立てる。
+// 4. Handles にまとめて返す（表への登録は呼び出し側の draw_callback() が行う）。
 unsafe fn create(
     session: &str,
     config: &pip_preview::PipConfig,

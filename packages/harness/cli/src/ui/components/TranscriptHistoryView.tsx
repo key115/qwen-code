@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 保存済み/実行中の会話メッセージ（core の Message 配列、JSONL の会話記録と同じ形式）を、
+// メイン画面の履歴と同じ見た目（HistoryItemDisplay.tsx）で描画する読み取り専用ビュー。
+// 呼び出し元: AgentTranscriptView.tsx（サブエージェントの会話記録）、SessionBrowser/SessionPreview.tsx（過去セッションのプレビュー）。
+// 処理の流れ（下の history / augmentedHistory の useMemo）:
+// 1. useAnchoredWindow で生メッセージを末尾付近の一定件数に絞る（長い会話で描画が重くならないように）
+// 2. sessionUtils の convertMessagesToIdentifiedHistoryFormats で UI 用の履歴項目（HistoryItem）に変換
+// 3. 実行中のツール呼び出しを「Executing」に書き換え、終了済みタスクでは結果のないツール呼び出しを除外
+// 4. 並べ替え（reorderHistoryItems）・読み取り系ツールの折りたたみ（collapseReadOnlyGroups）・表示用の投影（projectHistoryForDisplay）
+// 5. もう一度 useAnchoredWindow で表示件数を絞り、各項目を描画
 import type React from 'react';
 import { memo, useCallback, useMemo } from 'react';
 import {
@@ -36,19 +45,25 @@ import {
 } from '../utils/historyProjection.js';
 import { useAnchoredWindow } from '../hooks/useAnchoredWindow.js';
 
+// 【補足】memo の第 2 引数に独自の比較関数を渡し、項目の内容が変わっていなければ再描画しないようにする（大量の履歴の描画コスト削減）。
 const MemoizedHistoryItemDisplay = memo(
   HistoryItemDisplay,
   areHistoryItemPropsEqual,
 );
 
+// 【補足】`A & B` は交差型（intersection type）。HistoryItem のすべての項目に加えて renderKey を持つ型を表す。
 type IdentifiedHistoryItem = HistoryItem & { renderKey: string };
 
+// 【補足】変換後の履歴項目に 1 から始まる連番 id を振る（HistoryItem は id 必須のため）。
 function assignIds(
   items: IdentifiedHistoryItemWithoutId[],
 ): IdentifiedHistoryItem[] {
   return items.map((item, index) => ({ ...item, id: index + 1 }));
 }
 
+// 【補足】まだ実行中のツール呼び出し（inProgressToolUseIds に含まれる callId）を持つツールグループについて、
+// そのツールの状態を Executing に差し替えた新しいオブジェクトを返す。保存されたメッセージだけでは
+// 「実行中」かどうか分からないため、呼び出し元から渡された ID 一覧で補う。変更がない項目は同じ参照のまま返す（memo を効かせるため）。
 function markInProgressToolUses(
   items: IdentifiedHistoryItemWithoutId[],
   inProgressToolUseIds: Set<string>,
@@ -78,6 +93,9 @@ function markInProgressToolUses(
   });
 }
 
+// 【補足】メッセージ中の tool_result ブロック（ツール実行結果）を走査し、結果が返ってきたツール呼び出しの ID を集める。
+// メッセージの中身は形式により `blocks` か `content` のどちらかに入っているため、`'blocks' in ...` で判別している
+// （`in` 演算子はプロパティの有無を調べ、TypeScript はこれでユニオン型を絞り込める）。
 function collectResolvedToolUseIds(messages: Message[]): Set<string> {
   const resolvedIds = new Set<string>();
 
@@ -104,6 +122,9 @@ function collectResolvedToolUseIds(messages: Message[]): Set<string> {
   return resolvedIds;
 }
 
+// 【補足】タスクが終了しているのに結果が無いツール呼び出し（中断などで結果が書かれなかったもの）を履歴から除く。
+// 除かないと、永遠に「実行中」のように見えるツールが残ってしまう。shouldFilter が false なら何もしない。
+// ツールが 1 つも残らないグループは丸ごと削除する。
 function filterTerminalUnresolvedTools(
   items: IdentifiedHistoryItemWithoutId[],
   resolvedToolUseIds: Set<string>,
@@ -136,6 +157,7 @@ function filterTerminalUnresolvedTools(
   return filteredItems;
 }
 
+// 【補足】実行中のツールを含む項目かどうか。描画時に isPending / isStatic（確定済みで変化しない表示か）の判定に使う。
 function hasInProgressTool(item: HistoryItem): boolean {
   return (
     item.type === 'tool_group' &&
@@ -143,6 +165,8 @@ function hasInProgressTool(item: HistoryItem): boolean {
   );
 }
 
+// 【補足】表示範囲（ウィンドウ）の開始位置より前にある、直前の履歴項目を 1 つ探す。projectHistoryForDisplay が
+// 「前の項目との関係」（区切り線を入れるか等）を決めるのに使うため、範囲外でも直前の 1 件だけは必要になる。
 function findPreviousHistoryItem(
   messages: Message[],
   startIndex: number,
@@ -180,12 +204,16 @@ export const TranscriptHistoryView: React.FC<TranscriptHistoryViewProps> = ({
   availableTerminalHeight,
   showAll = false,
 }) => {
+  // 【補足】taskIsTerminal: タスクが完了/失敗/中断などの終了状態か。終了していて実行中のツールも無いときだけ、
+  // 結果の無いツール呼び出しを除外する（filterTerminalUnresolvedTools の shouldFilter）。
   const taskIsTerminal = taskStatus ? isTerminalStatus(taskStatus) : false;
   const inProgressToolUseIds = useMemo(
     () => new Set(rawInProgressToolUseIds ?? []),
     [rawInProgressToolUseIds],
   );
   const getRawMessageKey = useCallback((message: Message) => message.uuid, []);
+  // 【補足】showAll=false のとき、生メッセージを最大 MAX_MAIN_SCREEN_RAW_HISTORY_ITEMS 件に絞る。conversationKey が
+  // 変わる（別の会話を表示する）と範囲がリセットされる。keyOf はメッセージを識別するキー（uuid）を返す関数。
   const rawMessageWindow = useAnchoredWindow(messages, conversationKey, {
     capacity: MAX_MAIN_SCREEN_RAW_HISTORY_ITEMS,
     step: MAIN_SCREEN_HISTORY_WINDOW_STEP,
@@ -243,6 +271,8 @@ export const TranscriptHistoryView: React.FC<TranscriptHistoryViewProps> = ({
     enabled: !showAll,
   });
 
+  // 【補足】`<>...</>` は Fragment（余分な Box を作らずに複数要素を返す書き方）。showAll（全文表示）のときは
+  // アシスタントの長いメッセージも行数制限なし（Number.MAX_SAFE_INTEGER）で描画する。
   return (
     <>
       {historyWindow.items.map(

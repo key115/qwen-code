@@ -10,7 +10,18 @@ import { describe, expect, it } from 'vitest';
 import { withHttpServer } from '../../test-utils/http-server.js';
 import { customProviderRequest } from './request.js';
 
+// 【補足】このファイルの役割: request.ts の customProviderRequest() のテスト。
+// customProviderRequest は、ユーザーが設定したサードパーティ（カスタム）プロバイダーへ
+// 共通の送信パイプライン（outbound pipeline）経由で HTTP リクエストを送る関数。
+// 呼び出し元の例: permissions/permission-modes/auto/auto-classifier.ts（自動権限判定の LLM 呼び出し）。
+// withHttpServer（test-utils/http-server.ts）は 127.0.0.1 の空きポートに一時 HTTP サーバーを立て、
+// コールバック終了後に閉じるテスト用ヘルパー。外部ネットワークに出ずに実際の HTTP 送信を検証できる。
+
 describe('customProviderRequest', () => {
+  // 【補足】検証内容: 呼び出し側が組んだヘッダー（Authorization 等）はそのまま届き、
+  // 自社クライアント識別用ヘッダー（cosy-clienttype / cosy-version / cosy-machineos）は付与されないこと。
+  // サードパーティのホストに自社の識別情報や認証情報を漏らさないためのセキュリティ上の確認。
+  // また、サーバーが 400 を返しても例外にせず Response としてそのまま返すことも確認する。
   it('keeps the third-party destination and headers without Qoder identity', async () => {
     let receivedHeaders: IncomingMessage['headers'] | undefined;
     await withHttpServer(
@@ -40,6 +51,7 @@ describe('customProviderRequest', () => {
         );
 
         // 第三方状态原样交给 provider 适配器判定，本函数不翻译。
+        // （訳）サードパーティの HTTP ステータスはそのままプロバイダーアダプターに渡して判断させる。この関数では変換しない。
         expect(response.status).toBe(400);
         expect(receivedHeaders?.['authorization']).toBe(
           'Bearer custom-provider-secret',
@@ -51,6 +63,10 @@ describe('customProviderRequest', () => {
     );
   });
 
+  // 【補足】検証内容: 呼び出し側の中断シグナル（AbortSignal）が効くこと。
+  // サーバーは 5 秒間応答しない（unref() でテストプロセスの終了を妨げないようにしている）。
+  // 送信直後に controller.abort() すると、Promise が reject されることを確認する。
+  // singleAttempt: true はリトライを無効化する指定で、中断後に再送されないようにしている。
   it('honours the caller abort signal', async () => {
     await withHttpServer(
       (request, response) => {

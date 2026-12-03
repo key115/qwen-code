@@ -42,9 +42,18 @@ import org.slf4j.LoggerFactory;
 
 import static com.alibaba.acp.sdk.protocol.domain.permission.PermissionOptionKind.ALLOW_ALWAYS;
 
+// 【補足】このファイルの役割: Java 版 ACP（Agent Client Protocol）SDK の AcpClient / Session を、
+// 実際の `qwen --acp` 子プロセスに接続して動かす結合テスト（手動確認用のサンプルに近い）。
+// ProcessTransport が qwen を子プロセスとして起動し、標準入出力上の JSON-RPC で通信する。
+// @Tag("integration") が付いているので、通常のユニットテスト実行からは除外される想定
+// （PATH 上に qwen コマンドと有効な認証設定が必要なため）。アサーションは無く、ログで挙動を確認する。
 @Tag("integration")
 class SessionTest {
     private static final Logger logger = LoggerFactory.getLogger(SessionTest.class);
+    // 【補足】AcpClient.sendPrompt() の最小例。プロンプト「你是谁」（あなたは誰？）を送り、エージェントから届く
+    // セッション更新（応答テキストの断片、利用可能コマンド、モード変更、計画、ツール呼び出しとその更新）を
+    // ContentEventSimpleConsumer の各コールバックで受け取ってログに出す。-y は全ツール自動承認。
+    // finally で close() し、子プロセスを確実に終了させる。
     @Test
     public void testSession() throws AgentInitializeException, SessionNewException, IOException {
         AcpClient acpClient = new AcpClient(new ProcessTransport(new ProcessTransportOptions().setCommandArgs(new String[] {"qwen", "--acp", "-y"})));
@@ -85,6 +94,8 @@ class SessionTest {
         }
     }
 
+    // 【補足】initialize 時にクライアントの能力（ClientCapabilities: 端末利用可、ファイルの読み書き可）を宣言し、
+    // newSession() で明示的にセッションを作ってからプロンプトを送る例。イベント処理は既定の AgentEventConsumer に任せる。
     @Test
     void test() throws SessionNewException, AgentInitializeException, IOException {
         Transport transport = new ProcessTransport(
@@ -97,6 +108,10 @@ class SessionTest {
         session.sendPrompt(Collections.singletonList(new TextContent("你是谁")), new AgentEventConsumer());
     }
 
+    // 【補足】権限確認の例。-y を付けないので、ファイル作成（「创建一个test.touch文件」= test.touch ファイルを作って）の際に
+    // エージェントから権限要求（session/request_permission）が届く。PermissionEventConsumer で
+    // 提示された選択肢の中から ALLOW_ALWAYS（常に許可）を探して選び、無ければ optionId は null になる。
+    // 応答のタイムアウトは 60 秒。ファイル読み書き要求は FileEventSimpleConsumer がローカルで処理する。
     @Test
     void testPermission() throws AgentInitializeException, SessionNewException, IOException {
         Transport transport = new ProcessTransport(

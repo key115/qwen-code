@@ -13,8 +13,23 @@ import {
 } from './index.js';
 import { SETTINGS_VERSION } from '../settings.js';
 
+// 【補足】このファイルの役割: 設定ファイル（settings.json）のスキーマ移行（migration）フレームワーク全体の
+// 結合テスト。migration/index.ts が公開する runMigrations() / needsMigration() / ALL_MIGRATIONS を、
+// 個々の移行（v1→v2, v2→v3, v3→v4）と降格移行（v5→v4）を通しで動かして検証する。
+// 本番では config/settings.ts の設定読み込み処理が needsMigration() で要否を判定し、
+// true なら runMigrations() で最新の SETTINGS_VERSION（現在 4）まで変換してから使う。
+// ここが壊れると、古いバージョンの設定ファイルを持つユーザーの設定が読めなくなったり、
+// 起動のたびに無駄な移行が走ったりするため、「チェーンの整合性」「冪等性」を重点的に確認している。
+// モックは使わず、実際の移行処理を純粋関数として呼び出している。
+
 describe('Migration Framework Integration', () => {
+  // 【補足】runMigrations(settings, scope) は、設定オブジェクトを最新バージョンまで変換し、
+  // { settings, finalVersion, executedMigrations } を返す。executedMigrations は実行した
+  // 移行（fromVersion/toVersion の組）の記録で、何段階の移行が走ったかの検証に使っている。
   describe('runMigrations', () => {
+    // 【補足】$version を持たない V1（フラットな構造）の設定が、全段の移行を経て最新版の
+    // 入れ子構造（ui / general / model など）に変換されることを確認する。
+    // disableAutoUpdate: true → enableAutoUpdate: false のような「否定形キーの反転」も検証対象。
     it('should migrate V1 settings all the way to the current version', () => {
       const v1Settings = {
         theme: 'dark',
@@ -97,6 +112,8 @@ describe('Migration Framework Integration', () => {
       expect(result.settings).toEqual(current);
     });
 
+    // 【補足】冪等性（idempotent）: 移行済みの結果をもう一度渡しても何も実行されないこと。
+    // 設定は起動のたびに読み込まれるため、これが崩れると毎回移行・書き戻しが発生してしまう。
     it('should be idempotent', () => {
       const v1Settings = {
         theme: 'dark',
@@ -112,6 +129,8 @@ describe('Migration Framework Integration', () => {
     });
   });
 
+  // 【補足】needsMigration(settings) は「移行が必要か」だけを boolean で返す判定関数。
+  // settings.ts は true のときだけ runMigrations を呼び、結果をファイルへ書き戻す。
   describe('needsMigration', () => {
     it('should return true for V1 settings', () => {
       const v1Settings = {
@@ -153,6 +172,8 @@ describe('Migration Framework Integration', () => {
       expect(needsMigration(current)).toBe(false);
     });
 
+    // 【補足】$version: 1 と書かれていても、どの移行の shouldMigrate にも該当するキーが無ければ
+    // false になる。判定はバージョン番号だけでなく「実際に適用できる移行があるか」で決まることを示す。
     it('should return false for legacy numeric version when no migration can execute', () => {
       const legacyButUnknownSettings = {
         $version: 1,
@@ -163,6 +184,8 @@ describe('Migration Framework Integration', () => {
     });
   });
 
+  // 【補足】ALL_MIGRATIONS は昇順に並んだ前進方向の移行配列。i 番目が (i+1) → (i+2) を担当する
+  // という並び順の前提をテストで固定している。降格用の v5→v4 はこの配列には含まれない。
   describe('ALL_MIGRATIONS', () => {
     it('should contain all migrations in order', () => {
       expect(ALL_MIGRATIONS).toHaveLength(SETTINGS_VERSION - 1);
@@ -174,6 +197,9 @@ describe('Migration Framework Integration', () => {
     });
   });
 
+  // 【補足】runMigrations を経由せず、MigrationScheduler に ALL_MIGRATIONS を直接渡して
+  // 同じ結果になるかを確認する。スプレッド [...ALL_MIGRATIONS] は、as const で読み取り専用（readonly）
+  // になっている配列を、通常の配列型 SettingsMigration[] として渡すためのコピー。
   describe('MigrationScheduler with all migrations', () => {
     it('should execute full migration chain', () => {
       const scheduler = new MigrationScheduler([...ALL_MIGRATIONS], 'user');
@@ -204,6 +230,9 @@ describe('Migration Framework Integration', () => {
     });
   });
 
+  // 【補足】needsMigration と runMigrations の判定が食い違わないことの確認。
+  // 食い違うと「必要と言われたのに何も起きない」「不要と言われたのに実は古い」状態になり、
+  // 設定の書き戻しループや移行漏れの原因になる。
   describe('needsMigration and runMigrations consistency', () => {
     it('needsMigration should return true when runMigrations would execute migrations', () => {
       const v1Settings = {
@@ -267,6 +296,8 @@ describe('Migration Framework Integration', () => {
     });
   });
 
+  // 【補足】移行チェーンの構造的な正しさ（単調増加・隙間なし・重複なし・1 から SETTINGS_VERSION まで）
+  // を検証する。新しい移行を追加したときに並び順や番号を間違えると、ここで検出される。
   describe('migration chain integrity', () => {
     it('should have strictly increasing versions (toVersion > fromVersion)', () => {
       for (const migration of ALL_MIGRATIONS) {
@@ -315,6 +346,8 @@ describe('Migration Framework Integration', () => {
     });
   });
 
+  // 【補足】現在のスキーマバージョンは settings.ts の SETTINGS_VERSION だけで定義する（single source of truth）。
+  // 移行チェーンの終端と needsMigration の比較基準がこの定数と一致していることを確認する。
   describe('single source of truth for version constant', () => {
     it('should use SETTINGS_VERSION from settings module', () => {
       // The last migration's toVersion should match SETTINGS_VERSION
@@ -370,6 +403,9 @@ describe('Migration Framework Integration', () => {
     });
   });
 
+  // 【補足】$version が数値でない（壊れた・手編集された）設定ファイルへの対処。
+  // 構造が V1 なら移行し、既に新しい構造なら移行せず、バージョン番号の正規化は
+  // 設定ローダー（settings.ts）側に任せる、という役割分担を確認している。
   describe('invalid version handling', () => {
     it('should treat non-numeric version with V1 shape as needing migration', () => {
       const settingsWithInvalidVersion = {
@@ -448,6 +484,12 @@ describe('Migration Framework Integration', () => {
     });
   });
 
+  // 【補足】降格（downgrade）移行のテスト。#5089 で一度 $version: 5 の形式（modelProviders の各値が
+  // { protocol, models } オブジェクト）が導入され、その後取り消されたため、v5 で保存された設定を
+  // v4 の形式（各値がモデル配列）へ戻す必要がある。例:
+  //   v5: { openai: { protocol: 'openai', models: [{ id: 'gpt-4o' }] } }
+  //   v4: { openai: [{ id: 'gpt-4o' }] }
+  // 一方、本当に新しいバージョン（$version: 6 など）は未知の形式なので触らない（false）。
   describe('downgrade: v5 -> v4 (revert of #5089)', () => {
     it('needsMigration returns true for a $version:5 settings file', () => {
       expect(

@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: DefaultSessionTranscriptStore（default-session-transcript-store.ts）のテスト。
+// このストアはプロセス全体で 1 つの「transcript（会話記録 JSONL）書き込み口の管理者」で、
+// セッション ID とファイルパスごとに書き込み状態（SessionWriterState）を Map で持ち、
+// acquireWriter() で参照カウント付きのハンドル（SessionTranscriptWriter）を貸し出す。
+// 実ファイルを使うテストでは書き込み順序・状態復元・重複排除・flush/close を、
+// 後半のモック（WriterCoordinator / AppendChannelLease の偽物）を使うテストでは
+// 書き込みチャネルが壊れた（poisoned）ときの回復や、取得失敗時に状態が残らないことを検証する。
+// StandardSessionManager の rename / fork などがこのストア経由で JSONL に追記する。
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as nodePath from 'node:path';
@@ -17,6 +25,7 @@ import type { AppendChannelLease } from '../../../infra/writer/append-channel-le
 import type { WriterCoordinator } from '../../../infra/writer/writer-coordinator.js';
 import type { TranscriptEntry } from '../../../infra/entry/transcript-entry.js';
 
+// 【補足】一時ディレクトリ配下にバケットディレクトリ（セッションファイル置き場）を作り、後始末関数とともに返す。
 async function makeTempBucket(): Promise<{
   bucketDir: string;
   cleanup: () => Promise<void>;
@@ -32,6 +41,7 @@ async function makeTempBucket(): Promise<{
   };
 }
 
+// 【補足】テストごとに新しいストアと一時バケットを作る。options でコーディネーター等を差し替えられる。
 async function makeStore(
   options?: DefaultSessionTranscriptStoreOptions,
 ): Promise<{
@@ -48,6 +58,9 @@ async function makeStore(
   };
 }
 
+// 【補足】AppendChannelLease（ファイルへの追記チャネルを借りている状態）の偽物。
+// 追記されたエントリをメモリ上の entries に溜め、failNext を true にすると次の append が
+// 'channel poisoned' で失敗する（ディスク障害などでチャネルが使えなくなった状況の再現）。
 interface MockLease extends AppendChannelLease {
   entries: TranscriptEntry[];
   failNext: boolean;
@@ -75,6 +88,11 @@ function createMockLease(filePath: string): MockLease {
   return lease;
 }
 
+// 【補足】WriterCoordinator（ファイルパスごとの追記チャネルをプロセス内で一元管理する役）の偽物。
+// acquire() のたびに新しい偽リースを作って leases に記録するので、「何回チャネルを取り直したか」を数えられる。
+// failNextAcquire を true にすると次の acquire が失敗する。
+// `as unknown as MockCoordinator` は、全メソッドを厳密に実装していない偽物を型チェック上
+// 通すための二段キャスト（Java の無検査キャストに近く、テスト専用の手法）。
 interface MockCoordinator extends WriterCoordinator {
   leases: MockLease[];
   failNextAcquire: boolean;
@@ -107,6 +125,7 @@ function createMockCoordinator(): MockCoordinator {
   return coordinator as unknown as MockCoordinator;
 }
 
+// 【補足】transcriptBucketDir を指定したセッションを作る。書き込み先は <bucketDir>/<sessionId>.jsonl になる。
 function createSession(sessionId: string, projectDir: string, bucketDir: string) {
   return buildSession({
     sessionId,
@@ -116,6 +135,8 @@ function createSession(sessionId: string, projectDir: string, bucketDir: string)
   });
 }
 
+// 【補足】書き出された JSONL を 1 行ずつデコードしてエントリ配列にする。
+// デコード結果が 'entry' 以外（壊れた行など）なら、テストの前提が崩れているので即座に失敗させる。
 async function readEntries(filePath: string) {
   const text = await fs.readFile(filePath, 'utf8');
   return text
@@ -142,6 +163,7 @@ describe('DefaultSessionTranscriptStore', () => {
     await ctx.cleanup();
   });
 
+  // 【補足】タイトル・最後のプロンプト・メッセージを記録したときに、ファイルへ書かれるエントリの順序を固定する。
   it('writes messages and metadata to the transcript file', async () => {
     const projectDir = nodePath.join(nodePath.dirname(ctx.bucketDir), 'project');
     const session = createSession('s1', projectDir, ctx.bucketDir);
@@ -172,6 +194,13 @@ describe('DefaultSessionTranscriptStore', () => {
     // Buffered metadata is flushed before the first user message; after the
     // assistant message the cached metadata tail is refreshed at the end of
     // the file, matching the legacy SessionTranscriptWriter behaviour.
+    //
+    // 日本語
+    // バッファしていたメタデータは最初のユーザーメッセージの前に書き出される。アシスタントの
+    // メッセージの後には、キャッシュしているメタデータの末尾部分（tail）がファイル末尾で書き直される。
+    // これは旧来の SessionTranscriptWriter と同じ挙動である。
+    // 【補足】active-leaf は「現在の会話の末端メッセージ」を示すエントリ【推測】。メタデータをファイル末尾に
+    // 置き直すのは、一覧表示で末尾だけ読めば（readTail）タイトル等を取得できるようにするため。
     expect(types).toEqual([
       'last-prompt',
       'custom-title',
@@ -192,6 +221,8 @@ describe('DefaultSessionTranscriptStore', () => {
     });
   });
 
+  // 【補足】一度閉じた後に同じセッションで書き込み口を取り直したとき、既存ファイルから
+  // 状態（最後のメッセージ UUID＝親カーソル）を復元し、続きのメッセージの parentUuid を正しく繋げること。
   it('restores state when re-acquiring an existing transcript', async () => {
     const projectDir = nodePath.join(nodePath.dirname(ctx.bucketDir), 'project');
     const session = createSession('s1', projectDir, ctx.bucketDir);
@@ -223,6 +254,10 @@ describe('DefaultSessionTranscriptStore', () => {
     const entries = await readEntries(filePath);
     // The writer restored the parent cursor from the existing transcript so
     // the new assistant message is linked to the previous user message.
+    //
+    // 日本語
+    // writer は既存の transcript から親カーソル（parent cursor）を復元したので、
+    // 新しいアシスタントメッセージは直前のユーザーメッセージに紐付けられる。
     const assistant = entries.find((e) => e.type === 'assistant');
     expect(assistant).toMatchObject({
       uuid: 'a1',
@@ -230,6 +265,7 @@ describe('DefaultSessionTranscriptStore', () => {
     });
   });
 
+  // 【補足】同じメッセージ（同じ UUID）を 2 回記録しても、ファイルには 1 回しか書かれないこと（重複排除）。
   it('deduplicates already-written messages', async () => {
     const projectDir = nodePath.join(nodePath.dirname(ctx.bucketDir), 'project');
     const session = createSession('s1', projectDir, ctx.bucketDir);
@@ -251,6 +287,7 @@ describe('DefaultSessionTranscriptStore', () => {
     expect(entries.filter((e) => e.type === 'user').length).toBe(1);
   });
 
+  // 【補足】ストアの flushAll() で、閉じていない書き込み口のバッファもディスクに書き出されること。
   it('flushes all active writers on flushAll', async () => {
     const projectDir = nodePath.join(nodePath.dirname(ctx.bucketDir), 'project');
     const session = createSession('s1', projectDir, ctx.bucketDir);
@@ -273,6 +310,8 @@ describe('DefaultSessionTranscriptStore', () => {
     await writer.close();
   });
 
+  // 【補足】同じセッションで 2 回 acquireWriter() すると、別々のハンドルだが内部の書き込み状態は共有される。
+  // 片方を close しても、もう片方は引き続き書き込める（参照カウント方式）ことを確認する。
   it('returns independent leases that share the same underlying writer', async () => {
     const projectDir = nodePath.join(nodePath.dirname(ctx.bucketDir), 'project');
     const session = createSession('s1', projectDir, ctx.bucketDir);
@@ -309,6 +348,7 @@ describe('DefaultSessionTranscriptStore', () => {
     expect(entries.filter((e) => e.type === 'assistant').length).toBe(1);
   });
 
+  // 【補足】close() 済みのストアからは書き込み口を取得できない（例外になる）。
   it('throws when acquiring a writer after the store is closed', async () => {
     const projectDir = nodePath.join(nodePath.dirname(ctx.bucketDir), 'project');
     const session = createSession('s1', projectDir, ctx.bucketDir);
@@ -319,6 +359,8 @@ describe('DefaultSessionTranscriptStore', () => {
     );
   });
 
+  // 【補足】ストアの close() は貸し出し中の writer もすべて閉じ、未書き込みのデータも書き出す。
+  // その後に writer を使おうとすると 'SessionTranscriptWriter is closed' になる。
   it('closes all active writers when the store is closed', async () => {
     const projectDir = nodePath.join(nodePath.dirname(ctx.bucketDir), 'project');
     const session = createSession('s1', projectDir, ctx.bucketDir);
@@ -341,6 +383,8 @@ describe('DefaultSessionTranscriptStore', () => {
     await expect(writer.recordMessages([])).rejects.toThrow('SessionTranscriptWriter is closed');
   });
 
+  // 【補足】acquireWriter の options.bucketDir を指定すると、セッション側の保存先より優先されること。
+  // 上書き先にだけファイルができ、元の場所には作られないことを確認する。
   it('uses options.bucketDir to override the session bucket directory', async () => {
     const { bucketDir: overrideBucketDir, cleanup: overrideCleanup } = await makeTempBucket();
     const projectDir = nodePath.join(nodePath.dirname(ctx.bucketDir), 'project');
@@ -367,6 +411,7 @@ describe('DefaultSessionTranscriptStore', () => {
     await overrideCleanup();
   });
 
+  // 【補足】セッション ID ごとに別ファイル（s1.jsonl / s2.jsonl）に書き分けられること。
   it('writes different sessions to different transcript files', async () => {
     const projectDir = nodePath.join(nodePath.dirname(ctx.bucketDir), 'project');
     const session1 = createSession('s1', projectDir, ctx.bucketDir);
@@ -400,6 +445,12 @@ describe('DefaultSessionTranscriptStore', () => {
     expect(entries2.some((e) => e.type === 'user' && (e as { uuid: string }).uuid === 'u2')).toBe(true);
   });
 
+  // 【補足】書き込みチャネルが壊れた（追記が例外になった）後の回復手順を確認する:
+  //   1. 1 件目の書き込みは成功する。
+  //   2. 偽リースの failNext を立て、次の追記を失敗させる。
+  //   3. 失敗した書き込み状態はストアから捨てられる（evict）。
+  //   4. 次の acquireWriter() で新しいチャネルが作られ、書き込みが再開できる（leases が 2 つ以上になる）。
+  // これが無いと、一度の I/O エラーでそのセッションの記録が永久に止まってしまう。
   it('recovers from a poisoned channel by evicting and rebuilding on next acquire', async () => {
     const coordinator = createMockCoordinator();
     const store = new DefaultSessionTranscriptStore({ coordinator });
@@ -417,6 +468,7 @@ describe('DefaultSessionTranscriptStore', () => {
     ]);
 
     // Force the underlying channel to fail on the next append.
+    // 下層のチャネルが次の append で失敗するように強制する。
     const lease1 = coordinator.leases[0] as ReturnType<typeof createMockLease>;
     lease1.failNext = true;
 
@@ -428,6 +480,7 @@ describe('DefaultSessionTranscriptStore', () => {
     await writer1.close();
 
     // A new acquire should create a fresh channel lease.
+    // 新たに acquire すると、新しいチャネルのリースが作られるはず。
     const writer2 = await store.acquireWriter(session);
     await writer2.recordMessages([
       buildMessage({ uuid: 'a1', role: 'assistant', payload: { content: 'hi' } }),
@@ -438,6 +491,9 @@ describe('DefaultSessionTranscriptStore', () => {
     await store.close();
   });
 
+  // 【補足】コーディネーターの acquire 自体が失敗したら、その例外をそのまま呼び出し元に伝え、
+  // 中途半端な書き込み状態を Map に残さないこと。2 回続けて失敗させても同じエラーになる＝
+  // 前回の失敗が残骸として残っていないことを確かめている。
   it('propagates coordinator acquire failures without leaking state entries', async () => {
     const coordinator = createMockCoordinator();
     const store = new DefaultSessionTranscriptStore({ coordinator });

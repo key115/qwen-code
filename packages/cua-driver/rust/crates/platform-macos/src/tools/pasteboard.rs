@@ -24,6 +24,18 @@ use objc2_foundation::{
     NSRange, NSString,
 };
 
+// 【補足】このファイルの役割: paste ツール（tools/paste.rs）が使う macOS クリップボード（NSPasteboard）操作の部品。
+// 「一時的にクリップボードへ貼り付け内容を置き → Cmd+V を送り → 元のクリップボードを復元する」という
+// トランザクション（Transaction）を、利用者のクリップボードを壊さないよう慎重に実装している。主な部品:
+// - convert: text / Markdown / HTML を、クリップボードに置く複数の表現（UTI 型名 → バイト列）に変換する
+// - PasteProvider: 遅延提供（lazy data provider）。アプリが実際に読みに来た時点でデータを渡し、「読まれた」ことを記録する
+// - NativeTransaction: 元の内容のスナップショット取得・書き込み・復元（changeCount で他者の書き換えを検出）
+// - Transaction / main_call: AppKit のクリップボード操作をメインスレッドで実行するためのラッパー
+// - Signals: 「読まれた」「書いた」「提供終了」「編集が起きた」をスレッド間で共有するフラグ群
+
+// 【補足】Representations: 1 つのクリップボード項目が持つ表現の一覧。(型名, データ) の組の配列。
+// 例: [("public.html", HTML バイト列), ("public.rtf", RTF), ("public.utf8-plain-text", プレーンテキスト)]。
+// 貼り付け先アプリは自分が扱える型を選んで読む。Snapshot は複数項目ぶんの保存形式。
 pub(super) type Representations = Vec<(String, Vec<u8>)>;
 type Snapshot = Vec<Representations>;
 
@@ -37,11 +49,20 @@ pub(super) fn general_pasteboard() -> anyhow::Result<Retained<NSPasteboard>> {
     })
 }
 
+// 【補足】全アプリ共通の貼り付け待ち行列。クリップボードはシステムに 1 つしかないので、
+// 別アプリへの paste であっても同時に実行すると互いの内容を上書きしてしまう。
+// paste.rs の invoke でこのロックを取得し、貼り付けを 1 件ずつ直列化する（tokio の非同期 Mutex なので待機中もスレッドを塞がない）。
 pub(super) fn queue() -> Arc<tokio::sync::Mutex<()>> {
     static QUEUE: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
     Arc::clone(QUEUE.get_or_init(|| Arc::new(tokio::sync::Mutex::new(()))))
 }
 
+// 【補足】貼り付けの進行状況を表すフラグ群。AtomicBool なのは、AppKit のメインスレッド（提供側コールバック）、
+// AX 通知のコールバック、paste のワーカースレッドなど複数スレッドから読み書きされるため。
+// - consumed: どこかのアプリがクリップボードの内容を実際に読んだ
+// - written: こちらの内容をクリップボードへ書き込み済み
+// - finished: クリップボードが提供者を手放した（他の内容に置き換わった等）
+// - effect: 書き込み・読み取りの後に、対象アプリで編集通知（AX）が観測された
 #[derive(Default)]
 pub(super) struct Signals {
     pub consumed: AtomicBool,
@@ -51,6 +72,9 @@ pub(super) struct Signals {
 }
 
 impl Signals {
+    // 【補足】AX の編集通知を受けたときに呼ばれる（paste.rs の effect_notification）。
+    // 書き込みと読み取りの両方が済んだ後の通知だけを「貼り付けの効果」とみなす。
+    // それ以前の通知は貼り付けと無関係な編集の可能性があるため無視する。
     pub(super) fn observe_effect(&self) {
         if self.consumed.load(Ordering::Acquire) && self.written.load(Ordering::Acquire) {
             self.effect.store(true, Ordering::Release);
@@ -63,6 +87,10 @@ struct ProviderIvars {
     signals: Arc<Signals>,
 }
 
+// 【補足】declare_class! は objc2 のマクロで、Rust から Objective-C のクラスを定義する。
+// PasteProvider は NSPasteboardItemDataProvider プロトコルを実装し、アプリが特定の型のデータを
+// 要求したときに provide_data が呼ばれる（遅延提供）。要求された型を持っていればデータを渡し、consumed を立てる。
+// これにより「アプリが実際に貼り付け内容を読んだか」を検出できる（ただし読んだアプリが対象アプリかどうかまでは分からない）。
 declare_class!(
     struct PasteProvider;
 
@@ -111,6 +139,9 @@ impl PasteProvider {
     }
 }
 
+// 【補足】HTML → リッチテキスト変換で WebKit が外部リソース（画像・CSS 等）を取りに行かないようにする遮断役。
+// リクエストを常に nil（null）に差し替えて読み込みを止める。貼り付け内容に含まれる URL へ勝手に
+// 通信が発生するのを防ぐセキュリティ・プライバシー対策。
 declare_class!(
     struct ResourceLoadBlocker;
 
@@ -145,6 +176,7 @@ impl ResourceLoadBlocker {
     }
 }
 
+// 【補足】Markdown を pulldown_cmark で HTML に変換する（format=md の場合の前処理）。
 fn markdown_html(text: &str) -> String {
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(text));
@@ -158,6 +190,9 @@ extern "C" {}
 // Nothing in this conversion path reads or modifies the pasteboard.
 // AppKit の HTML インポーターは WebKit を使うため、そのメインスレッドで実行する
 // 必要がある。この変換経路からペーストボードを読み取ったり変更したりすることはない。
+// 【補足】JavaScript・Java・プラグイン・画像自動読み込みを無効にし、2 秒のタイムアウトとリソース遮断を指定して
+// HTML を NSAttributedString に変換する。戻り値は HTML・RTF・プレーンテキストの 3 表現
+// （リッチテキスト対応アプリは HTML/RTF、非対応アプリはプレーンテキストを読む）。
 unsafe fn rich_representations(html: String) -> anyhow::Result<Representations> {
     let blocker = ResourceLoadBlocker::new();
     let preferences: Retained<AnyObject> = msg_send_id![class!(WebPreferences), new];
@@ -165,7 +200,7 @@ unsafe fn rich_representations(html: String) -> anyhow::Result<Representations> 
     let _: () = msg_send![&*preferences, setJavaEnabled: false];
     let _: () = msg_send![&*preferences, setPlugInsEnabled: false];
     let _: () = msg_send![&*preferences, setLoadsImagesAutomatically: false];
-    let encoding = NSNumber::new_usize(4); // NSUTF8StringEncoding
+    let encoding = NSNumber::new_usize(4); // NSUTF8StringEncoding （UTF-8 を表す定数値）
     let timeout = NSNumber::new_f64(2.0);
     let options = NSDictionary::<NSString, AnyObject>::from_vec(
         &[
@@ -217,6 +252,9 @@ extern "C" {
     );
 }
 
+// 【補足】dispatch_async_f（GCD: Grand Central Dispatch）でメインキューに投入される C 関数。
+// context は Box::into_raw で渡した Conversion で、Box::from_raw で所有権を取り戻して解放まで面倒を見る。
+// 呼び出し側が既にタイムアウトして受信側を閉じていれば（sender.is_closed）、無駄な変換をしない。
 unsafe extern "C" fn convert_on_main(context: *mut c_void) {
     let Conversion { html, sender } = *Box::from_raw(context as *mut Conversion);
     if sender.is_closed() {
@@ -226,6 +264,8 @@ unsafe extern "C" fn convert_on_main(context: *mut c_void) {
     let _ = sender.send(result.map_err(|error| error.to_string()));
 }
 
+// 【補足】paste.rs の invoke から呼ばれる。text はそのまま 1 表現、md/html はメインスレッドで
+// rich_representations を実行して 3 表現にする。oneshot チャネルで結果を受け取り、3 秒でタイムアウト。
 pub(super) async fn convert(text: String, format: PasteFormat) -> anyhow::Result<Representations> {
     let html = match format {
         PasteFormat::Text => return Ok(vec![("public.utf8-plain-text".into(), text.into_bytes())]),
@@ -248,6 +288,8 @@ pub(super) async fn convert(text: String, format: PasteFormat) -> anyhow::Result
         .map_err(anyhow::Error::msg)
 }
 
+// 【補足】現在のクリップボードの全項目・全型のデータを丸ごとコピーして保存する（後で復元するため）。
+// 1 つでもデータを取得できない型があれば、完全には復元できないので失敗にして何も変更しない（安全側）。
 unsafe fn snapshot_items(items: &NSArray<NSPasteboardItem>) -> anyhow::Result<Snapshot> {
     let mut snapshot = Vec::with_capacity(items.len());
     for item in items.to_vec() {
@@ -264,6 +306,8 @@ unsafe fn snapshot_items(items: &NSArray<NSPasteboardItem>) -> anyhow::Result<Sn
     Ok(snapshot)
 }
 
+// 【補足】スナップショットから復元用の NSPasteboardItem 配列を組み立てる。クリップボードを消去する「前」に
+// 組み立てておくことで、復元準備に失敗したときに元の内容を失う事態を避ける。
 unsafe fn restored_items(
     snapshot: &Snapshot,
 ) -> anyhow::Result<Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>> {
@@ -280,12 +324,18 @@ unsafe fn restored_items(
     Ok(NSArray::from_vec(restored))
 }
 
+// 【補足】復元結果。Restored=元の内容に戻した / ExternalChange=途中で利用者や他アプリがクリップボードを
+// 書き換えたので、その新しい内容を尊重して復元しなかった。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Restoration {
     Restored,
     ExternalChange,
 }
 
+// 【補足】メインスレッド上でだけ扱う、実際のクリップボード取引の状態。
+// expected: こちらが書き込んだ直後の changeCount（クリップボードの変更回数カウンター）。
+//   現在値がこれと一致する間は「まだ自分の内容がクリップボードにある」と判断できる（owns_clipboard）。
+// active: 復元済みかどうか。Drop 時に未復元なら自動で復元する（Java の finally に相当する後始末）。
 struct NativeTransaction {
     board: Retained<NSPasteboard>,
     restored: Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>,
@@ -295,6 +345,11 @@ struct NativeTransaction {
 }
 
 impl NativeTransaction {
+    // 【補足】取引の開始手順:
+    //   1. 貼り付け内容を遅延提供する PasteProvider と項目を用意
+    //   2. 現在の内容をスナップショットし、復元用の項目も先に作る（途中で changeCount が変われば中止）
+    //   3. prepareForNewContents で所有権を取り、その changeCount を expected として記録
+    //   4. 自分の項目を書き込み、失敗したらその場で復元。成功したら written を立てる
     fn begin_on(
         board: Retained<NSPasteboard>,
         content: Representations,
@@ -386,6 +441,8 @@ impl Drop for NativeTransaction {
     }
 }
 
+// 【補足】NativeTransaction は AppKit オブジェクトを含みメインスレッド外に持ち出せないため、
+// メインスレッドのスレッドローカルな表に ID で保管し、他スレッドには ID だけを持つ Transaction を渡す。
 thread_local! {
     static TRANSACTIONS: RefCell<HashMap<u64, NativeTransaction>> = RefCell::new(HashMap::new());
 }
@@ -395,6 +452,9 @@ struct MainCall<T> {
     sender: std::sync::mpsc::Sender<anyhow::Result<T>>,
 }
 
+// 【補足】メインキューで実行されるトランポリン関数。work は Option に包まれていて、
+// 先に take() できた側だけが実行権を得る（タイムアウトした呼び出し側が先に取れば、ここでは何もしない）。
+// パニックは catch_unwind で捕まえてエラーに変換する（C の呼び出し境界を越えてパニックを伝播させないため）。
 unsafe extern "C" fn call_on_main<T: Send + 'static>(context: *mut c_void) {
     let MainCall { work, sender } = *Box::from_raw(context.cast::<MainCall<T>>());
     let Some(work) = work.lock().unwrap().take() else {
@@ -407,6 +467,10 @@ unsafe extern "C" fn call_on_main<T: Send + 'static>(context: *mut c_void) {
     let _ = sender.send(result);
 }
 
+// 【補足】クロージャを AppKit のメインスレッドで同期実行して結果を返す汎用関数。
+// 既にメインスレッドならそのまま実行、そうでなければ GCD でメインキューに投げて受信を待つ。
+// start_timeout を指定すると「開始されるまで」の待ち時間に上限を設ける（メインスレッドを回すホストが居ない
+// 環境で永久に待たないため）。開始後は完了まで待つ。
 fn main_call<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
     start_timeout: Option<Duration>,
@@ -462,6 +526,8 @@ fn receive_main_call<T>(
         .context("pasteboard main-thread operation stopped")?
 }
 
+// 【補足】paste.rs から使う取引ハンドル。中身は ID のみで、各操作は main_call 経由でメインスレッドの
+// NativeTransaction に委譲する。Drop 時に未復元なら復元を試みる（エラー経路でもクリップボードを元に戻すため）。
 pub(super) struct Transaction {
     id: u64,
     active: bool,
@@ -537,8 +603,12 @@ impl Drop for Transaction {
 
 #[cfg(test)]
 mod tests {
+    // 【補足】テスト: メインスレッド呼び出しのタイムアウト/キャンセル、Markdown 変換、スナップショットの完全性、
+    // 遅延提供者と資源遮断の Objective-C セレクタ、効果判定の順序、貼り付けキューの直列化を検証する。
     use super::*;
 
+    // 【補足】開始前にタイムアウトしたら保留中の処理が取り除かれ（キャプチャも解放され）、
+    // 後からメインキューのコールバックが走っても処理が実行されない（遅れた書き込みが起きない）ことを確認。
     #[test]
     fn main_call_timeout_cancels_pending_work_before_any_late_callback() {
         let executed = Arc::new(AtomicBool::new(false));
@@ -566,6 +636,7 @@ mod tests {
         assert!(!executed.load(Ordering::Acquire));
     }
 
+    // 【補足】既に開始済みの処理はタイムアウト値に関係なく完了まで待つこと（実行中の操作と後片付けが競合しない）を確認。
     #[test]
     fn main_call_timeout_waits_for_work_that_already_started() {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -593,6 +664,7 @@ mod tests {
         callback.join().unwrap();
     }
 
+    // 【補足】Markdown の強調・リスト・リンク・非 ASCII 文字が HTML に正しく変換されることを確認。
     #[test]
     fn markdown_preserves_semantic_rich_content() {
         let html = markdown_html("**粗体** 😀\n\n- one\n- [two](https://example.com)");
@@ -601,6 +673,8 @@ mod tests {
         assert!(html.contains("href=\"https://example.com\""));
     }
 
+    // 【補足】スナップショット → 復元用項目 → 再スナップショットの往復で、全項目・全型・バイナリデータが
+    // 欠けずに保たれる（利用者のクリップボードを完全に戻せる）ことを確認。
     #[test]
     fn detached_items_preserve_every_binary_type_and_item() {
         objc2::rc::autoreleasepool(|_| unsafe {
@@ -621,6 +695,8 @@ mod tests {
         });
     }
 
+    // 【補足】実際の Objective-C セレクタ経由で呼ぶと、持っていない型の要求では何もせず、
+    // 持っている型だけデータを渡して consumed を立てること（effect は立てない）を確認。
     #[test]
     fn provider_real_selector_supplies_only_requested_type() {
         objc2::rc::autoreleasepool(|_| unsafe {
@@ -641,6 +717,7 @@ mod tests {
         });
     }
 
+    // 【補足】データを取得できない型を含むクリップボードはスナップショットがエラーになる（不完全な復元を防ぐ）ことを確認。
     #[test]
     fn incomplete_snapshot_refuses_missing_type_bytes() {
         objc2::rc::autoreleasepool(|_| unsafe {
@@ -654,6 +731,7 @@ mod tests {
         });
     }
 
+    // 【補足】資源遮断デリゲートがリクエストを必ず null に置き換える（外部通信しない）ことを確認。
     #[test]
     fn resource_blocker_real_selector_rejects_requests() {
         objc2::rc::autoreleasepool(|_| unsafe {
@@ -665,6 +743,7 @@ mod tests {
         });
     }
 
+    // 【補足】効果フラグは「読まれた」かつ「書き込み済み」の後の通知でのみ立つことを確認。
     #[test]
     fn effect_notification_must_follow_write_and_supply() {
         let signals = Signals::default();
@@ -677,6 +756,8 @@ mod tests {
         assert!(signals.effect.load(Ordering::Acquire));
     }
 
+    // 【補足】キューが別アプリ宛ての貼り付けも直列化し、待機中のタスクを中断（abort）しても
+    // ロックが残らず次の取得ができることを確認。
     #[tokio::test]
     async fn paste_queue_serializes_different_apps_and_cancellation_releases_waiter() {
         let serial = queue();

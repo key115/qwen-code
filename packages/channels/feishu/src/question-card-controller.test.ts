@@ -5,6 +5,21 @@ import type {
 } from '@qwen-code/channel-base';
 import { FeishuQuestionCardController } from './question-card-controller.js';
 
+// 【補足】このファイルの役割: question-card-controller.ts の FeishuQuestionCardController のテスト。
+// このコントローラーは、エージェントからの選択式質問を Feishu（飛書 / Lark）のカードとして表示し、
+//   reserved（送信中）→ pending（回答待ち）→ claimed（ボタン押下を受理）→ terminal（終了）
+// という状態遷移を管理する。呼び出し元は FeishuAdapter.ts（present / claim / cancelRun / dispose）。
+// テストは 3 グループ:
+//   1. presentation: カード送信（present）の成否・同時実行制限・送信中に解決された場合
+//   2. callbacks: ボタン押下（claim → execute）の検証、なりすまし拒否、応答失敗時の後始末
+//   3. terminal cleanup: タイムアウト・run 取消・dispose・競合（race）時の終端カード表示
+// Feishu API は直接呼ばず、sendCard / patchCard / sendFallback をモック関数として注入して検証する。
+// UI 文言は中国語: 已过期 = 期限切れ、已取消 = 取消済み、已提交 = 提出済み、正在处理 = 処理中、
+// 该问题已过期或已处理 = この質問は期限切れか処理済み、请完整选择有效答案 = 有効な回答をすべて選択してください。
+
+// 【補足】外から resolve / reject できる Promise を作るヘルパー（Java の CompletableFuture に近い）。
+// 「カード送信がまだ終わっていない間に別のイベントが起きる」といった競合状態を、テストで順序を制御して再現するために使う。
+// `let resolve!:` の `!` は「後で必ず代入される」と TypeScript に伝える確定代入アサーション。
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   let reject!: (reason?: unknown) => void;
@@ -15,6 +30,11 @@ function deferred<T>() {
   return { promise, reject, resolve };
 }
 
+// 【補足】channel-base が渡すユーザー入力リクエストのコンテキスト（ChannelUserInputRequestContext）を模擬する。
+// - respond: 回答を channel-base（最終的にはエージェント）に返す関数。既定で成功（true）を返すモック
+// - onSettled: リクエストが別経路で解決（取消・外部回答など）されたときの通知を購読する関数
+// - settle(): テストから onSettled の購読者を呼び出し、「外部で解決された」状況を再現する
+// 既定値は session-1 / run-1 / owner-1 / チャット oc_1（グループ）、質問は単一選択 1 件。overrides で上書き可能。
 function createContext(
   requestId = 'request-1',
   overrides: Partial<ChannelUserInputRequestContext> = {},
@@ -58,6 +78,12 @@ function createContext(
   };
 }
 
+// 【補足】コントローラーと注入する依存（モック）をまとめて作るテスト用の組み立て関数（harness）。
+// - sendCard: カード送信。既定でメッセージ ID 'om_1' を返す
+// - patchCard: 既存カードの更新（終端表示への差し替え）。既定で成功
+// - sendFallback: カードが使えないときのテキスト送信
+// - onError: エラー報告
+// timeoutMs は回答期限（既定 270 秒）。
 function createHarness(timeoutMs = 270_000) {
   const sendCard = vi.fn().mockResolvedValue('om_1');
   const patchCard = vi.fn().mockResolvedValue(true);
@@ -73,9 +99,13 @@ function createHarness(timeoutMs = 270_000) {
   return { controller, onError, patchCard, sendCard, sendFallback };
 }
 
+// 【補足】カードの表示（present）に関するテスト群。
 describe('FeishuQuestionCardController presentation', () => {
   beforeEach(() => vi.useRealTimers());
 
+  // 【補足】カード送信中（sendCard が未完了）にリクエストが外部で解決された場合、送信完了後に
+  // そのカードを「已过期（期限切れ）」に差し替え、回答待ちに戻さないこと。以後のボタン押下は「処理済み」と応答する。
+  // 送信前にリクエストを予約（reserved）しておかないと、この競合で古いカードが操作可能なまま残ってしまう。
   it('reserves the request before delivery and does not reactivate it after settlement', async () => {
     const delivery = deferred<string>();
     const { controller, patchCard, sendCard } = createHarness();
@@ -103,6 +133,8 @@ describe('FeishuQuestionCardController presentation', () => {
     });
   });
 
+  // 【補足】onSettled() に購読を登録したその場で（同期的に）解決通知が来た場合、カードを送らず購読を解除すること。
+  // 解除し忘れるとリスナーが残り続ける（メモリリーク）。
   it('unsubscribes when settlement fires during listener registration', async () => {
     const unsubscribe = vi.fn();
     const { controller, patchCard, sendCard } = createHarness();
@@ -122,6 +154,7 @@ describe('FeishuQuestionCardController presentation', () => {
     expect(patchCard).not.toHaveBeenCalled();
   });
 
+  // 【補足】カード送信がメッセージ ID を返して初めて 'presented'（表示済み）を返すこと。
   it('returns presented only after native delivery provides a message id', async () => {
     const { controller, sendCard } = createHarness();
     const { context } = createContext();
@@ -135,6 +168,9 @@ describe('FeishuQuestionCardController presentation', () => {
     );
   });
 
+  // 【補足】カード送信に失敗したら、質問内容をテキストで送って（「互动问题卡片投递失败」= カード送信失敗）ユーザーに知らせ、
+  // リクエストを取消として応答する（エージェントが回答を永遠に待ち続けないように）。'handled' を返し、
+  // 同じスコープの予約が解放されて次の質問は普通に表示できることも確認する。
   it('falls back visibly and cancels when native delivery fails', async () => {
     const { controller, onError, sendCard, sendFallback } = createHarness();
     sendCard.mockRejectedValue(new Error('delivery failed'));
@@ -163,6 +199,7 @@ describe('FeishuQuestionCardController presentation', () => {
     ).resolves.toEqual({ kind: 'presented' });
   });
 
+  // 【補足】送信が成功扱いでもメッセージ ID が空なら、後でカードを更新できないため失敗と同じ扱いにする。
   it('falls back and cancels when delivery resolves without a message id', async () => {
     const { controller, sendCard, sendFallback } = createHarness();
     sendCard.mockResolvedValue('');
@@ -178,6 +215,7 @@ describe('FeishuQuestionCardController presentation', () => {
     expect(respond).toHaveBeenCalledWith({ outcome: { outcome: 'cancelled' } });
   });
 
+  // 【補足】送信中にリクエストが既に解決済みなら、その後送信が失敗しても代替テキスト送信や取消応答は行わない（二重の後始末を防ぐ）。
   it('keeps a synchronously settled request from falling back on delivery failure', async () => {
     const delivery = deferred<string>();
     const { controller, sendCard, sendFallback } = createHarness();
@@ -193,6 +231,8 @@ describe('FeishuQuestionCardController presentation', () => {
     expect(respond).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じスコープ（セッション × 質問の持ち主）では同時に 1 つの質問しか出せない。1 件目の送信中に来た 2 件目は
+  // 'unsupported' を返す（呼び出し側は別の表示方法に回す）。1 件目は送信完了後に通常どおり操作できる。
   it('rejects a second same-scope request while the first delivery is in flight', async () => {
     const delivery = deferred<string>();
     const { controller, sendCard } = createHarness();
@@ -213,6 +253,7 @@ describe('FeishuQuestionCardController presentation', () => {
     ).toMatchObject({ kind: 'handled', execute: expect.any(Function) });
   });
 
+  // 【補足】1 件目が回答待ちのまま残っている場合も同様に、同じスコープの 2 件目は 'unsupported'。
   it('returns unsupported for a second live request in the same session and owner scope', async () => {
     const { controller } = createHarness();
     const first = createContext();
@@ -226,6 +267,7 @@ describe('FeishuQuestionCardController presentation', () => {
     });
   });
 
+  // 【補足】同じセッション・同じグループチャットでも、質問の持ち主（owner）が異なればスコープは別なので、両方表示・操作できる。
   it('keeps concurrent owners in one shared session and chat independent', async () => {
     const { controller, sendCard } = createHarness();
     sendCard.mockResolvedValueOnce('om_one').mockResolvedValueOnce('om_two');
@@ -261,6 +303,7 @@ describe('FeishuQuestionCardController presentation', () => {
     ).toMatchObject({ kind: 'handled', execute: expect.any(Function) });
   });
 
+  // 【補足】表示後に 'cancelled' で解決されたら、カードを「已过期」ではなく「已取消」に更新すること（理由に応じた表示）。
   it('projects 已取消 when a delivered question settles as cancelled', async () => {
     const { controller, patchCard } = createHarness();
     const { context, settle } = createContext('request-settle-cancelled');
@@ -275,7 +318,14 @@ describe('FeishuQuestionCardController presentation', () => {
   });
 });
 
+// 【補足】ボタン押下時のコールバック処理のテスト群。claim() は 2 段階になっている:
+//   1. claim(): Feishu のコールバックに同期的に返す応答（トースト表示 + 差し替え後のカード）と execute 関数を返す
+//   2. execute(): その後で非同期に context.respond() を呼び、エージェントに回答を渡す
+// Feishu はコールバックに短時間で応答する必要があるため、時間のかかる処理を execute に分けている。
 describe('FeishuQuestionCardController callbacks', () => {
+  // 【補足】正しい持ち主の送信: claim 時点では「正在处理...（処理中）」カードとトーストを返すだけで respond はまだ呼ばない。
+  // claim 済みのリクエストへの 2 回目の操作は「処理済み」になる。execute で respond が呼ばれ（複数選択は「, 」区切り）、
+  // カードは「已提交」に更新される。その後スコープが解放され、次の質問を表示できる。
   it('claims a valid owner submit synchronously and responds only from execute', async () => {
     const { controller, patchCard, sendFallback } = createHarness();
     const { context, respond } = createContext('request-submit', {
@@ -351,6 +401,8 @@ describe('FeishuQuestionCardController callbacks', () => {
     ).resolves.toEqual({ kind: 'presented' });
   });
 
+  // 【補足】正しい持ち主の取消: claim 応答に「已取消」の終端カードを含めて返し、execute で取消を respond する。
+  // 終端カードはコールバック応答で既に届いているので、patchCard は呼ばない（失敗する設定にしてもフォールバック不要）。
   it('claims a valid owner cancellation and responds from execute', async () => {
     const { controller, patchCard, sendFallback } = createHarness();
     patchCard.mockResolvedValue(false);
@@ -378,6 +430,10 @@ describe('FeishuQuestionCardController callbacks', () => {
     expect(respond).toHaveBeenCalledWith({ outcome: { outcome: 'cancelled' } });
     // The terminal card already went out in the claim callback response: no
     // redundant PATCH, and no fallback even if patching would fail.
+    //
+    // 日本語
+    // 終端カードは claim のコールバック応答で既に送られている: 余計な PATCH（カード更新）はせず、
+    // パッチが失敗する設定でも代替テキストは送らない。
     expect(patchCard).not.toHaveBeenCalled();
     expect(sendFallback).not.toHaveBeenCalled();
     await expect(
@@ -385,6 +441,7 @@ describe('FeishuQuestionCardController callbacks', () => {
     ).resolves.toEqual({ kind: 'presented' });
   });
 
+  // 【補足】カード送信時点のチャット ID を記録して照合に使うこと。後から context.target.chatId が変わっても影響を受けない。
   it('correlates callbacks with the chat id captured at delivery time', async () => {
     const { controller } = createHarness();
     const { context } = createContext('request-captured-chat');
@@ -399,6 +456,7 @@ describe('FeishuQuestionCardController callbacks', () => {
     });
   });
 
+  // 【補足】カード更新に失敗して代替テキストを送る場合も、送信時に記録したチャット ID（oc_1）宛てに送ること。
   it('projects the terminal fallback to the chat id captured at delivery time', async () => {
     const { controller, patchCard, sendFallback } = createHarness();
     patchCard.mockResolvedValue(false);
@@ -420,6 +478,10 @@ describe('FeishuQuestionCardController callbacks', () => {
     );
   });
 
+  // 【補足】なりすまし・誤操作の拒否（fail closed = 判断できないときは安全側で拒否）。操作者が無い／持ち主以外、
+  // チャット ID やメッセージ ID が無い／異なるコールバックは「処理済み」とだけ応答し、リクエストを claim しない。
+  // グループチャットでは他のメンバーもボタンを押せるため、持ち主以外の回答でエージェントが動くのを防ぐ必要がある。
+  // 拒否後も、正しい持ち主の操作は受け付けられることを最後に確認する。
   it.each([
     ['missing operator', validCancel('request-1', { operatorId: undefined })],
     [
@@ -469,6 +531,7 @@ describe('FeishuQuestionCardController callbacks', () => {
     },
   );
 
+  // 【補足】フォームの値が不正（選択肢に無い値）なら警告トーストを返すだけで、回答待ちのまま保つ。後で正しく送信し直せる。
   it('keeps a malformed form pending for a later valid owner submission', async () => {
     const { controller, patchCard } = createHarness();
     const { context } = createContext();
@@ -489,6 +552,7 @@ describe('FeishuQuestionCardController callbacks', () => {
     });
   });
 
+  // 【補足】知らない requestId の質問カード操作でも 'handled' として期限切れのトーストを返す（他の処理に回さない）。
   it('returns an expiry acknowledgement for an unknown explicit Ask action', () => {
     const { controller } = createHarness();
 
@@ -498,6 +562,8 @@ describe('FeishuQuestionCardController callbacks', () => {
     });
   });
 
+  // 【補足】取消の respond が失敗（false を返す / 例外）しても、既に届けた「已取消」カードを「已过期」に書き換えたり
+  // 代替テキストを出したりしないこと。エラーは onError に報告し、リクエストは閉じたまま、スコープは解放する。
   it.each([
     ['returns false', vi.fn().mockResolvedValue(false)],
     ['throws', vi.fn().mockRejectedValue(new Error('response failed'))],
@@ -520,6 +586,10 @@ describe('FeishuQuestionCardController callbacks', () => {
       );
       // The cancel card was delivered by the callback response; a rejected
       // responder must not flip it to 已过期 or post a fallback beside it.
+      //
+      // 日本語
+      // 取消カードはコールバック応答で届けた。respond が拒否されても、それを「已过期」に変えたり、
+      // 横に代替テキストを投稿したりしてはならない。
       expect(patchCard).not.toHaveBeenCalled();
       expect(controller.claim(validCancel('request-failed'))).toEqual({
         kind: 'handled',
@@ -528,12 +598,15 @@ describe('FeishuQuestionCardController callbacks', () => {
         },
       });
       // The failed respond must still release the session+owner scope.
+      // respond が失敗しても、セッション × 持ち主のスコープは解放しなければならない（次の質問を出せるように）。
       await expect(
         controller.present(createContext('request-after-reject').context),
       ).resolves.toEqual({ kind: 'presented' });
     },
   );
 
+  // 【補足】送信の respond が受け付けられなかった（false / 例外）場合、カードを「已过期」で終了させること。
+  // 「已提交」と表示するとユーザーは回答が届いたと誤解するため。リクエストは閉じ、スコープは解放する。
   it.each([
     ['returns false', vi.fn().mockResolvedValue(false)],
     ['throws', vi.fn().mockRejectedValue(new Error('response failed'))],
@@ -559,6 +632,7 @@ describe('FeishuQuestionCardController callbacks', () => {
       expect(patchCard).toHaveBeenCalledOnce();
       expect(JSON.stringify(patchCard.mock.calls[0]?.[1])).toContain('已过期');
       // The request stays closed and the session+owner scope is released.
+      // リクエストは閉じたままで、セッション × 持ち主のスコープは解放される。
       expect(
         controller.claim(submit('request-submit-failed', { '0': 'Beijing' })),
       ).toEqual({
@@ -575,6 +649,7 @@ describe('FeishuQuestionCardController callbacks', () => {
     },
   );
 
+  // 【補足】上のケースでカード更新もできなかったら、「已过期」と質問内容をテキストで送る。
   it('falls back to text when an unaccepted submission cannot patch the card', async () => {
     const { controller, patchCard, sendFallback } = createHarness();
     patchCard.mockResolvedValue(false);
@@ -600,6 +675,8 @@ describe('FeishuQuestionCardController callbacks', () => {
     );
   });
 
+  // 【補足】回答が受け付けられた後にカード更新（「已提交」への差し替え）が失敗しても、リクエストを回答待ちに戻さないこと。
+  // 代わりに「已提交」と回答内容をテキストで送り、エラーを onError に報告する。
   it('does not reopen an accepted response when its terminal patch fails', async () => {
     const { controller, onError, patchCard, sendFallback } = createHarness();
     patchCard.mockResolvedValue(false);
@@ -638,6 +715,7 @@ describe('FeishuQuestionCardController callbacks', () => {
     });
   });
 
+  // 【補足】run の取消（cancelRun）による終端カード更新が例外で失敗した場合も、「已取消」をテキストで知らせる。
   it('falls back to text when the terminal patch rejects', async () => {
     const { controller, onError, patchCard, sendFallback } = createHarness();
     patchCard.mockRejectedValue(new Error('patch failed'));
@@ -658,6 +736,8 @@ describe('FeishuQuestionCardController callbacks', () => {
     expect(respond).not.toHaveBeenCalled();
   });
 
+  // 【補足】カード更新も代替テキスト送信も失敗した場合、両方を onError に報告し、Promise の拒否を外に漏らさない
+  // （unhandled rejection でプロセスが落ちたり警告が出たりしないように）。
   it('contains a rejected terminal fallback without leaking a rejection', async () => {
     const { controller, onError, patchCard, sendFallback } = createHarness();
     patchCard.mockResolvedValue(false);
@@ -678,6 +758,7 @@ describe('FeishuQuestionCardController callbacks', () => {
     );
   });
 
+  // 【補足】送信後のカード更新失敗時の代替テキストに、回答内容（Region: Beijing）が含まれること。
   it('includes submitted answers in the patch-failure fallback', async () => {
     const { controller, patchCard, sendFallback } = createHarness();
     patchCard.mockResolvedValue(false);
@@ -706,6 +787,7 @@ describe('FeishuQuestionCardController callbacks', () => {
     );
   });
 
+  // 【補足】取消の respond が false を返しても、エラー報告だけしてリクエストは閉じたまま、スコープは解放すること。
   it('reports a rejected responder without reopening the request', async () => {
     const { controller, onError } = createHarness();
     const respond = vi.fn().mockResolvedValue(false);
@@ -729,11 +811,14 @@ describe('FeishuQuestionCardController callbacks', () => {
       },
     });
     // The failed respond must still release the session+owner scope.
+    // respond が失敗しても、セッション × 持ち主のスコープは解放しなければならない（次の質問を出せるように）。
     await expect(
       controller.present(createContext('request-after-reject').context),
     ).resolves.toEqual({ kind: 'presented' });
   });
 
+  // 【補足】異なるセッション・持ち主・チャットの 3 件を同時に表示し、それぞれを claim できること。
+  // また、ある claim の execute が他のリクエストに影響しない（自分の respond だけを呼ぶ）ことを確認する。
   it('keeps concurrent sessions and owners independent', async () => {
     const { controller, sendCard } = createHarness();
     sendCard
@@ -795,6 +880,7 @@ describe('FeishuQuestionCardController callbacks', () => {
     });
 
     // Executing one claimed callback must settle only its own request.
+    // claim 済みコールバックを 1 つ実行しても、解決されるのはそのリクエストだけでなければならない。
     if (thirdClaimed.kind !== 'handled' || !thirdClaimed.execute) {
       throw new Error('Expected claimed callback execution');
     }
@@ -806,6 +892,7 @@ describe('FeishuQuestionCardController callbacks', () => {
     expect(second.respond).not.toHaveBeenCalled();
 
     // A sibling claim must still settle its own request afterwards.
+    // その後でも、兄弟の claim は自分のリクエストを解決できなければならない。
     if (firstClaimed.kind !== 'handled' || !firstClaimed.execute) {
       throw new Error('Expected claimed callback execution');
     }
@@ -817,9 +904,14 @@ describe('FeishuQuestionCardController callbacks', () => {
   });
 });
 
+// 【補足】終了処理（タイムアウト・run 取消・dispose）と、非同期処理が交錯する競合状態のテスト群。
+// 「どのカード表示が最終的に残るか」「respond が二重に呼ばれないか」「内部の Map にゴミが残らないか」を確認する。
 describe('FeishuQuestionCardController terminal cleanup', () => {
   beforeEach(() => vi.useRealTimers());
 
+  // 【補足】回答期限（270 秒）が来たら、まずカードを「已过期」に更新し（patch）、その後で取消を respond すること（順序も検証）。
+  // 内部の byRequest（requestId → レコード）と activeByScope（スコープ → 有効なリクエスト）が空になることも、
+  // private フィールドに型キャストでアクセスして確認する（メモリリークの防止）。
   it('expires locally before cancelling the original request', async () => {
     vi.useFakeTimers();
     const events: string[] = [];
@@ -857,6 +949,7 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     ).toBe(0);
   });
 
+  // 【補足】不正なフォーム送信で警告を返した後も、期限タイマーは止まらず、期限が来れば期限切れ処理されること。
   it('keeps the expiry timer alive after a malformed-form rejection', async () => {
     vi.useFakeTimers();
     try {
@@ -889,6 +982,8 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     }
   });
 
+  // 【補足】cancelRun('run-1') は run-1 に属するすべての質問を「已取消」にし、別の run（run-2）の質問は残すこと。
+  // 2 回呼んでもカード更新は 1 件につき 1 回だけ（冪等性 = idempotency）。
   it('cancels every live request for a run exactly once', async () => {
     const { controller, patchCard, sendCard } = createHarness();
     sendCard
@@ -971,6 +1066,7 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     });
   });
 
+  // 【補足】dispose()（チャネル切断時）は残っている質問のカードを期限切れにし、その後の解決通知やボタン操作は無視すること。
   it('disposes live records and ignores settlement or callbacks afterwards', async () => {
     const { controller, patchCard } = createHarness();
     const { context, settle, respond } = createContext('request-dispose');
@@ -990,6 +1086,7 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     });
   });
 
+  // 【補足】カード送信中に run が取消された場合、送信完了後に「已取消」へ更新し、操作可能に戻さないこと。
   it('patches a terminal card after late delivery without reactivating it', async () => {
     const delivery = deferred<string>();
     const { controller, patchCard, sendCard } = createHarness();
@@ -1017,6 +1114,7 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     });
   });
 
+  // 【補足】カード送信中に dispose された場合も同様に、送信完了後に「已过期」へ更新する。
   it('patches a terminal card when delivery lands across disposal', async () => {
     const delivery = deferred<string>();
     const { controller, patchCard, sendCard } = createHarness();
@@ -1046,6 +1144,7 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     });
   });
 
+  // 【補足】claim 後・execute 前に dispose されたら、execute しても respond しない。カードも再更新しない。
   it('ignores a claimed callback execution after disposal', async () => {
     const { controller, patchCard } = createHarness();
     const { context, respond } = createContext('request-claimed-dispose');
@@ -1062,9 +1161,13 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     expect(respond).not.toHaveBeenCalled();
     // The callback response already delivered the terminal cancel card; the
     // dispose-time expiry terminalization must not re-patch it.
+    //
+    // 日本語
+    // コールバック応答で既に終端の取消カードを届けている。dispose 時の期限切れによる終了処理で、それを再パッチしてはならない。
     expect(patchCard).not.toHaveBeenCalled();
   });
 
+  // 【補足】claim 後・execute 前にリクエストが外部で解決（run 取消）された場合も、execute では respond もカード更新もしない。
   it('terminalizes a claimed callback settled before execute starts', async () => {
     const { controller, patchCard } = createHarness();
     const { context, respond, settle } = createContext(
@@ -1083,9 +1186,15 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     expect(respond).not.toHaveBeenCalled();
     // The callback response already delivered the terminal card; settlement
     // and the late execute must not re-patch it.
+    //
+    // 日本語
+    // コールバック応答で既に終端カードを届けている。解決通知や遅れて来た execute で、それを再パッチしてはならない。
     expect(patchCard).not.toHaveBeenCalled();
   });
 
+  // 【補足】自分の respond によって channel-base がリクエストを解決すると、その解決通知（エコー）が onSettled 経由で
+  // 戻ってくる。これを「外部で解決された」と誤解して期限切れ表示にしないこと。respond 完了後に「已提交」になる。
+  // （responding フラグでエコーを吸収している）
   it('absorbs the settlement echo of an in-flight accepted response', async () => {
     const response = deferred<boolean>();
     const respond = vi.fn().mockReturnValue(response.promise);
@@ -1104,6 +1213,10 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
 
     // ChannelBase settles the request in the same turn that accepts the
     // controller's own response; the echo must not terminalize the record.
+    //
+    // 日本語
+    // ChannelBase は、コントローラー自身の応答を受け付けたのと同じターンでリクエストを解決する。
+    // そのエコー（跳ね返りの通知）でレコードを終了させてはならない。
     settle('resolved_outside_presenter');
     await Promise.resolve();
     await Promise.resolve();
@@ -1121,6 +1234,8 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     expect(JSON.stringify(patchCard.mock.calls[0]?.[1])).toContain('已提交');
   });
 
+  // 【補足】respond 実行中に run が取消され「已取消」更新が始まっても、respond が受け付けられたら最終表示は「已提交」にすること。
+  // カード更新は Promise チェーンで直列化されるので、「已取消」更新の完了を待ってから「已提交」更新が走る（順序が逆転しない）。
   it('lets an accepted in-flight submission override run cancellation', async () => {
     const response = deferred<boolean>();
     const cancelledPatch = deferred<boolean>();
@@ -1154,6 +1269,7 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     );
   });
 
+  // 【補足】逆に、run 取消のせいで respond が受け付けられなかった（false）場合は「已取消」表示をそのまま保つ。
   it('keeps the run-cancelled label when an in-flight response settles not-accepted', async () => {
     const response = deferred<boolean>();
     const respond = vi.fn().mockReturnValue(response.promise);
@@ -1175,6 +1291,10 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
 
     // Run cancellation also settles the pending permission, so the in-flight
     // response resolves not-accepted; the 已取消 card must hold.
+    //
+    // 日本語
+    // run の取消は保留中の権限リクエストも解決するので、実行中の応答は「受け付けられなかった」で終わる。
+    // 「已取消」カードはそのまま維持されなければならない。
     response.resolve(false);
     await executing;
 
@@ -1185,6 +1305,8 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
     );
   });
 
+  // 【補足】respond 実行中に dispose されたら、カードは「已过期」にし、respond が後で成功しても「已提交」に更新しない。
+  // dispose 後のコントローラーは新しい質問を 'unsupported' として受け付けない。
   it('cleans an in-flight record on dispose and ignores its late projection', async () => {
     const response = deferred<boolean>();
     const respond = vi.fn().mockReturnValue(response.promise);
@@ -1213,6 +1335,9 @@ describe('FeishuQuestionCardController terminal cleanup', () => {
   });
 });
 
+// 【補足】Feishu から届く「取消ボタン押下」のコールバックデータを作るヘルパー。既定は正しい持ち主（owner-1）・
+// チャット oc_1・カード om_1。options でキーを明示的に undefined にすると、そのフィールド自体を省く
+// （Object.hasOwn で「指定されていない」と「undefined を指定した」を区別している）。
 function validCancel(
   requestId = 'request-1',
   options: { operatorId?: string; chatId?: string; messageId?: string } = {},
@@ -1241,6 +1366,7 @@ function validCancel(
   };
 }
 
+// 【補足】「送信ボタン押下」のコールバックデータを作るヘルパー。form_value にフォームの入力値を入れる以外は validCancel と同じ。
 function submit(
   requestId: string,
   formValue: Record<string, unknown>,

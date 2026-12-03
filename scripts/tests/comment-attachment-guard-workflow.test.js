@@ -9,6 +9,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
+// 【補足】このファイルの役割: .github/workflows/comment-attachment-guard.yml を検証するテスト。
+// このワークフローは Issue/PR のコメントやレビューに、危険な拡張子（.exe, .zip など）の
+// ファイルへのリンクが貼られたら自動で削除（またはレビュー本文を折りたたみ = minimize）する
+// セキュリティ対策（マルウェア配布の踏み台にされるのを防ぐ）。
+// 検証方法は 2 種類:
+//   1. YAML の文字列に特定の記述（条件式・正規表現など）が含まれるかを確認する
+//   2. YAML 内の `script: |`（actions/github-script で実行される JS）を取り出して実際に実行し、
+//      github / context / core をモックに差し替えて、削除 API の呼び出し有無を確認する
+
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../..',
@@ -19,6 +28,8 @@ describe('comment attachment guard workflow', () => {
     path.join(repoRoot, '.github/workflows/comment-attachment-guard.yml'),
     'utf8',
   );
+  // 【補足】YAML から `script: |` 以降の、12 スペースでインデントされた行（= スクリプト本体）だけを
+  // 取り出し、インデントを外して JS ソース文字列にする。
   const script = workflow
     .split('\n')
     .slice(
@@ -27,9 +38,20 @@ describe('comment attachment guard workflow', () => {
     .filter((line) => line.startsWith('            ') || line.trim() === '')
     .map((line) => (line.startsWith('            ') ? line.slice(12) : ''))
     .join('\n');
+  // 【補足】AsyncFunction は async 関数のコンストラクタ（グローバルには公開されていないので
+  // async 関数のプロトタイプから取り出す）。new AsyncFunction(引数名..., 本体) で、文字列から
+  // `async (github, context, core) => { <script> }` 相当の関数を動的に作る。
+  // actions/github-script が script を実行するときと同じ引数名を与えている。
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const runScript = new AsyncFunction('github', 'context', 'core', script);
 
+  // 【補足】ガードスクリプトを 1 回実行するヘルパー。
+  // - body: コメント本文
+  // - options: イベント種別（issue_comment / pull_request_review_comment / pull_request_review）、
+  //   action（created/edited/submitted）、送信者、削除 API を失敗させるか等を切り替える
+  // github（REST/GraphQL クライアント）と core（ログ・失敗通知・ジョブサマリー）はモックで、
+  // 呼び出し内容を calls / failures / warnings / summaries 配列に記録して返す。
+  // GraphQL 呼び出しはレビュー本文の minimize（折りたたみ）に使われる。
   async function runGuard(body, options = {}) {
     const calls = [];
     const failures = [];
@@ -106,10 +128,24 @@ describe('comment attachment guard workflow', () => {
   // The hoisted `if:` is an OPTIMISATION, not the control — the script keeps
   // its own checks. So the only unsafe direction is skipping a scan that
   // should have run, and every ambiguity must resolve toward running.
+  //
+  // 日本語
+  // 以前は信頼判定がスクリプトの「中」でしか行われず、ジョブが「やることは無い」と判断できる前に
+  // ランナーがキューに積まれ、割り当てられ、起動されていた。このリポジトリの直近 200 件のコメントで
+  // 計測すると、信頼済みの関係（association）184 件 + ボット 9 件 = 実行の 96.5% が
+  // "Trusted author; skipping" と出力するためだけに存在し、それぞれが混雑したホステッドランナー上で
+  // 最大 629 秒待っていた。
+  //
+  // ジョブ先頭へ引き上げた `if:` はあくまで最適化であって制御の本体ではない — スクリプトは
+  // 自前のチェックを維持している。したがって唯一危険な方向は「本来実行すべきスキャンを飛ばすこと」
+  // であり、曖昧な場合はすべて「実行する」側に倒さなければならない。
   describe('job-level gate', () => {
     const startIdx = workflow.indexOf('  remove-suspicious-attachments:');
     // Search from the job start: a file-global indexOf would silently change
     // the slice's meaning if a job were ever added above this one.
+    // ジョブの開始位置から検索する: ファイル全体での indexOf だと、将来このジョブより上に別ジョブが
+    // 追加された場合、切り出す範囲の意味がエラー無しに変わってしまう。
+    // 【補足】gate はジョブ定義の先頭から `runs-on:` までの部分（= `if:` 条件を含む範囲）。
     const gate = workflow.slice(
       startIdx,
       workflow.indexOf('runs-on:', startIdx),
@@ -122,16 +158,23 @@ describe('comment attachment guard workflow', () => {
       expect(gate).toContain('["OWNER","MEMBER","COLLABORATOR"]');
       // Both payload shapes: reviews carry the association on `review`,
       // comments on `comment`. Missing one silently un-gates that event.
+      // 両方のペイロード形式を扱う: レビューは関係情報を `review` に、コメントは `comment` に持つ。
+      // 片方が欠けると、そのイベントはエラー無しにゲートが効かなくなる。
       expect(gate).toContain('github.event.comment.author_association');
       expect(gate).toContain('github.event.review.author_association');
       // The script must KEEP its own copy — defence in depth, and the two
       // are allowed to disagree only in the safe direction.
+      // スクリプト側も自前の判定を「維持」しなければならない — 多層防御（defence in depth）であり、
+      // 2 つの判定が食い違ってよいのは安全側（スキャンする側）の場合だけ。
       expect(script).toContain('trustedAssociations');
       expect(script).toContain("sender?.type === 'Bot'");
     });
 
     // Replicates GitHub expression semantics: `a || b` yields the first
     // truthy value, a missing path is '', and contains(list, '') is false.
+    // GitHub Actions の式の意味論を再現する: `a || b` は最初の truthy な値を返し、存在しない
+    // パスは ''、contains(list, '') は false になる。
+    // 【補足】runs() が `if:` 条件の JS 版。true ならジョブ実行（スキャンする）、false ならスキップ。
     it('resolves every payload shape, ambiguity toward running', () => {
       const TRUSTED = ['OWNER', 'MEMBER', 'COLLABORATOR'];
       const runs = (ev) =>
@@ -143,6 +186,7 @@ describe('comment attachment guard workflow', () => {
         );
       const user = { type: 'User' };
       // Trusted -> skipped, which is the whole saving.
+      // 信頼済み → スキップ。これが節約のすべて。
       for (const a of TRUSTED) {
         expect(runs({ sender: user, comment: { author_association: a } })).toBe(
           false,
@@ -159,6 +203,8 @@ describe('comment attachment guard workflow', () => {
       ).toBe(false);
       // Everyone else -> scanned. CONTRIBUTOR is deliberately NOT trusted:
       // a merged PR does not make someone's links safe.
+      // それ以外 → スキャンする。CONTRIBUTOR は意図的に信頼しない: PR がマージされたことがあっても、
+      // その人の貼るリンクが安全だとは言えないため。
       for (const a of ['CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', 'NONE', '']) {
         expect(runs({ sender: user, comment: { author_association: a } })).toBe(
           true,
@@ -166,6 +212,7 @@ describe('comment attachment guard workflow', () => {
       }
       // Fail-safe: an unrecognised or empty payload runs the scan rather
       // than skipping it.
+      // フェイルセーフ: 認識できない、あるいは空のペイロードではスキップせずスキャンを実行する。
       expect(runs({ sender: user })).toBe(true);
       expect(runs({})).toBe(true);
     });
@@ -175,6 +222,12 @@ describe('comment attachment guard workflow', () => {
   // PATCHes its own comments constantly, so repeated edits of one comment
   // stacked. The scan reads the CURRENT body, so a queued earlier scan is
   // already stale and cancelling it loses nothing.
+  // コメントイベントごとに個別のジョブが起動していた（`edited` も含む）— しかもボットは自分の
+  // コメントを頻繁に PATCH（更新）するので、1 つのコメントの連続編集でジョブが積み重なっていた。
+  // スキャンは「現在の」本文を読むので、キューで待っている以前のスキャンは既に古く、
+  // キャンセルしても何も失わない。
+  // 【補足】GitHub Actions の concurrency グループ（同じキーのジョブは同時に 1 つ）と
+  // cancel-in-progress（新しい実行が来たら古い実行を取り消す）の設定を確認している。
   it('collapses repeated scans of one comment', () => {
     const concurrency = workflow.slice(
       workflow.indexOf('concurrency:'),
@@ -183,13 +236,27 @@ describe('comment attachment guard workflow', () => {
     expect(concurrency).toContain('cancel-in-progress: true');
     // Keyed per comment, not globally — a global group would serialise every
     // scan in the repo behind one runner.
+    // キーはコメント単位であり全体共通ではない — 全体共通のグループだと、リポジトリ内の全スキャンが
+    // 1 つのランナーの後ろに直列に並んでしまう。
     expect(concurrency).toContain('github.event.comment.id');
     expect(concurrency).toContain('github.event.review.id');
     // ...and an unexpected payload gets its own group rather than joining a
     // shared empty-key group where unrelated scans cancel each other.
+    // ……さらに想定外のペイロードは、空キーの共有グループに入って無関係なスキャン同士が
+    // キャンセルし合うのではなく、run_id による専用のグループを得る。
     expect(concurrency).toContain('github.run_id');
   });
 
+  // 【補足】以下の it 群は YAML 文字列内の実装断片を固定する検査。各機能の意図:
+  //   - 拡張子の直後が英数字なら別単語とみなす（例: .execution は .exe ではない）
+  //   - Markdown リンクは表示テキストではなく URL 側を調べる
+  //   - PR レビュー本文（pull_request_review の submitted）も監視する
+  //   - 国別 TLD（.sh, .so 等）のホスト名ではなく URL のパス部分で判定する
+  //   - 他人が編集したコメントは対象外（メンテナーが整形した場合などに誤削除しない）
+  //   - コードブロック/インラインコードは引用とみなしてスキャンしない
+  //   - 壊れた URL でも例外で止まらない、パーセントエンコードや全角文字（NFKC 正規化）、
+  //     ゼロ幅文字による拡張子の偽装を見破る、プロトコル相対 URL（//host/...）も検出する
+  //   - 削除やサマリー書き込みが失敗しても診断情報を残し、どの処理を行ったか記録する
   it('stops risky extensions only on alphanumeric continuation', () => {
     expect(workflow).toContain('(?![a-zA-Z0-9])');
   });
@@ -270,6 +337,8 @@ describe('comment attachment guard workflow', () => {
     expect(workflow).toContain(".addHeading('Suspicious attachment detected')");
   });
 
+  // 【補足】回避テクニックを使った危険なリンク一覧。いずれも issue コメント削除 API が
+  // コメント ID 123 で 1 回呼ばれることを確認する（= 検出できている）。
   it.each([
     ['path subsegment', 'https://evil.com/malware.exe/readme.txt'],
     ['trailing slash', 'https://evil.com/malware.exe/'],
@@ -293,6 +362,7 @@ describe('comment attachment guard workflow', () => {
     expect(calls).toEqual([['issue', 123]]);
   });
 
+  // 【補足】誤検出してはいけない無害なリンク・引用の一覧。削除 API が呼ばれないことを確認する。
   it.each([
     ['alphanumeric continuation', 'https://example.com/run.execution'],
     ['common .sh repository path', 'https://github.com/nvm-sh/nvm.sh/issues/1'],
@@ -305,6 +375,7 @@ describe('comment attachment guard workflow', () => {
     expect(calls).toEqual([]);
   });
 
+  // 【補足】PR のレビューコメント（コード行への指摘）は issue コメントとは別の削除 API を使う。
   it('uses the review-comment delete API for PR review comments', async () => {
     const { calls } = await runGuard('https://evil.com/malware.exe', {
       eventName: 'pull_request_review_comment',
@@ -313,6 +384,8 @@ describe('comment attachment guard workflow', () => {
     expect(calls).toEqual([['review', 123]]);
   });
 
+  // 【補足】レビュー本文自体は削除できないので、GraphQL で minimize（折りたたみ）し、
+  // サマリーにもその旨を記録する。
   it('minimizes risky PR review summaries', async () => {
     const { calls, summaries } = await runGuard('www.evil.com/malware.exe', {
       action: 'submitted',
@@ -324,6 +397,7 @@ describe('comment attachment guard workflow', () => {
     expect(JSON.stringify(summaries)).toContain('minimized');
   });
 
+  // 【補足】編集者（sender）とコメント作成者が違う edited イベントは処理しない。
   it('skips edited comments when the editor is not the author', async () => {
     const { calls } = await runGuard('https://evil.com/malware.exe', {
       action: 'edited',
@@ -333,6 +407,8 @@ describe('comment attachment guard workflow', () => {
     expect(calls).toEqual([]);
   });
 
+  // 【補足】削除が 404（既に消えている）で失敗した場合: 警告とサマリーは残すが、
+  // ジョブは失敗扱いにしない（目的は達成済みのため）。
   it('keeps the audit summary when deleting fails', async () => {
     const { calls, failures, summaries, warnings } = await runGuard(
       'https://evil.com/malware.exe',
@@ -351,6 +427,8 @@ describe('comment attachment guard workflow', () => {
     expect(failures).toEqual([]);
   });
 
+  // 【補足】削除が 500 など想定外のエラーで失敗した場合: サマリーを書いた後でジョブを失敗させ、
+  // 危険なコメントが残っていることに気付けるようにする。
   it('fails the job after summary when deleting fails unexpectedly', async () => {
     const { calls, failures, summaries, warnings } = await runGuard(
       'https://evil.com/malware.exe',

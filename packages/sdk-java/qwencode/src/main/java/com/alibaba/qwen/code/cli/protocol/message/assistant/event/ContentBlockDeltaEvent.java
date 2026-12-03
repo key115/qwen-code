@@ -11,6 +11,17 @@ import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.TextAssistantCon
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ThinkingAssistantContent;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ToolUseAssistantContent;
 
+// 【補足】このファイルの役割:
+// Qwen Code CLI が `--include-partial-messages` 相当のストリーミング出力で送ってくる
+// `{"type":"stream_event","event":{"type":"content_block_delta", ...}}` の event 部分を表す Java クラス。
+// LLM の応答はトークン単位で少しずつ届くため、「何番目のコンテンツブロック（index）に、
+// どんな差分（delta）が追加されたか」を 1 イベントずつ受け取る。
+// - JSON → Java の変換は fastjson2 が行い、@JSONType の typeKey/typeName で
+//   "type" フィールドの値からサブクラス（text_delta / thinking_delta / input_json_delta）を自動選択する。
+// - 親クラス StreamEvent の @JSONType(seeAlso=...) にこのクラスが登録されている。
+// - 主な利用側: session/event/consumers/SessionEventSimpleConsumers.java の
+//   部分メッセージ処理（instanceof ContentBlockDeltaEvent で判定し、delta の種類ごとに振り分ける）。
+
 /**
  * Represents a content block delta event during streaming.
  *
@@ -103,6 +114,8 @@ public class ContentBlockDeltaEvent extends StreamEvent {
      *
      * コンテンツの型
      */
+    // 【補足】seeAlso に列挙したサブクラスだけが、JSON の "type" 値を見て復元される。
+    // 新しい delta 種別を追加する場合はここにも登録しないと、fastjson2 が正しいクラスを選べない。
     @JSONType(typeKey = "type", typeName = "ContentBlockDelta",
             seeAlso = {ContentBlockDeltaText.class, ContentBlockDeltaThinking.class, ContentBlockDeltaInputJson.class})
     public abstract static class ContentBlockDelta<C> implements AssistantContent<C> {
@@ -227,6 +240,7 @@ public class ContentBlockDeltaEvent extends StreamEvent {
          *
          * 日本語
          * 思考内容。
+         * 【補足】モデルが最終回答の前に出力する推論（thinking / reasoning）テキストの断片。
          */
         private String thinking;
 
@@ -314,6 +328,9 @@ public class ContentBlockDeltaEvent extends StreamEvent {
             return getInput();
         }
 
+        // 【補足】partialJson は「ツール引数 JSON の途中までの断片」であることが多く、
+        // 単独では JSON として完結していない場合がある。その場合 JSON.parseObject は例外を投げるため、
+        // 呼び出し側は断片を連結して完結した後に解釈するか、失敗を許容する必要がある。【推測】
         @Override
         public Map<String, Object> getInput() {
             return JSON.parseObject(partialJson, new TypeReference<Map<String, Object>>() {});

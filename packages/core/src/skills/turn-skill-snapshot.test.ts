@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: skills/turn-skill-snapshot.ts の結合寄りの単体テスト。
+// 「ターン単位のスキルスナップショット」は、プロンプト 1 回（1 ターン）の開始時にスキルのディレクトリ一式を
+// 一時ディレクトリへ読み取り専用でコピーし、そのターン中の Skill ツール実行・スクリプト実行・権限判定を
+// コピー側に固定する仕組み。ターン途中でディスク上のスキルが更新されても、モデルに見せた内容と実際に
+// 実行される内容がずれないようにする（呼び出し元: packages/cli/src/acp-integration/acpAgent.ts 等）。
+// テストは実ファイルを一時ディレクトリに作り、本物の SkillManager / SkillTool を使って以下を検証する:
+// 1. 古いターンと新しいターンが同時に走っても、それぞれ自分のリビジョンの本文・スクリプトを使う
+// 2. スナップショットに無いスキル（bundled）や優先順位の扱い
+// 3. digest（内容ハッシュ）の不一致・シンボリックリンク脱出・frontmatter 変更の検出と、失敗時の後片付け
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -25,9 +34,13 @@ import {
 } from './turn-skill-snapshot.js';
 import type { SkillConfig } from './types.js';
 
+// 【補足】promisify はコールバック形式の execFile を Promise を返す関数に変換する。
+// スナップショット内の script.cjs を実際に node で実行し、どのリビジョンが動いたかを確かめるのに使う。
 const runFile = promisify(execFile);
 
 describe('turn skill snapshot', () => {
+  // 【補足】source: テストごとの一時ルート / skillDirectory: 「本物」のスキル置き場 /
+  // snapshots: スナップショットのコピー先 / leases: 作ったスナップショットの貸出（afterEach で dispose して削除）。
   let source: string;
   let skillDirectory: string;
   let snapshots: string;
@@ -46,6 +59,8 @@ describe('turn skill snapshot', () => {
     await fs.rm(source, { recursive: true, force: true });
   });
 
+  // 【補足】スキルの新しいリビジョンをディスクに「公開」するヘルパー。SKILL.md（本文 text）と、
+  // 標準出力に script を書くだけの companion スクリプト script.cjs を書き、対応する拡張機能スキルの設定を返す。
   async function publish(text: string, script = text): Promise<SkillConfig> {
     const filePath = path.join(skillDirectory, 'SKILL.md');
     await fs.writeFile(
@@ -67,6 +82,8 @@ describe('turn skill snapshot', () => {
     };
   }
 
+  // 【補足】スキル 1 つのスナップショットを作るヘルパー。expectedDigest を渡すと、コピー結果のハッシュが
+  // それと一致しない場合に失敗する（「前のターンと同じリビジョンで続けたい」ケースの再現）。
   async function capture(skill: SkillConfig, expectedDigest?: string) {
     const lease = await prepareTurnSkillSnapshot([skill], {
       baseDirectory: snapshots,
@@ -77,6 +94,8 @@ describe('turn skill snapshot', () => {
   }
 
   it('captures Agent Plugins v1 skills with their original discovery semantics', async () => {
+    // 【補足】Agent Plugins v1 形式のスキルは、通常の SKILL.md 解析とは別のパーサー（parseAgentPluginSkill）で
+    // 発見される。スナップショット作成時の再解析でも同じ解釈（allowed-tools を採用しない等）になることを確認する。
     const filePath = path.join(skillDirectory, 'SKILL.md');
     const contents =
       '---\nname: skill\ndescription: Plugin Skill\nallowed-tools: Read Bash\n---\nOriginal instructions\n';
@@ -93,6 +112,10 @@ describe('turn skill snapshot', () => {
     expect(snapshot.skills[0]?.allowedTools).toBeUndefined();
   });
 
+  // 【補足】本物の SkillManager と SkillTool を、必要最小限の Config スタブで組み立てるヘルパー。
+  // listSkills / getCachedSkills / loadSkill をスパイで差し替え、「発見済みスキル」を discovered 変数で切り替えられる
+  // ようにしている。戻り値の replace() で新リビジョンへ差し替え、disable() でスキルを無効化（権限変更の再現）できる。
+  // `as unknown as Config` は、Config の全メソッドを実装しない偽オブジェクトを型チェックに通すための二段キャスト。
   function setupTool(initial: SkillConfig, bundled?: SkillConfig) {
     let discovered = initial;
     let enabled = true;
@@ -138,6 +161,14 @@ describe('turn skill snapshot', () => {
   }
 
   it('keeps a pending invocation on its original body and script while another turn runs a new revision', async () => {
+    // 【補足】中核のシナリオ。手順:
+    // 1. v1 を公開してスナップショット old を作り、old のターン内で Skill ツール呼び出しを build する。
+    //    approval（手動で resolve する Promise）を await させ、ユーザー承認待ちで止まっている状態を再現する。
+    // 2. その間に v2 を公開し、新しいターン current で実行 → 本文も script.cjs も v2 になること、
+    //    同じターンでの 2 回目は 'already loaded' になることを確認する。
+    // 3. approve() で古い呼び出しを再開 → 本文・スクリプトは v1 のまま（スナップショットのコピーを指す）であること。
+    // 4. current と同じ digest を期待して次のターンを作ると成功し、v2 で動くこと。ターン外では元の v2 設定に戻ること。
+    // `let approve!: () => void` の `!` は「後で必ず代入される」ことをコンパイラに伝える確定代入アサーション。
     const v1 = await publish('body 1', 'script 1');
     const old = await capture(v1);
     const { tool, manager, config, replace } = setupTool(v1);
@@ -201,6 +232,8 @@ describe('turn skill snapshot', () => {
   });
 
   it('preserves unpinned bundled skills and the selected override priority', async () => {
+    // 【補足】同名の拡張機能スキルと組み込み（bundled）スキルがある場合、スナップショットに含めた拡張機能版が優先される。
+    // 一方、空のスナップショットのターンでは、固定（pin）されていない bundled スキルがそのまま使えること。
     const extension = await publish('override body');
     const bundled: SkillConfig = {
       ...extension,
@@ -230,6 +263,8 @@ describe('turn skill snapshot', () => {
   });
 
   it('reloads a Skill from its live directory after a pinned prompt', async () => {
+    // 【補足】スナップショット付きのターンが終わり lease を dispose した後は、元の（live）ディレクトリから読み直すこと。
+    // 固定ターン中に読み込んだ記録が残っていても、live 側の初回呼び出しは本文を返し、2 回目で 'already loaded' になる。
     const skill = await publish('body 1');
     const snapshot = await capture(skill);
     const { tool } = setupTool(skill);
@@ -251,6 +286,8 @@ describe('turn skill snapshot', () => {
   });
 
   it('activates an unshadowed path-conditional bundled Skill in a pinned turn', async () => {
+    // 【補足】paths（対象ファイルのグロブ）付きの bundled スキルは、該当ファイルに触れたときに有効化される。
+    // スナップショット固定中のターンでも、この条件付き有効化（matchAndActivateByPath）が機能することを確認する。
     const skill = await publish('body 1');
     const bundled: SkillConfig = {
       ...skill,
@@ -271,6 +308,9 @@ describe('turn skill snapshot', () => {
   });
 
   it('aliases only companion paths that still have their staged destination', async () => {
+    // 【補足】getTurnSkillSourcePath はスナップショット内のパスを元のスキルディレクトリのパスへ対応付ける（権限判定等で使う）。
+    // realpath の結果が別の場所を指すようになった（コピー先が差し替えられた）場合は対応付けを返さないこと。
+    // realpathNearestExisting をスパイで差し替えて、その状況を作っている。
     const skill = await publish('body 1');
     const snapshot = await capture(skill);
     const staged = path.join(
@@ -293,6 +333,7 @@ describe('turn skill snapshot', () => {
   });
 
   it('rejects a digest if an empty companion directory was removed', async () => {
+    // 【補足】空ディレクトリの削除のような小さな変化もハッシュに反映され、期待 digest と食い違えば失敗すること。
     const skill = await publish('body 1');
     const companion = path.join(skillDirectory, 'assets');
     await fs.mkdir(companion);
@@ -304,6 +345,8 @@ describe('turn skill snapshot', () => {
   });
 
   it('checks the original resource identity against current authorization after building a tool call', async () => {
+    // 【補足】ツール呼び出しを build した後でスキルが無効化された場合、実行時点の権限で再判定し、本文を返さないこと
+    // （build 時の判定結果を使い回すと、無効化したスキルが実行されてしまう）。
     const skill = await publish('body 1');
     const pinned = await capture(skill);
     const { tool, disable } = setupTool(skill);
@@ -318,6 +361,8 @@ describe('turn skill snapshot', () => {
   });
 
   it('rejects an unchanged body when its frontmatter changes after discovery', async () => {
+    // 【補足】本文が同じでも frontmatter（disable-model-invocation 等）が発見時から変わっていれば失敗させる。
+    // 失敗時に途中まで作ったスナップショットが残らない（snapshots が空）ことも確認する。
     const discovered = await publish('unchanged body');
     await fs.writeFile(
       discovered.filePath,
@@ -330,6 +375,7 @@ describe('turn skill snapshot', () => {
   });
 
   it('rejects attempted links outside the skill and removes partial staging', async () => {
+    // 【補足】スキル内からスキル外のファイルへのシンボリックリンクはコピーせず拒否する（機密ファイル持ち出しの防止）。
     const skill = await publish('body 1');
     const outside = path.join(source, 'private.txt');
     await fs.writeFile(outside, 'outside');
@@ -339,6 +385,8 @@ describe('turn skill snapshot', () => {
   });
 
   it('rejects a changed companion script even when discovery and body are unchanged', async () => {
+    // 【補足】SKILL.md が同じでも companion スクリプトが変われば digest が変わる。失敗しても、以前のスナップショット
+    // （previous.id）は残り、新しい途中コピーだけが削除されることを確認する。
     const skill = await publish('unchanged body', 'script 1');
     const previous = await capture(skill);
     const newer = await publish('unchanged body', 'script 2');

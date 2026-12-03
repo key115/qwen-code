@@ -34,7 +34,18 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ManagedAgentService が Session の表示用ビュー（Web Shell 向け getWebShellSession /
+// listWebShellSessions、公開 API 向け getPublicSession / listPublicSessions）に載せる capabilities
+// （＝この Session で今どの操作が可能か: ターン送信・承認モード変更・終了・削除・端末・クライアントファイルなど）の
+// 算出ロジックを検証する。UI はこのフラグを見てボタンを出し分けるので、
+// 「実際には拒否される操作を可能と表示しない」「1 件の不正データで一覧全体を壊さない」ことが重要。
+// 依存はすべて Mockito の mock で、各テストが必要な対応状況（Harness・Workspace・権限）を when(...) で組み立てる。
 class ManagedAgentSessionCapabilitiesTest {
+    // 【補足】(child, owner) の 4 通りで、単体取得と一覧取得の両方のビューを検証する。
+    //   - child: 子エージェントの Session（親 Session から起動されたもの）か。子は直接ターンを送れず、さらに子を作れない
+    //   - owner: 閲覧者が承認（approval）の所有者か。終了・削除・承認モード変更・プランモードには所有者権限が必要
+    // 期待値は「子であることの制限」と「所有者であることの条件」の AND で決まる（例: 承認モード変更は !child && owner）。
+    // 作業ディレクトリ変更（cwdChange）は FILES プロファイルでは常に不可。
     @ParameterizedTest
     @CsvSource({"false,true", "false,false", "true,true", "true,false"})
     void publicChildRestrictionsComposeWithLifecycleOwnership(boolean child, boolean owner) {
@@ -85,6 +96,8 @@ class ManagedAgentSessionCapabilitiesTest {
         });
     }
 
+    // 【補足】外部ファイル（EXTERNAL_FILES）プロファイルの Session で、登録情報の読み取りが例外（503）になっても、
+    // 一覧は 2 件とも返り、その Session ではモデル変更・承認モード変更を「不可」と表示するだけで済むことを確認する。
     @Test
     void anUnprovableExternalRegistrationDoesNotFailTheWholeSessionPage() {
         var store = mock(AgentStateStore.class);
@@ -133,6 +146,9 @@ class ManagedAgentSessionCapabilitiesTest {
         assertThat(page.getFirst().capabilities().approvalModeChange()).isFalse();
     }
 
+    // 【補足】CLOSING 中（終了処理が未完了）の Session を単体取得すると、実行中のライフサイクル操作（op-close）と
+    // 復旧情報（SessionRecovery: オペレーター対応が必要など）がビューに含まれ、ターン送信は不可になる。
+    // SessionRecoveryService は StaticListableBeanFactory（Spring の簡易 Bean コンテナ）経由で ObjectProvider として渡している。
     @Test
     void recoveryProjectionKeepsAnUnsettledLifecycleOperationOnSingleSessionReads() {
         var store = mock(AgentStateStore.class);
@@ -158,6 +174,9 @@ class ManagedAgentSessionCapabilitiesTest {
         assertThat(view.capabilities().workspaceTurns()).isFalse();
     }
 
+    // 【補足】同じページに承認選択対応の Session（qwen-code）と非対応の Session（custom-agent）が混在する場合、
+    // 一覧で一括計算しても非対応側に承認モード変更・プランモードを付与しないことを確認する。
+    // 一括処理で「どれか 1 件が対応していれば全件 true」のような取り違えが起きていないかを見るテスト。
     @Test
     void mixedPageDoesNotGrantApprovalSelectionToAnUnsupportedProfile() {
         var store = mock(AgentStateStore.class);
@@ -211,6 +230,11 @@ class ManagedAgentSessionCapabilitiesTest {
         "hosted-workspace-files/1,ACTIVE,false,true,true", "hosted-workspace-files/1,ACTIVE,true,false,true",
         "hosted-workspace-files/1,ACTIVE,true,true,false"
     })
+    // 【補足】終了（sessionClose）・削除（sessionDelete）の可否が、全体の対応状況（globalSupport）ではなく
+    // その Session のバインディングの対応状況（bindingSupport）と Harness の対応状況で決まることを、
+    // 公開ビュー・Web Shell ビューの両方で確認する。期待値:
+    //   - close  = bindingSupport && harnessSupport
+    //   - delete = 既に CLOSED（終了済み）であるか、または close 可能であること
     void publicAndWebShellViewsUseBindingCloseSupport(String profile, String status,
             boolean globalSupport, boolean bindingSupport, boolean harnessSupport) {
         var store = mock(AgentStateStore.class);
@@ -256,6 +280,9 @@ class ManagedAgentSessionCapabilitiesTest {
         });
     }
 
+    // 【補足】Web 端末（terminal）機能の表示条件は、①設定でのオプトイン（isWebTerminal）、②OPERATOR 権限、
+    // ③SHELL プロファイル、④その配置に接続可能（WorkspaceRuntimeResolver.terminalCapable）のすべて。
+    // ④が false なら false、①が無効なら「機能自体を出さない」ことを示す null になる（false と null を区別している）。
     @Test
     void terminalCapabilityComposesOptInGrantShellAndPlacement() {
         var store = mock(AgentStateStore.class);
@@ -339,6 +366,10 @@ class ManagedAgentSessionCapabilitiesTest {
         // ならず、セッション固有の検査を削るとテストが失敗する。
         "true,true,ACTIVE,true,false,false"
     })
+    // 【補足】クライアントファイル（clientFiles）機能の表示条件を CSV の各行で検証する。各列の意味:
+    // (enabled=デプロイ設定のフラグ, harnessSupports=Harness 全体の対応, status, hasWorkspace,
+    //  expected=期待値, sessionAwareSupports=Session 単位での Harness 対応)。
+    // まず configureClientFiles() を呼ぶ前は常に false、設定後は全条件を満たすときだけ true になることを確認する。
     void clientFilesCapabilityRequiresTheDeploymentFlagHarnessSupportAndAnActiveSession(boolean enabled,
             boolean harnessSupports, String status, boolean hasWorkspace, boolean expected,
             boolean sessionAwareSupports) {

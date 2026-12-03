@@ -8,8 +8,22 @@
 import { MEMORY_INDEX_FILENAME } from '../../memory/structured-memory-store.js';
 import type { MemoryScope } from '../../memory/structured-memory-store.js';
 
+// 【補足】このファイルの役割: Dream（記憶整理）用のフォークされたサブエージェントに渡す
+// 指示プロンプト（LLM への依頼文）を組み立てる。
+// 呼び出し元: ./autoDreamService.ts の runDreamForRoot()。
+// プロンプトは「方針（Operating Budget）→ Phase 1 現状把握 → Phase 2 最近の情報収集 →
+// Phase 3 統合 → Phase 4 索引（MEMORY.md）の整理」という手順で LLM に作業させる構成。
+// 文字列本体は実行時の値（LLM に送られる）なので、ここでは一切変更せずコメントのみで説明する。
+
+// 【補足】索引ファイル（MEMORY.md）の行数上限。プロンプト中で「この行数以内に収めよ」と指示する。
+// 索引はシステムプロンプトに読み込まれるため、肥大化するとコンテキストウィンドウを圧迫する【推測】。
 const MAX_ENTRYPOINT_LINES = 200;
 
+// 【補足】整理用プロンプトを生成する。
+// - memoryRoot: 記憶ファイルを置くディレクトリ（書き込み先）
+// - memoryScope: 'user'（全プロジェクト共通）か 'project'（このプロジェクトのみ）。スコープ別の注意書きが変わる
+// - transcriptDir: 過去セッションの記録（JSONL）があるディレクトリ。Grep で絞り込み検索させる
+// - extra: 呼び出し側が付け足す追加情報（ツール制約や対象セッション ID 一覧）。空なら節自体を出さない
 export function buildConsolidationPrompt(
   memoryRoot: string,
   memoryScope: MemoryScope,

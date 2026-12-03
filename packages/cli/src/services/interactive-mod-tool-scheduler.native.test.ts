@@ -19,13 +19,25 @@ import {
   type InteractiveToolCall,
   type InteractiveCompletedToolCall,
 } from './interactive-mod-tool-scheduler.js';
+// 【補足】このファイルの役割: InteractiveModToolScheduler（./interactive-mod-tool-scheduler.ts）を、偽物ではなく
+// 本物の CoreToolScheduler・ToolRegistry・承認フローと組み合わせて動かす統合寄りのテスト（.native.test.ts）。
+// 隣の interactive-mod-tool-scheduler.test.ts は CoreToolScheduler をモックして順序制御を細かく見るのに対し、
+// こちらは「承認（approval）」「引数検証」「Code Mode のネストしたツール呼び出し」という、本物の
+// スケジューラが持つ振る舞いが Mod 経由でも壊れないことを確かめる。
+// モックするのは Mod セッションの取得（getInteractiveModSession）だけで、Mod のミドルウェアはテスト内で定義する。
 const mocks = vi.hoisted(() => ({ session: vi.fn() }));
 vi.mock('./interactive-mod-session.js', () => ({
   getInteractiveModSession: mocks.session,
 }));
 afterEach(() => vi.restoreAllMocks());
 
+// 【補足】makeFakeConfig は core のテスト用ユーティリティで、最小限の本物の Config を作る。
+// ApprovalMode.DEFAULT は「危険なツールは毎回ユーザーに承認を求める」通常モード。
 describe('interactive Mod adapter with the real native scheduler', () => {
+  // 【補足】Mod が next() を 2 回呼ぶと、実試行ごとに新しく承認を求めること（1 回目の承認を 2 回目に流用しない）。
+  // さらに、1 回目の承認ダイアログの onConfirm を後から（「プロジェクトで常に許可」で）呼んでも、
+  // それは古い試行のものなので無視され、2 回目の実行は始まらないことを確認する。
+  // これが無いと、Mod が 1 回の承認で任意回数ツールを実行できてしまう（権限のすり抜け）。
   it('requires a fresh approval for every next and rejects an earlier attempt callback', async () => {
     const config = makeFakeConfig({
       approvalMode: ApprovalMode.DEFAULT,
@@ -53,6 +65,7 @@ describe('interactive Mod adapter with the real native scheduler', () => {
         execute,
       }),
     );
+    // 【補足】同じ入力で next() を 2 回呼び、1 回目の結果を返す Mod のミドルウェア。
     const middleware: ModToolCall = async (input, next, signal) => {
       const first = await next(
         input,
@@ -91,6 +104,8 @@ describe('interactive Mod adapter with the real native scheduler', () => {
       },
       controller.signal,
     );
+    // 【補足】最新の表示一覧から「承認待ち」の呼び出しを探す。承認ダイアログの確定は
+    // confirmationDetails.onConfirm(結果) を呼ぶことで、UI でユーザーがボタンを押したのと同じになる。
     const waiting = () =>
       current.find((call) => call.status === 'awaiting_approval');
     try {
@@ -126,6 +141,13 @@ describe('interactive Mod adapter with the real native scheduler', () => {
   });
 
   it.each([false, true])(
+    // 【補足】必須引数 required が無い不正な呼び出しを 3 回行ったときの検証エラーの扱いを、Mods あり/なしで比較する。
+    // - どちらもツールは実行されず、毎回 status: 'error'、executionStatus: 'not_started' になる
+    // - Mods なし: 本物のスケジューラは同じ不正呼び出しの繰り返しを検出し、3 回目に「RETRY LOOP DETECTED」という
+    //   診断をエラーに含める（モデルが同じ間違いを繰り返すのを止めるため）
+    // - Mods あり: 3 回の実試行は 1 つの論理呼び出しの中の試行なので、その診断は付かない
+    //   （実試行ごとに使い捨てのスケジューラを使うため、繰り返し検出の範囲外）
+    // Mods ありの場合は観察コールバック（onNativeAttempt）で、なしの場合は完了通知で 3 件を集める。
     'rejects each invalid attempt with the documented validation diagnostic scope (Mods=%s)',
     async (mods) => {
       const config = makeFakeConfig({
@@ -224,6 +246,12 @@ describe('interactive Mod adapter with the real native scheduler', () => {
   );
 
   it.each([false, true])(
+    // 【補足】Code Mode（codeModeOnly）では、モデルは exec ツールで JavaScript を実行し、その中から
+    // `tools.approval_probe({})` のように他のツールを呼ぶ（ネストした呼び出し）。
+    // ネストしたツールが承認を必要とするとき、外側の exec が 'executing' のまま、内側の承認待ちも
+    // 同じ表示一覧に出ること（ユーザーが承認できること）を Mods あり/なしの両方で確認する。
+    // 承認後は内側のツールが 1 回実行され、モデルへの完了通知は外側の 'outer' 1 件だけ（成功）になる。
+    // 本物の exec（JavaScript 実行環境）を起動するため、タイムアウトを長め（30 秒 / 40 秒）にしている。
     'keeps nested Code Mode approval visible (Mods=%s)',
     async (mods) => {
       const config = makeFakeConfig({

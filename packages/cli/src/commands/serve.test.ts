@@ -21,6 +21,19 @@ import {
   validateManagedWebFlags,
 } from './serve.js';
 
+// 【補足】このファイルの役割: packages/cli/src/commands/serve.ts（`qwen serve` = HTTP デーモンの yargs コマンド定義）
+// の単体テスト。実際のデーモン起動（../serve/run-qwen-serve.ts の runQwenServe）や Managed Web ゲートウェイ、
+// ブラウザー起動、QR コード表示、LAN インターフェース列挙はモックにし、主に次を検証する:
+// 1. 'serve command args' … オプションの解析結果（既定値・型・必須値・不正値の拒否・モード間の排他）
+// 2. 'serve rate limit env parsing' … ハンドラーが環境変数とフラグを検証し、runQwenServe に正しいオプションを渡すこと
+//    （レート制限、ジャーナル上限、Local Control のペアリング、外部ツールガード、Broker 認証情報など）
+// 3. 'maybeOpenWebShellBrowser' 以降 … 起動後にブラウザーを開く／URL を表示する処理など
+// 通常の起動は packages/cli/src/serve/fast-path.ts の高速経路が先に処理するが、ここでは yargs 経路を対象にしている。
+//
+// 【補足】vi.hoisted() で作るモック群（vi.mock() のファクトリより先に評価されるようにするため）。
+// - mockApplyOpenWithAuth … --open-with-auth 用。トークン未指定なら 'generated-token' を補う本物の振る舞いを模す
+//   （`??=` は「左辺が null/undefined のときだけ代入」する演算子）
+// - mockQr … ターミナルに QR コードを描く qrcode-terminal の代用品。コールバックに 'QR' を返すだけ
 const mockOpenBrowserSecurely = vi.hoisted(() => vi.fn());
 const mockShouldLaunchBrowser = vi.hoisted(() => vi.fn(() => true));
 const mockRunQwenServe = vi.hoisted(() => vi.fn());
@@ -40,6 +53,8 @@ const mockQr = vi.hoisted(() => ({
   ),
   setErrorLevel: vi.fn(),
 }));
+// 【補足】core は本物を読み込み（importOriginal）、ブラウザー関連の 2 関数だけ差し替える部分モック。
+// テスト中に本当にブラウザーが開くのを防ぐ。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -56,6 +71,10 @@ vi.mock('../serve/run-qwen-serve.js', () => ({
 vi.mock('../serve/managed-web-serve.js', () => ({
   runManagedWebServe: mockRunManagedWebServe,
 }));
+// 【補足】LAN インターフェースの列挙（Local Control のペアリング URL に使うアドレス候補）をモックにし、
+// 実行マシンのネットワーク構成に結果が左右されないようにする。
+// listLanCandidates は自動選択の候補（プライベートアドレス）、listExplicitCandidates は --local-control-address で
+// 明示指定できる候補全体。
 const mockListLanCandidates = vi.hoisted(() =>
   vi.fn((): Array<{ interfaceName: string; address: string }> => []),
 );
@@ -77,13 +96,19 @@ vi.mock('../serve/open-with-auth.js', () => ({
   applyOpenWithAuth: mockApplyOpenWithAuth,
 }));
 
+// 【補足】serve コマンドの builder を適用した yargs パーサーを作る。exitProcess(false) と fail(false) で、
+// 解析エラー時にプロセスを終了させず例外として投げさせる（toThrow で検証できるようにする）。
+// locale('en') はエラーメッセージを英語に固定し、実行環境の言語設定に左右されないようにする。
 function buildParser(): Argv {
   return (serveCommand.builder as (argv: Argv) => Argv)(
     yargs([]).exitProcess(false).fail(false).locale('en'),
   );
 }
 
+// 【補足】オプション解析だけを検証するグループ。ハンドラーは基本的に実行しない（一部を除く）。
 describe('serve command args', () => {
+  // 【補足】--conversations-dir（会話記録の保存先）は末尾の空白も含め指定されたパスをそのまま保持し、
+  // 未指定なら undefined、値なしならエラーになること。
   it('accepts a Conversations root without changing the supplied path', () => {
     const root = '/persistent/Qwen Conversations ';
     expect(
@@ -97,6 +122,7 @@ describe('serve command args', () => {
     );
   });
 
+  // 【補足】--conversations-dir を 2 回指定するとどちらを使うか曖昧なので、ハンドラーを呼ぶ前に拒否する。
   it.each([
     ['--conversations-dir', '/srv/a', '--conversations-dir', '/srv/b'],
     ['--conversations-dir=/srv/a', '--conversations-dir=/srv/b'],
@@ -117,6 +143,8 @@ describe('serve command args', () => {
     },
   );
 
+  // 【補足】--managed-web-config（設定ファイルに基づく Managed WebShell ゲートウェイ）モードの解析と、
+  // そのモードでは使えない通常デーモン用フラグ（--workspace や --open など）を validateManagedWebFlags() が拒否すること。
   it('parses and isolates the Managed Web gateway deployment options', () => {
     const parsed = buildParser().parseSync(
       '--managed-web-config /etc/qwen-web/gateway.json --hostname 0.0.0.0 --port 4171 --allow-origin https://managed.example',
@@ -150,6 +178,8 @@ describe('serve command args', () => {
     }
   });
 
+  // 【補足】--managed-web-config 指定時はゲートウェイ（runManagedWebServe）だけを起動し、通常のデーモン（runQwenServe）は
+  // 起動しないこと。finished は永遠に解決しない Promise にしてハンドラーを待機状態のままにし、void で結果を待たずに進める。
   it('dispatches the gateway without starting the ordinary daemon', async () => {
     mockRunManagedWebServe.mockResolvedValueOnce({
       url: 'http://0.0.0.0:4171',
@@ -173,6 +203,7 @@ describe('serve command args', () => {
     expect(mockRunQwenServe).not.toHaveBeenCalled();
   });
 
+  // 【補足】'-' で始まる数字だけのトークンは yargs が負の数や別フラグと誤解しやすいが、--token の値として扱われること。
   it('keeps a dash-leading numeric gateway token as an option value', () => {
     const token = '-1234567890123456789012345678901234567890';
     const args = ['--managed-web-config=x', '--token', token];
@@ -180,6 +211,8 @@ describe('serve command args', () => {
     expect(() => validateManagedWebFlags(args)).not.toThrow();
   });
 
+  // 【補足】--managed（ループバック上の隔離モード）では、通常デーモン用のフラグを validateManagedLocalFlags() が拒否する。
+  // 黙って無視すると、利用者は指定した設定（トークン、認証の無効化など）が効いていると誤解するため。
   it('refuses flags whose ordinary-daemon behavior is unavailable in Managed mode', () => {
     expect(() =>
       validateManagedLocalFlags(['--managed', '--port=0', '--no-open']),
@@ -238,6 +271,9 @@ describe('serve command args', () => {
     expect(help).not.toContain('ReservedBroker');
   });
 
+  // 【補足】ここから個々のオプションの既定値と型の確認が続く。数値オプションの「未指定なら undefined」は、
+  // ハンドラー側で「フラグ > 環境変数 > 既定値」の優先順を判定するのに必要（yargs の既定値を入れると区別できない）。
+  // --open-with-auth はブラウザーを認証トークン付き URL で開くオプション。
   it('defaults authenticated open to disabled', () => {
     const parsed = buildParser().parseSync('');
     expect(parsed['open-with-auth']).toBe(false);
@@ -287,6 +323,8 @@ describe('serve command args', () => {
     expect(parsed['permission-response-timeout-ms']).toBe(60000);
   });
 
+  // 【補足】--event-ring-max-bytes はイベントのリングバッファ（古いものから上書きする固定長バッファ）の上限バイト数。
+  // 既定値は acp-bridge の DEFAULT_RING_MAX_BYTES、1 から MAX_RING_MAX_BYTES までを受け付ける。
   it('defaults and parses --event-ring-max-bytes', () => {
     expect(buildParser().parseSync('')['event-ring-max-bytes']).toBe(
       DEFAULT_RING_MAX_BYTES,
@@ -303,6 +341,7 @@ describe('serve command args', () => {
     );
   });
 
+  // 【補足】0・負数・小数・NaN・無限大・安全な整数の範囲外・上限超過はすべて拒否する。
   it.each([
     0,
     -1,
@@ -357,6 +396,7 @@ describe('serve command args', () => {
     expect(parsed['session-restore-timeout-ms']).toBeUndefined();
   });
 
+  // 【補足】外部ツールガード: ツール実行前に外部の HTTP エンドポイントへ可否を問い合わせる仕組み。既定は off。
   it('defaults external tool guarding to off', () => {
     const parsed = buildParser().parseSync('');
     expect(parsed['external-tool-guard-mode']).toBe('off');
@@ -380,6 +420,7 @@ describe('serve command args', () => {
     expect(parsed['experimentalLsp']).toBe(true);
   });
 
+  // 【補足】getOptions() は実行時には存在するが型定義に無いので、交差型（Argv & {...}）で型を補ってから呼ぶ。
   it('registers --experimental-lsp as an explicit serve option', () => {
     const options = (
       buildParser() as Argv & {
@@ -453,6 +494,10 @@ describe('serve command args', () => {
     ).toBe(1048576);
   });
 
+  // 【補足】--local-control（同じ LAN 内の端末からペアリングして Web Shell を使う機能）の解析と制約:
+  // - --token / --allow-origin などデーモン本体の認証設定はそのまま保持される（Local Control が奪わない）
+  // - Web Shell 必須（--no-web と併用不可）、--hostname は 127.0.0.1 のみ
+  // - --local-control-address は --local-control と一緒でなければ使えない
   it('parses --local-control without taking over daemon credentials', () => {
     expect(buildParser().parseSync('')['local-control']).toBe(false);
     expect(buildParser().parseSync('--token fixed')['token']).toBe('fixed');
@@ -494,6 +539,7 @@ describe('serve command args', () => {
     expect(parsed['channel']).toEqual(['telegram', 'feishu']);
   });
 
+  // 【補足】--workspace は繰り返し指定できる配列オプション。1 つでも配列になり、値なしの指定は拒否される。
   it('parses a single --workspace value as a single-element array', () => {
     const parsed = buildParser().parseSync('--workspace /tmp/primary');
 
@@ -508,6 +554,7 @@ describe('serve command args', () => {
     expect(parsed['workspace']).toEqual(['/tmp/primary', '/tmp/secondary']);
   });
 
+  // 【補足】--memory-project-scope はメモリ（記憶）のプロジェクト単位を決める選択肢オプション（workspace / git-root）。
   it('parses --memory-project-scope and rejects unsupported values', () => {
     expect(
       buildParser().parseSync('--memory-project-scope workspace')[
@@ -536,6 +583,7 @@ describe('serve command args', () => {
     }
   });
 
+  // 【補足】サブコマンドとして登録した（`qwen serve ...` の形の）場合でも、ハンドラーに配列のまま届くことを確認する。
   it('preserves repeatable --workspace values in command mode', () => {
     let captured: unknown;
     yargs([])
@@ -554,9 +602,13 @@ describe('serve command args', () => {
   });
 });
 
+// 【補足】ハンドラーを実際に実行し、runQwenServe（モック）に渡るオプションを検証するグループ。
+// 名前はレート制限だが、ジャーナル上限・Local Control・チャネル・外部ツールガード・Broker 認証なども扱う。
 describe('serve rate limit env parsing', () => {
   const originalEnv = process.env;
 
+  // 【補足】process.env をテストごとにコピーへ差し替え、afterEach で元のオブジェクトに戻す。
+  // QWEN_CODE_SUPPRESS_YOLO_WARNING は無関係な警告出力を抑えるため。
   beforeEach(() => {
     vi.clearAllMocks();
     process.env = { ...originalEnv, QWEN_CODE_SUPPRESS_YOLO_WARNING: '1' };
@@ -567,6 +619,8 @@ describe('serve rate limit env parsing', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】ハンドラーを最後まで await する版。検証エラーで process.exit が呼ばれるケース用
+  // （exit をモックで例外にしておけば、ハンドラーの Promise が reject される）。
   async function invokeServeHandler() {
     const handler = serveCommand.handler;
     if (!handler) throw new Error('serve handler missing');
@@ -574,6 +628,8 @@ describe('serve rate limit env parsing', () => {
     await handler(argv as Parameters<typeof handler>[0]);
   }
 
+  // 【補足】ハンドラーを起動だけして（void で待たない）、runQwenServe が呼ばれるまで待つ版。
+  // 正常起動したハンドラーは終了シグナルまで戻らない（blockForever）ため、await すると永遠に終わらない。
   async function startServeHandler() {
     const handler = serveCommand.handler;
     if (!handler) throw new Error('serve handler missing');
@@ -599,6 +655,8 @@ describe('serve rate limit env parsing', () => {
     });
   }
 
+  // 【補足】レート制限の環境変数は 10 進の整数のみ受け付ける。Number() なら 16 進や指数表記も数値になってしまうが、
+  // 設定ミスを見逃さないよう明示的に拒否し、デーモンを起動せずに終了コード 1 で終わること。
   it.each([
     ['QWEN_SERVE_RATE_LIMIT_PROMPT', '0x10'],
     ['QWEN_SERVE_RATE_LIMIT_MUTATION', '1e3'],
@@ -616,6 +674,8 @@ describe('serve rate limit env parsing', () => {
     expect(mockRunQwenServe).not.toHaveBeenCalled();
   });
 
+  // 【補足】10 進の値（前後の空白は許容）は数値に変換され、--rate-limit と合わせて runQwenServe に渡ること。
+  // 第 2 引数の updateRestartArgv は、自己更新後の再起動で同じ引数を使うための元のコマンドライン。
   it('passes decimal env values to runQwenServe', async () => {
     process.env['QWEN_SERVE_RATE_LIMIT_PROMPT'] = '11';
     process.env['QWEN_SERVE_RATE_LIMIT_MUTATION'] = ' 31 ';
@@ -640,6 +700,8 @@ describe('serve rate limit env parsing', () => {
     );
   });
 
+  // 【補足】以下の it.each 群は、各フラグが runQwenServe のオプション名（キャメルケース）へ正しく対応付けられるかの確認。
+  // 指定しなければ undefined（= デーモン側の既定値に任せる）になるものと、既定値を CLI 側で入れるものがある。
   it.each([
     ['--experimental-paired-engines --no-web', true],
     ['--no-web', undefined],
@@ -695,6 +757,9 @@ describe('serve rate limit env parsing', () => {
     },
   );
 
+  // 【補足】--open-with-auth の処理（トークンの生成）は、デーモン起動より前に行われなければならない。
+  // 起動後にトークンを決めると、デーモンは別のトークン（または無し）で動いてしまい、ブラウザーの URL と一致しない。
+  // runQwenServe のモックで起動時点の options.token を記録して確認する。
   it('applies authenticated open before the yargs path starts the daemon', async () => {
     let tokenAtBoot: string | undefined;
     mockRunQwenServe.mockImplementationOnce(
@@ -719,6 +784,8 @@ describe('serve rate limit env parsing', () => {
     expect(tokenAtBoot).toBe('generated-token');
   });
 
+  // 【補足】ブラウザーを起動できない環境（SSH 先などのヘッドレス）では、トークン付き URL（#token=...）を stderr に表示し、
+  // 利用者が手動で開けるようにする。ブラウザー起動は試みない。
   it('prints the authenticated manual URL on the yargs headless path', async () => {
     mockShouldLaunchBrowser.mockReturnValue(false);
     const stderrWrites: string[] = [];
@@ -742,6 +809,8 @@ describe('serve rate limit env parsing', () => {
     expect(mockOpenBrowserSecurely).not.toHaveBeenCalled();
   });
 
+  // 【補足】ジャーナル（イベント記録）の上限を指定していない起動では、オプションにキー自体を含めない。
+  // キーがあるだけで「固定指定あり」と見なされ、自動拡張が無効になってしまうため。
   it('omits the journal caps for an unpinned boot so adaptive growth stays enabled', async () => {
     mockRunQwenServe.mockResolvedValueOnce({
       url: 'http://127.0.0.1:4170/',
@@ -755,6 +824,7 @@ describe('serve rate limit env parsing', () => {
     expect(options).not.toHaveProperty('maxJournalBytes');
   });
 
+  // 【補足】--conversations-dir を指定すると、環境変数 QWEN_CONVERSATIONS_DIR より優先して runQwenServe に渡る。
   it('forwards the explicit Conversations root to runQwenServe', async () => {
     process.env['QWEN_CONVERSATIONS_DIR'] = '/environment/conversations';
     mockRunQwenServe.mockResolvedValueOnce({
@@ -829,6 +899,11 @@ describe('serve rate limit env parsing', () => {
     );
   });
 
+  // 【補足】--local-control の一連の流れ:
+  // 1. デーモンを 127.0.0.1 で起動（トークンは CLI で勝手に作らない）
+  // 2. runtimeReady を待ってから getLocalControl().enable() でペアリングを有効化
+  // 3. 返されたペアリング URL を QR コード（誤り訂正レベル Q）と文字で表示し、スリープ抑止・暗号化の状態も伝える
+  // 4. --open ならローカルのブラウザーはトークン無しの通常 URL で開く
   it('delegates Local Control to the daemon service and prints its pairing URL', async () => {
     const stdoutWrites: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
@@ -879,6 +954,8 @@ describe('serve rate limit env parsing', () => {
     );
   });
 
+  // 【補足】--open-with-auth で生成されたデーモン本体のトークン（generated-token）と、他の端末向けの
+  // ペアリング用トークンは別物。QR コードにはペアリング URL だけを出し、本体トークンを他端末に漏らさないことを確認する。
   it('keeps Local Control pairing separate from the temporary primary token', async () => {
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     const enable = vi.fn().mockResolvedValue({
@@ -915,6 +992,7 @@ describe('serve rate limit env parsing', () => {
     );
   });
 
+  // 【補足】--local-control を付けても、利用者が指定した --token や --allow-origin は上書きされずに runQwenServe へ渡る。
   it('forwards --token and --allow-origin through to runQwenServe with --local-control', async () => {
     mockRunQwenServe.mockResolvedValueOnce({
       url: 'https://127.0.0.1/',
@@ -950,6 +1028,9 @@ describe('serve rate limit env parsing', () => {
     );
   });
 
+  // 【補足】ペアリング情報の表示（QR 生成）が失敗したら、起動済みのデーモンを close() してから終了コード 1 で終わる。
+  // デーモンを残したまま終わると、誰にも案内されないポートが開きっぱなしになるため。
+  // close() 自体も失敗するよう設定し、元の原因（QR failed）だけを表示して二次的なエラーで上書きしないことも確認する。
   it('closes the daemon when pairing output fails', async () => {
     const close = vi.fn().mockRejectedValue(new Error('close failed'));
     const stderrWrites: string[] = [];
@@ -990,6 +1071,8 @@ describe('serve rate limit env parsing', () => {
     expect(stderrWrites.join('')).not.toContain('close failed');
   });
 
+  // 【補足】Local Control は Web Shell が前提。デーモンが Web Shell を提供できなかった（webShellMounted: false）場合は
+  // ペアリングを始めず（QR を出さず）、デーモンを閉じてエラー終了する。
   it('closes Local Control when the authenticated Web Shell is unavailable', async () => {
     const close = vi.fn().mockResolvedValue(undefined);
     mockRunQwenServe.mockResolvedValueOnce({
@@ -1012,6 +1095,8 @@ describe('serve rate limit env parsing', () => {
     expect(mockQr.generate).not.toHaveBeenCalled();
   });
 
+  // 【補足】--local-control-address で公開アドレス帯（203.0.113.x）など自動選択の対象外のアドレスを指定した場合、
+  // enable() に allowExplicitAddress: true を付けて「運用者が明示的に許可した」ことを伝える。
   it('marks --local-control-address as the operator explicit opt-in (#14136)', async () => {
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     const enable = vi.fn().mockResolvedValue({
@@ -1043,6 +1128,8 @@ describe('serve rate limit env parsing', () => {
     });
   });
 
+  // 【補足】ここから 4 件は Local Control のアドレス選択に失敗したときのエラー案内。
+  // いずれもデーモンを close() してから終了コード 1 で終わる。
   it('points a no-LAN-interface failure at --local-control-address (#14136)', async () => {
     const stderrWrites: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
@@ -1197,6 +1284,7 @@ describe('serve rate limit env parsing', () => {
     mockListExplicitCandidates.mockReturnValue([]);
   });
 
+  // 【補足】指定可能なアドレスが 1 つも無い場合は、空の一覧を出しても役に立たないので「現在のアドレス」の案内自体を省く。
   it('omits the enumeration when the host has no exposable address at all (#14136)', async () => {
     const stderrWrites: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
@@ -1245,6 +1333,8 @@ describe('serve rate limit env parsing', () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  // 【補足】--channel（Telegram や Feishu などの外部チャット連携）の重複指定は 1 つにまとめ、
+  // { mode: 'names', names: [...] } という選択オブジェクトに変換して渡す。
   it('passes normalized named channels to runQwenServe', async () => {
     mockRunQwenServe.mockResolvedValueOnce({
       url: 'http://127.0.0.1:4170/',
@@ -1309,6 +1399,9 @@ describe('serve rate limit env parsing', () => {
     );
   });
 
+  // 【補足】外部ツールガードを required にすると、エンドポイント・タイムアウトと、環境変数から読んだトークンを
+  // まとめて渡す。トークンは読み取り直後に process.env から削除され、デーモンが起動する子プロセス
+  // （process.env を引き継ぐ）に漏れないことを確認する。
   it('passes required guard config and keeps its token daemon-local', async () => {
     process.env['QWEN_CODE_EXTERNAL_TOOL_GUARD_TOKEN'] = 'guard-secret';
     mockRunQwenServe.mockResolvedValueOnce({
@@ -1336,6 +1429,8 @@ describe('serve rate limit env parsing', () => {
     expect(process.env['QWEN_CODE_EXTERNAL_TOOL_GUARD_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】モードが off（既定）ならエンドポイントやトークンがあってもガード設定は渡さない。ただしトークンの環境変数は
+  // 同様に削除する（使わない認証情報でも子プロセスへ漏らさない）。
   it('does not pass a provider when mode is off even if config exists', async () => {
     process.env['QWEN_CODE_EXTERNAL_TOOL_GUARD_TOKEN'] = 'guard-secret';
     mockRunQwenServe.mockResolvedValueOnce({
@@ -1372,6 +1467,7 @@ describe('serve rate limit env parsing', () => {
     );
   });
 
+  // 【補足】--child-heap-mode / --memory-pressure-mode は子プロセスのメモリ使用量の監視方法。既定は observe（観測のみ）。
   it.each(['off', 'admit', 'enforce'])(
     'passes --child-heap-mode %s to runQwenServe',
     async (mode) => {
@@ -1426,6 +1522,7 @@ describe('serve rate limit env parsing', () => {
     ).toThrow(/Invalid values/);
   });
 
+  // 【補足】--channel all は「設定済みの全チャネル」を意味する特別な値で、具体的なチャネル名と混ぜると拒否する。
   it('passes --channel all as an all-channel selection', async () => {
     mockRunQwenServe.mockResolvedValueOnce({
       url: 'http://127.0.0.1:4170/',
@@ -1459,6 +1556,10 @@ describe('serve rate limit env parsing', () => {
     expect(mockRunQwenServe).not.toHaveBeenCalled();
   });
 
+  // 【補足】Hosted Runtime Broker（--profile hosted-harness で使う外部の仲介サービス）の URL とトークンを
+  // 環境変数から受け取る場合: 値を runQwenServe に渡し、起動前に環境変数から削除する。
+  // runQwenServe のモック内で起動時点の環境変数を記録し、既に消えていることを確認する。
+  // 環境変数で渡した場合は「コマンドラインに見える」警告は出さない。
   it('takes the Broker pair from the environment and removes it', async () => {
     process.env['QWEN_MANAGED_RUNTIME_BROKER_URL'] = 'http://127.0.0.1:4182';
     process.env['QWEN_MANAGED_RUNTIME_BROKER_TOKEN'] = 'env-broker-secret';
@@ -1493,6 +1594,8 @@ describe('serve rate limit env parsing', () => {
     );
   });
 
+  // 【補足】フラグと環境変数の両方がある場合はフラグを優先する。ただしトークンをフラグで渡すと
+  // `ps` などのプロセス一覧から誰でも見えてしまうので、環境変数を使うよう警告する（警告文にトークン自体は含めない）。
   it('prefers the Broker options and warns about the token on the command line', async () => {
     process.env['QWEN_MANAGED_RUNTIME_BROKER_URL'] = 'http://127.0.0.1:4182';
     process.env['QWEN_MANAGED_RUNTIME_BROKER_TOKEN'] = 'env-broker-secret';
@@ -1527,6 +1630,9 @@ describe('serve rate limit env parsing', () => {
   });
 });
 
+// 【補足】maybeOpenWebShellBrowser(): デーモン起動後に Web Shell をブラウザーで開くか、開けなければ URL を表示する関数。
+// serve.ts のハンドラーと packages/cli/src/serve/fast-path.ts の両方から使われる。
+// 第 2 引数は --open の有無。開くのは「--open 指定あり・Web Shell が有効・ブラウザーを起動できる環境」のときだけ。
 describe('maybeOpenWebShellBrowser', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1536,6 +1642,7 @@ describe('maybeOpenWebShellBrowser', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】openBrowserSecurely に最初に渡された URL を取り出すヘルパー。
   const firstOpenedUrl = () =>
     String(mockOpenBrowserSecurely.mock.calls[0]?.[0]);
 
@@ -1564,6 +1671,8 @@ describe('maybeOpenWebShellBrowser', () => {
     expect(mockOpenBrowserSecurely).not.toHaveBeenCalled();
   });
 
+  // 【補足】第 3 引数 true は「起動できないときは手動用 URL を表示する」（--open-with-auth 時に使う）。
+  // ブラウザーを起動できない環境では、トークン付き URL を stderr に表示する。
   it('prints a fragment URL for authenticated open in headless environments', async () => {
     mockShouldLaunchBrowser.mockReturnValue(false);
     const stderrWrites: string[] = [];
@@ -1588,6 +1697,7 @@ describe('maybeOpenWebShellBrowser', () => {
     );
   });
 
+  // 【補足】0.0.0.0（全インターフェースで待ち受け）はブラウザーで開けるアドレスではないので、127.0.0.1 に置き換えて開く。
   it('rewrites a wildcard bind host to loopback', async () => {
     await maybeOpenWebShellBrowser(
       { url: 'http://0.0.0.0:4170/', webShellMounted: true },
@@ -1597,6 +1707,8 @@ describe('maybeOpenWebShellBrowser', () => {
     expect(firstOpenedUrl()).not.toContain('0.0.0.0');
   });
 
+  // 【補足】トークンはクエリ（?token=）ではなくフラグメント（#token=）に入れる。フラグメントはサーバーに送信されず、
+  // アクセスログやリファラー（Referer ヘッダー）に残らないため、認証情報の漏えいを防げる。
   it('puts the token in the URL fragment, not the query', async () => {
     await maybeOpenWebShellBrowser(
       {
@@ -1610,6 +1722,7 @@ describe('maybeOpenWebShellBrowser', () => {
     expect(firstOpenedUrl()).not.toContain('?token=');
   });
 
+  // 【補足】Web Shell のランタイム準備（runtimeReady）が失敗したら、壊れた画面を開かずに理由を stderr に出してスキップする。
   it('skips --open when the runtime failed to mount', async () => {
     const stderrWrites: string[] = [];
     vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
@@ -1632,6 +1745,7 @@ describe('maybeOpenWebShellBrowser', () => {
     );
   });
 
+  // 【補足】ブラウザー起動の失敗は付加機能の失敗にすぎないので、例外を外に投げずデーモンは動かし続ける。
   it('swallows openBrowserSecurely failures (never throws)', async () => {
     mockOpenBrowserSecurely.mockRejectedValueOnce(new Error('boom'));
     await expect(
@@ -1642,6 +1756,7 @@ describe('maybeOpenWebShellBrowser', () => {
     ).resolves.toBeUndefined();
   });
 
+  // 【補足】ブラウザー起動に失敗した場合も、手動用 URL の表示が有効なら URL を案内する。
   it('prints the authenticated URL when browser launch fails', async () => {
     mockOpenBrowserSecurely.mockRejectedValueOnce(new Error('boom'));
     const stderrWrites: string[] = [];
@@ -1667,6 +1782,10 @@ describe('maybeOpenWebShellBrowser', () => {
   });
 });
 
+// 【補足】統合テスト寄りのグループ。scripts/dev.js（開発用エントリポイント）経由で本物の `qwen serve` を
+// 子プロセスとして起動し、「listening」まで到達することを確認する。目的は import の境界の検証で、
+// serve の起動経路が対話 UI 用の Ink（React でターミナル UI を描くライブラリ）の内部モジュールを先に
+// 読み込んでしまう（= 起動が遅くなる・パッケージの exports 違反で落ちる）退行を検出すること。
 describe('serve startup import boundary', () => {
   // The dev entrypoint pays a cold tsx transform before the daemon can listen,
   // so this wait is CPU-bound, not a fixed cost: measured 12s on an idle host
@@ -1681,6 +1800,8 @@ describe('serve startup import boundary', () => {
   it(
     'reaches listening through the dev entrypoint without loading interactive Ink internals first',
     async () => {
+      // 【補足】子プロセス用に一時ディレクトリ（ワークスペースと QWEN_HOME）を作り、開発者の実環境を汚さない。
+      // ポート 0 は OS に空きポートを選ばせる指定。VITEST_WORKER_ID を消すのは、子プロセスが自分をテスト中と誤認しないため【推測】。
       const workspace = fs.realpathSync(
         fs.mkdtempSync(path.join(os.tmpdir(), 'qws-import-boundary-')),
       );
@@ -1739,6 +1860,9 @@ describe('serve startup import boundary', () => {
             setTimeout(resolve, ms, 'timeout'),
           ),
         ]);
+      // 【補足】後片付け: 子プロセスのプロセスグループ全体（dev.js が起こす孫プロセスを含む）に SIGTERM を送り、
+      // 2 秒待っても残っていれば SIGKILL で強制終了する。detached: true で起動しているので、
+      // `process.kill(-pid)` の負の PID でグループ全体にシグナルを送れる（Windows は taskkill /T で代用）。
       const cleanup = async () => {
         if (child.pid === undefined) return;
         const childPid = child.pid;
@@ -1770,6 +1894,7 @@ describe('serve startup import boundary', () => {
           }
         }
       };
+      // 【補足】一時ディレクトリの削除は、終了直後のプロセスがまだファイルを握っている場合に備えて最大 5 回再試行する。
       const removeTempDir = async (dir: string) => {
         for (let attempt = 0; attempt < 5; attempt++) {
           try {
@@ -1781,6 +1906,8 @@ describe('serve startup import boundary', () => {
           }
         }
       };
+      // 【補足】ps コマンドでプロセスグループに残っているプロセスがあるか調べ、全員の終了を最大 2 秒待つ。
+      // 残ったプロセスが次のテストや CI に影響しないようにするため。
       const processGroupHasMembers = (pgid: number): boolean => {
         if (process.platform === 'win32') return false;
         const result = spawnSync('ps', ['-o', 'pid=', '-g', String(pgid)], {
@@ -1801,6 +1928,8 @@ describe('serve startup import boundary', () => {
       };
 
       try {
+        // 【補足】判定: stdout に 'qwen serve listening on' が出れば成功。stderr に exports 違反や Ink 内部モジュールの名前が
+        // 出たら即失敗。時間切れ・起動エラー・待ち受け前の終了も失敗として、出力内容をエラーメッセージに含める。
         const reachedListening = await new Promise<boolean>(
           (resolve, reject) => {
             const timeout = setTimeout(() => {
@@ -1862,6 +1991,8 @@ describe('serve startup import boundary', () => {
   );
 });
 
+// 【補足】--token-qr（起動時に認証トークンを QR コードで表示するか）の受け渡し。
+// 未指定ならオプションにキーを含めず、デーモン側の既定の判断に任せることを確認する。
 describe('serve tokenQr resolution', () => {
   const originalEnv = process.env;
 

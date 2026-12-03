@@ -34,10 +34,23 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: LocalProcessRuntimeProvisioner 内部のスレッドプール（容量制限）のテスト。
+// プロビジョナーは 3 つのプールを持つ（runtime-local/.../LocalProcessRuntimeProvisioner.java の pool()）:
+// - executor（最大 16）: provision / reconcile / confirm などの操作本体
+// - readers（最大 64）: 起動したワーカーの標準出力を読み続けるスレッド（ワーカー 1 つにつき 1 本）
+// - stops（最大 4）: ワーカー停止処理
+// いずれも待ち行列なし（SynchronousQueue）+ AbortPolicy なので、満杯なら即座にタスクが拒否される。
+// このテストは、満杯・close 後の拒否が「同期的な例外」ではなく「失敗した CompletionStage」
+// （503 runtime_local_capacity・再試行可能）として返ること、満杯が解消すれば回復すること、
+// 操作が詰まっていても出力読み取りと release は止まらないことを確認する。
+// プールは private フィールドなので、pool() ヘルパーでリフレクション（getDeclaredField）を使って取り出す。
 class LocalProcessExecutorTest {
     @TempDir
     Path directory;
 
+    // 【補足】executor プールを満杯にした状態で、全種類の操作（provision・ensureResource・reconcile・confirm・stopDrained）が
+    // 容量エラーで非同期に失敗することを確認する。満杯を解消すると ensureResource が成功し（受付が回復）、
+    // close 後は再び全操作が容量エラーになる。起動コマンド "must-not-run" は実行されないことの保証用。
     @Test
     @DisabledOnOs(OS.WINDOWS)
     void rejectedOperationsFailAsynchronouslyAndAdmissionRecovers() throws Exception {
@@ -45,6 +58,7 @@ class LocalProcessExecutorTest {
         var request = request();
         var seed = RuntimeProvisionSeed.create("binding", 1);
         var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:1"),
+                // 【補足】↑ 接続されることのない形式上の lease（拒否されるので通信は発生しない）。
                 seed.getToken(), seed.getLeaseId(), seed.getEpoch());
         var binding = new RuntimeBindingRecord("binding", request, seed, 1, RuntimeBindingRecord.State.DRAINING,
                 null, null, 0, true, null, null, 0, 0, null, Instant.now(), Instant.now());
@@ -70,6 +84,9 @@ class LocalProcessExecutorTest {
         }
     }
 
+    // 【補足】readers プールが満杯なら、ワーカープロセスを起動する前に拒否する（出力を読めないワーカーを作らない）。
+    // 起動されると marker ファイルを書くラッパースクリプトを使い、満杯時は marker が無いこと、
+    // 解消後は起動して marker ができ lease が使えることを確認する。
     @Test
     void readerRejectionSpawnsNothingAndCapacityRecovers() throws Exception {
         Path marker = directory.resolve("spawned");
@@ -89,6 +106,12 @@ class LocalProcessExecutorTest {
         }
     }
 
+    // 【補足】executor（と、パラメータが true なら stops も）が満杯でも:
+    // 1. ワーカーが大量（4 MiB）に標準出力へ書いても readers が読み続けるので、ワーカーが書き込みで詰まらない
+    //    （パイプが満杯になると子プロセスがブロックするため、読み手が止まると致命的）
+    // 2. release で lease を無効化でき、ワーカー（SIGTERM を無視する --ignore-term 付き）が最終的に終了して
+    //    reader スレッドが 0 になる（stops も満杯なら 3 秒、そうでなければ 8 秒以内）
+    // ワーカースクリプトは trigger ファイルができるまで待ってから出力を流し、終わったら drained ファイルを書く。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @DisabledOnOs(OS.WINDOWS)
@@ -119,6 +142,9 @@ class LocalProcessExecutorTest {
         }
     }
 
+    // 【補足】起動ハンドシェイク（ready 出力待ち）の途中で close した場合、待っている provision が失敗で完了し、
+    // 3 つのプールがすべて終了し、ワーカープロセスも終了することを確認する（ハングやプロセス取り残しの防止）。
+    // ワーカーは自分の PID を marker に書いた後、何も出力せず待ち続けるスクリプト。
     @Test
     void closeSettlesAnInFlightHandshakeAndTerminatesItsReader() throws Exception {
         Path marker = directory.resolve("pid");
@@ -150,12 +176,15 @@ class LocalProcessExecutorTest {
         return Path.of("src/test/resources/fake-attestation-worker.mjs").toAbsolutePath();
     }
 
+    // 【補足】private フィールドのプールをリフレクションで取得する（テスト専用の抜け道）。
+    // 同じパッケージの他テストからも使えるよう package-private にしている。
     static ThreadPoolExecutor pool(LocalProcessRuntimeProvisioner provider, String name) throws Exception {
         var field = LocalProcessRuntimeProvisioner.class.getDeclaredField(name);
         field.setAccessible(true);
         return (ThreadPoolExecutor) field.get(provider);
     }
 
+    // 【補足】操作が 1 秒以内に 503 runtime_local_capacity（再試行可能、メッセージに "capacity or closed"）で失敗することを確認する。
     private static void assertCapacityFailure(CompletionStage<?> stage) {
         var error = assertThrows(ExecutionException.class, () -> stage.toCompletableFuture().get(1, TimeUnit.SECONDS));
         var failure = assertInstanceOf(RuntimeBrokerException.class, error.getCause());
@@ -165,6 +194,9 @@ class LocalProcessExecutorTest {
         assertTrue(failure.getMessage().contains("capacity or closed"));
     }
 
+    // 【補足】スレッドプールを「満杯」にするテスト用部品。コンストラクタで最大スレッド数ぶんのブロックするタスクを投入し、
+    // すべて実行開始（entered）するまで待つ。close() で一斉に解放し、全タスクの終了とアクティブ数 0 を待つ。
+    // AutoCloseable を実装しているので try-with-resources で使え、ブロックの範囲を明示できる。
     static final class Saturation implements AutoCloseable {
         private final ThreadPoolExecutor executor;
         private final CountDownLatch release = new CountDownLatch(1);

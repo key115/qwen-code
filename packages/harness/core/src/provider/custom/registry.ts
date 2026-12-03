@@ -18,10 +18,23 @@ import {
   type CustomProviderRuntime,
 } from './types.js';
 
+// 【補足】このファイルの役割: 解析済みのカスタムプロバイダー設定をメモリ上に保持し、
+// 「モデルキー（"プロバイダーID/モデルID"）→ どのプロバイダーの設定か」を引けるようにするレジストリ。
+// 秘密情報（API キー）を含む CustomProviderRuntime を内部に持ち、外部向けには秘密を除いた
+// 記述子（getPublicProviders / getPublicModels / getModelDescriptor）を返す。
+// インスタンスは packages/harness/core/src/config/config.ts の Config が 1 つ保持し、設定の読み込み時に
+// replace()、無効化時に clear() / clearCredentials() を呼ぶ。hooks/hookEventHandler.ts なども
+// getCustomProviderRegistry() 経由で参照する。
 export class CustomProviderRegistry {
+  // 【補足】providers: プロバイダーID → 実行時設定、modelToProvider: モデルキー → プロバイダーID（逆引き索引）。
   private providers = new Map<string, CustomProviderRuntime>();
   private modelToProvider = new Map<string, string>();
 
+  // 【補足】設定（settings の生データ）を解析して、保持内容を丸ごと入れ替える。
+  // referencedModelKeys は「設定のモデル一覧には無いが、既に別の場所（モデル選択の好み設定など）で
+  // 参照されているモデルキー」。該当プロバイダーのモデルとして暗黙モデル（implicit: 能力を推定した既定値）を
+  // 補って登録するので、ユーザーが一覧に書き忘れたモデルも選択状態を失わずに使える。
+  // 新しい Map を作ってから最後にまとめて差し替えるので、途中で例外が出ても古い状態が中途半端に壊れない。
   replace(
     settings: unknown,
     referencedModelKeys: readonly string[] = [],
@@ -58,7 +71,9 @@ export class CustomProviderRegistry {
     this.modelToProvider = new Map();
   }
 
-  /** Revoke transport credentials while retaining secret-free model ownership. */
+  /** Revoke transport credentials while retaining secret-free model ownership. （通信用の資格情報を取り消しつつ、秘密を含まない「どのモデルがどのプロバイダーのものか」の情報は残す） */
+  // 【補足】API キー・ベース URL・Anthropic 設定を空にする。config.ts の deactivateCustomProviders()
+  // （未ログイン・機能無効化などで機能を止めるとき）から呼ばれ、モデルの所属情報は保ったまま実際の通信だけを不可能にする。
   clearCredentials(): void {
     this.providers = new Map(
       [...this.providers].map(([id, provider]) => [
@@ -82,7 +97,8 @@ export class CustomProviderRegistry {
     return providerId ? this.providers.get(providerId) : undefined;
   }
 
-  /** 单个模型的无密钥描述；取不到归属 provider 或模型时返回 undefined。 */
+  /** 单个模型的无密钥描述；取不到归属 provider 或模型时返回 undefined。 （1 モデル分の秘密を含まない記述。所属プロバイダーかモデルが見つからなければ undefined を返す） */
+  // 【補足】モデルキーの最初の '/' より後ろをモデル ID として取り出す（モデル ID 自体に '/' を含んでもよい）。
   getModelDescriptor(
     modelKey: string,
   ): CustomProviderModelDescriptor | undefined {
@@ -116,6 +132,10 @@ export class CustomProviderRegistry {
   }
 }
 
+// 【補足】実行時設定（秘密あり）から公開用記述子（秘密なし）への変換。apiKey・baseUrl は含めない。
+// format はアダプター種別から決める（anthropic-compatible → 'anthropic'、gemini → 'gemini'、それ以外 → 'openai'）。
+// capabilities は structuredClone で深いコピーにして、受け取った側の変更が内部状態に波及しないようにする。
+// `true as const` はリテラル型 true として扱わせるための指定（型の `?: true` に合わせる）。
 function toModelDescriptor(
   provider: CustomProviderRuntime,
   model: CustomProviderModelRuntime,
@@ -144,6 +164,8 @@ function toModelDescriptor(
   };
 }
 
+// 【補足】モデルキーが指定プロバイダーのもの（"providerId/" で始まる）ならモデル ID 部分を返す。
+// 違う、またはモデル ID が空なら undefined。例: ("my-llm/gpt-4o", "my-llm") → "gpt-4o"。
 function modelIdForProvider(
   modelKey: string,
   providerId: string,

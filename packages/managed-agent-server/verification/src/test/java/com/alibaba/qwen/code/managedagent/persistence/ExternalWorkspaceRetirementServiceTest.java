@@ -43,6 +43,16 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
+// 【補足】このファイルの役割: ExternalWorkspaceRetirementService（外部ワークスペースを実行していた
+// 「失われたワーカー（lost worker）」のランタイム紐付けを、運用者が安全に廃止（retire）するサービス）のテスト。
+// 典型的な状況: 外部プロバイダー上のサンドボックスが消えて紐付けが RECOVERY_BLOCKED のまま止まっている。
+// 運用者はプロバイダーから「確かに終了した」という証明（TerminationProof）を得て retire を呼び、
+// 紐付けを RELEASED にしてストレージの保持者（holder）を解放する。その後 resume で次の世代の紐付けを作れるようにする。
+// 安全条件: 未完了のツール実行・稼働中のランタイムセッション・別の紐付けの保持・保守中・未確定のターンや
+// ジャーナル・保留中の操作などが 1 つでもあれば 409 external_workspace_retirement_blocked で拒否し、DB を一切変えない。
+// 逆に、終了済みの記録（成功した操作・確定したチャネル受付・完了した子リレー・回収済みの削除セッション）は
+// 廃止を妨げてはならない（永久に廃止できなくなるため）。
+// H2 インメモリ DB 上に本物のリポジトリ群を組み、外部ランタイムのクライアントだけをモックにしている。
 class ExternalWorkspaceRetirementServiceTest {
     private ManagedSchemaJdbcTemplate jdbc;
     private JdbcRuntimeBindingRepository bindings;
@@ -55,6 +65,11 @@ class ExternalWorkspaceRetirementServiceTest {
     private ExternalWorkspaceRetirementService service;
     private ExternalWorkspaceRetirementService.Request request;
 
+    // 【補足】準備の流れ:
+    // 1. 一時（ephemeral）外部ワークスペース "workspace" を登録・実体化し、そこに属するセッションを 3 件作る。
+    // 2. ランタイム紐付けを作成し、外部プロビジョナーでリソースを確保した後、RECOVERY_BLOCKED（ワーカー喪失）状態にする。
+    // 3. 廃止サービスを組み立てる。終了の最終確認（validateTerminalOriginal）は本物のプロビジョナーに委ねる。
+    // 4. 廃止要求 request は (テナント, 実行者, ワークスペース, 世代, 紐付け ID, 紐付けの世代, 期待バージョン, 廃止 ID)。
     @BeforeEach
     void setUp() throws Exception {
         var source = new DriverManagerDataSource("jdbc:h2:mem:external-retirement-" + UUID.randomUUID()
@@ -106,11 +121,16 @@ class ExternalWorkspaceRetirementServiceTest {
         }
     }
 
+    // 【補足】プロバイダーが「サンドボックスは Terminated（終了済み）」と答えたことを表す証明を作るヘルパー。
+    // 本番では運用者が外部プラットフォームに問い合わせて得る情報（監査 ID・ダイジェスト付き）。
     private ExternalWorkspaceRetirementService.TerminationProof terminated(ExternalWorkspaceRetirementService.Identity identity) {
         return new ExternalWorkspaceRetirementService.TerminationProof(identity, "sandbox-original", "Terminated",
                 Instant.now(), "audit-original", "a".repeat(64));
     }
 
+    // 【補足】廃止しても利用者のセッションは ACTIVE のまま（ワークスペースは DRAINING）。同じ要求の再実行は
+    // プロバイダーに再問い合わせせず最初の結果を返す。resume 後に次世代の紐付けができても、古い廃止要求の
+    // 再実行がその新しい紐付けを廃止することはない。
     @Test
     void preservesActiveSessionsAndMakesRetirementReplayIndependentOfNextGeneration() {
         var first = service.retire(request, this::terminated);
@@ -129,6 +149,9 @@ class ExternalWorkspaceRetirementServiceTest {
         assertThat(bindings.findActive(placement).getBindingId()).isEqualTo(next.getBindingId());
     }
 
+    // 【補足】一度 READY になり、ツール実行も完了・ランタイムセッションも解放済み、ストレージ保持者がこの紐付けを
+    // 正確に指している、という履歴のある状態からの廃止。紐付けは RELEASED、保持者関連の列はすべて NULL に戻り、
+    // マウント情報など保持者以外の列は変わらない。プロバイダーへの観測は 1 回だけで、再実行や resume 後も増えない。
     @Test
     void readyHistoryWithSettledToolReleasedSessionAndExactHolderRetiresOnce() {
         var observations = new AtomicInteger();
@@ -181,6 +204,7 @@ class ExternalWorkspaceRetirementServiceTest {
         assertThat(observations).hasValue(1);
     }
 
+    // 【補足】未完了（PREPARED）のツール実行があれば拒否し、関連テーブルの内容（durableState）が完全に不変であること。
     @Test
     void nonterminalToolPreventsEveryRetirementWrite() {
         makeReady();
@@ -203,6 +227,7 @@ class ExternalWorkspaceRetirementServiceTest {
         assertThat(observations).hasValue(1);
     }
 
+    // 【補足】まだ READY のランタイムセッションが残っていれば拒否し、何も書き換えない。
     @Test
     void nonterminalRuntimeSessionPreventsEveryRetirementWrite() {
         makeReady();
@@ -227,6 +252,7 @@ class ExternalWorkspaceRetirementServiceTest {
         assertThat(service.inspect(request)).isNull();
     }
 
+    // 【補足】ストレージの保持者が別の紐付け（competing-binding）を指している場合、それを消したり廃止したりしない。
     @Test
     void holderForACompetingBindingIsNeitherClearedNorRetired() {
         makeReady();
@@ -244,6 +270,7 @@ class ExternalWorkspaceRetirementServiceTest {
         assertThat(service.inspect(request)).isNull();
     }
 
+    // 【補足】保守作業（maintenance_id）がストレージを押さえている間は廃止しない。
     @Test
     void maintenanceHolderPreventsEveryRetirementWrite() {
         makeReady();
@@ -261,6 +288,8 @@ class ExternalWorkspaceRetirementServiceTest {
         assertThat(service.inspect(request)).isNull();
     }
 
+    // 【補足】RECOVERY_BLOCKED の紐付けに「証明（attestation）」を記録して READY にするヘルパー。
+    // バージョンが変わるので、廃止要求も新しいバージョンで作り直す。
     private void makeReady() {
         assertThat(original.getState()).isEqualTo(RuntimeBindingRecord.State.RECOVERY_BLOCKED);
         original = bindings.claimOperation(original.getBindingId(), "attest", Duration.ofMinutes(1));
@@ -277,6 +306,7 @@ class ExternalWorkspaceRetirementServiceTest {
         request = requestForOriginal();
     }
 
+    // 【補足】利用者セッション "user-session" に対応するランタイムセッションを作り、指定状態にするヘルパー。
     private RuntimeSessionRecord runtimeSession(RuntimeSessionRecord.State state) {
         var created = sessions.findOrCreate(new RuntimeSessionRecord(new RuntimeSession(
                 "user-session", "runtime-child", "bootstrap", placement.getScope()),
@@ -285,6 +315,8 @@ class ExternalWorkspaceRetirementServiceTest {
         return sessions.compareAndSet(created, created.withState(state, Instant.now()));
     }
 
+    // 【補足】ストレージ保持者としてこの紐付けを claim → release し、ランタイムセッションを RELEASED にするヘルパー。
+    // 保持者の列（holder_id 等）に「この紐付けが最後に使った」記録を残す。
     private RuntimeSessionRecord claimExactHolder(RuntimeSessionRecord ready) {
         var context = new ContextBinding("tenant", "workspace", 1, "workspace", ".",
                 WorkspaceExecutionProfile.CONTEXT_CONFIG_REF, 1);
@@ -294,6 +326,7 @@ class ExternalWorkspaceRetirementServiceTest {
                 RuntimeSessionRecord.State.RELEASED, Instant.now()));
     }
 
+    // 【補足】準備済み（PREPARED。まだ実行されていない）のツール実行記録を作る。
     private ToolExecutionRecord preparedTool(RuntimeSessionRecord runtime) {
         return ToolExecutionRecord.prepared(
                 "tool-execution", "tool-key", original.getBindingId(), original.getGeneration(),
@@ -302,6 +335,7 @@ class ExternalWorkspaceRetirementServiceTest {
                         "callId", "tool-call", "argsDigest", "digest"));
     }
 
+    // 【補足】ツール実行を PREPARED → 配送の処理権取得 → 結果記録 で SETTLED（完了）にする。
     private void settleTool(RuntimeSessionRecord runtime) {
         var prepared = executions.findOrCreate(preparedTool(runtime));
         var claimed = executions.claimDispatch(prepared.getExecutionCallId(), "dispatcher", Duration.ofMinutes(1));
@@ -318,6 +352,8 @@ class ExternalWorkspaceRetirementServiceTest {
                 original.getGeneration(), original.getVersion(), request.retirementId());
     }
 
+    // 【補足】廃止に関係する全テーブルの全行を決まった順序で取得する。拒否時の前後でこの値を比較し、
+    // 「部分的にでも書き込みが起きていない」ことを確認するために使う。
     private Map<String, List<Map<String, Object>>> durableState() {
         var result = new LinkedHashMap<String, List<Map<String, Object>>>();
         for (String table : List.of("ma_workspace", "ma_runtime_binding", "ma_runtime_slot",
@@ -335,6 +371,7 @@ class ExternalWorkspaceRetirementServiceTest {
         return result;
     }
 
+    // 【補足】既に失敗（FAILED）で終わった操作は、配送状態が BLOCKED でも廃止を妨げない。廃止・resume・次世代作成まで通る。
     @Test
     void terminalFailedOperationWithBlockedDeliveryDoesNotFenceRetirement() {
         jdbc.update("INSERT INTO ma_operation (operation_ref, scope_kind, scope_id, operation_id, operation_kind,"
@@ -357,6 +394,7 @@ class ExternalWorkspaceRetirementServiceTest {
         assertThat(bindings.findActive(placement).getBindingId()).isEqualTo(replacement.getBindingId());
     }
 
+    // 【補足】メンバーのセッションに結果不明（RECOVERY_BLOCKED）のターンがあれば拒否し、紐付け・ワークスペースは不変。
     @Test
     void unknownTurnInAnyMemberPreventsAllRetirementWrites() {
         jdbc.update("INSERT INTO ma_turn (tenant_id, session_id, turn_id, prompt_id, input_json, payload_digest, status,"
@@ -370,6 +408,7 @@ class ExternalWorkspaceRetirementServiceTest {
         assertThat(service.inspect(request)).isNull();
     }
 
+    // 【補足】事前の読み取りとトランザクション内のロックの間に、スロットの有効な紐付けが別のものに差し替わった場合の検出。
     @Test
     void slotActiveBindingMovedBetweenReadAndLockAnswersBlocked() {
         makeReady();
@@ -389,6 +428,8 @@ class ExternalWorkspaceRetirementServiceTest {
         assertThat(jdbc.queryForObject("SELECT state FROM ma_workspace", String.class)).isEqualTo("ACTIVE");
     }
 
+    // 【補足】セッションのジャーナルに未確定のターン（input.accepted だけで完了していない）がある場合、
+    // 内部のジャーナルストアのエラーコードではなく、廃止用の正式なコード external_workspace_retirement_blocked を返す。
     @Test
     void activeTurnJournalAnswersBlockedNotTheJournalStoreCode() {
         makeReady();
@@ -474,6 +515,7 @@ class ExternalWorkspaceRetirementServiceTest {
                 .hasFieldOrPropertyWithValue("code", "external_workspace_retirement_blocked");
     }
 
+    // 【補足】チャネル（外部連携）からの受付操作 CHANNEL_INGRESS の行を、指定した状態・フェーズで挿入するヘルパー。
     private void insertChannelIngress(String state, String phase) {
         jdbc.update("INSERT INTO ma_operation (operation_ref, scope_kind, scope_id, operation_id, operation_kind,"
                 + " tenant_id, session_id, target_kind, target_id, request_digest, request_json, state, phase, delivery_state,"
@@ -483,6 +525,7 @@ class ExternalWorkspaceRetirementServiceTest {
                 "tenant", "user-session", state, phase);
     }
 
+    // 【補足】保留中（PENDING）のターン送信操作は稼働中の作業なので、廃止を止める。
     @Test
     void aPendingOperationStillFencesRetirement() {
         jdbc.update("INSERT INTO ma_operation (operation_ref, scope_kind, scope_id, operation_id, operation_kind,"
@@ -638,6 +681,9 @@ class ExternalWorkspaceRetirementServiceTest {
                 .isEqualTo("ACTIVE");
     }
 
+    // 【補足】削除済みセッションの状態（ma_session.status='DELETED' + DELETED の先頭レコード）を作るヘルパー。
+    // ジャーナルのリビジョンは 5 で、圧縮位置 compactedThroughRevision が 5 なら「完全に回収済み」、
+    // 5 未満なら「まだ保留中のリビジョンがあり得る」状態になる。
     private void reclaimDeletedHead(long compactedThroughRevision) {
         jdbc.update("UPDATE ma_session SET status = 'DELETED' WHERE tenant_id = ? AND session_id = ?",
                 "tenant", "user-session");

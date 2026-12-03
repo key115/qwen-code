@@ -9,10 +9,30 @@ import { CHANNEL_EVENTS_MESSAGES_RU } from './components/channels/channel-events
 import { MANAGED_EXTENSION_MESSAGES_RU } from './components/managed/managed-extension-messages.js';
 import { ruPlural } from './utils/plural.js';
 
+// 【補足】このファイルの役割: 対話型 Web Shell でのみ必要なロシア語（ru）翻訳をまとめた分冊。
+// アクティビティ・チャネルイベント・マネージド拡張の各カタログを取り込み、GitHub バウンドアクションの
+// 説明文とフック統計（hooks.*）の文言を追加して RU_REMAINDER として公開する。
+// i18n-ru.ts が他の分冊とスプレッド（...）で結合する。transcript ビルドでは
+// i18n-ru-remainder.transcript-stub.ts（空オブジェクト）に差し替えられる（vite.lib.config.ts）。
+
 /**
  * Interactive-only Russian catalogs whose English/Chinese siblings stay in
  * the transcript bundle. `--mode transcript` stubs this module so exported
  * HTML does not ship a third copy of those surfaces.
+ *
+ * 日本語
+ * 対話型シェル専用のロシア語カタログ群。対応する英語・中国語版は transcript バンドルに残るが、
+ * `--mode transcript` ではこのモジュールをスタブに差し替えるため、エクスポート HTML に
+ * これらの画面の 3 つ目の言語版が同梱されることはない。
+ *
+ * 【補足】下の githubBoundActionOptionDescriptions() の役割:
+ * GitHub チャネル設定の「バウンドセッションアクション」で使う各イベント種別の説明文を、
+ * 必要なキーすべてに展開する。例えば base に `mention: '...'` があると次の 4 キーを生成する。
+ *   1. `<prefix>.optionDescription.mention`
+ *   2. `<prefix>.optionDescription.review:mention`
+ *   3. `<prefix>.optionDescription.verify:mention`
+ *   4. `<prefix>.optionDescription.fix:mention`
+ * ロール（review / verify / fix）付きのキーでも同じ説明を出すため、手書きの重複を避けている。
  */
 function githubBoundActionOptionDescriptions(
   base: Record<string, string>,
@@ -32,6 +52,7 @@ export const RU_REMAINDER: Record<
   string,
   string | ((vars?: Record<string, string | number>) => string)
 > = {
+  // 【補足】スプレッド構文（...obj）は Java の map.putAll() に相当し、同じキーは後に書いたものが勝つ。
   ...ACTIVITY_MESSAGES_RU,
   ...CHANNEL_EVENTS_MESSAGES_RU,
   ...MANAGED_EXTENSION_MESSAGES_RU,
@@ -58,6 +79,8 @@ export const RU_REMAINDER: Record<
     security_advisory_credit:
       'Вас указали в благодарностях к бюллетеню безопасности',
   }),
+  // 【補足】ここからフック（hooks: ツール実行前後などに走るユーザー定義スクリプト）の実行統計パネルの文言。
+  // 'hooks.compactSummary' は件数ごとに ruPlural() でロシア語の複数形（1 / 2〜4 / 5 以上）を選んで連結する。
   'hooks.title': 'Статистика хуков',
   'hooks.thisTurn': 'Этот ход · основной агент',
   'hooks.executions': 'Запуски',

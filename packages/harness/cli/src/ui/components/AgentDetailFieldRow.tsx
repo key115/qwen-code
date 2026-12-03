@@ -11,6 +11,18 @@ import { theme } from '../semantic-colors.js';
 import { figures } from '../utils/figures.js';
 import type { AgentDetailField } from './AgentDetailTypes.js';
 
+// 【補足】このファイルの役割: エージェント詳細編集画面（AgentDetailEditor.tsx）の 1 行分の表示。
+// 「▶ ラベル  値」の形で、設定項目（select）またはボタン（action）を描画する。表示専用で、
+// キー操作による値の変更は AgentDetailEditor 側が行う。
+// 引数: value はユーザーが上書きした値（未設定なら undefined）、defaultValue は既定値、
+// isActive はカーソルが乗っているか、disabled は編集不可（組み込みエージェント等）か。
+//
+// 【補足】表示ルール:
+// - action 行: 無効なら理由（例: 組み込みエージェントは編集/削除不可）、有効ならボタン文言。
+// - select 行: 現在値に対応する選択肢ラベルを「◀ ラベル ▶」で表示（端の選択肢では矢印を空白にし、
+//   それ以上 ←/→ で動かせないことを示す）。選択肢に無い値はそのまま文字列化、未設定は '(default)'。
+// - 値をユーザーが上書きしている（isOverridden）場合は警告色＋末尾に「*」を付けて既定値と区別する。
+// - 削除ボタンにカーソルがある時だけ赤（error 色）にして、破壊的操作であることを強調する。
 export const AgentDetailFieldRow = ({
   field,
   value,

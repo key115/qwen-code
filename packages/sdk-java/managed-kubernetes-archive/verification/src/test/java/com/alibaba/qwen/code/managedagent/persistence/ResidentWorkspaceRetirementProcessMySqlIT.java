@@ -43,15 +43,35 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 
+// 【補足】このファイルの役割: 常駐ワークスペース退役時の「Pod 削除（DELETE）要求」を送る保守プロセスが、
+// 送信前・応答待ち・応答保存前のいずれのタイミングで強制終了されても、
+// (1) 削除試行は結果不明（UNKNOWN）として 1 件だけ記録され、
+// (2) 再起動後に同じ resourceVersion で DELETE を再送しない（二重削除で新しい Pod を消す事故を防ぐ）
+// ことを、実 MySQL・偽 Kubernetes API サーバー・子プロセスで確認するクラッシュテスト。
+// このクラス自身の main() が子プロセス側の処理を担う。
 class ResidentWorkspaceRetirementProcessMySqlIT {
+    // 【補足】偽 Kubernetes API が DELETE に返す応答本文（Status: Success）。
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final byte[] REPLY = "{\"kind\":\"Status\",\"status\":\"Success\"}".getBytes(StandardCharsets.UTF_8);
 
+    // 【補足】子プロセスを強制終了するタイミング:
+    // BEFORE_SEND = DELETE 送信直前 / WAITING_REPLY = 送信後、応答待ちの間 / BEFORE_SAVE = 応答受信後、DB 保存前。
     enum Cut { BEFORE_SEND, WAITING_REPLY, BEFORE_SAVE }
 
     @TempDir
     private Path directory;
 
+    // 【補足】検証内容（Cut の各値で 1 回ずつ実行）:
+    // 1. 稼働状態を作って退役を開始し、偽 API サーバーを起動する。DELETE は受信内容を記録し、
+    //    releaseReply が解放されるまで応答を保留する。GET は疑似クラスタ（fixture.objects）を返す。
+    // 2. 子プロセスで deletePod を実行し、Cut に応じたタイミングで強制終了する。
+    //    BEFORE_SAVE では、親が ma_operation 行を FOR UPDATE でロックしてから応答を解放するので、
+    //    子は応答を受け取っても DB に保存できない状態で殺される。
+    // 3. 再起動相当の新しいストアで確認: 状態は DRAINING のまま、試行は 1 件で UNKNOWN（HTTP 状態・応答ハッシュなし）。
+    //    保存された要求本文には uid/resourceVersion の前提条件（preconditions）、猶予 30 秒、Background 伝播が入っている。
+    //    実際に送られた DELETE は BEFORE_SEND なら 0 回、それ以外は 1 回で、本文は保存内容と完全一致。
+    // 4. 同じ resourceVersion "10" で deletePod を再実行しても API に一切触れず、状態も変わらない（再送しない）。
+    // 5. ストレージ予約・runtime slot・binding・ワークスペースの状態はいずれも退役途中のまま保たれる。
     @ParameterizedTest
     @EnumSource(Cut.class)
     @Timeout(90)
@@ -101,7 +121,7 @@ class ResidentWorkspaceRetirementProcessMySqlIT {
                 Path input = directory.resolve("input.json");
                 JSON.writeValue(input.toFile(), Map.of("mapping", fixture.mapping, "request", fixture.request,
                         "cut", cut.name(),
-                        "origin", "http://127.0.0.1:" + server.getAddress().getPort()));
+                        "origin", "http://127.0.0.1:" + server.getAddress().getPort())); // 【補足】子プロセスが接続する偽 API サーバーのオリジン
                 Files.writeString(directory.resolve("token"), "process-token");
                 Path log = directory.resolve("child.log");
                 var command = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
@@ -181,6 +201,11 @@ class ResidentWorkspaceRetirementProcessMySqlIT {
         }
     }
 
+    // 【補足】子プロセス側の入口。本物の KubernetesHttpRuntimeClient（非公開コンストラクタをリフレクションで呼ぶ）を作り、
+    // Mockito の delegatesTo で包んで deletePod だけ横取りする:
+    // - BEFORE_SEND: "before-send" ファイルで親に合図し、送信せずに永久待機する。
+    // - BEFORE_SAVE: 応答を受け取ったら内容を reply.json に書き、"reply-returned" で親に合図してから返す。
+    // 親に殺されるのが前提なので、最後まで到達したら AssertionError にする。
     public static void main(String[] arguments) throws Exception {
         Path input = Path.of(arguments[0]);
         Path directory = input.getParent();
@@ -218,11 +243,13 @@ class ResidentWorkspaceRetirementProcessMySqlIT {
         throw new AssertionError("Maintenance process unexpectedly reached the end before being killed");
     }
 
+    // 【補足】子プロセス終了後の「再起動したプロセス」に相当する新しい退役ストアを作る。
     private static ResidentWorkspaceRetirementStore store(DataSource source, ResidentWorkspace mapping) {
         return new ResidentWorkspaceRetirementStore(new JdbcTemplate(source), new JdbcTransactionManager(source),
                 new JdbcRuntimeBindingRepository(source, new AesGcmSecretProtector("test", new byte[32])), List.of(mapping), JSON);
     }
 
+    // 【補足】条件が満たされるまで最大 25 秒ポーリングで待つ。途中で子が死んだり期限を過ぎたりしたら、子のログ付きで失敗させる。
     private static void await(Process child, Path log, BooleanSupplier ready) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(25);
         while (!ready.getAsBoolean()) {
@@ -233,6 +260,7 @@ class ResidentWorkspaceRetirementProcessMySqlIT {
         }
     }
 
+    // 【補足】子プロセスを強制終了（SIGKILL 相当）し、異常終了したことを確認する。
     private static void kill(Process child) throws Exception {
         child.destroyForcibly();
         assertThat(child.waitFor(10, TimeUnit.SECONDS)).isTrue();

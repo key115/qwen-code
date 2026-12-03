@@ -11,6 +11,12 @@
  */
 // /context はコンテキストウィンドウの使用率を色付きの進捗バーで示し、分類別のトークン数も表示する。
 
+// 【補足】このファイルの役割: スラッシュコマンド /context の定義。
+// services/contextUsage/contextUsageCollector.ts の collectContextUsage() で
+// 「システムプロンプト・ツール定義（スキーマ）・スキル・会話メッセージ」がそれぞれ何トークン使っているかを集計し、
+// components/ContextWindowPanel.tsx のダイアログに渡して表示する。
+// isSafeConcurrent: true なので、モデル応答中でも実行できる（読み取りのみで状態を変えないため）。
+
 import { systemPromptToText } from '@qwen-code/core';
 import {
   CommandKind,
@@ -38,6 +44,9 @@ export const contextCommand: SlashCommand = {
       };
     }
 
+    // 【補足】システムプロンプトの構築結果（PromptBuildResult）は、キャッシュ済みのものがあればそれを使い、
+    // まだなければ ensurePromptBuildResult() で構築してもらう。いずれも存在しない実行環境もあるため `?.()` で呼ぶ
+    // （`f?.()` は「f が undefined なら呼ばずに undefined を返す」）。
     const messages = context.messages ?? [];
     let promptBuildResult: PromptBuildResult | undefined =
       context.services.agentContext?.getPromptBuildResult?.();
@@ -50,6 +59,7 @@ export const contextCommand: SlashCommand = {
       requestSnapshot: config.getCacheSafeQuerySnapshot?.(),
       cachedSystemPrompt: promptBuildResult?.blocks,
       // 渲染文本就是 build result 的 text，别再走第二个 accessor。
+      // （中国語コメントの訳）描画用テキストは構築結果の text そのものなので、別のアクセサを経由して取り直さないこと。
       cachedRenderedSystemPrompt: promptBuildResult
         ? systemPromptToText(promptBuildResult.blocks)
         : undefined,
@@ -60,6 +70,7 @@ export const contextCommand: SlashCommand = {
       },
     });
 
+    // 【補足】集計結果（snapshot）の各値をパネルの props に展開して表示する。
     return {
       type: 'custom_dialog',
       component: (

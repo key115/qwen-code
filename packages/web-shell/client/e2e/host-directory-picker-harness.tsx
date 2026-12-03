@@ -54,6 +54,15 @@ function HostDirectoryPickerHarness() {
     return () => window.removeEventListener('host-picker-result', complete);
   }, []);
 
+  // 【補足】描画内容:
+  //   1. hidden の <output> 2 つ: 呼び出し回数と中断された ID 一覧を DOM に書き出し、
+  //      spec が getByTestId(...) で読めるようにする（画面には表示しない）。
+  //   2. interactiveHost=true かつピッカー実行中のときだけ、ホスト側ダイアログの代役を出す。
+  //      「Select host directory」は入力中のパスで、「Cancel host selection」は path 無し
+  //      （＝キャンセル）で 'host-picker-result' イベントを投げ、上の useEffect 経由で Promise を解決する。
+  //   3. Web Shell 本体。onPickWorkspaceDirectory に偽のホストピッカーを渡す。
+  //      呼ばれるたびに連番 ID を振り、Promise を pending に登録して返す（解決はテスト側のイベント待ち）。
+  //      AbortSignal が発火したら aborted に ID を記録し、表示中のダイアログを閉じる。
   return (
     <>
       <output data-testid="host-picker-calls" hidden>

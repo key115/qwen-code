@@ -17,6 +17,18 @@ import {
   toChromeManifestVersion,
 } from './manifest-version.js';
 
+// 【補足】このファイルの役割: manifest-version.js（npm の semver を Chrome 拡張の manifest.json 用
+// 「ドット区切り 4 整数、各 0〜65535」形式に変換する処理）のテスト。
+// 4 つ目の要素で版の種類を表し、Chrome が「新しい版」と判定できるよう大小関係を保つ:
+//   nightly（1〜59999、git のコミット数など）< preview（60000 + N）< stable（65535）
+// 例: '0.20.0-preview.1' → '0.20.0.60001'、'0.20.0' → '0.20.0.65535'
+// - toChromeManifestVersion(): 変換本体（不正な版や範囲外の値は例外）
+// - resolveNightlyBuildNumber(): nightly の build 番号を「環境変数 → git のコミット数 → nightly の日付」の順で決める
+// sync-extension.js が manifest.json を生成するときに使う。
+
+// 【補足】child_process.execFileSync をスパイ化する。既定では本物をそのまま呼ぶ（素通し）が、
+// resolveNightlyBuildNumber のテストでは git コマンドの結果を偽装するために差し替える。
+// originalExecFileSync は本物の関数を保持し、afterEach で素通し動作に戻すのに使う。
 const { mockExecFileSync, originalExecFileSync } = vi.hoisted(() => ({
   mockExecFileSync: vi.fn(),
   originalExecFileSync: { current: null },
@@ -36,6 +48,8 @@ const packageRoot = path.resolve(
   '..',
 );
 
+// 【補足】期待値計算用: YYYYMMDD 形式の日付から「2000-01-01 からの経過日数」を求める
+// （git 履歴が使えないときに nightly の build 番号として使われる値と同じ計算）。
 const dateDerivedBuildNumber = (digits) => {
   const year = Math.floor(digits / 10000);
   const month = Math.floor((digits % 10000) / 100);
@@ -46,6 +60,9 @@ const dateDerivedBuildNumber = (digits) => {
   );
 };
 
+// 【補足】変換規則の検証。localeCompare(..., { numeric: true }) で数値として比較し、
+// preview.0 < preview.1 < stable、nightly < preview という大小関係が保たれることを確認している
+// （Chrome は version の大小で自動更新するかを判断するため、順序が崩れると更新されない）。
 describe('toChromeManifestVersion', () => {
   it('preserves a stable semantic version', () => {
     expect(toChromeManifestVersion('0.19.9')).toBe('0.19.9.65535');
@@ -98,6 +115,7 @@ describe('toChromeManifestVersion', () => {
     ).toThrow('Invalid nightly extension build number');
   });
 
+  // 【補足】13 月 32 日や 2 月 30 日のような存在しない日付は拒否する（Date は自動で繰り上げてしまうため明示的に検証される）。
   it('rejects nightly releases with an impossible date', () => {
     expect(() =>
       toChromeManifestVersion('0.20.0-nightly.20261332.abc', 100),
@@ -125,6 +143,8 @@ describe('toChromeManifestVersion', () => {
     );
   });
 
+  // 【補足】sync-extension.js を子プロセスで実際に実行し、出力先（EXTENSION_OUT_DIR）の manifest.json に
+  // version（Chrome 用 4 整数）と version_name（元の semver 文字列）が書き込まれることを確認する結合テスト。
   it('writes the package version into the generated manifest', () => {
     const outputDir = mkdtempSync(path.join(os.tmpdir(), 'qwen-chrome-ext-'));
     try {
@@ -135,6 +155,8 @@ describe('toChromeManifestVersion', () => {
           EXTENSION_OUT_DIR: outputDir,
           // Pin the build number so the assertion is deterministic and does not
           // depend on git history (a shallow clone has no rev-list count).
+          // build 番号を固定し、検証を決定的にして git 履歴に依存しないようにする
+          // （shallow clone ではコミット数を rev-list で数えられない）。
           QWEN_CHROME_EXTENSION_BUILD_NUMBER: '1',
         },
       });
@@ -154,6 +176,8 @@ describe('toChromeManifestVersion', () => {
     }
   }, 15_000);
 
+  // 【補足】syncManifestVersion を同一プロセス内で直接呼び、nightly 版の package.json から manifest.json の version が
+  // 環境変数の build 番号（42）で生成されることを確認する。変更した環境変数は finally で必ず元に戻す。
   it('writes a nightly version through syncManifestVersion', async () => {
     const sourceDir = mkdtempSync(path.join(os.tmpdir(), 'qwen-ext-src-'));
     const outputDir = mkdtempSync(path.join(os.tmpdir(), 'qwen-ext-out-'));
@@ -189,6 +213,12 @@ describe('toChromeManifestVersion', () => {
   }, 15_000);
 });
 
+// 【補足】nightly の build 番号の決定順序を検証する:
+// 1. 環境変数 QWEN_CHROME_EXTENSION_BUILD_NUMBER（1〜59999 の整数のみ有効。git は呼ばない）
+// 2. git rev-list --count によるコミット数（shallow clone でない場合）
+// 3. 上記が使えなければ nightly 版文字列内の日付から算出し、console.warn で警告
+// 4. 日付も無ければ「環境変数を設定せよ」という対処法付きのエラー
+// beforeEach で環境変数を消し console.warn を黙らせ、afterEach で環境変数と execFileSync を元に戻す。
 describe('resolveNightlyBuildNumber', () => {
   const ENV_KEY = 'QWEN_CHROME_EXTENSION_BUILD_NUMBER';
   let savedEnv;

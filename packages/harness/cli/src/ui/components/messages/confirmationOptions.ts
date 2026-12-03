@@ -13,6 +13,12 @@
 // ToolConfirmationMessage の各確認に使うラジオ選択肢を生成する純粋関数。
 // React を描画せずに単体テストできるよう、コンポーネントから切り分けている。
 
+// 【補足】このファイルの役割: ツール承認ダイアログに並べる選択肢（許可・常に許可・拒否など）を、確認の種類ごとに作る。
+// 呼び出し元: ToolConfirmationMessage.tsx の memoizedOptions（getConfirmationOptions を呼ぶ）。
+// 選ばれた value（ToolConfirmationOutcome）はそのままコアに送られ、許可範囲が決まる。
+// - ProceedOnce: 今回だけ許可 / ProceedSession: このセッション中は自動許可
+// - ProceedPersist: 設定ファイルに恒久的な許可ルールを保存 / ModifyWithEditor: 外部エディターで修正
+// - Cancel: 拒否 / TYPE_SOMETHING_VALUE: 理由を添えて拒否（UI 側で cancelFeedback 付き Cancel に変換）
 import {
   type SerializableConfirmationDetails,
   ToolConfirmationOutcome,
@@ -26,6 +32,8 @@ import { safeHostname } from '../../utils/urlSecurityUtils.js';
  */
 // 自由入力または理由を添えた拒否の選択肢を表す特別な値。
 // 確認処理に届く前にコンポーネントが受け取って処理する。
+// 【補足】`as unknown as ToolConfirmationOutcome` は、本来 enum にない文字列を enum 型として扱うための二段キャスト。
+// 型を偽っているのでコアへそのまま送ってはいけない。ToolConfirmationMessage.tsx の handleSelect が先に横取りする。
 export const TYPE_SOMETHING_VALUE =
   '__type_something__' as unknown as ToolConfirmationOutcome;
 export const VIEW_WORKFLOW_SCRIPT_VALUE =
@@ -39,6 +47,10 @@ export const VIEW_WORKFLOW_SCRIPT_VALUE =
 const PERSIST_SUBLABEL =
   'Save a permanent allow rule to your local settings file.';
 
+// 【補足】Extract<ユニオン型, { type: 'edit' }> は、ユニオン型の中から type が 'edit' のメンバーだけを取り出す型操作。
+// これで edit 固有のフィールド（isModifying など）に型安全にアクセスできる。
+// ファイル編集には「常に許可（Persist）」がなく、代わりにセッション内許可と外部エディターでの修正を出す。
+// isModifying（エディターで修正中）のときは選択肢を出さない。
 function getEditOptions(
   details: Extract<SerializableConfirmationDetails, { type: 'edit' }>,
 ): Array<RadioSelectItem<ToolConfirmationOutcome>> {
@@ -84,6 +96,9 @@ function getExecOptions(
   // A catastrophic-removal finding has no rule that should cover it, so the
   // dialog offers no "always allow".
   // 甚大な削除につながると判定した操作を許可する規則は設けるべきでないため、ダイアログには「常に許可」を表示しない。
+  // 【補足】persistable が false（危険と判定されたコマンド）なら「常に許可」を外す。
+  // isCompound（&& や | でつないだ複合コマンド）は先頭コマンド名だけで許可すると危険なので、
+  // 「このコマンドそのもの」を許可する文言にしている。単一コマンドなら rootCommand（例: "git"）単位で許可する。
   const persistOption: Array<RadioSelectItem<ToolConfirmationOutcome>> =
     details.persistable === false
       ? []
@@ -143,6 +158,8 @@ function getInfoOptions(
     ];
   }
 
+  // 【補足】URL を伴う確認（Web 取得など）なら、恒久許可をホスト名単位で提案する。
+  // それ以外の info 確認では恒久許可ではなく「このセッション中は許可」を出す。
   const isWebFetch = details.urls && details.urls.length > 0;
   const options: Array<RadioSelectItem<ToolConfirmationOutcome>> = [];
 
@@ -287,6 +304,8 @@ function getWorkflowOptions(): Array<RadioSelectItem<ToolConfirmationOutcome>> {
   ];
 }
 
+// 【補足】同じツール呼び出しが繰り返されている（ループの疑い）とコアが判断したときの確認。
+// 続行するか、止めて現在の依頼を中断するかを選ばせる。
 function getRepeatedToolCallOptions(): Array<
   RadioSelectItem<ToolConfirmationOutcome>
 > {
@@ -354,6 +373,9 @@ function getVideoOptions(): Array<RadioSelectItem<ToolConfirmationOutcome>> {
  */
 // 指定した確認の種類に応じてラジオ選択の選択肢を返す。
 // React に依存しない純粋関数なので、useCallback や useMemo から呼び出すことも、直接テストすることもできる。
+// 【補足】details.type による switch で、各ケースでは details の型が自動的に絞り込まれる（discriminated union）。
+// default の `const unhandled: never = details` は網羅性チェックの定石。全ケースを処理済みなら
+// details は never 型になり代入できる。新しい type が追加されて処理し忘れると、ここがコンパイルエラーになる。
 export function getConfirmationOptions(
   details: SerializableConfirmationDetails,
 ): Array<RadioSelectItem<ToolConfirmationOutcome>> {

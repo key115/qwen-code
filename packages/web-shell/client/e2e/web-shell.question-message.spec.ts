@@ -13,9 +13,26 @@ import {
   userTextEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: エージェントがユーザーに質問するツール ask_user_question の呼び出しと、その回答が
+// 会話の表示（トランスクリプト）にどう描画されるかを確かめる Playwright E2E テスト。
+// 回答済みの質問は「処理済みステップ（Processed、折りたたまれるツール呼び出し群）」に埋もれさせず、
+// 質問と回答の Q&A（<dl><dt>質問</dt><dd>回答</dd></dl>）として会話中に見えるまま残すのが仕様。
+// 過去イベントは @qwen-code/acp-bridge/transcriptReplay のヘルパーで、デーモンが保存済み記録から再生するのと
+// 同じ形式の session_update を作り、モックデーモン（utils/mockDaemon.ts）から流す。
+
+// 【補足】1 本の長いシナリオで次を順に検証する:
+// 1. 再生された過去イベント（質問の前後に grep_search、構造化回答・旧形式回答・部分回答の 3 種の質問）を、
+//    初回表示とリロード後の 2 回とも同じように描画する
+// 2. ライブで届いた質問（tool_call → tool_call_update）が完了すると Q&A 表示になる
+// 3. 回答待ちの質問パネル（permission_request で出る ask パネル）の折りたたみ/展開と、回答送信後の Q&A 表示
 test('completed questions stay visible outside Processed after reload', async ({
   page,
 }, testInfo) => {
+  // 【補足】テストデータ:
+  // - answer: 改行を含むコード片の回答（pre-wrap で改行が保たれるかの確認用）
+  // - resultText: LLM に返すツール結果のテキスト形式。画面にはこの生テキストを出さないことを確認する
+  // - legacyText: 構造化された answers を持たない旧形式の結果（rawOutput が文字列だけ）
+  // - partialAnswer: 回答文中に「**B**:」を含み、テキスト解析だと質問 B の回答と誤認しうる意地悪なケース
   const answer = 'const greeting = "hello";\nconsole.log(greeting);';
   const resultText = `User has provided the following answers:\n\n**Destination**: Staging\n**Example**: ${answer}`;
   const legacyText =
@@ -26,6 +43,7 @@ test('completed questions stay visible outside Processed after reload', async ({
       userTextEvent('Please confirm the destination and example code.', {
         id: 1,
       }),
+      // 【補足】質問の前後に置く通常のツール呼び出し。これらは「処理済みステップ」に折りたたまれ、既定では見えない。
       toolCallEvent(
         'before',
         'grep_search',
@@ -33,6 +51,7 @@ test('completed questions stay visible outside Processed after reload', async ({
         { id: 2 },
       ),
       {
+        // 【補足】回答済みの質問（2 問）の開始イベントと結果イベント（id 4）。結果には構造化された answers が入る。
         id: 3,
         v: 1,
         type: 'session_update',
@@ -92,6 +111,8 @@ test('completed questions stay visible outside Processed after reload', async ({
         },
       },
       {
+        // 【補足】旧形式: 完了済みで rawOutput に文字列だけを持つ質問。Q&A として構造化できないので、
+        // 「Asked 1 question」の折りたたみボタンの中に生テキストのまま表示される。
         id: 5,
         v: 1,
         type: 'session_update',
@@ -121,6 +142,8 @@ test('completed questions stay visible outside Processed after reload', async ({
         },
       },
       toolCallEvent(
+        // 【補足】2 問中 1 問（A）だけ回答された質問。回答文に「**B**:」が含まれても、構造化 answers に基づいて
+        // 質問 A だけを表示し、質問 B は出さないことを確認する。
         'partial-ask',
         'ask_user_question',
         {
@@ -153,6 +176,8 @@ test('completed questions stay visible outside Processed after reload', async ({
   });
   await page.goto(`/session/${encodeURIComponent(scenario.sessionId)}`);
 
+  // 【補足】1 周目は初回表示、2 周目はリロード後。同じアサーションを両方で通すことで、
+  // リロード（＝デーモンからの再生）でも表示が変わらないことを確かめる。
   for (const reloaded of [false, true]) {
     if (reloaded) await page.reload();
     await expect(page.locator('[data-web-shell-root]')).toBeVisible();
@@ -177,6 +202,8 @@ test('completed questions stay visible outside Processed after reload', async ({
     const codeAnswer = questionRow.locator('dd').nth(1);
     await expect(codeAnswer).toHaveText(answer);
     await expect(codeAnswer).toHaveCSS('white-space', 'pre-wrap');
+    // 【補足】レイアウト検証: 回答は質問より下に配置され、回答の吹き出しの右端はユーザーメッセージの吹き出しの右端と
+    // 1px 以内で揃う（＝ユーザーの発言として右寄せ表示される）。
     const questionBox = await question.boundingBox();
     const answerBox = await questionRow.locator('dd').first().boundingBox();
     expect(answerBox!.y).toBeGreaterThanOrEqual(
@@ -197,6 +224,7 @@ test('completed questions stay visible outside Processed after reload', async ({
           answerBubble!.width,
       ),
     ).toBeLessThanOrEqual(1);
+    // 【補足】前後の grep_search 2 件は「Expand steps（2 tool calls）」に折りたたまれ、生のツール結果テキストは表示されない。
     await expect(
       list.getByRole('button', { name: 'Expand steps', exact: true }),
     ).toBeVisible();
@@ -212,6 +240,8 @@ test('completed questions stay visible outside Processed after reload', async ({
     await expect(partialRow.locator('dt')).toHaveText(['Question A?']);
     await expect(partialRow.locator('dd')).toHaveText([partialAnswer]);
     await expect(partialRow).not.toContainText('Question B?');
+    // 【補足】旧形式の質問は「Asked 1 question」ボタン（初期は閉じた状態）として、回答吹き出しより左（エージェント側）に表示される。
+    // 開くと生テキストが見え、Q&A 構造（dt）は無い。
     const legacySummary = list
       .getByRole('button')
       .filter({ hasText: 'Asked 1 question' });
@@ -229,6 +259,7 @@ test('completed questions stay visible outside Processed after reload', async ({
     await expect(legacyRow.locator('dt')).toHaveCount(0);
     await legacySummary.click();
     await expect(legacySummary).toHaveAttribute('aria-expanded', 'false');
+    // 【補足】ステップを展開・折りたたみしても、回答済み質問は常に 1 つだけ表示されたまま（重複や消失が無い）ことを確認する。
     await expect(list).not.toContainText('before-question');
     await expect(list).not.toContainText('after-question');
     await list
@@ -242,6 +273,8 @@ test('completed questions stay visible outside Processed after reload', async ({
     await expect(question).toBeVisible();
     await expect(question).toHaveCount(1);
   }
+  // 【補足】ライブ（再生ではなく実行中）の質問イベント。開始時点（in_progress）では回答が無いので Q&A（dt）は出ず、
+  // 同じ toolCallId の tool_call_update（completed + 構造化回答）が届くと Q&A になる。ターン完了後も表示が残ることを確認する。
   const liveQuestion = {
     sessionUpdate: 'tool_call',
     toolCallId: 'live-ask',
@@ -298,6 +331,8 @@ test('completed questions stay visible outside Processed after reload', async ({
     fullPage: true,
   });
   await daemon.sendEvent({
+    // 【補足】回答待ちの質問: ツール開始（pending、準備中フェーズ）→ permission_request で質問パネルを表示させる。
+    // ask_user_question はデーモンの権限要求（permission request）の仕組みで、ユーザーの回答を受け取る。
     id: 14,
     v: 1,
     type: 'session_update',
@@ -333,6 +368,7 @@ test('completed questions stay visible outside Processed after reload', async ({
       options: [{ optionId: 'submit', label: 'Submit', kind: 'allow_once' }],
     },
   });
+  // 【補足】質問パネルの Collapse/Expand ボタンの表示文言と aria-expanded（スクリーンリーダー向けの開閉状態）を検証する。
   const panel = page.locator('[data-web-shell-ask-panel]');
   const collapse = panel.getByRole('button', { name: 'Collapse', exact: true });
   await expect(collapse).toHaveText('Collapse');
@@ -350,6 +386,8 @@ test('completed questions stay visible outside Processed after reload', async ({
     fullPage: true,
   });
   await daemon.sendEvent({
+    // 【補足】permission_resolved（回答が送信された）→ ツール結果、の順で届くと、そのツール行が Q&A 表示になり、
+    // LLM 向けの生テキスト（User has provided ...）は表示しないことを確認する。
     id: 16,
     v: 1,
     type: 'permission_resolved',

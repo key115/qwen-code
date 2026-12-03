@@ -19,6 +19,17 @@ import {
   type AssistantFeedbackStore,
 } from './assistantFeedback';
 
+// 【補足】このファイルの役割: utils/assistantFeedback.ts（AI 回答への 👍/👎 評価機能）の単体テスト。
+// ユーザーが各ターンの回答に付けた評価（'up' / 'down'）を、ブラウザの localStorage に
+// `{ [sessionId]: { [turnId]: 'up' | 'down' } }` 形式で保存する。主な検証内容:
+// - 読み込み: 壊れた JSON・別バージョンの形式・localStorage 自体の例外でも落ちず、空として扱う。
+// - 書き込み: 保存失敗（容量超過など）でも例外を投げず、最新 MAX_ASSISTANT_FEEDBACK_SESSIONS 件の
+//   セッションだけを残す（古いものから削除して容量を抑える）。
+// - 機能の有効判定、ホストアプリへの評価通知（ハンドラーの例外を握りつぶす）、
+//   評価対象のユーザープロンプト要約の作り方。
+// 冒頭の `@vitest-environment jsdom` で window.localStorage が使えるブラウザ風環境にしている。
+
+// 【補足】指定したセッション ID それぞれに 'turn-1': 'up' を 1 件ずつ持つストアを作るヘルパー。
 function storeOf(sessionIds: readonly string[]): AssistantFeedbackStore {
   const store: AssistantFeedbackStore = {};
   for (const sessionId of sessionIds) {
@@ -31,6 +42,7 @@ function sessionIds(n: number): string[] {
   return Array.from({ length: n }, (_, index) => `session-${index}`);
 }
 
+// 【補足】テスト間で保存内容やスパイ（spyOn で差し替えた関数）が残らないよう、前後で初期化する。
 beforeEach(() => {
   window.localStorage.clear();
 });
@@ -49,6 +61,8 @@ describe('readAssistantFeedbackStore', () => {
     });
   });
 
+  // 【補足】JSON でない・評価値が不正（'maybe'）・オブジェクトでない、のいずれも「評価なし」扱い。
+  // 一部だけ推測で読み取るより、何も表示しない方が安全という方針。
   it('degrades to nothing marked instead of guessing', () => {
     window.localStorage.setItem(ASSISTANT_FEEDBACK_STORAGE_KEY, 'not json');
     expect(readAssistantFeedbackStore()).toEqual({});
@@ -71,6 +85,8 @@ describe('readAssistantFeedbackStore', () => {
     expect(readAssistantFeedbackStore()).toEqual({});
   });
 
+  // 【補足】プライベートブラウズやセキュリティ設定で localStorage へのアクセスが例外になる環境を、
+  // Storage.prototype.getItem のスパイで再現している。
   it('survives a localStorage that refuses to be read', () => {
     const getItem = vi
       .spyOn(Storage.prototype, 'getItem')
@@ -80,6 +96,8 @@ describe('readAssistantFeedbackStore', () => {
     expect(readAssistantFeedbackStore()).toEqual({});
     // Positive control: without this the assertion above passes on an empty
     // localStorage even if the spy never intercepts.
+    // （訳）陽性対照（positive control）: これがないと、スパイが一度も割り込まなかった場合でも
+    // localStorage が空なので上の検証は通ってしまう。
     expect(getItem).toHaveBeenCalled();
   });
 });
@@ -99,6 +117,8 @@ describe('writeAssistantFeedbackStore', () => {
     expect(warn).toHaveBeenCalled();
   });
 
+  // 【補足】12 セッション分を書き込むと、上限（MAX_ASSISTANT_FEEDBACK_SESSIONS = 10 件）を超えた
+  // 古い先頭 2 件（session-0, session-1）が削除される。
   it('keeps only the most recent sessions', () => {
     writeAssistantFeedbackStore(storeOf(sessionIds(12)));
     const stored = readAssistantFeedbackStore();
@@ -108,6 +128,8 @@ describe('writeAssistantFeedbackStore', () => {
 });
 
 describe('setAssistantFeedbackRating', () => {
+  // 【補足】評価の付与 → 変更 → 解除（null）を確認する。解除で空になったセッションはキーごと消える。
+  // 関数は元のストアを書き換えず新しいオブジェクトを返す（イミュータブル更新、React の state 向け）。
   it('marks, switches, and clears a turn', () => {
     const marked = setAssistantFeedbackRating({}, 'session-1', 'turn-1', 'up');
     expect(marked).toEqual({ 'session-1': { 'turn-1': 'up' } });
@@ -132,6 +154,8 @@ describe('setAssistantFeedbackRating', () => {
       'down',
     );
     // Adding one more session must drop the stalest one, not the just-edited.
+    // （訳）セッションを 1 つ追加したら、削除されるのは最も古いものであって、今編集したものではない。
+    // 【補足】session-0 は最古だったが評価を編集したことで「最新」に移動し、代わりに session-1 が消える。
     writeAssistantFeedbackStore({
       ...edited,
       'session-10': { 'turn-1': 'up' },
@@ -150,7 +174,12 @@ describe('setAssistantFeedbackRating', () => {
   });
 });
 
+// 【補足】評価ボタンを表示するかの判定。ホストが options で有効化しており、セッションがあり、
+// 対話モード（interactive）の画面である場合だけ表示する。
 describe('shouldOfferAssistantFeedback', () => {
+  // 【補足】既定値（interactive / session-1 / options: {}）に、指定した項目だけ上書きして呼ぶヘルパー。
+  // `'sessionId' in overrides` で「キー自体が渡されたか」を見ているので、
+  // `{ sessionId: undefined }` を明示すれば「セッションなし」を表現できる（?? では区別できない）。
   const offer = (overrides: {
     renderMode?: 'interactive' | 'readonly' | 'document';
     sessionId?: string;
@@ -184,7 +213,9 @@ describe('shouldOfferAssistantFeedback', () => {
   });
 });
 
+// 【補足】ホストへ評価を通知するとき、「どのプロンプトへの回答か」を短い文字列で添えるための要約処理。
 describe('describeFeedbackUserMessage', () => {
+  // 【補足】長いプロンプトは末尾 100 文字を残す（先頭ではなく、直前の具体的な依頼が残りやすい末尾）。
   it('keeps the tail of a long prompt', () => {
     const prompt = `${'a'.repeat(150)}TAIL`;
     const described = describeFeedbackUserMessage({ content: prompt });
@@ -198,6 +229,7 @@ describe('describeFeedbackUserMessage', () => {
     ).toEqual({ text: 'hello', timestamp: 42 });
   });
 
+  // 【補足】文字のないプロンプトは添付内容で表す: '[图片]' = 画像、'[附件]' = 添付ファイル（中国語の固定ラベル）。
   it('names what a text-less prompt carried', () => {
     expect(
       describeFeedbackUserMessage({ content: '', images: [{}] }).text,
@@ -221,6 +253,8 @@ describe('describeFeedbackUserMessage', () => {
   });
 });
 
+// 【補足】メッセージ一覧から指定 ID のユーザー発言（またはユーザーが実行したシェルコマンド）を探して要約する。
+// assistant のメッセージや存在しない ID なら、推測せず空文字を返す。
 describe('feedbackUserMessageOf', () => {
   const messages = [
     { id: 'u1', role: 'user', content: 'first prompt', timestamp: 10 },
@@ -266,6 +300,8 @@ describe('notifyAssistantFeedback', () => {
     expect(() => notifyAssistantFeedback(undefined, info)).not.toThrow();
   });
 
+  // 【補足】ホスト側ハンドラーが例外を投げても、評価自体は保存済みなので UI を壊さない。
+  // 例外は console.warn に記録するだけにする。
   it('swallows a throwing handler: the mark is already made', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     expect(() =>

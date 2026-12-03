@@ -11,6 +11,20 @@ import {
   hookEventSupportsMatcher,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割:
+// /hooks 管理ダイアログ用の定数・ヘルパー（constants.ts）のテスト。対象は
+// - getHookExitCodes: イベントごとの「フックの終了コード → 意味」一覧
+//   （ブロック可能なイベントは 0 / 2 / Other の 3 行、結果を待たない fire-and-forget
+//   なイベントは 2 行、未知のイベントは空配列）
+// - getHookShortDescription / getHookDescription: 一覧用の短い説明と、フックに渡る
+//   入力 JSON のフィールドを説明する詳細説明
+// - getTranslatedSourceDisplayMap: 設定元（Project/User/System/Extensions）の表示名
+// - DISPLAY_HOOK_EVENTS: 画面に並べるイベント一覧（全イベントを網羅していること）
+// - supportsMatchers: マッチャーを使えるイベントか（core の hookEventSupportsMatcher と一致）
+// - createEmptyHookEventInfo: フック未設定のイベント用の表示情報
+
+// 【補足】i18n の t() はキーをそのまま返すモックにして、英語の原文で検証する。
+// vi.mock は巻き上げられるため、下の import より後に書いてもモックが先に適用される。
 vi.mock('../../../i18n/index.js', () => ({
   t: vi.fn((key: string) => key),
 }));
@@ -30,6 +44,9 @@ describe('hooks constants', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】終了コード一覧のテスト群。2 はフックが処理をブロック（または stderr をモデルへ返す）
+  // する特別なコードで、それを解釈するイベントだけが 3 行（0 / 2 / Other）を持つ。
+  // 結果を処理しないイベント（Notification, SessionStart, PermissionDenied 等）は 0 / Other の 2 行。
   describe('getHookExitCodes', () => {
     it('should return exit codes for Stop event', () => {
       const exitCodes = getHookExitCodes(HookEventName.Stop);
@@ -120,6 +137,8 @@ describe('hooks constants', () => {
 
     it('should return exit codes for StopFailure event', () => {
       // Fire-and-forget per hookAggregator — both rows are documented as ignored.
+      // （訳）hookAggregator 上では実行して結果を待たない（fire-and-forget）扱いなので、
+      // 2 行とも「無視される」と説明されている。
       const exitCodes = getHookExitCodes(HookEventName.StopFailure);
       expect(exitCodes).toHaveLength(2);
       expect(exitCodes[0].code).toBe(0);
@@ -135,6 +154,7 @@ describe('hooks constants', () => {
     });
   });
 
+  // 【補足】イベント一覧に表示する短い説明のテスト群。未知のイベントでは空文字を返す。
   describe('getHookShortDescription', () => {
     it('should return description for PreToolUse', () => {
       const desc = getHookShortDescription(HookEventName.PreToolUse);
@@ -200,6 +220,9 @@ describe('hooks constants', () => {
     });
   });
 
+  // 【補足】詳細説明のテスト群。フックのコマンドが stdin で受け取る JSON のフィールド名
+  // （file_path, compact_summary 等）が説明に含まれることを確認する。フックを書く人が
+  // 入力の形を知るための情報なので、フィールド名の記載漏れを防ぐ。
   describe('getHookDescription', () => {
     it('should return description for PreToolUse', () => {
       const desc = getHookDescription(HookEventName.PreToolUse);
@@ -230,6 +253,8 @@ describe('hooks constants', () => {
       expect(desc).toContain('load_reason');
     });
 
+    // 【補足】UserPromptSubmit の説明では、モデルへ送られるプロンプト（"prompt"、展開後）と
+    // ユーザーが送信した時点のプロンプト（"submitted_prompt"）を区別して説明していること。
     it('should distinguish model-bound and submitted prompts', () => {
       const desc = getHookDescription(HookEventName.UserPromptSubmit);
       expect(desc).toContain('"prompt"');
@@ -257,6 +282,7 @@ describe('hooks constants', () => {
     });
   });
 
+  // 【補足】設定元 → 表示名の対応表。Project（ワークスペース）は「Local Settings」と表示する点に注意。
   describe('getTranslatedSourceDisplayMap', () => {
     it('should return mapping for all sources', () => {
       const map = getTranslatedSourceDisplayMap();
@@ -302,6 +328,8 @@ describe('hooks constants', () => {
       expect(DISPLAY_HOOK_EVENTS).toContain(HookEventName.InstructionsLoaded);
     });
 
+    // 【補足】core に新しいイベントが追加されたのに表示一覧へ追加し忘れる、という漏れを
+    // 件数比較で検出する。
     it('should include every hook event', () => {
       expect(DISPLAY_HOOK_EVENTS).toHaveLength(
         Object.values(HookEventName).length,
@@ -339,6 +367,9 @@ describe('hooks constants', () => {
       expect(supportsMatchers('unknown_event' as HookEventName)).toBe(false);
     });
 
+    // 【補足】UI 側の判定（supportsMatchers）と、実際にフックを振り分ける core 側の判定
+    // （hookEventSupportsMatcher）が全イベントで一致すること。食い違うと、画面ではマッチャーが
+    // 効くように見えるのに実際は無視される（またはその逆の）不整合が起きる。
     it('covers every HookEventName value and matches core dispatch', () => {
       for (const event of Object.values(HookEventName)) {
         expect(supportsMatchers(event)).toBe(hookEventSupportsMatcher(event));
@@ -346,6 +377,8 @@ describe('hooks constants', () => {
     });
   });
 
+  // 【補足】フックが 1 件も無いイベントの表示情報を作る関数のテスト群。説明・終了コードは
+  // 埋まっていて、matcherGroups だけが空配列になることを確認する。
   describe('createEmptyHookEventInfo', () => {
     it('should create empty info for PreToolUse', () => {
       const info = createEmptyHookEventInfo(HookEventName.PreToolUse);

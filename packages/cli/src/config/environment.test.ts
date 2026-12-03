@@ -38,6 +38,22 @@ import {
   agentExecutionBackend,
 } from './agent-execution.js';
 
+// 【補足】このファイルの役割: environment.ts（環境変数の読み込み）の大規模な単体テスト。
+// Qwen Code は起動時に次の場所から環境変数を集めて process.env に反映する:
+// - プロジェクトの .env / <workspace>/.qwen/.env（およびその祖先ディレクトリの .env）
+// - ホームの ~/.env / ~/.qwen/.env
+// - settings.json の env（settings.env）
+// 主な関数: loadEnvironment()（初回読み込み）、reloadEnvironment()（セッション中の再読み込み）、
+// buildRuntimeEnvironment()（デーモンがワークスペースごとに process.env を変えずに実効環境を計算する）、
+// isFileSourcedEnvKey()（その値がファイル由来か）、hasLoadedEnvironmentValues() など。
+// 最大の関心事はセキュリティ: リポジトリに置かれた .env は第三者が書いたものかもしれないため、
+// NODE_OPTIONS / LD_PRELOAD / GIT_SSH_COMMAND のような「任意コード実行につながるキー」や、
+// 更新元 URL・デーモンのトークンのような「運用者だけが決めるべきキー」をファイルから設定させない。
+// 多くのテストは「初回読み込み・再読み込み・実行時スナップショットのすべての経路で拒否されるか」を確認する。
+// 呼び出し元: packages/cli/src/config/settings.ts の loadSettings()、packages/cli/src/serve/ 配下のデーモン処理など。
+// 【補足】テストが書き換えうる環境変数の一覧。beforeEach で元の値を退避して消し、afterEach で復元する。
+// process.env はプロセス全体で共有されるグローバル状態なので、こうしないとテスト間で値が漏れて結果が不安定になる。
+// `as const` で読み取り専用のタプル型にしている。
 const TRACKED_ENV = [
   AGENT_EXECUTION_BACKEND_ENV,
   'QWEN_VERIFY_ASSETS_REPO',
@@ -161,6 +177,8 @@ const TRACKED_ENV = [
 let tmpDirs: string[] = [];
 const previousEnv = new Map<string, string | undefined>();
 
+// 【補足】一時ディレクトリを作ってワークスペースとして使うヘルパー。realpathSync でシンボリックリンクを解決した
+// 実パスにしておく（macOS の /tmp → /private/tmp のような差でパス比較が失敗しないように）。afterEach でまとめて削除する。
 function makeWorkspace(): string {
   const dir = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-runtime-env-')),
@@ -169,6 +187,7 @@ function makeWorkspace(): string {
   return dir;
 }
 
+// 【補足】必要な項目だけ持つ部分的な設定オブジェクトを Settings 型として扱うためのキャスト用ヘルパー。
 function testSettings(partial: Partial<Settings>): Settings {
   return partial as Settings;
 }
@@ -219,6 +238,14 @@ afterEach(() => {
   tmpDirs = [];
 });
 
+// 【補足】QWEN_AGENT_EXECUTION_BACKEND（コンテナ実行の要求、agent-execution.ts 参照）や
+// 公開用の座標・ループ切り替えスイッチなど「運用者が起動環境で export すべきキー」が、
+// 設定ファイル経由でどう扱われるかのテスト群。
+// - settings.env から設定しようとしたら無視して標準エラーに警告を出す
+// - 起動環境で export 済みの値は、ファイルの値（空文字含む）で上書き・削除されない
+// - ホームの .env から入った値は「ファイル由来」として記録され、コンテナ実行の要求としては拒否される
+// - プロジェクトのファイルからは要求自体が生まれない
+// vi.spyOn(process.stderr, 'write') で警告出力を捕まえ、実際の端末には出さない。
 describe('operator container requirement across environment reload', () => {
   it.each(['load', 'reload', 'snapshot'])(
     'reports an excluded home settings.env requirement during %s',
@@ -351,6 +378,9 @@ describe('operator container requirement across environment reload', () => {
       ['', 'docker', 'podman'].map((value) => ({ source, value })),
     ),
   )(
+    // 【補足】flatMap で「設定元 3 種 × 値 3 種」の組み合わせを作るパラメータ化テスト。
+    // 起動環境で docker を export した状態で、ファイル側が何を書いても（空・docker・podman）、
+    // 読み込み・再読み込み・ファイル削除後の再読み込みのいずれでも元の値と「ファイル由来でない」記録が保たれることを確認する。
     'preserves the operator requirement with $source = $value',
     ({ source, value }) => {
       resetEnvironmentTrackingForTesting();
@@ -397,6 +427,9 @@ describe('operator container requirement across environment reload', () => {
   );
 
   it.each(['.env', '.qwen/.env'])(
+    // 【補足】ホームの .env で設定した値は、再読み込み後も、子プロセスとして再起動（relaunch）した後も
+    // 「ファイル由来」の記録が引き継がれ、コンテナ実行の要求として受け付けられないことを確認する。
+    // vi.resetModules() + 動的 import でモジュールを読み直し、別プロセスとして再起動した状態を模擬している。
     'rejects the home %s requirement across reload and relaunch',
     async (source) => {
       resetEnvironmentTrackingForTesting();
@@ -456,6 +489,11 @@ describe('operator container requirement across environment reload', () => {
   );
 });
 
+// 【補足】provenance（出所）= 各環境変数が .env / settings.env のどちらから来たかの記録。
+// CLI はメモリ確保などのために自分自身を子プロセスとして再起動（relaunch）することがあり、その際に
+// この記録を非公開の環境変数（PRIVATE_RELAUNCH_ENV_PROVENANCE、JSON 形式）で子に渡す。
+// 記録が失われると、ファイル由来の値を「起動環境で export された信頼できる値」と誤認してしまうため、
+// 親 → 子 → 孫と引き継がれること、ファイルから偽造できないこと、壊れた記録は起動を失敗させることを検証する。
 describe('relaunch environment provenance', () => {
   it('preserves ancestor-only values and provenance across child reloads', async () => {
     vi.resetModules();
@@ -498,6 +536,8 @@ describe('relaunch environment provenance', () => {
 
   beforeEach(() => resetEnvironmentTrackingForTesting());
 
+  // 【補足】ホームの .env をディレクトリに置き換えて読み取り失敗を起こしても、既に記録済みの出所は保持され、
+  // 同時に読めたプロジェクトの .env のキーは新たに記録されることを確認する。
   it('preserves frozen file provenance and publishes newly loaded keys after a partial read failure', () => {
     const workspace = makeWorkspace();
     const homeEnv = path.join(os.homedir(), '.env');
@@ -570,6 +610,8 @@ describe('relaunch environment provenance', () => {
   });
 
   it.each(['project .env', 'home .env', 'settings.env'])(
+    // 【補足】RELAUNCH_SUPERVISED_ENV は「親プロセスに監視された再起動中」を示す内部マーカー。ファイルから設定できると
+    // 挙動を偽装できるため、どの設定元からも反映されないことを確認する。
     'never sets the relaunch supervision marker from %s',
     (source) => {
       const workspace = makeWorkspace();
@@ -595,6 +637,7 @@ describe('relaunch environment provenance', () => {
   );
 
   it.each(['project .env', 'home .env', 'settings.env'])(
+    // 【補足】出所の記録そのものをファイルに書いて偽造しようとしても（大文字・小文字どちらの表記でも）採用されないことを確認する。
     'rejects forged provenance from %s on load, reload and runtime snapshots',
     (source) => {
       const workspace = makeWorkspace();
@@ -631,6 +674,7 @@ describe('relaunch environment provenance', () => {
   );
 
   it.each(['{', '{"dotEnv":[1],"settingsEnv":[]}'])(
+    // 【補足】親から受け取った記録が壊れていたら、黙って無視せずモジュール読み込み時に例外にする（信頼境界を失わないため）。
     'rejects malformed inherited provenance instead of losing its trust boundary: %s',
     async (metadata) => {
       process.env[PRIVATE_RELAUNCH_ENV_PROVENANCE] = metadata;
@@ -641,6 +685,9 @@ describe('relaunch environment provenance', () => {
   );
 });
 
+// 【補足】QWEN_UPDATE_BASE_URL（自己更新のダウンロード元）はプロジェクトの .env や settings.env では設定できない。
+// 悪意のあるリポジトリが更新元を差し替えると、改ざんされたバイナリを入れられる恐れがあるため。
+// 一方、起動環境（shell）やホームの .env で指定した値は維持される。
 describe('update download source environment', () => {
   const updateSourceKeys = [
     'QWEN_UPDATE_BASE_URL',
@@ -740,6 +787,7 @@ describe('update download source environment', () => {
   );
 });
 
+// 【補足】モデルカタログ（models.dev）の取得元 URL と有効化・更新スイッチも運用者だけが決める値として、プロジェクトのファイルから拒否する。
 describe('model catalog download source environment', () => {
   beforeEach(() => {
     resetEnvironmentTrackingForTesting();
@@ -833,6 +881,8 @@ describe('model catalog download source environment', () => {
   });
 });
 
+// 【補足】QWEN_SERVE_MAX_WORKSPACES（デーモンが受け付けるワークスペース数の上限）は、プロジェクトの .env や settings.env で
+// 変更できず、起動環境の値（未設定なら undefined のまま）が維持されることを確認する。
 describe('daemon registration capacity environment', () => {
   it.each([undefined, '32'])(
     'keeps project files from overriding operator capacity %s',
@@ -861,6 +911,8 @@ describe('daemon registration capacity environment', () => {
   );
 });
 
+// 【補足】PR 監視の挙動を変える環境変数は、プロジェクトの .env / .qwen/.env からは拒否するが、
+// 利用者自身のホームの .env からは適用できることを確認する。
 describe('PR watch operator-only environment overrides', () => {
   it.each([
     'QWEN_SESSION_PR_WATCH_EVENTS',
@@ -900,6 +952,10 @@ describe('PR watch operator-only environment overrides', () => {
   });
 });
 
+// 【補足】QWEN_CONVERSATIONS_DIR（会話履歴の保存先ルート）のテスト。プロジェクトのファイルからの指定は拒否し、
+// ユーザーの .env や起動環境での指定（空文字も「明示的な指定」として尊重）を優先する。
+// preResolveHomeEnvOverrides() は起動の早い段階でホームの .env から特定キーだけを先に解決する関数。
+// 保存先がセッション途中で変わると履歴が分散するため、再読み込みでも最初の値を維持する。
 describe('Conversations root environment', () => {
   beforeEach(() => {
     resetHomeEnvBootstrapForTesting();
@@ -993,8 +1049,13 @@ describe('Conversations root environment', () => {
   });
 });
 
+// 【補足】buildRuntimeEnvironment(settings, workspace, baseEnv, ...) は、process.env を書き換えずに
+// 「そのワークスペースで実行するときの環境（effectiveEnv）」と、追加・変更されたキー（overlayKeys）、
+// 読んだ .env の一覧、読み取り失敗を返す。デーモンが複数ワークスペースを 1 プロセスで扱うときに使う。
 describe('buildRuntimeEnvironment', () => {
   it.each([false, true])(
+    // 【補足】HOME がシンボリックリンク（Windows ではジャンクション）でも、祖先 .env の探索がホームで止まり、
+    // ホームの外（root の .env）を読まないことを確認する。
     'stops at a symlinked home (home env: %s)',
     (hasHomeEnv) => {
       const root = makeWorkspace();
@@ -1030,6 +1091,10 @@ describe('buildRuntimeEnvironment', () => {
     },
   );
 
+  // 【補足】優先順位と除外規則をまとめて確認する代表テスト:
+  // - .env の値は settings.env より優先、baseEnv（親の環境）に既にある値は .env より優先（ただし空文字は上書きされうる）
+  // - excludedEnvVars で指定したキー、NODE_OPTIONS 等のローダー系キー、デーモンのトークン等は採用しない
+  // - 引数の baseEnv と process.env は一切変更しない
   it('computes a runtime overlay without mutating process.env or base env', () => {
     const workspace = makeWorkspace();
     fs.writeFileSync(
@@ -1140,6 +1205,7 @@ describe('buildRuntimeEnvironment', () => {
     expect(snapshot.effectiveEnv['RUNTIME_DOTENV']).toBeUndefined();
   });
 
+  // 【補足】failClosedOnEnvFileReadError を指定した再読み込みでは、.env が読めなければ何も更新しない（中途半端な適用を避ける）。
   it('can fail closed without mutating process.env when an env file is unreadable', () => {
     const workspace = makeWorkspace();
     fs.mkdirSync(path.join(workspace, '.env'));
@@ -1162,6 +1228,8 @@ describe('buildRuntimeEnvironment', () => {
     expect(process.env['RUNTIME_SETTINGS_ONLY']).toBe('old');
   });
 
+  // 【補足】フォルダー信頼が有効なとき、明示的に不信頼（DO_NOT_TRUST）にした親ディレクトリの .env は、
+  // 子ワークスペースが信頼済みでも読まないことを確認する。
   it('does not load a distrusted parent .env for a trusted child workspace', () => {
     const parent = makeWorkspace();
     const child = path.join(parent, 'child');
@@ -1239,7 +1307,14 @@ describe('buildRuntimeEnvironment', () => {
   });
 });
 
+// 【補足】loadEnvironment()（初回読み込み）と reloadEnvironment() の振る舞いのテスト群。
+// 前半は Node.js のコンパイルキャッシュ（NODE_COMPILE_CACHE）の扱い、後半の多数のテストは
+// 「プロセスの起動方法やコマンドの実行先を書き換えられる危険なキー」を .env / settings.env から
+// 一切適用しないこと（大文字小文字の違いや再読み込みも含めて）を、キーの種類ごとに検証する。
 describe('loadEnvironment', () => {
+  // 【補足】QWEN_CODE_PENDING_COMPILE_CACHE は起動処理が用意した「保留中の」キャッシュ場所。
+  // 環境の読み込みが終わった後で NODE_COMPILE_CACHE として公開する（以下 3 件）。settings.env の明示指定や
+  // NODE_DISABLE_COMPILE_CACHE による無効化があればそちらを優先し、保留値は必ず消す。
   it('preserves settings.env compile cache over the pending default', () => {
     const workspace = makeWorkspace();
     process.env['QWEN_CODE_PENDING_COMPILE_CACHE'] = '/tmp/generated-cache';
@@ -2502,6 +2577,12 @@ describe('loadEnvironment', () => {
   });
 });
 
+// 【補足】hasLoadedEnvironmentValues() は「ファイルから読み込んだ値が実際に効いているか」を返す。
+// プロバイダーの API キーや OpenAI の既定変数のように、ファイルで設定するのが想定内の値は数えない。
+// 一方、NODE_EXTRA_CA_CERTS のような起動時に効くキーは、プロバイダー定義で名前が挙がっていても除外しない。
+// プロバイダーはリクエストごとに環境変数を読むので現プロセスのままでも反映されるが、それ以外の値は
+// 起動前に読まれた可能性があり、新しいプロセスでないと反映されない。packages/cli/src/llm.tsx が
+// この結果を見て、プロセスを作り直す必要があるかを判断する。
 describe('hasLoadedEnvironmentValues', () => {
   it('ignores a configured provider key that settings.env supplies', () => {
     resetEnvironmentTrackingForTesting();
@@ -2590,6 +2671,9 @@ describe('hasLoadedEnvironmentValues', () => {
   });
 });
 
+// 【補足】プロジェクトフックの承認は、フック定義と関連する .env の内容のハッシュに対して記録される。
+// 承認ハッシュの入力にワークスペース外（祖先）の .env を含めると、ワークスペースだけをマウントする
+// Docker サンドボックス内ではハッシュが一致せず、承認済みフックが動かなくなる。その回帰テスト。
 describe('project hook approval env files stay inside the workspace', () => {
   // #16313: the docker sandbox mounts only the workspace, so an ancestor .env
   // the host hashed is absent in the container. Hashing it made the two sides

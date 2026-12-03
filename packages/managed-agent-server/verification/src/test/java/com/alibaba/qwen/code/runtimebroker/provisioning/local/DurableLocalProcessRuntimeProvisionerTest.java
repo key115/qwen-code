@@ -47,14 +47,32 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: 「永続（durable）モード」の LocalProcessRuntimeProvisioner のテスト。
+// ローカルプロセス方式では、Broker が Runtime ワーカーを同じホスト上の子プロセス（node など）として起動する。
+// 永続モードでは、起動したワーカーの登録情報（PID・プロセス開始時刻の識別子・状態・エンドポイント）を
+// LocalRuntimeStore（provisioning/local/LocalRuntimeStore.java）が状態ディレクトリ内の JSON ファイルに保存し、
+// Broker が再起動しても同じワーカーを引き継げる（adopt）ようにする。
+// 主な検証観点:
+// - 再起動後の引き継ぎ・並行する観測者でも同じワーカーを使い続ける
+// - PID 再利用・ホスト/起動セッションの変化・記録の破損などでは、無関係なプロセスを殺したり、
+//   「書き込みは止まった」と誤って証明したり、ワーカーを再起動したりしない（安全側に倒す）
+// - 運用者による停止証明（attestOperatorStop）や drain 停止（stopDrained）の厳密さ
+// 状態の遷移: INTENT（起動予定）→ LAUNCHING（起動中）→ REGISTERED（PID 登録済み）→ READY → RETIRED（廃止・墓標）。
+// ワーカーには src/test/resources/fake-attestation-worker.mjs（起動プロトコルを話す偽ワーカー）を使う。
+// POSIX のファイル権限やプロセス機能に依存するため Windows では無効（@DisabledOnOs）。
 @DisabledOnOs(OS.WINDOWS)
 class DurableLocalProcessRuntimeProvisionerTest {
+    // 【補足】テスト用の固定ホスト識別子: hostId（マシン ID）・bootId（起動セッション ID）・
+    // PID 名前空間・時刻名前空間。いずれかが変わると「別ホスト/再起動後」とみなされる。
+    // package-private（修飾子なし）の static なので、同じパッケージの他テストからも使われる。
     static final LocalRuntimeStore.HostIdentity HOST = new LocalRuntimeStore.HostIdentity(
             "a".repeat(32), "11111111-1111-1111-1111-111111111111", "pid:[1]", "time:[1]");
     private static final RuntimeProvisionSeed SEED = RuntimeProvisionSeed.create("binding", 1);
     private static final HttpRuntimeTransport TRANSPORT = new HttpRuntimeTransport();
+    // 【補足】@TempDir: JUnit がテストごとに一時ディレクトリを作って注入し、終了後に削除する。状態ディレクトリとして使う。
     @TempDir
     Path directory;
+    // 【補足】テスト中に起動したワーカープロセス。@AfterEach で確実に強制終了し、プロセスの取り残しを防ぐ。
     private final List<ProcessHandle> workers = new ArrayList<>();
 
     @AfterEach
@@ -65,6 +83,11 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】macOS 形式のホスト識別子（名前空間が "macos"）で、hostId または bootId が変わった場合のテスト。
+    // 別ホスト/再起動後のプロビジョナーは、元のワーカーを引き継がず（UNKNOWN）、drain 停止もせず、
+    // 元のワーカーは生きたまま・登録は READY のまま残ることを確認する。
+    // hostId が変わった場合は運用者による登録確認・停止証明も拒否する（別マシンの記録は信用できない）。
+    // bootId だけ変わった場合（同一マシンの再起動）は登録確認は通る。
     @ParameterizedTest
     @ValueSource(strings = {"host", "boot"})
     void macIdentityChangeCannotAdoptStopOrAttestTheOriginalWorker(String changedField) throws Exception {
@@ -98,6 +121,9 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】macOS 実機専用（@EnabledOnOs(OS.MAC)）。実際のホスト識別子と LocalProcessRuntimeProvisioner.durable() で
+    // ワーカーを起動し、プロビジョナーを作り直しても READY として引き継げること、
+    // stopDrained でそのワーカーだけを確実に停止し、登録上もプロセス不在になることを確認する。
     @org.junit.jupiter.api.condition.EnabledOnOs(OS.MAC)
     @Test
     void nativeMacDurableWorkerIsAdoptedAcrossBrokerRestartAndStoppedExactly() throws Exception {
@@ -124,6 +150,12 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】通常要求・managed context 要求の両方で:
+    // 1. ハンドルは版 2（永続モードの形式）で、provision を繰り返しても同じエンドポイントが返る
+    // 2. 状態ディレクトリのどのファイルにもトークン（認証情報）が書かれていない
+    // 3. close してもワーカーは止まらない（切り離すだけ）
+    // 4. 2 つの新しいプロビジョナー（再起動後の Broker と並行する観測者）がどちらも READY と判定でき、
+    //    片方の release や close が、もう片方の lease を無効にしない
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void restartAndConcurrentObserversKeepTheSameWorker(boolean managed) throws Exception {
@@ -156,6 +188,9 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】ワーカーは READY を出力したが、登録を READY に更新する前に中断された（REGISTERED で止まった）状況を再現する。
+    // 別のプロビジョナーが reconcile すると、ワーカーの出力から READY を回復し、登録も READY に進めることを確認する。
+    // store.locked(...) は記録ファイルのロックを取ってコールバックを実行するヘルパーで、ここでは状態の書き換えに使う。
     @Test
     void recoversReadyOutputWhenPublicationWasInterrupted() throws Exception {
         var request = request(true);
@@ -175,12 +210,21 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】Linux 専用。登録済みのワーカーが「ゾンビプロセス」（終了したが親が回収していないプロセス）だった場合のテスト。
+    // JDK の ProcessHandle.isAlive() はゾンビも生存とみなすため、/proc/<pid>/stat の状態欄で判定する必要がある。
+    // 手順:
+    // 1. sh の子に 0.1 秒で終わる sleep を作り、親は exec で別の sleep に置き換わる → 子が回収されずゾンビになる
+    // 2. /proc の stat に ") Z " が現れるまで最大 5 秒待ってゾンビを見つける
+    // 3. その PID を REGISTERED として登録し、provision すると 409・再試行不可で失敗し、登録は RETIRED になる
+    // 4. 以降の provision はブロックされ、reconcile は（lease なし）CONFLICT /（lease あり）NOT_FOUND + 喪失証拠を返す
+    // 5. 代わりのワーカー（replacement ファイルを作るコマンド）は一度も起動されない
     @org.junit.jupiter.api.condition.EnabledOnOs(OS.LINUX)
     @Test
     void registeredZombieIsRetiredBeforeWaitingForReady() throws Exception {
         var request = request(false);
         var store = store();
         Path replacement = directory.resolve("replacement-worker");
+        // 【補足】バックグラウンドの sleep 0.1 がゾンビになる子プロセス。
         Process parent = new ProcessBuilder("/bin/sh", "-c",
                 "/bin/sleep 0.1 & exec /bin/sleep 60").start();
         try (var provider = new LocalProcessRuntimeProvisioner(
@@ -226,6 +270,7 @@ class DurableLocalProcessRuntimeProvisionerTest {
             assertEquals(RuntimeObservation.Outcome.CONFLICT, observation.getOutcome());
             assertNull(observation.getStopEvidence());
             var lease = new RuntimeLease(SEED.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:9"),
+                    // 【補足】↑ 公開済みだった体の lease（ポート 9 は discard ポートで、実際には使わない）。
                     SEED.getToken(), SEED.getLeaseId(), SEED.getEpoch());
             var lost = await(provider.reconcile(request, SEED, handle, lease));
             assertEquals(RuntimeObservation.Outcome.NOT_FOUND, lost.getOutcome());
@@ -238,6 +283,10 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】RuntimeBrokerService + H2 DB を使った結合テスト。ワーカーは起動済みだが、DB の binding には
+    // lease が保存されていない（PROVISIONING のまま、または RECOVERY_BLOCKED）状態で Broker が落ちた想定。
+    // 再起動後の Broker が warm すると、同じ binding・同じエンドポイント・同じトークンで READY として
+    // 既存ワーカーを引き継ぐ（新しいワーカーを起動しない）ことを確認する。
     @ParameterizedTest
     @ValueSource(strings = {"PROVISIONING", "RECOVERY_BLOCKED"})
     void brokerAdoptsARegisteredStartupWithoutASavedLease(String state) throws Exception {
@@ -275,6 +324,12 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】運用者による停止証明（attestOperatorStop）のテスト。自動復旧できない binding を運用者が手で片付けるとき、
+    // 「そのワーカーが本当に止まった」ことを確認してから登録を RETIRED（墓標: tombstone）にする。
+    // 1. ワーカー（sleep 30）が生きている間は証明を拒否し、登録は READY のまま
+    // 2. ワーカーを終了させると証明が成功し、NOT_FOUND + 停止証拠（source=operator-attested:<recoveryId>）を返す
+    // 3. 同じ recoveryId で再度呼ぶと同じ証拠 ID が返る（冪等）
+    // 4. 登録ファイルを削除すると、以降の登録確認は失敗する（証拠なしに片付けない）
     @Test
     void operatorStopRequiresTheExactWorkerToExitBeforeTombstoning() throws Exception {
         var scope = new RuntimeScope("tenant", "workspace", "1", directory.toString(),
@@ -287,6 +342,7 @@ class DurableLocalProcessRuntimeProvisionerTest {
             Process worker = new ProcessBuilder("sh", "-c", "sleep 30").start();
             workers.add(worker.toHandle());
             var lease = new RuntimeLease(SEED.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:9"),
+                    // 【補足】↑ sleep プロセスを READY のワーカーとして登録するための形式上の lease。
                     SEED.getToken(), SEED.getLeaseId(), SEED.getEpoch());
             store.locked(request, SEED, handle, false, (resource, original) -> {
                 resource.save(new LocalRuntimeStore.Registration(handle, LocalRuntimeStore.State.READY,
@@ -318,6 +374,9 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】同じマシンが再起動した後（bootId だけ変化）なら、運用者の停止証明を完了できることを確認する。
+    // 再起動で元のプロセスは確実に消えているので、たまたま同じ PID のプロセスが動いていても（PID 再利用）停止済みと判断できる。
+    // 一方、別マシン（hostId も変化）のプロビジョナーからは登録確認・停止証明とも拒否され、登録は READY のまま。
     @Test
     void operatorStopCanCompleteAfterSameHostReboot() throws Exception {
         var scope = new RuntimeScope("tenant", "workspace", "1", directory.toString(),
@@ -330,6 +389,7 @@ class DurableLocalProcessRuntimeProvisionerTest {
             var worker = new ProcessBuilder("sh", "-c", "sleep 30").start();
             workers.add(worker.toHandle());
             var lease = new RuntimeLease(SEED.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:9"),
+                    // 【補足】↑ 形式上の lease（ポート 9 には接続しない）。
                     SEED.getToken(), SEED.getLeaseId(), SEED.getEpoch());
             store.locked(request, SEED, handle, false, (resource, registration) -> {
                 resource.save(new LocalRuntimeStore.Registration(handle, LocalRuntimeStore.State.READY,
@@ -363,6 +423,9 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】ワーカーが予期せず死んだ場合（Workspace へ書き込んでいた途中の記録が失われ得る）のテスト。
+    // reconcile は NOT_FOUND + 喪失証拠（lossEvidence）を返すが、停止証拠（stopEvidence: 書き込みが正常に止まった証明）
+    // は出さない。登録は RETIRED（墓標）として残り、同じ seed での再 provision はブロックされる。
     @Test
     void journalLossLeavesTombstoneAndNeverClaimsWritersStopped() throws Exception {
         var request = request(false);
@@ -384,6 +447,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】lease を公開する前（Broker が lease を保存する前）にワーカーが死んだ場合は、まだ誰も使っていないので
+    // 喪失証拠なしの CONFLICT（終端状態）とし、登録を RETIRED にする。
     @Test
     void deadWorkerBeforeLeasePublicationIsTerminalWithoutLossEvidence() throws Exception {
         var request = request(true);
@@ -402,6 +467,9 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】PID 再利用のテスト。登録の PID をテスト実行中の JVM 自身の PID に、開始時刻識別子を偽の値に書き換える。
+    // PID は一致しても開始時刻が違うので「別プロセス」と判定し、NOT_FOUND を返すが、そのプロセス（JVM）を殺さず、
+    // 停止証拠も出さないことを確認する。PID だけで判定すると無関係なプロセスを kill してしまう危険がある。
     @Test
     void pidReuseDoesNotKillTheUnrelatedProcessOrProveWritersStopped() throws Exception {
         var request = request(false);
@@ -421,6 +489,9 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】登録ファイルが削除・破損・権限変更（他人が読める）・シンボリックリンク化された、またはロックファイルが
+    // 削除された場合、その記録は信用できないので、引き継ぎ（CONFLICT）も作り直し（ensureResource / provision）も拒否する。
+    // 稼働中のワーカーは殺さない。switch の -> 構文は Java 14+ の switch 式（break 不要）。
     @ParameterizedTest
     @ValueSource(strings = {"missing", "corrupt", "permission", "symlink", "lock"})
     void unsafeRecordsCannotBeAdoptedOrRecreated(String damage) throws Exception {
@@ -451,6 +522,9 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】LAUNCHING（起動途中）で止まった登録は、PID が分からず安全に引き継げないので終端（provision ブロック・CONFLICT）。
+    // 一方、別スレッドが記録のロックを握っている間の reconcile は、何も断定できないので UNKNOWN を返す
+    // （ロック中＝誰かが作業中かもしれない）。CountDownLatch で「ロック取得済み」「解放してよい」を同期している。
     @Test
     void interruptedLaunchingIsTerminalButBusyLocksProveNothing() throws Exception {
         var request = request(false);
@@ -487,6 +561,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】起動前（INTENT）または廃止済み（RETIRED）の登録で lease も無い場合、reconcile は喪失証拠なしの CONFLICT。
+    // ワーカーを新たに起動することもない。
     @ParameterizedTest
     @ValueSource(strings = {"INTENT", "RETIRED"})
     void unstartedRegistrationWithoutLeaseIsTerminal(String state) throws Exception {
@@ -505,6 +581,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】Linux 形式のホスト識別子で hostId・bootId・PID 名前空間・時刻名前空間のいずれかが変わった場合、
+    // PID や開始時刻の意味が変わる（コンテナ移動など）ため、引き継ぎも再起動もせず UNKNOWN とする。元のワーカーは生きたまま。
     @ParameterizedTest
     @ValueSource(strings = {"host", "boot", "namespace", "time-namespace"})
     void hostOrBootChangeCannotAdoptOrRelaunch(String changedField) throws Exception {
@@ -526,6 +604,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】同じハンドルを別の要求（managed context 版）で reconcile すると CONFLICT。
+    // 版 1 の古い形式のハンドルは起動時復旧の対象外で、reconcile は UNKNOWN（判断しない）になる。
     @Test
     void refusesPlacementDriftAndOldHandles() throws Exception {
         var request = request(false);
@@ -543,6 +623,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】状態ディレクトリが他ユーザーから読める権限（rwxr-xr-x）なら LocalRuntimeStore の作成を拒否する。
+    // 不正な形式の hostId も拒否し、Linux 以外で linux() 識別子を取ろうとすると失敗する。
     @Test
     void rejectsUnsafeDirectoryAndInvalidOsIdentity() throws Exception {
         Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwxr-xr-x"));
@@ -553,6 +635,9 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】Linux のプロセス開始時刻識別子の解析テスト。/proc/<pid>/stat の形式は「PID (コマンド名) 状態 ...」で、
+    // 22 番目の欄が開始時刻（起動からのクロック tick 数）。コマンド名には空白・改行・括弧が含まれ得るため、
+    // 「最後の閉じ括弧」より後ろを欄として数える必要がある。欄が足りない・数値でない場合は拒否する。
     @Test
     void linuxIdentityUsesRawTicksAfterTheLastCommandParenthesis() {
         String fields = "S " + "0 ".repeat(18) + "987654321 0 0";
@@ -566,6 +651,12 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】「プロセスが存在しない」と断定してよい条件のテスト（linuxProcessAbsent）。
+    // - 開始 tick が一致 → 存在（false）。不一致 → 別プロセスなので元は不在（true）
+    // - 状態が Z（ゾンビ）/ X・x（終了）→ 不在
+    // - 解析できない内容、ENOENT 以外の読み取り失敗（ディレクトリを渡す）→ 不確かなので不在とは言わない（false）
+    // - ファイルが存在しない（ENOENT）→ 不在
+    // 不在を誤って断定すると、生きているワーカーを「止まった」と扱ってしまうため、疑わしい場合は false にする。
     @Test
     void unreadableOrMalformedProcStatCannotProveDeath() throws Exception {
         Path stat = directory.resolve("stat");
@@ -586,6 +677,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         assertTrue(LocalRuntimeStore.linuxProcessAbsent(stat, "ticks:987654321"));
     }
 
+    // 【補足】偽ワーカーに --ready-version=1.9（不正な版）の ready 記録を出させる。Broker は起動失敗
+    // （503 runtime_provision_failed）とし、そのワーカープロセスを終了・回収（reap）し、登録を RETIRED にする。
     @Test
     void anInvalidReadyRecordReapsTheWorkerAndRetiresTheBinding() throws Exception {
         var request = request(false);
@@ -610,6 +703,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】managed context の ready 記録が版の検証（2.0000000000000001 は 2 と厳密には一致しない）で拒否された場合も、
+    // 記録ストアの競合（conflict）ではなく「起動失敗」（503 runtime_provision_failed・再試行不可）として報告することを確認する。
     @Test
     void aManagedContextReadyRejectionIsAProvisionFailureNotAStoreConflict() throws Exception {
         var request = request(true);
@@ -627,6 +722,13 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】@CsvSource で (managed, mac) の 4 通りを試す。ワーカーが死んで喪失証拠だけがある状態から、
+    // 「同じマシンの再起動を信頼する」設定（コンストラクタ最後の引数 trustedRebootRecovery=true）のプロビジョナーで reconcile すると:
+    // 1. 再起動で元のプロセスは確実に消えているので、停止証拠（stopEvidence）を追加できる
+    // 2. 喪失証拠と停止証拠のホストドメインは一致し、登録は RETIRED、再 provision はブロック
+    // 3. 再度 reconcile しても同じ証拠 ID が返る（冪等）
+    // 起動コマンドは "must-not-run"（実行されたら失敗する）で、ワーカーを再起動しないことも保証している。
+    // また、名前空間の形式が macOS/Linux で入れ替わった識別子は「再起動」と認めない。
     @ParameterizedTest
     @CsvSource({"false,false", "false,true", "true,false", "true,true"})
     void trustedSameHostRebootAddsStopProofWithoutRelaunch(boolean managed, boolean mac) throws Exception {
@@ -661,6 +763,9 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】起動途中（INTENT / LAUNCHING / REGISTERED）で止まった登録でも、信頼できる同一マシン再起動の後なら、
+    // 喪失証拠と停止証拠の両方を出して片付けられる。ただし lease は存在しなかったので、エンドポイントを捏造しない（null）。
+    // 登録ファイルを削除した後は証拠を出せず CONFLICT になる。
     @ParameterizedTest
     @CsvSource({"INTENT,false", "INTENT,true", "LAUNCHING,false", "LAUNCHING,true", "REGISTERED,false", "REGISTERED,true"})
     void trustedRebootCanRecoverStartupWithoutInventingALease(String state, boolean mac) throws Exception {
@@ -696,6 +801,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】drain 済み binding の停止（stopDrained）で、登録されたそのワーカーだけを終了させ、終了を確認してから
+    // 登録を RETIRED にし、受領証を返すことを確認する。2 回目の呼び出しも同じ結果（冪等）、その後の provision は失敗する。
     @Test
     void drainedStopTombstonesTheExactWorkerAndConfirmsItsExit() throws Exception {
         var request = closeRequest();
@@ -715,6 +822,12 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】起動途中の登録に対する drain 停止は、「信頼できる同一マシン再起動」の証明があるときだけ受け入れる。
+    // - LAUNCHING はそのままでは停止できない（PID 不明のため）
+    // - 別マシン（foreign）や、再起動を信頼しない設定（trustedRebootRecovery=false）のプロビジョナーは拒否
+    // - 信頼できる再起動後なら停止を受け入れて RETIRED にする（冪等）。ただし元の PID には
+    //   シグナルを送らない（再起動後の同じ PID は別プロセスなので）
+    // - 登録ファイル削除後はブロック
     @ParameterizedTest
     @CsvSource({"INTENT,false", "INTENT,true", "LAUNCHING,false", "LAUNCHING,true", "REGISTERED,false", "REGISTERED,true"})
     void drainedStopAcceptsOnlyTrustedSameHostRebootProof(String state, boolean mac) throws Exception {
@@ -738,6 +851,7 @@ class DurableLocalProcessRuntimeProvisionerTest {
             if (state.equals("LAUNCHING")) {
                 assertBlocked(first.stopDrained(binding));
             }
+            // 【補足】foreign は trusted=true でも別マシンなので拒否、reboot は trusted=false なので拒否される組み合わせ。
             for (var candidate : List.of(foreign, reboot)) {
                 try (var refused = new LocalProcessRuntimeProvisioner(List.of("must-not-run"), directory, TRANSPORT,
                         null, new LocalRuntimeStore(directory.toRealPath(), candidate), candidate == foreign)) {
@@ -758,6 +872,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】lease の無い drain 済み binding の停止: LAUNCHING（起動したか不明）なら停止を拒否して状態を保ち、
+    // INTENT（まだ起動していない）ならワーカーを起動せずにそのまま RETIRED にして受領証を返す。
     @Test
     void drainedIntentNeverLaunchesAndAmbiguousStartupStaysBlocked() throws Exception {
         var request = closeRequest();
@@ -781,6 +897,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】drain 停止は closeRequest() の形（Session 分離・Workspace 能力）のワーカー専用。
+    // Workspace 分離で共有される可能性のあるワーカー（request(true)）に対しては拒否し、プロセスも登録もそのまま残す。
     @Test
     void drainedStopDoesNotStopOtherProfilesOrSharedWorkers() throws Exception {
         var request = request(true);
@@ -795,18 +913,21 @@ class DurableLocalProcessRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】drain 停止の対象となる要求: Session 分離（isolationKey=harness）・Workspace 用能力ダイジェスト・storageId あり。
     private RuntimeProvisionRequest closeRequest() {
         return new RuntimeProvisionRequest(new RuntimeScope("tenant", "workspace", "1",
                 directory.toAbsolutePath().toString(), WorkspaceExecutionProfile.CAPABILITY_DIGEST, "session"),
                 "harness", com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds.LOCAL_PROCESS, "storage:a");
     }
 
+    // 【補足】drain 要求済み（drainRequested=true）の DRAINING binding を作る。lease が無ければ lease 世代は 0。
     private RuntimeBindingRecord closeBinding(RuntimeProvisionRequest request, RuntimeResourceHandle handle,
             RuntimeLease lease) {
         return new RuntimeBindingRecord("binding", request, SEED, 1, RuntimeBindingRecord.State.DRAINING,
                 lease, handle, lease == null ? 0 : 1, true, null, null, 0, 0, null, Instant.now(), Instant.now());
     }
 
+    // 【補足】Workspace 分離（isolationKey なし）の要求。managed=true なら storageId を付けて managed context にする。
     private RuntimeProvisionRequest request(boolean managed) {
         return new RuntimeProvisionRequest(new RuntimeScope("tenant", "workspace", "1",
                 directory.toAbsolutePath().toString(), "sha256:" + "a".repeat(64), "workspace"),
@@ -817,6 +938,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         return new LocalRuntimeStore(directory.toRealPath(), HOST);
     }
 
+    // 【補足】偽ワーカー（node fake-attestation-worker.mjs）を起動コマンドにした永続モードのプロビジョナーを作る。
+    // workerArgs（可変長引数）で偽ワーカーの振る舞い（--ready-version など）を変えられる。storageId は常に storage:a。
     private LocalProcessRuntimeProvisioner provisioner(LocalRuntimeStore store,
             String... workerArgs) {
         List<String> command = new ArrayList<>(List.of("node", Path.of(
@@ -826,6 +949,7 @@ class DurableLocalProcessRuntimeProvisionerTest {
                 TRANSPORT, ignored -> "storage:a", store);
     }
 
+    // 【補足】provision でワーカーを起動し、登録から起動したプロセスを取り出して workers に記録する（後片付け用）。
     private RuntimeLease launch(LocalProcessRuntimeProvisioner provisioner, LocalRuntimeStore store,
             RuntimeProvisionRequest request) throws Exception {
         var lease = await(provisioner.provision(request, SEED));
@@ -834,6 +958,8 @@ class DurableLocalProcessRuntimeProvisionerTest {
         return lease;
     }
 
+    // 【補足】ロックを取って現在の登録内容を読み出す。assertBlocked は、操作が
+    // runtime_broker_recovery_blocked（自動復旧を止めて運用者の判断を待つ状態）で失敗することを確認する。
     private static LocalRuntimeStore.Registration registration(LocalRuntimeStore store,
             RuntimeProvisionRequest request, RuntimeResourceHandle handle) {
         return store.locked(request, SEED, handle, false, (resource, registration) -> registration);
@@ -845,6 +971,7 @@ class DurableLocalProcessRuntimeProvisionerTest {
         assertEquals("runtime_broker_recovery_blocked", ((RuntimeBrokerException) failure.getCause()).getCode());
     }
 
+    // 【補足】非同期操作を最大 35 秒待つ（ワーカー起動を含むため長めの上限）。
     private static <T> T await(CompletionStage<T> operation) throws Exception {
         return operation.toCompletableFuture().get(35, TimeUnit.SECONDS);
     }

@@ -31,15 +31,26 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
+// 【補足】このファイルの役割: ローカルディレクトリの取り込み（local directory import）で作ったワークスペースを、
+// 互いに独立した複数の「カタログ」（= 別々の DB と状態ディレクトリを持つサーバーインスタンス。ここではテナント名で区別）が
+// 同じプロジェクトディレクトリを共有して使えることを検証する。
+// ポイントは「登録マーカー（.qwen-managed-storage.json）」の置き場所:
+// - 共有ディレクトリ側には書かず、各カタログの状態ディレクトリ（runtime/imported-projects/<storage>/）に私的に保存する。
+// - 共有ディレクトリに他者のマーカーがあっても変更しない。ユーザーのファイルにも触れない。
+// また、共有ディレクトリでは排他的な保守操作（フェンス・移行・巻き戻し等）を拒否することも確認する。
+// SharedLocalProjectsMySqlIT が dataSource() を差し替えて MySQL で再実行する。
 class SharedLocalProjectsTest {
     @TempDir
     Path temp;
 
+    // 【補足】呼ばれるたびに新しい H2 DB を返す（カタログごとに独立した DB にするため）。
     protected DataSource dataSource() {
         return new DriverManagerDataSource("jdbc:h2:mem:shared-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】名前ごとに独立したホームディレクトリ・DB・設定・ストレージガード・ワークスペース作成ストアを持つカタログを作る。
+    // ストレージの実体識別（inode に相当する fileKey）は実際のファイル属性から読むので、ディレクトリの差し替えを検出できる。
     private Catalog catalog(String name) throws Exception {
         Path home = Files.createDirectory(temp.resolve(name)).toRealPath();
         var properties = new ManagedAgentProperties();
@@ -60,6 +71,7 @@ class SharedLocalProjectsTest {
         return new Catalog(name, jdbc, manager, properties, guard, store);
     }
 
+    // 【補足】projects/project に .git ディレクトリとユーザーファイル kept.txt を持つプロジェクトを作る。
     private Path project() throws Exception {
         Path project = Files.createDirectories(temp.resolve("projects/project")).toRealPath();
         Files.createDirectory(project.resolve(".git"));
@@ -67,6 +79,9 @@ class SharedLocalProjectsTest {
         return project;
     }
 
+    // 【補足】record は Java 16+ の不変データクラス（フィールド・コンストラクタ・equals などを自動生成）。
+    // add: プロジェクトを取り込んでワークスペースを作る（冪等キー "import"）。storage: そのストレージ ID。
+    // binding: ガード検証用のコンテキスト紐付け。marker: このカタログ専用の登録マーカーファイルのパス。
     private record Catalog(String tenant, JdbcTemplate jdbc, DataSourceTransactionManager manager,
             ManagedAgentProperties properties, WorkspaceStorageGuard guard, WorkspaceCreationStore store) {
         JdbcManagedWorkspaceRegistry.WorkspaceSummary add(Path project) {
@@ -89,6 +104,9 @@ class SharedLocalProjectsTest {
         }
     }
 
+    // 【補足】2 つのカタログが同じプロジェクトを取り込み、両方ともセッション作成可能・検証成功・ファイルルートは
+    // プロジェクトの親ディレクトリになること。同じ取り込みの再実行は同じ結果（冪等）。共有ディレクトリにある他者のマーカーと
+    // ユーザーファイルは変更されず、マーカーはそれぞれのカタログに別々に存在することを確認する。
     @Test
     void independentCatalogsShareProjectWithoutChangingForeignMarker() throws Exception {
         Path project = project();
@@ -113,6 +131,8 @@ class SharedLocalProjectsTest {
         assertThat(Files.exists(second.marker(b))).isTrue();
     }
 
+    // 【補足】一方のカタログの私的マーカーを削除するとそのカタログの検証だけが失敗し（再取り込みしても勝手に作り直さない）、
+    // もう一方は影響を受けない。マーカーの内容を壊した場合も検証失敗になる。共有ディレクトリにマーカーが作られないことも確認する。
     @Test
     void privateMetadataLossBlocksOnlyItsOwnCatalog() throws Exception {
         Path project = project();
@@ -130,6 +150,8 @@ class SharedLocalProjectsTest {
         assertThat(Files.exists(project.getParent().resolve(".qwen-managed-storage.json"))).isFalse();
     }
 
+    // 【補足】私的マーカーが無事でも、元のディレクトリを別の同名ディレクトリに差し替えた（実体の識別子が変わった）場合は
+    // 検証が失敗することを確認する（パス名だけで同一とみなさない）。
     @Test
     void sourceReplacementIsStillRefusedWithIntactPrivateMetadata() throws Exception {
         Path project = project();
@@ -141,6 +163,10 @@ class SharedLocalProjectsTest {
         assertThatThrownBy(() -> catalog.guard().verify(catalog.binding(imported))).isInstanceOf(RuntimeBrokerException.class);
     }
 
+    // 【補足】共有ディレクトリに対する排他的な保守操作（フェンス、元に戻す、復旧登録、移行元取得、移行マーカー公開、移行の昇格、
+    // 実行の巻き戻し開始）はすべて workspace_shared_directory エラーで拒否され、しかも拒否の前に状態を変えていない
+    // （mount_state は READY のまま、ma_operation は 0 件、ユーザーファイルも無傷）ことを確認する。
+    // 他のカタログが使っている共有ディレクトリを一方的に凍結・移動させないため。
     @Test
     void sharedRootRejectsExclusiveMaintenanceBeforeChangingState() throws Exception {
         Path project = project();
@@ -169,6 +195,10 @@ class SharedLocalProjectsTest {
         assertThat(Files.readString(project.resolve("kept.txt"))).isEqualTo("user content\n");
     }
 
+    // 【補足】旧方式（共有ディレクトリ側にマーカーを書いていた頃）の取り込み受領証が残っている場合の互換性:
+    // 1. 旧形式の受領証（PENDING + result_json）を直接作り、取り込みを再開すると旧方式のストレージ（"created-" 始まり）として完了する。
+    // 2. そのとき共有ディレクトリにマーカーが作られ、後から別カタログが共有取り込みしても内容は変わらない。
+    // 3. 旧カタログは引き続きそのマーカーで検証され、内容を壊すと検証失敗になる。
     @Test
     void legacyImportedReceiptKeepsItsOriginalMarkerContract() throws Exception {
         Path project = project();

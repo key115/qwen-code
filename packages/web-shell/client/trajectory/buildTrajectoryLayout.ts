@@ -12,10 +12,22 @@ import type {
   TrajectoryRequestRow,
 } from './types';
 
+// 【補足】このファイルの役割: buildTrajectory() の結果（ターンと行のフラットな一覧）を、
+// トラジェクトリ表の「ツリー表示（折りたたみ可能なグループ）」用レイアウトに変換する。
+// 階層は 「ターン見出し → メインセッションのリクエスト → その応答・ツール・サブエージェント行」。
+// - components/artifacts/TrajectoryPanel.tsx が buildTrajectoryLayout() を呼び、範囲絞り込み
+//   （trajectoryRowsInRange）と折りたたみ（visibleTrajectoryRows）を適用して描画する。
+// 【補足】表示上の 1 行。ターン見出し行（'turn'）か、実データ行（'row'）のどちらか。
 export type TrajectoryVisualRow =
   | { kind: 'turn'; key: string; turn: TrajectoryTurn }
   | { kind: 'row'; key: string; row: TrajectoryRow };
 
+// 【補足】レイアウト結果:
+// - rows: 表示順の行（ターン見出しを含む）。
+// - ancestors: 行キー → 祖先キーの配列（[ターンキー, リクエスト行キー?]）。折りたたみ判定に使う。
+// - groups: 子を持ち折りたためるキーの集合。
+// - groupIdentities: グループキー → 永続的な識別子。再読み込み後も同じグループの折りたたみ状態を引き継ぐため。
+// - unresolvedParents: 親（サブエージェント起動元など）を特定できなかった行。UI で印を付ける。
 export interface TrajectoryLayout {
   rows: TrajectoryVisualRow[];
   ancestors: Map<string, string[]>;
@@ -24,6 +36,8 @@ export interface TrajectoryLayout {
   unresolvedParents: Set<string>;
 }
 
+// 【補足】ページ追加などで行キーの連番サフィックスが変わっても同じものを指せる、永続的な識別子を作る。
+// リクエスト行は recordId/responseId、ユーザー行は segmentId/元レコード ID から作る。作れなければ undefined。
 function persistentIdentity(row: TrajectoryRow): string | undefined {
   if (row.kind === 'request') {
     if (row.recordId !== undefined) return `request-record:${row.recordId}`;
@@ -39,6 +53,8 @@ function persistentIdentity(row: TrajectoryRow): string | undefined {
   return undefined;
 }
 
+// 【補足】行が指している親の参照 [親ツール呼び出し ID, 親ブロック ID] を取り出す。
+// `'parentToolCallId' in row.block` は「そのプロパティを持つ型か」で型を絞り込む TypeScript の in 演算子ガード。
 function parentReferences(
   row: TrajectoryRow,
 ): [string | undefined, string | undefined] {
@@ -54,6 +70,14 @@ function parentReferences(
   ];
 }
 
+// 【補足】ターンごとに次の手順でレイアウトを作る:
+//   1. ターン見出し行を出す（キーはユーザー行キー、無ければ序数）。
+//   2. ターン内のメインセッションのリクエスト行を requestIndex で索引化（重複していれば曖昧として undefined）。
+//   3. ツール行を呼び出し ID / ブロック ID で索引化。
+//   4. 各行について、親ツールを辿って最終的に属するリクエスト行（グループ）を求める（resolveGroup）。
+//   5. 祖先 [ターン, リクエスト] を記録し、親を特定できない子行は unresolvedParents に入れる。
+//   6. 一意な永続識別子を持つグループに groupIdentities を設定する。
+// 識別子が重複する（複数行が同じ値を持つ）場合は曖昧なので使わない（uniqueIdentities で undefined にする）。
 export function buildTrajectoryLayout(
   trajectory: Trajectory,
 ): TrajectoryLayout {
@@ -106,6 +130,7 @@ export function buildTrajectoryLayout(
       row.requestIndex === undefined
         ? undefined
         : requests.get(row.requestIndex)?.key;
+    // 【補足】親ツール行を探す。候補がちょうど 1 つに定まるときだけ返す（曖昧なら undefined）。
     const parentOf = (
       callId: string | undefined,
       blockId: string | undefined,
@@ -123,6 +148,8 @@ export function buildTrajectoryLayout(
       return matching.length === 1 ? matching[0] : undefined;
     };
     const toolGroups = new Map<string, string | undefined>();
+    // 【補足】親を辿ってグループを決める。途中で通ったツール行の結果を toolGroups にメモ化し、
+    // visited で循環参照による無限ループを防ぐ。
     const resolveGroup = (row: TrajectoryRow): string | undefined => {
       const path: TrajectoryToolRow[] = [];
       const visited = new Set<string>();
@@ -175,7 +202,9 @@ export function buildTrajectoryLayout(
   return { rows, ancestors, groups, groupIdentities, unresolvedParents };
 }
 
-/** Range context is computed before collapse, so hiding never changes a hit. */
+/** Range context is computed before collapse, so hiding never changes a hit. （範囲の文脈は折りたたみより前に計算するので、隠しても該当行の判定は変わらない） */
+// 【補足】タイムラインで選んだ時間範囲（inRange）に含まれる行に加え、その祖先（ターン・リクエスト）と
+// ターンのユーザー行も残す。inRange が undefined なら絞り込みなし。
 export function trajectoryRowsInRange(
   layout: TrajectoryLayout,
   inRange: ReadonlySet<string> | undefined,
@@ -193,6 +222,7 @@ export function trajectoryRowsInRange(
   return layout.rows.filter((entry) => keep.has(entry.key));
 }
 
+// 【補足】祖先のどれかが折りたたまれている行を除外する。
 export function visibleTrajectoryRows(
   layout: TrajectoryLayout,
   rangeRows: TrajectoryVisualRow[],
@@ -206,6 +236,7 @@ export function visibleTrajectoryRows(
   );
 }
 
+// 【補足】行が非表示なら、表示中の最も近い祖先のキーを返す（選択行が折りたたまれた時のハイライト先）。
 export function visibleTrajectoryAncestor(
   layout: TrajectoryLayout,
   key: string,

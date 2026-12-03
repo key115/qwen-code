@@ -1,5 +1,18 @@
 #!/usr/bin/env node
 
+// 【補足】このファイルの役割: 公開前の npm パッケージ @qwen-code/cua-sdk を検証する CI 用スクリプト。
+// 呼び出し元: `.github/workflows/cd-cua-driver.yml`（`--native-dir`, `--output-dir` は必須、
+// `--browser-tarball`, `--release-dir` は任意）。scripts/tests/cua-driver-release-workflow.test.js が
+// このファイルの内容（スモークテストのコード片）を文字列として検査している。
+// 検証の流れ:
+//   1. package.json の名前と、rust/VERSION とのバージョン一致を確認
+//   2. npm run build → npm pack で tarball を作り、必須ファイルが含まれ、ネイティブバイナリ（.dll/.so 等）が
+//      含まれていない（インストール時に別途取得する設計）ことを確認
+//   3. npm publish --dry-run（既に公開済みによる失敗だけは許容）
+//   4. 空の一時プロジェクトに tarball をインストールし、旧パッケージが依存に混入していないか確認
+//   5. 実際に SDK を import してツール一覧取得と安全な拒否（スクリーンショット前のクリック拒否）を確かめるスモークテスト
+// --release-dir 指定時は、GitHub Release の代わりにローカル HTTP サーバー（release fixture）から
+// ネイティブバイナリをダウンロードさせ、postinstall のダウンロード経路まで検証する。
 import { spawn, spawnSync } from "node:child_process"
 import {
   existsSync,
@@ -20,6 +33,7 @@ const driverRoot = resolve(scriptDirectory, "..")
 const packageRoot = join(driverRoot, "typescript")
 
 
+// 【補足】`--flag 値` 形式の引数を取り出す。valueAfter は必須（無ければ例外）、optionalValueAfter は任意。
 function valueAfter(flag) {
   const index = process.argv.indexOf(flag)
   if (index < 0 || !process.argv[index + 1]) {
@@ -43,6 +57,11 @@ const releaseDirectory = releaseDirectoryArgument
   : undefined
 const npmRegistry = "https://registry.npmjs.org"
 
+// 【補足】`directory` 内のファイルを配信する最小の HTTP サーバーを子プロセスとして起動する。
+// サーバーのコードは文字列（String.raw のテンプレート）で、`node --eval` で実行する。
+// ポート 0 で空きポートを自動割り当てし、決まったポート番号を IPC（process.send）で親へ通知する。
+// 親は Promise でその通知を待ち（子が先に終了したら reject）、baseUrl と停止関数を返す。
+// ファイル名以外のパス（ディレクトリ移動など）は 404 にして、指定ディレクトリ外を配信しないようにしている。
 async function startReleaseFixture(directory) {
   const source = String.raw`
     import { createReadStream } from "node:fs";
@@ -107,6 +126,8 @@ async function startReleaseFixture(directory) {
   }
 }
 
+// 【補足】コマンドを同期実行する。options.capture=true なら出力を文字列で返し（失敗時はエラーに含める）、
+// false なら端末へそのまま流す。非 0 終了は例外。
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
     cwd: options.cwd ?? packageRoot,
@@ -227,11 +248,20 @@ if (publishDryRunFailure) {
   // this collision check can never pass again until the next version bump.
   // The tarball identity/content checks above and the clean install below
   // still guard the package itself; only the registry-collision probe skips.
+  // リリース後はパッケージのバージョンが既にレジストリに存在するため、次にバージョンを上げるまで
+  // この衝突チェックは二度と通らない。tarball の識別情報・内容の検査（上）とクリーンインストール（下）は
+  // 引き続きパッケージ自体を守っており、省略するのはレジストリとの衝突確認だけである。
+  // 【補足】`::notice::` は GitHub Actions のログに注記として表示させるための書式（workflow command）。
   process.stdout.write(
     `::notice::SDK publish dry-run skipped: ${packed.name}@${packed.version} is already present on ${npmRegistry}\n`,
   )
 }
 
+// 【補足】ここから「利用者としてインストールしてみる」検証。空の一時プロジェクトを作り、
+// ネイティブバイナリの取得元を環境変数で切り替える:
+//   - --release-dir あり: ローカル HTTP サーバーからダウンロード（QWEN_CUA_SDK_RELEASE_BASE_URL）
+//   - なし: --native-dir のファイルを直接使う（QWEN_CUA_SDK_NATIVE_DIR）
+// `--ignore-scripts=false` で postinstall（scripts/install-native.mjs）を必ず実行させる。
 const consumer = mkdtempSync(join(tmpdir(), "qwen-cua-sdk-consumer-"))
 let releaseFixture
 try {
@@ -278,6 +308,9 @@ try {
     }
   }
 
+  // 【補足】スモークテスト本体（文字列として node --eval で実行するコード）。ツールが 19 個登録されていること、
+  // スクリーンショットを撮る前の click が送信されずに screenshot_required で拒否されること（安全装置の確認）を検証する。
+  // このテンプレートリテラル内は実行される文字列なので変更してはならない。
   const smoke = `
     import { CuaDriver } from "@qwen-code/cua-sdk";
     import { ComputerUse } from "@qwen-code/cua-sdk/computer-use";

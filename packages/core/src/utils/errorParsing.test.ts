@@ -12,7 +12,17 @@ import {
 import { AuthType } from '../core/contentGenerator.js';
 import type { StructuredError } from '../core/turn.js';
 
+// 【補足】このファイルの役割: errorParsing.ts の parseAndFormatApiError の単体テスト。
+// この関数は LLM API 呼び出しで発生したエラー（文字列・Error・StructuredError・JSON 文字列など様々な形）を、
+// ユーザーに表示する 1 行の「[API Error: ...]」形式に整形する。認証方式（AuthType）に応じて
+// 429（レート制限）時の案内文を付け足し、特定の拒否理由には回復手順のヒントを付ける。
+// 主な呼び出し元: packages/cli/src/ui/hooks/use-llm-stream.ts（対話 UI）、
+// packages/cli/src/nonInteractiveCli.ts（非対話モード）など。
+// 主な検証観点: JSON エラー本文の解釈、cause の表示、二重整形の防止（冪等性 idempotency）、
+// リクエスト ID（request_id）の表示と、端末制御文字を含む悪意ある ID の除去。
 describe('parseAndFormatApiError', () => {
+  // 【補足】Qwen サブスクリプションの利用枠エラーは、subscriptionQuota マーカーが付いているときだけ
+  // 第 3 引数の翻訳関数（translate）で多言語メッセージに置き換える。マーカーなしなら翻訳しない。
   it('only translates marked subscription errors', () => {
     const translate = vi.fn(() => 'translated quota');
     const message =
@@ -34,6 +44,8 @@ describe('parseAndFormatApiError', () => {
       ),
     ).toBe('[API Error: translated quota]');
   });
+  // 【補足】サブスクリプションの 429 では、サーバーのメッセージをそのまま使い、
+  // クライアント側の一般的な「しばらく待って再試行」案内は付け足さない。
   it('keeps subscription rate-limit text without adding client advice', () => {
     expect(
       parseAndFormatApiError(
@@ -45,9 +57,13 @@ describe('parseAndFormatApiError', () => {
       ),
     ).toBe('[API Error: Concurrent request limit exceeded (principal scope)]');
   });
+  // 【補足】429 のとき認証方式ごとに付く案内文の一部。Vertex AI 利用時と Gemini（AI Studio）利用時で異なる。
   const vertexMessage = 'request a quota increase through Vertex';
   const geminiMessage = 'request a quota increase through AI Studio';
 
+  // 【補足】「got status: 400 ... {JSON}」のように文字列中に埋め込まれた JSON エラー本文から
+  // message と status を取り出して整形する。以降、429 の案内文付与、JSON でない／壊れた JSON は
+  // 原文のまま包む、status 欄がなければ省略、エラー本文の中にさらに JSON が入れ子になったケースを確認する。
   it('should format a valid API error JSON', () => {
     const errorMessage =
       'got status: 400 Bad Request. {"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}';
@@ -135,6 +151,8 @@ describe('parseAndFormatApiError', () => {
     expect(parseAndFormatApiError(error)).toBe(expected);
   });
 
+  // 【補足】Error の cause（原因エラー）の code とメッセージを「(cause: ...)」として表示する。
+  // 「Connection error.」だけでは接続拒否なのか DNS 失敗なのか分からないため。
   it('should include the underlying cause of an Error', () => {
     const cause = Object.assign(new Error('fetch failed'), {
       code: 'ECONNREFUSED',
@@ -179,6 +197,8 @@ describe('parseAndFormatApiError', () => {
     expect(parseAndFormatApiError(error)).toBe(expected);
   });
 
+  // 【補足】Qwen OAuth の利用枠メッセージや「Quota exhausted:」で始まる利用枠枯渇メッセージは、
+  // すでにユーザー向けに書かれた文なので「[API Error: …]」で包まず、そのまま表示する。
   it.each([
     'Qwen OAuth quota exceeded: retry after 12:00 UTC',
     'Qwen OAuth free tier has been discontinued for this model',
@@ -193,6 +213,8 @@ describe('parseAndFormatApiError', () => {
       'Quota exhausted: Your token-plan 1-week quota has been exhausted. The quota will reset at 07-27 09:25:00 UTC.\n\nPlease retry after the reset time, or switch to another API key / auth method.';
     // Must NOT be re-wrapped in "[API Error: …]" and must NOT pick up the
     // misleading "please wait and try again later" transient-throttle suffix.
+    // （「[API Error: …]」で包み直してはならず、一時的な制限向けの誤解を招く
+    // 「しばらく待ってから再試行してください」という末尾文も付けてはならない。）
     expect(parseAndFormatApiError(message)).toBe(message);
   });
 
@@ -210,6 +232,22 @@ describe('parseAndFormatApiError', () => {
   // that string and double-wrap it. Returning already-formatted input
   // unchanged is the safety net that keeps the symptom from coming back even
   // if a future code path forgets to mark its throws.
+  //
+  // 日本語
+  // 冪等性（idempotency）— ある顧客から、非対話モードで 4xx が起きると
+  // 「[API Error: [API Error: ...]]」と表示されたという報告を受けて追加した。非対話モードの実行処理は
+  // 1 回整形して表示し、その整形済み文字列を .message に持つ Error を throw する。トップレベルの
+  // handleError が以前はその文字列に対してこの関数を再度呼び、二重に包んでいた。整形済みの入力は
+  // そのまま返すことが安全網となり、将来どこかのコード経路が throw に印を付け忘れても症状が再発しない。
+  // 【注意: 実装との差異】このコメントは冪等性について述べているが、直後にあるのは
+  // 'repeated tool-call rejection' の describe で、冪等性のテストはその次の describe('idempotency') にある
+  // （コメントの位置がずれている。テスト自体の動作には影響しない）。
+  //
+  // 【補足】'repeated tool-call rejection': 同じツール呼び出しを何ラウンドも繰り返した会話履歴を
+  // サーバー側が 400 で拒否した場合、エラーの後ろに回復手順のヒント（REPETITIVE_TOOL_CALLS_HINT:
+  // 対象セッションを /compress で圧縮する、または新しいセッションを始める）を付ける。
+  // StructuredError・JSON 本文・素の文字列のどの形でもヒントが付くこと、二重に付かないこと、
+  // 他の 400 エラーには付かないことを確認する。
   describe('repeated tool-call rejection', () => {
     const rejection =
       'Repetitive tool calls detected in the conversation history. The same tool call with identical name and arguments has been repeated across multiple consecutive rounds.';
@@ -239,6 +277,8 @@ describe('parseAndFormatApiError', () => {
       );
     });
 
+    // 【補足】ヒントは「qwen --resume <session-id> -p "/compress"」で拒否されたセッション自体を対象にし、
+    // /clear を持たないクライアント（SDK・IDE 連携等）向けに「新しいセッションを始める」代替案も示す。
     it('targets the rejected session and offers a fallback for clients without /clear', () => {
       const message = parseAndFormatApiError(rejection);
       expect(message).toContain('qwen --resume <session-id> -p "/compress"');
@@ -264,6 +304,8 @@ describe('parseAndFormatApiError', () => {
     });
   });
 
+  // 【補足】冪等性: 「[API Error: 」で始まる整形済みの文字列／StructuredError.message は、
+  // 429 の案内文付きのものも含めてそのまま返す（二重に包まない）ことを確認する。
   describe('idempotency', () => {
     it('returns an already-formatted plain string unchanged', () => {
       const formatted =
@@ -311,6 +353,9 @@ describe('parseAndFormatApiError', () => {
       // Defensive: the prefix check anchors at the start, so a message that
       // simply mentions the literal "[API Error: " inside a longer sentence
       // must still be wrapped (otherwise we'd silently drop the wrap).
+      // （防御的な確認: 接頭辞のチェックは文字列の先頭に固定されているので、長い文の途中で
+      // "[API Error: " という文字列に触れているだけのメッセージは、やはり包まなければならない
+      // （そうしないと黙って包みが落ちてしまう）。）
       const raw = 'see [API Error: 502] in the upstream log for details';
       expect(parseAndFormatApiError(raw)).toBe(`[API Error: ${raw}]`);
     });
@@ -322,6 +367,16 @@ describe('parseAndFormatApiError', () => {
   // to quote to their provider. The SDK does stamp `x-request-id` onto
   // APIError.headers, so surface it on the user-facing line.
   // See https://github.com/QwenLM/qwen-code/issues/14115
+  //
+  // 日本語
+  // 厳格な OpenAI 互換バックエンド（vLLM/SGLang）は、openai-node が本文を取得できない 400 で
+  // リクエストを拒否することがあり、そのとき CLI には「[API Error: 400 status code (no body)]」しか表示されず、
+  // ユーザーはプロバイダーに問い合わせる際に提示できる追跡用 ID を持たない。SDK は `x-request-id` を
+  // APIError.headers に記録しているので、それをユーザー向けの行に表示する。
+  // https://github.com/QwenLM/qwen-code/issues/14115 を参照。
+  // 【補足】以下のテストでは、ID の取得元（StructuredError.requestId、Headers オブジェクト、
+  // プレーンなヘッダー記録、response.headers の入れ子、requestID / request_id / response_id の表記揺れ、
+  // cause の連鎖、メッセージ中の JSON）と、空 ID・制御文字入り ID・長すぎる ID・重複表示の扱いを確認する。
   describe('request id surfacing', () => {
     const REQUEST_ID = 'a30a1854-1925-4da8-8803-73fee2865116';
     const BODYLESS = '400 status code (no body)';
@@ -341,6 +396,9 @@ describe('parseAndFormatApiError', () => {
     it('reads x-request-id off a live error carrying a real Headers instance', () => {
       // openai-node 5.x assigns a genuine `Headers` to APIError.headers, where
       // bracket access (`headers['x-request-id']`) reads undefined.
+      // （openai-node 5.x は APIError.headers に本物の `Headers` オブジェクトを代入するので、
+      // ブラケットアクセス（`headers['x-request-id']`）では undefined になる。
+      // 【補足】そのため実装は headers.get() を使う必要がある。）
       const headers = new Headers();
       headers.set('x-request-id', REQUEST_ID);
       const error = Object.assign(new Error(BODYLESS), {
@@ -370,6 +428,8 @@ describe('parseAndFormatApiError', () => {
     it('reads x-request-id off a nested response.headers record', () => {
       // Gaxios-shaped Gemini/Vertex failures nest the header record under
       // `error.response.headers` instead of stamping it on the error itself.
+      // （Gaxios 形式の Gemini/Vertex のエラーでは、ヘッダー記録がエラー自身ではなく
+      // `error.response.headers` の下に入れ子になっている。）
       const error = Object.assign(new Error(BODYLESS), {
         status: 400,
         response: { headers: { 'x-request-id': REQUEST_ID } },
@@ -421,6 +481,8 @@ describe('parseAndFormatApiError', () => {
     it('recovers a request id from a JSON payload embedded in the message', () => {
       // The rate-limit diagnostics already parse a provider id out of a JSON
       // body in the message; the user-facing line should see the same id.
+      // （レート制限の診断処理はすでにメッセージ中の JSON 本文からプロバイダーの ID を取り出しているので、
+      // ユーザー向けの行でも同じ ID が見えるべき。）
       const error = Object.assign(
         new Error(
           `stream failed: {"error":{"message":"bad"},"requestId":"${REQUEST_ID}"}`,
@@ -448,6 +510,8 @@ describe('parseAndFormatApiError', () => {
         // The openai SDK stamps requestID from headers.get('x-request-id'),
         // which is '' for a present-but-empty header; that must not render
         // an empty "(request_id: )" suffix.
+        // （openai SDK は headers.get('x-request-id') から requestID を設定するが、ヘッダーが存在して
+        // 値が空なら '' になる。その場合に空の「(request_id: )」を表示してはならない。）
         const error: StructuredError = {
           message: BODYLESS,
           status: 400,
@@ -463,6 +527,10 @@ describe('parseAndFormatApiError', () => {
       // of ANSI/OSC sequences; the id goes verbatim onto a terminal-bound
       // line, so anything outside the token allowlist is dropped, not
       // sanitized.
+      // （悪意のあるゲートウェイが、本文なしの 400 に ANSI/OSC エスケープシーケンスだらけの request_id を
+      // 付けて返してくる可能性がある。ID はそのまま端末に出力される行に載るので、許可リスト（allowlist）の
+      // 文字以外を含む ID は無害化（sanitize）するのではなく丸ごと捨てる。）
+      // 【補足】例の '\u001b[2J' は画面消去、'\u001b]0;...\u0007' は端末タイトル変更の制御シーケンス。
       const error: StructuredError = {
         message: BODYLESS,
         status: 400,
@@ -481,6 +549,9 @@ describe('parseAndFormatApiError', () => {
       // in .requestId, while JSON.stringify re-escaped it inside the message,
       // so the dedup guard can never match — the allowlist is what keeps the
       // raw bytes off the line.
+      // （ResponsesHttpError の形: JSON.parse によって .requestId 内の `\u001b` は本物の ESC 文字になる一方、
+      // メッセージ内では JSON.stringify が再びエスケープしているので、重複防止のチェックは決して一致しない。
+      // 生の制御バイトを行に出さないようにしているのは許可リストの方である。）
       const error = Object.assign(
         new Error(
           `Responses API error 400: ${JSON.stringify({ request_id: '\u001b[2J' })}`,
@@ -521,6 +592,8 @@ describe('parseAndFormatApiError', () => {
       // ResponsesHttpError appends " (request_id: …)" to its own message on
       // the opaque-body path and also exposes `.requestId`; the formatter
       // must not print the same id twice.
+      // （ResponsesHttpError は本文が解釈できない経路で自分のメッセージに " (request_id: …)" を付け、
+      // さらに `.requestId` も公開している。整形処理は同じ ID を 2 回表示してはならない。）
       const message = `Responses API error 404: <body excerpt> (request_id: ${REQUEST_ID})`;
       const error = Object.assign(new Error(message), {
         status: 404,
@@ -533,6 +606,8 @@ describe('parseAndFormatApiError', () => {
     it('does not append the suffix when the JSON diagnostic excerpt already contains the id', () => {
       // When the Responses body parses, the excerpt is a JSON diagnostic that
       // already carries "request_id":"X"; appending the suffix repeats it.
+      // （Responses の本文が解釈できた場合、抜粋はすでに "request_id":"X" を含む JSON 診断情報になっており、
+      // 末尾に付け足すと重複する。）
       const message = `Responses API error 400: {"error":{"message":"bad request"},"request_id":"${REQUEST_ID}"}`;
       const error = Object.assign(new Error(message), {
         status: 400,
@@ -541,6 +616,8 @@ describe('parseAndFormatApiError', () => {
 
       // The id is embedded in a JSON body inside the message, not as the
       // "(request_id: X)" suffix, so the suffix would duplicate it.
+      // （ID は「(request_id: X)」という末尾形式ではなくメッセージ内の JSON 本文に埋め込まれているが、
+      // それでも末尾に付けると重複になる。）
       const result = parseAndFormatApiError(error);
       expect(result).toBe(`[API Error: ${message}]`);
     });
@@ -549,6 +626,8 @@ describe('parseAndFormatApiError', () => {
       // "400" is a substring of the bodyless-400 message itself; a bare
       // includes() dedup guard would read that as "already embedded" and
       // silently drop the one thing this formatter exists to add.
+      // （"400" は本文なし 400 のメッセージ自体の部分文字列である。単純な includes() による重複チェックだと
+      // これを「埋め込み済み」と誤認し、この整形処理が付け足すために存在する唯一の情報を黙って落としてしまう。）
       const error: StructuredError = {
         message: BODYLESS,
         status: 400,
@@ -563,7 +642,9 @@ describe('parseAndFormatApiError', () => {
     it('bounds an over-long provider-supplied request id', () => {
       // Positionally distinct input so the assertion pins HOW the id is
       // bounded (first 128 chars), not merely THAT something bounded it.
-      const long = 'ABCDEFGHIJ'.repeat(50); // 500 chars
+      // （位置ごとに異なる文字の入力を使うことで、「何らかの形で切り詰めた」ことだけでなく
+      // 「どう切り詰めたか（先頭 128 文字）」までアサーションで固定する。）
+      const long = 'ABCDEFGHIJ'.repeat(50); // 500 chars （500 文字）
       const error: StructuredError = {
         message: BODYLESS,
         status: 400,

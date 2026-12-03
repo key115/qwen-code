@@ -19,7 +19,7 @@
  */
 // 他セッションから届いたメッセージをフィードに表示する行。
 // ピアのメッセージは isMeta プロンプトとして届き、通常のユーザーメッセージの経路では描画されないため、この行がないとユーザーが見ていない質問にモデルが答えることになる。
-// 設計文書は原文のパスを参照。
+// 設計文書は docs/designs/2026-08-08-cross-session-peer-messaging.md を参照。
 // 表示内容はすべて送信元が作成したもので、事前に承認画面を通らない唯一のピア向け表示なので、このモジュール自身がコアの補助関数を使って無害化と長さの制限を行う。
 
 import type { FC } from 'react';
@@ -34,6 +34,17 @@ import {
 import type { HistoryItemCustomContent } from '../../types.js';
 import { theme } from '../../semantic-colors.js';
 import { figures } from '../../utils/figures.js';
+
+// 【補足】このファイルの役割（上の説明の補足）:
+// 「ピアメッセージ（peer message）」= 同じマシンで動いている別の Qwen Code セッションから送られてきたメッセージ。
+// 受信側ではモデルへの入力（isMeta = 画面に通常表示しないプロンプト）として届くため、ここで専用の表示行を作る。
+// 表示例:  @ alice (unregistered) ›
+//            本文…
+//            … 3 more lines
+// 主な呼び出し元: hooks/useLocalTuiSessionOrchestrator.ts（受信時）、AppContainer.tsx、
+// utils/sessionUtils.ts（保存済みセッションを再開して履歴を復元するとき）。
+// 他人が書いた文字列をそのまま端末に出すと、制御文字による画面改ざんなどの危険があるため、
+// 無害化（sanitize）と行数制限を core の boundPeerBodyForFeed() に必ず通している。
 
 /** The parts of a peer origin this row reads, from a command or a message. */
 // コマンドまたはメッセージの送信元情報のうち、この行が読み取る部分。
@@ -60,6 +71,8 @@ export interface PeerMessageProps {
   unregistered?: boolean;
 }
 
+// 【補足】送信者名の表示。名前（自己申告）と、必要な場合だけ薄い色の実ハンドルを並べる。
+// `<>...</>` は Fragment（余計な親要素を作らずに複数要素を返す書き方）。
 function Attribution({
   attribution,
 }: {
@@ -79,6 +92,7 @@ function Attribution({
   );
 }
 
+// 【補足】添付ファイルがこのセッションにコピーされたことを知らせる文言（単数/複数で語形を変える）。
 function describeAttachments(count: number): string {
   return `${count} file${count === 1 ? '' : 's'} arrived with this message and ${
     count === 1 ? 'has' : 'have'
@@ -181,7 +195,11 @@ export function buildPeerMessageHistoryItem(source: {
   // 空を「表示するものがない」とみなすと代替経路の末尾まで進み、本文の代わりにモデル用の外枠のマークアップが画面に出てしまう。
   const raw =
     bodyOf(source.text, origin) ?? source.displaySummary ?? source.text;
+  // 【補足】無害化と行数制限を行い、省略した行数も受け取る。
   const { body, omittedLines } = boundPeerBodyForFeed(raw);
+  // 【補足】`...(cond && { key: value })` は「条件が真のときだけプロパティを追加する」JS の慣用句。
+  // false をスプレッドしても何も追加されない。値が undefined のプロパティを作らないための書き方
+  // （exactOptionalPropertyTypes 的に「無い」と「undefined」を区別したい場合に使われる）。
   const attribution = formatPeerAttribution({
     ...(origin?.from !== undefined && { from: origin.from }),
     ...(origin?.name !== undefined && { claimedName: origin.name }),

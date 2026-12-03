@@ -10,9 +10,19 @@ import { BaseMessageHandler } from './BaseMessageHandler.js';
 import { getFileName } from '../utils/webviewUtils.js';
 import { getErrorMessage } from '../../utils/errorMessage.js';
 
+// 【補足】このファイルの役割: WebView（チャット画面）からの「エディター操作系」メッセージを処理する。
+// - 'openExternalUrl': チャット内のリンクを外部ブラウザで開く（EmbeddedApp.tsx から送信）
+// - 'getActiveEditor': 今アクティブなファイル名・選択行を WebView に返す
+// - 'focusActiveEditor': チャットからエディターへフォーカスを戻す
+// MessageRouter.ts に登録され、canHandle() が true の種別だけがここへ来る。
+
 /**
  * Editor message handler
  * Handles all editor state-related messages
+ *
+ * 日本語
+ * エディターメッセージハンドラー。
+ * エディターの状態に関するメッセージをすべて扱う。
  */
 export class EditorMessageHandler extends BaseMessageHandler {
   canHandle(messageType: string): boolean {
@@ -44,6 +54,14 @@ export class EditorMessageHandler extends BaseMessageHandler {
     }
   }
 
+  // 【補足】WebView から渡された URL を OS の既定ブラウザで開く。
+  // WebView は信頼できない入力源として扱い、次の手順で安全確認してから開く:
+  //   1. data.url が文字列か確認（unknown 型なので実行時チェックが必要）
+  //   2. new URL() でパース（不正な形式ならここで例外）
+  //   3. http/https 以外（file:, vscode:, javascript: など）や、ユーザー名・パスワード入りの
+  //      URL（https://user:pass@host のようなフィッシングに使われがちな形式）を拒否
+  //   4. vscode.env.openExternal で開き、false（開けなかった）ならエラー
+  // 失敗はすべて 'error' メッセージとして WebView に通知し、画面に表示させる。
   private async handleOpenExternalUrl(data: unknown): Promise<void> {
     const value =
       data && typeof data === 'object'
@@ -74,6 +92,12 @@ export class EditorMessageHandler extends BaseMessageHandler {
 
   /**
    * Get current active editor info
+   *
+   * 日本語
+   * 現在アクティブなエディターの情報を取得し、'activeEditorChanged' として WebView に送る。
+   * 【補足】WebView 側はこれで入力欄付近に「今開いているファイル（と選択行）」を表示し、
+   * 会話のコンテキストとして添付できるようにする。VS Code の行番号は 0 始まりなので
+   * +1 して人間向けの 1 始まりにしている。エディターが無ければ全項目 null を送る。
    */
   private async handleGetActiveEditor(): Promise<void> {
     try {
@@ -112,6 +136,10 @@ export class EditorMessageHandler extends BaseMessageHandler {
 
   /**
    * Focus on active editor
+   *
+   * 日本語
+   * アクティブなエディターにフォーカスを移す。
+   * 【補足】preserveFocus: false で、チャット画面からエディターへキーボードフォーカスを移す。
    */
   private async handleFocusActiveEditor(): Promise<void> {
     try {
@@ -124,6 +152,8 @@ export class EditorMessageHandler extends BaseMessageHandler {
         });
       } else {
         // If no active editor, show file picker
+        // アクティブなエディターが無ければ、ファイル選択ダイアログを表示する
+        // （初期フォルダは最初のワークスペースフォルダ）。
         const uri = await vscode.window.showOpenDialog({
           defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri,
           canSelectMany: false,

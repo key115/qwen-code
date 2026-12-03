@@ -6,7 +6,21 @@ import {
   type WebShellSettingItemId,
 } from './settings';
 
+// 【補足】このファイルの役割: client/settings.ts の「設定画面にどの項目を表示するか」の判定を検証する。
+// Web Shell を自分のページに埋め込むホストアプリは includeItems（表示する項目の許可リスト）と
+// excludeItems（隠す項目）を渡せる。項目は設定スキーマの生のキー（例: 'general.language'）ではなく、
+// 公開用の安定した別名 ID（例: 'setting:language'）や組み込みブロック ID（例: 'builtin:chat-width'）で指定する。
+// isSettingVisible(key, options) は設定キー単位、isItemVisible(id, options) は ID 単位で可否を返す。
+// 実際の利用元: client/components/messages/SettingsMessage.tsx（設定画面の描画）など。
+// 主な検証観点:
+//   1. 別名 → 設定キーの対応が正しいこと（生のキーや未知の ID は受け付けない）
+//   2. 「includeItems 未指定」と「空配列」を区別すること（空配列 = 全非表示）
+//   3. exclude が include より優先されること
+//   4. Object.prototype 汚染（prototype pollution）や継承プロパティ名（toString 等）に騙されないこと
+//   5. 未知の ID には一度だけ console.warn を出すこと
+
 describe('settings presentation aliases', () => {
+  // 【補足】Generated UI の行が公開別名 'setting:generated-ui' で表示/非表示を切り替えられることを確認する。
   it('includes and excludes the Generated UI row through its public alias', () => {
     expect(WEB_SHELL_SETTING_ITEM_IDS).toContain('setting:generated-ui');
     expect(
@@ -30,6 +44,8 @@ describe('settings presentation aliases', () => {
       }),
     ).toBe(false);
   });
+  // 【補足】別名は対応する設定キーだけに効き（fast-model は visionModel に影響しない）、
+  // 'setting:fastModel' のような「生のキー名を使った偽の ID」は無視されることを確認する。
   it('maps stable public aliases to configuration keys without accepting raw paths', () => {
     expect(
       isSettingVisible('fastModel', { excludeItems: ['setting:fast-model'] }),
@@ -66,6 +82,7 @@ describe('settings presentation aliases', () => {
     ).toBe(false);
     expect(WEB_SHELL_SETTING_ITEM_IDS).toContain('setting:workflow-name-only');
   });
+  // 【補足】builtin:* の ID は設定キーへの変換を介さず、リストに含まれるかどうかだけで判定される。
   it('matches published builtin ids by direct membership', () => {
     expect(
       isItemVisible('builtin:model-management', {
@@ -79,6 +96,8 @@ describe('settings presentation aliases', () => {
     ).toBe(true);
     expect(isItemVisible('builtin:local-control')).toBe(true);
   });
+  // 【補足】ホストが型を無視して渡した不明な ID や、'toString' / '__proto__' のような全オブジェクトが継承している
+  // プロパティ名を exclude に入れても、何も隠れないことを確認する（オブジェクトをマップとして使う実装の落とし穴対策）。
   it('ignores unknown runtime IDs and inherited property names', () => {
     for (const id of ['unknown', 'toString', '__proto__']) {
       expect(
@@ -90,6 +109,8 @@ describe('settings presentation aliases', () => {
     expect(isSettingVisible('fastModel')).toBe(true);
     expect(isSettingVisible('fastModel', { excludeItems: [] })).toBe(true);
   });
+  // 【補足】ホストページのスクリプトが Object.prototype にプロパティを足していても（prototype 汚染）、
+  // その名前が ID として扱われないことを確認する。finally で必ず汚染を元に戻し、他のテストへ影響させない。
   it('ignores ids inherited from a polluted Object.prototype', () => {
     (Object.prototype as Record<string, unknown>).someHostProp = 'fastModel';
     try {
@@ -102,6 +123,8 @@ describe('settings presentation aliases', () => {
       delete (Object.prototype as Record<string, unknown>).someHostProp;
     }
   });
+  // 【補足】includeItems を指定すると、そこに含まれる設定・組み込みブロックだけが表示される（許可リスト方式）。
+  // `as const` はリテラル型のまま固定する指定で、配列要素が string ではなく 'setting:language' 型として扱われる。
   it('allows only included ordinary settings and builtin blocks', () => {
     const options = {
       includeItems: ['setting:language', 'builtin:chat-width'],
@@ -111,6 +134,7 @@ describe('settings presentation aliases', () => {
     expect(isItemVisible('builtin:chat-width', options)).toBe(true);
     expect(isItemVisible('builtin:model-management', options)).toBe(false);
   });
+  // 【補足】includeItems が未指定（undefined）なら全表示、空配列 [] なら全非表示という違いを確認する。
   it('distinguishes an empty allowlist from an absent one', () => {
     for (const options of [undefined, {}, { includeItems: undefined }]) {
       expect(isSettingVisible('general.language', options)).toBe(true);
@@ -123,6 +147,7 @@ describe('settings presentation aliases', () => {
       expect(isItemVisible(id, { includeItems: [] })).toBe(false);
     }
   });
+  // 【補足】同じ ID が include と exclude の両方にあれば、exclude（非表示）が勝つ。
   it('gives exclusions precedence over inclusions', () => {
     const options = {
       includeItems: [
@@ -136,6 +161,8 @@ describe('settings presentation aliases', () => {
     expect(isItemVisible('builtin:chat-width', options)).toBe(false);
     expect(isSettingVisible('fastModel', options)).toBe(true);
   });
+  // 【補足】公開別名を持たない設定キー（将来追加された設定など）は、許可リストが無ければ表示し、
+  // 許可リストがあれば（全公開 ID を並べても）非表示にする。許可リストを使うホストに未承認の新項目が出ないため。
   it('hides unaliased schema keys only when an allowlist is configured', () => {
     for (const key of ['future.setting', 'toString', '__proto__']) {
       expect(isSettingVisible(key)).toBe(true);
@@ -146,6 +173,8 @@ describe('settings presentation aliases', () => {
       expect(isSettingVisible(key, { includeItems: [] })).toBe(false);
     }
   });
+  // 【補足】include 側でも、未知の ID・生の設定パス・継承プロパティ名・汚染された prototype のプロパティが
+  // 「許可」として扱われないこと（＝何も表示されないこと）を確認する。
   it('does not treat unknown IDs, schema paths, or inherited properties as inclusions', () => {
     (Object.prototype as Record<string, unknown>).someHostProp = 'fastModel';
     try {
@@ -166,6 +195,7 @@ describe('settings presentation aliases', () => {
       delete (Object.prototype as Record<string, unknown>).someHostProp;
     }
   });
+  // 【補足】公開 ID 一覧に重複が無く、フロントエンド独自の組み込みブロックがすべて含まれることを確認する。
   it('publishes unique IDs including each native frontend block', () => {
     expect(new Set(WEB_SHELL_SETTING_ITEM_IDS).size).toBe(
       WEB_SHELL_SETTING_ITEM_IDS.length,
@@ -185,11 +215,21 @@ describe('settings presentation aliases', () => {
   });
   // The diagnostic ships in the production bundle (the lib build folds
   // import.meta.env.DEV to false), so pin identical behavior in both modes.
+  // この診断警告は本番バンドルにも含まれる（ライブラリビルドは import.meta.env.DEV を false に畳み込む）ので、
+  // 両モードで同じ振る舞いになることを固定する。
+  // 【補足】it.each([true, false]) は同じテスト本体を DEV=true / false の 2 通りで実行する（JUnit の @ParameterizedTest 相当）。
   it.each([true, false])(
     'warns once per unrecognized item id and never for published ids (DEV=%s)',
     async (dev) => {
       // The warn-once dedup is module state and earlier tests legitimately pass
       // published ids through the same predicates, so probe a fresh instance.
+      //
+      // 日本語
+      // 「一度だけ警告」の重複排除はモジュール内の状態（警告済み ID の Set）であり、先行するテストも正当に
+      // 同じ判定関数へ ID を通しているので、新しいモジュールインスタンスで調べる。
+      // 【補足】vi.resetModules() でモジュールキャッシュを破棄し、動的 import で settings.ts を読み直す。
+      // その後、警告対象（typo の 'setting:langauge' や生キー 'setting:fastModel'）はちょうど 1 回、
+      // 公開済み ID（'setting:theme'）や空リストでは 0 回であることを検証する。
       vi.resetModules();
       const fresh = await import('./settings');
       vi.stubEnv('DEV', dev);
@@ -232,6 +272,12 @@ describe('settings presentation aliases', () => {
   it('filters by every published setting alias in both directions', () => {
     // SETTING_KEYS is module-private, so this mirror pins the published
     // alias-to-key contract; the completeness assertion keeps it in sync.
+    //
+    // 日本語
+    // SETTING_KEYS はモジュール外に公開されていないので、ここにその写しを置いて「公開別名 → 設定キー」の
+    // 契約を固定する。完全性のアサーション（別名一覧が公開 ID と一致すること）がこの写しの同期を保証する。
+    // 【補足】`satisfies Record<string, string>` は「この型に適合するか検査するが、推論された具体的な型は保つ」
+    // TypeScript の演算子（as と違い型を広げたり嘘をついたりしない）。
     const aliasedKeys = {
       'setting:auto-update': 'general.enableAutoUpdate',
       'setting:session-recap': 'general.showSessionRecap',

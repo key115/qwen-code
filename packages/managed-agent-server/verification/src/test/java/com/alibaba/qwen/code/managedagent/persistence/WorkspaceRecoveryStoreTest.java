@@ -41,6 +41,14 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: WorkspaceRecoveryStore（W1 ワークスペース復旧）の単体テスト（H2 版）。
+// W1 復旧は、フェンスで止めたストレージ上の全セッションの状態を「キャプチャ（capture）」してバンドルに書き出し、
+// 後で「検証（verify）」して、元のストレージが失われても復元できることを証明する仕組み。
+// WorkspaceRecoveryStore は Node.js 側のワーカーから JSON-RPC 風の call(method, params) で呼ばれる
+// （context / sessions / sessionComplete / resource / asset / finish / invalidate / failure など）。
+// 状態は CAPTURING → SEALED / VERIFIED、または元データの変化（source_drift）や資源回収で INVALIDATED（やり直し不可）になる。
+// 多くのテストは「元データが変化・破損・不整合なら source_drift で拒否し、操作行や作業行を残さない／状態を INVALIDATED に固定する」ことを確認する。
+// StoreLockTrace は実行 SQL の順序（ロック順）を記録する計測用 DataSource。WorkspaceRecoveryMySqlIT がこのクラスに委譲して MySQL でも実行する。
 class WorkspaceRecoveryStoreTest {
     private static final com.fasterxml.jackson.databind.ObjectMapper JSON = new com.fasterxml.jackson.databind.ObjectMapper();
 
@@ -54,6 +62,9 @@ class WorkspaceRecoveryStoreTest {
     private Path root;
     private Path bundle;
 
+    // 【補足】共通準備: スキーマ作成、source / bundle ディレクトリ作成、ストレージ登録、ワークスペース 2 つとアクセス権、
+    // キャプチャ要求 JSON（operationId・フェンス操作 ID・マウントリビジョン・各ディレクトリ・ワーカーの実行ファイル）を用意する。
+    // MySQL IT から手動で呼ばれるため、可視性は package-private のままにしてある。
     @BeforeEach
     void setUp() throws Exception {
         var source = new StoreLockTrace(recoveryDataSource());
@@ -87,15 +98,19 @@ class WorkspaceRecoveryStoreTest {
                 .put("nodeExecutable", "/test/node").put("cliEntry", "/test/cli.js");
     }
 
+    // 【補足】テスト用データソース。既定は H2 インメモリ DB。WorkspaceRecoveryMySqlIT がオーバーライドして MySQL に差し替える。
     DataSource recoveryDataSource() {
         return new DriverManagerDataSource("jdbc:h2:mem:w1b-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】接続タイムゾーン指定版。H2 ではタイムゾーンを変えられないので同じデータソースを返す（MySQL 版で意味を持つ）。
     DataSource recoveryDataSource(String connectionTimeZone) {
         return jdbc.getDataSource();
     }
 
+    // 【補足】セッションに削除中（DELETING）の出力キャプチャがあると、物理削除が進行中なので完全なキャプチャは不可能。
+    // 登録時に source_drift で拒否し、途中で付けた保護（操作行・作業行）もロールバックで残らないことを確認する。
     @Test
     void registrationRejectsExistingPhysicalDeleteIntentAndRollsBackItsProtection() {
         String session = session("workspace-a");
@@ -105,6 +120,7 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation_work", Long.class)).isZero();
     }
 
+    // 【補足】GC による削除予定（deletion_operation_ref 付き）の非公開資源がジャーナルから参照されている場合も source_drift で拒否することを確認する。
     @Test
     void registrationRejectsAPrivateClosureResourceDeleteIntent() {
         String session = session("workspace-a");
@@ -117,6 +133,11 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation WHERE operation_kind = 'WORKSPACE_RECOVERY'", Long.class)).isZero();
     }
 
+    // 【補足】登録処理が、セッションのルート行のロックを取得した「後で」削除予定を読み直すことを検証する。
+    // 1. テスト側トランザクションでセッション行を FOR UPDATE でロックする。
+    // 2. 別スレッドでキャプチャ登録を開始し、ロック付き SELECT に到達した（CountDownLatch）が完了しない（待っている）ことを確認。
+    // 3. ロックを持ったまま削除中キャプチャを追加してコミットすると、待っていた登録はそれを見て source_drift で失敗する。
+    // ロック前に読んだ古い情報で判断すると、直後に始まった削除を見落とす。
     @Test
     void registrationReadsDeleteIntentAfterWaitingForTheSessionRoot() throws Exception {
         String session = session("workspace-a");
@@ -150,6 +171,7 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation_work", Long.class)).isZero();
     }
 
+    // 【補足】保持状態が DELETING（物理削除中）の出力キャプチャ行を 1 件追加するテストデータ準備。
     private void deletingCapture(String session) {
         jdbc.update("INSERT INTO ma_output_capture (scope_ref, tenant_id, workspace_id, session_id, publication_id, execution_call_id,"
                 + " capture_id, binding_json, binding_digest, token_hash, state, capture_bytes, producer_bytes, admission_bytes, retention_state)"
@@ -158,6 +180,11 @@ class WorkspaceRecoveryStoreTest {
                 WorkspaceOperations.hash("binding"), WorkspaceOperations.hash("token"));
     }
 
+    // 【補足】資源 GC まで完了した退役済み（削除済み）セッションのキャプチャと検証を一通り行うテスト。
+    // 1. セッションをコミット→封印→退役させ、GC コレクターを最大 20 ページ回して SUCCEEDED にする（ジャーナルは空になる）。
+    // 2. キャプチャでは head は null で、代わりに retiredHead（退役時のジャーナルリビジョン・writer 世代など）が出力される。
+    // 3. マニフェストを書いて finish し、別の operationId で verify すると同じ source が得られ VERIFIED になる。
+    // 4. 全体を通して head のカウンタ類・セッション状態（DELETED）・イベントストリームの番号が一切変わらないことを確認する。
     @Test
     void completedGcRetirementExportsItsAuthorityAndVerifiesWithoutResettingCounters() throws Exception {
         String session = committedAndRetiredSession();
@@ -202,6 +229,8 @@ class WorkspaceRecoveryStoreTest {
                 + " FROM ma_event_stream WHERE session_id = ? AND stream_kind = 'SESSION'", session)).isEqualTo(streamBefore);
     }
 
+    // 【補足】GC が「途中」「結果不明（UNKNOWN）」、または GC 後にジャーナルが進んだ場合は、回収済みの退役として扱えず
+    // source_drift で拒否することを確認する（回収済みと偽って不完全なデータをキャプチャしない）。
     @Test
     void partialOrUnknownGcCannotBePresentedAsACollectedRetirement() {
         String session = committedAndRetiredSession();
@@ -217,6 +246,8 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation WHERE operation_kind = 'WORKSPACE_RECOVERY'", Long.class)).isZero();
     }
 
+    // 【補足】ジャーナルに 1 件コミットして writer を封印し、ストレージをフェンスしてから退役（DELETE 完了）させたセッションを作る。
+    // 既にフェンス済みなら一度元に戻してリビジョンを進めてからコミットする（フェンス中は書き込めないため）。
     private String committedAndRetiredSession() {
         String session = session("workspace-a");
         jdbc.update("UPDATE ma_storage SET fence_operation_id = NULL WHERE tenant_id = ?", "tenant");
@@ -243,6 +274,8 @@ class WorkspaceRecoveryStoreTest {
         return session;
     }
 
+    // 【補足】復旧と無関係な操作（OBJECT_PUT）は無視するが、結果不明（UNKNOWN）の CLOSE のようなセッションへの影響が未確定な操作があれば
+    // source_drift で拒否することを確認する。
     @Test
     void recoveryAdmissionIgnoresOtherOperationKindsButBlocksUnresolvedSessionEffects() {
         String session = session("workspace-a");
@@ -262,6 +295,9 @@ class WorkspaceRecoveryStoreTest {
                 .hasMessageContaining("source_drift");
     }
 
+    // 【補足】退役済みで head 行が残っているセッションをキャプチャするとき、退役情報（操作 ID・世代・時刻・保護フラグ）を固定して出力し、
+    // チェックポイントや writer を「開き直さない」（出力上は null、DB の head・退役情報も変更しない）ことを確認する。
+    // trace.assertSessionBeforeTurn は、ma_session を ma_turn より先にロックする順序（デッドロック防止）を検証する。
     @Test
     void pinsRetainedRetirementWithoutReopeningItsCheckpointOrWriter() {
         String session = session("workspace-a");
@@ -284,6 +320,7 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForMap("SELECT retirement_operation_id, retirement_generation, retired_at, is_recovery_protected FROM ma_session WHERE session_id = ?", session)).isEqualTo(retirement);
     }
 
+    // 【補足】キャプチャ開始後に退役情報（retired_at）が変わると、sessionComplete で source_drift となり INVALIDATED になる。
     @Test
     void retirementDriftInvalidatesThePinnedCut() {
         String session = session("workspace-a");
@@ -296,6 +333,7 @@ class WorkspaceRecoveryStoreTest {
         assertThat(capture.inspect().path("state").asText()).isEqualTo("INVALIDATED");
     }
 
+    // 【補足】参照した資源がすでに回収済み（COLLECTED、バイト列 NULL）なら、読み込み時に resource_collected で失敗し INVALIDATED になる。
     @Test
     void collectedResourceInvalidatesTheCapture() {
         String session = session("workspace-a");
@@ -316,6 +354,7 @@ class WorkspaceRecoveryStoreTest {
         assertThat(capture.inspect().path("lastErrorCode").asText()).isEqualTo("resource_collected");
     }
 
+    // 【補足】公開オブジェクトのバイト列が回収済みの場合も同様に resource_collected で INVALIDATED になることを確認する。
     @Test
     void collectedPublicationObjectInvalidatesTheCapture() {
         String session = session("workspace-a");
@@ -340,6 +379,8 @@ class WorkspaceRecoveryStoreTest {
         assertThat(capture.inspect().path("lastErrorCode").asText()).isEqualTo("resource_collected");
     }
 
+    // 【補足】操作行の INSERT で 1 回だけロック待ちエラー（CannotAcquireLockException）が起きても、登録処理が再試行して成功することを確認する。
+    // JdbcTemplate の匿名サブクラスで update をフックし、最初の 1 回だけ例外を注入している。
     @Test
     void registrationRetriesATransientLockWait() {
         String session = session("workspace-a");
@@ -362,6 +403,7 @@ class WorkspaceRecoveryStoreTest {
                 Long.class, session)).isOne();
     }
 
+    // 【補足】ロック待ちが毎回起きる場合は、再試行回数を使い切ったら例外をそのまま投げ、操作行を残さないことを確認する（無限再試行しない）。
     @Test
     void registrationExhaustsItsRetriesOnPersistentLockWaits() {
         fence();
@@ -379,6 +421,8 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation WHERE operation_kind = 'WORKSPACE_RECOVERY'", Long.class)).isZero();
     }
 
+    // 【補足】退役の証拠に不整合がある場合（head の所有テナント違い、世代違い、復旧保護中、操作の配送未完了、公開状態が CLOSED、
+    // 退役後のチェックポイント再設定）は、すべて source_drift で拒否し、復旧操作行を作らないことを確認する。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"owner", "generation", "protected", "operation", "public", "head"})
     void refusesInconsistentRetirementEvidence(String damage) {
@@ -398,6 +442,8 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation WHERE operation_kind = 'WORKSPACE_RECOVERY'", Integer.class)).isZero();
     }
 
+    // 【補足】保存済みのエージェント定義に固定（pin）されたセッション（組み込み定義・保存定義・削除済み）が混在するストレージで、
+    // キャプチャと検証が通り、公開済みのエージェント指示などの資源バイト列を正しく読み戻せることを確認する総合テスト。
     @Test
     void capturesAndVerifiesSessionsThatPinStoredDefinitions() throws Exception {
         String builtin = session("workspace-a");
@@ -546,6 +592,9 @@ class WorkspaceRecoveryStoreTest {
                 .isEqualTo("VERIFIED");
     }
 
+    // 【補足】writer のリース期限（ミリ秒精度）を指紋（fingerprint）としてキャプチャに含めるとき、
+    // 接続タイムゾーンを変えて読み直しても同じ値（"2000-01-01T00:00:00.123"）になり、再開時に誤って drift 判定しないことを確認する。
+    // 1 ミリ秒でも変われば source_drift として検出されることも確認する。
     @Test
     void leaseFingerprintKeepsWallClockPrecisionAcrossConnectionTimeZones() {
         String session = session("workspace-a");
@@ -571,6 +620,8 @@ class WorkspaceRecoveryStoreTest {
         assertThat(capture.inspect().path("state").asText()).isEqualTo("INVALIDATED");
     }
 
+    // 【補足】プロトコル境界で桁あふれ・切り捨てが起きる値（2^32 + 1 の version、安全な整数上限を超えるリビジョン、小数）を
+    // invalid_request / invalid_resource_reference で拒否することを確認する。JavaScript の Number は 2^53 までしか正確に扱えないため。
     @Test
     void rejectsCountersAndVersionsThatWouldTruncateAcrossTheProtocol() {
         request.put("version", 4294967297L);
@@ -585,6 +636,7 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation WHERE operation_kind = 'WORKSPACE_RECOVERY'", Integer.class)).isZero();
     }
 
+    // 【補足】invalidate は既知の理由コードだけを受け付け、最初に記録した理由（unsupported_source_entry）を後から上書きしないことを確認する。
     @Test
     void retainsUnsupportedSourceFailureOnInvalidationWithoutAcceptingUnknownReasons() {
         var capture = capture();
@@ -599,6 +651,9 @@ class WorkspaceRecoveryStoreTest {
         assertThatThrownBy(() -> call(capture(), "context")).hasMessageContaining("source_drift");
     }
 
+    // 【補足】同じストレージを共有する全セッション（2 ワークスペース、35 件、アーカイブ・削除済み含む）を漏れなく固定し、
+    // 32 件ずつのページングで取得できることを検証する。アセットの登録は再実行しても重複せず（冪等）、内容が違えば asset_conflict。
+    // キャプチャ中にセッション行や head 行を一切変更しないこと、要求内容（nodeExecutable）が変われば operation_conflict になることも確認する。
     @Test
     void pinsAllSharedStorageMembershipAndRetriesDerivedWorkWithoutMutatingAuthority() {
         List<String> ids = new ArrayList<>();
@@ -636,6 +691,9 @@ class WorkspaceRecoveryStoreTest {
         assertThatThrownBy(this::capture).hasMessageContaining("operation_conflict");
     }
 
+    // 【補足】セッション作成時に保存したスキル一覧のスナップショットが改ざん（本文変更）または未知バージョンの場合、
+    // 再試行で直る問題ではないので、即座に source_drift で INVALIDATED にすることを確認する。
+    // 後からワーカー失敗（failure）が報告されても、最初の原因コード source_drift を上書きしない。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void corruptSessionSkillsInvalidatesCaptureInsteadOfRetrying(boolean badVersion) throws Exception {
@@ -666,6 +724,8 @@ class WorkspaceRecoveryStoreTest {
         assertThat(capture.inspect().path("lastErrorCode").asText()).isEqualTo("source_drift");
     }
 
+    // 【補足】セッション行の version が変わる（元データの変化）と source_drift になり、INVALIDATED の記録は失敗した派生処理の
+    // トランザクションとは別に確定される（ロールバックで消えない）。ストレージのフェンスは維持されたまま。
     @Test
     void sourceDriftInvalidatesOutsideTheFailedDerivedTransaction() {
         String session = session("workspace-a");
@@ -683,6 +743,9 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForObject("SELECT mount_state FROM ma_storage_owner", String.class)).isEqualTo("FENCED");
     }
 
+    // 【補足】非公開キーのワークスペースのセッションで、資源の読み込みと参照キュー（enqueueRef / nextRef / completeRef）を操作しても、
+    // head 行や資源の検証日時（last_verified_at）を一切書き換えないことを確認する（キャプチャは読み取り専用であるべき）。
+    // 同じ参照 ID で内容の違う参照を積もうとすると reference_conflict になる。
     @Test
     void pinsPrivateKeyAndReadsResourceWithoutWriterOrVerificationMutations() {
         String session = session("workspace-a");
@@ -717,6 +780,8 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForObject("SELECT last_verified_at FROM ma_resource", java.sql.Timestamp.class)).isNull();
     }
 
+    // 【補足】ストレージがフェンス済みでも、リースが有効な writer や受付済みのターンが残っていればキャプチャを拒否する
+    // （まだ書き込みが進む可能性があり、一貫した状態を取れないため）。
     @Test
     void liveWriterAndPendingTurnPreventCapturingEvenUnderAStorageFence() {
         String session = session("workspace-a");
@@ -731,6 +796,9 @@ class WorkspaceRecoveryStoreTest {
         assertThatThrownBy(this::capture).hasMessageContaining("source_drift");
     }
 
+    // 【補足】キャプチャの finish はマニフェストのダイジェストが完全一致するときだけ封印する（不一致は manifest_digest_conflict）。
+    // その後、元のストレージディレクトリを移動して消した状態でも、検証はキャプチャ時に固定した情報だけで行え、
+    // アセットが揃えば VERIFIED になる（authorityCompatible は false = 元の権限情報とは照合できなかった印）。
     @Test
     void sealsOnlyExactManifestAndVerifiesPinnedBytesWhenOriginalRootIsGone() throws Exception {
         String session = session("workspace-a");
@@ -764,6 +832,8 @@ class WorkspaceRecoveryStoreTest {
         assertThat(verified.path("result").path("activation").asBoolean()).isFalse();
     }
 
+    // 【補足】ワーカー失敗後に inspect すると、進捗（完了セッション数）と安定したエラーコードが保存されていて再開に使えることを確認する。
+    // エラーコードに任意文字列（stderr の生出力など、秘密を含み得る）を入れようとすると invalid_error_code で拒否される。
     @Test
     void inspectPreservesProgressAndStableFailureForResumption() {
         String session = session("workspace-a");
@@ -782,6 +852,8 @@ class WorkspaceRecoveryStoreTest {
                 .hasMessageContaining("invalid_error_code");
     }
 
+    // 【補足】子プロセス側の元データ調査が失敗して invalidate されたら、キャプチャだけが永続的に INVALIDATED になり、
+    // ストレージのフェンスは解除されない（勝手に元の運用へ戻さない）ことを確認する。
     @Test
     void childSourceCensusFailureDurablyInvalidatesOnlyTheCapture() {
         var capture = capture();
@@ -792,6 +864,8 @@ class WorkspaceRecoveryStoreTest {
         assertThat(jdbc.queryForObject("SELECT mount_state FROM ma_storage_owner", String.class)).isEqualTo("FENCED");
     }
 
+    // 【補足】キャプチャ開始後に同じストレージへセッションが追加された（通常経路はフェンスで拒否されるので直接 INSERT で模擬）場合、
+    // finish で検出して source_drift となり、元の切り口（cut）のまま封印しないことを確認する。
     @Test
     void lateMembershipPreventsSealingTheOriginalCut() throws Exception {
         var capture = capture();
@@ -810,6 +884,9 @@ class WorkspaceRecoveryStoreTest {
         assertThat(capture.inspect().path("lastErrorCode").asText()).isEqualTo("source_drift");
     }
 
+    // 【補足】finish が操作行をロックしようとする直前に、別スレッドから invalidate を割り込ませる競合テスト。
+    // finish 側は operation_not_writable で失敗し、INVALIDATED・source_drift の記録が完了処理で上書きされないこと
+    // （result や manifestDigest が書かれていないこと）を確認する。
     @Test
     void concurrentInvalidationCannotBeOverwrittenByCompletion() throws Exception {
         var original = capture();
@@ -842,6 +919,7 @@ class WorkspaceRecoveryStoreTest {
         assertThat(original.inspect().path("manifestDigest").isNull()).isTrue();
     }
 
+    // 【補足】キャプチャの context から、finish に渡すバンドルのマニフェスト JSON を組み立てる補助メソッド。
     private ObjectNode manifest(WorkspaceRecoveryStore capture) {
         JsonNode context = call(capture, "context");
         ObjectNode manifest = object().put("version", 1).put("provider", "local-workspace-bundle/1")
@@ -861,6 +939,7 @@ class WorkspaceRecoveryStoreTest {
         return manifest;
     }
 
+    // 【補足】指定ワークスペースで新しいセッションを作成し、そのセッション ID を返す。
     private String session(String workspace) {
         return new TransactionTemplate(manager).execute(status -> sessions.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
                 .tenantId("tenant")
@@ -872,10 +951,12 @@ class WorkspaceRecoveryStoreTest {
                 .build()).sessionId());
     }
 
+    // 【補足】セッションの head 行（ジャーナル先頭・writer 情報）を初期状態で挿入する。
     private void head(String session) {
         jdbc.update("INSERT INTO ma_session_head (head_kind, harness_session_id, tenant_id, workspace_id, session_id, state, writer_generation, writer_id, writer_lease_until, lease_token_hash, journal_revision, committed_sequence, last_commit_digest, activation_epoch, compacted_through_revision, recovery_status, gmt_create, gmt_modified) VALUES ('MANAGED_SESSION', ?, 'tenant', 'private-key', ?, 'SEALED', 1, 'original', 946684800000, ?, 1, 1, ?, 1, 0, 'READY', " + ManagedSchemaTime.SQL_NOW + ", " + ManagedSchemaTime.SQL_NOW + ")", session, session, "a".repeat(64), "b".repeat(64));
     }
 
+    // 【補足】セッションを DELETING にして DELETE 操作を作り、チェックポイントを設定してから操作を完了させ、退役させる。戻り値は操作 ID。
     private String retireSession(String session) {
         String operation = UUID.randomUUID().toString();
         jdbc.update("UPDATE ma_session SET status = 'DELETING' WHERE session_id = ?", session);
@@ -892,12 +973,14 @@ class WorkspaceRecoveryStoreTest {
         return store("capture");
     }
 
+    // 【補足】まだ READY ならストレージをフェンスする（キャプチャはフェンス済みのストレージでしか行えないため）。
     private void fence() {
         if ("READY".equals(jdbc.queryForObject("SELECT mount_state FROM ma_storage_owner", String.class))) {
             guard.fence("tenant", "storage", request.path("mountRevision").asLong(), request.path("fenceOperationId").asText());
         }
     }
 
+    // 【補足】指定モード（capture / verify / inspect）で WorkspaceRecoveryStore を生成する。capture の場合は先にフェンスする。
     private WorkspaceRecoveryStore store(String mode) {
         if ("capture".equals(mode)) {
             fence();

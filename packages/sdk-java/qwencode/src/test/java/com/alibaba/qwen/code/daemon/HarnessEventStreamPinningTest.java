@@ -24,6 +24,24 @@ import org.junit.jupiter.api.Timeout;
 // still gets scheduled. On JDK 24+ (JEP 491) monitors no longer pin, so
 // the behavior-level assertion holds there regardless of the locking
 // shape; the discriminative power lives on JDK 21.
+//
+// 日本語
+// Hosted Harness が固まる不具合（issue #13333）の回帰検証（regression witness）。
+// 各ターンの SSE 読み取りは仮想スレッド（virtual thread。managed-agent サーバーの
+// newVirtualThreadPerTaskExecutor）上で動く。HarnessEventStream.next() がブロッキングなソケット読み取りの間
+// モニター（synchronized のロック）を握っていると、JDK 21 では各読み取りスレッドがキャリアスレッドを
+// ピン留め（pin）してしまう。開いているストリーム数がキャリア数に達すると、プロセス内の他の仮想スレッドは
+// 二度と実行されなくなる。
+// この検証では、本文が永遠に届かないストリームを「キャリア数 + 2」本開き、読み取りスレッドが
+// ブロッキング読み取りに入るのを待ってから、無関係な仮想スレッド（probe）がまだスケジュールされることを示す。
+// JDK 24 以降（JEP 491）はモニターがピン留めしなくなるので、ロックの実装に関係なくこの振る舞いの検証は通る。
+// 不具合を判別できるのは JDK 21 上で実行したときである。
+//
+// 【補足】このファイルの役割: 上記の仮想スレッド枯渇（starvation）が再発しないことを確認するテスト。
+// 偽サーバーは HeldStreamHarness。carrierCount() は HarnessEventStreamCarrierCountTest からも使われる。
+// 【補足】ピン留めとは: 仮想スレッドがブロックすると通常はキャリア（OS スレッド）を手放して他の仮想スレッドに
+// 譲るが、JDK 21 では synchronized ブロック内でブロックするとキャリアを手放せない。全キャリアが
+// 占有されると、新しい仮想スレッドは一切動けなくなる。
 class HarnessEventStreamPinningTest {
     private HeldStreamHarness harness;
 
@@ -55,6 +73,9 @@ class HarnessEventStreamPinningTest {
         // No try-with-resources: on a pinning runtime, blocked readers keep
         // their stream monitors, so client.close() would wedge this thread
         // on one of them before the assertion can fire.
+        // try-with-resources は使わない。ピン留めが起きる実行環境では、ブロックした読み取り側が
+        // ストリームのモニターを握ったままなので、自動で client.close() が呼ばれるとこのスレッドが
+        // そこで固まり、アサーションに到達できなくなる。
         HostedHarnessClient client = harness.client();
         try {
             HarnessSessionRef session = client.createSession(
@@ -84,7 +105,11 @@ class HarnessEventStreamPinningTest {
             // Let every reader reach the blocking socket read inside
             // next(); on a pinning runtime that is when each carrier is
             // captured.
+            // すべての読み取り側が next() 内のブロッキングなソケット読み取りに到達するまで待つ。
+            // ピン留めが起きる環境では、この時点で各キャリアが占有される。
             sleepUnchecked(2000);
+            // 【補足】probe = 無関係な仮想スレッド。10ms スリープを 200 回繰り返す（約 2 秒）。
+            // 30 秒以内に 200 回進めば「他の仮想スレッドも普通にスケジュールされている」と判断できる。
             Thread probe = startVirtualThread(() -> {
                 for (int tick = 0; tick < 200; tick++) {
                     probeProgress.incrementAndGet();
@@ -109,6 +134,9 @@ class HarnessEventStreamPinningTest {
             // A starved probe means readers are still parked on their
             // monitors: any close() here would block uninterruptibly, so
             // leave the daemon virtual threads for the fork's teardown.
+            // probe が進めなかった場合、読み取り側はまだモニター上で待機している。ここで close() を
+            // 呼ぶと割り込み不能なまま固まるので、仮想スレッド（デーモン扱い）はテストプロセス（fork）
+            // 終了時の後片付けに任せる。
         }
         assertTrue(probeFinished && probeProgress.get() >= 200,
                 "virtual threads starved within 30 s of " + streamCount
@@ -117,6 +145,8 @@ class HarnessEventStreamPinningTest {
                         + ") — a reader pinned its carrier");
     }
 
+    // 【補足】Thread.ofVirtual() が存在するか（＝Java 21 以降で実行中か）をリフレクションで判定する。
+    // 無ければ assumeTrue によりテストは失敗ではなく「スキップ」になる。
     private static boolean virtualThreadsAvailable() {
         try {
             Thread.class.getMethod("ofVirtual");
@@ -160,6 +190,8 @@ class HarnessEventStreamPinningTest {
         return Integer.parseInt(configured);
     }
 
+    // 【補足】進捗を標準エラーに "PINNING-MARKER" 付きで出す。テストがタイムアウトした際、ログから
+    // どの段階で止まったかを追えるようにするための目印。
     private static void marker(String message) {
         System.err.println("PINNING-MARKER " + message);
     }

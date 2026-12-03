@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: pluginOperations.ts のプラグイン操作関数を検証する。
+// - installLocalPluginOp(): ローカルディレクトリをプラグインとしてインストール（キャッシュへコピーし記録）
+// - uninstallPluginOp() / updatePluginOp() / installPluginOp(): アンインストール・更新・マーケットプレイス経由のインストール
+// インストール記録（installed_plugins）の読み書きやキャッシュパスはモックにし、実ファイルのコピー（cp）も
+// 偽物にして、「どのディレクトリをプラグインと認めるか」「どの情報で記録するか」の判定ロジックに集中している。
+// BRAND_PLUGIN_META_DIR はマニフェスト plugin.json を置くディレクトリ名（ブランドごとに異なる）。
+
 import { BRAND_PLUGIN_META_DIR } from '../../config/brand.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtemp, mkdir, symlink, writeFile, rm } from 'node:fs/promises';
@@ -13,8 +20,10 @@ import { tmpdir } from 'node:os';
 
 // ---------------------------------------------------------------------------
 // Module mocks (must be hoisted before imports)
+// （モジュールのモック。vi.mock は import より前に巻き上げ（hoist）られて適用される）
 // ---------------------------------------------------------------------------
 
+// 【補足】インストール記録の追加・削除・取得を偽物にする。既定は「何もインストールされていない」。
 vi.mock('./installedPluginsManager.js', () => ({
   addPluginInstallation: vi.fn(),
   removePluginInstallation: vi.fn(),
@@ -22,6 +31,7 @@ vi.mock('./installedPluginsManager.js', () => ({
   isPluginInstalled: vi.fn().mockReturnValue(false),
 }));
 
+// 【補足】キャッシュの保存先を /fake-cache/<名前>/<バージョン> という固定の偽パスにする。
 vi.mock('../pluginDirectories.js', () => ({
   getVersionedCachePath: vi.fn(
     (_mp: string, name: string, version: string) =>
@@ -43,6 +53,8 @@ vi.mock('../pluginTreeCopy.js', () => ({
 }));
 
 // cp is the expensive part — mock it out so tests don't do real file copies
+// cp（コピー）は重い処理なので、実際のファイルコピーをしないようモックにする。
+// 【補足】rm は本物の動作のままスパイ化し（vi.fn(actual.rm)）、呼び出し順序の検証に使う。
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('node:fs/promises')>();
@@ -55,6 +67,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 // ---------------------------------------------------------------------------
 // Import SUT after mocks are set up
+// （モック設定後にテスト対象 SUT（System Under Test）を import する）
 // ---------------------------------------------------------------------------
 
 import {
@@ -67,9 +80,11 @@ import type { LoadedPlugin } from '../types.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
+// （ヘルパー関数）
 // ---------------------------------------------------------------------------
 
 /** Create a temp dir and return its path. Cleaned up in afterEach. */
+// 日本語: 一時ディレクトリを作ってそのパスを返す。afterEach で削除される。
 async function makeTmpDir(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'test-test-'));
 }
@@ -77,6 +92,10 @@ async function makeTmpDir(): Promise<string> {
 /**
  * Write a minimal plugin into `dir` with a `skills/` subdirectory
  * (the simplest convention content).
+ *
+ * 日本語
+ * `dir` に `skills/` サブディレクトリを持つ最小のプラグインを書き込む
+ * （規約に沿ったコンテンツとして最も単純なもの）。
  */
 async function writeSkillsDir(dir: string): Promise<void> {
   const skillsDir = join(dir, 'skills');
@@ -86,6 +105,9 @@ async function writeSkillsDir(dir: string): Promise<void> {
 
 /**
  * Write a minimal workflow-only plugin content directory.
+ *
+ * 日本語
+ * ワークフロー（workflows/）だけを持つ最小のプラグインを書き込む。
  */
 async function writeWorkflowsDir(dir: string): Promise<void> {
   const workflowsDir = join(dir, 'workflows');
@@ -98,6 +120,9 @@ async function writeWorkflowsDir(dir: string): Promise<void> {
 
 /**
  * Write a minimal `.mcp.json` into `dir`.
+ *
+ * 日本語
+ * `dir` に最小の `.mcp.json`（MCP サーバー定義）を書き込む。
  */
 async function writeMcpJson(dir: string): Promise<void> {
   await writeFile(
@@ -106,6 +131,9 @@ async function writeMcpJson(dir: string): Promise<void> {
   );
 }
 
+// 【補足】読み込み済みプラグイン（LoadedPlugin）の偽データを作る。dependencies を渡すと
+// マニフェストに依存プラグインを持たせられる（依存関係の警告テスト用）。
+// `...(条件 ? {...} : {})` は条件付きでプロパティを追加するスプレッド構文の定番パターン。
 function makeLoadedPlugin(
   name: string,
   source: string,
@@ -127,8 +155,16 @@ function makeLoadedPlugin(
 
 // ---------------------------------------------------------------------------
 // Tests
+// （テスト本体）
 // ---------------------------------------------------------------------------
 
+// 【補足】ローカルインストールの判定ルール（このテスト群から読み取れる仕様）:
+// - 指定ディレクトリ自体がプラグインルート。skills/・workflows/・.mcp.json・hooks/hooks.json などの
+//   規約コンテンツが直下にあればプラグインと認める（flat 形式）
+// - 1.0.0 のようなバージョン名サブディレクトリの自動検出はもう行わない
+// - バージョンは plugin.json の version、無ければ 'local'。ID は「名前@local」
+// 戻り値 result は ok で分岐する判別可能ユニオン（discriminated union）。`if (!result.ok) return;` の後は
+// TypeScript が成功側の型に絞り込む（型ガード）ため result.pluginId などに安全にアクセスできる。
 describe('installLocalPluginOp', () => {
   const cleanupDirs: string[] = [];
 
@@ -150,6 +186,7 @@ describe('installLocalPluginOp', () => {
 
   // -------------------------------------------------------------------------
   // Flat format — success cases
+  // （flat 形式: 成功ケース）
   // -------------------------------------------------------------------------
 
   it('installs a flat plugin with skills/', async () => {
@@ -168,6 +205,7 @@ describe('installLocalPluginOp', () => {
     expect(result.installPath).toContain('local');
     expect(result.marketplace).toBe('local');
     // Version must be 'local' for flat format
+    // flat 形式（マニフェスト無し）ではバージョンは 'local' でなければならない
     expect(addPluginInstallation).toHaveBeenCalledWith(
       result.pluginId,
       expect.objectContaining({ version: 'local' }),
@@ -198,6 +236,7 @@ describe('installLocalPluginOp', () => {
 
   // -------------------------------------------------------------------------
   // Flat format — failure cases
+  // （flat 形式: 失敗ケース）
   // -------------------------------------------------------------------------
 
   it('rejects an empty directory', async () => {
@@ -249,6 +288,7 @@ describe('installLocalPluginOp', () => {
     const result = await installLocalPluginOp(dir, 'user');
 
     // 'sub' is not semver → no candidates → "No plugin content found"
+    // 'sub' はセマンティックバージョン（semver）ではない → 候補なし → "No plugin content found"
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect('error' in result.error && result.error.error).toMatch(
@@ -258,6 +298,7 @@ describe('installLocalPluginOp', () => {
 
   // -------------------------------------------------------------------------
   // Version subdirectories are no longer supported — directory is the root
+  // （バージョン名のサブディレクトリはもうサポートしない。指定ディレクトリ自体がルート）
   // -------------------------------------------------------------------------
 
   it('rejects a single semver subdirectory at root (no longer auto-detected)', async () => {
@@ -290,6 +331,7 @@ describe('installLocalPluginOp', () => {
 
   // -------------------------------------------------------------------------
   // Version comes from the manifest, not the directory layout
+  // （バージョンはディレクトリ構成ではなくマニフェストから決まる）
   // -------------------------------------------------------------------------
 
   it('uses manifest version for a flat plugin', async () => {
@@ -316,6 +358,8 @@ describe('installLocalPluginOp', () => {
     );
   });
 
+  // 【補足】同じバージョンのキャッシュが既にあると古いファイルが残るため、コピー（cp）の前に
+  // そのパスを削除（rm）していることを、呼び出し順序（toHaveBeenCalledBefore）で確認する。
   it('clears a same-version cache path before copying new content', async () => {
     const dir = await tmp();
     await writeSkillsDir(dir);
@@ -337,6 +381,8 @@ describe('installLocalPluginOp', () => {
     );
   });
 
+  // 【補足】プラグイン内を指すシンボリックリンク（AGENTS.md → CLAUDE.md）は、cp の dereference: true で
+  // リンク先の実体としてコピーされる。cp に渡された filter 関数を直接呼んで、このリンクが許可（true）されることを確認する。
   it.skipIf(process.platform === 'win32')(
     'materializes a contained top-level symlink during the cache copy',
     async () => {
@@ -355,6 +401,8 @@ describe('installLocalPluginOp', () => {
     },
   );
 
+  // 【補足】プラグイン外を指すリンクと、自分自身（'.'）を指して再帰するリンクは filter で除外（false）される。
+  // 外部ファイルの持ち込みや無限コピーを防ぐため。
   it.skipIf(process.platform === 'win32')(
     'skips top-level symlinks that escape or recurse into the source',
     async () => {
@@ -401,6 +449,7 @@ describe('installLocalPluginOp', () => {
 
   // -------------------------------------------------------------------------
   // hooks-only plugin (covers hasPluginContent's hooksConfig branch)
+  // （フックだけのプラグイン。hasPluginContent の hooksConfig 分岐をカバーする）
   // -------------------------------------------------------------------------
 
   it('accepts a plugin whose only content is hooks/hooks.json', async () => {
@@ -426,11 +475,14 @@ describe('installLocalPluginOp', () => {
 
   // -------------------------------------------------------------------------
   // Version-named directory installed directly — basename becomes the name
+  // （バージョン名のディレクトリを直接指定した場合。ディレクトリ名がそのままプラグイン名になる）
   // -------------------------------------------------------------------------
 
   it('accepts installing a version-named dir directly when no manifest is present', async () => {
     // The derived plugin name comes from the basename verbatim; a manifest.name
     // (when present) still takes precedence in the loader.
+    // 導出されるプラグイン名はディレクトリ名（basename）そのまま。ただし manifest.name があれば
+    // ローダーではそちらが優先される。
     const root = await tmp();
     const pluginDir = join(root, 'context7');
     const versionDir = join(pluginDir, '1.0.0');
@@ -443,6 +495,7 @@ describe('installLocalPluginOp', () => {
 
   // -------------------------------------------------------------------------
   // Invalid plugin name
+  // （不正なプラグイン名）
   // -------------------------------------------------------------------------
 
   it('rejects a directory whose name is only dots', async () => {
@@ -472,6 +525,7 @@ describe('installLocalPluginOp', () => {
 
   // -------------------------------------------------------------------------
   // Path precheck (non-existent / non-directory)
+  // （パスの事前チェック: 存在しない / ディレクトリでない）
   // -------------------------------------------------------------------------
 
   it('rejects a path that does not exist', async () => {
@@ -502,11 +556,15 @@ describe('installLocalPluginOp', () => {
   });
 });
 
+// 【補足】describe 名は uninstallPluginOp だが、更新（updatePluginOp）とインストール（installPluginOp）の
+// 安全性チェックもここにまとめられている。
 describe('uninstallPluginOp', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】他の有効なプラグイン（consumer）が依存していてもアンインストールは止めない。
+  // 代わりに依存元の一覧（reverseDependents）を返し、呼び出し側が警告表示できるようにする。
   it('allows uninstall when enabled plugins depend on the target and returns a warning list', async () => {
     const { getPluginInstallationsFresh, removePluginInstallation } = await import(
       './installedPluginsManager.js'
@@ -539,6 +597,8 @@ describe('uninstallPluginOp', () => {
     );
   });
 
+  // 【補足】企業管理（managed スコープ）のインストール記録が 1 つでもある ID は、どのスコープ指定でも
+  // アンインストールを拒否する。この関数を「必ず通る関所（chokepoint）」として管理対象を守る。
   it('refuses to uninstall any pluginId with a managed entry (chokepoint)', async () => {
     const { getPluginInstallationsFresh, removePluginInstallation } = await import(
       './installedPluginsManager.js'
@@ -568,11 +628,14 @@ describe('uninstallPluginOp', () => {
     expect(removePluginInstallation).not.toHaveBeenCalled();
   });
 
+  // 【補足】更新時はキャッシュではなく最新のインストール記録を読み直し、無ければ更新しない
+  // （消えたプラグインを更新で復活させてしまう競合を防ぐ）。
   it('refuses to update a plugin that is no longer installed', async () => {
     const { getPluginInstallationsFresh } = await import(
       './installedPluginsManager.js'
     );
     // Another process uninstalled it; the fresh read reflects that.
+    // 別プロセスがアンインストール済みで、最新の読み込み結果にそれが反映されている状況。
     vi.mocked(getPluginInstallationsFresh).mockReturnValue([]);
 
     const { addPluginInstallation } = await import(
@@ -585,6 +648,8 @@ describe('uninstallPluginOp', () => {
     expect(addPluginInstallation).not.toHaveBeenCalled();
   });
 
+  // 【補足】呼び出し元（ホストアプリ）が渡す除外判定 getPluginExclusionReason が理由を返したら、
+  // インストール記録の読み書きより前に失敗として返す。
   it('rejects a plugin using the supplied exclusion before reading or writing installations', async () => {
     const { getPluginInstallationsFresh, addPluginInstallation } = await import(
       './installedPluginsManager.js'
@@ -605,6 +670,10 @@ describe('uninstallPluginOp', () => {
     expect(addPluginInstallation).not.toHaveBeenCalled();
   });
 
+  // 【補足】'host-owned' のようにマーケットプレイス名なしで指定された場合、マーケットプレイスを検索して
+  // 'host-owned@host-market' に解決した後でもう一度除外判定を行う。解決前の名前だけで判定すると
+  // 除外をすり抜けてキャッシュへコピーされてしまうため。除外判定が 2 回（解決前・解決後）呼ばれることも確認する。
+  // vi.spyOn で本物の getPluginById を一時的に差し替え、finally で必ず元に戻している。
   it('checks the resolved ID before caching an unqualified marketplace plugin', async () => {
     const marketplaces = await import('./marketplaceManager.js');
     const { addPluginInstallation } = await import(
@@ -654,6 +723,10 @@ describe('uninstallPluginOp', () => {
 // ---------------------------------------------------------------------------
 // hasPluginContent (indirectly tested via installLocalPluginOp above,
 // but we add a few direct edge cases via the empty-dir check)
+// （hasPluginContent は上の installLocalPluginOp 経由で間接的にテストされているが、
+// 空ディレクトリのチェックを通じていくつか直接の境界ケースも追加している）
+// 【補足】【注意: 実装との差異】この見出しの直後の describe は hasPluginContent ではなく、
+// スコープ別のインストールオプション（projectPath）を検証している。
 // ---------------------------------------------------------------------------
 
 describe('installLocalPluginOp – scoped install options', () => {
@@ -665,6 +738,7 @@ describe('installLocalPluginOp – scoped install options', () => {
     }
   });
 
+  // 【補足】プロジェクトスコープでは、どのプロジェクト用のインストールかを projectPath として記録する。
   it('passes projectPath to installEntry for project scope', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'test-test-'));
     cleanupDirs.push(dir);
@@ -684,6 +758,7 @@ describe('installLocalPluginOp – scoped install options', () => {
     );
   });
 
+  // 【補足】ユーザースコープ（全プロジェクト共通）では projectPath は undefined。
   it('does not set projectPath for user scope', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'test-test-'));
     cleanupDirs.push(dir);

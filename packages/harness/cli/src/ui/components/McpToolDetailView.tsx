@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /mcp ブラウザーで MCP サーバーのツールを 1 つ選んだときの詳細画面。
+// ツール名、完全名、説明、注釈（read-only / destructive / open-world）、引数の一覧（JSON Schema から抽出）を表示する。
+// 呼び出し元は components/McpBrowser.tsx（McpToolListView で選択 → この画面、Esc で一覧に戻る）。
+// LLM はこの説明文と引数スキーマを見てツールの使い方を判断するので、ユーザーが「モデルに何が見えているか」を
+// 確認する用途にも使える。
 import type React from 'react';
 import { useMemo } from 'react';
 import { Box, Text } from 'ink';
@@ -25,6 +30,8 @@ export interface McpToolDetailViewProps {
   isActive: boolean;
 }
 
+// 【補足】AnyDeclarativeTool（全ツール共通の型）には MCP 固有のプロパティが無いため、必要な分だけを
+// unknown 型で宣言した「MCP ツールっぽい形」の型。as でキャストし、typeof 等で実行時に確かめてから使う。
 interface McpToolLike {
   name: string;
   serverToolName?: unknown;
@@ -32,6 +39,8 @@ interface McpToolLike {
   toolAnnotations?: unknown;
 }
 
+// 【補足】MCP ツールの name は「mcp__{サーバー名}__{ツール名}」のような名前空間付きの完全名。
+// サーバー側の元のツール名（serverToolName）があればそれを短い名前として使う。
 function getToolShortName(tool: AnyDeclarativeTool): string {
   const t = tool as McpToolLike;
   if (typeof t.serverToolName === 'string' && t.serverToolName) {
@@ -47,6 +56,8 @@ interface ParamInfo {
   required: boolean;
 }
 
+// 【補足】`v is string` は型ガード（type guard）。true を返した後、呼び出し側では v が string 型として扱える。
+// Java の instanceof による絞り込みに近いが、判定ロジックを自分で書ける点が異なる。
 function isString(v: unknown): v is string {
   return Object.prototype.toString.call(v) === '[object String]';
 }
@@ -55,6 +66,11 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && Object.prototype.toString.call(v) === '[object Object]';
 }
 
+// 【補足】ツールの引数スキーマ（JSON Schema）から表示用の引数一覧を作る。
+// 例: { properties: { path: { type: 'string', description: '...' } }, required: ['path'] }
+//   → [{ key: 'path', type: 'string', description: '...', required: true }]
+// MCP サーバーから来る外部データなので形が崩れていても落ちないよう、1 段ずつ型を確認する。
+// type が配列（['string', 'null'] など）のときは「string | null」と連結して表示する。
 function extractParams(schema: unknown): ParamInfo[] {
   if (!isPlainObject(schema)) return [];
   const properties = schema['properties'];
@@ -114,6 +130,8 @@ export function McpToolDetailView({
     t.toolAnnotations && typeof t.toolAnnotations === 'object'
       ? (t.toolAnnotations as Record<string, unknown>)
       : undefined;
+  // 【補足】toolAnnotations は MCP 仕様のツール注釈。destructiveHint＝破壊的な操作（削除など）をする可能性、
+  // openWorldHint＝外部の開かれた世界（Web など）とやり取りする可能性を示す。あくまでサーバー側の自己申告。
   const isDestructive = ta?.['destructiveHint'] === true;
   const isOpenWorld = ta?.['openWorldHint'] === true;
 

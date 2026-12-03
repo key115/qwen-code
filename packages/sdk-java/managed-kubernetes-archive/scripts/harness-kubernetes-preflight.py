@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
 """Read-only preflight for an explicitly selected Harness qualification namespace."""
+# 【補足】上の docstring の訳: 明示的に選んだ Harness 検定（qualification）用ネームスペースに対する、読み取り専用の事前確認（preflight）。
+# 【補足】このファイルの役割: kubectl get だけを使い（作成・変更・削除は一切しない）、
+# Kubernetes クラスター上にデプロイされた qwen-harness が想定どおりの安全な構成になっているかを
+# 多数のチェック項目で検証し、結果を JSON レポート（--output）に書き出す運用者向けスクリプト。
+# 主な確認内容: クラスターの同一性（kube-system の UID）、選んだ 2 つのノードが業務用ワーカーとして適格か、
+# ネームスペース・PriorityClass・Deployment・ReplicaSet・Pod・Service・EndpointSlice・HPA の設定と実体。
+# 終了コード: 全チェック合格なら 0、不合格・エラーがあれば 2。
+# 元はリポジトリ直下の scripts/ にあり、現在はアーカイブ（managed-kubernetes-archive/README.md 参照）。
 
 import argparse
 import hashlib
@@ -9,6 +17,9 @@ import re
 import subprocess
 
 
+# 【補足】引数を検証し、チェックを順に実行する。重要なチェック（クラスター同一性、ノード適格性、
+# ネームスペースの所有ラベル）に失敗した時点で RuntimeError を投げて残りの読み取りを止める
+# （間違ったクラスターや他人のネームスペースを読み続けないため）。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kubectl", default="kubectl")
@@ -29,6 +40,8 @@ def main():
     if len(args.node) != 2 or len(set(args.node)) != 2:
         parser.error("exactly two distinct --node arguments are required")
 
+    # 【補足】レポート本体。limitations には「このチェックで保証できないこと」を明記している
+    # （実行受け入れ試験やテナント分離の受け入れではない、秘密情報は記録しない、書き込み操作はしない等）。
     report = {
         "context": args.context,
         "namespace": args.namespace,
@@ -46,6 +59,8 @@ def main():
         ],
     }
 
+    # 【補足】kubectl get <resource> -o json を実行して JSON を返す内部関数。
+    # 失敗時は stderr の内容そのものではなく SHA-256 ハッシュだけを記録する（秘密情報を漏らさないため）。
     def get(resource, *extra):
         command = [args.kubectl, "--context", args.context, "--namespace", args.namespace,
                    "get", resource, *extra, "-o", "json", "--request-timeout=15s"]
@@ -56,16 +71,21 @@ def main():
             raise RuntimeError(f"kubectl get {resource} failed (exit {result.returncode})")
         return json.loads(result.stdout)
 
+    # 【補足】チェック結果（名前と合否）をレポートに追加する。
     def check(name, passed):
         report["checks"].append({"name": name, "passed": bool(passed)})
 
     try:
+        # 【補足】1. クラスター同一性: kube-system ネームスペースの UID は クラスターごとに一意なので、
+        # 指定された --cluster-uid と一致するかで「意図したクラスターか」を確認する。
         identity = get("namespace", "kube-system")
         check("kube-system UID matches the selected cluster", identity.get("metadata", {}).get("uid") == args.cluster_uid)
         if not report["checks"][-1]["passed"]:
             raise RuntimeError("cluster identity mismatch; remaining reads stopped")
         nodes = get("nodes").get("items", [])
         selected = [n for n in nodes if n.get("metadata", {}).get("name") in args.node]
+        # 【補足】2. ノード適格性: 削除中でない・スケジュール可能・システム/コントロールプレーン用でない・
+        # 配置を拒む taint がない・Ready で、メモリ/ディスク/PID の逼迫状態でないこと。
         def eligible(node):
             labels = node.get("metadata", {}).get("labels", {})
             return (not node.get("metadata", {}).get("deletionTimestamp")
@@ -82,6 +102,7 @@ def main():
         report["selectedNodes"] = [{"name": n["metadata"]["name"], "uid": n["metadata"].get("uid"), "allocatable": n.get("status", {}).get("allocatable", {})} for n in selected]
         if not all(c["passed"] for c in report["checks"]):
             raise RuntimeError("selected business node eligibility failed; remaining reads stopped")
+        # 【補足】3. ネームスペースがこの検定実行（run-id）のものであることをラベルで確認する。
         namespace = get("namespace", args.namespace)
         report["namespaceUid"] = namespace.get("metadata", {}).get("uid")
         labels = namespace.get("metadata", {}).get("labels", {})
@@ -90,6 +111,7 @@ def main():
         if not report["checks"][-1]["passed"]:
             raise RuntimeError("namespace ownership label does not match; remaining reads stopped")
 
+        # 【補足】4. 専用 PriorityClass: 値 -1000・プリエンプション（他 Pod の追い出し）なし・既定値にならないこと。
         priority = get("priorityclass", args.run_id)
         check("dedicated priority cannot preempt or become the cluster default",
               priority.get("metadata", {}).get("name") == args.run_id
@@ -97,6 +119,8 @@ def main():
               and priority.get("value") == -1000 and priority.get("globalDefault", False) is False
               and priority.get("preemptionPolicy") == "Never")
 
+        # 【補足】5. Deployment / Pod テンプレート: レプリカ 2 で展開完了、ソースコミットの注釈、
+        # サービスアカウント認証情報の自動マウントなし、終了猶予が 1〜120 秒、などを確認する。
         deployment = get("deployment", "qwen-harness")
         spec = deployment.get("spec", {})
         template = spec.get("template", {})
@@ -115,6 +139,10 @@ def main():
               pod_spec.get("automountServiceAccountToken") is False)
         check("termination grace is bounded and positive",
               0 < pod_spec.get("terminationGracePeriodSeconds", 0) <= 120)
+        # 【補足】ノードアフィニティが「指定の 2 ノード名だけ」に限定されているかを比較するための期待値。
+        # restricted_affinity() は実際の設定を JSON 経由で複製・並べ替えしてから比較する（順序の違いを無視するため）。
+        # ordinary_tolerations() は、ノード障害時の標準的な toleration（300 秒以内）以外を許さない。
+        # isolated() は、ホストのファイルや他テナントのワークスペースをマウントしていないことを確認する。
         expected_affinity = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": [name]}]} for name in sorted(args.node)]}}}
         def restricted_affinity(spec):
             actual = json.loads(json.dumps(spec.get("affinity")))
@@ -147,6 +175,7 @@ def main():
               any(c.get("name") == "mtls" and c.get("restartPolicy") == "Always"
                   for c in pod_spec.get("initContainers", [])))
 
+        # 【補足】6. 現行の ReplicaSet が 1 つだけで、この Deployment に所有されていること（ownerReferences で確認）。
         deployment_uid = deployment.get("metadata", {}).get("uid")
         revision = deployment.get("metadata", {}).get("annotations", {}).get("deployment.kubernetes.io/revision")
         replica_sets = get("replicasets", "-l", "app=qwen-harness").get("items", [])
@@ -161,6 +190,8 @@ def main():
         report["replicaSetUid"] = replica_set_uid
         report["deploymentRevision"] = revision
 
+        # 【補足】7. 実際の Pod: 稼働中・Ready の Pod がちょうど 2 つ（終了中の Pod なし）で、現行 ReplicaSet に属し、
+        # ソースコミットとイメージがテンプレートと一致し、2 つの別ノードに配置され、制限された設定を保っていること。
         pods = get("pods", "-l", "app=qwen-harness").get("items", [])
         active = [p for p in pods if not p.get("metadata", {}).get("deletionTimestamp")]
         ready_pods = [p for p in active if p.get("status", {}).get("phase") == "Running"
@@ -191,6 +222,9 @@ def main():
                                       for c in p.get("status", {}).get("containerStatuses", [])]}
                           for p in ready_pods]
 
+        # 【補足】8. Service / EndpointSlice: 外部ロードバランサーを作らない ClusterIP であり、
+        # Ready なエンドポイントが実際の 2 Pod の UID・IP アドレス・HTTPS ポート（8443）と一致すること。
+        # 9. HPA（自動スケール）: 自動スケールイン（台数削減）が無効になっていること。
         service = get("service", "qwen-harness")
         service_uid = service["metadata"]["uid"]
         report["serviceUid"] = service_uid
@@ -228,6 +262,7 @@ def main():
               all(h.get("spec", {}).get("behavior", {}).get("scaleDown", {}).get("selectPolicy") == "Disabled"
                   for h in relevant))
         report["hpaCount"] = len(relevant)
+    # 【補足】エラーは型名だけ記録し（メッセージに機密が混ざる可能性を避ける）、レポート出力は続行する。
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         report["errors"].append({"kind": type(error).__name__})
 

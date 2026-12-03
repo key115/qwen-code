@@ -1,5 +1,9 @@
 package com.alibaba.qwen.code.cli.protocol.message.assistant.block;
 
+// 【補足】このファイルの役割: ツール（Tool Calling）の実行結果（type="tool_result"）を表すブロック。
+// tool_use_id で、どの ToolUseBlock（モデルが出したツール呼び出し要求）に対する結果かを対応付ける。
+// is_error が true の場合、ツール実行が失敗したことを示し、内容はエラーメッセージになる。
+
 import com.alibaba.fastjson2.annotation.JSONField;
 import com.alibaba.fastjson2.annotation.JSONType;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ToolResultAssistantContent;
@@ -126,7 +130,7 @@ public class ToolResultBlock extends ContentBlock<String> implements ToolResultA
         this.isError = isError;
     }
 
-    /** {@inheritDoc} */
+    /** {@inheritDoc} （親クラス/インターフェースの説明を継承する） */
     @Override
     public String getContentOfAssistant() {
         return content;

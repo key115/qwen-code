@@ -24,6 +24,17 @@ import type { SkillDisplayInfo } from '../components/SkillBrowser.js';
 import type { SourceTabKey } from '../components/AgentBrowser.js';
 import type { SessionGateState } from '../sessionGate.js';
 
+// 【補足】このファイルの役割: TUI 全体で使う「UI 操作（アクション）関数」の一覧を型として定義し、Context で配る。
+// 実装はすべて ui/AppContainer.tsx にあり、そこで UIActionsContext.Provider に渡される。
+// 子コンポーネントは useUIActions() で取り出して呼ぶ（例: ダイアログの閉じるボタン → closeThemeDialog()）。
+// 状態（読み取り専用の値）は UIStateContext.tsx、操作（関数）はこのファイル、と分けているので、
+// 操作だけ使うコンポーネントは状態の変化で再描画されにくい（関数の参照が安定している限り）。
+// 主なグループ:
+// - open*/close*/handle*Select: 各種ダイアログ・ブラウザー画面（テーマ、エディター、エージェント、MCP、フック、スキル、プラグイン等）の開閉と選択結果
+// - handleFolderTrustSelect / handleMcpApproval / handle*Approval: フォルダー信頼や MCP サーバー等の承認ダイアログの結果
+// - handleFinalSubmit / addMessage / popAllMessages / sendQueuedNow: プロンプトの送信とメッセージキューの操作
+// - view*Session: メイン会話とサブエージェント・ワークフローのセッション表示の切り替え
+// - onHint*: ヒント入力モード（実行中のエージェントに追加指示を送る入力）の操作【推測】
 export interface UIActions {
   handleThemeSelect: (
     themeName: string,
@@ -67,6 +78,9 @@ export interface UIActions {
   setConstrainHeight: (value: boolean) => void;
   onEscapePromptChange: (show: boolean) => void;
   requestRender: () => void;
+  // 【補足】入力欄で Enter を押したときの最終的な送信処理。value は送信テキスト、imagePastedContents は貼り付け画像、
+  // preExpansionText は展開（@ファイル参照やスラッシュコマンドの置換など）前の元テキスト【推測】。
+  // `import('../commands/types.js').SlashCommandSource` はインライン import 型で、ファイル先頭に import を書かずに型だけ参照する書き方。
   handleFinalSubmit: (
     value: string,
     imagePastedContents?: Record<number, PastedContent>,

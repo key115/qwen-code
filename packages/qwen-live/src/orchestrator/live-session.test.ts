@@ -4,6 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - ./live-session.ts の LiveSession（1 本のライブ音声通話を管理するオーケストレーター）の単体テスト。
+// - 本物の Realtime API（WebSocket）・Host（音声 UI）・バックエンド（Qwen Code 等のエージェント）は使わず、
+//   すべてテストダブル（FakeAdaptor / createFakeHost / createFakeRealtime / FakeProactiveScheduler）で置き換える。
+// - テストの基本の流れ:
+//   1. startSession() で LiveSession を生成し start() まで済ませた「リグ（rig）」を得る。
+//   2. callTool() で「Realtime モデルがツールを呼んだ」状況を onFunctionCall コールバック経由で再現する。
+//   3. adaptor.queue('s1').push(...) で「バックエンドからイベントが届いた」状況を再現する。
+//   4. realtime.submitFunctionOutput（ツール結果＝レシート）や sendBackendContext / speakToUser
+//      （モデルへ渡す文脈・発話指示）、host のモック呼び出しを検証する。
+// - 大きな describe は 4 つ: subagent 一覧/操作 API、レビューで見つかった不具合の再現テスト（R2-x 等）、
+//   LiveSession 本体の挙動全般、記憶（memory）機能との統合。
+// - Java でいえば、Mockito のモックで依存を全部差し替えた上で、イベント駆動のクラスを結合的に検証する
+//   大きなテストクラスに相当する。vi.fn() は Mockito の mock()、vi.waitFor() は Awaitility の await() に近い。
+
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -71,6 +86,8 @@ import {
 import { LiveSession } from './live-session.js';
 import { buildLiveInstructions } from '../realtime/instructions.js';
 
+// 【補足】バックエンドの権限確認（permission_request）で使う標準の選択肢。
+// kind: 'proceed' は許可、'reject' は拒否を意味する。
 const PERMISSION_OPTIONS: readonly PermissionOption[] = [
   { optionId: 'allow', kind: 'proceed' },
   { optionId: 'deny', kind: 'reject' },
@@ -82,16 +99,24 @@ const DEFAULT_VISUAL_INPUT: LiveVisualInput = {
   liveWidth: 1280,
   liveHeight: 720,
 };
+// 【補足】JPEG の開始/終了マーカーだけの最小データ（base64）。画面キャプチャ画像のダミーとして使う。
 const TEST_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
 
+// 【補足】指定ミリ秒だけ待つ Promise。Java の Thread.sleep に近いが、スレッドを止めずに
+// イベントループへ制御を返すので、その間に他の非同期処理が進む。
 const delay = (ms: number): Promise<void> =>
   new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
 
 // -- test doubles -----------------------------------------------------------
+// （テストダブル: 本物の依存の代わりに使う偽物の実装）
 
-/** Minimal push-driven async queue backing FakeAdaptor.events(). */
+/** Minimal push-driven async queue backing FakeAdaptor.events(). （FakeAdaptor.events() の裏側で使う、push で値を流し込む最小限の非同期キュー） */
+// 【補足】AsyncIterable<T> は `for await (const x of queue)` で回せる型（Java の Iterable の非同期版）。
+// - push(): 待っている消費者（waiter）がいれば直接渡し、いなければバッファに溜める。
+// - end(): 以降は done: true を返し、for await ループを終わらせる（ストリーム切断の再現に使う）。
+// - next(): バッファ → 終了済み → 未到着なら Promise で待機、の順に判定する。
 class AsyncQueue<T> implements AsyncIterable<T> {
   private readonly buffered: T[] = [];
   private readonly waiters: Array<(result: IteratorResult<T>) => void> = [];
@@ -131,6 +156,13 @@ class AsyncQueue<T> implements AsyncIterable<T> {
   }
 }
 
+// 【補足】BackendAdaptor（バックエンドのエージェントを操作するポート）の偽実装。
+// - createSession(): 呼ぶたびに s1, s2, ... という ID のハンドルを返す。
+// - prompt(): promptReceipt（既定は jobRef 'p1' で受理）を返す。テストごとに書き換えて挙動を変える。
+// - cancel / cancelJob / respondPermission: 呼び出しを記録する vi.fn()（Mockito の mock に相当）。
+// - events(): セッション ID ごとの AsyncEventQueue を購読させる。テストは queue('s1').push(...) で
+//   バックエンドイベント（turn_complete, permission_request など）を任意のタイミングで注入できる。
+// - busy: isBusy() の戻り値。「バックエンドが作業中か」を切り替えるためのフラグ。
 class FakeAdaptor implements BackendAdaptor {
   constructor(readonly name = 'fake') {}
   busy = false;
@@ -219,6 +251,11 @@ class FakeAdaptor implements BackendAdaptor {
  * FakeAdaptor whose events() hands out one stream per subscription: the
  * first can be ended (without session_closed) to simulate a dropped SSE
  * stream; the pump must resubscribe and land on the second.
+ *
+ * 日本語
+ * events() の購読ごとに別のストリームを渡す FakeAdaptor。1 本目は session_closed を送らずに
+ * 終了させられるので、SSE（Server-Sent Events）ストリームが途中で切れた状況を再現できる。
+ * LiveSession のイベントポンプ（pump）は再購読して 2 本目のストリームに乗り換えなければならない。
  */
 class ResubscribeAdaptor extends FakeAdaptor {
   readonly streams = [
@@ -236,6 +273,11 @@ class ResubscribeAdaptor extends FakeAdaptor {
   }
 }
 
+// 【補足】Host（音声 UI を持つクライアント側。本物は LiveHostCoordinator）の偽物を作る。
+// - 第 1 引数の epoch は通話の世代番号。LiveSession は古い通話の操作を防ぐために必ず epoch を渡す。
+// - setCallState で渡された通話状態（listening / thinking など）を states 配列に記録し、遷移を検証できる。
+// - captureVisualContext は引数 capture をそのまま返す（画面キャプチャの代わり）。
+// - setOutputMuted() はテスト側から「スピーカーがミュート中」を切り替えるための裏口。
 function createFakeHost(capture: LiveVisualCapture) {
   const states: Array<Exclude<LiveState, 'unavailable' | 'idle'>> = [];
   let outputMuted = false;
@@ -282,6 +324,12 @@ function createFakeHost(capture: LiveVisualCapture) {
   };
 }
 
+// 【補足】QwenRealtimeSession（Realtime 音声モデルとの WebSocket 接続）の偽物を作る。
+// - 全メソッドが vi.fn() なので「モデルへ何を送ったか」を検証できる。主に見るのは:
+//   submitFunctionOutput（ツール呼び出しへの結果＝レシートを返す）、
+//   sendBackendContext（バックエンドの進捗などを会話文脈として注入）、
+//   speakToUser（モデルにユーザーへ話させる）。
+// - closed は永遠に解決しない Promise。「接続が勝手に切れない」状態を表す。
 function createFakeRealtime() {
   return {
     callEpoch: 1,
@@ -310,8 +358,11 @@ function createFakeRealtime() {
   };
 }
 
+// 【補足】ReturnType<typeof f> は「関数 f の戻り値の型」を取り出す TypeScript の型演算。
+// 明示的なクラス/インターフェースを書かずに、ファクトリ関数の戻り値をそのまま型として使える。
 type FakeRealtime = ReturnType<typeof createFakeRealtime>;
 
+// 【補足】startSession() に渡すオプション。指定したものだけ LiveSession のコンストラクタへ渡される。
 interface StartSessionOptions {
   logger?: LiveLogger;
   visualInput?: LiveVisualInput;
@@ -324,6 +375,10 @@ interface StartSessionOptions {
   ) => ProactiveSchedulerControl;
 }
 
+// 【補足】以下は FakeProactiveScheduler が返す固定の Proactive タスク（能動通知タスク）のサンプル。
+// MONITOR: 画面/音声を監視して条件成立時に介入、NARRATION: 常時実況、TIMER: 時間で通知、
+// UPDATED/CANCELLED: 更新・キャンセル後の姿。`...MONITOR_TASK` はスプレッド構文で、
+// 既存オブジェクトをコピーして一部のプロパティだけ上書きする。
 const MONITOR_TASK: ProactiveTask = {
   taskId: 'task-monitor',
   title: 'Watch posture',
@@ -379,6 +434,9 @@ const CANCELLED_TASK: ProactiveTask = {
   status: 'cancelled',
 };
 
+// 【補足】ProactiveScheduler（../proactive/scheduler.ts）の偽物。
+// Proactive 系ツールが正しいメソッドに正しい引数で委譲されるか、配信（delivery）の
+// 受領/延期/失敗が通知されるかを、各 vi.fn() の呼び出し記録で検証する。
 class FakeProactiveScheduler implements ProactiveSchedulerControl {
   activeTasks: ProactiveTask[] = [MONITOR_TASK, TIMER_TASK];
 
@@ -431,6 +489,9 @@ class FakeProactiveScheduler implements ProactiveSchedulerControl {
   readonly dispose = vi.fn((): void => {});
 }
 
+// 【補足】LiveSession の createProactiveScheduler オプションに渡すファクトリと、
+// そこへ渡された ProactiveSchedulerOptions（コールバック群）を後から取り出す options() をまとめて返す。
+// テストは options().deliver(...) などを直接呼んで「スケジューラが通知を発火した」状況を作れる。
 function createProactiveHarness(): {
   scheduler: FakeProactiveScheduler;
   createScheduler: ReturnType<typeof vi.fn>;
@@ -455,6 +516,7 @@ function createProactiveHarness(): {
 }
 
 // -- rig ---------------------------------------------------------------------
+// （リグ: テスト対象とテストダブルを組み立てた実験台）
 
 let tempDir: string;
 let pngPath: string;
@@ -463,6 +525,9 @@ beforeAll(async () => {
   tempDir = await mkdtemp(join(tmpdir(), 'qwen-live-session-test-'));
   pngPath = join(tempDir, 'shot.png');
   // A real (if tiny) PNG signature so image blocks carry non-empty bytes.
+  // ごく小さいが本物の PNG シグネチャを書き込み、画像ブロックが空でないバイト列を持つようにする。
+  // 【補足】screenshotPath としてこのファイルを渡し、LiveSession が読み込んでバックエンドへ
+  // 画像ブロックとして添付する経路を検証するため。
   await writeFile(
     pngPath,
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]),
@@ -473,6 +538,9 @@ afterAll(async () => {
   await rm(tempDir, { recursive: true, force: true });
 });
 
+// 【補足】startSession() が返すリグ。callbacks は LiveSession が openRealtime に渡した
+// Realtime 用コールバック（onFunctionCall など）で、テストはこれを直接呼んでモデル側の動きを再現する。
+// currentCallbacks() は再接続（start の再呼び出し）後に差し替わった最新のコールバックを取るためのもの。
 interface Rig {
   session: LiveSession;
   adaptor: FakeAdaptor;
@@ -484,6 +552,13 @@ interface Rig {
   currentCallbacks: () => QwenRealtimeCallbacks;
 }
 
+// 【補足】LiveSession を組み立てて通話を開始（start）するテスト共通ヘルパー。
+// 1. adaptorArg が配列なら [既定バックエンド, 2 つ目のバックエンド] として BackendRegistry に登録する。
+// 2. 偽 Host・偽 Realtime を作り、openRealtime を「渡された config/callbacks を記録して偽 Realtime を返す」
+//    関数に差し替える（本物の WebSocket 接続は行わない）。
+// 3. session.start({ epoch: 1, callId: 'call-1', mode: 'new' }) で通話を開始する。
+// 4. openRealtime が呼ばれていなければ（= 接続処理に到達していなければ）例外にする。
+// `...(cond ? { key: v } : {})` は「条件付きでプロパティを足す」TypeScript/JS の定番イディオム。
 async function startSession(
   adaptorArg?: FakeAdaptor | FakeAdaptor[],
   options: StartSessionOptions = {},
@@ -565,8 +640,12 @@ async function startSession(
   };
 }
 
+// 【補足】ツール呼び出し ID（fc_1, fc_2, ...）を一意にするための通し番号。
 let callSeq = 0;
 
+// 【補足】Realtime モデルがツール（関数）を呼び出した状況を再現する。引数は JSON 文字列化して渡す
+// （本物の Realtime API も arguments を JSON 文字列で送ってくるため）。
+// activeTranscript はそのツール呼び出し時点の会話文字起こし（handoff で文脈として使われる）。
 function callTool(
   callbacks: QwenRealtimeCallbacks,
   name: string,
@@ -600,12 +679,15 @@ function callToolForResponse(
   });
 }
 
+// 【補足】これまでに submitFunctionOutput で返したツール結果（レシート）を JSON パースして配列で返す。
 function receipts(realtime: FakeRealtime): Array<Record<string, unknown>> {
   return realtime.submitFunctionOutput.mock.calls.map(
     ([, output]) => JSON.parse(output) as Record<string, unknown>,
   );
 }
 
+// 【補足】ツール処理は非同期なので、レシートが count 件そろうまで vi.waitFor で待ってから返す。
+// vi.waitFor はコールバックが例外を投げなくなるまで短い間隔で再試行する（タイムアウトあり）。
 async function awaitReceipts(
   realtime: FakeRealtime,
   count: number,
@@ -617,8 +699,15 @@ async function awaitReceipts(
 }
 
 // -- tests --------------------------------------------------------------------
+// （テスト本体）
 
+// 【補足】subagent（バックエンドに委譲した作業＝タスク）を、音声通話とは独立に一覧・停止・権限応答する
+// API（session.handleSubagentsRequest / getSubagentsSnapshot）の検証。通話を切った後（stop 後）も
+// UI から操作できる必要があるため、「通話なし」の状態で動くことを重点的に確かめる。
 describe('standalone subagent controls', () => {
+  // 【補足】どのタスクにも紐付かない（jobRef なし）権限要求が、通話終了後でも
+  // スナップショット・変更通知（onSubagentsChanged）・一覧ページの 3 か所で件数として見えること、
+  // そして deny で解決すると 0 に戻り、音声（speakToUser）では読み上げないことを確認する。
   it('signals unassigned approvals in the summary, getter and page even without a task or call', async () => {
     const updates: SubagentsSnapshot[] = [];
     const { session, adaptor, callbacks, realtime } = await startSession(
@@ -670,6 +759,9 @@ describe('standalone subagent controls', () => {
     }
   });
 
+  // 【補足】完了済みタスクの詳細は件数上限（ここでは 33 件作って最初の 1 件を押し出す）で破棄される。
+  // しかし、そのタスクに属する未解決の権限要求は破棄してはならない（本当にバックエンドが待っているため）。
+  // 詳細が消えた後は「未割り当て（unassigned）」として一覧に残り、deny でバックエンドへ届くことを確認する。
   it('keeps a real pending permission visible after its terminal task detail is evicted', async () => {
     const { session, adaptor, callbacks, realtime } = await startSession();
     try {
@@ -727,6 +819,10 @@ describe('standalone subagent controls', () => {
     }
   });
 
+  // 【補足】2 点を確認する:
+  // 1. turn_error（ファイルシステムのアクセス拒否）は権限要求ではないので、承認項目を勝手に作らない。
+  // 2. タイトルが長すぎて切り詰められた（titleTruncated）権限要求は、内容をユーザーが確認できないため
+  //    allow を選択肢に出さず、allow 要求は permission_unavailable で拒否する（安全側に倒す）。deny は可能。
   it('does not invent approvals for filesystem failures or allow an incomplete request', async () => {
     const { session, adaptor, callbacks, realtime } = await startSession();
     try {
@@ -794,6 +890,11 @@ describe('standalone subagent controls', () => {
     }
   });
 
+  // 【補足】タスク停止の正確さを確認する:
+  // - 同じ停止要求を同時に 2 回送っても cancelJob は 1 回だけ（二重キャンセル防止）。
+  // - 停止を「要求した」段階では cancelled にせず stopping と表示し、バックエンドの終了通知で初めて cancelled にする。
+  // - 停止要求と確定の 2 つの SUBAGENT_CONTROL 文脈がモデルへ送られる。
+  // - 終了済み ID は already_ended、存在しない ID は not_found、セッション全体の cancel は呼ばない。
   it('stops an exact job once, preserves requested versus terminal state, and rejects stale IDs', async () => {
     const { session, adaptor, callbacks, realtime } = await startSession();
     try {
@@ -874,6 +975,9 @@ describe('standalone subagent controls', () => {
     }
   });
 
+  // 【補足】通話していない間に起きた停止操作の記録（SUBAGENT_CONTROL）は、次の通話で
+  // モデルに伝えるため保持しておく。再開（resume）した通話で送信が失敗（sendBackendContext が false）
+  // したら捨てずに次の再開でもう一度送り、送れたら以後は二度と送らないことを確認する。
   it('retains complete silent receipts across hangup and a refused resumed transport', async () => {
     const { session, adaptor, callbacks, realtime } = await startSession();
     try {
@@ -930,6 +1034,9 @@ describe('standalone subagent controls', () => {
     }
   });
 
+  // 【補足】停止要求の処理中にバックエンドがタスクを完了させてしまう競合（race）を再現する。
+  // cancelJob のモック内で turn_complete を流し込み、結果が「キャンセル成功」と偽らず
+  // already_ended / completed になり、モデルにも「キャンセルは確認できなかった」と伝わることを確認する。
   it('reports completion racing a stop without claiming cancellation', async () => {
     const { session, adaptor, callbacks, realtime } = await startSession();
     try {
@@ -962,6 +1069,9 @@ describe('standalone subagent controls', () => {
     }
   });
 
+  // 【補足】バックエンドが提示した権限の選択肢（always 許可 / 一回だけ拒否）が、そのままの範囲（scope）で
+  // UI に表示されること、タスク付きと未割り当ての要求が別枠になること、選択肢にない決定（allow）は
+  // permission_unavailable になること、一度解決した要求は再回答できないことを確認する。
   it('keeps real permission choices exact and unassigned requests separate after hangup', async () => {
     const { session, adaptor, callbacks, realtime } = await startSession();
     try {
@@ -1046,6 +1156,8 @@ describe('standalone subagent controls', () => {
     }
   });
 
+  // 【補足】Proactive タスク（ここではタイマー）は ID で停止する。同じタイトルで作り直した新タスクがあっても、
+  // 古い ID への停止要求は already_ended を返し、新タスクを止めない（タイトルでの曖昧な照合をしない）ことを確認する。
   it('stops a Proactive ID without touching its same-title replacement', async () => {
     const { session, callbacks, realtime } = await startSession(undefined, {
       proactive: DEFAULT_PROACTIVE_CONFIG,
@@ -1087,7 +1199,23 @@ describe('standalone subagent controls', () => {
   });
 });
 
+// 【補足】コードレビューで見つかった不具合を再現し、修正が維持されることを確認する回帰テスト群。
+// テスト名の先頭の「R2-8」などはレビュー指摘の番号と思われる【推測】。
 describe('runtime review reproductions', () => {
+  // 【補足】R2-8 系テストの共通背景（「合流（join）」したタスクの紐付け）:
+  // - handoff ツールはバックエンドへ prompt() を送る。バックエンドが既に作業中だと、新しい指示は
+  //   実行中のターンに「合流（joinedActiveTurn: true）」することがあり、その場合レシート（PromptReceipt）に
+  //   jobRef が無い／当てにならないことがある。
+  // - 確実な手掛かりは joinedMessageId と、バックエンドイベント turn_joined（messageId → jobRef の対応）。
+  // - prompt() の完了（レシート）とバックエンドイベントの到着順は保証されないため、
+  //   「レシートの前（before）／後（after）」の両方で、正しいタスクに結果を紐付け、推測で誤った
+  //   タスクに結び付けないことを検証する。多くのテストで prompt() を手動解決（finish）にして順序を制御する。
+  // `let finish!: ...` の `!` は「後で必ず代入される」と型チェッカーに伝える明確な代入アサーション。
+  // `it.each([...])` は同じテストを引数違いで繰り返す（JUnit の @ParameterizedTest に相当、%s に値が入る）。
+  //
+  // 【補足】レシートの jobRef（'unrelated-next-turn'）は prompt 完了時点で走っていた別ターンを指しており
+  // 当てにならない。joinedMessageId と turn_joined の厳密な対応（'correct-turn'）の方を信じて完了を紐付け、
+  // 停止要求で無関係なターンを cancelJob しないことを確認する。
   it('R2-8 trusts an exact message acknowledgement instead of a conflicting active-ref snapshot in the receipt', async () => {
     const { session, adaptor, callbacks, realtime, log } = await startSession();
     try {
@@ -1142,6 +1270,9 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】turn_joined イベントが来ないまま、メッセージ ID がそのまま新しいターンの jobRef に
+  // 昇格（promoted）するケース。レシートの前後どちらでイベントが届いても、joinedMessageId と同じ
+  // jobRef のターンの結果をこのタスクに紐付けることを確認する。
   it.each(['before', 'after'] as const)(
     'R2-8 follows the exact message ID when an undrained join is promoted %s its receipt',
     async (timing) => {
@@ -1196,6 +1327,9 @@ describe('runtime review reproductions', () => {
     },
   );
 
+  // 【補足】追加指示（2 回目の handoff）は job_2 としてモデルに返されたが、後から届いた turn_joined で
+  // 実は既存タスク job_1（jobRef p1）への合流だったと判明するケース。タスクは 1 件に統合しつつ、
+  // モデルに約束済みのハンドル job_2 は使えるまま（job_2 の停止で p1 が止まる）であることを確認する。
   it('R2-8 preserves a promised joined handle after its late acknowledgement aliases an existing task', async () => {
     const { session, adaptor, callbacks, realtime } = await startSession();
     try {
@@ -1241,6 +1375,8 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】同じ joinedMessageId のレシートが 2 回返った（再送など）場合、2 つ目も job_1 を再利用し、
+  // タスクを重複作成しない／最初のハンドルを宙に浮かせない（orphan にしない）ことを確認する。
   it('R2-8 reuses duplicate message acknowledgements without orphaning the first promised handle', async () => {
     const { session, adaptor, callbacks, realtime } = await startSession();
     try {
@@ -1272,6 +1408,8 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】同じセッションに 2 つの handoff を並行送信し、レシートを逆順（2 つ目→1 つ目）で返す。
+  // それぞれの messageId → jobRef の対応に従い、結果が取り違えられずに正しいタスクへ入ることを確認する。
   it.each(['before', 'after'] as const)(
     'R2-8 isolates concurrent message identities when exact signals arrive %s their receipts',
     async (timing) => {
@@ -1344,6 +1482,10 @@ describe('runtime review reproductions', () => {
     },
   );
 
+  // 【補足】1 つの messageId に対して 2 つの異なる jobRef が報告される（矛盾した）ケース。
+  // - before: レシート時点で既に矛盾が分かっているので、どちらにも紐付けない（完了 0 件のまま）。
+  // - after: レシート時点では最初の対応（expected-ref）で確定済みなので、後から来た矛盾は無視し、
+  //   expected-ref の完了だけを受け入れる。
   it.each(['before', 'after'] as const)(
     'R2-8 rejects conflicting refs for one exact message %s the receipt',
     async (timing) => {
@@ -1425,6 +1567,10 @@ describe('runtime review reproductions', () => {
     },
   );
 
+  // 【補足】レシート返却後に届いた外部ターンの開始・完了イベントを、このタスクのものとみなすのは
+  // 自分の messageId と一致する turn_joined があった場合（matching）だけ。turn_joined なし（missing）や
+  // 別メッセージ（foreign）の場合はタスクを starting のまま残す。いずれの場合も完了内容自体は
+  // [COMPLETE ...] としてモデルに伝える（情報は失わない）。
   it.each(['matching', 'missing', 'foreign'] as const)(
     'R2-8 attributes late lifecycle events only with a %s message acknowledgement',
     async (signal) => {
@@ -1473,6 +1619,8 @@ describe('runtime review reproductions', () => {
     },
   );
 
+  // 【補足】追加指示が既知のターン p1（job_1）に合流し、そのターンがレシート到着前に完了してしまうケース。
+  // jobRef の無いレシートでも joinedMessageId 経由で job_1 を再利用し、タスクを増やさないことを確認する。
   it('R2-8 reuses a known joined turn even when it completes before the ref-less receipt', async () => {
     const { session, adaptor, callbacks, realtime, log } = await startSession();
     try {
@@ -1526,6 +1674,8 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】messageId も jobRef も無い「合流した」レシートの場合、直前に観測した複数のターン
+  // （earlier / later）のどれかを推測で選ばず、タスクを starting のまま残すことを確認する。
   it('R2-8 does not guess a joined receipt identity from multiple observed refs', async () => {
     const { session, adaptor, callbacks, realtime, log } = await startSession();
     try {
@@ -1562,6 +1712,8 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】再接続時などにバックエンドが過去の turn_complete を再送（replay）することがある。
+  // 別の合流送信の最中にその再送を見ても、既に完了済みの job_1 を再利用せず新しい job_2 を作ることを確認する。
   it('R2-8 does not reuse an already completed job from a replay during another joined submission', async () => {
     const { session, adaptor, callbacks, realtime, log } = await startSession();
     try {
@@ -1611,6 +1763,8 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】2 つの送信が重なっている間に観測した外部ターンが 1 つだけでも、1 つ目が別 jobRef で
+  // 確定した後に「残り 1 つだから 2 つ目のものだろう」と採用（adopt）しないことを確認する。
   it('R2-8 does not adopt a sole observed ref after overlapping submissions settle', async () => {
     const { session, adaptor, callbacks, realtime, log } = await startSession();
     try {
@@ -1656,6 +1810,9 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】A 実行中・B キュー待ちの状態で「A に合流」する 3 つ目の指示を送り、その途中で B が
+  // キャンセルされるケース。識別情報の無いレシートを B のキャンセルに結び付けず、A・B・新タスクが
+  // それぞれ running / cancelled / starting になることを確認する。
   it('R2-8 does not attribute a missing joined receipt to a different queued job that is cancelled', async () => {
     const { session, adaptor, callbacks, realtime, log } = await startSession();
     try {
@@ -1708,6 +1865,8 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】レシート前に届いて一時保管（buffer）されていた外部ターンの完了を、jobRef の無いレシートでも
+  // joinedMessageId と turn_joined の一致を根拠にこのタスクの完了として反映することを確認する。
   it('R2-8 attributes buffered external completion to a joined jobRef-less receipt', async () => {
     const { session, adaptor, callbacks, realtime, log } = await startSession();
     try {
@@ -1766,6 +1925,12 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】prompt() のレシート待ちの間に届いた外部ターンの権限要求と完了は、レシートがどうなっても
+  // （一致 / jobRef なし / 別 jobRef / 拒否 / 例外）捨ててはならない。レシート確定後に
+  // - 権限要求に respond_permission で応答でき、バックエンドへ届く。
+  // - 完了内容が [COMPLETE ...] としてモデルに伝わる。
+  // - 紐付けが不確かな場合（different / missing）は新タスクを完了扱いにしない。
+  // expect.soft は失敗しても即座に止まらず残りの検証も実行する（複数の不具合をまとめて報告するため）。
   it.each(['matching', 'missing', 'different', 'rejected', 'throws'] as const)(
     'R1-8 retains buffered external permission and completion for a %s receipt',
     async (outcome) => {
@@ -1850,6 +2015,8 @@ describe('runtime review reproductions', () => {
     },
   );
 
+  // 【補足】一時保管中の権限要求が、レシート前に別経路（画面上での操作など、byUs: false）で解決済みに
+  // なった場合、レシート確定後にそれを復活させない（応答不可・モデルへ通知しない・要対応 0 件）ことを確認する。
   it.each(['external-turn', 'new-turn'])(
     'R1-8 does not resurrect a buffered permission resolved before receipt %s',
     async (jobRef) => {
@@ -1899,6 +2066,10 @@ describe('runtime review reproductions', () => {
     },
   );
 
+  // 【補足】Realtime プロバイダーのエラーが「この応答だけの失敗（fatal=false）」か「接続全体の致命的失敗
+  // （fatal=true）」かで扱いを分けることを確認する。
+  // - 非致命的: 通話は続け、遅れて届いたツール結果も送信を試みる（失敗しても通話は閉じない）。
+  // - 致命的: 通話を失敗扱い（host.failCall）にして Realtime を閉じ、結果の送信は試みない。
   it.each([false, true])(
     'R1-9 distinguishes provider response failure from terminal failure (fatal=%s)',
     async (fatal) => {
@@ -1951,6 +2122,9 @@ describe('runtime review reproductions', () => {
     },
   );
 
+  // 【補足】ツール結果の送信（submitFunctionOutput）が拒否されたとき、それを「応答が失敗/キャンセル/
+  // 切断されたから仕方ない」と黙って握りつぶさないことを確認する。バックエンドには作業が送られたのに
+  // モデルがそれを知らない不整合になるため、通話を失敗扱いにし、未処理の入力を捨てて閉じる。
   it.each(['different-response', 'cancelled', 'client-close'] as const)(
     'R1-9 does not suppress rejected tool output for %s',
     async (failure) => {
@@ -1989,6 +2163,10 @@ describe('runtime review reproductions', () => {
     },
   );
 
+  // 【補足】Proactive 通知の配信中は、バックエンド結果の注入（sendBackendContext）を一時停止して
+  // 発話が重ならないようにしている。その配信が無効化（invalidated）され、遅れて来た Proactive 応答の
+  // 再生をクリアした後に、注入の一時停止が解除され、バックエンドの完了がモデルへ届くことを確認する
+  // （解除されないと完了報告が永久に届かない）。
   it('R1-14 reopens backend injection after invalidated pending Proactive clears old playback', async () => {
     const harness = createProactiveHarness();
     const { session, adaptor, callbacks, realtime, host } = await startSession(
@@ -2049,6 +2227,9 @@ describe('runtime review reproductions', () => {
     'proactive',
     'proactive_repair',
   ] as const)(
+    // 【補足】モデルが「停止しました」と口では言ったのに cancel ツールを呼ばなかった場合、LiveSession は
+    // 修復（requestProactiveRepair）を依頼して実際にツールを呼ばせる。他の応答が進行中で依頼が
+    // 失敗（false）したら、その応答（どの authority でも）が終わって空いた時点で再試行することを確認する。
     'R1-15 retries a deferred cancel repair after %s becomes idle',
     async (authority) => {
       const harness = createProactiveHarness();
@@ -2098,6 +2279,10 @@ describe('runtime review reproductions', () => {
     },
   );
 
+  // 【補足】バックエンドのイベント購読が恒久的に失敗する（session not found）場合の現状の挙動を固定する
+  // （characterize）テスト。偽タイマー（vi.useFakeTimers）で時間を早送りし、
+  // - 通話終了後も再購読を繰り返し、エラーをログし、タスクに「再接続中」と表示する。
+  // - dispose() 後は再試行を完全に止める（リソースリーク防止）。
   it('R1-19 characterizes permanent stream errors surviving hangup but stopping on dispose', async () => {
     const adaptor = new FakeAdaptor();
     const { session, callbacks, realtime, log } = await startSession(adaptor);
@@ -2133,6 +2318,9 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】キャンセル修復の再試行待ちの間に複数の応答（backend_speech, proactive）が並んでいても、
+  // ユーザーのキャンセル意図（どの監視タスクを止めるか）を失わず、最後の応答が終わってから再試行し、
+  // 修復応答の cancel ツールで正しいタイトルのタスクが止まることを確認する。
   it('R1-15 preserves adjacent cancel authority while waiting for the last foreground response', async () => {
     const harness = createProactiveHarness();
     const { session, callbacks, realtime } = await startSession(undefined, {
@@ -2213,6 +2401,9 @@ describe('runtime review reproductions', () => {
     }
   });
 
+  // 【補足】通話中に視覚入力の設定（画面/カメラ、オンデマンド/ライブ配信）を変えたとき、モデルへ送る
+  // [VISUAL_INPUT] の告知文が、通話開始時のシステムプロンプト（buildLiveInstructions）の該当行と
+  // 一字一句同じであることを確認する（文言がずれるとモデルが混乱するため）。
   it.each(['screen', 'camera'] as const)(
     'R1-25 keeps the full runtime visual announcement identical to prompt for %s',
     async (source) => {
@@ -2238,7 +2429,11 @@ describe('runtime review reproductions', () => {
   );
 });
 
+// 【補足】LiveSession 本体の挙動全般（ツール処理、イベント注入、権限、通話状態、Proactive、視覚入力、
+// 再接続、停止処理など）の検証。
 describe('LiveSession', () => {
+  // 【補足】2 つの handoff のバックエンドイベントがレシートより先に高速で届いても、レシートで
+  // jobRef が確定するまでタスクに紐付けず（一覧は空のまま）、確定後に正しく対応させることを確認する。
   it('correlates concurrent fast backend events only after each prompt receipt supplies its stable jobRef', async () => {
     const { session, adaptor, callbacks, realtime } = await startSession();
     callTool(callbacks, 'session_create', {});
@@ -2284,6 +2479,13 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】通話を切った後も、バックエンドのイベント購読（observer）は 1 本だけ維持され、
+  // タスクの途中出力・完了は一覧（スナップショット）に反映される。ただし通話が無いのでモデル呼び出し
+  // （sendBackendContext / speakToUser / submitFunctionOutput）は一切行わないことを確認する。
+  // さらに:
+  // - デバッグログ（backend.lifecycle）には文字数などのメタ情報だけを出し、タスク本文や出力を含めない（情報漏えい防止）。
+  // - 通話を再開（resume）しても events() を再購読しない（二重購読でイベントが重複しないように）。
+  // - dispose() 後に届いたイベントでは状態（revision）が変わらない。
   it('keeps one backend observer after hangup and publishes public activity and completion without model calls', async () => {
     const logger = new LiveLogger();
     const debug = vi.spyOn(logger, 'debug').mockImplementation(() => {});
@@ -2365,6 +2567,11 @@ describe('LiveSession', () => {
     expect(session.getSubagentsSnapshot().revision).toBe(before);
   });
 
+  // 【補足】成功タスク数を水増ししないことを確認する:
+  // - 実行中ターンへの追加指示（joinedActiveTurn のステアリング）は新タスクにしない。
+  // - 自分のものでない jobRef（unowned）の完了は数えない。
+  // - session_monitor で確認したらバックエンドが idle だった（完了通知なしに止まっていた）タスクは、
+  //   completed ではなく interrupted（中断）として数える。
   it('does not count joined steering or unknown idle as successful tasks', async () => {
     const { session, adaptor, callbacks, realtime } = await startSession();
     callTool(callbacks, 'handoff', { task: 'Run tests' });
@@ -2406,6 +2613,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】秘密の文字列（PRIVATE_BACKEND_SENTINEL）を全フィールドに入れたイベントを流し、
+  // デバッグログにその文字列が一切出ない（件数・文字数・フラグのみ）ことを確認する。
+  // また、ロガー自体が例外を投げるようになっても、セッションの処理（次のタスクの完了反映）は止まらないことを確認する。
   it('keeps background lifecycle diagnostics content-free and survives a throwing logger', async () => {
     const logger = new LiveLogger();
     const debug = vi.spyOn(logger, 'debug').mockImplementation(() => {});
@@ -2501,6 +2711,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】通話中に allow_always（常に許可）と答えた後でも、通話を切った後に届いた同種の権限要求を
+  // LiveSession が勝手に自動承認しないことを確認する（「常に許可」のルールを持つのはバックエンド側であり、
+  // LiveSession が推測で承認するのは危険なため）。要求は要対応（needsAttention）として記録だけされる。
   it('records permission requests while hung up without auto-granting a standing rule', async () => {
     const logger = new LiveLogger();
     const debug = vi.spyOn(logger, 'debug').mockImplementation(() => {});
@@ -2546,6 +2759,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】Realtime API の認証失敗（API キーがブロックされている、401）時に、ユーザーが対処できる
+  // 具体的なメッセージ（どの環境変数を直して再起動すればよいか）を Host に表示し、英語・中国語の両方で
+  // 表示できること、プロバイダー到達性（setProviderReachability）を「設定の問題で利用不可」にすることを確認する。
   it('surfaces an actionable Realtime authentication failure', async () => {
     const host = createFakeHost({
       source: 'screen',
@@ -2596,6 +2812,8 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】接続処理が reject する前に onClose（エラー付き）が先に呼ばれる順序でも、汎用の切断エラーで
+  // 上書きせず、認証失敗のメッセージを 1 回だけ表示することを確認する。
   it('preserves the authentication failure when close fires before connect rejects', async () => {
     const host = createFakeHost({
       source: 'screen',
@@ -2647,6 +2865,8 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】致命的なプロバイダーエラーで通話を停止するとき、停止処理の一部である「最後の入力音声の確定
+  // （commitInputAudio）」を壊れた接続に送って別のエラーを起こし、元のエラーメッセージを上書きしないことを確認する。
   it('does not replace a fatal provider error with a final-input commit error', async () => {
     const { callbacks, host, realtime, session } = await startSession();
     let stopped: Promise<void | { error: string }> | undefined;
@@ -2672,6 +2892,9 @@ describe('LiveSession', () => {
     expect(realtime.commitInputAudio).not.toHaveBeenCalled();
   });
 
+  // 【補足】start() が Realtime 接続をライブ用ツール一式（LIVE_SESSION_TOOLS）とシステムプロンプト付きで開き、
+  // Host の通話状態を starting → listening と遷移させることを確認する。respond_permission は
+  // ツール結果の後もモデルの応答を続ける（continuesResponse）設定であることも確認する。
   it('start opens the realtime session with the live tool surface and walks starting → listening', async () => {
     const { config, host } = await startSession();
 
@@ -2685,6 +2908,8 @@ describe('LiveSession', () => {
     expect(host.states).toEqual(['starting', 'listening']);
   });
 
+  // 【補足】Proactive 機能が有効なときだけ、プロンプトの「## Proactive routing」節・Proactive 用ツール・
+  // スケジューラが追加されること、無効（enabled: false）や未設定のときは一切追加されないことを確認する。
   it('adds the Proactive prompt, tools, and scheduler only when enabled', async () => {
     const enabledHarness = createProactiveHarness();
     const enabled = await startSession(undefined, {
@@ -2737,6 +2962,7 @@ describe('LiveSession', () => {
     omitted.session.dispose();
   });
 
+  // 【補足】Realtime 接続後にスケジューラの生成が失敗したら、開いた接続を閉じて（リーク防止）start() を失敗させることを確認する。
   it('closes Realtime when Proactive scheduler setup fails', async () => {
     const host = createFakeHost({
       source: 'screen',
@@ -2774,6 +3000,9 @@ describe('LiveSession', () => {
     expect(realtime.close).toHaveBeenCalledWith({ discardPendingInput: true });
   });
 
+  // 【補足】音声・画像入力が Realtime と Proactive スケジューラの両方に分配（fan-out）されること、
+  // スケジューラの画面取得（captureVision）は現在の視覚ソースだけを返し、取得中にソースが変わったら
+  // 古い画像を捨てて（undefined）視覚状態をリセットすることを確認する。
   it('fans media into Proactive and captures only the current on-demand source', async () => {
     const harness = createProactiveHarness();
     const { host, realtime, session } = await startSession(undefined, {
@@ -2837,6 +3066,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】監視用のキャプチャ中に対象ディスプレイが変わった場合、古いディスプレイの画像を破棄し、
+  // 選択または実際に解決されたディスプレイが変わったら監視の視覚状態をリセットすることを確認する。
   it('discards old-display monitor captures and resets vision on selected or resolved display changes', async () => {
     const harness = createProactiveHarness();
     const { host, session } = await startSession(undefined, {
@@ -2899,6 +3130,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】視覚ソースがカメラのときは、監視用キャプチャに画面用の screenScope: 'display' を付けない
+  // （カメラ画像をディスプレイ単位のキャプチャとして扱わない）ことを確認する。
   it('keeps camera monitor snapshots outside display capture', async () => {
     const harness = createProactiveHarness();
     const { host, session } = await startSession(undefined, {
@@ -2920,6 +3153,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】Proactive のバックグラウンド画面取得の最中に appshot ツール（画面を保存して添付）が呼ばれても、
+  // 2 つのキャプチャを同時に走らせず直列化（serialize）することを確認する。前者は保存しない（persistAsset: false）、
+  // 後者は保存する（persistAsset: true）。Host 側のキャプチャ API が並行実行に対応していないため【推測】。
   it('serializes background vision with persistent Appshot capture', async () => {
     const harness = createProactiveHarness();
     const { callbacks, host, realtime, session } = await startSession(
@@ -2971,6 +3207,10 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】Proactive タスクが失敗したとき:
+  // - セッションログには詳細なエラー文を残す（後から調査するため）。
+  // - デバッグログには文字数のみ（秘密情報 secret-token を含めない）。
+  // - モデルへは内部 ID や秘密を含まない、そのまま読み上げてよい（speech-safe）中国語の通知を 1 回だけ送る。
   it('logs a failed Proactive task and queues one speech-safe notice', async () => {
     const harness = createProactiveHarness();
     const logger = new LiveLogger();
@@ -3010,6 +3250,10 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】6 つの Proactive ツール（監視作成・実況作成・タイマー作成・更新・キャンセル・一覧）が、
+  // snake_case の引数を camelCase に変換してスケジューラの対応メソッドへ委譲されることを確認する。
+  // ツール結果（レシート）はスケジューラが返したタスクに基づく確定情報（authoritative）の中国語文で、
+  // 内部のタスク ID（task-monitor 等）を含まない（モデルが ID を読み上げないように）。
   it('maps all six Proactive tools and returns authoritative receipts', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3098,6 +3342,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】モデルが引数を二重に JSON 文字列化して送ってくる（JSON.stringify(JSON.stringify(args))）ことがあるため、
+  // 1 段だけ余分に包まれた引数も受け付けることを確認する。
   it('accepts Proactive arguments wrapped in one extra JSON string', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3131,6 +3377,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】対象タイトル（selector）を省略した更新・キャンセルは「直前に作ったタスク（隣接タスク）」を対象とする。
+  // その文脈はツール結果の続き（tool_continuation）の応答をまたいでも、次のユーザー由来の応答（direct）まで
+  // 有効であることを確認する。例: 監視を作成 → 「繰り返して」で repeat: true → 「やめて」で更新後のタスクをキャンセル。
   it('scopes selector-less mutations to the next genuine direct turn', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3228,6 +3477,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】プロバイダーが 1 つのマイク入力（同じ inputItemId）に対する応答を、キャンセル（superseded）された
+  // 前置き応答とツール応答に分割することがある。その場合も直前タスクの文脈を失わず、対象省略の更新が
+  // 直前に作った監視タスクに適用されることを確認する。
   it('preserves adjacent-task context across a provider-split microphone response', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3300,6 +3552,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】対象省略の更新が不正（repeat: false は対象省略不可）で失敗しても、直前タスクの文脈を消さず、
+  // 次の正しい対象省略更新（repeat: true）が直前タスクに適用されることを確認する。エラーのレシート文言も検証する。
   it('preserves adjacent-task context when an implicit mutation fails', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3385,6 +3639,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】対象省略のキャンセルは引数が完全に空 {} のときだけ許可する。{ all: false } のような余計な引数があると
+  // 意図が曖昧なので、キャンセルを実行しないことを確認する（誤って別タスクを止めないための安全策）。
   it('requires selector-less cancel arguments to be exactly empty', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3439,6 +3695,10 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】「修復（repair）」の基本ケース。モデルが「鍋を見張って、煙が出たら知らせるね」と約束したのに
+  // Proactive ツールを呼ばずに応答を終えた場合、LiveSession は requestProactiveRepair で
+  // 「該当するツールを 1 つだけ呼べ」という指示と、呼んでよいツール名の一覧を 1 回だけ送ることを確認する。
+  // （silent: ユーザーには聞こえない裏方の指示。約束だけして実際は何もしない事態を防ぐ）
   it('requests one silent repair when a completed direct reply promises Proactive work without a tool', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3483,6 +3743,7 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】修復応答（proactive_repair）はテキストのみで音声を出さないため、Host の通話状態を speaking にしないことを確認する。
   it('keeps the Host out of speaking state for a text-only Proactive repair', async () => {
     const harness = createProactiveHarness();
     const { callbacks, host, session } = await startSession(undefined, {
@@ -3501,6 +3762,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】修復の誤検知防止:
+  // - ユーザー側の音声認識（ASR）結果に「見張る」と含まれていても、モデルの約束ではないので修復しない。
+  // - 応答内で既に Proactive ツールを呼んでいれば、約束は果たされているので修復しない。
   it('does not infer a Proactive repair from ASR or from a response that called a mutation tool', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3563,6 +3827,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】モデルが「停止しました」と言っただけの場合、修復で許可するツールは cancel_proactive_task のみに限定する。
+  // さらに直前に作成したタスクの文脈を修復応答に引き継ぎ、対象省略の cancel でそのタスクが止まることを確認する。
   it('limits cancel repair to cancel and carries adjacent-task authority into it', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3644,6 +3910,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】修復の依頼が失敗（他の応答が進行中）した場合の延期（defer）と破棄:
+  // 1. 依頼失敗 → 待機中の tool_continuation 応答が終わったら再依頼する（2 回目の呼び出し）。
+  // 2. その後ユーザーが新しく話し始めた（onSpeechStarted）場合、古い修復は意味を失うので破棄し、再依頼しない。
   it('defers a missing-tool repair through a queued tool continuation and drops it on new speech', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3725,6 +3994,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】延期中の修復を待っている間に、ブロックしていた応答自身が Proactive ツール（監視作成）を呼んだら、
+  // 約束は果たされたので延期中の修復を取り消す（再依頼しない）ことを確認する。
   it('cancels a deferred repair when the blocking tool continuation performs a Proactive mutation', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3787,6 +4058,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】修復応答がツールを呼んだ後、その結果を受けた続きの応答（tool_continuation）が終わるまでは、
+  // バックエンドの完了報告（sendBackendContext / speakToUser）を保留することを確認する。
+  // 途中で割り込むと、モデルの発話が混ざって不自然になるため。
   it('holds queued backend events until a Proactive repair receipt continuation finishes', async () => {
     const harness = createProactiveHarness();
     const { adaptor, callbacks, realtime, session } = await startSession(
@@ -3879,6 +4153,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】上のテストの保留中にユーザーが話し始めた場合、続きの応答は無効になるので保留を解除し、
+  // 溜まっていたバックエンドの完了報告を送ることを確認する（解除しないと報告が永久に届かない）。
   it('releases a Proactive repair receipt hold when new speech invalidates the continuation', async () => {
     const harness = createProactiveHarness();
     const { adaptor, callbacks, realtime, session } = await startSession(
@@ -3958,6 +4234,7 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】キャンセルまたは失敗した応答は、約束の発話が最後まで届いていない可能性があるため修復の対象にしないことを確認する。
   it('does not repair cancelled or failed direct responses', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -3997,6 +4274,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】ユーザーの入力確定（onInputCommitted）より先にモデルの応答（direct）が始まる順序でも、
+  // その応答中は Proactive 通知を送らず、応答完了（onResponseDone）後に保留していた通知を送ることを確認する
+  // （Proactive の割り込みはユーザーとの会話が一段落してから）。
   it('releases Proactive after a direct response that started before input commit', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -4033,6 +4313,10 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】Proactive 通知の配信は先入れ先出し（FIFO）で 1 件ずつ行う。1 件目は
+  // 「Host での再生完了（playbackCompleted）」と「モデル応答の完了（response.done）」の両方が揃って初めて
+  // 受領（acknowledgeDelivery）とし、それから 2 件目を送る。片方だけ（900ms 待っても）では次へ進まないことを確認する。
+  // onOutputAudioDone だけでは Host の出力を終了させない点も検証している。
   it('keeps Proactive events FIFO until playback completes and response.done arrives', async () => {
     const harness = createProactiveHarness();
     const { callbacks, host, realtime, session } = await startSession(
@@ -4109,6 +4393,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】ユーザーへの通常応答（direct）の音声を再生中に届いた Proactive 通知は、再生が終わるまで保留し、
+  // その後 FIFO 順に 1 件ずつ送ることを確認する（会話の返事に通知が被らないように）。
   it('holds queued Proactive events behind active direct playback, then delivers them FIFO', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -4198,6 +4484,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】response.done が再生完了より先に届く順序でも、再生完了までは 1 件目を受領扱いにせず、
+  // 2 件目も送らないことを確認する（音声がまだ流れている間に次の通知を始めないため）。
   it('keeps the next Proactive event blocked when response.done precedes playback completion', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -4250,6 +4538,10 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】本物の ProactiveScheduler を使い、Host から再生開始/完了の確認（ACK）が来ない場合を再現する。
+  // 待ち時間上限（maxWaitTtsSec = 0.05 秒）を過ぎたら 1 件目を失敗扱いにし、応答をキャンセル・出力をクリアして
+  // エラーをログに残し、詰まらずに次の通知へ進むことを確認する。
+  // structuredClone は既定設定を書き換えないための深いコピー（Java の deep clone に相当）。
   it('fails a Proactive delivery without Host playback ACKs and releases the next FIFO item', async () => {
     const proactive = structuredClone(DEFAULT_PROACTIVE_CONFIG);
     proactive.scheduler.repeat.maxWaitTtsSec = 0.05;
@@ -4318,6 +4610,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】Proactive 通知の再生中にユーザーが話し始めて出力がクリアされた場合、その通知は失敗ではなく
+  // 延期（deferDelivery）とし、ユーザーとのやり取りが終わった後に同じ通知を再送、その後に 2 件目へ進むことを確認する。
   it('retries Proactive playback cleared by user speech after response.done', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -4418,6 +4712,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】出力がクリアされた後に遅れて届いた古い再生開始通知（playbackStarted）を、新しい再生として扱わないことを確認する。
+  // 扱ってしまうと、延期した通知の再送が止まってしまう。
   it('ignores a late playback receipt after cleared Proactive output', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -4484,6 +4780,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】Proactive 応答が音声を出さずに失敗（status: failed）した場合、その配信を失敗扱い（failDelivery）にして
+  // 次の通知を詰まらせずに送ることを確認する。
   it('fails a Proactive response without audio and releases the next FIFO item', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -4533,6 +4831,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】再生は先に完了したが、その後に応答が failed で終わったケース。再生完了だけで受領扱いにせず、
+  // まず失敗（failDelivery）として確定させてから次の通知へ進むことを確認する。
   it('settles a failed Proactive delivery before releasing an already-drained playback cycle', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -4596,6 +4896,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】Proactive 応答が completed でも音声が無ければ失敗扱いにする。その後の通常応答（direct）の再生完了を、
+  // 誤って前の Proactive 配信の受領（ACK）と取り違えないことも確認する。
   it('fails a completed Proactive response with no audio and never ACKs later direct playback', async () => {
     const harness = createProactiveHarness();
     const { callbacks, session } = await startSession(undefined, {
@@ -4647,6 +4949,9 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】スピーカーが最初からミュートの場合、音声は Host に送られない（再生 ACK も来ない）。それでも
+  // モデルは実際に音声を生成したので、response.done の時点で成功（acknowledgeDelivery）とし、次へ進むことを確認する
+  // （ミュート中に永遠に待ち続けないため）。
   it('completes real Proactive audio suppressed by an existing output mute', async () => {
     const harness = createProactiveHarness();
     const { callbacks, host, realtime, session } = await startSession(
@@ -4704,6 +5009,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】再生中にミュートされた（outputMuted）場合、再生完了は来ないので再生待ちを解除し、
+  // response.done で成功扱いにして次の通知へ進むことを確認する。
   it('releases active playback when output is muted and completes after response.done', async () => {
     const harness = createProactiveHarness();
     const { callbacks, host, realtime, session } = await startSession(
@@ -4762,6 +5069,7 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】response.done 後、残りの音声を再生している途中でミュートされた場合、その時点で受領扱いにして次へ進むことを確認する。
   it('releases a completed Proactive response when its remaining playback is muted', async () => {
     const harness = createProactiveHarness();
     const { callbacks, host, realtime, session } = await startSession(
@@ -4822,6 +5130,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】ミュートで前面の音声がクリアされた後に遅れて届いた playbackStarted を「再生中」とみなさず、
+  // 新しい Proactive 通知をすぐ送れることを確認する（古い通知で通知が詰まらないように）。
   it('ignores a late playback-start receipt after mute clears foreground audio', async () => {
     const harness = createProactiveHarness();
     const { callbacks, host, realtime, session } = await startSession(
@@ -4869,6 +5179,7 @@ describe('LiveSession', () => {
   });
 
   it.each(['failed', 'cancelled'] as const)(
+    // 【補足】ミュート中の失敗/キャンセル応答を「ミュートだったから成功」と誤判定しないことを確認する。
     'does not turn a %s response into success merely because its audio was muted',
     async (status) => {
       const harness = createProactiveHarness();
@@ -4917,6 +5228,7 @@ describe('LiveSession', () => {
     },
   );
 
+  // 【補足】再生完了後でも応答自体がキャンセルされた（client_cancelled）なら、受領ではなく失敗として扱うことを確認する。
   it('fails a cancelled Proactive response even after playback completed', async () => {
     const harness = createProactiveHarness();
     const { callbacks, session } = await startSession(undefined, {
@@ -4960,6 +5272,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】ユーザーの割り込み（barge-in: 再生中にユーザーが話し出す）で Proactive 応答が中断された場合、
+  // その通知は延期（deferDelivery）とし、ユーザーとの会話後に後続の通知より先に再送する（順序を崩さない）ことを確認する。
   it('retries a user-interrupted Proactive delivery before later FIFO items', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -5063,6 +5377,13 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】Proactive 応答が理由不明でキャンセルされた直後は、すぐ失敗にせず 250ms の猶予（grace window）を設ける。
+  // その間に VAD（Voice Activity Detection: 発話検出）でユーザーの発話が検出されたら「ユーザーの割り込みだった」と判断し、
+  // 通知を延期・再送する（失敗にしない）。手順:
+  // 1. キャンセル → 猶予待ちのデバッグログ（proactive.cancel_grace_wait）。
+  // 2. 15ms 後に発話検出 → deferDelivery と再キュー（proactive.delivery_requeued）。
+  // 3. ユーザーとの応答が終わったら 1 件目を再送し、その再生完了後に 2 件目へ進む（FIFO を維持）。
+  // 偽タイマーを使うため、startSession の Promise を先に作り advanceTimersByTimeAsync(0) で進めてから await している。
   it('retries a Proactive cancellation followed by VAD within the grace window in FIFO order', async () => {
     const harness = createProactiveHarness();
     vi.useFakeTimers();
@@ -5191,6 +5512,8 @@ describe('LiveSession', () => {
     }
   });
 
+  // 【補足】猶予の境界値テスト。249ms 時点ではまだ失敗にせず、ちょうど 250ms で失敗（failDelivery）にして
+  // 次の通知へ進むこと、その後は二重に失敗/延期しないことを確認する。
   it('fails an unclassified Proactive cancellation after exactly 250 ms without VAD', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -5257,6 +5580,7 @@ describe('LiveSession', () => {
   });
 
   it.each(['playback_completed', 'muted'] as const)(
+    // 【補足】猶予中に再生完了やミュートの通知が来ても、キャンセルされた応答を成功（ACK）扱いにせず、猶予満了で失敗にすることを確認する。
     'does not ACK a cancelled Proactive response when %s arrives during cancellation grace',
     async (receipt) => {
       const harness = createProactiveHarness();
@@ -5308,6 +5632,8 @@ describe('LiveSession', () => {
   );
 
   it.each(['client_cancelled', 'superseded'] as const)(
+    // 【補足】キャンセル理由が明示されている（client_cancelled / superseded）場合はユーザーの割り込みではないので、
+    // 猶予を設けずに即失敗とし、後から発話が来ても再送しないことを確認する。
     'does not delay or retry a Proactive cancellation attributed to %s',
     async (cancellationReason) => {
       const harness = createProactiveHarness();
@@ -5349,6 +5675,9 @@ describe('LiveSession', () => {
   );
 
   it.each(['invalidate', 'dispose', 'stop', 'replace_call'] as const)(
+    // 【補足】猶予タイマーが動いている間に、配信の無効化・dispose・通話停止・新しい通話への置き換えが起きたら、
+    // タイマーを確実に解除する（vi.getTimerCount() が 0）ことを確認する。解除しないと、終わった通話の
+    // タイマーが後で発火して無関係な配信を失敗/延期させてしまう。
     'clears Proactive cancellation grace on %s',
     async (action) => {
       const harness = createProactiveHarness();
@@ -5409,6 +5738,8 @@ describe('LiveSession', () => {
     },
   );
 
+  // 【補足】猶予中に別の応答（direct）が始まったら、その時点で前の配信を失敗として確定させてタイマーを止める。
+  // 後で猶予満了の処理が走って、新しい応答の音声を誤ってクリアしないことを確認する。
   it('settles a cancelled Proactive grace before a replacement response without later clearing its audio', async () => {
     const harness = createProactiveHarness();
     const { callbacks, host, realtime, session } = await startSession(
@@ -5469,6 +5800,8 @@ describe('LiveSession', () => {
     }
   });
 
+  // 【補足】Proactive の応答が作られる（response.created）前に、ユーザーの発話でリクエスト自体がキャンセルされた場合も、
+  // 延期として扱い、会話後に後続より先に再送することを確認する。
   it('retries a Proactive request cancelled by speech before response.created', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -5529,6 +5862,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】スケジューラ側で明示的に無効化（onDeliveryInvalidated: タスクがキャンセルされた等）された配信は、
+  // その後応答がキャンセルされても再送しないことを確認する。
   it('does not replay an explicitly cancelled active Proactive delivery', async () => {
     const harness = createProactiveHarness();
     const { callbacks, realtime, session } = await startSession(undefined, {
@@ -5577,6 +5912,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】無効化済み配信の応答が作られた瞬間に cancelResponse を呼び、その中で同期的に response.done（cancelled）が
+  // 返ってくる（再入: reentrancy）ケース。Host の状態が speaking のまま残らず listening に戻ることを確認する。
   it('keeps the Host listening when invalidation cancels response.created synchronously', async () => {
     const harness = createProactiveHarness();
     const { callbacks, host, realtime, session } = await startSession(
@@ -5618,6 +5955,8 @@ describe('LiveSession', () => {
     session.dispose();
   });
 
+  // 【補足】ユーザー発話と応答の文字起こし（transcript）は、個別の done コールバックと、まとめて届く
+  // onDirectTranscript の両方で通知されるが、セッションログには各 1 回だけ記録する（重複防止）ことを確認する。
   it('logs each transcript once while draining direct transcript delivery', async () => {
     const { callbacks, log } = await startSession();
 
@@ -5652,6 +5991,8 @@ describe('LiveSession', () => {
     ]);
   });
 
+  // 【補足】応答テキストの done が来ずに途中（delta）までしか届かなかった場合でも、onDirectTranscript の内容から
+  // 部分的な応答をログに残す（direct: true の印付き）ことを確認する。中断された応答の記録を失わないため。
   it('keeps partial direct output that never emitted a done callback', async () => {
     const { callbacks, log } = await startSession();
 
@@ -5685,6 +6026,11 @@ describe('LiveSession', () => {
     ]);
   });
 
+  // 【補足】handoff（作業をバックエンドへ委譲するツール）の基本動作:
+  // - セッション指定が無ければ既定バックエンドで新しいセッションを作る。
+  // - プロンプトの先頭テキストブロックに、タスク本文と直近の音声会話（<recent_voice_context>）を含める
+  //   （音声で話した前提をバックエンドのエージェントにも伝えるため）。
+  // - レシートは内部 ID ではなく job_1 / session_1 という短いハンドル（handle）で返す。
   it('handoff creates a default session and prompts with the task plus voice context', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -5709,6 +6055,8 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】バックエンドが作業中（busy）なら、新しいターンを始めるのではなく、実行中の作業に指示を割り込ませる
+  // （steer: true）ことを確認する。
   it('handoff to a busy session steers instead of prompting fresh', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
     adaptor.busy = true;
@@ -5719,6 +6067,8 @@ describe('LiveSession', () => {
     expect(adaptor.prompt.mock.calls[0]?.[2]).toEqual({ steer: true });
   });
 
+  // 【補足】ステアリングが実行中ターンに合流した場合（同じ jobRef が返る）、新しい job を作らず job_1 を再利用し、
+  // そのターンの完了で job_1 が終わる（宙に浮いた job が残らない）ことを確認する。
   it('a steer that joined the running turn reuses that job instead of orphaning it', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -5728,6 +6078,7 @@ describe('LiveSession', () => {
     adaptor.queue('s1').push({ type: 'turn_started', jobRef: 'p1' });
 
     // The backend joins the steer to the running turn: same jobRef back.
+    // バックエンドがステアリング指示を実行中のターンに合流させる: 同じ jobRef が返ってくる。
     adaptor.busy = true;
     adaptor.promptReceipt = {
       status: 'accepted',
@@ -5740,6 +6091,7 @@ describe('LiveSession', () => {
     expect(second).toMatchObject({ job: 'job_1', session: 'session_1' });
 
     // One job only — and the turn's completion retires it.
+    // job は 1 つだけ。そしてそのターンの完了で job が終了する。
     adaptor.queue('s1').push({
       type: 'turn_complete',
       jobRef: 'p1',
@@ -5758,6 +6110,8 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】appshot ツールで画面を保存すると asset_1 という参照が返る。handoff の input_refs にそれを渡すと、
+  // 保存済み画像（PNG）がバックエンドへのプロンプトに画像ブロックとして添付されることを確認する。
   it('handoff attaches appshot-registered assets as image blocks', async () => {
     const { adaptor, callbacks, host, realtime } = await startSession();
 
@@ -5791,6 +6145,7 @@ describe('LiveSession', () => {
     expect(image.data.byteLength).toBeGreaterThan(0);
   });
 
+  // 【補足】カメラ画像の appshot も画面と同じ「アセット登録 → asset_N を返す」経路で処理されることを確認する。
   it('returns Camera appshot through the same asset receipt path', async () => {
     const { callbacks, host, realtime } = await startSession(undefined, {
       visualInput: { ...DEFAULT_VISUAL_INPUT, source: 'camera' },
@@ -5823,6 +6178,8 @@ describe('LiveSession', () => {
     expect(receipt).not.toHaveProperty('image_delivery');
   });
 
+  // 【補足】進行中の応答に対するツール結果の送信が拒否された場合、モデルとの状態が食い違うため、
+  // エラーをログに残して通話を失敗扱いにし、Realtime 接続を閉じることを確認する。
   it('fails the call when an active Realtime response rejects a tool result', async () => {
     const { callbacks, host, log, realtime } = await startSession();
     realtime.submitFunctionOutput.mockReturnValue(false);
@@ -5849,6 +6206,8 @@ describe('LiveSession', () => {
     expect(realtime.close).toHaveBeenCalledWith({ discardPendingInput: true });
   });
 
+  // 【補足】session_list ツールが、バックエンドのセッション一覧を短いハンドル（session_N）と状態付きで返すことを確認する。
+  // 内部 ID（'a', 'b'）はモデルに見せない。
   it('session_list returns handles and states for backend sessions', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
     adaptor.summaries = [
@@ -5877,6 +6236,8 @@ describe('LiveSession', () => {
     ]);
   });
 
+  // 【補足】session_stop は該当 job だけを cancelJob で止め（セッション全体の cancel はしない）、レシートは
+  // 「停止中（cancelling）」とする。バックエンドの終了通知後に初めて cancelled と報告されることを確認する。
   it('session_stop targets the exact job and awaits its terminal confirmation', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -5908,6 +6269,8 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】バックエンドの完了/エラーイベントが、モデルへの文脈（[COMPLETE job_1] / [ERROR job_2]）と、
+  // ユーザーへの読み上げ指示（speakToUser）の 2 つとして注入されることを確認する。
   it('injects turn_complete and turn_error events as context plus speech', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -5943,6 +6306,8 @@ describe('LiveSession', () => {
     );
   });
 
+  // 【補足】モデルの発話中はバックエンド結果の注入を止め、Host の再生完了で再開する。このとき、現在の通話（epoch 1）の
+  // 再生完了だけを信用し、以前の通話（epoch 0）からの遅れた通知では再開しないことを確認する。
   it('uses only active-epoch Host playback receipts to reopen injection', async () => {
     const { adaptor, callbacks, realtime, session } = await startSession();
 
@@ -5973,6 +6338,7 @@ describe('LiveSession', () => {
     expect(realtime.speakToUser).not.toHaveBeenCalled();
 
     // A receipt from an earlier call must not release the queued item.
+    // 以前の通話（epoch 0）からの再生完了通知で、待機中の項目を解放してはならない。
     session.playbackCompleted({ epoch: 0 });
     await delay(900);
     expect(realtime.speakToUser).not.toHaveBeenCalled();
@@ -5987,6 +6353,8 @@ describe('LiveSession', () => {
     expect(realtime.sendBackendContext).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ユーザーが話している最中に届いた完了報告は、発話が止まっただけでは送らず、入力が確定（input commit）した時点で
+  // まとめて送ることを確認する（ユーザーの発言とモデルの返答の間に割り込まないため）。
   it('holds backend completion through speech stop and merges it on input commit', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6018,6 +6386,8 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】ユーザーの割り込み（barge-in）で応答がキャンセルされた直後、その応答の終了を理由に注入を再開してはならない。
+  // 割り込んだ発話の入力が確定してから完了報告を送ることを確認する。
   it('closes injection before an interrupted response is finalized', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6057,6 +6427,8 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】バックエンドの権限要求を音声会話へ回し（[PERMISSION req_1] の文脈と読み上げ）、ユーザーの回答を
+  // respond_permission 経由でバックエンドへ返す一連の流れを確認する。ストリーム再送時に同じ要求を二重に尋ねないことも検証する。
   it('routes permission requests to the voice and relays the answer back', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6080,6 +6452,10 @@ describe('LiveSession', () => {
 
     // A stream replay/resubscribe must not ask for the same backend request
     // a second time.
+    //
+    // 日本語
+    // ストリームの再送（replay）や再購読が起きても、バックエンドの同じ権限要求を
+    // 2 回目として尋ねてはならない。
     adaptor.queue('s1').push({
       type: 'permission_request',
       jobRef: 'p1',
@@ -6104,6 +6480,8 @@ describe('LiveSession', () => {
     expect(respondReceipt).toEqual({ status: 'delivered' });
   });
 
+  // 【補足】権限確認の読み上げ（backend_speech）の直後にユーザーが話し始めた場合、権限はまだ未回答なので、
+  // ユーザーの入力確定後にもう一度権限確認を読み上げる（再生: replay）ことを確認する。
   it('replays an unresolved permission after the user interrupts its speech', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6153,6 +6531,7 @@ describe('LiveSession', () => {
     );
   });
 
+  // 【補足】権限確認の読み上げ中にユーザーが割り込んだ（barge-in）場合、出力をクリアし、入力確定後に読み上げをやり直すことを確認する。
   it('replays an active permission response after barge-in', async () => {
     const { adaptor, callbacks, host, realtime } = await startSession();
 
@@ -6199,6 +6578,8 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】権限確認の後、モデルが respond_permission を呼ばずに通常の応答を終えた場合、一定時間後に
+  // 能動的に再度確認する（リマインド）ことを確認する。勝手に承認/拒否はしない。
   it('actively reminds after a direct response leaves permission unresolved', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6236,6 +6617,8 @@ describe('LiveSession', () => {
     expect(adaptor.respondPermission).not.toHaveBeenCalled();
   });
 
+  // 【補足】リマインドのタイマーが発火して Injector に読み上げが待機している間に、遅れて respond_permission が届いた場合、
+  // 待機中のリマインドを取り消し、回答済みの権限を再度尋ねないことを確認する。
   it('cancels a pending reminder when a delayed permission tool call arrives', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6272,6 +6655,11 @@ describe('LiveSession', () => {
     // Let the reminder timer fire while the delayed tool response owns the
     // response slot. The ask is now queued in Injector and must be retracted
     // by the delivered vote rather than leaking after response.done.
+    //
+    // 日本語
+    // 遅れて来たツール応答が応答枠（response slot）を占有している間に、リマインドのタイマーを発火させる。
+    // この時点でリマインドの読み上げは Injector に積まれており、届いた回答（vote）によって取り消されなければならない。
+    // response.done の後に漏れ出て読み上げられてはいけない。
     await delay(600);
     callTool(callbacks, 'respond_permission', {
       request_id: 'req_1',
@@ -6289,6 +6677,8 @@ describe('LiveSession', () => {
     expect(realtime.speakToUser).not.toHaveBeenCalled();
   });
 
+  // 【補足】実行中 job_1 の権限要求を、後からキューに入った job_2 の状態として報告しないことを確認する
+  // （session_monitor で job_2 は accepted、job_1 だけが waiting_for_permission）。
   it('does not attach an older job permission to a newer queued job', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6330,6 +6720,8 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】未回答の権限要求は session_monitor / session_list で見える。通話を切って再開（resume）したら、
+  // その権限確認を再び読み上げ、新しい通話のコールバック（currentCallbacks）から回答できることを確認する。
   it('reports and restores a pending permission across Live calls', async () => {
     const rig = await startSession();
     const { adaptor, callbacks, realtime, session } = rig;
@@ -6398,6 +6790,7 @@ describe('LiveSession', () => {
     );
   });
 
+  // 【補足】通話と通話の間（切断中）に届いた権限要求を溜めておき、次の通話開始時に読み上げて回答できることを確認する。
   it('consumes a permission request buffered between Live calls', async () => {
     const rig = await startSession();
     const { adaptor, callbacks, realtime, session } = rig;
@@ -6436,6 +6829,8 @@ describe('LiveSession', () => {
     );
   });
 
+  // 【補足】切断中に別の場所（画面上など）で解決済みになった権限は、再開時に読み上げず、
+  // 「既に他で処理済み（already handled elsewhere）」という文脈だけをモデルに伝えることを確認する。
   it('does not replay a permission resolved while Live was disconnected', async () => {
     const rig = await startSession();
     const { adaptor, callbacks, realtime, session } = rig;
@@ -6473,6 +6868,11 @@ describe('LiveSession', () => {
     );
   });
 
+  // 【補足】allow_always で作った常設ルール（standing rule）に基づく自動回答がまだ処理中（Promise 未解決）の間に
+  // 通話を再開しても、その権限要求を読み上げたり「権限待ち」と報告したりしないことを確認する。
+  // なお live-session.ts では常設ルールによる自動回答は通話中（allowAutoAnswer: context !== undefined）のときだけ許可される。
+  // 上の 'records permission requests while hung up without auto-granting a standing rule' は通話なしで処理されるため
+  // 自動回答されないが、ここでは r2 が再開後の通話中に処理されるので自動回答（respondPermission の 2 回目）が起きる【推測】。
   it('does not speak while a standing-rule vote is still in flight on resume', async () => {
     const rig = await startSession();
     const { adaptor, callbacks, realtime, session } = rig;
@@ -6526,6 +6926,8 @@ describe('LiveSession', () => {
     expect(realtime.speakToUser).not.toHaveBeenCalled();
   });
 
+  // 【補足】respond_permission に補足メモ（note: 「キャッシュのサブフォルダだけ」など）が付いた場合、権限の回答とは別に、
+  // その制約を同じセッションへのステアリングプロンプトとして送ることを確認する。
   it('relays a respond_permission note to the backend session after the vote', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6557,6 +6959,10 @@ describe('LiveSession', () => {
     );
     // The vote channel has no note field: the constraint rides the prompt
     // path to the same session, steered into the running turn.
+    //
+    // 日本語
+    // 権限回答の経路（vote）にはメモ欄が無いため、制約はプロンプトの経路で同じセッションへ送り、
+    // 実行中のターンにステアリングとして割り込ませる。
     expect(adaptor.prompt).toHaveBeenCalledTimes(2);
     const [handle, blocks, opts] = adaptor.prompt.mock.calls[1] ?? [];
     expect(handle).toEqual(expect.objectContaining({ id: 's1' }));
@@ -6567,6 +6973,7 @@ describe('LiveSession', () => {
     expect(opts).toEqual({ steer: true });
   });
 
+  // 【補足】メモ無しの回答では追加のプロンプトを送らないことを確認する。
   it('delivers a note-less respond_permission without a follow-up prompt', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6590,10 +6997,13 @@ describe('LiveSession', () => {
 
     expect(respondReceipt).toEqual({ status: 'delivered' });
     // Only the handoff prompt — no constraint relay was needed.
+    // handoff のプロンプトだけ。制約を中継する追加プロンプトは不要だった。
     expect(adaptor.prompt).toHaveBeenCalledTimes(1);
   });
 
   it.each([true, false])(
+    // 【補足】注入待ちの権限確認が、読み上げ前に解決された場合（自分の回答でも他所での回答でも）、
+    // 待機中の読み上げを取り消すことを確認する。
     'retracts a queued permission ask when resolved (byUs=%s)',
     async (byUs) => {
       const { adaptor, callbacks, realtime } = await startSession();
@@ -6603,6 +7013,7 @@ describe('LiveSession', () => {
       const queue = adaptor.queue('s1');
 
       // Close the injection window: a realtime response is in flight.
+      // 注入の窓を閉じる: Realtime の応答が進行中の状態にする（この間はバックエンド結果を注入しない）。
       callbacks.onResponseCreated?.({
         callEpoch: 1,
         responseId: 'resp_open',
@@ -6622,6 +7033,7 @@ describe('LiveSession', () => {
       await delay(30);
 
       // Reopen the window: the retracted ask must not surface.
+      // 窓を再び開く: 取り消された権限確認が表に出てきてはならない。
       callbacks.onResponseDone?.({ callEpoch: 1, responseId: 'resp_open' });
       await delay(50);
       expect(realtime.sendBackendContext).not.toHaveBeenCalled();
@@ -6629,6 +7041,7 @@ describe('LiveSession', () => {
     },
   );
 
+  // 【補足】ユーザーの割り込み（barge-in）で Host の再生中音声をクリアすることを確認する（モデルが話し続けないように）。
   it('barge-in clears the host output', async () => {
     const { callbacks, host } = await startSession();
 
@@ -6637,11 +7050,17 @@ describe('LiveSession', () => {
     expect(host.clearOutput).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】応答自体は完了（response.done）していても Host 側でまだ音声の残り（tail）を再生中なら、
+  // ユーザーが話し始めた時点でそれをクリアすることを確認する。
   it('clears playback tail when speech starts after response.done', async () => {
     const { session, callbacks, host } = await startSession();
 
     // Playback receipts arrive via coordinator handlers (not realtime
     // callbacks) — call the session methods directly as daemon.ts does.
+    //
+    // 日本語
+    // 再生の通知（playback receipt）は Realtime のコールバックではなく、コーディネーターのハンドラー経由で届く。
+    // そのため daemon.ts と同じように、セッションのメソッドを直接呼ぶ。
     session.playbackStarted({ epoch: 1 });
     callbacks.onOutputAudioDelta?.({
       callEpoch: 1,
@@ -6654,6 +7073,8 @@ describe('LiveSession', () => {
     expect(host.clearOutput).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】応答中の割り込みでは、発話開始（speech_started）と barge-in の両方が来るが、出力のクリアは 1 回だけ行い、
+  // ログに「再生クリア」「応答キャンセル」を記録することを確認する。
   it('does not clear output twice for active-response barge-in', async () => {
     const { callbacks, host, log } = await startSession();
 
@@ -6674,6 +7095,7 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】以下の stop 系テストは「穏やかな停止（graceful drain）」を検証する。進行中の応答が無ければ即座に停止し、Realtime を閉じる。
   it('stop resolves immediately when no response is in flight', async () => {
     const { realtime, session } = await startSession();
 
@@ -6683,6 +7105,8 @@ describe('LiveSession', () => {
     expect(realtime.close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】応答の途中で stop した場合は、その応答が終わる（response.done）まで待ってから閉じることを確認する
+  // （ユーザーへの返答を途中で切らないため）。
   it('stop waits for the in-flight response to settle', async () => {
     const { callbacks, realtime, session } = await startSession();
 
@@ -6713,9 +7137,15 @@ describe('LiveSession', () => {
     expect(realtime.close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ユーザーが話している途中で stop した場合、最後の音声を確定（commitInputAudio）し、その確認（ack）が来たら
+  // すぐ停止を完了することを確認する。待機上限（既定 30 秒）まで待ち続けるのはバグ。
   it('stop drain settles on the input-commit ack instead of burning the budget', async () => {
     // Default drain budget: 30 s. The commit ack must settle the stop in
     // milliseconds — resolving only at the deadline is the bug.
+    //
+    // 日本語
+    // 既定のドレイン待機上限は 30 秒。入力確定の ack が来たら数ミリ秒で停止を完了しなければならない。
+    // 上限時刻になって初めて完了するのはバグ。
     const { callbacks, realtime, session } = await startSession();
 
     callbacks.onSpeechStarted?.({ callEpoch: 1 });
@@ -6742,6 +7172,7 @@ describe('LiveSession', () => {
     expect(realtime.close).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】最後の音声の確定送信自体が失敗したら、待たずにすぐエラー（runtime.finalInputCommit）を返すことを確認する。
   it('stop fails fast when the trailing speech cannot be committed', async () => {
     const { callbacks, realtime, session } = await startSession();
     realtime.commitInputAudio.mockReturnValue(false);
@@ -6754,6 +7185,8 @@ describe('LiveSession', () => {
     });
   });
 
+  // 【補足】停止処理中に、確定した最後の発話からモデルの応答が生まれる場合、停止は応答完了まで待つが、
+  // 通話状態を speaking に戻さず stopping のまま維持することを確認する。
   it('keeps the call state at stopping when response.created arrives during the drain', async () => {
     const { callbacks, host, session } = await startSession();
 
@@ -6770,6 +7203,11 @@ describe('LiveSession', () => {
     // semantic_vad create_response: the committed trailing speech spawns a
     // response mid-drain. It must hold the drain open, but never flip the
     // coordinator back to 'speaking' — that would strand the stopping call.
+    //
+    // 日本語
+    // semantic_vad の create_response 設定: 確定した最後の発話から、ドレイン中に応答が生成される。
+    // その応答はドレインを開いたまま待たせるべきだが、コーディネーターの状態を 'speaking' に戻しては
+    // ならない。戻すと停止中の通話が宙ぶらりんになる。
     callbacks.onResponseCreated?.({
       callEpoch: 1,
       responseId: 'resp_tail',
@@ -6790,6 +7228,8 @@ describe('LiveSession', () => {
     expect(host.states).not.toContain('speaking');
   });
 
+  // 【補足】エラー文を読み上げ用に「最初の文」で切り詰めるとき、パスや IP アドレス内のピリオド（.qwen-live, 10.0.0.1）を
+  // 文末と誤認して途中で切らないことを確認する。
   it('speaks error strings with mid-token periods untruncated', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6823,6 +7263,7 @@ describe('LiveSession', () => {
     expect(realtime.speakToUser.mock.calls[1]?.[0]).toContain('10.0.0.1:4170');
   });
 
+  // 【補足】長い中国語/日本語（CJK）の要約では、句点「。」の後に空白が無くても文を区切り、最後の文を完全な形で読み上げることを確認する。
   it('speaks the closing sentence of a long CJK summary', async () => {
     const { adaptor, callbacks, realtime } = await startSession();
 
@@ -6831,6 +7272,10 @@ describe('LiveSession', () => {
 
     // >200 chars, multiple sentences, no whitespace after 。 (standard CJK
     // typography): the spoken line must be the LAST sentence, complete.
+    //
+    // 日本語
+    // 200 文字超、複数の文、「。」の後に空白なし（CJK の標準的な組版）:
+    // 読み上げる行は最後の文で、しかも途中で切れていない完全な形でなければならない。
     const body = `${'任务进行中'.repeat(50)}。`;
     const closing = '所有测试都通过了。';
     adaptor.queue('s1').push({
@@ -6846,6 +7291,9 @@ describe('LiveSession', () => {
     );
   });
 
+  // 【補足】ResubscribeAdaptor を使い、バックエンドのイベントストリームが session_closed なしに切れた
+  // （デーモン再起動、SSE 接続断など）場合、再購読して 2 本目のストリームのイベントを受け取れることを確認する。
+  // 第 3 引数の 10_000 はこのテスト個別のタイムアウト（ミリ秒）。
   it('resubscribes after the event stream ends without session_closed', async () => {
     const adaptor = new ResubscribeAdaptor();
     const { callbacks, realtime } = await startSession(adaptor);
@@ -6856,6 +7304,10 @@ describe('LiveSession', () => {
 
     // The stream drops without a session_closed (daemon restart, broken
     // SSE connection) — the session must not go permanently unobserved.
+    //
+    // 日本語
+    // session_closed なしにストリームが切れる（デーモンの再起動、SSE 接続の断絶など）。
+    // このときセッションが永久に監視されない状態になってはならない。
     adaptor.streams[0]?.end();
     adaptor.streams[1]?.push({
       type: 'turn_complete',
@@ -6875,6 +7327,7 @@ describe('LiveSession', () => {
     expect(adaptor.eventsCalls).toBe(2);
   }, 10_000);
 
+  // 【補足】マイク音声フレームは通常 Realtime へ転送するが、停止処理中は転送しない（戻り値は true のまま）ことを確認する。
   it('pushAudio forwards frames to realtime but not while stopping', async () => {
     const { callbacks, realtime, session } = await startSession();
 
@@ -6901,6 +7354,9 @@ describe('LiveSession', () => {
     await stopPending;
   });
 
+  // 【補足】ライブ配信モードの画像フレームは、最初の音声が送られるまでは最新の 1 枚だけ保持し、音声の後に送る
+  // （Realtime API は音声より先に画像を受け付けないため【推測】）。その後は即時転送し、停止中や古い epoch の
+  // フレームは送らないことを確認する。invocationCallOrder は呼び出し順序の比較に使う vitest のモック情報。
   it('queues the latest live frame until audio starts, then forwards active frames', async () => {
     const { callbacks, realtime, session } = await startSession();
     const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
@@ -6979,6 +7435,7 @@ describe('LiveSession', () => {
     await stopPending;
   });
 
+  // 【補足】視覚入力のソース/モードを変えると、[VISUAL_INPUT] の文脈として（読み上げなしで）モデルに伝えることを確認する。
   it('forwards Source and Mode changes as silent realtime context', async () => {
     const { realtime, session } = await startSession();
 
@@ -7007,6 +7464,8 @@ describe('LiveSession', () => {
     );
   });
 
+  // 【補足】Realtime 接続の確立待ちの間に視覚設定が変わった場合、接続完了後に最新の設定をモデルへ伝えることを確認する
+  // （接続前の変更を取りこぼさないため）。openRealtime を手動解決の Promise にしてタイミングを制御している。
   it('forwards the latest visual settings after a connection-time change', async () => {
     const adaptor = new FakeAdaptor();
     const host = createFakeHost({
@@ -7058,6 +7517,8 @@ describe('LiveSession', () => {
     );
   });
 
+  // 【補足】バックエンドが 2 つ（serve と acp）ある場合、session_create は指定バックエンドで作成し、session_list は両方を
+  // まとめて返し、handoff はセッションを所有するバックエンドだけへ送ることを確認する。
   it('routes tool calls to the owning adaptor when two backends coexist', async () => {
     const [primary, secondary] = [
       new FakeAdaptor('serve'),
@@ -7066,6 +7527,7 @@ describe('LiveSession', () => {
     const { callbacks, realtime } = await startSession([primary, secondary]);
 
     // Create one session per backend.
+    // バックエンドごとにセッションを 1 つずつ作る。
     callTool(callbacks, 'session_create', { backend: 'acp' });
     callTool(callbacks, 'session_create', {});
     await awaitReceipts(realtime, 2);
@@ -7076,6 +7538,7 @@ describe('LiveSession', () => {
     expect(primary.createSession).toHaveBeenCalledTimes(1);
 
     // session_list fans out across both backends with backend labels.
+    // session_list は両方のバックエンドへ問い合わせ（fan-out）、バックエンド名付きで返す。
     primary.summaries = [
       { handle: { id: 'a', adaptor: 'serve' }, state: 'idle' },
     ];
@@ -7091,6 +7554,7 @@ describe('LiveSession', () => {
     ]);
 
     // A handoff naming the acp session drives the acp adaptor only.
+    // acp のセッションを指定した handoff は acp のアダプターだけを動かす。
     callTool(callbacks, 'handoff', {
       task: 'do the thing',
       session: 'session_4',
@@ -7100,6 +7564,7 @@ describe('LiveSession', () => {
     expect(primary.prompt).not.toHaveBeenCalled();
   });
 
+  // 【補足】存在しない、または利用不可のバックエンドを指定した session_create はエラーのレシートを返すことを確認する。
   it('rejects session_create for an unknown or unavailable backend', async () => {
     const [primary, secondary] = [
       new FakeAdaptor('serve'),
@@ -7116,6 +7581,11 @@ describe('LiveSession', () => {
     // The secondary reports unavailable via preflight at the registry level;
     // simulate the marked entry by making listSessions throw — the fan-out
     // must skip it without emptying the list.
+    //
+    // 日本語
+    // 2 つ目のバックエンドはレジストリ層の preflight（事前確認）で利用不可と報告される。
+    // ここでは listSessions に例外を投げさせてその状態を模擬する。fan-out はそのバックエンドを飛ばし、
+    // 一覧全体を空にしてはならない。
     primary.summaries = [
       { handle: { id: 'a', adaptor: 'serve' }, state: 'idle' },
     ];
@@ -7132,6 +7602,8 @@ describe('LiveSession', () => {
     ]);
   });
 
+  // 【補足】画像入力に対応していないバックエンド（capabilities().imageInput: false）へ handoff するときは、
+  // 画像ブロックを取り除いて送り、レシートの note に「画像を受け取れない」と書いてモデルに知らせることを確認する。
   it('strips image blocks for an image-incapable backend and notes it', async () => {
     const adaptor = new FakeAdaptor();
     adaptor.capabilities = () => ({
@@ -7145,6 +7617,7 @@ describe('LiveSession', () => {
     const { callbacks, realtime } = await startSession(adaptor);
 
     // Register the asset first (appshot), then hand off referencing it.
+    // 先にアセットを登録（appshot）し、それを参照して handoff する。
     callTool(callbacks, 'appshot', {});
     callTool(
       callbacks,
@@ -7161,10 +7634,17 @@ describe('LiveSession', () => {
   });
 });
 
+// 【補足】記憶（memory）機能との統合テスト。こちらはモックではなく本物の MemoryService / MemoryStore
+// （一時ディレクトリ上の SQLite データベース）を使い、会話の記録・記憶ツール（omnibio: 記憶の追加/編集、
+// omniretrieve: 過去の会話の検索）・システムプロンプトへの記憶の反映を検証する。
+// 外部 LLM（要約/観察用）への HTTP 呼び出しは fetcher（fetch の差し替え）でモックする。
 describe('LiveSession memory integration', () => {
   const memoryServices: MemoryService[] = [];
   const memoryRigs: Rig[] = [];
 
+  // 【補足】一時ディレクトリに設定ファイルを作り、MemoryService を生成するヘルパー。既定ではベクトル検索と
+  // 記憶更新（updater）を無効にして外部通信を避ける。fetcher を渡したときだけ API キーと fetch を設定する。
+  // 作ったサービスは afterEach で close するため memoryServices に記録する。
   async function memoryService(
     rawMemory: Record<string, unknown> = {},
     fetcher?: typeof fetch,
@@ -7191,6 +7671,8 @@ describe('LiveSession memory integration', () => {
     return service;
   }
 
+  // 【補足】記憶サービス付きで startSession() を呼び、afterEach で dispose するためにリグを記録する。
+  // Omit<T, 'memory'> は「型 T から memory プロパティを除いた型」を作る TypeScript のユーティリティ型。
   async function startMemory(
     service: MemoryService,
     options: Omit<StartSessionOptions, 'memory'> = {},
@@ -7200,6 +7682,8 @@ describe('LiveSession memory integration', () => {
     return rig;
   }
 
+  // 【補足】記憶データベース（SQLite）を直接開き、各テーブル（会話ターン・会話セグメント・作業記憶のスナップショット・
+  // 更新ログ・環境観察）の中身を取り出す検証用ヘルパー。finally で必ずストアを閉じる。
   function inspectMemory(service: MemoryService) {
     const store = new MemoryStore({
       directory: service.settings.dir,
@@ -7223,6 +7707,7 @@ describe('LiveSession memory integration', () => {
     }
   }
 
+  // 【補足】ユーザーの発話 1 件（入力確定 + ユーザー側の対話テキスト）を Realtime コールバック経由で再現するヘルパー。
   function beginDialogue(
     callbacks: QwenRealtimeCallbacks,
     inputItemId: string,
@@ -7236,6 +7721,7 @@ describe('LiveSession memory integration', () => {
     callbacks.onDialogue?.({ callEpoch: 1, inputItemId, role: 'user', text });
   }
 
+  // 【補足】count 件目のツール結果（記憶ツールは JSON ではなく文字列）を待って返すヘルパー。
   async function waitMemoryReceipt(realtime: FakeRealtime, count: number) {
     await vi.waitFor(() =>
       expect(realtime.submitFunctionOutput).toHaveBeenCalledTimes(count),
@@ -7250,6 +7736,10 @@ describe('LiveSession memory integration', () => {
     );
   });
 
+  // 【補足】通話開始時に、保存済みの長期記憶（名前「小王」など）と 4 つの記憶セクション
+  // （user_profile / recent / retrieved / personalized_user_memories）をシステムプロンプトに含め、
+  // 記憶ツール（omnibio, omniretrieve）を公開し、記憶ライブラリをロックする（他の通話と同時に書き込まない）ことを確認する。
+  // 記憶が無効なら、セクションもツールも追加しない。
   it('loads the initial profile and four memory sections and exposes only enabled memory tools', async () => {
     const service = await memoryService();
     const store = new MemoryStore({
@@ -7298,6 +7788,8 @@ describe('LiveSession memory integration', () => {
     );
   });
 
+  // 【補足】応答テキストがユーザー発話の音声認識（ASR）結果より先に届いたり、同じ発話が重複して届いたりしても、
+  // 会話ターンは 1 件だけ保存し、割り込まれた（interrupted）ことも記録することを確認する。
   it('records final dialogue exactly once even when an answer precedes late ASR', async () => {
     const service = await memoryService();
     const { callbacks, session } = await startMemory(service);
@@ -7356,6 +7848,8 @@ describe('LiveSession memory integration', () => {
     expect(saved.segments[0]?.['body']).toContain('被用户打断');
   });
 
+  // 【補足】omnibio で記憶を追加したら、ツール結果を返す前に Realtime のシステムプロンプトを更新（configure）する
+  // （モデルが続きの応答で新しい記憶を使えるように）。また記憶の内容をログに出さず、バックエンドへも送らないことを確認する。
   it('publishes omnibio changes before its receipt and keeps memory content out of tool logs', async () => {
     const service = await memoryService();
     const { callbacks, realtime, adaptor, log } = await startMemory(service);
@@ -7376,6 +7870,8 @@ describe('LiveSession memory integration', () => {
     expect(JSON.stringify(log.write.mock.calls)).not.toContain(fact);
   });
 
+  // 【補足】omniretrieve の検索結果を、ツール結果を返す前にプロンプトの <retrieved> 節へ反映する。
+  // 次の検索で一致が 0 件なら、前回の検索結果を消して空の <retrieved> にすることを確認する（古い情報を残さない）。
   it('publishes this lookup before its receipt and clears the previous lookup when there is no match', async () => {
     const service = await memoryService();
     const { callbacks, realtime } = await startMemory(service);
@@ -7416,6 +7912,9 @@ describe('LiveSession memory integration', () => {
     ).not.toContain('三十到四十厘米');
   });
 
+  // 【補足】通話中に記憶を無効化すると、記憶の文脈とツールを即座に外し、その間の記憶操作は失敗させ、発言も保存しない。
+  // 再度有効化すると作業記憶（WM: working memory）を復元する。無効化の前後に属する遅れて届いたイベントは保存しない
+  // ことを確認する（プライバシー: 無効中の会話を記憶しない）。
   it('removes memory context and tools when disabled, restores WM when enabled, and rejects late old-input events', async () => {
     const service = await memoryService();
     const { callbacks, realtime, session } = await startMemory(service);
@@ -7475,6 +7974,11 @@ describe('LiveSession memory integration', () => {
     expect(JSON.stringify(saved)).not.toContain('late OFF');
   });
 
+  // 【補足】終了処理（dispose の二重呼び出し、onClose、サービスの close）が重複しても、
+  // - 応答のないユーザー発話も 1 ターンとして保存（flush）する。
+  // - 記憶の統合（consolidate: LLM による長期記憶の更新、fetcher 呼び出し）は 1 回だけ行う。
+  // - ライブラリのロックを解除する。
+  // - 切り離し後に届いた応答は保存しない。
   it('flushes unmatched user speech and consolidates once when all teardown paths repeat', async () => {
     const fetcher = vi.fn<typeof fetch>(
       async () =>
@@ -7513,6 +8017,8 @@ describe('LiveSession memory integration', () => {
     expect(saved.updates).toHaveLength(1);
   });
 
+  // 【補足】検索の途中で記憶が無効化（切り離し）された場合、後から完了した検索結果をプロンプトに反映せず、
+  // ツール結果は失敗とすることを確認する。
   it('does not publish or accept a retrieval completed after memory was detached', async () => {
     const service = await memoryService();
     const attach = vi.spyOn(service, 'attach');
@@ -7549,6 +8055,9 @@ describe('LiveSession memory integration', () => {
   });
 
   it.each(['screen', 'camera'] as const)(
+    // 【補足】視覚記憶（observer: 画面/カメラを定期的に観察して環境を記録する機能）用のキャプチャは、
+    // 保存しない（persistAsset: false）・ディスプレイ単位でない・バックエンドや Realtime へ送らない「私的な」取得であり、
+    // 画像は観察用 LLM（fetcher）にだけ送られることを確認する。
     'uses private %s on-demand window/camera captures for visual memory without display scope or persisted asset',
     async (source) => {
       const fetcher = vi.fn<typeof fetch>(
@@ -7589,6 +8098,8 @@ describe('LiveSession memory integration', () => {
     },
   );
 
+  // 【補足】ライブ配信モードでは、Host から届く画像フレームを視覚記憶にそのまま使い（追加のスナップショットを要求しない）、
+  // 前面の音声開始前でも観察が行われることを確認する。
   it('feeds live visual memory before foreground audio starts without requesting snapshots', async () => {
     const fetcher = vi.fn<typeof fetch>(
       async () =>
@@ -7624,6 +8135,8 @@ describe('LiveSession memory integration', () => {
     session.dispose();
   });
 
+  // 【補足】視覚記憶用のキャプチャ中に視覚ソース（カメラ → 画面）が変わった場合、古いソースの画像を捨て（undefined）、
+  // 次のキャプチャでは新しいソースの画像を返すことを確認する（別のソースの画像を誤って記録しないため）。
   it('rejects an old-source private capture when the source changes while capture is pending', async () => {
     const service = await memoryService();
     const attach = vi.spyOn(service, 'attach');

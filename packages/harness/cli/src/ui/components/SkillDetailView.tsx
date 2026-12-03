@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スキル一覧（SkillBrowser.tsx）で 1 つのスキルを選んで Enter を押すと開く「スキル詳細画面」。
+// 説明・配置場所・プラグイン名・隠された（shadowed）情報・同名の別定義の場所・読み込み警告を表示し、
+// 次の 3 つの操作ができる: 1. 有効/無効の切り替え（←/→）、2. エディターで SKILL.md を開いて編集、3. スキルの削除（確認付き）。
+// - 描画元: DialogManager.tsx（uiState.isSkillDetailViewOpen かつ selectedSkillInfo があるとき）
+// - キー入力: ActionHandlerRegistry（contexts/ActionHandlerRegistry.tsx）の 'Dialog' コンテキストにハンドラーを登録して受け取る
+// - 組み込み・プラグイン・企業管理（managed）のスキルは編集・削除できない（canModify）
 import type React from 'react';
 import { useState, useCallback, useMemo } from 'react';
 import { Box, Text, useStdin } from 'ink';
@@ -35,6 +41,8 @@ import { figures } from '../utils/figures.js';
 // ─── Types ───────────────────────────────────────────────────────────────────
 // ─── 型 ───────────────────────────────────────────────────────────────────
 
+// 【補足】詳細画面の 1 行分の操作項目。type が 'select' なら options の中から ←/→ で値を選ぶ行（Enabled: Yes/No）、
+// 'action' なら Enter で実行するボタン行（編集・削除）。`Array<{...}>` は Java の List<匿名型> に近い書き方。
 interface ConfigField {
   key: string;
   label: string;
@@ -52,11 +60,13 @@ export interface SkillDetailViewProps {
   /** Warning from a tolerated load error (e.g. YAML fallback to simple parser) */
   // 許容した読み込みエラーによる警告。
   // YAML の解析を簡易パーサーに切り替えた場合など。
+  // 【補足】`import('@qwen-code/core').ConfigLoadError` は「型だけをその場で import して参照する」TypeScript の書き方（import 型）。
   loadWarning?: import('@qwen-code/core').ConfigLoadError;
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
-// ─── 定数 ──────────────────────────────────────────────────────────────
+// ─── 定数の定義 ──────────────────────────────────────────────────────────────
+// 【注意: 実装との差異】見出しは「Constants」だが、実際に置かれているのは設定フィールド一覧を作る関数 buildConfigFields。
 
 function buildConfigFields(skill: SkillDisplayInfo): ConfigField[] {
   // Shadowed skills cannot be toggled, edited, or deleted
@@ -98,6 +108,10 @@ function buildConfigFields(skill: SkillDisplayInfo): ConfigField[] {
 // ─── Config Field Row ────────────────────────────────────────────────────────
 // 設定フィールドの行
 
+// 【補足】操作項目 1 行を描画する。表示値の決め方:
+// - action 行: 無効なら「(built-in skill, cannot edit)」等の理由、有効なら「⏎ Enter」等の操作ラベル
+// - select 行: 現在値のラベルを「◀ Yes ▶」の形で表示（端の選択肢では片側の矢印を空白にする）
+// 選択中の action 行はエラー色（赤系）で強調し、削除などの破壊的操作であることを目立たせる。
 const ConfigFieldRow = ({
   field,
   value,
@@ -181,6 +195,9 @@ export function SkillDetailView({
 }: SkillDetailViewProps): React.JSX.Element {
   const { columns: terminalWidth } = useTerminalSize();
 
+  // 【補足】画面の状態: detailFieldIndex=カーソル位置、isEnabled=画面上の有効/無効（保存成功後に更新）、
+  // isDeleteConfirmMode=削除確認を表示中か、statusMessage=切り替え失敗時のエラー文。
+  // useStdin から取る stdin / setRawMode は、外部エディターを起動する間、Ink のキー入力処理（raw モード）を一時停止するために使う。
   const [detailFieldIndex, setDetailFieldIndex] = useState(0);
   const [isEnabled, setIsEnabled] = useState(skill.enabled);
   const [isDeleteConfirmMode, setIsDeleteConfirmMode] = useState(false);
@@ -195,6 +212,9 @@ export function SkillDetailView({
   // ─── Detail Operations ─────────────────────────────────────────────────────
   // ─── 詳細画面の操作 ─────────────────────────────────────────────────────
 
+  // 【補足】有効/無効の保存処理。SkillBrowser.tsx の handleItemToggle と同じ考え方で、企業管理スキルは
+  // config.setManagedSkillEnabled、それ以外は設定ファイルの無効化リストを書き換えて config.reloadSkills() で反映する。
+  // onSave は親（DialogManager 経由）に「変更があった」ことを知らせるコールバック。
   const handleToggleEnabled = useCallback(
     async (newEnabled: boolean) => {
       // Plugin skills are read-only — cannot toggle individually
@@ -218,6 +238,8 @@ export function SkillDetailView({
     [skill.name, skill.source, settings, config, onSave],
   );
 
+  // 【補足】←/→ で select 行の値を 1 つ前/後へ動かす（direction は -1 か 1 のリテラル型）。端で止まり、循環はしない。
+  // 現在値が選択肢に無い場合は、→ なら先頭、← なら末尾を選ぶ。保存は非同期で行い、失敗したらエラー文を表示する。
   const handleDetailCycle = useCallback(
     (direction: 1 | -1) => {
       const field = configFields[detailFieldIndex];
@@ -245,6 +267,8 @@ export function SkillDetailView({
     [configFields, detailFieldIndex, isEnabled, handleToggleEnabled],
   );
 
+  // 【補足】削除確認で「はい」を選んだときに呼ばれる。safeDeleteSkill（utils/skillUtils.ts）でスキルの
+  // ディレクトリを消し、スキルを再読み込みしてから詳細画面を閉じる。削除に失敗しても再読み込みと close は行う。
   const handleDeleteSkill = useCallback(async () => {
     if (!canModify) return;
 
@@ -262,6 +286,10 @@ export function SkillDetailView({
   // ─── Keyboard Handler ─────────────────────────────────────────────────────
   // ─── キー入力の処理 ─────────────────────────────────────────────────────
 
+  // 【補足】アクション名（'dialog:escape' 等）→ 処理関数 の対応表。キーとアクションの対応はキーバインド定義側にあり、
+  // この画面は「アクションが起きたら何をするか」だけを書く。戻り値 true は「処理した（他へ伝えない）」、
+  // false は「処理しない」の意味。削除確認中は上下・Enter を false で見送り、確認ダイアログ側に処理させる。
+  // Enter の動作: 編集行なら設定の preferredEditor でファイルを開き、閉じたら再読み込み。削除行なら削除確認へ切り替え。
   const actionHandlers = useMemo<Record<string, ActionHandler>>(
     () => ({
       'dialog:escape': () => {
@@ -336,6 +364,7 @@ export function SkillDetailView({
 
   useRegisterActionHandlers('Dialog', actionHandlers, true);
 
+  // 【補足】どのアクションにも当たらなかったキーの受け皿（フォールバック）。`q` で詳細画面を閉じられるようにしている。
   const fallbackHandler = useCallback(
     (key: { sequence?: string }) => {
       if (isDeleteConfirmMode) return false;
@@ -360,13 +389,17 @@ export function SkillDetailView({
   );
 
   // ─── Render ───────────────────────────────────────────────────────────────
-  // ─── 描画 ───────────────────────────────────────────────────────────────
+  // ─── 描画する部分 ───────────────────────────────────────────────────────────────
 
   const sourceLabel =
     skill.source === 'managed'
       ? 'Enterprise'
       : SKILL_SOURCE_LABELS[skill.source];
   const detailTitle = `Skills > ${sourceLabel} > ${skill.name}`;
+
+  // 【補足】画面構成: 上部にスキル情報（説明・場所・プラグイン名・shadowed 情報・同名定義の場所・警告）、
+  // 中央に削除確認中なら DeleteConfirmation、それ以外は操作項目の一覧（action 行の前には区切り線）を表示する。
+  // 編集・削除ができないスキルでは、その理由（plugin / enterprise / built-in）を値の欄に表示する。
 
   return (
     <BaseTabDialog title={detailTitle} isActive={true} extraHints={extraHints}>

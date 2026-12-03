@@ -12,27 +12,38 @@
  * unique, so each session also has a short `ref`, and an address that could
  * mean two sessions is an error rather than a guess: a message delivered to
  * the wrong session cannot be taken back.
+ *
+ * 日本語
+ * 人が入力した宛先を、書き込み先のセッションに変換する（宛先解決）。
+ *
+ * セッションは名前で指定する。名前は人が読み返せるし、ソケットパスと違って再起動後も変わらないから。
+ * 名前は一意ではないので、各セッションには短い `ref` もある。そして 2 つのセッションを指し得る宛先は、
+ * 推測で選ばずにエラーにする。誤ったセッションに配達されたメッセージは取り消せないため。
+ *
+ * 【補足】このファイルの役割: registry.ts のレコード → 宛先候補（PeerDirectoryEntry）への変換、
+ * 到達性の確認、名前/ref による宛先の一意特定、候補名の提案を行う。
+ * endpoint.ts の list() / send() から使われる。宛先の書式例: "my-project-3f"、"my-project-3f [a1b2c3]"、"[a1b2c3]"、"a1b2c3"。
  */
 
 import { probePeerSocketVerdict, type PeerSocketVerdict } from './client.js';
 import { flattenPeerLabel, peerRef } from './label.js';
 import type { SessionRecord } from './registry.js';
 
-/** A live session that advertises an inbox. */
+/** A live session that advertises an inbox. （受信箱を公開している、生きているセッション 1 件） */
 export interface PeerDirectoryEntry {
   sessionId: string;
   name: string;
   ref: string;
   cwd: string;
   pid: number;
-  /** What the session says registered it; absent reads as `tui`. */
+  /** What the session says registered it; absent reads as `tui`. （セッションが自己申告する登録主体の種類。無ければ `tui` とみなす） */
   kind: string;
   ipcPath: string;
   ipcToken?: string;
   startedAt: number;
 }
 
-/** The addressable view of a record, or null when it has no inbox. */
+/** The addressable view of a record, or null when it has no inbox. （レコードを宛先として扱える形にしたもの。受信箱が無ければ null） */
 export function toDirectoryEntry(
   record: SessionRecord,
 ): PeerDirectoryEntry | null {
@@ -65,6 +76,22 @@ export function toDirectoryEntry(
  * for it ambiguous. The collapse also means a copied record shadows the
  * original, so a caller about to present a credential turns it off and
  * treats the pair as the ambiguity it is.
+ *
+ * 日本語
+ * 受信箱が接続（dial）に応答するエントリだけを返す。
+ *
+ * 異なるアドレスごとに 1 回だけ接続を試す。複数セッションを抱えるプロセスは全レコードで同じ受信箱を
+ * 公開しているので、レコードごとに試すと、検索のたびに 1 つのソケットへ同じ数だけ接続を開くことになる。
+ *
+ * その後、`collapseTwins` が false でない限り、(セッション ID, 名前) ごとに最新の 1 件だけを残す。
+ * 2 つ目のターミナルでセッションを再開（resume）すると、同じ ID が別プロセスで動くことになり、
+ * 同一のエントリが 2 つあるとそのセッション宛のあらゆる宛先が曖昧になるから。
+ * ただしこの集約は、コピーされたレコードが本物を隠せることも意味する。そのため資格情報（トークン）を
+ * 提示しようとしている呼び出し側はこれをオフにし、2 件を本来どおりの曖昧さとして扱う。
+ *
+ * 【補足】`probe` 引数は既定で probePeerSocketVerdict（client.ts）。テストで差し替えられるよう引数にしている。
+ * 手順: 1) レコード→エントリ変換 2) ipcPath を重複排除して並行に probe 3) 'alive' のものだけ残す 4) 必要なら集約。
+ * キーの `\0`（NUL 文字）は区切り文字で、名前に含まれ得ない文字を使って衝突を防いでいる。
  */
 export async function reachableEntries(
   records: readonly SessionRecord[],
@@ -96,6 +123,7 @@ export async function reachableEntries(
   return [...newest.values()];
 }
 
+// 【補足】宛先解決の結果: 一意に決まった（one）/ 該当なし（none）/ 曖昧（ambiguous）の判別共用体。
 export type PeerResolution =
   | { kind: 'one'; peer: PeerDirectoryEntry }
   | { kind: 'none' }
@@ -108,6 +136,15 @@ export type PeerResolution =
  * candidate literal name, a bare word is also a candidate ref — and the
  * matches are merged rather than ranked. Ranking would quietly pick one
  * session when two have a claim.
+ *
+ * 日本語
+ * `name`、`name [ref]`、`[ref]`、ref 単体のいずれかに一致させる。
+ *
+ * どの文字列も、読み取れるあらゆる解釈で読む — `name [ref]` はそれ自体が名前である可能性もあり、
+ * 単語 1 つは ref である可能性もある — そして一致結果は順位付けせずに統合する。
+ * 順位付けすると、2 つのセッションが該当するときに黙って片方を選んでしまうから。
+ * 【補足】例: 名前が文字通り "foo [abc1]" のセッションと、名前 foo・ref abc1 のセッションが両方あれば ambiguous。
+ * ref は 4〜12 桁の 16 進で、前方一致ではなく完全一致（peerRef() は 6 桁を返す）。
  */
 export function resolvePeerTarget(
   peers: readonly PeerDirectoryEntry[],
@@ -144,6 +181,11 @@ export function resolvePeerTarget(
  * The shortest address that resolves back to exactly this peer, or
  * undefined when adversarial names leave none. No address is better than
  * one that routes somewhere else.
+ *
+ * 日本語
+ * このピアにちょうど解決される最短の宛先。悪意ある名前のせいでそれが存在しなければ undefined。
+ * 別の場所に届く宛先を示すくらいなら、宛先なしの方がましだから。
+ * 【補足】候補を短い順（名前 → 名前 [ref] → [ref]）に試し、resolvePeerTarget() で自分自身に戻るものを選ぶ。
  */
 export function advertisablePeerAddress(
   peer: PeerDirectoryEntry,
@@ -161,6 +203,12 @@ export function advertisablePeerAddress(
  * Up to `limit` names containing what was typed, prefix matches first. No
  * edit distance: a confident suggestion of the wrong session is worse than
  * none.
+ *
+ * 日本語
+ * 入力文字列を含む名前を最大 `limit` 件返す（前方一致を優先）。編集距離（あいまい検索）は使わない。
+ * 間違ったセッションを自信ありげに提案するくらいなら、提案しない方がよいから。
+ * 【補足】宛先が見つからなかったときのエラーメッセージ（「もしかして: ...」）用。
+ * 同名が複数あれば `name [ref]` の形で返す。
  */
 export function suggestPeerNames(
   peers: readonly PeerDirectoryEntry[],

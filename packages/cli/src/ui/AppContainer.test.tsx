@@ -57,9 +57,18 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
     // Control the durable scheduled_tasks.json read so the cron startup
     // tests can pin the startup notice's only real source (and its catch
     // fallback) instead of hitting a nonexistent hashed path.
+    //
+    // 日本語
+    // スケジュール済みタスクの永続ファイル scheduled_tasks.json の読み込みをテストから制御する。
+    // これにより cron 起動時のテストは、起動通知の唯一の実データ源（とその catch 時のフォールバック）を
+    // 固定でき、存在しないハッシュ付きパスを読みに行かずに済む。
     readCronTasks: readCronTasksMock,
     // Control the resume-time worktree restore so tests can pin how the
     // container surfaces its outcomes without a real sidecar on disk.
+    //
+    // 日本語
+    // セッション再開（resume）時のワークツリー（git worktree）復元処理をテストから制御する。
+    // 実際のサイドカーファイルをディスクに置かずに、コンテナがその結果をどう表示するかを固定できる。
     restoreWorktreeContext: restoreWorktreeContextMock,
     generatePromptSuggestion: generatePromptSuggestionMock,
     startSpeculation: startSpeculationMock,
@@ -181,6 +190,19 @@ import type { RestoreOption } from './components/RewindSelector.js';
 import { Box, measureElement } from 'ink';
 import type { Content } from '@google/genai';
 
+// 【補足】このファイルの役割: CLI の対話 UI（TUI）の最上位コンテナ AppContainer.tsx の統合テスト。
+// AppContainer は useLlmStream（LLM とのストリーミング通信）、useMessageQueue（入力キュー）、
+// useKeypress（キー入力）など数十のフックを束ね、その結果を UIStateContext / UIActionsContext として
+// 子コンポーネント（App.tsx）に配る。このテストでは:
+//   1. ファイル先頭の vi.hoisted() / vi.mock() でフックや core のモジュールをモックに差し替える
+//      （vi.mock は import より先に実行されるよう巻き上げられる。Java の Mockito とは違い、
+//      モジュール単位でまるごと差し替える仕組み）。
+//   2. App を TestContextConsumer に差し替え、AppContainer が子に渡したコンテキスト値を捕まえる。
+//   3. 各テストでフックの戻り値を mockReturnValue で調整し、render() 後の capturedUIState /
+//      capturedUIActions やモック呼び出しを検証する。
+// 主な検証対象: キャンセル（ESC/Ctrl+C）時のプロンプト復元、キュー送信の drain、端末タイトル、
+// 端末の高さ計算、キーボードショートカット、モデル変更時の再描画、巻き戻し（rewind）、
+// 他セッションからのピアメッセージなど。本体は packages/cli/src/ui/AppContainer.tsx。
 // Mock useStdout to capture terminal title writes
 //
 // 日本語
@@ -197,12 +219,27 @@ vi.mock('ink', async (importOriginal) => {
     // catches it, tears down the AppContainer tree, and renders an error
     // panel in its place, so NO post-mount state update is ever observed
     // (#10430).
+    //
+    // 日本語
+    // undefined ではなく必ず計測結果を返すこと。AppContainer のフッター再計測用レイアウトエフェクト
+    // （useLayoutEffect）は戻り値の `.height` を参照するため、undefined を返すとコミット中に例外が出る。
+    // ink のエラー処理がそれを捕まえて AppContainer のツリーを破棄し、代わりにエラーパネルを描画するので、
+    // マウント後の状態更新が一切観測できなくなる（#10430）。
     measureElement: vi.fn(() => ({ width: 80, height: 5 })),
   };
 });
 
 // Helper component will read the context values provided by AppContainer
 // so we can assert against them in our tests.
+//
+// 日本語
+// このヘルパーコンポーネントは AppContainer が提供するコンテキストの値を読み取り、
+// テストでその値をアサートできるようにする。
+// 【補足】下の vi.mock('./App.js') で本物の App を TestContextConsumer に差し替えている。
+// そのため AppContainer をレンダーすると、子として TestContextConsumer が描画され、
+// UIState / UIActions などのコンテキスト値がモジュール変数 capturedXxx に書き出される。
+// テストはこの変数を見て「AppContainer が子に何を渡したか」を検証する（Java でいう、
+// 依存先をスタブに差し替えて引数をキャプチャする ArgumentCaptor に近い使い方）。
 let capturedUIState: UIState;
 let capturedUIActions: UIActions;
 let capturedRenderMode: RenderMode;
@@ -219,6 +256,14 @@ function TestContextConsumer() {
 // does. The `logger,` wiring at the call site is the only thing that makes the log
 // purge live, and every use inside the hook is `logger?.` — so dropping it is silent
 // in all three suites unless something observes the call site itself.
+//
+// 日本語
+// AppContainer が `useDeleteCommand` に渡す引数を、フックの動作は変えずに記録する。
+// ログ削除（log purge）を実際に有効にしているのは呼び出し側の `logger,` の受け渡しだけで、
+// フック内部ではすべて `logger?.`（オプショナルチェーン）で使われている。そのため渡し忘れても
+// エラーにならず、呼び出し側そのものを観測しない限り 3 つのテストスイートのどれも気付けない。
+// 【補足】vi.hoisted() は vi.mock() より先に評価される値を作るための仕組み。vi.mock() は
+// ファイル先頭へ巻き上げ（hoist）られるため、通常の const をモック工場関数から参照できない。
 const { deleteCommandOptions } = vi.hoisted(() => ({
   deleteCommandOptions: [] as Array<Record<string, unknown> | undefined>,
 }));
@@ -247,10 +292,21 @@ vi.mock('./App.js', () => ({
  * queued-submission drain — only see the flip on the re-render that
  * follows, so tests that render `AppContainer` must wait for it before
  * asserting on post-init behaviour (#10430).
+ *
+ * 日本語
+ * AppContainer の設定初期化エフェクトは非同期（async）で、`config.initialize()` と
+ * `waitForGoalRuntime(config)` を await してから `isConfigInitialized` を true にする。
+ * このフラグを条件とするエフェクト（特に、キューに積まれた送信の取り出し＝drain）は、
+ * その次の再レンダーで初めてフラグの変化を見る。したがって `AppContainer` をレンダーする
+ * テストは、初期化後の振る舞いをアサートする前にこの切り替わりを待つ必要がある（#10430）。
  */
 async function flushConfigInitialization() {
   // Real config I/O (session writer, goal runtime) backs this flip; give
   // it a generous bound instead of vi.waitFor's 1s default.
+  //
+  // 日本語
+  // このフラグの切り替えの裏では実際の設定 I/O（セッション書き込み、Goal ランタイム）が動くので、
+  // vi.waitFor の既定値 1 秒ではなく余裕のあるタイムアウトを与える。
   await vi.waitFor(
     () => {
       expect(capturedUIState?.isConfigInitialized).toBe(true);
@@ -261,6 +317,10 @@ async function flushConfigInitialization() {
 
 // AppContainer reads the peer inbox through this hook; a holder keeps the
 // value swappable without wrapping every render in a provider.
+//
+// 日本語
+// AppContainer はこのフックを通してピア（他セッション）の受信箱（inbox）を読む。
+// 入れ物（holder）オブジェクトを使うと、毎回のレンダーを Provider で包まなくても値を差し替えられる。
 const peerMessagingHolder = vi.hoisted(() => ({
   current: null as unknown,
   failure: null as unknown,
@@ -326,6 +386,7 @@ vi.mock('./hooks/useLogger.js');
 vi.mock('../services/prompt-stash.js');
 
 // Mock external utilities
+// 外部ユーティリティをモックにする
 vi.mock('../utils/events.js');
 vi.mock('./handleAutoUpdate.js');
 vi.mock('../utils/cleanup.js');
@@ -369,6 +430,8 @@ import { ShellExecutionService } from '@qwen-code/qwen-code-core';
 import { clearCiEnv } from '../test-utils/ci-env.js';
 import { restorePromptStash } from '../services/prompt-stash.js';
 
+// 【補足】AppContainer 全体のテストスイート。下の beforeEach で全フックのモックに既定の戻り値を
+// 設定し、各 describe / it が必要な部分だけ上書きして AppContainer をレンダーする。
 describe('AppContainer State Management', () => {
   it('hands the delete command the session logger, so the log purge is live', async () => {
     deleteCommandOptions.length = 0;
@@ -394,6 +457,11 @@ describe('AppContainer State Management', () => {
   // One test below runs the real config.initialize(), which warms the tool
   // registry; under heavy parallel CI load that can exceed the default
   // timeout without any real hang.
+  //
+  // 日本語
+  // 下のテストの 1 つは本物の config.initialize() を実行し、ツール登録簿（tool registry）を
+  // 事前準備（warm）する。並列実行で負荷の高い CI では、実際にハングしていなくても
+  // 既定のタイムアウトを超えることがある。
   vi.setConfig({ testTimeout: 30000, hookTimeout: 30000 });
 
   // That same initialize() creates a real ExtensionStore under the resolved
@@ -408,6 +476,18 @@ describe('AppContainer State Management', () => {
   // to a per-file directory that it deletes at afterAll, and QWEN_HOME
   // outranks HOME for the store root, so the in-flight chain would target
   // exactly the tree the suite pin deletes.
+  //
+  // 日本語
+  // 同じ initialize() は、解決された QWEN_HOME（未設定なら ~/.qwen）配下に本物の ExtensionStore を作る。
+  // 一部の実行環境（review-address 検証ゲートのクリーンな子プロセスなど）は、テストプロセスが
+  // 書き込めない HOME を引き継いでいる。通常の CI は HOME を上書き済みなので、このスイートでは
+  // HOME と QWEN_HOME の両方を一時ディレクトリに向け、そのディレクトリは削除せず残す。
+  // 理由: マウント時エフェクトの initialize() は await されないため、afterAll の時点でもストア処理が
+  // 進行中のことがあり、そこでツリーを消すと ENOENT で失敗し、未処理の Promise 拒否
+  // （unhandled rejection）としてテスト実行全体を失敗させるから。
+  // QWEN_HOME はここで明示的に固定しなければならない。そうしないと test-setup.ts がファイルごとの
+  // ディレクトリに固定し、afterAll でそれを削除する。ストアのルート決定では QWEN_HOME が HOME より
+  // 優先されるので、進行中の処理がまさにその削除対象ツリーを狙ってしまう。
   const savedHome = process.env['HOME'];
   const savedQwenHome = process.env['QWEN_HOME'];
   const suiteHome = mkdtempSync(join(tmpdir(), 'qwen-appcontainer-home-'));
@@ -433,6 +513,12 @@ describe('AppContainer State Management', () => {
     // test-setup.ts deletes its per-file pin there. If this redirect is
     // lost, that work fails ENOENT as an unhandled rejection and fails the
     // whole run — so pin the redirect itself down deterministically.
+    //
+    // 日本語
+    // マウント時エフェクトの initialize() は、解決された QWEN_HOME に対して本物のストア処理を行い、
+    // それは afterAll の時点でも進行中のことがある。test-setup.ts はそこでファイルごとの固定先を削除する。
+    // このリダイレクトが失われると、その処理が ENOENT による未処理の拒否で失敗し、実行全体が落ちる。
+    // だからリダイレクト自体を決定的に（確実に）テストで固定しておく。
     expect(process.env['QWEN_HOME']).toBe(suiteHome);
   });
 
@@ -480,6 +566,14 @@ describe('AppContainer State Management', () => {
   // (handleGlobalKeypress) from the useKeypress mock. The handler stringifies
   // to include TOGGLE_THINKING_EXPANDED, so that token is the stable
   // discovery idiom. Used by the Ctrl+O and Cancel Handler describe blocks.
+  //
+  // 日本語
+  // useKeypress のモックから AppContainer のグローバルなキー入力ハンドラー（handleGlobalKeypress）を
+  // 取り出す共有ヘルパー。このハンドラーは文字列化（toString）すると TOGGLE_THINKING_EXPANDED を
+  // 含むので、その文字列を目印にすれば安定して見つけられる。Ctrl+O と Cancel Handler の
+  // describe ブロックで使う。
+  // 【補足】useKeypress は複数回呼ばれ（テキストバッファ、ダイアログ等）、それぞれ別のハンドラーを
+  // 登録する。mock.calls を新しい順にたどり、関数のソースコード文字列で目的のハンドラーを特定している。
   const getGlobalKeypress = (): ((key: Key) => void) | undefined =>
     mockedUseKeypress.mock.calls
       .map((call) => call[0])
@@ -490,6 +584,9 @@ describe('AppContainer State Management', () => {
           handler.toString().includes('TOGGLE_THINKING_EXPANDED'),
       );
 
+  // 【補足】各テストの前に毎回実行される共通準備。vi.clearAllMocks() で前のテストの呼び出し記録を消し、
+  // CI 用の環境変数を除去し、すべてのモックフックに「何もしないアイドル状態」の既定値を与える。
+  // これがないと、あるテストで設定した戻り値やモック呼び出しが次のテストに漏れて結果が不安定になる。
   beforeEach(() => {
     vi.clearAllMocks();
     mockIsCommandCancellationBlocked.mockReturnValue(false);
@@ -632,6 +729,13 @@ describe('AppContainer State Management', () => {
     // undefined inputs, so no rendered test could ever exercise it. The
     // idle defaults (count 0, pop -> null) keep the drain quiescent for
     // tests that don't queue anything (#10430).
+    //
+    // 日本語
+    // UseMessageQueueReturn の完全な形を返す。AppContainer はこれらをすべて分割代入で受け取り、
+    // drain 用のフィールドをそのまま useQueuedSubmissionDrain に渡す。モックにそれらが欠けていると
+    // drain に undefined が渡り、レンダーするテストでは決して drain を動かせなくなる。
+    // アイドル時の既定値（件数 0、pop は null を返す）にしておけば、何もキューに積まないテストでは
+    // drain が静止したままになる（#10430）。
     mockedUseMessageQueue.mockReturnValue({
       removeGoalTurns: vi.fn().mockReturnValue([]),
       messageQueue: [],
@@ -675,12 +779,17 @@ describe('AppContainer State Management', () => {
       text: '',
       setText: vi.fn(),
       // Add other properties if AppContainer uses them
+      // AppContainer が使うなら他のプロパティもここに追加する
     });
     mockedUseLogger.mockReturnValue({
       getPreviousUserMessages: vi.fn().mockResolvedValue([]),
       removeLastUserMessage: vi.fn().mockResolvedValue(false),
       // `/delete` calls this through useDeleteCommand; without it a test that
       // drives a successful delete reports "Failed to delete session." instead.
+      //
+      // 日本語
+      // `/delete` は useDeleteCommand 経由でこれを呼ぶ。これがないと、削除成功を想定するテストが
+      // 代わりに "Failed to delete session." を報告してしまう。
       removeSessionsMessages: vi.fn().mockResolvedValue(false),
     });
     mockedRestorePromptStash.mockReturnValue(false);
@@ -693,10 +802,15 @@ describe('AppContainer State Management', () => {
     mockedUseTerminalSize.mockReturnValue({ columns: 80, rows: 24 });
 
     // Mock Config
+    // Config をモックにする
     mockConfig = makeFakeConfig();
     // Most AppContainer tests do not exercise cron startup. Keep the new
     // durable-task file read out of their lifecycle and opt in explicitly in
     // the scheduled-task tests below.
+    //
+    // 日本語
+    // ほとんどの AppContainer テストは cron 起動を扱わない。新しく追加された永続タスクファイルの
+    // 読み込みは通常のライフサイクルから外しておき、下のスケジュール済みタスクのテストでだけ明示的に有効にする。
     vi.spyOn(mockConfig, 'isCronEnabled').mockReturnValue(false);
     readCronTasksMock.mockReset();
     readCronTasksMock.mockResolvedValue([]);
@@ -717,10 +831,11 @@ describe('AppContainer State Management', () => {
     vi.spyOn(mockConfig, 'getTargetDir').mockReturnValue('/test/workspace');
 
     // Mock LlmClient to prevent unhandled errors from AgentTool.refreshSubagents
+    // AgentTool.refreshSubagents から未処理エラーが出ないよう LlmClient をモックにする
     const mockLlmClient: Partial<LlmClient> = {
       initialize: vi.fn().mockResolvedValue(undefined),
       setTools: vi.fn().mockResolvedValue(undefined),
-      isInitialized: vi.fn().mockReturnValue(false), // Return false to prevent setTools from being called
+      isInitialized: vi.fn().mockReturnValue(false), // Return false to prevent setTools from being called （false を返して setTools が呼ばれないようにする）
     };
     vi.spyOn(mockConfig, 'getLlmClient').mockReturnValue(
       mockLlmClient as LlmClient,
@@ -730,6 +845,12 @@ describe('AppContainer State Management', () => {
     // getAvailableModelGrades must be present: the mount effect runs the real
     // config.initialize() in an un-awaited IIFE, which constructs AgentTool
     // against this mock, and refreshSubagents reads the grades there.
+    //
+    // 日本語
+    // AgentTool の初期化中にエラーが出ないよう SubagentManager をモックにする。
+    // getAvailableModelGrades は必須: マウント時エフェクトは await しない即時実行関数（IIFE）で本物の
+    // config.initialize() を実行し、その中でこのモックを使って AgentTool が構築され、
+    // refreshSubagents がそこでモデルのグレード一覧を読むため。
     const mockSubagentManager: Partial<SubagentManager> = {
       listSubagents: vi.fn().mockResolvedValue([]),
       getAvailableModelGrades: vi.fn().mockReturnValue(new Map()),
@@ -742,6 +863,7 @@ describe('AppContainer State Management', () => {
     );
 
     // Mock LoadedSettings
+    // LoadedSettings（読み込み済み設定）をモックにする
     mockSettings = {
       merged: {
         hideTips: false,
@@ -756,6 +878,7 @@ describe('AppContainer State Management', () => {
     } as unknown as LoadedSettings;
 
     // Mock InitializationResult
+    // InitializationResult（初期化結果）をモックにする
     mockInitResult = {
       themeError: null,
       authError: null,
@@ -811,6 +934,13 @@ describe('AppContainer State Management', () => {
     // AgentTool reads rejects refreshSubagents there and surfaces as an
     // unhandled rejection that fails the whole run, so pin the surface here,
     // where a missing method fails this test instead of leaking.
+    //
+    // 日本語
+    // AppContainer のマウント時エフェクトは config.initialize() を await しない IIFE で実行する。
+    // 本物の initialize はツール登録簿を事前準備し、その際このモックを使って AgentTool を構築する。
+    // AgentTool が読むメソッドが SubagentManager モックに欠けていると、そこで refreshSubagents が
+    // 拒否（reject）され、未処理の拒否として実行全体を失敗させる。そこでモックの公開メソッド群を
+    // ここで固定し、メソッド不足ならリークせずにこのテスト自身が失敗するようにする。
     await mockConfig.initialize();
     try {
       const agentTool = mockConfig
@@ -980,6 +1110,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Prompts typed during a turn wait for it to end while hooks hear them.
+      // ターン実行中に入力されたプロンプトは、ターン終了まで待たされる。その間フックはそれを受け取る。
       const drain = (
         mockedUseLlmStream.mock.lastCall![19] as {
           current: (includeDeferred?: boolean) => string[];
@@ -1004,6 +1135,7 @@ describe('AppContainer State Management', () => {
       );
       expect(setText).toHaveBeenLastCalledWith(`look ${placeholder}`);
       // What the person typed since stays, after the prompt handed back.
+      // その後に入力した内容は、プロンプトが返却された後も残る。
       buffer.text = 'next prompt';
       act(() => returnPrompt('key AKIA'));
       expect(setText).toHaveBeenLastCalledWith('key AKIA\nnext prompt');
@@ -1195,6 +1327,8 @@ describe('AppContainer State Management', () => {
     );
   });
 
+  // 【補足】投機実行（speculation: ユーザーの次の入力を予測して先にツールを走らせる機能）の結果を
+  // 画面表示用のツール呼び出しオブジェクトに変換する getSpeculativeToolResult の検証。
   describe('speculative tool results', () => {
     it('renders error envelopes as failed tools', () => {
       expect(
@@ -1219,6 +1353,11 @@ describe('AppContainer State Management', () => {
       // setting half-applies: an accepted speculation falls back to the
       // compact summary while live and resumed turns of the same shape show
       // their arguments.
+      //
+      // 日本語
+      // IndividualToolCallDisplay を組み立てる 4 つ目の箇所。args がないと設定が中途半端にしか効かず、
+      // 受理された投機（speculation）結果だけが簡潔な要約表示に戻り、同じ形のライブのターンや
+      // 再開したターンでは引数が表示される、という不整合になる。
       const args = { file_path: 'src/a.ts', old_string: 'x', new_string: 'y' };
       const tools = buildSpeculativeToolDisplays(
         [{ functionCall: { name: 'replace', args } }],
@@ -1237,6 +1376,7 @@ describe('AppContainer State Management', () => {
         [],
       );
       // formatInlineToolArgs skips empty objects, so this renders no args row.
+      // formatInlineToolArgs は空オブジェクトを表示しないので、この場合は引数の行を描画しない。
       expect(tools[0]!.args).toEqual({});
       expect(tools[0]!.description).toBe('ls');
     });
@@ -1440,6 +1580,8 @@ describe('AppContainer State Management', () => {
     });
   };
 
+  // 【補足】git ワークツリー（worktree）セッション中の配線の検証。サンドボックス内での直接削除の拒否や、
+  // ブランチ名をワークツリーのパスから取得することを確認する。
   describe('worktree branch wiring', () => {
     it('rejects direct worktree removal in tool sandbox', async () => {
       vi.spyOn(mockConfig, 'getShellExecutionSandbox').mockReturnValue({
@@ -1500,6 +1642,8 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】基本的な描画と起動時の処理の検証: 終了前のファイル監視の後片付け、起動時の警告表示、
+  // 信頼されていないフォルダーの警告、スケジュール済みタスク（cron）の起動通知など。
   describe('Basic Rendering', () => {
     it.each([false, true])(
       'prepares watchers before quitting when cancellation throws: %s',
@@ -1700,6 +1844,11 @@ describe('AppContainer State Management', () => {
       // pending === false here means "no approvable object" (the untrusted
       // workspace contributes no settings), not "approved": the warning is
       // the only signal that project hooks are absent, so it must survive.
+      //
+      // 日本語
+      // ここでの pending === false は「承認済み」ではなく「承認すべき対象がない」（信頼されていない
+      // ワークスペースは設定を提供しない）という意味。プロジェクトのフックが無効であることを示すのは
+      // この警告だけなので、警告は残らなければならない。
       const addItem = vi.fn();
       mockedUseHistory.mockReturnValue({
         history: [],
@@ -1830,6 +1979,10 @@ describe('AppContainer State Management', () => {
       // Scheduler size stays 0: the banner must come from the durable
       // scheduled_tasks.json read alone (the scheduler is not loaded yet
       // at startup).
+      //
+      // 日本語
+      // スケジューラーのサイズは 0 のまま: バナーは永続ファイル scheduled_tasks.json の読み込みだけから
+      // 出なければならない（起動時点ではまだスケジューラーは読み込まれていない）。
       vi.spyOn(mockConfig, 'getCronScheduler').mockReturnValue({
         size: 0,
       } as ReturnType<Config['getCronScheduler']>);
@@ -1844,6 +1997,10 @@ describe('AppContainer State Management', () => {
       // Seed a mix of active and inactive durable tasks so the notice
       // count pins the call site's countActiveScheduledTasks filter:
       // announcing raw durableTasks.length (4) would fail this test.
+      //
+      // 日本語
+      // 有効・無効の永続タスクを混在させておき、通知に出る件数で呼び出し側の countActiveScheduledTasks
+      // による絞り込みを固定する。生の durableTasks.length（4）を表示する実装ならこのテストは失敗する。
       readCronTasksMock.mockResolvedValue([
         durableTask,
         { ...durableTask, id: 'second-task' },
@@ -1873,6 +2030,11 @@ describe('AppContainer State Management', () => {
       // project root (getCronFilePath(projectRoot) in cronTasksFile.ts),
       // and getTargetDir() differs from getProjectRoot() in this suite,
       // so a call-site switch to getTargetDir() must fail this test.
+      //
+      // 日本語
+      // 読み込みパスを固定する: 永続ファイルはプロジェクトルートのハッシュをキーにしている
+      // （cronTasksFile.ts の getCronFilePath(projectRoot)）。このスイートでは getTargetDir() と
+      // getProjectRoot() が異なる値を返すので、呼び出し側が getTargetDir() に変わればこのテストは失敗する。
       expect(readCronTasksMock).toHaveBeenCalledWith(
         mockConfig.getProjectRoot(),
       );
@@ -1913,6 +2075,11 @@ describe('AppContainer State Management', () => {
       // Seed a durable task so removing the isCronEnabled gate would
       // announce it: the mocked read resolves immediately, so the startup
       // IIFE completes and its addItem lands before the absence assertion.
+      //
+      // 日本語
+      // 永続タスクを 1 件用意しておき、isCronEnabled による条件分岐を消すとそれが通知されるようにする。
+      // モックの読み込みは即座に解決するので、起動用 IIFE は完了し、その addItem は「表示されないこと」の
+      // アサーションより前に実行される。
       readCronTasksMock.mockResolvedValue([
         {
           id: 'startup-task',
@@ -1928,6 +2095,11 @@ describe('AppContainer State Management', () => {
       // after the cron block; waiting for it proves startup passed the
       // gated section (and the banner addItem would already have run)
       // before we assert the notice stayed absent.
+      //
+      // 日本語
+      // consumePendingStartupWorktreeNotice は cron ブロックの直後に同期的に呼ばれる。これを待てば、
+      // 起動処理が条件付きの区間を通過した（そしてバナーの addItem がもし呼ばれるならすでに実行済み）
+      // ことが保証されるので、その後で通知が出ていないことをアサートする。
       const startupNoticeSpy = vi
         .spyOn(mockConfig, 'consumePendingStartupWorktreeNotice')
         .mockReturnValue(null);
@@ -1974,6 +2146,11 @@ describe('AppContainer State Management', () => {
       // Startup must reach past the failed read
       // (consumePendingStartupWorktreeNotice is invoked synchronously right
       // after the cron block) without announcing anything.
+      //
+      // 日本語
+      // 起動処理は読み込みの失敗を越えて先に進まなければならない
+      // （consumePendingStartupWorktreeNotice は cron ブロックの直後に同期的に呼ばれる）。
+      // しかも何も通知してはいけない。
       const startupNoticeSpy = vi
         .spyOn(mockConfig, 'consumePendingStartupWorktreeNotice')
         .mockReturnValue(null);
@@ -2022,6 +2199,7 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】初期化結果（InitializationResult）から UI 状態が正しく初期化されるかの検証。
   describe('State Initialization', () => {
     it('initializes with theme error from initialization result', () => {
       const initResultWithError = {
@@ -2066,6 +2244,11 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】AppContainer が子に提供するコンテキストと、その中身の配線の検証（このファイルで最大の describe）。
+  // 画面再描画（refreshStatic / VP モード）、入力の有効化タイミング、キュー送信の drain と Goal、
+  // ピアメッセージ、Ctrl+Q による延期送信、シェルモード、入力の出自情報（provenance）、Vim 連携などを扱う。
+  // 【補足】VP（仮想ビューポート）モードは、端末全体を自前で描き直す描画方式。Static モードは Ink の
+  // <Static> で過去の出力を追記していく方式。
   describe('Context Providers', () => {
     const renderRespondingInput = (
       slashCommands: Array<{
@@ -2217,6 +2400,12 @@ describe('AppContainer State Management', () => {
       // trigger a physical clear-and-replay in VP: replaying the pre-change
       // frame would flash stale content. Their refresh comes from the state
       // change that triggered them; only the wake path repaints physically.
+      //
+      // 日本語
+      // 通常の呼び出し元（/clear、モデル変更、Ctrl+O など）は、VP（仮想ビューポート）モードで物理的な
+      // 画面クリア＆再描画（clear-and-replay）を引き起こしてはならない。変更前のフレームを再描画すると
+      // 古い内容が一瞬表示されてしまうため。これらの再描画は、呼び出しのきっかけとなった状態変化から
+      // 自然に起こる。物理的に描き直すのはウェイク（スリープ復帰）経路だけ。
       expect(mockStdout.write).not.toHaveBeenCalledWith(
         ansiEscapes.clearViewport,
       );
@@ -2230,6 +2419,14 @@ describe('AppContainer State Management', () => {
     // unit-covered by buildWakeRepaint tests. This test locks the AppContainer
     // call site: the callback handed to the hook must be the wake repaint
     // (repaintViewport + remount), not refreshStatic or a mis-wired memo.
+    //
+    // 日本語
+    // ウェイク／SIGCONT のきっかけ自体は use-wake-repaint.test.ts で検証済み（SIGCONT や
+    // ハートビート間隔の空き → 再描画コールバック）。VP／Static の選択は buildWakeRepaint の
+    // 単体テストで検証済み。このテストは AppContainer の呼び出し箇所を固定する: フックに渡す
+    // コールバックは refreshStatic や誤配線のメモ化関数ではなく、ウェイク用の再描画
+    // （repaintViewport + remount）でなければならない。
+    // 【補足】SIGCONT は一時停止（Ctrl+Z 等）したプロセスが再開したときに届くシグナル。
     it('wires the wake repaint (not refreshStatic) into useWakeRepaint', async () => {
       useWakeRepaintMock.mockClear();
       buildWakeRepaintSpy.mockClear();
@@ -2258,11 +2455,17 @@ describe('AppContainer State Management', () => {
       );
 
       // Let ink-testing-library's scheduled initial render flush.
+      // ink-testing-library が予約した初回レンダーを実行させる。
       await Promise.resolve();
       // The call site must build the wake callback via buildWakeRepaint with
       // the repaint prop AND the static remount bump in its deps; inline
       // repaint-only wrappers (the shape that drops the agent-tab <Static>
       // re-emit) fail these.
+      //
+      // 日本語
+      // 呼び出し側は、repaint プロパティと Static の再マウント用カウンターの両方を依存に含めて
+      // buildWakeRepaint でウェイク用コールバックを作らなければならない。インラインで repaint だけを
+      // 呼ぶラッパー（エージェントタブの <Static> 再出力が抜け落ちる形）ではこれらが失敗する。
       const deps = buildWakeRepaintSpy.mock.calls.at(-1)?.[0];
       expect(deps?.['isVP']).toBe(true);
       expect(deps?.['repaintViewport']).toBe(repaintSpy);
@@ -2303,6 +2506,13 @@ describe('AppContainer State Management', () => {
       // call site passes that particular boolean — any other in-scope boolean
       // type-checks and reopens the `Chat not initialized` race with the suite
       // still green.
+      //
+      // 日本語
+      // この受け渡しの 1 段そのものを固定する: AppContainer は自身の isConfigInitialized を
+      // isInputActive に渡す。判定関数には単体テストがあり、Composer は isInputActive:false を検証済みだが、
+      // この呼び出し箇所がまさにその boolean を渡していることは誰も確認していなかった。
+      // スコープ内の別の boolean を渡しても型チェックは通り、テストが緑のまま
+      // `Chat not initialized` の競合状態（race）が再発してしまう。
       const defaultSettings = {
         merged: {
           hideTips: false,
@@ -2325,6 +2535,7 @@ describe('AppContainer State Management', () => {
       );
 
       // First synchronous render: initialization has not flipped yet.
+      // 最初の同期レンダー: 初期化フラグはまだ切り替わっていない。
       expect(capturedUIState.isConfigInitialized).toBe(false);
       expect(capturedUIState.isInputActive).toBe(false);
 
@@ -2496,6 +2707,12 @@ describe('AppContainer State Management', () => {
     // The old settle → refreshStatic path caused a scroll storm; the dynamic
     // region now re-renders via useTerminalSize alone. This test pins that
     // no synchronous clear fires during a width change.
+    //
+    // 日本語
+    // リサイズでは clearTerminal も履歴の再マウントも起こさなくなった（#8004）。
+    // 以前の「落ち着くのを待つ → refreshStatic」経路はスクロールの嵐を起こしていた。動的領域は
+    // 今は useTerminalSize だけで再レンダーされる。このテストは、幅の変化時に同期的なクリアが
+    // 起きないことを固定する。
     it('does not clear the terminal synchronously on width change', () => {
       vi.spyOn(mockConfig, 'initialize').mockResolvedValue(undefined);
       mockedUseTerminalSize.mockReturnValue({ columns: 80, rows: 24 });
@@ -2531,11 +2748,21 @@ describe('AppContainer State Management', () => {
       // undefined, the controlsHeight layout effect throws on .height, and
       // ink's ErrorBoundary silently unmounts the tree — making every
       // post-mount assertion vacuous.
+      //
+      // 日本語
+      // measureElement は実際の計測結果を返す必要がある。素の vi.fn() は undefined を返し、
+      // controlsHeight のレイアウトエフェクトが .height で例外を投げ、ink の ErrorBoundary が
+      // ツリーを黙ってアンマウントしてしまう。そうなるとマウント後のアサーションはすべて無意味になる。
       (measureElement as Mock).mockReturnValue({ width: 80, height: 2 });
 
       // Deliver width changes to the SAME mounted instance. rerender() from
       // ink-testing-library remounts the tree (ErrorBoundary issue above),
       // re-seeding useRef(terminalWidth) so a settle debounce never fires.
+      //
+      // 日本語
+      // 幅の変化は「同じ」マウント済みインスタンスに届ける。ink-testing-library の rerender() は
+      // ツリーを再マウントする（上記の ErrorBoundary の問題）ため、useRef(terminalWidth) が初期化し直され、
+      // 落ち着き待ちのデバウンス（debounce）が一度も発火しなくなる。
       let columns = 80;
       const resizeListeners = new Set<() => void>();
       mockedUseTerminalSize.mockImplementation(() => {
@@ -2559,6 +2786,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Liveness control: fails if the ErrorBoundary unmounted the tree.
+      // 生存確認: ErrorBoundary がツリーをアンマウントしていたら失敗する。
       expect(resizeListeners.size).toBeGreaterThan(0);
       const remountKeyBefore = capturedUIState.historyRemountKey;
       mockStdout.write.mockClear();
@@ -2569,6 +2797,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Advance well past the old RESIZE_REPAINT_SETTLE_MS (200ms) debounce.
+      // 旧 RESIZE_REPAINT_SETTLE_MS（200ms）のデバウンスを十分に超えるまで時間を進める。
       act(() => {
         vi.advanceTimersByTime(500);
       });
@@ -2582,6 +2811,10 @@ describe('AppContainer State Management', () => {
       // mockReset() restores the shared default (a real measurement);
       // leaving an `undefined` override here would re-break every render
       // test that runs after this one (#10430).
+      //
+      // 日本語
+      // mockReset() で共有の既定値（実際の計測結果）に戻す。ここで `undefined` の上書きを残すと、
+      // この後に実行されるレンダー系テストがすべて再び壊れる（#10430）。
       (measureElement as Mock).mockReset();
     });
 
@@ -2637,6 +2870,9 @@ describe('AppContainer State Management', () => {
 
       // remount-only behavior holds in VP mode, where refreshStatic must
       // not clear the terminal.
+      //
+      // 日本語
+      // VP モードでも「再マウントのみ」の挙動が保たれること。VP モードでは refreshStatic は端末をクリアしてはならない。
       const vpSettings = {
         merged: {
           hideTips: false,
@@ -2834,6 +3070,10 @@ describe('AppContainer State Management', () => {
       const popNextSubmission = vi.fn((mode = 'normal') => {
         // 'priority' (active Goal) holds the plain user batch; 'normal'
         // (paused) drains it.
+        //
+        // 日本語
+        // 'priority'（Goal が有効）ではユーザーの通常バッチを保留し、
+        // 'normal'（一時停止中）ではそれを取り出す。
         if (mode !== 'normal' || userPopped) return null;
         userPopped = true;
         return {
@@ -2864,6 +3104,10 @@ describe('AppContainer State Management', () => {
 
       // While the Goal is active the drain selects 'priority' and the plain
       // user batch stays held (criterion #2).
+      //
+      // 日本語
+      // Goal が有効な間、drain は 'priority' を選び、ユーザーの通常バッチは保留されたまま
+      // （受け入れ基準 #2）。
       await vi.waitFor(() => {
         expect(popNextSubmission).toHaveBeenCalledWith('priority');
       });
@@ -2871,6 +3115,9 @@ describe('AppContainer State Management', () => {
 
       // Pausing the Goal releases the held input: the drain switches to
       // 'normal' and the user work is delivered.
+      //
+      // 日本語
+      // Goal を一時停止すると保留中の入力が解放される: drain は 'normal' に切り替わり、ユーザーの作業が届けられる。
       goalStatus = 'paused';
       act(() => {
         goalListener?.();
@@ -2933,6 +3180,10 @@ describe('AppContainer State Management', () => {
 
         // No turn is running in these states, so the queue drains in 'normal'
         // mode and the ordinary message is delivered instead of being held.
+        //
+        // 日本語
+        // これらの状態ではターンが実行されていないので、キューは 'normal' モードで取り出され、
+        // 通常のメッセージは保留されずに届けられる。
         await vi.waitFor(() => {
           expect(popNextSubmission).toHaveBeenCalledWith('normal');
           expect(submitQuery).toHaveBeenCalledWith(
@@ -3006,6 +3257,11 @@ describe('AppContainer State Management', () => {
       // shell intent from the queue entry to the router, and an
       // `objectContaining({ userAdmission })` assertion cannot fail on a
       // missing `shellMode` key — so pin the key itself.
+      //
+      // 日本語
+      // #11626: キューの項目に記録されたシェル意図（shell intent）をルーターまで運ぶ本番経路は
+      // このスプレッド構文だけである。`objectContaining({ userAdmission })` のアサーションでは
+      // `shellMode` キーの欠落に気付けないので、キーそのものを固定する。
       expect(submitQuery).toHaveBeenCalledWith(
         'persistent failure batch',
         SendMessageType.UserQuery,
@@ -3017,6 +3273,11 @@ describe('AppContainer State Management', () => {
       // envelope would leak into the turn raw, projection lost). The restore
       // carries the same recorded intent, so the retry routes the same way
       // (#11626).
+      //
+      // 日本語
+      // 延期: ターンが実行中のため受け入れ（admission）が失敗した。ターン途中の割り込み（steer）用 drain は
+      // 復元されたバッチを取り出してはならない（ピアのエンベロープが生のままターンに漏れ、表示用の投影が
+      // 失われる）。復元にも同じ記録済み意図が付くので、再試行は同じ経路に振り分けられる（#11626）。
       expect(restoreMessages).toHaveBeenCalledWith(
         ['persistent failure batch'],
         undefined,
@@ -3026,6 +3287,10 @@ describe('AppContainer State Management', () => {
 
       // The guard holds while nothing has settled or changed: a failed
       // admission must not hot-loop pop/restore/pop on its own re-renders.
+      //
+      // 日本語
+      // 何も完了も変化もしていない間はガードが維持される: 受け入れの失敗が自身の再レンダーで
+      // pop/restore/pop を延々と繰り返す（ホットループ）ことがあってはならない。
       rerender({
         pendingSubmissionCount: 1,
         submissionSettledRevision: 0,
@@ -3034,6 +3299,7 @@ describe('AppContainer State Management', () => {
       expect(submitQuery).toHaveBeenCalledOnce();
 
       // The blocking turn settling releases exactly one retry.
+      // ブロックしていたターンが完了すると、ちょうど 1 回だけ再試行が許可される。
       rerender({
         pendingSubmissionCount: 1,
         submissionSettledRevision: 1,
@@ -3042,6 +3308,9 @@ describe('AppContainer State Management', () => {
 
       // The second failure re-arms the guard at the new revision: no
       // loop without a further settle.
+      //
+      // 日本語
+      // 2 回目の失敗で新しいリビジョンに対してガードが再設定される: さらに完了が起きない限りループしない。
       rerender({
         pendingSubmissionCount: 1,
         submissionSettledRevision: 1,
@@ -3063,6 +3332,12 @@ describe('AppContainer State Management', () => {
       // with no user interaction. The Teammate send type returns before
       // that pipeline; the drain renders the one-line projection instead
       // of the user bubble that path suppresses.
+      //
+      // 日本語
+      // ピアのエンベロープはユーザー入力の前処理をスキップしなければならない。さもないとピアが書いた
+      // テキスト中の `@path` によって、ユーザーの操作なしにファイルがコンテキストへ読み込まれてしまう。
+      // Teammate 送信タイプはその前処理パイプラインより手前で return する。drain はその経路が抑制する
+      // ユーザー吹き出しの代わりに、1 行の投影表示（projection）を描画する。
       const submitQuery = vi.fn().mockResolvedValue(undefined);
       let popped = false;
       const modelText =
@@ -3108,6 +3383,7 @@ describe('AppContainer State Management', () => {
           expect.objectContaining({
             onAdmissionFailed: expect.any(Function),
             // Without the projection, /resume renders the raw envelope.
+            // この投影表示がないと、/resume で生のエンベロープが表示されてしまう。
             notificationDisplayText: displayText,
           }),
         );
@@ -3173,6 +3449,10 @@ describe('AppContainer State Management', () => {
       // Restoring as plain user text would drain the envelope through the
       // UserQuery preprocessing on retry — the exact hazard the peer
       // send type exists to prevent.
+      //
+      // 日本語
+      // 通常のユーザーテキストとして復元すると、再試行時にエンベロープが UserQuery の前処理を通って
+      // しまう。それはまさにピア用の送信タイプが防ぐために存在する危険である。
       const modelText = '<cross_session_message from="/tmp/a.sock">x</>';
       const displayText = 'Message from another session (a): x';
       const delivery = { msgId: 'frame-1', toSessionId: 'session-a' };
@@ -3227,6 +3507,13 @@ describe('AppContainer State Management', () => {
       // the Teammate path adds no user history item, so the generic
       // ESC auto-restore bails. Without this restore the message dies
       // while the sender keeps a live `delivered` receipt.
+      //
+      // 日本語
+      // パリティ一致または /peers accept で受け入れられたフレームは、受け入れ時点で `delivered`
+      // （配達済み）の受領通知（receipt）が出され、キューから破壊的に取り出される。その後ターンが
+      // キャンセル（ESC）またはエラーになると onDeliveryFailed だけが呼ばれる。Teammate 経路は
+      // ユーザー履歴項目を追加しないので、汎用の ESC 自動復元は何もせず終わる。この復元がなければ、
+      // 送信側は `delivered` の受領通知を持ったままなのにメッセージは失われてしまう。
       const modelText = '<cross_session_message from="/tmp/a.sock">x</>';
       const displayText = 'Message from another session (a): x';
       const delivery = { msgId: 'frame-1', toSessionId: 'session-a' };
@@ -3284,6 +3571,10 @@ describe('AppContainer State Management', () => {
       // The guard holds until the failed turn settles: the entry is
       // back on the queue, but the drain must not immediately re-pop it
       // into a turn while the cancelled one is still settling.
+      //
+      // 日本語
+      // 失敗したターンが完了するまでガードは維持される: 項目はキューに戻っているが、キャンセルされた
+      // ターンがまだ終了処理中の間に、drain がすぐさまそれを取り出して次のターンにしてはならない。
       rerender({ pendingSubmissionCount: 1, submissionSettledRevision: 0 });
       await new Promise<void>((resolve) => setTimeout(resolve, 25));
       expect(submitQuery).toHaveBeenCalledTimes(1);
@@ -3291,6 +3582,10 @@ describe('AppContainer State Management', () => {
       // Once the turn settles the restored envelope drains again —
       // parking it until unrelated queue activity is a silent deadlock
       // for a sender holding a live 'delivered' receipt.
+      //
+      // 日本語
+      // ターンが完了すると、復元されたエンベロープは再び取り出される。無関係なキュー操作が起きるまで
+      // 放置すると、'delivered' の受領通知を持つ送信側にとっては気付かれないデッドロックになる。
       rerender({ pendingSubmissionCount: 1, submissionSettledRevision: 1 });
       await vi.waitFor(() => expect(submitQuery).toHaveBeenCalledTimes(2));
     });
@@ -3354,9 +3649,13 @@ describe('AppContainer State Management', () => {
 
       // Let the first drain's finally clear its in-flight flag before the
       // retry render, the way the settlement tick does in production.
+      //
+      // 日本語
+      // 再試行のレンダーの前に、最初の drain の finally が実行中フラグを下ろすのを待つ。本番で完了処理の tick が行うのと同じ順序にする。
       await new Promise<void>((resolve) => setTimeout(resolve, 25));
 
       // The restore bumps the pending count, releasing the retry guard.
+      // 復元によって保留件数が増え、再試行ガードが解除される。
       rerender({ pendingSubmissionCount: 2, submissionSettledRevision: 1 });
       await vi.waitFor(() => expect(submitQuery).toHaveBeenCalledTimes(2));
       expect(addHistoryItem).toHaveBeenCalledTimes(1);
@@ -3469,6 +3768,11 @@ describe('AppContainer State Management', () => {
       // the tool registry's MCP client manager; without a stub the effect
       // throws mid-commit, React aborts the passive flush, and the drain
       // effect never observes the flip (#10430).
+      //
+      // 日本語
+      // プロファイル確定（profile-finalize）エフェクトは初期化フラグの切り替え時に実行され、ツール登録簿の
+      // MCP クライアントマネージャーを参照する。スタブがないとエフェクトがコミット途中で例外を投げ、
+      // React がパッシブエフェクトの実行を中断し、drain エフェクトはフラグの切り替えを観測できない（#10430）。
       vi.spyOn(mockConfig, 'getToolRegistry').mockReturnValue({
         getMcpClientManager: () => ({
           getDiscoveryState: () => MCPDiscoveryState.COMPLETED,
@@ -3486,6 +3790,9 @@ describe('AppContainer State Management', () => {
 
       // Async config init gates the drain; wait for the gate to flip on a
       // live re-render before expecting drain activity.
+      //
+      // 日本語
+      // 非同期の設定初期化が drain の前提条件になっている。drain の動作を期待する前に、ライブの再レンダーで条件が切り替わるのを待つ。
       await flushConfigInitialization();
 
       await vi.waitFor(
@@ -3562,6 +3869,17 @@ describe('AppContainer State Management', () => {
     // intent exists to survive. The case above pins this leg's non-shell arm, so
     // the 4th argument is asserted in both directions here: replacing
     // `shellModeActive` with `false` at AppContainer.tsx:3253 turns this red.
+    //
+    // 日本語
+    // #11626: Ctrl+Q はシェルモードで制限されない。`keyMatchers[Command.QUEUE_MESSAGE]` は
+    // `if (!shellModeActive) {` ブロックが :1808 で閉じた後に `handleSubmitAndClear(buffer.text, true)`
+    // （InputPrompt.tsx:1810）を呼ぶ。さらに handleFinalSubmit は手前にシェルモードの条件なしで
+    // 延期（deferred）経路に到達するため、シェルモードのコマンドも延期されうる。その項目はキューに
+    // 最も長く留まるもので、記録された意図が生き延びるべき「フラグの切り替え」をまさにまたぐ。
+    // 上のケースがこの経路の非シェル側を固定しているので、ここでは第 4 引数を両方向でアサートする:
+    // AppContainer.tsx:3253 の `shellModeActive` を `false` に置き換えるとこのテストは失敗する。
+    // 【補足】行番号（:1808 / :1810 / :3253）は英語コメント執筆時点のもので、その後のソース変更
+    // （日本語コメントの追加を含む）により現在の行とはずれていることがある。
     it('records shell intent on a Ctrl+Q submission made in shell mode', () => {
       const mockQueueMessage = vi.fn();
       const mockSubmitQuery = vi.fn();
@@ -3879,6 +4197,10 @@ describe('AppContainer State Management', () => {
         false,
         // #11553: no composer provenance on this submit, so the history row
         // must still show the user's text without the injected envelope.
+        //
+        // 日本語
+        // #11553: この送信には入力欄（composer）由来の出自情報（provenance）がないので、
+        // 履歴の行には注入されたエンベロープなしでユーザーのテキストが表示されなければならない。
         'continue the review',
         false,
       );
@@ -3903,6 +4225,12 @@ describe('AppContainer State Management', () => {
         // after the test ends (toolRegistry.warmAll etc. missing); vitest
         // flags the unhandled rejection, which is fatal on Linux. The test
         // only exercises handleFinalSubmit, so cut the IIFE at the top.
+        //
+        // 日本語
+        // マウント時エフェクトの await されない config.initialize() は、この部分的なツール登録簿モックに
+        // 対して本物の初期化を実行し、テスト終了後に拒否される（toolRegistry.warmAll などが欠けている）。
+        // vitest はその未処理の拒否を検出し、Linux では致命的になる。このテストは handleFinalSubmit しか
+        // 使わないので、IIFE を先頭で打ち切る。
         vi.spyOn(mockConfig, 'initialize').mockResolvedValue(undefined);
         vi.spyOn(mockConfig, 'isWorkflowsEnabled').mockReturnValue(true);
         vi.spyOn(mockConfig, 'getToolRegistry').mockReturnValue({
@@ -4240,6 +4568,11 @@ describe('AppContainer State Management', () => {
     // `<system-reminder>` is a syntax error — and the one-shot notice would
     // be consumed by a submission the model never sees. The reminder must
     // stay armed until the next model-bound prompt.
+    //
+    // 日本語
+    // #11626: シェルモードの送信は bash に渡される。bash では先頭の `<system-reminder>` は構文エラーに
+    // なり、しかも一度きりの通知がモデルの目に触れない送信で消費されてしまう。リマインダーは次の
+    // モデル宛てプロンプトまで有効なまま残らなければならない。
     it('does not prepend or consume the recovered-agents reminder in shell mode', () => {
       const mockQueueMessage = vi.fn();
       const consumeSpy = vi
@@ -4294,6 +4627,7 @@ describe('AppContainer State Management', () => {
       expect(consumeSpy).not.toHaveBeenCalled();
 
       // Still armed: the next model-bound prompt carries the notice.
+      // まだ有効: 次のモデル宛てプロンプトがこの通知を運ぶ。
       act(() => {
         capturedUIActions.setShellModeActive(false);
       });
@@ -4314,6 +4648,10 @@ describe('AppContainer State Management', () => {
 
     // #11626: the one-shot worktree restore reminder (armed during --resume)
     // needs the same shell-mode guard as the recovered-agents notice.
+    //
+    // 日本語
+    // #11626: 一度きりのワークツリー復元リマインダー（--resume 中に設定される）にも、
+    // 復旧したエージェントの通知と同じシェルモードのガードが必要。
     it('does not prepend or consume the worktree restore reminder in shell mode', async () => {
       const mockQueueMessage = vi.fn();
       const startupNoticeSpy = vi
@@ -4351,6 +4689,10 @@ describe('AppContainer State Management', () => {
       );
       // The startup effect arms pendingWorktreeNoticeRef from the consumed
       // one-shot Config notice; wait for it before submitting.
+      //
+      // 日本語
+      // 起動エフェクトは、消費された一度きりの Config 通知から pendingWorktreeNoticeRef を設定する。
+      // 送信する前にそれを待つ。
       await flushConfigInitialization();
       expect(startupNoticeSpy).toHaveBeenCalled();
 
@@ -4370,6 +4712,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Still armed: the next model-bound prompt carries the notice.
+      // まだ有効: 次のモデル宛てプロンプトがこの通知を運ぶ。
       act(() => {
         capturedUIActions.setShellModeActive(false);
       });
@@ -4895,6 +5238,10 @@ describe('AppContainer State Management', () => {
       // The composer registers the path that expands large-paste placeholders
       // and bumps the submit epoch; vim's Enter must use it, not submit the
       // raw buffer it just cleared.
+      //
+      // 日本語
+      // composer は、大きな貼り付けのプレースホルダーを展開して送信エポックを進める経路を登録する。
+      // vim の Enter はそれを使わなければならず、直前にクリアした生のバッファを送信してはならない。
       const composerSubmit = vi.fn();
       const registerSubmit = capturedUIActions.registerPromptSubmit;
       expect(registerSubmit).toBeDefined();
@@ -4935,6 +5282,10 @@ describe('AppContainer State Management', () => {
       // What the composer's submit path hands over for a collapsed paste.
       // Vim drops the submittedPrompt projection, so the transcript, the
       // session log and a cancel-restore read the display text instead.
+      //
+      // 日本語
+      // 折りたたまれた貼り付けに対して、composer の送信経路が渡すもの。Vim は submittedPrompt の
+      // 投影を落とすので、トランスクリプト、セッションログ、キャンセル時の復元は表示用テキストを読む。
       act(() => {
         capturedUIActions.handleFinalSubmit(framed, {
           deferUntilIdle: false,
@@ -5102,14 +5453,24 @@ describe('AppContainer State Management', () => {
     );
   });
 
+  // 【補足】キャンセル（ESC / Ctrl+C）時の挙動の検証（issue #3204）。
+  // 主な論点: 1) 送信直後のキャンセルならユーザー項目を巻き戻してプロンプトを入力欄に戻す（自動復元）、
+  // 2) 誤った項目を巻き戻さないための所有権ガード（id とテキストの一致）、
+  // 3) キューに積まれた入力を捨てずにバッファへ戻す、4) 入力途中の下書きを壊さない。
   describe('Cancel Handler (issue #3204)', () => {
     // The cancel handler is wired through useLlmStream's onCancelSubmit
     // arg (positional index 15 — see the useLlmStream call site in
     // AppContainer.tsx). We capture it via mockImplementation so a future
     // signature change surfaces as a clear test failure rather than silently
     // grabbing the wrong callback.
+    //
+    // 日本語
+    // キャンセルハンドラーは useLlmStream の引数 onCancelSubmit（位置インデックス 15。AppContainer.tsx の
+    // useLlmStream 呼び出し箇所を参照）を通して配線されている。mockImplementation でそれを捕まえるので、
+    // 将来シグネチャが変わっても黙って別のコールバックを掴むのではなく、はっきりとテスト失敗として表れる。
     const ON_CANCEL_SUBMIT_ARG_INDEX = 15;
     // Shared ESC key fixture for the Cancel Handler describe block.
+    // Cancel Handler の describe ブロックで共有する ESC キーのテスト用データ（fixture）。
     const escKey: Key = {
       name: 'escape',
       sequence: '\u001b',
@@ -5142,6 +5503,13 @@ describe('AppContainer State Management', () => {
     // common case (the cancelled turn added the user prompt in the
     // history fixture). Defaults to the fixture's id=1 so the tests
     // that use single-USER history fixtures work without parameterizing.
+    //
+    // 日本語
+    // ほとんどのキャンセルテストは自動復元（auto-restore）に「到達できる」状態にしたい。新しい所有権
+    // ガードは、キャンセルされたターンが一致するユーザー項目を追加していることを要求する。このヘルパーは
+    // よくあるケース（キャンセルされたターンが履歴 fixture にユーザープロンプトを追加済み）用の info
+    // オブジェクトを作る。既定値を fixture の id=1 にしているので、ユーザー項目が 1 つだけの履歴 fixture
+    // を使うテストは引数を指定せずに使える。
     const cancelInfoFor = (text: string, id = 1, submittedPrompt?: string) =>
       ({
         pendingItem: null,
@@ -5234,6 +5602,7 @@ describe('AppContainer State Management', () => {
         expect(ownsEscape).toHaveBeenCalledOnce();
         expect(ownsEscape.mock.calls[0][0]).toBe(escKey);
         // A Vim-owned Esc must not also trigger the outer cancel handler.
+        // Vim が処理した Esc で、外側のキャンセルハンドラーまで発火してはならない。
         expect(cancelSpy).not.toHaveBeenCalled();
       },
     );
@@ -5342,6 +5711,14 @@ describe('AppContainer State Management', () => {
       // queue either — end-to-end the cancel path drains it back into the
       // buffer via the cancel handler, but that hop is severed here because
       // cancelOngoingRequest is replaced by a spy.
+      //
+      // 日本語
+      // 上の vim INSERT ガードと対になる肯定側のテスト: エージェントが応答中（Responding）でバッファが
+      // 空のとき、1 回の Esc がグローバルハンドラーの「作業をキャンセル」分岐に届かなければならない。
+      // InputPrompt はその Esc でキューをバッファに取り出してはならない（Responding ガードが取り出しを
+      // スキップする。#8201）。グローバルハンドラー自身もキューに触れない。エンドツーエンドでは
+      // キャンセル経路がキャンセルハンドラー経由でキューをバッファに戻すが、ここでは cancelOngoingRequest
+      // をスパイに置き換えているので、その段は切り離されている。
       const cancelSpy = vi.fn();
       const mockPopAllMessages = vi.fn().mockReturnValue(null);
       installCancelCapture({
@@ -5390,12 +5767,19 @@ describe('AppContainer State Management', () => {
       handleKeypress!(escKey);
 
       // A single Esc cancels the in-flight request...
+      // 1 回の Esc で進行中のリクエストがキャンセルされ…
       expect(cancelSpy).toHaveBeenCalledOnce();
       // ...and the global keypress handler itself must not pop the queue
       // (InputPrompt owns the ESC pop decision and skips it while Responding;
       // #8201). End-to-end the cancel path then drains the queue back into
       // the buffer via the cancel handler - that hop is severed here because
       // cancelOngoingRequest is replaced by a spy.
+      //
+      // 日本語
+      // …しかもグローバルなキー入力ハンドラー自身はキューを取り出してはならない（ESC での取り出しの
+      // 判断は InputPrompt が持ち、Responding 中はスキップする。#8201）。エンドツーエンドではキャンセル
+      // 経路がキャンセルハンドラー経由でキューをバッファに戻すが、cancelOngoingRequest をスパイに
+      // 置き換えているので、ここではその段は切り離されている。
       expect(mockPopAllMessages).not.toHaveBeenCalled();
     });
 
@@ -5408,6 +5792,10 @@ describe('AppContainer State Management', () => {
       // Simulate logger returning a previously submitted prompt — this is
       // what the old buggy handler would read via userMessages.at(-1) and
       // unconditionally restore into the buffer.
+      //
+      // 日本語
+      // ロガーが以前に送信したプロンプトを返す状況を再現する。これは旧来のバグのあるハンドラーが
+      // userMessages.at(-1) で読み取り、無条件にバッファへ復元していたもの。
       mockedUseLogger.mockReturnValue({
         getPreviousUserMessages: vi
           .fn()
@@ -5443,16 +5831,22 @@ describe('AppContainer State Management', () => {
       );
 
       // Let the userMessages-fetching effect resolve.
+      // userMessages を取得するエフェクトが解決するのを待つ。
       await Promise.resolve();
       await Promise.resolve();
 
       triggerCancel();
 
       // Regression: the previous prompt must NOT be restored into the buffer.
+      // 回帰テスト: 前回のプロンプトをバッファに復元してはならない。
       expect(mockSetText).not.toHaveBeenCalledWith('the previous prompt');
       // With no queued messages and no tool execution, the cancel handler
       // should leave the buffer untouched (so any in-progress typing the
       // user did since submitting is preserved).
+      //
+      // 日本語
+      // キューにメッセージがなくツール実行もない場合、キャンセルハンドラーはバッファに触れない
+      // （送信後にユーザーが入力途中だった内容を保持するため）。
       expect(mockSetText).not.toHaveBeenCalled();
     });
 
@@ -5511,6 +5905,10 @@ describe('AppContainer State Management', () => {
 
       // The queued message should be moved into the buffer for editing —
       // and crucially, it should NOT be prefixed with the previous prompt.
+      //
+      // 日本語
+      // キューのメッセージは編集用にバッファへ移される。そして重要なのは、前回のプロンプトが先頭に
+      // 付け加えられてはならないこと。
       expect(mockSetText).toHaveBeenCalledWith('queued follow-up');
       expect(mockSetText).not.toHaveBeenCalledWith(
         expect.stringContaining('the previous prompt'),
@@ -5518,6 +5916,9 @@ describe('AppContainer State Management', () => {
       expect(mockPopAllMessages).toHaveBeenCalled();
       // popAllForEdit drains the queue internally, so the cancel handler
       // does not need to call clearQueue separately on this path.
+      //
+      // 日本語
+      // popAllForEdit は内部でキューを空にするので、この経路ではキャンセルハンドラーが別途 clearQueue を呼ぶ必要はない。
       expect(mockClearQueue).not.toHaveBeenCalled();
     });
 
@@ -5577,6 +5978,11 @@ describe('AppContainer State Management', () => {
       // text back into the input box. Up-arrow history is implicitly cleaned
       // because qwen-code's userMessages list is derived from the same
       // historyManager.history.
+      //
+      // 日本語
+      // claude-code と同じ挙動: 送信直後（モデルがまだ何も出力していない）の ESC は、ユーザー項目と
+      // 後続の INFO を巻き戻し、プロンプトのテキストを入力欄に戻す。上矢印の履歴も暗黙に整理される。
+      // qwen-code の userMessages 一覧は同じ historyManager.history から導出されるため。
       const mockSetText = vi.fn();
       const mockTruncateToItem = vi.fn();
       const mockRemoveLastUserMessage = vi.fn().mockResolvedValue(true);
@@ -5603,6 +6009,10 @@ describe('AppContainer State Management', () => {
       // Extend the default LlmClient mock with the orphan-strip
       // entry-point so the auto-restore branch's third cleanup leg can
       // be observed.
+      //
+      // 日本語
+      // 既定の LlmClient モックに孤立ターン除去（orphan-strip）の入口を追加し、自動復元分岐の
+      // 3 つ目の後片付け処理を観測できるようにする。
       vi.spyOn(mockConfig, 'getLlmClient').mockReturnValue({
         initialize: vi.fn().mockResolvedValue(undefined),
         setTools: vi.fn().mockResolvedValue(undefined),
@@ -5645,19 +6055,33 @@ describe('AppContainer State Management', () => {
 
       // User item (id=1) is the truncation target — slice removes it AND
       // the trailing INFO in the same render pass.
+      //
+      // 日本語
+      // ユーザー項目（id=1）が切り詰めの対象。slice により、同じレンダーでそれと後続の INFO の両方が取り除かれる。
       expect(mockTruncateToItem).toHaveBeenCalledWith(1);
       expect(mockSetText).toHaveBeenCalledWith('what time is it?');
       // Cross-session ↑-history (disk-backed) is also cleaned.
+      // セッションをまたぐ ↑ 履歴（ディスクに保存されるもの）も整理される。
       expect(mockRemoveLastUserMessage).toHaveBeenCalled();
       // Third cleanup leg: in-memory chat history is stripped so the
       // cancelled prompt doesn't ride along on the next request as an
       // orphan user turn.
+      //
+      // 日本語
+      // 3 つ目の後片付け: メモリ上のチャット履歴から取り除き、キャンセルしたプロンプトが孤立した
+      // ユーザーターンとして次のリクエストに紛れ込まないようにする。
       expect(mockStripOrphans).toHaveBeenCalledWith(true);
       // Fourth cleanup leg: Ink's static-rendered transcript region
       // is append-only — shrinking the underlying array doesn't unprint
       // already-flushed lines. `refreshStatic` writes the clear-terminal
       // escape so the cancelled `> prompt` actually disappears from
       // scrollback rather than appearing twice (transcript + input box).
+      //
+      // 日本語
+      // 4 つ目の後片付け: Ink の静的描画（Static）されたトランスクリプト領域は追記専用で、元の配列を
+      // 縮めても出力済みの行は消えない。`refreshStatic` が画面クリアのエスケープシーケンスを書き込むので、
+      // キャンセルされた `> prompt` がスクロールバックから実際に消え、二重表示（トランスクリプトと入力欄）
+      // にならない。
       expect(mockStdout.write).toHaveBeenCalledWith(ansiEscapes.clearTerminal);
     });
 
@@ -5800,6 +6224,11 @@ describe('AppContainer State Management', () => {
         // so lastTurnUserItem is null and the auto-restore branch (with its own
         // orphan strip) bails. The flag must trigger the strip independently
         // so the stopped prompt can't reach the model with the next message.
+        //
+        // 日本語
+        // Goal の継続ターンや Mod 自身のプロンプトは UI のユーザー項目を追加しないので、lastTurnUserItem は
+        // null になり、自動復元分岐（独自の孤立ターン除去を含む）は何もせず終わる。このフラグは独立して
+        // 除去を発動させなければならない。そうしないと、停止したプロンプトが次のメッセージと一緒にモデルへ届いてしまう。
         triggerCancel({
           pendingItem: null,
           lastTurnUserItem: null,
@@ -5810,6 +6239,7 @@ describe('AppContainer State Management', () => {
 
         expect(mockStripOrphans).toHaveBeenCalledWith(true);
         // Auto-restore itself bailed: there was no user item to rewind.
+        // 自動復元自体は何もせず終わった: 巻き戻すユーザー項目がなかったため。
         expect(mockTruncateToItem).not.toHaveBeenCalled();
       },
     );
@@ -5966,6 +6396,7 @@ describe('AppContainer State Management', () => {
           );
         });
         // text-buffer reports the submit-time empty buffer after the synchronous callback consumes provenance.
+        // text-buffer は、同期コールバックが出自情報を消費した後に、送信時点の空バッファを報告する。
         act(() => onBufferChange?.(''));
         expect(queue).toHaveBeenCalledWith(
           editedModel,
@@ -6143,6 +6574,10 @@ describe('AppContainer State Management', () => {
       // The queue-pop restore is the twin of the auto-restore path above: ESC
       // must hand the composer the same text on both, while an unchanged
       // resubmit still sends the notice the queued entry consumed.
+      //
+      // 日本語
+      // キューからの取り出しによる復元は、上の自動復元経路と対になる: ESC はどちらでも同じテキストを
+      // composer に渡さなければならず、変更せずに再送信した場合はキューの項目が消費した通知を引き続き送る。
       const modelText =
         '<system-reminder>\nmanaged context\n</system-reminder>\n\nreview this';
       const mockSetText = vi.fn();
@@ -6225,6 +6660,12 @@ describe('AppContainer State Management', () => {
       // wrongly truncate/restore that older prompt on behalf of the
       // cancelled non-USER turn. info.lastTurnUserItem === null is the
       // signal.
+      //
+      // 日本語
+      // 一部の送信経路（SendMessageType.Cron、スラッシュコマンドの submit_prompt）は、`user` 履歴項目を
+      // 追加せずに useLlmStream を通る。履歴がたまたま古いユーザープロンプトで終わり、その後に合成項目
+      // （info など）しかない場合でも、自動復元のガードは、キャンセルされたユーザー以外のターンの代わりに
+      // その古いプロンプトを誤って切り詰め・復元してはならない。info.lastTurnUserItem === null がその合図。
       const mockSetText = vi.fn();
       const mockTruncateToItem = vi.fn();
       const mockRemoveLastUserMessage = vi.fn().mockResolvedValue(true);
@@ -6281,6 +6722,9 @@ describe('AppContainer State Management', () => {
 
       // No lastTurnUserItem → guard must bail even though the trailing
       // slice looks restore-eligible.
+      //
+      // 日本語
+      // lastTurnUserItem がない → 末尾が復元可能に見えてもガードは何もせず終わらなければならない。
       triggerCancel({
         pendingItem: null,
         lastTurnUserItem: null,
@@ -6297,6 +6741,10 @@ describe('AppContainer State Management', () => {
       // Defensive: even if both sides report a USER from "this turn",
       // a text mismatch (impossible in practice without intervening
       // concurrent turns) must bail rather than rewind the wrong item.
+      //
+      // 日本語
+      // 防御的なチェック: 両側が「このターン」のユーザー項目を報告していても、テキストが一致しない場合
+      // （並行するターンが割り込まない限り実際には起こりえない）は、誤った項目を巻き戻すのではなく何もせず終える。
       const mockSetText = vi.fn();
       const mockTruncateToItem = vi.fn();
       const mockRemoveLastUserMessage = vi.fn().mockResolvedValue(true);
@@ -6349,6 +6797,7 @@ describe('AppContainer State Management', () => {
       await Promise.resolve();
 
       // Text mismatch even though id collides — guard bails.
+      // id が衝突していてもテキストが一致しない — ガードは何もせず終える。
       triggerCancel({
         pendingItem: null,
         lastTurnUserItem: { id: 1, text: 'a different text' },
@@ -6414,6 +6863,10 @@ describe('AppContainer State Management', () => {
 
       // Pass matching lastTurnUserItem so we reach the
       // trailing-only-synthetic guard (the one the test name promises).
+      //
+      // 日本語
+      // 一致する lastTurnUserItem を渡し、「末尾が合成項目だけか」のガード（テスト名が示しているもの）
+      // まで到達させる。
       triggerCancel(cancelInfoFor('what time is it?'));
 
       expect(mockTruncateToItem).not.toHaveBeenCalled();
@@ -6426,6 +6879,12 @@ describe('AppContainer State Management', () => {
       // the consumer's pendingLlmHistoryItems prop reads as [] even though
       // pendingHistoryItemRef.current was non-null. The synchronous snapshot
       // passed via info.pendingItem must override the stale React-state copy.
+      //
+      // 日本語
+      // PR レビューで指摘された競合シナリオ: ストリームのチャンクが届く → cancelOngoingRequest が addItem で
+      // コミットする → React が再レンダーする前に onCancelSubmit が呼ばれる。そのため利用側の
+      // pendingLlmHistoryItems プロパティは [] に見えるが、pendingHistoryItemRef.current は null ではなかった。
+      // info.pendingItem で渡される同期スナップショットが、古い React 状態のコピーより優先されなければならない。
       const mockSetText = vi.fn();
       const mockTruncateToItem = vi.fn();
       const mockRemoveLastUserMessage = vi.fn().mockResolvedValue(true);
@@ -6450,6 +6909,7 @@ describe('AppContainer State Management', () => {
         submitQuery: vi.fn(),
         initError: null,
         // React-state pending is empty (the race window).
+        // React 状態の保留項目は空（競合の窓）。
         pendingHistoryItems: [],
         thought: null,
         cancelOngoingRequest: vi.fn(),
@@ -6480,6 +6940,9 @@ describe('AppContainer State Management', () => {
 
       // Simulate cancelOngoingRequest passing the just-arrived (uncommitted)
       // pending item via the sync snapshot.
+      //
+      // 日本語
+      // cancelOngoingRequest が、届いたばかり（未コミット）の保留項目を同期スナップショットで渡す状況を再現する。
       capturedOnCancelSubmit!({
         pendingItem: {
           type: 'gemini_content',
@@ -6503,6 +6966,13 @@ describe('AppContainer State Management', () => {
       // re-rendered), so the trailing-only-synthetic check would
       // otherwise pass. `info.turnProducedMeaningfulContent: true`
       // must preserve the output and restore only the prompt text.
+      //
+      // 日本語
+      // PR レビューで指摘された競合シナリオ: キャンセル前のフラッシュが addItem で gemini_content を
+      // コミットし、その後に合成の thought イベントが pendingHistoryItem を置き換える。AppContainer の
+      // historyRef.current はまだコミット済みの内容を見ていない（React が再レンダーしていない）ので、
+      // 「末尾が合成項目だけか」のチェックは本来なら通ってしまう。
+      // `info.turnProducedMeaningfulContent: true` によって出力を保持し、プロンプトのテキストだけを復元しなければならない。
       const mockSetText = vi.fn();
       const mockTruncateToItem = vi.fn();
       const mockRemoveLastUserMessage = vi.fn().mockResolvedValue(true);
@@ -6526,7 +6996,7 @@ describe('AppContainer State Management', () => {
         streamingState: 'responding',
         submitQuery: vi.fn(),
         initError: null,
-        pendingHistoryItems: [], // stale — content already committed in flush
+        pendingHistoryItems: [], // stale — content already committed in flush （古い値 — 内容はフラッシュですでにコミット済み）
         thought: null,
         cancelOngoingRequest: vi.fn(),
         retryLastPrompt: vi.fn(),
@@ -6556,6 +7026,10 @@ describe('AppContainer State Management', () => {
 
       // pendingItem is a synthetic thought, but meaningful content happened
       // earlier. Preserve that output while restoring only the prompt text.
+      //
+      // 日本語
+      // pendingItem は合成の thought だが、それ以前に意味のある内容が出力されていた。
+      // その出力は残し、プロンプトのテキストだけを復元する。
       triggerCancel({
         pendingItem: { type: 'gemini_thought', text: 'thinking…' },
         lastTurnUserItem: { id: 1, text: 'what time is it?' },
@@ -6574,6 +7048,11 @@ describe('AppContainer State Management', () => {
       // but still returns a freshly-generated id. If the auto-restore
       // guard compared text only, a re-submitted identical prompt would
       // wrongly match the OLDER USER row.
+      //
+      // 日本語
+      // 連続重複の経路に対する回帰テスト: `useHistoryManager.addItem` は直前の項目と同じテキストの
+      // ユーザー行の挿入をスキップするが、新しく生成した id は返す。自動復元のガードがテキストだけを
+      // 比較していると、同一のプロンプトを再送信したときに誤って「古い」ユーザー行と一致してしまう。
       const mockSetText = vi.fn();
       const mockTruncateToItem = vi.fn();
       const mockRemoveLastUserMessage = vi.fn().mockResolvedValue(true);
@@ -6632,6 +7111,10 @@ describe('AppContainer State Management', () => {
       // insert, but the producer-side ref still recorded the
       // freshly-generated id. Guard bails on id mismatch even though
       // text matches.
+      //
+      // 日本語
+      // テキストは同じだが id が異なる（新しい）— addItem は挿入をスキップしたが、生成側の ref には
+      // 新しく生成された id が記録されている。テキストが一致していても、id の不一致でガードは何もせず終える。
       triggerCancel({
         pendingItem: null,
         lastTurnUserItem: { id: 999, text: 'foo' },
@@ -6701,6 +7184,10 @@ describe('AppContainer State Management', () => {
 
       // Matching lastTurnUserItem so the test reaches the
       // buffer-non-empty bail path (the one the test name promises).
+      //
+      // 日本語
+      // 一致する lastTurnUserItem を渡し、「バッファが空でない」ので終える経路（テスト名が示しているもの）
+      // まで到達させる。
       triggerCancel(cancelInfoFor('what time is it?'));
 
       expect(mockTruncateToItem).not.toHaveBeenCalled();
@@ -6767,9 +7254,13 @@ describe('AppContainer State Management', () => {
 
       // Matching lastTurnUserItem so the test reaches the
       // queue-non-empty bail path.
+      //
+      // 日本語
+      // 一致する lastTurnUserItem を渡し、「キューが空でない」ので終える経路まで到達させる。
       triggerCancel(cancelInfoFor('what time is it?'));
 
       // Queue drained to buffer, but prompt NOT undone.
+      // キューはバッファに戻されるが、プロンプトの取り消しは行われない。
       expect(mockSetText).toHaveBeenCalledWith('queued thought');
       expect(mockSetText).not.toHaveBeenCalledWith('what time is it?');
       expect(mockTruncateToItem).not.toHaveBeenCalled();
@@ -6845,6 +7336,10 @@ describe('AppContainer State Management', () => {
 
       // Matching lastTurnUserItem so the test reaches the
       // pending-tool-group bail path (the one the test name promises).
+      //
+      // 日本語
+      // 一致する lastTurnUserItem を渡し、「保留中のツールグループがある」ので終える経路
+      // （テスト名が示しているもの）まで到達させる。
       triggerCancel({
         ...cancelInfoFor('edit foo.ts'),
         turnProducedMeaningfulContent: true,
@@ -6863,6 +7358,13 @@ describe('AppContainer State Management', () => {
       // resolves issue #3204 (no auto-fire after tool settles) because the
       // queue ends up empty — but without losing the user's queued work.
       // Mirrors claude-code's popAllEditable behaviour.
+      //
+      // 日本語
+      // 再現するシナリオ: ユーザーがシェルツールを依頼し（例: sleep 30）、ツール実行中に `/model` と `hi`
+      // をキューに積み、Ctrl+C を押す。キャンセルはキューを黙って捨てるのではなく、バッファに戻さなければ
+      // ならない（ユーザーが編集・削除できるように）。キューは結局空になるので、issue #3204（ツール完了後に
+      // 自動送信されない）は解決したままで、しかもユーザーがキューに積んだ作業は失われない。
+      // claude-code の popAllEditable の挙動に合わせている。
       const mockSetText = vi.fn();
       const mockClearQueue = vi.fn();
       const mockPopAllMessages = vi
@@ -6923,6 +7425,9 @@ describe('AppContainer State Management', () => {
 
       // Queue moved into buffer for editing; popAllMessages drains the
       // queue internally so clearQueue is not called separately.
+      //
+      // 日本語
+      // キューは編集用にバッファへ移される。popAllMessages が内部でキューを空にするので、clearQueue は別途呼ばれない。
       expect(mockPopAllMessages).toHaveBeenCalled();
       expect(mockSetText).toHaveBeenCalledWith('/model\n\nhi');
       expect(mockSetText).not.toHaveBeenCalledWith('');
@@ -6933,6 +7438,10 @@ describe('AppContainer State Management', () => {
       // Simulates: user submits P1, queues P2, then types draft P3, then
       // hits Ctrl+C. The Ctrl+C cancel path (unlike ESC) does NOT pre-clear
       // the buffer, so P3 must be preserved.
+      //
+      // 日本語
+      // 再現するシナリオ: ユーザーが P1 を送信し、P2 をキューに積み、下書き P3 を入力してから Ctrl+C を押す。
+      // Ctrl+C のキャンセル経路は（ESC と違って）事前にバッファをクリアしないので、P3 は保持されなければならない。
       const mockSetText = vi.fn();
       mockedUseTextBuffer.mockReturnValue({
         text: 'in-progress draft',
@@ -6980,12 +7489,16 @@ describe('AppContainer State Management', () => {
 
       // Queued text is prepended to the existing draft (matches the
       // popQueueIntoInput convention used elsewhere in the input prompt).
+      //
+      // 日本語
+      // キューのテキストは既存の下書きの先頭に付け加えられる（入力プロンプトの他の箇所で使われる popQueueIntoInput の慣習に合わせる）。
       expect(mockSetText).toHaveBeenCalledWith(
         'queued follow-up\nin-progress draft',
       );
     });
   });
 
+  // 【補足】設定（LoadedSettings）の各種表示オプションを与えても正しく描画できるかの検証。
   describe('Settings Integration', () => {
     it('handles settings with all display options disabled', () => {
       const settingsAllHidden = {
@@ -7104,6 +7617,7 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】様々なバージョン文字列の形式を渡しても描画できるかの検証。
   describe('Version Handling', () => {
     it.each(['1.0.0', '2.1.3-beta', '3.0.0-nightly'])(
       'handles version format: %s',
@@ -7122,6 +7636,7 @@ describe('AppContainer State Management', () => {
     );
   });
 
+  // 【補足】フックなどが例外を投げても UI が落ちないかの検証。
   describe('Error Handling', () => {
     it('handles config methods that might throw', async () => {
       const errorConfig = makeFakeConfig();
@@ -7130,6 +7645,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Should still render without crashing - errors should be handled internally
+      // クラッシュせずに描画できること — エラーは内部で処理されるべき
       try {
         expect(() => {
           render(
@@ -7168,10 +7684,15 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】コンテキストプロバイダーの入れ子構造が壊れていないかの検証。
   describe('Provider Hierarchy', () => {
     it('establishes correct provider nesting order', () => {
       // This tests that all the context providers are properly nested
       // and that the component tree can be built without circular dependencies
+      //
+      // 日本語
+      // すべてのコンテキストプロバイダーが正しく入れ子になっていること、そして
+      // 循環依存なしにコンポーネントツリーを組み立てられることを検証する
       const { unmount } = render(
         <AppContainer
           config={mockConfig}
@@ -7185,11 +7706,19 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】端末のウィンドウタイトル更新機能の検証。showStatusInTitle / hideWindowTitle 設定、
+  // CLI_TITLE 環境変数、セッション名の反映、80 文字への空白埋め、OSC エスケープシーケンスの形式を確認する。
   describe('Terminal Title Update Feature', () => {
     /**
      * Helper to build the expected padded OSC title escape sequence.
      * writeTerminalTitle pads the title to 80 characters with trailing
      * spaces and writes both \x1b]0; (icon+title) and \x1b]2; (title).
+     *
+     * 日本語
+     * 期待される、空白で埋めた OSC タイトルのエスケープシーケンスを組み立てるヘルパー。
+     * writeTerminalTitle はタイトルを末尾の空白で 80 文字に埋め、\x1b]0;（アイコン＋タイトル）と
+     * \x1b]2;（タイトル）の両方を書き込む。
+     * 【補足】OSC（Operating System Command）は端末への制御シーケンスの一種で、ウィンドウタイトルの変更などに使う。
      */
     const titleEscape = (title: string) => {
       const padded = title.padEnd(80, ' ');
@@ -7204,6 +7733,10 @@ describe('AppContainer State Management', () => {
       // Reset mock stdout for each test. The title useEffect now uses
       // process.stdout.write directly (to avoid Ink proxy corruption of
       // OSC escape sequences), so we spy on that.
+      //
+      // 日本語
+      // テストごとに標準出力のモックをリセットする。タイトル用の useEffect は今は process.stdout.write を
+      // 直接使う（Ink のプロキシが OSC エスケープシーケンスを壊すのを避けるため）ので、そちらをスパイする。
       mockStdout = { write: vi.fn() };
       vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     });
@@ -7215,6 +7748,7 @@ describe('AppContainer State Management', () => {
 
     it('should not update terminal title when showStatusInTitle is false', () => {
       // Arrange: Set up mock settings with showStatusInTitle disabled
+      // 準備（Arrange）: showStatusInTitle を無効にした設定のモックを用意する
       const mockSettingsWithShowStatusFalse = {
         ...mockSettings,
         merged: {
@@ -7228,6 +7762,7 @@ describe('AppContainer State Management', () => {
       } as unknown as LoadedSettings;
 
       // Act: Render the container
+      // 実行（Act）: コンテナをレンダーする
       const { unmount } = render(
         <AppContainer
           config={mockConfig}
@@ -7266,6 +7801,7 @@ describe('AppContainer State Management', () => {
       } as unknown as LoadedSettings;
 
       // Act: Render the container
+      // 実行（Act）: コンテナをレンダーする
       const { unmount } = render(
         <AppContainer
           config={mockConfig}
@@ -7288,6 +7824,7 @@ describe('AppContainer State Management', () => {
 
     it('should keep default terminal title when active without a session name', () => {
       // Arrange: Set up mock settings with showStatusInTitle enabled
+      // 準備（Arrange）: showStatusInTitle を有効にした設定のモックを用意する
       const mockSettingsWithTitleEnabled = {
         ...mockSettings,
         merged: {
@@ -7301,6 +7838,7 @@ describe('AppContainer State Management', () => {
       } as unknown as LoadedSettings;
 
       // Mock the streaming state and thought
+      // ストリーミング状態と思考（thought）をモックにする
       const thoughtSubject = 'Processing request';
       mockedUseLlmStream.mockReturnValue({
         streamingState: 'responding',
@@ -7315,6 +7853,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 実行（Act）: コンテナをレンダーする
       const { unmount } = render(
         <AppContainer
           config={mockConfig}
@@ -7325,6 +7864,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that title uses the default (not thought subject)
+      // 検証（Assert）: タイトルが（思考の件名ではなく）既定値を使っていること
       const titleWrites = (
         process.stdout.write as ReturnType<typeof vi.fn>
       ).mock.calls.filter((call: string[]) => call[0].includes('\x1b]2;'));
@@ -7337,6 +7877,7 @@ describe('AppContainer State Management', () => {
 
     it('should update terminal title with default text when in Idle state and no thought subject', () => {
       // Arrange: Set up mock settings with showStatusInTitle enabled
+      // 準備（Arrange）: showStatusInTitle を有効にした設定のモックを用意する
       const mockSettingsWithTitleEnabled = {
         ...mockSettings,
         merged: {
@@ -7366,6 +7907,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 実行（Act）: コンテナをレンダーする
       const { unmount } = render(
         <AppContainer
           config={mockConfig}
@@ -7376,6 +7918,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that title was updated with default text
+      // 検証（Assert）: タイトルが既定のテキストで更新されたこと
       const titleWrites = (
         process.stdout.write as ReturnType<typeof vi.fn>
       ).mock.calls.filter((call: string[]) => call[0].includes('\x1b]2;'));
@@ -7386,6 +7929,7 @@ describe('AppContainer State Management', () => {
 
     it('should keep default terminal title when waiting for confirmation without a session name', () => {
       // Arrange: Set up mock settings with showStatusInTitle enabled
+      // 準備（Arrange）: showStatusInTitle を有効にした設定のモックを用意する
       const mockSettingsWithTitleEnabled = {
         ...mockSettings,
         merged: {
@@ -7399,6 +7943,7 @@ describe('AppContainer State Management', () => {
       } as unknown as LoadedSettings;
 
       // Mock the streaming state and thought
+      // ストリーミング状態と思考（thought）をモックにする
       const thoughtSubject = 'Confirm tool execution';
       mockedUseLlmStream.mockReturnValue({
         streamingState: StreamingState.WaitingForConfirmation,
@@ -7413,6 +7958,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 実行（Act）: コンテナをレンダーする
       const { unmount } = render(
         <AppContainer
           config={mockConfig}
@@ -7423,6 +7969,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that confirmation status does not replace the session title
+      // 検証（Assert）: 確認待ちの状態表示がセッションタイトルを置き換えないこと
       const titleWrites = (
         process.stdout.write as ReturnType<typeof vi.fn>
       ).mock.calls.filter((call: string[]) => call[0].includes('\x1b]2;'));
@@ -7435,6 +7982,7 @@ describe('AppContainer State Management', () => {
 
     it('should pad the terminal title to 80 characters', () => {
       // Arrange: Set up mock settings with showStatusInTitle enabled
+      // 準備（Arrange）: showStatusInTitle を有効にした設定のモックを用意する
       const mockSettingsWithTitleEnabled = {
         ...mockSettings,
         merged: {
@@ -7448,6 +7996,7 @@ describe('AppContainer State Management', () => {
       } as unknown as LoadedSettings;
 
       // Mock the streaming state and thought with a short subject
+      // ストリーミング状態と、短い件名の思考をモックにする
       const shortTitle = 'Short';
       mockedUseLlmStream.mockReturnValue({
         streamingState: 'responding',
@@ -7462,6 +8011,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 実行（Act）: コンテナをレンダーする
       const { unmount } = render(
         <AppContainer
           config={mockConfig}
@@ -7492,6 +8042,7 @@ describe('AppContainer State Management', () => {
 
     it('should use correct ANSI escape code format with padding', () => {
       // Arrange: Set up mock settings with showStatusInTitle enabled
+      // 準備（Arrange）: showStatusInTitle を有効にした設定のモックを用意する
       const mockSettingsWithTitleEnabled = {
         ...mockSettings,
         merged: {
@@ -7505,6 +8056,7 @@ describe('AppContainer State Management', () => {
       } as unknown as LoadedSettings;
 
       // Mock the streaming state and thought
+      // ストリーミング状態と思考（thought）をモックにする
       const title = 'Test Title';
       mockedUseLlmStream.mockReturnValue({
         streamingState: 'responding',
@@ -7519,6 +8071,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 実行（Act）: コンテナをレンダーする
       const { unmount } = render(
         <AppContainer
           config={mockConfig}
@@ -7544,6 +8097,7 @@ describe('AppContainer State Management', () => {
 
     it('should format terminal title from CLI_TITLE when set', () => {
       // Arrange: Set up mock settings with showStatusInTitle enabled
+      // 準備（Arrange）: showStatusInTitle を有効にした設定のモックを用意する
       const mockSettingsWithTitleEnabled = {
         ...mockSettings,
         merged: {
@@ -7557,6 +8111,7 @@ describe('AppContainer State Management', () => {
       } as unknown as LoadedSettings;
 
       // Mock CLI_TITLE environment variable
+      // 環境変数 CLI_TITLE をモックにする
       vi.stubEnv('CLI_TITLE', 'Custom Title');
 
       // Mock the streaming state as Idle with no thought
@@ -7576,6 +8131,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 実行（Act）: コンテナをレンダーする
       const { unmount } = render(
         <AppContainer
           config={mockConfig}
@@ -7587,6 +8143,10 @@ describe('AppContainer State Management', () => {
 
       // Assert: formatSessionWindowTitle falls back to computeWindowTitle()
       // which respects CLI_TITLE, so the custom title appears padded to 80 chars.
+      //
+      // 日本語
+      // 検証（Assert）: formatSessionWindowTitle は computeWindowTitle() にフォールバックし、それが
+      // CLI_TITLE を尊重するので、独自タイトルが 80 文字に空白埋めされて表示される。
       const titleWrites = (
         process.stdout.write as ReturnType<typeof vi.fn>
       ).mock.calls.filter((call: string[]) => call[0].includes('\x1b]2;'));
@@ -7667,6 +8227,15 @@ describe('AppContainer State Management', () => {
       // title write is verified by the other tests that render
       // AppContainer with different settings and assert the output via
       // process.stdout.write.
+      //
+      // 日本語
+      // コールバックを呼び出して一連の流れ全体を動かす:
+      // 記録サービスがコールバックを呼ぶ → setSessionName('Fix terminal title')
+      // → React の再レンダー → タイトル用 useEffect が writeTerminalTitle を呼ぶ
+      //
+      // 注: ink-testing-library 環境では React 19 のエフェクトのバッチ処理により（act() 内でエフェクトが
+      // 実行されない）、writeTerminalTitle の呼び出しをこの場でアサートできない。下流のタイトル書き込みは、
+      // 異なる設定で AppContainer をレンダーし process.stdout.write で出力をアサートする他のテストで検証している。
       expect(registeredTitleRecordedCallback).toStrictEqual(
         expect.any(Function),
       );
@@ -7681,17 +8250,26 @@ describe('AppContainer State Management', () => {
       // The initial render wrote the default title; after the callback
       // the next writeTerminalTitle call (when effects flush) should
       // carry the session name. We validate the logic standalone:
+      //
+      // 日本語
+      // 最初のレンダーは既定のタイトルを書き込んだ。コールバック後、次の writeTerminalTitle 呼び出し
+      // （エフェクト実行時）はセッション名を運ぶはず。ここではそのロジックを単独で検証する:
       expect(formatSessionWindowTitle('Fix terminal title')).toBe(
         'Fix terminal title',
       );
       // When null, falls back to computeWindowTitle() which returns
       // 'Qwen - qwen' when CLI_TITLE is not set.
+      //
+      // 日本語
+      // null のときは computeWindowTitle() にフォールバックし、CLI_TITLE が未設定なら 'Qwen - qwen' を返す。
       expect(formatSessionWindowTitle(null)).toBe('Qwen - qwen');
       // When null with a folder name, adds the Qwen prefix.
+      // null でフォルダー名がある場合は、Qwen の接頭辞を付ける。
       expect(formatSessionWindowTitle(null, 'my-project')).toBe(
         'Qwen - my-project',
       );
       // Session names with control characters are sanitized at entry point.
+      // 制御文字を含むセッション名は入口でサニタイズ（除去）される。
       expect(formatSessionWindowTitle('Bad\x07Title')).toBe('BadTitle');
       unmount();
       expect(titleRecordedCallback).toBeUndefined();
@@ -7723,6 +8301,7 @@ describe('AppContainer State Management', () => {
         },
       );
       // Simulate Session having already registered an ACP callback
+      // Session がすでに ACP コールバックを登録している状況を再現する
       const getTitleRecordedCallback = vi.fn(() => existingCallback);
       vi.spyOn(mockConfig, 'getChatRecordingService').mockReturnValue({
         setTitleRecordedCallback,
@@ -7757,16 +8336,22 @@ describe('AppContainer State Management', () => {
       });
 
       // The chained callback should exist
+      // 連鎖させたコールバックが存在すること
       expect(titleRecordedCallback).toBeDefined();
 
       // Invoke the chained callback — it should call both the existing
       // ACP callback AND the new setSessionName setter
+      //
+      // 日本語
+      // 連鎖させたコールバックを呼ぶ — 既存の ACP コールバックと、新しい setSessionName の
+      // セッターの両方が呼ばれるはず
       const currentSessionId = mockConfig.getSessionId();
       await act(async () => {
         titleRecordedCallback!('Test title', 'rename', currentSessionId);
       });
 
       // The existing ACP callback was called (preserved by chaining)
+      // 既存の ACP コールバックが呼ばれた（連鎖によって保持されている）
       expect(existingCallback).toHaveBeenCalledWith(
         'Test title',
         'rename',
@@ -7783,6 +8368,7 @@ describe('AppContainer State Management', () => {
 
       unmount();
       // After unmount, the callback should be restored to the original
+      // アンマウント後、コールバックは元のものに戻されているはず
       expect(titleRecordedCallback).toBe(existingCallback);
     });
 
@@ -7790,19 +8376,27 @@ describe('AppContainer State Management', () => {
       // The revert logic in the useEffect calls formatSessionWindowTitle(null, folderName)
       // when showStatusInTitle changes from true to false. This test verifies the
       // formatting function produces the correct static fallback.
+      //
+      // 日本語
+      // useEffect 内の元に戻す処理は、showStatusInTitle が true から false に変わったときに
+      // formatSessionWindowTitle(null, folderName) を呼ぶ。このテストは、その整形関数が正しい
+      // 静的なフォールバックを生成することを検証する。
       const folderName = 'my-project';
 
       // When sessionName is null (revert case), should use computeWindowTitle fallback
+      // sessionName が null（元に戻すケース）のときは computeWindowTitle のフォールバックを使うはず
       const staticTitle = formatSessionWindowTitle(null, folderName);
       expect(staticTitle).toBe('Qwen - my-project');
 
       // When CLI_TITLE is set, it should use that instead
+      // CLI_TITLE が設定されていればそちらを使うはず
       vi.stubEnv('CLI_TITLE', 'Custom Title');
       const staticTitleWithEnv = formatSessionWindowTitle(null, folderName);
       expect(staticTitleWithEnv).toBe('Custom Title');
       vi.stubEnv('CLI_TITLE', undefined);
 
       // Verify the escape sequence format for the static title
+      // 静的タイトル用エスケープシーケンスの形式を検証する
       const writeSpy = vi.fn();
       writeTerminalTitle(writeSpy, staticTitle);
       const padded = staticTitle.padEnd(80, ' ');
@@ -7812,6 +8406,9 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】端末の高さ計算の検証。フッター（入力欄など）の高さを measureElement で測り、残りを
+  // 履歴表示に使える高さ（availableTerminalHeight）とする。負の値にならないこと、不要な再計測をしないこと、
+  // セッション再開時の履歴読み込みなども扱う。
   describe('Terminal Height Calculation', () => {
     const mockedMeasureElement = measureElement as Mock;
     const mockedUseTerminalSize = useTerminalSize as Mock;
@@ -7856,8 +8453,9 @@ describe('AppContainer State Management', () => {
     it('should prevent terminal height from being less than 1', () => {
       const resizePtySpy = vi.spyOn(ShellExecutionService, 'resizePty');
       // Arrange: Simulate a small terminal and a large footer
+      // 準備（Arrange）: 小さな端末と大きなフッターを再現する
       mockedUseTerminalSize.mockReturnValue({ columns: 80, rows: 5 });
-      mockedMeasureElement.mockReturnValue({ width: 80, height: 10 }); // Footer is taller than the screen
+      mockedMeasureElement.mockReturnValue({ width: 80, height: 10 }); // Footer is taller than the screen （フッターが画面より高い）
 
       mockedUseLlmStream.mockReturnValue({
         streamingState: 'idle',
@@ -7883,10 +8481,15 @@ describe('AppContainer State Management', () => {
 
       // Assert: The shell should be resized to a minimum height of 1, not a negative number.
       // The old code would have tried to set a negative height.
+      //
+      // 日本語
+      // 検証（Assert）: シェルは負の値ではなく最小の高さ 1 にリサイズされるべき。
+      // 旧コードは負の高さを設定しようとしていた。
       expect(resizePtySpy).toHaveBeenCalled();
       const lastCall =
         resizePtySpy.mock.calls[resizePtySpy.mock.calls.length - 1];
       // Check the height argument specifically
+      // 高さの引数を個別に確認する
       expect(lastCall[2]).toBe(1);
     });
 
@@ -7968,6 +8571,11 @@ describe('AppContainer State Management', () => {
       // local literal here would move ink's dialogMaxHeight by a row and leave
       // that derivation on the old number — with every assertion on the constant
       // and the formula still green, because neither of them changed.
+      //
+      // 日本語
+      // OpenTUI のポップアップ領域も同じ定数から高さの予算を算出している。ここでローカルのリテラル値を
+      // 使うと ink の dialogMaxHeight だけが 1 行ずれ、その算出側は古い値のまま残る。しかも定数と計算式に
+      // 対するアサーションはどちらも変わっていないので、すべて緑のままになってしまう。
       expect(capturedUIState.staticExtraHeight).toBe(STATIC_EXTRA_HEIGHT);
     });
 
@@ -8075,6 +8683,11 @@ describe('AppContainer State Management', () => {
       // An ownership refusal loads the session WITHOUT its worktree
       // binding — the model is never told the worktree exists, so the lost
       // binding must be visible, not a console.debug.
+      //
+      // 日本語
+      // 所有権の拒否（ownership refusal）があると、セッションはワークツリーの紐付けなしで読み込まれる。
+      // モデルにはワークツリーの存在が知らされないので、紐付けが失われたことは console.debug ではなく
+      // ユーザーに見える形で示さなければならない。
       const historyManager = {
         history: [] as HistoryItem[],
         addItem: vi.fn(),
@@ -8128,6 +8741,7 @@ describe('AppContainer State Management', () => {
         );
       });
       // No worktree context message means no INFO restore notice either.
+      // ワークツリーのコンテキストメッセージがなければ、INFO の復元通知も出ない。
       expect(historyManager.addItem).not.toHaveBeenCalledWith(
         expect.objectContaining({
           type: MessageType.INFO,
@@ -8307,6 +8921,11 @@ describe('AppContainer State Management', () => {
         // config.initialize()), and an unscoped mockReturnValue lets those
         // stale effects call this test's initialize(), inflating the
         // exact-once assertion below.
+        //
+        // 日本語
+        // モックをこのテスト自身の Config に限定する: 以前のテストのマウント時エフェクトがまだ実行中の
+        // ことがあり（本物の config.initialize() を実行する）、限定しない mockReturnValue だと、その古い
+        // エフェクトがこのテストの initialize() を呼び、下の「ちょうど 1 回」のアサーションの回数を水増ししてしまう。
         const owner = vi
           .spyOn(interactiveMods, 'getInteractiveModSession')
           .mockImplementation((config) =>
@@ -8401,6 +9020,9 @@ describe('AppContainer State Management', () => {
       vi.mocked(mockConfig.isCronEnabled).mockReturnValue(true);
       // Scheduler size stays 0: the banner must come from the durable
       // scheduled_tasks.json read alone.
+      //
+      // 日本語
+      // スケジューラーのサイズは 0 のまま: バナーは永続ファイル scheduled_tasks.json の読み込みだけから出なければならない。
       vi.spyOn(mockConfig, 'getCronScheduler').mockReturnValue({
         size: 0,
       } as ReturnType<Config['getCronScheduler']>);
@@ -8452,6 +9074,10 @@ describe('AppContainer State Management', () => {
       );
       // Same pin as the startup variant: the durable read must use the
       // project root, not getTargetDir(), to find this project's tasks.
+      //
+      // 日本語
+      // 起動時のバリエーションと同じ固定: 永続ファイルの読み込みは、このプロジェクトのタスクを見つけるのに
+      // getTargetDir() ではなくプロジェクトルートを使わなければならない。
       expect(readCronTasksMock).toHaveBeenCalledWith(
         mockConfig.getProjectRoot(),
       );
@@ -8462,6 +9088,11 @@ describe('AppContainer State Management', () => {
       // double-mount, which leaks async renders and destabilizes the
       // footer-measurement timing this test depends on. Kept per-test so
       // unrelated tests in this block still exercise the real init gate.
+      //
+      // 日本語
+      // このテスト限定のスタブ: makeFakeConfig().initialize() は React の二重マウントで拒否され、非同期の
+      // レンダーが漏れて、このテストが依存するフッター計測のタイミングを不安定にする。テストごとに
+      // 設定しているので、このブロックの無関係なテストは引き続き本物の初期化ゲートを通る。
       vi.spyOn(mockConfig, 'initialize').mockResolvedValue(undefined);
 
       const historyManager = {
@@ -8489,6 +9120,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Let any pending state updates from useLayoutEffect settle.
+      // useLayoutEffect による保留中の状態更新が落ち着くのを待つ。
       await act(async () => {
         view!.rerender(
           <AppContainer
@@ -8507,6 +9139,11 @@ describe('AppContainer State Management', () => {
       // therefore availableTerminalHeight). Without this, the production
       // same-value short-circuit on setControlsHeight makes the equality
       // assertion pass even when the optimization regresses.
+      //
+      // 日本語
+      // モックの高さを別の値に切り替え、下の「状態だけ」の再レンダーで再計測が起きれば controlsHeight
+      // （ひいては availableTerminalHeight）が変わるようにする。これがないと、本番コードの
+      // setControlsHeight の「同じ値なら何もしない」短絡のおかげで、最適化が壊れても等値アサーションが通ってしまう。
       mockedMeasureElement.mockReturnValue({ width: 80, height: 10 });
 
       historyManager.history = makeTodoHistory('in_progress');
@@ -8524,10 +9161,16 @@ describe('AppContainer State Management', () => {
       // The sticky todo status change (pending → in_progress) must not alter
       // the computed terminal height. Combined with the mock-height swap
       // above, this fails iff the footer was re-measured.
+      //
+      // 日本語
+      // 固定表示の todo の状態変化（pending → in_progress）で、算出される端末の高さが変わってはならない。
+      // 上のモックの高さ切り替えと組み合わせることで、このアサーションはフッターが再計測された場合に限り失敗する。
       expect(capturedUIState.availableTerminalHeight).toBe(heightAfterSettle);
     });
   });
 
+  // 【補足】キーボード入力の検証: 認証中の終了ブロック、Ctrl+C 2 回での終了、進行中リクエストのキャンセル、
+  // Ctrl+B によるシェルツールのバックグラウンド化など。
   describe('Keyboard Input Handling', () => {
     it('should block quit command during authentication', () => {
       mockedUseAuthCommand.mockReturnValue({
@@ -8853,6 +9496,14 @@ describe('AppContainer State Management', () => {
       // tool call's promoteAbortController. ShellExecutionService +
       // shell.ts (covered by PR-1 / PR-2 unit tests) translate the
       // abort reason into a registry-registered BackgroundShellEntry.
+      //
+      // 日本語
+      // キーバインド層の E2E: 実行中のシェルツール呼び出しの最中に Ctrl+B を押すと、そのツール呼び出しの
+      // promoteAbortController に対して abort({ kind: 'background' }) が呼ばれなければならない。
+      // ShellExecutionService と shell.ts（PR-1 / PR-2 の単体テストで検証済み）が、その中断理由を
+      // 登録簿に登録された BackgroundShellEntry に変換する。
+      // 【補足】AbortController は Node.js / ブラウザ標準の中断（キャンセル）の仕組み。abort(reason) で
+      // 紐づく AbortSignal に中断を通知する。ここでは reason でバックグラウンド化を指示している。
       const promoteAc = new AbortController();
       const abortSpy = vi.spyOn(promoteAc, 'abort');
       const executingShell = {
@@ -8886,6 +9537,11 @@ describe('AppContainer State Management', () => {
       // multiple via useKeypress (text buffer, dialogs, etc.); the
       // global one is identifiable by its body — it references the
       // PROMOTE_SHELL_TO_BACKGROUND command we just added.
+      //
+      // 日本語
+      // グローバルなキー入力ハンドラーを探す。AppContainer は useKeypress で複数のハンドラー（テキスト
+      // バッファ、ダイアログなど）を登録する。グローバルなものは本体で判別できる — 今回追加した
+      // PROMOTE_SHELL_TO_BACKGROUND コマンドを参照している。
       const handleKeypress = mockedUseKeypress.mock.calls
         .map((call) => call[0])
         .reverse()
@@ -8897,6 +9553,7 @@ describe('AppContainer State Management', () => {
       expect(handleKeypress).toBeDefined();
 
       // Fire Ctrl+B.
+      // Ctrl+B を発火する。
       const ctrlBKey: Key = {
         name: 'b',
         ctrl: true,
@@ -8977,6 +9634,10 @@ describe('AppContainer State Management', () => {
       // Pin the safety contract: pressing Ctrl+B mid-prompt with no
       // pending tool calls must NOT throw — falls through to the input
       // layer's own Ctrl+B (cursor-left).
+      //
+      // 日本語
+      // 安全性の約束を固定する: 保留中のツール呼び出しがない状態でプロンプト入力中に Ctrl+B を押しても
+      // 例外を投げてはならない — 入力層自身の Ctrl+B（カーソルを左へ）にそのまま渡される。
       mockedUseLlmStream.mockReturnValue({
         streamingState: 'responding',
         submitQuery: vi.fn(),
@@ -9029,6 +9690,12 @@ describe('AppContainer State Management', () => {
       // predicate, the property check alone would mistakenly fire
       // abort({kind:'background'}) on a tool whose service has no
       // promote-handoff handler.
+      //
+      // 日本語
+      // ツール名ごとのガードを固定する: シェル以外の実行中ツールが何らかの理由で `promoteAbortController`
+      // を持っていても（将来のツールへのコピペ、型の取り違え）、Ctrl+B でバックグラウンド化してはならない。
+      // find の条件に `tc.request.name === ToolNames.SHELL` がないと、プロパティの有無だけで判断して、
+      // バックグラウンド引き継ぎ処理を持たないサービスのツールに abort({kind:'background'}) を誤って送ってしまう。
       const fakeNonShellAc = new AbortController();
       const abortSpy = vi.spyOn(fakeNonShellAc, 'abort');
       const executingNonShell = {
@@ -9036,6 +9703,9 @@ describe('AppContainer State Management', () => {
         request: { callId: 'call-other-1', name: 'read_file' },
         // Hostile shape: non-shell tool carries the controller — must
         // be filtered out by the tool-name guard.
+        //
+        // 日本語
+        // 悪意ある形: シェル以外のツールがコントローラーを持っている — ツール名ガードで除外されなければならない。
         promoteAbortController: fakeNonShellAc,
       };
       mockedUseLlmStream.mockReturnValue({
@@ -9082,10 +9752,14 @@ describe('AppContainer State Management', () => {
 
       // The guard MUST suppress the abort even though the AC is
       // structurally present.
+      //
+      // 日本語
+      // AbortController が構造上は存在していても、ガードは中断を抑止しなければならない。
       expect(abortSpy).not.toHaveBeenCalled();
     });
   });
 
+  // 【補足】Ctrl+O で思考（thought）やツール出力の詳細表示を切り替える機能の統合テスト。
   describe('Thinking expansion (Ctrl+O) integration', () => {
     const makeKey = (overrides: Partial<Key>): Key =>
       ({
@@ -9129,6 +9803,9 @@ describe('AppContainer State Management', () => {
 
       // Behavioural: the handler must reach the Ctrl+O code path,
       // which calls refreshStatic → clearTerminal.
+      //
+      // 日本語
+      // 振る舞いの検証: ハンドラーは Ctrl+O の処理経路に到達し、そこで refreshStatic → clearTerminal が呼ばれる。
       mockStdout.write.mockClear();
       handleKeypress!(ctrlO);
       expect(mockStdout.write).toHaveBeenCalledWith(ansiEscapes.clearTerminal);
@@ -9144,12 +9821,24 @@ describe('AppContainer State Management', () => {
       // this source-level guard closes the remaining gap: removing
       // or mutating setThoughtExpanded((prev) => !prev) in AppContainer
       // (e.g. (prev) => true) makes this assertion fail (mutation M1).
+      //
+      // 日本語
+      // 構造の検証（M1）: ハンドラーは状態の反転処理を含んでいなければならない。
+      // この vi.mock('ink') のテスト環境では、mockedUseKeypress.mock.calls から取り出したハンドラーが
+      // setThoughtExpanded を呼んでも、モックの App / TestContextConsumer は再レンダーされない —
+      // act()、async act()、setTimeout、IS_REACT_ACT_ENVIRONMENT をすべて試したが、
+      // capturedThoughtExpanded.allExpanded は false のままだった。コンテキスト → HistoryItemDisplay への
+      // 伝播は MainContent.test.tsx（"fullDetail wiring"）が振る舞いとして検証しているので、このソースレベルの
+      // ガードが残りの穴を埋める: AppContainer の setThoughtExpanded((prev) => !prev) を削除・変更
+      // （例: (prev) => true）するとこのアサーションが失敗する（ミューテーション M1）。
+      // 【補足】「ミューテーション」はわざとコードを壊してテストが失敗するか確かめる手法（mutation testing）を指す。
       expect(handleKeypress!.toString()).toMatch(
         /setThoughtExpanded\(\s*\(prev\)\s*=>\s*!prev/,
       );
     });
   });
 
+  // 【補足】モデル選択ダイアログの開閉状態とアクションがコンテキスト経由で公開されることの検証。
   describe('Model Dialog Integration', () => {
     it('should provide isModelDialogOpen in the UIStateContext', () => {
       mockedUseModelCommand.mockReturnValue({
@@ -9189,6 +9878,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Verify that the actions are correctly passed through context
+      // アクションがコンテキスト経由で正しく渡されていることを確認する
       capturedUIActions.closeModelDialog();
       expect(mockCloseModelDialog).toHaveBeenCalled();
     });
@@ -9200,6 +9890,13 @@ describe('AppContainer State Management', () => {
   // these two state updates landing in the same commit on a real model
   // change — see the comment in AppContainer.tsx around the
   // config.onModelChange subscription and PR #4119 review discussion.
+  //
+  // 日本語
+  // AppContainer の onModelChange の配線に対するテスト。Static ヘッダー
+  // （key = `${historyRemountKey}-${currentModel}`）と、MainContent の段階的再描画（progressive replay）の
+  // リセット（historyRemountKey をキーにする）はどちらも、実際にモデルが変わったときにこの 2 つの状態更新が
+  // 同じコミットで反映されることに依存している — AppContainer.tsx の config.onModelChange 購読付近の
+  // コメントと、PR #4119 のレビュー議論を参照。
   describe('Model change refreshStatic wiring', () => {
     function captureModelChangeListener(config: Config) {
       // Track every subscribe/unsubscribe pair. The CLI test harness
@@ -9211,6 +9908,14 @@ describe('AppContainer State Management', () => {
       // captured callback, regardless of whether ink considers the
       // effect mounted, and assert on the number of subscribe/cleanup
       // calls separately for unsubscribe coverage.
+      //
+      // 日本語
+      // 購読（subscribe）／購読解除（unsubscribe）の組をすべて記録する。CLI のテスト環境は初回レンダーの
+      // 後に ink のレンダラーを破棄し、その際エフェクトのクリーンアップが同期的に走る — しかし捕まえた
+      // コールバックのクロージャは引き続き呼び出せる（そして React の更新キューはリスナー登録とは独立して
+      // いるので、AppContainer の setState も状態を更新する）。そこで ink がエフェクトをマウント中とみなすか
+      // どうかに関係なく、最後に捕まえたコールバックを発火させ、購読解除の検証のために subscribe／cleanup の
+      // 呼び出し回数は別途アサートする。
       const subs: Array<{
         cb: (model: string) => void;
         active: boolean;
@@ -9232,6 +9937,7 @@ describe('AppContainer State Management', () => {
             throw new Error('AppContainer never subscribed to onModelChange');
           }
           // Always fire on the most-recent captured callback.
+          // 常に最後に捕まえたコールバックを発火させる。
           subs[subs.length - 1].cb(model);
         },
         subscribeCount: () => subs.length,
@@ -9242,6 +9948,10 @@ describe('AppContainer State Management', () => {
     // Effects run after the synchronous render returns. Flushing two
     // microtasks lines up the same pattern used by other async tests in
     // this file (search "Let the userMessages-fetching effect resolve").
+    //
+    // 日本語
+    // エフェクトは同期レンダーが返った後に実行される。マイクロタスクを 2 回処理すると、このファイルの
+    // 他の非同期テストと同じパターンになる（"Let the userMessages-fetching effect resolve" で検索）。
     const flushEffects = async () => {
       await Promise.resolve();
       await Promise.resolve();
@@ -9270,6 +9980,23 @@ describe('AppContainer State Management', () => {
       // queued from the listener never produce a follow-up commit. The
       // synchronous side-effect ordering is the part that matters for
       // the bug wenshao flagged.)
+      //
+      // 日本語
+      // Wenshao による PR #4119 の [Critical] 指摘: refreshStatic（historyRemountKey を増やす）と
+      // setCurrentModel が別々のエフェクトに分かれていると、最初のコミットでは新しい currentModel と
+      // 「古い」historyRemountKey の組み合わせになる — MainContent の
+      // <Static key={`${historyRemountKey}-${currentModel}`}> が段階的再描画のリセットより「前に」
+      // 再マウントされ、履歴全体を 1 フレームで一気に出力してしまう。
+      //
+      // 修正では refreshStatic をイベントハンドラー自体の中に移し、両方の副作用（refreshStatic による
+      // clearTerminal + setHistoryRemountKey、そして setCurrentModel）を同じ同期 JS タスク内で実行する。
+      // React 18 以降は、イベントハンドラー的なタスク内の setState をすべて 1 回のコミットにまとめる（バッチ処理）。
+      // ここではリスナーが返った瞬間に mockStdout.write を調べることで、これを同期的に検証する:
+      // clearTerminal がすでに書き込まれていれば、refreshStatic が後の useEffect の tick に回されず、
+      // ハンドラー内で実行されたことが証明される。（ink-testing-library は render() が返るとレンダラーを
+      // 破棄するので、リスナーから積まれた setState は後続のコミットを生まず、コミット後の React 状態を
+      // capturedUIState で観測することはできない。wenshao が指摘したバグにとって重要なのは、同期的な
+      // 副作用の順序のほうである。）
       vi.spyOn(mockConfig, 'getModel').mockReturnValue('model-a');
       const trigger = captureModelChangeListener(mockConfig);
 
@@ -9286,6 +10013,9 @@ describe('AppContainer State Management', () => {
 
       // Synchronous notification → refreshStatic must run BEFORE the
       // notify() call returns (i.e., before any React batch tick).
+      //
+      // 日本語
+      // 同期的な通知 → refreshStatic は notify() 呼び出しが返る「前に」（つまり React のバッチ tick より前に）実行されなければならない。
       trigger.notify('model-b');
 
       expect(mockStdout.write).toHaveBeenCalledWith(ansiEscapes.clearTerminal);
@@ -9370,6 +10100,12 @@ describe('AppContainer State Management', () => {
       // guard to de-dupe redundant notifications. We simulate the
       // StrictMode-style re-fire by calling the listener twice with the
       // same value (e.g. if a deduplicator upstream missed it).
+      //
+      // 日本語
+      // StrictMode は開発時に状態更新関数（updater）を 2 回呼び出す。そのため refreshStatic の副作用は
+      // setState の updater の中に置いてはならない — イベントハンドラー内に置き、重複通知を除くための
+      // ref ガードを付けている。ここでは同じ値でリスナーを 2 回呼び（例: 上流の重複排除が取りこぼした場合）、
+      // StrictMode 的な再発火を再現する。
       vi.spyOn(mockConfig, 'getModel').mockReturnValue('model-a');
       const trigger = captureModelChangeListener(mockConfig);
 
@@ -9400,6 +10136,11 @@ describe('AppContainer State Management', () => {
       // subscribe/cleanup contract were exercised — every subscribe must
       // have paired with a cleanup invocation by the time the renderer
       // tears down.
+      //
+      // 日本語
+      // AppContainer のエフェクトは購読解除関数を返すので、React はアンマウント時や依存値の変化時に
+      // それを呼べる。ここでは購読／クリーンアップの約束の両方が実行されたことを検証する — レンダラーが
+      // 破棄される時点で、すべての購読がクリーンアップの呼び出しと対になっていなければならない。
       vi.spyOn(mockConfig, 'getModel').mockReturnValue('model-a');
       const trigger = captureModelChangeListener(mockConfig);
 
@@ -9421,6 +10162,9 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】巻き戻し（rewind）確定時の処理 handleRewindConfirm の検証。会話履歴の切り詰めと
+  // ファイルの復元（チェックポイント）の組み合わせ、サンドボックス内での制限、失敗時に会話を切り詰めないこと、
+  // 圧縮済みターンや ID が解決できない場合のエラー表示などを確認する。
   describe('handleRewindConfirm', () => {
     it.each(['code', 'both'] as const)(
       'rejects %s file restore in tool sandbox',
@@ -9745,6 +10489,10 @@ describe('AppContainer State Management', () => {
       // The outcome re-report superseded the initial list at commit time;
       // rewinding past the re-report must bring the initial checklist
       // back instead of leaving the stale replacement marker.
+      //
+      // 日本語
+      // 結果の再報告（re-report）はコミット時に最初の一覧を置き換えた。その再報告より前まで巻き戻したら、
+      // 古い置き換えマーカーを残すのではなく、最初のチェックリストが戻らなければならない。
       const firstDisplay = {
         type: 'findings_list',
         findings: [
@@ -9810,6 +10558,11 @@ describe('AppContainer State Management', () => {
       // truncatedUi; the latch re-arms and the next prompt re-announces the
       // still-attached files. We submit once before rewinding to consume
       // the latch, so the re-arm transition is actually exercised.
+      //
+      // 日本語
+      // 告知は巻き戻し先より後ろにあるので、truncatedUi からは除かれる。ラッチ（一度きりのフラグ）が
+      // 再設定され、次のプロンプトでまだ添付されているファイルが再告知される。巻き戻す前に一度送信して
+      // ラッチを消費しておくことで、再設定への遷移が実際に起きるようにしている。
       const history: HistoryItem[] = [
         rewindUserItem(1, 'first prompt', 'prompt-1'),
         { id: 2, type: 'gemini', text: 'first response' },
@@ -9826,6 +10579,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Consume the latch so the rewind's re-arm is a real transition.
+      // ラッチを消費しておき、巻き戻しによる再設定が本当の状態遷移になるようにする。
       capturedUIActions.handleFinalSubmit('first', {
         submittedPrompt: 'first',
       });
@@ -9849,6 +10603,10 @@ describe('AppContainer State Management', () => {
       // Announcement sits before the rewind target, so it survives in
       // truncatedUi; the latch stays consumed and the next prompt does not
       // duplicate the announcement.
+      //
+      // 日本語
+      // 告知は巻き戻し先より前にあるので truncatedUi に残る。ラッチは消費されたままで、
+      // 次のプロンプトでは告知を重複させない。
       const history: HistoryItem[] = [
         rewindUserItem(1, 'first prompt', 'prompt-1'),
         {
@@ -9966,6 +10724,11 @@ describe('AppContainer State Management', () => {
       // also be hit by the mount init effect's un-awaited initialize() IIFE
       // (AgentTool.refreshSubagents calls getGeminiClient in its finally),
       // surfacing as an unhandled rejection.
+      //
+      // 日本語
+      // このテスト限定のスタブ: これがないと、下で例外を投げるようにした getGeminiClient のスパイが
+      // マウント時エフェクトの await されない initialize() IIFE からも呼ばれ（AgentTool.refreshSubagents は
+      // finally で getGeminiClient を呼ぶ）、未処理の拒否として表れてしまう。
       vi.spyOn(mockConfig, 'initialize').mockResolvedValue(undefined);
       const harness = renderRewindHarness();
       vi.spyOn(mockConfig, 'getLlmClient').mockImplementation(() => {
@@ -10023,6 +10786,10 @@ describe('AppContainer State Management', () => {
     it('names an unresolved identity instead of compression, e.g. after a retry', async () => {
       // A retry re-sends the prompt unmarked, so the retained turn keeps its
       // promptId in the UI but has no matching model-history entry.
+      //
+      // 日本語
+      // 再試行（retry）はプロンプトを印なしで再送するので、保持されたターンは UI 上の promptId を持つが、
+      // 対応するモデル履歴の項目はない。
       const harness = renderRewindHarness({
         apiHistory: [
           apiUser('first prompt', 'prompt-1'),
@@ -10047,6 +10814,7 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】/rewind コマンドがどこから来たか（組み込みスラッシュコマンド、IDE など）によって受け入れ可否が変わることの検証。
   describe('rewind command origin admission', () => {
     it('opens the admitted builtin slash rewind during its own artificial responding state', () => {
       mockedUseLlmStream.mockReturnValue({
@@ -10135,6 +10903,7 @@ describe('AppContainer State Management', () => {
     );
   });
 
+  // 【補足】IDE モードが有効なときは巻き戻し選択画面を開かず案内メッセージを出すことの検証。
   describe('IDE mode rewind guard', () => {
     it('shows info message instead of opening rewind selector when IDE mode is enabled', () => {
       const mockAddItem = vi.fn();
@@ -10257,6 +11026,8 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】スキルレビューダイアログを自動で開くかどうかを決める純粋関数 shouldAutoOpenSkillReview の検証。
+  // アイドル中・保留中のスキルあり・自動スキル有効・/memory が閉じている、などの条件の組み合わせを確認する。
   describe('Skill review auto-open gating (shouldAutoOpenSkillReview)', () => {
     const pending = {
       taskId: 'skill-task-1',
@@ -10269,7 +11040,7 @@ describe('AppContainer State Management', () => {
       ],
     };
 
-    /** The baseline where every gate is satisfied and the dialog opens. */
+    /** The baseline where every gate is satisfied and the dialog opens. （すべての条件が満たされ、ダイアログが開く基準状態。） */
     const openable = {
       pending,
       streamingState: StreamingState.Idle,
@@ -10286,6 +11057,10 @@ describe('AppContainer State Management', () => {
       // The state right after "Turn off auto-generated skills": the batch
       // stays pending (turn-off closes without dismissing), so only the live
       // flag keeps it from re-popping.
+      //
+      // 日本語
+      // 「自動生成スキルを無効にする」の直後の状態: バッチは保留のまま（無効化は却下せずに閉じる）なので、
+      // 再表示を防いでいるのはライブのフラグだけ。
       expect(
         shouldAutoOpenSkillReview({ ...openable, autoSkillEnabled: false }),
       ).toBe(false);
@@ -10301,6 +11076,10 @@ describe('AppContainer State Management', () => {
       // The re-enable flow: same inputs as the case above except /memory has
       // been closed (the effect re-runs on isMemoryDialogOpen for exactly
       // this transition), so the pending batch resurfaces.
+      //
+      // 日本語
+      // 再有効化の流れ: 上のケースと同じ入力だが /memory が閉じられている（エフェクトはまさにこの遷移の
+      // ために isMemoryDialogOpen で再実行される）ので、保留中のバッチが再び表示される。
       expect(
         shouldAutoOpenSkillReview({ ...openable, isMemoryDialogOpen: false }),
       ).toBe(true);
@@ -10334,6 +11113,9 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】コンテキストファイル（QWEN.md など）を読み込んだことをユーザーに一度だけ告知する機能の検証（#5267）。
+  // 「ラッチ」（一度告知したら消費されるフラグ）が、巻き戻し・画面クリア・/clear・セッション再開で
+  // 正しく再設定されるかを確認する。
   describe('context files announcement (#5267)', () => {
     const renderAnnouncementHarness = (contextFilePaths: string[]) => {
       const addItem = vi.fn();
@@ -10393,6 +11175,9 @@ describe('AppContainer State Management', () => {
       );
       // The INFO item must be added before the submission is admitted, so it
       // renders above the prompt.
+      //
+      // 日本語
+      // INFO 項目は送信が受け入れられる前に追加され、プロンプトの上に表示されなければならない。
       expect(enqueueMessage).toHaveBeenCalled();
       const announcementIndex = addItem.mock.calls.findIndex(([item]) =>
         isContextFilesAnnouncement(item),
@@ -10446,6 +11231,10 @@ describe('AppContainer State Management', () => {
       // Files attached later in the session (e.g. /directory add) must still
       // get their one-shot notice: the latch is only consumed when something
       // was actually announced.
+      //
+      // 日本語
+      // セッションの途中で後から添付されたファイル（例: /directory add）も一度きりの告知を受けなければ
+      // ならない: ラッチは実際に何かを告知したときにだけ消費される。
       vi.mocked(mockConfig.getContextFilePaths).mockReturnValue(['QWEN.md']);
       capturedUIActions.handleFinalSubmit('again', {
         submittedPrompt: 'again',
@@ -10464,6 +11253,10 @@ describe('AppContainer State Management', () => {
       // Ctrl-L wipes the emitted INFO without a session switch; the latch
       // must re-arm so the still-attached files re-announce on the next
       // prompt.
+      //
+      // 日本語
+      // Ctrl-L はセッションを切り替えずに出力済みの INFO を消す。ラッチは再設定され、
+      // まだ添付されているファイルが次のプロンプトで再告知されなければならない。
       capturedUIActions.handleClearScreen();
 
       capturedUIActions.handleFinalSubmit('again', {
@@ -10477,6 +11270,11 @@ describe('AppContainer State Management', () => {
       // the second initialize() throws inside an un-awaited IIFE, surfacing
       // as an unhandled rejection when this test runs in isolation (-t
       // filtered, watch mode, or sharded runs exit 1 because of it).
+      //
+      // 日本語
+      // このテスト限定のスタブ: React の二重マウントでマウント時の初期化エフェクトが再実行され、2 回目の
+      // initialize() が await されない IIFE 内で例外を投げる。このテストを単独で実行すると（-t での絞り込み、
+      // watch モード、分割実行）それが未処理の拒否として表れ、終了コード 1 になる。
       vi.spyOn(mockConfig, 'initialize').mockResolvedValue(undefined);
 
       mockedUseSessionStats.mockReturnValue({
@@ -10493,6 +11291,10 @@ describe('AppContainer State Management', () => {
       // /clear flows through SessionContext.startNewSession, which swaps
       // the session id. The effect must re-arm the latch so the new
       // session's first prompt re-announces the still-attached files.
+      //
+      // 日本語
+      // /clear は SessionContext.startNewSession を通り、セッション ID を差し替える。エフェクトはラッチを
+      // 再設定し、新しいセッションの最初のプロンプトでまだ添付されているファイルを再告知しなければならない。
       mockedUseSessionStats.mockReturnValue({
         stats: { sessionId: 'session-b' },
         seedPromptCount: vi.fn(),
@@ -10545,6 +11347,10 @@ describe('AppContainer State Management', () => {
       // wrapper: the rebuilt history has no announcement (the INFO is
       // UI-only and never persisted), so the latch stays armed and the
       // next prompt announces.
+      //
+      // 日本語
+      // 起動時の再開経路は、整合を取るラッパーを通らなければならない: 再構築された履歴には告知がない
+      // （INFO は UI 専用で永続化されない）ので、ラッチは有効なままで次のプロンプトが告知する。
       await vi.waitFor(() => {
         expect(loadHistory).toHaveBeenCalled();
       });
@@ -10561,6 +11367,12 @@ describe('AppContainer State Management', () => {
       // Seeding the resume from a bare user-message count therefore
       // re-mints the id the last resumed turn wears; the seed must come
       // from the highest claimed turn (+1 for the pre-increment mint).
+      //
+      // 日本語
+      // ACP とヘッドレスモードは `sessionId########<n>` を 1 始まりで採番し、記録を書かないターンは
+      // 飛ばす。一方 TUI の採番は前置インクリメント（pre-increment）である。そのため、ユーザーメッセージの
+      // 単純な件数から再開時の初期値を決めると、最後に再開したターンが使っている ID を再び採番してしまう。
+      // 初期値は使用済みの最大のターン番号から取らなければならない（前置インクリメントの採番なので +1）。
       const sessionId = mockConfig.getSessionId();
       const seedPromptCount = vi.fn();
       mockedUseSessionStats.mockReturnValue({
@@ -10604,6 +11416,11 @@ describe('AppContainer State Management', () => {
       // then `${sessionId}########4`, above every id the transcript wears.
       // The visible Prompts statistic seeds from the user-turn count (3), not
       // the mint seed (S1).
+      //
+      // 日本語
+      // 記録件数の 3 ではなく 4 を初期値にする: そうすると次の前置インクリメントの採番は
+      // `${sessionId}########4` になり、トランスクリプトが使っているどの ID よりも大きくなる。
+      // 画面に表示される Prompts の統計値は（採番の初期値ではなく）ユーザーターン数の 3 から始まる（S1）。
       await vi.waitFor(() => {
         expect(seedPromptCount).toHaveBeenCalledWith(4, 3);
       });
@@ -10613,6 +11430,7 @@ describe('AppContainer State Management', () => {
       const { addItem } = renderAnnouncementHarness(['QWEN.md']);
 
       // Blank submissions are dropped downstream and never reach the model.
+      // 空白だけの送信は下流で捨てられ、モデルには届かない。
       capturedUIActions.handleFinalSubmit('   ', {
         submittedPrompt: '   ',
       });
@@ -10648,6 +11466,10 @@ describe('AppContainer State Management', () => {
 
       // Skills are expanded into a submit_prompt that reaches the model, so
       // the announcement must attach to this turn, not a later plain prompt.
+      //
+      // 日本語
+      // スキルはモデルに届く submit_prompt に展開されるので、告知は後の通常プロンプトではなく
+      // このターンに付けなければならない。
       capturedUIActions.handleFinalSubmit('/feat-dev implement X', {
         submittedPrompt: '/feat-dev implement X',
       });
@@ -10673,6 +11495,9 @@ describe('AppContainer State Management', () => {
       vi.spyOn(mockConfig, 'isSafeMode').mockReturnValue(false);
       // Pin distinct sentinels for same-typed slots 4 and 7 so a
       // positional swap is caught.
+      //
+      // 日本語
+      // 同じ型の引数スロット 4 と 7 に区別できる目印の値を固定し、位置の入れ替わりを検出できるようにする。
       vi.spyOn(mockConfig, 'getExtensionContextFilePaths').mockReturnValue([
         'ext-context.md',
       ]);
@@ -10701,6 +11526,9 @@ describe('AppContainer State Management', () => {
 
       // performMemoryRefresh is the 12th arg (index 11) passed to
       // useLlmStream by AppContainer.
+      //
+      // 日本語
+      // performMemoryRefresh は AppContainer が useLlmStream に渡す 12 番目の引数（インデックス 11）。
       const calls = mockedUseLlmStream.mock.calls;
       const performMemoryRefresh = calls[
         calls.length - 1
@@ -10725,6 +11553,9 @@ describe('AppContainer State Management', () => {
     });
   });
 
+  // 【補足】他の qwen セッションから届くピアメッセージ（cross-session messages）の検証。
+  // 受信メッセージは前処理なしの Teammate 経路で送信されること、保留（hold）・拒否（refuse）ポリシーの
+  // ライブ反映、受領通知（receipt）を transcript に表示する文言、大量受信時に履歴が際限なく増えないことなどを確認する。
   describe('cross-session peer messages', () => {
     afterEach(() => {
       peerMessagingHolder.current = null;
@@ -10830,6 +11661,12 @@ describe('AppContainer State Management', () => {
       // arms no timer at all, so without this trigger an edit to `1m`
       // leaves the backlog held until session exit -- no expired receipt
       // for the sender -- while `/peers` counts down from the new value.
+      //
+      // 日本語
+      // ピア関連の 2 つの設定はどちらもライブで再読み込みされ、どちらもすでに保留中のメッセージに対する
+      // ゲートの判断を変える。`never` で保留するとタイマーはまったく設定されないので、このきっかけがないと、
+      // 設定を `1m` に変えても溜まったメッセージはセッション終了まで保留されたまま（送信側には期限切れの
+      // 受領通知も届かない）になり、その一方で `/peers` は新しい値からカウントダウンを表示してしまう。
       const peer = makePeerMessaging();
       peerMessagingHolder.current = peer.value;
       const settingsWith = (crossSessionHeldExpiry: string) =>
@@ -10874,6 +11711,12 @@ describe('AppContainer State Management', () => {
       // `crossSessionInbound` from `hold` to `refuse` would never have the
       // parked backlog settled as `denied`, leaving senders with no
       // receipt for messages the new policy is supposed to have handled.
+      //
+      // 日本語
+      // エフェクトは解析済みの有効期限「と」ポリシーをキーにする。ポリシーの方はエフェクト本体のどこでも
+      // 参照されないので、依存配列から外しても何も警告されない — しかしユーザーが `crossSessionInbound` を
+      // `hold` から `refuse` にライブで変更しても、保留中のメッセージが `denied` として処理されなくなり、
+      // 新しいポリシーで処理されたはずのメッセージについて送信側に受領通知が届かなくなる。
       const peer = makePeerMessaging();
       peerMessagingHolder.current = peer.value;
       const settingsWith = (crossSessionInbound: string) =>
@@ -10968,6 +11811,11 @@ describe('AppContainer State Management', () => {
       // refuse policy, so it must key on the parsed lifetime and the
       // policy -- not on any settings-file edit, which would discard the
       // user's backlog on an unrelated key.
+      //
+      // 日本語
+      // `reevaluate` は refuse ポリシーのもとで保留中のメッセージを `denied` として処理することもあるので、
+      // 解析済みの有効期限とポリシーをキーにしなければならない — 設定ファイルの任意の編集をキーにすると、
+      // 無関係なキーの変更でユーザーの保留メッセージを捨ててしまう。
       const peer = makePeerMessaging();
       peerMessagingHolder.current = peer.value;
       const settingsWith = (version: string) =>
@@ -11012,6 +11860,12 @@ describe('AppContainer State Management', () => {
       // `@path` in peer-authored content would read files into the
       // context with no user interaction. The one-liner rides along as
       // the display projection, never as the model's copy.
+      //
+      // 日本語
+      // ピア経路は項目に印を付け、drain が前処理なしの Teammate 送信タイプで送信するようにする —
+      // ユーザーテキストとしてキューに積むと、ピアが書いた内容中の `@path` によって、ユーザーの操作なしに
+      // ファイルがコンテキストへ読み込まれてしまう。1 行の表示は表示用の投影として添えられるだけで、
+      // モデルが受け取る本文には決してならない。
       const addMessage = vi.fn();
       const addPeerMessage = vi.fn();
       mockedUseMessageQueue.mockReturnValue({
@@ -11050,6 +11904,7 @@ describe('AppContainer State Management', () => {
       );
       expect(addMessage).not.toHaveBeenCalled();
       // close() settles still-queued entries; it needs the live depth.
+      // close() はまだキューにある項目を処理する。そのためにはライブのキュー深さが必要。
       expect(peer.value.setQueuedPeerCount).toHaveBeenCalledWith(
         expect.any(Function),
       );
@@ -11073,6 +11928,20 @@ describe('AppContainer State Management', () => {
       // drain at all here. Reading the call site out of the component's own
       // source is what is left, and it is a real witness: removing
       // `peerMessaging` from this call makes the assertion fail.
+      //
+      // 日本語
+      // 破棄の振る舞い自体は 'Queued submission drain' の `renderHook` テストで検証済みだが、そこは
+      // `peerMessaging` を直接注入しているので、ロジックは証明しても、コンテナがハンドルを渡していること
+      // については何も証明しない。その 1 つのプロパティを削除すると drain には `peerMessaging === undefined`
+      // が渡り、オプショナル呼び出しが短絡し、`/clear` で置き換えられたセッション宛てのエンベロープが
+      // 後継のセッションに送信されてしまう: これはまさに固定チェックが防ぐための回帰で、しかもフック単位の
+      // テストはすべて緑のままになる。
+      //
+      // 振る舞いではなく構造で検証する理由は、'Thinking expansion' の Ctrl+O ガードに記録したものと同じ:
+      // このテスト環境ではマウント時エフェクトの `setConfigInitialized(true)` がツリーを再レンダーせず、
+      // drain はそれを前提条件にしているので、レンダーした AppContainer はここでは drain に到達できない。
+      // 残る手段はコンポーネント自身のソースから呼び出し箇所を読むことで、それは確かな証拠になる:
+      // この呼び出しから `peerMessaging` を削除するとアサーションが失敗する。
       const drainCall = /useQueuedSubmissionDrain\(\{([^}]*)\}/.exec(
         AppContainer.toString(),
       );
@@ -11083,6 +11952,10 @@ describe('AppContainer State Management', () => {
     it('refuses peer frames once the pending backlog reaches the cap', () => {
       // Frames arrive at socket speed but drain at one per turn; without
       // the guard a busy session's queue grows without bound.
+      //
+      // 日本語
+      // フレームはソケットの速度で届くが、取り出しは 1 ターンに 1 件。ガードがないと、
+      // 忙しいセッションのキューは際限なく大きくなる。
       const addPeerMessage = vi.fn();
       mockedUseMessageQueue.mockReturnValue({
         removeGoalTurns: vi.fn().mockReturnValue([]),
@@ -11161,6 +12034,7 @@ describe('AppContainer State Management', () => {
           .filter((text) => text.startsWith('Message to '));
 
       // The common case: delivered straight away. Nothing to say.
+      // よくあるケース: すぐに配達された。何も表示しない。
       act(() => {
         peer.emitReceipt({
           status: 'delivered',
@@ -11185,6 +12059,7 @@ describe('AppContainer State Management', () => {
       );
 
       // The user over there released it: that ends a hold they saw.
+      // 相手側のユーザーがそれを解放した: 相手が見ていた保留が終わったことを意味する。
       act(() => {
         peer.emitReceipt({
           status: 'delivered',
@@ -11213,6 +12088,11 @@ describe('AppContainer State Management', () => {
       // turned it away at admission. This transcript line is the only
       // place that distinction reaches a person, so it is what makes the
       // two answers different rather than two words for the same thing.
+      //
+      // 日本語
+      // 拒否（refused）は辞退（declined）とは違う: 誰もこれを見ておらず、受け入れ時に設定が弾いた。
+      // この違いが人に伝わるのはトランスクリプトのこの行だけなので、この行こそが 2 つの返答を
+      // 同じことの言い換えではなく別のものにしている。
       act(() => {
         peer.emitReceipt({
           status: 'refused',
@@ -11228,6 +12108,7 @@ describe('AppContainer State Management', () => {
       expect(notices()[3]).not.toContain('declined');
 
       // A stale address is named as such, never as a human's decision.
+      // 古い宛先はそのように表示し、決して人間の判断としては表示しない。
       act(() => {
         peer.emitReceipt({
           status: 'misaddressed',
@@ -11242,6 +12123,10 @@ describe('AppContainer State Management', () => {
 
       // An accepted message that expired was never held: the wire text
       // for 'expired' speaks of a held message and must not be reused.
+      //
+      // 日本語
+      // 受け入れ済みで期限切れになったメッセージは保留されていなかった: 'expired' 用の通信テキストは
+      // 保留されたメッセージについて述べているので、使い回してはならない。
       act(() => {
         peer.emitReceipt({
           status: 'expired',
@@ -11268,6 +12153,10 @@ describe('AppContainer State Management', () => {
       // Expired with no delivery at all now means only that the message
       // arrived as that session was shutting down: a full queue is a drop
       // with a reason of its own.
+      //
+      // 日本語
+      // 一度も配達されずに期限切れになった場合は、今では「そのセッションが終了処理中に届いた」ことだけを
+      // 意味する: キューが満杯の場合は、独自の理由を持つ破棄（drop）として扱われる。
       act(() => {
         peer.emitReceipt({
           status: 'expired',
@@ -11281,6 +12170,11 @@ describe('AppContainer State Management', () => {
       // Disjunctive: `previous` records what this sender heard, and a
       // `held` receipt can be lost to the outbound ceiling under exactly
       // the flood this feature is about, so a live peer can land here.
+      //
+      // 日本語
+      // どちらとも取れる文言にしている: `previous` はこの送信側が受け取った内容を記録しているが、
+      // `held` の受領通知は、まさにこの機能が扱う大量送信の状況で送信上限によって失われうるので、
+      // 生きているピアでもここに来ることがある。
       expect(notices()[7]).toContain('shutting down, or could not keep it');
       expect(notices()[7]).toContain('Retry once it is idle');
     });
@@ -11313,10 +12207,17 @@ describe('AppContainer State Management', () => {
       );
       // A repeat means the text is already over there, so advising a fold
       // would have the model reword it and deliver the instruction twice.
+      //
+      // 日本語
+      // 繰り返し（repeat）は、テキストがすでに相手側にあることを意味する。ここで「まとめて送り直す」よう
+      // 助言すると、モデルが言い換えて同じ指示を 2 回届けてしまう。
       expect(notices()[0]).not.toContain('Treat it as unsent');
 
       // One receipt can stand for a burst, so the line counts rather than
       // repeating itself.
+      //
+      // 日本語
+      // 1 つの受領通知が連続した複数件を表すことがあるので、行を繰り返すのではなく件数で表す。
       act(() => {
         peer.emitReceipt({
           status: 'dropped',
@@ -11335,6 +12236,7 @@ describe('AppContainer State Management', () => {
       );
 
       // A receipt from a build that named no reason still says enough.
+      // 理由を示さないビルドからの受領通知でも、十分な情報を伝える。
       act(() => {
         peer.emitReceipt({
           status: 'dropped',
@@ -11381,9 +12283,14 @@ describe('AppContainer State Management', () => {
       );
       // The trust category leads, as it does on both sibling lines: a
       // peer-chosen name alone could read as the user's own session.
+      //
+      // 日本語
+      // 両隣の行と同じく、信頼区分が先頭に来る: ピアが選んだ名前だけだと、
+      // ユーザー自身のセッションと誤解されかねない。
       expect(notices()[0]).toContain('another session');
 
       // The count of what one line stands for, so a flood stays one line.
+      // 1 行が何件分を表すかの件数。大量に届いても 1 行のままにする。
       act(() => {
         peer.emitDropped({
           frame,
@@ -11400,10 +12307,17 @@ describe('AppContainer State Management', () => {
       );
       // The count is a session-wide total once the notice budget is
       // spent, so it must not be labelled as this sender's own.
+      //
+      // 日本語
+      // 通知の予算を使い切った後は、件数はセッション全体の合計になるので、
+      // この送信側だけの件数としてラベル付けしてはならない。
       expect(notices()[1]).not.toContain('similar');
 
       // A controller is named by the label its user gave it, never by
       // anything the sender wrote.
+      //
+      // 日本語
+      // コントローラーは、送信側が書いた内容ではなく、そのユーザーが付けたラベルで呼ぶ。
       act(() => {
         peer.emitDropped({
           frame,
@@ -11471,6 +12385,7 @@ describe('AppContainer State Management', () => {
       expect(noticeCount()).toBe(1);
 
       // /peers accept b — the set changed, but nothing new was held.
+      // /peers accept b — 集合は変わったが、新たに保留されたものはない。
       act(() => {
         peer.emitHeld([heldMessage('a')]);
       });
@@ -11548,6 +12463,10 @@ describe('AppContainer State Management', () => {
       // Once the hold buffer is full, every further frame evicts the
       // oldest while carrying a fresh id; announcing those would add a
       // history item (and a re-render) per frame without bound.
+      //
+      // 日本語
+      // 保留バッファが満杯になると、以降のフレームは新しい ID を持ったまま最も古いものを押し出していく。
+      // それらを告知すると、フレームごとに履歴項目（と再レンダー）が際限なく増えてしまう。
       const addItem = mockedUseHistory().addItem as Mock;
       const peer = makePeerMessaging();
 
@@ -11570,6 +12489,7 @@ describe('AppContainer State Management', () => {
       expect(noticeCount()).toBe(1);
 
       // A genuine growth still announces.
+      // 本当に増えた場合は引き続き告知する。
       act(() => {
         peer.emitHeld([heldMessage('b'), heldMessage('c'), heldMessage('d')]);
       });
@@ -11578,6 +12498,8 @@ describe('AppContainer State Management', () => {
   });
 });
 
+// 【補足】文字列配列から重複を除き、最初（＝最新）の出現だけを残すユーティリティ dedupeNewestFirst の単体テスト。
+// AppContainer.tsx で ↑ キーの入力履歴（userMessages）を作るときに使われる。
 describe('dedupeNewestFirst', () => {
   it('returns empty array for empty input', () => {
     expect(dedupeNewestFirst([])).toEqual([]);

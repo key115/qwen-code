@@ -9,6 +9,16 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 
 use super::mouse::DragButton;
 
+// 【補足】このファイルの役割: バックグラウンドにあるアプリの特定ウィンドウへ、前面に出さずに
+// マウスクリックを届けるための「ネイティブ形式」のポインターイベントを組み立てて送る。
+// AppKit の NSEvent でイベントを作り、その中身の CGEvent に WindowServer 用のフィールド
+// （ウィンドウ ID・ウィンドウ内座標など）を書き込んでから、対象プロセス（PID）宛てに直接送信する。
+// また、入力前の準備通知（アクティブ化／キーフォーカス返却）も focus_events() で生成する。
+// 呼び出し元: click_button は tools/click.rs と tools/select_text.rs、focus_events は
+// input/skylight.rs の post_focus_preparation から呼ばれる。
+
+// 【補足】Objective-C から見た CGEvent 構造体を表す不透明型。msg_send! の型検査
+// （RefEncode）を通すため、`__CGEvent` 構造体へのポインタとしてエンコードを宣言している。
 #[repr(C)]
 pub(super) struct ObjcCGEvent(c_void);
 
@@ -32,6 +42,10 @@ extern "C" {
     fn CGEventSetTimestamp(event: *mut c_void, timestamp: u64);
 }
 
+// 【補足】1 つのマウスイベントを生成する。kind は NSEventType の値（1/2=左ボタン押下/解放 など）、
+// point は画面座標、local はウィンドウ内座標。整数フィールド 3 はボタン番号、7 はマウスイベントの
+// サブタイプ、91/92 は宛先ウィンドウ ID【推測: WindowServer がウィンドウへ配送するためのフィールド】。
+// CFRetain は NSEvent が autoreleasepool で解放された後も CGEvent を保持し続けるため。
 fn native_event(
     kind: usize,
     button: i64,
@@ -65,6 +79,10 @@ fn native_event(
     })
 }
 
+// 【補足】入力前の準備（app_focus.rs の Preparation）に対応する通知イベントを作る。
+// クリックは含めない（テスト background_*_never_adds_a_mouse_click が保証）。
+// - ReturnKeyFocus: 種類 21・サブタイプ 0x8000 のキーフォーカス返却通知
+// - Activate: 種類 13（AppKitDefined）・サブタイプ 1（アプリのアクティブ化）通知を対象ウィンドウ宛てに
 pub(super) fn focus_events(
     preparation: super::app_focus::Preparation,
     window_id: u32,
@@ -90,11 +108,14 @@ pub(super) fn focus_events(
     Ok(vec![notification])
 }
 
+// 【補足】押下と解放を 1 組として識別するイベント番号の連番。AtomicI64 でスレッド安全に採番する。
 fn next_event_number() -> isize {
     static NUMBER: AtomicI64 = AtomicI64::new(1);
     NUMBER.fetch_add(1, Ordering::Relaxed) as isize
 }
 
+// 【補足】イベントのタイムスタンプを現在時刻（起動からのナノ秒）に更新して PID 宛てに送る。
+// まず SkyLight の非公開経路（post_to_pid）を試し、失敗したら公開 API の post_to_pid にフォールバックする。
 pub(super) fn post(pid: i32, event: &CGEvent) {
     unsafe {
         let mut clock: libc::timespec = std::mem::zeroed();
@@ -110,6 +131,10 @@ pub(super) fn post(pid: i32, event: &CGEvent) {
     }
 }
 
+// 【補足】指定ウィンドウの座標を count 回クリックする（count=2 ならダブルクリック）。
+// 1. 押下・解放イベントを全部先に組み立てる（途中で生成に失敗しても何も送らないため）。
+// 2. prepare_background_pointer で対象の妥当性確認と準備通知を行う。
+// 3. 20ms 間隔で順に送信する。
 pub(crate) fn click_button(
     pid: i32,
     window_id: u32,
@@ -157,6 +182,7 @@ pub(crate) fn click_button(
     Ok(())
 }
 
+// 【補足】テスト。イベントを生成するだけで実際には送信せず、種類・フラグ・フィールド値を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;

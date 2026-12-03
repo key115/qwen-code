@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「はじめに（Tips for getting started）」の番号付きヒントを表示するコンポーネント。
+// QWEN.md などのコンテキストファイル（DEFAULT_CONTEXT_FILENAME）がまだ 1 つも読み込まれていなければ、
+// 「それを作ってカスタマイズしよう」という 1 番目のヒントを追加し、以降の番号を 1 つずつずらす。
+// 【補足】このパッケージ内ではテスト以外からの import が見当たらず、起動時のヒントは現在 QwenCodeWelcomeHeader.tsx 側が
+// 担っている（このコンポーネントは旧来の表示が残っているもの）【推測】。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../semantic-colors.js';

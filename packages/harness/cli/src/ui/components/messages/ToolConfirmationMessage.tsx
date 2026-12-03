@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ツール実行の「承認ダイアログ」本体のコンポーネント。
+// AI エージェントがシェル実行・ファイル編集・MCP ツール呼び出しなどをする前に、
+// ユーザーへ「許可する／今回だけ／常に許可／拒否」などの選択肢を見せ、結果をコアへ返す。
+// 主な呼び出し元: ui/permissions/PermissionQueue.tsx（BaseTabDialog の中に埋め込む）と
+// ui/components/PendingToolConfirmationQueue.tsx。
+// 本文の描画は confirmation-bodies.tsx、選択肢の生成は confirmationOptions.ts に委譲し、
+// ここはキー操作・状態管理・高さ計算・結果送信（useToolActions().confirm）をまとめて担う。
+// 【補足】Ink は React でターミナル UI を描くライブラリ。<Box> は div 相当、<Text> は文字列表示。
 import type React from 'react';
 import { useThemeRevision } from '../../hooks/useThemeRevision.js';
 import { useEffect, useMemo, useCallback, useRef, useState } from 'react';
@@ -76,6 +84,10 @@ import {
   getExtraInfoLines,
 } from './confirmation-bodies.js';
 
+// 【補足】props の主な意味: callId はコア側で保留中のツール呼び出しを識別する ID、
+// confirmationDetails は種別（edit/exec/mcp/info/workflow など）ごとの確認内容。
+// type フィールドで分岐するユニオン型（discriminated union）なので、switch で type を見ると
+// TypeScript がそのケースで使えるフィールドを自動で絞り込む（Java の sealed interface + instanceof に近い）。
 export interface ToolConfirmationMessageProps {
   callId: string;
   confirmationDetails: SerializableConfirmationDetails;
@@ -106,6 +118,12 @@ export const ToolConfirmationMessage: React.FC<
   toolName,
   onDismiss,
 }) => {
+  // 【補足】以下の useState はこのダイアログ内だけの UI 状態。
+  // - mcpDetailsExpansionState: MCP ツール詳細（引数・説明・スキーマ）の展開状態。callId と組で持つので、
+  //   次のツール確認に切り替わったとき前の展開状態が持ち越されない。
+  // - isCancelling: キャンセル操作を次の描画周期まで遅らせるためのフラグ（下の useEffect 参照）。
+  // - typeSomethingActive: 「Type Something」（モデルへ理由を書いて拒否する）入力欄が選択中か。
+  // - showRawWorkflowScript / editedWorkflowScript: ワークフロー確認時のスクリプト表示と、外部エディターで編集した結果。
   const themeRevision = useThemeRevision();
   const { confirm } = useToolActions();
   const { stdin, setRawMode } = useStdin();
@@ -131,6 +149,11 @@ export const ToolConfirmationMessage: React.FC<
   // ResizeObserver の循環的な更新を避けるための、セキュリティ警告の高さの静的な見積もり。
   const SECURITY_WARNING_ESTIMATED_HEIGHT = 4;
 
+  // 【補足】偽装 URL（deceptive URL）の検出。info 種別なら渡された URL 一覧、exec 種別ならコマンド文字列から
+  // 正規表現で http(s) URL を抜き出し、getDeceptiveUrlDetails で国際化ドメイン（Punycode）による
+  // 見た目のなりすまし（例: ラテン文字に似たキリル文字を使ったホスト名）がないか調べる。
+  // 見つかればダイアログ内に警告を表示し、ユーザーが誤って危険な宛先を許可するのを防ぐ。
+  // useMemo は依存配列の値が変わったときだけ再計算する React のメモ化フック。
   const deceptiveUrlWarnings = useMemo(() => {
     const urls: string[] = [];
     if (confirmationDetails.type === 'info' && confirmationDetails.urls) {
@@ -173,6 +196,9 @@ export const ToolConfirmationMessage: React.FC<
   const settings = useSettings();
   const activeTheme = themeManager.getActiveTheme();
 
+  // 【補足】ask_user（ユーザーへの質問）や exit_plan_mode（計画承認）のように、独自のダイアログで
+  // 選択肢やキー操作を自前で処理するツールなら true。true のときはこのコンポーネントの
+  // ラジオボタンや Escape ハンドラーを使わず、子ダイアログに任せる。
   const handlesOwnUI = isOwnUITool(confirmationDetails.type);
 
   // Text buffer for "Type Something" text input
@@ -183,6 +209,9 @@ export const ToolConfirmationMessage: React.FC<
     viewport: inputLayout.viewport,
     singleLine: true,
   });
+  // 【補足】useRef に最新の入力状態を毎回書き込んでおき、useCallback 内（clearInlineInputIfPresent）から
+  // 古いクロージャーの値ではなく最新値を読めるようにしている。
+  // 入力欄に文字があるときの Escape / Ctrl+C は「入力を消す」だけにし、ダイアログを閉じないための仕組み。
   const inlineInputRef = useRef({ isActive: false, text: '' });
   inlineInputRef.current = {
     isActive: typeSomethingActive,
@@ -198,6 +227,9 @@ export const ToolConfirmationMessage: React.FC<
     return false;
   }, [setBufferText]);
 
+  // 【補足】ユーザーの選択結果（outcome）と付加情報（payload: 拒否理由、編集済みスクリプトなど）を
+  // useToolActions().confirm() でコアへ送る。confirm は Promise を返すが、ここでは待たずに（void）
+  // 失敗時だけログに記録する。送信先は ui/contexts/ToolActionsContext.tsx の Provider が決める。
   const handleConfirm = useCallback(
     (outcome: ToolConfirmationOutcome, payload?: ToolConfirmationPayload) => {
       void confirm(callId, outcome, payload).catch((error: unknown) => {
@@ -215,6 +247,12 @@ export const ToolConfirmationMessage: React.FC<
     setEditedWorkflowScript(undefined);
   }, [callId]);
 
+  // 【補足】ワークフローのスクリプトを外部エディター（vim 等）で編集する処理。
+  // 1. OS の一時ディレクトリに専用ディレクトリを作る（mkdtemp）。
+  // 2. スクリプトを本人だけ読める権限（0o600）で書き出す。ファイル名の / や \ は - に置換しパス操作を防ぐ。
+  // 3. エディターを開き、閉じられたら内容を読み戻して editedWorkflowScript に保存し、生スクリプト表示に切り替える。
+  // 4. 成否にかかわらず finally で一時ディレクトリを削除する。
+  // 編集済みスクリプトは「今回だけ許可」選択時に payload として送られる（handleSelect 参照）。
   const handleOpenWorkflowScriptEditor = useCallback(async () => {
     if (confirmationDetails.type !== 'workflow') return;
     const script = editedWorkflowScript ?? confirmationDetails.script;
@@ -244,6 +282,10 @@ export const ToolConfirmationMessage: React.FC<
     getPreferredEditor,
   ]);
 
+  // 【補足】MCP（Model Context Protocol）ツールの詳細テキストを組み立てる。
+  // 呼び出し引数・ツール説明・入力スキーマを JSON 整形して連結する。外部 MCP サーバー由来の文字列は
+  // 信頼できないので stripUnsafeCharacters で制御文字などを除き、ターミナル表示の乗っ取りを防ぐ。
+  // Ctrl+O（app:showMoreLines）で展開・折りたたみされる。
   const mcpToolDetailsText = useMemo(() => {
     if (confirmationDetails.type !== 'mcp') {
       return null;
@@ -329,6 +371,12 @@ export const ToolConfirmationMessage: React.FC<
     setTypeSomethingActive(isTypeSomething);
   }, []);
 
+  // 【補足】ラジオボタンで選択肢が確定（Enter / 数字キー）したときの分岐:
+  // - Type Something: 入力テキストを拒否理由（cancelFeedback）としてモデルへ返す。空なら何もしない。
+  // - View raw script: ワークフローの生スクリプト表示を切り替えるだけ（承認はしない）。
+  // - Cancel: isCancelling 経由で遅延キャンセル。
+  // - それ以外（ProceedOnce / ProceedAlways… など）: そのまま confirm。ワークフローを編集済みなら
+  //   編集後のスクリプトを payload に載せ、元のパスや名前は使わない（undefined）。
   const handleSelect = useCallback(
     (item: ToolConfirmationOutcome) => {
       if (item === TYPE_SOMETHING_VALUE) {
@@ -386,6 +434,8 @@ export const ToolConfirmationMessage: React.FC<
     [handleConfirm, buffer.pastedContent],
   );
 
+  // 【補足】表示する選択肢一覧。getConfirmationOptions（confirmationOptions.ts）が種別に応じた基本の選択肢を作り、
+  // ワークフローの場合だけ「View raw script」のラベルを表示状態に合わせて書き換える。
   const memoizedOptions = useMemo(() => {
     const baseOptions = getConfirmationOptions(confirmationDetails);
     if (confirmationDetails.type !== 'workflow') {
@@ -551,6 +601,9 @@ export const ToolConfirmationMessage: React.FC<
     isFocused,
   );
 
+  // 【補足】本文（差分やコマンドなど）に使える高さを計算する。ターミナルの残り行数から、質問文・選択肢数・
+  // 入力欄・警告などが占める行数を引く。最低 2 行は確保する。
+  // これがないと長い差分で選択肢が画面外に押し出され、ユーザーが選べなくなる。
   const availableBodyContentHeight = useCallback(() => {
     if (availableTerminalHeight === undefined) {
       return undefined;
@@ -602,6 +655,10 @@ export const ToolConfirmationMessage: React.FC<
     config,
   ]);
 
+  // 【補足】確認種別ごとに「質問文」と「本文」を作る中心部分。
+  // ask_user / exit_plan_mode は専用ダイアログ全体を本文として返し、選択肢は空（子が自前で持つ）。
+  // その他は confirmation-bodies.tsx の render*Body 関数に委譲する。
+  // void themeRevision は依存配列にテーマ変更を含め、テーマ切り替え時に再描画させるための記述。
   const { question, bodyContent, options, securityWarnings, initialIndex } =
     useMemo<{
       question: React.ReactNode;
@@ -784,6 +841,8 @@ export const ToolConfirmationMessage: React.FC<
       editedWorkflowScript,
     ]);
 
+  // 【補足】選択肢 1 行分の描画。ラベルに加え、スコープタグ（例: [project] / [user] など許可ルールの保存先）を付け、
+  // Type Something が選ばれている間はその下にフィードバック入力欄を表示する。
   const renderRadioItem = useCallback(
     (
       item: RadioSelectItem<ToolConfirmationOutcome>,
@@ -831,6 +890,7 @@ export const ToolConfirmationMessage: React.FC<
     ],
   );
 
+  // 【補足】生スクリプト表示中だけ「Ctrl+X で実行前に編集」のヒントを出す。
   const workflowSelectionHint = useMemo(() => {
     if (confirmationDetails.type !== 'workflow') {
       return null;
@@ -850,6 +910,8 @@ export const ToolConfirmationMessage: React.FC<
   }
 
   if (confirmationDetails.type === 'edit') {
+    // 【補足】ユーザーが「外部エディターで修正」を選び、エディター起動中の状態。
+    // 選択肢は出さず、エディターを保存して閉じるよう促す表示だけにする。
     if (confirmationDetails.isModifying) {
       return (
         <Box

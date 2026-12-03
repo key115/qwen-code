@@ -12,10 +12,22 @@ import * as path from 'node:path';
 import { FileDiscoveryService } from './fileDiscoveryService.js';
 import { BRAND_IGNORE_FILE_NAME } from '../config/constants.js';
 
+// 【補足】このファイルの役割: fileDiscoveryService.ts の FileDiscoveryService の単体テスト。
+// FileDiscoveryService は「エージェントのツール（ファイル検索・一覧・読み込み等）に見せてよいファイルか」を
+// 無視ファイル（ignore ファイル）に基づいて判定するサービスで、config/config.ts で生成される。
+// 判定に使う無視ファイルと優先順位（後のものほど強い）:
+//   1. .gitignore（.git ディレクトリがある Git リポジトリ内でのみ読み込む）
+//   2. ブランド無視ファイル BRAND_IGNORE_FILE_NAME（既定は '.qwenignore'。テスト名の '.geminiignore' は
+//      フォーク元 Gemini CLI 時代の名残）
+//   3. customIgnoreFilePaths で指定した任意の無視ファイル
+// 優先度の高いファイルの '!pattern'（否定パターン）で、下位のファイルが無視したものを再び対象に戻せる。
+// テストは毎回 OS の一時ディレクトリに本物のファイルを作り、モックを使わず実際の挙動で検証する。
+
 describe('FileDiscoveryService', () => {
   let testRootDir: string;
   let projectRoot: string;
 
+  // 【補足】projectRoot からの相対パスでファイルを作るヘルパー（親ディレクトリも再帰的に作成）。
   async function createTestFile(filePath: string, content = '') {
     const fullPath = path.join(projectRoot, filePath);
     await fs.mkdir(path.dirname(fullPath), { recursive: true });
@@ -35,6 +47,7 @@ describe('FileDiscoveryService', () => {
     await fs.rm(testRootDir, { recursive: true, force: true });
   });
 
+  // 【補足】コンストラクタでの無視ファイルの読み込みと、オプションの既定値・上書きを検証する。
   describe('initialization', () => {
     it('should initialize git ignore parser by default in a git repo', async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
@@ -42,16 +55,19 @@ describe('FileDiscoveryService', () => {
 
       const service = new FileDiscoveryService(projectRoot);
       // Let's check the effect of the parser instead of mocking it.
+      // （訳）パーサーをモックするのではなく、パーサーが効いた結果を確認する。
       expect(service.shouldIgnoreFile('node_modules/foo.js')).toBe(true);
       expect(service.shouldIgnoreFile('src/foo.js')).toBe(false);
     });
 
     it('should not load git repo patterns when not in a git repo', async () => {
       // No .git directory
+      // （訳）.git ディレクトリは作らない（Git リポジトリではない状態）。
       await createTestFile('.gitignore', 'node_modules/');
       const service = new FileDiscoveryService(projectRoot);
 
       // .gitignore is not loaded in non-git repos
+      // （訳）Git リポジトリでなければ .gitignore は読み込まれない。
       expect(service.shouldIgnoreFile('node_modules/foo.js')).toBe(false);
     });
 
@@ -63,6 +79,9 @@ describe('FileDiscoveryService', () => {
       expect(service.shouldIgnoreFile('src/index.js')).toBe(false);
     });
 
+    // 【補足】private メソッド applyFilterFilesOptions を prototype に spyOn して、コンストラクタから
+    // オプションがそのまま渡されることを確認する。TypeScript の private はコンパイル時だけの制約なので、
+    // as any で型チェックを外せばテストからアクセスできる（Java のリフレクションに近い使い方）。
     it('should call applyFilterFilesOptions in constructor', () => {
       const resolveSpy = vi.spyOn(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -111,6 +130,8 @@ describe('FileDiscoveryService', () => {
     });
   });
 
+  // 【補足】filterFiles: 絶対パスの配列から無視対象を取り除く。呼び出しごとのオプションで
+  // .gitignore / ブランド無視ファイルをそれぞれ無効化できることを確認する。
   describe('filterFiles', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
@@ -147,7 +168,7 @@ describe('FileDiscoveryService', () => {
 
       const filtered = service.filterFiles(files, {
         respectGitIgnore: false,
-        respectBrandIgnore: true, // still respect this one
+        respectBrandIgnore: true, // still respect this one （こちらは引き続き尊重する）
       });
 
       expect(filtered).toEqual(
@@ -185,6 +206,8 @@ describe('FileDiscoveryService', () => {
     });
   });
 
+  // 【補足】filterFilesWithReport: フィルタ結果に加えて「何件無視したか」も返す版。
+  // 【推測】ツールの結果メッセージで「N 件を ignore により除外」と利用者に伝える用途。
   describe('filterFilesWithReport', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
@@ -222,6 +245,7 @@ describe('FileDiscoveryService', () => {
     });
   });
 
+  // 【補足】単一のファイル／ディレクトリが無視対象かを判定する API の確認。
   describe('shouldIgnoreFile & shouldIgnoreDirectory', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
@@ -271,6 +295,8 @@ describe('FileDiscoveryService', () => {
     });
   });
 
+  // 【補足】境界ケース: projectRoot が相対パスで渡されても絶対パスで判定できること、
+  // オプションに undefined を渡したら既定値が使われることを確認する。
   describe('edge cases', () => {
     it('should handle relative project root paths', async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
@@ -302,6 +328,8 @@ describe('FileDiscoveryService', () => {
     });
   });
 
+  // 【補足】優先順位の確認: ブランド無視ファイルは .gitignore より強く、'!' で .gitignore の無視を取り消せる。
+  // 片方を無効化したときは、もう片方のルールだけが適用されることも確認する。
   describe('precedence (.geminiignore over .gitignore)', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
@@ -380,12 +408,19 @@ describe('FileDiscoveryService', () => {
       // .gitignore is ignored, so *.txt is not applied.
       // .geminiignore un-ignores important.txt (which wasn't ignored anyway)
       // and ignores temp/
+      //
+      // 日本語
+      // .gitignore は使わないので *.txt は適用されない。
+      // ブランド無視ファイルは important.txt の無視を取り消す（もともと無視されていないが）とともに、
+      // temp/ を無視する。
       expect(filtered).toEqual(
         ['file.txt', 'important.txt'].map((f) => path.join(projectRoot, f)),
       );
     });
   });
 
+  // 【補足】カスタム無視ファイル（customIgnoreFilePaths）は最も優先度が高く、
+  // Git リポジトリかどうかに関係なくブランド無視ファイルの指定を上書きできることを確認する。
   describe('custom ignore file', () => {
     it('should respect patterns from a custom ignore file', async () => {
       const customIgnoreName = '.customignore';
@@ -410,6 +445,7 @@ describe('FileDiscoveryService', () => {
 
       const customIgnoreName = '.customignore';
       // .geminiignore ignores *.log, custom un-ignores debug.log
+      // （訳）ブランド無視ファイルは *.log を無視し、カスタム側で debug.log の無視を取り消す。
       await createTestFile(customIgnoreName, '!debug.log');
 
       const service = new FileDiscoveryService(projectRoot, {
@@ -426,10 +462,12 @@ describe('FileDiscoveryService', () => {
 
     it('should prioritize custom ignore patterns over .geminiignore patterns in non-git repo', async () => {
       // No .git directory created
+      // （訳）.git ディレクトリは作らない。
       await createTestFile(BRAND_IGNORE_FILE_NAME, 'secret.txt');
 
       const customIgnoreName = '.customignore';
       // .geminiignore ignores secret.txt, custom un-ignores it
+      // （訳）ブランド無視ファイルは secret.txt を無視し、カスタム側でそれを取り消す。
       await createTestFile(customIgnoreName, '!secret.txt');
 
       const service = new FileDiscoveryService(projectRoot, {
@@ -443,6 +481,10 @@ describe('FileDiscoveryService', () => {
     });
   });
 
+  // 【補足】有効な無視ファイルのパス一覧を返す API。
+  // getIgnoreFilePaths はブランド＋カスタムのみ、getAllIgnoreFilePaths は .gitignore も含み、先頭が .gitignore。
+  // 存在しない .gitignore や、無効化されたものは含めない。
+  // 【推測】無視ファイルの変更監視や、利用者への設定表示に使われる。
   describe('getIgnoreFilePaths & getAllIgnoreFilePaths', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));
@@ -505,6 +547,10 @@ describe('FileDiscoveryService', () => {
     });
   });
 
+  // 【補足】getIgnoredPaths: ディスクを実際に走査し、無視対象になっている既存のパスを列挙する。
+  // - .git ディレクトリ自体も常に無視対象として含まれる
+  // - 無視されたディレクトリは中まで潜らず、ディレクトリ 1 件として返す（大きな node_modules 等で遅くならないため）
+  // - 'dir/*' + '!dir/keep.txt' のようにディレクトリ内で取り消しがある場合は、ディレクトリではなく個々のファイル単位で返す
   describe('getIgnoredPaths', () => {
     beforeEach(async () => {
       await fs.mkdir(path.join(projectRoot, '.git'));

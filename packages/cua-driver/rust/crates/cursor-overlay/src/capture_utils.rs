@@ -8,6 +8,14 @@
 //! 三つのプラットフォームのクレートはいずれも cursor-overlay に依存する
 //! ため、Rust だけで画像を切り抜いて JPEG に変換する共通処理をここに置く。
 
+// 【補足】このファイルの役割:
+// - AI エージェントの `zoom` ツール（画面の一部を拡大して詳しく見る機能）用に、ウィンドウの
+//   スクリーンショット PNG から指定範囲を切り抜き、LLM に渡しやすい小さめの JPEG に変換する。
+// - 呼び出し元の例: crates/platform-macos/src/tools/zoom.rs（max_width=500 で呼ぶ）。
+// - 拡大画像上でエージェントが指定したクリック座標などは、各プラットフォームの
+//   zoom_to_window()（platform-macos/src/tools/mod.rs、platform-linux/src/tools/impl_.rs）で
+//   ここで返す origin / scale_inv を使ってウィンドウ座標に戻される。
+// - 名前は cursor-overlay だが、カーソル描画とは独立した汎用の画像ユーティリティ。
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 
 /// Result of a crop-and-encode operation; carries coordinate metadata so callers
@@ -81,11 +89,14 @@ pub fn crop_png_to_jpeg(
     let pad_x = rw * 0.20;
     let pad_y = rh * 0.20;
 
+    // 【補足】余白込みの範囲を画像の内側に収める（負の座標は 0 に、はみ出しは画像サイズに切り詰め）。
+    // 例: 1000x800 の画像で (100,100)-(200,150) を指定 → 余白 20x10 を足し (80,90)-(220,160) を切り抜く。
     let cx1 = ((x1 - pad_x).max(0.0) as u32).min(img_w);
     let cy1 = ((y1 - pad_y).max(0.0) as u32).min(img_h);
     let cx2 = ((x2 + pad_x).min(img_w as f64) as u32).min(img_w);
     let cy2 = ((y2 + pad_y).min(img_h as f64) as u32).min(img_h);
 
+    // 【補足】saturating_sub は負にならない引き算（u32 のアンダーフローを防ぐ）。幅・高さは最低 1px。
     let cw = cx2.saturating_sub(cx1).max(1);
     let ch = cy2.saturating_sub(cy1).max(1);
 

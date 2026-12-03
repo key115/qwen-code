@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サイドバーのセッション一覧の「密度」（長いタイトルを優先して見せ、
+// PR バッジやピン留めボタンを詰めて配置する）を、iPhone 幅とデスクトップ幅で検証・撮影する visuals テスト。
+// - データは ../utils/sessionListDensityFixture.ts の長いタイトル付きシナリオを使う。
+// - CI（.github/workflows/web-shell-visuals.yml）は変更前（base）と変更後（head）の 2 回このスイートを実行し、
+//   スクリーンショットを比較する。変更前の実行では環境変数 WEB_SHELL_VISUALS_ARM='before' が設定される。
+//   変更前のコードには新しいレイアウトが無いため、IS_BASE_CAPTURE で期待値を切り替えている
+//   （base: 行にピン留めボタンがある旧レイアウト / head: ボタンをメニューに移した新レイアウト）。
 import { devices, expect, test } from '@playwright/test';
 import {
   captureScreenshot,
@@ -21,11 +28,18 @@ const LONG_TITLE = LONG_SESSION_TITLE;
 const THEMES: readonly VisualTheme[] = ['dark', 'light'];
 const IS_BASE_CAPTURE = process.env.WEB_SHELL_VISUALS_ARM === 'before';
 
+// 【補足】フィクスチャ生成関数の薄い別名。テストごとに新しいシナリオ（可変オブジェクト）を作るために毎回呼ぶ。
 function createSessionListScenario() {
   return createSessionListDensityScenario();
 }
 
 for (const theme of THEMES) {
+  // 【補足】iPhone 13 相当（タッチ操作・390x844）の専用ブラウザコンテキストで、ドロワー型サイドバーを検証する。
+  // 手順: (1) メニューボタンでドロワーを開く (2) 長いタイトルの行と PR バッジを確認
+  // (3) サイドバー幅・タイトル幅・余白などの計測値をテスト結果に添付（後で差分を調べやすくするため）
+  // (4) 幅やスタイルを assert して撮影 (5) 「More actions」メニューの Pin を押し、
+  //     組織化（organization）API に { isPinned: true } が送られ、次は Unpin が出ることを確認（head のみ）
+  // reducedMotion: 'reduce' でアニメーションを抑え、撮影結果を安定させる。
   test(`iPhone session list prioritizes the title (${theme})`, async ({
     browser,
   }, testInfo) => {
@@ -41,6 +55,9 @@ for (const theme of THEMES) {
       const scenario = createSessionListScenario();
       const daemon = await installScenario(page, scenario, baseURL);
       const organizationWrites: unknown[] = [];
+      // 【補足】ピン留め API のモック。正規表現は Workspace 付き/無しの両方の URL 形式に一致する。
+      // リクエスト本文を記録し、シナリオ側のセッション一覧も「ピン留め済み」に書き換え、
+      // カタログの revision を上げて一覧の再取得で変更が反映されるようにする。
       if (!IS_BASE_CAPTURE) {
         await page.route(
           /\/(?:workspaces\/[^/]+\/)?session\/density-long-title\/organization$/,
@@ -79,6 +96,7 @@ for (const theme of THEMES) {
         .locator('[data-web-shell-session-title]')
         .filter({ hasText: LONG_TITLE });
       await expect(title).toHaveCount(1);
+      // 【補足】`locator('..')` は親要素（タイトルを含む行）を指す XPath 的な指定。
       const row = title.locator('..');
       const prBadge = row.getByRole('link', {
         name: 'Pull Request #52484',
@@ -110,12 +128,15 @@ for (const theme of THEMES) {
         contentType: 'application/json',
       });
 
+      // 【補足】ドロワー幅: base では「画面幅の 70%、ただし 276〜420px に制限」、head では「画面幅の 85%」。
+      // toBeCloseTo の第 2 引数 1 は小数第 1 位までの一致を求める精度指定。
       expect(sidebarBox.width).toBeCloseTo(
         IS_BASE_CAPTURE ? Math.min(Math.max(390 * 0.7, 276), 420) : 390 * 0.85,
         1,
       );
       if (!IS_BASE_CAPTURE) {
         // Leave room for DejaVu's wider PR-number metrics on the visual runner.
+        // visuals 実行環境の DejaVu フォントは PR 番号の文字幅が広いので、その分の余裕を見ておく。
         expect(titleBox.width).toBeGreaterThan(110);
       }
       if (IS_BASE_CAPTURE) {
@@ -161,6 +182,9 @@ for (const theme of THEMES) {
     }
   });
 
+  // 【補足】デスクトップ幅でも同じ密度のレイアウトになることを確認する。
+  // 行にホバーすると「More actions」ボタンが完全に表示（opacity 1）され、head ではピン留めボタンが行から消え
+  // メニュー内に Pin が出ることを確認して撮影する。
   test(`Desktop session list uses the same density (${theme})`, async ({
     page,
   }, testInfo) => {

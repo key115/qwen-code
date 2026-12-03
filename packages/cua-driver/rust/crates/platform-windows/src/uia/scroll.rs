@@ -64,6 +64,12 @@
 //! UIA によるレイアウト変更で自ら最前面になる場合がある。Invoke 経路と同様、UWP でその
 //! 前面化を抑える処理内でスクロールする。従来の Win32 ホストではこの処理は何もしない。
 
+// 【補足】このファイルの役割（上の //! モジュール説明の要約）:
+// 要素番号指定のクリック等で、対象要素が画面外にあるとき UIA 経由でスクロールして見える位置に出し、
+// 新しい中心座標を返す。また、要素番号指定のスクロール操作（scroll ツール）を UIA の ScrollPattern で行う。
+// 主な呼び出し元: platform-windows/src/tools/impl_.rs の要素座標解決処理
+// （element_is_offscreen / scroll_into_view_and_recenter）と scroll ツール実装（scroll_element）。
+// 関数がすべて `unsafe fn` なのは、生の COM ポインタ（usize）を受け取り、その有効性を呼び出し側が保証する必要があるため。
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -87,6 +93,8 @@ use windows::Win32::UI::Accessibility::{
 ///
 /// `None` は属性を読み取れなかったことを示す。一時的な UIA の問い合わせ失敗だけ
 /// で本来有効な座標操作を妨げないよう、この場合は呼び出し元が操作を許可する。
+// 【補足】from_raw でポインタを包み、使い終わったら mem::forget で Release を防ぐ。
+// ポインタの参照カウントは要素キャッシュ側（RetainedElement）が持っており、ここでは借りるだけだから。
 pub unsafe fn element_is_offscreen(element_ptr: usize) -> Option<bool> {
     if element_ptr == 0 {
         return None;
@@ -158,6 +166,7 @@ pub unsafe fn scroll_into_view_and_recenter(
     // 再計算した中心は、実際にホストウィンドウの内側に入った場合にだけ採用する。
     // 外側の点では依然としてクリック先を外してしまう。呼び出し元と同じ境界チェックを行い、
     // ScrollIntoView が効かなかった場合は誤った中心を返さず、祖先の ScrollPattern を試す。
+    // 【補足】クロージャ（Java のラムダ相当）。IsOffscreen が読めなければ「見えている」とみなす（fail open）。
     let actionable = |c: (i32, i32)| -> Option<(i32, i32)> {
         let visible = elem
             .CurrentIsOffscreen()
@@ -170,6 +179,8 @@ pub unsafe fn scroll_into_view_and_recenter(
         }
     };
 
+    // 【補足】Option のメソッドチェーン: 方法 1 の結果が採用可能ならそれを返し、
+    // None なら or_else で方法 2（祖先コンテナのスクロール）を試す。
     let result = scroll_item_into_view(host_hwnd, &elem)
         .and_then(actionable)
         .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable));
@@ -210,6 +221,9 @@ pub unsafe fn scroll_element(
     let scroll = pattern
         .cast::<IUIAutomationScrollPattern>()
         .map_err(|e| anyhow::anyhow!("UIA ScrollPattern cast failed: {e}"))?;
+    // 【補足】変数名は vertical だが、実際は「スクロール量（Large 減少/増加）」を表す。
+    // up/left は減少（先頭方向）、down/right は増加（末尾方向）。横か縦かは下の horizontal で決め、
+    // Scroll(横の量, 縦の量) の該当する側に渡す。amount 回（最低 1 回）繰り返す。
     let vertical = match direction {
         "up" => ScrollAmount_LargeDecrement,
         "down" => ScrollAmount_LargeIncrement,
@@ -271,6 +285,7 @@ unsafe fn scroll_ancestors_into_view(
     // 縦スクロール可能な祖先をすべて集める。コントロールの入れ子は多く、ListItem 自体は
     // ListBox 内で見えていても、ListBox 全体が外側のページの ScrollViewer で切れていることが
     // ある。最も近い祖先だけを試すと、さらに外側で表示できる要素が隠れたままになる。
+    // 【補足】ControlViewWalker で親をたどる。無限ループや深すぎる探索を避けるため最大 16 階層で打ち切る。
     let mut containers: Vec<(IUIAutomationElement, IUIAutomationScrollPattern)> = Vec::new();
     let mut cur = walker.GetParentElement(elem).ok()?;
     for _ in 0..16 {
@@ -298,6 +313,11 @@ unsafe fn scroll_ancestors_into_view(
         // the next outer scrollable ancestor.
         // 対象の中心がこのコンテナの表示域内に入るまで、繰り返しスクロールする。
         // その後も UIA が画面外と判定する場合は、次の外側のスクロール可能な祖先を試す。
+        // 【補足】スクロールの調整手順:
+        // 1. 対象の中心 Y がコンテナの上下端の間に入れば終了。
+        // 2. 上にはみ出していれば上方向（-1）、下なら下方向（1）へ LargeIncrement/Decrement（ページ単位）で動かす。
+        // 3. 前回と逆方向になった（行き過ぎた）ら、以降は Small（行単位）で細かく調整する。
+        // 4. 各回 15ms 待ってレイアウトの反映を待つ。最大 60 回で打ち切る。
         let mut last_dir = 0i32;
         for _ in 0..60 {
             let tr = elem.CurrentBoundingRectangle().ok()?;
@@ -333,6 +353,8 @@ unsafe fn scroll_ancestors_into_view(
         }
     }
 
+    // 【補足】どの祖先でも見える位置に出せなかった場合も、最後の中心座標を返す。
+    // 採用するかは呼び出し元（scroll_into_view_and_recenter の actionable 判定）が決める。
     let rect = elem.CurrentBoundingRectangle().ok()?;
     Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
 }

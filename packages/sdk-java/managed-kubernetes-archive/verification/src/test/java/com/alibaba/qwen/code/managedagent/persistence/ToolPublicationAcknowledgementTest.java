@@ -57,6 +57,18 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: CSI ワーカーの「受領確認（ACK: acknowledgement）」の根拠となる権限・証跡の検証を確認するテスト。
+// 対象は ToolPublicationAdmissionStore.verifyOriginalAcknowledgement() / lockOriginalAcknowledgement() と、
+// それを使って ACK を送る WorkspaceCsiWorkerAckStore（コーディネーター）。
+// 【補足】用語:
+// - ツール公開（tool publication）: ツール実行（例: シェルコマンド）の出力を、セグメント・ページ・マニフェストとして
+//   ストレージに公開し、セッションのジャーナル（履歴）に受領記録（tool.receipt）としてコミットする仕組み。
+// - original: 退役対象である「元の」ランタイム・セッション・書き込み者のこと。
+// - ACK: 退役中に、元のワーカーへ「この結果は受け取って記録済み」と伝える最終通知。誤った根拠で送ると
+//   未記録の結果が失われる恐れがあるため、DB 上の実際の権限を厳密に再検証する。
+// 【補足】検証は 2 段階: (1) verify〜: トランザクション外でオブジェクトストレージも読み、全証跡を検証して
+// 不変の bundle を作る。(2) lock〜: 最終トランザクション内で、オブジェクト I/O をせずに DB 上の権限だけを再確認する。
+// dataSource() は MySQL 版（ToolPublicationAcknowledgementMySqlIT）で上書きされる。
 class ToolPublicationAcknowledgementTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String WRITER_TOKEN = "a".repeat(32);
@@ -82,8 +94,10 @@ class ToolPublicationAcknowledgementTest {
     private String commitDigest;
     private int objectReads;
     private String retirementId;
+    // 【補足】オブジェクト読み取り中に割り込ませる処理（検証中にデータが変わるケースの再現用）。
     private Runnable duringObjectRead = () -> {};
 
+    // 【補足】既定は H2（MySQL 互換、ロック待ちタイムアウト 10 秒）。MySQL 版のサブクラスが上書きする。
     protected javax.sql.DataSource dataSource() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:ack-authority-" + UUID.randomUUID()
@@ -91,6 +105,13 @@ class ToolPublicationAcknowledgementTest {
         return source;
     }
 
+    // 【補足】「元のワーカーがツール実行を終え、その結果が受領記録としてコミット済みで、ストレージは退役中」という状態を作る。手順:
+    // 1. スキーマ初期化、インメモリのオブジェクトストア、各ストア/リポジトリを用意する。
+    // 2. CSI ストレージを登録・予約し、ランタイム binding を attestation で稼働状態にし、ランタイムセッションを READY にする。
+    // 3. ツール公開の binding（どのセッション・実行・書き込み者・キャプチャに属するか）と、引数・チェックポイントのリソースを組み立てる。
+    // 4. ツール実行を受け付け（admitExecution）、書き込み権を取得し、ジャーナルに session.create と tool.dispatch をコミットする。
+    // 5. 公開枠を予約（reserve）し、dispatch を認可し、ストレージの退役を開始（DRAINING）する。
+    // 6. finishAndCommitOriginalReceipt() で出力を公開し、受領記録をコミットする。
     @BeforeEach
     void prepareOriginalPublicApiAuthority() {
         var source = dataSource();
@@ -98,6 +119,8 @@ class ToolPublicationAcknowledgementTest {
         jdbc = new ManagedSchemaJdbcTemplate(source);
         manager = new DataSourceTransactionManager(source);
         var objects = new HashMap<String, byte[]>();
+        // 【補足】メモリ上の Map を使う簡易オブジェクトストア（OSS の代わり）。書き込み・読み取りが
+        // トランザクション外で行われることを毎回 assert し、読み取り回数（objectReads）を数える。
         ToolPublicationObjectStore bucket = new ToolPublicationObjectStore() {
             @Override
             public InputStream openRange(String key, long offset, long length, Runnable guard) {
@@ -206,6 +229,11 @@ class ToolPublicationAcknowledgementTest {
         finishAndCommitOriginalReceipt();
     }
 
+    // 【補足】検証内容: verify で作った bundle を、呼び出し側が書き換えても（executionStatus や historyRevision を改変）、
+    // lock の段階では bundle の値を信用せず DB 上の実際の権限で再検証し、オブジェクトストレージを読まない（読み取り回数が増えない）こと。
+    // 結果のツール実行は SETTLED、受領記録の historyRevision は実際の値のまま。ストレージは DRAINING のまま。
+    // 【推測】bundle.receipt() の historyRevision を 999 に変えても sequence と等しいことを確認しており、
+    // receipt() は防御的コピーを返しているように見える。
     @Test
     void immutableBundleRevalidatesActualAuthorityWithoutObjectIoInsideFinalTransaction() {
         var bundle = admissions.verifyOriginalAcknowledgement(execution);
@@ -224,6 +252,8 @@ class ToolPublicationAcknowledgementTest {
         assertThat(csi.inspect(registration).phase()).isEqualTo("DRAINING");
     }
 
+    // 【補足】検証内容: 既存トランザクション内での verify、別 DataSource のトランザクションマネージャーを持つストア、
+    // トランザクション外での lock は、いずれもオブジェクト I/O の前に IllegalArgumentException で拒否されること。
     @Test
     void ambientAndMismatchedManagersRefuseBeforeResourceIo() {
         int reads = objectReads;
@@ -238,6 +268,10 @@ class ToolPublicationAcknowledgementTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    // 【補足】検証内容: verify の後、lock の前に次のいずれかの変化が起きたら lock は失敗すること:
+    // キャプチャの隔離（quarantine）/ オブジェクトの隔離 / シール済みマニフェストのハッシュ変化 / ジャーナルからの参照削除 /
+    // 参照の所有者の変更 / 受領記録の通番変化 / 実行の認可マーカーの消去 / ジャーナル記録のダイジェスト変化。
+    // X'6d616e69666573743a31' は "manifest:1" の 16 進表記（スロットキー）。
     @ParameterizedTest
     @ValueSource(strings = {"quarantine", "object", "seal", "reference", "reference-owner", "receipt", "marker", "journal"})
     void lateAuthorityChangesRefuse(String damage) {
@@ -257,6 +291,7 @@ class ToolPublicationAcknowledgementTest {
         assertThat(csi.inspect(registration).phase()).isEqualTo("DRAINING");
     }
 
+    // 【補足】検証内容: verify の後で元のランタイムセッションが RELEASING になったら、lock は失敗すること。
     @Test
     void releasedSessionAndOriginalWriterCannotAuthorizeAckTail() {
         var bundle = admissions.verifyOriginalAcknowledgement(execution);
@@ -265,6 +300,7 @@ class ToolPublicationAcknowledgementTest {
                 .hasMessageContaining("Original Runtime Session");
     }
 
+    // 【補足】検証内容: verify（事前確認）の後で元の書き込み者がシールされたら、lock は失敗すること。
     @Test
     void originalWriterSealRefusesAfterPreflight() {
         var bundle = admissions.verifyOriginalAcknowledgement(execution);
@@ -274,6 +310,9 @@ class ToolPublicationAcknowledgementTest {
                 .hasMessageContaining("Original Session owner");
     }
 
+    // 【補足】検証内容: 保存された結果の生バイトで 0.5 を 0.50000000000000000001 に変える（double に丸めると同じ値になる）改変は、
+    // ダイジェストを更新しても「元の完全なブローカー結果」と一致しないとして拒否されること。JSON を数値として比較せず、生バイトで比較する設計の確認。
+    // X'7465726d696e616c' は "terminal" の 16 進表記。
     @Test
     void rawPrecisionDifferenceCannotBeRoundedIntoOriginalResult() {
         var object = jdbc.queryForMap("SELECT inline_bytes FROM ma_resource WHERE slot_key = X'7465726d696e616c'");
@@ -285,6 +324,7 @@ class ToolPublicationAcknowledgementTest {
         assertThatThrownBy(() -> admissions.verifyOriginalAcknowledgement(execution)).hasMessageContaining("Original complete Broker result");
     }
 
+    // 【補足】検証内容: リソース検証中（オブジェクト読み取り中）にカタログ行が変わったら、検証済みとして記録せず失敗すること。
     @Test
     void changedCatalogDuringResourceVerificationCannotBeRecordedAsVerified() {
         duringObjectRead = () -> jdbc.update("UPDATE ma_resource SET operation_id = 'changed' WHERE slot_key = X'6d616e69666573743a31'");
@@ -292,6 +332,8 @@ class ToolPublicationAcknowledgementTest {
                 .hasMessageContaining("changed during verification");
     }
 
+    // 【補足】検証内容: ジャーナルの受領記録の生バイトに不正な UTF-8（0xFF）を混ぜ、ダイジェストを合わせて更新しても、
+    // 「UTF-8 ではない」として拒否されること。
     @Test
     void invalidRawReceiptUtf8RefusesEvenWithUpdatedByteDigest() {
         var row = jdbc.queryForMap("SELECT record_bytes FROM ma_session_journal_tx WHERE journal_revision = ?", revision);
@@ -309,6 +351,8 @@ class ToolPublicationAcknowledgementTest {
         assertThatThrownBy(() -> admissions.verifyOriginalAcknowledgement(execution)).hasMessageContaining("not UTF-8");
     }
 
+    // 【補足】検証内容: 受領記録中の v / sequence / historyRevision を、32/64 ビットで桁あふれ（wrap）させると元の値と同じになる巨大な数に
+    // 書き換えても、元の値として扱われず拒否されること（例: 2^64 + sequence は long に変換すると sequence に戻る）。
     @ParameterizedTest
     @ValueSource(strings = {"v", "sequence", "historyRevision"})
     void rawReceiptIntegerOverflowCannotWrapIntoOriginalFields(String field) {
@@ -324,6 +368,8 @@ class ToolPublicationAcknowledgementTest {
         assertThatThrownBy(() -> admissions.verifyOriginalAcknowledgement(execution)).hasMessageContaining("Original");
     }
 
+    // 【補足】検証内容: ランタイムの出所（provenance）が信頼できない場合（旧形式 legacy の fixture、ハンドルなし null、
+    // 旧世代 k1 形式の Pod 情報）、コーディネーターはワーカーへの RPC を一切行わず、ACK の作業記録も作らず失敗すること。
     @ParameterizedTest
     @ValueSource(strings = {"legacy", "null", "k1"})
     void coordinatorRefusesUntrustedProvenanceWithoutRpcOrAckWrite(String provenance) {
@@ -341,6 +387,8 @@ class ToolPublicationAcknowledgementTest {
         assertThat(csi.inspect(registration).phase()).isEqualTo("DRAINING");
     }
 
+    // 【補足】検証内容: 既存トランザクション内での acknowledge や、異なる DataSource を使う部品を組み合わせたコーディネーターの構築は、
+    // RPC やオブジェクト読み取りの前に拒否されること。
     @Test
     void coordinatorRejectsAmbientAndDifferentDataSourceBeforeRpc() {
         RuntimeTransport transport = mock(RuntimeTransport.class);
@@ -361,6 +409,8 @@ class ToolPublicationAcknowledgementTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation_work WHERE work_kind = 'CSI_WORKER_ACK'", Long.class)).isZero();
     }
 
+    // 【補足】検証内容: FOR UPDATE でランタイムセッション・ツール実行を読むメソッドは、autoCommit=true（トランザクション外）なら拒否し、
+    // トランザクション内では 10 秒のクエリタイムアウトを必ず設定すること。JDBC はモックで、SQL の中身ではなく呼び出しの形を確認する。
     @Test
     void nativeSessionAndExecutionLockReadsRequireTransactionAndPinTheirTimeout() throws Exception {
         var connection = mock(Connection.class);
@@ -380,6 +430,8 @@ class ToolPublicationAcknowledgementTest {
         verify(statement, org.mockito.Mockito.times(2)).setQueryTimeout(10);
     }
 
+    // 【補足】検証内容: セッションストアを注入する 3 か所（grants / data / admission）のどれか 1 つでも別 DB のものが混ざっていれば、
+    // コーディネーターの構築時に "one DataSource" で拒否され、RPC・オブジェクト読み取り・ACK 記録は一切発生しないこと。
     @ParameterizedTest
     @ValueSource(strings = {"grants", "data", "admission"})
     void mismatchedSessionAuthorityAtEveryInjectionSiteRefusesBeforeRpcAndObjectReads(String component) {
@@ -407,15 +459,22 @@ class ToolPublicationAcknowledgementTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation_work WHERE work_kind = 'CSI_WORKER_ACK'", Long.class)).isZero();
     }
 
+    // 【補足】テスト用のコーディネーター（WorkspaceCsiWorkerAckStore）を作る。トランスポートはモックを渡す。
     private WorkspaceCsiWorkerAckStore coordinator(RuntimeTransport transport) {
         return new WorkspaceCsiWorkerAckStore(jdbc.getDataSource(), manager, bindings,
                 runtimeSessions, executions, admissions, transport, Duration.ofSeconds(1));
     }
 
+    // 【補足】ACK 対象を特定するセレクター（退役 ID・テナント・ワークスペース・セッション・公開 ID）。
     private WorkspaceCsiWorkerAckStore.Selector selector() {
         return new WorkspaceCsiWorkerAckStore.Selector(retirementId, "tenant-1", "workspace-1", "session-1", "pub-1");
     }
 
+    // 【補足】元のワーカーの出力公開と受領記録のコミットを再現する。手順:
+    // 1. stdout にセグメント "abc" を公開し、stdout / stderr をシールする。
+    // 2. ページ（セグメント一覧）とマニフェスト（ストリームごとの内容とページ参照）をリソースとして公開する。
+    // 3. 結果（responseParts に score 0.5 を含む）で finish し、ツール実行にも結果を記録する。
+    // 4. 結果・マニフェスト・履歴メッセージから outcome を作って admission を準備し、tool.receipt イベントをジャーナルにコミットする。
     private void finishAndCommitOriginalReceipt() {
         byte[] output = "abc".getBytes(StandardCharsets.UTF_8);
         verified(data).publishSegment(key(), "pub-1", PRODUCER_TOKEN, "segment-0", "stdout", 0, output, digest(output));
@@ -473,18 +532,22 @@ class ToolPublicationAcknowledgementTest {
         commitDigest = digest(records.getBytes(StandardCharsets.UTF_8));
     }
 
+    // 【補足】以下は JSON・ジャーナル記録を組み立てる小さなヘルパー群（トランザクション生成、セッションキー、バイト列化、SHA-256）。
     private TransactionTemplate tx() { return new TransactionTemplate(manager); }
     private JsonNode key() { return binding.path("sessionKey"); }
     private static byte[] bytes(JsonNode value) { return value.toString().getBytes(StandardCharsets.UTF_8); }
     private static String digest(byte[] value) { return ToolPublicationContract.sha256(value); }
+    // 【補足】リソース参照（ID・種類・長さ・ダイジェスト）を作る。
     private static JsonNode ref(String id, String kind, JsonNode value) {
         return JSON.createObjectNode().put("resourceId", id).put("kind", kind).put("schemaVersion", 1)
                 .put("byteLength", bytes(value).length).put("digest", digest(bytes(value)));
     }
+    // 【補足】コミット時に添付するリソース。value が null なら本文なし（既に公開済み）の参照だけを渡す。
     private static ManagedSessionStoreModels.CommitResource resource(JsonNode ref, JsonNode value) {
         return new ManagedSessionStoreModels.CommitResource(ref.path("resourceId").asText(), ref.path("kind").asText(), 1,
                 ref.path("byteLength").longValue(), ref.path("digest").asText(), value == null ? null : Base64.getEncoder().encodeToString(bytes(value)));
     }
+    // 【補足】ジャーナルに書く 1 行分のマネージドセッションイベント（JSON Lines 形式）を作る。
     private String event(long number, String kind, JsonNode payload) {
         ObjectNode event = JSON.createObjectNode().put("v", 1).put("sequence", number).put("kind", kind);
         event.set("sessionKey", key());
@@ -494,6 +557,8 @@ class ToolPublicationAcknowledgementTest {
         event.set("subject", JSON.createObjectNode().put("type", "activation").put("scopeId", "activation-1").put("activationId", "activation-1").put("epoch", 1));
         return JSON.createObjectNode().put("subtype", "managed_session_event_v1").set("managedSession", event) + "\n";
     }
+    // 【補足】ジャーナルのコミット要求を組み立てる。現在の revision / sequence / 直前のコミットダイジェストを使い、
+    // イベント数に応じて次の通番範囲やダイジェストを計算する。
     private ManagedSessionStoreModels.CommitTransactionRequest request(String operation, String command, String digest,
             String records, int events, List<ManagedSessionStoreModels.CommitResource> resources, String checkpoint) {
         String next = events == 0 ? null : ToolPublicationContract.sha256(records.getBytes(StandardCharsets.UTF_8));
@@ -503,6 +568,7 @@ class ToolPublicationAcknowledgementTest {
                 Base64.getEncoder().encodeToString(records.getBytes(StandardCharsets.UTF_8)),
                 ToolPublicationContract.sha256(records.getBytes(StandardCharsets.UTF_8)), resources);
     }
+    // 【補足】コミット要求を作ってジャーナルに追記し、revision・sequence・直前ダイジェストを進める。
     private void append(String operation, String records, int events, List<ManagedSessionStoreModels.CommitResource> resources, String checkpoint) {
         var request = request(operation, "command-" + revision, digest(records.getBytes(StandardCharsets.UTF_8)), records, events, resources, checkpoint);
         tx().executeWithoutResult(status -> sessions.commit("tenant-1", "session-1", WRITER_TOKEN, request));

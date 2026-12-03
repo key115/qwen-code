@@ -39,6 +39,19 @@
 //! タイトルは表示用の情報なので空でも対象にできる。最小化したウィンドウも
 //! 指定可能とし、呼び出し元が明示的に復元できるよう画面外として報告する。
 //! `filter_pid` は統合後に適用し、常に両方の結果を合わせて重複を除く。
+//!
+//! 【補足】このファイルの役割: Windows 版 cua-driver の「ウィンドウ」に関する低レベル処理の集まり。
+//! - `list_windows`: エージェント向けツール `list_windows` の実体（`tools/impl_.rs` から呼ばれる）。
+//! - `resolve_app_window` / `find_window_by_pid_and_handle` / `visible_owned_windows`:
+//!   操作対象ウィンドウの特定・検証（`tools/impl_.rs` の get_window_state などから呼ばれる）。
+//! - `capture_foreground_target` / `foreground_matches_target_or_owned_window` / `restore_input_foreground`:
+//!   キー入力やクリックを送る前後で「前面（フォーカス）が意図したウィンドウか」を確認し、
+//!   操作後に元の前面ウィンドウへ戻す安全装置（`input/keyboard.rs`, `input/mouse.rs` から呼ばれる）。
+//! - `PendingActionWindows`: UIA の Invoke などでボタンを押した結果、モーダルダイアログが
+//!   開いたかを検出する（`tools/impl_.rs` のクリック処理）。
+//! - `resolve_uwp_host_window`: UWP アプリの PID から、実際に操作すべきフレームウィンドウを求める。
+//! 用語: HWND＝ウィンドウハンドル（ウィンドウの ID）。所有者（owner, GW_OWNER）＝ダイアログなどが
+//! 「どのウィンドウに属するか」を示す Win32 の関係で、親子（parent/child）とは別物。
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -49,6 +62,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GW_OWNER,
 };
 
+// 【補足】1 ウィンドウ分の情報。座標・サイズはスクリーン座標（ピクセル）。
+// `is_on_screen` は最小化されていなければ true（他ウィンドウに隠れているかどうかは見ていない）。
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
     /// HWND cast to u64 for serialization.
@@ -68,6 +83,8 @@ pub struct WindowInfo {
     pub minimized: bool,
 }
 
+// 【補足】EnumWindows のコールバックへ渡す蓄積用の状態。C の API に Rust のデータを渡すため、
+// ポインタを LPARAM（整数）に変換して渡し、コールバック側で元の型に戻す。
 struct EnumState {
     windows: Vec<WindowInfo>,
 }
@@ -119,6 +136,15 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     merged
 }
 
+// 【補足】アプリ（同じ PID）のウィンドウ候補の中から「代表として操作すべき 1 枚」を選ぶ。
+// 選択の優先順位:
+// 1. 表示中が 0 枚で候補が 1 枚だけ（最小化中など）なら、それを返す。
+// 2. 表示中のうち現在の前面ウィンドウ。
+// 3. 前面になければ、表示中の候補に所有者がいない（＝トップの所有者）ウィンドウ。補助ポップアップではなく本体を選ぶため。
+// 4. それもなければ表示中の先頭。
+// 最後に GetLastActivePopup で、選んだウィンドウが開いている最新のポップアップ（モーダルダイアログ等）を求め、
+// それが同じプロセスで所有関係がつながっていればポップアップの方を返す（入力が届くのはモーダル側のため）。
+// 呼び出し元: `tools/impl_.rs` のウィンドウ解決処理。`is_none_or` は「None なら true、Some なら条件を評価」。
 pub(crate) fn resolve_app_window(windows: &[WindowInfo]) -> Option<u64> {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetLastActivePopup};
     let visible: Vec<_> = windows.iter().filter(|w| w.is_on_screen).collect();
@@ -165,6 +191,8 @@ pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<Windo
     exact_window_from_probe(pid, hwnd, window_info_by_handle)
 }
 
+// 【補足】`probe`（HWND→WindowInfo を調べる関数）を 1 回だけ呼び、PID と HWND が両方一致したときだけ返す。
+// probe を引数にしているのは、テストで実際の Win32 を使わず差し替えるため（依存性注入）。
 fn exact_window_from_probe(
     pid: u32,
     hwnd: u64,
@@ -218,12 +246,23 @@ pub(crate) fn visible_owned_windows(requested: u64, pid: u32) -> Vec<WindowInfo>
         .collect()
 }
 
+// 【補足】PendingActionWindows::change が報告する変化の種類。
+// Owned=対象ウィンドウが所有する新しいウィンドウ（モーダルダイアログ等）が現れた、
+// Unowned=所有関係は無いが、対象が無効化（disabled）されると同時に新しいウィンドウが現れた（所有者なしのモーダル）、
+// TargetUnavailable=対象ウィンドウ自体が消えた／別プロセスのものになった／非表示になった。
 pub(crate) enum PendingActionChange {
     Owned(WindowInfo),
     Unowned(WindowInfo),
     TargetUnavailable,
 }
 
+// 【補足】クリック等の操作「前」のウィンドウ一覧を記録しておき、操作中・操作後に新しく現れたウィンドウを検出する。
+// UIA の Invoke はモーダルダイアログが開くと戻ってこない（ブロックする）ことがあるため、
+// 呼び出し元（`tools/impl_.rs` のクリック処理）はこれをポーリングして「ダイアログが開いた」ことを把握する。
+// - `before`: 操作前に存在した同一プロセスのウィンドウ HWND 集合
+// - `allow_unowned`: 所有者なしの新規ウィンドウもモーダルとみなしてよいか（操作前に対象が有効で、
+//   かつ自前の前面保護で無効化される XAML/Chromium ホストでない場合のみ true）
+// - `target_was_visible`: 操作前に対象が表示されていたか（非表示化をポップアップの閉鎖として検出するため）
 pub(crate) struct PendingActionWindows {
     target: u64,
     pid: u32,
@@ -251,6 +290,10 @@ impl PendingActionWindows {
         }
     }
 
+    // 【補足】現在の状態を操作前と比較する。変化なしなら None。
+    // 1. 対象の所有 PID が変わった／表示→非表示になった → TargetUnavailable
+    // 2. 操作前に無かった同一プロセスのウィンドウについて、所有関係が対象に届けば Owned
+    // 3. 届かなくても、対象が無効化されていて新ウィンドウが表示中なら Unowned
     pub(crate) fn change(&self) -> Option<PendingActionChange> {
         use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
         if window_owner_pid(self.target) != Some(self.pid)
@@ -276,6 +319,9 @@ impl PendingActionWindows {
     }
 }
 
+// 【補足】「操作後の前面ウィンドウを許容してよいか」の判定材料をまとめた構造体。
+// Win32 呼び出し（foreground_matches_target_or_owned_window）と判定ロジック（post_action_foreground_allowed）を
+// 分離することで、判定ロジックだけを純粋関数として単体テストできるようにしている。
 #[derive(Clone, Copy, Debug)]
 struct PostActionForegroundRelation {
     exact_match: bool,
@@ -288,6 +334,10 @@ struct PostActionForegroundRelation {
     actual_is_prior_owner: bool,
 }
 
+// 【補足】許可条件: 前面ウィンドウが実在・表示中・対象と同じ PID であり、さらに
+// (a) 対象がまだ生きていて、前面が対象そのものか対象に所有されるウィンドウ、または
+// (b) 対象（モーダル）が閉じられて消え、前面が事前に記録した対象の所有者に戻った
+// のいずれか。それ以外（無関係な兄弟ウィンドウ・別アプリ）は拒否（fail closed＝迷ったら安全側）。
 fn post_action_foreground_allowed(relation: PostActionForegroundRelation) -> bool {
     relation.actual_live
         && relation.actual_visible
@@ -297,6 +347,10 @@ fn post_action_foreground_allowed(relation: PostActionForegroundRelation) -> boo
             || (relation.target_gone && relation.actual_is_prior_owner))
 }
 
+// 【補足】`actual` から所有者（owner）を順にたどり、`target` に行き着けば true。
+// 例: ポップアップ 30 の所有者が 20、20 の所有者が 10 なら、owner_chain_reaches_target(10, 30) は true。
+// 無限ループ防止のため最大 64 段で打ち切り、自己参照や `actual` への循環を検出したら false を返す。
+// `owner_of` を引数で受け取るのはテストで偽の所有関係を注入するため。
 fn owner_chain_reaches_target(
     target: u64,
     actual: u64,
@@ -318,6 +372,8 @@ fn owner_chain_reaches_target(
     false
 }
 
+// 【補足】入力送信前に記録する対象ウィンドウの「身元」。HWND は破棄後に別ウィンドウへ再利用され得るので、
+// PID と所有者も合わせて保存し、後で同一性を確認できるようにする。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ForegroundTarget {
     hwnd: u64,
@@ -383,6 +439,15 @@ pub(crate) fn foreground_matches_target_or_owned_window(
     })
 }
 
+// 【補足】入力のために対象を前面にした後、元々前面だったウィンドウ `prior` にフォーカスを戻す。
+// 呼び出し元: `input/keyboard.rs` のキー送信処理、`tools/impl_.rs`。処理の流れ（最大 500ms、10ms 間隔で確認）:
+// 1. prior が無効・対象と同じなら何もしない。
+// 2. 現在の前面が prior になれば成功。
+// 3. 前面が対象（またはその所有ウィンドウ）以外になった場合:
+//    同じアプリの別ウィンドウなら「入力が想定外の場所に届いた可能性」としてエラー、
+//    別アプリならユーザーが操作したとみなして何もせず成功扱い（フォーカスを奪い返さない）。
+// 4. まだ対象が前面なら SetForegroundWindow(prior) を一度だけ要求して待つ。期限切れはエラー。
+// エラーメッセージ先頭の `focus_restore_*` は、エージェント側が原因を判別するための識別子。
 pub(crate) fn restore_input_foreground(prior: u64, target: ForegroundTarget) -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -419,6 +484,10 @@ pub(crate) fn restore_input_foreground(prior: u64, target: ForegroundTarget) -> 
     }
 }
 
+// 【補足】最小化されたアプリのウィンドウを、フォーカスを奪わずに（SW_SHOWNOACTIVATE）元のサイズへ戻す。
+// 呼び出し元: `tools/impl_.rs`（最小化中のウィンドウを操作対象にしたとき）。
+// ShowWindowAsync は非同期なので最大 500ms 復元を待ち、その後 restore_input_foreground で前面を元に戻し、
+// 最後に DwmFlush で画面描画の反映を待つ（直後のスクリーンショットに古い状態が写らないように）。
 pub(crate) fn restore_minimized_app_window(pid: u32, hwnd: u64) -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -446,6 +515,7 @@ pub(crate) fn restore_minimized_app_window(pid: u32, hwnd: u64) -> anyhow::Resul
     Ok(())
 }
 
+// 【補足】単一の HWND から WindowInfo を組み立てる（全列挙をしない軽量版）。非表示・存在しなければ None。
 fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
     let pid = window_owner_pid(hwnd)?;
@@ -468,6 +538,8 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     })
 }
 
+// 【補足】Win32 の EnumWindows だけで列挙する版（UIA を使わない）。UIA は応答の遅いアプリに
+// 引きずられることがあるため、所有関係の確認など Win32 で十分な処理ではこちらを使う。
 pub(crate) fn list_windows_via_win32(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     let mut windows = enumerate_via_enum_windows();
     if let Some(pid) = filter_pid {
@@ -493,6 +565,9 @@ fn enumerate_via_enum_windows() -> Vec<WindowInfo> {
     state.into_inner().unwrap().windows
 }
 
+// 【補足】EnumWindows がトップレベルウィンドウ 1 枚ごとに呼ぶコールバック。`extern "system"` は
+// Windows API の呼び出し規約で関数をエクスポートする指定（OS から呼ばれるため必須）。
+// 戻り値 TRUE で列挙を続行、FALSE で中断する。lparam から EnumState へのポインタを復元して結果を追加する。
 unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let state = &*(lparam.0 as *const Mutex<EnumState>);
 
@@ -562,6 +637,9 @@ fn get_window_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
     }
 }
 
+// 【補足】テストモジュール。Win32 に依存しない判定ロジック（owner_chain_reaches_target,
+// post_action_foreground_allowed, exact_window_from_probe）は通常のテストで、実際のデスクトップが必要なものは
+// `#[ignore]` を付けて分離している（CI では明示的に指定したときだけ実行）。
 #[cfg(test)]
 mod exact_window_tests {
     use super::{
@@ -584,6 +662,8 @@ mod exact_window_tests {
         }
     }
 
+    // 【補足】所有者ウィンドウと、それに所有される補助ウィンドウ（非表示）を実際に作成し、
+    // resolve_app_window が補助ではなく所有者を選ぶこと、候補が補助 1 枚だけならそれを返すことを検証する。
     #[test]
     fn app_fallback_starts_at_owner_instead_of_idle_owned_window() {
         use super::{resolve_app_window, window_owner_handle};
@@ -636,6 +716,11 @@ mod exact_window_tests {
         assert_eq!(resolve_app_window(&[helper_info]), Some(helper_id));
     }
 
+    // 【補足】PendingActionWindows の検出規則を実ウィンドウで検証する（対話型デスクトップが必要なため通常は ignore）。
+    // - 対象が有効なまま兄弟ウィンドウが増えてもモーダル扱いしない
+    // - 対象が無効化されたら新ウィンドウを Unowned として検出する
+    // - 記録前から無効化されていた場合はモーダルの証拠としない
+    // - 対象が非表示・破棄されたら TargetUnavailable
     #[test]
     #[ignore = "requires an isolated interactive Windows desktop"]
     fn pending_actions_detect_ownerless_modals_and_closed_popups_without_changing_ownership() {
@@ -725,6 +810,7 @@ mod exact_window_tests {
         ));
     }
 
+    // 【補足】厳密検索は指定 HWND をちょうど 1 回だけ調べ（全列挙しない）、PID/HWND の不一致は拒否することを検証する。
     #[test]
     fn exact_lookup_probes_only_the_requested_native_handle() {
         let calls = AtomicUsize::new(0);
@@ -744,6 +830,9 @@ mod exact_window_tests {
         assert!(exact_window_from_probe(42, 7, |_| Some(window(42, 8))).is_none());
     }
 
+    // 【補足】専用スレッドでメッセージループを回しつつ実ウィンドウを 3 枚作り、
+    // (1) 最小化ウィンドウを前面を奪わずに復元できること、(2) 同じアプリの別ウィンドウにフォーカスが移った場合
+    // restore_input_foreground が focus_restore_unconfirmed エラーを返しフォーカスを奪い返さないこと、を検証する。
     #[test]
     #[ignore = "requires an isolated interactive Windows desktop"]
     fn live_app_minimized_restore_and_sibling_focus_uncertainty() {
@@ -852,6 +941,8 @@ mod exact_window_tests {
         assert_eq!(unsafe { GetForegroundWindow() }, sibling);
     }
 
+    // 【補足】以下のテストは post_action_foreground_allowed の判定表を検証する。relation() は
+    // 「対象は生存・前面は実在・表示中」を既定とした判定材料を作るヘルパー。
     fn relation(
         exact_match: bool,
         same_pid: bool,
@@ -945,6 +1036,7 @@ pub(crate) fn window_title(hwnd: HWND) -> String {
     }
 }
 
+// 【補足】ウィンドウクラス名（"ApplicationFrameWindow" など、ウィンドウの種類を表す名前）を取得する。
 fn window_class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -1029,6 +1121,9 @@ fn window_class_name(hwnd: HWND) -> String {
 /// ホストするフレームがまだ見つからない場合は `None` を返す。フレームは
 /// プロセスより数百ミリ秒遅れることがあるので再試行する。仲介経由の起動で PID を
 /// 取得できず `app_pid` が 0 の場合も、この経路では解決できないため同様に扱う。
+///
+/// 【補足】呼び出し元: `tools/impl_.rs` の launch_app（UWP 起動後にフレームが現れるまで再試行）と
+/// list_windows（pid 指定時に UWP ホストを補う処理）。
 pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
     if app_pid == 0 {
         return None;

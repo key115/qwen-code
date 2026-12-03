@@ -18,6 +18,18 @@ import {
   UPDATE_CHECK_DELAY_MS,
 } from './startup-prefetch.js';
 
+// 【補足】このファイルの役割: startup/startup-prefetch.ts の単体テスト。startup-prefetch.ts は CLI 起動時の
+// 「先回り処理（prefetch）」を担う:
+//   - startEarlyStartupPrefetches(config): src/llm.tsx から呼ばれ、LLM API への事前接続（preconnect）を開始
+//   - startPostRenderPrefetches(config, settings, opts): ui/startInteractiveUI.tsx などから初回描画の後に呼ばれ、
+//     更新チェック（UPDATE_CHECK_DELAY_MS 待ってから）・自動更新・IDE 接続・テレメトリ初期化・
+//     バックグラウンドの掃除（housekeeping）・バッチ結果の自動収集を、描画を止めずに裏で開始する
+// 依存モジュール（core、更新チェック、IDE 接続など）はすべて vi.mock で置き換え、どの処理が
+// どの条件で呼ばれたか・失敗が握りつぶされて起動を妨げないかを検証する。
+// タイマーは vi.useFakeTimers() で偽物にし、待ち時間を advanceTimersByTimeAsync で一気に進める。
+//
+// 【補足】以下のモック関数は vi.hoisted() で作る。vi.mock() のファクトリはファイル先頭へ巻き上げられて
+// import より前に実行されるため、通常の const だと未初期化のまま参照してしまう（AGENTS.md の注意点）。
 const mockDebug = vi.hoisted(() => vi.fn());
 const mockWarn = vi.hoisted(() => vi.fn());
 const mockPreconnectApi = vi.hoisted(() => vi.fn());
@@ -43,6 +55,8 @@ const mockResolveEndpoint = vi.hoisted(() =>
   })),
 );
 
+// 【補足】core パッケージは、ロガー・IDE クライアント・テレメトリ初期化だけを持つ偽物に差し替える
+// （本物を読み込むと core 全体が評価されて重く、副作用もあるため）。
 vi.mock('@qwen-code/qwen-code-core', () => ({
   createDebugLogger: () => ({
     debug: mockDebug,
@@ -60,12 +74,15 @@ vi.mock('../utils/startupProfiler.js', () => ({
   recordStartupEvent: (...args: unknown[]) => mockRecordStartupEvent(...args),
 }));
 
+// 【補足】importOriginal で本物のモジュールを取り込み、checkForUpdatesDetailed だけを差し替える
+// （UpdateCheckTimeoutError など本物のクラス・定数はテストでも使うため）。
 vi.mock('../ui/utils/updateCheck.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../ui/utils/updateCheck.js')>()),
   checkForUpdatesDetailed: (...args: unknown[]) =>
     mockCheckForUpdatesDetailed(...args),
 }));
 
+// 【補足】環境変数名の定数は本物と同じ値で用意する（テストでは process.env に直接その名前で設定するため）。
 vi.mock('../utils/processUtils.js', () => ({
   CUSTOM_SANDBOX_IMAGE_ENV_VAR: 'QWEN_CODE_CUSTOM_SANDBOX_IMAGE',
   HOST_UPDATE_RELAUNCH_ENV_VAR: 'QWEN_CODE_HOST_UPDATE_RELAUNCH',
@@ -87,6 +104,8 @@ vi.mock('../utils/updateEventEmitter.js', () => ({
   },
 }));
 
+// 【補足】翻訳関数 t() は、キー文字列の {{name}} をパラメータで埋めるだけの簡易版にする。
+// 翻訳ファイルに依存せず、英語のキーそのものをメッセージとして検証できる。
 vi.mock('../i18n/index.js', () => ({
   t: (key: string, params?: Record<string, string | number>) =>
     params
@@ -115,6 +134,10 @@ vi.mock('../commands/batch.js', () => ({
   resolveEndpoint: (...args: unknown[]) => mockResolveEndpoint(...args),
 }));
 
+// 【補足】テストに必要なメソッドだけを持つ Config の偽物を作る。`as unknown as Config` は
+// 「一度 unknown を経由して強制的に型を合わせる」二重の型アサーションで、本物の Config の全メソッドを
+// 実装しなくてもコンパイルを通すための常套手段（実行時のチェックはない）。
+// 既定は IDE モード有効・対話モード（interactive）。
 function makeConfig(overrides: Partial<Config> = {}): Config {
   return {
     getModelsConfig: () => ({
@@ -130,6 +153,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
   } as unknown as Config;
 }
 
+// 【補足】general.enableAutoUpdate だけを指定できる LoadedSettings の偽物。undefined なら未設定（既定 = 有効扱い）。
 function makeSettings(
   enableAutoUpdate: boolean | undefined = undefined,
 ): LoadedSettings {
@@ -141,6 +165,8 @@ function makeSettings(
 }
 
 describe('startupPrefetch', () => {
+  // 【補足】各テストの前にモックの呼び出し履歴を消し、更新関連の環境変数を削除し、偽タイマーを有効にする。
+  // 既定のモック応答は「最新版（up-to-date）」「npm でインストール」「IDE 接続成功」。
   beforeEach(() => {
     vi.clearAllMocks();
     delete process.env['QWEN_CODE_CUSTOM_SANDBOX_IMAGE'];
@@ -177,6 +203,8 @@ describe('startupPrefetch', () => {
     await vi.dynamicImportSettled();
   }
 
+  // 【補足】アプリ全体のイベントバス appEvents に流れる「起動時 IDE 接続状態」イベントを配列に記録する。
+  // UI はこのイベントで「接続中 / 接続済み / 失敗」を表示する。stop() でリスナーを外す（他テストへの漏れ防止）。
   function captureIdeConnectionStatuses() {
     const statuses: StartupIdeConnectionStatus[] = [];
     const listener = (status: StartupIdeConnectionStatus) => {
@@ -191,6 +219,8 @@ describe('startupPrefetch', () => {
     };
   }
 
+  // 【補足】事前接続には、現在の認証タイプ・baseUrl・プロキシ設定が渡される。最初の LLM リクエストの
+  // TCP/TLS 接続確立の待ち時間を減らすため。
   it('starts API preconnect with resolved auth config', () => {
     const config = makeConfig();
 
@@ -202,6 +232,8 @@ describe('startupPrefetch', () => {
     });
   });
 
+  // 【補足】preconnect は「完了」イベントを記録しないので、「開始」だけを記録すると起動プロファイラーの
+  // 開始/完了の対応が崩れる。そのため開始イベントも記録しないことを確認する。
   it('does not record an unbalanced lifecycle event for API preconnect', () => {
     const config = makeConfig();
 
@@ -213,6 +245,7 @@ describe('startupPrefetch', () => {
     );
   });
 
+  // 【補足】同じ config で 2 回呼んでも 1 回しか実行しない（多重接続を防ぐ冪等性）。
   it('starts early prefetch only once per config', () => {
     const config = makeConfig();
 
@@ -222,6 +255,7 @@ describe('startupPrefetch', () => {
     expect(mockPreconnectApi).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】設定の取得で例外が出ても起動を止めず、デバッグログに残すだけにする（事前接続は最適化にすぎないため）。
   it('skips preconnect errors without throwing', () => {
     const config = makeConfig({
       getModelsConfig: () => {
@@ -234,6 +268,8 @@ describe('startupPrefetch', () => {
     expect(mockDebug).toHaveBeenCalled();
   });
 
+  // 【補足】遅延タスク（ここでは update_check）が成功すると、起動プロファイラーに開始と完了のイベントが記録される。
+  // 非対話モードでは終了時の更新要求（requestUpdateOnExit）は行わない。
   it('records completed profiler lifecycle events for successful deferred tasks', async () => {
     const config = makeConfig({
       isInteractive: () => false,
@@ -255,6 +291,8 @@ describe('startupPrefetch', () => {
     );
   });
 
+  // 【補足】更新チェックは起動直後の重い処理と競合しないよう遅らせる。1ms 手前ではまだ呼ばれず、
+  // 待ち時間を過ぎると呼ばれることを確認する。
   it('waits UPDATE_CHECK_DELAY_MS before checking for updates', async () => {
     startPostRenderPrefetches(makeConfig(), makeSettings());
 
@@ -266,6 +304,8 @@ describe('startupPrefetch', () => {
     expect(mockCheckForUpdatesDetailed).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】以下、更新が見つかった場合の分岐を検証する。npm でのインストールなら handleAutoUpdate
+  // （裏で npm install を実行する）が呼ばれる。
   it('installs npm updates in the background after first render', async () => {
     const config = makeConfig();
     const settings = makeSettings();
@@ -292,6 +332,8 @@ describe('startupPrefetch', () => {
     expect(mockRequestUpdateOnExit).not.toHaveBeenCalled();
   });
 
+  // 【補足】更新コマンドがない（sudo が必要など）npm インストールでも handleAutoUpdate に任せ、
+  // そこで手動手順の案内を表示させる。
   it('keeps manual guidance for npm installs without an update command', async () => {
     mockGetInstallationInfo.mockReturnValue({
       packageManager: 'npm',
@@ -313,6 +355,8 @@ describe('startupPrefetch', () => {
     expect(mockRequestUpdateOnExit).not.toHaveBeenCalled();
   });
 
+  // 【補足】pnpm などでインストールされていて、終了時に更新してくれる親プロセス（supervisor）もない場合は、
+  // 「/update を実行してください」という案内メッセージを出す。
   it('prompts non-npm installs when no parent supervisor is available', async () => {
     mockRequestUpdateOnExit.mockReturnValue(false);
     mockGetInstallationInfo.mockReturnValue({
@@ -336,6 +380,7 @@ describe('startupPrefetch', () => {
     });
   });
 
+  // 【補足】スタンドアロン版（単体バイナリ）は実行中に自分自身を置き換えられないため、終了時の更新を予約する。
   it('defers standalone updates until the session exits', async () => {
     const config = makeConfig();
     mockCheckForUpdatesDetailed.mockResolvedValue({
@@ -360,6 +405,8 @@ describe('startupPrefetch', () => {
     expect(mockHandleAutoUpdate).not.toHaveBeenCalled();
   });
 
+  // 【補足】サンドボックスのコンテナ内で動いている場合（QWEN_CODE_HOST_UPDATE_RELAUNCH が設定されている）、
+  // コンテナ内では更新せず、ホスト側で /update するよう案内する。'false' の場合は次のテストのとおり手動更新の案内。
   it('keeps a container running until the user updates the host', async () => {
     process.env['QWEN_CODE_HOST_UPDATE_RELAUNCH'] = 'true';
     mockCheckForUpdatesDetailed.mockResolvedValue({
@@ -402,6 +449,7 @@ describe('startupPrefetch', () => {
     });
   });
 
+  // 【補足】更新後の再起動直後は、もう一度更新チェックしても無意味なので 1 回だけスキップする。
   it('skips one automatic update check after an update relaunch', async () => {
     process.env['QWEN_CODE_SKIP_UPDATE_CHECK_ONCE'] = 'true';
 
@@ -415,6 +463,7 @@ describe('startupPrefetch', () => {
     }
   });
 
+  // 【補足】ユーザーが独自のサンドボックスイメージを指定している場合、バージョン管理はユーザーに任せ、更新チェックをしない。
   it('leaves explicitly configured sandbox images user-managed', async () => {
     process.env['QWEN_CODE_CUSTOM_SANDBOX_IMAGE'] =
       'example.com/custom-qwen:1.0.0';
@@ -430,6 +479,8 @@ describe('startupPrefetch', () => {
     }
   });
 
+  // 【補足】更新チェックが永遠に終わらない（解決しない Promise）場合でも、IDE 接続や housekeeping は開始される。
+  // 各タスクが互いの完了を待たずに並行して動くことの確認。
   it('starts post-render tasks without awaiting completion', async () => {
     const config = makeConfig();
     const updatePromise = new Promise<null>(() => {});
@@ -460,6 +511,8 @@ describe('startupPrefetch', () => {
     expect(mockConnectIdeForStartup).toHaveBeenCalledWith(config);
   });
 
+  // 【補足】以下 3 つは、更新チェック失敗の理由（レジストリのエラー / タイムアウト / ネットワーク不通）ごとに
+  // 適切な警告メッセージが UI へ通知されることを確認する。失敗しても起動は継続する。
   it('surfaces update check errors as a warning through the update event emitter', async () => {
     const config = makeConfig();
     mockCheckForUpdatesDetailed.mockResolvedValue({
@@ -518,6 +571,7 @@ describe('startupPrefetch', () => {
     });
   });
 
+  // 【補足】以下は IDE（VS Code など）との接続処理。opts.connectIde: true かつ IDE モード有効のときだけ接続する。
   it('requires connectIde option before connecting IDE', async () => {
     const config = makeConfig();
     const { statuses, stop } = captureIdeConnectionStatuses();
@@ -568,6 +622,8 @@ describe('startupPrefetch', () => {
     }
   });
 
+  // 【補足】IDE 接続が応答しないまま 15 秒経つとタイムアウトとして失敗状態を通知し、中途半端な接続を
+  // disconnect で後始末する。
   it('fails deferred IDE connection when the startup connect hangs', async () => {
     vi.useFakeTimers();
     const config = makeConfig();
@@ -604,6 +660,9 @@ describe('startupPrefetch', () => {
     }
   });
 
+  // 【補足】タイムアウト後に遅れて接続が成功した場合も、すでに失敗扱いにしているので再度 disconnect する
+  // （UI の状態と実際の接続状態が食い違うのを防ぐ）。`let resolveConnect!:` の `!` は「後で必ず代入される」
+  // ことをコンパイラに伝える明確な代入アサーション。
   it('disconnects IDE again if startup connect succeeds after timeout', async () => {
     vi.useFakeTimers();
     const config = makeConfig();
@@ -633,6 +692,7 @@ describe('startupPrefetch', () => {
     );
   });
 
+  // 【補足】タイムアウト前に接続が失敗した場合は、そのエラーメッセージで失敗状態を通知する（disconnect は不要）。
   it('fails deferred IDE connection when the startup connect rejects quickly', async () => {
     const config = makeConfig();
     const error = new Error('connection refused');
@@ -659,6 +719,7 @@ describe('startupPrefetch', () => {
     }
   });
 
+  // 【補足】タイムアウト後に届いた本来のエラーは、未処理の Promise 拒否にせずデバッグログに残す。
   it('logs the underlying IDE connection error after timeout', async () => {
     vi.useFakeTimers();
     const config = makeConfig();
@@ -689,6 +750,8 @@ describe('startupPrefetch', () => {
     );
   });
 
+  // 【補足】以下 3 つはテレメトリ（利用状況の計測）の初期化。opts.initializeTelemetry: true のときだけ行い、
+  // 失敗しても例外を外へ出さず警告ログにとどめる。
   it('initializes telemetry when requested', async () => {
     const config = makeConfig();
 
@@ -729,6 +792,7 @@ describe('startupPrefetch', () => {
     expect(mockWarn).toHaveBeenCalledWith('telemetry_init failed:', error);
   });
 
+  // 【補足】更新チェックの Promise 自体が reject しても、例外は呼び出し元へ伝わらず、警告ログと UI への通知になる。
   it('swallows deferred task failures', async () => {
     const config = makeConfig();
     const error = new Error('network down');
@@ -747,6 +811,7 @@ describe('startupPrefetch', () => {
     });
   });
 
+  // 【補足】非対話モード（パイプ実行など）は短命なので、バックグラウンドの掃除処理を始めない。
   it('does not start housekeeping for non-interactive configs', async () => {
     const config = makeConfig({
       isInteractive: () => false,
@@ -759,6 +824,8 @@ describe('startupPrefetch', () => {
     expect(mockStartBackgroundHousekeeping).not.toHaveBeenCalled();
   });
 
+  // 【補足】対話セッションでは既定でバッチタスクの結果自動収集を開始する。収集の範囲・API エンドポイントの解決方法・
+  // 通知の経路が正しく渡されているかを、startBatchAutoCollect に渡されたオプションを取り出して検証する。
   it('starts batch auto-collect for interactive sessions by default', async () => {
     // Update check off: when it and auto-collect import the mocked update
     // emitter in the same tick, vitest hands one of them the real module.
@@ -807,6 +874,7 @@ describe('startupPrefetch', () => {
     });
   });
 
+  // 【補足】設定で無効化されている場合と非対話モードの場合は、自動収集を開始しない。
   it('honors general.batchAutoCollect and skips non-interactive sessions', async () => {
     startPostRenderPrefetches(makeConfig(), {
       merged: { general: { batchAutoCollect: false } },
@@ -819,6 +887,7 @@ describe('startupPrefetch', () => {
     expect(mockStartBatchAutoCollect).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じ config で 2 回呼んでも各タスクは 1 回しか起動しない（再描画などで重複起動しないため）。
   it('starts post-render prefetch only once per config', async () => {
     const config = makeConfig();
 

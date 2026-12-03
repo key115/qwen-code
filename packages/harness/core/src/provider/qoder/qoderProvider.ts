@@ -32,8 +32,18 @@ import { OPENAI_RESPONSES } from '../transport/modelProtocol.js';
 import { snapshotQoderModelRequest } from './qoderModelStreamRequest.js';
 import { QoderResponsesTransport } from './qoderResponsesTransport.js';
 
+// 【補足】このファイルの役割: Qoder 公式プラットフォームの ModelProvider 実装（providerId = 'qoder'）。
+// カタログ取得は qoder/api/model-resolver.ts、モデル選択と設定保存はカスタムプロバイダーの部品
+// （CustomModelSelector / ModelConfigStore）を再利用し、通信は QoderResponsesTransport、
+// リトライ付き推論は impl/customModelInference.ts の createRetryingCustomInference() が担う。
+// 生成元: packages/harness/cli/src/auth/qoderProviders.ts（Qoder ログイン利用時に new QoderProvider(...) する）。
+
+// 【補足】「モデル混雑でキュー待ち」を表す業務コード。リトライしても無駄なので canRetry で除外し、rate_limited として扱う。
 const MODEL_QUEUED_CODE = '10605';
 
+// 【補足】Qoder 用のエラー分類関数。汎用の classifyClientError() の結果を、Qoder 固有のコードで補正する:
+// - HTTP 403 かつ code '403' の場合は本文を解析し、業務コード 10605 なら rate_limited に変更。
+// - 業務コード 122（課金グループの Credits 上限）なら quota_exhausted に変更。
 const classifyQoderResponsesError: ModelInferenceErrorClassifier = (error) => {
   const detail = classifyClientError(error);
   const queueCode =
@@ -48,6 +58,8 @@ const classifyQoderResponsesError: ModelInferenceErrorClassifier = (error) => {
   }
   // The gateway rejects requests over the billing group's Credits limit with
   // a business code, even when the HTTP status indicates forbidden access.
+  // ゲートウェイは、課金グループの Credits 上限を超えたリクエストを、HTTP ステータスが
+  // アクセス禁止（403）を示す場合でも業務コード（122）付きで拒否する。
   return detail.code === '122' ? { ...detail, kind: 'quota_exhausted' } : detail;
 };
 
@@ -57,7 +69,7 @@ export interface CreateQoderProviderOptions {
   readonly settingsService: SettingsService;
 }
 
-/** Open Qoder provider: existing catalog/selection policy, explicit API attribution. */
+/** Open Qoder provider: existing catalog/selection policy, explicit API attribution. （公開版 Qoder プロバイダー。既存のカタログ・選択ポリシーを使い、API への帰属情報は明示的に渡す） */
 export class QoderProvider implements ModelProvider {
   readonly providerId = QODER_PROVIDER_ID;
   private readonly client: QoderClient;
@@ -65,6 +77,7 @@ export class QoderProvider implements ModelProvider {
   private readonly selector: CustomModelSelector;
   private readonly store: ModelConfigStore;
   private readonly transport = new QoderResponsesTransport();
+  // 【補足】実行中の応答の集合。stop() 時にまとめてキャンセルするために保持する。
   private readonly active = new Set<ModelStreamResponse>();
 
   constructor(options: CreateQoderProviderOptions) {
@@ -78,6 +91,9 @@ export class QoderProvider implements ModelProvider {
     });
     // Reuse the current model-selection policy and preferences; connection and
     // authentication remain owned by the supplied QoderClient.
+    // 現行のモデル選択ポリシーとモデル別設定を再利用する。接続と認証は、渡された QoderClient が引き続き管理する。
+    // 【補足】models 配列は resolver と selector で共有され、resolver（qoder/api/model-resolver.ts）がカタログ取得時に
+    // この配列へ書き戻すので、selector も最新の一覧を参照できる。
     this.selector = new CustomModelSelector(
       new CustomProviderConfig({
         providerId: this.providerId,
@@ -94,6 +110,8 @@ export class QoderProvider implements ModelProvider {
     this.store.start();
     // Warm the catalog in the background so session startup never waits on
     // the gateway; `listModels`/`getModel` join this in-flight fetch.
+    // カタログをバックグラウンドで事前取得し、セッション起動がゲートウェイを待たないようにする。
+    // `listModels`/`getModel` は実行中のこの取得に合流する。失敗は警告ログだけにする。
     void this.resolver.listModels().catch((error: unknown) => {
       runLogger.warn(`[qoder-provider] initial catalog failed: ${error}`);
     });
@@ -126,6 +144,8 @@ export class QoderProvider implements ModelProvider {
     return this.store.save(model.key, patch, persist);
   }
 
+  // 【補足】推論の流れ: 1) 帰属情報をスナップショット 2) リトライ付き推論を開始（キュー待ちコードは再試行しない）
+  // 3) active に登録し、完了・失敗のどちらでも登録を外す（then の第 2 引数で reject 時も cleanup）。
   async inference(request: ModelStreamRequest): Promise<ModelStreamResponse> {
     const input = snapshotQoderModelRequest(request);
     const response = createRetryingCustomInference(

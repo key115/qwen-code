@@ -18,6 +18,12 @@
 
 import { useCallback, useMemo, useRef } from 'react';
 
+// 【補足】このファイルの役割: ターミナル上の縦長リストで「最大 maxVisible 行だけ表示し、選択行が常に見えるよう
+// 表示窓（window）をずらす」ためのフック。ページ単位で飛ぶのではなく 1 行ずつ追従する。
+// 【注意: 実装との差異】上の説明では ManagePlugins と BrowseMarketplace が使うとあるが、現在の利用箇所は
+// useInstalledPluginsController.ts のみ（ManagePlugins はこのコントローラ経由で間接的に使う）。
+// 例: totalItems=10, maxVisible=5 で selectedIndex が 0→5 に移動すると、表示窓は [0,5) から [1,6) に動く。
+
 const DEFAULT_MAX_VISIBLE = 5;
 
 interface UsePaginationOptions {
@@ -62,6 +68,8 @@ export function usePagination<T>({
   selectedIndex = 0,
 }: UsePaginationOptions): UsePaginationResult<T> {
   const needsPagination = totalItems > maxVisible;
+  // 【補足】前回のスクロール位置を覚えておく。位置は「選択行が窓から出たときだけ」動かしたいので、
+  // 前回値との比較が必要になる。useRef なので値の更新自体は再描画を起こさない。
   const scrollOffsetRef = useRef(0);
 
   // Compute scroll offset to keep selectedIndex visible
@@ -116,6 +124,7 @@ export function usePagination<T>({
     [startIndex, endIndex],
   );
 
+  // 【補足】上下キー移動などで範囲外（-1 や totalItems）になった選択位置を 0〜totalItems-1 に丸めてから反映する。
   const handleSelectionChange = useCallback(
     (newIndex: number, setSelectedIndex: (index: number) => void) => {
       const clamped = Math.max(0, Math.min(newIndex, totalItems - 1));

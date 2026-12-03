@@ -27,6 +27,16 @@ import {
   allowEditorTypeInSandbox,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: useEditorSettings フック（./useEditorSettings.ts）の単体テスト。
+// このフックは /editor コマンドで開く「外部エディタ選択ダイアログ」の開閉状態と、
+// 選択結果を設定（general.preferredEditor）へ保存する処理を提供する。
+// 検証対象: ダイアログの開閉、設定保存・履歴への INFO メッセージ追加、
+// 利用不可／サンドボックスで許可されないエディタの拒否、保存失敗時のエラー表示。
+
+// 【補足】コアの checkHasEditorType（エディタが PC に入っているか）と
+// allowEditorTypeInSandbox（サンドボックス内で使えるか）だけをモックに差し替え、
+// それ以外は importActual で本物を使う（部分モック）。テストごとに戻り値を切り替えて
+// 「使えないエディタ」の分岐を再現するため。
 vi.mock('@qwen-code/qwen-code-core', async () => {
   const actual = await vi.importActual('@qwen-code/qwen-code-core');
   return {
@@ -99,6 +109,8 @@ describe('useEditorSettings', () => {
     expect(result.current.isEditorDialogOpen).toBe(false);
   });
 
+  // 【補足】正常系: 設定保存・INFO メッセージ追加・チャット記録（recordSlashCommand）への
+  // /editor 結果の記録・エラー解除・ダイアログを閉じる、の一連の副作用をまとめて確認する。
   it('should handle editor selection successfully', () => {
     const recordSlashCommand = vi.fn();
     const config = {
@@ -149,6 +161,7 @@ describe('useEditorSettings', () => {
     expect(result.current.isEditorDialogOpen).toBe(false);
   });
 
+  // 【補足】editor に undefined を渡すと「設定のクリア」扱いになることを確認する。
   it('should handle clearing editor preference (undefined editor)', () => {
     const { result } = renderHook(() =>
       useEditorSettings(mockLoadedSettings, mockSetEditorError, mockAddItem),
@@ -237,6 +250,8 @@ describe('useEditorSettings', () => {
     });
   });
 
+  // 【補足】以下 2 件: エディタが使えない場合は何も保存せず、ダイアログも開いたままにする
+  // （ユーザーが別のエディタを選び直せるようにするため）。
   it('should not set preference for unavailable editors', () => {
     const { result } = renderHook(() =>
       useEditorSettings(mockLoadedSettings, mockSetEditorError, mockAddItem),
@@ -277,6 +292,8 @@ describe('useEditorSettings', () => {
     expect(result.current.isEditorDialogOpen).toBe(true);
   });
 
+  // 【補足】setValue が例外を投げた場合、例外を外へ漏らさず setEditorError で
+  // エラー文言を UI に渡し、ダイアログは開いたままにすることを確認する。
   it('should handle errors during editor selection', () => {
     const { result } = renderHook(() =>
       useEditorSettings(mockLoadedSettings, mockSetEditorError, mockAddItem),

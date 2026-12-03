@@ -38,7 +38,12 @@ import {
 // ============================================================================
 // Test Helpers
 // ============================================================================
+// テスト用ヘルパー
+// 【補足】実ファイルの読み書きをせずに済むよう、設定の読み取り口（SettingsAccessor）と
+// 書き込み口（SettingsWriter）をメモリ上のマップで代用する偽実装を作る。
 
+// 【補足】makeAccessor(): ソース名 → 設定 JSON のマップから SettingsAccessor を作る。
+// enabledSources を省略するとマップのキーがそのまま有効なソースになる。
 function makeAccessor(
   sourceMap: Partial<
     Record<PermissionRuleSource, PermissionsSettingsJson | null>
@@ -52,6 +57,12 @@ function makeAccessor(
   };
 }
 
+// 【補足】makeWriter(): 書き込み可能な偽 SettingsWriter。mutateSettingsForSource は本番では
+// ファイルロックを取って「読み込み → 変更 → 書き戻し」をまとめて行うトランザクション。ここでは
+//   1. sourceMap（なければ transactionMap = ロック内で読めた最新値）を structuredClone でコピー
+//   2. mutation(data) が true（変更あり）を返したときだけ writtenData に記録し sourceMap も更新
+// とすることで、「実際に書き込んだか」「何を書いたか」をテストから検査できる。
+// 戻り値の型 `SettingsWriter & {...}` は交差型（intersection type）で、本来の型に writtenData を足したもの。
 function makeWriter(
   sourceMap: Partial<
     Record<EditableSettingSource, PermissionsSettingsJson | null>
@@ -79,6 +90,8 @@ function makeWriter(
   };
 }
 
+// 【補足】makeRule(): 期待値用の PermissionRule を作る。ruleContent が undefined のときは
+// プロパティ自体を持たせない（toEqual で「キーが無い」ことまで一致させるため）。
 function makeRule(
   toolName: string,
   ruleContent: string | undefined,
@@ -98,6 +111,7 @@ function makeRule(
 // ============================================================================
 // getEmptyPermissionSettingsJson
 // ============================================================================
+// 【補足】空の設定 JSON（{ permissions: {} }）を返すヘルパーの検証。
 
 describe('getEmptyPermissionSettingsJson', () => {
   it('should return an object with empty permissions', () => {
@@ -109,6 +123,9 @@ describe('getEmptyPermissionSettingsJson', () => {
 // ============================================================================
 // settingsJsonToRules
 // ============================================================================
+// 【補足】設定ファイルの JSON（permissions.allow/deny/ask の文字列配列）を、
+// 出所（source）付きの PermissionRule 配列に変換する関数の検証。
+// 例: 'Bash(npm test)' → { toolName: 'Bash', ruleContent: 'npm test' }
 
 describe('settingsJsonToRules', () => {
   it('should return empty array for null data', () => {
@@ -196,6 +213,8 @@ describe('settingsJsonToRules', () => {
     }
   });
 
+  // 【補足】ルール内容に括弧を含めたいときは \( \) でエスケープする。パース後はエスケープが外れること。
+  // （TS の文字列リテラル内なので '\\(' と書いて実際の文字列は '\(' になる）
   it('should parse rules with escaped content', () => {
     const data: PermissionsSettingsJson = {
       permissions: {
@@ -210,6 +229,8 @@ describe('settingsJsonToRules', () => {
 // ============================================================================
 // shouldAllowManagedPermissionRulesOnly
 // ============================================================================
+// 【補足】allowManagedPermissionRulesOnly フラグ（管理者ポリシーのルールだけを有効にする企業向け設定）の判定。
+// 未設定・false・null はすべて false 扱いになること。
 
 describe('shouldAllowManagedPermissionRulesOnly', () => {
   it('should return false for null data', () => {
@@ -240,6 +261,8 @@ describe('shouldAllowManagedPermissionRulesOnly', () => {
 // ============================================================================
 // shouldShowAlwaysAllowOptions
 // ============================================================================
+// 【補足】確認ダイアログに「常に許可（Always allow）」の選択肢を出すかの判定。
+// 管理者ポリシー限定モードでは、ユーザーが自分で許可ルールを追加できないので選択肢を隠す。
 
 describe('shouldShowAlwaysAllowOptions', () => {
   it('should return true when managed-only is not set', () => {
@@ -259,6 +282,7 @@ describe('shouldShowAlwaysAllowOptions', () => {
 // ============================================================================
 // getPermissionRulesForSource
 // ============================================================================
+// 【補足】指定した 1 つのソースだけからルールを読む関数の検証。
 
 describe('getPermissionRulesForSource', () => {
   it('should load rules from a specific source', () => {
@@ -295,6 +319,8 @@ describe('getPermissionRulesForSource', () => {
 // ============================================================================
 // loadAllPermissionRulesFromDisk
 // ============================================================================
+// 【補足】有効な全ソースからルールを読み集める関数の検証。管理者ポリシー限定モードのときは
+// policySettings のルールだけを返し、ユーザー側の設定は無視することも確認する。
 
 describe('loadAllPermissionRulesFromDisk', () => {
   it('should load rules from all enabled sources', () => {
@@ -369,6 +395,7 @@ describe('loadAllPermissionRulesFromDisk', () => {
     const rules = loadAllPermissionRulesFromDisk(accessor);
     expect(rules).toHaveLength(4);
     // Two from userSettings (allow), one allow + one deny from projectSettings
+    // userSettings から allow が 2 つ、projectSettings から allow 1 つ + deny 1 つ
     const userRules = rules.filter((r) => r.source === 'userSettings');
     const projectRules = rules.filter((r) => r.source === 'projectSettings');
     expect(userRules).toHaveLength(2);
@@ -379,6 +406,8 @@ describe('loadAllPermissionRulesFromDisk', () => {
 // ============================================================================
 // computeRulesToAdd
 // ============================================================================
+// 【補足】既存ルール（文字列配列）と追加したいルールを比べ、まだ無いものだけを文字列化して返す関数の検証。
+// 同じルールが設定ファイルに重複して書かれるのを防ぐ。
 
 describe('computeRulesToAdd', () => {
   it('should return all new rules when no existing rules', () => {
@@ -403,10 +432,17 @@ describe('computeRulesToAdd', () => {
   });
 
   // skip: 现存失败
+  // （中国語のメモ。訳: スキップ理由 = 現時点で失敗しているテスト）
+  // 【補足】it.skip は実行しないテスト。旧ツール名（RunWorkflow）と新名称（Workflow）を同一視する仕様は
+  // 未実装のため保留されている。
   it.skip('treats a legacy name and its canonical name as the same rule', () => {
     // A rule stored under the old name must not be added again under the new
     // one, or the same grant ends up written twice and only one of them is
     // visible to a later delete.
+    //
+    // 日本語
+    // 旧名で保存されたルールを新名で再度追加してはいけない。さもないと同じ許可が 2 回書き込まれ、
+    // 後で削除するときにそのうち 1 つしか見えない（消し残りが出る）。
     const result = computeRulesToAdd(['RunWorkflow'], [{ toolName: 'Workflow' }]);
 
     expect(result).toEqual([]);
@@ -416,6 +452,8 @@ describe('computeRulesToAdd', () => {
 // ============================================================================
 // computeRulesAfterDelete
 // ============================================================================
+// 【補足】既存ルールから指定ルールを取り除いた配列を返す関数の検証。見つからなければ null
+// （= 書き込み不要）を返す。
 
 describe('computeRulesAfterDelete', () => {
   it('should remove the matching rule', () => {
@@ -435,8 +473,10 @@ describe('computeRulesAfterDelete', () => {
   });
 
   // skip: 现存失败
+  // （中国語のメモ。訳: スキップ理由 = 現時点で失敗しているテスト）
   it.skip('deletes a rule that was stored under its legacy name', () => {
     // Otherwise a user could see a rule listed and be unable to remove it.
+    // そうしないと、ユーザーには一覧にルールが見えているのに削除できない、という状態になる。
     const result = computeRulesAfterDelete(['RunWorkflow'], {
       toolName: 'Workflow',
     });
@@ -463,6 +503,8 @@ describe('computeRulesAfterDelete', () => {
 // ============================================================================
 // isEditableSource
 // ============================================================================
+// 【補足】UI から編集できるソースか（ユーザー/プロジェクト/ローカル設定のみ）の判定。
+// 管理者ポリシーや CLI 引数、セッション限りのルールはファイルに書き戻せないので false。
 
 describe('isEditableSource', () => {
   it('should return true for editable sources', () => {
@@ -483,6 +525,8 @@ describe('isEditableSource', () => {
 // ============================================================================
 // deletePermissionRuleFromSettings
 // ============================================================================
+// 【補足】設定ファイルから 1 つのルールを削除する関数の検証。成功なら true、ルールが無い・
+// 設定が無い・書き込みエラーなどでは false を返し、不要な書き込みをしないこと。
 
 describe('deletePermissionRuleFromSettings', () => {
   it('should delete an existing allow rule', () => {
@@ -544,7 +588,7 @@ describe('deletePermissionRuleFromSettings', () => {
 
     const result = deletePermissionRuleFromSettings(rule, writer);
     expect(result).toBe(false);
-    expect(writer.writtenData.size).toBe(0); // nothing written
+    expect(writer.writtenData.size).toBe(0); // nothing written （何も書き込まれていない）
   });
 
   it('should return false when no settings data exists', () => {
@@ -584,7 +628,7 @@ describe('deletePermissionRuleFromSettings', () => {
 
     const rule: PermissionRuleFromEditableSettings = {
       source: 'userSettings',
-      ruleBehavior: 'deny', // no deny array
+      ruleBehavior: 'deny', // no deny array （deny の配列は存在しない）
       ruleValue: { toolName: 'Read' },
     };
 
@@ -598,6 +642,7 @@ describe('deletePermissionRuleFromSettings', () => {
       },
     });
     // Override to return error
+    // エラーを返すように差し替える
     writer.mutateSettingsForSource = () => ({
       error: new Error('disk full'),
     });
@@ -611,6 +656,7 @@ describe('deletePermissionRuleFromSettings', () => {
     expect(deletePermissionRuleFromSettings(rule, writer)).toBe(false);
   });
 
+  // 【補足】allow から削除しても deny / ask の配列はそのまま残ること。
   it('should preserve other behavior arrays when deleting', () => {
     const writer = makeWriter({
       localSettings: {
@@ -639,6 +685,9 @@ describe('deletePermissionRuleFromSettings', () => {
 // ============================================================================
 // addPermissionRulesToSettings
 // ============================================================================
+// 【補足】設定ファイルにルールを追加する関数の検証。確認ダイアログで「常に許可」を選んだときなどに
+// 使われる。重複は除外し、追加するものが無ければ書き込まずに true を返す。
+// 管理者ポリシー限定モードや書き込みエラー・例外では false を返す（例外を外に投げない）。
 
 describe('addPermissionRulesToSettings', () => {
   it('should add new rules to an empty settings file', () => {
@@ -703,6 +752,7 @@ describe('addPermissionRulesToSettings', () => {
     expect(result).toBe(true);
     const written = writer.writtenData.get('userSettings');
     // Only npm install should be new
+    // 新規に追加されるのは npm install だけのはず
     expect(written?.permissions?.allow).toEqual([
       'Read',
       'Bash(npm test)',
@@ -727,7 +777,7 @@ describe('addPermissionRulesToSettings', () => {
     );
 
     expect(result).toBe(true);
-    expect(writer.writtenData.size).toBe(0); // nothing written
+    expect(writer.writtenData.size).toBe(0); // nothing written （何も書き込まれていない）
   });
 
   it('should return true when no rules are provided', () => {
@@ -778,6 +828,8 @@ describe('addPermissionRulesToSettings', () => {
     expect(result).toBe(false);
   });
 
+  // 【補足】ロック外の読み取り（getSettingsForSource）では null でも、トランザクション内で読めた最新の内容
+  // （transactionMap の Read）を土台にして追加すること。別プロセスが同時に書いた内容を消さないための検証。
   it('should preserve the latest rules supplied by the transaction when the reader returns null', () => {
     const writer = makeWriter(
       { userSettings: null },
@@ -796,6 +848,7 @@ describe('addPermissionRulesToSettings', () => {
     expect(result).toBe(true);
     const written = writer.writtenData.get('userSettings');
     // 保留事务提供的最新规则，而不是依赖锁外读取结果
+    // （中国語の訳: ロック外で読んだ結果に頼らず、トランザクションが渡した最新ルールを保持する）
     expect(written?.permissions?.allow).toEqual(['Read', 'Bash(npm test)']);
   });
 
@@ -864,6 +917,9 @@ describe('addPermissionRulesToSettings', () => {
 // ============================================================================
 // rulesToPermissionRules / loadPermissionRulesForModule
 // ============================================================================
+// 【補足】PermissionRule の配列を、権限モジュールが使う索引形
+// { allow: { <ソース>: ['文字列', ...] }, deny: {...}, ask: {...} } に変換する処理と、
+// 設定ファイルから読み込んで直接その形にする処理の検証。
 
 describe('rulesToPermissionRules', () => {
   it('returns empty buckets for no rules', () => {
@@ -984,6 +1040,10 @@ describe('loadPermissionRulesForModule', () => {
 // ============================================================================
 // applyUpdatesToRules
 // ============================================================================
+// 【補足】persist-permission-update.ts の applyUpdatesToRules() の検証。
+// 権限の更新指示（addRules / replaceRules / removeRules / setMode / addDirectories / removeDirectories）の
+// 配列を順に適用し、新しいルール集合を返す。モード変更とディレクトリ変更はルールに混ぜず別フィールドで報告する。
+// 元のルール集合は変更しない（イミュータブル）ことも確認する。
 
 describe('applyUpdatesToRules', () => {
   const empty = { allow: {}, deny: {}, ask: {} };
@@ -1086,6 +1146,8 @@ describe('applyUpdatesToRules', () => {
     expect(result.removedDirectories).toEqual(['/b']);
   });
 
+  // 【補足】ネットワークパス風のディレクトリ（//server/share や Windows の UNC パス \\\\server\\share）も
+  // 加工・除外されずにそのまま報告されること。
   it('persists network-shaped directories from addDirectories', () => {
     const result = applyUpdatesToRules(empty, [
       {

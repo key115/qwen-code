@@ -8,8 +8,18 @@
 //! C API の CGWindowListCopyWindowInfo を使う。各ウィンドウの
 //! 情報を表す CFDictionary を要素とする CFArray が返る。
 
+// 【補足】このファイルの役割: macOS の WindowServer からウィンドウ一覧を取得し、
+// WindowInfo（ID・所有 pid・アプリ名・タイトル・位置・重なり順・Space 情報）に変換する基盤モジュール。
+// 主な呼び出し元:
+// - tools/list_windows.rs（ウィンドウ一覧ツール。append_visible_dialogs でダイアログを補う）
+// - tools/get_window_state.rs / tools/set_window_frame.rs（resolve_window_owner で所有者確認）
+// - window_change_detector.rs / input/skylight.rs（visible_windows で表示中ウィンドウを監視）
+// - recording_hooks.rs / cua-driver-sdk の runtime.rs（resolve_main_window_id で代表ウィンドウを選ぶ）
+// Space（macOS の「操作スペース」＝仮想デスクトップ）の判定は input/skylight.rs の SpaceQuery に委ねる。
 use serde::{Deserialize, Serialize};
 
+// 【補足】ウィンドウの位置と大きさ（グローバル座標、ポイント単位）。
+// Serialize/Deserialize の derive により JSON へ変換でき、ツールの応答にそのまま載る。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowBounds {
     pub x: f64,
@@ -18,6 +28,12 @@ pub struct WindowBounds {
     pub height: f64,
 }
 
+// 【補足】1 ウィンドウ分の情報。主なフィールドの意味:
+// - window_id: CGWindowID（WindowServer が振る番号）。各ツールの window_id 引数はこれ。
+// - layer: 0 が通常のアプリウィンドウ。0 以外はメニュー・ツールチップ・Dock などの補助レイヤー。
+// - z_index: 値が大きいほど前面（enumerate_windows で前面→背面の列挙順を反転して付ける）。
+// - current_space_id / on_current_space / space_ids: Space 情報。取得できない場合は None（不明）。
+//   Option<bool> は「true / false / 不明」の 3 状態を表す（Java の Boolean で null を許すのに近い）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub window_id: u32,
@@ -38,6 +54,8 @@ pub struct WindowInfo {
     pub space_ids: Option<Vec<u64>>,
 }
 
+// 【補足】列挙結果と、列挙時点で現在アクティブな Space ID の組。同じスナップショットから
+// 両方を得ることで、ウィンドウ一覧と Space 判定の時点ずれを避ける。
 pub(crate) struct WindowEnumeration {
     pub(crate) windows: Vec<WindowInfo>,
     pub(crate) current_space_id: Option<u64>,
@@ -75,6 +93,9 @@ const kCGNullWindowID: u32 = 0;
 //
 // 初版では `core-foundation` クレートと C への直接リンクを使う。
 
+// 【補足】CoreGraphics フレームワークの C 関数を直接宣言して呼ぶ FFI（Java の JNI に相当）。
+// 戻り値の CFArrayRef は「Copy」を含む名前の関数なので、呼び出し側が解放責任を持つ
+// （Core Foundation の Create/Copy ルール）。enumerate_windows の wrap_under_create_rule がそれを引き受ける。
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGWindowListCopyWindowInfo(
@@ -142,6 +163,14 @@ pub(crate) fn visible_windows_any_layer() -> Vec<WindowInfo> {
     .windows
 }
 
+// 【補足】AX（アクセシビリティ API）で見つけたウィンドウを、CGWindowID に対応付ける。
+// AX 側の情報には CGWindowID が含まれないため、同じ pid で位置・サイズ（frame = [x, y, 幅, 高さ]）が
+// 誤差 2pt 以内のウィンドウを探す。判定手順:
+// 1. frame に NaN/無限大や幅・高さ 0 以下があれば対応付けを諦める（None）。
+// 2. 位置・サイズが一致する候補がちょうど 1 つならそれを返す。
+// 3. 候補が 0 個または複数なら、タイトル（前後空白を除く）でさらに絞り、ちょうど 1 つの場合だけ返す。
+// 曖昧なまま誤ったウィンドウを返すと、別ウィンドウに入力してしまうため、確定できなければ None にする。
+// 呼び出し元: ax/bindings.rs。
 pub(crate) fn match_ax_window(
     pid: i32,
     title: Option<&str>,
@@ -211,6 +240,9 @@ pub(crate) fn append_visible_dialogs(
     }
 }
 
+// 【補足】1 回分のスナップショットから、指定 pid のウィンドウを選び出す（副作用なしでテスト可能）。
+// 残す条件: pid が一致し、on_screen_only 指定時は表示中であり、かつ
+// レイヤー 0 か「表示中で AX がダイアログと認めた ID（dialog_ids）」のどちらか。
 fn discovered_pid_windows(
     snapshot: Vec<WindowInfo>,
     pid: i32,
@@ -242,6 +274,13 @@ enum LayerFilter {
     AnyLayer,
 }
 
+// 【補足】ウィンドウ列挙の本体。処理手順:
+// 1. ZeroOnly のときだけ SpaceQuery を作り、現在の Space ID を取得する（AnyLayer は ID 検索用なので省略）。
+// 2. CGWindowListCopyWindowInfo を呼び、各ウィンドウの辞書（CFDictionary）を順に読む。
+// 3. 辞書から ID・pid・名前・レイヤー・表示状態・境界を取り出す。型が想定と違う値は既定値（0 や空文字）にする。
+// 4. ZeroOnly ならレイヤー 0 以外を除外し、z_index を付けて結果に追加する。
+// 5. ZeroOnly なら各ウィンドウに Space 情報を付ける。
+// `unsafe` ブロックは C のポインタを直接扱う箇所で、Rust コンパイラが安全性を保証できない部分を明示している。
 fn enumerate_windows(options: u32, layers: LayerFilter) -> WindowEnumeration {
     use core_foundation::{
         array::CFArray,
@@ -424,6 +463,8 @@ fn apply_window_space_metadata(
     window.space_ids = space_ids;
 }
 
+// 【補足】ウィンドウが現在の Space にあるかを判定する。どちらかが None（不明）なら結果も None。
+// `space_ids?` の `?` は Option が None のときにその場で None を返す（Java の null チェックの早期 return に相当）。
 fn window_on_current_space(
     space_ids: Option<&[u64]>,
     current_space_id: Option<u64>,
@@ -431,10 +472,14 @@ fn window_on_current_space(
     Some(space_ids?.contains(&current_space_id?))
 }
 
+// 【補足】例: total=3 のとき、列挙位置 0（最前面）→3、1→2、2→1。値が大きいほど前面になる。
+// saturating_sub は 0 未満にならない引き算（アンダーフローで panic しない）。
 fn z_index_from_front_to_back(total: usize, position: usize) -> usize {
     total.saturating_sub(position)
 }
 
+// 【補足】境界辞書から数値を取り出す。キーが無い・数値でない・NaN/無限大の場合は 0.0 にする。
+// NaN 等を残すと JSON に変換できない（serde_json が null にする）ため、有限値に揃えている。
 fn get_bounds_num(
     dict: &core_foundation::dictionary::CFDictionary<
         *const std::os::raw::c_void,
@@ -478,6 +523,8 @@ pub fn window_info_by_id(window_id: u32) -> Option<WindowInfo> {
         .find(|w| w.window_id == window_id)
 }
 
+// 【補足】1 ウィンドウだけ現在の Space 上にあるかを調べる。capture.rs が「別 Space にあるウィンドウ」
+// （Some(false)）を検出して撮影方法を変える判断や、get_window_state.rs の応答に使う。
 pub(crate) fn window_on_current_space_by_id(window_id: u32) -> Option<bool> {
     let query = crate::input::skylight::SpaceQuery::new()?;
     let spaces = query.window_space_ids(window_id)?;
@@ -554,6 +601,11 @@ pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
 /// Select the best window_id for a pid.
 ///
 /// 指定 PID に最適な window_id を選ぶ。
+// 【補足】選択ルール:
+// 1. レイヤー 0 のウィンドウが 1 つもなければエラー。
+// 2. 表示中のウィンドウがあれば、z_index が最大（最前面）のものを選ぶ。
+// 3. 表示中が無ければ、面積が最大のウィンドウを選ぶ（最小化・別 Space などの場合）。
+// 呼び出し元: recording_hooks.rs、cua-driver-sdk/src/runtime.rs（window_id 省略時の既定ウィンドウ決定）。
 pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
     let windows = all_windows();
     let pid_windows: Vec<&WindowInfo> = windows.iter().filter(|w| w.pid == pid).collect();
@@ -575,10 +627,13 @@ pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
     Ok(largest.unwrap().window_id)
 }
 
+// 【補足】テスト: WindowServer を使わない純粋関数（境界値の解析、z_index、Space 判定、
+// AX ウィンドウの対応付け、所有者判定、ダイアログ抽出）を、手組みの WindowInfo で検証する。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】NaN や無限大が来ても 0.0 になり、JSON にしたとき x が数値のままであることを確認する。
     #[test]
     fn window_bounds_keep_finite_values_when_core_foundation_reports_invalid_numbers() {
         use core_foundation::{
@@ -606,6 +661,7 @@ mod tests {
         }
     }
 
+    // 【補足】前面ほど z_index が大きくなる変換になっていることを確認する。
     #[test]
     fn cg_front_to_back_order_normalizes_to_higher_is_frontmost() {
         let indices: Vec<_> = (0..3)
@@ -615,18 +671,21 @@ mod tests {
         assert!(indices[0] > indices[2]);
     }
 
+    // 【補足】ウィンドウが複数 Space に属する場合、どれか 1 つが現在の Space なら true になることを確認する。
     #[test]
     fn space_membership_checks_all_spaces_for_a_window() {
         assert_eq!(window_on_current_space(Some(&[2, 4]), Some(4)), Some(true));
         assert_eq!(window_on_current_space(Some(&[2, 4]), Some(3)), Some(false));
     }
 
+    // 【補足】どちらかの情報が欠けていれば false と決めつけず None（不明）を返すことを確認する。
     #[test]
     fn space_membership_stays_unknown_without_either_side() {
         assert_eq!(window_on_current_space(None, Some(4)), None);
         assert_eq!(window_on_current_space(Some(&[4]), None), None);
     }
 
+    // 【補足】マルチディスプレイで、ウィンドウごとのディスプレイの現在 Space を使って所属を判定することを確認する。
     #[test]
     fn per_window_current_space_is_the_one_used_for_membership() {
         let mut secondary_display_window = window(42, 800, "TextEdit");
@@ -645,6 +704,7 @@ mod tests {
             )));
     }
 
+    // 【補足】テスト用の WindowInfo を作るヘルパー（レイヤー 0・表示中・500x500）。
     fn window(window_id: u32, pid: i32, app_name: &str) -> WindowInfo {
         WindowInfo {
             window_id,
@@ -666,6 +726,8 @@ mod tests {
         }
     }
 
+    // 【補足】位置が同じ候補が複数ある場合、タイトルで 1 つに絞れれば成功し、タイトルが無ければ None になることを確認する。
+    // 誤差 2pt 以内（0.4 ずれなど）は一致とみなす点も検証している。
     #[test]
     fn ax_window_matching_uses_same_pid_geometry_and_title_for_ambiguity() {
         let mut target = window(42, 800, "TextEdit");
@@ -691,6 +753,7 @@ mod tests {
         );
     }
 
+    // 【補足】位置が合わない、またはタイトルが候補と一致しない場合に推測で返さないことを確認する。
     #[test]
     fn ax_window_matching_refuses_a_title_without_a_matching_candidate() {
         let mut target = window(42, 800, "TextEdit");
@@ -710,6 +773,7 @@ mod tests {
         );
     }
 
+    // 【補足】一意に一致すれば返し、幅 0 の不正な frame や別 pid では None になることを確認する。
     #[test]
     fn ax_window_matching_refuses_invalid_or_non_unique_geometry() {
         let windows = vec![window(42, 800, "TextEdit")];
@@ -728,6 +792,7 @@ mod tests {
         );
     }
 
+    // 【補足】pid が所有するウィンドウなら SamePid になることを確認する。
     #[test]
     fn owner_resolves_same_pid() {
         let windows = vec![window(42, 800, "TextEdit")];
@@ -759,6 +824,7 @@ mod tests {
         );
     }
 
+    // 【補足】実在しない ID（AI が作り出した値など）は Unknown になることを確認する。
     #[test]
     fn owner_is_unknown_for_fabricated_id() {
         let windows = vec![window(42, 800, "TextEdit")];
@@ -768,6 +834,7 @@ mod tests {
         );
     }
 
+    // 【補足】ID 0 は Unknown になることを確認する。
     #[test]
     fn owner_is_unknown_for_zero_id() {
         // kCGNullWindowID is never a real window number.
@@ -779,6 +846,7 @@ mod tests {
         );
     }
 
+    // 【補足】同じ ID でも、ウィンドウが閉じた後のスナップショットでは Unknown になることを確認する。
     #[test]
     fn owner_is_unknown_after_the_window_closes() {
         // Stale id: it was enumerated once, then the panel was dismissed.
@@ -791,6 +859,10 @@ mod tests {
         assert_eq!(resolve_window_owner_in(&[], 900, 42), WindowOwner::Unknown);
     }
 
+    // 【補足】discovered_pid_windows の検証。期待する結果:
+    // - レイヤー 8 でもダイアログ ID（43）は含め、ダイアログでない overlay（45）と他 pid（46）は除外する。
+    // - on_screen_only=true なら非表示（44）を除き、false なら含める。
+    // - z_index は同じスナップショット内の値なので前後関係が保たれる。
     #[test]
     fn dialog_discovery_uses_one_snapshot_and_preserves_visibility_scope() {
         let mut dialog = window(43, 800, "Example");

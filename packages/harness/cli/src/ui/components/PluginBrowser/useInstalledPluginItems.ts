@@ -21,6 +21,16 @@ import {
 import { getPluginBrowserCwd } from './pluginBrowserCwd.js';
 import type { Config } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: インストール済みタブに並べる項目（プラグイン、読み込み失敗したプラグイン、
+// インストール処理中のプラグイン、プラグイン提供の MCP サーバー）を 1 つの配列にまとめて返すカスタムフック。
+// - 呼び出し元: ManagePlugins.tsx。
+// - データ源: Config が保持する実行時プラグイン・エラー、設定（有効化状態・ブロック済みマーケットプレイス）、
+//   ディスク上のインストール記録、MCP の接続状態。
+// - refreshKey が増えると（操作後に親が増やす）再計算される。
+
+// 【補足】一覧を組み立てる純粋関数。実際の統合ロジックは core のプラグインマネージャー
+// （buildRuntimeItems）にあり、ここでは入力を揃えて渡すだけ。
+// ディスク上のインストール記録の読み込みに失敗しても、空の記録で続行する（一覧表示を止めない）。
 function buildUnifiedList(
   runtimePlugins: LoadedPlugin[],
   pluginErrors: PluginError[],
@@ -67,6 +77,9 @@ export function useInstalledPluginItems({
   ManagePluginsProps,
   'config' | 'settings' | 'refreshKey'
 >): UnifiedInstalledItem[] {
+  // 【補足】mountedRef はコンポーネントがまだ画面上にあるかを記録するフラグ。
+  // 遅延タイマーの発火時に、破棄済みのコンポーネントへ setState しないために使う。
+  // useRef は再描画をまたいで値を保持する箱で、値を変えても再描画は起きない（Java のフィールドに近い）。
   const mountedRef = useRef(true);
   const cwd = getPluginBrowserCwd(config);
 
@@ -93,6 +106,7 @@ export function useInstalledPluginItems({
     [config, refreshKey],
   );
 
+  // 【補足】全プラグインが提供する MCP サーバー名を平坦化（flatMap）して 1 つの配列にする。
   const mcpServerNames = useMemo(
     () => allPlugins.flatMap((plugin) => Object.keys(plugin.mcpServers ?? {})),
     [allPlugins],
@@ -102,6 +116,9 @@ export function useInstalledPluginItems({
   // re-read them on manager updates instead of showing the mount-time snapshot.
   // ダイアログを開いている間にも MCP の接続が完了したり再接続したりする。
   // マウント時の情報を表示し続けず、マネージャーの更新時に状態を読み直す。
+  // 【補足】デバウンス（debounce）処理: MCP の変更イベントが短時間に連続しても、最後のイベントから
+  // 300ms 待ってから 1 回だけ nonce（再計算用のカウンタ）を増やす。nonce の変化で下の useEffect が
+  // 状態を読み直す。無駄な再描画と状態収集を減らすのが目的。
   const [mcpStatusNonce, setMcpStatusNonce] = useState(0);
   const mcpStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
@@ -135,6 +152,7 @@ export function useInstalledPluginItems({
     );
   }, [config, mcpServerNames, mcpStatusNonce]);
 
+  // 【補足】依存値のいずれかが変わったときだけ一覧を作り直す。
   return useMemo(
     () =>
       buildUnifiedList(

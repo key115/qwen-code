@@ -15,6 +15,15 @@ import {
   type ResumeReadAttempt,
 } from './resume-read-budget.js';
 
+// 【補足】このファイルの役割: トランスクリプト JSONL ファイルをバイト単位で読み、改行（0x0a）で行に分割して
+// entry-codec.ts の decodeTranscriptLine() でデコードする低レベルのスキャナー。
+// - scanTranscriptBuffer(): メモリ上の Buffer をまとめて行分解する（ファイルを開き直さない）
+// - EntryScanner.scan(): ファイル全体／メタデータのみ／compact 以降の末尾のみ／範囲指定 の 4 つの読み方（ScanProfile）
+// - EntryScanner.consume(): resume 用。行ごとに visitor コールバックへ渡し、予算（ResumeReadAttempt）で監視しながら読む
+// TranscriptFileSnapshot 型もここで定義され、snapshot.ts や store.ts 等で使われる。
+// 主な呼び出し元: resume-reader.ts、store.ts、session-catalog.ts、repository.ts【推測】。
+
+// 【補足】1 回の read で読むチャンクサイズ（64KiB）と、「巨大エントリ」として診断に記録する閾値（2MiB）。
 const DEFAULT_CHUNK_BYTES = 64 * 1024;
 const LARGE_ENTRY_DIAGNOSTIC_BYTES = 2 * 1024 * 1024;
 /**
@@ -22,9 +31,19 @@ const LARGE_ENTRY_DIAGNOSTIC_BYTES = 2 * 1024 * 1024;
  * the compact-tail read path and {@link applyTranscriptCompatibility} prunes
  * messages before the latest non-preserved compact boundary. Both layers must
  * agree, so this is the single source of truth.
+ *
+ * 日本語
+ * compact より前の履歴を捨てるかどうかを決めるバイト数の閾値。これを超えると、スキャナーは
+ * compact-tail の読み取り経路を使い、{@link applyTranscriptCompatibility} は「最新の preserved でない
+ * compact 境界」より前のメッセージを刈り取る。両方のレイヤーの判断を一致させる必要があるので、
+ * この定数を唯一の基準（single source of truth）とする。
  */
 export const COMPACT_TAIL_THRESHOLD_BYTES = 5 * 1024 * 1024;
+// 【補足】行の先頭から何バイトまで見て "type" フィールドを探すか（4KiB）。Writer は type を先頭付近に書くので、
+// 本文全体をデコードせずに種類だけ判定できる。
 const ENTRY_TYPE_PREFIX_BYTES = 4 * 1024;
+// 【補足】compact 境界より前にあっても resume に必要なメタデータの種類（タイトル、モード、作業ディレクトリ等）。
+// 末尾だけを読む場合でも、これらは前半から拾い上げて保持する。
 const PRE_COMPACT_METADATA_TYPES = new Set([
   'summary',
   'custom-title',
@@ -39,6 +58,10 @@ const PRE_COMPACT_METADATA_TYPES = new Set([
   'worktree-state',
 ]);
 
+// 【補足】scan() の読み方。判別可能なユニオン型（discriminated union）で、kind の値によって
+// 他のフィールドの有無が決まる（Java ならサブクラスで表すような構造を型だけで表現している）。
+// full=全行 / metadata=PRE_COMPACT_METADATA_TYPES の行だけ / compact-tail=最新 compact 以降 + 前半メタデータ /
+// range=指定バイト範囲だけ
 export type ScanProfile =
   | { readonly kind: 'full' }
   | { readonly kind: 'metadata' }
@@ -64,6 +87,7 @@ export interface TranscriptScanDiagnostic {
   readonly line: number;
 }
 
+// 【補足】ファイルのある時点の版を識別する情報（比較は snapshot.ts）。changedTimeMs は省略可能（?）。
 export interface TranscriptFileSnapshot {
   readonly device: number;
   readonly inode: number;
@@ -86,7 +110,9 @@ export interface EntryScannerOptions {
   readonly chunkBytes?: number;
 }
 
-/** Decodes an already ordered transcript snapshot without reopening its file. */
+/** Decodes an already ordered transcript snapshot without reopening its file. （既に順序の確定したトランスクリプトの内容（Buffer）を、ファイルを開き直さずにデコードする。） */
+// 【補足】Buffer を 1 バイトずつ見て改行で区切り、空行以外をデコードして lines に積む。
+// ファイル先頭の UTF-8 BOM（EF BB BF）は取り除く。返すスナップショットは device/inode/mtime が 0 のダミー。
 export function scanTranscriptBuffer(
   filePath: string,
   buffer: Buffer,
@@ -150,15 +176,18 @@ export function scanTranscriptBuffer(
   };
 }
 
+// 【補足】行の先頭部分から判定した「この行を保持すべきか」の状態。
+// undecided=まだ type が見つからない / candidate=保持する / irrelevant=読み捨てる
 type CandidateDecision = 'undecided' | 'candidate' | 'irrelevant';
 
+// 【補足】compact-tail 読み取りの計画: startOffset から後ろを読み、それより前からは metadataLines だけを使う。
 interface CompactTailPlan {
   readonly startOffset: number;
   readonly metadataLines: readonly ScannedTranscriptLine[];
   readonly bytesRead: number;
 }
 
-/** Reads a stable byte range from one file descriptor and decodes JSONL lines. */
+/** Reads a stable byte range from one file descriptor and decodes JSONL lines. （1 つのファイルディスクリプタから、変化しないバイト範囲を読み取り JSONL の行をデコードする。） */
 export class EntryScanner {
   private readonly chunkBytes: number;
 
@@ -169,6 +198,10 @@ export class EntryScanner {
     }
   }
 
+  // 【補足】resume 用のストリーミング読み取り。行を溜め込まず 1 行ずつ visitor に渡す。
+  // handle / snapshot を渡せば呼び出し側の fd とスナップショットを使い回す（渡さなければ自分で開閉する）。
+  // オフセットやサイズが安全な整数範囲外・矛盾していれば 'unsafe'。戻り値は読み取りに使ったスナップショット。
+  // visitor の第 2 引数 validatedNestedItems は、ここで既に数えた入れ子要素数（呼び出し側の二重計算を避ける）。
   async consume(
     filePath: string,
     visitor: (
@@ -211,6 +244,9 @@ export class EntryScanner {
     }
   }
 
+  // 【補足】結果を TranscriptScanResult にまとめて返す読み取り。compact-tail 指定かつファイルが閾値超えなら、
+  // まず findCompactTailPlan() で軽く全体を流し読みして境界を探し、見つかれば境界以降だけを本格的にデコードして
+  // 前半のメタデータと結合する。計画が立たなければ（安全でない場合も含め）通常の全体読みにフォールバックする。
   async scan(
     filePath: string,
     profile: ScanProfile = { kind: 'full' },
@@ -242,6 +278,19 @@ export class EntryScanner {
    * Writer-produced entries expose `type` near the start of each record. If a
    * historical record violates that invariant, the optimization is abandoned
    * and the caller performs a full scan so persisted protocol semantics win.
+   *
+   * 日本語
+   * 古いメッセージ本文をデコードせずに、最新の compact 境界の位置を見つける。
+   * Writer が書いたエントリは各レコードの先頭付近に `type` を持つ。過去のレコードがこの前提を破っていたら、
+   * この最適化はあきらめ、呼び出し側が全体を読み直す。保存済みプロトコルの意味を優先するため。
+   * 【補足】仕組み:
+   * 1. 各行の先頭 4KiB までを溜めて "type" を正規表現で探す（classifyCandidatePrefix）
+   * 2. system またはメタデータ系なら candidate として行全体を保持、それ以外は irrelevant として読み捨てる
+   * 3. 4KiB 以内に type が見つからない行があれば fastPathSafe=false（最後に undefined を返して全体読みへ）
+   * 4. preserved でない compact_boundary を見つけたら、その位置とそれまでのメタデータで計画を作る。
+   *    requiresActiveLeafCommit=true の境界は、対応する active-leaf（explicit=false で同じ境界 UUID）が後に現れて
+   *    初めて確定（pendingCommit → latestPlan）。確定前に終われば採用しない
+   * 5. active-leaf はセッションごとに最新の 1 件だけ保持する
    */
   private async findCompactTailPlan(
     handle: FileHandle,
@@ -400,6 +449,7 @@ export class EntryScanner {
     return fastPathSafe ? latestPlan : undefined;
   }
 
+  // 【補足】開いた fd から profile に従って行を集め、TranscriptScanResult を作る。2MiB 超の行は診断に記録する。
   private async scanHandle(
     filePath: string,
     handle: FileHandle,
@@ -443,7 +493,15 @@ export class EntryScanner {
     };
   }
 
-  /** 收集读取和逐条释放共用字节内核；仅恢复租约启用预算、取消和让出检查。 */
+  /** 收集读取和逐条释放共用字节内核；仅恢复租约启用预算、取消和让出检查。 （「まとめて収集する読み取り（scan）」と「1 行ずつ渡して手放す読み取り（consume）」が共有するバイト処理の中核。予算・キャンセル・イベントループへの譲渡のチェックは、resume のリース（attempt）がある場合だけ有効になる。） */
+  // 【補足】処理の流れ:
+  // 1. チャンク単位で handle.read() し、Buffer.indexOf(0x0a) で改行を探す
+  // 2. 改行までのバイトを retainSegment() で行バッファ（segments）にコピーし、改行で emitLine() してデコード → visitor 呼び出し
+  // 3. metadata=true なら先頭の "type" を見て不要な行はコピー自体を止める（メモリと時間の節約）
+  // 4. attempt があれば 256 行ごと・チャンクごとに yieldToEventLoop() + check() でキャンセル/期限を確認
+  // 5. 期待範囲の途中で bytesRead=0（ファイルが縮んだ）なら 'snapshot' エラー
+  // 戻り値は実際に読んだバイト数。
+  // 注意: lineNumber は範囲の先頭から 1 で数え始めるため、range 読みでは「ファイル全体の行番号」にならない。
   private async scanLines(
     handle: FileHandle,
     startOffset: number,
@@ -480,6 +538,9 @@ export class EntryScanner {
         let segment: Buffer | undefined = segments[segments.length - 1];
         if (!segment || segmentUsed === segment.length) {
           // 合并短读、复用首段；对象数量由行字节量而非 read 次数决定。
+          // 短い読み取りを結合し、先頭セグメントは使い回す。確保する Buffer の数は read の回数ではなく
+          // 行のバイト数で決まるようにする。
+          // 【補足】scratch は先頭セグメント用に一度確保した Buffer で、次の行でも再利用される。
           segment = segments.length === 0 ? scratch : undefined;
           if (!segment) {
             segment = Buffer.allocUnsafe(
@@ -506,6 +567,10 @@ export class EntryScanner {
           .toString('utf8');
         // 只优化顶层首字段为 type 的标准记录；其他字段顺序交给完整 codec，
         // 避免把嵌套对象中的 type 当成记录类型而漏读历史元数据。
+        // 最適化するのは、トップレベルの最初のフィールドが type である標準的なレコードだけ。
+        // それ以外のフィールド順は完全なコーデック（codec）に任せる。入れ子オブジェクト内の type を
+        // レコード種別と誤認して、過去のメタデータを読み漏らすのを防ぐため。
+        // 【補足】先頭 4KiB で判定できない場合は安全側（candidate＝保持してフルデコード）に倒す。
         const match = /^\s*\{\s*"type"\s*:\s*"([^"\\]+)"/.exec(prefix);
         if (match) {
           metadataDecision = PRE_COMPACT_METADATA_TYPES.has(match[1])
@@ -584,6 +649,8 @@ export class EntryScanner {
       let segmentStart = 0;
       const readable = buffer.subarray(0, bytesRead);
       // 在原生 Buffer 中定位换行，只访问本次实际读到的字节。
+      // ネイティブ実装の Buffer.indexOf で改行を探し、今回実際に読めたバイトだけを対象にする。
+      // 【補足】JS ループで 1 バイトずつ見るより高速。buffer は再利用しているので、bytesRead 以降には前回の残骸がある。
       for (
         let index = readable.indexOf(0x0a);
         index >= 0;
@@ -617,6 +684,7 @@ export class EntryScanner {
   }
 }
 
+// 【補足】ここまでに集めたメタデータ行とセッションごとの最新 active-leaf を、ファイル内の位置順に並べたコピーを作る。
 function snapshotPreCompactMetadata(
   metadataLines: readonly ScannedTranscriptLine[],
   activeLeafMetadataBySession: ReadonlyMap<string, ScannedTranscriptLine>,
@@ -649,6 +717,8 @@ function hasUtf8Bom(buffer: Buffer): boolean {
   return buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf;
 }
 
+// 【補足】findCompactTailPlan 用の判定。行の先頭部分から最初に見つかった "type" の値で、
+// system（compact 境界の可能性）かメタデータ系なら candidate、それ以外は irrelevant、見つからなければ undecided。
 function classifyCandidatePrefix(buffer: Buffer): CandidateDecision {
   const match = /"type"\s*:\s*"([^"]+)"/.exec(buffer.toString('utf8'));
   if (!match) {
@@ -660,6 +730,8 @@ function classifyCandidatePrefix(buffer: Buffer): CandidateDecision {
     : 'irrelevant';
 }
 
+// 【補足】前半のメタデータ行と末尾の走査結果を連結し、order を 0 から振り直して 1 つの結果にまとめる。
+// startOffset=0 / endOffset=ファイルサイズとして、全体を読んだかのような形で返す。
 function mergeCompactTailScan(
   filePath: string,
   stat: Stats,

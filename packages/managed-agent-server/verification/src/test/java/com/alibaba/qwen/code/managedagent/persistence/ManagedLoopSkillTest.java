@@ -19,9 +19,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: ManagedLoopSkill（Managed セッション作成時に、繰り返し実行用の /loop スキルを
+// スキルカタログへ組み込む／子セッション用に絞り込むクラス）の単体テスト。DB は使わない純粋なロジックのテスト。
+// 背景:
+//   - /loop スキルの本文は「定期実行を作るツール」（CronCreate や LoopWakeup）の使い方を説明する。セッションの
+//     ツールプロファイルによって使えるツールが違うので、プロファイルごとに本文の違う版（sidecar JSON）を選ぶ。
+//   - Web Shell は手元の同梱（bundled）版 loop を「呼び出し元スキル」として送ってくることがある。サーバーが
+//     置き換えてよいのはこの同梱版だけで、ユーザーや定義（agent definition）が書いた loop は保持する。
+// 主な API: forProfile(profile) / mergeInto(merged, callerSkills, definitionCount, profile, sessionSkillsSupported,
+// packageSkills) / childCatalog(inherited, childProfile, definitionHasLoop, serverLoopInjected)。
+// 「R3-1」「R7-1」等はレビューラウンドの指摘番号【推測】で、どの回帰を防ぐテストかを示している。
 class ManagedLoopSkillTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】sidecar(): クラスパス上の /contracts/<name> にある sidecar JSON（name/description/body）を読む。
+    // asset(): その body だけを返す。skill(): 指定プロファイルで loop スキルが選ばれ、必須項目が空でないことを確認して返す。
     @SuppressWarnings("unchecked")
     private static Map<String, Object> sidecar(String name) throws Exception {
         try (InputStream stream =
@@ -44,6 +56,9 @@ class ManagedLoopSkillTest {
         return skill;
     }
 
+    // 【補足】以下 3 テストはプロファイル → 本文の選択を検証する。
+    // SHELL_V4 は両方の作成ツールを持つので union 版（CronCreate と LoopWakeup の両方を説明、Managed 向けに
+    // 「スケジュールは常に永続」「キャンセルまで続く」と書き、ローカル版の「セッション限り」「7 日で失効」は書かない）。
     @Test
     void unionProfileNamesBothCreatorsWithManagedWording() throws Exception {
         Map<String, Object> skill = skill(WorkspaceToolProfiles.SHELL_V4);
@@ -57,6 +72,8 @@ class ManagedLoopSkillTest {
         assertThat(body).doesNotContain("7 days after creation");
     }
 
+    // 【補足】Cron だけを持つプロファイルは cron 版（LoopWakeup に一切触れない）、次のテストの SHELL_V3 は
+    // wakeup 版（CronCreate に触れない）。使えないツールを本文で案内すると、モデルが存在しないツールを呼ぼうとするため。
     @Test
     void cronOnlyProfilesNameTheCronCreatorsAndNeverTheWakeupCreator() throws Exception {
         for (String profile : new String[] {
@@ -78,11 +95,14 @@ class ManagedLoopSkillTest {
         assertThat(body).doesNotContain("CronCreate").doesNotContain("cron_create");
     }
 
+    // 【補足】Web Shell が送ってくる同梱版 loop（参照用 sidecar の本文と完全一致するもの）を作る。
     private static Map<String, Object> bundledCallerLoop() throws Exception {
         return Map.of("name", "loop", "description", "bundled",
                 "body", asset("managed-loop-skill-bundled-body.json"));
     }
 
+    // 【補足】ここから childCatalog() のテスト。READ（読み取り専用、スナップショットから作る子）は作成ツールを持たないので、
+    // サーバーが組み込んだ loop だけを外し、それ以外（定義やユーザーが書いた loop、他のスキル）は残すのが正しい挙動。
     @Test
     void childCatalogDropsTheServerLoopForAReadOnlyChildAndKeepsOtherSkills() {
         var serverLoop = ManagedLoopSkill.forProfile(WorkspaceToolProfiles.SHELL_V4);
@@ -151,6 +171,8 @@ class ManagedLoopSkillTest {
         assertThat((String) readChild.get(0).get("body")).isEqualTo("MY_CUSTOM_LOOP_BODY");
     }
 
+    // 【補足】継承カタログが null → null（保存しない）、子プロファイルが null → 親のカタログをそのまま（同一インスタンス）、
+    // 絞り込んだ結果が空 → null（空の行を保存すると以後のスナップショット読み取りで拒否されるため）。
     @Test
     void childCatalogSavesNothingWhenAResolvedChildCatalogWouldBeEmpty() {
         var serverLoop = ManagedLoopSkill.forProfile(WorkspaceToolProfiles.SHELL_V4);
@@ -162,6 +184,8 @@ class ManagedLoopSkillTest {
         assertThat(ManagedLoopSkill.childCatalog(inherited, WorkspaceToolProfiles.READ, false, true)).isNull();
     }
 
+    // 【補足】ここから mergeInto() のテスト。merged の先頭 definitionCount 件が定義由来のスキル、その後ろに callerSkills が追加される。
+    // 戻り値はサーバー版 loop を組み込んだときだけ検証済みカタログ、組み込まなければ null（呼び出し側が merged を検証する）。
     @Test
     void mergeIntoPreservesADefinitionAuthoredLoopAndOnlyReplacesTheBundledCallerLoop() throws Exception {
         var defLoop = Map.<String, Object>of("name", "loop", "description", "def", "body", "DEFINITION_LOOP");
@@ -247,6 +271,8 @@ class ManagedLoopSkillTest {
         assertThat(merged2).extracting(s -> s.get("body")).contains("MY_CUSTOM_LOOP");
     }
 
+    // 【補足】このテストだけ対象が ExternalWorkspaceSessionPolicies.selectApprovalMode()。承認モード（auto-edit 等）を
+    // 選び直して AgentPin（セッション作成時に固定する設定一式）を作り直しても、定義のスキルが引き継がれることを確認する。
     @Test
     void selectApprovalModeCarriesTheDefinitionSkillsThroughApprovalSelection() {
         // A requested approval mode rebuilds the pin; the definition's Skills must
@@ -280,6 +306,8 @@ class ManagedLoopSkillTest {
         assertThat(AgentDefinitionExtensions.sessionSkills(merged)).hasSize(1);
     }
 
+    // 【補足】同梱版をサーバー版で置き換えるとき、呼び出し元が指定した起動フラグ（model_invocable: モデルが自分で
+    // 呼べるか、user_invocable: ユーザーが呼べるか）はサーバー版に引き継ぐことを確認する。
     @Test
     void mergeIntoCarriesTheBundledCallerLoopInvocationFlagsOntoTheVariant() throws Exception {
         var callerLoop = new java.util.LinkedHashMap<String, Object>(bundledCallerLoop());
@@ -293,6 +321,8 @@ class ManagedLoopSkillTest {
         assertThat((String) injected.get(0).get("body")).contains("CronCreate");
     }
 
+    // 【補足】以下 4 テストはカタログ容量（公開上限 256 件 / 2 MiB）との関係を検証する。
+    // 上限ちょうど（256 件）の場合は loop を追加できないので組み込みを見送り、カタログはそのまま。
     @Test
     void injectionIsSkippedWhenTheCallerCatalogIsAlreadyAtTheEntryCap() {
         var caller = new java.util.ArrayList<Map<String, Object>>();
@@ -306,6 +336,8 @@ class ManagedLoopSkillTest {
         assertThat(merged).extracting(s -> s.get("name")).doesNotContain("loop");
     }
 
+    // 【補足】選択済みのスキルパッケージ（StandaloneSkill）も件数枠を 1 つ使う。255 件 + パッケージ 1 件で満杯なら見送り、
+    // 呼び出し元を 1 件減らすと loop を組み込めることを確認する。
     @Test
     void injectionReservesTheSelectedPackageEntry() {
         var caller = new ArrayList<Map<String, Object>>();
@@ -327,6 +359,7 @@ class ManagedLoopSkillTest {
     void injectionReservesTheSelectedPackagesCombinedBytes() {
         // Four JSON entries, three commas and two brackets exactly fill the catalog.
         // JSON の4エントリ、3つのコンマ、2つの角括弧でカタログの容量をちょうど満たす。
+        // 【補足】パッケージ 4 件でバイト数の上限をちょうど使い切るので、loop を足すと超過する → 組み込みを見送る。
         int available = ManagedSessionStoreModels.MAX_AGENT_SKILLS_BYTES - 5;
         var packages = new ArrayList<StandaloneSkill>();
         for (int i = 0; i < 4; i++) {
@@ -365,6 +398,7 @@ class ManagedLoopSkillTest {
         assertThat(validated).hasSize(256);
     }
 
+    // 【補足】ループ作成ツールを持たないプロファイル（旧版 FILES/SHELL、MCP、READ など）や null では loop スキルを出さない。
     @Test
     void profilesWithoutALoopCreatorReceiveNoSkill() {
         assertThat(ManagedLoopSkill.forProfile(WorkspaceToolProfiles.FILES)).isNull();
@@ -376,6 +410,9 @@ class ManagedLoopSkillTest {
         assertThat(ManagedLoopSkill.forProfile(null)).isNull();
     }
 
+    // 【補足】外部ワークスペース（EXTERNAL_FILES プロファイル）でのセッション作成時の AgentPin を作る。
+    // Mockito で「外部ファイルの利用を許可」するワークスペース登録をモックし、呼び出し元スキルを持つ作成コマンドを渡す。
+    // この経路では creationPin() が呼び出し元スキルを pin に取り込むため、mergeInto の definitionCount は 0 で呼ぶ。
     private static AgentSessionPolicies.AgentPin externalCreationPin(
             List<Map<String, Object>> skills) {
         var workspaces = mock(JdbcManagedWorkspaceRegistry.class);

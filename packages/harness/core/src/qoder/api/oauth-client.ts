@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Qoder の OAuth（デバイスログイン）用 HTTP エンドポイントを直接叩く低レベルクライアント QoderOAuthClient。
+// できること: 認可 URL の生成（PKCE 付き）、ログイン完了のポーリング、ユーザー情報の取得、リフレッシュトークンによる更新。
+// 保存やログインの全体制御は auth-service.ts、トークンの自動更新は token-manager.ts が担当し、どちらもこのクラスを使う。
+// ログインの流れ（概要）:
+// 1. createAuthorization() で verifier（秘密の乱数）と challenge（その SHA-256）を作り、ブラウザで開く authUrl を組み立てる。
+// 2. ユーザーがブラウザでアカウントを選んで承認する。
+// 3. pollToken() を一定間隔で呼び、承認されるまでは pending、承認後は success（トークン）を受け取る。
+//    verifier を知っているのはこの CLI だけなので、第三者が nonce だけでトークンを横取りできない（PKCE の目的）。
+
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 import { composeAbortSignals, proxiedFetch } from '../../utils/fetch.js';
@@ -14,11 +23,17 @@ import {
 } from './regions.js';
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+// 【補足】サーバーが有効期限を返さなかったときに仮定するアクセストークンの寿命（30 日）。
 const DEFAULT_ACCESS_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
+// 【補足】ポーリング時、まだユーザーが承認していない場合はサーバーが 404 を返す仕様。エラーではなく「待機中」と解釈する。
 const POLL_PENDING_STATUS = 404;
-/** Identifies the Qwen Code client on the account-selection page. */
+/** Identifies the Qwen Code client on the account-selection page. （アカウント選択ページで Qwen Code クライアントであることを示す値。） */
 const QODER_OAUTH_SOURCE_TYPE = 'QwenCode';
 
+// 【補足】OAuth 処理のエラー種別。
+// cancelled: ユーザー中断 / timeout: 時間切れ / http: 想定外の HTTP エラー /
+// invalid_response: 応答の形が不正 / invalid_grant: リフレッシュトークンが拒否された（再ログインが必要）。
+// invalid_grant は authValve.ts で 'auth_required' エラーへの変換に使われる。
 export type QoderOAuthErrorCode =
   | 'cancelled'
   | 'timeout'
@@ -58,16 +73,20 @@ export interface QoderTokenResponse {
   readonly refreshToken: string;
   readonly userId?: string;
   readonly userName?: string;
-  /** Epoch milliseconds. */
+  /** Epoch milliseconds. （エポックからのミリ秒。） */
   readonly expiresAt: number;
-  /** Epoch milliseconds. */
+  /** Epoch milliseconds. （エポックからのミリ秒。） */
   readonly refreshTokenExpiresAt?: number;
 }
 
+// 【補足】判別可能なユニオン型（discriminated union）。kind の値で 'pending' か 'success' かを判別し、
+// success のときだけ token が存在する。Java の sealed interface + record に近い。
 export type QoderDevicePollResult =
   | { readonly kind: 'pending' }
   | { readonly kind: 'success'; readonly token: QoderTokenResponse };
 
+// 【補足】1 回のデバイスログインの状態。nonce はこのログイン試行の識別子、verifier は PKCE の秘密値
+// （ポーリング時にサーバーへ渡し、authUrl に含めた challenge と照合される）。
 export interface QoderDeviceAuthorization {
   readonly region: QoderAccountRegion;
   readonly nonce: string;
@@ -93,6 +112,10 @@ export interface QoderOAuthClientOptions {
 /**
  * Wire-level client for Qoder OAuth. It only knows the documented HTTP
  * endpoints; persistence and login orchestration live in the auth service.
+ *
+ * 日本語
+ * Qoder OAuth の通信レベルのクライアント。文書化された HTTP エンドポイントだけを知っており、
+ * 保存やログインの全体制御は auth service（auth-service.ts）側にある。
  */
 export class QoderOAuthClient {
   private readonly region: QoderAccountRegion;
@@ -104,6 +127,7 @@ export class QoderOAuthClient {
   constructor(options: QoderOAuthClientOptions) {
     this.region = options.region;
     this.fetchImpl =
+      // 【補足】既定ではプロキシ設定を考慮する proxiedFetch を使う。`as unknown as` は型を強制的に合わせる二段キャスト。
       options.fetchImpl ?? (proxiedFetch as unknown as typeof fetch);
     this.env = options.env ?? process.env;
     this.clientId = options.clientId ?? resolveQoderClientId(this.env);
@@ -118,6 +142,11 @@ export class QoderOAuthClient {
     return { region: this.region, nonce, verifier, authUrl };
   }
 
+  // 【補足】ログイン完了の確認を 1 回行う（繰り返しは呼び出し側 auth-service.ts が担当）。
+  // - 404 → pending（未承認）。本文は読まないので cancel して接続を解放する。
+  // - その他の非 2xx → http エラー。
+  // - 2xx でも token が無ければ pending、refresh_token が無ければ invalid_response。
+  // - 有効期限は expires_at（絶対時刻）→ expires_in（秒数）→ 既定 30 日の順で決める。
   async pollToken(
     authorization: Pick<QoderDeviceAuthorization, 'nonce' | 'verifier'>,
     options: QoderOAuthRequestOptions = {},
@@ -189,6 +218,7 @@ export class QoderOAuthClient {
     };
   }
 
+  // 【補足】アクセストークンでユーザー情報（ID・名前・メール・組織）を取得する。ログイン完了後の表示名などに使う。
   async fetchUserInfo(
     accessToken: string,
     options: QoderOAuthRequestOptions = {},
@@ -214,6 +244,10 @@ export class QoderOAuthClient {
     return mapUserInfo(await readJson(response, this.region));
   }
 
+  // 【補足】リフレッシュトークンで新しいアクセストークンを得る。
+  // 400/401 はリフレッシュトークン自体が無効（失効・取り消し）とみなし invalid_grant を投げる（再ログインが必要）。
+  // サーバーの実装差に備えて、アクセストークンのキー名は device_token → token → access_token の順に探す。
+  // 新しいリフレッシュトークンが返らなければ、手元のものを引き続き使う。
   async refresh(
     refreshToken: string,
     options: QoderOAuthRequestOptions = {},
@@ -293,6 +327,9 @@ export class QoderOAuthClient {
     return `${endpoints.websiteBaseUrl}/device/selectAccounts?${params.toString()}`;
   }
 
+  // 【補足】共通の HTTP 送信。呼び出し元の中断シグナルとタイムアウトを 1 つのシグナルに合成して fetch に渡す。
+  // 呼び出し元が中断した場合は、fetch の AbortError ではなく分かりやすい cancelled エラーに置き換える。
+  // finally の cleanup() で合成用のイベントリスナー等を解放する。
   private async request(
     url: string,
     init: RequestInit,
@@ -318,6 +355,8 @@ export class QoderOAuthClient {
   }
 }
 
+// 【補足】中断シグナル（AbortSignal）の合成。AbortSignal.timeout(ms) は指定時間後に自動で中断されるシグナル。
+// どちらも無ければ中断されることのないダミーのシグナルを返す。
 function composeRequestSignal(
   signal: AbortSignal | undefined,
   timeoutMs: number,
@@ -335,6 +374,8 @@ function cancelledError(): QoderOAuthError {
   return new QoderOAuthError('cancelled', 'Qoder sign-in was cancelled.');
 }
 
+// 【補足】PKCE（Proof Key for Code Exchange）の値を作る。verifier は 32 バイトの乱数、
+// challenge は verifier の SHA-256 ハッシュ（S256 方式）。どちらも URL セーフな base64url で表す。
 function generatePkce(): { verifier: string; challenge: string } {
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
@@ -355,6 +396,8 @@ async function readJson(
   }
 }
 
+// 【補足】ユーザー情報 JSON を QoderUserProfile に変換する。サーバーやバージョンによってキー名が揺れる
+// （name / username / user_name、snake_case / camelCase、組織情報がネストしているか等）ため、候補を順に探す。
 function mapUserInfo(value: unknown): QoderUserProfile {
   if (!isRecord(value)) {
     throw new QoderOAuthError(
@@ -417,6 +460,11 @@ function resolveOrganizationName(
   );
 }
 
+// 【補足】有効期限をエポックミリ秒に正規化する。expiresAt は次のどれでも受け付ける:
+//   - ミリ秒の数値文字列（1e12 より大きい）
+//   - 秒の数値文字列（1e9 より大きい → 1,000 倍する）
+//   - 日付文字列（Date.parse できるもの。例: ISO 8601）
+// expiresAt が使えなければ、expiresIn（残り秒数）を現在時刻に足す。どちらも無ければ undefined。
 function parseOptionalExpiryMs(
   expiresAt: string | undefined,
   expiresIn: number | undefined,

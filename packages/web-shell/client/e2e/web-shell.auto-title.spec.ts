@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: 新規セッションの「自動タイトル付け」と最初のプロンプト送信が競合しないことの E2E テスト。
+// 新規セッションで最初のプロンプトを送ると、Web Shell は (a) POST /session でセッションを作成し、
+// (b) プロンプト本文をタイトルとして PATCH /session/<id>/metadata で保存し、(c) POST /session/<id>/prompt で送信する。
+// テストでは (b) の自動タイトル保存（と場合により (a)）をわざと保留（hold）し、通信が遅いときでも
+// - プロンプト送信がタイトル保存を待たずに進むこと
+// - 作成中に別セッションへ移動しても、プロンプトは作成されたセッションへ送られること
+// - 遅れて届いた自動タイトルが、ユーザーが手動で付けた名前を上書きしないこと
+// を確認する。デーモンは ./utils/mockDaemon.ts のモック。
 import { expect, test, type Page, type Request } from '@playwright/test';
 import {
   createWebShellDaemonScenario,
@@ -9,6 +17,7 @@ const promptText = 'Send before title is saved';
 const manualTitle = 'My session title';
 const previousSessionId = 'previous-session';
 
+// 【補足】指定セッションのメタデータ更新（PATCH .../metadata）リクエストかを判定する。
 function isMetadataPatch(request: Request, sessionId: string) {
   return (
     request.method() === 'PATCH' &&
@@ -16,6 +25,9 @@ function isMetadataPatch(request: Request, sessionId: string) {
   );
 }
 
+// 【補足】そのうち「自動タイトル」の更新か（タイトルがプロンプト本文と同じか）を判定する。
+// 自動タイトルは initialDisplayName（【推測】未命名のときだけ適用される初期名）として送られる場合と
+// displayName として送られる場合があるため、`??` でどちらか存在する方を見る。
 function isAutoTitlePatch(request: Request, sessionId: string) {
   if (!isMetadataPatch(request, sessionId)) return false;
   const body = request.postDataJSON() as {
@@ -25,6 +37,12 @@ function isAutoTitlePatch(request: Request, sessionId: string) {
   return (body.initialDisplayName ?? body.displayName) === promptText;
 }
 
+// 【補足】自動タイトルの PATCH をデーモンに届く手前で止めておく仕組み。
+// 1. 外から resolve できる Promise（held）を作り、release に resolve 関数を保存する
+//    （`let release!:` の `!` は「後で必ず代入される」と TypeScript に伝える明確な代入アサーション）。
+// 2. page.route で該当リクエストを横取りし、held が解決されるまで await してから
+//    route.fallback() で本来のハンドラー（モックデーモン）へ流す。
+// 3. テストは requested()/responded() でリクエスト発生・応答到着を待ち、release() で保留を解除する。
 async function holdAutoTitle(page: Page, sessionId: string) {
   let release!: () => void;
   const held = new Promise<void>((resolve) => {
@@ -48,10 +66,14 @@ async function holdAutoTitle(page: Page, sessionId: string) {
 async function setup(page: Page, baseURL: string | undefined) {
   const scenario = createWebShellDaemonScenario();
   // The mock pre-seeds the row which POST /session will allocate.
+  // （訳）モックは POST /session で割り当てられる予定のセッション行をあらかじめ用意している。
+  // 【補足】その行の displayName を null にして「まだ名前が無い新規セッション」の状態にする。
   const newSession = scenario.sessions.find(
     ({ sessionId }) => sessionId === scenario.sessionId,
   )!;
   newSession.displayName = null;
+  // 【補足】既存セッション（previous-session）を開いてから「New session」を押し、ホーム（/）の入力欄に
+  // プロンプトを入れた状態で返す。送信ボタンは各テストで押す。
   const daemon = await installMockDaemon(page, scenario, { baseURL });
   const autoTitle = await holdAutoTitle(page, scenario.sessionId);
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -85,6 +107,9 @@ test('submits the first prompt while the automatic title is held @smoke', async 
   page,
   baseURL,
 }) => {
+  // 【補足】自動タイトル保存を保留したままでも、プロンプト送信（202 Accepted）が完了すること。
+  // Promise.all で「待ち受け開始」と「クリック」を同時に行い、イベントの取りこぼしを防ぐ。
+  // 保留解除後はタイトルがプロンプト本文で保存される。finally で必ず解除し、テストがハングしないようにする。
   const { autoTitle, sessionId, savedTitle } = await setup(page, baseURL);
   try {
     const [, promptResponse] = await Promise.all([
@@ -116,6 +141,9 @@ test('sends to the allocated session when switching away during creation @smoke'
     page,
     baseURL,
   );
+  // 【補足】セッション作成（POST /session）も保留し、その間にユーザーが別セッションへ移動するケースを再現する。
+  // 作成完了後、プロンプトは移動先ではなく新しく作られたセッションへ 1 回だけ送られ、
+  // 画面は移動先（previous-session）のまま維持されることを確認する。
   let releaseCreate!: () => void;
   const createHeld = new Promise<void>((resolve) => {
     releaseCreate = resolve;
@@ -174,6 +202,8 @@ test('keeps a manual rename when the delayed automatic title reaches the daemon 
     page,
     baseURL,
   );
+  // 【補足】自動タイトルの保存がデーモンに届く前にユーザーが手動で名前を変えた場合、
+  // 遅れて届いた自動タイトルで上書きされず、手動の名前が最終的に保存されていることを確認する。
   try {
     const titleRequested = autoTitle.requested();
     await page.locator('[data-web-shell-composer-submit]').click();

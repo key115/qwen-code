@@ -10,6 +10,14 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { getSettingsSchema } from './settingsSchema.js';
 
+// 【補足】このファイルの役割: 設定スキーマ（settingsSchema.ts の getSettingsSchema()）と、
+// ユーザー向けドキュメント docs/users/configuration/settings.md の設定一覧表が食い違っていないかを検証する。
+// 手順:
+//   1. settings.md の「### Available settings」〜「### Example `settings.json`」の範囲から Markdown の表を読み取る
+//   2. スキーマを 'general.batchAutoCollect' のようなドット区切りのキーに平坦化する
+//   3. 表の「型」列とスキーマの型、boolean 設定なら「既定値」列とスキーマの default を突き合わせる
+// スキーマを変更してドキュメントの更新を忘れると、ここで不一致の行番号付きで失敗する。
+
 type SchemaType = 'boolean' | 'string' | 'number' | 'array' | 'object';
 
 interface SchemaNode {
@@ -29,6 +37,8 @@ interface DocumentedSetting {
   default: string;
 }
 
+// 【補足】ESM には CommonJS の __dirname が無いため、import.meta.url（このファイルの file:// URL）から
+// ディレクトリを求め、4 階層上（packages/cli/src/config → リポジトリルート）をルートとする。
 const repoRoot = join(
   dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -37,6 +47,8 @@ const repoRoot = join(
   '..',
 );
 
+// 【補足】Markdown の表の 1 行（| a | b | c |）をセルの配列に分割する。セル内の `\|`（エスケープされた縦棒）は
+// 区切りとみなさず、最後に通常の '|' に戻す。単純な split('|') では型の列 `string \| number` が壊れるため。
 function splitMarkdownRow(line: string): string[] {
   const body = line.trim().replace(/^\|/, '').replace(/\|$/, '');
   const cells: string[] = [];
@@ -62,6 +74,8 @@ function splitMarkdownRow(line: string): string[] {
   return cells.map((value) => value.replace(/\\\|/g, '|'));
 }
 
+// 【補足】入れ子のスキーマ（properties）を再帰的にたどり、'親.子' 形式のキー → スキーマノードの Map を作る。
+// jsonSchemaOverride に properties がある場合もそちらをたどる。
 function flattenSchema(
   schema: Record<string, SchemaNode>,
   prefix = '',
@@ -81,6 +95,9 @@ function flattenSchema(
   return result;
 }
 
+// 【補足】スキーマノードの型を、ドキュメントで比較できる粗い型集合（boolean/string/number/array/object）に変換する。
+// 優先順: jsonSchemaOverride → anyOf/oneOf（ユニオン型は各メンバーの型の和集合）→ enum → type。
+// integer は number、enum は string として扱う。判定できなければ空集合（呼び出し側で不一致扱い）。
 function schemaTypes(node: SchemaNode): Set<SchemaType> {
   const overrideTypes = node.jsonSchemaOverride
     ? schemaTypes(node.jsonSchemaOverride)
@@ -118,6 +135,8 @@ function schemaTypes(node: SchemaNode): Set<SchemaType> {
   }
 }
 
+// 【補足】ドキュメントの「型」列の自由記述（例: "`string` \| `number`", "array of strings", "boolean or object"）を
+// 同じ粗い型集合に変換する。'|' や ' or ' で区切って各部分をキーワードで判定する。
 function documentedTypes(value: string): Set<SchemaType> {
   const normalized = value
     .replace(/`/g, '')
@@ -145,6 +164,8 @@ function documentedTypes(value: string): Set<SchemaType> {
   return types;
 }
 
+// 【補足】既定値列の文字列を boolean に変換する。null は「解釈できない（比較しない）」を表し、
+// undefined は文字通り 'undefined' と書かれている場合を表す。3 状態を区別するため戻り値型が boolean | undefined | null になっている。
 function booleanDefault(value: string): boolean | undefined | null {
   const normalized = value.replace(/`/g, '').trim();
   if (normalized === 'true') return true;
@@ -153,6 +174,9 @@ function booleanDefault(value: string): boolean | undefined | null {
   return null;
 }
 
+// 【補足】settings.md から、ヘッダーが「Setting（または Property）| Type | ...」の表だけを対象に、
+// スキーマに存在するキーの行を集める。line は失敗メッセージ用に settings.md 全体での行番号を計算している。
+// 列の並びは [キー, 型, 説明, 既定値] を前提とする（cells[3] が既定値）。
 function documentedSettings(): Map<string, DocumentedSetting> {
   const markdown = readFileSync(
     join(repoRoot, 'docs', 'users', 'configuration', 'settings.md'),
@@ -201,6 +225,9 @@ function documentedSettings(): Map<string, DocumentedSetting> {
   return result;
 }
 
+// 【補足】1 つ目の it が全設定の一括チェック。型が一致しない、または boolean の既定値が食い違う行を
+// mismatches に集め、最後に空であることを確認する（1 件ずつ失敗させず、全不一致を一度に表示するため）。
+// 残りの it は、特定の設定がドキュメントから消えたり表の外へ移ったりしていないことを個別に固定している。
 describe('settings reference schema sync', () => {
   it('keeps documented types and boolean defaults aligned', () => {
     const schema = flattenSchema(

@@ -6,7 +6,13 @@ import java.sql.Timestamp;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: ManagedSchemaJdbcTemplate（管理スキーマ用の JdbcTemplate 拡張）が、時刻を
+// 「エポックミリ秒の BIGINT 列」として扱う変換を正しく行うことを検証する単体テスト。
+// このスキーマでは時刻を DATETIME ではなく数値で保存するので、java.sql.Timestamp を渡したときに
+// タイムゾーン変換なしでミリ秒に直す必要がある（サーバーや JVM のタイムゾーン設定で値がずれないようにするため）。
 class ManagedSchemaJdbcTimeTest {
+    // 【補足】確認する点: Timestamp を書くとミリ秒値（マイクロ秒以下は切り捨て）で保存される、Long でも Timestamp でも読める、
+    // NULL は NULL のまま、queryForMap でも Long として返る。
     @Test
     void bindsAndReadsNullableEpochMillisecondsWithoutTimezoneConversion() {
         try (var fixture = ConsolidatedStoreFixture.open("jdbc_time")) {

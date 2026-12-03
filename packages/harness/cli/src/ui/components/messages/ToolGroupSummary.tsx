@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 折りたたまれたツールグループ（複数のツール呼び出しのまとまり）を
+// 「▸ 3 tool calls (Read, Write, Bash) — completed」のような 1 行に要約して表示する。
+// 呼び出し元: ToolGroupMessage.tsx（グループが GroupCollapsed 状態のとき）。
+// 高さが常に 1 行なので、TOOL_GROUP_SUMMARY_HEIGHT として高さ計算にも使われる。
 import type React from 'react';
 import { useMemo } from 'react';
 import { Box, Text } from 'ink';
@@ -53,6 +57,9 @@ export const ToolGroupSummary: React.FC<ToolGroupSummaryProps> = ({
 
     // Count by status category
     // 状態の種類ごとに数える。
+    // 【補足】mapCoreStatusToDisplayStatus でコア側の詳細な状態を表示用の状態に変換して数える。
+    // 表示の優先順位は「実行中 > エラー > 保留（承認待ち含む）> 完了」。
+    // 例: 実行中が 1 件でもあれば、エラーがあっても「1 running」を表示する。
     let executing = 0;
     let errors = 0;
     let pending = 0;
@@ -100,6 +107,7 @@ export const ToolGroupSummary: React.FC<ToolGroupSummaryProps> = ({
       suffix.length -
       INDENT.TOOL_GROUP_PADDING_RIGHT;
 
+    // 【補足】名前部分が残り幅を超えたら末尾を「…」（\u2026）に置き換える。幅が 3 以下なら切り詰めない。
     let namesStr = uniqueNames.join(', ');
     if (namesStr.length > maxNamesWidth && maxNamesWidth > 3) {
       namesStr = namesStr.slice(0, maxNamesWidth - 1) + '\u2026';

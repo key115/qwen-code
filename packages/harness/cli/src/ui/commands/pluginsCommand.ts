@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /plugins（別名 /plugin）と /marketplace スラッシュコマンドの定義。
+// プラグイン（スキル・コマンド・フック・MCP サーバーなどをまとめた拡張パッケージ）と、
+// プラグインの配布元であるマーケットプレイス（marketplace）を管理する。
+//   - /plugins                          … プラグイン一覧ダイアログ（'pluginBrowser'）を開く
+//   - /plugins install|uninstall|enable|disable|update|validate <plugin> [--scope ...]
+//   - /plugins marketplace add|list|remove|update … マーケットプレイスの管理
+//   - /plugins reload                   … 有効なプラグインを読み直し、スラッシュコマンドも再読み込み
+// 実処理はすべて @qwen-code/core/plugin-management の *ForCommand() 関数にあり、このファイルは引数の解析と結果表示だけを担う。
+// BuiltinCommandLoader.ts で組み込みコマンドとして登録される。
+
 import {
   type CommandContext,
   type SlashCommand,
@@ -38,6 +48,7 @@ import {
   validatePluginForCommand,
 } from '@qwen-code/core/plugin-management';
 
+// 【補足】サブコマンドの結果を 'local_command_result'（コマンド結果の表示）として返すヘルパー。
 function result(
   text: string,
   severity: 'info' | 'error' = 'info',
@@ -49,6 +60,7 @@ function errorResult(error: unknown): SlashCommandActionReturn {
   return result(getErrorMessage(error), 'error');
 }
 
+// 【補足】必須の位置引数（先頭要素）を取り出す。無ければ例外を投げ、各 action の catch でエラー表示になる。
 function requiredArg(args: string[], label: string): string {
   const value = args[0];
   if (!value) {
@@ -57,6 +69,9 @@ function requiredArg(args: string[], label: string): string {
   return value;
 }
 
+// 【補足】`--sparse <path> <path> ...` を解析する。--sparse の後ろの、'-' で始まらない引数をすべてパスとして集める
+// （git の sparse checkout で、マーケットプレイスのリポジトリの一部だけを取得するため【推測】）。
+// 例: ['owner/repo', '--sparse', 'plugins/a', 'plugins/b'] → sparsePaths = ['plugins/a','plugins/b'], rest = ['owner/repo']
 function parseSparseFlag(args: string[]): {
   sparsePaths?: string[];
   rest: string[];
@@ -82,6 +97,10 @@ function parseSparseFlag(args: string[]): {
   };
 }
 
+// 【補足】マーケットプレイスの追加・更新（git clone などで時間がかかる）中に、「処理中」表示とタイムアウトまでの
+// 残り秒数を 1 秒ごとに更新する。onProgress で進捗が届くたびに開始時刻をリセットする（＝無通信の時間で残り秒数を数える）。
+// 呼び出し側は finally で必ず stop() を呼び、タイマーと表示を片付ける。
+// timer.unref() は、このタイマーだけが残っていても Node.js プロセスの終了を妨げないようにする指定。
 function startMarketplacePending(
   context: CommandContext,
   action: string,
@@ -124,6 +143,9 @@ function startMarketplacePending(
 // ---------------------------------------------------------------------------
 // /plugins reload
 // ---------------------------------------------------------------------------
+// /plugins reload の処理。
+// 【補足】refreshActivePlugins() でプラグインを読み直し、reloadCommands() でプラグイン由来のスラッシュコマンドも更新する。
+// 読み込みエラーは件数を要約に含め、個別のエラーも 1 件ずつ表示する。
 
 async function reloadAction(
   context: CommandContext,
@@ -434,6 +456,8 @@ function openPluginBrowserAction(
   };
 }
 
+// 【補足】/plugins marketplace（サブコマンドなし）と /marketplace の既定動作。プラグイン一覧ダイアログを
+// "marketplace ..." という引数付きで開き、マーケットプレイスのタブを表示させる。
 function openMarketplaceBrowserAction(
   _context: CommandContext,
   args: string,
@@ -523,6 +547,7 @@ export const pluginsCommand: SlashCommand = {
   action: openPluginBrowserAction,
 };
 
+// 【補足】/marketplace は /plugins marketplace の近道。hidden: true で一覧には出さない。
 export const marketplaceCommand: SlashCommand = {
   name: 'marketplace',
   altNames: ['market'],

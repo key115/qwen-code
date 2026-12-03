@@ -9,11 +9,39 @@ import {
   userTextEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: Web Shell の右パネル「Files」（ワークスペースのファイルブラウザ）の
+// Playwright E2E テスト。ファイルツリーの表示・展開・フィルター、ファイル内容のプレビュー
+// （Markdown / ソースコード（Pierre ビューア）/ 画像 / HTML / Excel）、コンテキストメニュー
+// （パスのコピー・ダウンロード・入力欄への参照挿入）、ファイル／フォルダーの作成・削除、
+// ドラッグ＆ドロップによるアップロード、および各操作の権限（capability）による表示制御を検証する。
+// daemon は ./utils/mockDaemon.ts でモックし、ファイル系 API（list / stat / file / file/bytes 等）は
+// 下の openFiles() 内の page.route('**/*') で仮想ファイルシステムとして応答している。
+//
+// 【補足】controlledName / controlledDirectory は制御文字・不可視文字（RTL 上書き U+202E、
+// エスケープ ESC、ソフトハイフン、ワードジョイナー、タグ文字など）を含む「悪意ある」ファイル名。
+// 表示ラベルからはこれらを除去しつつ、内部の実パス（コピーや読み取りに使う値）は元のまま保つことを
+// 後のテストで検証する（ファイル名の見た目を偽装する攻撃への対策）。
 const controlledName =
   'control-\u202e\u0001\u001b[31m\u00ad\u2060\u{e0041}file.ts';
 const controlledDirectory = 'folder-\u202e\u0001';
 
 // UI integration uses a simulated daemon; it does not verify filesystem or Git operations.
+// シミュレートした daemon による UI 結合テストであり、実際のファイルシステムや Git の操作は検証しない。
+//
+// 【補足】各テスト共通の準備関数。次の手順でファイルブラウザを開いた状態にする:
+//   1. モック daemon のシナリオを作る。primary=false なら「主ワークスペース以外（secondary）」として扱わせ、
+//      /workspaces/<cwd>/... という修飾付き（qualified）エンドポイントが使われる状況を作る
+//   2. 引数のフラグに応じて capability（作成・フォルダー削除・ファイル削除・アップロード）を有効化する
+//      （位置引数が多いので、呼び出し側の true/false の並びは引数定義の順に読むこと）
+//   3. contents / buffers に仮想ファイルの中身を用意する（巨大ファイル、14 階層の深いパス、画像、Excel 等）
+//   4. page.route('**/*') で list / stat / file/bytes / file を横取りし、仮想ファイルシステムとして応答する。
+//      'broken' ディレクトリは初回だけ 500 を返し（再試行の検証用）、ルート一覧は truncated=true
+//      （件数上限で省略された扱い）にしている
+//   5. セッション画面を開き、ヘッダーのワークスペースボタンで Files パネルを開く。afterOpen があれば実行する
+//   6. 初期状態ではプレビュー領域が無く、ツリーがパネル全幅を使っていることを確認する
+// 戻り値の directoryReads / byteReads / contentReads は API 呼び出しの記録で、不要な再取得や
+// 誤ったエンドポイントの使用がないかを各テストで検証するために使う。addRootFile() はルート一覧に
+// new.txt を追加し、「更新（Refresh）」で再取得されることの検証に使う。
 async function openFiles(
   page: Page,
   baseURL: string,
@@ -280,6 +308,9 @@ async function openFiles(
   };
 }
 
+// 【補足】主ワークスペース以外を開いた場合、内容の読み取り（stat / file / file/bytes）がすべて
+// /workspaces/%2Ftmp%2Fsecondary/ で始まる修飾付きエンドポイントに送られることを検証する
+// （誤って主ワークスペースのファイルを読まないため）。
 test('@smoke reads a secondary workspace through qualified content endpoints', async ({
   page,
 }, testInfo) => {
@@ -311,6 +342,9 @@ test('@smoke reads a secondary workspace through qualified content endpoints', a
   ).toBe(true);
 });
 
+// 【補足】.xlsx はツリー内でプレビューでき、右クリック →「Preview」で独立したタブとしても開ける。
+// 2 回開いてもタブは 1 つだけ（重複しない）で、Files タブに戻るとツリー内のプレビューも残っている。
+// 旧形式の .xls はプレビュー非対応なので「Preview」メニューが出ないことも確認する。
 test('@smoke opens an Excel preview in a separate workspace file tab', async ({
   page,
 }, testInfo) => {
@@ -362,6 +396,9 @@ test('@smoke opens an Excel preview in a separate workspace file tab', async ({
   ).toHaveCount(0);
 });
 
+// 【補足】遅延読み込みする 2 つのモジュール（ファイルブラウザ本体 / ソースビューア）の JS 取得が失敗しても、
+// 画面全体が壊れずにパネル内のエラー表示（role=alert）に留まり、入力欄も使えたままであること、
+// 「Reload page」で再読み込みすると正常に表示できることを検証する。
 for (const module of ['WorkspaceFileBrowser', 'PierreFilePreview']) {
   test(`@smoke contains ${module} import failures and reloads successfully`, async ({
     page,
@@ -420,6 +457,9 @@ for (const module of ['WorkspaceFileBrowser', 'PierreFilePreview']) {
   });
 }
 
+// 【補足】狭い画面（幅 430px）では右パネルがドロワー（下から出るシート）になる。通常／全画面の
+// 両方で、フィルター入力欄から Tab でツリーの行へ、Shift+Tab で戻れること（キーボード操作）を検証する。
+// ドロワーのアニメーション完了を待ってからフォーカス移動を確認している。
 for (const fullscreen of [false, true]) {
   test(`@smoke tabs through the file tree in a ${fullscreen ? 'fullscreen ' : ''}drawer`, async ({
     page,
@@ -455,6 +495,13 @@ for (const fullscreen of [false, true]) {
   });
 }
 
+// 【補足】フィルターは「すでに読み込み済みのパス」だけを対象にし、入力のたびにディレクトリ一覧を
+// 取得し直さないこと（directoryReads が増えない）を検証する。ほかに:
+//   - 入力値（末尾スペースや大文字、バックスラッシュ）は勝手に整形しない
+//   - 該当なしでは「No matches in loaded paths」を表示する
+//   - ファイルを選ぶとフィルターがクリアされる
+//   - Escape はまずフィルターをクリアし、次の Escape で全画面解除／ドロワーを閉じる
+//   - IME 変換中（isComposing / keyCode 229）の Escape では何もしない（変換のキャンセル操作を奪わない）
 test('@smoke filters loaded paths without changing input or fetching directories', async ({
   page,
 }, testInfo) => {
@@ -544,6 +591,10 @@ test('@smoke filters loaded paths without changing input or fetching directories
   }
 });
 
+// 【補足】基本的な閲覧フロー: README.md を Markdown としてレンダリング表示し、「Source」で生のソース、
+// 「Preview」で表示に戻れる。.ts ファイルは Pierre ビューアで構文ハイライト付き・読み取り専用
+// （contenteditable なし）で表示される。ほかに矢印キーでのツリー移動、ディレクトリ一覧のキャッシュ
+// （src を開閉しても一覧取得は 1 回）、ツリーの表示切替、リロード後に Files タブが 1 つだけ復元されることを確認する。
 test('@smoke browses files with Pierre, previews Markdown and source, and restores the workspace tab', async ({
   page,
 }, testInfo) => {
@@ -631,6 +682,9 @@ test('@smoke browses files with Pierre, previews Markdown and source, and restor
   ).toHaveCount(1);
 });
 
+// 【補足】別タブへ切り替えて Files タブに戻ったとき、展開状態・選択中のファイル・ソース表示モード・
+// ツリーのスクロール位置・ドラッグ／キーボードで変えた分割幅・フィルター文字列がすべて保持され、
+// ディレクトリ一覧を再取得しない（directoryReads が増えない）ことを検証する。
 test('retains the expanded tree, selected source and scroll position across tab switches', async ({
   page,
 }, testInfo) => {
@@ -711,6 +765,13 @@ test('retains the expanded tree, selected source and scroll position across tab 
   ).toBeVisible();
 });
 
+// 【補足】境界ケースの表示を検証する:
+//   - ルート一覧が truncated のとき「Only the first 2,000 entries are shown」を表示
+//   - 空フォルダーは「Empty folder」
+//   - 一覧取得エラー（broken 初回 500）はエラー表示 →「Try again」で 1 回だけ再取得して回復
+//   - シンボリックリンク（linked）はディレクトリとして一覧取得しない
+//   - 「Refresh」で一覧を取り直し、新規ファイル new.txt が現れる
+//   - 狭い画面（ドロワー）でもツリー表示切替ボタンが画面内に収まる
 test('@smoke handles empty folders, directory errors, truncation, refresh, and narrow panels', async ({
   page,
 }, testInfo) => {
@@ -771,6 +832,8 @@ test('@smoke handles empty folders, directory errors, truncation, refresh, and n
   ).toBeInViewport();
 });
 
+// 【補足】5000 行のソースでも DOM に描画される行は 500 行未満（仮想化）で、末尾行までスクロールで
+// 到達でき、タブを切り替えて戻ってもスクロール位置が保たれることを検証する。
 test('virtualizes a long source file and keeps its final lines reachable', async ({
   page,
 }, testInfo) => {
@@ -803,6 +866,9 @@ test('virtualizes a long source file and keeps its final lines reachable', async
   expect(await source.evaluate((node) => node.scrollTop)).toBe(scrollTop);
 });
 
+// 【補足】約 1.1MB の巨大ソース（1500 行 × 750 文字超）では、バイト読み取りを複数回に分けて取得し、
+// 全文の構文解析（tokenize）による構文ハイライトは行わない（span[style] が無い）ことで、
+// ブラウザが固まらずに読めることを検証する。重い処理なのでタイムアウトを 180 秒に延ばしている。
 test('@smoke keeps large source files readable without tokenizing the entire text', async ({
   page,
 }, testInfo) => {
@@ -832,6 +898,9 @@ test('@smoke keeps large source files readable without tokenizing the entire tex
   expect(await source.locator('[data-line]').count()).toBeLessThan(500);
 });
 
+// 【補足】「Copy absolute path」が、ワークスペースのパス形式（POSIX / Windows のドライブ文字 /
+// UNC パス \\server\share）に合わせた区切り文字で絶対パスを組み立てることを検証する。
+// navigator.clipboard.writeText は addInitScript で差し替え、コピー内容を window.copied に保存して確認する。
 for (const [cwd, absolutePath] of [
   ['/tmp/work\\space\\', '/tmp/work\\space\\/README.md'],
   ['C:\\work\\space\\', 'C:\\work\\space\\README.md'],
@@ -869,6 +938,11 @@ for (const [cwd, absolutePath] of [
   });
 }
 
+// 【補足】ファイルの右クリックメニューを総合的に検証する: 相対／絶対パスのコピー、ダウンロード、
+// 画像のプレビュー（実際にデコードされ naturalWidth=1）、HTML のプレビュー（二重の iframe 内に
+// サンドボックス表示）、Markdown の別タブプレビュー、全画面時の Tab によるフォーカス巡回、
+// 「Reference」で入力欄へファイル参照を挿入してフォーカスを移すこと、Escape でメニューを閉じると
+// ツリーにフォーカスが戻ること。最後にページ上で JS 例外（pageerror）が発生していないことも確認する。
 test('offers file context actions, previews images and HTML, and references a file in the composer', async ({
   page,
 }, testInfo) => {
@@ -999,6 +1073,8 @@ test('offers file context actions, previews images and HTML, and references a fi
   expect(pageErrors).toEqual([]);
 });
 
+// 【補足】狭い画面のドロワー（通常／全画面）から「Reference」でファイルを参照すると、ドロワーが閉じて
+// 入力欄にフォーカスが戻り、そのまま続けて文字を入力できることを検証する（モバイルでの操作の流れ）。
 for (const fullscreen of [false, true]) {
   test(`returns to the composer after referencing a file from a ${fullscreen ? 'fullscreen ' : ''}drawer @smoke`, async ({
     page,
@@ -1035,6 +1111,9 @@ for (const fullscreen of [false, true]) {
   });
 }
 
+// 【補足】14 階層の深いツリーでは、ファイル名を省略表示（squeeze）せずに、ツリー全体を横スクロール
+// させて長いファイル名を読めるようにすることを検証する。メニュー表示後や矢印キー操作でも
+// フォーカスが正しく移ることを確認する。
 test('scrolls the entire deep tree horizontally without squeezing names', async ({
   page,
 }, testInfo) => {
@@ -1095,6 +1174,10 @@ test('scrolls the entire deep tree horizontally without squeezing names', async 
   await expect(leaf).toBeFocused();
 });
 
+// 【補足】制御文字入りのファイル名（controlledName）と通常の control-file.ts は、表示ラベルが同じ
+// 'control-file.ts' になるが、内部パス（data-item-path）は区別され、それぞれ正しい内容を開き、
+// コピーされるパスも元の生のパスであることを検証する。連続スペースを含む名前（'notes  draft.md'）は
+// white-space: pre で空白を潰さずに表示されることも確認する。
 test('@smoke cleans tree labels while keeping distinct raw file and directory paths', async ({
   page,
 }, testInfo) => {
@@ -1195,6 +1278,8 @@ test('@smoke cleans tree labels while keeping distinct raw file and directory pa
   ).toBe(true);
 });
 
+// 【補足】プレビューを閉じるとツリーがパネル全幅に戻り、フィルター欄にフォーカスが移ることを検証する
+// （ツリーを隠した状態から閉じた場合も同様）。同じファイルを再度開いても一覧の再取得は発生しない。
 test('@smoke closes inline content to a full-width tree and reopens the same file', async ({
   page,
 }, testInfo) => {
@@ -1237,6 +1322,8 @@ test('@smoke closes inline content to a full-width tree and reopens the same fil
   );
 });
 
+// 【補足】構文ハイライト非対応の言語（.lean）を初回ロードで開いても、例外を出さずにプレーンテキストとして
+// 表示することを検証する。
 test('@smoke renders unsupported source as plain text on a cold load', async ({
   page,
 }, testInfo) => {
@@ -1256,6 +1343,9 @@ test('@smoke renders unsupported source as plain text on a cold load', async ({
   expect(errors).toEqual([]);
 });
 
+// 【補足】ツールバーの「New file」「New folder」でルート直下に作成できることを検証する。
+// 送信される API（file/write の mode: 'create'、directory/create）と body を記録して確認し、
+// 作成後も他フォルダー（deep）の展開状態が保たれていることを確かめる。
 test('@smoke creates root files and folders with toolbar actions', async ({
   page,
   baseURL,
@@ -1325,6 +1415,8 @@ test('@smoke creates root files and folders with toolbar actions', async ({
   });
 });
 
+// 【補足】フォルダー行の「Options」メニュー（ホバーで出る末尾ボタン）から作成すると、そのフォルダー配下
+// （src/...）に作られることを検証する。Shift+F10（キーボードでのコンテキストメニュー）でも開ける。
 test('@smoke folder trailing menu creates inside that folder', async ({
   page,
   baseURL,
@@ -1386,6 +1478,12 @@ test('@smoke folder trailing menu creates inside that folder', async ({
   ).toBeVisible();
 });
 
+// 【補足】作成ダイアログの入力検証とエラー処理を検証する:
+//   1. '../escape.txt' のようなパスを含む名前は API を呼ばずに拒否する（ディレクトリトラバーサル対策）
+//   2. キャンセルでは API を呼ばない
+//   3. 作成中はボタンが無効になり、Escape でも閉じない
+//   4. サーバーが 409（既存）を返したらエラーを表示し、ツリーには追加しない
+//   5. 名前を変えて再試行すれば成功する
 test('@smoke validates names, cancels and keeps creation errors retryable', async ({
   page,
   baseURL,
@@ -1464,6 +1562,8 @@ test('@smoke validates names, cancels and keeps creation errors retryable', asyn
   ).toBeVisible();
 });
 
+// 【補足】作成系の capability が無い daemon では、作成ボタン・Options メニュー・右クリックの
+// 「New file」がすべて表示されないことを検証する。
 test('@smoke does not offer creation without capabilities', async ({
   page,
   baseURL,
@@ -1486,6 +1586,8 @@ test('@smoke does not offer creation without capabilities', async ({
   ).toHaveCount(0);
 });
 
+// 【補足】競合状態（race condition）の検証: フォルダーの一覧取得が保留中に、そのフォルダー内へファイルを
+// 作成し、後から「空」の一覧が届いた場合でも、作成済みの new.txt が消えずに統合（merge）されることを確かめる。
 test('@smoke merges a late empty listing after creating in a folder', async ({
   page,
   baseURL,
@@ -1540,6 +1642,8 @@ test('@smoke merges a late empty listing after creating in a folder', async ({
   ).toHaveCount(0);
 });
 
+// 【補足】作成ダイアログをキャンセル／完了したあと、フォーカスが元のフォルダー行に戻ることを検証する
+// （キーボード操作を続けられるようにするアクセシビリティ上の配慮）。
 test('@smoke restores folder focus after cancelling or completing creation', async ({
   page,
   baseURL,
@@ -1579,6 +1683,7 @@ test('@smoke restores folder focus after cancelling or completing creation', asy
   ).toBeVisible();
 });
 
+// 【補足】フォルダー行の Options メニューから「Delete」を選び、確認ダイアログ（alertdialog）を返す補助関数。
 async function openFolderDelete(
   page: Page,
   browser: ReturnType<Page['getByTestId']>,
@@ -1591,6 +1696,8 @@ async function openFolderDelete(
   return page.getByRole('alertdialog', { name: 'Delete folder?', exact: true });
 }
 
+// 【補足】フォルダー削除は中身ごと（再帰的に）消えて元に戻せない旨を確認ダイアログで示し、確定時だけ
+// directory/delete を呼ぶことを検証する。削除後も他フォルダー（src）の展開状態が保たれる。
 test('@smoke confirms recursive folder deletion and preserves other expansion', async ({
   page,
   baseURL,
@@ -1660,6 +1767,8 @@ test('@smoke confirms recursive folder deletion and preserves other expansion', 
   });
 });
 
+// 【補足】削除処理中はダイアログが「処理中」状態になって操作できず、サーバーエラー（500）時は
+// エラーを表示したままダイアログを残し、再度「Delete」で再試行できることを検証する。
 test('@smoke keeps folder deletion busy and failures retryable', async ({
   page,
   baseURL,
@@ -1717,6 +1826,8 @@ test('@smoke keeps folder deletion busy and failures retryable', async ({
   expect(calls).toBe(2);
 });
 
+// 【補足】競合状態の検証: フォルダー削除後に、そのフォルダーの一覧取得の応答が遅れて届いても、
+// 削除済みのフォルダーや中身がツリーに復活しないことを確かめる。
 test('@smoke drops a late descendant listing after folder deletion', async ({
   page,
   baseURL,
@@ -1771,6 +1882,7 @@ test('@smoke drops a late descendant listing after folder deletion', async ({
   ).toHaveCount(0);
 });
 
+// 【補足】workspace_directory_delete capability が無いときは、フォルダーの「Delete」メニューが出ないことを検証する。
 test('@smoke only offers folder deletion with its capability', async ({
   page,
   baseURL,
@@ -1797,6 +1909,8 @@ test('@smoke only offers folder deletion with its capability', async ({
   ).toHaveCount(0);
 });
 
+// 【補足】ファイルブラウザのモジュール読み込みを保留し、その間の「読み込み中」ラベルが横方向中央に
+// 配置されていることを検証する。
 test('@smoke centers the initial Files loading label horizontally', async ({
   page,
   baseURL,
@@ -1823,6 +1937,7 @@ test('@smoke centers the initial Files loading label horizontally', async ({
   });
 });
 
+// 【補足】プレビュー中のファイル（src/app.ts）を含むフォルダーを削除すると、そのプレビューが閉じることを検証する。
 test('@smoke closes the preview of a deleted folder descendant', async ({
   page,
   baseURL,
@@ -1857,6 +1972,7 @@ test('@smoke closes the preview of a deleted folder descendant', async ({
   await expect(browser.getByRole('separator')).toBeHidden();
 });
 
+// 【補足】削除したフォルダーと無関係なファイルのプレビューは、フォルダー削除後も閉じずに残ることを検証する。
 test('@smoke preserves an unrelated preview after folder deletion', async ({
   page,
   baseURL,
@@ -1891,6 +2007,7 @@ test('@smoke preserves an unrelated preview after folder deletion', async ({
   await expect(browser.getByRole('separator')).toBeVisible();
 });
 
+// 【補足】新規作成したフォルダーを初めて展開したとき、空と決めつけずにちゃんと一覧を取得することを検証する。
 test('@smoke loads a newly created folder on its first expansion', async ({
   page,
   baseURL,
@@ -1935,6 +2052,8 @@ test('@smoke loads a newly created folder on its first expansion', async ({
   expect(reads).toBe(1);
 });
 
+// 【補足】競合状態の検証: 親フォルダーの一覧取得が保留中に子フォルダーを作成→削除し、後から古い一覧
+// （子を含む）が届いても、削除済みの子は表示から除外されることを確かめる。
 test('@smoke filters a deleted child out of a late ancestor listing', async ({
   page,
   baseURL,
@@ -2004,6 +2123,8 @@ test('@smoke filters a deleted child out of a late ancestor listing', async ({
   await expect(parent).toHaveAttribute('aria-expanded', 'true');
 });
 
+// 【補足】同名フォルダーを削除→再作成（exclusive 作成）した場合、以前の中身（古いサブツリー）の
+// キャッシュを捨てて、新しいフォルダーとして扱うことを検証する。
 test('@smoke discards a stale subtree after exclusive folder recreation', async ({
   page,
   baseURL,
@@ -2060,6 +2181,13 @@ test('@smoke discards a stale subtree after exclusive folder recreation', async 
   expect(reads).toBe(2);
 });
 
+// 【補足】ローカルファイルのドラッグ＆ドロップを再現する補助関数。
+//   1. ブラウザ側で DataTransfer に File を詰める（evaluateHandle でブラウザ内オブジェクトへの参照を得る）
+//   2. directory=true なら webkitGetAsEntry() を差し替えて「フォルダーのドロップ」を偽装する
+//   3. 対象要素に dragover → drop の DragEvent を発火し、それぞれ preventDefault されたか
+//      （= アプリがドロップを受け付けた／ブラウザ既定動作を止めた）を返す
+// ブラウザ既定ではファイルをドロップするとそのファイルへページ遷移してしまうため、
+// preventDefault の有無が重要な検証ポイントになる。
 async function dropLocalFiles(
   page: Page,
   target: import('@playwright/test').Locator,
@@ -2101,6 +2229,10 @@ async function dropLocalFiles(
   return canceled;
 }
 
+// 【補足】ツリーの空き領域へのドロップはルート直下、フォルダー行へのドロップはそのフォルダー配下に
+// アップロードされることを検証する。アップロード応答は finish() で 1 件ずつ解放し、サイドバー下端の
+// 高さ 3px の進捗バー（aria-valuenow）が件数に応じて進むこと、完了後に消えること、アップロード先
+// フォルダーを開くと新しいファイルが表示されることを確認する。
 test('@smoke uploads dropped files into root and directory rows with bottom progress', async ({
   page,
   baseURL,
@@ -2159,7 +2291,9 @@ test('@smoke uploads dropped files into root and directory rows with bottom prog
   expect(uploads[1].path).toBe('second.bin');
   await expect(progress).toHaveAttribute('aria-valuenow', '50');
   await browser.screenshot({ path: test.info().outputPath('progress.png') });
+  // 【補足】1 件目の完了表示が消えるのを待ってから進捗値を確認する。
   // Wait for the hook's success row dismissal while the second upload stays pending.
+  // 2 件目のアップロードは保留させたまま、フック（React の hook）が成功した行の表示を消すのを待つ。
   await expect(
     browser.getByTestId('workspace-file-upload-status'),
   ).not.toContainText('root.bin');
@@ -2199,6 +2333,8 @@ test('@smoke uploads dropped files into root and directory rows with bottom prog
   await browser.screenshot({ path: test.info().outputPath('completed.png') });
 });
 
+// 【補足】ファイル行へのドロップはその親フォルダーへのアップロードとして扱い、表示中のプレビューは
+// 維持されることを検証する。同名ファイルがある場合はサーバーが確定した別名（衝突回避名）を使って表示する。
 test('@smoke file-row drops preserve preview and use server-confirmed collision names', async ({
   page,
   baseURL,
@@ -2217,6 +2353,7 @@ test('@smoke file-row drops preserve preview and use server-confirmed collision 
   await sidebar.getByRole('treeitem', { name: 'src', exact: true }).click();
   const row = sidebar.getByRole('treeitem', { name: 'guide.md', exact: true });
   // Scrolling recycles virtual rows; resolve the target again before clicking.
+  // スクロールすると仮想化された行の DOM が再利用されるため、クリック前に対象要素を改めて解決する。
   await row.scrollIntoViewIfNeeded();
   await expect(row).toBeInViewport({ ratio: 1 });
   await row.click();
@@ -2246,6 +2383,8 @@ test('@smoke file-row drops preserve preview and use server-confirmed collision 
   await expect(sidebar.getByRole('progressbar')).toBeHidden();
 });
 
+// 【補足】フォルダーのドロップやテキストのドラッグはアップロード対象にせず（preventDefault もしない）、
+// API を呼ばないこと、サーバーが拒否（403）した場合はエラーを表示し続け、閉じられることを検証する。
 test('@smoke retains upload errors and ignores folders and text drags', async ({
   page,
   baseURL,
@@ -2309,6 +2448,8 @@ test('@smoke retains upload errors and ignores folders and text drags', async ({
   ).not.toContainText('Upload denied');
 });
 
+// 【補足】アップロード capability が無くても、ツリーへのドロップは preventDefault してブラウザが
+// ファイルへページ遷移するのを防ぎ（URL が変わらない）、かつアップロード API は呼ばないことを検証する。
 test('@smoke prevents navigation and upload when tree upload capability is unavailable', async ({
   page,
   baseURL,
@@ -2331,6 +2472,8 @@ test('@smoke prevents navigation and upload when tree upload capability is unava
   await expect(browser.getByRole('progressbar')).toBeHidden();
 });
 
+// 【補足】Refresh による一覧再取得とアップロードが重なっても、再描画後に復元されたフォルダー行が
+// 正しいアップロード先（empty/...）として扱われることを検証する。
 test('@smoke targets restored directories while refresh and upload overlap', async ({
   page,
   baseURL,
@@ -2405,6 +2548,8 @@ test('@smoke targets restored directories while refresh and upload overlap', asy
   await expect(sidebar).not.toContainText('empty: Empty folder');
 });
 
+// 【補足】プレビュー領域へのドロップはアップロードしない（誤操作防止）。ツリーを隠した状態でも
+// アップロードの進捗とエラー表示は見えたままであることを検証する。
 test('@smoke guards preview drops and keeps progress and errors visible with the tree collapsed', async ({
   page,
   baseURL,
@@ -2468,6 +2613,9 @@ test('@smoke guards preview drops and keeps progress and errors visible with the
   ).not.toContainText('denied.bin');
 });
 
+// 【補足】ドラッグ中に「Drop files to upload into: <アップロード先>」のヒントを表示し、
+// ルート／フォルダー／ファイル（の親フォルダー）それぞれで正しい行先を示すこと、
+// ドラッグが離れたら（dragleave）ヒントが消えることを検証する。
 test('@smoke shows readable root, directory and file-parent drop hints and clears on leave', async ({
   page,
   baseURL,
@@ -2511,6 +2659,9 @@ test('@smoke shows readable root, directory and file-parent drop hints and clear
   await transfer.dispose();
 });
 
+// 【補足】新規フォルダーへのアップロード中は、そのフォルダーの削除確認ボタンが無効になり（削除 API は
+// 呼ばれない）、アップロード完了後に有効になることを検証する。削除処理中のフォルダーへのドロップは
+// 受け付けるが（preventDefault はする）アップロード API は呼ばず、削除完了でフォルダーと中身が消える。
 test('@smoke coordinates new-folder uploads with folder deletion', async ({
   page,
   baseURL,
@@ -2604,6 +2755,7 @@ test('@smoke coordinates new-folder uploads with folder deletion', async ({
   await expect(browser.getByRole('progressbar')).toBeHidden();
 });
 
+// 【補足】ファイル行を右クリックし、「Delete」メニューが表示されるまで待つ補助関数。
 async function openDeleteMenu(
   page: Page,
   browser: import('@playwright/test').Locator,
@@ -2617,6 +2769,8 @@ async function openDeleteMenu(
   ).toBeVisible();
 }
 
+// 【補足】ファイル削除は絶対パスと「This cannot be undone.」を示す確認ダイアログを経て、確定時に
+// file/delete を 1 回だけ呼ぶことを検証する。削除後も他のツリー状態（展開・プレビュー等）は保たれる。
 test('@smoke confirms irreversible file deletion and preserves other tree state', async ({
   page,
   baseURL,
@@ -2755,6 +2909,7 @@ test('@smoke confirms irreversible file deletion and preserves other tree state'
   ).toBeVisible();
 });
 
+// 【補足】削除がサーバーに拒否（403）されたらダイアログにエラーを表示したまま残し、再試行で成功できることを検証する。
 test('@smoke keeps failed deletions visible for retry', async ({
   page,
   baseURL,
@@ -2799,6 +2954,8 @@ test('@smoke keeps failed deletions visible for retry', async ({
   ).toBeHidden();
 });
 
+// 【補足】workspace_file_delete capability が無い場合、およびシンボリックリンクに対しては
+// 「Delete」メニューを出さないことを検証する。
 test('@smoke hides file deletion without capability and for symlinks', async ({
   page,
   baseURL,
@@ -2825,6 +2982,7 @@ test('@smoke hides file deletion without capability and for symlinks', async ({
   ).toHaveCount(0);
 });
 
+// 【補足】capability があってもシンボリックリンクは削除対象にしない（リンク先を誤って消す事故を防ぐ）ことを検証する。
 test('@smoke never offers deletion for a symlink even with capability', async ({
   page,
   baseURL,

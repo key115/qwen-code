@@ -11,6 +11,12 @@ import { isNativeModifierDetectionAvailable } from '../utils/nativeModifierDetec
 import { env } from '../../ink/stubs/env.js';
 import { gte } from '../../ink/stubs/semver.js';
 
+// 【補足】このファイルの役割: キーボードショートカットに関する定数と、端末ごとの差を吸収する関数を集めたもの。
+// - SUPPORTS_TERMINAL_VT_MODE / SHIFT_TAB_KEY: Windows の古い Node で Shift+Tab が効かない問題への対策
+// - SHORTCUT_HINTS: ダイアログのフッター等に出す「Enter select · Esc close」のような案内文の一覧
+// - getNewlineShortcut: 入力欄で改行を入れるキーの案内（端末の機能によって変わる）
+// SHORTCUT_HINTS は i18n/ 配下の formatLocalizedShortcutHint や components/toast.ts などから参照される。
+
 // ---------------------------------------------------------------------------
 // VT mode detection (Windows shift+tab fix)
 // ---------------------------------------------------------------------------
@@ -21,6 +27,9 @@ import { gte } from '../../ink/stubs/semver.js';
 // Windows Terminal では VT モードが無効だと Shift+Tab などの修飾キーを使う組み合わせが動かない場合がある。
 // Node が VT モードを有効にしたのは 24.2.0 と 22.17.0。
 // 詳細は原文のリンクを参照。
+// 【補足】モジュール読み込み時に一度だけ評価される定数。Windows 以外なら常に true。
+// Windows では、Bun なら 1.2.23 以上、Node なら 22.17.0〜23 未満または 24.2.0 以上で true になる。
+// `(() => { ... })()` は即時実行関数（IIFE）で、式の中で複数行の処理を書くための書き方。
 export const SUPPORTS_TERMINAL_VT_MODE =
   env.platform !== 'win32' ||
   (env.isRunningWithBun()
@@ -173,6 +182,9 @@ export const SHORTCUT_HINTS = {
  */
 // 複数のショートカットの案内を中点で区切って連結する。
 // 使用例と出力は上記のとおり。
+// 【補足】`...keys` は可変長引数（Java の String... に相当）。`keyof typeof SHORTCUT_HINTS` は
+// 「SHORTCUT_HINTS オブジェクトのキー名のどれか」という型で、存在しないキー名を渡すとコンパイルエラーになる。
+// '\u00b7' は中点「·」。
 export function formatShortcutHint(
   ...keys: Array<keyof typeof SHORTCUT_HINTS>
 ): string {
@@ -228,6 +240,7 @@ export function getNewlineShortcut(): string {
   return isMac ? 'Ctrl+J or \\⏎' : 'Ctrl+J or \\+Enter';
 }
 
+// 【補足】getNewlineShortcut() の結果に「for newline」を付けた案内文を返す（例: "Ctrl+J or \+Enter for newline"）。
 export function getNewlineInstructions(): string {
   return `${getNewlineShortcut()} for newline`;
 }

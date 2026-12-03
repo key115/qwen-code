@@ -12,7 +12,18 @@ import { MonitorRegistry } from '../services/monitorRegistry.js';
 import type { Config } from '../config/config.js';
 import { ToolErrorType } from './tool-error.js';
 
-/** A MemoryManager task record; `updatedAt` defaults to `createdAt`. */
+// 【補足】このファイルの役割: TaskStopTool（task-stop.ts）の単体テスト。
+// task_stop は、モデルがバックグラウンドで動かしている処理を ID 指定で停止するツール。
+// 停止対象は 4 種類あり、ツールは次の順で ID を探す:
+//   1. バックグラウンドエージェント（BackgroundTaskRegistry、一時停止中なら abandonBackgroundAgent 経由）
+//   2. バックグラウンドシェル（BackgroundShellRegistry、例: `npm run dev`）
+//   3. モニター（MonitorRegistry、例: `tail -f` でログを監視）
+//   4. メモリー管理タスク（MemoryManager の dream / migration / extract）
+// 各種別ごとに「実行中なら中断」「終了済みなら NOT_RUNNING」「見つからなければ NOT_FOUND」
+// 「取り消し不可なら NOT_CANCELLABLE」といったエラー種別の使い分けを検証する。
+// エラー種別が正しく分かれていないと、モデルが再試行時に状況を誤解する。
+
+/** A MemoryManager task record; `updatedAt` defaults to `createdAt`. （MemoryManager のタスクレコードを作るヘルパー。`updatedAt` を省略すると `createdAt` と同じ値になる） */
 const memoryTask = (fields: {
   id: string;
   taskType: 'dream' | 'extract';
@@ -34,6 +45,10 @@ describe('TaskStopTool', () => {
   let tool: TaskStopTool;
   let abandonBackgroundAgent: ReturnType<typeof vi.fn>;
 
+  // 【補足】以下はテスト用ヘルパー群。
+  // - makeTool: 4 種類のレジストリと MemoryManager を返す偽 Config からツールを作る
+  // - stop: 引数検証 → build → execute を一度に行い（validateBuildAndExecute）、結果を返す
+  // - registerAgent / registerShell / registerMonitor: 各レジストリに実行中エントリを登録する
   const makeTool = (memoryManager: object) =>
     new TaskStopTool({
       getBackgroundTaskRegistry: () => registry,
@@ -94,12 +109,16 @@ describe('TaskStopTool', () => {
     monitorRegistry = new MonitorRegistry();
     // Default empty MemoryManager stub, so the 4th-route (dream) lookup
     // falls through to not-found instead of crashing on undefined.
+    // 日本語: 既定では空の MemoryManager スタブを使う。4 番目の検索先（dream）で
+    // undefined によるクラッシュを起こさず「見つからない」に落ちるようにするため。
     tool = makeTool({
       getTask: vi.fn(() => undefined),
       cancelTask: vi.fn(() => false),
     });
   });
 
+  // 【補足】実行中エージェントの停止: 状態が 'cancelled' になり、AbortController が abort されること。
+  // AbortSignal を受け取っているエージェントのループはこれを検知して処理を止める。
   it('cancels a running agent', async () => {
     const ac = new AbortController();
     registerAgent({ abortController: ac });
@@ -139,6 +158,8 @@ describe('TaskStopTool', () => {
     expect(result.returnDisplay).toContain('Search for auth code');
   });
 
+  // 【補足】一時停止（paused）中のエージェントは動作中の処理が無いので abort では止まらない。
+  // 再開サービス側の abandonBackgroundAgent に破棄を依頼する経路を通ることを確認する。
   it('cancels a paused agent through the resume service', async () => {
     registerAgent({ description: 'Paused agent', status: 'paused' });
     abandonBackgroundAgent.mockReturnValue(true);
@@ -172,6 +193,9 @@ describe('TaskStopTool', () => {
       // task_stop only requests cancellation: the entry stays `running` until
       // the spawn handler observes the abort and settles it with the real exit
       // moment. Otherwise /tasks would report a terminal-but-draining shell.
+      // 日本語: task_stop は取り消しを「要求」するだけ。エントリは 'running' のまま残り、
+      // プロセス起動側（spawn ハンドラー）が abort を検知して実際の終了時刻で確定させる。
+      // そうしないと /tasks コマンドが「終了済みなのにまだ出力を吐き出し中」のシェルを表示してしまう。
       expect(shellRegistry.get('bg_a1b2c3d4')!.status).toBe('running');
       expect(shellRegistry.get('bg_a1b2c3d4')!.endTime).toBeUndefined();
       expect(ac.signal.aborted).toBe(true);
@@ -197,6 +221,8 @@ describe('TaskStopTool', () => {
     it('prefers an agent over a shell when both have the same id (defensive)', async () => {
       // IDs cannot collide in practice (different naming schemes), but the
       // tool's lookup order should still be deterministic if they ever do.
+      // 日本語: 実際には命名規則が異なるので ID は衝突しないが、万一衝突しても
+      // ツールの検索順（エージェントが先）は決定的であるべき。
       const agentAc = new AbortController();
       const shellAc = new AbortController();
       registerAgent({
@@ -222,6 +248,8 @@ describe('TaskStopTool', () => {
   });
 
   describe('monitor support', () => {
+    // 【補足】モニター停止では、利用者自身の操作による停止なので完了通知コールバック
+    // （notificationCallback: モデルへ「監視が終わった」と知らせる仕組み）を呼ばないことも確認する。
     it('cancels a running monitor', async () => {
       const ac = new AbortController();
       const notificationCallback = vi.fn();
@@ -263,6 +291,8 @@ describe('TaskStopTool', () => {
     });
   });
 
+  // 【補足】dream はバックグラウンドでメモリー（過去の会話から得た知識）を整理・統合する長時間タスク。
+  // MemoryManager.getTask で ID を引き、種別と状態に応じて cancelTask を呼ぶかを決める。
   describe('dream task support', () => {
     it('cancels a running dream by routing through MemoryManager.cancelTask', async () => {
       const cancelTask = vi.fn(() => true);
@@ -289,6 +319,8 @@ describe('TaskStopTool', () => {
     it('returns NOT_RUNNING when the dream is already terminal', async () => {
       // Mirrors the agent / shell / monitor not-running guards so a model
       // retry against a finished dream gets the distinct error, not "not found".
+      // 日本語: エージェント／シェル／モニターの「実行中でない」判定と同じ扱い。
+      // 終了済みの dream を再度止めようとしたモデルには「見つからない」ではなく専用のエラーを返す。
       const dreamRecord = memoryTask({
         id: 'dream-done-1',
         taskType: 'dream',
@@ -309,6 +341,8 @@ describe('TaskStopTool', () => {
       expect(result.llmContent).toContain('completed');
     });
 
+    // 【補足】migration（メモリー保存形式の移行タスク）も取り消せること。
+    // 応答文に dream 専用の 'consolidation lock'（統合ロック）の説明が混ざらないことも確認する。
     it('cancels a running migration task', async () => {
       const migrationRecord = {
         id: 'migration-running-1',
@@ -346,6 +380,10 @@ describe('TaskStopTool', () => {
       // interfere with the user's own turn. "Exists but not cancellable" needs
       // its own error type, or a model retrying an extract id would wrongly
       // conclude the id was never valid.
+      // 日本語: extract（会話からメモリーを抽出する処理）は短時間で、利用者のリクエスト処理経路上で動く。
+      // これを取り消すと利用者自身のターンに干渉してしまう。「存在するが取り消し不可」には専用の
+      // エラー種別が必要で、そうでないと extract の ID で再試行したモデルが
+      // 「その ID は最初から無効だった」と誤って結論づけてしまう。
       const extractRecord = memoryTask({
         id: 'extract-running-1',
         taskType: 'extract',
@@ -369,6 +407,9 @@ describe('TaskStopTool', () => {
       // MemoryManager.cancelTask returns false when a running record has no
       // AbortController (an invariant violation). task_stop must surface that,
       // not report a phantom success while the dream keeps burning tokens.
+      // 日本語: 実行中レコードに AbortController が無い（本来あり得ない不変条件違反）と
+      // MemoryManager.cancelTask は false を返す。task_stop はそれをエラーとして伝えるべきで、
+      // dream がトークンを消費し続けているのに「停止成功」と偽りの報告をしてはならない。
       const dreamRecord = memoryTask({
         id: 'dream-broken-1',
         taskType: 'dream',

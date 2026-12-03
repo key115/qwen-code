@@ -103,6 +103,16 @@
 //! バックグラウンド用に `NSOperationQueue` を作れば、実行ループの
 //! 状態にかかわらずキュー自身のスレッドでブロックを実行できる。
 
+// 【補足】このファイルの役割: エージェントがバックグラウンドで操作したアプリが勝手に最前面へ
+// 出てきた（フォーカスを奪った）とき、直ちに元の最前面アプリへフォーカスを戻す仕組み。
+// 利用者が作業中の画面を AI 操作が乱さないための安全装置。主な利用箇所:
+// - tools/launch_app.rs（アプリ起動中・起動直後の抑止）
+// - tools/paste.rs（CGEvent でペーストする間の抑止）
+// - focus_guard.rs / window_change_detector.rs（操作全般をリースで囲む）
+// - input/app_focus.rs（利用者自身のクリックと判定できたら allow_user_activation で許可）
+// 構成: Dispatcher（登録項目の表）＋ NSWorkspace のアクティブ化通知オブザーバー
+// ＋ 期限切れ項目を掃除する tokio タスク（janitor）。
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -161,6 +171,10 @@ struct Entry {
     /// be suppressed as cross-app side effects.
     ///
     /// ワイルドカードの登録でも許可する、意図したアクティブ化が一つある。
+    ///
+    /// 生のピクセル座標でバックグラウンドクリックする場合は、「前面に出さずにフォーカスする」
+    /// 手順を使う。対象アプリはクリックをイベントキューで受け付けられる間だけ AppKit 上で
+    /// アクティブになる必要がある一方、*他の* アプリのアクティブ化は副作用として引き続き抑止する。
     allowed_pid: Option<i32>,
     /// Pid to restore focus to when an activation matches this entry.
     ///
@@ -311,6 +325,9 @@ pub fn begin_suppression_allowing(
     FocusStealPreventer::begin_suppression_allowing(allowed_pid, restore_to, origin)
 }
 
+// 【補足】利用者自身が対象アプリをクリックしたと判定されたときに呼ばれる
+// （input/app_focus.rs から）。現在有効なリースに allowed_pid を設定し、
+// 利用者の意図したフォーカス移動を「乗っ取り」とみなして押し戻さないようにする。
 pub(crate) fn allow_user_activation(pid: i32) {
     FocusStealPreventer::shared()
         .dispatcher
@@ -340,6 +357,9 @@ impl SuppressionLease {
     }
 }
 
+// 【補足】Rust の Drop は Java の try-with-resources の close() に近く、値がスコープを
+// 抜けた時点で必ず呼ばれる。async 処理が途中でキャンセルされ Future が破棄された場合も
+// 呼ばれるので、登録項目の取り残しを防げる。release() 済みなら二重削除しない。
 impl Drop for SuppressionLease {
     fn drop(&mut self) {
         if !self.released {
@@ -375,6 +395,9 @@ pub(crate) struct Dispatcher {
 }
 
 impl Dispatcher {
+    // 【補足】watch チャネルは「最新値を 1 つだけ保持し、変化を購読者に通知する」仕組み。
+    // ここでは「回収タスクが動くべきか」の bool を janitor タスクへ伝えるのに使う。
+    // 受信側 _rx はすぐ捨てるが、タスク側は subscribe() で受信側を作り直す。
     fn new() -> Self {
         let (tx, _rx) = tokio::sync::watch::channel(false);
         Self {
@@ -474,6 +497,12 @@ impl Dispatcher {
     /// 登録項目のスナップショットを小さな Vec に複製する。
     /// テストとアクティブ化のハンドラーはこれを使って照合し、
     /// フォーカスを戻す呼び出しの間ロックを保持しないようにする。
+    ///
+    /// 【補足】戻り値はフォーカスを戻すべき PID の一覧。照合ルール:
+    /// 1. allowed_pid と一致するアクティブ化は除外（意図したもの）。
+    /// 2. target_pid 指定ありならその PID のときだけ一致。
+    /// 3. ワイルドカード（None）なら restore_to 以外のすべてに一致。
+    /// 例: 項目 {target=None, restore_to=7} で PID 99 がアクティブ化 → [7] を返し、7 を前面に戻す。
     fn snapshot_matches(&self, activated_pid: i32) -> Vec<i32> {
         let mut guard = self.entries.lock().unwrap();
         // Reap expired entries first — keeps the dispatcher honest even
@@ -586,6 +615,11 @@ impl Dispatcher {
         // `tokio::spawn` が成功した後でだけ起動済みと記録する。
         // 現在の API では起動自体は失敗しないが、将来起動処理でパニックが起きても `started = false` が
         // 保たれ、次の追加で再試行できるようにするため、フラグ更新を後に置く。
+        // 【補足】タスクには Dispatcher の弱参照（Weak、Java の WeakReference 相当）だけを渡す。
+        // 強参照を持たせるとタスクが Dispatcher を永久に生かしてしまうため。
+        // ループ構造: 外側ループで「項目あり」になるまで待機 → 内側ループで 1 秒ごとに回収、
+        // 空になるか稼働フラグが変わったら外側に戻る。tokio::select! は複数の待機を同時に行い、
+        // 先に完了した方の分岐を実行する（Java の CompletableFuture.anyOf に近い）。
         let weak = Arc::downgrade(self);
         let mut rx = self.janitor_active.subscribe();
         tokio::spawn(async move {
@@ -723,6 +757,9 @@ fn handle_activation(dispatcher: &Arc<Dispatcher>, note: &objc2_foundation::NSNo
         // userInfo[NSWorkspaceApplicationKey] -> NSRunningApplication*.
         // We go through a raw msg_send to avoid Retained generic
         // bookkeeping for the cross-cast.
+        // 通知の userInfo 辞書から NSWorkspaceApplicationKey で NSRunningApplication を取り出す。
+        // 型の相互キャストで Retained の汎用的な参照管理を経由しないよう、生の msg_send を使う。
+        // 【補足】msg_send! は Objective-C のメソッド呼び出し（メッセージ送信）を Rust から行うマクロ。
         let app_ptr: *mut AnyObject = msg_send![&*info, objectForKey: NSWorkspaceApplicationKey];
         if app_ptr.is_null() {
             return;
@@ -731,6 +768,8 @@ fn handle_activation(dispatcher: &Arc<Dispatcher>, note: &objc2_foundation::NSNo
         pid as i32
     };
 
+    // 【補足】直前に利用者が自分でアプリを切り替えていた場合は、それを尊重して押し戻さない。
+    // そうでなければ一致した項目ごとに restore_to のアプリを再アクティブ化する。
     if crate::key_focus_guard::user_switched_recently() {
         dispatcher.allow_user_activation(activated_pid);
         return;
@@ -769,6 +808,9 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    // 【補足】利用者のクリック（allow_user_activation）は、その時点で有効な指定 PID 項目と
+    // ワイルドカード項目の両方に優先されるが、無関係な PID は引き続き押し戻され、
+    // 後から追加した新しいリースには許可が引き継がれないことを確認する。
     #[test]
     fn user_click_wins_over_current_targeted_and_wildcard_leases_only() {
         let d = Arc::new(Dispatcher::new());
@@ -822,6 +864,10 @@ mod tests {
     /// A background pixel click intentionally makes its target AppKit-active
     /// without raising it. The wildcard guard must allow that one pid while
     /// continuing to suppress unrelated cross-app activations.
+    ///
+    /// バックグラウンドのピクセルクリックは、対象を前面に出さずに意図的に AppKit 上で
+    /// アクティブにする。ワイルドカードの保護はその PID だけを許可し、無関係な
+    /// 他アプリのアクティブ化は引き続き抑止しなければならない。
     #[test]
     fn wildcard_can_allow_intentional_target_activation() {
         let d = Arc::new(Dispatcher::new());

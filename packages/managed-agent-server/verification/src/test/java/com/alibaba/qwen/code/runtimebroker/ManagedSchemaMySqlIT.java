@@ -21,14 +21,25 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: ManagedSchema（managedschema/ManagedSchema.java: 管理用テーブル群の DDL 適用 initialize() と
+// 検証 validate()）を実 MySQL/MariaDB 上で確かめる統合テスト（IT）。接続情報はシステムプロパティ
+// mysql.url / mysql.user / mysql.password で渡す（未設定なら required() が即失敗させる）。
+// 主な確認点:
+//   - システムカタログ（mysql, sys 等）や非 strict モードの接続には、DDL を実行する前に拒否する
+//   - 既定のテーブル群・インデックス・CHECK 制約・列型（UNSIGNED 等）・ストレージエンジンが 1 つでも
+//     期待と違えば initialize/validate が IllegalStateException で拒否する（＝スキーマ改ざん・ドリフトの検出）
+//   - 実 DB でしか確かめられない挙動（PAD SPACE 照合順序、17MB の大きな BLOB、最大長キーでのインデックス利用）
 /** Destructive schema checks use their own database; system catalogs remain untouched.
  * 変更を伴うスキーマ検査には専用のデータベースを使い、システムカタログには手を加えない。
  */
 class ManagedSchemaMySqlIT {
+    // 【補足】接続 URL のデータベース名部分を mysql / sys / information_schema / performance_schema に差し替えて接続し、
+    // initialize も validate も拒否され、そのカタログのテーブル一覧が前後で変わっていないことを確認する。
+    // 無いと困ること: 設定ミスでシステム DB を指したまま起動すると、システムテーブルを壊しかねない。
     @Test
     void refusesSystemCatalogsBeforeChangingAnyTables() throws Exception {
         String url = required("mysql.url");
-        int path = url.indexOf('/', "jdbc:mysql://".length());
+        int path = url.indexOf('/', "jdbc:mysql://".length()); // 【補足】ホスト部の後ろの "/"（DB 名の直前）の位置
         int query = url.indexOf('?', path);
         for (String catalog :
                 new String[] {"mysql", "sys", "information_schema", "performance_schema"}) {
@@ -48,6 +59,7 @@ class ManagedSchemaMySqlIT {
         }
     }
 
+    // 【補足】指定スキーマのテーブル名と種別（BASE TABLE / VIEW 等）を集合で返す。変更前後の比較に使う。
     private static java.util.Set<String> catalogTables(DataSource source, String catalog)
             throws SQLException {
         var tables = new HashSet<String>();
@@ -66,6 +78,11 @@ class ManagedSchemaMySqlIT {
         return tables;
     }
 
+    // 【補足】MySQL の sql_mode が strict でない接続を拒否することと、strict モードで UNSIGNED 列への負数書き込みが
+    // エラー（1264: Out of range）になり値が変わらないことを確認する。
+    // 背景: 非 strict モードでは範囲外の値が黙って丸められ（例: -1 → 0）、世代番号などが壊れても気付けない。
+    // SingleConnectionDataSource で 1 本の接続を使い回し、SET SESSION した sql_mode を ManagedSchema にも見せている。
+    // finally で元の sql_mode に戻す（接続プールに戻った後の他テストへの影響を防ぐ）。
     @Test
     void refusesNonStrictConnectionsAndRejectsNegativeUnsignedWrites() throws Exception {
         try (var database = new IsolatedManagedSchemaMySqlTestDatabase();
@@ -112,6 +129,7 @@ class ManagedSchemaMySqlIT {
         }
     }
 
+    // 【補足】専用 DB 上でスキーマ全体の基本形と制約の検出を検証する（本体は verifyBaselineAndConstraints）。
     @Test
     void baselineAndConstraintsWorkOnRealMySql() throws Exception {
         try (var database = new IsolatedManagedSchemaMySqlTestDatabase()) {
@@ -119,6 +137,14 @@ class ManagedSchemaMySqlIT {
         }
     }
 
+    // 【補足】検証の流れ:
+    //   1. initialize を 2 回（冪等性）→ validate。テーブル集合が ManagedSchemaContract.TABLES と一致
+    //   2. 最大長キー・取得時刻の既定値を補助メソッドで確認
+    //   3. 「スキーマを 1 か所壊す → initialize/validate が拒否 → finally で正しい DDL に戻す」を繰り返す
+    //      対象: インデックス欠落/列順違い、生成列の式、UNSIGNED 有無、CHECK 制約の無効化・内容違い、エンジン（MyISAM）
+    //   4. 値の読み書き: 範囲外の時刻、負の時刻、PAD SPACE の主キー重複、17MB の BLOB 保存
+    //   5. 管理外のテーブルが存在する DB では initialize を拒否し、そのテーブルの中身も変えない
+    // MySQL と MariaDB で CHECK 制約の削除構文が違う（DROP CHECK / DROP CONSTRAINT）ので dropCheck で切り替える。
     private static void verifyBaselineAndConstraints(DataSource source) throws Exception {
         ManagedSchema.initialize(source);
         ManagedSchema.initialize(source);
@@ -145,6 +171,8 @@ class ManagedSchemaMySqlIT {
             assertEquals(ManagedSchemaContract.TABLES, tables);
             verifyMaximumStorageScopeKeys(connection, prefix);
             verifyCaptureTimestampDefaults(connection, prefix);
+            // 【補足】インデックスを削除すると initialize が拒否する（足りないものを勝手に作り直さない）。
+            // finally では ManagedSchema.ddl() の該当行をそのまま実行して元に戻す。
             statement.execute("DROP INDEX idx_ma_storage_owner_binding ON ma_storage_owner");
             try {
                 assertThrows(IllegalStateException.class, () -> ManagedSchema.initialize(source));
@@ -160,6 +188,7 @@ class ManagedSchemaMySqlIT {
                                 .orElseThrow());
             }
             ManagedSchema.initialize(source);
+            // 【補足】同名でも列の順序が違うインデックスは validate で検出される。
             statement.execute("DROP INDEX idx_ma_storage_owner_host ON ma_storage_owner");
             statement.execute("CREATE INDEX idx_ma_storage_owner_host ON ma_storage_owner (mount_host_id, storage_kind)");
             try {
@@ -171,6 +200,8 @@ class ManagedSchemaMySqlIT {
                         .findFirst().orElseThrow());
             }
             ManagedSchema.validate(source);
+            // 【補足】UNSIGNED BIGINT の最大値は Java の long に収まらないので、時刻として読むと SQLException になること、
+            // 負の時刻（gmt_create=-1）の INSERT も拒否されることを確認する。
             try (var row = statement.executeQuery("SELECT CAST(18446744073709551615 AS UNSIGNED) AS invalid_time")) {
                 assertTrue(row.next());
                 assertThrows(SQLException.class, () -> ManagedSchemaTime.timestamp(row, "invalid_time"));
@@ -178,6 +209,8 @@ class ManagedSchemaMySqlIT {
             assertThrows(SQLException.class, () -> statement.execute(
                     "INSERT INTO ma_session (tenant_id,session_id,agent_id,gmt_create,gmt_modified)"
                             + " VALUES ('" + tenant + "','session','agent',-1,0)"));
+            // 【補足】ManagedSchemaRows.read() が DB の型を Java の型へ正しく変換すること（時刻→Timestamp、
+            // BINARY の文字列→末尾空白を保った String、バイト列→byte[]）を確認する。
             try (var row =
                     statement.executeQuery(
                             "SELECT CURRENT_TIMESTAMP(6) AS observed_at, CAST('tenant ' AS BINARY) AS tenant_id, X'0102' AS inline_bytes, X'0304' AS record_bytes")) {
@@ -235,6 +268,8 @@ class ManagedSchemaMySqlIT {
                         + " (owner_kind,owner_ref,owner_revision,resource_id,tenant_id,session_id,gmt_create)"
                         + " VALUES"
                         + " ('JOURNAL','scope',1,'missing','tenant','session'," + ManagedSchemaTime.SQL_NOW + ")");
+            // 【補足】17MB のメッセージ本文を DB 内（MYSQL_INLINE）に保存して読み戻せることを確認する。
+            // MySQL の max_allowed_packet や BLOB 型（LONGBLOB 等）の設定が小さいとここで失敗する。
             byte[] largeBody = new byte[17 * 1024 * 1024];
             largeBody[0] = 1;
             largeBody[largeBody.length - 1] = 2;
@@ -278,6 +313,7 @@ class ManagedSchemaMySqlIT {
                 remove.setString(3, "large-message");
                 remove.executeUpdate();
             }
+            // 【補足】管理対象外の「証人（witness）」テーブルがある DB では initialize を拒否し、そのデータ（42）を壊さない。
             statement.execute("CREATE TABLE managed_schema_foreign_witness (value INT NOT NULL)");
             try {
                 statement.execute("INSERT INTO managed_schema_foreign_witness VALUES (42)");
@@ -324,6 +360,7 @@ class ManagedSchemaMySqlIT {
                 }
                 ManagedSchema.validate(source);
             }
+            // 【補足】CHECK 制約が実際には効かない状態（MariaDB はセッション変数で無効化、MySQL は NOT ENFORCED）を検出して拒否する。
             if (mariaDb) {
                 String url = connection.getMetaData().getURL();
                 DataSource disabledChecks = new DriverManagerDataSource(
@@ -342,6 +379,8 @@ class ManagedSchemaMySqlIT {
                             "ALTER TABLE ma_operation ALTER CHECK ck_ma_operation_kind ENFORCED");
                 }
             }
+            // 【補足】以下 3 つは CHECK 制約の「内容」をわずかに書き換えて（許可値・下限・括弧の位置）、検出されることを確認する。
+            // ck_ma_head_counters は括弧の位置だけが違い、AND/OR の結合順が変わって制約の意味が緩くなる例。
             String operationCheck = ManagedSchema.ddl().lines()
                     .filter(line -> line.contains("CONSTRAINT ck_ma_operation_kind CHECK"))
                     .findFirst().orElseThrow().trim().replaceFirst(",$", "");
@@ -393,6 +432,7 @@ class ManagedSchemaMySqlIT {
                                 + " writer_generation >= 0) AND (activation_epoch IS NULL OR"
                                 + " activation_epoch >= 0))");
             }
+            // 【補足】トランザクション非対応の MyISAM エンジンに変えられたテーブルも拒否する（行ロック・ロールバックが効かなくなるため）。
             statement.execute("ALTER TABLE ma_tenant_guard ENGINE=MyISAM");
             try {
                 assertThrows(IllegalStateException.class, () -> ManagedSchema.initialize(source));
@@ -411,6 +451,8 @@ class ManagedSchemaMySqlIT {
         }
     }
 
+    // 【補足】ma_output_capture の gmt_create / gmt_modified が INSERT 時に DB 側の既定値で自動設定され、
+    // 両者が同じ値で、INSERT 前後の DB 時刻の範囲内に収まることを確認する。最後に行を削除して後片付けする。
     private static void verifyCaptureTimestampDefaults(java.sql.Connection connection, String prefix)
             throws SQLException {
         String tenant = prefix.substring(0, 36);
@@ -455,6 +497,9 @@ class ManagedSchemaMySqlIT {
         }
     }
 
+    // 【補足】各キー列を定義上の最大長まで埋めた値で INSERT し、FORCE INDEX で指定したインデックス経由の検索が
+    // 正しく 1 行を返すことを確認する。MySQL にはインデックスキー長の上限（InnoDB で 3072 バイト等）があり、
+    // 列定義やインデックス構成が変わって上限を超えると作成時や検索時に問題が出るため、最大幅で実際に試している。
     private static void verifyMaximumStorageScopeKeys(java.sql.Connection connection, String prefix)
             throws Exception {
         // Opaque identities padded to each column's budget: the probe exercises
@@ -640,6 +685,7 @@ class ManagedSchemaMySqlIT {
         }
     }
 
+    // 【補足】必須のシステムプロパティを取得する。未設定ならスキップではなく失敗させる（設定漏れを見逃さないため）。
     private static String required(String name) {
         String value = System.getProperty(name);
         if (value == null || value.isBlank()) {

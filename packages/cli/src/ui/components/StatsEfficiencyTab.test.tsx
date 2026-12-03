@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /stats ダイアログの「Efficiency（効率）」タブ EfficiencyTab
+// （packages/cli/src/ui/components/StatsEfficiencyTab.tsx、StatsDialog.tsx から表示）のテスト。
+// モデル一覧表とツールランキングの行数上限（maxModelRows / maxToolRows）を指定したとき、
+// 上位 N 件だけ表示して残りを「+N more (run /stats for the full list)」の 1 行にまとめることを検証する。
+// 行数上限は設定ダイアログ内に埋め込まれたときにはみ出しを防ぐためのもの。
 import { render } from 'ink-testing-library';
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { EfficiencyTab } from './StatsEfficiencyTab.js';
@@ -11,9 +16,12 @@ import type { StatsData } from '../utils/statsDataService.js';
 import { DEFAULT_THEME, themeManager } from '../themes/theme-manager.js';
 
 const originalNoColor = process.env['NO_COLOR'];
+// 【補足】テスト前後で環境変数 NO_COLOR を退避・復元し、テーマも既定に戻す。
+// process.env はプロセス全体で共有されるため、戻さないと他のテストに影響する。
 
 beforeEach(() => {
   // Disable color so assertions match the raw label text.
+  // 色付けを無効にし、検証がラベルの生テキストと一致するようにする。
   process.env['NO_COLOR'] = '1';
 });
 
@@ -26,6 +34,7 @@ afterEach(() => {
   themeManager.setActiveTheme(DEFAULT_THEME.name);
 });
 
+// 【補足】合計トークン数から入力 6 割・出力 3 割・キャッシュ 1 割の内訳を作るテスト用モデル統計。
 const modelEntry = (totalTokens: number) => ({
   requests: 10,
   inputTokens: Math.round(totalTokens * 0.6),
@@ -37,6 +46,7 @@ const modelEntry = (totalTokens: number) => ({
 });
 
 // Five models with descending token totals, so sort order is deterministic.
+// トークン合計が降順の 5 モデル。これで並び順が確定的（deterministic）になる。
 const makeData = (): StatsData => ({
   report: {
     timeRange: 'all',
@@ -68,6 +78,7 @@ const makeData = (): StatsData => ({
 });
 
 describe('EfficiencyTab model table capping', () => {
+  // 【補足】maxModelRows=2 なら上位 2 モデルだけを表示し、残り 3 件を「+3 more」行に要約することを検証する。
   it('lists only the top N models and collapses the rest into a "+N more" line', () => {
     const { lastFrame } = render(
       <EfficiencyTab data={makeData()} bodyWidth={80} maxModelRows={2} />,
@@ -75,17 +86,21 @@ describe('EfficiencyTab model table capping', () => {
     const frame = lastFrame() ?? '';
 
     // Top two by token count are shown.
+    // トークン数の上位 2 件が表示される。
     expect(frame).toContain('alpha-model');
     expect(frame).toContain('beta-model');
     // The remaining three are hidden.
+    // 残りの 3 件は隠れる。
     expect(frame).not.toContain('gamma-model');
     expect(frame).not.toContain('delta-model');
     expect(frame).not.toContain('epsilon-model');
     // ...and summarized by the overflow line.
+    // …そしてはみ出し行（overflow line）で要約される。
     expect(frame).toContain('+3 more');
     expect(frame).toContain('run /stats for the full list');
   });
 
+  // 【補足】上限を指定しない（/stats 単独表示）場合は全モデルを表示し、はみ出し行も出ないことを検証する。
   it('lists every model and shows no overflow line when maxModelRows is unset', () => {
     const { lastFrame } = render(
       <EfficiencyTab data={makeData()} bodyWidth={80} />,
@@ -98,6 +113,7 @@ describe('EfficiencyTab model table capping', () => {
   });
 });
 
+// 【補足】ツール使用回数のランキング（呼び出し回数の降順）を 6 件持つテストデータ。
 const makeToolData = (): StatsData => ({
   ...makeData(),
   toolLeaderboard: [
@@ -111,6 +127,7 @@ const makeToolData = (): StatsData => ({
 });
 
 describe('EfficiencyTab tool leaderboard capping', () => {
+  // 【補足】maxToolRows=2 なら上位 2 ツールだけを表示し、残り 4 件を「+4 more」行に要約することを検証する。
   it('lists only the top N tools and collapses the rest into a "+N more" line', () => {
     const { lastFrame } = render(
       <EfficiencyTab data={makeToolData()} bodyWidth={80} maxToolRows={2} />,
@@ -118,17 +135,21 @@ describe('EfficiencyTab tool leaderboard capping', () => {
     const frame = lastFrame() ?? '';
 
     // Top two in leaderboard order are shown.
+    // ランキング順の上位 2 件が表示される。
     expect(frame).toContain('grep');
     expect(frame).toContain('glob');
     // The remaining four are hidden.
+    // 残りの 4 件は隠れる。
     expect(frame).not.toContain('bash');
     expect(frame).not.toContain('edit');
     expect(frame).not.toContain('write');
     // ...and summarized by the overflow line.
+    // …そしてはみ出し行で要約される。
     expect(frame).toContain('+4 more');
     expect(frame).toContain('run /stats for the full list');
   });
 
+  // 【補足】上限を指定しない場合は全ツールを表示し、はみ出し行も出ないことを検証する。
   it('lists every tool and shows no overflow line when maxToolRows is unset', () => {
     const { lastFrame } = render(
       <EfficiencyTab data={makeToolData()} bodyWidth={80} />,

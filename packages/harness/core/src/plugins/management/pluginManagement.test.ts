@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: pluginManagement.ts（`/plugins` スラッシュコマンドや `qwen plugins` CLI の
+// サブコマンドと、Core の PluginManager とをつなぐ「コマンドアダプター」層）のテスト。
+// この層の責務は、(1) 引数の解析、(2) 設定（LoadedSettings）を Core 用のアクセサーに変換して PluginManager に
+// 処理を委ねること、(3) 結果を人間向けのメッセージ文字列や JSON に整形すること。
+// 実際のインストール等は PluginManager.prototype の各メソッドを spyOn で差し替え、整形結果だけを検証する。
+// マーケットプレイス操作（marketplaceOperations / marketplaceManager の一部）もモックしている。
 import { BRAND_CLI_BIN } from '../../config/brand.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingScope, type LoadedSettings } from '@qwen-code/resource';
@@ -25,6 +31,8 @@ import {
   createPluginSettingsAccessor,
 } from './pluginManagerSettings.js';
 
+// 【補足】マーケットプレイスの追加・削除はモックにし、コマンド層が正しい引数で呼ぶか・結果をどう整形するかだけを見る。
+// marketplaceManager は本物を読み込みつつ、一覧系の 2 関数だけを差し替える（部分モック）。
 vi.mock('./marketplaceOperations.js', () => ({
   addConfiguredMarketplace: vi.fn(),
   removeConfiguredMarketplace: vi.fn(),
@@ -56,11 +64,20 @@ import {
   PluginCommandError,
 } from './pluginManagement.js';
 
+// 【補足】テスト用設定の、スコープごとに保持する部分の型（必要な項目だけ）。
 type ScopedSettings = {
   enabledPlugins?: Record<string, boolean>;
   extraKnownMarketplaces?: Record<string, unknown>;
 };
 
+// 【補足】LoadedSettings の振る舞いを最小限まねたテスト用オブジェクトを作る。
+// - merged: 全スコープを合成した設定（既定値 + 引数で上書き）。
+// - scoped: スコープ（User / Project / Local）→ 設定 の Map。forScope() はここから返す。
+// - setValue: 'a.b.c' や ['a','b','c'] のパスで値を書き込む（undefined なら削除）。vi.fn で包んであり、
+//   「設定が書き換えられたか」を toHaveBeenCalledWith / not.toHaveBeenCalled で検査できる。
+// - mutateScope / deleteValue: setValue に委譲する書き換え口。
+// 最後の `as unknown as LoadedSettings & {...}` は、本物の型と互換がないテスト用オブジェクトを
+// 強制的にその型として扱う二段キャスト（テスト専用のプロパティ setValue / scoped も型に足している）。
 function createSettings(args?: {
   merged?: Record<string, unknown>;
   scoped?: Partial<Record<SettingScope, ScopedSettings>>;
@@ -132,6 +149,7 @@ function createSettings(args?: {
   };
 }
 
+// 【補足】コマンドアダプター（設定の受け渡しと結果の整形）のテスト群。
 describe('plugin command adapter', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -141,6 +159,9 @@ describe('plugin command adapter', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】組み込み（builtin）プラグインの有効/無効切り替えは、config.getPluginManagerFactory() が返す
+  // 製品固有の PluginManager の setBuiltinEnabled() で事前チェックされる。そこで拒否されたら
+  // エラーを投げ、設定の書き込み（setValue）もプラグインの再読み込み（reloadPlugins）もしないこと。
   it('checks builtin writes through the product factory before changing settings or reloading', async () => {
     const settings = createSettings();
     const manager = createCorePluginManager(settings);
@@ -175,6 +196,10 @@ describe('plugin command adapter', () => {
     expect(reloadPlugins).not.toHaveBeenCalled();
   });
 
+  // 【補足】組み込みプラグイン root を有効化すると依存先 host-owned@mp も有効化する必要があるが、
+  // 製品側の ProductManager はそれを除外対象（isPluginExcluded）にしている。依存の書き込みも製品の
+  // マネージャー経由で判定されるため、「unsupported in this runtime」で拒否され、設定は一切変わらない。
+  // 除外判定を迂回して依存先だけ有効化されてしまう抜け道がないことの確認。
   it('keeps builtin dependency writes on the product manager path', async () => {
     class ProductManager extends PluginManager {
       protected override isPluginExcluded(id: string): boolean {
@@ -221,6 +246,12 @@ describe('plugin command adapter', () => {
     expect(reloadPlugins).not.toHaveBeenCalled();
   });
 
+  // 【補足】組み込みプラグインはマーケットプレイスからインストールされたものではないので、通常のインストール済み
+  // プラグイン用の PluginManager.setEnabled は使わず、user 設定の enabledPlugins に直接書き込む。
+  // さらに実行中の MCP サーバー（プラグインが提供するツールサーバー）の停止/起動順序も検証する:
+  //   - 無効化: stop（MCP 停止）→ reload（プラグイン再読み込み）→ skills（スキル再読み込み）
+  //   - 有効化: reload → skills → start（MCP 起動）
+  // events 配列に各処理の呼び出し順を記録して比較している。
   it.each([false, true])(
     'applies builtin enabled=%s without a marketplace installation',
     async (enabled) => {
@@ -283,6 +314,8 @@ describe('plugin command adapter', () => {
     },
   );
 
+  // 【補足】無効化時に MCP サーバーの停止が失敗したら、エラーを呼び出し元へ伝え、再読み込みもせず、
+  // プラグインの enabled も true のまま残す（中途半端な状態にせず、利用者が再試行できるようにする）。
   it('reports a builtin MCP stop failure and keeps runtime state available for retry', async () => {
     const plugin = {
       name: 'demo-builtin',
@@ -314,6 +347,9 @@ describe('plugin command adapter', () => {
     expect(plugin.enabled).toBe(true);
   });
 
+  // 【補足】PluginCommandError は Core の構造化エラー（PluginError）を保持し、PluginManagerError の
+  // サブクラスとして扱える。getPluginCommandError で元のエラーを取り出せ、inferPluginErrorCode で
+  // 機械可読なエラーコード（ここでは plugin_manifest_invalid）に変換できることを確認する。
   it('keeps structured Core errors available to command callers', () => {
     const pluginError = {
       type: 'manifest-parse-error' as const,
@@ -329,6 +365,9 @@ describe('plugin command adapter', () => {
     expect(inferPluginErrorCode(error)).toBe('plugin_manifest_invalid');
   });
 
+  // 【補足】createPluginSettingsAccessor() は LoadedSettings を Core 用の PluginSettingsAccessor に変換する。
+  // Core 側は LoadedSettings（CLI の設定クラス）を直接知らずに、合成済み設定・スコープ別設定の取得と
+  // 有効/無効の書き込みができる（依存方向を一方向に保つためのアダプター）。
   it('adapts merged and scoped settings without exposing LoadedSettings to Core', () => {
     const settings = createSettings({
       merged: {
@@ -365,6 +404,8 @@ describe('plugin command adapter', () => {
     });
   });
 
+  // 【補足】インストール処理自体は Core（PluginManager.install）が担い、コマンド層は結果を
+  // 「installed successfully」＋注意書き（notices）のメッセージにまとめて返すだけであることを確認する。
   it('formats install results while Core owns installation', async () => {
     vi.spyOn(PluginManager.prototype, 'install').mockResolvedValue({
       pluginId: 'demo@mp',
@@ -392,6 +433,8 @@ describe('plugin command adapter', () => {
     });
   });
 
+  // 【補足】アンインストール・更新・無効化・一括無効化それぞれの結果メッセージを検証する。
+  // 例: 逆依存がある場合の警告、管理者ロックで飛ばした件数、再読み込みが必要な場合の「Run /plugins reload」の案内。
   it('formats uninstall, update, enable and disable-all results', async () => {
     vi.spyOn(PluginManager.prototype, 'uninstall').mockResolvedValue({
       pluginId: 'demo@mp',
@@ -447,6 +490,8 @@ describe('plugin command adapter', () => {
     );
   });
 
+  // 【補足】インストールされていないのに設定だけ残っている（stale な）プラグインを無効化した場合は、
+  // 実行中のプラグインには影響しないので、再読み込みの案内を付けない別メッセージになる。
   it('keeps stale-setting disable output distinct from runtime reload output', async () => {
     vi.spyOn(PluginManager.prototype, 'setEnabled').mockResolvedValue({
       pluginId: 'missing@mp',
@@ -464,6 +509,8 @@ describe('plugin command adapter', () => {
     ).resolves.toBe('Stale plugin setting "missing@mp" disabled.');
   });
 
+  // 【補足】一覧表示: 既定はテキスト形式（ID・バージョン・スコープ・状態）、json: true なら JSON 文字列。
+  // available: true を付けると、マーケットプレイスで入手可能なプラグインも JSON に含まれる。
   it('formats text and JSON list results returned by Core', async () => {
     vi.spyOn(PluginManager.prototype, 'list').mockResolvedValue({
       installed: [
@@ -512,6 +559,10 @@ describe('plugin command adapter', () => {
     });
   });
 
+  // 【補足】書き込み口（setValue / mutateScope）を持たない読み取り専用のスナップショットを渡した場合:
+  //   - 書き込み系メソッドは「read-only」エラーを投げる。
+  //   - 読み取りは問題なく動き、どのスコープで有効化されたか（ここでは project）も正しく判定できる。
+  // 読み取り専用の場面（一覧表示など）でも設定の意図を失わないことの確認。
   it('preserves scoped plugin intent with a read-only SettingsService snapshot', () => {
     const settings = createSettings({
       merged: { enabledPlugins: { 'demo@mp': true } },
@@ -538,6 +589,10 @@ describe('plugin command adapter', () => {
     expect(settings.setValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】プロジェクトの信頼（trust）状態による違いを検証する。信頼されていない（isTrusted=false）
+  // プロジェクトでは、リポジトリに含まれる project スコープの設定（enabledPlugins や extraKnownMarketplaces）を
+  // 無視する。悪意あるリポジトリを開いただけで任意のプラグインやマーケットプレイスが有効になるのを防ぐセキュリティ対策。
+  // local スコープ（利用者個人の設定）は信頼状態に関係なく読まれ、元の設定データ自体は変更されない。
   it.each([false, true])(
     'respects project trust for raw snapshot layers: %s',
     (isTrusted) => {
@@ -583,6 +638,8 @@ describe('plugin command adapter', () => {
     },
   );
 
+  // 【補足】設定にだけ残っている（stale な）プラグインは既定の一覧に表示せず、
+  // インストール済みが無ければ「No plugins installed」の案内を出す。
   it('does not render settings-only plugin intent in the default list', async () => {
     vi.spyOn(PluginManager.prototype, 'list').mockResolvedValue({
       installed: [],
@@ -597,6 +654,8 @@ describe('plugin command adapter', () => {
     );
   });
 
+  // 【補足】プラグイン検証は Core（PluginManager.validate）に委ね、検証レポートの人間向け表示への整形は
+  // CLI 側（formatPluginValidationReport）が担う、という役割分担の確認。
   it('delegates validation and keeps presentation in CLI', async () => {
     const report = {
       schemaVersion: 1,
@@ -618,7 +677,9 @@ describe('plugin command adapter', () => {
   });
 });
 
+// 【補足】コマンド引数の解析ヘルパーのテスト群。
 describe('plugin command parsing', () => {
+  // 【補足】スコープ未指定は 'user'、--scope / --json などのフラグを取り出して残りの引数（rest）と分ける。
   it('normalizes scope and extracts command flags', () => {
     expect(normalizePluginScope(undefined)).toBe('user');
     expect(parseScopeFlag(['demo', '--scope', 'project'])).toEqual({
@@ -632,12 +693,14 @@ describe('plugin command parsing', () => {
     expect(parsePluginArgs('install demo')).toEqual(['install', 'demo']);
   });
 
+  // 【補足】'managed' は管理者専用のスコープなので、利用者がコマンドで指定することはできない。
   it('rejects unsupported scopes', () => {
     expect(() => normalizePluginScope('managed')).toThrow(
       'Valid scopes: user, project, local',
     );
   });
 
+  // 【補足】実行中の状態に影響する変更（runtimeReloadRequired: true）のときだけ再読み込みの案内を付ける。
   it('adds the reload hint only for runtime mutations', () => {
     expect(
       formatPluginMutationMessage({
@@ -654,11 +717,13 @@ describe('plugin command parsing', () => {
   });
 });
 
+// 【補足】CLI 側に残っているマーケットプレイス系コマンドのメッセージ整形のテスト群。
 describe('marketplace commands retained in CLI', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】既に取り込み済み（alreadyMaterialized）のマーケットプレイスを追加した場合のメッセージ。
   it('reports an existing marketplace declaration in the requested scope', async () => {
     vi.mocked(addConfiguredMarketplace).mockResolvedValue({
       name: 'team-market',
@@ -676,6 +741,8 @@ describe('marketplace commands retained in CLI', () => {
     expect(addConfiguredMarketplace).toHaveBeenCalledWith(args);
   });
 
+  // 【補足】1 つのスコープの宣言だけ外した（scope-only）場合、他で宣言が残るのでプラグインは残した旨を伝える。
+  // また removeConfiguredMarketplace には製品の除外判定関数（isPluginExcluded）が渡されることも確認する。
   it('reports retained plugins after removing a single scope declaration', async () => {
     vi.mocked(removeConfiguredMarketplace).mockResolvedValue({
       kind: 'scope-only',
@@ -697,6 +764,7 @@ describe('marketplace commands retained in CLI', () => {
     });
   });
 
+  // 【補足】完全削除した場合は、アンインストールした件数とキャッシュを孤児扱いにした旨を伝える。
   it('reports uninstall impact when removing a marketplace', async () => {
     vi.mocked(removeConfiguredMarketplace).mockResolvedValue({
       kind: 'removed',
@@ -714,6 +782,8 @@ describe('marketplace commands retained in CLI', () => {
     );
   });
 
+  // 【補足】ポリシーでブロックされたマーケットプレイス（blockedMarketplaces）は一覧に出さない。
+  // 'BLOCKED' と大文字で指定しても 'blocked' が除外されるので、名前の比較は大文字小文字を区別しない。
   it('filters blocked marketplaces from list output', () => {
     vi.mocked(listKnownMarketplaces).mockReturnValue(['visible', 'blocked']);
     vi.mocked(loadKnownMarketplacesConfig).mockReturnValue({

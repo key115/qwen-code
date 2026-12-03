@@ -36,6 +36,16 @@
 //! ツール呼び出しは要求と応答の組なので `application/json` で足りる。ループバックだけ
 //! で受け付けるローカルの自動操作用インターフェースであり、公開エンドポイントではない。
 
+// 【補足】このファイルの役割: MCP（Model Context Protocol）を HTTP で受け付ける最小限のサーバー。
+// - serve.rs のデーモン起動処理が `configured_port()` で環境変数 CUA_DRIVER_RS_MCP_HTTP_PORT を確認し、
+//   設定されていれば `spawn()` で 127.0.0.1 にリスナーを立てる。
+// - 1 リクエストの流れ: TCP 接続受付 → read_http_request（ヘッダー/本文の手動パース、Bearer トークン検証）
+//   → serve_conn で Origin・認証・メソッドを検査 → dispatch で JSON-RPC をパースし、セッション識別子を
+//   付与して `handle_request_with_transport_session`（コアの MCP ハンドラー）へ → JSON で応答。
+// - セキュリティ: ループバック限定、Bearer トークン必須（環境変数 CUA_DRIVER_RS_MCP_HTTP_TOKEN）、
+//   Origin ヘッダー付き（＝ブラウザーからの）要求は拒否（悪意ある Web ページからのローカル攻撃対策）。
+// Java でいえば、Servlet コンテナを使わず ServerSocket で HTTP を自作しているイメージ。
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -47,6 +57,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
+// 【補足】HTTP エンドポイントの認証トークンを渡す環境変数名。ホスト（起動側）がランダムに生成して設定する。
 const MCP_HTTP_TOKEN_ENV: &str = "CUA_DRIVER_RS_MCP_HTTP_TOKEN";
 
 /// Resolve the configured HTTP MCP port: `CUA_DRIVER_RS_MCP_HTTP_PORT` (> 0), or
@@ -59,6 +70,8 @@ pub fn configured_port() -> anyhow::Result<Option<u16>> {
     configured_port_from(std::env::var_os("CUA_DRIVER_RS_MCP_HTTP_PORT"))
 }
 
+// 【補足】テストしやすいよう、環境変数の値を引数で受け取る版。未設定なら None、
+// UTF-8 でない・数値でない・0 の場合はエラー（設定ミスを黙って無視しない）。
 fn configured_port_from(value: Option<std::ffi::OsString>) -> anyhow::Result<Option<u16>> {
     let Some(value) = value else {
         return Ok(None);
@@ -79,6 +92,12 @@ fn configured_port_from(value: Option<std::ffi::OsString>) -> anyhow::Result<Opt
 ///
 /// `127.0.0.1:port` にバインドした HTTP MCP リスナーを
 /// 起動する。ループバックでのみ接続を受け付ける。
+// 【補足】処理の流れ:
+//   1. 認証トークンを環境変数から読み、不正ならこの時点でエラーを返す（トークン無しでは起動しない）
+//   2. tokio::spawn でバックグラウンドタスクを起動し、すぐ Ok を返す（呼び出し元はブロックされない）
+//   3. タスク内で accept ループ。接続ごとにさらに tokio::spawn して serve_conn を並行実行する
+//   4. accept エラー時は 100ms 待って再試行（エラーの高速ループで CPU を使い切らないため）
+// bind 失敗（ポート使用中など）は警告ログのみで、デーモン本体は動き続ける。
 pub fn spawn(sdk: Arc<crate::sdk_adapter::SdkAdapter>, port: u16) -> anyhow::Result<()> {
     let token = Arc::<str>::from(configured_auth_token().map_err(anyhow::Error::msg)?);
     tokio::spawn(async move {
@@ -122,6 +141,11 @@ async fn serve_conn(
     sdk: Arc<crate::sdk_adapter::SdkAdapter>,
     token: Arc<str>,
 ) -> anyhow::Result<()> {
+    // 【補足】接続ごとに一意な「トランスポートセッション ID」を作る。session 引数を指定しない
+    // ツール呼び出しは、この ID の暗黙セッションとして扱われる。
+    // TransportCleanup は Drop（スコープ終了時の自動後処理）を利用したガード。接続がどんな理由で
+    // 終わっても（正常終了・エラーの `?` による早期 return どちらでも）、この接続が所有していた
+    // セッションを終了させる。Java の try-with-resources に相当する。
     let transport_session = format!("http-{}", uuid::Uuid::new_v4());
     struct TransportCleanup {
         sdk: Arc<crate::sdk_adapter::SdkAdapter>,
@@ -142,6 +166,8 @@ async fn serve_conn(
                            // 正常な EOF。
         };
         let keep_alive = req.keep_alive;
+        // 【補足】検査の順序: Origin あり → 403 / 認証失敗 → 401（接続も閉じる）/
+        // POST 以外 → 405 / それ以外 → JSON-RPC として処理。
         if req.has_origin {
             write_http(
                 &mut stream,
@@ -201,6 +227,12 @@ async fn dispatch(
     sdk: &Arc<crate::sdk_adapter::SdkAdapter>,
     transport_session: &str,
 ) -> Option<String> {
+    // 【補足】処理の流れ:
+    //   1. JSON-RPC としてパース。失敗したら parse error 応答を返す
+    //   2. `req.id.as_ref()?` で id が無ければ（通知）None を返して終わる（`?` は Option にも使える）
+    //   3. session 引数から `_session_id` 等を付与（apply_session_identity）
+    //   4. tools/call ならセッション管理とテレメトリ用の計測を開始
+    //   5. コアの MCP ハンドラーで実行し、計測結果を記録、initialize なら MCP セッション開始を記録
     let mut req: Request = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(_) => return Some(serialize(&Response::parse_error())),
@@ -236,6 +268,8 @@ async fn dispatch(
     Some(serialize(&response))
 }
 
+// 【補足】ツール呼び出しの所要時間・結果を計測するタイマーを作る（initialize 等のツール呼び出し以外は None）。
+// テレメトリ（利用統計）に使われる。
 fn http_tool_observation_timer(
     req: &Request,
     is_known_tool: impl Fn(&str) -> bool,
@@ -243,6 +277,8 @@ fn http_tool_observation_timer(
     tool_observation_timer(req, is_known_tool, StdioExecutionPath::DirectDaemon)
 }
 
+// 【補足】応答を JSON 文字列にする。万一シリアライズに失敗しても、JSON-RPC の内部エラー（-32603）
+// 応答を手書きで返し、クライアントが応答なしで待ち続けないようにする。
 fn serialize(resp: &Response) -> String {
     serde_json::to_string(resp).unwrap_or_else(|e| {
         format!(r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32603,"message":"serialize error: {e}"}}}}"#)
@@ -257,6 +293,11 @@ fn serialize(resp: &Response) -> String {
 /// 明示的な `session` 引数を、セッション別の設定や記録に使う `_session_id` にも反映する。
 /// HTTP 側での `serve.rs::apply_session_identity` に相当する処理である。ランタイム内部の
 /// アイドル TTL 用の活動時刻は、後で承認済みレジストリの境界に達してから更新する。
+// 【補足】具体例:
+//   - arguments に "session": "alpha" → `_session_id` = "alpha"
+//   - session なし、または "default" → `_session_id` = 接続のトランスポートセッション ID（"http-<UUID>"）
+//   いずれの場合も `_transport_session_id` = トランスポートセッション ID を付与する。
+// 先頭 `_` の引数はドライバー内部用で、ユーザー（AI エージェント）が指定するものではない。
 fn apply_session_identity(req: &mut Request, transport_session: &str) {
     let Some(params) = req.params.as_mut() else {
         return;
@@ -306,6 +347,10 @@ struct HttpRequest {
 ///
 /// HTTP/1.1 の要求を一つ読み取る。正常な EOF なら `None` を返す。要求行とヘッダーを
 /// CRLFCRLF まで読み、次に `Content-Length` で指定されたバイト数を読む最小限の実装。
+// 【補足】ヘッダーは 1 バイトずつ読む（空行 "\r\n\r\n" を見つけた時点で止め、本文を読みすぎないため）。
+// サイズ上限: ヘッダー 64KiB、本文 16MiB（巨大な入力によるメモリ枯渇を防ぐ）。
+// 見るヘッダー: Origin（有無のみ）、Content-Length、Connection、Authorization（Bearer トークン照合）。
+// Authorization が無ければ authorized = false のまま（認証必須）。
 async fn read_http_request(
     stream: &mut TcpStream,
     token: &str,
@@ -379,6 +424,8 @@ fn configured_auth_token() -> Result<String, String> {
     configured_auth_token_from(std::env::var_os(MCP_HTTP_TOKEN_ENV))
 }
 
+// 【補足】トークンの検証。未設定・UTF-8 でない・32 文字未満・4096 文字超・空白や制御文字を含む場合は
+// エラーにする（"fail closed" = 設定が不正なら安全側に倒してエンドポイントを起動しない）。
 fn configured_auth_token_from(value: Option<std::ffi::OsString>) -> Result<String, String> {
     let token = value
         .ok_or_else(|| {
@@ -401,6 +448,9 @@ fn configured_auth_token_from(value: Option<std::ffi::OsString>) -> Result<Strin
     Ok(token)
 }
 
+// 【補足】定数時間比較（constant-time comparison）。通常の `==` は最初に違う文字で比較を打ち切るため、
+// 応答時間の差からトークンを 1 文字ずつ推測されるタイミング攻撃の恐れがある。全バイトの XOR を
+// OR で積み上げ、長さの違いも difference に含めることで、比較時間が内容に依存しないようにしている。
 fn constant_time_equal(left: &str, right: &str) -> bool {
     let left = left.as_bytes();
     let right = right.as_bytes();
@@ -415,6 +465,7 @@ fn constant_time_equal(left: &str, right: &str) -> bool {
     difference == 0
 }
 
+// 【補足】HTTP 応答を書き出す。ステータス行・Content-Type・Content-Length・Connection ヘッダーの後に本文。
 async fn write_http(
     stream: &mut TcpStream,
     status: u16,
@@ -447,6 +498,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // 【補足】テスト用ヘルパー: 一時ポート（0 指定で OS が空きポートを割り当てる）で 1 接続だけ受け付けるサーバーを
+    // 起動し、生の HTTP バイト列を送って応答全体を文字列で返す。実際の TCP 通信で serve_conn を検証するため。
     async fn serve_raw_request(sdk: Arc<crate::sdk_adapter::SdkAdapter>, request: &[u8]) -> String {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -469,6 +522,8 @@ mod tests {
         String::from_utf8(response).unwrap()
     }
 
+    // 【補足】Origin ヘッダー（大文字小文字混在・値が空でも）があれば 403、無ければ通常処理（不正 JSON でも
+    // JSON-RPC の parse error として 200）になることを確認する。ブラウザー経由の攻撃を防ぐ仕組みの検証。
     #[tokio::test]
     async fn origin_header_is_forbidden_but_originless_request_is_unchanged() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
@@ -491,6 +546,8 @@ mod tests {
         sdk.shutdown().await.expect("SDK shutdown");
     }
 
+    // 【補足】以下 3 つは apply_session_identity のテスト。明示 session はそのまま `_session_id` に写され、
+    // session なし・"default" の場合は接続のトランスポートセッション ID が使われることを確認する。
     #[test]
     fn apply_session_identity_mirrors_session_to_session_id() {
         let mut req: Request = serde_json::from_value(json!({
@@ -532,6 +589,7 @@ mod tests {
         assert_eq!(args["arguments"]["_transport_session_id"], "http-default");
     }
 
+    // 【補足】テレメトリ計測は tools/call（未知のツールでも）にだけ行い、initialize には行わないことを確認する。
     #[test]
     fn http_observes_tool_calls_but_not_initialize_requests() {
         let tool_call: Request = serde_json::from_value(json!({
@@ -548,6 +606,7 @@ mod tests {
         assert!(http_tool_observation_timer(&initialize, |_| false).is_none());
     }
 
+    // 【補足】ポート設定の解釈: 未設定は無効（None）、正の整数は有効、0 や数値以外はエラー。
     #[test]
     fn configured_port_parses_env() {
         assert_eq!(configured_port_from(None).unwrap(), None);
@@ -559,6 +618,7 @@ mod tests {
         assert!(configured_port_from(Some("not-a-port".into())).is_err());
     }
 
+    // 【補足】定数時間比較が、完全一致のみ true、1 文字違い・後ろに余分な文字がある場合は false になることを確認する。
     #[test]
     fn bearer_comparison_requires_the_exact_value() {
         assert!(constant_time_equal(
@@ -575,6 +635,7 @@ mod tests {
         ));
     }
 
+    // 【補足】トークン未設定・短すぎ・空白入りはエラー（安全側に倒す）、正しい形式は受理されることを確認する。
     #[test]
     fn configured_auth_token_fails_closed() {
         assert!(configured_auth_token_from(None).is_err());
@@ -588,6 +649,8 @@ mod tests {
         );
     }
 
+    // 【補足】HTTP 経由の tools/list 応答が、SdkAdapter が持つツール一覧と同一であることを確認する
+    // （トランスポートによってツール一覧が食い違わないことの保証）。
     #[tokio::test]
     async fn http_tools_list_is_the_sdk_inventory() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
@@ -607,6 +670,7 @@ mod tests {
         sdk.shutdown().await.expect("SDK shutdown");
     }
 
+    // 【補足】誤ったトークンでは JSON-RPC 処理に入る前に 401 が返ることを確認する。
     #[tokio::test]
     async fn invalid_bearer_receives_401_before_json_rpc_dispatch() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;

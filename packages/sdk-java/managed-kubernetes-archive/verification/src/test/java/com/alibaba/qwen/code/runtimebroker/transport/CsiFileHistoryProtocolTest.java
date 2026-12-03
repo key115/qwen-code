@@ -11,7 +11,16 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: CsiFileHistoryProtocol（contracts/.../transport/CsiFileHistoryProtocol.java）の単体テスト。
+// CSI ファイル退役でワーカーが返す「ファイル履歴の観測結果（observation）」の検証規則を、TypeScript 側と共有する
+// フィクスチャ packages/cli/src/serve/contracts/managed-csi-file-history-v1.fixtures.json で確認する言語間契約テスト。
 class CsiFileHistoryProtocolTest {
+    // 【補足】検証内容:
+    // - valid の各観測（空の履歴や、前のファイル内容＝preimage を継承するケース）は observation() と response() の両方で受理。
+    // - invalid の各観測（他人の証拠が混ざる等）は拒否。失敗時にはフィクスチャの name をメッセージに出して原因ケースを特定しやすくしている。
+    // - operation() は、必須の preparationRef（準備済みファイル履歴への参照）を欠く prepare と、
+    //   許可外のキー paths を持つ bind を拒否する（操作のキー集合は閉じている）。
+    //   呼び出し側が対象パスを指定できると、記録にないファイルを履歴に紛れ込ませられるため【推測】。
     @Test
     void sharesEmptyAndInheritedPreimagePinsAndRejectsCrossedEvidence() throws Exception {
         var json = new ObjectMapper();

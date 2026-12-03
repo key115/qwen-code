@@ -41,6 +41,22 @@
 //! 注意。このテストは対象ウィンドウの中心で実際に左クリックまたはタップする。
 //! 中心をクリックしても影響のないウィンドウを選ぶか、明示的に PID を指定する。
 
+// 【補足】このファイルの役割:
+// 背面（バックグラウンド）のウィンドウへ入力を送ったとき、そのウィンドウが一瞬前面に出てしまう
+// 「フラッシュ」現象を数値で測る実験用プログラム（parity チェックではなく調査用）。
+// 上の英語ドキュメントのうち日本語訳で省かれている部分の要点:
+// - 測り方（`uia/fg_bypass.rs` で言及される flash-repro と同じ手法）: 利用者が前面に置いているウィンドウを
+//   baseline として記録し、別スレッドで入力を実行している間、重なり順（z-order）を高頻度で調べる。
+//   target が baseline より上に来た、または baseline が前面でなくなったサンプルを「z-drop」と数える。0 件ならフラッシュなし。
+// - 比較する 2 方式（同じ背面ウィンドウに対して実行）:
+//   control: 一瞬 SetForegroundWindow で前面を切り替えてから SendInput でクリックする既存方式
+//            （input/mouse.rs の send_click_synthesized と同じ考え方で、フラッシュが起きる）。
+//   inject : Track A。タッチ入力の注入（InitializeTouchInjection + InjectTouchInput）。リバースエンジニアリングで、
+//            前面ウィンドウを条件にしていない（プロセス単位の注入許可だけを見る）ことが分かっている方式。
+// - 使い方: 対話デスクトップで、Chrome などを背面に開き、別のウィンドウを前面にした状態で
+//   cargo run -p platform-windows --example zdrop_probe -- [mode] [pid]
+//   mode は both（既定）/ control / inject / list。
+// 主な関数: run()（全体の流れ）→ run_trial()（監視スレッドと入力の同時実行）→ poll()（重なり順の採取）。
 #[cfg(target_os = "windows")]
 fn main() {
     probe::run();
@@ -83,6 +99,8 @@ mod probe {
     ///
     /// トップレベルウィンドウの重なり順を最前面からたどり、
     /// `a` が `b` より上なら真を返す。どちらかが見つからなければ None。
+    // 【補足】GetTopWindow で最前面のトップレベルウィンドウを取り、GW_HWNDNEXT で 1 つ下へ順にたどる。
+    // 先に見つかった方が上にある。`?` は Err/None なら即座に None を返す早期リターン。
     unsafe fn is_above(a: HWND, b: HWND) -> Option<bool> {
         let mut h = GetTopWindow(None).ok()?;
         loop {
@@ -99,6 +117,8 @@ mod probe {
         }
     }
 
+    // 【補足】poll の集計結果。samples は採取回数、target_above は target が baseline より上だった回数、
+    // fg_not_baseline は前面ウィンドウが baseline 以外だった回数。
     struct PollResult {
         samples: u64,
         target_above: u64,
@@ -109,6 +129,8 @@ mod probe {
     ///
     /// `dur` の間、重なり順を調べ、`target` が `baseline` の上に一時的に出た回数を数える。
     fn poll(baseline: usize, target: usize, dur: Duration) -> PollResult {
+        // 【補足】HWND は生ポインターを含み、そのままではスレッド間で受け渡せない（Send を満たさない）ため、
+        // 呼び出し側では usize（整数）で渡し、ここで HWND に戻している。約 4 ms 間隔で期限まで採取を続ける。
         let baseline = HWND(baseline as *mut _);
         let target = HWND(target as *mut _);
         let deadline = Instant::now() + dur;
@@ -136,6 +158,12 @@ mod probe {
     // ── 入力を実行する部分 ──
 
     /// Control: the existing flash path — SetForegroundWindow swap + SendInput.
+    ///
+    /// 対照群（control）: 既存のフラッシュが起きる方式。SetForegroundWindow で前面を切り替えて SendInput を送る。
+    ///
+    /// 【補足】手順: 1. 現在の前面ウィンドウとカーソル位置を保存 → 2. target を前面にして 8 ms 待つ
+    /// → 3. カーソルを (x, y) へ移して左ボタンの押下・解放を SendInput で送る → 4. 40 ms 後にカーソルと前面を元に戻す。
+    /// SendInput は実際のマウス操作と同じ扱いになるため、前面のウィンドウにしか届かない。だから前面切り替えが必要になる。
     fn actuate_sendinput_swap(target: usize, x: i32, y: i32) {
         let target = HWND(target as *mut _);
         unsafe {
@@ -175,9 +203,17 @@ mod probe {
 
     /// Track A: coordinate-routed touch injection. No SetForegroundWindow.
     /// `hwndTarget` is left NULL so the system hit-tests by screen coordinate.
+    ///
+    /// Track A: 座標で宛先が決まるタッチ入力の注入。SetForegroundWindow は使わない。
+    /// `hwndTarget` を NULL のままにして、システムに画面座標から宛先ウィンドウを判定（ヒットテスト）させる。
+    ///
+    /// 【補足】POINTER_TOUCH_INFO を作るクロージャー mk を用意し、「押下（DOWN | INRANGE | INCONTACT）」を注入、
+    /// 30 ms 待って「離す（UP）」を注入する。rcContact は指の接触範囲（ここでは 4×4 px）、pressure は押す強さ。
+    /// 失敗時は Result の Err にメッセージを入れて返す（Java の例外の代わりに戻り値でエラーを伝える Rust の流儀）。
     fn actuate_touch_inject(x: i32, y: i32) -> Result<(), String> {
         unsafe {
             // Per-process injection enable (idempotent; ignore "already init").
+            // プロセス単位でタッチ注入を有効にする（何度呼んでも同じ結果。「初期化済み」エラーは無視する）。
             let _ = InitializeTouchInjection(1, TOUCH_FEEDBACK_DEFAULT);
             let mk = |flags| POINTER_TOUCH_INFO {
                 pointerInfo: POINTER_INFO {
@@ -218,6 +254,9 @@ mod probe {
     // ---- window discovery ----------------------------------------------------
     // ── ウィンドウの検出 ──
 
+    // 【補足】EnumWindows から 1 ウィンドウごとに呼ばれるコールバック。`extern "system"` は Win32 の呼び出し規約に合わせる指定。
+    // lparam には呼び出し側の Vec<HWND> のアドレスが入っているので、ポインターに戻して表示中のウィンドウだけを追加する。
+    // TRUE を返すと列挙を続ける。
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let v = &mut *(lparam.0 as *mut Vec<HWND>);
         if IsWindowVisible(hwnd).as_bool() {
@@ -226,6 +265,8 @@ mod probe {
         TRUE
     }
 
+    // 【補足】クラス名・タイトル・所有プロセス ID・中心座標を取る小さなヘルパー群。Win32 は UTF-16 のバッファーに書き込み、
+    // 書いた文字数を返すので、その長さで切り出して String に変換する。
     fn class_of(h: HWND) -> String {
         let mut buf = [0u16; 128];
         let n = unsafe { GetClassNameW(h, &mut buf) };
@@ -251,6 +292,9 @@ mod probe {
         Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
     }
 
+    // 【補足】1 回の試行。監視（poll）を別スレッドで 1.2 秒走らせ、120 ms 後（監視が「baseline が最前面」を確認できた頃）に
+    // actuate（入力処理）を実行して、join で監視スレッドの結果を受け取り割合（%）を表示する。
+    // `impl FnOnce()` は「1 回だけ呼べるクロージャー」を受け取る引数（Java の Runnable に近い）。x, y は使われていない。
     fn run_trial(name: &str, baseline: HWND, target: HWND, x: i32, y: i32, actuate: impl FnOnce()) {
         let b = baseline.0 as usize;
         let t = target.0 as usize;
@@ -273,6 +317,12 @@ mod probe {
         );
     }
 
+    // 【補足】全体の流れ:
+    // 1. DPI 対応（Per-Monitor V2）にして、座標が実際の画素と一致するようにする。
+    // 2. 引数から mode と（任意の）pid を読む。表示中のウィンドウを列挙し、現在の前面を baseline とする。
+    // 3. 前面以外・タイトルあり・シェル（デスクトップやタスクバー）以外を候補にする。list モードなら一覧表示で終了。
+    // 4. pid 指定があればそのウィンドウ、なければブラウザー等を優先して target を選び、その中心をクリック位置にする。
+    // 5. 2 秒待ってから control / inject の試行を行い、結果の読み方を表示する。
     pub fn run() {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

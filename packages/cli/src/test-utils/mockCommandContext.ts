@@ -10,7 +10,16 @@ import type { LoadedSettings } from '../config/settings.js';
 import type { SessionStatsState } from '../ui/contexts/SessionContext.js';
 import { ToolCallDecision } from '../ui/contexts/SessionContext.js';
 
+// 【補足】このファイルの役割: スラッシュコマンド（/clear、/stats など）のテストで使う、
+// CommandContext（コマンド実行時に渡される services・ui・session 等の文脈。定義は
+// ../ui/commands/types.ts）のモックを作るファクトリ。全メソッドが vi.fn() で用意され、
+// テストは必要な部分だけ上書き（override）して渡せる。
+// 主な利用元: packages/cli/src/ui/commands/*.test.ts の多数のコマンドテスト。
+
 // A utility type to make all properties of an object, and its nested objects, partial.
+// オブジェクトのすべてのプロパティを、ネストしたオブジェクトも含めて省略可能（partial）にするユーティリティ型。
+// 【補足】条件型（T extends object ? … : T）とマップ型（[P in keyof T]?:）を組み合わせ、再帰的に
+// 全階層を「?」付きにする。TypeScript 標準の Partial<T> は 1 階層目だけなので、深い上書き用に自作している。
 type DeepPartial<T> = T extends object
   ? {
       [P in keyof T]?: DeepPartial<T[P]>;
@@ -23,6 +32,14 @@ type DeepPartial<T> = T extends object
  *
  * @param overrides - A deep partial object to override any default mock values.
  * @returns A complete, mocked CommandContext object.
+ *
+ * 日本語
+ * テスト用に、型の揃った深い（ネストまで完全な）CommandContext のモックを作る。
+ * すべての関数はあらかじめ `vi.fn()` でモック化されている。
+ * overrides: デフォルトのモック値を上書きするための、深く部分的（deep partial）なオブジェクト。
+ * 戻り値: 完全にモック化された CommandContext オブジェクト。
+ * 【補足】使用例: `createMockCommandContext({ services: { config: mockConfig } })` とすると
+ * services.config だけ差し替わり、services.logger などは既定のモックのまま残る。
  */
 export const createMockCommandContext = (
   overrides: DeepPartial<CommandContext> = {},
@@ -47,7 +64,7 @@ export const createMockCommandContext = (
         saveCheckpoint: vi.fn(),
         loadCheckpoint: vi.fn().mockResolvedValue([]),
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any, // Cast because Logger is a class.
+      } as any, // Cast because Logger is a class. （Logger はクラスなので、プレーンオブジェクトを any にキャストしている）
     },
     ui: {
       history: [],
@@ -106,6 +123,8 @@ export const createMockCommandContext = (
     },
   };
 
+  // 【補足】デフォルト値（target）に上書き値（source）を再帰的にマージした新しいオブジェクトを返す。
+  // プレーンオブジェクト同士なら中へ潜ってマージし、それ以外（配列・Date・Map・関数など）は丸ごと置き換える。
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const merge = (target: any, source: any): any => {
     const output = { ...target };
@@ -117,12 +136,15 @@ export const createMockCommandContext = (
 
         if (
           // We only want to recursivlty merge plain objects
+          // 再帰的にマージするのはプレーンオブジェクトだけにしたい
+          // 【補足】toString が '[object Object]' になるのは {} リテラル等のプレーンオブジェクト。
           Object.prototype.toString.call(sourceValue) === '[object Object]' &&
           Object.prototype.toString.call(targetValue) === '[object Object]'
         ) {
           output[key] = merge(targetValue, sourceValue);
         } else {
           // If not, we do a direct assignment. This preserves Date objects and others.
+          // そうでなければそのまま代入する。これにより Date オブジェクトなどが壊れずに保たれる。
           output[key] = sourceValue;
         }
       }

@@ -17,9 +17,17 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ManagedActivityDiagnosticProjection.reduce()（セッションのイベントを受けて、
+// ツール呼び出しの診断情報＝実行結果・キャプチャ状態・配信状態・集計カウンタを組み立てる「射影（projection）」）が、
+// tool.receipt イベント（ツール実行結果の受領）をどう取り込むかを検証する単体テスト。
+// 結果本体（tool outcome）は小さければ DB 行にインライン（bytes あり）、大きければ外部リソース（bytes=null）として保存される。
+// 外部の場合は中身を読めないので、既知の事実を壊さず「網羅できていない理由（coverageReasons）」を記録するのが正しい挙動。
+// 状態の保存先は DB ではなく、テスト用のメモリ実装 ReceiptState（State インターフェースを実装）で代用している。
 class ManagedActivityDiagnosticProjectionTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    // 【補足】外部保存（bytes=null）の結果を同じ受領イベントで 2 回 reduce しても、既存のツール記録とカウンタは変わらず
+    // （冪等）、coverageReasons に receipt_outcome_not_inline が 1 つだけ記録され、最後の証跡シーケンスが 3 になることを確認する。
     @Test
     void externalPublicationOutcomePreservesKnownFactsAndRecordsPartialCoverage() {
         ObjectNode outcome = JSON.createObjectNode().put("schemaVersion", 1).put("decision", "blocked").putNull("manifestRef");
@@ -49,6 +57,8 @@ class ManagedActivityDiagnosticProjectionTest {
         assertThat(state.summary.path("lastEvidenceSequence").asText()).isEqualTo("3");
     }
 
+    // 【補足】インライン（bytes あり）の結果なら中身を読んで execution=success / capture=complete に更新し、
+    // 集計も error→success に付け替える。ただし配信状態 partial は失わない（結果内の pending で上書きしない）ことを確認する。
     @Test
     void inlineOutcomeStillEnrichesExecutionWithoutLosingPartialDelivery() {
         ObjectNode outcome = JSON.createObjectNode();
@@ -71,6 +81,8 @@ class ManagedActivityDiagnosticProjectionTest {
         assertThat(state.summary.path("coverageReasons")).isEmpty();
     }
 
+    // 【補足】小さい（100 バイト = インラインで保存されるはずの）サイズなのに bytes が無いのはデータ破損なので、
+    // 「外部保存」と見なして見逃さず、整合性エラー（RuntimeBrokerException）にすることを確認する。
     @Test
     void missingInlineBytesRemainAnIntegrityError() {
         StoredResource missing = new StoredResource("outcome", "managed-tool-outcome", 1,
@@ -79,6 +91,8 @@ class ManagedActivityDiagnosticProjectionTest {
                 id -> missing, new ReceiptState())).isInstanceOf(RuntimeBrokerException.class);
     }
 
+    // 【補足】外部保存でも、イベントの参照（toolOutcomeRef）のダイジェストが保存済みリソースと一致しなければ拒否する。
+    // 中身を読めない分、参照の一致確認で「コミット済みの正しい結果」を指していることを保証する。
     @Test
     void externalOutcomeStillRequiresTheCommittedReference() {
         StoredResource external = new StoredResource("outcome", "managed-tool-outcome", 1,
@@ -97,6 +111,9 @@ class ManagedActivityDiagnosticProjectionTest {
         return event;
     }
 
+    // 【補足】State のメモリ実装。domain（STATS / TOOLS / LINKS）ごとに id → JSON を保持する。
+    // コンストラクタで「Shell ツールが 1 回要求され、実行 error・キャプチャ unavailable・配信 partial」という
+    // 既知の事実と、その集計（summary）・実行 ID への証跡リンクを事前に登録しておく。
     private static final class ReceiptState implements ManagedActivityDiagnosticProjection.State {
         private final Map<String, Map<String, JsonNode>> records = new HashMap<>();
         private final ObjectNode summary;

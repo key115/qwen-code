@@ -31,6 +31,16 @@ import type { CompatibleTranscriptView } from './compatibility.js';
 import type { ResolvedTranscriptChain } from './graph-resolver.js';
 import type { TranscriptIndex } from './index.js';
 
+// 【補足】このファイルの役割: 解決済みの会話チェーン（トランスクリプト上の生レコード）を、
+// セッション再開時に使う「実行時の状態」へ変換（射影: projection）する。
+// - messages: LLM への送信や画面表示に使う Message 配列（transcriptToMessage で変換）
+// - fileHistorySnapshots: ファイル編集の巻き戻し（ロールバック）用スナップショット
+// - contentReplacements: 大きなツール出力などを要約スタブに置き換えた記録
+// 射影時に、壊れた添付の除去、重複したエラー表示の除去、結果の無いツール呼び出しの除去も行う。
+// 主な呼び出し元: repository.ts（projectTranscriptSession）、historical-lineage.ts（projectTranscriptMessages）。
+
+// 【補足】射影結果。chain は生レコード（壊れた添付を除去済み）、messages は実行時メッセージ。
+// contentReplacements は sessionId → 置換情報の配列。
 export interface ProjectedTranscriptSession {
   readonly resolved: ResolvedTranscriptChain;
   readonly index: TranscriptIndex;
@@ -45,9 +55,10 @@ export interface ProjectedTranscriptSession {
   >;
 }
 
+// 【補足】'runtime' = 最後の圧縮境界以降だけ（LLM に送る用）、'historical' = 全体から圧縮内部メッセージを除いたもの（表示・fork 用）。
 export type TranscriptProjectionView = 'runtime' | 'historical';
 
-/** Converts an immutable index and resolved chain into runtime resume state. */
+/** Converts an immutable index and resolved chain into runtime resume state. （不変のインデックスと解決済みチェーンを、実行時のレジューム状態に変換する。） */
 export function projectTranscriptSession(
   index: TranscriptIndex,
   compatible: CompatibleTranscriptView,
@@ -67,7 +78,7 @@ export function projectTranscriptSession(
   };
 }
 
-/** Projects a complete lineage into runtime or visible historical messages. */
+/** Projects a complete lineage into runtime or visible historical messages. （完全な系列を、実行時メッセージまたは表示用の過去メッセージに射影する。） */
 export function projectTranscriptMessages(
   chain: readonly TranscriptMessage[],
   projection: TranscriptProjectionView,
@@ -78,6 +89,8 @@ export function projectTranscriptMessages(
   );
 }
 
+// 【補足】射影の本体。runtime なら最後の圧縮境界以降に絞り、各メッセージを検証・正規化してから
+// Message に変換する。historical なら圧縮要約と境界を除く。最後に結果の無いツール呼び出しを取り除く。
 function projectNormalizedTranscriptMessages(
   chain: readonly TranscriptMessage[],
   projection: TranscriptProjectionView,
@@ -94,6 +107,8 @@ function projectNormalizedTranscriptMessages(
   return filterUnresolvedToolUses(projected);
 }
 
+// 【補足】最後の圧縮境界（compact_boundary）から後ろだけを返す。境界の後には要約メッセージが続くため、
+// それ以前の生の会話は LLM に送らなくてよい（コンテキストウィンドウの節約）。
 function selectLatestRuntimeChain(
   chain: readonly TranscriptMessage[],
 ): readonly TranscriptMessage[] {
@@ -104,6 +119,7 @@ function selectLatestRuntimeChain(
   return boundaryIndex >= 0 ? chain.slice(boundaryIndex) : chain;
 }
 
+// 【補足】圧縮処理の内部メッセージ（要約・境界）か。履歴表示ではユーザーに見せない。
 function isCompactInternalMessage(message: Message): boolean {
   return (
     message.isCompactSummary === true ||
@@ -115,6 +131,13 @@ function isCompactInternalMessage(message: Message): boolean {
  * Drops malformed attachment payloads after graph resolution so a bad node
  * cannot truncate its valid ancestors. Descendants are reparented around each
  * removed node, preserving a continuous chain for resume and fork.
+ *
+ * 日本語
+ * グラフ解決の後で、壊れた添付（attachment）のペイロードを取り除く。こうすることで、不正なノード 1 つが
+ * その有効な祖先まで切り捨ててしまうことを防ぐ。取り除いたノードの子孫は、そのノードを飛ばして親に
+ * つなぎ直す（reparent）ので、resume や fork で使うチェーンは連続したまま保たれる。
+ *
+ * 【補足】例: A → X（壊れた添付）→ B なら、結果は A → B（B の parentUuid を A に書き換えた新オブジェクト）。
  */
 export function dropMalformedAttachments(
   chain: readonly TranscriptMessage[],
@@ -124,6 +147,8 @@ export function dropMalformedAttachments(
 
   // Values stored in droppedParents are already resolved to a retained uuid
   // (or null), so a single lookup is enough — no ancestor walk needed.
+  // droppedParents に格納される値は、既に「残っている UUID（または null）」に解決済み。
+  // そのため 1 回引くだけで十分で、祖先を遡る必要はない。
   const nearestRetainedParent = (uuid: string | null): string | null =>
     uuid !== null && droppedParents.has(uuid)
       ? (droppedParents.get(uuid) ?? null)
@@ -170,6 +195,8 @@ export function dropMalformedAttachments(
   return result;
 }
 
+// 【補足】生レコードを Message に変換する。古い形式で二重に保存された API エラー表示
+// （assistant の合成エラー + それを表示用に変換した system/error）は、system 側を捨てて 1 つにする。
 function projectRuntimeMessages(
   chain: readonly TranscriptMessage[],
 ): Message[] {
@@ -190,6 +217,9 @@ function projectRuntimeMessages(
         // Older local TUI transcripts persisted both the technical synthetic
         // assistant error and a derived system/error display record. Keep the
         // structured synthetic record as the single canonical resume item.
+        // 古いローカル TUI のトランスクリプトは、技術的な合成 assistant エラーと、そこから派生した
+        // system/error 表示レコードの両方を保存していた。構造化された合成レコードを、
+        // レジューム時の唯一の正規の項目として残す。
         return [];
       }
     }
@@ -197,6 +227,8 @@ function projectRuntimeMessages(
   });
 }
 
+// 【補足】system/error の本文が、親 assistant エラーから生成される表示文言（コード付き/なし）と一致するか。
+// 一致したときだけ重複とみなす（無関係なエラー表示を誤って消さないため）。
 function isMatchingLegacyApiErrorDisplay(
   systemContent: string,
   parent: Extract<TranscriptMessage, { type: 'assistant' }>,
@@ -218,6 +250,10 @@ function isMatchingLegacyApiErrorDisplay(
   );
 }
 
+// 【補足】対応する tool_result が存在しない tool_use ブロックを assistant メッセージから取り除く。
+// 中断などで結果が保存されなかったツール呼び出しが残ると、多くの LLM API は
+// 「tool_use には tool_result が続かなければならない」としてリクエストを拒否するため。
+// ブロックが全て消えた assistant メッセージ自体も除外する。
 export function filterUnresolvedToolUses(
   messages: readonly Message[],
 ): readonly Message[] {
@@ -266,6 +302,9 @@ export function filterUnresolvedToolUses(
   });
 }
 
+// 【補足】チェーン上のメッセージに対応するファイル履歴スナップショット（編集前のファイルのバックアップ情報）を、
+// チェーン順に集める。isSnapshotUpdate のエントリは同じメッセージの既存スナップショットを上書きする。
+// 巻き戻し時に、どのファイルをどの状態に戻すかの判断に使われる。
 export function buildFileHistorySnapshotChain(
   index: TranscriptIndex,
   chain: readonly TranscriptMessage[],
@@ -275,6 +314,9 @@ export function buildFileHistorySnapshotChain(
   );
   const snapshots: FileHistorySnapshot[] = [];
   // 有过 Worktree 的会话不能在退出或缺失回退后重新接受来源不明的历史快照。
+  // Worktree を使ったことのあるセッションでは、worktree から抜けた後や worktree が失われてフォールバックした後に、
+  // 出所の分からない（cwd を持たない）古いスナップショットを再び受け入れてはならない。
+  // 【補足】cwd の無い旧スナップショットは、どのディレクトリ基準のパスか判別できず、誤ったファイルを書き戻す恐れがある。
   const discardLegacySnapshots =
     index.snapshots.length > 0 &&
     index.entriesInFileOrder.some(
@@ -307,6 +349,8 @@ export function buildFileHistorySnapshotChain(
   return snapshots;
 }
 
+// 【補足】コンテンツ置換記録（大きなブロックをスタブに置き換えた記録）のうち、チェーン上に残っている
+// メッセージを対象とするものだけを sessionId ごとに集める。形の壊れた項目は数えて警告ログに出し、スキップする。
 export function projectContentReplacements(
   index: TranscriptIndex,
   chain: readonly TranscriptMessage[],
@@ -323,6 +367,8 @@ export function projectContentReplacements(
     const replacements = replacementsBySession.get(entry.sessionId) ?? [];
     let skipped = 0;
     // 替换子项可能很多，逐项追加避免参数展开先触发调用栈上限。
+    // 置換項目は非常に多くなりうるため、1 件ずつ追加する。push(...array) のようなスプレッド引数展開だと、
+    // 引数の数が多すぎてコールスタックの上限に先に達する恐れがある。
     for (const replacement of entry.replacements) {
       if (!hasReplacementTarget(replacement)) {
         skipped++;
@@ -351,6 +397,9 @@ function normalizeSnapshot(
 ): FileHistorySnapshot | undefined {
   // A broken optional rollback snapshot must not prevent conversation recovery.
   // Drop the whole snapshot rather than inventing an empty, apparently valid one.
+  // 任意機能であるロールバック用スナップショットが壊れていても、会話の復元を妨げてはならない。
+  // 空の、一見有効なスナップショットをでっち上げるのではなく、スナップショット全体を捨てる。
+  // 【補足】正常なら、JSON では文字列だった timestamp/backupTime を Date に戻し、cwd を絶対パスに正規化して返す。
   if (
     !isRecord(snapshot.trackedFileBackups) ||
     Object.values(snapshot.trackedFileBackups).some(

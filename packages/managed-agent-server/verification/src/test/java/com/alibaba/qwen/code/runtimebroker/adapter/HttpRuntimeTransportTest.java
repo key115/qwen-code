@@ -75,10 +75,27 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: HttpRuntimeTransport（runtime-http モジュール。Broker から Runtime（ワーカー）への
+// HTTP 通信をすべて担うクラス）の総合的な単体テスト。JDK 内蔵の com.sun.net.httpserver.HttpServer で
+// 127.0.0.1 上にスタブ Runtime を立て、送信内容（パス・ヘッダー・JSON 本文）と、応答の検証・分類を確認する。
+// 対象となる通信の種類:
+// - attestation（attest）: Runtime が「正しいリース・Seed・スコープで起動した本物か」を証明させる要求
+// - ツール実行 v2 / v3（execute / status / cancel / acknowledge）、MCP・Hook の中継、コンテキスト設定（install）
+// - 外部ワークスペースのドレイン停止（stopExternalWorkspaceDrained）
+// 共通の検証観点:
+// - 応答は Cache-Control: no-store かつ application/json の JSON で、閉じたスキーマ（未知キー禁止）に合うこと
+// - サイズ上限・タイムアウト超過時は接続を閉じ、失敗を「再試行可能（retryable）/ 不可」に正しく分類すること
+// - リダイレクトを決して追わない（Bearer トークン等の秘密を別ホストへ漏らさないため）
+// - TypeScript 側と共有する契約フィクスチャ（managed-runtime-attestation-v2 / managed-runtime-tool-v2 の
+//   *.fixtures.json）どおりの要求・応答になること（言語間の契約を同じデータで検証する）
 class HttpRuntimeTransportTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    private HttpServer server;
+    private HttpServer server;    // 【補足】以下のフィールドはスタブサーバー（別スレッドで動く）とテスト本体の間で値をやり取りするためのもの。
+    // reply: 次に返す応答、captured*: 最後に受けたリクエストの本文・ヘッダー・パス、
+    // requested: 最初のリクエストが届いたことを待つラッチ、requestCount: 受信数、
+    // droppedResponses: 最初の N 件は応答せず接続を切る（EOF を発生させてリトライ挙動を試す）ための設定。
+
     private HttpRuntimeTransport transport;
     private JsonNode suite;
     private JsonNode toolSuite;
@@ -96,6 +113,8 @@ class HttpRuntimeTransportTest {
     private final AtomicInteger requestCount = new AtomicInteger();
     private final AtomicInteger droppedResponses = new AtomicInteger();
 
+    // 【補足】各テスト前に共有契約フィクスチャ（attestation v2 / tool v2）を読み込み、空きポートでスタブサーバーを起動する。
+    // デフォルトのハンドラーは全パスで受信内容を記録し、reply に設定した応答（状態コード・本文・ヘッダー）を返す。
     @BeforeEach
     void setUp() throws IOException {
         suite = JSON.readTree(ManagedRuntimeAttestationConformanceTest
@@ -138,11 +157,14 @@ class HttpRuntimeTransportTest {
         server.stop(0);
     }
 
+    // 【補足】外部ワークスペース（external-workspace）型の配置要求を作る。ドレイン停止系テストで使う。
     private static RuntimeProvisionRequest externalRequest() {
         return new RuntimeProvisionRequest(new RuntimeScope("tenant-a", "workspace-a", "1", "/workspace/storage",
                 WorkspaceExecutionProfile.CAPABILITY_DIGEST, "session"), "session-a", "external-workspace", "workspace-a");
     }
 
+    // 【補足】attest パスに、指定の request / seed から計算した「正しい」attestation 応答を返すハンドラーを登録する。
+    // ドレイン停止は必ず attestation（相手の本人確認）を先に行うため、その前提を満たすための準備。
     private void externalAttestation(RuntimeProvisionRequest request, RuntimeProvisionSeed seed) {
         server.createContext(ManagedContextProtocol.ATTEST_PATH, exchange -> {
             captured.set(exchange.getRequestBody().readAllBytes());
@@ -156,12 +178,17 @@ class HttpRuntimeTransportTest {
         });
     }
 
+    // 【補足】外部ワークスペースのドレイン停止に成功した（state=drained）ときの正しい応答 JSON。
+    // proof は外部公開物（external-publication）の証明（リソース ID・サイズ・ダイジェスト）。
     private static String externalDrained() {
         return "{\"protocolVersion\":2,\"state\":\"drained\",\"proof\":{"
                 + "\"resourceId\":\"f120dc54-3d91-4dbb-84e3-3ca1127a883c\",\"kind\":\"external-publication\","
                 + "\"schemaVersion\":1,\"byteLength\":231,\"digest\":\"" + "a".repeat(64) + "\"},\"receipts\":[]}";
     }
 
+    // 【補足】正常系: attestation の後に停止要求（EXTERNAL_STOP_PATH）を送り、本文は {protocolVersion:2, channel:"all"}、
+    // ヘッダーには Bearer トークン・リース ID・エポック・ストレージのリビジョン・起動時の incarnation（起動世代）が付くこと。
+    // 応答側に incarnation が無くても受け付ける。
     @Test
     void externalDrainAttestsThenPostsFixedBootHeadersWithoutRequiringAResponseIncarnation() throws Exception {
         var request = externalRequest();
@@ -181,6 +208,8 @@ class HttpRuntimeTransportTest {
         assertEquals(seed.getGatewayIncarnation(), capturedHeaders.get().getFirst("X-Qwen-Managed-Runtime-Incarnation"));
     }
 
+    // 【補足】応答の receipts（チャネルごとの公開受領記録）は正しい形なら受け付け、
+    // channelId がパス風（../private）、キー名が違う、receipt に余計なキーがある場合は 400（再試行不可）で拒否する。
     @Test
     void externalDrainAcceptsPublicationReceiptsButRejectsMalformedEntries() throws Exception {
         var request = externalRequest();
@@ -208,6 +237,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】ワーカーが unknown（状態不明）や undrained（まだドレインしていないチャネルがある）と答えた場合は、
+    // 「今はまだ無理」なので 503 managed_runtime_unavailable（再試行可）に分類する。
     @Test
     void externalDrainKeepsWorkerUncertaintyAndPendingChannelsRetryable() throws Exception {
         var request = externalRequest();
@@ -227,6 +258,12 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】ドレイン応答の厳密な検証を網羅的に確認する。拒否されるべき例:
+    // - 余計なキー、不正なチャネル名、空の receipt、receipts と channels の同居
+    // - 数値の表記ゆれ（1.0、1.00000000000000001）や範囲外の byteLength（0 や 64MiB+1）
+    // - 種類違いの proof、パス風 ID、大文字のダイジェスト、重複キー（JSON パーサーによって解釈が分かれ曖昧になるため）
+    // - 末尾に余計なデータ、64KiB の空白（応答サイズ上限超え）
+    // - HTTP レベルの不正: 409、text/plain、Cache-Control: public、不正な UTF-8
     @Test
     void externalDrainRejectsAmbiguousOrNonFileProofsAndUnboundedReplies() throws Exception {
         var request = externalRequest();
@@ -263,6 +300,10 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】秘密（Bearer トークン）を送る前の安全確認:
+    // 1. attestation が別の起動（other-boot）を名乗れば、停止要求は 1 件も送らない
+    // 2. リダイレクトを追う設定の HttpClient や、エンドポイントを書き換える resolver を渡されたら、
+    //    attestation すら送らず IllegalArgumentException（トークンが意図しない宛先へ流れるのを防ぐ）
     @Test
     void externalDrainRefusesWrongAttestationAndRedirectingClientsBeforeSendingSecrets() throws Exception {
         var request = externalRequest();
@@ -283,6 +324,8 @@ class HttpRuntimeTransportTest {
         assertNull(captured.get(), "redirect policy and endpoint must be checked before attestation");
     }
 
+    // 【補足】停止要求に 307 リダイレクトが返っても追わないこと。追ってしまうと Authorization ヘッダーが
+    // 攻撃者の用意した「資格情報の受け皿（credential sink）」サーバーへ送られる恐れがある。sinkHits=0 で確認。
     @Test
     void externalDrainNeverFollowsTheStopRedirectToACredentialSink() throws Exception {
         var request = externalRequest();
@@ -299,6 +342,7 @@ class HttpRuntimeTransportTest {
         server.createContext(HttpRuntimeTransport.EXTERNAL_STOP_PATH, exchange -> {
             exchange.getRequestBody().readAllBytes();
             exchange.getResponseHeaders().set("Location", "http://127.0.0.1:" + sink.getAddress().getPort() + "/");
+            // 【補足】↑ 停止要求への応答で、資格情報を盗もうとする sink サーバーへ 307 リダイレクトさせる。
             exchange.sendResponseHeaders(307, -1);
             exchange.close();
         });
@@ -311,6 +355,11 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】応答本文を少しずつ送り続ける「遅いサーバー」に対して、
+    // - attestation 中に呼び出し側が Future を cancel した場合
+    // - 停止要求中に要求タイムアウト（500ms）を超えた場合
+    // のどちらでも、返した Future だけでなく実際の HTTP ソケットが閉じられること（サーバー側の書き込みが IOException になる）
+    // を確認する。ソケットを閉じないと、放置された接続がリソースを食い続けるため。
     @Test
     void externalDrainDeadlineAndCancellationCloseTheActiveSocket() throws Exception {
         var request = externalRequest();
@@ -360,6 +409,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】MCP（Model Context Protocol）サーバーの回収要求（reclaimMcp）: 本文は protocolVersion と runtimeSessionId の
+    // 2 キーだけ。Runtime が 409 で拒否したら、その失敗をそのまま呼び出し元に伝える。
     @Test
     void mcpReclamationNamesOnlyTheRuntimeSessionAndSurfacesARefusal() throws Exception {
         var lease = toolLease(server.getAddress().getPort());
@@ -378,6 +429,9 @@ class HttpRuntimeTransportTest {
                 () -> transport.reclaimMcp(lease, session).toCompletableFuture().get(2, TimeUnit.SECONDS));
     }
 
+    // 【補足】MCP サーバー定義の一覧取得（mcpDefinitions）: attestation 済みリースで送り、本文はテナント・ワークスペース等 3 キー。
+    // 応答に command / args / env / url / headers（起動レシピ = 秘密を含み得る内部情報）が含まれていたら拒否する。
+    // serverRevision が整数でない・0・JavaScript の安全な整数範囲（2^53）を超える場合も managed_mcp_response_invalid。
     @Test
     void inventoryUsesTheAttestedLeaseAndRejectsPrivateRecipeFields() throws Exception {
         var request = ManagedContextProtocolTest.request();
@@ -410,6 +464,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】ツール v2 の ACK: 元の reference（4 キー）だけを送り、ツール入力（input）は再送しない。
+    // 別 Session の reference は送信前に拒否し、ACK に対して executing のような不正な状態が返れば失敗にする。
     @Test
     void acknowledgesOnlyTheOriginalV2ReferenceWithoutResendingInput() throws Exception {
         var lease = toolLease(server.getAddress().getPort());
@@ -433,6 +489,8 @@ class HttpRuntimeTransportTest {
                 () -> transport.acknowledgeV2(lease, session, reference).toCompletableFuture().get(2, TimeUnit.SECONDS));
     }
 
+    // 【補足】ツール v3 で未起動（not_started）と確定した実行の ACK。公開物がないので receipt の manifest は null。
+    // receipt はそのまま送られ、manifest を持つ（＝未起動と矛盾する）receipt は送信前に拒否する。
     @Test
     void acknowledgesADurableV3NoStartWithANullPublicationReceipt() throws Exception {
         Map<String, Object> result = new LinkedHashMap<>(Map.of("executionStatus", "not_started", "responseParts", List.of()));
@@ -453,9 +511,13 @@ class HttpRuntimeTransportTest {
                 () -> transport.acknowledgeV3(lease, toolSession(), toolReference(), conflicting));
     }
 
+    // 【補足】エンドポイント解決関数（endpointResolver: リースの URI を実際の送信先に読み替える仕組み）を使っても、
+    // 旧来の attestation（HttpRuntimeTransport.PATH）とコンテキスト用 attestation（ATTEST_PATH）の両方が
+    // 正しいパスに送られ、元のリースオブジェクトのエンドポイントは書き換えられないこと。
     @Test
     void resolvesBothAttestationProtocolsWithoutRewritingTheOriginalLease() throws Exception {
         URI forwarded = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+        // 【補足】どのリースを渡しても、実際の送信先はこのスタブサーバー（forwarded）に読み替えられる。
         var routed = new HttpRuntimeTransport(ignored -> forwarded);
         reply.set(json(200, JSON.writeValueAsBytes(successBody())));
         assertEquals(suite.required("identity").required("runtimeInstanceId").textValue(),
@@ -464,14 +526,18 @@ class HttpRuntimeTransportTest {
         var request = ManagedContextProtocolTest.request();
         var seed = ManagedContextProtocolTest.seed();
         var remoteLease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:2"),
+                // 【補足】ポート 2 は実在しない宛先。resolver が読み替えるので実際にはここへ送られない。
                 seed.getToken(), seed.getLeaseId(), seed.getEpoch());
         reply.set(json(200, JsonCodec.encode(ManagedContextProtocol.attestationResponse(
                 ManagedContextProtocol.boot(request, seed).toWire()))));
         routed.attest(remoteLease, request, seed).toCompletableFuture().get(2, TimeUnit.SECONDS);
         assertEquals(ManagedContextProtocol.ATTEST_PATH, capturedPath.get());
         assertEquals(URI.create("http://127.0.0.1:2/"), remoteLease.getEndpoint());
+        // 【補足】↑ 読み替え後も、リースが持つエンドポイント自体は元のまま（末尾 / は正規化によるもの）。
     }
 
+    // 【補足】attestation は読み取り専用（副作用なし）なので、接続が応答前に切れた（EOF）場合に 1 回だけ再試行する。
+    // 1 回目を droppedResponses で切断し、2 回目で成功、送信内容・ヘッダーも正しいことを確認する。
     @Test
     void retriesOnlyOneEofForReadOnlyContextAttestation() throws Exception {
         var request = ManagedContextProtocolTest.request();
@@ -488,6 +554,7 @@ class HttpRuntimeTransportTest {
         assertEquals(seed.getLeaseId(), capturedHeaders.get().getFirst("X-Qwen-Managed-Lease-Id"));
     }
 
+    // 【補足】ずっと切断され続ける場合は 2 回で諦め、managed_runtime_unavailable にする（無限リトライしない）。
     @Test
     void stopsAfterTheSecondAttestationEof() {
         droppedResponses.set(Integer.MAX_VALUE);
@@ -498,6 +565,9 @@ class HttpRuntimeTransportTest {
         assertEquals(2, requestCount.get());
     }
 
+    // 【補足】リトライしても要求の期限（1 秒）は最初の試行と共有され、リトライごとにリセットされないこと。
+    // 1 回目で 600ms 待たせてから切断 → 2 回目は応答しないので、合計 1 秒前後で失敗する（700ms 以内に結果が出る）。
+    // 期限がリセットされると、遅いサーバーに対して待ち時間が試行回数分だけ伸びてしまう。
     @Test
     void sharesTheHttpDeadlineAcrossAnAttestationRetry() throws Exception {
         var firstReceived = new CountDownLatch(1);
@@ -523,6 +593,7 @@ class HttpRuntimeTransportTest {
             var seed = ManagedContextProtocolTest.seed();
             var lease = new RuntimeLease(seed.getProvisionalRuntimeId(),
                     URI.create("http://127.0.0.1:" + stalled.getAddress().getPort()),
+                    // 【補足】↑ 1 回目・2 回目とも応答を保留するスタブサーバーへ向ける。
                     seed.getToken(), seed.getLeaseId(), seed.getEpoch());
             var pending = client.attest(lease, ManagedContextProtocolTest.request(), seed).toCompletableFuture();
             assertTrue(firstReceived.await(2, TimeUnit.SECONDS));
@@ -539,6 +610,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】コンテキストの設定（installContext）は Runtime の状態を変更する操作なので、EOF でも再試行しない
+    // （サーバー側で実は適用済みかもしれず、二重適用を避けるため）。リクエストは 1 回だけ。
     @Test
     void doesNotRetryContextMutationAfterEof() {
         var request = ManagedContextProtocolTest.request();
@@ -552,6 +625,10 @@ class HttpRuntimeTransportTest {
         assertEquals(1, requestCount.get());
     }
 
+    // 【補足】コンテキスト用 attestation とインストール受領記録（receipt）の厳密な検証:
+    // - attestation 応答からどのフィールドを 1 つ欠いても拒否
+    // - receipt のどのフィールドを別の値（数値なら微妙に違う 4.0000000000000000001）に変えても拒否、余計なキーも拒否
+    // - Session ID に中国語や 4 バイト文字（𝄞: サロゲートペア）を含んでもそのまま送受信できる
     @Test
     void admitsOnlyTheExactV3AttestationAndInstallationReceipt() throws Exception {
         RuntimeProvisionRequest request = ManagedContextProtocolTest.request();
@@ -596,6 +673,12 @@ class HttpRuntimeTransportTest {
                 "op-1", binding).toCompletableFuture().get(2, TimeUnit.SECONDS));
     }
 
+    // 【補足】コンテキスト系クライアントのエラー分類:
+    // - 409 で managed_context_unavailable / conflict が返れば、そのコードを保ちつつ再試行不可。相手の詳細メッセージ
+    //   （private detail）は例外メッセージに含めない（内部情報の漏えい防止）
+    // - 404 / 405 はエンドポイントが存在しない古い Runtime とみなし managed_runtime_incompatible
+    // - 本文が BODY_LIMIT_BYTES を超えたら 413
+    // - 不正なサロゲート文字を含む Session ID はインストール要求を組み立てる段階で拒否
     @Test
     void contextClientBoundsBodiesRejectsOldPeersAndPreservesSessionRefusals() throws Exception {
         RuntimeProvisionRequest request = ManagedContextProtocolTest.request();
@@ -629,6 +712,11 @@ class HttpRuntimeTransportTest {
                 request, "op", "bad\ud800", ManagedContextProtocolTest.binding()));
     }
 
+    // 【補足】installContext は「Session が属する配置（placement）の、READY な Runtime」に対してだけ送れること。
+    // refused に列挙した誤った組み合わせ（別バインディング、後の世代、別ルート、別ワークスペース、別 Harness、
+    // RECOVERY_BLOCKED / LOST、ドレイン要求中）や、離脱中の Session はすべて送信前に IllegalArgumentException。
+    // 誤った Runtime にコンテキストを入れると、別ユーザー・別ワークスペースの設定が混ざる重大事故になるため。
+    // 最後に、ACQUIRING 中の Session と、セッション分離時の自分の Harness の Runtime では送信できることを確認する。
     @Test
     void installsOnlyOnTheReadyRuntimeOfTheSessionsPlacement() throws Exception {
         RuntimeProvisionRequest request = ManagedContextProtocolTest.request();
@@ -731,6 +819,10 @@ class HttpRuntimeTransportTest {
         assertEquals(ManagedContextProtocol.CONTEXT_PATH, capturedPath.get());
     }
 
+    // 【補足】単独のサロゲート（\ud800 など、UTF-16 として不完全な文字）は JSON 書き出し時に「?」へ置き換わる。
+    // そのまま送ると、Broker が記録した値と Worker が受け取る値がずれ、別のツール名・コマンドで実行されかねない。
+    // そこで ID・ツール名・入力（入れ子のキーや配列も含む）にこうした文字があれば送信前に拒否し、
+    // JSON 値でない Java 配列（String[]）も拒否する。1 件も送られない（captured が null）ことも確認する。
     @Test
     void refusesReferenceIdsThatTheWriterWouldChange() {
         RuntimeScope scope = ManagedContextProtocolTest.request().getScope();
@@ -784,6 +876,9 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】ワークスペースの有効化/解除（activateWorkspace）の受領記録: 全フィールドが期待値と一致する場合のみ受け付け、
+    // どれか 1 つでも "foreign" に変えたり、余計なキーを足したりすると拒否する。
+    // 送信先は /internal/managed-runtime/v3/activation で、本文の operation は activate / release。
     @Test
     void validatesEveryActivationReceiptFieldAndRefusesOlderWorkers() throws Exception {
         RuntimeScope scope = new RuntimeScope("tenant", "workspace", "1", "/workspace",
@@ -847,6 +942,7 @@ class HttpRuntimeTransportTest {
                 1, false, null, null, 0, 0, now, now, now);
     }
 
+    // 【補足】Harness Session "harness" に属する、指定 ID の Runtime Session を作るヘルパー。
     private static RuntimeSession session(String id, RuntimeProvisionRequest request) {
         return new RuntimeSession("harness", id, "bootstrap", request.getScope());
     }
@@ -857,12 +953,17 @@ class HttpRuntimeTransportTest {
                 RuntimeSessionRecord.State.READY, 0, Instant.now());
     }
 
+    // 【補足】seed の ID・トークン・エポックを使い、送信先をスタブサーバーにしたリースを作る。
     private RuntimeLease contextLease(RuntimeProvisionSeed seed) {
         return new RuntimeLease(seed.getProvisionalRuntimeId(),
                 URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
+                // 【補足】↑ スタブサーバーの実ポート（起動時に OS が割り当てた値）。
                 seed.getToken(), seed.getLeaseId(), seed.getEpoch());
     }
 
+    // 【補足】旧来（preview）の attestation 要求が、共有フィクスチャの success ケースと完全に同じ本文で送られ、
+    // クエリ文字列なし・Bearer トークン・no-store ヘッダー付きであること、応答から Runtime の ID・起動世代・
+    // ワークスペース ID が正しく取り出せることを確認する。
     @Test
     void sendsThePreviewAttestRequestForTheSharedSuccessFixture()
             throws Exception {
@@ -878,6 +979,7 @@ class HttpRuntimeTransportTest {
         assertEquals(HttpRuntimeTransport.PATH, capturedPath.get());
         assertNull(URI.create("http://127.0.0.1" + capturedPath.get())
                 .getRawQuery());
+        // 【補足】↑ 受信パスに ?xxx（クエリ文字列）が付いていないこと＝秘密を URL に載せていないことの確認。
         assertEquals("Bearer " + identity.required("token").textValue(),
                 capturedAuthorization.get());
         assertEquals("no-store", capturedCacheControl.get());
@@ -890,6 +992,8 @@ class HttpRuntimeTransportTest {
                 proof.getScope().getWorkspaceId());
     }
 
+    // 【補足】共有フィクスチャの全ケースを順に流し、200 以外の応答が期待どおりの状態コード・分類（classification）・
+    // エラーコードに変換されること。これらのケースはいずれも再試行不可。TypeScript 側も同じケースで検証している。
     @Test
     void classifiesEverySharedFixtureOutcome() throws Exception {
         for (JsonNode fixture : suite.required("cases")) {
@@ -918,6 +1022,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】attestation 応答のワークスペース ID が要求と違えば、別の Runtime になりすまされている可能性があるため
+    // managed_runtime_identity_conflict（409、再試行不可）にする。
     @Test
     void rejectsAProofThatDoesNotMatchTheSeed() throws IOException {
         ObjectNode body = successBody();
@@ -931,6 +1037,7 @@ class HttpRuntimeTransportTest {
         assertFalse(failure.isRetryable());
     }
 
+    // 【補足】isolationClass に許可されていない値（tenant）が来たら、プロトコル違反として 400 で拒否する。
     @Test
     void rejectsAnInvalidIsolationClassAsProtocolFailure() throws IOException {
         ObjectNode body = successBody();
@@ -944,6 +1051,7 @@ class HttpRuntimeTransportTest {
         assertFalse(failure.isRetryable());
     }
 
+    // 【補足】成功応答でも本文がサイズ上限を 1 バイトでも超えれば 413（再試行不可）。巨大応答によるメモリ枯渇を防ぐ。
     @Test
     void rejectsAnOversizedAttestationResponse() {
         reply.set(json(200, new byte[HttpRuntimeTransport.BODY_LIMIT_BYTES
@@ -957,6 +1065,8 @@ class HttpRuntimeTransportTest {
         assertFalse(failure.isRetryable());
     }
 
+    // 【補足】一方、503 応答の本文が大きすぎても、分類は「サーバー一時障害」（503、再試行可）のまま保つ。
+    // 本文サイズのエラーで状態コードの意味を上書きしないため。
     @Test
     void keepsAnOversizedServerFailureRetryable() {
         reply.set(json(503, new byte[HttpRuntimeTransport.BODY_LIMIT_BYTES
@@ -969,6 +1079,9 @@ class HttpRuntimeTransportTest {
         assertTrue(failure.isRetryable());
     }
 
+    // 【補足】ヘッダーを返した後に本文の送信が止まる（2 秒スリープ）サーバーに対し、要求タイムアウト 300ms で
+    // 1.5 秒以内に 503（再試行可）で失敗すること。ヘッダー受信だけでタイムアウトが解除されないことの確認。
+    // さらに、進行中の attest Future を cancel できることも確認する。
     @Test
     void failsWhenTheResponseBodyStallsPastTheRequestTimeout()
             throws Exception {
@@ -1004,6 +1117,7 @@ class HttpRuntimeTransportTest {
                 identity.required("runtimeInstanceId").textValue(),
                 URI.create("http://127.0.0.1:" + stalled.getAddress().getPort()
                         + "/"),
+                // 【補足】↑ 本文が止まるスタブサーバーへ向ける。
                 identity.required("token").textValue(),
                 identity.required("leaseId").textValue(),
                 identity.required("epoch").longValue());
@@ -1038,6 +1152,9 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】1MiB を宣言して 1 バイトずつゆっくり送る（drip）サーバーに対し、期限切れ（300ms）と
+    // 呼び出し側の cancel のどちらでも、実際の TCP 接続が閉じられる（サーバー側の書き込みが IOException になる）こと。
+    // Future だけ完了させて接続を放置すると、ソケットやスレッドが漏れるため。
     @Test
     void closesTheConnectionOnTheDeadlineAndOnCallerCancel() throws Exception {
         for (boolean callerCancels : new boolean[] {false, true}) {
@@ -1094,6 +1211,7 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】404 はエンドポイントを持たない古い Runtime とみなし、managed_runtime_incompatible（再試行不可）。
     @Test
     void treatsNotFoundAsIncompatible() {
         reply.set(json(404, "{}".getBytes(StandardCharsets.UTF_8)));
@@ -1105,6 +1223,7 @@ class HttpRuntimeTransportTest {
         assertFalse(failure.isRetryable());
     }
 
+    // 【補足】503 は一時的な障害なので managed_runtime_unavailable（再試行可）。
     @Test
     void keepsServerFailuresRetryable() {
         reply.set(json(503, "{}".getBytes(StandardCharsets.UTF_8)));
@@ -1116,6 +1235,8 @@ class HttpRuntimeTransportTest {
         assertTrue(failure.isRetryable());
     }
 
+    // 【補足】ツール v2 の execute 要求が、共有フィクスチャの canonicalRequest と完全一致する本文で
+    // EXECUTE_PATH に送られ、success 応答から executionStatus が取り出せることを確認する。
     @Test
     void sendsTheExecuteRequestForTheSharedFixture() throws Exception {
         JsonNode executeSuite = toolSuite("execute");
@@ -1140,11 +1261,15 @@ class HttpRuntimeTransportTest {
                         .textValue());
     }
 
+    // 【補足】Hosted Shell の公開者（publisher: Shell 出力を受け取るローカル HTTP エンドポイント）の登録（installPublisherV3）。
+    // URL は「http://127.0.0.1:<1〜65535>/internal/hosted-shell-publisher/v1」の厳密な形だけを許可し（ループバック限定）、
+    // 受領記録の sessionId が自分の Session と違えば拒否する。外部ホストへトークンを渡さないための制約。
     @Test
     void installsOnlyCanonicalLoopbackPublishersWithAnExactReceipt() throws Exception {
         RuntimeLease lease = toolLease(server.getAddress().getPort());
         RuntimeSession session = toolSession();
         Map<String, Object> publisher = Map.of("url", "http://127.0.0.1:1234/internal/hosted-shell-publisher/v1",
+                // 【補足】↑ 許可される正規形（127.0.0.1・有効なポート・固定パス）。token は 43 文字。
                 "token", "a".repeat(43));
         Map<String, Object> receipt = Map.of("protocolVersion", 3, "toolResult", "managed-tool-result/1",
                 "sessionId", session.getRuntimeSessionId(), "installed", true);
@@ -1153,8 +1278,11 @@ class HttpRuntimeTransportTest {
         assertEquals("/internal/managed-runtime/v3/publisher", capturedPath.get());
         assertEquals(JSON.valueToTree(publisher), JSON.readTree(captured.get()).required("publisher"));
         for (String url : List.of("http://localhost:1234/internal/hosted-shell-publisher/v1",
+                // 【補足】↑ ホスト名 localhost は不可（DNS 解決を経由しない IP リテラル 127.0.0.1 のみ許可）。
                 "http://127.0.0.1:65536/internal/hosted-shell-publisher/v1",
+                // 【補足】↑ ポート番号の範囲外（65536）は不可。
                 "http://127.0.0.1:1234/internal/hosted-shell-publisher/v1?redirect=evil")) {
+            // 【補足】↑ クエリ文字列付きも不可（正規表現で URL 全体を厳密一致させている）。
             assertThrows(IllegalArgumentException.class, () -> transport.installPublisherV3(lease, session,
                     Map.of("url", url, "token", "a".repeat(43)), null));
         }
@@ -1165,11 +1293,14 @@ class HttpRuntimeTransportTest {
                 () -> transport.installPublisherV3(lease, session, publisher, null).toCompletableFuture().get(2, TimeUnit.SECONDS));
     }
 
+    // 【補足】writerGeneration（書き込み側の世代番号）を指定すると要求本文にそのまま載り、
+    // 応答の observation フラグ（この Session が出力の観測権を持つか）が結果として返されること。
     @Test
     void forwardsWriterGenerationAndReturnsObservationOwnership() throws Exception {
         RuntimeLease lease = toolLease(server.getAddress().getPort());
         RuntimeSession session = toolSession();
         Map<String, Object> publisher = Map.of("url", "http://127.0.0.1:1234/internal/hosted-shell-publisher/v1",
+                // 【補足】↑ 許可される正規形の publisher URL。
                 "token", "a".repeat(43));
         Map<String, Object> receipt = new LinkedHashMap<>();
         receipt.put("protocolVersion", 3);
@@ -1184,6 +1315,11 @@ class HttpRuntimeTransportTest {
         assertEquals(Boolean.TRUE, result.get("observation"));
     }
 
+    // 【補足】ツール v3（成果物キャプチャ付きの Shell 実行プロトコル）の一連の操作が、それぞれ専用の v3 パス
+    // （V3_EXECUTE / V3_STATUS / V3_CANCEL / V3_ACKNOWLEDGE）に送られることを確認する。
+    // - execute 本文には toolResult 版と capture 指示（テナント・Session・ターン・実行 ID 等）が載る
+    // - v3 を要求したのに v2 形式（protocolVersion=2）の応答が来たら拒否（プロトコル混在を許さない）
+    // - 501 が返れば runtime_tool_v3_unsupported（v3 非対応の Runtime）に分類する
     @Test
     void usesExplicitToolV3RoutesAndRejectsAV2Answer() throws Exception {
         RuntimeLease lease = toolLease(server.getAddress().getPort());
@@ -1263,6 +1399,13 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】言語間の相互運用（interop）テスト: TypeScript 側の実際の v3 ルートハンドラー
+    // （packages/cli/dist/src/serve/managed-runtime-tool-v3-routes.js をラップした tool-v3-interop-server.mjs）を
+    // node の子プロセスとして起動し、Java の HttpRuntimeTransport と実際に通信させる。
+    // 手順: 1. 子プロセスが標準出力に "READY:<port>" を出すまで最大 60 秒待つ
+    //       2. execute → status → acknowledge を実行し、キャプチャが complete / committed になることを確認
+    //       3. historyRevision を変えた ACK は拒否される（受領記録の厳密一致）
+    // TypeScript のビルド成果物がなければ Assumptions.assumeTrue によりテストをスキップする（失敗ではない）。
     @Test
     void exchangesToolV3WithTheRealTypeScriptHandler() throws Exception {
         Path repository = VerificationFixtures.repositoryRoot();
@@ -1335,6 +1478,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】ツール入力中の null（トップレベル・入れ子 Map・配列要素）が省略されずにそのまま送られること。
+    // null を落とすと入力のダイジェストが変わり、Worker 側の検証と食い違うため。
     @Test
     void preservesNullValuesInToolInput() throws Exception {
         Map<String, Object> input = new LinkedHashMap<>();
@@ -1355,6 +1500,8 @@ class HttpRuntimeTransportTest {
                 .required("input"));
     }
 
+    // 【補足】正しい Unicode（中国語、アクセント付き文字、サロゲートペアで表す 𝄞 や絵文字）は変形せずに送られること。
+    // 不正な単独サロゲートの拒否（refusesReferenceIdsThatTheWriterWouldChange）と対になるテスト。
     @Test
     void sendsWellFormedUnicodeToolNamesAndInputUnchanged() throws Exception {
         Map<String, Object> input = new LinkedHashMap<>();
@@ -1374,6 +1521,8 @@ class HttpRuntimeTransportTest {
                 .required("input"));
     }
 
+    // 【補足】status 要求に Runtime が unknown（記録なし）と答えるのは正常な応答（フィクスチャ unknown-is-ok）。
+    // 結果は state キーだけの Map になり、result は含まれない。
     @Test
     void statusAnswersUnknownFromTheSharedFixture() throws Exception {
         JsonNode statusSuite = toolSuite("status");
@@ -1395,6 +1544,9 @@ class HttpRuntimeTransportTest {
         assertNull(answer.get("result"));
     }
 
+    // 【補足】MCP 呼び出しの要求がツール要求のサイズ上限を超える場合、送信せずに
+    // runtime_control_operation_too_large（413、再試行不可）として確定的に分類する。
+    // 「送らずに失敗」と分かっているので、結果不明（unknown）扱いにする必要がない。
     @Test
     void oversizedMcpRequestHasDefinitiveClassification() {
         RuntimeSession session = toolSession();
@@ -1410,6 +1562,8 @@ class HttpRuntimeTransportTest {
         assertFalse(classified.isRetryable());
     }
 
+    // 【補足】同じサイズ超過を RuntimeBrokerService.control() 経由で呼んでも、Broker 層で別のエラーに包み直されず、
+    // 413 / runtime_control_operation_too_large の分類が保たれること。H2 DB と実 Transport で Broker を組み立てて確認する。
     @Test
     void oversizedMcpRequestKeepsClassificationThroughBrokerService() {
         RuntimeSession session = toolSession();
@@ -1442,6 +1596,9 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】MCP の応答データ（バイナリ blob を含む resources 等）は、そのままの形で呼び出し元に返し、
+    // ツール結果（toolResult）の形に勝手に変換しないこと。要求は ManagedMcpProtocol.PATH に、
+    // protocolVersion・runtimeSessionId・operation の封筒（envelope）で送られる。
     @Test
     void forwardsMcpDataWithoutInventingAToolResult() throws Exception {
         RuntimeSession session = toolSession();
@@ -1460,6 +1617,9 @@ class HttpRuntimeTransportTest {
         assertEquals("no-store", capturedCacheControl.get());
     }
 
+    // 【補足】MCP の状態確認（mcp-status）は、元の操作 ID（targetOperationId = original-operation）の状態を返すこと。
+    // 拒否するべき応答: 操作 ID の取り違え、未定義の state、outcome_unknown なのに response 付き、toolResult の混入、
+    // error の混入（秘密メッセージが漏れる経路を作らない）、別 Session の応答、サイズ上限超え。
     @Test
     void mcpRecoveryKeepsTheOriginalOperationIdentityAndRejectsMalformedReceipts() throws Exception {
         RuntimeSession session = toolSession();
@@ -1490,6 +1650,8 @@ class HttpRuntimeTransportTest {
                 .toCompletableFuture().get(2, TimeUnit.SECONDS));
     }
 
+    // 【補足】Hook（ユーザー定義のフック処理）の実行要求が、内部専用の Hook 用パス（ManagedHookProtocol.PATH）に
+    // MCP と同じ封筒形式で送られ、結果がそのまま返ること。
     @Test
     void forwardsHookReceiptsThroughTheBoundedPrivateRoute() throws Exception {
         RuntimeSession session = toolSession();
@@ -1508,6 +1670,8 @@ class HttpRuntimeTransportTest {
         assertEquals("no-store", capturedCacheControl.get());
     }
 
+    // 【補足】Hook は会話履歴などの大きなコンテキストを含むため、ツール要求の上限（数百 KiB）を超える 300KiB の入力でも
+    // 切り詰めずに丸ごと送る。ただし 8MiB を超えるような入力は送信前に拒否する（別の、より大きい上限がある）。
     @Test
     void forwardsCompleteHookContextBeyondTheToolRequestLimit() throws Exception {
         RuntimeSession session = toolSession();
@@ -1524,6 +1688,7 @@ class HttpRuntimeTransportTest {
                 () -> transport.control(toolLease(server.getAddress().getPort()), session, operation));
     }
 
+    // 【補足】MCP 版と同じ観点の Hook 版: hook-status は元の操作 ID の状態を返し、不正な応答はすべて拒否する。
     @Test
     void hookRecoveryKeepsTheOriginalOperationIdentityAndRejectsMalformedReceipts() throws Exception {
         RuntimeSession session = toolSession();
@@ -1554,6 +1719,7 @@ class HttpRuntimeTransportTest {
                 .toCompletableFuture().get(2, TimeUnit.SECONDS));
     }
 
+    // 【補足】Hook 操作の要求を作るヘルパー。sessionKey（テナント・ワークスペース・Harness Session）で対象 Session を指す。
     private static Map<String, Object> hookOperation(RuntimeSession session, String kind) {
         return Map.of("kind", kind, "operationId", "hook-operation",
                 "targetOperationId", "original-operation",
@@ -1561,6 +1727,8 @@ class HttpRuntimeTransportTest {
                         "workspaceId", session.getScope().getWorkspaceId(), "sessionId", session.getHarnessSessionId()));
     }
 
+    // 【補足】Hook 操作の sessionKey が自分の Session（テナント・ワークスペース・Harness Session）と 1 項目でも違えば、
+    // 送信前に拒否する。他人の Session の Hook を操作させないための送信側チェック。
     @Test
     void rejectsForeignHookSessionsBeforeSending() {
         RuntimeSession session = toolSession();
@@ -1575,6 +1743,8 @@ class HttpRuntimeTransportTest {
         assertNull(captured.get());
     }
 
+    // 【補足】MCP 版の同じチェックに加え、mcp-invoke で tool_call（副作用を伴う MCP ツール呼び出し）を
+    // この経路で送ることも禁止する（ツール実行は専用の実行・記録経路を通す必要があるため）。
     @Test
     void rejectsForeignMcpSessionsAndToolCallsBeforeSending() {
         RuntimeSession session = toolSession();
@@ -1592,6 +1762,8 @@ class HttpRuntimeTransportTest {
         assertNull(captured.get());
     }
 
+    // 【補足】MCP 操作の要求を作るヘルパー。mcp-invoke なら resource_read 要求を、それ以外（status 等）なら
+    // 対象の元操作 ID（targetOperationId）を付ける。
     private static Map<String, Object> mcpOperation(RuntimeSession session, String kind) {
         Map<String, Object> operation = new LinkedHashMap<>(Map.of("kind", kind,
                 "sessionKey", Map.of("tenantId", session.getScope().getTenantId(),
@@ -1605,6 +1777,7 @@ class HttpRuntimeTransportTest {
         return operation;
     }
 
+    // 【補足】HTTP トランスポートの acquire は Broker 内部だけで完結し、Runtime へ HTTP 要求を送らないこと。
     @Test
     void rawSessionAcquisitionIsBrokerLocal() {
         assertTrue(transport instanceof RuntimeTransport);
@@ -1613,6 +1786,8 @@ class HttpRuntimeTransportTest {
         assertNull(captured.get());
     }
 
+    // 【補足】未実行（prepared）の呼び出しをキャンセルすると、settled + executionStatus=cancelled が返る
+    // （共有フィクスチャ prepared-settles-cancelled）。
     @Test
     void cancelSettlesAPreparedExecutionFromTheSharedFixture()
             throws Exception {
@@ -1634,6 +1809,7 @@ class HttpRuntimeTransportTest {
         assertEquals("cancelled", result.get("executionStatus"));
     }
 
+    // 【補足】execute（v2）は結果が確定した応答のみを返す契約なので、executing（実行中）が返ったらプロトコル違反（400）。
     @Test
     void executeRejectsAnUnsettledResponse() throws IOException {
         ObjectNode body = JSON.createObjectNode();
@@ -1648,6 +1824,7 @@ class HttpRuntimeTransportTest {
                 failure.getCode());
     }
 
+    // 【補足】settled なのに result がない応答は不正（400）。
     @Test
     void rejectsASettledResponseWithoutAResult() throws IOException {
         ObjectNode body = JSON.createObjectNode();
@@ -1662,6 +1839,7 @@ class HttpRuntimeTransportTest {
                 failure.getCode());
     }
 
+    // 【補足】unknown（記録なし）なのに result を持つ応答は矛盾しているので不正（400）。
     @Test
     void rejectsAnUnknownResponseThatCarriesAResult() throws IOException {
         ObjectNode result = JSON.createObjectNode();
@@ -1680,6 +1858,7 @@ class HttpRuntimeTransportTest {
                 failure.getCode());
     }
 
+    // 【補足】契約に無い状態名（running）は不正（400）。
     @Test
     void rejectsAnUnknownToolState() throws IOException {
         ObjectNode body = JSON.createObjectNode();
@@ -1694,6 +1873,7 @@ class HttpRuntimeTransportTest {
                 failure.getCode());
     }
 
+    // 【補足】ツール入力が要求サイズ上限以上なら、送信前に IllegalArgumentException（1 件も送らない）。
     @Test
     void rejectsOversizedToolInputBeforeSending() {
         Map<String, Object> reference = toolReference();
@@ -1707,6 +1887,8 @@ class HttpRuntimeTransportTest {
         assertNull(captured.get());
     }
 
+    // 【補足】ツール経路の HTTP エラー（401 / 409 / 404 / 413 / 503）が、共有フィクスチャと同じ分類になること。
+    // 再試行可能なのは 503 だけ。
     @Test
     void classifiesToolRouteFailures() {
         for (int status : new int[] {401, 409, 404, 413, 503}) {
@@ -1721,6 +1903,7 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】attestation 要求に、共有フィクスチャが定める全ヘッダー（名前と値）が付いていること。
     @Test
     void sendsEveryFixtureRequestHeader() throws Exception {
         JsonNode success = find("success");
@@ -1736,6 +1919,7 @@ class HttpRuntimeTransportTest {
                         header.getKey()));
     }
 
+    // 【補足】ツール v2 の execute でも同じヘッダー群が付くこと（経路によってヘッダーが変わらない）。
     @Test
     void sendsTheSameFixtureHeadersWhenExecuting() throws Exception {
         reply.set(json(200, JSON.writeValueAsBytes(
@@ -1755,6 +1939,12 @@ class HttpRuntimeTransportTest {
                         header.getKey()));
     }
 
+    // 【補足】attestation 成功応答の厳密な検証。いずれも 400 managed_runtime_attestation_invalid（再試行不可）:
+    // - ヘッダー: Cache-Control が no-store でない、Content-Type が JSON でない・壊れている・charset=utf-16
+    // - 本文: 未知フィールド、未知の新しい protocolVersion
+    // - 数値の微妙な表記: 2.5 や 1.9999999999999999、2.0000000000000001（double に丸めると整数に見えてしまう値）、
+    //   指数表記で丸めると整数になる値、Java 風の接尾辞付き（2.0D、258B、65540S）、1e400（オーバーフロー）など
+    // 「double に変換してから整数か判定」する素朴な実装では通ってしまう値を確実に拒否するためのテスト。
     @Test
     void rejectsAMalformedSuccessResponse() throws IOException {
         byte[] valid = JSON.writeValueAsBytes(successBody());
@@ -1819,6 +2009,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】逆に、値として正確に整数であれば「2.0」「2E+0」「4.00000000000000000000」のような表記は受け付ける
+    // （JavaScript の JSON.stringify など相手側の実装差を許容するため）。
     @Test
     void acceptsIntegralSpellingsOfTheAttestationNumbers() throws Exception {
         long epoch = successBody().required("epoch").longValue();
@@ -1838,6 +2030,7 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】エポックは long 範囲で扱い、int の上限（2^31-1）を超える 2^32 でも正しく受け付けること。
     @Test
     void acceptsAnEpochBeyondTheIntRange() throws Exception {
         long epoch = 4_294_967_296L;
@@ -1858,6 +2051,8 @@ class HttpRuntimeTransportTest {
         assertEquals(epoch, proof.getEpoch());
     }
 
+    // 【補足】数値として解釈できない値（Set[4]）のとき、元のパース例外（IllegalArgumentException）を
+    // cause として保持すること（原因調査のため）。
     @Test
     void keepsTheParseFailureAsTheCauseOfAnInvalidAttestation()
             throws IOException {
@@ -1869,6 +2064,7 @@ class HttpRuntimeTransportTest {
         assertInstanceOf(IllegalArgumentException.class, failure.getCause());
     }
 
+    // 【補足】reference に定義外のキー（tenantId など）を混ぜると、execute / status / cancel のいずれも送信前に拒否する。
     @Test
     void rejectsAReferenceWithUndeclaredKeys() {
         Map<String, Object> reference = toolReference();
@@ -1884,6 +2080,9 @@ class HttpRuntimeTransportTest {
         assertNull(captured.get());
     }
 
+    // 【補足】ツール応答も Cache-Control: no-store と application/json（UTF-8）が必須。
+    // 空・max-age 指定・空の Content-Type・区切り文字だけ・text/html・utf-16 はどの操作でも 400。
+    // キャッシュされると、別ユーザーに実行結果が見えるなどの事故につながり得るため。
     @Test
     void rejectsAToolResponseWithoutNoStoreJson() throws IOException {
         byte[] body = JSON.writeValueAsBytes(findIn(toolSuite("execute"),
@@ -1909,6 +2108,7 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】ツール結果のスキーマは閉じている: 未知キー（debug）、空の error.message、余計な stack は拒否。
     @Test
     void rejectsAResultOutsideTheClosedShape() throws IOException {
         for (String result : new String[] {
@@ -1926,6 +2126,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】ツール応答の各種不正（未知キー、古い protocolVersion=1、負・小数の lastSequence、未知の executionStatus、
+    // responseParts が配列でない、error.message や error.type が文字列でない）をすべて 400 で拒否する。
     @Test
     void rejectsMalformedToolResponses() {
         String result = "{\"executionStatus\":\"success\","
@@ -1954,6 +2156,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】ツール応答の上限（1MiB）は attestation 応答の上限（64KiB 程度）より大きい。
+    // 64KiB のテキストを含む結果でも受け付けられ、上限が経路ごとに別であることを確認する。
     @Test
     void acceptsAToolResponseAboveTheAttestationBound() throws Exception {
         String text = "x".repeat(64 * 1024);
@@ -1970,6 +2174,7 @@ class HttpRuntimeTransportTest {
         assertEquals("settled", answer.get("state"));
     }
 
+    // 【補足】空文字の callId や、オブジェクトでない（配列の）input は送信前に拒否する。
     @Test
     void rejectsAnEmptyIdentityOrANonObjectInput() {
         Map<String, Object> empty = toolReference();
@@ -1986,6 +2191,9 @@ class HttpRuntimeTransportTest {
         assertNull(captured.get());
     }
 
+    // 【補足】lastSequence（出力ストリームのどこまで読んだかを示す連番）は status 応答にだけ許される。
+    // execute / cancel の応答に付いていたら 400。status では受け付けるが、呼び出し元に返す Map からは
+    // lastSequence や protocolVersion などの通信用フィールドを取り除き、state / result だけを返す。
     @Test
     void acceptsLastSequenceOnlyOnStatus() throws Exception {
         ObjectNode body = (ObjectNode) findIn(toolSuite("execute"), "success")
@@ -2005,6 +2213,11 @@ class HttpRuntimeTransportTest {
         assertTrue(status.containsKey("result"));
     }
 
+    // 【補足】lastSequence の数値検証は「丸め」や「long への切り捨て」をしない:
+    // - 1.000000000000000001（double だと 1 に丸まる）、-1e-999、接尾辞付き（65540S、...D）は拒否
+    // - 一方、0・1.0・2^53+1・long の上限超え（2^63、2^64）のような正確な非負整数は受け付ける
+    //   （long に収まらない値でも、比較用カーソルとして有効なら拒否しない）
+    // protocolVersion=2.000000000000000001 も拒否。
     @Test
     void validatesSequenceNumbersWithoutRoundingOrLongTruncation()
             throws Exception {
@@ -2033,6 +2246,7 @@ class HttpRuntimeTransportTest {
         assertEquals(400, awaitToolFailure("status").getStatusCode());
     }
 
+    // 【補足】v3 の status でも、精度を失う表記の lastSequence は拒否し、大きくても正確な整数は受け付ける。
     @Test
     void rejectsALossyV3StatusSequence() throws Exception {
         RuntimeLease lease = toolLease(server.getAddress().getPort());
@@ -2058,6 +2272,8 @@ class HttpRuntimeTransportTest {
                 .get("state"));
     }
 
+    // 【補足】v3 の結果マニフェスト（成果物の目録）の byteLength は 1〜65536 の正確な整数のみ許可（"4.0" は可）。
+    // 0、65537、1.5、精度を失う表記は拒否する。
     @Test
     void validatesTheV3ManifestByteLengthExactly() throws Exception {
         RuntimeLease lease = toolLease(server.getAddress().getPort());
@@ -2078,6 +2294,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】指定した byteLength 表記（文字列のまま JSON に埋め込む）を持つ v3 settled 応答を作る。
+    // Jackson で数値として組み立てると表記が正規化されてしまうため、文字列連結で生の JSON を作っている。
     private static byte[] v3SettledWithManifestLength(String byteLength) {
         return ("{\"protocolVersion\":3,\"toolResult\":"
                 + "\"managed-tool-result/1\",\"state\":\"settled\",\"result\":"
@@ -2092,6 +2310,8 @@ class HttpRuntimeTransportTest {
                 .getBytes(StandardCharsets.UTF_8);
     }
 
+    // 【補足】バックグラウンド起動した Shell の結果は captureStatus=detached（キャプチャを切り離した）・
+    // manifest=null・deliveryStatus=blocked という組み合わせで確定する。これが正当な形として受け付けられること。
     @Test
     void answersTheDetachedCaptureFamilyOfAV3Settle() throws Exception {
         RuntimeLease lease = toolLease(server.getAddress().getPort());
@@ -2130,6 +2350,7 @@ class HttpRuntimeTransportTest {
         assertEquals("blocked", capture.get("deliveryStatus"));
     }
 
+    // 【補足】detached なのに manifest を持つ、または captureReason を持つ応答は矛盾しているので拒否する。
     @Test
     void refusesADetachedCaptureStillNamingAManifestOrAReason() throws Exception {
         RuntimeLease lease = toolLease(server.getAddress().getPort());
@@ -2155,6 +2376,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】省略可能なフィールドは「キーごと省略」が正しい形で、明示的な null や空文字は不正とする
+    // （result: null、lastSequence: null、error: null、error.type: null / ""）。表記ゆれを 1 つに固定するため。
     @Test
     void rejectsExplicitNullAndEmptyOptionalResponseFields() throws Exception {
         ObjectNode settled = (ObjectNode) findIn(toolSuite("execute"), "success")
@@ -2183,6 +2406,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】status / cancel の要求本文上限（16KiB）は execute より小さい（フィクスチャの routes 定義で確認）。
+    // 16KiB の callId を持つ reference は status / cancel では送信前に拒否されるが、execute では送信できる。
     @Test
     void enforcesTheSmallerLookupAndCancelRequestLimit() throws Exception {
         Map<String, Object> reference = toolReference();
@@ -2206,6 +2431,8 @@ class HttpRuntimeTransportTest {
         assertTrue(captured.get().length > 16 * 1024);
     }
 
+    // 【補足】ツール応答の上限はちょうど 1MiB: 1MiB ちょうど（空白で水増し）なら受け付け、1 バイト超えると
+    // 413 managed_runtime_attestation_too_large（再試行不可）。エラーメッセージに操作名が入ることも確認する。
     @Test
     void boundsToolResponsesAtOneMiB() throws Exception {
         byte[] valid = JSON.writeValueAsBytes(findIn(toolSuite("execute"),
@@ -2248,6 +2475,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】共有フィクスチャの全エラーケースで、状態コードとエラーコードが保たれ、メッセージには操作名が入り、
+    // 「attestation」という無関係な語が混ざらないこと（エラー文言の流用ミスを検出する）。
     @Test
     void retainsTheSharedToolErrorCodes() throws Exception {
         for (String operation : List.of("execute", "status", "cancel")) {
@@ -2269,6 +2498,7 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】afterSequence（このシーケンス以降を返せというカーソル）が負なら送信前に拒否する。
     @Test
     void statusRejectsANegativeSequence() {
         assertThrows(IllegalArgumentException.class,
@@ -2278,6 +2508,8 @@ class HttpRuntimeTransportTest {
         assertNull(captured.get());
     }
 
+    // 【補足】状態コード → 分類名の期待値表（共有フィクスチャの分類規則を Java の switch 式で再現したもの）。
+    // Java 14+ の switch 式（case A, B -> 値）を使っている。
     private static String fixtureClassification(int status) {
         return switch (status) {
             case 401, 403 -> "credentials";
@@ -2287,6 +2519,7 @@ class HttpRuntimeTransportTest {
         };
     }
 
+    // 【補足】ツールフィクスチャの routes から、指定操作の定義（要求・応答のサイズ上限など）を取り出す。
     private JsonNode toolRoute(String route) {
         for (JsonNode candidate : toolSuite.required("routes")) {
             if (route.equals(candidate.required("key").textValue())) {
@@ -2318,6 +2551,9 @@ class HttpRuntimeTransportTest {
         return awaitToolFailure(operation, 5, TimeUnit.SECONDS);
     }
 
+    // 【補足】指定のツール操作（execute / status / cancel）を呼び、失敗することを確認してその RuntimeBrokerException を返す。
+    // Future.get は失敗を ExecutionException で包み、さらに CompletionException で包まれる場合もあるので、
+    // 中身を取り出してから型を確認している。
     private RuntimeBrokerException awaitToolFailure(String operation,
             long timeout, TimeUnit unit) {
         RuntimeLease lease = toolLease(server.getAddress().getPort());
@@ -2348,15 +2584,18 @@ class HttpRuntimeTransportTest {
         return (RuntimeBrokerException) cause;
     }
 
+    // 【補足】ツールフィクスチャの identity（トークン・リース ID・エポック）で、指定ポートに向けたリースを作る。
     private RuntimeLease toolLease(int port) {
         JsonNode identity = toolSuite.required("identity");
         return new RuntimeLease("runtime-01",
                 URI.create("http://127.0.0.1:" + port + "/"),
+                // 【補足】↑ 送信先（通常はスタブサーバーのポート）。
                 identity.required("token").textValue(),
                 identity.required("leaseId").textValue(),
                 identity.required("epoch").longValue());
     }
 
+    // 【補足】ツール系テストで共通に使う Runtime Session（フィクスチャの reference と同じ ID を持つ）。
     private static RuntimeSession toolSession() {
         return new RuntimeSession("harness-01", "runtime-session-01",
                 "bootstrap", new RuntimeScope("tenant-a", "workspace-a",
@@ -2364,6 +2603,8 @@ class HttpRuntimeTransportTest {
                         "sha256:" + "a".repeat(64), "session"));
     }
 
+    // 【補足】ツール v2 の標準的な実行参照。sessionId / promptId / callId / argsDigest の 4 キーが「識別子」で、
+    // toolName / input は execute 時だけ送られる中身。テストではこれをコピーして一部を書き換えて使う。
     private static Map<String, Object> toolReference() {
         Map<String, Object> reference = new LinkedHashMap<>();
         reference.put("sessionId", "runtime-session-01");
@@ -2376,6 +2617,9 @@ class HttpRuntimeTransportTest {
         return reference;
     }
 
+    // 【補足】attestation 応答の Runtime インスタンス ID・起動世代・リース ID・プロビジョン要求 ID・エポック（±1）の
+    // どれか 1 つでも Seed と違えば、別の Runtime の証明とみなして 409 managed_runtime_identity_conflict（再試行不可）。
+    // 古いエポック（-1）を受け入れると、過去のリース所有者になりすまされる恐れがあるため。
     @Test
     void rejectsAProofFromAnotherRuntimeLeaseOrProvision() throws IOException {
         String[][] changes = {
@@ -2412,6 +2656,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】渡した Seed とリースのトークン・リース ID・エポックが一致しなければ、HTTP を送る前に拒否する
+    // （200ms 待ってもサーバーに要求が届かない＝ requested ラッチが下りないことで確認）。
     @Test
     void refusesASeedThatDoesNotBindTheLease() throws InterruptedException {
         JsonNode identity = suite.required("identity");
@@ -2431,6 +2677,7 @@ class HttpRuntimeTransportTest {
         assertFalse(requested.await(200, TimeUnit.MILLISECONDS));
     }
 
+    // 【補足】境界値テスト: フィクスチャが定める上限と BODY_LIMIT_BYTES が一致し、ちょうど上限サイズの応答は受け付ける。
     @Test
     void acceptsAResponseOfExactlyTheLimit() throws Exception {
         assertEquals(suite.required("route").required("responseBodyLimitBytes")
@@ -2444,6 +2691,8 @@ class HttpRuntimeTransportTest {
         attest().toCompletableFuture().get(2, TimeUnit.SECONDS);
     }
 
+    // 【補足】1GiB を宣言して延々と送り続けるサーバーに対し、上限に達した時点で読むのをやめて 413 にし、
+    // 接続を閉じること（宣言された残りの本文を最後まで待たない）。サーバー側が IOException になることで確認する。
     @Test
     void stopsReadingAtTheLimitWithoutWaitingForTheDeclaredBody()
             throws Exception {
@@ -2489,6 +2738,8 @@ class HttpRuntimeTransportTest {
         }
     }
 
+    // 【補足】BoundedBodySubscriber（応答本文を上限付きで受け取る Flow.Subscriber 実装）は、最初から上限サイズ（8MiB）の
+    // バッファを確保せず、届いた量に応じて拡張すること。小さな応答のたびに 8MiB 確保するとメモリを浪費するため。
     @Test
     void growsTheResponseBufferWithTheBodyInsteadOfReservingTheCap() {
         // A checkpoint answer is a few hundred bytes under an 8 MiB cap.
@@ -2508,6 +2759,8 @@ class HttpRuntimeTransportTest {
         assertFalse(cancelled.get());
     }
 
+    // 【補足】上限を超える本文は、上限ちょうどまでを保持して overflow=true とし、残りは購読をキャンセルする。
+    // 下の assertTruncatedAtTheCap(上限, 送信長, チャンクサイズ) を、バッファ拡張の各パターンで呼んでいる。
     @Test
     void keepsExactlyTheCapOfAnOversizedBodyAndCancelsTheRest() {
         // The delivery that crosses the cap fits only in part: without
@@ -2520,6 +2773,7 @@ class HttpRuntimeTransportTest {
         assertTruncatedAtTheCap(100_000, 100_001, 100_001);
     }
 
+    // 【補足】上限ちょうどの先頭バイト列だけが残り、overflow と cancel が立ち、容量が上限を超えていないことを確認する。
     private static void assertTruncatedAtTheCap(int limit, int length,
             int chunk) {
         byte[] sent = pattern(length);
@@ -2535,6 +2789,8 @@ class HttpRuntimeTransportTest {
         assertEquals(limit, subscriber.capacity());
     }
 
+    // 【補足】HTTP クライアントの代わりに、本文を指定チャンクに分けて onNext で直接流し込むヘルパー。
+    // Flow.Subscription（Java 9 の Reactive Streams 互換 API）のスタブで cancel が呼ばれたかを記録する。
     private static HttpRuntimeTransport.BoundedBodySubscriber deliver(
             int limit, byte[] body, int chunk, AtomicBoolean cancelled) {
         HttpRuntimeTransport.BoundedBodySubscriber subscriber =
@@ -2567,11 +2823,14 @@ class HttpRuntimeTransportTest {
         return bytes;
     }
 
+    // 【補足】attestation 要求に 307 リダイレクトが返っても追わず、502 managed_runtime_incompatible（再試行不可）にする。
+    // リダイレクト先（本物のスタブサーバー）には要求が届かない（captured が null）ことも確認する。
     @Test
     void doesNotFollowRedirects() throws Exception {
         reply.set(json(200, JSON.writeValueAsBytes(successBody())));
         String target = "http://127.0.0.1:" + server.getAddress().getPort()
                 + HttpRuntimeTransport.PATH;
+        // 【補足】↑ リダイレクト先として、正しい応答を返すスタブサーバーの attestation パスを指定する。
         HttpServer moved = HttpServer.create(
                 new InetSocketAddress("127.0.0.1", 0), 0);
         moved.createContext("/", exchange -> {
@@ -2606,6 +2865,8 @@ class HttpRuntimeTransportTest {
                 identity.required("token").textValue());
     }
 
+    // 【補足】attestation フィクスチャの identity から Seed を組み立てて attest を呼ぶ。Seed のリース ID・エポック・
+    // トークンだけ差し替えられるようにして、Seed とリースの不一致を試せるようにしている。
     private CompletionStage<RuntimeAttestation> attest(
             HttpRuntimeTransport client, int port, String seedLeaseId,
             long seedEpoch, String seedToken) {
@@ -2640,6 +2901,7 @@ class HttpRuntimeTransportTest {
         return new RuntimeLease(
                 identity.required("runtimeInstanceId").textValue(),
                 URI.create("http://127.0.0.1:" + port + "/"),
+                // 【補足】↑ 指定ポートに向けたリース（エポックは引数で上書き可能）。
                 identity.required("token").textValue(),
                 identity.required("leaseId").textValue(), epoch);
     }
@@ -2652,6 +2914,7 @@ class HttpRuntimeTransportTest {
         return awaitFailure(transport, server.getAddress().getPort(), label);
     }
 
+    // 【補足】attestation が失敗することを確認し、原因の RuntimeBrokerException を取り出して返す共通ヘルパー。
     private RuntimeBrokerException awaitFailure(HttpRuntimeTransport client,
             int port, String label) {
         ExecutionException thrown = assertThrows(ExecutionException.class,
@@ -2671,6 +2934,8 @@ class HttpRuntimeTransportTest {
                 .required("body").deepCopy();
     }
 
+    // 【補足】成功応答の指定フィールドを、任意の数値表記（"2.0000000000000001" など）に置き換えた生 JSON を作る。
+    // 一旦 "@" という文字列を入れてシリアライズし、"\"@\"" を表記どおりの文字列に置換する。
     private byte[] successBodyWith(String field, String number)
             throws IOException {
         ObjectNode body = successBody();
@@ -2703,6 +2968,7 @@ class HttpRuntimeTransportTest {
         return new Reply(status, body, "no-store", "application/json");
     }
 
+    // 【補足】スタブサーバーが返す応答の計画（状態コード・本文・Cache-Control・Content-Type）。
     private record Reply(int status, byte[] body, String cacheControl,
             String contentType) {
     }

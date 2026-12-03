@@ -18,6 +18,11 @@ import { wrapAnsi } from '../../../ink/wrapAnsi.js';
 import { FEED_MARKER } from '../../constants/feedGrammar.js';
 import { INDENT } from '../../constants/messageLayout.js';
 
+// 【補足】このファイルの役割: モデルの「思考（thinking / reasoning）」の要約を、本文とは区別した縦線付きの欄に表示する。
+// 推論系モデルは回答の前に思考過程を出力することがあり、core はそれを ThoughtSummary（subject=見出し, description=本文）として渡す。
+// 呼び出し元: HistoryItemDisplay.tsx（履歴項目の type が 'thinking' のとき）。
+// 高さ制限モード（constrainHeight）では、長い思考を「先頭 2 行 + … +N rows + 末尾 3 行」に折りたたむ。
+
 interface ThinkingMessageProps {
   thought: ThoughtSummary;
   terminalWidth: number;
@@ -38,6 +43,7 @@ const THINKING_HEAD_ROWS = 2;
 /** Visual rows to show at the bottom when collapsed */
 // 折りたたんだときに末尾に残す表示行。
 const THINKING_TAIL_ROWS = 3;
+// 【補足】表示行数がこの値（2+3=5）以下なら折りたたんでも隠す行が無いので、折りたたまない。
 const FOLD_THRESHOLD = THINKING_HEAD_ROWS + THINKING_TAIL_ROWS;
 const EXPAND_KEY = formatCommand(Command.SHOW_MORE_LINES);
 
@@ -71,6 +77,8 @@ function computeVisualWrap(
   contentWidth: number,
   shouldFold: boolean,
 ): VisualWrapResult {
+  // 【補足】hard:true は単語の途中でも幅で強制的に折り返す、trim:true は行頭/行末の空白を詰める指定。
+  // 端末の自動折り返しに任せず自前で折り返すことで、「何行目までを表示するか」を正確に数えられる。
   const joined = lines.join('\n');
   const wrapped = wrapAnsi(joined, contentWidth, {
     hard: true,
@@ -91,6 +99,8 @@ function computeVisualWrap(
   };
 }
 
+// 【補足】思考の見出しと本文を表示用の行配列に整える。
+// エスケープされた改行（文字列 "\\n"）を本物の改行に直し、空行や「...」だけの行（ノイズ）を除く。
 export function normalizeThoughtLines(thought: ThoughtSummary): string[] {
   const subject = normalizeEscapedNewlines(thought.subject).trim();
   const description = normalizeEscapedNewlines(thought.description).trim();
@@ -117,6 +127,7 @@ export function normalizeThoughtLines(thought: ThoughtSummary): string[] {
   return lines;
 }
 
+// 【補足】表示すべき内容があるかどうか。HistoryItemDisplay などで空の思考項目を描画しないための判定に使う【推測】。
 export function hasRenderableThought(thought: ThoughtSummary): boolean {
   return normalizeThoughtLines(thought).length > 0;
 }
@@ -139,6 +150,8 @@ export const ThinkingMessage: React.FC<ThinkingMessageProps> = ({
     [fullLines, contentWidth, constrainHeight],
   );
   const isFolded = wrap.headRows !== null;
+  // 【補足】isFirstThinking は連続する思考項目の最初だけ見出し（thinkingHeader）を出すためのフラグ。
+  // 折りたたみ時の `wrap.headRows!` の `!` は「null ではない」とコンパイラに伝える非 null アサーション（isFolded で確認済み）。
 
   if (fullLines.length === 0) {
     return null;

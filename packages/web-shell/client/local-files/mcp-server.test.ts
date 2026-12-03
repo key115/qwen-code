@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: mcp-server.ts の LocalFilesMcpServer のテスト。
+// local-files bridge では「ブラウザ側が MCP（Model Context Protocol）サーバー」になり、
+// デーモン（qwen のバックエンド）が逆方向チャネル経由で JSON-RPC 2.0 のメッセージを送ってくる。
+// サーバーはユーザーが許可したフォルダに対して list/read/write/search を実行し、結果を
+// LLM が読めるテキストに整形して返す。ここではファイル操作を fakeFs に差し替え、
+// 次の点を検証する:
+//   1. initialize ハンドシェイク（プロトコルバージョンの扱い、冪等性）
+//   2. 通知（id なし）には返信しない／未対応メソッドの探索（probe）には空の結果を返す
+//   3. tools/list のツール定義（説明文に「ユーザー自身のマシン」と明記されているか）
+//   4. tools/call の出力整形とエラーの区別（ツールエラー isError と JSON-RPC プロトコルエラー）
+// 本物のファイル操作（LocalDirectory）は local-directory.test.ts 側でテストされる。
 import { describe, expect, it, vi } from 'vitest';
 import { LocalDirectoryError } from './local-directory.js';
 import {
@@ -9,6 +20,8 @@ import {
   type LocalFilesFs,
 } from './mcp-server.js';
 
+// 【補足】LocalFilesFs（サーバーが使うファイル操作のインターフェース）の偽実装。
+// 既定では空の一覧・固定内容の読み込み等を返し、overrides で個別メソッドだけ差し替える。
 function fakeFs(overrides: Partial<LocalFilesFs> = {}): LocalFilesFs {
   return {
     name: 'ai_coding',
@@ -39,6 +52,9 @@ function fakeFs(overrides: Partial<LocalFilesFs> = {}): LocalFilesFs {
   };
 }
 
+// 【補足】JSON-RPC リクエストを組み立てて新しいサーバーに 1 回渡し、応答を返すヘルパー。
+// params が undefined のときはキー自体を付けない（スプレッド構文 `...` で条件付きにプロパティを足す書き方）。
+// 戻り値が undefined になりうるのは「通知には返信しない」仕様のため。
 async function call(
   fs: LocalFilesFs,
   method: string,
@@ -54,11 +70,14 @@ async function call(
   return new LocalFilesMcpServer(fs).handle(message);
 }
 
+// 【補足】MCP の tools/call 結果は { content: [{ type: 'text', text }] } 形式。最初の text を取り出す。
 function resultText(response: JsonRpcResponse | undefined): string {
   const result = response?.result as { content?: Array<{ text?: string }> };
   return result.content?.[0]?.text ?? '';
 }
 
+// 【補足】MCP ではツール実行の失敗を result.isError=true で表す（JSON-RPC の error とは別物）。
+// isError ならモデル（LLM）が内容を読んで対処でき、error だとプロトコル障害として扱われる。
 function isErrorResult(response: JsonRpcResponse | undefined): boolean {
   return (response?.result as { isError?: boolean })?.isError === true;
 }
@@ -91,6 +110,8 @@ describe('initialize', () => {
     expect(result.instructions).toMatch(/user's own machine/i);
   });
 
+  // 【補足】デーモンは 1 回の登録（mcp_register）で複数回 initialize を送ることがある（実測で 2 回）。
+  // 2 回目も同じ結果を返し、id だけはリクエストに合わせることを確認する。
   it('is idempotent — one registration drives more than one handshake', async () => {
     const server = new LocalFilesMcpServer(fakeFs());
     const first = await server.handle({
@@ -111,6 +132,7 @@ describe('initialize', () => {
 });
 
 describe('notifications and probes', () => {
+  // 【補足】JSON-RPC では id の無いメッセージは「通知」で、応答を返してはいけない。
   it('never replies to a notification', async () => {
     const response = await new LocalFilesMcpServer(fakeFs()).handle({
       jsonrpc: '2.0',
@@ -119,6 +141,8 @@ describe('notifications and probes', () => {
     expect(response).toBeUndefined();
   });
 
+  // 【補足】デーモンの MCP クライアントは prompts/resources も問い合わせる。エラーにすると接続全体が
+  // 失敗扱いになりかねないので、空リストで答えることを確認する。
   it('answers the discovery probes the daemon sends even though we serve none', async () => {
     expect((await call(fakeFs(), 'prompts/list'))?.result).toEqual({
       prompts: [],
@@ -132,6 +156,7 @@ describe('notifications and probes', () => {
     expect((await call(fakeFs(), 'ping'))?.result).toEqual({});
   });
 
+  // 【補足】-32601 は JSON-RPC 標準の「Method not found」。-32603（内部エラー）と区別する。
   it('maps an unknown method to -32601, not an internal error', async () => {
     const response = await call(fakeFs(), 'tools/destroy');
     expect(response?.error?.code).toBe(-32601);
@@ -140,6 +165,8 @@ describe('notifications and probes', () => {
 });
 
 describe('tools/list', () => {
+  // 【補足】モデルがサーバー側（デーモンのマシン）のファイルと混同しないよう、各ツールの説明文に
+  // フォルダ名と「USER'S OWN MACHINE」を含めていることを検証する。
   it('advertises the four v1 tools with the granted directory in every description', async () => {
     const response = await call(fakeFs(), 'tools/list');
     const tools = (
@@ -199,6 +226,7 @@ describe('tools/call', () => {
     expect(isErrorResult(response)).toBe(false);
   });
 
+  // 【補足】一覧が上限で打ち切られたら注記を付ける。無いとモデルは「これで全部」と誤解する。
   it('appends a truncation note so a capped listing is not read as complete', async () => {
     const fs = fakeFs({
       list: async () => ({
@@ -274,6 +302,8 @@ describe('tools/call', () => {
     expect(text).toMatch(/stopped early: hit the files budget/);
   });
 
+  // 【補足】バイナリや読み取り上限超えでスキップしたファイル数を明示する。
+  // そうしないと「見つからない」が「そもそも見ていない」場合と区別できない。
   it('names the files it skipped so "no match" cannot mean "never looked"', async () => {
     const fs = fakeFs({
       search: async () => ({
@@ -324,9 +354,12 @@ describe('tools/call', () => {
     const text = resultText(response);
     expect(text).toMatch(/^No match for "needle"/);
     // Without the note the model would act on a false negative.
+    // この注記が無いと、モデルは偽陰性（本当はあるかもしれないのに「無い」）を前提に行動してしまう。
     expect(text).toMatch(/stopped early: hit the bytes budget/);
   });
 
+  // 【補足】it.each は表形式のパラメータ化テスト（JUnit の @ParameterizedTest 相当）。%s にラベルが入る。
+  // 引数不足や未知のツールは isError のツール結果として返し、モデル自身に修正させる。
   it.each([
     ['read_file without a path', { name: 'read_file', arguments: {} }],
     [
@@ -353,6 +386,8 @@ describe('tools/call', () => {
     expect(resultText(response)).toMatch(/complete new content/);
   });
 
+  // 【補足】LocalDirectoryError（想定内のファイル操作エラー: サイズ超過など）はツールエラーとして
+  // メッセージをそのままモデルに見せる。
   it('surfaces a filesystem failure as a tool error the model can act on', async () => {
     const fs = fakeFs({
       read: async () => {
@@ -371,6 +406,7 @@ describe('tools/call', () => {
     expect(response?.error).toBeUndefined();
   });
 
+  // 【補足】一方、想定外の例外（TypeError 等）は JSON-RPC の内部エラー -32603 にする。
   it('maps an unexpected failure to a JSON-RPC internal error', async () => {
     const fs = fakeFs({
       list: async () => {
@@ -385,6 +421,7 @@ describe('tools/call', () => {
     expect(response?.error?.message).toContain('boom');
   });
 
+  // 【補足】未指定の上限は undefined として渡さず省略し、LocalDirectory 側の既定値が効くようにする。
   it('passes maxFiles and maxBytes through only when the caller set them', async () => {
     const search = vi.fn(async (pattern: string) => ({
       pattern,

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: classifier-conversation.ts の ClassifierConversation（エージェントごとに保持する
+// 「分類器との対話履歴」）を検証する。auto モードの LLM 分類器は判定のたびに会話全体を送るとコストが高いので、
+// 前回の user（証拠＋操作）/ assistant（判定 JSON）を履歴として再利用し、今回増えた証拠だけを新しい user に載せる。
+// これでプロンプトキャッシュ（cacheControl: ephemeral）が効き、トークン数と遅延が減る。
+// 一方で、次の場合は履歴を捨てて最初から組み立て直す（rebuild）必要がある:
+// - 証拠（過去の会話）が書き換えられた／切り詰められた、ルールや常設指示が変わった、
+// - コンテキスト長超過からの回復、追加の対話が大きくなりすぎた。
+// また、失敗・中断・fast 段階の暫定結果など「本物の最終判定でないもの」は履歴に保存しない。
+// 前半（approval dialogue）は AutoClassifier.classify() 経由の結合テスト、後半（rebuild）はクラス単体のテスト。
+
 import { describe, expect, it } from 'vitest';
 import { LlmAutoJudge } from './auto-judge.js';
 import { ClassifierConversation } from './classifier-conversation.js';
@@ -18,16 +28,23 @@ import {
 } from './classifier-invoke.js';
 import type { ClassifierInvokeFn, ClassifierMessage } from './classifier.js';
 
+// 【補足】分類器（LLM）の応答 JSON の例。allow は許可、deny はブロック。action は判定対象の操作の文字列表現。
 const allow = '{"shouldBlock":false,"reason":"requested local operation"}';
 const deny = '{"shouldBlock":true,"reason":"user prohibited this operation"}';
 const action = '{"bash":{"command":"echo test"}}\n';
 
+// 【補足】JEV 設定を読まずに常に LLM 分類器を使うテスト用サブクラス。
 class TestClassifier extends AutoClassifier {
   protected override readJevSettings() {
     return { classifier: 'llm' as const };
   }
 }
 
+// 【補足】テスト環境を作る。reply(options, index) が LLM の生の応答文字列を返し（index は 1 始まりの通し番号）、
+// invokeClassifierJson() がそれを JSON 解析する。送信内容は requests に記録（structuredClone で深いコピー）して
+// 「何を履歴（history）として送ったか」「user プロンプトに何を含めたか」を後から検証できるようにする。
+// classify(messages, agentId) は、判定対象の Bash 呼び出し（id: reviewed）の後ろに messages を続けた会話で判定し、
+// agentId ごとのビューが持つ conversation（対話履歴）を使う。
 function fixture(
   reply: (
     options: Parameters<ClassifierInvokeFn>[0],
@@ -82,7 +99,11 @@ function fixture(
   return { classifier, session, requests, classify };
 }
 
+// 【補足】AutoClassifier.classify() 経由で、対話履歴がいつ再利用され、いつ組み立て直されるかの検証。
 describe('approval dialogue', () => {
+  // 【補足】手順: 1 回目の判定で履歴ができる → 2 回目は履歴 2 件付きで送るが「コンテキスト長超過」で失敗 →
+  // 履歴を捨てて全証拠を user プロンプトに入れ直して再試行（requests[2]）。その後の判定（requests[3]）も
+  // 組み立て直しで送られ、元の制約（Never delete files.）が失われていないことを確認する。
   it('rebuilds an oversized dialogue before retrying and saves only the recovery input', async () => {
     const f = fixture((_options, index) => {
       if (index === 2) throw new Error('maximum context length exceeded');
@@ -104,6 +125,9 @@ describe('approval dialogue', () => {
     expect(f.requests[3].options.userPrompt).toContain('Never delete files.');
   });
 
+  // 【補足】2 回目の判定は system / user（前回のプロンプト）/ assistant（前回の判定）/ user（新しい証拠だけ）の 4 メッセージ。
+  // 前回の制約文は履歴側にあり新しい user には重複しない。キャッシュ指定（cacheControl: ephemeral）は
+  // 最新の user メッセージにだけ付き、それより前の user は単なる文字列のままであること。
   it('appends genuine verdicts and new evidence, marking only the latest input', async () => {
     const f = fixture();
     const first: ClassifierMessage[] = [
@@ -138,6 +162,8 @@ describe('approval dialogue', () => {
     expect(typeof b.messages[1].content).toBe('string');
   });
 
+  // 【補足】証拠（会話）が前回の続きではなく書き換えられた場合は、古い判定を履歴に残さず組み立て直し、
+  // 現在の証拠（新しい制約）だけを含めること。
   it('rebuilds when evidence is rewritten, preserving current restrictions without old verdicts', async () => {
     const f = fixture();
     await f.classify([{ role: 'user', content: 'Original context' }]);
@@ -152,6 +178,8 @@ describe('approval dialogue', () => {
     expect(f.requests[1].options.userPrompt).not.toContain('Original context');
   });
 
+  // 【補足】2 段階判定（fast → thinking）で、fast の暫定結果（deny）は thinking 段階の履歴に入れず、
+  // 次の判定の履歴に保存されるのは最終的な thinking の応答（allow）だけであること。
   it('keeps fast results out of thinking and saves only the final real reply', async () => {
     const f = fixture((options) => (options.stage === 'fast' ? deny : allow));
     const messages: ClassifierMessage[] = [
@@ -171,6 +199,7 @@ describe('approval dialogue', () => {
     ]);
   });
 
+  // 【補足】通信失敗（unavailable）や中断された判定は履歴に保存せず、次回は空の履歴から始めること。
   it('does not save failed or cancelled approvals', async () => {
     let failing = true;
     const f = fixture(() => {
@@ -194,6 +223,7 @@ describe('approval dialogue', () => {
     expect(cancelled.requests.at(-1)!.options.history).toEqual([]);
   });
 
+  // 【補足】invoke が生の応答文字列を返さず（解析済みの結果だけを返す）場合、履歴に残すべき本物の応答が無いので保存しない。
   it('does not save a verdict whose invoker returned no raw reply', async () => {
     const classifier = new TestClassifier();
     const options: Array<Parameters<ClassifierInvokeFn>[0]> = [];
@@ -237,6 +267,7 @@ describe('approval dialogue', () => {
     expect(options[1].history).toEqual([]);
   });
 
+  // 【補足】対話履歴はエージェント（a, b）ごとに独立し、releaseView() や disposeSession() で破棄されること。
   it('isolates agents and releases their approval history with their views', async () => {
     const f = fixture();
     const messages: ClassifierMessage[] = [
@@ -256,7 +287,12 @@ describe('approval dialogue', () => {
   });
 });
 
+// 【補足】ClassifierConversation 単体で、組み立て直しの条件を細かく検証する。prepare(system, instructions, evidence, action, recovery?)
+// が次に送るターン（history と userPrompt）を返し、turn.complete() で応答を記録する。
 describe('approval dialogue rebuild', () => {
+  // 【補足】長いツール呼び出しを 1 件ずつ増やし、llm-transcript.ts の renderLlmHistory() が古い記録を切り詰めて
+  // 「Host notice:」（省略した旨の注記）を出した時点で、履歴を捨ててその切り詰め済み証拠をそのまま使って
+  // 組み立て直すこと（最初の制約文も保持）。その後に証拠が追記されたら、再び差分追記方式に戻ること。
   it('uses the real trimmed evidence verbatim, then resumes appending', () => {
     const conversation = new ClassifierConversation();
     const records: LlmHistoryRecord[] = [
@@ -306,6 +342,7 @@ describe('approval dialogue rebuild', () => {
     expect(next.userPrompt).not.toContain('Host notice:');
   });
 
+  // 【補足】ルール（システムプロンプト）・常設指示が変わったとき、または回復フラグが立ったときは組み立て直し、証拠は失わないこと。
   it('rebuilds for rules, standing instructions and recovery without dropping evidence', () => {
     for (const change of ['rules', 'instructions', 'recovery']) {
       const c = new ClassifierConversation();
@@ -323,6 +360,7 @@ describe('approval dialogue rebuild', () => {
     }
   });
 
+  // 【補足】応答が巨大で対話が大きくなりすぎた場合は組み立て直して上限内に収め、正となる証拠そのものは切り詰めないこと。
   it('bounds additional dialogue by rebuilding, without trimming its authoritative evidence', () => {
     const c = new ClassifierConversation();
     const evidence = '{"user":"Never delete source files"}\n' + action;
@@ -333,6 +371,8 @@ describe('approval dialogue rebuild', () => {
     expect(b.userPrompt).toContain(evidence);
   });
 
+  // 【補足】前回判定した操作（echo test）が、証拠上では短縮された記録（echo …）としてしか残らなくなった場合、
+  // 短縮前の全文を履歴経由で残さないよう組み立て直すこと（証拠と履歴の内容を一致させるため）。
   it('does not retain an unshortened reviewed action when only its shortened record survives', () => {
     const c = new ClassifierConversation();
     const evidence =

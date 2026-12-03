@@ -27,6 +27,16 @@
 //! 新しい端末に対応するには、クラス名の接頭辞を
 //! [`TERMINAL_CLASS_PREFIXES`] に追加し、テストにも確認用の例を加える。
 
+// 【補足】このファイルの役割:
+// AI エージェントが `type_text` ツールで文字入力するとき、対象ウィンドウが端末かどうかで
+// 配送方法（バックグラウンドの PostMessage か、前面での SendInput か、拒否か）を決める判定部分。
+// - 主な呼び出し元: tools/impl_.rs の type_text 処理が type_text_policy() を呼び、
+//   Unsupported なら native_consolehost_type_text_error() のエラーを返し、
+//   ForegroundRequired なら background_unavailable を返して前面モードでの再試行を促す。
+// - クラス名による判定（文字列の前方一致）と、実際の HWND からクラス名を読む部分を分けてあるので、
+//   判定ロジックは Windows 以外の環境でも単体テストできる。
+// macOS / Linux 版にも同名の terminal.rs があり、それぞれバンドル ID やプロセス名で判定している。
+
 /// Window class names (or class-name prefixes) of Windows terminal
 /// hosts. PostMessage(WM_CHAR) is unreliable against any class on
 /// this list; the `type_text` tool falls back to SendInput Unicode
@@ -68,6 +78,11 @@ pub const TERMINAL_CLASS_PREFIXES: &[&str] = &[
 ///
 /// このクラスのウィンドウに `type_text` の入力が
 /// 届くと判断できる、既知の配送経路があるかどうか。
+///
+/// 【補足】各値の意味:
+/// - `Supported`: 通常の経路で入力してよい。
+/// - `ForegroundRequired`: 端末なのでバックグラウンド（PostMessage）では届かない。前面モードが必要。
+/// - `Unsupported`: どちらのモードでも届いたことを確認できないため拒否する（ARM64 の ConsoleHost）。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TypeTextPolicy {
     Supported,
@@ -103,6 +118,12 @@ pub fn class_matches_terminal(class_name: &str) -> bool {
 /// プロンプトに変化がなくても、入力キューがすべての `KEYEVENTF_UNICODE` パケットを
 /// 受理済みと報告する場合がある。ドライバーにはこの画面への配送を独立して
 /// 確かめる手段がないので、フォアグラウンドでも成功とはせず、操作を拒否する。
+///
+/// 【補足】判定の優先順位:
+/// 1. ARM64 かつ ConsoleHost → Unsupported（前面でも拒否）。
+/// 2. 端末クラスかつバックグラウンド指定 → ForegroundRequired。
+/// 3. それ以外（端末を前面で、または端末以外） → Supported。
+/// `windows_arm64` を引数で受けるのは、実機のアーキテクチャに依存せずテストできるようにするため。
 pub(crate) fn type_text_policy_for_class(
     class_name: &str,
     foreground: bool,
@@ -129,6 +150,8 @@ pub(crate) fn type_text_policy(hwnd: u64, foreground: bool) -> TypeTextPolicy {
     type_text_policy_for_class(&class, foreground, cfg!(target_arch = "aarch64"))
 }
 
+// 【補足】`#[cfg(...)]` は Rust の条件付きコンパイル（Java にはない仕組み）。Windows 以外の
+// ビルドでも型チェックやテストが通るよう、同じシグネチャの常に Supported を返す版を用意している。
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn type_text_policy(_hwnd: u64, _foreground: bool) -> TypeTextPolicy {
     TypeTextPolicy::Supported
@@ -147,6 +170,10 @@ pub(crate) fn native_consolehost_type_text_error(
     native_consolehost_type_text_error_for_class(class)
 }
 
+// 【補足】拒否結果の本体。人間向けメッセージに加え、エージェントが機械的に判断できるよう
+// 構造化データ（code / effect / retryable / alternative_route）を付ける。retryable=false と
+// alternative_route="process_or_pty" で「同じ操作を再試行せず、プロセス実行や PTY を使え」と伝える。
+// テストからも呼べるよう `any(test, target_os = "windows")` でコンパイル対象にしている。
 #[cfg(any(test, target_os = "windows"))]
 fn native_consolehost_type_text_error_for_class(
     class: String,
@@ -197,6 +224,14 @@ pub fn is_terminal_hwnd(_hwnd: u64) -> bool {
     false
 }
 
+// 【補足】テストの概要:
+// - matches_documented_terminal_classes / rejects_non_terminal_classes: 前方一致判定が
+//   端末を拾い、Chrome・メモ帳・WPF・GTK などの一般アプリを誤判定しないことを確認する。
+// - windows_terminal_and_mintty_present: 不具合報告の発端となった 3 種類の回帰防止。
+// - native_consolehost_refuses_both_delivery_modes: ARM64 の ConsoleHost は前面でも拒否され、
+//   拒否結果の構造化データが規定どおりであること（x64 なら前面で許可）を確認する。
+// - other_terminals_still_allow_foreground_delivery: ARM64 でも ConsoleHost 以外の端末は
+//   前面なら入力でき、背景なら ForegroundRequired になることを確認する。
 #[cfg(test)]
 mod tests {
     use super::*;

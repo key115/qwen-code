@@ -20,6 +20,20 @@ import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { getWorkflowJob, getWorkflowStep } from './workflow-helpers.js';
 
+// 【補足】このファイルの役割: デスクトップアプリのリリースワークフロー
+// .github/workflows/desktop-release.yml と、成果物を Aliyun OSS（Alibaba Cloud のオブジェクト
+// ストレージ、中国向けのダウンロードミラー）へ同期する再利用可能ワークフロー
+// .github/workflows/sync-desktop-to-oss.yml を検証するメタテスト。
+// 中心となる概念:
+//   - 「安定版フィード（stable feed）」: アプリの自動更新機能（Tauri updater）が参照する
+//     desktop-latest.json。GitHub の `desktop-latest` リリースと OSS の desktop/latest に置かれる
+//   - 「既に公開済み（already_published）」判定: 同じ版を再実行したとき、GitHub と OSS の両方が
+//     完全に公開済みならビルド以降を丸ごとスキップする（短絡 = short-circuit）
+// 検証方法は 2 種類: YAML 文字列/構造の確認と、偽の gh / curl を PATH に置いてステップの
+// シェルスクリプトを実際に bash で実行する「再現（replay）」。
+// getWorkflowJob / getWorkflowStep は ./workflow-helpers.js のヘルパーで、YAML テキストから
+// 指定ジョブ・ステップの部分文字列を切り出す。
+
 const releaseWorkflow = readFileSync(
   '.github/workflows/desktop-release.yml',
   'utf8',
@@ -40,8 +54,17 @@ const hasJq = (() => {
     return false;
   }
 })();
+// 【補足】再現テストは bash・POSIX パス・jq を前提にするので、Windows や jq の無い環境ではスキップする。
 const replayable = process.platform !== 'win32' && hasJq;
 
+// 【補足】prepare ジョブの「Check whether stable release is already published」ステップを
+// 実際に実行し、GITHUB_OUTPUT に書かれた最後の行（already_published=true/false）と標準出力を返す。
+// 偽コマンドの振る舞いは環境変数で切り替える:
+//   - RELEASE_STATE: 版付きリリース desktop-v1.2.3 の状態（stable/draft/prerelease/malformed/missing）
+//   - GH_FEED_STATE: GitHub 側フィードの内容（current=1.2.3 / different=1.2.2 / malformed / missing）
+//   - OSS_FEED_STATE: OSS 側フィード（上と同様 + flaky = 1 回目だけ失敗し、リトライで成功）
+// 偽 curl はリトライ回数・タイムアウト等の引数が期待どおりかも `[ ... ]` で検査し、違えば失敗する
+// （set -e により、条件が偽なら即終了）。overrides で既定の環境変数を上書きしてケースを作る。
 function runAlreadyPublishedProbe(overrides = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'desktop-release-probe-'));
   const bin = join(directory, 'bin');
@@ -196,6 +219,11 @@ const feedUpdateStep = releaseYaml.jobs.publish.steps.find(
 
 // Replays the feed step against a gh stub that records every call, so the
 // order and arguments of upload/edit/create are checked, not the script text.
+// フィード更新ステップを、すべての呼び出しを記録する gh スタブに対して再現実行する。
+// これにより、スクリプトの文字列ではなく upload/edit/create の順序と引数を検証できる。
+// 【補足】偽 gh は呼び出しごとに連番ファイルへ引数を NUL 区切りで保存する。戻り値の calls は
+// 呼び出し順に並べた引数配列の配列。FEED_VERSION で既存フィードの版（'missing' なら存在しない）、
+// EDIT_FAILS で `gh release edit` の失敗を模擬する。
 function runFeedUpdate(overrides) {
   const directory = mkdtempSync(join(tmpdir(), 'desktop-feed-update-'));
   const bin = join(directory, 'bin');
@@ -252,6 +280,9 @@ esac
 }
 
 describe('Desktop OSS mirror workflow', () => {
+  // 【補足】短絡の配線を YAML 構造で確認: 公開済みチェックは版の決定後に実行され、その出力が
+  // prepare ジョブの output となり、build / publish / sync-oss の各ジョブが
+  // `already_published != 'true'` を条件に持つこと。Electron ブリッジ用の入力はこの判定に使わない。
   it('short-circuits only after the stable GitHub and OSS publication is complete', () => {
     const prepare = releaseYaml.jobs.prepare;
     const published = prepare.steps.find(
@@ -297,6 +328,11 @@ describe('Desktop OSS mirror workflow', () => {
     );
   });
 
+  // 【補足】公開済み判定の保守性（conservative）を網羅的に確認する表。true（スキップ）になるのは
+  // 版付きリリースが安定版で、GitHub と OSS の両フィードが同じ版 1.2.3 を指す場合だけ
+  // （OSS の一時失敗はリトライで回復すれば可、Electron ブリッジの指定は無関係）。
+  // それ以外の曖昧・異常・dry run・draft・prerelease・clobber（上書き）指定はすべて false
+  // （= 通常どおりビルドする）。誤ってスキップすると公開が欠けるため、迷ったら実行する側に倒す。
   it.skipIf(!replayable).each([
     ['completed stable dispatch', {}, 'already_published=true'],
     [
@@ -386,6 +422,7 @@ describe('Desktop OSS mirror workflow', () => {
     expect(runAlreadyPublishedProbe(overrides).output).toBe(expected);
   });
 
+  // 【補足】短絡しなかった場合、その理由を ::notice:: として出力すること（運用者が原因を把握できるように）。
   it.skipIf(!replayable).each([
     [
       'GitHub feed lags',
@@ -424,12 +461,16 @@ describe('Desktop OSS mirror workflow', () => {
     expect(stdout).toContain(reason);
   });
 
+  // 【補足】短絡した場合も、何をスキップしたかを ::notice:: で説明すること。
   it.skipIf(!replayable)('explains a successful short-circuit', () => {
     expect(runAlreadyPublishedProbe().stdout).toContain(
       '::notice::Desktop 1.2.3 is already published; skipping build, publish and sync-oss.',
     );
   });
 
+  // 【補足】OSS へミラーするのは公開済みの安定版だけ: PR では動かず、版番号の形式（X.Y.Z /
+  // SemVer のプレリリース接尾辞）を検証し、sync-oss は dry run・draft・prerelease を除外する。
+  // さらに secrets: inherit（全シークレットの引き渡し）を使わないこと。
   it('mirrors only published stable Desktop releases', () => {
     expect(syncWorkflow).not.toContain('pull_request:');
     expect(releaseWorkflow).toContain(
@@ -461,6 +502,8 @@ describe('Desktop OSS mirror workflow', () => {
     expect(syncOss).not.toContain('secrets: inherit');
   });
 
+  // 【補足】最小権限: ワークフロー全体は contents: read、再利用ワークフローには
+  // OSS のアクセスキー 2 つだけを明示的に渡す。
   it('passes only the OSS credentials into the reusable workflow', () => {
     expect(releaseWorkflow).toContain("permissions:\n  contents: 'read'");
     const syncOss = getWorkflowJob(releaseWorkflow, 'sync-oss');
@@ -476,6 +519,9 @@ describe('Desktop OSS mirror workflow', () => {
     }
   });
 
+  // 【補足】OSS 同期の順序: 1. 資産を検証して SHA256SUMS を作る 2. 版付きパス desktop/v<版> に
+  // アップロード 3. OSS 上でハッシュを検証 4. その後で初めて latest フィードを公開する。
+  // フィードを先に進めると、まだ存在しない資産を自動更新が取りに行ってしまうため。
   it('publishes verified versioned assets before advancing the OSS feed', () => {
     const sync = getWorkflowJob(syncWorkflow, 'sync');
     const prepare = getWorkflowStep(sync, 'Verify and prepare mirror assets');
@@ -484,6 +530,8 @@ describe('Desktop OSS mirror workflow', () => {
     );
     // Only the re-mirror path may treat a platform as optional; the artifact
     // path is a fresh build and must fail if a leg did not upload (#12806).
+    // プラットフォームの欠落を許容してよいのは再ミラー（re-mirror）経路だけ。artifact 経路は
+    // 新規ビルドなので、どれかの leg がアップロードしていなければ失敗しなければならない（#12806）。
     expect(prepare).toContain("SOURCE: '${{ steps.release.outputs.source }}'");
     expect(prepare).toContain(`if [ "$SOURCE" = 'release' ]; then`);
     expect(prepare).toContain(
@@ -501,6 +549,10 @@ describe('Desktop OSS mirror workflow', () => {
     // SOURCE=artifact fresh build whose arm64 leg failed to upload then
     // publishes the mirror feed without linux-aarch64 and exits 0 — #12806
     // again, with this test green.
+    // 部品の存在だけでなく「包含関係」を固定する: 許容する代入を、ガードの上にある無条件の宣言へ
+    // 引き上げても、上の文字列はすべて残り `if` ブロックが冗長になるだけ。しかしその場合、arm64 の
+    // leg がアップロードに失敗した SOURCE=artifact の新規ビルドが、linux-aarch64 の無いミラーフィードを
+    // 公開して終了コード 0 で終わる — このテストが緑のまま #12806 が再発する。
     expect(prepare).toContain(
       'manifest_args=()\n' +
         `          if [ "$SOURCE" = 'release' ]; then\n` +
@@ -511,6 +563,10 @@ describe('Desktop OSS mirror workflow', () => {
     // both survive a refactor that drops the expansion, and an unexpanded array
     // is not an error under `set -u` — the mirror would then die with
     // `found 0` on exactly the path this flag exists for.
+    // 部品だけでなく「効果」を固定する: 配列の展開を落とすリファクタリングをしても、宣言と `if` ガードは
+    // 両方残る。そして展開されない配列は `set -u` のもとでもエラーにならない — その場合ミラーは、
+    // まさにこのフラグが存在する理由である経路で `found 0` によって失敗する。
+    // 【補足】つまり "${manifest_args[@]}" が実際にマニフェスト生成コマンドへ渡されていることを確認する。
     expect(prepare).toMatch(
       /create-desktop-update-manifest\.mjs[\s\S]*?"\$\{manifest_args\[@\]}"/,
     );
@@ -545,12 +601,18 @@ describe('Desktop OSS mirror workflow', () => {
     ).toContain('cmp ');
   });
 
+  // 【補足】フィードを進めてよいのは GitHub の安定版フィードと一致する版だけ（sort -V で版比較し、
+  // 新しい版を古い版で上書きしない）。OSS 側も GitHub フィードと一致した場合（matches=true）だけ
+  // latest を公開・検証する。
   it('advances the OSS feed only for the current GitHub stable version', () => {
     const publish = getWorkflowJob(releaseWorkflow, 'publish');
     // The other side of the strictness split. A fresh build must never be able
     // to tolerate a missing leg: an operator unblocking a release by adding the
     // flag here would drop the key from the primary feed while the arm64 asset
     // still ships — #12806 again, with every test green and no step failing.
+    // 厳格さを分けたもう一方の側。新規ビルドは leg の欠落を決して許容してはならない: リリースを
+    // 通すために運用者がここへフラグを追加すると、arm64 の資産は出荷されるのにメインのフィードから
+    // そのキーが消える — すべてのテストが緑で、どのステップも失敗しないまま #12806 が再発する。
     const generateManifest = getWorkflowStep(
       publish,
       'Generate checksums and updater manifest',
@@ -564,6 +626,8 @@ describe('Desktop OSS mirror workflow', () => {
     );
     // The page notes link to the versioned release; the replay below sets the
     // tag itself, so only this pin notices the binding going missing.
+    // ページの説明文は版付きリリースへリンクする。下の再現テストはタグを自前で設定するので、
+    // この結び付き（env.RELEASE_TAG）が失われたことに気付けるのはこの固定だけ。
     expect(feedUpdateStep.env.RELEASE_TAG).toBe(
       '${{ needs.prepare.outputs.tag }}',
     );
@@ -597,6 +661,9 @@ describe('Desktop OSS mirror workflow', () => {
     ).toContain('if: "${{ steps.latest.outputs.matches == \'true\' }}"');
   });
 
+  // 【補足】フィード更新が正常に進むときに期待される gh 呼び出しの列:
+  // view（存在確認）→ download（現在の版を取得）→ upload（--clobber で上書き）→ edit（タイトル・
+  // 説明文を更新。--latest=false で GitHub の "Latest" 表示は奪わない）。
   const feedPageTitle = 'Qwen Code Desktop latest (v1.2.3)';
   const feedPageNotes = expect.stringContaining(
     'https://github.com/QwenLM/qwen-code/releases/tag/desktop-v1.2.3',
@@ -631,6 +698,7 @@ describe('Desktop OSS mirror workflow', () => {
     ],
   ];
 
+  // 【補足】既存フィードが古い版、または同じ版（再実行）なら、フィードを進めてページ文言も書き換える。
   it.skipIf(!replayable).each([
     ['an older feed', '1.2.2'],
     ['a same-version rerun', '1.2.3'],
@@ -640,6 +708,7 @@ describe('Desktop OSS mirror workflow', () => {
     );
   });
 
+  // 【補足】既存フィードの方が新しければ、view と download だけで止まり、上書きしない。
   it.skipIf(!replayable)(
     'leaves a newer feed and its page text untouched',
     () => {
@@ -649,6 +718,8 @@ describe('Desktop OSS mirror workflow', () => {
     },
   );
 
+  // 【補足】フィード本体の更新後にページ文言の edit だけ失敗しても、ジョブは失敗させず警告に留める
+  // （自動更新に必要なのはフィード JSON の方だから）。
   it.skipIf(!replayable)(
     'warns instead of failing when only the page text update fails',
     () => {
@@ -661,6 +732,7 @@ describe('Desktop OSS mirror workflow', () => {
     },
   );
 
+  // 【補足】フィード用リリースが無ければ、同じタイトル・説明文で新規作成する。
   it.skipIf(!replayable)(
     'creates a missing feed with the same page text',
     () => {
@@ -681,6 +753,7 @@ describe('Desktop OSS mirror workflow', () => {
     },
   );
 
+  // 【補足】再利用ワークフロー側でも、版の形式と draft/prerelease でないことを独立に検証する（多層防御）。
   it('sync workflow validates stable-only releases in the reusable job', () => {
     expect(syncWorkflow).not.toContain('pull_request:');
     const sync = getWorkflowJob(syncWorkflow, 'sync');
@@ -693,11 +766,15 @@ describe('Desktop OSS mirror workflow', () => {
     );
   });
 
+  // 【補足】アプリに組み込まれた自動更新の取得先（tauri.conf.json）と、同期先の既定 URL の
+  // オリジンが一致していること。ずれると更新が届かない。
   it('keeps the workflow default aligned with the shipped updater endpoint', () => {
     const firstEndpoint = tauriConfig.plugins.updater.endpoints[0];
     expect(syncWorkflow).toContain(new URL(firstEndpoint).origin);
   });
 
+  // 【補足】sync ジョブは main ブランチか、リリースイベントに追従する場合（follows_release）に実行できる。
+  // follows_release は省略可能（既定 false）な boolean 入力であること。
   it('admits the release path in the reusable sync job gate', () => {
     const sync = getWorkflowJob(syncWorkflow, 'sync');
     expect(sync).toContain(
@@ -711,6 +788,9 @@ describe('Desktop OSS mirror workflow', () => {
     );
   });
 
+  // 【補足】ソースコミットの妥当性確認: main からの実行か、公開済みリリースに追従する場合だけ許可する。
+  // リリースイベントではタグのコミット自体ではなく、その親（${sha}^）が main の祖先であることを
+  // git merge-base --is-ancestor で確認する（その順序も固定）。ビルドするのは元の sha のまま。
   it('resolves the release tag parent before the main ancestry check', () => {
     const source = getWorkflowStep(
       getWorkflowJob(releaseWorkflow, 'prepare'),
@@ -739,13 +819,17 @@ describe('Desktop OSS mirror workflow', () => {
     expect(source).not.toContain('sha="$ancestor"');
   });
 
+  // 【補足】フィードを上書きする publish ジョブは production-release 環境（承認ゲート付き）の後ろに置く。
   it('puts the feed-clobbering publish behind the deployment gate', () => {
     const publish = getWorkflowJob(releaseWorkflow, 'publish');
     expect(publish).toContain("environment:\n      name: 'production-release'");
   });
 });
 
+// 【補足】GitHub のリリース公開イベント（release: published）による自動リリース経路の検証。
 describe('Desktop release event', () => {
+  // 【補足】古い版（過去のタグ）をビルドする場合、pnpm-lock.yaml があれば pnpm、無ければ npm ci で
+  // 依存関係をインストールする（パッケージマネージャー移行前の版にも対応するため）。
   it('installs historical Qwen Code refs with their available lockfile', () => {
     const install = getWorkflowStep(
       getWorkflowJob(releaseWorkflow, 'build'),
@@ -759,6 +843,8 @@ describe('Desktop release event', () => {
     expect(install).toContain('npm ci --no-audit --progress=false');
   });
 
+  // 【補足】自動公開の条件: 本家リポジトリ、変数 RELEASE_DESKTOP_SYNC_PUBLISH が 'true'、タグが 'v' で
+  // 始まり、プレリリースでないこと。版・ref はリリースタグ名、なければ手動入力から取る。
   it('gates automatic publishing like the VS Code release workflow', () => {
     expect(releaseWorkflow).toContain("release:\n    types: ['published']");
     const prepare = getWorkflowJob(releaseWorkflow, 'prepare');

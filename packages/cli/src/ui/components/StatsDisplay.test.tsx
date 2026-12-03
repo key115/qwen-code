@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /stats コマンドや終了時サマリーで表示されるセッション統計
+// StatsDisplay（packages/cli/src/ui/components/StatsDisplay.tsx）のテスト。
+// 呼び出し元は HistoryItemDisplay.tsx（/stats の結果）と SessionSummaryDisplay.tsx（終了時）。
+// 検証の観点:
+// - データの有無に応じたセクション（Performance / Efficiency / User Agreement / Code Changes）の出し分け
+// - ツール成功率に応じた色分け（緑/黄/赤）をスナップショットで固定
+// - サブエージェント（subagent）ごとのモデル利用を「モデル名 (source)」の行として区別する表示
+// - タイトル指定時の表示と、グラデーション色が足りないテーマでもクラッシュしないこと
 import { render } from 'ink-testing-library';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StatsDisplay } from './StatsDisplay.js';
@@ -19,12 +27,19 @@ import { DEFAULT_THEME, themeManager } from '../themes/theme-manager.js';
 // Wraps a core metrics object as a ModelMetrics with a single `main` source
 // bucket, matching the shape produced by processing an API call with no
 // subagent attribution. Used to keep fixtures terse.
+//
+// 日本語
+// コアのメトリクスを、`main` ソースのバケット 1 つだけを持つ ModelMetrics に包む。
+// これはサブエージェントへの帰属がない API 呼び出しを処理した結果と同じ形になる。
+// テストデータ（fixture）を簡潔に書くために使う。
 const mainOnly = (core: ModelMetricsCore): ModelMetrics => ({
   ...core,
   bySource: { [MAIN_SOURCE]: core },
 });
 
 // Mock the context to provide controlled data for testing
+// テスト用に制御したデータを渡すため、コンテキストをモックする
+// 【補足】useSessionStats だけを差し替える部分モック（他のエクスポートは本物のまま）。
 vi.mock('../contexts/SessionContext.js', async (importOriginal) => {
   const actual = await importOriginal<typeof SessionContext>();
   return {
@@ -34,6 +49,8 @@ vi.mock('../contexts/SessionContext.js', async (importOriginal) => {
 });
 
 const useSessionStatsMock = vi.mocked(SessionContext.useSessionStats);
+// 【補足】NO_COLOR 環境変数をテスト前に消し（色付き出力でスナップショットを取るため）、
+// テスト後に元へ戻す。テーマもカスタムテーマを破棄して既定に戻し、テスト間の干渉を防ぐ。
 const originalNoColor = process.env['NO_COLOR'];
 
 beforeEach(() => {
@@ -50,6 +67,7 @@ afterEach(() => {
   themeManager.setActiveTheme(DEFAULT_THEME.name);
 });
 
+// 【補足】useSessionStats が指定のメトリクスを返すよう設定し、StatsDisplay を描画するヘルパー。
 const renderWithMockedStats = (metrics: SessionMetrics) => {
   useSessionStatsMock.mockReturnValue({
     stats: {
@@ -68,6 +86,8 @@ const renderWithMockedStats = (metrics: SessionMetrics) => {
 };
 
 describe('<StatsDisplay />', () => {
+  // 【補足】何も活動がない状態では Performance と Interaction Summary だけが出て、
+  // 効率セクションやモデル表（ヘッダー 'Model'）は出ないことを検証する。
   it('renders only the Performance section in its zero state', () => {
     const zeroMetrics: SessionMetrics = {
       models: {},
@@ -91,10 +111,11 @@ describe('<StatsDisplay />', () => {
     expect(output).toContain('Performance');
     expect(output).toContain('Interaction Summary');
     expect(output).not.toContain('Efficiency & Optimizations');
-    expect(output).not.toContain('Model'); // The table header
+    expect(output).not.toContain('Model'); // The table header （表のヘッダー）
     expect(output).toMatchSnapshot();
   });
 
+  // 【補足】2 つのモデルの行を持つ表が描画され、数値が 3 桁区切り（1,000 / 25,000）で表示されることを検証する。
   it('renders a table with two models correctly', () => {
     const metrics: SessionMetrics = {
       models: {
@@ -143,6 +164,7 @@ describe('<StatsDisplay />', () => {
     expect(output).toMatchSnapshot();
   });
 
+  // 【補足】モデル・ツール・判断（承認）データ・キャッシュがすべてある場合に全セクションが出ることを検証する。
   it('renders all sections when all data is present', () => {
     const metrics: SessionMetrics = {
       models: {
@@ -190,7 +212,9 @@ describe('<StatsDisplay />', () => {
     expect(output).toMatchSnapshot();
   });
 
+  // 【補足】データの有無でセクションを表示/非表示する条件分岐のテスト群。
   describe('Conditional Rendering Tests', () => {
+    // 【補足】ユーザーがツール実行の承認/拒否を一度もしていなければ「User Agreement」を出さない。
     it('hides User Agreement when no decisions are made', () => {
       const metrics: SessionMetrics = {
         models: {},
@@ -199,7 +223,7 @@ describe('<StatsDisplay />', () => {
           totalSuccess: 1,
           totalFail: 1,
           totalDurationMs: 123,
-          totalDecisions: { accept: 0, reject: 0, modify: 0 }, // No decisions
+          totalDecisions: { accept: 0, reject: 0, modify: 0 }, // No decisions （判断なし）
           byName: {
             'test-tool': {
               count: 2,
@@ -225,6 +249,7 @@ describe('<StatsDisplay />', () => {
       expect(output).toMatchSnapshot();
     });
 
+    // 【補足】キャッシュされたトークンが 0 なら「Efficiency & Optimizations」（節約効果）を出さない。
     it('hides Efficiency section when cache is not used', () => {
       const metrics: SessionMetrics = {
         models: {
@@ -261,6 +286,8 @@ describe('<StatsDisplay />', () => {
     });
   });
 
+  // 【補足】ツール成功率に応じた色分けのテスト群。色は ANSI エスケープとしてスナップショットに残るので、
+  // スナップショット比較で色の違いを検証している（10/10 = 緑、9/10 = 黄、5/10 = 赤）。
   describe('Conditional Color Tests', () => {
     it('renders success rate in green for high values', () => {
       const metrics: SessionMetrics = {
@@ -323,6 +350,7 @@ describe('<StatsDisplay />', () => {
     });
   });
 
+  // 【補足】エージェントによるコード変更量（追加行 / 削除行）の表示テスト群。
   describe('Code Changes Display', () => {
     it('displays Code Changes when line counts are present', () => {
       const metrics: SessionMetrics = {
@@ -375,6 +403,8 @@ describe('<StatsDisplay />', () => {
     });
   });
 
+  // 【補足】サブエージェント（subagent）別の内訳表示のテスト群。bySource のキーが呼び出し元
+  // （MAIN_SOURCE = メインエージェント、それ以外はサブエージェント名）を表す。
   describe('Subagent source attribution', () => {
     const baseTools: SessionMetrics['tools'] = {
       totalCalls: 0,
@@ -388,6 +418,7 @@ describe('<StatsDisplay />', () => {
       totalLinesAdded: 0,
       totalLinesRemoved: 0,
     };
+    // 【補足】リクエスト数とトークン数だけを指定して ModelMetricsCore を作るヘルパー。
     const coreMetrics = (reqs: number, tokens: number): ModelMetricsCore => ({
       api: { totalRequests: reqs, totalErrors: 0, totalLatencyMs: 100 },
       tokens: {
@@ -399,6 +430,7 @@ describe('<StatsDisplay />', () => {
       },
     });
 
+    // 【補足】メインエージェントしか使っていなければ、余計な「(main)」を付けず素のモデル名で表示する。
     it('renders a plain model name when only main is a source', () => {
       const metrics: SessionMetrics = {
         models: { 'glm-5': mainOnly(coreMetrics(1, 100)) },
@@ -414,6 +446,8 @@ describe('<StatsDisplay />', () => {
       expect(output).not.toContain('(main)');
     });
 
+    // 【補足】同じモデルをメインとサブエージェント（echoer）が使った場合は、
+    // 「glm-5 (main)」「glm-5 (echoer)」のように呼び出し元ごとに行を分ける。
     it('shows main and subagent suffixes when the same model has multiple sources', () => {
       const mainCore = coreMetrics(2, 200);
       const echoerCore = coreMetrics(1, 40);
@@ -455,6 +489,11 @@ describe('<StatsDisplay />', () => {
       // Session has two models: glm-5 used only by main, qwen-plus used only by
       // a subagent. Even though glm-5 has a single main source, it must still
       // render with `(main)` because the session-wide rule triggers on qwen-plus.
+      //
+      // 日本語
+      // セッションには 2 つのモデルがある: glm-5 はメインだけが使い、qwen-plus はサブエージェントだけが使う。
+      // glm-5 のソースはメインだけだが、qwen-plus によってセッション全体のルールが発動するため、
+      // glm-5 も `(main)` 付きで表示されなければならない。
       const metrics: SessionMetrics = {
         models: {
           'glm-5': mainOnly(coreMetrics(2, 200)),
@@ -483,9 +522,15 @@ describe('<StatsDisplay />', () => {
       expect(output).toContain('qwen-plus (researcher)');
       // The bare `glm-5` label (not followed by a space + `(`) must not appear
       // as a row label in this session.
+      //
+      // 日本語
+      // 素の `glm-5` ラベル（後ろに空白 + `(` が続かないもの）は、このセッションでは
+      // 行ラベルとして現れてはならない。
+      // 【補足】正規表現 /glm-5\s{2,}/ は「glm-5 の直後に空白が 2 個以上」＝表の列区切りの空白にマッチする。
       expect(output).not.toMatch(/glm-5\s{2,}/);
     });
 
+    // 【補足】2 つのサブエージェントが同じモデルを使えば別々の行になり、使っていない (main) 行は出ない。
     it('shows distinct rows when two subagents share a model', () => {
       const alphaCore = coreMetrics(1, 10);
       const bravoCore = coreMetrics(1, 20);
@@ -519,6 +564,7 @@ describe('<StatsDisplay />', () => {
     });
   });
 
+  // 【補足】ダイアログ上部のタイトル表示のテスト群。title prop は SessionSummaryDisplay が終了時に渡す。
   describe('Title Rendering', () => {
     const zeroMetrics: SessionMetrics = {
       models: {},
@@ -536,6 +582,7 @@ describe('<StatsDisplay />', () => {
       },
     };
 
+    // 【補足】title 未指定なら既定の「Session Stats」を表示する。
     it('renders the default title when no title prop is provided', () => {
       const { lastFrame } = renderWithMockedStats(zeroMetrics);
       const output = lastFrame();
@@ -544,6 +591,7 @@ describe('<StatsDisplay />', () => {
       expect(output).toMatchSnapshot();
     });
 
+    // 【補足】title を指定するとそれが既定タイトルの代わりに表示される。
     it('renders the custom title when a title prop is provided', () => {
       useSessionStatsMock.mockReturnValue({
         stats: {
@@ -567,6 +615,9 @@ describe('<StatsDisplay />', () => {
       expect(output).toMatchSnapshot();
     });
 
+    // 【補足】タイトルはテーマのグラデーション色で描画されるが、グラデーションには最低 2 色必要。
+    // 1 色しかないカスタムテーマでも、グラデーションライブラリのエラー（Invalid number of stops）で
+    // 落ちずにプレーンテキストで表示されることを検証する（回帰テスト）。
     it('renders a custom title as plain text when the theme has too few gradient colors', () => {
       themeManager.loadCustomThemes({
         OneColorGradient: {

@@ -19,10 +19,27 @@ import java.util.List;
 import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcRepositorySupport.statement;
 
 /** Original-connection parent fence for the private file-only CSI profile. （非公開のファイル専用 CSI プロファイルのために、元の接続上で親を保護する。） */
+// 【補足】このファイルの役割: 「ファイル操作だけを許可する非公開 CSI プロファイル（csi-files-retirement/1）」の
+// セッションについて、元のバインディング（ランタイム割り当て）を DB 行ロックで守る「フェンス（fence）」。
+// 主な使われ方:
+//   - requireProvisionPin(): ランタイム払い出し時に、セッションが正しく固定（pin）されているか検証する。
+//   - lockBindingControl() / lockExecutionControl(): ツール実行受付やリース操作の前に、
+//     そのバインディングが CSI 固定セッションのものかどうかを判定する。
+//   - lockManagedSession(): セッションのルート→スロット→バインディングの順にロックし、
+//     CSI プロファイルなら唯一の「元のバインディング（Original）」を返す（通常セッションなら null）。
+// JdbcCsiApplicationProgress、JdbcRuntimeBindingRepository などの永続化クラスから呼ばれる。
+// 検証に失敗すると 409（csi_original_binding_unavailable / runtime_admission_closed）を投げる。
+// 重要な設計方針は「ロックの取得順序（配置ドメイン → セッションルート → スロット → バインディング）を
+// 全経路でそろえてデッドロックを防ぐ」ことと、「ギャップロックを他テナントに広げない」こと。
+// このディレクトリはビルド対象外のアーカイブ（managed-kubernetes-archive/README.md 参照）。
 public final class JdbcCsiFilesRetirementGuard {
     private JdbcCsiFilesRetirementGuard() {
     }
 
+    // 【補足】CSI セッションの「元のバインディング」の内容を表す不変データ（Java 16 以降の record）。
+    // requireAdmission(): 新しい実行を受け付けてよい状態（READY かつ排出要求なし）か確認する。
+    // requireSession(): 渡されたランタイムセッションがこのバインディングの bootstrap セッションと一致するか確認する。
+    // requireContinuation(): READY、または排出（DRAINING）中で継続処理を許す状態か確認する。
     public record Original(RuntimeProvisionRequest request, String bindingId,
             long generation, RuntimeBindingRecord.State state, boolean draining,
             long version, Long firstActivationJournalRevision) {
@@ -50,6 +67,9 @@ public final class JdbcCsiFilesRetirementGuard {
         }
     }
 
+    // 【補足】読み取り専用・REPEATABLE READ のトランザクションで、過去（排出中）のバインディング行を読み、
+    // 渡された RuntimeBindingRecord と完全に一致するかを検証する。退役処理で「当時の状態」を確認するために使う。
+    // 世代 1・DRAINING・最初の活性化ジャーナルリビジョン 2 など、CSI 退役時に期待される値に限定している。
     static Original readHistoricalBinding(Connection connection, RuntimeBindingRecord binding) throws SQLException {
         if (connection == null || connection.getAutoCommit() || !connection.isReadOnly()
                 || connection.getTransactionIsolation() != Connection.TRANSACTION_REPEATABLE_READ
@@ -85,6 +105,11 @@ public final class JdbcCsiFilesRetirementGuard {
         return CsiFilesRetirementProfile.isProfile(scope);
     }
 
+    // 【補足】ランタイム払い出し（provision）時の検証。CSI プロファイル以外なら何もせず false を返す。
+    // 手順: 1. 配置ドメインをロック 2. テナントの保持用ルート（ma_tenant_guard）をロック、なければ作成
+    //       3. セッションのルートの固定情報を読み、スロット/バインディングをロック付きで読む
+    //       4. 固定情報がリクエストと一致し、スロット/バインディングが高々 1 つで内容が一致することを確認
+    // 保持用ルートが新規作成された場合は、既存のスロット/バインディングがあってはならない。
     static boolean requireProvisionPin(Connection connection, RuntimeProvisionRequest request)
             throws SQLException {
         if (!isProfile(request.getScope())) {
@@ -226,6 +251,7 @@ public final class JdbcCsiFilesRetirementGuard {
         return original;
     }
 
+    // 【補足】ma_session にセッションのルート行が存在するかを返す（locking=true なら FOR UPDATE でロックする）。
     static boolean sessionRootExists(Connection connection, String tenantId, String sessionId,
             boolean locking) throws SQLException {
         try (PreparedStatement statement = statement(connection,
@@ -239,6 +265,8 @@ public final class JdbcCsiFilesRetirementGuard {
         }
     }
 
+    // 【補足】テナントの「出力公開（output_publication）」ガード行（ma_tenant_guard）を FOR UPDATE でロックする。
+    // 行があれば true、なければ false。テナント単位の直列化ポイントとして使われる。
     private static boolean lockRetentionRoot(Connection connection, String tenantId) throws SQLException {
         try (PreparedStatement statement = statement(connection,
                         "SELECT tenant_id FROM ma_tenant_guard WHERE guard_domain ="
@@ -262,6 +290,7 @@ public final class JdbcCsiFilesRetirementGuard {
         }
     }
 
+    // 【補足】ガード行がなければ作成し（既にあれば何もしない ON DUPLICATE KEY UPDATE）、その後ロックする。
     private static void initializeRetentionRoot(Connection connection, String tenantId) throws SQLException {
         try (PreparedStatement statement = statement(connection,
                         "INSERT INTO ma_tenant_guard (tenant_key, tenant_id, guard_domain) VALUES"
@@ -280,6 +309,10 @@ public final class JdbcCsiFilesRetirementGuard {
         }
     }
 
+    // 【補足】セッションを配置ドメイン→ルート→スロット/バインディングの順でロックする。
+    // 固定情報が CSI プロファイルでない場合: 固定リクエストキーや CSI プロファイルのスロット/バインディングが
+    // 残っていれば不整合として拒否し、そうでなければ通常セッションとして null を返す。
+    // CSI プロファイルの場合: スロットとバインディングがちょうど 1 つずつ整合していることを確認して Original を返す。
     public static Original lockManagedSession(Connection connection, String tenantId, String sessionId)
             throws SQLException {
         requireTransaction(connection);
@@ -307,6 +340,8 @@ public final class JdbcCsiFilesRetirementGuard {
         return original;
     }
 
+    // 【補足】スロットとバインディングが 1 つずつで、世代 1・アクティブなバインディング ID・リクエスト・キーが
+    // 互いに一致していることを確認する（CSI セッションは作り直しを許さないため世代は常に 1）。
     private static Original requireOriginal(List<Slot> slots, List<Binding> bindings) {
         if (slots.size() != 1 || bindings.size() != 1) {
             throw unavailable();
@@ -426,6 +461,8 @@ public final class JdbcCsiFilesRetirementGuard {
         return false;
     }
 
+    // 【補足】lockRuntimeSession / lockBinding は、ランタイムセッションまたはバインディングを起点に
+    // lockManagedSession() を呼び、CSI プロファイルなら Original と照合する薄いラッパー（通常は null を返す）。
     static Original lockRuntimeSession(Connection connection, RuntimeSessionRecord session)
             throws SQLException {
         if (!isProfile(session.getSession().getScope())) {
@@ -454,6 +491,8 @@ public final class JdbcCsiFilesRetirementGuard {
         return original;
     }
 
+    // 【補足】このバインディングに属するランタイムセッションが高々 1 つで、それが bootstrap セッションであり
+    // 内容が Original と一致することを確認する（LIMIT 2 で 2 件目の有無を検出し、あれば拒否）。
     public static void requireSingleSession(Connection connection, Original original) throws SQLException {
         requireTransaction(connection);
         try (PreparedStatement statement = statement(connection,
@@ -498,6 +537,12 @@ public final class JdbcCsiFilesRetirementGuard {
         // Through idx_ma_session_csi_guard, an unpinned root left a gap lock
         // that spans other tenants' keys, so their first writers could not
         // insert their own roots (#13996).
+        //
+        // 日本語
+        // 一意な業務キー（tenant_id, session_id）で検索するため、ルートが存在すればその 1 行だけがロックされる。
+        // 以前のように idx_ma_session_csi_guard インデックス経由で検索すると、固定されていないルートでは
+        // 他テナントのキーにまたがるギャップロック（gap lock）が残り、他テナントの最初の書き込みが
+        // 自分のルートを挿入できなくなっていた（#13996）。
         try (PreparedStatement statement = statement(connection,
                         "SELECT is_csi_guard, tool_profile FROM ma_session WHERE tenant_id = ? AND session_id = ? FOR"
                                 + " UPDATE")) {
@@ -599,6 +644,8 @@ public final class JdbcCsiFilesRetirementGuard {
                         row, "capability_digest"), com.alibaba.qwen.code.runtimebroker.managedschema.ManagedSchemaRows.identity(row, "isolation_class"));
     }
 
+    // 【補足】以下はエラー生成などの補助。unavailable() は元のバインディングが使えない場合、
+    // closed() はセッションが排出中または未開始で受付不可の場合の 409 エラーを作る。
     private static void requireTransaction(Connection connection) throws SQLException {
         if (connection == null || connection.getAutoCommit()) {
             throw new IllegalArgumentException("An active original transaction is required");
@@ -614,6 +661,8 @@ public final class JdbcCsiFilesRetirementGuard {
         return new RuntimeBrokerException(409, "runtime_admission_closed", "Session is draining or unstarted.", false);
     }
 
+    // 【補足】DB 行を読み取った中間表現。Slot はランタイムスロット（セッションに割り当てられる枠）、
+    // Binding はバインディング行、Pin はセッションのルートに記録された固定情報（プロファイル・リクエストキー等）。
     private record Slot(RuntimeProvisionRequest request, String key, String activeBinding, long lastGeneration) {
     }
 

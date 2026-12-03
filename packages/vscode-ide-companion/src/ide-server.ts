@@ -30,6 +30,21 @@ import { OpenFilesManager } from './open-files-manager.js';
 import { ACP_ERROR_CODES } from './constants/acpSchema.js';
 import { getGlobalQwenDir } from './utils/paths.js';
 
+// 【補足】このファイルの役割: ターミナルで動く qwen CLI と VS Code 拡張機能をつなぐ「IDE サーバー」。
+// - 127.0.0.1 の空きポートで HTTP サーバー（express）を立て、MCP（Model Context Protocol）の
+//   Streamable HTTP トランスポートで CLI と通信する。CLI 側のクライアントは
+//   packages/core/src/ide/ide-client.ts。
+// - CLI はロックファイル（~/.qwen/ide/<port>.lock）または環境変数 QWEN_CODE_IDE_SERVER_PORT から
+//   ポートと認証トークンを知り、接続してくる。
+// - 提供する機能:
+//     1. MCP ツール openDiff / closeDiff（CLI が提案した変更を VS Code の差分エディターで表示）
+//     2. ide/contextUpdate 通知（開いているファイル・カーソル位置・選択範囲を CLI に送る）
+//     3. ide/diffAccepted・ide/diffClosed 通知（diff-manager.ts から受け取り CLI へ転送）
+// - セキュリティ: ローカルホストのみで待ち受け、Origin 付き（ブラウザ）リクエストの拒否、
+//   Host ヘッダー検証（DNS リバインディング対策）、Bearer トークン認証の 3 段構えで守る。
+// extension.ts の activate() で生成・start() され、deactivate() で stop() される。
+
+// 【補足】CORS ポリシー違反を表す独自エラー。下のエラーハンドラーミドルウェアで 403 に変換する。
 class CORSError extends Error {
   constructor(message: string) {
     super(message);
@@ -37,6 +52,7 @@ class CORSError extends Error {
   }
 }
 
+// 【補足】MCP の Streamable HTTP でセッションを識別する HTTP ヘッダー名と、CLI に渡す環境変数名。
 const MCP_SESSION_ID_HEADER = 'mcp-session-id';
 const IDE_SERVER_PORT_ENV_VAR = 'QWEN_CODE_IDE_SERVER_PORT';
 const IDE_WORKSPACE_PATH_ENV_VAR = 'QWEN_CODE_IDE_WORKSPACE_PATH';
@@ -47,6 +63,9 @@ async function getGlobalIdeDir(): Promise<string> {
   // discovery path matches: the CLI can resolve runtime dirs from settings,
   // but this extension only sees env vars, so settings-based overrides would
   // silently desync the lock-file location.
+  // CLI 側の探索パスと一致させるため、ランタイムのベースディレクトリではなくグローバルな Qwen ディレクトリ
+  // （~/.qwen）を基準にする。CLI は設定ファイルからランタイムディレクトリを解決できるが、この拡張機能は
+  // 環境変数しか見えないので、設定ベースの上書きを使うとロックファイルの場所が黙ってずれてしまう。
   const ideDir = path.join(getGlobalQwenDir(), IDE_DIR);
   await fs.mkdir(ideDir, { recursive: true });
   return ideDir;
@@ -60,6 +79,13 @@ interface WritePortAndWorkspaceArgs {
   log: (message: string) => void;
 }
 
+// 【補足】CLI が IDE サーバーを見つけるための情報を 2 つの経路で公開する:
+//   1. environmentVariableCollection: VS Code の統合ターミナルで新しく開くシェルに自動で注入される環境変数
+//      （QWEN_CODE_IDE_SERVER_PORT、QWEN_CODE_IDE_WORKSPACE_PATH）
+//   2. ロックファイル: { port, workspacePath, ppid, authToken, ideName } の JSON。
+//      認証トークンを含むため、パーミッション 0o600（所有者のみ読み書き可）にする。
+// 複数ワークスペースのパスは OS のパス区切り文字（path.delimiter: Unix は ':'、Windows は ';'）で連結する。
+// ppid（VS Code 側のプロセス ID）は、CLI が「自分の親の IDE」のロックファイルを選ぶ手掛かりになる【推測】。
 async function writePortAndWorkspace({
   context,
   port,
@@ -86,6 +112,9 @@ async function writePortAndWorkspace({
   // with an empty string; syncEnvVars rewrites it once the folders appear. A
   // window that never had folders has nothing to preserve, so the empty
   // sentinel is still written there.
+  // この環境変数コレクションは起動をまたいで保持されるので、Remote-SSH では workspaceFolders が解決される前から
+  // パスが入っていることがある。それを空文字で上書きしないこと。フォルダーが現れたら syncEnvVars が書き直す。
+  // 一度もフォルダーを持たなかったウィンドウには守るべき値が無いので、その場合は空の目印（sentinel）を書く。
   if (workspacePath || !persistedWorkspacePath) {
     context.environmentVariableCollection.replace(
       IDE_WORKSPACE_PATH_ENV_VAR,
@@ -114,6 +143,9 @@ async function writePortAndWorkspace({
   }
 }
 
+// 【補足】OpenFilesManager が持つ「開いているファイル・カーソル・選択範囲」の状態を
+// ide/contextUpdate 通知として 1 つのセッション（transport）に送る。
+// zod スキーマの parse() で形式を検証してから送るので、不正な形のデータは例外になり送られない。
 function sendIdeContextUpdateNotification(
   transport: StreamableHTTPServerTransport,
   log: (message: string) => void,
@@ -137,6 +169,8 @@ function sendIdeContextUpdateNotification(
   transport.send(notification);
 }
 
+// 【補足】IDE サーバー本体。transports はセッション ID → トランスポートの対応表で、
+// 複数の CLI（複数ターミナル）が同時に接続できる。
 export class IDEServer {
   private server: HTTPServer | undefined;
   private context: vscode.ExtensionContext | undefined;
@@ -154,10 +188,15 @@ export class IDEServer {
     this.diffManager = diffManager;
   }
 
+  // 【補足】サーバーを起動する。返す Promise は listen 完了（ロックファイル書き込み後）で解決する。
+  // express のミドルウェアは登録順に実行される（Java サーブレットのフィルターチェーンに近い）:
+  //   JSON パース → CORS チェック → Host ヘッダーチェック → 認証トークンチェック → 各ルート
   start(context: vscode.ExtensionContext): Promise<void> {
     return new Promise((resolve) => {
       this.context = context;
       this.authToken = randomUUID();
+      // 【補足】起動ごとにランダムな認証トークンを作る。ロックファイル経由で CLI に渡される。
+      // sessionsWithInitialNotification は「初回の IDE コンテキストを送信済みのセッション」の集合。
       const sessionsWithInitialNotification = new Set<string>();
 
       const app = express();
@@ -167,6 +206,9 @@ export class IDEServer {
         cors({
           origin: (origin, callback) => {
             // Only allow non-browser requests with no origin.
+            // Origin ヘッダーの無い、ブラウザ以外からのリクエストだけを許可する。
+            // 【補足】ブラウザは他サイトへのリクエストに必ず Origin を付けるので、悪意ある Web ページから
+            // このローカルサーバーを叩かれる攻撃を防げる。
             if (!origin) {
               return callback(null, true);
             }
@@ -178,12 +220,14 @@ export class IDEServer {
         }),
       );
 
+      // 【補足】Host ヘッダーがローカルホスト（またはサンドボックス用 Docker コンテナからのアクセスに使う
+      // host.docker.internal）でなければ拒否する。DNS リバインディング攻撃対策。
       app.use((req, res, next) => {
         const host = req.headers.host || '';
         const allowedHosts = [
           `localhost:${this.port}`,
           `127.0.0.1:${this.port}`,
-          `host.docker.internal:${this.port}`, // Add Docker support
+          `host.docker.internal:${this.port}`, // Add Docker support （Docker からの接続に対応）
         ];
         if (!allowedHosts.includes(host)) {
           return res.status(403).json({ error: 'Invalid Host header' });
@@ -191,6 +235,7 @@ export class IDEServer {
         next();
       });
 
+      // 【補足】`Authorization: Bearer <token>` を検証する。トークンが一致しなければ 401。
       app.use((req, res, next) => {
         const authHeader = req.headers.authorization;
         if (!authHeader) {
@@ -215,6 +260,8 @@ export class IDEServer {
         next();
       });
 
+      // 【補足】エディターの状態が変わったら全セッションへ ide/contextUpdate を送り、
+      // 差分の結果（accepted/closed）が出たら全セッションへそのまま転送する。
       this.openFilesManager = new OpenFilesManager(context);
       const onDidChangeSubscription = this.openFilesManager.onDidChange(() => {
         this.broadcastIdeContextUpdate();
@@ -229,6 +276,12 @@ export class IDEServer {
       );
       context.subscriptions.push(onDidChangeDiffSubscription);
 
+      // 【補足】MCP のリクエスト受け口（POST /mcp）。分岐:
+      //   1. 既知のセッション ID 付き → 既存のトランスポートで処理
+      //   2. セッション ID なし かつ initialize リクエスト → 新しいトランスポートと MCP サーバーを作成。
+      //      セッション ID はトランスポートが生成し、onsessioninitialized で transports に登録される。
+      //      30 秒ごとに ping を送って接続を維持（keep-alive）し、切断時に後片付けする。
+      //   3. それ以外 → 400 エラー
       app.post('/mcp', async (req: Request, res: Response) => {
         const sessionId = req.headers[MCP_SESSION_ID_HEADER] as
           | string
@@ -254,7 +307,7 @@ export class IDEServer {
               );
               clearInterval(keepAlive);
             }
-          }, 30000); // 30 sec
+          }, 30000); // 30 sec （30 秒）
 
           const mcpServer = createMcpServer(this.diffManager);
 
@@ -302,6 +355,8 @@ export class IDEServer {
         }
       });
 
+      // 【補足】GET /mcp: サーバーから CLI への通知を流す SSE（Server-Sent Events）ストリーム用。
+      // セッションごとに最初の 1 回だけ、現在の IDE コンテキストを送って CLI の状態を初期化する。
       const handleSessionRequest = async (req: Request, res: Response) => {
         const sessionId = req.headers[MCP_SESSION_ID_HEADER] as
           | string
@@ -339,6 +394,7 @@ export class IDEServer {
 
       app.get('/mcp', handleSessionRequest);
 
+      // 【補足】引数が 4 つのミドルウェアは express のエラーハンドラー。CORSError だけ 403 に変換する。
       app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
         if (err instanceof CORSError) {
           res.status(403).json({ error: 'Request denied by CORS policy.' });
@@ -347,6 +403,8 @@ export class IDEServer {
         }
       });
 
+      // 【補足】ポート 0 を指定すると OS が空きポートを割り当てる。listen 完了後に実際のポート番号を取得し、
+      // ロックファイルと環境変数に書き出してから start() の Promise を解決する。
       this.server = app.listen(0, '127.0.0.1', async () => {
         const address = (this.server as HTTPServer).address();
         if (address && typeof address !== 'string') {
@@ -354,6 +412,7 @@ export class IDEServer {
           try {
             const ideDir = await getGlobalIdeDir();
             // Name the lock file by port to support multiple server instances.
+            // 複数のサーバーインスタンス（複数の VS Code ウィンドウ）に対応するため、ロックファイル名をポート番号にする。
             this.lockFile = path.join(ideDir, `${this.port}.lock`);
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
@@ -376,6 +435,7 @@ export class IDEServer {
     });
   }
 
+  // 【補足】接続中のすべての CLI セッションに現在の IDE コンテキストを送る。
   broadcastIdeContextUpdate() {
     if (!this.openFilesManager) {
       return;
@@ -389,6 +449,8 @@ export class IDEServer {
     }
   }
 
+  // 【補足】ワークスペースフォルダー変更時などに extension.ts から呼ばれ、環境変数とロックファイルを
+  // 最新のワークスペースで書き直し、CLI にもコンテキスト更新を送る。サーバー起動前なら何もしない。
   async syncEnvVars(): Promise<void> {
     if (
       this.context &&
@@ -408,6 +470,8 @@ export class IDEServer {
     }
   }
 
+  // 【補足】サーバーを止め、注入していた環境変数をクリアし、ロックファイルを削除する。
+  // ロックファイルが残ると CLI が存在しないサーバーに接続しようとしてしまうため。
   async stop(): Promise<void> {
     if (this.server) {
       await new Promise<void>((resolve, reject) => {
@@ -431,11 +495,18 @@ export class IDEServer {
         await fs.unlink(this.lockFile);
       } catch (_err) {
         // Ignore errors if the file doesn't exist.
+        // ファイルが存在しない場合のエラーは無視する。
       }
     }
   }
 }
 
+// 【補足】セッションごとに作る MCP サーバー。CLI から呼べるツールを 2 つ登録する:
+//   - openDiff: 差分エディターを開く。結果（承認/取り消し）はツールの戻り値ではなく、
+//     後から ide/diffAccepted・ide/diffClosed 通知として非同期に届く。
+//   - closeDiff: 差分エディターを閉じ、閉じる直前の右側の内容を JSON テキストで返す。
+// 入力スキーマは core パッケージの zod スキーマを共有しており、CLI と拡張機能で形式が揃う。
+// `z.infer<typeof Schema>` は zod スキーマから TypeScript の型を導出する書き方。
 const createMcpServer = (diffManager: DiffManager) => {
   const server = new McpServer(
     {
@@ -453,6 +524,7 @@ const createMcpServer = (diffManager: DiffManager) => {
     },
     async ({ filePath, newContent }: z.infer<typeof OpenDiffRequestSchema>) => {
       // Minimal call site: only pass newContent; DiffManager reads old content itself
+      // 最小限の呼び出し: newContent だけを渡す。変更前の内容は DiffManager が自分で読む。
       await diffManager.showDiff(filePath, newContent);
       return { content: [] };
     },

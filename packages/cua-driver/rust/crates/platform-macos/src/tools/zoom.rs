@@ -9,6 +9,12 @@ use std::sync::Arc;
 
 use super::{ToolState, ZoomContext};
 
+// 【補足】このファイルの役割: MCP ツール `zoom` の macOS 実装。
+// ウィンドウのスクリーンショットから指定矩形（x1,y1）–（x2,y2）を、四辺に 20% の余白を足して
+// 切り出し、最大幅 500px の JPEG として返す。細かい UI を AI に拡大して見せるためのもの。
+// 切り出し時の原点と縮尺を ToolState.zoom_registry に pid 単位で保存し、
+// click.rs や drag.rs が `from_zoom=true` 指定時にズーム画像上の座標を元のウィンドウ座標へ戻すのに使う。
+// tools/mod.rs の build_registry で登録される。
 pub struct ZoomTool {
     pub state: Arc<ToolState>,
 }
@@ -49,6 +55,12 @@ impl Tool for ZoomTool {
         def()
     }
 
+    // 【補足】処理手順:
+    // 1. window_id と矩形座標を取り出し、x2 > x1 かつ y2 > y1 を検証する。
+    // 2. スクリーンショット取得と切り出しは重い同期処理なので spawn_blocking で別スレッド実行する。
+    // 3. 成功時、pid が指定されていればズーム情報（原点と縮尺の逆数）を登録し、
+    //    画像（base64 JPEG）とテキスト説明、構造化データ（structured_content）を返す。
+    // pid を省略した場合は座標変換用の情報が残らないため、後で from_zoom を使えない。
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         let window_id = match args.require_u32("window_id") {

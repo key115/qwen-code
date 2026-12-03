@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: チャット入力に貼り付けられた画像の保存と、ACP プロンプトへの添付を担当する
+// （拡張ホスト＝Node.js 側で動くので fs などが使える。webview というディレクトリ名だがブラウザ側コードではない）。
+// 全体の流れ:
+// 1. webview から base64 の画像データが届く。
+// 2. processImageAttachments が検証・サイズ制限をかけ、グローバル一時ディレクトリの clipboard/ にファイル保存する。
+// 3. 本文末尾に `@/path/to/clipboard-xxx.png` 形式の参照を付け足す（CLI の @ファイル参照と同じ書式）。
+// 4. buildPromptBlocks が ACP の ContentBlock 配列（テキスト + resource_link）を作り、CLI に送る。
+// 主な呼び出し元: webview/handlers/SessionMessageHandler.ts（processImageAttachments / buildPromptBlocks）、
+// webview/providers/WebViewProvider.ts（createImagePathResolver で画像パスを webview 用 URI に変換）。
+
 import { logger } from '../../utils/logger.js';
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
@@ -25,8 +35,10 @@ import {
 } from '../../utils/imageSupport.js';
 
 // ---------- Clipboard image storage ----------
+// ---------- クリップボード画像の保存 ----------
 
 const CLIPBOARD_DIR_NAME = 'clipboard';
+// 【補足】clipboard/ に残しておく画像の最大枚数。これを超えると古い順に削除する（ディスクを圧迫しないため）。
 const DEFAULT_MAX_IMAGES = 100;
 
 function getClipboardImageDir(): string {
@@ -44,6 +56,8 @@ async function saveImageBufferToClipboardDir(
   return filePath;
 }
 
+// 【補足】clipboard/ 内の 'clipboard-' で始まるファイルを更新時刻（mtime）の新しい順に並べ、
+// maxImages 枚を超えた古いものを削除する。保存のたびに saveImageToFile から呼ばれる。
 async function pruneClipboardImages(
   maxImages: number = DEFAULT_MAX_IMAGES,
 ): Promise<void> {
@@ -68,11 +82,14 @@ async function pruneClipboardImages(
     }
   } catch {
     // Ignore errors in cleanup — directory may not exist yet
+    // 後片付けのエラーは無視する（ディレクトリがまだ存在しない可能性がある）
   }
 }
 
 // ---------- Image saving & processing ----------
+// ---------- 画像の保存と処理 ----------
 
+// 【補足】本文の後ろに画像参照（`@パス` をスペース区切り）を空行を挟んで付け足す。本文が空なら参照だけを返す。
 export function appendImageReferences(
   text: string,
   imageReferences: string[],
@@ -87,6 +104,9 @@ export function appendImageReferences(
   return `${text}\n\n${imageText}`;
 }
 
+// 【補足】base64 の画像データをデコードして clipboard/ にファイル保存し、保存先パスを返す（失敗時は null）。
+// `data:image/png;base64,...` 形式のデータ URL なら接頭辞を取り除いてからデコードする。
+// ファイル名は `clipboard-<時刻>-<UUID><拡張子>` にして衝突を避ける。
 export async function saveImageToFile(
   base64Data: string,
   mimeType: string,
@@ -112,6 +132,14 @@ export async function saveImageToFile(
   }
 }
 
+// 【補足】送信メッセージに付いた画像添付を処理する。
+// - 1 枚ごとの上限 MAX_IMAGE_SIZE と、全体の上限 MAX_TOTAL_IMAGE_SIZE（remainingBytes で残量を管理）を両方守る。
+// - 不正な添付（normalizeImageAttachment が null を返す）や保存失敗はログを出してスキップする。
+// 戻り値:
+// - formattedText: CLI に送るテキスト（画像参照付き）
+// - displayText: 画面表示用テキスト（現状は formattedText と同じ内容）
+// - savedImageCount: 保存できた画像の枚数
+// - promptImages: buildPromptBlocks に渡す保存済み画像の情報
 export async function processImageAttachments(
   text: string,
   attachments?: ImageAttachment[],
@@ -170,7 +198,11 @@ export async function processImageAttachments(
 }
 
 // ---------- ACP prompt builder ----------
+// ---------- ACP プロンプトの組み立て ----------
 
+// 【補足】ACP（Agent Client Protocol）の session/prompt に渡す ContentBlock 配列を作る。
+// テキストがある（または画像が無い）ときは text ブロックを 1 つ入れ、各画像は file:// URI の resource_link として添付する。
+// 画像だけでテキストが空なら、空の text ブロックは入れない。
 export function buildPromptBlocks(
   text: string,
   images: SavedImageAttachment[] = [],
@@ -193,6 +225,8 @@ export function buildPromptBlocks(
   return blocks;
 }
 
+// 【補足】Windows 以外の OS で 'C:\\foo\\a.png' のような Windows 形式パスが来た場合に、
+// pathToFileURL が正しい file URL を作れるよう '/C:/foo/a.png' に変換する（主にテストや WSL 環境向け【推測】）。
 function toFileUrlPath(imagePath: string): string {
   if (process.platform !== 'win32' && /^[a-zA-Z]:[\\/]/.test(imagePath)) {
     return `/${imagePath.replace(/\\/g, '/')}`;
@@ -201,7 +235,17 @@ function toFileUrlPath(imagePath: string): string {
 }
 
 // ---------- Image path resolution ----------
+// ---------- 画像パスの解決 ----------
 
+// 【補足】会話ログに出てくる画像パスを、webview の <img src> で表示できる URI に変換する。
+// セキュリティのため、ワークスペースのルートかグローバル一時ディレクトリ配下にあり、実在するファイルだけを許可する。
+// 許可されないものは src: null（表示しない）。
+// 手順:
+// 1. 相対パスなら最初のワークスペースルートを基準に絶対パス化し、normalize で '..' などを解消する。
+// 2. 許可ルートと一致するか、`ルート + 区切り文字` で始まるかを確認する
+//    （区切り文字まで含めて比べるので '/work' が '/workspace-other' に誤一致しない）。
+// 3. 実在確認後、toWebviewUri（VS Code の webview.asWebviewUri）で URI に変換する。
+// existsSync や toWebviewUri を引数で受け取るのはテストで差し替えるため（依存性注入）。
 export function resolveImagePathsForWebview({
   paths,
   workspaceRoots,
@@ -249,6 +293,8 @@ export function resolveImagePathsForWebview({
   });
 }
 
+// 【補足】ワークスペースルートと URI 変換関数を閉じ込めた（クロージャ）解決関数を作るファクトリ。
+// 実運用の依存（Storage.getGlobalTempDir() と fs.existsSync）をここで注入する。
 export function createImagePathResolver({
   workspaceRoots,
   toWebviewUri,

@@ -12,6 +12,19 @@ use crate::permissions::status::{
     screen_recording_granted,
 };
 
+// 【補足】このファイルの役割:
+// - MCP ツール `check_permissions` の macOS 実装。macOS の TCC（Transparency, Consent, and Control:
+//   アプリごとの権限管理の仕組み）で、アクセシビリティ（他アプリの操作）と画面収録（スクリーンショット）が
+//   許可されているかを返す。必要なら許可ダイアログも出せる。
+// - 呼び出し経路は 2 つ:
+//   1. エージェント（LLM）からの通常呼び出し: 既定で読み取り専用（ダイアログは出さない）。
+//   2. `qwen-cua-driver permissions grant` コマンド: cua-driver/src/cli.rs がアプリバンドルを
+//      LaunchServices 経由で起動し、request_from_launchservices_host() で prompt=true として呼ぶ。
+// - 結果には「その許可状態が誰（デーモン本体/起動元の端末/埋め込み先ホスト）のものか」も含める。
+//   macOS は権限を実行ファイルではなく「責任プロセス（responsible process）」に紐付けるため、
+//   端末から直接実行すると端末アプリの権限が見えてしまい、利用者が混乱しやすいから。
+// - 低レベルの判定関数は permissions/status.rs にある。
+
 /// Private argv sentinel shared by the trusted CLI launcher and the public
 /// launch_app refusal.
 ///
@@ -46,6 +59,8 @@ pub async fn request_from_launchservices_host(probe_direct_capture: bool) -> Too
     .await
 }
 
+// 【補足】実行ファイルのパスが正規のアプリバンドル（リリース版/ローカル版）内にあれば、そのバンドル ID を返す。
+// permission_source() で「デーモン本体として権限を持っているか」を判断する最も信頼できる材料になる。
 fn driver_bundle_id_for_executable(executable: &str) -> Option<&'static str> {
     if executable.contains("/QwenCuaDriverLocal.app/Contents/MacOS/") {
         Some("com.qwencode.cua-driver.local")
@@ -81,6 +96,8 @@ fn screen_recording_capturable() -> bool {
         .unwrap_or(false)
 }
 
+// 【補足】ScreenCaptureKit の実キャプチャ確認（直接キャプチャ検査）は応答が返らないことがあるため、
+// 最大 10 秒で打ち切る。結果は 4 種類: Ready=取得可能、Unavailable=取得不可、TimedOut=時間切れ、Failed=実行失敗。
 const DIRECT_CAPTURE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +109,8 @@ enum DirectCaptureProbeResult {
 }
 
 impl DirectCaptureProbeResult {
+    // 【補足】結果を JSON 応答の 3 項目 (screen_recording_capturable, direct_capture_status,
+    // direct_capture_error) に変換する。時間切れ/失敗のときは可否不明として None と構造化エラーを返す。
     fn response_fields(self) -> (Option<bool>, &'static str, Option<Value>) {
         match self {
             Self::Ready => (Some(true), "ready", None),
@@ -116,6 +135,8 @@ impl DirectCaptureProbeResult {
     }
 }
 
+// 【補足】任意の Future（検査処理）をタイムアウト付きで待ち、結果を分類する。
+// テストで「永遠に終わらない検査」を差し込めるよう、検査本体を引数で受け取る形にしている。
 async fn run_direct_capture_probe<F>(timeout: Duration, probe: F) -> DirectCaptureProbeResult
 where
     F: Future<Output = Result<bool, tokio::task::JoinError>>,
@@ -131,6 +152,8 @@ where
     }
 }
 
+// 【補足】同期（ブロッキング）関数 screen_recording_capturable を spawn_blocking で専用スレッドに逃がし、
+// 非同期ランタイムのワーカースレッドを塞がないようにしたうえで、10 秒の上限付きで実行する。
 async fn bounded_screen_recording_capturable() -> DirectCaptureProbeResult {
     run_direct_capture_probe(
         DIRECT_CAPTURE_PROBE_TIMEOUT,
@@ -139,6 +162,8 @@ async fn bounded_screen_recording_capturable() -> DirectCaptureProbeResult {
     .await
 }
 
+// 【補足】直接キャプチャ検査を実行してよい条件: ダイアログ表示が許可されている かつ 画面収録が許可済み
+// かつ 呼び出し側が検査を望んでいる。読み取り専用の呼び出しでは決して実行しない（検査自体がダイアログを出しうるため）。
 fn should_probe_direct_capture(
     should_prompt: bool,
     screen_recording: bool,
@@ -147,6 +172,8 @@ fn should_probe_direct_capture(
     should_prompt && screen_recording && probe_direct_capture
 }
 
+// 【補足】許可ダイアログを出してよいか。要求されており、埋め込みモードでなく、
+// ホストが権限 UI を管理していない場合だけ true。埋め込み時にドライバーが勝手にダイアログを出すのを防ぐ。
 fn should_prompt_permissions(requested: bool, host_owns_permission_ux: bool) -> bool {
     requested && !cua_driver_core::embedded_mode() && !host_owns_permission_ux
 }
@@ -170,6 +197,11 @@ fn should_prompt_permissions(requested: bool, host_owns_permission_ux: bool) -> 
 /// （`com.qwencode.cua-driver`）。これがドライバー自身の権限状態である。
 /// それ以外は埋め込み先のホスト。これが意図した結果となるのは、
 /// ホストが `qwen-cua-driver serve --embedded` を直接起動した場合だけである。
+// 【補足】判定の流れ:
+// 1. ホストが権限 UI を管理する、または埋め込みモード → attribution="host"。
+// 2. 正規バンドル内で実行中 かつ（親が launchd（ppid==1）または責任放棄で再実行済み）→ "driver-daemon"。
+// 3. それ以外 → "caller"（起動元の端末/IDE の権限が見えている）。
+// 環境変数は呼び出し元が自由に設定できるため、帰属を「格上げ」する根拠には使わない（なりすまし対策）。
 fn permission_source(
     host_owns_permission_ux: bool,
     configured_host_bundle_id: Option<&str>,
@@ -268,6 +300,13 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
+        // 【補足】description は LLM 向けの英語プロンプトなので変更しない。要旨: アクセシビリティと画面収録の
+        // 許可状態を報告する。返す項目は accessibility / screen_recording（事前確認 API の結果）、
+        // screen_recording_capturable（prompt=true 時の実キャプチャ検査結果）、direct_capture_status、
+        // direct_capture_error、source（状態がデーモン本体と起動元の端末/IDE のどちらのものか）。
+        // 【注意: 実装との差異】description には「既定で不足している許可のダイアログも出す」とあるが、
+        // 実装（invoke の bool_or("prompt", false)）と input_schema の default は false で、
+        // 既定では読み取り専用になっている。
         // Matches Swift `CheckPermissionsTool.swift` description verbatim.
         // Swift の `CheckPermissionsTool.swift` の説明文に一字一句合わせる。
         name: "check_permissions".into(),
@@ -323,6 +362,9 @@ impl Tool for CheckPermissionsTool {
         def()
     }
 
+    // 【補足】OS の権限ダイアログ（os_permission_prompt）という資源を誰が管理するかを core に伝える。
+    // ダイアログを出せない状況（埋め込み/ホスト管理）ならドライバー管理、それ以外は利用者管理とする。
+    // 【推測】core 側はこの値を見て、利用者の画面に影響する操作の許可判定に使う。
     async fn protected_resource_ownership(
         &self,
         adapter_id: &str,
@@ -337,6 +379,11 @@ impl Tool for CheckPermissionsTool {
         }
     }
 
+    // 【補足】ツール本体の流れ:
+    // 1. prompt 引数と実行モードから、ダイアログを出すか決める（出すなら request_* を呼ぶ）。
+    // 2. TCC の事前確認 API でアクセシビリティ/画面収録の状態を読む。
+    // 3. 条件を満たすときだけ直接キャプチャ検査を行い、事前確認の結果が実態と食い違っていないか確かめる。
+    // 4. 状態の帰属（source）を求め、人間向けの要約文と JSON（structured）を返す。
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         // Public calls default to read-only inspection. Only the
@@ -471,6 +518,8 @@ impl Tool for CheckPermissionsTool {
 mod tests {
     use super::*;
 
+    // 【補足】環境変数はプロセス全体で共有されるため、変更するテストは permissions/mod.rs の
+    // 共通ロックで直列化する（並列実行されるテスト同士で値が混ざるのを防ぐ）。
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::permissions::test_env_lock()
     }
@@ -489,6 +538,7 @@ mod tests {
         original
     }
 
+    // 【補足】swap_env で退避した元の値に戻す（元々なければ削除）。
     fn restore_env(var: &str, original: Option<std::ffi::OsString>) {
         match original {
             Some(value) => std::env::set_var(var, value),
@@ -496,6 +546,7 @@ mod tests {
         }
     }
 
+    // 【補足】リリース版/ローカル版のバンドル内パスだけが認識され、バンドル外のバイナリは None になることを検証する。
     #[test]
     fn recognizes_release_and_local_driver_bundles() {
         assert_eq!(
@@ -516,6 +567,8 @@ mod tests {
         );
     }
 
+    // 【補足】ダイアログ表示が許可されていない（読み取り専用）か画面収録が未許可なら、
+    // 直接キャプチャ検査を実行しないことを検証する。
     #[test]
     fn read_only_checks_never_run_the_prompt_capable_direct_capture_probe() {
         assert!(!should_probe_direct_capture(false, false, true));
@@ -524,6 +577,7 @@ mod tests {
         assert!(should_probe_direct_capture(true, true, true));
     }
 
+    // 【補足】単独起動ならダイアログを出せるが、ホストが権限 UI を管理する実行形態では出せないことを検証する。
     #[test]
     fn direct_host_runtime_cannot_raise_permission_prompts() {
         let _guard = env_lock();
@@ -539,6 +593,7 @@ mod tests {
         restore_env(cua_driver_core::EMBEDDED_ENV, original);
     }
 
+    // 【補足】ホスト管理の実行形態（埋め込みモードではない）でも帰属が "host"、direct_runtime=true になることを検証する。
     #[test]
     fn direct_runtime_reports_host_attribution() {
         let _guard = env_lock();
@@ -557,6 +612,7 @@ mod tests {
         restore_env(cua_driver_core::EMBEDDED_ENV, original);
     }
 
+    // 【補足】起動時に設定されたホストのバンドル ID が、後から変わりうる環境変数より優先されることを検証する。
     #[test]
     fn immutable_runtime_host_label_wins_over_process_environment() {
         let _guard = env_lock();
@@ -569,12 +625,15 @@ mod tests {
         restore_env(cua_driver_core::HOST_BUNDLE_ID_ENV, original_host);
     }
 
+    // 【補足】段階的な許可要求（probe_direct_capture=false）では直接キャプチャ検査を行わないことを検証する。
     #[test]
     fn staged_prompt_never_runs_the_direct_capture_probe() {
         assert!(!should_probe_direct_capture(true, false, false));
         assert!(!should_probe_direct_capture(true, true, false));
     }
 
+    // 【補足】終わらない検査（pending）を渡しても 10ms で TimedOut を返し、応答項目が正しく作られることを検証する。
+    // これがないと、ScreenCaptureKit が固まったときに check_permissions 全体が返らなくなる。
     #[tokio::test]
     async fn direct_capture_probe_returns_before_a_hung_probe() {
         let result = run_direct_capture_probe(
@@ -590,6 +649,7 @@ mod tests {
         assert_eq!(error.unwrap()["code"], "direct_capture_probe_timed_out");
     }
 
+    // 【補足】検査が正常に true/false を返した場合は、それぞれ Ready/Unavailable に対応することを検証する。
     #[tokio::test]
     async fn direct_capture_probe_preserves_successful_results() {
         let ready = run_direct_capture_probe(
@@ -634,6 +694,7 @@ mod tests {
         restore_env(name, original);
     }
 
+    // 【補足】CUA_DRIVER_EMBEDDED=1 のとき帰属が "host" になり、ホストのバンドル ID と embedded=true が出ることを検証する。
     #[test]
     fn embedded_mode_reports_host_attribution() {
         let _guard = env_lock();
@@ -678,6 +739,7 @@ mod tests {
         restore_env(cua_driver_core::EMBEDDED_ENV, embedded);
     }
 
+    // 【補足】埋め込みモードは値がちょうど "1" のときだけ有効で、"true" などでは有効にならないことを検証する。
     #[test]
     fn embedded_env_requires_exact_value_one() {
         let _guard = env_lock();

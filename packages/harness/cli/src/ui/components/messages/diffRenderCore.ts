@@ -17,6 +17,13 @@
 // 解析、描画、キャッシュを React から分け、ハンク単位の RawAnsi と1行単位の ScrollableList が同じ ANSI の出力を使えるようにする。
 // 描画のたびに構文強調や単語単位の差分を計算し直す必要がなくなる。
 
+// 【補足】このファイルの役割: ファイル編集の差分（diff）や新規ファイルを色付き表示するときの「重い計算」を
+// キャッシュして使い回す層。React コンポーネントからは独立した普通の関数群。
+// 呼び出し元: components/messages/DiffRenderer.tsx。
+// 背景: Ink は状態が変わるたびに再描画するため、毎回 highlight.js（構文強調）や単語差分を走らせると
+// 長い差分で UI がもたつく。描画条件（テーマ・幅・色の有無など）をキーにして結果の ANSI 文字列を保存する。
+// 【補足】ANSI 文字列 = 色などを表すエスケープシーケンス（\x1b[31m など）を含む端末向け文字列。
+// 【補足】LRU キャッシュ = 上限件数を超えたら最も長く使われていない項目から捨てるキャッシュ。
 import { LRUCache } from 'mnemonist';
 import { parsePatch } from 'diff';
 import {
@@ -95,6 +102,8 @@ function buildFileCacheKey(
 // ハンクを識別する値。
 // 検索のたびに行を連結し直さずに済むよう WeakMap に保持する。
 
+// 【補足】WeakMap はキー（ここでは Hunk オブジェクト）が他から参照されなくなると、エントリーごと GC で回収される Map。
+// Java の WeakHashMap に相当し、ハンクを捨てたときに識別文字列がメモリに残り続けない。
 const hunkIdentityCache = new WeakMap<Hunk, string>();
 
 /**
@@ -166,6 +175,12 @@ export function computeGutterWidth(hunk: Hunk): number {
  */
 // キャッシュを使って1つのハンクを描画する。
 // 構文強調の準備中などで ColorDiff が null を返したら、ここも null を返す。
+// 【補足】処理の流れ:
+// 1. ハンクの識別文字列と描画条件からキャッシュキーを作り、ヒットすればそのまま返す。
+// 2. なければ ColorDiff で各行を ANSI 文字列に描画する。
+// 3. splitGutter が true なら、各行を「行番号などの左欄（gutter）」と「本文」に sliceAnsi で切り分けて保存する。
+//    左欄を分けると、横スクロールや折り返しで本文だけを扱える。左欄の幅が表示幅以上なら分割しない。
+// 4. 結果をキャッシュに入れて返す。
 export function renderHunkCached(
   hunk: Hunk,
   firstLine: string | null,
@@ -262,6 +277,9 @@ export function renderNewFileCached(
  * Parse a unified diff string into hunks, with LRU caching.
  */
 // 統一差分を文字列からハンクに分解し、LRU キャッシュに結果を保持する。
+// 【補足】統一差分（unified diff）= `@@ -10,3 +10,4 @@` の見出しと +/- 行で変更を表す一般的な形式。
+// diff ライブラリの parsePatch で解析し、ハンクを持つ最初のパッチだけを使う（1 ファイル分の表示前提）。
+// キャッシュキーは差分文字列そのもの。失敗結果（空配列）もキャッシュするので同じ壊れた差分を何度も解析しない。
 export function getHunksFromDiffString(diffContent: string): Hunk[] {
   const cached = PARSE_CACHE.get(diffContent);
   if (cached) return cached;

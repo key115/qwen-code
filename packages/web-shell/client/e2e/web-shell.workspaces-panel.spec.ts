@@ -13,9 +13,17 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: サイドバーから開く「Projects（ワークスペース一覧）」パネルの表を
+// 検証する Playwright E2E テスト。各行にワークスペースの健全性（セッション数、MCP の接続状況、
+// git ブランチと変更数）が出ること、削除可能な行だけに削除ボタンと共通の確認ダイアログがあることを確認する。
+// 信頼（Trust）操作は ./web-shell.workspace-trust.spec.ts、サイドバーの詳細表示は
+// ./web-shell.workspace-overview.spec.ts で扱う。
+
 const PRIMARY_CWD = '/tmp/qwen-web-shell-e2e';
 const SECONDARY_CWD = '/tmp/qwen-api-service';
 
+// 【補足】プライマリ（MCP 2 台: 接続 1・失敗 1、git は staged 1 + unstaged 1）と、
+// 削除可能なセカンダリ（MCP 1 台接続）の 2 ワークスペースを持つシナリオ。
 function createScenario(): WebShellDaemonScenario {
   return createWebShellDaemonScenario({
     workspaceCwd: PRIMARY_CWD,
@@ -26,6 +34,11 @@ function createScenario(): WebShellDaemonScenario {
         // Per-row session counts query by source type; without this feature
         // the SDK refuses the filter and the cells stay unknown, matching
         // the sidebar's own degradation on older daemons.
+        //
+        // 日本語
+        // 行ごとのセッション数はソース種別で絞り込んで問い合わせる。この機能が無いと SDK が
+        // その絞り込みを拒否してセルは「不明」のままになり、古いデーモンでのサイドバー自身の
+        // 縮退動作（degradation）と同じになる。
         'session_source_metadata',
         'workspace_settings',
         'workspace_runtime_removal',
@@ -55,6 +68,12 @@ function createScenario(): WebShellDaemonScenario {
     // column only: the mock daemon serves one session list and one git
     // status for every cwd, so those columns are pinned per-row by the
     // unit suite instead.
+    //
+    // 日本語
+    // セカンダリワークスペースは独自の MCP ファセットを返すので、行がプライマリのデータを
+    // 表示してしまえば検出できる。ただしこの確認は MCP 列だけが対象である: モックデーモンは
+    // どの cwd に対しても同じセッション一覧と同じ git 状態を返すので、それらの列の行ごとの
+    // 正しさはユニットテストの側で固定的に検証している。
     workspaceOverviews: {
       [SECONDARY_CWD]: {
         mcp: {
@@ -105,6 +124,8 @@ async function installScenario(
   });
 }
 
+// 【補足】セッション画面を開いて履歴再生完了まで進め、サイドバーの「manage-workspaces」ボタンから
+// Projects パネルを開く共通処理（./web-shell.workspace-trust.spec.ts にも同じものがある）。
 async function openPanel(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -126,6 +147,8 @@ async function openPanel(
   await expect(page.getByTestId('workspaces-overview-panel')).toBeVisible();
 }
 
+// 【補足】2 ワークスペースが一覧され、プライマリ行にセッション数・MCP 状況・ブランチと変更数、
+// セカンダリ行に自分の MCP 状況が出て、Back でチャット画面に戻れることを確認する。
 test('lists every workspace with its health from the Projects entry', async ({
   page,
 }, testInfo) => {
@@ -139,27 +162,34 @@ test('lists every workspace with its health from the Projects entry', async ({
   const primaryRow = panel.locator('tbody tr', { hasText: PRIMARY_CWD });
   await expect(primaryRow.getByText('primary')).toBeVisible();
   // Both mock sessions live in the primary workspace.
+  // モックの 2 セッションはどちらもプライマリワークスペースに属する。
   await expect(primaryRow.getByText('2', { exact: true })).toBeVisible();
   // MCP: one connected of two enabled, one failed.
+  // MCP: 有効な 2 台中 1 台が接続済み、1 台が失敗。
   await expect(primaryRow.getByText('1/2')).toBeVisible();
   await expect(primaryRow.getByText('1 failed')).toBeVisible();
   // Branch plus the dirty counter from the enriched status.
+  // 詳細化された git 状態から得たブランチ名と、未コミット変更の件数（staged 1 + unstaged 1 = 2）。
   await expect(primaryRow.getByText('main')).toBeVisible();
   await expect(primaryRow.getByText('2 changed')).toBeVisible();
 
   const secondaryRow = panel.locator('tbody tr', { hasText: SECONDARY_CWD });
   await expect(secondaryRow).toBeVisible();
   // The secondary row shows its own MCP facet, not the primary's.
+  // セカンダリの行は、プライマリのものではなく自分自身の MCP ファセットを表示する。
   await expect(secondaryRow.getByText('1/1')).toBeVisible();
   await expect(
     secondaryRow.getByRole('button', { name: 'New session' }),
   ).toBeEnabled();
 
   // The back arrow returns to the chat view.
+  // 戻る矢印でチャット画面に戻る。
   await page.getByRole('button', { name: 'Back' }).click();
   await expect(page.getByTestId('workspaces-overview-panel')).toBeHidden();
 });
 
+// 【補足】プライマリ行（削除不可）には削除ボタンが無く、削除可能（removable: true）なセカンダリ行の
+// 削除ボタンでは対象パスを示す共通の確認ダイアログが開き、Cancel で閉じられることを確認する。
 test('offers the shared removal dialog on removable rows only', async ({
   page,
 }, testInfo) => {

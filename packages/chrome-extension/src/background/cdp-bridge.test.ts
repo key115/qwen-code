@@ -6,6 +6,17 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 【補足】このファイルの役割: cdp-bridge.ts（Chrome 拡張側の CDP トンネル）のテスト。
+// デーモンから WebSocket 経由で届く `cdp_*` フレーム（JSON メッセージ）を handleCdpFrame() に渡し、
+// chrome.debugger API の呼び出しと、send コールバックでデーモンへ返す応答フレームを検証する。
+//   cdp_attach → chrome.debugger.attach → cdp_attached（URL・タイトル付き）
+//   cdp_command → chrome.debugger.sendCommand → cdp_result（成功時 result / 失敗時 error）
+//   デバッガイベント → cdp_event、デバッガのデタッチ → cdp_detach
+// ブラウザ外（Node.js）で動かすため、グローバルの `chrome` オブジェクトを偽物（harness）に置き換えている。
+
+// 【補足】テストから操作・観測したい偽 chrome API の部品。ReturnType<typeof vi.fn> は「vi.fn() が返すモック関数の型」。
+// debuggerEventListeners / debuggerDetachListeners には、cdp-bridge が addListener で登録したリスナーが溜まり、
+// テストから直接呼び出して Chrome のイベント発火を模擬できる。
 interface ChromeHarness {
   attach: ReturnType<typeof vi.fn>;
   detach: ReturnType<typeof vi.fn>;
@@ -18,6 +29,12 @@ interface ChromeHarness {
   >;
 }
 
+// 【補足】偽の chrome API を globalThis.chrome に設定する。
+// - attach: 通常は即座にコールバック（アタッチ成功）。deferAttach: true なら完了を保留し、finishAttach() で後から完了させる
+//   （「アタッチ処理中にシャットダウンされた」競合状態の再現用）
+// - sendCommand: 既定で { value: 'ok' } を返す
+// - tabs.query/get: アクティブタブとして id=7 のタブを返す
+// - runtime.lastError: Chrome 拡張 API はコールバック呼び出し中だけ lastError にエラーを設定する慣習がある
 function installChromeHarness(options?: {
   deferAttach?: boolean;
 }): ChromeHarness & { finishAttach(): void } {
@@ -88,6 +105,9 @@ function installChromeHarness(options?: {
   };
 }
 
+// 【補足】cdp-bridge.ts はモジュールレベルに状態（アタッチ中のタブ等）を持つので、
+// vi.resetModules() でモジュールキャッシュを消してから動的 import し、テストごとに新しい状態で読み込む。
+// frame() は任意のオブジェクトを handleCdpFrame の引数型に合わせるための型変換用ヘルパー。
 async function loadBridge() {
   vi.resetModules();
   return import('./cdp-bridge.js');
@@ -97,6 +117,7 @@ function frame(value: Record<string, unknown>): { type?: unknown } {
   return value;
 }
 
+// 【補足】各テストで偽タイマーを有効にし、cdp-bridge のログ出力（console.log）を黙らせる。
 describe('CDP bridge', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -108,6 +129,9 @@ describe('CDP bridge', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】cdp_attach でアクティブタブ（id 7）に CDP バージョン '1.3' でアタッチし、
+  // 同じ id を持つ cdp_attached でタブの URL とタイトルを返すことを確認する。
+  // vi.waitFor は条件が満たされるまで繰り返し評価する（内部の非同期処理の完了待ち）。
   it('attaches the active tab and returns its metadata', async () => {
     const chromeHarness = installChromeHarness();
     const bridge = await loadBridge();
@@ -132,6 +156,8 @@ describe('CDP bridge', () => {
     bridge.shutdownCdpBridge();
   });
 
+  // 【補足】アタッチ後の cdp_command が、アタッチ済みタブに対する chrome.debugger.sendCommand に変換され、
+  // 結果が同じ id の cdp_result として返ることを確認する（id でリクエストと応答を対応付ける）。
   it('forwards commands to the attached tab', async () => {
     const chromeHarness = installChromeHarness();
     const bridge = await loadBridge();
@@ -166,6 +192,8 @@ describe('CDP bridge', () => {
     bridge.shutdownCdpBridge();
   });
 
+  // 【補足】ユーザーが Chrome のデバッグ中バーで「キャンセル」した等で Chrome 側からデタッチされたとき、
+  // デーモンへ理由付きの cdp_detach を通知すること（デーモンが接続切れを知るため）。
   it('notifies the daemon when Chrome detaches the debugger', async () => {
     const chromeHarness = installChromeHarness();
     const bridge = await loadBridge();
@@ -184,6 +212,9 @@ describe('CDP bridge', () => {
     });
   });
 
+  // 【補足】競合状態の検証: アタッチ処理中に shutdownCdpBridge() が呼ばれ、その後でアタッチが完了した場合、
+  // 遅れて成立したアタッチを即座に detach（解放）し、デーモンにはエラー付き cdp_attached を返すこと。
+  // これが無いと、誰も使わないデバッガ接続がタブに残り、Chrome の「デバッグ中」表示が消えなくなる。
   it('releases an attachment that finishes after shutdown', async () => {
     const chromeHarness = installChromeHarness({ deferAttach: true });
     const bridge = await loadBridge();
@@ -204,6 +235,8 @@ describe('CDP bridge', () => {
     expect(chromeHarness.detach).toHaveBeenCalledWith({ tabId: 7 });
   });
 
+  // 【補足】以下 2 つは CDP イベント転送の検証。アタッチ中のタブ（id 7）からのイベントは cdp_event として転送し、
+  // 他のタブ（id 999）からのイベントは無視する（別タブの情報をデーモンへ漏らさないため）。
   it('forwards debugger events for the attached tab', async () => {
     const chromeHarness = installChromeHarness();
     const bridge = await loadBridge();
@@ -240,6 +273,9 @@ describe('CDP bridge', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】sendCommand のコールバック中に chrome.runtime.lastError が設定されている（＝コマンド失敗）場合、
+  // JSON-RPC 風のエラーコード -32000 とメッセージを持つ cdp_result を返すことを確認する。
+  // モックはコールバック呼び出しの間だけ lastError を設定し、直後に消す（実際の Chrome の挙動を模倣）。
   it('rejects a CDP command when chrome.runtime.lastError is set', async () => {
     const chromeHarness = installChromeHarness();
     chromeHarness.sendCommand.mockImplementation(

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: GenericWebhookChannel を「本物のソケット」で検証する結合寄りのテスト。
+// ローカル（127.0.0.1 / ::1）に受信サーバー（HTTP / HTTPS）と CONNECT 方式の HTTP(S) プロキシを立て、
+// 実際に通信して次を確認する:
+//   - 直接接続・プロキシ経由・NO_PROXY による迂回のいずれでも、送信先（ホスト名・SNI・パス）を保ったまま届くこと
+//   - 接続先の固定（pinning）: DNS 解決は 1 回だけで、検査済みの IP に接続し、プロキシにも
+//     ホスト名ではなく IP を CONNECT で渡す（プロキシ側で再度 DNS 解決させない = DNS リバインディング対策）
+//   - TLS 証明書の検証が常に有効（NODE_TLS_REJECT_UNAUTHORIZED=0 でも無効化されない）
+//   - Bearer トークンをプロキシに、プロキシ認証情報を受信側に漏らさないこと
+//   - リダイレクト非追従、HTTP エラーの分類、切断時の中断と再接続
+// モック版の単体テストは generic-webhook-channel.test.ts。DNS（dns.lookup）だけは常に 127.0.0.1 を返すようにスタブする。
 import { promises as dns } from 'node:dns';
 import { EventEmitter, once } from 'node:events';
 import { readFileSync } from 'node:fs';
@@ -31,12 +41,18 @@ import { GenericWebhookChannel } from './generic-webhook-channel.js';
 
 // Locally generated certificate and private key for test fixtures only; never
 // use them as production credentials.
+//
+// 日本語
+// テスト用フィクスチャ専用にローカルで生成した証明書と秘密鍵。本番の認証情報として使ってはならない。
 const certificate = readFileSync(
   new URL('./fixtures/webhook-test-cert.pem', import.meta.url),
 );
 const key = readFileSync(
   new URL('./fixtures/webhook-test-key.pem', import.meta.url),
 );
+// 【補足】テスト全体で共有する状態。channels / servers / sockets / dispatchers は afterEach で確実に閉じるための記録。
+// originalAgent 等は spyOn で差し替える前の本物のコンストラクタ。trust*Certificate はテスト用 CA 証明書を
+// 信頼させるかどうか（false にすると「信頼できない証明書」のケースを作れる）。proxyLookup はプロキシ名の DNS 解決を差し替える関数。
 const target = { channelName: 'reports', type: 'chat' as const, id: 'default' };
 const channels: GenericWebhookChannel[] = [];
 const servers: Server[] = [];
@@ -49,11 +65,14 @@ let trustReceiverCertificate = true;
 let trustProxyCertificate = true;
 let proxyLookup: LookupFunction | undefined;
 
+// 【補足】開いたソケットを記録し、閉じたら外す。afterEach で残ったソケットを強制的に破棄するため。
 function track(socket: Duplex) {
   sockets.add(socket);
   socket.once('close', () => sockets.delete(socket));
 }
 
+// 【補足】サーバーを空きポート（0 を指定すると OS が割り当てる）で待ち受けさせ、ポート番号・接続数・
+// TLS ハンドシェイクが試みられたことを示す Promise を返す。「接続はあったが中身は届かなかった」ことの証明に使う。
 async function listen(server: Server, hostname = '127.0.0.1') {
   servers.push(server);
   let connections = 0;
@@ -63,6 +82,10 @@ async function listen(server: Server, hostname = '127.0.0.1') {
   });
   // A client may reject the certificate before or after the server finishes
   // its handshake. Either event proves the TLS peer was actually reached.
+  //
+  // 日本語
+  // クライアントは、サーバーがハンドシェイクを終える前にも後にも証明書を拒否しうる。
+  // どちらのイベントでも、TLS の相手先に実際に到達したことの証明になる。
   const tlsAttempted = new Promise<void>((resolve) => {
     server.once('secureConnection', () => resolve());
     server.once('tlsClientError', () => resolve());
@@ -76,6 +99,8 @@ async function listen(server: Server, hostname = '127.0.0.1') {
   };
 }
 
+// 【補足】テスト用チャネルを作る。宛先がローカルなので allowPrivateNetwork: true、Bearer トークンは固定の
+// 'receiver-secret'。proxy を渡すとプロキシ経由で送信する（ChannelBaseOptions.proxy）。
 function make(url: string, proxy?: string) {
   const bridge = Object.assign(new EventEmitter(), {
     newSession: vi.fn(),
@@ -105,6 +130,7 @@ function make(url: string, proxy?: string) {
   return { channel, bridge };
 }
 
+// 【補足】受信サーバーが記録する 1 リクエスト分の内容（メソッド・パス・Host・認証ヘッダー・TLS の SNI・本文）。
 interface Receipt {
   method?: string;
   path?: string;
@@ -115,6 +141,8 @@ interface Receipt {
   body: unknown;
 }
 
+// 【補足】受信側のテストサーバーを立てる。tls=true なら HTTPS。届いたリクエストを receipts に記録し、
+// respond で応答方法を差し替えられる（既定は 204）。received は最初のリクエスト到着で resolve する Promise。
 async function receiver(
   tls = false,
   respond: (response: ServerResponse) => void = (response) => {
@@ -155,6 +183,14 @@ async function receiver(
   return { ...(await listen(server, hostname)), receipts, received };
 }
 
+// 【補足】CONNECT メソッドに対応したテスト用の転送プロキシを立てる（tls=true ならプロキシ自体が HTTPS）。
+// 動作:
+//   1. CONNECT 要求を tunnels に記録（宛先 authority・Proxy-Authorization・ヘッダー全体）
+//   2. プロキシ認証（Basic proxy-user:proxy-secret）が違えば 407 を返す
+//   3. 宛先がループバック IP（127.0.0.1 / ::1）でなければ 502「Proxy DNS is forbidden」
+//      → チャネルがホスト名ではなく検査済み IP で CONNECT していることを強制的に確認する
+//   4. defaultPortTarget 指定時は、既定ポート（80/443）宛ての CONNECT を実際の受信ポートに付け替える
+//   5. 受信側へ TCP 接続し、200 を返して双方向にパイプする（トンネル）
 async function proxy(
   tls = false,
   hostname = '127.0.0.1',
@@ -201,6 +237,10 @@ async function proxy(
     }
     // Default-port fixtures verify the wire authority before mapping it to an
     // ephemeral receiver, so the test never needs a privileged listener.
+    //
+    // 日本語
+    // 既定ポートのフィクスチャは、通信上の authority を検証してから一時ポートの受信サーバーへ付け替える。
+    // そのためテストで特権ポート（1024 未満）を待ち受ける必要がない。
     if (
       defaultPortTarget &&
       request.url !== `127.0.0.1:${defaultPortTarget.defaultPort}`
@@ -234,6 +274,11 @@ async function proxy(
   };
 }
 
+// 【補足】各テストの準備:
+//   - プロキシ関連と NODE_TLS_REJECT_UNAUTHORIZED の環境変数を消して、外部環境の影響を受けないようにする
+//   - dns.lookup を 127.0.0.1 を返すスタブにする（receiver.test などの架空ホスト名をローカルに向ける）
+//   - undici の Agent / EnvHttpProxyAgent の生成をラップし、テスト用 CA 証明書を信頼させる設定を足す。
+//     作った dispatcher は記録し、テスト後に「破棄済み（destroyed）」であることを検証する（接続リーク検出）
 beforeEach(() => {
   trustReceiverCertificate = true;
   trustProxyCertificate = true;
@@ -285,6 +330,8 @@ beforeEach(() => {
   });
 });
 
+// 【補足】後片付け: チャネル切断 → dispatcher 破棄 → 残ったソケット破棄 → サーバー停止 → モックと環境変数を戻す。
+// 最後にグローバル dispatcher が変わっていないこと（チャネルがグローバル設定を汚していないこと）も確認する。
 afterEach(async () => {
   for (const channel of channels.splice(0)) {
     channel.disconnect();
@@ -306,6 +353,12 @@ afterEach(async () => {
 });
 
 describe('Generic webhook real network delivery', () => {
+  // 【補足】経路（直接 / プロキシ / NO_PROXY で迂回）と TLS の有無の組み合わせ 8 通りで、
+  //   - 受信側に POST・正しいパスとクエリ・元のホスト名（Host ヘッダーと SNI）・Bearer トークンが届き、
+  //     プロキシ認証ヘッダーは届かないこと
+  //   - プロキシ経由なら CONNECT の宛先が IP（127.0.0.1:port）で、Authorization（受信側の秘密）がプロキシに渡らないこと
+  //   - DNS 解決は 1 回だけ（検査と接続で同じ IP を使う = pinning）、使った dispatcher はすべて破棄済み
+  // を確認する。
   it.each([
     { tls: false, proxyTls: false, route: 'direct' },
     { tls: true, proxyTls: false, route: 'direct' },
@@ -363,6 +416,8 @@ describe('Generic webhook real network delivery', () => {
     },
   );
 
+  // 【補足】URL にポートを書かない（暗黙の 443 / 80）場合も、CONNECT の authority に既定ポートを明示した IP を使い、
+  // 受信側の Host ヘッダーはポート無しの元の値のまま保つこと。
   it.each([
     { tls: true, defaultPort: 443 },
     { tls: false, defaultPort: 80 },
@@ -409,6 +464,9 @@ describe('Generic webhook real network delivery', () => {
     },
   );
 
+  // 【補足】IPv6 の場合、CONNECT の authority は `[::1]:port` のように角括弧付きで渡すこと。
+  // IP リテラル（[::1]）の URL なら DNS 解決は不要（0 回）。IPv6 が使えない環境ではスキップする
+  // （it.for は it.each と似ているが、第 2 引数でテストコンテキスト（skip など）を受け取れる）。
   it.for([
     { hostname: 'receiver.test', tls: true },
     { hostname: '[::1]', tls: false },
@@ -468,6 +526,8 @@ describe('Generic webhook real network delivery', () => {
     },
   );
 
+  // 【補足】信頼できる CA の証明書でも、ホスト名が一致しない（wrong.test）なら TLS で拒否し、本文は届かないこと。
+  // 接続と TLS ハンドシェイクは実際に起きたこと（＝ネットワーク到達後に検証で止めたこと）も確認する。
   it.each([false, true])(
     'rejects a trusted certificate with the wrong origin name (proxy=%s)',
     async (useProxy) => {
@@ -492,6 +552,9 @@ describe('Generic webhook real network delivery', () => {
     },
   );
 
+  // 【補足】NODE_TLS_REJECT_UNAUTHORIZED=0（Node.js 全体の証明書検証を無効にする危険な環境変数）が設定されていても、
+  // このチャネルは証明書検証を有効のまま保つこと。経路 4 種 × 失敗理由 2 種（信頼できない証明書 / ホスト名不一致）で検証する。
+  // secure-proxy の場合は受信側ではなく HTTPS プロキシ自体の証明書が検証対象になる。
   it.each(
     ['direct', 'bypass', 'proxy', 'secure-proxy'].flatMap((route) =>
       ['untrusted', 'hostname'].map((failure) => ({ route, failure })),
@@ -552,6 +615,8 @@ describe('Generic webhook real network delivery', () => {
     },
   );
 
+  // 【補足】プロキシ認証が誤っていれば（407）、受信側に何も届かず transient エラーになり、
+  // エラーメッセージに誤ったパスワードが含まれないこと。
   it('rejects incorrect proxy credentials without sending the receiver payload', async () => {
     const origin = await receiver();
     const forward = await proxy();
@@ -567,6 +632,8 @@ describe('Generic webhook real network delivery', () => {
     expect(forward.tunnels).toHaveLength(1);
   });
 
+  // 【補足】受信側がステータス 200 とヘッダーだけ返して本文を書き続けても（終わらない応答）、ヘッダー受信の時点で成功とし、
+  // 本文は読まずに破棄すること。本文の内容（指示めいた文字列）をエージェントに渡すこともない。
   it('accepts response headers without buffering an unfinished response body', async () => {
     const origin = await receiver(false, (response) => {
       response.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -583,6 +650,7 @@ describe('Generic webhook real network delivery', () => {
       expect(agent).toHaveProperty('destroyed', true);
   });
 
+  // 【補足】実通信でも HTTP エラーを分類し、再試行せず（受信は 1 回だけ）、応答本文の内容をエラーに含めないこと。
   it.each([
     { status: 401, disposition: 'permanent' },
     { status: 429, disposition: 'transient' },
@@ -604,6 +672,8 @@ describe('Generic webhook real network delivery', () => {
     },
   );
 
+  // 【補足】307 リダイレクトに従わず（リダイレクト先には何も届かない）、permanent エラーにすること。
+  // リダイレクトを追うと、検査済みでない宛先（内部ネットワークなど）へ本文とトークンを送ってしまう恐れがある。
   it('does not follow a redirect or replay the body', async () => {
     const destination = await receiver();
     const origin = await receiver(false, (response) => {
@@ -625,6 +695,8 @@ describe('Generic webhook real network delivery', () => {
     expect(destination.receipts).toEqual([]);
   });
 
+  // 【補足】受信側が応答を保留している間に disconnect() すると、リクエストは transient で中断され、
+  // waitForDisconnect() は dispatcher の破棄まで待つこと。その後 connect() し直せば正常に送信できること。
   it('aborts an in-flight request, drains it, and permits a later connection', async () => {
     let hold = true;
     const origin = await receiver(false, (response) => {

@@ -14,7 +14,19 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: CsiNativeReadbackProtocol（contracts/.../transport/CsiNativeReadbackProtocol.java）の単体テスト。
+// このプロトコルは、ネイティブ CSI セッションのツール実行に関して Broker がワーカーへ「読み戻し（readback）」を求める要求と、
+// ワーカーが返す証拠（evidence: grant・intent・checkpoint 参照など）付き応答の形式を定める。
+// フィクスチャ packages/cli/src/serve/contracts/managed-csi-native-readback-v1.fixtures.json は TypeScript 側と共有され、
+// valid / invalid / invalidJson / intentLocatorCases / checkpointSizeCases の各ケース群を持つ（言語間契約テスト）。
+// executionResult() は他のテスト（CsiNativeActivationProof 系など）からも使えるよう public にしてある【推測】。
 public class CsiNativeReadbackProtocolTest {
+    // 【補足】3 種の操作（prepare・execute・execute-read-only 等）すべてについて:
+    // 1. valid の要求/応答が受理され、要求・応答のどのキーが欠けても拒否される（キー集合が閉じている）。
+    // 2. execute 系では、intentLocatorCases の各ケース（intent の位置指定と、任意で認可の revision/sequence）を
+    //    応答の grant/head/evidence に反映し、accepted=true のものだけ受理されることを確認する。
+    // 3. intent 内の重複キー（"revision" が 2 回）と、旧形式の intentRef（intent の代わりにリソース参照）を拒否。
+    // 4. invalid の応答、invalidJson の要求、16 KiB 超（16385 バイト）や不正 UTF-8 の要求を拒否。
     @Test
     void sharesAllThreeClosedActionsAndTheNullablePreparedRule() throws Exception {
         var fixture = JsonCodec.parseObject(Files.readAllBytes(VerificationFixtures.moduleRoot().resolve("../cli/src/serve/contracts/managed-csi-native-readback-v1.fixtures.json")), "shared fixture");
@@ -90,6 +102,10 @@ public class CsiNativeReadbackProtocolTest {
         assertThrows(IllegalArgumentException.class, () -> CsiNativeReadbackProtocol.request(new byte[16385]));
         assertThrows(IllegalArgumentException.class, () -> CsiNativeReadbackProtocol.request(new byte[] {(byte) 0xff}));
     }
+    // 【補足】execute-read-only の実行結果（executeResult）の検証:
+    // - 小さい結果、マルチバイト文字（"中" × 25,000）、上限 EXECUTION_RESULT_LIMIT ちょうどの結果は受理。
+    // - 上限 + 1 バイトは、応答全体が EXECUTION_RESPONSE_LIMIT 未満でも拒否（結果部分そのものの上限で判定している）。
+    // - subject（どの実行に対する結果か）が要求と異なる応答は拒否。
     @Test
     void acceptsWorkerSizedUnicodeResultsAndRejectsAnOverLimitBodyOrForeignSubject() throws Exception {
         var fixture = JsonCodec.parseObject(Files.readAllBytes(VerificationFixtures.moduleRoot().resolve("../cli/src/serve/contracts/managed-csi-native-readback-v1.fixtures.json")), "fixture");
@@ -113,6 +129,8 @@ public class CsiNativeReadbackProtocolTest {
         assertThrows(IllegalArgumentException.class, () -> CsiNativeReadbackProtocol.executeResult(JsonCodec.encode(response), request));
     }
 
+    // 【補足】checkpoint 参照には専用の（大きめの）サイズ上限を適用し、checkpointSizeCases の valid フラグどおりに受理/拒否される。
+    // 一方、通常のリソース参照（prepare 要求の subject）の上限は 64 KiB のまま広がっていない（65536 は可、65537 は不可）ことを確認する。
     @Test
     void appliesTheCheckpointReaderLimitWithoutWideningOrdinaryReferences() throws Exception {
         var fixture = JsonCodec.parseObject(Files.readAllBytes(VerificationFixtures.moduleRoot().resolve("../cli/src/serve/contracts/managed-csi-native-readback-v1.fixtures.json")), "fixture");
@@ -149,6 +167,7 @@ public class CsiNativeReadbackProtocolTest {
         }
     }
 
+    // 【補足】成功ステータスと 1 つのテキストパートを持つ実行結果エンベロープを作るヘルパー。
     public static Map<String, Object> executionResult(String text) {
         return Map.of("executionStatus", "success", "responseParts", List.of(Map.of("text", text)));
     }

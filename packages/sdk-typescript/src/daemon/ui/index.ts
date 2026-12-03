@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// daemon/ui/ 配下の機能（デーモンイベントを UI 向けに正規化する normalizer、トランスクリプトの
+// 状態管理 transcript/store、ツール表示 toolPreview、各種レンダラー render/terminal、
+// 適合性テスト conformance、フック/実行/ツールのライフサイクル集計など）をまとめて
+// 再エクスポートするバレル（barrel）ファイル。ロジックは持たない。
+// SDK 利用者（web-shell など）は個々のファイルではなくここ（さらに上位の daemon/index.ts）から import する。
+// `isSensitiveKey as isDaemonUiSensitiveKey` のように `as` で公開名を変えているものがある
+// （汎用的な名前が他の export と衝突しないよう接頭辞を付けている）。
+// `export type { ... }` は型だけの再エクスポートで、実行時の JavaScript には出力されない。
 export {
   extractServerTimestamp,
   normalizeDaemonEvent,
@@ -111,6 +120,7 @@ export type {
   DaemonUnrecognizedDiagnostic,
   DaemonUnrecognizedDiagnosticReason,
   // Chat-stream events
+  // チャットストリームのイベント（テキスト・ツール更新・許可要求など、会話本体の流れ）
   DaemonUiAssistantDoneEvent,
   DaemonUiDebugReason,
   DaemonUiErrorEvent,
@@ -129,6 +139,7 @@ export type {
   DaemonUiToolUpdateEvent,
   DaemonUiToolProvenance,
   // Session-meta events
+  // セッションのメタ情報に関するイベント（タイトル・承認モード・利用可能コマンドの変更など）
   DaemonUiSessionMetadataChangedEvent,
   DaemonUiSessionSourceChangedEvent,
   DaemonUiSessionSubSessionTaskChangedEvent,
@@ -138,8 +149,10 @@ export type {
   DaemonUiReplayCompleteEvent,
   DaemonUiPromptCancelledEvent,
   // Daemon assist push (server-side ghost-text suggestion)
+  // デーモンからのアシスト通知（サーバー側で生成する、入力欄の薄字の候補 ghost-text）
   DaemonUiFollowupSuggestionEvent,
   // Workspace events
+  // ワークスペース全体のイベント（メモリ・エージェント・設定・MCP サーバーの変更など）
   DaemonUiWorkspaceMemoryChangedEvent,
   DaemonUiWorkspaceAgentChangedEvent,
   DaemonUiWorkspaceToolToggledEvent,
@@ -153,6 +166,7 @@ export type {
   DaemonUiMcpServerRestartRefusedEvent,
   DaemonUiMcpServerChangedEvent,
   // Auth device-flow events
+  // 認証のデバイスフロー（別端末のブラウザでコードを入力して認可する OAuth 方式）のイベント
   DaemonUiAuthDeviceFlowEvent,
   DaemonUiAuthDeviceFlowStartedEvent,
   DaemonUiAuthDeviceFlowThrottledEvent,

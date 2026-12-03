@@ -18,6 +18,14 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: スキーマ統合（ma_workspace / ma_operation / ma_storage_owner などの共通テーブルへの集約）後の、
+// 子ワークスペース（サブエージェント用に git で分岐した作業領域）と保守処理（maintenance）・証跡資源の振る舞いを検証する単体テスト。
+// 主な観点:
+// - 子ワークスペースの担当（claim）は世代番号で管理され、期限切れの古い担当者は状態遷移・更新・解放ができない。
+// - 子ワークスペースの権限は「親ワークスペースの現在の権限」から導出され、合成された子アクター ID 自体には権限を与えない。
+// - 物理ストレージの保守保持（holdForMaintenance）は 1 ステップごとに固有の実行 ID を持ち、古い世代では解放・置換できない。
+// - 証跡資源（evidence）は削除予定が付くと新規参照・読み込みができず、作業行から到達可能で、記録後は変更できない。
+// 既定は H2。-Dmanaged.schema.mysql.port を指定するとローカル MySQL（127.0.0.1）に使い捨てデータベースを作って実行する。
 class WorkspaceSchemaConsolidationTest {
     private ManagedSchemaJdbcTemplate jdbc;
     private DataSourceTransactionManager manager;
@@ -25,6 +33,8 @@ class WorkspaceSchemaConsolidationTest {
     private DriverManagerDataSource mysqlAdmin;
     private String mysqlDatabase;
 
+    // 【補足】ポート指定の有無で H2 / MySQL を切り替えてスキーマを初期化する。ポート文字列は数字 5 桁以内かつ 65535 以下のみ許可
+    // （SQL や URL に不正な文字列を混ぜないための入力検査）。
     @BeforeEach
     void setUp() {
         DriverManagerDataSource source;
@@ -47,6 +57,7 @@ class WorkspaceSchemaConsolidationTest {
         transaction = new TransactionTemplate(manager);
     }
 
+    // 【補足】MySQL で実行した場合だけ使い捨てデータベースを削除する（H2 はメモリ上なので不要）。
     @AfterEach
     void cleanUp() {
         if (mysqlAdmin != null && mysqlDatabase != null) {
@@ -54,6 +65,11 @@ class WorkspaceSchemaConsolidationTest {
         }
     }
 
+    // 【補足】子ワークスペースの識別情報は担当者の交代を越えて保たれることを検証する。
+    // 1. old-worker が担当（期限 100ms）→ 期限後に new-worker が担当すると claimGeneration が +1 される。
+    // 2. old-worker の状態遷移（READY へ）と期限延長（renew）は false（拒否）、new-worker の遷移は成功。
+    // 3. old-worker の解放（release）は無視され、担当者は new-worker のまま。
+    // 4. 解放後に同じ (親セッション, run) で再受付すると、前回の base_commit を引き継いだ同じ子ワークスペースが返り、行は 1 件ずつのまま。
     @Test
     void childWorkspaceIdentityOutlivesClaimsAndRejectsTheExpiredWorker() {
         root("root");
@@ -76,6 +92,8 @@ class WorkspaceSchemaConsolidationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation WHERE operation_kind = 'CHILD_WORKSPACE'", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】子ワークスペースへのアクセス権は親（root）の現在の権限を参照する。親の OWNER 権限を削除すると子も読めなくなる
+    // （子の作成時に権限をコピーしていると、親の権限剥奪が子に反映されない問題が起きる）。
     @Test
     void childPermissionsUseTheCurrentParentGrant() {
         root("root");
@@ -90,6 +108,9 @@ class WorkspaceSchemaConsolidationTest {
         assertThat(registry.accessOf("tenant", "actor", child.childWorkspaceId()).canRead()).isFalse();
     }
 
+    // 【補足】子セッションの実行権限は、親セッション作成者（actor）の権限で判定される。
+    // 親の権限を消し、代わりに合成された子アクター ID（ChildActorId.of("parent")）に OWNER を付けても、実行は拒否される。
+    // 合成 ID に権限が付くだけで実行できてしまうと、権限昇格の抜け道になるため。
     @Test
     void childSessionExecutionDoesNotAcquireAuthorityFromItsSyntheticActor() {
         root("root");
@@ -118,6 +139,12 @@ class WorkspaceSchemaConsolidationTest {
         assertThatThrownBy(() -> authority.authorize(child)).isInstanceOf(com.alibaba.qwen.code.runtimebroker.RuntimeBrokerException.class);
     }
 
+    // 【補足】保守処理（物理ストレージを一時的に保持して行う作業）の担当が期限切れになった場合の安全性を検証する。
+    // 1. original-worker が保守保持を取得。古い保守の自動解放（releaseStaleMaintenance）は、停止が確認できないので 0 件。
+    // 2. 復旧調査（inspect）は maintenance_stop_unverified（停止未確認）を報告し、再起動後の照合（reconcileAfterReboot）も拒否される。
+    // 3. 代わりの担当者は claim できず（null）、保持者（holder_id）・保守世代も元のまま。
+    // 4. 違う世代での解放は無視され、元の世代・ステップでの解放後に初めて別の担当者が保持を取得できる。
+    // 元の作業がまだ動いているかもしれない状況で保持を奪うと、2 つの作業が同時にストレージを書き換えてしまう。
     @Test
     void expiredMaintenanceClaimCannotReleaseOrReplaceTheOriginalPhysicalHolder() {
         root("root");
@@ -148,6 +175,10 @@ class WorkspaceSchemaConsolidationTest {
         assertThat(jdbc.queryForObject("SELECT holder_id FROM ma_storage_owner", String.class)).isNotEqualTo(originalHolder);
     }
 
+    // 【補足】同じ担当（claim）の中でも、保守の各ステップは別々の実行 ID を持つことを検証する。
+    // 実行中のステップがある間は 2 回目の保持取得が maintenance_stop_unverified で拒否され、解放後に取得した 2 回目は別の ID になる。
+    // 1 回目の ID で再度解放しても 2 回目の保持は解除されず（holder は残る）、2 回目の ID で解放して初めて holder が null になる。
+    // 各ステップの証跡（RECOVERY_EVIDENCE 作業行）は 2 件記録される。
     @Test
     void eachPhysicalStepKeepsItsOwnIdentityEvenWithinOneClaim() {
         root("root");
@@ -178,6 +209,8 @@ class WorkspaceSchemaConsolidationTest {
         assertThat(jdbc.queryForObject("SELECT holder_id FROM ma_storage_owner", String.class)).isNull();
     }
 
+    // 【補足】証跡資源に削除予定（deletion_operation_ref）が付いたら、同じ内容の再公開（新しい参照の追加）も読み込みも拒否し、
+    // 参照行は元の 1 件のままであることを確認する（削除途中の資源を証拠として使わせない）。
     @Test
     void aDeleteIntentBlocksNewProofReferencesAndReads() {
         String owner = WorkspaceOperations.hash("proof-owner");
@@ -193,6 +226,8 @@ class WorkspaceSchemaConsolidationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource_ref", Integer.class)).isOne();
     }
 
+    // 【補足】運用者による復旧操作の証跡は、名前付きの作業行（RECOVERY_EVIDENCE）から参照をたどって読み出せ（OPERATION_WORK 所有の参照が 1 件）、
+    // 証跡を持つ操作の状態を後から書き換えようとすると IllegalStateException で拒否される（証跡の不変性）。
     @Test
     void recoveryProofIsImmutableAndReachableThroughItsNamedWorkRoot() {
         String id = UUID.randomUUID().toString();
@@ -220,6 +255,7 @@ class WorkspaceSchemaConsolidationTest {
         assertThat(operations.find(WorkspaceOperations.Kind.WORKSPACE_OPERATOR_RECOVERY, id, false).get("state")).isEqualTo("PREPARED");
     }
 
+    // 【補足】ストレージを登録し、ルートワークスペース行を作るテストデータ準備。
     private void root(String id) {
         WorkspaceTestStorage.register(jdbc, "tenant", "storage");
         jdbc.update("INSERT INTO ma_workspace (tenant_id, workspace_id, workspace_generation, storage_id, display_name,"

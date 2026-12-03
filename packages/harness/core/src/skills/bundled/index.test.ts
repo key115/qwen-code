@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: initBundledSkills()（bundled/index.ts）のテスト。
+// initBundledSkills は、SKILL.md ファイルではなくコードで定義された組み込みスキル（simplify / debug /
+// quest / run / verify / workflow-authoring など）をレジストラに登録する関数で、
+// SkillManager のスキル探索（discoverSkills）の初期化時に呼ばれる。
+// ここでは、どのスキルが登録されるか、利用者（ユーザー）とモデル（LLM）のどちらから呼べるか、
+// 許可されるシェルツール名が Config に従うか、を確認する。
+// Config は必要なメソッドだけを持つ偽物を `as unknown as Config` で型を合わせて渡している。
 import { describe, expect, it } from 'vitest';
 import type { Config } from '../../config/config.js';
 import { getWorkflowAuthoringReference } from '../../workflows/workflow-prompts.js';
@@ -12,6 +19,9 @@ import { SkillManager } from '../skillManager.js';
 import { initBundledSkills, type BundledSkillRegistration } from './index.js';
 
 describe('initBundledSkills', () => {
+  // 【補足】Config が無い場合・ある場合にかかわらず workflow-authoring スキルが常に登録され、
+  // ユーザーが呼び出せ（userInvocable）、本文が getWorkflowAuthoringReference() と一致すること。
+  // it.each の enabled は undefined / false / true の 3 パターンで、undefined のときだけ config を渡さない。
   it.each([undefined, false, true])(
     'always registers workflow authoring: %s',
     async (enabled) => {
@@ -35,6 +45,9 @@ describe('initBundledSkills', () => {
       expect(await guide?.getBody?.()).toBe(getWorkflowAuthoringReference());
     },
   );
+  // 【補足】シェルを使うスキル（mcp-config / run / verify / run-skill-generator）の許可ツール（allowedTools）に、
+  // Config が返す既定シェル（Bash か PowerShell）だけが入り、もう一方は入らないこと。
+  // Windows 環境で Bash を許可しても使えない、といったずれを防ぐ。
   it.each(['Bash', 'PowerShell'] as const)(
     'uses the owning Config for bundled shell grants: %s',
     (shell) => {
@@ -63,6 +76,7 @@ describe('initBundledSkills', () => {
     },
   );
 
+  // 【補足】廃止された security-review スキルが登録されないこと（simplify は登録される）。
   it('does not register the retired security-review skill', () => {
     const registered: BundledSkillRegistration[] = [];
 
@@ -77,6 +91,8 @@ describe('initBundledSkills', () => {
     expect(skillNames).not.toContain('security-review');
   });
 
+  // 【補足】quest はユーザーのスラッシュコマンドとしてのみ呼べ、モデルが自発的に呼ぶことはできない
+  // （disableModelInvocation: true）こと。
   it('registers quest as user-invocable only', () => {
     const registered: BundledSkillRegistration[] = [];
 
@@ -93,6 +109,7 @@ describe('initBundledSkills', () => {
     });
   });
 
+  // 【補足】verify も同様にユーザー専用（モデルからは呼べない）。
   it('registers verify as user-invocable only', () => {
     const registered: BundledSkillRegistration[] = [];
 
@@ -109,6 +126,9 @@ describe('initBundledSkills', () => {
     });
   });
 
+  // 【補足】実際の SkillManager でスキルを探索し、remember スキルが
+  // 「モデルに見えるスキル一覧」には含まれず、「表示可能（スラッシュコマンドとして使える）スキル一覧」には
+  // 含まれることを確認する。自動メモリ機能（isAutoMemoryEnabled）が有効な前提。
   it('makes remember available as a slash command but hides it from the model', async () => {
     const manager = new SkillManager();
     await manager.discoverSkills({

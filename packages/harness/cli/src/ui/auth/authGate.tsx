@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: オープンソース版 TUI の「セッションゲート（SessionGate）」を作る。
+// セッションゲートは、通常の入力欄より前に表示される関門で、使えるモデル提供元（プロバイダー）が
+// 1 つもない場合に接続（認証）ダイアログ AuthDialog を表示し、接続が済むまで会話を始めさせない。
+// framework/tuiAppFramework.ts の createAuthGate() 呼び出しで生成され、AppContainer に SessionGate として渡される。
+// /auth・/logout コマンドからは authFlow.ts の requestAuthGate() 経由で再表示・再確認を依頼される。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import {
@@ -32,6 +37,11 @@ import {
   subscribeAuthGate,
 } from './authFlow.js';
 
+// 【補足】ゲートの状態（フェーズ）:
+// - checking: 使えるモデルがあるか確認中
+// - applying: ダイアログで選ばれたプロバイダーを設定に反映中
+// - required: 接続が必要（AuthDialog を表示）
+// - ready: 準備完了（ゲートは何も表示しない）
 type GatePhase = 'checking' | 'applying' | 'required' | 'ready';
 
 /**
@@ -44,6 +54,8 @@ type GatePhase = 'checking' | 'applying' | 'required' | 'ready';
 async function subscriptionSessionUsable(
   settings: LoadedSettings,
 ): Promise<boolean> {
+  // 【補足】サブスクリプション（会員ログイン）を選んでいなければ確認不要なので true。
+  // 選んでいる場合は、ログイン済みか、アクセストークンを実際に取得（必要なら更新）できるかを確かめる。
   if (
     settings.merged.security?.auth?.selectedType !== AuthType.QWEN_SUBSCRIPTION
   ) {
@@ -78,12 +90,19 @@ export function createAuthGate(): SessionGate {
     const settings = useSettings();
     const [phase, setPhase] = useState<GatePhase>('checking');
     const [hadModels, setHadModels] = useState(false);
+    // 【補足】handledRequest: 処理済みの再表示依頼 ID を覚えておく（useRef は再描画をまたいで値を保持する変数）。
+    // useSyncExternalStore: React 外のストア（authFlow.ts のモジュール変数）を購読し、
+    // requestAuthGate() が呼ばれるたびに最新の依頼をこのコンポーネントへ反映する。
     const handledRequest = useRef(0);
     const request = useSyncExternalStore(
       subscribeAuthGate,
       getAuthGateRequest,
     );
 
+    // 【補足】使えるモデルの有無を確認してフェーズを更新する。戻り値は準備完了かどうか。
+    // 「モデル一覧が 1 件以上」かつ「サブスクリプションを選んでいるならそれが有効」で ready。
+    // hadModels は AuthDialog を Esc で閉じてよいか（canClose）の判定に使う。
+    // useCallback は関数の同一性を保ち、下の useEffect の不要な再実行を防ぐ。
     const check = useCallback(async (): Promise<boolean> => {
       const subscriptionUsable = await subscriptionSessionUsable(settings);
       try {
@@ -121,10 +140,14 @@ export function createAuthGate(): SessionGate {
       }
     }, [request, check]);
 
+    // 【補足】マウント時（および check が作り直されたとき）に初回の確認を行う。
     useEffect(() => {
       void check();
     }, [check]);
 
+    // 【補足】フェーズが変わるたびに、親（AppContainer 側）へゲートの状態を通知する。
+    // status は起動処理を待たせるか（checking）/ 進めてよいか（ready）/ ユーザー操作待ち（awaiting）、
+    // visible はゲート表示中として入力欄（composer）を隠すかどうか。
     useEffect(() => {
       onStateChange({
         status:
@@ -148,6 +171,11 @@ export function createAuthGate(): SessionGate {
       );
     }
     if (phase !== 'required') return null;
+    // 【補足】接続ダイアログの表示。onDone の処理手順:
+    //   1. 選択があれば 'applying'（なければ 'checking'）にしてダイアログを閉じる
+    //   2. ディスクからモデル設定を読み直し、選ばれたモデルへ切り替える（失敗はログのみ）
+    //   3. 'ready' にして入力欄を戻し、最後に check() で改めて利用可否を確認する
+    // canClose は、他に使えるモデルがある場合だけ Esc で閉じられるようにするフラグ。
     return (
       <AuthDialog
         config={config}

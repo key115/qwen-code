@@ -2,6 +2,15 @@
 //!
 //! macOS 用の MCP ツールの実装。
 
+// 【補足】このファイルの役割（tools モジュールの入口）:
+// - 各ツール実装のサブモジュール宣言（click.rs, press_key.rs, paste.rs など 1 ファイル 1 ツールが基本）
+// - 全ツール共通の共有状態 ToolState（要素キャッシュ・カーソル・ズーム/縮小倍率・設定・CDP 接続など）
+// - 複数ツールで共有するヘルパー: バックグラウンド入力の可否判定（gate_background_window_action）、
+//   座標指定でのフォーカス（focus_by_pixel）、設定ファイルの読み書き、座標変換など
+// - register_all: 全ツールを ToolRegistry に登録する関数。platform-macos/src/lib.rs から呼ばれ、
+//   MCP サーバー（cua-driver の cli.rs 等）がそのレジストリを使ってツール呼び出しを振り分ける。
+// Rust の `mod xxx;` は同じディレクトリの xxx.rs を子モジュールとして取り込む宣言（Java のパッケージ宣言とは逆向き）。
+// `pub(crate)` はクレート内だけに公開する可視性指定。
 mod bring_to_front;
 mod click;
 mod clipboard;
@@ -60,6 +69,9 @@ use crate::{
     cursor::state::CursorRegistry,
 };
 
+// 【補足】pid だけ指定された（window_id なし）ツール呼び出しのために、その pid が持つウィンドウ候補一覧を作る。
+// PidOnlyWindowTargetGuard（cua_driver_core::window_target）がこの候補を使い、ウィンドウが 1 つなら補完し、
+// 複数あれば「曖昧」として呼び出しを拒否する（誤ったウィンドウへの操作を防ぐ）。
 fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
     let Ok(pid) = i32::try_from(pid) else {
         return Vec::new();
@@ -85,6 +97,8 @@ fn window_target_candidates_for_pid(
 
 #[cfg(test)]
 mod pid_window_target_tests {
+    // 【補足】同じ pid のウィンドウが複数ある場合に、候補が曖昧（Ambiguous）と判定され、
+    // 別 pid（99）のウィンドウは候補に含まれないことを検証する。
     use super::*;
     use cua_driver_core::window_target::{resolve_pid_window_target, PidWindowTargetResolution};
 
@@ -124,6 +138,8 @@ mod pid_window_target_tests {
 #[cfg(test)]
 mod background_input_regression_tests;
 
+// 【補足】ツールを PidOnlyWindowTargetGuard で包んで登録用の Box<dyn Tool>（トレイトオブジェクト。
+// Java のインターフェース型変数に近い）にする。入力系ツール（click, type_text, press_key 等）に適用される。
 fn pid_window_guarded<T: Tool + 'static>(
     tool: T,
     candidates: &WindowTargetCandidates,
@@ -258,6 +274,10 @@ pub(crate) fn background_refusal_result(
     .with_structured(structured)
 }
 
+// 【補足】AX アクション（AXPress 等）が成功以外のステータスを返したときの共通結果。
+// AX のエラーは「届かなかった」とは限らない（アプリが処理したが応答が遅れた等）ため、エラー扱いにはせず
+// sent=true・effect=unverifiable とし、同じ操作を自動で再送しない。再送すると二重クリック等の副作用が起き得るため、
+// 「次の操作の前に状態を観測せよ」という警告を付けて呼び出し元（AI エージェント）に判断を委ねる。
 pub(super) fn ax_action_unconfirmed(
     action: &str,
     index: Option<usize>,
@@ -279,6 +299,8 @@ pub(super) fn ax_action_unconfirmed(
 
 #[cfg(test)]
 mod ax_dispatch_tests {
+    // 【補足】click / double_click / right_click の AX エラー結果が、公開用の実行記録に変換しても
+    // エラーにならず effect=unverifiable・証拠なし・配送モード background のまま保たれることを検証する。
     #[test]
     fn ax_errors_remain_unconfirmed_through_the_public_action_projection() {
         use cua_driver_core::action_record::{ActionEffect, ActionExecutionRecord};
@@ -339,6 +361,8 @@ impl BackgroundMutationLease {
     }
 }
 
+// 【補足】最新の対象情報（ウィンドウの存在・最小化/非表示・フォーカス・要素の所属など）を AX から集め、
+// コアの純粋関数 decide_background_input に「実行してよいか」を判定させる。拒否なら構造化された拒否結果を返す。
 async fn decide_background_window_action(
     pid: i32,
     window_id: u32,
@@ -415,6 +439,7 @@ pub(crate) async fn finish_window_observation(
 
 #[cfg(test)]
 mod interactive_observation_tests {
+    // 【補足】_skip_window_change_detection=true の場合、ポーリングせずに即「変化なし」で終わることを検証する。
     use super::*;
 
     #[tokio::test]
@@ -622,6 +647,7 @@ impl Default for ZoomRegistry {
     }
 }
 
+// 【補足】Mutex<HashMap> による単純なスレッドセーフ表。zoom ツールが set し、click(from_zoom=true) が get する。
 impl ZoomRegistry {
     pub fn new() -> Self {
         Self {
@@ -998,6 +1024,7 @@ pub struct ToolState {
     pub host_bundle_id: Option<String>,
 }
 
+// 【補足】watch_app で監視中のアプリごとの監視ハンドル（フォーカス変化の追跡と、メニュー通知の監視）。
 struct AppMonitors {
     focus: crate::input::app_focus::FocusLease,
     menu: Option<Arc<crate::ax::menu::MenuMonitor>>,
@@ -1037,6 +1064,8 @@ impl ToolState {
         }
     }
 
+    // 【補足】pid のアプリのフォーカス・メニュー監視を開始する（既に監視中なら古くなったメニュー監視だけ張り直す）。
+    // 冒頭の retain で、もう有効でない監視（終了したアプリ等）を表から掃除する。
     pub(crate) fn watch_app(&self, pid: i32) -> anyhow::Result<()> {
         let mut monitors = self
             .app_monitors
@@ -1061,6 +1090,10 @@ impl ToolState {
         Ok(())
     }
 
+    // 【補足】(pid, window_id) を監視対象に加え、初回だけ背景スレッド「cua-ax-target-sweeper」を起動する。
+    // スレッドは 500ms ごとに、プロセスやウィンドウが消えた対象のキャッシュ（要素キャッシュ・観測リビジョン・
+    // element_token）を破棄する。古いトークンで閉じたウィンドウの位置を操作する事故を防ぐため。
+    // Arc::downgrade で弱参照（Weak）を持たせ、ToolState が破棄されたらスレッドも終了する（循環参照の回避）。
     pub(crate) fn watch_target(self: &Arc<Self>, pid: i32, window_id: u32) {
         self.watched_targets
             .lock()
@@ -1123,6 +1156,8 @@ impl ToolState {
     }
 }
 
+// 【補足】カーソルオーバーレイを描けない実行環境（SDK 組み込み等）で、カーソル系ツールが返す共通の拒否結果。
+// 「何もせず成功」と返すと、利用者は表示されたと誤解するため明示的に拒否する。
 pub(crate) fn cursor_overlay_unavailable() -> cua_driver_core::protocol::ToolResult {
     let message = "macOS agent cursor overlay is unavailable: this runtime owner has no certified \
                    AppKit main-thread host adapter or no Window Server graphic-session access; \
@@ -1153,6 +1188,12 @@ pub fn register_all(
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) {
+    // 【補足】登録の流れ:
+    //   1. 全ツールで共有する ToolState を 1 つ作る（Arc で参照カウント共有）
+    //   2. セッションごとのカーソル状態を報告する読み取り関数、ランタイム終了時・セッション終了時/復帰時の
+    //      後始末フックを登録する
+    //   3. 各ツールを登録する。入力系は pid_window_guarded でウィンドウ曖昧性ガードを付ける
+    //   4. クロスプラットフォームのツール（page, ブラウザ, 録画, セッション）に macOS 実装を差し込んで登録する
     let state = Arc::new(ToolState::new(
         cursor_overlay_available,
         host_owns_permission_ux,
@@ -1417,6 +1458,7 @@ pub fn register_all(
 
 #[cfg(test)]
 mod session_config_guard_tests {
+    // 【補足】セッション別設定が、終了済みセッションでは作り直されず、生存中のセッションでは反映されることを検証する。
     use super::*;
     use cua_driver_core::session::fire_session_end;
 

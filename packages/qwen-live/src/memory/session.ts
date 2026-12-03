@@ -46,18 +46,35 @@ import {
   type WmApplyResult,
 } from './wm.js';
 
+// 【補足】このファイルの役割: 1 回の通話（Live セッション）における記憶機能の実体 MemorySession。
+// MemoryService.attach()（service.ts）で生成され、orchestrator/live-session.ts から次のように使われる:
+// - promptBlocks(): システムプロンプトに入れる記憶ブロック（<user_profile>/<recent>/<retrieved>/<personalized_user_memories>）
+// - recordUser()/recordAssistant(): 会話の記録（dialogue.ts の MemoryDialogueCollector 経由）
+// - applyOmnibio(): モデルが omnibio ツールでワーキングメモリ（WM）を更新したとき
+// - retrieve(): モデルが omniretrieve ツールで過去記憶を検索したとき
+// - feedImage()/startObserver(): 視覚観察（定期的に画面/カメラを LLM で記述して保存）
+// - close() → consolidationSnapshot(): 通話終了時に記録を書き出し、updater.ts の統合処理へ WM を渡す
+// 用語: WM（Working Memory）= 通話中にモデル自身が書き換える番号付きメモ。プロンプトの
+// <personalized_user_memories> として毎回見え、通話後に LTM/STM へ統合される材料になる。
+
+// 【補足】記憶ツール（omniretrieve/omnibio）の実行結果。receipt はモデルに返す短い英語の結果文。
+// changed はプロンプト（記憶ブロック）の再送が必要かの判断材料、count は検索ヒット件数。
 export interface MemoryToolResult {
   receipt: string;
   changed?: boolean;
   count?: number;
 }
 
+// 【補足】omnibio ツールの結果をモデル向けの 1 文にする。詳細（何件スキップしたか等）はあえて返さない【推測: モデルが内部事情に言及しないように】。
 export function renderWmReceipt(result: WmApplyResult): string {
   return result.succeeded
     ? 'Successfully updated memory.'
     : 'Failed to update memory.';
 }
 
+// 【補足】生成オプション。updater / observer はテストでモックを差し込むためのもので、省略時は内部で生成する。
+// enqueueEmbedding は新しいセグメントのベクトル化を依頼するコールバック（service.ts の EmbeddingBackfiller へ）。
+// maxPromptChars は記憶ブロックの最大文字数（既定 80,000）。live-session.ts が「Realtime の指示（instructions）全体の文字数上限 − 基本指示 − MEMORY_SYSTEM_PROMPT − 余裕 1000 文字」で計算して渡す。
 export interface MemorySessionOptions {
   store: MemoryStore;
   libraryId: string;
@@ -76,6 +93,13 @@ export interface MemorySessionOptions {
   maxPromptChars?: number;
 }
 
+// 【補足】主な状態:
+// - wm / wmSeq: 現在のワーキングメモリと版番号（wm_snapshots テーブルに版ごとに保存）
+// - userProfile / recent: 開始時に preload した LTM・STM の描画済みテキスト（通話中は変わらない）
+// - retrieved: 直近の検索結果（次の検索で丸ごと置き換わる）
+// - retrievalTail: 検索を 1 本ずつ直列に実行するための Promise チェーンの末尾
+// - pendingPersistence: DB 書き込み待ちの記録（書き込み失敗時に次回再試行するためのキュー）
+// - observer*: 視覚観察のタイマー・世代番号・中断用 AbortController・最新フレーム
 export class MemorySession {
   readonly libraryId: string;
   readonly sessionId: string;
@@ -102,6 +126,13 @@ export class MemorySession {
   private observerTimer?: ReturnType<typeof setTimeout>;
   private latestFrame?: MemoryVisualFrame & { capturedAt: number };
 
+  // 【補足】コンストラクタで行うこと:
+  // 1. プロンプト予算の検証、DB 接続の取得、updater/observer クライアントの用意
+  // 2. 同じ sessionId で再接続した場合に備え、ターン番号を DB の続きから始める
+  // 3. 前回の WM スナップショットがあれば復元
+  // 4. library_sessions にセッションを登録（既存なら last_seen_at を更新）
+  // 5. preload で LTM/STM を読み込む（失敗しても記憶なしで続行）
+  // 6. 復元した記憶ブロックが予算を超えたら RangeError（service.ts が「予算超過」エラーとして UI に表示）
   constructor(private readonly options: MemorySessionOptions) {
     this.maxPromptChars = options.maxPromptChars ?? 80_000;
     if (!Number.isSafeInteger(this.maxPromptChars) || this.maxPromptChars < 0) {
@@ -180,6 +211,8 @@ export class MemorySession {
     return [...this.wm];
   }
 
+  // 【補足】ユーザー/アシスタントの発話を記録する。recorder.ts でターン・セグメントを組み立て、確定分を DB へ。
+  // 例外は投げずログだけ残す（記録の失敗で通話を止めないため）。
   recordUser(text: unknown, options: { moment?: Date } = {}): void {
     if (this.isClosed) return;
     try {
@@ -201,6 +234,13 @@ export class MemorySession {
     }
   }
 
+  // 【補足】omnibio ツール呼び出し（live-session.ts から）を WM に適用する。手順:
+  // 1. 閉じたセッションなら何もせず失敗結果を返す（applyOperations に undefined を渡して「不正」扱いの結果を得る）
+  // 2. wm.ts の applyOperations() で add/update/delete を適用した新しい配列を作る（元の this.wm は未変更）
+  // 3. 変更後の記憶ブロックがプロンプト予算を超えるなら、全操作をスキップ扱いにして失敗を返す
+  // 4. wm_snapshots に新しい版を INSERT。失敗したら同様に失敗を返す
+  // 5. 保存できたら this.wm と版番号を更新
+  // 「DB 保存に成功してからメモリ上の状態を更新する」順序なので、保存失敗時に DB とメモリが食い違わない。
   applyOmnibio(operations: unknown): WmApplyResult {
     if (this.isClosed) {
       const { result } = applyOperations(
@@ -272,6 +312,10 @@ export class MemorySession {
     return result;
   }
 
+  // 【補足】omniretrieve ツール呼び出しを受ける。検索は非同期（埋め込み API を待つ）なので、同時に複数来ても
+  // 前の検索が終わってから次を実行するよう Promise チェーンで直列化する。
+  // retrievalTail には「成功・失敗どちらでも undefined で解決する」Promise を入れ、1 回の失敗で後続が止まらないようにしている。
+  // （then の第 2 引数は reject 時のハンドラ。Java の CompletableFuture.handle() に近い）
   retrieve(options: {
     query: unknown;
     source?: unknown;
@@ -287,6 +331,13 @@ export class MemorySession {
     return pending;
   }
 
+  // 【補足】検索の本体。
+  // 1. query が空、source が 'dialogue'/'env' 以外なら失敗
+  // 2. 保存済みベクトルを読み、retrieval.ts の searchDialogue()（直近ターンも含む）か searchEnv() を実行
+  // 3. 結果を描画し retrievedMaxChars に収める（env は行単位で末尾から削る）
+  // 4. 検索中に通話が閉じられた、または記憶ブロックが予算を超える場合は失敗（retrieved は更新しない）
+  // 5. retrieved を置き換え、「N 件一致」の receipt を返す。changed は描画結果が前回と違うか
+  // 失敗時の receipt は一律 'Failed to search memory.'（詳細はログのみ）。
   private async performRetrieve(options: {
     query: unknown;
     source?: unknown;
@@ -367,10 +418,13 @@ export class MemorySession {
     }
   }
 
+  // 【補足】現在の記憶ブロック。live-session.ts が MEMORY_SYSTEM_PROMPT の後ろに連結してシステムプロンプトにする。
   promptBlocks(): string {
     return this.renderPrompt(this.wm, this.retrieved);
   }
 
+  // 【補足】WM と検索結果を差し替えて記憶ブロックを描画する。applyOmnibio/performRetrieve が
+  // 「適用したらどれだけの長さになるか」を確定前に試算するためにも使う。
   private renderPrompt(entries: readonly string[], retrieved: string): string {
     return renderMemoryBlock({
       userProfile: this.userProfile,
@@ -380,6 +434,8 @@ export class MemorySession {
     });
   }
 
+  // 【補足】Realtime に送った画像フレームを「最新フレーム」として覚えておく（live-session.ts から毎フレーム呼ばれる）。
+  // ここでは LLM を呼ばず、observeNext() が定期的にこれ（または captureVision の結果）を使う。
   feedImage(image: string, source: MemoryVisualSource): void {
     if (
       this.isClosed ||
@@ -391,6 +447,8 @@ export class MemorySession {
     this.latestFrame = { image, source, capturedAt: Date.now() };
   }
 
+  // 【補足】画面 ↔ カメラの切り替えや視覚記憶の有効/無効切り替え時は、進行中の観察を止めて（世代番号を進める）
+  // 直ちに次の観察を予約し直す。
   setVisualSource(source: MemoryVisualSource): void {
     if (source === this.visualSource) return;
     this.stopObserver();
@@ -405,12 +463,17 @@ export class MemorySession {
     this.scheduleObserver(0);
   }
 
+  // 【補足】通話が実際に始まったとき（live-session.ts）に呼ばれ、観察ループを開始する（2 回目以降は無視）。
   startObserver(): void {
     if (this.observerStarted || this.isClosed) return;
     this.observerStarted = true;
     this.scheduleObserver(0);
   }
 
+  // 【補足】delayMs 後に observeNext() を 1 回実行するタイマーを仕掛ける。setInterval ではなく
+  // 「1 回終わったら次を予約」する方式なので、LLM 呼び出しが長引いても観察が重ならない。
+  // 開始前・無効・クライアント利用不可・間隔 0 以下・既に予約済みなら何もしない。
+  // 予約時点の世代番号を渡し、実行時に世代が変わっていれば（停止・切り替え済み）何もしない。
   private scheduleObserver(delayMs: number): void {
     if (
       this.isClosed ||
@@ -429,6 +492,13 @@ export class MemorySession {
     this.observerTimer.unref?.();
   }
 
+  // 【補足】観察 1 回分。
+  // 1. current(): セッションが生きていて、有効で、世代が変わっていないか（await のたびに再確認する）
+  // 2. captureVision があれば最新画像を取り直す。画像が得られない間は 2 秒（または間隔の短い方）で再試行
+  // 3. 画像が得られたら次回は通常間隔（intervalSec）。maxFrameAgeSec より古い画像は使わない
+  // 4. ObserverClient で観察文を得て、recordObservation() で DB に保存
+  // 5. 埋め込みが使えるならベクトル化して保存（env の検索でベクトル検索を使えるように）
+  // 6. finally で、まだ有効なら次回を予約する（失敗してもループは続く）
   private async observeNext(generation: number): Promise<void> {
     const current = () =>
       !this.isClosed &&
@@ -492,6 +562,8 @@ export class MemorySession {
     }
   }
 
+  // 【補足】観察を止める。世代番号を進めて実行中の observeNext() を無効化し、タイマー解除・LLM 呼び出し中断・
+  // 古いフレームの破棄を行う。
   private stopObserver(): void {
     this.observerGeneration++;
     this.latestFrame = undefined;
@@ -501,6 +573,7 @@ export class MemorySession {
     this.observerController = undefined;
   }
 
+  // 【補足】未確定ターンを確定し、残りの tail を 'session_end' セグメントとして切り出して DB に書く。
   flush(): void {
     if (this.flushed) return;
     const final = this.recorder.flush();
@@ -510,6 +583,9 @@ export class MemorySession {
     this.persist({});
   }
 
+  // 【補足】通話終了（service.ts の finish()）。以後の記録・検索を止め、観察を停止し、flush する。
+  // flush が失敗したら例外を投げ、flushed=false のままにして再度 close() で再試行できるようにする
+  // （pendingPersistence に残った記録が次回書き込まれる）。
   close(): void {
     if (this.flushed) return;
     this.isClosed = true;
@@ -523,6 +599,8 @@ export class MemorySession {
     this.flushed = true;
   }
 
+  // 【補足】記憶統合（updater.ts）に必要な情報をまとめたスナップショット。統合はキューで後から非同期に走るため、
+  // WM はコピーして渡す（以後の変更の影響を受けないように）。
   consolidationSnapshot(): ConsolidationSnapshot {
     return {
       libraryId: this.libraryId,
@@ -540,6 +618,10 @@ export class MemorySession {
     return consolidateSnapshot(this.consolidationSnapshot());
   }
 
+  // 【補足】記録結果を DB に書き込む。いったん pendingPersistence キューに積んでから先頭から順に処理し、
+  // 書けた部分（segment / turn）から delete していく。途中で例外が出ると残りはキューに残り、次回の persist() で
+  // 同じ順序のまま再試行される（記録が抜けたり順序が入れ替わったりしない）。
+  // segment を turn より先に書くのは、segment が「今回確定したターンより前のターン」で構成されるため。
   private persist(result: RecordResult): void {
     if (result.turn || result.segment) this.pendingPersistence.push(result);
     while (this.pendingPersistence.length) {
@@ -557,6 +639,8 @@ export class MemorySession {
     this.refreshCounters();
   }
 
+  // 【補足】turns テーブルに 1 ターンを UPSERT（同じ session_id + turn_idx があれば上書き）する。
+  // 応答が無いターンは応答時刻にユーザー発話の時刻を入れる（NOT NULL 制約のため）。
   private writeTurn(turn: DialogueTurn): void {
     this.database
       .prepare(
@@ -575,6 +659,11 @@ export class MemorySession {
       );
   }
 
+  // 【補足】セグメントを保存する。1 トランザクション（BEGIN IMMEDIATE = 開始時点で書き込みロックを取る）で:
+  // 1. dialogue_segments に UPSERT（キーは session_id + 先頭ターン番号）
+  // 2. その ID を取得し、全文検索インデックス dialogue_fts を入れ直す（発話本文だけを分かち書きして索引）
+  // 3. 含まれる turns 行に seg_id を設定
+  // コミット後、ベクトル化を裏処理キューに依頼する（失敗してもログのみ。次回 attach 時に再度拾われる）。
   private writeSegment(segment: DialogueSegment): void {
     const first = segment.turns[0];
     const last = segment.turns[segment.turns.length - 1];
@@ -630,6 +719,7 @@ export class MemorySession {
     }
   }
 
+  // 【補足】library_sessions のターン数・セグメント数・最終確認時刻を更新する（ライブラリ一覧の統計用）。
   private refreshCounters(): void {
     this.database
       .prepare(
@@ -643,6 +733,7 @@ export class MemorySession {
       );
   }
 
+  // 【補足】失敗のログ。記憶内容の漏洩を避けるため、例外名だけを記録する。
   private failure(event: string, error: unknown): void {
     this.log(event, { kind: error instanceof Error ? error.name : 'unknown' });
   }

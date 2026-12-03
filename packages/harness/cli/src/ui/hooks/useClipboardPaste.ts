@@ -34,6 +34,14 @@ import {
   TransientMessageType,
 } from '../../utils/events.js';
 
+// 【補足】このファイルの役割: 入力欄での貼り付け（Ctrl+V 等）と、画像ファイルのドラッグ＆ドロップを処理する。
+// - 呼び出し元: packages/harness/cli/src/ui/components/InputPrompt.tsx（useClipboardPaste() の戻り値を貼り付けキーに割り当て、
+//   ドロップされたパスは insertPastedImageFilePaths() で処理）。
+// - 画像は入力欄に `[Image #N]` という目印（プレースホルダー）だけを即座に入れ、実際の画像の取得・保存・デコード・縮小は
+//   バックグラウンドで進める。これにより重い画像処理の間も入力を続けられる。
+// - 送信時（submit）には、まだ終わっていない準備処理の完了を待ってから LLM へ画像を送る。
+
+// 【補足】imageOnly: 画像だけを貼り付ける（テキストは扱わない）。silentIfNoImage: 画像がなくても警告を出さない。
 export interface UseClipboardPasteParams {
   buffer: TextBuffer;
   config: Config;
@@ -51,6 +59,9 @@ function getClipboardPasteUnavailableMessage(): string {
   return 'Clipboard paste unavailable.';
 }
 
+// 【補足】「準備が後回しになっている」画像。`A & B` は交差型（intersection type）で、PastedContent の全項目に加えて
+// type が 'image' 固定で preparationId を必ず持つ型になる。preparationId は準備処理ごとの一意な ID で、
+// 古い準備結果が新しい貼り付けを上書きしないよう、text-buffer.ts の resolveImagePaste 処理で ID が一致する場合だけ結果を反映する。
 type DeferredPastedImage = PastedContent & {
   type: 'image';
   preparationId: string;
@@ -70,6 +81,8 @@ function createDeferredPastedImage(
   };
 }
 
+// 【補足】クリップボードからの画像はまだファイルとして保存されていないので、sourcePath なしで作る
+// （保存後に startClipboardImageCapture() の結果で置き換えられる）。
 function createPendingClipboardImage(id: number): DeferredPastedImage {
   return {
     id,
@@ -222,6 +235,9 @@ export function useClipboardPaste({
           return;
         }
 
+        // 【補足】OSC52 はターミナルの制御シーケンスで、`ESC ] 52 ; c ; ? BEL` を出力すると、ターミナル自身に
+        // クリップボードの内容を問い合わせる。SSH 越しなどでローカルのクリップボードコマンドが使えない環境向けの実験的機能。
+        // 応答（Base64 で符号化された内容）はキー入力として届き、contexts/KeypressContext.tsx で解析されて貼り付けとして扱われる。
         if (settings.experimental?.useOSC52Paste) {
           stdout.write('\x1b]52;c;?\x07');
         } else {
@@ -233,6 +249,7 @@ export function useClipboardPaste({
             });
             return;
           }
+          // 【補足】設定で有効なら、貼り付けたテキスト内の @ をエスケープし、ファイル参照（@メンション）として誤解釈されないようにする。
           const escapedText = settings.ui?.escapePastedAtSymbols
             ? escapeAtSymbols(textToInsert)
             : textToInsert;

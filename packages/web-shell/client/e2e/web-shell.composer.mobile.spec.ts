@@ -8,6 +8,19 @@
 // and `mobile-webkit` (iPhone 13) projects — both emulate touch, coarse
 // pointer, and no hover — where the composer must render the plain-textarea
 // backend instead of CodeMirror.
+//
+// 日本語
+// モバイル用の入力欄（composer）バックエンドのテスト（#5958）。`mobile-chromium`（Pixel 7）と
+// `mobile-webkit`（iPhone 13）の Playwright プロジェクトで実行される。どちらもタッチ操作・粗いポインター
+// （coarse pointer: 指での操作）・ホバー無しをエミュレートしており、この環境では入力欄は CodeMirror ではなく
+// 素の textarea バックエンドで描画されなければならない。
+// 【補足】このファイルの役割: モバイル端末での入力欄まわりを網羅的に検証する E2E テスト群。
+// - シンプル版入力欄（simple variant）と詳細版（advanced/default）の切替、下書き・添付の保持。
+// - 追加メニュー（ボトムシート形式のドロワー）やモデル選択シートの項目とタッチ領域（44px 以上）。
+// - ソフトウェアキーボード表示時に入力欄や送信ボタンがキーボードに隠れないこと（visualViewport の扱い）。
+// - 空セッション（welcome 画面）でのレイアウト、サイドバー、スクロールなど。
+// テスト用ページは e2e/composer-layout-harness.html などのハーネス（テスト専用の HTML）や通常のセッション画面を使う。
+// モックデーモンは utils/mockDaemon.ts、空画面のレイアウト検証は utils/emptyMobileComposer.ts を利用する。
 
 import {
   expect,
@@ -34,10 +47,19 @@ import {
 } from './utils/emptyMobileComposer';
 import { createGitWorkspaceScenario } from './utils/gitScenario';
 
+// 【補足】COMPOSER_TEXTAREA: モバイルで使われる textarea 版入力欄のセレクター。
+// SIDEBAR_WIDTH_STORAGE_KEY: サイドバー幅を保存する localStorage のキー（保存値がモバイル表示に影響しないかの検証用）。
+// TEST_KEYBOARD_TOP: 疑似ソフトウェアキーボードの上端の y 座標（px）。これより下はキーボードに隠れている扱い。
 const COMPOSER_TEXTAREA = 'textarea[data-web-shell-composer-editor]';
 const SIDEBAR_WIDTH_STORAGE_KEY = 'qwen-code-web-shell-sidebar-width';
 const TEST_KEYBOARD_TOP = 437.5;
 
+// 【補足】ブラウザのエミュレーションでは本物のソフトウェアキーボードが出ないため、テスト用の疑似キーボードを仕込む。
+// page.addInitScript() はページ内のスクリプトより先に実行されるので、アプリの起動前に次の準備ができる:
+// 1. window.visualViewport（実際に見えている領域を表す API）を差し替え、キーボード表示中は高さを keyboardTop に縮める。
+// 2. __setTestSoftwareKeyboard(true/false) で、画面下部に不透明な帯（キーボード役）を出し入れし、resize イベントを発火する。
+// 3. 入力欄 textarea からフォーカスが外れたら（focusout）キーボードを閉じる（実機と同じ挙動）。
+// アプリは visualViewport の変化を見て入力欄をキーボードの上へ持ち上げる必要があり、それを検証するための仕組み。
 async function installTestSoftwareKeyboard(page: Page): Promise<void> {
   await page.addInitScript((keyboardTop) => {
     let open = false;
@@ -91,6 +113,11 @@ async function installTestSoftwareKeyboard(page: Page): Promise<void> {
         // visible-viewport bottom edge and it intercepts every pointer that
         // still lands under it (#17859), so a composer that has not been
         // lifted onto the inset is genuinely unreachable in these tests.
+        //
+        // 日本語
+        // ソフトウェアキーボードの代わりとなる不透明な帯。その `top` は見えている領域（visual viewport）の下端で、
+        // その下に来たポインター操作はすべてこの帯が受け止める（#17859）。そのため、キーボードの上へ
+        // 持ち上げられていない入力欄は、これらのテストでは本当に操作できなくなる。
         const keyboard = document.createElement('div');
         keyboard.dataset.testSoftwareKeyboard = '';
         Object.assign(keyboard.style, {
@@ -116,6 +143,11 @@ async function installTestSoftwareKeyboard(page: Page): Promise<void> {
     // Same state change without the `visualViewport` resize. A shell that only
     // hears window resize must still recompute, and this is the only way to
     // tell that listener apart from the viewport one.
+    //
+    // 日本語
+    // `visualViewport` の resize イベントを出さずに同じ状態変化だけを起こす。window の resize しか
+    // 受け取らないシェルでも再計算できなければならず、window 側のリスナーと visualViewport 側のリスナーを
+    // 区別して検証するにはこの方法しかない。
     (
       window as typeof window & {
         __setTestSoftwareKeyboardSilently: (visible: boolean) => void;
@@ -140,6 +172,8 @@ async function installTestSoftwareKeyboard(page: Page): Promise<void> {
   }, TEST_KEYBOARD_TOP);
 }
 
+// 【補足】テストコード（Node.js 側）から、ページ内に仕込んだ疑似キーボードを開閉するヘルパー。
+// `window as typeof window & {...}` は、window 型に独自プロパティを足した交差型（intersection type）へのキャスト。
 async function setTestSoftwareKeyboard(
   page: Page,
   visible: boolean,
@@ -153,6 +187,11 @@ async function setTestSoftwareKeyboard(
   }, visible);
 }
 
+// 【補足】疑似キーボードが開いた状態で、送信ボタンが隠れずにタップできることを検証してからタップする。
+// 1. タップ前のスクリーンショットをテストレポートに添付する（失敗時の調査用）。
+// 2. 送信ボタンの下端がキーボード上端（TEST_KEYBOARD_TOP）より上にある。
+// 3. ボタン中心の座標で elementFromPoint() を呼び、最前面の要素が送信ボタン自身（またはその子）である。
+// 4. その座標をタッチでタップする。
 async function expectUncoveredStableSend(
   page: Page,
   testInfo: TestInfo,
@@ -179,6 +218,8 @@ async function expectUncoveredStableSend(
   await page.touchscreen.tap(center.x, center.y);
 }
 
+// 【補足】空セッションの welcome 画面で、ペイン・ヘッダー・フッター・入力欄・送信ボタンの位置（上端/下端）を
+// まとめて測定して返す。キーボード開閉や回転の前後で配置を比較するために使う。
 async function measureWelcomeLayout(page: Page) {
   return page.getByTestId('chat-pane-container').evaluate((pane) => {
     const measure = (selector: string) => {
@@ -206,6 +247,11 @@ async function measureWelcomeLayout(page: Page) {
   });
 }
 
+// 【補足】シンプル版入力欄の基本動作:
+// - CodeMirror（.cm-editor）ではなく textarea が使われ、空のときは送信ボタンが無効、音声入力ボタンは出ない。
+// - 待機時の高さは 72px 以下。中国語で 2 行入力すると高さが伸びる。
+// - モバイルでは Enter は送信ではなく改行（送信要求が 0 件のまま）。送信ボタンのタップで 2 行分のテキストが送られ、
+//   入力欄が空に戻る。
 test('simple mobile composer grows and submits Chinese multiline input @smoke', async ({
   page,
 }, testInfo) => {
@@ -248,6 +294,13 @@ test('simple mobile composer grows and submits Chinese multiline input @smoke', 
   await expect(textarea).toHaveValue('');
 });
 
+// 【補足】シンプル版の「+」（追加）ドロワーには、モデル選択やモード切替などの詳細コントロールを出さないことを検証する。
+// 1. ドロワーの項目が期待どおりの 8 項目（写真・撮影・ファイル添付・アップロード・参照・拡張・MCP・スキル）であること。
+// 2. 展開ボタンで詳細版（default variant）に切り替えると、モデル/モードボタンが入力欄に現れる。
+// 3. モデル選択シートを開くとフォーカスはシート内に入るが、検索欄には入らない（勝手にキーボードが出ないように）。
+//    長いモデル名は折り返して横にはみ出さない。モデルを選ぶとデーモンに変更要求が 1 件送られ、Done で閉じると
+//    モデルボタンにフォーカスが戻る。
+// 4. 詳細版のドロワーの各行は最小高さ 52px でアイコン付き（タッチしやすい大きさ）。
 test('simple mobile add drawer keeps advanced controls in advanced mode @smoke', async ({
   page,
 }, testInfo) => {
@@ -350,6 +403,10 @@ test('simple mobile add drawer keeps advanced controls in advanced mode @smoke',
   );
 });
 
+// 【補足】利用できないモデル（未認証など）をシート内でタップすると「Authorize（認可）」ボタン付きのヒントが出る。
+// そのボタンが画面内に完全に収まり、タップするとクリックイベントが届き、シートは閉じないことを検証する。
+// settings-harness.html の unavailableModels=1 で、利用不可モデル（qwen-max）を含む状態を作る。
+// disabled 要素なので tap({ force: true }) で操作可能性チェックを飛ばしてタップしている。
 test('keeps the unavailable-model authorize action reachable inside the mobile sheet @smoke', async ({
   page,
 }, testInfo) => {
@@ -407,6 +464,10 @@ test('keeps the unavailable-model authorize action reachable inside the mobile s
   await expect(sheet).toBeVisible();
 });
 
+// 【補足】モデル選択シート内の各操作対象が、タッチ操作の推奨最小サイズ 44px 以上あることを検証する。
+// 対象: 推論努力（reasoning effort）の行、Thinking（思考）切替スイッチ、Done ボタン、モデル一覧の各行、
+// 検索欄、モデル再読込ボタン。さらに横向きタブレット（1024x768）でも検索欄が 44px 以上・文字 16px 以上
+// （iOS は 16px 未満の入力欄にフォーカスすると画面を自動拡大してしまうため）であることを確認する。
 test('model sheet rows and search field stay touch-sized, including on a tablet @smoke', async ({
   page,
 }, testInfo) => {
@@ -451,6 +512,14 @@ test('model sheet rows and search field stay touch-sized, including on a tablet 
   // primitive's 8px pad, inside the sheet's 13px one — and require a toggle.
   // The drawer slides up from below the fold. Coordinate-based taps must wait
   // for it to arrive, or they land on whatever scrolled past that point.
+  //
+  // 日本語
+  // Thinking の行はただの div で、操作対象はその中のスイッチなので、スイッチ自身のタッチ判定領域（hit rect）が
+  // 44px に達する必要がある。スイッチのつまみの通り道（track）の 11px 上をタップする。これは部品標準の 8px の
+  // 余白（pad）の外側で、シートが指定する 13px の余白の内側にあたり、そこで切り替わることを要求する。
+  // ドロワーは画面下から滑り上がってくるので、座標指定のタップは到着を待たないと、その位置を通過中の
+  // 別の要素に当たってしまう。
+  // 【補足】そのため 120ms 間隔でシートの y 座標を測り、動かなくなるまで expect.poll() で待っている。
   await expect
     .poll(async () => {
       const first = (await sheet.boundingBox())!.y;
@@ -464,6 +533,10 @@ test('model sheet rows and search field stay touch-sized, including on a tablet 
   // The reasoning controls arrive asynchronously and the switch is disabled
   // until they do. Anchor on the fixture's settled value (high) rather than
   // on whatever the switch happens to read mid-hydration.
+  //
+  // 日本語
+  // 推論コントロールの設定値は非同期に届き、届くまでスイッチは無効になっている。初期化途中（hydration 中）に
+  // スイッチがたまたま示す値ではなく、フィクスチャの確定値（high）が反映されたことを基準に待つ。
   await expect(sheet.locator('[data-web-shell-effort="high"]')).toHaveAttribute(
     'aria-pressed',
     'true',
@@ -476,6 +549,9 @@ test('model sheet rows and search field stay touch-sized, including on a tablet 
   const track = (await thinking.boundingBox())!;
   // The hit rect, not the pad constant: a smaller switch track must not
   // shrink the target below 44px while the pad still reads 13.
+  // （訳）余白の定数ではなく判定領域そのものを検証する。余白が 13 のままでもスイッチの track が小さくなれば、
+  // タッチ対象は 44px を下回ってしまうため。
+  // 【補足】::after 疑似要素の inset-block-start（負の値）が余白にあたり、track の高さ + 上下の余白 で判定領域を計算する。
   expect(track.height + 2 * Math.abs(pad)).toBeGreaterThanOrEqual(44);
   const thinkingRow = sheet.locator('[data-web-shell-thinking-row]');
   expect((await thinkingRow.boundingBox())!.height).toBeGreaterThanOrEqual(44);
@@ -493,6 +569,8 @@ test('model sheet rows and search field stay touch-sized, including on a tablet 
   await expect.poll(() => daemon.configOptionRequests().length).toBe(1);
   // The toggle's own payload, not an effort row's: turning Thinking off sends
   // 'none'. An effort row would have sent 'low' or 'high'.
+  // （訳）推論努力の行ではなくスイッチ自身が送った内容であることを確認する。Thinking をオフにすると 'none' を送る。
+  // 推論努力の行をタップしていたなら 'low' か 'high' が送られていたはず。
   expect(daemon.configOptionRequests()[0]!.body).toEqual({
     configId: 'reasoning_effort',
     value: 'none',
@@ -507,6 +585,7 @@ test('model sheet rows and search field stay touch-sized, including on a tablet 
   const section = sheet.locator('[data-web-shell-model-submenu-trigger]');
   // The section row carries its own taller floor; the row rule must not
   // shrink it.
+  // （訳）セクション行は独自に高めの最小高さ（48px）を持つ。一般の行に対するルールがそれを縮めてはならない。
   expect((await section.boundingBox())!.height).toBeGreaterThanOrEqual(48);
   await section.tap();
   const rows = sheet.locator('[data-model-id]');
@@ -521,6 +600,8 @@ test('model sheet rows and search field stay touch-sized, including on a tablet 
   await expect(search).toBeVisible();
   // Measured at the phone width too: a later 'md:h-11' would keep the tablet
   // assertion green while putting the phone back at 32px.
+  // （訳）スマートフォン幅でも測る。後から 'md:h-11'（md ブレークポイント以上でだけ高さ 44px）にすると、
+  // タブレットの検証は通ったままスマートフォンでは 32px に戻ってしまうため。
   expect((await search.boundingBox())!.height).toBeGreaterThanOrEqual(44);
   const refresh = sheet.getByRole('button', {
     name: 'Refresh models',
@@ -533,6 +614,8 @@ test('model sheet rows and search field stay touch-sized, including on a tablet 
 
   // A landscape tablet still matches the coarse-pointer half of the sheet
   // query, but now also matches the Input's md: breakpoint.
+  // （訳）横向きのタブレットでも、シートのメディアクエリのうち coarse pointer（指操作）の条件には一致したままだが、
+  // 今度は Input 部品の md: ブレークポイントにも一致するようになる。
   await page.setViewportSize({ width: 1024, height: 768 });
   await expect(search).toBeVisible();
   const fontSize = await search.evaluate((node) =>
@@ -542,6 +625,13 @@ test('model sheet rows and search field stay touch-sized, including on a tablet 
   expect((await search.boundingBox())!.height).toBeGreaterThanOrEqual(44);
 });
 
+// 【補足】シンプル版⇔詳細版の切替で、入力中の下書き・添付ファイルが失われないことを検証する。
+// - navigator.mediaDevices.getUserMedia を永遠に解決しない Promise に差し替え、マイク権限ダイアログ等を発生させずに
+//   音声入力ボタンを表示させる（voice_transcribe 機能を有効化）。
+// - 空のときはシンプル版で [モード切替][マイク] の順、詳細版で [モード切替][マイク][送信] の順に並ぶ（重なりなし）。
+// - 入力するとマイクが消え送信ボタンが出る。添付を付けた状態で切り替えても、textarea 要素が同一のまま
+//   （作り直されていない）で、値と添付一覧が変わらない。切替時にメニューやダイアログが開かないこと。
+// - 最後に添付を外して送信し、下書きの文字列が送信内容に含まれることを確認する。
 test('simple mobile composer switches directly to advanced mode without losing its draft or attachments @smoke', async ({
   page,
 }, testInfo) => {
@@ -700,6 +790,10 @@ test('simple mobile composer switches directly to advanced mode without losing i
   await expect(attachments).toHaveCount(0);
 });
 
+// 【補足】詳細版でシェルモード（入力をターミナルコマンドとして実行するモード。先頭に '!' が付く）にしてから
+// シンプル版に戻すと、シェルモードは解除され、下書きは通常のチャットとして送信されることを検証する。
+// /shell API への要求は page.route() で記録し、0 件であること（コマンドとして実行されていない）を確認する。
+// expect.soft() は失敗してもテストを即中断せず、最後にまとめて失敗として報告するアサーション。
 test('switching to simple mode exits Shell before sending the retained draft @smoke', async ({
   page,
 }, testInfo) => {
@@ -768,6 +862,7 @@ test('switching to simple mode exits Shell before sending the retained draft @sm
   await expect(textarea).toHaveValue('');
 });
 
+// 【補足】タッチ端末の通常のセッション画面でも、入力欄が CodeMirror ではなく textarea で描画されることの基本確認。
 test('renders the textarea backend instead of CodeMirror on touch devices', async ({
   page,
 }, testInfo) => {
@@ -780,6 +875,9 @@ test('renders the textarea backend instead of CodeMirror on touch devices', asyn
   await expect(page.locator('.cm-editor')).toHaveCount(0);
 });
 
+// 【補足】空セッションの welcome 画面で、textarea 版入力欄が正しく配置され、タップして入力できることを検証する。
+// キーボードが出ていない状態では、data-visual-viewport-occluded 属性が付かず、CSS 変数
+// --web-shell-visual-viewport-inset-bottom が 0px で、ヘッダー〜フッターのまとまりが画面の縦中央（誤差 20px 未満）にある。
 test('anchors the empty mobile composer with the textarea backend', async ({
   page,
 }, testInfo) => {
@@ -799,6 +897,11 @@ test('anchors the empty mobile composer with the textarea backend', async ({
   // actually being occluded. With no keyboard open the group must stay
   // vertically centred, so this pins the `inset > 0` half of the toggle:
   // forcing the attribute on would bottom-anchor a phone that has no keyboard.
+  //
+  // 日本語
+  // 上の「下端に寄せたコンパクトなレイアウト」は、visual viewport が実際に（キーボードで）隠されているときだけ
+  // 有効になる。キーボードが開いていなければまとまりは縦中央に留まらなければならない。つまりここでは切替条件のうち
+  // `inset > 0` の側を固定的に検証している。属性を常に付けてしまうと、キーボードの無い端末でも下端寄せになってしまう。
   const unoccluded = await page
     .getByTestId('chat-pane-container')
     .evaluate((chatPane) => {
@@ -845,6 +948,11 @@ test('anchors the empty mobile composer with the textarea backend', async ({
   );
 });
 
+// 【補足】visualViewport の resize イベントが来ず、window の resize だけが来るブラウザでも、
+// キーボード分の下端余白（inset）を再計算できることを検証する。
+// 1. 疑似キーボードを開いて inset が 0 より大きくなることを確認。
+// 2. __setTestSoftwareKeyboardSilently(false) で visualViewport のイベントを出さずに閉じ、window の resize だけを発火。
+// 3. inset が 0px に戻れば、window resize のリスナーでも再計算できている。
 test('recomputes the inset from a window resize the visual viewport never emits', async ({
   page,
 }, testInfo) => {
@@ -869,6 +977,8 @@ test('recomputes the inset from a window resize the visual viewport never emits'
 
   // The keyboard state changes and the viewport stays silent; only the window
   // resize below can deliver the new geometry to the shell.
+  // （訳）キーボードの状態は変わるが visual viewport は何も通知しない。新しい寸法をシェルに届けられるのは、
+  // 下の window の resize イベントだけである。
   await page.evaluate(() => {
     (
       window as typeof window & {
@@ -881,6 +991,17 @@ test('recomputes the inset from a window resize the visual viewport never emits'
   await expect.poll(inset).toBe('0px');
 });
 
+// 【補足】ソフトウェアキーボードが開いた状態で、送信ボタンを「1 回のタップ」で送信できることを検証する。
+// 背景: タップするとまず入力欄のフォーカスが外れてキーボードが閉じ、レイアウトが動いて送信ボタンの位置がずれると、
+// pointerdown と click が別の場所で起きて 1 回目のタップが空振りすることがある。
+// 手順:
+// 1. installTapGeometry() で、送信ボタン/入力欄に対するポインター・クリック・フォーカス系イベントをキャプチャ段階
+//    （addEventListener の第 3 引数 true）で記録する。各イベント時点の送信ボタンの top 座標も残す。
+// 2. welcome 画面で入力 → キーボード表示 → 送信ボタンをタップ。送信要求が 1 件届く。
+// 3. 送信ボタンへのイベントが pointerdown → click の順に揃い、両時点でボタンの top が同じ（動いていない）こと。
+// 4. セッション画面へ遷移し、応答完了後のフォローアップ入力でも同じことを確認する。
+// takeTapGeometry() の splice(0) は配列の中身を全部取り出して空にする（次の計測と混ざらないように）。
+// 記録したイベントは testInfo.attach() でテストレポートに JSON として添付される。
 test('submits welcome and follow-up prompts on the first tap above a software keyboard @smoke', async ({
   page,
 }, testInfo) => {
@@ -1018,6 +1139,10 @@ test('submits welcome and follow-up prompts on the first tap above a software ke
   expect(followUpSendEvents[0]?.top).toBe(followUpSendEvents[1]?.top);
 });
 
+// 【補足】ホスト側が独自のフッターを差し込んだ welcome 画面（customFooter）で、キーボードが開いたとき:
+// - CSS 変数 --web-shell-visual-viewport-inset-bottom が「画面の高さ − キーボード上端」になる。
+// - ヘッダー → フッター → 入力欄 の順にペイン内に収まり、入力欄と送信ボタンがキーボードより上にある。
+// - 送信ボタンを 1 回タップすれば送信できる。
 test('keeps the custom-footer mobile welcome group inside the pane above a software keyboard @smoke', async ({
   page,
 }, testInfo) => {
@@ -1065,6 +1190,10 @@ test('keeps the custom-footer mobile welcome group inside the pane above a softw
   // The inset is reserved by the pane padding, so the whole shrink-to-content
   // welcome group must stay inside the pane instead of being displaced above
   // its `overflow: hidden` box by the inset a second time.
+  //
+  // 日本語
+  // キーボード分の余白（inset）はペインの padding で確保済みなので、内容に合わせて縮む welcome のまとまり全体は
+  // ペイン内に留まらなければならない。inset をもう一度適用して `overflow: hidden` の枠より上へ押し出してはいけない。
   expect(layout.headerTop).toBeGreaterThanOrEqual(layout.paneTop);
   expect(layout.headerBottom).toBeLessThanOrEqual(layout.welcomeFooterTop);
   expect(layout.welcomeFooterTop).toBeLessThanOrEqual(layout.composerTop);
@@ -1079,6 +1208,8 @@ test('keeps the custom-footer mobile welcome group inside the pane above a softw
   );
 });
 
+// 【補足】welcome のフッターが高すぎて、キーボードで狭くなったペインに収まらない場合でも、
+// 入力欄と送信ボタンはキーボードの上に残る（はみ出しは上方向に逃がす）ことを検証する。
 test('keeps Send above the keyboard when the welcome footer outgrows the reduced pane @smoke', async ({
   page,
 }, testInfo) => {
@@ -1092,6 +1223,11 @@ test('keeps Send above the keyboard when the welcome footer outgrows the reduced
   // fit the inset-reduced pane. A centred group would then overflow both ways
   // and leave Send under the keyboard; anchoring it to the bottom of the
   // padded content box sends the overflow upward instead.
+  //
+  // 日本語
+  // ホストの welcome フッターを、ヘッダー＋フッター＋入力欄が inset で狭まったペインに収まらなくなるまで高くする。
+  // まとまりを中央寄せにしていると上下両方向にはみ出し、送信ボタンがキーボードの下に隠れてしまう。
+  // padding 付きの内容領域の下端に寄せれば、はみ出しは上方向に逃げる。
   await page
     .locator('[data-e2e-mobile-welcome-footer]:visible')
     .evaluate((element) => {
@@ -1113,6 +1249,10 @@ test('keeps Send above the keyboard when the welcome footer outgrows the reduced
   // The group demonstrably overflowed the content box (its top starts above
   // the pane), yet the composer stays on the reserved inset instead of
   // following the overflow below the keyboard.
+  //
+  // 日本語
+  // まとまりは明らかに内容領域からはみ出している（上端がペインより上から始まる）が、それでも入力欄は
+  // 確保された inset の上に留まり、はみ出しにつられてキーボードの下へ行ったりしない。
   expect(layout.headerTop).toBeLessThan(layout.paneTop);
   expect(layout.composerBottom).toBeLessThanOrEqual(TEST_KEYBOARD_TOP);
   expect(layout.sendBottom).toBeLessThanOrEqual(TEST_KEYBOARD_TOP);
@@ -1124,6 +1264,9 @@ test('keeps Send above the keyboard when the welcome footer outgrows the reduced
   );
 });
 
+// 【補足】幅 240px の極端に狭い画面で、音声入力中のツールバーが操作可能であることを検証する。
+// 音声入力を始めると、モデルボタンや追加ボタン・編集用ボタン・Git ブランチ表示を隠し、
+// 音声入力用ツールバー（表示中のボタンは 2 個）と送信ボタンだけを残して、狭い幅でも押せるようにする。
 test('keeps voice controls reachable on an extra-narrow touch viewport @smoke', async ({
   page,
 }, testInfo) => {
@@ -1168,6 +1311,10 @@ test('keeps voice controls reachable on an extra-narrow touch viewport @smoke', 
   await expect(page.locator('[data-web-shell-git-branch]')).toBeHidden();
 });
 
+// 【補足】デスクトップで保存されたサイドバー幅（localStorage に 512px）が、モバイルのドロワー表示を壊さないことを検証する。
+// - モバイルのドロワーではサイドバー幅を「ドロワー幅の 85%（220〜420px に制限）」にクランプし、ドロワーからはみ出さない。
+// - 閉じるボタン（Collapse）で閉じられ、保存値 512 は上書きされない（デスクトップに戻ったときのために残す）。
+// - 幅 700px では上限の 420px、1000px（デスクトップ相当）に広げても同一セッション内では 420px のまま。
 test('keeps a persisted wide sidebar inside the mobile drawer and exposes close', async ({
   page,
 }, testInfo) => {
@@ -1229,6 +1376,8 @@ test('keeps a persisted wide sidebar inside the mobile drawer and exposes close'
   await expect(sidebar).toBeVisible();
   // Width stays at the mobile-mount clamp: resize re-clamping only shrinks
   // within a session, and the drawer never expands toward the persisted 512.
+  // （訳）幅はモバイルで表示したときのクランプ値のままになる。リサイズ時の再クランプはセッション中は縮める方向にしか働かず、
+  // 保存された 512 に向かって広がることはない。
   await expect
     .poll(() =>
       sidebar.evaluate((element) => element.getBoundingClientRect().width),
@@ -1236,6 +1385,8 @@ test('keeps a persisted wide sidebar inside the mobile drawer and exposes close'
     .toBeCloseTo(420, 0);
 });
 
+// 【補足】タップ → 入力 → 送信ボタン の流れが、デスクトップと共通のプロンプト送信処理を通ることの基本確認。
+// 送信後に入力欄が空になり、SSE で返した応答がメッセージ一覧に表示される。
 test('tap, type, and Send submit through the shared prompt pipeline', async ({
   page,
 }, testInfo) => {
@@ -1266,6 +1417,8 @@ test('tap, type, and Send submit through the shared prompt pipeline', async ({
   );
 });
 
+// 【補足】モバイルでは Enter キーは送信ではなく改行になること（ソフトウェアキーボードの改行キーで誤送信しないため）、
+// そして textarea が 1 行内でスクロールするのではなく内容に合わせて高さが伸びることを検証する。
 test('Enter inserts a newline and does not submit', async ({
   page,
 }, testInfo) => {
@@ -1286,6 +1439,7 @@ test('Enter inserts a newline and does not submit', async ({
   expect(daemon.promptRequests()).toHaveLength(0);
   // The textarea auto-grows with its content instead of scrolling inside a
   // single visible line.
+  // （訳）textarea は 1 行分の表示領域の中でスクロールするのではなく、内容に合わせて自動で高さが伸びる。
   await expect
     .poll(async () => (await textarea.boundingBox())!.height)
     .toBeGreaterThan(singleLineHeight);
@@ -1297,6 +1451,11 @@ test('keeps the textarea scrollable once content exceeds the height cap', async 
   // Regression: the textarea is .editorArea's last child and used to inherit
   // `overflow: clip`, which pinned scrollTop to 0 once auto-grow hit the
   // CSS max-height — content beyond the cap became unreachable.
+  //
+  // 日本語
+  // 回帰テスト: textarea は .editorArea の最後の子要素で、以前は `overflow: clip` を継承していた。そのため
+  // 自動拡張が CSS の max-height に達すると scrollTop が 0 に固定され、上限を超えた内容に到達できなくなっていた。
+  // 【補足】20 行入力して高さが上限（max-height 300px）で止まり、scrollTop を大きくすると最下部までスクロールできることを確認する。
   const scenario = createWebShellDaemonScenario();
   const daemon = await installScenario(page, scenario, testInfo);
 
@@ -1309,6 +1468,7 @@ test('keeps the textarea scrollable once content exceeds the height cap', async 
   await textarea.fill(lines);
 
   // Auto-grow stops at the cap…
+  // （訳）自動拡張は上限で止まる…
   await expect
     .poll(async () => (await textarea.boundingBox())!.height)
     .toBeGreaterThan(250);
@@ -1324,6 +1484,7 @@ test('keeps the textarea scrollable once content exceeds the height cap', async 
   expect(metrics.maxHeight).toBe('300px');
   expect((await textarea.boundingBox())!.height).toBeLessThanOrEqual(304);
   // …and the overflowing content stays reachable by scrolling.
+  // （訳）…そしてはみ出した内容にはスクロールで到達できる。
   expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
   expect(metrics.scrollTop).toBeGreaterThan(0);
   expect(metrics.scrollTop).toBeGreaterThanOrEqual(
@@ -1336,6 +1497,8 @@ test('slash commands typed as text still execute as commands', async ({
 }, testInfo) => {
   // Typing out a slash command and tapping send executes it at the App layer
   // and dismisses the completion menu.
+  // （訳）スラッシュコマンドを手入力して送信ボタンをタップすると、App 層でコマンドとして実行され、補完メニューは閉じる。
+  // 【補足】/help はクライアント側で処理されるコマンドなので、ヘルプダイアログが開き、デーモンへのプロンプト送信は 0 件。
   const scenario = createWebShellDaemonScenario();
   const daemon = await installScenario(page, scenario, testInfo);
 
@@ -1352,6 +1515,10 @@ test('slash commands typed as text still execute as commands', async ({
   await expect(textarea).toHaveValue('');
 });
 
+// 【補足】タッチ用入力欄で '/' を打つとモバイル用スラッシュメニューが開き、スキルを選べることを検証する。
+// - メニューは画面幅に収まり、入力欄より上に表示される（キーボードと重ならないように）。
+// - 'ver' と続けて入力すると /verify-pr だけに絞り込まれる。
+// - 選択すると入力欄が '/verify-pr '（末尾に空白）になり、フォーカスは入力欄に残り、送信はされない（引数を続けて入力できる）。
 test('typing / in the touch composer opens the slash menu and selects a skill @smoke', async ({
   page,
 }, testInfo) => {
@@ -1433,6 +1600,8 @@ test('typing / in the touch composer opens the slash menu and selects a skill @s
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】URL パラメーター ?composer=codemirror を付けると、タッチ端末でも CodeMirror 版入力欄を強制できる
+// （不具合時の逃げ道 = escape hatch）ことを確認する。
 test('?composer=codemirror escape hatch forces the CodeMirror path', async ({
   page,
 }, testInfo) => {
@@ -1453,11 +1622,20 @@ test('?composer=codemirror escape hatch forces the CodeMirror path', async ({
 
 // The compact tier flex-shares the row down to a 24px floor at 240px and
 // grows past 34px from 320px up; the regular tier keeps 34px keys.
+//
+// 日本語
+// コンパクト段階では行の幅をキー同士で flex により分け合い、240px では最小 24px まで縮み、
+// 320px 以上では 34px を超えて広がる。通常段階では 34px のキーを維持する。
+// 【補足】画面幅に応じた「編集キー 1 個の最小幅」の期待値を返す。240px 以下→24、320px 以上→34、その間→26。
 function minEditingKeyWidth(viewportWidth: number): number {
   if (viewportWidth <= 240) return 24;
   return viewportWidth >= 320 ? 34 : 26;
 }
 
+// 【補足】入力中に表示されるモバイル用の編集キー行（カーソル移動・展開・キーボードを隠す・入力履歴など 7 個）が、
+// 各画面幅で 1 行に収まり、キーが最小幅・高さ 34px 以上を保ち、行やページが横にはみ出さないことを検証する。
+// 絵文字（サロゲートペア）や改行を含む下書きで表示させる。最後に、入力履歴ボタンから
+// 追加ドロワーを経由せず 1 タップで履歴検索が開くことも確認する。
 for (const width of [390, 320, 310, 240]) {
   test(`editing row keeps all 7 editing keys on one row at ${width}px @smoke`, async ({
     page,
@@ -1492,6 +1670,8 @@ for (const width of [390, 320, 310, 240]) {
       expect(bounds!.x).toBeGreaterThanOrEqual(rowBox.x - 1);
       // Containment in the row, not just the viewport: a key that spills past
       // the composer box is still inside a 240px page.
+      // （訳）ビューポート内かどうかではなく、行の中に収まっているかを確認する。入力欄の枠からはみ出したキーでも、
+      // 240px のページの中には収まってしまうため。
       expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(
         rowBox.x + rowBox.width + 1,
       );
@@ -1504,6 +1684,7 @@ for (const width of [390, 320, 310, 240]) {
     ).toBe(width);
 
     // Input history is one tap from the editing row, without the Add drawer.
+    // （訳）入力履歴は、追加ドロワーを開かずに編集キー行から 1 タップで開ける。
     await page.locator('[data-web-shell-mobile-history]').tap();
     await expect(
       page.locator('[data-web-shell-composer-history-search]'),
@@ -1514,6 +1695,9 @@ for (const width of [390, 320, 310, 240]) {
   });
 }
 
+// 【補足】「Expand editor」（全画面の拡大エディター）を開いて閉じても、下書きの内容と選択範囲が引き継がれること、
+// 「Hide keyboard」でフォーカスが外れても内容が残り送信されないことを検証する。
+// setSelectionRange(3, 5) は文字位置 3〜5 を選択する。絵文字を含めて UTF-16 の位置がずれないかも見ている。
 test('mobile editing preserves draft, selection and keyboard dismissal @smoke', async ({
   page,
 }, testInfo) => {
@@ -1555,6 +1739,9 @@ test('mobile editing preserves draft, selection and keyboard dismissal @smoke', 
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】拡大エディターのダイアログが、疑似ソフトウェアキーボードより上に収まり、中の textarea をタップで
+// フォーカスできる（他の要素に覆われていない）こと、フォーカス中もダイアログと textarea がキーボードの上に
+// 留まることを検証する。console.log の出力は調査用の実測値。
 test('expanded editor dialog stays above the software keyboard @smoke', async ({
   page,
 }, testInfo) => {
@@ -1568,9 +1755,13 @@ test('expanded editor dialog stays above the software keyboard @smoke', async ({
   await expect(dialog).toBeVisible();
   // Opening the dialog blurs the composer textarea, which the harness treats
   // as keyboard dismissal; raise the keyboard only once the dialog is up.
+  // （訳）ダイアログを開くと入力欄の textarea からフォーカスが外れ、テスト用の仕組みはそれをキーボードを閉じたと
+  // みなす。そのため、ダイアログが表示されてからキーボードを出す。
   await setTestSoftwareKeyboard(page, true);
   // The portal variable sync is rAF-debounced and the dialog animates open,
   // so poll the geometry rather than sampling once.
+  // （訳）ポータル（portal: 別の DOM 位置に描画される要素）向けの CSS 変数の同期は requestAnimationFrame で
+  // まとめて遅延実行され、ダイアログも開くアニメーションをするので、1 回だけ測るのではなくポーリングで待つ。
   await expect
     .poll(async () => {
       const box = await dialog.boundingBox();
@@ -1598,6 +1789,8 @@ test('expanded editor dialog stays above the software keyboard @smoke', async ({
   await expect(expanded).toBeFocused();
   // The state the fix exists for: the expanded textarea itself holds focus
   // while the keyboard is up. Measure both boxes, not just the container.
+  // （訳）この修正が対象とする状態: キーボード表示中に拡大エディターの textarea 自体がフォーカスを持っている状態。
+  // 外側のコンテナだけでなく、ダイアログと textarea の両方の位置を測る。
   const focusedDialogBox = (await dialog.boundingBox())!;
   const focusedTextBox = (await expanded.boundingBox())!;
   console.log(
@@ -1618,6 +1811,8 @@ test('expanded editor dialog stays above the software keyboard @smoke', async ({
   );
 });
 
+// 【補足】キーボードを閉じると、拡大エディターのダイアログが画面の縦中央（誤差 2px 以内）に戻り、
+// キーボード表示中より高さが大きくなる（狭めていた分を元に戻す）ことを検証する。
 test('expanded editor dialog re-centers when the keyboard closes @smoke', async ({
   page,
 }, testInfo) => {
@@ -1650,6 +1845,11 @@ test('expanded editor dialog re-centers when the keyboard closes @smoke', async 
   expect(box.height).toBeGreaterThan(occludedBox.height);
 });
 
+// 【補足】拡大エディターでも、通常の入力欄と同じ「貼り付けの特別扱い」が効くことを検証する。
+// - 長文（250 行）の貼り付けは通常、自動で添付ファイルに変換される（defaultPrevented = true）。
+// - ただし全選択した状態での貼り付けは「置き換え」とみなし、添付に変換しない（例外 = exemption、defaultPrevented = false）。
+// - 画像（1x1 の PNG を canvas で生成）の貼り付けは画像添付になる。
+// - Done で閉じると、添付と画像が通常の入力欄に引き継がれ、元の下書きはそのまま、送信はされない。
 test('expanded mobile editing retains attachment paste and selection exemptions @smoke', async ({
   page,
 }, testInfo) => {
@@ -1710,6 +1910,8 @@ test('expanded mobile editing retains attachment paste and selection exemptions 
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】追加ドロワーの「All commands」からコマンド（/goal）を選ぶと、入力済みの下書きを置き換えずに先頭へ
+// '/goal ' を挿入し、送信はしないことを検証する。ドロワーから入力履歴検索を開いて閉じても下書きは保持される。
 test('mobile drawer inserts commands without replacing or submitting the draft @smoke', async ({
   page,
 }, testInfo) => {
@@ -1742,6 +1944,9 @@ test('mobile drawer inserts commands without replacing or submitting the draft @
   await expect(textarea).toHaveValue('/goal keep my instructions');
 });
 
+// 【補足】応答の生成中（ターン実行中）に次の下書きを入力しても、停止ボタンが表示され、タップで中断要求（/cancel）が
+// デーモンに送られ、下書きはそのまま残ることを検証する。
+// 実行中でも送信ボタンが有効なのは、下書きを「キュー（実行中のターンの後に送る待ち行列）」に入れられるため。
 test('mobile stop remains reachable with a queued draft @smoke', async ({
   page,
 }, testInfo) => {
@@ -1768,6 +1973,13 @@ test('mobile stop remains reachable with a queued draft @smoke', async ({
 // 412x360 is a smaller phone once the soft keyboard has resized the viewport.
 // With attachments the composer fills its cap, leaving less room below the
 // header than the search panel's minimum height.
+//
+// 日本語
+// 412x360 は、ソフトウェアキーボードでビューポートが縮んだ後の小さめのスマートフォンを想定している。
+// 添付があると入力欄が上限いっぱいまで広がり、ヘッダーより下に残る余白が検索パネルの最小高さより小さくなる。
+// 【補足】入力履歴（localStorage の 'qwen-web-shell-history' に 8 件保存）の検索パネルを開き、
+// 検索欄と閉じるボタンが他の要素に覆われずに操作できること、パネルが入力欄に重なるよう
+// CSS 変数 --chat-editor-search-shift で上にずらされていること、閉じると下書きとフォーカスが戻ることを確認する。
 test('mobile history search stays reachable above a soft keyboard @smoke', async ({
   page,
 }, testInfo) => {
@@ -1798,10 +2010,12 @@ test('mobile history search stays reachable above a soft keyboard @smoke', async
     .locator('[data-web-shell-composer-surface]')
     .getByRole('button', { name: 'close', exact: true });
   // Polled: the Add drawer's closing overlay briefly covers the page.
+  // （訳）ポーリングで待つ。追加ドロワーが閉じる際のオーバーレイが一瞬ページを覆うため。
   for (const control of [search, close]) {
     await expect.poll(() => isUncovered(control, { topEdge: true })).toBe(true);
   }
   // Not even the panel's minimum height fits, so it overlaps the composer.
+  // （訳）パネルの最小高さすら収まらないので、パネルは入力欄に重なって表示される。
   const shift = await search.evaluate(
     (element) =>
       element
@@ -1816,6 +2030,9 @@ test('mobile history search stays reachable above a soft keyboard @smoke', async
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】モバイルのツールバーで、コンテキスト使用率アイコンが 44x44px のタッチ領域の中央（誤差 1px）にあること、
+// モデル/モードボタンも 44px 以上、送信ボタンとの間隔が 0〜4px、追加ボタンと承認モードボタンが隙間なく並ぶことを検証する。
+// 最後に 1200px 幅にしたとき、% 表示のラベルがボタンの枠内に収まることも確認する。
 test('mobile context icon is centered in a compact toolbar target @smoke', async ({
   page,
 }, testInfo) => {
@@ -1892,6 +2109,11 @@ test('mobile context icon is centered in a compact toolbar target @smoke', async
     .toBe(true);
 });
 
+// 【補足】入力欄内に並ぶ 7 個の編集キーが「使える」状態かを検証する共通ヘルパー。
+// - 全キーが同じ行（y 座標の差 1px 以内）にあり、最小幅・高さ 34px 以上で、画面幅からはみ出さない。
+// - 隣のキーと重ならない（前のキーの右端より右から始まる）。
+// - visibility: hidden でないキーは、中央と上下 3.5px 外側の 3 点で elementFromPoint() がそのキー自身を返す
+//   （タッチ判定がキーの見た目より少し外まで広がっていて、他の要素に奪われていない）。
 async function expectInlineEditingKeysUsable(
   actions: Locator,
   editingKeys: Locator,
@@ -1938,6 +2160,10 @@ async function expectInlineEditingKeysUsable(
   }
 }
 
+// 【補足】iPad（1024x768）では、ワークスペース選択ボタンと Git ブランチ表示が編集キーと同じ 1 行に並び、
+// 縦中央が揃い、折り返さず、ページが横にはみ出さないことを検証する。
+// ワークスペース名をわざと長くして、省略表示がレイアウトを崩さないかも見ている。
+// `!` は非 null アサーション（workspaces が必ず存在するとコンパイラに伝える）。
 test('iPad touch composer shares the single editing row with workspace and git without wrapping @smoke', async ({
   page,
 }, testInfo) => {
@@ -1989,6 +2215,9 @@ test('iPad touch composer shares the single editing row with workspace and git w
   );
 });
 
+// 【補足】ブランチ選択ポップオーバーで「New Branch…」に入力途中のブランチ名が、画面幅の変化
+// （528px ⇔ 390px でポップオーバーの配置が変わる）でも消えないことを検証する。
+// 一方、Escape で明示的に閉じて開き直した場合は、フォームの下書きはリセットされる。
 test('ordinary branch picker preserves an unconfirmed New Branch draft across mobile placement changes @smoke', async ({
   page,
 }, testInfo) => {
@@ -2000,6 +2229,8 @@ test('ordinary branch picker preserves an unconfirmed New Branch draft across mo
   scenario.capabilities.workspaces![0]!.cwd = workspaceCwd;
   // An untrusted primary workspace disables GitModePopover and falls back to
   // the ordinary BranchPickerPopover on the composer chip.
+  // （訳）プライマリワークスペースを未信頼（untrusted）にすると GitModePopover が無効になり、
+  // 入力欄のチップは通常の BranchPickerPopover にフォールバックする。
   scenario.capabilities.workspaces![0]!.trusted = false;
   await installScenario(page, scenario, testInfo);
   await page.goto('/');
@@ -2020,6 +2251,7 @@ test('ordinary branch picker preserves an unconfirmed New Branch draft across mo
   }
 
   // Explicitly closing and reopening the popover resets the form draft.
+  // （訳）ポップオーバーを明示的に閉じて開き直すと、フォームの下書きはリセットされる。
   await page.keyboard.press('Escape');
   await page.keyboard.press('Escape');
   await expect(newBranchInput).toHaveCount(0);
@@ -2028,6 +2260,14 @@ test('ordinary branch picker preserves an unconfirmed New Branch draft across mo
   await expect(newBranchInput).toHaveCount(0);
 });
 
+// 【補足】6 種類の画面幅で、ワークスペース選択と編集キーのレイアウトを検証する。
+// 1. ワークスペースボタンと Git ブランチ表示のタッチ領域が 44px 以上。長いワークスペース名は省略表示される。
+// 2. 1 回目のタップでワークスペースメニューが開き（ボタン位置は動かない）、2 件目を選ぶと表示名が変わる。
+// 3. 480px 以上（iPad の分割表示相当）: ワークスペースと Git は編集キー行に並ぶ。
+//    480px 未満（スマートフォン、「案 3A」）: 入力欄の下の行（context row）に表示し、入力欄にフォーカスすると隠す。
+//    320px 以下ではラベルを隠してアイコンだけにする。
+// 4. フォーカスしても編集キー行の高さが変わらず（ガタつかない）、7 個のキーが使える状態。
+// 5. フォーカスを外すと「Hide keyboard」は visibility: hidden になる（場所は確保したまま隠す）。ページ幅のはみ出し無し。
 for (const width of [240, 310, 320, 345, 390, 480]) {
   test(`mobile workspace opens on the first tap and keeps editing controls on one row at ${width}px @smoke`, async ({
     page,
@@ -2100,6 +2340,7 @@ for (const width of [240, 310, 320, 345, 390, 480]) {
     const branchLabel = composer.locator('[data-web-shell-git-branch-label]');
     if (width >= 480) {
       // Medium iPad split: workspace and compact git share the single editing row.
+      // （訳）中くらいの iPad 分割表示: ワークスペースとコンパクトな Git 表示が 1 つの編集行を共有する。
       await expect(
         actions.locator('button[aria-label="Workspace"]'),
       ).toHaveCount(1);
@@ -2112,6 +2353,8 @@ for (const width of [240, 310, 320, 345, 390, 480]) {
     } else {
       // Narrow phone (scheme 3A): workspace and git live in the single-row strip
       // below the composer while blurred, and hide on focus.
+      // （訳）幅の狭いスマートフォン（案 3A）: フォーカスが無い間、ワークスペースと Git は入力欄の下にある 1 行の帯に置かれ、
+      // フォーカスすると隠れる。
       const belowRow = composer.locator(
         '[data-web-shell-composer-context-row]',
       );
@@ -2178,6 +2421,8 @@ for (const width of [240, 310, 320, 345, 390, 480]) {
   });
 }
 
+// 【補足】幅 320px のコンパクトな Git モードチップでも、競合（conflict）ファイルがあることを示す赤い印
+// （data-tone="error"、7px 以上）が隠れずに表示され、aria-label にも競合数が含まれ、タップでメニューが開くことを検証する。
 test('mobile compact branch keeps a visible conflict indicator and usable menu @smoke', async ({
   page,
 }, testInfo) => {
@@ -2224,6 +2469,12 @@ test('mobile compact branch keeps a visible conflict indicator and usable menu @
 // 412x450 is a Pixel 7 once the soft keyboard has resized the viewport. Under
 // scheme 3A, workspace and branch sit on a single row below the composer while
 // blurred and hide once the textarea focuses so attachments stay reachable.
+//
+// 日本語
+// 412x450 は、ソフトウェアキーボードでビューポートが縮んだ後の Pixel 7 を想定している。案 3A では、
+// フォーカスが無い間はワークスペースとブランチが入力欄の下の 1 行に並び、textarea にフォーカスすると隠れて、
+// 添付ファイルに手が届くようにする。
+// 【補足】添付を 3 件貼り付けた後、最後の添付の「削除」ボタンが（スクロールすれば）覆われずに押せることを確認する。
 test('mobile attachments stay reachable above a soft keyboard @smoke', async ({
   page,
 }, testInfo) => {
@@ -2262,6 +2513,7 @@ test('mobile attachments stay reachable above a soft keyboard @smoke', async ({
   const remove = page.getByRole('button', { name: 'Remove notes-two.txt' });
   await expect(remove).toBeAttached();
   // The strip caps its own height, so the trailing card is scrolled to first.
+  // （訳）添付の帯は自身の高さに上限があるので、末尾のカードまで先にスクロールしてから確認する。
   const strip = page.locator('[data-web-shell-composer-attachments]');
   await expect
     .poll(async () => {
@@ -2277,6 +2529,13 @@ test('mobile attachments stay reachable above a soft keyboard @smoke', async ({
 // height at which the strip stays readable (see the design doc), so the strip
 // is a sliver either way; what the height-cap rule must hold even there is
 // that showing the workspace row never shrinks it.
+//
+// 日本語
+// 480x360 では、中サイズ向けのインラインのコンテキスト行（ワークスペース/Git の行）が表示されたままで、
+// しかも添付の帯が読みやすさを保てる高さ（設計ドキュメント参照）を下回る。つまりどちらにしても帯は細い隙間程度
+// になるが、それでも高さ上限のルールが守るべきなのは「ワークスペース行を表示しても帯が縮まない」ことである。
+// 【補足】Git ワークスペースあり（行あり）と無し（行なし）の 2 ページで帯の高さを測り、「行あり ≧ 行なし」を確認する。
+// 2 つ目のページは同じブラウザコンテキストで newPage() し、finally で必ず閉じる。
 test('mobile workspace row does not shrink the attachments strip @smoke', async ({
   page,
 }, testInfo) => {
@@ -2304,6 +2563,8 @@ test('mobile workspace row does not shrink the attachments strip @smoke', async 
     const strip = target.locator('[data-web-shell-composer-attachments]');
     // Attached, not visible: when the cap rule is broken the strip collapses
     // to 0px, and the comparison below — not the wait — should be what fails.
+    // （訳）visible ではなく attached（DOM に存在する）で待つ。上限ルールが壊れると帯は 0px に潰れるが、
+    // そのとき失敗すべきなのは待機ではなく下の比較のほうだから。
     await expect(strip).toBeAttached();
     return {
       height: await strip.evaluate(
@@ -2339,6 +2600,8 @@ test('mobile workspace row does not shrink the attachments strip @smoke', async 
 });
 
 // Pastes each file as its own clipboard event, like a phone keyboard does.
+// （訳）スマートフォンのキーボードと同じように、ファイルを 1 つずつ別々のクリップボードイベントとして貼り付ける。
+// 【補足】.png は canvas で生成した 120x90 の画像、それ以外は小さなテキストファイルとして貼る。間に 100ms 待つ。
 async function pasteFiles(textarea: Locator, names: string[]): Promise<void> {
   await textarea.evaluate(async (element, fileNames) => {
     const canvas = document.createElement('canvas');
@@ -2368,6 +2631,8 @@ async function pasteFiles(textarea: Locator, names: string[]): Promise<void> {
 
 // True when the control is topmost at its centre and, with `topEdge`, also
 // just inside its top edge, so a control half under the header cannot pass.
+// （訳）コントロールが中心点で最前面にあれば true。`topEdge` を指定すると上端のすぐ内側でも確認するので、
+// 半分がヘッダーの下に隠れているコントロールは合格しない。
 function isUncovered(
   control: Locator,
   { topEdge = false } = {},
@@ -2384,6 +2649,8 @@ function isUncovered(
   }, topEdge);
 }
 
+// 【補足】以下はこのファイル共通のヘルパー。
+// installScenario: Playwright の baseURL を渡してモックデーモンを登録する（page.goto より前に呼ぶ）。
 async function installScenario(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -2394,6 +2661,7 @@ async function installScenario(
   });
 }
 
+// 【補足】gotoSession: セッション画面を開き、起動待ち画面（ゲート）ではない本体が出るのを待ってから履歴再生を完了させる。
 async function gotoSession(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -2406,6 +2674,8 @@ async function gotoSession(
   await completeReplay(page, daemon, scenario.sessionId);
 }
 
+// 【補足】completeReplay: アプリが SSE 接続を張るのを待ち、履歴再生完了（replay complete）イベントを送って
+// "Loading..." 表示が消える（＝入力可能になる）まで待つ。
 async function completeReplay(
   page: Page,
   daemon: MockDaemonController,
@@ -2422,6 +2692,7 @@ async function completeReplay(
   await expect(page.getByText('Loading...')).toHaveCount(0);
 }
 
+// 【補足】firstRequestBody: 記録されたデーモンへの要求のうち最初の 1 件の本文（JSON オブジェクト）を返す。
 function firstRequestBody(
   requests: readonly DaemonRequestRecord[],
 ): Record<string, unknown> {
@@ -2432,6 +2703,9 @@ function firstRequestBody(
   return request.body as Record<string, unknown>;
 }
 
+// 【補足】expectPromptBodyToContainText: プロンプト送信の本文 { prompt: [...] } の中に、
+// { type: 'text', text } と完全一致するブロックがあることを検証する。
+// unknown 型の値を typeof や null チェックで絞り込みながらアクセスしている（any を使わない書き方）。
 function expectPromptBodyToContainText(
   body: Record<string, unknown>,
   text: string,
@@ -2450,6 +2724,10 @@ function expectPromptBodyToContainText(
   ).toBe(true);
 }
 
+// 【補足】入力履歴検索の基本動作（幅 240px）:
+// - 検索欄にフォーカスが入り、高さ 44px 以上・文字 16px（iOS の自動ズーム防止）。
+// - 'older' で絞り込んで結果をタップすると、入力欄がその内容に置き換わりフォーカスが戻る。
+// - 何も選ばずに閉じた場合は、元の下書きとフォーカスがそのまま戻る。どちらでも送信はされない。
 test('mobile history search restores results and draft focus @smoke', async ({
   page,
 }, testInfo) => {
@@ -2492,6 +2770,9 @@ test('mobile history search restores results and draft focus @smoke', async ({
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】追加ドロワーから「Shell mode」に入るとドロワーが閉じ、入力欄にフォーカスが戻り、下書きが残ることを検証する。
+// シェルモード中は、編集キー行には「Exit Shell」を出さず、ドロワー側にだけ出す。
+// またシェルモードではチャット用の「All commands」や「Skills」項目はドロワーから消える。
 test('mobile Shell entry closes the drawer and returns editor focus @smoke', async ({
   page,
 }, testInfo) => {
@@ -2524,6 +2805,8 @@ test('mobile Shell entry closes the drawer and returns editor focus @smoke', asy
 });
 
 for (const width of [240, 360]) {
+  // 【補足】シェルモードでも編集キー 7 個が 1 行に収まり、各キーが最小幅・高さ 36px で、
+  // 上下 3.5px 外側のタッチも自身が受け取る（隣接要素に奪われない）ことを、幅 240px / 360px で検証する。
   test(`mobile Shell mode keeps every editing key on one visible row at ${width}px @smoke`, async ({
     page,
   }, testInfo) => {
@@ -2575,6 +2858,7 @@ for (const width of [240, 360]) {
     ).toBe(width);
 
     // The shell exit stays available in the Add drawer, outside the 7-key row.
+    // （訳）シェルモードの終了は、7 個のキーの行ではなく追加ドロワーの中から引き続き行える。
     await page
       .getByRole('button', { name: 'Add to message', exact: true })
       .tap();
@@ -2585,6 +2869,7 @@ for (const width of [240, 360]) {
 
     // The trailing Expand editor action is directly tappable without scrolling
     // the editing row horizontally on a 240px viewport.
+    // （訳）末尾の「Expand editor」は、240px のビューポートでも編集行を横スクロールせずに直接タップできる。
     await actions
       .getByRole('button', { name: 'Expand editor', exact: true })
       .tap();

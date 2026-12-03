@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - ./live-host-installer.ts（macOS 用 Host アプリ「Qwen Live Host.app」のダウンロード・検証・インストール・起動）の単体テスト。
+// - ネットワークは使わず、fetch の代わりに vi.fn<typeof fetch>() のモックを渡して応答（Response）を順番に返させる。
+//   mockResolvedValueOnce を連ねると、呼ばれた順に 1 つずつ値を返す（1 回目はマニフェスト、2 回目は zip …）。
+// - LiveHostInstaller は inspectInstalled / installLatest / launch を注入できるので、実際のファイル配置や
+//   アプリ起動をせずに「導入済みか・入れ直すか・同時実行をまとめるか」などの判断ロジックだけを検証する。
+// - 主な検証: OSS → GitHub のフォールバック、チェックサム不一致時の破棄、タイムアウト用 AbortSignal の分離、
+//   署名の Team ID 照合、マニフェスト検証、非対応プラットフォームでの失敗、失敗時の再試行可否。
 import { createHash } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
@@ -24,8 +32,10 @@ import {
   resolveLiveHostManifestUrls,
 } from './live-host-installer.js';
 
+// 【補足】ダミーの SHA-256（16 進 64 文字）。内容照合をしないテストで使う。
 const sha = 'a'.repeat(64);
 
+// 【補足】互換性のあるリリースマニフェストの見本（arm64 / x64 の zip 名・サイズ・SHA-256 を持つ）。
 function manifest() {
   return {
     schemaVersion: 1,
@@ -47,6 +57,8 @@ function manifest() {
   };
 }
 
+// 【補足】指定したバイト列のサイズと本物の SHA-256 を入れたマニフェストを作る。
+// ダウンロード後のチェックサム照合を実際に通す（または意図的に失敗させる）テスト用。
 function manifestForBytes(version: string, bytes: Buffer) {
   const checksum = createHash('sha256').update(bytes).digest('hex');
   return {
@@ -68,6 +80,8 @@ function manifestForBytes(version: string, bytes: Buffer) {
 }
 
 describe('LiveHostInstaller', () => {
+  // 【補足】取得先 URL の組み立て: 第一候補が Alibaba Cloud OSS、予備が GitHub Releases の順で並ぶこと。
+  // OSS はバージョンごとのパス（v0.1.0/）、GitHub は live-host-latest タグの固定パスになる点も確認する。
   it('prefers the OSS mirror and retains the independent GitHub fallback', () => {
     expect(LIVE_HOST_OSS_BASE_URL).toBe(
       'https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/live-host',
@@ -87,6 +101,9 @@ describe('LiveHostInstaller', () => {
     ]);
   });
 
+  // 【補足】OSS のマニフェストは取れたが zip が 503 で失敗した場合、GitHub 側に切り替える。その際、
+  // OSS のマニフェスト（v0.1.0）と GitHub の zip を混ぜず、GitHub のマニフェスト（v0.2.0）と GitHub の zip の
+  // 組で検証・保存すること（バージョン違いのチェックサムで誤判定しないため）。fetch の呼び出し順も確認する。
   it('falls back with a matching GitHub manifest and asset pair', async () => {
     const ossBytes = Buffer.from('oss-archive');
     const githubBytes = Buffer.from('github-archive');
@@ -133,6 +150,8 @@ describe('LiveHostInstaller', () => {
     }
   });
 
+  // 【補足】OSS からダウンロードした zip のチェックサムが一致しない（同じサイズの壊れたデータ）場合、
+  // それを捨てて GitHub にフォールバックし、最終的に正しい GitHub の zip が保存されること。
   it('removes a checksum-invalid OSS archive before falling back', async () => {
     const expectedOssBytes = Buffer.from('expected-oss-archive');
     const corruptOssBytes = Buffer.alloc(expectedOssBytes.byteLength, 0x78);
@@ -172,6 +191,8 @@ describe('LiveHostInstaller', () => {
     }
   });
 
+  // 【補足】両方の取得先が失敗したら、それぞれの失敗理由をまとめたエラー（errors 配列を持つ AggregateError 風）を投げ、
+  // 中途半端な保存先ファイルを残さないこと（ENOENT）。
   it('reports both source failures and removes the destination', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -200,6 +221,9 @@ describe('LiveHostInstaller', () => {
     }
   });
 
+  // 【補足】マニフェスト取得（5 分）と zip ダウンロード（60 分）に、それぞれ別のタイムアウト用 AbortSignal を渡すこと。
+  // AbortSignal.timeout を vi.spyOn で差し替え、作られた signal が各 fetch に渡されたかを同一性（toBe）で確認する。
+  // finally の mockRestore() で元の AbortSignal.timeout に戻し、他のテストに影響させない。
   it('passes separate bounded signals to manifest and archive requests', async () => {
     const bytes = Buffer.from('signed-live-host-archive');
     const expected = manifestForBytes('0.1.0', bytes);
@@ -230,6 +254,8 @@ describe('LiveHostInstaller', () => {
     }
   });
 
+  // 【補足】codesign の出力から署名を判定: 期待する Team ID の Developer ID 署名だけを受け入れ、
+  // 別チームの署名や、Team ID が同じでも ad-hoc 署名（正式な証明書が無い署名）は拒否すること（偽アプリ対策）。
   it('accepts only the Qwen Developer ID team', () => {
     expect(
       isExpectedLiveHostSignature(
@@ -249,6 +275,8 @@ describe('LiveHostInstaller', () => {
     ).toBe(false);
   });
 
+  // 【補足】マニフェスト検証: 正しいものは受け入れ、プロトコルバージョン違い（incompatible）や
+  // 想定外の zip 名（asset）は拒否すること。
   it('accepts only the fixed compatible release manifest', () => {
     expect(parseLiveHostReleaseManifest(manifest())).toEqual(manifest());
     expect(() =>
@@ -268,6 +296,7 @@ describe('LiveHostInstaller', () => {
     ).toThrow(/asset/);
   });
 
+  // 【補足】互換性のあるアプリが既に入っていれば、ダウンロードせずに起動だけすること。
   it('launches an existing verified installation without downloading', async () => {
     const inspectInstalled = vi.fn(async () => ({
       version: '0.1.0',
@@ -291,6 +320,7 @@ describe('LiveHostInstaller', () => {
     expect(launch).toHaveBeenCalledOnce();
   });
 
+  // 【補足】入っているアプリのプロトコルバージョンが古ければ、最新版をインストールし直すこと。
   it('replaces an installed Host with an incompatible protocol', async () => {
     const installLatest = vi.fn(async () => ({
       version: '0.2.0',
@@ -314,6 +344,9 @@ describe('LiveHostInstaller', () => {
     expect(installLatest).toHaveBeenCalledOnce();
   });
 
+  // 【補足】ensureInstalled() が同時に 2 回呼ばれても、インストール処理は 1 回にまとめ（coalesce）、両方が同じ結果を受け取ること。
+  // 処理中は getStatus() でダウンロード進捗（progress: 0.5）が見えることも確認する。
+  // finish は installLatest が返す Promise の resolve を外に取り出したもので、完了のタイミングをテストから制御する。
   it('coalesces concurrent installs and exposes progress', async () => {
     let finish:
       | ((value: { version: string; protocolVersion: number }) => void)
@@ -357,6 +390,8 @@ describe('LiveHostInstaller', () => {
     expect(installLatest).toHaveBeenCalledOnce();
   });
 
+  // 【補足】macOS 以外（linux）は再試行しても無駄なので retryable: false、非対応アーキテクチャ（ia32）は retryable: true の
+  // エラーになること。メッセージは言語非依存の形式で保持され、displayLiveMessage で英語・中国語に翻訳できることも確認する。
   it('fails closed on unsupported platforms and architectures', async () => {
     const installLatest = vi.fn();
     const linux = new LiveHostInstaller({
@@ -391,6 +426,7 @@ describe('LiveHostInstaller', () => {
     expect(installLatest).not.toHaveBeenCalled();
   });
 
+  // 【補足】インストール失敗（チェックサム不一致など）は、ネットワーク等の一時的な原因もあり得るため再試行可能なエラーとして返すこと。
   it('keeps an installation failure retryable', async () => {
     const installer = new LiveHostInstaller({
       platform: 'darwin',

@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SDK 組み込み時の「モデル目録（catalog）が空・不完全なときの選択と復旧」を検証するテスト。
+// 背景: SDK のホスト（CLI を組み込むアプリ）は get_model_policy コールバック（core/model-policy.ts）で
+// リクエストごとのモデルを指定でき、目録にモデルが無い（404）ときはホストに問い合わせて目録を補ってもらう復旧経路がある。
+// 対象:
+//   - ModelProviderManager.select()（provider/impl/modelProviderManager.ts）とモデル選択ポリシー
+//   - 手動圧縮（compaction）用のモデル解決 createCompactRequestResolver（core/compact-request-resolver.ts）
+//   - セッション識別のガード createModelRequestGuard（provider/session-model.ts）。
+//     非同期処理の待ち時間中にモデル・認証 ID・セッション・マネージャーが変わったら
+//     'Session model changed' で止め、古いリクエストのまま選択を続けないことを保証する。
+// 重要な不変条件: 403（権限・ガバナンス制限）はホスト復旧の対象外、404（目録に無い）だけが復旧対象。
+// また、ホストが返したモデルで「主アンカー（main model）」を書き換えないこと。
 import type { ModelSelection } from '../provider/model/modelSelection.js';
 import { describe, expect, it, vi } from 'vitest';
 import { SettingsService } from '@qwen-code/resource';
@@ -26,6 +37,13 @@ import type {
 import { createModelRequestGuard } from '../provider/session-model.js';
 import { testRequestConfig } from '../test-utils/model-resolution.js';
 
+// 【補足】テスト用の一式（fixture）を作る。
+//   - models: 'qoder' プロバイダーの目録。テスト内で push して「後から目録が補われる」状況を作る
+//   - provider: ModelProvider のモック。select は override → 親選択 → 主モデルの順でキーを決め、
+//     目録に無ければ ModelNotFoundError(404) を投げる
+//   - 'other' プロバイダー: 別オーナー（source）のモデル 'foreign' だけを持つ（オーナー越え選択の拒否確認用）
+//   - state: config が返すモデルキー・ID・セッション・マネージャー。書き換えるとガードが発火する
+//   - run(): ホストのポリシーを登録して main 用途で select し、結果とポリシーのラベル等を返す
 function setup() {
   const models: Model[] = [];
   const provider = {
@@ -49,6 +67,8 @@ function setup() {
         const model = models.find((entry) => entry.key === key);
         if (!model) throw new ModelNotFoundError('目录中没有模型', 404);
         // 对齐实际 selector：同模型的 main/task/compact 请求继承父配置。
+        // 実際の selector に合わせる: 同じモデルの main/task/compact 要求は親の設定を引き継ぐ。
+        // 【補足】例外メッセージ '目录中没有模型' は「目録にモデルがない」の意（中国語）。
         const parent = context.parentSelection;
         const inheritsParent =
           ['main', 'hook_prompt', 'task', 'compact'].includes(
@@ -66,6 +86,8 @@ function setup() {
       },
     ),
     inference: vi.fn(),
+  // 【補足】`satisfies ModelProvider` は「型に適合するか検査するが、変数の型は推論結果のまま残す」構文。
+  // as と違い不足や誤りがあればコンパイルエラーになり、かつ vi.fn() などの具体的な型情報を失わない。
   } satisfies ModelProvider;
   const manager: ModelProviderManager = new ModelProviderManager({
     userProviders: [
@@ -84,6 +106,8 @@ function setup() {
     ],
     modelTransportManager: new ModelTransportManager([]),
     settingsService: new SettingsService(),
+    // 【補足】選択リクエストのガード生成。下の config（state を参照）を使うので、state を書き換えると
+    // 「セッションのモデルが変わった」と判定される。config は後で宣言されるが、関数が呼ばれる時点では初期化済み。
     createSelectionRequestGuard: (signal) =>
       createModelRequestGuard(config, signal),
   });
@@ -124,6 +148,7 @@ function setup() {
   return { models, provider, manager, state, config, run };
 }
 
+// 【補足】基準となるモデル。主アンカー（セッションの main model）として setMainModel で登録される。
 const directModel: Model = {
   key: 'direct',
   source: 'qoder',
@@ -137,6 +162,9 @@ const directModel: Model = {
   limits: { maxContextTokens: 2000 },
 };
 
+// 【補足】describe 名の訳: 手動圧縮の事前モデル選択における SDK 復旧。
+// 手動圧縮（/compress など）では、まず「親モデル」（通常会話のモデル）を確定し（prepareParent）、
+// 実際の圧縮時に 'compact' 用途でホストのポリシーを 1 回だけ問い合わせる。その遅延呼び出しと復旧を検証する。
 describe('手动压缩前置选模的 SDK 恢复', () => {
   const requestModel = { ...directModel, key: 'requested' };
   const policyModel = { ...directModel, key: 'policy' };
@@ -145,6 +173,8 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     sampling: { temperature: 0.3 },
   };
 
+  // 【補足】圧縮用のモデル解決関数を作るヘルパー。親は明示指定のモデル 'requested'（requestConfig 付き）、
+  // ターン番号 2。as unknown as Config は、テストに必要なメソッドだけ持つオブジェクトを Config 型として渡す二段キャスト。
   function compact(
     fixture: ReturnType<typeof setup>,
     getModelPolicy: GetModelPolicyCallback,
@@ -168,6 +198,9 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     });
   }
 
+  // 【補足】訳: 正当な親モデルの準備では compact ポリシーを呼ばず、実際に圧縮するときに初めて 1 回だけ呼ぶ。
+  // prepareParent() と resolve() はそれぞれ結果をキャッシュし同じオブジェクトを返す。
+  // 全 select 呼び出しで workdirs（作業ディレクトリ配列）が同一参照で渡ることも確認する。
   it('合法父模型准备不调用 compact 策略，实际压缩时才调用一次', async () => {
     const fixture = setup();
     fixture.models.push(directModel, requestModel, policyModel);
@@ -200,6 +233,9 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     undefined,
     { parameters: { reasoningEffort: 'low' as const } },
     { model: 'policy' },
+  // 【補足】訳: 親モデルの準備で目録が欠けていたとき、ポリシー %s で復旧し、以後の圧縮でホストを再度呼ばない。
+  // ホストのコールバック内で目録を補う（push）ことで「ホスト側で目録が用意された」状況を再現する。
+  // ポリシーが model を返せばそれ、返さなければ元の明示モデル 'requested' が使われ、主アンカーは変わらない。
   ])('父模型准备缺失时以 %s 恢复，后续压缩不重复调用宿主', async (policy) => {
     const fixture = setup();
     fixture.models.push(directModel);
@@ -219,6 +255,8 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     expect(await fixture.manager.getMainModel()).toBe(directModel);
   });
 
+  // 【補足】訳: 親モデル準備の main 選択が 404 でも、ホストが応答する前に選択をやり直さない。
+  // ホストのコールバック内で select がまだ 1 回だけであることを確認し、復旧後に main → compact の順で再選択されることを見る。
   it('父模型准备 main 404 在宿主响应前不重复选模', async () => {
     const fixture = setup();
     fixture.models.push(directModel, requestModel);
@@ -240,6 +278,8 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     ).toEqual(['main', 'main', 'compact']);
   });
 
+  // 【補足】訳: 親モデルの準備中に %s が変わったら、ホストも compact 選択も呼ばない。
+  // select の最中に state を書き換え、ガードが 'Session model changed' で止めることを確認する。
   it.each(['key', 'identity', 'sessionId', 'manager'] as const)(
     '父模型准备期间 %s 变化，不调用宿主或 compact 选模',
     async (field) => {
@@ -260,6 +300,8 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     },
   );
 
+  // 【補足】訳: 親モデル準備の main が 403（リポジトリ制限など）なら遮断し、ホストを呼ばない。
+  // 403 は権限の問題なので、目録を補っても解決しない＝復旧対象外。
   it('父模型准备 main 403 阻断，不调用宿主', async () => {
     const fixture = setup();
     fixture.models.push(directModel, requestModel);
@@ -271,6 +313,8 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
   });
 
   it.each([undefined, { parameters: { reasoningEffort: 'low' as const } }])(
+    // 【補足】訳: 圧縮の事前モデルが欠けており、ホストが %s を返した後に元の明示モデルへ復旧し、ポリシーは 1 回だけ呼ぶ。
+    // ホストの呼び出し引数（用途 'compact'、セッション ID、ターン番号 2、中断シグナルなど）も検証する。
     '压缩前置模型缺失，宿主返回 %s 后恢复原显式模型且只调用一次策略',
     async (policy) => {
       const fixture = setup();
@@ -307,6 +351,8 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     },
   );
 
+  // 【補足】訳: 圧縮の明示ポリシーが欠けたモデルを置き換えても、ポリシーのモデルを主アンカーに書き込まない。
+  // ポリシーのラベル（policyLabels）は結果に載るが、主モデル・プロバイダー設定は変更されない。
   it('压缩显式策略替换缺失模型，不把策略模型写为主锚点', async () => {
     const fixture = setup();
     fixture.models.push(directModel);
@@ -326,6 +372,7 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     expect(fixture.provider.setModelConfig).not.toHaveBeenCalled();
   });
 
+  // 【補足】訳: 圧縮前の main 選択の 404 も復旧の範囲内に含まれる。
   it('压缩前置 main 选模 404 也在恢复边界内', async () => {
     const fixture = setup();
     fixture.models.push(directModel, requestModel);
@@ -342,6 +389,7 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     ).toEqual(['main', 'main', 'compact']);
   });
 
+  // 【補足】訳: 圧縮前の 403 ではホストを呼ばず、compact 選択にも進まない。
   it('压缩前置 403 不调用宿主、不进入 compact 选模', async () => {
     const fixture = setup();
     fixture.models.push(directModel, requestModel);
@@ -353,6 +401,7 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     expect(fixture.provider.select).toHaveBeenCalledOnce();
   });
 
+  // 【補足】訳: 圧縮前の main 選択中に %s が変わったら、compact にもホスト復旧にも進まない。
   it.each(['key', 'identity', 'sessionId', 'manager'] as const)(
     '压缩前置 main 选模期间 %s 变化，不进入 compact 或宿主恢复',
     async (field) => {
@@ -372,10 +421,16 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     },
   );
 
+  // 【補足】訳: 圧縮前の main 選択を待っている間にキャンセルされたら、遅れて届いた結果を使わない。
+  // entered（select に入った合図）と response（select を完了させる合図）の 2 つの Promise で
+  // タイミングを手動制御し、待機中に abort → 中断理由で reject されることを確認する。
+  // finally で finish() を呼ぶのは、テスト失敗時にも保留中の Promise を解放して後片付けするため。
   it('压缩前置 main 选模等待期间取消，不消费迟到结果', async () => {
     const fixture = setup();
     fixture.models.push(directModel, requestModel);
     const controller = new AbortController();
+    // 【補足】`let finish!: () => void;` の `!` は「確定代入アサーション」。Promise のコンストラクター内で
+    // 代入されることをコンパイラが追えないため、未初期化エラーを抑止している。
     let finish!: () => void;
     let started!: () => void;
     const entered = new Promise<void>((resolve) => {
@@ -404,6 +459,8 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
     expect(fixture.provider.inference).not.toHaveBeenCalled();
   });
 
+  // 【補足】訳: 圧縮のホスト待ち中に %s が起きたら、後続の select に進まない。
+  //   error: ホストが例外 → そのまま伝播 / cancel: 中断 → 中断理由で reject / identity: ID 変化 → ガード発火
   it.each(['error', 'cancel', 'identity'] as const)(
     '压缩宿主等待发生 %s 时不进入后续 select',
     async (mode) => {
@@ -430,6 +487,8 @@ describe('手动压缩前置选模的 SDK 恢复', () => {
   );
 });
 
+// 【補足】describe 名の訳: SDK のリクエスト単位ポリシーと目録の復旧。
+// 通常の main 用途の select で、目録 404 時のホスト復旧・ポリシー適用・各種ガードを検証する。
 describe('SDK 请求级策略与目录恢复', () => {
   const requested: Model = { ...directModel, key: 'requested' };
   const policyModel: Model = {
@@ -438,6 +497,9 @@ describe('SDK 请求级策略与目录恢复', () => {
     defaultModelConfig: { sampling: { temperature: 0.2 } },
   };
 
+  // 【補足】訳: 目録 404 の後にホストが目録を補い、元の主アンカーを保ったまま、リクエストの上書き指定を選択する。
+  // 設定は「ポリシーモデルの既定（temperature 0.2）＋上書き指定（maxOutputTokens 512）＋ポリシーの推論強度（high）」の合成になる。
+  // ラベルは policy 側に載り resolution には混ざらないこと、ホストの呼び出し引数、主アンカーと保存設定が不変であることも確認する。
   it('目录 404 后宿主补目录，保留原主锚点并选择请求覆盖', async () => {
     const { models, manager, provider, run } = setup();
     const host = vi.fn(async () => {
@@ -479,6 +541,7 @@ describe('SDK 请求级策略与目录恢复', () => {
   });
 
   it.each([undefined, { parameters: { reasoningEffort: 'low' as const } }])(
+    // 【補足】訳: ホストが目録を補い %s を返したとき、元の明示モデルとリクエストのパラメーターを保つ。
     '宿主补目录返回 %s 时保留原显式模型和请求参数',
     async (policy) => {
       const { models, manager, run } = setup();
@@ -497,6 +560,7 @@ describe('SDK 请求级策略与目录恢复', () => {
     },
   );
 
+  // 【補足】訳: 基本の主アンカーは正当だが明示モデルがまだ目録に無い場合も、ホストに先に目録を補わせてよい。
   it('基础主锚点合法但显式模型尚未入目录时，也允许宿主先补目录', async () => {
     const { models, run } = setup();
     models.push(directModel);
@@ -511,6 +575,8 @@ describe('SDK 请求级策略与目录恢复', () => {
   });
 
   it.each([undefined, { parameters: { reasoningEffort: 'low' as const } }])(
+    // 【補足】訳: 元の明示モデルが依然として目録に無い場合、%s でもセッションの既定モデルに黙ってフォールバックしてはならない。
+    // 誤ったモデルで推論するより 404 で失敗させる方が安全、という設計。
     '原显式模型仍缺失时，%s 不可回落到会话默认模型',
     async (policy) => {
       const { models, provider, run } = setup();
@@ -527,6 +593,7 @@ describe('SDK 请求级策略与目录恢复', () => {
     },
   );
 
+  // 【補足】訳: ホストが上書きモデルだけを補っても、目録から外された（下架された）主アンカーを迂回できない。
   it('宿主只补覆盖模型不能绕过已下架的主锚点', async () => {
     const { models, provider, manager, run } = setup();
     await expect(
@@ -539,6 +606,8 @@ describe('SDK 请求级策略与目录恢复', () => {
     expect(provider.select).not.toHaveBeenCalled();
   });
 
+  // 【補足】訳: オーナー（source）をまたぐポリシーは拒否し、主アンカーを切り替えない。
+  // 'foreign' は別プロバイダー 'other' のモデルなので、qoder 側のセッションでは使えない。
   it('跨 owner 策略拒绝，不切换主锚点', async () => {
     const { models, manager, run } = setup();
     models.push(directModel);
@@ -548,6 +617,7 @@ describe('SDK 请求级策略与目录恢复', () => {
     expect(await manager.getMainModel()).toBe(directModel);
   });
 
+  // 【補足】訳: ホストが目録に存在しないモデルキーを返したら 10404 を返す（error_code 10404 は「モデル未検出」の業務エラーコード）。
   it('宿主返回目录中不存在的 model key 时返回 10404', async () => {
     const { models, provider, run } = setup();
     models.push(directModel);
@@ -557,6 +627,7 @@ describe('SDK 请求级策略与目录恢复', () => {
     expect(provider.select).toHaveBeenCalledOnce();
   });
 
+  // 【補足】訳: 403 のガバナンス制限（FatalRoutingError で包むか=%s）ではホスト復旧を呼ばない。
   it.each([false, true])(
     '403 治理限制（Fatal=%s）不调用宿主恢复',
     async (fatal) => {
@@ -573,6 +644,7 @@ describe('SDK 请求级策略与目录恢复', () => {
     },
   );
 
+  // 【補足】訳: 404 の後にホストが失敗したら、そのエラーをそのまま伝え、基本の選択を再試行しない。
   it('404 后宿主失败原样透传，不重试基础选模', async () => {
     const { provider, run } = setup();
     const error = new Error('get_model_policy timeout');
@@ -584,6 +656,7 @@ describe('SDK 请求级策略与目录恢复', () => {
     expect(provider.select).not.toHaveBeenCalled();
   });
 
+  // 【補足】訳: ホストを待っている間に %s が変わったら、モデルの確定（兌換）と復旧を遮断する。
   it.each(['key', 'identity', 'sessionId', 'manager'] as const)(
     '宿主等待期间 %s 变化阻断兑换和恢复',
     async (field) => {
@@ -600,6 +673,8 @@ describe('SDK 请求级策略与目录恢复', () => {
     },
   );
 
+  // 【補足】訳: モデルを確定している間に ID が変わったら、2 回目の select を禁止する。
+  // vi.spyOn で manager.getModel を包み、本物の処理の後に state を書き換える（spy は Mockito の spy に相当）。
   it('模型兑换期间身份变化，禁止第二次 select', async () => {
     const { models, provider, manager, run, state } = setup();
     models.push(directModel, policyModel);
@@ -615,6 +690,7 @@ describe('SDK 请求级策略与目录恢复', () => {
     expect(provider.select).toHaveBeenCalledOnce();
   });
 
+  // 【補足】訳: ポリシーによる再選択中にセッションが変わったら、その結果を最終的なリクエスト選択にしてはならない。
   it('策略重选期间 session 变化，结果不能成为最终请求选择', async () => {
     const { models, provider, run, state } = setup();
     models.push(directModel, policyModel);
@@ -629,6 +705,7 @@ describe('SDK 请求级策略与目录恢复', () => {
     );
   });
 
+  // 【補足】訳: 主アンカーを読み込んでいる間に ID が変わったら、主アンカーを更新せず、ホストも呼ばない。
   it('读取主锚点期间身份变化，不更新主锚点、不调用宿主', async () => {
     const { manager, provider, run, state } = setup();
     const setMainModel = vi.spyOn(manager, 'setMainModel');
@@ -643,6 +720,7 @@ describe('SDK 请求级策略与目录恢复', () => {
     expect(provider.select).not.toHaveBeenCalled();
   });
 
+  // 【補足】訳: ホストが応答する前にキャンセルされたら、遅れて届いたモデルを確定せず、推論も開始しない。
   it('宿主返回前取消，不兑换迟到模型或发起推理', async () => {
     const { models, provider, run } = setup();
     const controller = new AbortController();
@@ -659,7 +737,7 @@ describe('SDK 请求级策略与目录恢复', () => {
       undefined,
       controller.signal,
     );
-    // 目录缺失后宿主开始等待。
+    // 目录缺失后宿主开始等待。 （目録欠如の後、ホストが待機を始めるまで待つ。setTimeout 0 でイベントループを 1 周させる）
     await new Promise((resolve) => setTimeout(resolve, 0));
     controller.abort(new Error('cancelled'));
     await expect(pending).rejects.toBe(controller.signal.reason);
@@ -670,6 +748,8 @@ describe('SDK 请求级策略与目录恢复', () => {
   });
 });
 
+// 【補足】空の Provider 目録に対する基本動作: 目録が空なら 404、目録が整えば選択できる。
+// また、セッションのモデルが目録に無いとき、別のモデルへ黙ってフォールバックしないことを確認する。
 describe('SDK empty Provider catalog', () => {
   it('rejects an empty catalog and accepts a model once the runtime overlay is ready', async () => {
     const { models, manager } = setup();

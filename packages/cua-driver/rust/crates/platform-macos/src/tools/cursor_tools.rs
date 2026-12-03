@@ -2,6 +2,16 @@
 //!
 //! 各セッションが所有するエージェントカーソルを制御する。
 
+// 【補足】このファイルの役割: 「エージェントカーソル」（AI が操作している位置を画面上に示す
+// 半透明のオーバーレイ用カーソル。本物のマウスカーソルとは別物）を制御する 4 つの MCP ツールを定義する。
+//   - set_agent_cursor_enabled : 表示の ON/OFF
+//   - set_agent_cursor_motion  : 移動アニメーション（曲線の形・速度・クリック後の静止時間など）
+//   - set_agent_cursor_theme   : 見た目のテーマ
+//   - get_agent_cursor_state   : 現在の状態の取得
+// 登録は tools/mod.rs（`cursor_tools::SetAgentCursorEnabledTool::new(...)` など）。実際の描画は
+// crate::cursor::overlay（cursor/overlay.rs の send_command()）へコマンドを送って非同期に行う。
+// カーソルは「セッション」単位で分かれており、複数のエージェントが同時に動いても別々のカーソルになる。
+
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::ToolResult,
@@ -17,6 +27,10 @@ use super::ToolState;
 ///
 /// 現在のセッションからカーソルを特定する。新しい契約では、
 /// 削除した別名 `cursor_id` を受け付けない。
+// 【補足】優先順位: 1. 呼び出し側が明示した "session" → 2. デーモンが注入した "_session_id"
+// → 3. どちらも無ければプロセス単位の既定セッション。空文字列は「指定なし」とみなす。
+// click.rs など他のツールもこの関数でカーソルを特定するため、ここがずれるとクリック時の
+// カーソルアニメーションが別セッションのカーソルに出てしまう。
 pub(crate) fn resolve_cursor_key(args: &Value) -> String {
     use cua_driver_core::tool_args::ArgsExt;
     for key in ["session", "_session_id"] {
@@ -29,6 +43,9 @@ pub(crate) fn resolve_cursor_key(args: &Value) -> String {
     default_cursor_session()
 }
 
+// 【補足】セッション指定がない呼び出し用の既定セッション ID（例: "auto-1a2b"、プロセス ID の 16 進）。
+// OnceLock は「最初の 1 回だけ初期化されるスレッド安全な静的変数」（Java の遅延初期化シングルトン相当）で、
+// 同じプロセス内の匿名呼び出しは常に同じカーソルを共有する。
 fn default_cursor_session() -> String {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| format!("auto-{:x}", std::process::id()))
@@ -45,6 +62,8 @@ impl SetAgentCursorEnabledTool {
     }
 }
 
+// 【補足】ツール定義（名前・説明・入力スキーマ）は cua-driver-contract の共通契約から一度だけ生成し、
+// 静的に保持して `&'static ToolDef`（プログラム終了まで有効な参照）として返す。他の *_DEF も同じパターン。
 static ENABLED_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn enabled_def() -> &'static ToolDef {
@@ -57,6 +76,10 @@ impl Tool for SetAgentCursorEnabledTool {
         enabled_def()
     }
 
+    // 【補足】処理の流れ: オーバーレイが使えない実行環境（GUI セッションに接続できない
+    // デーモン等）なら構造化された拒否を返す → "enabled" を必須引数として取得 →
+    // レジストリ（状態の記録）を更新 → オーバーレイ描画側へコマンドを送信 →
+    // 人間向けテキストと機械向け JSON（with_structured）の両方を返す。
     async fn invoke(&self, args: Value) -> ToolResult {
         if !self.state.cursor_overlay_available {
             return super::cursor_overlay_unavailable();
@@ -99,6 +122,8 @@ fn motion_def() -> &'static ToolDef {
     MOTION_DEF.get_or_init(|| canonical_cursor_def("set_agent_cursor_motion"))
 }
 
+// 【補足】JSON 値を f64 として取り出す。整数（例: 300）でも小数（例: 0.5）でも受け付け、
+// 引数が無い・数値でない場合は None（＝その項目は変更しない）になる。
 fn number(value: Option<&Value>) -> Option<f64> {
     value.and_then(|value| {
         value
@@ -117,6 +142,8 @@ impl Tool for SetAgentCursorMotionTool {
         if !self.state.cursor_overlay_available {
             return super::cursor_overlay_unavailable();
         }
+        // 【補足】部分更新: 現在のモーション設定を取得し、引数で指定された項目だけ上書きする。
+        // 9 番目の None は press_duration_ms（押下時間）で、このツールの引数には無いため常に現在値を維持する。
         let session = resolve_cursor_key(&args);
         let current = crate::cursor::overlay::current_motion(&session);
         let motion = current.with_overrides(
@@ -171,6 +198,8 @@ fn theme_def() -> &'static ToolDef {
     THEME_DEF.get_or_init(|| canonical_cursor_def("set_agent_cursor_theme"))
 }
 
+// 【補足】"reduced_motion"（アニメーション抑制。OS のアクセシビリティ設定「視差効果を減らす」に相当）を解釈する。
+// "on"/"off" 以外（未指定含む）は Auto＝OS の設定に従う。
 fn parse_reduced_motion(value: Option<&str>) -> cursor_overlay::ReducedMotion {
     match value {
         Some("on") => cursor_overlay::ReducedMotion::On,
@@ -194,6 +223,8 @@ impl Tool for SetAgentCursorThemeTool {
             Ok(value) => value,
             Err(error) => return error,
         };
+        // 【補足】テーマ ID を検証・解決できなければ、何も変更せずにエラーを返す。
+        // resolved_theme が None のとき（既定テーマ等）は、組み込みの既定バージョン/プロファイルを報告に使う。
         let session = resolve_cursor_key(&args);
         let resolved_theme = match cursor_overlay::resolve_theme_selection(&theme_id) {
             Ok(theme) => theme,
@@ -255,6 +286,8 @@ fn state_def() -> &'static ToolDef {
     STATE_DEF.get_or_init(|| canonical_cursor_def("get_agent_cursor_state"))
 }
 
+// 【補足】共通契約（cua-driver-contract）からツール定義を作る。契約に無い名前はビルド構成の誤りなので
+// 起動時に panic させて早期に気付けるようにしている。
 fn canonical_cursor_def(name: &str) -> ToolDef {
     let contract = cua_driver_contract::tool_contract(name)
         .unwrap_or_else(|| panic!("missing canonical cursor contract for {name}"));
@@ -271,6 +304,9 @@ impl Tool for GetAgentCursorStateTool {
         if !self.state.cursor_overlay_available {
             return super::cursor_overlay_unavailable();
         }
+        // 【補足】レジストリにまだ状態が無いセッションは「有効・位置不明」として報告する。
+        // テーマ/見た目の状態はオーバーレイ側から取得し、無ければ既定テーマ値で埋める。
+        // modifiers は delivery/target のうち値があるものだけを集めた配列（flatten で None を除去）。
         let session = resolve_cursor_key(&args);
         let registry_state = self.state.cursor_registry.get(&session);
         let enabled = registry_state
@@ -340,6 +376,8 @@ mod tests {
     use super::resolve_cursor_key;
     use serde_json::json;
 
+    // 【補足】session 指定のない呼び出し同士が同じ "auto-..." セッションを共有することを確認する
+    // （呼ぶたびに別カーソルが生まれないこと）。
     #[test]
     fn anonymous_calls_share_a_stable_auto_session() {
         let first = resolve_cursor_key(&json!({}));
@@ -348,6 +386,8 @@ mod tests {
         assert_eq!(first, second);
     }
 
+    // 【補足】明示の "session" が注入された "_session_id" より優先され、
+    // "_session_id" だけのときはそれが使われることを確認する。
     #[test]
     fn explicit_session_wins_over_injected_session() {
         assert_eq!(
@@ -363,6 +403,7 @@ mod tests {
         );
     }
 
+    // 【補足】廃止した旧引数 "cursor_id" がセッション特定に使われない（後方互換を意図的に切った）ことを確認する。
     #[test]
     fn removed_cursor_id_alias_is_not_an_identity_source() {
         assert_ne!(

@@ -11,6 +11,14 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: JdbcManagedTaskEventStore（タスク（バックグラウンドのシェル実行や子エージェント
+// など）ごとの上限付きイベントジャーナル。API の listSessionTaskEvents や Web Shell のタスクイベント取得の
+// 基盤）を統合スキーマ上で検証する。
+// 主な概念:
+// - シーケンス（sequence）: タスクごとの連番。カーソル（ページング位置）はこれを不透明な文字列に符号化したもの。
+// - 保持下限（floor / expiredThrough）: 古いイベントを期限切れで消しても、どこまで消したかは残す。
+// - アーカイブのバリア: 全文がまだアーカイブされていない出力イベントは期限切れにできない。
+// - バックログ上限（BACKLOG_BOUND）: 未アーカイブが溜まりすぎたら新規イベントを拒否する（黙って捨てない）。
 class ConsolidatedTaskEventStoreTest {
     private ConsolidatedStoreFixture fixture;
     private JdbcTemplate jdbc;
@@ -34,6 +42,9 @@ class ConsolidatedTaskEventStoreTest {
         }
     }
 
+    // 【補足】カーソルはテナント・セッション・タスクに紐付いており、別のものに流用すると拒否される。
+    // タスク ID に区切り文字 ":" や非 ASCII 文字が含まれても曖昧にならないこと、長すぎる値や旧形式
+    // （"tev1:task:14" を Base64 にしただけのもの）も拒否することを確認する。
     @Test
     void opaqueCursorBindsTenantSessionAndTaskWithoutDelimiterAmbiguity() {
         String task = "任务:child:1";
@@ -47,6 +58,9 @@ class ConsolidatedTaskEventStoreTest {
         assertThatThrownBy(() -> ManagedTaskEventStore.decodeCursor("tenant", "session", "task", old)).isInstanceOf(ManagedAgentException.class);
     }
 
+    // 【補足】タスクのイベントを全部期限切れにしても、最終シーケンス（2）と期限切れ位置（2）は残り、次のイベントは 3 から
+    // 採番される（番号を巻き戻すと古いカーソルが別のイベントを指してしまうため）。
+    // また、同じセッションのセッション全体ストリーム（stream_kind='SESSION'）のイベントには影響しない。
     @Test
     void taskTailAndFloorStayAfterAllEventsExpireAndDoNotMixWithSessionStream() {
         events.appendStateChange("tenant", "session", "task", "running", "ready", 1);
@@ -66,6 +80,11 @@ class ConsolidatedTaskEventStoreTest {
                 .isEqualTo(1);
     }
 
+    // 【補足】appendOutput の引数後半は (captureId, streamId, firstOrdinal, endOrdinal, 発生時刻)。
+    // ordinal は出力ストリーム内の位置で、範囲 [first, end) が連続・非重複でなければならない。手順:
+    // 1. 未アーカイブの出力は期限切れにできない → markOutputArchived 後なら期限切れにできる。
+    // 2. 期限切れ後でも、既に記録済みの範囲 [0,1) を再追記すると拒否される（重複の検出が残っている）。
+    // 3. 続きの範囲 [1,2) は受理される。カーソル用の追加リソース（ma_resource）は作られない。
     @Test
     void archivalBarrierAndOrdinalProofSurviveExpiryWithoutDuplicatingCursorResources() {
         long first = events.appendOutput("tenant", "session", "task", "chunk", false,
@@ -82,6 +101,10 @@ class ConsolidatedTaskEventStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource", Long.class)).isZero();
     }
 
+    // 【補足】未アーカイブ出力 1 件 + 状態変化イベントでバックログ上限まで埋め、次の追記を拒否させる。
+    // その拒否が外側の業務トランザクションを「ロールバック専用（rollback-only）」にしてしまわず、同じ
+    // トランザクション内のセッションのタイトル更新は正常にコミットされることを確認する。
+    // イベントは派生情報にすぎないので、その失敗で本来の業務更新まで巻き込んではいけない、という設計。
     @Test
     void derivedFeedBackpressureDoesNotMarkItsOwningDomainTransactionRollbackOnly() {
         events.appendOutput("tenant", "session", "task", "unarchived", false, null, null, null, null, 1);
@@ -100,6 +123,8 @@ class ConsolidatedTaskEventStoreTest {
         assertThat(events.positions("tenant", "session", "task").lastSequence()).isEqualTo(JdbcManagedTaskEventStore.BACKLOG_BOUND);
     }
 
+    // 【補足】成果物（artifact）への参照はストリーム行に順序付きで保持され（ma_resource_ref で保護）、イベントが
+    // 期限切れになっても消えない。セッションが退役（retired）した後は新しい成果物の追記を拒否する。
     @Test
     void artifactRefsAreImmutableProtectedResourcesAndRetirementRejectsNewOutput() {
         events.appendArtifact("tenant", "session", "task", "artifact1", 1);

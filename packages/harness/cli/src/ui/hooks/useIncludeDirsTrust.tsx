@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 起動時に `--include-directories` などで指定された「追加の作業ディレクトリ」を
+// ワークスペースに登録する前に、そのディレクトリを信頼してよいかを確認するフック。
+// config.getPendingIncludeDirectories() に溜まった「保留中のディレクトリ」を処理し、
+// 1. 設定の additionalDirectories に既に書かれているもの → 信頼済みとして即追加
+// 2. それ以外 → MultiFolderTrustDialog（複数フォルダの信頼確認ダイアログ）をカスタムダイアログとして表示し、ユーザーに選ばせる
+// 主な呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx の useIncludeDirsTrust(...)（useFolderTrust の判定結果を受け取る）。
+// .tsx 拡張子なのは、ダイアログを JSX（<MultiFolderTrustDialog ... />）で生成しているため。
+
 import * as fs from 'node:fs';
 import { useEffect } from 'react';
 import {
@@ -40,6 +48,8 @@ function isPathInAdditionalDirectories(
   return false;
 }
 
+// 【補足】シンボリックリンクを解決した実パスを返す。存在しない・解決に失敗した場合は入力をそのまま返す
+// （例外で起動を止めないため）。
 function getRealPath(location: string): string {
   // Keep the operator's spelling for network locations — realpathSync would
   // resolve a DFS alias or mapped drive to a different UNC host and
@@ -58,6 +68,9 @@ function getRealPath(location: string): string {
   }
 }
 
+// 【補足】ディレクトリ追加の後処理。追加ディレクトリのメモリ（QWEN.md などのコンテキストファイル）を読む設定なら
+// メモリを再読み込みし、途中で出たエラーをまとめて履歴にエラー表示する。
+// MultiFolderTrustDialog にも props として渡され、ダイアログでの選択完了後にも呼ばれる。
 async function finishAddingDirectories(
   config: Config,
   addItem: (
@@ -114,6 +127,9 @@ export function useIncludeDirsTrust(
       return;
     }
 
+    // 【注意: 実装との差異】直上の判定で isTrustedFolder === undefined なら既に return しているため、
+    // 「信頼機能が無効なら undefined」のケースは実際にはここに来ない。ここで効いているのは
+    // config.getFolderTrust() === false（機能無効）または isTrustedFolder === false（不信頼）の判定。
     // If folder trust is disabled, isTrustedFolder will be undefined.
     // In that case, or if the user decided not to trust the main folder,
     // we can just add the directories without checking them.
@@ -176,6 +192,8 @@ export function useIncludeDirsTrust(
         'Creating custom dialog with undecidedDirs:',
         undefinedTrustDirs,
       );
+      // 【補足】信頼が未確定のディレクトリがあるときは、ダイアログ側で残りの追加と後処理を行う。
+      // 既に追加済み（added）とエラー（errors）を引き継ぎ、完了時（onComplete）にダイアログを閉じて保留リストを空にする。
       setCustomDialog(
         <MultiFolderTrustDialog
           folders={undefinedTrustDirs}

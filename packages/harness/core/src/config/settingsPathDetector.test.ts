@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: config/settingsPathDetector.ts の isSettingsPath() のテスト。
+// 与えられたパスが設定ファイル（<設定ディレクトリ>/settings.json または settings.local.json）かを判定する。
+// 設定ファイルへの書き込みを特別扱い（権限確認など）する箇所で使われる【推測】。
+// CONFIG_DIR は通常 '.qwen'（ブランドや環境変数で変わる）。
+
 import { describe, it, expect } from 'vitest';
 import { isSettingsPath } from './settingsPathDetector.js';
 import { CONFIG_DIR } from '../utils/paths.js';
@@ -38,6 +43,7 @@ describe('isSettingsPath', () => {
     expect(isSettingsPath('/project/settings.json')).toBe(false);
   });
 
+  // 【補足】ファイル名の部分一致（.bak 付き、接頭辞付き）で誤判定しないことを確認する。
   it('should not match partial name matches', () => {
     expect(isSettingsPath(`/project/${CONFIG_DIR}/settings.json.bak`)).toBe(
       false,
@@ -48,6 +54,7 @@ describe('isSettingsPath', () => {
   });
 
   // skip: 现存失败
+  // （中国語: 「スキップ: 現在失敗している」。大文字小文字を区別しない判定は未実装のため it.skip で無効化中）
   it.skip('should be case-insensitive', () => {
     expect(isSettingsPath(`/project/${CONFIG_DIR.toUpperCase()}/Settings.json`)).toBe(true);
     expect(isSettingsPath(`/project/${CONFIG_DIR.toUpperCase()}/SETTINGS.LOCAL.JSON`)).toBe(

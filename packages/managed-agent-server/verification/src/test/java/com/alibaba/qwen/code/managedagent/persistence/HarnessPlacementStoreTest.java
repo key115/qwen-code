@@ -46,6 +46,19 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: JdbcHarnessPlacementStore（Session をどの Harness プロセスが担当するかという
+// 「配置（placement）」を DB（ma_session の harness_* 列）に永続化するストア）のテスト。
+// JdbcManagedSessionStore の書き込み権（writer）とも連携するため、両方を組み合わせて検証する。
+// 用語:
+// - 配置 Placement: (instanceId=Pod 名, bootId=プロセスの起動 ID, epoch=世代番号, state)。
+//   state は UNASSIGNED → ACTIVE →（QUIESCING: 停止準備中）→ RELEASED。所有者が変わるたびに epoch が +1 される。
+// - 書き込み権 writer: Session の先頭レコード（ma_session_head）のリース。配置ごとに発行される資格情報（token）で取得し、
+//   世代（writerGeneration）でフェンシングする。古い配置の token は無効になる。
+// - push と pull: コントロールプレーンが配置を割り当てる（assign / takeover）のが push、Harness 側のポーラーが
+//   需要（recordDemand）のある Session を自分で取りに行く（claim + 予約 reservation）のが pull。
+// - seal（封印）/ release（解放）: Harness が Session を停止するとき書き込み権を封印し、配置を解放して受領記録を残す。
+// 安全上の不変条件: エンドポイントが消えただけでは別の書き込み主体を許可しない（所有者がまだ生きていれば
+// harness_owner_still_live で拒否）。HarnessPlacementMySqlIT がこのクラスを継承して実 MySQL でも実行する。
 public class HarnessPlacementStoreTest {
     protected JdbcTemplate jdbc;
     protected TransactionTemplate tx;
@@ -56,6 +69,7 @@ public class HarnessPlacementStoreTest {
     private static final String SESSION = "session";
     private static final String WORKSPACE = "workspace";
 
+    // 【補足】DB 取得フック（MySQL 版 IT がオーバーライドする）。
     protected DataSource source() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:placement-" + UUID.randomUUID()
@@ -63,6 +77,8 @@ public class HarnessPlacementStoreTest {
         return source;
     }
 
+    // 【補足】準備: スキーマを作り、障害注入用の ReleaseFaultJdbc（末尾参照）を JdbcTemplate として使う。
+    // 書き込み資格情報のポリシーには固定の鍵（bindingKey）を設定し、配置の無い Session を 1 件作る。
     @BeforeEach
     void setup() {
         var source = source();
@@ -78,6 +94,8 @@ public class HarnessPlacementStoreTest {
                 + " VALUES (?, ?, 'qwen-code', 1, 1)", TENANT, SESSION);
     }
 
+    // 【補足】新規 Session の配置は UNASSIGNED・epoch 0。boot ID（所有者）抜きで ACTIVE にする UPDATE は
+    // DB の CHECK 制約 ck_ma_harness_placement で拒否される（アプリのバグがあっても不整合な行を作らせない）。
     @Test
     void freshBaselineRefusesAnAssignedPlacementWithoutItsOwner() {
         assertThat(jdbc.queryForMap("SELECT harness_instance_id, harness_owner_boot_id,"
@@ -96,6 +114,10 @@ public class HarnessPlacementStoreTest {
 
     @ParameterizedTest
     @CsvSource({"CLOSE,CLOSING", "ARCHIVE,ARCHIVING", "DELETE,DELETING"})
+    // 【補足】クローズ/アーカイブ/削除というライフサイクル操作が保留中の Session では、通常の takeover は拒否され、
+    // ライフサイクル操作専用の takeoverForLifecycle だけが使える。それも書き込みリースが生きている間は拒否、
+    // 期限切れ後に成功（epoch 2）。さらに操作の処理権世代（claim_generation）が変わると、古い操作記録による
+    // 配置変更は workspace_lifecycle_claim_fenced で拒否される。
     void pendingLifecycleCanMoveOnlyUnderItsCurrentClaimAndWriterFence(OperationKind kind, String pendingStatus) {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
         tx.executeWithoutResult(status -> store.acquireWriter(TENANT, SESSION, token(owner),
@@ -125,6 +147,8 @@ public class HarnessPlacementStoreTest {
                 .isInstanceOf(ManagedAgentException.class).extracting("code").isEqualTo("workspace_lifecycle_claim_fenced");
     }
 
+    // 【補足】保持者が「生きている（live）」かの判定: claim 直後は予約期限（harness_claim_reserved_until）で判断し、
+    // 書き込み権を取得したら予約を消してリース期限で判断する。takeover すると pull 保持の印（pullHeld）は消える。
     @Test
     void holderLivenessFollowsTheClaimReservationThenTheWriterLeaseAndTakeoverClearsPullHeld() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -157,6 +181,9 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.holder(TENANT, SESSION).pullHeld()).isFalse();
     }
 
+    // 【補足】claim の最後の引数 true は「チャネル（pull 用の常時接続）を持つポーラーによる取得」。その配置は
+    // pullHeld となり、holdsPullHeld(instance, boot) はそのプロセスにだけ true を返す。チャネル無しの claim や
+    // 解放（RELEASED）で印は無効になる。各 claim で epoch が 1 ずつ進む（合計 +3）。
     @Test
     void aChannelClaimMarksItsPlacementPullHeldUntilTheNextTakeoverWritesTheMarker() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -189,6 +216,7 @@ public class HarnessPlacementStoreTest {
         assertThat(held.placement().epoch()).isEqualTo(owner.epoch() + 3);
     }
 
+    // 【補足】placementOf は instance と boot の両方が一致するプロセスにだけ配置を返す（再起動後の同じ Pod は別人扱い）。
     @Test
     void placementOfAnswersOnlyForTheHolderProcess() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -198,6 +226,9 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.placementOf("pod-a", "boot-a", "absent")).isNull();
     }
 
+    // 【補足】hasUnreleasedOwnership（そのプロセスがまだ解放していない所有権を持つか）は、Session が CLOSED/ARCHIVED でも
+    // 書き込み権が封印（SEALED）されるまでは true。CLOSING（処理中）なら封印済みでも true。
+    // 終了済み Session のために古いクライアントを保持し続けないための判定。
     @Test
     void terminalSessionsDoNotRetainAnOldClientAfterTheirWriterStops() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -213,6 +244,8 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.hasUnreleasedOwnership("pod-a", "boot-a")).isTrue();
     }
 
+    // 【補足】書き込み権を一度も取得していない配置は自由に takeover でき（epoch 2）、元の配置の token では
+    // 書き込み権を取得できなくなる（writer_credential_invalid）。
     @Test
     void neverAcquiredPlacementCanMoveAndRejectsTheOriginalGrant() {
         var first = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -230,6 +263,9 @@ public class HarnessPlacementStoreTest {
         assertThat(acquired.writerGeneration()).isPositive();
     }
 
+    // 【補足】配置は「粘着的（sticky）」: 2 回目の assign は既存の配置をそのまま返す。書き込みリースが生きている間は
+    // takeover 不可、期限切れ後は可能。旧所有者の token は以後、取得・封印のどちらにも使えず、新所有者は
+    // より大きい writerGeneration を得て更新（renew）できる。
     @Test
     void placementIsStickyAndAFormerOwnerCannotReacquireAfterExpiry() {
         var first = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -261,6 +297,9 @@ public class HarnessPlacementStoreTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"ACTIVE", "QUIESCING"})
+    // 【補足】「綺麗に中断（clean suspension）」された Session（ジャーナルを確定し、WakeStamp 付きで封印し、リースが切れた）は、
+    // 所有者のインスタンスが生存リスト（excludedInstanceIds）に無い場合だけ回収（reaper）候補になる。
+    // 候補を takeover すると旧所有者の未解放所有権は無くなり、解放受領記録は作られない。
     void expiredCleanSuspensionIsFoundOnlyForADepartedOwner(String state) {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
         tx.executeWithoutResult(status -> store.acquireWriter(TENANT, SESSION, token(owner),
@@ -290,6 +329,7 @@ public class HarnessPlacementStoreTest {
                 + " WHERE domain = 'hosted_harness_release'", Integer.class)).isZero();
     }
 
+    // 【補足】封印済みでも書き込みリースがまだ有効なら回収候補にしない。
     @Test
     void liveLeaseIsNotAReaperCandidate() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -303,6 +343,7 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.findExpiredSuspensions(Set.of("pod-b"), 10)).isEmpty();
     }
 
+    // 【補足】WakeStamp の無い「素の封印（bare seal）」は綺麗な中断の証拠にならないので回収候補にしない。
     @Test
     void bareSealIsNotAReaperCandidate() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -317,6 +358,13 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.findExpiredSuspensions(Set.of("pod-b"), 10)).isEmpty();
     }
 
+    // 【補足】解放（releaseOwnership）の総合テスト。手順:
+    // 1. quiesce（停止準備）中は新規の書き込み権取得を拒否するが、既存の更新（renew）は許す。
+    // 2. ジャーナルのコミット証明（シーケンスとダイジェスト）が DB と食い違えば harness_release_proof_conflict。
+    // 3. 解放すると配置は RELEASED になり、未配送・配送済みの Harness への要求は EXPIRED になる（遅れた応答も無効）。
+    // 4. 同じ解放要求の再実行は同じ受領記録を返す。旧 token での取得・更新・封印・認可・コミットは harness_placement_released。
+    // 5. 後継者が takeover した後でも旧解放の再実行は同じ受領記録を返すが、操作 ID が違えば harness_release_operation_conflict。
+    // 6. restore（ジャーナルからの復元）は新しい配置の token でのみ可能。
     @Test
     void releaseRevokesTheEpochBeforeSuccessorCasAndReplaysOnlyTheExactReceipt() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -381,6 +429,9 @@ public class HarnessPlacementStoreTest {
         assertThat(store.restore(TENANT, WORKSPACE, SESSION, token(next)).journalRevision()).isEqualTo(1);
     }
 
+    // 【補足】保留ターン（ParkedTurn）付きの WakeStamp で綺麗に封印した後の解放。封印内容（リビジョン・保留プロンプト・
+    // 承認リビジョン・更新時刻）は解放で書き換えられない。その後、書き込み権を取らなかった割り当て（missed）を
+    // さらに takeover で置き換えられ、後継者は writerGeneration 2 を得る。後継者が生きている間は takeover 不可。
     @Test
     void cleanSealedSuspensionCanReplaceAnAssignmentThatNeverAcquiredAWriter() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -436,6 +487,8 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.get(TENANT, SESSION)).isEqualTo(successor);
     }
 
+    // 【補足】素の封印（WakeStamp 無し）では解放できない（managed_session_writer_conflict）。配置は QUIESCING のまま、
+    // 受領記録も作られない。
     @Test
     void bareSealedWriterCannotReleaseItsPlacement() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -464,6 +517,7 @@ public class HarnessPlacementStoreTest {
                 .isEqualTo("SEALED");
     }
 
+    // 【補足】封印リビジョン（wake_seal_revision）が古い（0 に戻された）場合も解放できない。
     @Test
     void staleWakeSealCannotReleaseItsPlacement() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -491,6 +545,8 @@ public class HarnessPlacementStoreTest {
                 + " WHERE domain = 'hosted_harness_release'", Integer.class)).isZero();
     }
 
+    // 【補足】障害注入: 配置を RELEASED にする UPDATE を失敗させると、同じトランザクションの受領記録（ma_session_record と
+    // ma_resource）もロールバックされ、配置は QUIESCING、封印状態はそのまま残る。
     @Test
     void cleanSealedReleaseRollsBackItsReceiptWithoutRewritingTheSeal() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -522,6 +578,10 @@ public class HarnessPlacementStoreTest {
                 .containsEntry("wake_seal_revision", 1L);
     }
 
+    // 【補足】前半: 封印の UPDATE を失敗させると受領記録も一緒にロールバックされる（原子性）。
+    // 後半: セッション行をロックしたトランザクション内で解放を行い、その間に別スレッドで待たされていた
+    // 書き込み権の更新（renew）が、ロック解除後に harness_placement_released で拒否されることを確認する
+    // （解放と更新の競合で、解放後に古い所有者が書き込みを続けられないこと）。
     @Test
     void releaseReceiptAndSealRollBackTogetherAndFenceAWaitingRenewal() throws Exception {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -571,6 +631,8 @@ public class HarnessPlacementStoreTest {
                 String.class, TENANT, SESSION)).isEqualTo("SEALED");
     }
 
+    // 【補足】配置情報を含まないスコープ用の資格情報や、別テナントの token では書き込み権を取得できない。
+    // また同じセッション ID の CONTROL セッションが複数テナントにある場合は ID が曖昧なので配置できない。
     @Test
     void scopeCredentialsAndAmbiguousControlIdsNeverEnterThePool() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -589,6 +651,9 @@ public class HarnessPlacementStoreTest {
                 .isInstanceOf(ManagedAgentException.class).extracting("code").isEqualTo("harness_session_scope_ambiguous");
     }
 
+    // 【補足】pull の基本形。解放済み Session に需要を記録（2 回目は最初の時刻を維持）すると claim 候補になる。
+    // claim すると epoch が進み、そのポーラー用に予約され、他者の claim/takeover は拒否される。
+    // 予約したポーラーが書き込み権を取得すると需要と予約の列はクリアされる。
     @Test
     void claimIsReservedForItsPollerUntilItsWriterAcquires() {
         var released = released();
@@ -623,6 +688,9 @@ public class HarnessPlacementStoreTest {
                 .isInstanceOf(ManagedAgentException.class).extracting("code").isEqualTo("harness_owner_still_live");
     }
 
+    // 【補足】一度も配置されていない Session は「初回配置候補（findFirstPlacementCandidates）」として扱われる。
+    // claim すると epoch 1 の ACTIVE（先頭レコードはまだ無い）。同じ未配置状態を前提にした 2 回目の claim は
+    // harness_placement_changed。競合に負けた push 側の assign は claim 側の配置を受け取る。
     @Test
     void aNeverPlacedSessionIsClaimedPlacementOnlyUntilItsCreateAcquires() {
         tx.execute(status -> placements.recordDemand(TENANT, SESSION));
@@ -654,6 +722,8 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.findReservedClaims("pod-b", "boot-b", 10)).isEmpty();
     }
 
+    // 【補足】初回配置の予約が期限切れになると再び候補になり、別のポーラーが claim できる（epoch 2）。
+    // 最初の claimer の token では書き込み権を取得できない（フェンス）。
     @Test
     void aLapsedPlacementOnlyClaimIsClaimedAgainAndTheFirstClaimersCreateIsFenced() {
         tx.execute(status -> placements.recordDemand(TENANT, SESSION));
@@ -676,6 +746,8 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.findReservedClaims("pod-c", "boot-c", 10)).isEmpty();
     }
 
+    // 【補足】push の assign でも需要は満たされたものとしてクリアされる。ID が曖昧な CONTROL セッションは
+    // 候補には出ても claim は harness_session_scope_ambiguous で拒否される。
     @Test
     void aPushAssignmentAnswersDemandAndAnAmbiguousIdIsNeverClaimed() {
         tx.execute(status -> placements.recordDemand(TENANT, SESSION));
@@ -695,6 +767,7 @@ public class HarnessPlacementStoreTest {
                 .isInstanceOf(ManagedAgentException.class).extracting("code").isEqualTo("harness_session_scope_ambiguous");
     }
 
+    // 【補足】解放済み Session の予約が期限切れになった場合も同様に再 claim でき、最初の claimer はフェンスされる。
     @Test
     void lapsedReservationReopensTheSessionAndFencesTheFirstClaimersGrant() {
         var released = released();
@@ -713,6 +786,7 @@ public class HarnessPlacementStoreTest {
                 .isInstanceOf(ManagedAgentException.class).extracting("code").isEqualTo("writer_credential_invalid");
     }
 
+    // 【補足】push の takeover は予約を作らずに需要をクリアする（候補にも予約一覧にも出ない）。
     @Test
     void pushTakeoverAnswersTheDemandWithoutAReservation() {
         var released = released();
@@ -726,6 +800,7 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.findReservedClaims("pod-b", "boot-b", 10)).isEmpty();
     }
 
+    // 【補足】claim 候補は需要の古い順に並び、件数上限が効き、CLOSED の Session は除外される。
     @Test
     void claimCandidatesAreOpenSessionsOldestDemandFirst() {
         var released = released();
@@ -741,6 +816,7 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.findClaimCandidates(10)).containsExactly(released);
     }
 
+    // 【補足】需要があっても、配置が無い・書き込み権が生きている場合は候補にならない。存在しない Session への需要記録は session_not_found。
     @Test
     void demandIsNotACandidateWithoutAPlacementOrUnderALiveWriter() {
         tx.execute(status -> placements.recordDemand(TENANT, SESSION));
@@ -757,6 +833,8 @@ public class HarnessPlacementStoreTest {
                 .isInstanceOf(ManagedAgentException.class).extracting("code").isEqualTo("session_not_found");
     }
 
+    // 【補足】書き込みリースが切れていても、活性化（activation）の期限が残っている間は takeover が許されないので
+    // 候補にもならない。活性化期限が切れれば候補になり claim できる。候補の判定と claim の判定が一致していること。
     @Test
     void demandIsACandidateOnlyWhenTakeoverWouldAdmitTheClaim() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
@@ -779,6 +857,8 @@ public class HarnessPlacementStoreTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    // 【補足】2 スレッドが同じ解放済み配置を前提に同時に claim（または claim と push takeover）しても、成功は 1 つだけで、
+    // もう一方は harness_placement_changed。epoch もちょうど 1 だけ進む（CAS による排他の確認）。
     void racingClaimsAndPushTakeoversAdmitOnePlacement(boolean pushRaces) throws Exception {
         var released = released();
         tx.execute(status -> placements.recordDemand(TENANT, SESSION));
@@ -814,6 +894,8 @@ public class HarnessPlacementStoreTest {
         }
     }
 
+    // 【補足】pod-a に割り当て → 書き込み権取得 → quiesce → ジャーナル確定 → WakeStamp 付きで封印 → 解放、
+    // という正規の手順で RELEASED の配置を作るヘルパー。
     private JdbcHarnessPlacementStore.Placement released() {
         var owner = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
         tx.executeWithoutResult(status -> store.acquireWriter(TENANT, SESSION, token(owner),
@@ -833,10 +915,12 @@ public class HarnessPlacementStoreTest {
         return released;
     }
 
+    // 【補足】配置（インスタンス・boot・epoch）に紐付いた書き込み用の資格情報を発行する。epoch が違えば別の token になる。
     private String token(JdbcHarnessPlacementStore.Placement placement) {
         return credentials.issue(TENANT, WORKSPACE, SESSION, placement.instanceId(), placement.bootId(), placement.epoch());
     }
 
+    // 【補足】最小限のジャーナルコミット要求（ヘッダー 2 レコードのみ）。解放後の旧 token でのコミットが拒否されることの確認用。
     private ManagedSessionStoreModels.CommitTransactionRequest emptyCommit(long generation) {
         String records = "{\"subtype\":\"session_execution_engine\"}\n{\"subtype\":\"managed_session_header_v1\"}\n";
         return new ManagedSessionStoreModels.CommitTransactionRequest(WORKSPACE, "boot-a", generation, 1, 3,
@@ -844,6 +928,8 @@ public class HarnessPlacementStoreTest {
                 2, Base64.getEncoder().encodeToString(records.getBytes(StandardCharsets.UTF_8)), DigestUtils.sha256Hex(records), List.of());
     }
 
+    // 【補足】障害注入用の JdbcTemplate。フラグを立てると、封印（SEALED にする UPDATE）や配置の解放（RELEASED にする UPDATE）
+    // だけを例外で失敗させ、トランザクションのロールバックが正しく働くかを検証できる。
     private static final class ReleaseFaultJdbc extends ManagedSchemaJdbcTemplate {
         private boolean failSeal;
         private boolean failPlacement;

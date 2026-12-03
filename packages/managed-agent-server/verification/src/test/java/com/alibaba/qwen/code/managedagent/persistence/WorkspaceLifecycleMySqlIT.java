@@ -45,11 +45,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: ワークスペースのライフサイクル操作（CLOSE / DELETE など）の MySQL 結合テスト（IT）。
+// 親クラス WorkspaceLifecycleStoreTest（H2 で動く単体テスト群）を継承し、fixture() だけを実 MySQL 版に差し替えることで、
+// 親の全テストを MySQL 上でも再実行する（JUnit は継承したテストメソッドも実行する）。
+// さらに、H2 では再現できない MySQL 固有の挙動（行ロックの待ち合わせ、REPEATABLE READ のスナップショット、
+// タイムゾーン変換、トリガーによる障害注入）に依存するテストをこのクラスに追加している。
+// 実行には -Dmysql.url（jdbc:mysql://host/db 形式）が必要で、テストごとに使い捨てのデータベース（l3_<UUID>）を作って消す。
 class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
     private DriverManagerDataSource source;
     private JdbcTemplate admin;
     private String schema;
 
+    // 【補足】テストごとに専用のデータベース（スキーマ）を作成し、接続 URL のデータベース名部分をそれに置き換える。
+    // 並列実行や前回の残骸の影響を受けないようにするため。URL が指定されていなければ即座に失敗させる。
     @BeforeEach
     void openSchema() {
         String url = System.getProperty("mysql.url");
@@ -64,6 +72,7 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
         source = new DriverManagerDataSource(url.replaceFirst("/[^/?]+(?=\\?|$)", "/" + schema), user, password);
     }
 
+    // 【補足】テスト後に使い捨てデータベースを削除する（失敗時も実行される）。
     @AfterEach
     void removeSchema() {
         if (admin != null && schema != null) {
@@ -71,11 +80,18 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
         }
     }
 
+    // 【補足】親クラスのテスト群が使う Fixture（DB 接続・ストア一式）を MySQL 版で返す。
     @Override
     Fixture fixture() {
         return new Fixture(source);
     }
 
+    // 【補足】テナント分離のロック検証。
+    // 1. スレッド A のトランザクション内で、ライフサイクル（DELETE）の副作用処理を実行し、コミットせずに待機する。
+    //    （親クラスのテストを匿名サブクラス経由で同じ fixture 上で呼び出して処理を再利用している）
+    // 2. その間にスレッド B が別テナント（neighbor）の ma_session_record 行を更新し、2 秒以内に完了することを確認。
+    // 行ロックが広すぎる（テナント全体や表全体をロックする）と B が待たされてタイムアウトする。
+    // CountDownLatch はスレッド間の「合図」に使う同期部品（Java 標準）。
     @Test
     void lifecycleEffectsKeepOtherTenantExtensionRecordsUnlocked() throws Exception {
         var fixture = fixture();
@@ -118,6 +134,11 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
                 "neighbor", "other-session", "hook_execution", "other-hook")).isEqualTo(2);
     }
 
+    // 【補足】旧プロトコルの CLOSE（legacy close）が「操作の担当期限（claim_until）」を判定する時刻として、
+    // JVM の時刻ではなく DB のエポック時刻（ManagedSchemaTime.SQL_NOW）を使うことを、JVM・DB・接続のタイムゾーンを
+    // 組み合わせて検証する。期限内なら legacyClose が true を返して旧方式の認可が通り、通常の認可は lifecycle_active で拒否。
+    // claim_until を DB 時刻で過去にすると legacyClose は false になり、旧方式の認可も拒否される。
+    // TimeZone.setDefault は JVM 全体に影響するため、@ResourceLock で並列実行中の他テストとの競合を防ぎ、finally で元に戻す。
     @ParameterizedTest
     @MethodSource("legacyCloseClockZones")
     @ResourceLock("java.util.TimeZone")
@@ -162,12 +183,18 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
         }
     }
 
+    // 【補足】上のパラメータ化テストの入力。(JVM ゾーン, DB ゾーン) の 2 組 × 接続ゾーン 4 種 = 8 通りを生成する。
     static Stream<Arguments> legacyCloseClockZones() {
         return Stream.of(new String[]{"Asia/Shanghai", "+00:00"}, new String[]{"UTC", "+08:00"})
                 .flatMap(zones -> List.of("LOCAL", "UTC", "+08:00", "Asia/Shanghai").stream()
                         .map(connection -> Arguments.of(zones[0], zones[1], connection)));
     }
 
+    // 【補足】ライフサイクル受付（admission）と通常の書き込み者（writer）取得の直列化を検証する。
+    // 1. トランザクション内でテナントの配置ロック（lockPlacement）を取る。
+    // 2. 別スレッドで writer 取得を試みると、ロック待ちでブロックされる（100ms で TimeoutException になる）ことを確認。
+    // 3. 同じトランザクションで DELETE を受付けてコミットすると、待っていた writer 取得は ManagedAgentException で失敗する。
+    // これにより「削除受付と同時に新しい writer が割り込む」競合が起きないことを保証する。
     @Test
     void admissionSerializesAnOrdinaryWriterOnThePlacementFence() throws Exception {
         var fixture = fixture();
@@ -201,6 +228,9 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
         assertThat(fixture.jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_head WHERE head_kind = 'MANAGED_SESSION'", Integer.class)).isZero();
     }
 
+    // 【補足】通常の認可（authorizeOrdinary）のロック範囲がセッション単位に限られることを検証する。
+    // 同じテナントの別セッション・別テナントのセッションは待たされず、同じセッションの 2 件目だけが待つ。
+    // MySqlLockProbe で MySQL のロック待ち件数を観測し、「待っている」ことを確実に確認している。
     @Test
     void ordinaryAuthorizationFencesOnlyWithinOneSession() throws Exception {
         var fixture = fixture();
@@ -262,6 +292,10 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
         }
     }
 
+    // 【補足】DELETE 完了処理の原子性（全部成功か全部取り消しか）を検証する。
+    // MySQL トリガーで「status を DELETED に更新した瞬間に失敗」を注入し、completeOperation がエラーになったとき、
+    // セッションは DELETING のまま・retirement_operation_id も receiptId も未設定（＝途中までの更新がロールバック）であることを確認。
+    // トリガー削除後の再試行では、recoverEffects が前回と同一の副作用を返し（再計算で別物にならない）、完了できることを確認する。
     @Test
     void aFailureAfterRetirementRollsBackTheEntireDeleteAndRetryReusesEffects() {
         var fixture = fixture();
@@ -291,6 +325,15 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
      * and never admit over it. Removing the locking rescan turns the direct
      * arm into journal_unverified; removing the head re-verification turns
      * it into a silent admission.
+     *
+     * 日本語
+     * ライフサイクル受付の組み立て（#13800 R2-3）を検証する。受付処理の通常読み取りは、先頭行（head）のロックを
+     * 取得する前に REPEATABLE READ のスナップショットを固定してしまい、その間に書き込み側が新しいリビジョンを
+     * コミットする。アイドル確認はそのリビジョン（ここではまだ保留中のターンなので turn_active）に基づいて判定
+     * しなければならない。workspace_lifecycle_journal_unverified として拒否してもいけないし、無視して受付けてもいけない。
+     * ロック付きの再スキャンを外すと直接呼び出し側が journal_unverified になり、先頭行の再検証を外すと
+     * 黙って受付けてしまう。
+     * 【補足】throughAdmission=true は beginWorkspaceLifecycle 経由、false は requireIdleJournal を直接呼ぶ経路。
      */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -354,6 +397,12 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
                         assertThat(error.getCode()).isEqualTo("workspace_lifecycle_journal_unverified"));
     }
 
+    // 【補足】まだ受付されていない（unadmitted）ターンのキャンセル判定が、フェンス済みのジャーナルのスナップショットを使うことを検証する。
+    // 送信試行済みのターンに対し、別スレッドがプロンプトのコミットを書き込んだ後でキャンセルを判定する。cut の意味:
+    // - accepted-settled: そのターンのプロンプトが受理・確定済み → キャンセル不可（CANCELLING のまま）。
+    // - other-settled: 別プロンプトが確定しただけ → このターンは未受理なので CANCELLED になり turn.cancelled イベントが 1 件出る。
+    // - accepted-pending: そのターンのプロンプトが受理済みだが保留中 → キャンセル不可。
+    // 古いスナップショットのまま判定すると、受理済みのターンを誤ってキャンセル済み扱いにしてしまう危険がある。
     @ParameterizedTest
     @ValueSource(strings = {"accepted-settled", "other-settled", "accepted-pending"})
     void unadmittedCancellationUsesTheFencedJournalSnapshot(String cut) throws Exception {

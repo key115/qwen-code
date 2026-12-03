@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /usage と /status コマンド（ui/commands/usageCommand.tsx, statusCommand.tsx）が開く、セッション情報のパネル。
+// 「Usage」タブ: API の合計所要時間・実経過時間・追加/削除した行数。
+// 「Status」タブ: 使用中モデル・CLI バージョン・セッション ID・作業ディレクトリ・ピア接続用ソケットのアドレス。
+// 行の組み立て（buildSessionUsageRows / buildSessionStatusRows）と描画（UsageStatusRows）を export しており、
+// 別ビルドのパネルからも再利用できるようにしている【推測】。
 import type React from 'react';
 import { useState } from 'react';
 import { useConfig, useModel } from '../contexts/ConfigContext.js';
@@ -20,6 +25,8 @@ import {
 
 /** One `label: value` line of the usage/status panel. */
 // 使用量と状態のパネルで、項目名と値を並べて表示する1行。
+// 【補足】`readonly [label: string, value: string]` は要素数と型が固定された読み取り専用のタプル型（名前付き要素）。
+// Java なら 2 項目だけのレコード（record Row(String label, String value)）に相当する。
 export type UsageStatusRow = readonly [label: string, value: string];
 
 interface UsageStatusPanelProps {
@@ -49,6 +56,7 @@ interface UsageStatusPanelProps {
 /** Format seconds with one decimal: "399.0s" */
 // 秒数を小数点以下1桁で表示する。
 // たとえば「399.0s」。
+// 【注意: 実装との差異】説明は「秒を整形」だが、引数はミリ秒（ms）で、関数内で 1000 で割って秒にしている。
 function formatSecondsFixed(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
@@ -64,6 +72,8 @@ export function buildSessionUsageRows({
 }): UsageStatusRow[] {
   // Total Duration (API) — sum of all model API latency
   // API の合計所要時間は、全モデルの API 応答時間の総和。
+  // 【補足】sessionStats.models は「モデル名 → そのモデルの統計」のオブジェクト。Object.values で値の配列にし、
+  // reduce（畳み込み。Java の Stream.reduce と同じ）で各モデルの API 応答時間を合計する。
   const totalApiDurationMs = sessionStats
     ? Object.values(sessionStats.models).reduce(
         (sum, m) => sum + m.api.totalLatencyMs,
@@ -106,6 +116,8 @@ export function buildSessionStatusRows({
   // process: the socket binds once at startup and unbinds only at teardown.
   // 作業ディレクトリなどと同様、プロセスの実行環境から得る情報。
   // このソケットは起動時に1回だけバインドし、終了時に解除するまで同じものを使う。
+  // 【補足】boundPeerIdentity() は、他のプロセス（別の CLI セッションなど）からメッセージを受けるための
+  // ソケットにバインド済みならその情報を返し、未バインドなら undefined を返す。無いときは行自体を出さない。
   const peer = boundPeerIdentity();
   return [
     ['Version', cliVersion || 'unknown'],
@@ -163,6 +175,8 @@ export function UsageStatusPanel({
   cliVersion,
   onClose,
 }: UsageStatusPanelProps): React.JSX.Element {
+  // 【補足】useModel は現在のモデルキーから、表示名などを含むモデル定義を取得するフック。モデル未指定なら「Auto」と表示する。
+  // `'usage' as const` は文字列を string ではなくリテラル型 'usage' として扱わせる指定（タブキーの型を厳密にするため）。
   const [activeTab, setActiveTab] = useState<'usage' | 'status'>(initialTab);
   const config = useConfig();
   const listed = useModel(config, currentModel);

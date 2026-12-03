@@ -9,6 +9,14 @@ import * as path from 'node:path';
 import type { ConfigLoadError } from '@qwen-code/core';
 import type { SettingsDialogItem } from './SettingsListPanel.js';
 
+// 【補足】このファイルの役割: エージェント / スキル / フック一覧画面（../AgentBrowser.tsx,
+// ../SkillBrowser.tsx, ../HooksBrowser.tsx）で共通に使う「読み込みエラー」表示用の小さなヘルパー群。
+// - 警告（severity === 'warning'）: 通常の行に ⚠ を付けるだけ（buildWarningsByName）。
+// - 致命的エラー: その項目自体が使えないので、灰色の専用行を一覧に追加する（buildErrorListItems）。
+// - 専用行で Enter を押すと ./ConfigErrorDetailView.tsx の詳細画面を開く（handleErrorItemKeyPress）。
+
+// 【補足】エラー行の key に付ける接頭辞。通常項目の key（名前など）と衝突しないよう、
+// ありえない文字列で始めて「これはエラー行」と判別できるようにしている。後ろにはファイルパスが続く。
 export const ERROR_KEY_PREFIX = '__error__:';
 
 /**
@@ -47,6 +55,9 @@ export function buildErrorListItems(
     if (err.severity === 'warning') continue;
     const tabKey = getTabKeyForSource(err.source);
     if (tabKey !== activeSourceTab) continue;
+    // 【補足】名前すら読めなかった（frontmatter 破損など）場合はファイル名で代用する。
+    // type: 'boolean' と rawValue: false は SettingsDialogItem の必須項目を埋めるためのダミー値で、
+    // isGreyedOut: true により操作不可の灰色行として描画される。`as const` はリテラル型 'boolean' に固定する指定。
     const errName = err.name || path.basename(err.filePath);
     items.push({
       key: `${ERROR_KEY_PREFIX}${err.filePath}`,
@@ -74,6 +85,8 @@ export function handleErrorItemKeyPress(
   openConfigErrorDetail: (error: ConfigLoadError, label: string) => void,
   label: string,
 ): boolean {
+  // 【補足】エラー行なら、対応するエラーが見つからなくても true を返してキー入力を消費する。
+  // こうしないと呼び出し元が通常項目として扱い、存在しない設定を開こうとしてしまう。
   if (!itemKey.startsWith(ERROR_KEY_PREFIX)) return false;
   const errFilePath = itemKey.slice(ERROR_KEY_PREFIX.length);
   const err = errors.find((e) => e.filePath === errFilePath);

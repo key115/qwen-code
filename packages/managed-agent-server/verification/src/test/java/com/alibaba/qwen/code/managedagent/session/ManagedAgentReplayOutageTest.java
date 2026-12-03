@@ -27,6 +27,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+// 【補足】このファイルの役割: Harness（エージェント実行環境）が使えない障害中に、クライアントが同じ冪等キー
+// （idempotency key）でターン送信を再試行したとき、ManagedAgentService.submitTurn() が
+// 「記録済みの結果を返すだけで再ディスパッチしない」ことを、インメモリ H2 DB（MySQL 互換モード）と
+// 実物の ManagedAgentStore を使って検証する結合寄りのテスト。
+// HarnessCoordinator は mock、HarnessConnector は常に「利用不可」を返す UnavailableHarnessConnector を使う。
 class ManagedAgentReplayOutageTest {
     // The replay contract during a Harness outage: a recorded submit must
     // answer its 202 to every client retry without re-dispatching. A
@@ -38,6 +43,8 @@ class ManagedAgentReplayOutageTest {
     // クライアントには 202 を返し続けながら受付前の回数を使い切って最終失敗にしてしまう。
     @Test
     void defersWithoutBurningBudgetWhileTheHarnessIsDisabled() {
+        // 【補足】テストごとに UUID 付きの独立したインメモリ DB を作り、ManagedSchema.initialize() で本番と同じスキーマを流す。
+        // DB_CLOSE_DELAY=-1 は最後の接続が閉じても DB を消さない指定、LOCK_TIMEOUT はロック待ちの上限（ミリ秒）。
         JdbcDataSource source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:replay-outage-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE"
@@ -70,6 +77,8 @@ class ManagedAgentReplayOutageTest {
                 session.sessionId(), input, "payload");
 
         List<InputBlock> blocks = List.of(new InputBlock("text", "hold"));
+        // 【補足】受付前リトライ上限（maxPreAdmissionRetries）より 1 回多く再送する。もし再送ごとに
+        // ディスパッチ→延期が起きていれば、この回数で上限を超えてターンが最終失敗になるはず、という境界を突いている。
         int replays = new ManagedAgentProperties().getDispatch()
                 .getMaxPreAdmissionRetries() + 1;
         for (int attempt = 0; attempt < replays; attempt++) {
@@ -88,6 +97,8 @@ class ManagedAgentReplayOutageTest {
         // re-offer it once the Harness returns.
         // このためターンは延期で受付前の回数を消費せず、Harness が戻れば可用性を確認する走査が再び処理
         // 対象にできる位置にとどまる。
+        // 【補足】ターンは ACCEPTED のまま・retryCount=0 で、findDispatchable()（ディスパッチ待ち一覧）に含まれていれば、
+        // Harness 復旧後の定期走査で正しく処理されることになる。
         TurnRecord row = store.findTurn(tenant, session.sessionId(),
                 turn.turnId()).orElseThrow();
         assertThat(row.status()).isEqualTo("ACCEPTED");

@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話をリセットして新しいセッションを開始する共通処理。
+// /clear（clearCommand.ts）と /new（newCommand.ts）の両方から呼ばれ、終了理由・開始元だけが異なる。
+// 処理の流れ:
+//   1. SessionEnd フックを発火 → 2. 出力スタイル・注入コンテキスト・トピック・作業ディレクトリ・目標・権限をリセット
+//   3. 新しいセッション ID（UUID）を採番 → 4. 画面と履歴を消去 → 5. SessionStart フックを発火し、
+//      その出力（systemMessage / additionalContext / stdout）を画面表示や次のモデル入力に反映する。
+// これを忘れると、前のセッションの状態（cd 先、目標、権限の許可など）が新しい会話に漏れてしまう。
+
 import { randomUUID } from 'node:crypto';
 import {
   sessionStatsService,
@@ -18,6 +26,8 @@ import {
 import { MessageType } from '../types.js';
 import type { CommandContext } from './types.js';
 
+// 【補足】sessionEndReason は SessionEnd フックに、sessionStartSource は SessionStart フックに渡す値。
+// フックのスクリプト側はこれで「/clear によるリセットか /new か」などを区別できる。
 interface ResetConversationSessionOptions {
   sessionEndReason: SessionEndReason;
   sessionStartSource: SessionStartSource;
@@ -29,6 +39,9 @@ export async function resetConversationSession(
 ): Promise<void> {
   const config = context.services.agentContext?.config;
 
+  // 【補足】config?.xxx はオプショナルチェーン（optional chaining）。config が undefined なら
+  // 呼び出しを行わず undefined を返す（Java の null チェック付き呼び出しを 1 行で書く構文）。
+  // まず古いセッションの終了をフックに通知する。await しているので、フックの処理完了を待ってから次に進む。
   const hookSystem = config?.getHookSystem();
   if (hookSystem) {
     await hookSystem.fireSessionEndEvent(options.sessionEndReason);
@@ -42,6 +55,7 @@ export async function resetConversationSession(
   // プロンプトキャッシュを無効にするのは新しい会話だけ。
   await config?.resetOutputStyleForNewSession();
 
+  // 【補足】前の会話で次回のモデル入力に注入する予定だったコンテキストを捨てる。
   config?.injectionService.clear();
 
   // The topic title/intent is session-scoped state (see TopicState). A fresh
@@ -76,6 +90,7 @@ export async function resetConversationSession(
     cause: 'session_reset',
   });
 
+  // 【補足】「このセッション中は常に許可」など、セッション単位で与えたツール実行の許可を取り消す。
   config?.resetPermissionSession();
 
   let newSessionId: string | undefined;
@@ -89,6 +104,7 @@ export async function resetConversationSession(
     refreshSessionRegistryEntry({ sessionId: newSessionId, name: undefined });
   }
 
+  // 【補足】setMessages が渡される環境（チャット履歴を保持する UI）では、履歴も空にする。
   if (context.setMessages) {
     context.ui.setDebugMessage('Clearing terminal and resetting chat.');
     context.setMessages(() => []);
@@ -104,8 +120,11 @@ export async function resetConversationSession(
     );
   }
 
+  // 【補足】setImmediate で 1 回イベントループに処理を返し、直前の状態更新（React の再描画など）を反映させてから
+  // 統計と画面の消去に進む。【推測】消去の前に描画が割り込んで古い内容が残るのを防ぐため。
   await new Promise((resolve) => setImmediate(resolve));
 
+  // 【補足】新しいセッション ID で統計をリセットし、画面を消去する。
   sessionStatsService.clear(newSessionId);
   context.ui.clear();
 
@@ -119,6 +138,8 @@ export async function resetConversationSession(
     );
   }
 
+  // 【補足】SessionStart フックが返した追加コンテキストと標準出力は、queueHookContext で次のモデル入力に積む。
+  // suppressOutput が指定された場合、stdout はモデルに渡さない。
   const additionalContext = result?.getAdditionalContext();
   if (additionalContext && context.queueHookContext) {
     context.queueHookContext(

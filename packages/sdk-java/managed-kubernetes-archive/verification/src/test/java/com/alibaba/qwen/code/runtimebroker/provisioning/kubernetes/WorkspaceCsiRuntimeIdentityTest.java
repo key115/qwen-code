@@ -57,7 +57,21 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: WorkspaceCsiRuntimeProvisioner（CSI ディスクをマウントした Runtime Pod を Kubernetes に作る処理）と
+// WorkspaceCsiRuntimeIdentity（作った Pod・Secret・ノード等の「身元（identity）」をハンドルに固定し、後で照合する処理）の結合テスト。
+// 全体の流れ（本番と同じ順序）:
+// 1. reserveResource(): DB 上で CSI ストレージの予約を取る。
+// 2. ensureResource(): 保護リソースを検証（WorkspaceCsiResourceGuard）→ Secret（boot.json）と Pod を 1 回ずつ作成 →
+//    Pod 内ワーカーへの CSI attestation（RuntimeTransport.attestCsi）で実際にマウントされたディスクを確認 →
+//    身元を固定したリソースハンドルを返す。
+// 3. provision(): リース（接続情報）を返す。reconcile(): 既存 Pod が固定した身元のままか照合（READY/CONFLICT/UNKNOWN）。
+// 4. confirm()/release(): 利用確認と解放。
+// 最重要の不変条件は「Pod を二重に作らない・別物の Pod を採用（adopt）しない」こと。多くのテストが api.creates == 2
+// （Secret 1 + Pod 1）を確認しているのはそのため。
+// モック: Api は KubernetesRuntimeClient の偽実装（作成されたオブジェクトを objects に保持）、RuntimeTransport は Mockito モック。
+// DB は H2 で、JdbcRuntimeBindingRepository と WorkspaceCsiReservationStore は本物を使う。
 class WorkspaceCsiRuntimeIdentityTest {
+    // 【補足】Pod のコンテナイメージはダイジェスト固定（@sha256:...）。タグ指定だと中身が差し替わる可能性があるため。
     private static final String IMAGE = "registry.example/worker@sha256:" + "a".repeat(64);
     private static final String UID = "11111111-1111-4111-8111-111111111111";
     private static final List<String> COMMAND = List.of("node", "/opt/qwen/dist/cli.js");
@@ -74,6 +88,12 @@ class WorkspaceCsiRuntimeIdentityTest {
     private final AtomicInteger attestations = new AtomicInteger();
     private Runnable afterAttestation = () -> {};
 
+    // 【補足】共通準備（一部テストはループ内で手動で再実行して状態を初期化する）:
+    // 1. H2 DB を作り、CSI 登録情報を WorkspaceCsiReservationStore に登録。
+    // 2. ワークスペース分離の要求でバインディングを作り、操作を claim した状態（original）にする。
+    // 3. transport.attest は seed の値をそのまま返す正常な attestation、transport.attestCsi は
+    //    ManagedCsiProtocol.boot() で起動情報を組み立て、マウント情報（デバイス・ディスクシリアル等）付きの応答を返す。
+    //    attestCsi の呼び出し回数を attestations で数え、応答直前に afterAttestation フックを実行する。
     @BeforeEach
     void setUp() {
         source = new DriverManagerDataSource("jdbc:h2:mem:provenance-" + UUID.randomUUID()
@@ -110,6 +130,11 @@ class WorkspaceCsiRuntimeIdentityTest {
         });
     }
 
+    // 【補足】正常系の一巡: 予約 → 作成（Secret と Pod の計 2 件、attestCsi 2 回）→ ハンドル保存 → provision → attestation 保存。
+    // 保存したレコードは WorkspaceCsiRuntimeIdentity.verify() に通り、Pod UID・boot バージョン 3 を復元できる。
+    // ハンドルにトークン（秘密）を含めないこと、Pod が restartPolicy=Never・SA トークン自動マウントなし・
+    // host 名前空間の共有なしで、PVC と QWEN_POD_UID を含むことも確認する。
+    // 再起動後（リポジトリ・プロビジョナーを作り直し）も reconcile で READY、confirm/release でき、追加作成は起きない。
     @Test
     void freshApiIdentityPersistsReloadsAndRestoresOnlyOriginalObjects() {
         RuntimeResourceHandle handle;
@@ -144,6 +169,9 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】最初のバインディングを RELEASED にし、所有者行の CSI リビジョンを 2 に進めた後、同じストレージを使う
+    // 後続の常駐ワークスペース（later-workspace）が予約を取り直すケース。予約リビジョンは 3 になり、
+    // attestation や読み取り専用の reconcile を経ても予約が失われない（リビジョン 3 のまま）ことを検証する。
     @Test
     void laterResidentReservationSurvivesAttestationAndReadonlyReconciliation() {
         bindings.compareAndSet(original, original.withState(RuntimeBindingRecord.State.RELEASED, null, Instant.now()));
@@ -171,6 +199,9 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】作成前から Secret/Pod が存在する場合は採用せず拒否（作成 0 回）。
+    // 作成要求の応答が失われた（結果不明の）場合は拒否し、再試行しても追加で作成しない。予約は RESERVED のまま残す。
+    // 「既にある何か」を自分が作ったものと誤認したり、結果不明のまま二重作成したりするのを防ぐ。
     @Test
     void existingOrAmbiguousCreateNeverAdoptsOrCreatesAnotherPod() {
         for (String resource : List.of("secrets", "pods")) {
@@ -196,6 +227,10 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】ハンドル作成後に次のいずれかが変わると reconcile は CONFLICT を返すことを検証する（各ケースで setUp() からやり直す）:
+    // Pod/Secret/Node の UID（作り直された）、コンテナ ID・イメージ ID・再起動回数、hostNetwork 追加、
+    // SA トークン設定の欠落、ノード名・Pod IP の変化、Secret の boot.json 改ざん、エフェメラルコンテナ（デバッグ用）の追加、
+    // 保護ポリシーの世代変化。restartCount が 0 のままでもコンテナ ID が変われば別物と判断する点がポイント。
     @Test
     void refusesReplacementAndContainerChangesEvenWhenRestartCountRemainsZero() {
         List<Consumer<Api>> changes = List.of(
@@ -226,6 +261,9 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】予約ストレージ（DB）の一時障害中、reconcile は UNKNOWN を返しリースは使用不可になるが、
+    // Pod を作り直したりバインディングを書き換えたりはしない。DB が復旧すると READY に戻り、confirm できることを検証する。
+    // Mockito の spy で inspect() だけ例外を投げさせ、doCallRealMethod() で元の挙動に戻している。
     @Test
     void storageObservationOutagesStayUnknownAndRecoverWithoutReplacingThePod() {
         for (RuntimeException outage : List.of(
@@ -257,6 +295,9 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】他者起因の失敗（別バインディングのシードでの provision、偽造ハンドル、別ストレージの confirm）では
+    // 元の配置のリースは使用可能なまま。一方、元の Pod 自体が消えて confirm に失敗した場合は使用不可になる。
+    // 攻撃者や誤った要求が正規の Pod を無効化できないことの確認。
     @Test
     void foreignFailuresCannotRevokeTheOriginalPlacementButItsOwnFailureDoes() {
         try (var provider = provider()) {
@@ -285,6 +326,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】attestation 2 回の後の最終受け入れ確認（バインディングの再読込）で DB 障害が起きた場合、
+    // ensureResource は失敗し、今回新たに作った配置のリースだけを使用不可にすることを検証する。
     @Test
     void failedFinalAdmissionRevokesOnlyTheFreshPlacementItCreated() {
         bindings = spy(bindings);
@@ -304,6 +347,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】attestation の最中にコンテナ ID が変わった場合、ハンドルを返さず拒否する。
+    // また保護リソース検証（PVC UID 不一致）に失敗した場合は、何も作成せず拒否する。
     @Test
     void changesDuringAttestationAndFailedProtectionCannotReturnAHandle() {
         afterAttestation = () -> api.containerStatus().put("containerID", "containerd://" + "c".repeat(64));
@@ -321,6 +366,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】attestation の最中に退役（beginRetirement）が始まった場合、遅れて得たハンドルは返さず、
+    // バインディングは DRAINING・ハンドル未設定、予約も DRAINING のまま保持される（保持者を失わない）ことを検証する。
     @Test
     void retirementDuringAttestationKeepsTheHolderAndCannotReturnTheLateHandle() {
         afterAttestation = () -> storage.beginRetirement(registration, bindings, original,
@@ -336,6 +383,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】DB に保存していないハンドルを呼び出し側が渡しても、再起動後のプロビジョナーはそれを根拠に既存 Pod を採用しない
+    // （reconcile は CONFLICT、ensureResource は拒否）。身元の根拠は DB に永続化されたものだけ、という原則の確認。
     @Test
     void suppliedButUnpersistedHandleCannotAuthorizeReadonlyAdoption() {
         try (var provider = provider()) {
@@ -350,6 +399,9 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】作成直後の Pod が未 Ready で、3 回目の読み取りで Ready になる状況を作る。その間にバインディングの操作リースが
+    // 更新（renewOperation、版が上がる）されても、ensureResource は待機を続けて成功することを検証する。
+    // 版が上がったことを「他者に奪われた」と誤判定しないこと（自分の更新は許容する）の確認。
     @Test
     void pendingPodReadinessSurvivesRenewalBetweenAdmissionReads() {
         var pendingReads = new AtomicInteger();
@@ -384,6 +436,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】予約前（reserveResource 未実行）や、操作リースの期限切れ（operation_lease_until を 2000 年に設定）では
+    // 何も作成せずに拒否することを検証する。
     @Test
     void expiredClaimAndNoAdmissionCauseZeroCreates() {
         try (var provider = provider()) {
@@ -395,6 +449,9 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】作成された Pod が API サーバー側（Admission Webhook 等）で危険な形に変更されていた場合、attestation 前に拒否する:
+    // root 実行（runAsUser=0、runAsNonRoot=false）、hostUsers=false、hostAliases、sysctls、hostPID、
+    // SA トークン設定の欠落、ワークスペース PVC の readOnly 化。いずれも attestCsi は呼ばれない（0 回）。
     @Test
     void newPodRejectsUnsafeDefaultsWhileAcceptingOmittedCoreFalseBooleans() {
         for (var change : List.<Consumer<Map<String, Object>>>of(
@@ -427,6 +484,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】Kubernetes API サーバーが自動で補う既定値（hostNetwork=false、dnsPolicy、schedulerName、
+    // terminationGracePeriodSeconds、terminationMessagePath 等）が付いていても、安全な値なので受理されることを検証する。
     @Test
     void optionalApiDefaultsDoNotBecomeRequiredPodFields() {
         api.changeCreatedPod = pod -> {
@@ -444,6 +503,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】Admission で付与された正当な dnsConfig は身元の一部として固定（pin）され、再起動後も同じハンドルが得られ READY。
+    // ただしネームサーバーが 1 つでも変わると CONFLICT になる（DNS 乗っ取りによる通信先すり替えを検出）。
     @Test
     void admittedDnsConfigurationIsPinnedAcrossProvisionAndRestart() {
         var dns = Map.of("nameservers", List.of("169.254.20.10", "192.168.0.10"),
@@ -477,6 +538,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】不正な dnsConfig（オブジェクトでない、未知キー、型違い、ネームサーバー 4 件以上、改行を含む検索ドメイン
+    // ＝resolv.conf への注入、名前のないオプション、値が数値等）は attestation 前に拒否する。
     @Test
     void malformedAdmissionDnsCannotReachAttestation() {
         for (Object dns : List.of("not-an-object", Map.of("unknown", true), Map.of("nameservers", "192.0.2.1"),
@@ -495,6 +558,9 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】@CsvSource の各行を (pullSecrets, priorityClass) の組として 3 通り実行するパラメータ化テスト。
+    // Kubernetes 組み込みの Admission が付ける imagePullSecrets（ServiceAccount 由来）や priorityClassName は
+    // 受理され、身元に含めたうえで再起動後も同じハンドル・READY になることを検証する。
     @ParameterizedTest
     @CsvSource({"true,false", "false,true", "true,true"})
     void acceptsBuiltinServiceAccountAndPriorityAdmissionFields(boolean pullSecrets, boolean priorityClass) {
@@ -528,6 +594,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】Secret 作成の応答が期限（300ms）内に返らない場合、ensureResource は失敗し、
+    // 期限後に応答が届いても Pod は作成されない（作成は Secret の 1 回だけ）ことを検証する。
     @Test
     void timedOutSecretReplyCannotStartPodAfterTheDeadline() {
         api.secretReply = new CompletableFuture<>();
@@ -540,6 +608,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】ワーカー成果物（不変 ConfigMap、名前・UID・SHA-256 を WorkerArtifact で指定）を Pod にマウントし
+    // （/var/run/qwen-worker-parts）、後で ConfigMap の中身が書き換えられたら reconcile が CONFLICT になることを検証する。
     @Test
     void immutableArtifactBytesAndUidArePinnedAndRevalidated() throws Exception {
         byte[] chunk = "compressed-test-input".getBytes(StandardCharsets.UTF_8);
@@ -560,6 +630,8 @@ class WorkspaceCsiRuntimeIdentityTest {
         }
     }
 
+    // 【補足】公開 API の WorkspaceCsiRuntimeIdentity.verify() は、ハンドル未設定、版の違う／旧形式のハンドル、
+    // シードに結び付いた値（bootDigest）を書き換えたハンドルをすべて拒否することを検証する。
     @Test
     void publicIdentityReaderRejectsNullLegacyAndChangedSeedBoundPins() {
         assertThatThrownBy(() -> WorkspaceCsiRuntimeIdentity.verify(original)).isInstanceOf(RuntimeBrokerException.class);
@@ -585,11 +657,20 @@ class WorkspaceCsiRuntimeIdentityTest {
         return provider(Duration.ofSeconds(5), List.of());
     }
 
+    // 【補足】テスト対象のプロビジョナーを組み立てる。保護ガードと Kubernetes クライアントには同じ偽 Api を渡す。
+    // provider() を複数回呼ぶことで「Broker の再起動」を模擬する（メモリ上の状態は引き継がれない）。
     private WorkspaceCsiRuntimeProvisioner provider(Duration timeout, List<com.alibaba.qwen.code.managedagent.contracts.runtime.WorkerArtifact> artifacts) {
         return new WorkspaceCsiRuntimeProvisioner(storage, bindings, registration, api,
                 new WorkspaceCsiResourceGuard(api, "cluster", registration, protection), IMAGE, COMMAND, timeout, artifacts, transport);
     }
 
+    // 【補足】偽の Kubernetes API。
+    // - コンストラクタ: PVC/PV/Namespace/保護ポリシー/Binding/Node の正常な一式を objects に入れる。
+    // - create(): 呼び出し回数を数え、UID を付与。Pod なら nodeName と Running・Ready のステータスを付け、
+    //   changeCreatedPod フックで「API サーバー側での改変」を再現できる。
+    //   loseReply に指定したリソースは保存したうえで失敗応答を返す（作成されたか不明な状況）。
+    //   secretReply が設定されていれば Secret 作成の応答をその Future に委ねる（遅延の再現）。
+    // - get(): Pod の読み取りごとに observePod フックを実行する（Ready への遷移などを再現）。
     private final class Api implements KubernetesRuntimeClient {
         private final Map<String, Map<String, Object>> objects = new LinkedHashMap<>();
         private int creates;
@@ -680,6 +761,7 @@ class WorkspaceCsiRuntimeIdentityTest {
         return result.toCompletableFuture().join();
     }
 
+    // 【補足】非同期処理が RuntimeBrokerException を原因として失敗することを確認するヘルパー。
     private static void refused(CompletionStage<?> result) {
         assertThatThrownBy(() -> join(result)).hasCauseInstanceOf(RuntimeBrokerException.class);
     }

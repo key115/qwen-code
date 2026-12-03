@@ -11,12 +11,22 @@ import type { BridgeState } from '../types.js';
 import { handler, resolveSessionId } from '../helpers.js';
 import { PERMISSION_MODES } from '../../../types/permission-mode.js';
 
+// 【補足】このファイルの役割: ワークスペースを変更する MCP ツール群を定義する
+// （file_write / file_edit / 承認モード変更 / ツール有効化切替 / QWEN.md 初期化 / MCP 再起動 /
+// メモリ読み書き / エージェント定義の CRUD）。tools/index.ts の allTools() から呼ばれる。
+// セキュリティ上の要点: MCP クライアント（外部の LLM）から危険な操作をされないよう、
+// state.allowGlobalScope（環境変数 QWEN_BRIDGE_ALLOW_GLOBAL_SCOPE=true で有効）が false の間は
+// グローバルスコープへの書き込み・危険な承認モード・設定の永続化などを formatToolError で拒否する。
+//
+// 以下の定数: 'plan' と 'default' だけを安全な承認モードとし、それ以外（自動承認系など）は
+// GLOBAL_SCOPE_APPROVAL_MODES として許可制にする。PERMISSION_MODE_LIST はツール説明文に埋め込む一覧。
 const SAFE_LOCAL_APPROVAL_MODES = new Set(['plan', 'default']);
 const GLOBAL_SCOPE_APPROVAL_MODES = PERMISSION_MODES.filter(
   (mode) => !SAFE_LOCAL_APPROVAL_MODES.has(mode),
 );
 const PERMISSION_MODE_LIST = PERMISSION_MODES.join(', ');
 
+// 【補足】tool() の戻り値はスキーマ型がツールごとに違うため any[] で返す（下の eslint 特殊コメントで警告を抑止）。
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export function workspaceWriteTools(state: BridgeState): any[] {
   return [
@@ -37,9 +47,16 @@ export function workspaceWriteTools(state: BridgeState): any[] {
           ),
       },
       handler(async (args) => {
+        // 【補足】ハッシュ検証付きの書き込み: replace では「読んだ時点のファイルの SHA-256」を expected_hash で
+        // 渡させ、daemon 側で現在の内容と一致するときだけ上書きする（楽観的ロック / optimistic locking）。
+        // 他者が途中で書き換えていた場合の上書き事故を防ぐ。
         if (args.mode === 'replace' && !args.expected_hash) {
           return formatToolError('expected_hash is required for replace mode.');
         }
+        // 【補足】create / replace でリクエストの形を作り分ける。`as const` はリテラル型（'create' 等）として
+        // 扱わせる指定で、DaemonClient 側のユニオン型に合わせるために必要。
+        // `` `sha256:${string}` `` はテンプレートリテラル型で「sha256: で始まる文字列」を表す。
+        // `...(条件 ? {...} : {})` は条件付きでプロパティを足すスプレッド構文。
         const req =
           args.mode === 'create'
             ? {
@@ -101,6 +118,7 @@ export function workspaceWriteTools(state: BridgeState): any[] {
       },
       handler(async (args) => {
         // Block dangerous modes and persistent changes without explicit opt-in
+        // 明示的なオプトイン（opt-in）がない限り、危険なモードと永続的な変更をブロックする
         if (!state.allowGlobalScope) {
           if (GLOBAL_SCOPE_APPROVAL_MODES.includes(args.mode)) {
             return formatToolError(
@@ -262,6 +280,8 @@ export function workspaceWriteTools(state: BridgeState): any[] {
   ];
 }
 
+// 【補足】validateGlobalScope: scope が 'global' でグローバル書き込みが禁止されていればエラー結果を、
+// 問題なければ null を返す。handleAgentsManage() の create / update / delete から呼ばれる。
 /* eslint-disable @typescript-eslint/no-explicit-any */
 function validateGlobalScope(
   state: BridgeState,
@@ -275,6 +295,8 @@ function validateGlobalScope(
   return null;
 }
 
+// 【補足】workspace_agents_manage ツールの本体。action ごとに専用関数へ振り分ける。
+// args は Zod で検証済みだが、各関数に渡しやすいよう any で受けている。
 async function handleAgentsManage(state: BridgeState, args: any): Promise<any> {
   switch (args.action) {
     case 'list':
@@ -339,6 +361,8 @@ async function handleAgentCreate(state: BridgeState, args: any): Promise<any> {
   );
 }
 
+// 【補足】update は「変更するフィールドが 1 つ以上ある」ことを要求する。
+// 何も変えない更新を daemon に送らないための事前チェック。
 async function handleAgentUpdate(state: BridgeState, args: any): Promise<any> {
   if (!args.agent_type) {
     return formatToolError('agent_type is required for update action.');

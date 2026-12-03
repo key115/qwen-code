@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
 
+// 【補足】このファイルの役割: useSessionArtifactsChange.ts（セッションの成果物（artifact）一覧の変化を、
+// Web Shell を埋め込むホストアプリのコールバック onChange へ通知するフック）のテスト。
+// 通知の reason（初回の 'restore' / 以後の 'change'）、連番 sequence、内容が実質同じなら通知しないこと、
+// 再接続（ready が false→true）をまたいでも基準（baseline）を保つこと、ready になるまで待つこと、
+// ホスト側コールバックの例外を隔離することを検証する。
+// daemon の変更通知 artifactsVersion は sdkMock.artifactsVersion を書き換えて再描画することで模擬する。
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,6 +25,8 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   }),
 }));
 
+// 【補足】フックに渡す引数と同じ形。ready=接続済みで追いつき中でない、hydrated=一覧を正式取得済み、
+// artifactsByTurn=ターン ID ごとの成果物（どのターンで作られたかの対応付け。「投影（projection）」とも呼ぶ）。
 interface HostProps {
   sessionId?: string;
   ready: boolean;
@@ -31,6 +39,8 @@ interface HostProps {
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 
+// 【補足】テスト用の成果物を作るヘルパー。`Partial<T>` は T の全プロパティを省略可能にした型で、
+// 必要な項目だけ overrides で上書きできる（Java のビルダーの代わり）。
 function artifact(
   id: string,
   overrides: Partial<DaemonSessionArtifact> = {},
@@ -56,6 +66,8 @@ function Host(props: HostProps) {
   return null;
 }
 
+// 【補足】初回だけ React ルートを作り、以後は同じルートへ再描画する。これでフック内の useRef の状態
+// （前回通知したシグネチャや連番）がテスト中ずっと引き継がれる。
 async function render(props: HostProps) {
   if (!root) {
     container = document.createElement('div');
@@ -67,6 +79,7 @@ async function render(props: HostProps) {
   });
 }
 
+// 【補足】既定値（session-a、ready/hydrated=true、空の一覧）に overrides を重ねた props を作る。
 function props(
   onChange: (change: WebShellSessionArtifactsChange) => void,
   overrides: Partial<HostProps> = {},
@@ -97,6 +110,8 @@ afterEach(async () => {
 });
 
 describe('useSessionArtifactsChange', () => {
+  // 【補足】セッションを開いて最初に揃った一覧は、空でも既存の成果物があっても reason='restore'、sequence=1 で通知する。
+  // セッション ID が変わる（session-a→b）と内部状態がリセットされ、連番も 1 からやり直すこと。
   it('delivers empty and historical initial snapshots as restore', async () => {
     const onChange = vi.fn();
     await render(props(onChange));
@@ -125,6 +140,9 @@ describe('useSessionArtifactsChange', () => {
     });
   });
 
+  // 【補足】ツールが作った新しい成果物は、ターンとの対応付け（artifactsByTurn）が届く前でも先に 'change' で通知する。
+  // その後に無関係な成果物の追加、さらにターン対応付けの到着も、それぞれ別の 'change'（sequence 3, 4）として通知する。
+  // ホストが対応付けを待たずに新しい成果物を表示できるようにするため。
   it('delivers a new tool Artifact before its turn projection appears', async () => {
     const onChange = vi.fn();
     await render(props(onChange));
@@ -173,6 +191,10 @@ describe('useSessionArtifactsChange', () => {
     });
   });
 
+  // 【補足】(1) タイトル・metadata・更新日時の変更や連続した追加は、毎回「一覧全体」を含む 'change' として通知する。
+  // (2) metadata のキー順だけが違う（{z,b,a} と {a,b,z}）場合は、正規化後のシグネチャが同じなので通知しない
+  //     （呼び出し回数が 4 のまま）。
+  // (3) ターン対応付けだけが変わった場合も通知する（sequence 5）。
   it('reports complete snapshots for metadata, projection, and consecutive changes', async () => {
     const onChange = vi.fn();
     await render(props(onChange));
@@ -237,6 +259,10 @@ describe('useSessionArtifactsChange', () => {
     );
   });
 
+  // 【補足】再接続（ready=false→true）や artifactsVersion の増加があっても、一覧の内容が同じなら再通知しないこと
+  // （初回の 1 回のみ）。再接続中に取りこぼした成果物（missed）が加わった、あるいは新たに late が加わったときだけ
+  // 'change' を通知し、その後ターン対応付けが届いたらそれも通知すること。
+  // 基準（最後に通知した内容）を再接続でリセットすると、同じ一覧が何度も 'restore' として届いてしまうため。
   it('preserves the baseline through reconnect and reconciles only real changes', async () => {
     const onChange = vi.fn();
     const first = artifact('first');
@@ -297,6 +323,7 @@ describe('useSessionArtifactsChange', () => {
     );
   });
 
+  // 【補足】内容が変わらない再接続を 2 回繰り返した後でも、ターン対応付けの無い新しい成果物が来れば通知されること。
   it('delivers unprojected Artifacts after a reconnect without snapshot changes', async () => {
     const onChange = vi.fn();
     const first = artifact('first');
@@ -338,6 +365,7 @@ describe('useSessionArtifactsChange', () => {
     );
   });
 
+  // 【補足】初回 'restore' にターン対応付けの無い成果物が含まれていても、以後の追加は通常どおり通知されること。
   it('keeps delivering after an unprojected Artifact enters the baseline', async () => {
     const onChange = vi.fn();
     const historical = artifact('historical', { toolCallId: 'tool-old' });
@@ -355,6 +383,7 @@ describe('useSessionArtifactsChange', () => {
     );
   });
 
+  // 【補足】ready=false で始まり、ready=true になった時点で初回通知（1 回）。その後の新しい成果物も通知されること。
   it('delivers unprojected Artifacts after the initial ready transition', async () => {
     const onChange = vi.fn();
     const historical = artifact('historical', { toolCallId: 'tool-old' });
@@ -380,6 +409,8 @@ describe('useSessionArtifactsChange', () => {
     );
   });
 
+  // 【補足】ready=false の間に一覧が変わっても通知せず（保留）、ready=true になってから 'change' を通知すること。
+  // 再接続途中の不完全な一覧をホストへ渡さないため。
   it('waits until ready before delivering a changed snapshot', async () => {
     const onChange = vi.fn();
     await render(props(onChange));
@@ -403,6 +434,9 @@ describe('useSessionArtifactsChange', () => {
     );
   });
 
+  // 【補足】ホストのコールバックが例外を投げても、フックは console.error に記録するだけで止まらず、
+  // 次の変化では sequence=2 として通知を続けること。ホスト側のバグで Web Shell 本体を壊さないための仕様。
+  // console.error はスパイして出力を抑えつつ、1 回だけ呼ばれたことを確認する。
   it('isolates a throwing listener and advances to later snapshots', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const onChange = vi

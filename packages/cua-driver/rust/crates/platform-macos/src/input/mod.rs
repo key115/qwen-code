@@ -13,6 +13,18 @@
 //! 1. **AX アクション**（`element_index` を使う経路）。
 //! `AXUIElementPerformAction` による RPC だけで、非表示またはバックグラウンドの
 //! ウィンドウでも動作する。カーソルもフォーカスも移動させない。
+//! 2. **CGEvent / SkyLight**（`x, y` 座標を使う経路）。
+//! CGEvent を合成し、対象 PID 宛てに送る。Catalyst／Chromium 系アプリにも届き、
+//! 入力の検知に必要なアクティビティモニターへの通知（tickle）も発生させるため、
+//! 公開 API の `CGEventPostToPid` より SkyLight の非公開 API（SPI）`SLEventPostToPid` を優先する。
+
+// 【補足】このファイルの役割: input モジュール（入力合成）の入口。サブモジュールの宣言と、
+// 外部に公開する関数・型の再エクスポート（`pub use`、Java でいえばファサード的な公開窓口）を行う。
+// - app_focus / app_pointer: バックグラウンド入力前のフォーカス準備とネイティブクリック（crate 内限定）
+// - ax_actions: AX による要素操作、interactive: 低遅延の対話入力セッション
+// - keyboard / mouse / skylight: キー・マウスイベントの合成と、非公開 API を使った PID 宛て送信
+// ツール群（tools/*.rs）は主に crate::input::press_key などの再エクスポート経由で利用する。
+// `pub(crate)` は同じクレート（Java のモジュール／パッケージ境界に近い）内でのみ公開という意味。
 
 pub(crate) mod app_focus;
 pub(crate) mod app_pointer;
@@ -31,6 +43,7 @@ pub use interactive::{
 pub use keyboard::{hotkey, press_key, type_text};
 pub use mouse::click_at_xy;
 
+// 【補足】入力合成で共通に使う CGEventSource を作る。interactive.rs のワーカーなどから呼ばれる。
 pub(crate) fn new_event_source() -> Result<core_graphics::event_source::CGEventSource, ()> {
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     // HID state can deadlock inside SkyLight event construction for an isolated
@@ -50,6 +63,8 @@ mod tests {
         geometry::CGPoint,
     };
 
+    // 【補足】汎用・キー・マウスのいずれのイベントも、HID 状態ではなく CombinedSessionState の
+    // イベントソースで作られることを確認する（上記のデッドロック回避が守られているかの回帰テスト）。
     #[test]
     fn synthetic_events_use_the_combined_session_source() {
         let source = super::new_event_source().unwrap();

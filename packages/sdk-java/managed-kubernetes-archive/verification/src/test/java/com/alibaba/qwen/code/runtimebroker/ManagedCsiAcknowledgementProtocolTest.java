@@ -16,7 +16,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: ManagedCsiProtocol の「ワーカー確認応答（acknowledgement、ACK）」部分の単体テスト。
+// ACK は、CSI ワーカーが「このセッション/プロンプト/世代の履歴を受け取って保存した」と Broker に返す
+// 受領証のようなもの（パスは /internal/managed-runtime/csi/v1/acknowledge）。
+// 受領証を偽造・取り違えされると別セッションのデータを確定扱いしてしまうため、Broker 側では
+//   - JSON の厳格パース（重複キー・後続トークン・不正 UTF-8・16 KiB 超過を拒否）
+//   - 全フィールドの完全一致チェック（1 つでも欠落・変更があれば拒否）
+//   - 数値や文字列の正規形チェック（JavaScript の数値丸めや Unicode 正規化の差を許さない）
+// を行う。このテストはそれらの境界を網羅的に確かめる。
+// 【補足】期待値は TypeScript 側と共有の packages/cli/src/serve/contracts/managed-csi-worker-ack-v1.fixtures.json。
+// 【補足】fixtures()/map()/with()/scope()/lease()/session() は public static で、他のテスト
+// （CsiNative*ProofTest など）からも再利用されるヘルパー。
+// 【補足】このディレクトリはビルド/CI 対象外の保管用ソース（README.md 参照）。
 public class ManagedCsiAcknowledgementProtocolTest {
+    // 【補足】共有フィクスチャ JSON を、本番と同じ厳格パーサー（parseAcknowledgement）で読み込む。
     public static Map<String, Object> fixtures() throws Exception {
         return ManagedCsiProtocol.parseAcknowledgement(Files.readAllBytes(
                 VerificationFixtures.moduleRoot().resolve("../cli/src/serve/contracts/managed-csi-worker-ack-v1.fixtures.json")));
@@ -27,12 +40,16 @@ public class ManagedCsiAcknowledgementProtocolTest {
         return (Map<String, Object>) value;
     }
 
+    // 【補足】元の Map を変更せず、1 フィールドだけ差し替えたコピーを返す（改ざんパターンを作るためのヘルパー）。
+    // value に null を渡すと「そのフィールドを壊した」状態を表す。
     public static Map<String, Object> with(Map<String, Object> original, String field, Object value) {
         var changed = new LinkedHashMap<>(original);
         changed.put(field, value);
         return changed;
     }
 
+    // 【補足】以下 3 つは、フィクスチャの boot/response から本番と同じドメインオブジェクト
+    // （RuntimeScope: ワークスペースの範囲、RuntimeLease: Runtime の接続先とトークン、RuntimeSession: セッション ID）を組み立てる。
     public static RuntimeScope scope(Map<String, Object> boot) {
         var context = map(boot.get("context"));
         return new RuntimeScope((String) context.get("tenantId"), (String) context.get("workspaceId"),
@@ -52,6 +69,9 @@ public class ManagedCsiAcknowledgementProtocolTest {
                 (String) map(response.get("reference")).get("sessionId"), "continuation", scope(map(fixture.get("boot"))));
     }
 
+    // 【補足】正常系: 共有フィクスチャがそのまま検証を通ること、定数（パス・ACK のプロトコル名）が TS 側と一致すること、
+    // JSON のキー順序を逆にしても同じ結果になる（順序に依存しない）ことを確認する。
+    // 最後の println は、どの Jackson（JSON ライブラリ）のバージョン/JAR で動いたかをログに残すための診断出力。
     @Test
     void consumesTheSharedClosedFixtureAndKeepsDistinctSessionPromptAndGenerationPins() throws Exception {
         var fixture = fixtures();
@@ -73,6 +93,9 @@ public class ManagedCsiAcknowledgementProtocolTest {
                 + ObjectMapper.class.getProtectionDomain().getCodeSource().getLocation());
     }
 
+    // 【補足】異常系の総当たり: 応答のトップレベル、captureIdentity、各グループ（reference など）の
+    // どのフィールドを 1 つ壊しても IllegalArgumentException になることを確認する（第 3 引数はどのフィールドで
+    // 失敗したかを示すメッセージ）。未知のフィールド（acknowledged）を足した場合も拒否される。
     @Test
     void refusesEveryChangedResponseFieldAndEveryCaptureField() throws Exception {
         var fixture = fixtures();
@@ -100,6 +123,12 @@ public class ManagedCsiAcknowledgementProtocolTest {
                 with(response, "acknowledged", true), request, boot, pod, capture));
     }
 
+    // 【補足】値の境界チェック:
+    //   - historyRevision: 1 以上の整数のみ。9_007_199_254_740_991 は JavaScript の Number.MAX_SAFE_INTEGER
+    //     （2^53 - 1）で、それを超えると TS 側で精度が落ちるため上限としている
+    //   - manifest.byteLength: 1〜65536 の整数のみ（文字列や小数は不可）
+    //   - callId: 空文字、正規化されていない Unicode（e + 結合アクセント）、NUL、孤立サロゲート、長すぎる文字列は不可
+    //   - retirementId の大文字 UUID、未知の deliveryStatus、digest の不一致、余計な state も拒否
     @Test
     void validatesReceiptNumericDigestUnicodeAndCanonicalIdentityBoundaries() throws Exception {
         var fixture = fixtures();
@@ -132,6 +161,9 @@ public class ManagedCsiAcknowledgementProtocolTest {
                 with(request, "state", "ACKNOWLEDGED"), boot, pod));
     }
 
+    // 【補足】厳格 JSON リーダーの検証: 重複キー（ネスト内も）、後続トークン（"{} {}"）、オブジェクト以外のトップレベル、
+    // 不正な UTF-8 バイト列、16 KiB 超の本文を拒否する。末尾の空白は許可し、ちょうど 16 KiB は通る。
+    // また、JSON のエスケープ表記（バックスラッシュ u d800）経由で孤立サロゲートを紛れ込ませても、パース後の検証で拒否されることを確認する。
     @Test
     void strictReaderRejectsDuplicateKeysMalformedUtf8TrailingTokensAndOversizeBodies() throws Exception {
         for (String json : new String[] {"{\"a\":null,\"a\":1}", "{\"a\":{\"b\":1,\"b\":2}}", "{} {}", "[]", "null"}) {
@@ -151,6 +183,9 @@ public class ManagedCsiAcknowledgementProtocolTest {
         assertTrue(new String(JsonCodec.encode(request), StandardCharsets.UTF_8).length() < 16 * 1024);
     }
 
+    // 【補足】通信上（wire）の数値表記の検証: 7.0 / 7e0 / 7E+0 のように値としては 7 でも書き方が違うもの、
+    // JavaScript では 7 に丸められてしまう 7.0000000000000001、0 / -0 / 負数はすべて拒否する。
+    // Java と JS で同じ値と解釈される「正規の正整数リテラル」だけを受け付けることで、両言語間の解釈差をなくす。
     @Test
     void numericWireTokensMustBeCanonicalPositiveIntegerLiteralsWithoutJsRounding() throws Exception {
         var fixture = fixtures();

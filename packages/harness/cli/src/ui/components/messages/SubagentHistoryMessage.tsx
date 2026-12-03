@@ -26,11 +26,18 @@ import {
 import { ToolGroupMessage } from './ToolGroupMessage.js';
 import { useConfig } from '../../contexts/ConfigContext.js';
 
+// 【補足】このファイルの役割: サブエージェント（subagent: メインのエージェントが作業を委任する子エージェント）の
+// 会話記録（trace）を、履歴項目 type:'subagent' として時系列で表示する。
+// 呼び出し元: HistoryItemDisplay.tsx。
+// 子エージェント内のユーザー発言（👤）、アシスタントの本文（🤖）、ツール呼び出しのまとまり（ToolGroupMessage で通常と同じ見た目）を並べる。
+
 interface SubagentHistoryMessageProps {
   item: HistoryItemSubagent;
   terminalWidth: number;
 }
 
+// 【補足】表示 1 行分のデータ。type:'text' はテキスト行、type:'tools' はツール呼び出しのまとまり（判別可能なユニオン型）。
+// key は React がリスト要素を識別するための一意キー（メッセージの uuid から作る）。
 type TraceRow =
   | { key: string; type: 'text'; text: string; color: 'primary' | 'accent' }
   | { key: string; type: 'tools'; tools: IndividualToolCallDisplay[] };
@@ -40,6 +47,8 @@ function renderMessageTrace(
   targetDir?: string,
 ): TraceRow[] {
   const rows: TraceRow[] = [];
+  // 【補足】ツールの結果は「後続の user メッセージ（tool_result）」として別に届くため、先に全メッセージから
+  // 呼び出し ID → 結果 の対応を集めておき、assistant メッセージのツール呼び出しと結びつけられるようにする。
   const toolResults = collectSubagentToolResults(messages);
 
   for (const message of messages) {
@@ -91,6 +100,7 @@ export const SubagentHistoryMessage: React.FC<SubagentHistoryMessageProps> = ({
   terminalWidth,
 }) => {
   const config = useConfig();
+  // 【補足】targetDir（作業ディレクトリ）はツール引数のファイルパスを相対表示にするために渡す【推測】。
   const traceRows = useMemo(
     () => renderMessageTrace(item.messages, config.getTargetDir()),
     [item.messages, config],

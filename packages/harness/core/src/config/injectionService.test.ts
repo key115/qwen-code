@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: config/injectionService.ts の InjectionService のテスト。
+// InjectionService は、エージェントの実行中にユーザーが追加で送った指示（user_steering、
+// いわゆる「モデルステアリング」）を溜めておき、エージェントループが次のモデル呼び出しで
+// 差し込めるようにする仕組み。config/config.ts のコンストラクタで
+// `new InjectionService(() => this.isModelSteeringEnabled())` として生成される。
+// コンストラクタ引数は「機能が有効か」を返す関数で、無効なら user_steering は捨てられる。
+
 import { describe, it, expect, vi } from 'vitest';
 import { InjectionService } from './injectionService.js';
 
@@ -16,6 +23,9 @@ describe('InjectionService', () => {
     expect(service.getLatestInjectionIndex()).toBe(-1);
   });
 
+  // 【補足】インデックスの仕組みを検証する。getLatestInjectionIndex() は最後の要素の位置（空なら -1）、
+  // getInjectionsAfter(i) は位置 i より後ろの要素を返す。呼び出し側は「前回どこまで読んだか」を
+  // 覚えておき、新しく追加された分だけを取り出せる。空白だけの指示は保存されない。
   it('stores trimmed injections and exposes them via indexing when enabled', () => {
     const service = new InjectionService(() => true);
 
@@ -33,6 +43,8 @@ describe('InjectionService', () => {
     expect(service.getInjectionsAfter(1)).toEqual([]);
   });
 
+  // 【補足】onInjection() で登録したリスナー（コールバック）が、追加時に (本文, 発生源) で呼ばれることを確認。
+  // 実行中のエージェントループを起こして指示を反映させるのに使われる【推測】。
   it('notifies listeners when an injection is added', () => {
     const service = new InjectionService(() => true);
     const listener = vi.fn();
@@ -54,6 +66,7 @@ describe('InjectionService', () => {
     expect(listener).not.toHaveBeenCalled();
   });
 
+  // 【補足】clear() で全削除し、インデックスも -1 に戻ることを確認（新しいセッション開始時などに使う【推測】）。
   it('should clear all injections', () => {
     const service = new InjectionService(() => true);
     service.addInjection('hint 1', 'user_steering');
@@ -76,6 +89,7 @@ describe('InjectionService', () => {
       expect(listener).toHaveBeenCalledWith('steering hint', 'user_steering');
     });
 
+    // 【補足】getInjections()/getInjectionsAfter() に発生源（source）を渡すと、その種類だけに絞り込めることを確認。
     it('filters injections by source when requested', () => {
       const service = new InjectionService(() => true);
       service.addInjection('hint', 'user_steering');

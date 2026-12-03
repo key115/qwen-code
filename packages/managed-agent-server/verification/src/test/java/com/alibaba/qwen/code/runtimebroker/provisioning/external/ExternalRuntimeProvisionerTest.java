@@ -39,7 +39,22 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: ExternalRuntimeProvisioner（runtime-external/.../ExternalRuntimeProvisioner.java）の
+// テスト。このクラスは、Session 専用の一時ワーカー（Runtime）を外部 HTTP プロバイダーに作らせ、
+// その識別・復旧・容量管理を Broker 側で担う（種別 external-scratch）。
+// 主な流れ: ensureResource()（論理ハンドルを作り配置枠を確保。プロバイダーはまだ呼ばない）
+//   → provision()（プロバイダーへ POST し、observe で RUNNING になるまでポーリング → RuntimeLease を返す）
+//   → reconcile()/confirm()（Broker 再起動後や確認時に、同じワーカーかを観測して判定）。
+// 外部プロバイダーは下部のフェイク実装 Provider（ExternalRuntimeClient を実装）で置き換え、呼び出し回数や
+// 返す状態・失敗を自由に操作できるようにしている。後半の broker* テストは RuntimeBrokerService と
+// H2 インメモリ DB（MySQL 互換モード）を組み合わせ、永続化を含めた結合的な振る舞いを検証する。
+// 非同期 API（CompletionStage）は join() ヘルパーで待ち、失敗は CompletionException.getCause() で取り出す。
 class ExternalRuntimeProvisionerTest {
+    // 【補足】1 つ目のプロビジョナーでハンドルとリースを作った後、新しいプロビジョナー（Broker 再起動を模擬）で
+    // reconcile すると、プロバイダーへ再度 provision せず（provisions=1 のまま）元のハンドル・エンドポイントを
+    // 復元できることを確認する。
+    // あわせて、ensureResource の段階ではプロバイダーを呼ばないこと、プロバイダーへ送る boot/scope の内容、
+    // ハンドルの JSON にトークンが含まれないこと、release() がワーカーを止めず lease が使える状態のままであることも確認する。
     @Test
     void restoresOriginalHandleWithoutProvisioningOrStoppingWorker() {
         var api = new Provider();
@@ -83,6 +98,10 @@ class ExternalRuntimeProvisionerTest {
         assertEquals(api.provisionRequest.get("handle"), api.observeRequest.get("handle"));
     }
 
+    // 【補足】プロバイダーが「別のハンドル」を返したり、ハンドルを返さなかったり（忘れた）した場合に、
+    // 409 runtime_broker_resource_conflict・再試行不可で拒否することを確認する（別人のワーカーを掴む事故の防止）。
+    // また、同じ seed・ハンドルでもスコープ（テナント）が異なる要求で reconcile すると、プロバイダーに
+    // 問い合わせる前（observations=0）に CONFLICT と判定することも確認する。
     @Test
     void refusesReplacementHandleAndScopeDrift() {
         var api = new Provider();
@@ -112,6 +131,9 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】プロバイダーへの問い合わせが一時障害（503）なら UNKNOWN（判断保留）とし、lease は使える・確認の再試行も可。
+    // 障害が直れば READY に戻る。一方、プロバイダーが GONE（ワーカー消滅）を返したら CONFLICT とし、
+    // lease を使用不可にする。どの場合も代わりのワーカーを勝手に作らない（provisions=1 のまま）。
     @Test
     void timeoutIsUnknownAndGoneCannotCreateAReplacement() {
         var api = new Provider();
@@ -137,6 +159,8 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】lease がまだ無い（provision 応答が届く前に Broker が落ちた等）状態で reconcile し、
+    // プロバイダーも UNKNOWN と答えた場合、観測は 1 回だけ行い、新たに provision（資源の割り当て）はしないことを確認する。
     @Test
     void missingOperationObservationDoesNotAllocate() {
         var api = new Provider();
@@ -153,10 +177,13 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】reattach をサポートする設定（匿名サブクラスで supportsReattach を true に上書き）でも、
+    // lease のエンドポイントが記録と食い違えば、プロバイダーへ reattach を送る前に CONFLICT とすることを確認する。
     @Test
     void disagreeingLeaseEndpointConflictsBeforeAnyProviderReattach() {
         var api = new Provider();
         var seed = RuntimeProvisionSeed.create("binding", 1);
+        // 【補足】new クラス名(...) { ... } は Java の匿名クラス。テスト用に protected メソッドだけ差し替えている。
         try (var provider = new ExternalRuntimeProvisioner(api, "provider-a", Duration.ofSeconds(1)) {
             @Override
             protected boolean supportsReattach(RuntimeProvisionRequest request) {
@@ -172,7 +199,9 @@ class ExternalRuntimeProvisionerTest {
             // 識別情報は同じでもエンドポイントが異なる。クライアントが無効としたばかりのエンドポイントで再
             // アタッチがプロバイダーを変更する前に、証拠の検査が拒否する必要がある。
             var forged = new RuntimeLease(lease.getRuntimeInstanceId(), URI.create("https://other.example/"),
+                    // 【補足】↑ 識別情報・トークン・epoch は本物と同じで、エンドポイントだけ別ホストにする。
                     lease.getToken(), lease.getLeaseId(), lease.getEpoch());
+            // 【補足】エンドポイントだけ差し替えた偽造 lease。プロバイダーは UNKNOWN を返す設定にしておく。
             api.state = "UNKNOWN";
             var observed = join(provider.reconcile(request, seed, handle, forged));
             assertEquals(RuntimeObservation.Outcome.CONFLICT, observed.getOutcome());
@@ -181,6 +210,10 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】以下 3 つは「Broker 停止（close）中の処理」のテスト。停止に伴う失敗を CONFLICT（恒久的な不整合）と
+    // 誤判定すると、まだ生きているワーカーとの結び付き（binding）が捨てられてしまう。そのため停止中は
+    // UNKNOWN または再試行可能な runtime_external_unavailable として扱うことを確認する。
+    // api.closing にプロビジョナーの close を仕込み、プロバイダー呼び出しの最中に停止が起きる状況を再現している。
     @Test
     void shutdownDuringReconcileAnswersUnknownInsteadOfConflict() {
         var api = new Provider();
@@ -207,6 +240,8 @@ class ExternalRuntimeProvisionerTest {
         assertTrue(failure.isRetryable());
     }
 
+    // 【補足】LOST 状態の binding を検証する validateTerminalOriginal() も、停止後に呼ばれたら
+    // 恒久的失敗ではなく再試行可能な失敗になることを確認する。
     @Test
     void shutdownMakesTerminalOriginalValidationRetryableInsteadOfPermanent() {
         var api = new Provider();
@@ -223,6 +258,8 @@ class ExternalRuntimeProvisionerTest {
         assertTrue(failure.isRetryable());
     }
 
+    // 【補足】provision が恒久的失敗（404・再試行不可）になると、その seed の配置枠（placement）が解放されることを確認する。
+    // 2 回目の provision は配置が無いため、プロバイダーを呼ばずに失敗する（provisions=1 のまま）。
     @Test
     void permanentProvisionFailureFreesThePlacement() {
         var api = new Provider();
@@ -238,6 +275,8 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】ポーリング（observe）中のプロバイダー失敗が、別のエラーに置き換えられず、元のステータス・コード・
+    // 再試行可否のまま呼び出し側に伝わることを確認する。
     @Test
     void providerFailureSurfacesWithItsOwnCodeStatusAndRetryableFlag() {
         var api = new Provider();
@@ -255,6 +294,9 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】reserveResource()（ハンドル作成前の受付）だけ行って放棄された要求が、上限 MAX_PLACEMENTS（1024）+1 件
+    // あっても、配置容量を消費せず、後続の ensureResource が成功することを確認する。
+    // 放棄された受付が枠を占有し続けると、新しい Session が永久に起動できなくなるため。
     @Test
     void abandonedPreCreateAdmissionsDoNotConsumePlacementCapacity() {
         var api = new Provider();
@@ -279,6 +321,10 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】配置容量の上限テスト。
+    // 1. MAX_PLACEMENTS 件まで ensureResource で枠を埋める
+    // 2. 受付済みの seed は上限に関係なく再受付できる（Broker 再起動後の復旧を妨げないため）
+    // 3. 新しい seed は reserveResource・ensureResource とも 503 runtime_external_capacity（再試行可能）で拒否
     @Test
     void placementCapacityRejectsFreshSeedsButReadmitsAdmittedOnes() {
         var api = new Provider();
@@ -309,6 +355,7 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】プロバイダーが 2 回 STARTING を返した後 RUNNING になるとき、provision が 3 回観測して成功することを確認する。
     @Test
     void startingPollsUntilRunning() {
         var api = new Provider();
@@ -323,6 +370,8 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】ずっと STARTING のままなら、起動タイムアウト（provisioner() で 1 秒）経過後に
+    // 再試行可能な runtime_external_unavailable で失敗し、その間に複数回ポーリングしていることを確認する。
     @Test
     void alwaysStartingExhaustsTheStartupTimeoutRetryably() {
         var api = new Provider();
@@ -339,6 +388,11 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】RuntimeBrokerService を通した結合テスト。provision の応答が失われた（503 timeout）場合:
+    // 1. binding は PROVISIONING のまま DB に残り、論理ハンドルは応答待ちの前に永続化済み
+    // 2. 再度 warm すると、同じ binding・世代・seed・ハンドルで、まったく同じ POST 本文を再送する（冪等な再試行）
+    // 3. 結果として READY になる
+    // 応答喪失で新しいハンドルを作ると、プロバイダー側にワーカーが二重に作られる恐れがあるため、この順序が重要。
     @Test
     void brokerPersistsLogicalHandleBeforeLostProvisionReplyAndRetriesSameOperation() throws Exception {
         var api = new Provider();
@@ -376,6 +430,9 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】READY 済み binding の確認（2 回目の warm）中に Broker が停止しても、binding を LOST にせず READY のまま残し、
+    // 再試行可能なエラーを返すことを確認する。停止後のプロビジョナーでは isUsable=false だが、
+    // canRetryFailedConfirm=true（停止中なので再試行で判断すべき）となる。
     @Test
     void brokerShutdownDuringConfirmationDoesNotInvalidateTheReadyBinding() throws Exception {
         var api = new Provider();
@@ -399,6 +456,10 @@ class ExternalRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】確認結果が不確か（503・UNKNOWN・STARTING）な間は、binding を READY のまま保ち、元の lease で
+    // 再試行し続けることを確認する。偽造したエンドポイントの lease は使えない。
+    // 最後にプロバイダーが別のエンドポイント（replacement.example）を報告したら、ワーカーが入れ替わったとみなして
+    // binding を LOST にし、lease を使用不可にする。どの段階でも新規 provision は 1 回だけ。
     @Test
     void brokerRetriesUncertainConfirmationOnOriginalLeaseAndRejectsEndpointDrift() throws Exception {
         var api = new Provider();
@@ -415,7 +476,9 @@ class ExternalRuntimeProvisionerTest {
             assertTrue(provider.isUsable(lease));
             assertTrue(provider.canRetryFailedConfirm(lease));
             var forged = new RuntimeLease(lease.getRuntimeInstanceId(), URI.create("https://other.example/"),
+                    // 【補足】↑ 識別情報・トークン・epoch は本物と同じで、エンドポイントだけ別ホストにする。
                     lease.getToken(), lease.getLeaseId(), lease.getEpoch());
+            // 【補足】エンドポイントだけ異なる偽造 lease は、使用も確認の再試行も認めない。
             assertFalse(provider.isUsable(forged));
             assertFalse(provider.canRetryFailedConfirm(forged));
             api.failure = null;
@@ -433,6 +496,7 @@ class ExternalRuntimeProvisionerTest {
                 assertSameLease(lease, join(broker.warm("harness")).getLease());
             }
             api.endpoint = "https://replacement.example/";
+            // 【補足】プロバイダーが別エンドポイントを報告 → ワーカー入れ替わりとして LOST にする。
             assertThrows(CompletionException.class, () -> join(broker.warm("harness")));
             assertEquals(RuntimeBindingRecord.State.LOST, bindings.findById(ready.getBindingId()).getState());
             assertFalse(provider.isUsable(lease));
@@ -451,6 +515,8 @@ class ExternalRuntimeProvisionerTest {
         assertEquals(expected.getEndpoint(), actual.getEndpoint());
     }
 
+    // 【補足】テスト用の RuntimeBrokerService を組み立てる。スコープ解決関数は常に request(provider) のスコープを返し、
+    // binding/session/tool 実行の各リポジトリは同じ H2 DataSource を共有する。
     private static RuntimeBrokerService broker(ExternalRuntimeProvisioner provider,
             JdbcRuntimeBindingRepository bindings, DataSource source) {
         return new RuntimeBrokerService(ignored -> CompletableFuture.completedFuture(request(provider).getScope()),
@@ -458,6 +524,8 @@ class ExternalRuntimeProvisionerTest {
                 new JdbcToolExecutionRepository(source), "broker", Duration.ofMinutes(1), Duration.ofMinutes(1));
     }
 
+    // 【補足】テストごとに独立した H2 インメモリ DB（MySQL 互換モード）を作り、ManagedSchema でテーブルを初期化する。
+    // DB 名に UUID を含めてテスト間でデータが混ざらないようにし、DB_CLOSE_DELAY=-1 で接続を閉じても DB を保持する。
     private static JdbcDataSource source() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:external-" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE");
@@ -465,6 +533,10 @@ class ExternalRuntimeProvisionerTest {
         return source;
     }
 
+    // 【補足】フェイクのワーカー（Runtime）。Broker は lease を使う前にアテステーション（attest: 本物のワーカーか、
+    // 期待した起動情報で動いているかの確認）を行うため、その応答だけを返す HTTP サーバーを立てる。
+    // 応答はプロバイダーに渡された boot 文書から type/version/token を除き protocolVersion=2 を付けたもの。
+    // 起動後に api.endpoint をこのサーバーの URL にして、プロバイダーがここを報告するようにする。
     private static HttpServer worker(Provider api) throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/internal/managed-runtime/v2/attest", exchange -> {
@@ -485,9 +557,11 @@ class ExternalRuntimeProvisionerTest {
         });
         server.start();
         api.endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+        // 【補足】以降、フェイクのプロバイダーはこのワーカーの URL をエンドポイントとして報告する。
         return server;
     }
 
+    // 【補足】プロバイダー ID "provider-a"、起動タイムアウト 1 秒のプロビジョナーを作る。
     private static ExternalRuntimeProvisioner provisioner(Provider api) {
         return new ExternalRuntimeProvisioner(api, "provider-a", Duration.ofSeconds(1));
     }
@@ -497,10 +571,18 @@ class ExternalRuntimeProvisionerTest {
                 "sha256:" + "a".repeat(64), "session"), "harness");
     }
 
+    // 【補足】非同期結果を同期的に待つヘルパー（<T> はジェネリクスの型パラメータ）。失敗時は CompletionException を投げる。
     private static <T> T join(CompletionStage<T> stage) {
         return stage.toCompletableFuture().join();
     }
 
+    // 【補足】外部プロバイダーのフェイク実装。フィールドを書き換えることでテストごとに振る舞いを変えられる:
+    // - handle: null なら要求のハンドルをそのまま返す（正常）。値を入れると別ハンドルを返す（異常）
+    // - failure / provisionFailure: observe / provision を失敗させる例外
+    // - closing: observe 中に実行する処理（停止の割り込みを再現）
+    // - endpoint / state / startingLeft: 観測結果として返すエンドポイント・状態・STARTING を返す残り回数
+    // - provisions / observations / reattaches: 各 API の呼び出し回数（「余計な呼び出しをしていないか」の検証用）
+    // provisionRequest 等は非同期スレッドから書き込まれるため volatile で可視性を保証している。
     private static final class Provider implements ExternalRuntimeClient {
         private Map<String, Object> handle;
         private volatile Map<String, Object> provisionRequest;
@@ -509,6 +591,7 @@ class ExternalRuntimeProvisionerTest {
         private RuntimeBrokerException provisionFailure;
         private Runnable closing;
         private String endpoint = "https://worker.example/";
+        // 【補足】既定では RUNNING（起動済み）を返す。
         private String state = "RUNNING";
         private int startingLeft;
         private int provisions;

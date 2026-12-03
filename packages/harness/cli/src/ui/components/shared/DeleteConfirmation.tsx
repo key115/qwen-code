@@ -10,6 +10,11 @@ import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
 import { RadioButtonSelect } from './RadioButtonSelect.js';
 
+// 【補足】このファイルの役割: エージェント / フック / スキルの詳細画面
+// （../AgentDetailEditor.tsx, ../HookDetailView.tsx, ../SkillDetailView.tsx）で、
+// 削除操作の前に表示する共通の Yes/No 確認 UI。実際の削除処理は呼び出し元の onConfirm が行う。
+// 誤操作防止のため、初期選択は先頭の「No, keep it」（削除しない）になっている。
+
 export interface DeleteConfirmationProps {
   /** e.g. 'agent "my-agent"' or 'hook "on-save"' */
   // 対象の種類と名前の例。

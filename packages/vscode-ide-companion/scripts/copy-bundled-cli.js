@@ -9,7 +9,18 @@
  *
  * Assumes repoRoot/dist already exists (e.g. produced by `npm run bundle` and
  * optionally `npm run prepare:package`).
+ *
+ * 日本語
+ * ビルド済みのリポジトリルート dist/ フォルダを、拡張機能の dist/qwen-cli/ にコピーする。
+ *
+ * repoRoot/dist が既に存在することを前提とする（例: `npm run bundle`、必要に応じて
+ * `npm run prepare:package` で生成されたもの）。
  */
+
+// 【補足】このファイルの役割: VS Code 拡張機能（VSIX）に qwen CLI 一式を同梱するためのコピー処理。
+// scripts/prepackage.js の main() から `node scripts/copy-bundled-cli.js` として呼ばれる。
+// 拡張機能は実行時にこの dist/qwen-cli/cli.js を子プロセスとして起動するため、
+// ユーザーが qwen をグローバルインストールしていなくても動く。
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +55,10 @@ async function main() {
   const keepNodeModules = existsSync(existingNodeModules);
 
   // Preserve destination node_modules if it exists (e.g. after packaging install).
+  // コピー先に node_modules が既にあれば退避して残す（例: パッケージング時の npm install 後）。
+  // 【補足】手順: (1) node_modules を一時ディレクトリへ rename で退避 → (2) qwen-cli を丸ごと削除して
+  // ルート dist/ をコピー → (3) 退避した node_modules を戻す。
+  // npm install のやり直し（時間がかかる）を避けつつ、CLI 本体だけを最新に差し替えるための工夫。
   if (keepNodeModules) {
     await fs.rm(tmpNodeModules, { recursive: true, force: true });
     await fs.rename(existingNodeModules, tmpNodeModules);

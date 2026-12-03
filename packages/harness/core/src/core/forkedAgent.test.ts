@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: forkedAgent.ts の runForkedAgent() を検証するテスト。
+// フォークエージェント（forked agent）は、親の会話の文脈を引き継いで別の小さなクエリを走らせる仕組みで、
+// 会話圧縮（compact）、プロンプト提案、自動メモリ抽出、サブエージェントなどで使われる。
+// ここでは実際のエージェントループ（query()）と結果収集（collectQueryResults()）をモックに差し替え、
+// runForkedAgent() が query() にどんな引数を渡すか、結果・エラー・観測コールバックをどう扱うかだけを確認する。
 import {
   testModelResolution,
   testRequestConfig,
@@ -40,6 +45,11 @@ import { SessionContextAttachment } from '../attachments/models/session-context-
 import { createAttachmentMessage } from '../attachments/factory.js';
 import { buildForkContextMessages } from '../utils/forkContextUtils.js';
 
+// 【補足】モックの意図:
+// - query: 実際の LLM 呼び出しを避け、渡された引数（mock.calls）だけを検査するため空の関数にする
+// - collectQueryResults: 各テストで mockResolvedValueOnce 等により「クエリの結果」を自由に用意するため
+// - diagnosticInterceptors: 診断イベントの発行（開始・完了）が正しく呼ばれたかを検査するため
+// vi.mock はファイル先頭に巻き上げ（hoist）られ、import された関数も自動的にモック版になる。
 vi.mock('./agent-loop.js', () => ({
   query: vi.fn(),
 }));
@@ -53,6 +63,7 @@ vi.mock('../utils/diagnosticInterceptors.js', () => ({
   emitForkAgentCompleted: vi.fn(),
 }));
 
+// 【補足】forkConfig: テスト用の最小構成 Config を作るヘルパー。モデル選択は常に 'test-model' を返す固定選択にする。
 function forkConfig(): Config {
   return withTestSelection({
     config: testRequestConfig() as Config,
@@ -62,6 +73,8 @@ function forkConfig(): Config {
 }
 
 describe('runForkedAgent', () => {
+  // 【補足】各テストの前にモックの呼び出し履歴と戻り値をリセットし、テスト間で状態が漏れないようにする。
+  // query は `{}` を返すようにしておく（中身は collectQueryResults のモックが決めるので何でもよい）。
   beforeEach(() => {
     vi.mocked(query).mockReset();
     vi.mocked(query).mockReturnValue({} as never);
@@ -70,6 +83,10 @@ describe('runForkedAgent', () => {
     vi.mocked(emitForkAgentCompleted).mockReset();
   });
 
+  // 【補足】親が選んだモデル（parentSelection）を渡した場合、そのモデル選択結果をそのまま query() に渡し、
+  // セッション側で再度モデル選択（select）をしないことを確認する。select は呼ばれたら失敗するようにしてある。
+  // フォーク実行中にセッションのモデル設定が変わっても、親と同じモデル・設定（推論努力など）を使い続けるため。
+  // ゲートウェイ経由のモデル名（'gateway/...'）でも同様であることを it.each で確認する。
   it.each(['parent-model', 'gateway/parent-model'])(
     'uses parentSelection %s as the final query result without selecting again after the session changes',
     async (key) => {
@@ -122,6 +139,8 @@ describe('runForkedAgent', () => {
     },
   );
 
+  // 【補足】圧縮用の事前選択（compactSelection）がある場合は用途 'compact' で、無い場合は用途 'fork' で
+  // モデル名の要求（querySelection）だけを渡し、どちらの場合も runForkedAgent 自身はモデル選択をしないことを確認する。
   it.each([true, false])(
     'forwards an existing result or model requirement without preselecting (preselected=%s)',
     async (preselected) => {
@@ -165,6 +184,11 @@ describe('runForkedAgent', () => {
     },
   );
 
+  // 【補足】型レベルのテスト（expectTypeOf）。実行時の値ではなく TypeScript の型定義を検証する:
+  // - 単発リクエスト型フォーク（SingleRequestForkParams）では parent と selection が必須で、
+  //   親ターンの識別情報（sessionId 等）も必須になっている
+  // - ループ制御用の項目（maxTurns, toolRegistry, toolExecutor, hookCoordinator）は受け付けない
+  // 型で縛ることで、単発フォークにツール実行などを誤って渡すミスをコンパイル時に防ぐ。
   it('requires a completed parent and excludes loop controls for single-request forks', () => {
     type RequiredInputs = Pick<
       SingleRequestForkParams,
@@ -187,6 +211,10 @@ describe('runForkedAgent', () => {
     );
   });
 
+  // 【補足】クエリの終了情報（terminal）が error を報告したら、runForkedAgent はそのエラーで reject することを確認する。
+  // あわせて、customContext / toolChoice / 観測コールバックが query() に渡ること、
+  // 添付コンテキスト（attachmentCtx）はツール無しのフォークには渡さないこと、
+  // 失敗時も完了イベント（emitForkAgentCompleted）と onCompleted に success=false と requestId が届くことを確認する。
   it('rejects when the drained query terminal reports an error', async () => {
     const usage = cloneUsage();
     const terminalError = Object.assign(new Error('content rejected'), {
@@ -254,6 +282,8 @@ describe('runForkedAgent', () => {
     );
   });
 
+  // 【補足】customContext（リクエストに付けるテナント情報などの任意データ）は、呼び出し時点のスナップショットとして
+  // 凍結（Object.freeze）されて非同期コンテキストに入ることを確認する。呼び出し後に元オブジェクトを書き換えても影響しない。
   it('runs fork collection inside the supplied customContext snapshot', async () => {
     const usage = cloneUsage();
     let observed: Readonly<Record<string, string>> | undefined;
@@ -291,6 +321,8 @@ describe('runForkedAgent', () => {
     expect(Object.isFrozen(observed)).toBe(true);
   });
 
+  // 【補足】フォーク自身に customContext が無い場合は、親の非同期コンテキスト（customContextContext.run で設定）
+  // のものを引き継ぐことを確認する。AsyncLocalStorage 的な仕組みで、await をまたいで値が伝わる。
   it('inherits the parent customContext when the fork has none', async () => {
     const usage = cloneUsage();
     let observed: Readonly<Record<string, string>> | undefined;
@@ -331,6 +363,8 @@ describe('runForkedAgent', () => {
     ).toEqual({ tenant: 'parent' });
   });
 
+  // 【補足】完了通知の観測者（onCompleted）が例外を投げても、フォークの結果自体は成功として返ることを確認する。
+  // 観測・ログ用のコールバックの失敗で本処理を壊さないため。
   it('does not let a completion observer change the fork result', async () => {
     const usage = cloneUsage();
     vi.mocked(collectQueryResults).mockResolvedValueOnce({
@@ -366,6 +400,9 @@ describe('runForkedAgent', () => {
     );
   });
 
+  // 【補足】ツールを使えるフォークでは、添付コンテキスト（attachmentCtx）やエージェント識別情報が query() に渡り、
+  // 親から引き継ぐ文脈メッセージ（セッション情報・環境情報の添付）が messages / preProjectedMessages として渡ることを確認する。
+  // messages は呼び出し側の配列をそのまま渡さずコピーする（not.toBe）ので、ループ内の追記で呼び出し元の配列が汚れない。
   it('forwards attachment state to tool-enabled fork queries', async () => {
     const usage = cloneUsage();
     const attachmentCtx = {
@@ -449,6 +486,7 @@ describe('runForkedAgent', () => {
     );
   });
 
+  // 【補足】内部用のツール付きフォーク（例: メモリ抽出）で agentType が無い場合は、forkLabel がエージェント種別として使われることを確認する。
   it('uses the fork label as the type for internal tool-enabled subagents', async () => {
     vi.mocked(collectQueryResults).mockResolvedValueOnce({
       messages: [],
@@ -484,6 +522,8 @@ describe('runForkedAgent', () => {
     );
   });
 
+  // 【補足】システムプロンプトがブロック配列（安定部分と動的部分）で渡された場合、1 つの文字列に平坦化せずそのまま渡すことを確認する。
+  // ブロックを分けたままにすることで、プロンプトキャッシュ（安定部分の再利用）が効きやすくなる【推測】。
   it('forwards system prompt blocks without flattening the parent payload', async () => {
     const systemPrompt = [
       { type: 'text' as const, text: 'stable' },
@@ -517,6 +557,9 @@ describe('runForkedAgent', () => {
     );
   });
 
+  // 【補足】サブエージェントのトランスクリプト（会話記録ファイル）への書き込みが失敗しても（読み取り専用ファイルシステム = EROFS）、
+  // フォーク自体は成功として続行し、「記録不可」の通知（onUnavailable）が 1 回だけ呼ばれることを確認する。
+  // 記録はあくまで付随機能なので、その失敗で本処理を止めないため。
   it('continues a fork when a delayed transcript write is denied', async () => {
     const usage = cloneUsage();
     const rawWriter = {

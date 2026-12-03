@@ -53,7 +53,29 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: RuntimeExecutionDispatcher の単体テスト。
+// RuntimeExecutionDispatcher は Runtime Broker 内で「DB に予約済み（PREPARED）のツール実行を、
+// ワークスペース側ランタイム（Worker）へ実際に送る」担当。RuntimeBrokerService から beginDispatch() で
+// 呼ばれ、次の流れで動く:
+//   1. claimDispatch / claimValidatedDispatch で実行行の操作権（dispatch claim）を DB 上で取得（DISPATCHING）
+//   2. authorizeDispatch でバインディングの世代・所有者を確認して EXECUTING に進める
+//   3. RuntimeTransport.execute / executeV3 で Worker に送信し、結果を RuntimeExecutionState に確定（settle）
+//   4. 送信失敗時は markUnknown（結果不明）として記録
+// 共有ワークスペース（workspace 単位分離）では、同じ実行行を別の試行が掴んでいることがあり、その場合は
+// SharedDispatchWait が scheduler で定期的に再確認（tick）しながら待つ。
+// テストの主眼は「どの終了経路でも PREPARED 行を取り残さない（settlePrepared で確定する）」ことと、
+// 「確認応答（acknowledge）が正しい所有者・プロトコル版に届く」こと。
+// モックの意図: DB リポジトリ・トランスポート・スケジューラはすべて Mockito のモック。scheduler.schedule()
+// に渡された Runnable を ticks リストに溜め、テストから手動で run() することで、実時間を待たずに
+// 定期処理を 1 回ずつ進めている。Clock も固定または可変（AtomicReference）にして期限を操作する。
+// また private フィールド dispatches / sharedDispatchWait.awaiting をリフレクションで覗き、
+// 内部の登録状態（待機中か、解除されたか）を検証している。
 class RuntimeExecutionDispatcherTest {
+    // 【補足】計測付き（MEASURED）プロファイルの共有ワークスペースで、確認応答 acknowledgeV4 が
+    // 「ランタイムセッションの所有者（harness セッション）と実行行の所有者が一致するとき」だけ送られることを確認。
+    // foreignOwner=true（別 harness のセッション）なら RuntimeBrokerException で失敗し、
+    // Worker への acknowledgeV4 は一度も呼ばれない。共有ワークスペースで他人の実行を確認してしまうのを防ぐ。
+    // @ParameterizedTest + @ValueSource で同じテストを true/false の 2 通り実行している。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void measuredAcknowledgementHonorsTheSessionOwnerOnSharedWorkspace(boolean foreignOwner) {
@@ -87,6 +109,12 @@ class RuntimeExecutionDispatcherTest {
         }
     }
 
+    // 【補足】同じ実行に対して beginDispatch() が並行に 2 回呼ばれた場合の確認。
+    // 1. 1 本目のスレッドが claimDispatch() の中で止まる（CountDownLatch で意図的にブロック）
+    // 2. その間に 2 本目の beginDispatch() を呼ぶ → 予約（dispatches の登録）を共有するので、
+    //    claimDispatch() は 1 回しか呼ばれず、transport.execute() もまだ呼ばれない
+    // 3. ラッチを解放すると 1 本目が進み、execute() がちょうど 1 回呼ばれる
+    // 二重送信（同じツールが Worker で 2 回実行される）を防ぐための検証。
     @Test
     @Timeout(15)
     void concurrentDispatchesShareReservationWhileClaimIsPending() throws Exception {
@@ -125,6 +153,12 @@ class RuntimeExecutionDispatcherTest {
         }
     }
 
+    // 【補足】Worker 呼び出し完了後、結果を DB に永続化する（settleExecution / markUnknown）時点では、
+    // 既に isInvoking()（呼び出し中集合 invocations）から外れていることを確認する。
+    // doAnswer() で永続化メソッドが呼ばれた瞬間の isInvoking() を記録して検証している。
+    // 永続化側が「まだ実行中」と誤認すると、状態の突き合わせ（reconcile）が誤判定するため。
+    // failed=true は Worker 失敗 → markUnknown、false は成功 → settleExecution と
+    // settleUnstartedBackgroundSiblings の経路。どちらでもリース更新タスク（renewal）が cancel される。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void invocationMembershipIsRemovedBeforeOutcomePersistence(boolean failed) {
@@ -158,6 +192,9 @@ class RuntimeExecutionDispatcherTest {
         verify(fixture.renewal).cancel(false);
     }
 
+    // 【補足】claimDispatch() が同期的に例外を投げた場合、runtime_execution_dispatch_failed で失敗しつつ
+    // 予約を解放し、次の beginDispatch() で再試行できることを確認する（予約が残ると永久に送れなくなる）。
+    // thenThrow(...).thenReturn(...) で「1 回目は失敗、2 回目は成功」を表現している。
     @Test
     void synchronousClaimFailureReleasesReservationForRetry() {
         var fixture = new Fixture();
@@ -175,6 +212,10 @@ class RuntimeExecutionDispatcherTest {
         fixture.answer.complete(Fixture.RESULT);
     }
 
+    // 【補足】cancelPendingOperations()（Broker の close() 時に呼ばれる）は「待機中の予約」だけを取り消し、
+    // 既に Worker に送った呼び出し（answer の future）や、借りているスケジューラ・プロビジョナーを
+    // 停止・close しないことを確認する。これらの所有者は Broker 本体なので、ここで閉じると二重解放になる。
+    // 実行中の呼び出しはその後も正常に完了し、結果が settleExecution で確定される。
     @Test
     void cancellingReservationsKeepsPhysicalInvocationAndBorrowedResources() {
         var fixture = new Fixture();
@@ -280,6 +321,12 @@ class RuntimeExecutionDispatcherTest {
         verify(fixture.transport).acknowledgeV2(fixture.lease, fixture.session, reference);
     }
 
+    // 【補足】共有ワークスペースで実行行のスロットが他の試行に占有され続ける場合の待機動作を確認する。
+    // claimValidatedDispatch() が常に null（取得できない）を返すようモックし、ticks を手動で回す。
+    // - 待機間隔は初回 250ms、その後 100→200→400ms… と倍増し、上限 2000ms（指数バックオフ）
+    // - 期限（コンストラクタ引数 v3ResultWindow ＝ このテストでは 10 秒）を過ぎると再登録をやめ、runtime_execution_conflict で終わる
+    // - さらに PREPARED 行を dispatch_timeout の not_started で確定し、呼び出し元のポーリングに拒否を伝える
+    // 匿名クラスの Clock は now（AtomicReference）を返すので、now.set() で時刻を進められる。
     @Test
     @Timeout(15)
     @SuppressWarnings("unchecked")
@@ -341,6 +388,8 @@ class RuntimeExecutionDispatcherTest {
                 new AtomicBoolean());
         dispatcher.beginDispatch(context, prepared, Map.of("toolName", "read_file", "input", Map.of()), null,
                 com.alibaba.qwen.code.runtimebroker.VerifiedDispatchPayload.of("digest", "read_file"));
+        // 【補足】private フィールド dispatches をリフレクションで取り出し、この実行の待機 future を得る。
+        // future は外部に返されない（書き込み専用）ため、テストではこの方法でしか完了状態を観測できない。
         var field = RuntimeExecutionDispatcher.class.getDeclaredField("dispatches");
         field.setAccessible(true);
         var dispatches = (java.util.concurrent.ConcurrentMap<String, CompletableFuture<Void>>) field.get(dispatcher);
@@ -390,6 +439,9 @@ class RuntimeExecutionDispatcherTest {
                 any(Instant.class));
     }
 
+    // 【補足】共有ディスパッチの待機中（tick の中）で、バインディングの受付検査 requireHarnessAdmission()
+    // が runtime_binding_not_ready で失敗した場合の確認。待機 future はその例外で終わり、
+    // 取り残された PREPARED 行は dispatch_failed の not_started で確定されなければならない。
     @Test
     void anExceptionalSharedDispatchExitSettlesTheStrandedPreparedRecord() throws Exception {
         var registry = mock(RuntimeBindingRegistry.class);
@@ -760,6 +812,12 @@ class RuntimeExecutionDispatcherTest {
         verify(state, never()).markUnknown(any());
     }
 
+    // 【補足】Broker が閉じかけている時に共有ディスパッチの待機を始めようとした場合の確認（2 通り）:
+    // - alreadyClosed=true: closed フラグが既に立っている → runtime_admission_closed で拒否、
+    //   scheduler には何も登録しない
+    // - alreadyClosed=false: scheduler.schedule() が RejectedExecutionException（executor 停止済み）を投げる
+    //   → runtime_execution_dispatch_failed で拒否
+    // どちらでも PREPARED 行は dispatch_failed の not_started で確定される（取り残さない）。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void aClosingBrokerSettlesTheStrandedPreparedRecord(boolean alreadyClosed) {
@@ -943,6 +1001,12 @@ class RuntimeExecutionDispatcherTest {
         assertTrue(awaiting.isEmpty());
     }
 
+    // 【補足】多くのテストで共通に使う「正常系」のモック一式。
+    // - claimDispatch() は DISPATCHING 状態の prepared を返し、authorizeDispatch() は EXECUTING の executing を返す
+    // - transport.execute() は未完了の CompletableFuture（answer）を返すので、テスト側が
+    //   answer.complete(...) / completeExceptionally(...) を呼んだ時点で Worker 応答が届いたことになる
+    // - renewalScheduler はリース更新タスク（renewal）を返し、完了時に cancel されたかを検証できる
+    // スコープは CAPABILITY_DIGEST（標準プロファイル）・セッション単位分離。
     private static final class Fixture {
         private static final Duration LEASE = Duration.ofSeconds(60);
         private static final Map<String, Object> REFERENCE = Map.of("sessionId", "runtime");
@@ -999,6 +1063,8 @@ class RuntimeExecutionDispatcherTest {
         }
     }
 
+    // 【補足】外部 Shell 配置での Tool v3 Shell ディスパッチが、ファイル用の検査（files gate）で
+    // 誤って拒否されず、executeV3 まで届くことを確認する（共通処理は dispatchExternalShell()）。
     @Test
     void anExternalShellDispatchPassesTheFilesGate() {
         dispatchExternalShell(Map.of("command", "printf hi"));

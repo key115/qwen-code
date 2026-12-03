@@ -20,6 +20,17 @@ import { parseEntries } from './wm.js';
 
 export { UPDATER_PROMPT } from './prompts.js';
 
+// 【補足】このファイルの役割: 通話終了後の「記憶統合（consolidation）」。通話中にモデルが書いた
+// ワーキングメモリ（WM）を LLM（既定 qwen3.7-plus）に渡し、長期記憶 LTM（ltm_entries）と
+// 短期記憶 STM（stm_items）への差分（patch）を JSON で出させ、DB に適用する。
+// 流れ:
+// 1. service.ts の finish() → MemoryConsolidationQueue.submit(session) でキューに積む
+// 2. consolidateSnapshot(): 現在の LTM/STM と WM から入力を作り（formatUpdaterInput）、UpdaterClient で LLM を呼ぶ
+// 3. 返答を parsePatch() で JSON 化し、applyPatch() で 1 トランザクションで DB に反映
+// 4. 結果を updater_log テーブルに監査記録（同じ WM の再統合を防ぐ冪等性チェックにも使う）
+// 統合された LTM/STM は、次回の通話開始時に preload.ts が読み込みプロンプトに入れる。
+
+// 【補足】LTM フィールドの並び順（LLM への入力 JSON のキー順）。name だけが単一値、他は配列。
 export const UPDATER_FIELD_ORDER = [
   'name',
   'occupation_or_role',
@@ -30,7 +41,10 @@ export const UPDATER_FIELD_ORDER = [
   'relationships',
   'appearance',
 ] as const;
+// 【補足】統合結果: applied = 差分を適用した / empty = LLM が「変更なし」と答えた /
+// failed = LLM 呼び出しや解析に失敗した / skipped = WM が空・LLM 利用不可・終了処理中で実行しなかった。
 export type ConsolidationStatus = 'applied' | 'empty' | 'failed' | 'skipped';
+// 【補足】LLM への入力の素材。ltmValues はフィールド → 値の配列、stmRows は有効な STM の DB 行。
 export interface UpdaterInput {
   ltmValues: Record<string, string[]>;
   stmRows: ReadonlyArray<Record<string, unknown>>;
@@ -38,6 +52,13 @@ export interface UpdaterInput {
   now: Date;
 }
 
+// 【補足】LLM に渡す user メッセージを組み立てる（見出しは中国語）。構成:
+//   ## 当前日期（現在の日付）: YYYY-MM-DD   ← 相対日付を絶対日付に変換させるため
+//   ## 当前 LTM（长期记忆）: JSON（空なら「空、全く新しいユーザー」）
+//   ## 当前 STM（短期记忆）: [{id:"stm_12", content, status, event_date?, expires?}, ...]（空なら「空」）
+//      id を "stm_<行ID>" 形式で見せるのは、LLM が update/remove でこの ID を指定するため
+//   ## 本次通话结束时的 Working Memory（今回の通話終了時の WM）: 箇条書き
+//   最後に「以上の情報に基づき LTM/STM patch を JSON 形式で出力してください」
 export function formatUpdaterInput(input: UpdaterInput): string {
   const profile: Record<string, string | string[] | null> = {};
   for (const field of UPDATER_FIELD_ORDER)
@@ -75,6 +96,10 @@ export function formatUpdaterInput(input: UpdaterInput): string {
   return parts.join('\n\n');
 }
 
+// 【補足】LLM の返答から JSON オブジェクトを取り出す。指示しても余計な文や ```json フェンスが付くことがあるため、
+// 次の候補を順に JSON.parse し、最初にオブジェクトとして解析できたものを返す:
+// 1. 返答全体  2. ```json ... ``` フェンスの中身  3. 最初の '{' から最後の '}' まで
+// どれも駄目なら undefined（呼び出し側で 'failed' 扱い）。
 export function parsePatch(text: unknown): Record<string, unknown> | undefined {
   if (typeof text !== 'string' || !text.trim()) return undefined;
   const raw = text.trim();
@@ -90,11 +115,14 @@ export function parsePatch(text: unknown): Record<string, unknown> | undefined {
       if (isRecord(parsed)) return parsed;
     } catch {
       /* Try the next measured model reply format. */
+      /* （訳）実測で見られたモデル返答の次の形式を試す。 */
     }
   }
   return undefined;
 }
 
+// 【補足】patch に実質的な変更が 1 つも無いか（ltm_patch の set/add/remove と stm_patch の各値がすべて空）。
+// 空なら DB に触らず 'empty' として記録する。
 export function isEmptyPatch(patch: Record<string, unknown>): boolean {
   const nonempty = (value: unknown): boolean =>
     Array.isArray(value) ? value.length > 0 : Boolean(value);
@@ -109,6 +137,10 @@ export function isEmptyPatch(patch: Record<string, unknown>): boolean {
   return !(isRecord(stm) && Object.values(stm).some(nonempty));
 }
 
+// 【補足】LLM が出した日付を 'YYYY-MM-DD' に正規化する。'YYYY-MM' だけなら月末日を補う
+// （「9 月中」のような予定を月末まで有効にするため）。存在しない日付・形式違いは null。
+// new Date(Date.UTC(year, month, 0)) は「month 月の 0 日 = 前月末日」になる JavaScript の慣用句で、
+// month は 0 始まりなので、ここでは 1 始まりの month の月末日が得られる。
 export function normalizeDate(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const text = value.trim();
@@ -124,6 +156,9 @@ export function normalizeDate(value: unknown): string | null {
     : null;
 }
 
+// 【補足】applyPatch() の適用結果の集計（updater_log に JSON で保存され、contents.ts の last_consolidation で見える）。
+// removeMissed: 削除対象の LTM 値が見つからなかった数、unknownIds: 存在しない/無効な STM ID の数、
+// staleText: 日付だけ変えて本文（括弧内の日付）を更新しなかった数、envDropped: 保存しなかった env 操作の数。
 export interface ApplyReport {
   ltm: { set: number; added: number; removed: number; removeMissed: number };
   stm: {
@@ -138,6 +173,20 @@ export interface ApplyReport {
   rejected: string[];
 }
 
+// 【補足】LLM の patch を DB に適用する（トランザクションは呼び出し側 consolidateSnapshot() が張る）。
+// LLM の出力は信頼できないので、1 件ずつ検証し、不正なものは rejected 等に数えて飛ばす（全体は止めない）。
+// LTM（ltm_patch）:
+//   1. set: 単一値フィールド（name）だけ受け付け、既存を消して入れ替え
+//   2. remove: フィールド + 完全一致の内容で削除
+//   3. add: 追加（同じ内容が既にあれば更新日時だけ更新）
+//   remove を add より先に行うので「古い値を消して新しい値を足す」置換が成立する
+// STM（stm_patch）:
+//   1. remove: "stm_<ID>" を解析して active=0 にする（論理削除）
+//   2. update: 有効な ID の content / status / event_date / expires を部分更新。列名は固定のリストからしか
+//      組み立てないので、動的 SQL でもインジェクションの心配はない
+//   3. add: 新規追加（同じ内容・同じ日なら上書きして再有効化）
+//   4. env_add / env_remove: このバージョンでは保存しない（件数を envDropped としてログに出すだけ）。
+//      【補足】視覚観察（stm_env）は observer.ts が直接書くため、ここでは扱わない設計と思われる【推測】
 export function applyPatch(
   database: DatabaseSync,
   patch: Record<string, unknown>,
@@ -153,6 +202,8 @@ export function applyPatch(
     rejected: [],
   };
   const today = formatTimestamp(now).slice(0, 10);
+  // 【補足】ltm_patch の set/add/remove ブロック（{フィールド: 値 or 値の配列}）を [フィールド, 値の配列] のリストに正規化する。
+  // 未知のフィールドは unknownFields に記録して捨て、文字列以外・空文字の値も捨てる。
   const values = (block: unknown): Array<[string, string[]]> => {
     if (!isRecord(block)) return [];
     const result: Array<[string, string[]]> = [];
@@ -279,6 +330,8 @@ export function applyPatch(
             movedDate = true;
           }
         }
+        // 【補足】プロンプトでは「日付を動かすときは content の括弧内の日付も書き換えよ」と指示しているが、
+        // 守られなかった場合を数えてログに出す（本文が古い日付のままになるため）。
         if (movedDate && fields['content'] == null) report.stm.staleText++;
         if (!assignments.length) {
           report.rejected.push('update changed nothing');
@@ -343,6 +396,7 @@ export function applyPatch(
   return report;
 }
 
+// 【補足】UpdaterClient の生成オプション。fetch / transport はテスト用の差し込み口（transport があれば HTTP を使わない）。
 export interface UpdaterClientOptions {
   config: MemoryConfig['updater'];
   connection: MemoryConnection;
@@ -355,6 +409,8 @@ export interface UpdaterClientOptions {
   ) => Promise<string>;
 }
 
+// 【補足】記憶統合用の LLM クライアント。MemorySession（session.ts）が生成し、スナップショット経由でキューへ渡る。
+// 接続先は resolveCompletionConnection()（completion.ts）で決まる（updater.baseUrl 未設定なら Realtime と共用）。
 export class UpdaterClient {
   readonly model: string;
   private readonly connection: MemoryConnection;
@@ -382,6 +438,9 @@ export class UpdaterClient {
       return 'no updater baseUrl resolved';
     return '';
   }
+  // 【補足】LLM を 1 回呼んで patch を得る。WM が空・利用不可なら呼ばない。WM は maxWmEntries（既定 64）件までに切り詰める。
+  // system = UPDATER_PROMPT（prompts.ts）、user = formatUpdaterInput() の出力。
+  // 失敗・中断・解析不能なら undefined（例外は投げず、ログには例外名と HTTP ステータスだけを残す）。
   async consolidate(
     input: UpdaterInput,
     signal?: AbortSignal,
@@ -427,6 +486,8 @@ export class UpdaterClient {
   }
 }
 
+// 【補足】統合 1 回分に必要な情報（session.ts の consolidationSnapshot() が作る）。
+// セッションが閉じた後に非同期で処理されるため、必要なものをすべてここに閉じ込めておく。
 export interface ConsolidationSnapshot {
   libraryId: string;
   sessionId: string;
@@ -438,6 +499,14 @@ export interface ConsolidationSnapshot {
   log?: MemoryLogger;
 }
 
+// 【補足】統合処理の本体。手順:
+// 1. 監査 ID「<sessionId>#wm_<版番号>」で updater_log を引き、同じ WM で既に applied/empty なら何もせずその結果を返す
+//    （同じセッションの再接続や再試行で、同じ記憶が二重に追加されるのを防ぐ冪等性チェック）
+// 2. WM が空・LLM 利用不可なら skipped として記録
+// 3. 現在の LTM（フィールドごとに新しい順、上限件数まで）と有効な STM を読み、LLM に統合させる
+// 4. 中断されたら failed（記録しない）。patch が得られなければ failed、空なら empty を記録
+// 5. patch を適用し、監査記録とともに 1 トランザクションでコミット（途中の例外は ROLLBACK して再送出）
+// record() は updater_log への UPSERT ヘルパーで、同じ監査 ID への再試行では attempts を +1 する。
 export async function consolidateSnapshot(
   snapshot: ConsolidationSnapshot,
   signal?: AbortSignal,
@@ -520,10 +589,17 @@ export async function consolidateSnapshot(
   }
 }
 
+// 【補足】キューに渡せるセッションの最小インターフェース（テストで MemorySession 全体を作らずに済むように）。
 export interface ConsolidatableMemorySession {
   consolidationSnapshot(): ConsolidationSnapshot;
 }
 
+// 【補足】記憶統合のキュー（MemoryService が 1 つ持つ）。
+// - tails: ライブラリ ID → そのライブラリで最後に積まれた統合の Promise。新しい統合はこれに then で繋ぐので、
+//   同じライブラリの統合は 1 つずつ順番に実行される（同じ DB の LTM/STM を同時に書き換えて競合しないため）。
+//   別ライブラリ同士は並行して走る
+// - pending: 「ライブラリ + セッション + WM 版」→ 実行中の Promise。同じものの重複投入には既存の Promise を返す
+// - controller: close() で中断するための AbortController（LLM 呼び出しも中断される）
 export class MemoryConsolidationQueue {
   private readonly tails = new Map<string, Promise<ConsolidationStatus>>();
   private readonly pending = new Map<string, Promise<ConsolidationStatus>>();
@@ -554,6 +630,8 @@ export class MemoryConsolidationQueue {
     });
     this.pending.set(key, run);
     this.tails.set(snapshot.libraryId, run);
+    // 【補足】完了後に Map から自分を取り除く。後から別の統合が積まれて値が置き換わっていれば消さない。
+    // `void` は「この Promise は待たない」ことを明示する（未処理 Promise の lint 警告を避ける）。
     void run.finally(() => {
       if (this.pending.get(key) === run) this.pending.delete(key);
       if (this.tails.get(snapshot.libraryId) === run)
@@ -562,6 +640,7 @@ export class MemoryConsolidationQueue {
     return run;
   }
 
+  // 【補足】実行中の統合がすべて終わるのを最大 timeoutMs 待つ（service.ts の終了処理から）。終われば true。
   async drain(timeoutMs: number): Promise<boolean> {
     if (!this.pending.size) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;

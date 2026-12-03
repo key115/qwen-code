@@ -4,8 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: MCP App（MCP サーバーが提供する対話的 UI。チャット内の
+// 「インタラクティブビュー（Generated UI）」を含む）に関する UI 文言の i18n 辞書（英語・中国語・ロシア語）。
+// i18n.tsx がこれらを各言語の辞書にマージし、t('mcpApp.xxx') のようにキーで参照される。
+// トランスクリプト用ビルドでは vite.lib.config.ts の設定で messages.transcript-stub.ts（空）に差し替わる。
+
+// 【補足】文言は固定文字列か、変数（{ name } など）を受け取って文字列を返す関数のどちらか。
+// 関数形式は Java の MessageFormat のようなプレースホルダー埋め込みの代わり。
 type Message = string | ((vars?: Record<string, string | number>) => string);
 
+// 【補足】英語版。キーは「機能.サブ機能.項目」形式で、中国語・ロシア語版も同じキー集合を持つ。
+// 'toolName.<ツール名>' キーはツール呼び出し表示名の上書きに使われる。
 export const MCP_APP_MESSAGES_EN: Record<string, Message> = {
   'mcpApp.generatedUi.reset': 'Reopen and reset',
   'mcpApp.generatedUi.reopen': 'Reopen interactive view',

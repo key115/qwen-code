@@ -9,6 +9,12 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: ユーザーが送ったメッセージ内の URL が、クリック可能なリンクとして
+// 描画されることを検証する Playwright E2E テスト。
+// - 新しいタブで開く（target="_blank"）こと、rel="noopener noreferrer" が付くこと
+//   （開いた先のページから window.opener 経由で元ページを操作されるタブナビング攻撃を防ぐ）を確認する。
+// - URL 直後の「,」がリンクに含まれず、前後の文章もそのまま残ることを確認する。
+
 test('user message URLs render as clickable links @smoke', async ({
   page,
 }, testInfo) => {
@@ -33,6 +39,9 @@ test('user message URLs render as clickable links @smoke', async ({
   await expect(bubble).toContainText(', then reply');
 });
 
+// 【補足】セッション画面を開き、ゲート（起動待ち画面）が消えて SSE が接続されたら
+// 履歴再生完了イベントを送り、「Loading...」が消えるまで待つ共通処理。
+// 関数宣言は巻き上げ（hoisting）されるので、test の後ろに定義していても test 内から呼べる。
 async function gotoSession(
   page: Page,
   scenario: WebShellDaemonScenario,

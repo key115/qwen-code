@@ -58,6 +58,15 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: バックグラウンド実行（background run、例: シェルで起動した長時間プロセス）の出力を
+// Runtime Broker がワーカー（runtime）から「引き取る（observation pull）」仕組みの E2E テスト。
+// 構成: H2 DB（永続化）＋ テスト内の HTTP サーバー（ワーカー役、startWorkerServer）＋ RuntimeBrokerService を複数（レプリカ役）。
+// 流れの概要:
+//   1. ハーネス（エージェント本体）側の publisher がワーカーにアタッチしている間は、出力はハーネスへ直接届くので Broker は何もしない
+//   2. publisher がデタッチ（ハーネスが休止）すると、Broker が pull でワーカーの outbox から出力を取り出し、
+//      DB の stage（配信待ち領域、JdbcRuntimeStageStore）に保存する。複数レプリカのうち 1 台だけが pull 担当になる
+//   3. ハーネスが戻ってきたら、stage の一覧取得（list）と受領確認（acknowledge）で出力を受け取る
+//   4. Broker を再起動してメモリ上の状態が消えても、DB の永続状態から binding / セッションを引き継げる（adoption）
 /**
  * End-to-end H2 + loopback HTTP verification for Phase 3b observation-pull,
  * single-puller binding claims across Broker replicas, publisher detach,
@@ -68,6 +77,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * とループバック HTTP で一貫して検証する。
  */
 class RuntimeObservationPullerTest {
+    // 【補足】WRITER_TOKEN はセッションストアへの書き込み権トークン、BROKER_SECRET は Broker HTTP API の Bearer 認証、
+    // WORKER_TOKEN はワーカー（runtime）への Bearer 認証に使う値。
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final String WRITER_TOKEN = "w".repeat(32);
     private static final String BROKER_SECRET = "broker-secret-token";
@@ -90,6 +101,10 @@ class RuntimeObservationPullerTest {
     private String runtimeSessionId;
     private long writerGeneration;
 
+    // 【補足】ワーカー役 HTTP サーバーの状態。別スレッド（HTTP ハンドラ）から読み書きされるため、
+    // Atomic* や CopyOnWriteArrayList などスレッドセーフな型を使う。
+    //   workerAttached: publisher がアタッチ中か / workerAckedThrough: Broker が受領済みと通知した最大シーケンス番号
+    //   workerOutbox: まだ引き取られていない出力エントリ / observedAckThroughs: 受け取った ackThrough の履歴（検証用）
     private final AtomicBoolean workerAttached = new AtomicBoolean(true);
     private final AtomicLong workerAckedThrough = new AtomicLong();
     private final List<Map<String, Object>> workerOutbox = new CopyOnWriteArrayList<>();
@@ -97,6 +112,8 @@ class RuntimeObservationPullerTest {
     private final List<RuntimeBrokerService> openServices = new ArrayList<>();
     private final List<RuntimeBrokerHttpControllerTestFixture> openServers = new ArrayList<>();
 
+    // 【補足】各テストの前準備: H2 に管理スキーマを作り、各リポジトリを生成し、ハーネスセッション（ma_session）を作成。
+    // 書き込み権を取得して genesis（セッション作成）をコミットし、ワーカー役 HTTP サーバーを起動する。
     @BeforeEach
     void setUp() throws Exception {
         source = new JdbcDataSource();
@@ -127,6 +144,7 @@ class RuntimeObservationPullerTest {
         startWorkerServer();
     }
 
+    // 【補足】テストで開いた Broker HTTP サーバー・サービス・ワーカーサーバーを閉じ、スレッドやポートを残さない。
     @AfterEach
     void tearDown() throws Exception {
         for (RuntimeBrokerHttpControllerTestFixture server : openServers) {
@@ -140,6 +158,8 @@ class RuntimeObservationPullerTest {
         }
     }
 
+    // 【補足】一連の流れ（アタッチ中は何もしない → デタッチ後に 1 台だけが pull して stage → 再起動後の引き継ぎ →
+    // stage の list / acknowledge → 再起動後のキャンセル）を 1 本のシナリオで検証するメインのテスト。
     @Test
     void detachesStagesViaSinglePullerAndAdoptsAcrossBrokerRestart() throws Exception {
         RuntimeBrokerService brokerA = newBroker("broker-a");
@@ -227,7 +247,7 @@ class RuntimeObservationPullerTest {
                         "runtimeSessionId", runtimeSessionId,
                         "writerGeneration", writerGeneration,
                         "publisher", Map.of(
-                                "url", "http://127.0.0.1:19999/internal/hosted-shell-publisher/v1",
+                                "url", "http://127.0.0.1:19999/internal/hosted-shell-publisher/v1", // 【補足】ダミーの publisher URL（ワーカー役サーバーは中身を検証しない）
                                 "token", "p".repeat(43))));
         assertThat(reattached.statusCode()).isEqualTo(200);
         var reattachedJson = JSON.parseObject(reattached.body());
@@ -270,6 +290,8 @@ class RuntimeObservationPullerTest {
         assertThat(stopped.isTerminal()).isTrue();
     }
 
+    // 【補足】再起動直後の Broker に対して、publisher の再アタッチ無しでいきなり停止要求が来ても、
+    // DB の永続セッションを引き継いでバックグラウンドプロセスを停止・確定できることを確認する。
     @Test
     void stopBackgroundProcessAdoptsTheDurableSessionWithoutAPriorReattach() throws Exception {
         RuntimeBrokerService brokerA = newBroker("broker-a");
@@ -304,6 +326,8 @@ class RuntimeObservationPullerTest {
         assertThat(executionRepo.findByExecutionCallId("call-stop:process").isTerminal()).isTrue();
     }
 
+    // 【補足】テナントが一致しない停止要求は、引き継ぎ処理より前に拒否され、副作用（確定など）が起きないことを確認する。
+    // 他テナントのセッションを操作できてしまうと、テナント分離（マルチテナントのセキュリティ境界）が破れるため。
     @Test
     void stopBackgroundProcessRejectsAMismatchedTenantOnAFreshBrokerWithoutSideEffects() throws Exception {
         RuntimeBrokerService brokerA = newBroker("broker-a");
@@ -338,6 +362,8 @@ class RuntimeObservationPullerTest {
         assertThat(executionRepo.findByExecutionCallId("call-xtenant:process").isTerminal()).isFalse();
     }
 
+    // 【補足】リースを使えない（isUsable=false）レプリカ blind が先に走査しても pull 担当を抱え込まず、
+    // 使えるレプリカ owner が出力を stage できることを確認する（担当の取りっぱなしで出力が滞る不具合の防止）。
     @Test
     void aReplicaThatCannotUseTheLeaseLeavesThePullToOneThatCan() throws Exception {
         RuntimeBrokerService owner = newBroker("broker-owner");
@@ -345,6 +371,8 @@ class RuntimeObservationPullerTest {
         RuntimeBrokerService blind = newBroker("broker-blind", false);
         // Scan by hand only, the blind replica first.
         // 自動走査を止めて手動でのみ走査し、状態を把握していないレプリカから始める。
+        // 【補足】走査間隔を 1 時間にして自動走査を事実上止め、runObservationScanOnce() の手動呼び出しだけで順序を制御する。
+        // blind は「リースを使えない」レプリカを指す。
         for (RuntimeBrokerService broker : List.of(owner, blind)) {
             broker.configureStageStore(stageStore, Duration.ofSeconds(30), Duration.ofHours(1), 50, 100L);
         }
@@ -370,8 +398,13 @@ class RuntimeObservationPullerTest {
         return newBroker(ownerId, true);
     }
 
+    // 【補足】ワーカー役 HTTP サーバーを指す固定リースで Broker（RuntimeBrokerService）を作る。
+    // leaseUsable=false のときは、isUsable() だけ false を返す provisioner に差し替える（匿名クラスで委譲＋上書き）。
+    // HarnessSessionResolver はどの ID に対しても固定のスコープとテナントを返すスタブ。
+    // configureStageStore の引数は (stage ストア, pull 担当の claim リース 30 秒, 自動走査間隔 200ms,
+// ロングポーリング待ち時間 50ms, アタッチ中のクールダウン 100ms)。テストを速く進めるため短い値にしている。
     private RuntimeBrokerService newBroker(String ownerId, boolean leaseUsable) {
-        URI workerUri = URI.create("http://127.0.0.1:" + workerServer.getAddress().getPort());
+        URI workerUri = URI.create("http://127.0.0.1:" + workerServer.getAddress().getPort()); // 【補足】テスト内のワーカー役 HTTP サーバーの実ポートを指す
         RuntimeLease staticLease = new RuntimeLease("inst-1", workerUri, WORKER_TOKEN, "lease-1", 1L);
         StaticRuntimeProvisioner staticProvisioner = new StaticRuntimeProvisioner(staticLease);
         RuntimeProvisioner provisioner = leaseUsable ? staticProvisioner : new RuntimeProvisioner() {
@@ -429,6 +462,7 @@ class RuntimeObservationPullerTest {
         return server;
     }
 
+    // 【補足】Broker の HTTP API に Bearer 認証付きで JSON を POST するヘルパー。
     private HttpResponse<String> postBroker(
             RuntimeBrokerHttpControllerTestFixture server,
             String path,
@@ -443,6 +477,13 @@ class RuntimeObservationPullerTest {
         return httpClient.send(req, HttpResponse.BodyHandlers.ofString());
     }
 
+    // 【補足】ワーカー（runtime）を模した HTTP サーバーを起動する（JDK 内蔵の com.sun.net.httpserver を使用、ポート 0 で空きポート自動割当）。
+    // 認証ヘッダー（Bearer トークン、リース ID、エポック）を確認したうえで、パスごとに応答する:
+    //   - /v1/sessions: セッション取得 / v3/publisher: publisher のアタッチ（observedRuns に受領済み位置を返す）
+    //   - PUBLISHER_DETACH_PATH: デタッチ / v1/sessions/control: プロセス制御（常に exitCode 0 で終了済みと返す）
+    //   - OBSERVATION_PULL_PATH: pull 要求。ackThrough 以下のエントリを outbox から削除し、
+    //     アタッチ中なら status=attached で空、デタッチ中なら afterSeq より後のエントリを status=held で返す。
+    //     終端エントリを含むか outbox が空なら closed=true。
     private void startWorkerServer() throws IOException {
         workerServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         workerServer.createContext("/", exchange -> {
@@ -539,6 +580,10 @@ class RuntimeObservationPullerTest {
         exchange.close();
     }
 
+    // 【補足】バックグラウンド実行のレコードを 2 つ作る:
+    //   1. 呼び出し本体（callId）: 受付後すぐに success で確定（ツール呼び出し自体は「起動した」で完了する）
+    //   2. プロセス本体（callId + ":process"）: PREPARED のまま残し、出力の pull と最終確定を待つ状態にする
+    // processOf / dispatchMode=background_v3_process が「これはバックグラウンドプロセスの実行である」ことを示す。
     private void seedBackgroundRun(String bindingId, long generation, String callId) {
         String digest = "sha256:" + "2".repeat(64);
         Map<String, Object> invRef = Map.of(
@@ -572,12 +617,15 @@ class RuntimeObservationPullerTest {
         bindingRepo.admitExecution(runtimeSessionRepo, executionRepo, proc);
     }
 
+    // 【補足】セッションストアの書き込み権（writer lease）を取得し、世代番号（writerGeneration）を保存する。
+    // 再起動シナリオでは取り直して世代を進める。
     private void acquireWriter() {
         writerGeneration = tx.execute(status -> sessionStore.acquireWriter(
                 TENANT, harnessSessionId, WRITER_TOKEN,
                 new AcquireWriterRequest(WORKSPACE, "writer", 60_000L))).writerGeneration();
     }
 
+    // 【補足】書き込み権を封印（seal）する = ハーネスが休止状態に入ったことを表す。WakeStamp は起床予定の情報。
     private void sealWriter() {
         tx.execute(status -> sessionStore.sealWriter(
                 TENANT, harnessSessionId, WRITER_TOKEN,
@@ -585,6 +633,7 @@ class RuntimeObservationPullerTest {
                         new WakeStamp(1, false, System.currentTimeMillis() + 3_600_000L))));
     }
 
+    // 【補足】セッション作成（genesis）トランザクションをコミットする。records の SHA-256 をダイジェストとして付ける。
     private void commitGenesis() throws Exception {
         String records = "{\"subtype\":\"session_execution_engine\"}\n{\"subtype\":\"managed_session_header_v1\"}\n";
         String digest = DigestUtils.sha256Hex(records.getBytes(StandardCharsets.UTF_8));
@@ -609,6 +658,7 @@ class RuntimeObservationPullerTest {
         tx.execute(status -> sessionStore.commit(TENANT, harnessSessionId, WRITER_TOKEN, req));
     }
 
+    // 【補足】非同期処理の完了を最大 5 秒、25ms 間隔でポーリングして待つ。期限切れなら最後に assert で失敗させる。
     private static void waitUntil(java.util.function.BooleanSupplier condition) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 5_000L;
         while (System.currentTimeMillis() < deadline) {
@@ -620,6 +670,8 @@ class RuntimeObservationPullerTest {
         assertThat(condition.getAsBoolean()).isTrue();
     }
 
+    // 【補足】ワーカー outbox の「出力」エントリを作る。出力本文（content）・ページ・マニフェストの 3 リソースと、
+    // マニフェストへの参照（manifestRef）を持つ。deliverySeq は配信順のシーケンス番号。
     private static Map<String, Object> outputEntry(
             String callId, long seq, String segId, String pageId, String manId, String content) {
         byte[] segBytes = content.getBytes(StandardCharsets.UTF_8);
@@ -640,6 +692,7 @@ class RuntimeObservationPullerTest {
         return entry;
     }
 
+    // 【補足】ワーカー outbox の「終端」エントリ（プロセス終了、exitCode 0、success）を作る。
     private static Map<String, Object> terminalEntry(String callId, long seq, String manId) {
         byte[] manBytes = ("{\"manifest\":\"" + manId + "\",\"sealed\":true}").getBytes(StandardCharsets.UTF_8);
         Map<String, Object> entry = new LinkedHashMap<>();
@@ -657,6 +710,7 @@ class RuntimeObservationPullerTest {
         return entry;
     }
 
+    // 【補足】リソース参照（ID・種類・長さ・SHA-256）を作る。resource() は参照に Base64 本文を付けたもの。
     private static Map<String, Object> ref(String id, String kind, byte[] bytes) {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("resourceId", id);
@@ -674,6 +728,9 @@ class RuntimeObservationPullerTest {
         return map;
     }
 
+    // 【補足】本物の HttpRuntimeTransport に委譲しつつ、一部を差し替えるトランスポート。
+    // acquire と control はワーカーへ送らずに即成功を返し、installPublisher は v3 プロトコル版（installPublisherV3）に振り向ける。
+    // pull / detach / execute / cancel / release はそのまま HTTP でワーカー役サーバーへ送る。
     private static final class ForwardingV3Transport implements RuntimeTransport {
         private final HttpRuntimeTransport delegate;
 

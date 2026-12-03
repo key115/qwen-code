@@ -60,6 +60,20 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: CSI ワークスペースの「端から端まで（end-to-end）」の結合テスト（IT = Integration Test）。
+// 実際の MySQL（IsolatedManagedSchemaMySqlTestDatabase が用意する隔離スキーマ）、Java の Runtime Broker HTTP サーバー、
+// そして Node.js で動く本物の TypeScript CSI ワーカー（packages/cli/dist の managed-csi-file-worker.js）をつなぎ、
+// ワーカーがツール（ファイル操作）を実行し、結果をセッションジャーナルに記録し、会話を継続できるかを検証する。
+// 【補足】構成（登場人物）:
+//   - broker: RuntimeBrokerHttpServer（本番と同じ Broker。ネイティブ読み出し・退役 API を提供）
+//   - adapter: このテスト内で立てる HTTP サーバー。Node 側からの「/fixture:*」（テスト用の操作）と
+//     「/internal/managed-session-store/v1/sessions/...」（セッションストア API）を受け、Java のストアへ中継する
+//   - Node プロセス: src/test/resources/csi-sql-worker-acceptance.mjs（必要なら csi-hosted-file-turns.mjs も）を実行し、
+//     結果を result.json に書く
+//   - provisioner はモック。Kubernetes の Pod 作成は行わず、配置（placement）情報だけをフィクスチャで与える
+// 【補足】実行前に npm run build が必要（ワーカーの JS が無いと最初の assert で止まる）。明示的に呼ぶ検証ゲートで、
+// 通常の CI では実行されない。このディレクトリ自体もビルド/CI 対象外の保管用ソース（README.md 参照）。
+// 【補足】acceptance() は package-private の static で、WorkspaceCsiHostedFilesTest からも呼ばれる。
 /** Real MySQL/native HTTP/file chain; placement and mount provenance are explicit fixtures. （実際の MySQL、ネイティブ HTTP、ファイルをつないで検証する。配置とマウントの出所はテストデータで明示する。） */
 class WorkspaceCsiSqlWorkerMySqlIT {
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules()
@@ -67,6 +81,12 @@ class WorkspaceCsiSqlWorkerMySqlIT {
     @TempDir
     Path directory;
 
+    // 【補足】以下の @Test は、同じ acceptance() をフラグ違いで実行するシナリオ群:
+    //   - hostedProducer: false = SQL 権限付与だけで元のワーカーを動かす / true = ホスト型プロデューサーがファイル操作と最終出力を行う
+    //   - coldRecovery: 途中で書き手を止め、別の書き手が「コールド（停止状態から）」に引き継いで回復するか
+    //   - recoveryCut: どの時点で切断するか（receipt_complete / missing_receipt / final_output）
+    //   - isolation: トランザクション分離レベル（READ COMMITTED / REPEATABLE READ）を指定して書き手競合を試す
+    //   - retirement: 最後に CSI 退役を行い、アプリケーションを DRAINED まで進める
     @Test
     void sqlGrantExecutesOriginalWorkerAndContinuesWithRetainedHistory() throws Exception {
         try (var database = new IsolatedManagedSchemaMySqlTestDatabase()) {
@@ -102,6 +122,8 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         }
     }
 
+    // 【補足】コールド回復時に 2 つの書き手が同時に取得を試みても、勝者（installed）は 1 つだけであることを
+    // 分離レベル別に確認する（ColdContention クラスで競合を意図的に作る）。
     @Test
     void coldWriterContentionAtReadCommittedHasOneInstalledWinner() throws Exception {
         try (var database = new IsolatedManagedSchemaMySqlTestDatabase()) {
@@ -123,6 +145,8 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         }
     }
 
+    // 【補足】acceptance のオーバーロード群は、省略された引数に既定値（coldRecovery=false、recoveryCut="receipt_complete"、
+    // isolation=0（既定のまま）、retirement=false）を補って最後の本体を呼ぶだけ。
     static void acceptance(DataSource source, Path directory, boolean hostedProducer) throws Exception {
         acceptance(source, directory, hostedProducer, false);
     }
@@ -145,6 +169,14 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         acceptance(source, directory, hostedProducer, coldRecovery, "receipt_complete", 0, retirement);
     }
 
+    // 【補足】本体の流れ:
+    //   1. ワーカーのビルド成果物を確認し、Flyway で本番スキーマを MySQL に適用
+    //   2. CSI 登録 → 構築用フィクスチャでセッションとプロビジョニング要求を作成 → バインディング作成・予約 → 操作リース解放
+    //   3. 本番と同じ配線でジャーナル（セッションストア）、アプリケーション（退役制御）、Runtime アクセスを組み立てる
+    //   4. HttpClient をモックし、ワーカーの Pod IP（10.4.0.8:43190）宛ての通信をローカルのワーカーへ付け替える
+    //   5. Broker と adapter を起動し、Node のプロデューサースクリプトを子プロセスで実行（最大 120 秒）
+    //   6. result.json と DB の状態（ジャーナル、ツール実行、書き手世代、退役状態、テーブル数など）を検証
+    //   7. finally で子プロセス・サーバー・スレッドプール・HttpClient を確実に停止
     private static void acceptance(DataSource source, Path directory, boolean hostedProducer, boolean coldRecovery,
             String recoveryCut, int isolation, boolean retirement) throws Exception {
         Path root = VerificationFixtures.repositoryRoot().toRealPath();
@@ -206,6 +238,8 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         var application = new WorkspaceCsiApplicationStore(jdbc, manager, journal, bindings, sessions, new HttpRuntimeTransport(mappedClient), null);
         var access = new WorkspaceCsiRuntimeAccess(jdbc, manager, JSON, properties, registration,
                 sessionId, request.requestKey(), bindings, sessions, new HttpRuntimeTransport(mappedClient), new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules(), null);
+        // 【補足】プロビジョナー（Kubernetes に Pod を作る部品）はモック化する。ensureResource は /fixture:setup で
+        // 設定された配置ハンドルを返し、provision はそのハンドルからリースを組み立てて返すだけ。
         var provisioner = mock(RuntimeProvisioner.class);
         var placement = new AtomicReference<RuntimeResourceHandle>();
         when(provisioner.kind()).thenReturn("kubernetes-workspace");
@@ -232,6 +266,15 @@ class WorkspaceCsiSqlWorkerMySqlIT {
             var adapter = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             var executor = Executors.newCachedThreadPool();
             adapter.setExecutor(executor);
+            // 【補足】adapter の振り分け:
+            //   - "/fixture:*": テスト用の操作（Bearer にオペレーター用トークン必須）
+            //       setup=配置ハンドルとブートを作る、worker=ワーカーの実 URL を登録、inspect=ツール実行の状態を返す、
+            //       retire=退役開始、leases=書き手リースと DB 時刻、image=DB 全体のスナップショット、
+            //       cold-arm / cold-release=書き手競合の準備と解放、publication=公開用の書き手ロック、
+            //       cold-refusals=SQL 上の証拠を 4 通りに壊して書き手取得が 409 で拒否され DB が変わらないことの確認
+            //   - それ以外: セッションストア API（書き手の取得/更新/封印、トランザクションのコミット、復元、一覧、
+            //     リソース読み出し、CSI 退役の状態/コマンド）を Java のストアに中継する
+            // 例外は種類ごとに HTTP エラー（Broker 例外=そのステータス、API 例外=そのステータス、その他=500）に変換する。
             adapter.createContext("/", exchange -> {
                 try {
                     String route = exchange.getRequestURI().getPath();
@@ -378,6 +421,8 @@ class WorkspaceCsiSqlWorkerMySqlIT {
             adapter.start();
             Process child = null;
             try {
+                // 【補足】Node プロセスへの入力（input.json）: adapter / broker の URL、オペレーター用トークン、
+                // 他人のセッションを装うための ID（foreignOwner*、拒否されることの確認用）、セッションキー、各シナリオのフラグ。
                 Path input = directory.resolve("input.json");
                 String foreignOwner = UUID.randomUUID().toString();
                 var inputBody = new java.util.LinkedHashMap<String, Object>(Map.of("adapter", "http://127.0.0.1:" + adapter.getAddress().getPort(),
@@ -410,6 +455,10 @@ class WorkspaceCsiSqlWorkerMySqlIT {
                         .directory(root.toFile()).redirectErrorStream(true).redirectOutput(directory.resolve("node.log").toFile()).start();
                 assertThat(child.waitFor(120, TimeUnit.SECONDS)).as("Owned Node chain timed out").isTrue();
                 assertThat(child.exitValue()).as(Files.readString(directory.resolve("node.log"))).isZero();
+                // 【補足】以下は実行後の検証。共通: 2 ターン完了、SQL 権限付与あり、ワーカー終了、最終ファイル内容 "gamma\n"。
+                // hostedProducer では、各ターンの最終出力コミット（hostedModelAttempt、2 イベント）が、そのターンの
+                // ツール結果消費（harness:results_consumed:）より前にあり、1 ターン目の消費が 2 ターン目の出力より前にあること
+                // （＝出力確定 → 消費 の順序が守られていること）も確認する。
                 var result = JSON.readTree(directory.resolve("result.json").toFile());
                 assertThat(result.path("completedTurns").asInt()).isEqualTo(2);
                 assertThat(result.path("nativeSqlGrant").asBoolean()).isTrue();
@@ -445,6 +494,7 @@ class WorkspaceCsiSqlWorkerMySqlIT {
                 assertThat(journal).extracting("commits.toolResults").isSameAs(toolResults);
                 assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation"
                         + " WHERE operation_kind = 'TOOL_RESULT_PROJECTION'", Integer.class)).isZero();
+                // 【補足】コールド回復ありなら書き手が 2 回引き継がれて世代 3、なしなら 1 のまま。
                 assertThat(jdbc.queryForObject("SELECT writer_generation FROM ma_session_head", Long.class))
                         .isEqualTo(coldRecovery ? 3 : 1);
                 assertThat(jdbc.queryForObject("SELECT storage_version FROM ma_session_head", Integer.class)).isEqualTo(4);
@@ -456,6 +506,9 @@ class WorkspaceCsiSqlWorkerMySqlIT {
                     assertThat(result.path("coldRefusalChecks").asInt()).isEqualTo(9);
                     assertThat(jdbc.queryForObject("SELECT activation_epoch FROM ma_session_head", Long.class)).isEqualTo(2);
                 }
+                // 【補足】退役シナリオ: アプリケーションは DRAINED まで進み、ジャーナルヘッドは SEALED、Runtime セッションは RELEASED。
+                // ただしバインディングと物理所有は DRAINING のまま、スロットも元のバインディングを指す
+                // （アプリケーションの排出だけで、バインディングや保持者は解放しない）。
                 if (retirement) {
                     assertThat(result.path("retirement").path("stage").asText()).isEqualTo("DRAINED");
                     assertThat(result.path("retirement").path("progressVersion").asInt()).isEqualTo(4);
@@ -478,6 +531,8 @@ class WorkspaceCsiSqlWorkerMySqlIT {
                                 "SELECT writer_generation, writer_lease_until, activation_epoch, activation_expires_at, journal_revision FROM ma_session_head"))
                         .isZero();
                 assertThat(nativeReads.get()).isGreaterThanOrEqualTo(7);
+                // 【補足】スキーマ内のテーブル数が 47 であること（想定外のテーブルが作られていないこと）を確認する。
+                // MySQL では JDBC のスキーマ＝カタログ扱いのため、getSchema() が null なら getCatalog() を使う。
                 String schema;
                 try (var connection = source.getConnection()) {
                     schema = connection.getSchema();
@@ -489,6 +544,7 @@ class WorkspaceCsiSqlWorkerMySqlIT {
                         + " AND table_type = 'BASE TABLE'", Integer.class, schema)).isEqualTo(47);
                 verify(provisioner).ensureResource(any(), any(), any());
                 verify(provisioner).provision(any(), any());
+                // 【補足】システムプロパティ csi.acceptance.evidence が指定されていれば、result.json を証跡として保存する。
                 String evidence = System.getProperty("csi.acceptance.evidence");
                 if (evidence != null) {
                     Path output = Path.of(evidence);
@@ -517,6 +573,9 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         }
     }
 
+    // 【補足】スキーマ内の全テーブルの全行を JSON 文字列にしてソートしたスナップショットを返す。
+    // 「拒否された操作の前後で DB が 1 バイトも変わっていない」ことを比較するために使う。
+    // テーブル名は SQL に直接埋め込むので、英小文字と _ だけであることを確認している（SQL インジェクション防止）。
     private static Map<String, List<String>> databaseImage(DataSource source, ManagedSchemaJdbcTemplate jdbc)
             throws Exception {
         String schema;
@@ -548,6 +607,7 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         }
     }
 
+    // 【補足】URL のクエリ文字列を key=value の Map に分解する（URL デコード付き）。
     private static Map<String, String> query(HttpExchange exchange) {
         var result = new LinkedHashMap<String, String>();
         String raw = exchange.getRequestURI().getRawQuery();
@@ -561,6 +621,14 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         return result;
     }
 
+    // 【補足】コールド回復時の書き手競合を意図的に再現する補助クラス。手順:
+    //   1. arm: 別接続 holder でテナントの配置ドメインをロックしたまま保持し、競合させる 2 つの書き手 ID を登録
+    //   2. acquire: 対象の書き手は、トランザクション開始後にジャーナルヘッドを読んで（スナップショットを温めて）から
+    //      start ラッチで待機し、その後 acquireWriter を呼ぶ（holder のロックでブロックされる）
+    //   3. release: 2 つのスナップショットが揃うのを待って start を開放し、両者が holder を待っていることを
+    //      ロック待ち情報（lockWaits）で確認してから holder をロールバックして解放
+    // これにより「2 人が同じ古い状態を見た上で同時に書き手を取りに行く」状況を確実に作り、勝者が 1 人だけになるかを試す。
+    // REPEATABLE READ では最初の読み取りでスナップショットが固定されるため、その状態でも正しく判定できるかが要点。
     private static final class ColdContention {
         private final DataSource source;
         private final DataSourceTransactionManager manager;
@@ -716,6 +784,7 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         }
     }
 
+    // 【補足】JSON 応答を返す共通ヘルパー（キャッシュ禁止ヘッダー付き）。
     private static void respond(HttpExchange exchange, int status, Object body) throws java.io.IOException {
         byte[] bytes = JSON.writeValueAsBytes(body);
         exchange.getResponseHeaders().set("Content-Type", "application/json");
@@ -724,6 +793,12 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         exchange.getResponseBody().write(bytes);
     }
 
+    // 【補足】/fixture:setup で使う、CSI Runtime のリソースハンドル（「この Pod がこのディスクをこう使っている」という身元情報）を
+    // 組み立てる。本番ではプロビジョナーが Kubernetes から取得する値を、ここでは固定値・乱数で与える:
+    //   storage: 登録内容と予約 ID/リビジョン、placement: Pod/ノード/コンテナ/イメージ/Pod IP（10.4.0.8）など、
+    //   protection: ネットワークポリシー等の保護情報、boot: ワーカーに渡すブート情報（退役時は finalizationBoot）
+    // 最後に identity ダイジェストを計算し、WorkspaceCsiRuntimeIdentity.validate で本番と同じ検証を通す。
+    // ハンドルのバージョンは通常 3、退役（finalization 付き）なら 4。
     private static RuntimeResourceHandle identity(RuntimeBindingRecord binding, WorkspaceCsiRegistration registration,
             WorkspaceCsiReservationStore.Reservation reservation, URI broker, Map<String, Object> mount, boolean retirement) {
         var seed = binding.getProvisionSeed();

@@ -11,6 +11,22 @@ use std::sync::{
 };
 use std::time::Duration;
 
+// 【補足】このファイルの役割:
+// - tools/mod.rs に `#[cfg(test)] mod background_input_regression_tests;` として取り込まれるテスト専用モジュール。
+//   `use super::*` で tools/mod.rs の非公開関数（acquire_background_mutation など）も直接使える。
+// - 「バックグラウンド入力」（利用者の作業を邪魔せず、前面にないウィンドウへ操作を送る機能）の
+//   排他制御と安全策が、過去の不具合に逆戻り（regression）していないかを確認する。
+// - 検証内容:
+//   1. 同じ PID への操作は、確認→送信→復元→検証の全工程が終わるまで次の操作を待たせる。
+//   2. 異なる PID への操作は互いに待たない。
+//   3. pid だけ指定されたキーボード操作で、その PID に複数ウィンドウがあり対象が曖昧なら、
+//      キーを送る前に拒否する。
+// - 負の PID（-92_101 など）を使うのは、実在のプロセスと衝突させないため。
+
+// 【補足】1 つ目のタスクがロック（lease）を持ったまま途中で止まっている間、同じ PID の
+// 2 つ目のタスクは 50ms 待っても進めないことを確認する。1 つ目が復元・検証まで終えてロックを
+// 手放した後に 2 つ目が進み、イベントの順序が前後しないことを検証する。
+// oneshot チャネル（1 回だけ値を送れる通知路）で 2 つのタスクの進行を制御している。
 #[tokio::test]
 async fn same_pid_lease_covers_proof_dispatch_restoration_and_verification() {
     const PID: i32 = -92_101;
@@ -65,6 +81,8 @@ async fn same_pid_lease_covers_proof_dispatch_restoration_and_verification() {
     );
 }
 
+// 【補足】別 PID のロックは独立しており、1 つ目を保持したままでも 2 つ目がすぐ取得できることを検証する。
+// 全 PID 共通のロックにしてしまうと、無関係なアプリへの操作まで直列化されて遅くなる。
 #[tokio::test]
 async fn different_pid_lease_enters_while_first_mutation_is_in_flight() {
     const FIRST_PID: i32 = -92_102;
@@ -85,6 +103,8 @@ async fn different_pid_lease_enters_while_first_mutation_is_in_flight() {
     second.await.unwrap();
 }
 
+// 【補足】本物のキー送信の代わりに使うテスト用ツール（モック）。invoke() が呼ばれた回数だけを数える。
+// これにより「ガードが拒否したとき、実際のキー送信処理まで到達しなかったか」を確認できる。
 struct KeyboardProbe {
     calls: Arc<AtomicUsize>,
 }
@@ -111,6 +131,7 @@ impl Tool for KeyboardProbe {
     }
 }
 
+// 【補足】テスト用のウィンドウ候補（画面上に表示中の "Document N"）を作る補助関数。
 fn candidate(window_id: u64) -> WindowTargetCandidate {
     WindowTargetCandidate {
         window_id,
@@ -120,6 +141,10 @@ fn candidate(window_id: u64) -> WindowTargetCandidate {
     }
 }
 
+// 【補足】PID 42 に 2 つのウィンドウ（7 と 8）がある状況で、window_id なしの press_key を呼ぶ。
+// pid_window_guarded() のガードが、キーを送る前に ambiguous_window_target（対象ウィンドウが曖昧）
+// として拒否し、候補一覧を返すことを検証する。誤ったウィンドウへのキー入力（例: Return で意図しない
+// 送信）を防ぐための重要な安全策。
 #[tokio::test]
 async fn pid_only_keyboard_refuses_same_pid_multi_window_ambiguity_before_dispatch() {
     let calls = Arc::new(AtomicUsize::new(0));

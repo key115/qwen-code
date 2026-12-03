@@ -1,5 +1,19 @@
+// 【補足】このファイルの役割: Web Shell UI のロシア語（ru）翻訳カタログの第 6 分冊。
+// 【補足】キーは英語 UI と共通のメッセージ ID（例: 'tasks.empty'）、値はロシア語の表示文字列。
+// 【補足】担当範囲はタスク一覧/タスクピル、ワークフローグラフ、ツール表示、思考（thinking）表示、
+// セッション/ワークスペース一覧、分割ビュー、チャネル設定エディタ、モバイル接続（localControl）、ウェルカム画面。
+// 【補足】i18n-ru.ts がこの RU_PART6 を他の分冊とスプレッド（...）で 1 つの RU 辞書に合成する。
+// 【補足】エクスポート HTML 用の transcript ビルド（`--mode transcript`）では、vite.lib.config.ts の設定により
+// i18n-ru-part6.transcript-stub.ts（空オブジェクト）に差し替えられ、出力 HTML が肥大化しないようにしている。
 import { ruPlural } from './utils/plural.js';
 
+// 【補足】型 Record<string, 文字列 | 関数> は Java の Map<String, Object> に近いが、値は 2 種類に限定される。
+// - 文字列: そのまま表示する固定文言。
+// - 関数 (v) => string: 件数や名前などの差し込み変数 v を受け取り文言を組み立てる。
+//   v は省略可能（?）なので、v?.count ?? 0 のように「オプショナルチェーン（?.）で安全に読み、
+//   未定義なら ??（null 合体演算子）で既定値を使う」書き方が多用される。
+// 【補足】ruPlural(count, one, few, many) はロシア語の複数形（1 / 2〜4 / 5 以上・11〜14）を選ぶ
+// ヘルパー（utils/plural.ts）。ロシア語は数によって名詞の語形が 3 通りに変わるため必要。
 export const RU_PART6: Record<
   string,
   string | ((vars?: Record<string, string | number>) => string)
@@ -20,6 +34,7 @@ export const RU_PART6: Record<
   'tasks.kind.shell': 'Shell',
   'tasks.kind.monitor': 'Монитор',
   'tasks.kind.workflow': 'Рабочий процесс',
+  // 【補足】ここからワークフロー（複数エージェントの実行グラフ）表示用の文言。
   'workflow.graph.waiting': 'Ожидание первого запуска агента…',
   'workflow.graph.notRecorded':
     'Для этого запуска граф выполнения не сохранён.',
@@ -169,8 +184,11 @@ export const RU_PART6: Record<
   'tasks.detail.nestingLevel': (v) => `Уровень ${v?.level ?? '?'}`,
   'tasks.row.from': (v) => `из ${v?.parent ?? '?'}`,
   'tasks.row.nested': 'вложенная',
+  // 【補足】'tips.items' は複数のヒントを '|' 区切りで 1 文字列にまとめたもの。
+  // components/Tips.tsx が t('tips.items').split('|') で配列に分解して表示するため、区切り文字を崩さないこと。
   'tips.items':
     'Введите /, чтобы увидеть все доступные команды.|Используйте @, чтобы ссылаться на пути к файлам.|Нажмите Esc, чтобы отменить текущий запрос.|Shift+Enter — новая строка.|Нажмите ↑↓, чтобы листать историю сообщений.',
+  // 【補足】ここからツール一覧・ツール呼び出し（tool / toolGroup）表示用の文言。
   'tools.available': 'Доступные инструменты:',
   'tools.none': 'Нет доступных инструментов.',
   'tools.empty': 'Встроенные инструменты недоступны. Сначала откройте сессию.',
@@ -229,6 +247,7 @@ export const RU_PART6: Record<
       ? `Выполняются ${v?.count ?? 0} ${ruPlural(v?.count, 'инструмент', 'инструмента', 'инструментов')}: ${v?.name ?? 'инструмент'}`
       : `Выполняется ${v?.name ?? 'инструмент'}`,
   'toolGroup.runningPrefix': 'Выполняется',
+  // 【補足】モデルの思考過程（thinking / reasoning）ブロックの展開・折りたたみ表示用の文言。
   'thinking.expand': 'Развернуть размышление',
   'thinking.collapse': 'Свернуть размышление',
   'thinking.running': (v) =>
@@ -246,6 +265,7 @@ export const RU_PART6: Record<
   'thinking.closeTranslation': 'Закрыть',
   'thinking.inputTokens': (v) => `Входные токены: ${v?.count ?? '--'}`,
   'thinking.outputTokens': (v) => `Выходные токены: ${v?.count ?? '--'}`,
+  // 【補足】ここからセッション一覧（sessionsOverview）画面の文言。
   'sessionsOverview.current': 'Текущая',
   'sessionsOverview.empty': 'Сессий пока нет',
   'sessionsOverview.loadFailed': 'Не удалось загрузить сессии',
@@ -323,6 +343,7 @@ export const RU_PART6: Record<
   'sessionsOverview.status.needsApproval': 'Нужно одобрение',
   'sessionsOverview.status.running': 'Выполняется',
   'sessionsOverview.title': 'Обзор сессий',
+  // 【補足】ワークスペース一覧（workspacesOverview）画面の文言。
   'workspacesOverview.title': 'Рабочие области',
   'workspacesOverview.count': (v) =>
     `${v?.count ?? 0} ${ruPlural(v?.count, 'рабочая область', 'рабочие области', 'рабочих областей')}`,
@@ -350,6 +371,7 @@ export const RU_PART6: Record<
   'workspacesOverview.trustFailed': 'Не удалось выдать доверие рабочей области',
   'workspacesOverview.remove': 'Удалить рабочую область',
   'workspacesOverview.back': 'Назад',
+  // 【補足】複数セッションを並べて表示する分割ビュー（splitView）の文言。
   'splitView.title': 'Разделённый вид',
   'splitView.count': (v) =>
     `${v?.count ?? 0} ${ruPlural(v?.count, 'панель', 'панели', 'панелей')}`,
@@ -369,6 +391,8 @@ export const RU_PART6: Record<
   'splitView.noOtherSessions': 'Других сессий нет',
   'splitView.empty': 'В разделении нет сессий. Добавьте одну, чтобы начать.',
   'splitView.composerPlaceholder': 'Сообщение этой сессии…',
+  // 【補足】ここからチャネル（GitHub / GitLab / WeChat などの外部連携）の一覧・設定エディタ用の文言。
+  // 'channels.editor.*' が大半を占め、各連携プラットフォームの入力欄ラベルや説明文を含む。
   'channels.title': 'Каналы',
   'channels.description':
     'Подключите Qwen Code к местам, где уже работает ваша команда.',
@@ -976,6 +1000,7 @@ export const RU_PART6: Record<
   'channels.editor.reloadLatest': 'Загрузить последние',
   'channels.editor.cancel': 'Отмена',
   'channels.editor.save': 'Сохранить',
+  // 【補足】ここからモバイル端末から QR コードで接続する「ローカル操作（localControl）」の文言。
   'localControl.open': 'Мобильный доступ',
   'localControl.expires': (v) =>
     `Одноразовый QR · истекает через ${v?.seconds ?? ''} с · обновляется автоматически`,

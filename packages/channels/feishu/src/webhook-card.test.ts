@@ -4,10 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: webhook-card.ts の buildFeishuWebhookCard() のテスト。
+// Feishu のカスタムボット Webhook（送信専用チャネル feishu-webhook）に送るカード JSON（schema 2.0）を
+// 正しく組み立てられるかを検証する。呼び出し元は FeishuWebhookChannel.ts の送信処理。
+// 主な観点: (1) Markdown や絵文字を加工せずそのまま載せる、(2) `<at ...>` メンション記法を無害化して
+// 意図しない一斉メンションを防ぐ、(3) 表ごとに要素を分ける（Feishu の描画崩れ対策）。
 import { describe, expect, it } from 'vitest';
 import { buildFeishuWebhookCard } from './webhook-card.js';
 
 describe('Feishu webhook static card', () => {
+  // 【補足】通常のテキストは 1 つの markdown 要素にそのまま入り、ヘッダー（要約タイトル）やボタンは付かない。
+  // 対話型の Feishu チャネル（markdown.ts の buildCardContent）と違い、Webhook は一方向の通知なので操作部品が不要。
   it('preserves Markdown and Unicode without adding summaries or controls', () => {
     const text =
       '# 完成 😀\n\n**Report**\n- [Details](https://example.com)\n> Done';
@@ -17,6 +24,11 @@ describe('Feishu webhook static card', () => {
     });
   });
 
+  // 【補足】エージェントの出力に `<at id=all></at>`（グループ全員へのメンション）などが含まれると、
+  // Webhook 経由で実際に全員へ通知が飛んでしまう。完全な `<at ...>` / `</at>` タグだけを
+  // HTML 数値文字参照（&#60; / &#62;）に変えて文字どおり表示させることを検証する。
+  // 大文字・改行・属性値内の `>`・他タグの中・コードブロック内でも変換し、一方で
+  // <attribute> や <atlas>、閉じていない `<at id=all`、すでにエスケープ済みの文字列は変えない。
   it.each([
     ['<at id=all></at>', '&#60;at id=all&#62;&#60;/at&#62;'],
     ['<at id="ou_user"></at>', '&#60;at id="ou_user"&#62;&#60;/at&#62;'],
@@ -41,6 +53,7 @@ describe('Feishu webhook static card', () => {
     ]);
   });
 
+  // 【補足】表が複数あっても 1 枚のカードに収め、表ごとに別の markdown 要素に分ける（splitByTables() を利用）。
   it('keeps several tables in separate elements of one card', () => {
     const tables = Array.from(
       { length: 5 },
@@ -55,6 +68,7 @@ describe('Feishu webhook static card', () => {
     );
   });
 
+  // 【補足】コードフェンス（リスト・タスクリスト内のものを含む）の中にある表っぽい行は分割せず、コードとして 1 要素に保つ。
   it.each(
     ['', '- [ ] ', '- [X] '].flatMap((prefix) =>
       ['```', '~~~'].map((fence) => ({ prefix, fence })),

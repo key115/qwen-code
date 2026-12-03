@@ -2,6 +2,15 @@
 //!
 //! カーソルの設定と実行時の状態。
 
+// 【補足】このファイルの役割:
+// - エージェントが操作に使う「仮想カーソル」の設定（テーマ・表示有無など）と最後の位置を、
+//   cursor_id（多くはセッション ID）ごとに保持するレジストリ（CursorRegistry）を定義する。
+// - 実際の描画は同じディレクトリの overlay.rs（透明ウィンドウ）が担当し、ここは
+//   「ツールが参照・更新するメタデータ置き場」に過ぎない。
+// - 主な呼び出し元: tools/click.rs・tools/move_cursor.rs・tools/scroll.rs（位置更新）、
+//   tools/cursor_tools.rs（有効化・スタイル設定・状態取得）、tools/mod.rs（session_end 時の削除）。
+// - 同名の型が cursor-overlay クレート（crates/cursor-overlay/src/lib.rs）にもあるので混同に注意。
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -61,11 +70,17 @@ pub struct CursorState {
 /// Global registry of cursor instances, keyed by `cursor_id`.
 ///
 /// `cursor_id` をキーとする、カーソルインスタンスのグローバルレジストリ。
+// 【補足】Mutex<HashMap<..>> で包むことで、複数スレッド（tokio のワーカースレッド）から
+// &self 経由で安全に読み書きできる（Java の Collections.synchronizedMap に近い）。
+// lock().unwrap() は「ロック保持中に別スレッドがパニックした（毒化）」場合にパニックする。
+// 実際には Arc<CursorRegistry> としてツール間で共有される（tools/mod.rs の ToolState 等）。
 pub struct CursorRegistry {
     inner: Mutex<HashMap<String, CursorState>>,
 }
 
 impl CursorRegistry {
+    // 【補足】匿名・単発呼び出し用の "default" カーソルを最初から登録しておく。
+    // このキーは remove() でも削除されない。
     pub fn new() -> Self {
         let mut map = HashMap::new();
         let default = CursorState {
@@ -78,6 +93,9 @@ impl CursorRegistry {
         }
     }
 
+    // 【補足】cursor_id の状態を取得し、なければ既定値で作成して登録する。
+    // 戻り値はクローン（コピー）なので、呼び出し側で書き換えても登録内容は変わらない。
+    // 変更を反映するには update_config() 等を呼ぶ必要がある（tools/cursor_tools.rs の使い方）。
     pub fn get_or_create(&self, cursor_id: &str) -> CursorState {
         let mut inner = self.inner.lock().unwrap();
         // Write-boundary resurrection guard: a per-session cursor keys on the
@@ -142,6 +160,7 @@ impl CursorRegistry {
         // 終了済みセッション ID への書き込みを無視する（get_or_create を参照）。
         // session_end 後の set_config でカーソルのメタデータが復活するの
         // を防ぐ。「default」やセッション以外の ID は終了扱いにならない。
+        // 【補足】空の cursor_id も無効として無視する。
         if config.cursor_id.is_empty()
             || cua_driver_core::session::is_session_ended(&config.cursor_id)
         {
@@ -207,6 +226,7 @@ impl CursorRegistry {
         state.config.enabled = enabled;
     }
 
+    // 【補足】登録済みの全カーソル状態のスナップショット（クローンの Vec）を返す。
     pub fn all_states(&self) -> Vec<CursorState> {
         self.inner.lock().unwrap().values().cloned().collect()
     }
@@ -243,6 +263,9 @@ mod tests {
     // set never collides across tests running in the same process.
     // 各テストで固有のセッション ID を使い、同じプロセスで実行する
     // テストが共通の ENDED_SESSIONS 集合で衝突しないようにする。
+
+    // 【補足】このテストモジュールは「終了済みセッションのカーソルが復活しない」ガードを検証する。
+    // 本物の cua_driver_core::session::fire_session_end を使い、モックは使っていない。
 
     #[test]
     fn ended_session_id_is_not_resurrected_by_mutators() {

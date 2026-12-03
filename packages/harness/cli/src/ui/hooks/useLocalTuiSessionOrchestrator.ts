@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ターミナル UI（TUI）で動くローカル会話セッションの「司令塔（orchestrator）」。
+// ユーザーの入力を受け取り、スラッシュコマンド / シェルコマンド / 通常プロンプトに振り分け、
+// 通常プロンプトなら core の query()（LLM 呼び出しとツール実行を繰り返すエージェントループ）を実行して、
+// ストリーミングされるイベントを画面の履歴（addItem）に反映する。あわせて、
+// 会話記録（トランスクリプト）の保存、セッション再開・巻き戻し・圧縮、AI タイトル生成、プロンプト候補生成、
+// フック（Stop / SessionStart など）の結果表示、外部インポートの承認ダイアログなども担う。
+// 主な呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx（useLocalTuiSessionOrchestrator({...})）。
+// 関連ファイル: ./localSession.shared.ts（戻り値などの型）、../session/localTuiSessionAdapter.ts（外部公開用アダプター）、
+// ./useRuntimeProjection.ts（実行状態の表示）、core の query() / TranscriptStore / CompressionPipeline。
 import {
   consumeCommandContinuations,
   discardCommandContinuations
@@ -200,6 +209,10 @@ import {
   type SubmitUserInputOptions,
 } from './localSession.shared.js';
 
+// 【補足】TUI セッションの「実行時の場所」に関する状態一式。セッション再開（resume）や
+// worktree 切り替えで、対象ディレクトリ・作業ディレクトリ・ワークスペース一覧などを
+// まとめて切り替える／失敗時に元へ戻す（ロールバック）ために使う。
+// onWarning を渡すと、ワークスペース設定や chdir の失敗を例外にせず警告として報告する。
 interface TuiSessionRuntimeState {
   targetDir: string;
   workingDir: string;
@@ -211,6 +224,11 @@ interface TuiSessionRuntimeState {
   onWarning?: (stage: 'chdir' | 'workspace', error: unknown) => void;
 }
 
+// 【補足】TuiSessionRuntimeState を Config とプロセス全体に反映する関数。
+// 手順: 1) worktree 設定 → 2) targetDir/workingDir → 3) core のグローバル cwd →
+// 4) ワークスペースのディレクトリ一覧 → 5) 必要なら process.chdir() →
+// 6) ワークスペース依存サービス（ファイル検索等）の再構築 → 7) フックのファイル監視先の更新。
+// rebuildTranscriptWriter() 内の再開処理と、その失敗時のロールバックの両方から呼ばれる。
 function applyTuiSessionRuntimeState(
   config: Config,
   state: TuiSessionRuntimeState,
@@ -236,6 +254,8 @@ function applyTuiSessionRuntimeState(
   }
   config.refreshRuntimeWorkspaceServices();
   // 静默投影与失败回滚都要重绑监听；CwdChanged 只在恢复成功后发送。
+  // 【翻訳（原文は中国語）】サイレントな状態反映（projection）でも、失敗時のロールバックでも監視対象を
+  // 張り直す必要がある。CwdChanged イベントは再開に成功した後でだけ送る。
   config.getHookSystem()?.updateFileWatcherCwd(state.workingDir);
   if (state.clearPromptAssemblerCache) clearSessionPromptCaches(config);
 }
@@ -272,6 +292,9 @@ import { getTranscriptGitBranch } from '../../utils/transcriptMetadata.js';
 import { RootToolRegistry } from '../../session/rootToolRegistry.js';
 import { PRESENT_FILES_TOOL_NAME } from '../../session/artifacts/artifactProtocol.js';
 
+// 【補足】トランスクリプト（会話記録ファイル、JSONL）にまだ書き込めていないメッセージ。
+// Writer が未作成・別セッションの Writer しかない・書き込み失敗、のいずれかで保留され、
+// 後で flushPendingTranscriptRecordsWithWriter() により正しいセッションの Writer へ書き出される。
 interface PendingTranscriptRecord {
   sessionId: string;
   message: Message;
@@ -292,6 +315,8 @@ type ScheduleAiTitleCheckOptions = AiTitleCheckOptions & {
   waitForInFlight?: boolean;
 };
 
+// 【補足】バックグラウンドで実行中の「AI によるセッションタイトル生成」1 件分の状態。
+// controller で中断でき、didWriteTitle で実際にタイトルを書いたかを後から確認する。
 interface AiTitleGeneration {
   controller: AbortController;
   didWriteTitle: boolean;
@@ -299,12 +324,16 @@ interface AiTitleGeneration {
   sessionId: string;
 }
 
+// 【補足】ターン完了後に「次に入力しそうなプロンプト候補」を生成する処理 1 件分の状態。
 interface PromptSuggestionGeneration {
   controller: AbortController;
   promise: Promise<void>;
   sessionId: string;
 }
 
+// 【補足】セッションのトークン使用量を保存済みファイルから読み戻す（hydration）処理の完了を待つための「関門」。
+// Java の CountDownLatch(1) に近い。resolve() で開き、以後 promise を待つ側は即座に進める。
+// タイトル生成やプロンプト候補生成は、使用量の復元が終わる前に記録を始めないようこれを待つ。
 interface SessionUsageHydrationGate {
   promise: Promise<void>;
   resolve: () => void;
@@ -312,8 +341,10 @@ interface SessionUsageHydrationGate {
   settled: boolean;
 }
 
+// 【補足】セッション切り替え時に、裏で動いているモデルリクエスト（タイトル生成など）の完了を待つ上限（30 秒）。
 const BACKGROUND_MODEL_REQUEST_SETTLE_TIMEOUT_MS = 30_000;
 
+// 【補足】外から resolve できる Promise を作る定番パターン（deferred）。resolve を複数回呼んでも安全。
 function createSessionUsageHydrationGate(
   sessionId: string,
 ): SessionUsageHydrationGate {
@@ -333,6 +364,9 @@ function createSessionUsageHydrationGate(
   return gate;
 }
 
+// 【補足】渡された Promise 群がすべて決着（成功・失敗問わず）するまで待つ。ただし上限時間を過ぎたら
+// 打ち切って false を返す。true=全件完了、false=タイムアウト。
+// 1 回だけ resolve するよう settled フラグで二重呼び出しを防いでいる。
 function waitForBackgroundModelRequests(
   requests: ReadonlyArray<Promise<void>>,
 ): Promise<boolean> {
@@ -357,17 +391,22 @@ function waitForBackgroundModelRequests(
   });
 }
 
+// 【補足】スラッシュコマンド処理の結果型。`|` はユニオン型（いずれかの型）で、false は「コマンドとして扱わなかった」を表す。
 type LocalSlashCommandResult =
   | SlashCommandProcessorResult
   | ProcessInputResult
   | false;
 
+// 【補足】awaitSessionStartHooks が渡されなかったときの既定値（何もせず即完了）。
 const NOOP_AWAIT_SESSION_START_HOOKS = (_signal?: AbortSignal): Promise<void> =>
   Promise.resolve();
 
+// 【補足】モデルの待ち行列（レート制限等によるキュー待ち）表示が「準備完了」になってから消すまでの猶予（ミリ秒）。
+// MAX_TUI_PROMPT_SUGGESTIONS は TUI に出すプロンプト候補の最大件数。
 const READY_MODEL_QUEUE_CLEAR_DELAY_MS = 1200;
 const MAX_TUI_PROMPT_SUGGESTIONS = 1;
 
+// 【補足】モデルが返したプロンプト候補テキストを行ごとに分割し、空行と重複を除いて最大件数に切り詰める。
 function splitPromptSuggestionLines(suggestion: string): string[] {
   const seen = new Set<string>();
   return suggestion
@@ -383,6 +422,9 @@ function splitPromptSuggestionLines(suggestion: string): string[] {
     .slice(0, MAX_TUI_PROMPT_SUGGESTIONS);
 }
 
+// 【補足】useLocalTuiSessionOrchestrator() の引数。呼び出し元 AppContainer.tsx が、
+// 履歴表示への追加関数（addItem）、各種コールバック（on〜）、スラッシュコマンド/シェルコマンドの実行関数、
+// システムプロンプトの上書き、再開時の初期会話履歴などを渡す。`?` 付きのプロパティは省略可能。
 interface UseLocalTuiSessionOrchestratorOptions {
   changeModel?: LocalTuiSessionSource['changeModel'];
   config: Config;
@@ -440,6 +482,8 @@ interface UseLocalTuiSessionOrchestratorOptions {
   appendSystemPrompt?: string | null;
   initialConversationHistory?: Message[];
   initialSessionTitle?: string;
+  // 【翻訳（原文は中国語）】起動時の再開（Resume）では、再開入口が選択された正確なパスで Writer を作る。
+  // それより先に既定の保存場所（bucket）へ書き込んではならない。
   /** 初始 Resume 由恢复入口按选中的精确路径创建 Writer，禁止先写默认 bucket。 */
   deferInitialTranscriptWriter?: boolean;
   version: string;
@@ -450,6 +494,8 @@ interface UseLocalTuiSessionOrchestratorOptions {
   awaitSessionStartHooks?: (signal?: AbortSignal) => Promise<void>;
 }
 
+// 【補足】クエリイベントがサブエージェント（子）由来かを判定する。parent_tool_use_id が
+// 空でない文字列なら、Agent ツールなどの内側で発生したイベント。メイン会話の扱いと区別するために使う。
 export function isChildScopedQueryEvent(event: QueryEvent): boolean {
   return (
     'parent_tool_use_id' in event &&
@@ -602,10 +648,13 @@ function isSameModelQueueState(
   next: ModelQueueProps,
 ): boolean {
   if (previous === undefined) return false;
+  // 【補足】ModelQueueProps の全プロパティが同じかを浅く比較する。同じなら state 更新（再描画）を省く。
   const keys = Object.keys(next) as Array<keyof ModelQueueProps>;
   return keys.every((k) => previous[k] === next[k]);
 }
 
+// 【補足】model_queue_status イベントを受け、キュー表示用の状態を更新する。
+// ref（描画を伴わない最新値）は常に更新し、内容が変わったときだけ React state を更新して再描画させる。
 function updateActiveModelQueue(
   event: Extract<QueryEvent, { type: 'system' }> & {
     subtype: 'model_queue_status';
@@ -691,6 +740,9 @@ function getHookAttachment(value: unknown): HookAttachment | undefined {
   }
 }
 
+// 【補足】トランスクリプトの書き込み失敗を表す専用エラー。ユーザー向けに、保存先パスと
+// エラーコード（EACCES・ENOSPC など）、対処方法（権限・空き容量の確認）を含むメッセージを作る。
+// formatTuiApiError() では、このエラーは API エラーとして整形せずメッセージをそのまま表示する。
 class TranscriptWriteError extends Error {
   constructor(
     readonly transcriptPath: string,
@@ -716,6 +768,8 @@ function describeTranscriptWriteError(
   );
 }
 
+// 【補足】セッションのトランスクリプトファイルのパスを求める。現在の Writer が同じセッションならそのパス、
+// そうでなければプロジェクトルートとセッション ID から既定パスを計算する。
 function transcriptPathForSession(
   writer: TranscriptWriterHandle | null,
   config: Config,
@@ -729,6 +783,11 @@ function transcriptPathForSession(
       );
 }
 
+// 【補足】モデル API 等のエラーを TUI 表示用の文字列に変換する。
+// 1. トランスクリプト書き込みエラー → そのまま
+// 2. 推論エラーでもエラーコード付きでもない → 汎用の API エラー整形
+// 3. それ以外 → プロバイダー別の表示方法（presentation）でエラーコードと説明を組み立てる
+//    （推論エラーは Qoder プロバイダー以外ではエラーコードを出さない）
 function formatTuiApiError(error: unknown, providerSource?: string): string {
   if (error instanceof TranscriptWriteError) {
     return error.message;
@@ -745,6 +804,11 @@ function formatTuiApiError(error: unknown, providerSource?: string): string {
   );
 }
 
+// 【補足】`!` で始まるシェルコマンド（Bash モード）の実行結果を、会話に入れるメッセージ群に変換する。
+// 入力と出力をメタメッセージ（isMeta: UI には通常表示しない内部メッセージ）として作る。
+// respondToBashCommands 設定が有効かつ正常終了なら shouldQuery=true でモデルに応答させる。
+// そうでなければ「これはユーザーが手動で実行した結果で、応答不要」という注意書き（caveat）を先頭に付け、
+// モデルへの問い合わせは行わない。
 export function buildBashCommandProcessResult(
   outcome: BashCommandOutcome,
   respondToBashCommands = false,
@@ -771,6 +835,16 @@ export function buildBashCommandProcessResult(
   };
 }
 
+// 【補足】ローカル TUI セッションの「司令塔」となるカスタムフック（このファイルの本体）。
+// 呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx。
+// 主な責務:
+//   - 会話メッセージ（messagesRef）の保持と、トランスクリプト（JSONL）への永続化
+//   - ユーザー入力の受け付け（submitUserInput）→ スラッシュ/シェルコマンド判定 → core の query() で
+//     LLM 呼び出し・ツール実行のループを回し、ストリーミングイベントを UI に中継する
+//   - 中断（Esc / AbortController）、自動圧縮（compaction）、巻き戻し（rewind）、セッション再開（resume）
+//   - AI タイトル生成・プロンプト候補生成などのバックグラウンド処理
+// 戻り値は LocalTuiSessionOrchestratorResult（localSession.shared.ts で定義）。
+// 【補足】React の ref（useRef）は「再描画を起こさない可変の箱」。非同期処理から常に最新値を読むため多用している。
 export function useLocalTuiSessionOrchestrator(
   options: UseLocalTuiSessionOrchestratorOptions,
 ): LocalTuiSessionOrchestratorResult {
@@ -804,6 +878,8 @@ export function useLocalTuiSessionOrchestrator(
   const model = useModel(config);
   const application = useCliApplication();
   const sessionSourceRef = useRef<LocalTuiSessionSource | null>(null);
+  // 【補足】config ごとに 1 つの「セッション所有者」オブジェクトを作り、LocalTuiSessionAdapter を遅延生成して保持する。
+  // アダプターは外部（ACP / IDE 連携等）にこのローカルセッションを公開する窓口。`??=` は「未設定なら代入」。
   const sessionOwner = useMemo<{
     config: Config;
     adapter?: LocalTuiSessionAdapter;
@@ -816,6 +892,8 @@ export function useLocalTuiSessionOrchestrator(
       )),
     [sessionOwner],
   );
+  // 【補足】以下の on〜 ラッパー群は、まずアダプター（外部公開用）へ通知し、その後で AppContainer から
+  // 渡されたコールバックへ転送する。両者に同じイベントを届けるための中継。
   const onCoreEvent = useCallback(
     (event: QueryEvent) => {
       sessionOwner.adapter?.handleQueryEvent(event);
@@ -848,6 +926,8 @@ export function useLocalTuiSessionOrchestrator(
     },
     [sessionOwner, forwardLocalAiTitle],
   );
+  // 【補足】入力がスラッシュコマンドかの判定。AppContainer から判定関数が渡されていればそれを優先し、
+  // 無ければ「/ で始まり、コマンド風の文字列か」で判定する。
   const isSlashCommandInput = useCallback(
     (input: string): boolean =>
       classifySlashCommandInput?.(input) ??
@@ -863,12 +943,17 @@ export function useLocalTuiSessionOrchestrator(
   );
   const respondToBashCommands =
     options.settings.merged.respondToBashCommands ?? false;
+  // 【補足】1 回の送信で許すエージェントループの最大ターン数。'unlimited' なら上限なし（undefined）。
   const configuredMaxTurns = settings.merged.ui?.maxTurns;
   const maxTurns =
     configuredMaxTurns === 'unlimited'
       ? undefined
       : (configuredMaxTurns ?? DEFAULT_MAX_TURNS);
 
+  // 【補足】ここから下は、このセッションの可変状態を保持する ref 群。
+  // messagesRef: モデルに送る会話履歴の正本（UI の表示履歴とは別）。
+  // transcriptWriterRef: 会話記録ファイルへの書き込み担当。sessionStateStoreRef: セッション状態（使用量など）の保存先。
+  // pendingTranscriptRecordsRef: まだ書けていない記録のバッファ。
   const messagesRef = useRef<Message[]>(
     initialConversationHistory ? [...initialConversationHistory] : [],
   );
@@ -907,6 +992,8 @@ export function useLocalTuiSessionOrchestrator(
   const transcriptRecordTailRef = useRef<Promise<void>>(Promise.resolve());
   const attachmentCtxRef = useRef<AttachmentToolUseContext | null>(null);
   const startupStaticMemoryReadStateSeededRef = useRef(false);
+  // 【補足】attachmentCtx は「ターン間にモデルへ自動添付するリマインダー等」の状態（既読ファイル、送信済みスキル名、
+  // 計画モードの出入りなど）。初回描画時に一度だけ作り、既存の会話履歴から状態を復元する。
   if (attachmentCtxRef.current === null) {
     const attachmentCtx = createAttachmentContext(
       config.getWorkingDir() ?? process.cwd(),
@@ -924,6 +1011,7 @@ export function useLocalTuiSessionOrchestrator(
   const [queryEventRuntime] = useState(
     () => application?.getQueryEventRuntime?.(),
   );
+  // 【補足】実行中ターンの AbortController。Esc での中断時に abort() し、LLM 呼び出しやツール実行を止める。
   const abortControllerRef = useRef<AbortController | null>(null);
   // The permission hook bridge was created before this tree rendered, so it
   // cannot see the per-turn controller; publish the current turn's abort into
@@ -953,10 +1041,13 @@ export function useLocalTuiSessionOrchestrator(
   // Esc で表示をすぐ待機中に戻すと、中止したターンの後始末が終わる前に、キューの次のターンが始まれる。
   // 表示上のターンを完了できるのはその所有者だけにし、古いターンの後始末が新しいターンを待機中に戻してメインの処理を誤って並行実行するのを防ぐ。
   const projectionTurnOwnerRef = useRef<AbortController | null>(null);
+  // 【補足】activeQueryIdRef: 送信ごとに増える連番。古いクエリの非同期処理が後から結果を反映しないよう、
+  // 自分の ID が最新かどうかを比べるために使う。
   const activeQueryIdRef = useRef(0);
   const aiTitleGenerationRef = useRef<AiTitleGeneration | null>(null);
   const promptSuggestionGenerationRef =
     useRef<PromptSuggestionGeneration | null>(null);
+  // 【補足】設定でプロンプト候補が無効化されたら、実行中の候補生成（fork 方式）を中断する。
   const suggestionsEnabled = settings.merged.promptSuggestionEnabled !== false;
   useEffect(() => {
     if (!suggestionsEnabled && getPromptSuggestionFeatureConfig().forkEnabled) {
@@ -975,6 +1066,7 @@ export function useLocalTuiSessionOrchestrator(
     getPreferredEditorRef.current = getPreferredEditor;
   }, [getPreferredEditor]);
 
+  // 【補足】このセッション用のツールレジストリ（LLM に公開するツール一覧の管理）。
   const rootToolRegistry = useMemo(
     () => new RootToolRegistry(config, () => config.getToolRegistry(), []),
     [config],
@@ -994,6 +1086,9 @@ export function useLocalTuiSessionOrchestrator(
     [config],
   );
 
+  // 【補足】compressionPipeline: コンテキストウィンドウがあふれそうなとき会話を要約・圧縮する処理。
+  // promptAssembler: システムプロンプトを組み立ててキャッシュする部品。Config に登録して他所からも使えるようにする。
+  // hookCoordinator: ユーザー定義フック（PreToolUse / Stop 等）を実行する調整役。フック未設定なら何もしない Noop 版。
   const compressionPipeline = useMemo(
     () =>
       new CompressionPipeline({
@@ -1021,6 +1116,7 @@ export function useLocalTuiSessionOrchestrator(
   );
   useEffect(() => () => hookCoordinator.dispose(), [hookCoordinator]);
 
+  // 【補足】非同期処理から常に最新のインスタンスを参照できるよう ref にも保持する。
   const compressionPipelineRef = useRef(compressionPipeline);
   const hookCoordinatorRef = useRef(hookCoordinator);
   useEffect(() => {
@@ -1042,6 +1138,9 @@ export function useLocalTuiSessionOrchestrator(
       getPromptBuildResult: () => lastPromptBuildResultRef.current,
       getCacheSafeQuerySnapshot: () => lastCacheSafeQuerySnapshotRef.current,
     });
+    // 【補足】Config に「このセッションの実行時機能」を登録する。core 側のツールやコマンド（/rename、worktree 操作など）が
+    // UI 層に直接依存せずに、プロンプトキャッシュ破棄・トランスクリプトパス取得・タイトル保存などを呼べるようにするため。
+    // アンマウント時は undefined を登録して解除する。
     config.registerSessionRuntimeBinding({
       refreshRuntimeContext: ({ refreshTools, refreshSystemPrompt }) => {
         if (refreshTools || refreshSystemPrompt) {
@@ -1085,6 +1184,8 @@ export function useLocalTuiSessionOrchestrator(
     };
   }, [config, promptAssembler]);
 
+  // 【補足】props で渡されたコールバックを ref に写す。useCallback の依存配列に入れずに最新版を呼べるため、
+  // 長寿命の非同期処理（ターン実行中のストリーミング等）が古いクロージャを使い続ける問題を防げる。
   const addItemRef = useRef(addItem);
   const currentModelQueueRef = useRef<ModelQueueProps | undefined>(undefined);
   const readyModelQueueClearTimerRef = useRef<ReturnType<
@@ -1117,6 +1218,7 @@ export function useLocalTuiSessionOrchestrator(
     onLocalAiTitle,
   ]);
 
+  // 【補足】新しいセッションの使用量復元を開始する。前の関門は解放（resolve）してから新しい関門に差し替える。
   const beginSessionUsageHydration = useCallback((sessionId: string) => {
     const currentGate = sessionUsageHydrationRef.current;
     currentGate?.resolve();
@@ -1125,6 +1227,7 @@ export function useLocalTuiSessionOrchestrator(
     return nextGate;
   }, []);
 
+  // 【補足】指定セッションの使用量復元がまだ終わっていなければ、その完了を待つ Promise を返す（終わっていれば undefined）。
   const getPendingSessionUsageHydration = useCallback((sessionId: string) => {
     const gate = sessionUsageHydrationRef.current;
     if (!gate || gate.sessionId !== sessionId || gate.settled) {
@@ -1133,6 +1236,15 @@ export function useLocalTuiSessionOrchestrator(
     return gate.promise;
   }, []);
 
+  // 【補足】ターン完了後に「次のプロンプト候補」をバックグラウンドで生成する。
+  // 手順:
+  //   1. 設定で無効なら何もしない。会話履歴のスナップショットを取る
+  //   2. 使用量復元を待ち、その間に中断・アンマウント・別クエリ開始・セッション切り替えがあれば中止
+  //   3. 実行中の古い候補生成を中断し、ターンの signal と連動する新しい AbortController を作る
+  //   4. tryGeneratePromptSuggestion() でモデルに候補を作らせる（legacy モードではアプリプラグインの指示を含むシステムプロンプトを使う）
+  //   5. 生成中に会話が進んだ・設定が変わった等で結果が古くなっていたら捨て、そうでなければ UI に通知
+  //   6. 最後に使用量を保存し、バックグラウンド要求の集合から外す
+  // `void (async () => {...})()` は「即時実行する非同期関数を待たずに投げる」書き方。
   const generatePromptSuggestionsForTurn = useCallback(
     (
       queryId: number,
@@ -1259,6 +1371,7 @@ export function useLocalTuiSessionOrchestrator(
     [config, getPendingSessionUsageHydration, settings],
   );
 
+  // 【補足】以下 3 つはモデル待ち行列表示の後片付け。準備完了後、少し（1.2 秒）表示を残してから消す。
   const clearReadyModelQueueTimer = useCallback(() => {
     if (readyModelQueueClearTimerRef.current !== null) {
       clearTimeout(readyModelQueueClearTimerRef.current);
@@ -1279,6 +1392,12 @@ export function useLocalTuiSessionOrchestrator(
     }, READY_MODEL_QUEUE_CLEAR_DELAY_MS);
   }, [clearReadyModelQueueTimer, clearActiveModelQueue]);
 
+  // 【補足】AI によるセッションタイトル生成をバックグラウンドで予約する。
+  // - waitForInFlight 指定時は、先行して走っている生成（最初のターン中に description から作る早期生成）の完了を待ち、
+  //   すでにタイトルを書いていれば何もしない
+  // - 自動タイトルが無効、Writer が無い、別セッションの Writer、生成材料（最後の記録 UUID / 説明）が無い場合は中止
+  // - 実行中の古い生成を中断してから新しい生成を開始し、書き込めたら UI（onLocalAiTitle）に通知
+  // - 生成に失敗したら（書き込まなかったら）タイトル生成用のプロンプト回数カウンタを 0 に戻し、次の機会に再試行させる
   const scheduleAiTitleCheck = useCallback(
     (options: ScheduleAiTitleCheckOptions = {}) => {
       const scheduledSessionId = config.getSessionId();
@@ -1388,6 +1507,8 @@ export function useLocalTuiSessionOrchestrator(
     [config, getPendingSessionUsageHydration, sessionOwner],
   );
 
+  // 【補足】メモリファイル（QWEN.md 等）がプロジェクト外のファイルを @import している場合、ユーザーの承認が必要になる。
+  // 未承認の外部インポートがあれば承認ダイアログを開く状態にする。ユーザーが一度閉じた同じ組み合わせ（fingerprint）は再表示しない。
   const refreshExternalImportApproval = useCallback(() => {
     const memoryManager = config.getMemoryContextManager();
     if (!memoryManager) {
@@ -1418,6 +1539,8 @@ export function useLocalTuiSessionOrchestrator(
 
   useEffect(() => {
     const handleMemoryChanged = () => {
+      // 【翻訳（原文は中国語）】MemoryChanged は memory.auto セクションにしか影響しない。
+      // ファイルシステムを読むセクションまで一緒にキャッシュ破棄しないこと。
       // MemoryChanged 只影响 memory.auto，别把读文件系统的 section 一起清掉。
       promptAssembler.clearCache(PROMPT_SECTION_ID.memoryAuto);
       refreshExternalImportApproval();
@@ -1430,6 +1553,7 @@ export function useLocalTuiSessionOrchestrator(
 
   useEffect(
     () =>
+      // 【補足】モデルや権限モードなど実行時設定の変更をトランスクリプトに記録するレコーダーを登録する（戻り値が解除関数）。
       registerTranscriptRuntimeConfigRecorder(
         config,
         () => transcriptWriterRef.current,
@@ -1471,6 +1595,9 @@ export function useLocalTuiSessionOrchestrator(
     };
   }, [config]);
 
+  // 【補足】起動時に読み込んだ静的メモリファイル（QWEN.md など）を「既読」として attachmentCtx の
+  // ファイル読み取り状態に登録する。これにより、同じファイルを再度リマインダーとして添付しない。
+  // 1 回登録できたらフラグを立てて以後は何もしない（completeWhenEmpty: 0 件でも完了扱いにする）。
   const seedStartupStaticMemoryReadState = useCallback(
     ({ completeWhenEmpty = false }: { completeWhenEmpty?: boolean } = {}) => {
       if (startupStaticMemoryReadStateSeededRef.current) return;
@@ -1487,6 +1614,9 @@ export function useLocalTuiSessionOrchestrator(
     [config],
   );
 
+  // 【補足】ファイル履歴（FileHistoryManager のスナップショット）を指定メッセージ時点まで巻き戻す。
+  // 変更・失敗したファイルは「既読キャッシュ」から消し、モデルが古い内容を前提にしないようにする。
+  // 例外時はキャッシュを全消去して安全側に倒す。
   const rewindFiles = useCallback(
     async (messageId: string) => {
       const manager = config.getFileHistoryManager();
@@ -1508,6 +1638,8 @@ export function useLocalTuiSessionOrchestrator(
     [config],
   );
 
+  // 【補足】セッション ID や作業ディレクトリが変わったとき attachmentCtx を作り直す。
+  // 同じセッションの未送信フック出力は新しいコンテキストへ引き継ぐ。
   const rebuildAttachmentContext = useCallback(
     (sessionId: string, cwd: string): AttachmentToolUseContext => {
       const current = attachmentCtxRef.current;
@@ -1534,6 +1666,7 @@ export function useLocalTuiSessionOrchestrator(
     [config, seedStartupStaticMemoryReadState],
   );
 
+  // 【補足】現在の attachmentCtx が同じセッション・同じ cwd なら再利用し、違えば作り直す。
   const ensureAttachmentContext = useCallback(
     (sessionId: string, cwd: string): AttachmentToolUseContext => {
       const current = attachmentCtxRef.current;
@@ -1551,12 +1684,16 @@ export function useLocalTuiSessionOrchestrator(
   }, [seedStartupStaticMemoryReadState]);
 
   useEffect(() => {
+    // 【補足】起動処理の 'memory' 段階が完了したら（メモリファイル読み込み後）既読状態を登録する。
     const startupRuntime = config.getStartupRuntime?.();
     return startupRuntime?.onReady('memory', () => {
       seedStartupStaticMemoryReadState({ completeWhenEmpty: true });
     });
   }, [config, seedStartupStaticMemoryReadState]);
 
+  // 【補足】保留中のトランスクリプト記録のうち、指定セッションの分をまとめて Writer に書き出す。
+  // 書き出せたら最後のメッセージ UUID（会話ツリーの葉）を記録し、次の記録の親 UUID として使う。
+  // 失敗したら取り出した記録を先頭に戻して再試行可能にし、例外を投げ直す。
   const flushPendingTranscriptRecordsWithWriter = useCallback(
     async (sessionId: string, writer: TranscriptWriterHandle) => {
       const recordsForSession = pendingTranscriptRecordsRef.current.filter(
@@ -1597,6 +1734,15 @@ export function useLocalTuiSessionOrchestrator(
     [config],
   );
 
+  // 【補足】トランスクリプト Writer（会話記録ファイルの書き込み担当）を別セッション用に作り直す、このファイルで最も重要な処理の一つ。
+  // 新規セッション開始（/clear 等）、セッション再開（/resume）、巻き戻しなどから呼ばれる。
+  // 大まかな流れ:
+  //   1. 実行中のタイトル生成・候補生成を中断し、裏のモデルリクエストの完了を待つ（最大 30 秒）
+  //   2. 失敗時に戻せるよう、旧 Writer・状態ストア・作業ディレクトリ等をすべて退避する
+  //   3. 新しい SessionStateStore を作る。再開時は保存されていた worktree / プロジェクトルートへ実行環境を切り替える
+  //   4. 新しい Writer を取得し、既存メッセージの記録・使用量の復元・ファイル履歴の復元などを行う
+  //   5. 失敗したら退避しておいた状態へロールバックする
+  // runWithWorkspaceTransition() で包むことで、切り替え中に他の処理がワークスペースを触らないようにしている。
   const rebuildTranscriptWriter = useCallback(
     (
       nextSessionId: string,
@@ -1697,9 +1843,13 @@ export function useLocalTuiSessionOrchestrator(
             `project_root=${effectiveProjectRoot}`,
           );
 
+          // 【補足】再開するセッションのプロジェクトルートへ、ワークスペースと作業ディレクトリを移す。
+          // 以前の worktree 配下のディレクトリはワークスペースから外す（明示的に指定されたものは残す）。
           const restoreToExplicitTranscriptProjectRoot = (
             transcriptProjectRoot: string,
           ) => {
+            // 【翻訳（原文は中国語）】ディレクトリの復元も Writer 切り替えという一連の処理（トランザクション）の一部であり、
+            // 失敗したときは処理開始前のワークスペースにロールバックする。
             // 目录恢复也属于 Writer 事务，失败时使用进入事务前的 workspace 回滚。
             workspaceContext.addDirectories([
               ...(options.targetWorkspaceDirectories ?? []),
@@ -1742,6 +1892,7 @@ export function useLocalTuiSessionOrchestrator(
               clearPromptAssemblerCache: true,
             });
             fileHistoryManagerRef.current = null;
+            // 【翻訳（原文は中国語）】core 側の復元は新しいセッションにだけ影響させる。古い Manager は外側の失敗時ロールバック用に残しておく。
             // Core 恢复只应影响新会话；旧 Manager 保留给外层失败回滚。
             config.setFileHistoryManager(undefined);
           };
@@ -1752,6 +1903,8 @@ export function useLocalTuiSessionOrchestrator(
             | undefined;
           let resumeProjectRoot: string | undefined;
           if (options.restoreExistingSession) {
+            // 【補足】再開時のプロジェクトルートの決定順: 保存された worktree の元 cwd → 明示された originalCwd →
+            // （存在すれば）明示されたトランスクリプトのプロジェクトルート → 現在の worktree の元 cwd → 現在のプロジェクトルート。
             const explicitTranscriptProjectRoot = options.transcriptProjectRoot;
             const explicitTranscriptProjectRootExists =
               !!explicitTranscriptProjectRoot &&
@@ -1802,6 +1955,9 @@ export function useLocalTuiSessionOrchestrator(
             `path=${transcriptPath}`,
           );
           preparedWriter = writer;
+          // 【補足】再開時は保存されていた worktree 状態を復元する（applyResumeWorktreeState）。
+          // 旧形式の保存場所にあるトランスクリプトは、元のプロジェクト側の正しいパスへ移す（migrateLegacyWorktreeTranscript）。
+          // 新規セッションなら現在の worktree 状態をトランスクリプトの最初に記録する。
           let acceptLegacyFileHistorySnapshots = !config.getWorktreeSettings();
           if (options.restoreExistingSession) {
             resumedWorktreeState = options.worktreeSession ?? null;
@@ -1848,6 +2004,8 @@ export function useLocalTuiSessionOrchestrator(
             await recordInitialWorktreeTranscriptState(config, writer);
           }
 
+          // 【補足】ファイル履歴マネージャー: ツールがファイルを編集する前のスナップショットを取り、/rewind でファイルを戻せるようにする仕組み。
+          // スナップショットの記録先を新しい Writer に向け、Config にも登録してツール側から使えるようにする。
           const fileHistoryManager =
             fileHistoryManagerRef.current ??
             new FileHistoryManager({
@@ -1911,6 +2069,8 @@ export function useLocalTuiSessionOrchestrator(
               'reason=writer_rebuilt',
             );
           });
+          // 【補足】既存メッセージを後ろから探し、会話チェーンに参加する最後のメッセージの UUID を「親 UUID」として採用する。
+          // トランスクリプトはメッセージを parentUuid でつないだツリー構造で、次に記録するメッセージはこれを親にする。
           preparedTranscriptParentUuid = null;
           for (let index = existingMessages.length - 1; index >= 0; index--) {
             const message = existingMessages[index];
@@ -1949,6 +2109,8 @@ export function useLocalTuiSessionOrchestrator(
             fileHistoryManager.reset();
           }
 
+          // 【補足】トークン使用量の永続化を新しいセッションの状態ストアに結び付け（復元を含む）、
+          // 前のセッションの永続化処理は短めの待ち時間で後片付けする。終わったら使用量復元の関門を開く。
           const currentStateStore = sessionStateStoreRef.current;
           // Rebuilds run on interactive paths (rewind, `/resume`, history
           // reloads), so the previous session's usage get a short settle
@@ -2027,6 +2189,7 @@ export function useLocalTuiSessionOrchestrator(
               existingMessages,
             );
           }
+          // 【補足】前のセッションの Writer は、保留記録を書き出してから閉じる。閉じたことを記録し、失敗時のロールバックで使う。
           if (previousWriter) {
             try {
               // Pending records retain the session that owned them. Give the old
@@ -2075,6 +2238,9 @@ export function useLocalTuiSessionOrchestrator(
             `state_store_ref=${sessionStateStoreRef.current ? 'present' : 'none'}`,
             `previous_writer_closed=${previousWriterClosed}`,
           );
+          // 【補足】ここからロールバック処理: 新しく作った Writer を閉じ、退避しておいた作業ディレクトリ・ワークスペース・
+          // 状態ストア・ファイル履歴・各カウンタを元に戻してから、エラーを呼び出し元へ再送出する。
+          // 前の Writer をすでに閉じてしまっていた場合は戻せないので null にする。
           const failedWriter = preparedWriter ?? transcriptWriterRef.current;
           if (failedWriter && failedWriter !== previousWriter) {
             try {
@@ -2125,6 +2291,7 @@ export function useLocalTuiSessionOrchestrator(
           }
         }
       });
+      // 【補足】実行中の再構築を集合に登録しておき、終了処理（dispose）で完了を待てるようにする。
       const pending = rebuild.finally(() => {
         writerRebuildsRef.current.delete(pending);
       });
@@ -2141,6 +2308,9 @@ export function useLocalTuiSessionOrchestrator(
     ],
   );
 
+  // 【補足】会話履歴（messagesRef）を丸ごと差し替える。セッション再開・巻き戻し・圧縮・新規セッションで使われる。
+  // setConfigSessionId 指定時は Config のセッション ID も切り替え、失敗したら元の ID に戻す。
+  // 履歴が変わったので attachmentCtx を作り直し、「同じツール呼び出しの繰り返しを許可したキー」もリセットする。
   const replaceMessages = useCallback(
     async (
       messages: Message[],
@@ -2199,6 +2369,7 @@ export function useLocalTuiSessionOrchestrator(
     [config, rebuildAttachmentContext, rebuildTranscriptWriter],
   );
 
+  // 【補足】現在の Writer が指定セッションのものであれば、保留中の記録を書き出す。
   const flushPendingTranscriptRecords = useCallback(
     async (sessionId: string) => {
       const writer = transcriptWriterRef.current;
@@ -2210,6 +2381,10 @@ export function useLocalTuiSessionOrchestrator(
     [flushPendingTranscriptRecordsWithWriter],
   );
 
+  // 【補足】会話を指定メッセージ（targetUuid）の時点まで巻き戻す（/rewind や Esc 2 回押しから使われる）。
+  // core の executeConversationRewind() に処理を任せ、このフック側は adapter で状態の読み取り（readState）、
+  // 確定（commit: 残すメッセージに差し替え）、失敗時の復元（restore: 事前に退避した値へ戻す）を提供する。
+  // Writer がトランスクリプトのスナップショットを読めるなら、ファイル上の履歴から巻き戻し計画を立てる（resolvePlan）。
   const rewindConversation = useCallback(
     async (
       targetUuid: string,
@@ -2293,6 +2468,11 @@ export function useLocalTuiSessionOrchestrator(
     [config, flushPendingTranscriptRecords],
   );
 
+  // 【補足】保留中の記録を書き出せるよう Writer を確保する。
+  // 1. Writer の切り替え中なら、最大 50 回 × 10ms 待って新しい Writer の公開を待つ
+  // 2. 正しいセッションの Writer があれば保留分を書き出して終了
+  // 3. それでも無ければ、保留中でないメッセージを既存履歴として Writer を作り直し（rebuildTranscriptWriter）、保留分を書き出す
+  // 同時に複数回呼ばれても復旧処理は 1 本だけ走るよう、transcriptRecoveryPromiseRef で共有する。
   const recoverTranscriptWriterForPendingRecords = useCallback(
     async (sessionId: string): Promise<void> => {
       if (
@@ -2369,6 +2549,10 @@ export function useLocalTuiSessionOrchestrator(
     [config, flushPendingTranscriptRecords, rebuildTranscriptWriter],
   );
 
+  // 【補足】メッセージをトランスクリプトに記録する入口。いったん保留リストに積んでから、Writer を確保して書き出す。
+  // transcriptRecordTailRef に Promise を連結していくことで、Java の単一スレッド Executor のように記録処理を直列化している。
+  // propagateError=true なら失敗を例外として呼び出し元に返し（ユーザー入力やツール結果など重要な記録向け）、
+  // false なら画面にエラーを表示するだけにする。
   const recordMessages = useCallback(
     async (messages: readonly Message[], propagateError = false) => {
       if (messages.length === 0) return;
@@ -2451,6 +2635,8 @@ export function useLocalTuiSessionOrchestrator(
               ...(agentRegistry && { agentRegistry }),
             } as AttachmentExternalContext)
           : undefined;
+      // 【補足】圧縮で会話が置き換わったら、フォーク（/btw やサブエージェントがプロンプトキャッシュを共有するための
+      // 親リクエストのスナップショット）の会話部分も新しい履歴に差し替える。
       const refreshForkHistory = () => {
         const snapshot = lastCacheSafeQuerySnapshotRef.current;
         if (!snapshot) return;
@@ -2475,6 +2661,9 @@ export function useLocalTuiSessionOrchestrator(
         };
       };
       return {
+        // 【補足】ここから返すオブジェクトが core の applyPostCompact() に渡すコールバック群。
+        // 圧縮後の会話への差し替え、添付（リマインダー）の追加、トランスクリプトの親 UUID の読み書き、
+        // 圧縮完了行の表示などを、このフックの状態に対して行う。
         replaceMessages: (msgs: Message[]) => {
           messagesRef.current = msgs;
           refreshForkHistory();
@@ -2532,6 +2721,8 @@ export function useLocalTuiSessionOrchestrator(
       const compactSessionId = config.getSessionId();
       const compactSignal =
         abortControllerRef.current?.signal ?? new AbortController().signal;
+      // 【補足】圧縮の途中で中断・モデル変更・セッション切り替えが起きていないか確認し、起きていたら例外で中止する。
+      // 古い前提で作った圧縮結果を新しい状態に書き込まないためのガード（例外メッセージは中国語で「会話の対象が変わったため圧縮を取り消した」）。
       const assertCompactCurrent = () => {
         if (
           compactSignal.aborted ||
@@ -2550,6 +2741,8 @@ export function useLocalTuiSessionOrchestrator(
       const requestPrefixMessages = buildStartupMemoryPrefix(
         createStartupMemoryContext(config),
       );
+      // 【補足】通常のターンと同じ条件でシステムプロンプトとツール定義を組み立てる。
+      // 圧縮リクエストをメイン会話と同じ先頭部分にそろえることで、プロンプトキャッシュが効きやすくなる。
       const resolveCompactSystemPrompt = await createTurnPromptResolver({
         agentLoopContext: config,
         sessionId: config.getSessionId(),
@@ -2612,6 +2805,7 @@ export function useLocalTuiSessionOrchestrator(
         }),
       );
 
+      // 【補足】newHistory が無い＝圧縮しなかった（不要・ブロック・失敗）。履歴は変えず、理由などの情報だけ返す。
       if (!result.newHistory) {
         return {
           newHistory: null,
@@ -2691,6 +2885,7 @@ export function useLocalTuiSessionOrchestrator(
     ],
   );
 
+  // 【補足】補足的なメッセージ（コマンド出力・警告など）を会話履歴に追加し、トランスクリプトにも記録する。
   const appendSupplementaryMessages = useCallback(
     async (messages: readonly Message[]) => {
       messagesRef.current.push(...messages);
@@ -2699,6 +2894,8 @@ export function useLocalTuiSessionOrchestrator(
     [recordMessages],
   );
 
+  // 【補足】フックが返した追加コンテキスト（additionalContext）を attachmentCtx のキューに積む。
+  // 次にモデルへリクエストするとき、リマインダー（添付メッセージ）として会話に差し込まれる。
   const queueHookContext = useCallback(
     (
       context: string,
@@ -2726,6 +2923,9 @@ export function useLocalTuiSessionOrchestrator(
     [config, ensureAttachmentContext],
   );
 
+  // 【補足】UI の履歴項目（スラッシュコマンドの入力・出力、警告、エラー、圧縮結果など）を、
+  // トランスクリプトに保存できるメッセージ形式へ変換して記録する。再開時にこれらも復元されるようにするため。
+  // omitFromTranscript が立っている項目は保存しない。
   const recordSupplementaryHistoryItem = useCallback(
     async (item: HistoryItemWithoutId) => {
       if (item.omitFromTranscript) {
@@ -2826,6 +3026,8 @@ export function useLocalTuiSessionOrchestrator(
     [appendSupplementaryMessages, isCommandStyleInput],
   );
 
+  // 【補足】セッション ID が変わった（または初回描画）のに Writer がまだ無い場合、初期 Writer を作る。
+  // 起動時の再開待ち中や、すでに切り替え中・作成済みなら何もしない。
   const currentSessionId = config.getSessionId();
   useEffect(() => {
     if (isUnmountedRef.current || waitingForInitialResumeRef.current) return;
@@ -2848,6 +3050,11 @@ export function useLocalTuiSessionOrchestrator(
     });
   }, [currentSessionId, rebuildTranscriptWriter]);
 
+  // 【補足】セッション終了時の後片付け。何度呼ばれても同じ Promise を返す（冪等）。
+  // 1. アンマウント済みにし、外部アダプターの解放、各種バックグラウンド処理と実行中ターンの中断を行う
+  // 2. 進行中の Writer 再構築の完了を待つ
+  // 3. 裏のモデルリクエストを最大 30 秒待ち、使用量を保存してから Writer を閉じる
+  // registerCleanup() で CLI 終了時のクリーンアップにも登録され、React のアンマウント時にも呼ばれる。
   const dispose = useCallback((): Promise<void> => {
     if (disposePromiseRef.current) return disposePromiseRef.current;
     isUnmountedRef.current = true;
@@ -2863,6 +3070,8 @@ export function useLocalTuiSessionOrchestrator(
     abortControllerRef.current = null;
     const backgroundModelRequests = [...backgroundModelRequestsRef.current];
     disposePromiseRef.current = (async () => {
+      // 【翻訳（原文は中国語）】初期化・再開（Resume）・Writer の復旧はいずれも、確定かロールバックを先に済ませてから、
+      // 最終的に保持しているリソースを閉じなければならない。
       // 初始化、Resume 和恢复 Writer 都必须先提交或回滚，再关闭最终持有的资源。
       await Promise.allSettled([...writerRebuildsRef.current]);
       sessionUsageHydrationRef.current?.resolve();
@@ -2908,6 +3117,8 @@ export function useLocalTuiSessionOrchestrator(
     };
   }, [dispose]);
 
+  // 【補足】ターンごとのシステムプロンプトを解決する関数を作る。カスタム/追加システムプロンプト、メインエージェント定義などを反映し、
+  // 組み立て結果は lastPromptBuildResultRef に保存してフォーク（サブエージェント）から参照できるようにする。
   const createLocalTurnPromptResolver = useCallback(
     () =>
       createTurnPromptResolver({
@@ -2928,6 +3139,7 @@ export function useLocalTuiSessionOrchestrator(
     [appendSystemPrompt, config, promptAssembler, systemPromptOverride],
   );
 
+  // 【補足】直近のシステムプロンプト組み立て結果を返す。まだ無ければその場で組み立てる（失敗時は undefined）。
   const ensurePromptBuildResult = useCallback(async () => {
     const cached = lastPromptBuildResultRef.current;
     if (cached) {
@@ -2948,6 +3160,8 @@ export function useLocalTuiSessionOrchestrator(
     }
   }, [config, createLocalTurnPromptResolver]);
 
+  // 【補足】現在の会話・システムプロンプト・ツール定義からリクエストのトークン数を見積もり、
+  // ステータスバーのコンテキスト使用量表示を更新する（セッション再開後などに呼ばれる）。
   const refreshContextTokenCount = useCallback(async () => {
     // A resume installs another history and may restore another model. Never
     // reuse the outgoing session's request snapshot or boundary fragment count.
@@ -2978,6 +3192,13 @@ export function useLocalTuiSessionOrchestrator(
     sessionStatsService.setLastPromptTokenCount(count.tokens);
   }, [config, createLocalTurnPromptResolver]);
 
+  // 【補足】1 回のユーザー送信を処理する中核関数（submitQuery から呼ばれる）。
+  // おおまかな流れ:
+  //   1. 入力を画面に即時表示（early echo）し、AbortController・プロンプト ID などを準備する
+  //   2. SessionStart フックや起動準備の完了を待つ
+  //   3. スラッシュコマンド / シェルコマンド / 通常プロンプトを判定して入力を処理する
+  //   4. 通常プロンプトなら core の query() を実行し、ストリーミングされるイベントを UI・トランスクリプトに反映する
+  //   5. 完了後にタイトル生成・プロンプト候補生成などを予約し、後片付けをする
   const executeSubmitQuery = useCallback(
     async (
       userQuery: PartListUnion,
@@ -3041,12 +3262,15 @@ export function useLocalTuiSessionOrchestrator(
       const hasImmediateModelIntent =
         useRawInputPath ||
         (effectiveCommandMode === 'prompt' && !isCommandStyleInput(promptText));
+      // 【補足】画面上の実行状態（スピナー等）をターン開始に切り替え、このターンを表示上の所有者として記録する。
+      // Stop フックの結果集計用オブジェクトも初期化する。
       runtimeProjectionRef.current.startTurn({
         modelTurnActive: hasImmediateModelIntent,
       });
       projectionTurnOwnerRef.current = turnAbortController;
       clearActiveModelQueue();
       stopHookAccRef.current = { hookErrors: [], preventedContinuation: false };
+      // 【補足】このターンの業務情報（セッション ID、プロンプト、モデル等）を作る。リクエストのタグ付け・計測に使われる。
       const turnBusinessInfo = await createQueryBusinessInfo(
         config.getSessionId(),
         promptText,
@@ -3063,6 +3287,12 @@ export function useLocalTuiSessionOrchestrator(
         requestConfigReady = true;
       };
       let shouldRestorePromptAfterReadinessFailure = false;
+      // 【補足】最初のモデルリクエストを送ってよい状態になるまで待つ。
+      // - SessionStart フックと、リクエスト用設定（認証・モデル一覧など）の準備を並行して待つ（Promise.all）
+      // - 300ms を超えたら「起動待ち中」を UI に通知する
+      // - 待っている間にモデルやセッションが変わったら false（このターンは中止）
+      // - 画像を参照する @ メンションがあるのに現在のモデルが画像非対応なら、警告を出して false
+      // - 失敗時はエラーを表示し、入力欄にプロンプトを戻すフラグを立てる
       const waitForStartupReadiness = async (): Promise<boolean> => {
         const readinessNoticeTimer = setTimeout(() => {
           onStartupWaitingChange?.(true);
@@ -3139,6 +3369,7 @@ export function useLocalTuiSessionOrchestrator(
         }
       };
 
+      // 【補足】準備に失敗/中断したら、このターンが所有している表示状態だけを後片付けして終了する。
       if (!isSlashPrompt && !(await waitForStartupReadiness())) {
         if (projectionTurnOwnerRef.current === turnAbortController) {
           projectionTurnOwnerRef.current = null;
@@ -3156,6 +3387,8 @@ export function useLocalTuiSessionOrchestrator(
       }
 
       if (!isSlashPrompt) {
+        // 【補足】前のターンの記録が書けずに保留されていたら、新しいターンを始める前に Writer を復旧して書き出す。
+        // 復旧できなければトランスクリプト書き込みエラーとしてターンを失敗させる（記録が欠けたまま進めないため）。
         await transcriptRecordTailRef.current;
         if (
           pendingTranscriptRecordsRef.current.some(
@@ -3181,6 +3414,8 @@ export function useLocalTuiSessionOrchestrator(
         }
       }
 
+      // 【補足】モデルに問い合わせる直前の最終確認: 組織の管理ポリシー（managed policy）の読み込み完了を待ち、
+      // 現在の権限モード（例: YOLO/auto-edit）がポリシーで禁止されていれば PermissionModeUnavailableError で拒否する。
       const prepareFirstModelRequest = async () => {
         if (signal.aborted) return;
         await config.getProcessPermissionManager()?.getManagedPolicy().whenReady?.();
@@ -3194,6 +3429,7 @@ export function useLocalTuiSessionOrchestrator(
         await prepareFirstModelRequest();
       }
 
+      // 【補足】このクエリの連番。非同期処理の最後に自分がまだ最新かを確かめるのに使う。
       const queryId = ++activeQueryIdRef.current;
 
       const isInitialAgentTurn = !hasRunAgentQueryRef.current;
@@ -3216,6 +3452,8 @@ export function useLocalTuiSessionOrchestrator(
           );
         }
       }
+      // 【補足】AI タイトル生成の実行タイミング（cadence）を計画する。人間のプロンプトが一定回数に達したときに生成し、
+      // 1 回目の実プロンプトでは送信直後に description（プロンプト本文）から早期生成して仮タイトルを置き換える。
       const shouldCountTowardsAiTitleCadence =
         options?.countTowardsAiTitleCadence === true;
       const isCommandStylePrompt =
@@ -3253,6 +3491,7 @@ export function useLocalTuiSessionOrchestrator(
         : undefined;
 
       let didEchoUserInput = earlyEchoed;
+      // 【補足】ユーザー入力を画面に表示し、購読者（外部アダプター等）に入力イベントを通知する。1 回しか実行しない。
       const echoUserInput = () => {
         if (didEchoUserInput || (!promptText.trim() && !inputContentBlocks)) {
           return;
@@ -3293,6 +3532,8 @@ export function useLocalTuiSessionOrchestrator(
         );
       const toolRegistry = config.getToolRegistry();
 
+      // 【補足】リマインダー添付の生成に必要な外部情報（MCP サーバーの指示文・遅延ロード状態、メモリ、権限モード、
+      // 計画ファイルの場所、ツール/エージェント一覧）をまとめたオブジェクトを作る。
       const buildAttachmentExternalContext = (): AttachmentExternalContext => {
         const mcpManager = config.getMcpClientManager();
         const agentRegistry = config.getAgentRegistry?.();
@@ -3331,6 +3572,11 @@ export function useLocalTuiSessionOrchestrator(
         config.getSessionId(),
         cwd,
       );
+      // 【補足】入力処理パイプライン（core の executeUserInput）を通す経路。
+      // 入力をコマンドキューに変換し、@ メンションの展開、UserPromptSubmit フック、スラッシュコマンド（onSlashCommand）、
+      // シェルコマンド（onBashCommand）、リマインダー添付の生成などを行い、
+      // 会話に追加するメッセージ群と「モデルに問い合わせるか（shouldQuery）」を返してもらう。
+      // useInputProcessor が false の場合（rawInput 経路）はこの処理をせず、入力をそのままモデルに送る。
       if (options?.useInputProcessor === true && !signal.aborted) {
         try {
           const processorPrompt =
@@ -3380,6 +3626,11 @@ export function useLocalTuiSessionOrchestrator(
                 taskId: requestSetId,
                 querySource: 'tui',
                 onQuery: async () => {},
+                // 【補足】スラッシュコマンドの結果を入力処理パイプライン用の形に変換する。
+                // - false: コマンドとして認識されなかった → 通常プロンプトとして扱う
+                // - null 等: ローカルで完結したコマンド → モデル問い合わせなし
+                // - submit_prompt: コマンドがプロンプトを生成した（カスタムコマンド等）→ それをユーザーメッセージとしてモデルへ
+                // - schedule_tool + postSubmitPrompt: ツール実行後に送るプロンプトがある → 同様にモデルへ
                 onSlashCommand: async (input) => {
                   const result = await onSlashCommand?.(
                     input,
@@ -3552,6 +3803,9 @@ export function useLocalTuiSessionOrchestrator(
             }
           }
 
+          // 【補足】入力処理が作ったメッセージを会話履歴に追加し、トランスクリプトに記録し、イベントを中継する。
+          // 記録に失敗したら、残りのメッセージも履歴と保留リストに入れてから例外を投げる（後で復旧時に書き出せるように）。
+          // フック結果やターン中に割り込んだユーザー入力（queued_command）は、この位置で画面にも表示する。
           for (const [index, msg] of processed.messages.entries()) {
             if (
               msg.type === 'user' &&
@@ -3642,6 +3896,8 @@ export function useLocalTuiSessionOrchestrator(
       // priorHistory に独立した isMeta の項目として置くと、自動圧縮が過去履歴と一緒に要約し、画像が失われる。
       // agent-loop.ts が保護するのは最後のユーザーメッセージだけで、圧縮後の復元にもインライン画像を戻す処理はない。
       // processor.ts の processTextPrompt と同じ方式。
+      // 【補足】rawInput 経路で貼り付け画像がある場合、孤立した（本文から参照されていない）画像を除き、
+      // セッション専用の一時ディレクトリに保存して、モデル入力用の画像ブロックとメタ情報テキストに変換する。
       let pastedImageContentBlocks: readonly ModelInputContentBlock[] = [];
       let pastedImageMetadataTexts: string[] = [];
       const pastedContents = submissionPastedContents;
@@ -3671,6 +3927,8 @@ export function useLocalTuiSessionOrchestrator(
         }
       }
 
+      // 【補足】モデルに渡すプロンプト本体を決める。入力処理済みならメッセージは履歴に入っているので文字列のみ、
+      // そうでなければ渡された contentBlocks、または「テキスト + 貼り付け画像」の配列、最後に単なる文字列。
       let queryPrompt: ModelStreamUserContent;
       if (didProcessInput) {
         queryPrompt = promptText;
@@ -3687,6 +3945,7 @@ export function useLocalTuiSessionOrchestrator(
       const pendingDurableInputAttachments: Array<
         Extract<Message, { type: 'attachment' }>
       > = [];
+      // 【補足】このユーザーメッセージの時点のファイル状態をスナップショットとして保存する（後で /rewind で戻せるように）。
       if (fileHistoryManagerRef.current) {
         await fileHistoryManagerRef.current.makeSnapshot(userMessageUuid);
       }
@@ -3715,6 +3974,9 @@ export function useLocalTuiSessionOrchestrator(
           restoreRawInputDeltaState = undefined;
         }
       };
+      // 【補足】rawInput 経路では入力処理パイプラインを通らないため、ここでリマインダー添付（スキル一覧、計画モード、
+      // TODO、メモリなど）を自分で生成する。添付の差分状態は事前にスナップショットしておき、
+      // 添付がモデルに届く前にターンが終わった場合は後で元に戻せるようにする（restoreRawInputDeltaState）。
       if (useRawInputPath && attachmentCtx && !signal.aborted) {
         restoreRawInputDeltaState = snapshotAttachmentDeltaState(attachmentCtx);
         try {
@@ -3827,6 +4089,7 @@ export function useLocalTuiSessionOrchestrator(
         );
       }
 
+      // 【補足】ここからがエージェントループ本体の実行。terminal は query() の最終結果（終了理由・エラーなど）。
       let terminal: Terminal | undefined;
       let errorProviderSource: string | undefined;
       let hasTopLevelAssistantResponseForTurn = false;
@@ -3898,6 +4161,14 @@ export function useLocalTuiSessionOrchestrator(
           // セッションの既定モデルは select が参照する。
           if (!signal.aborted)
             consumeCommandContinuations(options?.queuedCommands ?? []);
+          // 【補足】core の query()（エージェントループ）に渡すオプション一式。主なもの:
+          // - prompt / messages: 今回の入力と会話履歴（messagesRef.current を直接渡し、ループ内で追記される）
+          // - resolveSystemPrompt / toolRegistry / toolExecutor: システムプロンプトとツール
+          // - compressionPipeline / onCompressionCompleted: 自動圧縮とその後処理
+          // - hookCoordinator / attachmentCtx: フックとリマインダー添付
+          // - signal: Esc で中断するための AbortSignal
+          // 末尾の `satisfies Parameters<typeof query>[0]` は「query の第 1 引数の型に合うか」をコンパイル時に検査する構文
+          // （型を広げずに検査だけする。Java には直接の対応がない）。
           const loopOptions = {
             turnHookFactories: config.turnHookFactories,
             businessInfo: turnBusinessInfo,
@@ -3952,6 +4223,14 @@ export function useLocalTuiSessionOrchestrator(
             eventBus: queryEventRuntime,
           } satisfies Parameters<typeof query>[0];
           hasRunAgentQueryRef.current = true;
+          // 【補足】query() は非同期ジェネレーター（AsyncGenerator）で、Java の Iterator を非同期にしたもの。
+          // generator.next() を await するたびにイベント（ストリームの差分、アシスタントメッセージ、ツール結果、添付など）が 1 つ届き、
+          // done=true になると戻り値（Terminal）が得られる。ここではイベントの種類ごとに:
+          //   - request_start / stream_event / assistant_block → 実行中表示（runtimeProjection）を更新
+          //   - assistant / user(tool_result) / attachment → 表示更新、Stop フック結果の集計、割り込み入力の表示
+          //   - それ以外の永続的なメッセージ → 会話履歴に追加し、使用量を記録し、トランスクリプトに書き込む
+          // トランスクリプト書き込みに失敗したらターンを中断するが、ループの中止処理は最後まで流して実行済みのツール結果を残す。
+          // sessionIdContext.run() は AsyncLocalStorage（Java の ThreadLocal に近い）で現在のセッション ID を伝搬させる。
           terminal = await sessionIdContext.run(
             config.getSessionId(),
             async () => {
@@ -3983,6 +4262,7 @@ export function useLocalTuiSessionOrchestrator(
                     errorProviderSource = event.modelError?.providerSource;
                   }
                   switch (event.type) {
+                    // 【補足】子（サブエージェント）由来のイベントは isChildScoped で区別し、メイン会話の表示や履歴には反映しない。
                     case 'request_start':
                       clearActiveModelQueue();
                       runtimeProjectionRef.current.handleRequestStart();
@@ -4136,6 +4416,7 @@ export function useLocalTuiSessionOrchestrator(
                         if (event.type === 'assistant') {
                           clearActiveModelQueue();
                         }
+                        // 【補足】同じ UUID のメッセージがすでに履歴にあれば（入力処理で追加済みの添付など）二重に追加・記録しない。
                         const isAlreadyInRuntimeHistory =
                           isDuplicateRuntimeMessage(event);
                         if (isAlreadyInRuntimeHistory) {
@@ -4205,6 +4486,8 @@ export function useLocalTuiSessionOrchestrator(
                 consumerFailure = { error };
                 throw error;
               } finally {
+                // 【補足】ループが最後まで進まずに抜けた（例外・早期 return）場合は、ジェネレーターを明示的に閉じて
+                // query() 側の finally（後片付け）を実行させる。消費側の例外なら generator.throw() でループ側にも伝える。
                 if (!result?.done) {
                   try {
                     if (consumerFailure)
@@ -4226,6 +4509,8 @@ export function useLocalTuiSessionOrchestrator(
             skipEmptyAssistant: true,
           });
 
+          // 【補足】ループ終了後、ストリーミング中に表示していた途中経過を確定した履歴項目として書き出し、
+          // Stop フックのエラー・継続阻止などの集計結果があれば要約行を表示する。
           const stopAcc = stopHookAccRef.current;
           if (stopAcc) {
             const summaryItem = buildStopHookSummaryHistoryItem(stopAcc);
@@ -4276,6 +4561,7 @@ export function useLocalTuiSessionOrchestrator(
             runtimeProjectionRef.current.recordTurnEnd('cancelled');
           }
 
+          // 【補足】最大ターン数に達して止まった場合は、履歴は保持されていることと続け方を警告として表示する。
           if (terminal?.reason === 'max_turns' && maxTurns !== undefined) {
             addItemRef.current(
               {
@@ -4287,6 +4573,7 @@ export function useLocalTuiSessionOrchestrator(
           }
 
           if (terminal) {
+            // 【補足】正常にターンが終わったときだけ、次のプロンプト候補を生成する。
             if (terminal.reason === 'end_turn' && shouldRunAgentQuery) {
               generatePromptSuggestionsForTurn(
                 queryId,
@@ -4340,6 +4627,9 @@ export function useLocalTuiSessionOrchestrator(
           );
         }
       } finally {
+        // 【補足】ターン終了時の後片付け（成功・失敗・中断のいずれでも実行）:
+        // 未使用のコマンド継続情報の破棄、モデルに届かなかった添付の差分状態の巻き戻し、使用量の保存、
+        // このターンが所有する AbortController と表示状態の解放、ターン完了通知、AI タイトル生成の判定と予約。
         discardCommandContinuations(options?.queuedCommands ?? []);
         restoreRawInputDeltaState?.([...deliveredRawInputAttachments]);
         if (turnStore) {
@@ -4365,6 +4655,7 @@ export function useLocalTuiSessionOrchestrator(
           // 入力イベントの購読者でエラーが起きても、ローカル実行を止めない。
         }
 
+        // 【補足】「中断されず、正常終了し、トップレベルのアシスタント応答があった」ターンだけをタイトル生成のカウントに含める。
         const isSuccessfulTurn =
           terminal?.reason === 'end_turn' &&
           !turnCancelledRef.current &&
@@ -4419,6 +4710,9 @@ export function useLocalTuiSessionOrchestrator(
   // are covered without nesting every existing preparation and execution path.
   // 入力処理の外側で送信全体の終了を扱う。
   // 早期終了も含めながら、準備や実行の既存経路をすべて入れ子にするのを避ける。
+  // 【補足】submitQuery: 送信 1 回分の AbortController と requestSetId を作り、executeSubmitQuery を実行する外側のラッパー。
+  // executeSubmitQuery 内のどこで例外が出ても、ここでエラー表示と表示状態の後片付けをまとめて行う。
+  // 権限モードがポリシーで禁止されていた場合（PermissionModeUnavailableError）は外部にも送信失敗を通知する。
   const submitQuery = useCallback(
     async (userQuery: PartListUnion, options?: SubmitQueryOptions) => {
       const submittedAtMs = performance.now();
@@ -4486,6 +4780,8 @@ export function useLocalTuiSessionOrchestrator(
     ],
   );
 
+  // 【補足】ユーザーが入力欄から送信したときの入口。入力処理パイプラインを使い（useInputProcessor: true）、
+  // AI タイトル生成のカウント対象にする。プログラムから送るプロンプト（/goal など）は submitQuery を直接使う。
   const submitUserInput = useCallback(
     async (input: string, options?: SubmitUserInputOptions) => {
       await submitQuery(input, {
@@ -4503,6 +4799,9 @@ export function useLocalTuiSessionOrchestrator(
     [submitQuery],
   );
 
+  // 【補足】Esc などでの中断処理。実行中（応答中・確認待ち）または中断可能な処理がある場合に、
+  // AbortController を abort し、実行中のツール呼び出しとターン表示をキャンセルし、入力欄へフォーカスを戻す。
+  // 二重に中断しないよう turnCancelledRef で 1 回に限定する。
   const cancelOngoingRequest = useCallback(() => {
     const streamingState = runtimeProjectionRef.current.getStreamingState();
     const hasAbortableOperation =
@@ -4582,6 +4881,11 @@ export function useLocalTuiSessionOrchestrator(
     [],
   );
 
+  // 【補足】外部インポート承認ダイアログでの選択を処理する。
+  // - 常に承認: プロジェクト設定に承認を保存（失敗したら何もしない）
+  // - 今回だけ承認: そのまま進む
+  // - 拒否: 同じ組み合わせを再表示しないよう fingerprint を覚えてダイアログを閉じる
+  // 承認した場合はメモリマネージャーに外部インポートを解決（読み込み）させる。
   const handleExternalImportApproval = useCallback(
     (result: ExternalImportApprovalResult) => {
       const currentFingerprint = getExternalImportFingerprint(
@@ -4625,11 +4929,14 @@ export function useLocalTuiSessionOrchestrator(
     [config, externalImportApprovalState.pendingImports],
   );
 
+  // 【補足】会話履歴を直接読み書きするための関数（スラッシュコマンド等から使われる）。
   const getMessages = useCallback(() => messagesRef.current, []);
   const setMessages = useCallback((updater: (prev: Message[]) => Message[]) => {
     messagesRef.current = updater(messagesRef.current);
   }, []);
 
+  // 【補足】このフックが外部（AppContainer やスラッシュコマンド）に公開する操作と状態の一覧。
+  // 型は localSession.shared.ts の LocalTuiSessionOrchestratorResult。
   const runtime = {
     dispose,
     submitUserInput,
@@ -4659,6 +4966,9 @@ export function useLocalTuiSessionOrchestrator(
   };
   // The existing native owner commits its sources. The UI never builds SessionState.
   // 既存のネイティブの管理側が情報源を確定し、画面側では SessionState を組み立てない。
+  // 【補足】毎回の描画後（DOM 反映直後、useEffect より先）に、外部公開用アダプターが参照する情報源を最新に更新し、
+  // アダプターに同期させる。依存配列が無いので描画のたびに実行される。
+  // `get projection()` はゲッターで、参照されるたびに最新の runtimeProjection を返す。
   useLayoutEffect(() => {
     sessionSourceRef.current = {
       config,
@@ -4687,6 +4997,9 @@ export function useLocalTuiSessionOrchestrator(
   return { ...runtime, getSession };
 }
 
+// 【補足】以下はファイル内部のヘルパー関数群。
+// extractInputContentBlocks: ユーザー入力（PartListUnion: Gemini SDK 形式のパーツ）と貼り付け画像から、
+// 外部へ通知する入力イベント用のコンテンツブロックを作る。画像が 1 つも無ければ undefined（テキストだけなら不要）。
 function extractInputContentBlocks(
   content: PartListUnion,
   pastedContents?: Record<number, PastedContent>,
@@ -4701,6 +5014,7 @@ function extractInputContentBlocks(
     : undefined;
 }
 
+// 【補足】文字列・単一パーツ・パーツ配列のいずれでも受け取り、ModelInputContentBlock の配列に正規化する。
 function partListUnionToMirrorContentBlocks(
   content: PartListUnion,
 ): ModelInputContentBlock[] {
@@ -4716,6 +5030,8 @@ function partListUnionToMirrorContentBlocks(
     .filter((block): block is ModelInputContentBlock => block !== null);
 }
 
+// 【補足】1 つのパーツを変換する。text ブロック、image ブロック、Gemini 形式の inlineData（base64 画像）に対応し、
+// それ以外は null（捨てる）。mimeType が無ければ image/png とみなす。
 function partToMirrorContentBlock(
   part: unknown,
 ): ModelInputContentBlock | null {
@@ -4754,6 +5070,8 @@ function partToMirrorContentBlock(
   };
 }
 
+// 【補足】貼り付け内容から画像ブロックを作る。並び順は「本文中のプレースホルダーに現れた順」→
+// 「本文に出てこない残りの画像を ID 昇順」。中身が空の画像は除く。
 function pastedContentsToMirrorImageBlocks(
   pastedContents: Record<number, PastedContent>,
   promptText: string,
@@ -4787,6 +5105,8 @@ function pastedContentsToMirrorImageBlocks(
   });
 }
 
+// 【補足】型ガード関数（戻り値型 `source is ...`）。true を返すと、呼び出し側で source がその型として扱われる。
+// base64（mediaType と data が文字列）か url（url が文字列）の形式なら画像ソースとみなす。
 function isImageSource(source: unknown): source is ModelImageBlock['source'] {
   if (source == null || typeof source !== 'object') {
     return false;
@@ -4805,6 +5125,8 @@ function isImageSource(source: unknown): source is ModelImageBlock['source'] {
   return record['type'] === 'url' && typeof url === 'string';
 }
 
+// 【補足】未承認の外部インポート一覧から、順序に依存しない識別文字列（fingerprint）を作る。
+// ユーザーが拒否した組み合わせと同じかを判定し、同じダイアログを繰り返し表示しないために使う。
 function getExternalImportFingerprint(
   pendingImports: ReadonlyArray<
     ExternalImportApprovalState['pendingImports'][number]

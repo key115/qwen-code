@@ -41,11 +41,22 @@ import java.util.regex.Pattern;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: Hosted Harness プール（HarnessPoolConnector）の結合テスト（IT）。
+// モックを使わず、本物の構成要素を起動して検証する:
+//   - Harness: qwen CLI（Node.js）を `serve --profile hosted-harness` で子プロセスとして 2 つ（pool-a, pool-b）起動
+//   - コントロールプレーン: ManagedAgentServerApplication（Spring Boot）を同じ JVM 内で起動
+//   - DB: 本物の MySQL 8.4（接続先はシステムプロパティ mysql.url / mysql.user で指定）
+// 実行には -Dqwen.cli.entry（CLI のエントリースクリプト）と -Dmysql.url 等が必須（required() 参照）。
+// LLM は呼ばないので、モデルの接続先は到達不能なダミー（127.0.0.1:9）にしてある。
+// 検証の主眼: テナント・セッションの配置（Placement）がワーカー間で正しく分散・固定されること、ドレインや
+// アイドル停止（suspension）でセッションを取り消さずに別ワーカーへ引き継げること、古い書き込み権（writer grant）が
+// 引き継ぎ後に無効になること（フェンス）。
 class HostedHarnessPoolMySqlIT {
     private static final String TOKEN = "hosted-pool-local-fixture-token";
     private static final String BINDING_KEY = "pool-binding-key-0123456789abcdef0123456789abcdef";
     private static final String WORKSPACE = "hosted-pool-fixture-workspace";
     private static final String DIGEST = "sha256:" + "a".repeat(64);
+    // 【補足】Harness プロセスのログから待ち受けポートを抜き出す正規表現（--port 0 で OS に空きポートを選ばせるため）。
     private static final Pattern LISTENING = Pattern.compile("listening on http://127\\.0\\.0\\.1:(\\d+)");
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
@@ -57,6 +68,15 @@ class HostedHarnessPoolMySqlIT {
     private HarnessPoolConnector pool;
     private JdbcTemplate jdbc;
 
+    // 【補足】一連のシナリオ:
+    //   1. 2 テナント × 2 セッションを作ると、各テナントのセッションが pool-a と pool-b に分散して配置される
+    //   2. 既存セッションの再ロードは同じ接続・同じ配置を返す。別テナントからは同じセッション ID でも存在しない扱い
+    //   3. 接続中・未接続どちらの経路で回復状態を調べても同じ結果。Harness へのトークンなし直接アクセスは 401
+    //   4. pool-a をドレインすると、アイドルセッションは解放（release 記録 2 件・ヘッドは SEALED）され、古い書き込み権は
+    //      harness_placement_released で拒否される
+    //   5. 再ロードで pool-b へ引き継がれ（epoch + 1、別の bootId）、古い書き込み権は writer_credential_invalid になる
+    //   6. セッションは 4 件とも ACTIVE のまま（ドレインでセッションを取り消さない）
+    //   7. pool-b もドレインすると受け付け先がなくなり、解放済みセッションへの操作は 503 harness_pool_unavailable
     @Test
     @Timeout(120)
     void realProcessesKeepTenantPlacementAndReleaseIdleOwnersWithoutCancellingSessions() throws Exception {
@@ -89,6 +109,7 @@ class HostedHarnessPoolMySqlIT {
         assertThat(jdbc.queryForObject("SELECT VERSION()", String.class)).startsWith("8.4.");
         var settings = spring.getBean(ManagedAgentProperties.class);
         settings.getSessionStore().setBaseUrl("http://127.0.0.1:" + spring.getWebServer().getPort());
+        // 【補足】上は Harness から見た Session Store（コントロールプレーン）の URL。ポートは起動後に決まるので後から設定する。
         var placements = spring.getBean(JdbcHarnessPlacementStore.class);
         // The wired bean is the SdkHarnessBoundary decorator, so asking Spring
         // for the concrete pool type finds nothing; resolve the owner instead.
@@ -173,6 +194,9 @@ class HostedHarnessPoolMySqlIT {
                 String.class, tenantA, a1)).isEqualTo("ACTIVE");
     }
 
+    // 【補足】pool-a はアイドル停止までの時間を 150ms と短く、pool-b は 60 秒にして起動する。
+    // pool-a のセッションがアイドルで正常に停止（clean suspension）して RELEASED になれば、書き込みリース期限前でも
+    // 健全な pool-b が引き継げる（リース期限切れを待たなくてよい）ことを検証する。引き継ぎ後、古い書き込み権は無効。
     @Test
     @Timeout(120)
     void cleanSuspensionLetsAHealthySuccessorTakeOverBeforeLeaseExpiry() throws Exception {
@@ -206,6 +230,7 @@ class HostedHarnessPoolMySqlIT {
         assertThat(jdbc.queryForObject("SELECT VERSION()", String.class)).startsWith("8.4.");
         var settings = spring.getBean(ManagedAgentProperties.class);
         settings.getSessionStore().setBaseUrl("http://127.0.0.1:" + spring.getWebServer().getPort());
+        // 【補足】上は Harness から見た Session Store の URL を、起動後に決まったポートで設定している。
         var placements = spring.getBean(JdbcHarnessPlacementStore.class);
         pool = (HarnessPoolConnector) HostedGateTestSupport.connectorOwning(
                 spring.getBean(HarnessConnector.class));
@@ -243,6 +268,10 @@ class HostedHarnessPoolMySqlIT {
                 String.class, tenant, session)).isEqualTo("ACTIVE");
     }
 
+    // 【補足】work pull（ワーカーがコントロールプレーンへ作業をポーリングで取りに来る方式）の検証。
+    // 両 Harness に作業 URL（QWEN_MANAGED_HARNESS_WORK_URL）を渡すため、コントロールプレーンのポートを事前に確保して固定する。
+    // pool-a をドレインして解放されたセッションは、プッシュ経路では引き継がず需要（demand）だけ記録し、
+    // ポーリングしてきた pool-b が取得（claim）する。取得後の書き込み権取得で需要と予約の列が消え、pool-b に接続されることを確認する。
     @Test
     @Timeout(120)
     void aPollingMemberClaimsAReleasedSessionAndItsWriterConsumesTheClaim() throws Exception {
@@ -323,6 +352,12 @@ class HostedHarnessPoolMySqlIT {
                 ((Map<?, ?>) secondClient.readInstance().get("counters")).get("attachedSessions")), 20);
     }
 
+    // 【補足】担当プロセスがいなくなった後のリーパー（期限切れ配置の回収）の検証。手順:
+    //   1. pool-a だけのプールでセッションを作る
+    //   2. pool-a のプロセスを停止し、DB を直接書き換えてリース切れ・解放済み・封印（sealWriter）の状態を作る
+    //   3. コントロールプレーンを作り直し、pool-b だけのプールで refresh する
+    //   4. リーパーが配置を pool-b へ引き継ぐ（epoch + 1）が、接続（attachment）はまだ開かない
+    //   5. 実際に createOrLoad したときに初めて接続され、古い書き込み権は無効になっている
     @Test
     @Timeout(180)
     void refreshReapsAnExpiredCleanSuspensionWithoutOpeningTheSuccessor() throws Exception {
@@ -378,6 +413,7 @@ class HostedHarnessPoolMySqlIT {
                 .path("error").path("code").asText()).isEqualTo("writer_credential_invalid");
     }
 
+    // 【補足】メンバー 1 つだけのプール構成でコントロールプレーン（Spring Boot）を起動し、spring / jdbc / pool フィールドを設定する。
     private void startSingleMemberPool(String instanceId, URI base) {
         spring = (ServletWebServerApplicationContext) new SpringApplicationBuilder(ManagedAgentServerApplication.class).run(
                 "--server.address=127.0.0.1", "--server.port=0",
@@ -402,10 +438,12 @@ class HostedHarnessPoolMySqlIT {
         jdbc = spring.getBean(JdbcTemplate.class);
         var settings = spring.getBean(ManagedAgentProperties.class);
         settings.getSessionStore().setBaseUrl("http://127.0.0.1:" + spring.getWebServer().getPort());
+        // 【補足】上で Session Store の URL を実際の待ち受けポートに合わせる。
         pool = (HarnessPoolConnector) HostedGateTestSupport.connectorOwning(
                 spring.getBean(HarnessConnector.class));
     }
 
+    // 【補足】セッション行とイベントストリーム行を DB に直接作り、新しいルートセッションの ID を返す。
     private String root(String tenant) {
         String id = UUID.randomUUID().toString();
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id,"
@@ -415,8 +453,11 @@ class HostedHarnessPoolMySqlIT {
         return id;
     }
 
+    // 【補足】古い書き込み権（grant）で Session Store の writers:acquire を直接呼び、拒否されること（403 または 409）を確認して
+    // エラー応答の JSON を返す。引き継ぎ前後で拒否理由のコードが変わることを各テストで検証する。
     private JsonNode staleAcquire(String tenant, String session, String boot, String grant) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + spring.getWebServer().getPort()
+                // 【補足】コントロールプレーン内部の Session Store API に直接アクセスする
                 + "/internal/managed-session-store/v1/sessions/" + session + "/writers:acquire"))
                 .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
                 .header("X-Qwen-Tenant-Id", tenant).header("X-Qwen-Managed-Writer-Token", grant)
@@ -427,6 +468,7 @@ class HostedHarnessPoolMySqlIT {
         return json.readTree(response.body());
     }
 
+    // 【補足】Harness を直接操作・観察するための SDK クライアントを作る（cleanup で close するため一覧に登録）。
     private HostedHarnessClient client(URI base) {
         var client = HostedHarnessClient.builder().baseUri(base).bearerToken(TOKEN).capabilityDigest(DIGEST)
                 .connectTimeout(Duration.ofSeconds(3)).requestTimeout(Duration.ofSeconds(10))
@@ -443,6 +485,11 @@ class HostedHarnessPoolMySqlIT {
         return startHarness(cli, id, idleSuspendMs, null);
     }
 
+    // 【補足】qwen CLI を Hosted Harness モードの子プロセスとして起動し、待ち受け URL を返す。手順:
+    //   1. 専用ディレクトリに settings.json を作る（到達不能なダミーの OpenAI 互換プロバイダーを指定）
+    //   2. 環境変数をクリアして必要なものだけ渡す（HOME 等をテスト用ディレクトリにし、開発者の設定を読まないように）
+    //   3. idleSuspendMs があればアイドル停止までの時間、workUrl があれば work pull のポーリング先を設定
+    //   4. ログから待ち受けポートを読み取り、/capabilities が 200 を返すまで最大 30 秒待つ
     private URI startHarness(Path cli, String id, Long idleSuspendMs, String workUrl) throws Exception {
         Path dir = Files.createDirectories(temporary.resolve(id));
         Path config = Files.createDirectory(dir.resolve(".qwen"));
@@ -465,6 +512,7 @@ class HostedHarnessPoolMySqlIT {
         environment.putAll(Map.of("HOME", dir.toString(), "QWEN_HOME", config.toString(),
                 "QWEN_RUNTIME_DIR", dir.resolve("runtime").toString(), "OPENAI_API_KEY", "test-fixture-key",
                 "OPENAI_MODEL", model, "OPENAI_BASE_URL", "http://127.0.0.1:9/v1", "QWEN_SERVER_TOKEN", TOKEN,
+                // 【補足】上の 127.0.0.1:9 は到達不能なダミー（LLM は呼ばれない前提）
                 "QWEN_HOSTED_HARNESS_CAPABILITY_DIGEST", DIGEST, "QWEN_HOSTED_HARNESS_INSTANCE_ID", id,
                 "QWEN_CODE_MODELS_DEV_REFRESH", "off"));
         environment.put("QWEN_CODE_SYSTEM_SETTINGS_PATH", dir.resolve("system-settings.json").toString());
@@ -487,6 +535,7 @@ class HostedHarnessPoolMySqlIT {
                     return false;
                 }
                 base[0] = URI.create("http://127.0.0.1:" + match.group(1));
+                // 【補足】上でログから読み取ったポート番号で URL を組み立てる
                 return http.send(HttpRequest.newBuilder(base[0].resolve("/capabilities"))
                         .timeout(Duration.ofSeconds(2)).header("Authorization", "Bearer " + TOKEN).build(),
                         HttpResponse.BodyHandlers.discarding()).statusCode() == 200;
@@ -500,6 +549,7 @@ class HostedHarnessPoolMySqlIT {
         return base[0];
     }
 
+    // 【補足】条件が真になるまで 100ms 間隔でポーリングし、seconds 秒を超えたらテスト失敗にする。
     private static void await(BooleanSupplier done, int seconds) throws InterruptedException {
         long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         while (!done.getAsBoolean()) {
@@ -508,6 +558,7 @@ class HostedHarnessPoolMySqlIT {
         }
     }
 
+    // 【補足】後始末: プール・SDK クライアントを閉じ、子プロセス（その子孫も含む）を確実に終了させ、Spring を停止する。
     @AfterEach
     void cleanup() throws Exception {
         if (pool != null) {
@@ -527,6 +578,7 @@ class HostedHarnessPoolMySqlIT {
         }
     }
 
+    // 【補足】必須のシステムプロパティを取得する。未設定なら前提条件不足として明示的に失敗させる。
     private static String required(String key) {
         String value = System.getProperty(key);
         if (value == null || value.isBlank()) {

@@ -5,12 +5,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: プロンプトキャッシュ（prompt caching）の「断点（breakpoint）」をプロバイダー/モデルの
+// 方針に合わせて書き換える。
+// - プロンプトキャッシュとは、毎ターン同じ先頭部分（システムプロンプトやツール定義）をサーバー側でキャッシュし、
+//   コストとレイテンシを下げる仕組み（Anthropic の cache_control など）。どこまでをキャッシュするかを
+//   メッセージ/ブロックに付ける cacheControl マーカーで指定する。
+// - 呼び出し元: customModelProvider.ts の CustomModelProvider.inference()。
+// - 方針値は customProviderConfig.ts の promptCache（モデル key → cacheControl）から取得する。
+
 import type {
   ModelCacheControl,
   ModelPrompt,
   ModelStreamMessage,
 } from '../modelStreamRequest.js';
 
+// 【補足】文字列、または cacheControl を持ち得るブロックの配列。書き換え対象となる content の形。
 type CacheableContent =
   | string
   | ReadonlyArray<{
@@ -23,6 +32,15 @@ type CacheableContent =
  * cacheControl 缺省表示该模型不支持断点：清除上游已有标记；
  * 否则统一已有块断点及工具整体断点的 TTL，并在前置 system 的末个非空块补一个断点。
  * 无改写时返回原 prompt。
+ *
+ * 日本語（上の中国語コメントの訳）
+ * provider のキャッシュ方針に従ってプロンプトのキャッシュ断点を書き換える。
+ * cacheControl が未指定なら、そのモデルは断点をサポートしないことを意味するので、上流で付いていたマーカーを消す。
+ * 指定されていれば、既存ブロックの断点とツール全体の断点の TTL（有効期間）を統一し、先頭側の system
+ * メッセージの最後の非空ブロックに断点を 1 つ追加する。
+ * 書き換えが無い場合は元の prompt をそのまま返す。
+ * 【補足】入力の prompt は変更しない（イミュータブル）。変更があったときだけ配列をコピーする
+ * copy-on-write 方式で、不要なオブジェクト生成を避けている。
  */
 export function applyPromptCachePolicy(
   prompt: ModelPrompt,
@@ -31,6 +49,8 @@ export function applyPromptCachePolicy(
   let messages: ModelStreamMessage[] | undefined;
   prompt.messages.forEach((message, i) => {
     let next = rewriteContent(message, cacheControl);
+    // 【補足】role === 'tool' のメッセージはメッセージ自体にも cacheControl を持てる（ツール定義全体の断点）。
+    // 方針があれば上書き、無ければ分割代入の残余（rest）で cacheControl プロパティだけを取り除く。
     if (next.role === 'tool' && next.cacheControl) {
       if (cacheControl) {
         next = { ...next, cacheControl };
@@ -40,6 +60,7 @@ export function applyPromptCachePolicy(
       }
     }
     if (next === message) return;
+    // 【補足】`??=` は「左辺が null/undefined のときだけ代入」。最初の変更時に 1 回だけコピーを作る。
     messages ??= prompt.messages.slice();
     messages[i] = next;
   });
@@ -53,6 +74,9 @@ export function applyPromptCachePolicy(
   return messages ? { ...prompt, messages } : prompt;
 }
 
+// 【補足】メッセージ内の各ブロックの cacheControl を方針値で上書き（または削除）する。
+// ジェネリクス `M extends {...}` で、入力と同じ具体的なメッセージ型のまま返せるようにしている。
+// 文字列 content や断点の無いメッセージは同一オブジェクトを返す（呼び出し側の `next === message` 判定用）。
 function rewriteContent<M extends { readonly content: CacheableContent }>(
   message: M,
   cacheControl: ModelCacheControl | undefined,
@@ -71,6 +95,9 @@ function rewriteContent<M extends { readonly content: CacheableContent }>(
   };
 }
 
+// 【補足】先頭に連続する system メッセージのうち最後のものを探し、その最後の非空テキストブロックに断点を付ける。
+// 例: [system, system, user, ...] なら index=1 の system が対象。文字列 content はブロック配列に変換してから付与する。
+// これにより「システムプロンプト全体」がキャッシュ対象になる。
 function markSystemTail(
   messages: readonly ModelStreamMessage[],
   cacheControl: ModelCacheControl,

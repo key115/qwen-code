@@ -6,10 +6,25 @@
 //! `--remote-debugging-port=N` for that to succeed.
 //!
 //! 共通の `PageBackend` トレイトの Linux 実装。
+//!
+//! 読み取り系の処理は既存の `walk_tree` 基盤（`crate::atspi`）を通じて AT-SPI を使う。
+//! `execute_javascript` は共通の `cua_driver_core::cdp` ヘルパーを呼ぶ。これを成功させるには、
+//! Chromium/Electron を `--remote-debugging-port=N` 付きで起動しておく必要がある。
 
 use async_trait::async_trait;
 use cua_driver_core::page::PageBackend;
 
+// 【補足】このファイルの役割: ブラウザ/Electron 画面の「ページ内容」を扱うツール
+// （get_text、query_dom、execute_javascript）の Linux 版バックエンド。
+// - 生成元: platform-linux/src/tools/impl_.rs が `super::page::LinuxPageBackend::new()` で作り、
+//   ページ系ツールに渡す。
+// - AT-SPI は Linux のアクセシビリティ API で、画面上の UI 要素をツリーとして取得できる。
+//   DOM そのものではないため、取れるのは「ロール（link、push button など）と名前・値」程度。
+// - DOM を直接扱いたい場合は CDP（Chrome DevTools Protocol）経由で JavaScript を実行する。
+// - `#[async_trait]` は、Rust のトレイト（Java のインターフェースに相当）に async メソッドを
+//   書けるようにするマクロ。
+
+// 【補足】フィールドを持たない空の構造体。状態は持たず、メソッドの入れ物としてだけ使う。
 pub struct LinuxPageBackend;
 
 impl LinuxPageBackend {
@@ -26,6 +41,9 @@ impl Default for LinuxPageBackend {
 
 #[async_trait]
 impl PageBackend for LinuxPageBackend {
+    // 【補足】ウィンドウ内の可読テキストを返す。AT-SPI のツリー走査（walk_tree）は同期処理で
+    // 時間がかかるため、`spawn_blocking` で専用スレッドに逃がし、tokio の非同期ワーカーを
+    // 塞がないようにしている。`.await?` の `?` はエラーなら即 return する演算子。
     async fn get_text(&self, pid: i32, window_id: u64) -> anyhow::Result<String> {
         let pid_u = pid as u32;
         let xid = window_id;
@@ -35,6 +53,10 @@ impl PageBackend for LinuxPageBackend {
         Ok(extract_text_from_markdown(&result.tree_markdown))
     }
 
+    // 【補足】CSS セレクターに一致する要素を「- [番号] ロール "名前" = "値"」形式の行で返す。
+    // 本物の DOM 検索ではなく、セレクターのタグ名を AT-SPI ロールに変換して絞り込む近似実装。
+    // 例: `button` → ロール "push button" のノードだけを列挙する。
+    // `[data-*]` のような属性セレクターや未対応タグはエラーにして、誤った結果を返さない。
     async fn query_dom(
         &self,
         pid: i32,
@@ -108,6 +130,9 @@ impl PageBackend for LinuxPageBackend {
         }
     }
 
+    // 【補足】環境変数 CUA_DRIVER_CDP_PORT で指定された CDP ポートに接続し、JavaScript を評価する。
+    // ポートが未設定・数値でなければ、使い方を説明するエラーを返す。
+    // `evaluate(..., true)` の第 3 引数は Promise の完了を待つかどうか（await_promise）。
     async fn execute_javascript(
         &self,
         _pid: i32,
@@ -130,6 +155,9 @@ impl PageBackend for LinuxPageBackend {
         Ok(format!("cdp.runtime.evaluate.user_gesture: {result}"))
     }
 
+    // 【補足】CDP ポートや対象タブ（URL の部分一致）を明示して JavaScript を実行する版。
+    // どちらも指定がなければ通常の execute_javascript と同じ。ポートは引数 → 環境変数の順で決める
+    // （`or_else` はフォールバック、`ok_or_else` は Option を Result に変換してエラーにする）。
     async fn execute_javascript_targeted(
         &self,
         pid: i32,

@@ -32,11 +32,25 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ツールプロファイル（tool profile）ごとのセッション・ライフサイクル操作（CLOSE / DELETE）の単体テスト。
+// ツールプロファイルは、セッションが使えるツール群の種類（例: hosted-workspace-shell/1 = シェル、mcp/1 = MCP、files、external-files）。
+// ライフサイクルには 2 つのプロトコル版がある:
+//   v1: 旧方式。external-files など一部プロファイルで継続使用。
+//   v2: 新方式。受付（admission）→ 担当（claim）→ ドレイン（DRAINING: 新規作業停止）→ 副作用の復元（recoverEffects）→
+//       資源の確定確認（verifyResources / verifyPublications）→ 完了（completeOperation）の順で進む。
+// 主な検証観点:
+// - 担当者が交代（takeover）したとき、古い担当者の権限（authority = 操作 ID + claim 世代）では何もできないこと。
+// - 書き込み者（writer）のリースが受付をまたいで 1 回だけ引き継がれ、期限切れの writer を勝手に復活させないこと。
+// - シェルの実行結果（出力キャプチャ・公開・バックグラウンドシェル）の証跡が揃っていない限り CLOSE を完了させないこと。
+// H2 版の Fixture を使う。WorkspaceProfileLifecycleMySqlIT がこのクラスを継承し、同じテストを MySQL で再実行する。
 class WorkspaceProfileLifecycleTest {
+    // 【補足】テスト用の DB・ストア一式。MySQL 版サブクラスがオーバーライドする（Java のメソッドのオーバーライドによる差し替え）。
     WorkspaceLifecycleStoreTest.Fixture fixture() {
         return new WorkspaceLifecycleStoreTest.Fixture();
     }
 
+    // 【補足】セッションのツールプロファイルを設定し、v2 プロトコルでライフサイクル操作を受付け、"server-1" として担当（claim）する補助メソッド。
+    // 戻り値の OperationRecord には claimGeneration（担当世代）や leaseOwner（担当者名）が入っている。
     OperationRecord admit(WorkspaceLifecycleStoreTest.Fixture f, String profile, OperationKind kind) {
         f.jdbc.update("UPDATE ma_session SET tool_profile = ?", profile);
         String id = f.transactions.execute(ignored -> f.store.beginWorkspaceLifecycle("tenant", f.session, kind,
@@ -44,6 +58,7 @@ class WorkspaceProfileLifecycleTest {
         return f.transactions.execute(ignored -> f.store.claimOperation("tenant", f.session, id, "server-1", Duration.ofSeconds(30)).orElseThrow());
     }
 
+    // 【補足】シェルプロファイルの v3 / v4 が「公開シェル」でライフサイクル v2 を使うこと、廃止済みの shell/2 は拒否（プロトコル 0）されることを確認する。
     @Test
     void loopShellRevisionsArePublicShellOnLifecycleV2() {
         assertThat(WorkspaceToolProfiles.isPublicShell(WorkspaceToolProfiles.SHELL_V3)).isTrue();
@@ -63,6 +78,8 @@ class WorkspaceProfileLifecycleTest {
     // のキャプチャ・公開・監視は使わない。
     @ValueSource(strings = {WorkspaceToolProfiles.SHELL, WorkspaceToolProfiles.SHELL_V3,
             WorkspaceToolProfiles.SHELL_V4, WorkspaceToolProfiles.MCP, WorkspaceToolProfiles.FILES})
+    // 【補足】資源（副作用）が何もないセッションの DELETE が、各プロファイルで v2 の手順どおりに一括完了することを確認する。
+    // 受付後は head が DRAINING、完了後はセッションが DELETED かつ retired_at（非公開の退役記録）付き、ワークスペースは ACTIVE のまま。
     void closesWithoutResourcesAndDeletesAtomicallyWithPrivateRetirement(String profile) {
         var f = fixture();
         var op = admit(f, profile, OperationKind.DELETE);
@@ -79,6 +96,9 @@ class WorkspaceProfileLifecycleTest {
         assertThat(f.jdbc.queryForObject("SELECT state FROM ma_workspace", String.class)).isEqualTo("ACTIVE");
     }
 
+    // 【補足】DRAINING 中に担当者が server-2 に交代した後、現在の担当権限（current）でのみ
+    // ハーネス復旧と後片付け用 writer の取得ができることを検証する。権限なし（null）や古い権限（first）は拒否され、
+    // フック受付は DRAINING 中なので現在の権限でも拒否される。取得した後片付け用 writer も、権限なしでは更新（renew）できない。
     @Test
     void drainingTakeoverAllowsOnlyTheCurrentCleanupWriterAndBrokerClaim() {
         var f = fixture();
@@ -105,6 +125,12 @@ class WorkspaceProfileLifecycleTest {
                 .isInstanceOf(ManagedAgentException.class);
     }
 
+    // 【補足】受付時に生きている writer（常駐プロセスの書き込み権）を、ライフサイクル処理へ 1 回だけ引き継ぐ（handoff）ことを検証する。
+    // 1. リース 1 秒の writer を取得してから受付すると、リース期限が 30 秒以上延長されて保持される（処理中に失効させないため）。
+    // 2. 権限なしの renew は workspace_lifecycle_claim_fenced で拒否される（通常の書き込みはもう不可）。
+    // 3. 同じ受付の再送（replay）ではリースを再延長しない。
+    // 4. 操作の権限（authority）を付ければ同じ世代のまま renew でき、ライフサイクル認可も通る。
+    // CsvSource の文字列 "CLOSE" は JUnit が自動で enum OperationKind に変換する。
     @ParameterizedTest
     @CsvSource({"hosted-workspace-shell/1,CLOSE", "hosted-workspace-shell/1,DELETE",
             "hosted-workspace-mcp/1,CLOSE", "hosted-workspace-mcp/1,DELETE"})
@@ -137,6 +163,7 @@ class WorkspaceProfileLifecycleTest {
                         kind.name().toLowerCase(java.util.Locale.ROOT)), authority));
     }
 
+    // 【補足】すでにリース切れ（writer_lease_until = 0）の writer は、受付時に延長されない（死んだ writer を復活させない）ことを v1 / v2 両方で確認する。
     @ParameterizedTest
     @ValueSource(ints = {1, 2})
     void admissionNeverRevivesAnExpiredWriter(int protocol) {
@@ -155,6 +182,8 @@ class WorkspaceProfileLifecycleTest {
 
     @ParameterizedTest
     @ValueSource(strings = {WorkspaceToolProfiles.SHELL, WorkspaceToolProfiles.MCP})
+    // 【補足】受付時のリース延長（handoff）は 1 回限りで、その後の担当更新（renewLifecycleOperation）や担当者交代（claimOperation）で
+    // 再び延長されないことを確認する。何度も延長されると、死んだ writer が無期限に居座ってしまう。
     void newClaimsNeverRefreshTheAdmissionHandoff(String profile) {
         var f = fixture();
         var journal = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(f.jdbc);
@@ -172,6 +201,11 @@ class WorkspaceProfileLifecycleTest {
 
     @ParameterizedTest
     @ValueSource(strings = {WorkspaceToolProfiles.SHELL, WorkspaceToolProfiles.MCP})
+    // 【補足】リース切れの常駐 writer を更新できる条件を細かく検証する。
+    // 1. 受付直後（資源フェーズ前）は、操作の権限があってもリース切れ writer の renew は writer_conflict で拒否。
+    // 2. 副作用を復元して資源フェーズに入り、担当者が server-2 に交代した後は、権限なし・古い権限での renew は claim_fenced で拒否。
+    // 3. 現在の担当権限なら同じ世代のまま renew でき、writer は生存扱いになる。
+    // 4. 再びリース切れにして別トークンで acquire すると世代が上がり、元の writer の renew は writer_conflict で拒否される。
     void expiredResidentWriterRenewsOnlyUnderTheCurrentResourceClaim(String profile) {
         var f = fixture();
         var journal = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(f.jdbc);
@@ -209,6 +243,7 @@ class WorkspaceProfileLifecycleTest {
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> assertThat(error.getCode()).isEqualTo("managed_session_writer_conflict"));
     }
 
+    // 【補足】v1 プロトコルのドレイン経路では、権限付きでもリース切れの writer を更新できない（writer_conflict）ことを確認する。
     @Test
     void externalFilesV1DrainingStillRejectsAnExpiredWriter() {
         var f = fixture();
@@ -235,6 +270,9 @@ class WorkspaceProfileLifecycleTest {
 
     @ParameterizedTest
     @ValueSource(strings = {WorkspaceToolProfiles.SHELL, WorkspaceToolProfiles.MCP})
+    // 【補足】元の writer を封印（seal）した後、後片付け用 writer を取り直せるのは現在の担当権限を持つ場合だけであることを検証する。
+    // 権限なし・世代違いの権限（claimGeneration + 1）は拒否。取り直した writer は世代 +1・ジャーナルリビジョンは同じ。
+    // 封印済みの元 writer の renew は writer_conflict、権限なしでの新 writer の renew も拒否される。
     void sealedCleanupWriterCanBeReacquiredOnlyWithTheCurrentResourceClaim(String profile) {
         var f = fixture();
         var journal = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(f.jdbc);
@@ -265,6 +303,8 @@ class WorkspaceProfileLifecycleTest {
 
     @ParameterizedTest
     @ValueSource(strings = {WorkspaceToolProfiles.SHELL, WorkspaceToolProfiles.MCP})
+    // 【補足】新しい実行機能の設定スイッチがオフ（既定の ManagedAgentProperties）のストアでも、後片付けのための CLOSE 受付は
+    // v2 で行え、同じ冪等キーでの再受付は同じ操作 ID を返すことを確認する（機能オフで既存セッションを閉じられなくなるのを防ぐ）。
     void cleanupAdmissionDoesNotRequireTheNewExecutionSwitch(String profile) {
         var f = fixture();
         f.jdbc.update("UPDATE ma_session SET tool_profile = ?", profile);
@@ -277,6 +317,9 @@ class WorkspaceProfileLifecycleTest {
                 "owner", "a".repeat(64), "cleanup", "digest", false, 2)).operation().operationId()).isEqualTo(admission.operation().operationId());
     }
 
+    // 【補足】準備済み（prepared）のまま結果不明のツール実行がある場合、recoverEffects は副作用を「でっち上げず」null を返し、
+    // requireSettledExecutions は workspace_close_execution_unsettled で拒否し、セッションを退役させないことを確認する。
+    // 外部に影響したか分からない実行を「無かったこと」にすると、業務上の副作用を取りこぼすため。
     @Test
     void cannotInventNeverInitializedOrClearAnUnknownBusinessEffect() {
         var f = fixture();
@@ -291,6 +334,9 @@ class WorkspaceProfileLifecycleTest {
         assertThat(f.jdbc.queryForObject("SELECT COUNT(*) FROM ma_session WHERE retired_at IS NOT NULL", Integer.class)).isZero();
     }
 
+    // 【補足】実行自体は確定（success）していても、その出力の受領記録（output receipt）が無い場合は、シェルの資源確認が
+    // workspace_lifecycle_resources_unsettled で拒否され、セッションは CLOSING のままであることを確認する。
+    // DefaultListableBeanFactory は空の Spring コンテナで、オプショナルな依存（BeanProvider）が「未登録」の状態を作るために使う。
     @Test
     void aSettledExecutionWithoutItsOutputReceiptStillBlocksShellResources() {
         var f = fixture();
@@ -312,6 +358,12 @@ class WorkspaceProfileLifecycleTest {
     @ParameterizedTest
     @ValueSource(strings = {"read_file", "write_file", "edit", "glob", "web_fetch", "wrong_digest", "wrong_runtime", "wrong_harness",
             "shell", "v3", "publication", "unreferenced", "corrupt", "unsettled"})
+    // 【補足】シェルプロファイルで、ファイル系などのネイティブツール入力の証跡を確認するテスト。mode ごとの期待:
+    // - read_file / write_file / edit / glob / web_fetch: 正しい証跡があれば verifyResources が成功する。
+    // - wrong_digest（引数ダイジェスト不一致）、wrong_runtime / wrong_harness（入力資源の所属セッション違い）、
+    //   shell（シェル実行自体はこの経路で確定できない）、v3（runtimeProtocol 3）、publication（公開 ID 付き）、
+    //   unreferenced（資源が別状態）、corrupt（ハッシュ破損）、unsettled（実行未確定）は、いずれも拒否される。
+    // 元の実行と結び付いていることが証明できない入力を「確定済み」と誤認しないための網羅テスト。
     void shellProfileNativeFileInputsRequireOriginalIdentityAndKnownSettlement(String mode) throws Exception {
         var f = fixture();
         var binding = f.bindings.findOrCreate(new RuntimeProvisionRequest(f.scope(), f.session));
@@ -361,6 +413,13 @@ class WorkspaceProfileLifecycleTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"not_started", "pre_dispatch_cancel"})
+    // 【補足】ツール結果の公開（publication）枠を予約したが実行が始まらなかった（not_started / ディスパッチ前キャンセル）場合の CLOSE を検証する。
+    // 1. PublicationJournalFixture で公開枠を予約し、実行を not_started で確定させ、ツール受領イベントを記録する。
+    // 2. 公開側をまだ閉じていない間は verifyPublications / verifyResources とも拒否。
+    // 3. close_not_started 要求で公開を NOT_STARTED に閉じると両方成功する。
+    // 4. 出力キャプチャ行を FENCED・FINISHING・隔離（quarantined）・予期しない終端資源のいずれかに変えると拒否され、
+    //    束縛情報（binding_json）が別ランタイムを指すように変えても拒否される。
+    // 「確実に未使用」と証明できる公開だけを閉じてよい、という規則を固定する。
     void closesOnlyAuthoritativelyUnusedPublicationsForTheOriginalExecution(String status) {
         var f = fixture();
         var publication = PublicationJournalFixture.createSessionIsolated(f.jdbc.getDataSource());
@@ -426,6 +485,11 @@ class WorkspaceProfileLifecycleTest {
     @ParameterizedTest
     @ValueSource(strings = {"complete", "capture_failed", "wrong_identity", "missing_seal", "open", "receipt", "publication",
             "deferred_v3", "deferred_v3_input", "wrong_digest", "missing_input_digest", "invalid_input_digest"})
+    // 【補足】フォアグラウンドのシェル実行の出力キャプチャ（stdout 等の記録）について、公開済みの証跡を検証するテスト。
+    // complete / capture_failed / publication / deferred_v3 系は正常に確認でき、その後マニフェスト資源のハッシュを壊すと拒否、
+    // 戻すと成功、削除すると拒否されることを確認する。wrong_identity・missing_seal（封印資源なし）・open（キャプチャ未完了）・
+    // receipt・wrong_digest・missing/invalid_input_digest は最初から拒否される。
+    // legacy は旧来の deferred 方式（runtimeProtocol 3）で、入力ダイジェストの有無・正しさも検証対象になる。
     void verifiesPublishedForegroundCaptureAndRejectsMissingOrChangedEvidence(String mode) throws Exception {
         boolean captureFailed = "capture_failed".equals(mode);
         boolean publication = "publication".equals(mode);
@@ -555,6 +619,10 @@ class WorkspaceProfileLifecycleTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"exited", "signalled", "stop_requested", "capture_failed", "publication"})
+    // 【補足】バックグラウンドシェル（child_run レコード）の終了証跡を検証する。正常終了・シグナル終了・停止要求・キャプチャ失敗・公開の
+    // 各パターンで、元のランタイム束縛での終了と、封印済み（または失敗が既知）の出力があれば確認が通る。
+    // その後マニフェスト資源を消すと拒否され、publication の場合は child_run レコードを消すと公開確認も拒否される。
+    // child_run の雛形は TypeScript 側（packages/core/src/managed-runtime/contracts）の fixtures JSON を共有して使っている。
     void verifiesOriginalBackgroundExitAndSealedOrKnownFailedOutput(String mode) throws Exception {
         var f = fixture();
         var binding = f.bindings.findOrCreate(new RuntimeProvisionRequest(f.scope(), f.session));
@@ -643,6 +711,9 @@ class WorkspaceProfileLifecycleTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    // 【補足】モニター由来の通知入力が「キューに積まれただけ」なら後片付け対象として CLOSE を受付けるが、
+    // activation.changed でターンとして起動済みなら turn_active で拒否することを確認する。
+    // ジャーナルの記録バイト列（NDJSON: 1 行 1 JSON）を直接書き換えて状態を作っている。
     void queuedNotificationIsCleanupWorkButAnActivatedNotificationIsATurn(boolean activated) throws Exception {
         var f = fixture();
         var journal = new com.alibaba.qwen.code.managedagent.ExtensionRecordJournal(com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(f.jdbc), "tenant", "workspace", f.session);
@@ -668,6 +739,8 @@ class WorkspaceProfileLifecycleTest {
         }
     }
 
+    // 【補足】ライフサイクル処理中は、受付直後のフェーズでも資源フェーズでも、新しいモデル呼び出し（model.attempt started）の記録を
+    // workspace_lifecycle_admission_closed で拒否することを確認する（閉じかけのセッションで LLM 呼び出しを始めさせない）。
     @Test
     void rejectsNewModelAttemptsDuringBothLifecyclePhases() {
         var f = fixture();
@@ -687,6 +760,7 @@ class WorkspaceProfileLifecycleTest {
         }
     }
 
+    // 【補足】DB に未知のプロトコル版（3）が保存されている操作では、ハーネス復旧の担当になれない（安全側に倒す）ことを確認する。
     @Test
     void unknownPersistedProtocolCannotAcquireARecoveryOwner() {
         var f = fixture();
@@ -698,6 +772,7 @@ class WorkspaceProfileLifecycleTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"hosted-workspace-shell/2", "hosted-workspace-mcp/2"})
+    // 【補足】廃止済みプロファイル（shell/2, mcp/2）やプロトコル 0 での受付は拒否され、操作行が 1 件も書かれないことを確認する。
     void rejectsUnsupportedProfilesBeforeWritingAnOperation(String profile) {
         var f = fixture();
         assertThatThrownBy(() -> admit(f, profile, OperationKind.CLOSE)).isInstanceOf(ManagedAgentException.class);

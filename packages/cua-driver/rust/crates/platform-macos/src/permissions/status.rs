@@ -11,6 +11,15 @@
 //! `Permissions.requestScreenRecording()` に対応する。UI を持たず、結果は真偽値で表す。
 //! MCP ツールの `check_permissions` と、起動時に許可を確認する `super::gate` の両方から使う。
 
+// 【補足】このファイルの役割:
+// - macOS の権限（TCC）を OS の C API で直接確認・要求する最小限の関数群。UI は持たない。
+// - 確認系: current_status() / accessibility_granted() / screen_recording_granted()
+//   要求系: request_accessibility() / request_screen_recording()（未許可なら OS の許可ダイアログを出す）
+// - 主な利用元: permissions/gate.rs（起動時の案内）、tools/check_permissions.rs（MCP ツール）、
+//   tools/health_report.rs、pip/mod.rs（プレビュー撮影前の権限確認）。
+// - `extern "C"` ブロックは C 関数の宣言（Java の JNI の native メソッド宣言に近い）。
+//   呼び出しは安全性をコンパイラが保証できないため unsafe ブロックで囲む。
+
 /// Snapshot of which TCC grants are active for the current process.
 ///
 /// Field naming matches the JSON shape used by the `check_permissions`
@@ -111,6 +120,8 @@ pub fn request_accessibility() -> bool {
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::string::CFString;
 
+    // 【補足】オプション辞書 {AXTrustedCheckOptionPrompt: true} を渡すと、未許可の場合に OS が
+    // 「システム設定でアクセシビリティを許可してください」というダイアログを出す。戻り値は現在の許可状態。
     let key = CFString::new("AXTrustedCheckOptionPrompt");
     let val = CFBoolean::true_value();
     let options = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), val.as_CFType())]);

@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 各ターン（プロンプト/返信）に付く「Hook statistics（フック統計）」
+// ボタンのツールチップとダイアログを E2E 検証する。フック（hook）はエージェントの各イベント時に
+// ユーザー定義のコマンドを実行する仕組みで、その実行記録をデーモンの
+// /session/:id/turns/:promptId/hooks API からページ単位（50 件ずつ）で読み込んで表示する。
+// デーモンは ./utils/mockDaemon.ts で偽装し、hooks API は page.route() で個別に応答する。
+// 主な検証点: ツールチップの要約、ダイアログの件数とページング（snapshot で一覧を固定）、
+// 読み込み失敗時の再試行、狭い画面（320px）での収まり、履歴表示での正しいターン識別子の使用。
 import { expect, test, type Page } from '@playwright/test';
 import type {
   DaemonEvent,
@@ -19,11 +26,18 @@ import {
   userTextEvent,
 } from './utils/mockDaemon';
 
+// 【補足】admissionId はライブのプロンプト ID（SSE イベントの promptId）、historyId は永続化された
+// 履歴側のプロンプト ID（`セッションID########ターン番号` 形式）。hooks API には historyId が使われる
+// ことをテストで確認する（ライブ ID と履歴 ID を取り違えないため）。
 const sessionId = 'hook-statistics-session';
 const admissionId = 'admission-turn-1';
 const historyId = `${sessionId}########1`;
 const startedAt = 1_795_000_000_000;
 
+// 【補足】index 番目のフック実行記録を作るテスト用ファクトリー。
+// index 1 = blocked、2 = error（exitCode 1）、3 = dispatched（送出済みで結果未収集）、
+// 4 = started のまま結果不明（unknown）、それ以外 = success。
+// `1 as const` はリテラル型 1 に固定する指定（型定義が v: 1 のような値そのものの型を要求するため）。
 function execution(index: number): HookExecutionEntry {
   const base = {
     v: 1 as const,
@@ -73,6 +87,8 @@ function execution(index: number): HookExecutionEntry {
   };
 }
 
+// 【補足】total 件の実行に対する集計。durationMs は所要時間が分かる実行（started/dispatched の 2 件を除く）
+// の合計で、durationComplete: false は「一部の所要時間が不明」を表す。
 function summary(total: number): HookLifecycleSummary {
   return {
     totalExecutions: total,
@@ -91,6 +107,12 @@ function summary(total: number): HookLifecycleSummary {
   };
 }
 
+// 【補足】フック統計を表示できるセッション画面を開くヘルパー。
+// - failNextPage: 2 ページ目（start=50, limit=50）の最初の読み込みを 503 で失敗させる
+// - promptOnly: アシスタントの返信を含めず、プロンプトだけのターンにする
+// hooks API の応答は snapshot（例: snapshot-55）の件数で固定される。append() で総数が増えても、
+// 同じ snapshot でのページ読み込みは増える前の件数のまま（一覧が途中でずれないようにするため）。
+// 戻り値の reads は hooks API への要求 URL の記録。
 async function openFixture(
   page: Page,
   baseURL: string,
@@ -190,6 +212,13 @@ async function openFixture(
   };
 }
 
+// 【補足】ライト/ダークの両テーマで、フック統計の一連の操作を検証する:
+// 1. hover/focus でツールチップに要約（実行数・blocked・failed・合計時間）だけが出る（詳細リストは出ない）
+// 2. Enter でダイアログを開き、幅 560px 以下・一覧の最大高さが画面の 70% であることを確認
+// 3. 各記録を展開して詳細（種別・開始/終了・終了コード、結果未収集・未記録の説明）を確認
+// 4. 総数を 56 に増やしてから「Load 50 more」→ 失敗 → Retry で、凍結された snapshot-55 の範囲で
+//    55 件目まで表示される（56 件目は出ない）。2 ページ目の要求が 2 回とも snapshot-55 であること
+// 5. Escape でフォーカスがボタンへ戻り、再度開くと新しい総数 56 が表示される。リロード後も同様
 for (const theme of ['light', 'dark']) {
   test(`hook statistics compact hover, focus, frozen pages and retry (${theme})`, async ({
     page,
@@ -324,6 +353,8 @@ for (const theme of ['light', 'dark']) {
   });
 }
 
+// 【補足】プロンプトだけのターンで、メッセージにホバーして出るフック統計ボタンが、メッセージ操作ボタンに
+// 隠されずクリックできることを検証する（重なり順 = z-index の回帰テスト）。
 test('prompt hook statistics stays clickable above message actions', async ({
   page,
 }, testInfo) => {
@@ -348,6 +379,8 @@ test('prompt hook statistics stays clickable above message actions', async ({
   });
 });
 
+// 【補足】幅 320px ではボタンが隠れ、「More reply actions」メニューから開く。ダイアログが画面内に収まり
+// 横スクロールが無いこと、閉じたらメニューボタンへフォーカスが戻ることを検証する。
 test('hook statistics fits 320px and restores focus to reply menu', async ({
   page,
 }, testInfo) => {
@@ -381,6 +414,10 @@ test('hook statistics fits 320px and restores focus to reply menu', async ({
   await expect(more).toBeFocused();
 });
 
+// 【補足】ターンナビゲーションで過去のターンへジャンプした履歴表示（historical viewport）でも、
+// フック統計がそのターン固有の正しい historyPromptId（########1）で読み込まれ、
+// ライブ表示へ戻ると最新ターン（########4）のものが読み込まれることを検証する。
+// load/turn-index/transcript/hooks をまとめて 1 つの page.route() で偽装し、それ以外は fallback で mockDaemon へ渡す。
 test('historical viewport keeps canonical hook identity and returns to live', async ({
   page,
 }, testInfo) => {

@@ -26,12 +26,21 @@ import type {
 } from '../message.js';
 import type { NonNullableUsage } from '../../schemas/common.js';
 
+// 【補足】このファイルの役割: ../message.ts で定義された実行時メッセージ型（会話履歴の要素）のテスト。
+// 対象はほぼすべて型（interface / type）なので、テストの主眼は「型どおりのオブジェクトが組み立てられる」
+// 「判別共用体（discriminated union：type フィールドで種類を見分ける共用体）で正しく型が絞り込まれる」
+// ことをコンパイル時に保証する点にある。型定義を壊す変更をすると、このファイルが TypeScript の型チェックで
+// 失敗して気付ける（実行時の expect は補助的な確認）。
+// Java で言えば、sealed interface とその実装クラス群が意図どおりに使えるかを確かめるテストに近い。
+
 // ---------------------------------------------------------------------------
 // Helpers
+// （ヘルパー）
 // ---------------------------------------------------------------------------
 const uuid = () => randomUUID();
 const now = () => new Date().toISOString();
 
+// 【補足】Anthropic 形式のトークン使用量（全フィールド必須版）を作る。AssistantMessage の組み立てに使う。
 function makeUsage(): NonNullableUsage {
   return {
     input_tokens: 10,
@@ -52,14 +61,17 @@ function makeUsage(): NonNullableUsage {
 
 // ---------------------------------------------------------------------------
 // ContentBlockParam types
+// （ContentBlockParam（メッセージ本文のブロック）の型）
 // ---------------------------------------------------------------------------
 describe('ContentBlockParam types', () => {
+  // 【補足】テスト名の訳:「標準リクエストのテキストブロックを構築できる」。
   it('标准请求文本块可以构造', () => {
     const block: ModelStreamTextBlock = { type: 'text', text: 'Hello world' };
     expect(block.type).toBe('text');
     expect(block.text).toBe('Hello world');
   });
 
+  // 【補足】成功時のツール結果は is_error を省略できる（conversions.ts の createToolResultMessage も成功時は省略する）。
   it('ToolResultBlockParam can omit is_error for successful output', () => {
     const block: ToolResultBlockParam = {
       type: 'tool_result',
@@ -72,6 +84,7 @@ describe('ContentBlockParam types', () => {
     expect(block.is_error).toBeUndefined();
   });
 
+  // 【補足】ツール結果の content は文字列だけでなく、テキストと画像の部品の配列にもできる。
   it('ToolResultBlockParam can be constructed with content parts array', () => {
     const block: ToolResultBlockParam = {
       type: 'tool_result',
@@ -119,6 +132,8 @@ describe('ContentBlockParam types', () => {
     expect(block.type).toBe('tool_result');
   });
 
+  // 【補足】switch (block.type) の各 case 内で、text なら block.text、tool_result なら block.tool_use_id に
+  // 型エラーなくアクセスできることを確認する。default は想定外の種類が来たときの保険。
   it('ContentBlockParam narrows correctly via type discriminant', () => {
     const blocks: ContentBlockParam[] = [
       { type: 'text', text: 'foo' },
@@ -147,8 +162,10 @@ describe('ContentBlockParam types', () => {
 
 // ---------------------------------------------------------------------------
 // MessageBase optional fields
+// （MessageBase（全メッセージ共通の基底）の任意フィールド）
 // ---------------------------------------------------------------------------
 describe('MessageBase optional fields', () => {
+  // 【補足】共通基底で必須なのは uuid と timestamp だけで、それ以外は任意であることの確認。
   it('minimal MessageBase only requires uuid and timestamp', () => {
     const base: MessageBase = {
       uuid: uuid(),
@@ -175,6 +192,8 @@ describe('MessageBase optional fields', () => {
     expect(base.isCompactSummary).toBe(true);
   });
 
+  // 【補足】セッションの文脈情報（作業ディレクトリ、利用者種別、起動経路 entrypoint、バージョン、Git ブランチ、
+  // サブエージェント/チーム名、セッションの短い識別名 slug、プロンプト ID）を載せられることの確認。
   it('supports all optional session context fields', () => {
     const base: MessageBase = {
       uuid: uuid(),
@@ -206,6 +225,7 @@ describe('MessageBase optional fields', () => {
 
 // ---------------------------------------------------------------------------
 // UserMessage
+// （UserMessage（利用者側のメッセージ。ツール結果もここに入る））
 // ---------------------------------------------------------------------------
 describe('UserMessage', () => {
   it('can be constructed with string content', () => {
@@ -241,6 +261,7 @@ describe('UserMessage', () => {
     expect((msg.message.content as ContentBlockParam[]).length).toBe(2);
   });
 
+  // 【補足】ツール結果は user ロールのメッセージとして運ばれる（Anthropic API の慣習）。
   it('can carry tool_result content blocks', () => {
     const msg: UserMessage = {
       type: 'user',
@@ -301,8 +322,10 @@ describe('UserMessage', () => {
 
 // ---------------------------------------------------------------------------
 // AssistantMessage
+// （AssistantMessage（モデルの応答））
 // ---------------------------------------------------------------------------
 describe('AssistantMessage', () => {
+  // 【補足】AssistantMessage.message は API 応答全体の形（id, model, stop_reason, usage, content など）をそのまま持つ。
   it('can be constructed with full API response shape', () => {
     const msg: AssistantMessage = {
       type: 'assistant',
@@ -334,6 +357,7 @@ describe('AssistantMessage', () => {
     expect(msg.message.context_management).toBeNull();
   });
 
+  // 【補足】履歴に保存する usage は NonNullableUsage（null を許さない版）なので、全フィールドに値が必要。
   it('usage has non-nullable fields', () => {
     const msg: AssistantMessage = {
       type: 'assistant',
@@ -413,6 +437,8 @@ describe('AssistantMessage', () => {
     expect(msg.message.stop_reason).toBe('tool_use');
   });
 
+  // 【補足】thinking（モデルの思考過程。改ざん検出用の signature 付き）と redacted_thinking（暗号化された思考）
+  // も content ブロックとして保持できることの確認。
   it('supports thinking and redacted_thinking content blocks', () => {
     const msg: AssistantMessage = {
       type: 'assistant',
@@ -475,6 +501,7 @@ describe('AssistantMessage', () => {
     expect(msg.parent_tool_use_id).toBe('toolu_parent');
   });
 
+  // 【補足】parent_tool_use_id はサブエージェントの応答を親のツール呼び出しに紐付ける ID。メインエージェントでは null。
   it('parent_tool_use_id can be null', () => {
     const msg: AssistantMessage = {
       type: 'assistant',
@@ -502,6 +529,7 @@ describe('AssistantMessage', () => {
 
 // ---------------------------------------------------------------------------
 // SystemMessage
+// （SystemMessage（CLI 内部のシステム通知））
 // ---------------------------------------------------------------------------
 describe('SystemMessage', () => {
   it('can be constructed with info level', () => {
@@ -532,6 +560,8 @@ describe('SystemMessage', () => {
     expect(msg.subtype).toBe('error');
   });
 
+  // 【補足】SystemSubtype の値を列挙し、件数（25）を固定値で確認する。subtype を追加・削除したらここも
+  // 更新が必要になるので、変更に気付ける。各値を SystemMessage に代入できることも確認する。
   it('supports all defined subtypes', () => {
     const subtypes: SystemSubtype[] = [
       'api_error',
@@ -563,6 +593,7 @@ describe('SystemMessage', () => {
     expect(subtypes).toHaveLength(25);
 
     // Each subtype can be assigned to a SystemMessage
+    // 各 subtype を SystemMessage に代入できることを確認
     for (const subtype of subtypes) {
       const msg: SystemMessage = {
         type: 'system',
@@ -579,6 +610,7 @@ describe('SystemMessage', () => {
 
 // ---------------------------------------------------------------------------
 // ProgressMessage
+// （ProgressMessage（進捗の通知））
 // ---------------------------------------------------------------------------
 describe('ProgressMessage', () => {
   it('can be constructed with minimal fields', () => {
@@ -593,6 +625,7 @@ describe('ProgressMessage', () => {
     expect(msg.toolUseID).toBeUndefined();
   });
 
+  // 【補足】進捗が特定のツール呼び出しに属する場合は toolUseID で関連付けられる。
   it('supports optional toolUseID', () => {
     const msg: ProgressMessage = {
       type: 'progress',
@@ -604,6 +637,7 @@ describe('ProgressMessage', () => {
     expect(msg.toolUseID).toBe('toolu_progress');
   });
 
+  // 【補足】data は unknown 型（何でも入る型。Java の Object に近いが、使う前に型の確認が必要）。
   it('data can be any type', () => {
     const msg: ProgressMessage = {
       type: 'progress',
@@ -617,6 +651,7 @@ describe('ProgressMessage', () => {
 
 // ---------------------------------------------------------------------------
 // AttachmentMessage
+// （AttachmentMessage（フック結果・キュー済みコマンドなどの添付））
 // ---------------------------------------------------------------------------
 describe('AttachmentMessage', () => {
   it('can be constructed', () => {
@@ -633,6 +668,8 @@ describe('AttachmentMessage', () => {
     expect(msg.attachment.type).toBe('hook_success');
   });
 
+  // 【補足】AttachmentType の値（フックの成功/失敗/取消/システムメッセージ/ブロッキングエラー、キュー済みコマンド、
+  // 関連する記憶）を列挙し、件数を固定値で確認する。
   it('supports all defined attachment types', () => {
     const types: AttachmentType[] = [
       'hook_success',
@@ -656,6 +693,8 @@ describe('AttachmentMessage', () => {
     }
   });
 
+  // 【補足】attachment は type 以外に任意のプロパティを持てる（インデックスシグネチャ）。
+  // attachment['memories'] のようにブラケット記法で読み出している。
   it('attachment supports additional arbitrary properties', () => {
     const msg: AttachmentMessage = {
       type: 'attachment',
@@ -678,6 +717,7 @@ describe('AttachmentMessage', () => {
 
 // ---------------------------------------------------------------------------
 // ToolUseSummaryMessage
+// （ToolUseSummaryMessage（複数のツール呼び出しの要約））
 // ---------------------------------------------------------------------------
 describe('ToolUseSummaryMessage', () => {
   it('can be constructed', () => {
@@ -692,6 +732,7 @@ describe('ToolUseSummaryMessage', () => {
     expect(msg.precedingToolUseIds).toHaveLength(4);
   });
 
+  // 【補足】precedingToolUseIds（要約対象のツール呼び出し ID）が空でも、summary が null でも構築できる。
   it('supports empty precedingToolUseIds', () => {
     const msg: ToolUseSummaryMessage = {
       type: 'tool_use_summary',
@@ -707,6 +748,7 @@ describe('ToolUseSummaryMessage', () => {
 
 // ---------------------------------------------------------------------------
 // TombstoneMessage
+// （TombstoneMessage（墓標＝破棄されたアシスタント内容の目印））
 // ---------------------------------------------------------------------------
 describe('TombstoneMessage', () => {
   it('can be constructed', () => {
@@ -720,6 +762,7 @@ describe('TombstoneMessage', () => {
     expect(msg.message).toBeDefined();
   });
 
+  // 【補足】TombstoneMessage の message は unknown 型で、破棄された内容をどんな形でも保持できる。
   it('message can be any type (unknown)', () => {
     const msg: TombstoneMessage = {
       type: 'tombstone',
@@ -733,8 +776,10 @@ describe('TombstoneMessage', () => {
 
 // ---------------------------------------------------------------------------
 // Message union — discriminated union narrowing
+// （Message 共用体 — 判別共用体による型の絞り込み）
 // ---------------------------------------------------------------------------
 describe('Message union', () => {
+  // 【補足】7 種類すべてのメッセージを 1 つずつ作る。以下のテストで共用体の網羅性を確認するのに使う。
   function makeAllVariants(): Message[] {
     return [
       {
@@ -803,6 +848,8 @@ describe('Message union', () => {
     expect(messages).toHaveLength(7);
   });
 
+  // 【補足】switch で全 7 種類に分岐し、各 case でその種類固有のフィールドにアクセスできること、
+  // そして全種類を順番どおり通過したこと（narrowed 配列）を確認する。
   it('discriminated union narrows correctly via switch', () => {
     const messages = makeAllVariants();
     const narrowed: string[] = [];
@@ -855,6 +902,7 @@ describe('Message union', () => {
     ]);
   });
 
+  // 【補足】uuid / timestamp は全種類に共通なので、型を絞り込まなくてもアクセスできる。
   it('common MessageBase fields are accessible without narrowing', () => {
     const messages = makeAllVariants();
     for (const msg of messages) {
@@ -866,6 +914,7 @@ describe('Message union', () => {
 
 // ---------------------------------------------------------------------------
 // MessageType
+// （MessageType（type フィールドが取りうる値））
 // ---------------------------------------------------------------------------
 describe('MessageType', () => {
   it('includes all 7 expected values', () => {
@@ -881,11 +930,14 @@ describe('MessageType', () => {
     expect(allTypes).toHaveLength(7);
 
     // Each value is a valid MessageType
+    // 各値が有効な MessageType であることを確認
     for (const t of allTypes) {
       expect(typeof t).toBe('string');
     }
   });
 
+  // 【補足】Record<MessageType, string> は「MessageType の全値をキーに持つオブジェクト」の型。
+  // キーを 1 つでも書き漏らすと型エラーになるので、種類ごとの対応表を網羅的に書ける（Java の EnumMap に近い用途）。
   it('can be used to index into a record', () => {
     const labels: Record<MessageType, string> = {
       user: 'User',

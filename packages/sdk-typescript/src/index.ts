@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: npm パッケージ `@qwen-code/sdk` の公開エントリーポイント（package.json の
+// exports の "." に対応）。利用者が `import { ... } from '@qwen-code/sdk'` で使える名前は、ここで
+// re-export（`export { X } from '...'`、他モジュールの定義をそのまま再公開する ESM 構文）したものだけ。
+// ここに載せ忘れると、内部に実装があっても利用者からは import できない（下の Auth の節がその実例）。
+// 大きく 3 系統の API を公開している:
+// 1. query() / Query: CLI（qwen）を子プロセスとして起動し、stream-json プロトコルで対話する従来型 API
+//    （実装は src/query/、メッセージ型は src/types/protocol.ts）。
+// 2. Daemon*: 常駐サーバー `qwen serve` に HTTP + SSE で接続するクライアント（実装は src/daemon/）。
+//    UI 向けの補助（src/daemon/ui/ 等）は別エントリー `@qwen-code/sdk/daemon/ui` などからも公開される。
+// 3. tool() / createSdkMcpServer(): 利用者のプロセス内で MCP サーバーを動かし、CLI にツールを提供する仕組み。
+// `type X` 付きの名前は型だけの export で、コンパイル後の JavaScript には残らない（Java と違い型は実行時に消える）。
 export { query } from './query/createQuery.js';
 export { AbortError, isAbortError } from './types/errors.js';
 export { Query } from './query/Query.js';
@@ -8,6 +19,10 @@ export { PERMISSION_MODES } from './types/permission-mode.js';
 //
 // 日本語
 // デーモン（`qwen serve`）へ HTTP で接続するクライアント。
+// 【補足】この大きな export 群は src/daemon/index.ts の公開物を再公開したもの。
+// DaemonClient（HTTP 呼び出し）、DaemonSessionClient（1 セッション分の操作と SSE イベント購読）、
+// reduceDaemonSessionEvent(s)（SSE イベント列を UI 用の状態に畳み込む reducer 関数）、
+// 各種エラークラス、イベント・リクエスト・レスポンスの型が含まれる。
 export {
   DAEMON_APPROVAL_MODES,
   DAEMON_ERROR_KINDS,
@@ -573,6 +588,8 @@ export {
 //
 // 日本語
 // SDK 内で動作する MCP サーバーの公開 API
+// 【補足】公開しているのは src/daemon-mcp/ 側の実装。src/mcp/ にも同名ファイルがあるが、
+// そちらはここから export されていない（listable-tool-schema.ts のみ両方から共用）。
 export { tool } from './daemon-mcp/tool.js';
 export { createSdkMcpServer } from './daemon-mcp/createSdkMcpServer.js';
 export { createServeBridgeMcpServer } from './daemon-mcp/serve-bridge/index.js';
@@ -586,6 +603,9 @@ export type {
 
 export type { ServeBridgeMcpServerOptions } from './daemon-mcp/serve-bridge/index.js';
 
+// 【補足】以下は query() 系 API（CLI を子プロセスで動かす方式）で使う型と型ガード関数。
+// isSDKUserMessage() などは、CLI から届いたメッセージ（ユニオン型 SDKMessage）の種類を
+// 実行時に判定し、TypeScript に型を絞り込ませるための関数。
 export type { QueryOptions } from './query/createQuery.js';
 export type {
   EffortOverride,

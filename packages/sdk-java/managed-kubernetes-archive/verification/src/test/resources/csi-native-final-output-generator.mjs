@@ -4,12 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// Java の CsiNativeFinalOutputProofTest（verification/src/test/java/.../runtimebroker/）が使うフィクスチャ
+// csi-native-final-output-fixture.json を作るための生成スクリプト（結果は標準出力に JSON で出す）。
+// 1. 既存フィクスチャ csi-native-read-continuation-fixture.json の先頭 18 トランザクションを読み込み、
+//    メモリ上のジャーナル・リソースストアとして再現する（SQL や HTTP は使わない）。
+// 2. packages/core/dist の本番実装（LocalManagedSessionAuthority など）でそのジャーナルを開き、
+//    「モデルの最終出力を確定する」1 ターン分の処理（試行開始 → delta → 完了 → 結果消費）を実行する。
+// 3. その間に追記されたトランザクションを記録して出力する。
+// 時計は固定値（instant）にして、実行するたびに同じバイト列が得られるようにしている。
+// 【補足】実行はリポジトリのルートで `node <このファイル>` を想定（パスが process.cwd() 基準のため）。
 import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
+// 【補足】packages/core/dist/src 配下のビルド済みモジュールを動的 import するヘルパー。
 const load = (name) =>
   import(pathToFileURL(`${process.cwd()}/packages/core/dist/src/${name}.js`));
 const { LocalManagedSessionAuthority } = await load(
@@ -31,6 +42,8 @@ const { createManagedHarnessHandle } = await load(
   'managed-runtime/managed-harness-factory',
 );
 const { TurnBudget } = await load('core/turn-budget');
+// 【補足】シード（起点データ）: 既存の Read 継続フィクスチャ。セッション作成 + 先頭 18 件を
+// 連結してジャーナルのバイト列（JSONL）にし、同梱されたリソース本体を bodies に登録する。
 const seed = JSON.parse(
   await readFile(
     'packages/managed-agent-server/verification/src/test/resources/csi-native-read-continuation-fixture.json',
@@ -51,6 +64,8 @@ for (const tx of [seed.sessionCreate, ...seedTransactions]) {
   }
 }
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+// 【補足】メモリ上のリソースストア。publish は新しい ID で本体を保存して参照（ref）を返し、
+// read はバイト長と SHA-256 ダイジェストを照合してから本体を返す（改ざん・取り違え検知）。
 const resources = {
   async publish(kind, bytes) {
     const resourceId = randomUUID();
@@ -70,6 +85,13 @@ const resources = {
     return bytes;
   },
 };
+// 【補足】メモリ上のジャーナル。本番の HTTP ジャーナルストアと同じインターフェース（read / appendTransaction /
+// seal / abort）を最小限で実装する。
+// appendTransaction では:
+// 1. レコード列を JSONL にして describeTransaction()（本番の HTTP ストアと同じ関数）でメタデータを作る
+// 2. 参照リソースを入れ子も含めて辿り（pending をスタックにした深さ優先探索）、本体を base64 で同梱する
+// 3. 本番のコミット要求と同じ形のオブジェクトを transactions に残し、ジャーナルのバイト列に追記する
+// expectedJournalRevision が 19 から始まるのは、シードの 18 件の次のリビジョンだから。
 const transactions = [];
 const journal = {
   sessionKey: seed.sessionKey,
@@ -116,6 +138,8 @@ const journal = {
   async seal() {},
   async abort() {},
 };
+// 【補足】固定時刻。Date.now 自体も差し替え、本番コード内部の時刻取得も含めて決定的にする。
+// finally で必ず元に戻す。
 const instant = 1791518307000;
 const realNow = Date.now;
 Date.now = () => instant;
@@ -128,6 +152,8 @@ try {
     resources,
     now: () => instant,
   });
+  // 【補足】シードに含まれる現在のアクティベーションを使い、セッション（authority + resources + sink）を組み立てる。
+  // sink は会話記録の読み書き窓口で、書き込みは harness クラスの操作として扱われる。
   const { activationId, epoch } = authority.currentActivation;
   const activation = { activationId, epoch };
   const session = { authority, resources, activation };
@@ -142,6 +168,8 @@ try {
   const promptId = input.payload.inputId;
   const messageId = randomUUID();
   const text = 'Original complete output';
+  // 【補足】確定させるアシスタント応答。約 34000 文字の思考（thought）、本文テキスト、画像（inlineData）を含め、
+  // 大きな・多様なパーツが最終出力として正しく扱われるかを確認できるようにしている。
   const record = {
     ...authority.recordEnvelope,
     uuid: messageId,
@@ -164,6 +192,11 @@ try {
       ],
     },
   };
+  // 【補足】1 ターン分の流れ:
+  // 1. ターン予算（TurnBudget）を結び付け、メインのモデル試行を開始（beginMainAttempt は完了関数を返す）
+  // 2. 本文テキストの message.delta イベントを追記
+  // 3. complete() で出力を確定。2 回呼ぶのは、同じ確定を繰り返しても重複コミットされない（冪等）ことを確かめるため【推測】
+  // 4. ハーネスで実行結果の消費と継続状態の確定を行う
   await new ManagedHookActivationController(session).runTurn(
     promptId,
     async (scope) => {

@@ -1,4 +1,16 @@
-/** Native producer bytes for the explicitly invoked Java SQL integration gate. */
+/** Native producer bytes for the explicitly invoked Java SQL integration gate. （明示的に実行する Java の SQL 結合テストゲート用に、本物の TypeScript 実装が出力する「ネイティブ」なバイト列を生成する。） */
+// 【補足】このファイルの役割:
+// Java の WorkspaceCsiNativeActivationGateTest（verification/src/test/java/.../persistence/）が setUp で
+// `node generator.mjs <input.json> <出力ディレクトリ>` として子プロセス実行するフィクスチャ生成スクリプト。
+// 1. packages/core / packages/cli の dist（ビルド済み JS）から、管理セッションの本番実装
+//    （LocalManagedSessionAuthority、HTTP セッションストアアダプター、Hosted ハーネス契約）を読み込む。
+// 2. 127.0.0.1 に「セッションストア API」を模した HTTP コレクター（記録係）を立て、本番アダプターから届く
+//    リクエストとコミット内容（ジャーナルのレコードバイト、リソース）をそのまま記録する。
+// 3. アクティベーション（ワーカーがセッションの書き込み権を得ること）や入力投入を実行し、
+//    記録結果を native-fixture.json / all-http-requests*.json に書き出す。
+// Java 側はこのバイト列を実際の SQL ストアに流し込み、「本物の Node 実装が出すデータを Java が受理できるか」を検証する。
+// input.conversation が true の場合は csi-native-text-turns.mjs に処理を委ね、会話ターンのフィクスチャを作る。
+// 【補足】.mjs はファイル単位で ESM（import/export）として扱われる拡張子。トップレベル await が使える。
 import http from 'node:http';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
@@ -6,6 +18,8 @@ import { pathToFileURL, URL } from 'node:url';
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
 import process from 'node:process';
+// 【補足】Java 側がリポジトリのルートを作業ディレクトリ（cwd）にして起動するので、dist のパスを cwd 基準で組み立てる。
+// argv[2]: 入力 JSON のパス、argv[3]: 生成物を書き出すディレクトリ。
 const root = process.cwd();
 const evidence = pathToFileURL(process.argv[3] + '/');
 const input = JSON.parse(await readFile(process.argv[2], 'utf8'));
@@ -27,9 +41,14 @@ const { createManagedHarnessHandle } = await import(
     root + '/packages/core/dist/src/managed-runtime/managed-harness-factory.js',
   ).href
 );
+// 【補足】Hosted ハーネスの契約情報（bootId などを含む）。bootId をライター ID・ワーカー ID として使う。
 const contract = createHostedHarnessContract(input.capabilityDigest);
 const writerId = contract.bootId;
 const token = randomBytes(32).toString('base64url');
+// 【補足】HTTP コレクターが保持する状態（本物のセッションストアの最小限の模倣）:
+//   requests: 受信した全リクエスト、commits: コミット要求の詳細、resources: 保存されたリソース（ID → 内容）
+//   state / writerGeneration / leaseUntil: ライター（書き込み権）の状態・世代・リース期限
+//   sequence / lastDigest / activationEpoch: ジャーナルのコミット済み位置・最後のダイジェスト・アクティベーション世代
 const requests = [],
   commits = [],
   resources = new Map();
@@ -41,6 +60,8 @@ let leaseUntil = 0,
   latestCheckpointResourceId = null,
   lastDigest = null;
 const transactions = [];
+// 【補足】決定的な時計。呼ばれるたびに 1ms ずつ進む。実時計を使うとタイムスタンプが実行ごとに揺れて
+// フィクスチャを比較しにくくなるため、LocalManagedSessionAuthority には now() としてこれを渡す。
 const initialClock = Date.now();
 let nativeClock = initialClock,
   clockCalls = 0;
@@ -49,6 +70,8 @@ const now = () => {
   return nativeClock++;
 };
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+// 【補足】writers:acquire / writers:renew に返す「書き込み権の付与情報」を現在の状態から作る。
+// lastDigest が null のときはプロパティ自体を省く（`...(条件 ? {} : {...})` はオブジェクトの条件付き展開）。
 const grant = () => ({
   writerGeneration,
   leaseUntil,
@@ -58,6 +81,12 @@ const grant = () => ({
   activationEpoch,
   replayed: false,
 });
+// 【補足】セッションストア API を模した HTTP コレクター。
+// 対応ルート（/internal/managed-session-store/v1/sessions/{sessionId} 配下）:
+//   POST /writers:acquire（書き込み権取得）、POST /writers:renew（リース延長）、POST /writers:seal（封印）、
+//   GET /restore（現在状態）、GET /transactions（トランザクション一覧）、POST /transactions:commit（コミット）、
+//   GET /resources/{id}（リソース本体）
+// 想定外のセッション・パス・メソッドは 500 を返して異常を表面化させる。
 const server = http.createServer(async (req, res) => {
   try {
     let raw = '';
@@ -103,6 +132,7 @@ const server = http.createServer(async (req, res) => {
       state = 'SEALED';
       answer = { writerGeneration, state, replayed: false };
     } else if (suffix === '/restore') {
+      // 【補足】診断リソース（managed-execution-diagnostics）が保存済みなら storageVersion 4、無ければ 1 を返す。
       answer = {
         state,
         storageVersion: [...resources.values()].some(
@@ -131,6 +161,11 @@ const server = http.createServer(async (req, res) => {
         hasMore: after + rows.length < transactions.length,
       };
     } else if (suffix === '/transactions:commit') {
+      // 【補足】コミット要求の検証と記録:
+      // 1. レコードバイト（base64）の SHA-256 が recordDigest と一致するか確認
+      // 2. 同梱リソースはバイト長・ダイジェストを確認して保存。本体なし（参照のみ）のリソースは既存であることを確認
+      // 3. 生の要求と、改行区切り JSON（NDJSON）のレコードを解析した結果を commits に残す
+      // 4. トランザクションを追加し、コミット済みシーケンス等の状態を進める
       const bytes = Buffer.from(body.recordBytesBase64, 'base64');
       if (hash(bytes) !== body.recordDigest)
         throw new Error('Actual adapter record digest mismatch');
@@ -220,6 +255,7 @@ const server = http.createServer(async (req, res) => {
     );
   }
 });
+// 【補足】ポート 0 で空きポートを自動選択し、本番の HTTP ストアアダプターをそこへ向ける。
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const address = server.address();
 let stores;
@@ -232,6 +268,7 @@ try {
     leaseDurationMs: 300000,
     requestTimeoutMs: 10000,
   });
+  // 【補足】会話モード: 実際の会話ターン（LLM 応答込み）を csi-native-text-turns.mjs で生成する。
   if (input.conversation) {
     const { generateNativeTextTurns } = await import(
       './csi-native-text-turns.mjs'
@@ -268,6 +305,12 @@ try {
       ) + '\n',
     );
   } else {
+    // 【補足】アクティベーションモード:
+    // 1. ジャーナルを開き、セッション定義（managed-definition）とルートスナップショット（managed-root）を保存
+    // 2. LocalManagedSessionAuthority を作成（ジャーナルに genesis を書く）
+    // 3. アクティベーションをインストール → 延長 → 初回チェックポイント作成 → 再延長
+    // 4. 入力を 2 件投入（5000 文字の長文を含むもの、未処理のまま残すもの）
+    // 各ステップでコレクターに届いたコミット要求が、Java 側テストの入力データになる。
     const journal = await stores.journalStore.open({
       sessionKey: input.sessionKey,
     });
@@ -307,6 +350,8 @@ try {
     const afterCheckpointRenewal = await authority.renewActivation({
       leaseDurationMs: 90000,
     });
+    // 【補足】入力投入のヘルパー。入力本文（managed-input）と受付情報（managed-admission）をリソースとして保存し、
+    // authority.submitInput() でジャーナルに入力イベントをコミットする。
     async function submitInput(prompt) {
       const promptId = randomUUID();
       const bytes = Buffer.from(JSON.stringify(prompt));
@@ -407,6 +452,7 @@ try {
       await stores.close();
     } catch {
       // Collector shutdown must still run when store cleanup fails.
+      // ストアの後始末が失敗しても、コレクター（HTTP サーバー）の停止は必ず実行する。
     }
   const collectorClosed = new Promise((resolve) => server.close(resolve));
   server.closeAllConnections();

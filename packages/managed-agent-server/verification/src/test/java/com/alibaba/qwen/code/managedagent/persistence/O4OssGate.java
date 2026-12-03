@@ -1,5 +1,13 @@
 package com.alibaba.qwen.code.managedagent.persistence;
 
+// 【補足】このファイルの役割: 本物の Alibaba Cloud OSS（オブジェクトストレージ）に対して、ツール出力公開物
+// （tool publication）の回収（GC: ToolPublicationCollector）が正しく動くかを確かめる任意実行（オプトイン）の検証ゲート。
+// 継承関係: ToolPublicationCollectorTest（ローカルの基本テスト）→ O4MySqlGate（実 MySQL + 障害注入）→ 本クラス（+ 実 OSS）。
+// 親クラスのテストもすべて継承して実 OSS 環境で再実行される。システムプロパティ qwen.o4.oss.test-bucket が無ければ
+// スキップ（qwen.o4.required=true のときは設定漏れを失敗にする）。
+// 安全策: バケット名に "o4-test" を含むことを強制し、オブジェクトはランダムなプレフィックス配下だけに作り、終了時に削除する。
+// 認証情報は環境変数から読み、値はログに出さない。
+
 import com.alibaba.qwen.code.managedagent.adapters.artifact.AliyunToolPublicationObjectStore;
 import com.alibaba.qwen.code.managedagent.config.ManagedAgentProperties;
 import com.alibaba.qwen.code.managedagent.contracts.artifact.ToolPublicationObjectStore;
@@ -28,6 +36,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 認証情報の値はログに出さない。
  */
 public class O4OssGate extends O4MySqlGate {
+    // 【補足】全テストの前に 1 回だけ（@BeforeAll）、必要な設定と認証情報がそろっているかを確認する。
+    // 通常の資格情報に加えて、「削除を拒否される」制限付き資格情報（OSS_DELETE_DENIED_*）も必須。
     @BeforeAll
     static void requireOssEnvironment() {
         if (!Boolean.getBoolean("qwen.o4.required")) {
@@ -42,6 +52,7 @@ public class O4OssGate extends O4MySqlGate {
         }
     }
 
+    // 【補足】必須のシステムプロパティを読む。無ければ名前だけを含むエラー（値は出さない）。
     private static String required(String name) {
         String value = System.getProperty(name);
         if (value == null || value.isBlank()) {
@@ -49,6 +60,7 @@ public class O4OssGate extends O4MySqlGate {
         }
         return value;
     }
+    // 【補足】認証情報を環境変数から読む。エラーメッセージには変数名だけを含め、値は決して含めない。
     private static String secret(String name) {
         String value = System.getenv(name);
         if (value == null || value.isBlank()) {
@@ -56,6 +68,7 @@ public class O4OssGate extends O4MySqlGate {
         }
         return value;
     }
+    // 【補足】誤って本番バケットを操作しないよう、名前に o4-test を含む専用バケットだけを許可する。
     private static String bucket() {
         String value = required("qwen.o4.oss.test-bucket");
         if (!value.matches("[a-z0-9-]*o4-test[a-z0-9-]*")) {
@@ -63,25 +76,33 @@ public class O4OssGate extends O4MySqlGate {
         }
         return value;
     }
+    // 【補足】通常権限の OSS クライアント。資格情報は SDK の環境変数プロバイダーが直接読む（コード中に値を持たない）。
     private static OSS client() throws Exception {
         secret("OSS_ACCESS_KEY_ID");
         secret("OSS_ACCESS_KEY_SECRET");
         return com.alibaba.qwen.code.managedagent.adapters.artifact.AliyunObjectStoreClient.buildOss(properties(), com.aliyun.oss.common.auth.CredentialsProviderFactory.newEnvironmentVariableCredentialsProvider());
     }
+    // 【補足】OSS 接続用の設定を組み立てる。serviceBaseUrl の .invalid は RFC で予約された「決して解決されない」ドメイン。
     private static ManagedAgentProperties properties() {
         var props = new ManagedAgentProperties();
         props.getToolPublication().setOssRegion(required("qwen.o4.oss.region"));
-        props.getToolPublication().setOssEndpoint("https://oss-" + required("qwen.o4.oss.region") + ".aliyuncs.com");
+        props.getToolPublication().setOssEndpoint("https://oss-" + required("qwen.o4.oss.region") + ".aliyuncs.com"); // リージョン別の OSS エンドポイント
         props.getToolPublication().setOssBucket(bucket());
-        props.getToolPublication().setServiceBaseUrl("https://o4-test.invalid");
+        props.getToolPublication().setServiceBaseUrl("https://o4-test.invalid"); // 実在しないダミー URL
         return props;
     }
+    // 【補足】削除権限を持たない制限付き資格情報で作るクライアント（権限エラー時の挙動を確かめるため）。
     private static OSS deniedClient() {
         var credentials = new DefaultCredentials(secret("OSS_DELETE_DENIED_ACCESS_KEY_ID"),
                 secret("OSS_DELETE_DENIED_ACCESS_KEY_SECRET"), System.getenv("OSS_DELETE_DENIED_SESSION_TOKEN"));
         return com.alibaba.qwen.code.managedagent.adapters.artifact.AliyunObjectStoreClient.buildOss(properties(), new DefaultCredentialProvider(credentials));
     }
 
+    // 【補足】「DELETE は実際に成功したが、その応答がネットワーク等で失われた」状況の再現テスト。
+    // 1. 1 回目の deleteIfPresent だけ、本物の削除を行った後で例外を投げるラッパー（uncertain）を作る。
+    // 2. 回収を実行すると例外で失敗し、容量の確保分（held = 3000 バイト）はまだ解放されない。オブジェクトは実際には消えている。
+    // 3. retryNow() で再試行時刻を今に戻し、もう一度回収すると「既に無い」ことを確認して成功、状態は COLLECTED、held は 0。
+    // → 結果が不確かなときは容量を解放せず、再試行で事実を確かめてから解放する（二重解放や取りこぼしを防ぐ）ことの確認。
     @Test
     void realDeleteLostResponseRetriesAndConfirmsMissingObject() throws Exception {
         try (var real = new OssFixture(client())) {
@@ -124,6 +145,8 @@ public class O4OssGate extends O4MySqlGate {
         }
     }
 
+    // 【補足】削除権限の無い資格情報で回収すると ACCESS_DENIED になり、オブジェクトは残り、容量確保も解放されず
+    // 状態は DELETING のまま。権限のある資格情報で再試行すると回収が完了し held が 0 になることを確認する。
     @Test
     void realPermissionFailurePreservesQuotaUntilAuthorizedRetry() throws Exception {
         try (var restricted = new OssFixture(deniedClient(), false);
@@ -145,6 +168,8 @@ public class O4OssGate extends O4MySqlGate {
         }
     }
 
+    // 【補足】親クラスの大容量テストを実 OSS 版に差し替える（100 MiB と 1 GiB）。大量のオブジェクトを一定サイズの
+    // ページ単位で回収し、最終的に DB 上のどのオブジェクトキーも OSS に残っていないことを確認する。@Timeout は秒単位（30 分）。
     @Override
     @ParameterizedTest
     @ValueSource(longs = {100L * 1024 * 1024, 1024L * 1024 * 1024})
@@ -161,6 +186,7 @@ public class O4OssGate extends O4MySqlGate {
         }
     }
 
+    // 【補足】このテスト専用のランダムなキー接頭辞を作る。失敗時に手で掃除できるよう、一時ディレクトリのファイルと標準出力にも残す。
     private String ownedPrefix() throws java.io.IOException {
         String prefix = "o4-tests/" + UUID.randomUUID() + "/";
         Files.writeString(root.resolve("oss-prefix"), prefix);
@@ -168,6 +194,8 @@ public class O4OssGate extends O4MySqlGate {
         return prefix;
     }
 
+    // 【補足】本物の AliyunToolPublicationObjectStore を包み、書き込んだキーを記録しておくテスト用ラッパー。
+    // close() で残ったキーをすべて削除（失敗は addSuppressed でまとめて報告）してから OSS クライアントを停止する。
     private static final class OssFixture implements ToolPublicationObjectStore, AutoCloseable {
         private final OSS client;
         private final AliyunToolPublicationObjectStore objects;

@@ -15,7 +15,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
 
+// 【補足】このファイルの役割: LocalRuntimeStore（永続モードのワーカー登録を保存する状態ディレクトリ）と、
+// そのホスト識別子 HostIdentity（hostId = /etc/machine-id、bootId = /proc/sys/kernel/random/boot_id、
+// PID/時刻名前空間 = /proc/self/ns/pid・time のリンク先）のテスト。
+// 主な観点:
+// - 状態ディレクトリの検証は既存の権限を書き換えず、所有者専用（rwx------）でなければ拒否する
+// - macOS 形式の名前空間は pid/time の両方が "macos" でなければならない
+// - 識別子を取得できない環境では、原因と回避策（設定プロパティ名）を含むエラーメッセージを出す
+// Files の static メソッドは Mockito の mockStatic でモックし、/etc や /proc の内容を差し替えている
+// （CALLS_REAL_METHODS: 指定したメソッド以外は本物を呼ぶ）。
 class LocalRuntimeStoreTest {
+    // 【補足】RuntimeStateFiles.validateDirectory の確認:
+    // 1. 存在しないディレクトリは IOException で、作成もしない
+    // 2. 他ユーザーが読める権限（rwxr-xr-x）は IOException で、権限は変更しない
+    // 3. rwx------ なら、user.name が passwd に存在しない名前でも通る（所有者はユーザー名でなく実際の UID で判定）
+    // 4. 検証によってディレクトリ内にファイルが作られない
     @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
     @Test
     void preflightChecksExistingPrivateStateWithoutChangingIt(
@@ -43,6 +57,7 @@ class LocalRuntimeStoreTest {
         }
     }
 
+    // 【補足】片方だけ "macos" の名前空間（Linux 形式との混在）は不正な識別子として拒否する。
     @Test
     void macNamespacesMustBePaired() {
         var host = DurableLocalProcessRuntimeProvisionerTest.HOST;
@@ -52,6 +67,8 @@ class LocalRuntimeStoreTest {
                 host.hostId(), host.bootId(), host.pidNamespace(), "macos"));
     }
 
+    // 【補足】macOS 実機専用。実際の識別子が macOS 形式で、2 回取得しても同じ（安定している）こと、
+    // 信頼済み再起動復旧を有効にした永続プロビジョナーを作れることを確認する。
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.MAC)
     @Test
     void nativeMacIdentitySupportsOptInTrustedReboot(@org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
@@ -65,6 +82,10 @@ class LocalRuntimeStoreTest {
         }
     }
 
+    // 【補足】以下 3 つはエラーメッセージのテスト。識別子が取れないとき、OS 名や読み取り元（/etc/machine-id）と、
+    // 無効化するための 2 つの設定（durable-local-process / runtime-broker.trusted-local-reboot-recovery）を
+    // メッセージに含めることで、運用者が自力で対処できるようにする。
+    // assumeFalse は条件が成り立つとテストをスキップする（Linux 上ではこのテストを実行しない）。
     @Test
     void nonLinuxReportsThePlatformAndBothOptOutProperties() {
         String os = System.getProperty("os.name");
@@ -87,6 +108,8 @@ class LocalRuntimeStoreTest {
                 error::getMessage);
     }
 
+    // 【補足】Linux 以外のマシンで os.name を一時的に "Linux" に偽装し、/proc などの読み取り失敗時も
+    // 共通のメッセージになることを確認する。finally で元の値に戻し、他のテストへの影響を防ぐ。
     @Test
     void linuxReadFailureUsesTheSameSharedMessage() {
         String os = System.getProperty("os.name");
@@ -103,6 +126,8 @@ class LocalRuntimeStoreTest {
         }
     }
 
+    // 【補足】HostIdentity.linux() が、決められた 4 つのファイル/シンボリックリンクから識別子を組み立てることを、
+    // Files をモックして確認する（末尾の改行は取り除かれる）。
     @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
     @Test
     void linuxIdentityDiscoveryUsesTheRequiredFilesystemSources() {
@@ -120,6 +145,8 @@ class LocalRuntimeStoreTest {
         }
     }
 
+    // 【補足】/etc/machine-id が無い場合は、代わりの値を作らず失敗する（原因の NoSuchFileException を保持）。
+    // 適当な値で代用すると、別マシンの記録を自分のものと誤認する恐れがあるため。
     @Test
     void missingMachineIdCannotSupplyTrustedLinuxIdentity() {
         Path machineId = Path.of("/etc/machine-id");
@@ -132,6 +159,8 @@ class LocalRuntimeStoreTest {
         }
     }
 
+    // 【補足】Linux 実機で、4 つの情報源がすべて読める場合に限り（読めなければスキップ）、
+    // hostId が machine-id と一致し、2 回取得しても同じ識別子になることを確認する。
     @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
     @Test
     void nativeLinuxIdentityIsStableOnSupportedHosts() throws Exception {
@@ -147,6 +176,8 @@ class LocalRuntimeStoreTest {
 
     // The store owns Posix permissions; Windows has none to validate against.
     // ストアが管理するのは POSIX の権限であり、Windows には検証対象となるその権限がない。
+    // 【補足】Broker の実行ユーザーが passwd データベースで名前解決できない環境（コンテナで任意 UID を使う等）でも、
+    // 状態ディレクトリを作成できることを確認する。
     @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
     @Test
     void brokerUserNeedNotResolveByNameInThePasswdDatabase(

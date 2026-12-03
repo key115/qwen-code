@@ -22,8 +22,17 @@ import { formatScopeTag } from '../../utils/scopeTag.js';
 import { SuggestionsDisplay, type Suggestion } from '../SuggestionsDisplay.js';
 import { useKeypress, type Key } from '../../hooks/useKeypress.js';
 
+// 【補足】このファイルの役割: ディレクトリパスを Tab 補完付きで入力させる汎用入力欄。
+// 主な利用元は ../permissions/AddWorkspaceDirectory.tsx（/permissions でワークスペースに
+// 追加の作業ディレクトリを信頼登録する画面）。入力されたパスは存在確認・ディレクトリ確認をしたうえで、
+// シンボリックリンクを解決した実パス（realpath）として onSubmit に渡される。
+// 信頼登録されたディレクトリはエージェントのファイル操作ツールがアクセスできる範囲に入るため、
+// 実在しないパスや誤ったパスを登録させないための検証がここで行われる。
+
+// 【補足】useSearchBuffer に渡す「何もしない」コールバック。毎描画で新しい関数を作らないようモジュール定数にしている。
 const NOOP = () => {};
 
+// 【補足】候補一覧に出す最大件数。巨大なディレクトリで描画が重くならないよう上限を設ける。
 const MAX_DIRECTORY_SUGGESTIONS = 50;
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -108,8 +117,11 @@ export function DirectoryPathInput({
     () => new Set(config.permission?.getAdditionalDirectories() ?? []),
     [config],
   );
+  // 【補足】useMemo の依存配列が [] なので、cwd はマウント時に一度だけ取得される。
   const cwd = useMemo(() => process.cwd(), []);
 
+  // 【補足】候補一覧の状態（候補配列・選択中インデックス・スクロール位置）と上下移動の操作は
+  // メインプロンプトと共通の useCompletion フックに任せる。
   const {
     suggestions,
     activeSuggestionIndex,
@@ -134,6 +146,8 @@ export function DirectoryPathInput({
       0,
       MAX_DIRECTORY_SUGGESTIONS,
     );
+    // 【補足】候補が相対パスのこともあるので cwd 基準で絶対パスにしてから信頼済み集合と照合する
+    // （集合側に相対のまま入っている可能性も考えて p 自体でも照合）。
     const next: Suggestion[] = candidates.map((p) => {
       const abs = path.isAbsolute(p) ? p : path.resolve(cwd, p);
       const trusted = trustedDirs.has(abs) || trustedDirs.has(p);
@@ -163,6 +177,13 @@ export function DirectoryPathInput({
     setVisibleStartIndex(0);
   }, [suggestions, setActiveSuggestionIndex, setVisibleStartIndex]);
 
+  // 【補足】パスを検証して確定する。手順:
+  // 1. 前後の空白を除き、空なら何もしない。
+  // 2. resolvePath() で `~` などを展開し、path.resolve() で絶対パス化する。
+  // 3. 存在しない / ディレクトリでない場合は画面下にエラーを表示して確定しない。
+  // 4. OK なら realpathSync() でシンボリックリンクを解決した実パスを onSubmit に渡す。
+  // fs の同期 API（existsSync 等）を使っているのは、Enter 1 回の処理で軽量なため。
+  // useCallback は依存が変わらない限り同じ関数インスタンスを返し、不要な再描画や再登録を防ぐ。
   const validateAndSubmit = useCallback(
     (rawCandidate: string) => {
       const candidate = rawCandidate.trim();
@@ -206,6 +227,8 @@ export function DirectoryPathInput({
     [activeSuggestionIndex, suggestions, validateAndSubmit],
   );
 
+  // 【補足】候補一覧があるときだけ ↓/↑/Tab を横取りする。true を返すとそのキーは消費済みとなり、
+  // InputField（テキスト編集）側には渡らない。候補が無ければ false で通常の入力処理に任せる。
   const handleKey = useCallback(
     (key: Key) => {
       if (suggestions.length === 0) return false;
@@ -235,8 +258,10 @@ export function DirectoryPathInput({
   useKeypress(handleKey, { isActive: true });
 
   const { mainAreaWidth } = useUIState();
+  // 【補足】候補表示の幅は画面幅から枠線と余白分（4 桁）を引いた値。狭すぎる端末でも最低 20 桁は確保する。
   const suggestionsWidth = Math.max(20, (mainAreaWidth ?? 80) - 4);
 
+  // 【補足】描画構成: 角丸枠の中に、見出し → 説明 → 入力欄 → 候補一覧（あれば）→ エラー（あれば）→ 操作ヒント。
   return (
     <Box
       flexDirection="column"

@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 明示的に指定されたモデル（設定ファイルまたは CLI の --model）が、カスタムプロバイダーのモデルとして
+// 正しく解決され、実際に推論（inference）まで通るかを確かめる結合テスト。
+// ネットワーク通信は行わず、OpenAI Chat Completions 互換の通信層（transport）の stream 関数を偽のストリームイベントに差し替える。
+// また、別の「製品」プロバイダー（ログインが必要なプラットフォーム側）を最小限のスタブとして並べ、そちらが未ログインでも
+// カスタムモデルの解決が妨げられないこと、逆に解決できないモデルでは認証エラーを握りつぶさないことを検証する。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SettingsService } from '@qwen-code/resource';
 import { Config } from './config.js';
@@ -24,6 +29,12 @@ describe('explicit model resolution', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】テスト用の Config を組み立てるヘルパー。input を渡すと CLI 指定（modelSource: 'cli'）、省略すると設定ファイル由来（'config'）になる。
+  // 構成要素:
+  // 1. 設定: 'gateway' カスタムプロバイダーのモデル 'test-model'（表示名 'Gateway model'）を保存済みの選択にする
+  // 2. stream: モデル応答のストリーミングを模した非同期ジェネレーター（async function*）。message_start → テキスト 'hello' → message_stop の順にイベントを yield する
+  // 3. product: 何も返さない「製品」プロバイダーのスタブ（テストによって getModel を認証エラーに差し替える）
+  // 4. modelProviderFactory: 製品プロバイダーと、設定テキストから生成したカスタムプロバイダーを並べて返す
   function makeConfig(input?: string) {
     const loadedSettings = createEmptyLoadedSettings();
     loadedSettings.merged.model = { ...loadedSettings.merged.model, name: key };
@@ -95,6 +106,8 @@ describe('explicit model resolution', () => {
     return { config, stream, product };
   }
 
+  // 【補足】カスタムモデル（オープンソースモデルを想定）を明示指定した場合、メイン用途の選択（select）で gateway プロバイダーのモデルに解決され、
+  // 推論が偽の stream を 1 回だけ通って完了することを確認する。
   it('runs an explicit open-source custom model', async () => {
     const { config, stream } = makeConfig(key);
     const manager = config.getModelProviderManager();
@@ -111,6 +124,8 @@ describe('explicit model resolution', () => {
     expect(stream).toHaveBeenCalledOnce();
   });
 
+  // 【補足】起動時の指定が表示名（'Gateway model'）で、かつ製品プロバイダーがログイン未済で認証エラーを投げる場合でも、
+  // カスタムプロバイダー側で表示名から 'gateway/test-model' に解決でき、推論まで通ることを確認する。
   it('resolves a Custom startup display name when another provider requires login', async () => {
     const { config, stream, product } = makeConfig('Gateway model');
     product.getModel = vi
@@ -130,6 +145,8 @@ describe('explicit model resolution', () => {
     expect(stream).toHaveBeenCalledOnce();
   });
 
+  // 【補足】どのプロバイダーでも解決できないモデル（'unknown'）の場合は、製品プロバイダーの認証エラー（FatalAuthenticationError）を
+  // そのまま（同じオブジェクトで）呼び出し元に伝え、推論は行わないことを確認する。ログインを促すべき状況を別のエラーで隠さないため。
   it('preserves authentication errors for an unresolved startup model', async () => {
     const { config, stream, product } = makeConfig('unknown');
     const error = new FatalAuthenticationError('Not logged in');

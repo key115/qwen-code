@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: nonInteractiveHelpers.ts（非対話モード用ヘルパー群）のユニットテスト。
+// 対象関数と主な利用箇所:
+// - extractPartsFromUserMessage: SDK の user メッセージ → LLM に渡す Part 配列（nonInteractiveCli.ts の最初の入力組み立て）
+// - computeUsageFromMetrics: セッションのメトリクス → result メッセージの usage（トークン使用量）
+// - buildSystemMessage: stream-json の最初に送る system/init メッセージ（ツール・MCP・スラッシュコマンド一覧）
+// - createToolProgressHandler / createAgentToolProgressHandler: ツール進捗・サブエージェントの内部ツール呼び出しを SDK 出力へ流す
+// - functionResponsePartsToString / insertAfterFunctionResponses: ツール結果パーツの文字列化と、リマインダー挿入位置の決定
+// SDK 利用者が受け取る JSON の形を決める関数が多いため、出力形式の互換性を守る目的のテストが中心。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type {
   Config,
@@ -32,6 +40,9 @@ import {
 } from './nonInteractiveHelpers.js';
 
 // Mock dependencies
+// 依存モジュールをモックする
+// 【補足】getAvailableCommands は、モード（interactive / non_interactive / acp）ごとに使えるコマンドだけを返す偽実装。
+// 実際のコマンド探索（ファイル読み込み等）を避け、buildSystemMessage のスラッシュコマンド一覧の絞り込みを検証できるようにする。
 vi.mock('../nonInteractiveCliCommands.js', () => ({
   getAvailableCommands: vi
     .fn()
@@ -71,6 +82,9 @@ vi.mock('../nonInteractiveCliCommands.js', () => ({
     ),
 }));
 
+// 【補足】computeSessionStats を固定値（入力 100 トークン・キャッシュ 20 トークン）にする。
+// そのため computeUsageFromMetrics のテストでは、input_tokens / cache_read_input_tokens は常に 100 / 20 になり、
+// メトリクスから直接合算される output_tokens / total_tokens だけが入力に応じて変わる。
 vi.mock('../ui/utils/computeStats.js', () => ({
   computeSessionStats: vi.fn().mockReturnValue({
     totalPromptTokens: 100,
@@ -78,6 +92,7 @@ vi.mock('../ui/utils/computeStats.js', () => ({
   }),
 }));
 
+// 【補足】core は本物を使い、MCP サーバーの接続状態を返す getMCPServerStatus だけをモックにする。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -87,6 +102,9 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   };
 });
 
+// 【補足】SDK から来た user メッセージを LLM 入力の Part に変換する処理の検証。
+// 文字列はそのまま、text ブロックは { text }、それ以外のブロックは JSON 文字列として { text } に詰め、
+// 不正な要素（null）は飛ばし、内容が無ければ null（＝送信すべき入力なし）を返す。
 describe('extractPartsFromUserMessage', () => {
   it('should return null for undefined message', () => {
     expect(extractPartsFromUserMessage(undefined)).toBeNull();
@@ -200,6 +218,8 @@ describe('extractPartsFromUserMessage', () => {
   });
 });
 
+// 【補足】result メッセージの usage 欄の計算。output_tokens はモデルごとの candidates（生成トークン）の合計、
+// total_tokens はモデルごとの total の合計で、0 の場合はフィールド自体を出さない。
 describe('computeUsageFromMetrics', () => {
   it('should compute usage from SessionMetrics with single model', () => {
     const metrics: SessionMetrics = {
@@ -368,6 +388,8 @@ describe('computeUsageFromMetrics', () => {
   });
 });
 
+// 【補足】stream-json セッション開始時に SDK へ送る system/init メッセージの組み立てを検証する。
+// SDK 利用者はこのメッセージで「使えるツール・MCP サーバーの状態・スラッシュコマンド・モデル・バージョン」を知る。
 describe('buildSystemMessage', () => {
   let mockConfig: Config;
   const settings = createMinimalSettings();
@@ -375,6 +397,7 @@ describe('buildSystemMessage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     // Mock getMCPServerStatus to return CONNECTED by default
+    // 既定では getMCPServerStatus が CONNECTED（接続済み）を返すようにモックする
     vi.mocked(getMCPServerStatus).mockReturnValue(MCPServerStatus.CONNECTED);
 
     mockConfig = {
@@ -392,6 +415,8 @@ describe('buildSystemMessage', () => {
     } as unknown as Config;
   });
 
+  // 【補足】全フィールドの形と、getAvailableCommands が 'non_interactive' モードで呼ばれることを確認する。
+  // slash_commands は interactive 専用の help / memory を除いたものになる。
   it('should build system message with all fields', async () => {
     const result = await buildSystemMessage(
       mockConfig,
@@ -427,6 +452,7 @@ describe('buildSystemMessage', () => {
     });
   });
 
+  // 【補足】ツールレジストリや MCP 設定が無い（null）場合でも落ちずに空配列になり、バージョン不明なら 'unknown' になる。
   it('should handle empty tool registry', async () => {
     const config = {
       ...mockConfig,
@@ -485,6 +511,8 @@ describe('buildSystemMessage', () => {
 
     // Should include: 'commit' (prompt), 'compress', 'init', 'summary' (local+ACP)
     // Should NOT include: 'help' (local-jsx), 'memory' (local without ACP supportedModes)
+    // 含まれるべき: 'commit'（プロンプト型）、'compress'・'init'・'summary'（ローカル＋ACP 対応）
+    // 含まれるべきでない: 'help'（local-jsx = 対話 UI 専用）、'memory'（ACP の supportedModes を持たないローカルコマンド）
     expect(result.slash_commands).toEqual([
       'commit',
       'compress',
@@ -502,11 +530,15 @@ describe('buildSystemMessage', () => {
     );
 
     // 'help' (local-jsx) and 'memory' (local without ACP) should be excluded
+    // 'help'（local-jsx）と 'memory'（ACP 非対応のローカル）は除外されるべき
     expect(result.slash_commands).not.toContain('help');
     expect(result.slash_commands).not.toContain('memory');
   });
 });
 
+// 【補足】ツール実行中の進捗（MCP ツールの progress 通知、シェルコマンドのハートビート）を
+// 出力アダプターの emitToolProgress 経由で SDK に流すハンドラーの検証。
+// 進捗データ以外の表示（ファイル差分、ただの文字列）は流さないことも確認する。
 describe('createToolProgressHandler', () => {
   const mockRequest = {
     callId: 'tool-call-1',
@@ -548,6 +580,7 @@ describe('createToolProgressHandler', () => {
     );
 
     // Pass a non-McpToolProgressData ToolResultDisplay (e.g., FileDiff)
+    // McpToolProgressData ではない ToolResultDisplay（例: FileDiff）を渡す
     handler('tool-call-1', {
       fileDiff: 'diff',
       fileName: 'test.ts',
@@ -558,6 +591,7 @@ describe('createToolProgressHandler', () => {
     expect(mockAdapter.emitToolProgress).not.toHaveBeenCalled();
 
     // Also test with a plain string — should not emit
+    // ただの文字列でも試す — 出力されないはず
     handler('tool-call-1', 'plain string progress');
 
     expect(mockAdapter.emitToolProgress).not.toHaveBeenCalled();
@@ -638,6 +672,11 @@ describe('createToolProgressHandler', () => {
   });
 });
 
+// 【補足】サブエージェント（task ツールで起動される子エージェント）の進捗表示 AgentResultDisplay を受け取り、
+// その中の内部ツール呼び出しを SDK 出力へ変換するハンドラーの検証。
+// - 実行開始 → processSubagentToolCall（tool_use として出力）、完了 → emitToolResult（tool_result として出力）
+// - 第 2 引数 'parent-tool-id' は親の task ツール呼び出し ID で、SDK 側で「どのサブエージェント由来か」を判別するのに使う
+// - 進捗は同じ表示オブジェクトで何度も届くため、同じ呼び出しを二重に出力しないこと（重複排除）が重要
 describe('createAgentToolProgressHandler', () => {
   let mockAdapter: JsonOutputAdapterInterface;
   let mockConfig: Config;
@@ -815,6 +854,7 @@ describe('createAgentToolProgressHandler', () => {
     };
 
     // Call handler twice with same tool call
+    // 同じツール呼び出しでハンドラーを 2 回呼ぶ
     handler('task-call-id', taskDisplay);
     handler('task-call-id', taskDisplay);
 
@@ -846,6 +886,7 @@ describe('createAgentToolProgressHandler', () => {
     };
 
     // Call handler twice with same completed tool call
+    // 同じ完了済みツール呼び出しでハンドラーを 2 回呼ぶ
     handler('task-call-id', taskDisplay);
     handler('task-call-id', taskDisplay);
 
@@ -860,6 +901,7 @@ describe('createAgentToolProgressHandler', () => {
     );
 
     // First: executing state
+    // 1 回目: 実行中の状態
     const executingDisplay: AgentResultDisplay = {
       type: 'task_execution',
       subagentName: 'test-agent',
@@ -877,6 +919,7 @@ describe('createAgentToolProgressHandler', () => {
     };
 
     // Second: completed state
+    // 2 回目: 完了した状態
     const completedDisplay: AgentResultDisplay = {
       type: 'task_execution',
       subagentName: 'test-agent',
@@ -901,6 +944,8 @@ describe('createAgentToolProgressHandler', () => {
     expect(mockAdapter.emitToolResult).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】サブエージェント自体が失敗・キャンセルした場合は emitSubagentErrorResult でエラー結果を出す。
+  // キャンセル時は terminateReason が無いので既定文言 'Task was cancelled' になる。
   it('should emit error result for failed task status', () => {
     const { handler } = createAgentToolProgressHandler(
       mockConfig,
@@ -1055,9 +1100,11 @@ describe('createAgentToolProgressHandler', () => {
     handler('task-call-id', taskDisplay);
 
     // Should not emit tool_result if no content
+    // 内容が無ければ tool_result を出力しないはず
     expect(mockAdapter.emitToolResult).not.toHaveBeenCalled();
   });
 
+  // 【補足】サブエージェント用メソッドを持たないアダプター（json 出力など）でも例外にならないことを確認する。
   it('should work with adapter that does not support subagent APIs', () => {
     const limitedAdapter = {
       emitToolResult: vi.fn(),
@@ -1079,10 +1126,13 @@ describe('createAgentToolProgressHandler', () => {
     };
 
     // Should not throw
+    // 例外を投げないはず
     expect(() => handler('task-call-id', taskDisplay)).not.toThrow();
   });
 });
 
+// 【補足】ツール結果の Part 配列を 1 つの文字列にする処理（BaseJsonOutputAdapter.ts で tool_result の content 作成に使用）。
+// functionResponse.response.output を連結し、それ以外のパーツは JSON 文字列化する。output が無ければ空文字。
 describe('functionResponsePartsToString', () => {
   it('should extract output from functionResponse parts', () => {
     const parts: Part[] = [
@@ -1160,6 +1210,10 @@ describe('functionResponsePartsToString', () => {
   });
 });
 
+// 【補足】システムリマインダー等を「先頭に連続する functionResponse（ツール結果）の直後」に挿入する処理の検証。
+// LLM API はツール呼び出しへの応答（functionResponse）を所定の位置に置くことを要求するため、
+// その前に別のテキストを挟むとリクエストが不正になる。nonInteractiveCli.ts や acp-integration/session/Session.ts で使用。
+// 元の配列を書き換えず新しい配列を返す（イミュータブル）ことも確認する。
 describe('insertAfterFunctionResponses', () => {
   const fr = (id: string): Part => ({
     functionResponse: { id, name: 'tool', response: { ok: true } },

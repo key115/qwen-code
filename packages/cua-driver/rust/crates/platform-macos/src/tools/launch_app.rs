@@ -6,6 +6,14 @@ use cua_driver_core::{
 use serde_json::Value;
 use std::path::PathBuf;
 
+// 【補足】このファイルの役割: MCP ツール `launch_app` の macOS 実装。
+// bundle_id（例: com.apple.calculator）または name でアプリを特定し、「前面に出さずに」起動する。
+// ユーザーが作業中の画面を AI エージェントが奪わないことが最重要の設計目標で、そのために
+// 起動前後でフォーカス奪取の抑制（focus_steal / focus_guard）を 3 段階で行う（invoke 内のコメント参照）。
+// 起動後はウィンドウの出現を待ち、pid・ウィンドウ一覧（list_windows.rs の window_record_json 形式）を返す。
+// 安全上の制限: DevTools（CDP）有効化フラグは browser_prepare に移されており拒否する。また
+// cua-driver 自身（権限ダイアログ用の保護ホスト）の起動も拒否する（エージェントに権限 UI を操作させないため）。
+// 登録: tools/mod.rs。実際の起動は apps/nsworkspace.rs（NSWorkspace API）で行う。
 pub struct LaunchAppTool;
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -85,6 +93,13 @@ impl Tool for LaunchAppTool {
         def()
     }
 
+    // 【補足】起動処理の流れ:
+    // 1. 引数を読み、URL を正規化（~ 展開・file:// のデコード）。危険な引数（CDP ポート、remote-debugging、
+    //    権限ホスト用の隠し引数）や自分自身の bundle_id は拒否する。
+    // 2. アプリがインストールされているか確認し、未インストールなら APP_NOT_INSTALLED。
+    // 3. ローカルファイルの URL は存在確認（preflight_file_urls）。
+    // 4. フォーカス奪取抑制を有効化 → spawn_blocking で起動 → ウィンドウ出現を待つ → 抑制を対象 pid 限定へ切り替え。
+    // 5. pid・アプリ名・ウィンドウ一覧・launch_state（どこまで進んだか）を構造化して返す。
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         let bundle_id = args.opt_str("bundle_id");
@@ -586,11 +601,16 @@ impl Tool for LaunchAppTool {
     }
 }
 
+// 【補足】Chromium のリモートデバッグ（DevTools Protocol）を有効にする引数かを大小文字無視で判定する。
+// ユーザーの通常プロファイルで DevTools を開くと Cookie 等にアクセスできてしまうため、launch_app では禁止し、
+// 隔離プロファイルを証明できる browser_prepare ツールに一本化している。
 fn contains_remote_debugging_flag(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     lower.contains("--remote-debugging-port") || lower.contains("--remote-debugging-pipe")
 }
 
+// 【補足】cua-driver 自身（リリース版とローカル開発版）の bundle_id か。自分自身を起動させると
+// OS の権限付与 UI をエージェントが操作できてしまう恐れがあるため拒否対象にする。
 fn is_cua_driver_bundle_id(bundle_id: &str) -> bool {
     matches!(
         bundle_id,
@@ -631,6 +651,8 @@ fn resolve_windows_for_pid(pid: i32) -> Vec<crate::windows::WindowInfo> {
     vec![]
 }
 
+// 【補足】エラーコード付きの構造化エラーを作る。details がオブジェクトならキーを最上位にマージし、
+// それ以外の値なら "details" キーの下に入れる。呼び出し側は "error" フィールドで機械的に原因を判別できる。
 fn structured_launch_error(code: &str, message: String, details: serde_json::Value) -> ToolResult {
     let mut payload = serde_json::json!({
         "error": code,
@@ -652,6 +674,8 @@ fn structured_launch_error(code: &str, message: String, details: serde_json::Val
     ToolResult::error(message).with_structured(payload)
 }
 
+// 【補足】起動がどの段階まで進んだかを表す: 要求を送れたか / プロセスが動いているか / ウィンドウが出たか。
+// エージェントが「再試行すべきか、待つべきか」を判断する材料になる。
 fn launch_state(requested: bool, process_running: bool, window_ready: bool) -> serde_json::Value {
     serde_json::json!({
         "requested": requested,
@@ -660,6 +684,8 @@ fn launch_state(requested: bool, process_running: bool, window_ready: bool) -> s
     })
 }
 
+// 【補足】応答に載せる（アプリ名, bundle_id）を決める。実際に起動したアプリ情報（app_info）を優先し、
+// 取れない場合は要求された name / bundle_id から推定する（不明なら "?"）。
 fn response_identity(
     app_info: Option<&crate::apps::AppInfo>,
     requested_bundle_id: Option<&str>,
@@ -681,6 +707,8 @@ fn response_identity(
     (name, bundle_id)
 }
 
+// 【補足】要求値から表示用のアプリ名を作る。例: "/Applications/Example Editor.app" → "Example Editor"、
+// name が無ければ bundle_id の最後の要素（"com.apple.Safari" → "Safari"）を使う。
 fn requested_app_name(requested_name: Option<&str>, requested_bundle_id: Option<&str>) -> String {
     if let Some(name) = requested_name.filter(|name| Some(*name) != requested_bundle_id) {
         let file_name = std::path::Path::new(name)
@@ -700,6 +728,9 @@ fn requested_app_name(requested_name: Option<&str>, requested_bundle_id: Option<
         .to_owned()
 }
 
+// 【補足】起動失敗の anyhow::Error を、原因別のエラーコードに変換する。
+// `downcast_ref` は anyhow でラップされたエラーの元の型を取り出す（Java の instanceof + キャストに近い）。
+// BadUrl の場合だけ requested=false（要求自体を送れていない）、それ以外は送信済みとして扱う。
 fn structured_launch_failure(error: &anyhow::Error) -> ToolResult {
     use crate::apps::nsworkspace::LaunchError;
 
@@ -723,6 +754,8 @@ fn structured_launch_failure(error: &anyhow::Error) -> ToolResult {
     )
 }
 
+// 【補足】urls のうちローカルファイルを指すものが存在するか、起動前に確認する。
+// 存在しないパスをアプリに渡すと分かりにくい失敗になるため、FILE_NOT_FOUND として先に返す。問題なければ None。
 fn preflight_file_urls(urls: &[String]) -> Option<ToolResult> {
     for raw in urls {
         let Some(path) = local_file_target(raw) else {
@@ -751,6 +784,10 @@ fn normalize_launch_url(raw: String) -> String {
         .unwrap_or(raw)
 }
 
+// 【補足】URL 文字列がローカルファイルを指すならそのパスを返し、https: などの URL なら None。
+// - file:// で始まる場合: localhost を除き、%XX をデコードし、~ を展開する。
+// - ':' を含み / や ~ で始まらない場合: URL スキームとみなして None。
+// - それ以外: 相対/絶対パスとして ~ 展開して返す。
 fn local_file_target(raw: &str) -> Option<PathBuf> {
     if raw.is_empty() {
         return Some(PathBuf::from(raw));
@@ -780,6 +817,8 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+// 【補足】%XX 形式のパーセントエンコードをバイト単位でデコードし、UTF-8 として解釈する
+// （不正なバイト列は置換文字になる）。外部クレートを使わない最小実装。
 fn percent_decode_path(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -821,6 +860,7 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
 
+    // 【補足】テスト: スキームの無い絶対/相対パスはファイルとして扱われること（存在確認はここではしない）。
     #[test]
     fn local_file_target_treats_plain_paths_as_files() {
         assert_eq!(
@@ -833,6 +873,7 @@ mod tests {
         );
     }
 
+    // 【補足】テスト: ~/ が HOME に展開され、https URL は変換されないこと。
     #[test]
     fn launch_url_normalization_expands_home_relative_paths() {
         let home = PathBuf::from(std::env::var_os("HOME").expect("HOME must be set for macOS"));
@@ -842,18 +883,20 @@ mod tests {
             home.join("Desktop/BenchInbox")
         );
         assert_eq!(
-            normalize_launch_url("https://example.com".to_owned()),
+            normalize_launch_url("https://example.com".to_owned()), // URL は変換されない
             "https://example.com"
         );
     }
 
+    // 【補足】テスト: https / about / 独自スキームの URL はファイル扱いしない（存在確認の対象外）こと。
     #[test]
     fn local_file_target_skips_remote_and_custom_schemes() {
-        assert_eq!(local_file_target("https://example.com"), None);
+        assert_eq!(local_file_target("https://example.com"), None); // リモートの URL
         assert_eq!(local_file_target("about:blank"), None);
-        assert_eq!(local_file_target("myapp://open/item"), None);
+        assert_eq!(local_file_target("myapp://open/item"), None); // 独自スキーム
     }
 
+    // 【補足】テスト: 存在しないファイルは FILE_NOT_FOUND の構造化エラーになり、path が最上位に入ること。
     #[test]
     fn preflight_file_urls_returns_structured_file_not_found() {
         let missing = "/tmp/cua-driver-definitely-missing-file-for-test.md".to_string();
@@ -868,18 +911,20 @@ mod tests {
         assert!(structured.get("details").is_none());
     }
 
+    // 【補足】テスト: file:// URL はパーセントデコードしてから存在確認すること（しないと空白や日本語を含むパスが誤って「無い」と判定される）。
     #[test]
     fn local_file_target_percent_decodes_file_urls_before_path_checks() {
         assert_eq!(
-            local_file_target("file:///tmp/My%20Doc.txt"),
+            local_file_target("file:///tmp/My%20Doc.txt"), // %20 は空白になる
             Some(PathBuf::from("/tmp/My Doc.txt"))
         );
         assert_eq!(
-            local_file_target("file://localhost/tmp/%E2%9C%93.txt"),
+            local_file_target("file://localhost/tmp/%E2%9C%93.txt"), // localhost 付き・UTF-8
             Some(PathBuf::from("/tmp/✓.txt"))
         );
     }
 
+    // 【補足】テスト: リモートデバッグ引数は port/pipe・大文字表記のどちらでも検出され、無関係な引数は通ること。
     #[test]
     fn rejects_all_chromium_remote_debugging_spellings() {
         assert!(contains_remote_debugging_flag("--remote-debugging-port=0"));
@@ -889,6 +934,7 @@ mod tests {
         ));
     }
 
+    // 【補足】テスト: cua-driver 自身の bundle_id（リリース版・ローカル版）だけが保護対象と判定されること。
     #[test]
     fn recognizes_release_and_local_protected_host_bundle_ids() {
         assert!(is_cua_driver_bundle_id("com.qwencode.cua-driver"));
@@ -896,6 +942,7 @@ mod tests {
         assert!(!is_cua_driver_bundle_id("com.trycua.harness.tauri"));
     }
 
+    // 【補足】テスト: 起動コールバックのタイムアウトは「要求は送った・プロセスもウィンドウも未確認」と報告されること。
     #[test]
     fn launch_timeout_reports_requested_without_process_or_window() {
         let error = anyhow::Error::new(crate::apps::nsworkspace::LaunchError::Timeout)
@@ -910,6 +957,7 @@ mod tests {
         assert_eq!(structured["launch_state"]["window_ready"], false);
     }
 
+    // 【補足】テスト: 不正 URL の場合は requested=false（要求自体を送っていない）と報告されること。
     #[test]
     fn invalid_url_reports_request_was_not_sent() {
         let error = anyhow::Error::new(crate::apps::nsworkspace::LaunchError::BadUrl(
@@ -925,6 +973,7 @@ mod tests {
         assert_eq!(structured["launch_state"]["window_ready"], false);
     }
 
+    // 【補足】テスト: 起動したアプリの情報が取れない場合、要求の bundle_id / パスから名前を推定すること。
     #[test]
     fn process_only_response_falls_back_to_requested_identity() {
         assert_eq!(
@@ -941,6 +990,9 @@ mod tests {
         );
     }
 
+    // 【補足】テスト（セキュリティ）: 権限ホスト用の隠し引数を additional_arguments に混ぜても、
+    // cua-driver 自身の bundle_id を指定しても、PROTECTED_HOST_ENTRYPOINT で拒否されること。
+    // エージェントが OS の権限付与処理を偽装・誘発できないことを保証する。
     #[tokio::test]
     async fn launch_app_cannot_reach_private_permission_host_entrypoint() {
         let result = LaunchAppTool

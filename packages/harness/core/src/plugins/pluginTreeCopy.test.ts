@@ -22,6 +22,15 @@ import { isAbsolute, join } from 'node:path';
 
 import { copyPluginTree } from './pluginTreeCopy.js';
 
+// 【補足】このファイルの役割: pluginTreeCopy.ts の copyPluginTree()（プラグインのディレクトリを
+// キャッシュへコピーする処理）について、特にシンボリックリンク（symlink）の扱いを実ファイルで検証する。
+// リンクの扱いは 3 通り:
+// - rewritten: コピー元ツリー内を指すリンク → コピー先ツリー内を指す相対リンクに張り直す
+// - materialized: containmentRoot（信頼境界）内だがツリー外を指すリンク → 中身を実体としてコピー
+// - skipped: 境界外・壊れた・循環するリンク → コピーしない（悪意あるプラグインが ~/.ssh などを
+//   リンクで取り込むのを防ぐセキュリティ上の意味がある）
+// bun ランタイム固有の close() 問題は pluginTreeCopyRuntimeClose.test.ts で別途検証している。
+
 const tempDirs: string[] = [];
 
 async function tempDir(label: string): Promise<string> {
@@ -38,7 +47,11 @@ afterEach(async () => {
   );
 });
 
+// 【補足】Windows はシンボリックリンク作成に権限が要るなど挙動が違うためスキップする。
 describe.skipIf(process.platform === 'win32')('copyPluginTree', () => {
+  // 【補足】skills/linked → ../shared（ツリー内）のリンクは、コピー先でも相対リンクとして
+  // コピー先の shared を指す。最後にコピー元を削除してもコピー先から読めることで、
+  // コピー元を参照し続けていないことを確認している。
   it('rewrites an internal directory symlink into the destination tree', async () => {
     const root = await tempDir('internal');
     const source = join(root, 'source');
@@ -68,6 +81,8 @@ describe.skipIf(process.platform === 'win32')('copyPluginTree', () => {
     ).resolves.toBe('internal');
   });
 
+  // 【補足】リンク先 root/shared/skill はプラグイン（root/plugins/demo）の外だが containmentRoot（root）の内側。
+  // この場合はリンクではなく実ディレクトリとしてコピー（実体化）され、元を消しても読める。
   it('materializes a shared target inside the containment root', async () => {
     const root = await tempDir('shared');
     const source = join(root, 'plugins', 'demo');
@@ -98,6 +113,8 @@ describe.skipIf(process.platform === 'win32')('copyPluginTree', () => {
     ).resolves.toBe('shared');
   });
 
+  // 【補足】containmentRoot 未指定ならコピー元自体が境界になる。全く別の一時ディレクトリを指すリンクは
+  // スキップされ、コピー先には作られない（lstat が ENOENT で失敗する）。
   it('skips a symlink whose target escapes the containment root', async () => {
     const root = await tempDir('outside');
     const external = await tempDir('external');
@@ -115,6 +132,7 @@ describe.skipIf(process.platform === 'win32')('copyPluginTree', () => {
     });
   });
 
+  // 【補足】存在しない先を指す壊れたリンクと、親を指して無限ループになる循環リンクの 2 本がスキップされる。
   it('skips broken and cyclic symlinks', async () => {
     const root = await tempDir('invalid');
     const source = join(root, 'source');
@@ -134,6 +152,7 @@ describe.skipIf(process.platform === 'win32')('copyPluginTree', () => {
     });
   });
 
+  // 【補足】コピー元そのものが containmentRoot の外にある場合は、呼び出し側の設定ミスとしてエラーにする。
   it('rejects a source root outside its declared containment root', async () => {
     const source = await tempDir('source-outside');
     const containment = await tempDir('containment');

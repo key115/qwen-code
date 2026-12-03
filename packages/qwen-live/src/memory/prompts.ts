@@ -6,6 +6,25 @@
  * Adapted to TypeScript from qwen-omni-realtime-agent; modified for Qwen Live.
  */
 
+// 【補足】このファイルの役割: 記憶機能で LLM に渡すシステムプロンプト（文字列定数）を集めたもの。
+// プロンプト本文はテンプレートリテラル（バッククォート文字列）で、実行時の値そのものなので中にコメントは書けない。
+// 内容の要約をここに日本語で記す。
+//
+// UPDATER_PROMPT（memory/updater.ts の UpdaterClient.consolidate() が system メッセージとして使用）:
+// 通話終了後、その通話のワーキングメモリ（WM: 会話中にモデルが omnibio ツールで書いたメモ）から、
+// 長期記憶（LTM）と短期記憶（STM）を更新する「記憶管理システム」として振る舞わせる。要点:
+// - LTM = 「長い目で見てこのユーザーは〜だ」と言える安定した属性。固定 8 フィールド
+//   （name / occupation_or_role / preferences / routines / interests / long_term_goals / relationships / appearance）
+// - STM.items = 「最近・今・もうすぐ」の出来事や数日以上続く一時的な状態。content 末尾の括弧に絶対日付を書き
+//   （「明日」「来週」などの相対表現は禁止）、status（ongoing/upcoming）、event_date（いつ起きるか）、
+//   expires（いつ忘れてよいか）を付ける
+// - STM.env = 通話中に観察された周囲の環境（ただし現実装の applyPatch() は env を保存せず件数をログに出すだけ）
+// - 捨てるもの: 一度きりの過去の出来事、数時間で終わる瞬間的な行動、他人に関する話、やめた趣味
+// - 既存記憶との関係: 矛盾は remove + add で置換、言い換えは追加しない、終わった STM は remove、
+//   日付変更は update（本文中の日付も一緒に書き換える）
+// - 出力は ltm_patch（set/add/remove）と stm_patch（add/update/remove/env_add/env_remove）の JSON のみ。
+//   記憶はユーザーの話す言語で書く（後でユーザーに読み上げられるため）
+// 出力の解析と適用は updater.ts の parsePatch()/applyPatch() が行う。
 export const UPDATER_PROMPT = `You are a memory management system. After a video call ends, your job is to update the user's Long-Term Memory (LTM) and Short-Term Memory (STM) from the Working Memory of that call.
 
 ## Definitions
@@ -114,6 +133,19 @@ Rules:
 - **env rules**: visual descriptions of the user's current environment or setting in Working Memory → env_add; where one contradicts an existing env entry (moved from the kitchen to the living room) → env_remove the old one + env_add the new; keep env entries short (one sentence per feature)
 `;
 
+// 【補足】OBSERVER_PROMPT（memory/observer.ts の ObserverClient.observe() が system メッセージとして使用）。
+// 中国語で書かれた、視覚観察器向けの指示。日本語訳の要旨:
+// 「あなたは記憶システムの視覚観察器です。ユーザーのカメラの 1 フレームを受け取るたびに、いま見えているものを
+//  後で思い出すために中国語の 1 文で記録してください。
+//  - 主語は『ユーザー』（画面内で最もカメラに近い人）
+//  - 見えるものはできるだけ漏らさず書く: ユーザーの身なり（髪型・眼鏡・上着・持ち物）、環境内の識別できる物、
+//    その色や材質、置き場所。漏らすより長い方がよい
+//  - 物の位置（机の上、壁際、ソファの横、キーボードの右）を明確に。位置は後で思い出すときに最も役立つ
+//  - ただし左手・右手は区別せず『片方の手』『もう片方の手』と書く（よく間違えるし、誤記は書かないより悪い）
+//  - 見える事実だけ。雰囲気・気分・評価や『〜のようだ』『たぶん』は書かない
+//  - 一人称視点でユーザー本人が見えない場合は、手の動作と環境だけを書き、姿勢や服装を推測しない
+//  - その 1 文だけを出力。前置き・説明・Markdown・言い換え候補・改行は不要」
+// 末尾に出力例（台所で胡瓜を洗い包丁を取る様子）が付いている。返答の整形は observer.ts の cleanObservation()。
 export const OBSERVER_PROMPT = `你是一个记忆系统的视觉观察器。每次收到用户摄像头的一帧画面，输出一句中文陈述，记录当下看到的东西，供以后回忆使用。
 
 规则：

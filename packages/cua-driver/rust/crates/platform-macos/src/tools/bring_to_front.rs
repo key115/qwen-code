@@ -13,6 +13,18 @@
 //! 特定の `window_id` を指定した場合、プロセスの状態、意味上のキーウィンドウ、
 //! WindowServer のレイヤー 0 の順序を独立して確認してから `activated: true` を報告する。
 
+// 【補足】このファイルの役割:
+// - MCP ツール `bring_to_front`（指定アプリ/ウィンドウを前面に出し、そのままにする）の macOS 実装。
+//   cua-driver の多くの操作は「前面を奪わずに」バックグラウンドで行うが、フォーカスを持っていないと
+//   入力を受け付けないアプリ（focus-proxy）向けに、明示的に前面化する逃げ道として用意されている。
+// - 登録: tools/mod.rs のツール一覧に BringToFrontTool として登録される。
+//   raise_exact_ax_window() は tools/drag.rs からも使われる。
+// - 重要な設計: OS に「前面にして」と頼んで受理されても、本当に前面になったとは限らない。
+//   そのため window_id 指定時は、次の 3 条件を最大 900ms ポーリングして独立に確認する。
+//   (1) 対象プロセスが最前面、(2) 対象ウィンドウがフォーカス（キーウィンドウ）、
+//   (3) WindowServer のレイヤー 0（通常ウィンドウ）で一番手前。
+//   3 つそろえば activated、一部だけなら partial（エラー扱い）、何もなければ failed。
+
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -33,10 +45,16 @@ pub struct BringToFrontTool;
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+// 【補足】確認待ちの上限 900ms、ポーリング間隔 20ms、条件が 100ms 続けて成立したら成功とみなす
+// （一瞬だけ前面になってすぐ別アプリに戻る、といった揺れを成功と誤認しないため）。
 const VERIFY_TIMEOUT: Duration = Duration::from_millis(900);
 const VERIFY_POLL: Duration = Duration::from_millis(20);
 const VERIFY_STABLE: Duration = Duration::from_millis(100);
 
+// 【補足】LLM に提示するツール定義（名前・説明文・入力スキーマ）。説明文は LLM 向けの英語プロンプトなので変更しない。
+// 要旨: 「アプリを持続的に前面化する。ほとんどの入力には不要で、前面であり続ける必要がある
+// focus-proxy の画面にだけ使う。window_id 指定時の成功は、そのウィンドウがフォーカスかつ
+// レイヤー 0 の先頭と独立に確認されたことを意味する。要求の受理だけなら partial。前面を奪う。」
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "bring_to_front".into(),
@@ -63,6 +81,13 @@ fn def() -> &'static ToolDef {
     })
 }
 
+// 【補足】前面化の結果を観測したスナップショット。
+// - workspace_frontmost_pid: NSWorkspace が報告する最前面アプリの PID（反映が遅れることがある）。
+// - front_process_matches_target: SkyLight（macOS の非公開 API）で見た前面プロセスが対象と一致するか。
+//   API が使えないときは None。
+// - focused_window_id: 対象プロセスでフォーカスされているウィンドウ（AX で取得）。
+// - frontmost_ordinary_window_id: 表示中ウィンドウのうち最も手前（z_index 最大）のもの。
+// - target_visible_ordinary: 対象ウィンドウが表示中のレイヤー 0 ウィンドウか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExactWindowObservation {
     workspace_frontmost_pid: Option<i32>,
@@ -73,6 +98,8 @@ struct ExactWindowObservation {
 }
 
 impl ExactWindowObservation {
+    // 【補足】前面 PID の判定は SkyLight の結果を優先し、SkyLight が使えない（None）ときだけ
+    // NSWorkspace の値に頼る。SkyLight が「違う」と言えば、NSWorkspace が古い値を返していても None。
     fn frontmost_pid(self, pid: i32) -> Option<i32> {
         match self.front_process_matches_target {
             Some(true) => Some(pid),
@@ -93,6 +120,7 @@ impl ExactWindowObservation {
         self.target_visible_ordinary && self.frontmost_ordinary_window_id == Some(window_id)
     }
 
+    // 【補足】成功（activated）と言える条件: 3 条件すべてが成立していること。
     fn exact_postcondition(self, pid: i32, window_id: u32) -> bool {
         self.process_activated(pid)
             && self.exact_window_focused(window_id)
@@ -100,6 +128,7 @@ impl ExactWindowObservation {
     }
 }
 
+// 【補足】window_id 指定時の結果分類。Activated=完全成功、Partial=一部の効果のみ、Failed=何も起きなかった。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExactOutcome {
     Activated,
@@ -107,6 +136,8 @@ enum ExactOutcome {
     Failed,
 }
 
+// 【補足】観測結果から ExactOutcome を決める純粋関数（テストしやすいよう分離）。
+// 3 条件すべて → Activated、要求の受理かいずれか 1 条件でも成立 → Partial、それ以外 → Failed。
 fn classify_exact_outcome(
     request_accepted: bool,
     pid: i32,
@@ -126,6 +157,7 @@ fn classify_exact_outcome(
     }
 }
 
+// 【補足】現在の OS 状態を各 API から読み取り、ExactWindowObservation を作る。
 fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     let windows = crate::windows::visible_windows();
     let target_visible_ordinary = windows
@@ -144,6 +176,9 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     }
 }
 
+// 【補足】3 条件が VERIFY_STABLE（100ms）続けて成立するまでポーリングする。
+// 期限（900ms）を過ぎたら、その時点の観測をそのまま返す（判定は呼び出し側の classify に任せる）。
+// 同期的に sleep するので、呼び出し中はこのスレッドをブロックする。
 fn wait_for_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     let deadline = Instant::now() + VERIFY_TIMEOUT;
     let mut stable_since = None;
@@ -191,6 +226,8 @@ pub(super) fn raise_exact_ax_window(pid: i32, window_id: u32) -> bool {
         let Some(target) = target else {
             return false;
         };
+        // 【補足】AXRaise（手前に出す）、AXMain（メインウィンドウにする）、AXFocused（フォーカスする）を
+        // 順に要求し、どれか 1 つでも受理されれば true。戻り値 0 は AX API の成功（kAXErrorSuccess）。
         let raised = perform_action(target, "AXRaise") == 0;
         let main = set_bool_attr_true(target, "AXMain") == 0;
         let focused = set_bool_attr_true(target, "AXFocused") == 0;
@@ -199,6 +236,10 @@ pub(super) fn raise_exact_ax_window(pid: i32, window_id: u32) -> bool {
     }
 }
 
+// 【補足】window_id 指定時のツール結果を組み立てる。LLM が判断に使えるよう、structured には
+// status/code に加え、要求の受理（request_accepted）・プロセス前面化（process_activated）・
+// ウィンドウ単位の効果（exact_window_effect）・生の観測値（observed）を分けて入れる。
+// activated 以外はすべて ToolResult::error（失敗扱い）にする点が重要。
 fn exact_result(
     pid: i32,
     window_id: u32,
@@ -262,6 +303,13 @@ impl Tool for BringToFrontTool {
         def()
     }
 
+    // 【補足】ツール本体。流れ:
+    // 1. pid / window_id を検証（範囲外ならエラー）。
+    // 2. pid のアプリが動いているか NSRunningApplication で確認。
+    // 3. window_id 指定あり: ウィンドウの存在・所有 PID の一致・レイヤー 0 であることを確認し、
+    //    SkyLight・Cocoa・AX の 3 系統で前面化を要求 → wait_for_exact_window で検証 → exact_result。
+    //    path には「どの系統の要求が受理されたか」を記録する（診断用）。
+    // 4. window_id 指定なし: Cocoa でアプリを前面化し、最前面 PID が対象になるまでポーリングする。
     async fn invoke(&self, args: Value) -> ToolResult {
         let pid = match args.get("pid").and_then(Value::as_i64) {
             Some(p) => match libc::pid_t::try_from(p) {
@@ -441,6 +489,7 @@ impl Tool for BringToFrontTool {
 mod tests {
     use super::*;
 
+    // 【補足】テスト用に ExactWindowObservation を引数順で作る補助関数。
     fn observation(
         workspace_frontmost_pid: Option<i32>,
         front_process_matches_target: Option<bool>,
@@ -457,6 +506,8 @@ mod tests {
         }
     }
 
+    // 【補足】3 条件すべてがそろったときだけ Activated で、どれか 1 つでも欠ければ Partial になることを検証する。
+    // 1 つ目は NSWorkspace が別 PID（9）を返していても SkyLight の一致が優先されるケース。
     #[test]
     fn exact_success_requires_process_focus_and_layer_zero_order() {
         assert_eq!(
@@ -481,6 +532,7 @@ mod tests {
         }
     }
 
+    // 【補足】SkyLight が使えない（None）ときだけ NSWorkspace の最前面 PID で判定することを検証する。
     #[test]
     fn process_oracle_falls_back_to_workspace_only_when_skylight_is_unavailable() {
         assert_eq!(
@@ -503,6 +555,7 @@ mod tests {
         );
     }
 
+    // 【補足】要求の受理だけ、あるいは重なり順だけ成立していても Activated にはならず Partial であることを検証する。
     #[test]
     fn request_acceptance_or_z_order_alone_is_only_partial() {
         assert_eq!(
@@ -525,6 +578,7 @@ mod tests {
         );
     }
 
+    // 【補足】要求が受理されず効果も観測されなければ Failed になることを検証する。
     #[test]
     fn no_request_and_no_observed_effect_is_failed() {
         assert_eq!(
@@ -538,6 +592,8 @@ mod tests {
         );
     }
 
+    // 【補足】Partial の結果 JSON で、要求受理・プロセス前面化・ウィンドウ単位の効果が混同されず
+    // 個別に正しく出力され、エラー扱い（is_error=true）になることを検証する。
     #[test]
     fn partial_result_keeps_request_process_and_exact_effect_distinct() {
         let result = exact_result(
@@ -564,6 +620,8 @@ mod tests {
         assert_eq!(structured["exact_window_effect"]["verified"], false);
     }
 
+    // 【補足】SkyLight が「対象は前面でない」と確定している場合、NSWorkspace の古い値（42）を
+    // frontmost_pid として報告しないこと（null になる）を検証する。SkyLight 不在時は NSWorkspace の値を使う。
     #[test]
     fn structured_frontmost_pid_never_echoes_stale_workspace_state_as_authoritative() {
         let definite_negative = exact_result(
@@ -593,6 +651,7 @@ mod tests {
         assert_eq!(fallback["observed"]["workspace_frontmost_pid"], 42);
     }
 
+    // 【補足】完全に検証できた場合だけがエラーでない結果（is_error=None）になることを検証する。
     #[test]
     fn verified_result_is_the_only_non_error_exact_mapping() {
         let result = exact_result(

@@ -9,12 +9,20 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: WorkspaceRuntimeResolver.matchesRecordedScope(next, recorded) の単体テスト。
+// RuntimeScope は (tenant, workspace, generation, cwd, capabilityDigest=実行プロファイルのダイジェスト, isolationClass)
+// の組で、保存済みランタイム束縛を再利用してよいかの判定に使う。
+// 機能フラグ（計測 measurement や Web ターミナルの opt-in）の切り替えで「通常プロファイル」のダイジェストが
+// 変わっても既存セッションを使い続けられるよう、通常プロファイル同士の差だけは許容し、それ以外の項目の違いや
+// 別種のプロファイル（managed extension の Linux プロファイル等）への変化は拒否する、という仕様を確認する。
 class WorkspaceMeasurementScopeTest {
     private static RuntimeScope scope(String tenant, String workspace, String generation,
             String cwd, String profile, String isolation) {
         return new RuntimeScope(tenant, workspace, generation, cwd, profile, isolation);
     }
 
+    // 【補足】旧ダイジェスト ⇔ 計測済みダイジェストの切り替えは両方向で一致扱い。一方でテナント・ワークスペース・
+    // 世代・cwd・隔離クラスのどれか 1 つでも違えば不一致、別種プロファイルとの比較も不一致になることを確認する。
     @Test
     void recordedOrdinaryProfileSurvivesEnableAndDisableButOtherScopeChangesStayClosed() {
         String old = WorkspaceExecutionProfile.CAPABILITY_DIGEST;
@@ -39,6 +47,8 @@ class WorkspaceMeasurementScopeTest {
         }
     }
 
+    // 【補足】Web ターミナル opt-in を有効化するとダイジェストが TERMINAL_CAPABILITY_DIGEST に替わる。
+    // 記録が旧/計測済みどちらでも、ターミナル版との比較は両方向で一致扱いになることを確認する。
     @Test
     void recordedOrdinaryProfileSurvivesTheWebTerminalOptInToggle() {
         String old = WorkspaceExecutionProfile.CAPABILITY_DIGEST;

@@ -6,6 +6,18 @@ import {
 } from './utils/mockDaemon';
 import { submitLocalCommand } from './visuals/harness';
 
+// 【補足】このファイルの役割: モデル選択ピッカーに表示されるモデル一覧が、認証やモデル設定の変更後に
+// 最新化されることを確かめる Playwright E2E テスト。モックデーモン（utils/mockDaemon.ts）の
+// scenario.state.models を、page.route() で横取りした API 呼び出しの中で書き換えることで
+// 「サーバー側でモデル一覧が変わった」状況を再現する。
+// workspace_model_reload 機能（/workspaces/<id>/models/reload）を持つデーモンでは、ピッカーを開いたときと
+// 「Refresh models」ボタンでモデル設定の再読み込みが行われる。古いデーモンにはこのボタンを出さない。
+
+// 【補足】既存の会話の途中で /auth から Qwen サブスクリプションにサインインすると、
+// 1. サブスクリプション用モデル（Qwen Max / Qwen Flash）がピッカーに追加され、既存の Token Plan モデルも残る
+// 2. 現在のモデルが Qwen Max に切り替わる（ボタン表示とモックデーモン側の currentModel の両方で確認）
+// ことを検証する。/workspaces/*/auth/subscription の応答前に scenario.state.models を書き換えることで、
+// 認証の適用（runtimeSync: applied）に伴ってデーモン側のモデル一覧が増えた状態を作っている。
 test('shows Qwen models after authentication in an existing conversation @smoke', async ({
   page,
 }, testInfo) => {
@@ -110,6 +122,8 @@ test('shows Qwen models after authentication in an existing conversation @smoke'
   await page.screenshot({ path: testInfo.outputPath('qwen-auth-models.png') });
 });
 
+// 【補足】ピッカーを開いた時点で reload が 1 回だけ呼ばれ、設定ファイル等で新たに追加された Gemini モデルが
+// 一覧に現れることを検証する。開いただけでは現在のモデルは変わらない（qwen-test のまま）ことも確認する。
 test('reloads on open and shows a newly configured Gemini model @smoke', async ({
   page,
 }, testInfo) => {
@@ -155,6 +169,11 @@ test('reloads on open and shows a newly configured Gemini model @smoke', async (
   expect(reloads).toBe(1);
 });
 
+// 【補足】「Refresh models」ボタンの手動更新を検証する。
+// 1. 最初の更新は 500 エラー（Catalog offline）→ エラー表示（role=alert）が出るが、既存の一覧と現在のモデルは保たれる
+// 2. fail=false にして再度更新 → 新モデルが表示され、エラー表示は消える
+// 3. reload 回数は 3（開いたとき 1 + 失敗 1 + 成功 1）。更新ではモデルを選択せず、セッションの再生（replay）もしない
+// 4. 最後に新モデルを選ぶと、デーモン側の現在のモデルが切り替わる
 test('refreshes the model picker without selecting or replaying a session @smoke', async ({
   page,
 }, testInfo) => {
@@ -238,6 +257,8 @@ test('refreshes the model picker without selecting or replaying a session @smoke
   await expect.poll(() => scenario.currentModel).toBe('new-platform-model');
 });
 
+// 【補足】workspace_model_reload 機能を宣言しない古いデーモンでは「Refresh models」ボタンを出さないことを検証する
+// （存在しない API を呼んでエラーにしないための後方互換）。
 test('does not offer model refresh for an older daemon', async ({
   page,
 }, testInfo) => {

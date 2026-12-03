@@ -12,7 +12,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: RuntimeExecutionStatus.from()（ランタイムから返るツール実行状態の Map を検証・正規化する処理）の単体テスト。
+// ランタイム（Node.js 側の qwen-code プロセス）から JSON で届く {"state": ..., "result": ...} は信頼できない入力なので、
+// 形が少しでも崩れていれば IllegalArgumentException で拒否し、正しければ不変（immutable）なスナップショットとして保持する。
+// 不変条件: state が "settled"（完了）のときだけ result（Map）を持ち、それ以外の状態では result キー自体が存在しない。
 class RuntimeExecutionStatusTest {
+    // 【補足】完了（SETTLED）以外のすべての状態（prepared/executing/cancel_requested/unknown）が、
+    // result なしで受理されることを確認する。enum の値を全列挙するので、将来状態が増えても自動的に検証対象になる。
     @Test
     void acceptsEveryNonTerminalStateWithoutAResult() {
         for (RuntimeExecutionStatus.State state : RuntimeExecutionStatus.State.values()) {
@@ -25,6 +31,10 @@ class RuntimeExecutionStatusTest {
         }
     }
 
+    // 【補足】result を入れ子（Map の中の List の中の Map）まで再帰的にコピーした不変スナップショットとして保持することを確認する。
+    // 手順: (1) 可変な Map/List で result を作って from() に渡す → (2) 渡した後に元のオブジェクトを書き換える
+    // → (3) status 側の値は変わっていない → (4) status 側を書き換えようとすると UnsupportedOperationException。
+    // 無いと困ること: 呼び出し元が後で Map を変更すると、保存済みの実行結果が知らないうちに変わってしまう。
     @Test
     @SuppressWarnings("unchecked")
     void takesARecursiveImmutableSnapshotOfTheDynamicResult() {
@@ -54,6 +64,11 @@ class RuntimeExecutionStatusTest {
                 () -> ((Map<String, Object>) savedItems.get(0)).put("detail", "changed"));
     }
 
+    // 【補足】不正な形の入力をすべて拒否することを確認する。invalid リストの各要素の意味:
+    // - nullKey: キーに null が含まれる / Map.of(): state が無い / state が文字列でない(1)
+    // - "acknowledged": 未知の状態名 / "reason": 許可されていない余分なキー
+    // - settled なのに result が無い・文字列・null / executing なのに result がある（null や空 Map でも不可）
+    // 「キーが存在して値が null」も「result あり」とみなして拒否する点に注意（containsKey で判定しているため）。
     @Test
     void rejectsInvalidShapesAndPresentNullResults() {
         Map<String, Object> nullKey = new HashMap<>();
@@ -81,6 +96,9 @@ class RuntimeExecutionStatusTest {
         }
     }
 
+    // 【補足】result の中身が JSON として表現できない値なら拒否することを確認する:
+    // 任意の Java オブジェクト（new Object()）、NaN（JSON に存在しない数値）、文字列以外のキーを持つ Map。
+    // 不変コピー作成時（BrokerValues.immutableMap）に値の種類を検査している。
     @Test
     void rejectsInvalidJsonInsideAResult() {
         Map<Object, Object> nonStringKey = new HashMap<>();

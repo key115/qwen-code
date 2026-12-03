@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: OpenAI Responses API（`/v1/responses`）向け変換ファクトリーのユニットテスト。
+// - buildResponsesStreamReq()（request/responsesStreamReqFactory.ts）: 共通の ModelStreamRequest を Responses API のボディ
+//   （instructions, input アイテム配列, reasoning, tool_choice, prompt_cache_key 等）へ変換する。
+// - buildResponsesStreamEvents()（response/responsesStreamRespFactory.ts）: Responses API の SSE イベント
+//   （response.created / output_item.added / ...delta / output_item.done / response.completed 等）を共通ストリームイベントへ変換する。
+// Responses API は Chat Completions と違い、会話を「アイテム（message / reasoning / function_call / function_call_output）」の列で表し、
+// 推論（reasoning）は暗号化された内容（encrypted_content）を送り返すことで次ターンに引き継ぐ。Qoder プロバイダーもこの形式を使う。
+// describe/it 名は中国語の文字列リテラル（変更不可）なので、直前に日本語訳を付けている。
 import { describe, expect, it } from 'vitest';
 import type { ResponseStreamEvent } from 'openai/resources/responses/responses';
 import type { Model, ModelConfig } from '../../../model/model.js';
@@ -17,6 +25,7 @@ import { DefaultModelStreamAggregator } from '../../../aggregate/defaultModelStr
 import { buildResponsesStreamReq } from './request/responsesStreamReqFactory.js';
 import { buildResponsesStreamEvents } from './response/responsesStreamRespFactory.js';
 
+// 【補足】テスト用モデル（GPT 想定）。effort は low/high に対応。
 const model: Model = {
   source: 'local',
   key: 'gpt',
@@ -30,6 +39,7 @@ const model: Model = {
   limits: { maxContextTokens: 200_000 },
 };
 
+// 【補足】プロンプトと設定から ModelStreamRequest を組み立てるヘルパー。
 function req(
   prompt: Partial<ModelPrompt>,
   config: ModelConfig = {},
@@ -37,6 +47,7 @@ function req(
   return { resolution: { model, config }, prompt: { messages: [], ...prompt } };
 }
 
+// 【補足】SSE イベント列を非同期ジェネレーターで流し込み、変換後イベントを配列に集めるヘルパー。
 async function collect(
   frames: readonly unknown[],
 ): Promise<ModelStreamEvent[]> {
@@ -50,6 +61,7 @@ async function collect(
   return events;
 }
 
+// 【補足】イベント列を本番と同じ集約器に通して、最終アシスタントメッセージを得るヘルパー。
 function aggregate(events: readonly ModelStreamEvent[]) {
   const aggregator = new DefaultModelStreamAggregator();
   for (const event of events) aggregator.process(event);
@@ -57,6 +69,11 @@ function aggregate(events: readonly ModelStreamEvent[]) {
 }
 
 describe('buildResponsesStreamReq', () => {
+  // 【補足】訳: 「reasoning.id ごとに思考の再送をまとめ、テキスト・function_call・ツール結果を変換する」。確認点:
+  // 1. 同じ reasoning.id（rs_1）を持つ thinking（要約）と redacted_thinking（暗号化本文）を 1 つの reasoning アイテムに統合する。
+  // 2. 他プロトコル由来で reasoning.id を持たない思考（'foreign'）は送り返せないので捨てる。
+  // 3. 複数テキストは改行連結、空の arguments は '{}' に補う、ツール結果内の画像は input_image（data: URL）に変換。
+  // 4. store: false（サーバー側に会話を保存しない）と include: ['reasoning.encrypted_content']（暗号化推論を応答に含めさせる）を必ず付ける。
   it('按 reasoning.id 合并思考回放，投影文本、function_call 与工具结果', () => {
     const body = buildResponsesStreamReq(
       req({
@@ -91,6 +108,7 @@ describe('buildResponsesStreamReq', () => {
                 reasoning: { id: 'rs_1', type: 'reasoning' },
               },
               // 其他协议的思考没有 reasoning.id，无法回放。
+              // 他のプロトコルの思考には reasoning.id が無いため、再送（replay）できない。
               { type: 'thinking', thinking: 'foreign' },
               { type: 'text', text: 'a' },
               { type: 'text', text: 'b' },
@@ -150,6 +168,9 @@ describe('buildResponsesStreamReq', () => {
     ]);
   });
 
+  // 【補足】訳: 「先頭の system 群だけを instructions に入れ、途中にある system はメッセージ位置を保つ」。
+  // 先頭の連続した system は空行区切りで連結して instructions に、会話途中の system は input 内にその位置のまま残す。
+  // system が無ければ instructions キー自体を出さない。
   it('system 前缀只进入 instructions，中途 system 保留消息位置', () => {
     const body = buildResponsesStreamReq(req({
       messages: [
@@ -173,6 +194,8 @@ describe('buildResponsesStreamReq', () => {
     expect(buildResponsesStreamReq(req({}))).not.toHaveProperty('instructions');
   });
 
+  // 【補足】訳: 「cacheKey は prompt_cache_key に変換し、未指定ならキーを出さない」。
+  // prompt_cache_key は OpenAI がプロンプトキャッシュの振り分けに使うヒント（同じセッションは同じキー）。
   it('cacheKey 投影为 prompt_cache_key，缺省不落键', () => {
     expect(
       buildResponsesStreamReq({ ...req({}), cacheKey: 'session-1' }),
@@ -182,6 +205,11 @@ describe('buildResponsesStreamReq', () => {
     );
   });
 
+  // 【補足】訳: 「思考段階（effort）の決定、tool_choice、top_k の無視、stop 指定時のエラー」。
+  // - thinking: enabled（予算 4096）は Responses API に予算指定が無いため effort 'medium' に換算し、summary: 'auto' で要約を要求する。
+  // - Responses API は top_k を持たないので黙って落とす。
+  // - stop（停止シーケンス）も非対応だが、黙って落とすと挙動が変わるため例外にする。
+  // - thinking: disabled は effort 'none' になる。
   it('思考档位求解、tool_choice、top_k 忽略与 stop 报错', () => {
     const body = buildResponsesStreamReq(
       req(
@@ -214,7 +242,13 @@ describe('buildResponsesStreamReq', () => {
   });
 });
 
+// 【補足】ここからはレスポンス側（SSE イベント → 共通イベント）の変換テスト。
 describe('buildResponsesStreamEvents', () => {
+  // 【補足】訳: 「推論の暗号文は redacted_thinking に入れ、function_call の ID には call_id を使い、停止理由は tool_use になる」。
+  // 1 つの reasoning アイテムから、要約テキスト（複数パートを空行連結）の thinking ブロックと、
+  // encrypted_content を持つ redacted_thinking ブロックの 2 つが作られることを確認。両者は reasoning.id で次回の再送時に再統合される（上のリクエスト側テスト参照）。
+  // ツール呼び出し ID はアイテム ID（fc_1）ではなく call_id（call_1）を使う。ツール結果は call_id で対応付けられるため。
+  // usage の cached_tokens / reasoning_tokens はそれぞれ cacheReadInputTokens / reasoningTokens に写される。
   it('推理密文落 redacted_thinking，function_call 用 call_id，停止原因为 tool_use', async () => {
     const reasoningItem = {
       type: 'reasoning',
@@ -346,6 +380,7 @@ describe('buildResponsesStreamEvents', () => {
     });
   });
 
+  // 【補足】訳: 「response.created フレームが欠けていても message_start を補い、content_filter は refusal にマップする」。
   it('缺 created 帧时兜底 message_start；content_filter 映射为 refusal', async () => {
     const events = await collect([
       {
@@ -368,6 +403,8 @@ describe('buildResponsesStreamEvents', () => {
     expect(aggregate(events).stopReason).toBe('refusal');
   });
 
+  // 【補足】訳: 「response.incomplete（理由 max_output_tokens）では未完了の function_call を閉じず、テキストを保持し abandonedToolCalls として報告する」。
+  // 引数 JSON が途中で切れたツール呼び出しを実行させないため（Chat Completions 版と同じ方針）。
   it('response.incomplete max_output_tokens 时不关闭未完成 function_call，保留文本并透出 abandonedToolCalls', async () => {
     const events = await collect([
       { type: 'response.created', response: { id: 'resp', model: 'gpt' } },
@@ -413,6 +450,7 @@ describe('buildResponsesStreamEvents', () => {
     ]);
   });
 
+  // 【補足】訳: 「response.failed と error イベントは、イテレーターの失敗として例外を投げる」。メッセージは「<code>: <message>」形式。
   it('response.failed 与 error 事件按迭代器失败抛出', async () => {
     await expect(
       collect([

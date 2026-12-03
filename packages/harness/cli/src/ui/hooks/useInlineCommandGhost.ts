@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 文の途中で打った `/コマンド名` の続きを、カーソル後ろに薄い文字（ゴーストテキスト）で
+// 補完候補として見せるフック。Tab で確定、Esc で非表示。
+// 主な呼び出し元: packages/harness/cli/src/ui/hooks/useCommandCompletion.tsx の useInlineCommandGhost({...})。
+// 実際のマッチング（どの `/` を対象にするか、どのコマンドに一致するか）は ../utils/inlineCommandGhost.ts の
+// findMidInputSlashQuery() / findBestCommandGhostMatch() が担当する。
+
 import { useEffect, useMemo, useState } from 'react';
 import type { SlashCommand } from '../commands/types.js';
 import type { TextBuffer } from '../components/shared/text-buffer.js';
@@ -17,6 +23,7 @@ import {
 } from '../utils/inlineCommandGhost.js';
 import type { PromptCompletion } from './usePromptCompletion.js';
 
+// 【補足】enabled=false なら常に null を返す（他の補完が出ている時などに呼び出し側が無効化する）。
 export interface UseInlineCommandGhostOptions {
   enabled: boolean;
   buffer: TextBuffer;
@@ -56,6 +63,7 @@ export function useInlineCommandGhost({
   buffer,
   slashCommands,
 }: UseInlineCommandGhostOptions): PromptCompletion | null {
+  // 【補足】buffer オブジェクト全体を依存配列に入れると毎回再計算になるため、必要な値だけ取り出して依存にしている。
   const [cursorRow, cursorCol] = buffer.cursor;
   const bufferLines = buffer.lines;
   const bufferText = buffer.text;
@@ -78,6 +86,9 @@ export function useInlineCommandGhost({
       return null;
     }
 
+    // 【補足】cpSlice / cpLen は「コードポイント単位」の文字列操作。JavaScript の length は UTF-16 単位のため、
+    // 絵文字などサロゲートペアを含むと数がずれる。カーソル位置はコードポイント単位なのでこちらを使う。
+    // 2 行目以降では先頭に改行を付け、「行頭の /」（ドロップダウン側の担当）と区別できるようにしている【推測】。
     const textBeforeCursor = cpSlice(line, 0, cursorCol);
     const query = findMidInputSlashQuery(
       cursorRow > 0 ? `\n${textBeforeCursor}` : textBeforeCursor,
@@ -115,6 +126,8 @@ export function useInlineCommandGhost({
     }
   }, [dismissedQuery, currentQuery]);
 
+  // 【補足】戻り値は PromptCompletion 形式のオブジェクト。InputPrompt はこれを他の補完と同じ扱いで表示・確定する。
+  // accept は `/` からカーソルまでの範囲を `/完全なコマンド名` で置き換える。
   return useMemo(() => {
     if (!token || token.query === dismissedQuery) {
       return null;

@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: モバイル環境での「サイド質問（/btw = by the way）」入力の E2E テスト。
+// /btw はメインの会話（タスク）を止めずに、横で短い質問をしてその場で答えをもらう機能。答えは
+// メインの会話履歴には入らない。モバイルでは入力欄が CodeMirror ではなく素の textarea になり、
+// 「＋」（Add）ボタンのドロワーから「Ask a side question」を選ぶと入力中の文の先頭に /btw が付く。
+// ファイル名が *.mobile.spec.ts なので、playwright.config.ts のモバイル用プロジェクトでだけ実行される。
+// デスクトップ版の詳細な検証は web-shell.btw-composer.spec.ts。
 import { expect, test } from '@playwright/test';
 import {
   createWebShellDaemonScenario,
@@ -8,6 +14,14 @@ import {
 test('mobile Add drawer prepares a side question and restores textarea focus @smoke', async ({
   page,
 }, testInfo) => {
+  // 【補足】検証の流れ:
+  // 1. モバイルでは textarea 入力欄（CodeMirror の .cm-editor は無い）
+  // 2. ドロワーの「Ask a side question」をタップすると、ドロワーが閉じて入力欄にフォーカスが戻り、
+  //    文頭に /btw が付く。この時点ではまだ何も送信しない（下書きの準備だけ）
+  // 3. 送信すると /btw/stream に 1 回だけ POST され、答えが表示される。通常のプロンプト送信や
+  //    メインタスクのキャンセル、旧形式の /btw（非ストリーミング）は呼ばれない
+  // 4. シェルモード（! で始まるコマンド入力モード）に切り替えると、/btw 項目はドロワーから消える
+  // scenario の btwAnswer は、モックデーモンが /btw に返す答えの文字列。
   const answer = 'A mobile side answer.';
   const scenario = createWebShellDaemonScenario({ btwAnswer: answer });
   const daemon = await installMockDaemon(page, scenario, {

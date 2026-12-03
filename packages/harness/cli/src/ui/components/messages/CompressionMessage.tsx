@@ -15,6 +15,12 @@ import { PrefixedMessage } from './PrefixedMessage.js';
 import { INDENT } from '../../constants/messageLayout.js';
 import { getCompressionModelRequestFailureText } from '../../../utils/compressionFailureText.js';
 
+// 【補足】このファイルの役割: 会話履歴の圧縮（compression / compaction）の進行状況と結果を表示する。
+// 圧縮 = コンテキストウィンドウ（モデルが一度に読めるトークン数の上限）に収まるよう、
+// 古い会話を LLM に要約させて短くする処理。/compress による手動実行と、上限に近づいたときの自動実行がある。
+// 呼び出し元: HistoryItemDisplay.tsx（履歴項目の type が 'compression' のとき）。
+// 失敗理由（CompressionStatus）ごとにユーザー向けの説明文を出し分ける。
+
 export interface CompressionDisplayProps {
   compression: CompressionProps;
 }
@@ -30,6 +36,7 @@ export function CompressionMessage({
   const { isPending, originalTokenCount, newTokenCount, compressionStatus } =
     compression;
 
+  // 【補足】`??` は左辺が null/undefined のときだけ右辺を使う演算子（0 や空文字はそのまま残る点が || と違う）。
   const originalTokens = originalTokenCount ?? 0;
   const newTokens = newTokenCount ?? 0;
 
@@ -54,6 +61,9 @@ export function CompressionMessage({
       return `Conversation compacted`;
     }
 
+    // 【補足】失敗ステータスごとの文言。
+    // INFLATED_TOKEN_COUNT = 要約後の方がトークン数が増えた、TOKEN_COUNT_ERROR = トークン数の計測に失敗、
+    // MODEL_REQUEST = 要約を頼んだ LLM 呼び出し自体が失敗、EMPTY_SUMMARY = 要約が空、NOOP = 圧縮対象なし。
     switch (compressionStatus) {
       case CompressionStatus.COMPRESSION_FAILED_INFLATED_TOKEN_COUNT:
         // For smaller histories (< 50k tokens), compression overhead likely exceeds benefits

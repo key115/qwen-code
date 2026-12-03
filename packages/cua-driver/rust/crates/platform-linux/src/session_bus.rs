@@ -30,15 +30,42 @@
 //! 参照）。アクセシビリティーバスのランチャー、各ツールキットの AT-SPI ブリッジ、
 //! `EditableText.insertText` はいずれも `zbus::Connection::session()` で
 //! 接続し、バスは `DBUS_SESSION_BUS_ADDRESS` から特定する。
+//!
+//! デーモンをデスクトップセッションの*内側*で起動した場合、この環境変数は既に設定されている。
+//! しかしセッションの**外側**（コンテナのエントリーポイント、画面のないマシン、`runuser`/`su` で
+//! デスクトップのユーザーに切り替えた場合、systemd の*システム*ユニット）で起動すると、
+//! `DBUS_SESSION_BUS_ADDRESS` は未設定になる。すると `Connection::session()` は接続先がなく、
+//! AT-SPI のレジストリ探索は空で返り、`get_window_state` はすべてのウィンドウに要素がないと報告する。
+//! これが Linux で AT-SPI が「何も言わずに何もしない」最も多い原因であり、コンテナ内 XFCE の
+//! テスト環境で cua-driver を動かしたときに実際に起きた失敗でもある（VNC セッションは独自のバスを
+//! 起動し、そのアドレスはそのセッションのプロセスしか知らない）。
+//!
+//! [`ensure_session_bus_discovered`] は、[`crate::xauth`] が X11 の認証クッキーを見つけるのと同じ方法で
+//! アドレスを復元する。systemd の標準ユーザーバスのソケット `/run/user/<uid>/bus` を優先し、
+//! 無ければ実行中のデスクトップセッションのプロセスの `/proc/<pid>/environ` から
+//! `DBUS_SESSION_BUS_ADDRESS` を読み取り、最初のセッションバス接続の前に環境変数として設定する。
+//! 変数が既に設定済みなら何もせず、実行は最大 1 回だけ。
+
+// 【補足】このファイルの役割: 上記のとおり、D-Bus セッションバスのアドレスを自動検出して環境変数に設定する。
+// 呼び出し元は `crates/cua-driver-sdk/src/runtime.rs` の `configure_linux_runtime()`
+// （`platform_linux::session_bus::ensure_session_bus_discovered()`）。ここで設定した値は、
+// 後で `atspi`/`a11y` モジュールが `zbus::Connection::session()` で接続するときに使われる。
+// D-Bus はデスクトップアプリ間のプロセス間通信（IPC）の仕組みで、AT-SPI（アクセシビリティ API）もその上で動く。
 
 use std::sync::OnceLock;
 
+// 【補足】検出処理を 1 回だけ実行するためのフラグ（値は持たず「初期化済みか」だけを表す）。
 static DONE: OnceLock<()> = OnceLock::new();
 
 /// `comm` names (15-char-truncated by the kernel) of long-lived desktop-session
 /// leaders that carry `DBUS_SESSION_BUS_ADDRESS` in their environment. Matched
 /// by prefix in both directions so the truncation (`gnome-session-binary` →
 /// `gnome-session-b`, `cinnamon-session` → `cinnamon-sessio`) still hits.
+///
+/// 環境変数に `DBUS_SESSION_BUS_ADDRESS` を持つ、長時間動き続けるデスクトップセッションの
+/// 中心プロセスの `comm` 名（カーネルが 15 文字に切り詰める）。切り詰め
+/// （`gnome-session-binary` → `gnome-session-b`、`cinnamon-session` → `cinnamon-sessio`）があっても
+/// 一致するよう、どちらが接頭辞でも一致とみなす。
 const SESSION_PROCESS_COMMS: &[&str] = &[
     "xfce4-session",
     "xfsettingsd",
@@ -60,6 +87,10 @@ const SESSION_PROCESS_COMMS: &[&str] = &[
 /// works even when the daemon was started outside the desktop session
 /// (container, headless, `runuser`, systemd system unit). Idempotent (runs once
 /// per process) and safe to call eagerly at daemon startup.
+///
+/// `DBUS_SESSION_BUS_ADDRESS` が未設定なら検出して設定する。これにより、デーモンを
+/// デスクトップセッション外（コンテナ、画面なし、`runuser`、systemd のシステムユニット）で起動しても
+/// AT-SPI が動く。冪等（プロセスごとに 1 回だけ実行）で、デーモン起動時に先行して呼んでも安全。
 pub fn ensure_session_bus_discovered() {
     DONE.get_or_init(|| {
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
@@ -70,6 +101,8 @@ pub fn ensure_session_bus_discovered() {
             // worker thread reads the environment.
             // 安全性の前提。ワーカースレッドが環境を読む前、
             // かつセッションバスに接続する前の起動初期に設定する。
+            // 【補足】環境変数の書き換えはプロセス全体に影響し、他スレッドが同時に読むと競合し得る
+            // （新しい Rust では unsafe 扱いになる操作）。そのため起動直後の 1 回に限定している。
             std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address);
             tracing::info!(
                 target: "cua-driver",
@@ -89,6 +122,9 @@ pub fn ensure_session_bus_discovered() {
 
 /// Prefer the standard systemd user-bus socket; fall back to reading the
 /// address from a running desktop-session process's environment.
+///
+/// systemd の標準ユーザーバスのソケットを優先し、無ければ実行中の
+/// デスクトップセッションのプロセスの環境変数からアドレスを読み取る。
 fn discover_session_bus_address() -> Option<String> {
     let uid = current_uid();
     let standard_socket = format!("/run/user/{uid}/bus");
@@ -101,6 +137,10 @@ fn discover_session_bus_address() -> Option<String> {
 /// The daemon's real uid, read from `/proc/self` (no libc dependency). Falls
 /// back to 0 if `/proc` is unreadable — the standard-socket probe then just
 /// misses and we go to the environ scan.
+///
+/// デーモンの実 uid を `/proc/self` から読む（libc に依存しない）。`/proc` が読めなければ
+/// 0 を返す。その場合は標準ソケットの確認が外れるだけで、environ の走査に進む。
+/// 【補足】`/proc/self` ディレクトリの所有者 uid がプロセスの uid になることを利用している。
 fn current_uid() -> u32 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self")
@@ -112,6 +152,10 @@ fn current_uid() -> u32 {
 /// `DBUS_SESSION_BUS_ADDRESS` from its environment, if any. Only processes the
 /// daemon's uid owns are readable; that is exactly the desktop user's session,
 /// which is what we want.
+///
+/// `/proc` を走査してデスクトップセッションの中心プロセスを探し、その環境変数に
+/// `DBUS_SESSION_BUS_ADDRESS` があれば返す。読めるのはデーモンと同じ uid のプロセスだけで、
+/// それはまさに目的のデスクトップユーザーのセッションである。
 fn discover_from_session_process_environ() -> Option<String> {
     let proc_dir = std::fs::read_dir("/proc").ok()?;
     for entry in proc_dir.flatten() {
@@ -122,6 +166,7 @@ fn discover_from_session_process_environ() -> Option<String> {
             continue;
         }
         // `environ` is NUL-separated KEY=VALUE; unreadable for other-uid procs.
+        // `environ` は NUL 区切りの KEY=VALUE。uid が異なるプロセスのものは読めない（読めなければ次へ）。
         let environ = match std::fs::read(pid_dir.join("environ")) {
             Ok(e) => e,
             Err(_) => continue,
@@ -136,6 +181,9 @@ fn discover_from_session_process_environ() -> Option<String> {
 /// Extract a non-empty `DBUS_SESSION_BUS_ADDRESS` from a NUL-separated
 /// `/proc/<pid>/environ` blob. Split out so the parse is unit-tested without a
 /// live process.
+///
+/// NUL 区切りの `/proc/<pid>/environ` のバイト列から、空でない `DBUS_SESSION_BUS_ADDRESS` を
+/// 取り出す。実行中のプロセスなしで解析処理を単体テストできるよう分離している。
 fn dbus_address_from_environ(environ: &[u8]) -> Option<String> {
     for kv in environ.split(|&b| b == 0) {
         if let Some(value) = kv.strip_prefix(b"DBUS_SESSION_BUS_ADDRESS=") {
@@ -166,6 +214,8 @@ fn is_session_process(comm: &str) -> bool {
         .any(|known| known.starts_with(comm) || comm.starts_with(known))
 }
 
+// 【補足】プロセス名の照合（切り詰め対応）と environ の解析を、実プロセスに依存せず検証するテスト。
+// 誤って空文字列や別キーの値を採用すると、間違ったバスに接続して AT-SPI が空になるため重要。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,7 +228,7 @@ mod tests {
         assert!(is_session_process("sway"));
         // Kernel-truncated comm (15 chars).
         // カーネルが15文字に切り詰めた comm。
-        assert!(is_session_process("gnome-session-b")); // gnome-session-binary
+        assert!(is_session_process("gnome-session-b")); // gnome-session-binary （切り詰め前の正式名）
         assert!(is_session_process("cinnamon-sessio")); // cinnamon-session
                                                         // Non-session processes are ignored.
                                                         // セッションを代表するプロセス以外は無視する。

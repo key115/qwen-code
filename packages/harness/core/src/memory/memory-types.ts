@@ -5,9 +5,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 4 種類のメモリ（user / feedback / project / reference）の定義を、
+// モデルに渡すプロンプト文字列として用途別に 3 段階の詳しさで持つ。
+// - MEMORY_TYPES_SECTION: 例文付きの最も詳しい版（バックグラウンドの自動抽出向け）
+// - EXPLICIT_MEMORY_TYPES_SECTION: 中程度の版（memory-generation-prompt.ts と memory-types スキル）
+// - MEMORY_TYPES_SUMMARY: 1 行ずつの要約（auto-memory-prompt.ts の読み取りガイダンス）
+// 詳しい定義は必要時に `memory-types` スキル（skills/bundled/memory-types.ts）として読み込ませ、
+// 常時のシステムプロンプトを短く保つ（トークン節約）。文字列はプロンプト本文なので変更しないこと。
+// 【補足】memory-types スキルの名前。skills/bundled/memory-types.ts でバンドルスキルとして登録される。
 export const MEMORY_TYPES_SKILL_NAME = 'memory-types';
 
-/** Automatic capture guidance for background memory extraction. */
+/** Automatic capture guidance for background memory extraction. （バックグラウンドのメモリ抽出向けの、自動記録のガイダンス） */
 export const MEMORY_TYPES_SECTION: readonly string[] = [
   '## Types of memory',
   '',
@@ -75,7 +83,7 @@ export const MEMORY_TYPES_SECTION: readonly string[] = [
   '',
 ];
 
-/** Content classification for explicit main-session writes and the on-demand skill. */
+/** Content classification for explicit main-session writes and the on-demand skill. （メインセッションでの明示的な書き込みと、必要時に読み込むスキル向けの内容分類） */
 export const EXPLICIT_MEMORY_TYPES_SECTION: readonly string[] = [
   '## Types of memory',
   '',
@@ -102,6 +110,8 @@ export const EXPLICIT_MEMORY_TYPES_SECTION: readonly string[] = [
   '',
 ];
 
+// 【補足】読み取りガイダンス用の要約。詳しい定義が必要なら memory-types スキルを呼ぶよう、
+// また会話の圧縮（compaction）で指示が消えたら再読み込みするよう促す。
 export const MEMORY_TYPES_SUMMARY: readonly string[] = [
   '## Types of memory',
   '',
@@ -114,7 +124,7 @@ export const MEMORY_TYPES_SUMMARY: readonly string[] = [
   '',
 ];
 
-/** No I/O, arguments, hooks, or writes: activation only supplies instructions. */
+/** No I/O, arguments, hooks, or writes: activation only supplies instructions. （I/O・引数・フック・書き込みは一切なし。スキルを起動しても指示文を提供するだけ） */
 export async function getMemoryTypesBody(): Promise<string> {
   return EXPLICIT_MEMORY_TYPES_SECTION.join('\n');
 }

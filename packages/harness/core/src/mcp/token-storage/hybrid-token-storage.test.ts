@@ -10,6 +10,15 @@ import { HybridTokenStorage } from './hybrid-token-storage.js';
 import { KeychainTokenStorage } from './keychain-token-storage.js';
 import { type OAuthCredentials, TokenStorageType } from './types.js';
 
+// 【補足】このファイルの役割: HybridTokenStorage（hybrid-token-storage.ts）のテスト。
+// HybridTokenStorage は MCP の OAuth トークンを「OS のキーチェーン、使えなければ暗号化ファイル」に保存する
+// ラッパーで、すべての操作を内部の KeychainTokenStorage に委譲（delegate）する。
+// ここでは KeychainTokenStorage をモックに差し替え、(1) 保存先の種類が正しく報告されること、
+// (2) 各メソッドが引数・戻り値をそのまま委譲すること、を確認する。
+
+// 【補足】vi.mock() でモジュール全体を差し替え、KeychainTokenStorage のコンストラクタをモック関数にする。
+// 実際のキーチェーン（OS の資格情報ストア）にアクセスしないようにするため。
+
 vi.mock('./keychain-token-storage.js', () => ({
   KeychainTokenStorage: vi.fn().mockImplementation(() => ({
     isAvailable: vi.fn(),
@@ -44,6 +53,8 @@ describe('HybridTokenStorage', () => {
     process.env = { ...originalEnv };
 
     // Create mock instances before creating HybridTokenStorage
+    // HybridTokenStorage を生成する前にモックのインスタンスを作っておく
+    // 【補足】process.env もテストごとにコピーを使い、afterEach で元に戻す（環境変数の汚染防止）。
     mockKeychainStorage = {
       isAvailable: vi.fn(),
       isUsingFileFallback: vi.fn(),
@@ -66,6 +77,9 @@ describe('HybridTokenStorage', () => {
     process.env = originalEnv;
   });
 
+  // 【補足】キーチェーンが使えるとき（isUsingFileFallback = false）は種類が KEYCHAIN、
+  // ファイルへフォールバックしているときは ENCRYPTED_FILE と報告されることを確認。
+  // どちらの場合も実際の読み書きは KeychainTokenStorage 経由（内部でファイルに切り替わる）。
   describe('storage selection', () => {
     it('should use keychain normally', async () => {
       mockKeychainStorage.isUsingFileFallback.mockResolvedValue(false);
@@ -95,6 +109,7 @@ describe('HybridTokenStorage', () => {
     });
   });
 
+  // 【補足】以下の各 describe は、それぞれのメソッドが選択された保存先にそのまま委譲されることを確認する単純なテスト。
   describe('getCredentials', () => {
     it('should delegate to selected storage', async () => {
       const credentials: OAuthCredentials = {

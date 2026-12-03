@@ -165,22 +165,30 @@ export class ToolHandler implements EventHandler {
     return state.input.params.toolExecutor;
   }
 
+  // 【補足】ツール呼び出し 1 件を ToolExecutor に渡して実行を開始する（完了は待たない＝fire-and-forget）。
+  // 結果は後で startSettlement() → settle() → waitForExecutions() でまとめて回収する。
   private execute(state: QueryState, event: BusEvent<'llm.tool_use'>): void {
     const round = currentRound(state, event.roundId);
     const toolExecutor = this.executor(state);
     const dispatch = round?.dispatch;
+    // 【補足】古いラウンドのイベント、ToolExecutor 未設定、LLM ディスパッチ情報なしの場合は何もしない。
     if (!round || !toolExecutor || !dispatch) return;
     const tools = this.toolsFor(state, round);
     const { block, responseId, assistantMessageUuid } = event.data;
     const { input } = state;
     const options = input.params;
     const lifecycle = state.lifecycle!;
+    // 【補足】AbortSignal.any() は「どちらかが中断されたら中断される」合成シグナルを作る。
+    // ターン全体の中断（toolUseContext.signal）と、この応答だけの中断（responseController）の両方をツールへ伝える。
+    // `??=` は「未設定（null/undefined）のときだけ代入」なので、同じ応答の 2 件目以降は同じシグナルを共有する。
     tools.responseSignal ??= AbortSignal.any([
       dispatch.toolUseContext.signal,
       tools.responseController.signal,
     ]);
     tools.pendingToolResponseId = responseId;
     tools.dispatched.push(block);
+    // 【補足】runInContext は呼び出し元の非同期コンテキスト（AsyncLocalStorage 等）を引き継いで実行するためのラッパー【推測】。
+    // `void` は「返り値の Promise をあえて待たない」ことを明示し、lint の floating-promise 警告を抑える書き方。
     input.runInContext(() => {
       void toolExecutor.execute(block, {
         agentContext: input.toolAgentContext,
@@ -203,6 +211,9 @@ export class ToolHandler implements EventHandler {
     });
   }
 
+  // 【補足】ToolExecutor に渡すバッチ情報のうち、signal 以外の共通部分を組み立てる。
+  // Omit<T, 'signal'> は T から signal プロパティを除いた型（呼び出し側で用途に応じた signal を足す）。
+  // includeSessionSnapshots はサブエージェントでは false（セッションのスナップショットはメインエージェントのみ記録）。
   private baseBatch(
     state: QueryState,
     round: QueryRound,
@@ -221,6 +232,9 @@ export class ToolHandler implements EventHandler {
     };
   }
 
+  // 【補足】LLM 応答確定後に、そのラウンドのツール結果をまとめる処理（settle）を非同期で開始する。
+  // 完了したら round.toolSummary に結果を保存し、'tool.settled' イベントを発行する。
+  // Conversation 側はこのイベントを受けてツール結果を次の LLM リクエストに載せる。
   private startSettlement(
     state: QueryState,
     event: BusEvent<'llm.settled'>,
@@ -231,13 +245,16 @@ export class ToolHandler implements EventHandler {
     if (!round || !toolExecutor || !result) return;
     const tools = this.toolsFor(state, round);
     // Rounds without calls get no tool.settled; Conversation does not wait.
+    // ツール呼び出しがないラウンドでは tool.settled を発行しない。Conversation 側も待たない。
     if (tools.dispatched.length === 0 && result.toolUseBlocks.length === 0) {
       return;
     }
+    // 【補足】settling=true にすると releaseAfterLlmFailure() が二重に解放しなくなる。
     tools.settling = true;
     state.input.runInContext(() => {
       void this.settle(state, round, tools, toolExecutor, event)
         .then((summary) => {
+          // 【補足】待っている間にクエリが差し替わった／ラウンドが進んだ／既に結果がある場合は、古い結果なので捨てる。
           if (this.store.get(state.input.queryId) !== state) return;
           if (state.round !== round || round.toolSummary) return;
           round.toolSummary = summary;
@@ -261,11 +278,17 @@ export class ToolHandler implements EventHandler {
           );
         })
         .catch((error: unknown) => {
+          // 【補足】失敗はバスに報告し、'handler.failed' として他のハンドラー（Conversation 等）が終了処理できるようにする。
           this.bus.reportFailure('tool', event, error);
         });
     });
   }
 
+  // 【補足】ラウンドのツール結果を確定させる本体。分岐は次のとおり:
+  //   1. 既にキャンセル済み、または LLM 応答が失敗 → stopExecution() で打ち切り、開始済みの結果だけ回収
+  //   2. それ以外 → waitOrStop() で全ツールの完了を待つ（途中でキャンセルされたら 1 と同じく打ち切り）
+  //   3. 待機中に例外 → failure 情報付きで stopExecution() を呼び、残りを後片付け
+  // 最後に completeToolExecutions() で、結果が無いツール呼び出しにも補完結果を付けて要約を完成させる。
   private async settle(
     state: QueryState,
     round: QueryRound,
@@ -277,6 +300,7 @@ export class ToolHandler implements EventHandler {
     const { assistantMessageUuid, terminalInterruption } = event.data;
     const base = this.baseBatch(state, round, tools, terminalInterruption);
     // Bounded settlement after cancellation; started calls keep their results.
+    // キャンセル後は時間を区切って確定させる（bounded settlement）。すでに開始済みの呼び出しは結果を保持する。
     const stopBatch = (): ToolExecutionBatch => ({
       ...base,
       signal: state.control.abort.signal,
@@ -326,7 +350,13 @@ export class ToolHandler implements EventHandler {
     );
   }
 
-  /** Forwards subagent events while waiting; a cancellation switches to stop. */
+  /** Forwards subagent events while waiting; a cancellation switches to stop. （待機中はサブエージェントのイベントを転送し、キャンセルが来たら停止処理に切り替える） */
+  // 【補足】waitForExecutions() は非同期ジェネレーター（AsyncGenerator）で、途中経過（サブエージェントの出力など）を
+  // yield しながら最後に要約を return する。手順:
+  //   1. next() とキャンセル Promise を Promise.race で競争させる
+  //   2. キャンセルが勝てば stopExecution() で打ち切り、ジェネレーターを return() で閉じる
+  //   3. done なら要約を返す。そうでなければ途中経過を emitOutput() でバスへ流す
+  //   4. 長時間イベントループを占有しないよう、必要に応じて一旦 await して他の処理に譲る（yield budget）
   private async waitOrStop(
     state: QueryState,
     tools: ToolRound,
@@ -338,6 +368,7 @@ export class ToolHandler implements EventHandler {
     const yieldIfNeeded = createEventLoopYieldBudget();
     for (;;) {
       const next = wait.next();
+      // 【補足】race で負けた next が後で reject しても「未処理の Promise 拒否（unhandled rejection）」にならないようにする。
       next.catch(() => undefined);
       const item = await Promise.race([
         next,
@@ -345,6 +376,7 @@ export class ToolHandler implements EventHandler {
       ]);
       if (typeof item === 'symbol') {
         // Stop first: both share the batch, and stop owns its release.
+        // 先に stop する: wait と stop は同じバッチを共有しており、バッチの解放は stop 側の責任だから。
         const stopped = await toolExecutor.stopExecution(stopBatch());
         void wait.return(undefined as never).catch(() => undefined);
         return stopped;
@@ -356,6 +388,9 @@ export class ToolHandler implements EventHandler {
     }
   }
 
+  // 【補足】LLM ハンドラーが失敗して 'llm.settled' が来ない場合の後始末。
+  // 既にツールを投げていて、まだ settlement が始まっていなければ、ラウンドをキャンセルして stopExecution() で解放する。
+  // これが無いと実行中ツールやバッチが解放されず、リソースが残り続ける。
   private releaseAfterLlmFailure(state: QueryState) {
     const round = state.round;
     const tools = round?.tools;

@@ -26,8 +26,26 @@ import {
   gotoEmptyMobileWelcomeHarness,
 } from './utils/emptyMobileComposer';
 
+// 【補足】このファイルの役割: Web Shell（ブラウザで動く Qwen Code のチャット UI）の基本機能をまとめて確認する
+// Playwright のスモークテスト（@smoke）。CI の主要な回帰検出網で、以下を広く浅くカバーする:
+// - 過去ログの再生（replay）、プロンプト送信とストリーミング応答の表示、会話の分岐（branch）
+// - モデルの推論（reasoning / thinking）設定 UI と、セッション遅延作成（lazy session creation）時の設定の受け渡し
+// - 拡張機能（Extension）アーカイブのアップロード、貼り付け、SSE 接続の管理
+// - ツール実行の許可（permission）UI、スラッシュメニューや各種ダイアログ、音声入力のゲート
+// - モバイル/デスクトップでの入力欄（コンポーザー）のレイアウト、画像の貼り付け・ドロップ
+// 本物のデーモン（qwen serve）は使わず、./utils/mockDaemon.ts の installMockDaemon() が
+// page.route() で HTTP API と SSE を横取りしてシナリオどおりに応答する。
+// 「遅延作成」とは、ウェルカム画面（新規チャット）ではセッションを作らず、最初の送信時に POST /session する方式のこと。
+//
+// 【補足】入力欄レイアウトのテストで使うビューポートの高さ（px）。`as const` で読み取り専用のリテラル型にする。
 const COMPOSER_VIEWPORT_HEIGHTS = [1000, 800, 600] as const;
 
+// 【補足】以下 3 つは、デーモンがセッション/モデルごとに返す「設定オプション（configOptions）」のフィクスチャ。
+// reasoning_effort（推論の強さ）を UI がどう描くかを検証するために使う。
+// - qwen38ReasoningConfigOptions: 思考オフ（none）と 3 段階の強さを選べる通常パターン。
+// - qwen38MandatoryReasoningConfigOptions: thinkingMandatory = 思考を切れないモデル（none が無い）。
+// - toggleOnlyReasoningConfigOptions: 強さの段階が無く、思考のオン/オフだけ切り替えられるモデル。
+// _meta['qwenCode/reasoning'] は UI 向けの補助情報（既定の強さなど）。
 const qwen38ReasoningConfigOptions = (currentValue = 'xhigh') => [
   {
     id: 'reasoning_effort',
@@ -82,6 +100,8 @@ const toggleOnlyReasoningConfigOptions = (currentValue = 'default') => [
   },
 ];
 
+// 【補足】最も基本的なテスト: 過去ログ 3 イベント（ユーザー発言・回答・ターン完了）が再生されて表示されること。
+// 加えて、メッセージのテキスト選択色（::selection）のスタイルがユーザー/アシスタント両方の行に効いていることを確認する。
 test('loads replayed transcript and connects to fake daemon @smoke', async ({
   page,
 }, testInfo) => {
@@ -108,26 +128,43 @@ test('loads replayed transcript and connects to fake daemon @smoke', async ({
   // wrapper row (user and assistant alike), not just the first one; it
   // does not verify the Firefox paint effect itself (no Firefox project is
   // configured).
+  //
+  // 日本語
+  // #8214: メッセージ本文に明示した ::selection ルールを固定確認する。このテストは、ルールが存在し、
+  // 最初の 1 行だけでなく [data-user-selectable] のすべてのラッパー行（ユーザー・アシスタントとも）に
+  // 当たっていることを確認する。Firefox での実際の描画効果そのものは検証しない
+  // （Firefox 用のプロジェクトは設定されていない）。
   const selectionBackgrounds = await page.evaluate(() => {
     // Match the wrapper rows themselves, not their descendants - a single
     // row renders many descendant elements, so counting descendants does
     // not enforce the "both roles present" invariant.
+    // ラッパー行そのものを対象にし、その子孫は数えない — 1 行は多数の子孫要素を描くので、
+    // 子孫を数えると「両方の役割（ユーザー・アシスタント）がある」という前提を保証できない。
     const rows = document.querySelectorAll('[data-user-selectable]');
     return Array.from(rows, (row) => {
       // ::selection applies to the element's text content; sample the first
       // text-bearing descendant (or the row itself if it has none).
+      // ::selection は要素のテキストに適用されるので、最初の子孫（無ければ行自身）を見本として調べる。
       const target = row.querySelector('*') ?? row;
       return getComputedStyle(target, '::selection').backgroundColor;
     });
   });
   // The fixture renders both a user and an assistant message, so there must
   // be at least two selectable rows and every one must carry the rule.
+  // フィクスチャはユーザーとアシスタントのメッセージを 1 つずつ描くので、選択可能な行は少なくとも 2 つあり、
+  // そのすべてにルールが適用されていなければならない。
   expect(selectionBackgrounds.length).toBeGreaterThanOrEqual(2);
   for (const bg of selectionBackgrounds) {
     expect(bg).toBe('rgba(0, 128, 255, 0.3)');
   }
 });
 
+// 【補足】会話の分岐（branch / fork）のテスト。3 ターンある会話の 1 ターン目の回答で「New chat from here」を押すと:
+// 1. POST /session/<id>/branch に atRecordId（分岐点となる回答の記録 ID = branchRecordId）が送られる。
+// 2. 新しいセッション（scenario.branch）へ遷移し、1 ターン目までの内容だけが表示される（2・3 ターン目は無い）。
+//    元のセッションのイベント（9 件）は変更されない。
+// 3. 分岐先で送信したプロンプトは分岐先のセッション ID 宛てに送られる。
+// 4. リロード後も分岐先で「New chat from here」が使える（branchRecordId が再生後も保持される）。
 test('branches from an earlier completed Assistant response and resumes the fork @smoke', async ({
   page,
 }, testInfo) => {
@@ -230,6 +267,9 @@ test('branches from an earlier completed Assistant response and resumes the fork
   ).toBeVisible();
 });
 
+// 【補足】プロンプト送信 → ストリーミング応答の基本経路。送信要求の宛先・本文を確認した後、
+// daemon.sse.split() で回答イベントを細切れの SSE フレームとして送り（チャンク境界をまたぐ受信の検証）、
+// ターン完了で画面に回答が表示されることを確認する。
 test('submits a prompt and renders a streamed assistant response @smoke', async ({
   page,
 }, testInfo) => {
@@ -257,6 +297,12 @@ test('submits a prompt and renders a streamed assistant response @smoke', async 
   );
 });
 
+// 【補足】既存セッションでのモデルポップオーバーからの推論設定。
+// - 初期状態: 思考オン・強さ Extra High（xhigh）、モデルボタンにも表示される。
+// - Medium を選ぶと POST .../config-option に { configId, value: 'medium', persist: true } が送られる。
+// - 思考をオフにすると value: 'none' が送られ、強さボタンは無効化。押下表示は直前ではなく既定の xhigh に戻る。
+// - 再度オンにすると既定の xhigh が送られる。
+// - モデルのサブメニューは検索欄付きで開ける。
 test('configures qwen3.8-max reasoning from the model popover @smoke', async ({
   page,
 }, testInfo) => {
@@ -326,6 +372,9 @@ test('configures qwen3.8-max reasoning from the model popover @smoke', async ({
   ).toBeVisible();
 });
 
+// 【補足】思考必須（thinkingMandatory）モデルでは思考トグルはオンのまま無効化されるが、
+// 強さ（effort）は会話後でも、さらにプロンプト実行中でも変更できることを確認する。
+// 実行中に設定変更を禁止すると、長い処理の途中で調整できず不便になるため。
 test('keeps mandatory qwen3.8-max effort switchable after messages and while running @smoke', async ({
   page,
 }, testInfo) => {
@@ -382,6 +431,15 @@ test('keeps mandatory qwen3.8-max effort switchable after messages and while run
   await expect(modelButton).toContainText('Low');
 });
 
+// 【補足】ウェルカム画面（まだセッションが無い状態）での推論設定のプレビューと、送信時の反映のテスト。
+// 1. セッション未作成でもプロバイダー一覧（/workspace/providers）のモデル情報から推論設定 UI を出せる。
+//    操作してもデーモンへの config-option 要求や POST /session は送らない（画面内で保持するだけ）。
+// 2. 推論設定を持たないモデル（-preview / -latest / qwen-plus）に切り替えると UI が消え、表示から強さが外れる。
+//    元のモデルに戻ると既定値が表示される。
+// 3. 送信すると、POST /session → モデル設定（/model）→ 推論設定（/config-option, medium）→ prompt の順で送られる。
+//    順序が逆だとプロンプトが古い設定のまま実行されてしまうため、記録の index で順序を確認する。
+// 4. providersDelayMs で遅れて届く古いプロバイダー応答が、選んだ設定（Medium）を上書きしないことを確認する。
+// 5. New session でウェルカムに戻ってもプロバイダー一覧を再取得せず、設定は Medium のまま。
 test('previews qwen3.8-max reasoning before lazy session creation @smoke', async ({
   page,
 }, testInfo) => {
@@ -611,6 +669,8 @@ test('previews qwen3.8-max reasoning before lazy session creation @smoke', async
   ).toHaveLength(1);
 });
 
+// 【補足】思考必須モデルをウェルカム画面（gotoEmptyMobileWelcomeHarness のハーネス）で扱う場合も、
+// 強さを変更でき、セッション作成後に config-option として送られることを確認する。
 test('keeps mandatory qwen3.8-max effort switchable before lazy session creation @smoke', async ({
   page,
 }, testInfo) => {
@@ -681,6 +741,8 @@ test('keeps mandatory qwen3.8-max effort switchable before lazy session creation
   await expect.poll(() => daemon.promptRequests().length).toBe(1);
 });
 
+// 【補足】ウェルカム画面で別モデルに切り替えてから元に戻した場合、元モデルの設定（Medium）が保たれ、
+// もともとデーモン側の設定と同じなので送信時に余計な config-option 要求を送らないことを確認する。
 test('keeps the target welcome preference when switching away and back @smoke', async ({
   page,
 }, testInfo) => {
@@ -748,6 +810,9 @@ test('keeps the target welcome preference when switching away and back @smoke', 
   expect(daemon.configOptionRequests()).toEqual([]);
 });
 
+// 【補足】ウェルカムで Medium を選んで送信したが、作成されたセッションの実際の設定（configOptions）が空
+// ＝推論設定に対応していない場合、プロンプトを送らずに中止し、入力内容と選択を残す（再送できるように）。
+// デーモン側が対応状態になってから再送すると、設定 → prompt の順で正常に送られる。
 test('cancels the first prompt when live reasoning capability is missing @smoke', async ({
   page,
 }, testInfo) => {
@@ -805,6 +870,8 @@ test('cancels the first prompt when live reasoning capability is missing @smoke'
   await expect.poll(() => daemon.promptRequests().length).toBe(1);
 });
 
+// 【補足】古いデーモン（プロバイダー情報に configOptions が無い）では、ウェルカム画面で推論 UI を
+// 勝手にでっち上げない（表示しない）こと。存在しない設定を送ると古いデーモンでエラーになるため。
 test('does not invent welcome reasoning for an older daemon @smoke', async ({
   page,
 }, testInfo) => {
@@ -846,6 +913,9 @@ test('does not invent welcome reasoning for an older daemon @smoke', async ({
   ).toHaveLength(0);
 });
 
+// 【補足】送信でセッションが作られた後は、実際のセッション情報（GET /session/<id>/context）を正とする。
+// contextDelayMs で応答を 2 秒遅らせ、その間もウェルカム時のプレビュー表示（Extra High）に戻らないこと、
+// 応答後も推論表示が出ないこと（セッションが推論非対応のため）を確認する。
 test('does not fall back to welcome preview when live context lacks reasoning @smoke', async ({
   page,
 }, testInfo) => {
@@ -921,6 +991,8 @@ test('does not fall back to welcome preview when live context lacks reasoning @s
   await expect(page.locator('[data-web-shell-model-reasoning]')).toHaveCount(0);
 });
 
+// 【補足】オン/オフだけのモデル（toggleOnly）では強さボタンや「Effort」「Default」表示を出さず、
+// トグルで value: 'none'（オフ）/ 'default'（オン）を送ることを確認する。
 test('toggles reasoning without effort tiers for qwen3.7-plus @smoke', async ({
   page,
 }, testInfo) => {
@@ -967,6 +1039,8 @@ test('toggles reasoning without effort tiers for qwen3.7-plus @smoke', async ({
   await expect(modelButton).toContainText('Thinking');
 });
 
+// 【補足】オン/オフだけのモデルをウェルカム画面で操作しても空のセッションを作らず（POST /session なし）、
+// 送信時にセッションを作ってから現在の値（default）を送ることを確認する。
 test('configures toggle-only reasoning on Welcome without creating an empty session @smoke', async ({
   page,
 }, testInfo) => {
@@ -1034,6 +1108,17 @@ test('configures toggle-only reasoning on Welcome without creating an empty sess
   await expect.poll(() => daemon.promptRequests().length).toBe(1);
 });
 
+// 【補足】`/extensions` の管理画面から拡張機能（Extension）のアーカイブ（.zip / .tar.gz）をアップロードするテスト。
+// アップロード API（install-archive）と操作状態 API（operations/op-upload）はこのテスト内の page.route() で横取りする。
+// 検証の流れ:
+// 1. キャンセルするとファイル選択がリセットされる（古い選択が残らない）。
+// 2. クライアント側の事前検証: 拡張子が違う（.gz）、ファイル名が 255 バイト超（漢字 84 文字 × 3 バイト + .zip）、
+//    バックスラッシュや制御文字を含む、空ファイル、10MB 超、はいずれもエラー表示で Install 無効。
+//    ちょうど 255 バイトの名前・ちょうど 10MB は許可（境界値の確認）。
+// 3. サーバーが 400 で拒否した場合はエラーを表示し、ダイアログと選択を残して再試行できる。
+// 4. 成功時は ?filename=...&consent=true 付きで、本文はファイルの生バイト（application/octet-stream）、
+//    x-qwen-client-id ヘッダー付きで送られる。成功後はダイアログを閉じて完了メッセージを出し、
+//    次に開いたときは初期状態（Source タブ・選択なし）に戻る。
 test('uploads an Extension archive from the manager @smoke', async ({
   page,
 }, testInfo) => {
@@ -1222,6 +1307,8 @@ test('uploads an Extension archive from the manager @smoke', async ({
   await expect(page.getByRole('button', { name: 'Install' })).toBeDisabled();
 });
 
+// 【補足】長いテキスト（1000 文字超）を貼り付けても「Pasted Content」のような折りたたみ表示にせず、
+// 普通に編集できるテキストとして入力欄に入り、編集後の内容がそのまま送信されることを確認する。
 test('pastes long plain text as editable composer content @smoke', async ({
   page,
 }, testInfo) => {
@@ -1248,6 +1335,10 @@ test('pastes long plain text as editable composer content @smoke', async ({
   );
 });
 
+// 【補足】セッション履歴の読み込み（/session/<id>/load）中でも入力欄に下書きでき、ただし送信はできない
+// （送信ボタン無効・Enter でも送られない）ことを確認する。読み込みが終わると下書きが残ったまま送信できる。
+// Promise.withResolvers() で「resolve を外から呼べる Promise」を作り、読み込み応答を任意のタイミングまで止めている。
+// route.fallback() は横取りをやめて次のハンドラ（モックデーモン）に処理を渡す。
 test('allows drafting while session history loads and sends after replay @smoke', async ({
   page,
 }, testInfo) => {
@@ -1289,6 +1380,8 @@ test('allows drafting while session history loads and sends after replay @smoke'
   expectPromptBodyToContainText(requestBodyRecord(request), draft);
 });
 
+// 【補足】リロードで最初の SSE 接続が切断（キャンセル）されても、後から張られた新しい接続が
+// モックデーモン側で誤って破棄されず、ストリーミング応答が届くことを確認する（モックの接続管理の回帰テスト）。
 test('keeps later SSE connections alive when an earlier one is cancelled @smoke', async ({
   page,
 }, testInfo) => {
@@ -1313,6 +1406,9 @@ test('keeps later SSE connections alive when an earlier one is cancelled @smoke'
   );
 });
 
+// 【補足】モックの SSE トランスポート（./utils/sseTransport.ts）自体のテスト。ストリームを正常終了（close）または
+// エラー（error）させると接続記録が消えることを確認する。記録が残ると、後続の waitForConnection が
+// 古い接続を拾って誤動作するため。アプリを使わず data: URL の空ページから直接 SSE を開いている。
 test('clears fake SSE connection records when streams close or error @smoke', async ({
   page,
 }, testInfo) => {
@@ -1344,6 +1440,9 @@ test('clears fake SSE connection records when streams close or error @smoke', as
     .toBe(0);
 });
 
+// 【補足】ツール実行の許可要求（permission_request）パネルで「allow_once」を選ぶと、
+// POST /session/<id>/permission/<requestId> に選択結果が送られることを確認する。
+// 選択肢が少ない場合は「Approval options」メニューボタンを出さない。
 test('submits permission decisions through the fake daemon @smoke', async ({
   page,
 }, testInfo) => {
@@ -1374,6 +1473,14 @@ test('submits permission decisions through the fake daemon @smoke', async ({
   });
 });
 
+// 【補足】許可パネルの「範囲付き許可（このユーザーで常に許可 / このプロジェクトで常に許可）」をメニューから選ぶテスト。
+// デスクトップ幅（1280px）とモバイル幅（375px）の 2 本を生成する。
+// - パネルのレイアウト: アイコン・説明・コマンドの左端が揃い、Reject / Allow / メニューボタンが横並びになる。
+// - preflight.css（CSS リセット）をあとから読み込んでも、ボタンの枠線・背景・余白が崩れないこと
+//   （他ページに埋め込まれた際の CSS カスケードを再現）。
+// - メニューは画面内に収まり、Escape で閉じてフォーカスがボタンに戻り、閉じただけでは送信されない。
+// - デスクトップはキーボード（End → Enter）、モバイルはクリックで「プロジェクトで常に許可」を選び、
+//   optionId: proceed_always_project が送られることを確認する。
 for (const width of [1280, 375]) {
   test(`submits permission scopes from the approval menu at ${width}px @smoke`, async ({
     page,
@@ -1442,6 +1549,7 @@ for (const width of [1280, 375]) {
     const trigger = panel.getByRole('button', { name: 'Approval options' });
     await expect(panel.locator('[data-option-id]')).toHaveCount(2);
     // Reproduce the embedded cascade with preflight after the component CSS.
+    // コンポーネントの CSS より後に preflight を読み込み、埋め込み時の CSS カスケードを再現する。
     await page.addStyleTag({
       path: fileURLToPath(new URL('../styles/preflight.css', import.meta.url)),
     });
@@ -1500,6 +1608,10 @@ for (const width of [1280, 375]) {
   });
 }
 
+// 【補足】静的フィクスチャ（e2e/fixtures/inline-approval.html）を使ったテスト。メニューを開いた状態で
+// 許可要求が別のものに差し替わると、メニューを閉じて選択状態をリセットし、フォーカスを Reject に戻すこと。
+// 古い要求向けのメニュー操作が新しい要求に誤って適用されるのを防ぐため。
+// 最後に、メニュー非表示時の Escape は新しい要求（second）の拒否として扱われることを確認する。
 test('resets inline permission scopes when the request changes @smoke', async ({
   page,
 }) => {
@@ -1528,6 +1640,9 @@ test('resets inline permission scopes when the request changes @smoke', async ({
   await expect(decision).toHaveText('second/reject');
 });
 
+// 【補足】シェルコマンドの許可パネルで、「Explain」（コマンドの説明を AI に生成させる。session_generation 機能が必要）
+// ボタンと選択肢グループが、広い画面では縦方向の中心が揃い（差 2px 以内）、
+// 狭い画面（600px）では選択肢が Explain の下に折り返されることを確認する。
 test('aligns shell explanation and permission actions @smoke', async ({
   page,
 }, testInfo) => {
@@ -1579,6 +1694,12 @@ test('aligns shell explanation and permission actions @smoke', async ({
     .toBeGreaterThan(0);
 });
 
+// 【補足】入力欄から呼び出すローカルコマンドのダイアログ群をまとめて確認する:
+// 1. `/` でスラッシュメニューが開く。IME 変換中（isComposing: true）の Escape はアプリ側で横取り
+//    （preventDefault）せず、メニューも閉じない。日本語入力の変換取り消しを妨げないため。
+// 2. `/resume` で過去セッション選択ダイアログ → 選ぶとそのセッションへ切り替わる。
+// 3. `/model` でモデルを選ぶと POST /session/<id>/model が送られ、リロード後も選択状態が反映される。
+// 4. `/theme` でテーマ（light）を選ぶとダイアログが閉じる。
 test('opens slash menu, resume dialog, model dialog, and theme dialog @smoke', async ({
   page,
 }, testInfo) => {
@@ -1646,6 +1767,12 @@ test('opens slash menu, resume dialog, model dialog, and theme dialog @smoke', a
   await expect(page.locator('[data-web-shell-theme-dialog]')).toHaveCount(0);
 });
 
+// 【補足】スケジュールタスク（定期実行タスク）の作成フォームで、プロンプト欄に拡張機能などへの参照タグを挿入するテスト。
+// - 参照ボタン（Extensions / Skills / MCP）はプロンプト欄と同じ背景色だが文字色・枠線色は控えめで、
+//   ホバーすると本文と同じ色になる。
+// - 拡張機能 20 件の参照ピッカーはスクロール可能で、マウスホイールでスクロールできる。
+// - 選んだ項目は `@ext:extension-20` としてシリアライズされるタグになる。
+// - 欄内の空白部分へのホバー/クリックでタグの削除ボタンが反応しない（誤削除の防止）。削除ボタンを押すと消える。
 test('selects and scrolls scheduled-task prompt references @smoke', async ({
   page,
 }, testInfo) => {
@@ -1757,6 +1884,8 @@ test('selects and scrolls scheduled-task prompt references @smoke', async ({
   await expect(tag).toHaveCount(0);
 });
 
+// 【補足】音声入力（voice dictation）ボタンは、デーモンが voice_transcribe 機能を持っていても、
+// ワークスペースの音声設定が無効なら表示しない。設定を有効にしてリロードすると表示されることを確認する。
 test('gates voice dictation on the workspace voice setting @smoke', async ({
   page,
 }, testInfo) => {
@@ -1783,6 +1912,9 @@ test('gates voice dictation on the workspace voice setting @smoke', async ({
   await expect(voiceButton).toBeVisible();
 });
 
+// 【補足】複数ワークスペースがある場合、音声設定は「現在のセッションが属するワークスペース（secondary）」の
+// ワークスペース修飾 API（GET /workspaces/secondary/voice）から読み、プライマリ用の旧 API
+// （/workspace/voice）は呼ばないことを確認する。別ワークスペースの設定を誤って使わないため。
 test('loads Voice status from the active secondary workspace @smoke', async ({
   page,
 }, testInfo) => {
@@ -1838,6 +1970,10 @@ test('loads Voice status from the active secondary workspace @smoke', async ({
   ).toBe(false);
 });
 
+// 【補足】空の新規チャット（ウェルカム画面）でのモバイル用レイアウトのテスト（ハーネス
+// e2e/composer-layout-harness.html を使用。判定は ./utils/emptyMobileComposer.ts のヘルパー）。
+// 幅 760px（ブレークポイント以下）では入力欄がチャットペインの下端に固定（absolute）され、
+// 761px ではウェルカムフッターが通常配置（relative）になり、760px に戻すと再び固定されることを確認する。
 test('anchors the empty mobile composer to the chat pane across the breakpoint @smoke', async ({
   page,
 }, testInfo) => {
@@ -1885,6 +2021,7 @@ test('anchors the empty mobile composer to the chat pane across the breakpoint @
   expectEmptyMobileComposerAnchored(narrowLayoutAfterResize);
 });
 
+// 【補足】ウェルカムフッターが無いバリエーションでも、入力欄がチャットペイン下端に固定されること。
 test('anchors the empty mobile composer without a welcome footer @smoke', async ({
   page,
 }, testInfo) => {
@@ -1905,6 +2042,8 @@ test('anchors the empty mobile composer without a welcome footer @smoke', async 
   });
 });
 
+// 【補足】ホスト独自フッター（customFooter）付きのバリエーションで、下部のステータス項目が
+// チャットペインの範囲内に見えていることを確認する。
 test('keeps the bottom status panel visible in the custom footer mobile welcome variant @smoke', async ({
   page,
 }, testInfo) => {
@@ -1936,11 +2075,14 @@ test('keeps the bottom status panel visible in the custom footer mobile welcome 
   // This variant renders the composer footer `display: contents`, so the
   // anchored-layout helper has no footer box to measure and must reject
   // instead of reporting a misleading zero rect.
+  // このバリエーションは入力欄のフッターを `display: contents` で描くため、固定レイアウト判定ヘルパーには
+  // 測るべきフッターの箱が無い。誤解を招くゼロサイズの矩形を返すのではなく、例外で拒否しなければならない。
   await expect(emptyMobileComposerLayout(page)).rejects.toThrow(
     /custom footer welcome variant/,
   );
 });
 
+// 【補足】独自フッターあり・ウェルカムフッターなしの組み合わせでも、入力欄が正しく固定されること。
 test('anchors the empty mobile composer with a custom footer but no welcome footer @smoke', async ({
   page,
 }, testInfo) => {
@@ -1965,6 +2107,9 @@ test('anchors the empty mobile composer with a custom footer but no welcome foot
   });
 });
 
+// 【補足】高さ 300px の低いウィンドウでも、Ctrl+R の入力履歴検索パネルが画面内で操作できる（中心点が
+// 他の要素に覆われていない）ことを確認する。履歴は localStorage の 'qwen-web-shell-history' に事前投入する。
+// Escape で閉じると、検索前の下書き（working draft）が残り、エディタにフォーカスが戻り、何も送信されない。
 test('keeps desktop history search reachable in a short window @smoke', async ({
   page,
 }, testInfo) => {
@@ -2011,6 +2156,10 @@ test('keeps desktop history search reachable in a short window @smoke', async ({
   expect(daemon.promptRequests()).toHaveLength(0);
 });
 
+// 【補足】承認モード（permission mode）ピッカーの見た目のテスト。幅 400px、4 項目のラベル・説明は 13px。
+// 「Full Access (yolo)」（全ツールを確認なしで実行するモード）は、アイコン・ラベル・説明が危険色
+// （CSS 変数 --destructive）で表示され、選択後はモードボタン自体も危険色になる。
+// 危険色の実際の値は、一時的な span に var(--destructive) を当てて計算済みの色を取り出して比較する。
 test('keeps the permission picker compact and marks full access as dangerous @smoke', async ({
   page,
 }, testInfo) => {
@@ -2064,6 +2213,12 @@ test('keeps the permission picker compact and marks full access as dangerous @sm
 });
 
 for (const viewportHeight of COMPOSER_VIEWPORT_HEIGHTS) {
+  // 【補足】入力欄の自動伸長テスト（ビューポート高さ 1000/800/600px の 3 本）。
+  // 1. 初期の高さは 116px。10 行入れると伸び、80 行入れると上限（min(350px, 画面高さの 40%)）で止まり、
+  //    内部のエディタだけがスクロールする（expectCappedComposerLayout で確認）。
+  // 2. 上限に達した状態でも、履歴検索パネルやモードのドロップダウンは入力欄の上に重ならず配置される。
+  // 3. モデルのポップオーバーには検索欄があり、モードのドロップダウンには無い。
+  // 4. 短い文に戻すと初期の高さに戻る。
   test(`grows long text to the responsive composer cap at ${viewportHeight}px @smoke`, async ({
     page,
   }, testInfo) => {
@@ -2114,6 +2269,8 @@ for (const viewportHeight of COMPOSER_VIEWPORT_HEIGHTS) {
       .toBeLessThanOrEqual(-7);
     // The search input takes focus asynchronously after Ctrl+R; Escape only
     // dismisses the panel when it lands on that input, so pin focus first.
+    // 検索欄は Ctrl+R の後に非同期でフォーカスを得る。Escape はフォーカスがその欄にあるときだけ
+    // パネルを閉じるので、先にフォーカスを確認しておく。
     await expect(historySearch).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(historySearch).toHaveCount(0);
@@ -2151,6 +2308,11 @@ for (const viewportHeight of COMPOSER_VIEWPORT_HEIGHTS) {
 }
 
 for (const viewportHeight of COMPOSER_VIEWPORT_HEIGHTS) {
+  // 【補足】添付（タグ 18 個 + 画像 8 枚）と長文を同時に入れた場合のレイアウト上限のテスト。
+  // ハーネス（e2e/composer-layout-harness.html）が最初から 18 個の添付タグを入れた状態で開く。
+  // - 入力欄全体は上限の高さに収まり、添付エリアは高さ 136px 以下でスクロール可能になる。
+  // - 600px の低い画面では、タグのツールチップがポータルルート内に描かれ、画面端から 8px 以内に収まる。
+  // - 添付エリアを最下部までスクロールすると最後のタグが見える。
   test(`bounds attachments and long text at ${viewportHeight}px @smoke`, async ({
     page,
   }, testInfo) => {
@@ -2241,6 +2403,8 @@ for (const viewportHeight of COMPOSER_VIEWPORT_HEIGHTS) {
   });
 }
 
+// 【補足】画像を 1 枚貼り付けると入力欄が高くなるが、テキスト入力部分は最低 44px を保つ（潰れない）。
+// 画像を削除すると元の高さに戻る。
 test('lets a pasted image grow the composer without collapsing the text viewport @smoke', async ({
   page,
 }, testInfo) => {
@@ -2271,6 +2435,10 @@ test('lets a pasted image grow the composer without collapsing the text viewport
   await expect.poll(() => composerHeight(page)).toBe(initialHeight);
 });
 
+// 【補足】ドラッグ＆ドロップで PNG と BMP を落とすテスト。
+// - dragenter でドロップ受付中の表示（data-image-drag-active）が付き、drop 後に外れる。
+// - テキストなし・画像だけでも送信でき、prompt は [空テキスト, PNG, BMP] の順のブロック配列になる
+//   （ドロップした順序が保たれる）。画像は base64 で送られ、会話表示にも 2 枚描画される。
 test('drops ordered PNG and BMP images and submits them without text @smoke', async ({
   page,
 }, testInfo) => {
@@ -2321,6 +2489,8 @@ test('drops ordered PNG and BMP images and submits them without text @smoke', as
   await expectImagesDecoded(transcriptImages);
 });
 
+// 【補足】以下はこのファイル内で使うヘルパー群。
+// installScenario: Playwright プロジェクトの baseURL を渡してモックデーモンを仕込む。
 async function installScenario(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -2331,6 +2501,7 @@ async function installScenario(
   });
 }
 
+// 【補足】セッション画面を開き、起動ゲートが外れるのを待ってから replay を完了させる。
 async function gotoSession(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -2348,6 +2519,7 @@ async function gotoSession(
   );
 }
 
+// 【補足】入力欄レイアウト検証用ハーネスページ（添付タグ入り）をセッション ID 付きで開く。
 async function gotoComposerLayoutHarness(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -2362,6 +2534,8 @@ async function gotoComposerLayoutHarness(
   await completeReplay(page, daemon, scenario.sessionId);
 }
 
+// 【補足】SSE 接続を待って replay_complete を送り、「Loading...」表示が消える（操作可能になる）まで待つ。
+// sessionId 省略時は最初に見つかった接続を使う。
 async function completeReplay(
   page: Page,
   daemon: MockDaemonController,
@@ -2378,6 +2552,8 @@ async function completeReplay(
   await expect(page.getByText('Loading...')).toHaveCount(0);
 }
 
+// 【補足】入力欄を全選択（macOS は Meta+A、他は Control+A）してから 1 文字ずつタイプする（キー入力の経路を通す）。
+// replaceComposerText は insertText で一括挿入する版（高速。長文用）。
 async function fillComposer(page: Page, text: string): Promise<void> {
   const editor = page.locator('[data-web-shell-composer-editor] .cm-content');
   await editor.click();
@@ -2396,6 +2572,7 @@ async function replaceComposerText(page: Page, text: string): Promise<void> {
   await page.keyboard.insertText(text);
 }
 
+// 【補足】クリップボード権限を付与し、navigator.clipboard に書き込んでから Ctrl/Meta+V で本物の貼り付けを行う。
 async function pasteComposerText(page: Page, text: string): Promise<void> {
   const origin = new URL(page.url()).origin;
   await page
@@ -2410,6 +2587,8 @@ async function pasteComposerText(page: Page, text: string): Promise<void> {
   );
 }
 
+// 【補足】1x1 の PNG を count 枚入れた DataTransfer を作り、paste イベントをエディタに直接発火して画像貼り付けを再現する。
+// （Playwright から OS のクリップボードに画像を置くのは難しいため、イベントを合成している。）
 async function pasteComposerImages(page: Page, count: number): Promise<void> {
   const editor = page.locator('[data-web-shell-composer-editor] .cm-content');
   await editor.evaluate((element, imageCount) => {
@@ -2433,6 +2612,7 @@ async function pasteComposerImages(page: Page, count: number): Promise<void> {
   }, count);
 }
 
+// 【補足】ファイルを持ってドラッグ中であることを示す dragenter イベントを合成する。
 async function dragComposerFileOver(surface: Locator): Promise<void> {
   await surface.evaluate((element) => {
     const transfer = new DataTransfer();
@@ -2449,6 +2629,8 @@ async function dragComposerFileOver(surface: Locator): Promise<void> {
   });
 }
 
+// 【補足】PNG と、手作りの 1x1 BMP（BITMAPINFOHEADER 形式。ヘッダー 54 バイト + 画素 4 バイト = 58 バイト）を
+// この順で DataTransfer に入れ、dragover → drop を合成する。DataView でリトルエンディアンの各フィールドを書いている。
 async function dropComposerImages(surface: Locator): Promise<void> {
   await surface.evaluate((element) => {
     const pngBase64 =
@@ -2491,6 +2673,7 @@ async function dropComposerImages(surface: Locator): Promise<void> {
   });
 }
 
+// 【補足】すべての img が読み込み完了し、幅・高さが 0 でない（＝実際に画像としてデコードできた）ことを確認する。
 async function expectImagesDecoded(images: Locator): Promise<void> {
   await expect
     .poll(() =>
@@ -2507,6 +2690,12 @@ async function expectImagesDecoded(images: Locator): Promise<void> {
     .toBe(true);
 }
 
+// 【補足】入力欄が上限の高さで止まっていることの詳細な確認:
+// 1. 高さが min(350px, ビューポート高さ × 0.4) ±1px。
+// 2. テキスト部分は最低 44px、ツールバーは入力欄の内側に収まる。
+// 3. 外側の要素は overflow-y: clip ではみ出さず、CodeMirror のスクローラー（.cm-scroller）だけが
+//    スクロールし（auto）、カーソル追従のため最下部付近までスクロール済み（scrollTop > 0）。
+// 4. エディタのフォーカスは保たれている。
 async function expectCappedComposerLayout(
   page: Page,
   viewportHeight: number,
@@ -2602,6 +2791,8 @@ async function submitLocalCommand(page: Page, text: string): Promise<void> {
   await page.locator('[data-web-shell-composer-submit]').click();
 }
 
+// 【補足】アプリを介さず fetch で SSE エンドポイントを直接開く（モック SSE トランスポートの単体確認用）。
+// Response を window に保持しておくのは、ガベージコレクションで接続が閉じられないようにするため【推測】。
 async function openRawSseConnection(
   page: Page,
   baseURL: string,
@@ -2630,6 +2821,7 @@ function firstRequest(
   return request;
 }
 
+// 【補足】要求本文がオブジェクトであることを expect で確認したうえで、Record 型として返す。
 function requestBodyRecord(
   request: DaemonRequestRecord,
 ): Record<string, unknown> {
@@ -2639,6 +2831,8 @@ function requestBodyRecord(
   return request.body as Record<string, unknown>;
 }
 
+// 【補足】prompt はコンテンツブロックの配列（{type:'text', text} や {type:'image', ...}）。
+// その中に指定テキストと完全一致するテキストブロックがあることを確認する。
 function expectPromptBodyToContainText(
   body: Record<string, unknown>,
   text: string,
@@ -2654,6 +2848,7 @@ function expectPromptBodyToContainText(
   ).toBe(true);
 }
 
+// 【補足】`value is Record<...>` は型ガード（type guard）: true を返したとき、呼び出し側で value の型が絞り込まれる。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }

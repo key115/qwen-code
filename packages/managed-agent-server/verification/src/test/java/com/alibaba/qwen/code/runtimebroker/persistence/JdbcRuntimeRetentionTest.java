@@ -54,12 +54,28 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: JdbcRuntimeRetention（persistence/src/main/java/.../persistence/JdbcRuntimeRetention.java）の単体テスト。
+// JdbcRuntimeRetention は、Runtime Broker が DB に残した古い履歴（終了済みの binding と、その子である
+// runtime session・tool execution の行）を保持期間（retention、ここでは MAX_AGE = 30 日）経過後に削除する掃除役（sweeper）。
+// sweep(最大経過時間, 1 回の予算, カーソル) を繰り返し呼び、カーソル（Cursor）で走査位置を引き継ぎながら少しずつ削除する。
+// 主な検証観点:
+//   - 「古い」の判定は DB 時計基準で、境界ちょうどの行は残す（厳密に古い行だけ削除）
+//   - 稼働中・未完了・証跡不足・外部から参照されている行は消さない（保護）
+//   - 子（execution → session）を先に消してから親（binding）を消す。世代番号や配置の証跡は残す
+//   - 途中で失敗したら同一トランザクション内の削除をロールバックする。並行実行しても各行は 1 回だけ消える
+// fixture.complete() の戻り値は [削除した execution 数, 削除した session 数, 削除した binding 数] のリスト。
+// DB は H2（MySQL 互換モード）。verifyOnDatabase() は JdbcRuntimeRetentionMySqlIT から本物の MySQL でも呼ばれる。
 class JdbcRuntimeRetentionTest {
+    // 【補足】OLD は確実に保持期間を過ぎた時刻、FUTURE は確実に新しい（削除対象外の）時刻。
+    // NO_REFERENCES は「どの binding / execution も外部から参照されていない」とみなす参照ガード。
     private static final Instant OLD = Instant.parse("2000-01-01T00:00:00Z");
     private static final Instant FUTURE = Instant.parse("2100-01-01T00:00:00Z");
     private static final Duration MAX_AGE = Duration.ofDays(30);
     private static final JdbcRuntimeRetention.ReferenceGuard NO_REFERENCES = guard(Set.of(), Set.of());
 
+    // 【補足】DB 時計を 2001-06-01 に固定し（clockSource）、cutoff = DB 時刻 - 30 日 ちょうどの行は残り、
+    // 1 ミリ秒でも古い行だけが削除されることを binding / execution / session それぞれで確認する。
+    // アプリ側の時計ではなく DB 時計を使うのは、複数ブローカー間で判定基準をそろえるため。
     @Test
     void ageBoundaryUsesTheDatabaseClockAndRequiresStrictlyOlderRows() throws Exception {
         Instant databaseNow = Instant.parse("2001-06-01T00:00:00Z");
@@ -90,6 +106,7 @@ class JdbcRuntimeRetentionTest {
         assertNull(fixture.sessions.findById(sessionOlder.getRequest().getScope(), "older-session"));
     }
 
+    // 【補足】引数検証: 経過時間が 0 以下、1 回の予算（budget）が 1〜1000 の範囲外なら IllegalArgumentException。
     @Test
     void rejectsNonpositiveAgeAndOutOfRangeBudgets() {
         JdbcRuntimeRetention retention = new Fixture().retention(NO_REFERENCES);
@@ -101,11 +118,15 @@ class JdbcRuntimeRetentionTest {
         }
     }
 
+    // 【補足】保持期間が非常に長く（100 年）、cutoff が 1970 年（epoch）より前になる場合は何も削除しないことを確認する。
     @Test
     void retentionCutoffBeforeEpochKeepsRecordsAcrossEveryCursorPhase() throws Exception {
         verifyPreEpochCutoff(new Fixture(clockSource(Fixture.h2(), Instant.parse("2001-06-01T00:00:00Z"))));
     }
 
+    // 【補足】カーソル無し（初回）と、各フェーズ（Phase）の途中から再開するカーソルのすべてで、
+    // 走査件数 0・削除 0・カーソル null（終了）となり、データが残ることを確認する。
+    // epoch 前の時刻は setInstant() が拒否するため、SQL を投げずに早期終了する必要がある。
     private static void verifyPreEpochCutoff(Fixture fixture) throws Exception {
         RuntimeBindingRecord binding = fixture.binding("large-age", "legacy", false, "RELEASED");
         fixture.session(binding, "session", "RELEASED", OLD);
@@ -127,6 +148,9 @@ class JdbcRuntimeRetentionTest {
         assertNotNull(fixture.executions.findByExecutionCallId("settled"));
     }
 
+    // 【補足】予算 1（1 回に 1 行）でも、子（execution 2 件 → session 1 件）を消してから binding を消すことを確認する。
+    // 一方で ma_runtime_slot（世代番号を持つ枠）や ma_tenant_guard、無関係なテナントの ma_session_head / ma_storage は残す。
+    // 最後に同じ要求で findOrCreate すると世代番号が +1 されることで、世代の記録が失われていない（古い runtime と取り違えない）ことを示す。
     @Test
     void deletesChildrenBeforeBindingAndPreservesGenerationAndPlacementEvidence() throws Exception {
         Fixture fixture = new Fixture();
@@ -159,11 +183,17 @@ class JdbcRuntimeRetentionTest {
         assertEquals(binding.getGeneration() + 1, next.getGeneration());
     }
 
+    // 【補足】履歴が掃除された後に問い合わせても、404（not found）を返すだけで、runtime を新たに起動したり
+    // ツールを再実行（redispatch）したりしないことを確認する。
     @Test
     void expiredBrokerHistoryReturnsNotFoundWithoutProvisioningOrRedispatch() throws Exception {
         verifyMissingHistory(new Fixture());
     }
 
+    // 【補足】provisioner と transport は呼ばれたら即失敗するモック。RuntimeTransport は java.lang.reflect.Proxy で
+    // インターフェースの全メソッドを横取りする動的プロキシとして作っている（Mockito を使わない簡易モック）。
+    // 手順: 掃除前は実行結果を取得・セッション解放できる → complete() で掃除 → 同じ問い合わせが
+    // runtime_execution_not_found / runtime_session_not_found（404、リトライ不可）になる → provision・transport 呼び出しは 0 回。
     private static void verifyMissingHistory(Fixture fixture) throws Exception {
         RuntimeBindingRecord binding = fixture.binding("expired-history", "legacy", false, "RELEASED");
         fixture.session(binding, "expired-session", "RELEASED", OLD);
@@ -205,6 +235,8 @@ class JdbcRuntimeRetentionTest {
         }
     }
 
+    // 【補足】非同期の結果（CompletionStage）を join() で待ち、原因が 404・指定コード・リトライ不可の
+    // RuntimeBrokerException であることを確認する。join() は失敗を CompletionException で包んで投げる。
     private static void assertNotFound(CompletionStage<?> lookup, String code) {
         CompletionException failure = assertThrows(CompletionException.class, () -> lookup.toCompletableFuture().join());
         RuntimeBrokerException missing = assertInstanceOf(RuntimeBrokerException.class, failure.getCause());
@@ -213,6 +245,8 @@ class JdbcRuntimeRetentionTest {
         assertFalse(missing.isRetryable());
     }
 
+    // 【補足】削除してはいけないケース: 稼働中の状態（PROVISIONING / READY / DRAINING / LOST / 復旧待ちなど）の binding、
+    // 最終アクティブ時刻が新しい binding、新しい子（session / execution）を持つ binding。いずれも 1 件も消えない。
     @Test
     void retainsActiveStatesAndRecentBindingSessionOrCompletionTimes() throws Exception {
         Fixture fixture = new Fixture();
@@ -239,6 +273,10 @@ class JdbcRuntimeRetentionTest {
         assertEquals(2, fixture.count("ma_runtime_session"));
     }
 
+    // 【補足】FAILED の binding を消せるのは、provisioner 種別が legacy / static で、かつ起動情報（seed）の 3 列
+    // （provision_request_id / provision_seed_ciphertext / credential_key_id）がすべて空の場合だけ。
+    // local-process（durable / managed）や、seed 列が 1 つでも残っているものは、実体のプロセスが残っている可能性があるので保持する。
+    // 結果: legacy と static の 2 件だけ削除され、5 件が残る。
     @Test
     void failedBindingsRequireLegacyOrStaticAndAllThreeSeedColumnsAbsent() throws Exception {
         Fixture fixture = new Fixture();
@@ -256,6 +294,7 @@ class JdbcRuntimeRetentionTest {
         assertEquals(5, fixture.count("ma_runtime_binding"));
     }
 
+    // 【補足】壊れた証跡 JSON（"{"）を持つ行は削除せずにスキップし、掃除全体は止めずに次の健全な行へ進むことを確認する。
     @Test
     void corruptHistoricalEvidenceSkipsTheRowAndContinues() throws Exception {
         Fixture fixture = new Fixture();
@@ -268,6 +307,9 @@ class JdbcRuntimeRetentionTest {
         assertEquals(1, fixture.count("ma_runtime_binding"));
     }
 
+    // 【補足】操作権（operation）やディスパッチ権（dispatch）の主張（claim）について:
+    // リース期限が過去（期限切れ）なら削除してよいが、所有者だけ書かれてリース期限が無い不完全な主張は、
+    // 処理中かもしれないので証跡として残す。結果: expired 系の 1 binding（と子）だけ削除される。
     @Test
     void expiredClaimsAllowRetirementButIncompleteClaimsRetainEvidence() throws Exception {
         Fixture fixture = new Fixture();
@@ -292,6 +334,10 @@ class JdbcRuntimeRetentionTest {
         assertEquals(1, fixture.count("ma_tool_execution"));
     }
 
+    // 【補足】managed（ストレージ付き local-process）の binding を削除するには、以下のどちらかの証明が必要:
+    //   - 一致する drain 受領証（drain_receipt_json）がある
+    //   - 喪失証跡（JOURNAL_LOST）に加えて、書き込み停止の証跡（WRITERS_STOPPED）もある
+    // 証明なし（unproven）や喪失証跡だけ（loss-only）の binding は残す。まだ書き込んでいるプロセスがあるかもしれないため。
     @Test
     void managedRetirementRequiresMatchingDrainOrLossAndStoppedWriterProof() throws Exception {
         Fixture fixture = new Fixture();
@@ -322,6 +368,9 @@ class JdbcRuntimeRetentionTest {
         assertNotNull(fixture.bindings.findById("loss-only"));
     }
 
+    // 【補足】有効なリース付きの claim がある binding や、終了していない子（ACQUIRING 等の session、
+    // PREPARED / DISPATCHING / EXECUTING 等の execution）を 1 つでも持つ binding は、その家族（子・兄弟の行）ごと保護される。
+    // 兄弟の SETTLED 済み execution も消えないことを確認する。
     @Test
     void activeClaimsAndAnyNonterminalChildProtectTheirFamily() throws Exception {
         Fixture fixture = new Fixture();
@@ -352,6 +401,8 @@ class JdbcRuntimeRetentionTest {
         assertEquals(14, fixture.count("ma_tool_execution"));
     }
 
+    // 【補足】運用者による復旧操作（WORKSPACE_OPERATOR_RECOVERY）の記録（ma_operation）が指す binding と、
+    // 参照ガードが「参照あり」と答える binding（holder）は、子も含めて削除しないことを確認する。
     @Test
     void completedOperatorRecoveryAndEmbeddingBindingReferencesKeepAllChildren() throws Exception {
         Fixture fixture = new Fixture();
@@ -375,11 +426,14 @@ class JdbcRuntimeRetentionTest {
         assertEquals(2, fixture.count("ma_tool_execution"));
     }
 
+    // 【補足】保護された execution が先頭に 100 件並んでいても、カーソルが先へ進み 101 件目を削除できることを確認する
+    // （保護行で走査が止まって永遠に進まない、という不具合の防止）。
     @Test
     void protectedFirstHundredExecutionsAdvanceToUnprotectedSibling() throws Exception {
         verifyProtectedProgress(new Fixture());
     }
 
+    // 【補足】binding 版の同じ確認。保護された 100 件の後ろにある binding-100 が削除される。
     @Test
     void protectedFirstHundredBindingsAdvanceToNextEligibleBinding() throws Exception {
         Fixture fixture = new Fixture();
@@ -396,11 +450,16 @@ class JdbcRuntimeRetentionTest {
         assertEquals(100, fixture.count("ma_runtime_binding"));
     }
 
+    // 【補足】last_active_at が 1 秒未満の差しかない binding が並ぶ場合でも、予算 1 でカーソルが正しく前進することを確認する。
     @Test
     void protectedSubsecondBindingsAdvanceAcrossSingleRowBatches() throws Exception {
         verifySubsecondBindingProgress(new Fixture());
     }
 
+    // 【補足】946684800250 は 2000-01-01T00:00:00.250Z の epoch ミリ秒。3 件中 2 件は同一時刻、最後だけ 0.5 秒後。
+    // 先頭は保護、残りは削除可能。1 回の sweep ごとに 1 件走査し、カーソルの bindingId が順に進むこと、
+    // 1 回目はスキップ（skipped=1）、2・3 回目は削除になることを確認する。
+    // カーソルが (時刻, bindingId) の組で位置を表すため、同一時刻でも ID 順で取りこぼしなく進める。
     private static void verifySubsecondBindingProgress(Fixture fixture) throws Exception {
         List<String> ids = List.of("subsecond-01", "subsecond-02", "subsecond-03");
         for (String id : ids) {
@@ -433,6 +492,8 @@ class JdbcRuntimeRetentionTest {
         assertEquals(List.of(0, 0, 1), fixture.complete(1, NO_REFERENCES));
     }
 
+    // 【補足】ID を文字列順に並べ、先頭 100 件を保護、最後の 1 件だけ削除される。session と binding は
+    // 保護された execution が残っているので削除されない（結果 [1, 0, 0]）。
     private static void verifyProtectedProgress(Fixture fixture) throws Exception {
         RuntimeBindingRecord binding = fixture.binding("large", "legacy", false, "RELEASED");
         fixture.session(binding, "session", "RELEASED", OLD);
@@ -455,16 +516,23 @@ class JdbcRuntimeRetentionTest {
         assertNotNull(fixture.bindings.findById(binding.getBindingId()));
     }
 
+    // 【補足】参照チェックが SQLException で失敗した場合のロールバック検証。
     @Test
     void failuresRollBackAlreadyDeletedSiblingsAndReferenceChecksShareTheTransaction() throws Exception {
         verifyRollback(new Fixture(), false);
     }
 
+    // 【補足】Error 系（AssertionError など致命的な失敗）でもロールバックされることの検証。
     @Test
     void fatalReferenceErrorsAlsoRollBackTheCurrentBindingTransaction() throws Exception {
         verifyRollback(new Fixture(), true);
     }
 
+    // 【補足】2 件目の execution の参照チェックで失敗を注入するガードを使う。
+    //   - 参照チェックは削除と同じトランザクション（autoCommit=false の同一 Connection）で呼ばれることを assert で確認
+    //   - 1 件目の execution は既に削除処理済みでも、失敗時はロールバックされ、全行が残る
+    //   - SQLException は IllegalStateException に包まれて、Error はそのまま呼び出し元へ伝わる
+    // 最後に通常のガードで掃除し直すと、全件（2, 1, 1）削除できる。
     private static void verifyRollback(Fixture fixture, boolean fatal) throws Exception {
         RuntimeBindingRecord binding = fixture.binding("rollback", "legacy", false, "RELEASED");
         fixture.session(binding, "session", "RELEASED", OLD);
@@ -503,11 +571,13 @@ class JdbcRuntimeRetentionTest {
         assertEquals(List.of(2, 1, 1), fixture.complete(100, NO_REFERENCES));
     }
 
+    // 【補足】2 つの掃除役を同時に走らせても、各行がちょうど 1 回だけ削除される（合計が [1, 1, 1]）ことを確認する。
     @Test
     void concurrentSweepersDeleteEachRecordOnce() throws Exception {
         verifyConcurrentSweepers(new Fixture());
     }
 
+    // 【補足】CountDownLatch(1) をスタートの合図にして、2 スレッドの開始タイミングをそろえる。
     private static void verifyConcurrentSweepers(Fixture fixture) throws Exception {
         RuntimeBindingRecord binding = fixture.binding("concurrent", "legacy", false, "RELEASED");
         fixture.session(binding, "session", "RELEASED", OLD);
@@ -531,6 +601,9 @@ class JdbcRuntimeRetentionTest {
         assertEquals(0, fixture.count("ma_runtime_binding"));
     }
 
+    // 【補足】与えられた DB（主に MySQL）で、上記の主要シナリオを 1 つの DB 上で順番に実行する入口。
+    // JdbcRuntimeRetentionMySqlIT から呼ばれる。シナリオ間でデータが残るため、途中で complete() を呼んで
+    // 前のシナリオの残りを片付けながら進めている。
     static void verifyOnDatabase(DataSource source) throws Exception {
         Fixture epoch = new Fixture(clockSource(source, Instant.parse("2001-06-01T00:00:00Z")));
         verifyPreEpochCutoff(epoch);
@@ -549,6 +622,8 @@ class JdbcRuntimeRetentionTest {
         assertEquals(previous.getGeneration() + 1, fixture.bindings.findOrCreate(previous.getRequest()).getGeneration());
     }
 
+    // 【補足】指定した ID の集合に含まれる binding / execution を「外部から参照されている」とみなす参照ガードを作る。
+    // 本番ではチェックポイント等から参照されている行を消さないための仕組み。
     private static JdbcRuntimeRetention.ReferenceGuard guard(Set<String> bindings, Set<String> executions) {
         return new JdbcRuntimeRetention.ReferenceGuard() {
             @Override
@@ -563,6 +638,11 @@ class JdbcRuntimeRetentionTest {
         };
     }
 
+    // 【補足】DB 時計を固定するための DataSource プロキシ。
+    // getConnection() で返る Connection もプロキシで包み、prepareStatement の SQL が
+    // "SELECT UNIX_TIMESTAMP()," で始まる（= JdbcRepositorySupport.databaseNowPrecise() の時刻取得）ときだけ、
+    // 固定値を返す "SELECT <epoch秒>, <マイクロ秒>" に書き換える。それ以外の呼び出しは本物にそのまま委譲する。
+    // InvocationTargetException を剥がして元の例外を投げ直すのは、呼び出し側に本来の SQLException 等を見せるため。
     private static DataSource clockSource(DataSource source, Instant clock) {
         return (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(), new Class<?>[] {DataSource.class},
                 (proxy, method, arguments) -> {
@@ -590,6 +670,8 @@ class JdbcRuntimeRetentionTest {
                 });
     }
 
+    // 【補足】テスト用のデータ準備ヘルパー。リポジトリ経由で行を作り、その後 SQL で状態や時刻を直接書き換えて
+    // 「古い」「失敗した」などの状況を作る。
     private static final class Fixture {
         private final DataSource source;
         private final JdbcRuntimeBindingRepository bindings;
@@ -617,6 +699,9 @@ class JdbcRuntimeRetentionTest {
             return dataSource;
         }
 
+        // 【補足】指定 ID・provisioner 種別・状態の binding を作る。managed=true ならストレージ名を付ける。
+        // nextId は binding ID 生成器（コンストラクタで渡した () -> nextId）の戻り値で、ID を固定するために使う。
+        // 作成後に last_active_at を OLD にし、slot の active_binding_id を外して「終了済みの古い binding」にする。
         RuntimeBindingRecord binding(String id, String kind, boolean managed, String state) throws SQLException {
             RuntimeScope scope = new RuntimeScope("tenant-" + id, "workspace", "1", "/workspace",
                     "sha256:" + "a".repeat(64), "session");
@@ -639,6 +724,8 @@ class JdbcRuntimeRetentionTest {
             sessions.compareAndSet(created, created.withState(RuntimeSessionRecord.State.valueOf(state), activeAt));
         }
 
+        // 【補足】PREPARED で作った execution を、SQL で指定状態に書き換える。SETTLED なら結果と完了時刻、
+        // ABANDONED なら放棄時刻と喪失証跡 ID を設定し、状態に見合った一貫した行にする。
         void execution(RuntimeBindingRecord binding, String session, String id, String state, Instant completedAt)
                 throws SQLException {
             executions.findOrCreate(ToolExecutionRecord.prepared(id, id + "-key", binding.getBindingId(),
@@ -674,6 +761,8 @@ class JdbcRuntimeRetentionTest {
             return new JdbcRuntimeRetention(source, bindings, references);
         }
 
+        // 【補足】カーソルが null（走査完了）になるまで sweep を繰り返し、削除件数を合計して返す。
+        // 毎回、走査件数・削除件数が予算以内であることも確認する。1000 回で終わらなければ無限ループとみなして失敗させる。
         List<Integer> complete(int batchSize, JdbcRuntimeRetention.ReferenceGuard references) {
             JdbcRuntimeRetention retention = retention(references);
             JdbcRuntimeRetention.Cursor cursor = null;
@@ -697,6 +786,7 @@ class JdbcRuntimeRetentionTest {
             throw new AssertionError("Sweep never completed a bounded traversal");
         }
 
+        // 【補足】任意の UPDATE/INSERT を実行する。Timestamp は本番と同じ形式（epoch ミリ秒の BIGINT）で保存するため setInstant() を使う。
         void execute(String sql, Object... values) throws SQLException {
             try (Connection connection = source.getConnection();
                     PreparedStatement statement = connection.prepareStatement(sql)) {

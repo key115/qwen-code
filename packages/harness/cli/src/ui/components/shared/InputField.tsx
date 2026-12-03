@@ -10,6 +10,14 @@ import { Box, Text } from 'ink';
 import { InputFrame, type InputFrameWidth } from './InputFrame.js';
 import { TextInput, type TextInputProps } from './TextInput.js';
 
+// 【補足】このファイルの役割: 1 行（〜数行）のテキスト入力欄の標準部品。
+// 「見た目の枠」（./InputFrame.tsx）と「編集動作」（./TextInput.tsx）を組み合わせたもので、
+// 設定画面・権限ルール入力・ディレクトリ入力・カスタムモデル登録フォームなどで共通に使われる。
+// variant:
+// - 'framed'（既定）: 上下に罫線のある単独の入力欄。
+// - 'inline': 選択肢リストの 1 行の中に埋め込む枠なしの入力欄（例: AskUserDialog の「その他（自由入力）」）。
+// TextInputProps を extends しているので、buffer や onSubmit などはそのまま TextInput へ渡される。
+
 export interface InputFieldProps extends TextInputProps {
   prefix?: React.ReactNode;
   width?: InputFrameWidth;
@@ -18,6 +26,8 @@ export interface InputFieldProps extends TextInputProps {
   variant?: 'framed' | 'inline';
 }
 
+// 【補足】選択肢に埋め込む入力欄の最大幅（桁数）と、表示する行数（ビューポートの高さ）。
+// 長文を入力しても 2 行分だけ表示してスクロールさせ、選択肢リストのレイアウトが崩れないようにする。
 const INLINE_SELECTION_INPUT_MAX_WIDTH = 60;
 
 export const INLINE_SELECTION_INPUT_VIEWPORT_HEIGHT = 2;
@@ -33,6 +43,8 @@ export interface InlineSelectionInputLayout {
 
 /** Shared sizing policy for text fields embedded in selection options. */
 // 選択肢に組み込むテキスト欄に共通の寸法規則。
+// 【補足】利用可能幅を 1〜60 桁に収めた幅と、その幅 × 2 行のビューポートを返す。
+// 呼び出し元（../AskUserDialog.tsx, ../ExitPlanModeDialog.tsx など）はこの値でテキストバッファの折り返し幅を決める。
 export function resolveInlineSelectionInputLayout(
   availableWidth: number,
 ): InlineSelectionInputLayout {
@@ -58,6 +70,9 @@ export function InputField({
   focus = true,
   ...textInputProps
 }: InputFieldProps): React.JSX.Element {
+  // 【補足】`...textInputProps` は残りのプロパティをまとめて受け取る残余引数（rest）。
+  // prefix（入力欄の左に出す記号やラベル）は縮まないよう flexShrink=0、入力部分は残り幅を使う。
+  // `<>...</>` は Fragment で、余計な Box を増やさず複数要素をまとめる書き方。
   const content = (
     <>
       {prefix !== undefined && (

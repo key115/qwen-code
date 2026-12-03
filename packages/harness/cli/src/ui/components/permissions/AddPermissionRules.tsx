@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /permissions 画面（PermissionRuleList.tsx）で新しい許可・拒否ルールを入力した後、
+// 「どの設定ファイルに保存するか」を選ばせるサブ画面。
+// 流れ: PermissionRuleInput.tsx でルール入力 → この画面で保存先選択 → 設定ファイルへ書き込み →
+// 実行中の権限判定にも即時反映 → 他のルールに隠れて効かないルール（unreachable）がないか調べて親に返す。
+// 呼び出し元: components/permissions/PermissionRuleList.tsx（/permissions コマンドの画面）。
 import type React from 'react';
 import { useCallback, useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
@@ -31,6 +36,10 @@ import { useKeypress, type Key } from '../../hooks/useKeypress.js';
 // ── Types ────────────────────────────────────────────────────────────────────
 // ── 型 ────────────────────────────────────────────────────────────────────
 
+// 【補足】ユーザーが選べる保存先 3 種。表示順もこの配列順になる。
+// - localSettings: プロジェクトの settings.local.json（Git 管理外。自分だけに効く）
+// - projectSettings: プロジェクトの settings.json（コミットしてチームで共有）
+// - userSettings: ホーム配下のユーザー設定（全プロジェクトに効く）
 const SOURCES: readonly EditableSettingSource[] = [
   'localSettings',
   'projectSettings',
@@ -62,6 +71,7 @@ interface AddPermissionRulesProps {
   settingsWriter?: SettingsWriter;
 }
 
+// 【補足】ここからは補助関数をまとめた区画。
 // ── Helpers ──────────────────────────────────────────────────────────────────
 // ── 補助関数 ──────────────────────────────────────────────────────────────────
 
@@ -123,6 +133,12 @@ export function AddPermissionRules({
   const options = useMemo(() => SOURCES.map(getOptionForSaveDestination), []);
   const [saveError, setSaveError] = useState<string>();
 
+  // 【補足】保存先が選ばれたときの処理:
+  // 1. addRules 型の PermissionUpdate を作る（`as const` で type を文字列リテラル型 'addRules' に固定）。
+  // 2. settingsWriter があれば設定ファイルへ永続化。失敗したらエラー表示して中断（ルールは追加しない）。
+  // 3. applyUpdates で実行中の権限モジュールにも反映（再起動なしで効かせるため）。
+  // 4. 反映後のルール全体に detectUnreachableRules をかけ、今回追加したルールのうち
+  //    より優先されるルールに覆われて永遠に評価されないものだけを抽出し、onAddRules で親に警告として渡す。
   const handleSelect = useCallback(
     (destination: EditableSettingSource) => {
       setSaveError(undefined);

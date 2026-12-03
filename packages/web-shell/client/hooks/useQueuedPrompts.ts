@@ -4460,10 +4460,26 @@ export function useQueuedPrompts({
       // mid-drain.
       // Pinned here rather than read per link: the guard has to ask "is this
       // still the owner the chain was built for", not "is there an owner".
+      //
+      // 日本語
+      // 1 件ずつ直列に解放する: メディア付きのプロンプトは受付（admission）の POST の前に
+      // アップロード完了を待つため、まとめて一斉に送ると後ろの文字だけのプロンプトが追い越し、
+      // デーモンのキューに順不同で届いてしまう。
+      //
+      // チェーン（Promise の連鎖）自体は同期的に組み立てるが、各リンクは前のリンクが
+      // 決着（受付の完了と、アイドル時に一度拒否された行なら確認用スナップショットの取得）
+      // してから実行される。そのため排出の途中でセッションが変わりうる。
+      // オーナーはリンクごとに読むのではなくここで固定する: ガードが問うべきは
+      // 「オーナーがいるか」ではなく「このチェーンを組んだ時点のオーナーのままか」だから。
+      // 【補足】ownerTokenRef はワークスペース/セッションの切り替えごとに更新されるトークン。
+      // releaseChainedPrompt() 側で isCurrentOwnerTokenRef と比較し、別セッションへ誤送信するのを防ぐ。
       const chainOwner = ownerTokenRef.current;
       // A chain for this owner may still be draining (a hold that flipped on
       // and back off re-drains the rows its links reverted). Extend it instead
       // of racing it, so every release for one owner stays on one chain.
+      // 同じオーナーのチェーンがまだ排出中の場合がある（保持（hold）が一度オンになって
+      // 再びオフになると、リンクが差し戻した行をもう一度排出する）。競合させずにその
+      // チェーンの末尾へつなげ、1 オーナーの解放はすべて 1 本のチェーンに載せる。
       const liveChain = releaseChainRef.current;
       const liveTail =
         liveChain && isCurrentOwnerTokenRef.current(liveChain.owner)
@@ -4476,10 +4492,17 @@ export function useQueuedPrompts({
         const submit = () => releaseChainedPrompt(prompt, chainOwner);
         // With no chain already draining, the first release stays synchronous,
         // so a single held prompt reaches the daemon exactly as it did before.
+        // 排出中のチェーンが無ければ最初の解放は同期的に行うので、保持中のプロンプトが
+        // 1 件だけなら従来どおりの動き（即座に送信）でデーモンへ届く。
+        // 【補足】2 件目以降は release.then(submit) で前の送信完了を待ってから送る。
         release = release ? release.then(submit) : submit();
       }
       // Publish the tail so a prompt typed during the drain queues behind the
       // rows it was typed after instead of POSTing past them.
+      // チェーン末尾を公開（releaseChainRef に保存）しておく。排出中に入力されたプロンプトが
+      // 先に入力された行を追い越して POST せず、その後ろに並ぶようにするため。
+      // 【補足】retireChainWhenDrained() は末尾が決着した時点でチェーンを片付ける
+      // （末尾が差し替わっていれば新しい末尾を待ち直す）ヘルパー。
       if (release) {
         if (liveChain && liveTail !== undefined) {
           liveChain.tail = release;
@@ -4493,6 +4516,11 @@ export function useQueuedPrompts({
     if (!canQueryMidTurn) return;
     // Query-capable daemons own accepted rows. Never POST them again at idle;
     // only project the authoritative mid-turn and pending snapshots.
+    // 照合（query）API を持つデーモンでは、受理済みの行はデーモンが所有する。アイドル時に
+    // それらを再 POST してはならず、デーモン側の正となる途中挿入/保留スナップショットを
+    // 画面へ反映するだけにする。
+    // 【補足】AbortController はこの effect の後片付け（依存値が変わった/アンマウント）で
+    // 照合リクエストを中断するためのもの。seq は古い照合結果で新しい状態を上書きしない番号。
     const reconcileCtrl = new AbortController();
     const targetSessionId = latestSessionIdRef.current;
     if (!targetSessionId) return;
@@ -4515,6 +4543,8 @@ export function useQueuedPrompts({
     reconcileMidTurnMessages,
   ]);
 
+  // 【補足】ローカルのキューから行を 1 件取り出して返す（id 省略時は末尾）。デーモンには何も送らない。
+  // 編集のためにエディタへ戻す前段で、editQueuedPrompt()/editLastQueuedPrompt() から呼ばれる。
   const popQueuedPromptForEdit = useCallback(
     (id?: number): QueuedPrompt | null => {
       const current = queuedPromptsRef.current;
@@ -4534,6 +4564,9 @@ export function useQueuedPrompts({
     [],
   );
 
+  // 【補足】指定 id の行の状態フラグ（編集中/削除中/挿入中、途中挿入状態など）だけを部分更新する。
+  // Partial<Pick<QueuedPrompt, ...>> は「QueuedPrompt のうち列挙したプロパティだけを、すべて省略可能にした型」。
+  // 変化が無ければ setState を呼ばず、不要な再レンダリングを避ける。
   const setQueuedPromptFlags = useCallback(
     (
       id: number,
@@ -4560,6 +4593,17 @@ export function useQueuedPrompts({
     [],
   );
 
+  // 【補足】デーモンの保留キュー（pending prompts）に入っている行を削除/編集のために取り消す。
+  // 手順:
+  // 1. serverPromptId が無ければ（ローカルのみの行）何もせず true。queued 以外や削除中なら false。
+  // 2. 削除中 ID 集合に登録してフラグを立て、sessionActions.removePendingPrompt() で DELETE を送る。
+  // 3. 取り消せなかった（既に実行済み等）なら、削除中に「開始」を受けて保留していたエコー（echo）を再生し、
+  //    保留一覧を取り直してエラー表示し false。
+  // 4. 取り消せたらコールバック類を片付け、DELETE 後のスナップショットで一覧を確認して true。
+  // 5. 通信エラーなら、取り直しに失敗した場合に行を復元して false。
+  // 戻り値 true のときだけ呼び出し側（editQueuedPrompt 等）がエディタへ戻す。
+  // 各 await の後の isCurrentOwnerTokenRef チェックは、途中でセッションが切り替わったら
+  // 古いセッション向けの UI 更新をしないためのもの。
   const removeServerPromptForAction = useCallback(
     async (
       target: QueuedPrompt,
@@ -4594,6 +4638,10 @@ export function useQueuedPrompts({
           // nothing: a start that parked inside the flight is owed its echo,
           // and with no park this is a no-op. The success arm below drops the
           // park instead — a removed prompt is a cancellation.
+          // ID が存在しないか既に削除済みなので、この操作は何も取り消していない: DELETE 実行中に
+          // 届いた「開始」で保留（park）されていたプロンプトにはエコーを返す必要があり、保留が無ければ
+          // 何もしない。下の成功側では逆に保留を捨てる（削除できた＝キャンセルされたので）。
+          // 【補足】エコー＝送信したユーザー発言をトランスクリプトに表示すること。
           replayStartedDuringRemoval(target.serverPromptId);
           await refreshPendingPrompts(targetSessionId);
           if (!isCurrentOwnerTokenRef.current(ownerToken)) return false;
@@ -4609,6 +4657,9 @@ export function useQueuedPrompts({
         // The confirming snapshot must post-date the DELETE: the fence
         // default refuses to join a GET dispatched before it, which would
         // re-list the prompt and keep the row its own removal deleted.
+        // 確認用スナップショットは DELETE より後に取得したものでなければならない: 柵（fence）の
+        // 既定動作では DELETE 前に送られた GET には相乗りしない。相乗りすると、その GET が
+        // プロンプトをまだ一覧に含めて返し、自分で削除した行が残ってしまうため。
         const refreshResult = await refreshPendingPrompts(targetSessionId);
         if (!isCurrentOwnerTokenRef.current(ownerToken)) return true;
         if (refreshResult.status === 'failed') {
@@ -4632,6 +4683,9 @@ export function useQueuedPrompts({
         // The DELETE never reported a verdict, so the prompt a parked start
         // says the daemon ran is still owed its echo — the sibling removal
         // arms read a lost DELETE the same way.
+        // DELETE の結果（判定）が返ってこなかったので、保留された「開始」がデーモンで実行済みと
+        // 伝えているプロンプトには、まだエコーを返す必要がある。他の削除経路も、結果不明の
+        // DELETE を同じように扱う。
         replayStartedDuringRemoval(target.serverPromptId);
         const refreshResult = await refreshPendingPrompts(targetSessionId);
         if (!isCurrentOwnerTokenRef.current(ownerToken)) return false;
@@ -4652,6 +4706,13 @@ export function useQueuedPrompts({
     ],
   );
 
+  // 【補足】途中挿入（mid-turn: 実行中のターンへ割り込ませる）キューにある行を、削除/編集のために取り消す。
+  // - 取り消せたら添付ファイル（attachment）も削除し、行をローカルから消して true。
+  // - 取り消せなかった場合、照合 API があるデーモンなら照合して実状態に合わせ false。
+  //   無い古いデーモンでは、アイドルなら（既に処理されたとみなし）行を消して true、
+  //   実行中なら midTurnFailedAction を記録し、アイドル時の排出 effect で片付けさせる。
+  // midTurnReconcileSeqRef を進めるのは、この操作より前に始まった照合結果を無効にするため。
+  // 呼び出し元: removeQueuedPrompt()（削除）と editQueuedPrompt()（編集）。
   const removeMidTurnPromptForAction = useCallback(
     async (
       target: QueuedPrompt,
@@ -4788,6 +4849,13 @@ export function useQueuedPrompts({
     ],
   );
 
+  // 【補足】キュー行の「削除」ボタンの処理（App.tsx / ChatPane.tsx から onDelete として QueuedPromptDisplay へ渡る）。
+  // 行の状態に応じて分岐する:
+  // 1. 送信中（submitting）: ローカルから消し、送信の AbortController を中断。送信結果が
+  //    ID 未確定のまま返っていた場合は「後でキャンセルすべき ID」として登録し、一覧を取り直す。
+  // 2. 途中挿入済み: removeMidTurnPromptForAction() でデーモンから取り消す。
+  // 3. ローカルのみ（serverPromptId なし）: その場で消す。
+  // 4. デーモンの保留キューにある: removeServerPromptForAction() で DELETE。
   const removeQueuedPrompt = useCallback(
     (id: number) => {
       const target = queuedPromptsRef.current.find((p) => p.id === id);
@@ -4845,6 +4913,18 @@ export function useQueuedPrompts({
     ],
   );
 
+  // 【補足】キュー行の「挿入」ボタンの処理（onInsert）。ローカル保持中の行を、実行中のターンへ
+  // 途中挿入（mid-turn message）としてデーモンへ送る。通常のキューは「今のターンが終わってから次の
+  // ターンとして送る」のに対し、途中挿入は「今のターンの途中でモデルに追加入力として渡す」。
+  // 大まかな流れ:
+  // 1. 挿入できる状態か（実行中・ローカル行・編集/削除中でない・コマンドでない等）を確認。
+  // 2. 照合 API があればクライアント側で messageId（webui_<UUID>）を採番し、送信後に照合で追跡できるようにする。
+  // 3. enqueueMidTurnMessage() を送信。結果に応じて:
+  //    - 例外: messageId があればデーモンのスナップショットで実際の状態を確かめ、queued 行化/除去/ローカルへ戻す。
+  //    - 不受理: ローカルへ戻す。理由が session_idle（ターンが既に終わっていた）なら通常送信に切り替える。
+  //    - 受理: 行を midTurnState='queued' にする（古いデーモンでアイドル受理なら行を消す）。
+  // insertionGeneration は同じ行への挿入が重なったとき、古い挿入の結果を捨てるための世代番号。
+  // 行が別オーナーの退避領域（heldPromptsByOwnerRef の stash）へ移っている場合も、そちらを更新する。
   const insertQueuedPrompt = useCallback(
     async (id: number) => {
       const prompt = queuedPromptsRef.current.find((item) => item.id === id);
@@ -4873,6 +4953,8 @@ export function useQueuedPrompts({
       // Both resolved at USE time, not capture time: an owner change while the
       // insert is in flight relocates the stash onto a new key without the row
       // ever leaving the session it was started from.
+      // どちらも捕捉時ではなく使用時に解決する: 挿入の通信中にオーナーが変わると退避領域（stash）は
+      // 新しいキーへ移るが、行そのものは挿入を始めたセッションから離れないため。
       const currentStashKey = () =>
         resolveStashKey(
           heldPromptsByOwnerRef.current,
@@ -4881,6 +4963,8 @@ export function useQueuedPrompts({
         );
       // Compare the session half only — the workspace half resolving is not an
       // owner change for a row already pinned to `targetSessionId`.
+      // 比較するのはセッション部分だけ。既に `targetSessionId` に固定された行にとって、
+      // ワークスペース部分が確定したことはオーナー変更にあたらない。
       const insertOwnerMatches = () =>
         targetSessionId === undefined
           ? latestSessionIdRef.current === undefined
@@ -4934,6 +5018,9 @@ export function useQueuedPrompts({
           stashed.filter((item) => item.id !== prompt.id),
         );
       };
+      // 【補足】挿入が受理されなかった/失敗したときの後始末。挿入フラグを外し、条件がそろえば
+      // （同じオーナー・アイドル・書き込み可・ローカル保持指定なし）通常のプロンプトとして即送信する。
+      // serverSaidIdle は「デーモンが session_idle を理由に拒否した」こと。戻り値は送信に切り替えたか。
       const recoverAfterSettledInsert = (
         flags: Partial<
           Pick<
@@ -4956,6 +5043,9 @@ export function useQueuedPrompts({
           // way the mid-turn requeue does: the drain releases that row later,
           // and its submission has to confirm against a snapshot instead of
           // echoing on the activity mirror's say-so.
+          // 保持へ戻る行には由来（アイドル時に拒否されて再送されたこと）を記録しておく。途中挿入の
+          // 再キュー時と同じ扱い: 後で排出がこの行を解放するとき、その送信はアクティビティの
+          // ミラー（activity mirror）の言い分だけでエコーせず、スナップショットで確認する必要がある。
           ...(serverSaidIdle ? { resubmittedAfterIdleRejection: true } : {}),
         };
         clearInsertionFlag(nextFlags);
@@ -4977,6 +5067,10 @@ export function useQueuedPrompts({
       // outlives an owner rotation and settles into the queue of the session it
       // was started from (pinned by the source-session stash tests), so it gets
       // no abort signal.
+      // あえて中断不可にしている: ユーザーが明示的に頼んだ挿入はオーナーの切り替えより長生きし、
+      // 開始元セッションのキューに収まる（source-session stash のテストで固定されている）。
+      // そのため中断シグナル（AbortSignal）は渡さない。
+      // 【補足】Awaited<ReturnType<typeof fn>> は「fn が返す Promise の中身の型」を取り出す型演算。
       let result: Awaited<
         ReturnType<typeof sessionActions.enqueueMidTurnMessage>
       >;
@@ -4993,6 +5087,10 @@ export function useQueuedPrompts({
           // settled or promoted has left the local queue, and anything it does
           // not know (or that it cannot be asked about) returns to the local
           // hold rather than being dropped.
+          // リクエストは送出済みなので、デーモンがこのメッセージを既に持っているかもしれない:
+          // 判断はデーモンのキュースナップショットに委ねる。待機中と報告されればデーモン所有の
+          // 途中挿入行にし、決着済み（settled）または昇格済み（promoted）と報告されればローカルキュー
+          // から外す。デーモンが知らない（または問い合わせできない）ものは捨てずにローカル保持へ戻す。
           finishInsertion();
           const stillOwned =
             targetSessionId !== undefined && insertOwnerMatches();
@@ -5137,6 +5235,10 @@ export function useQueuedPrompts({
     ],
   );
 
+  // 【補足】キュー行の「編集」ボタンの処理（onEdit）。行をキューから取り下げて、入力エディタへ戻す。
+  // 途中挿入済みならデーモンから取り消し、保留キューにあれば DELETE し、どちらも成功したときだけ
+  // エディタへ戻す（取り消しに失敗した行を戻すと、送信済みのメッセージを二重に送ってしまうため）。
+  // 本文が要約しか無い行（payloadCompleteness が 'summary-only'）は元の内容を復元できないので編集不可。
   const editQueuedPrompt = useCallback(
     async (id: number) => {
       const target = queuedPromptsRef.current.find((p) => p.id === id);
@@ -5179,6 +5281,9 @@ export function useQueuedPrompts({
     ],
   );
 
+  // 【補足】キュー末尾の行をエディタへ戻す（onPopQueuedMessages。入力欄でのキー操作から呼ばれる【推測】）。
+  // 戻り値 true は「キー操作をここで処理した（既定動作をさせない）」の意味。操作中・送信中の行が末尾に
+  // あるときも true を返し、何もしない。false は処理対象が無かったことを表す。
   const editLastQueuedPrompt = useCallback((): boolean => {
     const current = queuedPromptsRef.current;
     if (current.length === 0) return false;
@@ -5228,6 +5333,13 @@ export function useQueuedPrompts({
     t,
   ]);
 
+  // 【補足】キューを一括クリアする（onClearQueuedMessages）。行を 3 種類に分けて扱う:
+  // - 途中挿入済みの行（midTurnPrompts）: デーモンのターンに渡っているので残す。
+  // - 送信中の行（submittingPrompts）: ローカルから消し、送信を中断する。
+  // - それ以外（clearablePrompts）: ローカルのみなら即削除、保留キューにあるものは並列に DELETE する。
+  // DELETE に失敗した行はキューへ戻してエラー表示する。ただし DELETE 中にデーモンで実行が始まって
+  // いた行は、戻さずにエコー（トランスクリプト表示）だけ行う。
+  // 戻り値はクリア対象があったかどうか。
   const clearQueuedPrompts = useCallback((): boolean => {
     if (queuedPromptsRef.current.length === 0) return false;
     const clearOwnerToken = ownerTokenRef.current;
@@ -5260,6 +5372,12 @@ export function useQueuedPrompts({
       // the settle-time echo exemption still needs it, and its own cleanup
       // (the rebind, the settle, or an owner or session change) owns the
       // delete.
+      // 送信のレスポンス本体が「未結び付け（unbound）」で返ってきた行は、デーモン側の ID を持っているが、
+      // DELETE に使う serverPromptId が無いため、このクリア経路ではその ID を失ってしまう。そこで
+      // ID を遅延クリア（deferred clear）に引き渡し、次のスナップショットでまだ queued と載っていれば、
+      // ユーザーがたった今クリアしたメッセージをキャンセルさせる。returned-unbound の記録自体は残す:
+      // 決着時のエコー免除判定がまだ使うからで、その削除は記録側の後始末（再結び付け、決着、
+      // オーナー/セッション変更）が担当する。
       for (const prompt of submittingPrompts) {
         for (const [promptId, rowId] of returnedUnboundPromptIdsRef.current) {
           if (rowId === prompt.id) {
@@ -5283,6 +5401,11 @@ export function useQueuedPrompts({
       // the user cleared. Ask for the evidence the handoff depends on. The
       // pass cannot resurrect the row: the loop marks the id as being removed
       // before it DELETEs, and the sync skips every marked id.
+      // 遅延クリアはスナップショット処理の中でしか動かず、この経路では他に誰もスナップショットを
+      // 要求しない。静かなセッションだと、デーモンがまさにユーザーのクリアしたメッセージを昇格
+      // （実行開始）させるまで、記録したキャンセルが試みられないままになる。そこで引き渡しが
+      // 依存する証拠（スナップショット）をここで要求する。この取得で行が復活することはない:
+      // ループは DELETE の前に ID を削除中として印を付け、同期処理は印付きの ID をすべて飛ばすため。
       if (handedOffClear) void refreshPendingPrompts(clearSessionId);
     }
     for (const controller of submitAbortControllersRef.current.values()) {
@@ -5355,6 +5478,9 @@ export function useQueuedPrompts({
       // It must not then go back into the visible queue as well, or the user
       // is offered a cancel and an edit for a message the transcript already
       // shows as delivered.
+      // これらの DELETE 実行中に保留された「開始」は本物だった: そのプロンプトは実行されたので、
+      // クリアが効かなくてもエコーを返す必要がある。さらに、それを見えるキューにも戻してはならない。
+      // 戻すと、トランスクリプト上は配信済みのメッセージに対して取消・編集の操作を出してしまう。
       const ranPromptIds = new Set(
         failedPrompts
           .map((prompt) => prompt.serverPromptId!)
@@ -5400,6 +5526,8 @@ export function useQueuedPrompts({
     sessionActions,
   ]);
 
+  // 【補足】途中挿入済みの行の「今すぐ送る」ボタン（onSendNow）。デーモンに、待機中の途中挿入メッセージを
+  // 次の区切りを待たずにモデルへ渡すよう依頼する。sendingNowIdsRef は連打による二重リクエスト防止用。
   const sendingNowIdsRef = useRef(new Set<number>());
   const sendQueuedPromptNow = useCallback(
     async (id: number) => {
@@ -5408,6 +5536,7 @@ export function useQueuedPrompts({
       );
       // The daemon delivers every user message waiting in its queue, not
       // only this row.
+      // デーモンは、この行だけでなくキューで待機中のユーザーメッセージをすべて配信する。
       if (
         target?.midTurnState !== 'queued' ||
         !target.midTurnMessageId ||
@@ -5422,6 +5551,8 @@ export function useQueuedPrompts({
         });
         // None of the user's messages was waiting, so this row has already
         // left the daemon's queue: refresh it instead of leaving it queued.
+        // 待機中のユーザーメッセージが 1 件も無かった＝この行は既にデーモンのキューを出ている。
+        // queued のまま放置せず、照合して表示を更新する。
         if (!result.requested && canQueryMidTurn && target.sessionId) {
           await reconcileMidTurnMessages(target.sessionId);
         }
@@ -5434,6 +5565,8 @@ export function useQueuedPrompts({
     [canQueryMidTurn, reconcileMidTurnMessages, reportError, sessionActions, t],
   );
 
+  // 【補足】フックの公開 API。App.tsx と components/ChatPane.tsx が分割代入で受け取り、
+  // 表示用の queuedPrompts と各操作関数を QueuedPromptDisplay などへ渡す。
   return {
     queuedPrompts: visibleQueuedPrompts,
     queuedTexts,

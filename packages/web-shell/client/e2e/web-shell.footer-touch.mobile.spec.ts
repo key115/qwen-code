@@ -8,6 +8,17 @@ import {
   userTextEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: タッチ端末（モバイル）で、メッセージ行のフッターにある
+// タイムスタンプがホバー無しでも常に表示される（opacity: 1）ことを検証する Playwright E2E テスト。
+// デスクトップではホバー時のみ表示する UI だが、タッチ端末にはホバーが無いため常時表示が必要。
+// ファイル名の .mobile.spec.ts は、packages/web-shell/playwright.config.ts の testMatch により
+// mobile-webkit / mobile-chromium（タッチ端末エミュレーション）プロジェクトでのみ実行される。daemon は ./utils/mockDaemon.ts のモックを使う。
+//
+// 【補足】テストの流れ:
+//   1. 2 往復分の会話イベント（ユーザー発言 → アシスタント回答 → ターン完了）を用意する
+//   2. セッション画面を開き、SSE 接続後に replayComplete イベントを送って履歴の再生完了を通知する
+//   3. 最新回答の行の「Copy content」ボタンの兄弟要素である aria-hidden な span（タイムスタンプ）の
+//      CSS opacity が 1 であることを確認する
 test('keeps the footer timestamp visible without hover on touch devices @smoke', async ({
   page,
 }, testInfo) => {

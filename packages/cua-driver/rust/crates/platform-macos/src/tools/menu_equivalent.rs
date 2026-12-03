@@ -16,6 +16,12 @@
 //! キーの組み合わせがメニュー項目のショートカットであれば、`hotkey` はアクセシビリティ経由で
 //! その項目を操作する。macOS が背面で項目を無効にしている場合は操作を拒否する。
 
+// 【補足】このファイルの役割: hotkey ツール（tools/hotkey.rs）の補助モジュール。
+// 「cmd+s」などのキー入力がアプリのメニュー項目のショートカット（key equivalent）に該当するかを
+// AX（Accessibility）のメニューバー情報から調べ、該当すればキーイベントを送る代わりに
+// メニュー項目を直接 AXPress（押下）する。呼び出し順: hotkey.rs → Combo::parse → find → run。
+// 背景: 非アクティブ（バックグラウンド）なアプリにキーイベントを送っても、メニューショートカットは
+// 発火しないため（上の //! 参照）。これが無いと「押した」と報告しつつ実際には何も起きない。
 use core_foundation::base::{CFRelease, CFTypeRef};
 
 use crate::ax::bindings::{
@@ -26,6 +32,8 @@ use crate::ax::bindings::{
 /// `kAXMenuItemModifier*` bits of `AXMenuItemCmdModifiers`.
 ///
 /// `AXMenuItemCmdModifiers` で各修飾キーを表す `kAXMenuItemModifier*` のビット。
+// 【補足】AXMenuItemCmdModifiers はビットフラグ。Command は「既定で含まれる」扱いで、
+// 逆に Command を含まない項目に MOD_NO_COMMAND ビットが立つ（macOS の仕様）。
 const MOD_SHIFT: i64 = 1 << 0;
 const MOD_OPTION: i64 = 1 << 1;
 const MOD_CONTROL: i64 = 1 << 2;
@@ -77,6 +85,8 @@ impl Combo {
             }
         }
         let mut chars = key.chars();
+        // 【補足】`let ... else` は「パターンに一致しなければ else 節で早期 return」する Rust 構文。
+        // ここでは「key がちょうど 1 文字」であることを確認している（"return" や "up" のような名前付きキーは対象外）。
         let (Some(ch), None) = (chars.next(), chars.next()) else {
             return None;
         };
@@ -121,6 +131,13 @@ pub(super) struct MenuMatch {
 /// `pid` のメニューバーから、ショートカットが `combo` の項目を探す。
 /// 同じ組み合わせの有効な項目と無効な項目があれば、有効な方を優先する。
 /// Apple メニューのコマンドはシステムに属するので探索対象から除く。
+// 【補足】処理手順:
+// 1. アプリの AX 要素から AXMenuBar を取得（タイムアウト 1 秒）。
+// 2. メニューバー直下の各トップ項目（File, Edit...）を順に search() で再帰探索する。
+//    先頭の "Apple" メニューはシステムのコマンドなので除外する。
+// 3. 有効（enabled）な一致が見つかった時点で打ち切る。無効な一致しかなければそれを返す
+//    （呼び出し側 run() が「背景では無効」として拒否するため）。
+// AX 要素は CoreFoundation の参照カウント管理なので、取得したものは必ず CFRelease する。
 pub(super) fn find(pid: i32, combo: &Combo) -> Option<MenuMatch> {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
@@ -166,6 +183,11 @@ unsafe fn semantic_items(parent: AXUIElementRef) -> Vec<AXUIElementRef> {
     out
 }
 
+// 【補足】メニュー項目を深さ優先で探索する再帰関数。
+// - ショートカット文字（AXMenuItemCmdChar）を持つ項目は combo と照合し、一致すれば found に記録する。
+// - 文字を持たずタイトルのある項目はサブメニューとみなし、深さ 2 まで潜る（無限に深い動的メニュー対策）。
+// - budget（残り読み取り件数）が 0 になるか、有効な一致が見つかったら残りは解放だけして読み飛ばす。
+// `&mut` は可変参照で、呼び出し元の found / budget を直接書き換える（Java の参照渡しに近い）。
 unsafe fn search(
     parent: AXUIElementRef,
     path: Vec<String>,
@@ -209,11 +231,14 @@ unsafe fn search(
 mod tests {
     use super::*;
 
+    // 【補足】テスト用ヘルパー: &str の配列を String の Vec に変換して Combo::parse を呼ぶ。
     fn combo(modifiers: &[&str], key: &str) -> Option<Combo> {
         let modifiers: Vec<String> = modifiers.iter().map(|m| m.to_string()).collect();
         Combo::parse(&modifiers, key)
     }
 
+    // 【補足】テスト: Command を含み、基本キーが印字可能な 1 文字のときだけメニュー照合の候補になること。
+    // ctrl だけ・名前付きキー（return/up）・未知の修飾キー（hyper）は None になり、従来のキーイベント経路に任せる。
     #[test]
     fn only_command_combos_with_one_printable_key_are_menu_candidates() {
         assert!(combo(&["cmd"], "s").is_some());
@@ -225,6 +250,8 @@ mod tests {
         assert_eq!(combo(&["cmd", "hyper"], "s"), None);
     }
 
+    // 【補足】テスト: 修飾キーは完全一致が必要なこと。例えば cmd+s（保存）が cmd+shift+s（別名で保存）に
+    // 誤一致すると意図しないコマンドを実行してしまうため、余分・不足の修飾キーを両方向で確認している。
     #[test]
     fn modifiers_must_match_exactly() {
         let save = combo(&["cmd"], "s").unwrap();
@@ -242,6 +269,12 @@ mod tests {
     }
 }
 
+// 【補足】find() で見つけたメニュー項目を実行する。分岐:
+// 1. save=true かつ項目名が「保存」系（英語/日本語/中国語）なら、ウィンドウの AXDocument（ファイル URL）を取り、
+//    Apple Events で保存させる（apple_events.rs の save_document）。こちらは結果を確認できるので verified=true。
+// 2. 項目が無効なら menu_unavailable で拒否（背景アプリでは macOS が項目を無効化することがある）。
+// 3. それ以外は invoke_menu.rs の resolve_exact_prefix_matching で同じ項目を厳密に引き直してから AXPress する。
+//    key_focus_guard::protect でキーフォーカスが奪われないよう保護しつつ押下し、効果は確認できないので verified=false。
 pub(super) fn run(
     pid: i32,
     window_id: u32,

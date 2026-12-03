@@ -10,6 +10,18 @@
  *
  * This is intentionally NOT part of the SDK "build" step; it is a packaging
  * concern (run via npm lifecycle hooks like prepack/prepublishOnly).
+ *
+ * 日本語
+ * Qwen Code CLI を SDK パッケージの dist/ に同梱（コピー）し、SDK 利用者が CLI を別途インストールしなくて済むようにする。
+ *
+ * これは意図的に SDK の "build" 手順には含めていない。パッケージング（公開物の作成）の関心事であり、
+ * prepack / prepublishOnly のような npm ライフサイクルフックから実行される。
+ *
+ * 【補足】このファイルの役割:
+ * package.json の "bundle:cli" スクリプト（prepack / prepublishOnly から呼ばれる）の本体。
+ * リポジトリ直下で `npm run bundle` により作られる dist/cli.js（esbuild で 1 ファイルにまとめた CLI）を、
+ * packages/sdk-typescript/dist/cli/ にコピーする。直下の bundle がまだ無ければ自動で作る。
+ * リリース CI では、代わりに npm 公開済みの CLI を使う bundle-cli-from-npm.js が使われる。
  */
 
 import { spawnSync } from 'node:child_process';
@@ -22,6 +34,8 @@ const __dirname = dirname(__filename);
 const sdkRoot = join(__dirname, '..');
 const repoRoot = join(sdkRoot, '..', '..');
 
+// 【補足】外部コマンドを同期実行し、失敗（起動エラーまたは終了コードが 0 以外）なら例外を投げる小さなヘルパー。
+// Windows では npm.cmd のようなバッチファイルを起動するため shell: true にする必要がある。
 function run(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, {
     stdio: 'inherit',
@@ -36,6 +50,7 @@ function run(cmd, args, opts = {}) {
   }
 }
 
+// 【補足】リポジトリ直下の dist/cli.js が無ければ `npm run bundle` を実行して作る。
 function ensureRootBundle() {
   const rootDistDir = join(repoRoot, 'dist');
   const rootCliJs = join(rootDistDir, 'cli.js');
@@ -48,6 +63,7 @@ function ensureRootBundle() {
   run(npm, ['run', 'bundle'], { cwd: repoRoot });
 }
 
+// 【補足】コピー元のディレクトリが存在するときだけ再帰コピーする（chunks / vendor / locales は任意）。
 function copyOptionalDir(source, destination, label) {
   if (existsSync(source)) {
     cpSync(source, destination, { recursive: true });
@@ -55,6 +71,8 @@ function copyOptionalDir(source, destination, label) {
   }
 }
 
+// 【補足】処理の流れ: 1. 直下の CLI バンドルを用意 → 2. SDK の dist/ があるか確認（先に build が必要）
+// → 3. dist/cli/ を作り直す → 4. cli.js と付随ディレクトリをコピーする。
 function main() {
   ensureRootBundle();
 

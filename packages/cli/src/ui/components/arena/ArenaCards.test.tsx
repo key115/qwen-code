@@ -10,7 +10,20 @@ import { renderWithProviders } from '../../../test-utils/render.js';
 import { ArenaSessionCard } from './ArenaCards.js';
 import type { ArenaAgentCardData } from '../../types.js';
 
+// 【補足】このファイルの役割:
+// - ./ArenaCards.tsx の ArenaSessionCard（Arena = 同じタスクを複数モデルに解かせて比較する機能の、
+//   セッション全体の比較サマリーカード）の描画テスト。
+// - renderWithProviders（../../../test-utils/render.ts）で Ink コンポーネントを仮想ターミナルに描画し、
+//   lastFrame() で得た最終フレームの文字列に、期待する見出しや値が含まれるかを検証する。
+// - ブラウザの DOM ではなく「ターミナルに出る文字列」を検証するのが Ink テストの基本形。
+
 describe('ArenaSessionCard', () => {
+  // 【補足】2 体のエージェント結果から、比較サマリーの各セクション（Status Summary / Files Modified /
+  // Approach Summary / Token Efficiency）が描かれることを確認する。
+  // 併せて、旧レイアウトの表形式ヘッダーや「Quick Preview」「[Select Winner →]」などの
+  // 廃止された要素が出ないこと（not.toContain）も確認し、表示の後戻り（regression）を防ぐ。
+  // Files Modified は「両方が変更 → common」「片方だけ → <ラベル>-only」に分類される。
+  // Token Efficiency は outputTokens（15,000）と実行時間を表示し、ツール呼び出し数は出さない。
   it('renders the comparison summary sections from agent results', () => {
     const agents: ArenaAgentCardData[] = [
       {
@@ -90,6 +103,9 @@ describe('ArenaSessionCard', () => {
     expect(output).not.toContain('[Select Winner →]');
   });
 
+  // 【補足】両エージェントが同じファイル（reader.py）だけを変更した場合、各エージェント固有の
+  // グループは空になる。空グループを「none」として並べると冗長なので、表示しないことを確認する。
+  // （ラベルにコロンやドットを含むモデル名 gemma4:31b / qwen2.5:14b でも崩れないかも兼ねている）
   it('hides empty per-agent unique file groups', () => {
     const agents: ArenaAgentCardData[] = [
       {

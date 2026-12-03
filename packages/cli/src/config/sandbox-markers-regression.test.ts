@@ -16,6 +16,18 @@ import {
 } from './environment.js';
 import type { Settings } from './settingsSchema.js';
 
+// 【補足】このファイルの役割: environment.ts の .env 読み込み処理に対するセキュリティ回帰テスト。
+// SANDBOX / SANDBOX_ENFORCEMENT は「サンドボックス内で実行中か、どの強度か」をランチャー（起動側プロセス）が
+// 子プロセスに伝えるための目印（marker）の環境変数で、core 側（runtime-shell-policy.ts、prompts.ts など）が参照する。
+// もしプロジェクトやホームの .env、settings.env からこれを書けてしまうと、実際はサンドボックス外なのに
+// 「サンドボックス内」と偽装でき、安全側の制御をすり抜けられる。そこで:
+//   1. ファイル由来のマーカーは、初回読み込み（loadEnvironment）・再読み込み（reloadEnvironment）・
+//      スナップショット構築（buildRuntimeEnvironment）のすべての経路で拒否される
+//   2. ランチャーが本当に設定したマーカーは .env に別の値があっても上書きされずに保たれる
+// の 2 点を、5 種類の設定ソースそれぞれで検証する。大文字小文字違いのキー（sandbox, Sandbox）も対象。
+
+// 【補足】fixture は一時ディレクトリのルート、workspace はプロジェクト、home は偽のホームディレクトリ。
+// vi.stubEnv で HOME / QWEN_HOME をここへ向け、実ユーザーの ~/.env などを読まないよう隔離する。
 let fixture: string;
 let workspace: string;
 let home: string;
@@ -51,6 +63,9 @@ afterEach(() => {
   fs.rmSync(fixture, { recursive: true, force: true });
 });
 
+// 【補足】指定のソース（'project:.env' や 'home:.qwen/.env' など。':' の前が基準ディレクトリ、後ろが相対パス）に
+// 全マーカーキーと通常のキー BOUNDARY_REGRESSION_VALUE を書き込む。'settings.env' の場合はファイルではなく
+// 設定オブジェクトの env に入れる。通常キーは「拒否しすぎていない（普通の値は読める）」ことの確認用。
 function installFixture(source: string): Settings {
   const values = {
     ...Object.fromEntries(markerKeys.map((key) => [key, 'fixture-marker'])),
@@ -81,6 +96,8 @@ describe('sandbox runtime markers', () => {
     'home:.qwen/.env',
     'settings.env',
   ]) {
+    // 【補足】expect.soft は失敗してもテストを即中断せず、全項目を確認してからまとめて失敗を報告する。
+    // どの経路・どのキーで漏れたかを一度に把握できるようにするため。
     it(`rejects file-sourced markers from ${source} on every application path`, () => {
       const settings = installFixture(source);
       loadEnvironment(settings, workspace);

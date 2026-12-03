@@ -9,6 +9,13 @@ import type { SlashCommand, CommandContext } from './types.js';
 import type { SubmitPromptActionReturn } from '@qwen-code/core';
 import { CommandKind } from './types.js';
 
+// 【補足】このファイルの役割: `/statusline` コマンドの定義（下記 JSDoc の訳も参照）。
+// このコマンド自体はステータスライン設定を行わず、メインエージェントに
+// 「statusline-setup ツール（サブエージェント）を使って設定して」というプロンプトを送るだけ。
+// 実処理はサブエージェントがシェル設定（PS1 等）を読み、スクリプト作成と settings.json 更新を行う。
+// autoExecute: false なので、候補選択で Enter を押すと即実行されず、入力欄に補完されて
+// ユーザーが追加の要望（args）を書き足せる。
+
 /**
  * The `/statusline` command.
  *
@@ -18,6 +25,9 @@ import { CommandKind } from './types.js';
  * settings.json.
  */
 // `/statusline` コマンド。
+// これは「プロンプト型」のコマンドで、メインエージェントにプロンプトを送り、
+// `statusline-setup` サブエージェントを起動させる。サブエージェントはユーザーのシェル設定を読み、
+// ステータスライン用スクリプトを作成し、settings.json を更新する。
 export const statuslineCommand: SlashCommand = {
   name: 'statusline',
   description:
@@ -29,6 +39,7 @@ export const statuslineCommand: SlashCommand = {
     context: CommandContext,
     args?: string,
   ): SubmitPromptActionReturn => {
+    // 【補足】引数が空（空文字含む）なら || で既定の依頼文を使う（?? と違い空文字も既定値に置き換わる）。
     const prompt =
       args?.trim() || 'Configure my statusLine from my shell PS1 configuration';
 

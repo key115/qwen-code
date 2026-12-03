@@ -24,6 +24,12 @@ import { DefaultWelcomeHeader } from './DefaultWelcomeHeader.js';
 import { useCliApplication } from '../contexts/CliApplicationContext.js';
 import { CLI_DISPLAY_NAME } from '../../brand.js';
 
+// 【補足】このファイルの役割: CLI 起動時に会話の一番上に表示するウェルカムヘッダー
+// （ロゴ・バージョン・使い方のヒント）と、セッションエージェント名（@名前）の表示。
+// 設定 ui.hideBanner やスクリーンリーダーモードではヘッダーを出さず、ui.hideTips ではヒントを出さない。
+// OffscreenFreeze で包み、画面外（スクロールバック）に流れた後は再描画しないようにしている
+// （layoutKey=端末幅 が変わった時だけ描き直す）。
+
 interface AppHeaderProps {
   version: string;
   showDetails?: boolean;
@@ -33,6 +39,10 @@ interface AppHeaderProps {
  * Keep a decorative header failure from terminating the session.
  */
 // 装飾用のヘッダーで描画に失敗しても、セッション全体は継続できるようにする。
+// 【補足】React の「エラーバウンダリ（Error Boundary）」。子コンポーネントの描画中に例外が出ると
+// getDerivedStateFromError で failed=true にし、以後は fallback（簡素な DefaultWelcomeHeader）を描く。
+// componentDidCatch はログ出力用。エラーバウンダリは現状クラスコンポーネントでしか書けないため class を使う。
+// これが無いと、凝ったヘッダーの描画バグ 1 つで CLI 全体が落ちてしまう。
 class WelcomeHeaderBoundary extends Component<
   { fallback: ReactNode; children: ReactNode },
   { failed: boolean }

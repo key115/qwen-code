@@ -11,6 +11,16 @@ import { useUIState } from '../contexts/UIStateContext.js';
 import { useTaskRegistry } from '../contexts/TaskRegistryContext.js';
 import { dismissTask } from '../utils/taskActions.js';
 
+// 【補足】このファイルの役割: `/tasks`（別名 `/bg`, `/background`）と `/workflows` コマンドの定義。
+// `/tasks` はバックグラウンドタスク（サブエージェント、シェル、ワークフロー等）の一覧パネルを開く。
+// `/workflows` はセッションレール（AgentSessionRail）でワークフロータスクを閲覧する画面に切り替える。
+
+// 【補足】UnifiedTaskPanel に最新の状態を渡すためのラッパーコンポーネント。
+// コマンドの action は 1 回しか呼ばれないので、そこで tasks を渡すと値が固定されてしまう。
+// React コンポーネント内で useUIState()/useTaskRegistry() フックを使うことで、
+// タスクの状態が変わるたびに再描画され、常に最新の一覧が表示される。
+// 「閉じる/削除」操作は utils/taskActions.ts の dismissTask() に委譲する
+// （終了済みならレジストリから削除、実行中なら停止など、状態に応じて処理が変わる）。
 function UnifiedTaskPanelWithState({
   onClose,
 }: {

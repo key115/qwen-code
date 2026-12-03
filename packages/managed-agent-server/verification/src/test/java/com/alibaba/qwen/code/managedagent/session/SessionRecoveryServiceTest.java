@@ -39,6 +39,25 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: control-plane の session/SessionRecoveryService（セッションの「復旧ビュー」判定）の単体テスト。
+// 復旧ビューは「このセッションで次のターンを始めてよいか（nextTurnAllowed）」と状態 state
+// （ready / recovering / awaiting_evidence / cleanup_pending / operator_required）・理由コード reasonCode・
+// 利用可能な操作 actions（recheck=再確認、cancel=取り消し、continueInNewSession=新セッションで続行）を返す。
+// 呼び出し口: query()（API の照会）、projection()（セッション情報への埋め込み）、recheck()（運用者の再確認操作）。
+// テストの構成:
+//   - DB: H2 インメモリ DB に、判定が読む最小限のテーブル（ma_session_head=ジャーナルの先頭状態、ma_turn、
+//     ma_session_record、ma_resource(_ref)=後片付け義務、ma_public_event=公開イベント）だけを手書きで作る。
+//   - モック: ManagedAgentService（読み取り権限）、AgentStateStore（ターン記録）、HarnessCoordinator（復旧ドライバー）、
+//     HarnessConnector（Harness＝エージェント実行ランタイムへの問い合わせ inspectRecovery 等）。
+//   - RecoveryStatus(state, reasonCode, promptId, inputSettled, continuationReady, nextTurnAllowed) は Harness が返す復旧状態。
+// 用語:
+//   - 封印（seal / SEALED）: セッションの書き込み主体（writer）が作業を閉じた状態。sealCleanly() で「きれいな封印」を作る。
+//   - 印（stamp, wake_seal_revision）: 封印時に「そのリビジョンで未処理入力/バックグラウンド作業を確認済み」と証明した値。
+//   - ネイティブ終端（native terminal）: Harness 自身が出したターン終了イベント（source_key 付き・is_terminal=1）。
+//   - cold / warm レプリカ: Harness のキャッシュ（接続 attachment）を持たない / 持つサーバー。どちらでも同じ答えを
+//     返すこと（永続状態を優先すること）が多くのテストの主題。
+//   - verifyNoInteractions(harness, coordinator): Harness に問い合わせず永続状態だけで判定できたことの確認。
+// 設計資料: docs/design/2026-11-18-managed-suspension-recovery-view.md
 class SessionRecoveryServiceTest {
     private final ManagedAgentService sessions = mock(ManagedAgentService.class);
     private final AgentStateStore store = mock(AgentStateStore.class);
@@ -53,6 +72,8 @@ class SessionRecoveryServiceTest {
     private JdbcTemplate jdbc;
     private SessionRecoveryService service;
 
+    // 【補足】テストごとに一意な H2 DB を作り、ma_session_head に「ACTIVE で READY」の 1 行を入れる。
+    // 既定ではターンなし（findLatestTurns が空）で、読み取り権限チェックは常に session を返す。
     @BeforeEach
     void setup() {
         var source = new JdbcDataSource();
@@ -88,6 +109,7 @@ class SessionRecoveryServiceTest {
         service = new SessionRecoveryService(sessions, store, coordinator, harness, new com.alibaba.qwen.code.managedagent.persistence.JdbcSessionRecoveryRepository(jdbc), mock(JdbcManagedSessionStore.class));
     }
 
+    // 【補足】一度も実行されていない空のセッション（ヘッド行なし・boot/epoch なし）は、何も読み込まずに ready。
     @Test
     void anEmptyNeverExecutedSessionIsReadyWithoutLoadingAnything() {
         jdbc.update("DELETE FROM ma_session_head");
@@ -101,6 +123,8 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】Harness に束縛済み（boot/epoch のどちらかあり）なのにヘッド行が無いセッションは、Harness のキャッシュが
+    // ready と言っても信用せず operator_required（証拠なし）にする。Harness には問い合わせすらしない。
     @ParameterizedTest
     @ValueSource(strings = {"boot", "epoch", "both"})
     void aBoundSessionWithoutItsNativeHeadCannotUseEvenAWarmReadyCache(String identity) {
@@ -134,6 +158,7 @@ class SessionRecoveryServiceTest {
                 + " is_wake_pending = 0, wake_head_revision = 5");
     }
 
+    // 【補足】きれいに封印されたセッションは、Harness の証拠なしで ready になる（基本形）。
     @Test
     void aCleanlySuspendedSessionIsReadyWithoutHarnessEvidence() {
         sealCleanly();
@@ -147,6 +172,7 @@ class SessionRecoveryServiceTest {
     // or a later writer acquisition has already cleared it.
     // 保留中のターンは、封印の証明が最新の場合も、後から書き込み権を取得した主体がすでに証明を消した
     // 場合も、実行中として表示する。
+    // 【補足】ツール実行待ちで保留（HARNESS_ACTION_PARKED）されたターンは、印の有無にかかわらず recovering / turn_active。
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void anActionParkedTurnReportsItsActiveTurnWithoutHarnessEvidence(boolean certified) {
@@ -163,6 +189,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】封印済みでも起床保留（is_wake_pending=1）で印が無ければ、未処理入力の有無が証明されていないので ready にしない。
     @Test
     void aSealedHeadWhoseWakeProjectionStillOwesProofIsNotReady() {
         sealCleanly();
@@ -173,6 +200,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】起床保留でも、現在のリビジョン（5）の印があれば ready（入力は次のターンとして処理できる）。
     @Test
     void aSealStampedSuspensionWithAnUnattemptedInputIsReadyRightAfterItsSeal() {
         sealCleanly();
@@ -183,6 +211,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】読み込み拒否で印が消された場合は ready にしない（見た目は封印済みでも証明が無い）。
     @Test
     void aStampClearedByARefusedLoadIsNotReady() {
         sealCleanly();
@@ -196,6 +225,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.reasonCode()).isEqualTo("recovery_evidence_unavailable");
     }
 
+    // 【補足】古いリビジョン（4）の印は現在の状態の証明にならない。
     @Test
     void aStampForAnOlderRevisionIsNotReady() {
         sealCleanly();
@@ -204,6 +234,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】起床の投影が古いリビジョン（4）までしか確認していなければ ready にしない。
     @Test
     void aSealedHeadWhoseWakeProofCoversAnOlderRevisionIsNotReady() {
         sealCleanly();
@@ -213,6 +244,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.reasonCode()).isEqualTo("recovery_evidence_unavailable");
     }
 
+    // 【補足】封印済みでも、未完了のターン行・稼働中のランタイム記録・未解決の後片付け義務のいずれかが残っていれば ready にしない。
     @ParameterizedTest
     @ValueSource(strings = {"turn", "runtime", "cleanup"})
     void aSealedHeadThatStillOwesDurableWorkIsNotReady(String obligation) {
@@ -237,12 +269,14 @@ class SessionRecoveryServiceTest {
     // フェーズ3b §4.8。バックグラウンドの証拠を実行単位で調べた書き込み主体が、封印したリビジョンで
     // その結果を証明する。そのため証明済みのバックグラウンド実行と後片付け義務が未確定でも、
     // 制御プレーンはセッションを準備完了と判定できる。証明がなければ同じ行は引き続き準備完了を妨げる。
+    // 【補足】稼働中のランタイム記録と、REFERENCED な後片付け義務（HOSTED_CLEANUP）を DB に入れるヘルパー。
     private void oweBackgroundWork() {
         jdbc.update("INSERT INTO ma_session_record VALUES ('tenant', 'session', 'DOMAIN', 'ready')");
         jdbc.update("INSERT INTO ma_resource VALUES ('tenant', 'session', 'debt', 'REFERENCED')");
         jdbc.update("INSERT INTO ma_resource_ref VALUES ('debt', 'tenant', 'session', 'HOSTED_CLEANUP')");
     }
 
+    // 【補足】バックグラウンド作業を証明済み（wake_seal_background=1）の印があれば、残作業があっても ready。
     @Test
     void aBackgroundCertifiedSealIsReadyWhileItsRunAndDebtAreUnsettled() {
         sealCleanly();
@@ -258,6 +292,7 @@ class SessionRecoveryServiceTest {
     // scan resumes it at its due time; its own owed cleanup is certified work.
     // S4（#18149）。起床処理で開始され保留中のターンにはターン行がなく、予定時刻に起床の走査が再開
     // する。自身に残った後片付けは証明の対象に含まれる作業である。
+    // 【補足】起床で保留されたターン（wake_seal_parked_owner='wake'）の印が最新なら ready。印が古くなると不可。
     @Test
     void aWakeParkedSealIsReadyWhileItsTurnOwesCleanup() {
         sealCleanly();
@@ -272,6 +307,7 @@ class SessionRecoveryServiceTest {
         assertThat(service.query("tenant", "actor", "session").nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】同じ残作業でも、バックグラウンド証明なし（=0）なら ready にしない。
     @Test
     void anUncertifiedSealStillBlocksOnTheSameBackgroundWork() {
         sealCleanly();
@@ -282,6 +318,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.reasonCode()).isEqualTo("recovery_evidence_unavailable");
     }
 
+    // 【補足】古いリビジョンのバックグラウンド証明は適用しない。
     @Test
     void aBackgroundCertificateForAnOlderRevisionDoesNotApply() {
         sealCleanly();
@@ -291,6 +328,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】バックグラウンド証明があっても、未完了のターン行は免除されない。
     @Test
     void aBackgroundCertificateNeverExcusesAnUnsettledTurn() {
         sealCleanly();
@@ -301,6 +339,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】終了済みの実行記録と、解放済み（RELEASED）の義務は残作業に数えない。
     @Test
     void aSettledRecordAndAConfirmedDebtDoNotBlockTheSealedHeadProof() {
         sealCleanly();
@@ -320,11 +359,14 @@ class SessionRecoveryServiceTest {
     // still prove that the Harness settled this Turn.
     // #17538。レプリカに稼働中の証拠がなくても、ネイティブの終端記録があれば Harness がこのターンを
     // 確定したことを証明できる。
+    // 【補足】指定した source_key を持つ、ターン "turn" の終端イベントを ma_public_event に入れるヘルパー。
     private void terminalEvent(String sourceKey) {
         jdbc.update("INSERT INTO ma_public_event VALUES ('tenant', 'session', 'turn', 'SESSION', 1, ?)",
                 sourceKey);
     }
 
+    // 【補足】Harness の接続を持たないレプリカでも、ネイティブ終端イベントがあれば終了済みターンを ready と判定する。
+    // query() と projection() の結果が一致し、cleanup の再確認も呼ばないことを確認する。
     @ParameterizedTest
     @CsvSource(value = {"COMPLETED,", "CANCELLED,", "FAILED,model_rate_limited"})
     void aReplicaWithoutTheAttachmentReadsANativeTerminalAsReady(String status, String code) {
@@ -339,6 +381,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】制御プレーンが出した終端（source_key が null）は Harness の確定の証拠にならない。
     @Test
     void aControlPlaneTerminalIsNotNativeSettlement() {
         turn("FAILED", "managed_runtime_recovery_blocked");
@@ -349,6 +392,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】source_key があっても is_terminal=0 のイベントは終端の証拠にならない。
     @Test
     void aNonTerminalSourceKeyEventIsNotNativeSettlement() {
         turn("COMPLETED", null);
@@ -359,6 +403,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】別ターン（other-turn）の終端イベントは、最新ターンの確定の証拠にならない。
     @Test
     void anotherTurnsNativeTerminalDoesNotSettleTheLatestTurn() {
         turn("COMPLETED", null);
@@ -369,6 +414,8 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】接続を持つレプリカで、所有者の状態が読めない（例外）・別プロンプトの状態が返る場合は、
+    // ネイティブ終端があっても ready にしない（生きた証拠が矛盾/不明なら安全側）。
     @ParameterizedTest
     @ValueSource(strings = {"throw", "foreign"})
     void anUnreadableOwnerStatusWithANativeTerminalIsNotReadiness(String mode) {
@@ -389,6 +436,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】接続なしの読み取り（inspectUnattachedRecovery）が失敗/別プロンプトの場合も、終端による代替判定を使わない。
     @ParameterizedTest
     @ValueSource(strings = {"throw", "foreign"})
     void unreadableUnattachedStatusCannotUseTheNativeTerminalFallback(String mode) {
@@ -405,6 +453,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】ネイティブ終端があっても、永続的な残作業（ターン・ランタイム・後片付け）が残れば ready にしない。
     @ParameterizedTest
     @ValueSource(strings = {"turn", "runtime", "cleanup"})
     void aNativeTerminalThatStillOwesDurableWorkIsNotReady(String obligation) {
@@ -423,6 +472,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.reasonCode()).isEqualTo("recovery_evidence_unavailable");
     }
 
+    // 【補足】所有者レプリカが生きた証拠（cleanup_pending）を返す場合は、終端イベントよりそちらを優先する。
     @Test
     void theOwningReplicaKeepsItsLiveEvidenceOverANativeTerminal() {
         turn("COMPLETED", null);
@@ -436,6 +486,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】ネイティブ終端があっても、封印済みヘッドの起床保留の証明は別途必要。
     @Test
     void aSealedHeadStillNeedsItsOwnProofWithANativeTerminal() {
         sealCleanly();
@@ -447,6 +498,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】recheck もネイティブ終端があれば、セッションを開かず（cleanup 再確認もドライバー起動もせず）ready を返す。
     @Test
     void recheckAnswersANativeTerminalWithoutOpeningTheSession() {
         turn("FAILED", "model_rate_limited");
@@ -458,6 +510,8 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】応答できる Harness が無い cold レプリカでの recheck は 503 recovery_runtime_unavailable。
+    // Harness プール側の 503 例外はそのまま伝播させる。
     @Test
     void aColdRecheckNoHarnessCanServeSaysSo() {
         turn("FAILED", "failure");
@@ -473,6 +527,8 @@ class SessionRecoveryServiceTest {
         assertThatThrownBy(() -> service.recheck("tenant", "actor", "session", "turn")).isSameAs(pool);
     }
 
+    // 【補足】Harness が恒久的に復旧を断った場合（公開子セッション非対応）は 409 hosted_turn_recovery_declined
+    // （再試行しても無駄なので 503 ではない）。
     @Test
     void aTerminalCleanupDeclineIsNotARetriableUnavailable() {
         turn("FAILED", "failure");
@@ -488,6 +544,7 @@ class SessionRecoveryServiceTest {
                 });
     }
 
+    // 【補足】活性化の投影がジャーナルより遅れている（4 < 5）場合は awaiting_evidence / activation_projection_lagging（待てば進む）。
     @Test
     void aSealedHeadWithALaggingActivationProjectionWaits() {
         jdbc.update("UPDATE ma_session_head SET state = 'SEALED', activation_phase = 'released',"
@@ -499,6 +556,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】封印済みだが活性化が released でない場合は、慎重な（証拠ベースの）判定に留まり operator_required。
     @Test
     void aSealedHeadWithoutAReleasedActivationKeepsTheEvidenceDrivenArms() {
         // A bare writers:seal reaches this shape too, so it is not a sequence
@@ -514,6 +572,7 @@ class SessionRecoveryServiceTest {
         assertThat(recovery.nextTurnAllowed()).isFalse();
     }
 
+    // 【補足】Harness に古いキャッシュ（recovering）が残っていても、封印済みヘッドの証明で ready になる。
     @Test
     void aStaleCacheCannotOverrideTheSealedHeadProof() {
         sealCleanly();
@@ -525,6 +584,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】封印済みでも実行中のターンがあれば recovering / turn_active。
     @Test
     void anActiveTurnOnASealedHeadKeepsTheEvidenceDrivenArms() {
         sealCleanly();
@@ -535,6 +595,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】普通に実行中のターンは復旧エラーではない。cancel は可能だが recheck は提示せず、呼んでも拒否する。
     @Test
     void ordinaryRunningWorkDoesNotBecomeARecoveryErrorOrRecheckTarget() {
         turn("RUNNING", null);
@@ -550,6 +611,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】ランタイム復旧で止まった実行中ターンは awaiting_evidence。ターン ID と次回再確認時刻（nextRecheckAt）を返し、recheck を提示する。
     @Test
     void anUnknownActiveExecutionKeepsItsPublicIdentityAndExistingRecheck() {
         turn("RUNNING", AgentStateStore.RUNTIME_RECOVERY_BLOCKED);
@@ -562,6 +624,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】Harness 復旧で止まった実行中ターンの projection は、cold / warm どちらのレプリカでも同じ結果になる。
     @Test
     void activeRecoveryViewAgreesOnColdAndWarmReplicas() {
         turn("RUNNING", AgentStateStore.HARNESS_RECOVERY_BLOCKED);
@@ -579,6 +642,8 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】Harness 側の終端があっても、制御プレーン側のターンがまだ RUNNING なら recovering / turn_settlement_pending
+    // （制御プレーンのターン確定を待つ）。外部ワークスペースのセッションでも同じ。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void aHarnessResultStillWaitsForTheOriginalControlPlaneTurnToSettle(boolean external) {
@@ -592,6 +657,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】Harness 側で作業がまだ動いている間は、復旧の投影を返し続ける（RUNNING なら証拠なし、FAILED なら harness_work_active）。
     @ParameterizedTest
     @ValueSource(strings = {"RUNNING", "FAILED"})
     void nativeWorkKeepsARecoveryProjectionUntilItsOwnEvidenceSettles(String status) {
@@ -692,6 +758,7 @@ class SessionRecoveryServiceTest {
         verify(harness, never()).inspectRecovery(anyString(), anyString(), anyString());
     }
 
+    // 【補足】cold レプリカで過去の失敗ターンを見る場合、提示する操作は「証明付きの後片付け再確認」と新セッションでの続行のみ（取り消し不可）。
     @Test
     void aColdHistoricalFailureOnlyOffersAProofCheckedCleanupRecheck() {
         turn("FAILED", "managed_runtime_recovery_blocked");
@@ -705,6 +772,7 @@ class SessionRecoveryServiceTest {
         verify(harness, never()).recheckRecoveryCleanup(anyString(), anyString(), anyString());
     }
 
+    // 【補足】Harness 側の入力が未確定（inputs_unsettled）なら、後片付けの再確認は提示も実行もしない。
     @Test
     void aHistoricalFailureWithAnUnsettledNativeInputCannotRequestCleanup() {
         turn("FAILED", "managed_runtime_recovery_blocked");
@@ -719,6 +787,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】ワークフローで保留されたターンには自動再確認のドライバーがないので、cancel のみ提示する。
     @Test
     void aParkedWorkflowWithoutACancelHasNoAutomaticRecheckDriver() {
         turn("RUNNING", AgentStateStore.WORKFLOW_RECOVERY_BLOCKED);
@@ -728,6 +797,8 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】ready になる条件をスタブの連続した戻り値で 1 つずつ崩して確認する。順に:
+    // 別プロンプト / 入力未確定 / 続行不可（awaiting_evidence）/ operator_required / state なし → すべて不可、最後の完全な ready だけ可。
     @Test
     void readyNeedsTheOriginalNativeTerminalAndAnAdmissibleContinuation() {
         turn("FAILED", "failure");
@@ -749,6 +820,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】ネイティブ終端があっても、Java（制御プレーン）側のターンが CANCELLING の間は確定待ち。
     @Test
     void nativeReadyStillWaitsForTheActiveJavaTurnToSettle() {
         turn("CANCELLING", null);
@@ -760,6 +832,8 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness);
     }
 
+    // 【補足】ジャーナルに記録された BLOCKED_EXECUTION（元の実行が証明できない）は、Harness の読み取りで解除されず、
+    // recheck の対象にもならない。DB の値も書き換えない。
     @Test
     void anOriginalJournalBlockCannotBeResetByAHarnessRead() {
         turn("FAILED", "failure");
@@ -778,6 +852,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】Harness の読み取りが失敗しても ready にはしない（失敗は「証明なし」として扱う）。
     @Test
     void aReadFailureCannotGrantReadiness() {
         turn("FAILED", "failure");
@@ -795,6 +870,7 @@ class SessionRecoveryServiceTest {
         verify(harness, never()).recheckRecoveryCleanup(anyString(), anyString(), anyString());
     }
 
+    // 【補足】外部ワークスペースのセッションで、接続ありの読み取りと接続なしの読み取りが同じ結果になる。
     @Test
     void attachedAndUnattachedReadsAgreeForAHistoricalFailure() {
         turn("FAILED", "failure");
@@ -812,6 +888,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】外部ワークスペースの実行中ターンは、Harness に問い合わせず永続状態から判定する。
     @Test
     void anActiveExternalTurnUsesDurableRecoveryWithoutQueryingTheHarness() {
         turn("RUNNING", AgentStateStore.RUNTIME_RECOVERY_BLOCKED);
@@ -825,6 +902,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】復旧操作の権限（operator）がない閲覧者は照会はできるが、recheck / cancel は提示されず、呼ぶと 403 の例外が伝わる。
     @Test
     void readerCanInspectButCannotRecheckOrCancel() {
         turn("RUNNING", AgentStateStore.RUNTIME_RECOVERY_BLOCKED);
@@ -840,6 +918,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】古いターン ID を指定した recheck は「ターンが変わった」として拒否し、新しいターンを誤って起こさない。
     @Test
     void staleTurnRecheckCannotWakeTheNewTurn() {
         turn("CANCELLING", null);
@@ -849,6 +928,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator);
     }
 
+    // 【補足】recheck は既存の復旧ドライバー（coordinator.recheckRecovery）を起こすだけで、新たな読み込みや後片付けはしない。
     @Test
     void recheckOnlyWakesTheOriginalExistingRecoveryDriver() {
         turn("CANCELLING", null);
@@ -860,6 +940,7 @@ class SessionRecoveryServiceTest {
         verify(harness, never()).recheckRecoveryCleanup(anyString(), anyString(), anyString());
     }
 
+    // 【補足】後片付けの再確認は、元の入力が確定済み（inputSettled=true）のときだけ Harness に依頼する。
     @Test
     void cleanupRecheckRequiresTheOriginalSettledInput() {
         turn("FAILED", "failure");
@@ -873,6 +954,8 @@ class SessionRecoveryServiceTest {
         verify(harness).recheckRecoveryCleanup("tenant", "session", "private-prompt");
     }
 
+    // 【補足】受付前に取り消されたターン（Harness に届いていない）は、自分のプロンプトではなくセッション全体の証拠（promptId=null）
+    // で判定する。公開されるターン ID は元のまま。
     @Test
     void aCancellationBeforeAdmissionUsesSessionEvidenceAndKeepsItsPublicTurn() {
         cancelBeforeAdmission();
@@ -891,6 +974,7 @@ class SessionRecoveryServiceTest {
         verify(harness, never()).recheckRecoveryCleanup(anyString(), anyString(), anyString());
     }
 
+    // 【補足】接続を持たないレプリカでは、接続が必要な後片付け再確認を提示しない。
     @Test
     void cleanupStatusOnAReplicaDoesNotAdvertiseAnAttachmentBackedRecheck() {
         cancelBeforeAdmission();
@@ -903,6 +987,8 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】受付前取り消し後の後片付け再確認は、Harness 側で確定した直前のプロンプト（prior-prompt）を対象にする。
+    // 古いターン ID 指定は拒否。完了後は ready になる。
     @Test
     void cleanupRecheckAfterCancellationBeforeAdmissionUsesTheSettledHarnessPrompt() {
         cancelBeforeAdmission();
@@ -928,6 +1014,8 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】受付前取り消しだからといって、欠けている復旧の証明（読めない・未確定・未準備・プロンプト不明）を補ってはくれない。
+    // どのケースも ready にも recheck 可能にもならない。
     @ParameterizedTest
     @ValueSource(strings = {"unavailable", "unsettled", "unready", "no-prompt"})
     void cancellationBeforeAdmissionDoesNotSupplyMissingRecoveryProof(String cut) {
@@ -955,6 +1043,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】受付の応答が失われた（実は Harness に届いていた）場合、セッションの証拠がそのターン自身のプロンプトを指していれば ready。
     @Test
     void aLostAdmissionReplyStillRecoversThroughTheTurnsOwnPrompt() {
         cancelBeforeAdmission();
@@ -969,6 +1058,7 @@ class SessionRecoveryServiceTest {
         verify(harness, never()).inspectRecovery("tenant", "session", "private-prompt");
     }
 
+    // 【補足】同上の状況での後片付け再確認は、そのターン自身のプロンプトを対象にする。
     @Test
     void cleanupRecheckAfterALostAdmissionReplyTargetsTheTurnsOwnPrompt() {
         cancelBeforeAdmission();
@@ -990,6 +1080,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】受付済みの印（submissionAttempted か harness epoch）が 1 つでもあれば、証拠の照会は自分のプロンプトを対象にする。
     @ParameterizedTest
     @CsvSource(value = {"CANCELLED,true,NONE", "CANCELLED,false,epoch", "FAILED,false,NONE"},
             nullValues = "NONE")
@@ -1010,6 +1101,7 @@ class SessionRecoveryServiceTest {
         verify(harness, never()).inspectRecovery("tenant", "session", null);
     }
 
+    // 【補足】受付後に取り消されたターンも、自分のプロンプトで照会する。
     @Test
     void cancellationAfterAdmissionStillInspectsItsOwnPrompt() {
         turn("CANCELLED", null);
@@ -1020,6 +1112,7 @@ class SessionRecoveryServiceTest {
         verify(harness).inspectRecovery("tenant", "session", "private-prompt");
     }
 
+    // 【補足】cold レプリカでの終了済みターンの recheck は、元のプロンプトだけを証明付き後片付けに委ねる（結果確認までは operator_required）。
     @Test
     void aColdTerminalRecheckDelegatesOnlyItsOriginalPromptToProofCheckedCleanup() {
         turn("FAILED", "failure");
@@ -1031,6 +1124,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】後片付けが拒否された（スタブなしで false）場合、ready にもならずドライバーも起こさない。
     @Test
     void aColdCleanupRefusalCannotGrantReadinessOrWakeATurnDriver() {
         turn("FAILED", "failure");
@@ -1042,6 +1136,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】後片付け後に元のプロンプトの ready を Harness が明示的に返して初めて ready になる。
     @Test
     void coldCleanupOnlyBecomesReadyAfterAffirmativeOriginalNativeEvidence() {
         turn("FAILED", "failure");
@@ -1056,6 +1151,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(coordinator);
     }
 
+    // 【補足】既に ready のターンへの recheck は何もしない（冪等）。
     @Test
     void aRepeatedRecheckAfterTheOriginalTurnIsReadyHasNoEffect() {
         turn("FAILED", "failure");
@@ -1066,6 +1162,11 @@ class SessionRecoveryServiceTest {
         verify(harness, never()).recheckRecoveryCleanup(anyString(), anyString(), anyString());
     }
 
+    // 【補足】recheck 中にドライバー（coordinator または cleanup）とターン確定が競合するケースを、ラッチで処理を止めて再現する:
+    //   1. recheck を別スレッドで開始し、ドライバー呼び出しの中で停止させる
+    //   2. その間にターン記録を書き換える（確定して ready / 新ターンに変わった / 未確定 / BLOCKED）
+    //   3. ドライバーは false を返して再開 → recheck は元の対象を読み直して判定する
+    // 期待: ready なら ready を返し、それ以外は「ターンが変わった」/「元の作業が無い」で拒否。新ターンを誤って起こさない。
     @ParameterizedTest
     @CsvSource({"coordinator,CANCELLED,ready", "coordinator,COMPLETED,ready", "cleanup,COMPLETED,ready",
             "coordinator,ACCEPTED,changed", "cleanup,ACCEPTED,changed",
@@ -1131,6 +1232,7 @@ class SessionRecoveryServiceTest {
         }
     }
 
+    // 【補足】読み取り権限のない（他テナント・不可視の）セッションは、証拠の読み取り前に拒否される。
     @Test
     void foreignOrInvisibleSessionsNeverReachTheirEvidence() {
         when(sessions.requireReadableSession("foreign", "actor", "session"))
@@ -1141,6 +1243,7 @@ class SessionRecoveryServiceTest {
         verifyNoInteractions(harness, coordinator, store);
     }
 
+    // 【補足】指定状態・エラーコードのターン "turn"（プロンプト private-prompt）を最新ターンとしてスタブする。
     private TurnRecord turn(String state, String code) {
         var turn = record("turn", state, code);
         when(store.findLatestTurns("tenant", List.of("session"))).thenReturn(Map.of("session",
@@ -1149,6 +1252,8 @@ class SessionRecoveryServiceTest {
         return turn;
     }
 
+    // 【補足】受付前に取り消されたターンを作る: ターン記録は CANCELLED・submissionAttempted=false・epoch なし。
+    // ma_turn には別の完了済み行を入れておく（セッションには過去の実績がある）。
     private void cancelBeforeAdmission() {
         jdbc.update("INSERT INTO ma_turn VALUES ('tenant', 'session', 'COMPLETED', TRUE, 'epoch')");
         var cancelled = new TurnRecord("tenant", "session", "turn", "private-prompt", List.of(),
@@ -1159,6 +1264,7 @@ class SessionRecoveryServiceTest {
         when(store.findTurn("tenant", "session", "turn")).thenReturn(Optional.of(cancelled));
     }
 
+    // 【補足】テスト用 TurnRecord を作る。"turn" 以外の ID は new-prompt を持つ。実行中の状態なら completedAt は null。
     private static TurnRecord record(String turnId, String state, String code) {
         return new TurnRecord("tenant", "session", turnId, "turn".equals(turnId) ? "private-prompt" : "new-prompt", List.of(),
                 "digest", state, true, "epoch", 1L, null, null, 3, 3, 0, 10_000L,

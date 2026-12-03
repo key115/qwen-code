@@ -17,10 +17,17 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ManagedActivityDiagnosticProjection.reduce() のうち、中身を読めない（opaque、外部保存）
+// ツール結果について、tool.receipt（結果の受領）と tool.measured（実行時間などの計測値の公開）が
+// どう組み合わさるかを検証する単体テスト。計測値の形式は core 側の契約フィクスチャ
+// packages/core/src/managed-runtime/contracts/managed-tool-measurements-v1.fixtures.json を読み込んで使う。
+// 状態はメモリ上の Fixture（State 実装）に保持する。
 class ManagedActivityPublicationProjectionTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String EXECUTION = "publication-execution";
 
+    // 【補足】外部保存の受領は既知の証跡を保ち、LINKS に受領した結果の参照（_receiptOutcomeRef）を丸ごと記録する。
+    // 同じ受領を再適用しても集計は変わらない（冪等）。
     @Test
     void opaqueReceiptPreservesKnownEvidenceAndBindsItsCompleteReference() throws Exception {
         Fixture fixture = new Fixture("success");
@@ -36,6 +43,8 @@ class ManagedActivityPublicationProjectionTest {
         assertThat(fixture.summary()).isEqualTo(summary);
     }
 
+    // 【補足】計測イベントは対応する受領が先にコミットされていないと拒否される（"matching committed receipt"）。
+    // 受領後は計測が集計に 1 回だけ加算され、同じ計測を再適用しても二重計上しない。
     @Test
     void opaqueMeasurementNeedsItsReceiptAndContributesOnlyOnce() throws Exception {
         Fixture fixture = new Fixture("unknown");
@@ -51,6 +60,8 @@ class ManagedActivityPublicationProjectionTest {
         assertThat(fixture.summary().path("tools")).isEqualTo(tools);
     }
 
+    // 【補足】ダイジェストが同じでもリソース ID が違う別リソースを指す計測は、受領と一致しないとして拒否し、
+    // 集計も受領の参照も変えない。ダイジェストだけで照合すると、別リソースにすり替えられてしまうため。
     @Test
     void anotherOpaqueResourceWithTheSameDigestCannotReplaceTheReceipt() throws Exception {
         Fixture fixture = new Fixture("unknown");
@@ -67,6 +78,11 @@ class ManagedActivityPublicationProjectionTest {
                 .isEqualTo(fixture.outcomeRef);
     }
 
+    // 【補足】テスト用の状態と操作をまとめたフィクスチャ。
+    // - コンストラクタ: edit ツールの要求事実（実行状態は引数 execution）と集計・証跡リンクを登録し、
+    //   70KiB の外部保存結果（outcome）と、契約フィクスチャから作ったインラインの計測リソース（measurement）を用意する。
+    // - receipt(): sequence 2 の tool.receipt を適用。measure(ref): sequence 3 の tool.measured を適用。
+    // - find/put は deepCopy で出し入れし、テスト側が取得した JSON を書き換えても状態に影響しないようにしている。
     private static final class Fixture implements ManagedActivityDiagnosticProjection.State {
         private final Map<String, JsonNode> rows = new HashMap<>();
         private final Map<String, StoredResource> resources = new HashMap<>();

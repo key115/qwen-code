@@ -16,7 +16,16 @@ import {
 } from './shadowedRuleDetection.js';
 import type { PermissionRules } from '../manager/decision/index.js';
 
-/** A rule set with only the buckets a case cares about filled in. */
+// 【補足】このファイルの役割: shadowedRuleDetection.ts の単体テスト。
+// 「書いても決して効かない allow ルール」（到達不能ルール）の検出と、その周辺ヘルパー
+// （ソースの共有判定・表示名・ルール抽出）を検証する。
+// 例: deny に "Bash"（Bash 全体）があると、allow の "Bash(git:*)" は deny が先に評価されるため永遠に使われない。
+// 本番では /permissions 画面（packages/harness/cli/src/ui/components/permissions/AddPermissionRules.tsx）で
+// ユーザーに警告を出すのに使われる。
+// PermissionRules の形: { allow: { <ソース名>: ['ルール文字列', ...] }, deny: {...}, ask: {...} }
+
+/** A rule set with only the buckets a case cares about filled in. （各テストケースが関心を持つ区分（allow/deny/ask）だけを埋めたルール集合を作る） */
+// 【補足】Partial<T> は T の全プロパティを省略可能にする型。スプレッド構文 `...overrides` で既定値を上書きする。
 function makeRules(overrides: Partial<PermissionRules> = {}): PermissionRules {
   return { allow: {}, deny: {}, ask: {}, ...overrides };
 }
@@ -25,6 +34,9 @@ describe('shadowedRuleDetection', () => {
   // ========================================================================
   // Source Classification
   // ========================================================================
+  // ソースの分類
+  // 【補足】ルールの出所が「チームで共有される設定」（プロジェクト設定・管理者ポリシー・コマンド）か、
+  // 「個人の設定」（ユーザー設定・ローカル設定・セッション・CLI 引数）かを判定する。修正案の文言などに影響する。
 
   describe('isSharedSettingSource', () => {
     it('should return true for projectSettings', () => {
@@ -59,6 +71,8 @@ describe('shadowedRuleDetection', () => {
   // ========================================================================
   // Source Display
   // ========================================================================
+  // ソースの表示名
+  // 【補足】UI に表示する人間向けの名前（'userSettings' → 'user settings' など）を確認する。
 
   describe('permissionRuleSourceDisplayString', () => {
     it('should return readable names', () => {
@@ -79,6 +93,9 @@ describe('shadowedRuleDetection', () => {
   // ========================================================================
   // Rule Extraction
   // ========================================================================
+  // ルールの抽出
+  // 【補足】ソース別のマップから、ルール文字列（例: 'Bash(git:*)'）をパースして
+  // { source, ruleBehavior, ruleValue: { toolName: 'Bash', ruleContent: 'git:*' } } の平坦な配列に変換する処理。
 
   describe('getAllowRules', () => {
     it('should extract allow rules from context', () => {
@@ -147,6 +164,9 @@ describe('shadowedRuleDetection', () => {
   // ========================================================================
   // detectUnreachableRules
   // ========================================================================
+  // 到達不能ルールの検出
+  // 【補足】検出対象は「ツール全体の deny/ask」×「内容指定付きの allow」の組み合わせ。
+  // shadowType は覆い隠している側の種類、shadowedBy はその原因となったルール、fix は修正案の文言。
 
   describe('detectUnreachableRules', () => {
 
@@ -190,6 +210,7 @@ describe('shadowedRuleDetection', () => {
       expect(result[0].shadowType).toBe('ask');
     });
 
+    // 【補足】deny と ask の両方が覆い隠す場合は、より強い deny を原因として 1 件だけ報告すること。
     it('should prefer deny over ask when both shadow', () => {
       const ctx = makeRules({
         allow: {
@@ -207,6 +228,7 @@ describe('shadowedRuleDetection', () => {
       expect(result[0].shadowType).toBe('deny');
     });
 
+    // 【補足】内容指定のない allow（'Bash' 全体）は検出対象外。ツール全体同士の衝突は別の問題として扱う。
     it('should not flag tool-wide allow rules (no content)', () => {
       const ctx = makeRules({
         allow: {
@@ -233,6 +255,7 @@ describe('shadowedRuleDetection', () => {
       expect(result).toHaveLength(0);
     });
 
+    // 【補足】ask ルールの出所が個人設定でも共有設定でも、同様に検出されること。
     it('should flag shell ask rules from personal settings', () => {
       const ctx = makeRules({
         allow: {
@@ -260,6 +283,7 @@ describe('shadowedRuleDetection', () => {
       expect(result[0].shadowType).toBe('ask');
     });
 
+    // 【補足】修正案に、原因のルール種別（deny rule）と出所の表示名（project settings）が含まれること。
     it('should include fix suggestions', () => {
       const ctx = makeRules({
         allow: {

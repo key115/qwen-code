@@ -15,6 +15,13 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: 常駐ワークスペースの退役処理（ResidentWorkspaceRetirementService.reclaim）が、
+// Kubernetes の Pod 削除猶予期限（grace deadline: deletionTimestamp と deletionGracePeriodSeconds）が
+// まだ将来を指している場合でも正しく完了できることを確認する単体テスト。
+// 【補足】Kubernetes では Pod を削除すると、まず deletionTimestamp（猶予の期限）が設定され、
+// コンテナが終了するまでオブジェクトが残る。期限前にコンテナとボリュームの後始末が終わることは普通にあるので、
+// 「期限がまだ先だから」という理由で回収を拒否してはいけない、というのがこのテストの主旨。
+// DB は H2 のインメモリ DB を MySQL 互換モードで使い、Kubernetes API は ResidentRetirementFixture のモックを使う。
 class ResidentWorkspaceGraceDeadlineTest {
     private ResidentRetirementFixture fixture;
 
@@ -26,6 +33,10 @@ class ResidentWorkspaceGraceDeadlineTest {
         fixture.ready();
     }
 
+    // 【補足】検証内容: 削除猶予期限が 27 秒後（猶予 30 秒）の状態で reclaim しても、
+    // コンテナとボリュームの後始末が完了していれば退役は RELEASED まで進むこと。
+    // try/catch で例外を捕まえているのは、失敗時に「どの状態で止まったか」（DRAINING / RESERVED）も
+    // 合わせて検証し、原因を分かりやすくするため。
     @Test
     void normalCleanupCanFinishBeforeTheGraceDeadline() {
         var api = prepared();
@@ -47,6 +58,10 @@ class ResidentWorkspaceGraceDeadlineTest {
         assertThat(fixture.store().inspect(fixture.request).state()).isEqualTo("RELEASED");
     }
 
+    // 【補足】検証内容: 後始末の受領記録（cleanup receipt）を保存した後で、Kubernetes API 側が同じ Pod の
+    // 削除期限を短縮（猶予 0 秒、resourceVersion 更新）しても、保存済みの受領記録は有効なままで
+    // 退役が RELEASED まで完了すること。
+    // 2 回目の Pod 読み取りのタイミングで metadata を書き換えることで、処理途中の変化を模擬している。
     @Test
     void savedCleanupAllowsTheApiToShortenTheDeletionTimestamp() {
         var api = prepared();
@@ -78,6 +93,12 @@ class ResidentWorkspaceGraceDeadlineTest {
         assertThat(fixture.store().inspect(fixture.request).state()).isEqualTo("RELEASED");
     }
 
+    // 【補足】reclaim の前提状態を作る共通手順:
+    // 1. preparePlatform(): ノード・Lease・VolumeAttachment など「まだボリュームが使用中」の状態を作る。
+    // 2. begin(): 退役を開始（DRAINING）。
+    // 3. prepareReclamation(): resourceVersion "10" を基準として回収準備を記録。
+    // 4. deletePod(): resourceVersion "11" で Pod 削除を要求。
+    // 戻り値は以降の呼び出しで使う Kubernetes API クライアントのモック。
     private com.alibaba.qwen.code.runtimebroker.provisioning.kubernetes.KubernetesHttpRuntimeClient prepared() {
         fixture.preparePlatform();
         fixture.store().begin(fixture.request);

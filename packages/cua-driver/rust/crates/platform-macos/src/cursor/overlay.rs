@@ -58,6 +58,21 @@
 //! 用い、MoveTo と ClickPulse は座標が番兵値なら瞬時に位置を合わせる。
 //! 下の apply_command_base を呼ぶ箇所を参照。
 
+// 【補足】このファイルの役割:
+// - エージェントの操作位置を示す「仮想カーソル」を、画面全体を覆う透明・クリック透過の
+//   NSWindow に描画する macOS 実装。セッションごとに別のカーソル（色・ラベル付き）を持てる。
+// - 主な呼び出し元:
+//   - crates/platform-macos/src/lib.rs: 起動時に init() と start_on_main_thread() を呼ぶ
+//   - tools/click.rs・move_cursor.rs・drag.rs・type_text.rs 等: 操作前に animate_cursor_to() で
+//     カーソルを目的地まで動かし、到着を await してから実際のクリック等を行う
+//   - tools/mod.rs: session_end フックで remove_cursor() を呼ぶ
+//   - pip/mod.rs: initialize_appkit_on_main_thread() / run_appkit_main_loop() を再利用
+// - スレッド構成（重要）: 呼び出し側（tokio のスレッド）→ send_command() → チャネル →
+//   描画スレッド（render_loop）がアニメーションを計算して画像化 → メインスレッドへ dispatch して
+//   CALayer に反映。AppKit の UI 操作はメインスレッドでしか行えないため、このような分担になっている。
+// - アニメーション計算そのものは共通クレート cursor_overlay（crates/cursor-overlay）にあり、
+//   ここは macOS 固有のウィンドウ管理・重なり順（z-order）・画像変換を担当する。
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,6 +96,9 @@ use indexmap::IndexMap;
 // 新しいアニメーションが置き換えるのは同じキーの以前の待機者だけ
 // なので、並行するセッションの通知を取り消すことはない。
 
+// 【補足】カーソルキー → 到着通知の送信側（oneshot::Sender）の表。animate_cursor_to() が登録し、
+// 描画スレッドが経路終了時に arrival_fire() で通知する。oneshot は「1 回だけ値を送れる」チャネルで、
+// Java の CompletableFuture を完了させるイメージに近い。
 static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<()>>>> =
     Mutex::new(None);
 
@@ -107,6 +125,13 @@ fn arrival_fire(key: &CursorKey) {
 // ── Global overlay state ──────────────────────────────────────────────────
 // オーバーレイ全体の状態
 
+// 【補足】以下はプロセス全体で共有するグローバル状態:
+// - CMD_TX / CMD_RX_CELL: ツール側 → 描画スレッドへのコマンドチャネル（容量 4096 の同期チャネル）
+// - RENDER: 全カーソルの描画状態（RenderMap）。描画スレッドとツール側の双方が Mutex 越しに触る
+// - STARTED: オーバーレイ（ウィンドウと描画スレッド）が起動済みか
+// - APPKIT_READY: NSApplication の初期化が済んでいるか
+// OverlayEnvelope は通常のコマンドと、「ここまでの描画反映が終わったら知らせて」という
+// Flush 要求を同じチャネルで順序どおりに運ぶための包み（enum）。
 type FlushSender = tokio::sync::oneshot::Sender<Result<(), String>>;
 
 enum OverlayEnvelope {
@@ -245,6 +270,9 @@ fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
     }
 }
 
+// 【補足】チャネルから取り出した 1 件を処理する。Command は apply_msg() に渡し、
+// Flush は送信側を flushes に溜めておく。溜めた Flush は、そのフレームの画像が
+// メインスレッドで CALayer に反映された後に完了通知される（dispatch_set_layer_contents）。
 fn apply_envelope(
     map: &mut RenderMap,
     message: OverlayEnvelope,
@@ -284,6 +312,10 @@ pub fn init(cfg: CursorConfig) {
             ended: std::collections::HashSet::new(),
         });
     });
+    // 【補足】core 側（プラットフォーム非依存のコード）が発行するカーソルイベント
+    // （セッションラベル設定、操作の開始/終了、テーマ選択）を受け取り、
+    // OverlayCommand に変換して send_command() でこのオーバーレイへ流すコールバックを登録する。
+    // これにより core はこのファイルに直接依存せずにカーソル表示を操作できる。
     cua_driver_core::cursor_events::install_cursor_event_sink(std::sync::Arc::new(
         |event: cua_driver_core::cursor_events::CursorEvent| {
             use cua_driver_core::cursor_events::{CursorEvent, CursorEventPhase};
@@ -335,6 +367,8 @@ pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
     if key.is_empty() {
         return;
     }
+    // 【補足】try_send は満杯なら即座に失敗して戻る（ブロックしない）。結果は意図的に捨てる。
+    // init() 前（CMD_TX 未設定）なら何もしない。
     if let Some(tx) = CMD_TX.get() {
         let _ = tx.try_send(OverlayEnvelope::Command(OverlayMsg::Cmd(
             KeyedOverlayCommand { key, cmd },
@@ -399,6 +433,9 @@ pub fn remove_cursor(key: CursorKey) {
     }
     // Teardown must survive a full best-effort animation queue.
     // アニメーション用のキューが満杯でコマンドが入り切らなくても、終了処理は確実に実行する必要がある。
+    // 【補足】削除は「RENDER に直接適用」と「チャネル経由の Remove 送信」の両方を行う。
+    // 直接適用でキューが満杯でも確実に消し、チャネル経由の Remove は、キュー内でこれより前に
+    // 並んでいる同じキーのコマンドが処理された後に終了済み記録（tombstone）を確実に効かせるため【推測】。
     if let Some(map) = RENDER.lock().unwrap().as_mut() {
         apply_msg(map, OverlayMsg::Remove(key.clone()));
     }
@@ -577,6 +614,14 @@ fn seed_start_in_map(map: &mut RenderMap, key: &CursorKey, target_x: f64, target
 /// 作成直後で画面外にあるカーソルは seed_start_if_sentinel で
 /// 先に画面内へ置くため、最初の操作から滑らかに移動する。
 /// 以前は ClickPulse によって即座に位置が変わるだけで、AX のみの実行では動きが見えなかった。
+// 【補足】処理の流れ:
+// 1. 番兵座標（画面外）にある新規カーソルなら、目的地の左上に開始点を置く
+// 2. カーソルが有効かつ画面内にあるか確認（無効ならすぐ戻る）
+// 3. oneshot チャネルを作って送信側を ARRIVAL_TX に登録
+// 4. MoveTo コマンドを送信
+// 5. 描画スレッドが経路終了時に通知するまで await する（同じキーで新しいアニメーションが
+//    始まった場合も古い待機者に通知されるので、永久に待ち続けることはない）
+// 呼び出し元: tools/click.rs, tools/move_cursor.rs, browser/platform.rs など、操作の直前。
 pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
     // Empty key is the explicit no-cursor sentinel → nothing to animate.
     // 空のキーは明示的に「カーソルなし」を示すため、動かす対象がない。
@@ -634,6 +679,8 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
     let _ = rx.await;
 }
 
+// 【補足】オーバーレイが起動済みか。Acquire は Release で書かれた値と、それ以前の書き込みが
+// 見えることを保証するメモリ順序（Java の volatile 読み取りに近い）。
 pub fn is_started() -> bool {
     STARTED.load(Ordering::Acquire)
 }
@@ -645,6 +692,9 @@ pub async fn flush_on_main_thread() -> Result<(), String> {
     if !APPKIT_READY.load(Ordering::Acquire) {
         return Ok(());
     }
+    // 【補足】描画スレッドが動いていればチャネル経由で Flush を送り、前に並んだコマンドの描画反映まで待つ。
+    // 動いていなければメインキューに直接 flush を送る。queue.send() はチャネル満杯時にブロックしうるので
+    // spawn_blocking で別スレッドに逃がしている（async 関数内でスレッドをブロックしないため）。
     let (sender, receiver) = tokio::sync::oneshot::channel();
     if is_started() {
         let queue = CMD_TX
@@ -663,6 +713,12 @@ pub async fn flush_on_main_thread() -> Result<(), String> {
         .map_err(|_| "native UI flush was interrupted")?
 }
 
+// 【補足】NSApplication を初期化する。MainThreadMarker::new() はメインスレッド以外では None になり、
+// エラーで戻る（型でメインスレッドを保証する objc2 の仕組み）。
+// setActivationPolicy: 2 は Prohibited（Dock に出さず前面化もしない）、1 は Accessory
+// （Dock に出ないがウィンドウは持てる）。起動直後のアクティブ化を禁止状態で消化してから
+// Accessory に切り替え、ドライバーがユーザーの作業中アプリからフォーカスを奪わないようにしている。
+// 呼び出し元: start_appkit()、pip/mod.rs。
 pub fn initialize_appkit_on_main_thread() -> Result<(), String> {
     let _main =
         objc2_foundation::MainThreadMarker::new().ok_or("native UI requires the OS main thread")?;
@@ -690,6 +746,8 @@ pub fn initialize_appkit_on_main_thread() -> Result<(), String> {
     Ok(())
 }
 
+// 【補足】AppKit のイベントを最大 32 件・約 2 ms だけ処理する。NSApplication.run() を使わず
+// 自前のループで少しずつ回すことで、アプリが勝手に再アクティブ化されるのを避ける。
 unsafe fn pump_appkit_events(app: *mut objc2::runtime::AnyObject, wait_seconds: f64) {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
@@ -719,6 +777,8 @@ unsafe fn pump_appkit_events(app: *mut objc2::runtime::AnyObject, wait_seconds: 
     let _: () = msg_send![app, updateWindows];
 }
 
+// 【補足】メインスレッドで永久に AppKit のイベントを回し続ける（戻らない）。
+// autoreleasepool で各周回の Objective-C 一時オブジェクトを解放する。
 pub(crate) fn run_appkit_main_loop() {
     if initialize_appkit_on_main_thread().is_err() {
         return;
@@ -882,6 +942,7 @@ impl RenderState {
     }
 }
 
+// 【補足】どれか 1 つでもアニメーション中のカーソルがあれば、描画ループを 60 fps で回す必要がある。
 fn render_map_needs_frame_tick(map: &RenderMap) -> bool {
     map.cursors.values().any(RenderState::needs_frame_tick)
 }
@@ -889,6 +950,10 @@ fn render_map_needs_frame_tick(map: &RenderMap) -> bool {
 // ── AppKit / CGImage plumbing ─────────────────────────────────────────────
 // AppKit と CGImage の描画処理
 
+// 【補足】オーバーレイウィンドウを作って描画スレッドを起動する（メインスレッド専用）。
+// 手順: AppKit 初期化 → メイン画面のサイズと倍率取得 → 透明・クリック透過の NSWindow 作成 →
+// レイヤー設定 → RenderMap に画面サイズを記録 → 受信側を取り出して描画スレッドを起動。
+// 呼び出し元: start_on_main_thread()。
 unsafe fn start_appkit() -> Result<(), String> {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
@@ -931,6 +996,7 @@ unsafe fn start_appkit() -> Result<(), String> {
         let allocated: *mut AnyObject = msg_send![class!(NSWindow), alloc];
         // NSWindowStyleMaskBorderless = 0
         // NSBackingStoreBuffered = 2
+        // 枠なしウィンドウ（styleMask 0）、バッファ付きバックストア（backing 2）を指定する。
         let w: *mut AnyObject = msg_send![allocated,
             initWithContentRect: screen_frame
             styleMask: 0u64
@@ -969,6 +1035,8 @@ unsafe fn start_appkit() -> Result<(), String> {
     // 管理する（dispatch_pin_above と描画ループの再配置処理を参照）。
     let _: () = msg_send![win, setLevel: 0i64];
     // NSWindowCollectionBehaviorCanJoinAllSpaces(1<<0) | FullScreenAuxiliary(1<<8) | Stationary(1<<4)
+    // すべての操作スペース（Spaces）に表示し、フルスクリーンアプリの上にも重ね、
+    // Mission Control でも動かないウィンドウにするフラグの組み合わせ。
     let _: () = msg_send![win, setCollectionBehavior: (1u64 | (1<<8) | (1<<4))];
     let _: () = msg_send![win, setReleasedWhenClosed: false];
     let _: () = msg_send![win, setHidesOnDeactivate: false];
@@ -1031,6 +1099,14 @@ unsafe fn start_appkit() -> Result<(), String> {
     Ok(())
 }
 
+// 【補足】描画スレッド本体（start_appkit() が std::thread::spawn で起動）。1 周の流れ:
+// 0. 待機: アニメーション中でなければ rx.recv() でコマンドが来るまでブロック（アイドル時の CPU 節約）。
+//    ホバー確認が必要なら 80 ms のタイムアウト付きで待つ
+// 1. 段階 1: RENDER をロックし、溜まったコマンドを全部適用して全カーソルの時間を進める
+// 2. 到着したカーソルの animate_cursor_to() に通知し、必要なら重なり順を再設定（pin）する
+// 3. 段階 2: 全カーソルを 1 枚の pixmap に合成し、CGImage に変換してメインスレッドで CALayer に反映
+// 4. フレーム周期（16 ms）に合わせて sleep
+// チャネルの送信側がすべて破棄されたら（Disconnected）ループを抜ける。
 fn render_loop(
     layer_ptr: usize,
     win_ptr: usize,
@@ -1291,6 +1367,7 @@ fn render_loop(
     }
 }
 
+// 【補足】実際のマウスカーソル（ユーザーのカーソル）の現在位置を、空の CGEvent から取得する。
 fn hardware_cursor_position() -> Option<(f64, f64)> {
     use core_graphics::event::CGEvent;
 
@@ -1300,6 +1377,8 @@ fn hardware_cursor_position() -> Option<(f64, f64)> {
     Some((location.x, location.y))
 }
 
+// 【補足】ユーザーの目に実際に見えている状態か（有効・表示中・画面内・フェードで消えていない）。
+// is_visible_for_session() などで使う。-50 は番兵座標（-200, -200）と画面内を区別するための閾値。
 fn cursor_is_externally_visible(state: &RenderState) -> bool {
     state.core.cfg.enabled
         && state.core.visible
@@ -1394,6 +1473,9 @@ fn dispatch_set_layer_contents(
     }
 }
 
+// 【補足】GCD（Grand Central Dispatch）のメインキューに処理を送り、そこで CATransaction.flush で
+// 保留中の描画を反映してから完了を通知する。Box::into_raw で sender をヒープに置いて C の void* として渡し、
+// コールバック側で Box::from_raw で所有権を取り戻す（Rust の値を C の API に通す定番の手法）。
 fn dispatch_flush(sender: FlushSender) {
     #[link(name = "dispatch", kind = "dylib")]
     extern "C" {
@@ -1594,6 +1676,9 @@ impl ZOrderEnforcer for MacZOrderEnforcer {
 ///
 /// 乗算済み RGBA の tiny_skia::Pixmap から CGImage を作成する。
 /// 保持参照が一つ増えたポインターを返すので、呼び出し元が解放しなければならない。
+// 【補足】tiny_skia（Rust 製 2D 描画ライブラリ）の画像を macOS の CGImage に変換する。
+// 戻り値の usize は CGImage への生ポインタ（スレッド間で受け渡すため整数で持つ）。
+// ピクセルデータはコピーして CGDataProvider に所有させ、CGImage 解放時にコールバックで解放する。
 fn pixmap_to_cgimage(pixmap: &tiny_skia::Pixmap) -> Option<usize> {
     let w = pixmap.width() as usize;
     let h = pixmap.height() as usize;
@@ -1618,7 +1703,7 @@ fn pixmap_to_cgimage(pixmap: &tiny_skia::Pixmap) -> Option<usize> {
     // 今回は前者を使う。
     // 0x4000 の 32 ビットビッグエンディアン指定では、メモリ内のバイト順が成分順と一致する。
     // 合わせた値 0x4001 により tiny-skia のバイト列が正しい RGB チャンネルに対応する。
-    const BITMAP_INFO: u32 = 0x0001 | 0x4000; // kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    const BITMAP_INFO: u32 = 0x0001 | 0x4000; // kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big （乗算済み RGBA かつビッグエンディアン）
 
     // Release callback: CGDataProvider calls this when it is done with the buffer.
     // `info` is the Box<Vec<u8>> we passed as the `info` argument below.
@@ -1679,15 +1764,15 @@ fn pixmap_to_cgimage(pixmap: &tiny_skia::Pixmap) -> Option<usize> {
         let img = CGImageCreate(
             w,
             h,
-            8,  // bits_per_component
-            32, // bits_per_pixel
+            8,  // bits_per_component （1 成分あたりのビット数）
+            32, // bits_per_pixel （1 ピクセルあたりのビット数）
             bytes_per_row,
             cs,
             BITMAP_INFO,
             provider,
             std::ptr::null(),
             false,
-            0, // kCGRenderingIntentDefault
+            0, // kCGRenderingIntentDefault （既定のレンダリングインテント）
         );
 
         CGColorSpaceRelease(cs);
@@ -1722,6 +1807,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    // 【補足】メインスレッド以外から起動しようとすると、AppKit に触れる前にエラーで拒否されることを確認する。
     #[test]
     fn embedded_start_rejects_a_non_main_thread_before_appkit() {
         let result = std::thread::spawn(start_on_main_thread).join().unwrap();
@@ -1731,6 +1817,8 @@ mod tests {
         );
     }
 
+    // 【補足】遅延作成されるカーソルの設定に、セッションのキーが cursor_id として引き継がれることを確認する
+    // （色などセッション固有の見た目はこの ID から決まる）。
     #[test]
     fn keyed_render_state_carries_the_session_color_identity() {
         let state = render_state_for_key(&CursorConfig::default(), "session-blueprint");
@@ -1758,6 +1846,8 @@ mod tests {
         }
     }
 
+    // 【補足】テスト用ヘルパー。window() は重なり順判定用のウィンドウ情報、empty_map() は
+    // default カーソルだけを持つ 100×100 の RenderMap を作る（グローバルの RENDER や AppKit を使わない）。
     fn empty_map() -> RenderMap {
         let mut cursors = IndexMap::new();
         cursors.insert(
@@ -1774,6 +1864,8 @@ mod tests {
         }
     }
 
+    // 【補足】Remove の後に Flush を送ったとき、カーソルは即座に消えるが、Flush の完了通知は
+    // フレームの反映（flushes の送信）まで保留されることを確認する。
     #[test]
     fn flush_receipt_stays_pending_until_the_removed_cursor_frame_is_applied() {
         let mut map = empty_map();
@@ -1886,6 +1978,7 @@ mod tests {
         assert_eq!(map.cursors.len(), before);
     }
 
+    // 【補足】後から作られるセッションカーソルが、起動時に選ばれたテーマを引き継ぐことを確認する。
     #[test]
     fn lazily_created_cursors_inherit_the_selected_theme() {
         let mut map = empty_map();
@@ -1955,6 +2048,8 @@ mod tests {
         );
     }
 
+    // 【補足】終了済みキーへのコマンドは捨てられ、Revive で終了済み記録が消えること、
+    // Revive 直後はまだカーソルを作らず（遅延作成）、次のコマンドで初めて作られることを確認する。
     #[test]
     fn explicit_revival_clears_tombstone_and_recreates_lazily() {
         let mut map = empty_map();

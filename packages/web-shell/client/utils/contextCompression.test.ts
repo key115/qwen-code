@@ -10,6 +10,15 @@ import {
   parseContextCompressionMeta,
 } from './contextCompression';
 
+// 【補足】このファイルの役割: utils/contextCompression.ts の単体テスト。
+// `/compress` は会話履歴を LLM に要約させてトークン数を減らす（コンテキスト圧縮）コマンド。
+// daemon は ACP（Agent Client Protocol）で英文の結果メッセージを流し、それに付随して
+// 構造化メタデータ（phase: progress / noop / notice / done とトークン数）を送る。
+// parseContextCompressionMeta() はそのメタデータを防御的に検証して取り出す。daemon は
+// Web Shell と別のリリース周期で更新されるため、形式が想定外なら undefined を返し、
+// 呼び出し側は従来どおり英文をそのまま表示するフォールバックに回る。
+// formatCompressionTokens() はトークン数を UI 言語の桁区切りで整形する。
+
 describe('parseContextCompressionMeta', () => {
   it('reads a progress frame', () => {
     expect(parseContextCompressionMeta({ phase: 'progress' })).toEqual({
@@ -37,6 +46,8 @@ describe('parseContextCompressionMeta', () => {
     expect(parseContextCompressionMeta(value)).toBeUndefined();
   });
 
+  // 【補足】done（完了）フレームは圧縮前後のトークン数と、それぞれが推定値かどうかのフラグ、
+  // 任意の警告文を持つ。出力ではそれらを result オブジェクトにまとめ直す。
   it('reads a done frame with explicit estimate flags', () => {
     expect(
       parseContextCompressionMeta({
@@ -77,6 +88,9 @@ describe('parseContextCompressionMeta', () => {
     });
   });
 
+  // 【補足】不正な入力はすべて undefined（＝メタデータなし扱い）になることを確認する。
+  // 'a finite-check dodge' は NaN のように typeof では number だが有限でない値で、
+  // 数値チェックをすり抜けないかを見ている。
   it.each([
     ['null', null],
     ['a string', 'done'],
@@ -127,6 +141,9 @@ describe('formatCompressionTokens', () => {
     expect(formatCompressionTokens(99799, true, 'zh-CN')).toBe('~99,799');
     // A language that groups differently from the host locale: this can only
     // pass if the argument is really what formats the number.
+    // （訳）実行環境のロケールと桁区切りが異なる言語（ドイツ語は `.` 区切り）。引数の言語で
+    // 本当に整形している場合にだけこのテストは通る。
+    // 【補足】第 2 引数 true は推定値を意味し、先頭に `~` が付く（TUI のバナーと同じ表記）。
     expect(formatCompressionTokens(263195, false, 'de')).toBe('263.195');
   });
 });

@@ -68,6 +68,16 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: SSH ランタイム方式の「相互運用（interop）受け入れ試験」。
+// モックではなく、本物の部品を組み合わせて端から端まで動かす:
+// - テスト内で専用の sshd（OpenSSH サーバー）を 127.0.0.1 の空きポートで起動し、使い捨ての鍵ペアで接続する。
+// - リモート側では、ビルド済みの Qwen Code CLI（packages/cli/dist/index.js）の managed-runtime-bootstrap と
+//   本物の HTTP ワーカー（Node.js プロセス）が動く。
+// - ブローカー側は SshConnectionManager・SshRuntimeProvisioner・RuntimeBrokerService と H2 インメモリ DB。
+// 検証するのは主に「ブローカーが落ちた・SSH 接続が切れた・応答が失われた」といった障害後に、
+// ワーカーを二重起動せず、元のワーカーを引き継ぎ、停止の証明（drain receipt）を正しく残せるか。
+// 実行には sshd・ssh-keygen・node と CLI のビルドが必要なため、システムプロパティ
+// -Dqwen.ssh.interop=true を付けたときだけ有効になる（@EnabledIfSystemProperty）。
 /** Opt-in loopback SSH acceptance using private keys, real bootstrap and real HTTP workers.
  * 明示的に有効にしたときだけ行う、ループバック SSH の受け入れ試験。
  * 秘密鍵、本物のブートストラップと HTTP ワーカーを使う。
@@ -75,6 +85,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @DisabledOnOs(OS.WINDOWS)
 @EnabledIfSystemProperty(named = "qwen.ssh.interop", matches = "true")
 class SshRuntimeInteropTest {
+    // 【補足】テスト全体で共有する状態。sshd=起動した SSH サーバー、crashedBroker=「クラッシュするブローカー」役の子 JVM、
+    // root=一時ディレクトリの実パス、controlSocket=最後に確立したマスター接続の制御ソケット、
+    // workerPids=後片付けで確実に kill するワーカーの PID、masterStarts=マスター接続（ssh -N）の確立回数。
     @TempDir
     Path temporary;
     private Process sshd;
@@ -88,6 +101,16 @@ class SshRuntimeInteropTest {
     private final List<Long> workerPids = new ArrayList<>();
     private final AtomicInteger masterStarts = new AtomicInteger();
 
+    // 【補足】各テストの前に、ローカルで完結する SSH 環境を一式組み立てる。手順:
+    // 1. 制御ディレクトリは /tmp 直下に短い名前で作る（Unix ソケットのパス長上限（約 100 文字）を超えないため）【推測】。
+    // 2. CLI のビルド成果物と node の実行パスを確認し、ssh-keygen でホスト鍵とクライアント鍵（ed25519）を作る。
+    // 3. 公開鍵認証のみ・127.0.0.1 のみ・ポート転送可の sshd 設定を書いて起動し、接続できるまで最大 100 回待つ。
+    // 4. known_hosts と ssh_config を書き、ホスト別名 qwen-ssh-interop で厳格なホスト鍵検証付きの接続ができるようにする。
+    // 5. ワークスペース（original.txt 入り）と、それを許可ルートに持つ SshRuntimeNode を用意する。
+    // 6. ブローカー側の公開（publication）エンドポイント役の HttpServer を起動する。
+    //    - /publications/probe: 逆方向転送の疎通確認用。
+    //    - /internal/hosted-shell-publisher/v1: シェルツールの出力公開（prepare/finalize）役。
+    //      「起動しなかった（not_started）」シェルの finalize だけを受け付け、出力の捕捉は行わない。
     @BeforeEach
     void setUp() throws Exception {
         root = temporary.toRealPath();
@@ -170,6 +193,10 @@ class SshRuntimeInteropTest {
         publications.start();
     }
 
+    // 【補足】後片付け。実プロセスを使うので、テストが失敗してもプロセスやソケットを残さないことが重要。
+    // 1. クラッシュ役の子 JVM と公開用 HTTP サーバーを止める。
+    // 2. リモート状態ディレクトリの pid.json からワーカー PID を集め、引数に root を含む（＝このテストのもの）プロセスだけ強制終了する。
+    // 3. 残っているマスター接続に `ssh -O exit` を送り、sshd を止め、制御ディレクトリを削除する。
     @AfterEach
     void tearDown() throws Exception {
         if (crashedBroker != null && crashedBroker.isAlive()) {
@@ -225,6 +252,15 @@ class SshRuntimeInteropTest {
         }
     }
 
+    // 【補足】古いブローカーの JVM がシャットダウンフックも走らずに即死（Runtime.halt）した後、
+    // 新しいブローカーが生き残ったマスター接続とワーカーを引き継げることを確認する。手順:
+    // 1. このプロセスでリソースの意図（ensure, launch=false）を作って DB に保存し、起動用の要求（launch=true）を組み立てる。
+    // 2. 制御ソケットが消えるのを待ってから、別 JVM の CrashLauncher に要求を渡す。
+    //    CrashLauncher はマスター接続を張ってワーカーを起動・attest し、PID を出力して halt する。
+    // 3. 新しい connections で RuntimeBrokerService.acquire すると、マスター接続を新たに張らず（masterStarts=0）、
+    //    元の PID のワーカーを使い続け、ファイル読み取りツールが成功する。逆方向転送の疎通も確認する。
+    //    新しく張ると、古いマスターが掴んでいる逆方向転送ポートと衝突してしまう。
+    // 4. drain で止めると、一致する停止の受領証が DB に残り、ワーカープロセスが終了している。
     @Test
     void aNewBrokerAdoptsTheLiveMasterAfterTheOldJvmHaltsWithoutShutdownHooks() throws Exception {
         var source = source();
@@ -307,6 +343,9 @@ class SshRuntimeInteropTest {
         }
     }
 
+    // 【補足】起動済みワーカーを外部から強制終了（kill）した場合に、
+    // reconcile・provision・stopDrained のいずれも失敗し、ワーカーが再起動されないこと（PID が変わらず死んだまま）を確認する。
+    // 異常終了したワーカーについて「正常に停止した」という証明を作れてはいけない（作業途中の結果が失われた可能性があるため）。
     @Test
     void aKilledOriginalWorkerIsNeverRelaunchedAndCannotProduceACleanReceipt() throws Exception {
         try (var connections = connections()) {
@@ -340,6 +379,8 @@ class SshRuntimeInteropTest {
         }
     }
 
+    // 【補足】意図（INTENT）だけ記録して一度も起動していないリソースは、ワーカーを作らずに封印・退役（RETIRED）でき、
+    // 退役後は provision で起動できないことを確認する。不要になった予約を安全に片付けるための経路。
     @Test
     void aNeverLaunchedIntentCanBeSealedAndRetiredWithoutCreatingAWorker() throws Exception {
         try (var connections = connections()) {
@@ -363,6 +404,8 @@ class SshRuntimeInteropTest {
         }
     }
 
+    // 【補足】次の 2 つのテストは noStartShellAcknowledgement() を、通常（V3 publisher）と遅延ディスパッチ（deferred_v3）の
+    // 2 つの経路で実行する。
     @Test
     void noStartShellAcknowledgementRetiresTheOriginalWorkerAfterADroppedReply() throws Exception {
         noStartShellAcknowledgement(false);
@@ -373,6 +416,14 @@ class SshRuntimeInteropTest {
         noStartShellAcknowledgement(true);
     }
 
+    // 【補足】「起動されなかったシェル実行（not_started）」の ACK（受領確認）が失われた場合の後始末を確認する。手順:
+    // 1. 許可ルート外のディレクトリを指定したシェルコマンドを実行要求する → ワーカーは実行せず not_started で確定する。
+    //    deferred=true なら共有フィクスチャ（managed-tool-publication-v1.fixtures.json）から公開情報を組み立てて install し、
+    //    false なら V3 の hosted-shell publisher を install する。
+    // 2. 結果を DB に確定（settled）させた後、WorkspaceTransport が最初の ACK を失敗させる（応答喪失の模擬）。
+    //    そのため drain は失敗し、ワーカーは生きたまま（未 ACK の結果がある間は止めない）。
+    // 3. ブローカーを作り直して drain すると、ACK だけを 1 回再送し（ツールの再実行は 0 回）、ワーカーを止めて受領証を残す。
+    // ACK の再送でツールを再ディスパッチすると、副作用のある処理が二重実行される恐れがあるため、その回数も確認している。
     private void noStartShellAcknowledgement(boolean deferred) throws Exception {
         try (var connections = connections()) {
             var storage = registerStorage(connections);
@@ -469,6 +520,10 @@ class SshRuntimeInteropTest {
         }
     }
 
+    // 【補足】ワーカーは正常停止して停止証明（clean proof）も得たが、DB への受領証の書き込み前にブローカーが落ちた場合を確認する。
+    // 1. ファイル読み取りを実行・ACK し、drain の操作権を取って stopDrained で停止させる（受領証は DB に書かない＝消失の模擬）。
+    // 2. 新しいブローカーで drain すると、リモートに残る元の停止証明から受領証を復元し、状態を RELEASED にする。
+    // 3. このとき停止済みワーカーへの HTTP（ACK・実行）は一切行わない（既に終了しているので行えない）。
     @Test
     void rebuildsTheMissingSqlStopReceiptFromTheOriginalCleanProofWithoutHttpAcknowledgement() throws Exception {
         var source = source();
@@ -524,6 +579,13 @@ class SshRuntimeInteropTest {
         }
     }
 
+    // 【補足】通常運用に近いシナリオを確認する:
+    // 1. 逆方向転送でリモートからブローカーの公開エンドポイントに届くこと。
+    // 2. 1 ターン目でワーカーを起動してファイルを読み、Session を解放する。
+    // 3. マスター接続の ssh プロセスを SIGKILL し、制御ソケットが「古いファイルとして残った」状態を作る。
+    // 4. 2 ターン目の acquire では SSH を張り直すが、同じワーカー（同じ PID・同じエンドポイント）を再利用する。
+    // 5. drain 後は RELEASED と一致する受領証が残り、ワーカーは終了している。
+    // 6. ツール実行は 2 回だけ（ACK の再送で再実行しない）、ACK は最初の喪失分の再送を含め 3 回以上。
     @Test
     void reusesOneWorkerAcrossTurnsReconnectsSshAndRetriesOnlyDurableAcknowledgements() throws Exception {
         try (var connections = connections()) {
@@ -575,6 +637,10 @@ class SshRuntimeInteropTest {
         }
     }
 
+    // 【補足】リモートのワークスペースをストレージとして登録するヘルパー。
+    // probe でディレクトリの実体識別情報（identity: ホスト ID・device・inode 等）を取得し、
+    // テナントや storageId を加えたマーカーを register-storage でリモートに書き込む。
+    // 戻り値の SshRuntimeStorage は、以降のワーカー起動時に「同じディレクトリか」を検証するために使われる。
     private SshRuntimeStorage registerStorage(SshConnectionManager connections) {
         Map<String, Object> probe = connections.bootstrap(node, request("probe", Map.of("root", root.resolve("workspace").toString(),
                 "allowedRoots", node.allowedRoots())));
@@ -586,6 +652,9 @@ class SshRuntimeInteropTest {
                 Map.of("identity", identity, "marker", marker, "qwenVersion", probe.get("qwenVersion")));
     }
 
+    // 【補足】本物の ssh を実行する SshConnectionManager を作るヘルパー。
+    // 各 ssh コマンドの先頭（"ssh" の直後）に -F <テスト用 ssh_config> を差し込み、
+    // マスター接続の確立（-N）を数え、その制御ソケットのパスを controlSocket に記録する。
     private SshConnectionManager connections() {
         return new SshConnectionManager(publicationEndpoint(), controlDirectory,
                 (arguments, input, timeout) -> {
@@ -610,6 +679,8 @@ class SshRuntimeInteropTest {
         return source;
     }
 
+    // 【補足】read_file ツールで original.txt を読む実行を作成し、終了状態になるまで最大 100 回（50ms 間隔）ポーリングする。
+    // argsDigest は入力 JSON の SHA-256 で、ブローカーとワーカーが同じ引数を扱っていることの照合に使われる。
     private ToolExecutionRecord runFile(RuntimeBrokerService service, String runtime, String call) throws Exception {
         Map<String, Object> input = Map.of("file_path", "original.txt");
         String digest = "sha256:" + DigestUtils.sha256Hex(JsonCodec.encode(input));
@@ -623,6 +694,7 @@ class SshRuntimeInteropTest {
         return execution;
     }
 
+    // 【補足】managed-runtime-bootstrap へ送る JSON 要求を組み立てる（共通項目: プロトコル版・操作名・ノード ID・状態ディレクトリ）。
     private Map<String, Object> request(String operation, Map<String, Object> fields) {
         var request = new LinkedHashMap<>(fields);
         request.putAll(Map.of("protocolVersion", 1, "operation", operation, "nodeId", node.nodeId(),
@@ -630,12 +702,14 @@ class SshRuntimeInteropTest {
         return request;
     }
 
+    // 【補足】ポート 0 で一時的にソケットを開き、OS が割り当てた空きポート番号を得る。
     private static int port() throws IOException {
         try (ServerSocket socket = new ServerSocket(0)) {
             return socket.getLocalPort();
         }
     }
 
+    // 【補足】外部コマンドを実行し、10 秒以内に終了コード 0 で終わることを確認して出力（stdout+stderr）を返す。
     private static String command(List<String> arguments) throws Exception {
         Process process = new ProcessBuilder(arguments).redirectErrorStream(true).start();
         assertTrue(process.waitFor(10, TimeUnit.SECONDS), "Test command timed out");
@@ -644,14 +718,23 @@ class SshRuntimeInteropTest {
         return output;
     }
 
+    // 【補足】リモートシェル用にシングルクォートで囲む。値中の ' は '\'' に置き換える。
     private static String quote(String value) {
         return "'" + value.replace("'", "'\\''") + "'";
     }
 
+    // 【補足】SshConnectionManager が作る制御ソケットのファイル名（n + 16 桁の 16 進数）かどうかを判定する。
     private static boolean controlSocket(Path path) {
         return path.getFileName().toString().matches("n[0-9a-f]{16}");
     }
 
+    // 【補足】「クラッシュする古いブローカー」役として別 JVM で実行されるエントリーポイント。
+    // stdin の JSON（ノード設定・制御ディレクトリ・起動要求）を受け取り、
+    // 1. マスター接続を張ってワーカーを起動（launch）し、READY になるまで最大 60 秒 observe する。
+    // 2. リースを組み立てて登録し、HTTP で attest（期待どおりのワーカーか確認）する。
+    // 3. 結果（PID 等）を stdout に書き、Runtime.halt(0) で即座に終了する。
+    //    halt は System.exit と違いシャットダウンフックも close も実行しないため、
+    //    マスター接続やワーカーが後片付けされないまま残る「本当のクラッシュ」を再現できる。
     public static final class CrashLauncher {
         public static void main(String[] arguments) throws Exception {
             var fixture = JsonCodec.parseObject(System.in.readAllBytes(), "crash fixture");
@@ -694,10 +777,18 @@ class SshRuntimeInteropTest {
         }
     }
 
+    // 【補足】実プロセスや SSH を伴うため、待ち時間は長め（60 秒）にしている。
     private static <T> T await(CompletionStage<T> stage) throws Exception {
         return stage.toCompletableFuture().get(60, TimeUnit.SECONDS);
     }
 
+    // 【補足】HttpRuntimeTransport（本物の HTTP 通信）をラップするテスト用トランスポート。
+    // - acquire/release: Session 開始・終了時にワークスペースのコンテキストを install・有効化/無効化する。
+    // - execute: ツール実行の回数を数える（ACK 再送で再実行されていないかの確認用）。
+    // - acknowledgeV2/V3: ACK の前に結果が DB で確定済み（settled）であることを確認し、
+    //   loseFirstAcknowledgement=true なら最初の 1 回をわざと失敗させる（ACK 応答の喪失を模擬）。
+    //   結果の確定より先に ACK すると、ワーカー側が結果を捨てた後にブローカーが落ちたとき結果が失われるため。
+    // - control: プロバイダー制御は想定外なので失敗させる。
     private static final class WorkspaceTransport implements RuntimeTransport {
         private final HttpRuntimeTransport http;
         private final RuntimeBindingRepository bindings;

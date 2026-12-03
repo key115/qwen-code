@@ -21,6 +21,11 @@ import com.alibaba.fastjson2.annotation.JSONType;
 
 import org.apache.commons.lang3.Validate;
 
+// 【補足】このファイルの役割: method と params を持つ JSON-RPC メッセージ（リクエスト／通知）の基底クラス。
+// @JSONType(typeKey = "method", seeAlso = {...}) は fastjson2 のポリモーフィズム設定で、
+// 受信した JSON の "method" 値（例: "session/prompt"）を見て、seeAlso に列挙した具体クラスのうち
+// 同じ typeName を持つクラスに変換する。新しいメソッドを受信可能にするにはここへ追加が必要。
+// 受信処理は transport（ProcessTransport）から渡された行を session/Session.java などが解析する際に使われる。
 @JSONType(typeKey = "method", seeAlso = {
         AuthenticateRequest.class,
         ReadTextFileRequest.class,
@@ -58,10 +63,14 @@ public class MethodMessage<P> extends Message {
         this.params = params;
     }
 
+    // 【補足】既定コンストラクタで id にランダムな UUID を振る。
+    // リクエストはこの id で応答と対応付けられる（通知では id は本来不要だが、共通処理として付く）。
     public MethodMessage() {
         this.id = UUID.randomUUID().toString();
     }
 
+    // 【補足】method が空、params が null のときは Validate が例外（IllegalArgumentException / NullPointerException）を投げ、
+    // 不完全なメッセージを送ってしまうのを防ぐ。
     public MethodMessage(String method, P params) {
         this();
         Validate.notEmpty(method, "method can not be empty");

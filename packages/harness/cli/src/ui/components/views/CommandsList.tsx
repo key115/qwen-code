@@ -24,12 +24,22 @@ import {
 } from '../../i18n/index.js';
 import { useCommandDescriptionKeys } from '../../contexts/CommandDescriptionContext.js';
 
+// 【補足】このファイルの役割: `/commands` スラッシュコマンドで開く「コマンド一覧」ダイアログ。
+// 呼び出し元: packages/harness/cli/src/ui/commands/commandsCommand.tsx が
+// `<CommandsList onClose={() => context.ui.removeComponent()} />` を返し、画面に差し込む。
+// コマンドの一覧自体は UIStateContext（useUIState）の slashCommands から読む。
+// 種類（組み込み・MCP プロンプト・スキル・プラグインなど）ごとにタブを分け、
+// SettingsListPanel を「読み取り専用モード」で流用して検索付きリストとして表示する。
+
 interface CommandsListProps {
   onClose?: () => void;
 }
 
 /** Human-readable labels for each CommandKind. */
 // CommandKind ごとの分かりやすい表示名。
+// 【補足】Record<CommandKind, ...> は「すべての CommandKind をキーに持つオブジェクト」という型。
+// 新しい CommandKind が追加されたのにここへ書き忘れると、コンパイルエラーで気付ける。
+// 値は表示文字列そのものではなく i18n のメッセージキーで、描画時に getUiText で翻訳する。
 const KIND_LABEL_KEYS: Record<CommandKind, UiMessageKey> = {
   [CommandKind.BUILT_IN]: 'commands.kind.builtIn',
   [CommandKind.DYNAMIC]: 'commands.kind.dynamic',
@@ -55,8 +65,10 @@ const ORDERED_KINDS: CommandKind[] = [
   CommandKind.WORKFLOW,
 ];
 
+// 【補足】onTabChange で受け取るタブのキーは string 型なので、正しい CommandKind かを確かめるための集合。
 const ALL_KIND_VALUES = new Set<string>(ORDERED_KINDS);
 
+// 【補足】リストに一度に表示する最大件数。超えた分はスクロールで見る。
 const MAX_ITEMS_TO_SHOW = 10;
 
 /**
@@ -78,6 +90,8 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
   const getUiText = i18n.get;
   const { locale } = i18n;
   const builtinCommandDescriptionKeys = useCommandDescriptionKeys();
+  // 【補足】useMemo は「依存配列（第 2 引数）の値が変わったときだけ再計算する」React のフック。
+  // 再描画のたびに filter し直すのを避け、また同じ配列オブジェクトを返すことで下流の useMemo も無駄に動かないようにする。
   // Filter out hidden commands
   // 非表示のコマンドを除く。
   const visibleCommands = useMemo(
@@ -108,6 +122,8 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
     return { kindCounts: counts, initialTab: first };
   }, [visibleCommands]);
 
+  // 【補足】useState の初期値は最初の描画でだけ使われる。後から initialTab が変わっても
+  // activeTab は自動では追従しない（ユーザーが選んだタブを保つため）。
   const [activeTab, setActiveTab] = useState<CommandKind>(initialTab);
 
   // Build tabs (only show tabs that have commands)
@@ -157,6 +173,10 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
             ? cmd.displayName
             : cmd.name;
 
+        // 【補足】MCP プロンプトは内部名と別に表示名（displayName）を持つことがあるので、あればそちらを見せる。
+        // 別名（altNames）は右側の値欄に「/a, /b」の形で表示し、isGreyedOut で編集不可の見た目にする。
+        // 説明文は resolveCommandDescription が、組み込みコマンドなら翻訳キーから、
+        // それ以外ならコマンド自身の description から現在の言語で解決する【推測】。
         return {
           key: cmd.name,
           label: `/${shownName}`,
@@ -187,7 +207,10 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
     _item: SettingsDialogItem,
   ) => {};
   const noopClear = (_key: string, _item: SettingsDialogItem) => {};
+  // 【補足】SettingsListPanel は本来設定を編集するための部品で、これらのコールバックが必須引数になっている。
+  // 一覧表示では何も変更しないので空関数を渡す（引数名の先頭 _ は「使わない」ことを示す慣習）。
 
+  // 【補足】表示できるコマンドが 1 つもないときは、タブを出さず「コマンドがありません」とだけ表示する。
   if (visibleCommands.length === 0) {
     return (
       <BaseTabDialog
@@ -200,6 +223,8 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
     );
   }
 
+  // 【補足】通常表示。itemHeight={2} は「名前の行＋説明の行」で 1 項目 2 行という意味。
+  // minItemSlots に全タブ中の最大件数を渡し、タブ切り替えでダイアログの高さが伸び縮みしないようにする。
   return (
     <BaseTabDialog
       title={i18n.get('commands.title')}

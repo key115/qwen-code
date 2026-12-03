@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `@qwen-code/sdk/daemon` サブパスの入口（バレル barrel ファイル）。
+// SDK 利用者（packages/web-shell、VS Code 拡張、外部アプリなど）がデーモン（`qwen serve`）と
+// 通信するための公開 API を、各実装ファイルから再エクスポート（re-export）して 1 か所にまとめる。
+// - package.json の exports "./daemon" がビルド後の dist/daemon/index.js を指す。
+// - 主な中身: DaemonClient（HTTP クライアント）、DaemonSessionClient（セッション単位の購読）、
+//   events.ts のイベント型とリデューサー（reducer）、types.ts の API 型、UI 用ヘルパー。
+// - `export type { ... }` は型だけの再エクスポートで、JS 出力には何も残らない
+//   （ブラウザバンドルのサイズに影響しない）。値の export とは分けて書かれている。
+// ここに載っていない名前は SDK の公開面ではない（daemon-public-surface.test.ts で固定されている）。
+
 export type {
   ManagedPackageManifest,
   ManagedPackagePreparationRequest,
@@ -39,6 +49,7 @@ export {
   isSubagentSessionNotFound,
 } from './DaemonHttpError.js';
 // Transport abstraction layer
+// トランスポート（通信方式）の抽象化層
 export { DaemonTransportClosedError } from './DaemonTransport.js';
 export type {
   DaemonTransport,
@@ -58,6 +69,17 @@ export type { RestSseTransport } from './RestSseTransport.js';
 //     from '@qwen-code/sdk/daemon/transports';
 // The `NegotiateTransportOptions` *type* stays available from this barrel
 // for backward compatibility (type-only, no bundle cost).
+//
+// 日本語
+// negotiateTransport と具体的な ACP トランスポートクラスは意図的にここから再エクスポート
+// しない。このバレルから静的 import の連鎖でつながると、それらのフレーミング/SSE 処理の
+// コードが、サイズ上限をチェックしているブラウザ用バンドルに入り込んでしまうため
+// （`scripts/build.js` の MAX_DAEMON_BROWSER_BUNDLE_BYTES を参照）。代わりにオプトインの
+// `@qwen-code/sdk/daemon/transports` サブパス（`./transports.ts`）から提供する。こうすると
+// REST だけ使う利用者ではツリーシェイキング（tree-shaking）で除外され、再開可能な
+// ACP-over-HTTP を使いたい利用者は正式な import 経路を得られる（上の import 例を参照）。
+// `NegotiateTransportOptions` の *型* だけは後方互換のためこのバレルから引き続き使える
+// （型のみなのでバンドルサイズへの影響はない）。
 export type { NegotiateTransportOptions } from './negotiateTransport.js';
 export {
   WEB_SHELL_PWA_ASSETS,
@@ -123,6 +145,10 @@ export {
   // `scope === 'workspace'`, but the function lived in `events.ts`
   // and was never added to this barrel — SDK consumers had no public
   // import path. Now locked down by `daemon-public-surface.test.ts`.
+  // ワークスペース単位の予算（budget）イベント用ヘルパーを再エクスポートする。以前は
+  // イベントの JSDoc で「`scope === 'workspace'` の分岐にはこのヘルパーを使え」と案内して
+  // いたのに、関数は `events.ts` にあるだけでこのバレルに追加されておらず、SDK 利用者が
+  // 公開の import 経路を持たなかった。現在は `daemon-public-surface.test.ts` で固定されている。
   isWorkspaceScopedBudgetEvent,
   reduceDaemonAuthEvent,
   reduceDaemonAuthEvents,
@@ -299,6 +325,8 @@ export type {
   DaemonControlEvent,
   // Daemon-emitted resync
   // signal for SSE reconnects past the ring eviction boundary.
+  // デーモンが発行する再同期（resync）シグナル。SSE の再接続時に、要求された位置が
+  // リングバッファ（ring buffer）から既に追い出された（eviction）古い位置だった場合に送られる。
   DaemonStateResyncRequiredData,
   DaemonStateResyncRequiredEvent,
   DaemonMcpServerAddedData,
@@ -333,6 +361,8 @@ export type {
   DaemonKnownEventType,
   // MCP guardrail push-event types. See `mcp_guardrail_events`
   // capability tag and the `DaemonMcpGuardrailEvent` union below.
+  // MCP ガードレール（安全制限）のプッシュイベント型。`mcp_guardrail_events` の
+  // capability タグと、下の `DaemonMcpGuardrailEvent` ユニオン型を参照。
   DaemonMcpBudgetWarningData,
   DaemonMcpBudgetWarningEvent,
   DaemonMcpChildRefusedBatchData,
@@ -351,6 +381,7 @@ export type {
   DaemonPermissionAlreadyResolvedData,
   DaemonPermissionAlreadyResolvedEvent,
   // Multi-client permission coordination push events.
+  // 複数クライアント間で権限（permission）承認を調整するためのプッシュイベント。
   DaemonPermissionForbiddenData,
   DaemonPermissionForbiddenEvent,
   DaemonPermissionPartialVoteData,
@@ -402,6 +433,7 @@ export type {
   DaemonAuthDeviceFlowCancelledEvent,
   DaemonAuthEvent,
   // Daemon assist push (server-side ghost-text suggestion)
+  // デーモンからのアシスト通知（サーバー側で生成する入力補完のゴーストテキスト候補）
   DaemonAssistEvent,
   DaemonFollowupSuggestionData,
   DaemonFollowupSuggestionEvent,
@@ -411,12 +443,14 @@ export type {
   DaemonChannelDeliveryResultData,
   DaemonChannelDeliveryResultEvent,
   // Non-blocking prompt completion events
+  // ノンブロッキング（非同期受付）で送ったプロンプトの完了イベント
   DaemonTurnEvent,
   DaemonTurnCompleteData,
   DaemonTurnCompleteEvent,
   DaemonTurnErrorData,
   DaemonTurnErrorEvent,
   // A5 — side-channel session snapshot
+  // A5 — サイドチャネルで送られるセッションのスナップショット（状態の一括送信）
   DaemonSessionSnapshotData,
   DaemonSessionSnapshotEvent,
   DaemonDeviceFlowReducerState,

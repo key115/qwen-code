@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: バックグラウンドで動くサブエージェント（agent ツールを run_in_background: true で
+// 起動したもの）の結果表示に関する E2E テスト。
+// 流れ: ユーザーのターンで 2 つのサブエージェントをバックグラウンド起動 → ターン終了 → 後から各エージェントが
+// 完了すると、デーモンが「バックグラウンド通知ターン（background turn）」を自動で開始し、
+// 結果を受けたアシスタントの応答を流す。Web Shell はこれを新しいユーザーターンとして増やさず、
+// 元のユーザーターンの中に「ステップ」としてまとめ、最終回答だけを前面に出す。
+// 2 つ目のテストはサイドバーのセッション行に出る「バックグラウンドタスク実行中」インジケーターの表示を検証する。
 import { expect, test } from '@playwright/test';
 import type { DaemonEvent } from '@qwen-code/sdk/daemon';
 import {
@@ -13,6 +20,13 @@ import {
 test('keeps two returned agent results in one user turn with the final answer visible', async ({
   page,
 }, testInfo) => {
+  // 【補足】検証の流れ:
+  // 1. 準備: 詳細表示用に transcript / subagents / 子セッション load の各 API をモックする
+  // 2. ユーザーターン（2 つのバックグラウンドエージェント起動）を SSE で流して完了させる
+  // 3. agent-b → agent-a の順に完了通知ターンを流す（b の応答は途中経過、a の応答が最終回答）
+  // 4. ユーザー行は 1 つのまま。ステップを展開すると完了マーカーが返ってきた順に 2 つ並ぶ
+  // 5. 折りたたみ時は最終回答のみ表示、途中経過は隠れる
+  // 6. マーカーの「View details」で右パネルに子セッションの中身が開き、「Source」で元の位置へ戻る
   const scenario = createWebShellDaemonScenario();
   const daemon = await installMockDaemon(page, scenario, {
     baseURL: String(testInfo.project.use.baseURL),
@@ -21,6 +35,7 @@ test('keeps two returned agent results in one user turn with the final answer vi
   const childSessionId = 'rendering-agent-session';
   const detailEvidence =
     'Rendering detail: MessageList keeps both completion cards.';
+  // 【補足】transcript API: 親セッションの履歴（agent-b の起動ツール呼び出し）を返し、呼び出し回数を記録する。
   await page.route('**/session/**/transcript?*', async (route) => {
     transcriptRequests.push(route.request().url());
     await route.fulfill({
@@ -43,11 +58,14 @@ test('keeps two returned agent results in one user turn with the final answer vi
       },
     });
   });
+  // 【補足】ツール呼び出し ID から、そのサブエージェントが動いている子セッション ID を引く API。
   await page.route('**/session/**/subagents/call-agent-b', async (route) => {
     await route.fulfill({
       json: { sessionId: childSessionId, status: 'completed' },
     });
   });
+  // 【補足】子セッションの読み込み API。compactedReplay（圧縮済みの再生用履歴）に、ファイル読み取りと
+  // 回答を含む完了済みの会話を入れておき、詳細パネルで表示されることを確認する。
   await page.route(`**/session/${childSessionId}/load`, async (route) => {
     await route.fulfill({
       json: {
@@ -88,6 +106,7 @@ test('keeps two returned agent results in one user turn with the final answer vi
   });
   await page.goto(`/session/${scenario.sessionId}`);
   await daemon.sse.waitForConnection(scenario.sessionId);
+  // 【補足】SSE イベント ID の連番。`++sequence` は加算後の値を使う前置インクリメント。
   let sequence = 0;
   await daemon.sendEvent(
     userTextEvent('Investigate ownership and rendering', {
@@ -135,6 +154,10 @@ test('keeps two returned agent results in one user turn with the final answer vi
     'Ownership and rendering findings are complete. The final answer includes both results.';
   const intermediateAnswer =
     'Rendering is understood; ownership is still being investigated.';
+  // 【補足】各エージェントの完了を通知ターンとして流す。update() は agent_message_chunk イベントを作って送る関数で、
+  // _meta.source でメッセージの種類（完了通知 / 通知ターン開始 / 生の結果 / アシスタントの応答）を表し、
+  // backgroundTurn・backgroundTask でどのタスクのどのターンか（元のユーザーターン sourceTurnId）を紐づける。
+  // qwenDiscreteMessage: true は【推測】チャンクを前のメッセージに連結せず独立したメッセージとして扱わせる指定。
   for (const [taskId, label, response] of [
     ['agent-b', 'Rendering investigation', intermediateAnswer],
     ['agent-a', 'Ownership investigation', finalAnswer],
@@ -179,6 +202,7 @@ test('keeps two returned agent results in one user turn with the final answer vi
     };
     await update('background_task_completed', `${label} finished`);
     await update('background_notification_turn_started', label);
+    // 【補足】通知ターン開始後は「Processing <label> results」という進行中表示が出る。
     await expect(
       page.getByText(`Processing ${label} results`, { exact: true }),
     ).toBeVisible();
@@ -192,6 +216,7 @@ test('keeps two returned agent results in one user turn with the final answer vi
     );
   }
 
+  // 【補足】通知ターンが 2 回あってもユーザー行は 1 つ（新たなユーザーターンとして表示しない）。
   await expect(page.locator('[data-web-shell-user-row]')).toHaveCount(1);
   const markers = page.locator('[data-background-turn-start]');
   const expand = page.getByRole('button', {
@@ -221,6 +246,7 @@ test('keeps two returned agent results in one user turn with the final answer vi
     name: 'Collapse steps',
     exact: true,
   });
+  // 【補足】折りたたみ状態に戻し、最終回答だけが見えて途中経過とマーカーが隠れることを確認する。
   if (await collapse.count()) await collapse.click();
   await expect(
     page.getByRole('button', { name: 'Expand steps', exact: true }),
@@ -244,6 +270,8 @@ test('keeps two returned agent results in one user turn with the final answer vi
     fullPage: true,
   });
 
+  // 【補足】「View details」はモーダル（dialog）ではなく右パネルのタブで子セッションを開く。
+  // transcript の取得は 1 回だけで、子セッションの回答とツール実行（読み取ったファイル名）が表示される。
   await markers
     .nth(0)
     .getByRole('button', { name: 'View details', exact: true })
@@ -280,6 +308,7 @@ test('keeps two returned agent results in one user turn with the final answer vi
     path: testInfo.outputPath('two-agents-details.png'),
     fullPage: true,
   });
+  // 【補足】「Source」はメッセージ一覧の該当ステップへ戻る操作。ステップが展開され、途中経過の応答も見えるようになる。
   await markers
     .nth(0)
     .getByRole('button', { name: 'Source', exact: true })
@@ -298,6 +327,13 @@ test('keeps two returned agent results in one user turn with the final answer vi
 test('keeps the background task sidebar indicator visible on hover and prioritizes the prompt spinner', async ({
   page,
 }, testInfo) => {
+  // 【補足】サイドバーのセッション行に出るバックグラウンド実行中インジケーター（点滅する点）を検証する:
+  // 1. タスク実行中は点がタイトルの左に表示され、アニメーションしている（文字の説明は出さない）
+  // 2. 行ホバー時も点は見えたまま、操作ボタン（sessionActions）が表示される
+  // 3. 点そのものにホバーすると操作ボタンは隠れてクリックも無効（pointer-events: none）になる
+  // 4. プロンプト実行中（hasActivePrompt）は点ではなく通常の「Running」スピナーを優先して表示する
+  // 5. どちらも終わったら何も表示しない
+  // hasActivePrompt / hasRunningBackgroundTasks を書き換えて updateSession() とリロードで状態を切り替える。
   const scenario = createWebShellDaemonScenario();
   let hasActivePrompt = false;
   let hasRunningBackgroundTasks = true;
@@ -313,6 +349,7 @@ test('keeps the background task sidebar indicator visible on hover and prioritiz
   await installMockDaemon(page, scenario, {
     baseURL: String(testInfo.project.use.baseURL),
   });
+  // 【補足】ライブ状態 API を、上の変数の現在値を返すように差し替える。
   await page.route(
     /\/workspaces\/.*\/sessions\/live-state(?:\?.*)?$/,
     async (route) => {

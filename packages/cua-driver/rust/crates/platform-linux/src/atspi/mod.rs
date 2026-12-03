@@ -19,6 +19,15 @@
 //! AT-SPI バスが利用できない場合や、アプリがアクセシビリティツリーを公開していない場合は、
 //! x11rb でウィンドウタイトルとロールからなる最小限の X11 プロパティツリーを構築する。
 
+// 【補足】このファイルの役割: Linux 版 CUA ドライバーの「アクセシビリティツリー」窓口モジュール。
+// - データ型（AtspiNode / AtspiIdentity / AtspiTreeResult）を定義する。
+// - 実処理は native.rs（D-Bus 経由の AT-SPI 呼び出し）に委譲し、ここは薄い同期ラッパー群を公開する。
+// - 主な呼び出し元: tools/impl_.rs（get_window_state・click・type_text などのツール実装）、
+//   browser_setup_ui.rs（ブラウザーの初回設定・同意画面の検出）。
+// - サブモジュール: cache（要素キャッシュ）、projection（モデル向けにツリーを圧縮）、
+//   revision（前回スナップショットとの差分表示）。
+// AT-SPI はスクリーンリーダー等が使う Linux 標準のアクセシビリティ API で、AI エージェントは
+// これで画面上のボタンや入力欄を「テキストのツリー」として読み、要素番号で操作する。
 use anyhow::Result;
 
 pub mod cache;
@@ -28,12 +37,19 @@ pub mod revision;
 pub use cache::ElementCache;
 pub use native::ensure_listener_active;
 
+// 【補足】AT-SPI 要素を一意に指す識別子。D-Bus 上の接続名（unique_owner, 例 ":1.2"）と
+// オブジェクトパスの組で、同じ番号でもツリーが変わって別要素を指していないかの確認に使う
+// （`*_exact` 系関数がこれを受け取る）。`#[derive(...)]` は Java でいう equals/hashCode/toString 等の自動生成。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AtspiIdentity {
     pub unique_owner: String,
     pub object_path: String,
 }
 
+// 【補足】ツリー中の 1 要素。走査順（深さ優先の前順）に Vec へ平らに並べ、`depth` で階層を表す。
+// - element_index: モデルが操作に使う番号。操作できない要素は None（表示のみ）。
+// - role: "push button" などの AT-SPI ロール名。name/value/description は表示ラベルの候補。
+// - `Option<T>` は Java の Optional に相当し、「バックエンドが値を返さなかった」と「false」を区別できる。
 #[derive(Clone, Debug, Default)]
 pub struct AtspiNode {
     pub element_index: Option<usize>,
@@ -82,12 +98,17 @@ pub struct AtspiNode {
     pub identity: Option<AtspiIdentity>,
 }
 
+// 【補足】ツリーをどの経路で取得したか。Atspi が本来の経路、X11 はウィンドウ情報だけの代替経路。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtspiBackend {
     Atspi,
     X11,
 }
 
+// 【補足】ツリー走査の結果一式。
+// - tree_markdown: モデルに見せる Markdown 形式のツリー（query 指定時は絞り込み済み）。
+// - nodes: 構造化された要素一覧。bounds: (element_index, x, y, 幅, 高さ) の矩形一覧。
+// - complete / truncated / incomplete_notes: 全要素を読めたか、上限で打ち切ったか、その理由。
 pub struct AtspiTreeResult {
     pub tree_markdown: String,
     pub nodes: Vec<AtspiNode>,
@@ -122,6 +143,10 @@ pub struct AtspiTreeResult {
 }
 
 impl AtspiTreeResult {
+    // 【補足】「このウィンドウについて読める範囲はすべて読んだ」と見なせるか。
+    // window_scoped が必須で、そのうえで complete か、または打ち切り理由がすべて
+    // 「意図的な上限・省略」（要素数・深さ上限、管理された子孫や隠れメニューの省略）である場合に真。
+    // 通信失敗など想定外の理由で欠けた読み取りは完全扱いにしない。
     pub fn read_complete(&self) -> bool {
         self.window_scoped
             && (self.complete
@@ -144,6 +169,8 @@ impl AtspiTreeResult {
 ///
 /// (pid, xid) で特定したウィンドウの AT-SPI ツリーを走査する。AT-SPI が
 /// 利用できないときは、X11 プロパティから最小限のツリーを構築する。
+///
+/// 【補足】browser_setup_ui.rs などから上限なし（既定値）で呼ばれる簡易版。
 pub fn walk_tree(pid: u32, xid: u64, query: Option<&str>) -> AtspiTreeResult {
     walk_tree_bounded(pid, xid, query, None, None)
 }
@@ -166,6 +193,12 @@ pub fn walk_tree_bounded(
     walk_tree_bounded_with_timeout(pid, xid, query, max_elements, max_depth, native::OP_TIMEOUT)
 }
 
+// 【補足】走査の本体。処理の流れ:
+// 1. native 走査を、起動直後のルートだけのツリー対策の再試行付きで実行する。
+// 2. 成功して Markdown が空でなければ、query があれば filter_tree で絞り込み、trusted=true で返す。
+//    complete は window_scoped のときだけ真にする（アプリ全体のツリーでは特定ウィンドウを読み切ったと言えない）。
+// 3. 失敗・空なら X11 プロパティの最小ツリーに切り替え、失敗理由を degraded_reason に残す。
+// tools/impl_.rs の get_window_state 相当処理から、タイムアウト付きで呼ばれる。
 pub fn walk_tree_bounded_with_timeout(
     pid: u32,
     xid: u64,
@@ -208,6 +241,12 @@ pub fn walk_tree_bounded_with_timeout(
     fallback
 }
 
+// 【補足】起動直後（cold start）のアプリ向けの再試行。`impl FnMut(...)` は「状態を変更してよい
+// クロージャ（ラムダ）を受け取る」というジェネリクス引数で、テストでは呼び出し回数を数えるモックを渡す。
+// 全試行で 1 つの締め切り（deadline）を共有し、各試行には残り時間だけを渡すので、
+// 再試行しても合計時間は timeout を超えない。最大 4 回、間隔 150ms。
+// 戻り値は `Result<Option<...>>`: Err=通信失敗、Ok(None)=AT-SPI ツリーなし、Ok(Some)=走査結果。
+// `?` 演算子は Err を即座に呼び出し元へ返す（Java の throws 伝播に近い）。
 fn walk_with_cold_start_retries(
     timeout: std::time::Duration,
     mut walk: impl FnMut(std::time::Duration) -> Result<Option<native::WalkedTree>>,
@@ -237,6 +276,7 @@ fn walk_with_cold_start_retries(
             return Ok(result);
         }
     }
+    // 【補足】ループ内で必ず return するので到達しない（コンパイラーに伝えるための記述）。
     unreachable!()
 }
 
@@ -251,6 +291,10 @@ fn walk_with_cold_start_retries(
 /// ノードが表示専用のロールである場合など、実際には何も起こらなかったと
 /// 疑われる場合や、アクションが公示されていなかった場合は `suspected_noop` が
 /// 真になる。呼び出し元は `effect: "suspected_noop"` として伝えられる。
+///
+/// 【補足】以下の `xxx` / `xxx_exact` の組は、identity（AtspiIdentity）で対象要素を照合するかどうかだけが違う。
+/// `_exact` は「スナップショット取得時と同じ要素か」を確認してから操作するため、ツリーが
+/// 変化して番号がずれた場合に別の要素を誤操作しない。実装はすべて native.rs にある。
 pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool)> {
     native::perform_action(pid, idx, None)
 }
@@ -263,6 +307,8 @@ pub fn perform_action_exact(
     native::perform_action(pid, idx, Some(identity))
 }
 
+// 【補足】既定（主）アクション以外の、名前で指定したアクション（例: 展開、メニュー表示）を実行する。
+// 誤操作を避けるため identity 必須。
 pub fn perform_secondary_action(
     pid: u32,
     idx: usize,
@@ -284,6 +330,7 @@ pub fn focus_element_exact(pid: u32, idx: usize, identity: AtspiIdentity) -> Res
     native::focus_element(pid, idx, Some(identity))
 }
 
+// 【補足】要素を指定方向（direction）に amount 分スクロールする。
 pub fn scroll_element(pid: u32, idx: usize, direction: &str, amount: usize) -> Result<()> {
     native::scroll_element(pid, idx, None, direction, amount)
 }
@@ -406,6 +453,7 @@ pub fn focused_is_editable(pid: u32) -> Result<Option<bool>> {
     native::focused_is_editable(pid)
 }
 
+// 【補足】要素の矩形 (x, y, 幅, 高さ) を返す。クリック座標の算出などに使う。
 pub fn get_element_bounds(pid: u32, idx: usize) -> Result<(i32, i32, u32, u32)> {
     native::get_element_bounds(pid, idx, None)
 }
@@ -445,6 +493,7 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
         }
     };
 
+    // 【補足】X11 のウィンドウ ID は 32 ビットなので u64 から切り詰める。
     let window = xid as u32;
 
     // Read window title.
@@ -515,6 +564,11 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
     }
 }
 
+// 【補足】1 ノードを差分比較用の 1 行テキストにする。例: `<push button> "Save" focused actions=["menu"]`
+// revision.rs が前回スナップショットとの差分判定・表示に使い、projection.rs のテストでも
+// 圧縮前後のサイズ比較に使う。ラベルや値は serde_json で JSON 文字列化し、改行や引用符を安全に表す。
+// 主アクション（activation_index が選ぶもの）はクリックで実行されるので actions には含めず、
+// それ以外の副アクションだけを列挙する。macOS 側にも同名・同形式の関数がある（platform-macos/src/ax/tree.rs）。
 pub(crate) fn format_revision_body(node: &AtspiNode) -> String {
     let label = node
         .name
@@ -561,6 +615,8 @@ pub(crate) fn format_revision_body(node: &AtspiNode) -> String {
     fields.join(" ")
 }
 
+// 【補足】ウィンドウタイトルを取得する。UTF-8 の _NET_WM_NAME を優先し、なければ旧来の WM_NAME。
+// `.ok()?` は「Result を Option に変換し、None なら即 None を返す」という早期リターンの定型句。
 fn get_x11_title(conn: &x11rb::rust_connection::RustConnection, window: u32) -> Option<String> {
     use x11rb::protocol::xproto::*;
     // Try _NET_WM_NAME first.
@@ -607,6 +663,10 @@ fn get_x11_wm_class(conn: &x11rb::rust_connection::RustConnection, window: u32) 
     Some(s.trim_end_matches('\0').replace('\0', "."))
 }
 
+// 【補足】Markdown ツリーを query（大文字小文字を無視した部分一致）で絞り込む。
+// 一致した行だけでなく、その祖先行も文脈として出力する。字下げ 2 スペース = 深さ 1 とみなし、
+// ancestors[d] に各深さの直近の行を保持する。last_emitted で同じ祖先行の重複出力を防ぐ。
+// 例: "- window" > "  - panel" > "    - button Save" で query="save" なら 3 行すべてを出力する。
 fn filter_tree(markdown: &str, query: &str) -> String {
     let needle = query.to_lowercase();
     let lines: Vec<&str> = markdown.lines().collect();
@@ -647,11 +707,14 @@ fn filter_tree(markdown: &str, query: &str) -> String {
     r
 }
 
+// 【補足】walk_with_cold_start_retries の再試行条件のテスト。walk にはクロージャのモックを渡し、
+// 呼び出し回数と渡された残り時間（budget）を記録して検証する。
 #[cfg(test)]
 mod retry_tests {
     use super::*;
     use std::time::Duration;
 
+    // 【補足】count 個のノードを持つ走査結果のテスト用ダミー。complete=false なら不完全理由を付ける。
     fn tree(count: usize, complete: bool) -> native::WalkedTree {
         native::WalkedTree {
             markdown: "root".into(),
@@ -686,6 +749,8 @@ mod retry_tests {
         }
     }
 
+    // 【補足】2 ノード以上の完全なツリーや、不完全な読み取りは再試行せず 1 回で返すこと
+    // （不完全な読み取りの再試行は呼び出し元の責任で、ここで重ねると待ち時間が膨らむため）。
     #[test]
     fn complete_trees_and_incomplete_reads_return_immediately() {
         for (count, complete) in [(2, true), (0, false), (1, false), (2, false)] {
@@ -706,6 +771,7 @@ mod retry_tests {
         }
     }
 
+    // 【補足】ツリーなし（Ok(None)）や通信エラー（Err）も再試行せず、そのまま返すこと。
     #[test]
     fn unavailable_and_failed_reads_return_immediately() {
         let mut calls = 0;
@@ -727,6 +793,8 @@ mod retry_tests {
         assert_eq!(error.to_string(), "transport unavailable");
     }
 
+    // 【補足】1 回目はルートだけ、2 回目で 2 ノードになるケース。再試行で回復し、
+    // 2 回目に渡す残り時間が 150ms 以上減っている（同じ締め切りを共有している）ことを確認する。
     #[test]
     fn cold_root_can_recover_within_the_same_budget() {
         let mut budgets = Vec::new();
@@ -741,6 +809,7 @@ mod retry_tests {
         assert_eq!(result.nodes.len(), 2);
     }
 
+    // 【補足】ずっとルートだけなら最大 4 回で諦め、最後の結果（ルートのみ）を捨てずに返すこと。
     #[test]
     fn cold_root_is_preserved_after_last_attempt() {
         let mut calls = 0;
@@ -755,6 +824,7 @@ mod retry_tests {
         assert!(result.complete);
     }
 
+    // 【補足】時間枠が 0 なら再試行も待機もせず、1 回目の結果を返すこと。
     #[test]
     fn exhausted_budget_preserves_root_without_another_attempt() {
         let mut calls = 0;

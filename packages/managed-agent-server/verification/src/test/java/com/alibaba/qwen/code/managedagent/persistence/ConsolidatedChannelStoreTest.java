@@ -14,6 +14,13 @@ import java.nio.charset.StandardCharsets;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: 外部チャネル（Slack などの連携先）へのメッセージ配送に関するストアを、
+// 統合スキーマ（共通テーブル ma_delivery を delivery_kind で使い分ける）上で検証する。
+// - JdbcChannelDeliveryRepository: 配送アウトボックス（outbox。送るべきメッセージの台帳）の状態遷移
+//   planned → sending → delivered / unknown を管理する。
+// - JdbcChannelInstanceStore: ディスパッチャーがどの配送を処理中か（claim, 処理権）の台帳など。
+// 両者は ma_delivery の同じ行（delivery_kind='CHANNEL'）を共有するので、互いの更新や他種別の行
+// （SESSION_MESSAGE）と混ざらないことが重要。
 class ConsolidatedChannelStoreTest {
     private ConsolidatedStoreFixture fixture;
     private JdbcTemplate jdbc;
@@ -37,6 +44,13 @@ class ConsolidatedChannelStoreTest {
         }
     }
 
+    // 【補足】手順:
+    // 1. 配送を作成 → まだ claim は無い。claim でセッションを紐付け、同じセッションでの再 claim は冪等、
+    //    別セッションからの claim は IllegalStateException。
+    // 2. touchClaim（処理継続の合図）で claim_generation が 1 → 2 に進む（フェンシング用の世代）。
+    // 3. 状態遷移 planned → sending も同じ行に反映される。
+    // 4. 同じ delivery_id を持つ別種別（SESSION_MESSAGE）の行を足しても、期限切れ claim 検索・チャネル別一覧は
+    //    CHANNEL の 1 件しか返さない。
     @Test
     void transportAndClaimShareOneFencedRowAndIgnoreOtherDeliveryKinds() {
         deliveries.findOrCreate(planned("channel"));
@@ -62,6 +76,10 @@ class ConsolidatedChannelStoreTest {
                 .isEqualTo(1);
     }
 
+    // 【補足】(1) チャネル ID は完全一致で扱う（"channel" と末尾空白付き "channel " は別物、大文字の "CHANNEL"
+    // でも見つからない）。(2) 結果不明 unknown から sending へ戻す（＝再送）ことは禁止。二重投稿を防ぐため。
+    // (3) unknown → delivered では連携先の受領情報（provider receipt。改行や引用符を含んでもそのまま保存）を記録し、
+    // 同じ受領情報での再遷移は冪等に成功、別の受領情報では null（拒否）。
     @Test
     void preservesExactChannelIdentityAndProviderReceiptsWithoutRetryingUnknown() {
         deliveries.findOrCreate(planned("channel"));
@@ -82,6 +100,8 @@ class ConsolidatedChannelStoreTest {
                 .isNull();
     }
 
+    // 【補足】同じ resource_id を別セッションが使っていても、読み出しは指定セッションのものだけを返す
+    // （他セッションのデータ漏えい防止）。
     @Test
     void privateResourceLookupCannotCrossSessionsThatReuseAnIdentity() {
         resource("first", "first-body");

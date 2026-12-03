@@ -44,8 +44,20 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: HarnessWorkPoll（作業プル = work pull）の単体テスト。
+// 作業プルとは、制御プレーンが Harness へ仕事を「押し付ける（push）」のではなく、Harness プロセス（pod + boot）が
+// ロングポーリング（long polling = 応答を最大 waitMillis まで保留する HTTP 要求）で「仕事をください」と取りに来る方式。
+// 1 回のポーリングの応答（Reply）には次の 2 種類が入る:
+//   - claims: 引き受けてよい Session の配置（placement）。解放済み（RELEASED）の Session を空き枠（freeSlots）の数まで
+//     claim（処理権を取得）して渡す。既に自分が予約済みの Session は再提示（reoffer）する
+//   - requests: 自分が保持している Session 宛ての HTTP 要求（holder-channel 機能を宣言したときだけ）
+// 検証の観点: 認証・契約（トークン、能力ダイジェスト、機能フラグ）の確認、空き枠と候補の扱い、
+// 待機中ポーリングの起床（demand）、同じプロセスからの新しいポーリングによる置き換え（supersession）、
+// 並行実行時に他の待機者の期限を遅らせないこと。
+// 依存（配置ストア・要求ストア・HarnessConnector）は Mockito の mock。
 class HarnessWorkPollTest {
     private static final String DIGEST = "sha256:" + "a".repeat(64);
+    // 【補足】ポーラーが宣言する必須機能（feature）一覧。これが欠けたポーラーは契約外として拒否される。
     private static final List<String> FEATURES =
             List.of("work-pull/1", "harness-pool-owner/1", "harness-instance-lifecycle/1");
     private final HarnessPlacementStore placements = mock(HarnessPlacementStore.class);
@@ -54,6 +66,10 @@ class HarnessWorkPollTest {
     private HarnessWorkPoll work;
     private Runnable demand;
 
+    // 【補足】トークンと能力ダイジェストを設定し、作業プル有効・取り込み（ingest）無効で HarnessWorkPoll を作る。
+    // コンストラクタで harness.onClaimDemand() に登録された「需要通知」リスナーを ArgumentCaptor で取り出し、
+    // demand として保持する（テストから demand.run() で「新しい仕事がある」通知を発火させるため）。
+    // "pod-b"/"boot-b" のプロセスは claim も再提示も受け付けるメンバーとする。
     @BeforeEach
     void setup() {
         var properties = new ManagedAgentProperties();
@@ -67,11 +83,16 @@ class HarnessWorkPollTest {
         when(harness.acceptsWorkPullReoffers("pod-b", "boot-b")).thenReturn(true);
     }
 
+    // 【補足】テストごとに内部のスレッドプールを停止する。
     @AfterEach
     void stop() {
         work.shutdown();
     }
 
+    // 【補足】契約外のポーリングはすべて harness_work_poller_refused で拒否し、配置ストアに一切触れないことを確認する。
+    // 拒否対象: トークン違い・トークンなし、能力ダイジェスト違い、必須機能（work-pull/1）の欠落、
+    // 空白入りの pod 名、boot ID なし、空き枠が上限（100）超え。
+    // List.<Runnable>of(...) は型引数を明示した総称メソッド呼び出し（ラムダを Runnable として並べるため）。
     @Test
     void refusesAPollerOutsideTheHarnessContract() {
         for (Runnable refused : List.<Runnable>of(
@@ -90,6 +111,9 @@ class HarnessWorkPollTest {
         verifyNoInteractions(placements);
     }
 
+    // 【補足】holder-channel/1 を宣言しないポーリングには要求を配らない（deliver を呼ばない）。
+    // 宣言したポーリングには、上限（最大 32 件・16MiB: 16L << 20 = 16 * 2^20 バイト）内で保持 Session 宛ての要求を配り、
+    // メソッド・パス・ヘッダー・本文・期限・配置エポックがそのまま渡ることを確認する。
     @Test
     void aHolderChannelPollerReceivesItsRequestsWithinTheReplyCaps() throws Exception {
         var request = new Request("t", "held", "request-1", 7, 99,
@@ -115,6 +139,9 @@ class HarnessWorkPollTest {
         verify(requests, never()).undeliver(anyString(), any());
     }
 
+    // 【補足】1 回目のポーリングが要求を取り出している最中（deliver 内でラッチ待ち）に、同じプロセスから 2 回目のポーリングが来ると、
+    // 1 回目は空応答（Reply.EMPTY）で終わる。その後 deliver が要求を返しても、届け先の応答は既に終わっているので、
+    // 要求は undeliver() でキューに戻される（失われない）。2 回目のポーリングはまだ待機中のまま。
     @Test
     void requestsDeliveredForAPollThatEndedFirstReturnToTheQueue() throws Exception {
         var request = new Request("t", "held", "request-1", 7, 99, new Exchange("GET", "/x", Map.of(), null));
@@ -139,6 +166,10 @@ class HarnessWorkPollTest {
         assertThat(second).isNotDone();
     }
 
+    // 【補足】Session 読み込み要求（/session/held/load）の本文には、ジャーナルの書き手トークン（writerToken）を
+    // 配達時点の配置（pod-b/boot-b、エポック 7）に対して改めて発行し直して埋め込む。保存時の古いトークンのままだと、
+    // 配置が変わった後に別の保持者が書けてしまう／正しい保持者が書けなくなる。
+    // 関係のない要求（decision）の本文は同じ配列インスタンスのまま（isSameAs）変更しない。
     @Test
     void aDeliveredBodyGetsItsWriterTokenIssuedAgainForTheDeliveringPlacement() throws Exception {
         var properties = new ManagedAgentProperties();
@@ -168,6 +199,11 @@ class HarnessWorkPollTest {
         }
     }
 
+    // 【補足】Harness が要求への応答（reply）を返すときの検証:
+    //   - トークン違い・なし、boot ID なし → harness_work_poller_refused
+    //   - HTTP ステータスが不正（99）→ harness_request_reply_invalid（ここまでは要求ストアに触れない）
+    //   - 要求ストアが「未完了の要求ではない」（reply が false）→ harness_request_not_open
+    //   - 成功時はステータス・ヘッダー（null は空に正規化）・本文がそのままストアに渡る
     @Test
     void aReplyNeedsTheHarnessTokenAValidStatusAndAnOpenRequest() {
         var reply = new HarnessWorkPoll.RequestReply("t", "pod-b", "boot-b", 200, null, new byte[] {1});
@@ -195,6 +231,9 @@ class HarnessWorkPollTest {
         assertThat(answer.getValue().body()).containsExactly(1);
     }
 
+    // 【補足】予約済みの "held" をまず再提示し、その後で候補（古い需要から順）を空き枠の範囲で claim する。
+    // "live" は元の保持者がまだ生きている（409 harness_owner_still_live）ので飛ばし、"released" を claim する。
+    // 結果は held, released の順で、claim の配置エポック（6）・予約期限（99）・読み込み情報（load）が付く。
     @Test
     void reoffersLiveClaimsThenClaimsOldestDemandWithinFreeSlots() throws Exception {
         var held = claim("held", 4);
@@ -219,6 +258,7 @@ class HarnessWorkPollTest {
         assertThat(offer.load()).containsEntry("sessionId", "released");
     }
 
+    // 【補足】claim も再提示も受け付けないプロセス（プールのメンバーでない）には何も渡さず、配置ストアも読まない。
     @Test
     void aNonMemberClaimsNothing() throws Exception {
         when(harness.acceptsWorkPullClaims("pod-b", "boot-b")).thenReturn(false);
@@ -227,6 +267,8 @@ class HarnessWorkPollTest {
         verifyNoInteractions(placements);
     }
 
+    // 【補足】空き枠 0 や、新規 claim を受け付けない（ドレイン中 = 停止準備中）プロセスでも、既に予約済みの Session は再提示する。
+    // 再提示しないと、予約した Session が誰にも処理されないまま期限切れを待つことになる。新しい候補は探さない。
     @Test
     void aZeroSlotOrDrainingPollerStillReceivesItsHeldClaim() throws Exception {
         var held = claim("held", 4);
@@ -242,6 +284,8 @@ class HarnessWorkPollTest {
         verify(placements, never()).findClaimCandidates(anyInt());
     }
 
+    // 【補足】予約済み "held" の読み込み情報（claimLoad）の構築に失敗しても、それが空き枠を消費しないので、
+    // 空き枠 2 で新規の "live" と "released" の両方を claim できる。
     @Test
     void aHeldClaimWhoseLoadFailsDoesNotConsumeANewClaimSlot() throws Exception {
         var held = claim("held", 4);
@@ -264,6 +308,8 @@ class HarnessWorkPollTest {
                 .containsExactly("live", "released");
     }
 
+    // 【補足】候補がなく待機中のポーリングが、demand.run()（このインスタンスで新しい需要が発生した通知）で即座に起き、
+    // 400ms 以内に新しい候補 "woken" を受け取ることを確認する（定期再確認を待たない）。
     @Test
     void demandOnThisInstanceWakesAWaitingPoll() throws Exception {
         var woken = candidate("woken", 2);
@@ -280,6 +326,9 @@ class HarnessWorkPollTest {
                 .extracting(HarnessWorkPoll.ClaimOffer::sessionId).containsExactly("woken");
     }
 
+    // 【補足】取り込み有効のインスタンスで、holder-channel と event-ingest の両方を宣言したポーラーは、
+    // Session を「プル保持（pull-held、claim の最後の引数 true）」として claim し、自分の能力情報（capabilities JSON）を
+    // recordHolderPoller() で記録する（他の経路がこの保持者の能力を参照するため【推測】）。
     @Test
     void aPollerThatServesTheChannelClaimsPullHeldAndLendsItsCapabilities() throws Exception {
         var properties = new ManagedAgentProperties();
@@ -305,6 +354,8 @@ class HarnessWorkPollTest {
         }
     }
 
+    // 【補足】first-placement/1 を宣言したポーラーは、一度も配置されていない（UNASSIGNED）新規 Session を claim できる。
+    // 新規なので読み込むべき状態がなく、claimLoad は呼ばず load=null で渡す。解放済み候補（findClaimCandidates）は探さない。
     @Test
     void aFirstPlacementPollerClaimsANeverPlacedSessionWithoutALoad() throws Exception {
         var ingesting = ingestingWork();
@@ -326,6 +377,9 @@ class HarnessWorkPollTest {
         }
     }
 
+    // 【補足】配置だけ済んだ（読み込み情報のない）Session の再提示は、呼び出し元の作成要求（POST /session）が
+    // 要求キューに届くまで保留する。届いたら claim と作成要求を同じ応答で返す。
+    // 先に配置だけ渡すと、Harness は作成内容を知らないまま Session を引き受けることになる。
     @Test
     void aPlacementOnlyReofferWaitsForTheCallersCreate() throws Exception {
         var ingesting = ingestingWork();
@@ -353,6 +407,7 @@ class HarnessWorkPollTest {
         }
     }
 
+    // 【補足】first-placement/1 を宣言しないポーラーには、配置だけの再提示も新規 Session も渡さない。
     @Test
     void aPollerWithoutFirstPlacementGetsNoPlacementOnlyClaim() throws Exception {
         var ingesting = ingestingWork();
@@ -373,6 +428,8 @@ class HarnessWorkPollTest {
         }
     }
 
+    // 【補足】取り込み無効のインスタンス（work）では、チャネル機能を宣言したポーラーでも通常の claim（プル保持でない = false）になり、
+    // 能力情報も記録しない。Session へのイベント配送は従来どおり push 方式で行われる。
     @Test
     void aClaimStaysPushServedWithoutIngestOrThePollersCapabilities() throws Exception {
         var released = candidate("released", 2);
@@ -390,6 +447,10 @@ class HarnessWorkPollTest {
         verify(harness, never()).recordHolderPoller(any(), any(), any(), anyBoolean());
     }
 
+    // 【補足】作業プル無効（5 番目の引数 false）のとき:
+    //   - 一般のポーリングは 404 harness_work_pull_disabled
+    //   - ただしプル保持中の Session を持つ保持者（holdsPullHeld=true）のポーリングには、要求の配達だけは続ける
+    //     （配置の再提示や新規 claim は行わない）。そうしないとプル保持中の Session に要求が届かなくなる。
     @Test
     void withWorkPullOffOnlyAHolderOfPullHeldSessionsIsServed() throws Exception {
         var properties = new ManagedAgentProperties();
@@ -414,6 +475,8 @@ class HarnessWorkPollTest {
         }
     }
 
+    // 【補足】読み込み情報を構築できない候補は claim しない（claim を先にして後で失敗すると、Session を抱えたまま渡せなくなる）。
+    // claimLoad は「claim 後の想定配置（pod-b/boot-b、エポック+1、ACTIVE）」で呼ばれることも確認している。
     @Test
     void aSessionWhoseLoadCannotBeBuiltIsNeverClaimed() throws Exception {
         var released = candidate("released", 2);
@@ -427,6 +490,8 @@ class HarnessWorkPollTest {
         verify(placements, never()).claim(any(), any(), any(), any(), any(), anyBoolean());
     }
 
+    // 【補足】読み込めない候補 "unloadable" で処理を止めず、次の "claimable" を claim する。空き枠 1 を満たしたら
+    // 残りの "unneeded" は claimLoad すら呼ばない（無駄な処理をしない）。
     @Test
     void anUnloadableCandidateDoesNotConsumeTheCandidateBatch() throws Exception {
         var unloadable = candidate("unloadable", 2);
@@ -447,6 +512,8 @@ class HarnessWorkPollTest {
         verify(harness, never()).claimLoad(eq("t"), eq("unneeded"), any());
     }
 
+    // 【補足】あるプロセス（pod-b）の claim が DB 待ちなどで止まっていても、別プロセス（pod-c、待機 100ms）のポーリングは
+    // 自分の期限どおりに（1 秒以内に）空応答で返ることを確認する。1 件の遅い claim が全体を巻き込まないため。
     @Test
     void aBlockedClaimDoesNotDelayAnUnrelatedWaiterPastItsDeadline() throws Exception {
         when(harness.acceptsWorkPullClaims(anyString(), anyString())).thenReturn(true);
@@ -482,6 +549,8 @@ class HarnessWorkPollTest {
         assertThat(secondReply.claims()).isEmpty();
     }
 
+    // 【補足】claim 試行用スレッドプール（ATTEMPT_THREADS=4）を 5 プロセスの止まった claim で飽和させても、
+    // 6 番目のプロセス（待機 100ms）は 500ms 以内に空応答で返る。解放後は止まっていた 5 件とも claim を 1 件ずつ受け取る。
     @Test
     void aSaturatedAttemptPoolDoesNotDelayAnUnrelatedWaiterDeadline() throws Exception {
         when(harness.acceptsWorkPullClaims(anyString(), anyString())).thenReturn(true);
@@ -520,6 +589,8 @@ class HarnessWorkPollTest {
         }
     }
 
+    // 【補足】同じプロセスの古いポーリングの claim が進行中に、待機 100ms の新しいポーリングが来た場合:
+    // 古い方は置き換えられてすぐ空応答、新しい方も進行中の試行の完了を待たずに自分の期限（約 100ms）で空応答になる。
     @Test
     void anExpiredReplacementDoesNotWaitForTheInFlightAttempt() throws Exception {
         when(placements.findReservedClaims(anyString(), anyString(), anyInt())).thenReturn(List.of());
@@ -549,6 +620,9 @@ class HarnessWorkPollTest {
         }
     }
 
+    // 【補足】定期再確認による試行（2 回目の候補検索）が進行中に demand で起こされても、同じプロセス向けの提示処理を
+    // 並行して走らせない（3 回目の検索は 200ms 以内に始まらない）。定期試行が終わればその結果 "woken" が返り、
+    // 候補検索の回数は 2 回で済む。並行に提示すると同じ Session を二重に claim しうるため。
     @Test
     void aWakeRacingAPeriodicAttemptDoesNotRunConcurrentOffers() throws Exception {
         when(placements.findReservedClaims(anyString(), anyString(), anyInt())).thenReturn(List.of());
@@ -587,6 +661,11 @@ class HarnessWorkPollTest {
         assertThat(queries).hasValue(2);
     }
 
+    // 【補足】古いポーリングの claim が DB にコミットされる直前に新しいポーリングで置き換えられたケース:
+    //   1. 古いポーリングは空応答で終わる（claim の結果は返せない）
+    //   2. 新しいポーリングは古い試行の完了を待ち（その間は候補を再検索しない）
+    //   3. 古い試行がコミットした予約を「予約済み」として再提示する → "taken" を受け取る
+    // 結果として claim は 1 回だけで、候補検索も 1 回。コミット済みの予約が宙に浮かないことを保証する。
     @Test
     void supersessionMidOfferKeepsOneClaimAndReoffersTheCommittedReservation() throws Exception {
         when(harness.acceptsWorkPullClaims(anyString(), anyString())).thenReturn(true);
@@ -633,6 +712,8 @@ class HarnessWorkPollTest {
         verify(placements).claim("t", "taken", taken, "pod-b", "boot-b", false);
     }
 
+    // 【補足】同じプロセス（pod-b/boot-b）から新しいポーリングが来たら、古い方は空応答で終わり、新しい方が待機を引き継ぐ。
+    // 1 プロセスにつき待機者は常に 1 つ、という不変条件。
     @Test
     void aNewerPollFromTheSameProcessSupersedesTheOlderOne() throws Exception {
         when(placements.findReservedClaims(anyString(), anyString(), anyInt())).thenReturn(List.of());
@@ -644,6 +725,9 @@ class HarnessWorkPollTest {
         assertThat(newer).isNotDone();
     }
 
+    // 【補足】同じプロセスから 2 本のポーリングを同時に（ラッチで一斉にスタート）送る試行を 2,000 回繰り返し、
+    // 毎回ちょうど一方だけが完了（置き換えられて空応答）し、もう一方が待機を続けることを確認する（競合状態の検出）。
+    // ^ は排他的論理和（XOR）で「どちらか一方だけ true」を表す。
     @Test
     void concurrentPollsKeepOneWaiterPerProcess() throws Exception {
         when(harness.acceptsWorkPullClaims(anyString(), anyString())).thenReturn(true);
@@ -675,6 +759,7 @@ class HarnessWorkPollTest {
         }
     }
 
+    // 【補足】boot ID が異なれば（同じ pod でも）別プロセスとして扱い、互いに置き換えない（両方とも待機を続ける）。
     @Test
     void pollsFromDifferentProcessesStayIndependent() {
         when(harness.acceptsWorkPullClaims(anyString(), anyString())).thenReturn(true);
@@ -688,18 +773,21 @@ class HarnessWorkPollTest {
         assertThat(second).isNotDone();
     }
 
+    // 【補足】以下はテスト用のポーリング生成ヘルパー。holderPoll は holder-channel/1 を追加し、空き枠 0（要求の受け取り専用）。
     private static HarnessWorkPoll.Poll holderPoll(long waitMillis) {
         var features = new ArrayList<>(FEATURES);
         features.add("holder-channel/1");
         return new HarnessWorkPoll.Poll("pod-b", "boot-b", DIGEST, features, 0, waitMillis);
     }
 
+    // 【補足】holder-channel と event-ingest を宣言し、能力情報 JSON を添えたポーリング（空き枠 1、待機なし）。
     private static HarnessWorkPoll.Poll channelPoll(com.fasterxml.jackson.databind.JsonNode capabilities) {
         var features = new ArrayList<>(FEATURES);
         features.addAll(List.of("holder-channel/1", "event-ingest/1"));
         return new HarnessWorkPoll.Poll("pod-b", "boot-b", DIGEST, features, 1, 0, capabilities);
     }
 
+    // 【補足】作業プル有効・取り込み有効の HarnessWorkPoll を作る（呼び出し側で shutdown すること）。
     private HarnessWorkPoll ingestingWork() {
         var properties = new ManagedAgentProperties();
         properties.getHarness().setToken("test-token");
@@ -707,6 +795,7 @@ class HarnessWorkPollTest {
         return new HarnessWorkPoll(placements, requests, harness, properties, true, true);
     }
 
+    // 【補足】holder-channel・event-ingest・first-placement をすべて宣言したポーリング。
     private static HarnessWorkPoll.Poll firstPlacementPoll(long waitMillis) throws Exception {
         var features = new ArrayList<>(FEATURES);
         features.addAll(List.of("holder-channel/1", "event-ingest/1", "first-placement/1"));
@@ -714,14 +803,17 @@ class HarnessWorkPollTest {
                 new ObjectMapper().readTree("{\"v\":1}"));
     }
 
+    // 【補足】必須機能だけを宣言した標準のポーリング（pod-b/boot-b）。
     private static HarnessWorkPoll.Poll poll(int freeSlots, long waitMillis) {
         return new HarnessWorkPoll.Poll("pod-b", "boot-b", DIGEST, FEATURES, freeSlots, waitMillis);
     }
 
+    // 【補足】別プロセス（pod-a/boot-a）が解放した（RELEASED）claim 候補の配置。
     private static Placement candidate(String session, long epoch) {
         return new Placement("t", session, "ws", "pod-a", "boot-a", epoch, "RELEASED");
     }
 
+    // 【補足】pod-b/boot-b が取得した ACTIVE な claim（予約期限 99）。
     private static Claim claim(String session, long epoch) {
         return new Claim(new Placement("t", session, "ws", "pod-b", "boot-b", epoch, "ACTIVE"), 99, true);
     }

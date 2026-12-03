@@ -10,9 +10,17 @@ import {
   installMockDaemon,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 「フォルダー信頼（trust）が無いため保留された」プロジェクトのフック（hooks）が、
+// デーモン状態（Daemon Status）パネルの診断タブに表示されることを実ブラウザで確かめる E2E テスト。
+// フックはセッション開始時などにユーザー定義コマンドを実行する仕組みで、未信頼のプロジェクトのフックは
+// 勝手に実行されないよう enabled: false / disabledReason: 'untrusted' として無効化される。
+
 // Real browser surface for the trust-withheld hooks state: the Daemon Status
 // panel reads the workspace hooks section, which now carries the listing's
 // disabledReason for trust-withheld project hooks.
+// 日本語
+// 信頼が保留されたフックの状態を実ブラウザ上で確認する: Daemon Status パネルはワークスペースの hooks セクションを読み、
+// そこには今や、信頼保留中のプロジェクトフックについて一覧の disabledReason が含まれる。
 test('daemon status shows trust-withheld project hooks @smoke', async ({
   page,
 }, testInfo) => {
@@ -28,6 +36,8 @@ test('daemon status shows trust-withheld project hooks @smoke', async ({
       ],
     },
   });
+  // 【補足】ワークスペース概要（overview）の hooks に未信頼のフックを 1 件入れる。
+  // `as never` は、テストに不要なフィールドを省いた部分的なオブジェクトを型チェックに通すための強制キャスト。
   scenario.workspaceOverviews['/tmp/qwen-hooks-status-e2e'] = {
     hooks: {
       hooks: [
@@ -48,6 +58,10 @@ test('daemon status shows trust-withheld project hooks @smoke', async ({
   // The mock daemon has no /daemon/status route; serve a minimal report whose
   // workspace hooks section carries the trust-withheld entry, the same shape
   // the real daemon's buildWorkspaceHooksStatus produces.
+  // モックデーモンには /daemon/status ルートが無いので、最小限のレポートを返す。そのワークスペースの hooks セクションには
+  // 信頼保留のエントリを入れ、本物のデーモンの buildWorkspaceHooksStatus が生成するのと同じ形にする。
+  // 【補足】レポートの大部分（security/limits/runtime 等）は型と画面描画を満たすためのダミー値で、
+  // 検証の要点は full.workspace['workspace.hooks'] の内容。
   await page.route('**/daemon/status*', async (route) => {
     await route.fulfill({
       json: {
@@ -160,11 +174,14 @@ test('daemon status shows trust-withheld project hooks @smoke', async ({
 
   // In the rail layout the footer (incl. Daemon Status) lives in the
   // More popover.
+  // レール型レイアウトでは、フッター（Daemon Status を含む）は「More」ポップオーバーの中にある。
   await page.getByRole('button', { name: 'More', exact: true }).click();
   const statusButton = page.getByRole('button', { name: 'Daemon Status' });
   await expect(statusButton).toBeVisible({ timeout: 15_000 });
   await statusButton.click();
   // The status panel is a page region, not a role=dialog.
+  // 状態パネルは role=dialog ではなく、ページの region（領域）である。
+  // 【補足】Diagnostics タブで workspace.hooks セクションと hooksCount: 1 が表示されることを確認する。
   const panel = page.getByRole('region', { name: 'Daemon Status' });
   await expect(panel).toBeVisible({ timeout: 20_000 });
   await panel.getByRole('tab', { name: 'Diagnostics' }).click();

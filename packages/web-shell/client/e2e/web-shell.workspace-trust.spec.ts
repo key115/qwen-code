@@ -13,9 +13,19 @@ import {
   type WebShellDaemonScenario,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 「Projects（ワークスペース一覧）」パネルで、未信頼（untrusted）の
+// ワークスペースを信頼（Trust）できることを検証する Playwright E2E テスト。
+// フォルダ信頼（folder trust）は、信頼していないフォルダではエージェントの実行を制限する
+// セキュリティ機能。未信頼のワークスペースでは新しいセッションを始められない。
+// - デーモンが workspace_trust_grant を申告すれば「Trust」ボタンが出て、
+//   POST /workspaces/<cwd>/trust/grant で信頼を付与できる。
+// - 申告しない古いデーモンでは読み取り専用のまま（Trust ボタン無し、New session は無効）。
+
 const PRIMARY_CWD = '/tmp/qwen-web-shell-e2e';
 const SECONDARY_CWD = '/tmp/qwen-api-service';
 
+// 【補足】プライマリ（信頼済み）とセカンダリ（未信頼）の 2 ワークスペース。
+// advertiseGrant で workspace_trust_grant 機能を申告するかを切り替える。
 function createScenario(advertiseGrant: boolean): WebShellDaemonScenario {
   return createWebShellDaemonScenario({
     workspaceCwd: PRIMARY_CWD,
@@ -50,6 +60,8 @@ async function installScenario(
   });
 }
 
+// 【補足】セッション画面を開いて履歴再生完了まで進め、サイドバーの「manage-workspaces」ボタン
+// （ホバーで表示される）から Projects パネルを開く共通処理。
 async function openPanel(
   page: Page,
   scenario: WebShellDaemonScenario,
@@ -71,6 +83,9 @@ async function openPanel(
   await expect(page.getByTestId('workspaces-overview-panel')).toBeVisible();
 }
 
+// 【補足】未信頼行には「untrusted」表示と Trust ボタンがあり、New session は出ない。
+// Trust を押すと正しい URL に grant 要求が送られ、次回の capabilities 取得で信頼済みと分かると
+// Trust ボタンが消えて New session が押せるようになることを確認する。
 test('trusts an untrusted workspace from the Projects panel', async ({
   page,
 }, testInfo) => {
@@ -78,11 +93,16 @@ test('trusts an untrusted workspace from the Projects panel', async ({
   const daemon = await installScenario(page, scenario, testInfo);
 
   // Registered after the mock daemon, so this handler wins the route.
+  // モックデーモンより後に登録するので、このハンドラーがルートを優先的に処理する。
   const grants: string[] = [];
   await page.route('**/trust/grant', async (route) => {
     grants.push(route.request().url());
     // Stands in for the daemon's trust-file write, which the runtime
     // reconcile only reports on a later capabilities fetch.
+    //
+    // 日本語
+    // デーモンによる信頼ファイル（trustedFolders.json）への書き込みの代役。実際のランタイムは
+    // その変更を整合（reconcile）した結果を、後の capabilities 取得で初めて報告する。
     scenario.capabilities.workspaces = (
       scenario.capabilities.workspaces ?? []
     ).map((workspace) =>
@@ -122,11 +142,14 @@ test('trusts an untrusted workspace from the Projects panel', async ({
   );
 
   // The daemon agrees on the next fetch, so the row leaves its dead end.
+  // 次回の取得でデーモンも信頼済みと認めるので、行は「何もできない」状態を抜け出す。
   const newTask = row.getByRole('button', { name: 'New session' });
   await expect(newTask).toBeEnabled({ timeout: 15_000 });
   await expect(trust).toHaveCount(0);
 });
 
+// 【補足】grant 機能の無いデーモンでは Trust ボタンを出さず（押しても失敗するため）、
+// New session も無効のまま読み取り専用で表示することを確認する。
 test('keeps an untrusted workspace read-only on a daemon without the grant', async ({
   page,
 }, testInfo) => {

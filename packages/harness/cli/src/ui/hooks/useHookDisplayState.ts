@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ユーザー定義の hooks（ツール実行前後などに走る外部コマンド）の実行状況を
+// 画面の状態行に「フック実行中 (1/3) …」のように表示するためのデータを作るフック。
+// core が発行する CoreEvent.HookStart / HookEnd を購読し、同じ batchId のイベントを 1 つの「バッチ」にまとめる。
+// 主な呼び出し元: packages/harness/cli/src/ui/AppContainer.tsx の useHookDisplayState()（戻り値 activeHooks を表示側へ渡す）。
+// 表示のちらつきを防ぐため 3 つの時間定数で表示タイミングを制御している:
+//   DEBOUNCE_MS（すぐ終わるものは出さない）/ MIN_DISPLAY_MS（出したら最低限見せる）/ LINGER_MS（消す前に少し残す）。
+// 例: 50ms で終わるフックは一度も表示されない。300ms で終わるフックは 200ms 時点で表示され、表示から 1.5 秒は残る。
+
 import { useState, useEffect } from 'react';
 import {
   coreEvents,
@@ -30,6 +38,9 @@ const MIN_DISPLAY_MS = 1500;
 // 次のバッチがすぐに始まってもちらつかないようにする。
 const LINGER_MS = 600;
 
+// 【補足】1 回のフック実行（同じイベントで連続実行される複数フックのまとまり）の状態。
+// total は予定数、settled は終了済みの hookIndex の集合。settled.size === total で全終了。
+// debounceTimer / removalTimer は表示開始・表示終了を遅らせるためのタイマー。
 interface Batch {
   id: string;
   total: number;
@@ -47,6 +58,7 @@ interface Batch {
   removalTimer?: NodeJS.Timeout;
 }
 
+// 【補足】表示対象か: キャンセルされておらず、デバウンス時間を過ぎて表示開始済み（shownAt あり）のもの。
 const isVisible = (batch: Batch): boolean =>
   !batch.cancelled && batch.shownAt !== undefined;
 
@@ -64,6 +76,8 @@ function selectDisplayedBatch(batches: readonly Batch[]): Batch | undefined {
   return visible.findLast((b) => b.settled.size < b.total) ?? visible.at(-1);
 }
 
+// 【補足】表示用バッチを、UI に渡す ActiveHook 配列（hookIndex 順）に変換する。
+// 各要素に終了済みか（settled）とバッチの開始/終了時刻を付け、経過時間表示に使えるようにする。
 function toActiveHooks(batch: Batch | undefined): ActiveHook[] {
   if (!batch) return [];
   return [...batch.hooks.values()]
@@ -86,6 +100,9 @@ function toActiveHooks(batch: Batch | undefined): ActiveHook[] {
 export const useHookDisplayState = () => {
   const [activeHooks, setActiveHooks] = useState<ActiveHook[]>([]);
 
+  // 【補足】batches は React の state ではなくエフェクト内のローカル変数（クロージャで保持）。
+  // タイマーやイベントから頻繁に書き換えるため、表示に必要なときだけ sync() で state（activeHooks）に反映する。
+  // 依存配列 [] なのでマウント時に 1 回だけ購読し、アンマウント時に全タイマーを片付ける。
   useEffect(() => {
     const batches: Batch[] = [];
     let lingerTimer: NodeJS.Timeout | undefined;
@@ -94,6 +111,8 @@ export const useHookDisplayState = () => {
       setActiveHooks(toActiveHooks(selectDisplayedBatch(batches)));
     };
 
+    // 【補足】バッチを一覧から外す。他に表示中バッチがあればそちらに表示を切り替え、
+    // 何も無くなったら LINGER_MS 後に表示を空にする（直後に次のバッチが来たときのちらつき防止）。
     const removeBatch = (batch: Batch) => {
       const idx = batches.indexOf(batch);
       if (idx !== -1) batches.splice(idx, 1);
@@ -114,6 +133,8 @@ export const useHookDisplayState = () => {
       }, LINGER_MS);
     };
 
+    // 【補足】フック開始イベント。agentId 付き（サブエージェント内の実行）は表示対象外。
+    // 新しい batchId なら Batch を作り、DEBOUNCE_MS 後に表示開始するタイマーを仕掛ける。
     const handleHookStart = (payload: HookStartPayload) => {
       if (payload.agentId) return;
 
@@ -150,6 +171,11 @@ export const useHookDisplayState = () => {
       if (isVisible(batch)) sync();
     };
 
+    // 【補足】フック終了イベント。処理の分岐:
+    // 1. 未知のバッチ、または同じ hookIndex の重複終了なら無視。
+    // 2. キャンセルされたらバッチ全体をキャンセル扱いにして非表示にする（全部終わったら削除）。
+    // 3. まだ未終了のフックがあれば表示を更新して待つ。
+    // 4. 全終了: 一度も表示していなければ即削除。表示済みなら MIN_DISPLAY_MS に達するまで残してから削除。
     const handleHookEnd = (payload: HookEndPayload) => {
       const batch = batches.find((b) => b.id === payload.batchId);
       if (!batch || batch.settled.has(payload.hookIndex)) return;

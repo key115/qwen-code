@@ -16,7 +16,18 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: AesGcmSecretProtector（adapters モジュールの
+// adapter/security/AesGcmSecretProtector.java）の単体テスト。
+// このクラスはランタイムの認証情報（ランタイムトークン等）を AES-GCM で暗号化して DB に保存するための
+// SecretProtector 実装で、server の RuntimeBrokerConfiguration などから生成される。
+// protect(context, plaintext) の context（ここでは "binding-1" のようなバインディング ID）は
+// AAD（追加認証データ）として暗号文に結び付けられ、別の context では復号できない。
+// テストでは次を確認する: 平文が暗号文に現れないこと、毎回新しい IV を使うこと、
+// 誤った context・キー・改ざんを拒否すること、キーローテーション（旧キーでの復号）、
+// ログやエラーメッセージに秘密情報や制御文字を出さないこと。
 class AesGcmSecretProtectorTest {
+    // 【補足】暗号化→復号の往復で元の平文に戻ること、かつ Base64 デコードした暗号文の中に
+    // 平文のバイト列がそのまま含まれていない（＝実際に暗号化されている）ことを確認する。
     @Test
     void roundTripsWithoutEmbeddingThePlaintext() {
         AesGcmSecretProtector protector = new AesGcmSecretProtector("key-1",
@@ -33,6 +44,8 @@ class AesGcmSecretProtectorTest {
                 protectedSecret));
     }
 
+    // 【補足】同じ平文を 2 回暗号化しても暗号文が異なる（＝毎回ランダムな IV を生成している）ことを確認する。
+    // AES-GCM では同じキーで IV（nonce）を再利用すると機密性が崩れるため、ここは安全上の要件である。
     @Test
     void usesAFreshIvForEveryEncryption() {
         AesGcmSecretProtector protector = new AesGcmSecretProtector("key-1",
@@ -50,6 +63,12 @@ class AesGcmSecretProtectorTest {
                 second));
     }
 
+    // 【補足】復号を拒否すべき 4 パターンを確認する:
+    // 1. 別の context（binding-2）で復号しようとした（AAD 不一致）
+    // 2. 別のキー ID（key-2）のプロテクターで復号しようとした
+    // 3. キー ID は同じだがキーの中身が違う
+    // 4. 暗号文の最終バイトを 1 ビット反転させた（改ざん）
+    // いずれも IllegalStateException になることを期待する。
     @Test
     void rejectsWrongContextKeyAndTampering() {
         AesGcmSecretProtector protector = new AesGcmSecretProtector("key-1",
@@ -77,6 +96,8 @@ class AesGcmSecretProtectorTest {
                 () -> protector.unprotect("binding-1", tampered));
     }
 
+    // 【補足】ランタイムトークンの最大長（512 バイト）を想定した平文でも往復できることを確認する。
+    // 【推測】暗号文の長さ上限チェックや保存列の長さ制約に引っかからないことの回帰防止。
     @Test
     void acceptsCiphertextForTheMaximumRuntimeTokenLength() {
         AesGcmSecretProtector protector = new AesGcmSecretProtector("key-1",
@@ -91,6 +112,10 @@ class AesGcmSecretProtectorTest {
                 protectedSecret));
     }
 
+    // 【補足】キーローテーションの確認。fromBase64(有効キーID, 有効キー, 旧キーのMap) で作った
+    // rotated は、新規の暗号化には有効キー key-2 を使い、旧キー key-1 で暗号化済みの値も復号できる。
+    // 逆に key-1 しか知らない previous では key-2 の暗号文を復号できず、
+    // 「Runtime credential key is unavailable」というエラーになる。
     @Test
     void encryptsWithTheActiveKeyAndDecryptsPreviousKeys() {
         AesGcmSecretProtector previous = new AesGcmSecretProtector("key-1",
@@ -116,6 +141,7 @@ class AesGcmSecretProtectorTest {
                 .contains("Runtime credential key is unavailable"));
     }
 
+    // 【補足】有効キーと旧キーに同じキー ID があると、どちらのキーで復号すべきか曖昧になるため設定エラーとする。
     @Test
     void rejectsDuplicateActiveAndPreviousKeyIds() {
         assertThrows(IllegalArgumentException.class,
@@ -123,6 +149,14 @@ class AesGcmSecretProtectorTest {
                         encodedKey(1), Map.of("key-1", encodedKey(2))));
     }
 
+    // 【補足】診断ログとエラーメッセージの安全性を確認する。
+    // logback の ListAppender をロガーに一時的に付けて、出力されたログを捕捉する（finally で必ず外す）。
+    // キー ID にわざと改行・Unicode の行/段落区切り（U+2028/U+2029）・ANSI エスケープ（\u001b）を混ぜ、
+    // 1. キーリングの要約ログが 1 件だけ出る
+    // 2. ログとエラーには有効/要求キー ID が含まれる（運用時の原因調査用）
+    // 3. ただし制御文字は "\\n" や "\\u001b" のようにエスケープされ、生のまま出ない（ログ偽装の防止）
+    // 4. キー本体や暗号文は一切出ない（秘密情報の漏えい防止）
+    // ことを検証する。
     @Test
     void diagnosesResolvedIdsWithoutLoggingSecretsOrControlCharacters() {
         ch.qos.logback.classic.Logger logger =
@@ -165,6 +199,8 @@ class AesGcmSecretProtectorTest {
         }
     }
 
+    // 【補足】旧キーの値が Base64 として不正な場合や、長さが 32 バイト（AES-256）に満たない場合に
+    // 起動時の設定エラーとなり、メッセージにどのキー ID が問題かが含まれることを確認する。
     @Test
     void rejectsInvalidPreviousKeyMaterial() {
         IllegalArgumentException malformed = assertThrows(
@@ -182,6 +218,8 @@ class AesGcmSecretProtectorTest {
         assertTrue(shortKey.getMessage().contains("key-1"));
     }
 
+    // 【補足】envelope（暗号文全体）のどこかに plaintext と同じバイト列が連続して現れるかを調べる補助関数。
+    // Arrays.mismatch が負の値（-1）を返すのは、指定範囲が完全一致したとき。
     private static boolean containsSubsequence(byte[] envelope,
             byte[] plaintext) {
         for (int start = 0; start + plaintext.length <= envelope.length;
@@ -194,6 +232,7 @@ class AesGcmSecretProtectorTest {
         return false;
     }
 
+    // 【補足】全バイトが value の 32 バイト（AES-256 用）テストキーを作る。値を変えれば別のキーになる。
     private static byte[] key(int value) {
         byte[] key = new byte[32];
         Arrays.fill(key, (byte) value);

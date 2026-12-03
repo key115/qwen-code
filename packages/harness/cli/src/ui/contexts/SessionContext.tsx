@@ -23,6 +23,16 @@ import type {
 } from '@qwen-code/core';
 import { sessionStatsService, sessionId } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: セッションの利用統計（API 呼び出し回数・レイテンシ・トークン数・ツール呼び出しの成否・
+// 変更行数など）を UI に配る Context。統計の集計自体は core パッケージの sessionStatsService が行い、
+// ここではその 'update' / 'clear' イベントを購読して React の state に写すだけ。
+// Provider は interactiveCli.tsx で `<SessionStatsProvider>` として配置され、
+// components/StatsDisplay.tsx（/stats コマンドの表示）などが useSessionStats() で読む。
+// 中盤の are*Equal 関数群は「中身が同じなら state を更新しない」ための比較処理で、不要な再描画を防ぐ。
+
+// 【補足】ツール実行の確認ダイアログでユーザーが下した判断の種類（承認 / 拒否 / 修正して実行 / 自動承認）。
+// 値が文字列の enum（string enum）なので、統計オブジェクトのキーとしてそのまま使える。
+
 export enum ToolCallDecision {
   ACCEPT = 'accept',
   REJECT = 'reject',
@@ -30,6 +40,8 @@ export enum ToolCallDecision {
   AUTO_ACCEPT = 'auto_accept',
 }
 
+// 【補足】モデル単位の統計（API 呼び出しとトークン内訳）が値として等しいかを比べる。
+// tokens の内訳: prompt はプロンプト、candidates は生成、cached はキャッシュヒット、thoughts は思考、tool はツール関連のトークン数【推測】。
 function areModelStatsEqual(a: ModelStats, b: ModelStats): boolean {
   if (
     a.api.totalRequests !== b.api.totalRequests ||
@@ -76,6 +88,9 @@ function areToolCallStatsEqual(a: ToolCallStats, b: ToolCallStats): boolean {
   return true;
 }
 
+// 【補足】セッション統計全体の深い比較（deep equality）。同一参照なら即 true。
+// ファイル → ツール合計 → ツールの判断 → ツール名別 → モデル別、の順に比べ、違いが見つかった時点で false を返す。
+// キー数を先に比べてから片側のキーで回すことで、「片方にだけ存在するキー」も検出できる。
 function areStatsEqual(a: SessionStats, b: SessionStats): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
@@ -148,6 +163,9 @@ function areStatsEqual(a: SessionStats, b: SessionStats): boolean {
 
 export type { SessionStats, ModelStats, RoleStats };
 
+// 【補足】Context が保持する状態。lastPromptTokenCount は直近のプロンプトのトークン数
+// （コンテキストウィンドウの使用量表示に使われる【推測】）、promptCount はこのセッションで送ったプロンプトの回数。
+
 export interface SessionStatsState {
   sessionId: string;
   sessionStartTime: Date;
@@ -156,6 +174,8 @@ export interface SessionStatsState {
   promptCount: number;
 }
 
+// 【補足】統計から派生させた表示用の値（API 時間の割合、キャッシュ効率、ツール成功率、承認率など）の型。
+// 計算処理はこのファイルには無く、表示側のユーティリティで行われる【推測】。
 export interface ComputedSessionStats {
   totalApiTime: number;
   totalToolTime: number;
@@ -196,6 +216,7 @@ export const SessionStatsProvider: React.FC<{
   children: React.ReactNode;
   getSessionId?: () => string;
 }> = ({ children, getSessionId }) => {
+  // 【補足】セッション ID の決め方: getSessionId が渡されていればその結果、無ければ core のグローバルな sessionId。
   const resolveSessionId = useCallback(
     () => getSessionId?.() ?? sessionId,
     [getSessionId],
@@ -209,6 +230,11 @@ export const SessionStatsProvider: React.FC<{
     promptCount: 0,
   });
 
+  // 【補足】sessionStatsService（Node の EventEmitter 風オブジェクト）のイベントを購読する。
+  // - 'update': 統計が更新された。中身が変わっていなければ prevState をそのまま返し、再描画させない。
+  // - 'clear': 新しいセッションの開始（/clear など）。ID・開始時刻・プロンプト回数をリセットする。
+  // 購読直後に handleUpdate を 1 回手動で呼ぶのは、初期 state を作ってから購読を始めるまでの間に
+  // 発生した更新を取りこぼさないため。クリーンアップで購読を解除する。
   useEffect(() => {
     const handleUpdate = ({
       stats,
@@ -254,6 +280,7 @@ export const SessionStatsProvider: React.FC<{
     };
   }, [resolveSessionId]);
 
+  // 【補足】ユーザーがプロンプトを送信するたびに呼ばれ、promptCount を 1 増やす【推測】。
   const startNewPrompt = useCallback(() => {
     setStats((prevState) => ({
       ...prevState,

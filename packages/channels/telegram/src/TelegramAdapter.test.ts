@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: Telegram チャネル実装（./TelegramAdapter.ts の TelegramChannel）のユニットテスト。
+// TelegramChannel は grammY ライブラリの Bot でロングポーリングし、受信メッセージを共通形式の Envelope に変換して
+// ChannelBase（packages/channels/base/src/ChannelBase.ts）へ渡し、エージェントの応答を Telegram に送り返す。
+// このテストでは実際の Bot を installFakeBot() の偽物に差し替え、主に次を検証する:
+//   1. 「入力中…」表示（typing）の開始・継続・停止とタスクのライフサイクルイベントの対応
+//   2. 起動時のコマンドメニュー登録と、その失敗に対する耐性
+//   3. 写真・文書・音声の添付ダウンロードと、キャプション/プレースホルダー本文の扱い
+//   4. フォーラムトピック（message_thread_id）への返信ルーティング
+//   5. 4096 文字上限に合わせた HTML 分割送信と、送信元ラベル（sourceLabel）の付与・エスケープ
+//   6. グループでのボットコマンド（/cancel@bot）のメンション判定
 import {
   afterAll,
   afterEach,
@@ -19,11 +29,16 @@ import type {
   Envelope,
 } from '@qwen-code/channel-base';
 
+// 【補足】タスクのライフサイクルイベントのうち 'started' 型から type だけを除いた共通部分の型。
+// Extract<Union, 条件> はユニオン型から条件に合うメンバーを取り出し、Omit<T, K> は T からキー K を除く
+// （いずれも TypeScript のユーティリティ型）。テストでは共通部分に type を足して各イベントを作る。
 type LifecycleBase = Omit<
   Extract<ChannelTaskLifecycleEvent, { type: 'started' }>,
   'type'
 >;
 
+// 【補足】Telegram Bot API のメッセージ/エンティティのうち、テストで使う項目だけを抜き出した最小の型。
+// message_thread_id はスーパーグループの「フォーラムトピック」ID、entities は bot_command などの書式情報。
 type TestTelegramMessage = {
   from: { id: number; first_name: string; last_name?: string };
   chat: { id: number; type: string; title?: string };
@@ -33,6 +48,16 @@ type TestTelegramMessage = {
 
 type TestTelegramEntity = { type: string; offset: number; length: number };
 
+// 【補足】テスト用サブクラス。protected/private なメソッドをテストから呼べるようにする窓口と、
+// 一部の振る舞いの差し替えを持つ:
+// - prepareThenHandleInbound(): 本来は「添付ダウンロード等の準備（prepare）→ ChannelBase の受信処理」を行うが、
+//   ここでは呼ばれた envelope と prepare 関数を記録するだけにする。テストは記録した prepare を自分で実行し、
+//   ダウンロード結果で envelope の本文・添付がどう変わるかを観察する（エージェントまで処理は進めない）。
+// - beginTyping / emitLifecycle: typing 表示の開始とライフサイクルイベント受信を直接呼ぶ。
+// - buildTestEnvelope / reportInboundErrorForTest: private メソッドを型変換で無理やり呼ぶ。
+// - sendTestResponseFromThread: inboundRoute（AsyncLocalStorage。非同期処理をまたいで「今処理中の受信メッセージの
+//   トピック ID」を保持する仕組み。Java の ThreadLocal に近い）の中で応答送信を実行する。
+// - getInboundErrorSourceLabel(): エラー返信に付ける送信元ラベルを inboundErrorLabel で差し替える。
 class TestTelegramChannel extends TelegramChannel {
   inboundErrorLabel?: string;
   readonly inboundPreparations: Array<{
@@ -146,6 +171,9 @@ const config: ChannelConfig = {
   groups: {},
 };
 
+// 【補足】テスト用チャネルの生成ヘルパー。ブリッジは空オブジェクト（エージェントは呼ばれない前提）、
+// ルーター（セッションと送信先の対応を管理する ChannelBase の部品）は router 引数で差し替え可能。
+// ルーターを渡すと ChannelBase はブリッジイベントの自動購読をしない（registerBridgeEvents の既定値）。
 function createChannel(
   configOverrides: Partial<ChannelConfig> = {},
   router: unknown = { getTarget: vi.fn() },
@@ -160,6 +188,7 @@ function createChannel(
   );
 }
 
+// 【補足】DM（isGroup: false）の受信メッセージを表す Envelope（チャネル共通のメッセージ形式）を作るヘルパー。
 function envelope(overrides: Partial<Envelope> = {}): Envelope {
   return {
     channelName: 'telegram',
@@ -174,6 +203,13 @@ function envelope(overrides: Partial<Envelope> = {}): Envelope {
   };
 }
 
+// 【補足】grammY の Bot の代わりに、必要な API だけを持つ偽 Bot をチャネルの private フィールド bot に差し込む。
+// - getMe: ボット自身の情報（username 'qwen_bot'）
+// - getFile: 既定では失敗（ダウンロード不可）。成功させたいテストは mockResolvedValue で上書きする
+// - setMyCommands: コマンドメニュー登録、sendChatAction: 「入力中…」表示、sendMessage: メッセージ送信
+// - on: イベントハンドラー登録（テストは on.mock.calls から 'message:photo' 等のハンドラーを取り出して直接呼ぶ）
+// - start/stop: ポーリングの開始・停止
+// ReturnType<typeof vi.fn> は「vi.fn() が返すモック関数の型」を表す。
 function installFakeBot(channel: TelegramChannel): {
   token: string;
   api: {
@@ -205,6 +241,8 @@ function installFakeBot(channel: TelegramChannel): {
 }
 
 describe('TelegramChannel', () => {
+  // 【補足】QWEN_HOME を一時ディレクトリに向け、添付のダウンロード先などがユーザーの実ホームを汚さないようにする。
+  // 全テスト終了後に環境変数を戻し、一時ディレクトリを削除する。
   const qwenHome = mkdtempSync(join(tmpdir(), 'telegram-channel-home-'));
 
   beforeAll(() => {
@@ -216,6 +254,7 @@ describe('TelegramChannel', () => {
     rmSync(qwenHome, { recursive: true, force: true });
   });
 
+  // 【補足】typing 表示は 4 秒ごとの setInterval で再送されるため、偽タイマーで時間を進めて回数を検証する。
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -225,12 +264,16 @@ describe('TelegramChannel', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】Telegram はユーザーからのメッセージを待たずにボットから送る「プロアクティブ送信」
+  // （ループ/定期実行の結果通知など）に対応していること。
   it('supports proactive loop messages', () => {
     const channel = createChannel();
 
     expect(channel.supportsProactiveSend()).toBe(true);
   });
 
+  // 【補足】切断時に、チャットごとの typing 用タイマー（2 チャット分）をすべて解除し、Bot も停止すること。
+  // 解除漏れがあると切断後も sendChatAction が呼ばれ続け、プロセスも終了できなくなる。
   it('clears active typing intervals on disconnect', () => {
     const clearIntervalSpy = vi.spyOn(global, 'clearInterval');
     const channel = createChannel();
@@ -249,6 +292,9 @@ describe('TelegramChannel', () => {
     expect(bot.api.sendChatAction).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】'started' で typing を開始（同じセッションで 2 回来ても 1 回分）、4 秒ごとに再送し、
+  // 'completed' / 'failed' などの終了イベントで停止することを確認する。
+  // `satisfies` は「型に適合するか検査するが、変数の型は推論結果のまま保つ」演算子（Java には相当なし）。
   it('maps lifecycle start and terminal events to typing', () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -281,6 +327,8 @@ describe('TelegramChannel', () => {
     expect(bot.api.sendChatAction).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】同じチャットで 2 つのセッションが動いている場合、片方が終わっても typing は続き、
+  // 両方とも終了（completed / cancelled）して初めて止まること。チャット単位でセッション数を数えている。
   it('keeps typing active until every session in the chat reaches terminal state', () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -328,6 +376,8 @@ describe('TelegramChannel', () => {
     expect(bot.api.sendChatAction).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】セッションが終了イベントを出さずに異常終了（onSessionDied）した場合も typing を止め、
+  // ルーターにも死亡を通知すること。これがないと「入力中…」が永遠に表示され続ける。
   it('clears typing when a session dies without a terminal event', () => {
     const handleSessionDied = vi.fn();
     const channel = createChannel({}, { handleSessionDied });
@@ -352,6 +402,8 @@ describe('TelegramChannel', () => {
     expect(bot.api.sendChatAction).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】typing 表示はベストエフォート（失敗しても本処理に影響させない）。sendChatAction が例外を投げても
+  // 呼び出し元に伝播せず、タイマーによる再送も続く（2 チャット × 開始時と 4 秒後 = 計 4 回）。
   it('treats typing status API failures as best-effort', () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -376,6 +428,10 @@ describe('TelegramChannel', () => {
     expect(bot.api.sendChatAction).toHaveBeenCalledTimes(4);
   });
 
+  // 【補足】connect() で Telegram の「/」コマンドメニューを登録し、その後にポーリングを開始すること。
+  // drop_pending_updates: true はボット停止中に溜まった古い更新を捨てる指定。
+  // invocationCallOrder（モックの呼び出し通し番号）で呼び出し順を比較している。
+  // process.once はシグナルハンドラー登録をモックし、テストプロセスに実ハンドラーを残さないため。
   it('registers the Telegram command menu before polling starts', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -397,6 +453,11 @@ describe('TelegramChannel', () => {
     expect(processOnceSpy).toHaveBeenCalled();
   });
 
+  // 【補足】受信処理側がキャプションからスキル指定（'/review'）を取り除いて本文を 'inspect this' に
+  // 書き換えた（＝ルーティング済み。テストでは envelope.text を直接書き換えて再現）後で prepare() が走っても、ダウンロードの成否にかかわらず
+  // 書き換え後の本文が保たれ、'/review' が復活しないことを確認する。
+  // 成功時は本文そのまま、失敗時は末尾に「ダウンロード失敗」の注記が追加される。
+  // fetch は globalThis.fetch をスパイして偽レスポンスを返す（実際のダウンロードはしない）。
   it.each([
     ['document', true],
     ['document', false],
@@ -445,6 +506,8 @@ describe('TelegramChannel', () => {
     },
   );
 
+  // 【補足】文書のダウンロードが失敗（偽 Bot の getFile は既定で reject）した場合、キャプションを残したまま
+  // 「ファイルを送ったがダウンロードに失敗した」という注記を本文に追記し、モデルに状況を伝える。
   it('preserves the document caption when the download fails', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -479,6 +542,8 @@ describe('TelegramChannel', () => {
     );
   });
 
+  // 【補足】ダウンロード成功時は、キャプションがそのまま本文になり、添付（type: 'file'）が付く。
+  // 最後に rmSync でダウンロード先の一時ディレクトリを片付ける。
   it('keeps document captions after a successful download', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -521,6 +586,7 @@ describe('TelegramChannel', () => {
     });
   });
 
+  // 【補足】音声メッセージも同様に、キャプションを本文として保持し、添付（type: 'audio'）を付ける。
   it('keeps voice captions after a successful download', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -559,6 +625,9 @@ describe('TelegramChannel', () => {
     });
   });
 
+  // 【補足】キャプションなしの音声は、受信直後は '(voice message)' のようなプレースホルダー本文で、
+  // syntheticText: true（アダプターが生成した本文でユーザー入力ではない）の印が付く。
+  // ダウンロード成功後は添付だけで十分なので、プレースホルダーは消して本文を空にする。
   it('clears a captionless voice placeholder after download', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -596,6 +665,7 @@ describe('TelegramChannel', () => {
     });
   });
 
+  // 【補足】キャプションなしの文書も、ダウンロード成功後はプレースホルダー本文を空にする。
   it('clears a captionless document placeholder after a successful download', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -637,6 +707,8 @@ describe('TelegramChannel', () => {
     });
   });
 
+  // 【補足】キャプションなしの写真・文書は、受信直後の envelope に syntheticText: true が付くこと
+  // （テスト名の $label は各ケースの label を埋め込むプレースホルダー）。
   it.each([
     {
       label: 'photo',
@@ -677,6 +749,9 @@ describe('TelegramChannel', () => {
     expect(channel.inboundPreparations[0]?.envelope.syntheticText).toBe(true);
   });
 
+  // 【補足】キャプションなしでダウンロードが失敗した場合、プレースホルダー（'(image)' 等）は本文から外し、
+  // 「〜を送ったがダウンロードに失敗した」という注記だけをモデルに渡す（本文は '\n\n' + 注記 になる）。
+  // プレースホルダーと失敗注記が両方入ると、モデルに冗長で紛らわしい入力になるため。
   it.each([
     {
       label: 'photo',
@@ -735,6 +810,7 @@ describe('TelegramChannel', () => {
     },
   );
 
+  // 【補足】キャプション付きの写真は、キャプションがユーザー本人の入力なので syntheticText を付けない。
   it('keeps a photo caption as user-authored text', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -764,6 +840,7 @@ describe('TelegramChannel', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】コマンドメニュー登録は付加機能なので、失敗しても警告を stderr に出すだけで起動（ポーリング開始）は続ける。
   it('continues startup when Telegram command menu registration fails', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -781,6 +858,9 @@ describe('TelegramChannel', () => {
     );
   });
 
+  // 【補足】受信処理でエラーが起きた際の謝罪メッセージは、元メッセージのフォーラムトピック（threadId 42）へ、
+  // 送信元ラベル '[review]' 付きで Bot API から直接送る。grammY の ctx.reply（reply）では
+  // トピックやラベルを正しく扱えないため使わない【推測】。Promise.resolve() を await して非同期送信の完了を待つ。
   it('routes attributed inbound failures through the originating topic', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -803,6 +883,9 @@ describe('TelegramChannel', () => {
     expect(reply).not.toHaveBeenCalled();
   });
 
+  // 【補足】写真ハンドラーはその場でダウンロードせず、まず prepareThenHandleInbound() に envelope と
+  // prepare（ダウンロード処理）を渡すこと。prepare を実行して初めて getFile が呼ばれる。
+  // こうすることでダウンロードも受信ルーティング（トピック情報の保持・順序制御）の内側で行われる。
   it('enters inbound routing before downloading a photo', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -833,6 +916,7 @@ describe('TelegramChannel', () => {
     expect(bot.api.getFile).toHaveBeenCalledWith('photo-1');
   });
 
+  // 【補足】/start はエージェントに渡さず、チャネル内で案内メッセージを返す（ローカルコマンド）。
   it('handles /start locally', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -846,6 +930,8 @@ describe('TelegramChannel', () => {
     );
   });
 
+  // 【補足】Telegram アプリの「開始（Start）」ボタンは bot_command エンティティ付きの '/start' テキストとして届く。
+  // 'message:text' ハンドラー経由でも案内が返ることを確認する。vi.waitFor() は条件が満たされるまで再試行して待つ。
   it('handles the Telegram Start button', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -877,6 +963,8 @@ describe('TelegramChannel', () => {
     );
   });
 
+  // 【補足】フォーラムトピック内で送られたコマンドへの返信は、同じトピック（message_thread_id: 42）に返す。
+  // threadId を付け忘れると、返信がグループの「General」トピックに出てしまう。
   it('sends command replies back to the Telegram forum topic', async () => {
     const channel = createChannel({
       groupPolicy: 'open',
@@ -900,6 +988,7 @@ describe('TelegramChannel', () => {
     );
   });
 
+  // 【補足】エージェントの応答は、ルーターがセッション ID から引いた送信先（getTarget）のトピックへ返す。
   it('sends agent responses back to their routed Telegram forum topic', async () => {
     const router = {
       getTarget: vi.fn().mockReturnValue({
@@ -921,6 +1010,9 @@ describe('TelegramChannel', () => {
     });
   });
 
+  // 【補足】長い応答は Telegram の上限 4096 文字以内のチャンクに分割して送る。送信元ラベル（どのスキル/
+  // ループからの応答かを示す接頭辞）は全チャンクの先頭に付け、HTML として送るので '<' '&' '>' をエスケープする。
+  // `/u` フラグは正規表現の Unicode モード。
   it('escapes and repeats the source label on every bounded HTML chunk', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -940,6 +1032,8 @@ describe('TelegramChannel', () => {
     }
   });
 
+  // 【補足】本文 4090 文字は単体では上限内だが、ラベルを足すと 4096 を超える境界ケース。
+  // 2 チャンクに分かれ、ラベルを除いて連結すると元の本文に戻ること（文字の欠落・重複がない）を確認する。
   it('keeps a near-limit labeled response as bounded HTML', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -962,6 +1056,8 @@ describe('TelegramChannel', () => {
     }
   });
 
+  // 【補足】改行のない 5000 文字の 1 行を含むコードブロックでも、行の途中で強制分割して上限内に収めること。
+  // HTML タグ（<pre> 等）を取り除いて連結すると元の内容に戻ることで、内容の欠落がないと確認する。
   it('keeps a labeled code block with one oversized line as bounded HTML', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -984,6 +1080,8 @@ describe('TelegramChannel', () => {
     }
   });
 
+  // 【補足】後ろのチャンクが分割を必要としても、前のチャンクの書式（**bold** → <b>）は HTML のまま保たれること。
+  // 1 つでも長すぎると全体をプレーンテキストに落とす、といった劣化をしないことの確認。
   it('preserves safe HTML when a later labeled chunk needs splitting', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -1004,6 +1102,7 @@ describe('TelegramChannel', () => {
     }
   });
 
+  // 【補足】ラベルなしの場合も同様に、先頭チャンクの HTML 書式を保ちつつ、全チャンクが上限内であること。
   it('preserves unlabeled HTML when a later chunk is oversized', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -1030,6 +1129,8 @@ describe('TelegramChannel', () => {
     }
   });
 
+  // 【補足】HTML 送信が拒否された（パースエラー等）場合はプレーンテキストで再送する（parse_mode なし）。
+  // そのときラベルはエスケープ前の元の文字列 '[review_*<&>]' に戻すこと（&lt; などが見えてしまわないように）。
   it('restores the plain source label when an HTML send falls back', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -1047,6 +1148,10 @@ describe('TelegramChannel', () => {
     );
   });
 
+  // 【補足】ルーターに記録されたセッションの送信先（トピック 42）は古い可能性がある。現在処理中の受信メッセージの
+  // トピック（inboundRoute に保持）があればそれを優先する:
+  //   1. トピック 43 からの受信中 → 43 に返信
+  //   2. トピックなし（General）からの受信中 → message_thread_id を付けない（42 にはしない）
   it('prefers the current inbound topic over a stale session route', async () => {
     const router = {
       getTarget: vi.fn().mockReturnValue({
@@ -1086,6 +1191,9 @@ describe('TelegramChannel', () => {
     );
   });
 
+  // 【補足】グループでは、宛先付きのコマンド '/cancel@qwen_bot' だけをこのボットへのメンションとみなす。
+  // 宛先なしの '/cancel' や他ボット宛ての '/cancel@other_bot' はメンション扱いしない
+  // （グループ内の複数ボットが同じコマンドに反応してしまうのを防ぐ）。
   it('only treats addressed Telegram bot commands as mentions in groups', () => {
     const channel = createChannel();
     installFakeBot(channel);
@@ -1121,6 +1229,7 @@ describe('TelegramChannel', () => {
     expect(otherBotCommand.isMentioned).toBe(false);
   });
 
+  // 【補足】Telegram の数値 message_thread_id は、Envelope では文字列の threadId として保持される。
   it('preserves Telegram forum topic ids in envelopes', () => {
     const channel = createChannel();
 
@@ -1136,6 +1245,7 @@ describe('TelegramChannel', () => {
     expect(topicMessage.threadId).toBe('42');
   });
 
+  // 【補足】グループ/スーパーグループのタイトルは chatName に入る。DM（private）では title があっても無視する。
   it('preserves group and supergroup display names in envelopes', () => {
     const channel = createChannel();
 
@@ -1166,6 +1276,7 @@ describe('TelegramChannel', () => {
     expect(privateMessage.chatName).toBeUndefined();
   });
 
+  // 【補足】プロアクティブ送信も、送信先に threadId があればそのトピックに送ること。
   it('sends proactive messages back to the Telegram forum topic', async () => {
     const channel = createChannel();
     const bot = installFakeBot(channel);
@@ -1181,6 +1292,9 @@ describe('TelegramChannel', () => {
     });
   });
 
+  // 【補足】メンション必須（requireMention: true）のグループでは、宛先なしの '/cancel' はゲートで止まり、
+  // セッション検索（router.getSession）も返信も起きない。'/cancel@qwen_bot' ならゲートを通過し、
+  // 実行中のリクエストがないので「No request is currently running.」と返す。
   it('does not let bare bot commands pass mention-gated groups', async () => {
     const router = { getSession: vi.fn().mockReturnValue(undefined) };
     const channel = createChannel(

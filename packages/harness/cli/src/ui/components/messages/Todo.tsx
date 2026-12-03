@@ -22,6 +22,13 @@ import {
   getTaskTrayStore,
 } from '../../state/taskTrayStore.js';
 
+// 【補足】このファイルの役割: 入力欄付近に表示する「Todo / Tasks」のチェックリスト（TodoTray）。
+// 呼び出し元: ComposerActivityTray.tsx。データ源は 2 通りある:
+// 1. タスク機能が有効（config.isTasksEnabled()）: core のタスクストアの内容を、taskTrayStore 経由で購読して表示する
+//    （#ID、作業中なら activeForm（進行形の説明）、担当者、未解決の依存タスク「blocked by #3」を併記）
+// 2. 無効: 会話履歴を新しい順にさかのぼり、最後に todo 書き込みツールが返した結果（resultDisplay.todos）を表示する
+// 表示の展開/折りたたみは UI 状態 showFullTodos で切り替える（ショートカットは SHOW_FULL_TODOS）。
+
 export const TodoTray: React.FC<{
   config?: Config;
 }> = ({ config }) => {
@@ -32,6 +39,9 @@ export const TodoTray: React.FC<{
   const taskTrayStore = taskStore
     ? getTaskTrayStore(taskStore)
     : emptyTaskTrayStore;
+  // 【補足】useSyncExternalStore は React 外のストア（ここでは taskTrayStore）を購読し、変化したら再描画する React のフック。
+  // 引数は (購読関数, 現在値の取得関数, サーバー描画用の現在値取得関数)。タスク機能が無効なら空のストアを購読する
+  // （フックは条件分岐で呼んだり呼ばなかったりしてはいけない、という React の規則を守るため）。
   const tasks = useSyncExternalStore(
     taskTrayStore.subscribe,
     taskTrayStore.getSnapshot,

@@ -13,8 +13,24 @@ import { join } from 'node:path';
 
 import { validatePlugin, validatePluginManifest } from './validatePlugin.js';
 
+// 【補足】このファイルの役割: validatePlugin.ts の単体テスト。
+// - validatePluginManifest(): plugin.json 単体を読み、スキーマ検証して errors / warnings を返す。
+// - validatePlugin(): プラグインのディレクトリ（またはマニフェストのパス）を受け取り、
+//   マニフェスト・コマンド・エージェント・フック等をまとめて検査した「統合レポート」を返す。
+//   plugins/management/pluginManager.ts から呼ばれ、プラグインの検証コマンドの結果表示に使われる。
+// テストは実際の一時ディレクトリ（OS の tmp 配下）にファイルを書き出して実行する。
+// モックではなく実ファイルを使うのは、パス解決・シンボリックリンク・JSON 解析の挙動まで
+// 本番と同じ経路で確認したいため。
+//
+// 【補足】BRAND_PLUGIN_META_DIR はマニフェストを置くディレクトリ名（既定 '.qwen-plugin'、
+// 環境変数で差し替え可能）。テスト内でハードコードせずこの定数を使うのは、ブランド変更時にも通るようにするため。
+
+// 【補足】作成した一時ディレクトリを記録し、afterEach でまとめて削除するためのリスト。
+
 const tmpDirs: string[] = [];
 
+// 【補足】plugin.json だけを置いた一時ディレクトリを作り、そのファイルパスを返す。
+// validatePluginManifest() のテスト用（マニフェスト単体の検証）。
 async function makeManifest(content: object): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'test-validate-test-'));
   tmpDirs.push(dir);
@@ -23,6 +39,9 @@ async function makeManifest(content: object): Promise<string> {
   return filePath;
 }
 
+// 【補足】プラグインのルートディレクトリを作り、そのパスを返す。
+// manifest を渡した場合は <root>/<BRAND_PLUGIN_META_DIR>/plugin.json に書き出す。
+// 省略時はマニフェストなしの空ディレクトリ（テスト側で自由にファイルを足す）。
 async function makePlugin(manifest?: object): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'test-plugin-report-test-'));
   tmpDirs.push(dir);
@@ -34,12 +53,17 @@ async function makePlugin(manifest?: object): Promise<string> {
   return dir;
 }
 
+// 【補足】各テスト後に一時ディレクトリを削除する。splice(0) は配列の全要素を取り出して空にする書き方で、
+// 次のテストに前のディレクトリが残らないようにしている。
 afterEach(async () => {
   for (const dir of tmpDirs.splice(0)) {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
+// 【補足】「仕様としては認識しているが Qwen Code ではまだ実装していない」フィールド
+// （lspServers, channels）の扱いを検証する。他のツール向けに作られたプラグインでも
+// インストールを妨げないよう、エラーではなく警告（warning）にとどめることが期待される。
 describe('validatePluginManifest — recognized-but-unimplemented fields', () => {
   it('produces a warning for lspServers, not an error', async () => {
     const filePath = await makeManifest({
@@ -93,6 +117,9 @@ describe('validatePluginManifest — recognized-but-unimplemented fields', () =>
     ).toHaveLength(2);
   });
 
+  // 【補足】完全に未知のフィールド（bogus）は実行時に無視されるだけなので、エラーにはせず
+  // code 'plugin.manifest.unknown_field' の警告として表に出す。タイプミスに気付けるようにするため。
+  // 未実装フィールド（lspServers）の警告と同時に出ることも確認している。
   it('surfaces unknown fields as warnings because runtime ignores them', async () => {
     const filePath = await makeManifest({
       name: 'test-plugin',
@@ -117,6 +144,8 @@ describe('validatePluginManifest — recognized-but-unimplemented fields', () =>
   });
 });
 
+// 【補足】displayName（表示名）は正式なフィールドとして扱われ、厳格モード（strict mode）でも
+// 未知フィールドの警告が出ないことを確認する。
 describe('validatePluginManifest — displayName', () => {
   it('accepts displayName in strict mode without error or warning', async () => {
     const filePath = await makeManifest({
@@ -135,7 +164,17 @@ describe('validatePluginManifest — displayName', () => {
   });
 });
 
+// 【補足】validatePlugin() が返す統合レポートの検証。主な項目:
+// - valid: 全体として合格か
+// - target.manifestPath: プラグインルートからのマニフェストの相対パス
+// - plugin: マニフェストから読んだ名前・バージョン
+// - resources: 検出したコマンド・エージェント等の一覧（インベントリ）
+// - diagnostics: 問題の一覧（code で種類を識別）
+// - summary: エラー件数やコンポーネント数の集計
+// 例外を投げずに「レポートとして」問題を返すことが、CLI での一覧表示に重要。
 describe('validatePlugin — unified report', () => {
+  // 【補足】ディレクトリを渡しても、plugin.json のパスを直接渡しても、
+  // 同じプラグインとして認識され、マニフェストに書いた name / version / commands が反映されることを検証。
   it.each(['directory', 'manifest'])(
     'validates a Qwen plugin %s with its declared identity and resources',
     async (target) => {
@@ -163,6 +202,9 @@ describe('validatePlugin — unified report', () => {
     },
   );
 
+  // 【補足】「規約（convention）プラグイン」= マニフェストに列挙せず、commands/ などの
+  // 決まったディレクトリにファイルを置くだけでリソースが見つかるプラグイン。
+  // commands/hello.md の先頭は YAML フロントマター（--- で囲まれたメタデータ）で description を持つ。
   it('returns a valid report and resource inventory for a convention plugin', async () => {
     const dir = await makePlugin({
       name: 'test-plugin',
@@ -185,6 +227,7 @@ describe('validatePlugin — unified report', () => {
     expect(report.summary.errorCount).toBe(0);
   });
 
+  // 【補足】存在しないパスでも例外にせず、code 'plugin.target.not_found' の診断として返すこと。
   it('returns target errors instead of throwing for a missing path', async () => {
     const report = await validatePlugin(
       join(tmpdir(), 'test-plugin-does-not-exist'),
@@ -211,6 +254,9 @@ describe('validatePlugin — unified report', () => {
     expect(report.resources?.commands).toHaveLength(1);
   });
 
+  // 【補足】セキュリティ検証: マニフェストの mcpServers に './../outside.json' のような
+  // プラグイン外を指すパス（パストラバーサル）があれば 'plugin.path.outside_root' として不合格にする。
+  // これを許すと、プラグインがインストール先の外のファイルを読み込ませることができてしまう。
   it('reports path traversal in every manifest component family', async () => {
     const dir = await makePlugin({
       name: 'unsafe-plugin',
@@ -229,6 +275,7 @@ describe('validatePlugin — unified report', () => {
     ).toBe(true);
   });
 
+  // 【補足】hooks/hooks.json が壊れた JSON の場合、黙って無視せず 'plugin.hooks.invalid' エラーにする。
   it('surfaces malformed conventional hooks as an error', async () => {
     const dir = await makePlugin({
       name: 'bad-hooks',
@@ -248,6 +295,9 @@ describe('validatePlugin — unified report', () => {
     ).toBe(true);
   });
 
+  // 【補足】エージェント定義（agents/*.md）は実行時と同じパーサーで検証される。
+  // フロントマターに必須の description が無いので 'plugin.agent.invalid' になる。
+  // 検証用に別パーサーを持つと「検証は通るのに実行時に失敗する」ズレが起きるため、同じものを使う。
   it('uses the runtime agent parser to surface invalid agent definitions', async () => {
     const dir = await makePlugin({
       name: 'bad-agent',
@@ -270,6 +320,8 @@ describe('validatePlugin — unified report', () => {
     ).toBe(true);
   });
 
+  // 【補足】マニフェストの agents で明示指定したファイルもインベントリに載ること。
+  // エージェント名は「プラグイン名:エージェント名」の形で名前空間付けされる（他プラグインとの衝突回避）。
   it('includes a manifest-declared agent file in the resource inventory', async () => {
     const dir = await makePlugin({
       name: 'explicit-agent-plugin',
@@ -296,6 +348,9 @@ describe('validatePlugin — unified report', () => {
     expect(report.summary.componentCount).toBe(1);
   });
 
+  // 【補足】セキュリティ検証: commands/ ディレクトリ自体がプラグイン外へのシンボリックリンクの場合、
+  // 中身を走査せず（resources が undefined）、'plugin.path.outside_root' で不合格にする。
+  // シンボリックリンク経由で任意のディレクトリを読ませる攻撃を防ぐため。
   it('does not scan a conventional component symlinked outside the plugin', async () => {
     const dir = await makePlugin({
       name: 'symlink-plugin',
@@ -318,6 +373,8 @@ describe('validatePlugin — unified report', () => {
     ).toBe(true);
   });
 
+  // 【補足】上と同様だが、ファイル単位のシンボリックリンク（マニフェストの commands.source が
+  // 指す ./escaped.md が外部ファイルへのリンク）も実体パスで判定して拒否することを確認する。
   it('rejects a manifest command source symlinked outside the plugin', async () => {
     const dir = await makePlugin({
       name: 'command-source-symlink',
@@ -341,6 +398,8 @@ describe('validatePlugin — unified report', () => {
     ).toBe(true);
   });
 
+  // 【補足】リソースが 1 つもないプラグインは、インストール時と同じ判定基準
+  // （pluginContentValidation.ts）で 'plugin.installability.no_content' として不合格にする。
   it('reports an empty plugin using the installation readiness policy', async () => {
     const dir = await makePlugin({
       name: 'empty-plugin',

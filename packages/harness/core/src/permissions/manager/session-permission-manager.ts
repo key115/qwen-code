@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 1 つの会話セッションにおける権限判定の中心クラス SessionPermissionManager。
+// ツール実行前に check(request, context) が呼ばれ、次の流れで allow/deny を返す:
+// 1. 管理ポリシーの読み込み完了を待ち、要求モードが禁止されていないか確認（禁止なら即 deny）
+// 2. ルール・作業ディレクトリ・確認ハンドラー等の上書き（override）を組み立てる
+// 3. ToolCheck（tool-check.ts）を作って実行: チェッカー → モード層 → 必要ならユーザー確認（ask）
+// 4. 実行中のチェックは activeChecks に登録し、ルール/モード変更時に notifyChecks() で再チェックさせる
+// PermissionManager.createSessionPermissionManager（permission-manager.ts）が生成し、
+// core/src/config/config.ts が config.permission として保持する。ツール実行側からは
+// config.permission.check(...) の形で使われる。
 import {
   SESSION_AUTO_KEY,
   type AutoClassifier,
@@ -69,6 +78,12 @@ import { READ_FILE_TOOL_NAME } from '../../tools/tool-names.js';
 
 export { UnregisteredToolError } from './tool-check.js';
 
+// 【補足】主な状態:
+// - permissionMode / rules / additionalDirectories: セッションの現在の設定（setter で変更 → 実行中チェックへ通知）
+// - mcpToolCheckers: 直接登録された MCP ツールのチェッカー（MCP ツール一覧の変化に同期）
+// - toolCheckVersion: チェッカー表やポリシーが変わるたびに増える番号（スナップショット比較で再チェックを起こす）
+// - activeChecks: 確認待ちなど実行中の ToolCheck の集合
+// - toolCheckHost: ToolCheck に渡す「ホスト」インターフェース。ToolCheck はこれを通してのみこのクラスにアクセスする
 export class SessionPermissionManager {
   private readonly options: SessionPermissionOptions;
   private readonly sceneCheckers: ReadonlyMap<
@@ -158,7 +173,7 @@ export class SessionPermissionManager {
     return this.options.getSessionId();
   }
 
-  /** 唯一对外判定入口：请求 + 会话上下文，返回决策。 */
+  /** 唯一对外判定入口：请求 + 会话上下文，返回决策。 （外部に公開する唯一の判定入口: リクエストとセッション文脈を受け取り、判定結果を返す） */
   async check(
     request: CheckRequest,
     context?: PermissionContext,
@@ -172,6 +187,10 @@ export class SessionPermissionManager {
   /**
    * 受保护搜索结果确认专用：用调用方提供的 checker 走同一 check 流程，
    * 模式仍由会话模式层落定。仅用于需要在判定前重建 checker 的内部读确认。
+   *
+   * 日本語
+   * 保護された検索結果の確認専用: 呼び出し側が渡したチェッカーで同じ check の流れを通り、モードは引き続き
+   * セッションのモード層が確定させる。判定前にチェッカーを作り直す必要がある内部読み取りの確認にだけ使う。
    */
   async checkWithChecker(
     request: CheckRequest,
@@ -197,6 +216,7 @@ export class SessionPermissionManager {
     );
   }
 
+  // 【補足】check() の本体。モード制限の確認 → 上書き（override）の組み立て → runCheck の順。
   private async evaluate(
     request: CheckRequest,
     context?: PermissionContext,
@@ -212,6 +232,8 @@ export class SessionPermissionManager {
     const additionalRules = this.contextAdditionalRules(context);
     // 替换语义的 rules 与后加的 grants/overlay 必须合在一起，否则
     // mergeSnapshot 见到 rules 会丢弃 additionalRules。
+    // 置き換えの意味を持つ rules と、後から加える grants/overlay は 1 つにまとめる必要がある。
+    // そうしないと mergeSnapshot は rules を見た時点で additionalRules を捨ててしまう。
     const rules =
       context?.rules !== undefined
         ? additionalRules !== undefined
@@ -235,6 +257,7 @@ export class SessionPermissionManager {
     return this.runCheck(request, context, override, true);
   }
 
+  // 【補足】「常に許可」などを設定ファイルに書き込むための SettingsWriter を返す（ask-handler.ts の rememberApproval が使う）。
   getSettingsWriter(): SettingsWriter | undefined {
     const settings = this.options.permissionSettings;
     if (!settings) return undefined;
@@ -245,6 +268,8 @@ export class SessionPermissionManager {
     };
   }
 
+  // 【補足】TypeScript のオーバーロード宣言。引数なしなら全ルール（管理ポリシーを合成済み）、
+  // ツール名を渡せばそのツールに関係するルールだけを返す。Java と違い、実装本体は 1 つだけ書く。
   getRules(): PermissionRules;
   getRules(toolName: string): RulesForTool;
   getRules(toolName?: string): PermissionRules | RulesForTool {
@@ -267,6 +292,10 @@ export class SessionPermissionManager {
 
   /**
    * 会话配置只在 classify 时交给共享分类器；分类器不持有任何会话对象。
+   *
+   * 日本語
+   * セッション設定は classify のときだけ共有の分類器に渡す。分類器はどのセッションオブジェクトも保持しない。
+   * 【補足】`??=` は「未設定（null/undefined）のときだけ代入する」演算子。初回呼び出し時に 1 度だけ作ってキャッシュする。
    */
   getAutoSessionConfig(): AutoClassifierSession {
     return (this.autoSessionConfig ??= {
@@ -281,6 +310,8 @@ export class SessionPermissionManager {
     });
   }
 
+  // 【補足】セッションの MCP マネージャーのツール一覧変更イベントを購読し、MCP ツール用チェッカーを同期させる。
+  // 以前の購読があれば先に解除する（MCP マネージャーの差し替えに対応）。
   private attachMcpToolSync(): void {
     this.unsubscribeMcpTools?.();
     this.unsubscribeMcpTools = undefined;
@@ -292,6 +323,9 @@ export class SessionPermissionManager {
     this.syncMcpToolCheckers();
   }
 
+  // 【補足】現在注入されている MCP ツール一覧と mcpToolCheckers を突き合わせる:
+  // 消えたツールのチェッカーは削除、新規/定義が変わったツールはチェッカーを作り直す。
+  // 変化があれば toolCheckVersion を上げ、確認待ちのチェックに再チェックを促す。
   private syncMcpToolCheckers(): void {
     const manager = this.sessionMcpManager;
     const create = this.options.createMcpToolChecker;
@@ -336,6 +370,8 @@ export class SessionPermissionManager {
     this.setAdditionalDirectories([...this.additionalDirectories, dir]);
   }
 
+  // 【補足】確認ハンドラーを設定する。関数形式（HostAskHandler）とオブジェクト形式（handleAsk を持つ）の両方を受け付け、
+  // 内部では関数形式に統一して保持する。
   setAskHandler(handler: HostAskHandler | ManagerAskHandler | undefined): void {
     if (!handler) {
       this.askHandler = undefined;
@@ -360,12 +396,16 @@ export class SessionPermissionManager {
     });
   }
 
+  // 【補足】モードが使えない理由を返す（使えれば undefined）。まず管理ポリシー（modes.isAvailable）、
+  // 次にセッション設定由来の制限を確認する。
   getModeRestriction(mode: PermissionMode): string | undefined {
     const gate = this.options.modes[mode]?.isAvailable();
     if (gate && !gate.ok) return gate.message ?? gate.reason;
     return this.options.getSessionModeRestriction?.(mode);
   }
 
+  // 【補足】ユーザー操作などによるモード変更。禁止モードなら PermissionModeUnavailableError を投げる。
+  // 変更後、coreEvents でモード変更イベントを発行する（UI 表示の更新などに使われる）。
   setMode(next: PermissionMode): ModeChangeResult {
     this.assertAlive();
     this.assertModeAvailable(next);
@@ -401,6 +441,10 @@ export class SessionPermissionManager {
     return (this.disposal = Promise.resolve());
   }
 
+  // 【補足】ToolCheck を 1 つ作って実行する。実行中は activeChecks に入れておき、設定変更を通知できるようにする。
+  // allow になっても、その時点のモードが禁止されていれば deny に差し替える（判定中にポリシーが変わった場合の保険）。
+  // fallbackUnregistered: true なら、チェッカー未登録のツール（UnregisteredToolError）を例外にせず allow として扱う
+  // （tool-check.ts の unregisteredToolDecision）。check() 経由は true、checkWithChecker 経由は false。
   private async runCheck(
     request: PermissionRequest,
     context: PermissionContext | undefined,
@@ -442,6 +486,7 @@ export class SessionPermissionManager {
     return this.askHandler;
   }
 
+  // 【補足】管理ポリシーの deny/ask ルールを、出所を区別しない文字列配列にまとめて返す。どちらもなければ undefined。
   getManagedRules(): PermissionPolicySnapshot['rules'] {
     const rules = this.options.managedPolicy.getRules();
     if (!Object.keys(rules.deny).length && !Object.keys(rules.ask).length) {
@@ -453,6 +498,7 @@ export class SessionPermissionManager {
     };
   }
 
+  // 【補足】実際に判定に使うルール = 管理ポリシーのルール + セッションのルール。ポリシーが空ならセッションのルールのみ。
   private effectiveRules(local = this.rules): PermissionRules {
     const managed = this.options.managedPolicy.getRules();
     const configured = [managed.allow, managed.deny, managed.ask].some(
@@ -472,12 +518,16 @@ export class SessionPermissionManager {
     };
   }
 
+  // 【補足】実行中（確認待ちを含む）のすべてのチェックに「設定が変わった」ことを伝え、必要なら再チェックさせる。
   private notifyChecks(): void {
     for (const check of this.activeChecks) {
       check.onConfigChange(this.toolCheckHost);
     }
   }
 
+  // 【補足】モードを変更する。戻り値は変化があったか。
+  // auto に入るとき: 分類器の拒否履歴をリセットし、危険な allow ルール（例: Bash 全許可）を一時的に外す。
+  // auto から出るとき: 外していた危険な allow ルールを戻し、終了を伝える添付情報を付ける必要があると記録する。
   private applyPermissionMode(mode: PermissionMode): boolean {
     if (mode === this.permissionMode) return false;
     const sessionId = this.options.getSessionId();
@@ -505,6 +555,9 @@ export class SessionPermissionManager {
   ): boolean {
     // getRules() includes managed policy for readers. A local write-back
     // must not retain that snapshot after the owning policy changes.
+    // getRules() は読み手のために管理ポリシーを含めて返す。ローカルへの書き戻しで、
+    // 所有元のポリシーが変わった後もその（古い）スナップショットを保持し続けてはならない。
+    // 【補足】つまり、渡された rules から policySettings（管理ポリシー由来）を取り除き、自分が元々持っていた値に戻す。
     let local = rules;
     for (const behavior of ['allow', 'deny', 'ask'] as const) {
       const owned =
@@ -553,7 +606,7 @@ export class SessionPermissionManager {
     return out;
   }
 
-  /** 工具审批统一进入模式层；内部读探针只做权限预判。 */
+  /** 工具审批统一进入模式层；内部读探针只做权限预判。 （ツールの承認はすべてモード層を通る。内部読み取りのプローブは権限の事前判定だけを行う） */
   private resolveCheckerResolution(
     request: PermissionRequest,
     context: PermissionContext | undefined,
@@ -567,6 +620,13 @@ export class SessionPermissionManager {
     };
   }
 
+  // 【補足】場面（scene）とツール名から使うチェッカーを決める。優先順位:
+  // 1. main 以外の場面で、その場面用のチェッカーがあればそれ（probe ならモード層なし）
+  // 2. 直接登録された MCP ツールのチェッカー
+  // 3. 場面のチェッカー / 登録済みチェッカー
+  // 4. probe で Read の場合、表が空でも非対話版の Read チェッカー
+  // 5. 見つからなければ checker: undefined
+  // canonical は管理ルールの照合用に main のチェッカーを指すことがある。
   private resolveChecker(
     scene: Scene,
     toolName: string,
@@ -578,6 +638,8 @@ export class SessionPermissionManager {
     const registered = this.options.getChecker(scene, toolName);
     // A fork keeps its own local checker. Only managed content matching may
     // consult the main checker; unknown scenes keep their original fallback.
+    // fork は自分専用のローカルなチェッカーを保つ。main のチェッカーを参照してよいのは管理ルールの内容照合だけで、
+    // 不明な場面は元のフォールバックを維持する。
     const canonical =
       this.getManagedRules() && scene !== 'main' && scene !== 'probe'
         ? this.options.getChecker('main', toolName)
@@ -585,6 +647,7 @@ export class SessionPermissionManager {
     const sceneChecker =
       this.sceneCheckers.get(scene)?.get(toolName) ?? registered;
     // probe 只做内部读预判：不套模式层，避免 Auto 分类器在写前预读时参与判定。
+    // probe は内部読み取りの事前判定だけ: モード層をかけず、書き込み前のプリリードで Auto 分類器が判定に関わらないようにする。
     if (scene !== 'main' && sceneChecker !== undefined) {
       return {
         checker: sceneChecker,
@@ -595,6 +658,7 @@ export class SessionPermissionManager {
     const mcp = this.mcpToolCheckers.get(toolName);
     if (mcp !== undefined) {
       // MCP checker 只做工具级规则与 hook；模式统一由会话模式层落定。
+      // MCP チェッカーはツール単位のルールとフックだけを扱う。モードはセッションのモード層がまとめて確定する。
       return { checker: mcp.checker, needsModeLayer: true, canonical };
     }
     if (sceneChecker !== undefined) {
@@ -602,6 +666,8 @@ export class SessionPermissionManager {
     }
     // probe 是内部读探针的保留场景：即使宿主表为空，Read 也必须有一个
     // 不弹窗的判定，否则未注册兜底会把 deny/ask 规则整体放行。
+    // probe は内部読み取りプローブ用に予約された場面: ホストの表が空でも、Read には確認を出さない判定が必要。
+    // そうしないと未登録時のフォールバックが deny/ask ルールをまとめて素通りさせてしまう。
     if (scene === 'probe' && toolName === READ_FILE_TOOL_NAME) {
       const probe = createNonInteractiveReadChecker();
       return {
@@ -624,6 +690,8 @@ export class SessionPermissionManager {
     | Promise<ToolCheckResult<ToolPermissionReason>> {
     // 托管策略的 ask 各模式都不能放行：Yolo/AcceptEdits/Auto 都把它当
     // unskippable 保持 ask，DontAsk 落成拒绝；这里交给模式定义统一处理。
+    // 管理ポリシーの ask はどのモードでも許可できない: Yolo/AcceptEdits/Auto はそれをスキップ不可として ask のまま保ち、
+    // DontAsk は拒否にする。ここではモード定義（permission-manager.ts の createPermissionModes）に一括で任せる。
     const definition =
       this.options.modes[ctx.mode] ??
       this.options.modes[PermissionModes.Default];
@@ -653,6 +721,8 @@ export class SessionPermissionManager {
     if (context?.canPrompt === false) {
       // 「禁止询问」必须表达成拒绝，而不是 undefined——后者会被当成
       // 「没有意见」并回退到会话 handler。
+      // 「確認禁止」は undefined ではなく拒否として表現しなければならない — undefined だと
+      // 「意見なし」とみなされ、セッションのハンドラーにフォールバックしてしまう。
       return async () => ({ kind: 'rejected' });
     }
     if (this.askHandler) return this.askHandler;
@@ -661,6 +731,7 @@ export class SessionPermissionManager {
     return (ask) => handler.handleAsk(this.options.getSessionId(), ask);
   }
 
+  // 【補足】文脈の additionalRules と、スキルが許可したツールパターン（grants、session 出所の allow として扱う）を合成する。
   private contextAdditionalRules(
     context?: PermissionContext,
   ): PermissionRules | undefined {
@@ -681,6 +752,13 @@ export class SessionPermissionManager {
    * 本次判定的最终模式：显式传入即最终模式，缺省跟随会话。
    * 子代理的父/子模式合并（父会话不可降级）由 run-subagent 的声明上下文
    * 先解析后再传入，这里不重复决策。
+   *
+   * 日本語
+   * 今回の判定の最終モード: 明示的に渡されればそれが最終モードで、なければセッションに従う。
+   * サブエージェントの親/子モードの合成（親セッションより弱めることはできない）は、run-subagent の宣言文脈で
+   * 先に解決してから渡されるので、ここでは重ねて決めない。
+   * 【補足】【注意: 実装との差異】この説明は直下の getAutoClassifier ではなく、下の resolveMode / effectiveMode の内容。
+   * getAutoClassifier は「このセッション × agentId 用の Auto 分類器ビュー」を返し、後で破棄できるようセッション ID を記録する。
    */
   getAutoClassifier(
     agentId: string,
@@ -702,7 +780,9 @@ export class SessionPermissionManager {
     return this.resolveMode(context?.mode);
   }
 
-  /** 本次调用声明了模式：把解析结果钉在 override 上，复检沿用同一结论。 */
+  /** 本次调用声明了模式：把解析结果钉在 override 上，复检沿用同一结论。 （今回の呼び出しがモードを宣言している: 解決結果を override に固定し、再チェックでも同じ結論を使う） */
+  // 【補足】Object.defineProperty で permissionMode を「読むたびに計算するゲッター」として定義している。
+  // 通常のプロパティ代入ではなくゲッターにすることで、読まれた時点の effectiveMode を返す。
   private applyResolvedMode(
     override: CheckPermissionOptions<ToolPermissionReason>,
     context?: PermissionContext,
@@ -733,6 +813,7 @@ function emptyRules(): PermissionRules {
   return { allow: {}, deny: {}, ask: {} };
 }
 
+// 【補足】base に複数の overlay を allow/deny/ask × 出所ごとに配列連結して重ねる（`...overlays` は可変長引数、Java の varargs）。
 function mergeRules(
   base: PermissionRules,
   ...overlays: Array<PermissionRules | undefined>
@@ -757,6 +838,7 @@ function mergeRules(
   return result;
 }
 
+// 【補足】「モードが使えない」ことによる deny の判定結果を組み立てる。ToolCheck を通さずに即座に返す場合に使う。
 function deniedByMode(
   request: PermissionRequest,
   mode: PermissionMode,

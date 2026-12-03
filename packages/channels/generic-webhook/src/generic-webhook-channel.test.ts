@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: generic-webhook-channel.ts の GenericWebhookChannel（設定した URL へ
+// エージェントの通知を JSON で POST する送信専用チャネル）のユニットテスト。
+// ネットワークには一切出ない: DNS 解決とネットワークポリシー検査を行う resolveNetworkTarget() をモックし、
+// HTTP クライアント undici の fetch もスパイで差し替える。実際のソケットを使う検証は
+// generic-webhook-channel.network.test.ts 側で行う。
+// 主な観点:
+//   - 本文 {version: 1, text} の形式と Bearer 認証ヘッダー、リダイレクト非追従
+//   - HTTP ステータスの分類（permanent = 再試行しても無駄 / transient = 再試行で成功しうる）
+//   - 本文サイズ上限（655,360 バイト）と 15 秒の全体期限（DNS・後始末を含む）
+//   - 送信先の制限、エラーメッセージに URL やトークンを含めないこと
+//   - connect / disconnect の競合時の振る舞い
 import { EventEmitter } from 'node:events';
 import type { LookupFunction } from 'node:net';
 import type {
@@ -20,11 +31,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GenericWebhookChannel } from './generic-webhook-channel.js';
 import { plugin } from './index.js';
 
+// 【補足】network-policy の他の関数（NetworkPolicyError 等）は本物を使い、resolveNetworkTarget だけを
+// モック関数に差し替える（DNS 解決を行わず、テストごとに結果や失敗を自由に返させるため）。
 vi.mock('@qwen-code/network-policy', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@qwen-code/network-policy')>()),
   resolveNetworkTarget: vi.fn(),
 }));
 
+// 【補足】URL_VALUE は秘密を含む URL を模している。エラーメッセージにこの値が漏れないことを各所で確認する。
+// TARGET は能動送信（deliverProactive）の正しい送信先（チャネル名 reports・固定 ID 'default'）。
+// lookup は DNS 解決の代わりに固定 IP（93.184.216.34 = 公開アドレス）を返す関数。
 const URL_VALUE = 'https://receiver.example/private-url?key=secret-value';
 const TARGET = { channelName: 'reports', type: 'chat' as const, id: 'default' };
 const channels: GenericWebhookChannel[] = [];
@@ -32,6 +48,8 @@ const lookup: LookupFunction = (_hostname, _options, callback) =>
   callback(null, '93.184.216.34', 4);
 const resolveMock = vi.mocked(resolveNetworkTarget);
 
+// 【補足】protected な判定メソッド（どの種類の送信先を受け付けるか）をテストから呼べるようにするサブクラス。
+// delivery = 能動送信、loop = ループ（定期実行）タスクの宛先、webhook = Webhook トリガーの宛先。
 class InspectableChannel extends GenericWebhookChannel {
   accepts(target: SessionTarget, kind: 'delivery' | 'loop' | 'webhook') {
     if (kind === 'delivery')
@@ -41,6 +59,8 @@ class InspectableChannel extends GenericWebhookChannel {
   }
 }
 
+// 【補足】テスト用のチャネルを作るヘルパー。ブリッジ（ChannelAgentBridge）は EventEmitter に
+// 必要なメソッドだけを足した簡易モック。作ったチャネルは channels に記録し、afterEach で必ず切断する。
 function make(extra: Record<string, unknown> = {}) {
   const bridge = Object.assign(new EventEmitter(), {
     newSession: vi.fn(),
@@ -68,6 +88,7 @@ function make(extra: Record<string, unknown> = {}) {
   return { channel, bridge, config };
 }
 
+// 【補足】各テストの既定: DNS 解決は公開 IP で成功し、fetch は 204（No Content）を返す。
 beforeEach(() => {
   resolveMock.mockReset();
   resolveMock.mockResolvedValue({
@@ -91,7 +112,12 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+// 【補足】送信処理（sendMessage / deliverProactive）と接続管理のテスト群。
 describe('generic webhook delivery', () => {
+  // 【補足】connect() は設定を検証するだけでネットワークに触れない。送信時に初めて DNS 解決（public ポリシー）し、
+  // POST・redirect: 'manual'（リダイレクトを追わない = 別の宛先への転送で SSRF を回避されないため）で送る。
+  // 本文はテキストを一切加工せず（Markdown や `<@all>` もそのまま）{version: 1, text} に包む。
+  // トークン設定時だけ Authorization ヘッダーを付け、送信専用なのでエージェントのセッションは作らない。
   it('connects without network access, preserves text and only sends optional Bearer authentication', async () => {
     const { channel, bridge } = make({ bearerToken: 'valid-token' });
     await channel.connect();
@@ -127,6 +153,7 @@ describe('generic webhook delivery', () => {
     });
   });
 
+  // 【補足】2xx なら本文を解釈せずに成功とする（相手が独自形式で何を返しても、本文は読まない）。
   it.each([200, 201, 202, 204, 299])(
     'accepts HTTP %s without interpreting a body',
     async (status) => {
@@ -145,6 +172,7 @@ describe('generic webhook delivery', () => {
     },
   );
 
+  // 【補足】成功後の後始末（レスポンス本文の cancel）が失敗しても、送信成功の結果は覆さない。
   it('does not reverse acceptance when response cleanup fails', async () => {
     const response = new undici.Response('unused body', { status: 200 });
     const cancel = vi
@@ -159,6 +187,8 @@ describe('generic webhook delivery', () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
+  // 【補足】接続プールの破棄（Agent.destroy）が永遠に終わらなくても、15 秒の全体期限で打ち切って完了すること。
+  // 14,999ms ではまだ待っており、15,000ms で完了する。タイマーも残さない（vi.getTimerCount() が 0）。
   it('bounds stalled cleanup by the total deadline without reversing acceptance', async () => {
     vi.useFakeTimers();
     const destroy = vi
@@ -179,6 +209,8 @@ describe('generic webhook delivery', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  // 【補足】fetch がタイムアウトで中断された後に後始末へ入るケース。既に中断済みの signal でも後始末を待ち続けず、
+  // 「タイムアウトした。相手は受け付けたかもしれない」という transient エラーで即座に終わること（URL はメッセージに含めない）。
   it('settles cleanup entered after the request deadline has already aborted', async () => {
     vi.useFakeTimers();
     let releaseDestroy!: () => void;
@@ -222,6 +254,9 @@ describe('generic webhook delivery', () => {
     }
   });
 
+  // 【補足】HTTP エラーの分類: 400/401 などは再試行しても無駄なので permanent、408（タイムアウト）・425（Too Early）・
+  // 429（レート制限）・5xx は transient。本文（ここでは URL を含む）は読まず、チャネル自身は再試行しない
+  // （再試行の判断は呼び出し側に任せる）。
   it.each([
     [400, 'permanent'],
     [401, 'permanent'],
@@ -248,6 +283,9 @@ describe('generic webhook delivery', () => {
     },
   );
 
+  // 【補足】大きなテキスト（制御文字・孤立サロゲート・マルチバイト文字）でも送信でき、JSON にシリアライズした
+  // 本文全体の UTF-8 バイト数が上限以内であること。文字数ではなく実際に送るバイト数で数えている点が重要
+  // （制御文字は JSON で \u0000 の 6 バイトに膨らむ、などの差がある）。
   it.each([
     ['controls', '\u0000'.repeat(100_000)],
     ['lone surrogates', '\ud800'.repeat(100_000)],
@@ -264,6 +302,8 @@ describe('generic webhook delivery', () => {
     },
   );
 
+  // 【補足】上限ちょうど（655,360 バイト）は送れ、1 バイトでも超えると permanent エラー。
+  // 655,360 - 23 の 23 は JSON の枠 `{"version":1,"text":""}` の長さ。超過判定は DNS 解決や fetch の前に行う。
   it('accepts the exact byte budget and rejects oversized ASCII and UTF-8 bodies before DNS or fetch', async () => {
     const { channel } = make();
     await channel.connect();
@@ -277,6 +317,7 @@ describe('generic webhook delivery', () => {
     resolveMock.mockClear();
     vi.mocked(undici.fetch).mockClear();
     // The second body has fewer UTF-16 units than the limit, but 655,364 bytes.
+    // 2 つ目の本文は UTF-16 の単位数では上限未満だが、UTF-8 では 655,364 バイトになる（'中' は 3 バイト）。
     for (const oversized of [text + '中', '中'.repeat(218_447)]) {
       await expect(
         channel.sendMessage('default', oversized),
@@ -289,6 +330,9 @@ describe('generic webhook delivery', () => {
     expect(undici.fetch).not.toHaveBeenCalled();
   });
 
+  // 【補足】connect 前は 'not ready' で拒否。接続後も、設定された固定の送信先（ID 'default'）以外
+  // （URL を ID に指定、user 型、他チャネル名）や空白だけのテキストは拒否する。
+  // 能動送信の宛先としては受け付けるが、スレッド付きや、ループ／Webhook トリガーの宛先としては受け付けない。
   it('only accepts its configured delivery target and requires readiness', async () => {
     const { channel } = make();
     await expect(channel.sendMessage('default', 'result')).rejects.toThrow(
@@ -328,6 +372,8 @@ describe('generic webhook delivery', () => {
     expect(undici.fetch).not.toHaveBeenCalled();
   });
 
+  // 【補足】ネットワークポリシー違反（例: プライベート IP に解決された）は設定の問題なので permanent、
+  // DNS 解決などのその他の失敗は transient。どちらもメッセージは固定文で URL を含めない。
   it('reports policy denial permanently and resolver failures transiently without sensitive diagnostics', async () => {
     const { channel } = make();
     await channel.connect();
@@ -350,6 +396,7 @@ describe('generic webhook delivery', () => {
     expect(undici.fetch).not.toHaveBeenCalled();
   });
 
+  // 【補足】DNS 解決が止まっても 15 秒の全体期限で中断され、fetch には進まないこと（DNS 時間も期限に含む）。
   it('includes DNS in the total deadline', async () => {
     vi.useFakeTimers();
     resolveMock.mockImplementationOnce(
@@ -374,6 +421,8 @@ describe('generic webhook delivery', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  // 【補足】connect() の途中で disconnect() されたら、その connect は「キャンセルされた」で失敗し、
+  // 後から接続状態に戻ってしまわないこと。新たに connect() すれば再び使える。
   it('does not resurrect a connect superseded by disconnect', async () => {
     const { channel } = make();
     const connecting = channel.connect();
@@ -387,6 +436,9 @@ describe('generic webhook delivery', () => {
     await channel.sendMessage('default', 'result');
   });
 
+  // 【補足】送信中に disconnect() すると fetch の signal が中断される。その fetch が実際に終わるまで
+  // waitForDisconnect() と再 connect() は完了しないこと（古いリクエストと新しい接続が重ならないようにするため）。
+  // `await new Promise(setImmediate)` はイベントループを 1 周させて、保留中の非同期処理を進めるイディオム。
   it('keeps disconnect and reconnect pending until the aborted request settles', async () => {
     let releaseFetch!: () => void;
     vi.mocked(undici.fetch).mockImplementationOnce(
@@ -428,6 +480,8 @@ describe('generic webhook delivery', () => {
     }
   });
 
+  // 【補足】plugin.createChannel() 経由で作った場合も、registerBridgeEvents が true のときだけ
+  // ブリッジの 'backgroundResponse' イベントを購読すること。
   it.each([true, false])(
     'honors registerBridgeEvents=%s through the plugin factory',
     async (registerBridgeEvents) => {

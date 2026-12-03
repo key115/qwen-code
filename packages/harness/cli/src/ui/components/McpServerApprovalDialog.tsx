@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: プロジェクトの設定（.qwen/settings.json など）に定義された MCP サーバーを
+// 起動してよいか確認するダイアログ。
+// 【補足】なぜ必要か: MCP サーバーは任意のコマンドを実行したり外部サービスへ接続したりできる。
+// クローンしただけのリポジトリが勝手にサーバー（＝任意のプログラム）を起動しないよう、未承認のものは保留し、
+// ユーザーの判断を仰ぐ。呼び出し元は components/DialogManager.tsx。結果は AppContainer.tsx の
+// handleMcpApproval() がユーザー設定へ保存し、承認されたサーバーへ接続する。
 import { Box, Text } from 'ink';
 import type React from 'react';
 import { useMemo, useCallback } from 'react';
@@ -16,6 +22,8 @@ import {
 } from './shared/RadioButtonSelect.js';
 import { BaseTabDialog } from './shared/BaseTabDialog.js';
 
+// 【補足】APPROVE_ALL＝今後このプロジェクトの MCP サーバーはすべて自動承認、APPROVE＝表示中のサーバーを承認、
+// REJECT＝拒否（設定に拒否として記録）。
 export enum McpApprovalChoice {
   APPROVE_ALL = 'approve_all',
   APPROVE = 'approve',
@@ -32,6 +40,8 @@ interface McpServerApprovalDialogProps {
   onComplete: (results: McpApprovalResult[]) => void;
 }
 
+// 【補足】一覧に出すサーバーの説明。stdio 型（ローカルでコマンドを起動）ならコマンドライン、
+// HTTP/SSE 型（リモート接続）なら URL を表示し、何が実行・接続されるかをユーザーが確認できるようにする。
 function getServerDescription(config: MCPServerConfig): string {
   if (config.command) {
     const args = config.args ? ` ${config.args.join(' ')}` : '';
@@ -50,6 +60,8 @@ function getServerDescription(config: MCPServerConfig): string {
  */
 // プロジェクト単位の MCP サーバーを許可または拒否する画面。
 // 保留中のサーバーが1件なら3つの選択肢を表示し、複数あれば順に1件ずつ確認する。
+// 【注意: 実装との差異】実装では複数ある場合も 1 件ずつ確認せず、全サーバーを一覧表示して
+// 1 回の選択（すべて承認 / 常に承認 / すべて拒否）をまとめて適用している（下の isSingle 分岐と handleSelect を参照）。
 export const McpServerApprovalDialog: React.FC<
   McpServerApprovalDialogProps
 > = ({ pendingServers, onComplete }) => {

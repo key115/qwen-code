@@ -3,10 +3,24 @@
 //! `cua-driver update` の動作を参照実装と照合する。
 //! --apply は指定せず、ネットワークに依存する。
 
+// 【補足】このファイルの役割:
+// Windows 版 cua-driver の CLI サブコマンド `update`（新しいリリースの有無を GitHub に問い合わせる） について、出力形式と終了コードが
+// 参照実装である macOS 版（Swift 製）と一致するかを確かめる互換性（parity）チェック。
+// デーモンへのパイプ通信ではなく、ビルド済みの qwen-cua-driver.exe を子プロセスとして起動し、
+// 標準出力・標準エラー・終了コードを assert! で検証する。
+// 前提: 先に debug ビルド（cargo build）で rust/target/debug/qwen-cua-driver.exe を作っておく。
+// 実行方法: cargo run -p platform-windows --example <このファイル名（拡張子なし）>
+// cargo test ではビルドされるだけで実行されない。CLI 本体は crates/cua-driver/src/ にある。
+// --apply を付けないので確認のみで、実際の更新はしない。ネットワーク状況で結果が変わるため、3 通りの結果のどれかが出れば合格とする。
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
 fn main() {
+    // 【補足】テスト対象の実行ファイルのパスを組み立てる。
+    // `env!("CARGO_MANIFEST_DIR")` はコンパイル時に埋め込まれる、このクレート（crates/platform-windows）の場所。
+    // parent() を 2 回たどって rust/ に上がり、target/debug/qwen-cua-driver.exe を指す（release ビルドだけでは存在しない）。
+    // 以降の `Command::new(&exe).arg(..).output()` は Java の ProcessBuilder 相当で、子プロセスを起動して終了まで待ち、
+    // 終了コード・標準出力・標準エラーをまとめて受け取る。
     let exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -55,6 +69,8 @@ fn main() {
     // 新しいバージョンが報告された場合、タグの接頭辞は Rust 移植
     // 版の `cua-driver-rs-v*` でなければならない。そうでないと
     // Swift バイナリのバージョンをユーザーに誤って勧めてしまう。
+    // 【注意: 実装との差異】上のコメントは「タグの接頭辞が cua-driver-rs-v* でなければならない」としているが、
+    // 実際には該当行を表示するだけで、接頭辞やバージョン形式を検証する assert! はない。
     if stdout.contains("New version available:") {
         let line = stdout
             .lines()
@@ -73,5 +89,9 @@ fn main() {
     println!("\n✅ PASS: update CLI prints expected outcome lines");
 }
 
+// 【補足】Windows 以外でビルドしたときの空の main。
+// examples はワークスペースのビルドで全 OS 向けにコンパイルされるため、名前付きパイプや Win32 API に
+// 依存する本体は `#[cfg(target_os = "windows")]`（条件付きコンパイル。Java にはない仕組み）で
+// Windows 限定にし、他の OS では何もしない main を用意してビルドエラーを防ぐ。
 #[cfg(not(target_os = "windows"))]
 fn main() {}

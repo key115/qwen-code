@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 端末 UI ライブラリ Ink（React で CLI 画面を描くライブラリ。
+// このリポジトリでは patches/ink+7.0.3.patch で手を加えた版を使用）が、入力欄のハードウェアカーソル
+// （端末が実際に点滅表示するカーソル）を正しい位置に出し直せるかを検証する結合テスト。
+// 入力欄（ui/components/BaseTextInput.tsx）は useCursor().setCursorPosition() でカーソル位置を Ink に伝え、
+// Ink は画面を書き出すたびに末尾へ「カーソルを上へ N 行・X 列へ移動・カーソル表示」という
+// ANSI エスケープシーケンスを付ける。この位置がずれると、日本語 IME の変換候補が別の場所に出るなどの不具合になる。
+// 検証の観点:
+// 1. 入力欄以外（兄弟コンポーネントや Static 出力）だけが更新されても、カーソル位置が出し直される
+// 2. 全画面モード（出力行数 >= 端末行数）では末尾改行が無いぶん、上移動量が 1 行少なくなる
+// 3. カーソルの持ち主が消えた/非表示にした後は、カーソルを復活させない
+// 4. 出力が変わらなければ何も書き込まない
+// describe.each で incrementalRendering（差分だけ書き換える描画方式）の false/true 両方に同じテストを流す。
 import { act, useRef, useState, type ReactNode } from 'react';
 import ansiEscapes from 'ansi-escapes';
 import {
@@ -20,6 +32,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { getPhysicalCursorPosition } from './components/BaseTextInput.js';
 
 const SHOW_CURSOR = '\u001B[?25h';
+// 【補足】SHOW_CURSOR はカーソルを表示する ANSI エスケープシーケンス（DECTCEM の \e[?25h）。
+// mountedApps は描画中の Ink アプリを記録し、テストが途中で失敗しても afterEach で確実にアンマウントするためのもの
+// （残すと次のテストの出力に混ざったり、タイマーが残ってテストが終わらなくなる）。
 const mountedApps = new Set<Instance>();
 
 afterEach(async () => {
@@ -32,6 +47,12 @@ afterEach(async () => {
   mountedApps.clear();
 });
 
+// 【補足】本物の端末の代わりに使う疑似 stdout を作る。
+// Object.create(process.stdout, {...}) で process.stdout をプロトタイプに持つオブジェクトを作り、
+// columns/rows/isTTY/write だけを上書きする（Java でいう匿名サブクラスで一部メソッドをオーバーライドする感覚）。
+// isTTY: true にしないと Ink が「端末ではない」と判断してカーソル制御を出力しないため必須。
+// write は書かれた文字列を chunks に溜めるだけで、read() で連結して取り出し、reset() で空にする。
+// rows を小さくすると、出力が端末の高さを超える「全画面モード（fullscreen）」の挙動を再現できる。
 function createTestStdout(rows = 24): {
   stdout: NodeJS.WriteStream;
   read: () => string;
@@ -68,12 +89,20 @@ function createTestStdout(rows = 24): {
   };
 }
 
+// 【補足】Ink がフレーム末尾に付けるはずのカーソル制御文字列を組み立てる。
+// 「visibleLines 行ぶん上へ戻る → x 列目へ移動 → カーソル表示」の順。
+// 通常モードでは出力の最後に改行があり、端末のカーソルは最終行の「次の行」にいる。
+// そのため y=0（先頭行）へ戻るには表示行数ぶん（visibleLines）上へ移動する。
 function expectedCursorSuffix(visibleLines: number, x = 2): string {
   return (
     ansiEscapes.cursorUp(visibleLines) + ansiEscapes.cursorTo(x) + SHOW_CURSOR
   );
 }
 
+// 【補足】Ink アプリを描画（render）し、最初のフレームが stdout に書き出されるまで待つヘルパー。
+// act() は React の状態更新・副作用をまとめて処理させるテスト用関数。
+// maxFps: 1_000 で描画の間引きをほぼ無くし、patchConsole: false で console 出力の横取りを止めてテスト出力を汚さない。
+// `let app!: Instance;` の `!` は「代入前に使われないことを保証する」という TypeScript への宣言（明確な代入アサーション）。
 async function mount(
   node: ReactNode,
   stdout: NodeJS.WriteStream,
@@ -94,6 +123,7 @@ async function mount(
   return app;
 }
 
+// 【補足】状態更新関数（setState を呼ぶクロージャ）を act() 内で実行し、その結果の描画が書き出されるまで待つ。
 async function updateAndFlush(
   app: Instance,
   update: () => void,
@@ -112,6 +142,10 @@ async function unmount(app: Instance): Promise<void> {
   mountedApps.delete(app);
 }
 
+// 【補足】実際の入力欄と同じく getPhysicalCursorPosition()（BaseTextInput.tsx）で「遅延評価のカーソル座標」を渡すコンポーネント。
+// 返される座標は x/y が getter になっており、Ink がレイアウト計算（Yoga）を終えてから読んだ時点の
+// 絶対位置で計算される。そのため上にある要素の行数が変わっても、正しい行を指せるかを検証できる。
+// Box 内の 1 行目が "border"、2 行目が "input" で、カーソルは "input" 行（Box 先頭 + 1 行）の prefixWidth=2 列目を指す。
 function LazyCursorOwner() {
   const ref = useRef<DOMElement | null>(null);
   const { hasMeasured } = useBoxMetrics(ref);
@@ -137,6 +171,10 @@ function LazyCursorOwner() {
 describe.each([false, true])(
   'Ink cursor rendering (incrementalRendering: %s)',
   (incrementalRendering) => {
+    // 【補足】カーソルの持ち主（CursorOwner）は再描画されず、兄弟の Footer だけが 1 行 → 2 行に増えた場合でも、
+    // Ink がカーソル位置を出し直す（reassert）ことを確認する。
+    // cursorRenderCount が 1 のままなのは「CursorOwner が再レンダーされていない」ことの確認。
+    // 更新後は input + footer-a + footer-b の 3 行なので、上へ 3 行戻るシーケンスが出るはず。
     it('reasserts the cursor after a sibling-only update', async () => {
       const capture = createTestStdout();
       let updateFooter!: () => void;
@@ -172,6 +210,8 @@ describe.each([false, true])(
       await unmount(app);
     });
 
+    // 【補足】遅延評価の座標（getter）が、出力を 1 回書き出すごとにちょうど 1 回だけ読まれることを確認する。
+    // getter はレイアウト計算を伴うため、何度も読まれると無駄が多く、逆に読まれなければ古い座標のままになる。
     it('resolves lazy cursor coordinates once per output flush', async () => {
       const capture = createTestStdout();
       let updateFooter!: () => void;
@@ -229,6 +269,8 @@ describe.each([false, true])(
       await unmount(app);
     });
 
+    // 【補足】<Static> は一度書いたら二度と書き換えない領域（会話履歴など）を出力する Ink の部品。
+    // Static に項目が追加されて画面上部に履歴が流れた後も、入力欄のカーソルが出し直されることを確認する。
     it('reasserts the cursor after Static output is appended', async () => {
       const capture = createTestStdout();
       let appendStatic!: () => void;
@@ -272,6 +314,8 @@ describe.each([false, true])(
       await unmount(app);
     });
 
+    // 【補足】端末の高さを 2 行にし、Footer が 2 行になって出力（3 行）が端末を超えると、Ink は画面全体を
+    // 消去（clearTerminal）して描き直す。その場合もカーソル位置が正しく出し直されることを確認する。
     it('reasserts the cursor after a fullscreen clear and sync', async () => {
       const capture = createTestStdout(2);
       let updateFooter!: () => void;
@@ -306,10 +350,18 @@ describe.each([false, true])(
       expect(capture.read()).toContain(ansiEscapes.clearTerminal);
       // Fullscreen mode (output >= terminal rows) omits the trailing newline,
       // so the cursor starts one line higher: moveUp = visibleLines - 1 - y.
+      // 全画面モード（出力行数 >= 端末行数）では末尾の改行が省かれるため、
+      // カーソルの開始位置が 1 行上になる: 上移動量 moveUp = visibleLines - 1 - y。
+      // 【補足】出力は input / footer-a / footer-b の 3 行（端末は 2 行）なので moveUp = 3 - 1 - 0 = 2。
+      // 末尾改行がある通常モードの計算（3 行戻る）ではなく cursorUp(2) になることを確認している。
       expect(capture.read()).toContain(expectedCursorSuffix(2));
       await unmount(app);
     });
 
+    // 【補足】上の History が 2 行 → 1 行に縮み、全画面モード（端末 6 行に対し出力 6 行）から通常モード
+    // （出力 5 行 + 末尾改行）に戻った直後に、遅延評価カーソルが正しい行を指すかを確認する。
+    // 通常モードに戻ったので、末尾改行ぶんを含めて上へ 3 行（footer-b, footer-a, input）戻るのが正しく、
+    // 全画面のままの計算（2 行）が使われていないことを not.toContain で確かめている。
     it('positions a lazy cursor after content above it shrinks out of fullscreen', async () => {
       const capture = createTestStdout(6);
       let shrinkHistory!: () => void;
@@ -351,11 +403,15 @@ describe.each([false, true])(
       // output has no trailing newline, so the terminal cursor sits ON the
       // last line rather than one past it. buildCursorSuffix must account
       // for this, otherwise the hardware cursor lands one row too high.
+      // QwenLM/qwen-code#7980 の回帰テスト: 全画面モードでは出力に末尾改行が無いため、端末のカーソルは
+      // 最終行の「次の行」ではなく最終行の「上」に留まる。buildCursorSuffix はこれを考慮しないと、
+      // ハードウェアカーソルが 1 行上にずれて表示されてしまう。
       const capture = createTestStdout(3);
 
       function CursorOwner() {
         // y=1 — the second row of the 3-line output. With the old bug the
         // escape sequence would move the cursor to y=0 instead.
+        // y=1 — 3 行の出力の 2 行目。修正前のバグでは、エスケープシーケンスがカーソルを y=0 に移動させていた。
         useCursor().setCursorPosition({ x: 2, y: 1 });
         return <Text>input</Text>;
       }
@@ -372,17 +428,23 @@ describe.each([false, true])(
       // 3 visible lines, fullscreen (3 >= 3 rows), no trailing \n.
       // Terminal cursor after write: line 2. Target: y=1.
       // Correct moveUp = 2 - 1 = 1.
+      // 表示行は 3 行で全画面（3 >= 端末 3 行）、末尾 \n なし。
+      // 書き出し直後の端末カーソルは 2 行目（0 始まり）にあり、目標は y=1。
+      // 正しい上移動量 moveUp = 2 - 1 = 1。
       const output = capture.read();
       expect(output).toContain(
         ansiEscapes.cursorUp(1) + ansiEscapes.cursorTo(2) + SHOW_CURSOR,
       );
       // The buggy value would have been cursorUp(2) — verify it's absent.
+      // バグがあった場合の値 cursorUp(2) が含まれないことを確認する。
       expect(output).not.toContain(
         ansiEscapes.cursorUp(2) + ansiEscapes.cursorTo(2) + SHOW_CURSOR,
       );
       await unmount(app);
     });
 
+    // 【補足】文字は変わらずカーソル位置（x: 2 → 4）だけが変わった場合でも、
+    // 「出力が同じだから書かない」と省略されず、新しいカーソル位置が書き出されることを確認する。
     it('preserves cursor-only position updates', async () => {
       const capture = createTestStdout();
       let moveCursor!: () => void;
@@ -410,6 +472,7 @@ describe.each([false, true])(
       await unmount(app);
     });
 
+    // 【補足】上と同じ「カーソル位置のみの更新」を全画面モード（端末 2 行）で確認する。
     it('preserves cursor-only position updates in fullscreen', async () => {
       const capture = createTestStdout(2);
       let moveCursor!: () => void;
@@ -435,6 +498,8 @@ describe.each([false, true])(
 
       // Fullscreen (2 lines >= 2 rows): no trailing newline, so
       // moveUp = (visibleLines - 1) - y = 1, not visibleLines - y = 2.
+      // 全画面（2 行 >= 端末 2 行）では末尾改行が無いため、
+      // moveUp = (visibleLines - 1) - y = 1 となる。visibleLines - y = 2 ではない。
       const output = capture.read();
       expect(output).toContain(
         ansiEscapes.cursorUp(1) + ansiEscapes.cursorTo(4) + SHOW_CURSOR,
@@ -445,6 +510,8 @@ describe.each([false, true])(
       await unmount(app);
     });
 
+    // 【補足】カーソルを x=4 に動かした後で兄弟の Footer だけを更新した場合、Ink が出し直すのは
+    // 初期位置（x=2）ではなく最後に確定（commit）したカーソル位置（x=4）であることを確認する。
     it('reasserts the latest committed cursor after a later sibling update', async () => {
       const capture = createTestStdout();
       let moveCursor!: () => void;
@@ -485,6 +552,10 @@ describe.each([false, true])(
       await unmount(app);
     });
 
+    // 【補足】入力欄より上の History が増える（grows）／減る（shrinks）場合の 2 パターンを it.each で検証する。
+    // 遅延評価カーソルを使っているので、毎回レイアウト後の正しい行（上へ 2 行）を指すはずで、
+    // 変化前の行数で計算した古い位置（staleCursorUp）は出力されてはならない。
+    // `$direction` はテスト名にケースの direction の値を埋め込む vitest の書式。
     it.each([
       { direction: 'grows', initiallyMultiline: false, staleCursorUp: 3 },
       { direction: 'shrinks', initiallyMultiline: true, staleCursorUp: 1 },
@@ -520,6 +591,8 @@ describe.each([false, true])(
       },
     );
 
+    // 【補足】兄弟が再レンダーされても描画結果の文字列が同一なら、stdout に一切書き込まない（'' のまま）ことを確認する。
+    // 無駄な書き込みは端末のちらつきや、カーソル再設定による IME 表示の乱れにつながる。
     it('does not write when a sibling rerenders identical output', async () => {
       const capture = createTestStdout();
       let updateFooter!: () => void;
@@ -555,6 +628,8 @@ describe.each([false, true])(
       await unmount(app);
     });
 
+    // 【補足】カーソルの持ち主（CursorOwner）がアンマウントされた後に別要素が更新されても、
+    // Ink が古いカーソル位置を覚えていて SHOW_CURSOR を出し直してしまわないことを確認する。
     it('does not restore a cursor after its owner unmounts', async () => {
       const capture = createTestStdout();
       let removeCursor!: () => void;
@@ -600,6 +675,8 @@ describe.each([false, true])(
       await unmount(app);
     });
 
+    // 【補足】持ち主が setCursorPosition(undefined) でカーソルを非表示にした後も、
+    // 兄弟の更新でカーソルが勝手に再表示されないことを確認する。
     it('does not restore a cursor after its owner hides it', async () => {
       const capture = createTestStdout();
       let hideCursor!: () => void;

@@ -20,6 +20,15 @@
 //!
 //! 対応するのは X11 のみで、XWayland 上で動く X11 アプリケーションも含む。
 
+// 【補足】このファイルの役割: platform-linux クレート（Rust のライブラリ単位。Java の jar/モジュールに近い）の
+// ルート（lib.rs）。各サブモジュール（x11・input・atspi・capture など）を `pub mod` で公開し、
+// ツール一式（ToolRegistry）を組み立てる入口関数 `register_tools*` を提供する。
+// 主な呼び出し元: `crates/cua-driver-sdk/src/runtime.rs` が
+// `platform_linux::register_tools_with_cursor_and_provider()` でツールを登録し、
+// `configure_linux_runtime()` で xauth/session_bus/recording_hooks などを初期化する。
+// `#[cfg(target_os = "linux")]` は条件付きコンパイル（Java には無い仕組み）で、Linux 以外では
+// そのモジュール自体がビルドから外れる。macOS 開発機でも一部のテストを動かせるようにするため。
+
 use cua_driver_core::tool::ToolRegistry;
 
 pub mod health_report;
@@ -110,6 +119,9 @@ fn detect_wsl(wsl_env_set: bool, osrelease: Option<&str>) -> bool {
 /// カーネルのリリース文字列と `/proc/sys/kernel/osrelease` の
 /// 中の「microsoft」または「WSL」が手掛かりになる。低コストで
 /// 副作用がなく、初回の判定後は結果をキャッシュする。
+// 【補足】`OnceLock` は「最初の 1 回だけ初期化し、以後は同じ値を返す」スレッドセーフな入れ物
+// （Java の遅延初期化ホルダーイディオムに相当）。WSL 判定結果はプロセス中で変わらないため、
+// ファイル読み取りを毎回しないようにキャッシュしている。結果は `no_display_hint()` の文言選択に使う。
 pub fn is_wsl() -> bool {
     use std::sync::OnceLock;
     static IS_WSL: OnceLock<bool> = OnceLock::new();
@@ -124,6 +136,9 @@ pub fn is_wsl() -> bool {
 /// Actionable display diagnostic shared by capture and input failures.
 ///
 /// キャプチャと入力の失敗時に共通で使う、次の対処が分かるディスプレイ診断。
+// 【補足】`capture.rs` などのエラーメッセージ末尾に連結される。DISPLAY 未設定 → X11 設定を促す、
+// WSL 上 → WSLg/外部 X サーバーへの接続を促す、それ以外 → 空文字（追加ヒントなし）の 3 通り。
+// AI エージェントがエラーを受け取ったとき、次に何をすべきか（環境設定の問題か）を判断できるようにするため。
 pub fn no_display_hint() -> String {
     if std::env::var_os("DISPLAY").is_none() {
         " — only X11 is supported. Set DISPLAY and XAUTHORITY for an X server or run the target application under XWayland.".to_owned()
@@ -135,6 +150,10 @@ pub fn no_display_hint() -> String {
     }
 }
 
+// 【補足】X11 の接続先（DISPLAY 環境変数）が無ければ即エラーにする事前チェック。
+// `x11/mod.rs`・`capture.rs`・`input/mod.rs`・`tools/impl_.rs` から呼ばれ、X サーバーへ接続を試みて
+// 分かりにくい失敗をする前に、明確なメッセージで止める。`pub(crate)` はクレート内限定公開
+// （Java のパッケージプライベートに近い）。`is_none_or` は「None または条件を満たす」なら true。
 #[cfg(target_os = "linux")]
 pub(crate) fn require_x11() -> anyhow::Result<()> {
     if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
@@ -145,6 +164,7 @@ pub(crate) fn require_x11() -> anyhow::Result<()> {
     Ok(())
 }
 
+// 【補足】カーソルオーバーレイなし・互換モードなしの最小構成でツールを登録する。
 pub fn register_tools() -> ToolRegistry {
     tools::build_registry(false)
 }
@@ -162,6 +182,11 @@ pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig, compat: boo
     register_tools_with_cursor_and_provider(None, cfg, compat)
 }
 
+// 【補足】`crates/cua-driver-sdk/src/runtime.rs` から呼ばれる本命の入口。
+// 1. カーソルオーバーレイ（エージェントの操作位置を画面に描く表示）が有効なら初期化し、専用スレッドで動かす。
+// 2. `tools::build_registry_with_provider()` で全ツールを登録した ToolRegistry を返す。
+// `provider` は保護された操作の利用者同意（consent）を得る仕組み。`Option<Arc<dyn Trait>>` は
+// 「無いかもしれない、スレッド間で共有されるインターフェース実装」（Java の nullable なインターフェース参照に相当）。
 pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
@@ -174,6 +199,8 @@ pub fn register_tools_with_cursor_and_provider(
     tools::build_registry_with_provider(compat, provider)
 }
 
+// 【補足】`detect_wsl` の単体テスト。環境変数による即判定、WSL1/WSL2 のカーネル文字列の検出、
+// 通常 Linux を WSL と誤判定しないことを確認する。誤判定するとエラーヒントが不適切になる。
 #[cfg(test)]
 mod display_detection_tests {
     use super::detect_wsl;
@@ -207,6 +234,10 @@ mod display_detection_tests {
     }
 }
 
+// 【補足】テスト用ヘルパー。`unreachable_x11_display()` は DISPLAY を存在しない値（:9999999）に
+// 一時的に書き換え、X サーバーに繋がらない状況を再現する。戻り値がスコープを抜けると
+// `Drop`（Java の try-with-resources の close に相当）で元の値に戻る。
+// 環境変数はプロセス全体で共有されるため、並列実行されるテスト同士が干渉しないよう Mutex で直列化する。
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_env {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

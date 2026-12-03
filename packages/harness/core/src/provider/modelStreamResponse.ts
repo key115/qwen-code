@@ -13,6 +13,9 @@ import type {
 
 import type { ModelPartialMessage } from './aggregate/modelPartialMessage.js';
 
+// 【補足】このファイルの役割: ModelProvider.inference()（modelProvider.ts）が返す応答の型
+// ModelStreamResponse の定義。実体は modelStreamResponseFactory.ts で生成される。
+
 /**
  * Dual-channel model stream response.
  *
@@ -27,6 +30,24 @@ import type { ModelPartialMessage } from './aggregate/modelPartialMessage.js';
  * a stream failure surfaces in both (iteration throws; `completed` rejects).
  * The failure is always a ModelInferenceError, or an AbortError when the
  * request was cancelled.
+ *
+ * 日本語
+ * 2 系統（dual-channel）のモデルストリーム応答。
+ *
+ * - `events`: 逐次描画用の、プロトコル非依存なブロックのライフサイクルイベント
+ *   （UI/TUI/SDK がトークンやブロック境界をリアルタイムに受け取る）。
+ * - `completed`: ストリーム終了時に解決される、集約済みの最終結果。最終内容だけが
+ *   必要な呼び出し側はこれを `await` すればよく、イベント側に触れる必要はない
+ *   （その場合も裏のストリームは最後まで読み進められる）。
+ * - `cancel`: 下位の通信をベストエフォートで中断する。
+ *
+ * 2 系統は 1 つの駆動ループを共有する: どちらを消費しても他方へ供給され、ストリームの失敗は
+ * 両方に現れる（反復は例外を投げ、`completed` は reject される）。失敗は常に ModelInferenceError か、
+ * キャンセル時の AbortError である。
+ *
+ * 【補足】`AsyncIterable` は `for await (const ev of response.events)` で順に読める非同期の列
+ * （Java の Stream/Flow に近い）。partial は途中までの内容（中断時などに使う）を返す。
+ * 生成は modelStreamResponseFactory.ts の createModelStreamResponse() が担当する。
  */
 export interface ModelStreamResponse {
   readonly events: AsyncIterable<ModelStreamEvent | ModelCompleteEvent>;

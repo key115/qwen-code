@@ -28,7 +28,25 @@ import org.junit.jupiter.api.Timeout;
 // streams. Each close here runs on its own thread with a bounded join,
 // so a regression fails instead of hanging the suite; the teardown then
 // ends the held body, which also releases a wedged closer.
+//
+// 日本語
+// ネットワーク分断の向こうで落ちた Hosted Harness（あるいは Pod が別ノードへ移動したもの）は、
+// クライアント側の SSE ストリームを半開き（half-open）のまま残す。この状態では read が永遠に返らない。
+// next() はその read の間ずっとストリームのロックを握っているため、ロック待ちをする close() は
+// 永久に固まっていた。さらに、古いクライアントとそのストリームを閉じる「世代の切り替え
+// （generation adoption）」処理もすべて道連れで止まっていた。
+// ここでは各 close を専用スレッドで実行し、上限付きの join で待つ。こうすると不具合が再発しても
+// テストスイートがハングせず失敗として検出できる。後片付け（teardown）で保持中の本文を終わらせるので、
+// 固まった close 側スレッドもそこで解放される。
+//
+// 【補足】このファイルの役割: HarnessEventStream（Hosted Harness からのイベント SSE を読むクラス）の
+// close() と next() の競合を検証するテスト。偽サーバーは HeldStreamHarness を使う。
+// 検証する主なシナリオ:
+//   1. 読み取りがブロック中でも、クライアント or ストリームの close() が待たされずに読み取りを終わらせる
+//   2. close とフレーム受信 / 本文終端が競合しても、フレームを配送せず「閉じた」通信エラーを返す
+//   3. 無通信監視（idle watchdog）による中断と競合したら、無通信タイムアウト例外を返す
 class HarnessEventStreamCloseTest {
+    // 【補足】SSE 1 フレーム分の文字列（id=1 の status イベント）。競合テストで「届いていたフレーム」として使う。
     private static final String FRAME = "id: 1\nevent: status\n"
             + "data: {\"v\":1,\"type\":\"status\",\"id\":1,\"data\":{}}\n\n";
 
@@ -57,6 +75,8 @@ class HarnessEventStreamCloseTest {
         assertCloseEndsTheBlockedRead(HostedHarnessClient::close, null);
     }
 
+    // 【補足】上のテストと同じ状況で、クライアントではなくストリーム自身の close() を呼ぶ経路を検証する。
+    // stream は close 用ラムダから参照するため AtomicReference 経由で受け渡している（ラムダ内では実質 final の変数しか使えない）。
     @Test
     @Timeout(60)
     void closingTheStreamEndsAReadBlockedOnAHalfOpenStream()
@@ -103,6 +123,10 @@ class HarnessEventStreamCloseTest {
     @Timeout(60)
     void anIdleAbortRacingABufferedFrameReportsTheIdleTimeout()
             throws Exception {
+        // 【補足】手順: 無通信タイムアウト 200ms のクライアントを作り、DeliverOnClose（close されるまで read を
+        // ブロックし、その後フレームを返す本文）でストリームを作る → watchdog を開始 → 200ms 後に watchdog が
+        // close → read がフレームを返すが、next() はそれを捨てて HostedHarnessStreamIdleException を投げるはず。
+        // lastEventId が 0 のままであることで「フレームを配送していない」ことも確認する。
         HostedHarnessClient client = HostedHarnessClient.builder()
                 .baseUri(harness.baseUri())
                 .bearerToken("harness-token")
@@ -128,6 +152,9 @@ class HarnessEventStreamCloseTest {
         }
     }
 
+    // 【補足】close と read の競合を再現する共通ヘルパー。CloseOnFirstRead を本文として HarnessEventStream を
+    // 直接組み立て、最初の read 中に close させる。body が FRAME なら「フレームを読んだ直後の close」、
+    // 空文字なら「本文終端と同時の close」を再現できる。
     private void assertCloseRacingTheReadReportsClosed(String body)
             throws Exception {
         HostedHarnessClient client = harness.client();
@@ -158,6 +185,14 @@ class HarnessEventStreamCloseTest {
         }
     }
 
+    // 【補足】半開きストリームでブロック中の読み取りを close で終わらせられるかを確かめる共通ヘルパー。
+    // 手順:
+    //   1. 偽サーバーでセッションを作り、イベントストリームを開く（本文は永遠に来ない）
+    //   2. 別スレッド reader で next() を呼び、ブロック（WAITING）するまで待つ
+    //   3. ブロック中でも getLastEventId() が 10 秒以内に返る（ロックを共有していない）ことを確認
+    //   4. 別スレッドで close を実行し、close 自体も reader も 10 秒以内に終わることを確認
+    //   5. reader の結果が「HarnessEventStream is closed」の DaemonTransportException であることを確認
+    // 各操作をデーモンスレッド + 上限付き join にしているのは、回帰してもテストがハングせず失敗させるため。
     private void assertCloseEndsTheBlockedRead(
             Consumer<HostedHarnessClient> close,
             AtomicReference<HarnessEventStream> opened) throws Exception {
@@ -236,6 +271,7 @@ class HarnessEventStreamCloseTest {
                 || reader.getState() == Thread.State.TIMED_WAITING);
     }
 
+    // 【補足】名前付きのデーモンスレッドで task を起動する。デーモンなので、固まったまま残っても JVM 終了を妨げない。
     private static Thread startDaemon(String name, Runnable task) {
         Thread thread = new Thread(task, name);
         thread.setDaemon(true);

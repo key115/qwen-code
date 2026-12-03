@@ -75,6 +75,21 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: マネージドワークスペース上でランタイム（ツールを実行するワーカープロセス）を動かす際の
+// 「認可・物理的な所有権・復旧」の結合テスト。Spring Boot + H2（MySQL 互換）で本物の JDBC リポジトリを使い、
+// ワーカーとの HTTP 通信（HttpRuntimeTransport）やプロビジョナーだけをモックにする。
+// 主な対象クラス:
+//   - JdbcWorkspaceExecutionStore（authority）: ワークスペースの認可と、物理ストレージのメンバーシップ
+//     （claim / release / beginRewind / endRewind / holdForMaintenance）を DB 上で管理する
+//   - WorkspaceRuntimeResolver: セッションから RuntimeScope（テナント・ワークスペース・世代・cwd・プロファイル・隔離）を解決
+//   - WorkspaceRuntimeTransport / WorkspaceRuntimeProvisioner: HTTP 通信・プロセス起動の前後に上記の検査を挟むラッパー
+//   - WorkspaceOperatorRecoveryStore: 運用者（operator）による手動復旧の準備・証明（attest）・完了
+// テスト全体を通した主な性質:
+//   1. 新しい作業（ツール実行・MCP 構成・フック実行など）は「現在の認可」を毎回確認し、失われていれば拒否する
+//   2. 既に始まった作業の後片付け（status / cancel / acknowledge / release）は、認可を失っても元の所有者として続けられる
+//   3. 結果が不明（応答喪失など）な操作の後は所有権を手放さない（他のセッションと同時に書き込む事故を防ぐ）
+//   4. 構造的に不正なデータ（存在しない・リンク・ファイル配下の cwd）は再試行不可の workspace_unavailable で即時拒否
+// 下部の createSession() / transport() / holder() などのヘルパーが、テナント・ワークスペース・セッション・束縛を用意する。
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:workspace-execution;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
         "spring.datasource.driver-class-name=org.h2.Driver",
@@ -94,6 +109,9 @@ class WorkspaceRuntimeTest {
     @TempDir
     private Path temp;
 
+    // 【補足】フック実行のために保持を残したままドレイン中のランタイムを停止する流れを検証する:
+    //   1. stopDrained() の完了（停止の受領証 receipt）を待つ間は保持者が残り、停止済みセッションの解放も拒否される
+    //   2. 受領証が返っただけでは保持は残る。受領証を束縛に永続化して初めて、解放と保持者の解除が 1 つの操作で原子的に行われる
     @Test
     void stoppedHookHolderWaitsForPersistedReceiptThenReleasesAtomically() throws Exception {
         var fixture = retainedHook();
@@ -124,6 +142,9 @@ class WorkspaceRuntimeTest {
         assertThat(fixture.bindings().findById(stopped.getBindingId()).getDrainReceipt()).isEqualTo(receipt);
     }
 
+    // 【補足】停止済みセッションの解放を拒否すべきケースを列挙して確認する:
+    // 期限切れの操作リース / 他者による操作の乗っ取り / 保持者情報の束縛・世代・ダイジェスト不一致 / 結果不明のツール実行が残っている。
+    // いずれの場合もプロビジョナーの停止を呼ばず、セッションは RELEASING のまま、所有者行も一切変化しない。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"expired", "takeover", "foreign-binding", "foreign-generation", "bad-digest", "unknown-execution"})
     void stoppedHookReleaseRefusesFencedOrUnverifiedCleanup(String fault) throws Exception {
@@ -175,6 +196,7 @@ class WorkspaceRuntimeTest {
         assertThat(jdbc.queryForList("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns() + " FROM ma_storage_owner WHERE holder_id IS NOT NULL")).isEqualTo(before);
     }
 
+    // 【補足】同じ束縛上の保持者でない別のセッションを解放しても、元の保持者は解除されない。保持者本人の解放で初めて解除される。
     @Test
     void drainReleasesNonHolderSessionWithoutClearingTheOtherOriginalHolder() throws Exception {
         var fixture = retainedHook(false);
@@ -198,6 +220,8 @@ class WorkspaceRuntimeTest {
         assertThat(authority.hasHolder(stopped)).isFalse();
     }
 
+    // 【補足】「フック用に保持を残した」ランタイムを作るヘルパー: セッションと READY の束縛・ランタイムセッションを作り claim する。
+    // drain=true（引数なし版の既定）ならドレイン要求ありの DRAINING 状態にする。
     private RetainedHook retainedHook() throws Exception {
         return retainedHook(true);
     }
@@ -223,6 +247,8 @@ class WorkspaceRuntimeTest {
     private record RetainedHook(JdbcRuntimeBindingRepository bindings, JdbcRuntimeSessionRepository sessions,
             JdbcToolExecutionRepository executions, RuntimeBindingRecord binding, RuntimeSessionRecord session) { }
 
+    // 【補足】共有束縛（隔離クラス workspace、isolationKey なし）でも、運用者復旧の操作記録には実際に保持している
+    // セッションの ID が記録されることを検証する。
     @Test
     void operatorRecoveryRecordsTheHeldRuntimeSessionsOwnerOnASharedBinding() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -262,6 +288,14 @@ class WorkspaceRuntimeTest {
                 recoveryId.getBytes(StandardCharsets.UTF_8))).isEqualTo(session.sessionId());
     }
 
+    // 【補足】運用者による手動復旧の一連の流れ（長いテスト）:
+    //   1. 結果不明（producer_lost）の実行と喪失の証拠を持つ束縛を用意し、inspect で準備可能と判定される
+    //   2. prepare: 保持者キーが違えば拒否。成功すると束縛は LOST になり自動復旧候補から外れる（同じ内容の再実行は冪等、
+    //      別の運用者・別の理由は拒否）。この間ワークスペースの解放や新しい配置は拒否される
+    //   3. 記録されたスナップショットが改ざんされていれば requireSnapshot が拒否する
+    //   4. attest: 「書き込み主体が停止した」証拠を登録（同じ証拠は冪等、別の証拠は拒否）
+    //   5. 現在の認可を消した状態でも、ブローカーは記録だけを根拠に束縛を RELEASED にする
+    //   6. complete 後は実行が SETTLED、所有者行が消え、認可を戻せば新しいセッションが claim できる
     @Test
     void operatorRecoveryFencesTheExactHeldGenerationBeforeAttestation() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -412,6 +446,8 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(session.workspace(), next);
     }
 
+    // 【補足】セッション作成時に保存（凍結）した設定参照で解決するため、ワークスペースの config_ref 等が後で変わっても
+    // 同じ結果になる。一方、世代やストレージ ID が変われば拒否する。
     @Test
     void resolvesSavedWorkspaceAndFrozenReferencesDespiteDefaultAndRegistryConfigChanges() throws Exception {
         SessionRecord session = createSession("storage", "child");
@@ -432,6 +468,7 @@ class WorkspaceRuntimeTest {
         assertUnavailable(() -> resolver.resolve(session.sessionId()));
     }
 
+    // 【補足】権限の降格・剥奪、セッションの削除、未知の凍結プロファイルのいずれでも解決を拒否する。
     @Test
     void refusesRevokedGrantsDeletedSessionsAndUnknownFrozenProfiles() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -451,6 +488,7 @@ class WorkspaceRuntimeTest {
         assertUnavailable(() -> resolver.resolve(session.sessionId()));
     }
 
+    // 【補足】古いセッションのスナップショット（オブジェクト）で認可を求めても、DB 上で削除・ストレージ変更されていれば拒否する。
     @Test
     void refusesStaleSessionSnapshotAfterDeletionOrBindingChange() {
         SessionRecord snapshot = createSession("storage", "child");
@@ -464,6 +502,8 @@ class WorkspaceRuntimeTest {
         assertUnavailable(() -> authority.authorize(snapshot));
     }
 
+    // 【補足】物理マウントの検証（WorkspaceStorageGuard.verify）に失敗すると通常の認可は拒否する。
+    // 受動的な接続（passive attachment）は検証なしでも許すが、アクセス権が無ければ拒否する。
     @Test
     void authorizationRefusesAnUnverifiedPhysicalMount() {
         SessionRecord session = createSession("storage", ".");
@@ -478,6 +518,7 @@ class WorkspaceRuntimeTest {
         assertUnavailable(() -> checked.authorizePassiveAttachment(session));
     }
 
+    // 【補足】マウント設定の異常を拒否する: ディレクトリの置き換え、シンボリックリンク、複数マウントの重複（overlap）、マウント未設定。
     @Test
     void rejectsMissingReplacedSymlinkAndOverlappingMounts() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -497,6 +538,7 @@ class WorkspaceRuntimeTest {
         assertUnavailable(() -> missing.resolve(session.sessionId()));
     }
 
+    // 【補足】設定 boundSessionIsolationClass で、解決されるスコープの隔離クラス（session / workspace）が切り替わる。
     @Test
     void boundSessionIsolationSwitchesTheResolvedScope() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -510,6 +552,7 @@ class WorkspaceRuntimeTest {
         assertThat(resolver.resolve(session.sessionId()).scope().getIsolationClass()).isEqualTo("workspace");
     }
 
+    // 【補足】共有配置（workspace 隔離）では isolationKey が空になるため、Harness セッション ID は別引数で渡す必要がある（過去の不具合の回帰テスト）。
     @Test
     void sharedPlacementResolvesTheHarnessSessionSeparatelyFromTheEmptyIsolationKey() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -535,6 +578,7 @@ class WorkspaceRuntimeTest {
         assertThat(request.getScope()).isEqualTo(resolved.scope());
     }
 
+    // 【補足】workspace 隔離では、同じワークスペースの 2 つのセッションが同一の配置要求になり、同じ束縛を共有する。
     @Test
     void boundSessionsConvergeOnOneSharedWorkspaceBinding() throws Exception {
         SessionRecord first = createSession("storage", ".");
@@ -568,6 +612,7 @@ class WorkspaceRuntimeTest {
                 .isEqualTo(bindings.findOrCreate(firstRequest).getBindingId());
     }
 
+    // 【補足】共有配置の準備確認（requireMountCurrent）は、マウントのストレージ ID が一致しなければ拒否する。
     @Test
     void sharedPlacementReadyCheckValidatesTheWorkspaceMount() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -581,6 +626,8 @@ class WorkspaceRuntimeTest {
         assertUnavailable(() -> resolver.requireMountCurrent(scope, "other-storage"));
     }
 
+    // 【補足】別々の DB クライアント（JdbcWorkspaceExecutionStore インスタンス）が同時に claim しても両方成功してストレージを共有でき、
+    // 互いの release が相手の保持を壊さない。別ワークスペース・別世代の束縛での claim は拒否される。
     @Test
     void independentSqlClientsShareStorageAndFenceStaleRelease() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -622,6 +669,8 @@ class WorkspaceRuntimeTest {
         }
     }
 
+    // 【補足】固定プロファイルのダイジェストが「各参照を NUL 区切りで連結した SHA-256」と一致することを確認する。
+    // TypeScript 側（ワーカー）でも同じ計算をするため、言語間で値がずれないことを保証する。
     @Test
     void fixedProfileMatchesCrossLanguageDigestDerivation() throws Exception {
         String refs = WorkspaceExecutionProfile.CONFIG_REF + "\0" + WorkspaceExecutionProfile.POLICY_REF;
@@ -629,6 +678,8 @@ class WorkspaceRuntimeTest {
         assertThat(digest(WorkspaceExecutionProfile.PROFILE + "\0" + refs)).isEqualTo(WorkspaceExecutionProfile.CAPABILITY_DIGEST);
     }
 
+    // 【補足】結果不明（UNKNOWN）の実行を抱えたセッションは自分のメンバーシップを保持し続けるが、他のセッションの参加・離脱は妨げない。
+    // UNKNOWN の実行は再ディスパッチ（再実行）もできない。
     @Test
     void unknownExecutionRetainsItsOwnMembershipWithoutBlockingAnotherSession() throws Exception {
         var session = createSession("storage", ".");
@@ -660,6 +711,7 @@ class WorkspaceRuntimeTest {
         assertThat(executions.claimDispatch(unknown.getExecutionCallId(), "replay", Duration.ofMinutes(1))).isNull();
     }
 
+    // 【補足】ファイル巻き戻し（rewind）は、同じワークスペースに他のメンバーが居ても実行でき、他のメンバーの保持も維持される。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void rewindAllowsAnotherSessionWithCurrentMembership(boolean neighborHeld) throws Exception {
@@ -691,6 +743,9 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(session.workspace(), ready);
     }
 
+    // 【補足】rewind 中に後から別セッションが参加できる。rewind の結果が不明（応答喪失）なら、そのセッションだけが
+    // 「rewind 未確定」状態を保持し: マウント返却は workspace_writer_unproven、新規ツール実行は not_started、再度の rewind は
+    // workspace_rewind_recovery_required で拒否される。成功時は通常どおり両者が保持できる。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void rewindAllowsLateSessionsAndRetainsOnlyItsOwnPendingStateOnUncertainty(boolean uncertain) throws Exception {
@@ -731,6 +786,8 @@ class WorkspaceRuntimeTest {
         }
     }
 
+    // 【補足】2 つのセッションの rewind がそれぞれ結果不明で失敗しても、互いの状態に干渉しないことを確認する。
+    // 【推測】ここでは acquire していない（claim 前の）状態から control を呼ぶため、どちらも保持・rewind 中フラグを持たない結果になる。
     @Test
     void twoSessionsKeepIndependentPendingRewindsUntilTheirOwnConfirmedRelease() throws Exception {
         var session = createSession("storage", ".");
@@ -759,6 +816,7 @@ class WorkspaceRuntimeTest {
         assertThat(authority.isHeld(session.workspace(), secondReady)).isFalse();
     }
 
+    // 【補足】rewind は READY 状態で参加中のメンバーだけが開始できる（ACQUIRING や解放後は拒否）。
     @Test
     void rewindRequiresReadyOriginalMembership() throws Exception {
         var session = createSession("storage", ".");
@@ -772,6 +830,7 @@ class WorkspaceRuntimeTest {
         assertUnavailable(() -> authority.beginRewind(session.workspace(), running));
     }
 
+    // 【補足】解放中（RELEASING）のセッションは新たに claim できず、ワーカーへのインストールや有効化も行わない。
     @Test
     void releasesAnUnclaimedSessionWithoutActivatingItOrReleasingTheWorkspaceHolder() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -791,6 +850,8 @@ class WorkspaceRuntimeTest {
         verify(fixture.http(), never()).activateWorkspace(any(), any(), any(), any(Boolean.class));
     }
 
+    // 【補足】マウントの返却（releaseMount）は保持者を外すだけで、ワーカー側の設置は残す。後の完全な解放では、
+    // 保持者が居なくてもワーカーへの release と無効化（activateWorkspace(false)）を省略せずに送る。
     @Test
     void mountHandbackLeavesTheWorkerDetachOwedToTheLaterFullRelease() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -822,6 +883,7 @@ class WorkspaceRuntimeTest {
         verify(fixture.http()).release(fixture.lease(), runtimeSession);
     }
 
+    // 【補足】後片付けの解放がワーカー側で失敗した後にマウントを返却しても、再試行時の解放はワーカーへ届く。
     @Test
     void mountHandbackAfterAFailedCleanupReleaseKeepsTheWorkerDetachOwed() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -855,6 +917,7 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(binding, rival);
     }
 
+    // 【補足】一度もインストールしていないセッションの返却・解放では、ワーカーへの呼び出しは不要。
     @Test
     void mountHandbackOfANeverInstalledSessionOwesNoDetach() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -875,6 +938,7 @@ class WorkspaceRuntimeTest {
         verify(fixture.http(), never()).activateWorkspace(any(), any(), any(), any(Boolean.class));
     }
 
+    // 【補足】返却したマウントを reclaimMount で取り戻せる。他のメンバーが居ても参加でき、繰り返し呼んでも安全。
     @Test
     void reclaimRejoinsAHandedBackMountAlongsideAnotherMember() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -894,6 +958,7 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(binding, ready);
     }
 
+    // 【補足】ワーカーへのインストール・有効化を成功させて acquire し、ランタイムセッションを READY にするヘルパー。
     private RuntimeSessionRecord acquireReady(TransportFixture fixture) {
         when(fixture.http().installContext(any(), any(), any(), any()))
                 .thenReturn(CompletableFuture.completedFuture(Map.of()));
@@ -904,6 +969,8 @@ class WorkspaceRuntimeTest {
                 fixture.record().withState(RuntimeSessionRecord.State.READY, Instant.now()));
     }
 
+    // 【補足】acquire や release の応答が失われた（結果不明）場合は所有権を保持し続け、別のセッションが claim しても
+    // 元の保持は維持される。解放が確定した後の古い（重複した）release は、新しい保持者の保持を外さない。
     @Test
     void ambiguousAcquireAndReleaseRetainOwnershipAndStaleReleaseCannotUnlockNewTurn() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -937,6 +1004,8 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(binding, rival);
     }
 
+    // 【補足】claim 後（有効化中）に認可が失われた場合、エラーは 503 runtime_session_acquire_failed（結果不明扱い）で、
+    // 「未取得」ではない。所有権は保持したままになる。
     @Test
     void postClaimAuthorityRefusalIsNotReportedAsAnUnclaimedWorkspace() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -958,6 +1027,7 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(session.workspace(), fixture.record());
     }
 
+    // 【補足】claim 後に同期的な例外が起きても同様に結果不明扱いで、所有権を保持する。
     @Test
     void synchronousPostClaimFailureRemainsUncertain() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -975,6 +1045,7 @@ class WorkspaceRuntimeTest {
     // ownership.claim can run.
     // 共通のディレクトリ規則は取得経路でもストレージの操作権を取る前に適用する。
     // アクセスを閉じたディレクトリなら installContext や ownership.claim の前に拒否する。
+    // 【補足】読めないディレクトリ（パーミッション 000）は claim より前に拒否する。POSIX 権限が効かない環境（root 実行など）ではスキップ。
     @Test
     void refusesAnUnreadableSessionDirectoryBeforeClaimingStorage() throws Exception {
         org.junit.jupiter.api.Assumptions.assumeTrue(java.nio.file
@@ -1009,6 +1080,7 @@ class WorkspaceRuntimeTest {
         }
     }
 
+    // 【補足】存在しない cwd とシンボリックリンクの cwd も claim より前に拒否し、他のセッションの claim を妨げない。
     @Test
     void refusesMissingOrLinkedSessionDirectoryBeforeClaimingStorage() throws Exception {
         for (String cwd : List.of("missing", "link")) {
@@ -1044,6 +1116,9 @@ class WorkspaceRuntimeTest {
         authority.claim(session.workspace(), holder(session, "rival"));
     }
 
+    // 【補足】シェルの出力キャプチャ（publisher）付きの実行は v3 プロトコル（executeV3）で送られ、送信内容とキャプチャ情報が
+    // 正しく分けられることを確認する。認可を失った後は新しい publisher の設置は拒否されるが、元の実行の
+    // status / cancel / acknowledge は v3 で続けられる。
     @Test
     void routesCapturedShellAndOriginalCleanupThroughV3AfterRevocation() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1086,6 +1161,7 @@ class WorkspaceRuntimeTest {
         assertThat(fixture.transport().acknowledge(fixture.lease(), runtimeSession, reference, Map.of()).toCompletableFuture().join()).isEqualTo(status);
     }
 
+    // 【補足】認可を失った後、新しい実行は not_started で拒否（ワーカーに送らない）。一方で既存作業の cancel / status / release は可能。
     @Test
     void rechecksAuthorityBeforeNewDispatchButAllowsOriginalCleanupAfterRevocation() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1111,6 +1187,8 @@ class WorkspaceRuntimeTest {
         authority.claim(session.workspace(), holder(session, "next"));
     }
 
+    // 【補足】MCP の構成（mcp-configure）は所有権が必要（無ければ workspace_busy）。認可を失った後は configure / discover は拒否、
+    // status / cancel / release（後片付け系）は元の所有者として続けられる。
     @Test
     void mcpAdmissionRequiresOwnershipAndRecoveryUsesTheOriginalOwnerAfterRevocation() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1135,6 +1213,8 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(session.workspace(), fixture.record());
     }
 
+    // 【補足】マウント検証が失敗する状態でも、MCP の後片付け系操作は元の所有者として続けられ、所有者行は変化しない。
+    // 保持者が別人に変わっていれば workspace_busy で拒否する。
     @Test
     void mcpRecoveryKeepsExactOwnershipWhenTheVerifiedMountIsUnavailable() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1163,6 +1243,7 @@ class WorkspaceRuntimeTest {
         assertBusy(() -> transport.control(fixture.lease(), runtimeSession, mcpControl(session, "mcp-status")));
     }
 
+    // 【補足】置き換えられたリースや LOST になったランタイムを使った MCP の照会は拒否する（ワーカーに送らない）。
     @Test
     void mcpLookupCannotUseAReplacedLeaseOrLostRuntime() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1180,6 +1261,8 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(session.workspace(), fixture.record());
     }
 
+    // 【補足】フックについても MCP と同じ規則: 実行（hook-execute / hook-catalog）は所有権と認可が必要、
+    // status / cancel は認可を失っても元の所有者として続けられる。
     @Test
     void hookAdmissionRequiresOwnershipAndRecoveryUsesTheOriginalOwnerAfterRevocation() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1204,6 +1287,7 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(session.workspace(), fixture.record());
     }
 
+    // 【補足】フックの照会も、置き換えられたリースや LOST のランタイムでは拒否する。
     @Test
     void hookLookupCannotUseAReplacedLeaseOrLostRuntime() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1221,6 +1305,8 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(session.workspace(), fixture.record());
     }
 
+    // 【補足】セッションのクローズ処理中（CLOSE 操作を処理中・ドレイン要求済み）でも、クローズ用のフックは元のランタイムで
+    // 実行できるが、MCP 構成は拒否される。認可を失えばフック実行も拒否される（status は可）。
     @Test
     void legacyCloseHooksUseTheOriginalRuntimeAndStillCheckCurrentAuthorization() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1252,18 +1338,22 @@ class WorkspaceRuntimeTest {
                 + " WHERE tenant_id = ? AND session_id = ? AND operation_kind = 'CLOSE'", session.tenantId(), session.sessionId());
     }
 
+    // 【補足】フック制御の要求（kind・operationId・sessionKey）を組み立てるヘルパー。
     private static Map<String, Object> hookControl(SessionRecord session, String kind) {
         return Map.of("kind", kind, "operationId", kind,
                 "sessionKey", Map.of("tenantId", session.tenantId(),
                         "workspaceId", session.workspace().getWorkspaceId(), "sessionId", session.sessionId()));
     }
 
+    // 【補足】MCP 制御の要求を組み立てるヘルパー（形はフックと同じ）。
     private static Map<String, Object> mcpControl(SessionRecord session, String kind) {
         return Map.of("kind", kind, "operationId", kind,
                 "sessionKey", Map.of("tenantId", session.tenantId(),
                         "workspaceId", session.workspace().getWorkspaceId(), "sessionId", session.sessionId()));
     }
 
+    // 【補足】認可を失っても v3 の既存呼び出しの status / cancel / acknowledge は続けられる。新しい executeV3 は
+    // ワーカーへ送らず、settled + not_started（workspace_unavailable）の結果を返す。
     @Test
     void v3OriginalControlSurvivesWorkspaceAuthorizationLossWithoutNewDispatch() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1295,6 +1385,8 @@ class WorkspaceRuntimeTest {
         verify(fixture.http(), never()).executeV3(any(), any(), any(), any(), any());
     }
 
+    // 【補足】control 操作は種類ごとに認可を再確認する（prepare は拒否、history は許可）。release はワーカー側の後片付けが
+    // 成功するまで無効化（activateWorkspace(false)）を送らず、所有権も保持する。
     @Test
     void controlsRecheckWorkspaceAuthorityAndReleaseWaitsForProviderCleanup() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1324,6 +1416,7 @@ class WorkspaceRuntimeTest {
         authority.claim(session.workspace(), holder(session, "next"));
     }
 
+    // 【補足】解放中に束縛が LOST になった（喪失のフェンス）後で無効化の応答が遅れて届いても、保持者を外さない。
     @Test
     void lateDeactivationCannotClearAHolderAfterTheLossFence() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1343,6 +1436,8 @@ class WorkspaceRuntimeTest {
         authority.assertHeld(session.workspace(), fixture.record());
     }
 
+    // 【補足】Web ターミナルの status / terminate は、セッションが CLOSING になった後もワーカーへ届く（終了時のドレインで
+    // ターミナルの保持を片付けるため）。ただし別セッションの sessionKey を指定した要求は拒否する。
     @Test
     void terminalMaintenanceReachesTheDelegateWhileTheSessionIsClosing() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1389,6 +1484,7 @@ class WorkspaceRuntimeTest {
         verify(fixture.http(), times(3)).control(any(), any(), any());
     }
 
+    // 【補足】クローズ中のセッションの解放は、認可が無くても実行でき、その後に参加した別セッション（rival）の保持は壊さない。
     @Test
     void closingReleasePreservesTheNewSharedHolderWithoutCurrentAuthorization() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1422,6 +1518,8 @@ class WorkspaceRuntimeTest {
         verify(fixture.http()).activateWorkspace(any(), any(), any(), eq(false));
     }
 
+    // 【補足】セッションのスコープを解決し、READY の束縛と ACQUIRING のランタイムセッションを DB に用意して、
+    // モックの HTTP を持つ WorkspaceRuntimeTransport を組み立てる。
     private TransportFixture transport(SessionRecord session) throws Exception {
         var resolver = resolver(session, temp.toRealPath());
         var resolved = resolver.resolve(session.sessionId());
@@ -1445,6 +1543,8 @@ class WorkspaceRuntimeTest {
             RuntimeBindingRepository bindings) {
     }
 
+    // 【補足】子ワークスペースの保守作業とツール実行のターンは互いに排他（workspace_busy）。保守を拒否した際には
+    // onMaintenanceBusy のコールバックが呼ばれる（後続の優先回収 expedite などに使われる）。
     @Test
     void childWorkspaceMaintenanceAndToolTurnsExcludeEachOther() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1474,10 +1574,12 @@ class WorkspaceRuntimeTest {
         authority.releaseMaintenance(session.workspace(), maintenance, generation, maintenanceStep);
     }
 
+    // 【補足】テスト用の暗号鍵で束縛リポジトリを作る（束縛のトークン等は暗号化して保存される）。
     private JdbcRuntimeBindingRepository bindings() {
         return new JdbcRuntimeBindingRepository(dataSource, new AesGcmSecretProtector("test-key", new byte[32]));
     }
 
+    // 【補足】（オーバーロードの 1 つ目は handleVersion=1 の短縮版）束縛を作成 → 操作権を取得 → リースとリソースハンドルで確認済み（attestation）にして READY 相当にするヘルパー。
     private static RuntimeBindingRecord readyBinding(RuntimeBindingRepository bindings, RuntimeProvisionRequest request) {
         return readyBinding(bindings, request, 1);
     }
@@ -1494,6 +1596,7 @@ class WorkspaceRuntimeTest {
                 Instant.now(), Instant.now()));
     }
 
+    // 【補足】バリアで 2 スレッドの開始を揃えて claim し、成功なら true、workspace_busy（再試行可）なら false を返す。
     private boolean contend(JdbcWorkspaceExecutionStore store, ContextBinding binding,
             RuntimeSessionRecord holder, CyclicBarrier barrier) throws Exception {
         barrier.await(5, TimeUnit.SECONDS);
@@ -1507,6 +1610,7 @@ class WorkspaceRuntimeTest {
         }
     }
 
+    // 【補足】テナントの配置ガード行がロックされていても、メンバーシップの変更（claim / rewind / release）は待たされない（H2 版）。
     @Test
     void heldTenantGuardDoesNotBlockMembershipChanges() throws Exception {
         SessionRecord session = createSession("storage", ".");
@@ -1533,11 +1637,13 @@ class WorkspaceRuntimeTest {
         }
     }
 
+    // 【補足】物理ストレージの所有者行の member_count を読むヘルパー。
     private long memberCount(String storageKey) {
         return jdbc.queryForObject("SELECT member_count FROM ma_storage_owner WHERE physical_id = ?",
                 Long.class, storageKey);
     }
 
+    // 【補足】新しいテナントにストレージ・ワークスペース・OPERATOR 権限を登録し、指定 cwd のセッションを作るヘルパー。
     private SessionRecord createSession(String storage, String cwd) {
         String tenant = UUID.randomUUID().toString();
         com.alibaba.qwen.code.managedagent.persistence.WorkspaceTestStorage.register(jdbc, tenant, storage);
@@ -1557,17 +1663,20 @@ class WorkspaceRuntimeTest {
         return sessions.findSessionById(created.sessionId()).orElseThrow();
     }
 
+    // 【補足】セッションのストレージを root にマウントした設定で Resolver を作る。
     private WorkspaceRuntimeResolver resolver(SessionRecord session, Path root) {
         return new WorkspaceRuntimeResolver(sessions, authority, properties(List.of(
                 new WorkspaceMount(session.tenantId(), session.workspace().getStorageId(), root.toString()))));
     }
 
+    // 【補足】ワークスペースのマウント設定だけを持つ設定オブジェクトを作る。
     private static ManagedAgentProperties properties(List<WorkspaceMount> mounts) {
         var properties = new ManagedAgentProperties();
         properties.getRuntimeBroker().setWorkspaceMounts(mounts);
         return properties;
     }
 
+    // 【補足】別の束縛を作り、そこに属する ACQUIRING のランタイムセッション（保持者候補）を作るヘルパー。
     private RuntimeSessionRecord holder(SessionRecord session, String id) {
         var binding = session.workspace();
         var scope = new RuntimeScope(session.tenantId(), binding.getWorkspaceId(), "1", temp.toString(),
@@ -1579,11 +1688,13 @@ class WorkspaceRuntimeTest {
                         runtime.getBindingId(), runtime.getGeneration(), RuntimeSessionRecord.State.ACQUIRING, 0, Instant.now()));
     }
 
+    // 【補足】ランタイムセッションを READY 状態に更新する。
     private RuntimeSessionRecord ready(RuntimeSessionRecord session) {
         return new JdbcRuntimeSessionRepository(dataSource).compareAndSet(session,
                 session.withState(RuntimeSessionRecord.State.READY, Instant.now()));
     }
 
+    // 【補足】同じテナント・ワークスペースに別のセッションを作る。
     private SessionRecord neighbor(SessionRecord session) {
         var created = sessions.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
                 .tenantId(session.tenantId()).actorId("actor").idempotencyKey(UUID.randomUUID().toString())
@@ -1592,6 +1703,7 @@ class WorkspaceRuntimeTest {
         return sessions.requireSession(session.tenantId(), created.sessionId());
     }
 
+    // 【補足】文字列の SHA-256 を "sha256:<16進>" 形式で返す。
     private static String digest(String text) throws Exception {
         return "sha256:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
     }
@@ -1610,6 +1722,7 @@ class WorkspaceRuntimeTest {
                 });
     }
 
+    // 【補足】処理が workspace_busy（他者が使用中）で拒否されることを確認するヘルパー。
     private static void assertBusy(Runnable operation) {
         assertThatThrownBy(operation::run).isInstanceOfSatisfying(RuntimeBrokerException.class,
                 error -> assertThat(error.getCode()).isEqualTo("workspace_busy"));

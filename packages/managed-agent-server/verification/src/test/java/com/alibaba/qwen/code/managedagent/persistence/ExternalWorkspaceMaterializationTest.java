@@ -53,6 +53,18 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+// 【補足】このファイルの役割: 外部ワークスペースの「実体化（materialization）」のテスト。
+// 実体化 = ExternalStorageRegistrationTest で登録済みの外部ストレージ別名を、テナントの「ワークスペース」
+// （ma_workspace 行 + 所有者の権限 ma_workspace_access + 冪等受付票）として DB 上に作ること。
+// 対象 API: POST /internal/managed-workspaces/v1/workspace:materialize-external（運用者専用）と
+// ExternalWorkspaceMaterializationStore.materialize()。
+// 重要な設計: 実体化はメタデータを作るだけで、ランタイム（実行環境）やセッションは起動しない。
+// 実際に Session を作れるか（canCreateSession）は、Harness と外部プロバイダーの設定・能力が揃ったときだけ true になる。
+// 主な検証:
+// - 受付票による再生（replay）と、再生で取り消し済みの状態を復活させないこと。
+// - 失敗時のロールバック、運用者境界（ループバック + トークン）、入力の厳密な検証。
+// - 本番相当の Spring 配線での能力交渉（supportsLifecycle 等）と、壊れた登録データへの耐性。
+// ExternalWorkspaceMaterializationMySqlIT が source() を差し替えて実 MySQL でも同じテストを実行する。
 class ExternalWorkspaceMaterializationTest {
     private static final String ROUTE = "/internal/managed-workspaces/v1/workspace:materialize-external";
     private final ObjectMapper json = new ObjectMapper();
@@ -65,11 +77,14 @@ class ExternalWorkspaceMaterializationTest {
     private ServerProperties server;
     private MockMvc mvc;
 
+    // 【補足】DB 取得フック（MySQL 版 IT がオーバーライドする）。
     DataSource source() {
         return new DriverManagerDataSource("jdbc:h2:mem:external-workspace-" + UUID.randomUUID()
                 + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE", "sa", "");
     }
 
+    // 【補足】準備: スキーマ・各ストア・運用者トークン付き設定・MockMvc を用意し、
+    // テナント "tenant" に外部ストレージ別名 "workspace" を登録しておく（まだワークスペースは無い）。
     @BeforeEach
     void setUp() throws Exception {
         var source = source();
@@ -89,6 +104,13 @@ class ExternalWorkspaceMaterializationTest {
         register("tenant", "workspace");
     }
 
+    // 【補足】手順:
+    // 1. API で実体化 → ワークスペース行（世代 1, ACTIVE, ROOT, 既定ではない, 標準の設定/ポリシー参照）と
+    //    所有者 owner の OWNER 権限ができる。ストレージ行・物理所有者行は一切変わらない（マウントも未確認のまま）。
+    // 2. 権限を削除し、名前変更 + REMOVED にする（＝後から取り消された状態）。
+    // 3. 再起動を模してから同じキーで再実行 → 最初の応答 JSON がそのまま返る（受付票の再生）が、
+    //    取り消された権限や状態は復活しない。受付票は 1 件で、秘密やリクエスト ID を含まない。
+    // 4. セッション・ターン・ランタイム紐付けは作られない（assertNoExecution）。
     @Test
     void materializesOnlyMetadataAndReplaysOriginalReceiptWithoutRestoringRevokedState() throws Exception {
         var storage = jdbc.queryForMap("SELECT * FROM ma_storage");
@@ -130,6 +152,8 @@ class ExternalWorkspaceMaterializationTest {
         assertNoExecution();
     }
 
+    // 【補足】受付票の INSERT を CHECK 制約でわざと失敗させ、同じトランザクションで作ったワークスペースと権限も
+    // ロールバックされること（中途半端な状態が残らないこと）を確認する。ストレージ登録の受付票は残る。
     @Test
     void receiptInsertFailureRollsBackWorkspaceAndGrant() {
         var storage = jdbc.queryForMap("SELECT * FROM ma_storage");
@@ -149,6 +173,10 @@ class ExternalWorkspaceMaterializationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt WHERE namespace = 'EXTERNAL_STORAGE'", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】Harness 等の設定が無い状態（＝外部実行の能力なし）では、所有者はワークスペースを一覧で見つけられるが、
+    // canCreateSession / canSelectDirectory は false。空入力でもプロンプト付きでもセッション作成は
+    // workspace_unavailable で拒否され、Harness コーディネーターには一切触れない（verifyNoInteractions）。
+    // ローカル実行用のガードも通らない。
     @Test
     void ownerCanDiscoverInertWorkspaceButNeitherEmptyNorPromptSessionCanStart() {
         store.materialize("tenant", "workspace", "Name", "owner", "key");
@@ -190,6 +218,15 @@ class ExternalWorkspaceMaterializationTest {
         assertNoExecution();
     }
 
+    // 【補足】本番に近い Spring 配線（AnnotationConfigApplicationContext に必要な Bean を手で登録）で、
+    // セッション作成可否の判定と作成結果を総合的に検証する長いテスト。主な流れ:
+    // 1. Harness が外部ファイル用ツールプロファイル hosted-workspace-external-files/1 に対応したときだけ作成可。
+    //    外部プロバイダー ID が登録と一致しない間は作成不可。
+    // 2. 移行フェンス（fence_operation_id）や保守中（maintenance_id）の間は受付不可。
+    // 3. 空入力・プロンプト付きの両方でセッションを作成し、ツールプロファイルが正確に保存されること、
+    //    書き込み権（writer）の世代・ワークスペースが一致しないと承認設定を読めないこと、承認モードが yolo（自動承認）になること。
+    // 4. Harness の能力喪失、ワークスペース閉鎖非対応、機能フラグ無効、権限が READER、登録リビジョン不一致、
+    //    退役済み、のいずれでも作成不可になること。
     @Test
     void productionWiringNegotiatesBeforeRegisteredRootCreationAndPersistsExactProfile() {
         store.materialize("tenant", "workspace", "Name", "owner", "key");
@@ -199,7 +236,7 @@ class ExternalWorkspaceMaterializationTest {
         properties.getRuntimeBroker().setEnabled(true);
         properties.getRuntimeBroker().setProvisioner("external-workspace");
         properties.getRuntimeBroker().setTrustedLocalRebootRecovery(false);
-        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid");
+        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid"); // ダミー URL（.invalid は名前解決されない予約 TLD）
         properties.getRuntimeBroker().setExternalProviderToken("provider-token-for-tests");
         properties.getRuntimeBroker().setExternalProviderId("provider");
         properties.getRuntimeBroker().setWorkspaceCwd("/worker/workspace");
@@ -364,6 +401,9 @@ class ExternalWorkspaceMaterializationTest {
         }
     }
 
+    // 【補足】運用者境界: トークン無し・接続元/待受先がループバック以外・内部ポート設定あり・0.0.0.0 待受・
+    // トークン不一致・トークン未設定はすべて 403。テナントヘッダーが無い/不正なら 400。
+    // 利用者（actor）の認証は不要で、正しい運用者リクエストなら成功する。
     @Test
     void exactOperatorBoundaryAndTenantAreRequiredWithoutActorAuthentication() throws Exception {
         String body = body("workspace", "Name", "owner", "key", null);
@@ -402,6 +442,8 @@ class ExternalWorkspaceMaterializationTest {
         assertThat(registry.canRead("tenant", "owner", "workspace")).isTrue();
     }
 
+    // 【補足】保存済みの登録 JSON が壊れている（JSON でない / 空 / 型違い）場合、移行受付もセッション作成も
+    // 409 workspace_unavailable の「再試行不可」エラーで拒否する（再試行しても直らないため）。
     @Test
     void malformedExternalRegistrationIsANonRetryableWorkspaceAdmissionRefusal() {
         properties.getHarness().setWorkspaceFilesEnabled(true);
@@ -409,7 +451,7 @@ class ExternalWorkspaceMaterializationTest {
         properties.getSessionStore().setEnabled(true);
         properties.getRuntimeBroker().setEnabled(true);
         properties.getRuntimeBroker().setTrustedLocalRebootRecovery(false);
-        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid");
+        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid"); // ダミー URL（.invalid は名前解決されない予約 TLD）
         properties.getRuntimeBroker().setProvisioner("external-workspace");
         properties.getRuntimeBroker().setExternalProviderToken("provider-token-for-tests");
         properties.getRuntimeBroker().setExternalProviderId("provider");
@@ -458,6 +500,8 @@ class ExternalWorkspaceMaterializationTest {
         }
     }
 
+    // 【補足】外部ファイルのワークスペースでは、メモリーストア（memoryStoreId）を紐付けたセッション作成は拒否する。
+    // 紐付けなしなら作成でき、外部ファイル用プロファイルになる（対照実験）。
     @Test
     void externalFilesCreationRefusesMemoryStoreBinding() {
         properties.getHarness().setWorkspaceFilesEnabled(true);
@@ -465,7 +509,7 @@ class ExternalWorkspaceMaterializationTest {
         properties.getSessionStore().setEnabled(true);
         properties.getRuntimeBroker().setEnabled(true);
         properties.getRuntimeBroker().setTrustedLocalRebootRecovery(false);
-        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid");
+        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid"); // ダミー URL（.invalid は名前解決されない予約 TLD）
         properties.getRuntimeBroker().setProvisioner("external-workspace");
         properties.getRuntimeBroker().setExternalProviderToken("provider-token-for-tests");
         properties.getRuntimeBroker().setExternalProviderId("provider");
@@ -512,6 +556,7 @@ class ExternalWorkspaceMaterializationTest {
         }
     }
 
+    // 【補足】作成済みセッションの承認モード変更も、登録 JSON が壊れていたら 409 unsupported_feature で拒否する。
     @Test
     void malformedExternalRegistrationIsANonRetryableApprovalChangeRefusal() {
         properties.getHarness().setWorkspaceFilesEnabled(true);
@@ -519,7 +564,7 @@ class ExternalWorkspaceMaterializationTest {
         properties.getSessionStore().setEnabled(true);
         properties.getRuntimeBroker().setEnabled(true);
         properties.getRuntimeBroker().setTrustedLocalRebootRecovery(false);
-        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid");
+        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid"); // ダミー URL（.invalid は名前解決されない予約 TLD）
         properties.getRuntimeBroker().setProvisioner("external-workspace");
         properties.getRuntimeBroker().setExternalProviderToken("provider-token-for-tests");
         properties.getRuntimeBroker().setExternalProviderId("provider");
@@ -559,6 +604,7 @@ class ExternalWorkspaceMaterializationTest {
         }
     }
 
+    // 【補足】一覧取得では、登録が壊れたワークスペースだけが作成不可になり、健全な "healthy" は影響を受けない。
     @Test
     void malformedExternalRegistrationOnlyDisablesItsWorkspaceInBatchDiscovery() {
         properties.getHarness().setWorkspaceFilesEnabled(true);
@@ -566,7 +612,7 @@ class ExternalWorkspaceMaterializationTest {
         properties.getSessionStore().setEnabled(true);
         properties.getRuntimeBroker().setEnabled(true);
         properties.getRuntimeBroker().setTrustedLocalRebootRecovery(false);
-        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid");
+        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid"); // ダミー URL（.invalid は名前解決されない予約 TLD）
         properties.getRuntimeBroker().setProvisioner("external-workspace");
         properties.getRuntimeBroker().setExternalProviderToken("provider-token-for-tests");
         properties.getRuntimeBroker().setExternalProviderId("provider");
@@ -608,6 +654,8 @@ class ExternalWorkspaceMaterializationTest {
         }
     }
 
+    // 【補足】一時的（ephemeral）な外部ワークスペースはファイル操作のみ許可し、フォアグラウンドのシェル実行は許可しない。
+    // 永続（durable）な外部ワークスペースはシェルも許可される。一時ワークスペースも登録が壊れれば作成不可になる。
     @Test
     void ephemeralWorkspaceAdmitsFilesAndRefusesForegroundShell() {
         properties.getHarness().setWorkspaceFilesEnabled(true);
@@ -618,7 +666,7 @@ class ExternalWorkspaceMaterializationTest {
         properties.getSessionStore().setEnabled(true);
         properties.getRuntimeBroker().setEnabled(true);
         properties.getRuntimeBroker().setTrustedLocalRebootRecovery(false);
-        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid");
+        properties.getRuntimeBroker().setExternalProviderUrl("http://provider.invalid"); // ダミー URL（.invalid は名前解決されない予約 TLD）
         properties.getRuntimeBroker().setProvisioner("external-workspace");
         properties.getRuntimeBroker().setExternalProviderToken("provider-token-for-tests");
         properties.getRuntimeBroker().setExternalProviderId("provider");
@@ -666,6 +714,8 @@ class ExternalWorkspaceMaterializationTest {
         }
     }
 
+    // 【補足】リクエスト本文の厳密な検証: 所有者が空/null/改行入り/513 文字超、キーの重複、未知のキー、
+    // JSON の後ろに余分なデータ、はすべて 400。16 KiB 超の本文は 413（Payload Too Large）。
     @Test
     void closedBoundedRequestRejectsUnknownDuplicateTrailingAndInvalidOwner() throws Exception {
         String valid = body("workspace", "Name", "owner", "key", null);
@@ -681,6 +731,8 @@ class ExternalWorkspaceMaterializationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_workspace", Integer.class)).isZero();
     }
 
+    // 【補足】同じ冪等キーで名前・所有者・別名を変えると idempotency_conflict。冪等キーはテナント単位なので、
+    // 別テナントは同じキーを使えるが、そのテナントに別名が登録されていなければ external_workspace_conflict。
     @Test
     void receiptIdentityIsTenantScopedAndChangedContentConflicts() {
         store.materialize("tenant", "workspace", "Name", "owner", "key");
@@ -696,6 +748,9 @@ class ExternalWorkspaceMaterializationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt WHERE namespace = 'EXTERNAL_WORKSPACE'", Integer.class)).isEqualTo(2);
     }
 
+    // 【補足】登録データの不整合（種別が LOCAL、退役処理中、リビジョン違い、物理 ID 違い、JSON の別名違い・型違い・
+    // 破損）や、物理所有者が使用中（マウント先・リビジョンの変更、保持者あり、保守中）の場合は実体化を拒否し、
+    // 部分的な行を一切残さないこと。外側に既存トランザクションがある場合は workspace_unavailable。
     @Test
     void rejectsPersistedTupleDriftAndBusyOwnersWithoutPartialMaterialization() {
         String physical = jdbc.queryForObject("SELECT physical_id FROM ma_storage", String.class);
@@ -741,6 +796,8 @@ class ExternalWorkspaceMaterializationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt WHERE namespace = 'EXTERNAL_WORKSPACE'", Integer.class)).isZero();
     }
 
+    // 【補足】同じストレージを使う既存ワークスペース（REMOVED でも）や、既存のランタイム紐付けがある場合は、
+    // それらを「引き取る（adopt）」ことはせず拒否する。
     @Test
     void refusesExistingWorkspaceAndRuntimeWithoutAdoptingThem() {
         jdbc.update("INSERT INTO ma_workspace (tenant_id, workspace_id, workspace_generation, storage_id,"
@@ -760,6 +817,8 @@ class ExternalWorkspaceMaterializationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt WHERE namespace = 'EXTERNAL_WORKSPACE'", Integer.class)).isZero();
     }
 
+    // 【補足】並行実行: 同じキーの同時実行は同じ結果（片方は再生）。違うキーで同じ別名を同時に実体化したら
+    // 勝者は 1 つだけで、もう一方は external_workspace_conflict。
     @Test
     void concurrentSameKeyReplaysAndDifferentKeysHaveOnlyOneWinner() throws Exception {
         var start = new CountDownLatch(1);
@@ -792,6 +851,7 @@ class ExternalWorkspaceMaterializationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt WHERE namespace = 'EXTERNAL_WORKSPACE'", Integer.class)).isEqualTo(2);
     }
 
+    // 【補足】テスト前提として外部ストレージ別名を登録するヘルパー（物理キーはテナント名-ワークスペース名で一意にする）。
     private void register(String tenant, String workspace) {
         registrations.registerExternalStorage(tenant, "registration-" + workspace,
                 new ExternalStorageRegistration(new ExternalStorageRegistration.ExternalStorageIdentity("provider", tenant + "-" + workspace, 1),
@@ -811,6 +871,7 @@ class ExternalWorkspaceMaterializationTest {
         return json.writeValueAsString(new ExternalStorageRegistrationController.MaterializeRequest(alias, name, owner, key, requestId));
     }
 
+    // 【補足】セッション・ターン・ランタイム紐付けが 1 件も作られていない（＝実行が始まっていない）ことの確認。
     private void assertNoExecution() {
         for (String table : List.of("ma_session", "ma_turn", "ma_runtime_binding")) {
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class)).isZero();

@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: BaseJsonOutputAdapter（JSON / stream-json 出力アダプターの共通抽象基底クラス）の単体テスト。
+// 基底クラスは「LLM ストリームイベント → SDK 互換メッセージ（assistant / user / system / result）」の変換、
+// メッセージ状態（MessageState）の管理、コンテンツブロック（text / thinking / tool_use）の開閉を担う。
+// JsonOutputAdapter / StreamJsonOutputAdapter はこのロジックを共有するので、ここが壊れると両方の出力形式が壊れる。
+// 【補足】抽象クラスは直接 new できないため、テスト専用サブクラス TestJsonOutputAdapter を定義し、
+//   1. 出力（emitMessageImpl）を stdout ではなく emittedMessages 配列に溜めて検証できるようにし、
+//   2. protected メソッドを exposeXxx() という public メソッドで公開して個別にテストできるようにしている。
+// また private / protected フィールドは `adapter['mainAgentMessageState']` のようなブラケット記法で読んでいる
+// （TypeScript ではブラケットアクセスなら protected でも型チェックを通せる。Java のリフレクションに近い用途）。
 import { Buffer } from 'node:buffer';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
@@ -37,6 +46,10 @@ import {
 /**
  * Test implementation of BaseJsonOutputAdapter for unit testing.
  * Captures emitted messages for verification.
+ *
+ * 日本語
+ * 単体テスト用の BaseJsonOutputAdapter 実装。
+ * 出力されたメッセージを検証のために捕捉しておく。
  */
 class TestJsonOutputAdapter extends BaseJsonOutputAdapter {
   readonly emittedMessages: CLIMessage[] = [];
@@ -45,6 +58,7 @@ class TestJsonOutputAdapter extends BaseJsonOutputAdapter {
     this.emittedMessages.push(message);
   }
 
+  // 【補足】stream_event（部分メッセージ）は出さない設定にして、確定メッセージだけを検証対象にする。
   protected shouldEmitStreamEvents(): boolean {
     return false;
   }
@@ -56,6 +70,7 @@ class TestJsonOutputAdapter extends BaseJsonOutputAdapter {
     );
   }
 
+  // 【補足】本番の JsonOutputAdapter と同様に、lastAssistantMessage から result メッセージを組み立てて出力する簡易版。
   emitResult(options: ResultOptions): void {
     const resultMessage = this.buildResultMessage(
       options,
@@ -65,6 +80,7 @@ class TestJsonOutputAdapter extends BaseJsonOutputAdapter {
   }
 
   // Expose protected methods for testing
+  // （テストのために protected メソッドを公開する。以下の exposeXxx は対応する protected メソッドを呼ぶだけ）
   exposeGetMessageState(parentToolUseId: string | null): MessageState {
     return this.getMessageState(parentToolUseId);
   }
@@ -164,6 +180,7 @@ class TestJsonOutputAdapter extends BaseJsonOutputAdapter {
   }
 }
 
+// 【補足】基底クラスが Config から使うセッション ID とモデル名だけを返す最小モック。
 function createMockConfig(): Config {
   return {
     getSessionId: vi.fn().mockReturnValue('test-session-id'),
@@ -180,6 +197,7 @@ describe('BaseJsonOutputAdapter', () => {
     adapter = new TestJsonOutputAdapter(mockConfig);
   });
 
+  // 【補足】新しい MessageState の初期値（ID なし、ブロック空、usage 0、未開始・未確定、ブロック種別なし）を確認する。
   describe('createMessageState', () => {
     it('should create a new message state with default values', () => {
       const state = adapter.exposeCreateMessageState();
@@ -198,6 +216,10 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】parentToolUseId によるメッセージ状態の振り分けを検証する。
+  // null ならメインエージェントの状態、それ以外はサブエージェント（Task ツール等で起動された子エージェント）ごとの状態を返す。
+  // 同じ ID なら同じオブジェクト（遅延生成して Map にキャッシュ）、異なる ID なら別オブジェクトであることを確認する。
+  // これが混ざると、メインとサブエージェントの出力が 1 つのメッセージに混入してしまう。
   describe('getMessageState', () => {
     it('should return main agent state for null parentToolUseId', () => {
       const state = adapter.exposeGetMessageState(null);
@@ -222,6 +244,10 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】Gemini 形式の usageMetadata（promptTokenCount 等）を SDK 形式の Usage に変換する処理を検証する。
+  // 対応: promptTokenCount → input_tokens、candidatesTokenCount → output_tokens、
+  // cachedContentTokenCount → cache_read_input_tokens、totalTokenCount → total_tokens。
+  // メタデータが無い / null / 一部欠けている場合は 0 で埋める（オプション項目は省略）。
   describe('createUsage', () => {
     it('should create usage with default values when metadata is not provided', () => {
       const usage = adapter.exposeCreateUsage();
@@ -263,6 +289,7 @@ describe('BaseJsonOutputAdapter', () => {
       const metadata: GenerateContentResponseUsageMetadata = {
         promptTokenCount: 100,
         // candidatesTokenCount missing
+        // （candidatesTokenCount が欠けている）
       };
 
       const usage = adapter.exposeCreateUsage(metadata);
@@ -274,15 +301,18 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】MessageState から CLIAssistantMessage を組み立てる buildMessage を検証する。
   describe('buildMessage', () => {
     beforeEach(() => {
       adapter.startAssistantMessage();
     });
 
+    // 【補足】messageId が null（未開始）の状態で組み立てようとすると 'Message not started' で例外になる。
     it('should throw error if message not started', () => {
       // Manipulate the actual main agent state used by buildMessage
+      // （buildMessage が実際に使うメインエージェントの状態を直接書き換える）
       const state = adapter['mainAgentMessageState'];
-      state.messageId = null; // Explicitly set to null to test error case
+      state.messageId = null; // Explicitly set to null to test error case （エラーケースを試すため明示的に null にする）
       state.blocks = [{ type: 'text', text: 'test' }];
 
       expect(() => adapter.exposeBuildMessage(null)).toThrow(
@@ -313,6 +343,7 @@ describe('BaseJsonOutputAdapter', () => {
       expect(message.message.stop_reason).toBeNull();
     });
 
+    // 【補足】tool_use ブロックだけのメッセージは stop_reason が 'tool_use' になる（SDK はこれでツール実行待ちと判断する）。
     it('should set stop_reason to tool_use when message contains only tool_use blocks', () => {
       adapter.startAssistantMessage();
       adapter.processEvent({
@@ -331,6 +362,8 @@ describe('BaseJsonOutputAdapter', () => {
       expect(message.message.stop_reason).toBe('tool_use');
     });
 
+    // 【補足】重要な不変条件: 1 つの assistant メッセージに異なる種類のブロック（text と thinking）が混ざっていたら例外を投げる。
+    // 通常は ensureBlockTypeConsistency で防がれるが、状態を直接壊して最後の砦のチェックが働くことを確認している。
     it('should enforce single block type constraint', () => {
       adapter.startAssistantMessage();
       const state = adapter['mainAgentMessageState'];
@@ -346,6 +379,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】末尾の未完了ブロック（text / thinking）を閉じる処理を検証する。
+  // ブロックが無い場合や、末尾が tool_use の場合は何もせず例外も投げない。
   describe('finalizePendingBlocks', () => {
     it('should finalize text blocks', () => {
       const state = adapter.exposeCreateMessageState();
@@ -390,6 +425,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】ブロックの開閉が openBlocks（開いているブロック番号の Set）に反映されることを検証する。
+  // 存在しないブロックを閉じても例外にならない（冪等な後始末のため）。
   describe('openBlock and closeBlock', () => {
     it('should add block index to openBlocks', () => {
       const state = adapter.exposeCreateMessageState();
@@ -417,6 +454,10 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】「1 メッセージ 1 種類のブロック」を守るための切り替え処理を検証する。
+  //   1. currentBlockType が null なら、追加しようとしている種類を設定するだけ。
+  //   2. 同じ種類なら何もしない（ブロックもそのまま）。
+  //   3. 違う種類なら、今のメッセージを確定（出力）して新しいメッセージを始め、ブロックを空にしてから種類を切り替える。
   describe('ensureBlockTypeConsistency', () => {
     it('should set currentBlockType if null', () => {
       const state = adapter.exposeCreateMessageState();
@@ -454,6 +495,7 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】既存の状態（ID、ブロック、開いているブロック、usage、各フラグ）がすべて初期化され、新しい messageId が振られることを確認する。
   describe('startAssistantMessageInternal', () => {
     it('should reset message state', () => {
       const state = adapter.exposeCreateMessageState();
@@ -478,6 +520,7 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】メッセージ確定処理を検証する: 2 回目以降は同じメッセージを返す（冪等）、確定時に出力される、開いているブロックはすべて閉じられる。
   describe('finalizeAssistantMessageInternal', () => {
     it('should return same message if already finalized', () => {
       adapter.startAssistantMessage();
@@ -533,6 +576,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】テキスト断片の追加: ブロックが無ければ新規作成、あれば末尾の text ブロックに連結、空文字は無視、
+  // 追加時にメッセージが「開始済み」になることを検証する。
   describe('appendText', () => {
     it('should create new text block if none exists', () => {
       const state = adapter.exposeCreateMessageState();
@@ -580,6 +625,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】思考（thinking）断片の追加を検証する。subject / description の組み合わせ、空断片の無視、
+  // そして空白が失われないこと（下の whitespace 系テスト。issue #1356 の回帰防止）を確認する。
   describe('appendThinking', () => {
     it('should create new thinking block', () => {
       const state = adapter.exposeCreateMessageState();
@@ -653,6 +700,7 @@ describe('BaseJsonOutputAdapter', () => {
         thinking: 'The user just said "Hello"',
       });
       // Verify spaces are preserved
+      // （空白が保持されていることを確認する）
       const block = state.blocks[0] as { thinking: string };
       expect(block.thinking).toContain('user just');
       expect(block.thinking).not.toContain('userjust');
@@ -663,6 +711,7 @@ describe('BaseJsonOutputAdapter', () => {
       adapter.startAssistantMessage();
 
       // Simulate streaming thinking content in fragments
+      // （思考内容が断片に分かれてストリーミングされる状況を再現する）
       adapter.exposeAppendThinking(state, '', 'The user just', null);
       adapter.exposeAppendThinking(state, '', ' said "Hello"', null);
       adapter.exposeAppendThinking(
@@ -675,10 +724,12 @@ describe('BaseJsonOutputAdapter', () => {
       expect(state.blocks).toHaveLength(1);
       const block = state.blocks[0] as { thinking: string };
       // Verify the complete text with all spaces preserved
+      // （すべての空白が保持された完全なテキストを確認する）
       expect(block.thinking).toBe(
         'The user just said "Hello". This is a simple greeting',
       );
       // Verify specific space preservation
+      // （特定の空白が保持されていることを確認する）
       expect(block.thinking).toContain('user just ');
       expect(block.thinking).toContain(' said');
       expect(block.thinking).toContain('". This');
@@ -686,6 +737,7 @@ describe('BaseJsonOutputAdapter', () => {
       expect(block.thinking).not.toContain('justsaid');
     });
 
+    // 【補足】description の先頭・末尾の空白もトリムされずにそのまま残ることを確認する。
     it('should preserve leading and trailing whitespace in description', () => {
       const state = adapter.exposeCreateMessageState();
       adapter.startAssistantMessage();
@@ -698,6 +750,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】ツール呼び出し（callId / name / args）が tool_use ブロック（id / name / input）として追加されることと、
+  // 先に text があった場合はそれを確定してから tool_use を追加することを検証する。
   describe('appendToolUse', () => {
     it('should create tool_use block', () => {
       const state = adapter.exposeCreateMessageState();
@@ -743,6 +797,7 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】messageStarted フラグを立てる処理（実際に内容が入ったメッセージだけを出力するための目印）を検証する。
   describe('ensureMessageStarted', () => {
     it('should set messageStarted to true', () => {
       const state = adapter.exposeCreateMessageState();
@@ -764,6 +819,7 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】公開 API の startAssistantMessage が、メインエージェントの状態をリセットすることを確認する（新しい LLM 応答の開始時に呼ばれる）。
   describe('startAssistantMessage', () => {
     it('should reset main agent message state', () => {
       adapter.startAssistantMessage();
@@ -780,6 +836,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】LLM ストリームイベント（Content / Citation / Thought / ToolCallRequest / Finished）の処理を検証する。
+  // 本番では packages/cli/src/nonInteractiveCli.ts がストリームの各イベントをこのメソッドに渡す。
   describe('processEvent', () => {
     beforeEach(() => {
       adapter.startAssistantMessage();
@@ -811,6 +869,7 @@ describe('BaseJsonOutputAdapter', () => {
       expect(block.text).toContain('Citation text');
     });
 
+    // 【補足】文字列でない Citation 値は無視する（不正イベントへの防御）。
     it('should ignore non-string Citation values', () => {
       adapter.processEvent({
         type: LlmEventType.Citation,
@@ -861,6 +920,7 @@ describe('BaseJsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】Finished（応答完了）イベントの usageMetadata が状態の usage に反映されることを確認する。
     it('should process Finished events with usage metadata', () => {
       adapter.processEvent({
         type: LlmEventType.Finished,
@@ -880,6 +940,7 @@ describe('BaseJsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】確定後のイベントは無視され、確定済みの内容（'First'）が変わらないことを確認する。
     it('should ignore events after finalization', () => {
       adapter.processEvent({
         type: LlmEventType.Content,
@@ -900,6 +961,7 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】テスト用サブクラスの finalizeAssistantMessage 経由で、確定したメッセージが出力（emittedMessages に追加）されることを確認する。
   describe('finalizeAssistantMessage', () => {
     beforeEach(() => {
       adapter.startAssistantMessage();
@@ -919,6 +981,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】ユーザー入力（Gemini の Part 配列）を SDK 形式の user メッセージに変換して出力する処理を検証する。
+  // 複数の text Part は 1 つの text ブロックに連結され、text 以外の Part（functionCall 等）もテキスト化される。
   describe('emitUserMessage', () => {
     it('should emit user message with ContentBlock array', () => {
       const parts: Part[] = [{ text: 'Hello user' }];
@@ -978,6 +1042,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】ツール実行結果を user メッセージ内の tool_result ブロックとして出力する処理を検証する。
+  // 本番では nonInteractiveCli.ts / session.ts でツール実行が終わるたびに呼ばれる。
   describe('emitToolResult', () => {
     it('should emit tool result message with content', () => {
       const request = {
@@ -1043,6 +1109,7 @@ describe('BaseJsonOutputAdapter', () => {
       }
     });
 
+    // 【補足】サブエージェント内のツール結果は parent_tool_use_id に親のツール呼び出し ID が入る（どのサブエージェントの出力か識別するため）。
     it('should handle parentToolUseId', () => {
       const request = {
         callId: 'tool-1',
@@ -1067,6 +1134,10 @@ describe('BaseJsonOutputAdapter', () => {
       }
     });
 
+    // 【補足】巨大出力をディスクに退避したかどうか（persistedOutputFiles）の 3 パターン: 未処理 / 退避ファイルなし / 退避ファイルあり。
+    // どのパターンでも、出力は 64 KiB 上限内に切り詰められ（先頭 'HEAD-' と末尾 '-TAIL' は残る）、
+    // 退避ファイルのパス（内部情報）は JSON に漏れず、元の response オブジェクトは変更されない（副作用なし）ことを確認する。
+    // it.each に配列のタプルを渡すと、各要素が引数として展開され、テスト名の %s に 1 つ目の値が入る。
     const persistedOutputCases: Array<[string, string[] | undefined]> = [
       ['unhandled', undefined],
       ['handled without artifact', []],
@@ -1124,6 +1195,8 @@ describe('BaseJsonOutputAdapter', () => {
       },
     );
 
+    // 【補足】結果テキストが何も無い場合、content を空文字で入れるのではなくキー自体を省略することを確認する
+    // （Object.hasOwn でキーの有無を確かめている）。
     it('keeps content omitted when semantic selection yields no text', () => {
       const request = {
         callId: 'tool-empty',
@@ -1154,6 +1227,9 @@ describe('BaseJsonOutputAdapter', () => {
       expect(Object.hasOwn(block, 'content')).toBe(false);
     });
 
+    // 【補足】「どのテキストを結果として採用するか」（意味的な選択: responseParts のフォールバック / トップレベルのエラー /
+    // 画像→テキスト変換の注記付き表示）を決めた「後」に切り詰めが行われることを確認する。
+    // 切り詰めを先にすると、エラー文などの重要な末尾が失われるため、いずれのケースでも末尾 '-TAIL' が残ることを見ている。
     it.each([
       {
         name: 'responseParts fallback',
@@ -1226,6 +1302,7 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】system メッセージ（subtype と任意の data）の出力を検証する。data は省略可能。
   describe('emitSystemMessage', () => {
     it('should emit system message', () => {
       adapter.emitSystemMessage('test_subtype', { data: 'value' });
@@ -1249,6 +1326,7 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】基底クラスの emitToolProgress は何もしない（進捗の出力は StreamJsonOutputAdapter が部分メッセージ有効時だけ行う）。
   describe('emitToolProgress', () => {
     it('should be a no-op in base class (does not emit any message)', () => {
       const request: ToolCallRequestInfo = {
@@ -1269,6 +1347,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】実行全体の最終結果である result メッセージの組み立てを検証する。
+  // 各テストの前に 'Response text' の assistant メッセージを確定し、lastAssistantMessage に手動でセットしておく。
   describe('buildResultMessage', () => {
     beforeEach(() => {
       adapter.startAssistantMessage();
@@ -1278,6 +1358,7 @@ describe('BaseJsonOutputAdapter', () => {
       });
       const message = adapter.finalizeAssistantMessage();
       // Update lastAssistantMessage manually since test adapter doesn't do it automatically
+      // （テスト用アダプターは自動で更新しないため、lastAssistantMessage を手動で設定する）
       adapter['lastAssistantMessage'] = message;
     });
 
@@ -1392,6 +1473,7 @@ describe('BaseJsonOutputAdapter', () => {
       }
     });
 
+    // 【補足】assistant メッセージが 1 つも無い場合、result は空文字になる（例外にしない）。
     it('should handle result without assistant message', () => {
       adapter = new TestJsonOutputAdapter(mockConfig);
       const options: ResultOptions = {
@@ -1408,6 +1490,8 @@ describe('BaseJsonOutputAdapter', () => {
       }
     });
 
+    // 【補足】構造化出力（--json-schema 指定時にモデルが合成ツール structured_output で返したデータ）があると、
+    // result にはその JSON 文字列が入り、structured_result にオブジェクトそのものが入ることを確認する。
     it('includes structured_result and JSON-stringifies result when structuredResult is provided', () => {
       const payload = { summary: 'hi', score: 42 };
       const options: ResultOptions = {
@@ -1429,6 +1513,7 @@ describe('BaseJsonOutputAdapter', () => {
       }
     });
 
+    // 【補足】structuredResult キー自体が無い場合は structured_result を出さない（従来の出力形式との後方互換）。
     it('omits structured_result when structuredResult is undefined (back-compat)', () => {
       const options: ResultOptions = {
         isError: false,
@@ -1453,6 +1538,13 @@ describe('BaseJsonOutputAdapter', () => {
       // field and falling back to the free-text result. Track presence
       // by key existence and normalize undefined to null so both
       // `result` and `structured_result` render as JSON-safe values.
+      //
+      // 日本語
+      // runNonInteractive は、空のスキーマ（`{}`）のもとでモデルが引数なしで structured_output を呼んだとき、
+      // `structuredResult: undefined` を設定する。以前の `!== undefined` による判定は「キーが無い」と
+      // 「undefined として提出された」を区別できず、フィールドを黙って捨ててフリーテキストの結果にフォールバックしていた。
+      // キーの有無で存在を判定し、undefined は null に正規化することで、`result` と `structured_result` の
+      // 両方を JSON として安全な値（'null' / null）で出力する。
       const options: ResultOptions = {
         isError: false,
         durationMs: 1000,
@@ -1473,6 +1565,9 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】ここから下はサブエージェント関連。サブエージェントの出力は parentToolUseId ごとの別状態で組み立てられ、
+  // 出力メッセージの parent_tool_use_id によって、どの Task ツール呼び出しから生まれたものか SDK 側で識別できる。
+  // startSubagentAssistantMessage は、そのサブエージェント用の新しいメッセージ（新しい messageId、空ブロック）を開始する。
   describe('startSubagentAssistantMessage', () => {
     it('should start subagent message', () => {
       const parentToolUseId = 'parent-tool-1';
@@ -1485,6 +1580,7 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】サブエージェントのメッセージを確定すると、parent_tool_use_id 付きの assistant メッセージになることを確認する。
   describe('finalizeSubagentAssistantMessage', () => {
     it('should finalize and return subagent message', () => {
       const parentToolUseId = 'parent-tool-1';
@@ -1500,6 +1596,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】サブエージェントが失敗したときのエラー result を検証する。エラー内容とターン数が載ること、
+  // および組み立て途中の assistant メッセージ（'Partial response'）は捨てずに先に確定・出力してからエラーを出すことを確認する。
   describe('emitSubagentErrorResult', () => {
     it('should emit subagent error result', () => {
       const parentToolUseId = 'parent-tool-1';
@@ -1537,6 +1635,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】サブエージェントが行ったツール呼び出し（AgentResultDisplay の toolCalls の 1 件）を tool_use ブロックとして出力する処理を検証する。
+  // 先にテキストがあれば、種類の違う tool_use を入れる前にテキストのメッセージを確定する。
   describe('processSubagentToolCall', () => {
     it('should process subagent tool call', () => {
       const parentToolUseId = 'parent-tool-1';
@@ -1553,6 +1653,8 @@ describe('BaseJsonOutputAdapter', () => {
 
       // processSubagentToolCall finalizes the message and starts a new one,
       // so we should check the emitted messages instead of the state
+      // （processSubagentToolCall はメッセージを確定して新しいメッセージを始めるので、
+      //   状態ではなく出力済みメッセージを確認する）
       const assistantMessages = adapter.emittedMessages.filter(
         (msg) =>
           msg.type === 'assistant' &&
@@ -1590,6 +1692,8 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】サブエージェントのツール呼び出しから tool_use ブロックを作り、状態の blocks に追加し、
+  // 開いたブロックとして openBlocks に登録すること（戻り値の index で参照できる）を確認する。
   describe('createSubagentToolUseBlock', () => {
     it('should create tool_use block for subagent', () => {
       const state = adapter.exposeCreateMessageState();
@@ -1619,6 +1723,7 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】サブエージェント用エラー result の形（subtype='error_during_execution'、usage は 0）を確認する。
   describe('buildSubagentErrorResult', () => {
     it('should build subagent error result', () => {
       const errorResult = adapter.exposeBuildSubagentErrorResult(
@@ -1638,6 +1743,7 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】セッション ID とモデル名が Config から取得されることを確認する。
   describe('getSessionId and getModel', () => {
     it('should return session ID from config', () => {
       expect(adapter.getSessionId()).toBe('test-session-id');
@@ -1650,7 +1756,11 @@ describe('BaseJsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】BaseJsonOutputAdapter.ts から export されている純粋関数（状態を持たない変換関数）のテスト。
   describe('helper functions', () => {
+    // 【補足】Gemini の Part 配列を SDK 形式の ContentBlock 配列に変換する関数。
+    // 連続する text は区切りなしで 1 ブロックに連結し、functionResponse は output を取り出してテキスト化し、
+    // それ以外（functionCall 等）は JSON 文字列にしてテキストに含める。
     describe('partsToContentBlock', () => {
       it('should convert text parts to TextBlock array', () => {
         const parts: Part[] = [{ text: 'Hello' }, { text: ' World' }];
@@ -1724,6 +1834,7 @@ describe('BaseJsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】Part 配列を 1 つの文字列にする関数。text 以外の Part も JSON 文字列として含める。
     describe('partsToString', () => {
       it('should convert text parts to string', () => {
         const parts: Part[] = [{ text: 'Hello' }, { text: ' World' }];
@@ -1752,6 +1863,13 @@ describe('BaseJsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】ツール実行結果（ToolCallResponseInfo）から tool_result の content に入れる文字列を選ぶ関数。
+    // 優先順位の概要（テストから読み取れる範囲）:
+    //   1. エラーがあればエラー文（responseParts 内のより詳しいエラーがあればそちらを優先）
+    //   2. 空白でない resultDisplay（表示用文字列）
+    //   3. responseParts（LLM に返した functionResponse）の内容
+    //   4. 何も無ければ undefined（content キーを省略）
+    // 特殊な表示（mcp_app、vision_bridge_notice）は専用の文字列に変換する。
     describe('toolResultContent', () => {
       it('should extract content from resultDisplay', () => {
         const response = {
@@ -1767,6 +1885,7 @@ describe('BaseJsonOutputAdapter', () => {
         expect(result).toBe('Tool result');
       });
 
+      // 【補足】MCP Apps（HTML の UI を返す MCP ツール）の表示は HTML ではなく fallbackText（テキストの代替表現）を使う。
       it('maps mcp_app displays to fallbackText', () => {
         const response = {
           callId: 'app-1',
@@ -1795,6 +1914,9 @@ describe('BaseJsonOutputAdapter', () => {
         expect(toolResultContent(response)).toBe('Dashboard ready');
       });
 
+      // 【補足】ビジョンブリッジ（画像/PDF を別の視覚モデルでテキスト化する仕組み）を使った場合、
+      // 「要約 → どのモデル/外部サービスで変換したかの開示文 → ツール出力本体」の順に改行で連結されることを確認する。
+      // 外部サービスにデータを送ったことを利用者に必ず伝えるため、開示文は省略されない。
       it('includes the vision bridge disclosure with tool content', () => {
         const response = {
           callId: 'pdf-success',
@@ -1822,6 +1944,7 @@ describe('BaseJsonOutputAdapter', () => {
         );
       });
 
+      // 【補足】結果に visionBridgeNotice が付いている場合は、注記を先頭に付けた上で resultDisplay を残す（置き換えない）。
       it('includes a tool-result vision notice without replacing content', () => {
         const response = {
           callId: 'image-tool',
@@ -1845,6 +1968,7 @@ describe('BaseJsonOutputAdapter', () => {
         );
       });
 
+      // 【補足】ビジョンブリッジ使用時にツールがエラーになった場合、部分的な出力ではなく「要約 + 開示文 + エラー文」を返す。
       it('prefers a top-level tool error over content with a vision bridge disclosure', () => {
         const response = {
           callId: 'pdf-failure',
@@ -1871,6 +1995,7 @@ describe('BaseJsonOutputAdapter', () => {
         );
       });
 
+      // 【補足】エラーが response.error ではなく responseParts 内の functionResponse.response.error にある場合も同様にエラー文を優先する。
       it('prefers an embedded tool error over content with a vision bridge disclosure', () => {
         const response = {
           callId: 'pdf-failure',
@@ -1902,6 +2027,7 @@ describe('BaseJsonOutputAdapter', () => {
         );
       });
 
+      // 【補足】resultDisplay が無い場合は responseParts から内容を取り出す。
       it('should extract content from responseParts', () => {
         const response = {
           callId: 'tool-1',
@@ -1916,6 +2042,7 @@ describe('BaseJsonOutputAdapter', () => {
         expect(result).toBeTruthy();
       });
 
+      // 【補足】エラーのみの場合はエラーメッセージが content になる。
       it('should extract error message', () => {
         const response = {
           callId: 'tool-1',
@@ -1930,6 +2057,8 @@ describe('BaseJsonOutputAdapter', () => {
         expect(result).toBe('Tool failed');
       });
 
+      // 【補足】例: シェルのタイムアウト。Error オブジェクトは要約（'Command timed out.'）だけだが、
+      // responseParts 側には部分出力付きの詳しいエラーがあるので、そちらを採用する。
       it('prefers detailed response error over the operational summary', () => {
         const response = {
           callId: 'tool-1',
@@ -1954,6 +2083,7 @@ describe('BaseJsonOutputAdapter', () => {
         );
       });
 
+      // 【補足】何も内容が無ければ undefined を返す（呼び出し側は content キーを省略する）。
       it('should return undefined if no content', () => {
         const response = {
           callId: 'tool-1',
@@ -1968,6 +2098,7 @@ describe('BaseJsonOutputAdapter', () => {
         expect(result).toBeUndefined();
       });
 
+      // 【補足】空白だけの resultDisplay は無視し、responseParts の内容にフォールバックする。
       it('should ignore empty resultDisplay', () => {
         const response = {
           callId: 'tool-1',
@@ -1984,6 +2115,7 @@ describe('BaseJsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】ContentBlock 配列から text ブロックの文字列だけを連結して取り出す関数（result メッセージの result 文字列の生成に使う）。
     describe('extractTextFromBlocks', () => {
       it('should extract text from text blocks', () => {
         const blocks: ContentBlock[] = [
@@ -2024,6 +2156,7 @@ describe('BaseJsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】result メッセージ用の拡張 usage の初期値（入出力トークン 0）を作る関数。
     describe('createExtendedUsage', () => {
       it('should create extended usage with default values', () => {
         const usage = createExtendedUsage();

@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// ブラウザ通知機能（browser-turn-notifications.tsx と設定 UI の BrowserNotificationControl.tsx）で使う
+// UI 文言の辞書（英語・中国語・ロシア語）。i18n.tsx / i18n-zh-cn.ts / i18n-ru.ts がそれぞれの辞書に
+// スプレッドで取り込み、t('browserNotifications.xxx') で参照される。
+// transcript 向けビルドでは messages.transcript-stub.ts（空）に差し替えられる。
+
+// 【補足】文言は固定文字列か、変数（vars）を受け取って文字列を返す関数のどちらか。
+// 例: 'browserNotifications.prompt' は t(key, { text }) で「Prompt: <text>」を組み立てる。
 type BrowserNotificationMessage =
   | string
   | ((vars?: Record<string, string | number>) => string);

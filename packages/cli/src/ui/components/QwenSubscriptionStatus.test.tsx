@@ -11,6 +11,17 @@ import { QwenSubscriptionStatus } from './QwenSubscriptionStatus.js';
 import { DescriptiveRadioButtonSelect } from './shared/DescriptiveRadioButtonSelect.js';
 import { setLanguageAsync } from '../../i18n/index.js';
 
+// 【補足】このファイルの役割: QwenSubscriptionStatus（サインイン済みだが有効なサブスクリプションが無い/
+// 確認に失敗した等の状態を表示し、「プランを見る」「プロバイダー切替」「別アカウント」「再試行」などの
+// メニューを出す画面。auth/SubscriptionDialog.tsx から使われる）のテスト。
+// 検証項目: 状態ごとの文言とメニュー項目、各項目選択時に対応するコールバックが呼ばれること、
+// 確認中は再試行を無効化すること、中国語（簡体/繁体）へのローカライズ。
+//
+// 【補足】選択メニュー部品 DescriptiveRadioButtonSelect をモック化し、渡された items を
+// 「タイトル 説明」の単純なテキストとして描画させる。vi.fn() で包んでいるので、
+// mock.calls.at(-1)![0] で「最後の描画時に渡された props（items, onSelect）」を取り出し、
+// メニュー構成の検証や onSelect の直接呼び出し（＝項目を選んだ操作の再現）ができる。
+// `!` は「null/undefined ではない」と型チェッカーに伝える非 null アサーション（実行時の検査はしない）。
 vi.mock('../hooks/useKeypress.js', () => ({ useKeypress: vi.fn() }));
 vi.mock('./shared/DescriptiveRadioButtonSelect.js', () => ({
   DescriptiveRadioButtonSelect: vi.fn(({ items }) => (
@@ -24,6 +35,8 @@ vi.mock('./shared/DescriptiveRadioButtonSelect.js', () => ({
     </Text>
   )),
 }));
+// 【補足】画面から呼ばれる各アクションのコールバックを毎回新しいモックで生成するヘルパー。
+// `{...actions}` のスプレッド構文で props にまとめて渡している。
 const callbacks = () => ({
   onOpenPlans: vi.fn(),
   onCheckAgain: vi.fn(),
@@ -34,6 +47,11 @@ const callbacks = () => ({
 describe('QwenSubscriptionStatus', () => {
   beforeEach(() => vi.clearAllMocks());
 
+  // 【補足】Free / Go プランでログイン中だが購入が必要（purchase-required）な状態の検証。
+  // PRD（製品要求仕様書）どおりの文言が出ること、メニューが「View Plans / Switch Provider /
+  // Use another account」の 3 つであること、描画しただけではどのアクションも呼ばれず、
+  // 各項目を選ぶと対応するコールバックがちょうど 1 回ずつ呼ばれる（再チェックは呼ばれない）ことを確認する。
+  // frame の replace(/\s+/g, ' ') は端末幅での折り返しによる改行・空白を 1 つの空白にまとめるため。
   it.each(['Free', 'Go'] as const)(
     'uses the PRD purchase copy for %s and delegates actions',
     (plan) => {
@@ -78,6 +96,8 @@ describe('QwenSubscriptionStatus', () => {
     },
   );
 
+  // 【補足】確認中（checking）は「Checking your subscription…」を表示し、Retry Connection 項目を
+  // disabled にする（確認処理の多重実行を防ぐため）ことを検証。
   it('disables Retry Connection and uses the confirmed checking copy', () => {
     const ui = render(
       <QwenSubscriptionStatus
@@ -100,6 +120,8 @@ describe('QwenSubscriptionStatus', () => {
     ui.unmount();
   });
 
+  // 【補足】会員状態の再確認に失敗した場合（message あり・canCheckAgain）は、
+  // 「再試行」と「別アカウント」の 2 項目だけを出し、先頭（再試行）選択で onCheckAgain が呼ばれることを検証。
   it('offers retry and account switching after a failed membership recheck', () => {
     const actions = callbacks();
     const message =
@@ -128,6 +150,8 @@ describe('QwenSubscriptionStatus', () => {
     ui.unmount();
   });
 
+  // 【補足】status="error" のときは渡されたエラーメッセージをそのまま表示し、
+  // Retry Connection（値 'check'）を選ぶと onRetry が呼ばれることを検証。
   it('keeps the supplied membership error and Retry Connection action', () => {
     const onRetry = vi.fn();
     const ui = render(
@@ -145,6 +169,10 @@ describe('QwenSubscriptionStatus', () => {
     ui.unmount();
   });
 
+  // 【補足】UI 言語を中国語（簡体 zh / 繁体 zh-TW）に切り替えたとき、メニュー項目が翻訳されることを検証。
+  // 1. setLanguageAsync で言語を切り替えて描画し、購入メニューの訳を確認。
+  // 2. canCheckAgain 付きで rerender し、再試行メニューの訳を確認（再描画は非同期なので vi.waitFor で待つ）。
+  // 3. finally で必ず英語に戻し、他テストへ言語設定が漏れないようにする。
   it.each([
     ['zh', '查看套餐', '切换供应商', '重试', '使用其他账号'],
     ['zh-TW', '檢視方案', '切換供應商', '重試', '使用其他帳號'],

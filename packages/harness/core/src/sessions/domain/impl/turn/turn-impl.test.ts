@@ -4,12 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: TurnImpl（turn/turn-impl.ts。ユーザーの 1 回の入力とそれに続く
+// 応答メッセージ群をまとめた「ターン」）と、メッセージ列をターンに分割する
+// groupMessagesIntoTurns()（factory/turn-factory.ts）のテスト。ターンは promptId 単位でまとまり、
+// 巻き戻し（rewind）の目標メッセージや、会話圧縮（compaction）の境界判定にも使われる。
 import { describe, expect, it } from 'vitest';
 import { buildTurn, groupMessagesIntoTurns } from '../../../factory/turn-factory.js';
 import { buildMessage } from '../../../factory/message-factory.js';
 import { buildSession } from '../../../factory/session-factory.js';
 
 describe('TurnImpl', () => {
+  // 【補足】スタンプからターンを組み立て、各ゲッターが値を返すことを確認する。
+  // agentId があるターンはサブエージェントの脇道（sidechain）とみなされ isSidechain() が true になる。
+  // getRewindTargetUuid() はターン内のユーザーメッセージの UUID（巻き戻し時にここまで戻す目印）。
   it('builds a turn from a stamp', () => {
     const turn = buildTurn({
       promptId: 'p1',
@@ -35,6 +42,8 @@ describe('TurnImpl', () => {
     expect(turn.getMessages()).toHaveLength(2);
   });
 
+  // 【補足】promptText / inputMode を明示しない場合、ユーザーメッセージの payload.humanInput
+  // （人間が入力したテキストと入力モード。'bash' はシェルコマンドモード【推測】）から導出される。
   it('derives prompt text and input mode from the user message payload', () => {
     const turn = buildTurn({
       promptId: 'p1',
@@ -54,6 +63,8 @@ describe('TurnImpl', () => {
     expect(turn.getInputMode()).toBe('bash');
   });
 
+  // 【補足】subtype が compact_boundary の system メッセージを含むターンは「圧縮境界」として検出される。
+  // 圧縮境界はコンテキスト圧縮（古い履歴を要約に置き換える処理）の区切りを示す。
   it('detects compact boundary turns', () => {
     const turn = buildTurn({
       promptId: 'p1',
@@ -73,6 +84,7 @@ describe('TurnImpl', () => {
 });
 
 describe('groupMessagesIntoTurns', () => {
+  // 【補足】メッセージを並び順のまま promptId ごとにまとめ、p1 → p2 の 2 ターンになること。
   it('groups messages by promptId in chain order', () => {
     const messages = [
       buildMessage({ uuid: 'u1', role: 'user', promptId: 'p1', payload: { content: 'a' } }),
@@ -90,6 +102,7 @@ describe('groupMessagesIntoTurns', () => {
     expect(turns[1].getMessages().map((m) => m.getUuid())).toEqual(['u2', 'a2']);
   });
 
+  // 【補足】ターンの requestSetId と agentId はユーザーメッセージの値を引き継ぐ。
   it('carries requestSetId and agentId from the user message', () => {
     const messages = [
       buildMessage({
@@ -110,6 +123,8 @@ describe('groupMessagesIntoTurns', () => {
   });
 });
 
+// 【補足】Session.addMessage() で 1 件ずつ追加した場合も、一括の groupMessagesIntoTurns() と同じく
+// promptId ごとにターンが組み上がる（逐次的なグルーピング）ことを確認する。
 describe('Session turns', () => {
   it('incrementally groups added messages into turns', () => {
     const session = buildSession({ sessionId: 's1' });

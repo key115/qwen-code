@@ -1,11 +1,25 @@
+// 【補足】このファイルの役割: SDK 内部で使う簡易ロガー SdkLogger を提供する。
+// - transport/ProcessTransport.ts のコンストラクタで SdkLogger.configure() が呼ばれ、
+//   クエリオプションの debug / stderr 設定が反映される。
+// - 各モジュールは SdkLogger.createLogger('スコープ名') でスコープ付きロガーを作って使う
+//   （例: utils/jsonLines.ts）。
+// - ログレベルの決まり方（優先順）: 明示の logLevel → debug フラグ → 環境変数
+//   DEBUG_QWEN_CODE_SDK_LEVEL → 環境変数 DEBUG_QWEN_CODE_SDK → 既定値 'error'。
+// 既定では error しか出ないので、SDK を組み込んだアプリの出力を汚さない。
+
+// 【補足】文字列リテラルのユニオン型。この 4 つの文字列以外は代入できない（Java の enum 相当）。
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
+// 【補足】configure() に渡す設定。`?` は省略可能なプロパティ。
+// stderr を渡すとログの出力先をそのコールバックに差し替えられる（SDK 利用者が自前のログに流す用途）。
 export interface LoggerConfig {
   debug?: boolean;
   stderr?: (message: string) => void;
   logLevel?: LogLevel;
 }
 
+// 【補足】createLogger() が返す、スコープ名（出所ラベル）を固定したロガーのインターフェース。
+// `...args: unknown[]` は可変長引数（Java の Object... args に相当）。
 export interface ScopedLogger {
   debug(message: string, ...args: unknown[]): void;
   info(message: string, ...args: unknown[]): void;
@@ -13,6 +27,7 @@ export interface ScopedLogger {
   error(message: string, ...args: unknown[]): void;
 }
 
+// 【補足】レベルの大小関係。effectiveLevel 以上の数値を持つレベルだけが出力される。
 const LOG_LEVEL_PRIORITY: Record<LogLevel, number> = {
   debug: 0,
   info: 1,
@@ -20,6 +35,9 @@ const LOG_LEVEL_PRIORITY: Record<LogLevel, number> = {
   error: 3,
 };
 
+// 【補足】すべて static メンバーのクラス（Java のユーティリティクラス的な使い方）。
+// 設定はプロセス内で 1 つだけ共有されるため、最後に configure() した設定が全ロガーに効く。
+// なお static メソッド内の `this` はクラス自身（SdkLogger）を指す。
 export class SdkLogger {
   private static config: LoggerConfig = {};
   private static effectiveLevel: LogLevel = 'error';
@@ -54,6 +72,7 @@ export class SdkLogger {
     return ['debug', 'info', 'warn', 'error'].includes(level);
   }
 
+  // 【補足】例: effectiveLevel が 'warn' なら warn と error だけ true になる。
   private static shouldLog(level: LogLevel): boolean {
     return LOG_LEVEL_PRIORITY[level] >= LOG_LEVEL_PRIORITY[this.effectiveLevel];
   }
@@ -69,6 +88,8 @@ export class SdkLogger {
     return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
   }
 
+  // 【補足】「2025-01-01 12:00:00 [WARN]  [スコープ] メッセージ 追加引数...」の形式に整形する。
+  // 追加引数は文字列ならそのまま、Error は message、その他は JSON 化（失敗時は String()）して連結する。
   private static formatMessage(
     level: LogLevel,
     scope: string,
@@ -113,6 +134,8 @@ export class SdkLogger {
 
     const formattedMessage = this.formatMessage(level, scope, message, args);
 
+    // 【補足】出力先: stderr コールバックが設定されていればそれを優先。
+    // 無ければ warn/error は標準エラー、debug/info は標準出力へ書く。
     if (this.config.stderr) {
       this.config.stderr(formattedMessage);
     } else {
@@ -124,6 +147,8 @@ export class SdkLogger {
     }
   }
 
+  // 【補足】アロー関数で書いているので、中の `this` は SdkLogger クラスを指したままになる
+  // （通常の function だと呼び出し方次第で this が変わってしまう）。
   static createLogger(scope: string): ScopedLogger {
     return {
       debug: (message: string, ...args: unknown[]) => {

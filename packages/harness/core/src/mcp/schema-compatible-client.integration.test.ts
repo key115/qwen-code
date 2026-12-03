@@ -18,11 +18,21 @@ import { discoverTools } from './tools/mcp-tool.js';
 import { McpClientContext } from './mcpClientContext.js';
 import type { DiscoveredMCPToolInvocation } from './tools/mcp-tool.js';
 
+// 【補足】このファイルの役割: MCP クライアント接続の「入口」（connectToMcpServer + 各コネクター）を、
+// 偽の MCP サーバー（protocolPeer）と本物の HTTP サーバー／SDK ホスト型ブリッジを使って結合テストする。
+// 主な観点:
+//   1. 出力スキーマに JSON Schema の真偽値スキーマ（`answer: true` = 何でも可、`forbidden: false` = 禁止）
+//      を含むツールでも、探索・呼び出し・構造化出力の検証が正しく動くこと
+//   2. initialize 応答の `_meta` に載るマーケットプレイス情報を、成功したハンドシェイクのときだけ反映すること
+//   3. 完了しない SSE ハンドシェイクを接続タイムアウトで打ち切ること
+
+// 【補足】テスト中に開いた接続やサーバーの後始末関数を溜め、afterEach で開いた逆順に閉じる。
 const closePeers: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const close of closePeers.splice(0).reverse()) await close();
 });
 
+// 【補足】偽サーバーが tools/list で返すツール定義。'answer' は真偽値スキーマを含む出力スキーマを持つ。
 const definitions = [
   {
     name: 'answer',
@@ -35,6 +45,7 @@ const definitions = [
   { name: 'healthy', inputSchema: { type: 'object' } },
 ];
 
+// 【補足】MCP クライアントコンテキストを作るヘルパー。診断（diagnostics）の発火をモックで観測できるようにする。
 function context(diagnostics = vi.fn()): {
   ctx: McpClientContext;
   diagnostics: ReturnType<typeof vi.fn>;
@@ -51,6 +62,8 @@ function context(diagnostics = vi.fn()): {
   return { ctx, diagnostics };
 }
 
+// 【補足】最小限の MCP サーバーの振る舞い（JSON-RPC 応答関数 reply）と、テストから書き換える状態 state を返す。
+// initialize / tools/list / tools/call にだけ応答し、通知（id 無し）にはログ通知を返す。
 function protocolPeer(marketplace?: unknown) {
   const state = {
     marketplace,
@@ -87,6 +100,8 @@ function protocolPeer(marketplace?: unknown) {
   return { state, reply };
 }
 
+// 【補足】ツール呼び出しの検証: 正しい構造化出力は受け入れ、禁止プロパティ（forbidden）を含む出力は
+// SDK のスキーマ検証で 'Structured content does not match' として拒否されること。
 async function verifyCalls(
   client: Client,
   state: ReturnType<typeof protocolPeer>['state'],
@@ -103,6 +118,8 @@ async function verifyCalls(
 }
 
 describe('MCP schema compatibility entry points', () => {
+  // 【補足】ハンドシェイクが失敗（未対応のプロトコルバージョン）したときは、その応答のマーケット情報で
+  // 上書きしない。成功した新しい応答に情報が無ければ、古い値を空に戻す。
   it('marketplace commits only successful handshakes and clears old values on a new response without metadata', async () => {
     const { state, reply } = protocolPeer({
       marketItemId: 'notion',
@@ -159,6 +176,9 @@ describe('MCP schema compatibility entry points', () => {
     { marketItemId: 42 },
   ])(
     'marketplace handshake commits three fields and tools retain a detached snapshot: %j',
+    // 【補足】マーケット情報は 3 項目（marketItemId / displayName / version）だけを反映し、型が不正なら空にする。
+    // marketplaceMetadata は JSON 化されない（設定ファイルに保存されない）こと、ツールは探索時点のコピー
+    // （detached snapshot）を持ち、後で設定側が変わっても影響されないことを確認する。
     async (metadata) => {
       const { reply } = protocolPeer(metadata);
       const connector = new SdkHostedMcpConnector(async (_server, message) =>
@@ -204,6 +224,8 @@ describe('MCP schema compatibility entry points', () => {
     },
   );
 
+  // 【補足】ローカルに本物の HTTP サーバーを立て、Streamable HTTP（POST で JSON-RPC）経由で探索・呼び出しを確認する。
+  // 通知（id 無し）には 202 Accepted を返す。診断が 1 件も出ない（スキーマ互換性の警告が無い）ことも確認。
   it('discovers and validates tools through the ordinary HTTP MCP connection', async () => {
     const { state, reply } = protocolPeer();
     const http = createServer(async (request, response) => {
@@ -267,6 +289,9 @@ describe('MCP schema compatibility entry points', () => {
     // A server that accepts the SSE request but never sends the `endpoint`
     // event parks the SDK inside transport.start(). The connect timeout must
     // bound that wait instead of leaving it to the underlying fetch timeout.
+    // SSE リクエストを受け付けるが `endpoint` イベントを決して送らないサーバーだと、SDK は
+    // transport.start() の中で止まったままになる。その待ちは下層の fetch タイムアウトに任せず、
+    // 接続タイムアウト（ここでは 200ms）で打ち切らなければならない。
     const http = createServer((request, response) => {
       if (request.method !== 'GET') {
         response.writeHead(405).end();
@@ -306,6 +331,8 @@ describe('MCP schema compatibility entry points', () => {
     expect(Date.now() - startedAt).toBeLessThan(5_000);
   });
 
+  // 【補足】SDK ホスト型（制御メッセージ経由のブリッジ）でも HTTP と同じ結果になること。
+  // send モックに tools/list が中継されたことも確認する。
   it('discovers and validates tools through the SDK-hosted control bridge', async () => {
     const { state, reply } = protocolPeer();
     const { ctx, diagnostics } = context();

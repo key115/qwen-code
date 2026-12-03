@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./ControlDispatcher.ts（SDK と CLI の間でやり取りする制御メッセージの交通整理役）の
+// ユニットテスト。主な検証対象:
+//   - dispatch(): SDK → CLI の control_request を subtype に応じてコントローラーへ振り分け、
+//     成功/失敗を control_response として streamJson（stdout への JSON 出力）に返すこと
+//   - handleControlResponse(): CLI → SDK に送ったリクエスト（outgoing）への応答を、待っている Promise に結び付けること
+//   - handleCancel() / markInputClosed() / shutdown(): 保留中リクエストの中断・拒否・タイマー解除
+//   - 保留中リクエスト登録簿（register/deregister Incoming/Outgoing）
+// 用語: incoming = SDK から届き CLI が処理中のリクエスト（AbortController で中断できる）、
+//       outgoing = CLI から SDK へ送って応答待ちのリクエスト（resolve/reject を保持）。
+// private メソッドは `dispatcher as unknown as { ... }` で型を付け替えて直接呼んでいる
+// （TypeScript の private はコンパイル時のみの制約なので、実行時には呼び出せる）。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { ControlDispatcher } from './ControlDispatcher.js';
 import type { IControlContext } from './ControlContext.js';
@@ -24,6 +35,10 @@ import type {
 
 /**
  * Creates a mock control context for testing
+ *
+ * 日本語
+ * テスト用のモック制御コンテキストを作成する。
+ * 【補足】debugMode=true でデバッグログ出力経路も通せる。Config は getDebugMode だけを持つ最小モック。
  */
 function createMockContext(debugMode: boolean = false): IControlContext {
   const abortController = new AbortController();
@@ -51,6 +66,10 @@ function createMockContext(debugMode: boolean = false): IControlContext {
 
 /**
  * Creates a mock system controller for testing
+ *
+ * 日本語
+ * テスト用のモック SystemController を作成する。
+ * 【補足】handleRequest / sendControlRequest / cleanup をモック関数にし、振り分け先として呼ばれたかを検証する。
  */
 function createMockSystemController() {
   return {
@@ -70,17 +89,23 @@ describe('ControlDispatcher', () => {
     mockSystemController = createMockSystemController();
 
     // Mock SystemController constructor
+    // SystemController のコンストラクターをモックする
+    // 【補足】vi.doMock は以後の動的 import にしか効かず、このファイルは ControlDispatcher を先頭で静的 import
+    // 済みなので、このモックは実質的に効いていない【推測】。実際の差し替えは下の代入で行っている。
     vi.doMock('./controllers/systemController.js', () => ({
       SystemController: vi.fn().mockImplementation(() => mockSystemController),
     }));
 
     dispatcher = new ControlDispatcher(mockContext);
     // Replace with mock controller for easier testing
+    // テストしやすくするため、モックのコントローラーに置き換える
     (
       dispatcher as unknown as { systemController: SystemController }
     ).systemController = mockSystemController;
   });
 
+  // 【補足】コンストラクターがコントローラーを生成すること、セッションの abortSignal が中断されたら
+  // 自動的に shutdown() することを確認する。
   describe('constructor', () => {
     it('should initialize with context and create controllers', () => {
       expect(dispatcher).toBeDefined();
@@ -101,6 +126,9 @@ describe('ControlDispatcher', () => {
       abortController.abort();
 
       // Give event loop a chance to process
+      // イベントループに処理の機会を与える
+      // 【補足】setImmediate はイベントループの現在のフェーズ後に実行される。abort イベントのリスナー処理が
+      // 済んだ後で shutdown の呼び出しを検証するため、Promise を返してテストの完了を遅らせている。
       return new Promise<void>((resolve) => {
         setImmediate(() => {
           expect(newDispatcher.shutdown).toHaveBeenCalled();
@@ -110,6 +138,10 @@ describe('ControlDispatcher', () => {
     });
   });
 
+  // 【補足】dispatch の振り分けテスト。initialize / interrupt / continue_last_turn / set_model / supported_commands /
+  // get_context_usage がすべて SystemController に渡され、結果が { subtype: 'success', request_id, response } の
+  // 形で SDK に返ることを確認する。後半はエラー時（Error / 文字列の throw / 未知の subtype）に
+  // 例外を投げず { subtype: 'error', error: メッセージ } の応答を返すことを確認する。
   describe('dispatch', () => {
     it('should route initialize request to system controller', async () => {
       const request: CLIControlRequest = {
@@ -376,6 +408,7 @@ describe('ControlDispatcher', () => {
       await dispatcher.dispatch(request);
 
       // Dispatch catches errors and sends error response instead of throwing
+      // dispatch はエラーを捕捉し、例外を投げる代わりにエラー応答を送る
       expect(mockContext.streamJson.send).toHaveBeenCalledWith({
         type: 'control_response',
         response: {
@@ -387,6 +420,9 @@ describe('ControlDispatcher', () => {
     });
   });
 
+  // 【補足】SDK からの control_response を、登録済みの outgoing リクエストに結び付けるテスト。
+  // success なら resolve、error なら reject（error が文字列でも { message } オブジェクトでも Error に変換）。
+  // 該当するリクエストが無い応答（タイムアウト済みなど）は例外にせず無視する。
   describe('handleControlResponse', () => {
     it('should resolve pending outgoing request on success response', () => {
       const requestId = 'outgoing-req-1';
@@ -400,11 +436,13 @@ describe('ControlDispatcher', () => {
       };
 
       // Register a pending outgoing request
+      // 保留中の送信（outgoing）リクエストを登録する
       const resolve = vi.fn();
       const reject = vi.fn();
       const timeoutId = setTimeout(() => {}, 1000);
 
       // Access private method through type casting
+      // 型キャストを通して private メソッドにアクセスする
       (
         dispatcher as unknown as {
           registerOutgoingRequest: (
@@ -525,6 +563,7 @@ describe('ControlDispatcher', () => {
       };
 
       // Should not throw
+      // 例外を投げないこと
       expect(() => dispatcher.handleControlResponse(response)).not.toThrow();
     });
 
@@ -542,12 +581,14 @@ describe('ControlDispatcher', () => {
       };
 
       // Should not throw in debug mode
+      // デバッグモードでも例外を投げないこと
       expect(() =>
         dispatcherWithDebug.handleControlResponse(response),
       ).not.toThrow();
     });
   });
 
+  // 【補足】dispatcher.sendControlRequest（CLI → SDK への問い合わせ）は SystemController に委譲されることを確認する。
   describe('sendControlRequest', () => {
     it('should delegate to system controller sendControlRequest', async () => {
       const payload: ControlRequestPayload = {
@@ -574,6 +615,8 @@ describe('ControlDispatcher', () => {
     });
   });
 
+  // 【補足】SDK からのキャンセル要求の処理。ID 指定ならその incoming リクエストだけを中断して 'Request cancelled' を返し、
+  // ID 省略なら全件を中断してそれぞれに 'All requests cancelled' を返す。存在しない ID でも例外にしない。
   describe('handleCancel', () => {
     it('should cancel specific incoming request', () => {
       const requestId = 'cancel-req-1';
@@ -692,6 +735,9 @@ describe('ControlDispatcher', () => {
     });
   });
 
+  // 【補足】入力（stdin）が閉じられた＝SDK からもう応答が来ないので、応答待ちの outgoing リクエストを
+  // すべて 'Input closed' で reject し、タイムアウト用タイマーも解除する。context.inputClosed を true にし、
+  // 2 回呼んでも二重に reject しない（冪等）ことも確認する。これが無いと応答待ちの Promise が永久に残る。
   describe('markInputClosed', () => {
     it('should reject all pending outgoing requests when input closes', () => {
       const requestId1 = 'reject-req-1';
@@ -768,6 +814,7 @@ describe('ControlDispatcher', () => {
       const firstRejectCount = vi.mocked(reject).mock.calls.length;
 
       // Call again - should not reject again
+      // もう一度呼ぶ。再度 reject されないこと
       dispatcher.markInputClosed();
       const secondRejectCount = vi.mocked(reject).mock.calls.length;
 
@@ -805,6 +852,8 @@ describe('ControlDispatcher', () => {
     });
   });
 
+  // 【補足】shutdown は incoming を中断し、outgoing を 'Dispatcher shutdown' で reject し、全タイマーを解除し、
+  // 各コントローラーの cleanup を呼ぶ。2 回呼んでも cleanup は 1 回だけ（冪等）であることも確認する。
   describe('shutdown', () => {
     it('should cancel all pending incoming requests', () => {
       const requestId1 = 'shutdown-req-1';
@@ -901,6 +950,8 @@ describe('ControlDispatcher', () => {
     });
   });
 
+  // 【補足】保留中リクエスト登録簿の単体テスト。登録できたかは handleCancel / handleControlResponse が
+  // 見つけられるかで間接的に確認し、登録解除時にはタイムアウト用タイマーが clearTimeout されることを確認する。
   describe('pending request registry', () => {
     describe('registerIncomingRequest', () => {
       it('should register incoming request', () => {
@@ -925,6 +976,7 @@ describe('ControlDispatcher', () => {
         );
 
         // Verify it was registered by trying to cancel it
+        // キャンセルを試みて、登録されていたことを確かめる
         dispatcher.handleCancel(requestId);
         expect(abortController.signal.aborted).toBe(true);
       });
@@ -962,10 +1014,12 @@ describe('ControlDispatcher', () => {
         ).deregisterIncomingRequest(requestId);
 
         // Verify it was deregistered - cancel should not find it
+        // 登録解除されたことを確かめる。キャンセルしても見つからないはず
         const sendMock = vi.mocked(mockContext.streamJson.send);
         const sendCallCount = sendMock.mock.calls.length;
         dispatcher.handleCancel(requestId);
         // Should not send cancel response for non-existent request
+        // 存在しないリクエストに対してキャンセル応答を送らないこと
         expect(sendMock.mock.calls.length).toBe(sendCallCount);
         expect(clearTimeoutSpy).toHaveBeenCalledWith(timeoutId);
       });
@@ -1007,6 +1061,7 @@ describe('ControlDispatcher', () => {
         );
 
         // Verify it was registered by handling a response
+        // 応答を処理させて、登録されていたことを確かめる
         const response: CLIControlResponse = {
           type: 'control_response',
           response: {
@@ -1056,6 +1111,7 @@ describe('ControlDispatcher', () => {
         ).deregisterOutgoingRequest(requestId);
 
         // Verify it was deregistered - response should not find it
+        // 登録解除されたことを確かめる。応答が来ても該当リクエストは見つからないはず
         const response: CLIControlResponse = {
           type: 'control_response',
           response: {

@@ -12,6 +12,11 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: クライアントファイル中継（client files relay: クライアント側のローカルファイルを
+// エージェントから読むために、要求を DB 経由で中継する仕組み）の行が、セッションの恒久退役時に
+// ManagedSessionRetirementStore.deleteOwnerBatch() によって、そのセッションの分だけ削除されることを検証する。
+// 2 セッション（retiring / protected）に接続登録（binding）と要求（request）を 1 件ずつ作り、retiring だけ退役させる。
+// 退役データが残り続けると DB が肥大化し、他セッションの行まで消すとそのセッションの通信が壊れる。
 class ManagedClientFilesRetirementTest {
     @Test
     void permanentRetirementRemovesClientFilesRowsOnlyForItsSession() {

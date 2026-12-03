@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 同梱スキル goal-draft（ユーザーの意図から、検証可能な Goal（長時間の
+// 自律タスクの目標文）を下書きする /goal-draft）の SKILL.md を検証するテスト。主な検証:
+// 1. 自動許可ツールは読み取り系だけで、ask_user_question / propose_goal はダイアログを経由し続ける
+// 2. 手順書が「Step 0〜5」の順で、下書きだけ行い作業自体は始めない、と明記している
+// 3. 目標文の形式（Outcome / Done when / Must not / Budget / On block / Context）が、Goal の検証器
+//    （packages/core/src/goals/goal-verifier.ts）やツールの文字数上限と食い違っていない
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,17 +49,23 @@ describe('bundled goal-draft skill', () => {
     // prose. These assertions pin what the grant deliberately excludes:
     // drafting must never turn into doing the work or proposing a
     // terminal Goal status on the user's behalf.
+    // allowedTools は追加的な自動承認の付与であってサンドボックスではない（skills/types.ts）— 読み取り
+    // 専用の振る舞いは SKILL.md の文章で担保している。これらの検証は、付与から意図的に外しているものを
+    // 固定する: 下書きが実作業になったり、ユーザーに代わって Goal の終了状態を提案したりしてはならない。
     expect(config.allowedTools).not.toContain('run_shell_command');
     expect(config.allowedTools).not.toContain('write_file');
     expect(config.allowedTools).not.toContain('edit');
     expect(config.allowedTools).not.toContain('update_goal');
     // propose_goal shows its approval dialog through the tool's own 'ask'
     // default; a grant here would only mislead (see ask_user_question).
+    // propose_goal は自身の既定値 'ask' によって承認ダイアログを表示する。ここで付与しても誤解を招くだけ（ask_user_question を参照）。
     expect(config.allowedTools).not.toContain('propose_goal');
     // ask_user_question must stay ungranted: a session-wide allow rule
     // overrides its 'ask' default and the scheduler then runs it without
     // showing the dialog, fabricating a declined-answer result (see the
     // grant test below).
+    // ask_user_question は付与しないままにしなければならない: セッション全体の allow ルールがその既定値 'ask' を
+    // 上書きすると、スケジューラーはダイアログを表示せずに実行し、「回答拒否」の結果を捏造してしまう（下の付与テスト参照）。
     expect(config.allowedTools).not.toContain('ask_user_question');
   });
 
@@ -64,6 +76,10 @@ describe('bundled goal-draft skill', () => {
     // allow rules. If ask_user_question were granted, that rule would
     // override the tool's interactive 'ask' default and it would execute
     // with no dialog, returning "User declined to answer" as success.
+    // BundledSkillLoader はフロントマターの付与をセッション全体の allow ルールとして適用する。もし
+    // ask_user_question が付与されていたら、そのルールがツールの対話的な既定値 'ask' を上書きし、
+    // ダイアログ無しで実行され、「User declined to answer」を成功として返してしまう。
+    // 【補足】そこで実際に PermissionManager に付与を適用し、ask_user_question が 'ask' のままかを本物の評価で確かめる。
     const pm = new PermissionManager({
       getPermissionsAllow: () => undefined,
       getPermissionsAsk: () => undefined,
@@ -91,6 +107,9 @@ describe('bundled goal-draft skill', () => {
     // own Skill call — inject this body, so a second Skill call can only
     // re-request an approval that headless runs cannot give, and the
     // session stops without drafting anything. The body must forbid it.
+    // 両方の入口 — `/goal-draft` スラッシュコマンドとモデル自身の Skill 呼び出し — がこの本文を注入するので、
+    // 2 回目の Skill 呼び出しはヘッドレス実行では得られない承認を再要求するだけになり、セッションは何も
+    // 下書きせずに止まる。本文はそれを禁止しなければならない。
     expect(body).toContain('do not call the `skill` tool to invoke it again');
   });
 
@@ -100,12 +119,15 @@ describe('bundled goal-draft skill', () => {
     // These mirror goal-verifier.ts: transcript-only
     // evidence, delivered_output cannot prove external state, and user
     // actions need user_input evidence.
+    // これらは goal-verifier.ts と対応している: 証拠はトランスクリプトのみ、delivered_output では外部の
+    // 状態を証明できない、ユーザーの行動には user_input の証拠が必要。
     expect(body).toContain('sees ONLY transcript evidence');
     expect(body).toContain('`delivered_output` evidence proves only');
     expect(body).toContain('needs a real user message as evidence');
     expect(body).toContain('paste the decisive output line');
   });
 
+  // 【補足】6 つの手順見出しが本文に存在し、かつ記載順（indexOf の位置が昇順）であることを確認する。
   it('walks the six steps in order and gates on whether a Goal is warranted', () => {
     const { body } = loadGoalDraftSkill();
 
@@ -165,6 +187,7 @@ describe('bundled goal-draft skill', () => {
 
     // "Needs clarification" also appears in the gate line, so pin the
     // intro's deliverable sentence above Step 0 where only it can match.
+    // 「Needs clarification」はゲートの行にも出てくるので、Step 0 より前の導入部の成果物の文で固定する（そこならこの文しか一致しない）。
     expect(body.slice(0, body.indexOf('## Step 0'))).toContain(
       'deliver only a draft marked "Needs clarification"',
     );
@@ -195,6 +218,8 @@ describe('bundled goal-draft skill', () => {
     // The number is prose in a markdown file, so pin it to the constant the
     // tool validates against: raising one without the other sends the model
     // a limit the tool does not have.
+    // 数値は markdown ファイル内の文章なので、ツールが検証に使う定数に結び付けて固定する: 片方だけ
+    // 引き上げると、ツールに存在しない上限をモデルに伝えてしまう。
     expect(handoff).toContain(
       `refuses an objective over ${PROPOSE_GOAL_OBJECTIVE_MAX_CHARACTERS.toLocaleString('en-US')} characters`,
     );
@@ -210,6 +235,7 @@ describe('bundled goal-draft skill', () => {
     );
     // Naming the settings without their timing sends a reader to bound a Goal
     // that is already running, which neither setting can do.
+    // 設定名だけを挙げて効くタイミングを書かないと、読み手は実行中の Goal を制限しようとするが、どちらの設定もそれはできない。
     expect(body).toContain(
       'takes effect after a restart and only for Goals created afterwards',
     );
@@ -217,6 +243,7 @@ describe('bundled goal-draft skill', () => {
     expect(body).toContain('mark the default `[ASSUMPTION]` in Context');
     // The self-check must enforce the marking, and the strong exemplar must
     // model it — a bare default Budget contradicts both.
+    // 自己チェックはこの印付けを強制し、良い例（exemplar）もそれを示さなければならない — 印の無い既定の Budget はどちらとも矛盾する。
     expect(body.slice(body.indexOf('## Step 5'))).toContain(
       'an unrequested default Budget is marked `[ASSUMPTION]` in Context',
     );
@@ -231,6 +258,8 @@ describe('bundled goal-draft skill', () => {
     // Pin the labels where the drafter copies them from — the ```text
     // template — not just anywhere in the body, where the Weak→strong
     // table repeats five of the six labels.
+    // 下書きする側がラベルを写す場所 — ```text テンプレート — で固定する。本文のどこでもよいわけではない。
+    // Weak→strong の表が 6 つのうち 5 つのラベルを繰り返しているため。
     const templateStart = body.indexOf('```text');
     const templateEnd = body.indexOf('\n```', templateStart);
     expect(templateStart).toBeGreaterThanOrEqual(0);
@@ -256,10 +285,14 @@ describe('bundled goal-draft skill', () => {
     // the template and the exemplar keep them out of the Budget slot, and the
     // rules of thumb name them instead. One placement, pinned both ways, so
     // the two cannot drift apart again.
+    // 上限の設定はオペレーターの設定であって目標文の一部ではない: テンプレートと例はそれを Budget 欄に入れず、
+    // 経験則の節で名前を挙げる。置き場所を 1 つにして両方向で固定し、2 つが再びずれないようにする。
     expect(template).not.toContain('model.goalMax');
     // Every literal Budget exemplar, not just the first: a drafting model
     // copies whichever example it imitates, so one unmarked row is enough to
     // put an unenforced turn count into an objective.
+    // 最初の 1 つだけでなく、Budget のすべての具体例を対象にする: 下書きするモデルは真似た例をそのまま写すので、
+    // 印の無い行が 1 つあるだけで、強制されないターン数が目標文に入ってしまう。
     const weakToStrong = body.slice(body.indexOf('### Weak'));
     const exemplars = weakToStrong
       .split('\n')
@@ -275,6 +308,7 @@ describe('bundled goal-draft skill', () => {
     expect(template).not.toContain('minutes');
     // parseGoalCommand joins whitespace-separated tokens with single
     // spaces, so a multi-line objective would be flattened anyway.
+    // parseGoalCommand は空白区切りのトークンを半角スペース 1 つで連結するので、複数行の目標文はどのみち 1 行に潰される。
     expect(body).toContain(
       'the `/goal` parser joins lines with spaces, so number items instead of relying on newlines',
     );
@@ -283,6 +317,8 @@ describe('bundled goal-draft skill', () => {
     // Wrapping the hand-off line in inline code makes the terminal render
     // escaped backticks, and copying it then pastes backslashes into the
     // objective — the line must go out as plain text.
+    // 受け渡し行をインラインコードで囲むと、ターミナルはエスケープされたバッククォートを表示し、それを
+    // コピーすると目標文にバックスラッシュが貼り込まれる — この行はプレーンテキストで出力しなければならない。
     expect(body).toContain('Print it as plain text with no code markers');
   });
 
@@ -298,6 +334,7 @@ describe('bundled goal-draft skill', () => {
     );
     expect(body).toContain('acknowledge it in one sentence and end the turn');
     // The text hand-off survives for headless runs and disabled tools.
+    // テキストによる受け渡しは、ヘッドレス実行やツールが無効な場合のために残している。
     expect(body).toContain(
       '**Otherwise** (a client without Goal proposal support, headless, the tool is disabled, or a Goal is active)',
     );
@@ -316,12 +353,14 @@ describe('bundled goal-draft skill', () => {
     expect(body).toContain('Irreversible actions (push, delete, publish)');
     // The stop instruction is pinned as the very last line so the final
     // thing the model reads is "do not start".
+    // 停止の指示を本文の最終行として固定し、モデルが最後に読むのが「始めるな」になるようにする。
     expect(body.trimEnd().split('\n').pop()).toBe(
       'Do not run /goal yourself. Do not begin the task. Stop and wait for the user.',
     );
     // The "do not do the work" instruction is stated up front as well as at
     // the end, because skipping straight to implementation is the most
     // common failure mode of spec-writing skills.
+    // 「作業をするな」という指示は末尾だけでなく冒頭にも書く。いきなり実装に進むのが、仕様を書くスキルで最も多い失敗パターンだから。
     const upFront = body.indexOf(
       'You are NOT doing the work the goal describes.',
     );

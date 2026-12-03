@@ -9,6 +9,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 
+// 【補足】このファイルの役割: テナントのストレージ（storageId）と Kubernetes 上の永続ボリューム
+// （PVC / PV、CSI ドライバー、volumeHandle 等）の対応を登録する不変データ（record）。
+// server/.../maintenance/WorkspaceCsiRegistrationMain.java などの保守コマンドで作られ、
+// ResidentWorkspaceSnapshot の registration としても使われる。
+// record は Java 16 以降の「不変データクラス」。下のコンパクトコンストラクタ（引数リスト無しの
+// public WorkspaceCsiRegistration { ... }）で全フィールドを検証し、不正なら生成自体を失敗させる。
+// 【補足】このディレクトリ（managed-kubernetes-archive）はビルド対象外の保管用ソース（同ディレクトリの README.md 参照）。
 public record WorkspaceCsiRegistration(String tenantId, String storageId,
         String clusterDomain, String namespace, String pvcName, String pvcUid,
         String pvName, String pvUid, String driver, String volumeHandle,
@@ -19,6 +26,8 @@ public record WorkspaceCsiRegistration(String tenantId, String storageId,
                 || revision <= 0) {
             throw invalid();
         }
+        // 【補足】Kubernetes の名前は DNS 形式（小文字英数字とハイフン）で検証する。namespace はドットも不可。
+        // mountRoot は絶対パスで、末尾スラッシュ・バックスラッシュ・空要素・"."・".." を禁止（パストラバーサル防止）。
         text(clusterDomain, 256);
         dns(namespace, 63);
         if (namespace.contains(".")) {
@@ -48,19 +57,25 @@ public record WorkspaceCsiRegistration(String tenantId, String storageId,
         return aliasKey(tenantId, storageId);
     }
 
+    // 【補足】テナント ID とストレージ ID から決まる論理キー（別名キー）。同じ組なら常に同じ値になる。
     public static String aliasKey(String tenantId, String storageId) {
         return key("qwen-csi-alias/1", tenantId, storageId);
     }
 
+    // 【補足】バックエンド・ドライバー・volumeHandle から決まる物理ボリュームのキー。
+    // 同じ物理ボリュームが複数の登録に二重に使われていないかの判定に使う【推測】。
     public String physicalKey() {
         return ManagedCsiProtocol.physicalKey(backendDomain, driver, volumeHandle);
     }
 
+    // 【補足】ボリューム識別子などの内部情報をログに出さないよう、toString は伏せ字にしている。
     @Override
     public String toString() {
         return "WorkspaceCsiRegistration[redacted]";
     }
 
+    // 【補足】各フィールドを「4 バイトの長さ + UTF-8 バイト列」の順で SHA-256 に流し込み、16 進文字列にする。
+    // 長さを前置することで ("ab","c") と ("a","bc") のような区切り位置の違いが同じハッシュになるのを防ぐ。
     private static String key(String... fields) {
         try {
             MessageDigest digest = DigestUtils.getSha256Digest();
@@ -84,6 +99,7 @@ public record WorkspaceCsiRegistration(String tenantId, String storageId,
         }
     }
 
+    // 【補足】空白のみ・長すぎる値、制御文字（C0/C1）、単独のサロゲート文字を含む値を拒否する。
     private static void text(String value, int maximum) {
         if (StringUtils.isBlank(value) || value.length() > maximum) {
             throw invalid();

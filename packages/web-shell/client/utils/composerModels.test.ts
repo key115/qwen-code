@@ -12,6 +12,15 @@ import {
   isStandaloneModelPickerUnavailable,
 } from './composerModels';
 
+// 【補足】このファイルの役割: utils/composerModels.ts（入力欄のモデル選択肢を決めるヘルパー群）の単体テスト。
+// - isDiscontinuedSettingsModel(): 提供終了した組み込み OAuth モデル（qwen-oauth の coder-model）を
+//   設定画面のモデル一覧から隠すべきか判定する。ただし今そのモデルで動いているセッションの行は残す。
+// - isStandaloneModelPickerUnavailable(): セッション未接続の standalone 画面で、選べるモデルが
+//   1 つもない（未取得・空・隠しモデルのみ）ためにモデル選択 UI を無効化すべきかを判定する。
+// - appendUnavailableComposerModels(): ホストアプリ（Web Shell を埋め込む側）が渡した「利用不可モデル」を
+//   disabled: true として一覧の末尾に追加する（例: 上位プランが必要なモデルをツールチップ付きで見せる）。
+// モデル ID は `<モデル名>(<認証種別>)` 形式（例: 'coder-model(qwen-oauth)'）。
+
 describe('isDiscontinuedSettingsModel', () => {
   const oauth = { authType: 'qwen-oauth' };
   const registryRow = { baseModelId: 'coder-model', isCurrent: false };
@@ -24,6 +33,11 @@ describe('isDiscontinuedSettingsModel', () => {
     // The daemon's provider list skips runtime rows and hardcodes
     // `isRuntime: false`, so `isCurrent` is the only signal that a live
     // qwen-oauth session still needs its own model listed.
+    //
+    // 日本語
+    // daemon のプロバイダー一覧はランタイム行を飛ばし、`isRuntime: false` を固定値で返す。
+    // そのため、実行中の qwen-oauth セッションが自分のモデルを一覧に残す必要があると分かる
+    // 手がかりは `isCurrent` しかない。
     expect(
       isDiscontinuedSettingsModel(oauth, {
         baseModelId: 'coder-model',
@@ -41,6 +55,9 @@ describe('isDiscontinuedSettingsModel', () => {
   it('derives the hidden ids from HIDDEN_COMPOSER_MODEL_IDS', () => {
     // The composer hides `coder-model(qwen-oauth)`; Settings must reach the
     // same verdict for every id on that shared list instead of hardcoding one.
+    // （訳）入力欄は `coder-model(qwen-oauth)` を隠している。設定画面も、1 つを決め打ちするのではなく、
+    // 共有リストにあるすべての ID について同じ判定を下さなければならない。
+    // 【補足】正規表現で 'モデル名(認証種別)' を分解し、parsed[1] = モデル名、parsed[2] = 認証種別として渡す。
     for (const id of HIDDEN_COMPOSER_MODEL_IDS) {
       const parsed = /^(.*)\(([^)]+)\)$/.exec(id);
       expect(parsed).not.toBeNull();
@@ -146,6 +163,7 @@ describe('appendUnavailableComposerModels', () => {
     ]);
   });
 
+  // 【補足】利用可能な一覧に既にある ID は、ホストが利用不可として渡しても上書きしない（実際に使えるため）。
   it('keeps an available model when the host injects the same id', () => {
     expect(
       appendUnavailableComposerModels(

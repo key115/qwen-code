@@ -13,15 +13,37 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
 
+// 【補足】このファイルの役割: Chrome DevTools Protocol（CDP）でブラウザーや Electron アプリの
+// ページに JS 実行・文字入力を行うクライアント。CDP はデバッグポート（例: 9222）で待ち受ける
+// HTTP（ターゲット一覧 `/json`）と WebSocket（JSON-RPC 風のコマンド送受信）から成る。
+// - CdpClient: 毎回新しい接続を張る単発用。electron_js.rs（Electron の V8 インスペクター経由の JS 実行）と
+//   src/tools/page.rs（PID からポート検出 find_port_for_pid）が使う。
+// - CdpSessionCache: ポートごとに接続を使い回す。src/tools/mod.rs の ToolState.cdp_sessions として保持され、
+//   src/tools/page.rs が evaluate / insert_text / dispatch_keystrokes を呼ぶ。Chrome の
+//   「リモートデバッグを許可しますか？」確認が接続のたびに出るのを避けるのが目的。
+// - 実際の WebSocket 送受信は cua-driver-core の CdpConnection に任せている。
+
+// 【補足】フィールドを持たないユニット構造体。関連関数（Java の static メソッド相当）の置き場。
 pub struct CdpClient;
 
 impl CdpClient {
     /// Returns true if a CDP endpoint is listening on `port`.
+    ///
+    /// `port` で CDP のエンドポイントが待ち受けていれば true を返す。
+    ///
+    /// 【注意: 実装との差異】find_port_for_pid の説明はこれを「単なる TCP 接続確認」と呼ぶが、実装は
+    /// `/json` への HTTP GET が往復できたかを見ている。ただし応答本文が CDP の JSON かは検証しないので、
+    /// 接続後すぐ閉じるポートでも空の本文で成功扱いになり得る点は説明どおり。
     pub async fn is_available(port: u16) -> bool {
         http_get_json(port).await.is_ok()
     }
 
     /// Scan the given ports and return the first one that has a "page" target.
+    ///
+    /// 指定されたポートを順に調べ、"page" 種別のターゲット（タブなど）を持つ最初のポートを返す。
+    ///
+    /// 【補足】`/json` は `[{"type":"page","url":...,"webSocketDebuggerUrl":...}, ...]` の配列を返す。
+    /// type には page のほか service_worker や background_page などがあり、JS を実行したい相手は page。
     pub async fn find_page_target(ports: &[u16]) -> Option<u16> {
         for &port in ports {
             if let Ok(json) = http_get_json(port).await {
@@ -58,6 +80,24 @@ impl CdpClient {
     /// `devtools/browser` endpoint (see `CdpSession::connect`) — callers that
     /// already know the port (e.g. the user enabled `chrome://inspect`
     /// manually) don't need this lookup at all.
+    ///
+    /// `pid` のプロセスが開いている TCP ポートのうち、すでに待ち受け中の CDP エンドポイントを探す
+    /// （例: デバッグポート付きでアプリが起動された場合）。`find_page_target` と違い、決め打ちの
+    /// ポート一覧を推測せず、そのプロセス自身が開いたポートだけを見る。まだ待ち受けていない
+    /// インスペクターを「有効化」する必要がある呼び出し元（Electron の SIGUSR1 の手法など）は、
+    /// この関数にフォールバックする前に自分でそれを行う。
+    ///
+    /// `is_available` のような単なる TCP 接続確認ではなく、`find_page_target` の検証（`/json` 本文を
+    /// 解析し、実際の "page" ターゲットを要求する）を再利用する。接続を受け付けてすぐ閉じるだけの
+    /// ポート（無関係なローカルサービスの多くがそうする）が、空で CDP でない応答なのに
+    /// 「利用可能」と判定されてしまうのを防ぐため。
+    ///
+    /// 注意: 従来の `/json` HTTP 検出が動くことが前提なので、ブラウザーレベルの
+    /// `devtools/browser` エンドポイント経由でしか届かないポート（`CdpSession::connect` 参照）は
+    /// 見つけられない。ポートを既に知っている呼び出し元（利用者が `chrome://inspect` を手動で
+    /// 有効にした場合など）は、この探索自体が不要である。
+    ///
+    /// 【補足】src/tools/page.rs がポート未指定のときに PID からポートを割り出すために呼ぶ。
     pub async fn find_port_for_pid(pid: i32) -> Option<u16> {
         let ports = listening_ports(pid).await;
         Self::find_page_target(&ports).await
@@ -68,6 +108,11 @@ impl CdpClient {
     /// path (SIGUSR1-activated V8 inspector), which doesn't show the
     /// "Allow remote debugging?" confirmation the Chrome-toggle path does,
     /// so there's no reason to route it through `CdpSessionCache`.
+    ///
+    /// CDP の Runtime.evaluate を使い、最初のページターゲットで JavaScript を評価する。
+    /// 常に新しい接続を開く。これを使うのは Electron のインスペクター経路（SIGUSR1 で有効化した
+    /// V8 インスペクター）だけで、Chrome のトグル経路のような「リモートデバッグを許可しますか？」
+    /// 確認は出ないため、`CdpSessionCache` を通す理由がない。
     pub async fn evaluate(javascript: &str, port: u16) -> anyhow::Result<String> {
         let mut session = CdpSession::connect(port, None).await?;
         do_evaluate(&mut session, javascript).await
@@ -92,6 +137,12 @@ impl CdpClient {
 ///
 /// 呼び出しのたびに WebSocket 接続を開き直さず、ポートごと
 /// に接続済みの `CdpSession` を一つキャッシュする。
+///
+/// 【補足】構造の読み方: 外側の AsyncMutex は表（HashMap）全体の排他、値の
+/// `Arc<AsyncMutex<CdpSession>>` は「複数タスクで共有できる参照カウント付きポインター（Arc）」越しに
+/// セッション単位でロックする形。Java でいえば `Map<Integer, SharedLockedSession>` に近い。
+/// 1 つの接続上でターゲット切り替え（ensure_target）とコマンド送信を混在させないよう、
+/// セッション操作は必ずその Mutex を取ってから行う。
 pub struct CdpSessionCache {
     sessions: AsyncMutex<HashMap<u16, Arc<AsyncMutex<CdpSession>>>>,
 }
@@ -103,6 +154,8 @@ impl CdpSessionCache {
         }
     }
 
+    // 【補足】キャッシュ済みの接続があればそれを返し、なければ新規接続して登録する。
+    // 表のロックを握ったまま接続するので、同じポートへの同時接続が二重に張られることはない。
     async fn get_or_connect(
         &self,
         port: u16,
@@ -118,6 +171,7 @@ impl CdpSessionCache {
         Ok(arc)
     }
 
+    // 【補足】壊れた（切断済みなどの）接続をキャッシュから外す。次の get_or_connect で張り直される。
     async fn evict(&self, port: u16) {
         self.sessions.lock().await.remove(&port);
     }
@@ -126,6 +180,15 @@ impl CdpSessionCache {
     /// `target_url_contains`, reusing the cached browser connection. This
     /// avoids re-triggering Chrome's "Allow remote debugging?" confirmation
     /// for every targeted page action.
+    ///
+    /// `target_url_contains` で選ばれる一意のページターゲットで、キャッシュ済みのブラウザー接続を
+    /// 再利用して JavaScript を評価する。ページ操作のたびに Chrome の「リモートデバッグを
+    /// 許可しますか？」確認が出るのを避けられる。
+    ///
+    /// 【補足】再試行の範囲に注意: ensure_target（タブの選択）が失敗したときだけ接続を張り直して
+    /// やり直す。JS の評価自体（do_evaluate）が失敗した場合は再実行しない。JS は副作用を持ち得る
+    /// （ボタンを押す等）ため、二重実行を避ける設計（テスト targeted_evaluate_does_not_replay_after_disconnect）。
+    /// insert_text / dispatch_keystrokes は入力全体を 1 回だけ再試行する点が異なる。
     pub async fn evaluate(
         &self,
         javascript: &str,
@@ -254,6 +317,7 @@ impl CdpSessionCache {
             return first_attempt;
         }
 
+        // 【補足】insert_text と同じく、古い接続を捨てて新しいセッションで一度だけ再試行する。
         self.evict(port).await;
         let arc = self.get_or_connect(port, target_url_contains).await?;
         let mut session = arc.lock().await;
@@ -268,6 +332,9 @@ impl Default for CdpSessionCache {
     }
 }
 
+// 【補足】Runtime.evaluate を送る。returnByValue=true で結果をオブジェクト参照ではなく値（JSON）で受け取り、
+// awaitPromise=true で JS が Promise を返した場合は解決まで待つ。10 秒でタイムアウト。
+// `??` は「タイムアウトの Result」と「CDP 呼び出しの Result」の 2 段を順に `?` で展開している。
 async fn do_evaluate(session: &mut CdpSession, javascript: &str) -> anyhow::Result<String> {
     let obj = tokio::time::timeout(
         Duration::from_secs(10),
@@ -286,6 +353,7 @@ async fn do_evaluate(session: &mut CdpSession, javascript: &str) -> anyhow::Resu
     parse_cdp_result(&obj)
 }
 
+// 【補足】Input.insertText を 1 回送るだけ。結果の中身は使わない。
 async fn do_insert_text(session: &mut CdpSession, text: &str) -> anyhow::Result<()> {
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -296,6 +364,9 @@ async fn do_insert_text(session: &mut CdpSession, text: &str) -> anyhow::Result<
     Ok(())
 }
 
+// 【補足】1 文字ごとに keyDown → char → keyUp の 3 イベントを送り、文字間に 15ms 待つ。
+// 全体で 30 秒を超えたらタイムアウト（長い文章だと 1 文字 ~数十 ms × 文字数かかるため上限を広めにしている）。
+// `text.chars()` は Unicode のスカラー値単位なので、日本語も 1 文字ずつ送られる。
 async fn do_dispatch_keystrokes(session: &mut CdpSession, text: &str) -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
         for ch in text.chars() {
@@ -353,8 +424,22 @@ async fn do_dispatch_keystrokes(session: &mut CdpSession, text: &str) -> anyhow:
 ///
 /// 一つのページターゲットに対応する接続済みの CDP 接続と、
 /// それに必要なセッションの振り分け情報。
+///
+/// ページへの到達方法は 2 つある。
+/// - **従来型（Classic）**: `/json` に載っているターゲット自身の `webSocketDebuggerUrl` に接続する。
+///   すべてのメッセージがそのページに直接届くので、セッション ID は不要。通常の
+///   `--remote-debugging-port` 付き起動で得られるのはこちら。
+/// - **ブラウザーアタッチ型（Browser-attached）**: ブラウザーレベルの
+///   `ws://host:port/devtools/browser` に接続し、`Target.getTargets` でページを探してから
+///   `Target.attachToTarget{flatten:true}` で `sessionId` を得る。以後のすべてのメッセージにこの
+///   sessionId を付ける必要がある。`/json` をまったく提供しない CDP ポート向けの経路で、
+///   起動中のプロファイルに対して新しい Chrome のブラウザー内「リモートデバッグを許可」トグルを
+///   使った場合に観測された（従来の HTTP 検出エンドポイントなしでブラウザーエンドポイントだけが開く）。
+///   同じ接続のまま別のターゲットに再アタッチできる（`ensure_target`）ことが、
+///   `CdpSessionCache` が新しいソケットを開かずにタブを切り替えられる理由である。
 struct CdpSession {
     connection: Arc<CdpConnection>,
+    // 【補足】Some ならブラウザーアタッチ型（全コマンドにこの ID を付ける）、None なら従来型。
     session_id: Option<String>,
     /// URL of whichever target we're currently attached to/connected to —
     /// used by `ensure_target` to decide whether a re-attach is needed.
@@ -365,6 +450,8 @@ struct CdpSession {
 }
 
 impl CdpSession {
+    // 【補足】まず従来型（`/json` で WebSocket URL を得て直接接続）を試し、`/json` での検出に
+    // 失敗したらブラウザーアタッチ型にフォールバックする。両方失敗した場合は両方の理由をエラーに含める。
     async fn connect(port: u16, target_url_contains: Option<&str>) -> anyhow::Result<Self> {
         match ws_url_for_page_target(port, target_url_contains).await {
             Ok((ws_url, target_url)) => {
@@ -386,12 +473,13 @@ impl CdpSession {
         }
     }
 
+    // 【補足】ブラウザーレベルのエンドポイントに接続し、attach_to_target() でページにアタッチする。
     async fn connect_via_browser_endpoint(
         port: u16,
         target_url_contains: Option<&str>,
         page_discovery_err: anyhow::Error,
     ) -> anyhow::Result<Self> {
-        let browser_ws_url = format!("ws://127.0.0.1:{port}/devtools/browser");
+        let browser_ws_url = format!("ws://127.0.0.1:{port}/devtools/browser"); // ブラウザー全体の WS
         let connection = Arc::new(CdpConnection::connect(&browser_ws_url).await.map_err(|e| {
             anyhow::anyhow!(
                 "No /json page discovery on port {port} ({page_discovery_err}), and \
@@ -413,6 +501,11 @@ impl CdpSession {
     /// via `Target.getTargets`/`Target.attachToTarget` does NOT reopen the
     /// socket, so it doesn't re-trigger Chrome's confirmation popup —
     /// that's the whole reason this exists instead of always reconnecting.
+    ///
+    /// `target_url_contains` が選ぶタブにアタッチしていることを保証する（ヒントがなければ、
+    /// 今アタッチしているもので何でもよい）。既に開いているブラウザーエンドポイント接続上で
+    /// `Target.getTargets`/`Target.attachToTarget` によって再アタッチしてもソケットは開き直さないので、
+    /// Chrome の確認ポップアップは再び出ない。毎回再接続せずにこの関数がある理由はそれに尽きる。
     async fn ensure_target(
         &mut self,
         port: u16,
@@ -422,6 +515,8 @@ impl CdpSession {
             // Flattened browser-endpoint mode: always re-resolve + reattach
             // on the SAME connection (Target.getTargets/attachToTarget,
             // never a new socket, so it's cheap and doesn't reprompt).
+            // フラット化したブラウザーエンドポイント方式: 同じ接続上で毎回ターゲットを解決し直して
+            // 再アタッチする（新しいソケットは開かないので軽く、確認も再表示されない）。
             //
             // Deliberately does NOT skip this when `current_target_url`
             // already matches the hint — a brand-new tab can carry the
@@ -442,11 +537,20 @@ impl CdpSession {
             // no in-place retarget, but this mode never shows the popup
             // (it's the dedicated-automation-profile route), so a full
             // reconnect here is cheap and harmless.
+            // 従来型は 1 ページ専用の WebSocket URL に結び付いており、その場での切り替えはできない。
+            // ただしこの方式は確認ポップアップを出さない（自動化専用プロファイルの経路）ので、
+            // ここで丸ごと再接続しても軽く、害もない。
+            // 【補足】`*self = ...` は自分自身を新しい値で置き換える（古い接続はドロップされて閉じる）。
             *self = Self::connect(port, target_url_contains).await?;
             Ok(())
         }
     }
 
+    // 【補足】ブラウザーアタッチ型の再アタッチ手順:
+    // 1. Target.getTargets で全ターゲットを取得し、type=page だけに絞る。
+    // 2. pick_target() でヒントに一致する一意のページを選ぶ（一致 0 件/複数件ならエラー）。
+    // 3. Target.attachToTarget（flatten:true = 同じ WebSocket 上で sessionId により多重化）で新しい sessionId を得る。
+    // 4. sessionId と現在の URL を更新する。以後の call() はこの sessionId 付きで送られる。
     async fn attach_to_target(
         &mut self,
         port: u16,
@@ -511,6 +615,11 @@ impl CdpSession {
 /// discovery. Errors (not just returns None) so `CdpSession::connect` can
 /// report exactly why the classic path failed if the browser-endpoint
 /// fallback also fails.
+///
+/// 従来の `/json` HTTP 検出を使い、`target_url_contains` が選ぶページターゲットの WebSocket
+/// デバッガー URL（とターゲット自身の URL）を求める。None を返すのではなくエラーにするのは、
+/// ブラウザーエンドポイントへのフォールバックも失敗したときに、`CdpSession::connect` が従来経路の
+/// 失敗理由を正確に報告できるようにするため。
 async fn ws_url_for_page_target(
     port: u16,
     target_url_contains: Option<&str>,
@@ -580,6 +689,8 @@ fn pick_target<'a>(
     }
 }
 
+// 【補足】単体テスト。pick_target() の選択規則と、偽の CDP サーバー（ローカルの TCP/WebSocket）を立てて
+// CdpSessionCache の接続再利用・非再実行を検証する。実ブラウザーは不要。
 #[cfg(test)]
 mod tests {
     use super::{pick_target, CdpSessionCache};
@@ -593,23 +704,27 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
+    // 【補足】URL だけが異なる 2 つのページを返すテスト用データ。
     fn pages() -> Vec<serde_json::Value> {
         vec![
-            serde_json::json!({ "type": "page", "url": "app://fixture/#window-a" }),
-            serde_json::json!({ "type": "page", "url": "app://fixture/#window-b" }),
+            serde_json::json!({ "type": "page", "url": "app://fixture/#window-a" }), // ページ A
+            serde_json::json!({ "type": "page", "url": "app://fixture/#window-b" }), // ページ B
         ]
     }
 
+    // 【補足】ヒントが 1 件だけに一致すればそれを選ぶ（大文字小文字は区別しない）。
     #[test]
     fn explicit_target_hint_selects_one_page() {
         let pages = pages();
         let refs = pages.iter().collect::<Vec<_>>();
         assert_eq!(
             pick_target(&refs, Some("#WINDOW-B")).and_then(|target| target["url"].as_str()),
-            Some("app://fixture/#window-b")
+            Some("app://fixture/#window-b") // B が選ばれる
         );
     }
 
+    // 【補足】ヒントがどれにも一致しなければ None。先頭ページに勝手にフォールバックしない
+    // （別タブに入力・JS 実行してしまう事故を防ぐ）。
     #[test]
     fn explicit_target_hint_never_falls_back() {
         let pages = pages();
@@ -617,23 +732,31 @@ mod tests {
         assert!(pick_target(&refs, Some("#missing")).is_none());
     }
 
+    // 【補足】ヒントが複数ページに一致する（曖昧な）場合も None（fail closed = 安全側に倒して拒否）。
     #[test]
     fn ambiguous_target_hint_fails_closed() {
         let pages = pages();
         let refs = pages.iter().collect::<Vec<_>>();
-        assert!(pick_target(&refs, Some("app://fixture/")).is_none());
+        assert!(pick_target(&refs, Some("app://fixture/")).is_none()); // A と B の両方に一致
     }
 
+    // 【補足】ヒント省略時は従来どおり先頭ページを選ぶ（後方互換）。
     #[test]
     fn omitted_target_hint_keeps_legacy_first_page_behavior() {
         let pages = pages();
         let refs = pages.iter().collect::<Vec<_>>();
         assert_eq!(
             pick_target(&refs, None).and_then(|target| target["url"].as_str()),
-            Some("app://fixture/#window-a")
+            Some("app://fixture/#window-a") // 先頭の A
         );
     }
 
+    // 【補足】接続再利用の検証。偽サーバーは
+    // 1) 最初の TCP 接続（`/json` の HTTP GET）に 404 を返して従来型を失敗させ、
+    // 2) 次の接続を WebSocket として受け、ブラウザーアタッチ型のコマンドに応答する。
+    // evaluate を 2 回呼んでも TCP 接続数が 2（HTTP 1 回 + WebSocket 1 回）のままであること、
+    // つまり 2 回目は同じ WebSocket を使い回し（再アタッチのみ）、Chrome の確認ポップアップを
+    // 再度出さない作りであることを確かめる。
     #[tokio::test]
     async fn targeted_evaluate_reuses_browser_websocket() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -672,7 +795,7 @@ mod tests {
                             "targetInfos": [{
                                 "targetId": "page-a",
                                 "type": "page",
-                                "url": "app://fixture/#window-a"
+                                "url": "app://fixture/#window-a" // 唯一のページ
                             }]
                         }
                     }),
@@ -713,6 +836,9 @@ mod tests {
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
+    // 【補足】副作用のある JS を二重実行しないことの検証。偽サーバーは Runtime.evaluate を受け取った
+    // 時点で応答せずに WebSocket を閉じる。evaluate はエラーで返り、その後 250ms 以内に
+    // 再接続（＝同じ JS の再送）が来ないこと（接続数が 2 のまま）を確かめる。
     #[tokio::test]
     async fn targeted_evaluate_does_not_replay_after_disconnect() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -749,7 +875,7 @@ mod tests {
                             "targetInfos": [{
                                 "targetId": "page-a",
                                 "type": "page",
-                                "url": "app://fixture/#window-a"
+                                "url": "app://fixture/#window-a" // 唯一のページ
                             }]
                         }
                     }),
@@ -785,6 +911,11 @@ mod tests {
     }
 }
 
+// 【補足】Runtime.evaluate の応答を文字列に変換する。
+// - "error" があれば CDP エラーとして失敗。
+// - result.value があれば: 文字列はそのまま、null は "null"、それ以外（数値・オブジェクト等）は JSON 文字列。
+// - value がなく description があればそれ（例: 値で返せない DOM ノードや例外の説明）。
+// - どちらもなければ "undefined"（JS が何も返さなかった場合）。
 fn parse_cdp_result(obj: &serde_json::Value) -> anyhow::Result<String> {
     if let Some(err) = obj.get("error") {
         let msg = err
@@ -808,12 +939,20 @@ fn parse_cdp_result(obj: &serde_json::Value) -> anyhow::Result<String> {
 }
 
 /// Return TCP listening ports for a process via `lsof`.
+///
+/// `lsof` を使い、プロセスが待ち受けている TCP ポートを返す。
+///
+/// 【補足】`-Fn` は「機械可読形式で名前（n）フィールドだけ出す」、`-P` はポート番号を
+/// サービス名（http 等）に変換しない指定。lsof がなければ／失敗すれば空の Vec を返す。
+/// `pub(super)` は親モジュール（browser）内だけに公開する可視性（electron_js.rs が使う）。
 pub(super) async fn listening_ports(pid: i32) -> Vec<u16> {
     let out = tokio::process::Command::new("lsof")
         .args([
             // `-a` ANDs the selection criteria together — without it, lsof
             // ORs `-p` with `-iTCP -sTCP:LISTEN`, returning every listening
             // port on the whole system in addition to this pid's fds.
+            // `-a` は選択条件を AND で結ぶ。これがないと lsof は `-p` と `-iTCP -sTCP:LISTEN` を OR で
+            // 扱い、この PID のファイル記述子に加えてシステム全体の待ち受けポートをすべて返してしまう。
             "-a",
             "-p",
             &pid.to_string(),
@@ -831,6 +970,7 @@ pub(super) async fn listening_ports(pid: i32) -> Vec<u16> {
     let mut ports = Vec::new();
     for line in text.lines() {
         // Lines starting with 'n' contain the address e.g. n*:9222 or n127.0.0.1:9222
+        // 'n' で始まる行にアドレスが入っている（例: n*:9222 や n127.0.0.1:9222）。最後の ':' の後ろがポート番号。
         let trimmed = line.trim();
         if !trimmed.starts_with('n') {
             continue;
@@ -845,6 +985,8 @@ pub(super) async fn listening_ports(pid: i32) -> Vec<u16> {
     ports
 }
 
+// 【補足】`127.0.0.1:{port}/json` に素の TCP で HTTP/1.1 GET を送り、本文を文字列で返す小さな自前クライアント。
+// HTTP ライブラリを使わず、Content-Length 基準で読み終えるのは下記コメントの Chrome の挙動のため。
 async fn http_get_json(port: u16) -> anyhow::Result<String> {
     // The whole round-trip is timeout-guarded as one unit, not just the
     // connect — see the read loop below for why a bare `read_to_end` isn't

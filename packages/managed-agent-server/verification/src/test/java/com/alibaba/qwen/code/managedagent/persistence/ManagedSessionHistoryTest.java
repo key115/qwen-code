@@ -12,7 +12,20 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: ManagedAgentStore のセッション一覧取得（listSessions）と、
+// セッションごとの「最新のライフサイクル操作（CLOSE/ARCHIVE/DELETE）」の一括取得
+// （findLatestLifecycleOperations）を検証する。いずれもセッション一覧 API で使われる読み取り処理で、
+// ConsolidatedStoreFixture（既定は H2、指定があれば MySQL）上にスキーマを作り、SQL で直接データを投入して確認する。
 class ManagedSessionHistoryTest {
+    // 【補足】検証内容:
+    // 1. listSessions の "archived" フィルタがページング（キーセット方式: 前ページ最後の gmt_create と
+    //    session_id を次の起点に渡す）より先に適用されること。偶数番の ARCHIVED だけが 1 件ずつ返る。
+    // 2. "unarchived" / フィルタなしで件数が変わること。
+    // 3. CLOSE 開始でセッションが CLOSING になり、findLatestLifecycleOperations がその（失敗させた）CLOSE を
+    //    返すこと。別テナントでは何も返さないこと。
+    // 4. ARCHIVE が即 COMPLETED になりセッションが ARCHIVING 状態でなくなると、結果から外れること。
+    // 5. DELETE 開始（DELETING）後は、失敗した DELETE がそのセッションの最新操作として返ること。
+    // 対象の SQL は persistence/.../AgentSessionQueries.java の findLatestLifecycleOperations()。
     @Test
     void filtersBeforeKeysetPaginationAndBatchesLatestLifecycleOperations() {
         try (var fixture = ConsolidatedStoreFixture.open("session_history")) {
@@ -60,6 +73,15 @@ class ManagedSessionHistoryTest {
         }
     }
 
+    // 【補足】「どの操作を最新として選ぶか」の優先順位とタイブレーク（同順位時の決め方）を検証する。
+    // - セッション状態（CLOSING/DELETING/ARCHIVING）に対応する種類の操作だけが対象（wrong-kind は無視、
+    //   ACTIVE のセッション "active" は結果に出ない）。
+    // - 並び順（AgentSessionQueries の ROW_NUMBER() OVER (... ORDER BY ...)）は
+    //   ① PENDING/RUNNING/RECOVERY_BLOCKED を優先 → ② gmt_modified 降順 → ③ gmt_create 降順 →
+    //   ④ operation_id 降順。そのため close-b → (b を FAILED にすると) close-a → close-z の順に選ばれ、
+    //   modified=900 の close-terminal(FAILED) は進行中の操作があるかぎり選ばれない。
+    // - 進行中が無い "delete" では、終了済みの中で新しい delete-failed が選ばれる。
+    // - 別テナント "other" の同名セッション "close" は混ざらない。
     @Test
     void lifecycleWindowKeepsActivePriorityTieBreakersAndTenantSessionScope() {
         try (var fixture = ConsolidatedStoreFixture.open("lifecycle_window")) {
@@ -109,12 +131,15 @@ class ManagedSessionHistoryTest {
         }
     }
 
+    // 【補足】ma_session に 1 行を直接 INSERT するテスト用ヘルパー（ストア API を通さず状態を自由に作るため）。
     private void seedSession(JdbcTemplate jdbc, String tenant, String session, String status, String kind) {
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, status, gmt_create, gmt_modified,"
                         + " session_kind) VALUES (?, ?, 'qwen-code', ?, 0, 0, ?)",
                 tenant, session, status, kind);
     }
 
+    // 【補足】ma_operation に 1 行を直接 INSERT する。operation_ref は本番と同じ AgentStoreRows.sessionOperationKey()
+    // で作り、FAILED のときだけ failure_code に "fixture" を入れる。created/modified で並び順を制御する。
     private void seedOperation(JdbcTemplate jdbc, String tenant, String session, String id,
             String kind, String state, long created, long modified) {
         jdbc.update("INSERT INTO ma_operation (operation_ref, scope_kind, scope_id, tenant_id, session_id,"

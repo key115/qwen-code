@@ -11,11 +11,42 @@
 //
 // The transcript build stubs this module. Exported HTML therefore falls back
 // to English for zh-TW instead of carrying a second full Chinese catalog.
+//
+// 日本語
+// Web Shell（ブラウザ版 UI）の繁体字中国語（zh-TW、台湾向け）翻訳カタログ。
+// 簡体字中国語（zh-CN）カタログを OpenCC（中国語の簡体⇔繁体変換ツール、cn → twp 設定）で
+// 変換したものを出発点とし、CLI 側ロケールで使っている台湾の語彙修正を適用している。
+// 今はこのファイル自体が正本（source of truth）なので、改めて自動変換した結果で上書きしないこと。
+//
+// transcript ビルド（会話記録を HTML として書き出す読み取り専用ビルド）ではこのモジュールが
+// スタブに差し替えられる。そのため書き出した HTML では zh-TW は英語表示にフォールバックし、
+// 2 つ目の完全な中国語カタログを抱え込まずに済む。
 
+// 【補足】このファイルの役割:
+// - 「英語の翻訳キー → 繁体字中国語の文言」の対応表 `ZH_TW` を 1 つだけ export する巨大なデータファイル。
+// - 読み込み元: client/i18n-catalogs.ts の lazyCatalogs（言語を zh-TW に切り替えたときに動的 import
+//   `import()` で別チャンクとして遅延ダウンロードされる）と、transcript 用の client/i18n-catalogs.eager.ts。
+// - 実際の翻訳処理は client/i18n.tsx の createTranslator()。`messages[key] ?? EN[key] ?? key` の順で探すので、
+//   ここにキーが無い場合は英語（EN）の文言、それも無ければキー文字列そのものが表示される。
+// - client/i18n.test.ts が ZH_TW を検査している（簡体字専用の文字が混ざっていないか、
+//   restartRecovery.* キーが漏れなく揃っているか など）。簡体字を書くとテストが落ちるので注意。
+// - transcript ビルドでは vite.lib.config.ts の設定で client/i18n-zh-tw.transcript-stub.ts に差し替わる。
+// - キーには 2 種類ある: (1) 英語の原文そのもの（例: '1 day'）、(2) ドット区切りの ID（例: 'subscription.title'）。
+//   どちらも単なる文字列キーで、UI コード側が `t('subscription.title')` のように参照する。
+
+// 【補足】翻訳値の型。ユニオン型（`|`）で「固定文字列」か「変数を受け取って文字列を返す関数」のどちらか。
+// - 関数版は `{{count}}` のような差し込み変数を使う文言用。例: `(v) => `${v?.['count'] ?? ''}天``。
+//   createTranslator() が `typeof message === 'function'` で判定し、関数なら vars を渡して呼ぶ。
+// - `vars?` は省略可能な引数、`Record<string, string | number>` は Java の Map<String, Object> に近い型。
+// - `v?.['count'] ?? ''` はオプショナルチェーン（v が undefined なら undefined）と
+//   Null 合体演算子（undefined/null なら '' を使う）の組み合わせで、変数が渡されなくても落ちないようにしている。
 type MessageValue =
   | string
   | ((vars?: Record<string, string | number>) => string);
 
+// 【補足】繁体字中国語カタログ本体。`Record<string, MessageValue>` は「任意の文字列キー → MessageValue」の
+// オブジェクト型（Java の Map<String, MessageValue> 相当だが、実体は普通の JS オブジェクトリテラル）。
+// キーの並びに意味はなく、機能ごとにまとめて追記されてきただけ。英語キーが増えたら同じキーをここにも足す。
 export const ZH_TW: Record<string, MessageValue> = {
   "You've used up your weekly credits.{{reset}} You can wait or run /upgrade to get more credits.":
     (v) =>
@@ -695,6 +726,11 @@ export const ZH_TW: Record<string, MessageValue> = {
   // Tool display names (chat-stream badge labels). Keyed by `toolName.<wire>`;
   // a wire name with no entry here falls back to the English display name via
   // `localizeToolDisplayName`. Acronyms and product names stay verbatim.
+  // ツールの表示名（チャット欄でツール呼び出しに付くバッジのラベル）。キーは `toolName.<ワイヤー名>`。
+  // ここに対応するエントリがないワイヤー名は、`localizeToolDisplayName` によって英語の表示名にフォールバックする。
+  // 略語や製品名は翻訳せずそのまま残す。
+  // 【補足】「ワイヤー名（wire name）」はエージェントとの通信で実際に流れるツール ID（例: write_file）。
+  // localizeToolDisplayName() は client/components/messages/toolFormatting.ts にある。
   'toolName.exec': '執行程式碼',
   'toolName.edit': '編輯檔案',
   'toolName.write_file': '寫入檔案',
@@ -770,6 +806,7 @@ export const ZH_TW: Record<string, MessageValue> = {
   'toolName.omni_recall_media_memory': '召回媒體記憶',
   'toolName.display_image': '顯示圖片',
   // web-shell-only wire aliases (see TOOL_DISPLAY_NAMES in toolFormatting.ts)
+  // Web Shell だけで使われるワイヤー名の別名（toolFormatting.ts の TOOL_DISPLAY_NAMES を参照）
   'toolName.bash': '執行命令',
   'toolName.shell': 'Shell 命令',
   'toolName.read': '讀取檔案',
@@ -1841,6 +1878,7 @@ export const ZH_TW: Record<string, MessageValue> = {
   'workspace.loadFailedDescription':
     '無法連線工作區服務，請檢查守護程序後重試。',
   // 定時任務頁面
+  // 【補足】上の行は中国語で「定期実行タスク（scheduled tasks）ページ」の意味。以下はその画面用の文言。
   'scheduledTasks.title': '定時任務',
   'scheduledTasks.subtitle': '按計劃自動執行任務，也可隨時手動觸發。',
   'scheduledTasks.loading': '載入中…',
@@ -2161,6 +2199,9 @@ export const ZH_TW: Record<string, MessageValue> = {
   'turnOutputs.viewChanges': '檢視更改',
   // 與英文鍵同理：鍵名保留歷史 `review`，標籤改為“檔案更改”，
   // 程式碼審查結果檢視使用 `codeReview.*`，請勿“修正”此不一致。
+  // 【補足】上 2 行（中国語）の意味: 英語キー側と同じ事情で、キー名は歴史的経緯から `review` のままだが、
+  // ラベルは「ファイルの変更」に変えてある。コードレビュー結果の表示は `codeReview.*` キーを使う。
+  // この食い違いは意図的なので「修正」しないこと（キー名を変えると UI 側の参照が壊れる）。
   'turnOutputs.review': '檔案更改',
   'turnOutputs.reviewLatest': '檢視最近檔案修改',
   'codeReview.authoritativeVerdict': '權威裁決',
@@ -5666,6 +5707,7 @@ export const ZH_TW: Record<string, MessageValue> = {
   'collab.run.dismiss': '忽略',
   'collab.run.pendingRecord': '當前回覆結束後，這條回覆會出現在對話中。',
   // --- session agents (chat) ---
+  // --- セッション内エージェント（チャット画面）用の文言 ---
   'collab.session.working': (v) => `${v?.agent} 正在工作…`,
   'collab.session.thinking': (v) => `${v?.agent} 正在思考…`,
   'collab.session.awaitingApproval': (v) => `${v?.agent} 在等你批准`,
@@ -5673,6 +5715,7 @@ export const ZH_TW: Record<string, MessageValue> = {
   'collab.session.cancelled': (v) => `${v?.agent} 已停止`,
   'collab.session.stopAll': '停止全部 Agent',
   // --- squads ---
+  // --- スクワッド（複数エージェントをリーダー＋メンバーでまとめたチーム）用の文言 ---
   'collab.squad.new': '新建小隊',
   'collab.squad.empty': '還沒有小隊。',
   'collab.squad.name': '名字',
@@ -5700,8 +5743,10 @@ export const ZH_TW: Record<string, MessageValue> = {
   'collab.squad.leaderDeciding': '決定中',
   'collab.mention.squad': '小隊',
   // --- end squads ---
+  // --- スクワッド用ここまで ---
   'collab.mention.noSession': '沒能為這條訊息建立會話，請重試。',
   // --- end session agents (chat) ---
+  // --- セッション内エージェント（チャット画面）用ここまで ---
   'collab.runtime.addTitle': '新增 Runtime',
   'collab.runtime.addDescription':
     '讓另一臺電腦為這個工作區執行 Qwen Code Agent。',
@@ -5859,6 +5904,9 @@ export const ZH_TW: Record<string, MessageValue> = {
   'collab.runtime.removeConfirm': (v) =>
     `確定移除“${v?.name}”嗎？只繫結到它的 Agent 會切回這臺電腦，正在執行的任務會停止。`,
   // --- runtime join (agents page) ---
+  // --- Runtime への参加（エージェント画面）用の文言 ---
+  // 【補足】別マシンの Qwen Code に「Runtime（エージェントを実行する計算機）」として参加するための
+  // 加入リンクやトークン入力欄の文言。
   'collab.runtime.methodJoin': '加入協調方',
   'collab.runtime.joinDescription':
     '讓這臺電腦成為另一個 Qwen Code 的 Runtime：貼上對方在「Runtime › 新增 Runtime」裡給出的加入連結和令牌。',

@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: OpenTUI 版の音声入力インジケーター OpenTuiVoiceIndicator
+// （./OpenTuiVoiceIndicator.tsx）のテスト。録音中（recording）は音量メーターと「listening…」と
+// 途中の文字起こし（interimText）を、文字起こし中・整形中は「◆ transcribing…」等を表示する。
+// 「declaration parity」= Ink 版の表示と同じ見た目・改行・色の意図を宣言（React 要素ツリー）の段階で
+// 再現できているかを確かめる、という意味。実際の描画はせず、コンポーネント関数を直接呼んで
+// 返った React 要素ツリーを走査して検査する。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createElement,
@@ -14,12 +20,15 @@ import {
 import { RGBA, TextAttributes } from '@opentui/core';
 import { OpenTuiVoiceIndicator } from './OpenTuiVoiceIndicator.js';
 
+// 【補足】端末サイズを返すフックをモック化し、幅をテストごとに変えられるようにする。
 const viewport = vi.hoisted(() => ({ width: 80, height: 24 }));
 vi.mock('@opentui/react', () => ({ useTerminalDimensions: () => viewport }));
 beforeEach(() => {
   viewport.width = 80;
 });
 
+// 【補足】OpenTUI の JSX ランタイムを React.createElement で要素を作るだけの実装に置き換える。
+// これにより OpenTuiVoiceIndicator() の戻り値を、そのまま検査できる素の React 要素ツリーにする。
 const buildJsxRuntime = vi.hoisted(() => async () => {
   const React = await import('react');
   const jsx = (
@@ -38,12 +47,14 @@ vi.mock('@opentui/react/jsx-dev-runtime', buildJsxRuntime);
 
 type NativeElement = ReactElement<Record<string, unknown>>;
 
+// 【補足】要素ツリーを深さ優先で平らな配列にする（子要素を再帰的にたどる）。
 function elements(node: ReactNode): NativeElement[] {
   if (Array.isArray(node)) return node.flatMap(elements);
   if (!isValidElement<Record<string, unknown>>(node)) return [];
   return [node, ...elements(node.props['children'] as ReactNode)];
 }
 
+// 【補足】要素ツリー内の文字列を連結して、表示されるテキストを得る。
 function text(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (Array.isArray(node)) return node.map(text).join('');
@@ -52,12 +63,15 @@ function text(node: ReactNode): string {
     : '';
 }
 
+// 【補足】コンポーネントを関数として直接呼び、要素ツリーを得る（フック呼び出しはモック済み）。
+// Parameters<typeof F>[0] は「関数 F の第 1 引数の型」を取り出す型演算。
 function project(
   props: Parameters<typeof OpenTuiVoiceIndicator>[0],
 ): ReactNode {
   return OpenTuiVoiceIndicator(props) as unknown as ReactNode;
 }
 
+// 【補足】前景色 fg が RGB 近似値ではなく、端末パレットの番号指定（indexed、slot 番号）であることを確認する。
 function indexedColor(node: NativeElement | undefined, slot: number) {
   expect(node).toBeDefined();
   const color = node!.props['fg'];
@@ -67,10 +81,13 @@ function indexedColor(node: NativeElement | undefined, slot: number) {
 }
 
 describe('OpenTUI voice indicator declaration parity', () => {
+  // 【補足】待機中（idle）は何も描画しないことを検証。
   it('renders nothing when idle', () => {
     expect(project({ status: 'idle' })).toBeNull();
   });
 
+  // 【補足】音量レベル（audioLevel）から 16 マスのメーターを作る規則を検証。未指定・0・負・NaN・
+  // 無限大は空、上限を超えた値は満杯に丸める。'half' の値は内部の音量スケールで半分になる値【推測】。
   it.each([
     { name: 'absent', level: undefined, expected: '░░░░░░░░░░░░░░░░' },
     { name: 'zero', level: 0, expected: '░░░░░░░░░░░░░░░░' },
@@ -95,6 +112,7 @@ describe('OpenTUI voice indicator declaration parity', () => {
     expect(output).toContain('listening…');
   });
 
+  // 【補足】transcribing / refining は録音中とは別の表示（メーターや listening… なし）になることを検証。
   it.each([
     { status: 'transcribing', expected: '◆ transcribing…' },
     { status: 'refining', expected: '◆ refining…' },
@@ -107,6 +125,7 @@ describe('OpenTUI voice indicator declaration parity', () => {
     },
   );
 
+  // 【補足】幅 12 桁のときに Ink 版と同じ位置で改行されることを検証。
   it.each([
     { status: 'transcribing', expected: '◆ transcrib\ning…' },
     { status: 'refining', expected: '◆ refining…' },
@@ -118,6 +137,8 @@ describe('OpenTUI voice indicator declaration parity', () => {
     },
   );
 
+  // 【補足】途中の文字起こしに含まれる端末制御シーケンス（ESC）を、表示前にエスケープして
+  // 無害な文字列にすることを検証（文字を隠す等の端末操作を防ぐセキュリティ対策）。
   it('escapes interim terminal controls before projection', () => {
     const output = text(
       project({
@@ -129,6 +150,8 @@ describe('OpenTUI voice indicator declaration parity', () => {
     expect(output).not.toContain('\x1b');
   });
 
+  // 【補足】色を RGB 値の近似ではなく、Ink と同じ ANSI パレット番号（9=明るい赤、6=シアン等）で
+  // 指定していることを検証。ユーザーの端末テーマに合わせた色になるようにするため。
   it('keeps Ink ANSI palette intent rather than only approximating its RGB values', () => {
     const nodes = elements(
       project({ status: 'recording', interimText: 'OWNED_PARTIAL' }),
@@ -157,6 +180,8 @@ describe('OpenTUI voice indicator declaration parity', () => {
     }
   });
 
+  // 【補足】途中の文字起こしは前景色を指定せず、DIM（薄く表示）属性だけを付けることを検証（Ink と同じ）。
+  // attributes はビットフラグなので & で DIM ビットを取り出して比較する。
   it('dims the interim text without forcing a foreground color, like Ink', () => {
     const row = elements(
       project({ status: 'recording', interimText: 'OWNED_PARTIAL' }),
@@ -168,6 +193,8 @@ describe('OpenTUI voice indicator declaration parity', () => {
     );
   });
 
+  // 【補足】スクリーンリーダーモードでは、メーターを出さず、読み上げ用の id を持つ
+  // 1 行（状態＋途中テキスト）だけを出すことを検証。
   it.each([
     { status: 'recording', expected: 'listening…' },
     { status: 'transcribing', expected: 'transcribing…' },
@@ -192,6 +219,8 @@ describe('OpenTUI voice indicator declaration parity', () => {
     },
   );
 
+  // 【補足】狭い親（幅 12）の下では、途中テキストを折り返さず（wrapMode:'none'）末尾を「…」で省略した
+  // 1 行として宣言することを検証。
   it('declares an ellipsized single-line interim row under the same narrow parent', () => {
     viewport.width = 12;
     const long = 'ABCDEFGHIJKLMNOPQRST';
@@ -207,6 +236,7 @@ describe('OpenTUI voice indicator declaration parity', () => {
     expect(row).toBeDefined();
     expect(row!.props['wrapMode']).toBe('none');
     // Actual native paint is verified separately; this asserts the row's text.
+    // 日本語: 実際のネイティブ描画は別途検証している。ここでは行のテキストだけを確認する。
     expect(text(row)).toBe('ABCDEFGHIJ…');
   });
 });

@@ -11,6 +11,14 @@ import {
   isAskUserPermission,
 } from './askUserPermission';
 
+// 【補足】このファイルの役割: utils/askUserPermission.ts の単体テスト。
+// エージェントがユーザーに質問する ask-user 系ツールは、daemon からは「権限要求（PermissionRequest）」
+// として届き、rawInput.questions に質問の配列が入っている。
+// - isAskUserPermission(): その権限要求が「質問」なのか、通常のツール実行許可なのかを判定する。
+// - formatAskUserQuestions(): 質問と選択肢を `[1] 質問\n- 選択肢: 説明` 形式のテキストに整形する。
+// 入力は LLM が生成したツール引数で形が保証されないため、壊れた要素を読み飛ばす防御的な実装を検証する。
+
+// 【補足】テスト用に PermissionRequest の一部だけを指定して作るヘルパー（型アサーションで残りを省略）。
 const req = (r: Partial<PermissionRequest>): PermissionRequest =>
   r as PermissionRequest;
 
@@ -34,6 +42,8 @@ describe('isAskUserPermission', () => {
 
   it('defers to the tool name when one is present', () => {
     // A normal tool that happens to carry a questions array is NOT ask-user.
+    // （訳）たまたま questions 配列を引数に持つだけの通常ツール（例: write_file）は ask-user ではない。
+    // 【補足】誤判定すると、ファイル書き込みの許可ダイアログが質問 UI として表示されてしまう。
     expect(
       isAskUserPermission(
         req({ toolName: 'write_file', rawInput: { questions: [{}] } }),
@@ -74,6 +84,8 @@ describe('formatAskUserQuestions', () => {
     ).toBe('[1] Why?');
   });
 
+  // 【補足】multiSelect（複数選択可）は真偽値 true のときだけ ` [multiSelect]` を付ける。
+  // 'yes' のような文字列は型が違うので付けない（緩い型の値を真とみなさない）。
   it('marks multi-select questions and only when the flag is true', () => {
     expect(
       formatAskUserQuestions({
@@ -89,6 +101,8 @@ describe('formatAskUserQuestions', () => {
     );
   });
 
+  // 【補足】null・文字列・空白だけの質問・質問文のない要素は捨て、残った質問に 1 から番号を振り直す。
+  // 選択肢も同様に、null やラベル空のものを捨て、文字列でない description は表示しない。
   it('skips malformed entries and renumbers the survivors', () => {
     expect(
       formatAskUserQuestions({
@@ -113,6 +127,8 @@ describe('formatAskUserQuestions', () => {
     expect(formatAskUserQuestions({ questions: [] })).toBe('');
     // A non-array object must not reach the iterator: dropping the
     // Array.isArray guard throws "questions is not iterable" here.
+    // （訳）配列でないオブジェクトを反復処理に渡してはならない。Array.isArray による確認を外すと、
+    // ここで "questions is not iterable" という例外が発生する。
     expect(formatAskUserQuestions({ questions: { a: 1 } })).toBe('');
   });
 });

@@ -28,8 +28,20 @@ import { liveText, type LiveMessageKey } from '../i18n/messages.js';
 import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
 import { indexText } from './tokenize.js';
 
+// 【補足】このファイルの役割: 記憶「ライブラリ」の保存場所を管理する MemoryStore。
+// ディスク上の構成: <memory.dir>/<ライブラリID>/meta.json（名前・作成日時など）と dialogue.db（SQLite）。
+// ライブラリはユーザーが UI で切り替えられる「記憶の保存先」の単位（例: 仕事用・個人用）。
+// - DB 接続はライブラリごとにキャッシュし、初回オープン時にスキーマ（schema.ts）を適用する。
+// - セッション単位の論理削除/復元（deactivateSession/reactivateSession）、埋め込みベクトルの保存・読み出しも担う。
+// 利用者: memory/service.ts（MemoryService が 1 つ生成）、memory/session.ts、memory/contents.ts。
+// node:sqlite の DatabaseSync は同期 API（Java の JDBC のようにブロッキング）で、Node.js 22 以降の組み込みモジュール。
+// セキュリティ: ディレクトリは 0o700、ファイルは 0o600（所有者のみ読み書き）にし、シンボリックリンク経由の
+// 読み書きを lstat で拒否する（記憶は個人情報を含むため）。
+
+// 【補足】ベクトルの種類。'dialogue' は会話セグメント、'env' は視覚観察メモ。
 export type MemoryKind = 'dialogue' | 'env';
 
+// 【補足】meta.json の内容。version はファイル形式の版（現在 1 固定）。
 export interface MemoryLibrary {
   version: number;
   id: string;
@@ -38,6 +50,7 @@ export interface MemoryLibrary {
   updated_at: string;
 }
 
+// 【補足】一覧表示用。統計値は DB 接続が既に開いているライブラリだけに付く（一覧のために全 DB を開かないため）。
 export interface MemoryLibrarySummary extends MemoryLibrary {
   n_segments?: number;
   n_sessions?: number;
@@ -49,6 +62,9 @@ export interface StoredVector {
   vector: Float32Array;
 }
 
+// 【補足】例外クラス階層。messageKey は i18n のメッセージキーで、UI ではユーザーの言語に翻訳して表示できる
+// （Error.message 自体は英語）。NotFound は「存在しない」、Validation は「形式が不正」を表し、呼び出し側が
+// instanceof で区別する（exists() など）。
 export class MemoryStoreError extends Error {
   constructor(readonly messageKey: LiveMessageKey) {
     super(liveText('en', messageKey));
@@ -57,6 +73,8 @@ export class MemoryStoreError extends Error {
 export class MemoryLibraryNotFound extends MemoryStoreError {}
 export class MemoryValidationError extends MemoryStoreError {}
 
+// 【補足】ライブラリ ID の検証。英数字で始まり、英数字・_・- のみ、最大 64 文字。
+// ID はそのままディレクトリ名になるので、'../' などによるパストラバーサル（ディレクトリ外への書き込み）を防ぐ役割もある。
 export function validateLibraryId(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -67,6 +85,7 @@ export function validateLibraryId(value: unknown): string {
   return value;
 }
 
+// 【補足】ライブラリ表示名の検証。前後の空白を除き、1〜80 文字、制御文字など（Unicode の \p{C} カテゴリ）を含まないこと。
 export function normalizeLibraryName(value: unknown): string {
   if (typeof value !== 'string')
     throw new MemoryValidationError('memoryUI.nameText');
@@ -81,11 +100,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】lstat（リンクを辿らない stat）で通常ファイルであることを確認する。シンボリックリンクを差し込んで
+// 別の場所のファイルを読み書きさせる攻撃を防ぐ。
 function requireRegularFile(path: string): void {
   if (!lstatSync(path).isFile())
     throw new MemoryValidationError('memoryUI.file');
 }
 
+// 【補足】connections: ライブラリ ID → 開いている DB 接続のキャッシュ。closed 後はすべての操作が例外になる。
 export class MemoryStore {
   readonly directory: string;
   readonly defaultId: string;
@@ -100,6 +122,8 @@ export class MemoryStore {
   }) {
     this.defaultId = validateLibraryId(options.defaultId);
     this.log = options.log ?? (() => {});
+    // 【補足】'~/' で始まるパスはホームディレクトリに展開し（Node.js は ~ を自動展開しない）、
+    // 既に存在すればシンボリックリンクを解決した実パスを使う。
     const directory = options.directory.startsWith('~/')
       ? join(homedir(), options.directory.slice(2))
       : resolve(options.directory);
@@ -125,6 +149,7 @@ export class MemoryStore {
     return directory;
   }
 
+  // 【補足】ライブラリが存在し meta.json が正しいか。存在しない・不正なら false、それ以外の I/O エラーは例外。
   exists(id: string): boolean {
     try {
       this.getLibrary(id);
@@ -143,6 +168,7 @@ export class MemoryStore {
     return this.ensureLibrary(this.defaultId);
   }
 
+  // 【補足】ライブラリが無ければ作る（default なら名前 'Default Memory'）。service.ts の ensureSelected() から。
   ensureLibrary(id: string): MemoryLibrary {
     this.assertOpen();
     try {
@@ -156,6 +182,7 @@ export class MemoryStore {
     }
   }
 
+  // 【補足】meta.json を読み、形式（version=1、id がディレクトリ名と一致、日時が文字列、名前が妥当）を検証して返す。
   getLibrary(id: string): MemoryLibrary {
     this.assertOpen();
     const path = join(this.assertLibraryDirectory(id), 'meta.json');
@@ -186,6 +213,8 @@ export class MemoryStore {
     };
   }
 
+  // 【補足】新しいライブラリを作る。id 省略時は 'lib_' + UUID 先頭 8 桁。ディレクトリ作成 → meta.json 書き込み →
+  // DB 作成（スキーマ適用）の順。既に同じディレクトリがあれば例外。
   createLibrary(name: unknown = 'New Memory', id?: string): MemoryLibrary {
     this.assertOpen();
     const selectedId = validateLibraryId(
@@ -224,6 +253,8 @@ export class MemoryStore {
     this.writeMeta(library);
   }
 
+  // 【補足】meta.json のアトミック書き込み。ランダム名の一時ファイルを 'wx'（既存なら失敗＝排他作成）・0o600 で開き、
+  // 書いて fsync（ディスクへ確実に書き出し）してから rename で置き換える。失敗時は finally で一時ファイルを片付ける。
   private writeMeta(library: MemoryLibrary): void {
     const directory = this.assertLibraryDirectory(library.id);
     const temporary = join(directory, `.meta.${randomUUID()}.tmp`);
@@ -244,6 +275,8 @@ export class MemoryStore {
     }
   }
 
+  // 【補足】ライブラリ一覧（更新日時の新しい順）。ID として妥当なディレクトリだけを見て、読めないものはログに残して飛ばす。
+  // 統計（セグメント数・セッション数）は既に開いている DB 接続がある場合だけ付ける（?. で接続が無ければ undefined）。
   listLibraries(): MemoryLibrarySummary[] {
     this.assertOpen();
     const libraries: MemoryLibrarySummary[] = [];
@@ -285,6 +318,13 @@ export class MemoryStore {
     );
   }
 
+  // 【補足】ライブラリの DB 接続を返す（キャッシュがあればそれを、無ければ開いてキャッシュ）。初回オープン時の手順:
+  // 1. meta.json が正しいことを確認し、dialogue.db が通常ファイル（リンクでない）であることを確認
+  // 2. PRAGMA 設定: WAL モード（読み書きの同時実行に強い）、synchronous=NORMAL（WAL と組み合わせた一般的な速度/安全性の折衷）、
+  //    busy_timeout=3000（ロック中は 3 秒まで待つ）、外部キー有効、一時データはメモリに
+  // 3. schema_meta のバージョンを確認。未知の新しいバージョン（ダウングレード）なら例外
+  // 4. 古ければ SCHEMA_SQL を 1 トランザクションで適用してバージョンを更新
+  // 途中で失敗したら接続を閉じて例外を投げる（半端な接続をキャッシュしない）。
   database(id: string): DatabaseSync {
     this.assertOpen();
     validateLibraryId(id);
@@ -339,6 +379,9 @@ export class MemoryStore {
     }
   }
 
+  // 【補足】ライブラリに記録されたセッション一覧（最終確認時刻の新しい順）。
+  // 【推測】このメソッドと下の deactivate*/reactivateSession は、現時点ではテストからのみ呼ばれており、
+  // 記憶管理 UI（セッション単位の削除・復元）向けに用意されたもの。
   listLibrarySessions(id: string): Array<Record<string, unknown>> {
     return this.database(id)
       .prepare(
@@ -347,6 +390,13 @@ export class MemoryStore {
       .all();
   }
 
+  // 【補足】セッションを論理削除し、その会話・観察を検索に出なくする（データ行自体は消さないので復元可能）。
+  // 1 トランザクションで:
+  // 1. そのセッションのセグメントを全文検索インデックス dialogue_fts から削除
+  // 2. そのセッション由来の観察を env_fts から削除し、stm_env を active=0（expired_at = 今日の UTC 日付）にする
+  // 3. library_sessions を active=0 にし、日時と理由を記録
+  // ベクトル（embeddings）は消さないが、検索時に library_sessions.active を JOIN で見て除外される。
+  // 既に無効・存在しないなら false。
   deactivateSession(
     id: string,
     sessionId: string,
@@ -387,12 +437,19 @@ export class MemoryStore {
     }
   }
 
+  // 【補足】全ライブラリでそのセッションを論理削除し、実際に無効化したライブラリ ID の一覧を返す。
+  // 注意: listLibraries() を通すので、ここで各ライブラリの DB を開くことになる。
   deactivateSessionEverywhere(sessionId: string): string[] {
     return this.listLibraries()
       .filter((library) => this.deactivateSession(library.id, sessionId))
       .map((library) => library.id);
   }
 
+  // 【補足】論理削除したセッションを復元する（deactivateSession の逆）。
+  // 1. セグメントの全文検索インデックスを本文（body）から作り直す
+  // 2. 観察は「セッション削除と同じ日に無効化されたもの」だけを復元する（下の英語コメント参照）
+  // 3. library_sessions を active=1 に戻す
+  // 注: 元の書き込み（session.ts）は発話本文のみを索引するが、ここでは時刻やラベル込みの body を索引している。
   reactivateSession(id: string, sessionId: string): boolean {
     const database = this.database(id);
     const session = database
@@ -414,6 +471,10 @@ export class MemoryStore {
       }
       // Restore observations only when their retirement coincides with this
       // session's deactivation, not independently expired observations.
+      // 観察を復元するのは、その無効化がこのセッションの論理削除と同時に起きた場合だけ。
+      // それとは無関係に期限切れになった観察は復元しない。
+      // 【補足】「同時」の判定は日付単位（deactivated_at の先頭 10 文字 = expired_at）なので、
+      // 同じ日に別理由で無効化された観察も復元されうる近似判定。
       const stamp = database
         .prepare(
           'SELECT substr(deactivated_at,1,10) AS day FROM library_sessions WHERE session_id=?',
@@ -446,6 +507,12 @@ export class MemoryStore {
     }
   }
 
+  // 【補足】埋め込みベクトルを embeddings テーブルに保存（同じ kind + ref_id があれば上書き）。保存したら true。
+  // 1. 参照先（セグメント or 観察）が存在し、論理削除されたセッションのものでないか確認
+  //    （LEFT JOIN + COALESCE(l.active,1): セッション行が無い古いデータは有効扱い）
+  // 2. 次元数が 1〜65536、全要素が有限、ノルムが正であることを確認
+  // 3. L2 正規化して float32 リトルエンディアンのバイト列（BLOB）にする（1 要素 4 バイト）
+  // 裏処理で遅れて届いたベクトルが、その間に削除されたセッションへ書き込まれるのを 1. で防いでいる。
   writeVector(
     id: string,
     kind: MemoryKind,
@@ -486,6 +553,10 @@ export class MemoryStore {
     return true;
   }
 
+  // 【補足】指定の種類・モデルのベクトルを全件読み出す（検索のたびに session.ts の performRetrieve() から呼ばれる）。
+  // モデル名で絞るのは、別モデルのベクトルとは類似度を比較できないため。
+  // BLOB の長さ不一致や非有限値を含む壊れた行は黙って飛ばす。
+  // Buffer.from(buffer, offset, length) はコピーせず同じメモリを参照する Buffer ビューを作る。
   vectorRows(id: string, kind: MemoryKind, model: string): StoredVector[] {
     const rows = this.database(id)
       .prepare(
@@ -520,6 +591,8 @@ export class MemoryStore {
     return vectors;
   }
 
+  // 【補足】指定モデルのベクトルがまだ無い（かつ有効なセッションの）会話セグメントを ID 順に最大 limit 件（1〜4096 に丸める）返す。
+  // service.ts の attach() が埋め込み裏処理キューに投入するのに使う。
   missingVectorSegments(
     id: string,
     model: string,
@@ -533,6 +606,7 @@ export class MemoryStore {
       .map((row) => ({ id: Number(row['id']), body: String(row['body']) }));
   }
 
+  // 【補足】最後に実行された記憶統合（updater.ts が updater_log に書く監査行）を返す。contents.ts が使う。
   lastConsolidation(id: string): Record<string, unknown> | null {
     const row = this.database(id)
       .prepare(
@@ -545,6 +619,7 @@ export class MemoryStore {
       report = JSON.parse(String(row['report_json'] ?? 'null'));
     } catch {
       /* A damaged audit row does not block reading the library. */
+      /* （訳）監査行が壊れていても、ライブラリの読み取りは妨げない（report は null のまま）。 */
     }
     return {
       session_id: row['session_id'],
@@ -556,6 +631,8 @@ export class MemoryStore {
     };
   }
 
+  // 【補足】全 DB 接続を閉じる。1 つ失敗しても残りは閉じ続け、失敗分は AggregateError（複数例外の束）でまとめて投げる。
+  // 閉じられた接続だけ Map から消すので、再度 close() すれば失敗分を再試行できる。
   close(): void {
     this.closed = true;
     const errors: unknown[] = [];

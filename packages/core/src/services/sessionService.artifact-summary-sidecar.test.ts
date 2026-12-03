@@ -27,8 +27,26 @@ import {
   writeSessionArtifactSummarySidecar,
 } from './session-artifact-summary-sidecar.js';
 
+// 【補足】このファイルの役割: SessionService（sessionService.ts）が、アーティファクト件数のサイドカー
+// `<sessionId>.artifacts.json`（session-artifact-summary-sidecar.ts）を正しく保守するかの結合テスト。
+// アーティファクト（artifact）とは、セッション中に作られたリンクやファイルなどの成果物で、その作成・削除は
+// トランスクリプト（`<sessionId>.jsonl`）内の `session_artifact_event` レコード（＝ジャーナル）に記録される。
+// サイドカーは「復元可能なアーティファクト数」の派生キャッシュで、セッション一覧
+// （packages/cli/src/serve/server/session-list.ts）がジャーナル全体を読まずに件数を表示するために使う。
+// 正本はあくまでジャーナルなので、テストの中心は次の 2 点:
+// 1. 初期化（seed）: 旧セッションやフォークを初めて開いたときに、ジャーナルから件数を書き込む。
+//    経路（funnel）は 2 つある — CLI の loadSession() と、daemon / ACP の readRestoreProjection()。
+// 2. 拒否: 読み取りが不完全・履歴チェーンに欠落（gap）・ジャーナル破損など「信頼できない読み取り」からは、
+//    正しい既存の件数を上書きしない（過少件数を公開しない）。
+// 他に、アーカイブ/アーカイブ解除/削除での移動・削除、競合解決時の扱い、ライブラリからのアーティファクト
+// 削除（removeSessionArtifact(s)ForLibrary）後の再集計、トランスクリプトのサイズ上限も検証する。
+// テストはすべて一時ディレクトリ上の実ファイルを使う。
+
 const SESSION_ID = '550e8400-e29b-41d4-a716-446655440000';
 
+// 【補足】URL リンク型のアーティファクト 1 件を作るファクトリ。id は stableSessionArtifactId() で
+// セッション ID と URL から決定的に生成されるので、同じ URL なら毎回同じ id になる。
+// storage: 'external_url' / retention: 'restorable' は「復元可能」として件数に数えられる形。
 function persistedArtifact(url: string): PersistedSessionArtifact {
   return {
     id: stableSessionArtifactId(SESSION_ID, `url:${url}`),
@@ -52,6 +70,8 @@ describe('SessionService - artifact summary sidecar', () => {
   let sidecarPath: string;
   let archivedSidecarPath: string;
 
+  // 【補足】会話の起点となるユーザーメッセージのレコード（uuid: 'user-1'）。cwd に root を入れるのは、
+  // SessionService が「このプロジェクトのセッションか」を cwd で判定するため。
   const userRecord = (): ChatRecord => ({
     uuid: 'user-1',
     parentUuid: null,
@@ -63,6 +83,9 @@ describe('SessionService - artifact summary sidecar', () => {
     message: { role: 'user', parts: [{ text: 'seed prompt' }] },
   });
 
+  // 【補足】ジャーナルの 1 イベント（system レコード、subtype 'session_artifact_event'）を作る。
+  // 渡したアーティファクトすべてを action: 'created' として記録する。parentUuid 'user-1' で
+  // 会話チェーン（親子関係）に繋がり、sequence はイベントの通し番号。
   const artifactEventRecord = (
     artifacts: PersistedSessionArtifact[],
     sequence = 1,
@@ -96,6 +119,8 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   };
 
+  // 【補足】テストごとに新しい一時ディレクトリで SessionService を作り、トランスクリプト・
+  // アクティブ側サイドカー・アーカイブ側（`archive/` 配下）サイドカーのパスを求めておく。
   beforeEach(() => {
     root = mkdtempSync(path.join(tmpdir(), 'qwen-artifact-summary-'));
     service = new SessionService(root, {
@@ -117,6 +142,8 @@ describe('SessionService - artifact summary sidecar', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  // 【補足】基本ケース: サイドカー導入前の旧セッション（ジャーナルはあるがサイドカーが無い）を
+  // loadSession() で開くと、ジャーナルから数えた件数（2）でサイドカーが作られる。
   it('seeds the sidecar from the journal on load (legacy session)', async () => {
     writeTranscript([
       userRecord(),
@@ -135,6 +162,7 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】アーティファクトの無いセッションに件数 0 のサイドカーを新規作成しない（無駄なファイルを増やさない）。
   it('does not seed a sidecar for a session without artifacts', async () => {
     writeTranscript([userRecord()]);
 
@@ -250,6 +278,7 @@ describe('SessionService - artifact summary sidecar', () => {
     expect(readSessionArtifactSummarySidecar(sidecarPath)).toBeUndefined();
   });
 
+  // 【補足】サイドカーの件数（99）がジャーナル（2 件）と食い違っていれば、読み込み時に正しい値へ直す。
   it('refreshes a stale sidecar count on load', async () => {
     writeTranscript([
       userRecord(),
@@ -267,6 +296,8 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】アーカイブ時はサイドカーもトランスクリプトと一緒に `archive/` へ移動し、解除時に戻る。
+  // ここでは件数を再計算せず、ファイルをそのまま移動する（値 4 が保たれる）ことを確認する。
   it('moves the sidecar through archive and unarchive', async () => {
     writeTranscript([userRecord()]);
     writeSessionArtifactSummarySidecar(sidecarPath, 4);
@@ -288,6 +319,7 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】セッション削除時は、アクティブ側・アーカイブ側どちらのサイドカーも消す。
   it('drops the sidecar together with the session in both states', async () => {
     writeTranscript([userRecord()]);
     writeSessionArtifactSummarySidecar(sidecarPath, 2);
@@ -302,6 +334,9 @@ describe('SessionService - artifact summary sidecar', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】以下 4 つは「競合解決」（同じ ID のトランスクリプトがアクティブ側とアーカイブ側の両方にある状態で
+  // resolveConflicts: true を指定）のテスト。片方を保持（kept）し、もう片方を破棄（dropped）する。
+  // 件数はトランスクリプトごとの値なので、破棄側の件数を保持側へ移すと誤った件数になる。
   it('discards the dropped side count on a conflict archive', async () => {
     // The kept (archived) transcript has a different artifact set; the
     // dropped (active) count must not transfer onto it.
@@ -389,6 +424,8 @@ describe('SessionService - artifact summary sidecar', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】上のテストのアーカイブ解除版: 保持するアクティブ側にサイドカーが無い場合も、破棄する
+  // アーカイブ側の件数を移さず、両方とも無い状態になる（次回読み込み時の初期化で作り直される）。
   it('does not transfer the dropped count onto a kept side with no sidecar (unarchive)', async () => {
     writeTranscript([userRecord()]);
     mkdirSync(path.dirname(archivedSidecarPath), { recursive: true });
@@ -425,6 +462,9 @@ describe('SessionService - artifact summary sidecar', () => {
     writeTranscript([userRecord(), artifactEventRecord([a, b, c])]);
     writeSessionArtifactSummarySidecar(sidecarPath, 3);
 
+    // 【補足】removeSessionArtifactForLibrary() は、セッションを開いていない（cold）状態でライブラリ画面から
+    // アーティファクトを削除する API【推測】。第 3 引数のフックは、ストレージ未変更の確認と
+    // 変更可否の確認で、ここでは何もしない（常に許可）スタブを渡している。
     const removed = await service.removeSessionArtifactForLibrary(
       SESSION_ID,
       a.id,
@@ -440,6 +480,7 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】複数件の一括削除（removeSessionArtifactsForLibrary）でも、削除後の件数（3 - 2 = 1）が反映される。
   it('subtracts the whole removed batch on a cold library removal', async () => {
     const a = persistedArtifact('https://example.com/lib-a');
     const b = persistedArtifact('https://example.com/lib-b');
@@ -512,6 +553,11 @@ describe('SessionService - artifact summary sidecar', () => {
     // selectActiveSideArtifactRecordUuids で確認できます。解析が完了していても、
     // 読み取り内容が確定しているとは限りません。gaps.length だけで初期化を見送るので、
     // 正しい補助ファイルには手を加えてはいけません。
+    // 【補足】レコードの並びと親子関係:
+    //   user-1 ← artifact-event-1（a, b）   … 親 'missing-parent' の user-2 によりアクティブ分岐から外れる
+    //   'missing-parent'（存在しない）← user-2 ← artifact-event-orphan（c）
+    // アクティブ分岐は末尾（leaf）から親を辿って作るので、存在しない親で途切れる＝履歴の欠落（gap）。
+    // そのまま数えると 1 件になるが、正しい既存値 3 を上書きしてはいけない。
     const a = persistedArtifact('https://example.com/gap-a');
     const b = persistedArtifact('https://example.com/gap-b');
     const c = persistedArtifact('https://example.com/gap-c');
@@ -593,6 +639,8 @@ describe('SessionService - artifact summary sidecar', () => {
     // id や title がない場合の許容される警告は、残ったイベントの並びの信頼性を損ないません。
     // 初期化は古い件数に代えて、再構築した件数を公開します。
     const a = persistedArtifact('https://example.com/tolerated-a');
+    // 【補足】title を消したアーティファクトは再構築時に個別にスキップされる（警告付き）ので、
+    // 数えられるのは a の 1 件だけ。スプレッドでコピーしてから delete するのは、元オブジェクトを壊さないため。
     const titleless = { ...persistedArtifact('https://example.com/no-title') };
     delete (titleless as { title?: string }).title;
     writeTranscript([userRecord(), artifactEventRecord([a, titleless])]);
@@ -605,6 +653,8 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】ライブラリ削除後の件数は「単純な引き算」ではなく「残ったもののうち復元可能なものを数え直す」
+  // ことを確認する。旧形式の公開済み html（file: URL、storage: 'published'）は復元対象外なので数えない。
   it('counts restorable survivors on a cold library removal with legacy artifacts', async () => {
     const link = persistedArtifact('https://example.com/removal-link');
     const legacyUrl = 'file:///tmp/legacy-removal/index.html';
@@ -725,6 +775,8 @@ describe('SessionService - artifact summary sidecar', () => {
     expect(readSessionArtifactSummarySidecar(sidecarPath)).toBeUndefined();
   });
 
+  // 【補足】ユーザーメッセージが無くても、custom_title のようなメタデータレコードがあれば
+  // loadSession() がセッションを再構築できるので、件数の初期化対象になる（上のテストとの対比）。
   it('seeds a side-records-only session that also carries a custom title', async () => {
     const a = persistedArtifact('https://example.com/side-title-a');
     const title: ChatRecord = {
@@ -762,6 +814,10 @@ describe('SessionService - artifact summary sidecar', () => {
     // 会話のレコードが一件も見つからなかったことを示します。
     // 後続にも artifactSnapshot は渡らないため、初期化は件数を書かず、
     // 補助的な読み取り自体も行いません（レビュー第 5 ラウンド R5-1）。
+    // 【補足】readAllRecords は SessionService の private メソッドなので、`as unknown as {...}` で
+    // 型を付け替えてから vi.spyOn で監視する（TypeScript の private はコンパイル時だけの制約で、
+    // 実行時には普通のプロパティとしてアクセスできる。Java のリフレクションに近い使い方）。
+    // 「呼ばれていない」ことで、余計なトランスクリプト全件読み込みが走らないことを確認する。
     const readSpy = vi.spyOn(
       service as unknown as {
         readAllRecords: (
@@ -814,6 +870,9 @@ describe('SessionService - artifact summary sidecar', () => {
       { ...artifactEventRecord([a, b]), parentUuid: 'source-1' },
     ]);
 
+    // 【補足】readRestoreProjection() は daemon / ACP がセッションを復元するときの読み取り経路
+    // （projection funnel）。replay: { kind: 'none' } は会話の再生データを要求しない指定【推測】。
+    // apiHistory（LLM に渡す会話履歴）が空＝会話の無い「メタデータ＋アーティファクトだけ」の形であることも確認している。
     const projection = await service.readRestoreProjection(SESSION_ID, {
       replay: { kind: 'none' },
     });
@@ -831,6 +890,8 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】上と同じ session_source 付きの形を、もう一方の経路 loadSession()（CLI 側）で開いても初期化されること。
+  // 2 つの経路のどちらで初めて開いても件数が付くことを、ペアのテストで保証している。
   it('seeds a session_source-bearing side-records transcript through loadSession too', async () => {
     const a = persistedArtifact('https://example.com/source-load');
     const sourceRecord: ChatRecord = {
@@ -920,6 +981,7 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】session_model 付きの形を loadSession() 経路で開いた場合のペアテスト。
   it('seeds a session_model-bearing side-records transcript through loadSession too', async () => {
     const a = persistedArtifact('https://example.com/model-load-a');
     const b = persistedArtifact('https://example.com/model-load-b');
@@ -969,6 +1031,8 @@ describe('SessionService - artifact summary sidecar', () => {
   // サービスがエクスポートしていない MAX_TRANSCRIPT_READ_BYTES と同じ値です。
   const MAX_TRANSCRIPT_READ_BYTES = 64 * 1024 * 1024;
 
+  // 【補足】custom_title レコードを作るヘルパー。下の writeTranscriptOfSize() で、タイトル文字列の長さを
+  // 調整してトランスクリプトを狙ったバイト数にするための「詰め物（padding）」として使う。
   const titleRecord = (title: string): ChatRecord => ({
     uuid: 'title-1',
     parentUuid: null,
@@ -983,6 +1047,10 @@ describe('SessionService - artifact summary sidecar', () => {
     } as unknown as ChatRecord['systemPayload'],
   });
 
+  // 【補足】トランスクリプトのファイルサイズをちょうど targetBytes バイトにして書き出す。
+  // 手順: 1) 空タイトルで全レコードを JSON 化したサイズを測る → 2) 目標との差（末尾改行 1 バイト分を引く）を
+  // pad とする → 3) 'x' を pad 個並べたタイトルで書き直す。'x' は 1 文字 1 バイトなので正確に合わせられる。
+  // サイズ上限ちょうど / 1 バイト超過の境界テストに使う。
   const writeTranscriptOfSize = (targetBytes: number, rest: ChatRecord[]) => {
     const base = [titleRecord(''), ...rest]
       .map((r) => JSON.stringify(r))
@@ -1040,6 +1108,8 @@ describe('SessionService - artifact summary sidecar', () => {
       { ...artifactEventRecord([a, b]), parentUuid: 'source-1' },
     ]);
 
+    // 【補足】同じトランスクリプトを 1) loadSession() → 2) readRestoreProjection() の順に開き、
+    // 両経路の配信集合と、サイドカーの件数が変わらない（揺れない）ことを確かめる。
     const loaded = await service.loadSession(SESSION_ID);
     expect(loaded?.artifactSnapshot?.artifacts.length).toBe(2);
     const afterLoad =
@@ -1093,6 +1163,8 @@ describe('SessionService - artifact summary sidecar', () => {
     };
     writeTranscript([sourceRecord]);
 
+    // 【補足】前半: サイドカーが無い状態で開いても 0 件のファイルは作らない。
+    // 後半: 古い件数 2 のサイドカーを置いてから開くと 0 に修正される（projection 経路版の補正テスト）。
     await service.readRestoreProjection(SESSION_ID, {
       replay: { kind: 'none' },
     });
@@ -1145,6 +1217,8 @@ describe('SessionService - artifact summary sidecar', () => {
         changes: [],
       },
     } as unknown as ChatRecord;
+    // 【補足】ケース 1: このコードが知らない新しい版（v: 3）のイベントは「拒否」扱い。配信は空になるが、
+    // 正しい既存値 2 を 0 に書き換えてはいけない。後半のケース 2 は changes 配列の無い「破損」イベント。
     writeTranscript([sourceRecord, refusedV3]);
     writeSessionArtifactSummarySidecar(sidecarPath, 2);
 
@@ -1220,6 +1294,8 @@ describe('SessionService - artifact summary sidecar', () => {
         authType: 'openai',
       } as unknown as ChatRecord['systemPayload'],
     };
+    // 【補足】配信（artifactSnapshot）には a, b, locator の 3 件すべてが入るが、サイドカーに書く件数は
+    // 復元可能な a, b の 2 件。「配信される数」と「一覧に出す数」の違いを確かめている。
     writeTranscript([
       sourceRecord,
       modelRecord,
@@ -1344,6 +1420,9 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】ここから 4 つはトランスクリプトのサイズ上限（64 MiB）の境界テスト。会話の無いトランスクリプトの
+  // 件数初期化は「補助的な読み取り」なので、巨大ファイルでは行わない（一覧のために重い読み込みをしない）。
+  // 上限を 1 バイト超えたら初期化しない / ちょうど上限なら初期化する、という境界値（off-by-one）を確認する。
   it('skips the load seed above the transcript size cap for a conversation-less transcript', async () => {
     const a = persistedArtifact('https://example.com/cap-load-over');
     writeTranscriptOfSize(MAX_TRANSCRIPT_READ_BYTES + 1, [
@@ -1464,6 +1543,9 @@ describe('SessionService - artifact summary sidecar', () => {
         sourceType: 'web_shell',
       } as unknown as ChatRecord['systemPayload'],
     };
+    // 【補足】ファイル内の並び: 破棄されたユーザー発言 → 破棄されたアシスタント応答 → session_source（親なし）
+    // → アーティファクトイベント（親 source-1）。アクティブ分岐は末尾から辿るので source-1 系だけになる。
+    // 期待: 配信には a, b が入り、サイドカーは書き換えず既存値 5 のまま。
     writeTranscript([
       abandonedUser,
       abandonedAssistant,
@@ -1502,6 +1584,9 @@ describe('SessionService - artifact summary sidecar', () => {
     // 補助処理のサイズ確認、つまり会話記録の最初の stat だけを失敗させます。
     // 後で読み込み側が mtime を取得する stat は成功する必要があります。
     // このため、スタブは最初の呼び出しの後は実際の処理へ委ねます。
+    // 【補足】vi.spyOn(...).mockImplementation で fs.promises.stat を差し替え、対象パスへの 1 回目の呼び出しだけ
+    // ENOENT（ファイル無し）エラーを投げる。Object.assign で Error に code プロパティを足し、Node.js の
+    // 本物のファイルシステムエラーと同じ形にしている。最後に mockRestore() で元に戻す。
     let transcriptStatCalls = 0;
     const statSpy = vi
       .spyOn(fs.promises, 'stat')
@@ -1605,6 +1690,8 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】ライブラリ削除の前提チェック（mutation guard）が、会話の無いトランスクリプトを「破損」として
+  // 拒否しないことを確認する。拒否されると、ユーザーはライブラリ画面からそのアーティファクトを削除できなくなる。
   it('accepts a generated_ui_state-only journal as a legal removal target', async () => {
     // The property gate widened the library guard's accepted shape: a
     // transcript whose only non-artifact records are non-conversation
@@ -1670,6 +1757,9 @@ describe('SessionService - artifact summary sidecar', () => {
     const a = persistedArtifact('https://example.com/unvalid-a');
     const b = persistedArtifact('https://example.com/unvalid-b');
     const c = persistedArtifact('https://example.com/unvalid-c');
+    // 【補足】下の unknownType は、未来のバージョンが追加した（このコードが知らない）type のレコードの模擬。
+    // 検証（validator）で後から捨てられるが、生の配列には残るため「会話なし」の判定を惑わせる。
+    // 期待: loadSession() でも readRestoreProjection() でも、正しい既存値 3 を書き換えない。
     const unknownType = {
       uuid: 'bad-1',
       parentUuid: null,
@@ -1825,6 +1915,8 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】cwd が別プロジェクトのディレクトリを指すトランスクリプトは、このプロジェクトのセッションではない
+  // （所有者が違う）ので、復元データも作られずサイドカーも書かれない。
   it('refuses the projection seed for a foreign-project transcript', async () => {
     // Funnel-level pin: the reader's first-record ownership validation
     // yields no projection for a foreign transcript, so the gate skips the
@@ -1875,6 +1967,8 @@ describe('SessionService - artifact summary sidecar', () => {
         customTitle: 'Partial',
       } as unknown as ChatRecord['systemPayload'],
     };
+    // 【補足】最終行 '{"uuid":"trunc","type":"sys' は JSON として閉じていない＝書き込み途中でプロセスが
+    // 落ちた等で途切れた行を再現している。
     writeFileSync(
       transcriptPath,
       `${JSON.stringify(title)}\n` +
@@ -1994,6 +2088,8 @@ describe('SessionService - artifact summary sidecar', () => {
       { ...artifactEventRecord([a, b]), parentUuid: 'source-1' },
     ]);
 
+    // 【補足】前半は loadSession() 経路で 2 件に初期化されることを確認。後半はサイドカーをわざと 5 に戻してから
+    // readRestoreProjection() 経路で開き、sourcesUnavailable=true でも同じく 2 に直る（両経路が一致する）ことを確認。
     const loaded = await service.loadSession(SESSION_ID);
     expect(loaded?.artifactSnapshot?.artifacts.length).toBe(2);
     expect(readSessionArtifactSummarySidecar(sidecarPath)?.artifactCount).toBe(
@@ -2089,6 +2185,11 @@ describe('SessionService - artifact summary sidecar', () => {
       },
       'readAllRecords',
     );
+    // 【補足】readAllRecords（全件読み込み）と loadSession（読み込み経路）の両方にスパイを仕掛け、
+    // projection 経路がどちらも呼ばないことを 2 つの形で確認する:
+    // 1) 会話ありのセッション → 初期化自体をしない（サイドカー無しのまま）
+    // 2) メタデータ＋アーティファクトだけのセッション → 配信内容から 1 件と数えて書く
+    // mockClear() は各段階の前に呼び出し履歴をリセットするため。
     const loadSpy = vi.spyOn(service, 'loadSession');
     const a = persistedArtifact('https://example.com/spy-a');
 
@@ -2137,6 +2238,8 @@ describe('SessionService - artifact summary sidecar', () => {
     loadSpy.mockRestore();
   });
 
+  // 【補足】会話ありのセッションでは projection 経路は初期化しない（サイドカーは作られない）。
+  // 件数は ChatRecordingService の記録時と loadSession() 経路で付く、という役割分担の確認。
   it('does not seed through the projection for a session with a conversation', async () => {
     // Sessions with a conversation keep the selective read's zero-extra-I/O
     // contract; their count arrives via the loadSession funnel and the
@@ -2183,6 +2286,8 @@ describe('SessionService - artifact summary sidecar', () => {
         sourceType: 'web_shell',
       } as unknown as ChatRecord['systemPayload'],
     };
+    // 【補足】トランスクリプトを書いた後に renameSync で `archive/` へ移し、アーカイブ済みセッションの状態を作る。
+    // loadArchivedSession() の maxBytes は読み込むサイズの上限で、テストでは十分大きな値を渡している。
     writeTranscript([
       source,
       { ...artifactEventRecord([a]), parentUuid: null },
@@ -2266,6 +2371,9 @@ describe('SessionService - artifact summary sidecar', () => {
     writeTranscript([userRecord(), unreadable]);
     writeSessionArtifactSummarySidecar(sidecarPath, 5);
 
+    // 【補足】`await expect(promise).rejects.toMatchObject(...)` は、Promise が reject され、そのエラーが
+    // code: 'session_transcript_corrupt' を持つことを確認する書き方（Java の assertThrows に相当）。
+    // 削除が拒否されたので、サイドカーも 5 のまま変わらない。
     await expect(
       service.removeSessionArtifactsForLibrary(SESSION_ID, [a.id], {
         assertStorageUnchanged: async () => {},
@@ -2314,6 +2422,11 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】3 種類のアーティファクトで「復元可能か」の判定を確認する:
+  // - link: 外部 URL のリンク → 数える
+  // - legacy: 旧形式でローカル公開した html（プレビューのスナップショット情報なし）→ 復元時に除かれるので数えない
+  // - preview: managedId と artifactType 'web_preview_snapshot'、ハッシュ値を持つ本物のプレビュー → 数える
+  // 結果は 2 件。
   it('seeds the count a cold open restores, dropping legacy local-published html', async () => {
     const link = persistedArtifact('https://example.com/restore-link');
     const legacyUrl = 'file:///tmp/legacy-published/index.html';
@@ -2368,6 +2481,8 @@ describe('SessionService - artifact summary sidecar', () => {
     );
   });
 
+  // 【補足】会話ありのアーカイブ済みセッションを開いた場合も、アーカイブ側（`archive/` 配下）に
+  // サイドカーを作り、アクティブ側には作らないことを確認する。
   it('seeds the archived sidecar when an archived session is opened', async () => {
     const a = persistedArtifact('https://example.com/archived-seed');
     writeTranscript([userRecord(), artifactEventRecord([a])]);
@@ -2412,6 +2527,8 @@ describe('SessionService - artifact summary sidecar', () => {
         artifacts: [a, b],
       },
     };
+    // 【補足】session_artifact_snapshot はイベントの積み重ねではなく「その時点の全アーティファクト一覧」を
+    // 1 レコードで持つ形。フォーク（セッション複製）時に元セッションの状態をこの形でコピーする。
     writeTranscript([userRecord(), snapshotRecord]);
 
     await service.loadSession(SESSION_ID);

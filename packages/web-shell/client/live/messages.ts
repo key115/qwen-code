@@ -10,6 +10,18 @@
  * exported transcript can never render these surfaces, yet every reader of an
  * exported file downloads the whole dictionary. `vite.lib.config.ts` resolves
  * this module to `messages.transcript-stub.ts` in `--mode transcript`.
+ *
+ * 日本語
+ * Live Voice 用の文言（通話ダイアログとセットアップカード）。メインの辞書とは分けておき、
+ * 読み取り専用の transcript ビルドで丸ごと外せるようにしている。エクスポートされた transcript は
+ * これらの画面を決して描画しないのに、エクスポートファイルを開く人は辞書全体をダウンロードするため。
+ * `--mode transcript` のとき `vite.lib.config.ts` がこのモジュールを `messages.transcript-stub.ts` に差し替える。
+ *
+ * 【補足】このファイルの役割: 英語（EN）・中国語（ZH）・ロシア語（RU）の Live Voice 文言辞書を定義する。
+ * client/i18n.tsx がこれらを各言語のメイン辞書にスプレッド（...LIVE_MESSAGES_EN）で合流させ、
+ * 画面側は t('live.title') のようにキーで参照する。
+ * 値は文字列か、変数（vars）を受け取って文字列を返す関数のどちらか（LiveMessage のユニオン型）。
+ * 例: 'live.shortcutHint' は t('live.shortcutHint', { shortcut: 'Ctrl+Shift+Space' }) のように使う。
  */
 type LiveMessage =
   | string

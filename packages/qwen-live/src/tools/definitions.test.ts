@@ -11,11 +11,19 @@ import {
   PROACTIVE_SESSION_TOOLS,
 } from './definitions.js';
 
+// 【補足】このファイルの役割: src/tools/definitions.ts で定義している Realtime 音声モデル向け
+// ツール宣言（Tool Calling 用の JSON Schema）のうち、Proactive（能動タスク: 監視・実況・タイマー）
+// ツール群の「契約」を固定するテスト。ツール名・必須引数・引数の形はモデルへのプロンプトの一部であり、
+// 不用意に変わるとモデルの呼び出し方が崩れるため、テストで明示的に守っている。
+
+// 【補足】テスト内で parameters（JSON Schema）を読むための最小限の型。本物の型は
+// もっと広い（unknown 寄り）ので、as TestSchema でこの形に見なして参照する。
 interface TestSchema {
   properties?: Record<string, { type?: unknown }>;
   required?: string[];
 }
 
+// 【補足】Proactive ツールの期待される名前と並び順（この順でモデルに提示される）。
 const PROACTIVE_NAMES = [
   'create_proactive_monitor',
   'create_live_narration',
@@ -26,6 +34,10 @@ const PROACTIVE_NAMES = [
 ];
 
 describe('live session Proactive tools', () => {
+  // 【補足】Proactive ツールはちょうど 6 個で順序も固定。どれも結果を受けてモデルに続けて喋らせる
+  // （continuesResponse: true）。さらに引数は「フラット」であること、つまり op/operations のような
+  // 1 ツールに複数操作を詰め込む引数や、ネストした object 型の引数を持たないことを確認する。
+  // 【推測】音声モデルはネストした引数や多目的ツールの扱いが不安定なため、単純な形に揃えている。
   it('advertises exactly the six flat source tools in stable order', () => {
     expect(PROACTIVE_SESSION_TOOLS.map((tool) => tool.function.name)).toEqual(
       PROACTIVE_NAMES,
@@ -48,6 +60,12 @@ describe('live session Proactive tools', () => {
     }
   });
 
+  // 【補足】作成・更新・取消ツールの責務が混ざらないことの確認:
+  // - 各 create_* の必須引数リストが期待どおり
+  // - 作成時には task_id を受け取らない（ID は daemon 側で採番）
+  // - 実況（narration）には監視用の condition / repeat が無い
+  // - sensitivity / window_size_sec のような内部チューニング値はモデルに触らせない
+  // - 更新・取消は task_id ではなくタイトル（完全一致 / 部分一致）で対象を指定する（音声で ID は言いにくい）
   it('keeps creation, update, and cancellation contracts distinct', () => {
     const schemas = Object.fromEntries(
       PROACTIVE_SESSION_TOOLS.map((tool) => [
@@ -95,6 +113,9 @@ describe('live session Proactive tools', () => {
     }
   });
 
+  // 【補足】buildLiveSessionTools(enabled) の挙動: false なら従来の LIVE_SESSION_TOOLS をそのまま
+  // （同一参照で）返し、true/省略時は従来ツールの後ろに Proactive ツールを連結して返す。
+  // 既存の LIVE_SESSION_TOOLS を import している利用者に影響を出さない（互換性維持）ための確認。
   it('selects Proactive tools without changing the compatibility export', () => {
     const enabled = buildLiveSessionTools(true);
 

@@ -62,6 +62,16 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_foundation::{NSAppleEventDescriptor, NSArray, NSDictionary, NSError, NSString, NSURL};
 
+// 【補足】このファイルの役割: macOS の NSWorkspace API でアプリを「フォーカスを奪わずに」起動する低レベル層。
+// - 呼び出し元: 同じディレクトリの apps/mod.rs（launch_app、launch_with_urls_by_*、with_app_observation）。
+// - NSWorkspace の起動 API は非同期で、結果は「完了ハンドラー（Objective-C のブロック＝クロージャー）」で
+//   別スレッドから返ってくる。ここではそれを同期的な戻り値に変換している。
+// - 【注意: 実装との差異】冒頭の説明では `tokio::sync::oneshot` で橋渡しするとあるが、実装は
+//   `std::sync::mpsc::sync_channel` ＋ポーリング（wait_for_launch_signal）を使っている。
+//   また [`apple_event`] は `extern_methods!` ではなく `msg_send_id!` マクロで実装されている。
+// - 完了ハンドラーが届かない環境（バックグラウンドのデーモン）向けに、実行中アプリ一覧を
+//   直接調べて起動を確認する「照合（Reconciliation）」の仕組みを併用している。
+
 /// FourCharCode helper — packs a 4-byte ASCII tag into a `u32` the same way
 /// Apple's CoreServices headers do (`kCoreEventClass = 'aevt'` etc).
 ///
@@ -71,11 +81,11 @@ const fn fourcc(s: &[u8; 4]) -> u32 {
     ((s[0] as u32) << 24) | ((s[1] as u32) << 16) | ((s[2] as u32) << 8) | (s[3] as u32)
 }
 
-const K_CORE_EVENT_CLASS: u32 = fourcc(b"aevt"); // kCoreEventClass
-const K_AE_OPEN_APPLICATION: u32 = fourcc(b"oapp"); // kAEOpenApplication
-const K_AE_REOPEN_APPLICATION: u32 = fourcc(b"rapp"); // kAEReopenApplication
-const K_AUTO_GENERATE_RETURN_ID: i16 = -1; // kAutoGenerateReturnID
-const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID
+const K_CORE_EVENT_CLASS: u32 = fourcc(b"aevt"); // kCoreEventClass （コアイベントのクラス）
+const K_AE_OPEN_APPLICATION: u32 = fourcc(b"oapp"); // kAEOpenApplication （アプリを開くイベント）
+const K_AE_REOPEN_APPLICATION: u32 = fourcc(b"rapp"); // kAEReopenApplication （起動中アプリを開き直すイベント）
+const K_AUTO_GENERATE_RETURN_ID: i16 = -1; // kAutoGenerateReturnID （返信 ID を自動生成）
+const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID （トランザクションを指定しない）
 
 /// Caller-friendly launch options. Mirrors the subset of
 /// `NSWorkspaceOpenConfiguration` properties Swift `AppLauncher` sets.
@@ -90,6 +100,10 @@ const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID
 /// アプリを観測するときは、非表示の面を短時間アクティブにする場合がある。
 #[derive(Default, Debug, Clone)]
 pub struct OpenConfig {
+    // 【補足】`activates`: 起動したアプリを最前面にするか（通常は false）。
+    // `reopens_running_application`: true なら付加する AppleEvent を "rapp"（開き直し）にする。
+    // 起動済みでウィンドウがないアプリにウィンドウを作らせたいとき（with_app_observation）に使う。
+    // `#[derive(Default)]` により、全フィールドが false / 空 / None の既定値を `..Default::default()` で使える。
     pub activates: bool,
     pub reopens_running_application: bool,
     /// `--args` for the launched process. Passed as argv entries (no shell
@@ -174,6 +188,13 @@ pub enum LaunchError {
 /// Safari は `/System/Cryptexes/App/...` にあり、`path()` の文字列からは開き直せない。
 /// - `.app` バンドルへのファイルシステムのパス（`/Applications/Foo.app`）。
 /// - スキーム付きの URL 文字列（`file:///...`、`http://...`）。
+///
+/// 【補足】処理の流れ（open_urls_with_application も同じ）:
+/// 1. `app_url` を NSURL に解決し、OpenConfig から NSWorkspaceOpenConfiguration を作る。
+/// 2. 起動前に同じバンドル ID の PID 一覧を記録する（Reconciliation::new）。
+/// 3. 容量 1 のチャネルを作り、送信側を Arc<Mutex<Option<..>>> に包んで完了ブロックへ渡す。
+/// 4. NSWorkspace に起動を依頼する（この呼び出し自体はすぐ戻る）。
+/// 5. wait_for_completion で「完了ハンドラーの結果」か「実行中アプリへの登録」のどちらかを最大 30 秒待つ。
 pub fn open_application(
     app_url: &str,
     cfg: &OpenConfig,
@@ -268,6 +289,9 @@ pub fn open_urls_with_application(
 /// `cfg` から `NSWorkspaceOpenConfiguration` を組み立てる。
 ///
 /// 最近使った項目には変更を加えず、アクティブにするかは呼び出し元の指定に従う。
+///
+/// 【補足】`Retained<T>` は objc2 の「参照カウント付きの Objective-C オブジェクトへの所有ポインター」で、
+/// ドロップ時に release される（Java の GC 管理オブジェクトに近い感覚で扱える）。
 fn build_configuration(cfg: &OpenConfig) -> Retained<NSWorkspaceOpenConfiguration> {
     let config = unsafe { NSWorkspaceOpenConfiguration::configuration() };
     unsafe {
@@ -349,6 +373,7 @@ fn resolve_application_url(
     // 含まないこと。それ以外はパスまたは URL 文字列として扱う。
     let looks_like_bundle_id =
         !app_ref.contains('/') && !app_ref.contains("://") && app_ref.contains('.');
+    // 【補足】例: "com.apple.Safari" はバンドル ID とみなし、"/Applications/Foo.app" はパスとみなす。
     if looks_like_bundle_id {
         let ns = NSString::from_str(app_ref);
         if let Some(url) = unsafe { ws.URLForApplicationWithBundleIdentifier(&ns) } {
@@ -401,6 +426,7 @@ fn file_or_app_url(s: &str) -> Result<Retained<NSURL>, LaunchError> {
     }
 }
 
+// 【補足】完了ハンドラーからチャネルで送られる結果の型の別名（Java にはない型エイリアス）。
 type CompletionResult = Result<Retained<NSRunningApplication>, LaunchError>;
 
 /// Actual-process fallback for daemons where LaunchServices accepts the
@@ -411,6 +437,10 @@ type CompletionResult = Result<Retained<NSRunningApplication>, LaunchError>;
 /// LaunchServices が要求を受け付けても完了ブロックを呼ばないデーモン向けに、
 /// 実際のプロセスを確認する代替処理。バンドル ID は要求と
 /// `NSRunningApplication` に共通する唯一の安定した識別情報なので必須。
+///
+/// 【補足】`pids_before_request` は起動依頼の直前に動いていた同じバンドル ID の PID 集合、
+/// `require_new_pid` は「新しいインスタンスを作る」指定のとき true で、その場合は依頼前から
+/// あった PID を起動結果として扱わない（既存インスタンスを新規起動と誤認しないため）。
 struct Reconciliation {
     bundle_id: Option<String>,
     pids_before_request: HashSet<i32>,
@@ -437,6 +467,7 @@ impl Reconciliation {
     }
 }
 
+// 【補足】指定バンドル ID で動いている（終了していない）アプリの PID 集合を返す。
 fn running_pids_for_bundle(bundle_id: &str) -> HashSet<i32> {
     let bundle_id = NSString::from_str(bundle_id);
     let running =
@@ -465,6 +496,9 @@ fn running_application_for_bundle(
     })
 }
 
+// 【補足】照合の判定ロジック本体（テストしやすいよう純粋関数に分離）。
+// require_new_pid=false なら現在の PID のどれか、true なら依頼前になかった PID を返す。
+// 例: 依頼前 {100}、現在 {100, 200}、require_new_pid=true → 200。
 fn reconciliation_pid(
     current_pids: &HashSet<i32>,
     pids_before_request: &HashSet<i32>,
@@ -485,6 +519,12 @@ fn reconciliation_pid(
 ///
 /// `tx` で結果を1回だけ送る。タイムアウト後に届いたコールバックは
 /// `try_send` で閉じたチャネルに送ることになるので、そのまま破棄する。
+///
+/// 【補足】`RcBlock` は Rust のクロージャーを Objective-C のブロックとして渡せるようにした型。
+/// 引数は生ポインターで渡ってくるので、null チェックをしてから扱う。エラーがあれば Cocoa エラー、
+/// アプリがあれば参照カウントを増やして保持、どちらもなければ NoApp とする。
+/// 送信側を Mutex の中の Option から `take()` で取り出すことで、ブロックが複数回呼ばれても
+/// 送信は最初の 1 回だけになる。
 fn make_completion_block(
     tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<CompletionResult>>>>,
 ) -> RcBlock<dyn Fn(*mut NSRunningApplication, *mut NSError)> {
@@ -541,6 +581,13 @@ fn wait_for_completion(
     })
 }
 
+// 【補足】待機ループの本体。ジェネリクス `<T>` にしているのは、テストで NSRunningApplication の
+// 代わりに i32 を使えるようにするため。1 周ごとに次を行う:
+// 1. チャネルに結果が届いていれば、それを返す（Cocoa のエラーを優先して返せる）。
+// 2. `reconcile()`（実行中アプリの照合）で起動を確認できれば成功を返す。
+// 3. 期限を過ぎていれば Timeout を返す。
+// 4. 最大 poll_interval（50ms）だけ待つ。チャネルが生きていれば recv_timeout で待ち、
+//    送信側が破棄済み（Disconnected）なら以降は単純に sleep してポーリングだけを続ける。
 fn wait_for_launch_signal<T>(
     rx: std::sync::mpsc::Receiver<Result<T, LaunchError>>,
     timeout: Duration,
@@ -586,6 +633,8 @@ fn wait_for_launch_signal<T>(
     }
 }
 
+// 【補足】単体テスト。実際にアプリは起動せず、チャネルとクロージャーで完了ハンドラーと照合を模して
+// 待機ロジックの優先順位とタイムアウトを検証する。
 #[cfg(test)]
 mod tests {
     use super::{reconciliation_pid, wait_for_launch_signal, LaunchError};
@@ -593,6 +642,8 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    // 【補足】完了ハンドラーが来なくても、3 回目のポーリングでプロセスが見つかれば成功になること。
+    // `_tx` を変数に保持しているのは、送信側をドロップせずチャネルを「生きているが空」に保つため。
     #[test]
     fn missing_callback_reconciles_registered_process() {
         let (_tx, rx) = mpsc::sync_channel(1);
@@ -610,6 +661,7 @@ mod tests {
         assert_eq!(result.unwrap(), 4242);
     }
 
+    // 【補足】完了ハンドラーのエラーが既に届いていれば、照合でプロセスが見つかってもエラーが優先されること。
     #[test]
     fn queued_callback_error_wins_over_process_reconciliation() {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -626,6 +678,7 @@ mod tests {
         assert!(matches!(result, Err(LaunchError::Cocoa(message)) if message == "denied"));
     }
 
+    // 【補足】どちらの信号もなければ、指定時間でタイムアウトエラーになること（無限に待たない）。
     #[test]
     fn no_callback_or_process_returns_precise_bounded_timeout() {
         let (_tx, rx) = mpsc::sync_channel::<Result<i32, LaunchError>>(1);
@@ -639,6 +692,7 @@ mod tests {
         assert!(matches!(result, Err(LaunchError::Timeout)));
     }
 
+    // 【補足】新規インスタンス指定では依頼前からある PID を採用せず、指定なしなら採用すること。
     #[test]
     fn new_instance_reconciliation_rejects_preexisting_pid() {
         let before = HashSet::from([100]);
@@ -674,6 +728,10 @@ mod apple_event {
     use objc2::rc::Allocated;
     use objc2::ClassType;
 
+    // 【補足】バンドル ID 宛ての AppleEvent（"aevt"/"oapp" または "aevt"/"rapp"）を作る。
+    // build_configuration() から呼ばれ、NSWorkspaceOpenConfiguration.appleEvent に設定される。
+    // `msg_send_id!` は Objective-C のメッセージ送信（メソッド呼び出し）を直接書くマクロで、
+    // `[[NSAppleEventDescriptor alloc] initWithEventClass:... ]` に相当する。
     pub fn application_event(bid: &str, event_id: u32) -> Retained<NSAppleEventDescriptor> {
         let target_string = NSString::from_str(bid);
         let target: Retained<NSAppleEventDescriptor> =
@@ -682,6 +740,7 @@ mod apple_event {
         unsafe {
             let alloc: Allocated<NSAppleEventDescriptor> = NSAppleEventDescriptor::alloc();
             // initWithEventClass:eventID:targetDescriptor:returnID:transactionID:
+            // （上記セレクターで初期化する。各引数は下のキーワードに対応）
             let event: Retained<NSAppleEventDescriptor> = msg_send_id![
                 alloc,
                 initWithEventClass: K_CORE_EVENT_CLASS,

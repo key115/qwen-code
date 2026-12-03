@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /mcp スラッシュコマンドの定義。
+// MCP（Model Context Protocol: 外部ツールやデータをモデルに提供するサーバーの標準プロトコル）サーバーを管理する。
+//   - /mcp                  … 対話型の MCP 一覧ダイアログ（'mcpBrowser'）を開く
+//   - /mcp reload（refresh） … 設定を読み直して MCP サーバーへ再接続し、ツール一覧を更新する
+// ダイアログは ui/hooks/slashCommandProcessor.ts の dialog 分岐で表示される。
+// BuiltinCommandLoader.ts で組み込みコマンドとして登録される。
+
 import type {
   SlashCommand,
   SlashCommandActionReturn,
@@ -73,6 +80,9 @@ const reloadCommand: SlashCommand = {
       });
     }
 
+    // 【補足】再読み込みの手順: (1) 管理対象の MCP サーバー設定を更新 → (2) クライアントを再起動して再接続
+    // → (3) MCP 由来のツール・プロンプトなどのコンテキストを更新 → (4) MCP プロンプト由来のスラッシュコマンドを再読み込み。
+    // ディスクの再読み込みに失敗しても、既存の設定で再接続は続行する。
     await config.reloadManagedMcpServers();
     await mcpClientManager.restart();
 
@@ -82,6 +92,8 @@ const reloadCommand: SlashCommand = {
     // スラッシュコマンドを再読み込みして変更を反映する。
     context.ui.reloadCommands();
 
+    // 【補足】未承認のプロジェクトスコープのサーバーがあれば、承認ダイアログ（'mcpApproval'）を開く。
+    // リポジトリに置かれた .mcp.json の任意コマンドを勝手に実行しないための安全策。
     if (Object.keys(pendingApproval).length > 0) {
       context.ui.addItem({
         type: 'info',
@@ -106,6 +118,7 @@ export const mcpCommand: SlashCommand = {
   name: 'mcp',
   description: 'Manage configured Model Context Protocol (MCP) servers',
   kind: CommandKind.BUILT_IN,
+  // 【補足】起動時の MCP 関連の準備（'mcp-budget' ゲート）が終わってから実行する（types.ts の requiredStartupGates 参照）。
   requiredStartupGates: ['mcp-budget'],
   autoExecute: false,
   subCommands: [reloadCommand],
@@ -113,6 +126,8 @@ export const mcpCommand: SlashCommand = {
     context: CommandContext,
     args: string,
   ): Promise<void | SlashCommandActionReturn> => {
+    // 【補足】引数があればサブコマンドとして解釈して実行する（例: "/mcp reload" → args = "reload"）。
+    // `!` は非 null アサーション（non-null assertion）。subCommands が必ず定義済みだとコンパイラーに伝える。
     if (args) {
       const parsed = parseSlashCommand(`/${args}`, mcpCommand.subCommands!);
       if (parsed.commandToExecute?.action) {

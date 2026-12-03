@@ -8,6 +8,10 @@ import { describe, expect, it } from 'vitest';
 import type { Content } from '@google/genai';
 import { extractTextFromContents } from './extract-text-from-contents.js';
 
+// 【補足】このファイルの役割: extractTextFromContents の単体テスト。この関数は Gemini 形式の
+// Content（role と parts 配列を持つ会話メッセージ）またはその配列・素の文字列から、テキスト部分を
+// 半角スペース区切りで連結して取り出す。主に埋め込み（embedding）API に渡す入力テキストを作るのに使われる。
+// 連結規則（非テキスト part も空文字として区切りを生む等）を固定し、埋め込み結果がぶれないようにしている。
 describe('extractTextFromContents', () => {
   it('extracts text from a single Content', () => {
     expect(
@@ -36,6 +40,12 @@ describe('extractTextFromContents', () => {
     // The join is over every part, so a non-text part contributes '' and
     // still produces a separator -- pinning this keeps the embedding input
     // stable if the part-shape helper is ever rewritten.
+    //
+    // 日本語
+    // 連結（join）はすべての part に対して行われるので、非テキストの part は '' として扱われ、
+    // それでも区切り文字は生まれる。これを固定しておくことで、part の形を扱うヘルパーが
+    // 将来書き直されても埋め込み（embedding）への入力が変わらない。
+    // 【補足】そのため期待値は 'before  after'（スペース 2 つ）になる。
     expect(
       extractTextFromContents({
         role: 'user',
@@ -63,6 +73,11 @@ describe('extractTextFromContents', () => {
     // their own copy of the part->text lambda, and the pre-extraction code
     // had already let the two drift apart. Any future edit that touches only
     // one branch turns this red.
+    //
+    // 日本語
+    // このヘルパーが解消するために作られた「重複」への回帰防止。以前は配列用の分岐と単一 Content 用の
+    // 分岐がそれぞれ独自に part→テキスト変換のラムダを持っており、切り出し前のコードではすでに
+    // 両者の挙動がずれていた。将来どちらか一方の分岐だけを修正すると、このテストが失敗（赤）になる。
     const content: Content = {
       role: 'user',
       parts: [

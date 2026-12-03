@@ -54,6 +54,16 @@
 //! 別途追跡している。画面領域を取得する代替経路なら、
 //! 一般的な場合には大幅に少ない実装で対応できる。
 
+// 【補足】このファイルの役割: Windows でウィンドウ／全画面のスクリーンショットを PNG で取得する。
+// エージェント（LLM）が画面を「見る」ための入力を作る基盤で、主な呼び出し元は
+// tools/impl_.rs（get_window_state / スクリーンショット系ツール）、recording_hooks.rs（操作記録）。
+// ウィンドウのキャプチャーは、アプリの描画方式によって使える API が違うため、複数経路を順に試す:
+//   - 通常の Win32 アプリ: PrintWindow（隠れていても取れる）
+//   - XAML/UWP/WinUI3 アプリ、または PrintWindow が真っ黒: WGC（wgc.rs）→ 画面領域 BitBlt
+//   - BitBlt で手前に別ウィンドウがあった場合は occluded=true を返し、呼び出し側で警告できるようにする
+// 用語: DC（デバイスコンテキスト）= GDI の描画先ハンドル、BitBlt = DC 間のピクセル転送、
+// DWM = Windows の画面合成エンジン、WGC = Windows.Graphics.Capture（合成後の画像を取得する新 API）。
+
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use windows::Win32::Foundation::HWND;
@@ -92,6 +102,7 @@ fn is_mostly_black_bgra(bgra: &[u8]) -> bool {
     if pixel_count == 0 {
         return true;
     }
+    // 【補足】画像サイズに関係なく約 1024 点だけ調べるよう間隔（stride）を決める。
     let stride = (pixel_count / 1024).max(1);
     let mut sampled = 0usize;
     let mut black = 0usize;
@@ -194,6 +205,11 @@ unsafe fn target_is_obscured(target: HWND) -> bool {
 /// デスクトップ DC を BitBlt で転送する。ウィンドウが画面内に
 /// あれば（デーモンでの一般的な場合。モジュールの説明を参照）、
 /// PrintWindow が扱えない UWP／WinUI3／DirectComposition の面にも使える。
+// 【補足】GDI の典型的な手順: 画面 DC 取得 → 互換メモリ DC とビットマップ作成 → SelectObject で
+// ビットマップを DC に関連付け → BitBlt でコピー → GetDIBits で BGRA のバイト列に取り出す
+// → 確保した GDI オブジェクトを逆順に解放。途中で失敗しても、そこまでに確保した分を解放してから
+// bail!（エラーを返すマクロ）する。GDI ハンドルはプロセスごとの上限があるため、リークは致命的。
+// 戻り値は (BGRA ピクセル列, 幅, 高さ)。
 unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -319,6 +335,11 @@ pub fn screenshot_window_bytes(hwnd: u64) -> Result<Vec<u8>> {
 /// ウィンドウのピクセルが入るので、ユーザーや LLM に
 /// 画像を見せる呼び出し元は明示的に注意を添えること。
 /// サンプリングの判定方法は `target_is_obscured` を参照。
+// 【補足】外側のフォールバック。内部の unsafe 版（PrintWindow 中心の経路）が失敗したら:
+// 1. 最小化ウィンドウのエラーはそのまま返す（他の経路でも撮れないため）
+// 2. WGC を試す（成功時は occluded=false。WGC は隠れていても対象自身の画素を取れる）
+// 3. 画面領域 BitBlt を試し、手前に別ウィンドウがあるかも判定して返す
+// 全経路が失敗したら、最初のエラーに各経路の失敗理由を context として付けて返す。
 pub fn screenshot_window_bytes_with_occlusion(hwnd: u64) -> Result<(Vec<u8>, bool)> {
     match unsafe { screenshot_window_bytes_with_occlusion_unsafe(hwnd) } {
         Ok(capture) => Ok(capture),
@@ -375,6 +396,8 @@ pub fn screenshot_window_bytes_with_occlusion(hwnd: u64) -> Result<(Vec<u8>, boo
 /// HWND でウィンドウをキャプチャーし、(base64_png, width, height) を返す。
 pub fn screenshot_window(hwnd: u64) -> Result<(String, u32, u32)> {
     let png_bytes = screenshot_window_bytes(hwnd)?;
+    // 【補足】PNG はシグネチャー 8 バイト + IHDR チャンクのヘッダー 8 バイトの後に、
+    // 幅（16〜19 バイト目）と高さ（20〜23 バイト目）がビッグエンディアンで並ぶ。それを直接読む。
     let (w, h) = {
         if png_bytes.len() < 24 {
             bail!("PNG too small");
@@ -386,6 +409,13 @@ pub fn screenshot_window(hwnd: u64) -> Result<(String, u32, u32)> {
     Ok((BASE64.encode(&png_bytes), w, h))
 }
 
+// 【補足】ウィンドウキャプチャーの主経路。処理順:
+// 1. 最小化ウィンドウなら即エラー（真っ黒な画像を返して LLM を混乱させないため）
+// 2. XAML/UWP ホストなら WGC → 画面領域 BitBlt を先に試す
+// 3. PrintWindow（PW_RENDERFULLCONTENT）でウィンドウ全体を描画させる（失敗時は BitBlt）
+// 4. DWM の可視フレーム（影や不可視のリサイズ枠を除いた範囲）に合わせて切り抜く
+// 5. 結果がほぼ真っ黒なら WGC → 画面領域 BitBlt に切り替える
+// 6. 最後は PrintWindow の結果をそのまま PNG にして返す（occluded=false）
 unsafe fn screenshot_window_bytes_with_occlusion_unsafe(hwnd: u64) -> Result<(Vec<u8>, bool)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
@@ -787,6 +817,10 @@ pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
     })
 }
 
+// 【補足】全画面キャプチャーの本体。コピー処理（BitBlt）をクロージャ引数 `copy` で受け取るのは、
+// テストで「コピーだけ失敗させる」処理を差し込み、失敗時にも GDI リソースが解放されることを
+// 検証するため（依存性注入の一種。本番は screenshot_display_bytes() が本物の BitBlt を渡す）。
+// `impl FnOnce(...)` は「一度だけ呼べる関数オブジェクト」を受け取るジェネリック引数（Java の関数型インターフェースに近い）。
 fn screenshot_display_bytes_with(
     copy: impl FnOnce(
         windows::Win32::Graphics::Gdi::HDC,
@@ -934,6 +968,13 @@ pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
 mod capture_resource_tests {
     use super::*;
 
+    // 【補足】全画面キャプチャーのコピー段階が失敗しても GDI オブジェクトがリークしないことを検証する。
+    // 仕組み:
+    // 1. 環境変数 QWEN_CUA_CAPTURE_RESOURCE_TEST が無ければ、自分自身のテストバイナリを
+    //    このテストだけ実行する子プロセスとして起動し、その成否を確認して終わる
+    //    （GDI オブジェクト数はプロセス単位で数えるため、他の並列テストの影響を受けない別プロセスで測る）
+    // 2. 子プロセス側では、失敗する copy を注入して 1 回ウォームアップ（初回だけの確保を除外）し、
+    //    GetGuiResources で GDI オブジェクト数を測ってから 3 回失敗させ、数が増えていないことを確認する
     #[test]
     fn failed_desktop_copy_releases_gdi_resources() {
         const CHILD: &str = "QWEN_CUA_CAPTURE_RESOURCE_TEST";

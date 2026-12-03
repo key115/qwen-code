@@ -9,6 +9,16 @@ import type { Entry } from '../../protocol/transcript/entry.js';
 import * as path from 'node:path';
 import { isFsTouchUnsafePath } from '../../utils/pathShape.js';
 
+// 【補足】このファイルの役割: トランスクリプト JSONL の 1 レコードのエンコード/デコード。
+// - 書き込み側（append-channel.ts / session-writer.ts）は encodeTranscriptEntry で
+//   「JSON + 改行」のバイト列を作る。
+// - 読み込み側（scanner.ts）は decodeTranscriptLine で 1 行を解析し、
+//   entry / unknown / invalid-shape / malformed のいずれかに分類する（index.ts で診断に使われる）。
+// ここでは形（必須フィールドと型）だけを検証し、会話グラフやレジュームの意味論は扱わない。
+
+// 【補足】このバージョンが理解できるエントリ種別。会話メッセージ（user/assistant/system/attachment）と、
+// タイトル・タグ・モード・アクティブ葉などのメタデータ種別が混在する。ここに無い type は 'unknown' になる
+// （将来バージョンが書いた行を読んでも落ちないための前方互換）。
 const KNOWN_ENTRY_TYPES = new Set([
   'user',
   'assistant',
@@ -35,6 +45,7 @@ export interface EncodedTranscriptEntry {
   readonly bytes: Buffer;
 }
 
+// 【補足】デコード結果の判別可能ユニオン。kind を見れば、どのフィールドが存在するか型レベルで決まる。
 export type DecodedTranscriptLine =
   | { readonly kind: 'entry'; readonly entry: Entry }
   | {
@@ -53,6 +64,10 @@ export type DecodedTranscriptLine =
  * Encodes exactly one complete JSONL record, including its trailing LF.
  * Entry size is intentionally unrestricted: the persisted protocol does not
  * define a maximum record size.
+ *
+ * 日本語
+ * 末尾の改行（LF）を含めて、完全な JSONL レコードを 1 件だけエンコードする。
+ * エントリのサイズは意図的に無制限にしている。永続化プロトコルが最大レコードサイズを定義していないため。
  */
 export function encodeTranscriptEntry(entry: Entry): EncodedTranscriptEntry {
   return {
@@ -61,7 +76,9 @@ export function encodeTranscriptEntry(entry: Entry): EncodedTranscriptEntry {
   };
 }
 
-/** Decodes one JSONL record without applying graph or resume semantics. */
+/** Decodes one JSONL record without applying graph or resume semantics. （会話グラフやレジュームの意味論を適用せずに JSONL レコード 1 件をデコードする。） */
+// 【補足】判定手順: JSON パース失敗 → malformed、type が無い/未知 → unknown、
+// 既知 type だが必須項目が欠けている → invalid-shape、すべて OK → entry（正規化してから返す）。
 export function decodeTranscriptLine(
   line: Buffer | string,
 ): DecodedTranscriptLine {
@@ -98,6 +115,9 @@ function getEntryType(value: unknown): string | undefined {
   return isString(value['type']) ? value['type'] : undefined;
 }
 
+// 【補足】エントリ種別ごとの最低限の形チェック。ここで true を返すと value は
+// Record<string, unknown> として扱える（型ガード）。過去バージョン互換のため、
+// 後から追加された任意フィールドは「undefined または正しい型」を許容する書き方になっている。
 function hasValidKnownEntryShape(
   value: unknown,
   type: string,
@@ -197,6 +217,9 @@ function hasValidKnownEntryShape(
   }
 }
 
+// 【補足】git worktree セッション情報の検証。パス系フィールドは「絶対パスで、かつ
+// ファイルシステムに触れても安全な形」であることを要求する。トランスクリプトは外部から
+// 改ざんされ得るため、復元時に不正なパスで任意の場所を操作しないようにするセキュリティ上の防御。
 function hasValidWorktreeSession(value: unknown): boolean {
   if (!isRecord(value)) {
     return false;
@@ -244,6 +267,14 @@ function hasSafeAbsolutePath(
 /**
  * 历史 transcript 允许直接写入 runtime message，因而可能缺少持久化上下文字段。
  * Reader 只补齐图解析必需的链字段；Writer 仍始终写出完整的自描述记录。
+ *
+ * 日本語
+ * 過去のトランスクリプトでは runtime message をそのまま書き込むことが許されていたため、
+ * 永続化用のコンテキストフィールドが欠けている場合がある。
+ * Reader はグラフ解析に必要なチェーン用フィールド（parentUuid, isSidechain）だけを補い、
+ * Writer は常に完全な自己記述型レコードを書き出す。
+ *
+ * 【補足】parentUuid が無い/空文字なら null（= ルート扱い）、isSidechain が無ければ false にする。
  */
 function normalizeDecodedEntry(entry: Entry): Entry {
   if (

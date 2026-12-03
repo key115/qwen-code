@@ -37,7 +37,18 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: セッション解放時の「物理ストレージのメンバー登録解除」を検証するテスト。
+// 用語:
+//   - 論理ストレージ（ma_storage）: テナント＋storage_id で登録された名前。複数のテナント/ID が同じ物理実体を指せる（別名＝alias）
+//   - 物理ストレージ所有者（ma_storage_owner）: physical_id ごとの実体。member_count（使用中のセッション数）や mount_state を持つ
+//   - セッションの execution_storage_id: そのセッションが実際に使っている物理ストレージ（＝メンバーであることの印）
+// completeStoppedSessionRelease()（停止済みセッションの解放完了）が、
+//   (a) 自分のセッションの execution_storage_id だけを消し、同じ物理ストレージを使う隣のセッションには触れない
+//   (b) 物理所有者の行ロック（FOR UPDATE）を正しい順序で取り、他テナントの走査を妨げない
+//   (c) 身元（物理 ID・テナント・所有者行）が一致しない/凍結中（FENCED）なら解放を拒否する
+// ことを確認する。verify() は MySQL 版の persistence/JdbcRuntimeBrokerMySqlIT からも呼ばれる。
 public class JdbcPhysicalStorageReleaseTest {
+    // 【補足】H2 上で verify() の全シナリオを実行する。
     @Test
     void aliasesReleaseOnlyTheirMatchingExecutionMember() throws Exception {
         var source = new JdbcDataSource();
@@ -48,6 +59,14 @@ public class JdbcPhysicalStorageReleaseTest {
         verify(source);
     }
 
+    // 【補足】検証シナリオ一覧:
+    //   1. verifyCleanupOrdering: 通常/SSH/LOST の 3 パターンで、ロック待ちと後片付けの順序を確認
+    //   2. shared: 同じ物理ストレージを隣のセッション（neighbor）と共有（member_count=2）→ 自分の分だけ解除される
+    //   3. matched: 通常の解放。物理ストレージの別名登録（2 件）は削除されない
+    //   4. frozen: 所有者が FENCED（移行中で凍結）→ 新規バインディング作成もセッション受付も workspace_migrating で拒否
+    //   5. mismatched: セッションが別の物理 ID を指している → workspace_close_identity_unverified で拒否、何も消さない
+    //   6. missing: 所有者行が無い → 拒否 / 7. wrongScope: 論理ストレージのテナントが違う → 拒否
+    //   拒否時は unreleased() で、セッションが RELEASING のまま（解放完了扱いになっていない）ことも確認する。
     public static void verify(DataSource source) throws Exception {
         ManagedSchema.initialize(source);
         verifyCleanupOrdering(source, false, false);
@@ -67,6 +86,7 @@ public class JdbcPhysicalStorageReleaseTest {
             assertEquals(shared.physical, shared.text("SELECT execution_storage_id FROM ma_runtime_session WHERE binding_id = ? AND runtime_session_id = 'neighbor'",
                     shared.binding.getBindingId().getBytes(StandardCharsets.UTF_8)));
         }
+        // 【補足】シナリオ 3〜7（各 Fixture は新しいテナント ID で独立したデータを作る）。
         Fixture matched = new Fixture(source);
         assertEquals(RuntimeSessionRecord.State.RELEASED, matched.release().getState());
         assertNull(matched.member());
@@ -142,6 +162,15 @@ public class JdbcPhysicalStorageReleaseTest {
         wrongScope.unreleased();
     }
 
+    // 【補足】解放処理が物理所有者の行ロックを待つ間の振る舞いを検証する。
+    // 手順:
+    //   (1) lost=true なら、バインディングに喪失の証拠（ジャーナル喪失・書き込み停止）を付けて LOST 経路（releaseLost）を使う
+    //   (2) 別接続 holder で所有者行を FOR UPDATE でロックし、トランザクションを開いたままにする
+    //   (3) 別スレッドで解放処理を開始。CleanupDataSource が「所有者行のロック要求を発行した」瞬間を通知する
+    //   (4) ロック待ちの間でも、holder 側はセッション行を FOR UPDATE NOWAIT（待たずに即ロック）で取得できる
+    //       ＝解放処理は所有者行より先にセッション行をロックしていない（ロック順序が所有者→メンバーで統一されている）
+    //   (5) 解放処理はまだ終わっていない。holder をコミットすると解放が完了し、execution_storage_id が null になる
+    // 無いと困ること: ロック順序が逆だと、所有者を握った別テナントの処理とデッドロックする。
     private static void verifyCleanupOrdering(DataSource source, boolean ssh, boolean lost) throws Exception {
         var observing = new CleanupDataSource(source);
         var fixture = new Fixture(observing, ssh);
@@ -196,6 +225,9 @@ public class JdbcPhysicalStorageReleaseTest {
                 original.getBindingId().getBytes(StandardCharsets.UTF_8)));
     }
 
+    // 【補足】本物の DataSource に委譲しつつ、ma_storage_owner を physical_id で FOR UPDATE する SQL の実行を検知するラッパー。
+    // armed=true の後にそのクエリが executeQuery されると ownerRequested（CountDownLatch: 待ち合わせ用カウンター）を 0 にし、
+    // テストスレッドが「解放処理がロック待ちに入った」ことを知れるようにする。volatile はスレッド間で値を確実に見せるため。
     private static final class CleanupDataSource extends DelegatingDataSource {
         private final CountDownLatch ownerRequested = new CountDownLatch(1);
         private volatile boolean armed;
@@ -233,6 +265,14 @@ public class JdbcPhysicalStorageReleaseTest {
         }
     }
 
+    // 【補足】テストデータ一式を作るヘルパー。コンストラクターで次の状態を作る:
+    //   1. 同じ物理 ID を指す論理ストレージを 2 つ登録（"first" は別テナント名義、"second" は本テナント）
+    //   2. 物理所有者行を READY で作る（名義は "first" 側のテナント）
+    //   3. バインディング作成 → 実体検証済み（ssh なら ssh-process・ハンドル v1、それ以外は local-process・v2）
+    //   4. セッション "original" を ACQUIRING → READY → RELEASING（解放中）へ
+    //   5. バインディングを DRAINING にしてドレイン完了の受領書（drain receipt）を付ける＝「停止済み」状態
+    //   6. セッションを物理ストレージのメンバーにし、member_count=1 にする
+    // これで release()（completeStoppedSessionRelease）をすぐ呼べる状態になる。
     private static final class Fixture {
         private final DataSource source;
         private final String tenant = UUID.randomUUID().toString();
@@ -344,6 +384,7 @@ public class JdbcPhysicalStorageReleaseTest {
             execute("UPDATE ma_storage_owner SET member_count = 1 WHERE physical_id = ?", physical);
         }
 
+        // 【補足】以下は SQL を直接実行する小さなヘルパー群（1 列目の文字列取得 / 件数取得 / 更新）。
         private String text(String sql, Object parameter) throws Exception {
             try (var connection = source.getConnection();
                     var statement = connection.prepareStatement(sql)) {
@@ -367,15 +408,18 @@ public class JdbcPhysicalStorageReleaseTest {
                     physical, storageKind);
         }
 
+        // 【補足】テスト対象の処理本体。停止済みバインディング上のセッション解放を完了させる。
         private RuntimeSessionRecord release() {
             return bindings.completeStoppedSessionRelease(sessions, executions, session, binding);
         }
 
+        // 【補足】セッション "original" が現在メンバーになっている物理 ID（解除済みなら null）。
         private String member() throws Exception {
             return text("SELECT execution_storage_id FROM ma_runtime_session WHERE binding_id = ?"
                     + " AND runtime_session_id = 'original'", binding.getBindingId().getBytes(StandardCharsets.UTF_8));
         }
 
+        // 【補足】解放が拒否された場合に、セッションが RELEASING のまま残っていることを確認する。
         private void unreleased() {
             assertEquals(
                     RuntimeSessionRecord.State.RELEASING,

@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 過去のセッション（会話履歴）を一覧から選んで再開・削除・プレビューする
+// 「セッションブラウザー」画面（/resume や起動オプション --resume の検索で開く）。
+// - 呼び出し元: DialogManager.tsx の <SessionBrowser ...>（開閉は hooks/useSessionBrowser.ts が管理）。
+// - 構成: useSessionBrowserState（状態の集約）→ useLoadSessions（一覧の読み込み）→
+//   useSessionBrowserInput（キー操作）→ SessionBrowserView（描画）。小部品は ./SessionBrowser/ 配下。
+// - 表示範囲は 3 軸で切り替えられる: プロジェクト（現在のリポジトリ / 全プロジェクト）、
+//   ワークツリー（現在 / 全 git worktree）、ブランチ（全て / 現在のブランチ）。
+// - セッション情報の取得・読み込みは utils/sessionUtils.ts の SessionSelector が行う。
 import type React from 'react';
 import {
   useState,
@@ -247,10 +255,13 @@ export interface SessionBrowserState {
   setHasLoadedFullContent: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実体は単なる文字列で、
+// 列挙した値以外を代入するとコンパイルエラーになる。
 export type WorktreeScope = 'current' | 'all';
 export type BranchScope = 'all' | 'current';
 export type ProjectScope = 'current-repo' | 'all-projects';
 
+// 【補足】プレビュー表示中のセッションと、その本文の読み込み状態（読み込み中 / 結果 / エラー）。
 export interface SessionPreviewState {
   session: SessionInfo;
   loading: boolean;
@@ -258,12 +269,18 @@ export interface SessionPreviewState {
   error?: string;
 }
 
+// 【補足】一覧のページング用の定数。
+// - MAX_SESSIONS_PER_PAGE: 端末が大きくても 1 ページに出す上限件数。
+// - SESSION_BROWSER_RESERVED_ROWS: 見出し・ヒント・枠線など一覧以外が使う行数。端末の高さからこれを引いて件数を求める。
+// - SESSION_ITEM_ROW_HEIGHT / SEARCH_...: 1 件あたりの行数（タイトル + メタ情報 + 空行。検索中は抜粋行が増えて 4 行）。
+// - PREFIX_COLUMN_WIDTH: 選択カーソル（❯）用の左端の列幅。
 const MAX_SESSIONS_PER_PAGE = 20;
 const SESSION_BROWSER_RESERVED_ROWS = 13;
 const SESSION_ITEM_ROW_HEIGHT = 3;
 const SEARCH_SESSION_ITEM_ROW_HEIGHT = 4;
 const PREFIX_COLUMN_WIDTH = 2;
 
+// 【補足】ファイルサイズを B / KB / MB の表記にする。小数第 1 位が 0 なら省く（例: 2048 → "2 KB"、1536 → "1.5 KB"）。
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   const kilobytes = bytes / 1024;
@@ -274,6 +291,8 @@ function formatFileSize(bytes: number): string {
   return `${megabytes.toFixed(1).replace(/\.0$/, '')} MB`;
 }
 
+// 【補足】ESM では import 文はファイル内のどこに書いても先頭で読み込まれる（巻き上げ / hoisting）ため、
+// 定義の途中にある import でも動作は変わらない。
 import {
   SearchModeDisplay,
   NoResultsDisplay,
@@ -305,6 +324,8 @@ const MatchSnippetDisplay = ({
     return null;
   }
 
+  // 【補足】表示するのは最初の一致箇所だけ。残りの件数は「+N more」として後ろに付ける。
+  // 発言者（あなた / モデル）を色分けしたラベルを先頭に置き、一致部分は赤の太字で強調する。
   const firstMatch = session.matchSnippets[0];
   const rolePrefix =
     firstMatch.role === 'user'
@@ -366,6 +387,8 @@ const SessionItem = ({
   formatRelativeTime: (dateString: string, style: 'short' | 'long') => string;
 }): React.JSX.Element => {
   const i18n = useI18nService();
+  // 【補足】ページ内の位置にページ先頭位置（startIndex）を足して、全体での位置に変換し、選択中かを判定する。
+  // 現在使用中のセッション（isCurrentSession）は再開できないので灰色で無効表示にする。
   const originalIndex =
     state.startIndex + state.visibleSessions.indexOf(session);
   const isActive = originalIndex === state.activeIndex;
@@ -392,6 +415,8 @@ const SessionItem = ({
     titleSuffix += ` ${i18n.get('session.loop')}`;
   }
 
+  // 【補足】2 行目のメタ情報: 相対時刻（例: "3h ago"）・ブランチ・サイズ。
+  // ファイルサイズが分かればそれを、分からなければメッセージ件数を「サイズ」の代わりに表示する。
   const age = formatRelativeTime(session.lastUpdated, 'short');
   const size =
     session.fileSize === undefined
@@ -534,6 +559,9 @@ const SessionList = ({
   formatRelativeTime: (dateString: string, style: 'short' | 'long') => string;
 }): React.JSX.Element => {
   const i18n = useI18nService();
+  // 【補足】全ワークツリー・全プロジェクトを表示しているときは、別の場所のセッションが混ざるため、
+  // 選択中セッションのパス（表示用パス → 履歴のプロジェクトルート → 元のワークツリーの順に採用）を一覧の上に出す。
+  // wrap="truncate-start" で長いパスは先頭側を省略し、末尾（ディレクトリ名）が見えるようにする。
   const selectedSession =
     state.filteredAndSortedSessions[state.activeIndex] ?? null;
   const selectedPath =
@@ -597,6 +625,9 @@ export const useSessionBrowserState = (
   currentGitBranch?: string,
   initialAllProjectSessions: SessionInfo[] | null = null,
 ): SessionBrowserState => {
+  // 【補足】React の useState は「[現在値, 更新関数]」のペアを返す。ここで画面の全状態を宣言し、
+  // 最後に 1 つの SessionBrowserState オブジェクトにまとめて返す（子コンポーネントへはこの state だけを渡す）。
+  // 引数の initial* は主にテストで初期状態を与えるためのもの。
   const [sessionScopes, setSessionScopes] = useState<SessionScopes>({
     current: initialSessions,
     all: initialAllSessions,
@@ -607,6 +638,7 @@ export const useSessionBrowserState = (
   const [allProjectSessions, setAllProjectSessions] = useState<
     SessionInfo[] | null
   >(initialAllProjectSessions);
+  // 【補足】ブランチは開いた時点の値で固定する（更新関数を受け取らない）。開いている間にブランチが変わっても絞り込み条件はぶれない。
   const [branchFilter] = useState(currentGitBranch);
   const [branchScope, setBranchScope] = useState<BranchScope>('all');
   const [loading, setLoading] = useState(initialLoading);
@@ -629,6 +661,8 @@ export const useSessionBrowserState = (
   const [preview, setPreview] = useState<SessionPreviewState | null>(null);
   const { rows: terminalRows } = useTerminalSize();
 
+  // 【補足】一覧には「再開可能な」セッションだけを出すため、いま使用中のセッションを除外する。
+  // その後、プロジェクト範囲・ワークツリー範囲に応じて表示元の一覧（sessions）を選ぶ。
   const resumableSessionScopes = useMemo<SessionScopes>(
     () => ({
       current: sessionScopes.current.filter(
@@ -654,6 +688,8 @@ export const useSessionBrowserState = (
     (session) => session.sourceWorktreePath,
   );
 
+  // 【補足】範囲切り替え系の関数。切り替えると一覧の中身が変わるので、選択位置とスクロールを先頭に戻す。
+  // 別ワークツリーのセッションが無い場合や、ブランチが不明な場合は切り替えても意味がないので何もしない。
   const toggleWorktreeScope = useCallback(() => {
     if (!hasCrossWorktreeSessions) return;
     setWorktreeScope((scope) => (scope === 'current' ? 'all' : 'current'));
@@ -674,6 +710,8 @@ export const useSessionBrowserState = (
     setScrollOffset(0);
   }, [branchFilter]);
 
+  // 【補足】表示用の一覧を作るパイプライン: (1) ブランチで絞る → (2) 検索語で絞る → (3) 並べ替える。
+  // 依存する値が変わったときだけ再計算する（useMemo）。
   const filteredAndSortedSessions = useMemo(() => {
     const branchFilteredSessions =
       branchScope === 'current' && branchFilter
@@ -698,6 +736,8 @@ export const useSessionBrowserState = (
     }
   }, [searchQuery]);
 
+  // 【補足】端末の高さから 1 ページに入る件数を計算する（最低 1 件、最大 MAX_SESSIONS_PER_PAGE 件）。
+  // 例: 端末 40 行、通常表示（1 件 3 行）なら floor((40 - 13) / 3) = 9 件。
   const totalSessions = filteredAndSortedSessions.length;
   const sessionItemRowHeight = searchQuery
     ? SEARCH_SESSION_ITEM_ROW_HEIGHT
@@ -712,12 +752,16 @@ export const useSessionBrowserState = (
     ),
   );
 
+  // 【補足】絞り込みで件数が減ったとき、選択位置が範囲外にならないよう末尾に寄せる。
   useEffect(() => {
     setActiveIndex((currentIndex) =>
       Math.max(0, Math.min(currentIndex, totalSessions - 1)),
     );
   }, [totalSessions]);
 
+  // 【補足】選択位置が常に画面内に見えるようスクロール位置を調整する。
+  // 選択がページより上なら選択位置を先頭に、下にはみ出したら選択位置が最下行になるようずらす。
+  // maxOffset で、末尾付近で空行ばかりのページにならないよう上限も設ける。
   useEffect(() => {
     setScrollOffset((currentOffset) => {
       const maxOffset = Math.max(0, totalSessions - sessionsPerPage);
@@ -816,6 +860,10 @@ const useLoadSessions = (
     setHasLoadedFullContent,
   } = state;
 
+  // 【補足】読み込み関数は 2 種類:
+  // - loadSessionScopes: 現在のリポジトリのセッション（現在ワークツリー分と全ワークツリー分）を読み込む。
+  // - loadAllProjectSessions: 保存されている全プロジェクトのセッションを読み込む（Ctrl+A で初めて必要になる）。
+  // includeFullContent=true のときは検索・メッセージ数ソートのために本文まで読む（重いので必要時のみ）。
   const loadSessionScopes = useCallback(
     async (includeFullContent: boolean) => {
       const sessionSelector = new SessionSelector(config);
@@ -848,6 +896,9 @@ const useLoadSessions = (
     [projectScope, loadAllProjectSessions, loadSessionScopes],
   );
 
+  // 【補足】初回表示時に軽量な一覧（本文なし）を読み込む。成功・失敗にかかわらず最後に loading を解除する。
+  // useEffect のコールバック自体は async にできない（戻り値はクリーンアップ関数でなければならない）ため、
+  // 内部で async 関数を定義して呼んでいる。
   useEffect(() => {
     const loadSessions = async () => {
       try {
@@ -863,6 +914,9 @@ const useLoadSessions = (
     loadSessions();
   }, [loadSessionScopes, setLoading, setError]);
 
+  // 【補足】遅延読み込み（lazy loading）: 検索語が入力された、またはメッセージ数で並べ替えた時点で初めて
+  // 本文を含む完全な情報を読み直す。一度読めば hasLoadedFullContent=true になり再読み込みしない
+  // （検索語を消すと useSessionBrowserState 側でフラグが戻る）。起動を速く保つための工夫。
   useEffect(() => {
     const loadFullContent = async () => {
       const needsFullSessionDetails =
@@ -888,6 +942,7 @@ const useLoadSessions = (
     setError,
   ]);
 
+  // 【補足】削除後などに、現在の表示範囲の一覧を同じ詳細度（本文の有無）で読み直す。
   const reloadVisibleSessions = useCallback(async () => {
     try {
       await loadVisibleSessions(hasLoadedFullContent);
@@ -896,6 +951,10 @@ const useLoadSessions = (
     }
   }, [hasLoadedFullContent, loadVisibleSessions, setError]);
 
+  // 【補足】「現在のリポジトリ ⇔ 全プロジェクト」の切り替え。
+  // - 全プロジェクト → 現在のリポジトリ: 範囲を戻すだけ（全文フラグは戻して必要なら再読み込みさせる）。
+  // - 現在のリポジトリ → 全プロジェクト: まだキャッシュが無い、または検索中で本文が必要なら読み込んでから切り替える。
+  //   読み込み中はローディング表示にし、失敗したらエラー表示にする。
   const toggleProjectScope = useCallback(async () => {
     if (projectScope === 'all-projects') {
       selectProjectScope('current-repo');
@@ -945,6 +1004,8 @@ export const useMoveSelection = (state: SessionBrowserState) => {
     setScrollOffset,
   } = state;
 
+  // 【補足】delta だけ選択を動かす（負なら上、正なら下）。範囲外にならないよう 0〜末尾に収め、
+  // 選択位置が画面外に出たらスクロール位置も合わせる。PageUp/Down は delta=±1 ページ分で呼ばれる。
   return useCallback(
     (delta: number) => {
       const newIndex = Math.max(
@@ -985,6 +1046,7 @@ export const useCycleSortOrder = (state: SessionBrowserState) => {
       'messages',
       'name',
     ];
+    // 【補足】date → messages → name → date … と循環させる（% で末尾から先頭に戻る）。
     const currentIndex = orders.indexOf(sortOrder);
     const nextIndex = (currentIndex + 1) % orders.length;
     setSortOrder(orders[nextIndex]);
@@ -1025,13 +1087,26 @@ export const useSessionBrowserInput = (
   const keyMatchers = useKeyMatchers();
   const i18n = useI18nService();
   const getUiText = i18n.get;
+  // 【補足】削除処理が実行中かどうか。state ではなく ref にしているのは、連打されたときに
+  // 再描画を待たず即座に二重実行を防ぐため（state の更新は次の描画まで反映されない）。
   const deleteInFlightRef = useRef(false);
   /** 预览解析代次：关闭/切换/确认后，迟到结果不再接管，并归还其恢复租约。 */
+  // （上の中国語コメントの訳）プレビュー読み込みの世代番号。閉じる・切り替える・確定した後に遅れて届いた結果は
+  // 採用せず、その結果が確保していた再開用のリース（lease、一時的な占有権）を返却する。
+  // 【補足】プレビューの非同期読み込みの競合対策:
+  // - previewRequestRef: リクエストごとに増やす番号。完了時に番号が変わっていれば「古い結果」とみなして捨てる。
+  // - previewOwnerRef: 現在のプレビューを所有する読み込み。AbortController（中断用のコントローラー）と、
+  //   読み込み結果（resolved）を持つ。resolved.resumeAttempt は「このセッションを再開しようとしている」ことを示す
+  //   ロックのようなもので、使わないなら finish() で必ず解放しないと、他から同じセッションを再開できなくなる。
   const previewRequestRef = useRef(0);
   const previewOwnerRef = useRef<{
     controller: AbortController;
     resolved?: SessionSelectionResult;
   } | null>(null);
+  // 【補足】現在のプレビューを破棄する: 世代番号を進め、読み込み中なら abort() で中断し、
+  // 読み込み済みなら resumeAttempt.finish() で再開用のロックを解放する。
+  // 下の useEffect(() => cancelPreview, ...) は、コンポーネントのアンマウント時（画面を閉じたとき）に
+  // クリーンアップとして cancelPreview を呼ぶための書き方（コールバックが関数を返すとそれが後始末になる）。
   const cancelPreview = useCallback(() => {
     previewRequestRef.current++;
     const owner = previewOwnerRef.current;
@@ -1041,6 +1116,11 @@ export const useSessionBrowserInput = (
   }, []);
   useEffect(() => cancelPreview, [cancelPreview]);
 
+  // 【補足】削除確認中に Enter が押されたときの処理。
+  // 1. 確認待ちのセッションが無い、または実行中なら何もしない。
+  // 2. 対象が見つからない・使用中のセッションなら確認状態を解除して終わる（使用中のセッションは削除させない）。
+  // 3. onDeleteSession（実際の削除）→ 成功したら一覧を再読み込みして確認状態を解除、失敗したらエラーを表示。
+  // 4. 最後に実行中フラグを戻す。
   const confirmDelete = useCallback(() => {
     if (!state.pendingDeleteSessionId || deleteInFlightRef.current) return;
     const selectedSession = state.filteredAndSortedSessions.find(
@@ -1077,9 +1157,14 @@ export const useSessionBrowserInput = (
           const { session, resolved } = state.preview;
           previewRequestRef.current++;
           // 确认后由恢复流程持有租约，卸载预览不能再取消它。
+          // （上の中国語コメントの訳）確定後はリースの所有権を再開処理に渡すので、プレビューを閉じても取り消してはならない。
           previewOwnerRef.current = null;
           // 预览租约超过恢复时限会自行失效；此时重新解析，不能把已结束的 attempt
           // 当作仍可接管的候选交给恢复流程。
+          // （上の中国語コメントの訳）プレビューのリースは再開の制限時間を過ぎると自動で失効する。その場合は解析し直す。
+          // 既に終了した attempt を、まだ引き継げる候補として再開処理に渡してはならない。
+          // 【補足】つまり失効していれば onResumeSession(session) だけを渡して再開側に読み直させ、
+          // 有効なら読み込み済みの resolved も渡して二重読み込みを省く。
           if (resolved.resumeAttempt?.signal.aborted) {
             onResumeSession(session);
           } else {
@@ -1097,6 +1182,9 @@ export const useSessionBrowserInput = (
     [state, onResumeSession, cancelPreview],
   );
 
+  // 【補足】第 3 引数は有効フラグ。このダイアログには「プレビュー / 検索 / 一覧移動」の 3 モードがあり、
+  // それぞれのハンドラーを同じ 'Dialog' コンテキストに登録しつつ、現在のモードのものだけを有効にしている。
+  // !!x は値を真偽値に変換する JS の慣用句。
   useRegisterActionHandlers('Dialog', previewHandlers, !!state.preview);
 
   // ---- Search mode action handlers ----
@@ -1146,6 +1234,8 @@ export const useSessionBrowserInput = (
 
   // Search mode rawHandlers → fallback
   // 検索モードの生のキー入力はフォールバックで扱う。
+  // 【補足】検索モードでの文字入力: Backspace で 1 文字削除、それ以外の 1 行テキスト入力は検索語に追加する。
+  // 検索語が変わると結果が変わるので、選択位置とスクロールを先頭に戻す。
   const searchFallback = useCallback(
     (key: Key) => {
       if (key.name === 'backspace') {
@@ -1202,6 +1292,8 @@ export const useSessionBrowserInput = (
   // 一覧の移動モードの操作ハンドラー
   const navHandlers = useMemo<Record<string, ActionHandler>>(
     () => ({
+      // 【補足】一覧移動モードの Esc: 削除確認中なら確認を取り消す（削除実行中は無視）、そうでなければ画面を閉じる。
+      // Enter: 削除確認中なら削除を実行、そうでなければ選択中のセッションを再開する。
       'dialog:escape': () => {
         if (state.pendingDeleteSessionId) {
           if (deleteInFlightRef.current) return true;
@@ -1274,6 +1366,12 @@ export const useSessionBrowserInput = (
         if (!selectedSession) return true;
 
         // 换预览前归还上一次解析结果占用的恢复名额。
+        // （上の中国語コメントの訳）プレビューを切り替える前に、前回の解析結果が占有していた再開枠を返却する。
+        // 【補足】プレビューの読み込み手順:
+        // 1. 新しい AbortController を持つ所有者を登録し、世代番号を進める（request に控える）。
+        // 2. まず loading=true でプレビュー画面を表示する。
+        // 3. 読み込み完了時、世代番号が変わっていれば（閉じた・切り替えた）結果を捨ててロックを解放する。
+        // 4. 最新なら結果（またはエラー）をプレビューに反映する。
         cancelPreview();
         const owner: NonNullable<typeof previewOwnerRef.current> = {
           controller: new AbortController(),
@@ -1318,6 +1416,8 @@ export const useSessionBrowserInput = (
         state.setShowShortcutHelp((visible) => !visible);
         return true;
       }
+      // 【補足】以下は vim 風のショートカット: g=先頭、G=末尾、s=並べ替え基準の切替、r=昇順/降順の反転、
+      // /=検索開始、q=閉じる、x=削除確認、u/d=半ページ上下。
       if (key.sequence === 'g') {
         state.setActiveIndex(0);
         state.setScrollOffset(0);
@@ -1492,6 +1592,7 @@ export const useSessionBrowserInput = (
   // because this hook runs outside BTD's HintRegistryProvider)
   // このフックは BaseTabDialog の HintRegistryProvider の外にあるため、navHints は useRegisterHints で登録せず、下の戻り値で返す。
 
+  // 【補足】プレビュー表示中のヒント。読み込み済みなら Enter で再開できることを示す。
   const previewHints = useMemo((): ShortcutHint[] => {
     const hints: ShortcutHint[] = [];
     if (state.preview?.resolved) {
@@ -1511,6 +1612,8 @@ export const useSessionBrowserInput = (
     return hints;
   }, [state.preview, getUiText]);
 
+  // 【補足】現在のモードに応じて返すヒントを選ぶ。優先順位は 削除確認 → プレビュー → 検索 → 一覧移動。
+  // 削除実行中はどのキーも受け付けないのでヒントを空にする。
   if (state.pendingDeleteSessionId) {
     if (state.isDeletingSession) return [];
     return [
@@ -1534,6 +1637,9 @@ export const useSessionBrowserInput = (
       : navHints;
 };
 
+// 【補足】描画専用のコンポーネント。state の内容に応じて表示を切り替える:
+// プレビュー → 読み込み中 → エラー → 再開できるセッションなし → 通常の一覧（削除確認・検索欄を含む）。
+// 状態を持たず props だけで描画するので、テストでは useSessionBrowserState で作った state を渡して検証できる。
 export function SessionBrowserView({
   state,
   onExit,
@@ -1549,6 +1655,9 @@ export function SessionBrowserView({
   const isPreviewVisible = state.preview !== null;
   const previousPreviewVisibleRef = useRef(isPreviewVisible);
 
+  // 【補足】一覧 ⇔ プレビューの切り替え時だけ、Ink に画面（トランスクリプト）全体の描き直しを依頼する。
+  // 表示内容の高さが大きく変わるため、古い描画が残らないようにする目的と考えられる【推測】。
+  // useLayoutEffect は描画の確定直前に同期的に実行される useEffect の変種。
   useLayoutEffect(() => {
     if (previousPreviewVisibleRef.current === isPreviewVisible) return;
     previousPreviewVisibleRef.current = isPreviewVisible;
@@ -1680,6 +1789,8 @@ export function SessionBrowserView({
   );
 }
 
+// 【補足】外部に公開する本体。各フックを組み合わせるだけで、描画は SessionBrowserView に任せる。
+// DialogManager.tsx から config・現在のブランチ・初期検索語と、再開・削除・終了のコールバックを受け取る。
 export function SessionBrowser({
   config,
   currentGitBranch,
@@ -1704,6 +1815,7 @@ export function SessionBrowser({
   );
   const moveSelection = useMoveSelection(state);
   const cycleSortOrder = useCycleSortOrder(state);
+  // 【補足】選択したセッションの会話本文を読み込む関数（プレビューで使う）。signal で途中中断できる。
   const resolveSelectedSession = useCallback(
     (session: SessionInfo, signal?: AbortSignal) =>
       new SessionSelector(config).resolveSelectedSession(session, signal),

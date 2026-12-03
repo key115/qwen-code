@@ -28,6 +28,28 @@
  * ```tsx
  * import { WebShellTranscript } from '@qwen-code/web-shell/transcript';
  * ```
+ *
+ * 日本語
+ * `@qwen-code/web-shell` の「会話履歴（transcript）表示専用」エントリポイント。
+ *
+ * 対話型シェルを含まない、読み取り専用の会話履歴レンダラーだけを公開する。
+ * `App`、入力欄（composer）、エディタ/ターミナルの外枠は含まない。会話履歴の描画だけを行う
+ * バンドラー（例: `@qwen-code/web-templates` の `/export html` 文書レンダラー）は、
+ * パッケージのルートではなくこのサブパスを import しなければならない。そうしないと
+ * 対話用のランタイムまで出力に含まれてしまう。
+ *
+ * 既知の残課題: デーモンの React ランタイムから完全には切り離せていない。`MessageList` は
+ * `McpStatusMessage`・`TasksStatusMessage` やアーティファクトのターン出力を描画し、それらが
+ * 厳格な `useDaemonActions` / `useDaemonWorkspace` フックを呼ぶため、それらの Provider ガードが
+ * `dist/transcript.js` に含まれる。切り離しは #11100 で対応予定。アーティファクト（ビルド成果物）の
+ * テストは、デーモンランタイムが存在しないことではなく、特定のパッケージ境界を検証している。
+ *
+ * ペイロードを小さく保つのに、パッケージルートの import や偶然の tree shaking（未使用コード除去）に
+ * 頼らないこと。詳細は
+ * `docs/design/2026-07-14-chat-record-daemon-transcript-block-projection.md` を参照。
+ *
+ * 【補足】package.json の exports で "./transcript" サブパスがこのファイルのビルド結果
+ * （dist/transcript.js）に対応付けられ、vite.lib.config.ts の --mode transcript でビルドされる。
  */
 
 export { WebShellTranscript } from './components/WebShellTranscript';

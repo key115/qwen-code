@@ -6,6 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: WorkspaceAccess（Workspace に対するアクセス権の列挙型）の単体テスト。
+// 権限は OWNER > OPERATOR > READER > NONE の順に強く、atLeast(required) は「required 以上の権限か」を返す。
+// 同じ権限同士は true（READER.atLeast(READER)）、null を渡すと IllegalArgumentException になることを確認する。
+// この比較は Workspace の操作ごとの認可チェックで使われるため、順序を誤ると権限昇格の不具合につながる。
 class WorkspaceAccessTest {
     @Test
     void ranksRolesInGrantOrder() {

@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /skills で開く「スキル一覧ダイアログ」。スキル（SKILL.md で定義された、AI エージェントに
+// 追加の手順や知識を与えるパッケージ）を提供元（project / user / built-in / plugin / managed=企業管理）ごとのタブで一覧表示し、
+// 有効/無効の切り替え、詳細画面（SkillDetailView.tsx）への遷移、新規スキル作成の依頼を行う。
+// - 描画元: DialogManager.tsx（uiState.isSkillBrowserOpen が true のとき）
+// - データ取得: core の SkillManager（config.getSkillManager()）から検出済みスキルと読み込みエラーを取得
+// - 有効/無効の保存: utils/skillSettings.ts（設定ファイルへ書き込み）、企業管理スキルは config.setManagedSkillEnabled
+// - 新規作成: 入力された要望を `/skill-creator ...` というプロンプトにして onCreateSkill へ渡し、AI に作らせる
 import type React from 'react';
 import { useState, useCallback, useMemo, useEffect } from 'react';
 import { Box, Text } from 'ink';
@@ -40,6 +47,8 @@ import {
 // ─── Types ───────────────────────────────────────────────────────────────────
 // ─── 型 ───────────────────────────────────────────────────────────────────
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列で、ここに列挙した値以外を代入すると
+// コンパイルエラーになる。タブのキーとスキルの提供元の両方に使う。
 export type SkillSourceTabKey =
   | 'project'
   | 'user'
@@ -47,6 +56,8 @@ export type SkillSourceTabKey =
   | 'plugin'
   | 'managed';
 
+// 【補足】一覧・詳細画面の表示用に、core のスキル定義から必要な項目だけを取り出した型。
+// SkillDetailView.tsx や UIState（選択中スキルの受け渡し）でも使われる。
 export interface SkillDisplayInfo {
   name: string;
   displayName?: string;
@@ -71,6 +82,8 @@ export interface SkillDisplayInfo {
   alsoDefinedAt?: string[];
 }
 
+// 【補足】onOpenConfig: スキルで Enter を押したとき詳細画面を開く。onCreateSkill: 作成用プロンプトを送信する（任意）。
+// onExit: ダイアログを閉じる。いずれも DialogManager.tsx から UI アクションが渡される。
 export interface SkillBrowserProps {
   config: Config;
   settings: LoadedSettings;
@@ -80,7 +93,7 @@ export interface SkillBrowserProps {
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
-// ─── 定数 ──────────────────────────────────────────────────────────────
+// ─── 定数の定義 ──────────────────────────────────────────────────────────────
 
 const MAX_ITEMS_TO_SHOW = 8;
 
@@ -89,6 +102,7 @@ const MAX_ITEMS_TO_SHOW = 8;
 // 一覧下部の詳細欄は2行を使う。
 // 1行目は区切りの空行、2行目は一時的な状態メッセージか、選択中のスキルの説明を表示する。
 const LIST_FOOTER_HEIGHT = 2;
+// 【補足】一覧の先頭に差し込む「+ 新規スキル」行の特別なキー。実在のスキルのキー（名前:提供元:場所）と衝突しない値にしている。
 const CREATE_SKILL_KEY = '__create_new_skill__';
 
 /** Scope metadata for skill creation */
@@ -100,8 +114,11 @@ const SCOPE_META: Record<'project' | 'user', { label: string; path: string }> =
   };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-// ─── 補助関数 ─────────────────────────────────────────────────────────────────
+// ─── 補助関数（ヘルパー） ─────────────────────────────────────────────────────────────────
 
+// 【補足】スキルがどのタブに属するか（提供元）を決める。判定順は
+// 1. managed（企業管理）フラグ → 2. SkillManager が付けた source → 3. isBuiltin / pluginName →
+// 4. 配置パスがユーザーのスキル用ディレクトリ配下なら user → 5. それ以外は project。
 function inferSkillSource(skill: {
   source?: string;
   isBuiltin?: boolean;
@@ -135,6 +152,10 @@ function inferSkillSource(skill: {
   return 'project';
 }
 
+// 【補足】SkillManager から表示用データを作る。同名スキルが複数の場所にある場合、実際に使われるのは
+// 優先順位の高い 1 つだけ（getAllSkills が返すもの）。それ以外は「shadowed（隠された）」として、無効表示にし、
+// どの提供元に隠されたか（shadowedBy）を付ける。
+// 例: project と user に同名 "review" があり project が勝つなら、user 側は shadowedBy='project' になる。
 function loadSkillDisplayInfo(config: Config): SkillDisplayInfo[] {
   const skillManager = config.getSkillManager();
   if (!skillManager) return [];
@@ -155,6 +176,8 @@ function loadSkillDisplayInfo(config: Config): SkillDisplayInfo[] {
     string,
     { location: string; source: SkillSourceTabKey }
   >();
+  // 【補足】企業管理（managed）スキルは小文字に正規化した名前をキーにして登録する（大文字小文字を区別しない扱い【推測】）。
+  // 下の検索でも、元の名前で見つからなければ小文字名で引き直している。
   for (const skill of skillManager.getAllSkills()) {
     activeSkills.set(skill.managed ? skill.name.toLowerCase() : skill.name, {
       location: skill.location,
@@ -201,6 +224,8 @@ export function SkillBrowser({
   const { columns: terminalWidth } = useTerminalSize();
   const { openConfigErrorDetail } = useUIActions();
 
+  // 【補足】settingsNonce は「再読み込みのきっかけ」用のカウンター。有効/無効を切り替えたら +1 し、
+  // それを依存配列に持つ useEffect / useMemo がスキル一覧と読み込みエラーを取り直す（値そのものに意味はない）。
   const [skills, setSkills] = useState<SkillDisplayInfo[]>([]);
   const [settingsNonce, setSettingsNonce] = useState(0);
   const [activeSourceTab, setActiveSourceTab] =
@@ -282,6 +307,9 @@ export function SkillBrowser({
     };
   }, [skills, activeSourceTab, skillErrors]);
 
+  // 【補足】選択中タブのスキルを、共通の一覧部品 SettingsListPanel が扱う SettingsDialogItem 形式に変換する。
+  // 右側の表示値は「● enabled / ○ disabled / ◌ shadowed」+「[shadowed by …]」+ 警告マーク ⚠ の組み合わせ。
+  // key は「名前:提供元:場所」で、同名スキルが複数あっても一意になるようにしている。
   const skillItems: SettingsDialogItem[] = useMemo(() => {
     const warningsByName = buildWarningsByName(skillErrors);
 
@@ -364,6 +392,11 @@ export function SkillBrowser({
         setStatusMessage('Plugin skills cannot be toggled individually.');
         return;
       }
+      // 【補足】切り替え処理は提供元で分岐する:
+      // 1. 企業管理スキル → config.setManagedSkillEnabled で切り替え（失敗したらエラー文を下部に表示）
+      // 2. それ以外 → 提供元に対応する設定スコープ（project ならプロジェクト設定、それ以外の user / built-in はユーザー設定）の
+      //    無効化リストに追加/削除し、config.reloadSkills() で SkillManager に反映させる
+      // どちらも最後に settingsNonce を進めて一覧を再読み込みする。
       const skill = findSkillByKey(key);
       if (!skill || skill.shadowedBy) return;
       const managed = config.getManagedSkillResource(skill.name);
@@ -416,6 +449,8 @@ export function SkillBrowser({
     [findSkillByKey, onOpenConfig],
   );
 
+  // 【補足】一覧で Enter が押されたときの処理。「+ 新規スキル」行なら作成モードへ、エラー行ならエラー詳細へ、
+  // 通常のスキルなら詳細画面へ進む。true を返すと「このキーは処理済み」として SettingsListPanel 側の既定処理を止める。
   const handleListKeyPress = useCallback(
     (key: Key, currentItem: SettingsDialogItem | undefined): boolean => {
       if (keyMatchers[Command.RETURN](key) && currentItem) {
@@ -454,7 +489,7 @@ export function SkillBrowser({
   }, [createQueryBuffer]);
 
   // ─── Render ───────────────────────────────────────────────────────────────
-  // ─── 描画 ───────────────────────────────────────────────────────────────
+  // ─── 描画する部分 ───────────────────────────────────────────────────────────────
 
   if (skills.length === 0) {
     return (
@@ -468,6 +503,9 @@ export function SkillBrowser({
   // 作成モード。
   // スキルの説明を入力する。
 
+  // 【補足】作成モードではスキル自体をこの画面で作らない。入力された要望を
+  // 「/skill-creator Create a new <scope>-level skill (in <保存先>)…」という文字列にして onCreateSkill に渡し、
+  // 通常のチャット入力として AI に送る（skill-creator スキルが SKILL.md を書き出す）。空入力は送信しない。
   if (isCreateMode) {
     const scopeKey = activeSourceTab === 'project' ? 'project' : 'user';
     const { label: scopeLabel, path: scopePath } = SCOPE_META[scopeKey];
@@ -511,6 +549,9 @@ export function SkillBrowser({
   // 一覧画面。
   // 取得元のタブを備えた SettingsListPanel を表示する。
 
+  // 【補足】minItemSlots に全タブ中の最大件数を渡すのは、タブを切り替えたときに一覧の高さが変わって
+  // 画面がガタつくのを防ぐため。onItemToggle は Promise を返す処理を呼ぶが、例外は握りつぶしている（.catch(() => {})）。
+  // 下部のフッターには一時メッセージがあればそれを、なければ選択中スキルの説明を表示する。
   return (
     <BaseTabDialog
       title="Skills"

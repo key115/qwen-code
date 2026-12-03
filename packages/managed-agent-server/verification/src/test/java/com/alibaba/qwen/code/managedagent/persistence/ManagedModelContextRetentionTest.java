@@ -13,7 +13,13 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: セッションの恒久退役時の削除処理 ManagedSessionRetirementStore.deleteOwnerBatch() が、
+// ホスト型モデルのコンテキスト使用量の観測記録（domain = hosted_context_usage のセッションレコード。
+// 本人だけが見られる非公開の観測データ）も削除対象に含めていることを検証する単体テスト。
 class ManagedModelContextRetentionTest {
+    // 【補足】退役済みセッションに、使用量リソース（ma_resource）・それを指すセッションレコード・リソース参照（ma_resource_ref）を
+    // 直接 INSERT しておき、1 バッチ実行すると、レコードと参照は消えるがリソース本体は残ることを確認する。
+    // リソース本体は参照が外れた後に別の回収処理（GC）が消す設計のため、ここでは「参照を手放す」ところまでを検証している。
     @Test
     void existingRetirementReleasesThePrivateObservationAndItsResourceReference() {
         var source = new JdbcDataSource();

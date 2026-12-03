@@ -52,6 +52,20 @@ import { useTaskRegistryVersion } from './useTaskRegistryState.js';
 import { useAnchoredWindow } from './useAnchoredWindow.js';
 import type { HistoryItem } from '../types.js';
 
+// 【補足】このファイルの役割: メイン画面に表示する会話履歴（確定済みの履歴 + ストリーミング中の保留項目）を、
+// 描画用の React 要素へ組み立てるフック。描画そのものは components/MainContent.tsx が行う（唯一の呼び出し元）。
+// データの流れ:
+//   1. uiState.history（確定済み履歴）のうち末尾側だけを useAnchoredWindow で切り出す（長い会話での描画負荷対策）。
+//   2. reorderHistoryItems → collapseReadOnlyGroups で並べ替え・連続する読み取り専用ツールの集約を行う。
+//   3. projectHistoryForDisplay で「最初の thinking か」「ツールグループの境界か」などの表示用の属性を付ける。
+//   4. もう一度 useAnchoredWindow で表示件数を絞り、HistoryItemDisplay の要素配列（historyItems）を作る。
+//   5. 最後のユーザー入力までを staticHistoryItems、それ以降を lastResponseHistoryItems に分ける。
+//   6. 保留中（ストリーミング中）の項目は pendingItems として別に組み立てる。
+// 代替画面バッファ（alternate buffer）/ ターミナルバッファ使用時は、仮想スクロール用の virtualizedData を使う。
+// サブエージェントの記録表示中は、メインの内容をそのエージェントの記録に差し替えるための情報も返す。
+
+// 【補足】memo() は props が変わらない限り再描画しないコンポーネントを作る（Java には直接の対応なし）。
+// 比較関数 areHistoryItemPropsEqual で「再描画が必要か」を判定し、長い履歴の再描画コストを抑える。
 const MemoizedHistoryItemDisplay = memo(
   HistoryItemDisplay,
   areHistoryItemPropsEqual,
@@ -85,6 +99,7 @@ export function useConversationContent() {
     createStablePendingHistoryState(uiState.conversationKey),
   );
 
+  // 【補足】アプリ全体のイベント（AppEvent.ScrollToBottom）を受けて、仮想スクロールのリストを末尾までスクロールする。
   useEffect(() => {
     const handleScroll = () => {
       scrollableListRef.current?.scrollToEnd();
@@ -149,6 +164,8 @@ export function useConversationContent() {
       ),
     [collapsedHistory, suppressNarrationFlags, previousRawHistoryItem],
   );
+  // 【補足】最後のユーザー入力（通常のプロンプトまたはシェルコマンド）の位置を後ろから探す。
+  // これより前を「静的な履歴」、後ろを「直近の応答」として分けるために使う。
   const lastUserPromptIndex = useMemo(() => {
     for (let i = collapsedHistory.length - 1; i >= 0; i--) {
       const type = collapsedHistory[i].type;
@@ -173,6 +190,9 @@ export function useConversationContent() {
   const mainScreenHistoryStartIndex = mainScreenHistoryWindow.startIndex;
   const renderedAugmentedHistory = mainScreenHistoryWindow.items;
 
+  // 【補足】保留中の項目は、ストリーミング中に中身が更新されても React の key（識別子）が変わらないよう、
+  // reconcileStablePendingHistory()（../utils/stablePendingHistory.ts）で安定した key を割り当て直す。
+  // key が変わると React は要素を作り直すため、ちらつきや無駄な再描画の原因になる。
   const pendingHistoryState = useMemo(
     () =>
       reconcileStablePendingHistory(
@@ -198,6 +218,8 @@ export function useConversationContent() {
     staticAreaMaxItemHeight,
     MAX_MAIN_SCREEN_HISTORY_ITEM_HEIGHT,
   );
+  // 【補足】アシスタントのメッセージの最大表示行数。詳細表示（transcript 画面）なら無制限、
+  // 代替画面バッファ使用時と通常のメイン画面とで別の上限を使う。
   const assistantLineLimit = isDetailedTranscript
     ? undefined
     : isAlternateBufferOrTerminalBuffer
@@ -311,6 +333,8 @@ export function useConversationContent() {
     ],
   );
 
+  // 【補足】仮想スクロールリスト（VirtualizedList）用のデータ。先頭にヘッダー、中間に履歴、末尾に保留中の項目の
+  // 3 種類の要素を並べる。`as const` は 'header' などを string ではなく文字列リテラル型として扱わせるための指定。
   const virtualizedData = useMemo(
     () => [
       { type: 'header' as const },
@@ -363,6 +387,8 @@ export function useConversationContent() {
   const activeTranscriptKey = shouldRenderAgentTranscript
     ? `${uiState.conversationScreen}:agent:${viewedAgentTask.id}`
     : `${uiState.conversationScreen}:main`;
+  // 【補足】表示対象（メイン会話 ↔ サブエージェントの記録、画面種別）が変わったら、Ink の
+  // requestTranscriptReplacement() で画面上の記録の描き直しを要求する（ターミナルにすでに出力した内容を入れ替えるため）。
   const previousTranscriptKeyRef = useRef(activeTranscriptKey);
   const { requestTranscriptReplacement } = useApp();
   useLayoutEffect(() => {

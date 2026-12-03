@@ -15,16 +15,31 @@ import {
   jsonRpcErrorToHttpStatus,
 } from '../../src/daemon/acpTransportUtils.js';
 
+// 【補足】このファイルの役割: src/daemon/AcpWsTransport.ts（WebSocket 1 本で ACP を話す
+// DaemonTransport 実装）と、HTTP 版と共有する src/daemon/acpTransportUtils.ts のユニットテスト。
+// 本物の WebSocket サーバーは使わず、globalThis.WebSocket / globalThis.fetch を
+// 偽物（FakeWebSocket など）に差し替えて検証する。差し替えたグローバルは finally や
+// afterEach で必ず元に戻す（他のテストへの影響を防ぐため）。
+
 // ---------------------------------------------------------------------------
 // Since real WebSocket testing is impractical, we test:
 // 1. Constructor & static properties
 // 2. The route matching + response synthesis used by AcpWsTransport
 // 3. Dispose behavior
 // 4. acpTransportUtils shared helpers
+//
+// 日本語
+// 本物の WebSocket を使ったテストは現実的でないため、次の点をテストする:
+// 1. コンストラクタと固定プロパティ
+// 2. AcpWsTransport が使うルート照合とレスポンス合成
+// 3. dispose の挙動
+// 4. acpTransportUtils の共有ヘルパー
 // ---------------------------------------------------------------------------
 
 describe('AcpWsTransport', () => {
   // ---- Static properties ------------------------------------------------
+  // ---- 固定プロパティ ----
+  // 【補足】WS 版は supportsReplay が false（切断中のイベント再送＝リプレイに対応しない）。
 
   describe('static properties', () => {
     it('type is "acp-ws"', () => {
@@ -47,6 +62,7 @@ describe('AcpWsTransport', () => {
   });
 
   // ---- Constructor ------------------------------------------------------
+  // ---- コンストラクタ ----
 
   describe('constructor', () => {
     it('stores wsUrl and optional token', () => {
@@ -59,6 +75,11 @@ describe('AcpWsTransport', () => {
       t2.dispose();
     });
 
+    // 【補足】GET /capabilities は ACP の initialize 応答を流用せず、REST の /capabilities を
+    // 通常の fetch で取得して返すこと（features などデーモン固有の情報は REST 側にしかないため）。
+    // FakeWebSocket は接続直後に onopen を呼び、送られた要求には initialize 風の応答を返す偽物。
+    // queueMicrotask() は「現在の処理が終わった直後」にコールバックを実行させる関数で、
+    // 本物の WebSocket のイベントが非同期に届く様子を真似ている。
     it('uses REST capabilities instead of the ACP initialize envelope', async () => {
       const originalWebSocket = globalThis.WebSocket;
       const originalFetch = Object.getOwnPropertyDescriptor(
@@ -132,6 +153,7 @@ describe('AcpWsTransport', () => {
       }
     });
 
+    // 【補足】fetch が存在しない環境（古い実行環境など）でもコンストラクタ自体は例外を投げないこと。
     it('constructs when globalThis.fetch is undefined', () => {
       const originalFetch = Object.getOwnPropertyDescriptor(
         globalThis,
@@ -147,6 +169,9 @@ describe('AcpWsTransport', () => {
       }
     });
 
+    // 【補足】REST の /capabilities が 200 でも中身がデーモンの形式でなければ採用せず、
+    // ACP initialize の結果から作った最小限の能力情報（features: []）にフォールバックすること。
+    // 一方 401 などの HTTP エラーはそのまま呼び出し元に返す（認証エラーを隠さない）。
     it('falls back for a malformed 200 and preserves REST errors', async () => {
       const originalWebSocket = globalThis.WebSocket;
       const originalFetch = Object.getOwnPropertyDescriptor(
@@ -186,6 +211,8 @@ describe('AcpWsTransport', () => {
       });
       // A reverse proxy / SPA answering 200 with a body that is not the
       // daemon capabilities envelope must not be accepted as one.
+      // リバースプロキシや SPA（シングルページアプリ）が、デーモンの capabilities 形式ではない
+      // 本文で 200 を返してきても、それを capabilities として受け入れてはならない。
       const restFetch = vi
         .fn<typeof globalThis.fetch>()
         .mockResolvedValueOnce(
@@ -229,6 +256,9 @@ describe('AcpWsTransport', () => {
     });
   });
 
+  // 【補足】接続済みトランスポートでのセッション操作のテスト。beforeEach で FakeWebSocket を
+  // 差し込み、送信された JSON-RPC フレームを frames 配列に記録して検査する。
+  // initialize にだけ応答を返し、それ以外（session/prompt など）には応答しない。
   describe('connected session transport', () => {
     let original: PropertyDescriptor | undefined;
     let frames: Array<Record<string, unknown>>;
@@ -278,6 +308,8 @@ describe('AcpWsTransport', () => {
       else Reflect.deleteProperty(globalThis, 'WebSocket');
     });
 
+    // 【補足】イベントが来ない購読でも waitForEventStream() が解決し、プロンプト送信を
+    // ブロックしないこと（HTTP 版の同名テストと対になる）。
     it('unblocks prompt submission on an idle ACP WebSocket subscription', async () => {
       const client = new DaemonClient({ baseUrl: 'http://daemon', transport });
       const session = new DaemonSessionClient({
@@ -294,6 +326,8 @@ describe('AcpWsTransport', () => {
       }
     });
 
+    // 【補足】DaemonClient.cancel() の取り消し理由（cancelReason）とクライアント ID が、
+    // session/cancel 通知の params._meta に両方載ること。
     it('preserves both explicit cancellation reason and header client identity', async () => {
       const client = new DaemonClient({ baseUrl: 'http://daemon', transport });
       await client.cancel('s-1', 'client-1', { cancelReason: 'interrupted' });
@@ -312,6 +346,10 @@ describe('AcpWsTransport', () => {
       ]);
     });
 
+    // 【補足】it.each は同じテストを引数違いで繰り返す vitest の機能（JUnit の
+    // @ParameterizedTest に相当）。進行中の session/prompt を AbortController で中断すると、
+    // 理由の有無にかかわらず cancelReason='interrupted' の session/cancel 通知が送られ、
+    // 呼び出し元の Promise は AbortError で reject されることを確認する。
     it.each([
       [undefined, 'interrupted'],
       ['caller stopped', 'interrupted'],
@@ -345,6 +383,7 @@ describe('AcpWsTransport', () => {
   });
 
   // ---- dispose() --------------------------------------------------------
+  // ---- dispose()（後片付け）: dispose 後は fetch も subscribeEvents も例外になる ----
 
   describe('dispose()', () => {
     it('sets connected to false', () => {
@@ -378,10 +417,13 @@ describe('AcpWsTransport', () => {
 
 // ---------------------------------------------------------------------------
 // acpTransportUtils — shared by both AcpWsTransport and AcpHttpTransport
+// acpTransportUtils — AcpWsTransport と AcpHttpTransport の両方が使う共通ヘルパー
 // ---------------------------------------------------------------------------
 
 describe('acpTransportUtils', () => {
   // ---- matchRoute -------------------------------------------------------
+  // ---- matchRoute: HTTP メソッド + パス → JSON-RPC メソッド（とパスパラメータ）の照合 ----
+  // 【補足】一致しなければ null を返し、トランスポートは 404 を合成する。
 
   describe('matchRoute', () => {
     it('POST /session → session/new', () => {
@@ -431,6 +473,7 @@ describe('acpTransportUtils', () => {
   });
 
   // ---- synthesizeResponse -----------------------------------------------
+  // ---- synthesizeResponse: JSON-RPC の結果から擬似的な HTTP Response を作る ----
 
   describe('synthesizeResponse', () => {
     it('creates a response with the given status', () => {
@@ -464,6 +507,8 @@ describe('acpTransportUtils', () => {
   });
 
   // ---- jsonRpcErrorToHttpStatus -----------------------------------------
+  // ---- jsonRpcErrorToHttpStatus: JSON-RPC 標準エラーコード → HTTP ステータスの変換 ----
+  // 【補足】DaemonClient は HTTP ステータスでエラー種別を判断するため、この対応表が重要。
 
   describe('jsonRpcErrorToHttpStatus', () => {
     it('-32600 (invalid request) → 400', () => {
@@ -498,13 +543,23 @@ describe('acpTransportUtils', () => {
 // These are tested via the exported MAX_GENERATOR_QUEUE_SIZE constant
 // behavior description; we verify the constant indirectly via route table
 // since the queue is internal.
+//
+// 日本語
+// イベントキューの上限とセッションによる絞り込みの挙動。
+// これらはエクスポートされた MAX_GENERATOR_QUEUE_SIZE 定数の挙動説明を通じてテストする
+// ことになっている。キューは内部実装なので、定数はルート表を通じて間接的に確認する。
+// 【注意: 実装との差異】下の describe は実際にはルート照合（matchRoute）しか検証しておらず、
+// キュー上限やセッション絞り込みのテストは含まれていない。
 // ---------------------------------------------------------------------------
 
 describe('AcpWsTransport – route mapping used by fetch()', () => {
   // These tests verify that the URL→method mapping the transport would
   // use at runtime is correct. In a real scenario, `fetch()` calls
   // `matchRoute()` internally.
+  // これらのテストは、トランスポートが実行時に使う URL → メソッドの対応が正しいことを
+  // 確認する。実際の動作では `fetch()` が内部で `matchRoute()` を呼ぶ。
 
+  // 【補足】cancel は応答を待たない「通知」（JSON-RPC の id なし）として扱われる。
   it('POST /session/:id/cancel is a notification', () => {
     const result = matchRoute('/session/s1/cancel', 'POST');
     expect(result).not.toBeNull();

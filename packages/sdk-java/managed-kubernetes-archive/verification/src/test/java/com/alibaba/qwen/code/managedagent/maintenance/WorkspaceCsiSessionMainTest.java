@@ -66,7 +66,18 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: WorkspaceCsiSessionMain（オペレーターが CSI 専用の「プライベート」セッションを作成する
+// 保守コマンド。create() で DB にセッションを作り、そのセッションを特定のランタイム要求キー（runtime_request_key）に
+// 固定（pin）する）と、作られたプライベートセッションが通常の API 経由の変更から守られていることを確認するテスト。
+// 【補足】主な検証観点:
+// - 作成は冪等（同じ冪等キーなら同じ結果を返し、DB を変えない）で、並行実行しても 1 件だけ作られる。
+// - 作成時点ではワーカー・ターン・ランタイム binding などを一切作らず、物理ストレージの所有者も変えない。
+// - ワークスペースの設定・権限・ストレージ登録が想定と違えば、何も残さずに拒否する（部分的な作成をしない）。
+// - 作成済みのプライベートセッションに対する従来の変更系メソッド（ターン追加など）はすべて
+//   csi_managed_mutation_unavailable（409）で拒否され、どのテーブルも変わらない。
+// DB は H2（MySQL 互換）に Flyway でスキーマを作成。
 class WorkspaceCsiSessionMainTest {
+    // 【補足】本番と同じ厳格な JSON 設定（キー重複・未知プロパティ・末尾トークンを拒否）。
     private final ObjectMapper json = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
@@ -77,6 +88,8 @@ class WorkspaceCsiSessionMainTest {
     private ManagedAgentProperties properties;
     @TempDir Path temporary;
 
+    // 【補足】CSI ストレージを登録し、ワークスペース（世代 3、CSI 退役用の設定・ポリシー参照）と
+    // actor の OPERATOR 権限を用意する。エージェントのリビジョンは reviewed-agent/1 に固定。
     @BeforeEach
     void setUp() {
         source = new DriverManagerDataSource("jdbc:h2:mem:csi-create-" + UUID.randomUUID()
@@ -99,6 +112,14 @@ class WorkspaceCsiSessionMainTest {
                         + " VALUES ('tenant', 'workspace', ?, 'OPERATOR')", ManagedWorkspaceRegistry.actorKey("tenant", "actor"));
     }
 
+    // 【補足】検証内容:
+    // 1. 初回作成で、出力公開用のテナントガード行が作られ、セッション ID は UUID、セッション行には CSI 用ツールプロファイル・
+    //    ランタイム要求キー・ワークスペース世代・ストレージ ID・設定参照・作成者/所有者が記録される。
+    // 2. 保存された情報から元の CSI ランタイム要求を復元でき、分離キー＝セッション ID、作業ディレクトリ＝/workspace になる。
+    // 3. その後エージェントのリビジョンやワークスペースの設定を変えても、同じ冪等キーの再実行は replayed=true で同じ結果を返し、
+    //    セッション行もテナントガードも物理所有者も変わらない（作成時の値に固定されている）。
+    // 4. ターン・binding・ランタイムセッション・ツール実行・セッションヘッドは作られず、受領記録・イベントストリーム・
+    //    session.created イベントがそれぞれ 1 件だけ作られる。
     @Test
     void createsAnOriginalPinBeforeAnyWorkerOrTurnAndReplaysWithoutChangingIt() {
         assertThat(count("ma_tenant_guard")).isZero();
@@ -147,6 +168,9 @@ class WorkspaceCsiSessionMainTest {
         assertThat(jdbc.queryForObject("SELECT event_type FROM ma_public_event", String.class)).isEqualTo("session.created");
     }
 
+    // 【補足】検証内容: プライベート CSI セッションを親にして子セッションを作成（insert / replay）しようとすると
+    // child_parent_unavailable で拒否され、セッション・受領記録・イベント・ターンのいずれも変化しないこと。
+    // pin されていない子セッション経由で CSI ストレージに触れられてしまう抜け道を塞ぐため。
     @Test
     void privateCsiParentCannotCreateAnUnpinnedChildSession() {
         var original = create(request("parent"));
@@ -176,6 +200,9 @@ class WorkspaceCsiSessionMainTest {
         assertEmpty("ma_turn");
     }
 
+    // 【補足】検証内容: サービス層（ManagedAgentService.createChildSession）でも、プライベート親は
+    // ハーネスへの問い合わせ（isWorkspaceFilesAvailable）や子セッションの挿入より前に拒否されること。
+    // ストアとハーネスはモックで、呼ばれていないことを verify(never()) で確認する。
     @Test
     void privateCsiParentIsRefusedBeforePublicChildAdmissionOrHarnessLookup() {
         var original = create(request("parent"));
@@ -207,6 +234,8 @@ class WorkspaceCsiSessionMainTest {
                         anyString(), any());
     }
 
+    // 【補足】検証内容: 同じ冪等キーで 2 スレッドが同時に作成しても、同じセッション ID・ランタイム要求キーを受け取り、
+    // 片方だけが新規（replayed=false）、もう片方は再実行扱いになること。セッション・受領記録・イベントは 1 件ずつ。
     @Test
     void concurrentCreatorsCommitOneOriginalSession() throws Exception {
         var gate = new CyclicBarrier(2);
@@ -230,12 +259,16 @@ class WorkspaceCsiSessionMainTest {
         assertThat(count("ma_public_event")).isEqualTo(1);
     }
 
+    // 【補足】検証内容: 冪等キーが違えば別のセッションになり、ランタイム要求キー（＝ランタイムの権限範囲）も別になること。
     @Test
     void differentIdempotencyKeysProduceDifferentSessionAuthority() {
         assertThat(create(request("first")).runtimeRequestKey()).isNotEqualTo(create(request("second")).runtimeRequestKey());
         assertThat(count("ma_session")).isEqualTo(2);
     }
 
+    // 【補足】検証内容: ストレージ ID・設定参照・ポリシー参照・状態・権限ロール・アクター・ストレージ登録リビジョンの
+    // いずれかが想定と違えば作成を拒否し、セッション・受領記録・イベントを一切残さないこと（毎回元に戻して次のケースを試す）。
+    // X'6f74686572' は "other" の 16 進表記。最後に、未対応のリビジョン指定（unsupported）も unsupported_feature で拒否されることを確認する。
     @Test
     void refusesRegistrationStoragePolicyPermissionAndRevisionChangesWithoutPartialCreate() {
         String[] changes = {
@@ -278,6 +311,8 @@ class WorkspaceCsiSessionMainTest {
         assertEmpty("ma_session", "ma_request_receipt");
     }
 
+    // 【補足】検証内容: 同じ冪等キーで内容の違う要求は idempotency_conflict で拒否されること。
+    // また保存済みのランタイム要求キー（pin）が改ざんされていれば、再実行は workspace_unavailable で拒否されること。
     @Test
     void refusesChangedRequestAndCorruptedPinOnReplay() {
         var first = create(request("replay"));
@@ -295,6 +330,8 @@ class WorkspaceCsiSessionMainTest {
         assertThat(first.sessionId()).isEqualTo(jdbc.queryForObject("SELECT session_id FROM ma_session", String.class));
     }
 
+    // 【補足】検証内容: セッション挿入が DB 制約違反で失敗した場合、受領記録・イベントなど作成コマンド全体がロールバックされること。
+    // CHECK 制約をテスト中に追加して、title が reject の行の挿入を失敗させている。
     @Test
     void failedInsertRollsBackTheCompleteCreationCommand() {
         jdbc.execute(
@@ -311,6 +348,8 @@ class WorkspaceCsiSessionMainTest {
                 "ma_event_stream");
     }
 
+    // 【補足】検証内容: 同じ冪等キーで既に通常の（pin なしの）作成コマンドが存在すれば idempotency_conflict で拒否されること。
+    // また呼び出し側のトランザクション内では実行できず、新しいトランザクションを要求すること。
     @Test
     void cannotJoinAnUnboundCommandOrCallerTransaction() {
         new TransactionTemplate(manager).executeWithoutResult(status -> store().insertSessionCommand("tenant", "actor",
@@ -322,6 +361,8 @@ class WorkspaceCsiSessionMainTest {
                 .isInstanceOf(IllegalStateException.class).hasMessage("Private CSI CREATE requires a fresh transaction"));
     }
 
+    // 【補足】検証内容: CSI 用ワークスペースで通常の公開セッション作成を行うと 409 workspace_unavailable で拒否され、
+    // どのテーブルにも行が増えず、ストレージ所有者も変わらないこと（CSI ストレージを通常セッションに流用させない）。
     @Test
     void ordinaryWorkspaceCreationCannotBorrowUnselectedCsiStorage() {
         var owner = jdbc.queryForMap("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns()
@@ -345,6 +386,8 @@ class WorkspaceCsiSessionMainTest {
                 + " FROM ma_storage_owner")).isEqualTo(owner);
     }
 
+    // 【補足】検証内容: CSI ではない通常のワークスペースでは、従来どおり hosted-workspace-files/1 プロファイルで、
+    // ランタイム要求キーなし（pin なし）のセッションが作成されること（既存動作への影響がないことの確認）。
     @Test
     void ordinaryLocalCreationKeepsTheExistingProfileWithoutARequestPin() {
         jdbc.update("INSERT INTO ma_workspace (tenant_id, workspace_id, workspace_generation, storage_id,"
@@ -368,6 +411,7 @@ class WorkspaceCsiSessionMainTest {
         assertThat(jdbc.queryForObject("SELECT runtime_request_key FROM ma_session", String.class)).isNull();
     }
 
+    // 【補足】検証内容: 別 DataSource のトランザクションマネージャーを渡すと拒否され、何も作られないこと。
     @Test
     void cannotBorrowAnotherDatasourceTransaction() {
         var other = new DriverManagerDataSource("jdbc:h2:mem:csi-other-" + UUID.randomUUID(), "sa", "");
@@ -377,6 +421,7 @@ class WorkspaceCsiSessionMainTest {
         assertEmpty("ma_session", "ma_request_receipt", "ma_public_event");
     }
 
+    // 【補足】検証内容: 作業ディレクトリにサブディレクトリ（subdir）を指定した要求ファイルは、読み込みの段階で拒否されること。
     @Test
     void refusesSubdirectoriesBeforeCreation() throws Exception {
         String encoded = json.writeValueAsString(request("subdirectory"));
@@ -392,6 +437,8 @@ class WorkspaceCsiSessionMainTest {
                 "ma_request_receipt");
     }
 
+    // 【補足】検証内容: 要求ファイルの読み込みは、正しい内容なら元の Request と一致し、余分なフィールド・キー重複・
+    // 末尾の余分な JSON・null・32 KiB 超のいずれも固定メッセージで拒否すること。
     @Test
     void strictInputReaderRejectsAddedFieldsDuplicateKeysTrailingTokensAndSizeOverflow() throws Exception {
         String encoded = json.writeValueAsString(request("reader"));
@@ -407,9 +454,15 @@ class WorkspaceCsiSessionMainTest {
         assertEmpty("ma_session");
     }
 
+    // 【補足】検証内容: プライベートセッションに従来形式の操作を 1 件残した状態で、ManagedAgentStore の変更系メソッドを
+    // 1 つずつ呼び、すべて csi_managed_mutation_unavailable（409）で拒否され、全テーブルの内容が変わらないこと。
+    // @TestFactory は JUnit 5 の動的テスト機能で、メソッドごとに独立したテストケースとして結果が表示される。
     @TestFactory
     Stream<DynamicTest> refusesEveryLegacyMutationWithoutChangingAnyPersistedTable() {
         var original = create(request("legacy-boundary"));
+        // 【補足】ManagedAgentStore の変更系メソッド名の一覧。下の assert で「この一覧が実際に存在するメソッドと一致する」ことを
+        // 確認しているので、メソッドが追加・改名されたらこのテストが失敗して一覧の見直しを促す。
+        // その後、各メソッドを DynamicTest（実行時に生成されるテストケース）としてリフレクションで呼び、拒否されることを確認する。
         // A leftover legacy operation is an unsupported fact, not CSI retirement authority.
         // 残っている従来形式の操作はサポート対象外の状態を
         // 示すだけで、CSI の廃止を許可する根拠にはならない。
@@ -438,6 +491,8 @@ class WorkspaceCsiSessionMainTest {
                 }));
     }
 
+    // 【補足】検証内容: 汎用のツール公開保持ストアは、プライベートセッションに対して読み取りリースの確保も
+    // オブジェクトストレージへの書き込みも行えないこと（putIfAbsent が呼ばれない、テーブルも不変）。
     @Test
     void genericPublicationCannotAllocatePrivateReadLeasesOrPhysicalPuts() {
         var original = create(request("publication-boundary"));
@@ -451,6 +506,7 @@ class WorkspaceCsiSessionMainTest {
         assertThat(allTables()).isEqualTo(before);
     }
 
+    // 【補足】検証内容: 通常のエージェント指示（instructions）の公開処理は、プライベートセッションのリソースに書き込めないこと。
     @Test
     void ordinaryAgentInstructionPublisherCannotWritePrivateResources() {
         var original = create(request("agent-instructions"));
@@ -460,6 +516,8 @@ class WorkspaceCsiSessionMainTest {
         assertThat(allTables()).isEqualTo(before);
     }
 
+    // 【補足】検証内容: セッションのツールプロファイルが後から通常用に書き換えられても、is_csi_guard（CSI ガードフラグ）と pin は残っており、
+    // 公開イベントの追加や子セッション作成は引き続き拒否されること。プロファイル列だけで判断しない設計の確認。
     @Test
     void retainedRequestPinStillRefusesAfterAConflictingProfileChange() {
         var original = create(request("retained-pin"));
@@ -476,6 +534,8 @@ class WorkspaceCsiSessionMainTest {
         assertThat(allTables()).isEqualTo(before);
     }
 
+    // 【補足】検証内容: プロファイルを workspace-files/1 に書き換えても、セッションストアの書き込み権の直接取得（acquireWriter）は
+    // 409 csi_original_binding_unavailable で拒否され、テーブルも変わらないこと。
     @Test
     void retainedPinRefusesDirectWriterAllocationAfterAnOrdinaryProfileChange() {
         var original = create(request("direct-retained-pin"));
@@ -490,6 +550,9 @@ class WorkspaceCsiSessionMainTest {
         assertThat(allTables()).isEqualTo(before);
     }
 
+    // 【補足】検証内容: 処理待ちのプライベートセッション（従来操作やイベント、ターン）が溜まっていても、
+    // 通常セッションの投影（materialize）・リプレイ下限の前進・ターンの dispatch・操作の配信が、プライベート分に邪魔されず
+    // （飢餓状態: starvation にならず）通常セッションを対象に進むこと。各検索は件数上限 1 で呼び、通常セッションが先頭に来ることを確認する。
     @Test
     void privateBacklogDoesNotStarveOrdinaryProjectionDispatchOrOperationWork() {
         for (int index = 0; index < 3; index++) {
@@ -557,6 +620,8 @@ class WorkspaceCsiSessionMainTest {
                 .isNull();
     }
 
+    // 【補足】リフレクションで ManagedAgentStore のメソッドを呼ぶ。引数は型ごとのダミー値で埋め、第 1 引数をテナント、
+    // メソッドごとに決まった位置（多くは 2 番目）にセッション ID を入れる。リフレクションの例外はほどいて元の例外を投げる。
     private void invokeMutation(Method method, String sessionId) {
         Object[] arguments = Arrays.stream(method.getParameterTypes()).map(type -> {
             if (type == String.class) {
@@ -608,6 +673,7 @@ class WorkspaceCsiSessionMainTest {
         }
     }
 
+    // 【補足】従来形式の CLOSE 操作（PENDING）を ma_operation に直接挿入し、「残っている古い操作」を再現する。
     private void insertLegacyOperation(String session) {
         String id = count("ma_operation") == 0 ? "unused" : UUID.randomUUID().toString();
         String scope = ManagedSessionStore.sessionScopeKey("tenant", session);
@@ -624,6 +690,8 @@ class WorkspaceCsiSessionMainTest {
                 id);
     }
 
+    // 【補足】全テーブル（47 個）の全行を JSON に変換し、行を文字列順にソートした Map を返す。
+    // 変更前後でこれを比較し、「どこにも何も書かれていない」ことを確認するためのスナップショット。CLOB は文字列に変換する。
     private Map<String, JsonNode> allTables() {
         var result = new TreeMap<String, JsonNode>();
         for (String table : jdbc.queryForList(
@@ -649,6 +717,7 @@ class WorkspaceCsiSessionMainTest {
         return result;
     }
 
+    // 【補足】プライベートセッションへの変更が 409 csi_managed_mutation_unavailable で拒否されることを確認する共通処理。
     private static void assertPrivateRefusal(org.assertj.core.api.ThrowableAssert.ThrowingCallable operation) {
         assertThatThrownBy(operation).isInstanceOf(ManagedAgentException.class).satisfies(error -> {
             var refusal = (ManagedAgentException) error;
@@ -657,25 +726,30 @@ class WorkspaceCsiSessionMainTest {
         });
     }
 
+    // 【補足】指定の冪等キーでプライベート CSI セッション作成要求を作る（ワークスペース直下を作業ディレクトリにする）。
     private com.alibaba.qwen.code.managedagent.contracts.workspace.PrivateCsiSession.Request request(String idempotencyKey) {
         return new com.alibaba.qwen.code.managedagent.contracts.workspace.PrivateCsiSession.Request(registration, "actor", idempotencyKey, null, null,
                 new WorkspaceSelection("workspace", "."));
     }
 
+    // 【補足】テスト対象の WorkspaceCsiSessionMain.create() を呼ぶ短縮ヘルパー。
     private com.alibaba.qwen.code.managedagent.contracts.workspace.PrivateCsiSession.Created create(com.alibaba.qwen.code.managedagent.contracts.workspace.PrivateCsiSession.Request request) {
         return WorkspaceCsiSessionMain.create(jdbc, manager, json, properties, request);
     }
 
+    // 【補足】同じ DB を使う ManagedAgentStore を作る（イベント発行は何もしないラムダ）。
     private ManagedAgentStore store() {
         return com.alibaba.qwen.code.managedagent.VerificationFixtures.managedAgentStore(jdbc, json, Clock.systemUTC(), ignored -> {}, new JdbcManagedWorkspaceRegistry(jdbc), properties, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
     }
 
+    // 【補足】指定テーブルがすべて空であることを確認する。
     private void assertEmpty(String... tables) {
         for (String table : tables) {
             assertThat(count(table)).as(table).isZero();
         }
     }
 
+    // 【補足】テーブルの行数。受領記録はセッション作成分、テナントガードは出力公開用のものだけを数える。
     private int count(String table) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM " + table
                         + ("ma_request_receipt".equals(table)

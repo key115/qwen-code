@@ -15,6 +15,10 @@
 // エラータブなどに表示する PluginError のメッセージと対処法を整形する。
 // React のコンポーネントは含まず、文字列を返す純粋関数だけを提供する。
 
+// 【補足】このファイルの役割: 上記のとおり、プラグイン関連エラーの表示文字列を作るユーティリティ。
+// - 利用箇所: installedPluginPresentation.ts（formatErrorMessage）、ErrorsTab.tsx など。
+// - PluginError は `type` プロパティで種類を判別する共用体型で、switch の case ごとに
+//   error.authType や error.pluginId など種類固有のプロパティへ型安全にアクセスできる。
 import {
   type PluginError,
   getPluginErrorMessage,
@@ -36,6 +40,8 @@ import {
 export function formatErrorMessage(error: PluginError): string {
   const base = getPluginErrorMessage(error);
   const source = error.source ? ` [${error.source}]` : '';
+  // 【補足】`'plugin' in error` で、plugin プロパティを持つ種類のエラーかを判定してから参照する。
+  // 例: "Manifest invalid [marketplace:acme] (plugin: foo)"
   const plugin =
     'plugin' in error && error.plugin ? ` (plugin: ${error.plugin})` : '';
   return `${base}${source}${plugin}`;
@@ -99,6 +105,9 @@ export function getErrorGuidance(error: PluginError): string | null {
 // ---------------------------------------------------------------------------
 // エラーの分類
 
+// 【補足】分類の意味: transient = ネットワークや認証など再試行で直る可能性がある一時的な失敗、
+// marketplace = マーケットプレイス側の問題、config = プラグイン内の設定・コンポーネントの問題、
+// plugin = それ以外（プラグイン本体の問題）。
 export type ErrorCategory = 'transient' | 'marketplace' | 'plugin' | 'config';
 
 /**

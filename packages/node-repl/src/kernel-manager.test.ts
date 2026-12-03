@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: kernel-manager.ts の NodeReplKernelManager（JavaScript カーネルを子プロセスで
+// 起動・管理し、セルの実行・キャンセル・リセット・破棄を行うホスト側クラス）の結合テスト。
+// mcp-server.ts の `js` / `js_reset` ツールはこのクラスの exec() / reset() を呼ぶだけなので、
+// REPL の振る舞いの大半はここで検証される。テストごとに一時ディレクトリ（workDir）を cwd にした
+// 新しいマネージャーを作り（beforeEach）、終了後に dispose してディレクトリを消す（afterEach）。
+// 主な検証対象:
+// - セル間の変数（バインディング）の引き継ぎ・クロージャの共有・スコープ規則
+// - エラー時の部分コミット、キャンセル/タイムアウト時のセル開始時点への巻き戻し
+// - タイムアウトやハングしたカーネルの強制終了と置き換え、子孫プロセスの後片付け
+// - Computer Use（cua）セッションの非同期破棄、モジュールルートの追加、出力・画像の扱い
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -18,6 +28,8 @@ import {
 } from './kernel-manager.js';
 import { NodeReplSecurityPolicy } from './security-policy.js';
 
+// 【補足】EXEC_TIMEOUT は 1 セルの実行タイムアウト、TEST_TIMEOUT は 1 テスト全体のタイムアウト（ミリ秒）。
+// 実際に子プロセスを起動するため、vitest の既定（5 秒）より長くしている。
 const EXEC_TIMEOUT = 15_000;
 const TEST_TIMEOUT = 60_000;
 const PNG_BASE64 =
@@ -26,6 +38,9 @@ const PNG_BASE64 =
 let workDir: string;
 let manager: NodeReplKernelManager;
 
+// 【補足】実行結果からテキストイベントだけを取り出す。`(event): event is NodeReplTextEvent => ...` は
+// 型ガード（type guard）で、filter の結果の型を NodeReplTextEvent[] に絞り込める
+// （Java ならキャストが必要なところを、コンパイラが自動で型を狭める）。
 function textEvents(outcome: NodeReplExecOutcome): NodeReplTextEvent[] {
   return outcome.events.filter(
     (event): event is NodeReplTextEvent => event.type === 'text',
@@ -36,6 +51,8 @@ function texts(outcome: NodeReplExecOutcome): string[] {
   return textEvents(outcome).map((event) => event.text);
 }
 
+// 【補足】workDir を cwd・一時ルート・読み取り可能ルートにしたマネージャーを作る。
+// overrides で policy / readableRoots / preloadCua だけ差し替えられる（Pick で選べる項目を限定している）。
 function makeManager(
   overrides: Partial<
     Pick<KernelManagerOptions, 'policy' | 'readableRoots' | 'preloadCua'>
@@ -51,6 +68,8 @@ function makeManager(
   });
 }
 
+// 【補足】root（node_modules ディレクトリ）の下に ESM パッケージ（package.json と index.js）を作り、
+// エントリーファイルのパスを返す。bare import（`import("名前")`）の解決テスト用。
 function createEsmPackage(
   root: string,
   packageName: string,
@@ -72,12 +91,25 @@ function createEsmPackage(
   return entry;
 }
 
+// 【補足】現在のマネージャーで 1 セルを実行する短縮ヘルパー。
 async function run(code: string, timeoutMs = EXEC_TIMEOUT) {
   return manager.exec({ code, timeoutMs });
 }
 
 // Starts a process from session code. It holds a connection to this test,
 // so its exit is seen even if nothing reaps it.
+//
+// 日本語
+// セッションのコード（セル）からプロセスを起動する。そのプロセスはこのテストへの接続を保持するので、
+// 誰もそのプロセスを回収（reap: 親が終了状態を受け取ること）しなくても、終了したことを検知できる。
+//
+// 【補足】手順:
+// 1. テスト側で 127.0.0.1 の空きポートに TCP サーバーを立てる。
+// 2. セル内で child_process.spawn により node を起動し、そのサーバーに接続させて setInterval で居座らせる。
+//    script 引数で追加の振る舞い（シグナル無視など）を差し込める。
+// 3. ソケットの close イベント ＝ プロセス終了とみなす（PID の存在確認だと PID 再利用やゾンビで誤判定しうる）。
+// 戻り値の exitedWithin(ms) は「ms 以内に終了したか」を返し、stop() は後始末（SIGKILL とサーバー停止）。
+// カーネルの置き換え・破棄時に、セルが起動した子孫プロセスまで確実に止まるかを確認するテストで使う。
 async function startSessionProcess(script = '') {
   const server = net.createServer();
   const connection = new Promise<net.Socket>((resolve) =>
@@ -93,6 +125,7 @@ async function startSessionProcess(script = '') {
         process.kill(pid, 'SIGKILL');
       } catch {
         // Already gone.
+        // （既に終了している）
       }
     }
     server.close();
@@ -139,6 +172,9 @@ afterEach(async () => {
   fs.rmSync(workDir, { recursive: true, force: true });
 });
 
+// 【補足】ホストの起動引数のうち、ネイティブ UI を無効にするフラグ（--no-overlay, --no-pip）だけを
+// カーネル子プロセスへ転送し、無関係な引数（--unrelated）は渡さないこと（kernel-manager.ts の ensureKernel()）。
+// カーネル内の process.argv をパッケージ経由で読み出して確認する。process.argv はテスト後に必ず元に戻す。
 it('forwards native UI disabling flags to the kernel without unrelated arguments', async () => {
   await manager.dispose();
   manager = makeManager({ preloadCua: false });
@@ -163,6 +199,10 @@ it('forwards native UI disabling flags to the kernel without unrelated arguments
 });
 
 describe('NodeReplKernelManager', () => {
+  // 【補足】グローバル cua に Symbol.asyncDispose（非同期破棄のための標準シンボル。Java の AutoCloseable#close 相当）
+  // があれば、reset() / dispose() はその完了を待ってからカーネルを終了すること。
+  // 待たずに終了すると、デスクトップ操作のセッションや押下中のキーが解放されずに残ってしまう。
+  // 30ms 待ってからマーカーファイルに書き込む偽の cua を使い、reset/dispose の直後に書き込み済みかを確認する。
   it('awaits Computer Use session cleanup on reset and disposal', async () => {
     const marker = path.join(workDir, 'cua-cleanup.txt');
     createEsmPackage(
@@ -186,6 +226,9 @@ describe('NodeReplKernelManager', () => {
     expect(fs.readFileSync(marker, 'utf8')).toBe('released\nreleased\n');
   });
 
+  // 【補足】エラーの details を診断用に文字列化するとき、getter やカスタム inspect（util.inspect.custom）を
+  // 呼び出さないこと（ユーザーコードの副作用を起こさない・そこで例外が出ても壊れない）、循環参照を扱えること、
+  // 巨大なデータがあっても長さが一定以内（4200 文字未満）に収まることを確認する。invoked が 0 のままなら呼ばれていない。
   it('preserves bounded error diagnostics without invoking getters or custom inspectors', async () => {
     const result = await run(`
       var invoked = 0;
@@ -211,6 +254,8 @@ describe('NodeReplKernelManager', () => {
     expect(texts(followUp)).toContain('0');
   });
 
+  // 【補足】code / details の getter が例外を投げても、元のエラー（message: 'original'）を失わずに報告し、
+  // 読めない項目は undefined として扱うこと。
   it('keeps the original error when optional diagnostics are unreadable', async () => {
     const result = await run(`
       var invoked = 0;
@@ -225,6 +270,8 @@ describe('NodeReplKernelManager', () => {
     expect(texts(await run('nodeRepl.write(invoked);'))).toContain('0');
   });
 
+  // 【補足】`var computer=await(await import(...))` のように空白なしで書かれた await でも、
+  // セル変換（cell-transform.ts）がトークンをくっつけて別の識別子にしてしまわず、正しく実行できること。
   it(
     'executes compact and nested await operands without merging tokens',
     async () => {
@@ -244,6 +291,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】宣言はセル間で引き継がれるが、式の値（answer + 1）は自動では出力されないこと。
+  // getBindingNames() はホスト側が把握している引き継ぎ中の変数名の一覧。
   it(
     'persists declarations without returning ordinary expressions',
     async () => {
@@ -257,6 +306,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】変数の引き継ぎがコピーではなく本物の参照であること（同じオブジェクトは === で等しく、
+  // クロージャ next() が変更する box.count も同じものを指す）。
   it(
     'preserves object identity and closure state as real references',
     async () => {
@@ -272,6 +323,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】前のセルで作ったクロージャ readX は、後のセルで x に代入した新しい値を読めること
+  // （README の「宣言されたバインディングはセル間で生きている（live）」仕様）。
   it(
     'keeps earlier closures on the same binding when later cells assign it',
     async () => {
@@ -283,6 +336,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】ヘルパー関数経由の書き込みと直接の代入が同じバインディングを共有すること（双方向）。
+  // 同じセルの中でも、代入直後にヘルパーが新しい値を読めること、var の再宣言でも追従することを確認する。
   it(
     'refreshes observation helpers and shares writes in both directions',
     async () => {
@@ -312,6 +367,9 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】分割代入（`var {value} = ...`, `var [value] = ...`）や for / for-of / for-in の var 宣言で
+  // 引き継ぎ変数に代入した場合も、クロージャ read() から新しい値が見えること。
+  // 最後に、内部用の一時変数（__qwen_repl_ で始まる名前）が利用者のバインディングとして漏れていないことも確認する。
   it(
     'keeps carried assignments live in destructuring and loop declarations',
     async () => {
@@ -356,6 +414,10 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】引き継ぎ変数 value と同名の引数・内側の変数・名前付き関数式・オブジェクトの短縮記法・
+  // catch 変数・ブロック内 let などが、JS の通常のスコープ規則どおりに解決されること。
+  // また plain() のような素の関数呼び出しで this が undefined のまま（変換で `obj.plain()` 風の呼び出しに
+  // 化けて this が変わっていない）こと、タグ付きテンプレート plain`tag` でも同様であることを確認する。
   it(
     'preserves inner scopes, parameter defaults and bare-call receivers',
     async () => {
@@ -390,6 +452,9 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】引き継ぎ変数はセル専用のスコープに置かれ、globalThis のプロパティにも、import したモジュールにも
+  // 見えないこと（モジュールからは typeof privateCell が globalThis 側の 'string'、Buffer は本物の関数に見える）。
+  // __proto__ のような特殊な名前も普通の変数として引き継げることを確認する。
   it(
     'does not expose carried bindings as globals or to imported modules',
     async () => {
@@ -414,6 +479,12 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】失敗時の巻き戻し方の違いを確認する:
+  // 1. 実行時エラー: 完了した文（value=1）までは保持し、エラーが起きた文の途中の変更（value=2）は捨てる
+  //    （文単位のチェックポイント）。
+  // 2. キャンセル（AbortController.abort()）: セル開始時の値に戻す（value=3 は捨てる → 1 のまま）。
+  // 3. タイムアウト（100ms で無限ループ）: キャンセルと同様にセル開始時の値に戻す。
+  // いずれもクロージャ read() から見える値も同じであること（実体が 1 つであること）を確認する。
   it(
     'restores live closures to error checkpoints and cell-entry cancellation values',
     async () => {
@@ -443,6 +514,10 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】strict モードの ES モジュールでは `delete x`（修飾なしの識別子の delete）は構文エラー（early error）。
+  // 変換で x が別の式に書き換えられても、このエラーが消えずに出ること（括弧やコメントで包んでも同じ）、
+  // エラー時に x が変更されないことを確認する。また `{__proto__}` の短縮プロパティは
+  // プロトタイプ設定ではなく普通の own プロパティになる、という JS の仕様が保たれることも確認する。
   it(
     'retains identifier early errors and shorthand property semantics',
     async () => {
@@ -472,6 +547,10 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】JS では `fn = () => {}` のように無名関数を代入すると、関数の name が変数名 'fn' に推論される。
+  // 変換で代入が別の形に書き換えられても name 推論が保たれること、クラスの static 初期化子で
+  // this.name を読む時点で既に 'C' になっていることを、代入・論理代入（||=）・分割代入の既定値・
+  // コメント付き括弧などの書き方で確認する。
   it(
     'preserves inferred names before class static initialization',
     async () => {
@@ -517,6 +596,7 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】式の中の複合代入（count += 2）でも引き継ぎ変数が更新され、次のセルで値が残ること。
   it(
     'commits direct assignments to carried bindings',
     async () => {
@@ -527,6 +607,7 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】トップレベル await・関数宣言・クラス宣言・分割代入による宣言が、いずれも次のセルで使えること。
   it(
     'supports top-level await, functions, classes, and destructuring',
     async () => {
@@ -545,6 +626,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】関数・クラスの宣言は代入で置き換えられる（JS の仕様どおり）が、別のセルで同名の
+  // function / class を再宣言するとエラーになり、元の値は壊れないこと。
   it(
     'keeps function and class bindings mutable but non-redeclarable',
     async () => {
@@ -571,6 +654,9 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】動的 import の結果の分割代入、var、ブロック内 var、Unicode の変数名（変量）がすべて引き継がれること。
+  // var は再宣言できるが、`\\u0061`（エスケープで書いた 'a'）で宣言した const a に対して
+  // `const a` を再宣言するとエラーになる（エスケープ表記でも同じ名前として扱われる）ことを確認する。
   it(
     'persists var, dynamic imports, and Unicode bindings',
     async () => {
@@ -603,11 +689,15 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】制御構文内の var の巻き上げ。ただし実行されなかったループ本体（for(;false;) や空配列の for-of）
+  // の var は宣言だけが巻き上がり値は undefined なので、typeof は 'undefined' になる。
   it(
     'persists control-flow var declarations across cells (hoisting)',
     async () => {
       // `var` inside a block/loop body at the top level hoists to module scope,
       // so it must survive into later cells just like a bare top-level `var`.
+      // （トップレベルのブロックやループ本体の中の `var` はモジュールスコープに巻き上がるので、
+      //   素のトップレベル `var` と同様に後のセルまで残らなければならない）
       expect(
         texts(
           await run(
@@ -640,6 +730,7 @@ describe('NodeReplKernelManager', () => {
       );
       expect(failed.status).toBe('error');
       // The hoisted var was assigned before the throw, so partial-commit keeps it.
+      // （巻き上げられた var は throw の前に代入済みなので、部分コミットで保持される）
       expect(
         texts(await run('nodeRepl.write(typeof nestedBeforeThrow);')),
       ).toEqual(['number']);
@@ -647,6 +738,10 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】セルをまたいでも 1 つのスコープ内のように振る舞うこと:
+  // - const は再代入・再宣言（const/var とも）がエラー
+  // - let は代入できるが再宣言はエラー
+  // - var は再宣言でき、初期化子なしの再宣言（var rerunnable;）では値が保たれる
   it(
     'preserves const, let, and var declaration semantics across cells',
     async () => {
@@ -678,6 +773,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】セルは ES モジュールなので export も書けるが、export 付きの宣言はそのセル内だけの変数として扱い、
+  // 次のセルには引き継がない。既存の引き継ぎ変数と同名の export 宣言はエラーにして、元の値を壊さない。
   it(
     'keeps exported declarations local to their cell',
     async () => {
@@ -724,6 +821,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】部分コミット: 例外より前に完了した文（const kept）は引き継ぎ、例外以降は捨てる。
+  // 関数宣言は本来巻き上がるが、例外以降にある ghost は引き継がれない（typeof が undefined）ことも確認する。
   it(
     'partially commits completed statements after a runtime failure',
     async () => {
@@ -742,6 +841,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】1 つの const 文に複数の宣言子（declarator）がある場合、初期化が完了した宣言子までは引き継ぎ、
+  // 初期化で例外が出た宣言子は引き継がない（文単位より細かい、宣言子単位のチェックポイント）。
   it(
     'partially commits completed declarators before a later initializer fails',
     async () => {
@@ -761,6 +862,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】構文エラー（parse）や import 先がない（link）失敗は、セルのコードが 1 文も実行される前に起きる。
+  // その場合は既存の変数に一切手を付けず、新しい変数（leaked）も作らないこと。
   it(
     'does not mutate bindings after parse or link failure',
     async () => {
@@ -776,6 +879,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】console.* と nodeRepl.write の出力が呼び出し順のまま、種類（kind）とレベル（level）付きで届くこと。
+  // 末尾の式 "four" は（通常の REPL と違い）出力されない。
   it(
     'preserves ordered explicit outputs and ignores the final expression',
     async () => {
@@ -792,6 +897,9 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】BigInt・循環参照・関数・Symbol・Error、そしてアクセスすると例外を投げる Proxy（敵対的な値）を
+  // 出力しても、文字列化が失敗せず通信（protocol.ts の JSON フレーム）も壊れないこと。
+  // 最後の文まで実行が続く（status が ok）ことで、出力処理がセルを中断していないことも確認する。
   it(
     'serializes complex and hostile values without breaking the protocol',
     async () => {
@@ -824,6 +932,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】値の表示（文字列化）でユーザー定義の getter や util.inspect.custom を呼ばないこと。
+  // 表示処理がユーザーコードを勝手に実行すると、副作用や無限ループ・情報の偽装の原因になる。
   it(
     'formats values without invoking getters or custom inspection hooks',
     async () => {
@@ -845,6 +955,7 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】nodeRepl に存在しない API（requestMeta / setResponseMeta）が勝手に生えていないことを確認する。
   it(
     'does not fabricate request or response metadata APIs',
     async () => {
@@ -856,6 +967,11 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】セル側で Object.keys・JSON.parse・Number などの組み込み関数を差し替えても、
+  // nodeRepl.getHeapStatus() のようなホスト連携（bridge）処理が影響を受けず、差し替えた関数にホスト側の値が
+  // 渡らないこと。もし渡ると、`value.constructor.constructor("return process")()` のような手口で
+  // ホスト realm の Function コンストラクタにたどり着き、process を取得できてしまう（VM 脱出の典型例）。
+  // objectKeysProbe が 'not-called' のまま ＝ 差し替えた Object.keys がホスト処理から呼ばれていない。
   it(
     'keeps host bridge values private after realm intrinsics are replaced',
     async () => {
@@ -880,6 +996,11 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】セルのグローバルから process / require / module / 内部 API（qwenSession, callHost）が直接見えないこと、
+  // Function("...") や constructor.constructor 経由の動的コード生成が EvalError で禁止されていること、
+  // WebAssembly のコンパイルも禁止されていること、エラーオブジェクト経由でもホスト側に抜けられないことを確認する。
+  // 【注意】README にあるとおり、これは OS レベルのセキュリティサンドボックスではなく、
+  // 誤用を防ぐための名前空間の分離である（import したパッケージは通常の Node 権限で動く）。
   it(
     'does not expose process globals or dynamic code generation directly',
     async () => {
@@ -906,6 +1027,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】一方で、import した通常のパッケージは親プロセスの環境変数（process.env）をそのまま使えること。
+  // セル自身からは process が見えないが、パッケージは普通の Node モジュールとして動作する。
   it(
     'gives ordinary packages the parent Node process environment',
     async () => {
@@ -933,6 +1056,10 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】setTimeout のコールバックを呼ぶとき、ホスト realm の値（引数配列や Promise の resolve 関数）が
+  // コールバック側に渡らないこと。Proxy の apply トラップで引数を、戻り値の then で resolve を覗き見て、
+  // そこから process を取得しようとする攻撃を想定している（EvalError ＝ セル realm 内で阻止された、
+  // not-called ＝ then は呼ばれなかった）。
   it(
     'does not expose host realm values while invoking timer callbacks',
     async () => {
@@ -959,6 +1086,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】node:fs や node:path などの組み込みモジュールは import できるが、process / node:process だけは
+  // 禁止されること（README の「process 以外の組み込みは import 可能」仕様）。
   it(
     'loads Node builtins while blocking direct process imports',
     async () => {
@@ -982,6 +1111,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】相対パスや、readableRoots の外にある絶対パスのローカル .mjs も import できること。
+  // 存在しないファイルは「module file not found」で分かりやすく失敗すること。
   it(
     'imports exact local ESM paths outside the workspace root',
     async () => {
@@ -1018,6 +1149,10 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】node_modules の bare パッケージは ESM・CommonJS どちらも読み込めて、Node 標準どおり
+  // 1 度読み込んだインスタンスを使い回す（シングルトン）こと。別のセルで再 import しても bump() の
+  // カウンターが 1 → 2 と続く（ローカルファイルは毎回再読み込みされるのと対照的）。
+  // createRequire で作った require からも同じ CommonJS パッケージが読めることを確認する。
   it(
     'loads ESM and CommonJS packages with Node singleton semantics',
     async () => {
@@ -1064,6 +1199,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】addModuleRoot() で登録した時点ではまだ存在しない node_modules でも、後からパッケージを
+  // インストールすれば解決できること。戻り値は正規化済みのパスと、新規追加されたか（added）。
   it(
     'resolves packages installed after their module root is registered',
     async () => {
@@ -1085,6 +1222,9 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】node_modules が別名のディレクトリ（packages）へのシンボリックリンクでも、リンク先の実パスを
+  // モジュールルートとして登録し、パッケージを解決できること。skipIf で Windows では実行しない
+  // （シンボリックリンク作成に権限が必要なため）。
   it.skipIf(process.platform === 'win32')(
     'resolves packages through a node_modules symlink with a differently named target',
     async () => {
@@ -1116,6 +1256,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】登録後にモジュールルートが別の場所へのシンボリックリンクに差し替えられたら、そのルートを無効にする。
+  // 登録時に検査した場所と違う（ワークスペース外などの）コードを読み込ませる差し替え攻撃を防ぐため。
   it.skipIf(process.platform === 'win32')(
     'revokes a module root if its canonical target changes',
     async () => {
@@ -1152,6 +1294,9 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】addModuleRoot() は実行中のセルの後ろに順番待ち（キュー）で処理される。
+  // 待っている間にパスが差し替えられた場合、実際に処理する直前に再検証して「canonical target changed」で拒否し、
+  // ルート一覧に何も追加しないこと（検査と使用の間の競合, TOCTOU 対策）。
   it.skipIf(process.platform === 'win32')(
     'revalidates a module root after earlier queued work completes',
     async () => {
@@ -1179,6 +1324,9 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】package.json だけがモジュールルート外へのシンボリックリンクでも、最終的に読み込むエントリーファイル
+  // （index.js）がルート内にあれば許可する。pnpm 等のリンク構成で正当に起こりうるため、検査対象は実際に
+  // 実行されるファイルにしている。
   it.skipIf(process.platform === 'win32')(
     'allows package metadata symlinks when the resolved entry stays in the module root',
     async () => {
@@ -1213,6 +1361,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】カーネル → ホストの段階では 2MiB のテキストや 20 枚の画像を切り捨てずにそのまま渡すこと。
+  // LLM 向けの上限（約 1 万トークン・8 枚）は後段の output-adapter.ts で適用するので、ここで二重に削らない。
   it(
     'passes 2 MiB of raw text and 20 images without legacy caps',
     async () => {
@@ -1233,6 +1383,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】ただし異常な量への安全上限として、1 セルあたり 64 枚を超えた画像はカーネル側で捨て、
+  // 捨てた枚数を imagesDropped で報告する。
   it(
     'reports image drops only after the wide child sanity limit',
     async () => {
@@ -1248,6 +1400,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】emitImage に file:// URL を渡した場合、readableRoots 内のファイルだけ読めること。
+  // 外のファイルを画像として読ませて内容を持ち出す（情報漏えい）ことを防ぐ。
   it(
     'allows image file URLs only inside readable roots',
     async () => {
@@ -1280,6 +1434,7 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】base64 として不正な data URL はエラーにし、壊れた画像イベントを出さないこと。
   it(
     'rejects malformed base64 image data URLs',
     async () => {
@@ -1293,6 +1448,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】Uint8Array の buffer / byteOffset / byteLength プロパティが（モデルが書いたコードで）
+  // 例外を投げる getter に差し替えられていても、ホスト側はそれらを呼ばずに正しくバイト列を読み取ること。
   it(
     'reads image views without invoking model-defined typed-array accessors',
     async () => {
@@ -1314,6 +1471,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】読み取り可能ルートが後から外部へのシンボリックリンクに差し替えられたら、画像の読み取りも拒否すること
+  // （モジュールルートと同じ差し替え攻撃への対策）。
   it.skipIf(process.platform === 'win32')(
     'revokes image access if a readable root changes canonical target',
     async () => {
@@ -1353,6 +1512,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】nodeRepl.getHeapStatus() が同期的にメモリ使用量を返し、pid と generation が現在のカーネルと
+  // 一致すること。各種バイト数が 0 以上の数値であることを確認する。
   it(
     'returns a synchronous heap snapshot with the current owner identity',
     async () => {
@@ -1378,6 +1539,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】1MiB の ArrayBuffer を確保すると getHeapStatus() の arrayBuffersBytes がその分以上増えること、
+  // その程度の確保ではカーネルが置き換えられない（PID が変わらない）ことを確認する。
   it(
     'reports explicit allocation changes without replacing the kernel',
     async () => {
@@ -1407,6 +1570,9 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】reset() はカーネルプロセスを終了し（PID は null、旧 PID は存在しない）、世代番号を進め、
+  // 変数を消す。ただし addModuleRoot() で登録したモジュールルートは保持され、次のセルで遅延起動された
+  // 新しいカーネルからも同じパッケージを解決できること。
   it(
     'replaces the process on reset, clears bindings, and retains roots',
     async () => {
@@ -1435,6 +1601,14 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】キャンセルしても止まらないセルからの回復を 3 パターンで確認する（$name はテスト名に埋め込まれる）:
+  // - nodeRepl.signal.waitUntil(永遠に終わらない Promise) がタイムアウト / 明示キャンセルされた場合
+  // - 非同期の境界を越えた後に while(true) でイベントループを塞いだ場合
+  // いずれもホストは一定時間（README では 5 秒）待っても終了結果が返らないためカーネルを強制終了し、
+  // 「全バインディングを失った・外部の状態を確認せよ」というエラーを返す（kernelReplaced: true）。
+  // ハング前の出力（before hang）は失われず、待ち行列に入っていた次のセルは新しいカーネル（別 PID・新しい世代）で
+  // 実行されるので、retainedBeforeHang は undefined になる。
+  // readyFile はセルが実際にハング地点まで進んだことを確認するための目印で、expect.poll で出現を待つ。
   it.each([
     {
       name: 'a timed-out cancellation barrier',
@@ -1465,6 +1639,11 @@ describe('NodeReplKernelManager', () => {
         // shared runner: if the cancel frame arrives while the kernel is
         // still suspended at the pre-hang await, the kernel cancels cleanly
         // and survives, so no replacement is observed.
+        //
+        // 日本語
+        // タイムアウトは、負荷の高い共有 CI ランナーでのカーネル起動時間よりも十分に長くなければならない。
+        // ハング直前の await でカーネルがまだ一時停止している間にキャンセルのフレームが届くと、
+        // カーネルはきれいにキャンセルして生き残るため、置き換えが観測されなくなる。
         timeoutMs: status === 'cancelled' ? 60_000 : 2_000,
         signal: controller.signal,
       });
@@ -1489,6 +1668,18 @@ describe('NodeReplKernelManager', () => {
     20_000,
   );
 
+  // 【補足】通常のタイムアウト・キャンセルではカーネルを置き換えず、該当セルだけを止めること（PID・世代は不変）。
+  // 順に以下を確認する:
+  // 1. 同期の無限ループのタイムアウト: セルが登録した setTimeout も破棄され、後から値を書き換えない。
+  // 2. await 中のキャンセル: セルの続き（catch / finally / 以降の文）は実行されず、新しい変数も残らない。
+  //    遅延出力 late-cancel も後のセルに混ざらない。
+  // 3. 一方、前のセルが完了した後に動くバックグラウンドのタイマー処理は通常どおり動作する。
+  // 4. for await の非同期イテレーター待ち中のキャンセルも、続き（代入）を実行しない。
+  // 5. nodeRepl.signal.waitUntil(p) は「キャンセル時も p の完了まで待つ」障壁（barrier）。abort 直後には
+  //    まだ完了せず（barrierSettled が false）、p の完了後に cancelled で返るが、障壁の後の文は実行されない。
+  // 6. import したモジュール内の処理（ネイティブ操作の模擬）は障壁の後も最後まで実行され committed になるが、
+  //    ユーザーのセル側の続き（userContinuation = true）は実行されない。
+  //    外部への操作は完了しうるので、キャンセル後は外部状態を確認してから再試行すべき、という README の注意の根拠。
   it(
     'interrupts timed-out and cancelled cells without replacing the kernel',
     async () => {
@@ -1618,6 +1809,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】セル終了後に遅れて出た出力（setTimeout 内の write）は捨て、次のセルの出力として混ぜないこと。
+  // 混ざると LLM が「どのコードの結果か」を誤解してしまう。
   it(
     'drops delayed output instead of assigning it to a later execution',
     async () => {
@@ -1633,6 +1826,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】実行中にカーネルが外部から SIGKILL された場合、例外で落ちずに status: 'crashed' の結果を返し、
+  // 次の exec() で新しいカーネルを遅延起動（lazily）して回復すること（変数は失われる）。
   it(
     'returns a structured crash and lazily recovers without bindings',
     async () => {
@@ -1653,6 +1848,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】cwd が消えていてカーネルを起動できない場合も、例外ではなく status: 'crashed' と
+  // 「failed to start」メッセージの結果を返すこと（MCP クライアントにエラー内容を伝えるため）。
   it(
     'returns a structured startup crash if the working directory disappears',
     async () => {
@@ -1677,6 +1874,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】addModuleRoot() で追加したパッケージは、セルの realm ではなく Node 標準のローダーで普通のモジュールとして
+  // 読み込まれること（nodeRepl は見えず、process は普通に見える ＝ 'undefined/object'）。
   it(
     "loads added packages through Node's native package loader",
     async () => {
@@ -1695,6 +1894,9 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】アイドル状態のカーネルは reset / dispose の終了要求に自分で応じて終了するので、シグナルで強制終了する
+  // 必要がないこと。vi.spyOn で process.kill を監視（spy）し、本物の kill は呼びつつ、
+  // 「対象がまだ生きている時にシグナルが送られた」記録が空であることを確認する（Mockito の spy に近い）。
   it.skipIf(process.platform === 'win32')(
     'lets an idle kernel exit on reset and disposal before any signal',
     async () => {
@@ -1709,6 +1911,7 @@ describe('NodeReplKernelManager', () => {
             signalledRunningKernels.push(pid);
           } catch {
             // The kernel had already exited.
+            // （カーネルは既に終了していた）
           }
           return realKill(pid, signal);
         });
@@ -1724,6 +1927,11 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】一部のテストは skipIf で Windows を除外する。プロセスグループ（負の PID へのシグナル送信）や
+  // SIGTERM の扱いが POSIX 固有のため。$name は .each の各ケースの name でテスト名に埋め込まれる。
+  // 【補足】reset・dispose・置き換え（障壁のタイムアウト）のいずれでも、セルが起動した子孫プロセスまで
+  // 止めること。カーネルは detached（独立したプロセスグループ）で起動されるため、グループ全体にシグナルを
+  // 送れば孫プロセスも止められる。残ると、LLM が起動したサーバー等が裏で動き続けてしまう。
   it.skipIf(process.platform === 'win32').each([
     { name: 'reset', terminate: () => manager.reset() },
     { name: 'disposal', terminate: () => manager.dispose() },
@@ -1752,6 +1960,7 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】SIGTERM を無視する子孫プロセスも、猶予期間後に SIGKILL で確実に止めること。
   it.skipIf(process.platform === 'win32')(
     'kills a session process that ignores SIGTERM on reset',
     async () => {
@@ -1768,6 +1977,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】逆に、SIGTERM を処理できるプロセスには、まず SIGTERM で後始末（ファイル書き込み）の機会を与えること
+  // （いきなり SIGKILL しない）。マーカーファイルの内容で確認する。
   it.skipIf(process.platform === 'win32')(
     'lets a session process handle SIGTERM before it is killed on reset',
     async () => {
@@ -1786,12 +1997,20 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】カーネル自身が猶予期間の後に自分で終了するケースでも、SIGTERM を無視する子孫プロセスを取り残さないこと。
   it.skipIf(process.platform === 'win32')(
     'kills a session process that ignores SIGTERM when the kernel exits on its own after the grace period',
     async () => {
       // Cleanup outlasts the 2500 ms grace period, so the group gets SIGTERM
       // while the kernel is still running. The kernel ignores it once shutdown
       // has started and exits when cleanup ends, during the 500 ms that follow.
+      //
+      // 日本語
+      // 後始末（cleanup）が 2500ms の猶予期間より長くかかるので、カーネルがまだ動いている間に
+      // プロセスグループへ SIGTERM が送られる。カーネルは終了処理を始めた後はそれを無視し、
+      // 後始末が終わった時点（その後の 500ms の間）に自ら終了する。
+      // 【補足】偽の cua の asyncDispose が 2750ms ビジーループすることでこの状況を作る。
+      // それでも、SIGTERM を無視する子孫プロセスは最終的に SIGKILL で止められなければならない。
       createEsmPackage(
         path.join(workDir, 'node_modules'),
         'cua-slow-cleanup-fixture',
@@ -1819,6 +2038,7 @@ describe('NodeReplKernelManager', () => {
               signalledRunningKernel.push([pid, signal]);
             } catch {
               // The kernel had already exited.
+              // （カーネルは既に終了していた）
             }
             return realKill(pid, signal);
           });
@@ -1829,6 +2049,8 @@ describe('NodeReplKernelManager', () => {
         }
         // Without this the kernel could exit before any signal and the case
         // would pass without reaching the path it is named for.
+        // （これがないと、シグナル送信前にカーネルが終了してしまい、テスト名が示す経路を通らないまま
+        //   成功してしまう可能性がある。グループ（-kernelPid）への SIGTERM 送信が実際に起きたことを確認する）
         expect(signalledRunningKernel).toContainEqual([-kernelPid, 'SIGTERM']);
         await expect(child.exitedWithin(10_000)).resolves.toBe(true);
       } finally {
@@ -1838,6 +2060,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】dispose() は実行中のセルを cancelled で終わらせ、順番待ちの reset() を「disposed」で失敗させ、
+  // カーネルプロセスとセッション用一時ディレクトリを消すこと。破棄後の exec() も「disposed」で拒否される。
   it(
     'disposes the process and temp directory and settles in-flight work',
     async () => {
@@ -1862,6 +2086,8 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】カーネル起動中（cold start）にキャンセルされた場合、セルは実行せず（出力なし）cancelled を返すが、
+  // 起動したカーネルは捨てずに残し、次のセルで再利用すること（無駄な再起動を避ける）。
   it(
     'retains a cold kernel if cancellation lands during startup',
     async () => {
@@ -1885,6 +2111,10 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  // 【補足】1. setTimeout の上限（2^31-1 ms）を超えるタイムアウト値でも即座にタイムアウトせず、
+  //    上限に丸めて（clamp）正しく動くこと（Node ではオーバーフローすると 1ms 扱いになってしまう）。
+  // 2. 同時に呼ばれた exec() は並列ではなく呼び出し順に 1 つずつ実行される（直列化）ので、
+  //    order は a → ab → abc と積み上がる。
   it(
     'clamps oversized timeouts and serializes concurrent calls',
     async () => {

@@ -12,7 +12,17 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: 「配信待ち」を探すポーリングクエリが、履歴（配信済みの行）が増えても遅くならないことを
+// 実 MySQL の実行計画で検証する負荷・性能テスト。対象は 2 つ:
+//   - JdbcSessionMessageRelayStore.findPendingMessages（セッション間メッセージの未受理分を探す）
+//   - JdbcChannelInstanceStore.findPendingDeliveries（チャネル配信の未配信分を探す）
+// 手順: 配信待ちの行を少数作る → 処理済みの履歴を 1,000 件、さらに 10,000 件まで増やす → それぞれでクエリを実行し、
+// QueryRecorder で横取りした実際の SQL を ExecutedQueryPlan で EXPLAIN して、使われるインデックスと走査行数を確認する。
+// 履歴が 10 倍になっても走査行数が変わらない＝インデックスで配信待ちだけを直接引けている、という保証になる。
+// ポーリングは頻繁に実行されるので、ここが履歴に比例して遅くなると DB 全体の負荷が増え続ける。
 class ManagedSchemaRelayLoadMySqlIT {
+    // 【補足】配信待ち 3 状態（planned / accepting / unknown）の行が必ず返り、idx_ma_record_delivery インデックスを使い、
+    // 走査行数は 30 以下で、履歴 1,000 件と 10,000 件で同じであることを確認する。
     @Test
     void tenfoldAcceptedHistoryDoesNotIncreaseMessageHandoverScans() {
         try (var database = new IsolatedManagedSchemaMySqlTestDatabase()) {
@@ -43,6 +53,7 @@ class ManagedSchemaRelayLoadMySqlIT {
         }
     }
 
+    // 【補足】チャネル配信版。idx_ma_record_session_delivery インデックスを使い、走査行数は 10 以下で履歴量に依存しないこと。
     @Test
     void tenfoldDeliveredHistoryDoesNotIncreaseChannelDeliveryScans() {
         try (var database = new IsolatedManagedSchemaMySqlTestDatabase()) {
@@ -70,6 +81,9 @@ class ManagedSchemaRelayLoadMySqlIT {
         }
     }
 
+    // 【補足】ヘルパー: explain() は記録した SQL と引数で実行計画を取得、record() は 1 行、history() は
+    // [first, last) の範囲の履歴行をバッチ INSERT する（同じセッションの ma_session_record に積む）。
+    // QueryRecorder は query() をオーバーライドして、発行された SQL と引数を記録する JdbcTemplate。
     private static ExecutedQueryPlan.Plan explain(DataSource source, Statement statement) {
         return ExecutedQueryPlan.explain(new JdbcTemplate(source), statement.sql(), statement.arguments());
     }

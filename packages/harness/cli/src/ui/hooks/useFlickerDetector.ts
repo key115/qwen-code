@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 描画後に UI ルート要素の高さを測り、端末の高さを超えていたら
+// AppEvent.Flicker を発行する診断用フック。端末は画面外にはみ出した描画をうまく扱えず、
+// スクロールやちらつき（flicker）の原因になるため、その発生を検知する。
+// 呼び出し元: packages/harness/cli/src/ui/layouts/DefaultAppLayout.tsx。
+// 発行されたイベントは packages/harness/cli/src/ui/components/profiler-state.ts が購読し、フリッカー回数として集計する。
+
 import {
   AFTER_LAYOUT_PRIORITY,
   type DOMElement,
@@ -28,6 +34,7 @@ export function useFlickerDetector(
   rootUiRef: React.RefObject<DOMElement | null>,
   terminalHeight: number,
 ) {
+  // 【補足】constrainHeight は「UI の高さを端末内に収めるモード」かどうか。false のときは全表示モードで、はみ出しは仕様。
   const { constrainHeight } = useUIState();
 
   // Runs after the frame's layout rather than after every commit: as a
@@ -49,5 +56,6 @@ export function useFlickerDetector(
         appEvents.emit(AppEvent.Flicker);
       }
     }
+    // 【補足】diagnostics は診断用の優先度。通常の描画処理より後回しにして本来の描画を邪魔しないためと思われる【推測】。
   }, AFTER_LAYOUT_PRIORITY.diagnostics);
 }

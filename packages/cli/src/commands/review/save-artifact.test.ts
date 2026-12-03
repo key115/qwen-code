@@ -25,6 +25,18 @@ import type { Argv } from 'yargs';
 import { buildReport, type Finding } from './findings.js';
 import { saveArtifactCommand, saveReviewArtifact } from './save-artifact.js';
 
+// 【補足】このファイルの役割: save-artifact.ts の saveReviewArtifact()（と CLI コマンド定義
+// saveArtifactCommand）のテスト。`/review` スキルの手順 8 で呼ばれ、レビュー中に `.qwen/tmp/` に
+// 作られた一時ファイル（正規化済み findings.json と、compose-review が作る判定 composed.json）を、
+// スキーマ v1 の永続成果物（`.qwen/reviews/*.json`）として 1 つにまとめて保存する。
+// 検証の柱は次の 4 つ:
+//   1. 正常系: 値がそのまま引き継がれること、一時ファイル（*.tmp）が残らないこと（アトミック書き込み）。
+//   2. 安全性: 出力先は `.qwen/reviews` 配下のみ。シンボリックリンク・ハードリンク・大文字小文字違いの
+//      別名を経由して入力ファイルや外部を上書きしないこと。
+//   3. 入力検証: 各フィールドが「欠落なら既定値（または欠落のまま保持）」「存在するが形が不正なら拒否」
+//      という規則に従うこと（古いバージョンの composed.json との後方互換性と、不正値の混入防止の両立）。
+//   4. パス解決: 相対パスは --workspace-root（なければ cwd）を基準にし、QWEN_CODE_PROJECT_DIR は使わないこと。
+
 // On a case-sensitive filesystem the alias below never exists, so that test
 // can only run where the filesystem folds case. Probe once, at load time, so
 // the skip is visible in CI output instead of reading as a pass.
@@ -42,6 +54,8 @@ const caseInsensitiveFs = (() => {
 
 let root: string;
 
+// 【補足】テスト用の指摘（finding）1 件。任意フィールドもすべて埋め、コピー時に欠落しないかを
+// 確認できるようにしている。下の verdict は compose-review が出力する判定（composed.json）の模擬値。
 const finding: Finding = {
   id: 'R1-1',
   severity: 'Critical',
@@ -114,11 +128,14 @@ const verdict = {
   verdictLine: 'Verdict: Comment — Request changes was downgraded',
 };
 
+// 【補足】親ディレクトリを作ってから JSON を書き込む小さなヘルパー。
 function writeJson(path: string, value: unknown): void {
   mkdirSync(join(path, '..'), { recursive: true });
   writeFileSync(path, JSON.stringify(value));
 }
 
+// 【補足】一時ルート配下に、正常な入力一式（findings / composed / Markdown レポート）を用意し、
+// saveReviewArtifact に渡せる引数オブジェクトを返す。各テストはここから一部を壊して異常系を作る。
 function fixture() {
   const findings = join(root, '.qwen/tmp/findings.json');
   const composed = join(root, '.qwen/tmp/composed.json');
@@ -150,6 +167,8 @@ afterEach(() => {
 });
 
 describe('saveReviewArtifact', () => {
+  // 【補足】正常系: findings と判定が schema v1 の 1 つの JSON にまとまり、末尾改行付きで書かれ、
+  // 一時ファイル（.tmp。アトミック書き込みの途中ファイル）が残っていないこと。
   it('copies canonical findings and the composed verdict into schema v1', () => {
     const paths = fixture();
     saveReviewArtifact({
@@ -175,6 +194,8 @@ describe('saveReviewArtifact', () => {
     ).toEqual([]);
   });
 
+  // 【補足】PR レビューは `.qwen/tmp/review-pr-123` のような専用ワークツリーで行われる。入力は
+  // そちらから読み、成果物はメインプロジェクトの `.qwen/reviews` に書けること。
   it('reads PR inputs from its worktree and writes durable output to the main project', () => {
     const paths = fixture();
     const worktree = join(root, '.qwen/tmp/review-pr-123');
@@ -199,6 +220,8 @@ describe('saveReviewArtifact', () => {
     });
   });
 
+  // 【補足】出力先の制限: `.qwen/tmp`（消える一時領域）、名前が似ているだけの `.qwen/reviews-other`、
+  // ワークスペース外はいずれも拒否し、ファイルを作らないこと。
   it('refuses outputs outside .qwen/reviews, including .qwen/tmp and outside the workspace', () => {
     const paths = fixture();
     const outside = mkdtempSync(join(tmpdir(), 'review-artifact-outside-'));
@@ -223,6 +246,8 @@ describe('saveReviewArtifact', () => {
     }
   });
 
+  // 【補足】`.qwen/reviews` 自体がワークスペース外へのシンボリックリンクにすり替えられていても、
+  // リンク先（外部）に書き込まないこと。
   it('refuses an output path that traverses a symlink', () => {
     const paths = fixture();
     const outside = mkdtempSync(join(tmpdir(), 'review-artifact-outside-'));
@@ -242,6 +267,8 @@ describe('saveReviewArtifact', () => {
     }
   });
 
+  // 【補足】入力側も同様。入力ファイルが外部ファイルへのシンボリックリンクなら、外部の内容を
+  // 成果物に取り込まず拒否する。
   it.each(['findings', 'composed', 'report'] as const)(
     'refuses a %s input path that traverses a symlink',
     (input) => {
@@ -272,6 +299,7 @@ describe('saveReviewArtifact', () => {
     },
   );
 
+  // 【補足】壊れた JSON は例外で止め、中途半端な出力を残さない（fail closed）。
   it('fails closed on malformed findings without leaving output', () => {
     const paths = fixture();
     writeFileSync(paths.findings, '{');
@@ -286,6 +314,8 @@ describe('saveReviewArtifact', () => {
     expect(existsSync(paths.out)).toBe(false);
   });
 
+  // 【補足】findings.json の件数集計（counts）が指摘一覧と食い違う場合、黙って再計算せず拒否する。
+  // 上流のバグを隠さないため。
   it('rejects inconsistent canonical counts instead of recalculating them', () => {
     const paths = fixture();
     const report = buildReport([finding]);
@@ -302,6 +332,8 @@ describe('saveReviewArtifact', () => {
     expect(existsSync(paths.out)).toBe(false);
   });
 
+  // 【補足】指摘をすべてインラインコメントで投稿した場合、レビュー本文（body）は空になりうる。
+  // 空文字列は正当な値として受理されること。
   it('accepts an empty body from an inline-only request-changes verdict', () => {
     const paths = fixture();
     writeJson(paths.composed, { ...verdict, body: '' });
@@ -315,6 +347,9 @@ describe('saveReviewArtifact', () => {
     expect(JSON.parse(readFileSync(paths.out, 'utf8')).verdict.body).toBe('');
   });
 
+  // 【補足】必須フィールド（ここでは verdictLine）が欠けた判定は拒否する。
+  // `const { verdictLine: _removed, ...incomplete } = verdict` は分割代入の残余（rest）構文で、
+  // verdictLine だけを除いたコピーを作る（Java ならフィールドを 1 つ消したコピーを手で作る処理に相当）。
   it('fails closed when the composed verdict is incomplete', () => {
     const paths = fixture();
     const { verdictLine: _removed, ...incomplete } = verdict;
@@ -786,6 +821,7 @@ describe('saveReviewArtifact', () => {
     }
   });
 
+  // 【補足】bodyTrim（本文を容量制限で削った記録）が欠落/null なら「削っていない」既定値で保存する。
   it('reads an absent or null bodyTrim as untrimmed — a pre-budget composed file must still save', () => {
     const paths = fixture();
     const { bodyTrim: _absent, ...preBudget } = verdict;
@@ -823,6 +859,8 @@ describe('saveReviewArtifact', () => {
     }
   });
 
+  // 【補足】approachSignal（ラウンドを重ねても差分が収束しないことを示すシグナル）の round / src0 /
+  // srcDiffLines は正の値のはず。0 は不正として拒否する（growth の割り算の分母にもなるため）。
   it.each(['round', 'src0', 'srcDiffLines'] as const)(
     'refuses a zero-valued approachSignal.%s',
     (key) => {
@@ -869,6 +907,7 @@ describe('saveReviewArtifact', () => {
     },
   );
 
+  // 【補足】approachSignal がオブジェクトでない（文字列など）なら拒否する。
   it('refuses a present approachSignal that is not an object', () => {
     const paths = fixture();
     writeJson(paths.composed, { ...verdict, approachSignal: 'junk' });
@@ -897,6 +936,8 @@ describe('saveReviewArtifact', () => {
     }
   });
 
+  // 【補足】出力先が入力ファイルそのものなら拒否し、入力の内容が変わっていないことを確認する。
+  // 読み込む前に入力を上書きして壊す事故を防ぐ。
   it.each(['findings', 'composed', 'report'] as const)(
     'refuses to overwrite the %s input',
     (input) => {
@@ -933,6 +974,16 @@ describe('saveReviewArtifact', () => {
   // above 2^53 arrive exact; the only skip left is an unusable inode, the
   // same narrow gate the findings.test.ts / repo-context.test.ts witnesses
   // use.
+  //
+  // 日本語
+  // Issue #12578: realpathSync はハードリンクを解決しない。同じ inode を指す 2 つの名前は別のパス文字列
+  // なので、文字列の一致で判定するガードは別名を素通しし、入力ファイルに書き込んでしまう。ガードの
+  // ループで扱う 3 つの入力（findings、composed、report）は同じ isSameFile 呼び出しを共有するため、
+  // findings 入力で dev/ino（デバイス番号と inode 番号）を見ていることを確かめれば 3 つとも保証できる。
+  // #12568 以降の isSameFile は { bigint: true } で stat するので、2^53 を超える 64 ビット ID も正確に
+  // 扱える。残るスキップ条件は inode が使えない場合だけで、findings.test.ts / repo-context.test.ts の
+  // 同種テストと同じ狭い条件にしている。
+  // 【補足】ctx.skip() は実行時にテストをスキップ扱いにする vitest の機能（成功と区別して表示される）。
   it('refuses to overwrite the findings input when the output is hardlinked to it (#12578)', (ctx) => {
     const paths = fixture();
     const alias = join(root, '.qwen/reviews', 'out-findings-alias');
@@ -960,6 +1011,11 @@ describe('saveReviewArtifact', () => {
     // canonical identity is the findings input's. A revert to the old local
     // sameFile — false whenever a side is absent — passes green and lets
     // saveReviewArtifact overwrite an input it is about to read.
+    // 不在側の扱いを強化した仕様の確認。どちらのファイルもまだディスクにないが、出力パスは
+    // シンボリックリンクのディレクトリを経由して綴られているので、正規化した実体は findings 入力と同じ。
+    // 「片方が存在しなければ常に false」という旧来のローカル sameFile に戻すと、同一判定が素通り
+    // （passes green）になり、saveReviewArtifact がこれから読む入力を上書きできてしまう
+    // （このテストはその退行を検出する）。
     const paths = fixture();
     symlinkSync(join(root, '.qwen/tmp'), join(root, '.qwen/reviews/link'));
     const absentInput = join(root, '.qwen/tmp/next.json');
@@ -978,6 +1034,8 @@ describe('saveReviewArtifact', () => {
     expect(existsSync(absentInput)).toBe(false);
   });
 
+  // 【補足】macOS 既定のように大文字小文字を区別しないファイルシステムでは REVIEW.MD と review.md は
+  // 同じファイル。この別名経由でもレポートを上書きしないこと（区別する FS ではスキップ）。
   it.skipIf(!caseInsensitiveFs)(
     'refuses a case-insensitive output alias of the Markdown report',
     () => {
@@ -998,6 +1056,8 @@ describe('saveReviewArtifact', () => {
     },
   );
 
+  // 【補足】成果物は markdownReportPath でレポートを参照するため、レポートも永続領域
+  // （.qwen/reviews）になければならない。.qwen/tmp のレポートは後で消えて参照切れになる。
   it('requires the Markdown report to be durable under .qwen/reviews', () => {
     const paths = fixture();
     const temporaryReport = join(root, '.qwen/tmp/review.md');
@@ -1014,6 +1074,7 @@ describe('saveReviewArtifact', () => {
     expect(existsSync(paths.out)).toBe(false);
   });
 
+  // 【補足】レポートが存在しない、またはディレクトリである場合に、原因が分かるメッセージで拒否すること。
   it('requires the Markdown report to exist before creating output', () => {
     const paths = fixture();
     rmSync(paths.report);
@@ -1043,6 +1104,7 @@ describe('saveReviewArtifact', () => {
     expect(existsSync(paths.out)).toBe(false);
   });
 
+  // 【補足】low エフォートのレビューは成果物の保存対象外（拒否される）。
   it('refuses a low-effort artifact', () => {
     const paths = fixture();
 
@@ -1148,6 +1210,10 @@ describe('the CLI option contract', () => {
   // --workspace-root はこのコマンド唯一の複数語のフラグで、パス範囲の検査の基準にもなる。
   // パースしたオブジェクトを直接 saveReviewArtifact に渡し、フラグ由来のルートが届かなければ実行できない書き込みを検証する。
   // cwd はフィクスチャ入力が一切ないパッケージディレクトリのまま。
+  // 【補足】yargs の builder でコマンドライン引数を実際にパースし、その結果をそのまま
+  // saveReviewArtifact に渡す。`as unknown as Parameters<...>[0]` は型を強制的に合わせる二段キャスト
+  // （Java のキャストと違い実行時チェックはない）。cwd には入力ファイルがないので、ルートが
+  // --workspace-root から届いたときだけ保存が成功する。
   it('parses --workspace-root into the field saveReviewArtifact actually reads', () => {
     fixture();
 

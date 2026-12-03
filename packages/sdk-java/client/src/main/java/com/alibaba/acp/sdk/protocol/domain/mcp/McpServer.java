@@ -5,6 +5,11 @@ import java.util.List;
 import com.alibaba.acp.sdk.protocol.domain.terminal.EnvVariable;
 import com.alibaba.acp.sdk.protocol.jsonrpc.Meta;
 
+// 【補足】このファイルの役割: セッション作成・再開時（NewSessionRequest / LoadSessionRequest）にエージェントへ渡す
+// MCP（Model Context Protocol）サーバーの接続設定。エージェントはこの設定でツール提供サーバーへ接続する。
+// 接続方式（type）によって使うフィールドが変わる 1 クラス構成:
+// - 標準入出力（stdio）方式: command / args / env（子プロセスとして起動）
+// - HTTP / SSE 方式: url / headers（ネットワーク越しに接続）
 public class McpServer extends Meta {
     private String type;
     private String name;
@@ -14,6 +19,8 @@ public class McpServer extends Meta {
 
     // Stdio-specific fields
     // 標準入出力を使う場合のフィールド
+    // 【注意: 実装との差異】上のコメントは "Stdio-specific" だが、直後の headers / url は HTTP/SSE 接続用の
+    // フィールド。stdio 用は上の command / args / env である。
     private List<HttpHeader> headers;
     private String url;
 

@@ -38,6 +38,23 @@
 //! 入力間隔を明示的に制御する必要があれば type_text_chars を使う。
 //! Unicode 文字からキー入力を生成する場合は LF と CR を Return として送り、CRLF はひとまとめにする。
 //! AX による一括挿入では元のテキストをそのまま扱う。
+//!
+//! 対象 pid がターミナルエミュレーター（Ghostty、Terminal.app、iTerm2、Alacritty、kitty、
+//! WezTerm、Hyper、Warp。[`crate::terminal::TERMINAL_BUNDLE_IDS`] を参照）の場合は AX 経路を
+//! 完全に省く。ターミナルは画面のグリッドを `AXTextArea` として公開するが、`AXSelectedText` への
+//! 書き込みは pty（疑似端末）に届かないため、ツールは成功と報告してもシェルには何も入力されない。
+//! そのため最初から CGEvent のキーイベント生成（`path: "key_events"`）を使う。
+
+// 【補足】このファイルの役割: MCP ツール `type_text`（テキスト入力）の macOS 実装。AI エージェントが
+// アプリの入力欄に文字を入れるときの中心となるツールで、tools/mod.rs の build_registry で登録される。
+// 入力方式は状況に応じて段階的に切り替わる（「ラダー（ladder）」と呼んでいる）:
+// 1. AX 経路: AXSelectedText 属性への書き込みで一括挿入（速く、フォーカスを奪わない）。
+// 2. CGEvent 経路: AX が使えない Chromium/Electron 等で 1 文字ずつキーイベントを合成。
+// 3. foreground 経路: delivery_mode:"foreground" 指定時、一時的にウィンドウを前面化して入力。
+// 入力後は AXValue を読み返して反映を確認し、結果に effect（confirmed / unverifiable 等）を載せる。
+// Web コンテンツや Screen Sharing、ターミナル、長文（転送予算超過）は特別扱いになる。
+// 関連: input/keyboard.rs（キー合成）、tools/mod.rs（バックグラウンド入力ゲート、focus_by_pixel）、
+// focus_guard.rs / window_change_detector.rs（入力中のフォーカス奪取抑止と新規ウィンドウ検出）。
 
 use async_trait::async_trait;
 use cua_driver_contract::TypeTextInput;
@@ -146,6 +163,10 @@ fn def() -> &'static ToolDef {
     })
 }
 
+// 【補足】対象が macOS の「画面共有（Screen Sharing）」アプリの場合の入力制限。
+// 画面共有は物理キーコードをリモート側へ転送するため、バックグラウンドで pid 宛に送る Unicode
+// イベントではリモートの文字が化ける恐れがある。そのため foreground かつ window_id 指定時だけ許可し、
+// それ以外は構造化エラー（code と escalation 付き）で拒否する。拒否不要なら None を返す。
 fn screen_sharing_delivery_error(
     is_screen_sharing: bool,
     foreground: bool,
@@ -178,6 +199,14 @@ impl Tool for TypeTextTool {
         def()
     }
 
+    // 【補足】type_text の処理全体の流れ:
+    // 1. scope:"desktop" かつ pid/window_id 無しなら、最前面アプリへグローバルに入力して即 return。
+    // 2. 引数を検証し、要素指定（element_token / element_index）を解決する。
+    // 3. Screen Sharing 制限・引数形式のエラーを先に返す。
+    // 4. 要素を retain し、バックグラウンド入力ゲートでキーボード入力の可否（ポリシー）を決める。
+    // 5. x,y 指定ならピクセルクリックでフォーカスを与える。
+    // 6. フォーカス奪取を抑止しつつ、ブロッキングスレッドで実際の入力（type_text_blocking 等）を行う。
+    // 7. 結果を解釈し、Web コンテンツなら確認済み扱いにしない等の判定をして、テキストと構造化データを返す。
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         if args.opt_str("scope").as_deref() == Some("desktop")
@@ -291,6 +320,10 @@ impl Tool for TypeTextTool {
         // of the cache so a concurrent get_window_state can't free it before
         // the blocking type below dereferences it (use-after-free → daemon
         // crash). The guard lives to method end, past type_text_blocking.
+        // element_index が指定されていれば要素ポインタを解決する。キャッシュから取り出す際に
+        // 参照を保持（retain）し、下のブロッキング入力処理が参照する前に、並行する
+        // get_window_state が要素を解放しないようにする（解放済みメモリ参照でデーモンが落ちるため）。
+        // ガードはメソッドの最後、type_text_blocking の後まで生き続ける。
         let element_guard = if let (Some(idx), Some(wid)) = (element_index, window_id) {
             match element_cache.get_element_retained(pid, wid, idx) {
                 Some(e) => Some((e, idx)),
@@ -311,6 +344,15 @@ impl Tool for TypeTextTool {
         // AX write only (exact element, no CGEvent fallback), or a structured
         // refusal. delivery_mode:"foreground" stays the caller's explicit
         // last resort and is not gated here.
+        // ── 配送先を厳密に確認するバックグラウンドゲート（macOS バックグラウンド入力 v1）──
+        // ウィンドウを指定したバックグラウンド挿入では、ピクセル指定のフォーカスクリックを含め、
+        // 何か入力を送る前に正確に届くことを証明しなければならない。副作用のないコア判定が、
+        // 最新の情報から次のどれかを一度だけ決める: キーボード入力のラダーをすべて許可する、
+        // AX による意味的な書き込みだけ許可する（特定要素のみ、CGEvent への切り替えなし）、
+        // または構造化された拒否。delivery_mode:"foreground" は呼び出し元が明示する最後の手段なので
+        // ここでは判定しない。
+        // 【補足】_mutation_lease は同じ pid への並行操作を排他する「利用権」。変数が破棄される
+        // （スコープを抜ける）まで保持され、Java の try-with-resources でロックを持ち続けるのに近い。
         let (_mutation_lease, keyboard_policy) =
             if !delivery_mode.is_foreground() && window_id.is_some() {
                 let wid = window_id.expect("checked above");
@@ -330,6 +372,11 @@ impl Tool for TypeTextTool {
         // escalates AX → CGEvent and lands once focused). Reuses ClickTool's exact
         // coordinate translation + delivery_mode, so it lands on the same pixel a
         // px-click would.
+        // ── ピクセル指定形式: ピクセル位置のクリックでフォーカスし、フォーカス中の要素に入力する ──
+        // element_index なしで x,y を渡すと「要素のピクセル操作」になる。入力欄をピクセル位置でクリックし、
+        // AX 経路では与えられない本物のキーボードフォーカスを Chromium/Electron のレンダラーに与えてから、
+        // フォーカス中の要素への入力処理（AX → CGEvent と段階的に切り替え、フォーカス後なら届く）に進む。
+        // ClickTool と同じ座標変換と delivery_mode を再利用するので、ピクセルクリックと同じ位置に当たる。
         let used_pixel_focus = px.is_some() && py.is_some();
         if let (Some(cx), Some(cy)) = (px, py) {
             // The px form has no exact element for a semantic-only write; when
@@ -362,7 +409,11 @@ impl Tool for TypeTextTool {
             }
             // element_index stays None → the type path below writes to the now-
             // focused element via the CGEvent (key_events) rung.
+            // element_index は None のままなので、下の入力処理はフォーカスされた要素に
+            // CGEvent（key_events）の段階で書き込む。
         }
+        // 【補足】要素を指定している場合は、画面上のカーソル演出（オーバーレイ）を要素の中心へ
+        // アニメーション移動させる。入力そのものには影響しない、利用者に操作箇所を見せるための表示。
         if let (Some((element, _)), Some(wid)) = (element_guard.as_ref(), window_id) {
             let center_ptr = element.as_ptr() as usize;
             if let Ok(Some((screen_x, screen_y))) = tokio::task::spawn_blocking(move || unsafe {
@@ -394,6 +445,11 @@ impl Tool for TypeTextTool {
         // Chrome/Safari's "Save Password?" prompt, both of which open
         // helper windows. Wrap so callers see them in the result suffix
         // and the wildcard suppressor catches reflex activations.
+        // ── フォーカス奪取の抑止で包む（Swift 版の WindowChangeDetector + FocusGuard に相当）──
+        // 入力欄への入力は、オートコンプリートのポップオーバーや Chrome/Safari の
+        // 「パスワードを保存しますか？」を開くことがあり、どちらも補助ウィンドウを開く。
+        // 処理全体を包むことで、呼び出し元は結果の末尾でそれらを確認でき、
+        // ワイルドカードの抑止機構が反射的なアプリのアクティブ化を打ち消す。
         let prior_front = apps::frontmost_pid();
         let foreground = delivery_mode.is_foreground() && window_id.is_some();
         let snapshot = if foreground {
@@ -407,6 +463,9 @@ impl Tool for TypeTextTool {
         // AX value-set is silently dropped — see crate::terminal docs.
         // Skip the AX path entirely so the caller never sees the
         // "success but nothing typed" symptom.
+        // ターミナルエミュレーターの短絡処理: 対象 pid が既知のターミナル（Ghostty / Terminal.app /
+        // iTerm2 など）なら、AX での値設定は黙って捨てられる（crate::terminal の説明を参照）。
+        // 「成功したのに何も入力されない」症状を呼び出し元に見せないよう、AX 経路を丸ごと飛ばす。
         let app_context = args.get("app_context").and_then(Value::as_bool) == Some(true);
         let synthesize_only = crate::terminal::is_terminal_pid(pid);
 
@@ -443,6 +502,7 @@ impl Tool for TypeTextTool {
         )
         .await;
 
+        // 【補足】入力中に新しく開いたウィンドウ（オートコンプリート等）を検出し、結果末尾に付ける情報を作る。
         let changes = super::finish_window_observation(snapshot, &args).await;
 
         // Unwrap the delivery envelope: a structured refusal means no
@@ -650,9 +710,16 @@ const PATH_KEY_EVENTS_FG: &str = "key_events_fg";
 // 生成・送信、配送、フォーカスの補助、待ち行列、応答のシリアライズと通信に確保する。
 // 一度で行う AX 書き込みは1文字ごとにコストが増えず、
 // 長いテキストで優先する方法なので、この制限には含めない。
+// 【補足】具体例: delay_ms=30 の Unicode 合成なら 1 文字あたり 8+30=38ms。
+// 100 秒の予算から完了待ち（DELIVERY_DRAIN_TIMEOUT）分を引いた残りを 38 で割った文字数が上限になり、
+// それを超える長文は入力前に拒否して、分割（chunk）して再試行するよう案内する。
 const SYNTHESIS_BUDGET_MS: u64 = 100_000;
 const KEY_DOWN_GAP_MS: u64 = 8;
 
+// 【補足】入力経路の種類。所要時間の見積もり方が経路ごとに違う。
+// - AtomicAx: AX による一括書き込み（文字数に比例しないので予算対象外）。
+// - UnicodeSynthesis: pid 宛または desktop 宛の Unicode キーイベント合成。
+// - PhysicalSynthesis: 物理 HID キーコードによる合成（foreground 時等。Shift の押下/解放が加わり得る）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextDeliveryRoute {
     AtomicAx,
@@ -660,6 +727,8 @@ enum TextDeliveryRoute {
     PhysicalSynthesis,
 }
 
+// 【補足】長文のため合成を拒否したときの詳細。要求文字数・見積もり時間・1 文字あたりの時間と、
+// 予算内に収まる最大の分割文字数（max_chunk_chars）を呼び出し元に返す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SynthesisRefusal {
     requested_chars: usize,
@@ -668,6 +737,11 @@ struct SynthesisRefusal {
     max_chunk_chars: usize,
 }
 
+// 【補足】キー合成に切り替える前に AX 書き込みを試みた結果。
+// - NotAttempted: AX を試していない / Rejected: AX が書き込みを拒否した
+//   → どちらも何も入力されていないので、合成を拒否しても安全に再試行できる。
+// - Unchanged / Unverifiable: AX が受理されたが反映が確認できない
+//   → 一部入力された可能性があり、再試行すると二重入力になり得るため「状態を確認せよ」と案内する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AxAttempt {
     NotAttempted,
@@ -691,6 +765,8 @@ impl AxAttempt {
     }
 }
 
+// 【補足】キー合成を始める「前」に所要時間を見積もり、予算超過なら拒否情報を返す（超過しなければ None）。
+// 途中で 120 秒の通信期限を超えると、一部だけ入力された状態でタイムアウトしてしまうため、事前に止める。
 fn synthesis_preflight(
     route: TextDeliveryRoute,
     requested_chars: usize,
@@ -703,11 +779,15 @@ fn synthesis_preflight(
         TextDeliveryRoute::AtomicAx => unreachable!(),
         // PID-routed and desktop Unicode paths post one key-down and one
         // key-up, sleeping 8ms after the down and max(delay, 8) after the up.
+        // pid 宛と desktop 宛の Unicode 経路は、キー押下と解放を 1 回ずつ送り、
+        // 押下後に 8ms、解放後に max(delay, 8)ms 待つ。
         TextDeliveryRoute::UnicodeSynthesis => {
             KEY_DOWN_GAP_MS.saturating_add(delay_ms.max(KEY_DOWN_GAP_MS))
         }
         // Physical HID may need Shift down/up around each printable key. Use
         // that four-event worst case for a payload-independent safe bound.
+        // 物理 HID では、印字可能なキーごとに前後で Shift の押下・解放が必要な場合がある。
+        // テキスト内容に依存しない安全な上限として、この 4 イベントの最悪ケースで見積もる。
         TextDeliveryRoute::PhysicalSynthesis => 24u64.saturating_add(delay_ms.max(8)),
     };
     let drain_ms = DELIVERY_DRAIN_TIMEOUT.as_millis() as u64;
@@ -729,6 +809,9 @@ fn synthesis_preflight(
     })
 }
 
+// 【補足】SynthesisRefusal をツール結果（エラー）に変換する。AX 試行の結果により、
+// 安全に再試行できる場合は effect:"refused" + 分割案内、二重入力の恐れがある場合は
+// effect:"indeterminate" + 状態確認の案内を返す。
 fn synthesis_refusal_result(
     path: &'static str,
     refusal: &SynthesisRefusal,
@@ -790,6 +873,8 @@ fn synthesis_refusal_result(
     ToolResult::error(message).with_structured(structured)
 }
 
+// 【補足】この経路の「読み戻しによる確認」が Web コンテンツ上では信用できないかどうか。
+// 現状 ax / key_events / key_events_fg のすべてが対象（AXValue の読み戻しに頼る経路だから）。
 fn path_has_untrusted_web_readback(path: &str) -> bool {
     path == PATH_AX || path == PATH_KEY_EVENTS || path == PATH_KEY_EVENTS_FG
 }
@@ -800,6 +885,8 @@ struct SurfaceVerification {
     untrusted_web_readback: bool,
 }
 
+// 【補足】読み戻しで確認済み（verified=true）でも、対象が Web コンテンツなら確認済みを取り消し、
+// untrusted_web_readback=true として「未確認」扱いにする。偽の confirmed を AI に返さないための判定。
 fn surface_verification(
     path: &str,
     verified: bool,
@@ -813,6 +900,10 @@ fn surface_verification(
     }
 }
 
+// 【補足】Web コンテンツで未確認になったとき、次に勧める手段を決める。
+// - Electron でピクセルフォーカス済み → もう打つ手が無いので None（スクリーンショットで確認させる）。
+// - Electron でまだピクセルフォーカスしていない → "px"（x,y 指定で再入力）。
+// - ブラウザー → "page"（CDP で DOM を直接操作する page ツール）。
 fn web_readback_next_rung(is_electron: bool, used_pixel_focus: bool) -> Option<&'static str> {
     match (is_electron, used_pixel_focus) {
         (true, true) => None,
@@ -821,25 +912,41 @@ fn web_readback_next_rung(is_electron: bool, used_pixel_focus: bool) -> Option<&
     }
 }
 
+// 【補足】キー送信後、イベントが対象アプリに処理されて AXValue に反映されるのを待つ上限（2 秒）と
+// その確認間隔（10ms）。合成の所要時間見積もり（synthesis_preflight）にも上限分が加算される。
 const DELIVERY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const DELIVERY_DRAIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Pause before the single `AXFocused` re-apply in the foreground rung. Covers
 /// an app that installs its own first responder just after activation is
 /// observable, which would otherwise clobber the first write.
+///
+/// foreground 段階で `AXFocused` を 1 回だけ再設定する前の待ち時間。アプリがアクティブ化を
+/// 観測できるようになった直後に自前のファーストレスポンダー（first responder、キー入力を受ける要素）を
+/// 設定し直すと、最初のフォーカス設定が上書きされてしまうため、その場合に備える。
 const FOCUS_REAPPLY_DELAY: std::time::Duration = std::time::Duration::from_millis(30);
 
 /// Keyboard-rung policy for one window-addressed background insert, decided
 /// initially by the pure exact-target core; PID delivery revalidates after focus.
+///
+/// ウィンドウを指定したバックグラウンド挿入 1 回分の、キーボード入力段階の方針。
+/// 最初は副作用のない厳密対象判定コアが決め、pid 宛の配送ではフォーカス後に再検証する。
 #[derive(Clone, Debug)]
 enum BackgroundKeyboardPolicy {
     /// The full ladder may run: foreground requests, pid-only targets, and
     /// window targets whose keyboard route is allowed by the current target
     /// and focus facts.
+    ///
+    /// ラダー全体を実行してよい。foreground 要求、pid のみ指定の対象、および現在の対象と
+    /// フォーカスの情報からキーボード経路が許可されたウィンドウ指定の対象が該当する。
     Allowed,
     /// Only the semantic AX write on the proven exact element may run. The
     /// process-scoped CGEvent rung is refused with this refusal — carried so
     /// the exact reason is returned if the AX write does not land.
+    ///
+    /// 対象と証明済みの要素への AX による意味的な書き込みだけを実行してよい。
+    /// プロセス単位の CGEvent 段階はこの拒否理由で禁止される。AX 書き込みが反映されなかった
+    /// 場合に正確な理由を返せるよう、拒否情報を保持している。
     SemanticOnly(BackgroundRefusal),
 }
 
@@ -851,6 +958,8 @@ enum BackgroundKeyboardPolicy {
 /// Typed は入力処理を実行したことを示す。
 /// Refused はイベントを送る前に正確な対象を確認する段階で拒否した
 /// ことを示し、呼び出し側はその構造化された拒否応答を返す必要がある。
+// 【補足】SynthesisRefused は、長文のためキー合成を事前に拒否したケース（synthesis_preflight 参照）。
+// Rust の enum はバリアントごとに異なるデータを持てる（Java の sealed interface + record に近い）。
 enum TypeTextDelivery {
     Typed(TypeTextOutcome),
     Refused(BackgroundRefusal),
@@ -915,6 +1024,8 @@ async fn background_keyboard_policy(
     }
 }
 
+// 【補足】入力成功時の結果。detail は結果メッセージへの追記、path は使った経路（ax / key_events 等）、
+// verified は読み戻しで反映を確認できたか。
 struct TypeTextOutcome {
     detail: String,
     path: &'static str,
@@ -926,6 +1037,9 @@ struct TypeTextOutcome {
     delivered_chars: Option<usize>,
 }
 
+// 【補足】読み戻しによる入力状況の判定結果（typed_progress の戻り値）。
+// Complete: 全文が正しく挿入された / Changed: 値は変わったが全文挿入と説明できない /
+// Unchanged: 値が変わらない / Unverifiable: 値を読めない。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TypedProgress {
     Complete,
@@ -934,6 +1048,8 @@ enum TypedProgress {
     Unverifiable,
 }
 
+// 【補足】foreground 入力でウィンドウを前面化した後に待つ時間。すでに前面なら 20ms、
+// 前面化が必要だったなら 200ms 待ってアクティブ化が落ち着くのを待つ。
 fn foreground_settle_ms(pid: i32, frontmost_pid: Option<i32>) -> u64 {
     if frontmost_pid == Some(pid) {
         20
@@ -987,6 +1103,9 @@ fn typed_progress(before: Option<&str>, after: Option<&str>, text: &str) -> Type
     if before == after {
         return TypedProgress::Unchanged;
     }
+    // 【補足】完全挿入の判定: 長さが text 分だけ増えていて、after の中の text の出現位置のどこかで
+    // 「その前の部分 + その後の部分」が before と一致すること。
+    // 例: before="ac", text="b", after="abc" → offset=1 で "a" + "c" == "ac" なので Complete。
     if after.len().checked_sub(before.len()) == Some(text.len())
         && after.match_indices(text).any(|(offset, _)| {
             before.strip_prefix(&after[..offset]) == Some(&after[offset + text.len()..])
@@ -1141,6 +1260,10 @@ pub(super) fn target_in_web_area(
 /// Type via CGEvent keystrokes at the current insertion point, then verify by
 /// read-back. `type_text` is deliberately non-idempotent: it must never clear
 /// an existing value merely because AX cannot read that value back.
+///
+/// 現在の挿入位置に CGEvent のキー入力で入力し、読み戻しで確認する。`type_text` は
+/// 意図的に冪等（idempotent）ではない。AX が値を読み戻せないという理由だけで、
+/// 既存の値を消去してはならない。
 #[allow(clippy::too_many_arguments)]
 fn cgevent_type_verified(
     pid: i32,
@@ -1162,6 +1285,16 @@ fn cgevent_type_verified(
     // window's remembered first responder by now and this write lands *after*
     // it rather than being clobbered by it. Re-applying once on a failed
     // read-back covers apps that install their responder slightly late.
+    //
+    // 日本語
+    // キー入力がその要素に届くよう、対象要素にフォーカスを当てる。foreground モードでは特に重要で、
+    // 前面化したばかりのウィンドウのキーボードフォーカスは検索欄にあったり、どこにも無かったりするため、
+    // これが無いとテキストが消える（または別の欄に入る）。AXFocused は可能な範囲で行い、未対応でも害はない。
+    //
+    // 書き込みそのものと同じくらい順序が重要。foreground ガードはすでにアクティブ化の完了を待っているので、
+    // この時点で AppKit はウィンドウが記憶していたファーストレスポンダーを設定済みであり、この書き込みは
+    // それに上書きされず、その「後」に反映される。読み戻しに失敗したときに 1 回だけ再設定することで、
+    // レスポンダーの設定が少し遅れるアプリにも対応する。
     if let Some((ptr, _)) = element_ptr_and_idx {
         let _ = crate::input::ax_actions::focus_element(ptr);
         if settle_ms > 0 && !crate::input::ax_actions::is_element_focused(pid, ptr) {
@@ -1175,6 +1308,14 @@ fn cgevent_type_verified(
     // character gets eaten: typing "i love u" rendered "love u" (the leading
     // "i " was dropped). A short sleep here covers that. Background/terminal call
     // sites pass 0 — they have no front transition and must not pay this latency.
+    // 最初のキー入力前の待機（foreground 段階のみ。呼び出し元が `settle_ms > 0` を渡す）。
+    // ウィンドウが前面になり要素にフォーカスが当たっても、数十 ms ほどは入力を受け付ける準備が
+    // できておらず、最初に合成した文字が失われる。例: "i love u" と入力すると "love u" になった
+    // （先頭の "i " が落ちた）。ここで短く待つことでこれを防ぐ。バックグラウンドやターミナルの
+    // 呼び出し元は前面化を伴わないので 0 を渡し、この遅延を払わない。
+    // 【補足】global_hid=true（foreground でウィンドウ指定あり）なら、システム全体の HID キューに送る。
+    // 送る直前に対象ウィンドウがまだフォーカスを持つか確認し、失っていれば別アプリへの誤入力を防ぐため中止する。
+    // false なら pid 宛の CGEvent（バックグラウンド）で、実際にキーを受け取るプロセス（recipient）を解決して送る。
     if settle_ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(settle_ms));
     }
@@ -1212,6 +1353,9 @@ fn cgevent_type_verified(
     }))
 }
 
+// 【補足】期限（deadline）まで DELIVERY_DRAIN_POLL_INTERVAL 間隔で AXValue を読み直し、全文挿入を確認できたら
+// (true, Some(文字数)) を返す。読めない・期限切れ・改行を含む場合は (false, None)（未確認）を返す。
+// read_value はクロージャ（Java のラムダ）として渡され、テストでは偽の値を返す関数に差し替えられる。
 fn await_typed_delivery(
     before: Option<&str>,
     text: &str,
@@ -1244,6 +1388,9 @@ fn await_typed_delivery(
     }
 }
 
+// 【補足】app_context 入力で AX 一括挿入を使ってよいか。ターミナルでなく、かつ
+// 「非 ASCII を含む（日本語など、キー合成では扱いにくい）」か「空でなく印字可能 ASCII だけ（制御文字なし）」の場合に true。
+// ASCII 制御文字（改行・タブ等）を含む場合はキーイベントで送る。
 fn app_text_allows_ax(text: &str, synthesize_only: bool) -> bool {
     !synthesize_only
         && (!text.is_ascii()
@@ -1261,6 +1408,20 @@ fn app_text_allows_ax(text: &str, synthesize_only: bool) -> bool {
 /// Returns `(detail, path, verified)`. `verified` is `true` only when a
 /// read-back positively confirmed the text; `false` means the agent must
 /// confirm the result from a fresh observation before deciding what to do next.
+///
+/// `type_text` の「可能な限りバックグラウンド」のラダー。
+/// - `delivery_mode == Background`（既定）: AX で挿入 → 読み戻し。AX 属性が未対応の場合か
+///   AX を試していない場合に限り CGEvent 合成を許す。フォーカス後・送信前にキーボードの対象を再検証する。
+/// - `delivery_mode == Foreground`: 明示された `window_id` を一時的に前面化し、現在のカーソル位置に
+///   挿入して元に戻し、読み戻す。
+///
+/// 【補足】この関数（type_app_text）自体は app_context:true の場合に invoke() から呼ばれ、
+/// 指定ウィンドウでフォーカス中のテキスト入力欄（AXTextField 等）にだけ入力する。手順:
+/// 1. フォーカス中要素を取得し、テキスト入力系のロールでなければエラー。
+/// 2. AX で書けるか（app_text_allows_ax、SemanticOnly 時の ASCII 制限、AXSelectedText が設定可能か）を判定。
+/// 3. キー入力経路なら事前見積もり後に CGEvent を送る（未確認扱い）。
+/// 4. AX 経路なら、現在値の選択範囲を text で置き換えた「期待値」を UTF-16 で計算し、書き込み後の
+///    AXValue と一致するか、文書の編集済みマークが付いたかまで確認する（UTF-16 なのは AX の範囲指定が UTF-16 単位のため）。
 ///
 /// 詳細、配送経路、確認済みかどうかの組を返す。
 /// verified が true なのは、読み戻しでテキストの反映を確認できたときだけ。
@@ -1373,6 +1534,12 @@ fn type_app_text(
     }))
 }
 
+// 【補足】通常（app_context なし）の入力処理の本体。spawn_blocking 内で同期的に実行される。手順:
+// 1. 入力前の AXValue を読む（読み戻し照合用）。
+// 2. foreground 指定なら前面化して HID/CGEvent でキー入力し return。
+// 3. ターミナル等（synthesize_only）なら CGEvent でキー入力し return。
+// 4. それ以外はまず AX の AXSelectedText 書き込みを試し（バックグラウンド第 1 段階）、
+//    AX が未対応などで書き込めなかった場合だけ CGEvent 合成にフォールバックする。
 fn type_text_blocking(
     pid: i32,
     text: &str,
@@ -1394,6 +1561,7 @@ fn type_text_blocking(
     let before = read_axvalue_bound(pid, element_ptr_and_idx, window_id);
 
     // --- Foreground rung: explicit agent request (skip AX/background ladder). ---
+    // --- foreground 段階: エージェントが明示的に要求した場合（AX / バックグラウンドのラダーは飛ばす）---
     if delivery_mode.is_foreground() {
         let screen_sharing_target = crate::input::keyboard::is_screen_sharing_pid(pid);
         if let Some(refusal) = synthesis_preflight(
@@ -1423,6 +1591,12 @@ fn type_text_blocking(
         // the remote host over hundreds of ms, so at 60ms every keystroke was
         // dropped. 200ms covers that re-grab without penalizing an already
         // armed interactive stream on every text chunk.
+        // 前面化＋フォーカスから最初のキー入力までの待機。cgevent_type_verified にある
+        // "i love u" → "love u"（先頭文字の欠落）の説明を参照。すでに前面だった対象は要素フォーカスの
+        // 安定待ちとして 20ms だけ払う。アクティブ化したばかりのフォーカス代理クライアントはもっと長く必要で、
+        // 例えば RDP クライアント（Microsoft Windows App）はリモートホストとのキーボード取得を数百 ms かけて
+        // 張り直すため、60ms ではすべてのキー入力が落ちた。200ms ならその張り直しをカバーしつつ、
+        // すでに準備済みの対話ストリームにテキスト片ごとの余計な遅延を課さない。
         let foreground_settle_ms = foreground_settle_ms(pid, apps::frontmost_pid());
         let do_type = || {
             cgevent_type_verified(
@@ -1444,6 +1618,10 @@ fn type_text_blocking(
                 // turn Cmd+V into plain "v". The explicit foreground rung may
                 // safely use the global HID queue while the exact target is
                 // guarded and restored.
+                // 画面共有は物理 HID のキー遷移をゲスト（リモート）側へ転送する。pid 宛の Unicode イベントは
+                // すべてキーコード 0（A キー）を持つため、ゲストには "aaaa" と見える。修飾キーのフラグだけでも
+                // 同様に Cmd+V がただの "v" になる。明示的な foreground 段階では、対象を保護・復元している間に
+                // グローバルな HID キューを安全に使える。
                 crate::input::skylight::with_foreground_hid_activation(
                     pid as libc::pid_t,
                     wid,
@@ -1462,6 +1640,9 @@ fn type_text_blocking(
                 // Explicit foreground typing must use the HID route: AppKit
                 // file panels can ignore PID-routed Unicode even while focused.
                 // The exact-window guard must succeed before posting globally.
+                // 明示的な foreground 入力では HID 経路を使う必要がある。AppKit のファイルパネルは
+                // フォーカス中でも pid 宛の Unicode を無視することがあるため。グローバルに送る前に、
+                // 対象ウィンドウを確認するガードが成功していなければならない。
                 let mut typed_delivery = (false, None);
                 crate::input::skylight::with_foreground_hid_activation(
                     pid as libc::pid_t,
@@ -1474,10 +1655,12 @@ fn type_text_blocking(
                 (typed_delivery, true)
             }
             // No window to front — best-effort background keystrokes instead.
+            // 前面化するウィンドウが無い場合は、代わりに可能な範囲でバックグラウンドのキー入力を送る。
             None => (do_type()?, false),
         };
         // Only claim the `_fg` path after the exact-window guard succeeded.
         // A pid-only request still uses the PID route.
+        // ウィンドウ確認ガードが成功した後でだけ `_fg` 経路と報告する。pid のみの要求は pid 宛経路のまま。
         return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
             detail: format!(" via foreground keystrokes ({delay_ms}ms delay)"),
             path: if fronted {
@@ -1493,6 +1676,8 @@ fn type_text_blocking(
     // App-bound typing targets the insertion point through key events, as does
     // terminal input. An AXSelectedText write is a different actuator and can
     // report success without inserting anything in LibreOffice.
+    // アプリに紐づいた入力は、ターミナル入力と同様にキーイベントで挿入位置に入力する。
+    // AXSelectedText への書き込みは別の操作手段であり、LibreOffice では何も挿入せずに成功を報告することがある。
     if synthesize_only {
         // A terminal insert has no semantic AX rung: when the exact-target
         // decision restricted this request to semantic-only, there is nothing
@@ -1580,6 +1765,9 @@ fn type_text_blocking(
                 delivered_chars: Some(text.chars().count()),
             }));
         }
+        // 【補足】AX 書き込みの結果を AxAttempt に分類する。属性未対応（kAXErrorAttributeUnsupported）で
+        // 拒否された場合だけ Rejected になり CGEvent への切り替えを許す。書き込みは受理されたが確認できない
+        // 場合は、CGEvent で再送すると二重入力の恐れがあるため、未確認のまま結果を返す。
         ax_attempt = match ax_progress {
             Some(TypedProgress::Unchanged) => AxAttempt::Unchanged,
             Some(TypedProgress::Changed | TypedProgress::Unverifiable) => AxAttempt::Unverifiable,
@@ -1627,6 +1815,8 @@ fn type_text_blocking(
 
     // --- Background rung 2: CGEvent keystrokes with read-back. ---
     // Never clear here: clearing would violate insert-at-cursor semantics.
+    // --- バックグラウンド第 2 段階: 読み戻し付きの CGEvent キー入力 ---
+    // ここで既存の値を消去してはならない。消去は「カーソル位置に挿入する」という意味に反する。
     let (verified, delivered_chars) = cgevent_type_verified(
         pid,
         text,
@@ -1645,10 +1835,14 @@ fn type_text_blocking(
     }))
 }
 
+// 【補足】テスト: 実機の AX/CGEvent に依存しない純粋な判定ロジック（AX 可否、事前見積もり、
+// 読み戻し判定、Web コンテンツでの降格、次の手段の選択、Screen Sharing 制限）を中心に検証する。
+// 無効な pid（-1, i32::MAX）を使い、実際のアプリへ入力が送られないようにしている。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】非 ASCII や通常の ASCII 文字列は AX を使えるが、ターミナル（synthesize_only=true）では使わないことを確認する。
     #[test]
     fn app_text_allows_ax_for_literal_text_without_terminal_synthesis() {
         assert!(app_text_allows_ax("a path/file.txt", false));
@@ -1657,6 +1851,7 @@ mod tests {
         assert!(!app_text_allows_ax("λ", true));
     }
 
+    // 【補足】空文字列や改行・タブ・DEL・NUL などの制御文字を含む場合は AX ではなくキー経路になることを確認する。
     #[test]
     fn app_text_keeps_empty_and_ascii_controls_on_the_key_path() {
         for text in ["", "\n", "\r\n", "a\tb", "\u{7f}", "\0"] {
@@ -1664,6 +1859,7 @@ mod tests {
         }
     }
 
+    // 【補足】存在しないウィンドウ ID を指定すると、キーを送る前の再検証で window_not_found として止まることを確認する。
     #[test]
     fn background_synthesis_revalidates_the_window_before_posting() {
         let error = cgevent_type_verified(
@@ -1692,12 +1888,24 @@ mod tests {
     /// that `type_text_blocking` returns `Err` *after* deciding to
     /// take the key-events path — i.e. it doesn't hit the AX branches
     /// where `set_string_attr(0)` would crash.
+    ///
+    /// ターミナルの短絡処理が `is_terminal_target` だけで決まる純粋な分岐として表せることを確かめる
+    /// 簡易テスト。true なら AX を参照せずキーイベント合成に進む。本来は起動中のターミナルが必要な
+    /// 統合テストの代わりに、存在しない pid と `is_terminal_target=true` を注入して分岐を実行し、
+    /// AX 経路ではなく CGEvent 経路から想定どおりの結果が返ることを見る。
+    ///
+    /// pid 0 / -1 への CGEvent 送信は失敗するので、ここでは `type_text_blocking` がキーイベント経路を
+    /// 選んだ「後」に結果を返すこと、つまり `set_string_attr(0)` でクラッシュする AX 分岐に
+    /// 入らないことだけを確認する。
     #[test]
     fn terminal_flag_routes_past_ax_path() {
         // Pid -1 is invalid; the AX path would unconditionally call
         // focused_element_of_pid which is safe but it would never reach
         // CGEvent. The fact that this returns an Err (without crashing)
         // proves we routed through CGEvent-only and never touched AX.
+        // pid -1 は無効。AX 経路なら必ず focused_element_of_pid を呼ぶ（それ自体は安全）が、
+        // CGEvent には到達しない。これが（クラッシュせずに）返ってくること自体が、
+        // CGEvent のみの経路を通り AX に触れなかったことを示す。
         let r = type_text_blocking(
             -1,
             "x",
@@ -1711,6 +1919,8 @@ mod tests {
         // We don't care whether r is Ok or Err — what matters is that
         // calling it with is_terminal_target=true is safe and never
         // dereferences null AX pointers.
+        // r が Ok か Err かは問わない。重要なのは is_terminal_target=true で呼んでも安全で、
+        // null の AX ポインタを参照しないこと。
         let _ = r;
     }
 
@@ -1745,6 +1955,7 @@ mod tests {
         }
     }
 
+    // 【補足】6,500 文字は予算超過（見積もり 106 秒）で、無効 pid に触れる前に拒否され、最大分割数 6,125 が返ることを確認する。
     #[test]
     fn oversized_synthesis_is_refused_before_the_terminal_event_path() {
         let text = "x".repeat(6_500);
@@ -1774,12 +1985,14 @@ mod tests {
         assert_eq!(refusal.max_chunk_chars, 6_125);
     }
 
+    // 【補足】delay 0 で 1 文字 16ms・完了待ち 2 秒の場合、6,125 文字がちょうど予算内、6,126 文字で超過になる境界値を確認する。
     #[test]
     fn synthesis_preflight_accepts_the_exact_transport_safe_boundary() {
         assert!(synthesis_preflight(TextDeliveryRoute::UnicodeSynthesis, 6_125, 0).is_none());
         assert!(synthesis_preflight(TextDeliveryRoute::UnicodeSynthesis, 6_126, 0).is_some());
     }
 
+    // 【補足】AX 一括挿入は文字数に関係なく予算の対象外であることを確認する。
     #[test]
     fn large_atomic_ax_payloads_are_not_subject_to_the_synthesis_budget() {
         assert!(synthesis_preflight(TextDeliveryRoute::AtomicAx, 100_000, 200).is_none());
@@ -1790,6 +2003,7 @@ mod tests {
         );
     }
 
+    // 【補足】AX が拒否された場合は分割再試行（refused/chunk）、AX が受理されたが未確認の場合は状態確認（indeterminate/verify_state）と、案内が区別されることを確認する。
     #[test]
     fn refusal_diagnostics_distinguish_safe_chunking_from_indeterminate_ax() {
         let refusal = synthesis_preflight(TextDeliveryRoute::UnicodeSynthesis, 6_500, 0)
@@ -1818,6 +2032,7 @@ mod tests {
         }
     }
 
+    // 【補足】入力後の値が読めない場合は確認済みにしないことを確認する。
     #[test]
     fn verify_typed_unreadable_after_is_unverified() {
         // Catalyst: can't read AXValue back → cannot confirm → false.
@@ -1826,6 +2041,7 @@ mod tests {
         assert!(!verify_typed(Some(""), None, "hi"));
     }
 
+    // 【補足】前後の差分がちょうど text の挿入で説明できる場合だけ確認済みになることを、マルチバイト文字や選択範囲の置換を含む例で確認する。
     #[test]
     fn full_insertion_must_explain_the_entire_change() {
         for (before, after, text) in [
@@ -1847,6 +2063,7 @@ mod tests {
         assert!(!verify_typed(None, Some("TOKEN"), "TOKEN"));
     }
 
+    // 【補足】先頭の一部だけ見えている状態は Changed であり、確認済みにも再試行位置の根拠にもしないことを確認する。
     #[test]
     fn observable_prefix_does_not_establish_a_retry_offset() {
         assert_eq!(
@@ -1860,6 +2077,7 @@ mod tests {
         ));
     }
 
+    // 【補足】読み戻しが途中経過を返しても待ち続け、2 回目で全文を確認できた時点で成功を返すことを確認する（Chromium の遅延反映への対策）。
     #[test]
     fn delivery_waits_through_a_partial_readback_until_complete() {
         let text = "BEGIN-payload-END";
@@ -1881,6 +2099,7 @@ mod tests {
         assert_eq!(reads, 2, "completion must wait past the prefix readback");
     }
 
+    // 【補足】期限切れまで一部しか見えなければ、推測の文字数を返さず (false, None) にすることを確認する。
     #[test]
     fn drained_prefix_does_not_report_a_retryable_character_count() {
         let delivery = await_typed_delivery(
@@ -1892,6 +2111,7 @@ mod tests {
         assert_eq!(delivery, (false, None));
     }
 
+    // 【補足】選択範囲の置換や無関係な値の増加を、入力の進捗と誤認しないことを確認する。
     #[test]
     fn selected_replacement_and_unrelated_growth_do_not_invent_progress() {
         for after in ["XYsuffix", "unrelated growth", "oldprefixXYsuffix"] {
@@ -1905,6 +2125,7 @@ mod tests {
         }
     }
 
+    // 【補足】改行（Return）を含むテキストでは、読み戻しを 1 度も行わずに未確認を返すことを確認する（読めば panic する関数を渡して検証）。
     #[test]
     fn return_delivery_does_not_invent_a_single_field_retry_offset() {
         for text in ["11\t12\n21\t22", "submit\r", "a\r\nb"] {
@@ -1915,6 +2136,7 @@ mod tests {
         }
     }
 
+    // 【補足】値が変わらない場合は確認済みにしないことを確認する。
     #[test]
     fn verify_typed_unchanged_is_unverified() {
         // Readable but the field didn't change and doesn't contain the text.
@@ -1922,11 +2144,13 @@ mod tests {
         assert!(!verify_typed(Some("ab"), Some("ab"), "hi"));
     }
 
+    // 【補足】空文字列の入力は常に確認済みとみなすことを確認する。
     #[test]
     fn verify_typed_empty_text_is_trivially_verified() {
         assert!(verify_typed(None, None, ""));
     }
 
+    // 【補足】structuredContent.path に載る経路名の文字列が変わらないことを確認する（呼び出し側との契約）。
     #[test]
     fn path_constants_are_stable_tokens() {
         // These string constants are part of the structured-response
@@ -1938,6 +2162,7 @@ mod tests {
         assert_eq!(PATH_KEY_EVENTS_FG, "key_events_fg");
     }
 
+    // 【補足】Web コンテンツ上では、どの経路でも読み戻しによる確認済みが未確認へ降格されることを確認する。
     #[test]
     fn ax_backed_web_readbacks_are_downgraded() {
         for path in [PATH_AX, PATH_KEY_EVENTS, PATH_KEY_EVENTS_FG] {
@@ -1952,6 +2177,7 @@ mod tests {
         }
     }
 
+    // 【補足】ネイティブ UI の確認済み、もともと未確認の結果、将来の独立検証経路は降格の影響を受けないことを確認する。
     #[test]
     fn web_readback_distrust_preserves_native_and_unverified_outcomes() {
         assert_eq!(
@@ -1980,6 +2206,7 @@ mod tests {
         );
     }
 
+    // 【補足】実行済みのピクセルフォーカスを再度勧めないなど、次の手段の選択表を確認する。
     #[test]
     fn web_readback_escalation_never_recommends_the_completed_pixel_rung() {
         assert_eq!(web_readback_next_rung(true, false), Some("px"));
@@ -1988,6 +2215,7 @@ mod tests {
         assert_eq!(web_readback_next_rung(false, true), Some("page"));
     }
 
+    // 【補足】すでに前面なら 20ms、そうでなければ 200ms 待つことを確認する。
     #[test]
     fn foreground_typing_skips_long_rearm_when_target_is_already_frontmost() {
         assert_eq!(foreground_settle_ms(42, Some(42)), 20);
@@ -1995,6 +2223,7 @@ mod tests {
         assert_eq!(foreground_settle_ms(42, None), 200);
     }
 
+    // 【補足】Screen Sharing では foreground かつ window_id 指定の組み合わせ以外を拒否し、構造化エラーの内容が正しいことを確認する。
     #[test]
     fn screen_sharing_text_fails_closed_without_foreground_window() {
         for (foreground, window_id) in [(false, None), (false, Some(7)), (true, None)] {

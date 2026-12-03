@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: packages/cli/src/nonInteractiveCli.ts のユニットテスト。
+// 【補足】runNonInteractive() は `qwen -p "..."` のような非対話（headless）実行の本体で、
+// 【補足】packages/cli/src/llm.tsx から呼ばれ、プロンプト送信 → LLM ストリーム受信 → ツール実行 →
+// 【補足】結果出力（TEXT / JSON / STREAM_JSON）→ 終了処理（テレメトリ停止・記録の flush）までを 1 回の実行で行う。
+// 【補足】このテストでは LlmClient・Config・ツール実行（executeToolCall）などをモックに差し替え、
+// 【補足】(1) 出力形式ごとの結果、(2) 中断（SIGINT / 予算超過）時の後始末、(3) Goal（/goal）機能の
+// 【補足】継続ターン制御、(4) メモリ抽出の待機、(5) 並列ツール実行、(6) --json-schema 構造化出力、
+// 【補足】(7) --resume 時の worktree 復元 などを検証する。formatGoalState / skipHeadlessLoopSentinel も対象。
+// 【補足】`import type` は型情報だけを読み込む構文で、Java の import と違い実行時には消える。
 import type {
   ChatRecord,
   Config,
@@ -107,6 +116,9 @@ import {
 import { expectWithinLatencyBudget } from './test-utils/latency-budget.js';
 
 // Mock core modules
+// コアモジュールをモック化する
+// 【補足】vi.hoisted() はモジュール読み込み前（vi.mock のファクトリ実行前）に値を用意するための仕組み。
+// 【補足】vi.mock() はファイル先頭に巻き上げ（hoist）されるため、通常の const をファクトリ内で参照できない。
 const runVisionBridgeSpy = vi.hoisted(() => vi.fn());
 const endInteractionSpanSpy = vi.hoisted(() => vi.fn());
 const getActiveInteractionSpanSpy = vi.hoisted(() => vi.fn());
@@ -116,6 +128,8 @@ vi.mock('./ui/hooks/atCommandProcessor.js');
 vi.mock('./services/review-worktree-lease.js', () => ({
   cleanupReviewWorktreeLeases: vi.fn(),
 }));
+// 【補足】@qwen-code/qwen-code-core を「本物 + 一部差し替え」でモックする。importOriginal で本物を読み込み、
+// 【補足】ツール実行・テレメトリ・ChatRecordingService など副作用のある部分だけ vi.fn() に置き換える。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const original =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -144,6 +158,8 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   };
 });
 
+// 【補足】CommandService（スラッシュコマンドの一覧を提供するサービス）を差し替え、テストごとに
+// 【補足】mockGetCommands で返すコマンド一覧を自由に設定できるようにする。
 const mockGetCommands = vi.hoisted(() => vi.fn());
 const mockGetCommandsForMode = vi.hoisted(() => vi.fn());
 const mockCommandServiceCreate = vi.hoisted(() => vi.fn());
@@ -153,6 +169,8 @@ vi.mock('./services/CommandService.js', () => ({
   },
 }));
 
+// 【補足】Goal 状態を記録するジャーナル（GoalJournal）のテスト用実装。本来はセッション記録ファイルに
+// 【補足】書き込むが、ここでは受け取った payload をそのまま ChatRecord 形式で返すだけのスタブ。
 function createGoalJournal(): GoalJournal {
   return {
     getTranscriptCursor: () => ({ recordId: null }),
@@ -176,11 +194,19 @@ function createGoalJournal(): GoalJournal {
   };
 }
 
+// 【補足】skipHeadlessLoopSentinel(): headless 実行で loop.md 用の「番兵（sentinel）」cron ジョブが発火したとき、
+// 【補足】それを実行せずスキップ（必要ならスケジューラから削除）する関数。削除しないと sessionSize が 0 にならず、
+// 【補足】headless 実行が「スケジュール待ち」のまま終わらなくなる。
 describe('skipHeadlessLoopSentinel', () => {
   it('deletes a recurring session loop.md sentinel job so sessionSize reaches 0', () => {
     // A recurring SESSION (non-durable) loop.md job left in the scheduler keeps
     // sessionSize > 0, so the headless hold-open never resolves and the run
     // hangs. Skipping the sentinel must delete the job, not just no-op the tick.
+    //
+    // 日本語
+    // スケジューラに残った繰り返し（recurring）のセッション用（非永続 / non-durable）loop.md ジョブは
+    // sessionSize > 0 を保ち続けるため、headless の待機が解除されず実行がハングする。
+    // 番兵をスキップする際は、その回の実行を何もしないだけでなくジョブ自体を削除しなければならない。
     const scheduler = new CronScheduler();
     const job = scheduler.create('*/5 * * * *', LOOP_SENTINEL_CRON, true);
     expect(scheduler.sessionSize).toBe(1);
@@ -196,6 +222,11 @@ describe('skipHeadlessLoopSentinel', () => {
     // must route through detectLoopSentinel (which matches BOTH sentinels), not a
     // `=== LOOP_SENTINEL_CRON` comparison — otherwise a dynamic loop.md job would
     // pin sessionSize > 0 and hang the headless run.
+    //
+    // 日本語
+    // cron 版と対になるケースで、`<<loop.md-dynamic>>` 番兵を対象にする。skipHeadlessLoopSentinel は
+    // 両方の番兵にマッチする detectLoopSentinel を経由する必要があり、`=== LOOP_SENTINEL_CRON` の
+    // 比較だけでは不十分。そうしないと dynamic 版の loop.md ジョブが sessionSize > 0 を固定し、headless 実行がハングする。
     const scheduler = new CronScheduler();
     const job = scheduler.create('*/5 * * * *', LOOP_SENTINEL_DYNAMIC, true);
     expect(scheduler.sessionSize).toBe(1);
@@ -206,6 +237,7 @@ describe('skipHeadlessLoopSentinel', () => {
     expect(scheduler.list()).toHaveLength(0);
   });
 
+  // 【補足】autonomous（自律実行）用の cron / dynamic 番兵ジョブも同様に削除されることを確認する。
   it('also cleans up recurring autonomous sentinel jobs', () => {
     const scheduler = new CronScheduler();
     const cron = scheduler.create(
@@ -227,6 +259,7 @@ describe('skipHeadlessLoopSentinel', () => {
     expect(scheduler.list()).toHaveLength(0);
   });
 
+  // 【補足】番兵ではない通常ジョブは false を返し、削除しない（通常の cron タスクを誤って消さないため）。
   it('returns false and keeps a non-sentinel job', () => {
     const scheduler = new CronScheduler();
     scheduler.create('*/5 * * * *', 'do real work', true);
@@ -240,6 +273,8 @@ describe('skipHeadlessLoopSentinel', () => {
   it('does not delete a durable sentinel job (it persists for a future session)', () => {
     // Durable jobs live under ~/.qwen and never count toward sessionSize, so
     // they don't pin the run; deleting one would wrongly remove it from disk.
+    // 日本語: 永続（durable）ジョブは ~/.qwen 配下に保存され sessionSize には数えられないので実行を引き止めない。
+    // 削除するとディスクからも誤って消してしまう。
     const scheduler = new CronScheduler();
     const job = scheduler.create('*/5 * * * *', LOOP_SENTINEL_CRON, true);
     job.durable = true;
@@ -254,6 +289,11 @@ describe('skipHeadlessLoopSentinel', () => {
     // The deletion branch requires BOTH `recurring && !durable`. A one-shot
     // sentinel job is already removed by the scheduler before it fires, so this
     // guard must NOT delete it — a `!durable`-only guard would wrongly evict it.
+    //
+    // 日本語
+    // 削除する分岐は `recurring && !durable` の両方を満たす場合だけ。一回限り（one-shot）の番兵ジョブは
+    // 発火前にスケジューラ側で既に取り除かれているので、このガードで削除してはいけない。
+    // `!durable` だけを条件にすると誤って追い出してしまう。
     const scheduler = new CronScheduler();
     const job = scheduler.create('*/5 * * * *', LOOP_SENTINEL_CRON, false);
     const deleteSpy = vi.spyOn(scheduler, 'delete');
@@ -264,6 +304,8 @@ describe('skipHeadlessLoopSentinel', () => {
   });
 });
 
+// 【補足】runNonInteractive() 本体のテスト群。beforeEach で Config / LlmClient / 各種レジストリの
+// 【補足】モックを毎回作り直し、各テストは必要な部分だけ mockImplementation / mockReturnValue で上書きする。
 describe('runNonInteractive', () => {
   let mockConfig: Config;
   let mockSettings: LoadedSettings;
@@ -314,6 +356,11 @@ describe('runNonInteractive', () => {
     // Reset module-level state from any prior test in this file. Without
     // these resets the once-set exit latch parks subsequent JSON-mode
     // handleError tests in the never-resolving promise (5s vitest timeout).
+    //
+    // 日本語
+    // このファイル内の前のテストが残したモジュールレベルの状態をリセットする。これをしないと、
+    // 一度だけセットされる終了ラッチ（exit latch）のせいで、後続の JSON モードの handleError テストが
+    // 解決しない Promise で止まってしまう（vitest の 5 秒タイムアウトになる）。
     _resetCleanupFunctionsForTest();
     _resetExitLatchForTest();
 
@@ -335,6 +382,9 @@ describe('runNonInteractive', () => {
       getCommandsForMode: mockGetCommandsForMode,
     });
 
+    // 【補足】stdout / stderr への書き込みを横取りし、出力内容をアサーションで検査できるようにする。
+    // 【補足】process.exit は例外を投げるようにして、テスト中に誤ってプロセスが終了するのを防ぐ
+    // 【補足】（呼ばれたらテストが失敗するので「exit を使わない経路」も検証できる）。
     processStdoutSpy = vi
       .spyOn(process.stdout, 'write')
       .mockImplementation(() => true);
@@ -377,6 +427,8 @@ describe('runNonInteractive', () => {
       abortAll: vi.fn(),
     };
 
+    // 【補足】LlmClient（LLM との通信を担うクライアント）のモック。sendMessageStream は各テストで
+    // 【補足】async generator（非同期にイベントを順に yield する関数）を差し込み、LLM の応答ストリームを再現する。
     mockLlmClient = {
       sendMessageStream: vi.fn(),
       admitUserPrompt: vi.fn(),
@@ -398,6 +450,8 @@ describe('runNonInteractive', () => {
 
     let currentModel = 'test-model';
 
+    // 【補足】Config のモック。必要なメソッドだけを持つオブジェクトを `as unknown as Config` で型変換している
+    // 【補足】（TypeScript の構造的型付けを一時的に回避する書き方。Java のダウンキャストに近い）。
     mockConfig = {
       initialize: vi.fn().mockResolvedValue(undefined),
       getApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
@@ -455,12 +509,17 @@ describe('runNonInteractive', () => {
       // Phase C: headless --resume reads the resumed session + sidecar to
       // restore worktree context. These tests don't exercise resume, so
       // return undefined to short-circuit the helper.
+      // 日本語: Phase C: headless の --resume は再開対象セッションとサイドカー（付随ファイル）を読み、
+      // worktree のコンテキストを復元する。ここでのテストは resume を扱わないので undefined を返して処理を省略させる。
       getResumedSessionData: vi.fn().mockReturnValue(undefined),
       // Phase D-1: nonInteractiveCli calls this on every prompt to pick
       // up the one-shot startup-worktree notice (set by llm.tsx
       // when --worktree was passed). These tests don't exercise the
       // --worktree flag, so return null to short-circuit injection
       // and let the resume-restore branch run.
+      // 日本語: Phase D-1: nonInteractiveCli はプロンプトごとにこれを呼び、起動時 worktree の一回限りの通知
+      // （--worktree 指定時に llm.tsx がセット）を取り出す。これらのテストは --worktree を扱わないので
+      // null を返して通知の注入を省き、resume 復元の分岐が動くようにする。
       consumePendingStartupWorktreeNotice: vi.fn().mockReturnValue(null),
       loadPausedBackgroundAgents: vi.fn().mockResolvedValue([]),
       consumePendingRecoveredAgentsNotice: vi.fn().mockReturnValue(null),
@@ -486,6 +545,7 @@ describe('runNonInteractive', () => {
       computeMergedSettings: vi.fn(),
     } as unknown as LoadedSettings;
 
+    // 【補足】@ファイル参照（"@path" 構文）の処理をモックし、入力文字列をそのまま 1 つの text パートとして返す。
     const { handleAtCommand } = await import(
       './ui/hooks/atCommandProcessor.js'
     );
@@ -499,6 +559,8 @@ describe('runNonInteractive', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】bothLoops: 同じテストを「従来ループ」と「Mod ツールフック付き共有ループ（unified agent loop）」の
+  // 【補足】2 通りで走らせるためのパラメータ。it.each(bothLoops) で使い、どちらの実装でも同じ挙動になることを保証する。
   const bothLoops = [
     { loop: 'current loop', shared: false },
     { loop: 'shared loop with Mod tool hooks', shared: true },
@@ -506,6 +568,8 @@ describe('runNonInteractive', () => {
 
   // With Mod tool hooks the shared loop runs each call through
   // `executeToolCall`, which these tests mock.
+  // 日本語: Mod ツールフックがある場合、共有ループは各ツール呼び出しを `executeToolCall` 経由で実行する。
+  // このテストではその executeToolCall をモックしている。
   function useSharedLoopWithModToolHooks(): void {
     Object.assign(mockConfig, { isUnifiedAgentLoopEnabled: () => true });
     vi.spyOn(ModSession, 'create').mockReturnValue({
@@ -526,6 +590,10 @@ describe('runNonInteractive', () => {
   /**
    * Creates a default mock SessionMetrics object.
    * Can be overridden in individual tests if needed.
+   *
+   * 日本語
+   * デフォルトのモック SessionMetrics オブジェクトを作る。
+   * 必要に応じて個々のテストで上書きできる。
    */
   function createMockMetrics(
     overrides?: Partial<SessionMetrics>,
@@ -562,6 +630,10 @@ describe('runNonInteractive', () => {
   /**
    * Sets up the default mock for uiTelemetryService.getMetrics().
    * Should be called in beforeEach or at the start of tests that need metrics.
+   *
+   * 日本語
+   * uiTelemetryService.getMetrics() のデフォルトモックを設定する。
+   * メトリクスが必要なテストでは beforeEach かテストの冒頭で呼ぶこと。
    */
   function setupMetricsMock(overrides?: Partial<SessionMetrics>): void {
     const mockMetrics = createMockMetrics(overrides);
@@ -571,6 +643,7 @@ describe('runNonInteractive', () => {
     );
   }
 
+  // 【補足】イベント配列を順に yield する async generator を作るヘルパー。LLM のストリーミング応答の代わりに使う。
   async function* createStreamFromEvents(
     events: ServerLlmStreamEvent[],
   ): AsyncGenerator<ServerLlmStreamEvent> {
@@ -579,6 +652,9 @@ describe('runNonInteractive', () => {
     }
   }
 
+  // 【補足】ストリーミング中に SIGINT（Ctrl+C）または予算切れ（budget）で中断されても、
+  // 【補足】部分応答・バックグラウンド通知などの終端出力が失われず、stderr 書き込みが失敗しても二重出力や
+  // 【補足】終了ラッチの再入が起きないこと、シグナル/abort リスナーが後片付けされることを検証する。
   it.each([
     { reason: 'SIGINT', stderr: 'once' },
     { reason: 'budget', stderr: 'once' },
@@ -672,6 +748,7 @@ describe('runNonInteractive', () => {
           );
         }
         // Resume the actual loop's abort guard after a real partial message.
+        // 日本語: 実際の部分メッセージを出した後で、本物のループ側の中断ガード（abort guard）を再開させる。
         yield {
           type: LlmEventType.Finished,
           value: { reason: undefined, usageMetadata: { totalTokenCount: 1 } },
@@ -695,6 +772,7 @@ describe('runNonInteractive', () => {
         );
         if (reason === 'budget') await vi.advanceTimersByTimeAsync(1_000);
         // A re-entered exit latch must fail this assertion, not Vitest's timeout.
+        // 日本語: 終了ラッチが再入した場合は、Vitest のタイムアウトではなくこのアサーションで失敗させる。
         await vi.waitFor(() => expect(settled).toBe(true), { timeout: 500 });
         const frames = processStdoutSpy.mock.calls.flatMap(
           ([chunk]) => JSON.parse(String(chunk)) as CLIMessage | CLIMessage[],
@@ -763,6 +841,7 @@ describe('runNonInteractive', () => {
       } finally {
         vi.useRealTimers();
         // Keep a failed no-reentry assertion from leaking this run's listeners.
+        // 日本語: 再入なしのアサーションが失敗しても、この実行で登録したリスナーが他のテストに漏れないようにする。
         for (const listener of process.listeners('SIGINT')) {
           if (!beforeSigint.includes(listener)) process.off('SIGINT', listener);
         }
@@ -778,6 +857,8 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】レビュー用 worktree のリース（一時的な使用権）の後始末が、サンドボックス有無に応じて
+  // 【補足】通常のランタイムの範囲に限定されることを確認する。
   it.each([false, true])(
     'scopes review lease cleanup to the ordinary runtime (sandbox=%s)',
     async (sandbox) => {
@@ -820,6 +901,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】`/goal` コマンドの各操作（create/edit/pause/resume/clear 等）について、事前状態と期待結果を表で定義する。
   type GoalControlCase = {
     name: string;
     input: string;
@@ -876,6 +958,8 @@ describe('runNonInteractive', () => {
       expectedWorkers: 0,
       // TEXT prints the reason for every non-active status, so a headless
       // `/goal pause` says why it stopped rather than only that it did.
+      // 日本語: TEXT 形式では active 以外のすべての状態で理由を表示する。headless の `/goal pause` で
+      // 「止まった」だけでなく「なぜ止まったか」も伝えるため。
       expectedText:
         'Goal paused: existing goal\nReason: Paused with /goal pause.',
     },
@@ -898,6 +982,7 @@ describe('runNonInteractive', () => {
     },
   ];
 
+  // 【補足】テストケースの prepare に応じて、Goal を事前に作成（必要なら一時停止）しておくヘルパー。
   async function prepareGoalState(
     preparation: GoalControlCase['prepare'],
   ): Promise<void> {
@@ -915,6 +1000,8 @@ describe('runNonInteractive', () => {
     }
   }
 
+  // 【補足】Retry（再試行）で破棄された試行中のツール呼び出しを修復し、採用された試行のツールだけを実行することを、
+  // 【補足】JSON / STREAM_JSON と drain（保留の取り出し）有無の組み合わせで確認する。二重実行防止が目的。
   it.each([
     [OutputFormat.JSON, false],
     [OutputFormat.JSON, true],
@@ -1081,6 +1168,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】継続ターンで Retry が起きても、既にユーザーへ届けたテキストが失われないことを JSON / STREAM_JSON × drain 有無で確認する。
   it.each([
     [OutputFormat.JSON, false],
     [OutputFormat.JSON, true],
@@ -1158,6 +1246,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】回復用の保留ツールを破棄しても、継続して出力されたテキストは保持されることを確認する。
   it.each([OutputFormat.JSON, OutputFormat.STREAM_JSON])(
     'preserves continuation text while discarding a pending recovery tool in %s',
     async (format) => {
@@ -1246,6 +1335,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】drain 試行中にモデルのフォールバック（別モデルへの切り替え）が起きても、破棄されたツールが修復されることを確認する。
   it('repairs a discarded tool when a drain attempt falls back models', async () => {
     vi.mocked(mockConfig.getOutputFormat).mockReturnValue(OutputFormat.JSON);
     setupMetricsMock();
@@ -1321,6 +1411,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】JSON 出力で試行がリセットされるたびに、モデルフォールバックの記録が消えずにすべて残ることを確認する。
   it('retains every model fallback marker across repeated JSON attempt resets', async () => {
     vi.mocked(mockConfig.getOutputFormat).mockReturnValue(OutputFormat.JSON);
     setupMetricsMock();
@@ -1386,6 +1477,7 @@ describe('runNonInteractive', () => {
     expect(output).toContain('final answer');
   });
 
+  // 【補足】単なる Retry イベントに対しても、構造化出力に再試行を示すマーカーが出ることを確認する。
   it.each([OutputFormat.JSON, OutputFormat.STREAM_JSON])(
     'emits a structured marker for a bare Retry in %s',
     async (format) => {
@@ -1442,6 +1534,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】Retry イベントの分類情報（スカラー値）が構造化出力に含まれることを確認する。
   it.each([OutputFormat.JSON, OutputFormat.STREAM_JSON])(
     'surfaces retry classification scalars on a bare Retry in %s',
     async (format) => {
@@ -1489,6 +1582,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】Goal ワーカーのターンが即座に完了したことにするヘルパー（finishTurn を無効化し、空の Finished だけ返す）。
   function mockFinishedGoalWorker(): void {
     vi.spyOn(goalRuntime, 'finishTurn').mockResolvedValue(undefined);
     mockLlmClient.sendMessageStream.mockImplementation(() =>
@@ -1504,6 +1598,7 @@ describe('runNonInteractive', () => {
     );
   }
 
+  // 【補足】headless で入力された `/goal ...` コマンドが、通常のモデル入力として送られる前に処理されることを確認する。
   it.each(goalControlCases)(
     'handles plain Goal $name before ordinary model input',
     async (testCase) => {
@@ -1542,6 +1637,11 @@ describe('runNonInteractive', () => {
   // successful empty snapshot. The headless consumer then re-requests the
   // very runtime that just failed, so without swallowing that rejection the
   // degradation is defeated in this mode only (interactive and ACP were fine).
+  //
+  // 日本語
+  // `goalCommand` は永続化が使えない場合の `status` / `clear` を「成功した空のスナップショット」に格下げ（degrade）する。
+  // しかし headless 側はその直後に失敗したばかりのランタイムを再要求するため、その reject を握りつぶさないと
+  // このモードでだけ格下げが無効になってしまう（対話モードと ACP では問題なかった）。
   it.each([
     { input: '/goal', expectedText: 'No Goal is set.' },
     { input: '/goal clear', expectedText: 'Goal cleared.' },
@@ -1568,6 +1668,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】本当に永続化を必要とする Goal 操作は、永続化不可のときにきちんと失敗することを確認する。
   it('still fails a Goal operation that genuinely needs persistence', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -1586,6 +1687,7 @@ describe('runNonInteractive', () => {
     expect(mockLlmClient.sendMessageStream).not.toHaveBeenCalled();
   });
 
+  // 【補足】Core が予約した許可証（permit: goalId / revision / turnId）をそのまま使って Goal を再開することを確認する。
   it('runs resume with the exact permit scheduled by Core', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -1641,6 +1743,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】検証役（verifier）からのフィードバックが、予約された Goal 継続プロンプトに含まれることを確認する。
   it('includes verifier feedback in a scheduled Goal continuation', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -1675,6 +1778,10 @@ describe('runNonInteractive', () => {
     // The host copies `usage` onto its own turn record. The field is optional
     // on both sides, so a dropped copy typechecks and costs the prompt its
     // budget line on this host alone.
+    //
+    // 日本語
+    // ホストは `usage`（消費量）を自身のターン記録にコピーする。このフィールドは双方で省略可能（optional）なので、
+    // コピーし忘れても型チェックは通ってしまい、このホストでだけプロンプトから予算行が消える。それを検出するためのテスト。
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
     await prepareGoalState('paused');
@@ -1704,6 +1811,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】Goal の目的（objective）が更新されたという通知が、次の Goal 継続プロンプトに含まれることを確認する。
   it('carries the objective-updated notice into a scheduled Goal continuation', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -1742,6 +1850,11 @@ describe('runNonInteractive', () => {
     // to mark that turn delivered before its prompt goes out, or a later
     // fail-closed settle would roll its announcement back and re-fire the
     // notice.
+    //
+    // 日本語
+    // 最初のセグメントは本物のランタイムを通って完了し、ランタイムが次の継続ターンを headless のキューに予約する。
+    // 昇格（promotion）箇所では、そのターンのプロンプトを送る前に「配信済み（delivered）」と記録しなければならない。
+    // そうしないと、後でフェイルクローズ（fail-closed）の確定処理がその告知を巻き戻し、通知が再送されてしまう。
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
     await prepareGoalState('paused');
@@ -1778,6 +1891,7 @@ describe('runNonInteractive', () => {
     expect(sentKeys[1]).not.toBe(sentKeys[0]);
     expect(deliveredSpy.mock.calls.map((call) => call[0])).toEqual(sentKeys);
     // The promoted turn was marked before its prompt was sent.
+    // 日本語: 昇格したターンは、プロンプト送信前に配信済みとして記録されている。
     expect(deliveredSpy.mock.invocationCallOrder[1]!).toBeLessThan(
       mockLlmClient.sendMessageStream.mock.invocationCallOrder[1]!,
     );
@@ -1787,6 +1901,10 @@ describe('runNonInteractive', () => {
     // Same promotion, other branch: the first segment ends because a tool
     // result terminated the turn (an update_goal proposal), and the real
     // runtime schedules the next continuation from there.
+    //
+    // 日本語
+    // 同じ昇格処理の別分岐: 最初のセグメントがツール結果によってターン終了した場合（update_goal の提案）で、
+    // 本物のランタイムがそこから次の継続ターンを予約する。
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
     await prepareGoalState('paused');
@@ -1857,6 +1975,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】予算を使い切った Goal 継続では、作業を締めくくる「wind-down（引き継ぎ）」文面が表示されることを確認する。
   it('renders the wind-down hand-off on a budget-spent Goal continuation', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -1884,6 +2003,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】ツール結果を返す継続（ToolResult continuation）の間も、Goal の許可証（permit）が変わらず保持されることを確認する。
   it('keeps the exact Goal permit through a ToolResult continuation', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -1947,6 +2067,8 @@ describe('runNonInteractive', () => {
     expect(secondOptions.goalSignal).toBe(firstOptions.goalSignal);
   });
 
+  // 【補足】チームメイト（teammate: 並行して動く別エージェント）からのメッセージが Goal のツール継続に合流したとき、
+  // 【補足】チームメイト用の呼び出しが開始されることを確認する。
   it('starts a teammate invocation when a message joins a Goal tool continuation', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -2035,6 +2157,8 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】チームメイトのターン後に Goal 継続へ戻るとき、プロンプト ID がベース ID に戻ることを確認する（R8-F2 はレビュー指摘番号）。
+  // 【補足】プロンプト ID は「ledger（ターンごとの記録台帳）」の識別に使われるため、誤った ID だと記録から漏れる。
   it('restores the base prompt id for a Goal continuation after a teammate turn (R8-F2)', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -2064,6 +2188,8 @@ describe('runNonInteractive', () => {
     mockCoreExecuteToolCall.mockImplementation(async () => {
       // A teammate message joins the Goal tool continuation, and the runtime
       // queues a follow-up Goal segment that runs after the teammate turn.
+      // 日本語: チームメイトのメッセージが Goal のツール継続に合流し、ランタイムはチームメイトのターンの後に
+      // 実行される Goal の後続セグメントをキューに積む。
       leaderMessageCallback?.('Teammate finished the delegated task.');
       const goal = goalRuntime.getSnapshot().goal!;
       await host!.startGoalTurn({
@@ -2128,10 +2254,13 @@ describe('runNonInteractive', () => {
     // The follow-up Goal segment must restore the base id, not inherit the
     // teammate turn's registered id (which would drop it from the ledger for
     // the rest of the run).
+    // 日本語: Goal の後続セグメントはベース ID を復元しなければならない。チームメイトのターンで登録された ID を
+    // 引き継ぐと、その後の実行中ずっと ledger から外れてしまう。
     expect(thirdPromptId).toBe('goal-f2');
     expect(thirdOptions).toMatchObject({ type: SendMessageType.Goal });
   });
 
+  // 【補足】ランタイム起点の Goal 実行は、ベースのプロンプト ID を保ちつつも、毎回新しい ledger ターンを開くことを確認する（R10-4）。
   it('opens a fresh ledger turn for a runtime Goal run while keeping the base prompt id (R10-4)', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -2217,6 +2346,7 @@ describe('runNonInteractive', () => {
     const [, , firstPromptId, firstOptions] = calls[0]!;
     const [, , thirdPromptId, thirdOptions] = calls[2]!;
     // Both runtime Goal segments keep the base prompt id for identity.
+    // 日本語: 両方のランタイム Goal セグメントは識別用にベースのプロンプト ID を保つ。
     expect(firstPromptId).toBe('goal-ledger-key');
     expect(thirdPromptId).toBe('goal-ledger-key');
     expect(thirdOptions).toMatchObject({ type: SendMessageType.Goal });
@@ -2226,6 +2356,12 @@ describe('runNonInteractive', () => {
     // staying skipped for the rest of the session. Pin the key shape concretely
     // (not derived from the goalTurnKey field it must prove); the third call
     // below pins the exact prompt_id + goalTurnKey formula.
+    //
+    // 日本語
+    // ランタイム Goal の各実行は、安定した goalTurnKey から導出された、ベースのプロンプト ID とは別の
+    // ledger ターンを開く。これにより、前景（foreground）ターンで使い切ったフォールバックが、セッションの残り全体で
+    // スキップされ続けるのではなく、Goal 実行のために再度試される。キーの形は（証明対象の goalTurnKey フィールドから
+    // 導出せず）具体的な値で固定する。下の 3 回目の呼び出しで prompt_id + goalTurnKey の正確な式を固定する。
     expect(firstOptions.ledgerTurnKey).toMatch(
       /^goal-ledger-key\/goal\/goal-runtime:[\w-]+$/,
     );
@@ -2235,9 +2371,11 @@ describe('runNonInteractive', () => {
     );
     // The two Goal runs are distinct ledger turns, not one shared foreground
     // turn.
+    // 日本語: 2 つの Goal 実行は、1 つの前景ターンを共有するのではなく、別々の ledger ターンである。
     expect(thirdOptions.ledgerTurnKey).not.toBe(firstOptions.ledgerTurnKey);
   });
 
+  // 【補足】チームメイトのターン自身のツール継続では、チームメイト用 ID を保つことを確認する（S3）。
   it('keeps the teammate id for a teammate turn’s own ToolResult continuation (S3)', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -2263,6 +2401,8 @@ describe('runNonInteractive', () => {
       toolExecCount += 1;
       // Only the Goal segment's tool handoff raises the teammate message; the
       // teammate turn's own tool must not raise another one.
+      // 日本語: チームメイトメッセージを発生させるのは Goal セグメントのツール引き継ぎだけで、
+      // チームメイトのターン自身のツールがもう 1 件発生させてはならない。
       if (toolExecCount === 1) {
         leaderMessageCallback?.('Teammate finished the delegated task.');
       }
@@ -2332,10 +2472,15 @@ describe('runNonInteractive', () => {
     // The teammate turn's tool continuation is still background: it keeps the
     // registered teammate id rather than restoring the base id, so it stays
     // excluded from the live turn's ledger for the whole teammate turn.
+    //
+    // 日本語
+    // チームメイトのターンのツール継続は依然としてバックグラウンド扱い。ベース ID に戻さず登録済みのチームメイト ID を保つので、
+    // チームメイトのターンの間ずっと、実行中ターンの ledger からは除外されたままになる。
     expect(thirdPromptId).toBe('goal-s3-cont/teammate/2');
     expect(thirdOptions).toMatchObject({ type: SendMessageType.ToolResult });
   });
 
+  // 【補足】チームメイトのターンが terminateTurn で終わった後、キューの Goal がベース ID に戻ることを確認する（S3）。
   it('restores the base id for a queued Goal after a teammate turn ends via terminateTurn (S3)', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -2368,6 +2513,7 @@ describe('runNonInteractive', () => {
       if (toolExecCount === 1) {
         // The Goal segment's tool handoff raises the teammate message and
         // queues a follow-up Goal run.
+        // 日本語: Goal セグメントのツール引き継ぎがチームメイトメッセージを発生させ、後続の Goal 実行をキューに積む。
         leaderMessageCallback?.('Teammate finished the delegated task.');
         const goal = goalRuntime.getSnapshot().goal!;
         await host!.startGoalTurn({
@@ -2381,6 +2527,7 @@ describe('runNonInteractive', () => {
         return { responseParts: [{ text: 'tool response' }] };
       }
       // The teammate turn's own tool ends the turn via terminateTurn.
+      // 日本語: チームメイトのターン自身のツールが terminateTurn でターンを終了させる。
       return {
         responseParts: [{ text: 'proposal recorded' }],
         terminateTurn: true,
@@ -2451,10 +2598,13 @@ describe('runNonInteractive', () => {
     // The terminateTurn queued-goal branch must clear the teammate flag, so the
     // follow-up Goal run restores the base id rather than inheriting the
     // teammate turn's registered id.
+    // 日本語: terminateTurn のキュー済み Goal 分岐はチームメイトフラグをクリアしなければならない。
+    // そうすれば後続の Goal 実行は、チームメイトのターンで登録された ID を引き継がずベース ID を復元する。
     expect(thirdPromptId).toBe('goal-s3-term');
     expect(thirdOptions).toMatchObject({ type: SendMessageType.Goal });
   });
 
+  // 【補足】上と同じ検証を、共有ループの tool_ended_turn（ツールによるターン終了）経路で行う（S3）。
   it('restores the base id for a queued Goal after a teammate turn ends via tool_ended_turn (S3)', async () => {
     useSharedLoopWithModToolHooks();
     setupMetricsMock();
@@ -2568,10 +2718,13 @@ describe('runNonInteractive', () => {
     // The shared loop's tool_ended_turn queued-goal branch must clear the
     // teammate flag, so the follow-up Goal run restores the base id rather than
     // inheriting the teammate turn's registered id.
+    // 日本語: 共有ループの tool_ended_turn のキュー済み Goal 分岐はチームメイトフラグをクリアしなければならない。
+    // そうすれば後続の Goal 実行は、チームメイトのターンの ID を引き継がずベース ID を復元する。
     expect(thirdPromptId).toBe('goal-s3-shared');
     expect(thirdOptions).toMatchObject({ type: SendMessageType.Goal });
   });
 
+  // 【補足】Goal の最初のセグメントがチームメイトのバッチと重なっても、ベース ID を保つことを確認する（R14）。
   it('keeps the base id for a Goal first segment coinciding with a teammate batch (R14)', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -2616,6 +2769,8 @@ describe('runNonInteractive', () => {
       }
       // The teammate turn's tool raises ANOTHER teammate message (left pending
       // for the next Goal first segment) and ends the turn via terminateTurn.
+      // 日本語: チームメイトのターンのツールが「さらに別の」チームメイトメッセージを発生させ（次の Goal 最初セグメント用に
+      // 保留される）、terminateTurn でターンを終了する。
       leaderMessageCallback?.('Another teammate result.');
       return {
         responseParts: [{ text: 'proposal recorded' }],
@@ -2687,10 +2842,13 @@ describe('runNonInteractive', () => {
     // The next Goal first segment coincides with the pending teammate batch:
     // it is a Goal send (not a Teammate send), so it keeps the base id rather
     // than wearing the teammate id and rotating the ledger key mid-turn.
+    // 日本語: 次の Goal 最初セグメントは保留中のチームメイトバッチと重なる。これは（Teammate 送信ではなく）Goal 送信なので、
+    // チームメイト ID を名乗ってターン途中で ledger キーを切り替えるのではなく、ベース ID を保つ。
     expect(thirdPromptId).toBe('goal-r14');
     expect(thirdOptions).toMatchObject({ type: SendMessageType.Goal });
   });
 
+  // 【補足】update_goal ツールが呼ばれたら、追加のモデル呼び出しをせずに Goal ターンを終えることを確認する。
   it('ends a Goal turn without another model call after update_goal', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -2747,6 +2905,7 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】ツールフックが停止を指示したらターンを終え、それまでのツール結果は履歴に残すことを確認する。
   it('ends the turn on a tool hook stop and keeps the results in history', async () => {
     useSharedLoopWithModToolHooks();
     setupMetricsMock();
@@ -2804,6 +2963,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】headless のターン確定処理中に起きた Goal 状態の変化も、ストリーム出力に流れることを確認する。
   it('streams Goal state changes that happen while a headless turn settles', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -2868,6 +3028,7 @@ describe('runNonInteractive', () => {
     expect(statuses).toContain('paused');
   });
 
+  // 【補足】ツールを使わない（テキストだけの）Goal ターンでも、許可証を解放する前に記録を flush することを確認する。
   it('flushes a plain-text Goal turn before releasing its permit', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -2909,6 +3070,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】ランタイムが起こす Goal セグメントは、汎用のセッションターン上限（maxSessionTurns）に数えないことを確認する。
   it('does not charge runtime Goal segments to the generic session turn cap', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -2957,6 +3119,7 @@ describe('runNonInteractive', () => {
     expect(mockCoreExecuteToolCall).toHaveBeenCalledOnce();
   });
 
+  // 【補足】逆に、Goal 実行中でも実ユーザー入力には汎用ターン上限が適用されることを確認する。
   it('still applies the generic turn cap to real user input during a Goal', async () => {
     setupMetricsMock();
     await prepareGoalState('active');
@@ -2985,6 +3148,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】明示的なツール呼び出し回数の予算（--max-tool-calls 等）は、ランタイム Goal の作業にも適用されることを確認する。
   it('keeps explicit tool-call budgets on runtime Goal work', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -3037,6 +3201,8 @@ describe('runNonInteractive', () => {
       // The budget is what stopped this Goal. The generic failure prose
       // would tell a headless user their turn broke and point them at a
       // slash command in a process that has already exited.
+      // 日本語: この Goal を止めたのは予算。汎用の失敗メッセージだと、headless ユーザーに「ターンが壊れた」と伝え、
+      // 既に終了したプロセスでスラッシュコマンドを使うよう促してしまう。
       goal: {
         status: 'paused',
         lastReason: goalPauseReasonForRunBudget('tool-calls'),
@@ -3049,6 +3215,7 @@ describe('runNonInteractive', () => {
     void run;
   });
 
+  // 【補足】中断（abort）後に実行中のモデルストリームが reject しても、予算エラーとして記録されることを確認する。
   it('records a budget error when an in-flight model stream rejects after abort', async () => {
     setupMetricsMock();
     vi.mocked(mockConfig.getMaxWallTimeSeconds).mockReturnValue(0.01);
@@ -3110,6 +3277,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】明示的な実時間（wall-clock）予算が切れたら、Goal の確定処理（settlement）も中断されることを確認する。
   it('interrupts Goal settlement when the explicit wall-clock budget expires', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -3162,6 +3330,7 @@ describe('runNonInteractive', () => {
       activity: 'idle',
       // Same discrimination in the settlement window, where the abort
       // listener inside `finishGoalTurn` is the writer that settles first.
+      // 日本語: 確定処理の時間帯でも同じ判別を行う。ここでは `finishGoalTurn` 内の abort リスナーが最初に確定させる書き手になる。
       goal: {
         status: 'paused',
         lastReason: goalPauseReasonForRunBudget('wall-time'),
@@ -3177,6 +3346,12 @@ describe('runNonInteractive', () => {
     // before headless ever sees the error -- so the stub below settles the
     // turn the way that generator does, reading the reason off the host
     // resolver. Without the resolver a budget stop reads as a user interrupt.
+    //
+    // 日本語
+    // ストリーム途中の停止で記録に残る一時停止（pause）は、headless がエラーを見る前に
+    // `LlmClient.sendMessageStream` が自身の generator 内から発行するもの。そのため下のスタブは、その generator と
+    // 同じやり方（ホストのリゾルバーから理由を読む）でターンを確定させる。リゾルバーがないと、予算による停止が
+    // ユーザー中断として記録されてしまう。
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
     await prepareGoalState('paused');
@@ -3247,6 +3422,11 @@ describe('runNonInteractive', () => {
     // interactive failure wording would tell a process that has already
     // exited to run a slash command; the clean run-ended wording would claim
     // a run that died finished.
+    //
+    // 日本語
+    // 実行を中断せずに失敗するモデルストリームは headless Goal の失敗として最も多く、同じ generator 内で確定する。
+    // 対話モード用の失敗文言では、既に終了したプロセスにスラッシュコマンドを実行せよと言ってしまう。
+    // 正常終了（run-ended）の文言では、異常終了した実行を「完了した」と主張してしまう。
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
     await prepareGoalState('paused');
@@ -3301,6 +3481,7 @@ describe('runNonInteractive', () => {
     });
     // A run that died did not end cleanly, and a process that has already
     // exited cannot run a slash command.
+    // 日本語: 異常終了した実行は正常に終わっておらず、既に終了したプロセスはスラッシュコマンドを実行できない。
     expect(goal?.lastReason).not.toBe(GOAL_PAUSE_REASON_HEADLESS_RUN_ENDED);
     expect(goal?.lastReason).not.toContain('/goal resume');
   });
@@ -3309,6 +3490,8 @@ describe('runNonInteractive', () => {
     // The same Ctrl+C a moment earlier is routed by `routeAbort` and named a
     // user interrupt; landing in `finishTurn`'s persistence window must not
     // change what the journal says happened.
+    // 日本語: 少し前の同じ Ctrl+C なら `routeAbort` が処理してユーザー中断と名付ける。`finishTurn` の永続化の
+    // 時間帯に届いたからといって、ジャーナルに記録される内容が変わってはならない。
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
     await prepareGoalState('paused');
@@ -3352,11 +3535,14 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】予算と無関係に Goal 実行がキャンセルされた場合は、ユーザー中断として記録されることを確認する（両ループで）。
   it.each([false, true])(
     'records a user interrupt when a Goal run is cancelled outside any budget (shared loop: %s)',
     async (shared) => {
       // `routeAbort` is the writer here, and with no budget tripped the stop
       // is the user's own, not a run that ran out of its allowance.
+      // 日本語: ここでの書き手は `routeAbort`。予算が尽きていないので、停止はユーザー自身によるものであり、
+      // 許容量を使い切った実行ではない。
       setupMetricsMock();
       Object.assign(mockConfig, { isUnifiedAgentLoopEnabled: () => shared });
       mockGetCommands.mockReturnValue([goalCommand]);
@@ -3386,11 +3572,14 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】Goal の一時停止がストリーム途中で割り込んでも、その Goal ターンをきちんと終えることを確認する（両ループで）。
   it.each([false, true])(
     'finishes a Goal turn that a Goal pause preempts mid-stream (shared loop: %s)',
     async (shared) => {
       // The pause aborts only the Goal signal the client merges in, so the
       // client reports a cancel while the run itself goes on.
+      // 日本語: 一時停止はクライアントがマージする Goal 用シグナルだけを中断するので、クライアントはキャンセルを報告するが、
+      // 実行自体は続く。
       setupMetricsMock();
       Object.assign(mockConfig, { isUnifiedAgentLoopEnabled: () => shared });
       mockGetCommands.mockReturnValue([goalCommand]);
@@ -3428,6 +3617,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】構造化出力（--json-schema）で Goal 実行が終わったとき、headless 用の文言で記録されることを確認する。
   it('records the headless register when a Goal run ends with structured output', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -3468,10 +3658,12 @@ describe('runNonInteractive', () => {
       lastReason: GOAL_PAUSE_REASON_HEADLESS_RUN_ENDED,
     });
     // The run succeeded; nothing here failed, and the process is exiting.
+    // 日本語: 実行は成功しており、何も失敗しておらず、プロセスは終了しようとしている。
     expect(goal?.lastReason).not.toContain('could not finish');
     expect(goal?.lastReason).not.toContain('/goal resume');
   });
 
+  // 【補足】実ユーザー入力が来たら、ホストをバインドする前にアクティブな Goal の権利を確保（claim）することを確認する。
   it('claims an active Goal for real user input before binding the host', async () => {
     setupMetricsMock();
     await prepareGoalState('active');
@@ -3501,6 +3693,7 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】Goal ターンの実行中に実ユーザー入力が来たら、そのターンの完了を待ってから受け付けることを確認する。
   it.each(bothLoops)(
     'waits for an active Goal turn before admitting real user input ($loop)',
     async ({ shared }) => {
@@ -3544,6 +3737,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】部分メッセージ（partial messages）出力が有効でも、Goal 関連のストリームイベントは v2 状態の 1 種類だけであることを確認する。
   it('emits Goal v2 state as the only Goal stream event with partial messages on', async () => {
     setupMetricsMock();
     mockGetCommands.mockReturnValue([goalCommand]);
@@ -3570,6 +3764,7 @@ describe('runNonInteractive', () => {
     expect(mockLlmClient.sendMessageStream).not.toHaveBeenCalled();
   });
 
+  // 【補足】以下は画像入力（vision）関連テスト用の共通データとヘルパー。
   const headlessImageParts: Part[] = [
     { text: 'inspect this image' },
     { inlineData: { mimeType: 'image/png', data: 'AAAA' } },
@@ -3616,6 +3811,7 @@ describe('runNonInteractive', () => {
     return { resolveForModel, runtimeView };
   }
 
+  // 【補足】最も基本的なケース: 入力を処理してテキスト出力を書き出すこと（両ループで）。
   it.each(bothLoops)(
     'should process input and write text output ($loop)',
     async ({ shared }) => {
@@ -3657,6 +3853,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】stream-json モードではワークフロー承認用チャネルを登録し、終了時に解除することを確認する。
   it('registers and clears the stream-json workflow approval channel', async () => {
     setupMetricsMock();
     const setApprovalRequestCallback =
@@ -3704,6 +3901,7 @@ describe('runNonInteractive', () => {
     expect(setApprovalRequestCallback).toHaveBeenLastCalledWith(undefined);
   });
 
+  // 【補足】通常の headless（テキスト）モードではワークフロー承認チャネルを登録しないことを確認する。
   it('does not register a workflow approval channel in plain headless mode', async () => {
     setupMetricsMock();
     const setApprovalRequestCallback =
@@ -3725,6 +3923,7 @@ describe('runNonInteractive', () => {
     expect(setApprovalRequestCallback).not.toHaveBeenCalled();
   });
 
+  // 【補足】deferred(): 外部から resolve/reject できる Promise を作るヘルパー（非同期処理のタイミングをテスト側で制御するため）。
   function deferred() {
     let resolve!: () => void;
     const promise = new Promise<void>((settle) => {
@@ -3733,6 +3932,7 @@ describe('runNonInteractive', () => {
     return { promise, resolve };
   }
 
+  // 【補足】失敗したワークフローの永続化が終わるのを待ってから、モデルに通知することを確認する。
   it('waits for a failed workflow to finish persisting before notifying the model', async () => {
     setupMetricsMock();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -3810,6 +4010,7 @@ describe('runNonInteractive', () => {
     ).toHaveBeenLastCalledWith(undefined);
   });
 
+  // 【補足】中断（interrupt）や予算切れでキャンセルされたワークフローが、終了前に自身の終了を記録できることを確認する。
   it.each([
     { reason: 'interrupt', exitCode: 130 },
     { reason: 'turn limit', exitCode: 53 },
@@ -3868,6 +4069,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】ワークフロー待機中の割り込みを、キャンセル前に「回復可能かどうか」で分類することを確認する。
   it.each([
     { kind: 'recoverable', recoverable: true },
     { kind: 'terminal', recoverable: false },
@@ -3929,9 +4131,11 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】再開された headless セッションで、復旧したバックグラウンドエージェントの通知がプロンプトの先頭に付くことを確認する。
   it('prepends the recovered background agents notice on a resumed headless prompt', async () => {
     setupMetricsMock();
     // A resumed session with a one-shot recovered-agents notice pending.
+    // 日本語: 一回限りの「復旧したエージェント」通知が保留中の、再開済みセッション。
     vi.mocked(mockConfig.getResumedSessionData).mockReturnValue({} as never);
     vi.mocked(mockConfig.consumePendingRecoveredAgentsNotice).mockReturnValue(
       'Restored 2 background agents from the previous session.',
@@ -3955,6 +4159,7 @@ describe('runNonInteractive', () => {
     expect(mockConfig.consumePendingRecoveredAgentsNotice).toHaveBeenCalled();
     const [request] = mockLlmClient.sendMessageStream.mock.calls[0]!;
     // The notice is prepended as a system-reminder ahead of the user prompt.
+    // 日本語: 通知はユーザープロンプトの前に system-reminder として付加される。
     expect(request).toEqual([
       {
         text: expect.stringContaining(
@@ -3968,11 +4173,16 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】中断されたターンの継続実行では、復旧エージェント通知を消費しないことを確認する。
   it('does not consume the recovered-agents notice on an interrupted-turn continuation', async () => {
     setupMetricsMock();
     // A resumed session with a one-shot recovered-agents notice pending, but
     // this run is an interrupted-turn continuation. The `!continueInterrupted`
     // guard must leave the notice for the user's next ordinary prompt.
+    //
+    // 日本語
+    // 一回限りの復旧エージェント通知が保留中の再開セッションだが、今回の実行は中断ターンの継続。
+    // `!continueInterrupted` のガードにより、通知はユーザーの次の通常プロンプトのために残しておかなければならない。
     vi.mocked(mockConfig.getResumedSessionData).mockReturnValue({} as never);
     vi.mocked(mockConfig.consumePendingRecoveredAgentsNotice).mockReturnValue(
       'Restored 2 background agents from the previous session.',
@@ -4002,6 +4212,7 @@ describe('runNonInteractive', () => {
 
     // The notice is not consumed, and the continuation send carries only the
     // synthesized functionResponse — no recovered-agents system-reminder.
+    // 日本語: 通知は消費されず、継続の送信には合成された functionResponse だけが含まれる（復旧エージェントの system-reminder はない）。
     expect(
       mockConfig.consumePendingRecoveredAgentsNotice,
     ).not.toHaveBeenCalled();
@@ -4017,6 +4228,7 @@ describe('runNonInteractive', () => {
     ]);
   });
 
+  // 【補足】headless の YOLO モード（全自動承認）でも、チームメイトの明示的な承認要求は迂回できないことを確認する（安全性のため）。
   it('does not let headless YOLO bypass explicit teammate approval', async () => {
     setupMetricsMock();
     const teamEvents = new EventEmitter();
@@ -4082,6 +4294,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】明示的な承認 UI を表示できない場合、現在のモードを説明するメッセージを返すことを確認する。
   it('describes the active mode when explicit teammate approval cannot be shown', async () => {
     setupMetricsMock();
     const teamEvents = new EventEmitter();
@@ -4152,6 +4365,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】continueInterrupted: 前回の実行が途中で中断されていた場合に、その続きから再開する機能のテスト群。
   describe('continueInterrupted', () => {
     it.each(bothLoops)(
       're-submits an orphaned trailing user prompt with Retry semantics ($loop)',
@@ -4161,6 +4375,8 @@ describe('runNonInteractive', () => {
         // The orphan strip + restore is owned by the Retry send path in
         // client.ts (covered by client.test.ts); here we only assert the
         // continuation hands off to that path with Retry semantics.
+        // 日本語: 孤立したユーザーエントリの除去と復元は client.ts の Retry 送信経路が担当している（client.test.ts で検証）。
+        // ここでは継続処理が Retry の意味づけでその経路に引き渡すことだけを確認する。
         mockLlmClient.getChat = vi.fn(() => ({
           getDebugResponses: mockGetDebugResponses,
           getHistoryShallow: vi.fn().mockReturnValue([]),
@@ -4198,6 +4414,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】中断されたターンの再実行時に、プランモードのリマインダーを追加する／重複させないことを確認する。
     it.each([
       { name: 'plain prompt', withSnapshot: false, withReminder: false },
       { name: 'catalog snapshot', withSnapshot: true, withReminder: false },
@@ -4263,6 +4480,8 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】結果が返っていない（宙ぶらりんの）ツール呼び出しを、合成した ToolResult パートで閉じることを確認する。
+    // 【補足】LLM API は「ツール呼び出しには必ず対応する結果が必要」なので、これがないと次のリクエストがエラーになる。
     it('closes dangling tool calls with synthesized ToolResult parts', async () => {
       setupMetricsMock();
       mockLlmClient.getChat = vi.fn(() => ({
@@ -4304,6 +4523,7 @@ describe('runNonInteractive', () => {
       ]);
     });
 
+    // 【補足】継続したツール結果にプランモードのリマインダーを付けても、functionResponse の位置を動かさないことを確認する。
     it('adds plan mode reminders to a continued tool result without moving function responses', async () => {
       setupMetricsMock();
       mockConfig.getApprovalMode = vi.fn().mockReturnValue(ApprovalMode.PLAN);
@@ -4353,6 +4573,7 @@ describe('runNonInteractive', () => {
       ]);
     });
 
+    // 【補足】最後のターンが正常に終わっていたら、継続処理は何もしない（no-op）ことを確認する。
     it('is a no-op when the last turn ended cleanly', async () => {
       setupMetricsMock();
       mockLlmClient.getChat = vi.fn(() => ({
@@ -4370,6 +4591,7 @@ describe('runNonInteractive', () => {
       expect(mockLlmClient.sendMessageStream).not.toHaveBeenCalled();
     });
 
+    // 【補足】ローカルコマンドが完了した後にキャンセルされたモデルプロンプトは、継続を拒否することを確認する。
     it('refuses a cancelled model prompt after a completed local command', async () => {
       setupMetricsMock();
       const content: Content = {
@@ -4444,6 +4666,7 @@ describe('runNonInteractive', () => {
       );
     });
 
+    // 【補足】旧形式（legacy）の原因不明なキャンセルは、直接の継続を拒否することを確認する。
     it('refuses direct continuation of an unknown legacy cancellation', async () => {
       setupMetricsMock();
       mockConfig
@@ -4487,6 +4710,11 @@ describe('runNonInteractive', () => {
     // and dropped queued JSONL writes for `qwen -p ... | head -1` patterns.
     // process.exit is mocked to throw in beforeEach, so reaching the
     // assertion also proves the bypass route is gone.
+    //
+    // 日本語
+    // リグレッションテスト: EPIPE（パイプの読み手が先に閉じた）時に process.exit(0) すると runExitCleanup → flush() を
+    // 迂回してしまい、`qwen -p ... | head -1` のような使い方でキュー済みの JSONL 書き込みが失われていた。
+    // process.exit は beforeEach で例外を投げるようモックしているので、アサーションに到達すること自体が迂回経路が無くなった証明になる。
     setupMetricsMock();
     const stdoutDestroySpy = vi
       .spyOn(process.stdout, 'destroy')
@@ -4514,6 +4742,7 @@ describe('runNonInteractive', () => {
     expect(stdoutDestroySpy).toHaveBeenCalled();
   });
 
+  // 【補足】Stop フックのシステムメッセージは、テキストモードでのみ表示される（JSON 系出力を壊さない）ことを確認する。
   it.each([OutputFormat.TEXT, OutputFormat.JSON, OutputFormat.STREAM_JSON])(
     'surfaces Stop hook system messages only in text mode (%s)',
     async (format) => {
@@ -4534,6 +4763,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】キュー済みの Stop フックメッセージの無害化（sanitize）は、テキストモードでのみ行われることを確認する。
   it.each([OutputFormat.TEXT, OutputFormat.JSON, OutputFormat.STREAM_JSON])(
     'sanitizes queued Stop hook messages only in text mode (%s)',
     async (format) => {
@@ -4587,6 +4817,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】Stop フックのメッセージに含まれる端末制御文字（エスケープシーケンス等）を無害化することを確認する（端末乗っ取り防止）。
   it('neutralizes terminal control characters in Stop hook system messages', async () => {
     setupMetricsMock();
     mockLlmClient.sendMessageStream.mockReturnValue(
@@ -4607,6 +4838,7 @@ describe('runNonInteractive', () => {
     expect(output).not.toContain('\u202e');
   });
 
+  // 【補足】ループ検出（同じ呼び出しの繰り返し）が発生したら非ゼロで終了し、保留中のツール呼び出しはスキップすることを確認する。
   it('returns non-zero and skips pending tool calls after loop detection', async () => {
     setupMetricsMock();
     const toolCallEvent: ServerLlmStreamEvent = {
@@ -4645,6 +4877,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】1 ターンあたりのツール呼び出し上限で停止した場合、設定項目 maxToolCallsPerTurn のヒントを表示することを確認する。
   it('shows the maxToolCallsPerTurn hint when the per-turn cap halts the run', async () => {
     setupMetricsMock();
     const events: ServerLlmStreamEvent[] = [
@@ -4668,6 +4901,7 @@ describe('runNonInteractive', () => {
     expect(exitCode).toBe(1);
     // The cap has its own knob, so the message must point at it rather than
     // claiming the halt cannot be configured away.
+    // 日本語: この上限には専用の設定項目があるので、メッセージは「設定では回避できない」と言うのではなく、その設定を指し示す必要がある。
     expect(processStderrSpy).toHaveBeenCalledWith(
       expect.stringContaining('`model.maxToolCallsPerTurn`'),
     );
@@ -4676,6 +4910,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】停止にループ理由が付いている場合、その原因をメッセージで明示することを確認する。
   it('names the cause when the stop carries its loop reason', async () => {
     setupMetricsMock();
     const events: ServerLlmStreamEvent[] = [
@@ -4709,6 +4944,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】ループ検出で停止したとき、JSON 出力がエラーとしてマークされることを確認する。
   it('marks JSON output as an error when loop detection halts the run', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(OutputFormat.JSON);
     setupMetricsMock();
@@ -4748,6 +4984,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】記録（transcript）の finalize に失敗した場合、JSON の最終結果を出す前にそれを報告することを確認する。
   it('finalizes and reports recording failure before the JSON terminal result', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(OutputFormat.JSON);
     setupMetricsMock();
@@ -4827,6 +5064,7 @@ describe('runNonInteractive', () => {
     expect(output).not.toContain('/private/transcript.jsonl');
   });
 
+  // 【補足】呼び出し元がストリームアダプターを所有している場合は、flush はするが finalize はしない（所有者に任せる）ことを確認する。
   it('flushes but does not finalize when the caller owns the stream adapter', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(
       OutputFormat.STREAM_JSON,
@@ -4865,6 +5103,7 @@ describe('runNonInteractive', () => {
     expect(finalize).not.toHaveBeenCalled();
   });
 
+  // 【補足】単一のツール呼び出しを実行し、その結果をモデルに返して応答を得る基本フローを確認する（両ループで）。
   it.each(bothLoops)(
     'should handle a single tool call and respond ($loop)',
     async ({ shared }) => {
@@ -4917,6 +5156,7 @@ describe('runNonInteractive', () => {
         }),
       );
       // Verify first call has type: UserQuery
+      // 日本語: 1 回目の呼び出しが type: UserQuery であることを確認
       expect(mockLlmClient.sendMessageStream).toHaveBeenNthCalledWith(
         1,
         [{ text: 'Use a tool' }],
@@ -4933,6 +5173,7 @@ describe('runNonInteractive', () => {
       );
 
       // Verify second call (after tool execution) has type: ToolResult
+      // 日本語: 2 回目（ツール実行後）の呼び出しが type: ToolResult であることを確認
       expect(mockLlmClient.sendMessageStream).toHaveBeenNthCalledWith(
         2,
         [{ text: 'Tool response' }],
@@ -4942,15 +5183,18 @@ describe('runNonInteractive', () => {
       );
       expect(processStdoutSpy).toHaveBeenCalledWith('Final answer\n');
       // Verify recordCompletedToolCall is called with the tool name and args.
+      // 日本語: recordCompletedToolCall がツール名と引数付きで呼ばれることを確認する。
       expect(mockLlmClient.recordCompletedToolCall).toHaveBeenCalledWith(
         'testTool',
         { arg1: 'value1' },
       );
       // Verify getPendingMemoryTaskPromises is called at the end of the session.
+      // 日本語: セッションの最後に getPendingMemoryTaskPromises が呼ばれることを確認する。
       expect(mockLlmClient.getPendingMemoryTaskPromises).toHaveBeenCalled();
     },
   );
 
+  // 【補足】実行側でキャンセルしたツール呼び出しも、その結果（キャンセル）を記録することを確認する（両ループで）。
   it.each(bothLoops)(
     'records the result of a tool call the run cancelled ($loop)',
     async ({ shared }) => {
@@ -5022,6 +5266,8 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】managed memory（会話から自動抽出して保存する記憶）のバックグラウンド処理が、
+  // 【補足】正常終了・エラー・SIGINT・予算切れといった各終端経路でどう待機・解放されるかを検証するテスト群。
   describe('managed memory settlement on terminal paths', () => {
     let finishMemory: (count: number) => void;
     let rejectMemory: (error: Error) => void;
@@ -5038,6 +5284,7 @@ describe('runNonInteractive', () => {
       ]);
     });
 
+    // 【補足】メモリの drain（完了待ち）中に stderr 書き込みが失敗しても、配信済みの結果を重複出力しないことを確認する。
     it.each(['SIGINT', 'budget'] as const)(
       'does not duplicate a delivered result when %s stderr fails during memory drain',
       async (reason) => {
@@ -5098,6 +5345,7 @@ describe('runNonInteractive', () => {
           await vi.waitFor(() => expect(settled).toBe(true), { timeout: 500 });
           // This handler is already inside the outer catch. A stderr failure
           // propagates; it must not recursively retry or duplicate the result.
+          // 日本語: このハンドラーは既に外側の catch の中にいる。stderr の失敗はそのまま伝播させ、再帰的なリトライや結果の重複をしてはならない。
           await expect(run).resolves.toBe(stderrError);
           expect(process.exit).not.toHaveBeenCalled();
           expect(failedWrites).toBe(1);
@@ -5109,6 +5357,7 @@ describe('runNonInteractive', () => {
           ]);
           expect(onResultEmitted).toHaveBeenCalledOnce();
           // The unresolved task remains available for a later invocation.
+          // 日本語: 未解決のタスクは、後の呼び出しで使えるよう残しておく。
           expect(
             mockLlmClient.consumePendingMemoryTaskPromises,
           ).not.toHaveBeenCalled();
@@ -5126,6 +5375,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】中断以外のエラーで終わった一回限りの実行では、メモリ drain の待ち時間に上限があることを確認する。
     it('bounds the one-shot memory drain on a non-abort error terminal', async () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(
         OutputFormat.STREAM_JSON,
@@ -5135,6 +5385,10 @@ describe('runNonInteractive', () => {
       // options, so no memoryWaitStopSignal): a failed run whose memory
       // extraction is in flight must not stay alive forever after its
       // error envelope is already on the wire (R6-2).
+      //
+      // 日本語
+      // 一回限りの形（llm.tsx はオプションなしで runNonInteractive を呼ぶので memoryWaitStopSignal がない）:
+      // メモリ抽出が実行中のまま失敗した実行は、エラー結果を既に出力し終えた後に永遠に生き続けてはならない（R6-2）。
       const failure = new Error('gateway failed before any content');
       mockLlmClient.sendMessageStream.mockImplementationOnce(
         async function* () {
@@ -5171,6 +5425,8 @@ describe('runNonInteractive', () => {
         // The drain holds the memory task and its bounded window just
         // armed; vi.waitFor is avoided here because it advances the fake
         // clock and would eat the window's budget.
+        // 日本語: drain はメモリタスクを保持し、上限付きの待機時間が始まったところ。vi.waitFor はフェイクタイマーの時計を進めて
+        // 待機時間の予算を消費してしまうので、ここでは使わない。
         await entered.promise;
         expect(settled).toBe(false);
         await vi.advanceTimersByTimeAsync(4_999);
@@ -5179,6 +5435,7 @@ describe('runNonInteractive', () => {
         await vi.waitFor(() => expect(settled).toBe(true), { timeout: 500 });
         // The run settles with its original error outcome, and stopping
         // the wait neither cancels the task nor drops its identity.
+        // 日本語: 実行は元のエラー結果で確定し、待機の停止によってタスクがキャンセルされたり識別情報が失われたりしない。
         await expect(run).resolves.toBe(failure);
         expect(
           mockLlmClient.removePendingMemoryTaskPromises,
@@ -5189,6 +5446,7 @@ describe('runNonInteractive', () => {
       }
     });
 
+    // 【補足】成功で終わった場合は、失敗時の待機上限を超えてもメモリ処理の完了を待つことを確認する。
     it('waits past the failure window for memory on a success terminal', async () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(
         OutputFormat.STREAM_JSON,
@@ -5198,6 +5456,10 @@ describe('runNonInteractive', () => {
       // writes its own turn started, bounded only by the run's abort —
       // the base behavior (R6-2): advancing past the failure window must
       // not end the wait while a task is still in flight.
+      //
+      // 日本語
+      // 成功終端では、自身のターンが開始したメモリ書き込みのために呼び出しを生かしておき、上限は実行の abort だけ
+      // （基本動作、R6-2）。失敗時の待機時間を過ぎても、タスクが実行中なら待機を終えてはならない。
       mockLlmClient.sendMessageStream.mockImplementationOnce(
         async function* () {
           yield { type: LlmEventType.Content, value: 'Done' };
@@ -5250,6 +5512,7 @@ describe('runNonInteractive', () => {
       }
     });
 
+    // 【補足】中断されたメモリ処理を、次回の呼び出しのために追跡対象として残すことを確認する。
     it.each([
       { interruption: 'during memory drain', mixed: false },
       { interruption: 'before catch drain', mixed: false },
@@ -5393,6 +5656,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】メモリ待機を停止しても、成功したターン自体はキャンセルしないことを確認する。
     it.each([false, true])(
       'stops the memory wait without cancelling a successful turn (already stopped=%s)',
       async (alreadyStopped) => {
@@ -5496,6 +5760,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】キャンセル（SIGINT / 予算）が起きたら、保留中のメモリ処理の待機をやめることを確認する。
     it.each([
       { cancellation: 'SIGINT before catch', beforeCatch: true },
       { cancellation: 'SIGINT during catch drain', beforeCatch: false },
@@ -5528,6 +5793,7 @@ describe('runNonInteractive', () => {
           vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
           // Below the one-shot drain's default window (5 s) so the budget
           // cancellation is still what releases the wait.
+          // 日本語: 一回限りの drain のデフォルト待機時間（5 秒）より短くし、待機を解放するのが予算キャンセルであるようにする。
           vi.mocked(mockConfig.getMaxWallTimeSeconds).mockReturnValue(2);
         }
         const abortController = new AbortController();
@@ -5606,6 +5872,7 @@ describe('runNonInteractive', () => {
 
           // Memory has no completion timer: cancellation must finish the run
           // while it remains pending, before the fixture releases it below.
+          // 日本語: メモリには完了タイマーがない。下でフィクスチャが解放する前、保留中のままでもキャンセルによって実行を終えなければならない。
           await vi.waitFor(() => expect(settled).toBe(true));
           if (recoverable) {
             await expect(run).resolves.toBe(130);
@@ -5634,6 +5901,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】メモリ処理が保留中のまま、各終端の後でも SIGINT に正しく反応することを確認する。
     it.each([
       'success',
       'structured success',
@@ -5775,6 +6043,7 @@ describe('runNonInteractive', () => {
           expect(onResultEmitted).toHaveBeenCalledTimes(textMode ? 0 : 1);
           // Returning a terminal helper without awaiting it must not remove
           // the invocation's signal handlers while that helper still waits.
+          // 日本語: 終端処理ヘルパーを await せずに返しても、そのヘルパーがまだ待機している間は、呼び出しのシグナルハンドラーを外してはならない。
           expect(process.listeners('SIGINT')).toHaveLength(
             signalListeners.length + 1,
           );
@@ -5842,6 +6111,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】1 つの結果を返した後でも、保留中のメモリ処理が終わるまで次の継続ターンを直列化（待たせる）ことを確認する。
     it('serializes real continued turns behind pending memory after one result', async () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(
         OutputFormat.STREAM_JSON,
@@ -5878,6 +6148,7 @@ describe('runNonInteractive', () => {
       );
       // Match the caller's serialization boundary using real invocations:
       // receiving a result alone must not release the next invocation.
+      // 日本語: 本物の呼び出しを使って呼び出し元の直列化の境界に合わせる。結果を受け取っただけでは次の呼び出しを解放してはならない。
       const runSecond = runFirst.then(() =>
         runNonInteractive(
           mockConfig,
@@ -5924,6 +6195,7 @@ describe('runNonInteractive', () => {
       }
     });
 
+    // 【補足】各種終端（スキーマエラー等）の結果をメモリ確定前に出力し、その後メモリを待ってから戻ることを確認する。
     it.each([
       { terminal: 'schema error', drainTurn: false, format: OutputFormat.JSON },
       {
@@ -6045,6 +6317,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】stream-json でスキーマエラーは 1 回だけ出力され、その後に混在するメモリタスクの確定を待つことを確認する。
     it('emits one stream-JSON schema error before mixed memory tasks settle', async () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(
         OutputFormat.STREAM_JSON,
@@ -6119,6 +6392,7 @@ describe('runNonInteractive', () => {
       }
     });
 
+    // 【補足】ループ検出や報告済みエラーで終わる TEXT モードでも、出力を重複させずにメモリを drain することを確認する。
     it.each(['loop detection', 'already reported error'] as const)(
       'drains memory before leaving TEXT mode after %s without duplicating output',
       async (terminal) => {
@@ -6185,6 +6459,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】生成成功後に終端出力の emit / flush が失敗した場合、その出力エラーが保持（報告）されることを確認する。
     it.each(['emit', 'flush'] as const)(
       'preserves output error after successful generation when terminal %s fails',
       async (failure) => {
@@ -6291,6 +6566,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】終端出力が失敗しても、メモリは drain し、実行エラーを保持することを確認する。
     it.each(['emit', 'flush'] as const)(
       'drains memory when terminal output %s fails and preserves the execution error',
       async (failure) => {
@@ -6365,6 +6641,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】ツールが選んだ「ターン全体用モデル」が、次のリクエストで使われることを確認する（両ループで）。
   it.each(bothLoops)(
     'uses a tool-selected full-turn model for the next request ($loop)',
     async ({ shared }) => {
@@ -6445,6 +6722,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】同じバッチ内でツールが矛盾するモデルを選んだ場合は拒否することを確認する。
   it.each(bothLoops)(
     'rejects a conflicting tool-selected full-turn model within a batch ($loop)',
     async ({ shared }) => {
@@ -6537,6 +6815,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】drain 項目内で矛盾するモデル選択があった場合も拒否することを確認する。
   it.each(bothLoops)(
     'rejects a conflicting tool-selected full-turn model in a drain item ($loop)',
     async ({ shared }) => {
@@ -6673,6 +6952,9 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】並列ツール実行のテスト群。モデルが 1 ターンで複数のツール呼び出しを返したとき、
+  // 【補足】読み取り系（Kind.Read 等の concurrency-safe）は並列、編集系（Kind.Edit 等の副作用あり）は直列で実行する
+  // 【補足】「パーティション分け」と、同時実行数・予算上限・結果の順序を検証する。対話モードのスケジューラと同じ挙動が目標。
   describe('parallel tool execution', () => {
     const finishTurn: ServerLlmStreamEvent[] = [
       { type: LlmEventType.Content, value: 'done' },
@@ -6699,6 +6981,7 @@ describe('runNonInteractive', () => {
       }));
     }
 
+    // 【補足】enter_plan_mode（プランモード移行）は同じバッチの他のツールから隔離し、スキップされた呼び出しを予算に数えないことを確認する。
     it.each(bothLoops)(
       'isolates enter_plan_mode from headless siblings without charging skipped calls to the budget ($loop)',
       async ({ shared }) => {
@@ -6815,6 +7098,10 @@ describe('runNonInteractive', () => {
       // The evidence catalog derives provenance from this stamp; without it a
       // headless Goal produces no `external_fact` at all, so a completion can
       // only ever cite the model's own words and the verifier refuses it.
+      //
+      // 日本語
+      // 証拠カタログ（evidence catalog）はこの刻印（stamp）から出所（provenance）を導出する。これがないと
+      // headless Goal は `external_fact` を一切生成せず、完了報告はモデル自身の言葉しか引用できなくなり、検証役に拒否される。
       setupMetricsMock();
       const recordToolResult = vi.fn();
       (
@@ -6907,8 +7194,10 @@ describe('runNonInteractive', () => {
         recordToolResult.mock.calls.map((call) => [call[1]?.callId, call[2]]),
       );
       // An ordinary tool becomes citable external evidence...
+      // 日本語: 通常のツールは引用可能な外部証拠になる...
       expect(optionsByCallId.get('shell-1')).toEqual({ goalContext: permit });
       // ...while the Goal's own reads stay out of the catalog.
+      // 日本語: ...一方で Goal 自身の読み取りはカタログに入れない。
       expect(optionsByCallId.get('goal-read')).toEqual({
         goalContext: permit,
         provenance: 'goal_runtime',
@@ -6920,6 +7209,8 @@ describe('runNonInteractive', () => {
       // A failed command is evidence too -- it is exactly what an
       // `infeasible` completion cites -- so the stamp must not depend on the
       // tool succeeding.
+      // 日本語: 失敗したコマンドも証拠になる（まさに `infeasible`（実現不可能）の完了報告が引用するもの）。
+      // したがって刻印はツールの成功に依存してはならない。
       expect(
         recordToolResult.mock.calls.find(
           (call) => call[1]?.callId === 'shell-failed',
@@ -6930,6 +7221,7 @@ describe('runNonInteractive', () => {
       });
     });
 
+    // 【補足】Goal ターン外のツール結果には許可証を刻印しないことを確認する。
     it('leaves tool results outside a Goal turn unstamped', async () => {
       setupMetricsMock();
       const recordToolResult = vi.fn();
@@ -6987,6 +7279,7 @@ describe('runNonInteractive', () => {
       }
     });
 
+    // 【補足】読み取り専用のシェル呼び出しの同時実行数が、フック有無などの条件に応じて制限されることを確認する。
     it.each([
       ['no hooks', false, ['git status', 'git status'], 2],
       ['a PreToolUse hook', true, ['git status', 'git status'], 1],
@@ -7051,6 +7344,7 @@ describe('runNonInteractive', () => {
       setupMetricsMock();
       // Kind.Read is concurrency-safe, so the whole batch is one parallel
       // partition (mirrors the interactive scheduler).
+      // 日本語: Kind.Read は並行実行しても安全（concurrency-safe）なので、バッチ全体が 1 つの並列パーティションになる（対話モードのスケジューラと同じ）。
       vi.mocked(mockToolRegistry.getTool).mockReturnValue({
         kind: Kind.Read,
       } as unknown as ReturnType<typeof mockToolRegistry.getTool>);
@@ -7068,6 +7362,12 @@ describe('runNonInteractive', () => {
       // the gate never opens and the run deadlocks (the test then times out).
       // Reaching `started === total` therefore proves the batch ran in
       // parallel.
+      //
+      // 日本語
+      // 各呼び出しは `gate` で待機し、gate はバッチ内の「すべての」呼び出しが開始して初めて開く。
+      // 以前の 1 件ずつ実行するループでは、呼び出し #1 が完了するまで #2 は開始しないが、#1 は gate で止まっているので
+      // gate は開かずデッドロックする（テストはタイムアウトする）。したがって `started === total` に到達することが、
+      // バッチが並列に実行された証明になる。
       mockCoreExecuteToolCall.mockImplementation(
         async (_config: unknown, req: { callId: string }) => {
           startOrder.push(req.callId);
@@ -7097,6 +7397,7 @@ describe('runNonInteractive', () => {
       expect(mockCoreExecuteToolCall).toHaveBeenCalledTimes(total);
     });
 
+    // 【補足】ブリッジ（別ツールを包んで呼ぶ envelope 形式の呼び出し）も、引数が object / string どちらでも並列化されることを確認する。
     it.each(['object', 'string'])('parallelizes %s bridges', async (format) => {
       setupMetricsMock();
       const targetName = 'mcp__docs__read';
@@ -7122,6 +7423,11 @@ describe('runNonInteractive', () => {
       // the envelope must survive partitioning (a refactor forwarding the
       // computed unwrapped request would run the hidden target under its
       // own name and desync the provider's function-call/response names).
+      //
+      // 日本語
+      // R4-6: 本番コードが executeToolCall に実際に渡すものを捕捉する。envelope（包み）はパーティション分けを経ても
+      // そのまま残らなければならない（計算済みの展開後リクエストを渡すようなリファクタリングをすると、隠れた対象ツールが
+      // 自分の名前で実行され、プロバイダー側の function-call / response の名前が食い違ってしまう）。
       const executedRequests: Array<{
         callId: string;
         name: string;
@@ -7216,6 +7522,10 @@ describe('runNonInteractive', () => {
       // partition predicate must pass the envelope through untouched (the
       // bridge's own refusal downstream) rather than throw synchronously and
       // abort the headless turn.
+      //
+      // 日本語
+      // モデル出力が途中で切れると `arguments` が解析不能なテキストになる。パーティション判定はその envelope を
+      // 手を加えずに通す（拒否は下流のブリッジ自身が行う）べきで、同期的に例外を投げて headless ターンを中断してはならない。
       setupMetricsMock();
       const targetName = 'mcp__docs__read';
       vi.mocked(mockToolRegistry.getTool).mockImplementation(
@@ -7273,9 +7583,11 @@ describe('runNonInteractive', () => {
       ).resolves.not.toThrow();
       // The envelope survived to execution untouched (not unwrapped, not
       // thrown on): the bridge itself produces the graceful refusal.
+      // 日本語: envelope は手つかずのまま（展開も例外もなく）実行まで届いた。穏当な拒否はブリッジ自身が生成する。
       expect(executedNames).toEqual([ToolNames.TOOL_CALL]);
     });
 
+    // 【補足】並列実行の完了順がばらばらでも、結果はリクエスト順に確定してモデルへ返すことを確認する。
     it('finalizes concurrent results in request order despite out-of-order completion', async () => {
       setupMetricsMock();
       vi.mocked(mockToolRegistry.getTool).mockReturnValue({
@@ -7311,6 +7623,7 @@ describe('runNonInteractive', () => {
 
       const run = runNonInteractive(mockConfig, mockSettings, 'go', 'p-order');
       // Wait for all three to launch, then resolve them out of order.
+      // 日本語: 3 つすべての起動を待ってから、順不同で解決させる。
       await vi.waitFor(() =>
         expect(Object.keys(resolvers).sort()).toEqual(['a', 'b', 'c']),
       );
@@ -7321,6 +7634,7 @@ describe('runNonInteractive', () => {
 
       // The next model turn must receive the tool responses in the original
       // request order a, b, c — not the completion order c, a, b.
+      // 日本語: 次のモデルターンは、完了順 c, a, b ではなく、元のリクエスト順 a, b, c でツール応答を受け取らなければならない。
       const nextTurnParts = mockLlmClient.sendMessageStream.mock
         .calls[1][0] as Part[];
       const ids = nextTurnParts
@@ -7329,6 +7643,8 @@ describe('runNonInteractive', () => {
       expect(ids).toEqual(['a', 'b', 'c']);
     });
 
+    // 【補足】次のモデルターンの前に、headless のツール応答の合計サイズに上限（ハードキャップ）をかけることを確認する
+    // 【補足】（巨大な出力でコンテキストウィンドウがあふれるのを防ぐ）。
     it('hard-caps the aggregate headless tool response before the next model turn', async () => {
       setupMetricsMock();
       const recordToolResult = vi.fn();
@@ -7389,10 +7705,13 @@ describe('runNonInteractive', () => {
       );
     });
 
+    // 【補足】副作用のある（unsafe）ツール呼び出しは直列に実行されることを確認する。
     it('runs side-effecting (unsafe) tool calls sequentially', async () => {
       setupMetricsMock();
       // Kind.Edit is a mutator: each unsafe call forms its own sequential
       // batch, so call #2 must not start until call #1 has settled.
+      // 日本語: Kind.Edit は変更を伴う（mutator）ので、unsafe な呼び出しはそれぞれ独立した直列バッチになる。
+      // 呼び出し #1 が確定するまで #2 は開始してはならない。
       vi.mocked(mockToolRegistry.getTool).mockReturnValue({
         kind: Kind.Edit,
       } as unknown as ReturnType<typeof mockToolRegistry.getTool>);
@@ -7419,6 +7738,7 @@ describe('runNonInteractive', () => {
       await vi.waitFor(() => expect(startOrder).toEqual(['e1']));
       // Flush pending microtasks; the second call must still not have started
       // while the first is unresolved.
+      // 日本語: 保留中のマイクロタスクを流す。1 件目が未解決の間、2 件目はまだ開始していてはならない。
       await new Promise((resolve) => setImmediate(resolve));
       expect(startOrder).toEqual(['e1']);
       resolvers[0]();
@@ -7429,6 +7749,7 @@ describe('runNonInteractive', () => {
       expect(mockCoreExecuteToolCall).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】並列バッチでも --max-tool-calls の上限ちょうどで打ち切られることを確認する。
     it('caps a parallel batch at exactly --max-tool-calls', async () => {
       setupMetricsMock();
       vi.mocked(mockConfig.getMaxToolCalls).mockReturnValue(2);
@@ -7451,6 +7772,11 @@ describe('runNonInteractive', () => {
       // (which routes through the mocked process.exit / cleanup machinery and
       // never settles under these mocks — the same routeAbort the serial path
       // takes).
+      //
+      // 日本語
+      // 予算 = 2 なので、3 回目のカウントで予算を超え、3 件目の実行前に起動ループが止まる。その後実行は予算中断の経路で
+      // 巻き戻る。終端の終了コードではなく上限に対してアサートする（終了はモックされた process.exit / 後始末の仕組みを通り、
+      // このモック環境では確定しないため。直列経路が通る routeAbort と同じ）。
       const run = runNonInteractive(
         mockConfig,
         mockSettings,
@@ -7463,6 +7789,7 @@ describe('runNonInteractive', () => {
       );
       // A would-be 3rd launch happens synchronously with the first two, so a
       // couple of extra event-loop turns confirm it never fires.
+      // 日本語: 仮に 3 件目の起動があるなら最初の 2 件と同期的に起きるので、イベントループを数回進めて発火しないことを確認する。
       await new Promise((resolve) => setImmediate(resolve));
       await new Promise((resolve) => setImmediate(resolve));
       expect(mockCoreExecuteToolCall).toHaveBeenCalledTimes(2);
@@ -7470,11 +7797,14 @@ describe('runNonInteractive', () => {
       void run;
     });
 
+    // 【補足】読み取りと編集が混在するバッチが「並列 → 直列 → 並列」に正しく分割されることを確認する。
     it('partitions a mixed batch: parallel reads, sequential edit, parallel reads', async () => {
       setupMetricsMock();
       // read → Kind.Read (safe), edit → Kind.Edit (unsafe). The batch
       // [r1,r2,e1,r3,r4] partitions to [r1,r2](parallel), [e1](sequential),
       // [r3,r4](parallel).
+      // 日本語: read → Kind.Read（安全）、edit → Kind.Edit（非安全）。バッチ [r1,r2,e1,r3,r4] は
+      // [r1,r2]（並列）、[e1]（直列）、[r3,r4]（並列）に分割される。
       vi.mocked(mockToolRegistry.getTool).mockImplementation(
         (name: string) =>
           ({
@@ -7506,6 +7836,7 @@ describe('runNonInteractive', () => {
       const run = runNonInteractive(mockConfig, mockSettings, 'go', 'p-mixed');
 
       // Batch 1: r1 and r2 launch together; the edit and later reads wait.
+      // 日本語: バッチ 1: r1 と r2 が同時に起動し、edit と後続の read は待つ。
       await vi.waitFor(() => expect(startOrder).toEqual(['r1', 'r2']));
       await new Promise((resolve) => setImmediate(resolve));
       expect(startOrder).toEqual(['r1', 'r2']);
@@ -7513,12 +7844,14 @@ describe('runNonInteractive', () => {
       resolvers['r2']();
 
       // Batch 2: the edit runs alone; r3/r4 must not start until it settles.
+      // 日本語: バッチ 2: edit が単独で実行される。確定するまで r3/r4 は開始してはならない。
       await vi.waitFor(() => expect(startOrder).toEqual(['r1', 'r2', 'e1']));
       await new Promise((resolve) => setImmediate(resolve));
       expect(startOrder).toEqual(['r1', 'r2', 'e1']);
       resolvers['e1']();
 
       // Batch 3: r3 and r4 launch together.
+      // 日本語: バッチ 3: r3 と r4 が同時に起動する。
       await vi.waitFor(() =>
         expect(startOrder).toEqual(['r1', 'r2', 'e1', 'r3', 'r4']),
       );
@@ -7529,6 +7862,7 @@ describe('runNonInteractive', () => {
       expect(mockCoreExecuteToolCall).toHaveBeenCalledTimes(5);
     });
 
+    // 【補足】環境変数 QWEN_CODE_MAX_TOOL_CONCURRENCY で同時実行数が制限されることを確認する。
     it('throttles a parallel batch to QWEN_CODE_MAX_TOOL_CONCURRENCY in flight', async () => {
       setupMetricsMock();
       const prev = process.env['QWEN_CODE_MAX_TOOL_CONCURRENCY'];
@@ -7566,10 +7900,12 @@ describe('runNonInteractive', () => {
         const run = runNonInteractive(mockConfig, mockSettings, 'go', 'p-cap');
 
         // Cap = 2: only c1 and c2 start; c3 waits on Promise.race(inFlight).
+        // 日本語: 上限 = 2: c1 と c2 だけが開始し、c3 は Promise.race(inFlight)（どれか 1 つの完了）を待つ。
         await vi.waitFor(() => expect(startOrder).toEqual(['c1', 'c2']));
         await new Promise((resolve) => setImmediate(resolve));
         expect(startOrder).toEqual(['c1', 'c2']);
         // Freeing one slot admits the next call, one at a time.
+        // 日本語: 枠が 1 つ空くと、次の呼び出しが 1 件ずつ入れる。
         resolvers['c1']();
         await vi.waitFor(() => expect(startOrder).toEqual(['c1', 'c2', 'c3']));
         resolvers['c2']();
@@ -7591,6 +7927,7 @@ describe('runNonInteractive', () => {
       }
     });
 
+    // 【補足】旧名（エイリアス）のツール名も正規名に変換してから分類し、対話モードと同じように並列化されることを確認する。
     it('canonicalizes legacy tool aliases so they partition like the interactive path', async () => {
       setupMetricsMock();
       // `search_file_content` is a legacy alias for `grep_search`
@@ -7598,6 +7935,11 @@ describe('runNonInteractive', () => {
       // name, so the partitioner must canonicalize before the kind lookup —
       // otherwise these classify unsafe → sequential here while the TUI runs
       // them in parallel.
+      //
+      // 日本語
+      // `search_file_content` は `grep_search`（Kind.Search、並行実行可）の旧エイリアス。レジストリは正規名しか知らないので、
+      // パーティション判定は種類（Kind）を調べる前に名前を正規化しなければならない。そうしないとここでは非安全 → 直列と
+      // 分類されるのに、TUI では並列に実行されるという食い違いが起きる。
       vi.mocked(mockToolRegistry.getTool).mockImplementation(
         (name: string) =>
           (name === 'grep_search'
@@ -7637,11 +7979,15 @@ describe('runNonInteractive', () => {
       // Both alias calls run in parallel (the gate opens only once both have
       // started); a raw-name lookup would classify them sequential and this
       // would deadlock.
+      // 日本語: 両方のエイリアス呼び出しが並列に実行される（gate は両方が開始して初めて開く）。生の名前で調べると直列に分類され、
+      // デッドロックになる。
       expect(started).toBe(total);
       expect(startOrder).toEqual(['s1', 's2']);
     });
   });
 
+  // 【補足】以下はプロバイダー（LLM API）が返すツール呼び出し ID の重複対策のテスト。同じ呼び出しを二重実行しないため。
+  // 【補足】ラウンドをまたいで同じ ID が来た場合は無視することを確認する。
   it('should ignore duplicate provider tool-call ids across rounds', async () => {
     setupMetricsMock();
     vi.mocked(mockConfig.getMaxToolCalls).mockReturnValue(1);
@@ -7693,6 +8039,7 @@ describe('runNonInteractive', () => {
     expect(processStdoutSpy).toHaveBeenCalledWith('Final answer\n');
   });
 
+  // 【補足】重複したツール呼び出し応答が繰り返される場合は、実行を停止する（無限ループ防止）ことを確認する。
   it('should stop repeated duplicate provider tool-call responses', async () => {
     setupMetricsMock();
     vi.mocked(mockConfig.getMaxToolCalls).mockReturnValue(1);
@@ -7755,6 +8102,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】drain 項目由来の重複応答が繰り返される場合も停止することを確認する。
   it('should stop repeated duplicate provider tool-call responses from drain items', async () => {
     setupMetricsMock();
     mockLlmClient.getHistoryToolCallFingerprints.mockReturnValue(
@@ -7849,6 +8197,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】既にチャット履歴にある ID と重複するツール呼び出しは無視することを確認する。
   it('should ignore duplicate provider tool-call ids already present in chat history', async () => {
     setupMetricsMock();
     mockLlmClient.getHistoryToolCallFingerprints.mockReturnValue(
@@ -7907,6 +8256,7 @@ describe('runNonInteractive', () => {
     expect(processStdoutSpy).toHaveBeenCalledWith('Final answer\n');
   });
 
+  // 【補足】ID が衝突していても引数が異なる呼び出しは、別物として実行することを確認する。
   it('executes an id-colliding tool call whose args differ from the handled call', async () => {
     setupMetricsMock();
     mockLlmClient.getHistoryToolCallFingerprints.mockReturnValue(
@@ -7975,6 +8325,7 @@ describe('runNonInteractive', () => {
     expect(processStdoutSpy).toHaveBeenCalledWith('Final answer\n');
   });
 
+  // 【補足】同じバッチ内で ID が重複した場合は、最初の 1 件だけを実行することを確認する。
   it('should execute only the first duplicate provider tool-call id in the same batch', async () => {
     setupMetricsMock();
     const recordToolResult = vi.fn();
@@ -8089,6 +8440,7 @@ describe('runNonInteractive', () => {
     expect(processStdoutSpy).toHaveBeenCalledWith('Final answer\n');
   });
 
+  // 【補足】ツール実行中のエラーは、実行を止めずにエラー結果としてモデルへ返すことを確認する。
   it('should handle error during tool execution and should send error back to the model', async () => {
     setupMetricsMock();
     const toolCallEvent: ServerLlmStreamEvent = {
@@ -8158,6 +8510,7 @@ describe('runNonInteractive', () => {
     expect(processStdoutSpy).toHaveBeenCalledWith('Sorry, let me try again.\n');
   });
 
+  // 【補足】ツールが実行されなかった場合（拒否・スキップ等）に、headless ユーザーへ理由を伝えることを確認する。
   it.each([
     {
       label: 'a call denied for approval',
@@ -8235,6 +8588,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】最初の sendMessageStream が例外を投げたらエラー終了することを確認する。
   it('should exit with error if sendMessageStream throws initially', async () => {
     setupMetricsMock();
     const apiError = new Error('API connection failed: token=secret');
@@ -8258,6 +8612,7 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】存在しないツールが呼ばれても終了せず、エラーをモデルへ返して自己修正させることを確認する。
   it('should not exit if a tool is not found, and should send error back to model', async () => {
     setupMetricsMock();
     const toolCallEvent: ServerLlmStreamEvent = {
@@ -8304,6 +8659,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】最大セッションターン数を超えたら終了することを確認する。
   it('should exit when max session turns are exceeded', async () => {
     setupMetricsMock();
     vi.mocked(mockConfig.getMaxSessionTurns).mockReturnValue(0);
@@ -8317,15 +8673,18 @@ describe('runNonInteractive', () => {
     ).rejects.toThrow('process.exit(53) called');
   });
 
+  // 【補足】@include（@ファイル参照）をモデル送信前に前処理し、展開後の内容が送られることを確認する。
   it('should preprocess @include commands before sending to the model', async () => {
     setupMetricsMock();
     // 1. Mock the imported atCommandProcessor
+    // 日本語: 1. import した atCommandProcessor をモックする
     const { handleAtCommand } = await import(
       './ui/hooks/atCommandProcessor.js'
     );
     const mockHandleAtCommand = vi.mocked(handleAtCommand);
 
     // 2. Define the raw input and the expected processed output
+    // 日本語: 2. 生の入力と、期待する処理後の出力を定義する
     const rawInput = 'Summarize @file.txt';
     const processedParts: Part[] = [
       { text: 'Summarize @file.txt' },
@@ -8335,12 +8694,14 @@ describe('runNonInteractive', () => {
     ];
 
     // 3. Setup the mock to return the processed parts
+    // 日本語: 3. 処理後のパートを返すようにモックを設定する
     mockHandleAtCommand.mockResolvedValue({
       processedQuery: processedParts,
       shouldProceed: true,
     });
 
     // Mock a simple stream response from the Gemini client
+    // 日本語: Gemini クライアントからの単純なストリーム応答をモックする
     const events: ServerLlmStreamEvent[] = [
       { type: LlmEventType.Content, value: 'Summary complete.' },
       {
@@ -8353,9 +8714,11 @@ describe('runNonInteractive', () => {
     );
 
     // 4. Run the non-interactive mode with the raw input
+    // 日本語: 4. 生の入力で非対話モードを実行する
     await runNonInteractive(mockConfig, mockSettings, rawInput, 'prompt-id-7');
 
     // 5. Assert that sendMessageStream was called with the PROCESSED parts, not the raw input
+    // 日本語: 5. sendMessageStream に生の入力ではなく「処理後の」パートが渡されたことを確認する
     expect(mockLlmClient.sendMessageStream).toHaveBeenCalledWith(
       processedParts,
       expect.any(AbortSignal),
@@ -8369,9 +8732,13 @@ describe('runNonInteractive', () => {
     );
 
     // 6. Assert the final output is correct
+    // 日本語: 6. 最終出力が正しいことを確認する
     expect(processStdoutSpy).toHaveBeenCalledWith('Summary complete.\n');
   });
 
+  // 【補足】以下は headless での画像入力（vision）処理のテスト群。画像対応モデルへのルーティングや、
+  // 【補足】非対応モデル向けの vision bridge（画像を別モデルでテキスト化する仕組み）の挙動を検証する。
+  // 【補足】エージェント対応の画像ルートが、headless のツール連鎖全体を通して維持されることを確認する。
   it('keeps an agent-capable image route for the full headless tool chain', async () => {
     setupMetricsMock();
     await mockHeadlessImageInput();
@@ -8462,6 +8829,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】headless の画像ルートが、通知の drain 処理に漏れ出さないことを確認する。
   it('does not leak a headless image route into a notification drain', async () => {
     setupMetricsMock();
     await mockHeadlessImageInput();
@@ -8528,6 +8896,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】エージェント非対応の vision bridge を通して画像を変換することを確認する。
   it('converts headless images through a non-agent vision bridge', async () => {
     setupMetricsMock();
     await mockHeadlessImageInput();
@@ -8574,6 +8943,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】vision bridge の通知を stream-json のシステムメッセージとして出力することを確認する。
   it('emits a stream-json system message for headless vision bridge notices', async () => {
     setupMetricsMock();
     await mockHeadlessImageInput();
@@ -8624,6 +8994,7 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】vision bridge が失敗したら通知を出すことを確認する。
   it('emits a notice when a non-agent vision bridge fails', async () => {
     setupMetricsMock();
     await mockHeadlessImageInput();
@@ -8656,6 +9027,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】vision bridge がスキップされた場合は画像を取り除いて送ることを確認する。
   it('strips headless images when a non-agent vision bridge is skipped', async () => {
     setupMetricsMock();
     await mockHeadlessImageInput();
@@ -8698,6 +9070,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】クランプ（サイズ制限など）で画像が取り除かれた後は、画像用ルートを選ばないことを確認する。
   it('does not select a headless image route after clamping removes the image', async () => {
     vi.stubEnv('QWEN_CODE_MAX_INLINE_MEDIA_BYTES', '1');
     setupMetricsMock();
@@ -8740,6 +9113,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】画像ルートを解決できない場合は、安全側に倒して失敗（fail closed）することを確認する。
   it('fails closed when the headless image route cannot be resolved', async () => {
     setupMetricsMock();
     await mockHeadlessImageInput();
@@ -8764,6 +9138,7 @@ describe('runNonInteractive', () => {
     expect(mockLlmClient.sendMessageStream).not.toHaveBeenCalled();
   });
 
+  // 【補足】JSON 出力で、結果と統計情報（stats）が書き出されることを確認する。
   it('should process input and write JSON output with stats', async () => {
     const events: ServerLlmStreamEvent[] = [
       { type: LlmEventType.Content, value: 'Hello World' },
@@ -8798,6 +9173,7 @@ describe('runNonInteractive', () => {
     );
 
     // JSON adapter emits array of messages, last one is result with stats
+    // 日本語: JSON アダプターはメッセージの配列を出力し、最後の要素が統計付きの result になる
     const outputCalls = processStdoutSpy.mock.calls.filter(
       (call) => typeof call[0] === 'string',
     );
@@ -8815,6 +9191,7 @@ describe('runNonInteractive', () => {
     expect(resultMessage).toBeTruthy();
     expect(resultMessage?.result).toBe('Hello World');
     // Get the actual metrics that were used
+    // 日本語: 実際に使われたメトリクスを取得する
     const actualMetrics = vi.mocked(uiTelemetryService.getMetrics)();
     expect(resultMessage?.stats).toEqual(actualMetrics);
   });
@@ -8822,6 +9199,8 @@ describe('runNonInteractive', () => {
   it('should write JSON output with stats for tool-only commands (no text response)', async () => {
     // Test the scenario where a command completes successfully with only tool calls
     // but no text response - this would have caught the original bug
+    // 日本語: ツール呼び出しだけで正常終了し、テキスト応答がないケースを検証する。
+    // 元のバグはこのテストがあれば検出できていた。
     const toolCallEvent: ServerLlmStreamEvent = {
       type: LlmEventType.ToolCallRequest,
       value: {
@@ -8836,6 +9215,7 @@ describe('runNonInteractive', () => {
     mockCoreExecuteToolCall.mockResolvedValue({ responseParts: toolResponse });
 
     // First call returns only tool call, no content
+    // 日本語: 1 回目の呼び出しはツール呼び出しだけを返し、内容はない
     const firstCallEvents: ServerLlmStreamEvent[] = [
       toolCallEvent,
       {
@@ -8845,6 +9225,7 @@ describe('runNonInteractive', () => {
     ];
 
     // Second call returns no content (tool-only completion)
+    // 日本語: 2 回目の呼び出しは内容を返さない（ツールだけで完了）
     const secondCallEvents: ServerLlmStreamEvent[] = [
       {
         type: LlmEventType.Finished,
@@ -8904,6 +9285,7 @@ describe('runNonInteractive', () => {
     );
 
     // JSON adapter emits array of messages, last one is result with stats
+    // 日本語: JSON アダプターはメッセージの配列を出力し、最後の要素が統計付きの result になる
     const outputCalls = processStdoutSpy.mock.calls.filter(
       (call) => typeof call[0] === 'string',
     );
@@ -8922,10 +9304,13 @@ describe('runNonInteractive', () => {
     expect(resultMessage?.result).toBe('');
     // Note: stats would only be included if passed to emitResult, which current implementation doesn't do
     // This test verifies the structure, but stats inclusion depends on implementation
+    // 日本語: 注意: stats が含まれるのは emitResult に渡された場合だけで、現在の実装はそうしていない。
+    // このテストは構造を確認するもので、stats が含まれるかどうかは実装次第。
   });
 
   it('should write JSON output with stats for empty response commands', async () => {
     // Test the scenario where a command completes but produces no content at all
+    // 日本語: コマンドが完了したが内容をまったく生成しないケースを検証する
     const events: ServerLlmStreamEvent[] = [
       {
         type: LlmEventType.Finished,
@@ -8958,6 +9343,7 @@ describe('runNonInteractive', () => {
     );
 
     // JSON adapter emits array of messages, last one is result with stats
+    // 日本語: JSON アダプターはメッセージの配列を出力し、最後の要素が統計付きの result になる
     const outputCalls = processStdoutSpy.mock.calls.filter(
       (call) => typeof call[0] === 'string',
     );
@@ -8975,10 +9361,12 @@ describe('runNonInteractive', () => {
     expect(resultMessage).toBeTruthy();
     expect(resultMessage?.result).toBe('');
     // Get the actual metrics that were used
+    // 日本語: 実際に使われたメトリクスを取得する
     const actualMetrics = vi.mocked(uiTelemetryService.getMetrics)();
     expect(resultMessage?.stats).toEqual(actualMetrics);
   });
 
+  // 【補足】JSON 形式でのエラー処理を確認する。
   it('should handle errors in JSON format', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(OutputFormat.JSON);
     setupMetricsMock();
@@ -8997,12 +9385,14 @@ describe('runNonInteractive', () => {
         'prompt-id-error',
       );
       // Should not reach here
+      // 日本語: ここには到達しないはず
       expect.fail('Expected process.exit to be called');
     } catch (error) {
       thrownError = error as Error;
     }
 
     // Should throw because of mocked process.exit
+    // 日本語: process.exit がモックされているので例外が投げられるはず
     expect(thrownError?.message).toBe('process.exit(1) called');
 
     const jsonError = JSON.stringify(
@@ -9019,6 +9409,7 @@ describe('runNonInteractive', () => {
     expect(processStderrSpy).toHaveBeenCalledWith(`${jsonError}\n`);
   });
 
+  // 【補足】Mod の起動失敗時も、起動ログより先に init メッセージを出力することを確認する（JSON 系の出力順を保証）。
   it.each([OutputFormat.JSON, OutputFormat.STREAM_JSON])(
     'emits init before startup logs when a Mod fails in %s',
     async (format) => {
@@ -9082,6 +9473,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】イベントバス（LoopEventBus）を使うエージェントループを設定フラグでオプトインする機能のテスト群。
   describe('event-bus agent loop opt-in', () => {
     const answerStream = () =>
       createStreamFromEvents([
@@ -9092,6 +9484,7 @@ describe('runNonInteractive', () => {
         },
       ]);
 
+    // 【補足】フラグがオンのときだけ、共有ループがバス上で動くことを確認する。
     it.each([false, true])(
       'runs the shared loop on the bus only when the flag is on (bus=%s)',
       async (bus) => {
@@ -9102,6 +9495,7 @@ describe('runNonInteractive', () => {
         });
         // Execution marker: the bus path publishes loop events, the
         // procedural shared loop never touches the bus.
+        // 日本語: 実行経路の目印: バス経由の経路はループイベントを publish し、手続き的な共有ループはバスに一切触れない。
         const publishSpy = vi.spyOn(LoopEventBus.prototype, 'publish');
         mockLlmClient.sendMessageStream.mockReturnValueOnce(answerStream());
 
@@ -9111,6 +9505,7 @@ describe('runNonInteractive', () => {
 
         expect(mockLlmClient.sendMessageStream).toHaveBeenCalledOnce();
         // Headless must resolve both switches for the 'headless' surface.
+        // 日本語: headless は 'headless' という surface（実行環境種別）について両方のスイッチを解決しなければならない。
         expect(
           (
             mockConfig as unknown as {
@@ -9137,6 +9532,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】バスのフラグだけがオンの場合、従来（legacy）ループには影響しないことを確認する。
     it('leaves the legacy loop untouched when only the bus flag is on', async () => {
       setupMetricsMock();
       Object.assign(mockConfig, {
@@ -9154,6 +9550,9 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】Mod（ユーザーが追加する拡張スクリプト）がターンのライフサイクル（開始・プロンプト送信・ツール呼び出し・終了）を
+  // 【補足】フックで受け取れること、Mod が投稿したプロンプトが独立したターンとして実行されることを、両ループで検証する。
+  // 【補足】describe.each は同じテスト群をパラメータごとに丸ごと繰り返す（ここでは shared=false/true）。
   describe.each([false, true])('Mod turns (shared loop: %s)', (shared) => {
     beforeEach(() => {
       Object.assign(mockConfig, { isUnifiedAgentLoopEnabled: () => shared });
@@ -9163,6 +9562,7 @@ describe('runNonInteractive', () => {
       let abort = (): boolean => false;
       let ended: Promise<void> | undefined;
       // Like the real turn, only the first report counts.
+      // 日本語: 本物のターンと同様、最初の報告だけが有効。
       const turn = {
         id: 'turn-1',
         saw: vi.fn(),
@@ -9184,6 +9584,7 @@ describe('runNonInteractive', () => {
         },
       );
       // The prompts the Mods submitted, taken once the run is idle.
+      // 日本語: 実行がアイドルになった時点で取り出した、Mod が投稿したプロンプト。
       const submitted: ModQueuedPrompt[] = [];
       const takeSubmittedPrompt = vi.fn(() => submitted.shift());
       const notePersonPrompt = vi.fn();
@@ -9212,6 +9613,7 @@ describe('runNonInteractive', () => {
             syncSession: vi.fn().mockResolvedValue(undefined),
             // With Mod tool hooks the shared loop runs each call through
             // `executeToolCall`, which these tests mock.
+            // 日本語: Mod ツールフックがある場合、共有ループは各呼び出しを `executeToolCall` 経由で実行し、それはこのテストでモックされている。
             hasToolHooks: shared,
             toolCall: () => undefined,
             startTurn,
@@ -9235,6 +9637,7 @@ describe('runNonInteractive', () => {
       };
     };
     // Admits the prompt, as core does once UserPromptSubmit lets it through.
+    // 日本語: UserPromptSubmit フックが通したときに core が行うのと同様に、プロンプトを受け付ける（admit）。
     const admitting = (events: () => AsyncGenerator<ServerLlmStreamEvent>) =>
       mockLlmClient.sendMessageStream.mockImplementation(
         (...args: unknown[]) => {
@@ -9243,6 +9646,7 @@ describe('runNonInteractive', () => {
         },
       );
 
+    // 【補足】Mod がプロンプトの受け付けから回答までのターンの流れを受け取ることを確認する。
     it('hears the prompt from its admission to its answer', async () => {
       setupMetricsMock();
       const { order, turn, startTurn } = installModTurn();
@@ -9264,15 +9668,18 @@ describe('runNonInteractive', () => {
         mockLlmClient.sendMessageStream.mock.calls[0][2],
       );
       // The run's own signal, so an interrupt ends the turn.start hooks.
+      // 日本語: 実行自身のシグナル。これにより割り込みで turn.start フックが終わる。
       expect(startTurn.mock.calls[0][1]).toBe(
         mockLlmClient.sendMessageStream.mock.calls[0][1],
       );
       expect(turn.saw.mock.calls.map(([event]) => event)).toEqual(events);
       // The answer ends the turn before the run settles and closes.
+      // 日本語: 回答によって、実行が確定して閉じる前にターンが終わる。
       expect(turn.complete.mock.calls[0]).toEqual([]);
       expect(order.slice(0, 3)).toEqual(['start', 'complete', 'close']);
     });
 
+    // 【補足】Mod が投稿したプロンプトは、実行がアイドルになってから独立したターンとして実行されることを確認する。
     it('runs a prompt a Mod submitted as a turn of its own once the run is idle', async () => {
       setupMetricsMock();
       const { order, turn, startTurn, submitted, notePersonPrompt } =
@@ -9282,6 +9689,7 @@ describe('runNonInteractive', () => {
         value: { reason: undefined, usageMetadata: undefined },
       };
       // The Mod submits while the person's turn ends.
+      // 日本語: 人のターンが終わる間に Mod がプロンプトを投稿する。
       turn.complete.mockImplementationOnce(async () => {
         order.push('complete');
         submitted.push(
@@ -9320,10 +9728,12 @@ describe('runNonInteractive', () => {
       });
       expect(calls[1][3]).not.toHaveProperty('notificationDisplayText');
       // Submitted as the person's own words, the model reads it bare.
+      // 日本語: 人自身の言葉として投稿されたので、モデルはそれをそのまま（枠で囲まずに）読む。
       expect(calls[2][0]).toEqual([{ text: 'Say done' }]);
       expect(calls[2][3]).toMatchObject({ submittedAsUser: true });
       expect(calls[2][3]).not.toHaveProperty('promptContext');
       // The Mods hear each of those turns too.
+      // 日本語: Mod はそれらの各ターンも受け取る。
       expect(startTurn.mock.calls.map(([text, , , id]) => [text, id])).toEqual([
         ['Fix it', calls[0][2]],
         ['Run the linter', calls[1][2]],
@@ -9331,15 +9741,19 @@ describe('runNonInteractive', () => {
       ]);
       // The person's prompt resets the Mods' count before its turn starts, and
       // the person's turn ends before the Mod's prompt starts its own.
+      // 日本語: 人のプロンプトはそのターン開始前に Mod のカウントをリセットし、人のターンは Mod のプロンプトが自分のターンを
+      // 始める前に終わる。
       expect(notePersonPrompt.mock.invocationCallOrder[0]).toBeLessThan(
         startTurn.mock.invocationCallOrder[0],
       );
       expect(order.slice(0, 3)).toEqual(['start', 'complete', 'start']);
       // Each turn hears what its own request streamed.
+      // 日本語: 各ターンは自身のリクエストがストリームした内容を受け取る。
       expect(turn.saw).toHaveBeenCalledTimes(3);
       expect(order.at(-1)).toBe('close');
     });
 
+    // 【補足】Mod が投稿したプロンプトを stream-json クライアントに知らせることを確認する。
     it('tells a stream-json client of a prompt a Mod submitted', async () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(
         OutputFormat.STREAM_JSON,
@@ -9378,6 +9792,7 @@ describe('runNonInteractive', () => {
         'Run the linter',
       );
       // It comes before the turn the prompt starts.
+      // 日本語: それはプロンプトが開始するターンより前に来る。
       expect(
         messages.findIndex(
           (message, index) => index > named && message.type === 'assistant',
@@ -9385,6 +9800,7 @@ describe('runNonInteractive', () => {
       ).toBeGreaterThan(named);
     });
 
+    // 【補足】プロバイダーの重複呼び出しで停止した Mod ターンは、エラーとして終わることを確認する。
     it('ends a Mod turn a duplicate provider call stops as an error', async () => {
       setupMetricsMock();
       mockLlmClient.getHistoryToolCallFingerprints.mockReturnValue(
@@ -9438,14 +9854,17 @@ describe('runNonInteractive', () => {
       expect(exitCode).toBe(1);
       expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(3);
       // The person's turn ends with its answer; the Mod's as an error.
+      // 日本語: 人のターンは回答で終わり、Mod のターンはエラーで終わる。
       expect(turn.complete.mock.calls[0]).toEqual([]);
       expect(turn.complete.mock.calls[1]).toEqual(['error']);
     });
 
+    // 【補足】実行が早期に止まった場合、Mod が投稿したプロンプトを次の実行に持ち越さないことを確認する。
     it('does not carry a prompt a Mod submitted into the next run once a run stops early', async () => {
       setupMetricsMock();
       const { turn, submitted } = installModTurn();
       // A stream-json session runs every message on the same Mods.
+      // 日本語: stream-json セッションはすべてのメッセージを同じ Mod 上で実行する。
       const modSession = ModSession.create(
         mockConfig,
         mockSettings,
@@ -9488,6 +9907,7 @@ describe('runNonInteractive', () => {
       ]);
     });
 
+    // 【補足】Mod コマンドの返信を、引き継ぐターンより前にテキスト出力することを確認する。
     it('prints a Mod command reply in text output before the turn it hands on', async () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(OutputFormat.TEXT);
       setupMetricsMock();
@@ -9534,6 +9954,7 @@ describe('runNonInteractive', () => {
       );
     });
 
+    // 【補足】Mod コマンドの返信が保留していた worktree 通知を、引き継ぐターンに渡すことを確認する。
     it('gives the worktree notice a Mod command reply held to the turn it hands on', async () => {
       setupMetricsMock();
       const { submitted } = installModTurn();
@@ -9581,6 +10002,7 @@ describe('runNonInteractive', () => {
       ]);
     });
 
+    // 【補足】Mod コマンドが投稿したプロンプトは、コマンドの返信の後に実行されることを確認する。
     it('runs a prompt a Mod command submitted after the command replies', async () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(
         OutputFormat.STREAM_JSON,
@@ -9588,6 +10010,7 @@ describe('runNonInteractive', () => {
       setupMetricsMock();
       const { startTurn, submitted } = installModTurn();
       // A Mod command answers with a message once it has handed work on.
+      // 日本語: Mod コマンドは作業を引き継いだ後にメッセージで応答する。
       mockGetCommands.mockReturnValue([
         {
           name: 'review',
@@ -9622,6 +10045,7 @@ describe('runNonInteractive', () => {
 
       expect(exitCode).toBe(0);
       // The command's reply is no turn: the only request is the Mod's prompt.
+      // 日本語: コマンドの返信はターンではない。リクエストは Mod のプロンプトの 1 件だけ。
       const calls = mockLlmClient.sendMessageStream.mock.calls;
       expect(calls).toHaveLength(1);
       expect(calls[0][0]).toEqual([
@@ -9651,6 +10075,7 @@ describe('runNonInteractive', () => {
           message.type === 'system' && message.subtype === 'mod_prompt',
       );
       // The reply comes first, then the Mod's prompt, and one result ends it.
+      // 日本語: 最初に返信、次に Mod のプロンプト、そして 1 つの result で終わる。
       expect(reply).toBeGreaterThan(-1);
       expect(named).toBeGreaterThan(reply);
       expect(
@@ -9663,6 +10088,7 @@ describe('runNonInteractive', () => {
       });
     });
 
+    // 【補足】prompt.submit フックが渡したプロンプトとコンテキストが送信されることを確認する。
     it('sends the prompt and context the prompt.submit hooks passed on', async () => {
       setupMetricsMock();
       const { order, startTurn, submitPrompt } = installModTurn();
@@ -9697,6 +10123,7 @@ describe('runNonInteractive', () => {
       expect(order.slice(0, 2)).toEqual(['submit', 'start']);
     });
 
+    // 【補足】テキスト以外のブロック（画像など）を含むメッセージでは、フックはテキスト部分だけを受け取り書き換えられることを確認する。
     it('lets the hooks hear and rewrite only the text of a message with other blocks', async () => {
       setupMetricsMock();
       const { startTurn, submitPrompt } = installModTurn();
@@ -9738,6 +10165,7 @@ describe('runNonInteractive', () => {
       expect(startTurn.mock.calls[0][0]).toBe('FIX IT');
     });
 
+    // 【補足】フックがプロンプトを破棄した場合、実行が result 付きで終わることを確認する。
     it.each([OutputFormat.JSON, OutputFormat.TEXT])(
       'ends a run whose prompt a hook dropped with a result in %s',
       async (format) => {
@@ -9775,6 +10203,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】人が入力していないメッセージやテキストのないメッセージでは prompt.submit を発生させないことを確認する。
     it('raises no prompt.submit for a message no person typed or without text', async () => {
       setupMetricsMock();
       const { submitPrompt, notePersonPrompt } = installModTurn();
@@ -9799,6 +10228,7 @@ describe('runNonInteractive', () => {
       );
       // A client's tool results are not the person's prompts, so they leave
       // the Mods' turn count as it is.
+      // 日本語: クライアントのツール結果は人のプロンプトではないので、Mod のターンカウントはそのままにする。
       expect(notePersonPrompt).not.toHaveBeenCalled();
       const image = '{"type":"image"}';
       await runNonInteractive(mockConfig, mockSettings, image, 'image', {
@@ -9809,6 +10239,7 @@ describe('runNonInteractive', () => {
       expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(3);
     });
 
+    // 【補足】スラッシュコマンドや通知では prompt.submit を発生させないことを確認する。
     it('raises no prompt.submit for a slash command or a notification', async () => {
       setupMetricsMock();
       const { submitPrompt, notePersonPrompt } = installModTurn();
@@ -9835,9 +10266,11 @@ describe('runNonInteractive', () => {
       expect(submitPrompt).not.toHaveBeenCalled();
       // The person's slash command still lets the Mods' prompts start turns
       // again; a notification does not.
+      // 日本語: 人のスラッシュコマンドは Mod のプロンプトが再びターンを開始できるようにするが、通知はそうしない。
       expect(notePersonPrompt).toHaveBeenCalledOnce();
     });
 
+    // 【補足】core が受け付けなかったプロンプトではターンを開始しないことを確認する。
     it('starts no turn for a prompt core never admits', async () => {
       setupMetricsMock();
       const { startTurn } = installModTurn();
@@ -9855,6 +10288,7 @@ describe('runNonInteractive', () => {
       expect(startTurn).not.toHaveBeenCalled();
     });
 
+    // 【補足】Mod が result 付きでターンを終わらせられることを確認する。
     it.each([OutputFormat.JSON, OutputFormat.TEXT])(
       'lets a Mod end the turn with a result in %s',
       async (format) => {
@@ -9877,8 +10311,10 @@ describe('runNonInteractive', () => {
 
         expect(exitCode).toBe(130);
         // The run is already ending, so a second call ends nothing.
+        // 日本語: 実行は既に終了しつつあるので、2 回目の呼び出しは何も終わらせない。
         expect(aborts).toEqual([true, false]);
         // The run answers with a result rather than exiting as an interrupt.
+        // 日本語: 実行は割り込みとして終了するのではなく、result で応答する。
         expect(process.exit).not.toHaveBeenCalled();
         expect(mod.turn.complete.mock.calls[0]).toEqual(['aborted']);
         if (format === OutputFormat.JSON) {
@@ -9898,6 +10334,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】構造化出力の実行は「回答」として終わることを確認する。
     it('ends a structured-output run as an answer', async () => {
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
@@ -9936,6 +10373,7 @@ describe('runNonInteractive', () => {
       expect(order.slice(0, 3)).toEqual(['start', 'complete', 'close']);
     });
 
+    // 【補足】中断されたターンの継続も Mod が受け取れることを確認する。
     it('hears the continuation of an interrupted turn', async () => {
       setupMetricsMock();
       const { order, turn, startTurn } = installModTurn();
@@ -9969,6 +10407,7 @@ describe('runNonInteractive', () => {
         expect.objectContaining({ type: SendMessageType.Retry }),
       );
       // A continuation has no typed prompt.
+      // 日本語: 継続には入力されたプロンプトがない。
       expect(startTurn).toHaveBeenCalledExactlyOnceWith(
         '',
         expect.any(AbortSignal),
@@ -9979,6 +10418,7 @@ describe('runNonInteractive', () => {
       expect(order.slice(0, 3)).toEqual(['start', 'complete', 'close']);
     });
 
+    // 【補足】実行予算で止まったターンはエラーとして終わることを確認する。
     it('ends a turn the run budget stops as an error', async () => {
       setupMetricsMock();
       vi.mocked(mockConfig.getMaxWallTimeSeconds).mockReturnValue(0.01);
@@ -10005,14 +10445,17 @@ describe('runNonInteractive', () => {
       ).rejects.toThrow('process.exit(55) called');
 
       // The budget aborts the run's controller, yet no one cancelled the turn.
+      // 日本語: 予算は実行のコントローラーを中断するが、誰もターンをキャンセルしていない。
       expect(mod.turn.complete.mock.calls[0]).toEqual(['error']);
     });
 
+    // 【補足】Mod が tool.call フックからターンを終わらせられることを確認する。
     it('lets a Mod end the turn from its tool.call hook', async () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(OutputFormat.JSON);
       setupMetricsMock();
       const mod = installModTurn();
       // The hook calls $.turn.abort while the call waits on it.
+      // 日本語: 呼び出しがフックを待っている間に、フックが $.turn.abort を呼ぶ。
       mockCoreExecuteToolCall.mockImplementation(async () => {
         mod.abort();
         return {
@@ -10057,6 +10500,7 @@ describe('runNonInteractive', () => {
       });
     });
 
+    // 【補足】Goal 継続が実行される前に、人の Goal ターンを終わらせることを確認する。
     it('ends the person’s Goal turn before a Goal continuation runs', async () => {
       setupMetricsMock();
       await prepareGoalState('active');
@@ -10068,6 +10512,7 @@ describe('runNonInteractive', () => {
       vi.spyOn(goalRuntime, 'finishTurn').mockResolvedValue(undefined);
       const { order, turn } = installModTurn();
       // update_goal ends the turn while the runtime queues a continuation.
+      // 日本語: ランタイムが継続をキューに積む間に、update_goal がターンを終える。
       mockCoreExecuteToolCall.mockImplementation(async () => {
         const goal = goalRuntime.getSnapshot().goal!;
         await host!.startGoalTurn({
@@ -10136,6 +10581,7 @@ describe('runNonInteractive', () => {
 
       expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(2);
       // The continuation is not the person's turn: it ends first.
+      // 日本語: 継続は人のターンではないので、人のターンが先に終わる。
       expect(order.slice(0, 4)).toEqual([
         'start',
         'send 1',
@@ -10145,6 +10591,7 @@ describe('runNonInteractive', () => {
       expect(turn.complete.mock.calls[0]).toEqual([]);
     });
 
+    // 【補足】ループ検出されたターンは、Mod が閉じる前にエラーとして終わることを確認する。
     it('ends a loop-detected turn as an error before the Mods close', async () => {
       setupMetricsMock();
       const { order, turn } = installModTurn();
@@ -10167,9 +10614,11 @@ describe('runNonInteractive', () => {
       expect(exitCode).toBe(1);
       expect(turn.complete.mock.calls[0]).toEqual(['error']);
       // A close first would end the turn as aborted.
+      // 日本語: 先に close すると、ターンは中断（aborted）として終わってしまう。
       expect(order.slice(0, 3)).toEqual(['start', 'complete', 'close']);
     });
 
+    // 【補足】リクエストが失敗したターンはエラーとして終わることを確認する。
     it('ends the turn as an error when its request fails', async () => {
       setupMetricsMock();
       const { turn } = installModTurn();
@@ -10193,11 +10642,13 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】テキストモードで API エラーが起きたら、エラーコードで終了することを確認する。
   it('should handle API errors in text mode and exit with error code', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(OutputFormat.TEXT);
     setupMetricsMock();
 
     // Simulate an API error event (like 401 unauthorized)
+    // 日本語: API エラーイベント（401 Unauthorized など）を模擬する
     const apiErrorEvent: ServerLlmStreamEvent = {
       type: LlmEventType.Error,
       value: {
@@ -10221,17 +10672,20 @@ describe('runNonInteractive', () => {
         'prompt-id-api-error',
       );
       // Should not reach here
+      // 日本語: ここには到達しないはず
       expect.fail('Expected error to be thrown');
     } catch (error) {
       thrownError = error as Error;
     }
 
     // Should throw with the API error message
+    // 日本語: API エラーメッセージ付きで例外が投げられるはず
     expect(thrownError).toBeTruthy();
     expect(thrownError?.message).toContain('401');
     expect(thrownError?.message).toContain('Incorrect API key provided');
 
     // Verify error was written to stderr
+    // 日本語: エラーが stderr に書き込まれたことを確認する
     expect(processStderrSpy).toHaveBeenCalled();
     const stderrCalls = processStderrSpy.mock.calls;
     const errorOutput = stderrCalls.map((call) => call[0]).join('');
@@ -10239,6 +10693,7 @@ describe('runNonInteractive', () => {
     expect(errorOutput).toContain('Incorrect API key provided');
   });
 
+  // 【補足】モデルストリームが API エラーを出したら、stream-json の実行を失敗にすることを確認する。
   it('fails stream-json runs when the model stream emits an API error', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(
       OutputFormat.STREAM_JSON,
@@ -10291,6 +10746,14 @@ describe('runNonInteractive', () => {
     // also emits the result message on the error path, which legitimately hits
     // stderr in TEXT mode (separate concern, separate channel). What we
     // strictly forbid is the double-wrap and any handleError-path duplicate.
+    //
+    // 日本語
+    // リグレッションテスト: 4xx エラーイベントがストリームハンドラーと handleError の両方を通り、それぞれが
+    // parseAndFormatApiError を 1 回ずつ呼んでいたバグに対するもの。2 回目で整形済みの Error.message がもう一度包まれ、
+    // stderr に "[API Error: [API Error: 402 ...]]" と出ていた。
+    // stderr への書き込み「回数」はここではアサートしない。JsonOutputAdapter もエラー経路で result メッセージを出力し、
+    // それは TEXT モードでは正当に stderr に出る（別の関心事・別のチャネル）。厳密に禁止するのは二重の包みと、
+    // handleError 経路での重複。
     (mockConfig.getOutputFormat as Mock).mockReturnValue(OutputFormat.TEXT);
     setupMetricsMock();
     const finalize = vi.fn();
@@ -10336,9 +10799,11 @@ describe('runNonInteractive', () => {
       .join('');
 
     // The "[API Error: [API Error:" double-wrap must never appear.
+    // 日本語: "[API Error: [API Error:" という二重の包みは決して現れてはならない。
     if (stderrOutput.includes('[API Error: [API Error:')) {
       // Surface the raw bytes so a regression points at the actual offending
       // line instead of needing a debugger.
+      // 日本語: 生のバイト列を表示して、リグレッション時にデバッガなしで問題の行を指し示せるようにする。
       const dump = processStderrSpy.mock.calls
         .map((call, i) => `  [${i}] ${JSON.stringify(call[0])}`)
         .join('\n');
@@ -10347,11 +10812,13 @@ describe('runNonInteractive', () => {
 
     // Each formatted line ("[API Error: ...]") must contain the upstream
     // message verbatim — i.e. wrapping happens exactly once per emission.
+    // 日本語: 整形された各行（"[API Error: ...]"）は上流のメッセージをそのまま含む。つまり包むのは出力ごとに 1 回だけ。
     for (const call of processStderrSpy.mock.calls) {
       const line = String(call[0]);
       if (line.startsWith('[API Error: ')) {
         // The opening "[API Error: " should appear once; if it appears twice,
         // we have a "[API Error: [API Error: ..." line.
+        // 日本語: 先頭の "[API Error: " は 1 回だけ現れるべき。2 回現れたら "[API Error: [API Error: ..." の行になっている。
         expect(line.match(/\[API Error: /g)?.length ?? 0).toBe(1);
       }
     }
@@ -10360,11 +10827,15 @@ describe('runNonInteractive', () => {
     // survive the whole forwarding chain onto the user-facing stderr line
     // (inside the closing bracket, so the idempotency guard above still
     // recognizes the line as formatted).
+    // 日本語: issue #14115 の端から端までの固定: StructuredError の requestId は転送の連鎖全体を通して
+    // ユーザー向けの stderr 行まで残らなければならない（閉じ括弧の内側に置くので、上の冪等性ガードは引き続き
+    // その行を整形済みと認識できる）。
     expect(stderrOutput).toContain(
       '(request_id: a30a1854-1925-4da8-8803-73fee2865116)',
     );
   });
 
+  // 【補足】JSON 形式で FatalInputError を処理し、独自の終了コードで終わることを確認する。
   it('should handle FatalInputError with custom exit code in JSON format', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(OutputFormat.JSON);
     setupMetricsMock();
@@ -10383,12 +10854,14 @@ describe('runNonInteractive', () => {
         'prompt-id-fatal',
       );
       // Should not reach here
+      // 日本語: ここには到達しないはず
       expect.fail('Expected process.exit to be called');
     } catch (error) {
       thrownError = error as Error;
     }
 
     // Should throw because of mocked process.exit with custom exit code
+    // 日本語: モックされた process.exit が独自の終了コードで呼ばれ、例外が投げられるはず
     expect(thrownError?.message).toBe('process.exit(42) called');
 
     const jsonError = JSON.stringify(
@@ -10405,6 +10878,7 @@ describe('runNonInteractive', () => {
     expect(processStderrSpy).toHaveBeenCalledWith(`${jsonError}\n`);
   });
 
+  // 【補足】プロンプトを返すスラッシュコマンドを実行し、そのプロンプトをモデルに送ることを確認する。
   it.each(bothLoops)(
     'should execute a slash command that returns a prompt ($loop)',
     async ({ shared }) => {
@@ -10440,6 +10914,7 @@ describe('runNonInteractive', () => {
       );
 
       // Ensure the prompt sent to the model is from the command, not the raw input
+      // 日本語: モデルに送られたプロンプトが生の入力ではなくコマンド由来であることを確認する
       expect(mockLlmClient.sendMessageStream).toHaveBeenCalledWith(
         [{ text: 'Prompt from command' }],
         expect.any(AbortSignal),
@@ -10457,6 +10932,9 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】UserPromptSubmit フック（ユーザーのプロンプト送信時に動くフック）による「受け付け（admission）」判定が、
+  // 【補足】カスタムコマンドがプロンプトに展開される前に行われることを検証するテスト群。
+  // 【補足】展開後の内容でなく、ユーザーが実際に入力したものに対してフックを適用するのが目的。
   describe('UserPromptSubmit admission before a command expands', () => {
     const spies: Array<{ mockRestore: () => void }> = [];
     const admission = Object.freeze({ blocked: false });
@@ -10523,6 +11001,7 @@ describe('runNonInteractive', () => {
       for (const spy of spies.splice(0)) spy.mockRestore();
     });
 
+    // 【補足】カスタムコマンドを展開前に受け付け判定し、その判定結果を最初の送信に渡すことを確認する。
     it('admits a custom command before it expands and passes the admission to the first send', async () => {
       await runNonInteractive(
         mockConfig,
@@ -10552,6 +11031,7 @@ describe('runNonInteractive', () => {
       );
     });
 
+    // 【補足】拒否されたコマンドは展開せずに、拒否を示す判定結果と一緒に送ることを確認する。
     it('sends a refused command unexpanded, with the admission that blocks it', async () => {
       const refused = Object.freeze({ blocked: true });
       mockLlmClient.admitUserPrompt.mockResolvedValue(refused);
@@ -10575,6 +11055,7 @@ describe('runNonInteractive', () => {
       );
     });
 
+    // 【補足】判定結果は最初の送信にだけ渡し、ツール結果の後続送信などには渡さないことを確認する。
     it('passes the admission to the first send only', async () => {
       mockCoreExecuteToolCall.mockResolvedValue({
         responseParts: [{ text: 'Tool response' }],
@@ -10614,6 +11095,7 @@ describe('runNonInteractive', () => {
       expect(mockLlmClient.admitUserPrompt).toHaveBeenCalledOnce();
     });
 
+    // 【補足】通知のバッチ（ユーザー入力ではないもの）は受け付け判定の対象にしないことを確認する。
     it('does not admit a notification batch', async () => {
       await runNonInteractive(
         mockConfig,
@@ -10627,6 +11109,7 @@ describe('runNonInteractive', () => {
       expect(deploy.action).toHaveBeenCalledOnce();
     });
 
+    // 【補足】受け付け判定の前後どちらでターンがキャンセルされても、コマンドを実行しないことを確認する。
     it.each([
       ['before admission', true],
       ['while admission runs', false],
@@ -10663,6 +11146,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】確認が必要なコマンド（headless では確認ダイアログを出せない）は早期に終了することを確認する。
   it('should handle command that requires confirmation by returning early', async () => {
     setupMetricsMock();
     const mockCommand = {
@@ -10684,14 +11168,17 @@ describe('runNonInteractive', () => {
     );
 
     // Should write error message through adapter to stdout (TEXT mode goes through JsonOutputAdapter)
+    // 日本語: エラーメッセージはアダプター経由で stdout に書き出されるはず（TEXT モードも JsonOutputAdapter を通る）
     expect(processStderrSpy).toHaveBeenCalledWith(
       'Shell command confirmation is not supported in non-interactive mode. Use YOLO mode or pre-approve commands.\n',
     );
   });
 
+  // 【補足】未知のスラッシュコマンドは、通常のプロンプトとしてモデルに送ることを確認する。
   it('should treat an unknown slash command as a regular prompt', async () => {
     setupMetricsMock();
     // No commands are mocked, so any slash command is "unknown"
+    // 日本語: コマンドを一切モックしていないので、どのスラッシュコマンドも「未知」になる
     mockGetCommands.mockReturnValue([]);
 
     const events: ServerLlmStreamEvent[] = [
@@ -10713,6 +11200,7 @@ describe('runNonInteractive', () => {
     );
 
     // Ensure the raw input is sent to the model
+    // 日本語: 生の入力がそのままモデルに送られることを確認する
     expect(mockLlmClient.sendMessageStream).toHaveBeenCalledWith(
       [{ text: '/unknowncommand' }],
       expect.any(AbortSignal),
@@ -10728,9 +11216,11 @@ describe('runNonInteractive', () => {
     expect(processStdoutSpy).toHaveBeenCalledWith('Response to unknown\n');
   });
 
+  // 【補足】存在はするが headless で使えないコマンド（/help など）は早期に終了することを確認する。
   it('should handle known but unsupported slash commands like /help by returning early', async () => {
     setupMetricsMock();
     // Mock a built-in command that exists but is not in the allowed list
+    // 日本語: 存在するが許可リストにない組み込みコマンドをモックする
     const mockHelpCommand = {
       name: 'help',
       description: 'Show help',
@@ -10747,11 +11237,13 @@ describe('runNonInteractive', () => {
     );
 
     // Should write error message through adapter to stdout (TEXT mode goes through JsonOutputAdapter)
+    // 日本語: エラーメッセージはアダプター経由で stdout に書き出されるはず（TEXT モードも JsonOutputAdapter を通る）
     expect(processStderrSpy).toHaveBeenCalledWith(
       'The command "/help" is not supported in this mode.\n',
     );
   });
 
+  // 【補足】想定外のコマンド結果の型は、エラーとして早期に終了することを確認する。
   it('should handle unhandled command result types by returning early with error', async () => {
     setupMetricsMock();
     const mockCommand = {
@@ -10772,11 +11264,13 @@ describe('runNonInteractive', () => {
     );
 
     // Should write error message to stderr
+    // 日本語: エラーメッセージが stderr に書き出されるはず
     expect(processStderrSpy).toHaveBeenCalledWith(
       'Unknown command result type: unhandled\n',
     );
   });
 
+  // 【補足】スラッシュコマンドの action に引数が渡されることを確認する。
   it('should pass arguments to the slash command action', async () => {
     setupMetricsMock();
     const mockAction = vi.fn().mockResolvedValue({
@@ -10814,6 +11308,7 @@ describe('runNonInteractive', () => {
     expect(processStdoutSpy).toHaveBeenCalledWith('Acknowledged\n');
   });
 
+  // 【補足】出力形式が stream-json のとき、JSON の封筒（envelope）を 1 行ずつ出力することを確認する。
   it('should emit stream-json envelopes when output format is stream-json', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -10854,6 +11349,7 @@ describe('runNonInteractive', () => {
       .map((line) => JSON.parse(line));
 
     // First envelope should be system message (emitted at session start)
+    // 日本語: 最初の封筒は system メッセージのはず（セッション開始時に出力される）
     expect(envelopes[0]).toMatchObject({
       type: 'system',
       subtype: 'init',
@@ -10873,6 +11369,8 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】回復可能な中断を受けた stream-json のターンは、プロセスを終了せずに戻ることを確認する
+  // 【補足】（stream-json は SDK から複数メッセージを受け取る長寿命セッションで使われるため）。
   it('returns from a recoverably interrupted stream-json turn without exiting', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -10924,6 +11422,7 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】headless のタスクイベントに、実際に使われた fork コンテキストモードが含まれることを確認する。
   it('emits the effective fork context mode in headless task events', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(
       OutputFormat.STREAM_JSON,
@@ -10986,6 +11485,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】モニター（バックグラウンド監視）の終端通知を、headless の最終結果より前に flush することを確認する。
   it('flushes terminal monitor notifications before the final headless result', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(
       OutputFormat.STREAM_JSON,
@@ -11132,6 +11632,7 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】異なる Todo 作業の連鎖から来た通知を、別々のバッチに分けることを確認する。
   it.each([false, true])(
     'keeps notifications from different Todo work chains in separate batches (shared loop: %s)',
     async (shared) => {
@@ -11241,6 +11742,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】ツール呼び出し中の割り込みに対して、そのツールの結果（キャンセル）で応答することを確認する。
   it.each(bothLoops)(
     'answers an interrupt during a tool call with its result ($loop)',
     async ({ shared }) => {
@@ -11248,6 +11750,7 @@ describe('runNonInteractive', () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(OutputFormat.JSON);
       setupMetricsMock();
       // A stream-json session interrupts the running turn this way.
+      // 日本語: stream-json セッションは実行中のターンをこの方法で割り込む。
       const abortController = new AbortController();
       mockCoreExecuteToolCall.mockImplementation(async () => {
         abortController.abort(new TurnInterruptedError());
@@ -11294,6 +11797,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】共有ループでは、クライアント側のセッションターン上限で実行を終えることを確認する（#15325）。
   it('ends the run at the client session turn limit on the shared loop (#15325)', async () => {
     setupMetricsMock();
     Object.assign(mockConfig, { isUnifiedAgentLoopEnabled: () => true });
@@ -11317,6 +11821,8 @@ describe('runNonInteractive', () => {
   // Intended difference: headless charges a drain item one turn, while the
   // client counts each of its rounds, and only the shared loop honours the
   // client's limit.
+  // 日本語: 意図的な違い: headless は drain 項目 1 件を 1 ターンと数えるが、クライアントは自分の各ラウンドを数え、
+  // クライアントの上限に従うのは共有ループだけ。
   it.each(bothLoops)(
     'handles the client session turn limit inside a drain item ($loop)',
     async ({ shared }) => {
@@ -11376,6 +11882,8 @@ describe('runNonInteractive', () => {
       // A drain item runs detached from the run's promise, so a throwing exit
       // would surface as an unhandled rejection; hold the exit open instead,
       // as the real process ends there.
+      // 日本語: drain 項目は実行の Promise から切り離されて動くので、例外を投げる exit は未処理の reject として表に出てしまう。
+      // 代わりに exit を開いたままにする（本物のプロセスはそこで終わるため）。
       if (shared) {
         vi.mocked(process.exit).mockImplementation(
           () => new Promise<never>(() => {}) as never,
@@ -11401,6 +11909,7 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】it.skip のため現在は実行されないテスト。userEnvelope 指定時に user 封筒を 1 つだけ出力することを確認する予定のもの。
   it.skip('should emit a single user envelope when userEnvelope is provided', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -11458,6 +11967,7 @@ describe('runNonInteractive', () => {
     expect(userEnvelopes).toHaveLength(0);
   });
 
+  // 【補足】キャンセル後にキューに残っていた「実行中」モニターイベントは破棄することを確認する。
   it('drops a queued running monitor event after cancellation', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(
       OutputFormat.STREAM_JSON,
@@ -11547,6 +12057,7 @@ describe('runNonInteractive', () => {
     ).toBe(false);
   });
 
+  // 【補足】遅れて届くモニター出力が、一回限りの実行をいつまでも生かし続けないことを確認する。
   it('does not let late monitor output keep one-shot runs alive', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(
       OutputFormat.STREAM_JSON,
@@ -11694,6 +12205,7 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】一回限りの実行の完了前に届いたモニター出力は、SDK にストリームすることを確認する。
   it('streams late monitor output to the SDK before one-shot completion', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue(
       OutputFormat.STREAM_JSON,
@@ -11858,6 +12370,7 @@ describe('runNonInteractive', () => {
     });
   });
 
+  // 【補足】stream-json の result に、使用量メタデータ（トークン数）と API 所要時間が含まれることを確認する。
   it('should include usage metadata and API duration in stream-json result', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -11929,6 +12442,7 @@ describe('runNonInteractive', () => {
     nowSpy.mockRestore();
   });
 
+  // 【補足】userMessage オプション（stream-json 入力側から渡されたメッセージ）がある場合、user メッセージを再出力しないことを確認する。
   it('should not emit user message when userMessage option is provided (stream-json input binding)', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -11988,14 +12502,17 @@ describe('runNonInteractive', () => {
       .map((line) => JSON.parse(line));
 
     // Should NOT emit user message since it came from userMessage option
+    // 日本語: userMessage オプション由来なので user メッセージは出力しないはず
     const userEnvelopes = envelopes.filter((env) => env.type === 'user');
     expect(userEnvelopes).toHaveLength(0);
 
     // Should emit assistant message
+    // 日本語: assistant メッセージは出力するはず
     const assistantEnvelope = envelopes.find((env) => env.type === 'assistant');
     expect(assistantEnvelope).toBeTruthy();
 
     // Verify the model received the correct parts from userMessage
+    // 日本語: モデルが userMessage から正しいパートを受け取ったことを確認する
     expect(mockLlmClient.sendMessageStream).toHaveBeenCalledWith(
       [{ text: 'Message from stream-json input' }],
       expect.any(AbortSignal),
@@ -12009,6 +12526,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】stream-json 形式では、ツール結果を user メッセージとして出力することを確認する（Anthropic API 風の形式）。
   it('should emit tool results as user messages in stream-json format', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -12071,6 +12589,7 @@ describe('runNonInteractive', () => {
       .map((line) => JSON.parse(line));
 
     // Should have tool use in assistant message
+    // 日本語: assistant メッセージに tool_use が含まれるはず
     const assistantEnvelope = envelopes.find((env) => env.type === 'assistant');
     expect(assistantEnvelope).toBeTruthy();
     const toolUseBlock = assistantEnvelope?.message?.content?.find(
@@ -12084,6 +12603,7 @@ describe('runNonInteractive', () => {
     expect(toolUseBlock?.name).toBe('testTool');
 
     // Should have tool result as user message
+    // 日本語: ツール結果が user メッセージとして含まれるはず
     const toolResultUserMessages = envelopes.filter(
       (env) =>
         env.type === 'user' &&
@@ -12111,6 +12631,7 @@ describe('runNonInteractive', () => {
     expect(writes.join('')).not.toContain('execution_status');
   });
 
+  // 【補足】stream-json 形式では、ツールのエラーを tool_result ブロックに入れて出力することを確認する。
   it('should emit tool errors in tool_result blocks in stream-json format', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -12182,6 +12703,9 @@ describe('runNonInteractive', () => {
 
     // Tool errors are now captured in tool_result blocks with is_error=true,
     // not as separate system messages (see comment in nonInteractiveCli.ts line 307-309)
+    // 日本語: ツールエラーは現在、別の system メッセージではなく is_error=true の tool_result ブロックに入る
+    // （nonInteractiveCli.ts の 307〜309 行目のコメントを参照）
+    // 【注意: 実装との差異】【推測】参照先の行番号は古い可能性が高い（現在の nonInteractiveCli.ts は 5000 行超で、該当箇所は移動している）。
     const toolResultMessages = envelopes.filter(
       (env) =>
         env.type === 'user' &&
@@ -12208,6 +12732,7 @@ describe('runNonInteractive', () => {
     expect(writes.join('')).not.toContain('execution_status');
   });
 
+  // 【補足】includePartialMessages が true のとき、部分メッセージ（ストリーミング途中の差分）を出力することを確認する。
   it('should emit partial messages when includePartialMessages is true', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(true);
@@ -12249,22 +12774,26 @@ describe('runNonInteractive', () => {
       .map((line) => JSON.parse(line));
 
     // Should have stream events for partial messages
+    // 日本語: 部分メッセージ用の stream イベントがあるはず
     const streamEvents = envelopes.filter((env) => env.type === 'stream_event');
     expect(streamEvents.length).toBeGreaterThan(0);
 
     // Should have message_start event
+    // 日本語: message_start イベントがあるはず
     const messageStart = streamEvents.find(
       (ev) => ev.event?.type === 'message_start',
     );
     expect(messageStart).toBeTruthy();
 
     // Should have content_block_delta events for incremental text
+    // 日本語: テキストを少しずつ送る content_block_delta イベントがあるはず
     const textDeltas = streamEvents.filter(
       (ev) => ev.event?.type === 'content_block_delta',
     );
     expect(textDeltas.length).toBeGreaterThan(0);
   });
 
+  // 【補足】stream-json 形式で thinking（モデルの思考過程）ブロックを扱えることを確認する。
   it('should handle thinking blocks in stream-json format', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -12323,6 +12852,7 @@ describe('runNonInteractive', () => {
     expect(thinkingBlock?.thinking).toContain('Processing request');
   });
 
+  // 【補足】stream-json 形式で複数のツール呼び出しを扱えることを確認する。
   it('should handle multiple tool calls in stream-json format', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -12394,6 +12924,7 @@ describe('runNonInteractive', () => {
       .map((line) => JSON.parse(line));
 
     // Should have assistant message with both tool uses
+    // 日本語: 両方の tool_use を含む assistant メッセージがあるはず
     const assistantEnvelope = envelopes.find((env) => env.type === 'assistant');
     expect(assistantEnvelope).toBeTruthy();
     const toolUseBlocks = assistantEnvelope?.message?.content?.filter(
@@ -12419,6 +12950,7 @@ describe('runNonInteractive', () => {
     expect(toolNames).toContain('secondTool');
 
     // Should have two tool result user messages
+    // 日本語: ツール結果の user メッセージが 2 件あるはず
     const toolResultMessages = envelopes.filter(
       (env) =>
         env.type === 'user' &&
@@ -12434,6 +12966,7 @@ describe('runNonInteractive', () => {
     expect(toolResultMessages.length).toBe(2);
   });
 
+  // 【補足】stream-json 形式でも、重複したツール呼び出し ID は最初の 1 件だけ実行することを確認する。
   it('should execute only the first duplicate tool call id in stream-json format', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -12543,6 +13076,7 @@ describe('runNonInteractive', () => {
     expect(toolResultMessages).toHaveLength(2);
   });
 
+  // 【補足】呼び出し ID が空文字のツール呼び出しは、重複扱いせずすべて実行することを確認する。
   it('should execute every tool call with an empty call id in stream-json format', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -12627,6 +13161,7 @@ describe('runNonInteractive', () => {
     );
   });
 
+  // 【補足】stream-json 入力モードで、テキストブロックを含む userMessage を扱えることを確認する。
   it('should handle userMessage with text content blocks in stream-json input mode', async () => {
     (mockConfig.getOutputFormat as Mock).mockReturnValue('stream-json');
     (mockConfig.getIncludePartialMessages as Mock).mockReturnValue(false);
@@ -12654,6 +13189,7 @@ describe('runNonInteractive', () => {
     );
 
     // UserMessage with string content
+    // 日本語: content が文字列の UserMessage
     const userMessageString: CLIUserMessage = {
       type: 'user',
       uuid: 'test-uuid-1',
@@ -12688,6 +13224,7 @@ describe('runNonInteractive', () => {
     );
 
     // UserMessage with array of text blocks
+    // 日本語: content がテキストブロックの配列の UserMessage
     mockLlmClient.sendMessageStream.mockClear();
     const userMessageBlocks: CLIUserMessage = {
       type: 'user',
@@ -12735,10 +13272,19 @@ describe('runNonInteractive', () => {
     // nothing pins that runNonInteractive actually connects them. A refactor
     // dropping or rewriting this call would otherwise silently fire raw
     // `<<loop.md>>` sentinels at the model (or skip real durable jobs), uncaught.
+    //
+    // 日本語
+    // スケジューラを有効化する箇所の配線を固定するテスト。runNonInteractive はスケジューラに、永続（durable）の
+    // loop.md 番兵（headless 実行では展開できない）をスキップし、番兵以外の永続ジョブは発火させる判定関数を渡さなければならない。
+    // 両半分は単体では検証済み（detectLoopSentinel は上の skipHeadlessLoopSentinel 経由、フィルターは cronScheduler のテスト）だが、
+    // runNonInteractive が実際にそれらを接続していることは誰も固定していない。この呼び出しを消したり書き換えたりする
+    // リファクタリングがあると、生の `<<loop.md>>` 番兵がモデルに送られる（または本物の永続ジョブがスキップされる）のに、検出されない。
     setupMetricsMock();
     // Real scheduler with no projectRoot: enableDurable() short-circuits (no
     // filesystem/lock work) and, with no jobs, the headless cron hold-open
     // resolves immediately, so runNonInteractive returns without hanging.
+    // 日本語: projectRoot なしの本物のスケジューラ: enableDurable() はすぐ戻り（ファイルシステムやロックの処理なし）、
+    // ジョブもないので headless の cron 待機は即座に解決し、runNonInteractive はハングせずに戻る。
     const scheduler = new CronScheduler();
     const skipSpy = vi.spyOn(scheduler, 'setSkipDurableFire');
     mockConfig.isCronEnabled = vi.fn().mockReturnValue(true);
@@ -12768,10 +13314,13 @@ describe('runNonInteractive', () => {
     expect(predicate({ prompt: 'regular cron job' } as CronJob)).toBe(false);
   });
 
+  // 【補足】ゲート（実行可否を判定する関門）付きセッションジョブの最後の発火が静かに確定したら、実行が終了することを確認する。
   it('exits once the final fire of a gated session job settles quietly', async () => {
     // An expiring recurring job (like a one-shot) leaves the scheduler before
     // its gate runs; a quiet gate then reaches no consumer, so the hold-open
     // must be re-checked from the gate's settlement or the run pins forever.
+    // 日本語: 期限切れになる繰り返しジョブは（一回限りジョブと同様に）ゲートが動く前にスケジューラから外れる。
+    // 静かなゲートはどの消費者にも届かないので、ゲートの確定時点から待機状態を再確認しないと、実行が永遠に止まる。
     setupMetricsMock();
     let settleGate:
       | ((result: { kind: 'quiet'; durationMs: number }) => void)
@@ -12786,6 +13335,8 @@ describe('runNonInteractive', () => {
     job.gateApproved = true;
     // Park the job past the wall clock so the scheduler's own 1 s tick never
     // fires it; the test ticks it explicitly, past its expiry.
+    // 日本語: ジョブを現在時刻より先に置き、スケジューラ自身の 1 秒ごとのティックで発火しないようにする。
+    // テストが期限を過ぎた時点で明示的にティックさせる。
     job.lastFiredAt = Date.now() + 10 * 60_000;
     const startSpy = vi.spyOn(scheduler, 'start');
     mockConfig.isCronEnabled = vi.fn().mockReturnValue(true);
@@ -12816,6 +13367,7 @@ describe('runNonInteractive', () => {
     scheduler.tick(new Date(slot - (slot % 60_000) + 59_000));
     await vi.waitFor(() => expect(settleGate).toBeDefined());
     // Final fire: gone from the map, still counted while its gate runs.
+    // 日本語: 最後の発火: マップからは消えているが、ゲートが動いている間はまだカウントされる。
     expect(scheduler.list()).toHaveLength(0);
     expect(scheduler.sessionSize).toBe(1);
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -12827,10 +13379,13 @@ describe('runNonInteractive', () => {
     expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】永続ジョブの遅延分の追いつき実行（catch-up）は、そのゲートが配信するまで実行を開いたままにすることを確認する。
   it('holds open for a durable gated catch-up until its gate delivers', async () => {
     // Durable jobs never pin the headless run, but start() flushes an
     // overdue catch-up whose stamp lands before its gate decides: stopping
     // the scheduler there would abort the gate and lose the slot for good.
+    // 日本語: 永続ジョブは本来 headless 実行を引き止めないが、start() は期限切れの追いつき実行を flush し、
+    // その刻印はゲートが判定する前に記録される。そこでスケジューラを止めるとゲートが中断され、その枠が永久に失われる。
     setupMetricsMock();
     const tmpDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'headless-gated-catch-up-'),
@@ -12931,6 +13486,7 @@ describe('runNonInteractive', () => {
           tasks.map((t) => ({ ...t, enabled: false })),
         );
         // The reload the tasks-file watcher runs after its debounce.
+        // 日本語: タスクファイルの監視（watcher）がデバウンス後に行う再読み込み。
         await (
           scheduler as unknown as {
             loadFileTasks(handleMissed: boolean): Promise<void>;
@@ -12944,6 +13500,8 @@ describe('runNonInteractive', () => {
       // The hold-open waits on the running gate; cancelling it leaves nothing
       // to wait for, and its settlement delivers nothing, so the run must
       // re-check from there instead of pinning with an idle scheduler.
+      // 日本語: 待機は実行中のゲートを待っている。それをキャンセルすると待つものがなくなり、その確定も何も配信しないので、
+      // 実行はアイドルなスケジューラで止まり続けるのではなく、そこから再確認しなければならない。
       setupMetricsMock();
       const tmpDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'headless-gated-cancel-'),
@@ -12965,6 +13523,7 @@ describe('runNonInteractive', () => {
       ]);
       let gateSignal: AbortSignal | undefined;
       // Like the real runner: a cancelled command settles as failed.
+      // 日本語: 本物のランナーと同様、キャンセルされたコマンドは失敗として確定する。
       const scheduler = new CronScheduler(tmpDir, undefined, {
         runGate: (_gate, { signal }) =>
           new Promise((resolve) => {
@@ -13023,10 +13582,15 @@ describe('runNonInteractive', () => {
     },
   );
 
+  // 【補足】--json-schema（構造化出力）モードのテスト群。このモードではモデルに structured_output という合成ツールを
+  // 【補足】呼ばせ、その引数（スキーマ検証済み）を最終結果として返す。検証成功で即終了し、同じターンの他ツールは実行しない、
+  // 【補足】検証失敗ならモデルに再試行させる、などの「終端契約」を検証する。
   describe('--json-schema structured output', () => {
     // Helper: walk an emitted event and extract the first tool_use_id when
     // it represents a tool_result block. Returns undefined for any other
     // event shape.
+    // 日本語: ヘルパー: 出力されたイベントを調べ、tool_result ブロックであれば最初の tool_use_id を取り出す。
+    // それ以外の形のイベントでは undefined を返す。
     const extractToolResultId = (event: unknown): string | undefined => {
       if (typeof event !== 'object' || event === null) return undefined;
       const e = event as {
@@ -13043,6 +13607,7 @@ describe('runNonInteractive', () => {
         : undefined;
     };
 
+    // 【補足】structured_output が成功したら、同じターンの残りのツール呼び出しは実行しないことを確認する。
     it('stops executing remaining tool calls from the same turn once structured_output succeeds', async () => {
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
@@ -13054,6 +13619,8 @@ describe('runNonInteractive', () => {
       // Spy on the registry returned by getBackgroundTaskRegistry so we can
       // assert abortAll() is called as part of the deterministic shutdown
       // contract for structured-output mode.
+      // 日本語: getBackgroundTaskRegistry が返すレジストリを監視（spy）し、構造化出力モードの確定的な終了処理の一部として
+      // abortAll() が呼ばれることを確認できるようにする。
       const abortAllSpy = vi.fn();
       (mockConfig.getBackgroundTaskRegistry as Mock).mockReturnValue({
         setNotificationCallback: vi.fn(),
@@ -13076,6 +13643,8 @@ describe('runNonInteractive', () => {
       // Same turn: the model emits structured_output FIRST, then a second
       // (hypothetical side-effecting) tool. The break must prevent the
       // second tool from running.
+      // 日本語: 同じターンで、モデルは最初に structured_output、次に（副作用があると仮定した）2 つ目のツールを出す。
+      // ループの break で 2 つ目のツールの実行を防がなければならない。
       const structuredArgs = { summary: 'done' };
       const structuredCall: ServerLlmStreamEvent = {
         type: LlmEventType.ToolCallRequest,
@@ -13115,6 +13684,7 @@ describe('runNonInteractive', () => {
 
       // Only structured_output should have been executed. The trailing tool
       // should have been skipped because structured output ended the session.
+      // 日本語: 実行されたのは structured_output だけのはず。構造化出力でセッションが終わったので、後続のツールはスキップされているはず。
       expect(mockCoreExecuteToolCall).toHaveBeenCalledTimes(1);
       const firstCallArg = mockCoreExecuteToolCall.mock.calls[0][1] as {
         name: string;
@@ -13122,10 +13692,12 @@ describe('runNonInteractive', () => {
       expect(firstCallArg.name).toBe('structured_output');
 
       // And we should not have sent a second follow-up turn.
+      // 日本語: さらに、2 回目の後続ターンも送っていないはず。
       expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(1);
 
       // abortAll() must be called so any in-flight background agents are
       // torn down before we emit the terminal result.
+      // 日本語: 終端の result を出力する前に実行中のバックグラウンドエージェントを停止するため、abortAll() が呼ばれなければならない。
       expect(abortAllSpy).toHaveBeenCalledTimes(1);
       expect(endInteractionSpanSpy).toHaveBeenCalledWith('ok', {
         promptId: 'prompt-id-structured',
@@ -13151,6 +13723,11 @@ describe('runNonInteractive', () => {
       // the JSON-stringified payload (the headless JSON formatter encodes
       // the structured submission so SDK consumers always see a string here,
       // matching how text-mode `result` is also a string).
+      //
+      // 日本語
+      // 出力される result は、送信された引数を JSON 文字列化したものを `result` に持たなければならない
+      // （headless の JSON フォーマッターは構造化された送信内容をエンコードするので、SDK 利用者はここで常に文字列を受け取る。
+      // テキストモードの `result` も文字列であることと揃えている）。
       const result = events.find(
         (m: unknown) =>
           typeof m === 'object' &&
@@ -13163,17 +13740,21 @@ describe('runNonInteractive', () => {
       expect(JSON.parse(result.result)).toEqual(structuredArgs);
       // The raw object is also exposed under `structured_result` for SDK
       // consumers that don't want to re-parse the stringified payload.
+      // 日本語: 文字列化されたものを再パースしたくない SDK 利用者向けに、元のオブジェクトも `structured_result` で公開される。
       expect(result.structured_result).toEqual(structuredArgs);
 
       // The suppressed trailing tool_use must have a synthesised
       // tool_result so the event log pairs every tool_use with a
       // tool_result, even on the success path.
+      // 日本語: 抑止された後続の tool_use には合成した tool_result が必要。成功経路でも、イベントログで
+      // すべての tool_use が tool_result と対になるようにするため。
       const trailingToolResult = events.find(
         (m: unknown) => extractToolResultId(m) === 'tool-trailing',
       );
       expect(trailingToolResult).toBeDefined();
     });
 
+    // 【補足】同じターンで structured_output より前にある副作用ツールもスキップすることを確認する。
     it('skips side-effecting tool calls that precede structured_output in the same turn', async () => {
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
@@ -13206,6 +13787,11 @@ describe('runNonInteractive', () => {
       // side effect never runs — accepting the structured result while
       // having already executed write_file would violate the "structured
       // output is the terminal contract" guarantee.
+      //
+      // 日本語
+      // 同じターンで逆順: 副作用のあるツールが structured_output より「前」に来る。事前走査（pre-scan）で先頭の呼び出しを
+      // 落とし、副作用が実行されないようにしなければならない。write_file を実行済みのまま構造化結果を受け入れると、
+      // 「構造化出力が終端の契約である」という保証に反する。
       const structuredArgs = { summary: 'done' };
       const leadingCall: ServerLlmStreamEvent = {
         type: LlmEventType.ToolCallRequest,
@@ -13245,12 +13831,14 @@ describe('runNonInteractive', () => {
 
       // Only the structured_output call should have been executed; the
       // leading side-effect tool must have been suppressed by the pre-scan.
+      // 日本語: 実行されたのは structured_output だけのはず。先頭の副作用ツールは事前走査で抑止されているはず。
       expect(mockCoreExecuteToolCall).toHaveBeenCalledTimes(1);
       const onlyCallArg = mockCoreExecuteToolCall.mock.calls[0][1] as {
         name: string;
       };
       expect(onlyCallArg.name).toBe('structured_output');
       // No follow-up turn should have been issued.
+      // 日本語: 後続ターンは発行されていないはず。
       expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(1);
       expect(abortAllSpy).toHaveBeenCalledTimes(1);
 
@@ -13273,6 +13861,8 @@ describe('runNonInteractive', () => {
       // The suppressed leading tool_use must have a synthesised
       // tool_result event so the event log pairs every tool_use with a
       // tool_result on the success path.
+      // 日本語: 抑止された先頭の tool_use にも合成した tool_result イベントが必要。成功経路でもイベントログで
+      // すべての tool_use が tool_result と対になるようにするため。
       const leadingToolResult = events.find((m: unknown) => {
         if (extractToolResultId(m) !== 'tool-structured') {
           return false;
@@ -13291,6 +13881,11 @@ describe('runNonInteractive', () => {
       // nor any SDK consumer can act on it. Keeps the success-path event
       // stream clean and avoids contradictory guidance ("re-issue" + the
       // run already exited).
+      //
+      // 日本語
+      // 成功経路では、合成された "Skipped" メッセージに末尾の "Re-issue this call in a separate turn"（別ターンで再発行せよ）
+      // という助言を含めてはならない。セッションは即座に終わるので、モデルも SDK 利用者もそれに従えない。
+      // 成功経路のイベントストリームをきれいに保ち、矛盾する指示（「再発行せよ」+ 実行は既に終了）を避ける。
       const leadingContent = (
         leadingToolResult as {
           message?: { content?: Array<{ content?: string }> };
@@ -13300,12 +13895,18 @@ describe('runNonInteractive', () => {
       expect(leadingContent).not.toMatch(/Re-issue this call/);
     });
 
+    // 【補足】同じターン内に複数の structured_output がある場合、成功するまで順に試すことを確認する。
     it('tries multiple structured_output calls in the same turn until one succeeds', async () => {
       // Same-turn batch: [structured_output(bad), structured_output(good)].
       // The first fails validation; the second has valid args and should
       // be tried in-order, ending the session without an extra turn —
       // rather than the older behaviour of only attempting the first
       // structured_output and forcing a retry.
+      //
+      // 日本語
+      // 同一ターンのバッチ: [structured_output(不正), structured_output(正常)]。1 つ目は検証に失敗し、2 つ目は正しい引数なので
+      // 順番どおりに試され、追加のターンなしでセッションが終わるべき。以前は最初の structured_output だけを試して
+      // 再試行を強いていた。
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
         properties: { summary: { type: 'string' } },
@@ -13361,6 +13962,8 @@ describe('runNonInteractive', () => {
 
       // First structured_output returns a tool-execution error (bad args);
       // second one returns clean responseParts so the session can capture.
+      // 日本語: 1 つ目の structured_output はツール実行エラー（不正な引数）を返し、2 つ目は正常な responseParts を返すので
+      // セッションが結果を取り込める。
       mockCoreExecuteToolCall
         .mockResolvedValueOnce({
           error: new Error('args invalid'),
@@ -13388,6 +13991,7 @@ describe('runNonInteractive', () => {
 
       // Both structured_output calls must have been attempted in original
       // order; the loop stops at the first success so no third execution.
+      // 日本語: 両方の structured_output が元の順番で試されているはず。ループは最初の成功で止まるので 3 回目の実行はない。
       const executedNames = mockCoreExecuteToolCall.mock.calls.map(
         (call) => (call[1] as { name: string; callId: string }).name,
       );
@@ -13401,11 +14005,13 @@ describe('runNonInteractive', () => {
       ]);
 
       // No retry turn was needed.
+      // 日本語: 再試行のターンは不要だった。
       expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(1);
       expect(abortAllSpy).toHaveBeenCalledTimes(1);
 
       // Result must reflect the second (successful) structured_output's
       // submitted args, not a retry payload.
+      // 日本語: 結果は再試行の内容ではなく、2 つ目（成功した）structured_output の送信引数を反映しているはず。
       const events = writes
         .join('')
         .split('\n')
@@ -13423,6 +14029,7 @@ describe('runNonInteractive', () => {
       expect(result.structured_result).toEqual(goodArgs);
     });
 
+    // 【補足】structured_output の引数が検証に失敗した場合、セッションを続けてモデルに再試行させることを確認する。
     it('keeps the session running when structured_output args fail validation so the model can retry', async () => {
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
@@ -13436,6 +14043,10 @@ describe('runNonInteractive', () => {
       // tool returns a tool-execution error). The session must NOT terminate
       // — `!toolResponse.error` keeps `structuredSubmission` undefined and
       // we feed the validation failure back so the model can retry.
+      //
+      // 日本語
+      // 1 ターン目: モデルが不正な引数で structured_output を呼ぶ（ツールはツール実行エラーを返す）。セッションは終了してはならない。
+      // `!toolResponse.error` の条件で `structuredSubmission` は undefined のままとなり、検証失敗をモデルに返して再試行させる。
       const invalidStructured: ServerLlmStreamEvent = {
         type: LlmEventType.ToolCallRequest,
         value: {
@@ -13447,6 +14058,7 @@ describe('runNonInteractive', () => {
         },
       };
       // Second turn: model retries with valid args.
+      // 日本語: 2 ターン目: モデルが正しい引数で再試行する。
       const validStructured: ServerLlmStreamEvent = {
         type: LlmEventType.ToolCallRequest,
         value: {
@@ -13484,6 +14096,7 @@ describe('runNonInteractive', () => {
 
       // Both attempts must have been executed (no early termination on the
       // first call's error).
+      // 日本語: 両方の試行が実行されているはず（1 回目のエラーで早期終了していない）。
       expect(mockCoreExecuteToolCall).toHaveBeenCalledTimes(2);
       const firstName = (
         mockCoreExecuteToolCall.mock.calls[0][1] as { name: string }
@@ -13496,11 +14109,14 @@ describe('runNonInteractive', () => {
 
       // A second sendMessageStream call confirms the retry turn was issued
       // — the failed first attempt did not short-circuit the run.
+      // 日本語: 2 回目の sendMessageStream 呼び出しは、再試行ターンが発行されたことを示す（失敗した 1 回目で実行が打ち切られていない）。
       expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(2);
     });
 
     // Intended difference: the shared loop keys structured_output by its call
     // id like any other call, so a resubmission under a reused id is a replay.
+    // 日本語: 意図的な違い: 共有ループは structured_output も他の呼び出しと同じく呼び出し ID で識別するので、
+    // 再利用された ID での再送信はリプレイ（重複）として扱われる。
     it.each(bothLoops)(
       'handles a structured_output resubmitted under a reused call id ($loop)',
       async ({ shared }) => {
@@ -13563,6 +14179,7 @@ describe('runNonInteractive', () => {
         if (shared) {
           // Round 2 is answered as a duplicate; round 3 repeats it and ends
           // the run as a provider duplicate loop.
+          // 日本語: ラウンド 2 は重複として応答され、ラウンド 3 がそれを繰り返すと、プロバイダー重複ループとして実行が終わる。
           expect(exitCode).toBe(1);
           expect(mockCoreExecuteToolCall).toHaveBeenCalledTimes(1);
           expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(3);
@@ -13575,6 +14192,7 @@ describe('runNonInteractive', () => {
           );
         } else {
           // Today every resubmission runs again until a valid one lands.
+          // 日本語: 現状では、有効なものが来るまで再送信のたびに毎回実行し直す。
           expect(exitCode).toBe(0);
           expect(mockCoreExecuteToolCall).toHaveBeenCalledTimes(4);
           expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(4);
@@ -13582,6 +14200,7 @@ describe('runNonInteractive', () => {
       },
     );
 
+    // 【補足】モデルが structured_output を呼ばずにプレーンテキストを返したら、非ゼロ終了のエラーにすることを確認する。
     it('errors with non-zero exit when model emits plain text instead of structured_output', async () => {
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
@@ -13640,6 +14259,7 @@ describe('runNonInteractive', () => {
       });
     });
 
+    // 【補足】構造化出力のプレビューには、採用された試行だけを報告することを確認する。
     it('reports only the accepted attempt in the structured-output preview', async () => {
       (mockConfig.getJsonSchema as Mock).mockReturnValue({ type: 'object' });
       (mockConfig.getOutputFormat as Mock).mockReturnValue(OutputFormat.JSON);
@@ -13678,6 +14298,7 @@ describe('runNonInteractive', () => {
       expect(result.error.message).not.toContain('abandoned prose');
     });
 
+    // 【補足】structured_output が検証に失敗した場合でも、抑止した兄弟の呼び出しには tool_result を合成することを確認する。
     it('synthesises tool_result for suppressed sibling calls when structured_output fails validation', async () => {
       // Same-turn batch: [side_effect_tool, structured_output(bad)]. The
       // pre-scan suppresses the side_effect_tool; structured_output then
@@ -13685,6 +14306,12 @@ describe('runNonInteractive', () => {
       // blocks from the prior assistant message with tool_result blocks,
       // or providers like Anthropic reject the request. We synthesise a
       // "skipped" functionResponse for every suppressed call.
+      //
+      // 日本語
+      // 同一ターンのバッチ: [side_effect_tool, structured_output(不正)]。事前走査で side_effect_tool が抑止され、
+      // その後 structured_output が検証に失敗する。再試行ターンでも、直前の assistant メッセージの tool_use ブロック 2 つを
+      // tool_result ブロックと対にしなければならない。さもないと Anthropic などのプロバイダーがリクエストを拒否する。
+      // そのため抑止したすべての呼び出しに "skipped" の functionResponse を合成する。
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
         properties: { summary: { type: 'string' } },
@@ -13732,6 +14359,7 @@ describe('runNonInteractive', () => {
 
       // First call (the bad structured_output) returns an error response;
       // second call (the retry's good structured_output) succeeds.
+      // 日本語: 1 回目の呼び出し（不正な structured_output）はエラー応答を返し、2 回目（再試行の正常な structured_output）は成功する。
       mockCoreExecuteToolCall
         .mockResolvedValueOnce({
           error: new Error('args invalid'),
@@ -13758,6 +14386,7 @@ describe('runNonInteractive', () => {
       );
 
       // The side-effect tool must NEVER have been executed.
+      // 日本語: 副作用ツールは決して実行されてはならない。
       const executedNames = mockCoreExecuteToolCall.mock.calls.map(
         (call) => (call[1] as { name: string }).name,
       );
@@ -13766,6 +14395,8 @@ describe('runNonInteractive', () => {
       // The retry message sent to the model must contain BOTH a tool_result
       // for the suppressed side_effect_tool and one for the failed
       // structured_output, so every prior tool_use is paired.
+      // 日本語: モデルに送られる再試行メッセージには、抑止された side_effect_tool 用と、失敗した structured_output 用の
+      // 両方の tool_result が含まれ、以前のすべての tool_use が対になっていなければならない。
       expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(2);
       const retryParts = mockLlmClient.sendMessageStream.mock.calls[1][0] as
         | Array<{
@@ -13792,6 +14423,8 @@ describe('runNonInteractive', () => {
       // the "Re-issue this call" guidance: the model is about to receive
       // these parts and may legitimately want to retry the suppressed call
       // in the next turn (the structured contract didn't terminate yet).
+      // 日本語: 再試行経路では、抑止された呼び出しの合成本文に "Re-issue this call" の案内を残さなければならない。
+      // モデルはこれらのパートを受け取り、次のターンで抑止された呼び出しを再試行したい場合があるため（構造化の契約はまだ終わっていない）。
       const suppressedOutput = JSON.stringify(
         suppressed?.functionResponse?.response,
       );
@@ -13804,6 +14437,11 @@ describe('runNonInteractive', () => {
       // with the synthesised "Skipped" message would leave the model
       // blind. Assert the shape: the bad call's response carries the
       // validation error string, not the suppressed-output prose.
+      //
+      // 日本語
+      // 失敗した structured_output の tool_result には `executeToolCall` からの実際の検証エラーを入れ、モデルが再試行で
+      // 自己修正する手がかりを持てるようにしなければならない。合成の "Skipped" メッセージで上書きしてしまうリグレッションが
+      // あるとモデルは手探りになる。形をアサートする: 不正な呼び出しの応答は、抑止用の文章ではなく検証エラー文字列を持つ。
       const failedStructured = retryPartsTyped.find(
         (p) => p.functionResponse?.id === 'tool-structured-bad',
       );
@@ -13818,6 +14456,7 @@ describe('runNonInteractive', () => {
       ).not.toMatch(/Skipped:/);
     });
 
+    // 【補足】structured_output が検証に失敗した場合でも、プロバイダーの重複応答を保持することを確認する。
     it('keeps duplicate provider responses when structured_output fails validation', async () => {
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
@@ -13847,6 +14486,8 @@ describe('runNonInteractive', () => {
           // Same args as the first call: an exact replay of the handled
           // provider id. A different-args collision would be a fresh call
           // and no longer receives a duplicate response.
+          // 日本語: 1 回目と同じ引数: 処理済みのプロバイダー ID の完全なリプレイ。引数が異なる衝突なら新しい呼び出しになり、
+          // 重複応答は受け取らない。
           args: { path: '/tmp/first' },
           isClientInitiated: false,
           prompt_id: 'prompt-id-dup-structured',
@@ -13957,6 +14598,7 @@ describe('runNonInteractive', () => {
       ).toContain('args invalid');
     });
 
+    // 【補足】drain ターン（キューに積まれた通知への応答ターン）で出された structured_output も取り込むことを確認する。
     it('captures structured_output emitted from a drain-turn (queued notification)', async () => {
       // Main turn ends with plain text → control falls into the drain
       // block. A monitor notification then arrives and the model's reply
@@ -13968,6 +14610,13 @@ describe('runNonInteractive', () => {
       // tool, sent its response back to the model, and the run exited
       // with the "Model produced plain text..." failure even though a
       // valid structured payload had already been accepted.
+      //
+      // 日本語
+      // メインのターンがプレーンテキストで終わると、制御は drain ブロックに入る。そこにモニター通知が届き、それに対する
+      // モデルの応答が structured_output を呼ぶ。合成ツールはセッション全体に登録されているので、drain ターンでもメインループと
+      // 同じ終端処理（引数の取り込み、バックグラウンド作業の中断、構造化成功の封筒の出力）を行わなければならない。
+      // この修正前は、drain が structured_output を通常のツールとして扱って応答をモデルに返し、有効な構造化データを
+      // 既に受け入れていたにもかかわらず「Model produced plain text...」の失敗で実行が終わっていた。
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
         properties: { summary: { type: 'string' } },
@@ -13992,6 +14641,8 @@ describe('runNonInteractive', () => {
       // Inject a monitor notification synchronously when the registry
       // wires up — same trick the existing notification tests use to
       // enqueue a drain item before the first turn runs.
+      // 日本語: レジストリが接続された時点で同期的にモニター通知を注入する。既存の通知テストと同じ手法で、
+      // 最初のターンが動く前に drain 項目をキューに積む。
       const notificationXml =
         '<task-notification>\n' +
         '<task-id>mon_1</task-id>\n' +
@@ -14025,6 +14676,8 @@ describe('runNonInteractive', () => {
       // First turn: plain text, no tool calls — drains into the queue.
       // Drain turn: model invokes structured_output as the reply to the
       // notification.
+      // 日本語: 1 ターン目: プレーンテキストでツール呼び出しなし → キューの drain へ進む。
+      // drain ターン: モデルが通知への返信として structured_output を呼ぶ。
       mockLlmClient.sendMessageStream
         .mockReturnValueOnce(
           createStreamFromEvents([
@@ -14053,10 +14706,12 @@ describe('runNonInteractive', () => {
 
       // The drain turn captured structured_output → success exit, not the
       // "Model produced plain text..." failure path.
+      // 日本語: drain ターンが structured_output を取り込んだ → 「Model produced plain text...」の失敗経路ではなく成功で終了。
       expect(exitCode).toBe(0);
 
       // Two stream calls: main + drain reply. structured_output executed
       // exactly once (during drain).
+      // 日本語: ストリーム呼び出しは 2 回（メイン + drain の返信）。structured_output は（drain 中に）ちょうど 1 回実行された。
       expect(mockLlmClient.sendMessageStream).toHaveBeenCalledTimes(2);
       expect(mockCoreExecuteToolCall).toHaveBeenCalledTimes(1);
       const drainCallArg = mockCoreExecuteToolCall.mock.calls[0][1] as {
@@ -14066,6 +14721,7 @@ describe('runNonInteractive', () => {
 
       // The terminating result event must carry the drain-captured args
       // under structured_result, not be flagged as an error.
+      // 日本語: 終端の result イベントは、drain で取り込んだ引数を structured_result に持ち、エラー扱いされていてはならない。
       const events = writes
         .join('')
         .split('\n')
@@ -14082,6 +14738,7 @@ describe('runNonInteractive', () => {
       expect(result.structured_result).toEqual(drainStructuredArgs);
     });
 
+    // 【補足】構造化成功を出力する前に、実行中のバックグラウンドタスクを一定時間だけ待つ（holdback）ことを確認する。
     it('holds back for in-flight background tasks before emitting structured success', async () => {
       // The structured-success terminal block has a bounded holdback:
       // `while (Date.now() < holdbackDeadline && registry.hasUnfinalizedTasks())`
@@ -14093,6 +14750,14 @@ describe('runNonInteractive', () => {
       // (a) the structured success result still emits, (b) the
       // suppressed in-flight task's `task_notification` is flushed
       // BEFORE the result event in the SDK output stream.
+      //
+      // 日本語
+      // 構造化成功の終端ブロックには上限付きの待ち合わせ（holdback）がある:
+      // `while (Date.now() < holdbackDeadline && registry.hasUnfinalizedTasks())` で、ポーリングの間に 50 ms 眠る。
+      // 他の成功経路のテストはすべて `hasUnfinalizedTasks: () => false` に固定しているので、ループ本体に入らず、
+      // 上限・ポーリング・flush と finalize の順序が検証されていない。このテストは実行途中で `hasUnfinalizedTasks` を
+      // true → false に切り替えて本体を最低 1 回実行させ、(a) 構造化成功の結果がやはり出力されること、
+      // (b) 抑止された実行中タスクの `task_notification` が SDK 出力ストリームで result イベントより「前に」flush されることを確認する。
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
         properties: { summary: { type: 'string' } },
@@ -14106,6 +14771,8 @@ describe('runNonInteractive', () => {
       // Returns true once, then false. After abortAll() is called the
       // holdback's `while` body executes one iteration of `setTimeout(50)`
       // and re-checks; on the second call we report tasks finalized.
+      // 日本語: 1 回だけ true を返し、その後は false。abortAll() 呼び出し後、holdback の `while` 本体が `setTimeout(50)` を
+      // 1 回実行して再確認し、2 回目の呼び出しでタスクが確定したと報告する。
       let unfinalizedCalls = 0;
       const hasUnfinalizedTasksSpy = vi.fn(() => {
         unfinalizedCalls++;
@@ -14115,6 +14782,8 @@ describe('runNonInteractive', () => {
       // `task_notification` from "the agent's natural handler" during
       // the holdback. Without flushing localQueue before emitResult,
       // this notification would be silently dropped.
+      // 日本語: 通知コールバックを捕捉して、holdback 中に「エージェント本来のハンドラー」から `task_notification` を発火できるようにする。
+      // emitResult の前に localQueue を flush しなければ、この通知は黙って失われる。
       let notificationCallback:
         | ((
             displayText: string,
@@ -14140,6 +14809,8 @@ describe('runNonInteractive', () => {
           // task_notification synchronously when abortAll is invoked.
           // Fire the captured callback immediately so it lands in
           // localQueue before the holdback flush runs.
+          // 日本語: 本来のキャンセルハンドラーは、abortAll が呼ばれると同期的に終端の task_notification をキューに積む。
+          // 捕捉したコールバックをすぐ発火させ、holdback の flush が動く前に localQueue に入るようにする。
           notificationCallback?.(
             'Agent cancelled: bg-task-1',
             'Agent bg-task-1 was cancelled',
@@ -14192,17 +14863,22 @@ describe('runNonInteractive', () => {
       expect(exitCode).toBe(0);
       expect(abortAllSpy).toHaveBeenCalledTimes(1);
       // The holdback while-body must have executed at least one poll.
+      // 日本語: holdback の while 本体は少なくとも 1 回ポーリングしているはず。
       expect(unfinalizedCalls).toBeGreaterThanOrEqual(2);
       // …but it must NOT exceed the 500 ms cap by a meaningful margin.
       // 1000 ms is generous (test env CI noise) while still proving the
       // cap exists; without the cap, an infinitely-true
       // hasUnfinalizedTasks would never return.
+      // 日本語: …ただし 500 ms の上限を大きく超えてはならない。1000 ms は（CI 環境のぶれを考慮して）余裕を持たせた値だが、
+      // 上限が存在することは証明できる。上限がなければ、ずっと true を返す hasUnfinalizedTasks で永遠に戻らない。
       expectWithinLatencyBudget(elapsed, 1000);
 
       // Find the result event and the simulated cancellation
       // task_notification. The notification must appear BEFORE the
       // result event in the JSONL output, proving
       // flushQueuedNotificationsToSdk(localQueue) ran before emitResult.
+      // 日本語: result イベントと、模擬したキャンセルの task_notification を探す。JSONL 出力で通知が result イベントより前に
+      // 現れることが、emitResult の前に flushQueuedNotificationsToSdk(localQueue) が動いた証明になる。
       const lines = writes
         .join('')
         .split('\n')
@@ -14226,6 +14902,7 @@ describe('runNonInteractive', () => {
       expect(taskNotificationIdx).toBeLessThan(resultIdx);
     });
 
+    // 【補足】TEXT 出力モードでも structuredResult を stdout に出力することを確認する。
     it('emits structuredResult to stdout in OutputFormat.TEXT mode', async () => {
       // The other --json-schema tests pin OutputFormat.JSON /
       // OutputFormat.STREAM_JSON. TEXT is the default for headless runs
@@ -14233,6 +14910,11 @@ describe('runNonInteractive', () => {
       // pin: a regression that diverged the TEXT adapter's
       // structuredResult handling from the JSON / stream-json paths
       // would only surface to users running plain `qwen -p`.
+      //
+      // 日本語
+      // 他の --json-schema テストは OutputFormat.JSON / OutputFormat.STREAM_JSON に固定している。TEXT は headless 実行の
+      // デフォルト（--output-format なしの `qwen -p "..."`）なので専用の固定が必要。TEXT アダプターの structuredResult の扱いが
+      // JSON / stream-json 経路と食い違うリグレッションは、素の `qwen -p` を使うユーザーにしか表面化しないため。
       (mockConfig.getJsonSchema as Mock).mockReturnValue({
         type: 'object',
         properties: { summary: { type: 'string' } },
@@ -14290,6 +14972,11 @@ describe('runNonInteractive', () => {
       // set; JsonOutputAdapter writes `result` directly to stdout in
       // TEXT mode). The line should be exactly the stringified args plus
       // a trailing newline — no JSON envelope, no extra event log.
+      //
+      // 日本語
+      // TEXT モードは JSON 文字列化した構造化データを result として stdout に書く（BaseJsonOutputAdapter.buildResultMessage は
+      // このフィールドが設定されていると `result = JSON.stringify(structuredResult)` を強制し、JsonOutputAdapter は TEXT モードで
+      // `result` を直接 stdout に書く）。出力行は文字列化した引数と末尾の改行だけで、JSON の封筒や追加のイベントログはない。
       const stdout = writes.join('');
       expect(stdout).toBe(`${JSON.stringify(structuredArgs)}\n`);
     });
@@ -14299,11 +14986,20 @@ describe('runNonInteractive', () => {
   // Covers reviewer #4174 follow-up — "nonInteractiveCli.ts:375-408
   // headless --resume worktree restore is stubbed out". Verifies the
   // <system-reminder> injection + worktree_restored adapter event.
+  //
+  // 日本語
+  // PR #4174 Phase C: `--resume` での headless 復元。
+  // レビュアーの #4174 フォローアップ指摘「nonInteractiveCli.ts:375-408 の headless --resume worktree 復元がスタブのままだ」への対応。
+  // <system-reminder> の注入と worktree_restored アダプターイベントを検証する。
+  // 【補足】worktree は git worktree（同じリポジトリの別作業ディレクトリ）。前回セッションが worktree 内で作業していた場合、
+  // 【補足】再開時にその情報をサイドカーファイルから読み、モデルへ「今どの worktree にいるか」を伝える。
   describe('--resume with active worktree (Phase C)', () => {
     it('injects a <system-reminder> block into the user prompt when sidecar names a live worktree', async () => {
       // Write a real sidecar pointing at a real directory so the
       // restoreWorktreeContext helper (which fs.stat's the worktree
       // path) reports it as alive.
+      // 日本語: 本物のディレクトリを指す本物のサイドカーを書き込み、restoreWorktreeContext ヘルパー（worktree のパスを fs.stat する）が
+      // それを生存中と報告するようにする。
       const tmpDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'wt-headless-resume-'),
       );
@@ -14312,6 +15008,8 @@ describe('runNonInteractive', () => {
       // worktreePath MUST live under `<originalCwd>/.qwen/worktrees/`
       // (PR #4174 review #3256839787). The test fixture mirrors that
       // shape so the restore path isn't rejected as tampered.
+      // 日本語: restoreWorktreeContext は構造上の不変条件を課す: worktreePath は必ず `<originalCwd>/.qwen/worktrees/` 配下に
+      // なければならない（PR #4174 レビュー #3256839787）。テストのフィクスチャもその形に合わせ、復元経路が改ざんとして拒否されないようにする。
       const worktreeDir = path.join(
         realTmpDir,
         '.qwen',
@@ -14337,6 +15035,7 @@ describe('runNonInteractive', () => {
 
       // Wire mockConfig to indicate a resumed session + return a service
       // whose getWorktreeSessionPath points at our real sidecar.
+      // 日本語: mockConfig を、再開済みセッションであることを示し、getWorktreeSessionPath が本物のサイドカーを指すサービスを返すよう設定する。
       (mockConfig.getResumedSessionData as Mock).mockReturnValue({
         sessionId: 'resume-session',
         conversation: { messages: [] },
@@ -14369,6 +15068,7 @@ describe('runNonInteractive', () => {
 
         // The user message sent to the model should now begin with a
         // <system-reminder> block carrying the restore notice.
+        // 日本語: モデルに送られる user メッセージは、復元通知を含む <system-reminder> ブロックで始まっているはず。
         const [parts] = mockLlmClient.sendMessageStream.mock.calls[0] as [
           Array<{ text?: string }>,
         ];
@@ -14377,15 +15077,18 @@ describe('runNonInteractive', () => {
         expect(parts[0].text).toContain('Active worktree: "resume-test"');
         expect(parts[0].text).toContain(worktreeDir);
         // User's actual prompt is preserved as the next part.
+        // 日本語: ユーザーの実際のプロンプトは次のパートとして保持される。
         expect(parts[parts.length - 1].text).toBe('continue work');
       } finally {
         await fs.rm(realTmpDir, { recursive: true, force: true });
       }
     });
 
+    // 【補足】サイドカーがなければ何も注入しないことを確認する。
     it('does not inject anything when sidecar is absent', async () => {
       // No sidecar set up — getResumedSessionData also returns undefined
       // by default, so the entire restore block is short-circuited.
+      // 日本語: サイドカーを用意していない。getResumedSessionData もデフォルトで undefined を返すので、復元ブロック全体が省略される。
       (mockConfig.getResumedSessionData as Mock).mockReturnValue(undefined);
 
       setupMetricsMock();
@@ -14411,10 +15114,12 @@ describe('runNonInteractive', () => {
         Array<{ text?: string }>,
       ];
       // Exactly one part — the user prompt, no reminder prefix.
+      // 日本語: パートはちょうど 1 つ（ユーザープロンプトのみで、リマインダーの前置きはない）。
       expect(parts.length).toBe(1);
       expect(parts[0].text).toBe('plain prompt');
     });
 
+    // 【補足】worktree のディレクトリが消えている（古い --resume）場合、サイドカーを掃除することを確認する。
     it('cleans up the sidecar when the worktree dir is gone (stale --resume)', async () => {
       const tmpDir = await fs.mkdtemp(
         path.join(os.tmpdir(), 'wt-headless-stale-'),
@@ -14425,6 +15130,7 @@ describe('runNonInteractive', () => {
         slug: 'stale-test',
         // Points at a dir that does NOT exist on disk → restoreWorktreeContext
         // treats it as stale and clears the sidecar.
+        // 日本語: ディスク上に存在しないディレクトリを指す → restoreWorktreeContext はそれを古いものとみなしてサイドカーを消す。
         worktreePath: path.join(realTmpDir, 'never-created'),
         worktreeBranch: 'worktree-stale-test',
         originalCwd: realTmpDir,
@@ -14464,10 +15170,12 @@ describe('runNonInteractive', () => {
         );
 
         // Sidecar should be cleared.
+        // 日本語: サイドカーは消されているはず。
         await expect(fs.stat(sidecarPath)).rejects.toMatchObject({
           code: 'ENOENT',
         });
         // No <system-reminder> injected — the user prompt is the only part.
+        // 日本語: <system-reminder> は注入されない。ユーザープロンプトだけがパートになる。
         const [parts] = mockLlmClient.sendMessageStream.mock.calls[0] as [
           Array<{ text?: string }>,
         ];
@@ -14480,6 +15188,8 @@ describe('runNonInteractive', () => {
   });
 });
 
+// 【補足】formatGoalState(): Goal の状態（状態・目的・使用量・予算・停止理由）を人が読めるテキストに整形する関数。
+// 【補足】headless の `/goal` 出力などで使われる。ここでは表示内容と表示順、端末制御文字の除去を検証する。
 describe('formatGoalState', () => {
   const goalSnapshot = (
     overrides: Partial<NonNullable<GoalSnapshotV2['goal']>> = {},
@@ -14501,6 +15211,7 @@ describe('formatGoalState', () => {
     },
   });
 
+  // 【補足】停止した Goal では、予算を使用量と同じ順序で表示することを確認する。
   it('shows budgets on a stopped Goal in the usage order', () => {
     expect(
       formatGoalState(
@@ -14519,6 +15230,7 @@ describe('formatGoalState', () => {
     );
   });
 
+  // 【補足】予算がなければアクティブ時間を追加しないことを確認する。
   it('does not add active time without a budget', () => {
     expect(
       formatGoalState(
@@ -14528,6 +15240,7 @@ describe('formatGoalState', () => {
     ).toBe('Goal active: ship the release notes\nUsage: 1 turn');
   });
 
+  // 【補足】使用実績がまだない段階では予算を表示しないことを確認する。
   it('hides budgets before any usage', () => {
     expect(
       formatGoalState(
@@ -14537,9 +15250,12 @@ describe('formatGoalState', () => {
     ).toBe('Goal active: ship the release notes');
   });
 
+  // 【補足】ターン数と消費量を予算と並べて報告することを確認する。
   it('reports turns and spend against the budget', () => {
     // Spelled out rather than abbreviated: this output is read in a terminal
     // and piped into scripts, neither of which is helped by `1.2k`.
+    // 日本語: 省略形ではなく正確な数値で表記する。この出力は端末で読まれたりスクリプトにパイプされたりするが、
+    // どちらにとっても `1.2k` のような表記は役に立たない。
     expect(
       formatGoalState(
         goalSnapshot({
@@ -14554,6 +15270,7 @@ describe('formatGoalState', () => {
     );
   });
 
+  // 【補足】予算のない Goal では、消費量だけを報告することを確認する。
   it('reports spend alone when the Goal has no budget', () => {
     expect(
       formatGoalState(
@@ -14563,6 +15280,7 @@ describe('formatGoalState', () => {
     ).toBe('Goal active: ship the release notes\nUsage: 1 turn · 900 tokens');
   });
 
+  // 【補足】記録のない消費項目は表示しないことを確認する。
   it('omits the spend it has none of', () => {
     expect(
       formatGoalState(
@@ -14572,15 +15290,18 @@ describe('formatGoalState', () => {
     ).toBe('Goal active: ship the release notes\nUsage: 2 turns');
   });
 
+  // 【補足】まだ実行されていない Goal では、使用量について何も表示しないことを確認する。
   it('says nothing about usage for a Goal that has not run', () => {
     expect(formatGoalState(goalSnapshot(), 'status')).toBe(
       'Goal active: ship the release notes',
     );
   });
 
+  // 【補足】停止理由は使用量の行の下に表示することを確認する。
   it('keeps the stop reason below the usage line', () => {
     // The reason is why the Goal is where it is; the figures are context for
     // it, so they read first.
+    // 日本語: 理由は Goal が今の状態にある「なぜ」であり、数値はそのための前提情報なので、数値を先に読ませる。
     expect(
       formatGoalState(
         goalSnapshot({
@@ -14597,8 +15318,10 @@ describe('formatGoalState', () => {
     );
   });
 
+  // 【補足】停止理由に含まれる制御シーケンスを stdout に書き出さないことを確認する（端末エスケープ注入の防止）。
   it('writes no control sequence from a stop reason to stdout', () => {
     // A pause reason can embed a raw provider error.
+    // 日本語: 一時停止理由にはプロバイダーの生のエラーが埋め込まれている場合がある。
     const output = formatGoalState(
       goalSnapshot({
         status: 'paused',
@@ -14613,6 +15336,7 @@ describe('formatGoalState', () => {
     expect(output).not.toContain('\u0007');
   });
 
+  // 【補足】クリアされた Goal には報告すべき使用量がないことを確認する。
   it('has no usage to report for a cleared Goal', () => {
     expect(
       formatGoalState({ v: 2, activity: 'idle', goal: null }, 'clear'),

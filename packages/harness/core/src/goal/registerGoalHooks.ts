@@ -20,6 +20,16 @@ import type { Config } from '../config/config.js';
  *
  * Kept as a standalone module so hook-related tests can mock it to stay
  * environment-independent.
+ *
+ * 日本語
+ * Goal ループ用のファーストパーティ（組み込み）ランタイム Hook。Hook レジストリに常にマウントされる。
+ * ディスク上に Goal が無ければ Stop Hook 自体が何もしないため、無条件にマウントしてよい（動的に付け外しする API は無い）。
+ *
+ * Hook 関連のテストがこのモジュールをモックして環境非依存にできるよう、独立したモジュールにしている。
+ *
+ * 【補足】呼び出し元: packages/harness/core/src/hooks/hookRegistry.ts。
+ * エージェントのターンが終わろうとする（Stop イベント）たびに GoalManager.goalLoopStopHook() が呼ばれ、
+ * Goal が未達なら「継続せよ」というプロンプトを返して次のターンを自動で開始させる。
  */
 export function getGoalHooksConfiguration(config: Config): Partial<
   Record<HookEventName, HookDefinition[]>

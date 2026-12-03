@@ -13,6 +13,19 @@ import type { PresetModel, ProviderPreset } from './types.js';
  * Reasoning metadata only carries effort levels we can represent as model
  * preferences. Toggle-only thinking (no effort levels) stays server-side
  * default for now; those models still think without a client knob.
+ *
+ * 日本語
+ * プロバイダー接続ウィザードが提示するプロバイダーのプリセット。
+ *
+ * 推論（reasoning）のメタデータには、モデル別設定（preferences）として表現できる推論強度だけを載せる。
+ * オン／オフ切り替えだけの思考（強度の段階が無いもの）は当面サーバー既定のままにする。そうしたモデルも
+ * クライアント側に設定つまみが無いだけで、思考自体は行う。
+ *
+ * 【補足】このファイルの役割: 各社（QwenCloud、Alibaba Model Studio、DeepSeek、Grok、MiniMax 等）の
+ * 接続先 URL・API キー形式・推奨モデル一覧をデータとして定義する。前半の *_MODELS がモデル一覧、
+ * 後半の *Preset がプロバイダー定義、末尾でグループ別配列と全体配列 PROVIDER_PRESETS を作る。
+ * 利用側: install.ts（settings エントリ生成）、packages/harness/cli/src/ui/auth/AuthDialog.tsx（ウィザード UI）。
+ * 新しいプロバイダーを追加するときは、ここにプリセットを足して該当グループの配列に入れる。
  */
 
 const QWENCLOUD_MODELS: readonly PresetModel[] = [
@@ -282,6 +295,9 @@ const REQUESTY_MODELS: readonly PresetModel[] = [
   { id: 'openai/gpt-4o', contextWindow: 128_000 },
 ];
 
+// 【補足】各プリセットの validateApiKey はキーの接頭辞で「別プランのキーを誤入力していないか」を検査し、
+// 問題があればウィザードに表示するエラー文、問題なければ null を返す。modelNamePrefix が関数のものは、
+// 選ばれたエンドポイント（地域）によって表示名を変える。
 export const qwencloudStandardPreset: ProviderPreset = {
   id: 'qwencloud-standard',
   label: 'Standard API Key',
@@ -695,6 +711,8 @@ export const requestyPreset: ProviderPreset = {
   endpointStepTitle: 'Endpoint',
 };
 
+// 【補足】自由入力のカスタムプロバイダー。endpoints / models が空で、URL とモデル ID はユーザーが入力する。
+// ID は install.ts の providerIdForPreset() がプロトコル + URL のハッシュから作る。
 export const customProviderPreset: ProviderPreset = {
   id: 'custom',
   label: 'Custom Provider',
@@ -734,6 +752,7 @@ export const THIRD_PARTY_PRESETS: readonly ProviderPreset[] = [
   requestyPreset,
 ];
 
+// 【補足】全プリセット。`...` はスプレッド構文で、各グループ配列の要素をこの順に展開して 1 つの配列にする。
 export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   ...QWENCLOUD_PRESETS,
   ...ALIBABA_PRESETS,
@@ -741,6 +760,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   customProviderPreset,
 ];
 
+// 【補足】settings に保存されたプリセット ID などから定義を引き直すための検索。
 export function findPresetById(id: string): ProviderPreset | undefined {
   return PROVIDER_PRESETS.find((preset) => preset.id === id);
 }

@@ -12,7 +12,7 @@
 //    サブディレクトリによる名前空間（git/commit.toml → /git:commit）
 // 2. 不正ファイルの無視（TOML 構文エラー、prompt 欠落）とファイル名の正規化（':' → '_'）
 // 3. プロンプト処理パイプライン（prompt-processors）の組み立て: {{args}} 置換・!{...} シェル実行・@{...} ファイル埋め込み
-//    がどのプロセッサで、どの順序で適用されるか
+//    がどのプロセッサで、どの順序で適用されるか（組み立て自体は command-factory.ts が行う）
 // 4. シェル実行に確認が必要な場合の confirm_shell_commands 応答、フォルダ信頼（trust）による読み込み可否
 // ファイルシステムは mock-fs で仮想化し、ShellProcessor / AtFileProcessor はモックに置き換えている。
 import * as path from 'node:path';
@@ -346,6 +346,8 @@ describe('FileCommandLoader', () => {
     }
   });
 
+  // 【補足】bare モード（getBareMode() が true の最小構成起動）では、自動探索したユーザー/プロジェクトの
+  // コマンドを一切読み込まないことを検証する。
   it('skips auto-discovered commands in bare mode', async () => {
     const userCommandsDir = Storage.getUserCommandsDir();
     const projectCommandsDir = new Storage(
@@ -373,6 +375,8 @@ describe('FileCommandLoader', () => {
     expect(commands).toEqual([]);
   });
 
+  // 【補足】以下のテスト群: 個々のファイルの不備に強いことを検証する。壊れたファイル（TOML 構文エラー・
+  // prompt 欠落）は無視して他を読み込み、UTF-8 BOM 付きファイルも読め、ディレクトリが無くてもエラーにしない。
   it('ignores files with TOML syntax errors', async () => {
     const userCommandsDir = Storage.getUserCommandsDir();
     mock({
@@ -420,6 +424,7 @@ describe('FileCommandLoader', () => {
     expect(commands[0].name).toBe('good');
   });
 
+  // 【補足】拡張子 .toml だけを取り除き、名前中の '.'（test.v1）はそのまま残すことを検証する。
   it('handles filename edge cases correctly', async () => {
     const userCommandsDir = Storage.getUserCommandsDir();
     mock({
@@ -436,12 +441,13 @@ describe('FileCommandLoader', () => {
   });
 
   it('handles file system errors gracefully', async () => {
-    mock({}); // Mock an empty file system
+    mock({}); // Mock an empty file system （空のファイルシステムをモックする）
     const loader = new FileCommandLoader(null);
     const commands = await loader.loadCommands(signal);
     expect(commands).toHaveLength(0);
   });
 
+  // 【補足】以下 2 テスト: description 未指定なら「Custom command from <ファイル名>」、指定があればその値を使う。
   it('uses a default description if not provided', async () => {
     const userCommandsDir = Storage.getUserCommandsDir();
     mock({
@@ -472,6 +478,8 @@ describe('FileCommandLoader', () => {
     expect(command.description).toBe('My test command');
   });
 
+  // 【補足】':' は名前空間の区切り文字なので、ファイル名中の ':' は '_' に置換されることを検証する。
+  // これが無いと 'legacy:command.toml' がディレクトリ legacy 配下の command と区別できなくなる。
   it('should sanitize colons in filenames to prevent namespace conflicts', async () => {
     const userCommandsDir = Storage.getUserCommandsDir();
     mock({
@@ -488,9 +496,15 @@ describe('FileCommandLoader', () => {
     expect(command).toBeDefined();
 
     // Verify that the ':' in the filename was replaced with an '_'
+    // ファイル名の ':' が '_' に置き換えられたことを確認する
     expect(command.name).toBe('legacy_command');
   });
 
+  // 【補足】プロンプト本文の内容に応じて、どのプロセッサ（prompt-processors 配下）を生成するかを検証するグループ。
+  // - {{args}} も !{...} も無い → DefaultArgumentProcessor（引数があれば末尾に生の呼び出しを付ける）だけ
+  // - {{args}} あり → ShellProcessor が {{args}} 置換も担当する（DefaultArgumentProcessor は使わない）
+  // - !{...} あり → ShellProcessor（シェル実行）を使う
+  // - @{...} あり → AtFileProcessor（ファイル内容埋め込み）を使う
   describe('Processor Instantiation Logic', () => {
     it('instantiates only DefaultArgumentProcessor if no {{args}} or !{} are present', async () => {
       const userCommandsDir = Storage.getUserCommandsDir();
@@ -581,7 +595,7 @@ describe('FileCommandLoader', () => {
 
       expect(ShellProcessor).toHaveBeenCalledTimes(1);
       expect(AtFileProcessor).toHaveBeenCalledTimes(1);
-      expect(DefaultArgumentProcessor).toHaveBeenCalledTimes(1); // because no {{args}}
+      expect(DefaultArgumentProcessor).toHaveBeenCalledTimes(1); // because no {{args}} （{{args}} が無いため）
     });
 
     it('instantiates only ShellProcessor and AtFileProcessor if {{args}} and @{} are present', async () => {
@@ -601,6 +615,8 @@ describe('FileCommandLoader', () => {
     });
   });
 
+  // 【補足】拡張機能のコマンド読み込みを検証するグループ。読み込み順は ユーザー → プロジェクト → 拡張。
+  // 有効（isActive）な拡張だけを対象にし、拡張のコマンドには extensionName と説明文の [拡張名] が付く。
   describe('Extension Command Loading', () => {
     it('loads commands from active extensions', async () => {
       const userCommandsDir = Storage.getUserCommandsDir();
@@ -655,6 +671,9 @@ describe('FileCommandLoader', () => {
       expect(extCommand?.description).toMatch(/^\[test-ext\]/);
     });
 
+    // 【補足】format: 'agent-plugins-v1'（手動で見つかった Agent Plugin 形式）の拡張に同梱されたコマンドは
+    // 読み込まないことを検証する。テスト内のプロンプト文 'Unconsented command' が示すとおり、ユーザーが
+    // インストールに同意していないコマンドを勝手に有効にしないためのセキュリティ上の制約。
     it('ignores commands bundled in manually discovered Agent Plugins', async () => {
       const extensionDir = path.join(
         process.cwd(),
@@ -689,6 +708,9 @@ describe('FileCommandLoader', () => {
       expect(commands).toEqual([]);
     });
 
+    // 【補足】ユーザー・プロジェクト・拡張のすべてに deploy がある場合、ローダーは重複を解決せず 3 件とも返し、
+    // 拡張のものにだけ extensionName を付けることを検証する。衝突の解決（拡張側を test-ext.deploy に改名）は
+    // CommandService の責務で、そのための目印が extensionName である。
     it('extension commands have extensionName metadata for conflict resolution', async () => {
       const userCommandsDir = Storage.getUserCommandsDir();
       const projectCommandsDir = new Storage(
@@ -734,6 +756,7 @@ describe('FileCommandLoader', () => {
       const commands = await loader.loadCommands(signal);
 
       // Return all commands, even duplicates
+      // 重複していてもすべてのコマンドを返す
       expect(commands).toHaveLength(3);
 
       expect(commands[0].name).toBe('deploy');
@@ -789,6 +812,7 @@ describe('FileCommandLoader', () => {
       }
     });
 
+    // 【補足】isActive: false（無効化された）拡張のコマンドは読み込まないことを検証する。
     it('only loads commands from active extensions', async () => {
       const extensionDir1 = path.join(
         process.cwd(),
@@ -861,6 +885,7 @@ describe('FileCommandLoader', () => {
             version: '1.0.0',
           }),
           // No commands directory
+          // commands ディレクトリなし
         },
       });
 
@@ -882,6 +907,8 @@ describe('FileCommandLoader', () => {
       expect(commands).toHaveLength(0);
     });
 
+    // 【補足】拡張マニフェスト qwen-extension.json が BOM 付きでも JSON.parse に失敗せず、
+    // そこに書かれた commands: 'prompts' を読み取れることを検証する。
     it('reads the commands path from a manifest saved with a UTF-8 BOM', async () => {
       const extensionDir = path.join(process.cwd(), '.qwen/extensions/bom');
 
@@ -916,6 +943,7 @@ describe('FileCommandLoader', () => {
       expect(commands[0].extensionName).toBe('bom');
     });
 
+    // 【補足】拡張内でもサブディレクトリが名前空間になること（b/c.toml → b:c、b/d/e.toml → b:d:e）を検証する。
     it('handles nested command structure in extensions', async () => {
       const extensionDir = path.join(process.cwd(), '.qwen/extensions/a');
 
@@ -977,6 +1005,8 @@ describe('FileCommandLoader', () => {
     });
   });
 
+  // 【補足】{{args}} を含むプロンプトでは、ユーザー引数が {{args}} の位置に埋め込まれることを検証する
+  // （置換は ShellProcessor が担当。ここでは beforeEach の簡易モックが置換している）。
   describe('Argument Handling Integration (via ShellProcessor)', () => {
     it('correctly processes a command with {{args}}', async () => {
       const userCommandsDir = Storage.getUserCommandsDir();
@@ -1011,6 +1041,9 @@ describe('FileCommandLoader', () => {
     });
   });
 
+  // 【補足】{{args}} を含まないプロンプトに引数付きで呼んだ場合、DefaultArgumentProcessor（本物）が
+  // プロンプト本文の後ろに空行を挟んで生の呼び出し文字列（/model_led 1.2.0 ...）を付け足すことを検証する。
+  // 引数をどう解釈するかはモデルに任せる（model-led）という設計。
   describe('Default Argument Processor Integration', () => {
     it('correctly processes a command without {{args}}', async () => {
       const userCommandsDir = Storage.getUserCommandsDir();
@@ -1045,6 +1078,13 @@ describe('FileCommandLoader', () => {
     });
   });
 
+  // 【補足】ShellProcessor との連携を検証するグループ。
+  // - {{args}} または !{（SHELL_INJECTION_TRIGGER）があれば ShellProcessor をコマンド名付きで生成する
+  // - シェル処理成功 → submit_prompt
+  // - ConfirmationRequiredError（未許可のシェルコマンドがある）→ confirm_shell_commands を返し、UI が
+  //   ユーザーに実行確認ダイアログを出す。承認後に originalInvocation を使って同じコマンドを再実行する
+  // - それ以外のエラーは握りつぶさず再スロー
+  // - プロセッサの適用順は AtFile → Shell → Default
   describe('Shell Processor Integration', () => {
     it('instantiates ShellProcessor if {{args}} is present (even without shell trigger)', async () => {
       const userCommandsDir = Storage.getUserCommandsDir();
@@ -1124,6 +1164,7 @@ describe('FileCommandLoader', () => {
       });
 
       // Mock the processor to throw the specific error
+      // プロセッサが特定のエラー（ConfirmationRequiredError）を投げるようにモックする
       const error = new ConfirmationRequiredError('Confirmation needed', [
         'rm -rf /',
       ]);
@@ -1173,11 +1214,19 @@ describe('FileCommandLoader', () => {
         ),
       ).rejects.toThrow('Something else went wrong');
     });
+    // 【補足】3 つのプロセッサがすべて有効になるプロンプトで、適用順が AtFile → Shell → Default であることを検証する。
+    // 手順:
+    // 1. 各モックは受け取ったテキストに '-at-file-processed' などの印を付けて返す
+    // 2. mock.invocationCallOrder（vitest が全モック横断で付ける呼び出し通番）で呼ばれた順を比較する
+    // 3. 各プロセッサが前段の印付きテキストを受け取ったこと、最終結果に印が順に連なっていることを確認する
+    // 【補足】先に @{} を展開するのは、シェルコマンドの出力が悪意ある @{パス} を動的に生成して任意のファイルを
+    // 読ませるのを防ぐため（command-factory.ts のプロセッサ組み立て部分のコメント参照）。
     it('assembles the processor pipeline in the correct order (AtFile -> Shell -> Default)', async () => {
       const userCommandsDir = Storage.getUserCommandsDir();
       mock({
         [userCommandsDir]: {
           // This prompt uses !{}, @{}, but NOT {{args}}, so all processors should be active.
+          // このプロンプトは !{} と @{} を使い、{{args}} は使わないので、全プロセッサが有効になるはず。
           'pipeline.toml': `
               prompt = "Shell says: !{echo foo}. File says: @{./bar.txt}"
             `,
@@ -1237,16 +1286,20 @@ describe('FileCommandLoader', () => {
 
       // Verify the flow of the prompt through the processors
       // 1. AtFile processor runs first
+      // プロンプトがプロセッサを順に流れることを確認する
+      // 1. 最初に AtFile プロセッサが動く
       expect(mockAtFileProcess).toHaveBeenCalledWith(
         [{ text: expect.stringContaining('@{./bar.txt}') }],
         expect.any(Object),
       );
       // 2. Shell processor runs second
+      // 2. 2 番目に Shell プロセッサが動く
       expect(mockShellProcess).toHaveBeenCalledWith(
         [{ text: expect.stringContaining('-at-file-processed') }],
         expect.any(Object),
       );
       // 3. Default processor runs third
+      // 3. 3 番目に Default プロセッサが動く
       expect(defaultProcessMock).toHaveBeenCalledWith(
         [{ text: expect.stringContaining('-shell-processed') }],
         expect.any(Object),
@@ -1274,6 +1327,8 @@ describe('FileCommandLoader', () => {
     });
   });
 
+  // 【補足】@{./test.txt} がファイル内容に置き換わったプロンプトが送られることを検証する
+  // （AtFileProcessor は簡易モック、DefaultArgumentProcessor は素通しにしている）。
   describe('@-file Processor Integration', () => {
     it('correctly processes a command with @{file}', async () => {
       const userCommandsDir = Storage.getUserCommandsDir();
@@ -1288,6 +1343,7 @@ describe('FileCommandLoader', () => {
       mockAtFileProcess.mockImplementation(
         async (prompt: PromptPipelineContent) => {
           // A simplified mock of AtFileProcessor's behavior
+          // AtFileProcessor の動作を簡略化したモック
           const textContent = (prompt[0] as { text: string }).text;
           if (textContent.includes('@{./test.txt}')) {
             return [
@@ -1301,6 +1357,7 @@ describe('FileCommandLoader', () => {
       );
 
       // Prevent default processor from interfering
+      // Default プロセッサが結果に影響しないようにする（入力をそのまま返す）
       vi.mocked(DefaultArgumentProcessor).mockImplementation(
         () =>
           ({
@@ -1332,6 +1389,9 @@ describe('FileCommandLoader', () => {
     });
   });
 
+  // 【補足】フォルダ信頼（folder trust）機能が有効（getFolderTrustFeature: true）な場合のグループ。
+  // 現在のフォルダが信頼済み（getFolderTrust: true）なら通常どおり読み込み、未信頼なら 1 件も読み込まない。
+  // 未信頼のリポジトリに置かれたコマンドファイル（!{...} でシェル実行できる）を勝手に有効化しないための防御。
   describe('with folder trust enabled', () => {
     it('loads multiple commands', async () => {
       const mockConfig = {
@@ -1376,6 +1436,9 @@ describe('FileCommandLoader', () => {
     });
   });
 
+  // 【補足】読み込み開始直後に中断（AbortController.abort()）した場合、AbortError を例外として外へ出さず、
+  // エラーログも出さずに空配列を返すことを検証する。CLI 終了やコマンド再読み込み時の正常な中断を
+  // エラー扱いしないため。
   describe('AbortError handling', () => {
     it('should silently ignore AbortError when operation is cancelled', async () => {
       const userCommandsDir = Storage.getUserCommandsDir();
@@ -1391,10 +1454,12 @@ describe('FileCommandLoader', () => {
       const signal = controller.signal;
 
       // Start loading and immediately abort
+      // 読み込みを開始し、すぐに中断する（await せずに Promise を受け取ってから abort）
       const loadPromise = loader.loadCommands(signal);
       controller.abort();
 
       // Should not throw or print errors
+      // 例外を投げず、エラーも出力しないはず
       const commands = await loadPromise;
       expect(commands).toHaveLength(0);
     });

@@ -2,6 +2,20 @@
 //!
 //! Linux でのみコンパイルする、Linux 用ツールの実装。
 
+// 【補足】このファイルの役割: cua-driver（Computer Use Agent 用のデスクトップ操作ドライバー）が
+// AI エージェントに公開する「ツール」（click / type_text / press_key / scroll / drag /
+// get_window_state / launch_app / zoom / set_config など）の Linux 実装をまとめたもの。
+// 各ツールは `Tool` トレイト（Java のインターフェースに相当）を実装した struct で、
+// `def()` がツール名・説明・JSON Schema（LLM に見せる引数定義）を返し、`invoke()` が実処理を行う。
+// 実処理は同じクレートの x11（ウィンドウ一覧・座標変換）、atspi（アクセシビリティツリー
+// AT-SPI 経由の要素操作）、input（XTest / XSendEvent / MPX uinput による入力合成）、
+// capture（スクリーンショット）、tty（端末の pty への直接書き込み）に委譲する。
+// 呼び出し経路: crates/cua-driver-sdk/src/runtime.rs → platform_linux::register_tools_with_cursor_and_provider()
+// （lib.rs）→ tools/mod.rs の build_registry_with_provider() → 本ファイル末尾の
+// build_registry_with_provider() がすべてのツールを ToolRegistry に登録する。
+// 共通テーマ: 「ユーザーのフォーカスを奪わない背景（background）入力」を基本にし、届かない
+// ツールキット（GTK/Qt/Chromium 等）では明示的な foreground 指定や AT-SPI へ経路を切り替える。
+
 use async_trait::async_trait;
 use cua_driver_contract::{
     ClickButton, ClickInput, DragInput, GetCursorPositionInput, GetDesktopStateInput,
@@ -22,6 +36,9 @@ use std::sync::{Arc, RwLock};
 use crate::atspi::ElementCache;
 use cursor_overlay::CursorRegistry;
 
+// 【補足】指定 pid が所有する X11 ウィンドウだけを抜き出し、「どのウィンドウを操作対象にするか」
+// の候補（WindowTargetCandidate）に変換する。pid だけ指定されてウィンドウ ID が省略された
+// 呼び出しで、対象ウィンドウを一意に決められるかの判定（PidOnlyWindowTargetGuard）に使われる。
 fn window_target_candidates_for_pid(
     windows: impl IntoIterator<Item = crate::x11::WindowInfo>,
     pid: u32,
@@ -45,6 +62,9 @@ fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
     window_target_candidates_for_pid(crate::x11::list_windows(Some(pid)), pid)
 }
 
+// 【補足】ツールを PidOnlyWindowTargetGuard でラップする（デコレーターパターン）。pid のみ指定で
+// 候補ウィンドウが複数ある等の曖昧なケースを、本体ツールを呼ぶ前に拒否するためのもの。
+// `Box<dyn Tool>` は Java の「インターフェース型の参照」に近い、トレイトオブジェクト（動的ディスパッチ）。
 fn pid_window_guarded<T: Tool + 'static>(
     tool: T,
     candidates: &WindowTargetCandidates,
@@ -55,6 +75,16 @@ fn pid_window_guarded<T: Tool + 'static>(
     ))
 }
 
+// 【補足】X11Tool は全デスクトップ系ツールに共通の前処理・後処理を挟むラッパー（デコレーター）。
+// invoke() の流れ:
+//   1. X11 ディスプレイに接続できなければ `desktop_unavailable` で即エラー（require_x11）。
+//   2. 入力系ツール（click / type_text / press_key 等）かどうかを名前で判定する。
+//   3. scope=desktop の入力なら「意図的に前面操作する」ことを input 層に通知する。
+//   4. 背景（background）配信の入力なら BackgroundFocusGuard を開始し、操作中にユーザーの
+//      フォーカスが対象アプリへ奪われないよう監視・復元する。開始できなければ実行せず拒否する。
+//   5. 本体ツールを実行し、結果の structured_content で "sent" が false でなければ送信済み
+//      として guard.finish() に渡す。
+// 権限管理系の委譲メソッド（protected_resource_*）はそのまま内側のツールに転送する。
 struct X11Tool(Box<dyn Tool>);
 
 #[async_trait]
@@ -148,6 +178,8 @@ impl Tool for X11Tool {
     }
 }
 
+// 【補足】設定・権限・ヘルスチェック系ツールは X11 が無くても動くべきなので素のまま登録し、
+// それ以外は X11Tool でラップして登録する。build_registry_with_provider() から呼ばれる。
 fn register_native_tool(registry: &mut ToolRegistry, tool: Box<dyn Tool>) {
     if matches!(
         tool.def().name.as_str(),
@@ -162,6 +194,9 @@ fn register_native_tool(registry: &mut ToolRegistry, tool: Box<dyn Tool>) {
 // ── DriverConfig + ResizeRegistry + ZoomRegistry ─────────────────────────────
 // ドライバーの設定、リサイズ比とズーム情報のレジストリ。
 
+// 【補足】DriverConfig: get_window_state 等のキャプチャ方式（capture_mode: "ax" = アクセシビリティ
+// ツリー中心 / "vision" = スクリーンショット中心 など）と、LLM に渡す画像の最大辺（px）を保持する。
+// get_config / set_config ツールで読み書きされる。
 #[derive(Clone)]
 pub struct DriverConfig {
     pub capture_mode: String,
@@ -204,6 +239,9 @@ pub fn load_driver_config() -> DriverConfig {
     cfg
 }
 
+// 【補足】ResizeRegistry: スクリーンショットを max_image_dimension に合わせて縮小した際の倍率を
+// (pid, ウィンドウ ID) ごとに覚えておく。LLM は縮小後の画像上の座標でクリック位置を指定してくるため、
+// click 等でこの倍率を使って実ウィンドウ座標に戻す。Mutex は複数の非同期タスクから同時に触られるため。
 pub struct ResizeRegistry {
     ratios: std::sync::Mutex<std::collections::HashMap<(u32, u64), f64>>,
 }
@@ -269,6 +307,16 @@ impl ZoomRegistry {
     }
 }
 
+// 【補足】ToolState: 全ツールで共有する状態。Arc（スレッド安全な参照カウント付き共有ポインタ）で
+// 各ツールに配られる。
+//   - element_cache: get_window_state で採番した要素インデックス → AT-SPI 要素の対応表。
+//     click(element_index=…) などがこれを引いて要素を特定する。
+//   - observation_revisions: 観測（スナップショット）の版数。古いインデックスでの操作検出に使う。
+//   - cursor_registry: 画面上に描く「エージェントカーソル」オーバーレイの状態。
+//   - resize_registry / zoom_registry: 画像座標 → ウィンドウ座標の逆変換用情報。
+//   - mouse_hold: mouse_button_down〜up の間「押しっぱなし」のボタン情報（カーソル ID ごと）。
+//   - watched_targets / watcher_started: 終了したプロセスのキャッシュを掃除する監視スレッド用。
+//   - config: DriverConfig（RwLock で読み取り多数・書き込み少数に最適化）。
 pub struct ToolState {
     pub element_cache: Arc<ElementCache>,
     pub observation_revisions: Arc<crate::atspi::revision::LinuxObservationRevisions>,
@@ -307,6 +355,11 @@ impl ToolState {
         })
     }
 
+    // 【補足】操作対象 (pid, xid) を監視リストに追加し、初回だけ掃除用スレッドを起動する。
+    // スレッドは 500ms ごとに対象プロセスの生存を確認し、終了していれば要素キャッシュ・版数・
+    // 要素トークンを破棄する（死んだプロセスの古い要素を誤って操作しないため、かつメモリリーク防止）。
+    // Weak 参照（Arc::downgrade）を持つので、ToolState が破棄されたらスレッドも自然に終了する。
+    // swap(true) は「既に起動済みか」を原子的に確認・設定する（二重起動防止）。起動失敗時はフラグを戻す。
     fn watch_target(self: &Arc<Self>, pid: u32, xid: u64) {
         self.watched_targets.lock().unwrap().insert((pid, xid));
         if self
@@ -823,6 +876,11 @@ mod list_windows_tests {
 
 // ── get_window_state ─────────────────────────────────────────────────────────
 // ウィンドウ状態の取得。
+// 【補足】get_window_state ツール。エージェントが「画面を見る」ための中心的なツールで、対象ウィンドウの
+// AT-SPI アクセシビリティツリー（要素ごとに element_index を採番）とスクリーンショットを返す。
+// 採番結果は ToolState.element_cache に保存され、以降の click / set_value 等が element_index で
+// 要素を指せるようになる。同じウィンドウを再取得するとインデックスは置き換わるので、操作前に毎ターン
+// 取り直すのが前提。capture_mode（DriverConfig）で返す内容の比重が変わる。
 
 pub struct GetWindowStateTool {
     state: Arc<ToolState>,
@@ -1462,6 +1520,9 @@ impl Tool for GetWindowStateTool {
 
 // ── launch_app ───────────────────────────────────────────────────────────────
 // アプリの起動。
+// 【補足】launch_app ツール。list_apps が返した launch_path（.desktop の Exec 等）や PATH 上の実行ファイル
+// を起動し、新しいプロセスの pid を返す。子プロセスは reap_in_background() で終了ステータスを回収し、
+// ゾンビプロセス化を防ぐ。xdg-open は URL / ファイルパスにのみ使う。
 
 pub struct LaunchAppTool;
 static LAUNCH_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -1676,8 +1737,8 @@ mod launch_app_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match proc_state(pid) {
-                None => break,                    // reaped, entry gone
-                Some(state) if state != 'Z' => {} // still running or exiting
+                None => break,                    // reaped, entry gone （回収済みでエントリ消滅）
+                Some(state) if state != 'Z' => {} // still running or exiting （実行中または終了処理中）
                 // None は終了ステータスを回収済みで、エントリがなくなった状態。
                 // Z 以外の状態は、まだ実行中または終了処理中。
                 Some(_) => {
@@ -1876,7 +1937,7 @@ impl Tool for LaunchAppTool {
                             // happened.
                             // xdg-open が扱うのは URL やファイルパスで、アプリ名は対象外。実際に開けそうな値だけを
                             // 渡し、すぐにゼロ以外で終了したら、起動していないのに成功と報告せず、そのエラーを返す。
-                            if !cmd.contains("://") && !std::path::Path::new(cmd).exists() {
+                            if !cmd.contains("://") && !std::path::Path::new(cmd).exists() { // 【補足】URL でも既存パスでもなければ即エラー
                                 anyhow::bail!(
                                     "'{cmd}' is not an executable on PATH and matches no \
                                      installed .desktop application. Call list_apps and \
@@ -1959,6 +2020,9 @@ fn chromium_family_program(program: &str) -> bool {
 // ── shared helpers ────────────────────────────────────────────────────────────
 // 共通の補助関数。
 
+// 【補足】要素インデックス（get_window_state で採番）から、その要素の位置をウィンドウ内ローカル座標で
+// 求める。戻り値は (ウィンドウ ID, x, y)。ウィンドウ ID が渡されなければ pid の最初のウィンドウを使う。
+// click 等の element_index 指定時にピクセル操作へ変換するために使う。
 fn resolve_element_local_coords_exact(
     pid: u32,
     idx: usize,
@@ -2097,6 +2161,8 @@ fn type_into_atspi_target(
     }
 }
 
+// 【補足】ウィンドウ内ローカル座標を画面全体の絶対座標に変換する。XTest や MPX のポインター移動は
+// 画面座標を要求するため、foreground クリック等の直前で呼ばれる。
 fn window_local_to_screen(xid: u64, x: f64, y: f64) -> anyhow::Result<(f64, f64)> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt as _;
@@ -2417,6 +2483,8 @@ fn unavailable_chromium_background(
     }
 }
 
+// 【補足】Chromium 系（Chrome / Electron 等）は背景から送った合成入力を受け付けないため、
+// foreground 指定でない限り「届いたふり」をせずに拒否する、という判定。
 fn chromium_background_must_refuse(foreground: bool, chromium: bool) -> bool {
     chromium && !foreground
 }
@@ -2530,6 +2598,18 @@ fn window_screen_center(xid: u64) -> anyhow::Result<(i32, i32)> {
 /// headless tests and core-only toolkits keep working. `lx`,`ly` are
 /// window-local; screen-absolute coords for the warp are derived here. Blocking
 /// — call inside spawn_blocking.
+///
+/// 日本語
+/// フォーカスを奪わない X11 ピクセルクリック（失敗時は段階的にフォールバック）。実機の Xorg では、
+/// MPX（Multi-Pointer X）の uinput 仮想ポインターと XI2 シールドグラブを使い、合成された `XSendEvent`
+/// のポインターイベントを黙って捨てる XInput2 系ツールキット（GTK3/4）にも「本物の」ボタンイベントを
+/// 届ける。これにより右クリック・中クリック・ダブルクリックも確実に効く。Xvfb / Xtigervnc /
+/// 非対応サーバー（`real_pointer_input_available()` が false）や MPX が失敗した場合は、従来の
+/// `XSendEvent` 経路に戻すので、ヘッドレステストやコアプロトコルのみのツールキットでも動き続ける。
+/// `lx`,`ly` はウィンドウ内のローカル座標で、ポインター移動（warp）用の画面絶対座標はここで求める。
+/// ブロッキング処理なので spawn_blocking の中で呼ぶこと。
+/// 【補足】spawn_blocking は tokio の非同期ランタイムのワーカースレッドを塞がないよう、
+/// 同期 I/O を専用スレッドプールで実行する仕組み。
 fn x11_pixel_click_no_focus_steal(
     cursor_id: &str,
     xid: u64,
@@ -2633,6 +2713,9 @@ fn mouse_button_name(button: u8) -> &'static str {
     }
 }
 
+// 【補足】どのエージェントカーソル（画面上のオーバーレイ・押しっぱなしボタン状態）を使うかのキーを
+// 決める。優先順位: 明示の "session" → ランタイムが付ける暗黙の "_session_id" → 旧来の
+// "cursor_id" → どれも無ければ "default"。複数エージェントが同時に操作しても状態が混ざらないための仕組み。
 fn resolve_cursor_key(args: &Value) -> String {
     for key in ["session", "_session_id", "cursor_id"] {
         if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
@@ -2696,6 +2779,9 @@ fn mouse_hold_json(cursor_id: &str, hold: Option<&MouseHoldState>) -> Value {
     }
 }
 
+// 【補足】mouse_button_down で押したボタンを保持中のカーソルに対し、mouse_drag / mouse_button_up が
+// 別の pid やウィンドウを指定してきたらエラー（ToolResult）を返す。押したまま別アプリへ解放する
+// といった不整合な操作を防ぐ。問題なければ None（Rust の Option、Java の Optional.empty() 相当）。
 fn held_target_mismatch(
     args: &Value,
     cursor_id: &str,
@@ -2818,6 +2904,8 @@ fn process_name(pid: u32) -> Option<String> {
         .map(|l| l[5..].trim().to_owned())
 }
 
+// 【補足】プロセス名から端末エミュレーターかどうかを判定する。true なら type_text は AT-SPI ではなく
+// pty 注入 / XTest の経路を使う（端末の pty には AT-SPI の書き込みが届かないため）。
 fn is_terminal_process(pid: u32) -> bool {
     // Canonical list lives in `crate::terminal::TERMINAL_PROCESS_NAMES`
     // — keeps the additive contract centralised. Adding a new terminal
@@ -2902,11 +2990,20 @@ fn terminal_tty_for_window(pid: u32, xid: u64) -> Option<PathBuf> {
 /// pty, then borrows the emulator's master fd and writes to it (see
 /// `crate::tty`). Returns `Ok(false)` when the target isn't a terminal we can
 /// reach this way so the caller falls back to the generic XSendEvent path.
+///
+/// 日本語
+/// X のフォーカスに触れずに端末ウィンドウへ文字を入力する。ウィンドウに対応する pty
+/// （疑似端末）を特定し、端末エミュレーターが持つマスター側 fd を借りて書き込む（`crate::tty` 参照）。
+/// この方法で到達できる端末でなければ `Ok(false)` を返し、呼び出し側は汎用の XSendEvent 経路へ
+/// フォールバックする。
+/// 【補足】type_text の端末向け近道（short-circuit）から呼ばれる。端末は AT-SPI の insertText を
+/// 受け付けても pty に届かないため、この経路が最も確実。
 fn inject_terminal_input(pid: u32, xid: u64, text: &str) -> anyhow::Result<bool> {
     let Some(tty) = terminal_tty_for_window(pid, xid) else {
         return Ok(false);
     };
     // tty is `/dev/pts/<N>`; the emulator (pid) holds the master for the same N.
+    // tty は `/dev/pts/<N>` の形式で、端末エミュレーター（pid）が同じ N のマスター側を持っている。
     let Some(ptn) = tty
         .file_name()
         .and_then(|s| s.to_str())
@@ -3390,6 +3487,14 @@ impl Tool for ClickTool {
                     // (Xvfb/Xtigervnc) lack — so neither focuses the clicked
                     // widget. XTest is accepted as real input and gives the
                     // widget keyboard focus, so a following type lands.
+                    //
+                    // 日本語
+                    // フォアグラウンド: ウィンドウは既にアクティブ化済み。XTest で本物のポインター移動＋
+                    // ボタンクリックを送る。合成 XSendEvent のボタンイベントは GTK/Qt/Chromium/Firefox に
+                    // 捨てられ、MPX uinput 経路は /dev/uinput が必要でヘッドレス X サーバー
+                    // （Xvfb/Xtigervnc）には無い。そのためどちらでもクリックしたウィジェットにフォーカスが
+                    // 移らない。XTest は本物の入力として扱われ、ウィジェットがキーボードフォーカスを得るので、
+                    // 続く type が正しく届く。
                     if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64) {
                         let modifier_refs: Vec<&str> =
                             modifiers_for_task.iter().map(String::as_str).collect();
@@ -3473,6 +3578,10 @@ impl Tool for ClickTool {
 /// field — the Linux ClickTool resolves the agent cursor from `session` /
 /// `cursor_id` only (`resolve_cursor_key`).
 ///
+/// 【注意: 実装との差異】現在の resolve_cursor_key() は "session" → "_session_id" → "cursor_id"
+/// の順に引数を調べており、`_session_id` も参照している（このファイル内の
+/// cursor_key_resolution_tests でも検証済み）。上の「`_session_id` フィールドはない」という記述は古い。
+///
 /// type_text、press_key、hotkey で使うピクセル指定の要素操作。キーを送る前に (x,y) を
 /// クリックし、レンダラーの実際のフォーカスを合わせる。ClickTool と同じ座標変換
 /// と delivery_mode を再利用するので、ピクセル指定のクリックと同じ点に届く。
@@ -3522,6 +3631,15 @@ async fn focus_by_pixel(
 
 // ── type_text ─────────────────────────────────────────────────────────────────
 // テキスト入力。
+// 【補足】type_text ツール。届く経路がアプリの種類で大きく異なるため、invoke() は概ね次の順で試す:
+//   1. (x,y) 指定があれば focus_by_pixel() でクリックしてフォーカスを合わせる。
+//   2. 端末エミュレーターなら pty マスターへの直接書き込み → XTest。
+//   3. 編集不可のウィジェット（セル・キャンバス）にフォーカスがあればそこへ合成入力。
+//   4. AT-SPI で編集可能フィールドへ挿入（フォーカス不要）。
+//   5. Qt5 なら合成 FocusIn で AT-SPI ツリーを出させて再挑戦。
+//   6. 背景配信かつ実入力デバイスが使えれば MPX 経路（mpx_text）。
+//   7. 最後のフォールバック: pty → AT-SPI → Tk send → XTest（foreground）/ XSendEvent（background）。
+// 結果の structured_content の "path" で実際に通った経路を呼び出し側に伝える。
 
 pub struct TypeTextTool {
     state: Arc<ToolState>,
@@ -3767,6 +3885,14 @@ impl Tool for TypeTextTool {
         // Try pty-master injection first (most reliable), then XTest key
         // synthesis. Either way the structured response reports
         // `path: "key_events"` so callers can verify the route taken.
+        //
+        // 日本語
+        // 端末の近道（short-circuit）: 対象ウィンドウの WM_CLASS が端末エミュレーター
+        // （Ghostty / Alacritty / kitty など）を示す場合は、AT-SPI 経路を丸ごと飛ばす。端末は
+        // AT-SPI の `insertText` が狙う編集可能なテキスト領域を公開しているが、書き込みは pty に届かず、
+        // ユーザーからは「入力は受理されたのに何も表示されない」ように見えてしまう。まず pty マスターへの
+        // 注入（最も確実）を試し、次に XTest によるキー合成を試す。どちらの場合も構造化レスポンスは
+        // `path: "key_events"` を返すので、呼び出し側はどの経路を通ったか確認できる。
         let pid_is_terminal = is_terminal_process(pid);
         let wm_class_is_terminal =
             tokio::task::spawn_blocking(move || crate::terminal::is_terminal_window(xid))
@@ -3780,6 +3906,8 @@ impl Tool for TypeTextTool {
                 // pty-master injection is preferred — it skips the X event
                 // queue entirely. Falls through to XTest if the terminal
                 // isn't reachable that way (descendant pty unresolvable).
+                // pty マスターへの注入を優先する（X のイベントキューを完全に迂回できる）。その方法で
+                // 端末に届かない（子孫プロセスの pty を特定できない）ときは XTest にフォールバックする。
                 if inject_terminal_input(pid, xid, &text_t)? {
                     return Ok("pty");
                 }
@@ -3859,6 +3987,15 @@ impl Tool for TypeTextTool {
         // widget instead: terminals via pty injection, everything else via
         // XSendEvent to the focused window. A focused *editable* (Some(true)) or
         // nothing focused (None) falls through to the existing AT-SPI-first flow.
+        //
+        // 日本語
+        // フォーカスのあるウィジェット（ユーザーが直前にクリックした要素）を優先する。編集不可の入力部品
+        // （スプレッドシートのセル、端末、キャンバス）がキーボードフォーカスを持っている場合、下にある
+        // フォーカス不要の AT-SPI 編集可能フィールド探索は誤ったフィールドをつかんでしまう（例: 選択中の
+        // セルではなく gnumeric の名前ボックスを選ぶ、端末をまるごと見落とす）。そこで、フォーカス中の
+        // ウィジェットへ合成入力する: 端末は pty 注入、それ以外はフォーカス中ウィンドウへの入力。
+        // フォーカス中が「編集可能」（Some(true)）か、何もフォーカスされていない（None）なら、既存の
+        // AT-SPI 優先フローへ進む。
         let focus_kind = tokio::task::spawn_blocking(move || {
             crate::atspi::focused_is_editable(pid).ok().flatten()
         })
@@ -3884,6 +4021,10 @@ impl Tool for TypeTextTool {
                 // drop synthetic key events, so a spreadsheet cell / canvas would
                 // stay empty. The click that gave this widget focus already put it
                 // under the X input focus, so XTest-to-focus lands correctly.
+                // XSendEvent ではなく XTest（フォーカス中ウィンドウへの本物の入力）を使う。GTK/Qt は合成
+                // キーイベントを捨てるため、XSendEvent ではスプレッドシートのセルやキャンバスが空のままになる。
+                // このウィジェットにフォーカスを与えたクリックで既に X の入力フォーカス下にあるので、
+                // フォーカス先への XTest 入力が正しく届く。
                 crate::input::with_x11_foreground(xid, 80, || {
                     crate::input::send_type_text_xtest(&text_f)
                 })
@@ -3933,6 +4074,8 @@ impl Tool for TypeTextTool {
             _ => {
                 // AT-SPI failed (no editable exposed). Qt5 doesn't expose widgets
                 // when unfocused, so try the synthetic-focus workaround.
+                // AT-SPI が失敗した（編集可能な要素が公開されていない）。Qt5 はフォーカスがないと
+                // ウィジェットを公開しないので、合成フォーカスによる回避策を試す。
             }
         }
 
@@ -3943,12 +4086,16 @@ impl Tool for TypeTextTool {
         // Qt5 workaround: send synthetic FocusIn to make Qt5's AT-SPI bridge
         // expose the widget tree, type via AT-SPI, then send FocusOut.
         // This doesn't change the X11 active window, so the test's focus check passes.
+        // Qt5 の回避策: 合成 FocusIn を送って Qt5 の AT-SPI ブリッジにウィジェットツリーを公開させ、
+        // AT-SPI で入力したあと FocusOut を送る。X11 のアクティブウィンドウは変わらないので、
+        // テストのフォーカス確認（フォーカスを奪っていないこと）も通る。
         let text_clone2 = text.clone();
         let qt5_result = tokio::task::spawn_blocking(move || {
             if !is_qt5_process(pid) {
                 return Ok::<_, anyhow::Error>((Err(anyhow::anyhow!("not Qt5")), Ok(())));
             }
             // Send FocusIn to trigger Qt5's bridge
+            // FocusIn を送って Qt5 のブリッジを起動させる
             crate::input::send_focus_in(xid)?;
             std::thread::sleep(std::time::Duration::from_millis(100));
 
@@ -4003,8 +4150,18 @@ impl Tool for TypeTextTool {
         // foreground = activate the window (EWMH), then synthesize REAL key
         // events to it via XTest — the escalation when background didn't land
         // (e.g. a GTK dialog whose widget ignores synthetic XSendEvent keys).
+        //
+        // 日本語
+        // 最後のフォールバック連鎖がどの経路を通ったかを記録し、構造化レスポンスが実態と食い違わない
+        // ようにする。クロージャは `spawn_blocking` をまたいでローカル変数を可変借用できないので、
+        // 判定結果は成功時の戻り値の型（&'static str の経路名）で受け渡す。
+        // delivery_mode: background（既定）= フォーカス不要の AT-SPI / XSendEvent。
+        // foreground = ウィンドウをアクティブ化（EWMH）してから XTest で本物のキーイベントを合成する。
+        // background で届かなかったとき（例: 合成 XSendEvent キーを無視するウィジェットを持つ
+        // GTK ダイアログ）の格上げ手段。
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<&'static str> {
             // Terminals: write to the pty master (focus-free, below the toolkit).
+            // 端末: pty マスターに書き込む（フォーカス不要で、ツールキットより下の層）。
             if inject_terminal_input(pid, xid, &text)? {
                 return Ok("key_events");
             }
@@ -4012,6 +4169,10 @@ impl Tool for TypeTextTool {
             // focused widget, so background XSendEvent typing doesn't land. Fill
             // the editable field via AT-SPI instead — focus-free and toolkit-
             // agnostic. Fall back to Tk send or XSendEvent when no a11y field is exposed.
+            // GUI アプリ: X11 はキー入力を「フォーカス中のトップレベルウィンドウ内のフォーカス中
+            // ウィジェット」にしか配送しないため、背景からの XSendEvent 入力は届かない。代わりに AT-SPI で
+            // 編集可能フィールドに値を入れる（フォーカス不要・ツールキット非依存）。アクセシビリティ（a11y）
+            // フィールドが公開されていなければ Tk の send か XSendEvent にフォールバックする。
             match crate::atspi::insert_text(pid, &text) {
                 Ok(true) => return Ok("ax"),
                 Err(error) if crate::atspi::native::input_was_dispatched(&error) => {
@@ -4021,6 +4182,8 @@ impl Tool for TypeTextTool {
             }
             // Tk apps: use Tk's `send` command (no AT-SPI bridge, so AT-SPI above
             // returned false). This is the Tk-specific override, like CDP for Chromium.
+            // Tk アプリ: Tk の `send` コマンドを使う（AT-SPI ブリッジが無いので上の AT-SPI は false を
+            // 返している）。Chromium に対する CDP と同様の、Tk 専用の上書き経路。
             if crate::input::inject_tk_send(&text).unwrap_or(false) {
                 return Ok("key_events");
             }
@@ -4064,6 +4227,9 @@ impl Tool for TypeTextTool {
 
 // ── press_key ─────────────────────────────────────────────────────────────────
 // キーを押す操作。
+// 【補足】press_key ツール（単一キー＋修飾キー、例: Enter や ctrl+a）。background では XSendEvent、
+// foreground ではウィンドウをアクティブ化して XTest で送る。element_index 指定時は AT-SPI で
+// その要素にフォーカスしてから送る。
 
 pub struct PressKeyTool {
     state: Arc<ToolState>,
@@ -4282,6 +4448,10 @@ impl Tool for PressKeyTool {
             // GTK/Qt/Chromium/Firefox, so the foreground rung must use XTest —
             // it delivers to the now-focused window. background = direct
             // XSendEvent (no focus steal) for apps that accept it.
+            // foreground: まずウィンドウをアクティブ化し、XTest で本物のキーを注入する。合成 XSendEvent の
+            // キー（`send_key`）は GTK/Qt/Chromium/Firefox に捨てられるため、foreground 段では XTest を
+            // 使う必要がある（アクティブ化したウィンドウに届く）。background = 受け付けるアプリ向けに
+            // 直接 XSendEvent を送る（フォーカスを奪わない）。
             if deliver_fg {
                 return crate::input::with_x11_foreground(xid, 80, || {
                     if let Some(element_index) = resolved_element_idx {
@@ -4339,6 +4509,8 @@ fn is_modifier(k: &str) -> bool {
     )
 }
 
+// 【補足】hotkey ツール。["ctrl","shift","t"] のようなキー列を受け取り、is_modifier() で修飾キーと
+// 本体キーに分けてショートカット（accelerator）として送る。配信方式は press_key と同じ考え方。
 pub struct HotkeyTool {
     state: Arc<ToolState>,
 }
@@ -4582,6 +4754,9 @@ impl Tool for HotkeyTool {
             // as REAL key events via XTest. Synthetic XSendEvent keys
             // (`send_key`) are dropped by GTK/Qt/Chromium/Firefox, so the
             // foreground rung must use XTest, which reaches the focused window.
+            // foreground: まず対象をアクティブ化し、ショートカット（accelerator）を XTest で本物の
+            // キーイベントとして注入する。合成 XSendEvent のキー（`send_key`）は GTK/Qt/Chromium/Firefox に
+            // 捨てられるため、foreground 段ではフォーカス中ウィンドウに届く XTest を使う必要がある。
             if deliver_fg {
                 return crate::input::with_x11_foreground(xid, 80, || {
                     crate::input::send_key_xtest(&key, &m)
@@ -4608,6 +4783,9 @@ impl Tool for HotkeyTool {
 
 // ── set_value ─────────────────────────────────────────────────────────────────
 // 要素の値の設定。
+// 【補足】set_value ツール。キー入力を合成せず、AT-SPI の値設定インターフェースで要素（テキスト欄・
+// スライダー等）の値を直接書き換える。フォーカス不要で最も確実だが、アプリがその要素を AT-SPI に
+// 公開している場合に限られる。
 
 pub struct SetValueTool {
     _state: Arc<ToolState>,
@@ -5142,6 +5320,12 @@ impl Tool for ScrollTool {
                 // without stealing focus. Falls back to the legacy XSendEvent
                 // Button4-7 path on Xvfb / unsupported servers.
                 // Button → axis/sign: 4=up(+v) 5=down(-v) 6=left(-h) 7=right(+h).
+                // X11: 合成した Button4〜7 の XSendEvent は XInput2 系ツールキットに捨てられる（GTK は
+                // まったくスクロールしない）。実機の Xorg では、ウィンドウ中央に置いた MPX uinput ポインター
+                // から本物のホイール1刻み（detent）を送る。libinput がそれを GTK が読む XI2 スムーズ
+                // スクロールに変換してくれ、しかもフォーカスは奪わない。Xvfb や非対応サーバーでは従来の
+                // XSendEvent Button4〜7 経路にフォールバックする。
+                // ボタン番号 → 軸と符号: 4=上(+縦) 5=下(-縦) 6=左(-横) 7=右(+横)。
                 if crate::input::real_pointer_input_available() {
                     let pointer_point = element_point
                         .and_then(|(_, screen)| screen)
@@ -5431,6 +5615,9 @@ impl Tool for DoubleClickTool {
                     // XSendEvent button events are dropped by GTK/Qt and the MPX
                     // uinput path needs /dev/uinput (absent on Xvfb/Xtigervnc), so
                     // neither lands. Mirrors the single-click foreground path.
+                    // 画面座標で XTest による本物のダブルクリックを行う。合成 XSendEvent のボタンイベントは
+                    // GTK/Qt に捨てられ、MPX uinput 経路は /dev/uinput（Xvfb/Xtigervnc には無い）が必要なので、
+                    // どちらも届かない。シングルクリックの foreground 経路と同じ作り。
                     if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64) {
                         crate::input::send_click_xtest_desktop(
                             sx.round() as i32,
@@ -5665,6 +5852,8 @@ impl Tool for RightClickTool {
                     // Real XTest right-click at the screen point (synthetic
                     // XSendEvent is dropped by GTK/Qt; MPX needs /dev/uinput).
                     // Mirrors the single-click foreground path.
+                    // 画面座標で XTest による本物の右クリックを行う（合成 XSendEvent は GTK/Qt に捨てられ、
+                    // MPX は /dev/uinput が必要）。シングルクリックの foreground 経路と同じ作り。
                     if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64) {
                         crate::input::send_click_xtest_desktop(
                             sx.round() as i32,
@@ -6086,6 +6275,10 @@ impl Tool for DragTool {
 
 // ── mouse_button_down / mouse_drag / mouse_button_up ────────────────────────
 // マウスボタンの押下・ドラッグ・解放。
+// 【補足】drag が「押す→動かす→離す」を 1 回で行うのに対し、この 3 ツールはそれを分割し、
+// エージェントが途中で画面を確認しながら操作できるようにする。押下状態は ToolState.mouse_hold に
+// カーソルキー（resolve_cursor_key）ごとに保存され、mouse_drag / mouse_button_up は
+// held_target_mismatch() で同じ pid・ウィンドウへの操作かを検証する。
 
 pub struct MouseButtonDownTool {
     state: Arc<ToolState>,
@@ -7671,6 +7864,9 @@ impl Tool for GetAccessibilityTreeTool {
 
 // ── zoom ──────────────────────────────────────────────────────────────────────
 // ズーム。
+// 【補足】zoom ツール。ウィンドウの一部を切り抜いて拡大画像を返す（細かい UI を LLM が読めるように）。
+// 切り抜き原点と倍率を ZoomRegistry に保存し、続く click(from_zoom=true) が拡大画像上の座標を
+// ZoomContext::zoom_to_window() で元のウィンドウ座標に戻せるようにする。
 
 pub struct ZoomTool {
     state: Arc<ToolState>,
@@ -8309,6 +8505,16 @@ pub fn build_registry(compat: bool) -> ToolRegistry {
     build_registry_with_provider(compat, None)
 }
 
+// 【補足】Linux 用の全ツールを ToolRegistry に登録して返すエントリポイント。tools/mod.rs の同名関数
+// （さらに lib.rs の register_tools_with_cursor_and_provider()）から呼ばれる。主な処理:
+//   1. 前回プロセスが残した MPX マスターポインターを 1 回だけ掃除する（std::sync::Once で一度きり）。
+//   2. 全ツール共有の ToolState を生成する。
+//   3. セッションごとのカーソル状態をコアに報告する読み取り関数を登録する。
+//   4. 各ツールを register_native_tool() で登録する。click 系など pid だけで対象を指せるツールは
+//      pid_window_guarded() で曖昧なウィンドウ指定を弾くガードを被せる。
+// `compat` は他プラットフォームとシグネチャを揃えるための引数で、Linux 実装では関数末尾の
+// `let _ = compat;` で読み捨てている（未使用）。`provider` は保護リソース（ブラウザ等）の利用同意を
+// 求める仕組み（ProtectedConsentProvider）で、ToolRegistry に渡される。None なら同意 UI なし。【推測】
 pub fn build_registry_with_provider(
     compat: bool,
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,

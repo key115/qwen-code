@@ -32,17 +32,41 @@
 //!
 //! 後片付けとして、テストが終わる前に起動した PID を終了する。
 
+// 【補足】このファイルの役割:
+// Windows 版 cua-driver（AI エージェントが PC を操作するためのドライバー）の互換性（parity）チェック。
+// 稼働中のデーモンへ名前付きパイプ経由で `launch_app` を呼び出し、返ってくる文言や JSON の形が
+// 参照実装である macOS 版（Swift 製）と一致するかを assert! で確かめる。
+// 実行方法: 先に `qwen-cua-driver serve` でデーモンを起動してから
+//   cargo run -p platform-windows --example <このファイル名（拡張子なし）>
+// assert! が失敗すると panic してプロセスが異常終了する（JUnit のテスト失敗に相当）。
+// cargo test ではビルドされるだけで実行されないため、Windows 実機で人が実行して確認する前提。
+// サーバー側: packages/cua-driver/rust/crates/cua-driver/src/serve.rs（パイプの待ち受け）、
+// ツール本体: packages/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs。
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 fn main() {
+    // 【補足】デーモンが待ち受ける Windows の名前付きパイプ（named pipe）を、通常のファイルとして
+    // 読み書き両用で開く。`r"..."` は raw 文字列（バックスラッシュをエスケープしない）。
+    // デーモンが起動していなければ open が失敗し、expect により即座に panic する。
+    // 1 本の接続で複数の要求を順に送れる（サーバーは改行ごとに 1 要求として読み続ける）。
     let mut pipe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(r"\\.\pipe\qwen-cua-driver")
         .expect("open pipe — start daemon first");
 
+    // 【補足】req は「JSON を 1 行送り、応答を 1 行受け取る」最小限のクライアント。
+    // 1. 要求 JSON の末尾に改行を付けて書き込む（プロトコルは改行区切りの JSON）。
+    // 2. 読み取ったバイトを out に追記し、改行が含まれた時点で 1 応答の受信完了とみなす。
+    // 3. read が 0 バイト（相手が切断）なら打ち切る。4 秒の期限を過ぎていたら panic で失敗させる。
+    // 応答は {"ok":true,"result":...} または {"ok":false,"error":"..."} の形。
+    // Rust は関数の中に関数を定義できる（外側の変数は捕捉しない点が Java のラムダと異なる）。
+    // 本番用の同期クライアントは crates/cua-driver-core/src/daemon.rs にあり、ここは依存を増やさない簡易版。
+    // 【注意: 実装との差異】ファイル冒頭では「厳密なタイムアウト」とあるが、read はブロッキング呼び出しなので、
+    // デーモンが何も返さないまま接続を保つと read から戻らず、期限の判定に到達しない。
+    // 期限が効くのは「少しずつ届いているが改行がなかなか来ない」場合だけ。
     fn req(p: &mut std::fs::File, json: &str) -> String {
         p.write_all(format!("{json}\n").as_bytes()).unwrap();
         p.flush().ok();
@@ -72,6 +96,7 @@ fn main() {
         r#"{"method":"call","name":"launch_app","args":{}}"#,
     );
     let v0: serde_json::Value = serde_json::from_str(r0.trim()).expect("parse");
+    // 【補足】エラーはツール層なら /result/content/0/text、デーモン層なら /error に入るので、両方を順に探す。
     let err0 = v0
         .pointer("/result/content/0/text")
         .and_then(|t| t.as_str())
@@ -96,6 +121,7 @@ fn main() {
         .expect("missing text");
     println!("Launch resp text:\n{text}");
 
+    // 【補足】応答テキストは複数行（起動結果とウィンドウ一覧など）なので、1 行目だけを形式チェックする。
     let header = text.lines().next().unwrap_or("");
     assert!(
         header.starts_with("✅ Launched ")
@@ -159,6 +185,8 @@ fn main() {
         .status()
         .ok();
 
+    // 【補足】AUMID（Application User Model ID）は、ストアアプリ（UWP/パッケージアプリ）を識別する
+    // 「パッケージファミリー名!アプリID」形式の文字列。macOS のバンドル ID に相当するため bundle_id 引数で渡す。
     // 3. AUMID path (Win11 only — skipped silently on Win10 since the
     //    AUMID won't be installed there).
     // 3. AUMID の経路を確認する。Windows 11 専用で、AUMID が
@@ -188,6 +216,10 @@ fn main() {
             .ok();
     }
 
+    // 【補足】結果は 2 通り。
+    // - Some: 起動に成功した。pid が正の値で、bundle_id が渡した AUMID と同じであることを確認する。
+    // - None: エラーだった。そのエラーが「未インストール」か「セッション 0」によるものなら許容してスキップ、
+    //   それ以外の原因なら本当の不具合（回帰）として assert! で失敗させる。
     match bundle_id_aumid {
         Some(b) => {
             let p = pid_aumid.expect("pid must be present when bundle_id is");
@@ -265,5 +297,9 @@ fn main() {
     println!("\n✅ PASS: launch_app text format, pid capture, and Swift invariants verified");
 }
 
+// 【補足】Windows 以外でビルドしたときの空の main。
+// examples はワークスペースのビルドで全 OS 向けにコンパイルされるため、名前付きパイプや Win32 API に
+// 依存する本体は `#[cfg(target_os = "windows")]`（条件付きコンパイル。Java にはない仕組み）で
+// Windows 限定にし、他の OS では何もしない main を用意してビルドエラーを防ぐ。
 #[cfg(not(target_os = "windows"))]
 fn main() {}

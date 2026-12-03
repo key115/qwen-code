@@ -17,6 +17,11 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: ManagedAgentStore.deferTurnRetry()（外部障害などでターンをすぐ実行できないときに、
+// 一定時間後まで再実行を先送りする処理）の DB 上の効果を H2 で検証する単体テスト。
+// 検証の流れ: ターンを owner-a が claim → retryAfter=60 秒後で defer →
+//   status は ACCEPTED のまま、retry_count=1、retry_after が設定され、担当者（dispatch_owner）とリース期限は解除される
+//   → 30 秒後時点の findDispatchable では出てこず、120 秒後時点では再び配車（dispatch）候補として出てくる。
 class ManagedAgentTurnDeferralTest {
     // deferTurnRetry carries the outage hold: it must free the lease so the
     // availability-gated sweep can re-offer the Turn, hold it back until

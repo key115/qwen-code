@@ -9,6 +9,16 @@
  * Simulates the daemon-side MCP authorization path with the real pool and
  * session managers: startup prewarm → first-session attach → prepare → host
  * authorization → reconnect. Only the network boundary is mocked.
+ *
+ * 日本語
+ * 本物のプール（McpManager）とセッション管理（SessionMcpManager）を使って、デーモン側の
+ * MCP 認可（authorization）経路を再現する: 起動時の事前接続（prewarm）→ 最初のセッションの
+ * アタッチ → 認可の準備（prepare）→ ホスト側での認可 → 再接続。モックするのはネットワーク境界だけ。
+ *
+ * 【補足】このファイルの役割: OAuth が必要な MCP サーバー（例: ゲートウェイ経由の figma）について、
+ * 「未認可で接続 → AUTH_REQUIRED で待機（parked）→ 複数セッションが同じ認可アクション（URL を開く）
+ * を共有 → 認可完了後に共有クライアントが再接続して CONNECTED になる」という一連の流れを
+ * 結合テストとして確認する。個々の単体テストでは見えない、プールとセッション間の連携不具合を防ぐ目的。
  */
 
 import { realpathSync } from 'node:fs';
@@ -29,6 +39,8 @@ import { fileMcpSourceId, mcpServerKey } from './server-key.js';
 import { SessionMcpManager } from './sessionMcpManager/sessionMcpManager.js';
 import type { McpSessionContext } from './sessionMcpManager/types.js';
 
+// 【補足】ネットワーク境界のモック。connectToMcpServer（実際の接続）と、接続後の
+// ツール／プロンプト／リソース探索を差し替える。vi.hoisted で vi.mock より先に生成する。
 const mocks = vi.hoisted(() => ({
   connectToMcpServer: vi.fn(),
   discoverTools: vi.fn(),
@@ -36,6 +48,7 @@ const mocks = vi.hoisted(() => ({
   discoverResources: vi.fn(),
 }));
 
+// 【補足】importOriginal で本物のモジュールを読み込み、対象の関数だけ差し替える（部分モック）。
 vi.mock('./connector/connectMcpServer.js', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return { ...actual, connectToMcpServer: mocks.connectToMcpServer };
@@ -53,8 +66,11 @@ vi.mock('./tools/mcp-resource.js', async (importOriginal) => {
   return { ...actual, discoverResources: mocks.discoverResources };
 });
 
+// 【補足】トップレベル await による動的 import。上の vi.mock が適用された後にモジュールを読み込む。
 const { MCPServerStatus } = await import('./client/mcpClient.js');
 
+// 【補足】認可アクションの雛形。type: 'open_url' は「ユーザーにこの URL をブラウザーで開かせる」
+// という指示で、authorizationRequestId で認可リクエストを識別する。
 const ACTION: McpAuthorizationAction = {
   type: 'open_url',
   serverId: 'user:apphub',
@@ -64,6 +80,9 @@ const ACTION: McpAuthorizationAction = {
   expiresAtMs: Date.now() + 60_000,
 };
 
+// 【補足】セッションごとの認可コーディネーター（認可アクションの保持・実行役）のテスト用実装。
+// registerAction() でアクションと成功時コールバックを受け取り、authorize() で「ホストが認可を
+// 完了した」ことを模してコールバック（＝再接続処理）を呼ぶ。本物は UI やホストとの通信を伴う。
 class TestAuthorizationCoordinator {
   action: McpAuthorizationAction | undefined;
   state: 'awaiting_confirmation' | undefined;
@@ -104,6 +123,7 @@ class TestAuthorizationCoordinator {
   }
 }
 
+// 【補足】認可済みになった後の接続で返す、MCP SDK Client の最小限の偽物。
 function createFakeClient() {
   return {
     getProtocolEra: () => 'legacy',
@@ -120,6 +140,8 @@ function createFakeClient() {
   };
 }
 
+// 【補足】ユーザー設定ファイルのパス（シンボリックリンクは実パスに解決）。サーバーキーの
+// 発生源 ID（どの設定ファイル由来か）を作るのに使う。
 function userSettingsPath(): string {
   const path = Storage.getGlobalSettingsPath();
   try {
@@ -129,6 +151,7 @@ function userSettingsPath(): string {
   }
 }
 
+// 【補足】ユーザー設定由来の HTTP MCP サーバー 'figma' の登録情報を作る。
 function registration(): McpServerRegistration {
   const settingsPath = userSettingsPath();
   return {
@@ -143,6 +166,8 @@ function registration(): McpServerRegistration {
   };
 }
 
+// 【補足】セッション 1 つ分の SessionMcpManager を作る。McpSessionContext は必要なメソッドだけを
+// 持つダミーで、認可コーディネーターだけテスト用の実装を注入する。
 function createSession(
   sessionId: string,
   server: McpServerRegistration,
@@ -189,6 +214,8 @@ describe('daemon MCP authorization simulation', () => {
       ...ACTION,
       authorizationRequestId: 'auth-2',
     };
+    // 【補足】authorized が false の間は接続のたびに「認可が必要」エラーを投げ、true になったら
+    // 偽クライアントを返す。nextAction で投げるアクション（auth-1 → auth-2）を切り替える。
     let authorized = false;
     let nextAction = firstAction;
     mocks.connectToMcpServer.mockImplementation(async () => {
@@ -211,6 +238,8 @@ describe('daemon MCP authorization simulation', () => {
 
     // Daemon startup: prewarm the user-level gateway server without an
     // interactive auth flow.
+    // デーモン起動: 対話的な認可フローなしで、ユーザーレベルのゲートウェイサーバーを事前接続する。
+    // 【補足】結果は 'auth_required' で、プール上のクライアントが認可アクション（auth-1）を保持する。
     const loaded = await manager.reloadUserMcpServers([server]);
     expect(loaded[0]?.outcome).toBe('auth_required');
     expect(manager.getStatus(server.key)).toBe(MCPServerStatus.AUTH_REQUIRED);
@@ -220,6 +249,8 @@ describe('daemon MCP authorization simulation', () => {
 
     // Three sessions attach to the same parked pool entry. Their own
     // coordinators must see the action without waiting for another event.
+    // 3 つのセッションが同じ待機中（parked）のプールエントリにアタッチする。各セッションの
+    // コーディネーターは、別のイベントを待たずにアクションを見られなければならない。
     const coordinators = [
       new TestAuthorizationCoordinator(),
       new TestAuthorizationCoordinator(),
@@ -235,6 +266,9 @@ describe('daemon MCP authorization simulation', () => {
 
     // Explicit authorize reconnects the same parked client. Drop the cached
     // action first so the preparation exercise really starts from a reconnect.
+    // 明示的な認可準備は、待機中の同じクライアントを再接続する。準備処理が本当に再接続から
+    // 始まるよう、先にキャッシュ済みのアクションを捨てておく。
+    // 【補足】再接続で新しいアクション（auth-2）が得られ、プール側の保持値も更新されること。
     coordinators[2].cancelServer();
     nextAction = freshAction;
     await expect(
@@ -246,6 +280,8 @@ describe('daemon MCP authorization simulation', () => {
 
     // The host completes authorization; the coordinator callback reconnects
     // the pooled client and it reaches CONNECTED.
+    // ホストが認可を完了する。コーディネーターのコールバックがプール上のクライアントを再接続し、
+    // CONNECTED に到達する。【補足】全セッションで「認可待ちサーバー」が無くなることも確認する。
     authorized = true;
     await expect(coordinators[2].authorize()).resolves.toEqual({
       state: 'completed',

@@ -17,6 +17,27 @@
  * (BUN_TEST_BIN pins it), matching runtime-boundary.node-bun.test.ts. The
  * fixture is skipped silently when no `bun` is on PATH — pinning the shipped
  * Bun version belongs to the standalone packaging acceptance.
+ *
+ * 日本語
+ * 実際の PTY の継ぎ目（seam）に対する、Bun 側の回帰テスト。
+ *
+ * フィクスチャ（fixture: テスト用に実行される小さなスクリプト）が実物の `getPty.ts` ソースを import し、
+ * Bun ランタイムで読み込み可能な `qwen-bun-pty` バックエンドが得られることを確認したうえで、
+ * それを通した PTY の往復一式（spawn、出力のストリーミング、resize、kill/exit）を実行する。
+ * これは Desktop のハングの再現手順を自動化したものである: Bun 上では @lydell/node-pty の
+ * `tty.ReadStream` が最初の EAGAIN で死に、出力が一切届かない。
+ *
+ * このスイートは vitest/Node 上で動き、`bun` バイナリを子プロセスとして起動する（BUN_TEST_BIN で固定可能）。
+ * これは runtime-boundary.node-bun.test.ts と同じ方式である。PATH に `bun` がなければフィクスチャは
+ * 黙ってスキップされる。出荷する Bun のバージョンを固定して検証するのは、スタンドアロンのパッケージングの
+ * 受け入れテストの役目である。
+ *
+ * 【補足】このファイルの役割: bun-pty.ts を「本物の Bun ランタイム」で動かして検証する統合テスト。
+ * vitest 自体は Node で動くので、Bun で実行したいコードは文字列（テンプレートリテラル）として
+ * フィクスチャの .mjs ファイルに書き出し、spawnSync(bun, [fixturePath]) で別プロセスとして実行する。
+ * フィクスチャは成功時に結果を JSON で標準出力へ 1 行出し、失敗時は stderr にメッセージを出して終了コード 1 で終わる。
+ * テスト側はその終了コードと JSON を検証する。注意: フィクスチャ文字列の中身は実行されるコードなので、
+ * その中のコメントも文字列の一部である（このファイルでは中のコメントへ訳を追記せず、各フィクスチャ定義の上で説明する）。
  */
 
 import { spawnSync } from 'node:child_process';
@@ -26,15 +47,23 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+// 【補足】bun が使えるかを `bun --version` の成否で判定する。使えなければ Bun 用の describe は skipIf でスキップ。
 const bunBin = process.env['BUN_TEST_BIN'] ?? 'bun';
 const bunAvailable =
   spawnSync(bunBin, ['--version'], { timeout: 15_000 }).status === 0;
 
+// 【補足】getPtyModulePath: TypeScript ソースの getPty.ts（Bun は .ts を直接実行できる）。
+// getPtyDistPath: ビルド済みの dist/ の getPty.js（Node は .ts を直接実行できないため、Node でも動かすフィクスチャはこちらを使う）。
+// 後者を使うテストは、事前に `npm run build` で dist/ が生成されている必要がある。
 const getPtyModulePath = fileURLToPath(new URL('./getPty.ts', import.meta.url));
 const getPtyDistPath = fileURLToPath(
   new URL('../../dist/src/utils/getPty.js', import.meta.url),
 );
 
+// 【補足】往復フィクスチャ: /bin/sh を起動し、
+// 1. echo の出力が onData に届く  2. resize(100, 40) 後に `stty size` が "40 100" を返す
+// 3. SIGHUP で kill すると onExit に終了が届く
+// ことを順に確認し、最後に backend 名・pid・cols/rows・exit を JSON で出力する。
 const roundtripFixtureSource = `
 import { loadPty } from ${JSON.stringify(getPtyModulePath)};
 
@@ -105,6 +134,16 @@ console.log(
 // without loss or duplication (the OS pty's CR jitter aside), after which
 // the child exits naturally, the master fd is released, and the host event
 // loop drains (the fixture never calls process.exit on its success path).
+//
+// 日本語
+// park フィクスチャは、上限付きの一時停止保持（bounded pause hold）に対する Bun 側の回帰テスト:
+// 本物の Bun ランタイム上で、一時停止中に設定上限を超える大量出力（flood）があった場合、失敗させるのではなく
+// 読み取りを「駐車（park）」しなければならない。すなわち、エラーなし・子は生存して write でブロック・
+// 保持量は上限以内で増え続けない・一時停止中は何も配送しない。そして resume() でストリーム全体を
+// 欠落も重複もなく配送し（OS の pty による CR の揺らぎは除く）、その後に子が自然に終了し、マスター fd が解放され、
+// ホストのイベントループが空になって終われること（フィクスチャは成功経路で process.exit を呼ばない）。
+// 【補足】フィクスチャ内では 128 KiB の保持上限で 20 万行を出力させ、pty.stats.readParked が true になるのを待つ。
+// macOS の pty ドライバーは LF の前に余分な CR を出すことがあるので、比較前に連続する CR を 1 つにまとめている。
 const parkFixtureSource = `
 import * as fs from 'node:fs';
 import { loadPty } from ${JSON.stringify(getPtyModulePath)};
@@ -222,6 +261,14 @@ console.log(
 // for real native exits, kill the child tree, release the master fd, and
 // leave the host event loop free to drain (the fixture never calls
 // process.exit on its success path).
+//
+// 日本語
+// write-limit フィクスチャは、上限付きの書き込みキューに対する Bun 側の回帰テスト: 設定上限を超える入力の
+// 連続書き込みは、構造化された QWEN_PTY_WRITE_LIMIT エラー「ちょうど 1 回」に収束し、onExit は本物のネイティブ終了の
+// ためにとっておき（呼ばない）、子プロセスツリーを kill し、マスター fd を解放し、ホストのイベントループが
+// 空になって終われる状態にしなければならない（フィクスチャは成功経路で process.exit を呼ばない）。
+// 【補足】`sleep 30` の子は入力を読まないので、4 KiB ずつの書き込みがキューに溜まり、64 KiB の上限で失敗する。
+// beforeFailure には失敗直前のキュー量を記録し、「本当に書き込み中のデータがキューにあった」ことの証拠にする。
 const writeLimitFixtureSource = `
 import * as fs from 'node:fs';
 import { loadPty } from ${JSON.stringify(getPtyModulePath)};
@@ -345,6 +392,16 @@ console.log(
 // the qwen-bun-pty backend, under Node through the wrapper it must match.
 // Bun rows run only where an interpreter is installed (BUN_TEST_BIN).
 // The Node leg runs everywhere; a skipped Bun row is not compatibility evidence.
+//
+// 日本語
+// paused-exit フィクスチャは P1/P2 の回帰テスト: バックエンドが一時停止中に子が終了（またはキャンセル）しても、
+// onExit をちょうど 1 回配送し、マスター fd を閉じ、そして（フィクスチャは成功経路で process.exit を呼ばないので）
+// ホストのイベントループが空になって終われなければならない。同じフィクスチャを両方のインタープリターで実行する:
+// Bun では qwen-bun-pty バックエンド経由、Node では、Bun 版が挙動を一致させるべき対象であるラッパー経由。
+// Bun の行は（BUN_TEST_BIN で）インタープリターがインストールされている場合のみ実行する。
+// Node 側はどこでも実行する。スキップされた Bun の行は互換性の証拠にはならない。
+// 【補足】フィクスチャ内の「一時停止の判定役（oracle）」: 子が終了 1 秒前に書く TAIL_AFTER は、一時停止中は
+// 保持され、保持領域ごと破棄されるので配送されないはず。これを確認しないと、pty.pause() を消しても通ってしまう。
 const pausedExitFixtureSource = `
 import * as fs from 'node:fs';
 import { loadPty } from ${JSON.stringify(getPtyDistPath)};
@@ -412,6 +469,13 @@ console.log(
 // between them land on top of in-flight master-fd reads, and the full stream
 // must come out byte-exact and line-complete on every runtime. As above, the
 // Bun leg runs only where a Bun binary is installed.
+//
+// 日本語
+// toggle フィクスチャは F1 の回帰テスト: 間を空けない pause/resume の切り替えが、実行中のマスター fd の読み取りに
+// 重なっても、ストリーム全体がどのランタイムでもバイト単位で正確かつ行が欠けずに出てこなければならない。
+// 上と同様、Bun 側は Bun のバイナリがインストールされている場合のみ実行する。
+// 【補足】5000 行の出力中に pause()/resume() を 300 回連続で呼び、最終的な出力が期待値と完全一致するかを確認する。
+// 読み取り途中の切り替えでデータが重複・欠落・順序入れ替わりを起こす競合状態を検出するためのテスト。
 const toggleFixtureSource = `
 import { loadPty } from ${JSON.stringify(getPtyDistPath)};
 
@@ -474,6 +538,9 @@ console.log(
 );
 `;
 
+// 【補足】以下の各 describe は、対応するフィクスチャを一時ディレクトリへ書き出し（beforeEach）、
+// spawnSync でランタイム（bun または node）に実行させ、終了コードと標準出力の JSON を検証する。
+// spawnSync の timeout（55 秒）を it のタイムアウト（60 秒）より短くし、ハング時もテストが確実に失敗するようにしている。
 describe.skipIf(!bunAvailable || process.platform === 'win32')(
   'PTY under the real Bun runtime',
   () => {
@@ -514,7 +581,7 @@ describe.skipIf(!bunAvailable || process.platform === 'win32')(
         expect(parsed.pid).toBe(true);
         expect(parsed.cols).toBe(100);
         expect(parsed.rows).toBe(40);
-        expect(parsed.exit.signal).toBe(1);
+        expect(parsed.exit.signal).toBe(1); // 【補足】SIGHUP はシグナル番号 1
       },
     );
   },
@@ -565,6 +632,8 @@ describe.skipIf(!bunAvailable || process.platform === 'win32')(
         expect(parsed.fd).toBe('closed(EBADF)');
         // Reaching a spawnSync result at all proves the host drained: the
         // fixture never calls process.exit on its success path.
+        // 日本語: spawnSync の結果が得られた時点で、ホストのイベントループが空になって終われたことの証明になる:
+        // フィクスチャは成功経路で process.exit を呼ばないため（何かが残っていれば終わらずタイムアウトする）。
       },
     );
   },
@@ -615,11 +684,15 @@ describe.skipIf(!bunAvailable || process.platform === 'win32')(
         expect(parsed.writeQueuedBytes).toBe(0);
         // Reaching a spawnSync result at all proves the host drained: the
         // fixture never calls process.exit on its success path.
+        // 日本語: spawnSync の結果が得られた時点で、ホストが処理を終えて終了できたことの証明になる:
+        // フィクスチャは成功経路で process.exit を呼ばない。
       },
     );
   },
 );
 
+// 【補足】以下の 2 つは Node（本家 @lydell/node-pty のラッパー）と Bun（qwen-bun-pty）の両方で同じフィクスチャを
+// 実行し、挙動が一致することを確認する。it.each のテスト名にある $name は各要素の name プロパティに置き換わる。
 describe.skipIf(process.platform === 'win32')(
   'paused-exit lifecycle on every runtime',
   () => {
@@ -665,6 +738,8 @@ describe.skipIf(process.platform === 'win32')(
         expect(parsed.fd).toBe('closed(EBADF)');
         // Reaching a spawnSync result at all proves the host drained: the
         // fixture never calls process.exit on its success path.
+        // 日本語: spawnSync の結果が得られた時点で、ホストが処理を終えて終了できたことの証明になる:
+        // フィクスチャは成功経路で process.exit を呼ばない。
       },
     );
   },

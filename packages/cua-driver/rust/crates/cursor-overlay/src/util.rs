@@ -12,6 +12,11 @@
 //! 今後 Wayland ネイティブ版や X11 v2 などへ移植する
 //! ときにも、同じ基本計算を導出し直さずに再利用できる。
 
+// 【補足】このファイルの役割:
+// - 各 OS のオーバーレイ描画で共有する小さな数学ヘルパー（現状は rotate_toward() のみ）。
+// - 【注意: 実装との差異】上のモジュール説明・下の関数説明は「各 OS の描画ループが使う」とあるが、
+//   基準コミット時点で rust/ 配下に rotate_toward の呼び出し元は見当たらない（テストのみ）。
+//   現在の render_state.rs は、カーソルの向き（heading）を経路のサンプル結果から直接設定している。
 /// Rotate the `current` angle toward `desired` by at most `max_step` radians
 /// per call, normalising both inputs to (-π, π].
 ///
@@ -28,6 +33,9 @@
 /// 使う。Windows と Linux は同じ Motion 設定で変化速度を
 /// 調整しているため、定数も含めて同じ挙動が必要になる。
 pub fn rotate_toward(current: f64, desired: f64, max_step: f64) -> f64 {
+    // 【補足】例: current = 170°, desired = -170° のとき、差は -340° だが 360° 足して +20° とし、
+    // 遠回り（-340°）ではなく近い方（+20°）へ回す。そのうえで 1 回の回転量を ±max_step に制限する。
+    // 戻り値は正規化しない（current + 差分）ので、±π を少し超えた値を返すことがある。
     let mut diff = desired - current;
     while diff > std::f64::consts::PI {
         diff -= 2.0 * std::f64::consts::PI;
@@ -38,6 +46,8 @@ pub fn rotate_toward(current: f64, desired: f64, max_step: f64) -> f64 {
     current + diff.clamp(-max_step, max_step)
 }
 
+// 【補足】テスト: 角度が一致していれば動かない／1 回の回転量が max_step で頭打ちになる／
+// ±π の境界をまたぐ近道を正方向・負方向のどちらでも選ぶ、を検証する。
 #[cfg(test)]
 mod tests {
     use super::*;

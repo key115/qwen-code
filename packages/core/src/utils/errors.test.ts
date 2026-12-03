@@ -15,20 +15,36 @@ import {
   wrapLazyModuleLoadError,
 } from './errors.js';
 
-/** An Error with a Node-style `code`, like undici's syscall errors. */
+// 【補足】このファイルの役割: errors.ts のエラー処理ユーティリティの単体テスト。
+// - getErrorMessage: 任意の値（Error・プレーンオブジェクト・文字列等）から表示用メッセージを作る。
+//   `cause`（原因エラー）の連鎖を辿り、ECONNREFUSED などの根本原因をメッセージに付け足し、1000 文字で切り詰める。
+//   LLM API 接続失敗時に「Connection error.」だけでなく原因が分かるようにするためのもの。
+// - isAbortError: ユーザーによる中断（Esc キャンセル等）を判定する。中断はリトライ対象外として扱われるため、
+//   接続エラーなどを誤って中断と判定しないことが重要。
+// - isNodeError / getModuleNotFoundError / wrapLazyModuleLoadError: Node.js の code 付きエラーや、
+//   バックグラウンド更新後に遅延 import したモジュールが見つからない場合の判定・ラップ
+//   （packages/core/src/core/contentGenerator.ts や tools/mcp-client.ts で使用）。
+// 【補足】JavaScript の Error は ES2022 から `new Error(msg, { cause })` で原因エラーを保持できる
+// （Java の Throwable の cause に相当）。
+
+/** An Error with a Node-style `code`, like undici's syscall errors. （undici のシステムコールエラーのような、Node 形式の `code` を持つ Error。） */
 const coded = (message: string, code: string) =>
   Object.assign(new Error(message), { code });
 
-/** An Error whose `name` is overridden, like DOMException-style errors. */
+/** An Error whose `name` is overridden, like DOMException-style errors. （DOMException 形式のエラーのように `name` を上書きした Error。） */
 const named = (message: string, name: string) =>
   Object.assign(new Error(message), { name });
 
-/** OpenAI's `Connection error.` wrapping undici's `fetch failed` over `cause`. */
+/** OpenAI's `Connection error.` wrapping undici's `fetch failed` over `cause`. （undici の `fetch failed` を `cause` で包んだ、OpenAI SDK の `Connection error.` を再現する。） */
 const connectionError = (cause: unknown) =>
   new Error('Connection error.', {
     cause: new TypeError('fetch failed', { cause }),
   });
 
+// 【補足】getErrorMessage が cause の連鎖を辿って根本原因を表示する挙動のテスト群。
+// 形式は「外側メッセージ (cause: 原因)」。AggregateError（複数エラーの集合）、空メッセージで code だけの原因、
+// 循環した cause、外側と同一メッセージの原因（重複表示しない）、プレーンオブジェクトのエラー
+// （JSON-RPC 形式の { code, message } など）、JSON 化できない循環オブジェクトなどの境界を確認する。
 describe('getErrorMessage cause unwrapping', () => {
   it('returns the plain message when there is no cause', () => {
     expect(getErrorMessage(new Error('boom'))).toBe('boom');
@@ -175,6 +191,8 @@ describe('getErrorMessage cause unwrapping', () => {
   });
 });
 
+// 【補足】isAbortError は次のいずれかで「中断」と判定する: name が 'AbortError'、code が 'ABORT_ERR'、
+// または OpenAI / Anthropic SDK の APIUserAbortError。それ以外（タイムアウト・接続エラー等）は false。
 describe('isAbortError', () => {
   it('should return true for DOMException-style AbortError', () => {
     const abortError = named('The operation was aborted', 'AbortError');
@@ -223,10 +241,20 @@ describe('isAbortError', () => {
   // Both SDK cases assert the requirement (the name-based branch can't match)
   // rather than the SDK-internal `.name === 'Error'`, which would break if
   // OpenAI/Anthropic ever set a name without changing the correct behavior.
+  //
+  // 日本語
+  // 2 つの SDK のケースはどちらも、SDK 内部の `.name === 'Error'` という実装詳細ではなく
+  // 「要件」（name に基づく分岐では一致しえないこと）を検証している。前者を検証すると、
+  // OpenAI/Anthropic が将来 name を設定した場合に、正しい挙動は変わらないのにテストが壊れてしまうため。
   it('should return true for the OpenAI SDK APIUserAbortError (user cancel)', () => {
     // The OpenAI SDK is the request path for auth_type=openai; a user cancel
     // surfaces as APIUserAbortError. It does not set `.name` (stays 'Error')
     // and has no ABORT_ERR code, so the checks above miss it.
+    //
+    // 日本語
+    // auth_type=openai のときリクエストは OpenAI SDK を通り、ユーザーのキャンセルは
+    // APIUserAbortError として現れる。このクラスは `.name` を設定せず（'Error' のまま）、
+    // ABORT_ERR コードも持たないので、上のチェックだけでは検出できない。
     const error = new APIUserAbortError({ message: 'Request was aborted.' });
     expect(error.name).not.toBe('AbortError');
     expect(isAbortError(error)).toBe(true);
@@ -236,6 +264,11 @@ describe('isAbortError', () => {
     // Both SDKs this package depends on are Stainless-generated and share the
     // abort class name, so the same check covers auth_type=anthropic. Pinned so
     // the cross-SDK coverage is intentional rather than incidental.
+    //
+    // 日本語
+    // このパッケージが依存する 2 つの SDK はどちらも Stainless で自動生成されており、中断クラスの
+    // 名前が共通なので、同じチェックで auth_type=anthropic もカバーできる。SDK をまたいだ対応が
+    // 偶然ではなく意図的なものだと分かるよう、テストで固定している。
     const error = new AnthropicAPIUserAbortError({
       message: 'Request was aborted.',
     });
@@ -247,6 +280,10 @@ describe('isAbortError', () => {
     // Guards the abort match against being broadened (e.g. to any `API*`
     // class): a transient connection failure must stay retryable, not be
     // reported as a user cancellation.
+    //
+    // 日本語
+    // 中断判定が（例えば `API*` クラス全般へと）広げられてしまうのを防ぐ。一時的な接続失敗は
+    // リトライ可能なままでなければならず、ユーザーのキャンセルとして報告してはいけない。
     const error = new APIConnectionError({ message: 'Connection error.' });
 
     expect(error.constructor.name).toBe('APIConnectionError');
@@ -254,6 +291,8 @@ describe('isAbortError', () => {
   });
 });
 
+// 【補足】isNodeError は「Error のインスタンスであり、かつ code プロパティを持つ」かを判定する型ガード。
+// プレーンオブジェクト { code } は Error ではないので false になる。
 describe('isNodeError', () => {
   it('should return true for Error with code property', () => {
     expect(isNodeError(coded('File not found', 'ENOENT'))).toBe(true);
@@ -270,6 +309,9 @@ describe('isNodeError', () => {
   });
 });
 
+// 【補足】getModuleNotFoundError は、エラー自身または cause 連鎖の中から code が ERR_MODULE_NOT_FOUND の
+// Error を探して返す（見つからなければ undefined）。CLI 実行中にバックグラウンドで更新され、
+// 遅延 import（動的 import()）するチャンクファイルが消えた状況を検出するために使う。
 describe('getModuleNotFoundError', () => {
   it('finds ERR_MODULE_NOT_FOUND on the error itself or in its cause chain', () => {
     const missing = coded(
@@ -294,6 +336,9 @@ describe('getModuleNotFoundError', () => {
   });
 });
 
+// 【補足】wrapLazyModuleLoadError は、モジュール欠落エラーなら「バックグラウンドで更新されたので再起動して
+// ください」という利用者向けメッセージの Error に包み直し（元のエラーは cause に保持）、それ以外のエラーは
+// そのまま返す。分かりにくい「Cannot find module」をユーザーに見せないための処理。
 describe('wrapLazyModuleLoadError', () => {
   it('asks for a restart and keeps the missing-module error as cause', () => {
     const missing = coded(
@@ -321,6 +366,9 @@ describe('wrapLazyModuleLoadError', () => {
 describe('getErrorMessage length cap', () => {
   // `MAX_STRINGIFIED_ERROR_MESSAGE_LENGTH` is 1000 and is not exported; the
   // truncated form is the first 997 characters plus an ellipsis.
+  // （`MAX_STRINGIFIED_ERROR_MESSAGE_LENGTH` は 1000 で export されていない。切り詰め後の形は
+  // 先頭 997 文字＋省略記号 '...'。）
+  // 【補足】API のエラーレスポンス本文など巨大なメッセージが UI やログを埋め尽くさないための上限。
   const CAP = 1000;
   const big = 'x'.repeat(5000);
 
@@ -334,6 +382,10 @@ describe('getErrorMessage length cap', () => {
   // The cap used to depend on things unrelated to length: the same string was
   // capped in every other shape and uncapped only for a bare Error. Each of
   // these is the same message reached by a different branch.
+  //
+  // 日本語
+  // 以前は上限が長さと無関係な要素に左右されていた: 同じ文字列でも、他のすべての形では切り詰められるのに、
+  // 素の Error のときだけ切り詰められなかった。以下はどれも同じメッセージが異なる分岐を通るケース。
   it.each([
     ['bare Error', () => new Error(big)],
     ['Error with a distinct cause', () => new Error(big, { cause: 'boom' })],
@@ -349,6 +401,8 @@ describe('getErrorMessage length cap', () => {
 
   // Guards against over-correcting: a message inside the limit must come back
   // whole, with no ellipsis. Passes both before and after the change.
+  // （修正のしすぎを防ぐ: 上限以内のメッセージは省略記号なしでそのまま返らなければならない。
+  // このテストは修正の前後どちらでも通る。）
   it.each([
     ['short', 'boom'],
     ['exactly at the cap', 'y'.repeat(CAP)],

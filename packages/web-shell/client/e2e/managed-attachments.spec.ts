@@ -1,9 +1,20 @@
+// 【補足】このファイルの役割: Managed モード（Java 製の managed-agent-server を
+// バックエンドにする ManagedAgentWebShell）で、コンポーザーの添付ファイル機能を E2E 検証する。
+// 画面は fixtures/managed-usability.html（ManagedAgentWebShell を描画するだけのページ）を使い、
+// バックエンド API（/api/agent/web-shell/v1/**）はすべて page.route() で偽装する。
+// 添付には 2 種類ある:
+// - attach: ファイル内容をメッセージ本体に埋め込む（テキストは input_file、画像は input_image として送信）
+// - upload: ワークスペース（作業ディレクトリ）へファイルをアップロードし、メッセージにはパスだけを書く
+// セッションの capabilities.inputAttachments が false なら添付 UI 自体を出さないことも確認する。
 import { expect, test } from '@playwright/test';
 import type { JavaAgentSession } from '../components/managed/java-managed-agent-client';
 
 const SESSION_ID = 'managed-attach-session';
 const SCOPE_REVISION = 'rev-1';
 
+// 【補足】Java サーバーが返すセッション情報のテスト用データ。
+// bound=true ならワークスペース（ws-a）に紐づいたセッション、false なら未紐づけ（ワークスペースなし）。
+// `as JavaAgentSession` は型アサーション（Java のキャストに近いが実行時チェックは無い）。
 function sessionSummary(
   inputAttachments: boolean,
   bound: boolean,
@@ -34,6 +45,8 @@ function sessionSummary(
   } as JavaAgentSession;
 }
 
+// 【補足】テスト中にバックエンドへ届いた要求の記録。submits = ターン送信、uploads = アップロード、
+// fileQueries = ワークスペースのファイル一覧取得、unexpected = 偽装していない（想定外の）パス。
 interface Captured {
   submits: {
     sessionId: string;
@@ -44,6 +57,12 @@ interface Captured {
   unexpected: string[];
 }
 
+// 【補足】Managed API を一括で偽装する。パスの末尾で分岐し、それぞれ最小限の応答を返す。
+// - /files/upload: 本文のバイト数とクエリを記録し、アップロード完了を返す
+// - /workspaces/files/query: maxUploadBytes を指定したときだけ応答に含める（アップロード可否の判断材料）
+// - /turns/submit: 送信内容を記録し、202 Accepted を返す
+// - 上記以外の未知のパスは unexpected に記録して 500 を返す（テスト末尾で空であることを確認し、
+//   想定外の API 呼び出しを見逃さないため）
 async function mockManagedRoutes(
   page: import('@playwright/test').Page,
   options: {
@@ -185,6 +204,8 @@ async function mockManagedRoutes(
   return captured;
 }
 
+// 【補足】フィクスチャページを開き、コンポーザーのエディター（CodeMirror の .cm-content）が出るまで待つ。
+// pageerror（ページ内の未捕捉例外）も集め、各テストの最後で空であることを確認する。
 async function openSession(page: import('@playwright/test').Page) {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -194,6 +215,8 @@ async function openSession(page: import('@playwright/test').Page) {
   return { editor, errors };
 }
 
+// 【補足】コンポーザーの「+」メニュー → File → attach/upload を選び、ファイル選択ダイアログ（filechooser）に
+// ファイルを渡す。waitForEvent はクリックより前に開始しておかないとイベントを取り逃がす。
 async function pickComposerFile(
   page: import('@playwright/test').Page,
   entry: 'attach' | 'upload',
@@ -207,6 +230,8 @@ async function pickComposerFile(
   await chooser.setFiles(file);
 }
 
+// 【補足】テキストファイルを attach すると、送信内容が [input_text（本文）, input_file（ファイル名・MIME・中身）]
+// の 2 ブロックになることを検証する。
 test('Managed composer encodes an attached text file into the submitted input @smoke', async ({
   page,
 }) => {
@@ -239,6 +264,7 @@ test('Managed composer encodes an attached text file into the submitted input @s
   expect(errors).toEqual([]);
 });
 
+// 【補足】PNG（1x1 ピクセル）を attach すると、input_image（base64 データ）として送信されることを検証する。
 test('Managed composer encodes an attached PNG into the submitted input @smoke', async ({
   page,
 }) => {
@@ -258,6 +284,8 @@ test('Managed composer encodes an attached PNG into the submitted input @smoke',
   });
   // Images render as a thumbnail strip with a remove control, not as a
   // named file card in the attachments container.
+  // 日本語
+  // 画像は添付コンテナー内の名前付きファイルカードではなく、削除ボタン付きのサムネイル列として表示される。
   await expect(
     page.getByRole('button', { name: 'Remove image' }),
   ).toBeVisible();
@@ -276,6 +304,8 @@ test('Managed composer encodes an attached PNG into the submitted input @smoke',
   expect(errors).toEqual([]);
 });
 
+// 【補足】ワークスペースに紐づかないセッションでも attach（内容の埋め込み）は使えること、
+// その際ワークスペース関連の API（ファイル一覧・アップロード）を一切呼ばないことを検証する。
 test('Managed composer encodes an attached text file on an unbound Session @smoke', async ({
   page,
 }) => {
@@ -310,6 +340,9 @@ test('Managed composer encodes an attached text file on an unbound Session @smok
   expect(errors).toEqual([]);
 });
 
+// 【補足】upload を選ぶと、ワークスペースへファイルがアップロードされ（sessionId・path・
+// expectedScopeRevision 付き）、送信テキストには「Uploaded Workspace files」とパスの参照が入ることを検証する。
+// expectedScopeRevision は、ファイル一覧取得時のリビジョンと一致するときだけ書き込ませる楽観的排他制御【推測】。
 test('Managed composer uploads a picked file to the Workspace and references its path @smoke', async ({
   page,
 }) => {
@@ -321,6 +354,9 @@ test('Managed composer uploads a picked file to the Workspace and references its
   await expect.poll(() => captured.fileQueries.length).toBeGreaterThan(0);
   // Type first: the upload inserts its reference into the editor, and a
   // later fill() would replace the reference along with the draft text.
+  // 日本語
+  // 先に入力する: アップロードはエディターへ参照を挿入するので、後から fill() すると
+  // 下書き文と一緒に参照まで置き換えてしまう。
   await editor.fill('use the uploaded file');
   await pickComposerFile(page, 'upload', {
     name: 'data.bin',
@@ -347,6 +383,8 @@ test('Managed composer uploads a picked file to the Workspace and references its
   expect(errors).toEqual([]);
 });
 
+// 【補足】inputAttachments 機能が無いセッションでは attach/upload のメニュー項目が出ず、
+// 送信はテキストだけになることを検証する。「+」ボタン自体が出ない場合もあるので両方の分岐を用意している。
 test('Managed composer hides attachment affordances without the inputAttachments capability @smoke', async ({
   page,
 }) => {
@@ -358,6 +396,9 @@ test('Managed composer hides attachment affordances without the inputAttachments
     await trigger.click();
     // Prove the menu actually opened before asserting the absence of the
     // attachment entries; a silent click failure must not pass vacuously.
+    // 日本語
+    // 添付項目が無いことを確かめる前に、メニューが本当に開いたことを証明する。クリックが黙って
+    // 失敗した場合に、テストが空振りで合格してしまってはならない。
     await expect(page.getByRole('menu')).toBeVisible();
     await expect(page.getByTestId('composer-add-menu-file-attach')).toHaveCount(
       0,

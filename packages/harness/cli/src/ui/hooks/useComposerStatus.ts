@@ -32,6 +32,16 @@ import {
  * A hook that encapsulates complex status and action-required logic for the Composer.
  */
 // Composer のステータス判定と、ユーザーの操作が必要かどうかの判定をまとめるフック。
+// 【補足】このファイルの役割: 画面下部の入力エリア（Composer）とステータス行（StatusRow）の表示を決めるための
+// 派生値をまとめて計算するフック。
+// - 呼び出し元: components/Composer.tsx、components/StatusRow.tsx。
+// - 主な戻り値:
+//   hasPendingActionRequired: ツール承認・コマンド確認・認証同意・拡張機能更新の確認・カスタムダイアログなど、
+//     ユーザーの操作待ちがあるか（あれば入力欄を隠したりスピナーを止めたりする）。
+//   showLoadingIndicator: スピナーを出すか（streamingUtils.ts の shouldShowLoadingIndicator()）。
+//   modeContentObj: YOLO / dontAsk / acceptEdits など、注意が必要な権限モードの短い表示文字列と色。
+//   showMinimalContext / atBlockingLimit: コンテキストウィンドウの使用量が多い／上限に達したか（トークン管理の警告用）。
+//   showTips / showWit: 待機中に表示するヒント・ユーモア文の種類（設定 ui.loadingPhrases による）。
 export const useComposerStatus = () => {
   const themeRevision = useThemeRevision();
   const uiState = useUIState();
@@ -104,6 +114,9 @@ export const useComposerStatus = () => {
     getUiText,
   ]);
 
+  // 【補足】直前のプロンプトのトークン数と、現在のモデルの実効コンテキストウィンドウ（最大入力トークン数）を比べて、
+  // 使用率が高いか・上限に達したかを判定する（../utils/contextUsage.ts）。上限に達した場合、Composer は警告を出し、
+  // エージェントループ側はまず自動圧縮を試み、それでも超えていればリクエストを拒否する。
   const contextModel = uiState.currentModel || config.getModel();
   const listed = useModel(config, contextModel);
   const effectiveContextWindow = config.getEffectiveContextWindow(

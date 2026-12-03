@@ -5,6 +5,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: MCP SDK の HTTP トランスポートに渡す OAuthClientProvider の実装。
+// SDK はリクエストのたびに tokens() でアクセストークンを取得し、401 を受けたりトークンが
+// 期限切れなら自分でリフレッシュして saveTokens() を呼ぶ。このクラスはその保存・取得を
+// OS キーチェーン等の永続ストレージ（../../oauth-token-storage.ts）に橋渡しする。
+// - 生成元: ../httpPreparation.ts（OAuth 設定のある HTTP 接続を準備するとき、authProvider として渡す）。
+// - 対話的なブラウザ認証（redirectToAuthorization）は行わない。初回サインインは ./provider.ts の
+//   MCPOAuthProvider.authenticate() が担当し、ここは「既にあるトークンの供給と更新」専門。
+// - 難所は並行性: 複数リクエストの同時取得、他プロセス・他経路での再サインインや削除と競合しても、
+//   古いトークンで新しい状態を上書きしないよう「世代番号（generation）」と「手渡したトークン
+//   （handedOut）」で管理している。
 import type {
   OAuthClientInformationContext,
   OAuthClientMetadata,
@@ -22,6 +32,10 @@ import { BRAND_PROTOCOL_NAMESPACE } from '../../../config/brand.js';
 /**
  * Dynamically provides OAuth tokens to the SDK transport on every request,
  * enabling automatic token refresh when tokens expire mid-session.
+ *
+ * 日本語
+ * リクエストのたびに SDK のトランスポートへ OAuth トークンを動的に提供し、セッション途中で
+ * トークンが期限切れになっても自動更新できるようにする。
  */
 export class McpOAuthTokenProvider implements OAuthClientProvider {
   private readonly mcpAuthProvider: MCPOAuthProvider;
@@ -30,9 +44,9 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
   private cacheExpiresAt = 0;
   private cachedClientId?: string;
   private cachedClientIssuer?: string;
-  /** Bumped by every save and clear; see {@link fetchTokens}. */
+  /** Bumped by every save and clear; see {@link fetchTokens}. （保存・削除のたびに増える世代番号。{@link fetchTokens} 参照） */
   private generation = 0;
-  /** The fetch in progress, shared by concurrent callers. */
+  /** The fetch in progress, shared by concurrent callers. （進行中の取得処理。同時に呼んだ呼び出し元で共有する） */
   private pending?: Promise<StoredOAuthTokens | undefined>;
   /**
    * The token behind what {@link tokens} last handed out, taken as the one
@@ -40,12 +54,25 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
    * late one can then be matched to a token handed out after it began. The
    * stored-state check bounds the damage: only a token this instance handed
    * out can be replaced or removed.
+   *
+   * 日本語
+   * {@link tokens} が最後に手渡したもの（の元になったトークン）。SDK のリフレッシュはこのトークンを
+   * 起点に始まったものとみなす。SDK は 2 つのリフレッシュを同時に走らせることがあり、遅れて
+   * 終わった方が、それが始まった後に手渡されたトークンと対応付けられてしまう可能性がある。
+   * 保存済み状態との照合で被害を限定している: このインスタンスが手渡したトークンだけが
+   * 置き換え・削除の対象になる。
    */
   private handedOut?: OAuthToken;
 
   // Must be truthy so the SDK treats this as an interactive-flow provider
   // and reaches the refresh_token path in authInternal(). Never used for
   // actual redirection (redirectToAuthorization is a no-op).
+  //
+  // 日本語
+  // SDK にこれを対話型フローのプロバイダーとして扱わせ、authInternal() の refresh_token 経路まで
+  // 到達させるため、真値（空でない値）でなければならない。実際のリダイレクトには使われない
+  // （redirectToAuthorization は何もしない）。
+  // 【補足】urn: 形式のダミー URI。
   readonly redirectUrl = `urn:${BRAND_PROTOCOL_NAMESPACE}:oauth:token-provider`;
 
   readonly clientMetadata: OAuthClientMetadata;
@@ -72,6 +99,20 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
    * tokens and reading the OS keychain each time is costly. That is only an
    * optimisation: every save and clear drops it, and nothing decides
    * validity from it.
+   *
+   * 日本語
+   * 今使うべきトークン。同時に呼ばれても 1 回の取得を共有するので、複数のリクエストの最中に
+   * 期限切れになったトークンも更新は 1 回で済む。取得中に保存や削除が一度も入らなかった場合に
+   * 限り、そのトークンを有効とみなす。変更があればストレージを読み直し、変更が続くようなら
+   * 諦める（古いトークンを返すよりは、トークンなしを返す）。
+   *
+   * 結果は短時間キャッシュもする。トランスポートのリクエストのたびにトークンを求められ、毎回
+   * OS のキーチェーンを読むのは高コストだから。ただしこれは最適化にすぎない: 保存や削除の
+   * たびに破棄され、有効性の判断にキャッシュは使わない。
+   *
+   * 【補足】`this.pending ??= ...` は「pending が null/undefined のときだけ代入」する演算子。
+   * これにより同時呼び出しは同じ Promise を await する（シングルフライト化）。
+   * キャッシュの有効期間は handOut() で設定する 60 秒。
    */
   async tokens(
     _ctx?: OAuthClientInformationContext,
@@ -84,6 +125,8 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
     return this.pending;
   }
 
+  // 【補足】取得処理を開始し、完了時（成功・失敗とも）に pending をクリアする。
+  // `this.pending === pending` の確認は、その間に別の取得が始まっていた場合に消さないため。
   private readTokens(): Promise<StoredOAuthTokens | undefined> {
     const pending = this.fetchTokens().finally(() => {
       if (this.pending === pending) this.pending = undefined;
@@ -91,7 +134,10 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
     return pending;
   }
 
-  /** One fetch: a preemptive refresh on the first attempt, then storage. */
+  /** One fetch: a preemptive refresh on the first attempt, then storage. （1 回分の取得。初回の試行では先回りの更新を行い、その後はストレージから読む） */
+  // 【補足】最大 3 回試行する。各試行の開始時の世代番号を控え、取得後も変わっていなければ
+  // （= 途中で saveTokens/invalidateCredentials が走っていなければ）結果を採用する。
+  // 変わっていたら、その古い結果は捨てて読み直す。
   private async fetchTokens(): Promise<StoredOAuthTokens | undefined> {
     for (let attempt = 0; attempt < 3; attempt++) {
       const generation = this.generation;
@@ -99,6 +145,8 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
         (attempt === 0 ? await this.refreshedToken() : undefined) ??
         (await this.tokenStorage.getCredentials(this.serverName))?.token;
       // No await from this check on: nothing can change before it is used.
+      // 日本語: この確認以降は await しないので、使うまでの間に何も変わり得ない。
+      // 【補足】JavaScript はシングルスレッドで、await しない区間は他の処理に割り込まれない。
       this.signal?.throwIfAborted();
       if (generation === this.generation) return this.handOut(token);
     }
@@ -113,6 +161,13 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
    * returned: it may not have been saved. Undefined when there is no valid
    * token; what is stored then still goes to the SDK, as an expired token
    * with a refresh token lets it refresh.
+   *
+   * 日本語
+   * 先回りの更新（refresh ロックによりプロセス間でも安全）。返ってきたものをそのまま使うが、
+   * 保存済みとは限らない。有効なトークンが無ければ undefined。その場合も保存済みのものは
+   * SDK に渡される（期限切れでもリフレッシュトークンがあれば SDK が更新できるため）。
+   * 【補足】更新失敗は致命的ではないのでログのみ。ただし中断（abort）なら例外として伝える。
+   * `...(cond ? [x] : [])` は「条件を満たすときだけ引数を追加する」スプレッドのイディオム。
    */
   private async refreshedToken(): Promise<OAuthToken | undefined> {
     try {
@@ -132,7 +187,10 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
     }
   }
 
-  /** Converts, caches and records `token` as handed out. Synchronous. */
+  /** Converts, caches and records `token` as handed out. Synchronous. （`token` を SDK 形式に変換してキャッシュし、手渡し済みとして記録する。同期処理） */
+  // 【補足】トークンが無い、または期限切れかつリフレッシュトークンも無い場合は使い物にならないので
+  // キャッシュを無効化して undefined。アプリ内部形式（camelCase、expiresAt はミリ秒の絶対時刻）から
+  // SDK / OAuth 標準形式（snake_case、expires_in は残り秒数）へ変換する。
   private handOut(
     token: OAuthToken | undefined,
   ): StoredOAuthTokens | undefined {
@@ -171,6 +229,8 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
     return sdkTokens;
   }
 
+  // 【補足】SDK がトークン更新時に使うクライアント情報（client_id と発行者 issuer）を返す。
+  // 優先順: メモリキャッシュ → 保存済み認証情報 → 設定の clientId。無ければ undefined。
   async clientInformation(
     _ctx?: OAuthClientInformationContext,
   ): Promise<StoredOAuthClientInformation | undefined> {
@@ -193,6 +253,7 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
     return undefined;
   }
 
+  // 【補足】SDK が動的クライアント登録などで得た client_id を保存するときに呼ぶ。
   saveClientInformation(
     clientInformation: StoredOAuthClientInformation,
     ctx?: OAuthClientInformationContext,
@@ -207,6 +268,8 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
     );
   }
 
+  // 【補足】SDK がトークンを更新した後に呼ぶ。SDK 形式 → アプリ内部形式へ変換し、
+  // 「手渡した元トークンが今もストレージにある場合に限り」置き換える（saveRefreshedToken）。
   async saveTokens(
     tokens: StoredOAuthTokens,
     ctx?: OAuthClientInformationContext,
@@ -232,6 +295,11 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
     // The SDK refreshed the token it was handed, so that is the one these
     // replace: when the stored one is no longer it — cleared or signed in
     // again meanwhile — that is the newer state and nothing is saved.
+    //
+    // 日本語
+    // SDK は手渡されたトークンを更新したのだから、置き換えるべきはそのトークン。保存済みのものが
+    // もうそれでない（その間に削除された、または再サインインされた）なら、そちらが新しい状態なので
+    // 何も保存しない。
     const refreshedFrom = this.handedOut;
     if (!refreshedFrom) {
       runLogger.debug(
@@ -264,6 +332,8 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
     } finally {
       // The SDK refreshed because the cached token was rejected; it is no
       // use whether or not the new one was stored.
+      // 日本語: SDK が更新したのはキャッシュ中のトークンが拒否されたから。新しいトークンが保存
+      // されたかどうかに関係なく、キャッシュはもう役に立たない。
       this.invalidateCache();
     }
   }
@@ -273,6 +343,9 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
   ): Promise<void> {
     // The SDK calls this when the server rejected the credentials it was
     // handed, so those are what go — not a sign-in made since.
+    // 日本語: SDK がこれを呼ぶのは、手渡した認証情報がサーバーに拒否されたとき。だから消すのは
+    // その認証情報であり、その後に行われたサインインではない。
+    // 【補足】scope は消す範囲: 'all' = すべて、'client' = クライアント情報、'tokens' = トークン など。
     const rejected = this.handedOut;
     try {
       if ((scope === 'all' || scope === 'tokens') && rejected) {
@@ -280,6 +353,7 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
       }
     } finally {
       // A clear that failed still ends what this instance hands out.
+      // 日本語: 削除に失敗しても、このインスタンスが手渡すもの（キャッシュ）は終わらせる。
       if (scope === 'all' || scope === 'client') {
         this.cachedClientId = undefined;
         this.cachedClientIssuer = undefined;
@@ -288,6 +362,8 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
     }
   }
 
+  // 【補足】以下 3 つは OAuthClientProvider インターフェースが要求する、対話的な認可コードフロー
+  // （ブラウザリダイレクト、PKCE の code verifier）用のメソッド。このクラスは更新専用なので空実装。
   async redirectToAuthorization(_authorizationUrl: URL): Promise<void> {}
 
   saveCodeVerifier(_codeVerifier: string): void {}
@@ -296,7 +372,8 @@ export class McpOAuthTokenProvider implements OAuthClientProvider {
     return '';
   }
 
-  /** Also ends the validity of whatever a `tokens()` still in flight found. */
+  /** Also ends the validity of whatever a `tokens()` still in flight found. （実行中の `tokens()` が見つけたものも無効にする） */
+  // 【補足】世代番号を進めることで、進行中の fetchTokens() は結果を採用せず読み直しになる。
   private invalidateCache(): void {
     this.cachedToken = undefined;
     this.cacheExpiresAt = 0;

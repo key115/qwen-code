@@ -10,6 +10,12 @@ import { Box, Text } from 'ink';
 import { theme } from '../semantic-colors.js';
 import { checkExhaustive } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: チェックリスト（Checklist.tsx）の 1 項目を「状態アイコン + ラベル」で描画する。
+// 状態ごとのアイコン: 完了 ✓ / 進行中 » / 未着手 ☐ / キャンセル ✗（ラベルに取り消し線）/ ブロック中 ⛔。
+// switch の default で checkExhaustive(status) を呼ぶのは、状態を追加した時に対応漏れを
+// コンパイルエラーで検出するため（引数が never 型でないと型エラーになる）。
+// aria-label / aria-role はスクリーンリーダー向けの読み上げ情報。
+
 export type ChecklistStatus =
   | 'pending'
   | 'in_progress'

@@ -5,6 +5,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「プロバイダー接続（Connect a Provider）」ダイアログ AuthDialog の実装。
+// LLM を使うための接続先を選んで認証情報を設定する、TUI 上のウィザード画面。主な接続方法:
+//   - Qoder: リージョン選択 → ブラウザでデバイス認証 → モデル選択（QoderLogin）
+//   - Qwen Account: Qwen 会員（Plus/Pro）でサインイン → 会員資格を確認（QwenAccountLogin）
+//   - QwenCloud / Alibaba Cloud / その他: プリセットを選び、API キー等を入力（ProviderSetup）
+//   - Custom Provider: プロトコル・ベース URL・API キー・モデル ID を自分で指定（ProviderSetup）
+// 設定はユーザー設定（settings.json の providers / security.auth）に保存され、完了時に onDone で
+// 選んだモデルのキーを呼び出し元へ返す。呼び出し元は auth/authGate.tsx（起動時・/auth 実行時のゲート）。
+// 画面遷移は Page 型の状態（page.kind）で管理する、小さな状態機械（state machine）になっている。
 import {
   useCallback,
   useEffect,
@@ -64,6 +73,7 @@ import {
   customProviderPreset,
 } from '@qwen-code/core';
 
+// 【補足】接続完了時に onDone へ渡す結果。modelKey は「<プロバイダーID>/<モデルID>」形式の完全なキー。
 export interface AuthDoneSelection {
   /** Full model key to activate (and persist) after the dialog closes. */
   // ダイアログを閉じた後に有効化して保存するモデルの完全なキー。
@@ -84,6 +94,7 @@ export interface AuthDialogProps {
   readonly onDone: (selection?: AuthDoneSelection) => void;
 }
 
+// 【補足】画面下部に出す利用規約 URL と、各画面のフッターに出す操作ヒント文字列。
 const TERMS_URL =
   'https://qwenlm.github.io/qwen-code-docs/en/users/support/tos-privacy/';
 const MENU_HINT = 'Enter to select, ↑↓ to navigate, Esc to go back';
@@ -91,8 +102,11 @@ const MODEL_HINT =
   'Enter to submit, ↑↓ navigate, Space toggle, / search, Esc back';
 const STEP_HINT = 'Enter to submit, Esc to go back';
 
+// 【補足】プリセット（あらかじめ用意された接続先定義）をまとめるグループ。メイン画面の選択肢に対応する。
 type PreconnectGroup = 'qwencloud' | 'alibaba' | 'third-party';
 
+// 【補足】メイン画面の選択値。`remove-invalid:${string}` はテンプレートリテラル型で、
+// 「remove-invalid: で始まる任意の文字列」を表す（壊れたカスタムプロバイダーの削除項目用）。
 type MainMenuValue =
   | 'qoder'
   | 'qwen-account'
@@ -102,6 +116,8 @@ type MainMenuValue =
   | 'custom'
   | `remove-invalid:${string}`;
 
+// 【補足】ダイアログ内の現在ページ。kind で種類を判別する判別可能ユニオン（discriminated union）で、
+// ページごとに必要なデータ（group, preset, region など）だけを持つ。Java の sealed interface + record に近い。
 type Page =
   | { readonly kind: 'main' }
   | { readonly kind: 'presets'; readonly group: PreconnectGroup }
@@ -113,6 +129,8 @@ type Page =
 
 const REMOVE_INVALID_PREFIX = 'remove-invalid:';
 
+// 【補足】ProviderSetup ウィザードの手順。プリセットによっては一部の手順が省略される
+// （例: 既定のベース URL を持つプリセットでは baseUrl 入力が不要）。
 type SetupStep =
   | 'protocol'
   | 'wireApi'
@@ -138,6 +156,8 @@ const STEP_LABELS: Record<SetupStep, string> = {
 // 詳細設定で思考を有効にしたときに使う既定の予算。
 const ADVANCED_THINKING_BUDGET = 16_384;
 
+// 【補足】API プロトコルから、設定に保存する認証方式（AuthType）への対応表。
+// Record<K, V> は「K の全キーを必ず持つオブジェクト」型で、キーの書き漏れをコンパイル時に検出できる。
 const AUTH_TYPE_FOR_PROTOCOL: Record<PresetProtocol, AuthType> = {
   openai: AuthType.USE_OPENAI,
   'openai-responses': AuthType.USE_OPENAI_RESPONSES,
@@ -156,6 +176,12 @@ const BASE_URL_PLACEHOLDER: Record<PresetProtocol, string> = {
 };
 
 
+// 【補足】ProviderSetup ウィザードの入力状態。主なフィールド:
+// - step: 現在の手順 / protocol, wireApi, baseUrl, endpoint, apiKey: 接続情報
+// - modelIdsText: 直接入力したモデル ID（カンマ・改行区切り）/ modelOptions: プロバイダーから取得した候補
+// - modelsSearch*: モデル一覧の絞り込み検索 / primaryModelId: 接続後に有効化するモデル
+// - thinking*, modality*, contextWindowSize, advancedFocus: 詳細設定（Advanced Config）の値とフォーカス位置
+// - discovering: モデル一覧を取得中 / busy: 保存中 / error: 表示するエラー
 interface SetupState {
   readonly preset: ProviderPreset;
   readonly step: SetupStep;
@@ -180,6 +206,8 @@ interface SetupState {
   readonly error?: string;
 }
 
+// 【補足】状態更新の種類: step（手順移動）、patch（部分更新）、discovered（取得したモデル一覧の反映）。
+// useReducer と組み合わせて使う（Redux 風の「アクションを投げて新しい状態を返す」パターン）。
 type SetupAction =
   | { readonly type: 'step'; readonly step: SetupStep }
   | { readonly type: 'patch'; readonly patch: Partial<SetupState> }
@@ -202,6 +230,7 @@ function setupReducer(state: SetupState, action: SetupAction): SetupState {
   return { ...state, ...action.patch };
 }
 
+// 【補足】メイン画面に並ぶ接続方法の選択肢。
 const MAIN_ITEMS: Array<RadioSelectItem<MainMenuValue>> = [
   {
     key: 'qoder',
@@ -250,6 +279,7 @@ const GROUP_TITLES: Record<PreconnectGroup, string> = {
   'third-party': 'Other Providers · Provider',
 };
 
+// 【補足】Qoder アカウントのリージョン（国際版 qoder.com / 中国版 qoder.cn）の選択肢。
 const QODER_REGION_ITEMS: Array<RadioSelectItem<QoderAccountRegion>> = [
   {
     key: 'global',
@@ -271,6 +301,13 @@ function presetsForGroup(group: PreconnectGroup): readonly ProviderPreset[] {
   return THIRD_PARTY_PRESETS;
 }
 
+// 【補足】ユーザー設定（User スコープ）にある、内容が不正なカスタムプロバイダーの ID 一覧を返す。
+// メイン画面に「Remove invalid Custom Provider: <id>」として削除項目を出すために使う。
+// 手順:
+//   1. 実行時の検証結果（config.getCustomProvidersState の issues）と、設定を改めてパースした結果の issues を集める
+//   2. '*'（全体に関する問題）や、マージ後の providers に存在しない ID は除外する
+//   3. フラグ／プロジェクト／ローカル設定（信頼済みワークスペースのみ）で上書きされている ID も除外する
+//      （ここで削除できるのは User スコープの設定だけなので、上書き元がある ID は削除しても直らないため）
 function invalidUserCustomProviderIds(
   config: Config,
   settings: LoadedSettings,
@@ -304,6 +341,8 @@ function invalidUserCustomProviderIds(
 // カタログのラベル配置とそろえたモデル ID 列の幅。
 const MODEL_LABEL_COLUMN = 28;
 
+// 【補足】モデル選択一覧の 1 行分のラベルを作る。例: 「◉ qwen3-coder-plus   1,000,000 tokens, thinking, text」
+// （選択マーク、列幅をそろえたモデル ID、コンテキスト長・思考対応・入力種別）。
 function modelOptionLabel(
   id: string,
   selected: boolean,
@@ -339,6 +378,14 @@ function menuRenderer<T>(items: ReadonlyArray<RadioSelectItem<T>>) {
   );
 }
 
+// 【補足】ダイアログ本体。page の種類に応じて表示する画面を切り替える。
+// - main: 接続方法の一覧（Esc は canClose なら閉じ、そうでなければ接続必須の警告を出す）
+// - remove-invalid: 不正なカスタムプロバイダーの削除確認
+// - presets: グループ内のプリセット一覧 → 選ぶと setup へ
+// - qoder-region → qoder-login: Qoder のサインイン
+// - qwen-account: Qwen 会員のサインイン
+// - setup（最後の分岐）: ProviderSetup ウィザード
+// useReducer を「次の値をそのまま採用する」単純な形で使っており、実質 useState と同じ。
 export function AuthDialog({
   config,
   settings,
@@ -366,6 +413,7 @@ export function AuthDialog({
         ]
       : MAIN_ITEMS;
 
+  // 【補足】メイン画面で Esc を押したときの処理。
   const leaveMain = (): void => {
     if (canClose) {
       onClose();
@@ -435,6 +483,9 @@ export function AuthDialog({
               setPage({ kind: 'main' });
               return;
             }
+            // 【補足】ユーザー設定から providers.<id> を削除し、成功したらモデル設定をディスクから読み直す。
+            // reloadModelConfigFromDisk は実装されていない Config もあるため typeof で存在を確認し、
+            // .call(config) で this を config に固定して呼び出している。
             if (
               !settings.deleteValue(SettingScope.User, [
                 'providers',
@@ -491,6 +542,7 @@ export function AuthDialog({
   }
 
   if (page.kind === 'qoder-region') {
+    // 【補足】最初にカーソルを置くリージョンの優先順位: 環境変数 → 保存済み設定 → 自動判定（resolveQoderAccountRegion）。
     const savedRegion = settings.merged.security?.auth?.qoderRegion;
     const envRegion = process.env[QODER_ENV_ACCOUNT_REGION]
       ?.trim()
@@ -542,6 +594,9 @@ export function AuthDialog({
     );
   }
 
+  // 【補足】ここまでで他の kind はすべて return 済みなので、page は 'setup' に絞り込まれている
+  // （TypeScript の制御フロー解析による型の絞り込み = narrowing）。
+  // 戻る操作は、カスタムならメイン画面、プリセットならそのグループの一覧に戻る。
   const presetGroup = page.preset.group;
   return (
     <ProviderSetup
@@ -557,6 +612,8 @@ export function AuthDialog({
   );
 }
 
+// 【補足】各画面共通の枠。タイトル・本体（children）・エラー表示・フッター（操作ヒント）を描画する。
+// showTerms のときはフッターの代わりに、端末幅に合わせた区切り線と利用規約 URL を表示する。
 function Frame({
   title,
   children,
@@ -609,6 +666,9 @@ function Frame({
   );
 }
 
+// 【補足】1 行テキスト入力欄。useSearchBuffer で入力バッファ（カーソル位置などの編集状態）を管理し、
+// 共通部品 InputField に渡す。mask を指定すると API キーなどを伏せ字で表示する。
+// onKeyBeforeInput は、入力欄が文字として処理する前にキーを横取りするためのフック（true を返すと消費）。
 function TextField({
   value,
   placeholder,
@@ -648,8 +708,12 @@ function TextField({
   );
 }
 
+// 【補足】ReturnType<typeof f> は「関数 f の戻り値の型」を取り出す型演算子。
+// buildProviderSettingsEntry() が返す { providerId, value } 形式の設定エントリを指す。
 type ProviderEntry = ReturnType<typeof buildProviderSettingsEntry>;
 
+// 【補足】カスタムプロバイダーの「思考（thinking）」設定値を作る。有効なら既定予算 16,384 トークン付きで有効化、
+// 無効なら disabled。connect() で model.preferences.<provider>/<model>.reasoning.thinking に保存される。
 function thinkingPreference(enabled: boolean): {
   reasoning: { thinking: { type: 'enabled'; budgetTokens: number } | { type: 'disabled' } };
 } {
@@ -669,10 +733,14 @@ function thinkingPreference(enabled: boolean): {
  */
 // Qwen Code の詳細設定のうち、この実装で保存できる思考機能、画像入力、コンテキストウィンドウの大きさを対応付ける。
 // 動画、音声、PDF のスイッチは、モデル側の定義が対応するまでは表示だけに使う。
+// 【注意: 実装との差異】このコメントは直後の isRecord ではなく、下の applyCustomAdvanced() の説明になっている。
+// 【補足】isRecord は型ガード（戻り値型 `value is Record<...>`）。true を返した後、呼び出し側では
+// value がプレーンなオブジェクト型として扱える（Java の instanceof 後のキャストを自動で行うイメージ）。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】設定のモデル項目（{ model: 'id', ... }）からモデル ID を安全に取り出す。形式が違えば undefined。
 function readModelId(value: unknown): string | undefined {
   if (!isRecord(value)) return undefined;
   const id = value['model'];
@@ -691,6 +759,8 @@ function mergeCustomProviderModels(
   entry: ProviderEntry,
 ): void {
   if (!existing || !Array.isArray(existing.models)) return;
+  // 【補足】ID をキーにした Map で既存モデル → 新規モデルの順に詰め、同じ ID は新しい内容で上書き（項目単位でマージ）する。
+  // Map は挿入順を保つため、既存のモデル順も維持される。entry.value をその場で書き換える（戻り値なし）。
   const merged = new Map<string, Record<string, unknown>>();
   for (const model of existing.models) {
     const id = readModelId(model);
@@ -708,6 +778,9 @@ function mergeCustomProviderModels(
   if (merged.size > 0) entry.value['models'] = [...merged.values()];
 }
 
+// 【補足】カスタムプロバイダーの場合のみ、詳細設定（Advanced Config）の値を各モデル定義へ書き込む:
+// - コンテキストウィンドウ長が正の整数なら model.contextWindow に設定
+// - 思考を有効にしたら capabilities.thinking、画像入力を有効にしたら capabilities.vision を設定
 function applyCustomAdvanced(entry: ProviderEntry, state: SetupState): void {
   if (state.preset.group !== 'custom') return;
   const contextWindow = Number.parseInt(state.contextWindowSize, 10);
@@ -740,6 +813,11 @@ function applyCustomAdvanced(entry: ProviderEntry, state: SetupState): void {
   }
 }
 
+// 【補足】API キー方式のプロバイダー接続ウィザード。プリセット（QwenCloud 等）とカスタムプロバイダーの両方を扱う。
+// 手順（steps）: [protocol → wireApi → baseUrl]（カスタムのみ）→ [endpoint]（複数エンドポイントがある場合）
+//   → apiKey → models → [advancedConfig → review]（カスタムのみ）
+// 完了時は connect() で settings.json（User スコープ）に providers.<id> と security.auth.selectedType を保存し、
+// 選んだ主モデルのキーを onDone で返す。
 function ProviderSetup({
   settings,
   preset,
@@ -751,6 +829,8 @@ function ProviderSetup({
   readonly onBack: () => void;
   readonly onDone: (selection?: AuthDoneSelection) => void;
 }): React.JSX.Element {
+  // 【補足】開始手順: カスタムはプロトコル選択から、複数エンドポイントのプリセットはエンドポイント選択から、
+  // それ以外は API キー入力から始める。
   const initialStep: SetupStep =
     preset.group === 'custom'
       ? 'protocol'
@@ -764,6 +844,8 @@ function ProviderSetup({
   // カスタムプロバイダーは URL が決まるまで一定の ID を持たない。
   const existingProvider =
     preset.group === 'custom' ? undefined : settings.merged.providers?.[preset.id];
+  // 【補足】保存済みのモデル ID のうち、プリセットのカタログにあるもの、または画像生成などの
+  // 「会話に使えない生成モデル」ではないものだけを初期選択として引き継ぐ。
   const savedModelIds =
     existingProvider?.models
       ?.map((model) => model.model)
@@ -780,6 +862,8 @@ function ProviderSetup({
     savedModelIds.length > 0
       ? savedModelIds.join(', ')
       : preset.models.map((model) => model.id).join(', ');
+  // 【補足】ウィザード状態の初期値。保存済み設定があればその値（ベース URL、API キー、モデル）から始める。
+  // modelOptions は new Set で重複を除いた「プリセットのモデル + 保存済みモデル」。
   const [state, dispatch] = useReducer(setupReducer, {
     preset,
     step: initialStep,
@@ -811,6 +895,10 @@ function ProviderSetup({
     busy: false,
   });
 
+  // 【補足】models 手順に入ったとき、プリセットがモデル探索に対応していれば、入力された API キーで
+  // プロバイダーの API からモデル一覧を取得（discoverProviderModels）して候補を差し替える。
+  // cancelled フラグは、取得完了前に手順が変わった・アンマウントされた場合に古い結果を反映しないための仕組み
+  // （useEffect の cleanup で true にする。AbortController を使わない簡易版のキャンセル）。
   useEffect(() => {
     if (
       state.step !== 'models' ||
@@ -845,10 +933,12 @@ function ProviderSetup({
     state.apiKey,
   ]);
 
+  // 【補足】OpenAI 互換で wireApi に Responses API を選んだ場合は、保存上のプロトコルを 'openai-responses' にする。
   const effectiveProtocol: PresetProtocol =
     state.protocol === 'openai' && state.wireApi === 'responses'
       ? 'openai-responses'
       : state.protocol;
+  // 【補足】現在の入力から providers.<id> に保存する設定エントリを組み立てる（カンマ区切りのモデル ID を分割）。
   const buildEntry = (modelIdsText: string) => {
     const entry = buildProviderSettingsEntry({
       preset: { ...preset, protocol: effectiveProtocol },
@@ -859,6 +949,13 @@ function ProviderSetup({
     applyCustomAdvanced(entry, state);
     return entry;
   };
+  // 【補足】接続を確定して設定を保存する。手順:
+  //   1. busy にしてエラーを消す
+  //   2. エントリを組み立て、カスタムなら既存のモデル定義とマージ
+  //   3. providers.<id> と security.auth.selectedType を User 設定に書き込む（失敗したら例外 → エラー表示）
+  //   4. カスタムなら各モデルの思考設定を model.preferences に保存
+  //   5. 主モデル（明示指定 → state.primaryModelId → 先頭のモデル ID の順）を決めて onDone で返す
+  // overrides は、モデル一覧画面などから state 更新を待たずに値を直接渡して確定するための引数。
   const connect = async (overrides?: {
     modelIdsText?: string;
     primaryModelId?: string;
@@ -932,6 +1029,9 @@ function ProviderSetup({
     }
   };
 
+  // 【補足】ここから下はモデル選択画面（models 手順）用の派生データ。選択状態は
+  // modelIdsText（カンマ区切り文字列）が正（source of truth）で、そこから配列や Set を作っている。
+  // useMemo は依存値が変わったときだけ再計算するキャッシュ。
   const selectedModelIds = state.modelIdsText
     .split(',')
     .map((id) => id.trim())
@@ -960,6 +1060,7 @@ function ProviderSetup({
     ...state.modelOptions.filter((id) => selectedModelSet.has(id)),
     ...extraSelectedIds,
   ];
+  // 【補足】モデルの選択/解除を切り替え、候補一覧の順 → 一覧外の直接指定 ID の順に並べ直して保存する。
   const toggleModel = (id: string): void => {
     const next = new Set(selectedModelSet);
     if (next.has(id)) next.delete(id);
@@ -997,6 +1098,8 @@ function ProviderSetup({
     () => new Map(preset.models.map((model) => [model.id, model])),
     [preset.models],
   );
+  // 【補足】画像・動画などの生成専用モデルは会話に使えないため、新たには選べないようにする
+  // （既に選択済みのものは解除できるよう一覧に残す）。プリセットのカタログにある ID は対象外。
   const isGenerationModel = useCallback(
     (id: string) => !presetModelById.has(id) && isGenerationModelId(id),
     [presetModelById],
@@ -1008,6 +1111,7 @@ function ProviderSetup({
       ),
     [filteredModelOptions, isGenerationModel, selectedModelSet],
   );
+  // 【補足】絞り込みなどでフォーカス中のモデルが一覧から消えたら、先頭の選択可能なモデルにフォーカスを移す。
   useEffect(() => {
     if (state.step !== 'models' || state.modelsCustomInput) return;
     const next = selectableModelOptions[0];
@@ -1023,6 +1127,9 @@ function ProviderSetup({
     selectableModelOptions,
     focusedModelKey,
   ]);
+  // 【補足】useKeypress はキー入力を購読するフック。isActive が true の間だけ有効になる。
+  // ここではモデル一覧画面で Space を押したとき、フォーカス中のモデルの選択を切り替える
+  // （'__custom__' は「モデル ID を直接入力」の項目なので対象外）。
   useKeypress(
     (key) => {
       if (key.name !== 'space' && key.sequence !== ' ') return;
@@ -1055,6 +1162,7 @@ function ProviderSetup({
     },
     { isActive: state.step === 'models' && !state.modelsCustomInput },
   );
+  // 【補足】モデル一覧の取得中に Esc を押したら、取得を待たずに API キー入力へ戻る。
   useKeypress(
     (key) => {
       if (key.name !== 'escape') return;
@@ -1066,6 +1174,8 @@ function ProviderSetup({
     { isActive: state.step === 'models' && state.discovering },
   );
 
+  // 【補足】このプリセットで実際に表示する手順の一覧。`...(条件 ? [x] : [])` は条件付きで配列要素を足す書き方。
+  // `as const` で要素をリテラル型（'protocol' など）として扱い、SetupStep[] に代入できるようにしている。
   const steps: SetupStep[] = [
     ...(preset.group === 'custom' ? (['protocol'] as const) : []),
     ...(preset.group === 'custom' && state.protocol === 'openai'
@@ -1092,7 +1202,10 @@ function ProviderSetup({
       patch: { step: steps[index - 1], error: undefined },
     });
   };
+  // 【補足】詳細設定画面の項目は [0: 思考, 1: マルチモーダル, (2: 画像 ※マルチモーダル有効時のみ), 最後: コンテキスト長]。
+  // そのためコンテキスト長入力欄の位置はマルチモーダルの有効/無効で 3 か 2 になる。
   const advancedContextIndex = state.modalityEnabled ? 3 : 2;
+  // 【補足】詳細設定を確定する。コンテキスト長は空（既定値を使う）か正の整数のみ許可し、review 手順へ進む。
   const submitAdvanced = (contextWindowValue: string): void => {
     const raw = contextWindowValue.trim();
     if (raw) {
@@ -1114,6 +1227,7 @@ function ProviderSetup({
       },
     });
   };
+  // 【補足】詳細設定画面で、フォーカス位置 index のスイッチを切り替える。
   const toggleAdvanced = (index: number): void => {
     if (index === 0) {
       dispatch({
@@ -1138,6 +1252,8 @@ function ProviderSetup({
       patch: { contextWindowSize: value, error: undefined },
     });
   }, []);
+  // 【補足】詳細設定画面のフォーカスを上下に移動する。剰余（%）で末尾 ↔ 先頭を循環させる
+  // （delta = -1 でも負にならないよう、項目数を足してから剰余を取っている）。
   const moveAdvancedFocus = (delta: number): void => {
     dispatch({
       type: 'patch',
@@ -1179,6 +1295,7 @@ function ProviderSetup({
     },
     { isActive: state.step === 'advancedConfig' },
   );
+  // 【補足】確認（review）画面: Enter で接続を確定（保存中の二重実行は busy で防ぐ）、Esc で前の手順へ戻る。
   useKeypress(
     (key) => {
       if (state.step !== 'review') return;
@@ -1194,6 +1311,7 @@ function ProviderSetup({
     },
     { isActive: state.step === 'review' },
   );
+  // 【補足】ここから下は手順ごとの画面描画。タイトルは「<フロー名> · Step n/全体 · <手順名>」形式。
   const stepIndex = Math.max(1, steps.indexOf(state.step) + 1);
   const stepLabel =
     state.step === 'endpoint'
@@ -1201,6 +1319,7 @@ function ProviderSetup({
       : STEP_LABELS[state.step];
   const stepTitle = `${preset.flowTitle} · Step ${stepIndex}/${steps.length} · ${stepLabel}`;
 
+  // 【補足】protocol 手順（カスタムのみ）: API の形式を選ぶ。OpenAI 互換なら次に wireApi、それ以外は baseUrl へ。
   if (state.step === 'protocol') {
     const items = [
       {
@@ -1245,6 +1364,7 @@ function ProviderSetup({
     );
   }
 
+  // 【補足】wireApi 手順: OpenAI 互換の通信形式（Chat Completions か Responses API か）を選ぶ。
   if (state.step === 'wireApi') {
     const wireApiItems = [
       {
@@ -1287,6 +1407,9 @@ function ProviderSetup({
     );
   }
 
+  // 【補足】baseUrl 手順: API のベース URL を入力する（空なら既定値）。
+  // 【推測】TextField の key="gemini-base-url" などの名前は、元実装（Gemini CLI 系）からの名残。key は React が
+  // 要素を区別するための値で、手順ごとに異なる key にすることで入力欄の状態を作り直している。
   if (state.step === 'baseUrl') {
     return (
       <Frame title={stepTitle} footer={STEP_HINT}>
@@ -1321,6 +1444,7 @@ function ProviderSetup({
     );
   }
 
+  // 【補足】endpoint 手順: プリセットに複数の接続先（例: 国際版/中国版、Coding Plan/通常 API）がある場合に選ぶ。
   if (state.step === 'endpoint') {
     const items = preset.endpoints.map((endpoint) => ({
       key: endpoint.id,
@@ -1354,6 +1478,8 @@ function ProviderSetup({
     );
   }
 
+  // 【補足】apiKey 手順: API キーを入力する。空ならエラー、プリセット固有の形式チェック（validateApiKey）があれば実施。
+  // 通過したら models 手順へ進み、モデル探索に対応していれば discovering を true にして取得中表示にする。
   if (state.step === 'apiKey') {
     return (
       <Frame title={stepTitle} footer={STEP_HINT}>
@@ -1406,6 +1532,11 @@ function ProviderSetup({
     );
   }
 
+  // 【補足】models 手順: 次の 4 つの表示を出し分ける。
+  //   1. モデル一覧の取得中 → 「Loading models…」
+  //   2. 候補が 1 つもない → モデル ID をカンマ区切りで直接入力（カスタムは詳細設定へ、プリセットは即接続）
+  //   3. 直接入力モード（modelsCustomInput）→ 一覧にない ID を追加入力し、チェック済みモデルと統合
+  //   4. 通常 → 検索欄付きのチェックリストで有効にするモデルを選ぶ
   if (state.step === 'models') {
     if (state.discovering) {
       return (
@@ -1668,6 +1799,9 @@ function ProviderSetup({
     );
   }
 
+  // 【補足】advancedConfig 手順（カスタムのみ）: 思考・マルチモーダル（画像）・コンテキスト長を設定する。
+  // row() は 1 行分のチェック項目を描画するローカル関数。フォーカス中の行は '›' と色で強調する。
+  // コンテキスト長はインライン入力欄で、↑↓・Enter・Esc は onKeyBeforeInput で横取りしてフォーカス移動等に使う。
   if (state.step === 'advancedConfig') {
     const checkmark = (value: boolean) => (value ? '◉' : '○');
     const row = (
@@ -1769,6 +1903,9 @@ function ProviderSetup({
     );
   }
 
+  // 【補足】review 手順（カスタムのみ）: settings.json に保存される JSON をプレビュー表示する。
+  // 実際の保存（connect）は上の useKeypress で Enter を押したときに行われる。
+  // reduce で「<プロバイダーID>/<モデルID>」→ 思考設定 のオブジェクトを組み立てている。
   if (state.step === 'review') {
     let preview: Record<string, unknown> | undefined;
     let previewError: string | undefined;
@@ -1820,6 +1957,10 @@ function ProviderSetup({
   );
 }
 
+// 【補足】Qoder アカウントのサインイン画面。デバイス認証フロー（device flow: 表示した URL をブラウザで開いて
+// 承認すると CLI 側が完了を検知する方式）でログインし、Qoder のモデル一覧から使うモデルを選ばせる。
+// 状態（phase）の遷移: starting → waiting（ブラウザでの承認待ち）→ loading-models → models（選択）
+//   いずれかで失敗すると error（再試行 / 戻る を選べる）。
 function QoderLogin({
   config,
   settings,
@@ -1871,8 +2012,13 @@ function QoderLogin({
     },
   );
 
+  // 【補足】loginRef: 進行中のデバイスログインのハンドル（キャンセル用）。
+  // cancelledRef: ユーザーが戻った・アンマウントされたことを示すフラグ。await の後で確認し、
+  // 既に画面を離れていれば状態を更新しない（非同期処理の結果が古い画面に反映されるのを防ぐ）。
   const loginRef = useRef<{ cancel(): void } | undefined>(undefined);
   const cancelledRef = useRef(false);
+
+  // 【補足】開始中・承認待ちの間だけ、ダイアログの Esc 操作を横取りしてログインを中止し、リージョン選択へ戻る。
 
   useRegisterActionHandlers(
     'Dialog',
@@ -1888,6 +2034,8 @@ function QoderLogin({
     state.phase === 'starting' || state.phase === 'waiting',
   );
 
+  // 【補足】ログイン成功後の処理: リージョンと認証方式を設定に保存 → Qoder プロバイダーを登録 →
+  // キャッシュを使わずにモデル一覧を取り直し、Qoder 由来のモデルだけを選択肢にする。
   const finishLogin = async (): Promise<void> => {
     persist(settings, region);
     dispatch({ phase: 'loading-models', error: undefined });
@@ -1928,6 +2076,8 @@ function QoderLogin({
     dispatch({ phase: 'models', models: qoderModels });
   };
 
+  // 【補足】サインインを開始する。認証 URL を表示し、ブラウザ起動が抑止されていなければ自動で開く。
+  // handle.completion（承認完了を表す Promise）を待ち、完了したら finishLogin() へ進む。
   const start = async (): Promise<void> => {
     cancelledRef.current = false;
     dispatch({ phase: 'starting', error: undefined });
@@ -1962,6 +2112,7 @@ function QoderLogin({
     }
   };
 
+  // 【補足】マウント時にサインインを開始し、アンマウント時（cleanup）は進行中のログインをキャンセルする。
   useEffect(() => {
     void start();
     return () => {
@@ -2069,6 +2220,8 @@ function QoderLogin({
   );
 }
 
+// 【補足】Qoder ログインの結果として、リージョンと認証方式（QODER_OAUTH）をユーザー設定に保存する。
+// 書き込みに失敗したら例外を投げる（呼び出し元 finishLogin → start の catch でエラー画面になる）。
 function persist(
   settings: LoadedSettings,
   region: QoderAccountRegion,
@@ -2088,9 +2241,14 @@ function persist(
   }
 }
 
+// 【補足】購入ページ表示中に会員資格を問い合わせる間隔（5 秒）と、問い合わせを続ける上限時間（2 分）。
+// `5_000` の `_` は数値の桁区切り（Java と同じ）。
 const PURCHASE_POLL_INTERVAL_MS = 5_000;
 const PURCHASE_POLL_TIMEOUT_MS = 120_000;
 
+// 【補足】Qwen アカウントのサインイン画面の状態:
+// starting（開始中）→ waiting（ブラウザでの承認待ち）→ purchase（有料プランでないため購入待ち）
+// → activating（モデルの有効化中）→ success（完了）/ error（失敗）
 type QwenAccountPhase =
   | 'starting'
   | 'waiting'
@@ -2118,6 +2276,8 @@ interface QwenAccountState {
 // Qwen メンバーシップへのサインインでは、デバイス認証、会員資格の確認、モデルの有効化を行う。
 // Plus と Pro はすぐ接続する。
 // ほかのプランは購入ページに留まり、期限まで会員資格を定期的に問い合わせる。
+// 【補足】呼び出し元は AuthDialog（page.kind === 'qwen-account'）。成功すると providers に Qwen サブスクリプションの
+// プロバイダー定義を保存し、security.auth.selectedType を QWEN_SUBSCRIPTION にする（authGate.tsx が有効性を確認する）。
 function QwenAccountLogin({
   config,
   settings,
@@ -2129,6 +2289,10 @@ function QwenAccountLogin({
   readonly onBack: () => void;
   readonly onDone: (selection?: AuthDoneSelection) => void;
 }): React.JSX.Element {
+  // 【補足】attempt: 試行回数。値を増やすと下の useEffect が再実行され、サインインを最初からやり直す
+  // （「Try again」「Use another account」で使用）。
+  // lifetime: 今回の試行の AbortController。中止（abort）すると進行中の通信・待機がすべて打ち切られる。
+  // sessionRef / activateRef: useEffect 内で作ったセッションと有効化関数を、外側のボタン処理（checkAgain 等）から使うための参照。
   const [attempt, setAttempt] = useState(0);
   const [state, dispatch] = useReducer(
     (current: QwenAccountState, patch: Partial<QwenAccountState>) => ({
@@ -2143,6 +2307,7 @@ function QwenAccountLogin({
     ((info: QwenSubscriptionUserInfo) => Promise<void>) | undefined
   >(undefined);
 
+  // 【補足】進行中の試行を中止する（AbortSignal を受け取っている通信や waitFor が中断される）。
   const cancel = (): void => {
     lifetime.current?.abort();
     lifetime.current = undefined;
@@ -2160,6 +2325,15 @@ function QwenAccountLogin({
     state.phase !== 'success',
   );
 
+  // 【補足】サインイン処理の本体。attempt が変わるたびに最初から実行し直す。手順:
+  //   1. AbortController とサブスクリプションセッションを用意
+  //   2. session.signIn() でデバイス認証を開始。認証 URL が決まったらコールバックで画面に表示し、ブラウザを開く
+  //   3. 承認されたら会員情報（info）で applyMembership():
+  //      - Plus/Pro → activate(): モデル一覧を取得 → 使うモデルを選定 → providers と認証方式を設定に保存 → success
+  //      - それ以外 → purchase 画面にして pollPurchase() で 5 秒ごとに会員資格を確認（最大 2 分）
+  //   4. 途中の例外は subscriptionErrorPatch() で利用者向けメッセージに変換して error 画面へ
+  // cleanup では alive = false と abort() により、以後の状態更新と通信を止める。
+  // patch() は「まだ有効な試行のときだけ状態を更新する」ためのラッパー。
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -2257,6 +2431,8 @@ function QwenAccountLogin({
     };
   }, [attempt, config, settings]);
 
+  // 【補足】購入画面の「Check again」: 会員情報を 1 回だけ問い合わせ、有料プランになっていれば有効化する。
+  // まだなら案内メッセージを出す。確認中（checking）の二重実行は防ぐ。
   const checkAgain = (): void => {
     const session = sessionRef.current;
     const signal = lifetime.current?.signal;
@@ -2285,6 +2461,7 @@ function QwenAccountLogin({
       });
   };
 
+  // 【補足】「Use another account」: 現在の試行を中止し、ローカルでサインアウトしてから attempt を増やして再サインインする。
   const switchAccount = (): void => {
     const session = sessionRef.current;
     cancel();
@@ -2294,6 +2471,7 @@ function QwenAccountLogin({
     })();
   };
 
+  // 【補足】「View Plans」: プラン購入ページをブラウザで開く。開けない・ブラウザ起動が抑止されている場合は URL を表示する。
   const openPlans = (): void => {
     const url = getQwenSubscriptionPlansUrl();
     if (!config.isBrowserLaunchSuppressed?.()) {
@@ -2305,6 +2483,7 @@ function QwenAccountLogin({
     dispatch({ message: `Open this page to manage your plan: ${url}` });
   };
 
+  // 【補足】success 画面: Continue（または Esc）で、選定したモデルのキーを onDone に渡して完了する。
   if (state.phase === 'success') {
     return (
       <Frame title="Qwen Account" footer="Enter to continue">
@@ -2389,6 +2568,7 @@ function QwenAccountLogin({
     );
   }
 
+  // 【補足】purchase 画面: 有料プランでない場合に、プラン購入・再確認・アカウント切り替え・戻る、を選ばせる。
   if (state.phase === 'purchase') {
     return (
       <Frame title="Qwen Account" footer={MENU_HINT}>
@@ -2492,16 +2672,20 @@ function QwenAccountLogin({
 const choosePlanMessage =
   "Your subscription isn't active yet. If you've completed payment, please wait a moment and check again.";
 
+// 【補足】Qwen Code を使える有料プラン（Plus / Pro）かどうか。大文字小文字は区別しない。
 function isPaidPlan(memberType: string): boolean {
   const value = memberType.toLowerCase();
   return value === 'plus' || value === 'pro';
 }
 
+// 【補足】プラン名を表示用に先頭だけ大文字にする（例: 'plus' → 'Plus'）。
 function planLabel(memberType: string): string {
   const value = memberType.toLowerCase();
   return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
+// 【補足】認証情報そのものが無効になった（別セッションに切り替わった、リフレッシュトークンが拒否された）エラーかどうか。
+// pollPurchase では、一時的な通信エラーは無視して再試行し、この種のエラーだけは即座に中断するために使う。
 function isCredentialFailure(error: unknown): boolean {
   const failure = toSubscriptionOAuthError(error, 'userinfo');
   return (
@@ -2510,6 +2694,9 @@ function isCredentialFailure(error: unknown): boolean {
   );
 }
 
+// 【補足】購入完了を待つポーリング（定期的な問い合わせ）。期限（2 分）まで 5 秒ごとに会員情報を取得し、
+// 有料プランになったら activate() して終了する。期限切れなら購入画面のまま案内メッセージを出して終わる。
+// 中止（signal.aborted）や認証情報エラーは例外として呼び出し元に伝える。
 async function pollPurchase(
   session: QwenSubscriptionSession,
   signal: AbortSignal,
@@ -2541,6 +2728,9 @@ async function pollPurchase(
   });
 }
 
+// 【補足】サインイン関連のエラーを、error 画面に表示する状態（メッセージ）へ変換する。
+// 優先順位: (1) 認可の待ち時間切れ → (2) 認証情報が無効（再度 /auth を案内）→ (3) 失敗した段階（stage）ごとの定型文。
+// (3) では拒否・レート制限（429）・OAuth の代表的なエラーコードに応じて補足を追記する。
 function subscriptionErrorPatch(
   error: unknown,
 ): Partial<QwenAccountState> {
@@ -2597,6 +2787,8 @@ function subscriptionErrorPatch(
   return { phase: 'error', message };
 }
 
+// 【補足】中止可能な sleep。ms ミリ秒後に resolve し、途中で signal が中止されたらタイマーを解除して reject する。
+// どちらの経路でも、もう一方の後始末（タイマー解除 / イベントリスナー解除）を行ってリークを防いでいる。
 function waitFor(ms: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -2612,6 +2804,7 @@ function waitFor(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+// 【補足】エラーメッセージがあるときだけ赤字で 1 行表示する小さなコンポーネント。
 function ErrorLine({ error }: { readonly error?: string }): React.JSX.Element | null {
   return error ? (
     <Box marginTop={1}>

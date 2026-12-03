@@ -13,7 +13,18 @@ import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: JournalCheckpointValidation.priorCheckpointResourceRevision()
+// （あるリソースが、指定リビジョン以前のどのジャーナルコミットで最初に所有されたかを調べるクエリ）の
+// 「性能」と「正しさ」を H2 で検証する単体テスト。チェックポイント履歴の検証（JournalCommit から呼ばれる）で使われる。
 class JournalCheckpointValidationTest {
+    // 【補足】1000 リビジョン × 20 リソース = 2 万行の参照（ma_resource_ref）を用意し、
+    //   1. resource-19 の最初の所有リビジョンが 1 と正しく返ること
+    //   2. 実際に発行された SQL を EXPLAIN ANALYZE し、各スキャン件数が 2500 未満であること
+    //      （同じリソースへの繰り返し参照があっても他リソースの行まで全走査しない = インデックスが効いている）
+    //   3. 存在しないリソース・他テナント・他ワークスペース・リビジョン 0 では null
+    //   4. 対応するジャーナルトランザクション行（ma_session_journal_tx）が無い「孤立した」参照は所有者とみなさず null、
+    //      コミット行を追加すると初めてそのリビジョンが返る（コミット済みの所有者だけを認める）
+    // ManagedSchemaJdbcTemplate を匿名サブクラスで上書きし、query() に渡された SQL を横取りして記録している。
     @Test
     void repeatedHistoryReferencesDoNotScanOtherResourcesAndStillRequireCommittedOwners() throws Exception {
         var source = new JdbcDataSource();

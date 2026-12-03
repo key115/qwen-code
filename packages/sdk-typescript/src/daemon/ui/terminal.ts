@@ -8,6 +8,20 @@ import type { DaemonTranscriptBlock, DaemonUiEvent } from './types.js';
 import { formatMissedRange } from './transcript.js';
 import { sanitizeTerminalText } from './utils.js';
 
+// 【補足】このファイルの役割: daemon から届く UI イベント（DaemonUiEvent）や、
+// それを集約したトランスクリプトのブロック（DaemonTranscriptBlock）を、
+// ANSI エスケープシーケンスで色付けした「端末（ターミナル）表示用の文字列」に変換する。
+// - 主に xterm.js のような端末エミュレータや tail 風のデバッグ出力に流す想定。
+// - 公開 API として packages/sdk-typescript/src/daemon/ui/index.ts → daemon/index.ts から
+//   再エクスポートされ、test/unit/daemonUi.test.ts などで検証されている。
+// - 改行は端末向けに \r\n（CR+LF）に統一する。LF だけだと raw モードの端末で
+//   カーソルが行頭に戻らず、表示が階段状にずれるため。
+// - 出力前に sanitizeTerminalText() で制御文字を除去し、悪意あるエスケープシーケンスの
+//   注入（端末の乗っ取りや表示偽装）を防ぐ。
+
+// 【補足】UI イベント 1 件を端末表示用の文字列に変換する。表示不要なイベントは '' を返す。
+// 第 3 引数の '38;5;42' などは SGR（Select Graphic Rendition）パラメータで、
+// '31'=赤、'33'=黄、'36'=シアン、'2'=薄字、'38;5;N'=256 色パレットの N 番の色。
 export function daemonUiEventToTerminalText(event: DaemonUiEvent): string {
   switch (event.type) {
     case 'user.text.delta':
@@ -18,12 +32,15 @@ export function daemonUiEventToTerminalText(event: DaemonUiEvent): string {
       return '';
     case 'assistant.usage':
       // Metadata only (token counts); no transcript line to render.
+      // メタデータ（トークン数）のみなので、表示する行は無い。
       return '';
     case 'thought.text.delta':
       return terminalLine('thought', event.text, '2');
     case 'tool.update':
       // Lifecycle name-only events carry no status; rendering one would emit
       // "tool undefined <name>" for every tool call.
+      // ライフサイクルの「名前だけ」イベントは status を持たない。これを描画すると
+      // ツール呼び出しのたびに "tool undefined <name>" という行が出てしまうため出さない。
       if (event.nameOnly) return '';
       return terminalLine(
         `tool ${event.status}`,
@@ -55,6 +72,12 @@ export function daemonUiEventToTerminalText(event: DaemonUiEvent): string {
     // in terminal mode so they show up in tail-style debug, but do not
     // flood the terminal with full payloads. UI clients with richer
     // surfaces (web / IDE) consume the typed events directly.
+    //
+    // 日本語
+    // セッションメタ / ワークスペース / 認証系イベント: 端末モードでは短い構造化された
+    // 1 行だけを出し、tail 風のデバッグ出力で見えるようにする。ただしペイロード全体を
+    // 出して端末を埋め尽くすことはしない。より表現力のある UI（Web / IDE）は
+    // 型付きイベントを直接利用する。
     case 'session.metadata.changed':
       return terminalLine(
         'session',
@@ -81,6 +104,10 @@ export function daemonUiEventToTerminalText(event: DaemonUiEvent): string {
     case 'session.state_resync_required':
       // wenshao R5 (deepseek-v4-pro): reuse the exported formatter from
       // transcript.ts so the two sites can't silently diverge.
+      // （レビュー指摘への対応）transcript.ts で公開している整形関数を再利用し、
+      // 2 か所の表示が気付かないうちに食い違わないようにする。
+      // 【補足】resync-required は、再接続時に取りこぼしたイベントが既にサーバー側の
+      // 保持範囲外で、状態を作り直す（再同期）必要があることを示す。
       return terminalLine(
         'resync-required',
         `${event.reason}: ${formatMissedRange(event.lastDeliveredId, event.earliestAvailableId)}`,
@@ -111,6 +138,9 @@ export function daemonUiEventToTerminalText(event: DaemonUiEvent): string {
       // rendered as a first-class UI affordance here (terminals don't have
       // a notion of input-placeholder ghost text). Web / TUI adapters
       // consume the typed event directly.
+      // daemon からの補助（assist）プッシュ。デバッグ風の端末出力では役に立つが、
+      // ここでは本格的な UI 要素としては描画しない（端末には入力欄のプレースホルダー
+      // ゴーストテキストという概念が無いため）。Web / TUI のアダプタは型付きイベントを直接使う。
       return terminalLine('suggestion', event.suggestion, '2');
     case 'workspace.memory.changed':
       return terminalLine(
@@ -250,11 +280,17 @@ export function daemonUiEventToTerminalText(event: DaemonUiEvent): string {
       return `[file: ${sanitizeTerminalText(event.name)}]`;
     case 'user.resource_link.delta':
       return `[file: ${sanitizeTerminalText(event.resourceLink.name)}]`;
+    // 【補足】default に来るのは型上ありえない（全ケースを網羅している）はず。
+    // assertNever(value: never) に渡すことで、新しいイベント型を追加して case を
+    // 書き忘れるとコンパイルエラーになる（網羅性チェック）。
     default:
       return assertNever(event);
   }
 }
 
+// 【補足】トランスクリプト（会話履歴）のブロック 1 件を端末表示用の文字列に変換する。
+// イベント単位の daemonUiEventToTerminalText() と違い、集約済みのブロック
+// （例: 複数の delta を結合したアシスタント発言）を入力とする。履歴の再描画などで使う。
 export function transcriptBlockToTerminalText(
   block: DaemonTranscriptBlock,
 ): string {
@@ -309,6 +345,8 @@ export function transcriptBlockToTerminalText(
   }
 }
 
+// 【補足】網羅性チェック用の関数。実行時に到達した場合（古い SDK に新しいイベントが
+// 届いた等）は例外を投げず、type/kind 名を含むエラー行を返して表示を継続する。
 function assertNever(value: never): string {
   const variant = value as { kind?: unknown; type?: unknown };
   const name =
@@ -324,15 +362,18 @@ function assertNever(value: never): string {
   );
 }
 
+// 【補足】「色付きラベル> 本文」の 1 行を作る。本文が空でも行は出す。
 function terminalLine(label: string, text: string, sgr: string): string {
   return `\r\n${terminalLabel(label, sgr)}${sanitizeTerminalText(text).replace(/\r?\n/g, '\r\n')}\r\n`;
 }
 
+// 【補足】terminalLine と同じ形式だが、本文が空なら何も出さない（シェル出力用）。
 function terminalBlock(label: string, text: string, sgr: string): string {
   if (!text) return '';
   return `\r\n${terminalLabel(label, sgr)}${sanitizeTerminalText(text).replace(/\r?\n/g, '\r\n')}\r\n`;
 }
 
+// 【補足】ESC[<sgr>m で色を付け、ESC[0m で色をリセットしたラベルを作る。
 function terminalLabel(label: string, sgr: string): string {
   return `\x1b[${sgr}m${sanitizeTerminalText(label)}>\x1b[0m `;
 }

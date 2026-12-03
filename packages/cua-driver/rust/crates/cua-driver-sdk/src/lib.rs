@@ -12,6 +12,17 @@
 //! の互換性を保つ暫定コンストラクターである。どちらも同じ型付き操作を提供し、
 //! MCP とデーモンの通信層はその契約を利用するアダプターとして動作する。
 
+// 【補足】このファイルの役割: cua-driver-sdk クレートの入口（lib.rs）。デスクトップ操作（クリック、
+// キー入力、スクリーンショット等）を行う「Cua Driver」を、型付き API の CuaDriver として公開する。
+// - UniFFI（Rust から Python/TypeScript 等のバインディングを自動生成する仕組み）の
+//   #[uniffi::export] / uniffi::Record / uniffi::Object で各言語へ公開される。
+// - 実際の処理先（バックエンド）は 4 種類: Embedded（同一プロセス、embedded.rs/abi.rs）、
+//   Daemon（ローカルソケット経由の常駐プロセス、互換用）、PrivateWorker（子プロセス、worker.rs）、
+//   Remote（利用側が用意した通信路、remote.rs）。CuaDriver の各メソッドは match で振り分ける。
+// - CuaDriverSession は「権限モードを固定したセッション」用の操作 API（信頼済みホストが作る）。
+// - 結果は normalize_result() で ToolResult（テキスト・画像・構造化 JSON・ActionResult 等）に正規化する。
+// Rust の基本: Arc<T> はスレッド安全な参照カウント付き共有ポインタ、Result<T, E> は
+// 成功/失敗を表す戻り値型（Java の例外の代わり）、`?` は Err なら即 return する演算子。
 use cua_driver_contract::{
     ActionResult, ClickInput, ClipboardReadInput, ClipboardWriteInput, DoubleClickInput, DragInput,
     EndSessionInput, EndSessionOutput, EscalateSessionInput, GetAgentCursorStateInput,
@@ -34,6 +45,9 @@ use serde_json::Value;
 use std::sync::Arc;
 use thiserror::Error;
 
+// 【補足】mod は同じクレート内のサブモジュール宣言（src/<名前>.rs を読み込む）。
+// pub mod は外部クレートからも参照可能、#[doc(hidden)] はドキュメントに出さないが公開はする指定。
+// pub use で他モジュールの型をこのクレートのルートから再公開している（利用側は cua_driver_sdk::Xxx で使える）。
 mod abi;
 mod activity_observer;
 mod authorization_host;
@@ -71,6 +85,10 @@ pub fn set_native_ui_host_available(available: bool) -> bool {
     runtime::set_native_ui_host_available(available)
 }
 
+// 【補足】指定ランタイム（runtime_prefix で始まる内部 ID）に属するセッション一覧を、
+// 信頼済みホスト向けの JSON（件数 + 各セッションの状態・経過秒数など）に変換する。
+// 内部の runtime_id や所有者の通信 ID は含めず、公開ラベルだけを sanitize して出す（情報漏えい防止）。
+// list_host_sessions_json() の Embedded 分岐から呼ばれる。
 fn host_sessions_json_for_prefix(runtime_prefix: &str) -> Value {
     let sessions = cua_driver_core::session::list_session_snapshots_with_prefix(
         runtime_prefix,
@@ -108,12 +126,22 @@ fn host_sessions_json_for_prefix(runtime_prefix: &str) -> Value {
     serde_json::json!({"count": sessions.len(), "sessions": sessions})
 }
 
+// 【補足】ツール結果に含まれる画像（スクリーンショット等）。data_base64 は Base64 文字列。
+// uniffi::Record は「各言語へ値オブジェクト（DTO）として公開する」ための derive。
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ImageContent {
     pub mime_type: String,
     pub data_base64: String,
 }
 
+// 【補足】主なフィールドの意味:
+// - text: content 内のテキスト部分を改行で連結したもの
+// - structured_json: MCP の structuredContent（JSON オブジェクト）を文字列化したもの
+// - is_error / error_code: ツールがエラーを返したか、その機械可読コード（例: permission_denied）
+// - action: 操作系ツールの場合の検証済み ActionResult（効果・経路・証拠）
+// - verification: verify_state ツールの判定結果
+// - degraded: 機能を落として動作した場合 true
+// - raw_json: 正規化前の生の結果（デバッグや将来拡張用）
 /// Transport-neutral result envelope used for open-ended tool calls and
 /// desktop tools whose platform extensions are intentionally preserved as JSON.
 ///
@@ -149,6 +177,9 @@ pub struct DriverMetadata {
     pub host_bundle_id: Option<String>,
 }
 
+// 【補足】TCC は macOS のプライバシー許可の仕組み（Transparency, Consent, and Control）。
+// accessibility（アクセシビリティ＝他アプリの UI 操作）と screen_recording（画面収録）の 2 つが必要。
+// macOS 以外では下の関数は常に true を返す（#[cfg(...)] で OS ごとにコンパイル対象を切り替え）。
 /// The TCC grants required by a macOS host application before it starts an
 /// embedded driver. These probes execute in the importing SDK process so the
 /// operating system attributes the request to the host application.
@@ -180,6 +211,7 @@ pub fn current_mac_os_permission_status() -> MacOsPermissionStatus {
     }
 }
 
+// 【補足】current_mac_os_permission_status は「確認のみ」、こちらは未許可ならシステムの許可ダイアログを出す。
 #[uniffi::export]
 pub fn request_mac_os_permissions() -> MacOsPermissionStatus {
     #[cfg(target_os = "macos")]
@@ -198,6 +230,8 @@ pub fn request_mac_os_permissions() -> MacOsPermissionStatus {
     }
 }
 
+// 【補足】`open` コマンドで「システム設定 > プライバシーとセキュリティ > 画面収録」を開く。
+// 画面収録はアプリから直接ダイアログで許可できないことが多いため、設定画面へ誘導する用途。
 #[uniffi::export]
 pub fn open_mac_os_screen_recording_settings() -> Result<(), DriverError> {
     #[cfg(target_os = "macos")]
@@ -224,6 +258,8 @@ pub fn open_mac_os_screen_recording_settings() -> Result<(), DriverError> {
     }
 }
 
+// 【補足】以下 4 関数は macOS のフレームワーク（C API）を extern "C" で直接呼ぶ FFI。
+// unsafe はコンパイラが安全性を保証できない外部関数呼び出しであることの明示（Java の JNI に近い）。
 #[cfg(target_os = "macos")]
 fn mac_os_accessibility_granted() -> bool {
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -268,6 +304,10 @@ fn request_mac_os_screen_recording() -> bool {
     unsafe { CGRequestScreenCaptureAccess() }
 }
 
+// 【補足】SDK が返すエラーの全種類。thiserror の #[error("...")] で Display（メッセージ文字列）を自動実装し、
+// uniffi::Error で各言語の例外クラスとして公開される。
+// 特に ActionInterrupted は「操作が途中で中断され、実行されたか不明（completion）」を表し、
+// 呼び出し側が安易にリトライしてクリック等を二重実行しないための重要な区別。
 #[derive(Debug, Error, uniffi::Error)]
 pub enum DriverError {
     #[error("invalid SDK configuration: {reason}")]
@@ -301,12 +341,16 @@ pub enum DriverError {
     },
 }
 
+// 【補足】CuaDriver: SDK の中心オブジェクト。uniffi::Object なので各言語では参照型（クラス）として扱われる。
+// backend が実際の処理先、client_kind はテレメトリ等でどの言語 SDK からの呼び出しかを示す種別。
 #[derive(uniffi::Object)]
 pub struct CuaDriver {
     backend: DriverBackend,
     client_kind: DaemonClientKind,
 }
 
+// 【補足】Rust の enum は各バリアントがデータを持てる「タグ付きユニオン」。
+// Java の sealed interface + record 群に近い。match で網羅的に分岐し、追加漏れはコンパイルエラーになる。
 enum DriverBackend {
     Embedded(Arc<NativeAbiDriver>),
     Daemon(Arc<DaemonBackend>),
@@ -314,6 +358,8 @@ enum DriverBackend {
     Remote(Arc<RemoteDriverClient>),
 }
 
+// 【補足】DaemonBackend: 既存のデーモン（cua-driver 常駐プロセス）にローカルソケットで接続する互換用バックエンド。
+// transport_session はこの SDK インスタンスを識別する "sdk-<UUID>"。Drop 時に session_end を送って後始末する。
 struct DaemonBackend {
     socket_path: String,
     transport_session: String,
@@ -364,6 +410,9 @@ impl Drop for DaemonBackend {
     }
 }
 
+// 【補足】デーモンが返したバージョン群（契約・ツール一覧スキーマ・機能・MCP プロトコル）が
+// この SDK のビルド時の値と完全一致するかを検査する。1 つでも違えば操作を送る前に拒否する。
+// 互換性のないデーモンに操作を送ると、引数や結果の解釈がずれて誤操作につながるため。
 fn validate_daemon_metadata(metadata: &DaemonMetadata) -> Result<(), DriverError> {
     let mismatch = if metadata.contract_version != cua_driver_contract::CONTRACT_VERSION {
         Some(format!(
@@ -434,6 +483,9 @@ pub enum SessionPermissionMode {
     Unrestricted,
 }
 
+// 【補足】権限モード: Standard（標準・確認を伴う範囲）、Bounded（マニフェストで許可範囲を限定）、
+// Unrestricted（無制限。unrestricted_acknowledged=true の明示的な承諾が必要）【推測: 各モードの詳細は cua_driver_core::authorization】。
+// as_str はネイティブ層へ渡す JSON 用の文字列表現。
 impl SessionPermissionMode {
     fn as_str(self) -> &'static str {
         match self {
@@ -487,6 +539,8 @@ pub struct ConfiguredDriverOptions {
     pub authorization: RuntimeAuthorizationOptions,
 }
 
+// 【補足】ConfiguredDriverOptions を、ネイティブ ABI 層（abi.rs の NativeAbiDriver）が受け取る JSON 形式に変換する。
+// create_configured 系コンストラクターから呼ばれる。
 fn configured_driver_options_json(options: &ConfiguredDriverOptions) -> Value {
     let allowed_modes = options
         .authorization
@@ -531,6 +585,10 @@ pub struct TrustedSessionOptions {
     pub bounded_manifest_path: Option<String>,
 }
 
+// 【補足】CuaDriverSession: 信頼済みホストが create_trusted_session 等で作る、権限モード固定のセッション。
+// CuaDriver と同じ操作メソッド（click 等）を持つが、すべてこのセッションの認可コンテキストで実行される。
+// エージェントが引数で別セッション ID を指定しても差し替えられない（テスト
+// trusted_session_is_bound_in_memory_and_rejects_public_id_substitution 参照）。
 #[derive(uniffi::Object)]
 pub struct CuaDriverSession {
     backend: SessionBackend,
@@ -550,6 +608,11 @@ enum SessionBackend {
     Remote(Arc<RemoteBoundSession>),
 }
 
+// 【補足】セッションの終了処理は 3 種類ある:
+// - close_async: async 文脈から呼ぶ。ブロッキング処理は spawn_blocking で別スレッドに逃がして待つ
+// - close: 同期版（呼び出しスレッドで完了まで待つ）
+// - abandon: Drop（ファイナライザー）用。待たずに権限だけ取り消す／別スレッドに任せる
+// どれも closed フラグを swap(true) して二重実行を防ぐ（冪等）。
 impl SessionBackend {
     async fn close_async(&self) {
         match self {
@@ -718,6 +781,13 @@ impl From<SdkClientKind> for DaemonClientKind {
     }
 }
 
+// 【補足】macro_rules! は Rust のマクロ（コンパイル時のコード生成）。
+// desktop_tool_methods! は「メソッド名: 入力型」の一覧を 1 か所に持ち、受け取ったマクロ（$callback）へ渡す。
+// これを下の 3 つのマクロに渡すことで、
+//   1. CuaDriver の型付きメソッド（例: pub async fn click(&self, input: ClickInput)）
+//   2. CuaDriverSession の同じメソッド群
+//   3. テスト用の公開ツール名一覧 EXPORTED_TOOL_NAMES
+// を同じ一覧から生成し、追加漏れを防いでいる（Java ならアノテーションプロセッサで生成するイメージ）。
 macro_rules! desktop_tool_methods {
     ($callback:ident) => {
         $callback! {
@@ -801,8 +871,17 @@ macro_rules! define_exported_tool_names {
     };
 }
 
+// 【補足】テスト exported_typed_methods_cover_every_published_contract が、契約（manifest）の全ツールに
+// 型付きメソッドがあるかをこの一覧で検査する。
 desktop_tool_methods!(define_exported_tool_names);
 
+// 【補足】ここからコンストラクター群。#[uniffi::constructor] は各言語でのファクトリ（静的生成メソッド）になる。
+// 大別すると:
+// - create / create_configured*: 同一プロセス内の Embedded ランタイムを作る（推奨経路）
+// - *_with_client_kind: 各言語パッケージ用。中身は同じで client_kind だけ差し替える
+// - connect / connect_with_client_kind: 既存デーモンへの互換接続
+// - create_private_worker*: 子プロセスに分離したランタイム
+// runtime_scope_prefix は Embedded ランタイムの内部セッション ID 接頭辞（"__cua_runtime_<key>:"）を返す。
 #[uniffi::export]
 impl CuaDriver {
     #[doc(hidden)]
@@ -932,6 +1011,8 @@ impl CuaDriver {
         }))
     }
 
+    // 【補足】let-else 構文: パターンに一致しなければ else 節（ここでは unreachable! = 到達不能の宣言）を実行する。
+    // 一度作った Embedded ランタイムを取り出し、client_kind だけ差し替えた新しい CuaDriver に包み直している。
     /// Language-package entry point for a configured protected-host runtime.
     ///
     /// 保護対象のホスト向けに設定したランタイムを作る言語パッケージの入口。
@@ -1028,6 +1109,8 @@ impl CuaDriver {
         }))
     }
 
+    // 【補足】socket_path 省略時は名前空間 "qwen-cua-driver" の既定ソケットを使う。
+    // この時点では接続しない（実際の通信は各操作時に compatible_metadata() から始まる）。
     /// Connect to the default installed daemon or an explicitly selected socket.
     /// This is the temporary compatibility path for released socket clients.
     ///
@@ -1130,6 +1213,8 @@ impl CuaDriver {
     }
 }
 
+// 【補足】PrivateWorkerOptions を worker::validate_worker_options で検証してから、
+// PrivateWorkerClient::spawn で子プロセスを起動する（worker.rs）。
 fn create_private_worker_for_client(
     options: PrivateWorkerOptions,
     client_kind: DaemonClientKind,
@@ -1196,6 +1281,11 @@ impl CuaDriver {
         }))
     }
 
+    // 【補足】バックエンドごとのセッション作成方法:
+    // - Embedded: ネイティブランタイムに JSON オプションを渡して同一プロセス内でセッションを作る
+    // - PrivateWorker: 子プロセスにセッションを紐付け、ハンドル文字列を受け取る
+    // - Daemon: ServiceSessionClient で新しい接続を張って認証・紐付けする（service_session.rs）
+    // - Remote: async が必要なので create_remote_trusted_session を使うよう設定エラーにする
     /// Rust host API for an action surface already bound to one trusted
     /// immutable authorization context.
     ///
@@ -1308,6 +1398,8 @@ impl CuaDriver {
         }))
     }
 
+    // 【補足】expect は失敗時にパニック（プロセス異常終了）する。ホスト用ランタイムを同じプロセスで
+    // 二重に作ろうとすると失敗する（RuntimeAlreadyExists 等）ため、単独デーモンではそれをバグとして扱う。
     /// Construct the same SDK-owned runtime for the standalone daemon host.
     /// This Rust-only entry point keeps CLI presentation options out of the
     /// generated language contract.
@@ -1350,6 +1442,11 @@ impl CuaDriver {
         }))
     }
 
+    // 【補足】処理の流れ:
+    //   1. 環境設定から現在の権限モード（configured_permission_mode）を読む
+    //   2. 設定済みの capability マニフェスト（許可範囲の定義）があれば読む
+    //   3. そのモードだけを上限とする SessionModeCeiling を作る（TTL は 0 = 所有者存続期間）
+    //   4. 上限と互換認可を RuntimeOptions に入れて Embedded ランタイムを作る
     /// Construct a runtime for a service adapter that can bind trusted
     /// sessions after authenticating an accepted connection.
     ///
@@ -1473,6 +1570,9 @@ pub fn create_trusted_session(
     driver.create_trusted_session(options)
 }
 
+// 【補足】create_trusted_session はブロッキング処理（子プロセスやソケットとの同期通信）を含むため、
+// spawn_blocking で tokio のブロッキング用スレッドプールに逃がしてから await する。
+// 非同期ランタイムのワーカースレッドを塞がないための定石。
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn create_trusted_session_async(
     driver: Arc<CuaDriver>,
@@ -1525,6 +1625,11 @@ impl CuaDriver {
         self.invoke(&name, arguments).await
     }
 
+    // 【補足】Daemon 分岐の手順（他の Daemon 系メソッドも同じ流れ）:
+    //   1. compatible_metadata() でデーモンのバージョン互換性を毎回確認
+    //   2. DaemonRequest（method="list"）を組み立てる
+    //   3. send_request は同期 I/O なので spawn_blocking で実行
+    //   4. JoinError は Protocol、ソケットエラーは Transport エラーに変換
     /// Canonical tool inventory for MCP and other protocol adapters.
     ///
     /// MCP などのプロトコルアダプターに提供する正規のツール一覧。
@@ -1622,6 +1727,8 @@ impl CuaDriver {
         })
     }
 
+    // 【補足】以下のセッション系メソッドは invoke_typed でツールを呼び、typed_success で
+    // structuredContent を各出力型（StartSessionOutput 等）へデシリアライズして返す。
     pub async fn start_session(
         &self,
         input: StartSessionInput,
@@ -1689,6 +1796,7 @@ impl CuaDriver {
     }
 }
 
+// 【補足】ここで CuaDriver と CuaDriverSession のデスクトップ操作メソッド（click、type_text 等 35 個）が生成される。
 desktop_tool_methods!(define_desktop_tool_methods);
 desktop_tool_methods!(define_session_desktop_tool_methods);
 
@@ -1749,6 +1857,9 @@ impl CuaDriverSession {
             .typed_success(ListSessionsInput::TOOL_NAME)
     }
 
+    // 【補足】セッション版 end_session は、ネイティブ側の処理がまだ残っている間は
+    // error_code "session_cleanup_pending" が返るため、100ms 間隔で再試行して完了を待つ。
+    // 完了（成功・または別のエラー）したらバックエンドを閉じて結果を返す。
     pub async fn end_session(
         &self,
         input: EndSessionInput,
@@ -1801,6 +1912,8 @@ impl CuaDriverSession {
         self.invoke(name, arguments).await
     }
 
+    // 【補足】セッション経由のツール呼び出しの共通処理。引数が JSON オブジェクトか検査し、
+    // バックエンドに応じて呼び先を切り替え、閉じ済みなら Shutdown を返す。最後に normalize_result で正規化する。
     async fn invoke(&self, name: &str, arguments: Value) -> Result<ToolResult, DriverError> {
         if !arguments.is_object() {
             return Err(DriverError::InvalidArguments {
@@ -1835,6 +1948,9 @@ impl CuaDriverSession {
 }
 
 impl CuaDriver {
+    // 【補足】call_tool との違い: call_tool は呼び出し元が渡した予約引数（"_" で始まる
+    // _session_id 等）を必ず除去する。こちらは MCP サーバー等の信頼済みアダプターが付けた予約引数を
+    // Embedded ランタイムへそのまま渡す。それ以外のバックエンドでは（PrivateWorker を除き）除去する。
     /// Rust-only ingress for a trusted protocol adapter that already removed
     /// caller-supplied reserved arguments before adding its own transport
     /// evidence. Public SDK callers must use [`Self::call_tool`].
@@ -1886,6 +2002,9 @@ impl CuaDriver {
         self.invoke(name, arguments).await
     }
 
+    // 【補足】CuaDriver の全ツール呼び出しが最終的に通る共通処理（call_tool・型付きメソッド共通）。
+    // バックエンドごとに raw（MCP 形式の結果 JSON）を得て、normalize_result で ToolResult に変換する。
+    // Daemon の場合、デーモンが ok=false を返したら exit_code を error_code として Tool エラーにする。
     async fn invoke(&self, name: &str, arguments: Value) -> Result<ToolResult, DriverError> {
         if !arguments.is_object() {
             return Err(DriverError::InvalidArguments {
@@ -1957,6 +2076,8 @@ impl ToolResult {
         self.verification.as_ref()
     }
 
+    // 【補足】ジェネリクス T: DeserializeOwned は「JSON から T を復元できる型」という制約（Java の <T extends ...> に相当）。
+    // エラー結果なら Tool エラー、structuredContent がなければ Protocol エラーにする。
     fn typed_success<T: serde::de::DeserializeOwned>(self, tool: &str) -> Result<T, DriverError> {
         if self.is_error {
             return Err(DriverError::Tool {
@@ -1989,6 +2110,15 @@ fn parse_arguments(tool: &str, arguments_json: &str) -> Result<Value, DriverErro
     Ok(value)
 }
 
+// 【補足】MCP 形式のツール結果 JSON（{content:[...], structuredContent:{...}, isError}）を ToolResult に変換する。手順:
+//   1. content 配列から text と image を取り出す
+//   2. structuredContent の code（または refusal.code）を error_code にする
+//   3. computer_use=1 の汎用アプリ操作応答なら AppActionOutput として検証のみ行う（action は付けない）
+//   4. 操作系ツール（is_action_tool）で成功なら、structuredContent を ActionResult として必ず検証する。
+//      欠落・旧形式・証拠のない confirmed は Protocol エラー（fail closed: 疑わしければ失敗扱い）
+//   5. verify_state なら VerifyStateOutput として解釈する
+//   6. degraded フラグを読み取り、ToolResult を組み立てる
+// 「操作が成功した」と誤って報告しないことが最重要なので、検証は厳しめにしている。
 fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
     let object = raw.as_object().ok_or_else(|| DriverError::Protocol {
         reason: "tool result must be a JSON object".into(),
@@ -2096,8 +2226,14 @@ fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
     })
 }
 
+// 【補足】UniFFI のバインディング生成に必要な土台コード（FFI 関数群）をこのクレートに生成するマクロ。
 uniffi::setup_scaffolding!("cua_driver_sdk");
 
+// 【補足】ここから単体テスト。#[cfg(test)] によりテストビルド時だけコンパイルされる。
+// 多くのテストは TEST_RUNTIME_LOCK で直列化している（プロセス全体で共有されるランタイム/セッション状態を
+// テスト間で干渉させないため【推測】）。
+// serve_once は Unix ドメインソケットで偽デーモンを立てるヘルパー、Fake*/Uncertain*/... RemoteChannel は
+// remote.rs の DriverEnvelopeChannel を実装したテスト用の偽通信路。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2106,6 +2242,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::net::UnixListener;
 
+    // 【補足】connect(None) の既定ソケットが qwen 用の名前空間（qwen-cua-driver）になることを確認する。
     #[test]
     fn default_daemon_connection_uses_the_qwen_namespace() {
         let driver = CuaDriver::connect(None).unwrap();
@@ -2115,6 +2252,7 @@ mod tests {
         );
     }
 
+    // 【補足】契約 manifest に載っている全ツールに型付き SDK メソッドがあるか検査する（マクロ一覧の追加漏れ検出）。
     #[test]
     fn exported_typed_methods_cover_every_published_contract() {
         let expected = cua_driver_contract::manifest()
@@ -2133,6 +2271,8 @@ mod tests {
         );
     }
 
+    // 【補足】偽デーモン: 1 回目の接続で metadata 要求に現行メタデータを返し（互換性チェックを通す）、
+    // 2 回目の接続で受け取った要求を記録して指定の response を返す。スレッドの戻り値で要求内容を検証できる。
     #[cfg(unix)]
     fn serve_once(response: Value) -> (tempfile::TempDir, String, std::thread::JoinHandle<Value>) {
         let directory = tempfile::tempdir().unwrap();
@@ -2166,6 +2306,7 @@ mod tests {
         (directory, socket.to_string_lossy().into_owned(), handle)
     }
 
+    // 【補足】Standard モードのみ許可、TTL 60 秒・アイドル 30 秒の設定済みドライバーを作るテスト用ヘルパー。
     fn configured_standard_driver() -> Arc<CuaDriver> {
         CuaDriver::create_configured(ConfiguredDriverOptions {
             claude_code_compatibility: false,
@@ -2182,6 +2323,7 @@ mod tests {
         .unwrap()
     }
 
+    // 【補足】受け取ったアクティビティイベントを記録するだけのテスト用オブザーバー。
     #[derive(Default)]
     struct RecordingActivityObserver {
         events: std::sync::Mutex<Vec<DriverActivityEvent>>,
@@ -2193,6 +2335,8 @@ mod tests {
         }
     }
 
+    // 【補足】オブザーバーには認可済み操作の種別・ツール名・リスク区分だけが届き、
+    // セッション名などの内容が含まれないことを検証する（ホストへの情報漏えい防止）。
     #[tokio::test]
     async fn activity_observer_receives_only_content_free_authorization_metadata() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2245,6 +2389,8 @@ mod tests {
         .unwrap()
     }
 
+    // 【補足】SlowHostTool: 実行開始を通知した後、解放通知が来るまで待ち続けるテスト用ツール。
+    // 「shutdown が実行中の呼び出しの完了を待つか」を検証するために使う。static の Notify で外部から制御する。
     struct SlowHostTool;
 
     static SLOW_HOST_TOOL_DEF: std::sync::OnceLock<cua_driver_core::tool::ToolDef> =
@@ -2290,6 +2436,8 @@ mod tests {
         registry.register(Box::new(SlowHostTool));
     }
 
+    // 【補足】inspect_host_tools はランタイムを作らずにツール一覧を返すので、その後に create() しても
+    // RuntimeAlreadyExists にならないことを確認する。
     #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn host_tool_inspection_does_not_acquire_runtime_ownership() {
@@ -2315,6 +2463,8 @@ mod tests {
         driver.shutdown().await.unwrap();
     }
 
+    // 【補足】Embedded ランタイムがソケットなし・同一 PID で動き、computer_use のツールを全て公開し
+    // （録画やブラウザ系は非公開）、shutdown を 2 回呼んでも問題なく、以後は Shutdown エラーになることを検証する。
     #[tokio::test]
     async fn embedded_runtime_owns_tools_without_daemon_ipc_and_shuts_down_idempotently() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2348,6 +2498,8 @@ mod tests {
         ));
     }
 
+    // 【補足】list_host_sessions_json が自ランタイムのセッションを列挙し、owner_transport や runtime_id
+    // といった内部識別子を露出しないことを検証する。
     #[tokio::test]
     async fn trusted_host_listing_spans_its_runtime_without_exposing_owner_keys() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2389,6 +2541,8 @@ mod tests {
         driver.shutdown().await.unwrap();
     }
 
+    // 【補足】受付済みの呼び出しが実行中の間は shutdown が完了せず、呼び出しの完了後に終わること
+    // （ドレイン）を SlowHostTool で検証する。
     #[tokio::test]
     async fn shutdown_drains_an_already_admitted_call() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2430,6 +2584,8 @@ mod tests {
         shutdown.await.unwrap().unwrap();
     }
 
+    // 【補足】Windows の Session 0（サービス用の非対話セッション）ではデスクトップ操作ができないため、
+    // ランタイム生成自体を拒否することを検証する（Session 0 以外の環境ではスキップ）。
     #[cfg(target_os = "windows")]
     #[test]
     fn session_zero_refuses_runtime_creation_before_platform_dispatch() {
@@ -2443,6 +2599,7 @@ mod tests {
         assert!(error.to_string().contains("Session 0"));
     }
 
+    // 【補足】認可設定なしの create() でクリックすると、OS への操作送出前に permission_denied で拒否されることを検証する。
     #[tokio::test]
     async fn embedded_runtime_enforces_authorization_before_platform_dispatch() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2471,6 +2628,9 @@ mod tests {
         );
     }
 
+    // 【補足】同一プロセスの 2 つのランタイムが同じ公開ラベルのセッションを持っても互いに独立し、
+    // 片方を shutdown しても他方のセッション・録画状態・GUI アクセスが維持されることを検証する。
+    // CUA_REQUIRE_GUI=1 のときだけ実際の GUI 操作（list_windows）も確認する。
     #[tokio::test]
     async fn direct_runtimes_have_independent_sessions_and_shutdown() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2644,6 +2804,7 @@ mod tests {
         );
     }
 
+    // 【補足】信頼済みセッションに指定した idle_ttl_seconds が、実際のセッションの残り時間に反映されることを検証する。
     #[tokio::test]
     async fn trusted_session_idle_ttl_reaches_the_lifecycle_contract() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2683,6 +2844,8 @@ mod tests {
         driver.shutdown().await.unwrap();
     }
 
+    // 【補足】ネイティブ処理の残り（tail）がある間は end_session が終わらず後始末も走らないこと、
+    // 残りが解放された後に後始末が 1 回だけ走り、失敗時は session_cleanup_partial エラーになることを検証する。
     #[tokio::test]
     async fn typed_end_session_waits_for_native_tail_and_reports_cleanup_failure() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2772,6 +2935,7 @@ mod tests {
         }
     }
 
+    // 【補足】TTL を両方 0 にすると所有者の存続期間に従い、既定の有限 TTL が適用されないことを検証する。
     #[tokio::test]
     async fn owner_lifetime_trusted_session_has_no_timer_expiration() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2821,6 +2985,7 @@ mod tests {
         driver.shutdown().await.unwrap();
     }
 
+    // 【補足】close したセッションと同じ公開ラベルで、新しい信頼済みセッションを作り直せることを検証する。
     #[tokio::test]
     async fn trusted_session_can_rebind_its_public_label_after_close() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2847,6 +3012,8 @@ mod tests {
         driver.shutdown().await.unwrap();
     }
 
+    // 【補足】片方のランタイムのセッションが期限切れ（authorization_context_expired）になっても、
+    // 同じラベルを持つ別ランタイムのセッションは影響を受けないことを検証する。
     #[tokio::test]
     async fn authorization_expiry_in_one_runtime_does_not_affect_another() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2906,6 +3073,8 @@ mod tests {
         expiring.shutdown().await.unwrap();
     }
 
+    // 【補足】close と invoke を Barrier で同時に開始する競合を 64 回繰り返し、結果が「成功」か
+    // 「Shutdown」のどちらかに必ずなる（不正なハンドルでクラッシュしない）ことを検証する。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_session_close_can_race_with_invoke_without_invalidating_the_handle() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -2952,6 +3121,9 @@ mod tests {
         driver.shutdown().await.unwrap();
     }
 
+    // 【補足】セキュリティ検証: セッションは作成時の認可コンテキストにメモリ上で固定されており、
+    // 引数 session で別 ID を指定すると拒否、予約引数（_session_id 等）は除去されて無害、
+    // 同じラベルで別モードのセッションは作れない、shutdown 後の呼び出しは Shutdown になることを確認する。
     #[tokio::test]
     async fn trusted_session_is_bound_in_memory_and_rejects_public_id_substitution() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().unwrap();
@@ -3053,6 +3225,8 @@ mod tests {
         unrestricted.close();
     }
 
+    // 【補足】型付きメソッドが入力型を正しい JSON 引数に直列化し（None のフィールドは省略）、
+    // client_kind や observation_origin を付けてデーモンへ送り、結果のテキスト・画像を正規化することを検証する。
     #[tokio::test]
     #[cfg(unix)]
     async fn typed_desktop_call_serializes_contract_and_normalizes_result() {
@@ -3090,6 +3264,7 @@ mod tests {
         assert_eq!(request["client_kind"], "python_sdk");
     }
 
+    // 【補足】normalize_result が操作系ツールでは action を、verify_state では verification を埋めることを検証する。
     #[test]
     fn result_normalization_exposes_typed_action_and_verification_views() {
         let action = normalize_result(
@@ -3134,6 +3309,7 @@ mod tests {
         assert!(verification.action().is_none());
     }
 
+    // 【補足】証拠（evidence）なしに effect=confirmed を主張する結果を Protocol エラーで拒否することを検証する。
     #[test]
     fn result_normalization_rejects_an_unsubstantiated_confirmation() {
         let error = normalize_result(
@@ -3155,6 +3331,7 @@ mod tests {
         ));
     }
 
+    // 【補足】旧形式（path/verified）や ActionResult 欠落の操作結果を成功扱いせずエラーにすることを検証する。
     #[test]
     fn result_normalization_fails_closed_on_legacy_or_missing_action_payloads() {
         let legacy = normalize_result(
@@ -3190,6 +3367,7 @@ mod tests {
         ));
     }
 
+    // 【補足】computer_use の汎用応答（送信したが未確認）では action を付けず、成功を主張しないことを検証する。
     #[test]
     fn generic_app_action_acknowledgement_does_not_claim_a_legacy_action_effect() {
         let result = normalize_result("click", serde_json::json!({"content":[{"type":"text","text":"Sent but not confirmed."}],"structuredContent":{"computer_use":1,"sent":true}})).unwrap();
@@ -3197,6 +3375,7 @@ mod tests {
         assert_eq!(result.text, "Sent but not confirmed.");
     }
 
+    // 【補足】Daemon 経由の list_tools_json が method="list" の要求を送り、client_kind 未指定なら unknown になることを検証する。
     #[tokio::test]
     #[cfg(unix)]
     async fn tool_discovery_uses_the_shared_direct_daemon_protocol() {
@@ -3215,6 +3394,8 @@ mod tests {
         assert_eq!(request["client_kind"], "unknown");
     }
 
+    // 【補足】偽デーモンが不一致の contract_version を返すと、ツール要求の接続自体が行われず
+    // "incompatible daemon" エラーになることを検証する（互換性ゲートの確認）。
     #[tokio::test]
     #[cfg(unix)]
     async fn daemon_version_mismatch_is_refused_before_action_dispatch() {
@@ -3269,6 +3450,7 @@ mod tests {
         );
     }
 
+    // 【補足】start_session が structuredContent を StartSessionOutput として型付きで返すことを検証する。
     #[tokio::test]
     #[cfg(unix)]
     async fn session_method_returns_the_canonical_typed_output() {
@@ -3304,6 +3486,8 @@ mod tests {
         server.join().unwrap();
     }
 
+    // 【補足】FakeRemoteChannel: 正常動作する偽リモート通信路。bound=true（bind_session 後）かどうかで
+    // call の応答テキストを変え、セッション経由の呼び出しが紐付け済み通信路を使っているか判別できるようにする。
     struct FakeRemoteChannel {
         bound: bool,
     }
@@ -3378,6 +3562,7 @@ mod tests {
         }
     }
 
+    // 【補足】Remote バックエンドでも metadata・call_tool・セッション作成が同じ型付き API で動くことを検証する。
     #[tokio::test]
     async fn remote_carrier_uses_generated_envelopes_behind_the_typed_sdk() {
         let driver = CuaDriver::connect_remote(Arc::new(FakeRemoteChannel { bound: false }))
@@ -3416,6 +3601,7 @@ mod tests {
         driver.shutdown().await.unwrap();
     }
 
+    // 【補足】UncertainRemoteChannel: 通信エラー、または completion_known=false の応答を返す偽通信路。
     struct UncertainRemoteChannel {
         transport_error: bool,
     }
@@ -3475,6 +3661,7 @@ mod tests {
         }
     }
 
+    // 【補足】どちらの場合も ActionInterrupted(Unknown) になり、「失敗したから再試行して安全」と見えないことを検証する。
     #[tokio::test]
     async fn remote_action_transport_failures_never_look_safe_to_retry() {
         for transport_error in [true, false] {
@@ -3493,6 +3680,8 @@ mod tests {
         }
     }
 
+    // 【補足】macOS の直接ランタイムではエージェントカーソル機能が使えないため、関連ツールが
+    // 偽の成功ではなく facility_unavailable を返し、権限確認の出所が host になることを検証する。
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn direct_macos_runtime_reports_cursor_overlay_facility_unavailable() {
@@ -3550,6 +3739,7 @@ mod tests {
         driver.shutdown().await.unwrap();
     }
 
+    // 【補足】IncompatibleRemoteChannel: 対応バージョンが SDK より新しい（範囲外）偽通信路。exchange は呼ばれたらパニックする。
     struct IncompatibleRemoteChannel;
 
     #[async_trait::async_trait]
@@ -3593,6 +3783,7 @@ mod tests {
         }
     }
 
+    // 【補足】バージョン範囲外の通信路では、metadata もセッション紐付けも送出前に Protocol エラーになることを検証する。
     #[tokio::test]
     async fn remote_carrier_negotiates_before_dispatch() {
         let driver = CuaDriver::connect_remote(Arc::new(IncompatibleRemoteChannel)).unwrap();
@@ -3616,6 +3807,7 @@ mod tests {
         assert!(matches!(error, DriverError::Protocol { .. }));
     }
 
+    // 【補足】LegacyRemoteChannel: negotiate と cancel を実装しない旧版トレイト実装。既定実装が使われる。
     struct LegacyRemoteChannel;
 
     #[async_trait::async_trait]
@@ -3647,6 +3839,7 @@ mod tests {
         }
     }
 
+    // 【補足】旧実装もコンパイルは通るが、キャンセル非対応のため送出前に拒否される（fail closed）ことを検証する。
     #[tokio::test]
     async fn legacy_remote_trait_implementors_compile_but_fail_closed_before_dispatch() {
         let driver = CuaDriver::connect_remote(Arc::new(LegacyRemoteChannel)).unwrap();
@@ -3657,6 +3850,7 @@ mod tests {
             .contains("does not support request cancellation"));
     }
 
+    // 【補足】CancellableRemoteChannel: exchange が永遠に終わらず（pending）、cancel が呼ばれたら記録する偽通信路。
     struct CancellableRemoteChannel {
         started: Arc<tokio::sync::Notify>,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
@@ -3706,6 +3900,8 @@ mod tests {
         }
     }
 
+    // 【補足】実行中の call_tool タスクを abort すると、RemoteCancellationGuard の Drop により
+    // リモートへ cancel が転送されることを検証する。
     #[tokio::test]
     async fn dropping_remote_action_future_cancels_its_request_identity() {
         let started = Arc::new(tokio::sync::Notify::new());

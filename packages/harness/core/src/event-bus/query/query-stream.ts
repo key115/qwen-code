@@ -34,11 +34,23 @@ import type {
   QueryState,
 } from '../state.js';
 
-/** Bound on waiting for the handlers to settle after an early close. */
+// 【補足】このファイルの役割:
+// エージェントループの公開入口 query()（core/agent-loop.ts）が呼ぶ createQueryStream() の実装。
+// イベントバス方式のループを「利用者から見た 1 本の AsyncGenerator<QueryEvent, Terminal>」に変換する。
+// 構造（外側から順に）:
+//   QueryStream   … AsyncGenerator を自前実装したアダプター。return()/throw() で即座にキャンセルを伝える
+//   runQuery()    … ターンのライフサイクル（QueryTurn）と終了通知（QueryEnd フック）を管理
+//   listen()      … QueryState を作って query.submitted を発行し、出力イベントを順に yield する
+//   QueryListener … バスを購読し、出力のバッファリング・終了検知・キャンセル発行を行う
+// 会話の進行そのもの（モデル要求・ツール実行）は 3 つのハンドラー（runtime.ts で登録）が担い、
+// このファイルは「入口と出口」だけを扱う。
+
+/** Bound on waiting for the handlers to settle after an early close. （早期に close された後、ハンドラーの後始末を待つ時間の上限: 10 秒） */
 const CLOSE_SETTLEMENT_CAP_MS = 10_000;
 
 const NO_RESULT: AnyHandleResult = { source: 'query', result: undefined };
 
+// 【補足】QueryListener.next() が返す要素。event=出力イベント 1 件、finished=クエリ終了、closed=利用者が読むのをやめた。
 type ListenerItem =
   | { kind: 'event'; event: QueryEvent }
   | { kind: 'finished' }
@@ -48,8 +60,20 @@ type ListenerItem =
  * query()'s view of the bus: buffers outputs in order, observes the end of
  * the query and turns caller abort, consumer close and Conversation failure
  * into query.cancelled. Never references a handler or decides a next step.
+ *
+ * 日本語
+ * query() から見たバスの窓口。出力を順番どおりにバッファし、クエリの終了を監視し、
+ * 呼び出し側の中断・利用者の close・Conversation の失敗を query.cancelled に変換する。
+ * ハンドラーを直接参照したり、次に何をするかを決めたりはしない。
+ *
+ * 【補足】仕組み: バスのリスナー（プッシュ型）と、利用者の next() 呼び出し（プル型）の橋渡し。
+ * - バスから query.output が届くと buffer に積み、待機中の next() を wake() で起こす
+ * - next() は buffer が空なら Promise で待つ（Java の BlockingQueue.take() に近いが、スレッドは止めない）
+ * - Conversation が失敗したら cancel してから、最大 capWait() の時間だけ終了を待って強制的に finished にする
  */
 class QueryListener {
+  // 【補足】resolveFinished! の `!` は「コンストラクター内で必ず代入される」とコンパイラーに伝える
+  // 確定代入アサーション（Promise の executor が同期実行されるため実際に代入される）。
   private readonly buffer: QueryEvent[] = [];
   private wake?: () => void;
   private cancelled = false;
@@ -111,14 +135,17 @@ class QueryListener {
     this.notify();
   }
 
+  // 【補足】クエリ開始を ConversationHandler に知らせる（conversation/submit.ts が処理する）。
   submit(): void {
     this.bus.publish(createBusEvent('query.submitted', this.state.input, {}));
   }
 
+  // 【補足】一度だけ実行されるキャンセル処理: 共有の AbortController を abort し、query.cancelled を発行する。
   cancel(reason: QueryCancelReason, signalReason?: unknown): void {
     if (this.cancelled) return;
     this.cancelled = true;
     // Handlers read the shared signal; the event tells them it happened.
+    // ハンドラーは共有のシグナルを読む。イベントは「キャンセルが起きた」ことを伝えるためのもの。
     this.state.control.abort.abort(signalReason);
     this.bus.publish(
       createBusEvent('query.cancelled', this.state.input, {
@@ -128,7 +155,7 @@ class QueryListener {
     );
   }
 
-  /** Consumer closed: cancel at once and drop what it will never read. */
+  /** Consumer closed: cancel at once and drop what it will never read. （利用者が close した: 即座にキャンセルし、もう読まれない出力は捨てる） */
   close(reason: QueryCancelReason): void {
     if (this.closed) return;
     this.closed = true;
@@ -137,6 +164,8 @@ class QueryListener {
     this.notify();
   }
 
+  // 【補足】次の要素を 1 件返す。優先順位: closed → バッファの出力 → finished → それも無ければ wake されるまで待つ。
+  // finished より先にバッファを返すので、終了前に出た出力は取りこぼさない。
   async next(): Promise<ListenerItem> {
     for (;;) {
       if (this.closed) return { kind: 'closed' };
@@ -149,6 +178,9 @@ class QueryListener {
     }
   }
 
+  // 【補足】終了（finishedPromise）を待つが、上限時間で打ち切る Promise を返す。
+  // ツール決着の期限（toolSettlementDeadlineMs）があれば、それ + 1 秒（最低 1 秒、最大 10 秒）を上限にする。
+  // timer.unref() は「このタイマーだけが残っていても Node.js プロセスの終了を妨げない」設定。
   private capWait(): Promise<void> {
     const deadline = this.state.input.params.toolSettlementDeadlineMs;
     const capMs =
@@ -168,7 +200,7 @@ class QueryListener {
     });
   }
 
-  /** Waits for query.finished, bounded so a stuck handler cannot hang close. */
+  /** Waits for query.finished, bounded so a stuck handler cannot hang close. （query.finished を待つ。ハンドラーが固まっても close が止まらないよう、待ち時間に上限がある） */
   waitFinished(): Promise<void> {
     return this.finished ? Promise.resolve() : this.capWait();
   }
@@ -178,6 +210,10 @@ class QueryListener {
   }
 }
 
+// 【補足】現在の AsyncLocalStorage の文脈（セッション ID 等）をまるごと保存し、後で同じ文脈で関数を実行できる
+// 関数を返す。AsyncLocalStorage.snapshot() は新しい Node.js にしか無いため、無ければ素通しで実行する。
+// state.input.runInContext として各ハンドラーが使う（例: llm-handler.ts の handle()）。
+// 【補足】バスの配送は別のマイクロタスクで動くため、そのままだと query() 呼び出し時の文脈が失われる。
 function captureAsyncContext(): <T>(fn: () => T) => T {
   const snapshot = (
     AsyncLocalStorage as unknown as {
@@ -194,6 +230,10 @@ function toolAgentContextFor(
   const { toolRegistry, agentContext } = options;
   // The root query resolves tools from Config; a host-supplied registry (e.g.
   // one that mounts host-only tools) is overlaid so schema and execution agree.
+  // ルートのクエリは Config からツールを解決する。ホストが渡したツール登録簿（例: ホスト専用ツールを
+  // 組み込んだもの）がある場合はそれを上に重ね、モデルに見せるスキーマと実際の実行対象を一致させる。
+  // 【補足】Object.create(config, {...}) は config をプロトタイプに持つ新オブジェクトを作り、
+  // toolRegistry だけを上書きする（Config のメソッドはそのまま使える）。Java でいえば委譲ラッパーに近い。
   const rootToolRegistry =
     toolRegistry && toolRegistry !== config.getToolRegistry?.()
       ? toolRegistry
@@ -212,6 +252,9 @@ function toolAgentContextFor(
       : config)) as AgentLoopContext;
 }
 
+// 【補足】クエリ終了時に QueryEnd フックを発火する（HookSystem.fireQueryEndEvent）。
+// サブエージェント・横道の質問（side_question）・フック用プロンプト、またはリクエストセット ID が無い場合は発火しない。
+// 会話の使用量（課金メータリング）やターンのタイミング情報も添えて渡す。
 async function fireQueryEndSafely(
   options: QueryParams,
   state: QueryEndNotificationState,
@@ -247,6 +290,8 @@ async function fireQueryEndSafely(
     );
 }
 
+// 【補足】クエリ単位の中断制御を作る。AbortSignal.any() で「abort か turnAbort のどちらかが中断されたら中断」
+// となる合成シグナルを作り、ツール実行に渡す（state.ts の QueryControl 参照）。
 function createQueryControl(): QueryControl {
   const abort = new AbortController();
   const turnAbort = new AbortController();
@@ -263,6 +308,8 @@ function createQueryControl(): QueryControl {
   };
 }
 
+// 【補足】QueryStream と listen() の間で共有する可変の制御情報。
+// listen() がまだ始まっていないうちに close された場合でも closeReason を記録しておき、後で反映できる。
 interface StreamControl {
   listener?: QueryListener;
   state?: QueryState;
@@ -270,7 +317,22 @@ interface StreamControl {
   closeReason?: QueryCancelReason;
 }
 
-/** Creates the query state, submits it and yields its outputs until finished. */
+/**
+ * Creates the query state, submits it and yields its outputs until finished.
+ *
+ * 日本語
+ * クエリの状態を作成して投入（submit）し、終了するまで出力を yield し続ける。
+ *
+ * 【補足】処理の流れ:
+ * 1. 引数の検証（Config 必須、systemPrompt と resolveSystemPrompt は排他）
+ * 2. イベントバス一式を用意（外部から渡されなければ新規作成）
+ * 3. モデル選択の入力を作り、store.create() で QueryState を初期値付きで生成
+ * 4. QueryListener を作り、呼び出し側の AbortSignal を query.cancelled に結びつける
+ * 5. query.submitted を発行し、listener.next() で出力を受け取っては yield する
+ * 6. 終了したら state.terminal（終了理由）を返す。例外で終わっていれば再スロー
+ * 7. finally: 途中で抜けた場合は close して後始末を（上限付きで）待ち、購読を解除する
+ * base の型 Omit<QueryInput, ...> は「QueryInput から列挙したキーを除いた型」= runQuery() 側で決める項目だけ。
+ */
 async function* listen(
   options: QueryParams,
   control: StreamControl,
@@ -315,6 +377,8 @@ async function* listen(
     }),
     ...(workdirs.length > 0 ? { workdirs } : {}),
   } satisfies ModelPolicySelectContext;
+  // 【補足】satisfies は「型に合っているか検査するが、推論された具体的な型は保ったまま」にする演算子（TS 4.9+）。
+  // params から signal を外すのは、ハンドラーが呼び出し側の signal を直接読まず control.abort を使うため。
   const params: QueryParams = { ...options, signal: undefined };
   const state = runtime.store.create(
     {
@@ -360,6 +424,9 @@ async function* listen(
   control.listener = listener;
   if (control.closeReason) listener.close(control.closeReason);
   // The caller is never aborted back; outputs keep flowing until finished.
+  // 呼び出し側のシグナルを逆に abort することはない。中断後も、終了するまで出力は流れ続ける。
+  // 【補足】中断しても即座に終わるわけではなく、ハンドラーが後片付け（中断メッセージやツール結果の確定）を
+  // 出力し終えて query.finished が来るまで yield が続く。
   const onAbort = () => listener.cancel('abort', signal.reason);
   signal.addEventListener('abort', onAbort, { once: true });
   try {
@@ -397,6 +464,19 @@ async function* listen(
  * The outer query generator: turn lifecycle and QueryEnd around
  * the listener. Synchronous validation stays in query(); nothing is submitted
  * before the first next().
+ *
+ * 日本語
+ * 外側のクエリジェネレーター。リスナーの周りで、ターンのライフサイクルと QueryEnd を管理する。
+ * 同期的な検証は query() 側に残し、最初の next() が呼ばれるまでは何も投入しない。
+ *
+ * 【補足】ジェネレーター関数は呼んだだけでは本体が動かず、最初の next() で初めて実行が始まる（遅延実行）。
+ * 処理の流れ:
+ * 1. メイン会話なら準備時間の計測器（RequestPreparationTiming）を用意
+ * 2. QueryTurn（ターンフックの管理）を作る。統計収集モジュールと利用者指定のフックを登録
+ * 3. listen() の出力を turn.observe() に見せつつ yield。開始されたコマンドの uuid を記録
+ * 4. 終了時、開始済みコマンドに completed / cancelled のライフサイクルイベントを出す
+ * 5. finally（3 重のネスト）で必ず: 内側ストリームを閉じる → turn.complete() → QueryEnd フック →
+ *    状態の削除とバスの破棄（自分で作ったバスのときだけ）。どこかで例外が出ても後続の片付けは実行される。
  */
 async function* runQuery(
   options: QueryParams,
@@ -467,6 +547,7 @@ async function* runQuery(
 
     const terminal = result.value;
     // The consumer closed while a next() was pending.
+    // next() の待機中に利用者が close した場合（終了値が無い）。
     if (!terminal) return undefined as never;
     fallbackReason = terminal.reason;
     const terminalState =
@@ -520,6 +601,16 @@ async function* runQuery(
 /**
  * Controlled adapter: return()/throw() publish the cancellation immediately,
  * even while a next() is pending, instead of waiting for the next yield.
+ *
+ * 日本語
+ * 制御付きのアダプター。return()/throw() が呼ばれたら、next() が待機中であっても、
+ * 次の yield を待たずに即座にキャンセルを発行する。
+ *
+ * 【補足】通常の async function* で作ったジェネレーターは、next() の処理中に return() を呼んでも
+ * 次の yield 地点まで反映されない（例: モデルの応答待ちで数十秒止まる）。そこで AsyncGenerator
+ * インターフェースを自前で実装し、return()/throw() の時点で listener.close() を呼んで即キャンセルする。
+ * [Symbol.asyncIterator] は `for await` で使えるようにするため、[Symbol.asyncDispose] は
+ * `await using` 構文（Java の try-with-resources 相当）で自動的に閉じられるようにするため。
  */
 class QueryStream implements AsyncGenerator<QueryEvent, Terminal> {
   private readonly control: StreamControl = {};
@@ -559,6 +650,7 @@ class QueryStream implements AsyncGenerator<QueryEvent, Terminal> {
   }
 }
 
+// 【補足】公開関数。core/agent-loop.ts の query() から呼ばれる。
 export function createQueryStream(
   options: QueryParams,
   initialModel: string,

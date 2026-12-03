@@ -2,12 +2,27 @@ use std::collections::HashMap;
 
 use cua_driver_core::pip_hook::PipTarget;
 
+// 【補足】このファイルの役割:
+// - PiP プレビューの「状態管理」と「純粋な計算」（レイアウト・アニメーション）を担う。
+//   AppKit や画面キャプチャには依存しないため、ここの関数は単体テストで検証しやすい。
+// - Sessions/Preview/Frame は pip/mod.rs（キャプチャスレッド）と pip/native.rs（描画）の間で
+//   Mutex 越しに共有される受け渡し場所。
+// - fit()/layout()/Motion は pip/native.rs がパネルとカードの配置・動きを決めるのに使う。
+
+// 【補足】セッション ID → プレビュー状態 の表。serial は observe() のたびに増える通し番号で、
+// 各 Preview の generation（世代番号）の元になる。`pub(super)` は「親モジュール（pip）からだけ見える」
+// という可視性指定（Java のパッケージプライベートに近い）。
 #[derive(Default)]
 pub(super) struct Sessions {
     pub entries: HashMap<String, Preview>,
     serial: u64,
 }
 
+// 【補足】1 セッション分のプレビュー状態。
+// - generation: 最後に観測された時点の世代。古い世代のキャプチャ結果を捨てる判定に使う。
+// - targets: 表示対象のウィンドウ（新しい順に最大 2 つ）。
+// - frame: 描画待ちのフレーム。
+// - queued: native 側への描画依頼をすでに出しているか（依頼の重複を防ぐ）。
 pub(super) struct Preview {
     pub generation: u64,
     pub targets: Vec<PipTarget>,
@@ -15,6 +30,8 @@ pub(super) struct Preview {
     pub queued: bool,
 }
 
+// 【補足】フレームの状態。Pending=まだキャプチャ結果なし、Invalid=結果を捨てた（認可切れなど）、
+// Ready=描画可能な Scene あり。Rust の enum は値を持てる（Java の sealed interface + record に近い）。
 pub(super) enum Frame {
     Pending,
     Invalid,
@@ -22,6 +39,8 @@ pub(super) enum Frame {
 }
 
 impl Sessions {
+    // 【補足】観測を記録する。世代を進めてフレームを Pending に戻し、同じウィンドウの古い記録を
+    // 取り除いてから末尾に追加。3 つ目が来たら最も古いものを捨てる（直近 2 ウィンドウだけ表示）。
     pub fn observe(&mut self, target: PipTarget) {
         self.serial += 1;
         let preview = self
@@ -44,6 +63,10 @@ impl Sessions {
         }
     }
 
+    // 【補足】キャプチャ結果を書き込む。世代が一致しない（途中で新しい観測が来た・セッションが消えた）
+    // 場合は書き込まず false。書き込んだときは、まだ描画依頼を出していなければ true を返し、
+    // 呼び出し側（pip/mod.rs の sample()）が native::draw() を 1 回だけ予約する。
+    // 依頼済みなら frame だけ最新に差し替えて false（描画時には常に最新フレームが使われる）。
     pub fn publish(&mut self, session: &str, generation: u64, frame: Option<super::Scene>) -> bool {
         let Some(preview) = self
             .entries
@@ -61,6 +84,8 @@ impl Sessions {
         }
     }
 
+    // 【補足】描画側（pip/native.rs）がフレームを取り出す。取り出した後は Pending に戻し、
+    // queued を解除して次の描画依頼を受け付けられるようにする。
     pub fn take_frame(&mut self, session: &str) -> Option<(u64, Frame)> {
         self.entries.get_mut(session).map(|preview| {
             preview.queued = false;
@@ -71,6 +96,7 @@ impl Sessions {
         })
     }
 
+    // 【補足】prefix で始まるセッションをすべて削除し、削除したキーを返す（呼び出し側がパネルを閉じる）。
     pub fn remove_runtime(&mut self, prefix: &str) -> Vec<String> {
         let keys: Vec<_> = self
             .entries
@@ -84,6 +110,7 @@ impl Sessions {
         keys
     }
 
+    // 【補足】セッションが存在し、世代が一致するか（キャプチャ結果がまだ有効か）を判定する。
     pub fn matches(&self, session: &str, generation: u64) -> bool {
         self.entries
             .get(session)
@@ -91,6 +118,9 @@ impl Sessions {
     }
 }
 
+// 【補足】source（元画像の幅・高さ）を縦横比を保って box_size に収めたときの
+// (x オフセット, y オフセット, 幅, 高さ) を返す。余白は中央寄せ（レターボックス）。
+// 例: fit((2000, 1000), (600, 400)) → (0, 50, 600, 300)（上下に 50px ずつ余白）。
 pub(super) fn fit(source: (u32, u32), box_size: (u32, u32)) -> (u32, u32, u32, u32) {
     let scale = (box_size.0 as f64 / source.0.max(1) as f64)
         .min(box_size.1 as f64 / source.1.max(1) as f64);
@@ -104,12 +134,20 @@ pub(super) fn fit(source: (u32, u32), box_size: (u32, u32)) -> (u32, u32, u32, u
     )
 }
 
+// 【補足】パネル全体の配置結果。size=パネルの大きさ、frames=各カードの [x, y, 幅, 高さ]、
+// controls=操作ボタン領域の [x, y, 幅, 高さ]。
 pub(super) struct Layout {
     pub size: (f64, f64),
     pub frames: Vec<[f64; 4]>,
     pub controls: [f64; 4],
 }
 
+// 【補足】カード（ウィンドウ画像）の配置を計算する。
+// 1. 全カードで同じ幅を使い、最も縦長なカードが bounds の高さに収まるよう幅を決める。
+// 2. カードが 2 枚以上なら重ねて表示（stacked）し、front 番目を右上、それ以外を左下にずらす
+//    （ずらし量は幅の 14% / 11%）。
+// 3. パネルの大きさは front がどちらでも同じになるよう計算する（前後を入れ替えても窓がガタつかない）。
+// 4. 操作ボタンは最も下に伸びたカードの左下付近に置く。
 pub(super) fn layout(sizes: &[(u32, u32)], front: usize, bounds: (f64, f64)) -> Layout {
     let tallest_ratio = sizes
         .iter()
@@ -147,6 +185,8 @@ pub(super) fn layout(sizes: &[(u32, u32)], front: usize, bounds: (f64, f64)) -> 
     }
 }
 
+// 【補足】カード位置のアニメーション用のばね（臨界減衰ばね、critically damped spring）。
+// value=現在値、velocity=速度。目標値が途中で変わっても速度を引き継ぐので、動きが滑らかに繋がる。
 pub(super) struct Motion {
     pub value: [f64; 4],
     velocity: [f64; 4],
@@ -160,6 +200,9 @@ impl Motion {
         }
     }
 
+    // 【補足】dt 秒だけ時間を進め、まだ動いているなら true を返す。
+    // omega=22 はばねの硬さ（大きいほど速く収束）。目標との差と速度が十分小さくなったら目標にスナップする。
+    // 呼び出し側（pip/native.rs）は false になるまでフレームごとに呼び続ける。
     pub fn step(&mut self, target: [f64; 4], dt: f64) -> bool {
         let omega = 22.0;
         let decay = (-omega * dt).exp();
@@ -194,6 +237,8 @@ mod tests {
         }
     }
 
+    // 【補足】observe() が直近 2 ウィンドウを新しい順で保持すること、再観測で世代が進むこと、
+    // remove_runtime() が prefix 一致のセッションだけを消すことを検証する。
     #[test]
     fn recency_and_cleanup_are_owned_by_session_and_runtime() {
         let mut sessions = Sessions::default();
@@ -227,6 +272,8 @@ mod tests {
         assert_eq!(sessions.entries["b/two"].targets.len(), 1);
     }
 
+    // 【補足】古い世代や削除済みセッションへの publish が拒否されること、描画依頼は 1 回だけ出て
+    // take_frame() では最後に publish したフレーム（3）が取れることを検証する。
     #[test]
     fn late_generations_cannot_reopen_and_only_latest_frame_is_queued() {
         let mut sessions = Sessions::default();
@@ -258,6 +305,7 @@ mod tests {
         assert!(!sessions.publish("owner", current, frame(5)));
     }
 
+    // 【補足】fit() が縦横比を保ち、余白を中央に配分すること、同じ比率なら同じ結果になることを検証する。
     #[test]
     fn proportional_fit_keeps_letterboxing_and_source_scale_coherent() {
         assert_eq!(fit((2000, 1000), (600, 400)), (0, 50, 600, 300));
@@ -265,6 +313,8 @@ mod tests {
         assert_eq!(fit((1000, 500), (600, 400)), fit((2000, 1000), (600, 400)));
     }
 
+    // 【補足】2 枚重ねのとき、front を入れ替えてもパネルサイズが変わらず、
+    // すべてのカードと操作領域がパネル内に収まることを検証する。
     #[test]
     fn cards_share_width_keep_source_ratios_and_use_a_stable_drag_envelope() {
         let sizes = [(1600, 1200), (1600, 900)];
@@ -284,6 +334,8 @@ mod tests {
         }
     }
 
+    // 【補足】縦長のカードがあると全カードの幅がそろって縮むこと、極端に細いカードでも
+    // 操作ボタンがパネル内に収まることを検証する。
     #[test]
     fn portrait_source_scales_all_cards_together_without_stretching() {
         let result = layout(&[(500, 2000), (1600, 900)], 1, (400.0, 300.0));
@@ -297,6 +349,7 @@ mod tests {
         assert!(narrow.controls[0] + narrow.controls[2] < narrow.size.0);
     }
 
+    // 【補足】アニメーション途中で目標を変えても位置と速度が急変しないこと、最終的に目標で静止することを検証する。
     #[test]
     fn interrupted_motion_preserves_position_and_velocity_until_the_next_step() {
         let mut motion = Motion::new([0.0; 4]);

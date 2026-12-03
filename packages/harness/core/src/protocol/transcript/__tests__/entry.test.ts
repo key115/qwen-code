@@ -29,8 +29,17 @@ import type {
   UserMessage,
 } from '../message.js';
 
+// 【補足】このファイルの役割: ../entry.ts（トランスクリプト＝会話履歴ファイルの各行に入る「エントリー」の型定義）と
+// ../message.ts（実行時メッセージの型）のテスト。トランスクリプトは JSONL（1 行 1 JSON）でディスクに保存され、
+// 会話メッセージ（TranscriptMessage）と、タイトル・タグ・モード・要約などのメタデータエントリーが混在する。
+// 大半のテストは「型どおりにオブジェクトを組み立てられるか」をコンパイル時に確かめる意味合いが強く
+// （型が合わなければ TypeScript のコンパイル（型チェック）で失敗する）、実行時の主な検証対象は
+// 型ガード関数 isTranscriptMessage() だけである。
+// 型ガード（`entry is TranscriptMessage` を返す関数）は、true のとき呼び出し側で変数の型を絞り込める TS の仕組み。
+
 const uuid = () => randomUUID();
 
+// 【補足】以下の make* 関数は各種メッセージを最小限の必須フィールドで作るテスト用ファクトリー。
 function makeUserMessage(): UserMessage {
   return {
     type: 'user',
@@ -82,6 +91,9 @@ function makeSystemMessage(): SystemMessage {
   };
 }
 
+// 【補足】実行時メッセージに、ディスク保存用のフィールド（会話ツリー上の親 parentUuid、サイドチェーンか否か、
+// 作業ディレクトリ、セッション ID、利用者種別、バージョン）を足してトランスクリプト形式にする。
+// base ?? ... は「base が null/undefined なら右辺」を返す Null 合体演算子（Java の Optional.orElse に近い）。
 function makeTranscriptMessage(base?: Message): TranscriptMessage {
   const message = base ?? makeAssistantMessage();
   return {
@@ -120,6 +132,9 @@ describe('Message variants', () => {
     expect(message.level).toBe('info');
   });
 
+  // 【補足】Message は type フィールドで種類を見分ける判別共用体（discriminated union）。
+  // switch (message.type) の各 case 内では TS が型を自動で絞り込むため、user なら message.message.role、
+  // system なら subtype のように、その種類だけが持つフィールドに型エラーなくアクセスできることを示す。
   it('discriminated union narrows correctly', () => {
     const messages: Message[] = [
       makeUserMessage(),
@@ -157,6 +172,9 @@ describe('TranscriptMessage', () => {
     expect(message.version).toBe('1.0.0');
   });
 
+  // 【補足】任意フィールドの例: Git ブランチ、サブエージェント/チームの情報、論理上の親（logicalParentUuid：
+  // 圧縮などで物理的な親が切れたときの本来の親）、forkedFrom（別セッションから分岐したときの分岐元）。
+  // forkedFrom?.messageUuid の ?. はオプショナルチェーン（null/undefined なら例外にせず undefined を返す）。
   it('supports optional fields', () => {
     const message: TranscriptMessage = {
       ...makeTranscriptMessage(),
@@ -192,6 +210,8 @@ describe('TranscriptMessage', () => {
   });
 });
 
+// 【補足】ここから下は、会話メッセージ以外のメタデータエントリーの型の確認。
+// SummaryMessage: 会話ツリーのある末端（leafUuid）までの内容の要約。
 describe('SummaryMessage', () => {
   it('can be constructed', () => {
     const entry: SummaryMessage = {
@@ -205,6 +225,7 @@ describe('SummaryMessage', () => {
   });
 });
 
+// 【補足】利用者が付けたセッションタイトル。次の AiTitleEntry は AI が自動生成したタイトル。
 describe('CustomTitleEntry', () => {
   it('can be constructed', () => {
     const entry: CustomTitleEntry = {
@@ -227,6 +248,7 @@ describe('AiTitleEntry', () => {
   });
 });
 
+// 【補足】最後に入力されたプロンプト（セッション一覧での表示用【推測】）。
 describe('LastPromptEntry', () => {
   it('can be constructed', () => {
     const entry: LastPromptEntry = {
@@ -249,6 +271,7 @@ describe('TagEntry', () => {
   });
 });
 
+// 【補足】セッションのモード。coordinator は複数エージェントをまとめる調整役モード【推測】、normal は通常モード。
 describe('ModeEntry', () => {
   it('can represent coordinator mode', () => {
     const entry: ModeEntry = {
@@ -269,6 +292,8 @@ describe('ModeEntry', () => {
   });
 });
 
+// 【補足】過去メッセージの特定ブロック（messageUuid の blockIndex 番目）を短い代替内容（stubContent）に
+// 置き換えたことの記録。巨大なツール結果を後から切り詰めてコンテキストを節約する用途【推測】。
 describe('ContentReplacementEntry', () => {
   it('can be constructed', () => {
     const entry: ContentReplacementEntry = {
@@ -288,6 +313,9 @@ describe('ContentReplacementEntry', () => {
   });
 });
 
+// 【補足】会話はツリー構造（巻き戻し・分岐ができる）で保存され、ActiveLeafEntry は「現在有効な枝の末端」を記録する。
+// rewound: true は巻き戻し操作で枝が変わったことを示す。これはメタデータであり会話メッセージではないので、
+// isTranscriptMessage() は false を返す（メッセージの連鎖に含めない）。
 describe('ActiveLeafEntry', () => {
   it('can select a durable conversation branch without becoming a message', () => {
     const entry: ActiveLeafEntry = {
@@ -311,6 +339,7 @@ describe('SessionMode', () => {
   });
 });
 
+// 【補足】Entry 共用体に全種類のエントリーを入れられること（＝型定義に漏れが無いこと）を、type の値で確認する。
 describe('Entry union', () => {
   it('can discriminate all entry types', () => {
     const entries: Entry[] = [
@@ -354,6 +383,9 @@ describe('Entry union', () => {
 });
 
 describe('isTranscriptMessage', () => {
+  // 【補足】user / assistant / system と、保存対象の添付（キューに積まれたコマンド、タスクのリマインダー、
+  // スキル一覧、動的スキル）はメッセージ連鎖に参加するので true。添付が後続エントリーの親になりうるため。
+  // `as never` はテスト用に型チェックを回避するキャスト（Entry 型と完全には一致しない最小オブジェクトを渡すため）。
   it('returns true for user, assistant, system, and durable attachments', () => {
     expect(isTranscriptMessage(makeTranscriptMessage(makeUserMessage()))).toBe(
       true,
@@ -409,6 +441,7 @@ describe('isTranscriptMessage', () => {
     ).toBe(true);
   });
 
+  // 【補足】要約・モード・active-leaf などのメタデータエントリーはメッセージではないので false。
   it('returns false for metadata entries', () => {
     expect(
       isTranscriptMessage({

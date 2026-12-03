@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /export コマンドの「会話ログの書き出し先」選択ダイアログ。
+// 2 段階の画面を持つ: (1) 'select' でクリップボード/ファイルを選ぶ → (2) ファイルを選んだ場合は
+// 'filename' でファイル名を入力（初期値は defaultFilename）。実際の書き出しは呼び出し元
+// （commands/exportCommand.tsx）から渡される onCopy / onSave が行う。
 import type React from 'react';
 import { useState } from 'react';
 import { Box, Text } from 'ink';
@@ -50,12 +54,14 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
 }) => {
   const [mode, setMode] = useState<'select' | 'filename'>('select');
 
+  // 【補足】1 行入力欄のテキストバッファ（カーソル位置や編集履歴を持つ）。幅はファイル名より少し広く、最低 32 桁。
   const filenameBuffer = useTextBuffer({
     initialText: defaultFilename,
     viewport: { width: Math.max(defaultFilename.length + 8, 32), height: 1 },
     singleLine: true,
   });
 
+  // 【補足】Esc の挙動: ファイル名入力中なら選択画面に戻るだけ、選択画面ならダイアログ自体を閉じる。
   const handleClose = () => {
     if (mode === 'filename') {
       setMode('select');

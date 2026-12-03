@@ -18,6 +18,14 @@ import type {
   HookMatcherDisplayInfo,
 } from './types.js';
 
+// 【補足】このファイルの役割:
+// /hooks 管理ダイアログで「イベント → マッチャー」と選んだ先の画面
+// （HookMatcherDetailStep.tsx）のテスト。見出し「<イベント> - Matcher: <値>」、
+// イベントの説明と終了コードの説明（この画面でも表示し続ける）、そのマッチャーに
+// 登録されたフック（ハンドラー）の番号付き一覧・選択矢印・空状態を検証する。
+// 画面遷移は HooksManagementDialog.tsx が管理し、この部品は渡された props を描画するだけ。
+
+// 【補足】i18n はキーをそのまま返し、端末サイズ・配色は固定値にして描画を安定させる。
 vi.mock('../../../i18n/index.js', () => ({
   t: vi.fn((key: string) => key),
 }));
@@ -40,6 +48,8 @@ vi.mock('../../semantic-colors.js', () => ({
   },
 }));
 
+// 【補足】PreToolUse（ツール実行前）イベントの表示情報。終了コード 2 はツール呼び出しを
+// ブロックする、という PreToolUse 固有の意味を持たせている。overrides で一部だけ上書きできる。
 function makeEvent(
   overrides: Partial<HookEventDisplayInfo> = {},
 ): HookEventDisplayInfo {
@@ -60,6 +70,7 @@ function makeEvent(
   };
 }
 
+// 【補足】マッチャー 'Bash' に属する command 型フックの表示用設定を作る。
 function makeConfig(
   command: string,
   source: HooksConfigSource = HooksConfigSource.User,
@@ -99,6 +110,7 @@ describe('HookMatcherDetailStep', () => {
     );
   });
 
+  // 【補足】マッチャーが全対象を表す '*' でも、表記を省略せず「Matcher: *」と出すこと。
   it('keeps the "Matcher:" prefix when the matcher is the * fallback', () => {
     const hookEvent = makeEvent();
     const matcherGroup: HookMatcherDisplayInfo = {
@@ -117,6 +129,8 @@ describe('HookMatcherDetailStep', () => {
     expect(lastFrame()).toContain(`${HookEventName.PreToolUse} - Matcher: *`);
   });
 
+  // 【補足】マッチャー詳細画面に進んでも、フックに渡る入力の説明（イベント説明）と
+  // 終了コードの意味を表示し続けること。フックを書く人が一番参照したい情報のため。
   it('keeps the event description visible on the matcher detail page', () => {
     const hookEvent = makeEvent();
     const matcherGroup: HookMatcherDisplayInfo = {
@@ -182,6 +196,8 @@ describe('HookMatcherDetailStep', () => {
     expect(out).toContain('/check.sh');
   });
 
+  // 【補足】複数フックが番号付きで並び、それぞれの設定元（User Settings / Local Settings）が
+  // 表示されること。マッチャー 'Edit|Write' は正規表現風の「Edit または Write」の指定。
   it('renders multiple handler rows with numbering', () => {
     const hookEvent = makeEvent();
     const matcherGroup: HookMatcherDisplayInfo = {

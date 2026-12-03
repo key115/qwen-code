@@ -32,6 +32,15 @@ export {
 } from './schema.js';
 export type { LtmField } from './schema.js';
 
+// 【補足】このファイルの役割: セッション開始時に「プロンプトへ事前に差し込む記憶（preload）」を DB から選ぶ。
+// - LTM（長期記憶 = ユーザープロフィール）: ltm_entries からフィールドごとに新しい順で上限件数まで
+// - STM（短期記憶 = 最近・進行中・予定の出来事）: stm_items から期限切れを除き、スコアの高い順に上限まで
+// 主な呼び出し元: memory/session.ts の MemorySession コンストラクタ（loadPreload()）、
+// memory/contents.ts（中身一覧の再現）。描画は render.ts（renderUserProfile/renderRecent）が担当。
+// LTM/STM 自体はセッション終了後に updater.ts が LLM を使って更新する。
+
+// 【補足】stm_items テーブルの 1 行。日付は 'YYYY-MM-DD' 文字列、created_ts は Unix 秒。
+// active は SQLite に真偽型が無いため 1/0 の数値。
 export interface StmRow {
   id: number;
   content: string;
@@ -44,6 +53,7 @@ export interface StmRow {
   expired_at: string | null;
 }
 
+// 【補足】プロンプトに採用された STM 項目（score は小数 4 桁に丸めたもの）。
 export interface SelectedStm {
   id: number;
   content: string;
@@ -54,6 +64,7 @@ export interface SelectedStm {
   created_ts: number;
 }
 
+// 【補足】有効だが上限のために落とされた STM 項目。reason は件数上限（over_max_items）か文字数上限（over_max_chars）。
 export interface DroppedStm {
   id: number;
   score: number;
@@ -63,6 +74,8 @@ export interface DroppedStm {
   reason: 'over_max_items' | 'over_max_chars';
 }
 
+// 【補足】loadPreload() の結果。userProfile / recent はプロンプトの <user_profile> / <recent> にそのまま入る文字列。
+// それ以外は診断用（preload_log テーブルにも JSON で記録される）。
 export interface PreloadResult {
   userProfile: string;
   recent: string;
@@ -74,6 +87,14 @@ export interface PreloadResult {
   nActiveAfterExpiry: number;
 }
 
+// 【補足】有効（active=1）な STM のうち期限切れのものを active=0 にし、無効化した件数を返す。
+// 期限切れの条件（いずれか）:
+// 1. expires_at（忘れてよい日）が今日より前
+// 2. expires_at が無い upcoming（予定）で、event_date（実施日）が「今日 − 猶予日数 stmUpcomingGraceDays」より前
+//    （終了日が分からない予定は、実施日から少し経ったら消す）
+// 3. 作成から stmMaxAgeDays（既定 90 日）以上経過
+// 日付は 'YYYY-MM-DD' の文字列比較で判定している（ゼロ埋め固定長なので辞書順 = 日付順になる）。
+// 行は削除せず active=0 + expired_at を付けるだけ（履歴として残し、contents.ts の expired に出す）。
 export function refreshStmActive(
   database: DatabaseSync,
   config: MemoryConfig['preload'] = DEFAULT_MEMORY_CONFIG.preload,
@@ -101,6 +122,11 @@ export function refreshStmActive(
   return count;
 }
 
+// 【補足】ltm_entries から LTM をフィールドごとに読み込む。
+// - SQL でフィールド順・更新日の新しい順に並べ、フィールドごとに上限件数まで採用（name は 1 件だけ）
+// - スキーマに無い未知のフィールドは数えるだけで捨てる（古い/壊れたデータへの耐性）
+// 戻り値: values はフィールド → 値の配列、present は値が 1 件以上あるフィールドを LTM_FIELDS の定義順に並べたもの。
+// `Partial<Record<LtmField, string[]>>` は「キーが LtmField で値が string[]、ただし全キーが省略可能」なオブジェクト型。
 export function loadLtm(
   database: DatabaseSync,
   config: MemoryConfig['preload'] = DEFAULT_MEMORY_CONFIG.preload,
@@ -119,6 +145,7 @@ export function loadLtm(
       continue;
     }
     const name = field as LtmField;
+    // 【補足】`??=` は「未設定（null/undefined）なら代入」。初出のフィールドに空配列を作り、その参照を受け取る。
     const entries = (values[name] ??= []);
     const cap = LTM_SINGLE_VALUE.has(name) ? 1 : config.ltmMaxPerField;
     const content = String(row['content']).trim();
@@ -133,6 +160,13 @@ export function loadLtm(
   };
 }
 
+// 【補足】STM 項目 1 件の優先度スコアを計算する（高いほどプロンプトに入りやすい）。
+// score = 種別の重み（upcoming=1.5 / ongoing=1.0）× exp(−recencyLambda × 作成からの経過日数)
+//   → 新しく記録されたものほど高く、時間とともに指数関数的に下がる（λ=0.05 なら約 14 日で半分）
+// さらに upcoming で event_date が今日〜urgentDays 日後（既定 3 日以内）なら urgentBoost（×1.5）を掛ける。
+// 例: 2 日前に記録された「明後日の面接」→ 1.5 × e^(−0.1) × 1.5 ≈ 2.04。
+// event_date は 'YYYY-MM-DD' 形式かつ実在する日付（2 月 30 日などはローカル日付へ戻すと一致しない）の場合だけ使う。
+// 日数差は Date.UTC で日付だけを比べ、夏時間などの時刻ずれの影響を受けないようにしている。
 export function scoreStmItem(
   row: StmRow,
   now: Date,
@@ -163,6 +197,8 @@ export function scoreStmItem(
   return score;
 }
 
+// 【補足】stm_items の全行（期限切れ含む）を ID 順に読み、型を整えた StmRow にする。
+// node:sqlite の行は Record<string, SQLOutputValue>（値の型が不定）なので、Number()/String()/typeof で明示的に変換する。
 export function readStmRows(database: DatabaseSync): StmRow[] {
   return database
     .prepare(
@@ -185,6 +221,13 @@ export function readStmRows(database: DatabaseSync): StmRow[] {
     }));
 }
 
+// 【補足】有効な STM をプロンプト用に選ぶ。手順:
+// 1. active=1 の行をスコア降順（同点は ID 昇順）に並べる
+// 2. 先頭から、件数上限 stmMaxItems・文字数上限 stmMaxChars に収まるものを selected に、
+//    溢れたものを理由付きで dropped に入れる（1 件目だけは文字数超過でも必ず採用する）
+// 3. selected を表示順に並べ替える: ongoing（進行中）を先、upcoming（予定）を後、それぞれ古い順
+//    （スコア順は「何を入れるか」の判断用で、プロンプト上は時系列の方が LLM に読みやすいため）
+// 戻り値の nActive は期限切れ除外後の候補数。
 export function selectStm(
   database: DatabaseSync,
   config: MemoryConfig['preload'] = DEFAULT_MEMORY_CONFIG.preload,
@@ -238,6 +281,12 @@ export function selectStm(
   return { selected, dropped, nActive: scored.length };
 }
 
+// 【補足】セッション開始時の preload 本体（session.ts の MemorySession コンストラクタから呼ばれる）。
+// 1. refreshStmActive() で期限切れ STM を無効化（DB を書き換える副作用あり）
+// 2. LTM を読み、STM を選ぶ
+// 3. render.ts で <user_profile> 用・<recent> 用のテキストに描画（LTM は文字数超過分のフィールドを削る）
+// 4. 何を選び何を落としたかを preload_log テーブルにセッション ID 単位で記録（同じセッションの再接続時は上書き）
+// sessionId は監査ログのキー。now は日付判定の基準時刻（テストで固定するための引数）。
 export function loadPreload(
   database: DatabaseSync,
   sessionId: string,

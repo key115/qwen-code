@@ -6,6 +6,21 @@
 //! 対象ごとの最新スナップショットの一覧には弱参照を格納する。無効化後、実行中の最後の
 //! 操作がバインド済みスナップショットを手放した時点で、ネイティブポインターを解放できる。
 
+// 【補足】このファイルの役割: get_window_state でアクセシビリティツリーを走査したとき得た
+// UI 要素（UIA の IUIAutomationElement / MSAA の IAccessible という COM オブジェクト）への
+// ポインターを、element_index（エージェントが「[12] をクリック」のように指定する番号）と対応付けて保存する。
+// 後続の click / set_value などは、この番号から COM ポインターを引き当てて UIA 操作を行う。
+// 所有関係のポイント:
+//   1. update_for_session() がスナップショット（CachedSnapshot）を Arc（参照カウント付き共有ポインター）で作る。
+//   2. 強参照は core の element_token レジストリ（要素トークンのバインディング）が持ち、
+//      このキャッシュ（ElementCache）は Weak（弱参照。Java の WeakReference に近い）だけを持つ。
+//   3. 操作中のツールは BoundElementCache 経由でバインディングを保持するので、その間はスナップショットが生き続ける。
+//   4. 最後の Arc が drop されると CachedSnapshot::drop が COM の Release を呼び、ネイティブ側のメモリを解放する。
+// これにより「再走査で古いスナップショットが捨てられたのに、実行中の操作がそのポインターを使う」
+// という解放後使用（use-after-free）を防ぐ（回帰テストは cache_uaf_repro.rs）。
+// COM の参照カウントは Rust の所有権とは別管理なので、from_raw / clone / mem::forget の組み合わせで
+// AddRef と Release の回数を手動で合わせている点に注意。
+
 use super::UiaNode;
 use cua_driver_core::element_cache::ElementCacheCore;
 use cua_driver_core::element_token::{ResolvedElement, SnapshotBinding};
@@ -76,6 +91,8 @@ impl Drop for RetainedElement {
     }
 }
 
+// 【補足】キャッシュのキー。どのプロセス（pid）のどのウィンドウ（hwnd）のスナップショットかを表す。
+// derive(Hash, Eq) により HashMap のキーとして使える（Java の equals/hashCode 自動生成に相当）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub pid: u32,
@@ -106,6 +123,8 @@ pub enum SnapshotKind {
     Msaa,
 }
 
+// 【補足】1 回のツリー走査結果。各 Vec は同じ添字（element_index）で揃えた並列配列になっている。
+// 生成後は変更しない（不変）ので、複数スレッドから読むだけなら安全。
 pub struct CachedSnapshot {
     pub kind: SnapshotKind,
     /// element_index → raw COM pointer (retained).
@@ -136,6 +155,9 @@ pub struct CachedSnapshot {
     pub actions: Vec<Vec<String>>,
 }
 
+// 【補足】スナップショットが最後に破棄されるとき、保持していた COM ポインターごとに Release する。
+// from_raw で windows クレートのインターフェース型に包み直し、その drop で Release が呼ばれる仕組み。
+// 種類（UIA/MSAA）を間違えると別の vtable で Release してしまうため kind で分岐している。
 impl Drop for CachedSnapshot {
     fn drop(&mut self) {
         for ptr in &self.elements {
@@ -159,6 +181,9 @@ impl Drop for CachedSnapshot {
     }
 }
 
+// 【補足】(pid, hwnd) ごとの「最新スナップショット」への弱参照を持つキャッシュ。
+// 強参照を持たないので、clear_target や再走査で古いスナップショットへの参照が外れれば、
+// 実行中の操作が無くなった時点で COM ポインターが解放される。
 pub struct ElementCache {
     core: ElementCacheCore<CacheKey, Weak<CachedSnapshot>>,
 }
@@ -189,6 +214,12 @@ impl ElementCache {
         self.update_for_session(pid, hwnd, nodes, SnapshotKind::Msaa, None)
     }
 
+    // 【補足】UIA/MSAA 共通の更新処理。session はエージェントのセッション ID（無ければ None）。
+    // 手順:
+    //   1. element_index を持つ（操作可能な）ノードだけを抽出する。
+    //   2. ポインター・中心座標・矩形・MSAA ロール・アクションを同じ順序の Vec に詰め替える。
+    //   3. Arc で包み、publish_for_session() でトークンレジストリとキャッシュに登録する。
+    // 戻り値の u32 はスナップショット ID（snapshot_id）で、ツール結果としてエージェントに返される【推測】。
     pub fn update_for_session(
         &self,
         pid: u32,
@@ -223,6 +254,8 @@ impl ElementCache {
         self.publish_for_session(pid, hwnd, snapshot, None)
     }
 
+    // 【補足】強参照（snapshot.clone()）を core の element_token グローバルレジストリへ渡し、
+    // このキャッシュには Arc::downgrade() で作った弱参照だけを入れる。所有権を一箇所に集めるための設計。
     fn publish_for_session(
         &self,
         pid: u32,
@@ -242,6 +275,8 @@ impl ElementCache {
         id
     }
 
+    // 【補足】対象ウィンドウの「現在のスナップショット」を無効化する（トークンレジストリ側とキャッシュ側の両方）。
+    // ウィンドウが閉じた・内容が大きく変わったときなどに呼ばれる【推測】。
     pub fn clear_target(&self, pid: u32, hwnd: u64) {
         cua_driver_core::element_token::global().clear_current_target(pid as i32, hwnd as u32);
         self.core.remove(&CacheKey { pid, hwnd });
@@ -256,6 +291,10 @@ impl ElementCache {
     }
 }
 
+// 【補足】特定のスナップショットに「バインド」された読み取り用ビュー。ツールは要素トークンを解決した
+// ResolvedElement からこれを作り、操作中ずっとバインディング（＝スナップショットへの強参照）を保持する。
+// こうすることで、操作の途中で別の get_window_state が走ってキャッシュが更新されても、
+// 古いスナップショットの COM ポインターが解放されずに使い続けられる。
 #[derive(Clone)]
 pub struct BoundElementCache {
     binding: Option<SnapshotBinding>,
@@ -304,8 +343,8 @@ impl BoundElementCache {
                         SnapshotKind::Uia => {
                             let iface: IUIAutomationElement =
                                 IUIAutomationElement::from_raw(ptr as *mut _);
-                            let dup = iface.clone(); // AddRef → +1
-                            std::mem::forget(iface); // don't Release cache's ref
+                            let dup = iface.clone(); // AddRef → +1 （AddRef で参照カウント +1）
+                            std::mem::forget(iface); // don't Release cache's ref （キャッシュ側の参照を Release しない）
                             std::mem::forget(dup); // guard owns the +1
                                                    // clone による AddRef で参照カウントを1増やす。
                                                    // iface の破棄によってキャッシュ側の参照を解放しないようにする。
@@ -359,6 +398,8 @@ impl BoundElementCache {
         result.map_err(|e| anyhow::anyhow!("UIA SetFocus failed: {e}"))
     }
 
+    // 【補足】要素が現在キーボードフォーカスを持っているかを UIA に問い合わせる。MSAA 要素や取得失敗時は None。
+    // focus_element() と同様、from_raw で借りたポインターは mem::forget して Release しない（所有者は retained）。
     pub fn element_has_keyboard_focus(
         &self,
         pid: u32,

@@ -10,9 +10,23 @@ from qwen_code_sdk.errors import ValidationError
 from qwen_code_sdk.types import PermissionMode, QueryOptions, TimeoutOptions
 from qwen_code_sdk.validation import validate_query_options
 
+# 【補足】このファイルの役割: QueryOptions の入力検証(src/qwen_code_sdk/validation.py
+# の validate_query_options)と、辞書からの変換(QueryOptions.from_mapping /
+# TimeoutOptions.from_mapping、 src/qwen_code_sdk/types.py)の単体テスト。 query() は
+# CLI を起動する前にこの検証を行うので、ここで弾かれる値は CLI に到達しない。検証が重要
+# な理由:
+#  - オプションの多くは文字列化してそのまま CLI 引数になるため、不正値(True→"True" など)
+#    がそのまま渡ると誤動作する
+#  - extra_args で --yolo や --approval-mode などの予約フラグを渡され、SDK 側の権限設定
+#    を迂回されるのを防ぐ(セキュリティ)
+#  - コールバックの型(async か・引数の数)を早期に検出し、実行時になって分かりにくいエラ
+#    ーになるのを避ける from_mapping 側の失敗は TypeError/ValueError、
+#    validate_query_options 側の失敗は ValidationError になる点に注意。
 VALID_UUID = "123e4567-e89b-12d3-a456-426614174000"
 
 
+# 【補足】ここから数件はセッション指定の組み合わせ・形式の検証。resume と
+# continue_session、session_id と resume は同時指定不可。
 def test_rejects_resume_with_continue_session() -> None:
     with pytest.raises(ValidationError, match="resume together with continue_session"):
         validate_query_options(
@@ -33,6 +47,7 @@ def test_rejects_session_id_with_resume() -> None:
         )
 
 
+# 【補足】session_id / resume は UUID 形式でなければならない。
 def test_rejects_invalid_session_id() -> None:
     with pytest.raises(ValidationError, match="Invalid session_id"):
         validate_query_options(QueryOptions(session_id="not-a-uuid"))
@@ -84,10 +99,15 @@ def test_accepts_canonical_session_id_in_either_case() -> None:
     "mode",
     get_args(PermissionMode),
 )
+# 【補足】PermissionMode 型(Literal)に列挙された全ての権限モードが受理されることを確認す
+# る(get_args で Literal の値一覧を取得)。
 def test_accepts_valid_permission_modes(mode: str) -> None:
     validate_query_options(QueryOptions.from_mapping({"permission_mode": mode}))
 
 
+# 【補足】SDK の PermissionMode と、CLI 本体(packages/core/src/config/approval-modes.
+# json)の承認モード一覧が一致することを確認する契約テスト。CLI 側にモードが追加・削除さ
+# れたとき SDK の更新漏れを検出する。
 def test_permission_modes_match_core_contract() -> None:
     contract_path = (
         Path(__file__).parents[3] / "core" / "src" / "config" / "approval-modes.json"
@@ -97,6 +117,8 @@ def test_permission_modes_match_core_contract() -> None:
     assert set(get_args(PermissionMode)) == expected
 
 
+# 【補足】未知の権限モードは、受理可能な値の一覧を含む分かりやすいエラーメッセージで拒否
+# されることを確認する。
 def test_rejects_invalid_permission_mode() -> None:
     with pytest.raises(
         ValidationError,
@@ -110,6 +132,7 @@ def test_rejects_invalid_permission_mode() -> None:
         )
 
 
+# 【補足】未知の認証方式(auth_type)は拒否されることを確認する。
 def test_rejects_invalid_auth_type() -> None:
     with pytest.raises(ValidationError, match="Invalid auth_type"):
         validate_query_options(QueryOptions.from_mapping({"auth_type": "custom"}))
@@ -129,6 +152,12 @@ def test_accepts_every_cli_auth_type(auth_type: str) -> None:
     validate_query_options(QueryOptions.from_mapping({"auth_type": auth_type}))
 
 
+# 【補足】ここから下はコールバック(can_use_tool / stderr)の形の検証。 from_mapping(辞書
+# から生成)と validate_query_options(直接生成した QueryOptions の検証)の両経路で、
+#  - 呼び出し可能でない値
+#  - can_use_tool が async 関数でない(同期関数)
+#  - 引数の数が違う(can_use_tool は 3 個、stderr は 1 個)を拒否することを確認する。
+#    can_use_tool は SDK 内で await されるため、同期関数だと実行時に壊れてしまう。
 def test_from_mapping_rejects_non_callable_can_use_tool() -> None:
     with pytest.raises(TypeError, match="can_use_tool must be callable"):
         QueryOptions.from_mapping({"can_use_tool": "bad"})
@@ -216,6 +245,9 @@ def test_validation_rejects_stderr_with_wrong_arity() -> None:
         validate_query_options(QueryOptions(stderr=cast(Any, stderr)))
 
 
+# 【補足】max_session_turns は -1(無制限)以上の整数のみ。負値・小数・bool を拒否する。
+# Python では bool が int のサブクラスなので、isinstance(True, int) が True になる点に注
+# 意(明示的に除外が必要)。
 def test_rejects_invalid_max_session_turns() -> None:
     with pytest.raises(ValidationError, match="max_session_turns"):
         validate_query_options(QueryOptions(max_session_turns=-2))
@@ -232,6 +264,7 @@ def test_rejects_bool_max_session_turns(value: bool) -> None:
         validate_query_options(QueryOptions(max_session_turns=cast(Any, value)))
 
 
+# 【補足】空白だけの実行ファイルパスは拒否する。
 def test_rejects_empty_qwen_executable_path() -> None:
     with pytest.raises(
         ValidationError, match="path_to_qwen_executable cannot be empty"
@@ -239,6 +272,8 @@ def test_rejects_empty_qwen_executable_path() -> None:
         validate_query_options(QueryOptions(path_to_qwen_executable="   "))
 
 
+# 【補足】タイムアウト値(秒)は正の数値のみ。文字列は TypeError、負値は ValueError、bool
+# は TypeError になる。
 def test_timeout_rejects_non_numeric_value() -> None:
     with pytest.raises(TypeError, match=r"timeout\.can_use_tool must be a positive"):
         TimeoutOptions.from_mapping({"can_use_tool": "fast"})
@@ -255,6 +290,8 @@ def test_timeout_rejects_boolean_value() -> None:
         TimeoutOptions.from_mapping({"stream_close": True})
 
 
+# 【補足】max_tool_calls(-1 または非負整数)と max_subagent_depth(1 以上の整数)の範囲・型
+# の検証。
 def test_rejects_invalid_max_tool_calls() -> None:
     with pytest.raises(ValidationError, match="max_tool_calls"):
         validate_query_options(QueryOptions(max_tool_calls=-2))
@@ -284,7 +321,8 @@ def test_rejects_non_integer_max_subagent_depth(value: object) -> None:
 
 def test_accepts_valid_integer_limits() -> None:
     # The in-range integers these options are documented to take must survive.
-    # 各オプションが受け付けると文書で定めた範囲内の整数は、すべて有効なままでなければなら
+    # 各オプションが受け付けると文書で定めた範囲内の整数は、
+    # すべて有効なままでなければなら
     # ない。
     validate_query_options(
         QueryOptions(max_tool_calls=-1, max_session_turns=-1, max_subagent_depth=1)
@@ -294,11 +332,15 @@ def test_accepts_valid_integer_limits() -> None:
     )
 
 
+# 【補足】サブエージェント定義(agents)に必須フィールド(name / description /
+# systemPrompt)が欠けていれば拒否する。
 def test_rejects_agents_missing_required_fields() -> None:
     with pytest.raises(ValidationError, match="missing required field"):
         validate_query_options(QueryOptions(agents=[{"name": "test"}]))
 
 
+# 【補足】extra_args(CLI に追加で渡す任意引数)に、SDK が自分で管理する予約フラグを含める
+# ことは禁止。
 def test_rejects_extra_args_with_reserved_flags() -> None:
     with pytest.raises(ValidationError, match="reserved flag"):
         validate_query_options(QueryOptions(extra_args=["--input-format"]))
@@ -360,6 +402,9 @@ def test_rejects_extra_args_with_reserved_flags() -> None:
         "--json-file",
     ],
 )
+# 【補足】予約フラグの一覧全体(短縮形 -m 等や --no-xxx 形式も含む)が拒否されることを確認
+# する。例えば --yolo や --approval-mode を通すと、SDK の権限確認(can_use_tool)を迂回し
+# てツールが無条件に実行されうる。
 def test_rejects_extra_args_with_security_sensitive_flags(flag: str) -> None:
     with pytest.raises(ValidationError, match="reserved flag"):
         validate_query_options(QueryOptions(extra_args=[flag]))
@@ -376,15 +421,20 @@ def test_rejects_extra_args_with_security_sensitive_flags(flag: str) -> None:
         "--proxy=http://localhost:8080",
     ],
 )
+# 【補足】"--flag=value" の形でも予約フラグは拒否される(=で値をくっつけた書き方による抜
+# け道を塞ぐ)。
 def test_rejects_extra_args_with_flag_value_syntax(flag: str) -> None:
     with pytest.raises(ValidationError, match="reserved flag"):
         validate_query_options(QueryOptions(extra_args=[flag]))
 
 
+# 【補足】予約されていないフラグは通す(CLI の新しいオプションを SDK 更新なしで使えるよう
+# にするため)。
 def test_accepts_extra_args_with_non_reserved_flags() -> None:
     validate_query_options(QueryOptions(extra_args=["--some-unknown-flag", "--value"]))
 
 
+# 【補足】フォールバックモデルは最大 3 個まで。
 def test_rejects_fallback_model_exceeding_max() -> None:
     with pytest.raises(ValidationError, match="fallback_model supports a maximum of 3"):
         validate_query_options(QueryOptions(fallback_model=["a", "b", "c", "d"]))
@@ -395,6 +445,8 @@ def test_rejects_empty_proxy() -> None:
         validate_query_options(QueryOptions(proxy="   "))
 
 
+# 【補足】fork_session は「既存セッションを分岐する」機能なので、分岐元を示す resume が
+# 必須。
 def test_rejects_fork_session_without_resume() -> None:
     with pytest.raises(ValidationError, match="fork_session requires resume"):
         validate_query_options(QueryOptions(fork_session=True))
@@ -409,6 +461,7 @@ def test_accepts_fork_session_with_resume() -> None:
     )
 
 
+# 【補足】effort(推論の思考量)は low / medium / high / xhigh / max のいずれか。
 def test_rejects_invalid_effort() -> None:
     with pytest.raises(ValidationError, match="Invalid effort"):
         validate_query_options(QueryOptions(effort="invalid"))  # type: ignore[arg-type]
@@ -429,11 +482,15 @@ def test_accepts_valid_effort() -> None:
         "fallback_model",
     ],
 )
+# 【補足】リスト型オプションは CLI へカンマ区切りの 1 引数として渡すため、要素自体にカン
+# マが含まれると区切りと区別できず別の値に化けてしまう。それを拒否することを確認する。
 def test_rejects_comma_in_list_fields(field_name: str) -> None:
     with pytest.raises(ValidationError, match="cannot contain commas"):
         validate_query_options(QueryOptions(**{field_name: ["valid", "invalid,comma"]}))
 
 
+# 【補足】from_mapping が辞書のキーを QueryOptions の各フィールドへ正しく写すことを確認
+# する(agents の systemPrompt はキャメルケースのまま保持)。
 def test_from_mapping_parses_all_new_fields() -> None:
     opts = QueryOptions.from_mapping(
         {
@@ -473,6 +530,8 @@ def test_from_mapping_parses_all_new_fields() -> None:
     assert opts.agents == [{"name": "a", "description": "b", "systemPrompt": "c"}]
 
 
+# 【補足】空の辞書から生成したときの既定値: bool 系は False、それ以外は None(=CLI 引数を
+# 付けない)であることを確認する。
 def test_from_mapping_defaults_new_fields_to_none() -> None:
     opts = QueryOptions.from_mapping({})
     assert opts.fork_session is False

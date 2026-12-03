@@ -18,11 +18,28 @@ import {
   ResumeReadError,
 } from './resume-read-budget.js';
 
+// 【補足】このファイルの役割: scanner.ts の EntryScanner / scanTranscriptBuffer の単体テスト。
+// EntryScanner はトランスクリプト（JSONL: 1 行 1 JSON の会話履歴ファイル）をチャンク単位で読み、
+// 各行をエントリにデコードする低レベルの読み取り器。repository.ts のセッション読み込みから使われる。
+// 読み方（ScanProfile）は 4 種類:
+//   - 'full'         : 全行を返す
+//   - 'metadata'     : タイトル・worktree 状態などのメタデータ行だけ返す（巨大なメッセージ本文は保持しない）
+//   - 'range'        : 指定したバイト範囲 [startOffset, endOffset) だけ読む
+//   - 'compact-tail' : 大きなファイル（5MiB 超）で、最新の会話圧縮（compact）境界より後ろと
+//                      セッションメタデータだけを読み、古い履歴を読み飛ばす
+// 後半の「bounded consume」では、consume() が再開用の読み込み予算（resume-read-budget.ts）を
+// 守りつつ、OS の短い読み込み（short read: 要求より少ないバイトしか返らない read）にも正しく対応するかを検証する。
+//
+// 【補足】node:fs/promises をモック化し、open だけを「本物を呼ぶスパイ（vi.fn(actual.open)）」に
+// 差し替えている。普段は本物の動作のまま、特定のテストで mockResolvedValueOnce により偽のファイル
+// ハンドルを返せるようにするため。vi.mock はファイル先頭に巻き上げ（hoist）られて import より先に評価される。
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof fs>();
   return { ...actual, open: vi.fn(actual.open) };
 });
 
+// 【補足】作った一時ディレクトリと読み込み試行を記録し、afterEach で後片付けする。
+// 試行（attempt）を finish() しないとプロセス全体の読み込みリースが解放されず、次のテストが止まる。
 const tempDirs: string[] = [];
 const attempts: ResumeReadAttempt[] = [];
 
@@ -39,6 +56,7 @@ afterEach(async () => {
   );
 });
 
+// 【補足】一時ディレクトリに session.jsonl を作り、指定の内容を書いてパスを返すヘルパー。
 async function createFile(content: Buffer | string): Promise<string> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'transcript-scanner-'));
   tempDirs.push(root);
@@ -47,7 +65,11 @@ async function createFile(content: Buffer | string): Promise<string> {
   return filePath;
 }
 
+// 【補足】scan()（ファイルを開いて読み、結果をまとめて返す API）のテスト群。
 describe('EntryScanner', () => {
+  // 【補足】'metadata' モードでは、1MiB 文字の巨大なユーザーメッセージ行を結果に含めず、
+  // メタデータ（worktree-state）だけを返すことを確認する。先頭の \uFEFF は BOM（バイト順マーク）で、
+  // 付いていても正しく読めること、行番号（line）が 2 で、ファイル全体を読み切ったことも確認する。
   it('reads metadata without retaining large message bodies', async () => {
     const filePath = await createFile(
       '\uFEFF' +
@@ -78,6 +100,10 @@ describe('EntryScanner', () => {
     expect(result.bytesRead).toBe((await fs.stat(filePath)).size);
   });
 
+  // 【補足】JSON のキー順が通常と違い（type が最後）、さらにネストしたオブジェクトの中に
+  // 紛らわしい "type": "user" があっても、行の種類を正しく worktree-state と判定することを確認する。
+  // 'metadata' モードは高速化のため行全体をデコードせずに種類を推測するので、この誤判定を防ぐ必要がある。
+  // chunkBytes: 7 と極端に小さいチャンクにして、行がチャンク境界をまたぐ状況も同時に試している。
   it('preserves metadata with noncanonical field order and nested type fields', async () => {
     const state = {
       originalCwd: '/workspace/project',
@@ -103,6 +129,10 @@ describe('EntryScanner', () => {
     });
   });
 
+  // 【補足】正常な行（entry）・壊れた JSON（malformed）・未知の種類（unknown）をそれぞれ分類し、
+  // 各行のバイト位置（byteOffset / byteLength）と行番号を正確に報告することを確認する。
+  // 空行は結果に含めないが行番号は数える（3 つ目が line: 4）。バイト位置は後で範囲読み込みや
+  // 書き換え検出に使うため、マルチバイト文字（'中文'）や BOM を含めて正確である必要がある。
   it('reports exact byte locations for valid, malformed and unknown lines', async () => {
     const first: Entry = {
       type: 'custom-title',
@@ -139,6 +169,8 @@ describe('EntryScanner', () => {
     expect(result.bytesRead).toBe(result.snapshot.size);
   });
 
+  // 【補足】2MiB を超える巨大な行でも捨てずにデコードし、診断情報（diagnostics）に
+  // 'large-entry' として記録するだけ（non-dropping）であることを確認する。
   it('decodes a valid entry above 2 MiB and records a non-dropping diagnostic', async () => {
     const largeEntry: Entry = {
       type: 'summary',
@@ -162,6 +194,7 @@ describe('EntryScanner', () => {
     ]);
   });
 
+  // 【補足】'range' モードで 1 行目の範囲だけを指定したとき、2 行目を読まないことを確認する。
   it('limits range scans to the file snapshot', async () => {
     const first: Entry = {
       type: 'custom-title',
@@ -191,6 +224,14 @@ describe('EntryScanner', () => {
     });
   });
 
+  // 【補足】'compact-tail' モードの中心的なテスト。ファイルは 5MiB 超（stale-user の 6MiB 本文のため）。
+  // 構成: メタデータ群 → 古いメッセージ（stale-user）→ 圧縮境界（compact-boundary）→
+  //       現在のメッセージ（current-user）→ 境界の確定を示す active-leaf（compactBoundaryUuid 付き）
+  // 期待する動作:
+  //   1. 圧縮境界より前の古いメッセージ（stale-user）は読み込まない（メモリと時間の節約）
+  //   2. タイトル・relocated・worktree-state などのセッションメタデータは位置に関係なく残す
+  //   3. active-leaf は最新の非明示のものと境界確定のものだけ残る（古い rewound の明示 leaf は除外）
+  // 「compact」は長くなった会話を要約して置き換える機能で、境界より前は再開時に不要になる。
   it('loads only compact-tail messages plus session metadata for large transcripts', async () => {
     const metadata: Entry = {
       type: 'custom-title',
@@ -326,6 +367,9 @@ describe('EntryScanner', () => {
     ).toBe(false);
   });
 
+  // 【補足】圧縮境界が書かれたが、それを確定する active-leaf が書かれる前に中断された場合
+  // （requiresActiveLeafCommit: true なのに確定記録が無い）は、境界を信用せず全体を読む
+  // （古いメッセージも残す）ことを確認する。未確定の境界で履歴を捨てると会話が失われるため。
   it('falls back to the full scan when a compact boundary was not committed', async () => {
     const staleMessage = {
       type: 'user',
@@ -383,6 +427,8 @@ describe('EntryScanner', () => {
     ).toBe(true);
   });
 
+  // 【補足】圧縮境界に preservedSegment（要約せずにそのまま残すメッセージ範囲）がある場合は、
+  // 境界より前のメッセージでも読み飛ばさない（prune しない）ことを確認する。
   it('does not prune a compact boundary with a preserved segment', async () => {
     const stale = {
       type: 'user',
@@ -439,6 +485,8 @@ describe('EntryScanner', () => {
   });
 });
 
+// 【補足】再開用読み込み試行を開始し、後片付け用に記録するヘルパー。
+// Parameters<typeof f>[0] は「関数 f の第 1 引数の型」を取り出す TypeScript のユーティリティ型。
 async function resumeAttempt(
   options: Parameters<typeof beginResumeRead>[0] = {},
 ): Promise<ResumeReadAttempt> {
@@ -447,6 +495,12 @@ async function resumeAttempt(
   return attempt;
 }
 
+// 【補足】短い読み込み（short read）を再現する偽のファイルハンドル（FileHandle）を作るヘルパー。
+//   - maxBytes: 1 回の read で返す最大バイト数（OS が要求より少なく返す状況を模擬）
+//   - zeroAt  : この位置以降は 0 バイトを返す（ファイルが途中で切り詰められた状況を模擬）
+// read はまずバッファ全体を 0x0a（改行）で埋めてから実データをコピーする。これにより
+// 「実際に読めたバイト数を無視してバッファ全体をデコードする」バグがあれば、余分な改行として露見する。
+// stat は固定のスナップショット値を返し、read / close / stat はすべて呼び出しを検証できる vi.fn。
 function shortReadHandle(
   content: Buffer,
   maxBytes = 3,
@@ -490,7 +544,13 @@ function shortReadHandle(
   return { handle, snapshot, read, close };
 }
 
+// 【補足】consume()（1 行ずつ visitor コールバックに渡す API）を、読み込み予算付きで使う場合のテスト群。
+// attempt.run(...) の中で実行するのは、本番と同じくリースを持った状態で読むため。
 describe('EntryScanner bounded consume', () => {
+  // 【補足】BOM・空白だけの行・CRLF 改行・壊れた行・未知の種類・末尾改行なしの最終行を含む内容を、
+  // 3 バイトずつしか返さない短い読み込みで consume() しても、メモリ上の一括デコード
+  // （scanTranscriptBuffer）と完全に同じ結果になることを確認する。
+  // 外部から渡したハンドルは consume() が close しない（所有者は呼び出し側）ことも確認する。
   it('matches codec, BOM, blank, CRLF and final-record semantics across positive short reads', async () => {
     const content = Buffer.from(
       '\uFEFF{"customTitle":"中文","type":"custom-title","sessionId":"s"}\r\n \t\r\n' +
@@ -518,6 +578,9 @@ describe('EntryScanner bounded consume', () => {
     expect(fake.close).not.toHaveBeenCalled();
   });
 
+  // 【補足】scan() の 'full' / 'metadata' モードでも、1 バイトずつの短い読み込みで正しく進み、
+  // バッファ内の古い（読んでいない）バイトをデコードしないことを確認する。
+  // fs.open をこの 1 回だけ偽ハンドルを返すようにし、scan() が自分で開いたハンドルは閉じることも確認。
   it('ordinary full and metadata scans advance by actual short reads without decoding stale buffer bytes', async () => {
     const content = Buffer.from(
       '\uFEFF{"type":"custom-title","sessionId":"s","customTitle":"中文"}\r\n\n' +
@@ -539,6 +602,9 @@ describe('EntryScanner bounded consume', () => {
     }
   });
 
+  // 【補足】範囲指定の consume() で、すべての read 呼び出しが [startOffset, endOffset) の内側に
+  // 収まっている（範囲外を読まない）ことを確認する。行の byteLength は CRLF の CR を含み LF を含まない。
+  // snapshot を渡しているので stat を呼び直さないことも確認する。
   it('selects absolute byte intervals on the same descriptor without reading beyond their ends', async () => {
     const first = '{"type":"summary","leafUuid":"u","summary":"first"}\n';
     const second = '{"type":"summary","leafUuid":"v","summary":"中文"}\r\n';
@@ -584,6 +650,9 @@ describe('EntryScanner bounded consume', () => {
     expect(fake.handle.stat).not.toHaveBeenCalled();
   });
 
+  // 【補足】ファイルの途中で 0 バイト読み込み（EOF）が返った場合、読めた前半だけで良しとせず、
+  // 「読み込み中にファイルが変わった」とみなして reason 'snapshot' で失敗することを確認する
+  // （範囲指定あり/なしの両方）。呼び出し側はこのエラーで最初から読み直す。
   it.each([false, true])(
     'rejects premature zero reads instead of accepting a prefix (range=%s)',
     async (range) => {
@@ -611,6 +680,9 @@ describe('EntryScanner bounded consume', () => {
     },
   );
 
+  // 【補足】1 行の上限バイト数（maxLineBytes）を超える行は、続きを読んでデコードする前に
+  // reason 'budget' で拒否し、visitor を呼ばないことを確認する（改行あり/なしの両方）。
+  // 巨大な行をすべてメモリに読み込んでから拒否するのでは、予算の意味がないため。
   it.each(['\n', ''])(
     'rejects oversized lines before copying or decoding their next segment (ending=%j)',
     async (ending) => {
@@ -634,6 +706,8 @@ describe('EntryScanner bounded consume', () => {
     },
   );
 
+  // 【補足】行バイト数の数え方の境界値テスト。BOM と CR は行の長さに含め、LF（行区切り）は含めない。
+  // ちょうど上限の行は受け入れられることを確認する。
   it('accepts a line at its byte budget including CR and BOM but excluding LF', async () => {
     const content = Buffer.from('\uFEFF{"type":"future-entry"}\r\n');
     const filePath = await createFile(content);
@@ -648,10 +722,13 @@ describe('EntryScanner bounded consume', () => {
     );
     expect(visitor).toHaveBeenCalledWith(
       expect.objectContaining({ byteLength: content.length - 1 }),
-      undefined, // Unknown records have no retained-entry count.
+      undefined, // Unknown records have no retained-entry count. （未知のレコードには保持エントリ数が無い）
     );
   });
 
+  // 【補足】1 エントリあたりのネスト要素数上限（maxNestedItemsPerEntry: 4）を、未知の種類・
+  // 不正な形式・正規化される user エントリのいずれでも visitor に渡す前に検査し、
+  // 超えたら 'budget' で拒否することを確認する。
   it.each([
     '{"type":"future-entry","items":[1,2,3]}',
     '{"type":"custom-title","items":[1,2,3]}',
@@ -673,6 +750,8 @@ describe('EntryScanner bounded consume', () => {
     },
   );
 
+  // 【補足】visitor に渡した後に捨てられる（保持されない）エントリは、保持量の予算
+  // （retainedBytes など）に加算しないことを確認する。上限 1 でも 20 行すべて処理できる。
   it('does not charge discarded decoded bodies to cumulative residency', async () => {
     const content = Array.from(
       { length: 20 },
@@ -700,6 +779,8 @@ describe('EntryScanner bounded consume', () => {
     });
   });
 
+  // 【補足】visitor が async の場合は 1 行ごとに完了を待ち、visitor の中で中断されたら
+  // 次の行を渡さずに 'cancelled' で止まることを確認する。
   it('awaits each visitor and stops before publishing later lines on cancellation', async () => {
     const content = Buffer.from(
       '{"type":"future-entry"}\n{"type":"future-entry"}',
@@ -724,6 +805,9 @@ describe('EntryScanner bounded consume', () => {
     expect(seen).toEqual([0]);
   });
 
+  // 【補足】1 つのチャンク（1MiB）に小さな行が 1 万行あっても、処理の途中でイベントループに
+  // 制御を返す（yield する）ため、setImmediate で予約した中断が途中で効くことを確認する。
+  // 同期ループで全行を処理しきると、その間 UI の中断操作などが一切反応しなくなる。
   it('lets an event-loop cancellation run while processing a chunk with many small records', async () => {
     const filePath = await createFile(
       '{"type":"future-entry"}\n'.repeat(10_000),
@@ -745,6 +829,8 @@ describe('EntryScanner bounded consume', () => {
     expect(count).toBeLessThan(10_000);
   });
 
+  // 【補足】チャンク（128 バイト）より長い行を複数の断片（segment）から組み立て、次の行の
+  // 読み取り状態を正しくリセットできることを確認する。マルチバイト文字が断片の境界で分断されても壊れない。
   it('joins bounded multi-segment records across short reads and resets the next line correctly', async () => {
     const entries = [
       { type: 'summary', leafUuid: 'a', summary: '中'.repeat(30_000) },
@@ -769,6 +855,10 @@ describe('EntryScanner bounded consume', () => {
     expect(attempt.stats.bytesRead).toBe(content.length);
   });
 
+  // 【補足】テスト名の意味: 「1 バイトずつの短い読み込みで分割された行も、1 行のバイト予算で
+  // 制約され、読み込み回数に比例して断片が増え続けない」。
+  // Buffer.concat をスパイし、一度に結合する断片数が常に 16 未満であることで、断片を溜め込まず
+  // 途中でまとめていることを確認する（7 万回の読み込みで 7 万個の断片を作るとメモリ・時間が爆発する）。
   it('一字节短读的分段对象受单行字节预算约束，不随读取次数增长', async () => {
     const entry = { type: 'summary', leafUuid: 'u', summary: 'x'.repeat(70_000) };
     const content = Buffer.from(JSON.stringify(entry));
@@ -786,6 +876,8 @@ describe('EntryScanner bounded consume', () => {
     expect(concat.mock.calls.every(([segments]) => segments.length < 16)).toBe(true);
   });
 
+  // 【補足】read 自体の I/O エラー（EIO）はスナップショット不一致扱い（読み直し）にせず、
+  // 元のエラーのまま呼び出し元へ伝えることを確認する。
   it('preserves read I/O errors rather than treating them as snapshot invalidation', async () => {
     const fake = shortReadHandle(Buffer.from('{"type":"future-entry"}'));
     const failure = Object.assign(new Error('read failed'), { code: 'EIO' });
@@ -802,6 +894,8 @@ describe('EntryScanner bounded consume', () => {
     expect(fake.close).not.toHaveBeenCalled();
   });
 
+  // 【補足】読み込み中に visitor がファイルへ追記しても、読み始めた時点のファイルサイズ（EOF）で
+  // 止まり、追記分を読まないことを確認する。同時に書き込みが進むセッションでも無限に読み続けない。
   it('uses the initial EOF even when a visitor appends another record', async () => {
     const content = '{"type":"future-entry"}\n';
     const filePath = await createFile(content);
@@ -821,6 +915,8 @@ describe('EntryScanner bounded consume', () => {
     expect(snapshot.size).toBe(Buffer.byteLength(content));
   });
 
+  // 【補足】consume() が自分で開いたファイルハンドルは、visitor が失敗したときにも close すること、
+  // visitor のエラーは ResumeReadError に包まず、そのまま伝えることを確認する。
   it('closes only owned descriptors on failure and preserves ordinary I/O errors', async () => {
     const filePath = await createFile('{"type":"future-entry"}');
     const handle = await fs.open(filePath, 'r');
@@ -844,6 +940,7 @@ describe('EntryScanner bounded consume', () => {
     expect(failure).not.toBeInstanceOf(ResumeReadError);
   });
 
+  // 【補足】空の範囲（start = end）では、read も close も呼ばず、visitor も呼ばないことを確認する。
   it('consumes empty ranges without reopening or closing an external descriptor', async () => {
     const content = Buffer.from('{"type":"future-entry"}');
     const fake = shortReadHandle(content);

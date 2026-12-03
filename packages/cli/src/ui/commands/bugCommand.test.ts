@@ -10,10 +10,21 @@ import { createMockCommandContext } from '../../test-utils/mockCommandContext.js
 import { GIT_COMMIT_INFO } from '../../generated/git-commit.js';
 import { AuthType } from '@qwen-code/qwen-code-core';
 import * as systemInfoUtils from '../systemInfo.js';
+// 【補足】このファイルの役割: `/bug <説明>` スラッシュコマンド（bugCommand.ts）のテスト。
+// /bug は環境情報（CLI バージョン・OS・モデル・認証方式など）を埋め込んだバグ報告用 URL
+// （既定は GitHub Issue のテンプレート）を組み立て、履歴にリンクとして表示しつつブラウザで開く。
+// ここでは URL の組み立て結果、設定によるカスタム URL テンプレート、OpenAI 認証時の Base URL 表示、
+// ブラウザ起動失敗時の挙動を検証する。
+// GIT_COMMIT_INFO はビルド時に生成されるコミット情報で、'N/A' のときはバージョン行に含まれない。
 
+// 【補足】ブラウザを開く関数のモック。vi.mock() のファクトリから参照するため vi.hoisted() で先に作る。
+// 実際にブラウザが開くとテストが副作用を持つので、呼び出し引数（URL）の検証だけ行う。
 const mockOpenBrowserSecurely = vi.hoisted(() => vi.fn());
 
 // Mock dependencies
+// 依存モジュールをモック化する。
+// 【補足】コアパッケージは openBrowserSecurely だけ差し替え、他は本物を使う。
+// systemInfo.js は自動モック（全関数が vi.fn()）にして、環境情報を各テストで固定値にする。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -25,6 +36,9 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
 vi.mock('../systemInfo.js');
 
 describe('bugCommand', () => {
+  // 【補足】各テストの前に、環境情報（getExtendedSystemInfo の戻り値）を固定値にし、
+  // ブラウザのモックをリセットし、環境変数 SANDBOX を偽の値にする（vi.stubEnv は afterEach の
+  // vi.unstubAllEnvs() で元に戻る）。
   beforeEach(() => {
     vi.mocked(systemInfoUtils.getExtendedSystemInfo).mockResolvedValue({
       cliVersion: '0.1.0',
@@ -54,10 +68,13 @@ describe('bugCommand', () => {
     vi.clearAllMocks();
   });
 
+  // 【補足】モデルの応答ストリーミング中でも /bug を実行できる設定になっていること。
   it('opts in to running during streaming', () => {
     expect(bugCommand.canRunDuringStreaming).toBe(true);
   });
 
+  // 【補足】設定に独自テンプレートがない場合、GitHub の bug_report.yml テンプレートの URL が作られ、
+  // title にユーザーの説明、info に改行で囲んだ環境情報が URL エンコードされて入ることを確認する。
   it('should generate the default GitHub issue URL', async () => {
     const mockContext = createMockCommandContext({
       services: {
@@ -101,6 +118,8 @@ Memory Usage: 100 MB`;
     expect(mockOpenBrowserSecurely).toHaveBeenCalledWith(expectedUrl);
   });
 
+  // 【補足】設定 bugCommand.urlTemplate（社内のバグ管理システムなど）が指定されていれば、
+  // その {title} と {info} のプレースホルダーを置き換えた URL を使うこと。
   it('should use a custom URL template from config if provided', async () => {
     const customTemplate =
       'https://internal.bug-tracker.com/new?desc={title}&details={info}';
@@ -145,6 +164,7 @@ Memory Usage: 100 MB`;
     expect(mockOpenBrowserSecurely).toHaveBeenCalledWith(expectedUrl);
   });
 
+  // 【補足】認証方式が OpenAI 互換 API キーのときは、環境情報に Auth 行と Base URL 行が追加されること。
   it('should include Base URL when auth type is OpenAI', async () => {
     vi.mocked(systemInfoUtils.getExtendedSystemInfo).mockResolvedValue({
       cliVersion: '0.1.0',
@@ -210,6 +230,8 @@ Memory Usage: 100 MB`;
     expect(mockOpenBrowserSecurely).toHaveBeenCalledWith(expectedUrl);
   });
 
+  // 【補足】ブラウザ起動に失敗しても例外でコマンドを落とさず、エラー項目を履歴に表示すること。
+  // （URL 自体は先に履歴へ表示されているので、ユーザーは手動で開ける。）
   it('should report browser launch failures without failing the command', async () => {
     mockOpenBrowserSecurely.mockRejectedValueOnce(new Error('browser failed'));
     const mockContext = createMockCommandContext({

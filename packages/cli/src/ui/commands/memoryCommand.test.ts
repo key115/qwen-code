@@ -4,16 +4,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /memory コマンド（memoryCommand.ts）の単体テスト。
+// /memory は引数なしならメモリ管理ダイアログを開き、次の 2 つの移行サブコマンドを持つ:
+// - migrate-worktree <path>: 別の worktree（古いチェックアウト）のプロジェクトメモリを現在のプロジェクトへ移す。
+//   移行計画（どのトピックファイルを追加・更新するか、衝突）を表示し、ユーザーが承認したときだけ適用する
+// - migrate-team: チームメモリのメタデータ移行をバックグラウンドタスクとして予約する
+// 移行計画の作成（prepareWorktreeMemoryMigration）とメモリ再読み込み（refreshMemoryInstruction）はモックにしている。
 import type { Config } from '@qwen-code/qwen-code-core';
 import { describe, expect, it, vi } from 'vitest';
 import { memoryCommand } from './memoryCommand.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 
+// 【補足】vi.mock のファクトリから参照するモック関数を vi.hoisted() で先に作る。
+// 分割代入 { prepareMigration, refreshMemory } で 2 つまとめて受け取っている。
 const { prepareMigration, refreshMemory } = vi.hoisted(() => ({
   prepareMigration: vi.fn(),
   refreshMemory: vi.fn(),
 }));
 
+// 【補足】core のサブパス（モジュール単位）を直接モックする。cli は core を定義元モジュールから import する規約のため。
 vi.mock('@qwen-code/qwen-code-core/memory/worktree-migration.js', () => ({
   prepareWorktreeMemoryMigration: prepareMigration,
 }));
@@ -22,6 +31,7 @@ vi.mock('@qwen-code/qwen-code-core/memory/refresh.js', () => ({
 }));
 
 describe('memoryCommand', () => {
+  // 対話モードで引数なしならメモリダイアログを開くこと。
   it('opens the memory dialog in interactive mode', async () => {
     const context = createMockCommandContext({
       executionMode: 'interactive',
@@ -35,12 +45,14 @@ describe('memoryCommand', () => {
     });
   });
 
+  // 引数ヒントに 2 つの移行サブコマンドが表示されること。
   it('advertises both explicit migration subcommands', () => {
     expect(memoryCommand.argumentHint).toBe(
       '[migrate-team | migrate-worktree <path>]',
     );
   });
 
+  // 【補足】ACP で migrate-worktree にパスが無ければ、移行計画を作る（＝モデルを呼ぶ）前に使い方を案内すること。
   it('asks for one path in ACP before calling the model', async () => {
     const context = createMockCommandContext({ executionMode: 'acp' });
     expect(
@@ -53,6 +65,12 @@ describe('memoryCommand', () => {
     expect(prepareMigration).not.toHaveBeenCalled();
   });
 
+  // 【補足】表示した移行計画は、ユーザーが肯定的に確認した場合だけ適用すること（false / true の両方を検証）。
+  // ポイント:
+  // 1. 引用符付きのパス "/worktrees/old checkout"（空白を含む）が 1 つのパスとして解釈される
+  // 2. 確認ダイアログ（confirmAction）には移行元・移行先・トピックファイル・衝突内容が表示される
+  // 3. 確認の時点ではまだ apply されていない（confirmAction のモック内で検証）
+  // 4. 承認時のみ apply とメモリ再読み込み（refreshMemory）が 1 回ずつ実行される
   it.each([false, true])(
     'applies the displayed plan only on affirmative confirmation (%s)',
     async (confirmed) => {
@@ -111,6 +129,7 @@ describe('memoryCommand', () => {
     },
   );
 
+  // 【補足】確認ハンドラ（confirmAction）が無い環境では、承認を得られないので移行を開始せず警告を返すこと。
   it('does not start migration in a prompt without a confirmation handler', async () => {
     prepareMigration.mockClear();
     const config = {
@@ -133,6 +152,7 @@ describe('memoryCommand', () => {
     expect(prepareMigration).not.toHaveBeenCalled();
   });
 
+  // 変更が無い計画（topics が空）なら、承認を求めず、衝突の内容だけを表示すること。
   it('shows conflicts for a no-change result without requesting approval', async () => {
     const apply = vi.fn();
     prepareMigration.mockResolvedValue({
@@ -164,6 +184,8 @@ describe('memoryCommand', () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
+  // 【補足】適用時に移行先が古くなっていた（ESTALE: 計画作成後に別の変更があった）場合、「Project memory conflict」として報告すること。
+  // ACP では warning、対話モードでは error で返す。対話モードでは確認の前に計画（Update checks.md）を履歴に表示していることも確認する。
   it.each([
     ['acp', 'warning'],
     ['interactive', 'error'],
@@ -223,6 +245,7 @@ describe('memoryCommand', () => {
     },
   );
 
+  // 【補足】チームメモリの移行は、明示的な migrate-team サブコマンドからだけ開始し、メモリマネージャーに予約すること。
   it('starts team migration only from the explicit subcommand', async () => {
     const scheduleMetadataMigration = vi.fn().mockResolvedValue({
       status: 'scheduled',
@@ -254,6 +277,7 @@ describe('memoryCommand', () => {
     });
   });
 
+  // チームメモリが無効、またはフォルダが未信頼なら、チーム移行を拒否すること。
   it.each([
     ['disabled team memory', false, true],
     ['an untrusted folder', true, false],

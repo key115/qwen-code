@@ -20,6 +20,20 @@ import type { GenerateContentResponse, Part } from '@google/genai';
 import { FinishReason } from '@google/genai';
 import { fnCall } from '../test-utils/model-fixtures.js';
 
+// 【補足】このファイルの役割: generateContentResponseUtilities.ts の単体テスト。
+// LLM の応答（Gemini SDK 形式の GenerateContentResponse）は「parts」の配列で、各 part はテキスト
+// （{ text }）や関数呼び出し（{ functionCall }＝Tool Calling の要求）などを持つ。ここでは
+//   - テキストだけを連結して取り出す（getResponseTextFromParts）
+//   - 関数呼び出しだけを取り出す／JSON 文字列化する（getFunctionCalls* 系）
+//   - テキストと関数呼び出し JSON をまとめた表示用文字列を作る（getStructuredResponse* 系）
+//   - ツール実行結果（functionResponse）を UI 表示用テキストにする（getToolResponseDisplayText。
+//     packages/cli/src/ui/hooks/useReactToolScheduler.ts や resumeHistoryUtils.ts から使われる）
+// が、空入力・混在入力でも期待どおり動くことを検証する。
+// 各関数には「応答オブジェクトを受け取る版」と「parts 配列を受け取る版」があり、describe.each で同じケースを両方に流す。
+
+// 【補足】テスト用の part / 応答を組み立てるヘルパー。minimalMockResponse は型を満たすために
+// 必須プロパティを undefined 等で埋めた最小の応答、mockResponse は 1 候補（candidate）だけの応答を作る。
+
 const mockTextPart = (text: string): Part => ({ text });
 const callPart = (func: { name: string; args: Record<string, unknown> }) =>
   fnCall(func.name, func.args);
@@ -95,6 +109,8 @@ describe('generateContentResponseUtilities', () => {
   });
 
   // The response form and the parts form share these cases.
+  // 応答オブジェクト版と parts 版で、以下のケースを共有する。
+  // 【補足】describe.each の各行は [名前, 抽出関数]。%s に名前が入るので、同じテスト群が 2 回ずつ実行される。
   describe.each([
     [
       'getFunctionCalls',
@@ -161,6 +177,9 @@ describe('generateContentResponseUtilities', () => {
   });
 
   // Same cases for both forms; the parts form's titles end in " in parts".
+  // 両方の版で同じケースを実行する。parts 版のテスト名は末尾が " in parts" になる。
+  // 【補足】期待値の形式: テキストのみ→テキスト、関数呼び出しのみ→整形 JSON、
+  // 両方→「テキスト + 改行 + JSON」、どちらも無し→undefined。
   describe.each([
     [
       'getStructuredResponse',
@@ -195,6 +214,11 @@ describe('generateContentResponseUtilities', () => {
     });
   });
 
+  // 【補足】ツール実行結果を UI に表示する文字列へ変換する処理のテスト。
+  // frPart() は functionResponse（ツールの戻り値）を持つ part を作るヘルパーで、nested にはツールが
+  // 返した追加 part（画像などのメディアやテキスト）を入れる。
+  // 確認点: 中身の無い成功プレースホルダー文言は表示しない／メディアは <media: MIME型> に置き換える／
+  // 端末制御文字や < > を除去して表示崩れ・偽装マークアップを防ぐ。
   describe('getToolResponseDisplayText', () => {
     const frPart = (output: unknown, nested?: Part[]): Part => ({
       functionResponse: {
@@ -242,6 +266,9 @@ describe('generateContentResponseUtilities', () => {
       ];
       // Control bytes and `<`/`>` are stripped so the placeholder stays
       // well-formed and can't inject terminal codes or forge markup.
+      // 制御バイトと `<`/`>` を取り除くことで、プレースホルダーの形が崩れず、
+      // 端末のエスケープコード（色変更など）を注入されたり、マークアップを偽装されたりしない。
+      // 【補足】'\x1b' (ESC) や '\x07' (BEL) は消えるが、後続の "[31m" は普通の文字なので残る点に注意。
       expect(getToolResponseDisplayText(parts)).toBe(
         '<media: image/png[31mb>\n<media: file:///xscript>',
       );

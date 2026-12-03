@@ -16,10 +16,26 @@ import { LiveDaemon } from './daemon.js';
 import { getLiveDiscoveryPath } from './host/discovery.js';
 import { LiveLogger } from './logger.js';
 
+// 【補足】このファイルの役割: PR #11369 のレビュー第 2 ラウンド（R2-*）で指摘された
+// LiveDaemon（qwen-live の常駐プロセス、src/daemon.ts）の不具合を再現・固定する回帰テスト。
+// - 設定ファイル（config.json）の未知キー検出（src/config.ts の loadConfig）
+// - メモリ無効時の起動と discovery ファイル（~/.qwen/live/daemon.json 相当）の書き出し
+// - 終了時のクリーンアップ失敗の扱い（ログ出力・エラー・discovery の削除）
+// - CLI エントリ（src/index.ts）の SIGINT/SIGTERM ハンドラの挙動
+// 実ネットワークには接続せず、BackendAdaptor をスタブ化して daemon 単体の挙動だけを見る。
+
+// 【補足】テストごとに作った一時ディレクトリと daemon を記録し、afterEach でまとめて後始末する。
 const directories: string[] = [];
 const daemons: Array<{ daemon: LiveDaemon; close: ReturnType<typeof vi.fn> }> =
   [];
 
+// 【補足】テスト用の LiveDaemon を組み立てるヘルパー。
+// 1. 一時ディレクトリに config.json を書く（ダミーの API キー・エンドポイント、メモリ無効。
+//    overrides で任意のキーを上書き/追加できる）。
+// 2. 環境変数相当のオブジェクトを渡して loadConfig() で読み込む（ここで設定検証エラーが出得る）。
+// 3. port=0 で OS に空きポートを選ばせ、テストの並列実行でも衝突しないようにする。
+// 4. バックエンドは preflight/close だけ持つ最小のスタブ（close は vi.fn で失敗も注入可能）。
+// 5. logger.warn をスパイして、警告ログの内容を検証できるようにする。
 async function fixture(overrides: Record<string, unknown> = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'qwen-live-r2-runtime-'));
   directories.push(directory);
@@ -57,6 +73,9 @@ async function fixture(overrides: Record<string, unknown> = {}) {
   return { config, daemon, close, warn };
 }
 
+// 【補足】後始末。close を成功するよう戻してから stop() し（失敗注入したままだと
+// afterEach 自体が失敗するため）、一時ディレクトリ・スパイ・環境変数スタブを元に戻す。
+// splice(0) は配列を空にしつつ中身を取り出す書き方。
 afterEach(async () => {
   for (const { daemon, close } of daemons.splice(0)) {
     close.mockResolvedValue(undefined);
@@ -70,6 +89,9 @@ afterEach(async () => {
 });
 
 describe('PR #11369 round 2 daemon runtime reproduction', () => {
+  // 【補足】R2-6: visualInput のキーを typo（sourc / cameraResoluton）した場合、
+  // 黙って無視して既定値（デスクトップ画面キャプチャ）にフォールバックすると、
+  // ユーザーはカメラを指定したつもりで画面を送ってしまう。未知キーは起動時エラーにすることを確認する。
   it('R2-6 rejects unknown visual input keys instead of selecting the desktop', async () => {
     await expect(
       fixture({
@@ -78,6 +100,10 @@ describe('PR #11369 round 2 daemon runtime reproduction', () => {
     ).rejects.toThrow('unknown key');
   });
 
+  // 【補足】R2-8: メモリ機能が無効なら、realtimeEndpoint がスキーム無しのホスト名や
+  // 認証情報付き wss URL のような「メモリ用の URL 解析では扱いにくい形式」でも起動できること。
+  // 起動後に discovery ファイルへ http://127.0.0.1:<port> が書かれる（＝Host が接続できる）ことも見る。
+  // it.each は配列の各要素でテストを繰り返す（JUnit の @ParameterizedTest に相当）。%s に値が入る。
   it.each([
     'dashscope.aliyuncs.com',
     'wss://user:pass@proxy.example.invalid/realtime',
@@ -94,6 +120,10 @@ describe('PR #11369 round 2 daemon runtime reproduction', () => {
     },
   );
 
+  // 【補足】R2-7: バックエンドの close() が失敗したとき、stop() が投げるエラーは
+  // 利用者向けの汎用メッセージ（'Live shutdown cleanup failed.'）のまま保ちつつ、
+  // 根本原因（元のエラーメッセージ）は warn ログに残すこと。原因が消えると障害調査ができない。
+  // mockRejectedValueOnce は「次の 1 回だけ reject する」設定。
   it('R2-7 logs the resource cleanup cause without changing the shutdown error', async () => {
     const { daemon, close, warn } = await fixture();
     await daemon.start();
@@ -106,6 +136,16 @@ describe('PR #11369 round 2 daemon runtime reproduction', () => {
     );
   });
 
+  // 【補足】R2-9: CLI（src/index.ts）がシグナルを受けて終了する際、クリーンアップが失敗しても
+  // process.exit の前に discovery ファイルを削除すること。残っていると Host アプリが
+  // 既に死んだ daemon に接続しようとしてしまう。
+  // 手順:
+  // 1. 既存のシグナル/unhandledRejection リスナーを控え、process.exit をスタブ化（テストランナーごと終了させない）。
+  // 2. vi.resetModules() + vi.doMock() で daemon.js / config.js を差し替え、index.js を動的 import して
+  //    CLI の main 処理を実際に走らせる（コンストラクタが fixture の daemon を返す細工）。
+  // 3. start() 完了を待ち、index.js が新たに登録したシグナルハンドラを探して直接呼び出す。
+  // 4. exit が呼ばれた時点で discovery ファイルが読めない（削除済み）ことを確認する。
+  // 5. finally で argv・追加されたリスナー・モックを必ず元に戻し、他テストへの影響を防ぐ。
   it.each(['SIGINT', 'SIGTERM'] as const)(
     'R2-9 removes discovery before the CLI %s handler exits after a cleanup failure',
     async (signalName) => {

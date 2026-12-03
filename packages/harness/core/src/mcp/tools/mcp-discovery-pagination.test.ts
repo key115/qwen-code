@@ -12,6 +12,15 @@ import type { McpClientContext } from '../mcpClientContext.js';
 import { discoverTools } from './mcp-tool.js';
 import { discoverPrompts } from './mcp-prompt.js';
 
+// 【補足】このファイルの役割: MCP サーバーから「ツール一覧（tools/list）」「プロンプト一覧（prompts/list）」を
+// 取得する discoverTools()（mcp-tool.ts）/ discoverPrompts()（mcp-prompt.ts）が、
+// MCP 仕様のページング（レスポンスの nextCursor を次のリクエストの cursor に渡して続きを取る方式）を
+// 正しくたどることを検証する。ページングを無視すると 2 ページ目以降のツールが LLM から見えなくなる。
+// MCP SDK の Client は本物を使わず、必要なメソッドだけ持つオブジェクトを `as unknown as Client` で
+// 型だけ合わせて渡している（TypeScript の構造的型付けを利用した簡易モック）。
+
+// 【補足】テスト共通の接続設定とクライアントコンテキスト。emitMcpDiagnostic は診断ログ出力のモック。
+
 const config = { type: 'http', url: 'http://example.test/mcp' } as MCPServerConfig;
 const context = {
   sanitizationConfig: {
@@ -23,6 +32,9 @@ const context = {
 } as unknown as McpClientContext;
 
 describe('MCP catalog pagination', () => {
+  // 【補足】1 ページ目に nextCursor: 'page-2' を返し、2 ページ目では返さないモックで、
+  // (1) 両ページのツールが結合されること、(2) `_meta`（MCP Apps の visibility 等）が保持されること、
+  // (3) 2 回目の呼び出しに cursor が渡され、毎回タイムアウト指定が付くこと、を確認する。
   it('follows tools/list nextCursor and discovers every page', async () => {
     const listTools = vi.fn(async (params?: { cursor?: string }) => ({
       tools: [
@@ -60,6 +72,9 @@ describe('MCP catalog pagination', () => {
     );
   });
 
+  // 【補足】常に同じ cursor（'same'）を返す壊れたサーバーに対し、McpCursorPager が 2 回目で検出して
+  // 例外にすることを確認。strict: true は「エラーを握りつぶさずに投げる」モード。
+  // 呼び出し回数が 2 回で止まっていることで、無限ループしていないことが分かる。
   it('stops when the server repeats a cursor', async () => {
     const listTools = vi.fn(async () => ({
       tools: [],
@@ -83,6 +98,7 @@ describe('MCP catalog pagination', () => {
     expect(listTools).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】prompts/list でも同様にページングをたどれることを確認（tools と同じ仕組みを共有しているか）。
   it('follows prompts/list nextCursor and discovers every page', async () => {
     const listPrompts = vi.fn(async (params?: { cursor?: string }) => ({
       prompts: [

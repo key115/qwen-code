@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 初めて開いたフォルダで起動したときに出る「このフォルダを信頼しますか？」ダイアログ。
+// 【補足】なぜ必要か: プロジェクト内の .qwen/ 配下にはカスタムコマンド、MCP サーバー、フック（任意のシェル
+// コマンドを自動実行できる）、スキル、エージェント、設定が置ける。信頼していないリポジトリを開いただけで
+// それらが実行されると危険なので、事前に一覧（discoveryResults）を見せて判断してもらう。
+// - 「信頼する」→ onSelect（UIActions.handleFolderTrustSelect）で信頼情報を保存し、起動を続ける。
+// - 「信頼しないで終了」/ Esc → CLI 自体を終了する（信頼しないまま使うことはできない）。
+// 呼び出し元は components/DialogManager.tsx。
 import { Box, Text } from 'ink';
 import type React from 'react';
 import { useState, useCallback, useMemo, useRef } from 'react';
@@ -50,6 +57,9 @@ export const FolderTrustDialog: React.FC<FolderTrustDialogProps> = ({
   const { terminalHeight } = useUIState();
   const isAlternateBuffer = useAlternateBuffer();
 
+  // 【補足】終了処理。exitStartedRef（useRef: 再描画を起こさない可変の箱）で二重実行を防ぐ。
+  // 1) 「終了しています」表示用に exiting を立てる → 2) 100ms 待って描画させる →
+  // 3) セッションログに終了理由を記録 → 4) gracefulExit で後始末（MCP 切断など）をしてプロセス終了。
   const handleExit = useCallback(() => {
     if (exitStartedRef.current) return;
     exitStartedRef.current = true;
@@ -95,6 +105,8 @@ export const FolderTrustDialog: React.FC<FolderTrustDialogProps> = ({
     },
   ];
 
+  // 【補足】discoveryResults はプロジェクト内で見つかった「実行され得るもの」の一覧と、セキュリティ警告・
+  // 探索エラー。どれか 1 つでもあれば該当セクションを表示する。
   const hasDiscovery =
     discoveryResults &&
     (discoveryResults.commands.length > 0 ||
@@ -121,6 +133,7 @@ export const FolderTrustDialog: React.FC<FolderTrustDialogProps> = ({
   const overhead = 3 + options.length + 2 + 1 + 2 + 2;
   const scrollableHeight = Math.max(4, terminalHeight - overhead);
 
+  // 【補足】種類ごとのグループ。中身が空のグループは表示しない。
   const groups = [
     {
       label: i18n.get('trust.group.commands'),
@@ -217,6 +230,10 @@ export const FolderTrustDialog: React.FC<FolderTrustDialogProps> = ({
     [getUiText],
   );
 
+  // 【補足】代替画面バッファ（alternate buffer: vim のように画面全体を占有するモード）では内容が画面高さを
+  // 超えると見切れるため、一覧部分をスクロール可能（Scrollable）にし、選択肢は常に見えるよう下に固定する。
+  // 通常モードでは端末自体のスクロールバックで見られるので、そのまま全部を出す。
+  // ファイル名などは外部由来なので stripAnsi で ANSI エスケープを除去し、表示の乗っ取りを防いでいる。
   const renderContentBody = () => {
     if (isAlternateBuffer) {
       return (

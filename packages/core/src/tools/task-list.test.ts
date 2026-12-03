@@ -11,6 +11,12 @@ import * as path from 'node:path';
 import { TaskListTool } from './task-list.js';
 import { createTask, updateTask } from '../agents/team/tasks.js';
 
+// 【補足】このファイルの役割: TaskListTool（task-list.ts）の単体テスト。
+// task_list はチームの共有タスクボードを一覧表示するツールで、status / owner / blockedBy で絞り込める。
+// タスクは agents/team/tasks.ts の createTask / updateTask で実ファイルに作成し、ツールの出力を検証する。
+// 特に「owner 名の正規化（大文字小文字など）」と「空文字のフィルターは未指定と同じ扱い（#9281）」が重要。
+
+// 【補足】グローバル設定ディレクトリを一時ディレクトリに差し替えるためのモック（task-create.test.ts と同じ手法）。
 vi.mock('../config/storage.js', () => {
   let mockDir = '/tmp/test';
   return {
@@ -97,6 +103,7 @@ describe('TaskListTool', () => {
     expect(result.llmContent).not.toContain('Pending');
   });
 
+  // 【補足】owner フィルター 'Alice' は正規化（canonicalize: 小文字化などの表記統一）されて 'alice' と一致する。
   it('canonicalizes owner filters', async () => {
     const t = await createTask(TEAM, {
       subject: 'Owned',
@@ -105,6 +112,8 @@ describe('TaskListTool', () => {
     await updateTask(TEAM, t.id, { owner: 'alice' });
     // Negative control: without it, dropping the owner filter entirely
     // still passes the positive assertion above.
+    // 日本語: 否定側の対照データ。これが無いと、owner フィルターを丸ごと無視する実装でも
+    // 上の「Owned が含まれる」という肯定の検証は通ってしまう。
     await createTask(TEAM, {
       subject: 'Unrelated',
       description: 'desc',
@@ -123,6 +132,8 @@ describe('TaskListTool', () => {
     });
     // Owners persisted before the sanitization landed keep their raw
     // spelling on disk; the filter must still find them.
+    // 日本語: 名前の正規化（sanitization）導入前に保存された owner は、ディスク上で元の表記（'Bob'）のまま。
+    // それでもフィルター（'bob'）で見つけられなければならない（後方互換性）。
     await updateTask(TEAM, t.id, { owner: 'Bob' });
 
     const invocation = tool.build({ owner: 'bob' });
@@ -130,6 +141,7 @@ describe('TaskListTool', () => {
     expect(result.llmContent).toContain('Legacy');
   });
 
+  // 【補足】'!!!' のように正規化すると空になる owner は、黙って「全件」や「0 件」にせずエラーにする。
   it('rejects owner filters that sanitize to empty', async () => {
     const invocation = tool.build({ owner: '!!!' });
     const result = await invocation.execute(new AbortController().signal);
@@ -139,6 +151,9 @@ describe('TaskListTool', () => {
 
   // #9281: blank optional filters must behave like absent filters,
   // matching how the tool's description/schema present them.
+  // 日本語: #9281 — 任意フィルターが空文字（や空白のみ）なら、指定なしと同じ動作にする。
+  // ツールの説明文・スキーマでの見せ方（「任意」項目）と一致させるため。
+  // 【補足】モデルは任意項目にも '' を埋めて呼ぶことがあり、そのたびに 0 件になると誤動作の原因になる。
   describe('blank filters are treated as absent (#9281)', () => {
     it('treats an empty owner filter as no filter', async () => {
       await createTask(TEAM, {
@@ -197,6 +212,11 @@ describe('TaskListTool', () => {
       expect(invocation.getDescription()).toBe('List all tasks');
     });
 
+    // 【補足】空でない blockedBy は正確に絞り込むこと。手順:
+    //   1. Blocker / Blocked / Free の 3 タスクを作り、Blocked だけを Blocker 待ちにする
+    //   2. blockedBy=Blocker の ID → Blocked のみ表示される
+    //   3. ' #<id> ' のように前後空白と '#' が付いても同じ結果になる（モデルが '#3' と書く想定）
+    //   4. 'task-1' のような数値 ID でない値はエラーになる
     it('still filters precisely by a non-empty blockedBy', async () => {
       const blocker = await createTask(TEAM, {
         subject: 'Blocker',
@@ -241,6 +261,9 @@ describe('TaskListTool', () => {
       // A bare '#' must fail closed like the owner path, not activate
       // a never-matching '' filter (silent empty board) nor behave as
       // absent while getDescription() still advertises the filter.
+      // 日本語: '#' だけの値は owner と同様に安全側でエラーにする（fail closed）。
+      // 決して一致しない '' フィルターとして有効化して（黙って空のボードになる）はいけないし、
+      // getDescription() がフィルター付きと表示しているのに未指定として振る舞ってもいけない。
       for (const blockedBy of ['#', ' #']) {
         const result = await tool
           .build({ blockedBy })
@@ -251,6 +274,8 @@ describe('TaskListTool', () => {
     });
   });
 
+  // 【補足】returnDisplay（UI 表示用データ）が type='task_list' の構造化データになっていること。
+  // CLI 側はこの型を見てタスク一覧専用の表示コンポーネントで描画する。
   it('returns TaskListResultDisplay', async () => {
     await createTask(TEAM, {
       subject: 'Task X',

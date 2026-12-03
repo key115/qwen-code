@@ -27,8 +27,21 @@ import {
   writeSessionTitleSidecar,
 } from './session-title-sidecar.js';
 
+// 【補足】このファイルの役割: SessionService（sessionService.ts）が、タイトル用サイドカーファイル
+// `<sessionId>.title.json`（session-title-sidecar.ts）を正しく読み書き・移動・削除するかの結合テスト。
+// サイドカーは、トランスクリプト（`<sessionId>.jsonl`）の先頭が失われたとき
+// （セッション途中で消えたファイルを作り直した場合など）でも、セッション一覧・検索・表示名に
+// タイトルや最初のプロンプトのラベルを出し続けるための「控え」である。
+// テストは実ファイルシステム（mkdtemp の一時ディレクトリ）を使い、モックは使わない。
+// 検証観点: 一覧/表示名でのフォールバック、トランスクリプト側の優先、改名・フォーク・アーカイブ・
+// 削除に伴うサイドカーの追従、別プロジェクトの値を返さないこと、読み取り失敗時の扱い、
+// ChatRecordingService（書き手）と SessionService（読み手）の往復。
+
+// 【補足】テスト用の固定セッション ID（UUID 形式）。SessionService は UUID 形式の ID を前提にする【推測】。
 const SESSION_ID = '550e8400-e29b-41d4-a716-446655440000';
 
+// 【補足】トランスクリプト 1 行分（ChatRecord）を作るファクトリ。uuid は乱数で一意化し、
+// `fields` で必要な項目だけ上書きする。Partial<T> は「T の全プロパティを省略可能にした型」。
 function record(
   type: ChatRecord['type'],
   fields: Partial<ChatRecord> = {},
@@ -51,6 +64,9 @@ describe('SessionService - title sidecar fallback', () => {
   let transcriptPath: string;
   let sidecarPath: string;
 
+  // 【補足】「先頭（head）を失った」トランスクリプトを書き出すヘルパー。多くのテストで最初の user
+  // レコードを含めずに書くことで、タイトル情報をトランスクリプトから得られない状況を作る。
+  // cwd を root に揃えるのは、SessionService が「このプロジェクトのセッションか」を cwd で判定するため。
   const writeHeadlessTranscript = (records: ChatRecord[]) => {
     writeFileSync(
       transcriptPath,
@@ -59,6 +75,8 @@ describe('SessionService - title sidecar fallback', () => {
     );
   };
 
+  // 【補足】テストごとに一時ディレクトリをプロジェクトルートとして SessionService を作り、
+  // トランスクリプトのパスと、その隣のサイドカーのパスを求めておく。
   beforeEach(() => {
     root = mkdtempSync(path.join(tmpdir(), 'qwen-title-fallback-'));
     service = new SessionService(root, {
@@ -89,6 +107,8 @@ describe('SessionService - title sidecar fallback', () => {
     ]);
     writeSessionTitleSidecar(sidecarPath, '处理 CI 报错与复验', 'prompt');
 
+    // 【補足】source が 'prompt' のサイドカーは「最初のプロンプト」（item.prompt）として扱われ、
+    // カスタムタイトル（customTitle）にはならないことを、一覧・単体取得・表示名の 3 経路で確認する。
     const listed = await service.listSessions();
     expect(listed.items).toHaveLength(1);
     expect(listed.items[0]!.prompt).toBe('处理 CI 报错与复验');
@@ -101,6 +121,8 @@ describe('SessionService - title sidecar fallback', () => {
     );
   });
 
+  // 【補足】source が 'manual'（ユーザーが改名した名前）のサイドカーは、カスタムタイトルとして
+  // 復元され、titleSource も 'manual' になることを確認する。
   it('restores a renamed session title from the sidecar', async () => {
     writeHeadlessTranscript([record('system', { subtype: 'ui_telemetry' })]);
     writeSessionTitleSidecar(sidecarPath, 'CI 验证与复验', 'manual');
@@ -116,6 +138,8 @@ describe('SessionService - title sidecar fallback', () => {
     expect(listed.items[0]!.titleSource).toBe('manual');
   });
 
+  // 【補足】優先順位の確認: トランスクリプトにまだ custom_title レコードが残っていれば、そちらが正
+  // （より新しい情報）であり、サイドカーの古い名前より優先される。サイドカーはあくまで控え。
   it('prefers a title that is still present in the transcript', async () => {
     writeHeadlessTranscript([
       record('system', { subtype: 'ui_telemetry' }),
@@ -134,6 +158,8 @@ describe('SessionService - title sidecar fallback', () => {
     expect(listed.items[0]!.customTitle).toBe('新名字');
   });
 
+  // 【補足】SessionService.renameSession()（ChatRecordingService が動いていないセッションを外から
+  // 改名する経路）でも、サイドカーに 'manual' として保存されることを確認する。
   it('persists a rename made through the service fallback path', async () => {
     writeHeadlessTranscript([record('system', { subtype: 'ui_telemetry' })]);
 
@@ -146,6 +172,7 @@ describe('SessionService - title sidecar fallback', () => {
     });
   });
 
+  // 【補足】forkSession() にタイトルを渡すと、フォーク先セッション ID のサイドカーが 'manual' で作られる。
   it('writes the title sidecar for a forked session', async () => {
     writeHeadlessTranscript([
       record('user', {
@@ -163,6 +190,9 @@ describe('SessionService - title sidecar fallback', () => {
     ).toMatchObject({ displayName: '分支标题', source: 'manual' });
   });
 
+  // 【補足】アーカイブするとトランスクリプトと一緒にサイドカーも `archive/` 配下へ移動し、
+  // アーカイブ解除で元に戻ることを確認する。移動し忘れると、アーカイブ後に名前が消える・
+  // 元の場所に孤児ファイルが残る、といった不具合になる。
   it('moves the title sidecar through archive and unarchive', async () => {
     writeHeadlessTranscript([record('system', { subtype: 'ui_telemetry' })]);
     writeSessionTitleSidecar(sidecarPath, 'CI 验证与复验', 'manual');
@@ -203,6 +233,8 @@ describe('SessionService - title sidecar fallback', () => {
     });
   });
 
+  // 【補足】removeSession() でセッションを削除すると、アクティブ側とアーカイブ側の両方の
+  // サイドカーが消えることを確認する（削除済みセッションの名前が残らないように）。
   it('drops the sidecar together with the session', async () => {
     writeHeadlessTranscript([record('system', { subtype: 'ui_telemetry' })]);
     writeSessionTitleSidecar(sidecarPath, 'CI 验证与复验', 'manual');
@@ -218,6 +250,12 @@ describe('SessionService - title sidecar fallback', () => {
     expect(readSessionTitleSidecar(archivedSidecar)).toBeUndefined();
   });
 
+  // 【補足】アーカイブ先に同じ ID のトランスクリプトが既にある「競合」を resolveConflicts: true で
+  // 解決する場合のテスト。サイドカーの調整（移動）はベストエフォートなので、それが失敗しても
+  // 本体のアーカイブ処理は成功扱い（errors が空）でなければならない。
+  // 手順: 1) アーカイブ先に同 ID の .jsonl を置いて競合を作る → 2) chmod 0o555 で archive ディレクトリを
+  // 書き込み不可にしてサイドカー移動だけを失敗させる → 3) 結果を確認 → 4) finally で権限を戻す
+  // （戻さないと afterEach の rmSync が削除に失敗する）。
   it('still reports a conflict archive as done when the sidecar move fails', async () => {
     writeHeadlessTranscript([record('system', { subtype: 'ui_telemetry' })]);
     writeSessionTitleSidecar(sidecarPath, '冲突会话', 'manual');
@@ -250,6 +288,8 @@ describe('SessionService - title sidecar fallback', () => {
     }
   });
 
+  // 【補足】タイトル無しでフォークしても、元セッションのサイドカーの名前がフォーク先に引き継がれる。
+  // 元のトランスクリプトに先頭が無くても、名前を失わないための確認。
   it('carries the source sidecar into a fork made without a title', async () => {
     const headless = record('system', { subtype: 'ui_telemetry' });
     writeHeadlessTranscript([headless]);
@@ -265,6 +305,8 @@ describe('SessionService - title sidecar fallback', () => {
     ).toMatchObject({ displayName: '无头的源会话', source: 'manual' });
   });
 
+  // 【補足】タイトル検索（完全一致の findSessionsByTitle と、大文字小文字を無視した前方一致の
+  // findSessionTitlesByPrefix。/resume の補完などで使われる【推測】）もサイドカーの名前を見ることを確認する。
   it('finds a session whose name lives only in the sidecar', async () => {
     writeHeadlessTranscript([record('system', { subtype: 'ui_telemetry' })]);
     writeSessionTitleSidecar(sidecarPath, 'CI 验证与复验', 'manual');
@@ -276,6 +318,8 @@ describe('SessionService - title sidecar fallback', () => {
     );
   });
 
+  // 【補足】トランスクリプトの cwd が別プロジェクトを指す場合、そのセッションはこのプロジェクトのものでは
+  // ないので、サイドカーがあっても表示名を返さない（他プロジェクトのプロンプト内容が漏れないように）。
   it('does not return another project prompt from the sidecar', async () => {
     writeFileSync(
       transcriptPath,
@@ -290,6 +334,8 @@ describe('SessionService - title sidecar fallback', () => {
     expect(await service.getSessionDisplayName(SESSION_ID)).toBeUndefined();
   });
 
+  // 【補足】トランスクリプトのパスにディレクトリを作って、ファイルとしての読み取りを失敗させる。
+  // その場合でもサイドカーの名前を表示名として返すことを確認する。
   it('returns the sidecar name when the transcript read fails', async () => {
     mkdirSync(transcriptPath, { recursive: true });
     writeSessionTitleSidecar(sidecarPath, '读失败仍保留', 'manual');
@@ -299,6 +345,10 @@ describe('SessionService - title sidecar fallback', () => {
     );
   });
 
+  // 【補足】書き手（ChatRecordingService）と読み手（SessionService）を同じファイルシステム上で
+  // 往復させる E2E 的なテスト。片方だけをテストすると、パスの組み立て方がずれていても気付けないため。
+  // Config は必要なメソッドだけを持つ偽オブジェクトを `as unknown as Config` で型を強制して渡している
+  // （TypeScript の二段キャスト。Java のような実行時チェックは無く、型検査を黙らせるだけ）。
   it('drives the writer and the reader through one filesystem', async () => {
     const projectDir = path.dirname(path.dirname(transcriptPath));
     const recorder = new ChatRecordingService(
@@ -319,7 +369,7 @@ describe('SessionService - title sidecar fallback', () => {
         },
       } as unknown as Config,
       undefined,
-      /* writerLeaseRequired */ false,
+      /* writerLeaseRequired （書き込みリースを必須にするか） */ false,
     );
 
     recorder.recordUserMessage([{ text: '端到端 prompt' }]);

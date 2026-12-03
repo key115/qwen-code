@@ -8,6 +8,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DaemonClient } from '../../src/daemon/DaemonClient.js';
 import { DaemonSkillInstallError } from '../../src/daemon/DaemonSkillInstallError.js';
 
+// 【補足】このファイルの役割: スキルのアーカイブ（zip）インストール API のテスト。
+// 対象は DaemonClient の installWorkspaceConfigSkillArchive（zip のバイト列を直接アップロード）、
+// installWorkspaceConfigSkill（デーモン側にある zip のパスを指定）、
+// getWorkspaceSkillInstallAttempt（インストール試行の結果＝受領証 receipt を照会）。
+// 重要な設計: 各インストールには試行 ID（attemptId, UUID）が付く。通信が途中で切れても
+// 自動で再送はせず（二重インストール防止）、利用者は attemptId で結果を後から照会できる。
+
+// 【補足】テスト共通の試行 ID と、デーモンが返すインストール成功結果のひな形。
 const id = '87ff2204-4713-49bf-929e-cc46e83ab710';
 const result = {
   skillName: 'example',
@@ -16,12 +24,16 @@ const result = {
   archiveSha256: 'a'.repeat(64),
   activation: 'deferred',
 };
+// 【補足】偽タイマーと、vi.stubGlobal で差し替えたグローバル（XMLHttpRequest）を毎回元に戻す。
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
 describe('native Skill archive client', () => {
+  // 【補足】Blob（バイナリデータ）を JSON に包まず本文としてそのまま送ること（content-type は
+  // application/octet-stream）。送り先は、通常クライアントなら `/workspace`、workspaceByCwd() で
+  // 限定したクライアントならそのワークスペースのルート。名前と attemptId はクエリ文字列で渡す。
   it.each([false, true])(
     'sends a Blob directly to the selected owner (workspace=%s)',
     async (workspace) => {
@@ -57,6 +69,9 @@ describe('native Skill archive client', () => {
     },
   );
 
+  // 【補足】attemptId を指定しなかった場合は送信前に UUID を生成して URL に載せる。
+  // 接続断（TypeError）で失敗したら、元の原因（cause）と attemptId を持つ DaemonSkillInstallError を
+  // 投げ、再送はしない（fetch は 1 回だけ）。利用者はこの attemptId で結果を照会できる。
   it('generates an attempt before a response exists, preserves its cause, and never retransmits', async () => {
     const cause = new TypeError('connection lost');
     const fetch = vi.fn(async (_input: RequestInfo | URL) => {
@@ -77,6 +92,8 @@ describe('native Skill archive client', () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
+  // 【補足】デーモン側にある zip ファイルを指定する形式は JSON の config エンドポイントへ送る。
+  // HTTP 400（ダイジェスト不一致）の場合、エラーに attemptId・状態コード・本文が保持されること。
   it('sends zip-file only through config and retains HTTP failure details', async () => {
     const body = {
       code: 'skill_archive_digest_mismatch',
@@ -104,6 +121,9 @@ describe('native Skill archive client', () => {
     });
   });
 
+  // 【補足】大きなアーカイブのアップロードには時間がかかるため、クライアント全体の既定
+  // タイムアウト（ここでは 5ms）より長い専用の既定値 130 秒が使われること。
+  // 偽タイマーで 129.999 秒では未完了、130 秒ちょうどで TimeoutError になることを確認する。
   it('uses a 130 second default even when the client default is shorter', async () => {
     vi.useFakeTimers();
     const fetch = vi.fn(
@@ -141,6 +161,9 @@ describe('native Skill archive client', () => {
     });
   });
 
+  // 【補足】timeoutMs: 0（タイムアウト無効）でも、呼び出し元の AbortSignal による中断は効くこと。
+  // さらに、中断後の結果照会（getWorkspaceSkillInstallAttempt）は中断済みのシグナルを使い回さず、
+  // 独立した新しいシグナルで送られ、成功すること（1 回目と 2 回目の signal が別物）。
   it('allows timeout 0 while preserving caller cancellation and an independent receipt query', async () => {
     vi.useFakeTimers();
     const signals: Array<AbortSignal | null | undefined> = [];
@@ -193,6 +216,10 @@ describe('native Skill archive client', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】照会が 404 でも理由で扱いを分ける:
+  //   - skill_install_attempt_unknown（その試行は存在しない）→ undefined を返す
+  //   - workspace_mismatch（別ワークスペースの試行で参照できない）→ エラーとして reject
+  // 「無い」と「見えない」を混同すると、利用者が誤って再インストールしてしまう恐れがある。
   it('distinguishes an unknown receipt from inaccessible ownership', async () => {
     const fetch = vi
       .fn()
@@ -214,6 +241,10 @@ describe('native Skill archive client', () => {
     ).rejects.toMatchObject({ status: 404 });
   });
 
+  // 【補足】ブラウザなどで XMLHttpRequest が使える環境では、アップロード進捗（onProgress）を
+  // 得るため fetch ではなく XHR を使う。偽の XHR クラスを vi.stubGlobal で差し込み、
+  // タイムアウト設定（既定 130 秒 / 0 なら無効）、進捗の通知、完了時の結果検証を確認する。
+  // fetch は進捗イベントを提供しないため、この経路が必要になる。
   it.each([undefined, 0])(
     'uses XHR progress with native result validation and timeout %s',
     async (timeoutMs) => {

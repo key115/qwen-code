@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 入力欄で `?` を押したときなどに Composer.tsx が表示する「キーボードショートカット一覧」。
+// キー表記はキーバインド定義（key/keyBindings.ts の Command）から formatCommand で生成するため、
+// ユーザーがキー割り当てを変えても表示が追従する。端末幅が狭いときは 1 列、広いときは 3 列で並べる。
 import type { I18nService } from '@qwen-code/core';
 
 import type React from 'react';
@@ -22,6 +25,9 @@ type ShortcutItem = {
   description: string;
 };
 
+// 【補足】表示するショートカットの一覧を作る。引数 t は翻訳関数（I18nService['get'] は
+// 「I18nService 型の get メソッドの型」を取り出すインデックスアクセス型。Java にはない TypeScript 固有の書き方）。
+// 配列の並び順（インデックス 0〜9）は下の itemsForDisplay の並べ替えで参照されるため、順番を変えると表示が崩れる。
 const buildShortcutItems = (t: I18nService['get']): ShortcutItem[] => [
   { key: '!', description: t('shortcuts.shellMode') },
   { key: '@', description: t('shortcuts.selectPath') },
@@ -69,6 +75,9 @@ export const ShortcutsHelp: React.FC = () => {
   const i18n = useI18nService();
   const isNarrow = isNarrowWidth(terminalWidth);
   const items = buildShortcutItems(i18n.get);
+  // 【補足】flexWrap で幅 33% の箱を左から右へ詰めるため、配列の順番がそのまま「行ごと」の並びになる。
+  // 例: [items[0], items[5], items[6]] が 1 行目、[items[1], items[4], items[7]] が 2 行目…となり、
+  // 結果として 1 列目には items[0], items[1], items[2], items[3], items[9] が縦に並ぶ。
   const itemsForDisplay = isNarrow
     ? items
     : [

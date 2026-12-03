@@ -12,6 +12,18 @@ use crate::ax::bindings::{
 
 use super::ToolState;
 
+// 【補足】このファイルの役割: macOS 向け CUA（Computer Use Agent）ドライバーの `right_click` ツール。
+// AI エージェントが「この要素/この座標を右クリックして」と依頼したときの実処理を担う。
+// 経路は 3 つある:
+//   1. app_context=true → click.rs の invoke_app_click() に button="right" で委譲する。
+//   2. 要素指定（element_index / element_token）→ AXShowMenu（アクセシビリティ API の
+//      「コンテキストメニュー表示」アクション）を試し、未対応なら要素中心をピクセル右クリック。
+//   3. 座標指定（x, y）→ CGEvent（macOS の低レベル入力イベント）で右ボタンの押下/解放を合成。
+// tools/mod.rs のツール登録処理で pid_window_guarded() に包まれて registry に登録される。
+// 関連: click.rs（左クリック、libreoffice_pixel_refusal 等を共有）、px_frame.rs（座標変換）。
+
+// 【補足】ツール本体。state はデーモン全体で共有する状態（縮小画像の比率レジストリ等）で、
+// Arc（参照カウント付き共有ポインタ。Java の共有参照に近いが、スレッド間共有を型で保証する）で保持する。
 pub struct RightClickTool {
     state: Arc<ToolState>,
 }
@@ -22,6 +34,10 @@ impl RightClickTool {
     }
 }
 
+// 【補足】ツール定義（名前・説明・入力 JSON Schema）を一度だけ生成してキャッシュする。
+// OnceLock は Java の遅延初期化シングルトン（double-checked locking）に相当する。
+// description と input_schema は MCP の tools/list で LLM にそのまま見せる文字列なので、
+// LLM がどの引数を組み合わせるべきかを判断する材料になる。
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn def() -> &'static ToolDef {
@@ -85,6 +101,8 @@ impl Tool for RightClickTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
+        // 【補足】app_context=true の場合はアプリ単位のネイティブクリック経路に丸ごと委譲する。
+        // 右クリックであることを button="right"、count=1 で伝えるだけで、以降の処理は click.rs 側。
         if args.bool_or("app_context", false) {
             let mut args = args;
             args["button"] = serde_json::json!("right");
@@ -122,6 +140,9 @@ impl Tool for RightClickTool {
             Ok(r) => r,
             Err(e) => return e,
         };
+        // 【補足】resolve_element_args() は element_token（スナップショット ID や window_id を
+        // 内包するトークン）と element_index + window_id のどちらで指定されたかを統一形式に変換する。
+        // ResolvedElement::None は「要素指定なし」（＝座標指定経路）を意味する。
         let element_cache = crate::ax::cache::BoundElementCache::from_resolved(&resolved);
         let (element_index, window_id) = match resolved {
             cua_driver_core::element_token::ResolvedElement::None => (None, window_id_arg),
@@ -138,6 +159,8 @@ impl Tool for RightClickTool {
         let partial_xy = x.is_some() != y.is_some();
         let modifiers: Vec<String> = args.str_array("modifier");
 
+        // 【補足】引数の組み合わせ検証。LLM が誤った組み合わせを渡した場合に、
+        // 何が足りないか/多すぎるかを具体的なエラー文で返し、次の呼び出しで修正させる。
         if partial_xy {
             return ToolResult::error("Provide both x and y together, not just one.");
         }
@@ -170,6 +193,10 @@ impl Tool for RightClickTool {
             };
             let element_ptr = element_guard.as_ptr();
 
+            // 【補足】gate_background_window_action()（tools/mod.rs）は PID 単位の排他ロックを取り、
+            // 対象ウィンドウへのバックグラウンド操作が許可されるかを判定する。拒否時は理由付きの
+            // ToolResult が Err で返るのでそのまま返却する。戻り値の lease を保持している間は
+            // 同じ PID への他の変更操作が待たされる（Java の Lock を try-with-resources で持つイメージ）。
             let mutation_lease = match super::gate_background_window_action(
                 pid,
                 wid,
@@ -182,6 +209,9 @@ impl Tool for RightClickTool {
                 Err(refusal_result) => return refusal_result,
             };
 
+            // 【補足】AX API 呼び出しは同期（ブロッキング）なので、非同期ランタイム tokio の
+            // ワーカースレッドを塞がないよう spawn_blocking で専用スレッドに逃がす。
+            // 戻り値 Some = AXShowMenu で処理完了、None = 未対応なのでピクセル経路へフォールバック。
             let ax_result =
                 tokio::task::spawn_blocking(move || try_ax_show_menu(element_ptr, idx)).await;
             match ax_result {
@@ -195,6 +225,8 @@ impl Tool for RightClickTool {
             ) {
                 return refusal;
             }
+            // 【補足】ピクセル操作はポインタイベントなので、AX 操作より厳しい条件
+            // （BackgroundAction::WindowPointer）で再判定する。ロックは保持したまま。
             if let Err(refusal_result) = mutation_lease
                 .gate_again(
                     wid,
@@ -256,6 +288,9 @@ impl Tool for RightClickTool {
             (cx, cy, cx, cy)
         };
 
+        // 【補足】バックグラウンド配送のときだけ排他ロックと可否判定を行う。変数名の先頭 `_` は
+        // 「使わないが、スコープ終了まで保持してロックを維持する」ことを示す Rust の慣習。
+        // foreground 指定時は実際にウィンドウを前面化するため、このゲートを通さない。
         let _mutation_lease = if !delivery_mode.is_foreground() {
             if let Some(wid) = window_id {
                 match super::gate_background_window_action(
@@ -342,6 +377,9 @@ impl Tool for RightClickTool {
         } else {
             ""
         };
+        // 【補足】result は二重の Result: 外側は spawn_blocking のタスク自体の成否（パニック等）、
+        // 内側は右クリック処理の成否。CGEvent は送りっぱなしで効果を確認できないため、
+        // structured の verified=false / effect="unverifiable" で「未検証」であることを LLM に伝える。
         match result {
             Ok(Ok(())) => ToolResult::text(format!("Right-clicked{mod_suffix} at ({screen_x:.1}, {screen_y:.1}){mode_label}."))
                 .with_structured(serde_json::json!({
@@ -356,6 +394,9 @@ impl Tool for RightClickTool {
 // ── Blocking AX path ─────────────────────────────────────────────────────────
 // ブロッキング AX 処理。
 
+// 【補足】要素ポインタは usize（整数）としてスレッド間で受け渡し、ここで AXUIElementRef に戻す。
+// 生ポインタは Send ではないため、spawn_blocking に渡すための回避策。参照の生存は呼び出し側の
+// element_guard が保証する。unsafe ブロックは macOS の C API（FFI）呼び出しのため。
 fn try_ax_show_menu(element_ptr: usize, idx: usize) -> Option<ToolResult> {
     let element = element_ptr as AXUIElementRef;
 
@@ -393,6 +434,9 @@ fn try_ax_show_menu(element_ptr: usize, idx: usize) -> Option<ToolResult> {
     None
 }
 
+// 【補足】AXShowMenu 非対応要素のフォールバック。要素の画面上の中心座標を求め、
+// ウィンドウ原点を引いてウィンドウ内座標（wx, wy）も計算し、バックグラウンドのウィンドウにも
+// 届くウィンドウ内座標付きの CGEvent 右クリックを送る。
 fn pixel_right_click_element(
     element_ptr: usize,
     idx: usize,

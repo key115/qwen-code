@@ -26,11 +26,22 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+// 【補足】このファイルの役割: drain 停止（stopDrained）や ensureResource が、JVM 共有のスレッドプール
+// ForkJoinPool.commonPool() に依存せず完了することを確認する回帰テスト。
+// CompletableFuture.supplyAsync などを executor 指定なしで使うと commonPool で実行される。commonPool は
+// アプリ全体で共有されるため、他の処理が全スレッドを塞ぐと停止処理が進まなくなる（デッドロック的な停滞）。
+// LocalProcessRuntimeProvisioner は専用プール（executor / stops）を使うので、commonPool が満杯でも動くはず。
 @DisabledOnOs(OS.WINDOWS)
 class LocalProcessStopExecutorTest {
     @TempDir
     Path directory;
 
+    // 【補足】手順:
+    // 1. commonPool の並列度ぶんだけブロックするタスクを投入し、全スレッドを塞ぐ
+    //    （並列度 1 以下だと CompletableFuture は commonPool を使わないので、assumeTrue でテストをスキップする）
+    // 2. その状態で ensureResource と stopDrained が 2 秒以内に完了し、登録が RETIRED になることを確認
+    // 3. finally でブロックを解放し、すべてのタスクの終了を待って後片付けする
+    // 起動コマンド "unused" は実行されない（lease の無い INTENT 状態の binding を停止するだけなので）。
     @Test
     void drainedStopCompletesWhenTheCommonPoolIsBusy() throws Exception {
         var pool = ForkJoinPool.commonPool();

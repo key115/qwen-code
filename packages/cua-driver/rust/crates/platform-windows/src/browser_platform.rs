@@ -3,6 +3,19 @@
 //! ブラウザー専用ツールが Windows 上でプロセスの
 //! 同一性とエンドポイントの対応を確認するための情報。
 
+// 【補足】このファイルの役割:
+// cua-driver-core の BrowserPlatform トレイト（OS ごとの差を吸収するインターフェース）を Windows 向けに
+// 実装する。core 側（cua-driver-core/src/browser/engine.rs, tools.rs）がブラウザー操作ツールの中で呼ぶ。
+// 主な責務:
+//   1. 指定 PID がどのブラウザー（Chrome/Edge/Firefox 等）かを判定する（classify_browser）
+//   2. そのブラウザーが開いている CDP（Chrome DevTools Protocol）の WebSocket エンドポイントを探し、
+//      「本当にそのプロセスが所有しているポートか」を証明する（discover_*_endpoint）
+//   3. 既存プロファイルでリモートデバッグを有効化する UI 操作（browser_setup_ui.rs / browser_consent_ui.rs）を呼ぶ
+//   4. ブラウザー操作時にエージェントカーソル（画面上のオーバーレイ）を動かす（visualize_browser_action）
+// 設計上の最重要点: localhost のポートは誰でも開けるため、悪意あるプロセスが偽の DevTools を
+// 立てても接続しないよう、netstat の所有 PID・プロセス開始時刻（PID 再利用対策）・/json/version の
+// 応答を組み合わせて「所有者の証拠」を作る。曖昧なら推測せず BrowserRefusal で拒否する。
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
@@ -33,6 +46,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowRect, GA_ROOT};
 
+// 【補足】Windows 版 BrowserPlatform 実装。cursor_registry はセッションごとのエージェントカーソル設定、
+// browser_cursors は「どのセッションがどのウィンドウ・タブを操作中か」の記録（カーソルの表示切替に使う）。
+// Arc<Mutex<..>> は「複数スレッドで共有できる、ロック付きの値」（Java の synchronized な共有オブジェクトに近い）。
+// 生成箇所: tools/impl_.rs のツール登録処理（WindowsBrowserPlatform::new(...)）。
 #[derive(Clone)]
 pub struct WindowsBrowserPlatform {
     cursor_registry: Arc<cursor_overlay::CursorRegistry>,
@@ -51,6 +68,11 @@ struct BrowserCursorTracker {
 }
 
 impl BrowserCursorTracker {
+    // 【補足】セッションの最新の操作先（ウィンドウ・CDP ターゲット＝タブ）を記録し、
+    // 「各セッションのカーソルを表示するか」の一覧 (セッション名, 表示可否) を返す。
+    // - 操作したタブが非アクティブ（背面タブ）なら、そのセッションのカーソルだけ非表示
+    // - アクティブなら、同じウィンドウを使う全セッションのうち、今操作したセッション＆タブのものだけ表示
+    // 同じウィンドウに複数のカーソルが重なって表示されるのを防ぐため。
     fn update(
         &mut self,
         session: &str,
@@ -102,6 +124,8 @@ fn refusal(code: BrowserRefusalCode, message: impl Into<String>) -> BrowserRefus
     BrowserRefusal::new(code, message)
 }
 
+// 【補足】プロセス名を英数字以外で区切ったトークンに既知の Chromium 系製品名が含まれるか。
+// 部分一致ではなくトークン一致なので、例えば "chromeless" のような名前は誤判定しない。
 fn is_chromium(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let products = [
@@ -118,6 +142,7 @@ fn is_firefox(name: &str) -> bool {
         .any(|token| token == "firefox")
 }
 
+// 【補足】パスから実行ファイル名を取り出し、拡張子 .exe を除いた名前で製品を特定する。
 fn browser_product(name: &str) -> BrowserProduct {
     let executable = name
         .rsplit(['/', '\\'])
@@ -138,6 +163,9 @@ fn browser_product(name: &str) -> BrowserProduct {
     }
 }
 
+// 【補足】ルートプロセスが「既知のブラウザーでも Chromium 系でもない」ネイティブアプリ
+// （Tauri/WPF などの WebView2 埋め込みホスト）なら true。この場合に限り、子孫プロセス
+// （msedgewebview2.exe）が所有する DevTools ポートを使ってよい。
 fn allows_embedded_descendant_endpoint(executable_path: &str) -> bool {
     let executable = executable_path
         .rsplit(['/', '\\'])
@@ -154,16 +182,23 @@ fn is_embedded_webview_runtime(executable_path: &str) -> bool {
         .eq_ignore_ascii_case("msedgewebview2.exe")
 }
 
+// 【補足】子プロセスは親より後に起動しているはず、という性質で PID 再利用を見抜く。
+// 親より前に起動したプロセスが「親 PID」として同じ番号を記録していても、それは以前の別プロセスの子。
 fn listener_process_belongs_to_root_lifetime(root_started: u64, listener_started: u64) -> bool {
     listener_started >= root_started
 }
 
+// 【補足】ルートから辿れる子孫プロセスの PID 一覧と、各 PID の開始時刻（FILETIME を u64 化した値）。
+// 開始時刻は後で「同じ PID が同じプロセスのままか」を再確認するために保持する。
 #[derive(Debug)]
 struct LifetimeScopedProcessTree {
     pids: Vec<u32>,
     started_at: HashMap<u32, u64>,
 }
 
+// 【補足】プロセス一覧から root_pid の子孫を幅優先（実際はスタックによる深さ優先）で集める。
+// started_at はテストで差し替えられるよう関数引数（FnMut クロージャ）にしている。
+// ルートの開始時刻が取れない（既に終了）なら None。開始時刻が取れない子は、その子孫ごと除外する。
 fn lifetime_scoped_descendants_from_processes(
     root_pid: u32,
     processes: &[crate::win32::ProcessInfo],
@@ -202,6 +237,9 @@ fn lifetime_scoped_descendants_from_processes(
     })
 }
 
+// 【補足】netstat で見つけた (ポート, 所有 PID) のうち、所有 PID の現在の開始時刻が、
+// 事前に記録した開始時刻と一致するものだけを残す。途中で PID が再利用された／消えたものは除外。
+// `.zip()` は Option 同士を組にし、どちらかが None なら None になる。
 fn retain_identity_matched_listeners(
     observed: Vec<(u16, u32)>,
     expected_starts: &HashMap<u32, u64>,
@@ -218,6 +256,8 @@ fn retain_identity_matched_listeners(
         .collect()
 }
 
+// 【補足】URL が prefix（例: ws://127.0.0.1:）で始まる場合に、ポート番号とその後ろのパス部分を返す。
+// `<'a>` はライフタイム注釈で、戻り値の &str が引数 url の一部を借用していることを示す。
 fn websocket_port_and_suffix<'a>(url: &'a str, prefix: &str) -> Option<(u16, &'a str)> {
     let remainder = url.strip_prefix(prefix)?;
     let path_start = remainder.find('/')?;
@@ -225,21 +265,31 @@ fn websocket_port_and_suffix<'a>(url: &'a str, prefix: &str) -> Option<(u16, &'a
     Some((port, &remainder[path_start..]))
 }
 
+// 【補足】URL のホストがリテラルのループバック IP（127.0.0.1 か ::1）の場合のみポートを返す。
+// "localhost" は名前解決で別アドレスになり得るため、承認済み URL の検証では受け付けない。
 fn literal_loopback_websocket_port(url: &str) -> Option<u16> {
     ["ws://127.0.0.1:", "ws://[::1]:"]
         .iter()
         .find_map(|prefix| websocket_port_and_suffix(url, prefix).map(|(port, _)| port))
 }
 
+// 【補足】ブラウザーが /json/version で返した webSocketDebuggerUrl を正規化する。
+// ホストが 127.0.0.1 / ::1 / localhost のいずれかで、かつポートが実際に問い合わせたポートと一致する
+// 場合だけ、ホストを 127.0.0.1 に統一した URL を返す。別ポートや外部ホストを指す応答は捨てる
+// （応答の中身を信用して別の場所へ接続させられる攻撃を防ぐ）。
 fn canonical_discovered_websocket_url(url: &str, expected_port: u16) -> Option<String> {
-    ["ws://127.0.0.1:", "ws://[::1]:", "ws://localhost:"]
+    ["ws://127.0.0.1:", "ws://[::1]:", "ws://localhost:"] // 【補足】許可するホスト
         .iter()
         .find_map(|prefix| websocket_port_and_suffix(url, prefix))
         .and_then(|(port, suffix)| {
+            // 【補足】ポートが一致したときだけ、ホストを 127.0.0.1 に統一した URL を作る（不一致なら None）。
             (port == expected_port).then(|| format!("ws://127.0.0.1:{expected_port}{suffix}"))
         })
 }
 
+// 【補足】PID から (プロセス開始時刻, 実行ファイルのフルパス) を取得する。
+// 開始時刻は PID と組み合わせて「プロセスの指紋」として使う（PID だけだと終了後に再利用されるため）。
+// パスは取れない場合もあるので Option。プロセスが既に無ければ BrowserBindingStale で拒否。
 fn process_identity(pid: u32) -> Result<(u64, Option<String>), BrowserRefusal> {
     let handle =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|_| {
@@ -278,6 +328,9 @@ fn process_identity(pid: u32) -> Result<(u64, Option<String>), BrowserRefusal> {
     Ok((started, path))
 }
 
+// 【補足】CDP の Browser.getWindowBounds と比較できる座標系に変換したウィンドウ矩形を返す。
+// GetWindowRect は物理ピクセルなので、DPI/96 で割って CSS ピクセル相当（論理座標）にする。
+// core 側でネイティブウィンドウと CDP のウィンドウを突き合わせ、同じウィンドウかを確認するのに使う。
 fn cdp_comparable_window_bounds(window_id: u64) -> Result<Rect, BrowserRefusal> {
     let hwnd = HWND(window_id as *mut _);
     let mut outer = RECT::default();
@@ -297,6 +350,8 @@ fn cdp_comparable_window_bounds(window_id: u64) -> Result<Rect, BrowserRefusal> 
     ))
 }
 
+// 【補足】エージェントカーソルのオーバーレイを重ねる対象（トップレベルの祖先ウィンドウ）と、
+// CDP の論理座標を物理ピクセルに変換する倍率（DPI/96）を返す。
 fn overlay_window_and_scale(window_id: u64) -> Option<(u64, f64)> {
     let hwnd = HWND(window_id as *mut _);
     if hwnd.0.is_null() {
@@ -313,6 +368,10 @@ fn overlay_window_and_scale(window_id: u64) -> Option<(u64, f64)> {
     Some((overlay_window, scale))
 }
 
+// 【補足】`netstat -ano -p tcp` の出力を解析し、(ポート, 所有 PID) を返す。
+// 対象は「TCP」「LISTENING」「ローカルアドレスがループバック」「所有 PID が allowed_pids に含まれる」行のみ。
+// 行の例: `  TCP    127.0.0.1:9222    0.0.0.0:0    LISTENING    1234`
+//         fields[0]=TCP, [1]=ローカルアドレス, [2]=外部アドレス, [3]=状態, [4]=PID
 fn parse_netstat_loopback_listeners(text: &str, allowed_pids: &[u32]) -> Vec<(u16, u32)> {
     let mut listeners = text
         .lines()
@@ -352,6 +411,8 @@ fn parse_netstat_loopback_ports(text: &str, allowed_pids: &[u32]) -> Vec<u16> {
     ports
 }
 
+// 【補足】netstat.exe を PATH 検索ではなくシステムディレクトリ（通常 C:\Windows\System32）から
+// 絶対パスで起動する。PATH に置かれた偽の netstat.exe に所有者情報を偽装されないため。
 fn system_netstat_path() -> Result<PathBuf, BrowserRefusal> {
     let mut buffer = [0u16; 32768];
     let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
@@ -364,6 +425,7 @@ fn system_netstat_path() -> Result<PathBuf, BrowserRefusal> {
     Ok(PathBuf::from(String::from_utf16_lossy(&buffer[..length])).join("netstat.exe"))
 }
 
+// 【補足】netstat を非同期の子プロセスとして実行し（tokio::process）、出力を解析する。
 async fn netstat_loopback_listeners(
     allowed_pids: &[u32],
 ) -> Result<Vec<(u16, u32)>, BrowserRefusal> {
@@ -386,6 +448,10 @@ async fn netstat_loopback_listeners(
     ))
 }
 
+// 【補足】開始時刻による親子関係の検証をしない「緩い」版。子孫 PID のリスナーのうち、
+// 現在も存在するプロセスのものを返す。ルートが既に終了した場合（Windows ARM の Edge のランチャー
+// 引き継ぎ）にだけ loopback_listeners_for_spawned_tree() から使われる。
+// spawn_blocking は Win32 の同期 API を tokio のワーカースレッドを塞がずに実行するための仕組み。
 async fn raw_loopback_listeners_for_process_tree(
     root_pid: u32,
 ) -> Result<Vec<(u16, u32)>, BrowserRefusal> {
@@ -414,6 +480,10 @@ async fn raw_loopback_listeners_for_process_tree(
     })
 }
 
+// 【補足】厳密版。手順:
+// 1. 開始時刻で親子関係を検証しながら子孫ツリーを作る
+// 2. そのツリー内 PID が所有するループバックのリスナーを netstat で取得
+// 3. 各リスナーの所有 PID の開始時刻を再取得し、手順 1 の記録と一致するものだけ残す
 async fn loopback_listeners_for_process_tree(
     root_pid: u32,
 ) -> Result<Vec<(u16, u32)>, BrowserRefusal> {
@@ -453,6 +523,8 @@ async fn loopback_listeners_for_process_tree(
     })
 }
 
+// 【補足】子孫を含めず、その PID 自身が所有するリスナーだけを返す厳密版
+// （netstat の前後で開始時刻が変わっていないことも確認する）。
 async fn loopback_listeners_for_exact_pid(pid: u32) -> Result<Vec<(u16, u32)>, BrowserRefusal> {
     let expected_started =
         tokio::task::spawn_blocking(move || process_identity(pid).map(|identity| identity.0))
@@ -495,6 +567,8 @@ async fn loopback_ports_for_exact_pid(pid: u32) -> Result<Vec<u16>, BrowserRefus
     Ok(ports)
 }
 
+// 【補足】開始時刻の再確認をしない版。セットアップ前の「既存ポート一覧」（差分の基準）に使い、
+// 取りこぼしのない広めの集合にするため、あえてフィルターしない。
 async fn unfiltered_loopback_ports_for_exact_pid(pid: u32) -> Result<Vec<u16>, BrowserRefusal> {
     let mut ports = netstat_loopback_listeners(&[pid])
         .await?
@@ -506,6 +580,12 @@ async fn unfiltered_loopback_ports_for_exact_pid(pid: u32) -> Result<Vec<u16>, B
     Ok(ports)
 }
 
+// 【補足】指定ポートに生の TCP で HTTP リクエスト `GET /json/version` を送り、Chromium の
+// DevTools が返す JSON の webSocketDebuggerUrl を取り出す（HTTP クライアントライブラリを使わない最小実装）。
+// - 全体を 2 秒でタイムアウト、応答が 256KB を超えたら打ち切る（悪意ある/無関係なサーバー対策）
+// - Content-Length 分の本文が揃ったら読み取りを終える
+// - URL は canonical_discovered_websocket_url() で検証・正規化する
+// 失敗はすべて None（＝このポートは DevTools ではない）として扱う。
 async fn browser_websocket_url(port: u16) -> Option<String> {
     tokio::time::timeout(Duration::from_secs(2), async move {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -550,9 +630,13 @@ async fn browser_websocket_url(port: u16) -> Option<String> {
     .flatten()
 }
 
+// 【補足】エンドポイント探索の再試行回数と間隔（最大でおよそ 4 回 × 100ms）。
+// ブラウザー起動直後はまだポートを開いていないことがあるため。
 const ENDPOINT_DISCOVERY_ATTEMPTS: usize = 4;
 const ENDPOINT_DISCOVERY_RETRY_DELAY: Duration = Duration::from_millis(100);
 
+// 【補足】1 回分の探索。PID 自身のリスナーそれぞれに /json/version を問い合わせ、
+// DevTools と確認できたものを (ポート, WebSocket URL, 所有 PID) として返す。
 async fn browser_endpoints_once(pid: u32) -> Result<Vec<(u16, String, u32)>, BrowserRefusal> {
     let mut endpoints = Vec::new();
     for (port, owner_pid) in loopback_listeners_for_exact_pid(pid).await? {
@@ -578,6 +662,9 @@ async fn browser_endpoints_once(pid: u32) -> Result<Vec<(u16, String, u32)>, Bro
     Ok(endpoints)
 }
 
+// 【補足】probe を最大 attempts 回呼び、結果が空でなければ即返す汎用リトライ。
+// エラーは再試行せずすぐ返す（`?`）。空の結果だけが「まだ準備中」とみなされ再試行対象。
+// ジェネリクス F: FnMut() -> Fut, Fut: Future は「呼ぶたびに非同期処理を返す関数」を受け取る型制約。
 async fn retry_empty_endpoint_discovery<T, F, Fut>(
     attempts: usize,
     delay: Duration,
@@ -623,6 +710,8 @@ async fn root_can_use_embedded_descendant_endpoint(pid: u32) -> Result<bool, Bro
     })?
 }
 
+// 【補足】埋め込み WebView2 用の探索。子孫ツリーのリスナーのうち、所有プロセスが
+// msedgewebview2.exe のものだけを候補にし、/json/version の確認後にもう一度所有者を再確認する。
 async fn embedded_browser_endpoints_once(
     pid: u32,
 ) -> Result<Vec<(u16, String, u32)>, BrowserRefusal> {
@@ -654,6 +743,8 @@ async fn embedded_browser_endpoints_once(
     Ok(endpoints)
 }
 
+// 【補足】既に起動しているブラウザーのエンドポイント探索。まず PID 自身を厳密に探し、
+// 見つからず、かつルートが埋め込みホストである場合だけ WebView2 子孫の探索に進む。
 async fn browser_endpoints_for_pid(pid: u32) -> Result<Vec<(u16, String, u32)>, BrowserRefusal> {
     let exact = exact_browser_endpoints_for_pid(pid).await?;
     if !exact.is_empty() || !root_can_use_embedded_descendant_endpoint(pid).await? {
@@ -695,6 +786,9 @@ async fn loopback_listeners_for_spawned_tree(
     }
 }
 
+// 【補足】Driver 自身が起動した隔離ブラウザー用の探索。core が DevToolsActivePort ファイルから
+// 読んだ期待 URL（expected_ws_url）のポートだけを対象に、/json/version の応答 URL が完全一致し、
+// 再確認でも同じ所有者であるものを返す。
 async fn spawned_browser_endpoints_once(
     root_pid: u32,
     expected_ws_url: &str,
@@ -762,6 +856,8 @@ fn owned_endpoint_from_listener(
     }
 }
 
+// 【補足】探索結果が 0 件なら None、1 件なら OwnedEndpoint（所有証拠付き）、
+// 複数なら候補一覧を detail に付けて BrowserBindingAmbiguous で拒否する（どれに繋ぐか推測しない）。
 fn select_unique_owned_endpoint(
     root_pid: i64,
     discovered: Vec<(u16, String, u32)>,
@@ -805,6 +901,8 @@ async fn loopback_port_is_owned_with_retry(
     .await
 }
 
+// 【補足】期待ポートが所有ポート一覧に現れるまで最大 attempts 回確認する。
+// retry_empty_endpoint_discovery と違い、「別のポートだけがある」場合も再試行し、最後まで見つからなければ false。
 async fn retry_port_ownership<F, Fut>(
     attempts: usize,
     delay: Duration,
@@ -827,8 +925,12 @@ where
     Ok(false)
 }
 
+// 【補足】#[async_trait] は、トレイトに async fn を書けるようにするマクロ（内部で Future を Box 化する）。
 #[async_trait]
 impl BrowserPlatform for WindowsBrowserPlatform {
+    // 【補足】CDP 経由のブラウザー操作（クリック・入力など）を、画面上のエージェントカーソルで可視化する。
+    // 手順: セッション終了済みなら何もしない → 表示可否を更新 → CDP 座標に DPI 倍率を掛けて物理座標へ
+    // → オーバーレイをウィンドウの上に固定 → カーソルをアニメーション移動 → クリック系なら波紋表示。
     async fn visualize_browser_action(&self, action: BrowserVisualAction) {
         if action.session.is_empty()
             || action.cdp_target_id.is_empty()
@@ -901,6 +1003,8 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         }
     }
 
+    // 【補足】プロセス名からブラウザーの種類（エンジン・製品）を判定する。CDP 対応は Chromium 系のみ。
+    // pid は core 側で i64 だが Windows の PID は u32 なので、範囲外なら拒否する（以降のメソッドも同様）。
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal> {
         let pid_u32 = u32::try_from(pid).map_err(|_| {
             refusal(
@@ -942,6 +1046,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         })
     }
 
+    // 【補足】指定ウィンドウが本当にその PID の所有かを確認し、タイトルと CDP 比較用の矩形を返す。
     async fn native_window(
         &self,
         pid: i64,
@@ -987,6 +1092,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         })
     }
 
+    // 【補足】その PID のトップレベルウィンドウが指定の 1 枚だけかを返す（ウィンドウ特定が曖昧でないかの確認）。
     async fn is_only_exact_native_window(
         &self,
         pid: i64,
@@ -1014,6 +1120,10 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         Ok(Some(windows.len() == 1 && windows[0] == window_id))
     }
 
+    // 【補足】以下 discover_* は用途別のエンドポイント探索:
+    // - discover_owned_endpoint: 既存ブラウザー（埋め込み WebView2 も可）
+    // - discover_spawned_endpoint: Driver が起動した隔離ブラウザー（期待 URL と一致必須）
+    // - discover_existing_profile_endpoint: 利用者の既存プロファイル（PID 自身の所有のみ）
     async fn discover_owned_endpoint(
         &self,
         pid: i64,
@@ -1104,6 +1214,17 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         }))
     }
 
+    // 【補足】既存プロファイルでリモートデバッグを有効化し、新しく開いた DevTools エンドポイントを特定する。
+    // 手順:
+    // 1. 有効化前に PID が開いているポート一覧（listeners_before）を記録
+    // 2. browser_setup_ui::enable() で設定ページのチェックボックスを ON（別スレッドで実行）
+    // 3. 最大 6 秒、PID のポートを調べる:
+    //    a. /json/version に応答するポートがあればそれを候補にする
+    //    b. 応答が無い場合、有効化前に無かった新ポートがちょうど 1 つなら、それを仮の URL で候補にする
+    //       （Chromium が最終的な WebSocket ID を公開する前でも承認できるように）
+    //    c. 候補が 1 つなら成功、複数なら曖昧として拒否、0 なら待つ
+    // 4. 失敗時は handle.abort() でチェックを戻す。成功時は retain_pending() で後始末用に保持し、
+    //    接続確認後に commit_existing_profile_setup / abort_existing_profile_setup が呼ばれる。
     async fn setup_existing_profile_endpoint(
         &self,
         request: ExistingProfileSetupRequest,
@@ -1174,7 +1295,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                 if let [port] = correlated.as_slice() {
                     endpoints.push((
                         *port,
-                        format!("ws://127.0.0.1:{port}/devtools/browser"),
+                        format!("ws://127.0.0.1:{port}/devtools/browser"), // 【補足】仮の URL
                         "new exact browser-pid listener correlated with approved setup",
                     ));
                 } else if correlated.len() > 1 {
@@ -1291,6 +1412,8 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         crate::browser_consent_ui::handle(request).await
     }
 
+    // 【補足】PID・開始時刻・実行ファイルパスの「指紋」を返す。core はこれを保存し、
+    // 後で同じプロセスのままか（PID が再利用されていないか）を照合する。
     async fn process_fingerprint(&self, pid: i64) -> Result<ProcessFingerprint, BrowserRefusal> {
         let pid_u32 = u32::try_from(pid).map_err(|_| {
             refusal(
@@ -1314,6 +1437,8 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         })
     }
 
+    // 【補足】Windows では「既に所有エンドポイントがある」場合のみ成功し、自力でのセットアップは行わない
+    // （隔離プロファイルのセットアップは core 側が担当する）。
     async fn prepare_endpoint(
         &self,
         request: PrepareRequest,
@@ -1341,6 +1466,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    // 【補足】同じウィンドウ（101）で 2 セッションがそれぞれ別タブを操作する場面を再現。
+    // 背面タブ操作では自分だけ非表示、前面タブ操作では操作したセッションだけ表示になることを検証する。
     #[test]
     fn browser_cursor_tracker_shows_only_the_active_tabs_session_per_window() {
         let mut tracker = BrowserCursorTracker::default();
@@ -1368,6 +1495,8 @@ mod tests {
         );
     }
 
+    // 【補足】0.0.0.0（全インターフェース）で待ち受けるポートや、対象外 PID（7）のポートは除外され、
+    // ループバック（127.0.0.1 / [::1]）かつ対象 PID のものだけが残ることを検証。
     #[test]
     fn netstat_parser_requires_loopback_listening_and_browser_process_tree() {
         let input = "\
@@ -1381,6 +1510,7 @@ mod tests {
         );
     }
 
+    // 【補足】無関係なプロセス（PID 99）のループバックポートは候補に入らないことを検証。
     #[test]
     fn netstat_parser_rejects_unrelated_process_trees() {
         let input = "\
@@ -1389,6 +1519,7 @@ mod tests {
         assert_eq!(parse_netstat_loopback_ports(input, &[42, 43]), vec![9222]);
     }
 
+    // 【補足】ポートだけでなく、実際に待ち受けている PID（43）も結果に保持されることを検証（監査証跡用）。
     #[test]
     fn netstat_parser_preserves_the_exact_listener_owner() {
         let input = "\
@@ -1400,12 +1531,14 @@ mod tests {
         );
     }
 
+    // 【補足】子プロセス（43）がポートを持つ場合でも、owner_pid は承認されたルート（42）になり、
+    // 実際の所有者は listener_pid と detail に別途残ることを検証。
     #[test]
     fn process_tree_endpoint_uses_the_authorized_root_and_retains_listener_evidence() {
         let endpoint = owned_endpoint_from_listener(
             42,
             9222,
-            "ws://127.0.0.1:9222/devtools/browser/id".to_owned(),
+            "ws://127.0.0.1:9222/devtools/browser/id".to_owned(), // 【補足】テスト用 URL
             43,
             "verified process tree",
         );
@@ -1420,6 +1553,8 @@ mod tests {
             .is_some_and(|detail| detail.contains("exact loopback listener pid 43")));
     }
 
+    // 【補足】候補 0 件 → None（エラーではない）、1 件 → 採用、2 件 → 曖昧として拒否し、
+    // detail に両候補のポートと PID が入ることを検証。
     #[test]
     fn owned_endpoint_selection_requires_exactly_one_lifetime_matched_listener() {
         assert!(
@@ -1432,7 +1567,7 @@ mod tests {
             42,
             vec![(
                 9222,
-                "ws://127.0.0.1:9222/devtools/browser/edge".to_owned(),
+                "ws://127.0.0.1:9222/devtools/browser/edge".to_owned(), // 【補足】ただ一つの候補
                 43,
             )],
             "verified process tree",
@@ -1447,12 +1582,12 @@ mod tests {
             vec![
                 (
                     9222,
-                    "ws://127.0.0.1:9222/devtools/browser/a".to_owned(),
+                    "ws://127.0.0.1:9222/devtools/browser/a".to_owned(), // 【補足】1 つ目の候補
                     43,
                 ),
                 (
                     9333,
-                    "ws://127.0.0.1:9333/devtools/browser/b".to_owned(),
+                    "ws://127.0.0.1:9333/devtools/browser/b".to_owned(), // 【補足】2 つ目の候補
                     44,
                 ),
             ],
@@ -1473,6 +1608,7 @@ mod tests {
         assert_eq!(candidates[1]["listener_pid"], 44);
     }
 
+    // 【補足】トークン一致の判定で、"Operator"（opera を含む）や "Knowledge"（edge を含む）を誤判定しないことを検証。
     #[test]
     fn classifier_covers_embedded_and_standalone_chromium() {
         assert!(is_chromium("CuaTestHarness.Electron.exe"));
@@ -1482,6 +1618,8 @@ mod tests {
         assert!(!is_chromium("Knowledge.exe"));
     }
 
+    // 【補足】Tauri/WPF 等のネイティブ埋め込みホストだけが子孫（WebView2）の DevTools を使え、
+    // Chrome や Electron 自身は使えないこと、msedgewebview2.exe が WebView2 ランタイムと判定されることを検証。
     #[test]
     fn only_native_embedded_hosts_may_use_descendant_owned_devtools() {
         assert!(allows_embedded_descendant_endpoint(
@@ -1504,6 +1642,7 @@ mod tests {
         ));
     }
 
+    // 【補足】ルートと同時刻以降に起動したプロセスのみ子孫と認め、ルートより前のものは拒否することを検証。
     #[test]
     fn endpoint_listener_cannot_predate_the_authorized_browser_root() {
         assert!(listener_process_belongs_to_root_lifetime(100, 100));
@@ -1511,6 +1650,8 @@ mod tests {
         assert!(!listener_process_belongs_to_root_lifetime(100, 99));
     }
 
+    // 【補足】PID 43 が再利用された状況で、古いプロセス 44（親として 43 を記録）が子孫に紛れ込まないことを検証。
+    // ルートとの比較だけでは 44（200 > 100）は通ってしまうため、親子の辺ごとの検証が必要。
     #[test]
     fn lifetime_scoped_tree_validates_every_parent_child_edge() {
         let processes = vec![
@@ -1556,6 +1697,7 @@ mod tests {
         assert!(!tree.pids.contains(&44));
     }
 
+    // 【補足】開始時刻が取れない PID 43 は除外され、その子 44 も辿られない（安全側に倒す）ことを検証。
     #[test]
     fn lifetime_scoped_tree_drops_unidentifiable_processes_and_their_children() {
         let processes = vec![
@@ -1584,6 +1726,7 @@ mod tests {
         assert_eq!(tree.pids, vec![42]);
     }
 
+    // 【補足】netstat 取得後の再確認で、開始時刻が変わった PID（再利用）と消えた PID のリスナーが除外されることを検証。
     #[test]
     fn listener_identity_reproof_drops_recycled_and_vanished_pids() {
         let observed = vec![(9222, 42), (9333, 43), (9444, 44)];
@@ -1605,6 +1748,7 @@ mod tests {
         );
     }
 
+    // 【補足】"FirefoxHelper" や "waterfox" のような部分一致は Firefox と判定しないことを検証。
     #[test]
     fn firefox_classifier_uses_product_tokens() {
         assert!(is_firefox("firefox.exe"));
@@ -1613,60 +1757,65 @@ mod tests {
         assert!(!is_firefox("waterfox.exe"));
     }
 
+    // 【補足】/json/version が返す URL の検証。localhost / [::1] は 127.0.0.1 に正規化され、
+    // 別ポート・wss・偽ホスト（127.0.0.1.evil.test）・ユーザー情報付き URL は拒否されることを検証。
     #[test]
     fn discovered_websocket_url_is_canonical_and_keeps_the_attested_port() {
         assert_eq!(
-            canonical_discovered_websocket_url("ws://localhost:9222/devtools/browser/id", 9222),
-            Some("ws://127.0.0.1:9222/devtools/browser/id".to_owned())
+            canonical_discovered_websocket_url("ws://localhost:9222/devtools/browser/id", 9222), // 【補足】localhost の場合
+            Some("ws://127.0.0.1:9222/devtools/browser/id".to_owned()) // 【補足】127.0.0.1 に正規化される
         );
         assert_eq!(
-            canonical_discovered_websocket_url("ws://[::1]:9222/devtools/browser/id", 9222),
-            Some("ws://127.0.0.1:9222/devtools/browser/id".to_owned())
+            canonical_discovered_websocket_url("ws://[::1]:9222/devtools/browser/id", 9222), // 【補足】IPv6 ループバックの場合
+            Some("ws://127.0.0.1:9222/devtools/browser/id".to_owned()) // 【補足】127.0.0.1 に正規化される
         );
         assert_eq!(
             canonical_discovered_websocket_url(
-                "ws://127.0.0.1:9333/devtools/browser/foreign",
+                "ws://127.0.0.1:9333/devtools/browser/foreign", // 【補足】問い合わせと別のポート
                 9222
             ),
             None
         );
         assert_eq!(
-            canonical_discovered_websocket_url("wss://127.0.0.1:9222/devtools/browser/id", 9222),
+            canonical_discovered_websocket_url("wss://127.0.0.1:9222/devtools/browser/id", 9222), // 【補足】wss は対象外
             None
         );
         assert_eq!(
             canonical_discovered_websocket_url(
-                "ws://127.0.0.1.evil.test:9222/devtools/browser/id",
+                "ws://127.0.0.1.evil.test:9222/devtools/browser/id", // 【補足】ループバックに見せかけた外部ホスト
                 9222
             ),
             None
         );
         assert_eq!(
             canonical_discovered_websocket_url(
-                "ws://user@127.0.0.1:9222/devtools/browser/id",
+                "ws://user@127.0.0.1:9222/devtools/browser/id", // 【補足】ユーザー情報付きは拒否
                 9222
             ),
             None
         );
     }
 
+    // 【補足】承認済み URL の再確認では、リテラル IP のみ許可し localhost やパスの無い URL を拒否することを検証。
     #[test]
     fn endpoint_reproof_requires_a_literal_loopback_url() {
         assert_eq!(
-            literal_loopback_websocket_port("ws://127.0.0.1:9222/devtools/browser/id"),
+            literal_loopback_websocket_port("ws://127.0.0.1:9222/devtools/browser/id"), // 【補足】IPv4 リテラルは許可
             Some(9222)
         );
         assert_eq!(
-            literal_loopback_websocket_port("ws://[::1]:9222/devtools/browser/id"),
+            literal_loopback_websocket_port("ws://[::1]:9222/devtools/browser/id"), // 【補足】IPv6 リテラルは許可
             Some(9222)
         );
         assert_eq!(
-            literal_loopback_websocket_port("ws://localhost:9222/devtools/browser/id"),
+            literal_loopback_websocket_port("ws://localhost:9222/devtools/browser/id"), // 【補足】ホスト名は拒否
             None
         );
         assert_eq!(literal_loopback_websocket_port("ws://127.0.0.1:9222"), None);
     }
 
+    // 【補足】最初の 2 回は空、3 回目で結果が出るプローブを渡し、3 回で止まって結果を返すことを検証。
+    // AtomicUsize は非同期クロージャ内からも安全に増やせる呼び出し回数カウンター。
     #[tokio::test]
     async fn endpoint_discovery_retries_only_empty_socket_snapshots() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1679,7 +1828,7 @@ mod tests {
                 } else {
                     Ok(vec![(
                         9222,
-                        "ws://127.0.0.1:9222/devtools/browser/proven".to_owned(),
+                        "ws://127.0.0.1:9222/devtools/browser/proven".to_owned(), // 【補足】3 回目に見つかる URL
                         43,
                     )])
                 }
@@ -1693,12 +1842,13 @@ mod tests {
             endpoints,
             vec![(
                 9222,
-                "ws://127.0.0.1:9222/devtools/browser/proven".to_owned(),
+                "ws://127.0.0.1:9222/devtools/browser/proven".to_owned(), // 【補足】3 回目に見つかる URL
                 43,
             )]
         );
     }
 
+    // 【補足】一時的にポート一覧が空でも、再試行で期待ポートが見つかれば true になることを検証。
     #[tokio::test]
     async fn endpoint_ownership_retries_transient_socket_snapshots() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1720,6 +1870,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
+    // 【補足】別ポートしか無ければ全回数を試して false、エラーなら 1 回目で即座にエラーを返すことを検証。
     #[tokio::test]
     async fn endpoint_ownership_exhausts_wrong_ports_and_fails_fast_on_errors() {
         let wrong_calls = Arc::new(AtomicUsize::new(0));

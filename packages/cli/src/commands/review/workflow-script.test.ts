@@ -13,6 +13,18 @@ import {
   type WorkflowAgentSpec,
 } from './workflow-script.js';
 
+// 【補足】このファイルの役割: packages/cli/src/commands/review/workflow-script.ts の
+// buildReviewWorkflowScript()（レビュー担当サブエージェントを並列起動するワークフロースクリプトを生成する関数）
+// の単体テスト。生成スクリプトは packages/cli/src/commands/review/emit-workflow.ts から一時ファイルに保存され、
+// Workflow ツールの vm サンドボックスで実行される。
+// テストの方針は「生成された文字列を実際に動かす」こと。Node.js の vm モジュール（別のグローバル環境で
+// JavaScript を実行する仕組み。Java でいえば別クラスローダーでスクリプトを評価するイメージ）を使い、
+// agent / parallel / phase / log を偽物に差し替えて、どのプロンプトがどのオプションで起動されたかを記録する。
+// 検証の柱は次のとおり:
+// 1. サンドボックスの制約（meta が純粋リテラル、Date/Math.random 不使用）を満たすこと
+// 2. 全担当者を並列に、正しいサブエージェント型・作業ディレクトリで起動すること
+// 3. 一部でも担当者が結果を返さなければ、失敗として明示的に例外にすること（不完全なレビューを完了扱いしない）
+
 // The generated script is executed here, not merely parsed — which is the
 // reason the logic is a fixed constant and only the roster is spliced in.
 // Every case below runs the REAL output of `buildReviewWorkflowScript`, so a
@@ -61,6 +73,10 @@ const KNOWN_AGENT_OPTS = [
   'tools',
 ];
 
+// 【補足】生成スクリプトを実行環境に近い形で動かすテスト用ハーネス。
+// 戻り値: result（スクリプトの return 値）/ dispatched（agent() に渡されたプロンプトとオプションの記録）/
+// logs（log() の出力）/ phases（phase() で宣言された工程名）。
+// dispatch 引数でサブエージェントの応答（成功・失敗・遅延）をテストごとに自由に決められる。
 async function runScript(
   script: string,
   dispatch: (prompt: string, opts: unknown) => Promise<unknown>,
@@ -129,6 +145,7 @@ async function runScript(
   return { result, dispatched, logs, phases };
 }
 
+// 【補足】テストで使う 3 人の担当者。key は役割の識別子、prompt は CLI が事前に組み立てたプロンプト文字列の代わり。
 const AGENTS: WorkflowAgentSpec[] = [
   { key: '1a', prompt: 'PROMPT-1a' },
   { key: '2', prompt: 'PROMPT-2' },
@@ -136,6 +153,8 @@ const AGENTS: WorkflowAgentSpec[] = [
 ];
 
 describe('the generated review batch script', () => {
+  // 【補足】スクリプト先頭が `export const meta = {` で始まり、meta ブロック内に `${`・function・`...` が無いこと。
+  // サンドボックスは meta を実行せずリテラルとして解析するため、式が混ざると起動時に拒否される。
   it('opens with a meta block the sandbox will accept as a pure literal', () => {
     const script = buildReviewWorkflowScript(AGENTS);
     expect(script.startsWith('export const meta = {')).toBe(true);
@@ -146,6 +165,8 @@ describe('the generated review batch script', () => {
     expect(metaBlock).not.toMatch(/\$\{|\bfunction\b|\.\.\./);
   });
 
+  // 【補足】ワークフローは中断後の再開（resume）で同じ処理を再生できるよう決定的である必要があり、
+  // サンドボックスは日付・乱数の API を呼ぶと例外にする。vm ハーネスでは再現できないのでソース文字列を検査する。
   it('uses no non-deterministic builtin — the sandbox throws on them', () => {
     const script = buildReviewWorkflowScript(AGENTS);
     expect(script).not.toContain('Date.now');
@@ -159,6 +180,8 @@ describe('the generated review batch script', () => {
     expect(script).not.toMatch(/\bDate\s*\(/);
   });
 
+  // 【補足】担当者 3 人がそれぞれ 1 回ずつ、'Review' という 1 つの工程（phase）の中で起動され、
+  // 結果に担当者数（rosterSize）と欠けた役割（missingRoles: 空）が入ることを確認する。
   it('dispatches every agent in the roster, once each, in one phase', async () => {
     const { result, dispatched, phases } = await runScript(
       buildReviewWorkflowScript(AGENTS),
@@ -170,6 +193,9 @@ describe('the generated review batch script', () => {
     expect((result as { missingRoles: string[] }).missingRoles).toEqual([]);
   });
 
+  // 【補足】並列起動の確認。dispatch は barrier（テストが release() するまで解決しない Promise）を待つので、
+  // 直列（for ループで 1 件ずつ await）実装なら 1 人目で止まり、started が 1 件にしかならない。
+  // `let release!: ...` の `!` は「後で必ず代入される」と TypeScript に伝える確定代入アサーション。
   it('starts both agents before either one can finish', async () => {
     let release!: () => void;
     const barrier = new Promise<void>((resolve) => {
@@ -321,6 +347,8 @@ describe('the generated review batch script', () => {
     );
   });
 
+  // 【補足】担当者が例外ではなく undefined を返した場合も「結果なし」として失敗扱いにし、
+  // エラーメッセージに欠けた役割（7）を含めることを確認する。
   it('rejects on an undefined return, not a shorter finding set', async () => {
     await expect(
       runScript(buildReviewWorkflowScript(AGENTS), async (prompt) =>
@@ -348,6 +376,8 @@ describe('the generated review batch script', () => {
     }
   });
 
+  // 【補足】各担当者の戻り値が、起動順ではなく担当者一覧の key と対応付けて delivered に入ること。
+  // 呼び出し側（レビューの集約処理）は key で「どの観点の結果か」を判断するため。
   it('carries each agent return back under its roster key', async () => {
     const { result } = await runScript(
       buildReviewWorkflowScript(AGENTS),
@@ -362,6 +392,9 @@ describe('the generated review batch script', () => {
     ]);
   });
 
+  // 【補足】全員が失敗した場合は専用のメッセージで失敗し、復旧の手掛かりとしてワークフローのジャーナルと
+  // エージェントの記録（transcript）を示すこと、「クリーンなレビューとして扱うな」と明記すること、
+  // スクリプトの再生成（emit-workflow）を勧めないことを確認する。
   it('reports an all-missing batch as incomplete and directs recovery to evidence', async () => {
     const run = runScript(buildReviewWorkflowScript(AGENTS), async () => {
       throw new Error('all dead');
@@ -415,6 +448,8 @@ describe('the generated review batch script', () => {
 // options fails here while production runs it.
 // テスト用の実行環境は実環境の許可リストを再現するので、実環境が認める値を受理する必要がある。
 // そうでなければ本番で使えるオプションを生成スクリプトが初めて使ったところで、テストだけが失敗する。
+// 【補足】このテストは生成スクリプトではなくハーネス自身（runScript の agent スタブ）の検査。
+// 手書きの小さなスクリプトで effort / disallowedTools を渡し、拒否されずにそのまま記録されることを確認する。
 describe('the review harness option mirror', () => {
   it('accepts the effort and disallowedTools options the runtime accepts', async () => {
     const script = [

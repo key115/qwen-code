@@ -30,6 +30,16 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: 「ストレージの別名（alias）」の扱いを検証するテスト。
+// 別名とは、異なるテナント/ストレージ ID（論理名）が同じ物理ディレクトリ（root）をマウントしている状態のこと。
+// このとき DB には論理行 ma_storage が 2 行、物理行 ma_storage_owner が 1 行（physical_id で共有）になる。
+// 守るべき性質:
+//   - 物理的な登録情報（マーカーファイル .qwen-managed-storage.json や物理行）は別名ごとに書き換えない
+//   - 論理的な fence は別名ごとに独立、物理的な fence はすべての別名を止める
+//   - 片方の別名から物理的な引き渡し（fence）をする際、もう片方の別名にまだ生きている権限（セッション・
+//     バインディング・子ワークスペース等）があれば storage_alias_authority_uncovered で拒否する
+// setUp では tenant/storage と other-tenant/other-storage を同じ root に登録する。
+// source() は package-private で、LocalStorageAliasMySqlIT が mysqlSource() に差し替えて実 MySQL でも流す。
 class LocalStorageAliasTest {
     @TempDir Path temporary;
     private ManagedSchemaJdbcTemplate jdbc;
@@ -78,6 +88,9 @@ class LocalStorageAliasTest {
         }
     }
 
+    // 【補足】2 つの別名が 1 つの物理行を共有すること、同じ登録操作 ID での再 register は冪等
+    // （論理行が変化していれば更新、変化なしなら gmt_modified も変えない）こと、片方の別名に論理 fence を
+    // かけても他方は verify が通り、マーカーファイルと物理行は一切変わらないことを確認する。
     @Test
     void aliasesShareAnImmutablePhysicalRegistrationAndIndependentLogicalFences() throws Exception {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage", Integer.class)).isEqualTo(2);
@@ -113,6 +126,8 @@ class LocalStorageAliasTest {
         assertThat(jdbc.queryForMap("SELECT " + ManagedSchemaProjection.STORAGE_OWNER.columns() + " FROM ma_storage_owner")).isEqualTo(owner);
     }
 
+    // 【補足】物理 fence（guard.fence）は全別名の verify を止め、同じ fence 操作 ID での restoreOriginal で
+    // 全別名が復帰すること（mount_revision は 2 に進む）、マーカーファイルは元のまま残ることを確認する。
     @Test
     void physicalFenceBlocksEveryAliasAndMatchingRestoreKeepsTheOriginalMarker() throws Exception {
         byte[] marker = Files.readAllBytes(root.resolve(".qwen-managed-storage.json"));
@@ -131,6 +146,8 @@ class LocalStorageAliasTest {
         assertThat(Files.readAllBytes(root.resolve(".qwen-managed-storage.json"))).isEqualTo(marker);
     }
 
+    // 【補足】保守（maintenance）の保持は物理ストレージ単位で排他: 片方の別名が保持中なら他方は workspace_busy。
+    // さらに、解放済みの古い step ID で再度 releaseMaintenance しても、後継（successor）の保持は解除されないことを確認する。
     @Test
     void maintenanceAliasesAreExclusiveAndOldStepCannotReleaseTheSuccessor() {
         var first = binding("tenant", "storage");
@@ -153,6 +170,7 @@ class LocalStorageAliasTest {
         assertThat(jdbc.queryForObject("SELECT holder_id FROM ma_storage_owner", String.class)).isNull();
     }
 
+    // 【補足】他方の別名にセッションが残っていると物理 fence は拒否され物理行も変わらない。セッションを消すと fence できる。
     @Test
     void uncoveredAliasSessionAuthorityRefusesPhysicalHandover() {
         session("other-tenant", "other-storage", "retained");
@@ -163,6 +181,10 @@ class LocalStorageAliasTest {
         guard.fence("tenant", "storage", 1, UUID.randomUUID().toString());
     }
 
+    // 【補足】RR = REPEATABLE READ（MySQL InnoDB の既定の分離レベル）。外側トランザクションで先に SELECT して
+    // スナップショットを確立した後、別スレッドが他方の別名にセッションを作ってコミットする。
+    // 外側のスナップショットからはそのセッションが「見えない」が、fence の判定はロック付き読み取りなどで最新のコミット済み状態を
+    // 見るため拒否されることを確認する。古いスナップショットに騙されて引き渡すと、生きているセッションのディスクを奪ってしまう。
     @Test
     void anEstablishedRrSnapshotCannotHideCommittedOtherAliasAuthority() throws Exception {
         var transaction = new TransactionTemplate(manager);
@@ -183,6 +205,8 @@ class LocalStorageAliasTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】(1) 論理行の physical_id が物理行とずれていれば verify は失敗する。
+    // (2) マーカーファイルを別ディレクトリにコピーしただけでは、新しい別名として登録できない（物理識別が一致しないため）。
     @Test
     void driftedPhysicalMappingAndCopiedMarkersCannotAuthorizeAnAlias() throws Exception {
         String physical = LocalStorageOwners.key(jdbc, "tenant", "storage");
@@ -197,6 +221,8 @@ class LocalStorageAliasTest {
         assertThat(jdbc.queryForObject("SELECT mount_state FROM ma_storage_owner WHERE physical_id = ?", String.class, physical)).isEqualTo("READY");
     }
 
+    // 【補足】別パスのディレクトリなのに、識別リーダーが既存 root と全く同じ指紋（host/device/fileKey/作成時刻）を返す
+    // 衝突状況を作り、登録が拒否され、DB 行もマーカーファイルも増えないことを確認する。
     @Test
     void identicalNativeFingerprintAtAnotherRootIsRefused() throws Exception {
         Path different = Files.createDirectory(temporary.resolve("different")).toRealPath();
@@ -210,6 +236,8 @@ class LocalStorageAliasTest {
         assertThat(Files.exists(different.resolve(".qwen-managed-storage.json"))).isFalse();
     }
 
+    // 【補足】他方の別名のランタイムバインディングが FAILED でも、プロビジョニングの種（seed）が残っている＝
+    // 実プロセスが残っているかもしれないので、物理 fence は拒否されることを確認する。
     @Test
     void aSeededFailedBindingStillProtectsTheOtherAlias() {
         var source = java.util.Objects.requireNonNull(jdbc.getDataSource());
@@ -228,6 +256,10 @@ class LocalStorageAliasTest {
         assertThat(jdbc.queryForObject("SELECT mount_state FROM ma_storage_owner", String.class)).isEqualTo("READY");
     }
 
+    // 【補足】別名の片方（other-storage）を新しいディレクトリ（target）へ移行する手順:
+    // fence → recoveryRegistration → migrationIdentity → migrationMarker → publishMigrationMarker → promoteMigration。
+    // 移行後は新しい物理行が作られ（計 2 行）、元の物理行と元の別名の対応は一切書き換わらないこと、
+    // 移行した別名は target で verify が通り、元の別名は（fence されたままなので）通らないことを確認する。
     @Test
     void migrationCreatesANewPhysicalOwnerWithoutRewritingTheOriginalProof() throws Exception {
         String original = LocalStorageOwners.key(jdbc, "tenant", "storage");
@@ -254,6 +286,8 @@ class LocalStorageAliasTest {
         assertThatThrownBy(() -> guard.verify(binding("tenant", "storage"))).isInstanceOf(RuntimeBrokerException.class);
     }
 
+    // 【補足】片方の別名で物理 fence した後は、もう片方の別名でも子ワークスペース（git の作業コピー等）の新規作成が拒否され、
+    // 操作行も作られないことを確認する。
     @Test
     void physicalFenceRefusesNewChildWorkOnEveryAlias() {
         guard.fence("tenant", "storage", 1, UUID.randomUUID().toString());
@@ -264,6 +298,9 @@ class LocalStorageAliasTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_workspace WHERE workspace_kind = 'CHILD_GIT'", Integer.class)).isZero();
     }
 
+    // 【補足】他方の別名にある退役済みセッションは、リソースの GC（SessionResourceCollectionCollector）が完了するまでは
+    // fence を妨げ、完了後は妨げなくなることを確認する。GC はジャーナル行を消すが、セッションのヘッド行
+    // （writer_generation など）はリセットしない（世代番号が巻き戻ると古い writer を拒否できなくなるため【推測】）。
     @Test
     void fullyCollectedOtherAliasRetirementStopsBlockingWithoutResettingItsHead() {
         String tenant = "other-tenant";
@@ -306,6 +343,7 @@ class LocalStorageAliasTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】未知のバインディング状態は「停止済み」の証明にならない（安全側に倒して fence を拒否する）ことを確認する。
     @Test
     void anUnknownBindingStateCannotCertifyAnotherAliasesPhysicalStop() {
         var source = java.util.Objects.requireNonNull(jdbc.getDataSource());
@@ -320,6 +358,8 @@ class LocalStorageAliasTest {
         assertThat(jdbc.queryForObject("SELECT mount_state FROM ma_storage_owner", String.class)).isEqualTo("READY");
     }
 
+    // 【補足】親セッションが無い（孤児の）子ワークスペースでも、終端でない状態（PREPARING〜FAILED の 9 状態）の間は
+    // fence を妨げる。終端状態（MERGED / DISCARDED）になれば妨げず、最後に fence が成功して FENCED になることを確認する。
     @Test
     void anOrphanedChildWorkspaceStillBlocksOtherAliasHandover() {
         var child = new JdbcChildWorkspaceStore(jdbc, manager).admit("other-tenant", "retired-parent", "unclosed",
@@ -346,6 +386,7 @@ class LocalStorageAliasTest {
         assertThat(jdbc.queryForObject("SELECT mount_state FROM ma_storage_owner", String.class)).isEqualTo("FENCED");
     }
 
+    // 【補足】OS に依存しない合成のストレージ識別（host/device は固定、fileKey と作成時刻は実ファイル属性）を使う Guard を作る。
     private WorkspaceStorageGuard guard() {
         return new WorkspaceStorageGuard(jdbc, manager, properties, path -> {
             var attributes = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class);
@@ -354,6 +395,8 @@ class LocalStorageAliasTest {
         });
     }
 
+    // 【補足】ヘッド経由で判定されるセッションの権限は、公開保持マーカー（is_publication_retention_registered）
+    // だけで決まることを確認する。マーカーを 0 にするだけで（GC 未完了のままでも）fence が通るようになる。
     @Test
     void theRetentionMarkerAloneGatesHeadScopedSessionAuthority() {
         String tenant = "other-tenant";

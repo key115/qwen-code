@@ -8,6 +8,10 @@ import { describe, it, expect } from 'vitest';
 import { render } from 'ink-testing-library';
 import { QueuedMessageDisplay } from './QueuedMessageDisplay.js';
 
+// 【補足】このファイルの役割: QueuedMessageDisplay（エージェントが応答中にユーザーが追加入力した
+// 「送信待ちメッセージのキュー」を入力欄の上に表示する部品。AgentComposer.tsx などから使われる）のテスト。
+// 検証項目: 空なら何も出さない / 最大 3 件まで表示し残りは "... (+N more)" / 空白の正規化 /
+// 「Ctrl+Q でキューに入れる・編集できる」というヒントを表示し、一定回数（3 回）表示したら出さなくなること。
 describe('QueuedMessageDisplay', () => {
   it('renders nothing when message queue is empty', () => {
     const { lastFrame } = render(<QueuedMessageDisplay messageQueue={[]} />);
@@ -63,6 +67,8 @@ describe('QueuedMessageDisplay', () => {
     expect(output).not.toContain('Message 5');
   });
 
+  // 【補足】タブ・改行・連続空白を 1 つの空白にまとめて 1 行で表示することを検証
+  // （複数行メッセージでキュー表示の行数が崩れないようにするため）。
   it('normalizes whitespace in messages', () => {
     const messageQueue = ['Message   with\tmultiple\n  whitespace'];
 
@@ -87,21 +93,29 @@ describe('QueuedMessageDisplay', () => {
   it('hides edit hint after showing it enough times', () => {
     // Render with non-empty queue, then empty, then non-empty — repeat
     // to simulate multiple queue cycles. Hint should disappear after 3.
+    //
+    // 日本語
+    // 「キューあり → 空 → キューあり」を繰り返し描画して、キューが何度も使われる状況を再現する。
+    // ヒントは 3 回表示した後は消えるはず。
+    // 【補足】実装（QueuedMessageDisplay.tsx）は「空 → 非空」になるたびに useRef のカウンタを増やし、
+    // NUM_TIMES_QUEUE_HINT_SHOWN（=3）回を超えたらヒントを隠す。rerender() は同じコンポーネント
+    // インスタンスを新しい props で再描画するので、ref に保持したカウンタが引き継がれる。
+    // 慣れた利用者に毎回同じヒントを出し続けないための仕様。
     const { lastFrame, rerender } = render(
       <QueuedMessageDisplay messageQueue={['msg']} />,
     );
-    expect(lastFrame()).toContain('to edit queued messages'); // 1st
+    expect(lastFrame()).toContain('to edit queued messages'); // 1st （1 回目）
 
     rerender(<QueuedMessageDisplay messageQueue={[]} />);
     rerender(<QueuedMessageDisplay messageQueue={['msg']} />);
-    expect(lastFrame()).toContain('to edit queued messages'); // 2nd
+    expect(lastFrame()).toContain('to edit queued messages'); // 2nd （2 回目）
 
     rerender(<QueuedMessageDisplay messageQueue={[]} />);
     rerender(<QueuedMessageDisplay messageQueue={['msg']} />);
-    expect(lastFrame()).toContain('to edit queued messages'); // 3rd
+    expect(lastFrame()).toContain('to edit queued messages'); // 3rd （3 回目）
 
     rerender(<QueuedMessageDisplay messageQueue={[]} />);
     rerender(<QueuedMessageDisplay messageQueue={['msg']} />);
-    expect(lastFrame()).not.toContain('to edit queued messages'); // 4th — hidden
+    expect(lastFrame()).not.toContain('to edit queued messages'); // 4th — hidden （4 回目は非表示）
   });
 });

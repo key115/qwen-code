@@ -1,6 +1,16 @@
 //! Per-test daemon lifecycle for CLI and MCP transport fixtures.
 //!
 //! CLI および MCP のテストで、テストごとにデーモンの起動から終了までを管理する。
+//!
+//! 【補足】このファイルの役割:
+//! - `cua-driver serve --socket <path> --no-permissions-gate` をテスト専用に起動し、
+//!   接続できる（準備完了）まで待ってから `TestDaemon` を返す。cli.rs の `CliDriver::with_daemon_env()`
+//!   や MCP 側のテストハーネスから呼ばれる。
+//! - ソケットは Unix では /tmp 配下の一時ディレクトリ内、Windows では名前付きパイプ
+//!   `\\.\pipe\cua-driver-test-<pid>-<連番>` を使い、テスト間で衝突しないようにする。
+//! - 起動に失敗した場合、どの段階まで進んだか（`ProbeOutcome`）を標準エラーに出して
+//!   CI ログから原因を推測できるようにしている（issue #2480 の再発防止）。
+//! - 起動した子プロセスは `ChildReaper`（reaper.rs）に渡し、テスト終了時に必ず回収させる。
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -10,12 +20,16 @@ use std::time::{Duration, Instant};
 
 use crate::reaper::{spawn_in_job, ChildReaper};
 
+// 【補足】Unix 以外でパイプ名を一意にするための連番（同じテストプロセス内で複数デーモンを起動するため）。
 #[cfg(not(unix))]
 static DAEMON_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Keeps the temporary socket directory alive for the daemon lifetime.
 ///
 /// デーモンが存続する間、一時ソケット用ディレクトリを保持する。
+///
+/// 【補足】`_socket_dir` は使われないが、TempDir は破棄時にディレクトリを削除するので、
+/// フィールドとして持ち続けることでデーモン稼働中にソケットが消えないようにしている（先頭の `_` は未使用警告の抑止）。
 pub(crate) struct TestDaemon {
     pub(crate) socket: String,
     pub(crate) pid: u32,
@@ -24,6 +38,8 @@ pub(crate) struct TestDaemon {
 }
 
 impl TestDaemon {
+    // 【補足】カーソルオーバーレイ無し（--no-overlay）で起動する通常版と、オーバーレイ有りで起動する版。
+    // 実体はどちらも spawn_configured()。起動できなければ None を返す（テストはスキップ扱いになる）。
     pub(crate) fn spawn(
         binary: &Path,
         reaper: &mut ChildReaper,
@@ -46,6 +62,14 @@ impl TestDaemon {
         env: &[(&str, &str)],
         overlay_enabled: bool,
     ) -> Option<Self> {
+        // 【補足】処理の流れ:
+        // 1. OS ごとにソケット（パイプ）名を決める。
+        // 2. serve サブコマンドでデーモンを起動する。権限ゲートは無効、テレメトリは無効。
+        //    標準エラーは CUA_TEST_DRIVER_STDERR が設定されていれば表示、なければ捨てる。
+        //    env は呼び出し元が指定した追加の環境変数（権限モード・ポリシーのテスト用）。
+        // 3. 最大 READINESS_WINDOW（10 秒）の間、50ms ごとに「プロセスが終了していないか」と
+        //    「接続できるか」を確認する。準備完了なら reaper に子を預けて返す。
+        // 4. 失敗時は、終了していたか・まだ動いているかと、最も進んだ確認段階を出力して None を返す。
         #[cfg(not(unix))]
         let sequence = DAEMON_SEQUENCE.fetch_add(1, Ordering::Relaxed);
 
@@ -220,6 +244,7 @@ pub(crate) enum ProbeOutcome {
 }
 
 impl ProbeOutcome {
+    // 【補足】失敗時のログに載せる、各段階の人が読める説明文。
     pub(crate) fn describe(self) -> &'static str {
         match self {
             Self::PipeUnavailable => {
@@ -237,6 +262,8 @@ impl ProbeOutcome {
     }
 }
 
+// 【補足】Unix 版の準備確認。ソケットに接続できれば準備完了とみなす（要求・応答は確認しない）。
+// そのため Unix では PipeUnavailable と Ready の 2 通りしか返らない。
 #[cfg(unix)]
 fn daemon_is_listening(_binary: &Path, socket: &str) -> ProbeOutcome {
     match std::os::unix::net::UnixStream::connect(socket) {
@@ -265,6 +292,8 @@ fn daemon_is_listening(_binary: &Path, socket: &str) -> ProbeOutcome {
     probe_pipe_with_timeout(socket, PROBE_ATTEMPT_TIMEOUT)
 }
 
+// 【補足】probe_pipe_once() を別スレッドで実行し、結果をチャネル（mpsc。スレッド間のキュー）で受け取る。
+// timeout 内に結果が来なければ NoResponse とする。スレッドを作れなければ PipeUnavailable。
 #[cfg(target_os = "windows")]
 fn probe_pipe_with_timeout(socket: &str, timeout: Duration) -> ProbeOutcome {
     use std::sync::mpsc;
@@ -283,6 +312,8 @@ fn probe_pipe_with_timeout(socket: &str, timeout: Duration) -> ProbeOutcome {
     rx.recv_timeout(timeout).unwrap_or(ProbeOutcome::NoResponse)
 }
 
+// 【補足】Windows 版の 1 回分の確認。パイプを開く → `{"method":"list"}` を書く → 応答 1 行を読む →
+// JSON として解析 → `ok: true` を確認、の各段階で失敗した地点に対応する ProbeOutcome を返す。
 #[cfg(target_os = "windows")]
 fn probe_pipe_once(socket: &str) -> ProbeOutcome {
     use std::io::{BufRead, BufReader, Write};
@@ -329,6 +360,7 @@ fn probe_pipe_once(socket: &str) -> ProbeOutcome {
     }
 }
 
+// 【補足】Unix でも Windows でもない環境向けの代替実装。`cua-driver status` を実行し、成功すれば準備完了。
 #[cfg(not(any(unix, target_os = "windows")))]
 fn daemon_is_listening(binary: &Path, socket: &str) -> ProbeOutcome {
     let ready = Command::new(binary)
@@ -344,6 +376,8 @@ fn daemon_is_listening(binary: &Path, socket: &str) -> ProbeOutcome {
     }
 }
 
+// 【補足】準備確認ロジックのテスト。ProbeOutcome の順序付け（max で最も進んだ段階を残せること）、
+// 説明文の一意性、Windows での試行ごとのタイムアウトが他の試行を妨げないことを検証する。
 #[cfg(test)]
 mod readiness_probe_tests {
     use super::*;
@@ -394,6 +428,7 @@ mod readiness_probe_tests {
         assert_eq!(furthest, ProbeOutcome::NoResponse);
     }
 
+    // 【補足】Ready がどの失敗段階よりも大きい（max を取れば必ず Ready が残る）ことを検証する。
     #[test]
     fn ready_outranks_every_failure() {
         for outcome in [
@@ -445,6 +480,11 @@ mod readiness_probe_tests {
         );
     }
 
+    // 【補足】Windows API で本物の名前付きパイプサーバーを 2 つ立てて検証する:
+    // 1. 要求を受け取っても応答しない「停止した」サーバーに対し、確認が 250ms 程度で NoResponse を返すこと。
+    // 2. その確認スレッドがブロックしたままでも、別の応答するサーバーへの確認は Ready になること。
+    // spawn_server() は、パイプ作成完了（ready）と要求受信（request）を通知するチャネルを返す。
+    // unsafe ブロックは Windows の C API（CreateNamedPipeW など）を直接呼ぶために必要。
     #[cfg(target_os = "windows")]
     #[test]
     fn stalled_pipe_attempt_is_bounded_and_does_not_block_the_next_probe() {

@@ -1,4 +1,14 @@
-/** Controlled inference drives the actual Hosted producer; SQL/Broker/worker stay live. */
+/** Controlled inference drives the actual Hosted producer; SQL/Broker/worker stay live. （制御された偽の推論サーバーで本物の Hosted プロデューサーを動かす。SQL・Broker・ワーカーは本物のまま。） */
+// 【補足】このファイルの役割:
+// Hosted CSI（Workspace CSI 上で動くホスト型セッション）の「ファイル操作ありの 1 ターン」を実行・検証するヘルパー。
+// 1. 127.0.0.1 上に OpenAI 互換の偽 LLM サーバー（/v1/chat/completions、SSE ストリーミング）を立てる。
+//    1 回目の推論ではツール呼び出し（read_file / write_file / edit）を返し、2 回目で最終回答テキストを返す。
+// 2. packages/cli/dist の hosted-csi-text-turn.js（ビルド済み本番コード）の runHostedCsiTextTurn() を呼び、
+//    ツール実行・ジャーナル記録（tool.intent / tool.receipt / message.committed など）が正しい順序で起きるか確認する。
+// 3. recover が渡された場合は、途中で意図的に例外を投げて「クラッシュ」を再現し、復旧後に同じターンを再開できるか確認する。
+// 呼び出し元: csi-sql-worker-acceptance.mjs（input.hostedProducer が true のとき動的 import される）。
+// その Node スクリプトは Java の WorkspaceCsiSqlWorkerMySqlIT から起動される。
+// 【補足】このディレクトリはビルド/CI 対象外の保管用ソース（managed-kubernetes-archive/README.md 参照）。
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { createServer } from 'node:http';
@@ -6,6 +16,14 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
+// 【補足】引数（分割代入で受け取るオブジェクト。Java でいう引数用 DTO に近い）:
+//   root: リポジトリのルート（dist の JS を import するため） / output: 一時出力ディレクトリ
+//   session: 管理セッション（authority=ジャーナル、sink=会話記録、resources=成果物ストア）
+//   promptId / prompt: 今回のターンの ID と入力文 / index: 何ターン目か（0 始まり）
+//   mutation: ファイルを変更するツール呼び出し（write_file か edit） / files: Broker・ランタイムの接続情報
+//   recover: 指定時はクラッシュ→復旧のシナリオを実行するコールバック
+//   recoveryCut: どこでクラッシュさせるか（receipt_complete / missing_receipt / final_output）
+// 戻り値: 今回のターンのツール結果（最初の拒否されたツール結果を除く）の messageId と parts。
 export async function runHostedFileTurn({
   root,
   output,
@@ -18,8 +36,12 @@ export async function runHostedFileTurn({
   recover,
   recoveryCut = 'receipt_complete',
 }) {
+  // 【補足】failures: 偽 LLM サーバー内の assert 失敗を溜める（サーバー内で投げても呼び出し側に届かないため、
+  // 最後に空であることを確認する）。requests: 受け付けた推論リクエスト数。
   const failures = [];
   let requests = 0;
+  // 【補足】偽 LLM が 1 回目の応答で返すツール呼び出しの一覧。
+  // 1 ターン目だけ、先頭に不正な write_file（file_path が '.'）を入れ、CSI 側で拒否されることを確かめる。
   const functions = [
     ...(index === 0
       ? [{ name: 'write_file', args: { file_path: '.', content: 'refused' } }]
@@ -27,6 +49,10 @@ export async function runHostedFileTurn({
     { name: 'read_file', args: { file_path: 'marker.txt' } },
     mutation,
   ];
+  // 【補足】偽の OpenAI 互換推論サーバー。リクエスト内容を検証しつつ、決め打ちの SSE 応答を返す。
+  // 検証内容: POST /v1/chat/completions であること、使えるツールが edit/read_file/write_file の 3 つであること、
+  // プロンプトが含まれること、1 ターンあたり推論は 2 回まで（余計な「修復」用の再推論がないこと）、
+  // 2 ターン目には 1 ターン目の回答が履歴に入っていること、ツール結果の tool_call_id が期待どおりの並びであること。
   const provider = createServer(async (request, response) => {
     try {
       let wire = '';
@@ -54,6 +80,9 @@ export async function runHostedFileTurn({
       const results = body.messages.filter(
         (message) => message.role === 'tool',
       );
+      // 【補足】履歴中のツール結果 ID が「過去の全ラウンド分」順番どおりに並ぶことを確認する。
+      // 例: index=1, round=1 なら turn 0 の 3 件（owned-function-0-0〜2）と turn 1 の 2 件（owned-function-1-0〜1）。
+      // （turn 0 だけ拒否用の write_file があるので 3 件）
       assert.deepEqual(
         results.map((message) => message.tool_call_id),
         Array.from({ length: index + round }, (_, turn) =>
@@ -63,6 +92,8 @@ export async function runHostedFileTurn({
           ),
         ).flat(),
       );
+      // 【補足】2 回目の推論では、read_file の結果に実際のファイル内容（1 ターン目 'alpha'、2 ターン目 'beta'）が
+      // 入っていることを確認する。＝ツールが本当にワークスペースのファイルを読んだ証拠。
       if (round === 1) {
         assert.ok(results.every((message) => message.content.length > 0));
         assert.ok(
@@ -77,6 +108,10 @@ export async function runHostedFileTurn({
         created: Math.floor(Date.now() / 1000),
         model: 'owned-model',
       };
+      // 【補足】SSE で返す chat.completion.chunk を組み立てる。
+      // 全ラウンド共通で推論テキスト（reasoning_content）を返し、
+      // round 0 ではツール呼び出し（finish_reason: tool_calls）、round 1 では最終回答（finish_reason: stop）を返す。
+      // 最後に usage（トークン数）だけのチャンクを付け、"data: [DONE]" でストリームを終える。
       const chunks = [];
       const add = (delta, finish_reason = null) =>
         chunks.push({ ...base, choices: [{ index: 0, delta, finish_reason }] });
@@ -114,8 +149,12 @@ export async function runHostedFileTurn({
       response.end('Owned inference contract failed');
     }
   });
+  // 【補足】ポート 0 を指定して OS に空きポートを選ばせる。listen 完了まで await する。
   await new Promise((resolve) => provider.listen(0, '127.0.0.1', resolve));
   try {
+    // 【補足】CLI 本体が偽 LLM サーバーを使うよう、ユーザー設定（QWEN_HOME/settings.json）、
+    // システム設定ファイルのパス、OpenAI 互換の環境変数をすべてこのテスト用に差し替える。
+    // これをしないと開発者のマシンの設定や本物の API キーが読まれてしまう。
     const baseUrl = `http://127.0.0.1:${provider.address().port}/v1`;
     await fs.mkdir(process.env.QWEN_HOME, { recursive: true });
     await fs.writeFile(
@@ -147,9 +186,19 @@ export async function runHostedFileTurn({
         `${root}/packages/cli/dist/src/serve/hosted-csi-text-turn.js`,
       )
     );
+    // 【補足】ターン開始前のジャーナル位置（コミット済みシーケンス番号）。後でこのターンのイベントだけを取り出すのに使う。
     const before = session.authority.committedSequence;
     let resume;
     let recoveredFinalOutput;
+    // 【補足】クラッシュ復旧シナリオ。本物のメソッドを退避し、特定の条件で例外を投げる版に差し替える（モンキーパッチ）。
+    // recoveryCut ごとの切断位置:
+    //   - missing_receipt: 3 番目のツールの実行結果（managed-tool-outcome）を保存する直前で失敗
+    //     （＝ツールは実行済みだがレシートが無い状態）
+    //   - final_output: 全ツール結果を消費済みにするチェックポイントの直前で失敗
+    //     （＝最終回答は会話に書かれたが、結果の消費が未コミットの状態。推論は 2 回とも済んでいる）
+    //   - receipt_complete: 3 番目のツール結果メッセージを会話に書く直前で失敗
+    // 失敗後は recover() で新しいセッションを作り直し、復旧されたツール結果（resume）を使ってターンを再開する。
+    // こうしたクラッシュ箇所で「ツールを二重実行しない」「推論をやり直さない」ことを確かめるのが目的。
     if (recover) {
       const write = session.sink.write.bind(session.sink);
       const publish = session.resources.publish.bind(session.resources);
@@ -200,6 +249,8 @@ export async function runHostedFileTurn({
           return checkpoint(command, request, actor);
         };
       }
+      // 【補足】interrupted は上のクロージャ（publish / commitCheckpoint の差し替え版）からも参照される。
+      // let は宣言前に参照すると TDZ エラーになるが、クロージャが実際に呼ばれるのはこの行の後なので問題ない。
       let interrupted = false;
       session.sink.write = async (record, diagnostics) => {
         if (
@@ -215,6 +266,8 @@ export async function runHostedFileTurn({
         }
         return write(record, diagnostics);
       };
+      // 【補足】差し替えた箇所で意図どおり失敗したこと（interrupted が true）を確認し、
+      // 失敗以外の想定外のエラーならそのまま投げ直す。finally で本物のメソッドに戻す。
       try {
         await assert.rejects(
           runHostedCsiTextTurn(
@@ -244,6 +297,7 @@ export async function runHostedFileTurn({
         functions.map((_, ordinal) => `owned-function-${index}-${ordinal}`),
       );
     }
+    // 【補足】ターンの実行（復旧シナリオでは再開）。resume / recoveredFinalOutput が undefined なら通常実行。
     const terminal = await runHostedCsiTextTurn(
       { managed: session, cwd: '/workspace', files },
       promptId,
@@ -255,6 +309,12 @@ export async function runHostedFileTurn({
     assert.deepEqual(failures, []);
     assert.equal(requests, 2);
     assert.equal(terminal.systemPayload.state, 'completed');
+    // 【補足】ここからジャーナルのイベント列を検証する:
+    // 1. 出力確定した model.attempt が 2 件（ツール呼び出し回と最終回答回）
+    // 2. 最終回答の message.committed は 2 件目の model.attempt の直後のシーケンス
+    // 3. tool.intent（実行予定）と tool.receipt（実行完了）が 2 件ずつ対応し、intent < receipt < 最終回答 の順
+    // 4. receipt が指すツール実行結果（toolOutcomeRef）が正しい呼び出し ID を持つ
+    // 拒否された write_file は実行されないので intent/receipt を持たない（そのため 3 件ではなく 2 件）。
     const events = session.authority.eventsInSequenceRange(
       before + 1,
       session.authority.committedSequence,
@@ -299,6 +359,8 @@ export async function runHostedFileTurn({
         `owned-function-${index}-${originalOrdinal}`,
       );
     }
+    // 【補足】会話記録（sink の射影）側の検証: 最終回答に思考（thought）と回答テキストがあること、
+    // セッションが次のターンを実行可能（runnable）であること、ツール結果がツール呼び出しと同じ順で揃っていること。
     const projected = await session.sink.project();
     const answer = projected.find(
       (entry) => entry.uuid === final.payload.messageId,
@@ -320,6 +382,8 @@ export async function runHostedFileTurn({
       results.map((entry) => entry.message.parts[0].functionResponse.name),
       functions.map((call) => call.name),
     );
+    // 【補足】1 ターン目: 不正な write_file はエラー結果として記録され、その記録は最初の tool.intent より前
+    // （＝実行前の入力検証で拒否された）であることを確認する。
     if (index === 0) {
       const refused = results[0];
       assert.deepEqual(refused.message.parts[0].functionResponse, {
@@ -339,6 +403,7 @@ export async function runHostedFileTurn({
       parts: entry.message.parts,
     }));
   } finally {
+    // 【補足】偽 LLM サーバーを停止。keep-alive 接続が残ると close が終わらないため全接続も強制的に閉じる。
     await new Promise((resolve) => {
       provider.close(resolve);
       provider.closeAllConnections();

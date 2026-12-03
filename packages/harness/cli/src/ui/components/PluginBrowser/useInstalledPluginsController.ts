@@ -28,6 +28,16 @@ import type {
 import type { PluginDetailField } from './pluginDetailsHelpers.js';
 import type { InstalledPluginPresentation } from './installedPluginPresentation.js';
 
+// 【補足】このファイルの役割: インストール済みタブの「コントローラ」。画面状態（viewMode・選択位置・検索語・
+// 処理中フラグ・ステータスメッセージ）を持ち、キー操作を受けて有効化/無効化・アンインストール・詳細表示などを行う。
+// - 呼び出し元: ManagePlugins.tsx。戻り値（InstalledPluginsController）はそのまま InstalledPluginsView.tsx に渡され描画に使われる。
+// - キー入力は ActionHandlerRegistry に viewMode ごとのハンドラーを登録する方式。各 useRegister... の第 3 引数が
+//   「今その画面か」を表し、該当画面のハンドラーだけが有効になる。
+// - 実際の設定変更は core の plugin-management（setPluginEnabledForCommand / uninstallPluginForCommand）に委譲し、
+//   CLI コマンド版の /plugins enable 等と同じ処理を共有する。
+// 主なキー操作（一覧）: ↑↓ 移動、Enter 詳細、Space 有効/無効、/ 検索開始、Esc 検索解除→閉じる。
+
+// 【補足】一覧に一度に表示する最大行数。
 const MAX_VISIBLE_ITEMS = 8;
 
 type ViewMode =
@@ -45,6 +55,9 @@ function flagPluginToggleError(name: string): string {
   return `Cannot toggle '${name}': plugins loaded via --plugin-dir are session-only and cannot be disabled.`;
 }
 
+// 【補足】有効/無効を書き込む設定スコープを決める。組み込みプラグインは常に user 設定に書く。
+// インストール先スコープが user/project/local のいずれかでなければ undefined を返し、
+// 呼び出し側が resolveScopeForPlugin（設定から推定）にフォールバックする。
 function getInstalledToggleScope(
   item: UnifiedPluginItem | undefined,
 ): PluginCliScope | undefined {
@@ -74,6 +87,8 @@ export function useInstalledPluginsController(
       mountedRef.current = false;
     };
   }, []);
+  // 【補足】items のうち読み込み済みプラグイン（type === 'plugin'）の LoadedPlugin だけを取り出す。
+  // flatMap で「該当なら [値]、非該当なら []」を返すのは filter + map を 1 回で行う定番の書き方。
   const allPlugins = useMemo(
     () =>
       items.flatMap((item) => (item.type === 'plugin' ? [item.plugin] : [])),
@@ -88,6 +103,8 @@ export function useInstalledPluginsController(
       ),
     [items, presentation],
   );
+  // 【補足】グループ順に並べ替えた一覧で、グループが切り替わる位置に見出しを出すための Map を作る。
+  // 例: [user-a, user-b, project-c] → グループ順で [project-c, user-a, user-b] → {0: 'Project', 1: 'User'}
   const scopeGroupBoundaries = useMemo(() => {
     const boundaries = new Map<number, string>();
     let lastGroup: string | undefined;
@@ -110,6 +127,7 @@ export function useInstalledPluginsController(
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
 
+  // 【補足】検索語（大文字小文字を区別しない）で、名前または説明に含まれる項目だけに絞る。
   const filteredItems = useMemo(() => {
     if (!searchQuery) return selectableItems;
     const q = searchQuery.toLowerCase();
@@ -130,6 +148,8 @@ export function useInstalledPluginsController(
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [processing, setProcessing] = useState(false);
 
+  // 【補足】詳細画面は項目オブジェクトではなく ID（detailItemId）だけを state に持ち、表示時に最新の一覧から引き直す。
+  // こうすると有効/無効の切り替えなどで一覧が再生成されても、詳細画面に古い情報が残らない。
   // Derive detailItem and detailPlugin from live unifiedItems
   // 現在の unifiedItems から detailItem と detailPlugin を求める。
   const detailItem = useMemo(
@@ -154,8 +174,12 @@ export function useInstalledPluginsController(
   });
 
   const visibleItems = pagination.getVisibleItems(filteredItems);
+  // 【補足】切り替え処理中のプラグイン ID。キー連打で同じプラグインの切り替えが多重実行されるのを防ぐ。
   const togglingPluginIdsRef = useRef(new Set<string>());
 
+  // 【補足】有効/無効の切り替え本体（非同期）。設定ファイルへの書き込み後、親へ onPluginsChanged で通知する。
+  // 組み込みプラグイン以外は、実際の反映に /plugins reload が必要な旨を表示する。
+  // await の後は画面が閉じられている可能性があるため mountedRef を確認してから setState する。
   const togglePlugin = useCallback(
     async (
       pluginId: string,
@@ -199,6 +223,11 @@ export function useInstalledPluginsController(
 
   // Auto-execute target action on mount
   // マウント時に対象の操作を自動実行する。
+  // 【補足】`/plugins enable|disable|uninstall <name>` で開かれたときの自動実行。autoExecutedRef で 1 回だけ実行する
+  // （依存値が変わって effect が再実行されても二重に操作しない）。
+  // - enable/disable: --plugin-dir 由来や切り替え不可のものはメッセージだけ出し、それ以外は togglePlugin を呼ぶ
+  // - uninstall: アンインストール可能か確認し、可能なら確認画面（confirm-uninstall）を開く（即削除はしない）
+  // `(item): item is UnifiedPluginItem =>` は型ガード（type guard）。find の結果型を UnifiedPluginItem に絞り込む。
   const autoExecutedRef = useRef(false);
   useEffect(() => {
     if (targetPlugin && targetAction && !autoExecutedRef.current) {
@@ -276,6 +305,12 @@ export function useInstalledPluginsController(
   // ---------------------------------------------------------------------------
   // 一覧の操作
 
+  // 【補足】一覧または詳細画面での有効/無効切り替え。切り替えできないケースを順に弾いてメッセージを出す:
+  //   1. プラグイン以外（MCP サーバー等）は何もしない。未読み込み（pending）なら reload が必要と案内
+  //   2. 別スコープの同名インストールに隠されている（shadowed）
+  //   3. --plugin-dir（flag）由来でセッション限りのもの
+  //   4. canToggle === false（ポリシー等で変更不可）
+  // すべて通過したら現在の状態を反転して togglePlugin を呼ぶ。
   const handleToggle = useCallback(
     (item: UnifiedInstalledItem) => {
       if (item.type !== 'plugin') {
@@ -355,6 +390,9 @@ export function useInstalledPluginsController(
   // ---------------------------------------------------------------------------
   // アクションハンドラーを使った一覧のキー入力処理
 
+  // 【補足】一覧画面のアクション。検索入力中（isSearching）は↑↓を無効化し（false を返して他に処理を譲る）、
+  // Enter で検索入力を確定、Esc は「検索語をクリア → 検索モード終了 → ダイアログを閉じる」の順に段階的に戻る。
+  // 'edit:deleteLeft'（Backspace）は検索語の末尾 1 文字を消す。
   const listActionHandlers = useMemo(
     () => ({
       'dialog:navigate:up': () => {
@@ -528,6 +566,9 @@ export function useInstalledPluginsController(
   // ---------------------------------------------------------------------------
   // アンインストールの確認
 
+  // 【補足】アンインストール本体。deleteData が true なら、プラグインが保存した設定やデータ（API キー等）も消す
+  // （core へは keepData: !deleteData として渡す）。スコープは実際のインストール先を優先し、
+  // 不明なら設定から推定する。失敗時は詳細画面に戻してエラーを表示する。
   const handleUninstall = useCallback(
     async (deleteData: boolean) => {
       if (!detailPlugin || processing) return;
@@ -589,6 +630,9 @@ export function useInstalledPluginsController(
     [],
   );
 
+  // 【補足】確認画面の y/n 処理（2 段階）:
+  //   confirm-uninstall で y → confirm-data-cleanup へ / n → 詳細に戻る（中止）
+  //   confirm-data-cleanup で y → データごと削除 / n → データを残して削除
   const confirmFallbackHandler = useCallback(
     (key: Key): boolean | void => {
       if (key.insertable && !key.ctrl && !key.alt && !key.cmd) {
@@ -672,6 +716,8 @@ export function useInstalledPluginsController(
   };
 }
 
+// 【補足】フックの戻り値の型をそのまま型名として公開する（ReturnType で関数の戻り値型を取り出す）。
+// 戻り値のプロパティを増やしても、この型を手で書き直す必要がない。
 export type InstalledPluginsController = ReturnType<
   typeof useInstalledPluginsController
 >;

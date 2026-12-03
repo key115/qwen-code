@@ -41,7 +41,20 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: RuntimeExecutionReconciler の単体テスト。
+// RuntimeExecutionReconciler は、Broker の DB に記録されたツール実行の状態と、ワークスペース側 Worker が
+// 持つ実際の状態を突き合わせる（reconcile）クラス。Worker に status / statusV4 で問い合わせ、
+// 結果不明（UNKNOWN）の実行を解決したり、計測付き結果（resultProtocol=4）を待ったりする。
+// ここでは次の 2 点を検証する:
+//   - Broker 終了でリトライが捨てられても、待ち合わせが操作予算内でタイムアウトとして必ず終わること
+//   - 同じ実行への観測（observeExecution）が重なっても Worker への問い合わせは 1 回に集約されること
+// ExecutionObservationCooldown は「直近に問い合わせた実行をしばらく再問い合わせしない」ための仕組み。
 class RuntimeExecutionReconcilerTest {
+    // 【補足】計測付き結果の待機 measuredResult() は、Worker が executing を返す間 scheduler で再問い合わせを
+    // 予約する。ここでは scheduler をモック（予約しても何も実行しない＝リトライが捨てられた状態）にし、
+    // さらに closed=true・cancelPendingOperations()・shutdownNow() で Broker 終了を模擬する。
+    // それでも待機 future が操作予算（Duration.ofMillis(100)）経過後に TimeoutException で終わり、
+    // 呼び出し元が永遠に待たされないことを確認する（@Timeout(5) はテスト自体のハング防止）。
     @Test
     @Timeout(5)
     void droppedMeasurementRetryAfterSchedulerShutdownStillCompletesWithinTheOperationBudget() {
@@ -79,6 +92,15 @@ class RuntimeExecutionReconcilerTest {
         assertTrue(failure.getCause() instanceof TimeoutException);
     }
 
+    // 【補足】クールダウンの刻印（stamp）中に来た 2 人目の観測者が、Worker を再度呼ばずに進行中の問い合わせに
+    // 合流（join）することを確認する。@CsvSource で failed（Worker 失敗か）× measured（statusV4 か status か）
+    // の 4 通りを実行する。手順:
+    //   1. 1 人目の observeExecution() が Worker に問い合わせ、応答後に cooldown.stamp() に入る
+    //      （spy + doAnswer で stamp の中をラッチで止める）
+    //   2. その隙間に 2 人目の observeExecution() を呼ぶ → 問い合わせ回数 lookups は 1 のまま、結果は未完了
+    //   3. ラッチを解放 → 2 人とも同じ結果（または同じ例外）を受け取る
+    //   4. その後の 3 人目は完了済みクールダウンに当たり、Worker を呼ばず UNRESOLVED を返す
+    // 「予約の削除」と「クールダウンの刻印」の間に呼び出し元がすり抜けて Worker を二重に叩く競合を防ぐ検証。
     @ParameterizedTest
     @CsvSource({"false,false", "false,true", "true,false", "true,true"})
     @Timeout(15)

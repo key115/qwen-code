@@ -28,8 +28,21 @@ import { MessageType } from '../types.js';
 import { setLanguage, setLanguageAsync } from '../../i18n/index.js';
 import { SettingScope, type LoadedSettings } from '../../config/settings.js';
 
+// 【補足】このファイルの役割: useAutoAcceptIndicator / emitAutoModeEntryNotices（useAutoAcceptIndicator.ts）の単体テスト。
+// このフックは AppContainer.tsx から呼ばれ、現在の承認モード（ApprovalMode: ツール実行時にユーザー確認を
+// 求めるかの権限設定）を画面表示用に保持し、Shift+Tab（Windows では Tab も）でモードを順に切り替える。
+// 切り替え順: DEFAULT → AUTO_EDIT → AUTO → YOLO → PLAN → DEFAULT。
+// emitAutoModeEntryNotices は AUTO モード（LLM 分類器がツール呼び出しの安全性を判定して自動承認する）
+// に入ったときの案内文を出し、一度表示したら設定 ui.autoModeAcknowledged に記録して以後は出さない。
+// 検証項目: 初期値、キー操作による循環、無関係なキーで切り替わらないこと、未信頼フォルダでの拒否表示、
+// コールバック通知、案内文の多言語対応、Windows 固有の Tab 挙動。
+
+// 【補足】useKeypress を自動モック化する。キー入力ハンドラーを登録するだけのモック実装に差し替え、
+// 登録されたハンドラーを capturedUseKeypressHandler に保存して、テストから直接キー入力を流し込む。
 vi.mock('./useKeypress.js');
 
+// 【補足】コアの Config クラスだけをモック（vi.fn）に差し替え、他のエクスポート（ApprovalMode など）は本物を使う。
+// 本物の Config は初期化が重い（ファイル・ツール登録など）ため、テストでは使えない。
 vi.mock('@qwen-code/qwen-code-core', async () => {
   const actualServerModule = (await vi.importActual(
     '@qwen-code/qwen-code-core',
@@ -40,6 +53,8 @@ vi.mock('@qwen-code/qwen-code-core', async () => {
   };
 });
 
+// 【補足】モック Config インスタンスの型。フックが実際に使うのは getApprovalMode / setApprovalMode /
+// isTrustedFolder 程度だが、元のテストは Config の多くのメソッドをまとめて定義している。
 interface MockConfigInstanceShape {
   getApprovalMode: Mock<() => ApprovalMode>;
   setApprovalMode: Mock<(value: ApprovalMode) => void>;
@@ -61,6 +76,7 @@ interface MockConfigInstanceShape {
 
 type UseKeypressHandler = (key: Key) => void;
 
+// 【補足】AUTO モード案内を確認済みかどうか（ui.autoModeAcknowledged）だけを持つ設定モックを作る。
 function createMockSettings(autoModeAcknowledged: boolean): LoadedSettings {
   return {
     merged: { ui: { autoModeAcknowledged } },
@@ -73,6 +89,10 @@ describe('useAutoAcceptIndicator', () => {
   let capturedUseKeypressHandler: UseKeypressHandler;
   let mockedUseKeypress: MockedFunction<typeof useKeypress>;
 
+  // 【補足】各テスト前の準備:
+  // 1. `new Config()` が呼ばれたらモックインスタンスを返すようにする
+  // 2. setApprovalMode が呼ばれたら getApprovalMode がその値を返すように連動させる（本物の状態変化を再現）
+  // 3. useKeypress のモックが受け取ったハンドラーを保存する
   beforeEach(() => {
     vi.resetAllMocks();
 
@@ -135,6 +155,7 @@ describe('useAutoAcceptIndicator', () => {
     mockConfigInstance = new (Config as any)() as MockConfigInstanceShape;
   });
 
+  // 【補足】以下 4 件: 初期表示が Config の現在の承認モードと一致し、初回レンダーで 1 回だけ読むことを確認。
   it('should initialize with ApprovalMode.AUTO_EDIT if config.getApprovalMode returns ApprovalMode.AUTO_EDIT', () => {
     mockConfigInstance.getApprovalMode.mockReturnValue(ApprovalMode.AUTO_EDIT);
     const { result } = renderHook(() =>
@@ -183,6 +204,8 @@ describe('useAutoAcceptIndicator', () => {
     expect(mockConfigInstance.getApprovalMode).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】Shift+Tab を押すたびに DEFAULT → AUTO_EDIT → AUTO → YOLO → PLAN → DEFAULT と一周することを確認。
+  // 各ステップで Config への反映（setApprovalMode）と表示値（result.current）の両方を検証する。
   it('should cycle approval modes when Shift+Tab is pressed', () => {
     mockConfigInstance.getApprovalMode.mockReturnValue(ApprovalMode.DEFAULT);
     const { result } = renderHook(() =>
@@ -261,6 +284,10 @@ describe('useAutoAcceptIndicator', () => {
     // Ctrl+Shift+Tab is a completion-category navigation binding (#8069); it
     // must not also cycle the approval mode in Kitty-protocol terminals that
     // report the ctrl modifier on Shift+Tab.
+    //
+    // 日本語
+    // Ctrl+Shift+Tab は補完候補のカテゴリ移動に割り当てられたキー（#8069）。Shift+Tab に ctrl 修飾を
+    // 付けて報告する Kitty プロトコル対応端末で、これが承認モードの循環も同時に起こしてはならない。
     act(() => {
       capturedUseKeypressHandler({
         name: 'tab',
@@ -272,6 +299,8 @@ describe('useAutoAcceptIndicator', () => {
     expect(result.current).toBe(ApprovalMode.DEFAULT);
   });
 
+  // 【補足】Shift なしの Tab や無関係なキーの組み合わせでは切り替わらないことを確認する。
+  // ただし Windows では Tab 単独でも切り替わる仕様なので、プラットフォームで期待値を分けている。
   it('should not toggle if only one key or other keys combinations are pressed', () => {
     mockConfigInstance.getApprovalMode.mockReturnValue(ApprovalMode.DEFAULT);
     renderHook(() =>
@@ -289,6 +318,7 @@ describe('useAutoAcceptIndicator', () => {
     });
     if (process.platform === 'win32') {
       // On Windows, Tab alone toggles approval mode
+      // Windows では Tab 単独でも承認モードが切り替わる
       expect(mockConfigInstance.setApprovalMode).toHaveBeenCalled();
       mockConfigInstance.setApprovalMode.mockClear();
     } else {
@@ -337,6 +367,9 @@ describe('useAutoAcceptIndicator', () => {
     expect(mockConfigInstance.setApprovalMode).not.toHaveBeenCalled();
   });
 
+  // 【補足】/approval-mode コマンドなど、キー操作以外で Config の承認モードが変わった場合でも、
+  // 再レンダー時に読み直して表示を更新することを確認する。フックはレンダーのたびに getApprovalMode を
+  // 呼ぶので、回数 3 は「初回レンダー」「rerender」「useEffect の setState による再レンダー」の合計。
   it('should update indicator when config value changes externally (useEffect dependency)', () => {
     mockConfigInstance.getApprovalMode.mockReturnValue(ApprovalMode.DEFAULT);
     const { result, rerender } = renderHook(
@@ -361,6 +394,9 @@ describe('useAutoAcceptIndicator', () => {
     expect(mockConfigInstance.getApprovalMode).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】未信頼フォルダでは Config.setApprovalMode が特権モードへの変更を例外で拒否する。
+  // フックはその例外を捕捉し、エラー文を INFO として履歴に表示する（クラッシュさせない）ことを確認する。
+  // PLAN は特権モードではないので YOLO → PLAN は拒否されず、メッセージも出ない。
   describe('in untrusted folders', () => {
     beforeEach(() => {
       mockConfigInstance.isTrustedFolder.mockReturnValue(false);
@@ -454,6 +490,8 @@ describe('useAutoAcceptIndicator', () => {
     });
   });
 
+  // 【補足】以下 3 件: モード変更時に任意のコールバック onApprovalModeChange で新しいモードを
+  // 呼び出し元へ通知すること、未指定でも問題ないこと、複数回の変更で順に通知されることを確認する。
   it('should call onApprovalModeChange when switching to AUTO_EDIT mode', () => {
     mockConfigInstance.getApprovalMode.mockReturnValue(ApprovalMode.DEFAULT);
 
@@ -495,6 +533,7 @@ describe('useAutoAcceptIndicator', () => {
       ApprovalMode.AUTO_EDIT,
     );
     // Should not throw an error when callback is not provided
+    // コールバックが渡されていなくてもエラーを投げないこと
   });
 
   it('should handle multiple mode changes correctly', () => {
@@ -510,11 +549,13 @@ describe('useAutoAcceptIndicator', () => {
     );
 
     // Switch to AUTO_EDIT
+    // AUTO_EDIT に切り替え
     act(() => {
       capturedUseKeypressHandler({ name: 'tab', shift: true } as Key);
     });
 
     // Switch to AUTO
+    // AUTO に切り替え
     act(() => {
       capturedUseKeypressHandler({ name: 'tab', shift: true } as Key);
     });
@@ -530,6 +571,7 @@ describe('useAutoAcceptIndicator', () => {
     );
   });
 
+  // 【補足】AUTO モード案内文が i18n（多言語化）経由で英語のまま正しく出ることを確認する。
   it('should emit the localizable AUTO mode entry notice', async () => {
     await setLanguageAsync('en');
     const mockAddItem = vi.fn();
@@ -551,6 +593,9 @@ describe('useAutoAcceptIndicator', () => {
     );
   });
 
+  // 【補足】翻訳キーが読み込まれていない言語（ここでは 'ca'）では、t() がキー文字列をそのまま返して
+  // しまうため、既定の英文にフォールバックすることを確認する。言語切り替え時の警告出力（stderr）は
+  // テストの出力を汚さないようにスパイで握りつぶし、最後に元へ戻す。
   it('should fall back to readable English when the entry notice key is not loaded', async () => {
     const stderrWrite = vi
       .spyOn(process.stderr, 'write')
@@ -580,6 +625,7 @@ describe('useAutoAcceptIndicator', () => {
     }
   });
 
+  // 【補足】案内を表示したら ui.autoModeAcknowledged=true を User スコープに保存し、次回以降は出さない。
   it('should persist acknowledgement after emitting the AUTO mode entry notice', async () => {
     await setLanguageAsync('en');
     const mockAddItem = vi.fn();
@@ -605,6 +651,7 @@ describe('useAutoAcceptIndicator', () => {
     );
   });
 
+  // 【補足】確認済み（true）なら案内を出さず、設定の再保存もしない。
   it('should skip the AUTO mode entry notice after acknowledgement', async () => {
     await setLanguageAsync('en');
     const mockAddItem = vi.fn();
@@ -625,6 +672,8 @@ describe('useAutoAcceptIndicator', () => {
     expect(mockSettings.setValue).not.toHaveBeenCalled();
   });
 
+  // 【補足】現在の言語（ここでは中国語 zh）の翻訳で案内文が出ることを確認する。最後に英語へ戻して
+  // 他のテストへ影響を残さない。
   it('should emit the AUTO mode entry notice with the active locale', async () => {
     await setLanguageAsync('zh');
     try {
@@ -650,6 +699,9 @@ describe('useAutoAcceptIndicator', () => {
     }
   });
 
+  // 【補足】Windows（process.platform を書き換えて模擬）では Tab 単独でもモードが切り替わるが、
+  // 補完候補の表示中など Tab を別用途に使うべき場面では shouldBlockTab が true を返し、切り替えを止める。
+  // process.platform は通常読み取り専用なので Object.defineProperty で上書きし、最後に元へ戻す。
   it('should not cycle approval mode on Windows when shouldBlockTab returns true', () => {
     const originalPlatform = process.platform;
     Object.defineProperty(process, 'platform', {
@@ -668,6 +720,7 @@ describe('useAutoAcceptIndicator', () => {
     );
 
     // Simulate Tab key press on Windows
+    // Windows での Tab キー押下を模擬する
     act(() => {
       capturedUseKeypressHandler({
         name: 'tab',
@@ -678,8 +731,10 @@ describe('useAutoAcceptIndicator', () => {
     });
 
     // Should call shouldBlockTab to check if autocomplete is active
+    // 補完が有効かどうか確認するため shouldBlockTab が呼ばれるはず
     expect(mockShouldBlockTab).toHaveBeenCalled();
     // Should NOT cycle approval mode when shouldBlockTab returns true
+    // shouldBlockTab が true を返したときは承認モードを循環させてはならない
     expect(mockConfigInstance.setApprovalMode).not.toHaveBeenCalled();
 
     Object.defineProperty(process, 'platform', {
@@ -687,6 +742,7 @@ describe('useAutoAcceptIndicator', () => {
     });
   });
 
+  // 【補足】上の逆: shouldBlockTab が false なら Windows の Tab で AUTO_EDIT へ切り替わる。
   it('should cycle approval mode on Windows when shouldBlockTab returns false', () => {
     const originalPlatform = process.platform;
     Object.defineProperty(process, 'platform', {
@@ -705,6 +761,7 @@ describe('useAutoAcceptIndicator', () => {
     );
 
     // Simulate Tab key press on Windows
+    // Windows での Tab キー押下を模擬する
     act(() => {
       capturedUseKeypressHandler({
         name: 'tab',
@@ -715,8 +772,10 @@ describe('useAutoAcceptIndicator', () => {
     });
 
     // Should call shouldBlockTab to check if autocomplete is active
+    // 補完が有効かどうか確認するため shouldBlockTab が呼ばれるはず
     expect(mockShouldBlockTab).toHaveBeenCalled();
     // Should cycle approval mode when shouldBlockTab returns false
+    // shouldBlockTab が false を返したときは承認モードを循環させるはず
     expect(mockConfigInstance.setApprovalMode).toHaveBeenCalledWith(
       ApprovalMode.AUTO_EDIT,
     );

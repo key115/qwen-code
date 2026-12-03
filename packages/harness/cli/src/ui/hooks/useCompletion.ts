@@ -13,6 +13,11 @@ import {
 } from '../components/SuggestionsDisplay.js';
 import { calculateCenteredWindow } from '../utils/calculateCenteredWindow.js';
 
+// 【補足】このファイルの役割: 補完候補ドロップダウンの「汎用の状態」（候補一覧、選択中の位置、表示開始位置、
+// 読み込み中フラグ、完全一致フラグ）と、上下キーでの選択移動を提供する基礎フック。
+// - 呼び出し元: useCommandCompletion.tsx（入力欄の補完）、useReverseSearchCompletion.tsx（Ctrl+R の履歴検索）、
+//   components/shared/DirectoryPathInput.tsx、components/permissions/PermissionRuleInput.tsx など。
+// - 候補を「どう集めるか」は持たず、各呼び出し元が setSuggestions() で候補を入れる設計。
 export interface UseCompletionReturn {
   suggestions: Suggestion[];
   activeSuggestionIndex: number;
@@ -57,6 +62,10 @@ export function useCompletion(): UseCompletionReturn {
     setIsPerfectMatch(false);
   }, []);
 
+  // 【補足】上下移動は端で反対側へ回り込む（先頭で上 → 末尾、末尾で下 → 先頭）。
+  // 表示できるのは MAX_SUGGESTIONS_TO_SHOW 件までなので、calculateCenteredWindow() で
+  // 選択中の候補が見える位置に表示開始位置（visibleStartIndex）を調整する。
+  // setState に関数を渡す形（prev => next）は、最新の state を基準に更新するための React の定番の書き方。
   const navigateUp = useCallback(() => {
     const len = suggestionsLengthRef.current;
     if (len === 0) return;

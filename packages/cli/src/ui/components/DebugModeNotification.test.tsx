@@ -4,12 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: <DebugModeNotification />（DebugModeNotification.tsx）のテスト。
+// デバッグモード（--debug など）で起動したときに「Debug mode enabled」と、デバッグログの書き込み先パスを
+// 表示する部品。環境変数 QWEN_DEBUG_LOG_FILE でファイルへのログ出力が無効にされている場合は、
+// パスの代わりに「無効化されている」旨を表示することを検証する。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'ink-testing-library';
 import type { Config } from '@qwen-code/qwen-code-core';
 import { ConfigContext } from '../contexts/ConfigContext.js';
 import { DebugModeNotification } from './DebugModeNotification.js';
 
+// 【補足】コアパッケージ全体をモックし、この部品が使う関数だけを用意する（本物を読み込まないので高速・副作用なし）。
+// isDebugLogFileEnabled は本物と同じ判定（'0' / 'false' / 'off' / 'no' / 空なら無効）を簡易に再現している。
 vi.mock('@qwen-code/qwen-code-core', () => ({
   createDebugLogger: () => ({
     isEnabled: () => false,
@@ -31,6 +37,7 @@ vi.mock('@qwen-code/qwen-code-core', () => ({
 }));
 
 describe('DebugModeNotification', () => {
+  // 【補足】テストで環境変数を書き換えるので、元の値を保存しておき afterEach で戻す。
   const previousDebugLogFileEnv = process.env['QWEN_DEBUG_LOG_FILE'];
 
   afterEach(() => {
@@ -41,6 +48,7 @@ describe('DebugModeNotification', () => {
     }
   });
 
+  // 【補足】デバッグモード有効・固定セッション ID の Config を Provider で注入して描画するヘルパー。
   function renderNotification() {
     const config = {
       getDebugMode: () => true,

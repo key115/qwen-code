@@ -2,6 +2,10 @@ package com.alibaba.acp.sdk.protocol.domain.content.block;
 
 import com.alibaba.fastjson2.annotation.JSONType;
 
+// 【補足】このファイルの役割: 音声を表す ContentBlock（"type":"audio"）。
+// data は Base64 エンコードした音声データ、mimeType は形式（例: "audio/wav"）。
+// @JSONType(typeKey = "type", typeName = "audio") により、JSON の type が "audio" のとき
+// fastjson2 がこのクラスを選んでデシリアライズする。
 @JSONType(typeKey = "type", typeName = "audio")
 public class AudioContent extends ContentBlock {
     private String data;

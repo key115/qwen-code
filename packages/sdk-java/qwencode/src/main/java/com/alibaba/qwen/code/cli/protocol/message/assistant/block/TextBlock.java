@@ -1,5 +1,8 @@
 package com.alibaba.qwen.code.cli.protocol.message.assistant.block;
 
+// 【補足】このファイルの役割: アシスタント応答のうち、ユーザーに見せる普通のテキスト部分（type="text"）を表すブロック。
+// ContentBlock を継承し、getContentOfAssistant() でテキスト本文を返す。
+
 import com.alibaba.fastjson2.annotation.JSONType;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.TextAssistantContent;
 
@@ -50,7 +53,7 @@ public class TextBlock extends ContentBlock<String> implements TextAssistantCont
         this.text = text;
     }
 
-    /** {@inheritDoc} */
+    /** {@inheritDoc} （親クラス/インターフェースの説明を継承する） */
     @Override
     public String getContentOfAssistant() {
         return text;

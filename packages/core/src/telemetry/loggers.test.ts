@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: loggers.ts の log*() 関数群（テレメトリイベントの振り分け）の単体テスト。
+// loggers.ts の各関数は 1 つのイベントを複数の出力先（シンク, sink）へ送る:
+//   - OpenTelemetry のログレコード（logs.getLogger().emit()）… ここでは mockLogger.emit で捕捉
+//   - metrics.ts のメトリクス記録 … vi.spyOn(metrics, ...) で捕捉
+//   - QwenLogger（利用統計（usage statistics）の RUM 送信）… QwenLogger.prototype や getInstance をスパイ
+//   - uiTelemetryService（/stats などセッション内統計）… mockUiEvent.addEvent で捕捉
+//   - ChatRecordingService（セッション記録ファイル。再開時に統計を復元）… withRecording() 等で捕捉
+// 各テストは「どのシンクに・どの属性で届くか」「機密情報（プロンプト本文・パス等）を出さないか」
+// 「テレメトリ無効時や内部用プロンプトでは送らないか」を検証する。
 import { logs } from '@opentelemetry/api-logs';
 import { SemanticAttributes } from '@opentelemetry/semantic-conventions';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
@@ -137,11 +146,13 @@ import * as uiTelemetry from './uiTelemetry.js';
 import { makeFakeConfig } from '../test-utils/config.js';
 import { runWithChatRecordingSuppressed } from '../utils/chat-recording-suppression-context.js';
 
+// 【補足】呼ぶと例外を投げる関数を返すヘルパー。シンクの失敗を模擬するのに使う。
 const throwing = (message: string) => () => {
   throw new Error(message);
 };
 
 describe('loggers', () => {
+  // 【補足】OTel の Logger のモック。logs.getLogger() がこれを返すようにし、emit() に渡されたログレコードを検証する。
   const mockLogger = {
     emit: vi.fn(),
     enabled: vi.fn().mockReturnValue(true),
@@ -152,11 +163,13 @@ describe('loggers', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // 【補足】既定では「OTel SDK 初期化済み」とみなす。個別テストで false に差し替えて SDK 無効時の挙動を見る。
     vi.spyOn(sdk, 'isTelemetrySdkInitialized').mockReturnValue(true);
     vi.spyOn(logs, 'getLogger').mockReturnValue(mockLogger);
     vi.spyOn(uiTelemetry.uiTelemetryService, 'addEvent').mockImplementation(
       mockUiEvent.addEvent,
     );
+    // 【補足】時刻を固定し、event.timestamp を常に TS にして属性を完全一致で比較できるようにする。
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2025-01-01T00:00:00.000Z'));
   });
@@ -166,6 +179,7 @@ describe('loggers', () => {
   });
 
   const TS = '2025-01-01T00:00:00.000Z';
+  // 【補足】emit() が「共通属性（session.id / event.name / event.timestamp）＋ 指定属性」で過不足なく呼ばれたことを確認するヘルパー。
   const expectEmitted = (
     body: string,
     eventName: string,
@@ -181,6 +195,7 @@ describe('loggers', () => {
         ...attributes,
       },
     });
+  // 【補足】リクエスト時点のセッション ID スナップショット（'request-session-id'）が session.id に使われたことを確認する。
   const expectRequestSessionId = () =>
     expect(mockLogger.emit).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -190,18 +205,21 @@ describe('loggers', () => {
       }),
     );
   // A hand-rolled config exposing exactly these getters.
+  // 指定した getter だけを持つ手作りの Config を返す。
   const cfg = (getters: Record<string, () => unknown> = {}) =>
     ({
       getSessionId: () => 'test-session-id',
       getUsageStatisticsEnabled: () => true,
       ...getters,
     }) as unknown as Config;
+  // 【補足】テレメトリ有効・プロンプト記録有効の共通 getter 群。
   const TELEMETRY_GETTERS = {
     getTargetDir: () => 'target-dir',
     getTelemetryEnabled: () => true,
     getTelemetryLogPromptsEnabled: () => true,
   };
   // Usage statistics off; the chat recording service is the returned spy.
+  // 利用統計はオフ。返り値の record スパイがチャット記録サービス（ChatRecordingService）の recordUiTelemetryEvent になる。
   const withRecording = (record = vi.fn()) => ({
     record,
     config: cfg({
@@ -209,6 +227,7 @@ describe('loggers', () => {
       getChatRecordingService: () => ({ recordUiTelemetryEvent: record }),
     }),
   });
+  // 【補足】ApiErrorEvent を作るヘルパー。promptId によって内部用プロンプトかどうかが変わる。
   const apiError = (promptId: string, errorMessage = 'test error') =>
     new ApiErrorEvent({
       model: 'test-model',
@@ -217,6 +236,8 @@ describe('loggers', () => {
       errorMessage,
     });
 
+  // 【補足】ワークフロー実行（複数エージェントを並行実行する仕組み）の結果イベントに、
+  // 起動・完了・失敗・キャッシュ利用・再起動（respawn）の各エージェント数が属性として載ること。
   it('publishes the workflow outcome and resume counters', () => {
     const config = makeFakeConfig({ sessionId: 'test-session-id' });
     logWorkflowRun(
@@ -247,12 +268,14 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】会話履歴の圧縮イベント。QwenLogger と OTel メトリクスの両方に送られる。
   describe('logChatCompression', () => {
     beforeEach(() => {
       vi.spyOn(metrics, 'recordChatCompressionMetrics');
       vi.spyOn(QwenLogger.prototype, 'logChatCompressionEvent');
     });
 
+    // 【補足】イベントオブジェクトがそのまま QwenLogger に渡される。
     it('logs the chat compression event to QwenLogger', () => {
       const mockConfig = makeFakeConfig({ sessionId: 'test-session-id' });
 
@@ -270,6 +293,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】OTel メトリクスにはトークン数（圧縮前後）だけを渡す。
     it('records the chat compression event to OTEL', () => {
       const mockConfig = makeFakeConfig({ sessionId: 'test-session-id' });
 
@@ -288,6 +312,8 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】モデル出力から単独の閉じタグ（例: </think>）を除去したことを記録するイベント。
+  // 応答本文・推論内容・ツール名・引数のような機密になりうる情報を含めないことを確認する。
   describe('logProtocolTagSanitized', () => {
     it('emits a privacy-safe handled event to QwenLogger and OpenTelemetry', () => {
       const config = makeFakeConfig({ sessionId: 'test-session-id' });
@@ -322,6 +348,8 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】メモリー想起（memory recall）イベント。#13003 実験（一意で強いヒットがあればセレクターを省略する）の
+  // 有効/無効で、メトリクスに selector_skipped 次元を付けるかが変わる。実験フラグは環境変数で切り替える。
   describe('logMemoryRecall', () => {
     const SKIP_SELECTOR_EXPERIMENT_ENV =
       RECALL_SKIP_SELECTOR_ON_UNIQUE_STRONG_HIT_ENV;
@@ -340,10 +368,13 @@ describe('loggers', () => {
       vi.spyOn(metrics, 'recordMemoryRecallMetrics');
     });
 
+    // 【補足】環境変数はプロセス全体で共有されるので、テスト後に必ず消して他テストへ漏らさない。
     afterEach(() => {
       delete process.env[SKIP_SELECTOR_EXPERIMENT_ENV];
     });
 
+    // 【補足】実験無効時はメトリクスに selector_skipped を付けない（既存の時系列を分裂させないため）。
+    // ログレコードの属性には残る。
     it('keeps selector_skipped off the recall metrics while the #13003 experiment is disabled', () => {
       delete process.env[SKIP_SELECTOR_EXPERIMENT_ENV];
       const config = makeFakeConfig({ sessionId: 'test-session-id' });
@@ -359,12 +390,14 @@ describe('loggers', () => {
         },
       );
       // Only the metric dimensions are gated on the experiment.
+      // 実験フラグで制御されるのはメトリクスの次元だけ（ログ属性は対象外）。
       expect(mockLogger.emit).toHaveBeenCalledWith({
         body: 'Memory recall: strategy=heuristic. Selected 1/3 docs.',
         attributes: expect.objectContaining({ selector_skipped: false }),
       });
     });
 
+    // 【補足】実験有効時は true / false のどちらもメトリクスとログの両方に残す（false は対照群として必要）。
     it.each([true, false])(
       'preserves selector_skipped=%s while enabled',
       (skipped) => {
@@ -389,14 +422,18 @@ describe('loggers', () => {
       },
     );
 
+    // 【補足】判定自体が無かった想起（レガシーモード）では、実験有効時でも selector_skipped を付けない。
     it('omits selector_skipped when the recall had no skip decision', () => {
       // Legacy-mode recalls never reach the skip guard; stamping a constant
       // `false` there would mix a no-decision series into the experiment's
       // control arm.
+      // レガシーモードの想起はスキップ判定に到達しない。そこで定数の `false` を付けると、
+      // 「判定なし」の系列が実験の対照群に混ざってしまう。
       process.env[SKIP_SELECTOR_EXPERIMENT_ENV] = '1';
       const config = makeFakeConfig({ sessionId: 'test-session-id' });
       const event = makeRecallEvent(false);
       // The producer leaves the field unset for a legacy recall.
+      // 生成側はレガシーの想起ではこのフィールドを未設定のままにする。
       event.selector_skipped = undefined;
 
       logMemoryRecall(config, event);
@@ -415,11 +452,14 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】メモリー想起結果の配送（delivery）イベント。どの経路で届いたか／破棄されたかを記録する。
   describe('logMemoryRecallDelivery', () => {
     beforeEach(() => {
       vi.spyOn(metrics, 'recordMemoryRecallDeliveryMetrics');
     });
 
+    // 【補足】ログには集計用の属性だけを載せ、メモリー本文・クエリ・ファイルパス等を含めないこと（正規表現で否定検証）。
+    // メトリクスには docs_selected 等を除いた低カーディナリティの属性だけを渡す。
     it('emits low-cardinality delivery telemetry without memory content or paths', () => {
       const config = makeFakeConfig({ sessionId: 'test-session-id' });
       const event = new MemoryRecallDeliveryEvent({
@@ -465,6 +505,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】実際に配送された（破棄されていない）場合は discard_reason をメトリクス属性に含めない。
     it('omits discard_reason from metrics payload for delivered memory', () => {
       const config = makeFakeConfig({ sessionId: 'test-session-id' });
       const event = new MemoryRecallDeliveryEvent({
@@ -489,7 +530,9 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】メモリー検索・メタデータ移行・想起モード切り替えのイベント。いずれも件数や所要時間などの集計値だけを記録する。
   describe('memory migration telemetry', () => {
+    // 【補足】検索クエリやキーワード、ファイルパスがログに含まれないこと。
     it('records aggregate memory search telemetry without query content', () => {
       const config = makeFakeConfig({ sessionId: 'test-session-id' });
 
@@ -519,6 +562,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】移行処理の件数・トークン消費などを記録し、メモリーファイル名やハッシュは含めないこと。
     it('records aggregate migration cost without memory content', () => {
       const config = makeFakeConfig({ sessionId: 'test-session-id' });
       logMemoryMigration(
@@ -556,6 +600,7 @@ describe('loggers', () => {
       ).not.toMatch(/keyword|memory-file|sourceHash|relativePath|content/i);
     });
 
+    // 【補足】モード遷移（legacy → structured）の結果だけを記録し、リビジョンやパスなどの識別子は含めないこと。
     it('records recall mode transition outcomes without corpus identifiers', () => {
       const config = makeFakeConfig({ sessionId: 'test-session-id' });
       logMemoryRecallModeTransition(
@@ -584,6 +629,8 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】セッション開始時の CLI 設定イベント。logStartSession() は session.start とは別に CLI 設定のレコードも出す。
+  // 設定値（モデル、サンドボックス、承認モード、MCP サーバー名など）が属性に変換されることを確認する。
   describe('logCliConfiguration', () => {
     it('should log the cli configuration', () => {
       const mockConfig = {
@@ -642,9 +689,13 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】セッション開始・終了の標準レコード（session.start / session.end）の検証。
   describe('session lifecycle wiring', () => {
     // Distinct session ids per case: emitSessionStart is idempotent per id,
     // and the module-level guard persists across tests in this file.
+    // ケースごとに異なるセッション ID を使う: emitSessionStart は ID ごとに冪等（1 回しか出さない）で、
+    // そのモジュールレベルのガードはこのファイル内のテスト間で持続するため。
+    // 【補足】session.start には直前のセッション ID（session.previous_id）が系譜（lineage）として付く（/resume 等での引き継ぎ）。
     it('logStartSession emits the standard session.start record with lineage', () => {
       const mockConfig = makeFakeConfig({
         sessionId: 'lifecycle-start-session',
@@ -675,6 +726,8 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】SDK 未初期化時は何も出さず、さらに「1 回だけ出す」ためのトークンも消費しないこと。
+    // 消費してしまうと、SDK 初期化後に session.start が二度と出なくなる。
     it('does not emit or consume the session.start idempotency token while the SDK is uninitialized', () => {
       vi.spyOn(sdk, 'isTelemetrySdkInitialized').mockReturnValue(false);
       const mockConfig = makeFakeConfig({ sessionId: 'suppressed-session' });
@@ -686,6 +739,8 @@ describe('loggers', () => {
 
       // The suppressed start must not consume the one-shot token: once the
       // SDK settles, the settle-time catch-up still emits the record.
+      // 抑止された開始イベントで一回限りのトークンを消費してはならない: SDK の初期化が落ち着けば、
+      // その時点の追いつき処理（catch-up）で引き続きレコードを出す。
       vi.spyOn(sdk, 'isTelemetrySdkInitialized').mockReturnValue(true);
       logStartSession(mockConfig, new StartSessionEvent(mockConfig));
 
@@ -698,8 +753,10 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】ループ検出（同じツール呼び出しの繰り返し等）イベント。
   describe('logLoopDetected', () => {
     // Runs `check` with QwenLogger.getInstance stubbed, restoring it after.
+    // QwenLogger.getInstance をスタブ化した状態で `check` を実行し、終了後に元へ戻す。
     const withLoopSink = (
       check: (sink: Mock, event: LoopDetectedEvent, config: Config) => void,
     ) => {
@@ -731,6 +788,7 @@ describe('loggers', () => {
       }));
   });
 
+  // 【補足】ユーザープロンプトのイベント。プロンプト本文はプロンプト記録が有効な場合だけ属性に含める。
   describe('logUserPrompt', () => {
     const mockConfig = cfg({
       getTelemetryEnabled: () => true,
@@ -764,6 +822,7 @@ describe('loggers', () => {
         },
       ));
 
+    // 【補足】モデルが指定されていれば（例: 入力内でのモデル上書き）model 属性が付く。
     it('should include the model attribute when set (e.g. inline override)', () =>
       expectPromptLogged(
         mockConfig,
@@ -782,6 +841,7 @@ describe('loggers', () => {
         },
       ));
 
+    // 【補足】getTelemetryLogPromptsEnabled() が false なら prompt 属性を含めない（プライバシー保護）。
     it('should not log prompt if disabled', () =>
       expectPromptLogged(
         cfg({
@@ -798,6 +858,8 @@ describe('loggers', () => {
       ));
   });
 
+  // 【補足】API 応答イベント。OTel ログ・メトリクス（応答時間・トークン数）・UI 統計・トークン使用量サービスへ送られる。
+  // tokenUsageService はトークン使用量の永続記録で、ここではモックして呼び出しの有無だけを確認する。
   describe('logApiResponse', () => {
     const mockConfig = cfg({
       ...TELEMETRY_GETTERS,
@@ -822,6 +884,7 @@ describe('loggers', () => {
       ).mockImplementation(() => undefined);
     });
 
+    // 【補足】すべてのフィールドが OTel 属性に変換され、出力トークン数がメトリクスに、イベント全体が UI 統計に渡ること。
     it('should log an API response with all fields', () => {
       const usageData: GenerateContentResponseUsageMetadata = {
         promptTokenCount: 17,
@@ -886,6 +949,7 @@ describe('loggers', () => {
       ).toHaveBeenCalledWith(mockConfig, event);
     });
 
+    // 【補足】第 3 引数でリクエスト時点のセッション ID を渡すと、現在のセッション ID ではなくそれが使われる（途中でセッションが切り替わっても正しく紐づける）。
     it('uses the request session snapshot when provided', () => {
       logApiResponse(
         mockConfig,
@@ -901,6 +965,8 @@ describe('loggers', () => {
       expectRequestSessionId();
     });
 
+    // 【補足】サブエージェントのタスク ID・タスク名・最初の可視出力までの時間は UI 統計にだけ渡し、外部に送る OTel 属性には含めない。
+    // タスク名には利用者の作業内容が含まれうるため（subagent_name のような種類名は OTel にも残る）。
     it('keeps task identity and the first visible offset local to UI telemetry', () => {
       const event = new ApiResponseEvent(
         'test-response-id',
@@ -946,6 +1012,7 @@ describe('loggers', () => {
         { promptTokenCount: 1, candidatesTokenCount: 2 },
       );
 
+    // 【補足】内部用プロンプト（候補提案・フォーク・投機実行・セッションタイトル生成など）でも、実際に消費したトークンは記録する。
     it.each([
       'prompt_suggestion',
       'forked_query',
@@ -960,6 +1027,7 @@ describe('loggers', () => {
       ).toHaveBeenCalledWith(mockConfig, event);
     });
 
+    // 【補足】ただし利用統計が無効なら内部用プロンプトでもトークン使用量を記録しない。
     it.each([
       'prompt_suggestion',
       'forked_query',
@@ -976,6 +1044,7 @@ describe('loggers', () => {
       ).not.toHaveBeenCalled();
     });
 
+    // 【補足】通常のプロンプトでも利用統計が無効なら記録しない。
     it('does not record token usage when usage statistics are disabled', () => {
       const configWithUsageStatsDisabled = {
         ...mockConfig,
@@ -993,8 +1062,11 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】内部用プロンプト ID の API 応答はチャット記録（セッション履歴ファイル）に書かない。
+  // 利用者が送ったものではないので、再開時の統計に混ぜないため。UI 統計には送る。
   describe('logApiResponse skips chatRecordingService for internal prompt IDs', () => {
     // Logs a response through a recording config; returns the recording spy.
+    // 記録用 Config 経由で応答をログに出し、記録スパイを返す。
     const logResponse = (promptId: string, run = (fn: () => void) => fn()) => {
       const { record, config } = withRecording();
       run(() =>
@@ -1023,6 +1095,7 @@ describe('loggers', () => {
       expect(logResponse('user_query')).toHaveBeenCalled();
     });
 
+    // 【補足】logApiError でもリクエスト時点のセッション ID スナップショットが使われること。
     it('uses the request session snapshot when provided', () => {
       logApiError(
         makeFakeConfig({ sessionId: 'current-session-id' }),
@@ -1033,6 +1106,7 @@ describe('loggers', () => {
       expectRequestSessionId();
     });
 
+    // 【補足】runWithChatRecordingSuppressed() の中（利用者に見せない隠れた実行）では通常のプロンプトでもチャット記録に書かない。
     it('suppresses chatRecordingService writes inside hidden runs', () => {
       expect(
         logResponse('user_query', runWithChatRecordingSuppressed),
@@ -1041,6 +1115,7 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】API エラーでも同様に、内部用プロンプトはチャット記録に書かない。
   describe('logApiError skips chatRecordingService for internal prompt IDs', () => {
     const logError = (promptId: string) => {
       const { record, config } = withRecording();
@@ -1059,8 +1134,9 @@ describe('loggers', () => {
       expect(logError('user_query')).toHaveBeenCalled();
     });
 
+    // 【補足】API エラーは apiActivityTracker（デーモンのヘルス表示用のグローバルなカウンター）にも数えられる。
     it('increments the api-activity error counter for the daemon health chart', () => {
-      apiActivityTracker.drain(); // isolate from other cases (global singleton)
+      apiActivityTracker.drain(); // isolate from other cases (global singleton) （グローバルなシングルトンなので、他のケースと切り離すため先に空にする）
       logApiError(
         makeFakeConfig({ sessionId: 'test-session-id' }),
         apiError('user_query', 'boom'),
@@ -1077,10 +1153,12 @@ describe('loggers', () => {
       );
       // The daemon health chart is independent of OTel export state — the
       // counter is bumped before the SDK guard, mirroring logApiRetry.
+      // デーモンのヘルス表示は OTel のエクスポート状態とは独立している — logApiRetry と同様に、カウンターは SDK のガードより前で加算される。
       expect(apiActivityTracker.peek().errors).toBe(1);
     });
   });
 
+  // 【補足】API リクエストイベント。request_text（リクエスト本文）は渡された場合だけ属性に含める。
   describe('logApiRequest', () => {
     const mockConfig = cfg(TELEMETRY_GETTERS);
 
@@ -1124,6 +1202,7 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】フォールバックモデル（flash）への切り替えイベント。
   describe('logFlashFallback', () => {
     it('should log flash fallback event', () => {
       logFlashFallback(cfg(), new FlashFallbackEvent(AuthType.USE_VERTEX_AI));
@@ -1134,6 +1213,7 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】Goal（長時間タスクの目標）の状態遷移イベント。OTel ログ・QwenLogger・メトリクスに送られる。
   describe('logGoalState', () => {
     const mockConfig = cfg({
       getTelemetryMetricsIncludeSessionId: () => false,
@@ -1175,6 +1255,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】OTel SDK が無効でも分析用シンク（QwenLogger）には届く。OTel への emit だけが止まる。
     it('still reaches the analytics sink when the OpenTelemetry SDK is off', () => {
       vi.spyOn(sdk, 'isTelemetrySdkInitialized').mockReturnValue(false);
       const event = makeGoalStateEvent({
@@ -1192,6 +1273,7 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】ripgrep（高速 grep ツール）が使えず通常の grep にフォールバックしたイベント。
   describe('logRipgrepFallback', () => {
     beforeEach(() => {
       vi.spyOn(QwenLogger.prototype, 'logRipgrepFallbackEvent');
@@ -1220,6 +1302,8 @@ describe('loggers', () => {
       expectFallbackLogged('rg not found'));
   });
 
+  // 【補足】ripgrep 実行時の一時的な失敗（EAGAIN 等）からの回復イベント。
+  // 検索パターン・パス・出力内容などを含めないこと（プライバシー保護）。
   describe('logRipgrepRuntimeRecovery', () => {
     const mockConfig = cfg();
 
@@ -1258,6 +1342,7 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】スキル（Skill: 再利用可能な手順書）起動イベント。
   describe('logSkillLaunch', () => {
     const mockConfig = cfg();
 
@@ -1289,6 +1374,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】OTel SDK 未初期化でも QwenLogger には転送される。
     it('forwards to QwenLogger even when OTLP SDK is not initialized', () => {
       vi.spyOn(sdk, 'isTelemetrySdkInitialized').mockReturnValue(false);
       const event = new SkillLaunchEvent('another-skill', false, 'prompt-id-7');
@@ -1302,7 +1388,12 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】ツール呼び出しイベント（最も重要なイベント）。coreToolScheduler.ts からツール実行完了時に呼ばれる。
+  // loggers.ts はまず normalizeToolCallEvent() でイベントを正規化（空のツール名を 'unknown_tool' に、
+  // 未分類エラーに error_type を補う、キャンセル時のエラーを消す 等）し、その結果を全シンクへ同じ形で送る。
   describe('logToolCall', () => {
+    // 【補足】cfg1 / cfg2 は LlmClient と ToolRegistry を生成するための Config。cfg1 は ToolRegistry 用の最小構成、
+    // cfg2 は LlmClient 用。どちらもテスト対象の挙動ではなく、依存オブジェクトを組み立てるためだけに使う。
     const cfg1 = {
       getSessionId: () => 'test-session-id',
       getTargetDir: () => 'target-dir',
@@ -1348,6 +1439,7 @@ describe('loggers', () => {
       recordToolExecutionMetrics: vi.fn(),
     };
 
+    // 【補足】メトリクスと QwenLogger はモックにし、呼ばれた引数だけを検証する。mockLogger.emit は前テストの履歴を消す。
     beforeEach(() => {
       vi.spyOn(metrics, 'recordToolCallMetrics').mockImplementation(
         mockMetrics.recordToolCallMetrics,
@@ -1361,6 +1453,7 @@ describe('loggers', () => {
       mockLogger.emit.mockReset();
     });
 
+    // 【補足】diff 統計（モデル/ユーザーが追加・削除した行数・文字数）のサンプル値。編集系ツールのメタデータとして使う。
     const DIFF_STAT = {
       model_added_lines: 1,
       model_removed_lines: 2,
@@ -1372,6 +1465,7 @@ describe('loggers', () => {
       user_removed_chars: 8,
     };
     // An event literal, as handed over by producers other than ToolCallEvent.
+    // ToolCallEvent 以外の生成元から渡される、イベントのオブジェクトリテラル。
     const rawEvent = (fields: Partial<ToolCallEvent>) =>
       ({
         'event.name': 'tool_call',
@@ -1380,16 +1474,19 @@ describe('loggers', () => {
         tool_type: 'native',
         ...fields,
       }) as ToolCallEvent;
+    // 【補足】チャット記録サービスを持つ Config を作る。recordUiTelemetryEvent に例外を投げる関数を渡すと、シンク失敗を模擬できる。
     const recordingConfig = (recordUiTelemetryEvent: unknown = vi.fn()) =>
       ({
         ...mockConfig,
         getChatRecordingService: () => ({ recordUiTelemetryEvent }),
       }) as unknown as Config;
+    // 【補足】ツール実行結果カウンター（execution_status 属性）が期待値で記録されたことを確認する。
     const expectExecutionMetric = (config: Config, execution_status: string) =>
       expect(mockMetrics.recordToolExecutionMetrics).toHaveBeenCalledWith(
         config,
         { execution_status, tool_type: 'native' },
       );
+    // 【補足】正規化後のイベントが QwenLogger と UI 統計の両方に同じ形で渡されたことを確認する。
     const expectQwenAndUiEvents = (normalized: unknown) => {
       expect(QwenLogger.prototype.logToolCallEvent).toHaveBeenCalledWith(
         normalized,
@@ -1399,6 +1496,7 @@ describe('loggers', () => {
         'test-session-id',
       );
     };
+    // 【補足】request() / response() は ToolCallRequestInfo / ToolCallResponseInfo のテストデータを作るファクトリ。
     const request = (
       prompt_id: string,
       fields: Partial<ToolCallRequestInfo> = {},
@@ -1422,6 +1520,7 @@ describe('loggers', () => {
       ...fields,
       executionStatus,
     });
+    // 【補足】CompletedToolCall から ToolCallEvent を作って logToolCall() に渡し、イベントを返す。
     const logCall = (call: CompletedToolCall, config = mockConfig) => {
       const event = new ToolCallEvent(call);
       logToolCall(config, event);
@@ -1429,6 +1528,9 @@ describe('loggers', () => {
     };
     // Checks the OTel record of a `test-call-id` call built by `request()`
     // and, unless `otelOnly`, its legacy metric and UI event.
+    // `request()` で作った `test-call-id` の呼び出しについて OTel レコードを確認し、
+    // `otelOnly` でなければレガシーのメトリクスと UI イベントも確認する。
+    // 【補足】function_args は 2 スペースインデントの JSON 文字列に変換される。
     const expectToolCallLogged = (
       event: ToolCallEvent,
       body: string,
@@ -1480,6 +1582,8 @@ describe('loggers', () => {
       );
     };
 
+    // 【補足】未分類エラーの正規化を検証する。入力は「ツール名が空白」「status=error なのに success=true」「error_type が空白」という不整合な状態。
+    // 正規化後は ツール名 'unknown_tool'、success=false、error_type 補完 となり、その同じ値が OTel・メトリクス・QwenLogger・UI・チャット記録の全てに届くこと。
     it('normalizes an unclassified error before every consumer', () => {
       const recordUiTelemetryEvent = vi.fn();
       const configWithRecording = recordingConfig(recordUiTelemetryEvent);
@@ -1532,12 +1636,14 @@ describe('loggers', () => {
         },
       );
       expectExecutionMetric(configWithRecording, 'unknown');
+      // 【補足】正規化は元のイベントを書き換えない（コピーを作る）。呼び出し元が持つイベントオブジェクトへの副作用を防ぐため。
       expect(event).not.toHaveProperty('execution_status');
       expect(event.function_name).toBe('   ');
       expect(event.success).toBe(true);
       expect(event.error_type).toBe(' ');
     });
 
+    // 【補足】スケジューラーが計測したツールの開始時刻（startTime）が started_at_ms として UI 統計とチャット記録に渡ること。
     it('records when the call started, as the scheduler measured it', () => {
       const recordUiTelemetryEvent = vi.fn();
       logCall(
@@ -1572,6 +1678,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】一度も開始されなかった（not_started の）キャンセル呼び出しには開始時刻を付けない。
     it('records no start for a call that never started', () => {
       const call: CompletedToolCall = {
         status: 'cancelled',
@@ -1591,6 +1698,8 @@ describe('loggers', () => {
       expect(new ToolCallEvent(call).started_at_ms).toBeUndefined();
     });
 
+    // 【補足】最終結果がキャンセルなら、途中で付いたエラー情報（error / error_type）を消し、success=false にする。
+    // キャンセルをツールの失敗として集計しないため。元のイベントは変更されない。
     it('clears call errors when cancellation is the final outcome', () => {
       const event = rawEvent({
         function_name: 'shell',
@@ -1611,6 +1720,7 @@ describe('loggers', () => {
       expect(event.error).toBe('cancelled by user');
     });
 
+    // 【補足】空白だけでなければ、前後に空白があってもツール名はそのまま（trim しない）。
     it('preserves a nonblank function name byte-for-byte', () => {
       const event = rawEvent({
         function_name: '  padded_tool  ',
@@ -1625,6 +1735,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】呼び出し元が明示的に分類した error_type（EXECUTION_FAILED 等）は上書きしない。OTel には error.type（セマンティック規約のキー）としても載る。
     it('preserves an explicitly classified error type', () => {
       logToolCall(
         mockConfig,
@@ -1651,6 +1762,7 @@ describe('loggers', () => {
       });
     });
 
+    // 【補足】execution_status を持たない古い形式のイベントは 'unknown' として扱い、全シンクで一貫させる。
     it('normalizes a missing execution_status to unknown end-to-end', () => {
       const configWithRecording = recordingConfig();
       const event = rawEvent({
@@ -1673,6 +1785,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】成功・キャンセルで終わった呼び出しに残っている古いエラー情報は消し、success も status に合わせて補正する。
     it.each([
       { status: 'success' as const, expectedSuccess: true },
       { status: 'cancelled' as const, expectedSuccess: false },
@@ -1712,6 +1825,7 @@ describe('loggers', () => {
       },
     );
 
+    // 【補足】OTel SDK が無効でも、QwenLogger と UI 統計には正規化済みのイベントが届く。OTel ログとメトリクスは送らない。
     it('normalizes non-OTel consumers when the SDK is disabled', () => {
       vi.spyOn(sdk, 'isTelemetrySdkInitialized').mockReturnValue(false);
       logToolCall(
@@ -1739,6 +1853,9 @@ describe('loggers', () => {
       expect(mockMetrics.recordToolExecutionMetrics).not.toHaveBeenCalled();
     });
 
+    // 【補足】各シンク（チャット記録・QwenLogger・UI 統計・OTel ログ・2 種のメトリクス）がそれぞれ例外を投げても、
+    // logToolCall() 自体は例外を出さず、残りのシンクにも必ず届くこと（1 つの失敗が他を巻き込まない＝障害の隔離）。
+    // mockImplementationOnce で「1 回だけ例外を投げる」ように差し替えている。
     it('isolates every tool-call telemetry sink failure', () => {
       const chatSink = vi.fn(throwing('chat sink failed'));
       const qwenSink = vi.fn(throwing('qwen sink failed'));
@@ -1776,6 +1893,8 @@ describe('loggers', () => {
       qwenLoggerSpy.mockRestore();
     });
 
+    // 【補足】全フィールドを持つ成功呼び出し。承認結果 ProceedOnce は decision='accept' に、
+    // 編集ツールの diffStat は metadata 属性に変換される。
     it('should log a tool call with all fields', () => {
       const event = logCall({
         status: 'success',
@@ -1812,6 +1931,7 @@ describe('loggers', () => {
       expectExecutionMetric(mockConfig, 'success');
     });
 
+    // 【補足】利用者が承認ダイアログでキャンセルした場合は decision='reject'。実行されていないので execution_status='not_started'、error_type は UNKNOWN が補われる。
     it('should log a tool call with a reject decision', () => {
       const event = logCall({
         status: 'error',
@@ -1837,6 +1957,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】エディターで内容を修正して承認した場合は decision='modify'。
     it('should log a tool call with a modify decision', () => {
       const event = logCall({
         status: 'success',
@@ -1862,6 +1983,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】承認ダイアログを経ずに実行された場合は decision 属性が無く、本文にも Decision が出ない。
     it('should log a tool call without a decision', () => {
       const event = logCall({
         status: 'success',
@@ -1885,6 +2007,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】失敗した呼び出しでは、エラーメッセージが error と error.message の両方に載る。
     it('should log a failed tool call with an error', () => {
       const errorMessage = 'test-error';
       const event = logCall({
@@ -1915,6 +2038,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】MCP（Model Context Protocol）サーバー由来のツールは tool_type='mcp' となり、サーバー名が mcp_server_name に載る。
     it('should log a tool call with mcp_server_name for MCP tools', () => {
       const mockMcpTool = new DiscoveredMCPTool(
         {} as CallableTool,
@@ -1956,6 +2080,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】内部用プロンプトのツール呼び出しはチャット記録に書かない（UI 統計には送る）。
     it.each(['prompt_suggestion', 'forked_query', 'speculation'])(
       'should not record to chatRecordingService when prompt_id is %s',
       (promptId) => {
@@ -1979,11 +2104,13 @@ describe('loggers', () => {
     );
   });
 
+  // 【補足】モデルが壊れた JSON を返したことを記録するイベント。
   describe('logMalformedJsonResponse', () => {
     beforeEach(() => {
       vi.spyOn(QwenLogger.prototype, 'logMalformedJsonResponseEvent');
     });
 
+    // 【補足】テスト名の Clearcut は Google の上流実装（gemini-cli）由来の名前で、ここでは QwenLogger への送信を指す【推測】。
     it('logs the event to Clearcut and OTEL', () => {
       const mockConfig = makeFakeConfig({ sessionId: 'test-session-id' });
       const event = new MalformedJsonResponseEvent('test-model');
@@ -2001,6 +2128,7 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】ファイル操作イベント（どのツールが・どの種類のファイルを・何行扱ったか）。OTel ログとメトリクスに送られる。
   describe('logFileOperation', () => {
     const mockConfig = cfg(TELEMETRY_GETTERS);
     const mockMetrics = { recordFileOperationMetric: vi.fn() };
@@ -2011,6 +2139,7 @@ describe('loggers', () => {
       );
     });
 
+    // 【補足】ログには tool_name を含むが、メトリクス属性には tool_name を渡さない。
     it('should log a file operation event', () => {
       logFileOperation(
         mockConfig,
@@ -2045,6 +2174,7 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】ツール出力がしきい値を超えて切り詰められたことを記録するイベント（コンテキストウィンドウ節約のため）。
   describe('logToolOutputTruncated', () => {
     it('should log a tool output truncated event', () => {
       logToolOutputTruncated(
@@ -2074,6 +2204,8 @@ describe('loggers', () => {
     });
   });
 
+  // 【補足】describe.each で 4 種類の拡張機能（extension）イベント（install / uninstall / enable / disable）を同じ手順で検証する。
+  // 各行は [テスト名, 動詞, QwenLogger のメソッド名, イベント生成関数, 対象の log 関数, 期待する本文, イベント名, 期待する属性]。
   describe.each([
     [
       'logExtensionInstall',
@@ -2129,10 +2261,12 @@ describe('loggers', () => {
         vi.spyOn(QwenLogger.prototype, method);
       });
 
+      // 【補足】spyOn したメソッドを毎回リセットして、次のパラメーターのテストに履歴を持ち越さない。
       afterEach(() => {
         vi.resetAllMocks();
       });
 
+      // 【補足】イベントがそのまま QwenLogger に渡り、OTel にも期待どおりのレコードが出ること。`event as never` はユニオン型の引数を型チェックで通すためのキャスト。
       it(`should log extension ${verb} event`, () => {
         const event = makeEvent();
 
@@ -2144,6 +2278,8 @@ describe('loggers', () => {
     },
   );
 
+  // 【補足】フック（hook: ツール実行前後などに利用者のスクリプトを実行する仕組み）の呼び出しイベント。
+  // logHookCall は QwenLogger にだけ送る（OTel には送らない）ので、getInstance をモックして検証する。
   describe('logHookCall', () => {
     const mockConfig = cfg(TELEMETRY_GETTERS);
     const mockQwenLogger = { logHookCallEvent: vi.fn() };
@@ -2155,6 +2291,7 @@ describe('loggers', () => {
       mockQwenLogger.logHookCallEvent.mockClear();
     });
 
+    // 【補足】HookCallEvent のコンストラクタ引数をそのまま受け取り、イベントを作ってログに出し、QwenLogger に渡ったことを確認する。
     const expectHookLogged = (
       ...args: ConstructorParameters<typeof HookCallEvent>
     ) => {
@@ -2192,6 +2329,7 @@ describe('loggers', () => {
         'Error occurred',
       ));
 
+    // 【補足】利用統計が無効で QwenLogger が無い（getInstance が undefined）場合も例外にならないこと。
     it('should handle when QwenLogger is not available', () => {
       vi.spyOn(QwenLogger, 'getInstance').mockReturnValue(undefined);
       const event = new HookCallEvent(
@@ -2267,6 +2405,7 @@ describe('loggers', () => {
         'Hook command not found',
       ));
 
+    // 【補足】全フックイベント種別（PreToolUse 〜 PermissionRequest）でログが送られること。
     it('should log all hook event types', () => {
       const eventTypes = [
         'PreToolUse',
@@ -2289,6 +2428,7 @@ describe('loggers', () => {
       }
     });
 
+    // 【補足】イベントをコピーせず同一オブジェクトのまま渡すこと（toBe は参照の同一性を比較する）。
     it('should pass the exact event object to QwenLogger', () => {
       const event = new HookCallEvent(
         'PreToolUse',
@@ -2308,6 +2448,8 @@ describe('loggers', () => {
   });
 
   // Phase 4b — logApiRetry: HTTP-status retry telemetry from retryWithBackoff.
+  // フェーズ 4b — logApiRetry: retryWithBackoff からの HTTP ステータス起因のリトライのテレメトリ。
+  // 【補足】retryWithBackoff（utils/retry.ts）が 429 などで再試行するたびに呼ばれる。
   describe('logApiRetry (Phase 4b)', () => {
     const mockQwenLogger = {
       logApiRetryEvent: vi.fn(),
@@ -2321,6 +2463,7 @@ describe('loggers', () => {
       vi.spyOn(metrics, 'recordApiRetry');
     });
 
+    // 【補足】429（レート制限）で 2 回目の試行・1.5 秒待機のリトライイベントを作る。
     const buildEvent = (subagentName?: string) =>
       new ApiRetryEvent({
         model: 'qwen3',
@@ -2338,8 +2481,10 @@ describe('loggers', () => {
       logApiRetry(mockConfig, event);
 
       // 1. QwenLogger RUM
+      // 1. QwenLogger の RUM（Real User Monitoring: 利用状況の計測）
       expect(mockQwenLogger.logApiRetryEvent).toHaveBeenCalledWith(event);
       // 2. OTel log signal — picked up by LogToSpanProcessor to bridge as span
+      // 2. OTel ログシグナル — LogToSpanProcessor がこれを拾ってスパンとしてブリッジする
       expect(mockLogger.emit).toHaveBeenCalledTimes(1);
       const logRecord = mockLogger.emit.mock.calls[0][0];
       expect(logRecord.body).toContain('API retry attempt 2');
@@ -2351,11 +2496,13 @@ describe('loggers', () => {
       expect(logRecord.attributes['status_code']).toBe(429);
       expect(logRecord.attributes['model']).toBe('qwen3');
       // 3. Metric counter — tagged with {model}
+      // 3. メトリクスのカウンター — {model} 属性付き
       expect(metrics.recordApiRetry).toHaveBeenCalledWith(mockConfig, {
         model: 'qwen3',
       });
     });
 
+    // 【補足】サブエージェントからのリトライならその名前が subagent_name 属性に載る。
     it('propagates subagent_name when present', () => {
       const mockConfig = makeFakeConfig({ sessionId: 'test-session-id' });
       const event = buildEvent('explore-agent');
@@ -2365,6 +2512,7 @@ describe('loggers', () => {
       expect(logRecord.attributes['subagent_name']).toBe('explore-agent');
     });
 
+    // 【補足】SDK 未初期化時は OTel ログとメトリクスを省略するが、QwenLogger には送る。
     it('skips logger.emit and metric counter when SDK is not initialized (QwenLogger still called)', () => {
       vi.spyOn(sdk, 'isTelemetrySdkInitialized').mockReturnValue(false);
       const mockConfig = makeFakeConfig({ sessionId: 'test-session-id' });
@@ -2376,8 +2524,9 @@ describe('loggers', () => {
       expect(metrics.recordApiRetry).not.toHaveBeenCalled();
     });
 
+    // 【補足】リトライも apiActivityTracker（デーモンのヘルス表示用）に数えられる。
     it('increments the api-activity retry counter for the daemon health chart', () => {
-      apiActivityTracker.drain(); // isolate from other cases (global singleton)
+      apiActivityTracker.drain(); // isolate from other cases (global singleton) （グローバルなシングルトンなので、他のケースと切り離すため先に空にする）
       const mockConfig = makeFakeConfig({ sessionId: 'test-session-id' });
       logApiRetry(mockConfig, buildEvent());
       expect(apiActivityTracker.peek()).toEqual({ errors: 0, retries: 1 });
@@ -2388,6 +2537,7 @@ describe('loggers', () => {
       apiActivityTracker.drain();
       logApiRetry(makeFakeConfig({ sessionId: 's' }), buildEvent());
       // The daemon health chart is independent of OTel export state.
+      // デーモンのヘルス表示は OTel のエクスポート状態とは独立している。
       expect(apiActivityTracker.peek().retries).toBe(1);
     });
   });

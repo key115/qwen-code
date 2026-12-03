@@ -14,6 +14,27 @@
  * live-session-coordinator (epoch + generation fences, bounded stop drain);
  * the backend seam is the BackendAdaptor port instead of the in-process
  * bridge.
+ *
+ * 日本語
+ * 1 本のライブ通話（音声通話）を最初から最後まで受け持つ: リアルタイム接続を所有し、Host と
+ * プロバイダー（Realtime 音声モデル）の間で音声を中継し、オーケストレーション用ツールを振り分け（dispatch）、
+ * バックエンドのイベントを Injector へ流し込み、停止時には穏やかに後始末（graceful drain）する。
+ *
+ * 状態機械（state machine）の規律は qwen-code の live-session-coordinator から移植したもの
+ * （epoch + generation によるフェンス、上限付きの停止ドレイン）。バックエンドとの接合部は、
+ * プロセス内ブリッジではなく BackendAdaptor ポートになっている。
+ *
+ * 【補足】このファイルの役割:
+ * - qwen-live デーモン（packages/qwen-live/src/daemon.ts）が new LiveSession({...}) で 1 つ作り、
+ *   Host（音声 UI を持つクライアント。LiveHostCoordinator）から届く onStart/onStop/音声/画像/再生通知を
+ *   start()/stop()/pushAudio()/pushImage()/playbackStarted() 等に転送する。
+ * - 通話中は Realtime API（qwen の音声 LLM、realtime/realtime-session.ts）と WebSocket で接続し、
+ *   モデルが呼ぶツール（セッション作成・ハンドオフ・権限応答・Proactive タスク・記憶など）を処理する。
+ * - 実際のコーディング作業は「バックエンド」（Qwen Code 等のエージェントを ACP 等で操作する BackendAdaptor）
+ *   に委譲し、その結果・進捗・権限確認を Injector（./injector.ts）経由で音声会話へ戻す。
+ * - Proactive（能動的な通知: タイマー、画面監視、実況）は proactive/scheduler.ts と連携する。
+ * - epoch: Host 側の通話の世代番号。古い通話からの遅延イベントを無視するためのフェンスとして使う。
+ * テスト: live-session.test.ts, proactive-delivery.test.ts, review-proactive-diagnostics.test.ts
  */
 
 import { readFile } from 'node:fs/promises';
@@ -123,6 +144,13 @@ import type {
   SubagentsSnapshot,
 } from '../subagents/types.js';
 
+// 【補足】定数:
+// - DEFAULT_GRACEFUL_STOP_DRAIN_MS: 停止要求後、進行中の応答を待つ最大時間（30 秒）
+// - MAX_ACCESSIBILITY_CHARS: 画面キャプチャに付くアクセシビリティ情報（テキスト）の上限
+// - MAX_VOICE_CONTEXT_*: ハンドオフ時にバックエンドへ渡す直近の会話記録の件数・文字数の上限
+// - MAX_SPOKEN_SUMMARY_CHARS: 結果を読み上げる要約 1 文の上限
+// - PERMISSION_REMINDER_DELAY_MS: 権限確認を再度注入するまでの遅延
+// - PROACTIVE_CANCELLATION_GRACE_MS: Proactive 応答キャンセル後、確定させるまでの猶予
 const DEFAULT_GRACEFUL_STOP_DRAIN_MS = 30_000;
 const MAX_ACCESSIBILITY_CHARS = 8_000;
 const MAX_VOICE_CONTEXT_ENTRIES = 12;
@@ -131,6 +159,9 @@ const MAX_SPOKEN_SUMMARY_CHARS = 200;
 const PERMISSION_REMINDER_DELAY_MS = 1_000;
 const PROACTIVE_CANCELLATION_GRACE_MS = 250;
 
+// 【補足】Proactive タスクを作成・変更・取消する（状態を変える）ツール名の集合。
+// 応答の中でこれらが呼ばれたかを追跡し、モデルが「設定しました」と言いながらツールを呼ばなかった場合の
+// 修復（repair）判定に使う（proactiveRepairForResponse() 参照）。
 const PROACTIVE_MUTATION_TOOL_NAMES = new Set([
   CREATE_PROACTIVE_MONITOR_TOOL_NAME,
   CREATE_LIVE_NARRATION_TOOL_NAME,
@@ -147,20 +178,24 @@ const PROACTIVE_MUTATION_REPAIR_TOOLS = [
   CANCEL_PROACTIVE_TASK_TOOL_NAME,
 ] as const;
 
+// 【補足】直近に扱った Proactive タスクの識別情報（「さっきのタイマーを止めて」のような指示の解決に使う）。
 interface ProactiveTaskContext {
   taskId: string;
   title: string;
 }
 
+// 【補足】修復待ちの状態: どの種類の修復（作成/取消など）か、と関連タスク。
 interface PendingProactiveRepair {
   kind: ProactiveRepairKind;
   adjacentTask?: ProactiveTaskContext;
 }
 
+// 【補足】Proactive ツールの引数が不正なときに投げる例外。code はツール結果としてモデルに返される。
 class ProactiveArgumentsError extends Error {
   readonly code = 'invalid_arguments';
 }
 
+// 【補足】ツール名を受領票（receipt）の操作種別に対応付ける。Proactive 系以外は undefined。
 function proactiveReceiptOperation(
   toolName: string,
 ): ProactiveReceiptOperation | undefined {
@@ -180,6 +215,12 @@ function proactiveReceiptOperation(
   }
 }
 
+// 【補足】モデルが送ってきたツール引数（JSON 文字列）を解析・検証する。
+// 1. 空でなければ JSON.parse する。モデルが JSON を二重に文字列化して送ることがあるため、
+//    結果が文字列ならもう一度 parse する。
+// 2. オブジェクト以外（配列や null 含む）はエラー。
+// 3. ツールごとの許可キー以外が含まれていればエラー（打ち間違いを黙って無視しないため）。
+// ネストした三項演算子は「ツール名 → 許可キー一覧」の対応表。
 function parseProactiveArguments(
   toolName: string,
   raw: string,
@@ -234,13 +275,19 @@ function parseProactiveArguments(
 /**
  * The Host surface LiveSession drives. Structurally satisfied by the ported
  * LiveHostCoordinator.
+ *
+ * 日本語
+ * LiveSession が操作する Host 側のインターフェース。移植した LiveHostCoordinator が構造的に満たしている。
+ * 【補足】TypeScript は構造的型付け（structural typing）なので、Java と違い `implements` を書かなくても
+ * 同じ形のメソッドを持っていればこの型として渡せる。テストではモックを渡す。
+ * 各メソッドの epoch は「どの通話宛てか」を示し、古い epoch の操作は Host 側で無視される（false が返る）。
  */
 export interface LiveHostControl {
   setCallState(
     epoch: number,
     state: Exclude<LiveState, 'unavailable' | 'idle'>,
   ): boolean;
-  /** Registers the live session as the visual-capture-authorized caller. */
+  /** Registers the live session as the visual-capture-authorized caller. （このライブセッションを、画面キャプチャを許可された呼び出し元として登録する） */
   setCoordinator(
     epoch: number,
     locator: { workspaceCwd: string; sessionId: string },
@@ -264,6 +311,7 @@ export interface LiveHostControl {
   ): Promise<LiveVisualCapture>;
 }
 
+// 【補足】Realtime API の接続設定（エンドポイント URL、API キー、モデル名、音声の種類）。
 export interface LiveRealtimeConfig {
   endpoint: string;
   apiKey?: string;
@@ -271,6 +319,8 @@ export interface LiveRealtimeConfig {
   voice?: string;
 }
 
+// 【補足】LiveSession のコンストラクタ引数。openRealtime / createProactiveScheduler は
+// テストで差し替えるための注入口（省略時は本物の実装を使う）。
 export interface LiveSessionOptions {
   host: LiveHostControl;
   registry: BackendRegistry;
@@ -288,6 +338,9 @@ export interface LiveSessionOptions {
   onSubagentsChanged?: (snapshot: SubagentsSnapshot) => void;
 }
 
+// 【補足】現在 Realtime 側で応答中の Proactive 配信の進行状況。
+// 応答 ID、再生開始/完了、音声が生成されたか・Host へ転送されたか、ミュートで抑止されたか、を記録し、
+// 配信が「成功（実際に聞こえた）」か「失敗/延期」かを settleProactiveResponse() で判定する材料にする。
 interface ActiveProactiveDelivery {
   delivery: ProactiveDelivery;
   responseId: string;
@@ -300,6 +353,15 @@ interface ActiveProactiveDelivery {
   cancellationGraceTimer?: ReturnType<typeof setTimeout>;
 }
 
+// 【補足】1 通話分の状態をまとめたオブジェクト（start() で作り、cleanupContext() で破棄）。
+// 主なもの:
+// - epoch/callId: 通話の識別。realtime: Realtime 接続。memory*: 記憶機能のセッション
+// - stopping: 停止処理中。speechInProgress/responseInFlight: 発話中・応答生成中
+// - visualInput/queuedVisualFrame: 画面共有の設定と送信待ちフレーム
+// - responseAuthorities: 応答 ID → その応答の発生源（ユーザー/Proactive 等）
+// - proactive*: Proactive 配信・修復の追跡用
+// - injector: このコンテキスト専用の Injector
+// - stopResolve: stop() が返す Promise を解決する関数
 interface CallContext {
   epoch: number;
   callId: string;
@@ -312,14 +374,14 @@ interface CallContext {
   visualInput: LiveVisualInput;
   observedDisplayId?: string;
   inputAudioStarted: boolean;
-  /** Ignore playback receipts for output cleared by an explicit mute. */
+  /** Ignore playback receipts for output cleared by an explicit mute. （明示的なミュートで消した出力については再生通知を無視する） */
   playbackSuppressed: boolean;
   queuedVisualFrame?: {
     source: LiveVisualSource;
     image: string;
   };
   visualCaptureTail?: Promise<void>;
-  /** Suppress asks until buffered backend events have drained on resume. */
+  /** Suppress asks until buffered backend events have drained on resume. （再開時、バッファ済みのバックエンドイベントを流し終えるまで確認依頼を出さない） */
   restoringBackendEvents: boolean;
   caption: string;
   loggedInputTranscripts: Map<string, string>;
@@ -352,6 +414,12 @@ interface CallContext {
  * followed by whitespace or end-of-string (a period inside a file path, IP,
  * or version must not end a "sentence"); CJK terminators (。！？) count
  * unconditionally — standard CJK typography puts no space after them.
+ *
+ * 日本語
+ * 発話を切り詰める際の文の区切り。ASCII の終止符（. ! ?）は直後が空白か文字列末尾のときだけ区切りとみなす
+ * （ファイルパス・IP アドレス・バージョン番号中のピリオドで「文」が終わってはいけないため）。
+ * CJK の終止符（。！？）は無条件に区切る — CJK の組版では後ろに空白を入れないのが標準だから。
+ * 【補足】(?<=...) は後読み（lookbehind）。区切り文字自体は前の文に残したまま分割できる。
  */
 const SENTENCE_BOUNDARY = /(?<=[.!?])\s+|(?<=[。！？])\s*/;
 
@@ -362,6 +430,7 @@ function splitSentences(text: string): string[] {
     .filter(Boolean);
 }
 
+// 【補足】最初の 1 文を取り出し、max 文字を超えれば「…」付きで切る（読み上げ用）。
 function firstSentence(text: string, max: number): string {
   const trimmed = text.trim().replace(/\s+/g, ' ');
   if (!trimmed) return '';
@@ -373,6 +442,10 @@ function firstSentence(text: string, max: number): string {
  * The spoken take-away from a long result: its closing sentence. Backend
  * summaries are tail-clamped, so the head may start mid-sentence — the
  * final sentence is the model's own conclusion and always complete.
+ *
+ * 日本語
+ * 長い結果から読み上げる要点として、最後の 1 文を取り出す。バックエンドの要約は末尾側を残して切り詰められているので、
+ * 先頭は文の途中から始まり得る。最後の文はモデル自身の結論であり、常に完結している。
  */
 function lastSentence(text: string, max: number): string {
   const trimmed = text.trim().replace(/\s+/g, ' ');
@@ -382,6 +455,9 @@ function lastSentence(text: string, max: number): string {
   return sentence.length > max ? `${sentence.slice(0, max)}…` : sentence;
 }
 
+// 【補足】直近の音声会話の書き起こしを「User: …」「Assistant: …」形式のテキストにする。
+// ハンドオフ（音声で受けた依頼をバックエンドへ渡す）時に、会話の文脈として添えるために使う。
+// 長すぎる場合は先頭を捨てて末尾（最新）を残す。
 function formatVoiceContext(
   entries: readonly RealtimeTranscriptEntry[],
 ): string {
@@ -398,6 +474,9 @@ function formatVoiceContext(
   return block;
 }
 
+// 【補足】Realtime 接続失敗のエラーをユーザー向けメッセージ（i18n 済み）に変換する。
+// configuration 種別のエラーは、HTTP 401/403 や "api key" 等の語を含めば認証エラー、それ以外は設定エラーとして
+// 文言を変える。戻り値の configuration=true は「ユーザーが設定を直す必要がある」ことを呼び出し側に伝える。
 function realtimeFailureMessage(
   error: unknown,
   fallback: LiveMessageKey,
@@ -433,6 +512,14 @@ function realtimeFailureMessage(
   };
 }
 
+// 【補足】ライブ通話のオーケストレーター本体。デーモンにつき 1 インスタンスで、通話のたびに
+// start() で CallContext（this.active）を作り直す。通話をまたいで保持するもの:
+// - handles: ジョブ/セッションのハンドル（モデルに見せる短い ID）とバックエンド上の実体の対応表
+// - broker: 権限確認（permission）の仲介（permissions/permission-broker.ts）
+// - observedSessions / backendPumps: 監視中のバックエンドセッションと、そのイベント受信ループの中断用 AbortController
+// - subagents: Host の UI に表示するサブエージェント（バックエンドタスク）一覧（subagents/ledger.ts）
+// - stopOperations / requestedStops / permissionOperations: UI からの停止・権限操作の重複防止
+// - controlReceipts: 通話中のモデルへ伝えるべき制御メッセージ（UI 操作の結果）の保留分
 export class LiveSession {
   private readonly host: LiveHostControl;
   private readonly registry: BackendRegistry;
@@ -445,7 +532,7 @@ export class LiveSession {
   private readonly gracefulStopDrainMs: number;
   private readonly handles = new HandleRegistry();
   private readonly broker: PermissionBroker;
-  /** Stream sessions explicitly observed by this Live daemon across calls. */
+  /** Stream sessions explicitly observed by this Live daemon across calls. （この Live デーモンが通話をまたいで明示的に監視しているストリームセッション） */
   private readonly observedSessions = new Map<string, BackendHandle>();
   private readonly backendPumps = new Map<string, AbortController>();
   private readonly pendingSubmissions = new Map<
@@ -494,12 +581,20 @@ export class LiveSession {
     });
   }
 
-  /** The adaptor that owns a backend handle (registry routing). */
+  /** The adaptor that owns a backend handle (registry routing). （バックエンドハンドルを所有するアダプター。レジストリで振り分ける） */
   private adaptorFor(handle: BackendHandle): BackendAdaptor {
     return this.registry.adaptorFor(handle);
   }
 
-  /** LiveCallHandlers.onStart */
+  /** LiveCallHandlers.onStart （Host の通話開始ハンドラーから呼ばれる） */
+  // 【補足】通話開始の処理。おおまかな流れ:
+  //   1. 前の通話が残っていれば closeActive() で閉じ、新しい CallContext と Injector を作る。
+  //   2. Host に 'starting' 状態を通知し、記憶機能を接続してから Realtime API へ接続する（openRealtime）。
+  //      このときシステム指示（instructions）とツール定義、イベントのコールバック（callbacksFor）を渡す。
+  //   3. 接続できたら Proactive スケジューラを（有効なら）作り、Host を 'listening' 状態にする。
+  //   4. 監視中のバックエンドセッションのイベント受信（pump）を再開し、保留中の制御メッセージと権限確認を注入する。
+  //   5. 接続に失敗したら Host に失敗を通知し、設定起因ならプロバイダー到達性も 'unavailable' にして例外を再送出する。
+  // 途中で別の通話に切り替わった（this.active !== context）場合は、その時点で処理を打ち切る。
   async start(call: {
     epoch: number;
     callId: string;
@@ -564,6 +659,7 @@ export class LiveSession {
     });
     this.host.setCallState(call.epoch, 'starting');
     // Register the live call itself as the visual-capture-authorized caller.
+    // このライブ通話自体を、画面キャプチャを許可された呼び出し元として登録する。
     this.host.setCoordinator(call.epoch, {
       workspaceCwd: '/',
       sessionId: call.callId,
@@ -632,6 +728,11 @@ export class LiveSession {
       }
       // Let in-flight resolutions settle before replaying pending asks. The
       // daemon observer remains subscribed while the voice call is down.
+      //
+      // 日本語
+      // 保留中の確認依頼を再生する前に、処理中の解決（resolution）を落ち着かせる。
+      // 音声通話が切れている間も、デーモンの監視（observer）は購読を続けている。
+      // 【補足】setTimeout(…, 0) で一度イベントループに制御を返し、同期的に積まれた処理を先に走らせる。
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       if (this.active !== context || context.stopping) return;
       context.restoringBackendEvents = false;
@@ -681,7 +782,11 @@ export class LiveSession {
     }
   }
 
-  /** LiveCallHandlers.onStop */
+  /** LiveCallHandlers.onStop （Host の通話停止ハンドラーから呼ばれる） */
+  // 【補足】通話の停止。即座に切らず、ユーザーの最後の発話とモデルの応答が落ち着くまで待つ（graceful drain）。
+  // - 既に停止中なら、既存の stopResolve に連鎖させて同じ結果を待つ Promise を返す（二重停止対策）。
+  // - 戻り値の { error } は「最後の発話を確定できなかった/時間切れ」をデーモン経由で Host に伝える。
+  // - 待機中は 100ms ごとに状態をポーリングし、gracefulStopDrainMs で打ち切る。
   stop(call: {
     epoch: number;
     callId: string;
@@ -713,6 +818,11 @@ export class LiveSession {
       // for the in-flight response to settle — bounded by the drain budget.
       // The commit ack (onInputCommitted) clears speechInProgress, so the
       // drain settles deterministically instead of burning the full budget.
+      //
+      // 日本語
+      // 末尾の発話を確定（commit）してプロバイダーに書き起こさせ、その後処理中の応答が落ち着くのを待つ
+      // — 待ち時間はドレイン予算（drain budget）で上限を設ける。確定の応答（onInputCommitted）で
+      // speechInProgress が解除されるので、予算を使い切らずに決定的に完了する。
       if (context.speechInProgress) {
         let committed = false;
         try {
@@ -754,18 +864,26 @@ export class LiveSession {
     });
   }
 
-  /** LiveCallHandlers.onInputAudio */
+  /** LiveCallHandlers.onInputAudio （Host のマイク音声入力ハンドラーから呼ばれる） */
+  // 【補足】マイク音声（PCM16）を Realtime へ送る。Proactive の画面/音声監視にも同じ音声を渡す。
+  // 最初の音声を送った後に、保留していた映像フレーム（queuedVisualFrame）を送る
+  // （Realtime 側は音声入力が始まる前の画像を受け付けないため【推測】）。
   pushAudio(call: { epoch: number; callId: string; pcm16: Buffer }): boolean {
     const context = this.active;
     if (!context || context.epoch !== call.epoch || context.stopping) {
-      return true; // stale frames are dropped, not fatal
+      return true; // stale frames are dropped, not fatal （古い通話のフレームは捨てるだけで致命的ではない）
     }
-    if (!context.realtime) return true; // still connecting
+    if (!context.realtime) return true; // still connecting （まだ接続中）
     try {
       // Propagate the provider's backpressure signal: a false return
       // means the socket buffer is over its cap and frames are being
       // dropped — the port source fails the call rather than letting VAD
       // and transcription run on a gappy utterance.
+      //
+      // 日本語
+      // プロバイダーの背圧（backpressure）シグナルを伝える: false はソケットのバッファが上限を超えて
+      // フレームが捨てられていることを意味する — VAD や書き起こしが途切れた発話で動くよりも、
+      // ポート側（呼び出し元）で通話を失敗させる。
       const accepted = context.realtime.pushAudio(call.pcm16);
       if (!accepted) return false;
       context.proactive?.feedAudio(call.pcm16);
@@ -785,7 +903,8 @@ export class LiveSession {
     }
   }
 
-  /** LiveCallHandlers.onPlaybackStarted */
+  /** LiveCallHandlers.onPlaybackStarted （Host がモデル音声の再生を開始した通知） */
+  // 【補足】Injector のウィンドウを閉じ、Proactive 配信中なら「再生開始」を記録する。ミュート中は無視する。
   playbackStarted(call: { epoch: number }): void {
     const context = this.active;
     if (!context || context.epoch !== call.epoch || context.stopping) return;
@@ -804,7 +923,8 @@ export class LiveSession {
     this.debug('playback.started', { epoch: call.epoch });
   }
 
-  /** LiveCallHandlers.onPlaybackCompleted */
+  /** LiveCallHandlers.onPlaybackCompleted （Host がモデル音声の再生を終えた通知） */
+  // 【補足】Proactive 配信の応答生成も終わっていれば、スケジューラに配信完了（acknowledgeDelivery）を伝える。
   playbackCompleted(call: { epoch: number }): void {
     const context = this.active;
     if (!context || context.epoch !== call.epoch || context.stopping) return;
@@ -826,11 +946,17 @@ export class LiveSession {
     }
     // A completed Proactive cycle may synchronously release the next FIFO
     // item, so settle its scheduler state before reopening the Injector.
+    //
+    // 日本語
+    // Proactive サイクルが完了すると、Injector は同期的に次の FIFO 項目を送り出す可能性がある。
+    // だから Injector を再び開く前に、スケジューラ側の状態を確定させておく。
     context.injector.notePlaybackCompleted();
     this.debug('playback.completed', { epoch: call.epoch });
   }
 
-  /** LiveCallHandlers.onOutputMuted */
+  /** LiveCallHandlers.onOutputMuted （ユーザーが出力音声をミュートした通知） */
+  // 【補足】Proactive 応答の音声が既に出ていれば、配信済みとして抑止処理（suppressProactiveOutput）を行う。
+  // まだ音声が無ければ単に再生状態を解除する（無音の応答を成功扱いにしないため）。
   outputMuted(call: { epoch: number }): void {
     const context = this.active;
     if (!context || context.epoch !== call.epoch || context.stopping) return;
@@ -847,7 +973,10 @@ export class LiveSession {
     this.debug('playback.suppressed', { epoch: call.epoch });
   }
 
-  /** LiveCallHandlers.onInputImage */
+  /** LiveCallHandlers.onInputImage （Host からのカメラ/画面の映像フレーム） */
+  // 【補足】映像モードが 'live-feed' かつ送信元が一致するときだけ処理する。
+  // Proactive の画面監視と記憶機能には常に渡し、Realtime へは接続済みかつ音声入力開始後のみ送る。
+  // それ以前のフレームは最新 1 枚だけ queuedVisualFrame に保留する。
   pushImage(call: {
     epoch: number;
     callId: string;
@@ -884,6 +1013,8 @@ export class LiveSession {
     return this.forwardVisualFrame(context, call.source, call.image);
   }
 
+  // 【補足】Host 側で映像入力の設定（送信元: カメラ/画面、モード、ディスプレイ）が変わったときに呼ばれる。
+  // 変更があれば保留フレームを捨て、送信元/ディスプレイが変わったなら Proactive の映像状態もリセットする。
   setVisualSettings(call: {
     epoch: number;
     callId: string;
@@ -918,6 +1049,7 @@ export class LiveSession {
     if (context.realtime) this.sendVisualSettings(context);
   }
 
+  // 【補足】デーモン終了時に呼ばれる。通話を閉じ、すべてのバックエンドイベント受信ループを中断する。
   dispose(): void {
     this.disposed = true;
     this.closeActive();
@@ -927,6 +1059,7 @@ export class LiveSession {
     this.joinedTasks.clear();
   }
 
+  // 【補足】Host の UI に表示する「サブエージェント（バックエンドタスク/Proactive タスク）」一覧のスナップショット。
   getSubagentsSnapshot(): SubagentsSnapshot {
     return this.withPendingPermissions(this.subagents.snapshot());
   }
@@ -942,6 +1075,8 @@ export class LiveSession {
     };
   }
 
+  // 【補足】Host の UI からのサブエージェント操作（一覧取得 list / 権限応答 permission / 停止 stop）を処理する。
+  // 例外は 'action_failed' エラー結果に変換し、UI 側へ例外を伝播させない。
   async handleSubagentsRequest(
     request: SubagentsControlRequest,
   ): Promise<SubagentsControlResult> {
@@ -963,6 +1098,11 @@ export class LiveSession {
     return result;
   }
 
+  // 【補足】操作種別ごとの実処理。
+  // - list: ページ単位の一覧に、各タスクの停止可否と保留中の権限確認（最大 8 件）を付けて返す。
+  // - permission: ハンドルを解決し、選択肢として有効な判断かを確認してから応答する。
+  //   同じ要求の二重クリックは進行中の Promise を共有し、逆の判断は拒否する。
+  // - それ以外（stop）: 同じタスクの停止要求は進行中の Promise を共有する。
   private async dispatchSubagentsRequest(
     request: SubagentsControlRequest,
   ): Promise<SubagentsControlResult> {
@@ -1032,6 +1172,9 @@ export class LiveSession {
     }
   }
 
+  // 【補足】タスクに「停止できるか（canStop）」と、できない理由（stopReason）を付与する。
+  // 理由の優先順: 終了済み(ended) > 停止処理中(stopping) > 追跡外(untracked) > 停止非対応(unsupported)。
+  // harness:〜 はバックエンドのジョブ、proactive:〜 は Proactive タスクを表す ID。
   private decorateSubagent(task: SubagentTask): SubagentTask {
     const ended = ['completed', 'failed', 'cancelled'].includes(task.status);
     const stopping = this.requestedStops.has(task.id);
@@ -1070,6 +1213,16 @@ export class LiveSession {
     };
   }
 
+  // 【補足】UI から要求されたタスク停止の実処理。
+  // 1. ジョブ状態から「停止不可」「終了済み」を先に判定する。
+  // 2. Proactive タスクならスケジューラでキャンセルし、制御メッセージ（control receipt）をモデル向けに積む。
+  // 3. バックエンドのジョブなら adaptor.cancelJob() を呼ぶ。結果:
+  //    - 'not_found': バックエンドに無い（既に終わった可能性）
+  //    - 'stopped': バックエンドがキャンセルを確定した
+  //    - それ以外: 受け付けたが終了確認待ち（後でバックエンドの終了イベントが finishRequestedStop() を呼ぶ）
+  // requestedStops は「停止要求中」の印で、UI に 'stopping' と表示するために使う。
+  // 【補足】cancelJob.call(adaptor, …) は Function.prototype.call で this を明示している
+  // （メソッドを変数に取り出すと this が外れるため。Java には無い JavaScript 特有の注意点）。
   private async stopSubagent(taskId: string): Promise<SubagentsControlResult> {
     const task = this.subagents.get(taskId);
     const job = taskId.startsWith('harness:')
@@ -1158,6 +1311,7 @@ export class LiveSession {
     }
   }
 
+  // 【補足】権限確認がどのタスク（harness:ジョブハンドル）に属するかを求める。UI の一覧に表示中でなければ undefined。
   private permissionTaskId(pending: PendingPermission): string | undefined {
     const job = pending.jobRef
       ? this.handles.jobByRef(pending.backend, pending.jobRef)
@@ -1169,6 +1323,9 @@ export class LiveSession {
     return taskId && this.subagents.get(taskId) ? taskId : undefined;
   }
 
+  // 【補足】権限確認を UI 表示用の形に変換する。制御文字（ANSI エスケープ等）を除去し、長さを制限する。
+  // 選択肢は「許可/拒否」それぞれで最も権限昇格の少ない（least escalating）オプションを選ぶ。
+  // タイトルが切り詰められた場合は、ユーザーが全文を見ずに許可してしまわないよう「許可」を出さない。
   private permissionView(pending: PendingPermission): SubagentPermission {
     const title = stripControlSequences(pending.title);
     const titleTruncated = title.length > 4096;
@@ -1195,6 +1352,8 @@ export class LiveSession {
     };
   }
 
+  // 【補足】UI で選ばれた権限の判断をバックエンドへ届け、音声会話側のキューから同じ確認依頼を取り消し、
+  // 「ユーザーが許可/拒否した」ことをモデルに伝える制御メッセージを積む。
   private async respondSubagentPermission(
     pending: PendingPermission,
     decision: 'allow' | 'deny',
@@ -1227,6 +1386,9 @@ export class LiveSession {
     }
   }
 
+  // 【補足】UI 操作の結果をモデルに伝える制御メッセージ（[SUBAGENT_CONTROL …]）を登録する。
+  // 通話中なら即座に Injector に積み、通話外なら controlReceipts に残して次の通話開始時に積む
+  // （enqueueControlReceipts）。Injector が配信したら onInjected で controlReceipts から削除される。
   private queueControlReceipt(taskId: string, text: string): void {
     const id = `control_${++this.controlReceiptSeq}`;
     const receipt = `[SUBAGENT_CONTROL ${taskId}] ${text}`;
@@ -1245,6 +1407,8 @@ export class LiveSession {
       context.injector.enqueue({ kind: 'control', controlId, context: text });
   }
 
+  // 【補足】停止要求中のタスクに終了が確定したとき呼ばれる。cancelJob の受け付け前なら記録だけして、
+  // stopSubagent() 側で結果を報告させる（二重報告を防ぐ）。
   private finishRequestedStop(taskId: string, terminal: string): void {
     const stop = this.requestedStops.get(taskId);
     if (!stop) return;
@@ -1254,6 +1418,8 @@ export class LiveSession {
     this.queueControlReceipt(taskId, terminal);
   }
 
+  // 【補足】バックエンドのジョブ状態を UI のサブエージェント一覧（ledger）に反映する。
+  // ジョブ自体が終端状態なら、渡された status よりジョブの状態を優先する。
   private observeJob(job: JobRecord, status: SubagentStatus): void {
     if (job.state === 'done') status = 'completed';
     if (
@@ -1281,6 +1447,7 @@ export class LiveSession {
     });
   }
 
+  // 【補足】バックエンドセッションがアイドルになったのに終了報告の無いジョブを 'interrupted'（結果不明）にする。
   private reconcileSubagentSession(sessionHandle: string): void {
     for (const job of this.handles.reconcileIdleSession(sessionHandle)) {
       this.subagents.update(`harness:${job.jobHandle}`, {
@@ -1294,6 +1461,8 @@ export class LiveSession {
     }
   }
 
+  // 【補足】Proactive タスクの状態変化（スケジューラの onTaskChanged から呼ばれる）を UI 一覧に反映する。
+  // statuses は Proactive の状態 → UI の表示状態の対応表（Record<K, V> は Java の Map<K, V> 相当の型）。
   private observeProactive(
     context: CallContext,
     task: ProactiveTask,
@@ -1350,6 +1519,8 @@ export class LiveSession {
       );
   }
 
+  // 【補足】記憶（memory）機能の設定変更を通話に反映する。無効化されたら切り離し、有効なら接続し、
+  // Realtime 接続済みならシステム指示とツール定義を送り直す。デーモンの設定変更時にも呼ばれる。
   syncMemorySettings(): void {
     const service = this.options.memory;
     const context = this.active;
@@ -1363,6 +1534,8 @@ export class LiveSession {
     }
   }
 
+  // 【補足】Realtime モデルに渡すシステム指示（system prompt）を組み立てる。
+  // 記憶機能が有効なら、記憶用の指示と、記憶から作ったプロンプトブロックを連結する。
   private instructions(context: CallContext): string {
     const base = buildLiveInstructions(
       context.visualInput,
@@ -1379,6 +1552,7 @@ export class LiveSession {
       : base;
   }
 
+  // 【補足】Realtime モデルに公開するツール定義の一覧（記憶機能が有効なら記憶ツールを追加）。
   private sessionTools(context: CallContext) {
     const tools = buildLiveSessionTools(
       this.options.proactive?.enabled === true,
@@ -1386,6 +1560,7 @@ export class LiveSession {
     return context.memory ? [...tools, ...MEMORY_TOOLS] : tools;
   }
 
+  // 【補足】通話中に指示とツール定義を Realtime セッションへ再送する（session.update 相当【推測】）。
   private publishMemoryInstructions(context: CallContext): void {
     if (this.active !== context || !context.realtime) return;
     context.realtime.configure({
@@ -1394,6 +1569,9 @@ export class LiveSession {
     });
   }
 
+  // 【補足】記憶セッションを接続する。maxPromptChars は「指示全体の上限 − 基本指示 − 記憶用指示 − 余裕 1000 文字」で、
+  // 記憶ブロックが Realtime の指示の文字数上限を超えないようにするための予算。
+  // MemoryDialogueCollector は会話の発言を集めて記憶へ記録する。
   private attachMemory(context: CallContext): void {
     if (!this.options.memory || context.memory) return;
     const memory = this.options.memory.attach({
@@ -1422,6 +1600,7 @@ export class LiveSession {
     });
   }
 
+  // 【補足】記憶セッションを切り離す。切る前に Realtime 側に溜まった会話記録を吐き出させる（flushDialogue）。
   private detachMemory(context: CallContext): void {
     if (context.memory) context.realtime?.flushDialogue?.();
     context.memoryDialogue?.close();
@@ -1431,7 +1610,18 @@ export class LiveSession {
   }
 
   // -- realtime callbacks ---------------------------------------------------
+  // -- Realtime セッションからのイベントを受け取るコールバック群 --
 
+  // 【補足】openRealtime() に渡すイベントハンドラー一式を作る。各ハンドラーは context をクロージャで捕まえる。
+  // current() は「このコールバックがまだ現在の通話のものか」を判定するガード。通話が切り替わった後に
+  // 古い接続から遅れて届いたイベントで、新しい通話の状態を壊さないために全ハンドラーの先頭で使う。
+  // 主なイベント:
+  // - onSpeechStarted: ユーザーが話し始めた（バージイン処理、Proactive 配信の中断）
+  // - onInputCommitted / onInputTranscriptDone: ユーザー発話の確定と書き起こし
+  // - onOutputAudioDelta: モデル音声の断片 → Host へ転送
+  // - onResponseCreated / onResponseDone: 応答の開始・終了（authority = 応答の発生源）
+  // - onFunctionCall: モデルのツール呼び出し → dispatchTool()
+  // - onError / onClose: 致命的エラーや切断時に通話を失敗させる
   private callbacksFor(context: CallContext) {
     const current = (session?: QwenRealtimeSession): boolean =>
       this.active === context &&
@@ -1457,6 +1647,8 @@ export class LiveSession {
       onProtocolDebug: (details: Record<string, unknown>) => {
         if (current()) this.debug('realtime.protocol', details);
       },
+      // 【補足】ユーザーが話し始めたら、修復待ちを破棄し、再生中/生成中の応答があれば出力を消す（バージイン）。
+      // Proactive 配信中なら「ユーザーが割り込んだ」として記録し、必要なら配信を後回しにする。
       onSpeechStarted: () => {
         if (!current()) return;
         context.speechInProgress = true;
@@ -1508,6 +1700,11 @@ export class LiveSession {
       // so speech is no longer "in progress" for the stop drain / injector.
       // Once stopping, pushAudio drops frames, so this ack (or the transcript
       // final below) is the only remaining clearer.
+      //
+      // 日本語
+      // プロバイダーからの入力確定の応答: 発話はバッファから出たので、停止ドレインや Injector にとって
+      // 発話は「進行中」ではなくなる。停止処理中は pushAudio がフレームを捨てるので、
+      // この応答（または下の書き起こし完了）が speechInProgress を解除する唯一の手段になる。
       onInputCommitted: (event: {
         responsePending: boolean;
         itemId?: string;
@@ -1560,8 +1757,17 @@ export class LiveSession {
         if (proactive) proactive.audioForwarded = true;
         // Mark playback optimistically until the Host's playback receipt
         // arrives, so an early backend event cannot interrupt queued audio.
+        //
+        // 日本語
+        // Host から再生通知が届くまで、楽観的に「再生中」とみなしておく。そうしないと、
+        // 早く届いたバックエンドのイベントが再生待ちの音声に割り込んでしまう。
         context.injector.notePlaybackStarted();
       },
+      // 【補足】応答の生成開始。authority（発生源）ごとの処理:
+      // - 'direct': ユーザーの発話への応答 → 直前の Proactive タスクをこの応答に関連付ける
+      // - 'proactive_repair': 修復依頼への応答 → 修復対象のタスクを関連付ける
+      // - 'proactive': Proactive 配信 → 無効化済みならキャンセル、そうでなければ activeProactiveDelivery を作る
+      // 猶予期間中のキャンセル済み Proactive があり、別の応答が始まったら、その Proactive は失敗扱いにする。
       onResponseCreated: (event: {
         responseId: string;
         authority: RealtimeResponseAuthority;
@@ -1638,6 +1844,10 @@ export class LiveSession {
             // bounded-delivery boundary. Waiting for a Host playback-start
             // receipt here could wedge the FIFO forever if that receipt is
             // lost.
+            //
+            // 日本語
+            // 元の Proactive ランタイムに合わせる: response.created が「上限付き配信」の境界。
+            // ここで Host の再生開始通知を待つと、その通知が失われたときに FIFO が永久に詰まりかねない。
             context.proactive?.announcementStarted(delivery);
           }
         }
@@ -1646,6 +1856,12 @@ export class LiveSession {
         // paths early-return unless the call is still 'stopping').
         // cancelResponse() may synchronously deliver response.done. Do not
         // overwrite the listening state restored by that nested callback.
+        //
+        // 日本語
+        // 停止ドレイン中は通話状態を 'stopping' のままにしなければならない — ここで 'speaking' に変えると
+        // コーディネーターが立ち往生する（その finish/fail の経路は、通話がまだ 'stopping' でないと早期 return するため）。
+        // cancelResponse() は同期的に response.done を届けることがある。そのネストしたコールバックで
+        // 戻された 'listening' 状態を上書きしてはいけない。
         if (
           !context.stopping &&
           !cancelledInvalidatedProactive &&
@@ -1658,6 +1874,13 @@ export class LiveSession {
           authority: event.authority,
         });
       },
+      // 【補足】応答の終了。処理の流れ:
+      //   1. 失敗した応答に属する実行中ツール呼び出しに印を付ける（結果を返しても無意味なため）。
+      //   2. Host への音声ストリームを閉じる。
+      //   3. Proactive 修復が必要か判定し、必要なら修復を依頼する（requestProactiveRepair）。
+      //   4. Proactive 応答なら配信の成否を確定する（settleProactiveResponse）。
+      //   5. Injector に応答終了を伝え、応答 ID ごとの追跡情報を削除し、Host を 'listening' に戻す。
+      //   6. ユーザーへの直接応答の後は、未回答の権限確認があれば再通知を予約する。
       onResponseDone: (event: RealtimeResponseDoneEvent) => {
         if (!current()) return;
         if (event.status === 'failed') {
@@ -1670,6 +1893,11 @@ export class LiveSession {
         // Some provider terminal paths omit response.audio.done. Closing the
         // stream here is an idempotent fallback; Host playback may still drain
         // afterwards before the completion barrier opens.
+        //
+        // 日本語
+        // プロバイダーの終了経路によっては response.audio.done が省略される。ここでストリームを閉じるのは
+        // 冪等（idempotent: 何度呼んでも同じ結果）なフォールバック。完了の障壁が開く前に、
+        // Host 側の再生がこの後もまだ残りを流し続けることはあり得る。
         this.host.finishOutputAudio(context.epoch);
         context.caption = '';
         const authority =
@@ -1723,6 +1951,8 @@ export class LiveSession {
           this.schedulePermissionReminder(context);
         }
       },
+      // 【補足】Realtime 側がバージイン（ユーザーの割り込み）で応答を打ち切った通知。
+      // ユーザーがまだ話していなければ（onSpeechStarted で処理済みでなければ）ここで出力を消す。
       onBargeIn: (event: { responseId: string }) => {
         if (!current()) return;
         if (context.activeProactiveDelivery?.responseId === event.responseId) {
@@ -1746,6 +1976,9 @@ export class LiveSession {
           });
         }
       },
+      // 【補足】モデルからのツール呼び出し（Tool Calling）。修復応答中なら受領待ちに、Proactive 変更系ツールなら
+      // その応答 ID を記録してから dispatchTool() を非同期に実行する。
+      // `void promise` は「Promise を待たないことを意図している」と示す書き方（未処理 Promise の lint 警告を避ける）。
       onFunctionCall: (event: RealtimeFunctionCall) => {
         if (!current()) return;
         if (
@@ -1766,6 +1999,8 @@ export class LiveSession {
         }
         void this.dispatchTool(context, event);
       },
+      // 【補足】直接応答の書き起こし。アシスタントの発言は修復判定用に保持し、
+      // まだログに書いていない発言だけをログに残す（重複記録を避ける）。
       onDirectTranscript: (event: {
         responseId?: string;
         inputItemId?: string;
@@ -1803,6 +2038,10 @@ export class LiveSession {
         // The provider is dropping mic frames (socket buffer over its
         // cap): speech would run on a gappy utterance with no error
         // surfaced — fail the call instead, mirroring the port source.
+        //
+        // 日本語
+        // プロバイダーがマイクのフレームを捨てている（ソケットのバッファが上限超過）: このままだと
+        // エラーも出ずに途切れた発話で処理が進むので、代わりに通話を失敗させる（ポート側の動作に合わせる）。
         if (this.active !== context) return;
         this.log.write('error', {
           source: 'realtime',
@@ -1849,6 +2088,11 @@ export class LiveSession {
           // The socket is done for. Clear the drain flags before failCall()
           // asks this session to stop, or a live utterance would replace the
           // provider failure with a misleading final-input commit error.
+          //
+          // 日本語
+          // ソケットはもう使えない。failCall() がこのセッションに停止を求める前にドレイン用のフラグを消しておく。
+          // そうしないと、話している途中の発話のせいで、プロバイダーの障害が
+          // 誤解を招く「最後の入力の確定エラー」に置き換わってしまう。
           context.responseInFlight = false;
           context.speechInProgress = false;
         }
@@ -1868,6 +2112,7 @@ export class LiveSession {
           this.cleanupContext(context);
         }
       },
+      // 【補足】Realtime 接続が閉じた。こちらから閉じた（reason === 'client'）以外は通話失敗として Host に伝える。
       onClose: (info: RealtimeCloseInfo) => {
         if (this.active !== context) return;
         context.realtimeUnavailable = true;
@@ -1901,7 +2146,14 @@ export class LiveSession {
   }
 
   // -- tools ----------------------------------------------------------------
+  // -- ツール呼び出しの処理 --
 
+  // 【補足】モデルのツール呼び出し 1 件を処理し、結果（receipt）を Realtime へ返す。
+  // 1. Host を 'thinking' 状態にし、呼び出しをログに残す（記憶ツールは内容を伏せて文字数だけ）。
+  // 2. ツールの種類で振り分ける: 記憶ツール → dispatchMemoryTool / Proactive 系 → dispatchProactiveTool /
+  //    それ以外（セッション作成・ハンドオフ等）→ ToolDispatcher + toolHandlers()。
+  // 3. 結果が大きすぎる/空の場合は補正し、submitFunctionOutput() で返す。
+  // 4. 返せなかった場合、元の応答が既に失敗していれば無視、それ以外は通話を失敗させる。
   private async dispatchTool(
     context: CallContext,
     event: RealtimeFunctionCall,
@@ -1933,6 +2185,10 @@ export class LiveSession {
     }
     // The realtime session rejects empty or oversized outputs; a stranded
     // call would hang that response's arbitration. Clamp defensively.
+    //
+    // 日本語
+    // Realtime セッションは空や大きすぎる出力を拒否する。結果を返せないまま残った呼び出しは、
+    // その応答の調停（arbitration）を止めてしまう。防御的に大きさを抑える。
     let receipt = result.receipt;
     if (receipt.length > QWEN_REALTIME_LIMITS.maxFunctionOutputChars) {
       receipt = JSON.stringify({
@@ -1957,6 +2213,10 @@ export class LiveSession {
       if (!submitted) {
         // A failed response has already retired its pending tool calls; the
         // backend side effect can finish after that nonfatal provider error.
+        //
+        // 日本語
+        // 失敗した応答は、保留中のツール呼び出しを既に片付けている。バックエンド側の処理（副作用）は、
+        // その致命的でないプロバイダーエラーの後に終わることもある（その場合の結果は捨ててよい）。
         if (call.responseFailed && !context.realtimeUnavailable) {
           this.debug('tool.output_ignored', {
             callId: event.callId,
@@ -1982,6 +2242,12 @@ export class LiveSession {
     }
   }
 
+  // 【補足】記憶ツールの処理。
+  // - omnibio: 記憶の更新操作（operations）を適用する
+  // - それ以外（omniretrieve）: 会話（dialogue）または環境（env）の記憶を検索する
+  // 引数は二重 JSON 文字列化にも対応し、許可されたキー以外があれば失敗扱い。
+  // 処理後は記憶の内容がシステム指示に反映されるよう publishMemoryInstructions() で再送する。
+  // 途中で記憶セッションが切り替わった/閉じた場合は、古い結果を返さず失敗とする。
   private async dispatchMemoryTool(
     context: CallContext,
     event: RealtimeFunctionCall,
@@ -2036,6 +2302,12 @@ export class LiveSession {
     }
   }
 
+  // 【補足】Proactive タスク系ツール（画面監視の作成、実況の作成、タイマーの作成、更新、取消、一覧）の処理。
+  // 結果は「受領票（receipt）」としてモデルへ返す。committed=true は実際に状態が変わったことを意味する。
+  // 更新・取消でタスク名の指定（selector）が無い場合は、直前に扱ったタスク（adjacent）を対象にする
+  // （例:「さっきのタイマーを消して」）。その場合に許される引数は限定されている。
+  // 例外はすべて失敗の受領票に変換し、モデルが現在のタスク一覧を見て言い直せるようにする。
+  // `...(cond ? { key: value } : {})` は条件付きでプロパティを含めるイディオム（undefined のキーを作らないため）。
   private dispatchProactiveTool(
     context: CallContext,
     event: RealtimeFunctionCall,
@@ -2217,6 +2489,7 @@ export class LiveSession {
         activeTasks = proactive?.listTasks() ?? [];
       } catch {
         /* the original failure remains authoritative */
+        // 元の失敗が正（一覧取得の失敗は無視する）
       }
       receipt = buildProactiveFailureReceipt(operation, error, activeTasks);
     }
@@ -2226,6 +2499,15 @@ export class LiveSession {
     };
   }
 
+  // 【補足】オーケストレーション用ツール（ツール名 → 処理関数）の対応表を作る。tools/dispatcher.ts の
+  // ToolDispatcher が引数の JSON 解析と結果の文字列化を担い、ここでは各ツールの中身だけを書く。
+  // 主なツール:
+  // - appshot: 画面/カメラを 1 枚キャプチャしてモデルに渡す（on-demand モード時のみ）
+  // - session_list / session_create: バックエンドのセッション一覧取得・新規作成
+  // - handoff: 音声で受けた依頼をバックエンドのセッションへ渡す（中心的なツール）
+  // - session_monitor / session_stop: セッション/ジョブの状態確認・停止
+  // - respond_permission: バックエンドからの権限確認にユーザーの判断を返す
+  // 各ハンドラーの戻り値オブジェクトは JSON にされてモデルへの受領票（receipt）になる。
   private toolHandlers(context: CallContext): ReadonlyMap<string, ToolHandler> {
     const handlers = new Map<string, ToolHandler>();
 
@@ -2275,6 +2557,7 @@ export class LiveSession {
       const rows: Array<Record<string, unknown>> = [];
       for (const entry of this.registry.all()) {
         // One dead backend must not empty the whole list.
+        // 1 つのバックエンドが落ちていても、一覧全体を空にしてはいけない。
         let summaries;
         try {
           summaries = await entry.adaptor.listSessions();
@@ -2291,6 +2574,10 @@ export class LiveSession {
           const pending = this.broker.pendingForSession(handle);
           // A lost terminal event cannot prove success. Retire a stale job
           // as interrupted only when the backend also reports idle.
+          //
+          // 日本語
+          // 終了イベントが失われても、成功したとは証明できない。古いジョブを「中断（interrupted）」として
+          // 片付けるのは、バックエンドもアイドルだと報告している場合に限る。
           if (
             summary.state !== 'busy' &&
             !entry.adaptor.isBusy(summary.handle)
@@ -2323,6 +2610,8 @@ export class LiveSession {
       return { status: 'ok', sessions: rows };
     });
 
+    // 【補足】backend 引数で名前指定されたアダプターを使い、無ければ既定のアダプターでセッションを作る。
+    // 作成後すぐにイベント受信ループ（ensurePump）を開始し、モデルには短いハンドルだけを返す。
     handlers.set(SESSION_CREATE_TOOL_NAME, async (args) => {
       let adaptor = this.registry.defaultAdaptor;
       if (typeof args['backend'] === 'string' && args['backend'].trim()) {
@@ -2350,6 +2639,15 @@ export class LiveSession {
       return { status: 'ok', handle };
     });
 
+    // 【補足】handoff の処理手順:
+    //   1. 渡し先セッションを決める（resolveHandoffTarget）。
+    //   2. 依頼文・直近の会話・参照画像などからコンテンツブロックを作る（buildHandoffBlocks）。
+    //   3. pendingSubmissions で「送信中」を記録し、その間に届いたバックエンドイベントはバッファする
+    //      （ジョブの登録前にイベントが届くと、どのジョブのものか分からないため）。
+    //   4. adaptor.prompt() で送信。実行中なら steer（実行中のターンへの追加指示）として送る。
+    //   5. 受領結果の jobRef（バックエンド側のジョブ ID）で JobRecord を作る/既存に紐付け、UI 一覧に反映。
+    //      実行中のターンに合流（joinedActiveTurn）した場合は、messageId で合流先のジョブを特定する。
+    //   6. finishSubmission() でバッファしたイベントを処理し、モデルにジョブハンドルを返す。
     handlers.set(HANDOFF_TOOL_NAME, async (args, ctx) => {
       const task = typeof args['task'] === 'string' ? args['task'].trim() : '';
       if (!task) {
@@ -2370,6 +2668,10 @@ export class LiveSession {
       // Image-capable backends only: strip image blocks the backend cannot
       // take and say so in the receipt — silently dropping them would let
       // the model claim the screenshot was delivered.
+      //
+      // 日本語
+      // 画像を受け付けるバックエンドに限る: 受け付けられない画像ブロックは取り除き、受領票でそう伝える
+      // — 黙って捨てると、モデルが「スクリーンショットを渡しました」と言えてしまう。
       let sentBlocks = blocks;
       let imageNote: string | undefined;
       if (!caps.imageInput && blocks.some((b) => b.type === 'image')) {
@@ -2418,6 +2720,7 @@ export class LiveSession {
         };
       }
       // Match the acknowledged message, never just the next external turn.
+      // 確認応答されたメッセージと照合する。単に「次の外部ターン」と結び付けてはいけない。
       const joinMessage = receipt.joinedActiveTurn
         ? receipt.joinedMessageId
         : undefined;
@@ -2485,6 +2788,7 @@ export class LiveSession {
       };
     });
 
+    // 【補足】ジョブまたはセッションの現在状態（権限待ち/実行中/アイドル）と、保留中の権限確認を返す。
     handlers.set(SESSION_MONITOR_TOOL_NAME, (args) => {
       const job =
         typeof args['job'] === 'string'
@@ -2538,6 +2842,8 @@ export class LiveSession {
       };
     });
 
+    // 【補足】job 指定ならそのジョブだけを UI の停止と同じ経路（handleSubagentsRequest）で止める。
+    // session 指定ならセッション全体をキャンセルする。どちらも終了確認は後でバックエンドのイベントで届く。
     handlers.set(SESSION_STOP_TOOL_NAME, async (args) => {
       const job =
         typeof args['job'] === 'string'
@@ -2583,6 +2889,8 @@ export class LiveSession {
       return { status: 'cancelling', session: sessionHandle };
     });
 
+    // 【補足】ユーザーが音声で答えた権限確認の判断（allow / allow_always / deny）をバックエンドへ届ける。
+    // note（「このファイルだけ」等の条件）があれば、別途バックエンドへの指示として送る。
     handlers.set(RESPOND_PERMISSION_TOOL_NAME, async (args) => {
       const requestHandle =
         typeof args['request_id'] === 'string' ? args['request_id'] : '';
@@ -2600,6 +2908,10 @@ export class LiveSession {
       const note = typeof args['note'] === 'string' ? args['note'].trim() : '';
       // Resolve before respond(): a delivered vote clears the pending entry,
       // and the backend handle is needed to relay the user's constraint.
+      //
+      // 日本語
+      // respond() の前に解決しておく: 判断が届くと保留エントリは消えてしまうが、
+      // ユーザーの条件を伝えるにはバックエンドのハンドルが必要だから。
       const pending = this.broker.resolveHandle(requestHandle);
       const outcome = await this.broker.respond(
         requestHandle,
@@ -2630,6 +2942,11 @@ export class LiveSession {
       // file") would otherwise be silently discarded — the grant would be
       // broader than the user believes. Relay it as a user instruction to
       // the same backend session through the existing prompt/steer path.
+      //
+      // 日本語
+      // 判断を伝える経路には自由記述の欄が無い。ユーザーの条件（「このファイルだけ」など）はそのままだと
+      // 黙って捨てられ、ユーザーが思っているより広い許可になってしまう。そこで既存の prompt/steer 経路を使い、
+      // 同じバックエンドセッションへユーザーの指示として伝える。
       if (note && pending && outcome === 'delivered') {
         try {
           await this.adaptorFor(pending.backend).prompt(
@@ -2664,6 +2981,11 @@ export class LiveSession {
     return handlers;
   }
 
+  // 【補足】handoff の渡し先を決める。優先順位:
+  //   1. モデルが session 引数で指定したセッション（不明ならエラー）
+  //   2. この通話の既定セッション（前回の handoff で作ったもの）
+  //   3. どちらも無ければ既定アダプターで "Voice chat" セッションを新規作成し、既定として覚える
+  // 戻り値は成功時 { handle, backend }、失敗時 { error } のユニオン型。呼び出し側は 'error' in target で判別する。
   private async resolveHandoffTarget(
     context: CallContext,
     sessionArg: unknown,
@@ -2689,6 +3011,8 @@ export class LiveSession {
     return { handle, backend };
   }
 
+  // 【補足】バックエンドへ送るコンテンツブロックを作る。依頼文に直近の音声会話（<recent_voice_context>）を添え、
+  // input_refs で指定された画面キャプチャ（appshot で登録した asset）を画像ブロックとして付ける。
   private async buildHandoffBlocks(
     task: string,
     activeTranscript: readonly RealtimeTranscriptEntry[],
@@ -2717,6 +3041,7 @@ export class LiveSession {
           });
         } catch {
           /* the capture expired; the text task still stands */
+          // キャプチャは期限切れになった。テキストの依頼はそのまま有効
         }
       }
     }
@@ -2724,7 +3049,11 @@ export class LiveSession {
   }
 
   // -- backend event pump ---------------------------------------------------
+  // -- バックエンドのイベントを汲み上げるループ（pump） --
 
+  // 【補足】セッションのイベント受信ループが未起動なら起動する（多重起動しない）。
+  // ストリーム配信に対応したバックエンドだけが対象。observedSessions に登録するので、通話が終わっても
+  // 監視は続き、次の通話開始時（start()）にも再度呼ばれる。中断は backendPumps の AbortController で行う。
   private ensurePump(sessionHandle: string, backend: BackendHandle): void {
     if (this.disposed || this.backendPumps.has(sessionHandle)) return;
     const caps = this.adaptorFor(backend).capabilities();
@@ -2732,6 +3061,10 @@ export class LiveSession {
       // A per-turn/poll backend has no long-lived stream to pump; its
       // completions arrive another way. Guard so such an adaptor never
       // spins a broken resubscribe loop.
+      //
+      // 日本語
+      // ターン単位/ポーリング型のバックエンドには、汲み上げるべき長寿命のストリームが無い。完了通知は別経路で届く。
+      // そうしたアダプターで壊れた再購読ループが回り続けないようにガードする。
       this.log.write('error', {
         source: 'pump',
         session: sessionHandle,
@@ -2759,6 +3092,13 @@ export class LiveSession {
     // The SSE stream can end without a session_closed (daemon restart,
     // dropped connection). Resubscribe with backoff instead of leaving the
     // session permanently unobserved — completion events would be lost.
+    //
+    // 日本語
+    // SSE ストリームは session_closed 無しに終わることがある（デーモン再起動、接続断）。
+    // セッションを監視されないまま放置せず、バックオフ付きで再購読する — さもないと完了イベントが失われる。
+    // 【補足】for await...of は非同期イテレーター（AsyncIterable）を 1 件ずつ待ちながら回す構文。
+    // 待ち時間は 1 秒から倍々で最大 10 秒。イベントを受け取れたら 1 秒に戻す。
+    // 待機中に中断（abort）されたらすぐ抜けられるよう、タイマーと abort イベントの早い方で再開する。
     let backoffMs = 1_000;
     while (!this.disposed && !signal.aborted) {
       let sawEvent = false;
@@ -2817,10 +3157,13 @@ export class LiveSession {
     this.backendPumps.delete(sessionHandle);
   }
 
+  // 【補足】「実行中ターンに合流したメッセージ」を識別する複合キー（JSON 文字列化で Map のキーにする）。
   private joinedTaskKey(backend: BackendHandle, messageId: string): string {
     return JSON.stringify([backend.adaptor, backend.id, messageId]);
   }
 
+  // 【補足】合流したメッセージのジョブを、バックエンドが後から通知した jobRef に紐付ける。
+  // 別のジョブに統合された場合は、UI 一覧から元のタスク行を消す。
   private bindJoinedTask(
     handle: string,
     backend: BackendHandle,
@@ -2836,6 +3179,13 @@ export class LiveSession {
     return joined;
   }
 
+  // 【補足】バックエンドからのイベント 1 件を処理する中心メソッド。pump() と handoff の finishSubmission() から呼ばれる。
+  // 1. 通話中（context あり）かを判定する。通話外でも UI 一覧（subagents）は更新するが、音声への注入はしない。
+  // 2. turn_joined や promoted メッセージなら、合流先ジョブとの紐付けを行う。
+  // 3. どのジョブのイベントか（observedJob）を求める。handoff 送信中でジョブ未登録なら、
+  //    イベントを最大 128 件バッファして後で処理する（あふれたら進捗系から捨てる）。
+  // 4. 種類ごとに処理: progress/speak/turn_complete/turn_error は Injector に積んで音声会話へ伝え、
+  //    permission_request は PermissionBroker を経由してユーザーに確認を求める。
   private onBackendEvent(
     sessionHandle: string,
     backend: BackendHandle,
@@ -2858,6 +3208,7 @@ export class LiveSession {
     }
     if ('jobRef' in event && event.jobRef) {
       // Undrained messages promoted to the prompt FIFO keep their message ID.
+      // まだ処理されずプロンプトの FIFO に昇格したメッセージは、メッセージ ID をそのまま jobRef として持つ。
       const promoted = this.joinedTasks.get(
         this.joinedTaskKey(backend, event.jobRef),
       );
@@ -2904,6 +3255,10 @@ export class LiveSession {
       if (unresolved.length !== pending.events.length) {
         // The request never reached the broker. Retire the buffered ask so
         // a later receipt cannot reopen a vote already handled elsewhere.
+        //
+        // 日本語
+        // その確認依頼はまだ broker に届いていない。バッファ中の依頼を取り下げて、
+        // 後から届く受領で、別の場所で処理済みの判断が再び開かれないようにする。
         pending.events = unresolved;
         return;
       }
@@ -2952,6 +3307,8 @@ export class LiveSession {
         });
         return;
       }
+      // 【補足】ジョブ完了。ユーザーが停止を要求していたジョブなら音声での報告はしない（停止の制御メッセージで伝わる）。
+      // 読み上げは要約の最後の 1 文（結論）だけ、詳細は無音コンテキストで渡す。
       case 'turn_complete': {
         const job = observedJob;
         if (job && ['done', 'failed', 'cancelled'].includes(job.state)) return;
@@ -3018,6 +3375,8 @@ export class LiveSession {
         });
         return;
       }
+      // 【補足】権限確認の要求。PermissionBroker が自動応答（ポリシーで許可等）するか、ユーザーに聞く必要があるかを決める。
+      // ユーザーに聞く場合だけ、通話中かつ再開処理中でなければ Injector に積む（通話外なら次の通話開始時に積まれる）。
       case 'permission_request': {
         if (id)
           this.subagents.update(
@@ -3054,6 +3413,10 @@ export class LiveSession {
           .catch((error: unknown) => {
             // A rejected broker chain must never become an unhandled
             // rejection (it would take the whole daemon down mid-call).
+            //
+            // 日本語
+            // broker の Promise チェーンが reject されても、未処理の reject（unhandled rejection）にしてはいけない
+            // （Node.js では通話中にデーモン全体が落ちてしまう）。
             this.log.write('error', {
               source: 'permission',
               message: error instanceof Error ? error.message : String(error),
@@ -3069,6 +3432,8 @@ export class LiveSession {
           });
         return;
       }
+      // 【補足】権限確認が解決された（自分経由、または画面など別の場所で）。キューに残った確認依頼を取り消し、
+      // 既にモデルへ伝えた後に別の場所で解決された場合は「もう回答不要」と知らせる。
       case 'permission_resolved': {
         const pending = this.broker.onResolved(backend, event.requestId);
         if (pending) this.subagents.touch();
@@ -3100,6 +3465,11 @@ export class LiveSession {
         // deletion, daemon restart, idle reaper): stop resolving its
         // handle entirely and clear the default so
         // resolveHandoffTarget's createSession fall-through rebuilds.
+        //
+        // 日本語
+        // 閉じたセッションが、この通話の残りの間ずっと、セッション指定の無い handoff を死んだ宛先へ解決し続けては
+        // いけない（WebShell での削除、デーモン再起動、アイドル回収などで起こる）。そのハンドルの解決を完全にやめ、
+        // 既定セッションも消して、resolveHandoffTarget の createSession への分岐で作り直されるようにする。
         this.handles.closeSession(sessionHandle);
         for (const [key, handle] of this.joinedTasks)
           if (this.handles.resolveJob(handle)?.sessionHandle === sessionHandle)
@@ -3118,6 +3488,9 @@ export class LiveSession {
     }
   }
 
+  // 【補足】権限確認を Injector に積む。context はモデル向けの指示（respond_permission で答えること、
+  // 結果が delivered になるまで「許可した」と言わないこと）、spoken はユーザーへの問いかけ。
+  // requestId はバックエンド名で修飾して、別バックエンドの同じ ID と衝突しないようにする（scopedPermissionId）。
   private enqueuePermission(
     context: CallContext,
     pending: PendingPermission,
@@ -3137,6 +3510,8 @@ export class LiveSession {
     }
   }
 
+  // 【補足】未回答の権限確認があれば、少し後（1 秒）に再度キューへ積んで思い出させる。
+  // モデルが respond_permission を呼べばタイマーは解除される（onFunctionCall 参照）。
   private schedulePermissionReminder(context: CallContext): void {
     if (this.broker.pendingUserRequests.length === 0) return;
     if (context.permissionReminderTimer !== undefined) {
@@ -3156,6 +3531,7 @@ export class LiveSession {
     return `${backend.adaptor}:${requestId}`;
   }
 
+  // 【補足】読み上げ用のタスク名（"The task to …"）。依頼文の最初の 1 文を短く使う。
   private spokenTaskLabel(job: JobRecord | undefined): string {
     if (!job) return 'A task';
     const task = firstSentence(job.task, 80);
@@ -3166,6 +3542,7 @@ export class LiveSession {
     return { taskId: task.taskId, title: task.title };
   }
 
+  // 【補足】Proactive の変更が実際に確定した応答を記録し、そのタスクを「直前のタスク」として覚える。
   private recordCommittedProactiveMutation(
     context: CallContext,
     responseId: string,
@@ -3177,6 +3554,8 @@ export class LiveSession {
       : undefined;
   }
 
+  // 【補足】応答が別の応答に置き換えられた（superseded）か、変更ツールが失敗した場合は、
+  // 「直前のタスク」を応答開始前の値に戻す（未完了のターンで文脈が失われないように）。
   private restoreAdjacentTaskAfterIncompleteTurn(
     context: CallContext,
     event: RealtimeResponseDoneEvent,
@@ -3202,6 +3581,10 @@ export class LiveSession {
     return context.proactiveTaskContextByResponse.get(responseId);
   }
 
+  // 【補足】Proactive の「修復（repair）」が必要かを判定する。
+  // 状況: ユーザーへの直接応答で、モデルが「タイマーを設定しました」「止めました」などと話したのに、
+  // 実際には Proactive 変更ツールを呼んでいなかった。発話内容から意図を検出し（detectProactiveRepairIntent）、
+  // 必要なら修復の種類（作成系/取消）を返す。
   private proactiveRepairForResponse(
     context: CallContext,
     event: RealtimeResponseDoneEvent,
@@ -3229,6 +3612,8 @@ export class LiveSession {
     };
   }
 
+  // 【補足】Realtime に修復応答を依頼する。修復用の指示と、使ってよいツールを限定して渡す。
+  // 受け付けられなければ pendingProactiveRepair に残し、応答が落ち着いた後に再試行する（retryPendingProactiveRepair）。
   private requestProactiveRepair(
     context: CallContext,
     repair: PendingProactiveRepair,
@@ -3284,6 +3669,9 @@ export class LiveSession {
     this.requestProactiveRepair(context, repair);
   }
 
+  // 【補足】Proactive タスクが失敗したとき（スケジューラの onTaskFailed）、ユーザーに音声で知らせる。
+  // 文面は中国語固定（「この監視は継続できなかったので再設定してください」の意）。タイトルからは
+  // 制御文字や括弧類を除去して、プロンプトへの注入を防ぐ。
   private onProactiveTaskFailed(
     context: CallContext,
     task: ProactiveTask,
@@ -3315,6 +3703,15 @@ export class LiveSession {
     });
   }
 
+  // 【補足】Proactive 応答の終了時に、配信の成否を確定する。戻り値は「Injector の Proactive サイクルを完了させてよいか」。
+  // 判定の順序:
+  //   1. 配信が無効化されていた → 破棄（false）
+  //   2. ユーザーの割り込みでキャンセル → 配信を後回しにして再キュー（false）
+  //   3. 応答が失敗 → 配信失敗（false）
+  //   4. 理由不明のキャンセル → VAD イベントが遅れて届く可能性を考え、短い猶予タイマー後に失敗扱い（false）
+  //   5. ミュート中でも音声は生成された → 配信成功（true）
+  //   6. 音声が Host に届いていない → 失敗（false）
+  //   7. それ以外 → 成功。再生も完了済みならスケジューラに配信完了を通知（true）
   private settleProactiveResponse(
     context: CallContext,
     event: RealtimeResponseDoneEvent,
@@ -3375,6 +3772,10 @@ export class LiveSession {
         if (active.cancellationGraceTimer === undefined) {
           // Provider cancellation can precede its VAD event. Keep the FIFO
           // closed briefly without treating cancelled playback as completed.
+          //
+          // 日本語
+          // プロバイダーのキャンセルは、VAD イベントより先に届くことがある。キャンセルされた再生を
+          // 完了扱いにせず、少しの間だけ FIFO を閉じたままにする。
           active.cancellationGraceTimer = setTimeout(() => {
             if (this.active !== context || context.stopping) return;
             if (context.activeProactiveDelivery !== active) return;
@@ -3446,6 +3847,8 @@ export class LiveSession {
     return true;
   }
 
+  // 【補足】ユーザーに割り込まれた Proactive 配信を後回しにする。スケジューラで延期（deferDelivery）し、
+  // Injector のキュー先頭に戻す（retryProactiveAtFront）。どちらかができなければ配信失敗にする。
   private deferInterruptedProactiveDelivery(
     context: CallContext,
     delivery: ProactiveDelivery,
@@ -3484,6 +3887,8 @@ export class LiveSession {
     return false;
   }
 
+  // 【補足】ミュートで Proactive 応答の出力を抑止した場合の処理。音声は生成済みなので配信済みとみなし、
+  // 応答も終わっていればスケジューラに完了を通知する。
   private suppressProactiveOutput(
     context: CallContext,
     active: ActiveProactiveDelivery,
@@ -3497,9 +3902,15 @@ export class LiveSession {
     }
     // Releasing the Injector can synchronously submit the next FIFO item.
     // Settle the completed delivery above before reopening that gate.
+    //
+    // 日本語
+    // Injector を解放すると、同期的に次の FIFO 項目が送信される可能性がある。
+    // そのゲートを再び開く前に、上で完了した配信を確定させておく。
     context.injector.noteOutputSuppressed(true);
   }
 
+  // 【補足】Proactive 配信を失敗として確定する。追跡情報を消し、スケジューラに失敗を通知し（failDelivery）、
+  // 出力音声を消して Injector の Proactive サイクルを解放する。
   private failProactiveResponse(
     context: CallContext,
     delivery: ProactiveDelivery,
@@ -3523,6 +3934,8 @@ export class LiveSession {
     context.injector.abortProactive(deliveryId);
   }
 
+  // 【補足】スケジューラ（proactive/scheduler.ts）の onEvent から呼ばれ、Proactive のお知らせを Injector に積む。
+  // 戻り値 false はスケジューラに「受け付けられなかった」と伝える（通話外・停止中など）。
   private enqueueProactiveDelivery(
     context: CallContext,
     delivery: ProactiveDelivery,
@@ -3542,6 +3955,10 @@ export class LiveSession {
     return accepted;
   }
 
+  // 【補足】スケジューラ側で配信が不要になった（タスク取消など）ときの処理。配信がどの段階にあるかで分岐する:
+  //   1. まだ Injector のキュー内 → 取り除くだけ
+  //   2. 送信済みで応答 ID 未割り当て（pending）→ 無効化の印だけ付け、onResponseCreated でキャンセルする
+  //   3. 応答中（active）→ 出力を消し、応答をキャンセルする（猶予タイマー中なら既にキャンセル済み）
   private invalidateProactiveDelivery(
     context: CallContext,
     delivery: ProactiveDelivery,
@@ -3558,6 +3975,11 @@ export class LiveSession {
       // already-submitted request a response id. Releasing it here could let
       // the next FIFO item overwrite pendingProactiveDelivery and claim the
       // cancelled response.
+      //
+      // 日本語
+      // プロバイダーがこの送信済み要求に応答 ID を割り当てるまで、Injector のサイクルは閉じたままにする。
+      // ここで解放すると、次の FIFO 項目が pendingProactiveDelivery を上書きし、
+      // キャンセルされた応答を自分のものとして扱ってしまう可能性がある。
       return;
     }
     if (
@@ -3578,6 +4000,8 @@ export class LiveSession {
     }
   }
 
+  // 【補足】Proactive の画面監視や記憶機能のために、画面/カメラを 1 枚キャプチャする（on-demand モード時のみ）。
+  // キャプチャの完了を待つ間に通話や映像設定が変わったら、結果を捨てて undefined を返す。
   private async captureObserverVision(
     context: CallContext,
     screenScope?: 'display',
@@ -3610,6 +4034,8 @@ export class LiveSession {
     return capture.image;
   }
 
+  // 【補足】キャプチャ対象のディスプレイが変わったら、保留フレームと Proactive の映像状態をリセットする
+  // （別画面の映像を連続したものとして比較しないため）。
   private observeDisplay(context: CallContext, displayId: string): void {
     const normalized = displayId.toLowerCase();
     if (context.observedDisplayId && context.observedDisplayId !== normalized) {
@@ -3619,6 +4045,9 @@ export class LiveSession {
     context.observedDisplayId = normalized;
   }
 
+  // 【補足】Host に画面キャプチャを依頼する。同時に複数のキャプチャが走らないよう、visualCaptureTail で
+  // Promise を数珠つなぎにして直列化する（前のキャプチャが成功・失敗どちらで終わっても次を開始する）。
+  // persistAsset=true は、キャプチャ画像をファイルとして残し handoff で参照できるようにする指定。
   private captureVisualContext(
     context: CallContext,
     persistAsset: boolean,
@@ -3656,6 +4085,12 @@ export class LiveSession {
   }
 
   // -- injection sinks -------------------------------------------------------
+  // -- Injector の出力先（sink）。Realtime セッションへの実際の送信を行う --
+  // 【補足】いずれも通話が現在のもので、接続済み・停止中でないときだけ送る。送信失敗（例外含む）は false を返し、
+  // Injector が後で再試行する。
+  // - injectContext: 無音コンテキスト（sendBackendContext）
+  // - injectSpeech: 指定文の読み上げ依頼（speakToUser）
+  // - injectProactiveEvent: Proactive イベントへの応答依頼（respondToProactiveEvent）
 
   private injectContext(context: CallContext, text: string): boolean {
     if (this.active !== context || !context.realtime || context.stopping) {
@@ -3690,6 +4125,7 @@ export class LiveSession {
     }
   }
 
+  // 【補足】映像入力の設定（送信元とモード）を、無音コンテキストとしてモデルへ伝える。
   private sendVisualSettings(context: CallContext): void {
     try {
       const sent = context.realtime?.sendBackendContext(
@@ -3712,6 +4148,7 @@ export class LiveSession {
     }
   }
 
+  // 【補足】映像フレーム（base64 画像）を Realtime へ送る。拒否・例外はデバッグログだけ残して false を返す。
   private forwardVisualFrame(
     context: CallContext,
     source: LiveVisualSource,
@@ -3741,11 +4178,14 @@ export class LiveSession {
       this.logger.debug(`${event} ${JSON.stringify(details)}`);
     } catch {
       // A diagnostic sink must not interrupt background observation or calls.
+      // 診断用の出力先が、バックグラウンドの監視や通話を中断させてはいけない。
     }
   }
 
   // -- teardown ---------------------------------------------------------------
+  // -- 後始末（通話の終了処理） --
 
+  // 【補足】停止ドレインが終わったときの処理。コンテキストを片付け、stop() が返した Promise を解決する。
   private finishStop(
     context: CallContext,
     outcome: void | { error: string },
@@ -3760,6 +4200,9 @@ export class LiveSession {
     resolve?.(outcome);
   }
 
+  // 【補足】通話コンテキストの全リソースを解放する（停止完了・接続失敗・致命的エラー・新しい通話開始時に呼ばれる）。
+  // タイマー、Proactive スケジューラ、記憶セッション、Injector、Realtime 接続を閉じ、追跡用の Map/Set を空にする。
+  // 何度呼んでも安全なように書かれている。
   private cleanupContext(context: CallContext): void {
     this.clearProactiveCancellationGrace(context.activeProactiveDelivery);
     this.detachMemory(context);
@@ -3792,14 +4235,20 @@ export class LiveSession {
       context.realtime?.close({ discardPendingInput: true });
     } catch {
       /* already closed */
+      // 既に閉じている
     }
     // A stop() waiter must never be left hanging when the context is torn
     // down through another path (daemon shutdown, fatal error).
+    //
+    // 日本語
+    // stop() の待ち手を、別の経路（デーモン終了、致命的エラー）でコンテキストが破棄されたときに
+    // 永遠に待たせたままにしてはいけない。
     const resolve = context.stopResolve;
     context.stopResolve = undefined;
     resolve?.(undefined);
   }
 
+  // 【補足】現在の通話があれば片付ける（start() の冒頭と dispose() から呼ばれる）。
   private closeActive(): void {
     const context = this.active;
     if (!context) return;

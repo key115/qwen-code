@@ -63,6 +63,15 @@
 //! Windows 以外では両関数は何もしないかコンパイルできない。クレートルートで
 //! モジュール全体を `#[cfg(target_os = "windows")]` の条件付きで定義する。
 
+// 【補足】このファイルの役割: launch_app ツール（tools/impl_.rs の LaunchAppTool::invoke）から
+// 呼ばれ、Microsoft Store 系アプリの起動と「表示名 → 起動対象」の解決を担当する。
+// 呼び出しの流れ（概略）:
+//   1. 引数が AUMID 形式なら is_aumid() で判定し、そのまま launch_uwp() で起動する。
+//   2. 表示名（"Notepad" など）なら resolve_apps_folder_target_by_name_bounded() で
+//      AUMID かシェルの起動パスを探す（タイムアウト・同時実行制限付き）。
+//   3. 見つからなければ呼び出し側が ShellExecuteExW（従来の exe 起動）にフォールバックする。
+// 起動したアプリがフォーカスを奪わないよう、起動前の最前面ウィンドウを戻す処理もここにある。
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -149,6 +158,11 @@ const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
 /// `HRESULT 0x80073D54`（`ERROR_INSTALL_RESOLVE_DEPENDENCY_FAILED`）は、
 /// 必要なパッケージ依存関係を解決できなかったことを示す。発生はまれ。
 /// 異なるアパートメントモデルですでに初期化されたスレッド上で起きた COM 初期化の失敗。
+// 【補足】処理手順: (1) セッション 0 なら即エラー → (2) COM を STA で初期化 →
+// (3) ApplicationActivationManager を生成 → (4) 現在の最前面ウィンドウを記録 →
+// (5) ActivateApplication で起動し PID を得る → (6) 最前面ウィンドウを元に戻す → PID を返す。
+// 戻り値 `windows::core::Result<u32>` は、成功時に PID、失敗時に HRESULT 付きのエラーを持つ。
+// `?` 演算子は Err ならその場で呼び出し元へエラーを返す（Java の throws による伝播に近い）。
 pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
     // Session-0 short-circuit: `IApplicationActivationManager::ActivateApplication`
     // relies on the per-user AppX runtime that doesn't exist in services /
@@ -228,6 +242,13 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
 /// `ActivateApplication` から戻って数ミリ秒後に自ら最前面になる場合があるため、
 /// 戻った直後の SetForegroundWindow を1回だけ実行しても AppX ランタイムと
 /// の競合に負ける。50ミリ秒間隔で3回試してその期間をカバーする。
+///
+/// **フォアグラウンドロックの回避策:** Windows は SetForegroundWindow を呼べるプロセスを、
+/// 特定の条件（自身が最前面のプロセスである、最後の入力を受け取ったプロセスである等）を
+/// 満たすものに制限している。MCP 経由で launch_app が呼ばれたとき、デーモンは通常どの条件も
+/// 満たさない。そこで `keybd_event` で VK_NONAME の合成キー入力を 1 回だけ注入し、
+/// SetForegroundWindow が成功する間だけ「最後の入力の所有者」の立場を得る。VK_NONAME（0xFC）は
+/// 予約済みの名前なし仮想キーコードで、どの UI 操作にも対応しないため副作用なく注入できる。
 fn restore_foreground_best_effort(prior: HWND) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
@@ -242,6 +263,8 @@ fn restore_foreground_best_effort(prior: HWND) {
     // Claim "owner of last input" so the next SetForegroundWindow call
     // isn't silently dropped by the foreground lock. VK_NONAME (0xFC)
     // doesn't trigger any application's key handler.
+    // 「最後の入力の所有者」の立場を得て、次の SetForegroundWindow がフォアグラウンドロックで
+    // 黙って無視されないようにする。VK_NONAME（0xFC）はどのアプリのキー処理も起動しない。
     const VK_NONAME: u8 = 0xFC;
     unsafe {
         keybd_event(VK_NONAME, 0, KEYBD_EVENT_FLAGS(0), 0);
@@ -308,12 +331,16 @@ pub fn is_aumid(s: &str) -> bool {
 /// `IApplicationActivationManager` が受理する `{PackageFamilyName}!{ApplicationId}` の
 /// 形式を持つのはパッケージの ID だけ。デスクトップアプリの ID は、
 /// それを取得したシェル名前空間に戻して処理する必要がある。
+// 【補足】Rust の enum は値を持てる（Java の sealed interface + record に近い）。
+// PackagedAumid は launch_uwp() で、ShellLaunchPath は ShellExecuteExW で起動する。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppsFolderLaunchTarget {
     PackagedAumid(String),
     ShellLaunchPath(String),
 }
 
+// 【補足】AppsFolder から得た ID を起動方法別に振り分ける。"!" を含む AUMID ならパッケージ起動、
+// それ以外（例: "MSEdge"）は `shell:AppsFolder\MSEdge` というシェルのパスにして返す。
 fn classify_apps_folder_app_id(app_id: &str) -> AppsFolderLaunchTarget {
     if is_aumid(app_id) {
         AppsFolderLaunchTarget::PackagedAumid(app_id.to_owned())
@@ -366,8 +393,12 @@ struct AppsFolderEntry {
 /// 関係なく実際のパッケージアプリの PID を返す。古いキャッシュの影響は、起動後に
 /// インストールしたアプリがドライバー再起動まで名前検索に出てこないことだけ。
 /// `bundle_id` で AUMID を明示すればキャッシュに関係なく使えるので、この制約は許容できる。
+// 【補足】OnceLock は「最初の 1 回だけ初期化されるグローバル変数」（Java の遅延初期化
+// シングルトンに相当）、RwLock は読み取りは並行・書き込みは排他のロック（Java の
+// ReentrantReadWriteLock に相当）。中身が None なら未列挙を表す。
 static APPS_FOLDER_CACHE: OnceLock<RwLock<Option<Vec<AppsFolderEntry>>>> = OnceLock::new();
 
+// 【補足】表示名検索の待ち時間の上限（4 秒）と、タイムアウト後に再試行を受け付けない期間（30 秒）。
 const APPS_FOLDER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
 const APPS_FOLDER_LOOKUP_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
@@ -376,6 +407,8 @@ const APPS_FOLDER_LOOKUP_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 /// 表示名での検索から確定結果を返せなかった理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppsFolderLookupError {
+    // 【補足】Timeout: 4 秒以内に COM の列挙が終わらなかった。Busy: 前回の検索がまだ実行中か
+    // 待機期間中なので実行しなかった。Unavailable: ワーカースレッドがパニック等で失敗した。
     Timeout,
     Busy,
     Unavailable,
@@ -410,6 +443,15 @@ impl AppsFolderLookupSingleFlight {
         }
     }
 
+    // 【補足】work を「同時に 1 つだけ」「timeout 付きで」実行する。手順:
+    // 1. 待機期間中、または既に実行中（in_flight を false→true にする CAS が失敗）なら即 Busy。
+    // 2. tokio::task::spawn_blocking で専用スレッドに work を投げる（COM の同期呼び出しが
+    //    非同期ランタイムのスレッドを塞がないようにするため）。
+    // 3. timeout 内に終われば結果を返す。超えたら Timeout を返すが、スレッド上の COM 呼び出しは
+    //    止められないので、in_flight はワーカーが本当に終わるまで true のまま残る
+    //    （AppsFolderLookupInFlightGuard の Drop が解除する）。
+    // compare_exchange は Java の AtomicBoolean.compareAndSet に相当する。
+    // ジェネリクス `F: FnOnce() -> T + Send + 'static` は「1 回だけ呼べ、別スレッドへ渡せる関数」の意味。
     async fn run<T, F>(
         self: &Arc<Self>,
         timeout: Duration,
@@ -466,6 +508,8 @@ impl AppsFolderLookupSingleFlight {
     }
 }
 
+// 【補足】ワーカースレッド側で保持するガード。work() が終わる（またはパニックする）と Drop され、
+// in_flight を解除する。タイムアウト済みだった場合は再試行の待機期間も設定する。
 struct AppsFolderLookupInFlightGuard {
     gate: Arc<AppsFolderLookupSingleFlight>,
     timed_out: Arc<AtomicBool>,
@@ -483,6 +527,7 @@ impl Drop for AppsFolderLookupInFlightGuard {
     }
 }
 
+// 【補足】プロセス全体で共有する単一のゲート（シングルトン）を返す。
 fn apps_folder_lookup_gate() -> &'static Arc<AppsFolderLookupSingleFlight> {
     static GATE: OnceLock<Arc<AppsFolderLookupSingleFlight>> = OnceLock::new();
     GATE.get_or_init(|| {
@@ -492,6 +537,8 @@ fn apps_folder_lookup_gate() -> &'static Arc<AppsFolderLookupSingleFlight> {
     })
 }
 
+// 【補足】プロセス内で最初に呼ばれた時刻からの経過ミリ秒。単調増加する時計（Instant）を
+// 使うので、システム時刻の変更に影響されない。AtomicU64 に入れるため u64 にしている。
 fn apps_folder_lookup_now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -506,6 +553,9 @@ fn cache() -> &'static RwLock<Option<Vec<AppsFolderEntry>>> {
 ///
 /// シェルブローカーの不調で非同期ツールの処理が
 /// 停止しないようにしながら、表示名を解決する。
+// 【補足】LaunchAppTool から呼ばれる非同期版。同期版 resolve_apps_folder_target_by_name() を
+// ゲート経由で実行し、結果をログに残して返す。`move ||` は display_name の所有権を
+// クロージャ（ラムダ）に移す書き方で、別スレッドで使うために必要。
 pub async fn resolve_apps_folder_target_by_name_bounded(
     display_name: String,
 ) -> Result<Option<AppsFolderLaunchTarget>, AppsFolderLookupError> {
@@ -621,6 +671,9 @@ pub fn resolve_apps_folder_target_by_name(display_name: &str) -> Option<AppsFold
     best.map(|e| classify_apps_folder_app_id(&e.app_id))
 }
 
+// 【補足】キャッシュがあればその複製を返し、なければ列挙して保存する。最初の `{ ... }` ブロックは
+// 読み取りロックのスコープを限定するため（ブロックを抜けるとロックが解放される）。
+// 列挙が失敗した場合は空の一覧（unwrap_or_default）がキャッシュされる点に注意。
 fn load_or_get_cache() -> Option<Vec<AppsFolderEntry>> {
     {
         let guard = cache().read().ok()?;
@@ -743,10 +796,18 @@ fn pwstr_to_string_and_free(p: PWSTR) -> String {
     s
 }
 
+// 【補足】単体テスト。ゲート（AppsFolderLookupSingleFlight）の同時実行制御と、
+// AUMID 判定・起動方法の振り分けを検証する。COM は使わないので Windows ランナーの CI で安定して動く。
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // 【補足】次の流れを確認する:
+    // 1. チャネルで止めたままの work を 100ms の timeout で実行 → Timeout がすぐ返る。
+    // 2. ワーカーが残っている間の再試行 100 回はすべて Busy で、work は一度も実行されない
+    //    （放置スレッドが積み上がらないことの確認）。
+    // 3. ワーカーを解放すると in_flight は解除されるが、直後はまだ待機期間なので Busy。
+    // 4. 待機期間（20ms）経過後は正常に Ok(3) が返る（回復すること）。
     #[tokio::test]
     async fn apps_folder_lookup_timeout_is_single_flight_and_recovers_after_cooldown() {
         let gate = Arc::new(AppsFolderLookupSingleFlight::new(20));
@@ -818,6 +879,7 @@ mod tests {
                                      // 区切りの感嘆符が2つある。
     }
 
+    // 【補足】AUMID 形式の ID はパッケージ起動、そうでない ID はシェルのパス経由で起動されることを確認する。
     #[test]
     fn apps_folder_routes_packaged_ids_to_activation_manager() {
         assert_eq!(

@@ -11,6 +11,16 @@ import {
 } from './dialogue.js';
 import { DialogueRecorder, type DialogueTurn } from './recorder.js';
 
+// 【補足】このファイルの役割: MemoryDialogueCollector（memory/dialogue.ts）のテスト。
+// Realtime 音声対話では「ユーザー発話の文字起こし（ASR: 音声認識）」が応答より後に届いたり、
+// 複数の入力のイベントが入り乱れて届いたりする。Collector は入力アイテム ID（inputItemId）ごとに
+// それらを突き合わせ、「ユーザー → filler（つなぎ発話）→ 本回答」の正しい順序で記録先へ渡す。
+// ここでは順不同の到着、重複イベント、遅延イベント、欠落した ASR、上限超過、close 後の挙動を検証する。
+
+// 【補足】テスト用の組み立て。Collector の出力先（sink）に本物の DialogueRecorder（recorder.ts）を
+// つなぎ、最終的に組み上がる「ターン（ユーザー発話と応答の組）」を確認できるようにする。
+// recordUser / recordAssistant は vi.fn で包んであるので、「いつ・何回・どの引数で呼ばれたか」も検査できる。
+// finish() は Collector を close して recorder の残りを flush し、ターンを比較しやすい形に変換して返す。
 function fixture() {
   const turns: DialogueTurn[] = [];
   const recorder = new DialogueRecorder();
@@ -44,6 +54,8 @@ function fixture() {
   return { collector, recordUser, recordAssistant, turns, finish };
 }
 
+// 【補足】イベントを簡潔に作るヘルパー。user() はユーザー発話、answer() はアシスタント応答
+// （既定は本回答 'normal'・割り込み無し）。
 function user(inputItemId: string, text: string): MemoryDialogueEvent {
   return { inputItemId, role: 'user', text };
 }
@@ -58,6 +70,9 @@ function answer(
 }
 
 describe('MemoryDialogueCollector', () => {
+  // 【補足】ユーザー発話と応答のどちらが先に届いても、同じ 1 ターンになることを確認する。
+  // 応答が先に届いた場合は、ユーザー発話が届くまで sink を一切呼ばずに保留する
+  // （先に応答を記録するとターンの起点が崩れるため）。
   it.each(['user-first', 'answer-first'] as const)(
     'pairs a normal response when its transcript is %s',
     (order) => {
@@ -82,6 +97,9 @@ describe('MemoryDialogueCollector', () => {
     },
   );
 
+  // 【補足】入力 first / second の順に登録し、second のイベントが先に揃っても、
+  // first のユーザー発話が届くまでは何も出力しない（入力順を守るため）。
+  // first の ASR が届いた時点で first → second の順にまとめて出力されることを確認する。
   it('holds later inputs until earlier ASR arrives and emits in input order', () => {
     const { collector, recordUser, recordAssistant, finish } = fixture();
     collector.beginInput('first');
@@ -102,6 +120,8 @@ describe('MemoryDialogueCollector', () => {
     ]);
   });
 
+  // 【補足】filler（「確認します」等のつなぎ発話）は最初の 1 件だけ記録され、ターンはまだ確定しない（turns は空）。
+  // 後から本回答が届くと、それがターンの応答として filler を置き換える。
   it('keeps filler provisional and replaces it with the final normal answer', () => {
     const { collector, turns, recordAssistant, finish } = fixture();
     collector.beginInput('request');
@@ -125,6 +145,8 @@ describe('MemoryDialogueCollector', () => {
     ]);
   });
 
+  // 【補足】応答が ASR より先に届いて保留された場合でも、filler / normal の区別と
+  // interrupted（ユーザーの割り込みで応答が途中で止まった）フラグが失われずに渡されることを確認する。
   it('preserves filler and interrupted flags when a response precedes its ASR', () => {
     const { collector, recordAssistant, finish } = fixture();
     collector.beginInput('request');
@@ -144,6 +166,9 @@ describe('MemoryDialogueCollector', () => {
     ]);
   });
 
+  // 【補足】前のターンが本回答を得ないまま次のユーザー発話が来たら、前のターンはその時点の内容
+  // （応答なし、または filler のみ）で確定させる。その後に遅れて届いた前ターンの本回答は捨てる
+  // （既に確定したターンを書き換えたり、次のターンに誤って紐づけたりしないため）。
   it.each(['empty', 'filler'] as const)(
     'settles an %s previous turn on the next user and discards its late response',
     (previous) => {
@@ -172,6 +197,8 @@ describe('MemoryDialogueCollector', () => {
     },
   );
 
+  // 【補足】応答の無い保留中の入力が複数あるとき、ASR が逆順に届いても発話と応答を取り違えないことを確認する。
+  // third の応答は third に、遅れた second の応答は（既に second が確定済みなので）捨てられる。
   it('does not mispair later ASR when multiple pending utterances lack an answer', () => {
     const { collector, finish } = fixture();
     collector.beginInput('first');
@@ -189,6 +216,9 @@ describe('MemoryDialogueCollector', () => {
     ]);
   });
 
+  // 【補足】同じ ID の beginInput・ユーザー発話・本回答が重複して届いても最初の 1 件だけを使う。
+  // また、完了済みの ID は null として覚えておくため、同じ ID で再び beginInput しても枠は作り直されず、
+  // 遅れて届いた文字起こしで新しいターンが生まれないことを確認する。
   it('deduplicates user/final events and never reopens a retired input', () => {
     const { collector, recordUser, recordAssistant, finish } = fixture();
     collector.beginInput('once');
@@ -210,6 +240,10 @@ describe('MemoryDialogueCollector', () => {
     ]);
   });
 
+  // 【補足】ASR が届かない入力（missing）があると、後続の入力（known）も出力されずに詰まる。
+  // flush() は分かっている発話を強制的に吐き出し、ユーザー発話の無い missing は捨てる
+  // （ユーザー発話の無い応答だけではターンにならないため）。flush 後は missing の遅延 ASR を受け付けず、
+  // 新しく登録された入力だけを受け付けることを確認する。
   it('flushes known later text past missing ASR, then accepts only new inputs', () => {
     const { collector, recordUser, finish } = fixture();
     collector.beginInput('missing');
@@ -232,6 +266,8 @@ describe('MemoryDialogueCollector', () => {
     ]);
   });
 
+  // 【補足】beginInput で登録されていない ID（例: 前の接続から遅れて来たイベント）は無視する。
+  // close() 後は、新規登録・遅延応答・flush・二重 close のいずれも何もしない（inert）ことを確認する。
   it('ignores unregistered input IDs and becomes inert after close', () => {
     const { collector, recordUser, recordAssistant, finish } = fixture();
     collector.accept(user('old-attachment', 'Old user text'));
@@ -257,6 +293,11 @@ describe('MemoryDialogueCollector', () => {
     expect(recordAssistant).toHaveBeenCalledOnce();
   });
 
+  // 【補足】追跡する入力の上限（CAPACITY = 256）の確認。ASR が来ない入力が溜まり続けてもメモリを食い潰さないよう、
+  // 上限に達すると最古の枠を（分かっている発話があれば記録してから）捨てる。
+  // 1. 256 件登録し、最後の input-255 にだけユーザー発話を入れる（先頭が未解決なので出力されない）
+  // 2. さらに 256 件登録すると古い枠が順に押し出され、input-255 の発話が押し出し時に記録される
+  // 3. 押し出された ID（input-0、input-255）に後から届いたイベントは無視される
   it('bounds missing input placeholders and flushes the retained known input', () => {
     const { collector, recordUser, finish } = fixture();
     for (let index = 0; index < 256; index += 1) {
@@ -277,6 +318,10 @@ describe('MemoryDialogueCollector', () => {
     ]);
   });
 
+  // 【補足】雑音などで ASR の結果が空（空白のみ）だった入力は、記録不要として完了扱いにし、
+  // 後続の入力をブロックしないことを確認する。また、source が 'normal'/'filler' 以外（'synthetic' など
+  // システム側の合成アナウンス）の応答は記録せず、source 省略時は本回答として扱う。前後の空白は trim される。
+  // `as unknown as MemoryDialogueEvent` は型上は許されない値をわざと渡すための強制キャスト。
   it('retires empty final ASR without blocking later dialogue and rejects synthetic answers', () => {
     const { collector, finish, turns } = fixture();
     collector.beginInput('noise');

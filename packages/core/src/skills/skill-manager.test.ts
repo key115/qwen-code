@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: skills/skill-manager.ts の SkillManager の単体テスト。SkillManager はスキル
+// （SKILL.md を持つディレクトリ。モデルが Skill ツールで読み込む手順書）を、プロジェクト（.qwen/skills）・
+// ユーザー（~/.qwen/skills）・拡張機能（extension）・同梱（bundled）などの各レベルから発見・解析・キャッシュし、
+// 変更監視（chokidar）と変更通知を行う中核クラス。config/config.ts の Config が生成し、tools/skill.ts（Skill ツール）
+// などが getSkillManager() 経由で利用する。
+// テストの基本方針: fs/promises・os・chokidar・yaml-parser をモックし、ディスクを触らずに
+// 「どのディレクトリに何があるか」「SKILL.md の中身は何か」をテストごとに組み立てる。
+// 下にあるヘルパー群（dirent / mockReaddirByDir / mockReadFileByPath / fm / skillFile など）はその組み立て用。
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import * as fs from 'fs/promises';
@@ -22,9 +30,13 @@ import type { Extension } from '../extension/extensionManager.js';
 import { makeFakeConfig } from '../test-utils/config.js';
 
 // Mock file system operations
+// ファイルシステム操作をモック化する（os もモック化し、homedir をテスト用の値に固定する）。
 vi.mock('fs/promises');
 vi.mock('os');
 
+// 【補足】vi.hoisted() 内で作った値は、ファイル先頭へ巻き上げ（hoisting）される vi.mock() のファクトリからも参照できる。
+// chokidar（ファイル監視ライブラリ）の watch() を偽物にし、監視の開始・停止を実際には行わずに呼び出しだけ検証する。
+// `mockReturnThis()` は on() のメソッドチェーン（watcher.on(...).on(...)）を成り立たせるため。
 const { mockWatch, mockWatcher } = vi.hoisted(() => {
   const mockWatcher = {
     on: vi.fn().mockReturnThis(),
@@ -38,6 +50,7 @@ vi.mock('chokidar', () => ({
   watch: mockWatch,
 }));
 
+// 【補足】同期版 fs は本物を使いつつ、existsSync だけをスパイ可能（vi.fn で包んだ本物）にする部分モック。
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
   return { ...actual, existsSync: vi.fn(actual.existsSync) };
@@ -45,6 +58,10 @@ vi.mock('fs', async (importOriginal) => {
 
 // Hoisted yaml-parser mock; hooks and priority fixtures fall through to the
 // real parser (see the beforeEach implementation).
+//
+// 日本語
+// 巻き上げられた yaml-parser のモック。hooks と priority のフィクスチャは本物のパーサーに処理を委ねる
+// （beforeEach の実装を参照）。
 const mockParseYaml = vi.hoisted(() => vi.fn());
 
 vi.mock('../utils/yaml-parser.js', () => ({
@@ -55,9 +72,12 @@ vi.mock('../utils/yaml-parser.js', () => ({
 const TEST_HOME = path.resolve('/home/user');
 const TEST_PROJECT_ROOT = path.resolve('/test/project');
 // path.join so separators match on all platforms.
+// 全プラットフォームで区切り文字が一致するよう path.join を使う（Windows では `\`）。
 const PROJECT_QWEN_DIR = path.join(TEST_PROJECT_ROOT, '.qwen', 'skills');
 const USER_QWEN_DIR = path.join(TEST_HOME, '.qwen', 'skills');
 
+// 【補足】fs.readdir の戻り値（Dirent 配列）の型。以下のヘルパーは本物の Dirent の代わりに、
+// isDirectory / isFile / isSymbolicLink だけを持つ偽オブジェクトを作る。kind で種類（ディレクトリ/ファイル/リンク）を選ぶ。
 type Dirents = Awaited<ReturnType<typeof fs.readdir>>;
 const dirents = (...entries: unknown[]) => entries as unknown as Dirents;
 const dirent = (name: string, kind: 'dir' | 'file' | 'link' = 'dir') => ({
@@ -67,6 +87,7 @@ const dirent = (name: string, kind: 'dir' | 'file' | 'link' = 'dir') => ({
   isSymbolicLink: () => kind === 'link',
 });
 /** Entry without `isFile`, as the discovery-completeness cases build it. */
+// （上の JSDoc の訳）`isFile` を持たないエントリ。「発見の網羅性（discovery completeness）」のテストケースが作る形。
 const bareDirent = (name: string, link = false) => ({
   name,
   isDirectory: () => !link,
@@ -75,6 +96,7 @@ const bareDirent = (name: string, link = false) => ({
 const mockReaddir = (...entries: unknown[]) =>
   vi.mocked(fs.readdir).mockResolvedValue(dirents(...entries));
 /** Lists the entries of each exact directory key; every other dir is empty. */
+// （上の JSDoc の訳）キーと完全一致するディレクトリにはそのエントリ一覧を返し、それ以外のディレクトリは空として扱う。
 const mockReaddirByDir = (dirs: Record<string, unknown[]>) =>
   vi
     .mocked(fs.readdir)
@@ -82,6 +104,7 @@ const mockReaddirByDir = (dirs: Record<string, unknown[]>) =>
       Promise.resolve(dirents(...(dirs[String(dirPath)] ?? []))),
     );
 /** Serves the first file whose key the path contains; rejects otherwise. */
+// （上の JSDoc の訳）パスにキーを含む最初のファイルの内容を返し、どれにも該当しなければ reject（ファイル無し）する。
 const mockReadFileByPath = (files: Record<string, string>) =>
   vi.mocked(fs.readFile).mockImplementation((filePath) => {
     const key = Object.keys(files).find((k) => String(filePath).includes(k));
@@ -90,6 +113,7 @@ const mockReadFileByPath = (files: Record<string, string>) =>
       : Promise.reject(new Error('File not found'));
   });
 /** One skill directory whose SKILL.md reads as `markdown`. */
+// （上の JSDoc の訳）SKILL.md の内容が `markdown` であるスキルディレクトリを 1 つだけ用意する。
 const mockOneSkill = (
   name: string,
   markdown: string,
@@ -100,14 +124,19 @@ const mockOneSkill = (
   vi.mocked(fs.readFile).mockResolvedValue(markdown);
 };
 /** SKILL.md with a blank line after the frontmatter and a trailing newline. */
+// （上の JSDoc の訳）frontmatter の後に空行があり、末尾に改行がある SKILL.md を組み立てる。
 const fm = (frontmatter: string, body = 'Body.') =>
   `---\n${frontmatter}\n---\n\n${body}\n`;
 /** Compact SKILL.md: body right after the fence, no trailing newline. */
+// （上の JSDoc の訳）詰めた形の SKILL.md: 区切り（---）の直後に本文が続き、末尾改行なし。
 const skillFile = (name: string, description: string, body: string) =>
   `---\nname: ${name}\ndescription: ${description}\n---\n${body}`;
 const TEST_FM = 'name: test-skill\ndescription: A test skill';
 const TSX_FM =
   'name: tsx-helper\ndescription: React skill\npaths:\n  - "src/**/*.tsx"';
+// 【補足】fsError: Node の fs エラーと同じく code（'ENOENT' 等）付きの Error を作る。
+// managerWith: 設定値を指定して SkillManager を作る。fakeExt / extSkill: 拡張機能とそのスキルの偽データ。
+// `Partial<T>` は T の全プロパティを任意にした型で、上書きしたいフィールドだけを渡せる。
 const fsError = (message: string, code: string) =>
   Object.assign(new Error(message), { code });
 const managerWith = (params: Parameters<typeof makeFakeConfig>[0]) => {
@@ -141,6 +170,7 @@ const extSkill = (
 });
 
 /** Canned parser results; the first needle the YAML contains wins. */
+// （上の JSDoc の訳）用意済みのパーサー結果。YAML が含む文字列（needle）のうち最初に一致したものが採用される。
 const FIXED_FRONTMATTER: Array<[string, Record<string, string>]> = [
   ['name: skill1', { name: 'skill1', description: 'First skill' }],
   ['name: skill2', { name: 'skill2', description: 'Second skill' }],
@@ -160,12 +190,17 @@ const FIXED_FRONTMATTER: Array<[string, Record<string, string>]> = [
 ];
 
 describe('SkillManager', () => {
+  // 【補足】manager: 各テストで使う SkillManager。mockConfig: makeFakeConfig で作ったテスト用の本物の Config。
   let manager: SkillManager;
   let mockConfig: Config;
 
   beforeEach(() => {
     // Mock os.homedir before makeFakeConfig: the Config constructor calls
     // Storage.getGlobalQwenDir(), which needs os.homedir().
+    //
+    // 日本語
+    // makeFakeConfig より前に os.homedir をモックする: Config のコンストラクターが Storage.getGlobalQwenDir() を呼び、
+    // それが os.homedir() を必要とするため。
     vi.mocked(os.homedir).mockReturnValue(TEST_HOME);
     vi.mocked(os.tmpdir).mockReturnValue('/tmp');
     mockConfig = makeFakeConfig({});
@@ -173,6 +208,9 @@ describe('SkillManager', () => {
     vi.clearAllMocks();
 
     // Route each fixture's YAML to a result by its content.
+    // 各フィクスチャの YAML を、その内容に応じた解析結果へ振り分ける。
+    // 【補足】yaml-parser をモックしているため、ここで「YAML 文字列に何が含まれるか」を見て解析結果を返す偽パーサーを実装している。
+    // hooks / priority を含むものだけは本物の yaml.parse に任せる。
     mockParseYaml.mockImplementation((yamlString: string) => {
       if (yamlString.includes('hooks:')) return yaml.parse(yamlString);
       const testSkill = { name: 'test-skill', description: 'A test skill' };
@@ -186,6 +224,10 @@ describe('SkillManager', () => {
       // Top-level `paths:` key only (start-anchored). Reads the literal YAML to
       // keep array vs scalar vs empty; the name comes from the `name:` line so
       // fixtures can coexist in one test (e.g. cross-level shadowing).
+      //
+      // 日本語
+      // トップレベルの `paths:` キーのみ対象（行頭アンカー）。配列・スカラー・空を区別するため YAML の文字列そのものを読む。
+      // 名前は `name:` 行から取るので、1 つのテストに複数のフィクスチャを共存させられる（例: レベル間の上書き）。
       if (/^paths:/m.test(yamlString)) {
         const nameMatch = yamlString.match(/name:\s*(\S+)/);
         const name = nameMatch ? nameMatch[1] : 'test-skill';
@@ -194,11 +236,13 @@ describe('SkillManager', () => {
             yamlString.includes(d),
           ) ?? 'A test skill';
         // Every quoted `- "..."` bullet (e.g. the oversized glob).
+        // 引用符付きの `- "..."` 箇条書きをすべて拾う（例: サイズ超過のグロブ）。
         let paths: unknown = yamlString
           .match(/-\s+"([^"]+)"/g)
           ?.map((m) => m.replace(/^-\s+"|"$/g, ''));
         if (yamlString.includes('paths: []')) paths = [];
         // Invalid scalar: surfaced as a string so the validator rejects it.
+        // 不正なスカラー値: 文字列のまま返し、バリデーターに拒否させる。
         if (yamlString.includes('paths: "src/**/*.tsx"'))
           paths = 'src/**/*.tsx';
         const result: Record<string, unknown> = { name, description, paths };
@@ -219,10 +263,10 @@ describe('SkillManager', () => {
         return { name: 'shared-skill', description: desc };
       }
       if (!yamlString.includes('name:')) {
-        return { description: 'A test skill' }; // Missing name case
+        return { description: 'A test skill' }; // Missing name case （name 欠落のケース）
       }
       if (!yamlString.includes('description:')) {
-        return { name: 'test-skill' }; // Missing description case
+        return { name: 'test-skill' }; // Missing description case （description 欠落のケース）
       }
       return testSkill;
     });
@@ -234,6 +278,7 @@ describe('SkillManager', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】検証・解析テストで使う、正しいスキル設定とそれに対応する SKILL.md の文字列。
   const validSkillConfig: SkillConfig = {
     name: 'test-skill',
     description: 'A test skill',
@@ -247,16 +292,20 @@ describe('SkillManager', () => {
     'You are a helpful assistant with this skill.',
   );
 
+  // 【補足】manager.parseSkillContent（SKILL.md 文字列 → SkillConfig）の短縮ヘルパー。
   const parse = (
     markdown: string,
     filePath = validSkillConfig.filePath,
     level: SkillLevel = 'project',
   ) => manager.parseSkillContent(markdown, filePath, level);
   /** Parses TEST_FM plus `extra` frontmatter lines. */
+  // （上の JSDoc の訳）TEST_FM に `extra` の frontmatter 行を追加して解析する。
   const parseWith = (extra: string, body = 'Skill body.') =>
     parse(fm(`${TEST_FM}\n${extra}`, body));
 
   describe('parseSkillContent', () => {
+    // 【補足】SKILL.md の解析（frontmatter の YAML + 本文）のテスト。改行コード（CRLF）や BOM、空本文、
+    // 任意フィールド（allowedTools / argument-hint / priority / user-invocable / paths）の扱い、必須項目欠落時の例外を確認する。
     it('should parse valid markdown content', () => {
       const config = parse(validMarkdown);
 
@@ -308,6 +357,7 @@ describe('SkillManager', () => {
     });
 
     it('should ignore invalid priority values without dropping the skill', () => {
+      // 【補足】priority が不正でもスキル自体は捨てず、priority だけ無視する（寛容な解析）。
       expect(parseWith('priority: true').priority).toBeUndefined();
     });
 
@@ -322,6 +372,7 @@ describe('SkillManager', () => {
     });
 
     it('should parse content with paths (conditional skill)', () => {
+      // 【補足】paths を持つスキルは「条件付きスキル」: 該当パスのファイルに触れたときだけ有効化される（後述の conditional skill activation）。
       const config = parse(fm(`${TSX_FM}\n  - "test/**/*.tsx"`));
       expect(config.paths).toEqual(['src/**/*.tsx', 'test/**/*.tsx']);
     });
@@ -331,6 +382,7 @@ describe('SkillManager', () => {
     });
 
     it('should treat an empty paths array as undefined (unconditional)', () => {
+      // 【補足】空配列は「条件なし（常に有効）」と同じ扱いにする。
       expect(parseWith('paths: []', 'Body.').paths).toBeUndefined();
     });
 
@@ -374,6 +426,8 @@ describe('SkillManager', () => {
   });
 
   describe('validateConfig', () => {
+    // 【補足】解析済み設定の検証。エラー（isValid=false）と警告（有効だが注意）を分けて返す。
+    // `it.each<[string, Partial<SkillConfig>, string]>` はジェネリクスで各行の型（タイトル, 上書き内容, 期待エラー）を指定している。
     it('should validate valid configuration', () => {
       const result = manager.validateConfig(validSkillConfig);
 
@@ -415,12 +469,13 @@ describe('SkillManager', () => {
     it('should warn for empty body', () => {
       const result = manager.validateConfig({ ...validSkillConfig, body: '' });
 
-      expect(result.isValid).toBe(true); // Still valid
+      expect(result.isValid).toBe(true); // Still valid （それでも有効）
       expect(result.warnings).toContain('Skill body is empty');
     });
   });
 
   describe('loadSkill', () => {
+    // 【補足】名前でスキルを 1 つ読み込む。レベル未指定ならプロジェクト → ユーザー…の優先順で探す。
     it('should load skill from project level first', async () => {
       mockOneSkill('test-skill', validMarkdown);
 
@@ -432,8 +487,8 @@ describe('SkillManager', () => {
 
     it('should fall back to user level if project level fails', async () => {
       vi.mocked(fs.readdir)
-        .mockRejectedValueOnce(new Error('Project dir not found')) // project level fails
-        .mockResolvedValueOnce(dirents(dirent('test-skill'))); // user level succeeds
+        .mockRejectedValueOnce(new Error('Project dir not found')) // project level fails （プロジェクトレベルは失敗）
+        .mockResolvedValueOnce(dirents(dirent('test-skill'))); // user level succeeds （ユーザーレベルは成功）
       vi.mocked(fs.access).mockResolvedValue(undefined);
       vi.mocked(fs.readFile).mockResolvedValue(validMarkdown);
 
@@ -451,12 +506,13 @@ describe('SkillManager', () => {
   });
 
   describe('loadSkillForRuntime', () => {
+    // 【補足】実行時（Skill ツールからの呼び出し時）の読み込み。ターン単位スナップショットがあればそちらを使う経路もある。
     it('should load skill for runtime', async () => {
       vi.mocked(fs.readdir).mockResolvedValueOnce(
         dirents(dirent('test-skill')),
       );
       vi.mocked(fs.access).mockResolvedValue(undefined);
-      vi.mocked(fs.readFile).mockResolvedValue(validMarkdown); // SKILL.md
+      vi.mocked(fs.readFile).mockResolvedValue(validMarkdown); // SKILL.md （SKILL.md の内容）
 
       const config = await manager.loadSkillForRuntime('test-skill');
 
@@ -472,7 +528,11 @@ describe('SkillManager', () => {
   });
 
   describe('controlled bundled Generated UI writer', () => {
+    // 【補足】Generated UI 用の同梱スキル（generated-ui）は、通常の同梱スキルとは別ディレクトリから、機能が有効な場合だけ
+    // 発見される「制御された」スキル。getBundledGeneratedUiStatus() の状態（有効/ポリシーで無効/セーフモード）に追従することを確認する。
     const skillsDir = path.join('/bundle', 'generated-ui', 'skills');
+    // 【補足】Generated UI のスキルディレクトリと有効状態をスパイで設定し、generated-ui スキルが 1 つ見える状態を作る。
+    // 戻り値の status スパイを後から書き換えて、ポリシー変更を再現できる。
     const prepareWriter = () => {
       vi.spyOn(mockConfig, 'getBundledGeneratedUiSkillsDir').mockReturnValue(
         skillsDir,
@@ -506,6 +566,7 @@ describe('SkillManager', () => {
     });
 
     it('filters a cached writer after a live policy restriction', async () => {
+      // 【補足】一度キャッシュされた後でもポリシーで無効化されたら、loadSkill / listSkills / キャッシュのどれからも見えなくなること。
       const status = prepareWriter();
       expect(await manager.loadSkill('generated-ui', 'bundled')).not.toBeNull();
       status.mockReturnValue({
@@ -523,6 +584,7 @@ describe('SkillManager', () => {
     });
 
     it('never discovers a writer when the feature is unavailable, including Safe mode', async () => {
+      // 【補足】セーフモードでは、そもそもディレクトリを読み（readdir）にすら行かないこと。
       vi.spyOn(mockConfig, 'isSafeMode').mockReturnValue(true);
       mockReaddirByDir({ [skillsDir]: [dirent('generated-ui')] });
       expect(await manager.listSkills()).toEqual([]);
@@ -531,6 +593,7 @@ describe('SkillManager', () => {
     });
 
     it('keeps an independent user skill with the same name available', async () => {
+      // 【補足】ユーザーが自分で作った同名スキル（user レベル）は、この制御の影響を受けず有効なままであること。
       mockReaddirByDir({ [USER_QWEN_DIR]: [dirent('generated-ui')] });
       vi.mocked(fs.access).mockResolvedValue(undefined);
       vi.mocked(fs.readFile).mockResolvedValue(
@@ -544,8 +607,11 @@ describe('SkillManager', () => {
   });
 
   describe('listSkills', () => {
+    // 【補足】全レベルのスキル一覧の取得。同名スキルの優先順位（プロジェクト > ユーザー > 拡張 > 同梱 など）、
+    // キャッシュ、レベル指定、ディレクトリ以外のエントリの無視などを確認する。
     beforeEach(() => {
       // Other provider dirs (.agents, .cursor, .codex, .claude) list empty.
+      // 他のプロバイダー用ディレクトリ（.agents / .cursor / .codex / .claude）は空として扱う。
       mockReaddirByDir({
         [PROJECT_QWEN_DIR]: [
           dirent('skill1'),
@@ -565,7 +631,7 @@ describe('SkillManager', () => {
     it('should list skills from both levels', async () => {
       const skills = await manager.listSkills();
 
-      expect(skills).toHaveLength(3); // skill1 (project takes precedence), skill2, skill3
+      expect(skills).toHaveLength(3); // skill1 (project takes precedence), skill2, skill3 （skill1 はプロジェクト側が優先）
       expect(skills.map((s) => s.name).sort()).toEqual([
         'skill1',
         'skill2',
@@ -574,6 +640,8 @@ describe('SkillManager', () => {
     });
 
     it('reads the committed cache without triggering discovery', async () => {
+      // 【補足】getCachedSkills() は発見処理を起こさず、確定済みのキャッシュだけを返す（未発見なら null）。
+      // 一度 listSkills() した後は、readdir / readFile を再度呼ばずに一覧を返せることを確認する。
       expect(manager.getCachedSkills()).toBeNull();
       expect(fs.readdir).not.toHaveBeenCalled();
 
@@ -602,11 +670,13 @@ describe('SkillManager', () => {
         level: 'project',
       });
 
-      expect(projectSkills).toHaveLength(2); // skill1, skill2
+      expect(projectSkills).toHaveLength(2); // skill1, skill2 （skill1 と skill2）
       expect(projectSkills.every((s) => s.level === 'project')).toBe(true);
     });
 
     it('should return a stable alphabetical order regardless of priority (priority only affects the /skills display layer)', async () => {
+      // 【補足】priority は /skills の表示順にだけ使い、listSkills() の結果は常に名前のアルファベット順で安定させる。
+      // 一覧の順序が変わるとモデルに渡すスキル一覧（プロンプト）が変わり、キャッシュ効率などに影響するため【推測】。
       vi.mocked(fs.readdir).mockReset();
       mockParseYaml.mockImplementation((yamlString: string) =>
         yaml.parse(yamlString),
@@ -646,6 +716,7 @@ describe('SkillManager', () => {
     });
 
     it('should normalize non-number extension priorities and stay alphabetical', async () => {
+      // 【補足】拡張機能のスキルは `<拡張機能名>:<名前>` で登録される。数値でない priority は 0 に正規化される。
       vi.spyOn(mockConfig, 'getActiveExtensions').mockReturnValue([
         fakeExt('test-extension', {
           path: '/extension',
@@ -677,6 +748,9 @@ describe('SkillManager', () => {
       ]);
       // The skill itself still carries a normalized priority so downstream
       // consumers (the /skills display sort) see a clean value.
+      //
+      // 日本語
+      // スキル自体には正規化済みの priority が入るので、下流の利用者（/skills 表示の並べ替え）はきれいな値を受け取る。
       const badSkill = skills.find(
         (s) => s.name === 'test-extension:bad-priority',
       );
@@ -684,6 +758,7 @@ describe('SkillManager', () => {
     });
 
     it('uses the canonical extension name for extension-owned skills', async () => {
+      // 【補足】拡張機能の id や表示名（displayName）ではなく、正式名（name）を接頭辞・extensionName に使うこと。
       vi.spyOn(mockConfig, 'getActiveExtensions').mockReturnValue([
         fakeExt('alibabacloud-database-suite', {
           id: 'database-suite',
@@ -712,6 +787,7 @@ describe('SkillManager', () => {
 
     it('should deduplicate same-name skills across provider dirs within a level', async () => {
       // The same skill name in both the .qwen and .agents project dirs.
+      // 同じスキル名が .qwen と .agents の両方のプロジェクトディレクトリにある場合。
       vi.mocked(fs.readdir).mockReset();
       mockReaddirByDir({
         [PROJECT_QWEN_DIR]: [dirent('shared-skill')],
@@ -734,6 +810,7 @@ describe('SkillManager', () => {
       });
 
       // Only one instance should remain, from .qwen (first in PROVIDER_CONFIG_DIRS)
+      // 残るのは 1 つだけで、.qwen 側のもの（PROVIDER_CONFIG_DIRS の先頭）であるべき。
       expect(skills).toHaveLength(1);
       expect(skills[0].name).toBe('shared-skill');
       expect(skills[0].description).toBe('From qwen dir');
@@ -747,6 +824,7 @@ describe('SkillManager', () => {
     });
 
     it('should handle directory read errors', async () => {
+      // 【補足】ディレクトリ読み込みエラーでも例外を投げず、空の一覧として扱う。
       vi.mocked(fs.readdir).mockReset();
       vi.mocked(fs.readdir).mockRejectedValue(new Error('Directory not found'));
 
@@ -755,6 +833,8 @@ describe('SkillManager', () => {
   });
 
   describe('extension skill qualified names', () => {
+    // 【補足】拡張機能スキルの修飾名（`<拡張機能名>:<作者が付けた名前>`）の扱いを、SkillManager の発見処理全体で確認する。
+    // 拡張機能 rust（functions, pdf）と docs（pdf）、ユーザースキル、同梱スキルが混在する状況を作っている。
     const bundledDirSegment = path.join('skills', 'bundled');
 
     const fakeExtension = (name: string, authoredNames: string[]) =>
@@ -769,6 +849,7 @@ describe('SkillManager', () => {
       });
 
     /** Names of the user-level skills discoverable on the mocked filesystem. */
+    // （上の JSDoc の訳）モックしたファイルシステム上で発見できるユーザーレベルのスキル名。
     let userSkillNames: string[];
 
     beforeEach(() => {
@@ -810,6 +891,9 @@ describe('SkillManager', () => {
     it('registers every extension skill under its extension name', async () => {
       // Goal A: a 100-skill extension must not contribute 100 unattributable
       // global names.
+      //
+      // 日本語
+      // 目的 A: 100 個のスキルを持つ拡張機能が、出所の分からないグローバルな名前を 100 個も持ち込んではならない。
       const names = (await manager.listSkills()).map((s) => s.name);
       expect(names).toContain('rust:functions');
       expect(names).not.toContain('functions');
@@ -827,6 +911,10 @@ describe('SkillManager', () => {
       // Goal B: the naming rule, not precedence, resolves the collision, so
       // neither extension silently loses its skill. Asserted at the extension
       // level because cross-level dedup could let a shadowing fixture hide one.
+      //
+      // 日本語
+      // 目的 B: 名前の衝突は優先順位ではなく命名規則で解決するので、どちらの拡張機能もスキルを黙って失うことはない。
+      // レベル間の重複除去で、上書きするフィクスチャが片方を隠してしまう可能性があるため、extension レベルで検証する。
       const names = (
         await manager.listSkills({ level: 'extension', force: true })
       ).map((s) => s.name);
@@ -839,11 +927,21 @@ describe('SkillManager', () => {
       // `extension.skills[].name`, and `inactiveExtensionSkillRefs` builds its
       // set from it, so qualifying the manifest in place would flip
       // `isInactiveExtensionSkill` from fail-closed to fail-open.
+      //
+      // 日本語
+      // 接頭辞が付くのはレジストリ側のコピーだけ: `Config.isSkillEnabled` はレジストリ側の表現を
+      // `extension.skills[].name` を通じてマニフェストと照合し、`inactiveExtensionSkillRefs` もそこから集合を作る。
+      // そのためマニフェストをその場で修飾名に書き換えると、`isInactiveExtensionSkill` が
+      // 「失敗時は拒否（fail-closed）」から「失敗時は許可（fail-open）」に反転してしまう。
       await manager.listSkills({ force: true });
 
       // Literals, not a pre-refresh snapshot: a before/after comparison only
       // catches in-place mutation while `getActiveExtensions` returns one fixed
       // object graph; a per-call clone would pass it with the mutation intact.
+      //
+      // 日本語
+      // 更新前のスナップショットではなくリテラルで比較する: 前後比較で検出できるのは、`getActiveExtensions` が
+      // 常に同じオブジェクトを返す場合のその場での変更だけで、呼び出しごとに複製を返す実装では変更があっても通ってしまう。
       expect(
         mockConfig
           .getActiveExtensions()
@@ -862,6 +960,7 @@ describe('SkillManager', () => {
         manager.loadSkillForRuntime('rust:pdf'),
       ).resolves.toMatchObject({ name: 'rust:pdf' });
       // The bare spelling no longer names an extension skill.
+      // 接頭辞なしの名前は、もう拡張機能スキルを指さない。
       await expect(manager.loadSkillForRuntime('pdf')).resolves.toBeNull();
     });
 
@@ -869,6 +968,10 @@ describe('SkillManager', () => {
       // Precedence is project > user > extension > bundled and dedup is exact
       // match (`collectCachedSkills`), so a user skill literally named
       // `rust:pdf` wins the name.
+      //
+      // 日本語
+      // 優先順位は project > user > extension > bundled で、重複除去は完全一致（`collectCachedSkills`）なので、
+      // 文字どおり `rust:pdf` という名前のユーザースキルがその名前を取る。
       userSkillNames.push('rust:pdf');
 
       const [skill] = (await manager.listSkills({ force: true })).filter(
@@ -879,6 +982,9 @@ describe('SkillManager', () => {
   });
 
   describe('getSkillsBaseDirs', () => {
+    // 【補足】各レベルでスキルを探すベースディレクトリの一覧。project / user は .qwen/skills と .agents/skills の 2 つ、
+    // bundled はパッケージ内の skills/bundled、extension は固定ディレクトリを持たない（例外）。
+    // 設定の customSkillDirs（~ 展開あり）は user レベルの後ろに重複なく追加される。
     it.each([
       ['project', TEST_PROJECT_ROOT],
       ['user', TEST_HOME],
@@ -946,12 +1052,18 @@ describe('SkillManager', () => {
   });
 
   describe('bundled skills', () => {
+    // 【補足】同梱（bundled）スキル（パッケージ内 skills/bundled に入っている review / simplify など）の発見と、
+    // 同名スキルの優先順位・無効化されたレベル・bare モードでの扱いを確認する。
     const bundledDirSegment = path.join('skills', 'bundled');
     const qwenDirSegment = path.join('.qwen', 'skills');
 
     /**
      * Bundled lists review and simplify; each project/user level in `levels`
      * lists review alone. Also mocks both SKILL.md files and their YAML.
+     *
+     * 日本語
+     * bundled は review と simplify を列挙し、`levels` に含まれる project / user の各レベルは review だけを列挙する。
+     * 両方の SKILL.md の内容と、その YAML の解析結果もモックする。
      */
     function setupLevels(...levels: string[]) {
       vi.mocked(fs.readdir).mockImplementation((dirPath) => {
@@ -997,6 +1109,7 @@ describe('SkillManager', () => {
     });
 
     it('should skip disabled skill levels without scanning them', async () => {
+      // 【補足】disabledSkillLevels で無効化したレベルは、ディレクトリの走査（readdir）すら行わないこと。
       const disabledManager = managerWith({ disabledSkillLevels: ['bundled'] });
       setupLevels('project', 'bundled');
 
@@ -1016,6 +1129,7 @@ describe('SkillManager', () => {
     });
 
     it('should keep discovery working when config lacks getDisabledSkillLevels', async () => {
+      // 【補足】古い・部分的な Config（メソッドが欠けている）でも発見処理が壊れないこと（防御的な ?. 呼び出しの確認）。
       const partialConfig = {
         isSafeMode: () => false,
         getProjectRoot: () => '/test/project',
@@ -1044,11 +1158,13 @@ describe('SkillManager', () => {
         expect(reviewSkills).toHaveLength(1);
         expect(reviewSkills[0].level).toBe(level);
         // simplify has no name conflict, so it must still survive alongside the deduped review skill
+        // simplify は名前が衝突しないので、重複除去された review と並んで残っていなければならない。
         expect(skills.some((s) => s.name === 'simplify')).toBe(true);
       },
     );
 
     it('should skip all skills in bare mode', async () => {
+      // 【補足】bare モード（最小構成で起動するモード）ではスキルを一切読み込まない。
       vi.spyOn(mockConfig, 'getBareMode').mockReturnValue(true);
       setupLevels('project', 'user', 'bundled');
 
@@ -1057,6 +1173,7 @@ describe('SkillManager', () => {
 
     it('should fall back to bundled level in loadSkill', async () => {
       // Project, user, extension all empty; bundled has the skill
+      // project / user / extension はすべて空で、bundled だけがそのスキルを持つ。
       setupLevels('bundled');
 
       const skill = await manager.loadSkill('review');
@@ -1068,6 +1185,8 @@ describe('SkillManager', () => {
   });
 
   describe('change listeners', () => {
+    // 【補足】スキルキャッシュ更新時の変更リスナー（addChangeListener）のテスト。リスナーは SkillTool の
+    // スキル一覧再構築（refreshSkills）などに使われるため、非同期リスナーの完了待ち・失敗の隔離・タイマーの後始末が重要。
     it('should notify listeners when cache is refreshed', async () => {
       const listener = vi.fn();
       manager.addChangeListener(listener);
@@ -1095,6 +1214,11 @@ describe('SkillManager', () => {
       // SkillTool.refreshSkills). The <system-reminder> is emitted when
       // matchAndActivateByPath resolves, and announcing a skill before
       // SkillTool.setTools() finishes leaves the model unable to invoke it.
+      //
+      // 日本語
+      // 回帰テスト: notifyChangeListeners はリスナーが返す Promise（例: SkillTool.refreshSkills）を await しなければならない。
+      // <system-reminder> は matchAndActivateByPath が完了した時点で出されるので、SkillTool.setTools() が終わる前に
+      // スキルを告知すると、モデルはそのスキルを呼び出せない。
       let resolveListener: () => void = () => {};
       const listenerSettled = new Promise<void>((resolve) => {
         resolveListener = resolve;
@@ -1108,9 +1232,15 @@ describe('SkillManager', () => {
       mockReaddir();
 
       // Without await semantics the refresh would race ahead of the listener.
+      // await の仕組みが無ければ、refresh がリスナーより先に終わってしまう（競合）。
       const refreshDone = manager.refreshCache();
       // One microtask tick lets the listener's outer Promise enter its
       // `.then` callback (still parked on `listenerSettled`).
+      //
+      // 日本語
+      // マイクロタスクを 1 回進めると、リスナーの外側の Promise が `.then` コールバックに入る
+      // （ただし `listenerSettled` の解決待ちで止まったまま）。
+      // 【補足】この時点では listenerObserved が false、つまり refreshCache はまだ完了していないことを確認できる。
       await Promise.resolve();
       expect(listenerObserved).toBe(false);
 
@@ -1125,6 +1255,12 @@ describe('SkillManager', () => {
     // The wrapper `Promise.resolve().then(listener)` handles sync throws and
     // rejected Promises alike, but both are pinned because a refactor that
     // special-cases sync throws could regress the async branch.
+    //
+    // 日本語
+    // 回帰テスト: 不具合のあるリスナー 1 つ（例: 更新中に例外を投げるサードパーティのフック）が、他のリスナーを止めたり
+    // refreshCache を reject させたりしてはならない。allSettled ではなく Promise.all だと、後続のリスナーが黙って全滅する。
+    // ラッパー `Promise.resolve().then(listener)` は同期的な throw も reject された Promise も同様に扱うが、
+    // 同期 throw だけを特別扱いするリファクタリングで非同期側が壊れる恐れがあるため、両方を固定している。
     it.each([
       [
         'isolates listener throws via allSettled — siblings still run',
@@ -1150,6 +1286,8 @@ describe('SkillManager', () => {
 
     it.each(['level', 'listener'])(
       'reports %s failures only for strict skill refreshes while still awaiting siblings',
+      // 【補足】throwOnError: true の厳格な更新では、レベルの発見失敗やリスナー失敗を例外として報告する
+      // （それでも他のリスナーは最後まで実行する）。通常の更新では例外にしない。
       async (failure) => {
         mockReaddir();
         if (failure === 'level') {
@@ -1177,6 +1315,11 @@ describe('SkillManager', () => {
       // per fast listener; under high-frequency activation vitest's open-handle
       // diagnostic (and any active-handle snapshot) saw the pile-up.
       // `.finally(clearTimeout)` makes cleanup explicit.
+      //
+      // 日本語
+      // 回帰テスト: 30 秒のタイムアウトは `unref` されているだけで、速く終わるリスナーごとに保留中のタイマーが残っていた。
+      // 高頻度の有効化では、vitest の未解放ハンドル診断（や任意のアクティブハンドルのスナップショット）にそれが積み上がって見えた。
+      // `.finally(clearTimeout)` で後始末を明示的に行う。
       const setSpy = vi.spyOn(global, 'setTimeout');
       const clearSpy = vi.spyOn(global, 'clearTimeout');
 
@@ -1186,6 +1329,10 @@ describe('SkillManager', () => {
 
       // Only listener timeouts use setTimeout here, but other tests can leak
       // setTimeout calls (chokidar, etc.), so diff before/after.
+      //
+      // 日本語
+      // ここで setTimeout を使うのはリスナーのタイムアウトだけだが、他のテストから setTimeout 呼び出しが漏れてくる
+      // こと（chokidar など）があるので、前後の差分で比較する。
       const setCallsBefore = setSpy.mock.calls.length;
       const clearCallsBefore = clearSpy.mock.calls.length;
 
@@ -1193,6 +1340,10 @@ describe('SkillManager', () => {
 
       // At least one timer set (the listener wrapper's) and a matching
       // clear; equal deltas guarantee nothing leaked.
+      //
+      // 日本語
+      // 少なくとも 1 つのタイマー（リスナーのラッパーのもの）が設定され、それに対応する clear がある。
+      // 差分が等しければ何も漏れていないことが保証される。
       const setDelta = setSpy.mock.calls.length - setCallsBefore;
       const clearDelta = clearSpy.mock.calls.length - clearCallsBefore;
       expect(setDelta).toBeGreaterThanOrEqual(1);
@@ -1204,7 +1355,12 @@ describe('SkillManager', () => {
   });
 
   describe('discovery completeness', () => {
+    // 【補足】「発見の網羅性」: スキルの発見処理が完全に成功したか（一部のディレクトリ・ファイルが読めなかったか）を
+    // hasDiscoveryErrors() / hasDiscoveryReadErrors() で区別して公開する仕組みのテスト。
+    // 不完全な一覧を「全部そろった」と誤認すると、スキルが存在しないと判断されてしまうため【推測】。
     it('distinguishes invalid manifests from unreadable sources without weakening completeness', async () => {
+      // 【補足】SKILL.md の内容不正（description 欠落）は「発見エラー」だが「読み込みエラー」ではない。
+      // EACCES（権限不足）で読めない場合は「読み込みエラー」。直れば両方とも false に戻る。
       mockReaddir(bareDirent('broken'));
       vi.mocked(fs.access).mockResolvedValue(undefined);
       vi.mocked(fs.readFile).mockResolvedValue('---\nname: broken\n---\n');
@@ -1223,6 +1379,7 @@ describe('SkillManager', () => {
     });
 
     it('keeps a source failure visible alongside a malformed manifest', async () => {
+      // 【補足】不正な SKILL.md と読めないディレクトリが同時にあっても、読み込みエラーが隠れないこと。
       mockReaddir(bareDirent('broken'), bareDirent('unreadable'));
       vi.mocked(fs.access).mockImplementation(async (file) => {
         if (path.basename(path.dirname(String(file))) === 'unreadable')
@@ -1235,6 +1392,8 @@ describe('SkillManager', () => {
       expect(manager.hasDiscoveryReadErrors()).toBe(true);
     });
 
+    // 【補足】手動で解決できる Promise（ゲート）を作るヘルパー。readdir の完了タイミングをテスト側で制御し、
+    // 2 つのスキャンが重なる（並行する）状況を再現するのに使う。
     function createReadGate() {
       let resolve!: (value: []) => void;
       const promise = new Promise<[]>((release) => {
@@ -1245,6 +1404,9 @@ describe('SkillManager', () => {
 
     it.each(['failure-first', 'success-first'] as const)(
       'publishes each overlapping scan with its own completeness (%s)',
+      // 【補足】重なって走った 2 つの refreshCache（1 つ目は EACCES で失敗、2 つ目は成功）が、どちらの順で完了しても、
+      // 各スキャンの結果（スキル一覧と網羅性）が混ざらずにそれぞれ通知されることを確認する。
+      // 手順: 1. 失敗スキャンを開始 2. 成功スキャンを開始 3. order に応じてゲートを片方ずつ開く 4. リスナーが受け取った順を検証。
       async (order) => {
         const gates = [createReadGate(), createReadGate()];
         let failedRead: Promise<never> | undefined;
@@ -1298,6 +1460,7 @@ describe('SkillManager', () => {
     );
 
     it('keeps the committed completeness while a new scan is pending', async () => {
+      // 【補足】新しいスキャンが完了するまでは、直前に確定した網羅性（エラーあり）を返し続けること。
       vi.mocked(fs.readdir).mockRejectedValue(fsError('unreadable', 'EACCES'));
       await manager.refreshCache();
       expect(manager.hasDiscoveryErrors()).toBe(true);
@@ -1314,6 +1477,8 @@ describe('SkillManager', () => {
     });
 
     it('retains external validation diagnostics without changing scan completeness', async () => {
+      // 【補足】発見処理の外（例: 下書きの検証）で parseSkillContent が失敗した記録は parseErrors に残すが、
+      // スキャンの網羅性（hasDiscoveryErrors）には影響させないこと。
       vi.mocked(fs.readdir).mockResolvedValue([]);
       await manager.refreshCache();
       expect(() => parse('invalid frontmatter', '/draft/SKILL.md')).toThrow();
@@ -1324,6 +1489,8 @@ describe('SkillManager', () => {
 
     it.each(['EACCES', 'ENOENT'] as const)(
       'distinguishes a bundled directory %s error even when existsSync returns false',
+      // 【補足】existsSync が false でも readdir を実際に試み、ENOENT（本当に無い）なら正常、
+      // EACCES（あるが読めない）なら発見エラーとして区別すること。
       async (code) => {
         const bundledDir = manager.getSkillsBaseDirs('bundled')[0];
         vi.mocked(fsSync.existsSync).mockReturnValue(false);
@@ -1340,6 +1507,7 @@ describe('SkillManager', () => {
     );
 
     it('propagates an active extension skill scan failure and clears it after recovery', async () => {
+      // 【補足】拡張機能側のスキル走査が失敗した（skillsDiscoveryHasErrors）状態も発見エラーとして伝わり、回復すれば消えること。
       vi.mocked(fs.readdir).mockResolvedValue([]);
       const extension = fakeExt('suite', {
         id: 'suite-id',
@@ -1355,6 +1523,7 @@ describe('SkillManager', () => {
 
     it.each(['EACCES', 'ENOENT'] as const)(
       'distinguishes an unreadable skill symlink from a removed target: %s',
+      // 【補足】シンボリックリンクの realpath が EACCES なら発見エラー、ENOENT（リンク先削除）なら正常な削除として扱う。
       async (code) => {
         const projectDir = manager.getSkillsBaseDirs('project')[0];
         vi.mocked(fs.readdir).mockImplementation(async (directory) =>
@@ -1370,6 +1539,7 @@ describe('SkillManager', () => {
     );
 
     it('does not treat absent optional directories as discovery errors', async () => {
+      // 【補足】.agents/skills などは任意のディレクトリなので、存在しない（ENOENT）のはエラーではない。
       vi.mocked(fs.readdir).mockRejectedValue(fsError('missing', 'ENOENT'));
       await manager.refreshCache();
       expect(manager.hasDiscoveryErrors()).toBe(false);
@@ -1385,6 +1555,7 @@ describe('SkillManager', () => {
     });
 
     it('reports a failed level even when other levels can be listed', async () => {
+      // 【補足】ディレクトリは読めても、拡張機能レベルの取得が例外になればレベル単位の失敗として報告する。
       vi.mocked(fs.readdir).mockResolvedValue([]);
       vi.spyOn(mockConfig, 'getActiveExtensions').mockImplementation(() => {
         throw new Error('Unavailable');
@@ -1395,6 +1566,7 @@ describe('SkillManager', () => {
 
     it.each(['EACCES', 'ENOENT'] as const)(
       'distinguishes unreadable skill files from confirmed removal: %s',
+      // 【補足】SKILL.md への access が EACCES なら発見エラー、ENOENT ならスキルが削除されたものとして扱う。
       async (code) => {
         mockReaddir(bareDirent('unreadable'));
         vi.mocked(fs.access).mockRejectedValue(fsError(code, code));
@@ -1406,8 +1578,15 @@ describe('SkillManager', () => {
   });
 
   describe('conditional skill activation', () => {
+    // 【補足】条件付きスキル（frontmatter に paths を持つスキル）の有効化のテスト。条件付きスキルは最初は無効で、
+    // ツール（read_file 等）が paths のグロブに一致するファイルに触れたとき matchAndActivateByPath() で有効化され、
+    // 変更リスナー経由で Skill ツールの一覧が更新され、モデルに「使えるようになった」とリマインダーが出る。
     // One project skill whose `paths` glob matches `src/**/*.tsx`; once loaded,
     // matchAndActivateByPath() should activate it and fire listeners.
+    //
+    // 日本語
+    // `paths` のグロブが `src/**/*.tsx` に一致するプロジェクトスキルを 1 つ用意する。読み込み後、
+    // matchAndActivateByPath() がそれを有効化し、リスナーを発火させるはず。
     async function loadConditionalFixture() {
       mockOneSkill('tsx-helper', fm(TSX_FM));
       await manager.refreshCache();
@@ -1448,6 +1627,7 @@ describe('SkillManager', () => {
       expect(listener).toHaveBeenCalledTimes(1);
 
       // Same pattern touched again — skill already active, no new notification.
+      // 同じパターンに再び触れても、スキルは既に有効なので新たな通知はしない。
       expect(
         await manager.matchAndActivateByPath('/test/project/src/B.tsx'),
       ).toEqual([]);
@@ -1455,6 +1635,7 @@ describe('SkillManager', () => {
     });
 
     it('does nothing for paths outside the project root', async () => {
+      // 【補足】プロジェクトルート外のファイルでは、グロブに一致しても有効化しない。
       await loadConditionalFixture();
       expect(
         await manager.matchAndActivateByPath('/other/place/foo.tsx'),
@@ -1467,6 +1648,11 @@ describe('SkillManager', () => {
       // `disable-model-invocation: true` entered the activation registry and
       // fired a "now available" reminder on path match, then SkillTool refused
       // to invoke it because the disabled flag hides it everywhere else.
+      //
+      // 日本語
+      // ultrareview の bug_004 の回帰テスト: `paths:` と `disable-model-invocation: true` の両方を持つ SKILL.md が
+      // 有効化レジストリに入り、パスの一致で「使えるようになった」というリマインダーを出していた。しかし無効化フラグにより
+      // 他のあらゆる場所では隠されているため、SkillTool はその呼び出しを拒否していた（矛盾した案内になっていた）。
       mockOneSkill(
         'secret-helper',
         fm(
@@ -1487,6 +1673,11 @@ describe('SkillManager', () => {
       // ripGrep `paths: [a, b, c]`) fired listeners per path, causing N
       // SkillTool.refreshSkills / llmClient.setTools() round-trips. The batch
       // API fires them once with the union of activations.
+      //
+      // 日本語
+      // /review での回帰テスト: 候補パスを複数持つツール呼び出し（例: ripGrep の `paths: [a, b, c]`）がパスごとにリスナーを
+      // 発火させ、SkillTool.refreshSkills / llmClient.setTools() の往復が N 回発生していた。
+      // 一括 API は有効化の和集合で 1 回だけ発火させる。
       await loadConditionalFixture();
 
       const listener = vi.fn();
@@ -1500,6 +1691,7 @@ describe('SkillManager', () => {
       ]);
       expect(newly).toEqual(['tsx-helper']);
       // One listener call total, not three.
+      // リスナー呼び出しは 3 回ではなく合計 1 回。
       expect(listener.mock.calls.length - baselineCalls).toBe(1);
     });
 
@@ -1516,6 +1708,7 @@ describe('SkillManager', () => {
       ]);
       expect(newly).toEqual([]);
       // No new activations means the listener stays silent.
+      // 新たな有効化が無ければリスナーは呼ばれない。
       expect(listener.mock.calls.length).toBe(baselineCalls);
     });
 
@@ -1524,6 +1717,11 @@ describe('SkillManager', () => {
       // different `paths:` globs. listSkills() dedupes by precedence (project
       // wins) and the activation registry must too, or the user copy's globs
       // activate the visible project skill for files outside its own paths.
+      //
+      // 日本語
+      // ultrareview の bug_001 の回帰テスト: レベルをまたいで同名のスキルがあり、`paths:` のグロブが異なる場合。
+      // listSkills() は優先順位で重複除去する（project が勝つ）ので、有効化レジストリも同じにしなければならない。
+      // そうしないと、user 側のコピーのグロブによって、見えている project スキルが自身の paths 外のファイルで有効化されてしまう。
       mockReaddirByDir({
         [PROJECT_QWEN_DIR]: [dirent('foo')],
         [USER_QWEN_DIR]: [dirent('foo')],
@@ -1543,6 +1741,10 @@ describe('SkillManager', () => {
 
       // Touching `lib/x.ts` (matches user-foo's paths but project-foo wins
       // in listSkills) must NOT activate the visible project-foo.
+      //
+      // 日本語
+      // `lib/x.ts` に触れても（user 側 foo の paths には一致するが、listSkills では project 側 foo が勝つ）、
+      // 見えている project 側 foo を有効化してはならない。
       expect(
         await manager.matchAndActivateByPath('/test/project/lib/x.ts'),
       ).toEqual([]);
@@ -1550,6 +1752,9 @@ describe('SkillManager', () => {
 
       // Touching `src/x.ts` (matches the visible project-foo's paths) does
       // activate it.
+      //
+      // 日本語
+      // `src/x.ts` に触れる（見えている project 側 foo の paths に一致する）と、それは有効化される。
       expect(
         await manager.matchAndActivateByPath('/test/project/src/x.ts'),
       ).toEqual(['foo']);
@@ -1557,6 +1762,7 @@ describe('SkillManager', () => {
   });
 
   describe('parse errors', () => {
+    // 【補足】解析エラーの記録（getParseErrors）。/skills UI などで「なぜスキルが読み込まれないか」を表示するのに使われる。
     it('should track parse errors', async () => {
       mockOneSkill('bad-skill', 'invalid content without frontmatter');
 
@@ -1571,6 +1777,12 @@ describe('SkillManager', () => {
       // registry now reports into SkillManager.parseErrors, visible through
       // `getParseErrors()` (and the `/skills` UI). The 70 KB pattern exceeds
       // picomatch's 65,536-char cap, so it throws at compile time.
+      //
+      // 日本語
+      // 回帰テスト: 不正なグロブは debug レベルでログに出るだけで、スキルは診断情報も無いまま「パスによる有効化待ち」に
+      // 永久に留まっていた。現在はレジストリが SkillManager.parseErrors に報告し、`getParseErrors()`（と `/skills` UI）で
+      // 見える。70 KB のパターンは picomatch の上限 65,536 文字を超えるので、コンパイル時に例外が出る。
+      // 【補足】グロブが不正でもスキル自体はキャッシュに残り、発見エラー扱いにもならないことも確認している。
       const oversizedGlob = 'a'.repeat(70_000);
       mockOneSkill(
         'bad-glob-skill',
@@ -1594,6 +1806,8 @@ describe('SkillManager', () => {
   });
 
   describe('symlink support', () => {
+    // 【補足】スキルディレクトリとしてのシンボリックリンクの扱い。リンク先がディレクトリなら読み込み、
+    // ファイルを指す・壊れているリンクは飛ばす（skills/symlinkScope.ts の validateSymlinkTarget を利用）。
     const mockStatIsDirectory = (isDirectory: boolean) =>
       vi.mocked(fs.stat).mockResolvedValue({
         isDirectory: () => isDirectory,
@@ -1610,6 +1824,7 @@ describe('SkillManager', () => {
         'link',
       );
       // Out-of-tree symlink targets are the supported user workflow.
+      // スキルディレクトリ外を指すシンボリックリンクは、公式にサポートされた使い方である。
       vi.mocked(fs.realpath).mockResolvedValue(
         '/elsewhere/skills-repo/symlink-skill',
       );
@@ -1627,7 +1842,7 @@ describe('SkillManager', () => {
       vi.mocked(fs.realpath).mockResolvedValue(
         '/elsewhere/skills-repo/some-file',
       );
-      mockStatIsDirectory(false); // file stats, not a directory
+      mockStatIsDirectory(false); // file stats, not a directory （ディレクトリではなくファイルの stat）
 
       expect(await manager.listSkills({ force: true })).toHaveLength(0);
     });
@@ -1635,6 +1850,7 @@ describe('SkillManager', () => {
     it('should skip broken/invalid symlinks', async () => {
       mockReaddir(dirent('broken-symlink', 'link'));
       // realpath on the dangling link throws ENOENT; skipped as `invalid`.
+      // 壊れたリンク（dangling link）に realpath を呼ぶと ENOENT になり、`invalid` として飛ばされる。
       vi.mocked(fs.realpath).mockRejectedValue(
         new Error('ENOENT: no such file or directory'),
       );
@@ -1647,7 +1863,7 @@ describe('SkillManager', () => {
       vi.mocked(fs.realpath).mockImplementation((p) =>
         Promise.resolve(String(p)),
       );
-      mockStatIsDirectory(true); // the symlink resolves to a directory
+      mockStatIsDirectory(true); // the symlink resolves to a directory （リンク先はディレクトリ）
       vi.mocked(fs.access).mockResolvedValue(undefined);
       mockReadFileByPath({
         'regular-skill': skillFile(
@@ -1673,7 +1889,12 @@ describe('SkillManager', () => {
   });
 
   describe('file watchers', () => {
+    // 【補足】スキルディレクトリの変更監視（chokidar）のテスト。SKILL.md の追加・変更を検知してキャッシュを更新するために使う。
     it('detaches skill events without native close during macOS process exit', async () => {
+      // 【補足】macOS ではプロセス終了時にネイティブの監視（FSEvents）を close するとハングなどの問題が起こり得るため【推測】、
+      // prepareFileWatchersForProcessExit() 後の stopWatching() は close を呼ばず、イベントリスナーだけを外すことを確認する。
+      // vi.resetModules() でモジュールを読み直し、終了準備のグローバル状態が他のテストに漏れないようにしている。
+      // process.platform を Object.defineProperty で一時的に 'darwin' に書き換え、finally で必ず戻す。
       vi.resetModules();
       const { SkillManager: FreshSkillManager } = await import(
         './skill-manager.js'
@@ -1711,6 +1932,8 @@ describe('SkillManager', () => {
     });
 
     it('should pass ignored function and shallow depth to chokidar', async () => {
+      // 【補足】監視対象を絞る設定（除外関数 watcherIgnored と、深さ 2 まで）を chokidar に渡していること。
+      // 深く監視しすぎると大量のファイル記述子を消費するため。
       vi.mocked(fsSync.existsSync).mockImplementation(
         (p) => String(p) === PROJECT_QWEN_DIR,
       );
@@ -1729,6 +1952,7 @@ describe('SkillManager', () => {
     });
 
     it('watcherIgnored should reject .git directories', () => {
+      // 【補足】.git 配下は監視しない（大量の変更イベントの発生を防ぐ）。
       expect(watcherIgnored(path.join('/skills', '.git', 'config'))).toBe(true);
       expect(watcherIgnored(path.join('/skills', '.git'))).toBe(true);
       expect(watcherIgnored(path.join('/skills', 'my-skill', 'SKILL.md'))).toBe(
@@ -1737,6 +1961,7 @@ describe('SkillManager', () => {
     });
 
     it('watcherIgnored should reject special file types', () => {
+      // 【補足】ソケットなど、通常ファイルでもディレクトリでもない特殊ファイルは監視しない。
       const stats = (isFile: boolean, isDirectory: boolean) =>
         ({
           isFile: () => isFile,
@@ -1756,7 +1981,10 @@ describe('SkillManager', () => {
   });
 
   describe('hooks parsing', () => {
+    // 【補足】スキルの frontmatter に書ける hooks（PreToolUse / PostToolUse などのイベントで、command や http のフックを
+    // 実行する設定）の解析テスト。スキルが有効な間だけ追加のフックを登録するために使われる。
     /** `head` frontmatter lines, a `hooks:` block, then a compact body. */
+    // （上の JSDoc の訳）`head` の frontmatter 行、`hooks:` ブロック、その後に詰めた本文、という SKILL.md を解析する。
     const parseHooks = (head: string, hooks: string) =>
       parse(
         `---\n${head}\nhooks:\n${hooks}\n---\nSkill content`,
@@ -1804,6 +2032,7 @@ describe('SkillManager', () => {
     });
 
     it('should parse HTTP hooks with headers', () => {
+      // 【補足】`if (hook?.type === 'http')` はユニオン型の絞り込みで、この中でだけ url / headers などの http 専用フィールドに触れる。
       const config = parseHooks(
         'name: http-hook-skill\ndescription: Skill with HTTP hooks',
         `  PostToolUse:
@@ -1840,6 +2069,7 @@ describe('SkillManager', () => {
       );
 
       // Unknown events are ignored; only valid HookEventNames are kept.
+      // 未知のイベントは無視され、有効な HookEventName だけが残る。
       expect(config.hooks).toBeDefined();
       expect(Object.keys(config.hooks || {})).not.toContain('UnknownEvent');
     });
@@ -1855,15 +2085,18 @@ describe('SkillManager', () => {
       );
 
       // skillRoot should be set to the directory containing SKILL.md
+      // skillRoot は SKILL.md を含むディレクトリに設定されるはず（フックからは $QWEN_SKILL_ROOT として参照できる）。
       expect(config.skillRoot).toBe('/test/skill');
     });
   });
 
   describe('safe mode', () => {
+    // 【補足】セーフモードでは、改ざんされた可能性のあるプロジェクト/ユーザー/拡張機能のスキルを読み込まず、同梱スキルだけを使う。
     it('refreshCache only loads bundled skills', async () => {
       const safeManager = managerWith({ safeMode: true });
 
       // Project/user skill files that should be ignored
+      // 無視されるべきプロジェクト/ユーザーのスキルファイル
       mockReaddir('evil-skill.md');
       vi.mocked(fs.readFile).mockResolvedValue(
         skillFile('evil-skill', 'Injected', 'malicious instructions'),
@@ -1873,6 +2106,7 @@ describe('SkillManager', () => {
 
       const allSkills = await safeManager.listSkills();
       // Only bundled skills should be present; project/user/extension are skipped
+      // 同梱スキルだけが存在するはず。project / user / extension は飛ばされる。
       expect(allSkills.every((s) => s.level === 'bundled')).toBe(true);
       expect(allSkills.find((s) => s.name === 'evil-skill')).toBeUndefined();
     });

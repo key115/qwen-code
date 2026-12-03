@@ -15,6 +15,11 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+// 【補足】このファイルの役割: ExecutionControlTenantGuardsTest（H2 で動く親クラス）のテスト群を、
+// 本物の MySQL（IsolatedManagedSchemaMySqlTestDatabase が用意する隔離スキーマ）上で再実行する結合テスト（*IT）。
+// dataSource() をオーバーライドして DB だけを差し替えるので、親クラスの全テストがそのまま MySQL で走る。
+// さらに MySQL 固有の検証として、InnoDB の行ロック順序が原因のデッドロックが起きないことを、
+// MySqlLockProbe.innodbDeadlocks()（InnoDB のデッドロック発生カウンター）の前後差分で確かめる 2 本を追加している。
 class ExecutionControlTenantGuardsMySqlIT extends ExecutionControlTenantGuardsTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 
@@ -40,6 +45,19 @@ class ExecutionControlTenantGuardsMySqlIT extends ExecutionControlTenantGuardsTe
      * a locking read takes only a gap lock and orders nothing, so dispatch
      * keeps the guarded path: their two lookups lock the binding's primary and
      * unique indexes in opposite orders.
+     *
+     * 日本語
+     * ディスパッチは Session のルート行、次にそのバインディング行の順でロックする。同じ session クラスの
+     * バインディングに対するバインディング制御は、配置（placement）、公開ガード（publication guard）、
+     * ルート、バインディングの各行の順にロックする。どちらもバインディングより先にルートをロックするので、
+     * 1 つの Session 上で待機の循環（デッドロック）が生じることはない。ルート行が無い場合、ロック付き読み取りは
+     * ギャップロックしか取らず順序付けの役に立たないため、ディスパッチはガード付きの経路を使い続ける。
+     * そうしないと、2 つの検索がバインディングの主キーとユニークインデックスを逆の順序でロックしてしまう。
+     *
+     * 【補足】パラメーター root=true/false でルート行がある場合・無い場合の両方を検証する。
+     * CyclicBarrier で 2 スレッドを同時にスタートさせ、片方はディスパッチ許可（authorizeDispatch）を 25 回、
+     * もう片方はバインディング操作権の取得・更新・解放を 25 回繰り返す。両方が全回成功し、かつ
+     * InnoDB のデッドロック数が増えていないことを確認する。
      */
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
@@ -101,6 +119,13 @@ class ExecutionControlTenantGuardsMySqlIT extends ExecutionControlTenantGuardsTe
      * バインディング制御は両方のガードを取ってからルート、バインディングと進み、ドレインは配置、
      * ルートの順に取るため、3 者の間に待機の循環はできない。ドレインのコミット後は、その後のすべての
      * 受付を拒否する。
+     *
+     * 【補足】3 スレッド（受付 / ドレイン / バインディング制御）を同時に走らせる。受付側は 40 回のうち
+     * 1/4 の時点でドレイン開始の合図（drainNow）を送る。検証内容:
+     *   1. デッドロックが 1 件も増えないこと。
+     *   2. 受付結果のリストで、最初の "runtime_admission_closed" より後はすべて拒否であること
+     *      （ドレイン後に受付が再開されてしまう抜け穴がないこと）。最初の何回かは受け付けられている（> 0）。
+     *   3. 最後に Harness がドレイン中の状態になっていること。
      */
     @org.junit.jupiter.api.Test
     void admissionBesideDrainAndBindingControlOfTheSameSessionDoesNotDeadlock() throws Exception {

@@ -37,6 +37,14 @@
 //! フォント色ボタンの位置を取得し、`(rect.right - 4, center_y)` を
 //! クリックすると `SALTMPSUBFRAME 'Font Color'` のポップアップが現れた。
 
+// 【補足】このファイルの役割: エージェントがアプリの画面構造（アクセシビリティツリー）を
+// 読み取るとき、通常は UI Automation（UIA、uia/mod.rs）を使うが、LibreOffice などの
+// ウィンドウクラス名が "SAL" で始まるウィンドウでは、uia/mod.rs の walk_tree 系処理が
+// このファイルの walk_msaa_tree() に処理を切り替える。
+// 出力は UIA 版と同じ UiaTreeResult（ノード一覧 + Markdown 形式のツリー文字列）なので、
+// 呼び出し側（get_app_state ツールなど）は走査方式の違いを意識しなくてよい。
+// backend に UiaBackend::Msaa を記録しておき、後で要素を操作するときに MSAA 経由で扱う。
+
 use std::ptr::null_mut;
 
 use windows::core::{Interface, VARIANT};
@@ -45,6 +53,7 @@ use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible}
 
 use crate::uia::{UiaBackend, UiaNode, UiaTreeResult};
 
+// 【補足】AccessibleObjectFromWindow に渡す「ウィンドウのクライアント領域」を表す ID（-4）。
 const OBJID_CLIENT: u32 = 0xFFFFFFFC;
 
 // MSAA role codes (subset; full list in oleacc.h).
@@ -80,6 +89,8 @@ const ROLE_SYSTEM_BUTTONDROPDOWNGRID: i32 = 0x3A;
 const ROLE_SYSTEM_PAGETABLIST: i32 = 0x3C;
 const ROLE_SYSTEM_SPLITBUTTON: i32 = 0x3E;
 
+// 【補足】走査の上限。巨大な文書や深いツリーで時間とメモリを使い切らないよう、
+// 深さ 25 / 合計 5000 要素で打ち切る（打ち切った場合は truncated=true になる）。
 const MAX_DEPTH: usize = 25;
 const MAX_TOTAL_ELEMENTS: usize = 5000;
 
@@ -92,6 +103,13 @@ pub fn walk_msaa_tree(hwnd: u64) -> UiaTreeResult {
     unsafe { walk_unsafe(hwnd) }
 }
 
+// 【補足】走査の本体。
+// 1. AccessibleObjectFromWindow でウィンドウのルート IAccessible を取得する（失敗時は
+//    Markdown に失敗理由を書いた空の結果を返す）。
+// 2. walk() で再帰的に子をたどり、nodes（操作用の要素情報）と lines（表示用の行）を集める。
+// 3. lines をインデント付きの Markdown に整形して返す。MSAA では UIA のような
+//    差分更新ができないため complete=false、incomplete_notes に "msaa_full_only" を付ける。
+// `unsafe fn` は Win32/COM の生ポインタを扱うため、呼び出し側が安全性を保証する必要がある関数。
 unsafe fn walk_unsafe(hwnd: u64) -> UiaTreeResult {
     let hwnd_win = HWND(hwnd as *mut _);
     let mut raw_root: *mut std::ffi::c_void = null_mut();
@@ -146,6 +164,12 @@ unsafe fn walk_unsafe(hwnd: u64) -> UiaTreeResult {
     }
 }
 
+// 【補足】1 要素を処理して子へ再帰する関数（深さ優先探索）。
+// - counter: 操作可能な要素に振る通し番号（エージェントが click の element_index に指定する番号）。
+// - total: 訪問した要素の総数（MAX_TOTAL_ELEMENTS の判定用）。
+// - parent_index: 直近の「番号付きの祖先」の番号。番号のない中間ノードは飛ばして引き継ぐ。
+// 名前も操作もない要素（レイアウト用の枠など）は出力せず、子だけを走査する。
+// `&mut usize` は呼び出し間で共有するカウンタへの可変参照（Java なら配列やフィールドで共有する所）。
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk(
     acc: &IAccessible,
@@ -161,7 +185,7 @@ unsafe fn walk(
     }
     *total += 1;
 
-    let self_var: VARIANT = VARIANT::from(0i32); // CHILDID_SELF
+    let self_var: VARIANT = VARIANT::from(0i32); // CHILDID_SELF （子ではなく自分自身を指す ID）
 
     // Properties — each call wrapped to swallow per-element COM errors.
     // プロパティを読む。個別要素の COM エラーが
@@ -326,6 +350,9 @@ unsafe fn walk(
 ///
 /// VARIANT から i32 を取り出す。通常 accRole は VT_I4 を返す。
 /// カスタムロールは VT_BSTR を返すこともあるので、ここでは 0（不明）に対応付ける。
+// 【補足】【注意: 実装との差異】コメントは「0（不明）に対応付ける」とあるが、関数自体は
+// VT_I4 以外で None を返す。0 への置き換えは呼び出し側の `role_int.unwrap_or(0)` が行っている。
+// VARIANT は COM の「型タグ付きの値」で、vt == 3 が 32 ビット整数（VT_I4）を意味する。
 unsafe fn variant_to_i32(v: &VARIANT) -> Option<i32> {
     let raw = v.as_raw();
     let vt = raw.Anonymous.Anonymous.vt;
@@ -424,6 +451,8 @@ fn actions_for(role: i32, default_action: Option<&str>) -> Vec<String> {
     actions
 }
 
+// 【補足】(深さ, 行文字列) の一覧を、深さ 1 につき空白 2 個でインデントした Markdown 風の
+// テキストにまとめる。これがエージェントに見せる tree_markdown になる。
 fn render_lines(lines: &[(usize, String)]) -> String {
     let mut out = String::new();
     for (depth, line) in lines {

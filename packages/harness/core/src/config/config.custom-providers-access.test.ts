@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: カスタムプロバイダー（Custom Provider: ユーザーが baseUrl / API キーを設定した独自のモデルエンドポイント）を
+// 実行時に使ってよいか（アクセス制御）と、その状態管理を Config（./config.ts）が正しく行うかを検証するテスト。
+// 主な観点:
+// - アクセスモード（customProviderAccessMode: 'local' / 'sdk' / 'disabled'）ごとの有効・無効と状態（getCustomProvidersState）
+// - 複数セッション（Config）間で登録内容や認証情報が干渉しないこと、dispose 後に再有効化しないこと
+// - 「セッションのアンカー」（そのセッションで使うモデル選択）を同期する synchronizeSessionModelProvider()（provider/session-model.ts）が、
+//   待ち中にモデル・アカウント（identity）・セッションが変わったり中断されたりしたとき古い選択を送らないこと
+// - アカウントで拒否されたモデルの扱い（保存済み設定なら既定モデルへフォールバック、CLI 明示指定ならエラー）
 import { createEmptyLoadedSettings } from '../test-utils/config.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Config, type ConfigParameters } from './config.js';
@@ -16,6 +24,8 @@ import {
 } from '../test-utils/listed-model.js';
 
 describe('Custom Providers runtime access', () => {
+  // 【補足】identity: モデルリクエストの利用者識別子（アカウント）。テスト中に書き換えてアカウント切り替えを再現する。
+  // params: 'gateway' という名前のカスタムプロバイダーと、そのモデル 'gateway/test-model' を使う基本設定。
   let identity: string;
   const configs: Config[] = [];
   const params: ConfigParameters = {
@@ -34,6 +44,8 @@ describe('Custom Providers runtime access', () => {
     },
   };
 
+  // 【補足】基本設定に追加・上書きの設定（extra）を合成して Config を作るヘルパー。Partial<T> は「T の全プロパティを省略可能にした型」。
+  // getModelRequestIdentity() は変数 identity を返すようにスパイで差し替える。
   function makeConfig(extra: Partial<ConfigParameters> = {}): Config {
     const config = new Config({ ...params, ...extra });
     vi.spyOn(config, 'getModelRequestIdentity').mockImplementation(
@@ -51,6 +63,7 @@ describe('Custom Providers runtime access', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】アクセスモードが 'local'（ローカル CLI）または 'sdk'（SDK 経由）なら、カスタムプロバイダーが使用可能で状態は 'active' になることを確認する。
   it.each(['local', 'sdk'] as const)(
     'allows %s custom provider configuration',
     async (mode) => {
@@ -61,6 +74,8 @@ describe('Custom Providers runtime access', () => {
     },
   );
 
+  // 【補足】コンテキスト長の段階（context tiers）情報を持たないローカルのカスタムモデルでは、モデル一覧で宣言された
+  // 最大入力トークン数（max_input_tokens: 128000）がそのまま実効コンテキストウィンドウになることを確認する。
   it('uses the declared window for a local model without context tiers', async () => {
     const config = makeConfig({
       customProviderSettings: {
@@ -91,6 +106,8 @@ describe('Custom Providers runtime access', () => {
     expect(config.getEffectiveContextWindow(model)).toBe(128000);
   });
 
+  // 【補足】同じプロバイダー名を使う 2 つのセッションのうち、片方を dispose() しても、もう片方の登録内容（モデル定義・API キー・baseUrl）が
+  // 消されたり書き換えられたりしないことを確認する（セッションごとに独立した「投影（projection）」を持つ）。
   it('does not remove another session projection or credentials when disposed', async () => {
     const first = makeConfig();
     const second = makeConfig({
@@ -121,6 +138,8 @@ describe('Custom Providers runtime access', () => {
     });
   });
 
+  // 【補足】replaceCustomProviderSettings() でローカル設定を差し替えると即座に反映され、その後のアクセス確認（ensureCustomProvidersAccess）でも
+  // 新しい内容が保たれること、空の設定に差し替えると 'not_configured'（未設定）になることを確認する。
   it('replaces local settings immediately and retains the new snapshot across refreshes', async () => {
     const config = makeConfig();
     await config.initializeCustomProviders();
@@ -144,6 +163,8 @@ describe('Custom Providers runtime access', () => {
     expect(config.getCustomProvidersState().status).toBe('not_configured');
   });
 
+  // 【補足】アクセスモード 'disabled'（リモートワーカー上での実行など）では状態が inactive（理由: 'remote_worker'）のままで、
+  // プロバイダーの公開情報は残るが API キーは空文字に伏せられることを確認する。
   it('keeps disabled runtimes inactive', async () => {
     const config = makeConfig({ customProviderAccessMode: 'disabled' });
     await config.initializeCustomProviders();
@@ -161,6 +182,8 @@ describe('Custom Providers runtime access', () => {
     ).toBe('');
   });
 
+  // 【補足】無効化されたカスタムプロバイダーのモデルが保存済みの選択だった場合、黙って別モデルにフォールバックせず
+  // CustomProviderAccessError（reason: 'denied'）で失敗し、モデルは変更しないことを確認する。
   it('rejects a disabled saved Custom Provider without silently falling back', async () => {
     const config = makeConfig({ customProviderAccessMode: 'disabled' });
     const manager = config.getModelProviderManager();
@@ -176,6 +199,8 @@ describe('Custom Providers runtime access', () => {
     expect(config.getModel()).toBe(params.model);
   });
 
+  // 【補足】同じ名前（gateway/test-model）の従来の直接接続モデル（source: 'user'）がサーバー側に存在する場合、無効なカスタムプロバイダーが
+  // それを覆い隠さず（shadowing しない）、同期時には従来のモデル（source: 'qoder'）として選択されることを確認する。
   it('does not shadow an existing direct-connection model with an inactive provider of the same name', async () => {
     const config = makeConfig({ customProviderAccessMode: 'disabled' });
     mockListedModels([
@@ -207,6 +232,9 @@ describe('Custom Providers runtime access', () => {
     );
   });
 
+  // 【補足】アンカー（セッションのモデル選択）の同期中、モデル一覧の取得待ちの間にモデル・アカウント・セッションのいずれかが変わったら、
+  // 'Session model changed' で失敗し、古い選択を setMainModel() に送らないことを確認する。
+  // resolveModels は一覧取得を任意のタイミングで完了させるための関数。Awaited<ReturnType<...>> は「関数の戻り値の Promise を剥がした型」。
   it.each(['model', 'identity', 'session'] as const)(
     'does not submit an anchor query after the session %s changes',
     async (target) => {
@@ -233,6 +261,8 @@ describe('Custom Providers runtime access', () => {
     },
   );
 
+  // 【補足】AbortController で同期を中断すると、中断理由で reject し、その後に一覧取得が完了しても選択を送らないことを確認する。
+  // await Promise.resolve() でマイクロタスクを 1 回進め、遅れて走る処理が無いことを確かめている。
   it('does not submit an anchor after a pending query is cancelled', async () => {
     const config = makeConfig();
     const manager = config.getModelProviderManager();
@@ -256,12 +286,14 @@ describe('Custom Providers runtime access', () => {
     expect(setMainModel).not.toHaveBeenCalled();
   });
 
+  // 【補足】カスタムプロバイダーを設定していない（プラットフォームのモデルのみ）なら、QCS（リモート設定）を待たずに 'not_configured' になることを確認する。
   it('does not wait for QCS when only platform models are configured', async () => {
     const config = makeConfig({ customProviderSettings: undefined });
     await config.initializeCustomProviders();
     expect(config.getCustomProvidersState().status).toBe('not_configured');
   });
 
+  // 【補足】選択中のモデルがプラットフォームのモデル（'auto'）でも、設定済みのカスタムプロバイダーは並行して有効化されることを確認する。
   it('activates providers alongside a selected platform model', async () => {
     const config = makeConfig({ model: 'auto' });
     await config.initializeCustomProviders();
@@ -271,6 +303,7 @@ describe('Custom Providers runtime access', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】保存済みの選択だったカスタムモデルがこのアカウントでは拒否（denied）される場合、一覧の既定モデル（'auto'）へフォールバックすることを確認する。
   it('falls back to the listed default when the saved Custom Provider model is denied for the account', async () => {
     const config = makeConfig();
     const manager = config.getModelProviderManager();
@@ -289,6 +322,8 @@ describe('Custom Providers runtime access', () => {
     expect(config.getModel()).toBe('auto');
   });
 
+  // 【補足】一方、CLI で明示的に指定されたモデルが拒否された場合は、onInvalidCliModel: 'throw' に従い 'Invalid model' エラーで失敗する
+  // （ユーザーの明示的な指定を黙って別モデルに変えない）ことを確認する。
   it('rejects an explicit CLI Custom Provider model denied for the account', async () => {
     const config = makeConfig({ modelSource: 'cli' });
     const manager = config.getModelProviderManager();
@@ -309,6 +344,7 @@ describe('Custom Providers runtime access', () => {
     ).rejects.toThrow(/Invalid model/);
   });
 
+  // 【補足】初期化の途中で dispose() された場合、後から初期化処理が再開しても有効化されない（破棄済みの Config が復活しない）ことを確認する。
   it('never activates after initialization resumes following disposal', async () => {
     const config = makeConfig();
     const pending = config.initializeCustomProviders();

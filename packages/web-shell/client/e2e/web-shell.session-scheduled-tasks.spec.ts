@@ -23,8 +23,22 @@ import {
   userTextEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 1 つのセッションに紐づくスケジュールタスク（定期実行・遅延実行）が、
+// ヘッダーのバッジ、入力欄（composer）上のチップ、環境パネル（Environment panel）の一覧に正しく表示され、
+// 「Run now」「Disable」「Stop task」の操作が正しい API を呼ぶことを検証する Playwright E2E テスト。
+// スケジュールタスクには 2 系統がある:
+// - 永続タスク（durable）: デーモンに保存され、/scheduled-tasks API で管理（型 DaemonScheduledTask）。
+// - セッション限定タスク（session-scoped）: エージェントが cron_create ツール等でそのセッション内に作るもの。
+//   source が 'cron'（定期）や 'wakeup'（一度だけの遅延起動）で、/session/:id/tasks で取得・キャンセルする。
+// ./utils/mockDaemon.ts の基本モックに加え、setupScheduledRoutes() でこれらの API をテスト専用に差し替える。
+// 環境変数 CAPTURE_SESSION_SCHEDULED_DIR を指定するとドキュメント用のスクリーンショットも保存する。
+
 const SESSION_ID = 'session-scheduled-1';
 
+// 【補足】基準時刻 now からの相対時間でタスクを作る（実行タイミングに依存しない安定したテストにするため）。
+// 永続タスク 1 件（毎朝 9 時の CI ダイジェスト）と、セッション限定タスク 2 件（5 分毎の cron と wakeup）を用意し、
+// 会話イベントには「ユーザーの依頼 → cron_create ツール呼び出し → アシスタントの返答 → ターン完了」を入れる。
+// 戻り値の 3 つはテスト内で状態として書き換えられる。
 function buildScenario(now: number) {
   const durableTasks: DaemonScheduledTask[] = [
     {
@@ -104,6 +118,15 @@ function buildScenario(now: number) {
   return { scenario, durableTasks, sessionTasks };
 }
 
+// 【補足】スケジュールタスク関連 API の簡易インメモリ実装を page.route で登録する。state はテストと共有され、
+// 操作で呼ばれた内容（cancelledPayloads / patchedPayloads / manualRunTaskIds）を記録して後で検証する。
+// 対応する API:
+// - GET  /scheduled-tasks                    : 永続タスク一覧
+// - POST /scheduled-tasks/:id/run            : 手動実行の記録（runs に kind: 'manual' を追加）
+// - PATCH /scheduled-tasks/:id               : enabled の切り替え
+// - GET  /session/:id/tasks                  : セッション限定タスク一覧（scheduledTasks に入る）
+// - POST /session/:id/tasks/:taskId/cancel   : セッション限定タスクの停止（一覧から削除）
+// それ以外は route.fallback() で基本のモックデーモンに渡す。
 async function setupScheduledRoutes(
   page: Page,
   baseURL: string,
@@ -229,6 +252,14 @@ async function setupScheduledRoutes(
   );
 }
 
+// 【補足】1 本の長いシナリオで次の順に検証する:
+// 1. 表示: ヘッダーのバッジに合計 3 件、composer のチップにセッション限定 2 件、環境パネルに 3 件
+//    （Persistent / Session / Loop の種別表示付き）。
+// 2. 狭い画面（430px）でも環境パネルを開けて、ページが横にはみ出さない。
+// 3. 「Run now」: 記録用の API だけでなく、実際にそのプロンプトがセッションに送信される。
+// 4. 「Disable」: PATCH で enabled: false が送られる。
+// 5. 「Stop task」: セッション限定タスクを cancel API で停止し、停止済みの表示になる。
+// 6. リロード後は 2 件に減り、停止済みタスクの作成カードは「作成時のスナップショット」表示になる。
 test('@smoke surfaces durable and session-scoped scheduled tasks in header, composer chips, and environment panel', async ({
   page,
 }, testInfo) => {
@@ -258,6 +289,8 @@ test('@smoke surfaces durable and session-scoped scheduled tasks in header, comp
   await page.goto(`${baseURL}/session/${SESSION_ID}?theme=dark`);
   // The daemon ends its initial snapshot replay with this sentinel. Without
   // it, a bound manual run correctly remains latched until replay completes.
+  // （デーモンは初回スナップショットの再生（replay）をこの番兵イベントで締めくくる。これが無いと、
+  // セッションに紐づいた手動実行は、再生完了まで正しく保留（ラッチ）されたままになってしまう）
   await daemon.sse.waitForConnection(SESSION_ID);
   await daemon.sendEvent(
     replayCompleteEvent({ sessionId: SESSION_ID, replayedCount: 0 }),
@@ -290,6 +323,8 @@ test('@smoke surfaces durable and session-scoped scheduled tasks in header, comp
     page.locator('[data-scheduled-task-status="active"]'),
   ).toHaveCount(1);
 
+  // 【補足】スクリーンショット撮影モード（任意）。ダーク/ライト両テーマで撮る。撮影前に blur() して
+  // フォーカスリングが写り込まないようにしている。通常の CI 実行ではこのブロックは実行されない。
   const captureDir = process.env['CAPTURE_SESSION_SCHEDULED_DIR'];
   if (captureDir) {
     await mkdir(captureDir, { recursive: true });
@@ -328,6 +363,9 @@ test('@smoke surfaces durable and session-scoped scheduled tasks in header, comp
   // Narrow Chromium viewport (not a claim of native mobile WebKit coverage):
   // the environment moves behind its reachable header entry rather than
   // keeping the desktop dock forced open, so explicitly reopen it here.
+  // （狭い Chromium ビューポートでの確認であり、ネイティブのモバイル WebKit を網羅する主張ではない。
+  // 狭い画面では環境パネルはデスクトップ用のドックを開きっぱなしにせず、到達可能なヘッダーの入口の奥に
+  // 移るので、ここで明示的に開き直す）
   await page.setViewportSize({ width: 430, height: 780 });
   await expect(headerEntry).toBeVisible();
   await headerEntry.click();
@@ -361,6 +399,9 @@ test('@smoke surfaces durable and session-scoped scheduled tasks in header, comp
 
   // The real EnvironmentPanel → App seam must submit the actual prompt, not
   // regress to a record-only POST /scheduled-tasks/:id/run.
+  // （本物の EnvironmentPanel → App の接合部が実際のプロンプトを送信すること。記録だけの
+  // POST /scheduled-tasks/:id/run に退行してはいけない。そこで、モックデーモンが受けたプロンプト要求の中に
+  // タスクのプロンプト文と同じテキストがあるかを確認し、さらに run API も呼ばれたことを確認する）
   await expect
     .poll(() =>
       daemon.promptRequests().some((request) => {
@@ -378,6 +419,9 @@ test('@smoke surfaces durable and session-scoped scheduled tasks in header, comp
 
   // The intercepted daemon accepts a prompt but does not invent model output.
   // Finish that exact prompt so later reload/restore checks run from an idle session.
+  // （横取りしたデーモンはプロンプトを受け付けるが、モデルの出力を勝手に作りはしない。
+  // 後続のリロード・復元の確認がアイドル状態のセッションから始まるよう、そのプロンプトを明示的に完了させる。
+  // promptIdFor() で最後の要求からプロンプト ID を求め、返答とターン完了イベントを SSE で流す）
   const manualPromptId = promptIdFor(
     daemon.promptRequests().at(-1)?.body as PromptRequest,
   );
@@ -404,6 +448,8 @@ test('@smoke surfaces durable and session-scoped scheduled tasks in header, comp
 
   // An explicit detail-page cancellation has a known result, unlike a task
   // merely disappearing from the poll after it fired or expired.
+  // （詳細ページからの明示的な停止は結果が確定している。タスクが実行済み・期限切れでポーリング結果から
+  // 単に消えた場合とは違うので、「もうアクティブではない」と言い切って表示できる）
   const creationCardButton = page.getByRole('button', {
     name: 'Open',
     exact: true,
@@ -421,6 +467,9 @@ test('@smoke surfaces durable and session-scoped scheduled tasks in header, comp
     page.getByRole('button', { name: 'Stop task', exact: true }),
   ).toHaveCount(0);
 
+  // 【補足】リロード後: 停止したタスクは一覧から消え（2 件）、会話中の作成カード（cron_create の結果）は残るが、
+  // 実行中を示す状態表示（data-scheduled-task-status）の配下ではなくなる。環境パネルを閉じてから開いても、
+  // 「作成時のスナップショット」として表示され、Stop task ボタンは出ない。
   await page.reload();
   await headerEntry.click();
   await expect(section).toBeVisible();

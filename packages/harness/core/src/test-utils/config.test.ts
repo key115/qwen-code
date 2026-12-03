@@ -13,7 +13,14 @@ import {
   checkWithOverride,
 } from './config.js';
 
+// 【補足】このファイルの役割: テスト用ヘルパー config.ts 自体のテスト。
+// ヘルパーが壊れると、それを使う大量のテストが誤った前提で通ってしまうため、重要な性質だけを固定している。
+
+// 【補足】makeFakeConfig() が作る設定（LoadedSettings）の所有関係を検証する。
 describe('Config settings ownership', () => {
+  // 【補足】既定値で作った 2 つの Config が設定オブジェクトを共有していないことを確認する。
+  // DEFAULT_CONFIG_PARAMETERS.loadedSettings が getter で毎回新しい設定を作るおかげで、
+  // 一方に flag 設定（コマンドライン引数由来の設定）を入れても、もう一方は空のままになる。
   it('keeps empty settings isolated between default test configs', () => {
     const first = makeFakeConfig().getLoadedSettings();
     const second = makeFakeConfig().getLoadedSettings();
@@ -28,6 +35,7 @@ describe('Config settings ownership', () => {
     expect(first.user.path).toBe('');
   });
 
+  // 【補足】呼び出し側が loadedSettings を渡した場合は、コピーせずに同じインスタンスを使うことを確認する。
   it('retains the caller-provided instance', () => {
     const loadedSettings = createEmptyLoadedSettings();
     expect(makeFakeConfig({ loadedSettings }).getLoadedSettings()).toBe(
@@ -36,7 +44,15 @@ describe('Config settings ownership', () => {
   });
 });
 
+// 【補足】checkWithOverride() の一時的な askHandler 差し替えが、並行する別の check に漏れないことを検証する。
 describe('temporary approval handler in test fixtures', () => {
+  // 【補足】シナリオ:
+  //   1. 常に ask を返す 'Question' ツールのチェッカーだけを持つ独立セッションを作る（元のハンドラーは承認を返す）。
+  //   2. 1 回目の check を一時ハンドラー付きで開始する。一時ハンドラーは pending が解決されるまで待ってから拒否を返す。
+  //   3. その待機中に 2 回目の check を普通に行うと、元のハンドラーが使われて allow になるはず。
+  //   4. release() で一時ハンドラーを進めると、1 回目は deny で終わる。
+  // 各ハンドラーがちょうど 1 回ずつ呼ばれたことも確認する。
+  // `let release!: () => void` の `!` は「後で必ず代入される」と型チェッカーに伝える明確な代入アサーション。
   it('restores the original handler before another check starts', async () => {
     const original = vi.fn(async () => ({ kind: 'approved' as const }));
     const permission = createIsolatedPermissionSession({

@@ -14,6 +14,23 @@
  * source of truth for the compression boundary" invariant — if it breaks, the
  * pipeline falls back to `initial_history` and resumed sessions re-compress
  * the entire pre-compact prefix.
+ *
+ * 日本語
+ * エンドツーエンドの往復（roundtrip）テスト: `system/compact_boundary` マーカーを
+ * トランスクリプト書き込みハンドル経由で書き込み、`TranscriptRepository` で読み戻し、
+ * `findCompressionBoundary` が同じマーカーを基準点（anchor）にし直すことを確認する。
+ *
+ * これは「トランスクリプト JSONL が圧縮境界の唯一の情報源（single source of truth）である」
+ * という不変条件を支える完全な保証である。これが壊れると、パイプラインは
+ * `initial_history`（履歴の先頭）にフォールバックし、再開（resume）されたセッションが
+ * 圧縮前の部分全体をもう一度圧縮し直してしまう。
+ *
+ * 【補足】このファイルの役割: 実際に一時ディレクトリへ JSONL ファイルを書き、
+ * TranscriptRepository.resolveSession()（../services/transcript/repository.ts）で読み戻して、
+ * 圧縮後の履歴が resume 時に正しく再構築されるかを検証する結合寄りのテスト。
+ * 主に applyPostCompact()（./apply-post-compact.ts）の書き込み結果を検証対象とし、
+ * 「保持したツール結果」「SessionStart フック出力」「部分圧縮（up_to / from）」の各パターンで、
+ * メッセージの重複や欠落、親 UUID の繋ぎ間違いが起きないことを確認する。
  */
 
 import * as fs from 'node:fs/promises';
@@ -43,6 +60,8 @@ import {
   findCompressionBoundary,
 } from './boundary.js';
 
+// 【補足】テスト中に作った一時ディレクトリを記録し、afterEach で一括削除する。
+// splice(0) は配列を空にしつつ中身を取り出す書き方。
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -53,6 +72,8 @@ afterEach(async () => {
   );
 });
 
+// 【補足】一時ディレクトリに <sessionId>.jsonl を作り、テスト用のトランスクリプト書き込みハンドルを返す。
+// flushIntervalMs: 0 で書き込みを即時フラッシュし、直後にファイルを読んで検証できるようにする。
 async function createWriter(sessionId: string) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'compaction-roundtrip-'));
   tempDirs.push(dir);
@@ -71,6 +92,14 @@ async function createWriter(sessionId: string) {
 }
 
 describe('compact_boundary transcript roundtrip', () => {
+  // 【補足】同期圧縮では最新のレスポンスグループ（ツール呼び出しと、その結果）を要約せず
+  // そのまま残す（AGENTS.md「Synchronous segmentation」参照）。ここでは
+  //   - toolCount: 残すツール呼び出しの数（1 / 2 = 並列呼び出し）
+  //   - followup: 圧縮後に会話を続けたか
+  //   - newHook: 圧縮時に新しい SessionStart フック出力が出たか
+  // の全 8 通りで、resume 後の履歴が実行時の履歴（next）と一致し、残したメッセージが
+  // ファイル上で重複していない（同じ UUID が 1 行だけ）ことを検証する。
+  // flatMap で 4 シナリオ × newHook の有無 = 8 ケースを生成している。
   it.each(
     [
       { toolCount: 1, followup: false },
@@ -120,6 +149,12 @@ describe('compact_boundary transcript roundtrip', () => {
         makeAssistant([{ type: 'text', text: 'old answer' }]),
         ...retained,
       ];
+      // 【補足】手順:
+      //   1. 圧縮前の履歴 prior を書き込む（戻り値は最後のメッセージの UUID＝次の親）
+      //   2. buildPostCompactHistory() で [境界, 要約] を作り、retainCompactionPrefix() で
+      //      SessionStart 出力などの先頭部分（prefix）を引き継ぎ、残すツール呼び出し群を末尾に付ける
+      //   3. applyPostCompact() でトランスクリプトに反映し、必要なら会話を続ける
+      //   4. ファイルを閉じて読み戻し、API に送る形（normalizeMessagesForAPI）で比較する
       let parent = await writer.recordMessages(prior);
       const next = buildPostCompactHistory('SUMMARY', [], new Set(), {
         trigger: 'manual',
@@ -176,6 +211,8 @@ describe('compact_boundary transcript roundtrip', () => {
     },
   );
 
+  // 【補足】起動時（startup）の SessionStart フック出力は、圧縮前の記録としてファイルに 1 回だけ
+  // 残るが、圧縮・resume 後の履歴には含まれない（圧縮で引き継がれない）ことを確認する。
   it('keeps startup hook output in the original transcript only after compaction and resume', async () => {
     const { writer, filePath } = await createWriter(randomUUID());
     const context = createAttachmentMessage(
@@ -226,6 +263,11 @@ describe('compact_boundary transcript roundtrip', () => {
       normalizeMessagesForAPI(next),
     );
   });
+  // 【補足】圧縮時（SessionStart:compact）のフック出力 2 種（hook_output と hook_success の stdout）が、
+  // 書き込みハンドルを閉じた後でも resume で復元されること。ファイル上では各 1 回だけ、
+  // 要約 → context → stdout の順に親 UUID が繋がっていることを確認する。
+  // replacedHistory: true は、呼び出し側が既に履歴を差し替えた後に applyPostCompact が
+  // 呼ばれるケース（priorHistory に newHistory が渡る）を想定している。
   it.each([
     { followup: false, replacedHistory: false },
     { followup: true, replacedHistory: false },
@@ -344,6 +386,9 @@ describe('compact_boundary transcript roundtrip', () => {
     },
   );
 
+  // 【補足】部分圧縮 'up_to'（指定位置までを要約し、それ以降を残す）で、以前の圧縮で既に
+  // 記録済みのフック出力（keptHook）がそのまま残される場合、ファイルに二重に書かれないこと。
+  // また resume 後のチェーンに UUID の重複が無いことを確認する。
   it('persists a hook attachment kept verbatim by partial compaction only once', async () => {
     const sessionId = randomUUID();
     const { writer, filePath } = await createWriter(sessionId);
@@ -351,6 +396,7 @@ describe('compact_boundary transcript roundtrip', () => {
     let parentUuid = await writer.recordMessages([previous]);
 
     // Written by an earlier compaction, then kept verbatim by `up_to`.
+    // （以前の圧縮で書き込まれ、その後 `up_to` でそのまま残されたもの。）
     const keptHook = createAttachmentMessage(
       new HookOutputAttachment({
         type: 'hook_output',
@@ -377,6 +423,7 @@ describe('compact_boundary transcript roundtrip', () => {
       }),
     );
     // `up_to` shape: [boundary, summary, ...toKeep], pipeline appends hooks last.
+    // （`up_to` の形は [境界, 要約, ...残すメッセージ]。パイプラインがフック出力を最後に付ける。）
     const newHistory: Message[] = [boundary, summary, keptHook, context];
     try {
       await applyPostCompact([previous, keptHook], newHistory, {
@@ -416,10 +463,14 @@ describe('compact_boundary transcript roundtrip', () => {
     expect(chainUuids.filter((uuid) => uuid === keptHook.uuid)).toHaveLength(0);
   });
 
+  // 【補足】部分圧縮 'from'（指定位置以降を要約し、それより古い部分を残す）の場合、
+  // 境界マーカーをファイルに書くと resume 時にそこからチェーンが始まり、残した古い半分
+  // （keptUser）が消えてしまう。そのため境界は書かず、フック出力だけを書くことを確認する。
   it("restores 'from' partial-compact hook output without dropping the kept half", async () => {
     const sessionId = randomUUID();
     const { writer, filePath } = await createWriter(sessionId);
     // `from` keeps the OLD half and summarizes the NEW half.
+    // （`from` は古い半分を残し、新しい半分を要約する。）
     const keptUser = createUserMessage('Oldest question');
     let parentUuid = await writer.recordMessages([keptUser]);
     const summarized = createUserMessage('Newest question');
@@ -442,6 +493,7 @@ describe('compact_boundary transcript roundtrip', () => {
       }),
     );
     // `from` shape: [...toKeep, boundary, summary], pipeline appends hooks last.
+    // （`from` の形は [...残すメッセージ, 境界, 要約]。パイプラインがフック出力を最後に付ける。）
     const newHistory: Message[] = [keptUser, boundary, summary, context];
     try {
       await applyPostCompact([keptUser, summarized], newHistory, {
@@ -472,6 +524,8 @@ describe('compact_boundary transcript roundtrip', () => {
     expect(disk.filter((m) => m.uuid === context.uuid)).toHaveLength(1);
     // A boundary here would restart the runtime chain and drop the kept half,
     // so this mode deliberately persists the hook output on its own.
+    // （ここで境界を書くと実行時のチェーンがそこから再スタートし、残した半分が失われる。
+    //   そのためこのモードでは意図的にフック出力だけを単独で永続化する。）
     expect(disk.some((m) => m.uuid === boundary.uuid)).toBe(false);
 
     const restored = await new TranscriptRepository().resolveSession(filePath);
@@ -481,6 +535,10 @@ describe('compact_boundary transcript roundtrip', () => {
     expect(new Set(uuids).size).toBe(uuids.length);
   });
 
+  // 【補足】ファイル冒頭の JSDoc が述べる中核の保証: 境界マーカーとそのメタデータ
+  // （trigger/preTokens/postTokens/messagesSummarized）がファイル経由で失われずに戻り、
+  // findCompressionBoundary() が source: 'compact_boundary' として境界を検出し、
+  // 境界以降（要約 user, 追質問 user, 返答 assistant）だけを有効な内容として返すこと。
   it('persists the boundary marker so findCompressionBoundary anchors on resume', async () => {
     const sessionId = randomUUID();
     const { writer, filePath } = await createWriter(sessionId);

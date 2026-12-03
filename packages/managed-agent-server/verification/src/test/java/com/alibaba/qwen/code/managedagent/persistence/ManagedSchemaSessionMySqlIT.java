@@ -16,6 +16,10 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// 【補足】このファイルの役割: ManagedSchemaSessionStoreTest（H2 版のセッションストアのテスト）を継承し、dataSource() を
+// 実 MySQL の専用 DB に差し替えて同じテストを実 MySQL で実行する IT。継承したテスト群に加えて、
+// MySQL の実行計画でしか確かめられない「履歴が増えてもメッセージ本文の読み取りコストが一定」という性能特性を検証する。
+// jdbc / tx / store は親クラス（ManagedSchemaSessionStoreTest）の setup で用意されたものを使う。
 public class ManagedSchemaSessionMySqlIT extends ManagedSchemaSessionStoreTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 
@@ -32,6 +36,11 @@ public class ManagedSchemaSessionMySqlIT extends ManagedSchemaSessionStoreTest {
         }
     }
 
+    // 【補足】手順:
+    //   1. 70,000 文字のテキストを持つメッセージを作り具体化する（本文は別リソースとして ma_resource に保存される）
+    //   2. 同じセッションに無関係な履歴（操作行とリソース行）を 1,000 件積み、本文リソースを読む SQL の実行計画を取る
+    //   3. 履歴を 10,000 件まで増やしても、走査行数が変わらないことを確認する
+    //   4. メッセージ一覧（前向き・後ろ向き）が対象の 1 件だけを正しく返すことも確認する
     @Test
     void tenfoldHistoryKeepsMessageBodyReadsBounded() {
         var session =
@@ -79,6 +88,8 @@ public class ManagedSchemaSessionMySqlIT extends ManagedSchemaSessionStoreTest {
         return ManagedIdentityRef.decode(resourceRef.getBytes(StandardCharsets.US_ASCII)).get(2);
     }
 
+    // 【補足】SQL の実行計画を取り、全表走査（table scan）でないこと、走査行数と実行前のページ読み取り数がともに 10 以下で、
+    // かつどちらかは 0 より大きい（実際に何かを読んでいる＝計測が空振りしていない）ことを確認して返す。
     private ExecutedQueryPlan.Plan scanned(String sql, Object... arguments) {
         var plan = ExecutedQueryPlan.explain(jdbc, sql, arguments);
         assertThat(plan.tableScan()).as(plan.text()).isFalse();
@@ -89,6 +100,8 @@ public class ManagedSchemaSessionMySqlIT extends ManagedSchemaSessionStoreTest {
         return plan;
     }
 
+    // 【補足】[first, last) の範囲で、完了済みの RENAME 操作行と小さなコンテキストリソース行を 1 件ずつバッチ INSERT する。
+    // 同じセッションに属する無関係なデータを大量に作り、本文の読み取りがそれに引きずられないかを試すための「ノイズ」。
     private void seedHistory(String tenant, String session, int first, int last) {
         List<Object[]> operations = new ArrayList<>();
         List<Object[]> resources = new ArrayList<>();

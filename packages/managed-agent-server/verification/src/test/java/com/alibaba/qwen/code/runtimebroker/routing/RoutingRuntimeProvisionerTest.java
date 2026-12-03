@@ -38,10 +38,24 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: RoutingRuntimeProvisioner（runtime-broker モジュール）の単体テスト。
+// RoutingRuntimeProvisioner は複数のプロバイダー（local-process・ssh-process など）を束ね、
+// 「リクエストに保存されたプロバイダー種別（provisionerKind）」に従って処理を振り分けるルーター。
+// server モジュールの EmbeddedRuntimeBroker が、ローカルと SSH を併用する構成で生成する。
+// 重要な性質は「不明な種別のときに別のプロバイダーへ黙ってフォールバックしない」こと。
+// 誤ったプロバイダーに振り分けると、別ホストのランタイムを起動・停止したりリースを取り違えたりするため。
+// テストでは下部の Provider（起動・停止・観測の回数を数えるだけの偽プロバイダー）と、
+// H2 のインメモリ DB（MySQL 互換モード）を使った本物の JDBC リポジトリを組み合わせている。
 class RoutingRuntimeProvisionerTest {
     private static final RuntimeScope SCOPE = new RuntimeScope("tenant", "workspace", "1", "/workspace/project",
             WorkspaceExecutionProfile.CAPABILITY_DIGEST, "session");
 
+    // 【補足】種別の選択とフォールバック禁止を確認する。
+    // 1. セレクター（scope -> 種別名 のラムダ）に従い、workspaceId が "remote" なら ssh、それ以外は local の
+    //    リクエストを作る。ルーター自身の名前 "routing" は「実在する種別」としては扱わない。
+    // 2. 保存された種別が "unknown" の provision() は例外になり、どのプロバイダーも起動しない（starts=0）。
+    // 3. try-with-resources を抜けるとルーターの close() が各プロバイダーを 1 回ずつ close する。
+    // 4. セレクターが登録されていない種別（ssh-process）を返した場合も、local に代用せず例外にする。
     @Test
     void selectsRealKindsAndNeverFallsBackWhenASelectorOrSavedKindIsUnknown() {
         var local = new Provider("local-process", false);
@@ -65,6 +79,14 @@ class RoutingRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】復旧（startup recovery）・drain 停止などの「能力の問い合わせ」が、保存済みの種別のプロバイダーに
+    // 正しく委譲されることを確認する。
+    // - 引数なしの supportsDrainedStop()（全体設定）は false: ssh が対応していても local が非対応なので、
+    //   一方の能力を全体の許可にしてはいけない。バインディング指定版は ssh のものなので true。
+    // - ハンドルの種別が local のときの ensureResource は例外（リクエストは ssh なので種別が食い違う）。
+    // - durable な ssh では release() 後もリースは使用可能のまま（永続リソースは破棄要求だけでは消えない）。
+    // - reconcile()（既存リソースの状態を観測し直す）も ssh に委譲される。
+    // バインディング記録は H2 上の JdbcRuntimeBindingRepository で実際に作成している。
     @Test
     void routesRecoveryAndDrainCapabilitiesForTheSavedProvider() throws Exception {
         var local = new Provider("local-process", false);
@@ -91,6 +113,12 @@ class RoutingRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】release() 後に、ルーターがリースの振り分け情報を忘れる（leaseReleaser に通知する）のは
+    // 委譲先が実際に停止した（isUsable=false になった）ときだけであることを、durable=false/true の両方で確認する。
+    // - durable=false（local）: release で停止 → 使用不可になり、released リストにリースが入る。
+    // - durable=true（ssh）: release しても動き続ける → 使用可能のまま、released は空。
+    // 4 引数コンストラクタの (kind, lease) -> {} はリース登録時のコールバック（ここでは何もしない）、
+    // released::add はリース解放時のコールバック（メソッド参照）。
     @Test
     void releaseForgetsOnlyADelegateThatHasActuallyStopped() throws Exception {
         for (boolean durable : List.of(false, true)) {
@@ -107,6 +135,13 @@ class RoutingRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】drain 停止（stopDrained: 処理を捌き切ってから止める）で、ルーティング情報を忘れるのは
+    // 「対象バインディングに一致する停止の受領証（RuntimeDrainReceipt）」が返ったときだけであることを確認する。
+    // 手順:
+    // 1. DB にバインディングを作り、操作権（claim）を取ってプロビジョニングし、READY → DRAINING の記録を作る。
+    // 2. badProof=true で別バインディング ID の受領証を返させる → 一致しないのでリースは使用可能のまま、解放通知なし。
+    // 3. badProof=false で正しい受領証 → リースは使用不可になり、解放通知が 1 回届く。
+    // 誤った受領証で忘れてしまうと、まだ動いているランタイムを見失う（孤児プロセスになる）ため。
     @Test
     void retirementForgetsRoutingOnlyAfterAMatchingStopReceipt() throws Exception {
         var provider = new Provider("local-process", true);
@@ -133,6 +168,14 @@ class RoutingRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】ブローカー（RuntimeBrokerService）再起動後の復旧（recoverBinding）が、ルーター経由で
+    // 「保存された種別 ssh-process」のプロバイダーに届き、ルーター名 "routing" で探そうとしないことを確認する。
+    // 手順:
+    // 1. 別の所有者 "setup" として、DB 上にバインディングを作り、プロビジョニング・attestation（本人確認情報）の記録・
+    //    操作権の解放まで済ませる（＝前回のブローカープロセスが作った状態を再現）。
+    // 2. RuntimeTransport は匿名クラスで実装し、attest()（ランタイムが期待どおりの相手かの確認）だけ成功させ、
+    //    Session 取得・制御・ツール実行などは呼ばれたら AssertionError で失敗させる（復旧で余計な通信をしない確認）。
+    // 3. recoverBinding 後に状態が READY、reconcile が 1 回、starts は 1 のまま（新規起動せず既存リソースを観測して引き継ぐ）。
     @Test
     void brokerAdoptsThroughRouterUsingTheSavedKindInsteadOfTheRouterName() throws Exception {
         var provider = new Provider("ssh-process", true);
@@ -194,6 +237,8 @@ class RoutingRuntimeProvisionerTest {
         }
     }
 
+    // 【補足】テストごとに一意な名前の H2 インメモリ DB を作り、管理用スキーマを初期化して返す。
+    // MODE=MySQL で本番の MySQL に近い SQL 方言にし、DB_CLOSE_DELAY=-1 で接続が全部閉じても DB を保持する。
     private static JdbcDataSource source() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:routing-" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE");
@@ -201,10 +246,14 @@ class RoutingRuntimeProvisionerTest {
         return source;
     }
 
+    // 【補足】非同期結果（CompletionStage）を最大 5 秒待って取り出すヘルパー。ハング時にテストが止まり続けるのを防ぐ。
     private static <T> T await(CompletionStage<T> stage) throws Exception {
         return stage.toCompletableFuture().get(5, TimeUnit.SECONDS);
     }
 
+    // 【補足】テスト用の偽プロバイダー。実際のプロセスは起動せず、呼ばれた回数（starts/closes/observations）を数える。
+    // durable=true は「release しても止まらない永続リソース（SSH 側のような）」を表し、drain 停止と起動時復旧に対応する。
+    // live は isUsable() の結果、badProof=true にすると stopDrained() が誤ったバインディング ID の受領証を返す。
     private static final class Provider implements RuntimeProvisioner {
         private final String kind;
         private final boolean durable;

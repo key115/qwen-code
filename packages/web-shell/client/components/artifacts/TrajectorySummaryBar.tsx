@@ -375,6 +375,8 @@ function WarningItem({
           </div>
         </>
       );
+    // 【補足】履歴に欠落がある場合。履歴（過去の範囲）を見ているなら「最新へ戻る」、
+    // 最新を見ているなら「更新」を出す。
     case 'history-gap':
       return (
         <>

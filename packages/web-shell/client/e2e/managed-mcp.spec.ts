@@ -1,10 +1,25 @@
+// 【補足】このファイルの役割: Managed モード（ManagedAgentWebShell）で、コンポーザーの「+」メニューから
+// MCP サーバーを参照（@mcp:サーバー名 をメッセージに挿入）する機能を E2E 検証する。
+// MCP（Model Context Protocol）は外部ツール/リソースをエージェントへつなぐ仕組みで、
+// 一覧（カタログ）は選択中セッションの /session-mcp/query から取得する。
+// 画面は fixtures/managed-usability.html、API は page.route() で偽装する。
 import { expect, test } from '@playwright/test';
 import type { JavaAgentSession } from '../components/managed/java-managed-agent-client';
 
+// 【補足】デスクトップ幅とスマホ幅（390px）で次の流れを検証する:
+// 1. ワークスペースを選んで最初のメッセージを送り、セッションを作成する（この時点ではカタログを読まない）
+// 2. MCP メニューを開く → 1 回目は 503 で「Failed to load results」が出る
+// 3. fail=false にして開き直すと、サーバー docs と「Catalog snapshot」、探索状態（partial/stale）が表示される
+// 4. docs を選ぶとエディターに参照チップが入り、入力済みの文は残る
+// 5. empty=true にして開くと「該当なし」表示になる
+// 6. 送信内容に @mcp:docs が含まれ、カタログ取得はメニューを開いた 3 回だけ（キャッシュせず毎回最新を読む）
+// 最後に、ページ全体に横スクロールが発生していないことも確認する。
 for (const width of [1280, 390]) {
   test(`Managed MCP references use the selected Session catalog at ${width}px @smoke`, async ({
     page,
   }) => {
+    // 【補足】fail / empty は途中で書き換えて API の応答を切り替えるためのフラグ。
+    // summary は /sessions/create が呼ばれるまで undefined（セッション未作成）。
     let summary: JavaAgentSession | undefined;
     let queries = 0;
     let fail = true;

@@ -11,6 +11,13 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
+// 【補足】このファイルの役割: ManagedSchemaProjection（テーブルごとの SELECT 列リストを列挙型で定義したもの）の検証。
+// Repository は "SELECT *" を使わず、このプロジェクションの列リストで明示的に列を指定して読み込む。
+// テストは H2（MySQL 互換モード）に正本 DDL でスキーマを作り、各テーブル（ma_<列挙名の小文字>）について:
+// 1. 実在する列（id を除く）と columns() の列リストが順序まで完全一致する（列の追加漏れ・削除漏れを検出）
+// 2. 将来の列 future_column を ALTER TABLE で追加しても、columns("t") による SELECT 結果に含まれない
+// ことを確認する。2 は「新しいバージョンのスキーマに古いアプリが接続しても、知らない列を読まない」ための保証。
+// DB_CLOSE_DELAY=-1 は、接続を閉じてもインメモリ DB を破棄しない H2 の指定（initialize() と検証で接続が別のため）。
 class ManagedSchemaProjectionTest {
     @Test
     void declaresEveryExistingColumnWithoutSelectingFutureSchemaAdditions() throws Exception {

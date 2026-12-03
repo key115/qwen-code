@@ -46,6 +46,17 @@ import {
 import { useConfig } from '../../contexts/ConfigContext.js';
 import { projectSubagentRecentActivity } from '../../../utils/subagentTraceProjection.js';
 
+// 【補足】このファイルの役割: 1 つのツールグループ内のサブエージェント（agent ツール）呼び出しをまとめて表示する枠。
+// 呼び出し元: ToolGroupMessage.tsx（グループ内のツールがサブエージェント呼び出しのとき）。
+// 表示は 2 モード:
+// - 折りたたみ（availableTerminalHeight あり）: エージェントごとに「状態アイコン 名前 · 直近の活動」の 1 行
+// - 展開（availableTerminalHeight が undefined）: エージェントごとに ExpandedSubagentProgress で活動履歴全体を表示
+// 見出しには件数と状態（Running Agent... / 3 Agents Completed / Teammate Launched など）を出す。
+// 展開時はディスク上の完全な会話記録（transcript）を読み込み、それまでは進捗イベントに含まれる直近の活動で代用する。
+// 【補足】サブエージェントの状態は 2 系統の情報から決まる: ツール呼び出し自体の状態（toolCall.status）と、
+// ツール結果として流れてくる進捗データ（SubagentProgress の state / backgrounded）。バックグラウンド起動や
+// チームメイト起動の場合は、ツールはすぐ成功で返るがエージェント自体は動き続ける。
+
 export interface SubagentGroupDisplayProps {
   toolCalls: IndividualToolCallDisplay[];
   availableTerminalHeight?: number;
@@ -56,6 +67,7 @@ export interface SubagentGroupDisplayProps {
   isExpandable?: boolean;
 }
 
+// 【補足】ツール結果が「チームメイト起動」の表示データなら、表示名（@名前）と文字色を返す。それ以外は undefined。
 export function getTeammateLaunchIdentity(
   resultDisplay: IndividualToolCallDisplay['resultDisplay'],
   fallbackName: string,
@@ -70,6 +82,11 @@ export function getTeammateLaunchIdentity(
 const EXPAND_HINT_KEY = formatCommand(Command.SHOW_MORE_LINES);
 const USER_CANCELLED_DISPLAY = 'User cancelled.';
 
+// 【補足】ここから下の TranscriptLoadBatch 関連は、展開表示で会話記録を読み込んだ後の「全画面の再描画」を
+// 1 回にまとめるための仕組み（詳しくは ExpandedSubagentProgress 内の英語コメント参照）。
+// 同じ描画先（Ink インスタンス = requestTranscriptReplacement 関数）を共有する全ビューアを 1 つのバッチとして扱う。
+// viewers = 登録中のビューア、active = 読み込み中のビューア、generation = 状態が変わるたびに増える世代番号、
+// initialHydrationComplete = 初回読み込みの再描画を済ませたか。
 interface TranscriptLoadBatch {
   viewers: Set<symbol>;
   active: Set<symbol>;
@@ -77,8 +94,19 @@ interface TranscriptLoadBatch {
   initialHydrationComplete: boolean;
 }
 
+// 【補足】WeakMap はキー（ここでは関数オブジェクト）が他から参照されなくなると、エントリーごと GC で回収される Map。
+// Ink インスタンスが破棄されたときにバッチ情報が残り続けない（メモリーリークしない）ようにしている。
 const transcriptLoadBatches = new WeakMap<() => void, TranscriptLoadBatch>();
 
+// 【補足】ビューアの読み込み状態をバッチに反映する。処理の流れ:
+// 1. バッチがなければ作り、このビューアを viewers に登録する
+// 2. 初回の再描画を済ませたバッチなら何もしない（以後は通常の差分描画）
+// 3. 読み込み開始なら active に入れて世代を進める
+// 4. 読み込み完了で、かつ他に読み込み中のビューアがなければ世代を進め、queueMicrotask で少し後に確認する
+// 5. その時点でも状態が変わっていなければ（同じ世代・読み込み中なし）、requestTranscriptReplacement() で全体を 1 回再描画する
+// queueMicrotask は現在の処理の直後（次のイベントより前）にコールバックを実行する API。同じ描画サイクル内で
+// 他のビューアが読み込みを始めた場合に、再描画を何度も行わないための待ち合わせになっている。
+// 【補足】symbol はビューアごとの一意な識別子として使う（Symbol('x') は毎回異なる値になる）。
 function updateTranscriptLoadBatch(
   requestTranscriptReplacement: (() => void) | undefined,
   viewerToken: symbol,
@@ -125,6 +153,8 @@ function updateTranscriptLoadBatch(
   });
 }
 
+// 【補足】ビューアのアンマウント時に登録を外す。世代を進めて保留中の再描画判定を無効化し、
+// 誰もいなくなればバッチ自体を削除する。
 function unregisterTranscriptViewer(
   requestTranscriptReplacement: (() => void) | undefined,
   viewerToken: symbol,
@@ -140,6 +170,9 @@ function unregisterTranscriptViewer(
   }
 }
 
+// 【補足】進捗データの state を、タスクレジストリの TaskStatus に変換する（cancelled→killed、error→failed）。
+// default 節の checkExhaustive() は、state の候補が将来増えたのに case を追加し忘れたらコンパイルエラーにする
+// 網羅性チェック（state がここで never 型になっていることを利用する TypeScript の定番テクニック）。
 function progressStateToTaskStatus(
   state: Extract<
     IndividualToolCallDisplay['resultDisplay'],
@@ -161,6 +194,8 @@ function progressStateToTaskStatus(
   }
 }
 
+// 【補足】ディスクから読み込んだ活動履歴（loaded）を基本とし、まだそこに含まれない新しい活動（fallback 側だけにある ID）を後ろに足す。
+// 読み込み前（loaded が空）は fallback だけを使う。
 function mergeLoadedAndFallbackActivity(
   loaded: SubagentActivityItem[],
   fallback: SubagentActivityItem[],
@@ -172,6 +207,10 @@ function mergeLoadedAndFallbackActivity(
   return fallbackOnly.length === 0 ? loaded : [...loaded, ...fallbackOnly];
 }
 
+// 【補足】展開表示でサブエージェント 1 件の活動履歴全体を表示するコンポーネント。
+// タスクレジストリ（実行中のバックグラウンドタスクを管理する core の TaskRegistry）にこのエージェントのタスクがあれば、
+// その最新の進捗を優先して使う。タスク ID は `a-<agentId>` という命名規約。
+// useAgentTranscript() でディスク上の会話記録を読み込み、進捗データの直近活動とマージして SubagentProgressDisplay に渡す。
 const ExpandedSubagentProgress: React.FC<{
   progress: Extract<
     IndividualToolCallDisplay['resultDisplay'],
@@ -217,6 +256,8 @@ const ExpandedSubagentProgress: React.FC<{
       status: progressStateToTaskStatus(effectiveProgress.state),
     };
   }, [agentTask, effectiveProgress, registryTaskId]);
+  // 【補足】useRef は再描画をまたいで値を保持する入れ物（変更しても再描画は起きない）。
+  // ここでは「初回読み込みが始まった/終わった」を記録し、2 回目以降の読み込みを初回扱いしないために使う。
   const transcript = useAgentTranscript(transcriptSource);
   const shouldLoadTranscript = effectiveProgress.agentId !== undefined;
   const transcriptViewerTokenRef = useRef<symbol>(Symbol('transcript-viewer'));
@@ -264,6 +305,8 @@ const ExpandedSubagentProgress: React.FC<{
     },
     [requestTranscriptReplacement],
   );
+  // 【補足】useLayoutEffect は描画結果を画面に反映する直前に同期的に実行されるエフェクト。
+  // 上の 2 つ目はアンマウント時の後始末（バッチからの登録解除）だけを行う。
   const loadedActivity = useMemo(
     () =>
       transcript.messages.length === 0
@@ -312,6 +355,7 @@ const ExpandedSubagentProgress: React.FC<{
   );
 };
 
+// 【補足】折りたたみ表示で使うエージェントの状態（アイコンと文言を決める）。
 type CollapsedAgentState =
   | 'running'
   | 'backgrounded'
@@ -319,6 +363,10 @@ type CollapsedAgentState =
   | 'cancelled'
   | 'error';
 
+// 【補足】状態の判定順:
+// 1. バックグラウンド起動/チームメイト起動の結果 → backgrounded
+// 2. 進捗データが終了状態（completed/cancelled/error）ならそれ、backgrounded フラグがあれば backgrounded
+// 3. それ以外はツール呼び出し自体の状態から決める（実行前の各段階は running 扱い）
 function getCollapsedAgentState(
   toolCall: IndividualToolCallDisplay,
 ): CollapsedAgentState {
@@ -365,6 +413,7 @@ function getCollapsedAgentState(
   }
 }
 
+// 【補足】状態ごとのアイコン。running と backgrounded はアニメーション付きの実行中インジケーター。
 function renderCollapsedStatusIcon(state: CollapsedAgentState) {
   switch (state) {
     case 'running':
@@ -395,6 +444,8 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
   isFirst: _isFirst,
   isExpandable = true,
 }) => {
+  // 【補足】高さ制限が渡されていない＝全展開モード（ユーザーが展開キーを押した状態）と判断する。
+  // `isFirst: _isFirst` は分割代入でのリネーム。先頭の `_` は「受け取るが使わない」ことを示す慣習。
   const isExpanded = availableTerminalHeight === undefined;
   const overflowActions = useOverflowActions();
   const uniqueId = useId();
@@ -436,6 +487,8 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
     return undefined;
   })();
 
+  // 【補足】見出しの文言。1 件ならその状態、複数件なら全員同じ状態のときはまとめた文言、
+  // 混在していれば「3 Agents (1 running, 2 completed)...」のように内訳を出す。
   let headerText = '';
   if (toolCalls.length === 1) {
     switch (getCollapsedAgentState(toolCalls[0])) {
@@ -509,6 +562,8 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
   }
   const toggleText = `(${EXPAND_HINT_KEY} to ${isExpanded ? 'collapse' : 'expand'})`;
 
+  // 【補足】折りたたみ表示の 1 行（アイコン、エージェント名バッジ、· 、活動内容）を作る関数。
+  // 2 行目以降は上に区切り線（borderTop）を引く。内容が長い場合は wrap="truncate" で末尾を切る。
   const renderCollapsedRow = (
     key: string,
     agentName: string,
@@ -592,6 +647,8 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
       {toolCalls.map((toolCall, index) => {
         const progress = toolCall.resultDisplay;
 
+        // 【補足】進捗データを持たない呼び出し（起動直後、バックグラウンド起動、チームメイト起動など）の表示。
+        // 展開時はバックグラウンド/チームメイト起動なら渡したプロンプトも表示する。
         if (!isSubagentProgress(progress)) {
           const backgroundLaunch = isAgentBackgroundLaunchDisplay(progress)
             ? progress
@@ -669,6 +726,7 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
           }
         }
 
+        // 【補足】ここからは進捗データを持つサブエージェントの表示。直近の活動（最後の履歴項目）を 1 行表示に使う。
         const history = toolCall.subagentHistory ?? progress.recentActivity;
         const lastActivity: SubagentActivityItem | undefined =
           history[history.length - 1];
@@ -683,6 +741,7 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
           if (collapsedState === 'cancelled') {
             content = USER_CANCELLED_DISPLAY;
           } else if (collapsedState === 'completed') {
+            // 【補足】terminateReason が 'GOAL'（目的を達成して正常終了）以外なら、最大ターン数到達などの早期終了として表示する。
             const terminationNotice = getSubagentTerminationNotice(progress);
             const maxTurns = progress.terminationDetails?.maxTurns;
             if (

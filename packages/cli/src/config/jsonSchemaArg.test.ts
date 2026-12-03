@@ -10,6 +10,16 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { resolveJsonSchemaArg } from './config.js';
 
+// 【補足】このファイルの役割: config.ts の resolveJsonSchemaArg() の単体テスト。
+// CLI オプション `--json-schema` の値（インライン JSON 文字列、または `@ファイルパス`）を読み込み、
+// JSON スキーマのオブジェクトに変換する。結果は Config の jsonSchema に入り、core 側の
+// tools/syntheticOutput.ts が「モデルに最終出力をこの形で返させる合成ツール（synthetic tool）」の
+// 引数スキーマとして使う。ツール引数は必ず JSON オブジェクトなので、テストの大半は
+// 「ルートのスキーマがオブジェクト型の値を 1 つでも受け付けるか」（満たせないスキーマを起動時に弾く）
+// を anyOf / oneOf / allOf / not / const / enum / $ref / if-then-else の各パターンで検証している。
+// その他、入力ソースの読み込み（ファイル、サイズ上限、ディレクトリ拒否）とエラーメッセージの
+// 情報漏えい防止も検証する。
+
 describe('resolveJsonSchemaArg', () => {
   it('returns undefined when the arg is absent', () => {
     expect(resolveJsonSchemaArg(undefined)).toBeUndefined();
@@ -37,6 +47,7 @@ describe('resolveJsonSchemaArg', () => {
     }
   });
 
+  // 【補足】以下は入力そのものの不正（空、壊れた JSON、オブジェクト以外、ファイル無し）を弾くテスト。
   it('throws on empty string', () => {
     expect(() => resolveJsonSchemaArg('   ')).toThrow(/cannot be empty/);
   });
@@ -169,6 +180,8 @@ describe('resolveJsonSchemaArg', () => {
     expect(caught!.message).not.toBe('--json-schema is not valid JSON: ');
   });
 
+  // 【補足】JSON としては正しいが JSON Schema として不正なもの（type に数値など）は、
+  // スキーマ検証ライブラリ Ajv のコンパイル時に拒否される。
   it('throws when schema is syntactically JSON but invalid as a JSON Schema', () => {
     // The root-type check fires first for an integer `type`; drop type
     // entirely to exercise the Ajv compile-path rejection instead.
@@ -196,6 +209,8 @@ describe('resolveJsonSchemaArg', () => {
     expect(schema).toBeDefined();
   });
 
+  // 【補足】ここから「ルートがオブジェクトを受け付けるか」の検査。ツール引数は常にオブジェクトなので、
+  // array や string しか許さないスキーマではモデルがどんな値を返しても検証に通らず、処理が終わらなくなる。
   it('rejects a schema whose root type is not object', () => {
     expect(() => resolveJsonSchemaArg('{"type":"array"}')).toThrow(
       /must accept object-typed values/,
@@ -225,6 +240,8 @@ describe('resolveJsonSchemaArg', () => {
     expect(schema).toBeDefined();
   });
 
+  // 【補足】anyOf / oneOf は「いずれかの分岐を満たせばよい」ので、1 つでもオブジェクトを許す分岐があれば受け入れ、
+  // どの分岐もオブジェクトを許さなければ拒否する。
   it('rejects root anyOf where no branch accepts object', () => {
     expect(() =>
       resolveJsonSchemaArg('{"anyOf":[{"type":"array"},{"type":"string"}]}'),
@@ -401,6 +418,7 @@ describe('resolveJsonSchemaArg', () => {
     ).toBeDefined();
   });
 
+  // 【補足】const / enum はとりうる値を列挙するキーワード。オブジェクトの値が 1 つも含まれなければ拒否する。
   it('rejects a root `const` whose value is not an object', () => {
     expect(() => resolveJsonSchemaArg('{"const":1}')).toThrow(
       /must accept object-typed values/,
@@ -449,6 +467,7 @@ describe('resolveJsonSchemaArg', () => {
     );
   });
 
+  // 【補足】JSON Schema ではスキーマとして boolean も書ける（true = 何でも可、false = 何も不可）。
   it('accepts boolean subschemas in anyOf where any branch is true', () => {
     // `true` matches every value (per JSON Schema 2019-09+), so it admits
     // objects. `{anyOf:[true]}` should pass.
@@ -517,6 +536,7 @@ describe('resolveJsonSchemaArg', () => {
     );
   });
 
+  // 【補足】if が boolean のときだけ解析時に判定でき、それ以外（if がスキーマ）は実行時の Ajv に任せる。
   it('rejects if/then/else when the decidable branch admits no objects', () => {
     // `if: true` reduces root acceptance to `then`'s acceptance.
     // `if: false` reduces it to `else`'s acceptance. Object schemas in

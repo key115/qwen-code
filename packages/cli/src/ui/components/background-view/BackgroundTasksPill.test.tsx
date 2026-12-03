@@ -17,6 +17,19 @@ import type {
   WorkflowApproval,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割:
+// - ./BackgroundTasksPill.tsx の純粋関数群のテスト。pill はフッターに出る
+//   「· 2 shells, 1 local agent」のようなバックグラウンドタスクの要約表示。
+//   - getPillLabel: 種別ごとの件数を単数/複数形で並べたラベル文字列を作る。
+//   - hasPendingApproval / getPendingBackgroundApprovals: バックグラウンドのエージェントや
+//     ワークフローが、ユーザー承認待ち（permission bubbling）のツール呼び出しを抱えているか／その一覧。
+//   - hasLargeWorkflow: 規模が大きいと警告されたワークフローが実行中か。
+// - コンポーネントの描画ではなく関数の入出力だけを検証するので、Ink の描画は使っていない。
+// - 以下の *Entry / approval 系関数は、各種別（agent / shell / dream / monitor / workflow）の
+//   一覧項目 DialogEntry を最小限のフィールドで作るテスト用ファクトリ。
+
+// 【補足】エージェントが抱える承認待ちツール呼び出し（BackgroundApproval）を 1 件作る。
+// respond は承認/拒否の回答を受け取るコールバックだが、ここでは何もしない。
 function approval(callId: string): BackgroundApproval {
   return {
     callId,
@@ -98,6 +111,7 @@ function workflowEntry(overrides: Partial<DialogEntry> = {}): DialogEntry {
   } as DialogEntry;
 }
 
+// 【補足】ワークフローが抱える承認待ち（WorkflowApproval）を 1 件作る。こちらは approvalId で識別する。
 function workflowApproval(approvalId: string): WorkflowApproval {
   return {
     approvalId,
@@ -112,6 +126,9 @@ function workflowApproval(approvalId: string): WorkflowApproval {
   };
 }
 
+// 【補足】pill のラベル文字列の組み立て規則を網羅する:
+// 単数/複数形、種別の並び順（shell → agent → monitor → dream）、実行中のみを数える、
+// 一時停止のみなら「paused」、全件終了なら「N task(s) done」。
 describe('getPillLabel', () => {
   it('uses singular form for one running agent', () => {
     expect(getPillLabel([agentEntry({ agentId: 'a' })])).toBe('1 local agent');
@@ -140,6 +157,7 @@ describe('getPillLabel', () => {
     ).toBe('2 shells');
   });
 
+  // 【補足】複数種別が混在するときは種別ごとにまとめ、シェルを先に並べる。
   it('groups by kind when both kinds are running, shells first', () => {
     expect(
       getPillLabel([
@@ -176,6 +194,7 @@ describe('getPillLabel', () => {
     ).toBe('1 shell, 1 local agent, 2 monitors');
   });
 
+  // 【補足】終了済み（completed / cancelled）が混ざっていても、ラベルには実行中の件数だけを出す。
   it('counts only running entries when monitors mix with terminal entries', () => {
     expect(
       getPillLabel([
@@ -196,12 +215,15 @@ describe('getPillLabel', () => {
     ).toBe('1 local agent');
   });
 
+  // 【補足】実行中がなく一時停止中だけ残っている場合は「paused」を付けた表記になる。
   it('uses paused form when only paused entries remain', () => {
     expect(getPillLabel([agentEntry({ agentId: 'a', status: 'paused' })])).toBe(
       '1 local agent paused',
     );
   });
 
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest 相当）。%s に各値が入る。
+  // 一時停止中（中・済）のワークフローはまだアクティブなので、「done」には数えず「1 workflow」と出す。
   it.each(['pausing', 'paused'] as const)(
     'keeps an active %s workflow out of the done tally',
     (status) => {
@@ -209,6 +231,7 @@ describe('getPillLabel', () => {
     },
   );
 
+  // 【補足】全件が終了状態なら種別を問わず「N task(s) done」の汎用表記にまとめる。
   it('uses generic done form when all entries are terminal', () => {
     expect(
       getPillLabel([agentEntry({ agentId: 'a', status: 'completed' })]),
@@ -239,6 +262,13 @@ describe('getPillLabel', () => {
     // is system-initiated (not user-triggered) and the user is least
     // likely to need it at a glance, so it sits to the right of the
     // user-launched kinds.
+    //
+    // 日本語
+    // 並び順は UX 上の選択なので明示的に検証している。dream はシステムが自発的に起動するもので
+    // （ユーザーの操作で起動したものではない）、ユーザーが一目で確認する必要性が最も低いため、
+    // ユーザーが起動した種別の右側に置く。
+    // 【補足】dream は、過去のセッションを振り返ってメモリ（記憶）ファイルへ統合するバックグラウンド処理
+    // （MemoryManager が起動。useBackgroundTaskView.ts の DreamDialogEntry 参照）。
     expect(
       getPillLabel([
         dreamEntry({ dreamId: 'd-1' }),
@@ -252,6 +282,7 @@ describe('getPillLabel', () => {
   it('counts only running dreams when terminal dreams mix in', () => {
     // Mirrors the existing monitor + agent terminal-mix tests so dream
     // gets the same coverage profile.
+    // 既存の monitor・agent の「終了済み混在」テストと同じ形にし、dream も同等の網羅性を持たせる。
     expect(
       getPillLabel([
         dreamEntry({ dreamId: 'd-a', status: 'running' }),
@@ -262,6 +293,8 @@ describe('getPillLabel', () => {
   });
 });
 
+// 【補足】承認待ち（parked approval）の有無の判定。pill の「承認が必要」表示を駆動する。
+// 承認を持てるのは agent と workflow だけで、shell / dream は対象外。
 describe('hasPendingApproval', () => {
   it('is false when no agent has a parked approval', () => {
     expect(hasPendingApproval([])).toBe(false);
@@ -297,7 +330,10 @@ describe('hasPendingApproval', () => {
   });
 });
 
+// 【補足】承認待ちの一覧（AppContainer.tsx が通知に使う）の生成規則のテスト。
 describe('getPendingBackgroundApprovals', () => {
+  // 【補足】エージェント・ワークフロー由来の承認を混ぜて、発行時刻 at の古い順に並ぶことを確認。
+  // スプレッド構文 `{ ...approval('c1'), at: 30 }` は、元オブジェクトをコピーして一部だけ上書きする。
   it('lists agent and workflow approvals oldest first', () => {
     const late = { ...approval('c1'), at: 30 };
     const early = { ...workflowApproval('wfap-1'), name: 'Edit', at: 10 };
@@ -317,6 +353,9 @@ describe('getPendingBackgroundApprovals', () => {
     ]);
   });
 
+  // 【補足】ネストした子エージェント同士で callId が同じでも、キーが衝突しないこと（3 件とも別キー）、
+  // かつ承認が追加されても既存 2 件のキーが変わらないこと（安定性）を確認する。
+  // キーが変わると、通知側で同じ承認を「新しいもの」と誤認して重複通知してしまうため。
   it('keeps distinct, stable keys when nested agents share a call ID', () => {
     const own = approval('call_qwen_1');
     const firstChild = { ...own, subagentId: 'child-a' };
@@ -339,6 +378,8 @@ describe('getPendingBackgroundApprovals', () => {
   });
 });
 
+// 【補足】規模が大きい（エージェント数やトークン見込みが上限超え）と判定された sizeWarning 付き
+// ワークフローの検出テスト。sizeWarning はその判定結果（axis = どの軸で超えたか、各上限値など）。
 describe('hasLargeWorkflow', () => {
   const sizeWarning = {
     axis: 'agents' as const,
@@ -360,6 +401,7 @@ describe('hasLargeWorkflow', () => {
 
   // The marker asks the user to consider stopping a run; a settled run has
   // nothing left to stop.
+  // このマーカーはユーザーに実行の停止を検討するよう促すもの。終了済みの実行には止めるものが残っていない。
   it('is false once the flagged run settled, and without a flag', () => {
     expect(
       hasLargeWorkflow([workflowEntry({ status: 'completed', sizeWarning })]),

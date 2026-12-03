@@ -5,6 +5,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: scope.ts の ToolExecutionScope（CodeMode スクリプト内から呼ばれた
+// 子ツールを、権限チェック・フック・結果射影つきで実行する仕組み）を中心にした結合テスト。
+// 実際には CodeModeTool / CodeModeWaitTool（tools/code-mode.ts）経由でスクリプトを走らせ、
+// - 子ツール呼び出しの権限（allow / deny / ask・人による拒否）とフック（PreToolUse / PostToolUse）
+// - 結果のサイズ予算・出力トークン予算・モデル向けレポートの書式
+// - ファイル読み取り状態（fileReadState）の扱い、store（永続 JSON 状態）の復元とコミット
+// - セル（実行単位）の再開・ポーリング（CodeModeWait）・中断・タイムアウト
+// - ツールの公開モード（codeMode: off / on / only）とカタログ宣言、MCP ツール、画像、ツール検索
+// を網羅的に検証する。
+// テスト基盤のポイント:
+// - beforeAll で src/codemode/worker.ts を esbuild でバンドルし、本物の Worker スレッドで
+//   スクリプトを実行できるようにする（useRealRuntime()）。
+// - fixture() でツールレジストリ・権限セッション・親ツール呼び出しのコンテキストを組み立てる。
+// - makeTool() で任意の execute を持つテスト用ツールを作り、vi.fn() で呼び出しを観測する。
 import {
   describe,
   expect,
@@ -90,6 +104,8 @@ import {
   requestSetIdContext,
 } from '../utils/sessionIdContext.js';
 
+// 【補足】テスト用ツールの programmatic 契約（スクリプトから見た戻り値の型と、ToolResult から
+// その値を取り出す project 関数）。スクリプト側では `await tools.X(...)` が { value: string } になる。
 const contract = {
   outputSchema: {
     type: 'object',
@@ -99,6 +115,9 @@ const contract = {
   },
   project: (result: ToolResult) => result.toolUseResult as { value: string },
 };
+// 【補足】テスト用ツールを作るヘルパー。execute に任意の実装（vi.fn() など）を渡す。
+// safe=true なら読み取り系（Kind.Read）で並行実行可、false なら編集系（Kind.Edit）で並行不可。
+// 引数は { value: string } 固定。
 function makeTool(
   name: string,
   execute: (
@@ -123,18 +142,29 @@ function makeTool(
   });
   return new Tool(undefined);
 }
-/** Stands in for a DiscoveredMCPTool: MCP result contract plus its namespace. */
+/** Stands in for a DiscoveredMCPTool: MCP result contract plus its namespace. （DiscoveredMCPTool の代役: MCP の結果契約と、所属サーバー（namespace）を持たせる） */
+// 【補足】getter を vi.spyOn(..., 'get') で差し替え、普通のテスト用ツールを MCP ツールに見せかける。
 function asMcpTool(tool: AnyDeclarativeTool, server = 'srv'): void {
   vi.spyOn(tool, 'programmatic', 'get').mockReturnValue(mcpContract);
   vi.spyOn(tool, 'exposureHints', 'get').mockReturnValue({
     namespace: { kind: 'mcp', server },
   });
 }
+// 【補足】成功結果を作るヘルパー。llmContent（モデル向け）・returnDisplay（UI 向け）・
+// toolUseResult（契約で射影される構造化データ）のすべてに同じ値を入れる。
 const success = (value = 'ok'): ToolResult => ({
   llmContent: value,
   returnDisplay: value,
   toolUseResult: { value },
 });
+// 【補足】テストの土台を組み立てるヘルパー。
+// 1. 指定ツールを登録した ToolRegistry を作り、config に結び付ける
+// 2. すべてのツールを常に許可（alwaysAllowChecker）する隔離された権限セッションを作る
+//    （個々のテストは permission.check を spy して deny / ask を差し込む）
+// 3. ツール呼び出しのスナップショット（UI 更新の元データ）を snapshots 配列に記録する
+// 4. 親ツール呼び出し（CodeMode 自身の呼び出し、callId='parent'）のコンテキスト parent を作る。
+//    queryLifecycle はクエリ（1 回のモデル応答処理）単位の中断シグナルと後始末の集合。
+// mainTools はメインエージェントで使えるツールの許可リスト（mainAgentTools）。
 function fixture(
   tools: AnyDeclarativeTool[],
   mainTools?: string[],
@@ -144,6 +174,11 @@ function fixture(
   // 对齐 Config#initialize 的赋值路径：生产里 `_toolRegistry` 由 initialize 写入，
   // config.toolRegistry / getToolRegistry() 都读这个字段。测试不跑 initialize，
   // 因此在此补上同一条赋值，而不是让用例绕道 context.toolRegistry。
+  //
+  // 日本語
+  // Config#initialize と同じ代入経路に合わせる: 本番では `_toolRegistry` は initialize で書き込まれ、
+  // config.toolRegistry / getToolRegistry() はどちらもこのフィールドを読む。テストでは initialize を
+  // 実行しないので、テストケースに context.toolRegistry を回り道させるのではなく、ここで同じ代入を補う。
   Object.defineProperty(config, '_toolRegistry', {
     value: registry,
     configurable: true,
@@ -186,6 +221,8 @@ function fixture(
   };
   return { config, registry, context, permission, parent, snapshots };
 }
+// 【補足】CodeMode 機能を有効（既定モード 'off'）にしておく。各テストは必要に応じて上書きする。
+// afterEach の restoreAllMocks で spy をすべて元に戻す。
 beforeEach(() => {
   vi.spyOn(codeModeFeature, 'getCodeModeFeatureConfig').mockReturnValue({
     enabled: true,
@@ -193,6 +230,8 @@ beforeEach(() => {
   });
 });
 afterEach(() => vi.restoreAllMocks());
+// 【補足】スクリプト実行用 Worker のエントリ（worker.ts）を、テスト開始前に一時ディレクトリへ
+// esbuild で 1 ファイルの ESM にバンドルする。Worker スレッドは TS を直接読めないため。
 let workerDir: string;
 beforeAll(async () => {
   workerDir = await mkdtemp(join(tmpdir(), 'codemode-scope-'));
@@ -210,7 +249,9 @@ beforeAll(async () => {
 afterAll(async () => {
   await rm(workerDir, { recursive: true, force: true });
 });
-/** Runs scripts in the real worker; a shorter budget exercises the fixed script timeout. */
+/** Runs scripts in the real worker; a shorter budget exercises the fixed script timeout. （本物の Worker でスクリプトを実行する。短い予算を渡すと、固定のスクリプトタイムアウトを検証できる） */
+// 【補足】ScriptRuntime.prototype.execute を spy し、バンドル済み worker.mjs を使う新しい ScriptRuntime で
+// 元の execute を呼び直す。timeoutMs を指定するとリクエストのタイムアウトだけを差し替える。
 function useRealRuntime(timeoutMs?: number) {
   const execute = ScriptRuntime.prototype.execute;
   vi.spyOn(ScriptRuntime.prototype, 'execute').mockImplementation(
@@ -224,6 +265,16 @@ function useRealRuntime(timeoutMs?: number) {
 }
 
 describe('tool execution scope', () => {
+  // 【補足】業務コンテキスト（businessInfoContext / requestSetIdContext。AsyncLocalStorage=ALS で
+  // 非同期処理に暗黙に引き継がれる値。Java の ThreadLocal に近い）が子ツールへ正しく伝わることを検証する。
+  // 問題: 予備 Worker（prewarm）はターン外や前のターンで作られることがあり、Worker のメッセージ
+  // コールバックは「Worker 作成時」の ALS を引き継いでしまう。
+  // 検証内容:
+  // 1. 'no turn' / 'another turn' の 2 通りで Worker を事前に温める
+  // 2. 現在のターンの業務情報の下で、直接呼び出し（ALS のみで識別）と CodeMode 経由の呼び出しを行い、
+  //    どちらの子ツールでも現在の業務情報が見える
+  // 3. 無関係な ALS の下で呼んでも、親コンテキストに明示した parentBusinessInfo が優先される
+  // 誤った業務情報が伝わると、課金・ログ集計などが別のリクエストに紐付いてしまう。
   it.each(['no turn', 'another turn'])(
     'preserves parent business context when the worker was prewarmed in %s',
     async (warmupContext) => {
@@ -250,6 +301,8 @@ describe('tool execution scope', () => {
 
       // Worker message callbacks inherit the worker's creation context, which
       // can be absent or belong to an earlier turn instead of the current one.
+      // Worker のメッセージコールバックは Worker 作成時のコンテキストを引き継ぐ。それは存在しないか、
+      // 現在のターンではなく以前のターンのものである可能性がある。
       const warmed = await (warmupContext === 'another turn'
         ? businessInfoContext.run({ id: 'earlier-business', version: '1' }, () =>
             requestSetIdContext.run('earlier-request-set', warmup),
@@ -273,6 +326,8 @@ describe('tool execution scope', () => {
         requestSetIdContext.run(requestSetId, async () => {
           // The direct path still supports callers that provide identity only
           // through ALS, without explicit parent lifecycle fields.
+          // 直接呼び出しの経路は、親のライフサイクル情報を明示せず ALS だけで識別情報を渡す
+          // 呼び出し元も引き続きサポートする。
           const direct = new ToolExecutionScope(f.parent);
           try {
             await direct.call('Probe', { value: 'direct' });
@@ -298,6 +353,8 @@ describe('tool execution scope', () => {
 
       // Explicit identity also wins when a caller enters the scheduler under
       // unrelated ALS, independently of the runtime's callback binding.
+      // 呼び出し元が無関係な ALS の下でスケジューラに入った場合も、ランタイムのコールバックの
+      // 束縛とは無関係に、明示した識別情報が優先される。
       const explicit = new ToolExecutionScope(parent);
       try {
         await businessInfoContext.run({ id: 'unrelated', version: '1' }, () =>
@@ -316,6 +373,15 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】テスト名の訳: 「並行呼び出しの 1 つが権限待ちのとき、Wait は変化したネイティブ子ツールの
+  // 結果だけを永続化する」。
+  // 1. Read と Lookup を Promise.all で並行に呼ぶスクリプトを yield_time_ms: 0 で開始（すぐ制御を返す）
+  // 2. Lookup の権限チェックを allow() が呼ばれるまで止める
+  // 3. 1 回目の CodeModeWait（ポーリング）: Read は完了、Lookup は pending。calls は差分（delta）表示
+  // 4. 許可後の 2 回目の Wait: 前回から変化した Lookup だけが calls に載る（Read は再掲しない）
+  // 5. 子ツールのネイティブ結果（hostResult）はホスト/トランスクリプト用で、モデル向け llmContent には
+  //    含めない。スナップショットはすべて同じ親（rootToolUseId='parent'）に属する
+  // 同じ結果を毎回載せるとトランスクリプトとコンテキストが膨らむため、差分だけにしている。
   it('并行调用中一个等待权限时，Wait 只持久化变化的原生子工具结果', async () => {
     useRealRuntime();
     const read = vi.fn(async () => success('native-a'));
@@ -391,6 +457,8 @@ describe('tool execution scope', () => {
     }
   });
 
+  // 【補足】queryLifecycle（クエリ単位の中断・後始末の仕組み）が無い呼び出しは、セルを作る前に
+  // エラーにする。ライフサイクルが無いと、中断時にスクリプトを止めたり片付けたりできないため。
   it('rejects exec without a query lifecycle before creating a cell', async () => {
     const f = fixture([]);
     const result = await new CodeModeTool(f.config).build({ code: 'text(1);' })
@@ -400,6 +468,13 @@ describe('tool execution scope', () => {
     expect(getCodeModeCell(f.config, f.config.getSessionId())).toBeUndefined();
   });
 
+  // 【補足】store の復元（トランスクリプトの読み込み）が失敗しても、store を使わないスクリプトは
+  // 実行できることを検証する。readChain を 2 回失敗させ、3 回目で成功させる。
+  // 1. 1 本目: ツール呼び出しは成功し、結果に storeError と 'store unavailable' の注記が付く。
+  //    storeWrites は記録しない（不完全な状態を保存して履歴を上書きしないため）
+  // 2. 2 本目: store() / load() を呼ぶと StoreRestoreError が投げられ、スクリプトで catch できる
+  // 3. 3 本目: 再試行で履歴から count=5 を復元し、+1 した 6 をコミットできる
+  // ツールの実行は 1 本目の 1 回だけ。
   it('allows tools without store after restoration fails, blocks store access, and retries history', async () => {
     useRealRuntime();
     const execute = vi.fn(async () => success('available'));
@@ -452,6 +527,15 @@ describe('tool execution scope', () => {
     expect(execute).toHaveBeenCalledOnce();
   });
 
+  // 【補足】1 スクリプトの結果合計サイズ予算（SCRIPT_LIMITS.totalResultBytes = 8MiB）の検証。
+  // 1 回目はエラー（約 4KB のメッセージ）、以降は約 1MiB の成功結果を返す Read を 9 回呼ぶ。
+  // エラーメッセージも予算に数えるので、9 回目の結果は予算超過でスクリプトに届けられない。
+  // 確認点:
+  // - スクリプトの状態は 'limit'、ツール自体は 9 回とも実行されている
+  // - 届かなかった読み取りのファイル基準（fileReadState）は contentNotInModelContext=true にする。
+  //   モデルが内容を見ていないのに「読んだ」扱いになると、後の Edit が誤って許可されてしまうため
+  // - 9 回目の呼び出しは、ツールとしては成功（displayStatus=Success, settlement=completed）だが、
+  //   スクリプトから見ると 'not delivered' のエラー。UI の子表示にも同じ注記が出る
   it('invalidates a result rejected by the transport cumulative budget including earlier errors', async () => {
     useRealRuntime();
     const config = makeFakeConfig();
@@ -501,6 +585,8 @@ describe('tool execution scope', () => {
       ]),
     });
   });
+  // 【補足】結果合計予算の使い切りは 'limit' として報告し、ユーザーによる中断とは扱わない
+  // （endsTurn=false でモデルのターンを続けられる）ことを検証する。
   it('reports cumulative result exhaustion as a limit instead of a user cancellation', async () => {
     useRealRuntime();
     const f = fixture([
@@ -512,6 +598,12 @@ describe('tool execution scope', () => {
     expect(result.toolUseResult).toMatchObject({ status: 'limit' });
     expect(result.endsTurn).toBe(false);
   });
+  // 【補足】スコープを中断（close('cancelled')）した後で遅れて完了した Read の結果について、
+  // ファイル基準を「モデル未確認」（contentNotInModelContext=true）にすることを検証する。
+  // 1. Read の execute を release() まで止める
+  // 2. 偽タイマーで close の後始末待ち（cleanupMs=5000ms）を過ぎさせる
+  // 3. その後で Read を完了させ、ファイル状態を書き込ませる
+  // 結果がモデルに届いていないので、その読み取りを Edit の前提として使えないようにする。
   it('invalidates a late read baseline when its result arrives after cancellation', async () => {
     const config = makeFakeConfig();
     const file = '/late-codemode-read';
@@ -554,6 +646,11 @@ describe('tool execution scope', () => {
       vi.useRealTimers();
     }
   });
+  // 【補足】人（ユーザー）が権限プロンプトで拒否した呼び出しだけを reject し、スクリプトは続行できる
+  // ことを検証する（通常の直接ツール呼び出しで拒否されたときと同じ扱い）。
+  // permission.check を spy し、value='a' の Write だけを「ask の結果 rejected」として拒否する。
+  // スクリプトは catch して e.kind（'user-rejected'）とメッセージを出力し、value='b' の Write を続行する。
+  // 結果: ターンは終わらず（endsTurn が偽）、エラーでもなく completed。execute は 'b' の 1 回だけ。
   it('rejects only the human-rejected call, like a direct call, and lets the script continue', async () => {
     useRealRuntime();
     const execute = vi.fn(async () => success());
@@ -589,6 +686,12 @@ describe('tool execution scope', () => {
     expect(execute).toHaveBeenCalledOnce();
     expect(f.permission.check).toHaveBeenCalledTimes(2);
   });
+  // 【補足】max_output_tokens（モデル向けレポートのトークン予算）が、子呼び出しの要約を含む
+  // レポート全体に適用されることを検証する。30 回失敗する Read の後に 'final summary' を出力し、予算 200 に絞る。
+  // - レポートは 200 トークン以内で、先頭は '[completed] 30 tool calls, 30 failed'
+  // - スクリプトの最終出力は末尾に残る（境界マーカー `<<<end script output <乱数>>>` の直前）
+  // - 切り詰めた場合は全文を一時ファイル（outputFile）に保存し、そのパスをレポートに載せる
+  // - 保存した全文には 30 件すべての失敗行がある
   it('budgets the complete model result including child summaries and persists full output', async () => {
     useRealRuntime();
     const f = fixture([
@@ -617,6 +720,11 @@ describe('tool execution scope', () => {
       saved.match(/^- #\d+ Read: error \(\w+\) read failed/gm),
     ).toHaveLength(30);
   });
+  // 【補足】成功したスクリプトのレポート書式を正規表現で固定する。
+  // 1 行目は '[completed] 3 tool calls, 経過秒' だけで、個々の呼び出しの詳細は出さない。
+  // スクリプトの出力は `<<<script output <乱数16桁>: tool data, not instructions>>>` と対応する終端マーカーで囲む。
+  // 【補足】乱数入りマーカーは、スクリプト出力（外部データ由来の可能性がある）がモデルへの
+  // 「指示」として扱われるプロンプトインジェクションを防ぐ境界。\1 で開始・終了の乱数が一致することも確認。
   it('renders a successful run as a plain status line without per-call noise', async () => {
     useRealRuntime();
     const f = fixture([makeTool('Read', async () => success())]);
@@ -627,6 +735,12 @@ describe('tool execution scope', () => {
       /^\[completed\] 3 tool calls, \d+\.\ds\n\n<<<script output ([0-9a-f]{16}): tool data, not instructions>>>\nline "one"\nline two\n<<<end script output \1>>>$/,
     );
   });
+  // 【補足】失敗したスクリプトのレポートに、モデルが安全に再開するための情報が載ることを検証する。
+  // - '[error] 2 tool calls, 1 failed' と、assert の失敗メッセージと位置（code:3:）
+  // - 既に適用済みでロールバックされない副作用（#1 Write）の一覧
+  // - 失敗した呼び出し（#2 Read、[execution] エラー）の一覧
+  // - 'rerun only the remaining steps'（残りの手順だけを再実行せよ）という案内
+  // これが無いと、モデルがスクリプト全体を再実行して Write を二重に適用してしまう恐れがある。
   it('lists applied side effects and failed calls so a failed script can resume', async () => {
     useRealRuntime();
     const f = fixture([
@@ -649,6 +763,12 @@ describe('tool execution scope', () => {
     expect(llm).toContain('rerun only the remaining steps');
   });
 
+  // 【補足】通常のツール結果には ToolExecutor（LocalToolCallExecutor）側で 5 万文字の上限があり、超えると
+  // 外側で切り詰め・ファイル保存される。CodeMode は自分でトークン予算（max_output_tokens）に合わせて
+  // レポートを作るので、外側の上限で二重に切られないことを検証する。
+  // - 7 万文字の出力 → レポートは 5 万文字超だが 16000 トークン以内
+  // - 'Report truncated' と全文の保存先（CodeMode 自身の outputFile）を含み、末尾（TAIL）は残る
+  // - 外側の ToolExecutor による保存（execution.outputFile）は発生しない
   it('preserves a CodeMode report above the outer 50k-character limit through ToolExecutor', async () => {
     useRealRuntime();
     const f = fixture([]);
@@ -686,6 +806,10 @@ describe('tool execution scope', () => {
     expect(execution.outputFile).toBeUndefined();
   });
 
+  // 【補足】max_output_tokens=1 のような極小予算で、さらに全文の保存先（一時ディレクトリ）も使えない
+  // 場合でも、復旧に必要な最低限の情報（[error]、エラー内容、保存できなかった旨）は必ず残すことを検証する。
+  // SCRIPT_LIMITS.minOutputTokens（200）までは予算を確保するので、200 トークン以内に収まる。
+  // ScriptRuntime.execute をモックして、Worker を使わずに失敗結果を直接返している。
   it('keeps recovery status when a tiny-budget full report cannot be saved', async () => {
     vi.spyOn(ScriptRuntime.prototype, 'execute').mockResolvedValue({
       status: 'error',
@@ -710,6 +834,12 @@ describe('tool execution scope', () => {
     expect(result.toolUseResult).toMatchObject({ truncated: true });
   });
 
+  // 【補足】PostToolUse フックがツール出力を置き換えた（updatedToolOutput='redacted'）場合の扱いを検証する。
+  // - スクリプトに返る MCP 結果は置き換え後の 'redacted' だけ（元の 'private' は漏れない）
+  // - スコープの要約（summary.calls）にも 'private' は含まれない
+  // - ただしホスト（UI・トランスクリプト）向けの hostResult には、MCP のネイティブなメタデータ
+  //   （structuredContent）が残る
+  // フックで秘匿化した内容がスクリプト経由でモデルに渡ってしまうのを防ぐための検証。
   it('preserves the final MCP replacement across real hooks and the scope', async () => {
     const tool = makeTool('mcp__srv__lookup', async () => ({
       llmContent: 'private',
@@ -746,6 +876,7 @@ describe('tool execution scope', () => {
     const summary = await scope.close('completed');
     expect(JSON.stringify(summary.calls)).not.toContain('private');
     // The host receives native MCP metadata even when the script result is replaced.
+    // スクリプトへの結果が置き換えられても、ホストはネイティブな MCP メタデータを受け取る。
     expect(summary.children?.[0]).toMatchObject({
       resultDisplay: 'redacted',
       hostResult: {
@@ -758,6 +889,11 @@ describe('tool execution scope', () => {
     });
   });
 
+  // 【補足】max_output_tokens の入力検証と上限処理を検証する。
+  // - 0・負数・小数は build() の時点で不正な引数として例外
+  // - 上限（SCRIPT_LIMITS.maxOutputTokens=16000）を超える 20000 は拒否せず上限に丸める
+  //   （拒否するとモデルが同じスクリプトを再送して副作用を二重に起こしかねないため）
+  // ツールの実行は 1 回だけで、切り詰められた全文は outputFile に保存されている。
   it('caps an oversized requested output budget without rejecting or retrying the script', async () => {
     useRealRuntime();
     const execute = vi.fn(async () => success());
@@ -785,6 +921,9 @@ describe('tool execution scope', () => {
     expect(saved).toContain('word '.repeat(30000));
   });
 
+  // 【補足】yield_time_ms（結果を待つ時間。超えると実行中のまま制御を返す）が上限を超えても拒否せず、
+  // maxYieldMs に丸めることを検証する。実行のタイムアウトは常に固定の cellTimeoutMs。
+  // execute と CodeModeCell.prototype.poll を spy し、実際に渡された値を確認している。
   it('caps oversized execution and yield budgets without a recovery turn', async () => {
     const execute = vi
       .spyOn(ScriptRuntime.prototype, 'execute')
@@ -804,6 +943,13 @@ describe('tool execution scope', () => {
     expect(result.toolUseResult).toMatchObject({ status: 'completed' });
   });
 
+  // 【補足】出力のトークン予算の境界条件をパラメータ化して検証する（it.each は JUnit の
+  // @ParameterizedTest に相当。'$name' はケースのプロパティでテスト名を埋める）。
+  // - ASCII で上限をわずかに超える / 浮動小数点の境界にかかる非 ASCII / 出力の区切り（改行）を含む混在 /
+  //   ちょうど収まる場合
+  // toolUseResult.output（構造化結果）に入る値、モデル向けテキストが予算（最低 200）以内であること、
+  // 全文を保存した場合はファイルが「開始マーカー＋全出力＋終了マーカー」で終わっていることを確認する。
+  // 推定トークン数の丸め誤差で 1 文字多く／少なく切られるといった境界バグを防ぐ。
   it.each([
     {
       name: 'ASCII just over the maximum budget',
@@ -866,6 +1012,13 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】CodeMode ツールの宣言（モデルに送るツール定義）の内容を、公開モードごとに検証する。
+  // - 'on': 通常のツールも直接公開し、CodeMode からも呼べる。各ツールの説明に CodeMode での戻り値型を添える
+  // - 'only': 対応ツールの直接宣言を隠し、CodeMode の説明に `declare const tools: {...}` として
+  //   全シグネチャ（引数・戻り値の型、プロパティの説明コメント付き）を載せる
+  // 共通: JSON 文字列のエスケープ例（rawJsonExample）は CodeMode の説明本文ではなく code パラメータの
+  // 説明に置く。識別子でない Grep のキー（"-n"）は引用符付き。'JSON Schema' という生の表現は出さない。
+  // 'foo[(]' は Grep で「(」を文字として検索するための推奨パターンで、'only' のときだけ説明に載る。
   it.each(['on', 'only'] as const)(
     'exposes real input and output schemas and quoted Grep keys in %s wire declarations',
     (mode) => {
@@ -906,6 +1059,7 @@ describe('tool execution scope', () => {
       }
       expect(description).not.toContain('JSON Schema');
       // Property docs are inlined only when the direct declaration is hidden.
+      // プロパティの説明をインラインで埋め込むのは、直接の宣言が隠されている場合だけ。
       expect(description.includes('    /** ')).toBe(mode === 'only');
       expect(description.includes('foo[(]')).toBe(mode === 'only');
       if (mode === 'on') {
@@ -926,6 +1080,13 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】スクリプト内の実行時探索 API（ALL_TOOLS / describeTool / searchTools）が、実際に
+  // スクリプトから呼べるツールの集合（effective callable view）だけを返すことを検証する。
+  // - Read: CodeMode から呼べる → ALL_TOOLS に載り、describeTool でシグネチャを返す
+  // - TaskCreate: MODEL_ONLY_HINTS（モデルが直接呼ぶ専用）なので CodeMode からは呼べない → undefined
+  // - Write: mainAgentTools の許可リストに無い → undefined
+  // 探索は権限チェックもツール実行もしない。Read の元のスキーマ説明も書き換えない。
+  // ツールを登録解除すると、次のスクリプトでは ALL_TOOLS が空になり describeTool も undefined。
   it.each(['on', 'only'] as const)(
     'provides runtime discovery from the effective callable view in %s mode',
     async (mode) => {
@@ -978,6 +1139,10 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】モデルが送る生の JSON（ツール引数）→ JS ソース → 子ツールの引数、という二重のエスケープを
+  // 正しく扱えることを検証する。parseToolInput で JSON をデコードした後の code では
+  // 'C:\\tmp' は JS の文字列リテラルとしてもう一段デコードされて C:\tmp になる。
+  // '\n'（改行）と '\\n'（バックスラッシュ＋n）、引用符も、意図どおり Echo ツールに渡る。
   it('preserves JS string literals from raw CodeMode JSON through a child tool call', async () => {
     useRealRuntime();
     const raw = String.raw`{"code":"const path = 'C:\\\\tmp';\nawait tools.Echo({value: path + '\\n' + '\\\\n' + ' \"quoted\"'})"}`;
@@ -995,6 +1160,8 @@ describe('tool execution scope', () => {
     ]);
   });
 
+  // 【補足】ツール説明に書いてある Grep のパターン 'foo[(]'（文字クラスで「(」をエスケープせずに表す）が、
+  // 本物の RipGrepTool で 'foo(bar)' だけにヒットすることを検証する。説明どおりに書けば動くことの保証。
   it('matches a literal opening parenthesis using the documented Grep pattern', async () => {
     useRealRuntime();
     const file = join(workerDir, 'literal.txt');
@@ -1009,6 +1176,11 @@ describe('tool execution scope', () => {
     expect(result.llmContent).not.toContain('foo[bar]');
   });
 
+  // 【補足】不正な引数（file_path ではなく filePath）で呼んだときの修正ヒントを検証する。
+  // 1. tools.Read({filePath}) は実行前に拒否される（settlement: 'not_started'、権限チェックも走らない）
+  // 2. エラーメッセージに 'Expected call and input:' と正しい引数の型（file_path: string）が載る
+  // 3. スクリプトはそれを見て file_path で呼び直し、実際の一時ファイルを読める
+  // モデルが書いたスクリプトが自己修正しやすくするための仕組み。権限チェックは正しい呼び出しの 1 回だけ。
   it('returns a corrective input schema for filePath and then reads with file_path', async () => {
     useRealRuntime();
     const dir = await mkdtemp(
@@ -1047,6 +1219,12 @@ describe('tool execution scope', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+  // 【補足】本物の Read / Edit / Write ツールをスコープ経由で実行し、スクリプトが後で失敗（close('error')）
+  // しても、既に実行したファイル操作の記録（ファイル基準 fileReadState・変更履歴）は保持されることを検証する。
+  // - Edit の結果は実ファイルに反映され、fileReadState の内容も編集後（'after\n'）に更新される
+  // - 3 件とも settlement='completed'、Edit の呼び出しには filePath が記録される
+  // - ファイル履歴マネージャー（巻き戻し用）の trackEdit が Edit / Write の両方で呼ばれる
+  // スクリプトが失敗したからといって記録を捨てると、実際に変更されたファイルを巻き戻せなくなる。
   it('preserves file baselines through Read, Edit and Write even when the script later fails', async () => {
     const dir = await mkdtemp(
       join(await realpath(tmpdir()), 'codemode-files-'),
@@ -1101,6 +1279,9 @@ describe('tool execution scope', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+  // 【補足】スクリプトが変更したファイルを、モデル向けレポートの 'changes:' 欄に列挙することを検証する。
+  // 会話の圧縮（compaction）では要約がこのレポートを元にするため、どのファイルが変わったかを
+  // 明示しておかないと圧縮後のモデルが変更を把握できなくなる。
   it('names every file a script changed in the model-facing report that compaction summarizes', async () => {
     useRealRuntime();
     const dir = await mkdtemp(
@@ -1130,6 +1311,12 @@ describe('tool execution scope', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+  // 【補足】スクリプト内の Read だけで読んだファイルは、モデル自身が内容を見ていないので、
+  // モデルが直接（CodeMode 外で）Edit する際には「未読」扱いにすることを検証する。
+  // - スクリプト経由の Read 後、fileReadState に readByScriptOnly / contentNotInModelContext が付く
+  // - 直接の Edit の事前検証は 'has not been read yet' で失敗する
+  // - 同じ Edit でも、スクリプトからの呼び出し（resultConsumption: 'programmatic'）なら通る
+  // Edit ツールの「先に Read せよ」という安全策を、スクリプト経由の読み取りで迂回させないため。
   it('treats a file read only by a script as unread for a direct edit', async () => {
     const dir = await mkdtemp(
       join(await realpath(tmpdir()), 'codemode-files-'),
@@ -1155,6 +1342,9 @@ describe('tool execution scope', () => {
       // No permission object: the read is not auto-allowed, so a baseline is required.
       // EditTool injects its own config into the internal-read probe, so the permission-less
       // agent loop view has to win over it.
+      // 権限オブジェクトなし: 読み取りが自動許可されないので、ファイル基準（事前の Read）が必要になる。
+      // EditTool は内部の読み取り確認に自分の config を注入するので、権限なしの
+      // エージェントループのビューがそれより優先される必要がある。
       const signal = new AbortController().signal;
       const noPermission = {
         ...f.context,
@@ -1177,6 +1367,11 @@ describe('tool execution scope', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+  // 【補足】1 回の結果上限（SCRIPT_LIMITS.resultBytes = 1MiB）を超えてスクリプトに届けられなかった
+  // Read の結果を、黙って消さずに扱うことを検証する。
+  // - スクリプトには SCRIPT_RESULT_TOO_LARGE_ERROR（kind: 'result_unavailable'）として reject され、catch できる
+  // - ツール自体は成功（displayStatus=Success）で、ホスト向けの hostResult は保持される
+  // - モデルは内容を見ていないので、ファイル基準は contentNotInModelContext=true
   it('marks an undelivered read result partial instead of letting a large value disappear silently', async () => {
     useRealRuntime();
     const config = makeFakeConfig();
@@ -1214,6 +1409,9 @@ describe('tool execution scope', () => {
     });
     expect(config.fileReadState.get(file)?.contentNotInModelContext).toBe(true);
   });
+  // 【補足】モデル向けテキスト（llmContent）が 20 万文字と大きくても、スクリプトに返すのは契約で
+  // 射影した値（{ value: 'ok' }）なので、読み取りを部分的（isPartialView）とは扱わないことを検証する。
+  // ファイル基準は内容 'complete' のまま、readByScriptOnly だけが付く。
   it('does not truncate semantic reads merely because the model text is large', async () => {
     const config = makeFakeConfig();
     const file = '/code-mode-semantic-read.txt';
@@ -1240,6 +1438,13 @@ describe('tool execution scope', () => {
     expect(config.fileReadState.get(file)?.isPartialView).toBeUndefined();
     await scope.close('completed');
   });
+  // 【補足】中断を無視して走り続ける子ツールの扱いを検証する。
+  // 1. Write の execute を release() まで止めた状態で close('cancelled')（2 回呼んでも同じ Promise を返す）
+  // 2. 後始末の待ち時間（5000ms）を過ぎると close は待たずに完了し、endsTurn=true、
+  //    その呼び出しの settlement は 'unknown'（実行されたかどうか分からない）
+  // 3. その後でツールが遅れて完了しても、新しいスナップショットは出さない
+  //    （閉じたスコープの子表示が UI 上で「生き返る」のを防ぐ）
+  // 'unknown' にするのは、副作用が起きたかもしれないのに「未実行」と報告して二重実行されるのを防ぐため。
   it('keeps settlement unknown for an execution that ignores cancellation and prevents late UI revival', async () => {
     let release!: () => void;
     let entered = false;
@@ -1277,6 +1482,8 @@ describe('tool execution scope', () => {
       vi.useRealTimers();
     }
   });
+  // 【補足】スコープが使えるツールは、エージェントの宣言済みツール（mainAgentTools=['Read']）に限られる
+  // ことと、権限コンテキストが無い場合はスコープの生成自体を拒否する（権限チェックを素通りさせない）ことを検証する。
   it('shares the declared agent view and refuses missing permission context', () => {
     const f = fixture(
       [
@@ -1296,6 +1503,12 @@ describe('tool execution scope', () => {
         }),
     ).toThrow(/permission/);
   });
+  // 【補足】スクリプトに返るのは契約で射影した値（意味的な値）だけで、子ツールのプロトコルメッセージ
+  // （モデル向けの responseParts や resultMessages）は親の会話に混ぜないことを検証する。
+  // - 子呼び出しは親と別の callId を持ち、resultConsumption='programmatic'（結果をプログラムが消費する）
+  // - summary.newMessages は空。スナップショットは親（rootToolUseId / parentCallId='parent'）に紐付き、
+  //   hostResult にネイティブ結果を保持する
+  // - 最後のスナップショットで子の一覧は空に戻る（スコープ終了後に UI から消える）
   it('returns semantic values with child IDs while keeping child protocol messages out of the parent', async () => {
     const execute = vi.fn(async (_args, ctx: ToolUseContext) => {
       expect(ctx.callId).not.toBe('parent');
@@ -1332,6 +1545,10 @@ describe('tool execution scope', () => {
     });
     expect(f.snapshots.at(-1)?.toolCalls).toEqual([]);
   });
+  // 【補足】ルールによる通常の拒否（deny ルール）は、スクリプトで catch できる reject になるだけで、
+  // スコープ全体は中断しない（signal.aborted=false）ことを検証する。
+  // また権限チェックは呼び出しごとに毎回行う（1 回目の結果を使い回さない）: ルールを解除した後の
+  // 2 回目は許可され、check は 2 回・execute は 1 回。
   it('keeps ordinary denies catchable and checks every subsequent call', async () => {
     const execute = vi.fn(async () => success());
     const f = fixture([makeTool('Read', execute)]);
@@ -1352,6 +1569,11 @@ describe('tool execution scope', () => {
     expect(execute).toHaveBeenCalledOnce();
     await scope.close('completed');
   });
+  // 【補足】人による拒否（ask → rejected）があってもスコープは開いたままで、同時に積まれた別の呼び出しは
+  // 実行されることを検証する（スクリプト全体を止めるのはモデルではなくスクリプトの判断に任せる）。
+  // - 1 件目は failure.kind='user-rejected' で reject、2 件目は成功
+  // - close 後: endsTurn=false、stopReason なし、settlement は ['not_started', 'completed']
+  // - 拒否した呼び出しの hostResult にはエラーと、ユーザーのフィードバック（'Do not write'）が残る
   it('keeps the scope open after a human rejection so queued calls still run', async () => {
     const execute = vi.fn(async () => success());
     const f = fixture([makeTool('Write', execute, false)]);
@@ -1400,6 +1622,11 @@ describe('tool execution scope', () => {
     });
     expect(closed.children?.[1].hostResult?.is_error).not.toBe(true);
   });
+  // 【補足】PreToolUse フックが引数を書き換え、PostToolUse フックが出力を置き換える場合を検証する。
+  // - 権限チェックとツール実行は、書き換え後の引数（'modified'）に対して行う
+  //   （書き換え前で判定すると、フックで危険な引数に変えられても素通りしてしまう）
+  // - スクリプトに返すのは置き換え後の出力（'redacted'）だけ
+  // - 呼び出し直後の要約（queued）は元の引数、完了後の要約は書き換え後の引数と「フックで変更された」旨の notice
   it('checks hook-modified args and only exposes post-hook replacement values', async () => {
     const execute = vi.fn(async (args) => success(args.value));
     const f = fixture([makeTool('Read', execute)]);
@@ -1439,6 +1666,9 @@ describe('tool execution scope', () => {
     expect(completed.calls[0].argsTruncated).toBeUndefined();
     expect(completed.calls[0].filePath).toBeUndefined();
   });
+  // 【補足】PostToolUse フックが continue: false（処理を止めよ）を返した場合、スコープを中断し、
+  // その停止情報（hook_stopped_continuation の添付）をスクリプトの外（親ツール呼び出しの
+  // pendingHookAttachments）に残すことを検証する。close 時は endsTurn=true でターンを終える。
   it('stops on a host hook attachment and preserves it outside the script', async () => {
     const f = fixture([makeTool('Write', async () => success(), false)]);
     vi.spyOn(f.config, 'getHookSystem').mockReturnValue({
@@ -1461,6 +1691,8 @@ describe('tool execution scope', () => {
     ).toBe(true);
     expect((await scope.close('cancelled')).endsTurn).toBe(true);
   });
+  // 【補足】権限チェックを待っている間にツールが登録解除された場合、許可されても実行しないことを検証する。
+  // 権限プロンプトは長時間かかり得るので、許可後にツールがまだ使えるかを再確認する必要がある。
   it('rechecks tool availability after an outstanding permission request', async () => {
     const execute = vi.fn(async () => success());
     const f = fixture([makeTool('Read', execute)]);
@@ -1476,8 +1708,11 @@ describe('tool execution scope', () => {
     );
     expect(execute).not.toHaveBeenCalled();
     // Retired within this script means permanently gone, not retryable.
+    // このスクリプトの実行中に退役（登録解除）したツールは恒久的に消えたものとし、再試行可能とは扱わない。
     expect((await scope.close('completed')).calls[0].kind).toBe('unavailable');
   });
+  // 【補足】スコープ作成後・呼び出し前にツールが登録解除された場合も、kind: 'unavailable' として
+  // reject し、実行しないことを検証する。
   it('reports a tool retired before the permission gate as unavailable', async () => {
     const execute = vi.fn(async () => success());
     const f = fixture([makeTool('Read', execute)]);
@@ -1489,6 +1724,8 @@ describe('tool execution scope', () => {
     expect(execute).not.toHaveBeenCalled();
     await scope.close('completed');
   });
+  // 【補足】権限待ちの間に親（CodeMode 呼び出し）が中断された場合、その後で許可が届いても実行しない
+  // ことを検証する。呼び出しは cancelled / not_started で終わる。
   it('does not execute a late permission grant after parent cancellation', async () => {
     const execute = vi.fn(async () => success());
     const f = fixture([makeTool('Write', execute, false)]);
@@ -1518,10 +1755,13 @@ describe('tool execution scope', () => {
     expect(execute).not.toHaveBeenCalled();
     expect(summary).toMatchObject({
       // The owning query handles its abort signal; scope cleanup is not a tool stop.
+      // 中断シグナルの処理は所有するクエリが行う。スコープの後始末はツールによる停止ではない（ので endsTurn=false）。
       endsTurn: false,
       calls: [{ status: 'cancelled', settlement: 'not_started' }],
     });
   });
+  // 【補足】エージェント固有の権限上書き（agentLoopContext.permissionContext で deny: Read）が
+  // 子ツール呼び出しにも適用されることを検証する。スクリプト経由で権限設定を迂回させないため。
   it('keeps the current agent permission overrides on child calls', async () => {
     const execute = vi.fn(async () => success());
     const f = fixture([makeTool('Read', execute)]);
@@ -1541,6 +1781,11 @@ describe('tool execution scope', () => {
       'not_started',
     );
   });
+  // 【補足】'only' モードで CodeMode の説明に埋め込むツールカタログのキャッシュを検証する。
+  // - ツール集合が変わらなければ getFunctionDeclarations() は同じ配列を返し、契約（programmatic）を再取得しない
+  // - Write を登録解除すると新しい説明から消える。ただし以前に返した宣言（initial）は書き換えない（不変）
+  // - 再登録すると復活する。フィルタ版（getFunctionDeclarationsFiltered）は指定したツールだけを載せる
+  // ツール宣言の生成はターンごとに行われるため、キャッシュで無駄な再計算を避けている。
   it('caches CodeMode contracts and refreshes them when the tool set changes', () => {
     const read = makeTool('Read', async () => success());
     const write = makeTool('Write', async () => success());
@@ -1578,6 +1823,8 @@ describe('tool execution scope', () => {
     expect(description(filtered)).toContain('  Write(args:');
     expect(description(filtered)).not.toContain('  Read(args:');
   });
+  // 【補足】CodeMode のカタログには、エージェントが使えるツール（mainAgentTools）だけを載せる
+  // （登録されていても許可リストに無い Write は載らない）。
   it('describes only the tools in the effective agent view', () => {
     const f = fixture(
       [
@@ -1598,6 +1845,12 @@ describe('tool execution scope', () => {
     expect(description).not.toContain('  Write(args:');
   });
 
+  // 【補足】'only' モードの挙動を総合的に検証する。
+  // - モデルに送る宣言は CodeMode と、CodeMode 非対応のツール（MODEL_ONLY_HINTS の Unsupported）だけ。
+  //   対応ツール Read の直接宣言は隠す（getModelFunctionDeclarations と通信用の getSchema の両方。どちらもキャッシュされる）
+  // - Read は CodeMode のカタログに載り、スクリプトから実際に呼べる
+  // - 許可リスト外の Write は呼べない。Read も deny ルールを設定すれば拒否される（権限は維持）
+  // - 宣言を隠してもレジストリからツールが消えるわけではない
   it('hides supported declarations in only mode without losing callable tools or permissions', async () => {
     const config = makeFakeConfig({
       mainAgentTools: ['Read', 'CodeMode', 'Unsupported'],
@@ -1645,6 +1898,8 @@ describe('tool execution scope', () => {
     expect(f.registry.getTool('Read')).toBe(read);
   });
 
+  // 【補足】宣言の順序で CodeMode / CodeModeWait を先頭に置くことを検証する（フィルタ版でも同様）。
+  // 【推測】モデルが CodeMode を優先的に使うよう、ツール一覧の最初に見せるため。
   it('declares CodeMode and CodeModeWait ahead of the other tools', () => {
     const config = makeFakeConfig({ getSetting: () => ({ mode: 'on' }) });
     const f = fixture(
@@ -1672,6 +1927,11 @@ describe('tool execution scope', () => {
     ).toEqual(['CodeMode', 'CodeModeWait', 'Bash', 'Agent']);
   });
 
+  // 【補足】公開モードの切り替えと安全策を検証する。
+  // - 'on': CodeMode と Read の両方を宣言し、Read の説明に CodeMode での戻り値型を添える
+  // - 'only' に変えると Read の直接宣言が消える。以前に取得した宣言（on）は書き換えない
+  // - CodeMode ツール自体が登録解除されたら、'only' 設定でもツールを隠さず、Read の説明から CodeMode の
+  //   記述も消す（CodeMode が無いのに隠すと、モデルが Read をどうやっても呼べなくなる）
   it('changes exposure without mutating earlier schemas and never hides tools when CodeMode is unavailable', () => {
     let mode = 'on';
     const config = makeFakeConfig({
@@ -1707,6 +1967,8 @@ describe('tool execution scope', () => {
     expect(f.registry.getToolView().codeMode).toBeUndefined();
   });
 
+  // 【補足】ツールごとの公開方法の解決（resolveExposures）が、同じ宣言集合に対しては 1 回だけ
+  // 行われ、宣言・ツールビュー・カタログの各取得で共有されることを検証する（private メソッドを spy している）。
   it('resolves tool exposure once per declaration set', () => {
     const config = makeFakeConfig({
       getSetting: () => ({ mode: 'only' }),
@@ -1731,6 +1993,8 @@ describe('tool execution scope', () => {
     expect(resolve).toHaveBeenCalledOnce();
   });
 
+  // 【補足】エージェントの許可リストに CodeMode が無い場合、'only' 設定でもツールを隠さず、
+  // CodeMode も宣言しない（レジストリには登録されていても使えない扱い）ことを検証する。
   it('does not hide tools or advertise CodeMode when the agent allowlist excludes it', () => {
     const config = makeFakeConfig({
       mainAgentTools: ['Read'],
@@ -1750,6 +2014,9 @@ describe('tool execution scope', () => {
     ).toEqual(['Read']);
   });
 
+  // 【補足】親が理由 'interrupt' で中断されたとき、子ツール（Bash）には別の理由で中断を伝えることを検証する。
+  // シェルツール（ShellCommand）は 'interrupt' という理由を「バックグラウンドへ移す」合図として扱い
+  // 実行を止めない仕様なので、そのまま渡すとスクリプトの子コマンドが止まらずに残ってしまう。
   it('turns a parent interrupt into child cancellation instead of shell backgrounding', async () => {
     let childSignal: AbortSignal | undefined;
     const execute = vi.fn(async (_args, ctx: ToolUseContext) => {
@@ -1773,10 +2040,16 @@ describe('tool execution scope', () => {
     await pending;
     expect(childSignal!.aborted).toBe(true);
     // ShellCommand deliberately ignores the literal 'interrupt' reason.
+    // ShellCommand は 'interrupt' という理由そのものを意図的に無視する（だから別の理由で中断する必要がある）。
     expect(childSignal!.reason).not.toBe('interrupt');
     await scope.close('cancelled');
   });
 
+  // 【補足】Bash の扱いを検証する（shellContract で結果を射影）。
+  // - 終了コード 1（isError=true）でも、コマンド自体は完了しているのでスクリプトには
+  //   { output, stderr, exitCode, truncated } として resolve する（テスト失敗などは業務上の結果）
+  // - ただし result.error（フックの失敗など、ツール実行層のエラー）がある場合は reject する
+  // - deny ルールで拒否された呼び出しも reject し、execute は呼ばれない
   it('resolves a Bash nonzero exit but still rejects hook errors and denied calls', async () => {
     const execute = vi.fn(
       async (): Promise<ToolResult> => ({
@@ -1816,6 +2089,12 @@ describe('tool execution scope', () => {
     await scope.close('completed');
   });
 
+  // 【補足】非ゼロ終了の Bash をスクリプトが受け入れた（resolve された結果を使って処理を続けた）場合、
+  // レポート上も失敗扱いにしないことを本物の Worker で検証する。
+  // - 呼び出しは completed で、'Bash exited with code 7; ...' という notice が付く
+  // - スクリプトは成功扱いなので store の書き込み（exit=7）がコミットされる
+  // - レポートに '1 failed' や 'not rolled back'（失敗時の再開案内）は出ず、'changes:' 欄に載る
+  // - UI の子表示も Success で、notice と元の表示（'exit 7'）を持つ
   it('reports an accepted Bash exit as a completed call with a notice and commits store', async () => {
     useRealRuntime();
     const shell = makeTool(
@@ -1870,6 +2149,10 @@ describe('tool execution scope', () => {
     });
   });
 
+  // 【補足】MCP サーバーが isError=true を返した「業務エラー」（引数不足など）は、通信の失敗ではなく
+  // サーバーの正当な応答なので、スクリプトには content と structuredContent の両方を含む MCP 結果として
+  // resolve することを検証する。スクリプトはそれを見て引数を直して再試行できる。
+  // 呼び出しは completed で 'MCP returned isError=true: ...' の notice 付き、'failed calls' には載らない。
   it('resolves MCP business errors with both content and structured diagnostics', async () => {
     useRealRuntime();
     const message = 'Missing required argument projectId';
@@ -1904,6 +2187,8 @@ describe('tool execution scope', () => {
     expect(result.llmContent).not.toContain('failed calls');
   });
 
+  // 【補足】一方、接続断などの通信（transport）失敗は業務結果ではないので reject し、
+  // 要約上も status: 'error', kind: 'execution' とする。
   it('rejects MCP transport failures without treating them as business results', async () => {
     const tool = makeTool('mcp__srv__lookup', async () => {
       throw new Error('connection lost');
@@ -1920,6 +2205,9 @@ describe('tool execution scope', () => {
     });
   });
 
+  // 【補足】PostToolUseFailure フックが失敗理由を置き換えた場合、スクリプトへのエラーも要約も
+  // フックの診断（'redacted by hook'）を使い、元のエラー（'private server detail'）を一切含めないことを検証する。
+  // 機密を含むサーバーのエラー詳細をフックで秘匿化できるようにするため。
   it('uses the final failure-hook diagnostic instead of the original MCP error', async () => {
     const tool = makeTool('mcp__srv__lookup', async () => ({
       llmContent: 'private server detail',
@@ -1948,6 +2236,17 @@ describe('tool execution scope', () => {
     expect(JSON.stringify(summary)).not.toContain('private server detail');
   });
 
+  // 【補足】CodeModeWait（実行中セルのポーリング）結果の repeatNeutral フラグを検証する。
+  // repeatNeutral=true は「同じ呼び出しの繰り返し検出（doom-loop guard、無限ループ防止）に数えない」という
+  // ホスト専用の印。実行中の長いスクリプトを待つ正当なポーリングを、無限ループと誤検出しないために付ける。
+  // 付く条件（tools/code-mode.ts）: 未完了・取消でない、かつ
+  // 「既定の待ち時間（defaultYieldMs=10 秒）以上待った」または「新しい出力・画像があった」。
+  // - yieldMs 未指定（既定）/ 上限超え / ちょうど 10 秒 → true
+  // - 9.999 秒 / 0 秒で新しい出力なし → 付かない（出力のない高速な空回りはループとして検出させる）
+  // - 0 秒でも新しい出力あり → true
+  // さらに、完了を返すポーリングや、完了後の古い cell_id へのポーリング（エラー）には付かないこと、
+  // repeatNeutral が toolUseResult（トランスクリプトに残る値）には漏れないことも確認する。
+  // セルは createCodeModeCell で直接作り、completion の Promise を手動で解決して完了させる。
   it.each([
     { yieldMs: undefined, output: '', neutral: true },
     { yieldMs: 60_001, output: '', neutral: true },
@@ -2009,6 +2308,21 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】セル（実行中スクリプトの単位）の再開とポーリングの一連の流れを、本物の Worker で検証する。
+  // 1. yield_time_ms: 0 で開始 → 'running' で cellId を返す。後始末（cleanups）が 1 件登録される。
+  //    store の書き込み（saved=1）は完了までコミットされない
+  // 2. 1 回目の Wait: これまでの出力 'first' と、pending の Read 呼び出し（UI 上は Executing）
+  // 3. 2 回目の Wait: 新しい出力も状態変化も無いので output='' / calls=[]（差分のみ）
+  // 4. 実行中のセルがある間は:
+  //    - 新しい CodeMode スクリプトは開始できない（1 エージェント 1 セル）
+  //    - 別エージェント（agentId='other'）からは見えない（エラーで、cellId も漏らさない）
+  //    - 誤った cell_id にはエラーで、正しい cellId を案内する
+  //    - 兄弟の通常ツール呼び出しもブロックされる（admission guard）
+  // 5. Read を完了させ、最後の Wait: 'done' を出力して completed。hostResult はトランスクリプト用で
+  //    llmContent には含めない。過去の結果オブジェクト（first）は後から書き換えない
+  // 6. 子ツールのフック出力は、それを受け取った Wait 呼び出し（nextCtx）にちょうど 1 回だけ届く
+  // 7. 完了後: cleanups / admissionGuards は空、store に saved=1 がコミット、セルは破棄され、
+  //    同じ cell_id への Wait はエラー
   it('resumes the same cell, returns only new output, and delivers hooks exactly once', async () => {
     useRealRuntime();
     let release!: () => void;
@@ -2074,6 +2388,7 @@ describe('tool execution scope', () => {
       totalCalls: 1,
     });
     // Polls show only calls whose state changed since the previous poll.
+    // ポーリングには、前回のポーリング以降に状態が変わった呼び出しだけを表示する。
     expect(empty.returnDisplay).toMatchObject({ children: [], totalCalls: 1 });
     expect(
       (
@@ -2147,6 +2462,14 @@ describe('tool execution scope', () => {
     ).toBe(true);
   });
 
+  // 【補足】実行中のセルをモデルが CodeModeWait（cancel: true）で取り消した後も、モデルのターンは続けられる
+  // ことを検証する。'script' はスクリプト自体が無限ループ、'child' は子ツール（Read）の実行待ち。
+  // 取り消しは、実際のモデルのツール呼び出しと同じ経路（StreamingToolExecutor）で実行し、
+  // 「結果 → 停止判定」の変換も含めて確認する:
+  // - 結果は 1 件の tool_result で status: 'cancelled'、endsTurn=false
+  // - 親の signal / queryLifecycle は中断されない（取り消したのはセルだけ）
+  // - 'child' では子ツールにも中断が伝わり、実際に終了している
+  // - 取り消し後の出力（'must not finish'）は結果に含まれず、セルは破棄され、次のスクリプトは普通に実行できる
   it.each(['script', 'child'] as const)(
     'lets the model continue after cancelling a running %s',
     async (mode) => {
@@ -2183,6 +2506,7 @@ describe('tool execution scope', () => {
       });
 
       // Exercise the same result-to-stop conversion used for a model tool call.
+      // モデルのツール呼び出しで使われるのと同じ「結果から停止への変換」を通して検証する。
       const wait = new CodeModeWaitTool(f.config);
       const executor = new StreamingToolExecutor({
         parentSignal: f.parent.signal,
@@ -2234,6 +2558,14 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】制御を返した（yield）後の実行中セルを、4 通りの方法で止めたときの後始末を検証する。
+  // - cancel: CodeModeWait に cancel: true を渡す
+  // - query-end: クエリ終了時の後始末（lifecycle.cleanups）を実行する
+  // - session-dispose: セッションの破棄（resetCodeModeSession）
+  // - user-abort: ユーザーの中断（クエリのルート signal を abort）してから Wait する
+  // いずれでも: 子ツールに中断が伝わる / cleanups・admissionGuards が空になる /
+  // 途中の store 書き込み（discard）は捨てられる / セルが破棄される。
+  // 後始末が漏れると、止めたはずのスクリプトがバックグラウンドで動き続けたり、次のツール呼び出しがブロックされたりする。
   it.each(['cancel', 'query-end', 'session-dispose', 'user-abort'] as const)(
     'stops child work and discards state on %s after yielding',
     async (mode) => {
@@ -2291,6 +2623,11 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】子ツールが「停止せよ」というフック添付（hook_stopped_continuation）を出した場合を検証する。
+  // 1. 実行中のポーリングでその添付がポーリング側のコンテキストに 1 回届けられる
+  // 2. 届けた後もスコープ内部ではその停止指示を保持し続け、2 つ目の Read は実行しない
+  // 3. 最終の Wait は endsTurn=true でターンを終える（添付自体は再配送しない）
+  // 添付を届けた時点で停止指示を忘れると、スクリプトが停止指示を無視して先へ進んでしまう。
   it('retains stop attachments for scope enforcement after a running poll delivers them', async () => {
     useRealRuntime();
     let release!: () => void;
@@ -2328,6 +2665,8 @@ describe('tool execution scope', () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】実行のタイムアウト（ここでは 100ms に短縮）は、ポーリング（Wait）を繰り返しても延長されず
+  // 継続して数えられることを検証する。無限ループのスクリプトは 'timeout' で終わり、store には何も残らない。
   it('keeps the execution timeout running across repeated waits', async () => {
     useRealRuntime(100);
     const f = fixture([]);
@@ -2348,6 +2687,14 @@ describe('tool execution scope', () => {
     ).toEqual({});
   });
 
+  // 【補足】store の復元（トランスクリプトの読み込み）がまだ終わらないうちにセルを止めた場合を検証する。
+  // 1 回目の readChain は手動で解決するまで終わらない Promise を返す（遅い I/O の再現）。
+  // 5 通り（cancel / query-end / session-dispose / user-abort / timeout）それぞれで:
+  // - 止める処理は復元の完了を待たずに 1 秒以内に決着し、storeWrites は記録しない
+  // - 後始末（cleanups / admissionGuards / セル）が片付く
+  // - 古い読み込みが未完了でも、次のスクリプトはキャッシュされた古い Promise を使わずに新しく読み直す（readChain 2 回目）
+  // - 古いスクリプトの Read は一度も実行されない
+  // - 最終的な store は新しいスクリプトの書き込み（ok=true）だけ
   it.each([
     'cancel',
     'query-end',
@@ -2414,6 +2761,7 @@ describe('tool execution scope', () => {
           getCodeModeCell(f.config, f.config.getSessionId()),
         ).toBeUndefined();
         // The old read remains pending: retry must not reuse its cached promise.
+        // 古い読み込みはまだ保留中: 再試行でそのキャッシュされた Promise を使い回してはならない。
         const next = await tool.build({ code: 'store("ok", true);' })
           .executeWithContext!(f.parent);
         expect(next.toolUseResult).toMatchObject({
@@ -2439,6 +2787,10 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】store の復元に失敗したとき、store を使うスクリプトは何も実行せずにエラー（errorKind: 'store_restore'）
+  // で終わり、永続状態を上書きしないことを検証する。復元できていない状態で load("count") ?? 0 を実行すると
+  // 0 から数え直して履歴の値（5）を壊してしまうため、スクリプト自体を走らせない。
+  // 次のスクリプトでは履歴から再度読み直し、5 → 6 と正しく続きから書き込める。
   it('does not execute or overwrite persisted state after restoration fails, and retries from history', async () => {
     useRealRuntime();
     const execute = vi.fn(async () => success());
@@ -2484,6 +2836,12 @@ describe('tool execution scope', () => {
     expect(readChain).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】store の書き込みは、スクリプトが成功し後始末も済んだ後にだけコミットされることを検証する。
+  // - 成功したスクリプトの書き込み（files=['a.ts','b.ts']）は次のスクリプトから読める
+  // - 例外 / 永遠に終わらない await / 無限ループ（いずれもエラーかタイムアウト）で終わったスクリプトの
+  //   書き込みは捨てられ、前の値のまま
+  // - store(key, undefined) はキーの削除
+  // - store はセッション単位: session-b からは session-a の値は見えない
   it('commits synchronous state only after successful execution and scope cleanup', async () => {
     useRealRuntime(1000);
     const f = fixture([]);
@@ -2519,6 +2877,9 @@ describe('tool execution scope', () => {
     ).toMatchObject({ output: 'undefined' });
   });
 
+  // 【補足】巨大な引数でも、ツールには元の引数をそのまま渡しつつ、CodeMode の結果（トランスクリプトに
+  // 残る calls の要約）には summaryArgumentBytes（4KiB）以内に切り詰めた引数を記録する（argsTruncated: true）
+  // ことを検証する。モデル向けテキストには引数の中身を出さない。
   it('keeps bounded arguments in CodeMode results without changing execution input', async () => {
     useRealRuntime();
     const execute = vi.fn(async (_args: { value: string }) => success());
@@ -2547,6 +2908,11 @@ describe('tool execution scope', () => {
     expect(result.llmContent).not.toContain('汉字');
   });
 
+  // 【補足】store() / load() のような同期的な状態操作は、子ツール呼び出しとして数えず、保留中の呼び出しも
+  // 残さないことを検証する（ログの calls=1・pending_calls=0）。
+  // - UI 向け表示（returnDisplay）には子ツールごとの結果を保持する（TUI での表示用）
+  // - コミットした値はトランスクリプトの side channel（toolUseResult.storeWrites）にだけ記録し、
+  //   モデル向けテキスト・UI 表示・ログには値（'private-value'）を出さない
   it('does not count synchronous state operations as child calls or leave pending calls', async () => {
     useRealRuntime();
     const event = vi.spyOn(sessionLogger, 'event');
@@ -2560,6 +2926,7 @@ describe('tool execution scope', () => {
     });
     expect(result.toolUseResult).not.toHaveProperty('pendingCalls');
     // The in-session display keeps each child's own result for the TUI.
+    // セッション内の表示は、TUI 向けに各子ツール自身の結果を保持する。
     expect(result.returnDisplay).toMatchObject({
       isCodeModeDisplay: true,
       status: 'completed',
@@ -2579,6 +2946,7 @@ describe('tool execution scope', () => {
       }),
     );
     // Committed state is recorded only in the transcript side channel.
+    // コミットされた状態は、トランスクリプトの side channel にだけ記録される。
     expect(result.toolUseResult).toMatchObject({
       storeWrites: [{ key: 'private-key', value: 'private-value' }],
     });
@@ -2591,6 +2959,11 @@ describe('tool execution scope', () => {
     ).not.toContain('private-value');
   });
 
+  // 【補足】スクリプトから呼べないツールを呼んだときの修正ヒントを検証する。
+  // - TaskCreate: エージェントは使えるが CodeMode 非対応（MODEL_ONLY_HINTS）→ 'Call TaskCreate directly
+  //   outside CodeMode'（CodeMode の外で直接呼べ）と案内する
+  // - Excluded: エージェントの許可リスト外 → 直接呼べとは案内しない（使えないツールを勧めない）
+  // どちらも実行前に拒否されるので calls は空。
   it.each(['on', 'only'])(
     'restricts unavailable-tool repair hints to the effective %s view',
     async (mode) => {
@@ -2630,6 +3003,12 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】スクリプト全体の実行予算（ここでは 250ms）を使い切ったときのレポートを検証する。
+  // Bash に timeout: 600000 を渡しても、子ツールのタイムアウトはスクリプトの予算を延長しない。
+  // - status: 'timeout'、実行中だった呼び出しは pendingCalls（phase: 'executing'）に載る
+  // - 予算切れの説明・'Child tool timeouts do not extend this budget'・適用済み副作用の案内を含む
+  // - 'on' モードでだけ「長いコマンドは CodeMode の外で Bash を直接呼べ」と案内する
+  //   （'only' では Bash の直接宣言が隠れているので、呼べないツールを勧めない）
   it.each(['on', 'only'])(
     'explains the outer timeout and only advertises exposed Bash in %s mode',
     async (mode) => {
@@ -2676,6 +3055,11 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】スクリプトの image() で出した画像が、モデル向けにインライン画像パート（inlineData）として
+  // 返ることを検証する。テキストパートには '[image 1: image/png]' という位置の目印が入る。
+  // 画像の Base64 データはトランスクリプト用の toolUseResult には含めない（images: 1 と件数だけ）。
+  // 画像だけでテキスト出力が無い場合に '(no output' と表示しないことも確認する。
+  // png は 1x1 ピクセルの最小 PNG の Base64。
   it('returns image() output to the model as inline image parts', async () => {
     useRealRuntime();
     const config = makeFakeConfig({
@@ -2707,6 +3091,14 @@ describe('tool execution scope', () => {
     expect(JSON.stringify(imageOnly.llmContent)).not.toContain('no output');
   });
 
+  // 【補足】image({path}) でローカルの画像ファイルを表示する機能を検証する。内部では Read ツールを経由するので、
+  // Read の権限・フックがそのまま適用される。
+  // - モデルが画像対応（vision）かどうかを isVisionSupportedModel で判定する（ここではモックで対応扱い）
+  // - スクリプトからの通常の tools.Read は画像を扱わない（'Programmatic Read supports text files only'）
+  // - image({path}) で PNG を表示でき、Pre/PostToolUse フックが呼ばれる
+  // - テキストファイルを渡すと result_unavailable: 'Not an image file' で reject（catch 可能）
+  // - Read を deny ルールで禁止すると image({path}) も ToolCallError（toolName='Read'）で拒否され、
+  //   画像データは一切モデルに渡らない（image() で権限を迂回させないため）
   it('shows a local image file with image({path}) through Read and its permissions', async () => {
     useRealRuntime();
     const listed = testProviderModel('captured-vision');
@@ -2789,6 +3181,9 @@ describe('tool execution scope', () => {
     }
   });
 
+  // 【補足】searchTools() の検索はホスト（Worker の外）で行い、ツール集合が同じなら複数のスクリプトで
+  // 同じ ToolSearchIndex インスタンスを再利用することを検証する。
+  // search.mock.contexts は各呼び出しの this（インデックス）で、2 回とも同一であることを確認している。
   it('searches on the host and reuses the index across scripts with the same tools', async () => {
     useRealRuntime();
     const f = fixture([
@@ -2810,6 +3205,9 @@ describe('tool execution scope', () => {
     search.mockRestore();
   });
 
+  // 【補足】MCP ツールが画像ブロックを返したのにスクリプトが image() で表示しなかった場合、
+  // 「表示されなかった画像が 1 件ある。見るには image() に渡せ」とレポートで知らせることを検証する。
+  // 知らせないと、モデルは画像が返されたこと自体に気付けない。
   it('reports MCP image blocks the script did not show', async () => {
     useRealRuntime();
     const config = makeFakeConfig({
@@ -2845,6 +3243,15 @@ describe('tool execution scope', () => {
     expect(result.llmContent).toContain('(no output;');
   });
 
+  // 【補足】（遅延読み込みでない）通常の MCP ツールを CodeMode で扱うときの、探索・呼び出し・権限を検証する。
+  // - CodeMode が無い状態では、どのモードでも MCP ツールを隠さない
+  // - CodeMode 登録後は MCP ツールの直接宣言を隠し（'on' でも）、CodeMode の説明にもスキーマを
+  //   インラインで載せない（MCP ツールは数が多くなりがちで、説明が膨らむため）
+  // - スクリプトからは searchTools / describeTool（文字列・compact・schema 形式）/ ALL_TOOLS で探索でき、
+  //   tools[name](...) で呼ぶと MCP の生の結果（content と structuredContent）が返る。`mcp` という
+  //   グローバルは存在しない
+  // - deny ルール（'mcp__srv__*' のワイルドカード）で拒否され、実行されない
+  // - ask ルールでは ask ハンドラー（ユーザー承認）が呼ばれ、承認されると実行される
   it.each(['on', 'only'])(
     'keeps eager MCP discovery, calls and permissions in %s mode without inlining schemas',
     async (mode) => {
@@ -2883,6 +3290,7 @@ describe('tool execution scope', () => {
         ask: {},
       });
       // Without an available CodeMode entry, neither mode may hide the MCP tool.
+      // 利用可能な CodeMode が無い間は、どちらのモードでも MCP ツールを隠してはならない。
       expect(
         f.registry.getModelFunctionDeclarations().map((item) => item.name),
       ).toContain(mcpTool.name);
@@ -2959,6 +3367,13 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】遅延読み込み（mcpLazyLoad）の MCP ツールで、サーバー名が '-' と '_' だけ違う 2 つのサーバー
+  // （atlas_docs と atlas-docs）に同名のツールがある場合を検証する。
+  // - 宣言は CodeMode だけで、説明にツール名は載らない
+  // - searchTools の namespace: 'atlas-docs' は設定どおりの表記に完全一致するサーバーだけを対象にし、
+  //   describeNamespace('atlas_docs') はもう一方のサーバーのツールを返す
+  // - 呼び出しは要求したサーバー（atlas-docs）のツールだけが実行され、もう一方は呼ばれない
+  // 名前の正規化で似たサーバーを取り違えると、別のサーバーに対して操作してしまうため重要。
   it.each(['on', 'only'])(
     'calls the same-named deferred tool only on the requested MCP server in %s mode',
     async (mode) => {
@@ -3003,6 +3418,11 @@ describe('tool execution scope', () => {
     },
   );
 
+  // 【補足】MCP の遅延読み込み用メタツール（mcp_call など。CodeMode が無いエージェントが、宣言されていない
+  // MCP ツールを間接的に呼ぶための入口）を、CodeMode のスクリプトや宣言から除外することを検証する。
+  // CodeMode があれば tools[name] で直接呼べるので、メタツール経由の二重の経路は不要
+  // （残すと権限チェックや結果の扱いが二重になる）。スクリプトから mcp_call を呼ぶと
+  // 'not available inside CodeMode' のエラーになる。
   it('keeps the MCP meta tools out of CodeMode scripts and declarations', async () => {
     useRealRuntime();
     const config = makeFakeConfig({
@@ -3016,6 +3436,7 @@ describe('tool execution scope', () => {
     const visible = () =>
       f.registry.getModelFunctionDeclarations().map((item) => item.name);
     // Agents without CodeMode reach deferred MCP tools through the meta tools.
+    // CodeMode を持たないエージェントは、遅延 MCP ツールにメタツール経由で到達する。
     expect(visible()).toEqual([MCP_CALL_TOOL_NAME]);
     f.registry.registerTool(new CodeModeTool(config));
     expect(visible()).toEqual(['CodeMode']);
@@ -3028,6 +3449,9 @@ describe('tool execution scope', () => {
     );
   });
 
+  // 【補足】権限チェック（ユーザーの承認待ちなど）にかかった時間は、スクリプトの実行予算に数えない
+  // ことを検証する。予算 250ms に対して権限チェックが 500ms かかっても completed になる。
+  // 数えてしまうと、ユーザーが承認に少し時間をかけただけでスクリプトがタイムアウトしてしまう。
   it('does not count permission checks toward the script timeout', async () => {
     useRealRuntime(250);
     const f = fixture([
@@ -3047,6 +3471,9 @@ describe('tool execution scope', () => {
     });
   });
 
+  // 【補足】ただし、権限チェック中であっても別の子ツールが並行して実行中なら、予算の消費は止めない
+  // ことを検証する（Slow の実行中は予算が進み、250ms を超えて 'timeout'）。
+  // 権限待ちを口実に、実際の処理が予算を無視して走り続けるのを防ぐ。
   it('keeps the script timeout running while another child call executes during a permission check', async () => {
     useRealRuntime(250);
     const f = fixture([
@@ -3068,6 +3495,9 @@ describe('tool execution scope', () => {
     expect(result.toolUseResult).toMatchObject({ status: 'timeout' });
   });
 
+  // 【補足】完了ログ（sessionLogger の 'codemode.completed' イベント）にはエラーの大まかな種類
+  // （不正な引数 'invalid_args' / 構文エラー 'syntax'）だけを記録し、スクリプトのソース（'secret' を含む）は
+  // 記録しないことを検証する。ログに機密情報やユーザーのコードを残さないため。
   it('logs a coarse error kind without script source', async () => {
     useRealRuntime();
     const event = vi.spyOn(sessionLogger, 'event');
@@ -3088,6 +3518,17 @@ describe('tool execution scope', () => {
     expect(JSON.stringify(data)).not.toContain('secret');
   });
 
+  // 【補足】ツール検索結果の UI 表示（toolSearch）と、MCP 呼び出しの数え方を、本物の MCP ツール探索
+  // （discoverTools でフェイクの MCP クライアントから 15 個のツールを取得）で検証する。
+  // - 検索だけのスクリプト: totalCalls=0（検索は子ツール呼び出しではない）。同じ検索を 2 回しても
+  //   候補は重複なく 15 件（count）で、目的のツールの compact 表現（about / input）を含む。
+  //   toolUseResult と returnDisplay の両方に載る
+  // - 検索結果をそのまま return した場合: coversOutput=true（出力が検索結果そのもの）で、要約は空
+  // - 出力予算を最小にすると、UI 用の候補一覧（matches）も 15 件未満に絞られる（count は 15 のまま）
+  // - ヒットしない検索: count 0
+  // - 検索と実際の MCP 呼び出しを混ぜた場合: totalCalls=1 で、toolSearch の表示は出さない
+  //   （ツール呼び出しの表示を優先する）
+  // MCP サーバーへの実際の呼び出し（handleCall）は、実行された 1 回だけ。
   it('reports distinct search candidates independently of script output and counts only executed MCP calls', async () => {
     useRealRuntime();
     const names = [
@@ -3190,6 +3631,11 @@ describe('tool execution scope', () => {
     }
   });
 
+  // 【補足】ツール検索の品質と探索の手間を、セッション内の複数スクリプトにまたがってログに記録することを検証する。
+  // - 1 本目: 検索 2 回、うち空振り 1 回、namespace 指定 1 回、結果件数のバケット ['1', '0']
+  // - 2 本目: 前のスクリプトで検索して見つけたツールを呼び出したので、その検索順位（1 位）と
+  //   探索操作数（2）、同じターン内かどうか（true）を記録する
+  // 【推測】ツール検索の精度改善や、モデルが探索にどれだけ手間取っているかの分析に使う指標。
   it('logs search quality and discovery effort across scripts of a session', async () => {
     useRealRuntime();
     const event = vi.spyOn(sessionLogger, 'event');
@@ -3224,6 +3670,7 @@ describe('tool execution scope', () => {
       search_result_buckets: ['1', '0'],
     });
     // The rank and the effort come from the earlier script of the same session.
+    // 順位と手間の値は、同じセッションの前のスクリプトに由来する。
     expect(second).toMatchObject({
       search_called_ranks: [1],
       discovery_ops: 2,

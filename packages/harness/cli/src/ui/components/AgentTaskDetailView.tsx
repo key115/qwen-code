@@ -13,6 +13,10 @@ import { FEED_MARKER } from '../constants/feedGrammar.js';
 import { BaseTabDialog } from './shared/BaseTabDialog.js';
 import { resolveAgentColor, AgentNameBadge } from '../utils/agentColors.js';
 
+// 【補足】このファイルの役割: バックグラウンドタスク一覧（UnifiedTaskPanel.tsx）で
+// サブエージェントのタスクを選んだ時に表示する詳細ダイアログ。
+// エージェント名バッジ・状態バッジ・説明・「現在何をしているか」・起動時のプロンプトを表示する。
+
 interface AgentTaskDetailViewProps {
   task: AgentUnifiedTask;
   onBack: () => void;
@@ -45,6 +49,10 @@ function AgentStatusBadge({ status }: { status: AgentUnifiedTask['status'] }) {
   }
 }
 
+// 【補足】「Current」欄の文言を決める。直近の活動履歴（recentActivity）を新しい順に見て、
+// 実行中（running）の項目（例: 実行中のツール呼び出し）があればその表示名を返す。
+// slice() でコピーしてから reverse() するのは、元の配列を破壊的に並べ替えないため。
+// 実行中の項目が無ければタスク全体の状態を文言にする（失敗時はエラー内容を付ける）。
 function currentStatusText(task: AgentUnifiedTask): string {
   const progress = task.progress;
   const activeItem = progress?.recentActivity

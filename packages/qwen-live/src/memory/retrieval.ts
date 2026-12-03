@@ -21,6 +21,17 @@ import {
 import type { StoredVector } from './store.js';
 import { queryTerms } from './tokenize.js';
 
+// 【補足】このファイルの役割: omniretrieve ツール（tools.ts）による過去記憶の検索エンジン。
+// 「全文検索（SQLite FTS5 の BM25）」と「ベクトル検索（embed.ts）」の 2 系統で候補を集め、スコアを融合する
+// ハイブリッド検索（hybrid search）を行う。
+// - searchDialogue(): 過去の会話セグメント（dialogue_segments）+ まだ保存前の直近ターンを検索
+// - searchEnv(): 視覚観察メモ（stm_env）を検索
+// 呼び出し元: memory/session.ts の MemorySession.performRetrieve()（モデルが omniretrieve を呼んだとき）。
+// 結果は render.ts で描画され、プロンプトの <retrieved> セクションに入る。
+// 検索語の分かち書き（中国語は jieba）は tokenize.ts の queryTerms() が行う。
+
+// 【補足】検索結果と診断情報。T はジェネリクス（Java の <T> と同じ）で、会話か視覚観察かで行の型が変わる。
+// bm25Hits / vectorHits / tailHits は各系統のヒット数、truncated は上限により結果を削ったかどうか。
 export interface RetrievalResult<T = DialogueSegmentRow | EnvObservationRow> {
   segments: T[];
   usedVector: boolean;
@@ -30,6 +41,8 @@ export interface RetrievalResult<T = DialogueSegmentRow | EnvObservationRow> {
   truncated: boolean;
 }
 
+// 【補足】Pick<T, K> は型 T から指定プロパティだけを抜き出した型。EmbeddingClient 全体ではなく、
+// 検索に必要な 4 メンバーだけに依存させることで、テストで簡単なスタブを渡せるようにしている。
 type QueryEmbedder = Pick<
   EmbeddingClient,
   'available' | 'embedQuery' | 'minSim' | 'vecLimit'
@@ -46,6 +59,10 @@ interface SearchOptions {
   log?: MemoryLogger;
 }
 
+// 【補足】検索中の候補 1 件（セグメントまたは観察の ID）。両系統の情報を 1 つにまとめる。
+// - bm25Rank / vectorRank: 各系統での順位（1 始まり）。その系統でヒットしなければ undefined
+// - bm25Score: BM25 スコア（SQLite の bm25() は小さいほど良いので符号を反転して「大きいほど良い」にしたもの）
+// - andHit: 全検索語を含む（AND 検索でもヒットした）か
 interface Candidate {
   id: number;
   bm25Rank?: number;
@@ -55,6 +72,10 @@ interface Candidate {
   andHit?: boolean;
 }
 
+// 【補足】ツール引数 time_range = [何日前から, 何日前まで] を Unix 秒の範囲 [fromEpoch, toEpoch] に変換する。
+// 例: now が 8/10 12:00 で [14, 1] → 7/27 12:00 〜 8/9 12:00。
+// モデルが順序を逆に書いても（[1, 14]）大きい方を「古い側」として扱い、swapped=true でログに残す。
+// 形式が不正（2 要素の有限数でない）なら範囲なし（全期間）を返す。
 export function resolveTimeRange(
   timeRange: unknown,
   now = new Date(),
@@ -81,6 +102,11 @@ export function resolveTimeRange(
   };
 }
 
+// 【補足】時間範囲によるスコア倍率。time_range は「絞り込み」ではなく「重み付け」に使う
+// （ツール説明にもある通り、範囲外の記憶も検索結果から消えない）。
+// - 記憶の期間 [start, end] が範囲と重なる → timeRangeBoost（既定 2 倍）
+// - 範囲を前後 timeEdgeDays（既定 2 日）広げると重なる → 中間値（既定 1.5 倍）
+// - それ以外・範囲指定なし → 1 倍
 function timeMultiplier(
   start: number,
   end: number,
@@ -109,6 +135,14 @@ function emptyResult<T>(): RetrievalResult<T> {
   };
 }
 
+// 【補足】FTS5 の全文検索で候補を集める。
+// 1. 各検索語を FTS5 のフレーズとしてダブルクォートで囲む（内部の " は "" にエスケープ）。
+//    こうしないと検索語中の記号が FTS5 の演算子として解釈され、構文エラーや意図しない検索になる
+// 2. OR 検索（どれかの語を含む）で bm25 の良い順に最大 ftsLimit 件取得し、順位とスコアを記録
+// 3. ヒットが ftsAndTryThreshold（既定 20）件を超え、語が複数ある場合は AND 検索（全語を含む）も行い、
+//    該当候補に andHit 印を付ける（後で andBoost 倍される）。ヒットが多すぎて OR だけでは絞れないときの補正
+// テーブル名・列名を文字列連結しているが、値は kind から決まる固定値のみなので SQL インジェクションの心配はない。
+// 検索語自体はプレースホルダ（?）で渡している。
 function lexicalCandidates(
   database: DatabaseSync,
   terms: string[],
@@ -145,6 +179,9 @@ function lexicalCandidates(
   return candidates;
 }
 
+// 【補足】ベクトル検索で候補を追加する（既存候補には vectorRank と similarity を書き足す）。
+// 埋め込みが使えない・保存ベクトルが無い・クエリ埋め込みが失敗/タイムアウトした場合は何もせず
+// usedVector=false を返す（全文検索の結果だけで続行する。会話の応答を遅らせないための設計）。
 async function addVectorCandidates(
   options: SearchOptions,
   candidates: Map<number, Candidate>,
@@ -178,6 +215,7 @@ async function addVectorCandidates(
   return { usedVector: true, vectorHits: hits.length };
 }
 
+// 【補足】SQLite の行（値の型が不定）を DialogueSegmentRow 型に変換する。
 function decodeSegment(row: Record<string, unknown>): DialogueSegmentRow {
   return {
     id: Number(row['id']),
@@ -195,6 +233,17 @@ function decodeSegment(row: Record<string, unknown>): DialogueSegmentRow {
   };
 }
 
+// 【補足】過去の会話を検索する。手順:
+// 1. クエリを検索語に分割（空なら結果なし）
+// 2. 全文検索とベクトル検索で候補を集める
+// 3. 各候補のセグメントを読み込み、削除済みセッション（library_sessions.active=0）のものは除外する
+// 4. RRF（Reciprocal Rank Fusion、相互順位融合）でスコア化:
+//      score = 1/(rrfK + BM25順位) + 1/(rrfK + ベクトル順位)   （rrfK 既定 60、ヒットしなかった系統は 0）
+//    スコアの尺度が違う 2 系統を「順位」だけで公平に合算できる定番手法。両方で上位なら高得点になる
+//    さらに AND ヒットなら ×andBoost、時間範囲に合えば ×timeMultiplier
+// 5. まだ DB に保存されていない直近ターン（tailTurns）に検索語が含まれれば、id=-1 の疑似セグメントとして追加
+//    （スコアは「BM25 で 1 位だった」相当 = 1/(rrfK+1) に時間倍率を掛けたもの）
+// 6. スコア降順に並べ、上位 topK 件を合計文字数 maxChars まで採用（1 件目は必ず採用）
 export async function searchDialogue(
   options: SearchOptions & { tailTurns?: readonly RenderTurn[] },
 ): Promise<RetrievalResult<DialogueSegmentRow>> {
@@ -209,6 +258,7 @@ export async function searchDialogue(
     'dialogue',
   );
   result.bm25Hits = candidates.size;
+  // 【補足】Object.assign で usedVector / vectorHits を result に上書きコピーする。
   Object.assign(result, await addVectorCandidates(options, candidates));
   const window = resolveTimeRange(options.timeRange, options.now);
   if (window.swapped) options.log?.('memory.retrieve.time_range_swapped');
@@ -248,6 +298,7 @@ export async function searchDialogue(
   }
   if (inactive)
     options.log?.('memory.retrieve.inactive_dropped', { count: inactive });
+  // 【補足】直近ターンは FTS に入っていないので、単純な部分文字列一致（大文字小文字を無視）で判定する。
   const tail = options.tailTurns ?? [];
   const haystack = tail
     .map((turn) => `${turn.userText} ${turn.asstText}`)
@@ -301,6 +352,13 @@ export async function searchDialogue(
   return result;
 }
 
+// 【補足】視覚観察メモを検索する。会話検索との違い:
+// - RRF ではなく、全文検索でヒットしたものは BM25 スコア、ベクトルだけでヒットしたものは類似度をスコアにし、
+//   並べ替えでは「全文検索ヒットを常に優先」→ スコア → 新しい順 とする
+// - 観察は intervalSec（既定 60 秒）ごとにほぼ同じ内容が記録されがちなので、既に選んだ観察と
+//   envMinGapSec（既定 600 秒）以内に記録されたものは「同じ場面の重複」としてスキップする（clustered）
+// - 期限切れ（active=0）の観察も除外する
+// 最後に topK 件・合計 maxChars 文字までに絞る。
 export async function searchEnv(
   options: SearchOptions,
 ): Promise<RetrievalResult<EnvObservationRow>> {

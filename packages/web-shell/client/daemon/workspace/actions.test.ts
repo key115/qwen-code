@@ -9,7 +9,24 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDaemonWorkspaceActions } from './actions.js';
 import type { DaemonScheduledTask } from './types.js';
 
+// 【補足】このファイルの役割: ./actions.ts の createDaemonWorkspaceActions() が返す
+// ワークスペース操作群（DaemonWorkspaceActions）の単体テスト。
+// Web Shell の設定画面・サイドバー（チャネル、定期実行タスク、サブスクリプション認証、MCP、
+// 拡張機能、ワークスペース管理など）は、これらの操作を通して daemon（qwen serve）を呼ぶ。
+// テストの作り方は大きく 2 種類ある。
+// 1. 本物の DaemonClient（@qwen-code/sdk/daemon）を使い、グローバル fetch だけをモックにする:
+//    実際に送られる URL パス・HTTP メソッド・Authorization ヘッダー・本文を検証する。
+// 2. DaemonClient を必要なメソッドだけ持つ偽オブジェクトに置き換える（`as unknown as DaemonClient`）:
+//    actions が「どの SDK メソッドを・どのワークスペース向けに・どの引数で」呼ぶか、
+//    タイムアウトを掛けるかどうかを検証する。
+// `as unknown as X` は TypeScript の二段キャストで、型が無関係なオブジェクトを強制的に X 扱いする
+// （テスト用の部分モックでよく使う手法）。
 describe('workspace actions', () => {
+  // 【補足】チャネル（DingTalk 等のチャットボット連携）で観測された連絡先一覧の取得。
+  // workspaceId を渡すとそのワークスペースのルート、省略するとプライマリのルートを使い、
+  // 「現在 UI で選んでいる作業ディレクトリ（getWorkspaceCwd）」には暗黙にフォールバックしないこと、
+  // 両方ともトークンが Bearer ヘッダーで送られることを確認する。定期実行タスクの通知先を選ぶ画面が
+  // タスクの属するワークスペースの連絡先を正しく引けるようにするため。
   it('loads authenticated observed contacts from the task workspace without ambient fallback', async () => {
     const contacts = {
       users: [],
@@ -52,6 +69,8 @@ describe('workspace actions', () => {
     client.dispose();
   });
 
+  // 【補足】取得失敗（500）を「連絡先 0 件」という成功結果にすり替えず、daemon のエラーメッセージ付きの
+  // 例外として伝えることを確認する。空として扱うと、ユーザーは障害に気付けない。
   it('reports contact discovery failure without returning an empty successful result', async () => {
     const fetch = vi
       .fn()
@@ -74,6 +93,12 @@ describe('workspace actions', () => {
     client.dispose();
   });
 
+  // 【補足】定期実行タスクの delivery（実行結果の送り先。ここではチャネルのチャット）の扱いを検証する。
+  // - 一覧取得で delivery がそのまま保持されること
+  // - 作成・更新の本文で「設定（値あり）」「省略（キー自体を送らない＝変更しない）」
+  //   「解除（null を送る）」の 3 通りが区別されて送られること
+  // - すべて対象ワークスペース（ws-b）のルートに送られること
+  // fetch モックは init.method の有無で GET（一覧）と POST/PATCH（作成・更新）を見分けて応答を変えている。
   it('preserves delivery on reads and sends set, omitted and clear updates to the task workspace', async () => {
     const delivery: NonNullable<DaemonScheduledTask['delivery']> = {
       kind: 'channel',
@@ -123,6 +148,9 @@ describe('workspace actions', () => {
     client.dispose();
   });
 
+  // 【補足】Qwen サブスクリプション（ログイン）関連の操作は、ワークスペースに属さない
+  // プロセス全体（process-global）のルート `/auth/subscription/...` を使うことを確認する。
+  // 作業ディレクトリが未確定（undefined）でも呼べ、全リクエストにトークンが付くことも検証する。
   it('uses authenticated process-global subscription routes without a workspace', async () => {
     const fetch = vi
       .fn()
@@ -162,6 +190,9 @@ describe('workspace actions', () => {
     owner.dispose();
   });
 
+  // 【補足】サブスクリプションの有効化は、引数で明示されたワークスペース（/secondary）に対して行い、
+  // 現在のワークスペース（/primary）に勝手に適用しないことを確認する。後半では、作業ディレクトリが
+  // 無い状態で呼ぶと同期的に例外となり、SDK が呼ばれない（呼び出し回数が 1 のまま）ことを確認する。
   it('activates only the explicitly selected workspace and rejects a missing selection', async () => {
     const activateSubscription = vi.fn().mockResolvedValue({
       authType: 'qwen-subscription',
@@ -189,6 +220,14 @@ describe('workspace actions', () => {
     expect(activateSubscription).toHaveBeenCalledOnce();
   });
 
+  // 【補足】競合状態のテスト。手順:
+  // 1. 旧 daemon（3001 番ポート、token-a）でログイン開始の POST を投げ、応答を保留する
+  // 2. その間にワークスペースのクライアントが破棄され、新 daemon（3002 番、token-b）に切り替わる
+  // 3. 保留していた応答（flow-a）が遅れて届く
+  // 4. 旧 actions で flow-a をキャンセルすると、DELETE は新 daemon ではなく「開始した元の daemon」と
+  //    元のトークンに送られること
+  // actions.ts の subscriptionRequest() が共有クライアントではなく呼び出しごとに使い捨ての
+  // DaemonClient を作るため、クライアント破棄後でもログインの後始末ができる。
   it('cancels a late start on its original daemon after the workspace client is disposed', async () => {
     let finishStart!: (response: Response) => void;
     const fetch = vi.fn().mockImplementation((url, init) => {
@@ -238,6 +277,10 @@ describe('workspace actions', () => {
     replacement.dispose();
   });
 
+  // 【補足】UI 言語の変更先の振り分けを検証する。
+  // - scope='user' ならユーザー設定（setUserLanguage）に保存し、cwd を渡してもワークスペースは使わない
+  // - scope='workspace' なら指定されたワークスペース（workspaceByCwd）の設定に保存する
+  // - scope='workspace' なのに cwd が無ければ 'unavailable' を含むエラーで拒否する
   it('changes UI language without a session and targets the requested workspace', async () => {
     const result = {
       language: 'en',
@@ -271,11 +314,14 @@ describe('workspace actions', () => {
     expect(setUserLanguage).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】各テストで差し替えたグローバル fetch と偽タイマーを元に戻す。
+  // vitest のフックは describe 内のどこに書いても、その describe 内の全テストに適用される。
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
+  // 【補足】ワークスペースの表示名変更などが、SDK の updateWorkspace にそのまま委譲されること。
   it('forwards workspace updates to the daemon client', async () => {
     const workspace = {
       id: 'secondary',
@@ -299,6 +345,9 @@ describe('workspace actions', () => {
     });
   });
 
+  // 【補足】ACP（Agent Client Protocol: daemon とエージェント実行プロセス間の通信）の事前起動
+  // （preheat）で、呼び出し側が指定したタイムアウト値が SDK にそのまま渡ることを確認する。
+  // 事前起動しておくと最初のプロンプト送信時の待ち時間を減らせる。
   it('preheats ACP with the requested timeout', async () => {
     const workspaceAcpPreheat = vi.fn().mockResolvedValue({
       ready: true,
@@ -318,6 +367,10 @@ describe('workspace actions', () => {
     expect(workspaceAcpPreheat).toHaveBeenCalledWith(5_000);
   });
 
+  // 【補足】拡張機能アーカイブ（zip）のアップロードは、SDK 自身のタイムアウト
+  // （EXTENSION_ARCHIVE_UPLOAD_TIMEOUT_MS = 120 秒）より 10 秒長い 130 秒の外側タイムアウトを
+  // 掛けている。SDK の詳細なエラーが先に出る余地を残すためで、ここでは SDK が永遠に応答しない
+  // 場合に 130 秒で外側のタイムアウトエラーになることを確認する。
   it('allows the SDK archive timeout to run before the wrapper timeout', async () => {
     vi.useFakeTimers();
     const installExtensionArchive = vi.fn(() => new Promise<never>(() => {}));
@@ -344,6 +397,10 @@ describe('workspace actions', () => {
     });
   });
 
+  // 【補足】認証プロバイダーの追加（installAuthProvider）とモデル削除（deleteModel）には
+  // actions 側でタイムアウトを掛けず、SDK に任せることを確認する。既定の 30 秒を超える 50 秒が
+  // 経過してもどちらも未完了（settled=false）のままで、その後 SDK が応答すれば正常に完了する。
+  // 設定ファイルの書き込みなど時間のかかる変更を途中で「失敗」と表示しないため。
   it('leaves model-provider mutation timeouts to the SDK client', async () => {
     vi.useFakeTimers();
     let resolveInstall!: (value: {
@@ -418,6 +475,8 @@ describe('workspace actions', () => {
     await Promise.all([install, deletion]);
   });
 
+  // 【補足】ワークスペース削除には、呼び出し側が指定した timeoutMs（ここでは 10ms）で
+  // 外側のタイムアウトが掛かること、オプションが SDK の remove() にそのまま渡ることを確認する。
   it('applies the action timeout to workspace removal', async () => {
     vi.useFakeTimers();
     const remove = vi.fn(() => new Promise<never>(() => {}));
@@ -486,6 +545,9 @@ describe('workspace actions', () => {
     );
   });
 
+  // 【補足】timeoutMs: 0 は「タイムアウト無効」を表す特別な値（sentinel）。0 を falsy として
+  // 既定値に置き換えたりせず、そのまま SDK に渡し、タイムアウトも掛けないことを確認する
+  // （`||` ではなく `??` を使う必要がある典型例）。
   it('preserves zero as the disabled timeout sentinel', async () => {
     vi.useFakeTimers();
     const removal = {
@@ -516,6 +578,9 @@ describe('workspace actions', () => {
     expect(remove).toHaveBeenCalledWith({ timeoutMs: 0 });
   });
 
+  // 【補足】チャネル設定の更新やペアリング承認は、daemon 側でボットの再起動などを伴い時間が
+  // かかることがある。actions 側で先回りしてタイムアウトさせず（preempt しない）、5 分経っても
+  // pending のままで、SDK が応答すれば成功することを確認する。
   it('does not preempt SDK timeouts for channel mutations', async () => {
     vi.useFakeTimers();
     let resolveUpsert!: () => void;
@@ -579,6 +644,7 @@ describe('workspace actions', () => {
     expect(approvalStatus).toBe('resolved');
   });
 
+  // 【補足】実行中の拡張機能操作（インストール等）の一覧取得が SDK にそのまま委譲されること。
   it('loads active extension operations from the daemon client', async () => {
     const activeExtensionOperations = vi
       .fn()
@@ -597,6 +663,9 @@ describe('workspace actions', () => {
     expect(activeExtensionOperations).toHaveBeenCalledOnce();
   });
 
+  // 【補足】MCP（Model Context Protocol: 外部ツールサーバー）の再読み込み・状態取得は、
+  // 現在選択中のワークスペースのランタイム（workspaceByCwd(cwd)）に対して行うことを確認する。
+  // MCP サーバーはワークスペースごとのエージェント実行環境に接続されているため。
   it('reloads MCP through the selected workspace runtime client', async () => {
     const reloadRuntimeMcp = vi.fn().mockResolvedValue({ accepted: true });
     const workspaceByCwd = vi.fn(() => ({ reloadRuntimeMcp }));
@@ -631,6 +700,8 @@ describe('workspace actions', () => {
     expect(workspaceByCwd).toHaveBeenCalledWith('/secondary');
   });
 
+  // 【補足】MCP サーバー設定の保存先の振り分け。scope='user' はユーザー設定（全ワークスペース共通）、
+  // scope='workspace' は選択中ワークスペースの設定に書き込む。
   it('persists MCP configuration in the requested scope', async () => {
     const setUserMcpServer = vi
       .fn()
@@ -660,6 +731,9 @@ describe('workspace actions', () => {
     });
   });
 
+  // 【補足】有効化（enable）は、どの層で無効化されていても確実に有効になるよう、ユーザー層 →
+  // ワークスペース層の順で両方に enabled=true を書き込む。invocationCallOrder（モック間の
+  // 通し呼び出し順）で順序も検証している。結果の changed は各層の結果の OR になる。
   it('enables an MCP server in every disabled scope', async () => {
     const setUserMcpServerEnabled = vi
       .fn()
@@ -697,6 +771,8 @@ describe('workspace actions', () => {
     );
   });
 
+  // 【補足】無効化（disable）は、サーバーが定義されている層だけを書き換える。ここではユーザー設定に
+  // のみ定義されているので、ユーザー層だけで無効化し、ワークスペース層には触れないことを確認する。
   it('disables a user MCP server in user scope', async () => {
     const setUserMcpServerEnabled = vi
       .fn()
@@ -725,6 +801,8 @@ describe('workspace actions', () => {
     expect(setMcpServerEnabled).not.toHaveBeenCalled();
   });
 
+  // 【補足】拡張機能のインストール中などに daemon がユーザーへ質問（interaction）したとき、その回答を
+  // SDK に引数そのままで転送することを確認する。次のテストは、クライアント未接続なら拒否すること。
   it('forwards an extension interaction response to the daemon client', async () => {
     const respondToExtensionInteraction = vi
       .fn()
@@ -766,6 +844,11 @@ describe('workspace actions', () => {
     ).rejects.toThrow('Respond to extension interaction failed');
   });
 
+  // 【補足】チャネル管理（一覧・追加更新・削除・起動設定・開始/停止/再起動）とペアリング
+  // （ボットに話しかけた送信者をコードで承認する仕組み）の各操作が、呼び出し「時点」の作業
+  // ディレクトリのワークスペースに送られることを検証する。途中で cwd を /workspace-a →
+  // /workspace-b に変えており、actions が cwd を生成時にキャッシュせず毎回 getWorkspaceCwd() を
+  // 読むことを確認している。また、ペアリングコードは小文字のまま { code } として渡される。
   it('routes Channel management and pairing through the current workspace', async () => {
     let cwd = '/workspace-a';
     const catalog = [
@@ -889,6 +972,7 @@ describe('workspace actions', () => {
     ).toHaveBeenCalledWith('bot', { groupId: 'group-1' });
   });
 
+  // 【補足】作業ディレクトリが未選択なら、SDK を呼ばずに「接続されていない」エラーで拒否すること。
   it('rejects Channel management without a selected workspace', async () => {
     const workspaceByCwd = vi.fn();
     const actions = createDaemonWorkspaceActions({
@@ -903,6 +987,9 @@ describe('workspace actions', () => {
     expect(workspaceByCwd).not.toHaveBeenCalled();
   });
 
+  // 【補足】ディレクトリ選択ダイアログ（daemon 側のマシンで OS のダイアログを開く）の 3 テスト:
+  // 委譲されること、ユーザー操作待ちのため 320 秒の長いタイムアウトが掛かること、
+  // クライアント未接続なら拒否されること。
   it('forwards the directory picker to the daemon client', async () => {
     const pickerResult = {
       kind: 'workspace-directory-picker',
@@ -958,6 +1045,8 @@ describe('workspace actions', () => {
     );
   });
 
+  // 【補足】ワークスペースに追加ディレクトリ（作業対象を複数フォルダに広げる機能）を一覧・追加・
+  // 削除する操作が、引数で指定したワークスペースの SDK メソッドに委譲されること。
   it('forwards workspace directory operations to the selected workspace', async () => {
     const directories = vi.fn().mockResolvedValue({
       v: 1,
@@ -1000,6 +1089,10 @@ describe('workspace actions', () => {
     expect(removeDirectory).toHaveBeenCalledWith('/extra');
   });
 
+  // 【補足】成果物ライブラリ（セッションで生成されたファイル等の一覧）の一括取得と、
+  // ストリーム取得の両方が、指定ワークスペースのクライアントに中断シグナル（AbortSignal）付きで
+  // 委譲されることを確認する。artifactLibraryStream は非同期ジェネレーター（async function*）で、
+  // `for await` で 1 イベントずつ受け取れる（Java の Iterator を非同期にしたもの）。
   it('forwards artifactLibrary and artifactLibraryStream to the selected workspace client', async () => {
     const libraryResult = { v: 1 as const, sessions: [], errors: [] };
     const artifactLibrary = vi.fn().mockResolvedValue(libraryResult);

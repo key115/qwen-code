@@ -8,6 +8,18 @@ import {
   userTextEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: アシスタントの回答に含まれる Markdown の表を、Web Shell が
+// 「拡張テーブル」（ソート・フィルター・列のカスタマイズ・表示密度・セル選択とコピー・行詳細など
+// のツールバー付き）として描画する機能のうち、全画面表示（Fullscreen）と関連 UI を検証する
+// Playwright の E2E テスト。主な観点:
+// - 全画面ダイアログがビューポート全体を覆い、閉じるとスクロール位置・フォーカスが元に戻る
+// - 全画面の前後でソート・フィルター等の状態が保たれる
+// - Escape キーは内側のポップオーバーから順に閉じる
+// - 狭い画面でもツールバーが重ならない／はみ出さない
+// - shadow DOM 内のポータル、クリップボード API が無い環境でのコピー、ドラッグ選択中の自動スクロール
+// デーモンは ./utils/mockDaemon.ts で模擬し、会話履歴として表を含む回答を 1 件だけ流す。
+
+// 【補足】表の列見出し（10 列）。横スクロールが必要になる程度の幅にするため列数を多くしている。
 const headers = [
   'Name',
   'Category',
@@ -20,6 +32,9 @@ const headers = [
   'Date',
   'Reference',
 ];
+// 【補足】テスト用の Markdown。見出し + 10 列 × 80 行の表で、縦横どちらにもスクロールが必要になる。
+// Description 列は 60 文字を超える長文にして、セル詳細ダイアログ（ダブルクリックで全文表示）を試せるようにしている。
+// Score 列は 80, 79, ... と降順の数値で、数値選択の統計表示（合計など）の検証に使う。
 const fixture = [
   '## Fullscreen table acceptance',
   '',
@@ -32,6 +47,13 @@ const fixture = [
   ),
 ].join('\n');
 
+// 【補足】共通準備: 表を含む会話履歴でセッション画面を開き、表のツールバーが見える位置まで
+// スクロールする。options で次を切り替えられる:
+// - width: ビューポート幅（768px 未満ならスマホ相当の高さ 844px）
+// - shadow: true なら shadow DOM 内に Web Shell を描画するハーネス（table-fullscreen-shadow.html）を使う
+// - theme / language: 表示テーマと UI 言語（zh-CN ではボタン名が中国語になる）
+// - markdown: 表の Markdown を差し替える（数値セルの値を変えたいとき）
+// 戻り値の daemon は、テスト内で送信リクエストを検査するために使う。
 async function openFixture(
   page: Page,
   testInfo: TestInfo,
@@ -85,6 +107,9 @@ async function openFixture(
   return { daemon, scenario };
 }
 
+// 【補足】機能追加「前」のスクリーンショットを撮るための基準テスト。環境変数
+// TABLE_FULLSCREEN_BASELINE=1 のときだけ実行され、全画面ボタンがまだ無いことを確認する。
+// 逆に、下の describe はこの変数が 1 のときスキップされる（変更前後の比較撮影用の切り替え）。
 test('table fullscreen baseline', async ({ page }, testInfo) => {
   test.skip(
     process.env['TABLE_FULLSCREEN_BASELINE'] !== '1',
@@ -106,6 +131,12 @@ test.describe('enhanced table fullscreen', () => {
     'After-change acceptance only.',
   );
 
+  // 【補足】全画面の基本動作:
+  // 1. 表内のスクロール位置（横 240 / 縦 300）を設定してから全画面にする。
+  // 2. ダイアログがビューポート全体（1280×800）を覆い、表のスクロール領域にフォーカスが移り、
+  //    ツールチップが残っていない。スクロール位置は引き継がれ、縦横両方向にスクロールできる。
+  // 3. 全画面内でスクロール位置を変えて Escape で閉じると、全画面ボタンにフォーカスが戻り、
+  //    インライン表示の表にも新しいスクロール位置が反映され、チャット全体のスクロール位置は変わらない。
   test('fills the viewport, scrolls both axes, and restores inline focus and position', async ({
     page,
   }, testInfo) => {
@@ -188,6 +219,12 @@ test.describe('enhanced table fullscreen', () => {
       .toBe(chatTop);
   });
 
+  // 【補足】全画面の前後で表の状態がすべて保たれることを検証する。設定する状態:
+  // ソート（Name の降順）、フィルター（Category から Beta を除外 → 40 行）、表示密度（Comfortable）、
+  // 列の非表示（Reference）、列幅の変更（キーボードで → ）、行 1 の詳細表示、セル選択。
+  // assertState() でこれらをまとめて確認し、インライン → 全画面 → インラインの各時点で呼ぶ。
+  // あわせて、セル選択時の「Copy text」と表全体の「Copy」メニューでクリップボードへのコピーも確認する。
+  // context.grantPermissions() はクリップボードの読み書き権限をブラウザに付与する Playwright の API。
   test('preserves sorting, filters, column settings, density, details and selection', async ({
     page,
     context,
@@ -229,6 +266,8 @@ test.describe('enhanced table fullscreen', () => {
       .getByRole('button', { name: 'View details for row 1', exact: true })
       .click();
     await page.locator('td[data-row-index="0"][data-column-index="0"]').click();
+    // 【補足】マウスでセルをクリックした場合は data-pointer-focus が付き、フォーカス枠（outline）を
+    // 表示しない（キーボード操作時だけ枠を出す）ことを確認する。
     const selectedScroller = page.getByRole('table').locator('..');
     await expect(selectedScroller).toHaveAttribute(
       'data-pointer-focus',
@@ -289,6 +328,11 @@ test.describe('enhanced table fullscreen', () => {
     ).toBeFocused();
   });
 
+  // 【補足】全画面中に開いたフィルター・セル詳細・表示密度メニューは、Escape でそれぞれ「内側だけ」
+  // 閉じ、全画面ダイアログは残ること。最後の Escape で初めて全画面が閉じる。
+  // さらに Escape が、エージェントへの送信（prompt）や実行中ターンの中断（cancel / interrupt）
+  // として誤ってデーモンに伝わっていないこと（POST が 0 件）も確認する。
+  // Escape はチャット画面では「生成の中断」に割り当てられているため、この確認が重要になる。
   test('Escape dismisses inner popovers and cell details before fullscreen', async ({
     page,
   }, testInfo) => {
@@ -338,6 +382,9 @@ test.describe('enhanced table fullscreen', () => {
     ).toEqual([]);
   });
 
+  // 【補足】狭い画面（620px・中国語 UI）でセルを選択すると、ツールバーに「复制文本（Copy text）」
+  // ボタンが追加される。そのボタンが右隣の「表格密度（表示密度）」ボタンと重ならず、
+  // 行数表示（共80行）が折り返して高さが変わらず、「复制（Copy）」ボタンが画面内に完全に収まることを検証する。
   test('@smoke keeps the inline toolbar from overlapping after selecting a cell in a narrow window', async ({
     page,
   }, testInfo) => {
@@ -366,6 +413,10 @@ test.describe('enhanced table fullscreen', () => {
     await expect(copyTable).toBeInViewport({ ratio: 1 });
   });
 
+  // 【補足】英語 UI・狭い画面（570 / 600px）で数値セルを選択したとき、ツールバーは
+  // 「Selected 1」とコピー系ボタンだけを表示し、補助的な統計（Non-empty / Numeric、数値統計グループ）は
+  // 隠して、ツールバーが横にはみ出さない（scrollWidth - clientWidth が 0）ことを検証する。
+  // test.step() はレポート上で処理をまとまりとして表示するための区切り。
   test('@smoke keeps English numeric selection actions visible in a narrow window', async ({
     page,
   }, testInfo) => {
@@ -407,6 +458,7 @@ test.describe('enhanced table fullscreen', () => {
     }
   });
 
+  // 【補足】選択なしの状態で、幅 1010px でもツールバーの Copy ボタンが画面内に収まり、はみ出さないこと。
   test('@smoke keeps the English toolbar actions in view without a selection', async ({
     page,
   }, testInfo) => {
@@ -428,6 +480,13 @@ test.describe('enhanced table fullscreen', () => {
     // The desktop chrome leaves the toolbar container ~500px narrower than
     // the page; 1280 lands it in the 620–1200px band that hides labels only
     // while a selection exists (700 lands below 620px, always compact).
+    //
+    // 日本語
+    // デスクトップ版の周囲の UI（サイドバーなど）により、ツールバーのコンテナはページより約 500px 狭くなる。
+    // 1280 だとコンテナ幅が 620〜1200px の帯に入り、「選択がある間だけ」ボタンのラベルを隠す
+    // （700 だと 620px 未満になり、常にコンパクト表示になる）。
+    // 【補足】選択するとラベル「Copy」が隠れてアイコンだけになり、見出しをクリックして選択を解除すると
+    // ラベルが戻ることを確認する。
     await openFixture(page, testInfo, { width: 1280, theme: 'light' });
     const table = page.locator('[data-selection-copy-table]');
     const toolbar = table.locator(':scope > [data-selection-copy-ignore]');
@@ -449,6 +508,9 @@ test.describe('enhanced table fullscreen', () => {
     await expect(copyLabel).toBeVisible();
   });
 
+  // 【補足】非常に長い数値（1234567890.123456）を選択して統計表示（合計など）が長くなっても、
+  // ツールバーの全ボタンが画面内に収まることを検証する。統計グループは横スクロール可能で、
+  // キーボードの → でスクロールできる（scrollLeft > 0）。全画面にしても Copy のラベルが表示される。
   test('@smoke keeps every toolbar action in view after selecting a numeric cell at desktop width', async ({
     page,
   }, testInfo) => {
@@ -501,6 +563,14 @@ test.describe('enhanced table fullscreen', () => {
     ).toBeVisible();
   });
 
+  // 【補足】スマホ幅（390px）かつ shadow DOM 内に描画した場合の総合確認:
+  // - ボタンはラベル（span）を隠してアイコン（svg）だけで表示される。
+  // - 全画面ダイアログが画面全体を覆い、shadow DOM 内のポータルルート（data-web-shell-portal-root）に
+  //   描画される（getRootNode() が ShadowRoot）。ホストページのスタイルから隔離するため。
+  // - フォーカストラップ: ダイアログ内で Tab / Shift+Tab を押すと先頭と末尾の間でフォーカスが循環し、
+  //   ダイアログの外へ出ない（全画面・セル詳細・フィルター・列設定のそれぞれで確認）。
+  // - Escape で内側から順に閉じ、最後は全画面ボタンにフォーカスが戻る。
+  // 本番ビルド（TABLE_FULLSCREEN_BUILT=1）にはテスト専用のハーネス HTML が含まれないためスキップする。
   test('keeps narrow-screen controls and Shadow DOM portals usable', async ({
     page,
   }, testInfo) => {
@@ -638,6 +708,14 @@ test.describe('enhanced table fullscreen', () => {
     ).toBeFocused();
   });
 
+  // 【補足】複数の UI 細部をまとめて確認するテスト:
+  // 1. Copy メニュー: 幅 220px 未満のコンパクトなメニューで、「Copy Markdown」で Markdown 表がコピーされる。
+  //    キーボード（↓ / Enter / Escape）でも操作でき、閉じると Copy ボタンにフォーカスが戻る。
+  // 2. 列見出し: フィルターボタンが見出し文字のすぐ右（間隔 0〜24px）に置かれる。
+  // 3. ソートアイコン: 上下 2 つの矢印（path 4 本）のうち、現在の方向側だけ色が変わり、
+  //    昇順と降順で色の付き方が入れ替わる。
+  // 4. ドラッグ選択: セルを押したまま表の下端付近へマウスを動かすと自動スクロールし、
+  //    選択範囲が下へ広がる。マウスを離すと自動スクロールが止まる（100ms 後も scrollTop が変わらない）。
   test('keeps header controls beside the label and auto-scrolls while dragging', async ({
     page,
     context,
@@ -780,6 +858,9 @@ test.describe('enhanced table fullscreen', () => {
     );
   });
 
+  // 【補足】強制カラーモード（Windows のハイコントラストなど、forced-colors: active）では
+  // ブラウザが色を上書きするため、色だけではソート方向が分からなくなる。そこで矢印の不透明度
+  // （opacity 0.35 / 1）の違いで方向を示していることを検証する（アクセシビリティ対応）。
   test('uses a non-color cue for sort direction in forced colors', async ({
     page,
   }, testInfo) => {
@@ -805,6 +886,10 @@ test.describe('enhanced table fullscreen', () => {
     });
   });
 
+  // 【補足】shadow DOM 内のポータルに描画されるツールバーのメニュー（表示密度・Copy）を、
+  // キーボードだけで操作できることを、インライン表示と全画面表示の両方で検証する。
+  // ↓ でメニューを開いて先頭項目にフォーカス → ↓ で次へ → Enter で決定 → フォーカスはボタンに戻る、
+  // Escape で閉じる、という WAI-ARIA のメニューボタンの標準的な操作パターンに従っているかを見る。
   for (const fullscreen of [false, true]) {
     test(`supports toolbar menus with a Shadow DOM portal, fullscreen=${fullscreen}`, async ({
       page,
@@ -888,6 +973,13 @@ test.describe('enhanced table fullscreen', () => {
     });
   }
 
+  // 【補足】表のメニューやフィルターのポップオーバーが「非モーダル」であることを検証する（4 通り）。
+  // Radix UI などのモーダルなメニューは開いている間 body に pointer-events: none やスクロールロック
+  // （data-scroll-locked）を付けるが、表のコントロールではそれをしない（ページ操作を妨げない）。
+  // pageModality() で body の状態を記録し、各メニューを開いても基準値（baseline）から変わらないことを確認する。
+  // 全画面時は全画面ダイアログ自体がスクロールロックしているので、baseline の scrollLock は '1' になる。
+  // フィルターでは演算子メニュー（Equals / Between など）を Home / End / ↓ / Enter で操作し、
+  // 選択結果が反映され、Escape や入力欄クリックでメニューだけが閉じることも確認する。
   for (const shadow of [false, true]) {
     for (const fullscreen of [false, true]) {
       test(`keeps table controls nonmodal, shadow=${shadow}, fullscreen=${fullscreen}`, async ({
@@ -1013,6 +1105,15 @@ test.describe('enhanced table fullscreen', () => {
     }
   }
 
+  // 【補足】navigator.clipboard（非同期クリップボード API）が使えない環境でも、旧来の方法
+  // （client/utils/clipboard.ts の document.execCommand('copy')）にフォールバックしてコピーできることを検証する。
+  // 手順:
+  // 1. テスト対象ページで navigator.clipboard を undefined に上書きして API を無効化する。
+  // 2. 別タブ（probe）を開き、そちらの clipboard API でクリップボードの内容を読み書きする。
+  //    probe には `/clipboard-probe` へのリクエストを横取りした空ページを使う（同一オリジンで権限を共有するため）。
+  // 3. 「before copy」を書き込んでから対象ページで Copy text / Copy Markdown を実行し、
+  //    probe で読み出した内容がタブ区切り（TSV）/ Markdown の見出し行と「Item 01」を含むことを確認する。
+  // bringToFront() でタブを切り替えるのは、クリップボード操作にはページのフォーカスが必要なため。
   for (const fullscreen of [false, true]) {
     test(`copies through the legacy clipboard fallback, fullscreen=${fullscreen}`, async ({
       page,
@@ -1065,6 +1166,10 @@ test.describe('enhanced table fullscreen', () => {
     });
   }
 
+  // 【補足】全画面で、セルからドラッグを始めて表の左端の操作列（行詳細ボタンなどがある gutter）の上を
+  // 下方向へ動かしても、選択範囲が広がりながら自動スクロールすること（先頭列を固定表示した場合も含む）。
+  // 右クリックメニューの「Freeze first column」で先頭列を固定する。マウスを離した後は
+  // スクロール位置も選択範囲も変化しない（自動スクロールのタイマーが確実に止まる）ことを確認する。
   for (const freeze of [false, true]) {
     test(`extends selection through the left action gutter while scrolling, frozen=${freeze}`, async ({
       page,

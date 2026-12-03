@@ -5,6 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 自動メモリ生成の戦略の 1 つ「independent_model_incremental」の実行器。
+// 会話の各ターン完了後、バックグラウンドで固定モデルのサブエージェントを起動し、
+// 「前回処理以降の差分メッセージ」だけを根拠にメモリファイル（MEMORY.md 等）を更新させる。
+// - 呼び出し元: core/src/services/autoMemoryExtractionService.ts（戦略が independent_model_incremental のとき schedule() する）。
+// - 親会話の全履歴を引き継ぐフォーク方式（fork_full_context）と違い、差分だけを渡すのでトークン消費が少ない。
+// 全体の流れ:
+//   1. schedule(): ターン情報を受け取り、実行中なら最新の 1 件だけを保留（合流 coalesce）。
+//   2. maybeRun(): 差分カーソルを読み、対象メモリディレクトリと既存インデックスを集めて指示文（directive）を作る。
+//   3. runBackgroundTask(): タスクレジストリにバックグラウンドタスクとして登録し、UI/SDK に開始イベントを通知。
+//   4. executeAgent(): メモリディレクトリ内だけ読み書きできる権限でサブエージェントを実行（最大 3 回再試行）。
+//      成功したら書いたファイルのスナップショットとカーソルを保存し、タスクを完了にする。
+// 【注意】現状 strategy-selection.ts の選択関数はこの戦略を返さないため、通常の実行では使われない。
+
 import { systemPromptFromText } from '../../prompts/system-prompt.js';
 import { directoryPermissionPattern } from '../../tools/filesystem-permissions/pathRules.js';
 import * as path from 'node:path';
@@ -75,6 +88,8 @@ import {
   loadAutoMemoryIncrementalState,
 } from './incremental-state.js';
 
+// 【補足】サブエージェントの設定値: 最大 5 ターン（モデル呼び出しの往復回数）、失敗時は最大 3 回再試行、
+// 使えるツールはファイルの読み取り・書き込み・編集の 3 つだけ（シェル実行などは与えない）。
 const AGENT_NAME = 'auto-memory-incremental';
 const AGENT_DESCRIPTION = 'Incremental memory extraction';
 const MAX_TURNS = 5;
@@ -85,6 +100,10 @@ const ALLOWED_TOOLS = [
   EDIT_TOOL_NAME,
 ];
 
+// 【補足】サブエージェントのシステムプロンプト（LLM に渡す文字列なので変更不可）。意味:
+// 「あなたは独立したメモリ抽出エージェント。根拠には渡された差分メッセージと前回生成メモリのスナップショットだけを使う。
+//  Read/Write/Edit は明示されたメモリのルートディレクトリ内でのみ使ってよい。永続的なメモリを更新したら終了し、
+//  無関係な作業はしない。」
 const SYSTEM_PROMPT = [
   'You are an independent memory extraction agent.',
   'Use only the supplied incremental transcript messages and the previous generated-memory snapshot as conversation evidence.',
@@ -95,15 +114,18 @@ const SYSTEM_PROMPT = [
 export interface IndependentModelIncrementalMemoryAgentOptions {
   config: Config;
   sessionStateStore: SessionStateStore;
-  /** Fixed model selected by the session strategy (normally from QCS). */
+  /** Fixed model selected by the session strategy (normally from QCS). （セッションの戦略で選ばれた固定モデル。通常は QCS から取得） */
   model: string;
   onResult?: IndependentModelIncrementalMemoryResultCallback;
 }
 
+// 【補足】実行結果を受け取るコールバック。戻り値は void でも Promise でもよい（同期・非同期どちらの関数も渡せる）。
 export type IndependentModelIncrementalMemoryResultCallback = (
   result: IndependentModelIncrementalMemoryResult,
 ) => void | Promise<void>;
 
+// 【補足】書き込み系ツール（Write/Edit）呼び出しの統計。テレメトリや結果報告に使う。
+// successCount はメモリルート内への成功書き込みのみ数える（ルート外は数えない）。
 export interface IndependentModelIncrementalMemoryWriteStats {
   successfulPaths: string[];
   attemptCount: number;
@@ -117,6 +139,9 @@ export interface IndependentModelIncrementalMemoryWriteStats {
   }>;
 }
 
+// 【補足】1 回の実行結果。status: completed=成功 / failed=失敗 / stopped=中断。
+// committedMessageUuid は成功時のみ設定（次回の差分の起点）。modelRequest* と totalUsage・credits は
+// トークン使用量や課金の集計に使われる。
 export interface IndependentModelIncrementalMemoryResult {
   status: 'completed' | 'failed' | 'stopped';
   taskId: string;
@@ -134,6 +159,7 @@ export interface IndependentModelIncrementalMemoryResult {
   error?: string;
 }
 
+// 【補足】schedule() 時点で取り込んだターン情報（messages は配列をコピーして後からの変更の影響を受けないようにする）。
 interface CapturedTurn extends AutoMemoryTurnContext {
   messages: AutoMemoryTurnContext['messages'];
   onResult?: IndependentModelIncrementalMemoryResultCallback;
@@ -143,6 +169,12 @@ interface CapturedTurn extends AutoMemoryTurnContext {
  * A-group executor: fixed-model, independent, incremental and non-blocking.
  * Calls are coalesced while one extraction is running; the next run always
  * uses the latest captured active lineage and the last encrypted commit.
+ *
+ * 日本語
+ * A グループの実行器: 固定モデル・独立・差分・非ブロッキング。
+ * 抽出が 1 つ実行中の間に来た呼び出しは合流（coalesce）され、次の実行は常に、最後に取り込んだ
+ * アクティブな履歴系列と、最後に暗号化して保存したコミット状態を使う。
+ * 【補足】「A グループ」は実験の群分け（A/B テスト）を指すと思われる【推測】。
  */
 export class IndependentModelIncrementalMemoryAgent {
   private pendingTurn: CapturedTurn | undefined;
@@ -152,6 +184,11 @@ export class IndependentModelIncrementalMemoryAgent {
     private readonly options: IndependentModelIncrementalMemoryAgentOptions,
   ) {}
 
+  // 【補足】ターン完了ごとに呼ばれる。呼び出し側を待たせない（戻り値 void の fire-and-forget）。
+  //   - pendingTurn は常に最新の 1 件で上書きされる（古い保留は捨てる。最新ターンの messages は古い分を含むため）。
+  //   - pump が動いていなければ起動し、終了時（finally）に保留が残っていれば再度 schedule する。
+  // 【注意】finally からの再 schedule は onResult 引数を渡さないため、そのときの pendingTurn の
+  // onResult は undefined で上書きされる（pump のループ終了直後〜finally の間に来た呼び出しのみが該当）。
   schedule(
     turn: AutoMemoryTurnContext,
     onResult?: IndependentModelIncrementalMemoryResultCallback,
@@ -169,12 +206,16 @@ export class IndependentModelIncrementalMemoryAgent {
     }
   }
 
+  // 【補足】実行中・保留中の処理がすべて終わるまで待つ。セッション終了時などに
+  // autoMemoryExtractionService.ts から呼ばれ、書きかけのメモリを残さないようにする。
   async drain(): Promise<void> {
     while (this.pumpPromise || this.pendingTurn) {
       await this.pumpPromise;
     }
   }
 
+  // 【補足】保留がなくなるまで 1 件ずつ順番に実行するループ（同時に 1 つしか走らせない）。
+  // 失敗は警告ログに留め、会話本体には影響させない（バックグラウンド処理のため）。
   private async pump(): Promise<void> {
     while (this.pendingTurn) {
       const turn = this.pendingTurn;
@@ -190,6 +231,12 @@ export class IndependentModelIncrementalMemoryAgent {
     }
   }
 
+  // 【補足】実行前の準備と実行条件の判定:
+  //   - プランモード（計画のみでファイルを変更しないモード）中は実行しない。
+  //   - メッセージが無い（終端 UUID が無い）、またはメモリディレクトリが 1 つも無ければ何もしない。
+  //   - 差分メッセージを求め、メモリディレクトリ（スコープ別: プロジェクト／ユーザー等）を作成し、
+  //     各ディレクトリのインデックス（MEMORY.md）とファイル一覧を読み込んで指示文を組み立てる。
+  //   - 前回生成メモリは、現在のメモリルート内のものだけに絞る（設定変更でルートが変わった場合への対策）。
   private async maybeRun(turn: CapturedTurn): Promise<void> {
     if (this.options.config.isPlanMode?.()) return;
 
@@ -236,6 +283,13 @@ export class IndependentModelIncrementalMemoryAgent {
     });
   }
 
+  // 【補足】サブエージェントを「バックグラウンドタスク」として登録してから実行する。
+  //   1. ExecutionLifecycleService に実行を作成（'silent' で完了通知を出さない）。停止要求時のコールバックは
+  //      AbortController を中断し、実行の終了（settlement.promise）を待つ。
+  //   2. タスクレジストリに internal_agent タスクとして登録し、SDK にタスク開始イベント、
+  //      UI にバックグラウンドタスク一覧の変更を通知する（ユーザーが /tasks 等で確認・停止できる）。
+  //   3. executeAgent() を実行し、その Promise を settlement に記録して完了を待つ。
+  // publicTaskId（amemory-xxxx）は外部に見せる ID、taskId（i-<agentId>）は内部 ID。
   private async runBackgroundTask(params: {
     turn: CapturedTurn;
     endpointUuid: string;
@@ -322,6 +376,14 @@ export class IndependentModelIncrementalMemoryAgent {
     await run;
   }
 
+  // 【補足】サブエージェント本体の実行と、結果の集計・保存・通知を行う。
+  //   - onCompletedToolCall: Write/Edit ツールの完了ごとに呼ばれ、成功・失敗件数と書き込んだパスを記録する。
+  //   - collectRunResult: 各試行のモデルリクエスト ID・トークン使用量・クレジットを合算する。
+  //   - runAttempt: 1 回分の実行。終了理由が end_turn（モデルが自発的に終了）か、max_turns でも何か書けていれば成功。
+  //   - 再試行ループ: 中断・中断エラー・上限到達以外の失敗は最大 MAX_RETRIES 回まで再試行する。
+  //   - 成功時: 書いたメモリ（インデックスファイル以外）の内容をスナップショットし、前回分とマージして
+  //     カーソルとともに保存。タスクを completed にして結果を通知する。
+  //   - 失敗時: タスクがまだ running なら killed/failed にし（exitCode 130 は中断の慣例値）、結果を通知する。
   private async executeAgent(params: {
     turn: CapturedTurn;
     endpointUuid: string;
@@ -467,6 +529,10 @@ export class IndependentModelIncrementalMemoryAgent {
               onCompletedToolCall,
             },
           );
+          // 【補足】権限の閉じ込め: このサブエージェント専用の「シーン」を作り、メモリディレクトリだけを
+          // 読み書き可能とするチェッカーをプロセスの権限マネージャーに登録する。さらにスケジューラーの
+          // permissionContext を差し替えて、ルート内のパスを自動許可・それ以外を拒否させる。
+          // finally で登録を解除し、ツールレジストリも破棄する（リーク防止）。
           scene = `fork:independent-memory:${randomUUID().slice(0, 8)}`;
           config.getProcessPermissionManager()?.registerSceneCheckers(
             scene,
@@ -485,6 +551,9 @@ export class IndependentModelIncrementalMemoryAgent {
           );
           toolRegistry = registries.toolRegistry;
 
+          // 【補足】サブエージェント実行。contextMessages に差分メッセージだけを渡し、
+          // 圧縮（compression）無効・親の推論設定は引き継がない・querySource='auto_memory' で
+          // 課金／テレメトリ上も自動メモリ由来と分かるようにする。
           const result = await runSubagent({
             definition,
             agentId: params.agentId,
@@ -619,6 +688,8 @@ export class IndependentModelIncrementalMemoryAgent {
     }
   }
 
+  // 【補足】コンストラクタで渡されたコールバックと、schedule() 時に渡されたコールバックの両方へ結果を通知する。
+  // コールバックの例外は警告ログに留め、他のコールバックの呼び出しを妨げない。
   private async notifyResult(
     turn: CapturedTurn,
     result: IndependentModelIncrementalMemoryResult,
@@ -636,6 +707,8 @@ export class IndependentModelIncrementalMemoryAgent {
   }
 }
 
+// 【補足】サブエージェントの定義。permissionMode: 'auto'（確認ダイアログなしで許可範囲内を自動実行）、
+// omitAgentsMd: true（プロジェクトの AGENTS.md 等の指示を読み込ませず、メモリ抽出に集中させる）。
 function createDefinition(model: string): LocalAgentDefinition {
   return {
     kind: 'local',
@@ -649,6 +722,7 @@ function createDefinition(model: string): LocalAgentDefinition {
   };
 }
 
+// 【補足】自動承認のエージェントコンテキストに、タスクレジストリを付け加えたもの。
 function createParentContext(config: Config): AgentLoopContext {
   return {
     ...buildAutoApproveAgentContext(config, AGENT_NAME, []),
@@ -662,6 +736,8 @@ function createMemoryPermissionOverride(
 ): () => PermissionContext {
   // Content rules the read/write checkers match against: they grant the
   // in-root paths directly, exactly like the old alwaysAllowRules did.
+  // （訳）読み取り／書き込みチェッカーが照合する内容ルール。旧 alwaysAllowRules と同様に、
+  // ルート内のパスを直接許可する。例: "Edit(//home/u/.qwen/memory/**)"（directoryPermissionPattern は絶対パスの先頭に / を足して // 始まりにする）。
   const allowPatterns = roots.flatMap(({ dir }) => {
     const pattern = directoryPermissionPattern(dir);
     return [`Read(${pattern})`, `Edit(${pattern})`, `Write(${pattern})`];
@@ -672,10 +748,15 @@ function createMemoryPermissionOverride(
     rules: { allow: { session: allowPatterns }, deny: {}, ask: {} },
     // The confinement the old restrictFileAccessToSdkMemoryRoots flag
     // expressed: a fork table whose entries refuse anything outside the roots.
+    // （訳）旧 restrictFileAccessToSdkMemoryRoots フラグが表していた閉じ込め。ルート外のものをすべて拒否する
+    // エントリを持つフォーク用テーブル（scene に登録したチェッカー）で実現する。
     scene,
   });
 }
 
+// 【補足】filePath がいずれかのルートディレクトリの「中」にあるか（ルート自身は含まない）。
+// path.relative の結果が '..' で始まる、または絶対パス（Windows で別ドライブ）なら外側と判定する。
+// 注意: '..foo' のような名前のファイルも外側扱いになる（安全側に倒した判定）。
 function isInsideRoots(
   filePath: string,
   roots: ReadonlyArray<Pick<ScopedAutoMemoryDir, 'dir'>>,
@@ -690,6 +771,8 @@ function isInsideRoots(
   });
 }
 
+// 【補足】書き込んだメモリファイルの現在内容を読み取る（重複パスは Set で除去）。次回の
+// previous_generated_memories として保存される。
 async function snapshotGeneratedMemories(
   filePaths: readonly string[],
 ): Promise<PreviousGeneratedMemory[]> {
@@ -701,6 +784,7 @@ async function snapshotGeneratedMemories(
   );
 }
 
+// 【補足】前回分に今回分を上書きマージする（同じパスは今回の内容で置き換え、Map の挿入順は保たれる）。
 function mergeGeneratedMemorySnapshots(
   previous: readonly PreviousGeneratedMemory[],
   updated: readonly PreviousGeneratedMemory[],

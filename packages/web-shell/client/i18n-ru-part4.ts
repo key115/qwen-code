@@ -1,3 +1,16 @@
+// 【補足】このファイルの役割: Web Shell UI のロシア語（ru）翻訳カタログの第 4 分割部分（RU_PART4）。
+// client/i18n-ru.ts が RU_PART1〜6・RU_REMAINDER や各機能の *_MESSAGES_RU をスプレッドで合成して RU 辞書を作り、
+// client/i18n-catalogs.ts の lazyCatalogs 経由で言語選択時に遅延読み込みされる。
+// 分割されているのは、transcript ビルド（`--mode transcript`）で vite.lib.config.ts の TRANSCRIPT_STUBS により
+// 空スタブ i18n-ru-part4.transcript-stub.ts へ差し替え、エクスポート HTML のサイズを抑えるため。
+// 【補足】値の形式:
+// - キーは 'daemon.usage.skillTitle' のようなドット区切り ID または英語の原文（client/i18n.tsx の EN と対応）。
+// - 値は固定文字列か、`(v) => string` の関数。関数はプレースホルダー変数 v（例: {count}）を受け取り、
+//   テンプレートリテラルで埋め込んだ文字列を返す。`v?.count ?? 0` は v が undefined でも落ちないための
+//   オプショナルチェーン（`?.`）と null 合体演算子（`??`、左辺が null/undefined のときだけ右辺を使う）。
+// - ruPlural()（client/utils/plural.ts）はロシア語の複数形（1 / 2〜4 / それ以外、11〜14 は例外）を選ぶ。
+// - 型 `Record<string, ...>` は Java の Map<String, ...> に相当するオブジェクト型。
+// 翻訳が無いキーは client/i18n.tsx の t() で英語（EN）にフォールバックする。
 import { ruPlural } from './utils/plural.js';
 
 export const RU_PART4: Record<

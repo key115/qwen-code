@@ -27,11 +27,20 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: RuntimeDispatchPayloadAdmission.admit() の単体テスト。
+// admit() は RuntimeBrokerService（ツール実行をワークスペースへディスパッチする直前）から呼ばれ、
+// 「このツール呼び出しペイロードを、このセッションの配置先（外部 Shell レーン／外部ワークスペース等）に
+// 送ってよいか」を判定する受付（admission）処理。拒否する場合は、DB 上の PREPARED 状態の実行行を
+// executionStatus=not_started / error.type=workspace_tool_unsupported で確定（settlePrepared）してから
+// runtime_payload_invalid 例外を投げる。ここでは主に「外部 Shell レーン」での受付・拒否の境界を検証する。
+// モックの意図: DB（ToolExecutionRepository）と公開検証器（RuntimePublicationVerifier）をモックにし、
+// settlePrepared() が呼ばれたか／呼ばれなかったかで「拒否して行を確定したか」を観測している。
 class RuntimeDispatchPayloadAdmissionTest {
     private static final String REFERENCE_PUBLICATION = "pub-1";
     private static final Map<String, Object> REFERENCE =
             Map.of("dispatchMode", "deferred_v3", "publicationId", REFERENCE_PUBLICATION);
 
+    // 【補足】Clock.fixed で時刻を固定し、settlePrepared() に渡る時刻をテストで決定的にしている。
     private final RuntimePublicationVerifier verifier = mock(RuntimePublicationVerifier.class);
     private final ToolExecutionRepository executions = mock(ToolExecutionRepository.class);
     private final RuntimeDispatchPayloadAdmission admission =
@@ -53,6 +62,9 @@ class RuntimeDispatchPayloadAdmissionTest {
         verify(executions, never()).settlePrepared(any(), any(), any());
     }
 
+    // 【補足】is_background=true（バックグラウンド Shell）は外部 Shell レーンでは扱えないため拒否され、
+    // 行が not_started / workspace_tool_unsupported で確定されることを、ArgumentCaptor で
+    // settlePrepared() に渡された Map を取り出して確認する。
     @Test
     void aBackgroundMarkerRefusesAndSettlesTheRow() {
         String payload = "{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"pwd\",\"is_background\":true}}";
@@ -133,6 +145,10 @@ class RuntimeDispatchPayloadAdmissionTest {
         verify(executions).settlePrepared(eq(record), any(), any(Instant.class));
     }
 
+    // 【補足】外部 Shell 能力ダイジェスト（EXTERNAL_SHELL_CAPABILITY_DIGEST）を持つスコープで
+    // セッションコンテキストを作るヘルパー。これにより admit() 内で「外部 Shell レーン」と判定される。
+    // また verifier.externalShell() が（モックの）公開情報を返すように設定し、既定では
+    // 「キャプチャチャネルが存在する」状態にしておく。
     private SessionContext context() {
         var scope = new RuntimeScope("tenant", "workspace", "1", "/workspace",
                 WorkspaceExecutionProfile.EXTERNAL_SHELL_CAPABILITY_DIGEST, "session");
@@ -146,6 +162,9 @@ class RuntimeDispatchPayloadAdmissionTest {
         return context;
     }
 
+    // 【補足】実行行（ToolExecutionRecord）のモックを作るヘルパー。admit() はペイロードの SHA-256 と
+    // 予約済みダイジェスト（getRequestDigest）が一致しないと idempotency 衝突で拒否するため、
+    // ここで同じ計算をして一致させている。reference の既定値は Tool v3 の遅延ディスパッチ（deferred_v3）。
     private ToolExecutionRecord record(String payload) {
         return record(payload, REFERENCE);
     }

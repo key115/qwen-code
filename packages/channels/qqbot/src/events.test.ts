@@ -9,6 +9,23 @@ import {
   afterAll,
 } from 'vitest';
 
+// 【補足】このファイルの役割: QQ ボットチャネル（QQChannel.ts）の「受信イベント処理」を検証する大規模な単体テスト。
+// QQ 公式ボット API は WebSocket ゲートウェイ経由でイベント（C2C=1 対 1 チャット、グループ @ メッセージ、
+// グループ全メッセージ、ボットのグループ追加/削除 等）を送ってくる。QQChannel はそれを受け取り、
+// 重複排除・送信者の許可判定・テキスト整形・添付メディアのダウンロードなどを行ってから、
+// ChannelBase.handleInbound()（共通基盤 @qwen-code/channel-base）へ Envelope（封筒＝正規化済みメッセージ）として渡す。
+// このテストでは:
+// - 外部依存（ws の WebSocket、./api.js の QQ HTTP API、./accounts.js、./login.js、node:fs）をすべてモックする。
+// - ChannelBase も最小限の偽クラスに差し替え、handleInbound に渡された Envelope を mockHandleInbound で記録して検証する。
+// - private メソッド（handleC2C / handleGroup / isDuplicate 等）は `ch as unknown as QQChannelRaw` で型を外して直接呼ぶ。
+//   （TypeScript の private はコンパイル時だけの制約なので、実行時には普通に呼べる。Java のリフレクションに近い発想。）
+// テスト名の多くは中国語（元の開発者が中国語話者のため）。各 describe/it の直前に日本語で意図を補足している。
+
+// 【補足】vi.hoisted(): vi.mock() のファクトリはファイル先頭へ巻き上げ（hoist）られて import より先に実行されるため、
+// ファクトリ内から参照するモック関数も同じく先に作っておく必要がある。そのための仕組み。
+// - mockSendQQMessage / mockRequestQQApi / mockFetchAccessToken: ./api.js（QQ HTTP API）の代役
+// - mockHandleInbound: 偽 ChannelBase.handleInbound が呼ばれたときの Envelope を記録する
+// - pendingDispatches: 非同期ディスパッチ（prepareThenHandleInbound）の Promise を溜め、テスト終了時にすべて待つため
 const {
   mockSendQQMessage,
   mockRequestQQApi,
@@ -23,6 +40,8 @@ const {
   pendingDispatches: [] as Array<Promise<unknown>>,
 }));
 
+// 【補足】ws パッケージの WebSocket の代役。on() でリスナー登録、emit() でテストからイベントを発火できる。
+// send / close は vi.fn() なので、送信内容や切断の有無を検証できる。実ネットワークには接続しない。
 const { MockWebSocket } = vi.hoisted(() => {
   class MockWebSocket {
     static OPEN = 1;
@@ -47,6 +66,8 @@ vi.mock('ws', () => ({
   default: MockWebSocket,
 }));
 
+// 【補足】node:fs は実物を土台に、読み書き系だけモックする（永続化ファイルへの書き込みでディスクを汚さないため）。
+// existsSync は常に false ＝「保存済み状態ファイルは無い」前提で起動させる。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -58,6 +79,7 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+// 【補足】QQ の HTTP API 呼び出しをすべてモックする。getApiBase は固定 URL を返す。
 vi.mock('./api.js', () => ({
   sendQQMessage: mockSendQQMessage,
   requestQQApi: mockRequestQQApi,
@@ -66,6 +88,7 @@ vi.mock('./api.js', () => ({
   fetchGatewayUrl: vi.fn(),
 }));
 
+// 【補足】資格情報（appID/secret のキャッシュファイル）とログイン（QR コード）もモック化し、外部状態に依存させない。
 vi.mock('./accounts.js', () => ({
   getCredsFilePath: () => '/tmp/test-creds.json',
   loadCredentials: () => null,
@@ -81,10 +104,21 @@ vi.mock('./login.js', () => ({
 // cannot diverge from what production imports. The test double suite at the
 // bottom of this file pins every one of those exports to the real module, so a
 // reintroduced hand mirror reddens instead of silently drifting.
+// 日本語
+// パージ処理で使うルーティングキー形状のヘルパーとサニタイザー（sanitizer＝危険な文字の除去関数）は純粋関数なので、
+// 下のテストダブル（モック）では手書きの複製ではなく本物の実装をそのまま使う。こうすれば本番コードが import する
+// ものとモックが食い違うことはない。このファイル末尾のテストダブル検証スイートが、それらのエクスポートが本物の
+// モジュールと同一であることを固定しているので、手書き複製が再導入されれば黙ってずれるのではなくテストが赤くなる。
 const realChannelBase = await vi.importActual<
   typeof import('@qwen-code/channel-base')
 >('@qwen-code/channel-base');
 
+// 【補足】@qwen-code/channel-base（全チャネル共通の基盤パッケージ）のモック。
+// - ChannelBase: QQChannel の親クラス。handleInbound は mockHandleInbound に Envelope を記録するだけ。
+//   prepareThenHandleInbound は「準備（メディアのダウンロード等）→ handleInbound」を非同期で実行し、
+//   その Promise を pendingDispatches に積む（後で settleDispatches() で待つ）。
+// - SessionRouter: セッション復元などは何もしない空実装。
+// - getGlobalQwenDir: 状態保存先を /tmp/test-qwen に固定。
 vi.mock('@qwen-code/channel-base', () => ({
   singleScopeRoutingKey: realChannelBase.singleScopeRoutingKey,
   unwrapMessageRoutingKey: realChannelBase.unwrapMessageRoutingKey,
@@ -134,10 +168,14 @@ vi.mock('@qwen-code/channel-base', () => ({
     }
     protected onSessionDied(_sessionId: string): void {
       // no-op in mock
+      // 【補足】モックでは何もしない（no-op）。
     }
     setBridge(bridge: Record<string, unknown>): void {
       // Mirrors ChannelBase.setBridge's observable effect for the adapter:
       // the replacement bridge becomes the one adapters register against.
+      // 日本語
+      // 本物の ChannelBase.setBridge のうち、アダプターから見える効果だけを再現する:
+      // 置き換え後のブリッジ（AcpBridge＝エージェント本体との通信路）が、アダプターがツール等を登録する先になる。
       this.bridge = bridge;
     }
   },
@@ -160,6 +198,8 @@ vi.mock('@qwen-code/channel-base', () => ({
   truncateCodePoints: realChannelBase.truncateCodePoints,
 }));
 
+// 【補足】vi.mock() を全部定義した後で動的 import（await import）することで、モック済みの依存で QQChannel を読み込む。
+// トップレベル await は ESM でのみ使える構文。
 const { QQChannel } = await import('./QQChannel.js');
 type Envelope = import('@qwen-code/channel-base').Envelope;
 import type {
@@ -179,11 +219,15 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// 【補足】スイート全体で使う一時ディレクトリ。メディアのダウンロード先を TMPDIR 等でここへ向け、最後に削除する。
 const suiteTmpDir = await mkdtemp(join(tmpdir(), 'qwen-qqbot-media-'));
 
+// 【補足】PNG / MP4 ファイルのマジックバイト（先頭シグネチャ）。ダウンロードしたメディアの種類判定に使われる。
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MP4_BYTES = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
 
+// 【補足】グローバル fetch をスタブし、どんな URL でも指定バイト列と Content-Type を返す Response にする
+// （添付メディアのダウンロードテスト用）。
 function stubFetchBytes(bytes: Buffer, contentType = 'image/jpeg'): void {
   vi.stubGlobal(
     'fetch',
@@ -194,6 +238,9 @@ function stubFetchBytes(bytes: Buffer, contentType = 'image/jpeg'): void {
   );
 }
 
+// 【補足】テスト用 QQChannel を作るヘルパー。既定設定は senderPolicy='open'（誰でも可）、sessionScope='user'
+// （ユーザーごとにセッション）、groupPolicy='disabled'、キーワードトリガー ['help', '问答']。
+// 引数で設定（config）・ブリッジ・オプションを部分上書きできる。
 function makeChannel(
   configOverrides?: Record<string, unknown>,
   bridgeOverrides?: Record<string, unknown>,
@@ -224,8 +271,10 @@ function makeChannel(
   return ch;
 }
 
+// 【補足】private メソッドを名前で呼ぶための緩い型（「文字列キー → 何でも受け取る関数」の辞書）。
 type QQChannelRaw = Record<string, (...args: unknown[]) => unknown>;
 
+// 【補足】C2C（1 対 1 のプライベートチャット）メッセージイベントのテストデータを作る。overrides で一部を上書きできる。
 function makeC2CEvent(overrides?: Partial<QQMessageEvent>): QQMessageEvent {
   return {
     id: 'msg-c2c-001',
@@ -239,6 +288,7 @@ function makeC2CEvent(overrides?: Partial<QQMessageEvent>): QQMessageEvent {
   };
 }
 
+// 【補足】グループで @ボット された（GROUP_AT_MESSAGE_CREATE 相当の）メッセージイベントを作る。
 function makeGroupEvent(
   overrides?: Partial<QQGroupMessageEvent>,
 ): QQGroupMessageEvent {
@@ -255,6 +305,7 @@ function makeGroupEvent(
   };
 }
 
+// 【補足】@ なしのグループ全メッセージ（GROUP_MESSAGE_CREATE 相当、groupAll 系の処理対象）を作る。
 function makeGroupAllEvent(
   overrides?: Partial<QQGroupMessageEvent>,
 ): QQGroupMessageEvent {
@@ -274,15 +325,22 @@ function makeGroupAllEvent(
 /**
  * Await every dispatch started through the mocked base so a late continuation
  * can never land in the next test (or after an assertion).
+ *
+ * 日本語
+ * モック化した基盤クラス経由で開始されたディスパッチをすべて待ち合わせる。
+ * こうしないと遅れて完了した処理が次のテストに（あるいはアサーションの後に）紛れ込みうる。
  */
 async function settleDispatches(): Promise<void> {
   const pending = pendingDispatches.splice(0);
   if (pending.length === 0) return;
   await Promise.allSettled(pending);
   // dispatchInbound's finally runs just after the tracked promise resolves.
+  // dispatchInbound の finally は追跡中の Promise が解決した直後に走るので、マイクロタスクを 1 回分待つ。
   await Promise.resolve();
 }
 
+// 【補足】各テストの前にモックとディスパッチ記録をリセットし、偽タイマー（fake timers）を有効にする。
+// 偽タイマーにより setTimeout（メッセージのまとめ待ち等）を vi.advanceTimersByTimeAsync で即座に進められる。
 beforeEach(() => {
   pendingDispatches.length = 0;
   vi.clearAllMocks();
@@ -310,13 +368,17 @@ afterAll(async () => {
 // ---------------------------------------------------------------------------
 // isDuplicate
 // ---------------------------------------------------------------------------
+// 日本語
+// isDuplicate: 同じイベント ID の二重処理を防ぐ重複排除（QQ ゲートウェイは再接続時などに同じイベントを再送しうる）。
 describe('isDuplicate', () => {
+  // 【補足】初めての ID は重複ではない。
   it('首次消息不重复', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
     expect(pvt['isDuplicate']('evt-001')).toBe(false);
   });
 
+  // 【補足】同じ ID を 2 回目に渡すと重複（true）と判定される。
   it('相同 ID 第二次返回 true（重复）', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -324,6 +386,7 @@ describe('isDuplicate', () => {
     expect(pvt['isDuplicate']('evt-001')).toBe(true);
   });
 
+  // 【補足】記録は約 5 分で期限切れになり掃除されるので、時間経過後は同じ ID でも重複扱いされない（メモリを無限に増やさないため）。
   it('5 分钟后旧条目被清理，相同 ID 不再重复', () => {
     vi.setSystemTime(0);
     const ch = makeChannel();
@@ -333,6 +396,7 @@ describe('isDuplicate', () => {
     expect(pvt['isDuplicate']('evt-001')).toBe(false);
   });
 
+  // 【補足】最初の isDuplicate 呼び出しで、古い記録を掃除するタイマー（seenCleanupTimer）が遅延起動されることを確認する。
   it('自动启动 seenCleanupTimer', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -345,6 +409,7 @@ describe('isDuplicate', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】異なる ID は互いに干渉しない。
   it('不同 ID 不重复', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -356,7 +421,10 @@ describe('isDuplicate', () => {
 // ---------------------------------------------------------------------------
 // handleC2C
 // ---------------------------------------------------------------------------
+// 日本語
+// handleC2C: 1 対 1 チャット（C2C_MESSAGE_CREATE）を受け取ったときの処理。
 describe('handleC2C', () => {
+  // 【補足】送信者の openid をチャット ID として、チャット種別 'c2c' を記録する（返信時に C2C 用 API を選ぶため）。
   it('设置 chatTypeMap 为 c2c', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -367,6 +435,8 @@ describe('handleC2C', () => {
     expect(chatTypeMap.get('user-openid-1')).toBe('c2c');
   });
 
+  // 【補足】返信時に「どのメッセージへの返信か」を QQ API に渡す必要があるので、受信メッセージ ID（msg_id）を保存する。
+  // QQ は msg_id 付きの返信（受動返信）しか許さない場面が多いため重要。
   it('设置 replyMsgId', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -378,6 +448,8 @@ describe('handleC2C', () => {
     expect(entry?.msgId).toBe('msg-c2c-001');
   });
 
+  // 【補足】最終的に handleInbound へ渡る Envelope の中身を確認する。600ms 進めるのは、受信をまとめる遅延処理を消化するため。
+  // テキストは "[atMention=true] [送信者名]: 本文" の形に整形され、モデル（LLM）が送信者や @ の有無を把握できるようにする。
   it('触发 handleInbound 带正确参数', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -392,6 +464,7 @@ describe('handleC2C', () => {
     expect(env['text']).toBe('[atMention=true] [Alice]: 你好，帮我查一下天气');
   });
 
+  // 【補足】スラッシュコマンド（/help 等）はラッパーを付けずそのまま渡す。付けるとコマンドとして認識されなくなるため。
   it('斜杠命令不包装 atMention', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -401,6 +474,7 @@ describe('handleC2C', () => {
     expect(env['text']).toBe('/help');
   });
 
+  // 【補足】空白のみ（画像やスタンプだけのメッセージ）は処理しない。
   it('空消息（纯图片/贴纸）不触发 handleInbound', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -409,6 +483,7 @@ describe('handleC2C', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
   });
 
+  // 【補足】同じイベントが 2 回届いても handleInbound は 1 回だけ。
   it('重复消息不触发 handleInbound', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -419,6 +494,7 @@ describe('handleC2C', () => {
     expect(mockHandleInbound).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】送信者名の [ ] はテキスト整形の区切り記号と衝突し、なりすまし（プロンプトインジェクション）に使えるため除去される。
   it('作者名含 [ ] 字符时被清理', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -433,6 +509,7 @@ describe('handleC2C', () => {
     expect(env['text']).toBe('[atMention=true] [GM  Eve]: hello');
   });
 
+  // 【補足】author が無い不正なイベントは捨てる。
   it('missing author 时不触发 handleInbound', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -443,6 +520,7 @@ describe('handleC2C', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
   });
 
+  // 【補足】C2C のスラッシュコマンドは整形も alreadyPrefixed フラグも付かず、そのまま実行対象になる。
   it('runs a C2C slash command without the wrapper', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -454,6 +532,7 @@ describe('handleC2C', () => {
     expect(env.alreadyPrefixed).toBeUndefined();
   });
 
+  // 【補足】forwardBotMessages 設定が有効なら、ボットが送ったメッセージも [bot] タグ付きでモデルに転送する。
   it('forwards bot C2C messages with a [bot] tag when forwardBotMessages is on', async () => {
     const ch = makeChannel({ forwardBotMessages: true });
     const pvt = ch as unknown as QQChannelRaw;
@@ -467,6 +546,7 @@ describe('handleC2C', () => {
     expect(env.text).toContain('你好，帮我查一下天气');
   });
 
+  // 【補足】bot フラグが真偽値以外（1 など）でも、破棄判定と同じ truthy 判定でボット扱いにする（判定の一貫性）。
   it('tags a non-boolean bot flag (truthiness, same as the drop guard)', async () => {
     const ch = makeChannel({ forwardBotMessages: true });
     const pvt = ch as unknown as QQChannelRaw;
@@ -482,6 +562,8 @@ describe('handleC2C', () => {
     expect(env.senderTag).toBe('bot');
   });
 
+  // 【補足】ボットメッセージ転送のログはチャットごとに 1 分に 1 回までに抑制される（ログ洪水防止）。
+  // process.stderr.write をスパイしてログ行数を数えている。
   it('logs a forwarded bot message once per chat per minute', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -511,6 +593,8 @@ describe('handleC2C', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】messageRoutes（メッセージ経路設定）がある場合、ボット由来の "!コマンド"（シェル実行）はシェルではなくモデルへ渡す。
+  // ボットに任意シェルを実行させないための安全策。
   it('forwards a routed bot !command to the model instead of the shell', async () => {
     const ch = makeChannel({
       forwardBotMessages: true,
@@ -528,10 +612,15 @@ describe('handleC2C', () => {
     const env = mockHandleInbound.mock.calls[0][0] as unknown as Envelope;
     // The routed text must reach matchMessageRoute unmarked, so the bot marker
     // rides on the envelope and ChannelBase renders it after routing/sanitizing.
+    // 日本語
+    // 経路判定（matchMessageRoute）には印の付いていない元テキストが届く必要があるので、ボットの印は Envelope の
+    // senderTag に載せ、ChannelBase がルーティング/サニタイズの後で描画する。
     expect(env.text).toBe('!echo hi');
     expect(env.senderTag).toBe('bot');
   });
 
+  // 【補足】ボットのスラッシュコマンド（/clear 等）は実行せず、[bot] 付きのテキストとしてモデルに渡す（先頭が / にならない）。
+  // 他のボットがこちらのセッションをクリアする等の操作をできないようにするため。
   it('forwards a bot slash command to the model instead of running it', async () => {
     const ch = makeChannel({ forwardBotMessages: true });
     const pvt = ch as unknown as QQChannelRaw;
@@ -549,6 +638,7 @@ describe('handleC2C', () => {
     expect(env.text.startsWith('/')).toBe(false);
   });
 
+  // 【補足】forwardBotMessages が無効（既定）なら、ボットからの C2C メッセージは捨てる（ボット同士の無限応答ループ防止）。
   it('drops bot C2C messages unless forwardBotMessages is on', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -563,7 +653,10 @@ describe('handleC2C', () => {
 // ---------------------------------------------------------------------------
 // handleGroup
 // ---------------------------------------------------------------------------
+// 日本語
+// handleGroup: グループで @ボット されたメッセージ（GROUP_AT_MESSAGE_CREATE）の処理。
 describe('handleGroup', () => {
+  // 【補足】グループの openid をチャット ID として種別 'group' を記録する。
   it('设置 chatTypeMap 为 group', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -574,6 +667,7 @@ describe('handleGroup', () => {
     expect(chatTypeMap.get('group-openid-1')).toBe('group');
   });
 
+  // 【補足】グループでも返信用に msg_id を保存する。
   it('设置 replyMsgId', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -595,6 +689,7 @@ describe('handleGroup', () => {
     expect(entry?.msgId).toBe('msg-group-001');
   });
 
+  // 【補足】@ボット 付きグループメッセージは isGroup=true / isMentioned=true / isReplyToBot=true の Envelope になる。
   it('触发 handleInbound 带正确参数：isGroup=true, isMentioned=true', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -617,11 +712,13 @@ describe('handleGroup', () => {
     expect(env['isReplyToBot']).toBe(true);
     expect(env['chatId']).toBe('group-openid-1');
     // allowMention defaults to true
+    // allowMention は既定で true（送信者の完全な OPENID を表示し、モデルがその人を @ できるようにする）
     expect(env['text']).toBe(
       '[atMention=true] [Bob(ABCDEF0123456789ABCDEF0123456789)]: 你好',
     );
   });
 
+  // 【補足】本文からはボット自身への @ だけを取り除き、他メンバーへの @（<@OPENID_ALICE>）は残す。
   it('可见文本只移除机器人 mention', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -640,6 +737,7 @@ describe('handleGroup', () => {
     expect(env['text']).toContain(']: ask <@OPENID_ALICE> now');
   });
 
+  // 【補足】allowMention=false のときは送信者の完全な OPENID を出さない（モデルが他人を勝手に @ できないようにする）。
   it('allowMention=false 时清理 <@OPENID> 标签', async () => {
     const ch = makeChannel({ allowMention: false });
     const pvt = ch as unknown as QQChannelRaw;
@@ -658,9 +756,11 @@ describe('handleGroup', () => {
     await vi.advanceTimersByTimeAsync(600);
     const env = mockHandleInbound.mock.calls[0][0] as Record<string, unknown>;
     // allowMention=false → 8-char disambiguation fragment + ellipsis instead of full OPENID
+    // allowMention=false → 完全な OPENID の代わりに、識別用の先頭 8 文字 ＋ 省略記号（…）を表示する
     expect(env['text']).toBe('[atMention=true] [Bob(ABCDEF01…)]: 帮我翻译这段');
   });
 
+  // 【補足】QQ が author.username を省略した場合は中立的な表示名 'QQ User' を使う。
   it('uses a neutral display name when QQ omits author.username', async () => {
     const ch = makeChannel({ allowMention: false });
     const pvt = ch as unknown as QQChannelRaw;
@@ -680,6 +780,7 @@ describe('handleGroup', () => {
     expect(env['text']).toBe('[atMention=true] [QQ User(ABCDEF01…)]: hello');
   });
 
+  // 【補足】名前が無いときに OPENID を名前としてもメンション用タグとしても二重に出さないことを確認する。
   it('does not duplicate an OPENID as both name and mention tag', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -700,6 +801,7 @@ describe('handleGroup', () => {
     );
   });
 
+  // 【補足】ボットへの @ を取り除いたら空になったメッセージは処理しない。
   it('清理 <@OPENID> 标签后的空消息不触发', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -708,6 +810,7 @@ describe('handleGroup', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
   });
 
+  // 【補足】グループでも @ボット 後のスラッシュコマンドはラッパー無しでそのままコマンドとして渡す。
   it('斜杠命令不包装 atMention', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -728,6 +831,8 @@ describe('handleGroup', () => {
     expect(env['text']).toBe('/status');
   });
 
+  // 【補足】送信者名が本文と同じ文字列（なりすましを狙った名前）でも、送信者ラッパーや @ 情報が失われないことを確認する。
+  // 本文末尾には「机器人 OPENID: …」（ボット自身の OPENID）の行が付与される。
   it('keeps the sender wrapper and member mentions when the body repeats the name', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -763,6 +868,7 @@ describe('handleGroup', () => {
     ).toBe(true);
   });
 
+  // 【補足】本文中の他メンバーへの @ はそのまま残る。
   it('keeps a member mention in the message body', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -781,6 +887,7 @@ describe('handleGroup', () => {
     expect(env.text).toContain('ask <@OPENID_OTHER> about the deploy');
   });
 
+  // 【補足】他メンバーへの @ の後に続くスラッシュコマンドも、コマンドとして認識される。
   it('其他成员 mention 后的斜杠命令仍被识别', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -798,6 +905,7 @@ describe('handleGroup', () => {
     expect(env['text']).toBe('/schedule list');
   });
 
+  // 【補足】グループでも同一イベントの重複は 1 回だけ処理する。
   it('重复消息不触发', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -808,6 +916,7 @@ describe('handleGroup', () => {
     expect(mockHandleInbound).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】group_openid が無い不正イベントは何もせず終了する。
   it('缺失 group_openid 时直接 return', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -820,6 +929,8 @@ describe('handleGroup', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
   });
 
+  // 【補足】GROUP_AT_MESSAGE_CREATE は「ボットが @ された」イベントなので、mentions が無くても（@all 等）@ されたものとして扱い、
+  // 返信用 msg_id も新しいメッセージで上書きする。
   it('@all (isAtBot=false) with no mentions defaults to isAtBot=true for GROUP_AT_MESSAGE_CREATE', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -843,6 +954,7 @@ describe('handleGroup', () => {
     expect(replyMsgId.get('group-openid-1')?.msgId).toBe('msg-group-001');
   });
 
+  // 【補足】グループの能動メッセージ（ボットからの自発送信）が無効でも、@ボット への受動返信は可能なので処理を続ける。
   it('groupActiveMsgEnabled=false 时 @bot 消息仍能通过（被动回复）', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -866,6 +978,7 @@ describe('handleGroup', () => {
     expect(mockHandleInbound).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】以下数件はグループ版の forwardBotMessages の挙動（C2C と同じ規則）。転送時は [bot] タグを付ける。
   it('bot 消息在 forwardBotMessages 开启时被转发并打 [bot] 标签', async () => {
     const ch = makeChannel({ forwardBotMessages: true });
     const pvt = ch as unknown as QQChannelRaw;
@@ -885,6 +998,7 @@ describe('handleGroup', () => {
     expect(env['text']).toContain('auto reply');
   });
 
+  // 【補足】bot フラグが truthy な非 boolean でもボット扱い。
   it('tags a group author whose bot flag is truthy but not boolean', async () => {
     const ch = makeChannel({ forwardBotMessages: true });
     const pvt = ch as unknown as QQChannelRaw;
@@ -904,6 +1018,7 @@ describe('handleGroup', () => {
     expect(env['senderTag']).toBe('bot');
   });
 
+  // 【補足】転送したボットメッセージの通知ログが 1 回出る。
   it('logs the forwarded notice for a delivered group message', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -924,6 +1039,7 @@ describe('handleGroup', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】ボットのスラッシュメッセージはコマンド表ではなくモデルへ（先頭を / にしない）。
   it('forwarded bot slash messages in a group reach the model, not the command table', async () => {
     const ch = makeChannel({ forwardBotMessages: true });
     const pvt = ch as unknown as QQChannelRaw;
@@ -944,6 +1060,7 @@ describe('handleGroup', () => {
     expect(String(env['text']).startsWith('/')).toBe(false);
   });
 
+  // 【補足】messageRoutes がある場合、ボットの "!コマンド" はシェル実行（bang gate）に入れず、テキストのまま senderTag='bot' で渡す。
   it('keeps a routed bot !command in the model context instead of the bang gate', async () => {
     const ch = makeChannel({
       forwardBotMessages: true,
@@ -971,10 +1088,14 @@ describe('handleGroup', () => {
     const env = mockHandleInbound.mock.calls[0][0] as Record<string, unknown>;
     // Route matching sees the unmarked head; the marker is on the envelope so
     // ChannelBase can render it after routing (and keep it out of the bang gate).
+    // 日本語
+    // 経路判定は印の無い先頭部分を見る。ボットの印は Envelope 側に載せ、ChannelBase がルーティング後に描画できるようにする
+    // （そして "!" によるシェル実行判定＝bang gate には掛からないようにする）。
     expect(env['text']).toBe('!echo hi');
     expect(env['senderTag']).toBe('bot');
   });
 
+  // 【補足】人間の送信者による経路付きメッセージはテキストが一切変更されない（[bot] タグは付かない）。
   it('human routed messages keep their text unchanged (no [bot] tag)', async () => {
     const ch = makeChannel({
       messageRoutes: { '/proj': '/proj' },
@@ -1002,6 +1123,7 @@ describe('handleGroup', () => {
     expect(env['text']).toBe('!echo hi');
   });
 
+  // 【補足】forwardBotMessages が有効でも、人間のメッセージには [bot] タグを付けない。
   it('人类消息在 forwardBotMessages 开启时被转发且不打 [bot] 标签', async () => {
     const ch = makeChannel({ forwardBotMessages: true });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1021,6 +1143,7 @@ describe('handleGroup', () => {
     expect(env['text']).not.toContain('[bot] ');
   });
 
+  // 【補足】既定（forwardBotMessages 無効）ではボットのメッセージは転送しない。
   it('bot 消息默认不被转发（forwardBotMessages 默认关闭）', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1037,6 +1160,7 @@ describe('handleGroup', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
   });
 
+  // 【補足】人間が本文に "[bot]" と書いてボットになりすますことはできない（タグは除去される）。
   it('用户消息里的 [bot] 被剥离，不能伪造机器人身份', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1052,6 +1176,7 @@ describe('handleGroup', () => {
     expect(env['text']).not.toContain('[bot]');
   });
 
+  // 【補足】送信者 OPENID が想定形式（32 桁の 16 進数）でなければ、8 文字片だけ表示し、stderr に警告を出す。
   it('senderOpenId 非 32 位 hex 时显示 8 位片段并打 stderr 日志', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1073,6 +1198,7 @@ describe('handleGroup', () => {
     expect(mockHandleInbound).toHaveBeenCalledTimes(1);
     const env = mockHandleInbound.mock.calls[0][0] as Record<string, unknown>;
     // 校验不通过的 openid 显示 8 位片段（截断后加 …），而非完整 openid
+    // 形式チェックに通らない openid は完全な値ではなく 8 文字の断片（切り詰めて … を付ける）で表示する
     expect(env['text']).toBe(
       '[atMention=true] [Bob(ZZZ12345…)]: <@OPENID_BOT> 你好',
     );
@@ -1089,6 +1215,7 @@ describe('handleGroup', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】31 桁の 16 進数＝文字種は正しく長さだけが違反するケース。正規表現の長さ制約 {32} の退行を検出するため。
   it('31 位纯 hex senderOpenId 只违反长度约束时显示 8 位片段并告警', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1100,6 +1227,9 @@ describe('handleGroup', () => {
     // 31 hex chars: violates only the {32} length constraint, not the
     // character set — so if {32} ever regresses to {32,} or +, this test
     // fails instead of silently passing.
+    // 日本語
+    // 31 文字の 16 進数: 文字種ではなく {32} という長さ制約だけに違反する。もし {32} が {32,} や + に退行したら、
+    // このテストは黙って通るのではなく失敗する。
     pvt['handleGroup'](
       makeGroupEvent({
         author: {
@@ -1113,6 +1243,7 @@ describe('handleGroup', () => {
     expect(mockHandleInbound).toHaveBeenCalledTimes(1);
     const env = mockHandleInbound.mock.calls[0][0] as Record<string, unknown>;
     // 校验不通过的 openid 显示 8 位片段（截断后加 …），而非完整 openid
+    // 形式チェックに通らない openid は完全な値ではなく 8 文字の断片（切り詰めて … を付ける）で表示する
     expect(env['text']).toBe(
       '[atMention=true] [Bob(ABCDEF01…)]: <@OPENID_BOT> 你好',
     );
@@ -1129,6 +1260,7 @@ describe('handleGroup', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】同じチャット＋同じ不正 OPENID の警告は 1 回だけ（ログ洪水防止の重複排除）。
   it('同一 chatId + 同一非法 senderOpenId 只告警一次（去重）', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1166,6 +1298,7 @@ describe('handleGroup', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】重複排除のキーはチャット ID 単位なので、別のチャットなら同じ不正 OPENID でもそれぞれ 1 回ずつ警告する。
   it('不同 chatId 下同一非法 senderOpenId 各告警一次（去重按 chatId 作用域）', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1175,6 +1308,7 @@ describe('handleGroup', () => {
       .mockImplementation(() => true);
 
     // 默认 group-openid-1
+    // 既定のチャットは group-openid-1
     pvt['handleGroup'](
       makeGroupEvent({
         id: 'd1',
@@ -1185,6 +1319,7 @@ describe('handleGroup', () => {
       }),
     );
     // 另一个 chatId，同一非法 senderOpenId——去重键是 `${chatId}:${senderOpenId}`
+    // 別の chatId で同じ不正 senderOpenId を送る——重複排除のキーは `${chatId}:${senderOpenId}`
     pvt['handleGroup'](
       makeGroupEvent({
         id: 'd2',
@@ -1206,6 +1341,7 @@ describe('handleGroup', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】チャット ID が長くても、警告の重複排除キーが（切り詰め等で）衝突せず区別されることを確認する。
   it('keeps malformed-sender warning keys distinct for long chat IDs', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1238,6 +1374,9 @@ describe('handleGroup', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】警告の重複排除キーの送信者部分は 64 コードポイント（Unicode code point）で切り詰められる（キーの肥大化防止）。
+  // 先頭 64 個の絵文字が同じ 2 人はキーが同一になるので、警告は 1 回だけ。
+  // Array.from(文字列) はコードポイント単位に分割するので、絵文字（UTF-16 では 2 単位）も 1 文字として数えられる。
   it('caps malformed-sender warning keys at 64 Unicode code points', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1275,6 +1414,8 @@ describe('handleGroup', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】警告済みキーの集合（warnedSenderOpenIds）は 500 件を超えるとクリアされる（メモリ上限）。
+  // クリア後は以前警告したキーでも再び警告されることを確認する。
   it('warnedSenderOpenIds 超过 500 条后重置，此前告警过的键重新告警', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1286,6 +1427,10 @@ describe('handleGroup', () => {
     // 501 条不同非法 senderOpenId（非 32-hex，能通过非空检查），同一 chatId。
     // handleGroup/prepareGroupMessage 是同步的、stderr 告警即时发出，
     // 因此循环内无需逐条 advance timers，最后统一推进一次即可。
+    // 日本語
+    // 同じ chatId で、互いに異なる 501 個の不正 senderOpenId（32 桁 16 進でないが、空ではないので空チェックは通る）を送る。
+    // handleGroup / prepareGroupMessage は同期的で stderr 警告もその場で出るので、
+    // ループ内で毎回タイマーを進める必要はなく、最後にまとめて 1 回進めればよい。
     for (let i = 0; i < 501; i++) {
       pvt['handleGroup'](
         makeGroupEvent({
@@ -1300,6 +1445,7 @@ describe('handleGroup', () => {
     await vi.advanceTimersByTimeAsync(600);
 
     // 第 501 条触发 size>500 清空，重置后第 1 条用过的非法 openid 重新告警
+    // 501 件目で size>500 となり集合がクリアされる。リセット後は、1 件目で使った不正 openid が再び警告される
     pvt['handleGroup'](
       makeGroupEvent({
         id: 'msg-warn-reset-final',
@@ -1320,6 +1466,7 @@ describe('handleGroup', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】allowMention=false で同じニックネームの別人がいても、OPENID の先頭 8 文字で区別できる。
   it('allowMention=false 时同昵称不同发送者用前 8 位消歧', async () => {
     const ch = makeChannel({ allowMention: false });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1351,10 +1498,13 @@ describe('handleGroup', () => {
       (c) => (c[0] as Record<string, unknown>)['text'] as string,
     );
     // 两条消息昵称相同，但前缀分别带各自前 8 位片段（+ …）用于消歧
+    // 2 件のメッセージはニックネームが同じだが、それぞれ自分の OPENID 先頭 8 文字（＋ …）が付くので区別できる
     expect(texts[0]).toContain('[Bob(ABCDEF01…)]');
     expect(texts[1]).toContain('[Bob(FEDCBA98…)]');
   });
 
+  // 【補足】allowMention=false の場合は不正な OPENID でも 8 文字片を表示し、形式警告は出さない
+  // （完全な OPENID を使わないので形式は問題にならない）。
   it('allowMention=false 时非法 senderOpenId 仍显示 8 位片段且不告警', async () => {
     const ch = makeChannel({ allowMention: false });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1379,6 +1529,9 @@ describe('handleGroup', () => {
     const env = mockHandleInbound.mock.calls[0][0] as Record<string, unknown>;
     // 任意非空值都得到 8 位片段（截断后加 …，sanitizeSenderName 原样返回该值），
     // 且 allowMention=false 门控抑制了格式告警
+    // 日本語
+    // 空でない値ならどれでも 8 文字の断片になる（切り詰めて … を付ける。sanitizeSenderName はその値をそのまま返す）。
+    // また allowMention=false の分岐が形式警告を抑止している。
     expect(env['text']).toBe('[atMention=true] [Bob(ZZZ12345…)]: 查一下天气');
 
     const calls = stderrSpy.mock.calls.map((c) => String(c[0]));
@@ -1389,6 +1542,7 @@ describe('handleGroup', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】絵文字始まりの OPENID を切り詰めても、サロゲートペアが途中で割れて孤立サロゲート（不正文字）が残らないことを確認する。
   it('allowMention=false 时 emoji 开头的非法 senderOpenId 截断不产生孤立代理项', async () => {
     const ch = makeChannel({ allowMention: false });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1396,6 +1550,10 @@ describe('handleGroup', () => {
     // 'a😀😀😀😀' 非 32-hex、含多字节字符（U+1F600，UTF-16 下是代理对）。
     // 统一兜底走 truncateCodePoints 按码点截断：5 个码点 ≤ 8 → 完整保留。
     // 若按 UTF-16 单元 slice 会劈开代理对留下孤立代理项（渲染为 \uFFFD）。
+    // 日本語
+    // 'a😀😀😀😀' は 32 桁 16 進ではなく、マルチバイト文字（U+1F600。UTF-16 ではサロゲートペア＝2 単位で 1 文字）を含む。
+    // 共通のフォールバック処理は truncateCodePoints でコードポイント単位に切り詰める: 5 コードポイント ≤ 8 → 全部残る。
+    // もし UTF-16 単位で slice すると、サロゲートペアを分断して孤立サロゲート（� として表示される）が残ってしまう。
     pvt['handleGroup'](
       makeGroupEvent({
         id: 'msg-surrogate',
@@ -1412,15 +1570,19 @@ describe('handleGroup', () => {
     const env = mockHandleInbound.mock.calls[0][0] as Record<string, unknown>;
     const text = env['text'] as string;
     // 8 位片段完整保留 5 个码点（+ 省略号），无替换符、无孤立代理项
+    // 8 文字片には 5 コードポイントがすべて残り（＋省略記号）、置換文字も孤立サロゲートも無い
     expect(text).toBe('[atMention=true] [Bob(a😀😀😀😀…)]: 测试一下');
     expect(text).not.toContain('\uFFFD');
     expect(
+      // 【補足】この正規表現は「後ろに下位サロゲートが続かない上位サロゲート」または「前に上位サロゲートが無い下位サロゲート」＝孤立サロゲートを探す。
       /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
         text,
       ),
     ).toBe(false);
   });
 
+  // 【補足】旧形式の author.id しか無い場合、それを送信者 ID として使い、位置固定の識別タグ（8 文字片）として表示する。
+  // 送信者名に OPENID 風の文字列を入れても、末尾の本物のタグで区別できる。
   it('uses legacy author.id as the positional identity tag', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1443,6 +1605,7 @@ describe('handleGroup', () => {
     );
   });
 
+  // 【補足】旧形式 id のみの送信者は OPENID 形式の警告対象にしない（そもそも OPENID ではないため）。
   it('uses a legacy-only author id as identity without an OPENID warning', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1472,6 +1635,7 @@ describe('handleGroup', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】旧形式 id が 16 進 32 桁に見えても、@ 可能な OPENID としては扱わない（8 文字片表示）。
   it('does not treat a hex-shaped legacy author id as a mentionable OPENID', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1504,7 +1668,11 @@ describe('handleGroup', () => {
 // ---------------------------------------------------------------------------
 // handleGroupAll
 // ---------------------------------------------------------------------------
+// 日本語
+// handleGroupAll: @ なしを含むグループ全メッセージ（GROUP_MESSAGE_CREATE）の処理。
+// groupAllPolicy 設定で扱いが変わる: 'log'（記録のみ、既定）/ 'all'（全部モデルへ）/ 'keyword'（キーワード一致時のみ）。
 describe('handleGroupAll', () => {
+  // 【補足】既定の policy=log ではログに残すだけでモデルへは渡さない。
   it('默认 policy=log 时不触发 handleInbound', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1513,6 +1681,7 @@ describe('handleGroupAll', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
   });
 
+  // 【補足】log でもチャット種別は記録しておく（後で返信等に使うため）。
   it('policy=log 时设置 chatTypeMap', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -1523,6 +1692,7 @@ describe('handleGroupAll', () => {
     expect(chatTypeMap.get('group-openid-1')).toBe('group');
   });
 
+  // 【補足】policy=all なら @ なしメッセージもモデルへ渡し、[atMention=false] を付ける。
   it('policy=all 时触发 handleInbound', async () => {
     const ch = makeChannel({ groupAllPolicy: 'all' });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1535,6 +1705,7 @@ describe('handleGroupAll', () => {
     expect(env['text']).toContain(']: hello world');
   });
 
+  // 【補足】policy=keyword ではキーワード（大文字小文字は区別しない）を含むメッセージだけ渡す。
   it('policy=keyword 时只有匹配关键词才触发', async () => {
     const ch = makeChannel({
       groupAllPolicy: 'keyword',
@@ -1555,6 +1726,7 @@ describe('handleGroupAll', () => {
     expect(mockHandleInbound).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】中国語キーワードでも一致判定できる。
   it('policy=keyword 时只有匹配中文关键词才触发', async () => {
     const ch = makeChannel({
       groupAllPolicy: 'keyword',
@@ -1567,6 +1739,7 @@ describe('handleGroupAll', () => {
     expect(mockHandleInbound).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】キーワードは単語境界で判定する: "helpful" は "help" に一致しない（誤反応の防止）。
   it('policy=keyword word-boundary: 不含关键词子串不触发 (e.g. "helpful" ≠ "help")', async () => {
     const ch = makeChannel({
       groupAllPolicy: 'keyword',
@@ -1581,6 +1754,7 @@ describe('handleGroupAll', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
   });
 
+  // 【補足】ポリシーを通過したメッセージは @ なしでも返信用 msg_id を保存する。
   it('sets replyMsgId for all messages passing the policy gate (including non-@)', () => {
     const ch = makeChannel({ groupAllPolicy: 'all' });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1594,6 +1768,7 @@ describe('handleGroupAll', () => {
     expect(entry?.msgId).toBe('msg-groupall-001');
   });
 
+  // 【補足】@ボット 付きのメッセージでも返信用 msg_id を保存する。
   it('isAtBot=true 时设置 replyMsgId', () => {
     const ch = makeChannel({ groupAllPolicy: 'all' });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1616,6 +1791,7 @@ describe('handleGroupAll', () => {
     expect(entry?.msgId).toBe('msg-groupall-001');
   });
 
+  // 【補足】@ボット ＋ / で始まるコマンドは、@ を除去した後のテキスト（cleanText）でコマンドとして渡す。
   it('斜杠命令（isAtBot + /prefix）用 cleanText 发送', async () => {
     const ch = makeChannel({ groupAllPolicy: 'all' });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1636,6 +1812,7 @@ describe('handleGroupAll', () => {
     expect(env['text']).toBe('/help');
   });
 
+  // 【補足】groupAll でも forwardBotMessages が有効ならボットメッセージを [bot] タグ付きで転送する。
   it('bot 消息在 forwardBotMessages 开启时被 handleGroupAll 转发并打 [bot] 标签', async () => {
     const ch = makeChannel({ groupAllPolicy: 'all', forwardBotMessages: true });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1652,6 +1829,7 @@ describe('handleGroupAll', () => {
     expect(env['text']).toContain('auto reply');
   });
 
+  // 【補足】ポリシーで捨てられたボットメッセージについて「転送した」旨のログは出さない（ログ同士の矛盾防止）。
   it('does not announce a forwarded bot message that group-all policy drops', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -1668,6 +1846,9 @@ describe('handleGroupAll', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
     // The notice means "dispatched", so a policy-dropped message must not print
     // it — otherwise the two stderr lines contradict each other.
+    // 日本語
+    // この通知は「ディスパッチした」という意味なので、ポリシーで捨てたメッセージで出してはいけない。
+    // さもないと stderr の 2 行が互いに矛盾する。
     expect(
       stderr.mock.calls.filter(([line]) =>
         String(line).includes('forwardBotMessages: bot-authored message'),
@@ -1679,6 +1860,7 @@ describe('handleGroupAll', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】実際に配送された groupAll メッセージでは転送通知ログが 1 回出る。
   it('logs the forwarded notice for a delivered group-all message', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -1701,6 +1883,7 @@ describe('handleGroupAll', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】経路付きの groupAll ボットメッセージは経路判定用にテキストを変えず、印は senderTag で運ぶ。
   it('group-all routed bot messages keep route matching and carry the marker', async () => {
     const ch = makeChannel({
       groupAllPolicy: 'all',
@@ -1721,6 +1904,7 @@ describe('handleGroupAll', () => {
     expect(env['senderTag']).toBe('bot');
   });
 
+  // 【補足】既定ではボットメッセージは groupAll でも転送されない。
   it('bot 消息默认不被 handleGroupAll 转发', async () => {
     const ch = makeChannel({ groupAllPolicy: 'all' });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1734,6 +1918,7 @@ describe('handleGroupAll', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
   });
 
+  // 【補足】グループで能動メッセージが無効化されていると、@ なしメッセージには反応しない（受動返信の対象外のため）。
   it('groupActiveMsgEnabled=false 时被阻断', async () => {
     const ch = makeChannel({ groupAllPolicy: 'all' });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1747,6 +1932,7 @@ describe('handleGroupAll', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
   });
 
+  // 【補足】能動メッセージ無効でも、@ボット メッセージには受動返信できるので通す。
   it('groupActiveMsgEnabled=false 但 @-bot 消息允许通过（被动回复）', async () => {
     const ch = makeChannel({ groupAllPolicy: 'all' });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1756,6 +1942,7 @@ describe('handleGroupAll', () => {
     groupActiveMsgEnabled.set('group-openid-1', false);
 
     // @-bot mention passes through even when active messages disabled
+    // 能動メッセージが無効でも @ボット のメンションは通す
     pvt['handleGroupAll'](
       makeGroupAllEvent({
         content: '<@OPENID_BOT> 你好',
@@ -1774,6 +1961,7 @@ describe('handleGroupAll', () => {
     expect(env['isMentioned']).toBe(true);
   });
 
+  // 【補足】groupAll でも同一イベントの重複は 1 回だけ。
   it('重复消息不触发', async () => {
     const ch = makeChannel({ groupAllPolicy: 'all' });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1784,6 +1972,7 @@ describe('handleGroupAll', () => {
     expect(mockHandleInbound).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】@ なしの場合のテキスト形式を固定する。
   it('isAtBot=false 时的 text 格式正确', async () => {
     const ch = makeChannel({ groupAllPolicy: 'all' });
     const pvt = ch as unknown as QQChannelRaw;
@@ -1793,11 +1982,13 @@ describe('handleGroupAll', () => {
     await vi.advanceTimersByTimeAsync(600);
     const env = mockHandleInbound.mock.calls[0][0] as Record<string, unknown>;
     // isAtBot=false → no botOpenId, no suffix, but senderOpenId displayed
+    // isAtBot=false → ボットの OPENID も末尾の付加情報も無いが、送信者 OPENID は表示する
     expect(env['text']).toBe(
       '[atMention=false] [Charlie(FEDCBA9876543210FEDCBA9876543210)]: hello world',
     );
   });
 
+  // 【補足】policy=keyword なのにキーワードが空なら、@ なしメッセージは全部捨て、「no keywords configured」と警告する。
   it('policy=keyword with empty keywordTriggers drops non-@-bot messages', async () => {
     const ch = makeChannel({
       groupAllPolicy: 'keyword',
@@ -1820,6 +2011,7 @@ describe('handleGroupAll', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】空文字列だけのキーワード一覧も「キーワード無し」と同じ扱い（空文字は全てに一致してしまうため）。
   it('policy=keyword with all-empty-string keywordTriggers drops non-@-bot messages', async () => {
     const ch = makeChannel({
       groupAllPolicy: 'keyword',
@@ -1836,8 +2028,11 @@ describe('handleGroupAll', () => {
 
 // ---------------------------------------------------------------------------
 // 群管理事件
+// 日本語
+// グループ管理イベント（ボットのグループ追加/削除、能動メッセージの有効/無効切替）
 // ---------------------------------------------------------------------------
 describe('群管理事件', () => {
+  // 【補足】GROUP_ADD_ROBOT: ボットがグループに追加されたら、そのグループをチャット種別 'group' として記録する。
   describe('handleGroupAddRobot', () => {
     it('设置 chatTypeMap', () => {
       const ch = makeChannel();
@@ -1855,7 +2050,9 @@ describe('群管理事件', () => {
     });
   });
 
+  // 【補足】GROUP_DEL_ROBOT: ボットがグループから外されたら、そのグループに関する状態をすべて掃除する。
   describe('handleGroupDelRobot', () => {
+    // 【補足】チャット種別・返信用 msg_id・能動メッセージ可否の 3 つのマップから、そのグループの項目が消えることを確認する。
     it('清理 chatTypeMap, groupActiveMsgEnabled, replyMsgId', () => {
       const ch = makeChannel();
       const pvt = ch as unknown as QQChannelRaw;
@@ -1889,6 +2086,7 @@ describe('群管理事件', () => {
       expect(groupActiveMsgEnabled.has('group-del-1')).toBe(false);
     });
 
+    // 【補足】moderationTools（モデレーション用ツール）が参照する「最近の受信メッセージ」リングバッファからもグループを消す。
     it('drops the group from the recent-inbound ring', () => {
       const ch = makeChannel({ moderationTools: true });
       const pvt = ch as unknown as QQChannelRaw;
@@ -1906,6 +2104,8 @@ describe('群管理事件', () => {
       expect(ring.has('group-del-1')).toBe(false);
     });
 
+    // 【補足】実験的機能 cron-msg-experimental（定期実行ジョブの出力をまとめて送る）用のバッファとタイマーも、
+    // グループ削除時に全部破棄される（clearTimeout が 2 回呼ばれる）。
     it('清理 cron buffer/timer（cron-msg-experimental 启用）', () => {
       const ch = makeChannel({ 'cron-msg-experimental': true });
       const pvt = ch as unknown as QQChannelRaw;
@@ -1918,6 +2118,7 @@ describe('群管理事件', () => {
       });
 
       // Populate streamState so Fix 1's streamState-based matching works.
+      // streamState を用意しておき、Fix 1 で導入された streamState ベースの照合（どのセッションがこのグループ宛てか）が働くようにする。
       const streamState = (ch as unknown as Record<string, unknown>)[
         'streamState'
       ] as Map<
@@ -1980,12 +2181,16 @@ describe('群管理事件', () => {
     });
 
     // B1: streamState cleanup
+    // B1: streamState の掃除
+    // 【補足】streamState（ストリーミング送信中の応答をセッションごとに溜める状態）のうち、削除されたグループ宛ての項目だけを消し、
+    // 保留中のフラッシュタイマーも止める。別グループの項目は残す。
     it('clears streamState entries and cancels timers for removed group', () => {
       const ch = makeChannel();
       const pvt = ch as unknown as QQChannelRaw;
       const chp = ch as unknown as Record<string, unknown>;
 
       // Pre-populate streamState with entries for the group
+      // このグループ宛ての項目を streamState に事前投入する
       const streamState = chp['streamState'] as Map<
         string,
         {
@@ -2018,17 +2223,23 @@ describe('群管理事件', () => {
       pvt['handleGroupDelRobot'](evt);
 
       // Entry for removed group is deleted
+      // 削除されたグループの項目は消える
       expect(streamState.has('sid-1')).toBe(false);
       // Entry for other group is preserved
+      // 別グループの項目は残る
       expect(streamState.has('sid-2')).toBe(true);
       expect(streamState.get('sid-2')!.chatId).toBe('other-group');
       // Timer was cancelled
+      // タイマーはキャンセルされた
       expect(clearTimeoutSpy).toHaveBeenCalled();
 
       clearTimeoutSpy.mockRestore();
     });
 
     // B2: detect type check — streamState entry has the right shape
+    // B2: 型の確認 — streamState の項目が想定どおりの形をしている
+    // 【補足】streamState の項目が chatId / buffer を持つ形であること（グループ削除処理が chatId で照合する前提）を確認し、
+    // 実際にその項目が掃除されることを確かめる。
     it('detect type check: streamState entry has chatId and buffer fields for group-del cleanup', () => {
       const ch = makeChannel();
       const pvt = ch as unknown as QQChannelRaw;
@@ -2046,6 +2257,7 @@ describe('群管理事件', () => {
       });
 
       // Verify entry has correct shape before cleanup
+      // 掃除の前に、項目が正しい形であることを確認する
       const entry = streamState.get('sid-detect')!;
       expect(entry.chatId).toBe('group-detect');
       expect(entry.buffer).toBe('test buffer');
@@ -2053,6 +2265,9 @@ describe('群管理事件', () => {
 
       // handleGroupDelRobot iterates streamState checking state.chatId === groupId
       // Verify the cleanup targets the right group
+      // 日本語
+      // handleGroupDelRobot は streamState を走査し state.chatId === groupId を調べる。
+      // 掃除が正しいグループを対象にすることを確認する。
       const evt: GroupDelRobotEvent = {
         group_openid: 'group-detect',
         op_member_openid: 'admin-1',
@@ -2065,6 +2280,14 @@ describe('群管理事件', () => {
 
     // B3: full cleanup — reply anchor, msgSeqMap cascade, session sets,
     // group-level state, onSessionDied
+    // 日本語
+    // B3: 完全な掃除 — 返信アンカー、msgSeqMap の連鎖削除、セッション単位の集合、グループ単位の状態、onSessionDied
+    // 【補足】グループ削除時の「全部まとめて掃除」の検証。用語:
+    // - sessionReplyMsgId: セッションごとの返信アンカー（どの受信メッセージ msg_id に対して返信しているか）。
+    // - msgSeqMap: msg_id ごとの msg_seq カウンター。QQ は 1 つの msg_id に複数回返信するとき msg_seq を増やす必要があり、
+    //   (msg_id, msg_seq) が同じだと重複として捨てる。アンカーが解放されたら不要になったカウンターも連鎖的に消す。
+    // - flushingSessions / pendingStreamDelete / flushedSessions: ストリーミング送信の進行状態を表すセッション集合。
+    // - botOpenIdByGroup / _lastKeywordNoMatchLog: グループ単位のキャッシュ・ログ抑制用状態。
     it('释放 sessionReplyMsgId 锚点并级联清理 msgSeqMap/会话集/group 级状态', () => {
       const ch = makeChannel();
       const pvt = ch as unknown as QQChannelRaw;
@@ -2119,6 +2342,10 @@ describe('群管理事件', () => {
       // still owning the msgId the orphaned msg_seq counter is cascaded away.
       // Seeding a live flush here would (correctly, per the wenshao blocking-1
       // fix) keep the counter until the flush settles instead.
+      // 日本語
+      // 注意: 進行中のフラッシュ（buffer / timer / flushingSessions）はあえて用意していない。
+      // 修正後の順序では解放が先に走り、msgId を保持するものが何も残っていないので、孤立した msg_seq カウンターは連鎖的に消される。
+      // ここで生きたフラッシュを用意すると、（wenshao 氏の blocking-1 指摘の修正どおり正しく）フラッシュ完了までカウンターが保持される。
       pendingStreamDelete.add('sid-1');
       flushedSessions.add('sid-1');
       botOpenIdByGroup.set(groupId, 'bot-openid-1');
@@ -2128,6 +2355,10 @@ describe('群管理事件', () => {
       // assertions below are gated on handleGroupDelRobot's OWN cleanup loop
       // (the delete/release statements before the call), not on the method
       // body being re-entered (thread 68).
+      // 日本語
+      // mockImplementation で本物の onSessionDied を実行させない。これにより以下のアサーションは、
+      // onSessionDied の本体が再実行された結果ではなく、handleGroupDelRobot 自身の掃除ループ（呼び出し前の delete / 解放文）
+      // による結果だけを検証することになる（レビュースレッド 68 の指摘）。
       const onSessionDiedSpy = vi
         .spyOn(ch, 'onSessionDied')
         .mockImplementation(() => {});
@@ -2140,17 +2371,21 @@ describe('群管理事件', () => {
       pvt['handleGroupDelRobot'](evt);
 
       // Reply anchor released (and msgSeqMap entry cascaded away)
+      // 返信アンカーが解放され（msgSeqMap の項目も連鎖的に削除され）ている
       expect(sessionReplyMsgId.has('sid-1')).toBe(false);
       expect(msgSeqMap.has('msg-xyz')).toBe(false);
       // Session sets cleaned
+      // セッション単位の集合が掃除されている
       expect(flushingSessions.has('sid-1')).toBe(false);
       expect(pendingStreamDelete.has('sid-1')).toBe(false);
       expect(flushedSessions.has('sid-1')).toBe(false);
       expect(streamState.has('sid-1')).toBe(false);
       // Group-level state cleaned
+      // グループ単位の状態が掃除されている
       expect(botOpenIdByGroup.has(groupId)).toBe(false);
       expect(_lastKeywordNoMatchLog.has(groupId)).toBe(false);
       // onSessionDied fired (sessionScope 'user' !== 'single')
+      // onSessionDied が呼ばれた（sessionScope が 'user' で 'single' ではないため）
       expect(onSessionDiedSpy).toHaveBeenCalledWith('sid-1');
 
       onSessionDiedSpy.mockRestore();
@@ -2158,6 +2393,9 @@ describe('群管理事件', () => {
 
     // B4: msgSeqMap guard — another live session still anchored to the
     // same msgId keeps the seq counter alive
+    // 日本語
+    // B4: msgSeqMap のガード — 同じ msgId にアンカーしている別の生きたセッションがあれば msg_seq カウンターは残す
+    // 【補足】カウンターを消してしまうと、別セッションの次の返信が msg_seq=1 からやり直しになり、QQ に重複として捨てられる。
     it('其他 session 仍锚定 msg-xyz 时保留 msgSeqMap 计数', () => {
       const ch = makeChannel();
       const pvt = ch as unknown as QQChannelRaw;
@@ -2191,6 +2429,8 @@ describe('群管理事件', () => {
 
       // sid-1 will be cleaned by handleGroupDelRobot; sid-2 is a live
       // session anchored to the same msgId but routed to another group.
+      // 日本語
+      // sid-1 は handleGroupDelRobot で掃除される。sid-2 は同じ msgId にアンカーしているが、別グループへルーティングされた生きたセッション。
       sessionReplyMsgId.set('sid-1', {
         msgId: 'msg-xyz',
         timestamp: Date.now(),
@@ -2206,6 +2446,10 @@ describe('群管理事件', () => {
       // exists at this point, so the old and widened predicates agree: this
       // pins that the guard exists, not the predicate widening (see the
       // moved-anchor case below).
+      // 日本語
+      // 対になる文脈（context）項目を用意し、handleGroupDelRobot の文脈ループが実際に msg-xyz に到達してガードを実行するようにする。
+      // この時点ではセッションのアンカーがまだ存在するので、旧来の判定と拡張後の判定は同じ結果になる。
+      // つまりここで固定しているのは「ガードが存在すること」であり、判定の拡張ではない（下のアンカー移動ケースを参照）。
       replyContextByMessageId.set('msg-xyz', {
         chatId: groupId,
         msgId: 'msg-xyz',
@@ -2229,6 +2473,8 @@ describe('群管理事件', () => {
 
       // sid-1's anchor is released, but sid-2 still anchors msg-xyz so the
       // msgSeqMap counter is preserved
+      // 日本語
+      // sid-1 のアンカーは解放されるが、sid-2 がまだ msg-xyz にアンカーしているので msgSeqMap のカウンターは保持される
       expect(sessionReplyMsgId.has('sid-1')).toBe(false);
       expect(sessionReplyMsgId.get('sid-2')!.msgId).toBe('msg-xyz');
       expect(msgSeqMap.get('msg-xyz')).toBe(3);
@@ -2240,6 +2486,11 @@ describe('群管理事件', () => {
     // tail send and keep the msg_seq counter. A delete-then-release order
     // would drop the counter here and the in-flight send's re-flush would
     // resolve nextSeq = 1 (QQ dedupes on msg_id + msg_seq and drops the tail).
+    // 日本語
+    // B5: wenshao 氏 §4 — 掃除ループでは、セッションごとの解放を streamState / flushingSessions の破棄より「前に」実行しなければならない。
+    // そうすれば releaseSessionReplyAnchor 内の「送信中フラッシュ」ガードが進行中の末尾送信を検知し、msg_seq カウンターを残せる。
+    // 「削除してから解放」の順序だとここでカウンターが消え、進行中の送信の再フラッシュが nextSeq = 1 を得てしまう
+    // （QQ は msg_id + msg_seq で重複排除するので末尾が捨てられる）。
     it('releases before teardown while a flush is in flight, keeping the msg_seq counter (wenshao §4)', () => {
       const ch = makeChannel({ sessionScope: 'single' });
       const pvt = ch as unknown as QQChannelRaw;
@@ -2276,6 +2527,9 @@ describe('群管理事件', () => {
       // A streaming session in this group with its flush in flight: the
       // entry still holds the msgId, flushingSessions is armed, and msg-X's
       // counter has been consumed by a previous segment.
+      // 日本語
+      // このグループで、フラッシュ送信中のストリーミングセッション: 項目はまだ msgId を保持し、flushingSessions は立っており、
+      // msg-X のカウンターは前のセグメントで消費済み。
       sessionReplyMsgId.set('sid-1', {
         msgId: 'msg-X',
         timestamp: Date.now(),
@@ -2285,6 +2539,9 @@ describe('群管理事件', () => {
       // its guard runs. The session anchor still exists here, so the old and
       // widened predicates agree: this pins that the guard exists, not the
       // predicate widening.
+      // 日本語
+      // 対になる文脈項目を用意し、文脈ループが msg-X に到達してガードを実行するようにする。
+      // ここではセッションのアンカーがまだ存在するので旧判定と拡張判定は一致する。固定しているのはガードの存在であり判定の拡張ではない。
       replyContextByMessageId.set('msg-X', {
         chatId: groupId,
         msgId: 'msg-X',
@@ -2305,6 +2562,7 @@ describe('群管理事件', () => {
         text: 'stray',
       });
 
+      // 【補足】releaseSessionReplyAnchor（返信アンカー解放メソッド）をスパイし、呼ばれた回数を数える（本物の処理はそのまま実行される）。
       const releaseSpy = vi.spyOn(
         ch as unknown as { releaseSessionReplyAnchor: (s: string) => void },
         'releaseSessionReplyAnchor',
@@ -2319,14 +2577,22 @@ describe('群管理事件', () => {
 
       // Under single scope onSessionDied is NOT invoked, so the cleanup
       // loop's own release is the only one — exactly once per session.
+      // 日本語
+      // single スコープでは onSessionDied は呼ばれないので、解放は掃除ループ自身の 1 回だけ ― セッションごとにちょうど 1 回。
       expect(releaseSpy).toHaveBeenCalledTimes(1);
       // The release saw the live entry + flush marker and kept the counter.
+      // 解放処理は生きた項目とフラッシュ中の印を見て、カウンターを残した。
       expect(msgSeqMap.get('msg-X')).toBe(3);
       // Everything the turn's flush touched is torn down, but the turn
       // counter and orphan-buffer ownership stay with the prompt lifecycle
       // (onPromptStart/onPromptEnd), not this group-removal loop: under
       // 'single' scope the matched session is channel-wide and its live turn
       // must not be reset by a group deletion.
+      // 日本語
+      // このターンのフラッシュが触れたものはすべて破棄されるが、ターンカウンターと孤立バッファ（orphan buffer）の所有権は
+      // このグループ削除ループではなくプロンプトのライフサイクル（onPromptStart / onPromptEnd）にある。
+      // 'single' スコープでは一致したセッションはチャネル全体で共有されているので、グループ削除でその進行中ターンを
+      // リセットしてはならない。
       expect(streamState.has('sid-1')).toBe(false);
       expect(sessionReplyMsgId.has('sid-1')).toBe(false);
       expect(flushingSessions.has('sid-1')).toBe(false);
@@ -2346,6 +2612,11 @@ describe('群管理事件', () => {
     // shared predicate must keep it. The entry belongs to another chat, so this
     // teardown does not destroy it and its veto is the legitimate one; an entry
     // the same block deletes is covered by the case below.
+    // 日本語
+    // B6: 拡張後の判定が isMsgIdAnchoredBySession と実際に異なるケース — セッションのアンカーは別の msgId に移ったが、
+    // streamState の項目がまだ文脈 msgId を空でないバッファ付きで持っている。アンカーだけを見る判定ではカウンターを消してしまうが、
+    // 共有判定ではカウンターを残さなければならない。この項目は別チャットのもので今回の破棄では消されないので、その拒否（veto）は正当。
+    // 同じブロックで削除される項目のケースは下のテストで扱う。
     it('keeps the counter when the session anchor moved but a surviving buffered entry still holds the context msgId', () => {
       const ch = makeChannel();
       const pvt = ch as unknown as QQChannelRaw;
@@ -2379,6 +2650,9 @@ describe('群管理事件', () => {
       // a buffered residual. The predicate is keyed by msgId and is
       // deliberately chat-agnostic, so the entry keeps the counter even though
       // it belongs to another chat that this teardown leaves alone.
+      // 日本語
+      // セッションは既に新しいアンカー（msg-Y）に移っているが、streamState の項目は古い文脈 msgId（msg-X）と送り残しのバッファを持ったまま。
+      // 判定は msgId をキーにしており意図的にチャットを区別しないので、この破棄処理が触らない別チャットの項目であってもカウンターは残る。
       sessionReplyMsgId.set('sid-1', {
         msgId: 'msg-Y',
         timestamp: Date.now(),
@@ -2390,6 +2664,10 @@ describe('群管理事件', () => {
       // isMsgSeqStillInUse runs the buffered streamState entry below is the
       // only holder left — so this pins the streamState clause and not the
       // routing-map fallback.
+      // 日本語
+      // このルーティング項目は単なる引き金: handleGroupDelRobot の文脈ループが chatId でこれに一致し、削除してから reclaimMsgSeq('msg-X') を呼ぶ。
+      // ループは回収の前に項目を消すので、isMsgSeqStillInUse が走る時点では下のバッファ付き streamState 項目が唯一の保持者になる。
+      // したがってここで固定しているのは streamState 側の条件であり、ルーティングマップ側のフォールバックではない。
       replyContextByMessageId.set('msg-X', {
         chatId: groupId,
         msgId: 'msg-X',
@@ -2415,10 +2693,16 @@ describe('群管理事件', () => {
       // (whose chatId is another group, so this teardown leaves it in place) and
       // kept the counter. Dropping `s.buffer ||` from the streamState clause
       // makes reclaimMsgSeq('msg-X') succeed here and this assertion red.
+      // 日本語
+      // 文脈ループは msg-X を回収しようとしたが、ガードがバッファ付きの項目（chatId は別グループなので今回の破棄では残る）を見つけ、
+      // カウンターを保持した。streamState 側の条件から `s.buffer ||` を消すと、ここで reclaimMsgSeq('msg-X') が成功してしまい、
+      // このアサーションが赤になる。
       expect(msgSeqMap.get('msg-X')).toBe(3);
       expect(streamState.get('sid-1')!.buffer).toBe('pending tail');
     });
 
+    // 【補足】逆に、このグループ削除でバッファごと破棄されるストリームについては、その msg_seq カウンターも連鎖的に消す。
+    // 実際の onPromptStart → onResponseChunk を通してストリーム状態を作っている。
     it('cascades the msg_seq counter of a stream whose buffer it discards', () => {
       const ch = makeChannel();
       const pvt = ch as unknown as QQChannelRaw;
@@ -2444,7 +2728,7 @@ describe('群管理事件', () => {
         'partial',
         'sid-1',
       );
-      msgSeqMap.set('msg-1', 2); // consumed by an earlier segment
+      msgSeqMap.set('msg-1', 2); // consumed by an earlier segment （前のセグメントで消費済み）
       expect((streamState.get('sid-1') as { buffer: string }).buffer).toBe(
         'partial',
       );
@@ -2462,6 +2746,9 @@ describe('群管理事件', () => {
     // shared single-scope session may already belong to a newer turn) and
     // must not touch the turn counter / orphan buffer, which the prompt
     // lifecycle owns.
+    // 日本語
+    // 解放処理は、一致した項目の msgId を同一性として渡さなければならない（共有の single スコープセッションは既に新しいターンの
+    // ものかもしれないため）。また、プロンプトのライフサイクルが所有するターンカウンター / 孤立バッファには触れてはならない。
     it("does not delete the shared single-scope session's newer anchor or turn state", () => {
       const ch = makeChannel({ sessionScope: 'single' });
       const pvt = ch as unknown as QQChannelRaw;
@@ -2492,6 +2779,9 @@ describe('群管理事件', () => {
       // The single-scope session is channel-wide: the entry this group's
       // cleanup matches belongs to an older turn, while the session already
       // holds a newer turn's anchor and buffered head.
+      // 日本語
+      // single スコープのセッションはチャネル全体で共有される: このグループの掃除が一致する項目は古いターンのものだが、
+      // セッション自体は既に新しいターンのアンカーと、バッファ済みの先頭テキストを持っている。
       sessionReplyMsgId.set('__single__', {
         msgId: 'msg-live',
         timestamp: Date.now(),
@@ -2519,6 +2809,8 @@ describe('群管理事件', () => {
 
       // The matched stream entry is still torn down (rest of the loop), but
       // the live anchor survives because the release is identity-gated.
+      // 日本語
+      // 一致したストリーム項目は（ループの残りの処理で）破棄されるが、解放は同一性で制限されているので生きたアンカーは残る。
       expect(streamState.has('__single__')).toBe(false);
       expect(sessionReplyMsgId.get('__single__')!.msgId).toBe('msg-live');
       expect(turnCounter.get('__single__')).toBe(2);
@@ -2533,6 +2825,10 @@ describe('群管理事件', () => {
     // means "no identity expectation", which would delete the shared
     // single-scope session's live anchor — the exact defect the identity gate
     // exists to prevent.
+    // 日本語
+    // msgId を持たない一致項目（能動送信 / ループジョブのターン）には、解放時に照合する同一性が無い。
+    // 解放ヘルパーに `undefined` を渡すと「同一性の期待なし」という意味になり、共有された single スコープセッションの
+    // 生きたアンカーを消してしまう ― まさに同一性ゲートが防ぐために存在する不具合。
     it('does not release the shared anchor when the matched entry has no msgId', () => {
       const ch = makeChannel({ sessionScope: 'single' });
       const pvt = ch as unknown as QQChannelRaw;
@@ -2558,6 +2854,8 @@ describe('群管理事件', () => {
 
       // The matched entry belongs to a proactive/loop turn and carries no
       // msgId, while the channel-wide session already holds a live anchor.
+      // 日本語
+      // 一致した項目は能動送信 / ループのターンのもので msgId を持たない。一方チャネル共有のセッションは既に生きたアンカーを持っている。
       sessionReplyMsgId.set('__single__', {
         msgId: 'msg-live',
         timestamp: Date.now(),
@@ -2581,13 +2879,19 @@ describe('群管理事件', () => {
       // The matched stream entry is still torn down (rest of the loop), but
       // with no identity to check the release is skipped — the live anchor and
       // its msg_seq counter survive.
+      // 日本語
+      // 一致したストリーム項目は（ループの残りで）破棄されるが、照合する同一性が無いので解放はスキップされ、
+      // 生きたアンカーとその msg_seq カウンターは残る。
       expect(streamState.has('__single__')).toBe(false);
       expect(sessionReplyMsgId.get('__single__')!.msgId).toBe('msg-live');
       expect(msgSeqMap.get('msg-live')).toBe(3);
     });
   });
 
+  // 【補足】GROUP_MSG_REJECT / GROUP_MSG_RECEIVE: グループ管理者がボットの能動メッセージを拒否/許可したとき、
+  // groupActiveMsgEnabled（グループごとの能動送信可否）を更新する。
   describe('handleGroupMsgToggle', () => {
+    // 【補足】拒否（reject）イベントで false になる。
     it('设置 groupActiveMsgEnabled=false (reject)', () => {
       const ch = makeChannel();
       const pvt = ch as unknown as QQChannelRaw;
@@ -2606,6 +2910,7 @@ describe('群管理事件', () => {
       expect(groupActiveMsgEnabled.get('group-reject-1')).toBe(false);
     });
 
+    // 【補足】受信許可（receive）イベントで true になる。
     it('设置 groupActiveMsgEnabled=true (receive)', () => {
       const ch = makeChannel();
       const pvt = ch as unknown as QQChannelRaw;
@@ -2624,6 +2929,9 @@ describe('群管理事件', () => {
       expect(groupActiveMsgEnabled.get('group-recv-1')).toBe(true);
     });
   });
+  // 【補足】sendIdentify: ゲートウェイ接続時に送る IDENTIFY（op=2）ペイロードの intents（購読するイベント種別のビットフラグ）を検証する。
+  // groupAllPolicy が設定されていれば（log を含む）GROUP_MESSAGE（@ なしグループ全メッセージ）を購読し、未設定なら購読しない。
+  // ws を send だけ持つ偽オブジェクトに差し替え、送信 JSON を取り出して確認している。
   describe('sendIdentify intent subscription', () => {
     it('includes GROUP_MESSAGE intent when groupAllPolicy=keyword', () => {
       const ch = makeChannel({ groupAllPolicy: 'keyword' });
@@ -2638,7 +2946,8 @@ describe('群管理事件', () => {
       (ch as unknown as Record<string, unknown>)['accessToken'] = 'test-token';
       pvt['sendIdentify']();
       const parsed = JSON.parse(sentPayload!);
-      expect(parsed.op).toBe(2); // IDENTIFY
+      expect(parsed.op).toBe(2); // IDENTIFY （IDENTIFY ＝ 認証して新規セッションを開始する要求）
+      // 【補足】intents はビットフラグなので、& で該当ビットが立っているかを確認する。
       expect(parsed.d.intents & Intent.GROUP_MESSAGE).toBe(
         Intent.GROUP_MESSAGE,
       );
@@ -2678,6 +2987,7 @@ describe('群管理事件', () => {
       );
     });
 
+    // 【補足】groupAllPolicy 未設定なら GROUP_MESSAGE を購読しない（不要なイベントを受け取らない／権限が無い場合の接続失敗を避ける）。
     it('excludes GROUP_MESSAGE intent when groupAllPolicy is undefined', () => {
       const ch = makeChannel({ groupAllPolicy: undefined });
       const pvt = ch as unknown as QQChannelRaw;
@@ -2694,6 +3004,8 @@ describe('群管理事件', () => {
     });
   });
 
+  // 【補足】INVALID_SESSION（op=9: ゲートウェイがセッション無効を通知）からの復旧。再 IDENTIFY 後、30 秒以内に READY が来なければ
+  // 接続をコード 4002 で閉じ、connect() の Promise を reject する（永久に待ち続けないためのタイムアウト）。
   describe('INVALID_SESSION recovery', () => {
     it('sets readyTimeout on re-IDENTIFY and triggers ws.close(4002) + connectReject if READY never arrives', () => {
       vi.useFakeTimers();
@@ -2706,27 +3018,33 @@ describe('群管理事件', () => {
       chp['ws'] = {
         close: wsClose,
         send: wsSend,
-        readyState: 1, // WebSocket.OPEN
+        readyState: 1, // WebSocket.OPEN （接続が開いている状態）
       };
       const connectReject = vi.fn();
       chp['connectReject'] = connectReject;
 
       // Simulate INVALID_SESSION (op=9)
+      // INVALID_SESSION（op=9）を模擬する
       pvt['handleGatewayMessage']({ op: 9 }, () => {});
 
       // Verify re-IDENTIFY was sent
+      // 再 IDENTIFY が送信されたことを確認する
       expect(wsSend).toHaveBeenCalled();
 
       // Verify readyTimeout was set (30s)
+      // readyTimeout（30 秒）が設定されたことを確認する
       expect(chp['readyTimeout']).not.toBeNull();
 
       // Advance time past the 30s timeout
+      // 30 秒のタイムアウトを過ぎるまで時間を進める
       vi.advanceTimersByTime(30_000);
 
       // Verify WS closed with code 4002
+      // WS がコード 4002 で閉じられたことを確認する
       expect(wsClose).toHaveBeenCalledWith(4002);
 
       // Verify connectReject was invoked with timeout error
+      // connectReject がタイムアウトエラーで呼ばれたことを確認する
       expect(connectReject).toHaveBeenCalledWith(
         new Error('Timed out waiting for READY'),
       );
@@ -2735,6 +3053,7 @@ describe('群管理事件', () => {
       ch.disconnect();
     });
 
+    // 【補足】30 秒以内に READY が届けばタイムアウトは解除され、接続は閉じられない。
     it('readyTimeout does not fire if READY arrives before 30s', () => {
       vi.useFakeTimers();
       const ch = makeChannel();
@@ -2751,22 +3070,26 @@ describe('群管理事件', () => {
       chp['connectReject'] = vi.fn();
 
       // Simulate INVALID_SESSION (op=9)
+      // INVALID_SESSION（op=9）を模擬する
       pvt['handleGatewayMessage']({ op: 9 }, () => {});
 
       const timeoutBefore = chp['readyTimeout'];
       expect(timeoutBefore).not.toBeNull();
 
       // Simulate READY arriving before timeout
+      // タイムアウト前に READY が届いたことを模擬する
       pvt['handleGatewayMessage'](
         { op: 0, t: 'READY', s: 1, d: { session_id: 'sess-new' } },
         () => {},
       );
 
       // Verify the old timeout was cleared
+      // 古いタイムアウトが解除されたことを確認する
       const timeoutAfter = chp['readyTimeout'];
       expect(timeoutAfter).toBeNull();
 
       // Advance past 30s — should NOT fire
+      // 30 秒を過ぎても発火しないはず
       vi.advanceTimersByTime(30_000);
       expect(wsClose).not.toHaveBeenCalled();
 
@@ -2778,7 +3101,11 @@ describe('群管理事件', () => {
 // ---------------------------------------------------------------------------
 // connect() default instructions
 // ---------------------------------------------------------------------------
+// 日本語
+// connect() が既定の指示文（instructions＝モデルへのシステム的な指示）を組み立てる処理
 describe('connect() default instructions', () => {
+  // 【補足】forwardBotMessages が有効なら、指示文に「[bot] 接頭辞は別のボットからのメッセージ」という説明を含める。
+  // fetchAccessToken を失敗させて実際の接続には進ませない（指示文の組み立ては最初の await より前に同期的に行われる）。
   it('surfaces the [bot] meaning when forwardBotMessages is on', async () => {
     mockFetchAccessToken.mockRejectedValue(new Error('offline'));
     const stderrSpy = vi
@@ -2786,6 +3113,7 @@ describe('connect() default instructions', () => {
       .mockImplementation(() => true);
     const ch = makeChannel({ forwardBotMessages: true });
     // The default prompt is assembled synchronously, before the first await.
+    // 既定のプロンプトは最初の await より前に同期的に組み立てられる。
     const connectPromise = ch.connect().catch(() => undefined);
     const config = (ch as unknown as Record<string, unknown>)['config'] as {
       instructions?: string;
@@ -2794,12 +3122,14 @@ describe('connect() default instructions', () => {
       '消息前缀 [bot] 表示该消息来自另一个机器人',
     );
     // Drain the 3-attempt retry loop so its timers cannot leak.
+    // 3 回の再試行ループを最後まで消化し、そのタイマーが漏れ出さないようにする。
     await vi.advanceTimersByTimeAsync(4000);
     await connectPromise;
     mockFetchAccessToken.mockReset();
     stderrSpy.mockRestore();
   });
 
+  // 【補足】forwardBotMessages が無効なら [bot] の説明は含めない。
   it('does not surface the [bot] meaning when forwardBotMessages is off', async () => {
     mockFetchAccessToken.mockRejectedValue(new Error('offline'));
     const stderrSpy = vi
@@ -2817,6 +3147,8 @@ describe('connect() default instructions', () => {
     stderrSpy.mockRestore();
   });
 
+  // 【補足】運用者が設定した instructions の後ろにボット応答ループの「ブレーキ」（[bot] 説明と <noreply> 指示）を 1 回だけ追記する。
+  // 再接続で connect() が何度呼ばれても重複追記されないことを確認する（split の結果が 2 要素 ＝ 出現 1 回）。
   it('appends the brake to operator instructions once, across reconnects', async () => {
     mockFetchAccessToken.mockRejectedValue(new Error('offline'));
     const stderrSpy = vi
@@ -2836,6 +3168,7 @@ describe('connect() default instructions', () => {
     await vi.advanceTimersByTimeAsync(4000);
     await first;
     // connect() re-runs on reconnect: the append must not stack.
+    // connect() は再接続のたびに再実行される: 追記が積み重なってはいけない。
     const second = ch.connect().catch(() => undefined);
     expect(config.instructions?.split('消息前缀 [bot]').length).toBe(2);
     expect(config.instructions?.split('<noreply>').length).toBe(2);
@@ -2849,7 +3182,12 @@ describe('connect() default instructions', () => {
 // ---------------------------------------------------------------------------
 // Gateway message handling (RESUMED, INVALID_SESSION coldStart)
 // ---------------------------------------------------------------------------
+// 日本語
+// ゲートウェイメッセージの処理（RESUMED、INVALID_SESSION 時の coldStart）
+// 【補足】QQ ゲートウェイの op コード: 0=イベント配送（t にイベント名）、2=IDENTIFY、6=RESUME、9=INVALID_SESSION。
+// READY は新規セッション確立、RESUMED は切断前セッションの再開成功を表す。
 describe('Gateway message handling', () => {
+  // 【補足】RESUMED を受けたら準備完了（_ready=true）とし、再接続カウンター等をリセットする。
   it('RESUMED sets _ready to true and resets reconnect state', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -2862,6 +3200,7 @@ describe('Gateway message handling', () => {
     chp['isReconnecting'] = true;
 
     // Simulate RESUME event (op=0, t=RESUMED)
+    // RESUME 完了イベント（op=0, t=RESUMED）を模擬する
     pvt['handleGatewayMessage']({ op: 0, t: 'RESUMED', s: 1, d: {} }, () => {});
 
     expect(chp['_ready']).toBe(true);
@@ -2869,6 +3208,7 @@ describe('Gateway message handling', () => {
     expect(chp['isReconnecting']).toBe(false);
   });
 
+  // 【補足】RESUMED で保留中の READY 待ちタイムアウトも解除する。
   it('RESUMED clears pending readyTimeout', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -2885,6 +3225,7 @@ describe('Gateway message handling', () => {
     ch.disconnect();
   });
 
+  // 【補足】RESUMED で connect() の reject 用コールバックを破棄し、ハートビート（接続維持の定期送信）を開始する。
   it('RESUMED clears connectReject and starts heartbeat', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -2899,11 +3240,13 @@ describe('Gateway message handling', () => {
 
     expect(chp['connectReject']).toBeNull();
     // heartbeatTimer was set (startHeartbeat was called)
+    // heartbeatTimer が設定された（startHeartbeat が呼ばれた）
     expect(chp['heartbeatTimer']).not.toBeNull();
 
     ch.disconnect();
   });
 
+  // 【補足】INVALID_SESSION を受けたら、次の READY をコールドスタート（状態復元が必要な起動）として扱い、RESUME は試みない。
   it('INVALID_SESSION sets coldStart=true and _ready=false', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -2916,6 +3259,7 @@ describe('Gateway message handling', () => {
     chp['tryResume'] = true;
 
     // Simulate INVALID_SESSION (op=9)
+    // INVALID_SESSION（op=9）を模擬する
     pvt['handleGatewayMessage']({ op: 9 }, () => {});
 
     expect(chp['coldStart']).toBe(true);
@@ -2925,6 +3269,7 @@ describe('Gateway message handling', () => {
     ch.disconnect();
   });
 
+  // 【補足】INVALID_SESSION 後は RESUME（op=6）ではなく IDENTIFY（op=2）で接続し直す。
   it('INVALID_SESSION flushes state and sends re-IDENTIFY', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -2936,18 +3281,22 @@ describe('Gateway message handling', () => {
     chp['_ready'] = true;
 
     // Simulate INVALID_SESSION (op=9)
+    // INVALID_SESSION（op=9）を模擬する
     pvt['handleGatewayMessage']({ op: 9 }, () => {});
 
     // Should have sent IDENTIFY (not RESUME, since tryResume is set to false)
+    // IDENTIFY を送っているはず（tryResume が false にされるので RESUME ではない）
     expect(wsSend).toHaveBeenCalled();
     const sent = wsSend.mock.calls[0][0] as string;
     const parsed = JSON.parse(sent);
     // After INVALID_SESSION, tryResume=false, so it sends IDENTIFY (op=2)
+    // INVALID_SESSION の後は tryResume=false なので IDENTIFY（op=2）を送る
     expect(parsed.op).toBe(2);
 
     ch.disconnect();
   });
 
+  // 【補足】コールドスタート時の READY では、QQ 固有の永続状態（restoreQQState）とセッション（router.restoreSessions）を復元する。
   it('READY cold start: calls restoreQQState and restoreSessions', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -2991,6 +3340,7 @@ describe('Gateway message handling', () => {
     ch.disconnect();
   });
 
+  // 【補足】セッション復元が途中で失敗しても、孤立したルート（古い single スコープ時代のセッション）の掃除は実行される。
   it('READY cold start: a failed restore still purges orphaned routes', async () => {
     const ch = makeChannel({ sessionScope: 'thread' });
     const pvt = ch as unknown as QQChannelRaw;
@@ -3008,6 +3358,8 @@ describe('Gateway message handling', () => {
       .mockReturnValue(true);
     // A partial restore: earlier sessions were loaded (each one is exactly what
     // the purge releases) and a later one rejects.
+    // 日本語
+    // 部分的な復元: 前半のセッションは読み込まれ（その各々がまさにパージで解放される対象）、後半の 1 つで reject される。
     const restoreSessionsSpy = vi
       .spyOn(
         chp['router'] as unknown as { restoreSessions: () => Promise<void> },
@@ -3027,6 +3379,7 @@ describe('Gateway message handling', () => {
     )({ op: 0, t: 'READY', s: 1, d: { session_id: 'sess-cold' } }, () => {});
 
     // The repair branch runs in the rejected promise's catch: flush microtasks.
+    // 修復処理は reject された Promise の catch の中で走るので、マイクロタスクを消化する。
     for (let i = 0; i < 10; i++) await Promise.resolve();
     expect(purgeSpy).toHaveBeenCalled();
 
@@ -3040,6 +3393,11 @@ describe('Gateway message handling', () => {
     // The purge must run as part of the READY restore chain and drop
     // single-era orphan keys from the router (thread 62 gate: previously the
     // purge had no wiring-level test).
+    // 日本語
+    // パージは READY の復元チェーンの一部として実行され、single 時代の孤立キーをルーターから削除しなければならない
+    // （スレッド 62 の指摘: 以前はパージの配線レベルのテストが無かった）。
+    // 【補足】sessionScope を変更した後、古いスコープのルーティングキーは新スコープでは二度と使われないので、
+    // 残しておくとセッションが無駄に生き続ける。purgeLegacySessions: true でそれを掃除する。
     const ch = makeChannel({
       sessionScope: 'thread',
       purgeLegacySessions: true,
@@ -3058,6 +3416,7 @@ describe('Gateway message handling', () => {
       restoreSessions: vi.fn().mockResolvedValue(undefined),
       getAll: () => [
         // Single-era orphan (exact-match on this channel's name).
+        // single 時代の孤立キー（このチャネル名に完全一致）。
         {
           key: 'test-bot:__single__',
           sessionId: 'single-era-1',
@@ -3065,6 +3424,9 @@ describe('Gateway message handling', () => {
         },
         // User-scope key under thread scope: purged — unroutable under
         // thread scope, where the routing key is channel:chatId.
+        // 日本語
+        // thread スコープ下の user スコープキー: パージされる ― thread スコープではルーティングキーが channel:chatId なので
+        // このキーには二度とルーティングされない。
         {
           key: 'test-bot:user-1:chat-1',
           sessionId: 'user-era-1',
@@ -3075,6 +3437,7 @@ describe('Gateway message handling', () => {
           },
         },
         // Live thread-scope two-part key: never purged.
+        // 生きた thread スコープの 2 要素キー: パージされない。
         {
           key: 'test-bot:g1',
           sessionId: 'live-1',
@@ -3101,6 +3464,9 @@ describe('Gateway message handling', () => {
     // purgeSingleScopeOrphans ran inside the restore chain and removed both
     // the single-scope orphan and this channel's unroutable user-scope key,
     // keeping the live thread-scope key.
+    // 日本語
+    // purgeSingleScopeOrphans は復元チェーン内で実行され、single スコープの孤立キーと、このチャネルのルーティング不能な
+    // user スコープキーの両方を削除し、生きた thread スコープキーは残した。
     expect(removeSessionId).toHaveBeenCalledWith('single-era-1');
     expect(removeSessionId).toHaveBeenCalledWith('user-era-1');
     expect(removeSessionId).not.toHaveBeenCalledWith('live-1');
@@ -3110,6 +3476,7 @@ describe('Gateway message handling', () => {
     ch.disconnect();
   });
 
+  // 【補足】ウォーム再接続（coldStart=false）の READY では復元処理をスキップし、準備完了処理（finalizeReady）だけ行う。
   it('READY warm reconnect: skips restore but calls finalizeReady', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -3155,8 +3522,13 @@ describe('Gateway message handling', () => {
 
 // ---------------------------------------------------------------------------
 // Token refresh exhaustion (10 failures → reconnect)
+// 日本語
+// トークン更新の連続失敗（10 回失敗 → 再接続）
+// 【補足】QQ API のアクセストークンは期限付きなので定期更新が必要。更新に 10 回連続で失敗したら接続をやり直す。
 // ---------------------------------------------------------------------------
 describe('Token refresh exhaustion', () => {
+  // 【補足】scheduleTokenRefresh（トークン更新の予約）で fetchAccessToken を常に失敗させ、60 秒間隔の再試行を 10 回進めると
+  // disconnect が呼ばれることを確認する。reconnectWithRetry はモックして実際の再接続はさせない。
   it('calls disconnect after 10 consecutive token refresh failures', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
@@ -3165,6 +3537,7 @@ describe('Token refresh exhaustion', () => {
     const chp = ch as unknown as Record<string, unknown>;
 
     // Set up token expiry near future so scheduleTokenRefresh fires soon
+    // 有効期限を近い将来に設定し、scheduleTokenRefresh がすぐ発火するようにする
     chp['tokenExpiresAt'] = Date.now() + 20_000;
     chp['accessToken'] = 'test-token';
     chp['_reconnectId'] = 1;
@@ -3172,12 +3545,14 @@ describe('Token refresh exhaustion', () => {
     mockFetchAccessToken.mockRejectedValue(new Error('token endpoint down'));
 
     // Spy on disconnect to verify it's called
+    // disconnect が呼ばれたことを検証するためにスパイする
     const disconnectSpy = vi.spyOn(
       ch as unknown as { disconnect: () => void },
       'disconnect',
     );
 
     // Spy on reconnectWithRetry
+    // reconnectWithRetry をスパイする
     const reconnectSpy = vi
       .spyOn(
         ch as unknown as { reconnectWithRetry: () => Promise<void> },
@@ -3186,24 +3561,34 @@ describe('Token refresh exhaustion', () => {
       .mockResolvedValue(undefined);
 
     // Call scheduleTokenRefresh (private, accessed via type cast)
+    // scheduleTokenRefresh を呼ぶ（private なので型キャストでアクセス）
     (chp['scheduleTokenRefresh'] as () => void).call(ch);
 
     // Advance past the initial delay
     // tokenExpiresAt = now + 20s
     // ttl = 20s
     // delay = min(20*0.8=16s, max(20-30=-10s, 10s)) = min(16s, 10s) = 10s
+    // 日本語
+    // 最初の待ち時間を経過させる:
+    // tokenExpiresAt = 現在 + 20 秒、残り有効期間（ttl）= 20 秒
+    // delay = min(20*0.8=16 秒, max(20-30=-10 秒, 10 秒)) = min(16 秒, 10 秒) = 10 秒
     await vi.advanceTimersByTimeAsync(10_000);
 
     // First fetchToken call was made and rejected
+    // 最初の fetchToken 呼び出しが行われ、reject された
     expect(mockFetchAccessToken).toHaveBeenCalledTimes(1);
 
     // Now advance through the 10 retries (each 60s apart)
     // After each rejection, a new setTimeout(60000) fires
+    // 日本語
+    // ここから 10 回の再試行（60 秒間隔）を進める。
+    // reject されるたびに新しい setTimeout(60000) が発火する。
     for (let i = 1; i <= 10; i++) {
       await vi.advanceTimersByTimeAsync(60_000);
     }
 
     // After 10 failures (retryCount > 10), disconnect should have been called
+    // 10 回失敗（retryCount > 10）した後には disconnect が呼ばれているはず
     expect(disconnectSpy).toHaveBeenCalled();
 
     disconnectSpy.mockRestore();
@@ -3211,6 +3596,8 @@ describe('Token refresh exhaustion', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】_reconnectId（再接続の世代番号）が変わった後に届いた古い再試行コールバックは無視される。
+  // 切断・再接続をまたいで古いタイマーが新しい接続を壊さないための世代チェック。
   it('stale _reconnectId discards token refresh retry callbacks', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
@@ -3225,6 +3612,7 @@ describe('Token refresh exhaustion', () => {
     mockFetchAccessToken.mockRejectedValue(new Error('token endpoint down'));
 
     // Spy on disconnect
+    // disconnect をスパイする
     const disconnectSpy = vi.spyOn(
       ch as unknown as { disconnect: () => void },
       'disconnect',
@@ -3233,20 +3621,27 @@ describe('Token refresh exhaustion', () => {
     (chp['scheduleTokenRefresh'] as () => void).call(ch);
 
     // Advance to trigger first fetchToken -> reject
+    // 最初の fetchToken を発火させて reject させる
     await vi.advanceTimersByTimeAsync(10_000);
     expect(mockFetchAccessToken).toHaveBeenCalledTimes(1);
 
     // Change _reconnectId before the retry fires (simulate disconnect/reconnect)
+    // 再試行が発火する前に _reconnectId を変える（切断/再接続を模擬）
     chp['_reconnectId'] = originalReconnectId + 1;
 
     // Advance 60s for the retry
+    // 再試行のために 60 秒進める
     await vi.advanceTimersByTimeAsync(60_000);
 
     // Stale _reconnectId check fires in the .catch() handler, not in
     // fetchToken itself. fetchToken calls fetchAccessToken anyway,
     // but the .catch() returns early due to _reconnectId mismatch.
+    // 日本語
+    // 古い _reconnectId のチェックは fetchToken 自体ではなく .catch() ハンドラー内で行われる。
+    // fetchToken はとにかく fetchAccessToken を呼ぶが、_reconnectId の不一致により .catch() が早期 return する。
     expect(mockFetchAccessToken).toHaveBeenCalledTimes(2);
     // disconnect was not called (guard returned early)
+    // disconnect は呼ばれていない（ガードが早期 return した）
     expect(disconnectSpy).not.toHaveBeenCalled();
 
     disconnectSpy.mockRestore();
@@ -3256,8 +3651,13 @@ describe('Token refresh exhaustion', () => {
 
 // ---------------------------------------------------------------------------
 // resolveRoute with chatTypes config fallback
+// 日本語
+// resolveRoute（送信先 API パスの決定）で、設定 chatTypes へのフォールバックを検証する
+// 【補足】QQ ではチャット種別（c2c / group）で送信 API のパスが違う（/v2/users/... と /v2/groups/...）。
+// 種別は通常、受信時に chatTypeMap に記録されるが、再起動直後などで未記録なら設定の chatTypes を参照する。
 // ---------------------------------------------------------------------------
 describe('resolveRoute chatTypes fallback', () => {
+  // 【補足】chatTypeMap に無ければ設定 chatTypes の種別（group）でパスを決める。
   it('uses chatTypes config when chatTypeMap has no entry', async () => {
     const ch = makeChannel({
       chatTypes: { 'config-chat-id': 'group' },
@@ -3277,6 +3677,7 @@ describe('resolveRoute chatTypes fallback', () => {
     expect(result!.path).toBe('/v2/groups/config-chat-id/messages');
   });
 
+  // 【補足】両方にあるときは実際の受信で得た chatTypeMap を優先する。
   it('prefers chatTypeMap over chatTypes config', async () => {
     const ch = makeChannel({
       chatTypes: { 'dual-chat-id': 'c2c' },
@@ -3297,6 +3698,7 @@ describe('resolveRoute chatTypes fallback', () => {
     expect(result!.path).toBe('/v2/groups/dual-chat-id/messages');
   });
 
+  // 【補足】どちらにも無いと送信先が決められないので「恒久的な阻止（permanent block）」を返す（再試行しても無駄なため）。
   it('reports a permanent block when neither chatTypeMap nor chatTypes has entry', async () => {
     const ch = makeChannel();
     const chp = ch as unknown as Record<string, unknown>;
@@ -3311,6 +3713,7 @@ describe('resolveRoute chatTypes fallback', () => {
     )('unknown-chat');
 
     // resolveRoute names the retry class beside the guard that produced it.
+    // resolveRoute は、それを生んだガードの隣で再試行の分類（permanent / transient）を明示する。
     expect(result).toEqual({ block: 'permanent' });
   });
 
@@ -3323,6 +3726,9 @@ describe('resolveRoute chatTypes fallback', () => {
     const pvt = ch as unknown as QQChannelRaw;
     // A slash fails isValidChatId, so the retry can never resolve the route:
     // the invalid-chatId guard must name the permanent class, not transient.
+    // 日本語
+    // スラッシュは isValidChatId に通らないので、再試行してもルートは決して決まらない:
+    // 不正 chatId のガードは transient ではなく permanent を名乗らなければならない。
     const result = await (
       pvt['resolveRoute'] as (
         chatId: string,
@@ -3346,6 +3752,9 @@ describe('resolveRoute chatTypes fallback', () => {
     // An empty token is a recoverable token state: the guard must name the
     // transient class so a cancelled turn's stashed head is re-attempted
     // rather than dropped.
+    // 日本語
+    // 空のトークンは回復可能なトークン状態: ガードは transient（一時的）を名乗らなければならない。
+    // そうすればキャンセルされたターンの退避済み先頭テキストが捨てられず、再送が試みられる。
     const result = await (
       pvt['resolveRoute'] as (
         chatId: string,
@@ -3359,7 +3768,10 @@ describe('resolveRoute chatTypes fallback', () => {
 // ---------------------------------------------------------------------------
 // extractBotOpenId
 // ---------------------------------------------------------------------------
+// 日本語
+// extractBotOpenId: グループメッセージの mentions からボット自身（is_you=true）の OPENID を取り出す
 describe('extractBotOpenId', () => {
+  // 【補足】自分への @ が無ければ空文字。
   it('returns empty string when no self-mention found', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -3372,6 +3784,7 @@ describe('extractBotOpenId', () => {
     expect(result).toBe('');
   });
 
+  // 【補足】OPENID 形式（16 進）でなければ空文字（不正値をプロンプトに出さない）。
   it('returns empty string for invalid botOpenId format', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -3390,6 +3803,7 @@ describe('extractBotOpenId', () => {
     expect(result).toBe('');
   });
 
+  // 【補足】有効なら返すと同時に、グループごとのボット OPENID キャッシュ（botOpenIdByGroup）に保存する。
   it('returns botOpenId and saves to botOpenIdByGroup when valid', () => {
     const ch = makeChannel();
     const chp = ch as unknown as Record<string, unknown>;
@@ -3418,6 +3832,7 @@ describe('extractBotOpenId', () => {
     );
   });
 
+  // 【補足】member_openid と id の両方があれば member_openid を優先する。
   it('prefers member_openid over id', () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -3437,6 +3852,7 @@ describe('extractBotOpenId', () => {
     expect(result).toBe('11111111222222223333333344444444');
   });
 
+  // 【補足】WebSocket が異常終了（例: 4009 セッションタイムアウト）したら、RESUME せずコールドスタートで接続し直す設定にする。
   describe('WS close handler abnormal disconnect', () => {
     it('sets coldStart=true and tryResume=false on abnormal WS close (code 4009 session timeout)', () => {
       const ch = makeChannel();
@@ -3446,6 +3862,7 @@ describe('extractBotOpenId', () => {
       chp['coldStart'] = false;
 
       // dialGateway creates the ws and registers close handler
+      // dialGateway が ws を生成し、close ハンドラーを登録する
       (
         chp['dialGateway'] as (
           url: string,
@@ -3468,6 +3885,13 @@ describe('extractBotOpenId', () => {
 // ---------------------------------------------------------------------------
 // Inbound media (images and videos)
 // ---------------------------------------------------------------------------
+// 日本語
+// 受信メディア（画像・動画・ファイル・音声）
+// 【補足】QQ の添付ファイルは URL で届くので、QQChannel が fetch でダウンロードしてから Envelope.attachments に入れる。
+// - 画像: base64 のインライン画像（モデルが直接見る）＋ディスク上のファイル（ツールで扱える）の 2 つを添付する。
+// - 動画・ファイル: 一時ディレクトリ（TMPDIR/channel-files）に保存し、パスだけを渡す（パーミッション 0600）。
+// - 本文が空なら "(image)" 等の代替テキスト（syntheticText=true）でターンを開始する。
+// ここではタイマーを実時間に戻し（beforeEach で useRealTimers）、実ファイル I/O を行う。
 describe('inbound media', () => {
   const IMAGE_URL = 'https://multimedia.nt.qq.com.cn/download?fileid=image';
   const VIDEO_URL = 'https://multimedia.nt.qq.com.cn/download?fileid=video';
@@ -3475,10 +3899,12 @@ describe('inbound media', () => {
   const VOICE_URL = 'https://multimedia.nt.qq.com.cn/download?fileid=voice';
   const VOICE_WAV_URL = 'https://qqbot.ugcimg.cn/download?fileid=voice-wav';
 
+  // 【補足】DOCX（ZIP 形式、先頭が PK）、SILK（QQ の音声形式）、WAV のダミーバイト列。
   const DOCX_BYTES = Buffer.from('PK\u0003\u0004docx bytes');
   const SILK_BYTES = Buffer.from('SILK voice bytes');
   const WAV_BYTES = Buffer.from('RIFF....WAVEfmt ');
 
+  // 【補足】各種添付ファイルのテストデータを作るヘルパー。
   function imageAttachment(filename = 'photo.png') {
     return { url: IMAGE_URL, content_type: 'image/jpeg', filename };
   }
@@ -3499,6 +3925,7 @@ describe('inbound media', () => {
     };
   }
 
+  // 【補足】最初に handleInbound に渡された Envelope を返す。
   function lastEnvelope(): Envelope {
     return mockHandleInbound.mock.calls[0][0] as Envelope;
   }
@@ -3507,6 +3934,8 @@ describe('inbound media', () => {
     vi.useRealTimers();
   });
 
+  // 【補足】画像だけの C2C メッセージ: (image) で開始し、インライン画像とディスク上ファイルの 2 つを添付する。
+  // 保存ファイルは所有者のみ読み書き可（0600）で、ターン終了（onPromptEnd）後も消されない（ツールで後から参照できるように）。
   it('runs a turn for an image-only C2C message', async () => {
     stubFetchBytes(PNG_BYTES);
     const ch = makeChannel();
@@ -3544,6 +3973,7 @@ describe('inbound media', () => {
     await expect(readFile(onDisk!.filePath!)).resolves.toEqual(PNG_BYTES);
   });
 
+  // 【補足】グループ @ でも画像だけのメッセージでターンを開始する。
   it('runs a turn for an image-only group @ message', async () => {
     stubFetchBytes(PNG_BYTES);
     const ch = makeChannel();
@@ -3571,6 +4001,7 @@ describe('inbound media', () => {
     expect(env.attachments?.[1]?.filePath).toBeDefined();
   });
 
+  // 【補足】groupAll でも同様。
   it('runs a turn for an image-only group all-messages message', async () => {
     stubFetchBytes(PNG_BYTES);
     const ch = makeChannel();
@@ -3596,6 +4027,8 @@ describe('inbound media', () => {
     expect(env.attachments?.[1]?.filePath).toBeDefined();
   });
 
+  // 【補足】メディアだけのボット転送メッセージでは QQChannel 自身は接頭辞を付けず（alreadyPrefixed 未設定）、
+  // 基盤（ChannelBase）が senderTag='bot' を見て [bot] 表示を付ける。
   it('leaves a media-only forwarded bot group message for the base attribution', async () => {
     stubFetchBytes(PNG_BYTES);
     const ch = makeChannel({ forwardBotMessages: true });
@@ -3617,9 +4050,11 @@ describe('inbound media', () => {
     expect(env.text).toBe('(image)');
     expect(env.senderTag).toBe('bot');
     // No self-prefix to keep: the base renders the [bot] attribution instead.
+    // 保持すべき自前の接頭辞は無い: 代わりに基盤が [bot] の帰属表示を描画する。
     expect(env.alreadyPrefixed).toBeUndefined();
   });
 
+  // 【補足】上と同じ検証の groupAll 版。
   it('leaves a media-only forwarded bot group-all message for the base attribution', async () => {
     stubFetchBytes(PNG_BYTES);
     const ch = makeChannel({ groupAllPolicy: 'all', forwardBotMessages: true });
@@ -3641,6 +4076,7 @@ describe('inbound media', () => {
     expect(env.alreadyPrefixed).toBeUndefined();
   });
 
+  // 【補足】上と同じ検証の C2C 版。
   it('leaves a media-only forwarded bot C2C message for the base attribution', async () => {
     stubFetchBytes(PNG_BYTES);
     const ch = makeChannel({ forwardBotMessages: true });
@@ -3661,6 +4097,7 @@ describe('inbound media', () => {
     expect(env.alreadyPrefixed).toBeUndefined();
   });
 
+  // 【補足】メディアのダウンロードに失敗しても、ボット由来であるという印（senderTag）は失われない。
   it('keeps the forwarded-bot marker when the media download fails', async () => {
     vi.stubGlobal(
       'fetch',
@@ -3685,6 +4122,7 @@ describe('inbound media', () => {
     expect(env.senderTag).toBe('bot');
   });
 
+  // 【補足】画像にキャプション（本文）があれば、そのキャプションをユーザーテキストとして使う（代替テキストにしない）。
   it('keeps the caption as user text when an image is attached', async () => {
     stubFetchBytes(PNG_BYTES);
     const ch = makeChannel();
@@ -3704,6 +4142,7 @@ describe('inbound media', () => {
     expect(env.attachments?.[1]?.type).toBe('file');
   });
 
+  // 【補足】動画は一時パスに保存し、パスで添付する。ファイル名の "../"（パストラバーサル）は除去され clip.mp4 になる。
   it('writes a video to a temp path and attaches it by path', async () => {
     stubFetchBytes(MP4_BYTES, 'video/mp4');
     const ch = makeChannel();
@@ -3732,6 +4171,7 @@ describe('inbound media', () => {
     expect(stats.mode & 0o777).toBe(0o600);
   });
 
+  // 【補足】ファイル添付はダウンロードして保存し、キャプションも残す。
   it('downloads a file attachment and keeps the caption', async () => {
     stubFetchBytes(DOCX_BYTES, 'file');
     const ch = makeChannel();
@@ -3750,11 +4190,16 @@ describe('inbound media', () => {
     expect(env.syntheticText).toBeUndefined();
     const attachments = env.attachments ?? [];
     // A file is delivered once, by path — never as an inline image entry.
+    // ファイルはパスで 1 回だけ渡す ― インライン画像の項目としては決して渡さない。
     expect(attachments).toHaveLength(1);
     const attachment = attachments[0];
     // ChannelBase renders this entry into the prompt as
     // `User sent a file "report.docx". It has been saved to: <path>`
     // (ChannelBase.ts:7060), which is the line the agent actually sees.
+    // 日本語
+    // ChannelBase はこの項目をプロンプトに
+    // `User sent a file "report.docx". It has been saved to: <path>` として描画する
+    // （ChannelBase.ts:7060）。これがエージェントが実際に目にする行。
     expect(attachment?.type).toBe('file');
     expect(attachment?.data).toBeUndefined();
     expect(attachment?.mimeType).toBe('application/octet-stream');
@@ -3766,6 +4211,7 @@ describe('inbound media', () => {
     expect(stats.mode & 0o777).toBe(0o600);
   });
 
+  // 【補足】ファイルだけの C2C メッセージは (file) という代替テキストで開始する。
   it('runs a turn for a file-only C2C message with the (file) placeholder', async () => {
     stubFetchBytes(DOCX_BYTES, 'file');
     const ch = makeChannel();
@@ -3784,6 +4230,7 @@ describe('inbound media', () => {
     expect(env.attachments?.[0]?.filePath).toBeDefined();
   });
 
+  // 【補足】グループ @ 版。
   it('runs a turn for a file-only group @ message with the (file) placeholder', async () => {
     stubFetchBytes(DOCX_BYTES, 'file');
     const ch = makeChannel();
@@ -3808,6 +4255,7 @@ describe('inbound media', () => {
     expect(env.attachments?.[0]?.filePath).toBeDefined();
   });
 
+  // 【補足】Content-Length がファイル上限（QQ_FILE_MAX_BYTES）を超えるものはダウンロードせずスキップし、stderr に 1 行出す。
   it('skips an over-limit file with one stderr line', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -3838,12 +4286,16 @@ describe('inbound media', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】画像上限は超えるがファイル上限内のファイルは保存される（種別ごとに正しい上限が使われることの確認）。
   it('keeps a file that is over the image cap under the file cap', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
       .mockImplementation(() => true);
     // 8 MB + 1 is over the image cap and under the file cap, so the download
     // only succeeds when the file kind routes to QQ_FILE_MAX_BYTES.
+    // 日本語
+    // 8 MB + 1 は画像の上限を超え、ファイルの上限には収まる。だからファイル種別が QQ_FILE_MAX_BYTES に
+    // 振り分けられたときだけダウンロードが成功する。
     vi.stubGlobal(
       'fetch',
       vi.fn(
@@ -3877,6 +4329,7 @@ describe('inbound media', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】送信者が付けたファイル拡張子は残す（"../" は除去）。拡張子が無い/不正（"<script>" 等）なら .bin にする。
   it('preserves the sender extension for a file and falls back to .bin', async () => {
     stubFetchBytes(DOCX_BYTES, 'file');
     const ch = makeChannel();
@@ -3901,6 +4354,8 @@ describe('inbound media', () => {
     ]);
   });
 
+  // 【補足】音声は QQ 独自の SILK 形式で届くが、変換済み WAV の URL（voice_wav_url）があればそちらを優先して取得する
+  // （WAV の方が一般的なツールで扱いやすいため）。
   it('prefers the converted WAV URL for a voice attachment', async () => {
     const fetchMock = vi.fn(
       async () =>
@@ -3922,15 +4377,18 @@ describe('inbound media', () => {
     expect(env.text).toBe('(voice)');
     expect(env.syntheticText).toBe(true);
     // The WAV URL is fetched, not the original SILK one.
+    // 元の SILK ではなく WAV の URL を取得している。
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(VOICE_WAV_URL);
     const attachments = env.attachments ?? [];
     // A voice message is delivered once, by path — never as an inline entry.
+    // 音声メッセージはパスで 1 回だけ渡す ― インラインの項目としては決して渡さない。
     expect(attachments).toHaveLength(1);
     const attachment = attachments[0];
     expect(attachment?.type).toBe('audio');
     expect(attachment?.mimeType).toBe('audio/wav');
     // QQ sends no filename, so the stem falls back to `qq_voice`.
+    // QQ はファイル名を送ってこないので、ファイル名の語幹は `qq_voice` にフォールバックする。
     expect(attachment?.fileName).toBe('qq_voice.wav');
     expect(attachment?.data).toBeUndefined();
     expect(attachment?.filePath).toContain(join(suiteTmpDir, 'channel-files'));
@@ -3940,6 +4398,7 @@ describe('inbound media', () => {
     expect(stats.mode & 0o777).toBe(0o600);
   });
 
+  // 【補足】WAV URL が無ければ元の SILK を取得し、audio/silk として保存する。
   it('falls back to the original URL for a voice attachment without a WAV', async () => {
     const fetchMock = vi.fn(
       async () =>
@@ -3964,6 +4423,7 @@ describe('inbound media', () => {
     await expect(readFile(attachment!.filePath!)).resolves.toEqual(SILK_BYTES);
   });
 
+  // 【補足】音声だけの C2C メッセージは (voice) という代替テキストで開始する。
   it('runs a turn for a voice-only C2C message with the (voice) placeholder', async () => {
     stubFetchBytes(SILK_BYTES, 'voice');
     const ch = makeChannel();
@@ -3983,6 +4443,7 @@ describe('inbound media', () => {
     expect(env.attachments?.[0]?.filePath).toBeDefined();
   });
 
+  // 【補足】グループ @ 版。
   it('runs a turn for a voice-only group @ message with the (voice) placeholder', async () => {
     stubFetchBytes(SILK_BYTES, 'voice');
     const ch = makeChannel();
@@ -4008,6 +4469,7 @@ describe('inbound media', () => {
     expect(env.attachments?.[0]?.filePath).toBeDefined();
   });
 
+  // 【補足】音声上限（QQ_VOICE_MAX_BYTES）を超えるものはスキップし、stderr に 1 行出す。
   it('skips an over-limit voice attachment with one stderr line', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -4038,12 +4500,16 @@ describe('inbound media', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】画像上限は超えるが音声上限内の音声は保存される。
   it('keeps a voice message over the image cap under the voice cap', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
       .mockImplementation(() => true);
     // 8 MB + 1 is over the image cap and under the voice cap, so the download
     // only succeeds when the voice kind routes to QQ_VOICE_MAX_BYTES.
+    // 日本語
+    // 8 MB + 1 は画像の上限を超え、音声の上限には収まる。だから音声種別が QQ_VOICE_MAX_BYTES に
+    // 振り分けられたときだけダウンロードが成功する。
     vi.stubGlobal(
       'fetch',
       vi.fn(
@@ -4077,6 +4543,7 @@ describe('inbound media', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】未対応の種類（application/octet-stream）の添付は無視し、ダウンロードもしない。本文はそのまま使う。
   it('ignores unsupported attachments and keeps the text', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -4099,6 +4566,7 @@ describe('inbound media', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】本文が空で未対応の添付しか無ければ、メッセージ自体を捨てる。
   it('drops a message with no text and only unsupported attachments', async () => {
     const ch = makeChannel();
     const pvt = ch as unknown as QQChannelRaw;
@@ -4116,6 +4584,7 @@ describe('inbound media', () => {
     expect(mockHandleInbound).not.toHaveBeenCalled();
   });
 
+  // 【補足】画像上限を超える画像はスキップし、ダウンロード失敗の代替テキストでターンを開始する。
   it('skips an over-limit attachment with one stderr line', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -4146,6 +4615,8 @@ describe('inbound media', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】ダウンロードが HTTP エラー（403 等）で失敗しても、「メディアを送ったがダウンロードに失敗した」という代替テキストで
+  // ターンは実行する（ユーザーへの無反応を避ける）。
   it('runs the turn with a failure placeholder when the download fails', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -4172,6 +4643,7 @@ describe('inbound media', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】複数の添付のうち 1 つだけ失敗した場合、残りは添付される（1 件目 a.png が 500 エラー、2 件目 b.png は成功）。
   it('keeps the other attachments when one download fails', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -4212,6 +4684,7 @@ describe('inbound media', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】1 メッセージあたりの添付は最大 5 件。超過分はスキップし、その旨を 1 回だけログに出す。
   it('handles at most five attachments per message and logs the excess once', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -4231,6 +4704,7 @@ describe('inbound media', () => {
 
     await settleDispatches();
     // Five images, each contributing an inline entry and an on-disk file entry.
+    // 5 枚の画像それぞれがインライン項目とディスク上ファイル項目を 1 つずつ生むので 10 件。
     expect(lastEnvelope().attachments).toHaveLength(10);
     const capLines = stderr.mock.calls.filter(([chunk]) =>
       String(chunk).includes('over the per-message limit of 5'),
@@ -4240,6 +4714,7 @@ describe('inbound media', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】ディスク上の動画ファイル名の拡張子は、実際に判定した MIME から決める（名前無し→qq_video.mp4、clip.txt→clip.mp4）。
   it('names the on-disk video file from the resolved MIME', async () => {
     stubFetchBytes(MP4_BYTES, 'video/mp4');
     const ch = makeChannel();
@@ -4273,6 +4748,7 @@ describe('inbound media', () => {
     );
   });
 
+  // 【補足】メディアだけかどうかはサニタイズ後の本文で判定する（"[bot]" は除去されて空になるので (image) 扱い）。
   it('uses the sanitized body to detect a media-only group message', async () => {
     stubFetchBytes(PNG_BYTES);
     const ch = makeChannel();
@@ -4294,6 +4770,7 @@ describe('inbound media', () => {
     expect(env.syntheticText).toBe(true);
   });
 
+  // 【補足】動画ファイルもターン終了後に削除されない。
   it('keeps the video file after the prompt ends', async () => {
     stubFetchBytes(MP4_BYTES, 'video/mp4');
     const ch = makeChannel();
@@ -4314,6 +4791,7 @@ describe('inbound media', () => {
     await expect(readFile(filePath!)).resolves.toEqual(MP4_BYTES);
   });
 
+  // 【補足】content フィールド自体が無いメディアイベントでも、不正メッセージ扱いせず処理できる。
   it('handles a C2C media event with no content field', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -4338,6 +4816,8 @@ describe('inbound media', () => {
     stderr.mockRestore();
   });
 
+  // 【補足】ファイル名の長さはコードポイント数ではなくバイト数で制限する（多くのファイルシステムは名前を 255 バイトまでに制限するため）。
+  // '图' は UTF-8 で 3 バイト。
   it('caps the on-disk video name by bytes, not code points', async () => {
     stubFetchBytes(MP4_BYTES, 'video/mp4');
     const ch = makeChannel();
@@ -4357,6 +4837,7 @@ describe('inbound media', () => {
     await expect(readFile(attachment!.filePath!)).resolves.toEqual(MP4_BYTES);
   });
 
+  // 【補足】代替テキストは上限 5 件に切り詰めた後のリストから決める（6 件目の画像は捨てられるので (video)）。
   it('uses the capped list for the media placeholder', async () => {
     stubFetchBytes(MP4_BYTES, 'video/mp4');
     const ch = makeChannel();
@@ -4387,9 +4868,14 @@ describe('inbound media', () => {
 // The moderation tools are what the model calls for group management, so the
 // registration path, the opt-in switch, and the recall target ring are pinned
 // here rather than only in the tool-unit tests.
+// 日本語
+// モデレーションツール（グループ管理用に AI モデルが呼び出すツール群: メッセージ撤回、メンバー追放 等）。
+// 登録経路、オプトインのスイッチ、撤回対象を記録するリングバッファは、ツール単体テストだけでなくここで固定しておく。
 describe('qqbot moderation tools', () => {
+  // 【補足】メッセージ撤回が可能な時間枠（2 分）。recordRecentInbound はこの時間内のメッセージを「撤回対象候補」として保持する。
   const RECALL_WINDOW_MS = 120_000;
 
+  // 【補足】ブリッジの registerChannelTool をフックし、QQChannel が登録したツールを集めて返すヘルパー。
   function registeredTools(
     configOverrides?: Record<string, unknown>,
   ): Array<{ name: string }> {
@@ -4400,10 +4886,12 @@ describe('qqbot moderation tools', () => {
     return registered;
   }
 
+  // 【補足】既定ではツールを 1 つも登録しない（危険な操作なので明示的なオプトインが必要）。
   it('registers nothing by default', () => {
     expect(registeredTools()).toEqual([]);
   });
 
+  // 【補足】moderationTools: true で 18 個のグループ管理ツールを登録する。
   it('registers the group-management tools when moderationTools is true', () => {
     const names = registeredTools({ moderationTools: true }).map(
       (tool) => tool.name,
@@ -4418,14 +4906,17 @@ describe('qqbot moderation tools', () => {
     expect(registeredTools({ moderationTools: false })).toEqual([]);
   });
 
+  // 【補足】"yes" のような truthy な非 boolean 値では有効にしない（厳密に true のときだけ）。
   it('registers nothing for a truthy but non-boolean value', () => {
     expect(registeredTools({ moderationTools: 'yes' })).toEqual([]);
   });
 
+  // 【補足】ブリッジが registerChannelTool を持たない場合でも例外を投げずに登録をスキップする。
   it('skips registration on bridges without channel tool support', () => {
     expect(() => makeChannel({ moderationTools: true })).not.toThrow();
   });
 
+  // 【補足】recentMemberMessage は送信者ごとの最新メッセージ ID を返す（「この人の直近の発言を撤回」に使う）。
   it('resolves the newest tracked message per sender', () => {
     const ch = makeChannel({ moderationTools: true });
     const raw = ch as unknown as QQChannelRaw;
@@ -4439,6 +4930,7 @@ describe('qqbot moderation tools', () => {
     expect(raw['recentMemberMessage']('group-2', 'alice')).toBeUndefined();
   });
 
+  // 【補足】ID または送信者が無いメッセージは記録しない。
   it('ignores messages without an id or sender', () => {
     const ch = makeChannel({ moderationTools: true });
     const raw = ch as unknown as QQChannelRaw;
@@ -4447,6 +4939,7 @@ describe('qqbot moderation tools', () => {
     expect(raw['recentMemberMessage']('group-1', 'alice')).toBeUndefined();
   });
 
+  // 【補足】撤回時間枠を過ぎたメッセージは候補から外れる（QQ 側でも撤回できなくなるため）。
   it('drops messages past the configured recall window', () => {
     vi.useFakeTimers();
     try {
@@ -4466,6 +4959,7 @@ describe('qqbot moderation tools', () => {
     }
   });
 
+  // 【補足】時間枠を設定しなければ時間制限なしで保持する。
   it('keeps an old message when no window is configured', () => {
     const ch = makeChannel({ moderationTools: true });
     const raw = ch as unknown as QQChannelRaw;
@@ -4474,6 +4968,7 @@ describe('qqbot moderation tools', () => {
     expect(raw['recentMemberMessage']('group-1', 'alice')).toBe('msg-old');
   });
 
+  // 【補足】moderationTools が無効なら何も記録しない（不要なメモリを使わない）。
   it('records nothing when moderationTools is false', () => {
     const ch = makeChannel();
     const raw = ch as unknown as QQChannelRaw;
@@ -4484,6 +4979,8 @@ describe('qqbot moderation tools', () => {
     expect(raw['recentMemberMessage']('group-1', 'alice')).toBeUndefined();
   });
 
+  // 【補足】時間枠 0 は「メンバー指定の撤回を無効化」の意味: 何も記録せず、member_openid 指定の撤回はエラーになる。
+  // ただし message_id を直接指定した撤回は QQ API（モック）経由で成功する。
   it('records nothing and rejects member targets when the window is 0', async () => {
     const tools: Array<{
       name: string;
@@ -4540,6 +5037,7 @@ describe('qqbot moderation tools', () => {
     expect(recalled).toBe('Message recalled (msg-1).');
   });
 
+  // 【補足】不正な時間枠（整数でない 1.5 等）は警告を 1 回出し、時間制限なしにフォールバックする。
   it('warns and falls back to no time limit for an invalid window', () => {
     const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     let written = '';
@@ -4560,6 +5058,7 @@ describe('qqbot moderation tools', () => {
     expect(written.split('\n').filter(Boolean)).toHaveLength(1);
   });
 
+  // 【補足】チャットごとのリングバッファは最大 50 件。古いものから捨てる。
   it('caps the per-chat ring at 50 entries', () => {
     const ch = makeChannel({ moderationTools: true });
     const raw = ch as unknown as QQChannelRaw;
@@ -4577,6 +5076,7 @@ describe('qqbot moderation tools', () => {
     expect(entries[49]?.messageId).toBe('msg-59');
   });
 
+  // 【補足】再送（replay）された同じメッセージ ID は重複登録しない。
   it('does not duplicate a replayed message id', () => {
     const ch = makeChannel({ moderationTools: true });
     const raw = ch as unknown as QQChannelRaw;
@@ -4590,17 +5090,20 @@ describe('qqbot moderation tools', () => {
     expect(ring.get('group-1')).toHaveLength(1);
   });
 
+  // 【補足】再送された古い ID が「最新」に繰り上がってはいけない（誤って新しい発言ではなく古い発言を撤回対象にしないため）。
   it('keeps the first arrival order when a replayed id arrives again', () => {
     const ch = makeChannel({ moderationTools: true });
     const raw = ch as unknown as QQChannelRaw;
     raw['recordRecentInbound']('group-1', 'alice', 'msg-a');
     raw['recordRecentInbound']('group-1', 'alice', 'msg-b');
     // A replay of the older message must not become the newest entry.
+    // 古いメッセージの再送が最新の項目になってはいけない。
     raw['recordRecentInbound']('group-1', 'alice', 'msg-a');
 
     expect(raw['recentMemberMessage']('group-1', 'alice')).toBe('msg-b');
   });
 
+  // 【補足】再送されても受信時刻は更新されず、撤回時間枠が延長されない（実際の QQ の撤回期限は最初の送信時刻基準のため）。
   it('does not extend the recall window when a message is replayed', () => {
     const ch = makeChannel({
       moderationTools: true,
@@ -4615,6 +5118,7 @@ describe('qqbot moderation tools', () => {
     expect(raw['recentMemberMessage']('group-1', 'alice')).toBeUndefined();
   });
 
+  // 【補足】撤回済みメッセージはリングから消し、その人の 1 つ前のメッセージが次の撤回対象になる。
   it('drops a recalled message from the ring, leaving the older target reachable', () => {
     const ch = makeChannel({ moderationTools: true });
     const raw = ch as unknown as QQChannelRaw;
@@ -4627,6 +5131,7 @@ describe('qqbot moderation tools', () => {
     expect(raw['recentMemberMessage']('group-1', 'alice')).toBe('msg-1');
   });
 
+  // 【補足】記録されていない ID の撤回では、リングは何も変わらない。
   it('leaves the ring untouched when the recalled id is not tracked', () => {
     const ch = makeChannel({ moderationTools: true });
     const raw = ch as unknown as QQChannelRaw;
@@ -4644,6 +5149,7 @@ describe('qqbot moderation tools', () => {
     ]);
   });
 
+  // 【補足】撤回ツールはグループ専用なので、C2C（DM）はリングに記録しない。DM 300 件でもグループの記録が追い出されないことを確認する。
   it('keeps direct-message traffic out of the group recall ring', () => {
     const ch = makeChannel({ moderationTools: true });
     const raw = ch as unknown as QQChannelRaw;
@@ -4652,6 +5158,7 @@ describe('qqbot moderation tools', () => {
     const sender = 'ABCDEF0123456789ABCDEF0123456789';
 
     // A real group inbound event populates the ring through its own call site.
+    // 本物のグループ受信イベントが、それ自身の呼び出し箇所を通じてリングに記録する。
     raw['handleGroup'](
       makeGroupEvent({ id: 'msg-g', group_openid: 'GROUP_LIVE' }),
     );
@@ -4659,6 +5166,9 @@ describe('qqbot moderation tools', () => {
 
     // DMs are unreachable for the group-only recall tool, so they must not
     // consume the shared 256-chat ring budget (and evict GROUP_LIVE).
+    // 日本語
+    // DM はグループ専用の撤回ツールからは到達できないので、共有の 256 チャット分のリング容量を消費してはならない
+    // （そして GROUP_LIVE を追い出してはならない）。
     for (let i = 0; i < 300; i++) {
       raw['handleC2C'](
         makeC2CEvent({
@@ -4672,6 +5182,9 @@ describe('qqbot moderation tools', () => {
     expect(raw['recentMemberMessage']('GROUP_LIVE', sender)).toBe('msg-g');
   });
 
+  // 【補足】撤回 API 呼び出しが中断（abort）などで完了しなかったときは、その対象をリングから外す。
+  // 1 回目は msg-new の撤回がエラー（エラー文に message_id を含め、モデルが直接指定で再試行できるようにする）、
+  // 2 回目の同じ指示では 1 つ前の msg-old が撤回対象になる。
   it('drops a recall target when the platform call never completed', async () => {
     const tools: Array<{
       name: string;
@@ -4727,7 +5240,10 @@ describe('qqbot moderation tools', () => {
     );
   });
 
+  // 【補足】requestModerationApi: モデレーション系ツールが共通で使う QQ API 呼び出しラッパー。
+  // HTTP 応答を { ok, status, data } / { ok:false, status, code, message } の形に正規化する。
   describe('requestModerationApi', () => {
+    // 【補足】有効なアクセストークンを設定済みのチャネルと、requestModerationApi を呼ぶ関数を返すヘルパー。
     function channelWithToken(): {
       ch: InstanceType<typeof QQChannel>;
       request: (input: Record<string, unknown>) => Promise<unknown>;
@@ -4748,6 +5264,7 @@ describe('qqbot moderation tools', () => {
       };
     }
 
+    // 【補足】成功時の JSON 本文は data にパースされる。また requestQQApi に (base, method, path, token, body) で渡されることを確認する。
     it('parses a JSON success body', async () => {
       mockRequestQQApi.mockResolvedValue({
         ok: true,
@@ -4771,6 +5288,7 @@ describe('qqbot moderation tools', () => {
       );
     });
 
+    // 【補足】チャネル破棄（disposed）後は QQ API を呼ばずに失敗を返す（停止後に副作用のある操作をしないため）。
     it('refuses to call the platform after the channel is disposed', async () => {
       mockRequestQQApi.mockResolvedValue({
         ok: true,
@@ -4790,6 +5308,7 @@ describe('qqbot moderation tools', () => {
       expect(mockRequestQQApi).not.toHaveBeenCalled();
     });
 
+    // 【補足】成功で本文が空（DELETE 等）なら data は undefined。
     it('surfaces success with no body as undefined data', async () => {
       mockRequestQQApi.mockResolvedValue({
         ok: true,
@@ -4802,6 +5321,7 @@ describe('qqbot moderation tools', () => {
       ).resolves.toEqual({ ok: true, status: 200, data: undefined });
     });
 
+    // 【補足】失敗時は本文の code / message（QQ プラットフォームのエラーコード・文言）を取り出す。
     it('extracts the platform code and message on failure', async () => {
       mockRequestQQApi.mockResolvedValue({
         ok: false,
@@ -4820,6 +5340,7 @@ describe('qqbot moderation tools', () => {
       });
     });
 
+    // 【補足】code の代わりに err_code があればそれを使い、message が無ければ生の本文を message にする。
     it('falls back to err_code and raw text', async () => {
       mockRequestQQApi.mockResolvedValue({
         ok: false,
@@ -4837,6 +5358,7 @@ describe('qqbot moderation tools', () => {
       });
     });
 
+    // 【補足】通信自体の失敗（ソケット切断等）は status 0 とエラーメッセージで返す（例外を投げない）。
     it('reports a transport failure without a status', async () => {
       mockRequestQQApi.mockRejectedValue(new Error('socket hang up'));
       const { request } = channelWithToken();
@@ -4854,7 +5376,12 @@ describe('qqbot moderation tools', () => {
 // One bridge can serve several channels, and crash recovery replaces the
 // bridge, so the tool registry must survive both: tools are tagged with the
 // owning channel and re-registered whenever the bridge instance changes.
+// 日本語
+// 1 つのブリッジが複数のチャネルを担当しうるし、クラッシュ復旧ではブリッジ自体が置き換えられる。
+// だからツール登録はその両方に耐えなければならない: ツールには所有チャネルのタグを付け、
+// ブリッジのインスタンスが変わるたびに再登録する。
 describe('qqbot moderation tool ownership and recovery', () => {
+  // 【補足】登録される全ツールの owner が自チャネル名（test-bot）になっている。
   it('tags every registered tool with the owning channel', () => {
     const tools: Array<{ name: string; owner?: string }> = [];
     makeChannel(
@@ -4870,6 +5397,7 @@ describe('qqbot moderation tool ownership and recovery', () => {
     expect(tools.every((tool) => tool.owner === 'test-bot')).toBe(true);
   });
 
+  // 【補足】setBridge で新しいブリッジに替わったら、同じ 18 個のツールを再登録する。
   it('re-registers the moderation tools on a replacement bridge', () => {
     const first: string[] = [];
     const second: string[] = [];
@@ -4891,6 +5419,7 @@ describe('qqbot moderation tool ownership and recovery', () => {
     expect(second).toContain('qq_recall_message');
   });
 
+  // 【補足】ツールが無効なら、ブリッジが替わっても再登録しない。
   it('does not re-register on a replacement bridge when tools are disabled', () => {
     const second: string[] = [];
     const ch = makeChannel(
@@ -4905,6 +5434,7 @@ describe('qqbot moderation tool ownership and recovery', () => {
     expect(second).toEqual([]);
   });
 
+  // 【補足】セッションのルーティング先が別チャネル（other-bot）なら、このチャネルのツールとしては実行を拒否する。
   it('refuses a session that belongs to another channel', async () => {
     const tools: Array<{
       name: string;
@@ -4939,6 +5469,8 @@ describe('qqbot moderation tool ownership and recovery', () => {
     expect(result.text).toContain('No QQ chat is bound');
   });
 
+  // 【補足】sessionScope='single' でも、撤回は「現在のターンのチャット」（GROUP_B）で行う。
+  // ルーターの宛先はセッションを作った GROUP_A に固定されているが、そちらを使ってはいけない（file-tools-target.test.ts と同じ不変条件）。
   it('recalls in the chat of the current turn under sessionScope single', async () => {
     const tools: Array<{
       name: string;
@@ -4956,6 +5488,7 @@ describe('qqbot moderation tool ownership and recovery', () => {
       {
         router: {
           // Frozen at the chat that created the session: group A.
+          // セッションを作成したチャット（グループ A）で固定されている。
           getTarget: () => ({
             channelName: 'test-bot',
             chatId: 'GROUP_A',
@@ -4975,6 +5508,9 @@ describe('qqbot moderation tool ownership and recovery', () => {
     raw['handleGroup'](groupEvent('msg-b', 'GROUP_B'));
     // ChannelBase brackets each turn with onPromptStart(chatId, sessionId,
     // messageId); this is group B's turn, whose session is the shared one.
+    // 日本語
+    // ChannelBase は各ターンを onPromptStart(chatId, sessionId, messageId) で挟む。これはグループ B のターンで、
+    // そのセッションは共有のもの。
     raw['onPromptStart']('GROUP_B', 's-shared', 'msg-b');
 
     const internals = ch as unknown as {
@@ -5001,6 +5537,8 @@ describe('qqbot moderation tool ownership and recovery', () => {
     );
   });
 
+  // 【補足】失敗時の応答本文が巨大で制御文字（ANSI エスケープ \u001b）を含んでも、stderr のログ行は短く切り詰められ、
+  // サニタイズされる（ログ汚染・端末操作の防止）。モデルに返すエラー文にはツール名とステータスを含める。
   it('caps and sanitizes the stderr line for an unsanitized failure body', async () => {
     const tools: Array<{
       name: string;
@@ -5053,6 +5591,8 @@ describe('qqbot moderation tool ownership and recovery', () => {
 
     // The model-visible half is what the agent relays; the log half is not
     // the whole contract.
+    // 日本語
+    // モデルに見える側の結果はエージェントがユーザーに伝えるもの。ログ側だけが契約のすべてではない。
     expect(result?.isError).toBe(true);
     expect(result?.text).toContain('qq_recall_message');
     expect(result?.text).toContain('502');
@@ -5062,7 +5602,9 @@ describe('qqbot moderation tool ownership and recovery', () => {
   });
 });
 
+// 【補足】リングバッファ全体のチャット数の上限（256）を超えたとき、どのチャットを追い出すかの検証。
 describe('qqbot recent-inbound ring bounds', () => {
+  // 【補足】最初に挿入されたチャット（FIFO）ではなく、最も長く活動の無いチャット（LRU: Least Recently Used）を追い出す。
   it('evicts the least recently active chat, not the first inserted', () => {
     const ch = makeChannel({ moderationTools: true });
     const raw = ch as unknown as QQChannelRaw;
@@ -5079,6 +5621,9 @@ describe('qqbot recent-inbound ring bounds', () => {
     }
     // Touch the first-inserted chat last, so insertion order and activity
     // order disagree: FIFO would drop group-old, LRU must drop group-recent.
+    // 日本語
+    // 最初に挿入したチャットを最後に更新し、挿入順と活動順を食い違わせる:
+    // FIFO なら group-old を捨てるが、LRU なら group-recent を捨てなければならない。
     vi.setSystemTime(5_000);
     raw['recordRecentInbound']('group-old', 'alice', 'msg-old-2');
     for (let i = 250; i < 310; i++) {
@@ -5093,6 +5638,7 @@ describe('qqbot recent-inbound ring bounds', () => {
   });
 });
 
+// 【補足】コンストラクタの第 4 引数（options）が基盤クラスにそのまま渡ることの確認。
 describe('channel construction', () => {
   it('forwards optionsOverrides to the base channel', () => {
     const router = { getTarget: vi.fn() };
@@ -5107,7 +5653,12 @@ describe('channel construction', () => {
 // of silently drifting — and keep the shipped truncation contract, which the
 // channel's own surrogate handling depends on, as explicit expectations rather
 // than a comparison of the double against itself.
+// 日本語
+// 上の channel-base のモックは手書きの複製ではなく本物の実装を使っているので、テストダブルが本番の import とずれることはない。
+// エクスポートが本物のモジュールと同一であることをここで固定する（手書き複製が再導入されれば黙ってずれずにここが赤くなる）。
+// また、チャネル自身のサロゲート処理が依存している切り詰めの契約は、テストダブル同士の比較ではなく明示的な期待値として持っておく。
 describe('channel-base test double', () => {
+  // 【補足】truncateUtf16Units は UTF-16 単位数の上限内で、コードポイント（サロゲートペア）を分断せずに切り詰める。
   it('truncateUtf16Units keeps whole code points inside the unit bound', async () => {
     const actual = await vi.importActual<
       typeof import('@qwen-code/channel-base')
@@ -5116,6 +5667,10 @@ describe('channel-base test double', () => {
     // plain `text.slice(0, max)` returns a split surrogate here. The astral
     // cases also catch an implementation that charges a surrogate pair one
     // unit.
+    // 日本語
+    // `a𠮷b` を上限 2 で切ると BMP 文字（a）は残り、アストラル文字（𠮷、サロゲートペア）は丸ごと落ちる。
+    // 単純な `text.slice(0, max)` だとここで分断されたサロゲートが返る。
+    // アストラル文字のケースは、サロゲートペアを 1 単位と数えてしまう実装も検出する。
     expect(actual.truncateUtf16Units('a𠮷b', 2)).toBe('a');
     expect(actual.truncateUtf16Units('a𠮷b', 3)).toBe('a𠮷');
     expect(actual.truncateUtf16Units('𠮷𠮷', 3)).toBe('𠮷');
@@ -5124,6 +5679,7 @@ describe('channel-base test double', () => {
     expect(actual.truncateUtf16Units('a😀b😀c', 5)).toBe('a😀b');
   });
 
+  // 【補足】モックの sanitize 系エクスポートが本物の関数と同一参照（toBe）であることを確認する。
   it('sanitizer exports are the shipped implementations, not mirrors', async () => {
     const actual = await vi.importActual<
       typeof import('@qwen-code/channel-base')
@@ -5140,7 +5696,11 @@ describe('channel-base test double', () => {
 // The outbound media tools are what the model calls to hand a local file back
 // to the chat, so their registration switch and chat binding are pinned here
 // rather than only in the tool-unit tests.
+// 日本語
+// 外向きメディアツールは、モデルがローカルファイルをチャットへ送り返すときに呼ぶもの。
+// そのため登録スイッチとチャットへの紐づけは、ツール単体テストだけでなくここで固定しておく。
 describe('outbound media tool registration', () => {
+  // 【補足】ブリッジに登録されたツールを集めるヘルパー。
   function registeredTools(
     configOverrides?: Record<string, unknown>,
   ): Array<{ name: string; owner?: string }> {
@@ -5152,6 +5712,7 @@ describe('outbound media tool registration', () => {
     return registered;
   }
 
+  // 【補足】fileTools: true で登録される 4 つの外向きメディア送信ツール。
   const OUTBOUND_TOOL_NAMES = [
     'qq_send_file',
     'qq_send_image',
@@ -5159,12 +5720,14 @@ describe('outbound media tool registration', () => {
     'qq_send_voice',
   ];
 
+  // 【補足】登録ツールのうち外向きメディアツールの名前だけを取り出す。
   function fileToolNames(configOverrides?: Record<string, unknown>): string[] {
     return registeredTools(configOverrides)
       .map((tool) => tool.name)
       .filter((name) => OUTBOUND_TOOL_NAMES.includes(name));
   }
 
+  // 【補足】既定では登録しない（ローカルファイルを外部へ送れる危険な機能なのでオプトイン）。
   it('registers nothing by default', () => {
     expect(fileToolNames()).toEqual([]);
   });
@@ -5173,11 +5736,13 @@ describe('outbound media tool registration', () => {
     expect(fileToolNames({ fileTools: true })).toEqual(OUTBOUND_TOOL_NAMES);
   });
 
+  // 【補足】厳密に true 以外（false や "yes"）は無効扱い。
   it('treats any value other than true as disabled', () => {
     expect(fileToolNames({ fileTools: false })).toEqual([]);
     expect(fileToolNames({ fileTools: 'yes' })).toEqual([]);
   });
 
+  // 【補足】各ツールに所有チャネルのタグが付く。
   it('tags the tools with the owning channel', () => {
     expect(registeredTools({ fileTools: true })).toEqual(
       OUTBOUND_TOOL_NAMES.map((name) =>
@@ -5190,6 +5755,9 @@ describe('outbound media tool registration', () => {
     // Crash recovery replaces the bridge instance, so the adapter's setBridge
     // must re-offer the tools to the new one. Without this the tools silently
     // disappear after a recovery and no tool test notices.
+    // 日本語
+    // クラッシュ復旧ではブリッジのインスタンスが置き換わるので、アダプターの setBridge は新しいブリッジにツールを再提供しなければならない。
+    // これが無いと復旧後にツールが黙って消え、どのツールテストも気付かない。
     const first: string[] = [];
     const ch = makeChannel(
       { fileTools: true },
@@ -5211,6 +5779,7 @@ describe('outbound media tool registration', () => {
     );
   });
 
+  // 【補足】無効ならブリッジが替わっても再登録しない。
   it('does not re-register the media tools on a replacement bridge when disabled', () => {
     const second: string[] = [];
     const ch = makeChannel(
@@ -5227,10 +5796,12 @@ describe('outbound media tool registration', () => {
     );
   });
 
+  // 【補足】ブリッジがツール登録に対応していなくても例外にならない。
   it('skips registration on bridges without channel tool support', () => {
     expect(() => makeChannel({ fileTools: true })).not.toThrow();
   });
 
+  // 【補足】テスト用のツール型（file-tools-target.test.ts と同じ形）。
   type FileTool = {
     name: string;
     handler: (
@@ -5239,6 +5810,7 @@ describe('outbound media tool registration', () => {
     ) => Promise<string | { text: string; isError?: boolean }>;
   };
 
+  // 【補足】指定のルーター（getTarget 等）でチャネルを作り、qq_send_file ツールを返すヘルパー。
   function fileToolWithRouter(router: Record<string, unknown>): FileTool {
     const registered: FileTool[] = [];
     makeChannel(
@@ -5251,6 +5823,8 @@ describe('outbound media tool registration', () => {
     return tool;
   }
 
+  // 【補足】存在しないパスを渡してツールを呼ぶ。チャット紐づけを通過すれば「ファイルが存在しない」エラーになり、
+  // 通過しなければ「No QQ chat is bound」エラーになるので、どちらの段階で止まったかが分かる。
   async function callTool(
     tool: FileTool,
     sessionId: string,
@@ -5264,6 +5838,7 @@ describe('outbound media tool registration', () => {
       : { text: result.text, isError: result.isError === true };
   }
 
+  // 【補足】sessionScope='user'（既定）ではルーターの宛先でチャットを決め、その後パスのチェックに進む。
   it('resolves the chat from the router and then checks the path', async () => {
     const tool = fileToolWithRouter({
       getTarget: () => ({
@@ -5275,10 +5850,12 @@ describe('outbound media tool registration', () => {
     const result = await callTool(tool, 's1');
 
     // Past the binding gate: the path check is what fails now.
+    // 紐づけの関門は通過した: いま失敗しているのはパスのチェック。
     expect(result.text).toContain('the file does not exist');
     expect(result.text).not.toContain('No QQ chat is bound');
   });
 
+  // 【補足】ルーターにセッションの宛先が無ければ拒否する。
   it('refuses the tool when the router has no target for the session', async () => {
     const tool = fileToolWithRouter({ getTarget: () => undefined });
 
@@ -5288,6 +5865,7 @@ describe('outbound media tool registration', () => {
     expect(result.text).toContain('No QQ chat is bound');
   });
 
+  // 【補足】宛先が別チャネルのものなら送らない。
   it('does not send through another channel target', async () => {
     const tool = fileToolWithRouter({
       getTarget: () => ({

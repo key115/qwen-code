@@ -15,6 +15,21 @@ import undici, { getGlobalDispatcher } from 'undici';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WeComWebhookChannel } from './WeComWebhookChannel.js';
 
+// 【補足】このファイルの役割: WeComWebhookChannel（WeComWebhookChannel.ts）がチャネル設定の
+// proxy（ワークスペースのプロキシ設定）を使って送信するときの「通信経路」を検証する結合寄りのテスト。
+// 実際の HTTP サーバーをローカル（127.0.0.1）に立ててプロキシ役・送信先役にし、
+// 1) プロキシ指定時は undici の EnvHttpProxyAgent（dispatcher）経由の fetch だけが使われ、
+//    グローバルの fetch（プロキシを通らない）は呼ばれないこと
+// 2) プロキシ URL の認証情報が Proxy-Authorization ヘッダーとして送られること
+// 3) NO_PROXY に一致する宛先はプロキシを経由せず直接接続されること
+// 4) 送信後・キャンセル後に dispatcher が必ず破棄（destroy）され、グローバル dispatcher を汚さないこと
+// を確認する。プロキシが無視されると社内ネットワーク等で送信できない／認証情報が漏れる経路になるため重要。
+// 通常の送信ロジック（本文・エラー分類など）は WeComWebhookChannel.test.ts 側でテストしている。
+
+// 【補足】undici モジュールをモックし、default エクスポートの fetch だけを vi.fn() に差し替える。
+// それ以外（EnvHttpProxyAgent など）は本物のまま。各テストで mockImplementation により、
+// 「dispatcher が付いているか」を検査してから本物の fetch に流す。
+// importOriginal は「モック前の本物のモジュール」を取得する関数。
 vi.mock('undici', async (importOriginal) => {
   const actual = await importOriginal<typeof import('undici')>();
   return {
@@ -23,6 +38,7 @@ vi.mock('undici', async (importOriginal) => {
   };
 });
 
+// 【補足】各テスト後に、stubEnv で書き換えた環境変数・stubGlobal で差し替えた fetch・spy を元に戻す。
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -31,6 +47,15 @@ afterEach(() => {
 });
 
 describe('WeCom webhook workspace proxy', () => {
+  // 【補足】本物の WeCom ホスト（qyapi.weixin.qq.com:443）宛ての送信経路を検証する。
+  // 外部へ実際に通信しないよう、
+  // - プロキシ役のサーバーは CONNECT を受けたら記録して 407（プロキシ認証が必要）を返して切る
+  // - 直接接続（NO_PROXY で迂回した場合）は EnvHttpProxyAgent の connect をフックして記録後に失敗させる
+  // どちらも失敗するので sendMessage は 'transient'（再試行可。届いた可能性もある）で reject される。
+  // bypass=false ならプロキシへの CONNECT が 1 回（Basic 認証付き）、bypass=true なら直接接続が 1 回
+  // 記録されることを確認し、どちらの場合も dispatcher が 1 つだけ作られ破棄されていることを確かめる。
+  // HTTP_PROXY/HTTPS_PROXY（環境変数）にはダミー（127.0.0.1:1）を入れ、
+  // チャネル設定の proxy の方が優先されることも暗に確認している。
   it.each([false, true])(
     'routes the HTTPS origin with workspace credentials (NO_PROXY bypass=%s)',
     async (bypass) => {
@@ -53,6 +78,8 @@ describe('WeCom webhook workspace proxy', () => {
         const dispatcher = new realUndici.EnvHttpProxyAgent({
           ...options,
           // Preserve routing decisions, but stop direct sockets before external I/O.
+          // プロキシを使うか直接接続するかの判断（ルーティング）はそのまま生かしつつ、
+          // 直接接続のソケットは外部への I/O が起きる前に止める。
           connect: (target, callback) => {
             directConnections.push({
               hostname: target.hostname,
@@ -70,6 +97,9 @@ describe('WeCom webhook workspace proxy', () => {
         }
         return realUndici.fetch(input, options);
       });
+      // 【補足】プロキシ役のサーバー。HTTPS 通信はプロキシに対して CONNECT メソッドで
+      // 「host:443 へのトンネルを張って」と依頼するので、'connect' イベントで宛先と
+      // Proxy-Authorization ヘッダーを記録する。sockets はテスト終了時に確実に閉じるための追跡用。
       const connects: Array<{ authority: string; authorization?: string }> = [];
       const sockets = new Set<Socket>();
       const proxy = createServer((_request, response) =>
@@ -150,6 +180,14 @@ describe('WeCom webhook workspace proxy', () => {
     },
   );
 
+  // 【補足】送信が実際に成功・失敗・キャンセルされる場合の経路と後始末を検証する。
+  // 宛先 URL だけをローカルの origin サーバー（HTTP）に書き換え、dispatcher/トランスポートは本物を使う。
+  // パラメータの意味:
+  // - code: origin が返す WeCom の errcode。0=成功、93000=WeCom 側の拒否（'permanent' エラーになる）
+  // - bypass: NO_PROXY=127.0.0.1 にしてプロキシを迂回させるか
+  // - cancel: origin が応答を返さず、その間に disconnect() して送信中リクエストを中断するか
+  // いずれの場合も、送信本文（markdown_v2 形式）、プロキシ経由の有無、dispatcher の破棄、
+  // グローバル dispatcher が変わっていないこと（プロセス全体の通信設定を汚さない）を確認する。
   it.each([
     { code: 0, bypass: false, cancel: false },
     { code: 93000, bypass: false, cancel: false },
@@ -170,6 +208,9 @@ describe('WeCom webhook workspace proxy', () => {
       const sockets = new Set<Socket>();
       const connects: string[] = [];
       const received: Array<{ path: string; body: unknown }> = [];
+      // 【補足】`let x!: T` は「後で必ず代入される」と TypeScript に伝える確定代入アサーション。
+      // Promise のコンストラクタ内で resolve 関数を外へ取り出し、origin がリクエストを受けた
+      // 瞬間をテスト側で待てるようにしている（キャンセルのタイミング合わせに使う）。
       let receiveRequest!: () => void;
       const requestReceived = new Promise<void>((resolve) => {
         receiveRequest = resolve;
@@ -192,6 +233,9 @@ describe('WeCom webhook workspace proxy', () => {
       };
       origin.on('connection', track);
       proxy.on('connection', track);
+      // 【補足】こちらのプロキシ役は本当にトンネルを張る。CONNECT を受けたら origin へ TCP 接続し、
+      // 200 Connection Established を返したうえで双方向にデータを中継（pipe）する。
+      // どちらかのソケットが閉じたりエラーになったら、もう片方も破棄して後始末する。
       proxy.on('connect', (request, client, head) => {
         connects.push(request.url!);
         const upstream = connect(
@@ -241,6 +285,7 @@ describe('WeCom webhook workspace proxy', () => {
           expect(target.origin).toBe('https://qyapi.weixin.qq.com');
           dispatcher = options?.dispatcher;
           // Keep the real dispatcher/transport, replacing only the remote origin.
+          // 本物の dispatcher/トランスポートはそのまま使い、送信先（オリジン）だけをローカルに差し替える。
           target.protocol = 'http:';
           target.hostname = '127.0.0.1';
           target.port = String(originPort);
@@ -254,6 +299,9 @@ describe('WeCom webhook workspace proxy', () => {
         );
         await channel.connect();
         const result = channel.sendMessage('default', '# Proxy message\nBody');
+        // 【補足】cancel の場合: origin がリクエストを受け取るまで待ってから disconnect() し、
+        // dispatcher が破棄され、送信が 'transient'（届いた可能性あり）のキャンセルエラーになることを確認。
+        // result.catch を先に付けておくのは、reject が未処理（unhandled rejection）扱いにならないため。
         if (cancel) {
           const deliveryError = result.catch((error: unknown) => error);
           await Promise.race([requestReceived, result]);
@@ -273,6 +321,7 @@ describe('WeCom webhook workspace proxy', () => {
             message: 'WeCom webhook rejected the message (code 93000).',
             disposition: 'permanent',
           });
+          // 【補足】WeCom の拒否エラーに元の例外（cause）を含めないことも確認する。
           await expect(result).rejects.not.toHaveProperty('cause');
         }
         expect(connects).toEqual(bypass ? [] : [`127.0.0.1:${originPort}`]);

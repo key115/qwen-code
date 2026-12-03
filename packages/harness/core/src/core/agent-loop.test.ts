@@ -5,6 +5,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: エージェントループの公開入口 query()（./agent-loop.ts）を、
+// 実際のプロバイダー通信だけを差し替えた状態で端から端まで動かす統合寄りのユニットテスト。
+// 検証対象は大きく次のとおり:
+//   1. 選モデル（model selection）と推論リクエストの組み立て（system prompt・ツールスキーマ・添付）
+//   2. ツールループ（tool_use → ツール実行 → tool_result → 次ターン）とその打ち切り条件
+//   3. ストリーム途中の中断・拒否（refusal）・max_tokens・断線（socket close）からの回復
+//   4. フック（Stop / StopFailure / QueryEnd 等）、ビジネス終了報告、圧縮（compaction）、添付（attachments）
+// 【補足】テストの基本パターン:
+//   - mockStreamEvents / mockStreamTurns に「モデルが返すはずのストリームイベント」を詰める
+//   - queryT() で query() を起動し、drain() で全イベントと Terminal（終了理由）を回収する
+//   - events / terminal / mockInferenceRequests（送信されたリクエスト）を expect で検証する
+// 【補足】Java との違い: vi.mock() は import より前に評価されるよう巻き上げ（hoist）されるため、
+// モックで使う値は vi.hoisted() で宣言する（JUnit + Mockito の @Mock とは初期化順序の考え方が違う）。
 import {
   withSessionSelection,
   withTestSelection,
@@ -114,6 +127,9 @@ import { waitForExecutionWithSubagentEvents } from '../tool-executor/streaming/t
 import type { ToolRegistry } from '../tools/tool-registry.js';
 import type { ToolBridgeExecuteResult } from './tool-result.js';
 
+// 【補足】旧来の「ToolBridge」（ツールスキーマ取得 + ツール実行を 1 つにまとめた窓口）を模したテスト用型。
+// 本番では ToolRegistry（スキーマ）と ToolExecutor（実行）に分かれているので、
+// 下の mockTooling() がこの 1 つのモックを 2 つに分割して query() に渡す。
 interface MockToolBridge {
   getToolSchema: (
     modelKey?: string,
@@ -160,10 +176,15 @@ import { SleepTool } from '../tools/sleep.js';
 // ---------------------------------------------------------------------------
 // Mocks — must be declared before the import of the module under test
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// モック定義 — テスト対象モジュールを import するより前に宣言する必要がある
+// （vi.mock() は巻き上げられて import より先に効くが、置き換えるモジュールがまだ読まれていない状態で登録しておくため）。
 
 const mockFetch =
   vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
 
+// 【補足】ツール実行完了の診断イベント送信をスパイに差し替え、実際の診断送信を止めつつ呼び出しを観測できるようにする。
 const mockEmitToolExecutionFinished = vi.hoisted(() => vi.fn());
 vi.mock('../utils/diagnosticInterceptors.js', async (importOriginal) => {
   const actual =
@@ -174,6 +195,8 @@ vi.mock('../utils/diagnosticInterceptors.js', async (importOriginal) => {
   };
 });
 
+// 【補足】ビジネス終了報告（qoder/business-finish.js の reportBusinessFinish）をモック化。
+// 外部への報告通信を発生させず、'business finish reporting' の describe で呼び出し内容を検証する。
 const mockReportBusinessFinish = vi.hoisted(() =>
   vi.fn<(params: unknown) => Promise<void>>(),
 );
@@ -184,14 +207,26 @@ vi.mock('../qoder/business-finish.js', () => ({
 // Controllable stream events consumed by the provider mocks.
 // For multi-turn tests, we support an array-of-arrays: each sub-array is
 // consumed on one call. Single-array usage (legacy) is auto-wrapped.
+//
+// 日本語
+// プロバイダーモックが消費する、テスト側で制御可能なストリームイベント。
+// 複数ターンのテストでは「配列の配列」を使い、推論呼び出し 1 回ごとに 1 つのサブ配列を消費する。
+// 単一配列（旧来の使い方）は自動的に包んで扱う。
+// 【補足】実際には queryT() 内の inference モックが、mockStreamTurns が空でなければ streamCallIndex 番目を、
+// 空なら mockStreamEvents をそのまま毎回返す。
 const mockStreamEvents: unknown[] = [];
 const mockStreamTurns: unknown[][] = [];
-/** 每次推理端口收到的请求，按调用顺序记录。 */
+/** 每次推理端口收到的请求，按调用顺序记录。 （日本語訳: 推論ポート（inference）が受け取ったリクエストを呼び出し順に記録する。lastRequestHistory() 等で送信内容の検証に使う） */
 const mockInferenceRequests: unknown[] = [];
+// 【補足】ストリームフレームに混ぜる目印。inference モックはこれを読み飛ばす（イベントとしては流さない）。
+// 【補足】streamCallIndex は mockStreamTurns の何番目を次に返すかのカーソル。beforeEach で 0 に戻す。
 const DRAIN_RESPONSE_BODY = Symbol('drain-response-body');
 let streamCallIndex = 0;
 
 // Product module assembly is replaced only in this test; query keeps its normal entry point.
+// 日本語訳: 製品側のモジュール組み立て（QueryTurn に渡す modules）だけをこのテストで差し替える。query 自体は通常の入口のまま。
+// 【補足】mockTurnModules にファクトリを push すると、各ターンの QueryTurn に追加のフックモジュール
+// （TurnHookModule）を差し込める。'internal turn hooks' などでターン境界の挙動を観測するために使う。
 const { mockTurnModules } = vi.hoisted(() => ({
   mockTurnModules: [] as Array<(options: QueryTurnOptions) => TurnHookModule>,
 }));
@@ -216,6 +251,9 @@ vi.mock('./query-turn.js', async (importOriginal) => {
 // ---------------------------------------------------------------------------
 // Import AFTER mocks are set up
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// モックを設定した「後」でテスト対象を import する。
 
 import { createQueryEventBus, query, type QueryParams } from './agent-loop.js';
 import { runForkedAgent } from './forkedAgent.js';
@@ -238,20 +276,30 @@ import { join } from 'node:path';
 import { createTestTranscriptWriter } from '../services/transcript/testing/fixtures.js';
 import { TranscriptRepository } from '../services/transcript/repository.js';
 
+// 【補足】testRuntimeConfig: テストごとに差し替える Config（実行時設定）。beforeEach で undefined に戻される。
 /**
  * Tests assign this directly; `queryT` threads it into `queryT({ config })`, the
  * same explicit path production uses.
  */
 let testRuntimeConfig: Config | undefined;
 // Fixture model configures the session; it is never passed to query().
+// 日本語訳: フィクスチャのモデル名はセッション設定に使うだけで、query() には直接渡さない。
+// 【補足】QueryTestOptions は query() の引数型から sessionId を任意にし、テスト専用の
+// model / selectModel / toolBridge を足した型。Omit<T, K> は「T から K を除いた型」、& は型の合成（交差型）。
 type QueryTestOptions = Omit<Parameters<typeof query>[0], 'sessionId'> & {
   sessionId?: string;
   model?: string;
   selectModel?: import('../test-utils/request-model.js').TestModelSelection['resolve'];
-  /** Combined mock split into the agent registry and session executor. */
+  /** Combined mock split into the agent registry and session executor. （日本語訳: 1 つにまとめたモック。mockTooling() でエージェントのツールレジストリとセッションのツール実行器に分割される） */
   toolBridge?: MockToolBridge;
 };
 
+// 【補足】mockTooling: MockToolBridge を本番の { toolRegistry, toolExecutor } の形に変換するアダプター。
+//   - execute(): DoomLoopGuard で同一呼び出しの繰り返しを検査し、5 回目は実行せずエラー結果（拒否）を返す。
+//     それ以外は legacy.execute() に委譲し、結果を responseId（モデル応答 ID）ごとのバッチに記録する。
+//   - waitForExecutions(): 本番の待機関数を使ってサブエージェントの SDK イベントを中継しつつ、全結果を待つ。
+//   - stopExecution(): 中断・失敗時に、まだ終わっていない呼び出しを失敗結果（not_started）としてまとめる。
+// これがないと、テストで本番のストリーミング実行器と同じ「バッチ単位の待ち合わせ・停止」挙動を再現できない。
 function mockTooling(legacy: MockToolBridge): {
   toolRegistry: ToolRegistry;
   toolExecutor: ToolExecutor;
@@ -270,6 +318,10 @@ function mockTooling(legacy: MockToolBridge): {
   };
   // Mirrors the streaming executor's doom-loop guard: the fake bridge still
   // has to refuse the fifth identical call instead of running it.
+  //
+  // 日本語
+  // ストリーミング実行器の doom-loop ガード（同じツール呼び出しの無限ループ防止）を模している。
+  // 偽ブリッジでも、5 回目の同一呼び出しは実行せずに拒否しなければならない。
   const repeatedCalls = new DoomLoopGuard();
   const record = (
     block: ModelToolUseBlock,
@@ -279,7 +331,7 @@ function mockTooling(legacy: MockToolBridge): {
     const batch = batchFor(responseId);
     batch.blocks.push(block);
     batch.executions.push(promise);
-    // Keep an early rejection from surfacing as unhandled while in flight.
+    // Keep an early rejection from surfacing as unhandled while in flight. （訳: 実行中に早期 reject が起きても「未処理の Promise 拒否（unhandled rejection）」として表に出ないようにする）
     promise.catch(() => undefined);
     return promise;
   };
@@ -345,6 +397,11 @@ function mockTooling(legacy: MockToolBridge): {
       const blocks = pending?.blocks ?? [];
       // Forward subagent SDK events through the production waiter; only the
       // tool call execution itself is faked here.
+      //
+      // 日本語
+      // サブエージェントの SDK イベントは本番の待機関数（waitForExecutionWithSubagentEvents）を通して転送する。
+      // 偽物にしているのはツール呼び出しの実行そのものだけ。
+      // 【補足】yield* は別のジェネレーターが yield する値をそのまま外へ流し、最後の return 値を受け取る構文。
       const settled = yield* waitForExecutionWithSubagentEvents(
         batch.sessionId,
         blocks,
@@ -354,6 +411,10 @@ function mockTooling(legacy: MockToolBridge): {
       );
       // Started calls keep their results: the stop path may race this wait and
       // still has to report them, so the batch is only released by a stop.
+      //
+      // 日本語
+      // 開始済みの呼び出しは結果を保持し続ける。停止処理がこの待機と競合しても、それらの結果を報告する必要があるため、
+      // バッチを解放（batches から削除）するのは stopExecution だけにしている。
       return mockSummarizeExecutions(blocks, settled);
     },
     stopExecution: async (batch: {
@@ -384,6 +445,14 @@ function mockTooling(legacy: MockToolBridge): {
     toolExecutor,
   };
 }
+// 【補足】queryT: テストから query() を呼ぶための共通ラッパー。主な処理:
+//   1. config が無ければ testRuntimeConfig（カスタムプロバイダー対応のもののみ）を使い、不足キーを testRequestConfig() で補う
+//   2. toolBridge が渡されたら mockTooling() で toolRegistry / toolExecutor に分割する
+//   3. sessionId と selectModel（選モデル関数）の既定値を入れる
+//   4. 本物の ModelProviderManager を使わない場合、inference（推論ポート）をモックに置き換え、
+//      mockStreamTurns / mockStreamEvents の内容を Anthropic Messages 形式のストリームとして返す
+//   5. model 指定があれば Object.create で config を継承した派生オブジェクトを作り getModel だけ上書きする
+// runQuery 引数で query 以外（例: 別のエントリ関数）を同じ準備で呼ぶこともできる。
 function queryT(opts: QueryTestOptions, runQuery: typeof query = query) {
   const config =
     opts.config ??
@@ -413,6 +482,8 @@ function queryT(opts: QueryTestOptions, runQuery: typeof query = query) {
   if (needsInferenceFixture) {
     Object.assign(options.config!.getModelProviderManager(), {
       // 选模仍走正式入口，推理端口只提供受控的协议事件。
+      // 日本語訳: 選モデルは正式な入口を通したまま、推論ポートだけが制御された（テスト用の）プロトコルイベントを返す。
+      // 【補足】フレームが Error インスタンスならそこで throw し、ストリーム途中のエラー（断線など）を再現する。
       inference: vi.fn(async (request: unknown) => {
         mockInferenceRequests.push(request);
         const frames =
@@ -442,12 +513,17 @@ function queryT(opts: QueryTestOptions, runQuery: typeof query = query) {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// ヘルパー関数群
 
 /**
  * Carries only the model-request knobs under test, but stays viable for
  * `queryT({ config })`, which reads `getWorkspaceContext` and the
  * custom-provider surface outright.
  */
+// 日本語訳（上の JSDoc）: テスト対象のモデルリクエスト関連の設定（最大試行回数、fetch エラーの再試行可否）だけを持つが、
+// queryT({ config }) が直接読む getWorkspaceContext とカスタムプロバイダー関連の口も備えているので、そのまま使える。
 function createRequestConfig(
   overrides: Partial<
     Pick<Config, 'getMaxAttempts' | 'getRetryFetchErrors'>
@@ -464,6 +540,9 @@ function createRequestConfig(
  * Drain all events from the query generator, capturing both yielded
  * events and the Terminal return value.
  */
+// 日本語訳（上の JSDoc）: query ジェネレーターから全イベントを取り出し、yield されたイベントと
+// 最後の return 値である Terminal（終了理由・エラー・使用量など）の両方を集める。
+// 【補足】for await では return 値を受け取れないため、next() を done になるまで手動で回している。
 async function drain(gen: AsyncGenerator<QueryEvent, Terminal>): Promise<{
   events: QueryEvent[];
   terminal: Terminal;
@@ -477,6 +556,10 @@ async function drain(gen: AsyncGenerator<QueryEvent, Terminal>): Promise<{
   return { events, terminal: result.value };
 }
 
+// 【補足】以下 3 つは型ガード（戻り値型 `event is ...`）。true を返すと呼び出し側で event の型が絞り込まれる。
+// Java の instanceof + キャストを 1 つの関数にまとめたものに近い。
+//   - isRuntimeToolResultEvent: content に tool_result ブロックを含む user イベント（= ツール結果メッセージ）
+//   - isPermissionDeniedEvent: 権限拒否を知らせる system イベント
 function isRuntimeAssistantEvent(event: QueryEvent): event is QueryEvent & {
   type: 'assistant';
 } {
@@ -517,7 +600,7 @@ function getToolResultBlocks(
   );
 }
 
-/** Set up mockStreamEvents with a standard text response sequence. */
+/** Set up mockStreamEvents with a standard text response sequence. （日本語訳: mockStreamEvents に、標準的なテキスト応答 1 件分のイベント列を設定する。options で usage の追加項目を付けられる） */
 function setStreamEvents(
   text: string,
   options: {
@@ -546,6 +629,8 @@ function setStreamEvents(
   }
 
   mockStreamEvents.length = 0;
+  // 【補足】Anthropic Messages API のストリーム形式: message_start → content_block_start → content_block_delta（差分）
+  // → content_block_stop → message_delta（stop_reason と usage）→ message_stop の順に届く。
   mockStreamEvents.push(
     {
       type: 'message_start',
@@ -580,7 +665,7 @@ function setStreamEvents(
   );
 }
 
-/** Create a mock Response for successful fetch. */
+/** Create a mock Response for successful fetch. （日本語訳: 成功した fetch 用のモック Response を作る） */
 function mockOkResponse(headers = new Headers()): Response {
   return new Response('', {
     status: 200,
@@ -592,6 +677,11 @@ function mockOkResponse(headers = new Headers()): Response {
  * Create a mock SSE Response carrying a single `data:` chunk. A Response body
  * can only be consumed once, so hand out a fresh one per attempt
  * (`mockImplementation`, not `mockResolvedValue`) whenever a test replays.
+  *
+  * 日本語
+  * `data:` チャンクを 1 つだけ持つ SSE（Server-Sent Events）のモック Response を作る。
+  * Response の本文は 1 回しか読めないので、リトライで再送するテストでは試行ごとに新しいものを返すこと
+  * （`mockResolvedValue` ではなく `mockImplementation` を使う）。
  */
 function sseResponse(chunk: string): Response {
   return new Response(`data: ${chunk}\n\n`, {
@@ -600,13 +690,18 @@ function sseResponse(chunk: string): Response {
   });
 }
 
-/** A chunk carrying visible answer text — replay-unsafe on the runner side. */
+/** A chunk carrying visible answer text — replay-unsafe on the runner side. （日本語訳: ユーザーに見える回答テキストを含むチャンク。ランナー側から見ると「再送（replay）すると二重表示になるので安全でない」） */
 const VISIBLE_CONTENT_SSE_CHUNK =
   '{"id":"content","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}';
 
 /**
  * The wire-level mid-stream peer close. The shape is the input contract of the
  * runner's retryable-error classifier, so keep exactly one copy of it.
+  *
+  * 日本語
+  * 通信レベルでのストリーム途中の相手側切断（peer close）。この形はランナーの「再試行可能エラー」判定の
+  * 入力仕様そのものなので、このコピーを 1 つだけに保つこと。
+  * 【補足】undici（Node.js の HTTP クライアント）が出す UND_ERR_SOCKET を再現している。
  */
 function makeSocketCloseError(): Error {
   return Object.assign(new Error('other side closed'), {
@@ -615,6 +710,8 @@ function makeSocketCloseError(): Error {
   });
 }
 
+// 【補足】system prompt 解決関数のスパイ。モデル名を埋め込んだ "prompt:<model>" を返すので、
+// どのモデル向けにプロンプトが解決されたかを呼び出し記録から確認できる。
 function recordingPromptResolver() {
   return vi.fn<NonNullable<QueryParams['resolveSystemPrompt']>>(
     async (model) => ({
@@ -629,6 +726,12 @@ function recordingPromptResolver() {
  * Create a mock ToolBridge with controllable execute behavior. The history
  * message is built the way the streaming executor builds it: image blocks go
  * through the ImagePrepare hook before the result is persisted.
+  *
+  * 日本語
+  * 実行挙動を制御できるモック ToolBridge 用の結果を作る。履歴メッセージはストリーミング実行器と同じ方法で作る:
+  * 画像ブロックは結果を保存する前に ImagePrepare フックを通す。
+  * 【補足】【注意: 実装との差異】関数名は makeToolCallResult で、実際には「旧形式の実行結果（ToolBridgeExecuteResult）を
+  * 1 ブロック分の ToolCallResult に変換する」処理。ToolBridge 自体は createMockToolBridge() が作る。
  */
 async function makeToolCallResult(
   block: ModelToolUseBlock,
@@ -659,6 +762,7 @@ async function makeToolCallResult(
       (denial) => denial.tool_use_id === block.id,
     ),
     // The legacy bridge asked the loop to end the turn through a stop message.
+    // 日本語訳: 旧ブリッジは stop メッセージでループにターン終了を依頼していた（それを stopRequested に変換する）。
     ...(legacy.allMessages.some(
       (entry) => (entry.message as { type?: string }).type === 'stop',
     )
@@ -666,6 +770,8 @@ async function makeToolCallResult(
       : {}),
     // The legacy bridge reports neutral polls out of band; carry the flag so
     // the fake executor can clear the doom-loop streak like production does.
+    // 日本語訳: 旧ブリッジは「中立なポーリング（結果待ちの問い合わせなど）」を別経路で報告する。そのフラグを引き継ぎ、
+    // 偽の実行器が本番同様に doom-loop の連続カウントをリセットできるようにする。
     ...(legacy.repeatNeutralToolResultIds?.has(block.id)
       ? { repeatNeutral: true }
       : {}),
@@ -681,7 +787,7 @@ async function makeToolCallResult(
         }),
       };
     } catch (error) {
-      // A cancelled turn keeps the untouched content, as the real executor does.
+      // A cancelled turn keeps the untouched content, as the real executor does. （訳: キャンセルされたターンでは、本物の実行器と同じく加工前の内容をそのまま残す）
       if (!ctx.signal?.aborted) throw error;
     }
   }
@@ -696,6 +802,9 @@ async function makeToolCallResult(
   };
 }
 
+// 【補足】mockSummarizeExecutions: 完了した ToolCallResult 群を、ブロックの並び順どおりに集約した
+// バッチ結果（toolResults / historyMessages / settlements / permissionDenials / terminalReason）に変換する。
+// 本番の実行器が waitForExecutions / stopExecution で返す形に合わせている。
 function mockSummarizeExecutions(
   blocks: readonly ModelToolUseBlock[],
   settled: readonly ToolCallResult[],
@@ -731,6 +840,8 @@ function mockSummarizeExecutions(
   };
 }
 
+// 【補足】mockFailedExecutions: 中断・失敗時に、全ブロックを is_error=true の tool_result（settlement は not_started）にする。
+// cancelled のときは toolDenialKind: 'interrupted' を付け、ユーザー中断であることを UI に伝えられる形にする。
 function mockFailedExecutions(
   blocks: readonly ModelToolUseBlock[],
   failure?: {
@@ -776,7 +887,7 @@ function mockFailedExecutions(
   };
 }
 
-/** Create a mock bridge with controllable per-block execute behavior. */
+/** Create a mock bridge with controllable per-block execute behavior. （日本語訳: ブロック単位で実行挙動を制御できるモックブリッジを作る。executeFn 省略時は空の成功結果を返す） */
 function createMockToolBridge(
   executeFn?: (
     blocks: ModelToolUseBlock[],
@@ -807,6 +918,7 @@ function createMockToolBridge(
   } as unknown as MockToolBridge;
 }
 
+// 【補足】現在は createMockToolBridge と同じ。以前はストリーミング実行用に別実装だった名残と思われる【推測】。
 function createMockStreamingToolBridge(
   executeFn: (
     blocks: ModelToolUseBlock[],
@@ -818,7 +930,7 @@ function createMockStreamingToolBridge(
   return createMockToolBridge(executeFn, schemas);
 }
 
-/** Create stream events for a tool_use response. */
+/** Create stream events for a tool_use response. （日本語訳: tool_use（ツール呼び出し）応答のストリームイベントを作る。stop_reason は tool_use） */
 function makeToolUseStreamEvents(
   toolId: string,
   toolName: string,
@@ -866,6 +978,7 @@ function makeToolUseStreamEvents(
   ];
 }
 
+// 【補足】1 つの応答の中に複数の tool_use ブロック（並列ツール呼び出し）を含むストリームを作る。
 function makeParallelToolUseStreamEvents(
   tools: Array<{
     id: string;
@@ -917,7 +1030,7 @@ function makeParallelToolUseStreamEvents(
   ];
 }
 
-/** Create stream events for a text response (end_turn). */
+/** Create stream events for a text response (end_turn). （日本語訳: テキスト応答（stop_reason = end_turn）のストリームイベントを作る） */
 function makeTextStreamEvents(text: string): unknown[] {
   return [
     {
@@ -953,6 +1066,8 @@ function makeTextStreamEvents(text: string): unknown[] {
   ];
 }
 
+// 【補足】stop_reason は tool_use なのに tool_use ブロックが 1 つも無い「壊れた応答」を作る。
+// 不正応答からの回復（malformed-response recovery）のテストで使う。
 function makeMalformedToolUseStreamEvents(
   text = '',
   options: { includeContent?: boolean } = {},
@@ -1001,7 +1116,7 @@ const TEST_TOOL_SCHEMA: ModelStreamTool = {
   parameters: { type: 'object' },
 };
 
-/** Create stream events for a partial response terminated by policy refusal. */
+/** Create stream events for a partial response terminated by policy refusal. （日本語訳: ポリシーによる拒否（stop_reason = refusal）で途中終了した部分応答のストリームを作る） */
 function makeRefusalStreamEvents(
   text: string,
   options: { includeContent?: boolean; includeToolUse?: boolean } = {},
@@ -1070,7 +1185,7 @@ function makeRefusalStreamEvents(
   ];
 }
 
-/** 构造因输出上限中止的正文或纯思考流。 */
+/** 构造因输出上限中止的正文或纯思考流。 （日本語訳: 出力トークン上限（stop_reason = max_tokens）で打ち切られた本文テキスト、または思考（thinking）だけのストリームを作る） */
 function makeMaxTokensStreamEvents(
   text: string,
   contentType: 'text' | 'thinking' = 'text',
@@ -1118,14 +1233,22 @@ function makeMaxTokensStreamEvents(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// テスト本体
 
-/** Serialized history of the most recent model request. */
+/** Serialized history of the most recent model request. （日本語訳: 直近のモデルリクエストを JSON 文字列化したもの。送信内容に特定の文字列が含まれるかの検証に使う） */
 function lastRequestHistory() {
   return JSON.stringify(mockInferenceRequests.at(-1));
 }
 
+// 【補足】最上位 describe。以下、機能領域ごとにネストした describe でテストを分類している。
 describe('query', () => {
+  // 【補足】会話計量（conversation metering）: 課金・容量管理のため、メイン会話の入力トークン量（contentLength）を記録する仕組み。
   describe('conversation metering integration', () => {
+    // 【補足】検証内容: メイン会話（main）の生の input_tokens（射影・加工前の値）だけが記録され、
+    // サブエージェント（subagent）やユーティリティ用途（modelPurpose: generate）の呼び出しでは記録が上書きされないこと。
+    // input_tokens が無い応答（undefined）では値を変えず、0 は 0 として記録されることも確認する。
     it('captures raw main usage before projection and excludes child and utility context', async () => {
       const owner = {} as ReturnType<Config['getBuiltinSessionContext']>;
       const config = {
@@ -1199,6 +1322,8 @@ describe('query', () => {
     });
   });
 
+  // 【補足】各テストの前に共有状態（モック呼び出し記録、ストリームイベント、メッセージキュー、統計、Config）をリセットし、
+  // テスト間で状態が漏れないようにする。
   beforeEach(() => {
     vi.clearAllMocks();
     mockTurnModules.length = 0;
@@ -1213,6 +1338,9 @@ describe('query', () => {
     testRuntimeConfig = undefined;
   });
 
+  // 【補足】検証内容: Config が toolRegistry の getter を持つ場合でも、ツール実行時の agentContext では
+  // query に渡されたツールレジストリが上に重ねられ（overlay）、元の Config 自体は書き換えられないこと。
+  // agentContext は Object.create(config) で作られるため、プロトタイプが config であることも確認している。
   it('overlays a host tool registry when Config exposes a getter', async () => {
     const baseRegistry = {
       getTool: () => undefined,
@@ -1247,6 +1375,9 @@ describe('query', () => {
     expect(config.toolRegistry).toBe(baseRegistry);
   });
 
+  // 【補足】プロバイダーの受動観測（passive observation）: モデルリクエストの開始・終了を
+  // onModelRequestObservation コールバックへ通知する仕組み。観測者が失敗しても本処理に影響しないこと、
+  // 購読（listener）がリクエスト終了時に必ず解放されることを検証する。
   describe('Provider passive observation bridge', () => {
     type ObservedRequest = ModelStreamRequest & {
       qoder: { identity: ModelRequestProgressIdentity };
@@ -1285,6 +1416,8 @@ describe('query', () => {
       return { options, run };
     }
 
+    // 【補足】観測者（observer）が正常 / 同期 throw / 非同期 reject の 3 通りで、
+    // 応答は正常終了し、request_started → request_finished が記録され、応答本文は記録に含まれないことを確認する。
     it.each(['none', 'sync', 'async'] as const)(
       'observes fallback success and isolates observer failure=%s',
       async (failure) => {
@@ -1328,6 +1461,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】プロバイダー内部でリトライした場合、物理的な試行ごとの request_id がそのまま転送され、
+    // query 側が論理的な重複レコードを追加しないこと。終了後の publish は届かない（購読解放済み）ことも確認。
     it('forwards real attempt IDs from Provider without adding a logical duplicate', async () => {
       const records: ModelRequestObservation[] = [];
       let scope!: ModelRequestProgressIdentity;
@@ -1390,6 +1525,8 @@ describe('query', () => {
       expect(terminal.reason).toBe('error');
       // The query keeps its existing user-facing 403 normalization; the
       // observation retains the original Provider failure before that mapping.
+      // 日本語訳: query はユーザー向けの 403 正規化を従来どおり行う。一方、観測レコードには
+      // そのマッピング前の元のプロバイダー失敗（error_message: 'request denied'）が残る。
       expect(terminal.error).toMatchObject({ status: 403 });
       expect(run).toHaveBeenCalledOnce();
       expect(records.map((record) => record.kind)).toEqual([
@@ -1406,6 +1543,8 @@ describe('query', () => {
       expect(hasModelRequestObservationListeners(scope)).toBe(false);
     });
 
+    // 【補足】利用側がジェネレーターを途中で return（for await の break 相当）しても、購読が解放され、
+    // 最後のレコードが status: 'abort' になることを確認する。リーク防止のための検証。
     it('releases its observation subscription when the consumer returns early', async () => {
       const records: ModelRequestObservation[] = [];
       let scope: ModelRequestProgressIdentity | undefined;
@@ -1432,7 +1571,15 @@ describe('query', () => {
       });
     });
   });
+  // 【補足】メインのプロバイダー / モデル選択（selectModel）と、その結果が推論リクエストへどう反映されるかを検証するグループ。
   describe('main provider selection', () => {
+    // 【補足】このグループ共通のセットアップ。本物に近い ModelProviderManager のモックを組み立てる:
+    //   - getModel: モデル情報（能力 capabilities・コンテキストウィンドウなど）を返す
+    //   - select: 選モデル。overrideSelection があればそのモデル、無ければ 'test-model' を選び、親の設定と上書き設定をマージする
+    //   - inference: 推論。mockStreamTurns / mockStreamEvents をストリームとして返す（Error は ClientError に変換して throw）
+    //   - modelRouter: 旧来のルーター。呼ばれたら即 throw するので「旧経路に落ちていないこと」の検出器になる
+    // getModelPolicy は SDK ホストが「モデル・パラメーターを上書きする方針（policy）」を返すためのフック。
+    // withSessionSelection() でセッション単位の選モデル状態を持つマネージャーに包んで config に差し込む。
     function setup(getModelPolicy?: Config['getModelPolicy']) {
       const getModel = vi.fn(async (key: string) => ({
         key,
@@ -1531,6 +1678,9 @@ describe('query', () => {
       return { manager, modelRouter, config };
     }
 
+    // 【補足】カスタムプロバイダーで認証エラー（401 invalid_api_key）が起きたとき、出力前 / 出力途中のどちらでも
+    // 元のエラー情報（kind・status・providerSource）が assistant のエラーメッセージに保存されることを確認する。
+    // 出力前の失敗では、UI 通知用の error_notification イベントも出ることを検証している。
     it.each(['before_output', 'after_output'] as const)(
       'persists original Custom Provider authentication facts %s',
       async (phase) => {
@@ -1604,6 +1754,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】querySelection（このクエリ 1 回だけのモデル指定）は次のクエリに持ち越されず、
+    // 次はセッション既定のモデルに戻ること。また、メインモデルの設定（setMainModel）を書き換えないことを確認する。
     it('uses querySelection for one query and session defaults for the next', async () => {
       setStreamEvents('answer');
       const { config, manager } = setup();
@@ -1636,6 +1788,8 @@ describe('query', () => {
       expect(manager.setMainModel).not.toHaveBeenCalled();
     });
 
+    // 【補足】compactSelection（圧縮用に事前選択済みのモデル）は compact 用途のクエリ専用。
+    // それ以外の用途で渡すと、選モデルや推論を行う前に同期的に例外を投げることを確認する。
     it.each([undefined, 'main', 'fork', 'side_question'] as const)(
       'rejects compactSelection on a non-compact query (%s)',
       (modelPurpose) => {
@@ -1655,6 +1809,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】会話の要約（compact）を runForkedAgent() 経由で実行したとき、事前選択済みモデルをそのまま使い、
+    // select やポリシーフックを二重に呼ばないこと（推論は 1 回だけ）を確認する。
     it.each(['compact', 'partial-compact'])(
       'executes a %s summary through the real fork and query without selecting twice',
       async (forkLabel) => {
@@ -1692,6 +1848,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】fork（会話を分岐させたサブ実行）が SDK のポリシーフック無しでも query 内部で新規に選モデルすること。
+    // 既定 / セッション既定 / config 指定 / エラー / キャンセルの各ケースを検証する。
     it.each([
       'default',
       'session-default',
@@ -1770,6 +1928,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】サイドクエスチョン（side question: 本筋の会話とは別に投げる短い質問）が query / select の正式経路で実行されることを、
+    // SDK のモデル指定・設定指定・スナップショット・エラー・キャンセルの各ケースで確認する。
     it.each([
       'default',
       'sdk-model',
@@ -1866,6 +2026,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】フック（Hook）→ 選モデル（select）→ ポリシー（policy）→ 推論（inference）の呼び出し順序を order 配列に記録し、
+    // フックでブロック / 停止 / キャンセル / 許可 / ポリシー失敗の各ケースで、後続の処理が正しく止まる（または進む）ことを確認する。
     it.each([
       'blocked',
       'stopped',
@@ -1940,6 +2102,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】タスク（サブエージェント）やフック用プロンプトでは、まず基礎となる選モデル結果を継承し、
+    // その上に SDK のモデル / パラメーター上書きを適用することを確認する。
     it.each([
       { purpose: 'task', override: 'key' },
       { purpose: 'task', override: 'none' },
@@ -2038,6 +2202,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】セッション途中でメインモデルを切り替えた後でも、side_question / fork / compact は
+    // 「親（直前のメイン）で確定した選モデル結果」を再利用することを確認する。
     it.each(
       ['fast', 'gateway/parent-model'].flatMap((parentKey) =>
         (['side_question', 'fork', 'compact'] as const).map((scenario) => ({
@@ -2115,6 +2281,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】QueryParams.model を指定しない場合、セッション・キー上書き・事前選択済みリクエストなど
+    // 各経路で最終的に決まった選モデル結果がそのまま推論に使われることを確認する。
     it.each([
       { source: 'session', params: {}, model: 'test-model' },
       {
@@ -2168,6 +2336,7 @@ describe('query', () => {
       },
     );
 
+    // 【補足】タスク / fork 用途では、エージェント定義に登録されたモデルが選ばれ、クエリ側の上書きキーがあればそれが優先されることを確認する。
     it.each([
       { modelPurpose: 'task' as const, overrideKey: undefined },
       { modelPurpose: 'task' as const, overrideKey: 'test-model' },
@@ -2223,6 +2392,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】テスト名の訳: 複数ターンのツール呼び出しでも選モデルは 1 回だけ行って再利用し、設定とリクエスト単位の workdirs（作業ディレクトリ）を保持する。
+    // 選モデルを毎ターンやり直すとモデルが途中で変わったり余計な遅延が出たりするため、それを防ぐ検証。
     it('多轮工具请求复用一次选模，保留配置与请求级 workdirs', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('provider-tool', 'grep', { pattern: 'foo' }),
@@ -2269,6 +2440,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】テスト名の訳: 最初のメインモデルリクエストには SDK が指定した追加ヘッダー（extraHeaders）が付く。
     it('首次主模型请求携带 SDK 附带头', async () => {
       setStreamEvents('Answer');
       const { manager, config } = setup();
@@ -2289,6 +2461,8 @@ describe('query', () => {
       );
     });
 
+    // 【補足】テスト名の訳: ツール結果を受けて続行する 2 回目以降のリクエストには SDK の追加ヘッダーを付けない
+    // （ヘッダーはユーザー入力に対する最初のリクエスト専用）。
     it('工具续跑请求不携带 SDK 附带头', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('header-tool', 'grep', { pattern: 'foo' }),
@@ -2325,6 +2499,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】テスト名の訳: サブエージェントは SDK の追加ヘッダーを引き継がない。
     it('subagent 不继承 SDK 附带头', async () => {
       setStreamEvents('Answer');
       const { manager, config } = setup();
@@ -2346,6 +2521,8 @@ describe('query', () => {
       );
     });
 
+    // 【補足】ツール結果に含まれる画像を、履歴に保存する前に現在のプロバイダー向けに ImagePrepare フックで加工することを確認する。
+    // upload（アップロードして置換）/ keep（そのまま）/ url（URL 化）/ フック無し / キャンセル時（加工前のまま保持）の各ケース。
     it.each(['upload', 'keep', 'url', 'no-hook', 'cancel'] as const)(
       'prepares tool result images before persistence with the current provider (%s)',
       async (mode) => {
@@ -2445,7 +2622,12 @@ describe('query', () => {
       },
     );
 
+    // 【補足】describe 名の訳: 「このターンの会話を 1 か所でまとめて準備する」。
+    // 履歴の射影（projection: API 送信用への変換）、トークン数の計測、実際のリクエストが同じ 1 つの会話データを共有していること、
+    // また元の履歴配列を破壊的に書き換えないことを検証する。
     describe('本轮对话集中准备', () => {
+      // 【補足】テスト名の訳: 圧縮・fork・ユーザーメッセージのスキップの組み合わせごとに、射影・計数・リクエストが同じ会話を共有する。
+      // normalizeMessagesForAPI / convertMessages / countRequestTokens をスパイし、呼び出し回数と引数の同一性を確認する。
       it.each([
         { compact: false, fork: false, skipUser: false },
         { compact: true, fork: false, skipUser: false },
@@ -2639,6 +2821,7 @@ describe('query', () => {
               ),
             );
             // 投影仍按既有规则把附件前移，不能把 transcript 的追加顺序当成发送顺序。
+            // 日本語訳: 射影は従来どおり添付（attachment）を前方に移動する。transcript（会話記録）への追記順をそのまま送信順とみなしてはいけない。
             expect(sent.indexOf('late-attachment')).toBeLessThan(
               sent.indexOf('async-tail'),
             );
@@ -2670,6 +2853,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】テスト名の訳: fork の続行ターンでは新しく追加された末尾部分だけを射影し、一時的なコンテキストを実行中の履歴に書き戻さない。
     it('fork 续轮只投影新增后缀，临时上下文不写回运行历史', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('fork-tool', 'Read', { path: 'a' }),
@@ -2730,6 +2914,8 @@ describe('query', () => {
       expect(bridge.getToolSchema).toHaveBeenCalledTimes(2);
     });
 
+    // 【補足】テスト名の訳: ツール呼び出しにこのターンのユーザーメッセージ uuid が付く（skipInitialUserMessage の真偽両方で）。
+    // ツール結果を元のユーザー入力に紐付けるために必要。
     it.each([false, true])(
       '工具调用携带本轮用户消息 uuid（skipInitialUserMessage=%s）',
       async (skipInitialUserMessage) => {
@@ -2771,7 +2957,9 @@ describe('query', () => {
       },
     );
 
+    // 【補足】describe 名の訳: 「正式な推論リクエストの組み立て」。inference に渡る ModelStreamRequest の各項目を検証する。
     describe('正式推理请求装配', () => {
+      // 【補足】テスト名の訳: system ブロックの切り替え設定、ツール宣言、元メッセージの統計情報がリクエストに保持される。
       it.each([true, false])(
         '保留 system 块开关=%s、工具声明和原始消息统计',
         async (blocksEnabled) => {
@@ -2833,6 +3021,7 @@ describe('query', () => {
         },
       );
 
+      // 【補足】テスト名の訳: ツール選択（tool_choice: auto / none / required / 特定ツール指定）が正式なプロンプトにそのまま書き込まれる。
       it.each<[ModelToolChoice | undefined, ModelToolChoice | undefined]>([
         ['auto', 'auto'],
         ['none', 'none'],
@@ -2862,6 +3051,7 @@ describe('query', () => {
         ).toBe(false);
       });
 
+      // 【補足】テスト名の訳: skipCacheWrite の真偽に応じてプロンプトキャッシュのブレークポイント（cache breakpoint）が保持される。
       it.each([false, true])(
         '保留 skipCacheWrite=%s 的缓存断点',
         async (skipCacheWrite) => {
@@ -2903,6 +3093,7 @@ describe('query', () => {
         },
       );
 
+      // 【補足】テスト名の訳: reasoning（思考内容）の保持設定、vision（画像入力）対応の有無に応じて、ツール結果の射影が正しく行われる。
       it.each([
         { preserve: true, vision: true },
         { preserve: false, vision: true },
@@ -3007,6 +3198,7 @@ describe('query', () => {
             snapshot.mock.calls[0][0].forkContextMessages.length,
           );
           // 标准前缀已把工具结果拆成独立消息，只额外计算正式 system 消息。
+          // 日本語訳: 標準のプレフィックスはツール結果をすでに独立したメッセージに分割しているので、追加で数えるのは正式な system メッセージだけ。
           expect(steps[0].messageCount).toBe(prefix.length + 1);
           expect(request.prompt.messages.length).toBe(
             steps[0].messageCount +
@@ -3018,6 +3210,8 @@ describe('query', () => {
         },
       );
 
+      // 【補足】テスト名の訳: ビジネス情報（課金・集計用）と診断情報を分離する。サブエージェントかどうか・クエリの発生元ごとに
+      // type / sub_task / taskId がどう設定されるかを確認する。
       it.each([
         {
           isSubagent: false,
@@ -3132,6 +3326,7 @@ describe('query', () => {
         },
       );
 
+      // 【補足】sec_scan（セキュリティスキャン）用の sub_task の適用範囲を、メイン / 子エージェント × 既定 / 環境変数 / ポリシー指定の組み合わせで確認する。
       it.each([
         ['main-default', undefined, undefined, undefined, 'sec_scan'],
         ['main-env', undefined, undefined, 'env-subtask', 'sec_scan'],
@@ -3210,6 +3405,8 @@ describe('query', () => {
         },
       );
 
+      // 【補足】テスト名の訳: ストリームが途中で切れても、すでに受け取り済み（delivered）のツール呼び出しは保持し、
+      // 続行リクエストも正式な構造のまま送る。
       it('流中断后保留已交付工具，续接请求继续使用正式结构', async () => {
         mockStreamTurns.push(
           [
@@ -3279,6 +3476,7 @@ describe('query', () => {
         );
       });
 
+      // 【補足】テスト名の訳: キャンセルは正式なリクエストの control.signal（AbortSignal）だけで伝える。
       it('取消只使用正式请求的 control.signal', async () => {
         setStreamEvents('partial answer');
         const { manager, config } = setup();
@@ -3315,7 +3513,11 @@ describe('query', () => {
       });
     });
 
+    // 【補足】describe 名の訳: 「応答の終端が欠けた（不完全な）結果の取り込み」。
+    // ストリームが stop_reason 無しで終わる・途中で切れる等のとき、response.partial（受け取り済み部分）だけを
+    // 安全に履歴・フック・ツール実行へ渡すことを検証する。
     describe('响应终态残缺结果接入', () => {
+      // 【補足】テスト名の訳: 標準の最終値は読み取り専用のまま保ち、モデル名の補完や使用量の射影はホストへ渡す境界でのみ行う。
       it('标准终值保持只读，模型回填与用量投影只影响宿主边界', async () => {
         const { manager, config } = setup();
         const source = responseFor(makeTextStreamEvents('标准回答'));
@@ -3388,6 +3590,7 @@ describe('query', () => {
         expect(result.usage).not.toHaveProperty('context_usage_ratio');
       });
 
+      // 【補足】テスト名の訳: 標準の不完全結果では飛び番の index（sparse index）を保持し、フックと履歴は受け取り済み内容だけを読む。
       it('标准残缺结果保留稀疏 index，Hook 与历史只读取已交付内容', async () => {
         const { manager, config } = setup();
         const response = responseFor(
@@ -3452,6 +3655,7 @@ describe('query', () => {
         expect(rawPartial).not.toHaveProperty('content');
       });
 
+      // 【補足】テスト名の訳: 不完全結果では受け取り済みのツールだけを確定（settle）し、閉じていないツールブロックは回復用の事実として残す。
       it('标准残缺结果只结算已交付工具，未闭合工具保留为恢复事实', async () => {
         const { manager, config } = setup();
         const response = responseFor([
@@ -3594,6 +3798,7 @@ describe('query', () => {
         }
       });
 
+      // 【補足】テスト名の訳: 標準の停止理由（tool_use）なのにツールが空の応答に対しては意味的な再試行を行い、旧来の履歴形式を保つ。
       it('标准停止原因触发空工具响应的语义重试，保持旧历史格式', async () => {
         const { manager, config } = setup();
         manager.inference
@@ -3641,6 +3846,7 @@ describe('query', () => {
         const response = createModelStreamResponse(
           (async function* () {
             // Transport 会连续编号；稀疏编号在标准模型事件层注入。
+            // 日本語訳: Transport 層は連番を振るので、飛び番はここ（標準モデルイベント層）で注入している。
             for await (const event of events) {
               yield 'index' in event
                 ? { ...event, index: blockIndices[event.index] ?? event.index }
@@ -3652,6 +3858,7 @@ describe('query', () => {
         return response;
       }
 
+      // 【補足】テスト名の訳: 「ストリーム切断」「終端イベント欠落」のとき、本文は response.partial から直接取り、ループ側で再集計しない。
       it.each(['断流', '缺少终态'] as const)(
         '%s 时正文直接来自 response.partial，不在 loop 重聚合',
         async (failure) => {
@@ -3697,6 +3904,7 @@ describe('query', () => {
         },
       );
 
+      // 【補足】テスト名の訳: ブロックは閉じているが停止理由が無い場合、partial の完全なブロックから受け取り済み内容を保持する。
       it('块已闭合但缺少停止原因时，从 partial 完整块保留已交付内容', async () => {
         const { manager, config } = setup();
         const source = responseFor(
@@ -3735,6 +3943,8 @@ describe('query', () => {
         ]);
       });
 
+      // 【補足】テスト名の訳: 上流は読み終わっているが、N 個目の text_delta / input_json_delta の後でキャンセルされた場合、
+      // 受け取り済み内容だけを残し、先読みされたツールは実行しない。
       it.each(
         (['text_delta', 'input_json_delta'] as const).flatMap((deltaType) =>
           [1, 2].map((deltaCount) => ({ deltaType, deltaCount })),
@@ -3843,6 +4053,7 @@ describe('query', () => {
         },
       );
 
+      // 【補足】テスト名の訳: 完全なツールブロックを受け取った直後にキャンセルしたら、ツール実行を開始しない。
       it('完整工具块交付后立即取消，不启动工具执行', async () => {
         const { manager, config } = setup();
         const response = responseFor(
@@ -3877,6 +4088,8 @@ describe('query', () => {
       });
     });
 
+    // 【補足】プロバイダー側で選モデルした後でも、SDK のモデル / パラメーター上書き（getModelPolicy の戻り値）が保持されることを、
+    // main / task / hook_prompt / utility（side_question）の各用途で確認する。policyPurpose はポリシーフックに渡る用途名。
     it.each([
       {
         isSubagent: false,
@@ -3973,6 +4186,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】テスト名の訳: SDK がディレクトリを補った後に明示モデルを復元し、推論は最終的な上書きと workdirs を再利用し、
+    // メインの基準（主アンカー）には書き戻さない。
     it('SDK 补目录后恢复显式模型，推理复用最终覆盖与 workdirs 且不回写主锚点', async () => {
       setStreamEvents('Recovered');
       let ready = false;
@@ -4026,6 +4241,7 @@ describe('query', () => {
         expect(input.workdirs).toBe(workdirs);
     });
 
+    // 【補足】テスト名の訳: サブエージェントの事前モデルが 404（存在しない）の場合、task 用ポリシーで回復し、推論は最終選モデル結果だけを使う。
     it.each([
       undefined,
       { parameters: { reasoningEffort: 'low' as const } },
@@ -4085,6 +4301,7 @@ describe('query', () => {
       },
     );
 
+    // 【補足】テスト名の訳: SDK が上書きを返すのを待っている間に（セッション等の）識別情報が変わったら、推論も再選モデルも行わない。
     it('SDK 返回覆盖期间身份变化时不发起推理或再次选模', async () => {
       let identity = 'account-1';
       const { manager, config } = setup(async () => {
@@ -4134,6 +4351,7 @@ describe('query', () => {
       }));
     }
 
+    // 【補足】テスト名の訳: Skill がモデルを切り替えた後に次ターンの準備が失敗しても、StopFailure フックはこのターンのリクエストモデルに帰属させる。
     it('Skill 切模后准备下一轮失败，StopFailure 仍归因于本轮请求模型', async () => {
       mockStreamTurns.push([
         ...makeToolUseStreamEvents('activate-skill', 'Skill', {}).slice(0, 4),
@@ -4190,6 +4408,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】親の設定を純粋に継承するエージェントでは、Skill がモデルを切り替えても親の effort（推論の深さ）を保つこと。
     it('pure inherited Agent keeps its parent effort when a Skill changes the model', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('activate-skill', 'Skill', {}),
@@ -4230,6 +4449,7 @@ describe('query', () => {
       expect(lastBaseInput.parentSelection).toBeUndefined();
     });
 
+    // 【補足】テスト名の訳: Skill のパラメーター型 SDK ポリシーは、Skill のモデル・リクエスト設定・workdirs を保持し、メインのアンカーは切り替えない。
     it.each(['key', 'parent'] as const)(
       'Skill 参数型 SDK policy 保留 Skill 模型、请求配置和 workdirs，不切换主锚点 (%s)',
       async (source) => {
@@ -4300,6 +4520,7 @@ describe('query', () => {
       },
     );
 
+    // 【補足】Skill がモデルを変えても、fork の親継承経路 / 新規経路のどちらでも SDK ポリシーがちょうど 1 回だけ適用されること。
     it.each(['parent', 'fresh'] as const)(
       'fork %s path still applies SDK exactly once when a Skill changes the model',
       async (source) => {
@@ -4349,6 +4570,7 @@ describe('query', () => {
       },
     );
 
+    // 【補足】テスト名の訳: Skill 用の SDK 準備が失敗（403 / ホストエラー / キャンセル）したらエラーを保持し、effort を重ねたり次の推論を始めたりしない。
     it.each(['403', 'host-error', 'cancel'] as const)(
       'Skill SDK 准备失败（%s）后保留错误，不叠加 effort 或发起下一次推理',
       async (kind) => {
@@ -4397,10 +4619,12 @@ describe('query', () => {
         expect(host).toHaveBeenCalledTimes(kind === '403' ? 1 : 2);
         expect(manager.inference).toHaveBeenCalledOnce();
         // 一次主选模、一次 Skill 基础选模；失败后不能再进行 effort 选模。
+        // 日本語訳: メイン選モデル 1 回と Skill の基礎選モデル 1 回だけ。失敗後に effort 用の選モデルをしてはいけない。
         expect(manager.select).toHaveBeenCalledTimes(2);
       },
     );
 
+    // 【補足】プロバイダー経路で SDK ポリシーが失敗した場合、推論を送らず、旧ルーター（modelRouter）にもフォールバックしないこと。
     it('does not send inference or fall back to the old router after a provider-path SDK policy failure', async () => {
       const error = new Error('get_model_policy timeout');
       const { modelRouter, config } = setup(async () => {
@@ -4421,7 +4645,14 @@ describe('query', () => {
     });
   });
 
+  // 【補足】動的ターン予算（dynamic turn budget）: 特定モデル（ここでは qmodel_38max）に対し、
+  // 「残りターン数」の目安を段階（stage）ごとにプロンプトへ注入してモデルに作業ペースを意識させる仕組み。
+  // 予算は「ソフト」な目安であり、使い切ってもツールを禁止したりループを強制終了したりはしない（呼び出し側の maxTurns だけが硬い上限）。
+  // 設定は環境変数 QWEN_CONFIG_DYNAMIC_TURN_BUDGET（JSON）から読むので、vi.stubEnv で差し替えて検証する。
   describe('QCS dynamic turn budget', () => {
+    // 【補足】setBudget: 段階ごとの累積ターン上限（既定 [2, 4, 5]）を環境変数に設定する。
+    // budgetToolBridge: どのツール呼び出しにも "File content" を返すモックブリッジ。
+    // toolLoop(n): n ターン分のツール呼び出し応答を積む。requestText(i): i 番目の推論リクエストのメッセージを文字列化する。
     function setBudget(limits = [2, 4, 5]) {
       vi.stubEnv(
         'QWEN_CONFIG_DYNAMIC_TURN_BUDGET',
@@ -4474,6 +4705,8 @@ describe('query', () => {
     beforeEach(() => setBudget());
     afterEach(() => vi.unstubAllEnvs());
 
+    // 【補足】全段階を使い切ってもループは続き、以降の各リクエストで「残り 0 ターン」のリマインダーを繰り返すが、
+    // ツール一覧を削ったり toolChoice を none にしたりはしないことを確認する（ソフト予算であることの検証）。
     it('continues beyond all stages and repeats the exhausted reminder without limiting tools', async () => {
       toolLoop(7);
       mockStreamTurns.push(
@@ -4513,6 +4746,7 @@ describe('query', () => {
       ).toHaveLength(3);
     });
 
+    // 【補足】5 段階・最大 384 ターンの設定でも、384 ターンを超えて処理が続けられる（強制終了しない）ことを確認する。
     it('keeps the five-stage budget soft beyond 384 completed turns', async () => {
       setBudget([24, 48, 96, 192, 384]);
       toolLoop(385);
@@ -4548,6 +4782,7 @@ describe('query', () => {
       ).toHaveLength(2);
     });
 
+    // 【補足】予算を使い切った後でも、直前のツール結果が次のリクエストにきちんと届くことを確認する。
     it('allows tool results to reach the next request after exhaustion', async () => {
       setBudget([1]);
       toolLoop(3);
@@ -4580,6 +4815,7 @@ describe('query', () => {
       ).toHaveLength(3);
     });
 
+    // 【補足】予算切れ後でも、Stop フックが「続行」を指示した場合はその継続が尊重されることを確認する。
     it('preserves Stop hook continuation after the soft budget is exhausted', async () => {
       setBudget([1]);
       mockStreamTurns.push(
@@ -4608,6 +4844,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】段階ごとの付与ターン数は呼び出し側の maxTurns（硬い上限）で切り詰められ、上限到達時に Stop フックが発火することを確認する。
     it('clips stage grants to the caller hard limit and fires the stop hook', async () => {
       toolLoop(4);
       const fireAfter = vi.fn().mockResolvedValue(null);
@@ -4629,6 +4866,7 @@ describe('query', () => {
       expect(fireAfter).toHaveBeenCalledOnce();
     });
 
+    // 【補足】硬い上限に達したとき、キューに入っている入力（後から来たユーザー入力など）は消費せず保留のままにすることを確認する。
     it.each([false, true])(
       'leaves queued input pending at the hard limit with budget=%s',
       async (enabled) => {
@@ -4671,6 +4909,7 @@ describe('query', () => {
       },
     );
 
+    // 【補足】モデルが自分で作業を完了（end_turn）した場合、予算が残っていても継続を強制しないことを確認する。
     it.each([1, 2])(
       'does not force continuation after completion at turn %s',
       async (turns) => {
@@ -4689,6 +4928,7 @@ describe('query', () => {
       },
     );
 
+    // 【補足】対象外のクエリ（別モデル・サブエージェント・task 用途・同名でも source が custom のモデル）には予算を適用しないことを確認する。
     it.each([
       { model: 'other' },
       { isSubagent: true },
@@ -4707,6 +4947,7 @@ describe('query', () => {
       expect(requestText(0)).not.toContain('# Turn budget');
     });
 
+    // 【補足】予算の対象判定は、リクエストで指定された別名（alias）ではなく、実際に選ばれたモデルで行うことを確認する。
     it('matches the selected model instead of the requested alias', async () => {
       mockStreamTurns.push(makeTextStreamEvents('Completed'));
       await drain(
@@ -4720,6 +4961,7 @@ describe('query', () => {
       expect(requestText(0)).toContain('# Turn budget');
     });
 
+    // 【補足】機能が無効化されている場合や、呼び出し側が maxTurns=0 を指定した場合の従来挙動を変えないことを確認する。
     it('preserves disabled rollout and zero-turn caller behavior', async () => {
       vi.stubEnv('QWEN_CONFIG_DYNAMIC_TURN_BUDGET', undefined);
       toolLoop(3);
@@ -4742,6 +4984,7 @@ describe('query', () => {
       ).toBe(false);
     });
 
+    // 【補足】クエリ実行中は予算ポリシーを固定（途中で環境変数が変わっても影響なし）し、次のクエリで更新後のポリシーを読むことを確認する。
     it('freezes policy during a query and reads updated policy on the next query', async () => {
       setBudget([1, 2]);
       toolLoop(3);
@@ -4769,6 +5012,7 @@ describe('query', () => {
       expect(requestText(4)).not.toContain('# Turn budget');
     });
 
+    // 【補足】履歴だけを持つクエリ（history-only）でも、新しいクエリには新鮮なガイダンス文を注入することを確認する。
     it.each([false, true])(
       'injects fresh guidance for a query with history-only=%s',
       async (skipInitialUserMessage) => {
@@ -4793,6 +5037,7 @@ describe('query', () => {
       },
     );
 
+    // 【補足】自動圧縮（compaction）後の再送（replay）であることを印付けしつつ、組み込み済みの履歴自体は書き換えないことを確認する。
     it('marks automatic compaction replay without changing the installed history', async () => {
       setBudget([1]);
       mockStreamTurns.push(makeTextStreamEvents('Completed'));
@@ -4847,6 +5092,8 @@ describe('query', () => {
       }
     });
 
+    // 【補足】現在のリマインダーは圧縮後の履歴（要約）の中に取り込まず、外側に置いたままにすることを確認する。
+    // 取り込まれると古い残りターン数が要約に固定されてしまうため。
     it('keeps the current reminder outside compacted history', async () => {
       setBudget([1]);
       toolLoop(1);
@@ -4872,6 +5119,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】不正な応答からの回復処理が、途中の段階をまたいでも機能することを確認する。
     it('allows malformed-response recovery across an intermediate stage', async () => {
       setBudget([1]);
       mockStreamTurns.push(
@@ -4891,6 +5139,8 @@ describe('query', () => {
       );
     });
 
+    // 【補足】リアクティブ圧縮（reactive compaction: コンテキスト超過エラーを受けてから行う圧縮）の後に、
+    // その時点のガイダンス / 追加ターン / 予算切れリマインダーのいずれかを 1 回だけ復元することを確認する。
     it.each([
       {
         turnsUsed: 0,
@@ -4936,6 +5186,7 @@ describe('query', () => {
           ),
         };
         // Force compaction rather than the earlier history-truncation fallback.
+        // 日本語訳: 以前の「履歴の切り詰め」フォールバックではなく、圧縮を強制的に発生させる。
         const truncation = vi
           .spyOn(ptlRetry, 'truncateHeadForPtlRetry')
           .mockReturnValueOnce(null);
@@ -4973,6 +5224,9 @@ describe('query', () => {
     );
   });
 
+  // 【補足】内部ターンフック（TurnHookModule）: ターン開始（turn.start）・各ステップ（turn.step）・完了（turn.complete）に
+  // 処理を差し込む仕組み。ミドルウェアのように next(e) を呼んで次の処理へ渡す（Java の Servlet Filter の chain.doFilter に近い）。
+  // withHooks() は turnHookFactories に追加モジュールを足して query を呼ぶラッパー、observer() は呼び出しを記録するだけのモジュール。
   describe('internal turn hooks', () => {
     function withHooks(modules: readonly TurnHookModule[]): typeof query {
       return (options) =>
@@ -5009,6 +5263,8 @@ describe('query', () => {
       return { module, starts, steps, completions };
     }
 
+    // 【補足】turn.start の後で利用側が中断した / 選モデルが失敗した場合、QueryTurn の runStart / runEnd
+    // （Cron などのターン単位の準備・後始末）を実行せず、turn.complete だけは 1 回呼ばれることを確認する。
     it.each(['consumer-close', 'routing-error'] as const)(
       'does not prepare or settle Cron when %s occurs after turn.start',
       async (ending) => {
@@ -5047,6 +5303,7 @@ describe('query', () => {
       },
     );
 
+    // 【補足】入力送信時のフック（submission hook）が入力をブロックした場合、ターン自体を開始しないことを確認する。
     it('does not start a turn when the submission hook blocks input', async () => {
       const hook = observer();
       const { terminal } = await drain(
@@ -5071,6 +5328,8 @@ describe('query', () => {
     });
   });
 
+  // 【補足】タスク（fork サブエージェント）起動時のスナップショット: 起動時の生の入力を captureTaskStarted で記録する仕組み。
+  // 最初のリクエスト前に圧縮や入力加工が入っても、元の入力が保存されることを検証する。
   describe('task startup snapshots', () => {
     const snapshotConfig = {
       getSessionId: () => 'task-snapshot-root',
@@ -5178,6 +5437,7 @@ describe('query', () => {
 
   });
 
+  // 【補足】ツールスキーマはモデルキーだけを渡して標準形で作り、リクエスト単位の説明文上書きを使わないことを確認する。
   it('builds canonical tool schemas without a request-scoped description override', async () => {
     setStreamEvents('done');
     mockFetch.mockResolvedValue(mockOkResponse());
@@ -5195,6 +5455,8 @@ describe('query', () => {
     expect(toolBridge.getToolSchema).toHaveBeenCalledWith('test-model');
   });
 
+  // 【補足】system prompt の解決: 固定プロンプトと解決関数（resolveSystemPrompt）を同時に指定するなど不正な組み合わせを、
+  // プロバイダーへリクエストを送る前に拒否することを検証する。
   describe('system prompt resolution', () => {
     it('rejects fixed and resolved prompts before any provider request', async () => {
       const fireQueryEndEvent = vi.fn().mockResolvedValue(undefined);
@@ -5235,6 +5497,9 @@ describe('query', () => {
     });
   });
 
+  // 【補足】ビジネス終了報告（reportBusinessFinish）と QueryEnd フック: ルートクエリの終了時に、
+  // 業務単位（business）の最終状態を 1 回だけ外部へ報告する仕組み。サブエージェントや内部用途のクエリでは報告しない。
+  // runBusinessFinishQuery() は共通の引数でクエリを実行して drain するヘルパー。
   describe('business finish reporting', () => {
     const fireQueryEndEvent = vi.fn().mockResolvedValue(undefined);
     const config = {
@@ -5259,6 +5524,7 @@ describe('query', () => {
       );
     };
 
+    // 【補足】before フックと QueryEnd フック用に表示名を集めても、ビジネスキー（識別子）自体は変えないことを確認する。
     it('collects the display name for before and QueryEnd hooks without changing the business key', async () => {
       setStreamEvents('Hello world');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -5323,6 +5589,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】end_turn で終わったとき、ルートクエリの最終ビジネススナップショットを報告することを確認する。
     it('reports the final root business snapshot after an end turn', async () => {
       setStreamEvents('Hello world');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -5407,7 +5674,9 @@ describe('query', () => {
       );
     });
 
+    // 【補足】バックグラウンドタスクの完了通知（task-notification）で起こされた場合のビジネス ID の帰属を検証する。
     describe('background wake businessId', () => {
+      // 【補足】実行中のビジネス B2 の途中で、別のバックグラウンド B1 の完了通知を取り込んでも、帰属は B2 のまま保たれることを確認する。
       it('keeps active B2 attribution when absorbing a B1 notification', async () => {
         mockStreamTurns.push(
           makeToolUseStreamEvents('tool-wake', READ_FILE_TOOL_NAME, {
@@ -5469,6 +5738,7 @@ describe('query', () => {
       });
     });
 
+    // 【補足】複数ターンのツールループでも、報告は最後に 1 回だけ行われることを確認する。
     it('reports once after a multi-turn tool loop completes', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tool-business-finish', READ_FILE_TOOL_NAME, {
@@ -5497,6 +5767,7 @@ describe('query', () => {
       expect(mockReportBusinessFinish).toHaveBeenCalledOnce();
     });
 
+    // 【補足】ルートクエリ開始前にキャンセルされた場合、キャンセルによる reject を保持しつつ QueryEnd を通知することを確認する。
     it('preserves cancellation rejection and notifies QueryEnd before the root query starts', async () => {
       const controller = new AbortController();
       controller.abort();
@@ -5526,6 +5797,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】max_turns で終了したら、エラー段階として報告することを確認する。
     it('reports an error stage when the root query reaches max turns', async () => {
       const { terminal } = await runBusinessFinishQuery({
         promptId: 'prompt-business-finish-max-turns',
@@ -5552,6 +5824,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】モデルリクエストが失敗した場合もエラー段階として報告することを確認する。
     it('reports an error stage when the model request fails', async () => {
       mockFetch.mockRejectedValue(new Error('model unavailable'));
 
@@ -5579,6 +5852,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】サブエージェントのクエリからは報告しない（親で 1 回だけ報告するため）ことを確認する。
     it('does not report from subagent queries', async () => {
       setStreamEvents('Subagent done');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -5603,6 +5877,7 @@ describe('query', () => {
       expect(fireQueryEndEvent).not.toHaveBeenCalled();
     });
 
+    // 【補足】内部用途（フック用プロンプト・サイドクエスチョン）のクエリでは通知しないことを確認する。
     it.each(['hook_prompt', 'side_question'] as const)(
       'does not notify for internal %s queries',
       async (modelPurpose) => {
@@ -5619,6 +5894,7 @@ describe('query', () => {
       },
     );
 
+    // 【補足】明示的にビジネス用途（main / fork / compact）が指定されたクエリでは QueryEnd を維持することを確認する。
     it.each(['main', 'fork', 'compact'] as const)(
       'keeps QueryEnd for explicit %s business purpose',
       async (modelPurpose) => {
@@ -5636,6 +5912,7 @@ describe('query', () => {
       },
     );
 
+    // 【補足】同じセッションで続けてリクエストした場合、それぞれ 1 回ずつ通知されることを確認する。
     it('notifies once for each consecutive request in the same session', async () => {
       setStreamEvents('First answer');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -5679,6 +5956,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】ジェネレーターが途中で閉じられた場合でも、QueryEnd より前に後始末（cleanup）が実行されることを確認する。
     it('cleans up before QueryEnd on early generator closure', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu-cleanup', READ_FILE_TOOL_NAME, {
@@ -5694,6 +5972,10 @@ describe('query', () => {
       let cleanupRegistered = false;
       // Query cleanups are registered through the tool context now; the fake
       // bridge stands in for a CodeMode cell that outlives its tool response.
+      //
+      // 日本語
+      // クエリの後始末処理は現在ツールコンテキスト経由で登録される。偽ブリッジは、ツール応答を返した後も
+      // 生き続ける CodeMode セル（コード実行の単位）の代わりをしている。
       const toolBridge = createMockToolBridge(
         async (blocks, _signal, toolUseContext) => {
           toolUseContext?.queryLifecycle?.cleanups.add(async () => {
@@ -5743,6 +6025,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】非対話モード（CLI の -p 実行など）では報告の完了を待ち、報告の失敗はクエリの結果に影響させないことを確認する。
     it('waits for and suppresses non-interactive reporting failures', async () => {
       setStreamEvents('Answer still succeeds');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -5774,6 +6057,7 @@ describe('query', () => {
       expect(terminal.reason).toBe('end_turn');
     });
 
+    // 【補足】対話モードでは報告を待たずにクエリを終える（UI の応答を遅らせない）ことを確認する。
     it('does not wait for reporting in interactive mode', async () => {
       setStreamEvents('Interactive answer');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -5807,6 +6091,7 @@ describe('query', () => {
       expect(terminal.reason).toBe('end_turn');
     });
 
+    // 【補足】ライフサイクル生成後に想定外のエラーが起きたら、報告した上でエラーを再送出することを確認する。
     it('reports and rethrows unexpected errors after lifecycle creation', async () => {
       const compressionError = new Error('compression exploded');
       const compressionPipeline = {
@@ -5831,8 +6116,16 @@ describe('query', () => {
   // ========================================================================
   // Single turn (no tools)
   // ========================================================================
+  //
+  // 日本語
+  // 単一ターン（ツールなし）
+  // 【補足】【注意: 実装との差異】この見出しの直後は 'session event bus' の describe で、'single turn (no tools)' はその後ろにある。
 
+  // 【補足】セッションイベントバス: query() 内部で Conversation / Llm / Tool ハンドラー間のイベントを中継する仕組み（../event-bus/）。
+  // キャンセル・遅延開始・並列クエリの分離・途中終了時の後始末を検証する。
   describe('session event bus', () => {
+    // 【補足】1 万件のテキスト差分がすでに届いている（バックログ）状態でも、処理中にキャンセルが割り込めることを確認する。
+    // setImmediate で次のイベントループ周回に中断を予約し、全件を処理し終える前に reason: 'abort' で終わることを見る。
     it('honors event-loop cancellation while draining a ready stream backlog', async () => {
       setStreamEvents('x');
       mockStreamEvents.splice(
@@ -5889,6 +6182,7 @@ describe('query', () => {
       return { runtime, queryIds };
     }
 
+    // 【補足】ジェネレーターは遅延評価（lazy）なので、最初の next() が呼ばれるまで何も送信しないことを確認する。
     it('submits nothing before the first next()', async () => {
       setStreamEvents('unused');
       const { runtime, queryIds } = sharedRuntime();
@@ -5905,6 +6199,7 @@ describe('query', () => {
       expect(queryIds).toEqual([]);
     });
 
+    // 【補足】1 つのバス上で並列に走る複数クエリのイベントが混ざらず、終了後にそれぞれの状態が削除されることを確認する。
     it('keeps parallel queries on one bus apart and removes their state', async () => {
       setStreamEvents('Shared answer');
       const { runtime, queryIds } = sharedRuntime();
@@ -5937,6 +6232,7 @@ describe('query', () => {
       }
     });
 
+    // 【補足】利用側がストリーム途中で return した場合でも、クエリを確定させてバスから削除する（リークしない）ことを確認する。
     it('settles and removes the query when the consumer returns mid-stream', async () => {
       setStreamEvents('partial answer');
       const { runtime, queryIds } = sharedRuntime();
@@ -5959,7 +6255,10 @@ describe('query', () => {
     });
   });
 
+  // 【補足】ツールを使わない 1 往復（ユーザー入力 → テキスト応答 → end_turn）の基本挙動を検証するグループ。
+  // 出力されるイベントの種類・順序、before フックによるブロック、usage の集計などを確認する。
   describe('single turn (no tools)', () => {
+    // 【補足】プロンプト候補（prompt suggestion）機能が無効でも、後続の fork が使えるよう、完了した親会話のスナップショットを記録することを確認する。
     it('captures a completed parent for forks with prompt suggestions disabled', async ({
       onTestFinished,
     }) => {
@@ -6006,6 +6305,7 @@ describe('query', () => {
       });
       expect(last.forkContextMessages.at(-1).role).toBe('assistant');
     });
+    // 【補足】UI 向け統計のリスナーが例外を投げても、モデルリクエスト自体は成功扱いのままであること（副次的な失敗で本処理を壊さない）。
     it('keeps a successful model request successful when the UI stats listener throws', async () => {
       setStreamEvents('Hello world');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -6033,6 +6333,7 @@ describe('query', () => {
       }
     });
 
+    // 【補足】統計の記録処理そのものが失敗しても、成功したリクエストは成功のままであることを確認する。
     it('keeps a successful model request successful when the UI stats recording fails', async () => {
       setStreamEvents('Hello world');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -6061,6 +6362,7 @@ describe('query', () => {
       }
     });
 
+    // 【補足】永続化対象（durable）のメッセージ（user / assistant）を yield し、呼び出し側から渡された共有履歴配列は変更しないことを確認する。
     it('should yield durable messages and leave shared history untouched', async () => {
       setStreamEvents('Hello world');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -6085,10 +6387,16 @@ describe('query', () => {
     });
 
     // TODO(legacy-transport-removal): 压缩拒绝与重新签名的端到端覆盖迁入 Client 后补回。
+    // 日本語訳: TODO(旧 transport 削除): 圧縮の拒否と再署名についてのエンドツーエンドのカバレッジは、Client 側へ移した後で戻す。
 
     // 'replay' re-runs the request; 'continue' keeps the committed output and
     // issues a continuation request; 'stop' ends the turn.
+    //
+    // 日本語
+    // 'replay' はリクエストを再実行する。'continue' は確定済みの出力を残したまま続きを要求するリクエストを送る。'stop' はターンを終了する。
+    // 【補足】ストリーム途中で失敗したときの 3 つの回復方針の説明。ここに対応するテストは上記 TODO のとおり移設中のため、コメントだけが残っている【推測】。
 
+    // 【補足】旧来のランナーがキューに積まなかった場合でも、プロバイダーのリクエストスコープ（観測用の購読など）を必ず終了させることを確認する。
     it('ends provider request scope even when the legacy runner did not queue', async () => {
       const { onModelRequestScopeEnd } = await import(
         '../model-request/request-scope.js'
@@ -6117,6 +6425,7 @@ describe('query', () => {
       }
     });
 
+    // 【補足】呼び出し側が指定したユーザーメッセージのメタデータ（uuid 等）が記録時に保持されることを確認する。
     it('preserves caller-provided user message metadata', async () => {
       setStreamEvents('Hello world');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -6150,6 +6459,7 @@ describe('query', () => {
       expect(user).not.toHaveProperty('isDelegatedTask');
     });
 
+    // 【補足】委譲された最初のプロンプト（seed prompt: 親エージェントから渡された指示）であることを、記録されたユーザーメッセージに印付けすることを確認する。
     it('marks a delegated seed prompt on the recorded user message', async () => {
       setStreamEvents('Hello world');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -6170,6 +6480,7 @@ describe('query', () => {
       });
     });
 
+    // 【補足】before フック（UserPromptSubmit 等）が実行をブロックした場合、ユーザーメッセージを yield せず推論も行わないことを確認する。
     it('should not yield the user message when before-hook blocks execution', async () => {
       const mutableMessages: Message[] = [];
       const fireQueryEndEvent = vi.fn();
@@ -6212,6 +6523,7 @@ describe('query', () => {
       expect(fireQueryEndEvent).not.toHaveBeenCalled();
     });
 
+    // 【補足】before フックが停止を指示した場合、Terminal に hook_stopped を付け、フックが返した stopReason を保持することを確認する。
     it('should mark a before-hook stop with hook_stopped and keep its stopReason', async () => {
       const hookCoordinator = {
         fireBefore: vi
@@ -6236,6 +6548,7 @@ describe('query', () => {
       expect(terminal.numTurns).toBe(0);
     });
 
+    // 【補足】ストリームの差分（text_delta）を組み立てた全文が assistant メッセージに入ることを確認する。
     it('should include assembled text in the assistant message', async () => {
       setStreamEvents('The answer is 42');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -6261,6 +6574,7 @@ describe('query', () => {
       }
     });
 
+    // 【補足】content_block_stop の時点で、そのブロック 1 つだけを持つ assistant_block イベントが出ることを確認する（UI の逐次表示用）。
     it('should yield assistant_block with single block at content_block_stop', async () => {
       setStreamEvents('Hello');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -6278,11 +6592,13 @@ describe('query', () => {
       if (blockEvents[0].type === 'assistant_block') {
         expect(blockEvents[0].index).toBe(0);
         // The block message should contain exactly one content block
+        // 日本語訳: ブロックメッセージにはちょうど 1 つのコンテンツブロックが含まれるはず
         expect(blockEvents[0].message.blocks.length).toBe(1);
         expect(blockEvents[0].message.blocks[0].type).toBe('text');
       }
     });
 
+    // 【補足】トークン使用量（usage）が Terminal に含まれることを確認する。
     it('should include usage in terminal', async () => {
       setStreamEvents('Hi');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -6299,6 +6615,8 @@ describe('query', () => {
       expect(terminal.usage.output_tokens).toBeGreaterThanOrEqual(0);
     });
 
+    // 【補足】リクエストのプレフィックスがすでに射影済み（preProjectedMessages）の場合、起動時メモリ（CLAUDE.md 相当の内容）を
+    // トークン数に二重計上しないことを確認する。二重計上すると不要な圧縮が走る恐れがある。
     it('does not count startup memory twice when the request prefix is already projected', async () => {
       setStreamEvents('Hello world');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -6347,7 +6665,11 @@ describe('query', () => {
     });
   });
 
+  // 【補足】ループ内の状態遷移による「継続」を検証するグループ。PTL（Prompt Too Long: プロンプト長超過）時の再試行予算、
+  // Stop フックによる再実行、max_tokens（出力上限）で途切れた応答の回復（続きを書かせる）などを扱う。
   describe('state-machine continuations', () => {
+    // 【補足】PTL の再試行予算（最大 3 回）を検証する。連続失敗は上限で打ち切り、成功応答を挟むと予算が戻り、
+    // 途中で中断された応答では予算を戻さない、といった規則を requests（推論回数）と afterCalls（after フック呼び出し回数）で確認する。
     it.each([
       {
         name: 'caps consecutive failures',
@@ -6443,6 +6765,7 @@ describe('query', () => {
           fireStopFailure: vi.fn().mockResolvedValue(undefined),
         };
         // Keep enough API rounds to allow truncation after all retry attempts.
+        // 日本語訳: すべての再試行の後でも切り詰め（truncation）が起きるよう、API の応答回数を十分に用意しておく。
         const messages = Array.from({ length: 30 }, (_, index) => [
           createUserMessage(`Earlier prompt ${index}`),
           createAssistantMessage({
@@ -6485,6 +6808,8 @@ describe('query', () => {
       },
     );
 
+    // 【補足】Stop フック（after フック）がブロックした場合はもう一度推論し、2 回目の after フック呼び出しには
+    // 「Stop フックによる継続中」であることを示すフラグが立つことを確認する（無限ループ防止に使われる）。
     it('retries after a blocking stop hook and marks the second after-hook call as active', async () => {
       mockStreamTurns.push(
         makeTextStreamEvents('First response'),
@@ -6570,6 +6895,7 @@ describe('query', () => {
       );
     });
 
+    // 【補足】max_tokens で途切れた時点で閉じていない（引数が不完全な）ツールブロックは捨て、テキスト部分を残して回復を続けることを確認する。
     it('discards an open tool block on max_tokens and continues recovery', async () => {
       mockStreamTurns.push(
         [
@@ -6686,6 +7012,7 @@ Reissue them in smaller pieces if still needed.`,
       });
     });
 
+    // 【補足】前置きテキストが無くツール呼び出しだけの応答が max_tokens で切れた場合でも回復できることを確認する。
     it('recovers when max_tokens cuts off a tool-only response with no preceding text', async () => {
       mockStreamTurns.push(
         [
@@ -6767,6 +7094,7 @@ Reissue them in smaller pieces if still needed.`,
       });
     });
 
+    // 【補足】出力上限からの回復が必要なとき、「続きを書いて」という継続用ユーザーメッセージを追加して再リクエストすることを確認する。
     it('appends a continuation user message when output token recovery is needed', async () => {
       mockStreamTurns.push(
         makeMaxTokensStreamEvents('Partial response'),
@@ -6821,6 +7149,7 @@ Break the remaining work into smaller pieces.`,
       });
     });
 
+    // 【補足】回復の試行回数を使い切ったら失敗として終え、それまでのテキスト / 思考（thinking）出力は保持することを確認する。
     it.each(['text', 'thinking'] as const)(
       'max output tokens recovery exhaustion fails and preserves %s output',
       async (contentType) => {
@@ -6905,6 +7234,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】許可された最後の継続で成功した場合は正常終了することを確認する（境界値の検証）。
     it('max output tokens recovery succeeds on the last allowed continuation', async () => {
       mockStreamTurns.push(
         makeMaxTokensStreamEvents('Partial response 1'),
@@ -6934,6 +7264,7 @@ Break the remaining work into smaller pieces.`,
       ).toMatchObject({ type: 'text', text: 'Completed response' });
     });
 
+    // 【補足】回復回数の枯渇によるエラーが、ユーザーのキャンセル（abort）より優先されないことを確認する。
     it('max output tokens exhaustion cannot override user cancellation', async () => {
       const controller = new AbortController();
       let snapshots = 0;
@@ -6970,8 +7301,14 @@ Break the remaining work into smaller pieces.`,
   // ========================================================================
   // Error handling
   // ========================================================================
+  //
+  // 日本語
+  // エラー処理
 
+  // 【補足】エラー処理のグループ。空応答、プロバイダー失敗、ソケット切断、拒否（refusal）などのとき、
+  // ホスト（CLI / SDK）が表示に使う情報を失わずに Terminal / イベントに残すことを検証する。
   describe('error handling', () => {
+    // 【補足】空の応答（何も出力しない完了）を受け入れた場合、そのメタデータをホスト向けに保持することを確認する。
     it('preserves accepted empty completion metadata for hosts', async () => {
       mockStreamTurns.push([
         {
@@ -7005,6 +7342,7 @@ Break the remaining work into smaller pieces.`,
       expect(terminal.reason).toBe('end_turn');
     });
 
+    // 【補足】空応答の生の事実を transcript に保存し、セッション再開（resume）後もホストが表示できることを確認する。
     it('persists raw empty-completion facts for host rendering after resume', async () => {
       const empty = new EmptyAssistantCompletionError({
         reason: 'reasoning_only',
@@ -7042,6 +7380,7 @@ Break the remaining work into smaller pieces.`,
       );
     });
 
+    // 【補足】部分出力の後にプロバイダーが失敗した場合、元の失敗と受け取り済みテキストの両方を保持することを確認する。
     it('preserves the Provider failure and delivered text after partial output', async () => {
       const failure = new ModelInferenceError('Provider diagnostic', {
         code: '140',
@@ -7074,6 +7413,7 @@ Break the remaining work into smaller pieces.`,
       expect(JSON.stringify(events)).toContain('Partial response');
     });
 
+    // 【補足】プロバイダーのエラーコード（112 / 140 / レート制限など）を、表示用に包み直さずそのまま Terminal に通すことを確認する。
     it.each(['112', '140', 'EXTERNAL_TOKEN_RATE_LIMITED', undefined])(
       'passes Provider failure %s through the terminal without display wrapping',
       async (code) => {
@@ -7106,6 +7446,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】StopFailure フック自体が失敗しても、元のプロバイダー失敗が Terminal に残ることを確認する。
     it('preserves the Provider failure after a failing StopFailure hook', async () => {
       const failure = new ModelInferenceError('Provider diagnostic', {
         code: '140',
@@ -7132,9 +7473,14 @@ Break the remaining work into smaller pieces.`,
       expect(terminal.error).toBe(failure);
     });
 
+    // 【補足】ソケット切断（UND_ERR_SOCKET）の生のエラーと回復の事実を、ホストが表示できるよう保持することを確認する。
     it('preserves a raw socket failure and recovery facts for host rendering', async () => {
       // Retrying fetch-level failures is opted out, so the close is terminal
       // and Core must retain its diagnostics for the host to render.
+      //
+      // 日本語
+      // fetch レベルの失敗の再試行は無効化されているので、この切断はそのまま終端扱いになり、
+      // Core はホストが表示できるよう診断情報を保持しなければならない。
       testRuntimeConfig = createRequestConfig({
         getRetryFetchErrors: () => false,
       });
@@ -7189,6 +7535,7 @@ Break the remaining work into smaller pieces.`,
       });
     });
 
+    // 【補足】ストリーム上の拒否（refusal）が確定する前にツール結果が確定していた場合、その結果を捨てずに保持することを確認する。
     it('keeps a confirmed tool result when it settles before streamed refusal finalization', async () => {
       mockStreamTurns.push([
         DRAIN_RESPONSE_BODY,
@@ -7237,6 +7584,7 @@ Break the remaining work into smaller pieces.`,
       expect(toolResult?.toolUseResult).toBeUndefined();
     });
 
+    // 【補足】内容が空の拒否応答は「空応答」ではなく「拒否」として扱うことを確認する（エラー表示を正しく分けるため）。
     it('treats an empty streamed refusal as refusal instead of empty response', async () => {
       mockStreamTurns.push(
         makeRefusalStreamEvents('', { includeContent: false }),
@@ -7282,6 +7630,7 @@ Break the remaining work into smaller pieces.`,
       });
     });
 
+    // 【補足】ツール実行器が無いのにモデルが tool_use を返した場合、エラーの Terminal で終わることを確認する。
     it('should return error terminal when tool_use without toolBridge', async () => {
       mockStreamEvents.length = 0;
       mockStreamEvents.push(
@@ -7293,7 +7642,7 @@ Break the remaining work into smaller pieces.`,
         prompt: 'Read a file',
         model: 'test-model',
         promptId: 'pid-no-bridge',
-        // No toolBridge
+        // No toolBridge （ツールブリッジなし）
       });
 
       const { terminal } = await drain(gen);
@@ -7305,8 +7654,16 @@ Break the remaining work into smaller pieces.`,
   // ========================================================================
   // Multi-turn tool loop
   // ========================================================================
+  //
+  // 日本語
+  // 複数ターンのツールループ
 
+  // 【補足】ツールループの中核: モデルが tool_use を返す → ツール実行器で実行 → tool_result を履歴に足して再度推論、
+  // を end_turn になるか上限に達するまで繰り返す。イベント順序、中断時の結果、doom-loop（同一呼び出しの繰り返し）防止、
+  // サブエージェントのイベント中継などを検証する。
   describe('tool loop (with ToolBridge)', () => {
+    // 【補足】ストリーミング中に得たツール結果が、永続化された assistant ノード（メッセージ uuid）に正しく紐付くことを、
+    // 中断の有無・呼び出し数の組み合わせで確認する。紐付けが崩れるとセッション再開時に履歴の対応が壊れる。
     it.each([
       { abort: false, calls: 1 },
       { abort: false, calls: 2 },
@@ -7406,6 +7763,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】クエリ終了時（正常終了・中断の両方）に、CodeMode のセル（ツールの応答後も生き続けるコード実行単位）を退役（retire）させることを確認する。
     it.each([false, true])(
       'retires CodeMode cells when the query ends (abort=%s)',
       async (abort) => {
@@ -7451,6 +7809,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】テスト名の訳: SDK のツール往復（ツール実行 → 再推論）は同じターン内で選モデル結果を 1 回分だけ再利用する。
     it('SDK 工具往返在同一 Turn 复用一次选模结果', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('policy-tool', READ_FILE_TOOL_NAME, {
@@ -7509,6 +7868,7 @@ Break the remaining work into smaller pieces.`,
       expect(getModelPolicy.mock.calls[0][2]).toBe(0);
     });
 
+    // 【補足】実行時に生成されるユーザーメッセージ（tool_result など）に、その時点の権限モード（permissionMode）を記録することを確認する。
     it('stamps permissionMode onto runtime user messages', async () => {
       mockStreamTurns.push(makeTextStreamEvents('done'));
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -7527,6 +7887,7 @@ Break the remaining work into smaller pieces.`,
       expect(mutableMessages).toHaveLength(0);
     });
 
+    // 【補足】ツールが「ターン終了」を要求した場合、そのツール結果を記録してから（次の推論をせずに）終了することを確認する。
     it('ends after recording tool results when a tool requests end of turn', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tool-terminal', 'terminal_tool', {}),
@@ -7575,6 +7936,7 @@ Break the remaining work into smaller pieces.`,
       expect(events.find(isRuntimeToolResultEvent)).toBeDefined();
     });
 
+    // 【補足】user / assistant / tool_result の各メッセージがそのままイベントとして出力されることを確認する。
     it('should emit user, assistant, and tool_result messages directly', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tool-1', 'bash', { cmd: 'ls' }),
@@ -7616,6 +7978,7 @@ Break the remaining work into smaller pieces.`,
       });
     });
 
+    // 【補足】最も基本的な 2 ターンのループ（ツール呼び出し → ツール結果 → テキスト回答）が正しく完了することを確認する。
     it('should complete a two-turn tool loop: tool_use → tool_result → text', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_1', READ_FILE_TOOL_NAME, {
@@ -7648,11 +8011,15 @@ Break the remaining work into smaller pieces.`,
 
       // Turn 1: request_start → stream_events → assistant_block → assistant → tool_result
       // Turn 2: request_start → stream_events → assistant_block → assistant
+      // 日本語訳:
+      // 1 ターン目: request_start → stream_event 群 → assistant_block → assistant → tool_result
+      // 2 ターン目: request_start → stream_event 群 → assistant_block → assistant
       expect(types.filter((t) => t === 'request_start').length).toBe(2);
       expect(events.filter(isRuntimeAssistantEvent).length).toBe(2);
       expect(events.filter(isRuntimeToolResultEvent).length).toBe(1);
 
       // Verify tool_result content
+      // 日本語訳: tool_result の内容を検証する
       const toolResult = events.find(isRuntimeToolResultEvent);
       if (toolResult) {
         const resultBlocks = getToolResultBlocks(toolResult);
@@ -7664,10 +8031,13 @@ Break the remaining work into smaller pieces.`,
       }
 
       // Terminal
+      // 日本語訳: 終了状態（Terminal）を検証する
       expect(terminal.reason).toBe('end_turn');
       expect(terminal.numTurns).toBe(2);
     });
 
+    // 【補足】サブエージェント（子スコープ）のイベントが、親の tool_result より前に yield されることを確認する
+    // （UI が子の進捗を先に表示し、最後に親の結果を表示できるようにするため）。
     it('yields child-scope subagent events before the parent tool_result', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_agent', 'Agent', {
@@ -7721,6 +8091,7 @@ Break the remaining work into smaller pieces.`,
       expect(toolResultIndex).toBeGreaterThan(childUserIndex);
     });
 
+    // 【補足】バックグラウンド起動の結果がすでに用意済みでも、task_started イベントを取りこぼさないことを確認する（待機前に完了していた場合の競合対策）。
     it('does not lose task_started when the background launch result is already ready', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_agent_ready', 'Agent', {
@@ -7777,6 +8148,8 @@ Break the remaining work into smaller pieces.`,
       expect(toolResultIndex).toBeGreaterThan(taskStartedIndex);
     });
 
+    // 【補足】セッション全体のバックグラウンドタスクのスナップショット順序が、サブエージェントか否か・ストリーミングか否か・
+    // 実行状態の組み合わせのどれでも保たれることを確認する。
     it.each(
       [false, true].flatMap((isSubagent) =>
         [false, true].flatMap((streaming) =>
@@ -7898,6 +8271,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】ツール実行が先に終わった場合、サブエージェントのイベントを待つ補助の待機処理（side-event waiter）をキャンセルすることを確認する（待ちっぱなし防止）。
     it('cancels the side-event waiter when tool execution finishes first', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_agent_done', 'Agent', {
@@ -7939,6 +8313,8 @@ Break the remaining work into smaller pieces.`,
       ).toEqual([lateChildUser]);
     });
 
+    // 【補足】サブエージェントの実行待ち中に中断された場合、キャンセル済みの tool_result を取り出して（drain）出力することを確認する。
+    // tool_use に対応する tool_result が欠けると、次回の API リクエストが不正になるため。
     it('drains cancelled tool_result when aborted while waiting for subagent execution', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_agent_abort', 'Agent', {
@@ -7987,6 +8363,10 @@ Break the remaining work into smaller pieces.`,
       await executeStarted;
       // Per-block dispatch starts the tool while the model stream is still
       // delivering; let the stream settle so the abort lands on the tool wait.
+      //
+      // 日本語
+      // ブロック単位の実行開始（per-block dispatch）により、モデルのストリームがまだ届いている途中でツールが開始される。
+      // ストリームが落ち着くのを待ってから中断し、中断がツールの待機中に当たるようにする。
       await new Promise((resolve) => setTimeout(resolve, 10));
       controller.abort();
 
@@ -8024,6 +8404,7 @@ Break the remaining work into smaller pieces.`,
       expect(interruptionEvents).toHaveLength(1);
     });
 
+    // 【補足】中断後、完了済みの Agent ツール結果は保持し、未完了のものだけをキャンセル扱いにすることを確認する。
     it('preserves completed Agent tool_result and cancels unfinished Agent tool_results after abort', async () => {
       mockStreamTurns.push(
         makeParallelToolUseStreamEvents([
@@ -8095,6 +8476,10 @@ Break the remaining work into smaller pieces.`,
       await executeStarted;
       // Per-block dispatch starts the tools while the model stream is still
       // delivering; let the stream settle so the abort lands on the tool wait.
+      //
+      // 日本語
+      // ブロック単位の実行開始により、モデルのストリームがまだ届いている途中でツールが開始される。
+      // ストリームが落ち着くのを待ってから中断し、中断がツールの待機中に当たるようにする。
       await new Promise((resolve) => setTimeout(resolve, 10));
       controller.abort();
 
@@ -8145,6 +8530,7 @@ Break the remaining work into smaller pieces.`,
       expect(streamCallIndex).toBe(1);
     });
 
+    // 【補足】ツールループの 1 ターン内でのイベント出力順序が正しいことを確認する。
     it('should yield correct event order in a tool loop turn', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_order', 'grep', { pattern: 'foo' }),
@@ -8174,6 +8560,7 @@ Break the remaining work into smaller pieces.`,
       const types = events.map((e) => e.type);
 
       // Verify turn 1 ordering
+      // 日本語訳: 1 ターン目の順序を検証する
       const reqStartIdx1 = types.indexOf('request_start');
       const assistantIdx1 = events.findIndex(isRuntimeAssistantEvent);
       const toolResultIdx = events.findIndex(isRuntimeToolResultEvent);
@@ -8189,6 +8576,7 @@ Break the remaining work into smaller pieces.`,
       expect(reqStartIdx2).toBeLessThan(assistantIdx2);
     });
 
+    // 【補足】ツール実行が例外を投げた場合、ループを落とさずに is_error の tool_result として返すことを確認する。
     it('should yield error tool_result when toolBridge.execute() throws', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_err', 'bash', { command: 'bad' }),
@@ -8221,6 +8609,7 @@ Break the remaining work into smaller pieces.`,
       }
     });
 
+    // 【補足】権限拒否の種類（denial kind）を permission_denied の system イベントへ転送することを確認する。
     it('forwards the denial kind to permission_denied system events', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_rejected', 'bash', { command: 'bad' }),
@@ -8272,6 +8661,7 @@ Break the remaining work into smaller pieces.`,
       });
     });
 
+    // 【補足】並列ツール呼び出しの実行が中断された場合、各 tool_use に 1 つずつ interrupted の tool_result を出すことを確認する。
     it('yields one interrupted tool_result for each parallel tool_use when bridge execution is aborted', async () => {
       mockStreamTurns.push(
         makeParallelToolUseStreamEvents([
@@ -8326,6 +8716,7 @@ Break the remaining work into smaller pieces.`,
       expect(terminal.reason).toBe('end_turn');
     });
 
+    // 【補足】maxTurns を超えたら reason: 'max_turns' で終了することを確認する。
     it('should return max_turns terminal when turns exceeded', async () => {
       const toolUseEvents = makeToolUseStreamEvents(
         'tu_loop',
@@ -8358,6 +8749,7 @@ Break the remaining work into smaller pieces.`,
       expect(terminal.numTurns).toBe(2);
     });
 
+    // 【補足】max_turns で終わった場合でも Stop フックを発火する（TurnComplete を駆動する）ことを確認する。
     it('fires the stop hook on max_turns termination (TurnComplete driver)', async () => {
       const toolUseEvents = makeToolUseStreamEvents(
         'tu_loop',
@@ -8397,12 +8789,16 @@ Break the remaining work into smaller pieces.`,
       expect(terminal.reason).toBe('max_turns');
       // turn 边界复核（memory / skill evolution 门禁）靠 Stop hook 发射的 TurnComplete
       // 驱动；max_turns 收尾此前不发，这一轮内容永远不会被复核。
+      // 日本語訳: ターン境界での再確認（memory / skill evolution の関門）は、Stop フックが発火させる TurnComplete で駆動される。
+      // 以前は max_turns での終了時にそれを発火しておらず、このターンの内容が永遠に再確認されなかった。
       expect(fireAfter).toHaveBeenCalledTimes(1);
       expect(fireAfter.mock.calls[0][3]).toMatchObject({
         customContext: { tenant: 'max-turns' },
       });
     });
 
+    // 【補足】非同期の問い合わせ（async ask）の E2E: 本物の SleepTool を使い、タイムアウト / 既にキュー済み / 待機中に到着、の
+    // 3 ケースで、後から届いた返信が「次のリクエストの境界」を越えて混ざらないことを確認する。
     it.each(['timeout', 'queued', 'arriving'] as const)(
       'async ask E2E: real Sleep %s preserves the request boundary',
       async (mode) => {
@@ -8459,6 +8855,8 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】結果待ちのポーリング（CodeModeWait）が成功した場合は doom-loop の連続カウントを中立化（リセット）するが、
+    // 古い（進展のない）ポーリングの繰り返しは引き続き検出することを、バッチ / ストリーミング両方の経路で確認する。
     it.each(['batch', 'streaming'] as const)(
       'neutralizes successful polls but still guards stale polls in the %s path',
       async (mode) => {
@@ -8508,6 +8906,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】同じバッチ内で先に中立なポーリングがあっても、後の失敗のカウントを消してしまわないことを確認する。
     it.each(['batch', 'streaming'] as const)(
       'does not let an earlier neutral poll erase later failures in the %s path',
       async (mode) => {
@@ -8561,11 +8960,17 @@ Break the remaining work into smaller pieces.`,
         // failure and buys exactly one extra repeat: the pair runs once each,
         // then three follow-up polls, before the fifth identical call is
         // refused.
+        //
+        // 日本語
+        // ブロック単位の実行開始では、同じバッチの失敗ポーリングを確認する前に中立ポーリングを中立化する。
+        // そのため連続カウントは失敗の時点から再スタートし、繰り返しを 1 回分だけ余計に許す:
+        // ペアがそれぞれ 1 回実行され、続いて 3 回のポーリングが行われ、5 回目の同一呼び出しで拒否される。
         expect(execute).toHaveBeenCalledTimes(5);
         expect(terminal.reason).toBe('repeated_tool_call_denied');
       },
     );
 
+    // 【補足】確認なしで同じツール呼び出し（同名・同一入力）が 5 回繰り返されたら終了することを確認する（doom-loop 防止）。
     it('terminates when the same tool call repeats five times without confirmation', async () => {
       for (let i = 1; i <= 5; i++) {
         mockStreamTurns.push(
@@ -8645,6 +9050,7 @@ Break the remaining work into smaller pieces.`,
       expect(streamCallIndex).toBe(5);
     });
 
+    // 【補足】複数ターンのトークン使用量が合算されて Terminal に入ることを確認する。
     it('should accumulate usage across multiple turns', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_usage', READ_FILE_TOOL_NAME, {}),
@@ -8675,6 +9081,7 @@ Break the remaining work into smaller pieces.`,
       expect(terminal.usage.output_tokens).toBeGreaterThanOrEqual(0);
     });
 
+    // 【補足】ストリームで分割されて届いた JSON（input_json_delta）を組み立てた正しい引数でツール実行が呼ばれることを確認する。
     it('should pass tool_use blocks with correct args to toolBridge.execute()', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_args', READ_FILE_TOOL_NAME, {
@@ -8720,8 +9127,14 @@ Break the remaining work into smaller pieces.`,
   // ========================================================================
   // Per-block yield (assistant_block events)
   // ========================================================================
+  //
+  // 日本語
+  // ブロック単位の yield（assistant_block イベント）
 
+  // 【補足】assistant_block イベント: 応答全体の完了を待たず、コンテンツブロック（thinking / text / tool_use）が閉じるたびに出すイベント。
+  // UI が逐次表示するために使う。
   describe('per-block yield', () => {
+    // 【補足】上流の応答 ID が空、またはプロバイダーが同じ ID を使い回した場合でも、ローカルでは別々の応答グループを割り当てることを確認する。
     it.each(['', 'provider-reused-id'])(
       'assigns different local response groups when upstream response ids are %j',
       async (upstreamId) => {
@@ -8781,6 +9194,7 @@ Break the remaining work into smaller pieces.`,
 
     it('should yield assistant_block for each content block in a multi-block response', async () => {
       // Simulate: thinking block + text block
+      // 日本語訳: 思考（thinking）ブロック + テキストブロックの応答を模擬する
       mockStreamEvents.length = 0;
       mockStreamEvents.push(
         {
@@ -8792,6 +9206,7 @@ Break the remaining work into smaller pieces.`,
           },
         },
         // Block 0: thinking
+        // 日本語訳: ブロック 0: 思考
         {
           type: 'content_block_start',
           index: 0,
@@ -8807,6 +9222,7 @@ Break the remaining work into smaller pieces.`,
           index: 0,
         },
         // Block 1: text
+        // 日本語訳: ブロック 1: テキスト
         {
           type: 'content_block_start',
           index: 1,
@@ -8842,6 +9258,7 @@ Break the remaining work into smaller pieces.`,
       const blockEvents = events.filter((e) => e.type === 'assistant_block');
 
       // Should have 2 assistant_block events (one for thinking, one for text)
+      // 日本語訳: assistant_block イベントは 2 つ（思考用 1 つ、テキスト用 1 つ）のはず
       expect(blockEvents.length).toBe(2);
 
       if (blockEvents[0].type === 'assistant_block') {
@@ -8883,6 +9300,7 @@ Break the remaining work into smaller pieces.`,
       mockFetch.mockResolvedValue(mockOkResponse());
 
       // Need toolBridge to avoid error
+      // 日本語訳: エラーにならないよう toolBridge が必要
       const toolBridge = createMockToolBridge(async (blocks) => ({
         toolResults: blocks.map((b) => ({
           type: 'tool_result' as const,
@@ -8894,13 +9312,14 @@ Break the remaining work into smaller pieces.`,
       }));
 
       // Also need a second turn to end
+      // 日本語訳: 終了させるため 2 ターン目も必要
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_block', READ_FILE_TOOL_NAME, {
           path: '/test.ts',
         }),
         makeTextStreamEvents('Done'),
       );
-      mockStreamEvents.length = 0; // Clear since we're using turns
+      mockStreamEvents.length = 0; // Clear since we're using turns （ターン単位の mockStreamTurns を使うのでクリアする）
 
       const gen = queryT({
         prompt: 'Read file',
@@ -8913,14 +9332,17 @@ Break the remaining work into smaller pieces.`,
       const blockEvents = events.filter((e) => e.type === 'assistant_block');
 
       // 2 turns, each with 1 block = 2 assistant_block events
+      // 日本語訳: 2 ターンで各 1 ブロック = assistant_block イベントは 2 つ
       expect(blockEvents.length).toBe(2);
 
       // First turn's block should be tool_use
+      // 日本語訳: 1 ターン目のブロックは tool_use のはず
       if (blockEvents[0].type === 'assistant_block') {
         expect(blockEvents[0].message.blocks[0].type).toBe('tool_use');
       }
     });
 
+    // 【補足】同じターンでは assistant_block が assistant（応答全体）より先に出ることを確認する。
     it('should yield assistant_block BEFORE assistant for the same turn', async () => {
       setStreamEvents('Hello');
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -8954,11 +9376,18 @@ Break the remaining work into smaller pieces.`,
   // ========================================================================
   // Tool use detection (not relying on stop_reason alone)
   // ========================================================================
+  //
+  // 日本語
+  // ツール使用の検出（stop_reason だけに頼らない）
 
   describe('tool use detection', () => {
     it('should detect tool_use by content blocks, not just stop_reason', async () => {
       // Simulate: model returns tool_use block but with end_turn stop_reason
       // (unusual but possible). The loop should still detect tool_use.
+      //
+      // 日本語
+      // 模擬: モデルが tool_use ブロックを返すのに stop_reason は end_turn という応答（珍しいがあり得る）。
+      // その場合でもループは tool_use を検出しなければならない。
       mockStreamTurns.push(
         [
           {
@@ -8985,7 +9414,7 @@ Break the remaining work into smaller pieces.`,
           },
           {
             type: 'message_delta',
-            // Note: stop_reason is end_turn, NOT tool_use
+            // Note: stop_reason is end_turn, NOT tool_use （注: stop_reason は tool_use ではなく end_turn）
             delta: { stop_reason: 'end_turn' },
             usage: { output_tokens: 5 },
           },
@@ -9028,6 +9457,7 @@ Break the remaining work into smaller pieces.`,
       const { events, terminal } = await drain(gen);
 
       // Tool should have been executed despite end_turn stop_reason
+      // 日本語訳: stop_reason が end_turn でもツールは実行されているはず
       expect(executeSpy).toHaveBeenCalledTimes(1);
       expect(events.filter(isRuntimeToolResultEvent).length).toBe(1);
       expect(terminal.reason).toBe('end_turn');
@@ -9035,6 +9465,10 @@ Break the remaining work into smaller pieces.`,
     });
   });
 
+  // 【補足】圧縮後のメモリ基準（memory baseline）: 会話を要約（compaction）した後も、起動時メモリ
+  // （プロジェクトの指示ファイルや自動メモリのインデックス等）が次のリクエストに残り続けることを検証する。
+  // cases はネイティブメモリ / SDK による上書き・抑制 / 射影済み fork / 空 / 継承なしサブエージェントのパターン一覧。
+  // 自動圧縮（auto）と、コンテキスト超過エラーを受けてからのリアクティブ圧縮（reactive）の両方で同じ検証を回す。
   describe('compacted memory baseline', () => {
     const cases: Array<{
       name: string;
@@ -9054,6 +9488,8 @@ Break the remaining work into smaller pieces.`,
     ];
 
     describe.each(['auto', 'reactive'] as const)('%s compaction', (trigger) => {
+      // 【補足】Config にメモリの取得元が無くても、呼び出し側が渡したメモリ（startupMemoryContext）が圧縮後のリクエストに残り、
+      // 圧縮前の古い発言は消えていることを確認する。
       it('preserves caller memory when config has no memory source', async () => {
         const config = {
           ...testRequestConfig(),
@@ -9101,6 +9537,7 @@ Break the remaining work into smaller pieces.`,
         expect(text).not.toContain('Before compression');
       });
 
+      // 【補足】各パターンで、メモリ基準が要約と一緒に切り替わり、次のクエリでもそのまま保たれることを確認する。
       it.each(cases)(
         'switches $name with the summary and keeps it through the next query',
         async ({ suppress, override, projected, empty, subagent }) => {
@@ -9269,6 +9706,7 @@ Break the remaining work into smaller pieces.`,
       );
     });
 
+    // 【補足】圧縮が成功しなかった場合（何もしない NOOP / 内容の切り詰め / モデル呼び出し失敗）は、クエリ開始時のスナップショットを維持することを確認する。
     it.each([
       CompressionStatus.NOOP,
       CompressionStatus.CONTENT_TRUNCATED,
@@ -9316,6 +9754,9 @@ Break the remaining work into smaller pieces.`,
     );
   });
 
+  // 【補足】セッションコンテキスト（Git のブランチ・最近のコミット等）を添付（attachment）としてリクエストに含める準備処理を検証する。
+  // collectGitContext をスパイして収集結果を差し替え、新規 / 再開 / 圧縮後などで「いつ再収集し、どのスナップショットを使うか」を確認する。
+  // savedGit() は保存済みの Git 添付を作るヘルパー、context() は添付生成用のコンテキスト、gitEvents() は Git 添付イベントの抽出。
   describe('session context request preparation', () => {
     const root = path.resolve('/session-context-test/project');
     const child = path.join(root, 'worktree');
@@ -9357,6 +9798,7 @@ Break the remaining work into smaller pieces.`,
       );
 
     describe.each([false, true])('subagent=%s', (isSubagent) => {
+      // 【補足】新規・再開・旧形式の再開・履歴のみ・手動圧縮後の各状況で、最初のリクエスト前に Git 情報を準備することを確認する。
       it.each([
         'fresh',
         'resume',
@@ -9400,6 +9842,7 @@ Break the remaining work into smaller pieces.`,
           expect(collectGit).toHaveBeenCalledWith(child, expect.anything());
       });
 
+      // 【補足】各種の圧縮後に、保持されている Git スナップショットのうち正しいものを選ぶことを確認する。
       it.each([
         'auto',
         'reactive',
@@ -9487,6 +9930,7 @@ Break the remaining work into smaller pieces.`,
       );
     });
 
+    // 【補足】セッションコンテキストが更新された場合に、通常・各種圧縮の後で適切な基準（差分か完全な告知か）を告知することを検証する。
     describe.each([false, true])(
       'session context updates subagent=%s',
       (isSubagent) => {
@@ -9603,6 +10047,9 @@ Break the remaining work into smaller pieces.`,
 
           // The changed attachment is a complete baseline, including when the
           // initial announcement was removed before the session was restored.
+          //
+          // 日本語
+          // 変更後の添付は完全な基準（baseline）である。セッション復元前に最初の告知が削除されていた場合も同様。
           const restored: Message[] = JSON.parse(JSON.stringify(announced));
           mockStreamTurns.length = 0;
           setStreamEvents('Resumed');
@@ -9625,6 +10072,8 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】補助的な fork のプレフィックスは、現在のセッション値と異なっていても変更しないことを確認する
+    // （プレフィックスを変えるとプロンプトキャッシュが無効になるため）。
     it('keeps an auxiliary fork prefix unchanged when current session values differ', async () => {
       const ctx = context();
       const previous = createAttachmentMessage(
@@ -9662,6 +10111,7 @@ Break the remaining work into smaller pieces.`,
       expect(JSON.stringify(request)).not.toContain('live@example.test');
     });
 
+    // 【補足】system prompt の取得元（既定 / カスタム / 上書き）ごとに、Git 収集ポリシーが正しく適用されるかを検証する。
     describe.each(['default', 'custom', 'override'] as const)(
       '%s prompt source',
       (source) => {
@@ -9703,6 +10153,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】新たな Git 収集を省略するよう要求された場合、サブエージェントか否かにかかわらず収集しないことを確認する。
     it.each([false, true])(
       'omits new Git collection when requested for subagent=%s',
       async (isSubagent) => {
@@ -9738,6 +10189,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】親の fork プレフィックスを正確に保ち、その Git 基準を再送（replay）せずに引き継ぐことを確認する。
     it('keeps the exact parent fork prefix and carries its Git baseline without replay', async () => {
       const ctx = context();
       const history = [savedGit()];
@@ -9773,6 +10225,7 @@ Break the remaining work into smaller pieces.`,
       ).toContainEqual(history[0]);
     });
 
+    // 【補足】生成した Git 添付が利用側で確定（commit）されなかった場合（途中キャンセルなど）、次回もう一度収集することを確認する。
     it('collects again if a generated Git attachment was never committed by its consumer', async () => {
       const ctx = context();
       const params = {
@@ -9808,6 +10261,8 @@ Break the remaining work into smaller pieces.`,
     });
   });
 
+  // 【補足】環境情報（作業ディレクトリ・OS などの environment 添付）をリクエストに含める準備を検証する。
+  // baseline() は現在の環境添付を作るヘルパー（runWithCwdOverride でカレントディレクトリを固定して生成する）。
   describe('environment request preparation', () => {
     const root = path.resolve('/environment-test/project');
     const child = path.join(root, 'child');
@@ -9833,6 +10288,7 @@ Break the remaining work into smaller pieces.`,
     }
 
     describe.each([false, true])('subagent=%s', (isSubagent) => {
+      // 【補足】新規・再開・旧形式の再開・履歴のみ・cwd 変更の各状況で、最初のリクエストに環境情報が含まれることを確認する。
       it.each([
         'fresh',
         'resume',
@@ -9887,6 +10343,7 @@ Break the remaining work into smaller pieces.`,
         },
       );
 
+      // 【補足】各種の圧縮後、次のリクエストの前に環境情報を復元することを確認する（要約で消えてしまうため）。
       it.each([
         'auto',
         'auto with surviving delta',
@@ -9970,6 +10427,7 @@ Break the remaining work into smaller pieces.`,
                 event.attachment.type === 'environment',
             );
             // Retained messages are replayed; only a missing baseline creates a new full announcement.
+            // 日本語訳: 保持されたメッセージは再送される。基準が欠けている場合にだけ、新たに完全な告知を作る。
             expect(
               environmentEvents.filter(
                 (event) => ![...history, ...delta].includes(event),
@@ -9980,6 +10438,7 @@ Break the remaining work into smaller pieces.`,
       );
     });
 
+    // 【補足】保留中の入力がある状態で自動圧縮が起きても、最初の環境情報を保持することを確認する。
     it('keeps the first environment with pending input through automatic compaction', async () => {
       const ctx = context();
       const compacted = [createUserMessage('Compacted context')];
@@ -10034,6 +10493,7 @@ Break the remaining work into smaller pieces.`,
       ).toHaveLength(1);
     });
 
+    // 【補足】fork では親から継承した環境基準を使うことを、cwd がルート / 子ディレクトリの両方で確認する。
     it.each([root, child])(
       'uses the inherited fork baseline with cwd=%s',
       async (cwd) => {
@@ -10083,6 +10543,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】利用側のキャンセルで初回の環境情報が確定されなかった場合、次回に作り直すことを確認する。
     it('retries an uncommitted initial environment after consumer cancellation', async () => {
       const ctx = context();
       const options = {
@@ -10119,7 +10580,10 @@ Break the remaining work into smaller pieces.`,
     });
   });
 
+  // 【補足】ターン間の添付: ツール実行の後、次のモデルリクエストの前に差し込まれるリマインダー類
+  // （環境変化、MCP ツールの発見状況、タスクリスト、プランモード等）を検証する。
   describe('inter-turn attachments', () => {
+    // 【補足】ツール実行中に環境（cwd 等）が変わった場合、次のモデルリクエストの前に添付で告知することを確認する。
     it('announces environment changes through attachments before the next model request', async () => {
       const { getAttachmentMessages } = await import(
         '../attachments/get-attachments.js'
@@ -10210,6 +10674,8 @@ Break the remaining work into smaller pieces.`,
       });
     });
 
+    // 【補足】MCP（Model Context Protocol）サーバーのツール発見状況が変わったとき、次のリクエストで MCP リマインダーを更新することを、
+    // CodeMode の有無や登録方式（deferred: 遅延 / lazy: 必要時 / eager: 即時）ごとに確認する。
     it.each([
       { mode: 'CodeMode on', codeMode: 'on', registration: 'deferred' },
       { mode: 'CodeMode only', codeMode: 'only', registration: 'deferred' },
@@ -10255,6 +10721,7 @@ Break the remaining work into smaller pieces.`,
           getMcpClientManager: () => mcpManager,
           getSkillManager: () => ({ getModelVisibleSkills: () => [] }),
           // The active agent's discovery instructions must win over the parent view.
+          // 日本語訳: 実行中のエージェント自身の発見指示が、親の見え方より優先されなければならない。
           getToolRegistry: () =>
             registry && {
               ...registry,
@@ -10379,6 +10846,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】サブエージェントのツールセットに TaskUpdate が無い場合、親のタスクリストを見せないことを確認する（情報の漏れ防止）。
     it('does not expose the parent task list when TaskUpdate is absent from the subagent tool set', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents(
@@ -10430,6 +10898,10 @@ Break the remaining work into smaller pieces.`,
         getSkillManager: () => ({ getModelVisibleSkills: () => [] }),
         // The process-wide registry represents the parent session and includes
         // TaskUpdate. The subagent's model-visible bridge below does not.
+        //
+        // 日本語
+        // プロセス全体のレジストリは親セッションを表しており、TaskUpdate を含む。
+        // 一方、下のサブエージェント用の（モデルから見える）ブリッジには含まれない。
         getToolRegistry: () => ({
           hasToolEnabled: (toolName: string) =>
             toolName === TASK_UPDATE_TOOL_NAME,
@@ -10485,6 +10957,7 @@ Break the remaining work into smaller pieces.`,
       );
     });
 
+    // 【補足】プランモードに入った直後のツールラウンドの後では、プランモードの完全なリマインダーを注入することを確認する。
     it('injects the full plan reminder after a tool round when plan mode was just entered', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu-plan-entry', READ_FILE_TOOL_NAME, {
@@ -10543,6 +11016,7 @@ Break the remaining work into smaller pieces.`,
       );
     });
 
+    // 【補足】サブエージェントのツールラウンドには、親のプランリマインダーを注入しないことを確認する。
     it('does not inject the parent plan reminder into a subagent tool round', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu-subagent-plan', READ_FILE_TOOL_NAME, {
@@ -10608,8 +11082,14 @@ Break the remaining work into smaller pieces.`,
   // ========================================================================
   // Streaming execution path
   // ========================================================================
+  //
+  // 日本語
+  // ストリーミング実行経路
 
+  // 【補足】ストリーミング実行: モデルの応答を受信しながら、閉じたツールブロックから順に実行を始める経路。
+  // MCP ツール名の保持、リクエストウィンドウ設定の束縛、実行エラー・キャンセル時の扱いなどを検証する。
   describe('streaming execution path', () => {
+    // 【補足】実行中に MCP の発見状況（eager / lazy）からツールが消えても、取得済みのツール名を保持することを、中断の有無で確認する。
     it.each([
       ['eager', false],
       ['eager', true],
@@ -10712,6 +11192,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】リクエストを送った後に設定（コンテキストウィンドウ等）が変わっても、そのリクエストで使った選択結果を保持することを確認する。
     it('keeps the request window selection bound when settings change after dispatch', async () => {
       mockStreamEvents.push(...makeTextStreamEvents('Done'));
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -10764,6 +11245,7 @@ Break the remaining work into smaller pieces.`,
       );
     });
 
+    // 【補足】選モデルの途中で変わった設定を、リクエストウィンドウに束縛しないことを確認する。
     it('does not bind a request window to settings changed during selection', async () => {
       mockStreamEvents.push(...makeTextStreamEvents('Done'));
       mockFetch.mockResolvedValue(mockOkResponse());
@@ -10791,6 +11273,8 @@ Break the remaining work into smaller pieces.`,
       expect(snapshots.mock.calls.at(-1)?.[0].contextWindowSelection).toBeUndefined();
     });
 
+    // 【補足】ストリーミングでツールを実行し始める前に、現在のリクエストのブロックとスキーマを公開（publish）することを確認する
+    // （ツール側がリクエスト内容を参照できるようにするため）。
     it('publishes the current request blocks and schemas before streaming tools execute', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_fork_snapshot', READ_FILE_TOOL_NAME, {
@@ -10857,6 +11341,7 @@ Break the remaining work into smaller pieces.`,
       expect(completed.lastAssistantUsage).toBeDefined();
     });
 
+    // 【補足】canUseTool（権限確認関数）が指定されていなければ、そのまま execute を使うことを確認する。
     it('should use execute when available and canUseTool is not set', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_s1', READ_FILE_TOOL_NAME, {
@@ -10890,6 +11375,7 @@ Break the remaining work into smaller pieces.`,
       expect(terminal.numTurns).toBe(2);
 
       // Verify tool_result was passed through correctly
+      // 日本語訳: tool_result が正しく受け渡されたことを検証する
       const toolResult = events.find(isRuntimeToolResultEvent);
       expect(toolResult).toBeDefined();
       if (toolResult) {
@@ -10898,6 +11384,7 @@ Break the remaining work into smaller pieces.`,
       }
     });
 
+    // 【補足】ストリーミング実行でエラーが起きても、ループを落とさず適切に処理することを確認する。
     it('should handle streaming execution error gracefully', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_err_s', READ_FILE_TOOL_NAME, {}),
@@ -10923,6 +11410,7 @@ Break the remaining work into smaller pieces.`,
       const { events, terminal } = await drain(gen);
 
       // Should recover with error tool_result
+      // 日本語訳: エラーの tool_result で回復するはず
       const toolResult = events.find(isRuntimeToolResultEvent);
       expect(toolResult).toBeDefined();
       if (toolResult) {
@@ -10933,6 +11421,7 @@ Break the remaining work into smaller pieces.`,
       expect(terminal.reason).toBe('end_turn');
     });
 
+    // 【補足】ストリーミング実行のキャンセルを interrupted（中断）として印付けすることを確認する。
     it('marks a streaming bridge cancellation as interrupted', async () => {
       mockStreamTurns.push(
         makeToolUseStreamEvents('tu_cancel_s', READ_FILE_TOOL_NAME, {}),
@@ -10964,8 +11453,10 @@ Break the remaining work into smaller pieces.`,
       expect(toolResultEvent?.toolDenialKind).toBe('interrupted');
     });
 
+    // 【補足】同じターン内の複数 tool_use ブロックをストリーミング経路で正しく処理することを確認する。
     it('should handle multiple tool_use blocks in streaming path', async () => {
       // Create stream events with two tool_use blocks in the same turn
+      // 日本語訳: 同じターンに 2 つの tool_use ブロックを持つストリームイベントを作る
       const multiToolEvents = [
         {
           type: 'message_start',
@@ -11062,6 +11553,10 @@ Break the remaining work into smaller pieces.`,
       expect(terminal.reason).toBe('end_turn');
     });
   });
+  // 【補足】v3 ストリーム回復: 応答ストリームが途中で終わった（EOF）・切断された場合に、受け取り済みの内容を保持したまま
+  // 「続き」を要求する（continuation）仕組み。届かなかったツール呼び出しには「未実行」「引数不完全」の固定文言の tool_result を補う。
+  // ヘルパー: isUndeliveredToolResult / undeliveredToolResults はその補われた結果の抽出、findAssistantWithToolUse は
+  // 指定 tool_use を含む assistant の検索、bridgeWithEvidence は実行結果の確度（completed / unknown）を指定できるブリッジ。
   describe('v3 stream recovery', () => {
     function isUndeliveredToolResult(
       block: Extract<ContentBlockParam, { type: 'tool_result' }>,
@@ -11109,6 +11604,7 @@ Break the remaining work into smaller pieces.`,
       };
     }
 
+    // 【補足】テキスト / ツールのどちらの途中で EOF になっても、履歴を保持したまま続きを要求し、再試行の告知は出さないことを確認する。
     it.each(['text', 'tool'] as const)(
       'continues %s after EOF with retained history and no retry announcement',
       async (kind) => {
@@ -11151,6 +11647,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】retryFetchErrors が無効でも、503 / 429 / 400 の応答には継続前にバックオフ（待機）することを、テキスト / ツール経路で確認する。
     it.each([
       { path: 'text', status: 503 },
       { path: 'tool', status: 503 },
@@ -11205,6 +11702,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】継続前のバックオフ待機中にキャンセルされたら、待たずに直ちに終えることを確認する。
     it.each(['text', 'tool'] as const)(
       'cancels continuation backoff immediately in the %s path',
       async (kind) => {
@@ -11246,6 +11744,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】Retry-After ヘッダーが使えない値の場合、StopFailure フックを 1 回だけ発火することを確認する。
     it.each(['text', 'tool'] as const)(
       'fires StopFailure once for unusable Retry-After in the %s path',
       async (kind) => {
@@ -11288,6 +11787,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】EOF による継続が 2 回連続したら終了し、StopFailure フックは 1 回だけ発火することを確認する（無限継続の防止）。
     it('ends after two consecutive EOF continuations and fires StopFailure once', async () => {
       const failure = new ModelInferenceError(
         'Model stream ended before completion',
@@ -11317,6 +11817,7 @@ Break the remaining work into smaller pieces.`,
       expect(hookCoordinator.fireStopFailure).toHaveBeenCalledOnce();
     });
 
+    // 【補足】retryFetchErrors が無効なら、表示済みの出力があるストリームが不完全終了 / ソケット切断したときに終了させることを確認する。
     it.each([INCOMPLETE_STREAM_CODE, 'UND_ERR_SOCKET'])(
       'terminates visible %s output when retryFetchErrors is disabled',
       async (code) => {
@@ -11338,6 +11839,7 @@ Break the remaining work into smaller pieces.`,
       },
     );
 
+    // 【補足】中断された応答に ID が無い場合、補った仮の結果（placeholder）にローカル ID を付けることを確認する。
     it('gives the placeholder a local id when the interrupted response has none', async () => {
       const withoutMessageId = makeToolUseStreamEvents('a', 'Write', {
         path: 'a',
@@ -11387,6 +11889,7 @@ Break the remaining work into smaller pieces.`,
       expect(placeholder?.uuid).not.toBe(retained?.uuid);
     });
 
+    // 【補足】ID（識別情報）を持たないツールの断片は、tool_result と対応付けない（誤った対応付けを防ぐ）ことを確認する。
     it('does not pair a tool fragment that lacks an identity', async () => {
       mockStreamTurns.push(
         [

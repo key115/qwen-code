@@ -2,6 +2,9 @@ package com.alibaba.acp.sdk.protocol.domain.content.block;
 
 import com.alibaba.fastjson2.annotation.JSONType;
 
+// 【補足】このファイルの役割: 画像を表す ContentBlock（"type":"image"）。
+// data は Base64 エンコードした画像データ、mimeType は形式（例: "image/png"）、
+// uri は画像の取得元を示す任意の URI。プロンプトに画像を添付するときに使う。
 @JSONType(typeKey = "type", typeName = "image")
 public class ImageContent extends ContentBlock {
     private String data;

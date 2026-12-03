@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: 承認モード（approval mode）の「許可リスト（allowlist）」機能の E2E テスト。
+// 承認モードはツール実行時にどこまでユーザー確認を求めるかの設定で、
+// default（毎回確認）/ auto-edit（ファイル編集は自動承認）/ auto / yolo（すべて自動承認）がある。
+// 選択可能なモードは次の 2 つの経路で制限できる:
+// - ワークスペース設定 `ui.allowedApprovalModes`（デーモンの settings API から取得）
+// - ホスト（Web Shell を埋め込む側）から渡す prop `allowedApprovalModes`。設定より優先される。
+// テストは e2e/approval-mode-harness.tsx（ハーネスページ）を開き、URL クエリ ?allowed=... でホスト側の
+// 許可リストを指定し、モード選択ドロップダウン・/approval-mode ダイアログ・Shift+Tab による巡回切替の
+// 3 つの UI がすべて同じ許可リストに従うことを検証する。
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
@@ -8,10 +17,17 @@ import {
 } from './utils/mockDaemon';
 import { completeReplay, submitLocalCommand } from './visuals/harness';
 
+// 【補足】よく使うセレクター: モード切替ボタン、そのドロップダウンの選択肢、/approval-mode ダイアログの選択肢。
 const modeButton = '[data-web-shell-mode-button]';
 const menuOptions = '[data-web-shell-toolbar-popover] button[title]';
 const dialogOptions = '[data-web-shell-approval-mode-option]';
 
+// 【補足】ハーネスページを開いてセッションを表示するまでの共通準備。
+// options.host: ホスト側の許可リスト（undefined なら指定なし、[] なら「何も許可しない」）
+// options.setting: ワークスペース設定 ui.allowedApprovalModes の値
+// options.currentMode: 開始時のモード（'plan' なら Plan モードのチップも表示）
+// options.sideTask: /btw のサイドタスク API を有効化し、モック応答を返す
+// 戻り値はモックデーモン（送信されたリクエストの検証に使う）。
 async function openShell(
   page: Page,
   info: TestInfo,
@@ -71,6 +87,7 @@ async function openShell(
   return daemon;
 }
 
+// 【補足】ドロップダウンと /approval-mode ダイアログの両方で、選択肢がちょうど modes の順に並ぶことを確認する。
 async function expectChoices(page: Page, modes: string[]) {
   await page.locator(modeButton).click();
   await expect(page.locator(menuOptions)).toHaveCount(modes.length);
@@ -92,12 +109,16 @@ async function expectChoices(page: Page, modes: string[]) {
   await page.keyboard.press('Escape');
 }
 
+// 【補足】モックデーモンが受け取ったリクエストのうち、モード変更 API（.../approval-mode）だけを取り出す。
 function modeRequests(daemon: MockDaemonController) {
   return daemon.requests.filter((request) =>
     request.path.endsWith('/approval-mode'),
   );
 }
 
+// 【補足】入力欄で Shift+Tab を押すたびに次のモードへ切り替わる（巡回）ことを確認する。
+// 1 回押すごとにモード変更リクエストが 1 件増え、その body の mode が期待値と一致することを見る。
+// .at(-1) は配列の最後の要素（Java の list.get(list.size()-1) に相当）。
 async function expectCycle(
   page: Page,
   daemon: MockDaemonController,
@@ -118,6 +139,7 @@ async function expectCycle(
 test('default keeps all four choices and existing cycle @smoke', async ({
   page,
 }, info) => {
+  // 【補足】制限なしの既定状態では 4 モードすべてが選べ、従来どおりの順で巡回する（後方互換の確認）。
   const daemon = await openShell(page, info);
   await expectChoices(page, ['default', 'auto-edit', 'auto', 'yolo']);
   await expectCycle(page, daemon, ['auto-edit', 'auto', 'yolo', 'default']);
@@ -126,6 +148,8 @@ test('default keeps all four choices and existing cycle @smoke', async ({
 test('workspace settings filter the dropdown, dialog, and cycle @smoke', async ({
   page,
 }, info) => {
+  // 【補足】ワークスペース設定で絞り込むと 3 つの UI すべてに反映される。設定値の順序（auto, default）ではなく
+  // 本来のモード順（default, auto）で表示される点にも注目。
   const daemon = await openShell(page, info, { setting: ['auto', 'default'] });
   await expectChoices(page, ['default', 'auto']);
   await expectCycle(page, daemon, ['auto', 'default']);
@@ -134,6 +158,9 @@ test('workspace settings filter the dropdown, dialog, and cycle @smoke', async (
 test('host overrides settings and preserves an excluded current mode @smoke', async ({
   page,
 }, info) => {
+  // 【補足】ホスト指定は設定より優先され（重複 'yolo' は 1 つにまとめられる）、
+  // 現在のモード auto-edit が許可リスト外でも勝手に変更リクエストを送らず表示を保つこと。
+  // 巡回すると許可リスト内のモードだけを回る。
   const daemon = await openShell(page, info, {
     setting: ['auto'],
     host: ['yolo', 'default', 'yolo'],
@@ -148,6 +175,8 @@ test('host overrides settings and preserves an excluded current mode @smoke', as
 test('empty host override disables selection and cycling @smoke', async ({
   page,
 }, info) => {
+  // 【補足】ホストが空配列を渡したら「モード変更を一切許可しない」意味になり、ボタンは無効、
+  // Shift+Tab も効かず、ダイアログは開くが選択肢が 0 件になる。
   const daemon = await openShell(page, info, {
     setting: ['default', 'auto'],
     host: [],
@@ -166,6 +195,7 @@ test('empty host override disables selection and cycling @smoke', async ({
 test('singleton current mode does not submit a redundant request @smoke', async ({
   page,
 }, info) => {
+  // 【補足】許可が現在のモード 1 つだけなら、Shift+Tab を押しても同じモードへの無駄な変更リクエストを送らない。
   const daemon = await openShell(page, info, { host: ['default'] });
   await expectChoices(page, ['default']);
   await page.locator('[data-web-shell-composer-editor] .cm-content').focus();
@@ -177,6 +207,8 @@ test('singleton current mode does not submit a redundant request @smoke', async 
 test('empty allowlist keeps Plan independently dismissible @smoke', async ({
   page,
 }, info) => {
+  // 【補足】Plan モード（計画のみ立てて実行しないモード）は承認モードとは別扱いで、許可リストが空でも
+  // Plan チップを押して解除できる（mode: default, planMode: false が送られる）。抜け出せなくなるのを防ぐ。
   const daemon = await openShell(page, info, { host: [], currentMode: 'plan' });
   await expect(page.locator(modeButton)).toBeDisabled();
   await page.locator('[data-web-shell-plan-chip]').click();
@@ -191,6 +223,9 @@ test('empty allowlist keeps Plan independently dismissible @smoke', async ({
 test('Plan menu keeps its checked state visible in forced colors @smoke', async ({
   page,
 }, info) => {
+  // 【補足】Windows のハイコントラスト等の「強制カラー（forced colors）」モードでも、
+  // ＋メニュー内の Plan トグルのオン/オフが見分けられることを確認する。
+  // トラックとつまみ（thumb）の色が異なり、枠線が実線で、オン時はつまみが右側にあること（位置で判定）。
   await page.emulateMedia({ forcedColors: 'active' });
   const daemon = await openShell(page, info, { currentMode: 'plan' });
   const trigger = page.getByTestId('composer-add-menu-trigger');
@@ -225,6 +260,9 @@ test('Plan menu keeps its checked state visible in forced colors @smoke', async 
 test('dynamic host changes update an open picker @smoke', async ({
   page,
 }, info) => {
+  // 【補足】ホストが実行中に許可リストを変えた場合（ハーネスへの 'approval-modes-change' イベントで模倣）、
+  // 開いたままのドロップダウンやダイアログの選択肢が即座に更新され、更新後の選択肢で確定できること。
+  // 証跡用スクリーンショットは .qwen/e2e-tests/approval-mode-evidence/ に保存される。
   const daemon = await openShell(page, info);
   await page.locator(modeButton).click();
   await expect(page.locator(menuOptions)).toHaveCount(4);
@@ -269,6 +307,10 @@ test('emptying the allowlist under an open picker hands focus to the composer @s
   await expect(page.locator(menuOptions)).toHaveCount(4);
   // The trigger becomes disabled and the open menu closes in the same commit;
   // the browser drops their focus to the body and the handoff must catch it.
+  // （訳）ボタンの無効化と開いているメニューのクローズが同じ描画更新（commit）で起こるため、
+  // ブラウザはフォーカスを body に落としてしまう。フォーカスの引き継ぎ処理がそれを拾って
+  // 入力欄（composer）へ戻さなければならない。
+  // 【補足】フォーカスが body に落ちるとキーボード操作の起点が失われ、アクセシビリティ上の問題になる。
   await page.evaluate(() =>
     window.dispatchEvent(
       new CustomEvent('approval-modes-change', { detail: [] }),
@@ -284,6 +326,7 @@ test('emptying the allowlist under an open picker hands focus to the composer @s
 test('host allowlist applies to both split pane dropdowns @smoke', async ({
   page,
 }, info) => {
+  // 【補足】画面分割（split）で 2 つのチャットペインを並べたとき、両方のドロップダウンに許可リストが効くこと。
   await page.setViewportSize({ width: 1440, height: 900 });
   const scenario = createWebShellDaemonScenario();
   const daemon = await installMockDaemon(page, scenario, {
@@ -312,6 +355,7 @@ test('host allowlist applies to both split pane dropdowns @smoke', async ({
 test('host allowlist applies to an actual side-task panel @smoke', async ({
   page,
 }, info) => {
+  // 【補足】/btw side で開くサイドタスク用パネル（別セッション）にも許可リストが適用されること。
   const daemon = await openShell(page, info, {
     host: ['default', 'auto'],
     sideTask: true,
@@ -326,6 +370,9 @@ test('host allowlist applies to an actual side-task panel @smoke', async ({
   await expect(page.locator(menuOptions).nth(1)).toContainText('(auto)');
 });
 
+// 【補足】セッションが主ワークスペース以外（secondary）に属する場合、設定はワークスペース修飾付きの
+// /workspaces/<cwd>/settings から読まなければならない。旧来の /workspace/settings（主ワークスペース）を
+// 誤って使うと別ワークスペースの設定が適用されてしまうため、通常表示と分割表示の両方で検証する。
 for (const split of [false, true]) {
   test(`secondary workspace reads its scoped settings route in ${split ? 'split' : 'main'} view @smoke`, async ({
     page,
@@ -354,6 +401,8 @@ for (const split of [false, true]) {
         if (path === scopedPath) scopedReads++;
         // The routes answer differently on purpose: any code path applying
         // the wrong workspace's read renders (default)/(yolo) and fails.
+        // （訳）2 つのルートはわざと異なる値を返す。誤ったワークスペースの読み取り結果を適用するコード経路があれば、
+        // (default)/(yolo) が表示されてテストが失敗する。
         const effective = path === scopedPath ? ['auto'] : ['default', 'yolo'];
         await route.fulfill({
           json: {

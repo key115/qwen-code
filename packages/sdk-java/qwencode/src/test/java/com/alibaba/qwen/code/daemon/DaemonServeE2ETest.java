@@ -20,9 +20,22 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
+// 【補足】このファイルの役割: 実際に起動している Qwen Code デーモン（qwen serve）に対して Java SDK の
+// DaemonClient / DaemonSessionClient を動かす E2E テスト。モックは使わない。
+// 環境変数 QWEN_DAEMON_E2E_BASE_URL が設定されているときだけ実行される（@EnabledIfEnvironmentVariable）。
+// 他に使う環境変数:
+//   - QWEN_DAEMON_E2E_TOKEN: 認証用 Bearer トークン（任意）
+//   - QWEN_DAEMON_E2E_WORKSPACE: セッションの作業ディレクトリ（任意。指定時は生成ファイルの中身も検証）
+//   - QWEN_DAEMON_E2E_EXPECTED_TEXT: 応答に含まれるべき文字列
+//   - QWEN_DAEMON_E2E_DEADLINE_PROMPT / CANCEL_PROMPT / TEARDOWN_PROMPT / DIRECT_PROMPT: 各シナリオ用のプロンプト
+// 【推測】デーモン側はテスト用の偽モデル（決まった応答を返す）で起動され、プロンプトに応じて
+// ツール呼び出しや長時間応答を再現する前提と思われる。
 @Tag("daemon-integration")
 @EnabledIfEnvironmentVariable(named = "QWEN_DAEMON_E2E_BASE_URL", matches = ".+")
 class DaemonServeE2ETest {
+    // 【補足】基本の 1 ターンを通しで検証する: プロンプト送信 → 受理（acceptance、eventEpoch 付き）→
+    // テキストのストリーミング受信 → ツール呼び出し → 権限要求に最初の選択肢で応答 → COMPLETE で終了。
+    // ツール・権限イベントが 1 回以上届き、期待テキストが含まれ、ワークスペースにファイルが作られたことを確認する。
     @Test
     void runsPromptToolPermissionAndTerminalAgainstRealDaemon() throws Exception {
         String workspace = System.getenv("QWEN_DAEMON_E2E_WORKSPACE");
@@ -82,6 +95,8 @@ class DaemonServeE2ETest {
         }
     }
 
+    // 【補足】プロンプトに 500ms の期限（deadline）を付けると、期限切れで code="prompt_deadline_exceeded" の
+    // PromptTurnException になること、その後も同じセッションで次のプロンプトを正常に実行できる（壊れない）ことを検証する。
     @Test
     void deadlineTerminalIsReliableAndSessionRemainsReusable() {
         String deadlinePrompt = requiredEnvironment(
@@ -108,6 +123,10 @@ class DaemonServeE2ETest {
         }
     }
 
+    // 【補足】実行中プロンプトのキャンセルを検証する。replay_complete イベント（過去イベントの再送が終わり
+    // ライブ購読に入った合図）を待ってから cancelActivePrompt() を呼ぶ。キャンセルとターン終了は競合しうるため、
+    // 終端は「COMPLETE かつ stopReason=cancelled」か「エラー -32603 Request was aborted.」のどちらでも許容する。
+    // どちらにせよ終端イベントが必ず届き、その後セッションを再利用できることが重要。
     @Test
     void cancelledPromptReceivesReliableTerminal() throws Exception {
         String cancelPrompt = requiredEnvironment(
@@ -140,6 +159,10 @@ class DaemonServeE2ETest {
         }
     }
 
+    // 【補足】権限要求で止まっているターンの最中に、SDK を介さず生の HTTP DELETE /session/{id} でセッションを
+    // 破棄した場合を検証する。セッション破棄（teardown）でも、実行中のプロンプトにはセッション失敗より先に
+    // 終端（cancelled の COMPLETE か ERROR）が届き、completionFuture が 10 秒以内に完了しなければならない。
+    // DELETE 自体の応答が通信エラーで失われても、終端が届けば DELETE が実行されたと判断できる。
     @Test
     void teardownDeliversTerminalBeforeSessionFailure() throws Exception {
         String teardownPrompt = requiredEnvironment(
@@ -191,6 +214,10 @@ class DaemonServeE2ETest {
         }
     }
 
+    // 【補足】以下はヘルパー。newDaemonClient(): 環境変数の URL・トークンでクライアントを作る（ハートビート無効）。
+    // createSession(): 承認モード DEFAULT（ツール実行ごとに権限要求が来る）でセッションを作る。
+    // eventObserver(): 指定タイプのイベントを受けたらラッチを解放するオブザーバー。
+    // firstOption(): 権限要求の選択肢から最初の optionId を取り出す（無ければ AssertionError）。
     private static DaemonClient newDaemonClient() {
         String token = System.getenv("QWEN_DAEMON_E2E_TOKEN");
         DaemonClient.Builder builder = DaemonClient.builder()

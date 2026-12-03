@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 入力欄の下のステータス行（StatusRow.tsx）の一部として、1 行の状態表示を切り替えるコンポーネント。
+// 表示内容は優先順に次のどれか 1 つ:
+// 1. 環境変数 ENV_WRITE_SYSTEM_MD（システムプロンプトをファイルへ書き出すデバッグ用設定）が有効なら警告マーク
+// 2. 自動更新中/完了/失敗の情報があれば UpdateStatusBar.tsx
+// 3. それ以外はコンテキスト要約（読み込んだ QWEN.md 等の数、MCP サーバー数、スキル数、バックグラウンド処理数）
+//    を ContextSummaryDisplay.tsx で表示。設定や props で非表示指定されていれば何も出さない。
 import type React from 'react';
 import { Text } from 'ink';
 import { ENV_WRITE_SYSTEM_MD, isAgentSessionsEnabled } from '@qwen-code/core';
@@ -35,6 +41,9 @@ export const StatusDisplay: React.FC<StatusDisplayProps> = ({
   const summaryHidden =
     settings.merged.ui.hideContextSummary || hideContextSummary;
 
+  // 【補足】バックグラウンドで動いている処理の数を数える。統合タスク一覧（unifiedTasks: シェル・エージェント・ワークフロー等）
+  // があればそこから数え直し（agent sessions 機能が有効なら、別の領域に表示されるエージェントのタスクは除外）、
+  // 一覧がまだ空なら、従来から保持している実行中件数 unifiedRunningCount をそのまま使う。
   const projectedBackgroundProcessCount = getBackgroundTaskStatusCount({
     tasks: uiState.unifiedTasks ?? [],
     excludeAgentSessionRailTasks: isAgentSessionsEnabled(),
@@ -44,6 +53,9 @@ export const StatusDisplay: React.FC<StatusDisplayProps> = ({
     ? projectedBackgroundProcessCount
     : uiState.unifiedRunningCount;
 
+  // 【補足】コンテキスト要約に渡す値。MCP（Model Context Protocol: 外部ツールサーバーとの接続規格）の
+  // クライアント管理オブジェクトはまだ作られていない場合があるので、`?.`（オプショナルチェーン: 左辺が
+  // null/undefined なら呼ばずに undefined を返す）と `??` で既定値（空・0）に置き換えている。
   const summaryProps = {
     memoryMdFileCount: uiState.memoryMdFileCount,
     contextFileNames: uiState.contextFileNames,
@@ -64,6 +76,7 @@ export const StatusDisplay: React.FC<StatusDisplayProps> = ({
   if (uiState.updateInfo?.status !== undefined) {
     return <UpdateStatusBar />;
   }
+  // 【補足】要約が非表示設定、または表示する項目が 1 つもない（文字列が空）なら null を返して何も描画しない。
   if (
     summaryHidden ||
     buildContextSummaryString(summaryProps, i18n.get).length === 0

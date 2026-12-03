@@ -10,7 +10,19 @@
  *
  * Slugs take the form: {adjective}-{noun}-{animal}
  * e.g. "tender-juggling-karp", "wistful-river-pike"
+ *
+ * 日本語
+ * プランファイルのスラッグ（ファイル名の一部）を生成するための単語リスト。
+ *
+ * スラッグの形式は {形容詞}-{名詞}-{動物}
+ * 例: "tender-juggling-karp", "wistful-river-pike"
  */
+
+// 【補足】このファイルの役割: planStateManager.ts の generateWordSlug() が、ここにある
+// ADJECTIVES（形容詞）/ NOUNS（名詞）/ ANIMALS（動物）からランダムに 1 語ずつ選んでスラッグを作る。
+// UUID などではなく英単語の組み合わせにしているのは、ユーザーがプランファイル名を読みやすく・
+// 覚えやすくするため【推測】。リストを大きくするほど衝突（同名ファイル）の確率が下がる。
+// `readonly string[]` は読み取り専用配列で、誤って push などで変更するとコンパイルエラーになる。
 
 export const ADJECTIVES: readonly string[] = [
   'amber',

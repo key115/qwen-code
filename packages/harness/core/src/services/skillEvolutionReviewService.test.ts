@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: skillEvolutionReviewService.ts（SkillEvolutionReviewService）の単体テスト。
+// このサービスは、会話の 1 ターンが終わるたびに reviewTurn() で呼ばれ、「この会話から新しいスキル（SKILL.md に
+// まとめた再利用可能な手順）を作るべきか、既存スキルを更新すべきか」を、親会話を引き継いだ分岐エージェント
+// （forked agent）にレビューさせて提案（suggestions）を返す。結果は onResult コールバックで通知される。
+// 主な呼び出し元: harness/cli/src/sdkSkillEvolution.ts、agents/agent-context-factory.ts。
+// 検証内容: レビュー用プロンプトの内容、分岐エージェントへの引き継ぎ情報、提案の検証（作成/更新できるスキルの制限）、
+// 使用量・クレジットの集計、失敗時の扱い、スコア/クールダウン（10 分）による実行頻度の制御、同時実行の制御。
+// LLM 呼び出しは runner（分岐エージェント実行役）を差し替えて行わない。
 import { StreamingToolExecutor } from '../tool-executor/index.js';
 import { testModelResolution } from '../test-utils/model-resolution.js';
 
@@ -16,6 +24,8 @@ import type {
 } from '../core/forkedAgent.js';
 import type { CacheSafeQuerySnapshot } from '../core/cache-safe-query-snapshot.js';
 
+// 【補足】runner を渡さない場合に使われる既定の runForkedAgent をモック化するための入れ物。
+// importOriginal で本物のモジュールを読み込み、runForkedAgent だけを差し替えている（部分モック）。
 const forkMocks = vi.hoisted(() => ({
   runForkedAgent: vi.fn(),
 }));
@@ -30,6 +40,8 @@ import {
   type SkillEvolutionReviewResult,
 } from './skillEvolutionReviewService.js';
 
+// 【補足】reviewTurn() の第 1 引数・第 2 引数の型を、実装から取り出して別名にしている。
+// Parameters<F> は関数 F の引数の型をタプルで得るユーティリティ型、NonNullable は undefined/null を除く型。
 type SkillEvolutionTurnContext = Parameters<
   SkillEvolutionReviewService['reviewTurn']
 >[0];
@@ -37,6 +49,7 @@ type SkillEvolutionForkRunner = NonNullable<
   Parameters<SkillEvolutionReviewService['reviewTurn']>[1]
 >;
 
+// 【補足】サービスが参照する Config の最小モック（ツール実行器・ツール一覧・モデル名・セッション ID など）。
 function createConfig() {
   const toolExecutor = new StreamingToolExecutor();
   return {
@@ -52,6 +65,8 @@ function createConfig() {
   };
 }
 
+// 【補足】1 ターン分のレビュー入力を作る。turn 番号から一意な message UUID と parentRequestId を作るので、
+// 同じターンの二重処理防止（最後に処理した UUID の記録）に引っかからない。
 function createContext(turn: number): SkillEvolutionTurnContext {
   return {
     prompt: 'short',
@@ -71,6 +86,12 @@ function createContext(turn: number): SkillEvolutionTurnContext {
 
 type ReviewForkJob = Parameters<SkillEvolutionForkRunner['run']>[0];
 
+// 【補足】分岐エージェント実行役（runner）の偽物を作る。
+// - beforeRun: 渡された job（プロンプト・ツール登録・customContext 等）を覗いたり、待たせたりするためのフック
+// - emitCompletion: false なら完了情報（使用量・リクエスト ID）の通知を省略する
+// - error: 完了通知の後に例外を投げ、モデル呼び出し失敗を再現する
+// - textContent: 分岐エージェントの最終テキスト（既定は提案なしの JSON）
+// `satisfies` は「型に適合するか検査しつつ、推論された具体的な型（vi.fn の型）を保つ」ための TypeScript の構文。
 function createRunner(
   options: {
     completion?: ForkedAgentCompletion;
@@ -96,6 +117,7 @@ function createRunner(
   } satisfies SkillEvolutionForkRunner;
 }
 
+// 【補足】分岐エージェントの完了情報（モデル・リクエスト ID・トークン使用量）の標準形。
 function createCompletion(): ForkedAgentCompletion {
   return {
     model: 'test-model',
@@ -113,6 +135,7 @@ function createCompletion(): ForkedAgentCompletion {
   };
 }
 
+// 【補足】2 回のモデルリクエストに課金クレジット（1.25 と 0.75、合計 2）が付いた完了情報。使用量の集計テストで使う。
 function createMeteredCompletion(): ForkedAgentCompletion {
   const completion = createCompletion();
   return {
@@ -152,6 +175,10 @@ function createMeteredCompletion(): ForkedAgentCompletion {
 }
 
 describe('SkillEvolutionReviewService', () => {
+  // 【補足】レビュー用プロンプトに、確立されたレビュー基準（ユーザーが何度も訂正した、「今後はこうして」と言った、
+  // 再利用できる手順が出てきた、既存スキルが実行時に拡張された 等）がすべて含まれることを確認する。
+  // \u4ee5... は中国語「以后都这样做（今後はずっとこうして）」「下次注意（次から気をつけて）」の Unicode エスケープ。
+  // hostReviewApproved: true はホスト側がレビュー実行を承認済み（スコア判定を飛ばす）の意味。
   it('applies the established skill review criteria', async () => {
     const service = new SkillEvolutionReviewService(createConfig() as never);
     service.configure({});
@@ -186,6 +213,8 @@ describe('SkillEvolutionReviewService', () => {
     expect(reviewPrompt).not.toContain('skill_suggest');
   });
 
+  // 【補足】runner を渡さない既定経路では runForkedAgent が使われ、親会話のモデル選択（parentSelection）と
+  // ターンの customContext がそのまま分岐リクエストへ渡ること、modelResolution という別名では渡さないことを確認する。
   it('forwards the parent selection and turn customContext into the forked review request', async () => {
     forkMocks.runForkedAgent.mockResolvedValue({
       messages: [],
@@ -223,6 +252,7 @@ describe('SkillEvolutionReviewService', () => {
     );
   });
 
+  // 【補足】独自 runner を使う場合も job に customContext が含まれること。
   it('includes customContext in a custom runner job', async () => {
     const service = new SkillEvolutionReviewService(createConfig() as never);
     service.configure({});
@@ -245,6 +275,9 @@ describe('SkillEvolutionReviewService', () => {
     expect(observed).toEqual({ tenant: 'custom-runner' });
   });
 
+  // 【補足】プロンプトの指示順序の確認: まず親会話に既に入っているスキル指示と実行の記録を主な根拠にし、
+  // 足りないときだけ有効なスキルのディレクトリを読む。各スキルは source=user なら writable（書き換え可）、
+  // built-in なら read-only と表示される。他のスキルディレクトリを読まない・ファイルを変更しない、という制約も含む。
   it('treats active skill roots as an optional fallback after conversation evidence', async () => {
     const service = new SkillEvolutionReviewService(createConfig() as never);
     service.configure({});
@@ -305,6 +338,7 @@ describe('SkillEvolutionReviewService', () => {
     expect(reviewPrompt).not.toContain('Read the listed skill roots only.');
   });
 
+  // 【補足】SDK ホストが独自プロンプトを設定しても、基本のレビュー基準（Strong signals など）は置き換えずに残す。
   it('keeps the baseline review criteria when the SDK host provides a custom prompt', async () => {
     const service = new SkillEvolutionReviewService(createConfig() as never);
     service.configure({
@@ -332,6 +366,8 @@ describe('SkillEvolutionReviewService', () => {
     );
   });
 
+  // 【補足】レビュー用モデルに見せるツール定義は、親リクエストのツールスキーマ（cacheSafeQuerySnapshot.toolSchemas）と同一にする。
+  // 【推測】親と同じプロンプト接頭辞にすることでプロンプトキャッシュを再利用するため（cache-safe という名前から）。
   it('advertises the completed parent request tool schemas to the review model', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const parentToolSchemas: CacheSafeQuerySnapshot['toolSchemas'] = [
@@ -373,6 +409,7 @@ describe('SkillEvolutionReviewService', () => {
     expect(results.at(-1)?.status).toBe('no_change');
   });
 
+  // 【補足】モデルの最終 JSON 応答から提案を取り出し、検証済みの提案として status='suggested' で通知する。
   it('returns validated suggestions from the review model final JSON response', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -413,6 +450,8 @@ describe('SkillEvolutionReviewService', () => {
     });
   });
 
+  // 【補足】update（既存スキルの更新）提案は、現在有効でかつユーザー所有（source='user'）で書き換え可能なスキルに限る。
+  // built-in・plugin・project・所有者不明のスキルへの更新提案は捨てる。名前の大文字小文字は区別しない（'DoCx' は 'docx' と一致）。
   it('keeps update suggestions only for effective writable user skills', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -495,6 +534,8 @@ describe('SkillEvolutionReviewService', () => {
     });
   });
 
+  // 【補足】create（新規作成）提案は、既存のスキル名（有効・無効を問わず existingSkillNames に含まれるもの）と重なる場合は捨てる。
+  // 新しい名前の提案だけが残る。既存スキルを新規作成で上書きしてしまう事故を防ぐ。
   it('rejects create suggestions that reuse any active skill name', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -562,6 +603,8 @@ describe('SkillEvolutionReviewService', () => {
     });
   });
 
+  // 【補足】分岐エージェントが複数回モデルを呼んだ場合、各リクエストのクレジット（1.25 + 0.75 = 2）を
+  // usage.credits に合算する。結果のトップレベルに credits を置かないこと。
   it('aggregates multi-request fork credits into result usage', async () => {
     const config = createConfig();
     const results: SkillEvolutionReviewResult[] = [];
@@ -595,6 +638,8 @@ describe('SkillEvolutionReviewService', () => {
     expect(results.at(-1)).not.toHaveProperty('credits');
   });
 
+  // 【補足】分岐エージェントがスキルファイルを調べる途中の発言（'I will inspect the skill.'）と最終 JSON が
+  // 連結された textContent ではなく、最後のアシスタントメッセージだけを JSON として解析することを確認する。
   it('parses only the final assistant response after skill inspection turns', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -679,6 +724,7 @@ describe('SkillEvolutionReviewService', () => {
     });
   });
 
+  // 【補足】モデル出力が JSON として不正なら、リトライせず status='failed' とし、リクエスト ID と使用量は記録する（課金の追跡のため）。
   it('reports malformed model output with its request ids and usage without retrying', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -704,6 +750,7 @@ describe('SkillEvolutionReviewService', () => {
     expect(results.at(-1)).not.toHaveProperty('credits');
   });
 
+  // 【補足】skillName や summary が空（空白のみ含む）の提案は不正として扱い、failed・提案なしにする。
   it('rejects suggestions with empty required text fields', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -736,6 +783,8 @@ describe('SkillEvolutionReviewService', () => {
     });
   });
 
+  // 【補足】不正出力で失敗した直後のターンでも、すぐ再実行せずクールダウン（既定 10 分）を適用して skipped にする。
+  // reviewThreshold: 1 で、スコアのしきい値は毎ターン超える設定にしている。
   it('applies cooldown after malformed output instead of forking again next turn', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -757,6 +806,7 @@ describe('SkillEvolutionReviewService', () => {
     expect(results.at(-1)).toMatchObject({ reason: 'cooldown' });
   });
 
+  // 【補足】モデル呼び出し自体が失敗した場合も、理由・リクエスト ID・使用量を残して failed とし、次ターンはクールダウンになる。
   it('applies cooldown and preserves usage after a failed model request', async () => {
     const config = createConfig();
     const results: SkillEvolutionReviewResult[] = [];
@@ -788,6 +838,8 @@ describe('SkillEvolutionReviewService', () => {
     });
   });
 
+  // 【補足】ホスト承認なしの場合、ターンごとにスコア（ユーザー文字数・ターン数・ツール呼び出し数などから算出）を積み上げ、
+  // 既定のしきい値 8 に達した 8 ターン目で初めて分岐エージェントを起動する。それまでは skipped。
   it('accumulates the built-in review score across turns before starting a fork', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -820,6 +872,8 @@ describe('SkillEvolutionReviewService', () => {
     });
   });
 
+  // 【補足】hostReviewApproved: true の場合は、組み込みのスコアとクールダウンを使わず毎回レビューする。
+  // 結果に reviewScore プロパティ自体が含まれないことも確認する（'reviewScore' in result が false）。
   it('uses an approved host gate instead of the built-in score and cooldown', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -851,6 +905,7 @@ describe('SkillEvolutionReviewService', () => {
     expect(results.every((result) => !('reviewScore' in result))).toBe(true);
   });
 
+  // 【補足】ホスト承認のレビューは、分岐エージェントが何度失敗しても受け付け続ける（失敗で永久停止しない）。
   it('continues accepting host-approved reviews after repeated fork failures', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -876,6 +931,11 @@ describe('SkillEvolutionReviewService', () => {
     expect(results.every((result) => result.status === 'failed')).toBe(true);
   });
 
+  // 【補足】同時実行の制御（single-flight）: レビュー実行中に来たターンは待たされ、待ちの間に複数来たら最新のものだけを実行する。
+  // 手順:
+  // 1. ターン 1 のレビューを beforeRun で止めておく（firstReviewBlocked が resolve されるまで待機）。
+  // 2. その間にターン 2、ターン 3 を投入 → どちらもまだ実行されない。ターン 2 は 3 に置き換えられる。
+  // 3. ターン 1 を解放 → ターン 3 だけが実行され、結果はターン 1 と 3 の 2 件。
   it('keeps its own single-flight queue and reviews only the latest pending turn', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -926,6 +986,7 @@ describe('SkillEvolutionReviewService', () => {
     ]);
   });
 
+  // 【補足】Date.now を差し替えて時刻を制御し、前回レビューから 600,000ms（10 分）未満なら実行せず、ちょうど 10 分で実行されることを確認する。
   it('waits ten minutes after a review before allowing another fork', async () => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
     try {
@@ -944,6 +1005,7 @@ describe('SkillEvolutionReviewService', () => {
     }
   });
 
+  // 【補足】設定した reviewThreshold（ここでは 2）が既定値 8 の代わりに使われること。
   it('uses the configured review threshold', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {
@@ -966,6 +1028,7 @@ describe('SkillEvolutionReviewService', () => {
     expect(results.at(-1)?.reviewScore).toBe(2);
   });
 
+  // 【補足】クールダウン中もスコアは積み上がるが、報告値は上限 10（MAX_SKILL_EVOLUTION_REVIEW_SCORE）で頭打ちになる。
   it('caps the reported review score while cooldown defers another fork', async () => {
     const results: SkillEvolutionReviewResult[] = [];
     const service = new SkillEvolutionReviewService(createConfig() as never, {

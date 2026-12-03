@@ -21,12 +21,27 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+// 【補足】このファイルの役割: JdbcCsiApplicationProgress.lock()（persistence/.../JdbcCsiApplicationProgress.java）の単体テスト。
+// lock() は「元の（original）CSI アプリケーションの続きとして処理してよいか」を DB 行ロック付きで判定し、
+// 退役（CSI_RETIREMENT）が進行中なら決着期限（settlement deadline）付きの Continuation を返す。
+// - DB はインメモリ H2（MySQL 互換モード）を毎テスト新規作成し、ManagedSchema.initialize() でスキーマを作る。
+// - source() が登録済み CSI ストレージ・所有者行・READY のランタイムバインディングを 1 組投入し、
+//   retire() が ma_operation に「SETTLING 段階の退役操作」行を追加して所有者行を DRAINING にする。
+// - 各テストは UPDATE で 1 項目ずつ改ざんし、lock() が 409 相当の RuntimeBrokerException で拒否すること、
+//   そして自動修復（repair）せず拒否するだけであることを確かめる。
+// - 本番の呼び出し元: JdbcCsiActivationAdmission、WorkspaceCsiReservationStore など（JdbcCsiApplicationProgress.java 冒頭参照）。
 class CsiApplicationProgressTest {
+    // 【補足】テスト用の固定値。ALIAS は ma_storage の alias_key（登録キー）、PHYSICAL は物理ストレージキー（64 桁 16 進）、
+    // BINDING はランタイムバインディング ID、RESERVATION は CSI 予約 ID。
     private static final String ALIAS = "ec77f5fe1b4225e8f8203d59b5858eb235f9155261c440efaa02efd5513bd2df";
     private static final String PHYSICAL = "a".repeat(64);
     private static final String BINDING = "original-binding";
     private static final String RESERVATION = "cfd417c7-f9dc-450d-b880-5667c7a5b029";
 
+    // 【補足】退役が始まっていない READY 状態の検証:
+    // - 自動コミット有効（トランザクション外）では行ロックの意味がないため拒否される。
+    // - トランザクション内なら成功し、退役前なので sealedBindingVersion は null。
+    // - 所有者行の binding_id を別物に書き換えると、所有者が一致しないため拒否される。
     @Test
     void readyOriginalNeedsMatchingRegistrationAndHolderButNoRetirement() throws Exception {
         var source = source();
@@ -42,6 +57,9 @@ class CsiApplicationProgressTest {
         }
     }
 
+    // 【補足】所有者行の csi_revision が進んでいる（＝後から別の保持者が所有権を得た）場合、
+    // 元のアプリケーションとして続行する権限は得られないことを検証する。退役前（revision 4）でも、
+    // 退役後に revision を 5 へずらした場合でも拒否される。古い処理が新しい所有者の領域を操作する事故を防ぐ。
     @Test
     void aLaterHolderCannotGainOriginalApplicationAuthority() throws Exception {
         var source = source();
@@ -57,6 +75,11 @@ class CsiApplicationProgressTest {
         }
     }
 
+    // 【補足】退役中（SETTLING）の Continuation の制約を検証する:
+    // - sealedBindingVersion は退役 identity に記録した 7 が返る。
+    // - requireCurrentTime() は lock() と同じ接続でなければ拒否（別トランザクションでの流用を防ぐ）。
+    // - requireLease() はリース期限が決着期限（ceiling、不変の上限）を超える、または既に過去なら拒否。
+    // - rollback で行ロックが解放された後は、退役行も消えるため lock() 自体が拒否される。
     @Test
     void settlingUsesImmutableCeilingAndTheOriginalConnection() throws Exception {
         var source = source();
@@ -76,6 +99,12 @@ class CsiApplicationProgressTest {
         }
     }
 
+    // 【補足】進捗レコードの不整合をすべて拒否することを検証する:
+    // 1. 開始から 301 秒経過（決着期限 300 秒を超過）した退役 → 拒否。
+    // 2. 進捗形式/版の欠落・不一致、段階が SETTLING 以外（FROZEN/CUT/DRAINED）、期限値の改ざん、
+    //    凍結リクエスト・cut ハッシュ・最終レシートが既に書かれている（＝次段階に進んだ）状態 → 各々拒否。
+    //    Savepoint で 1 項目ずつ変更→検証→巻き戻しを繰り返す。
+    // 3. 最後に元の状態では成功することを確認し、拒否時に DB を勝手に直していない（Without Repair）ことも示す。
     @Test
     void expiredDeadlineAndMissingPartialOrFrozenProgressRefuseWithoutRepair() throws Exception {
         var source = source();
@@ -99,6 +128,8 @@ class CsiApplicationProgressTest {
         }
     }
 
+    // 【補足】登録情報（storage_id・登録リビジョン・予約 ID）や退役操作の不変 ID（operation_id・phase）を
+    // 差し替えると拒否されることを検証する。別のストレージ／別の退役操作を「元のもの」と誤認しないための保証。
     @Test
     void registrationAndImmutableRetirementIdentityCannotBeSubstituted() throws Exception {
         var source = source();
@@ -120,6 +151,8 @@ class CsiApplicationProgressTest {
         }
     }
 
+    // 【補足】lock() に渡す「元のアプリケーション」の情報を組み立てる。draining=true なら退役中（DRAINING）、
+    // false なら稼働中（READY）のバインディングとして扱う。9 はレコード版、2L は操作世代【推測】。
     private static JdbcCsiFilesRetirementGuard.Original original(boolean draining) {
         var context = new ContextBinding("tenant", "workspace", 1, "storage", ".", CsiFilesRetirementProfile.CONTEXT_CONFIG_REF, 1);
         var request = CsiFilesRetirementProfile.request(context, "/workspace", "2815c6b8-468c-449a-869a-8794b0d52fca");
@@ -131,6 +164,11 @@ class CsiApplicationProgressTest {
         return retire(connection, started, 1);
     }
 
+    // 【補足】退役開始を DB 上に再現するヘルパー。手順:
+    // 1. 予約情報と退役 identity（操作 ID・封印済みバインディング版 7・リース情報・開始時刻など）を JSON 化。
+    // 2. ma_storage_owner を DRAINING にし、csi_revision を CsiOwnershipRevision.next() で 1 つ進める。
+    // 3. ma_operation に CSI_RETIREMENT 行（進捗形式 qwen-csi-application-retirement/1、段階 SETTLING）を INSERT。
+    // 戻り値は決着期限（開始時刻 + 300_000 ms = 5 分）のエポックミリ秒。
     private static long retire(Connection connection, Instant started, long revision) throws Exception {
         var reservation = Map.of("phase", "RESERVED", "revision", revision, "reservationId", RESERVATION,
                 "registrationKey", ALIAS, "registrationRevision", 1, "bindingId", BINDING,
@@ -183,6 +221,10 @@ class CsiApplicationProgressTest {
         return deadline;
     }
 
+    // 【補足】テストごとに独立した H2 インメモリ DB（URL に UUID を含める）を作り、初期データを投入する。
+    // DB_CLOSE_DELAY=-1 で接続が全部閉じても DB を保持し、MODE=MySQL で本番 MySQL の SQL 方言に寄せる。
+    // 投入データ: 登録済み CSI ストレージ（ma_storage）、RESERVED の所有者行（ma_storage_owner）、
+    // READY のランタイムバインディング（ma_runtime_binding）。
     private static JdbcDataSource source() throws Exception {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:application-" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE");

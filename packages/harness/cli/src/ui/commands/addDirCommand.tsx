@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スラッシュコマンド /add-dir の実装。カレント以外のディレクトリを
+// 「ワークスペース（エージェントが読み書きしてよい範囲）」に追加し、信頼済みとして扱う。
+//   - /add-dir <path>: パスを検証 → AddDirTrustSelector で信頼方法を選択 → 追加
+//   - /add-dir（引数なし）: AddWorkspaceDirectory ダイアログでパス入力と信頼方法の選択をまとめて行う
+//   - /add-dir list: 現在のワークスペースディレクトリ一覧を表示
+// 追加後はスキル（skills）を再読み込みし、そのディレクトリ内のスキルを次のコマンドから使えるようにする。
+// services/BuiltinCommandLoader.ts で組み込みコマンドとして登録される。
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import React from 'react';
@@ -20,9 +27,13 @@ import {
 } from './AddDirTrustSelector.js';
 import { AddWorkspaceDirectory } from '../components/permissions/AddWorkspaceDirectory.js';
 
+// 【補足】スキル再読み込みの待ち時間に関する定数:
+// - PENDING_DELAY: 100ms 以上かかったら「Refreshing skills...」の進行中表示を出す（一瞬で終わる場合はチラつかせない）
+// - TIMEOUT: 3 秒待っても終わらなければコマンドの待機を打ち切る（再読み込み自体は裏で続く）
 const RESOURCE_RELOAD_PENDING_DELAY_MS = 100;
 const RESOURCE_RELOAD_TIMEOUT_MS = 3000;
 
+// 【補足】サブコマンド /add-dir list。WorkspaceContext に登録済みのディレクトリを列挙して表示する。
 const listSubCommand: SlashCommand = {
   name: 'list',
   description: 'List all directories currently in the workspace context',
@@ -69,6 +80,13 @@ async function performAddDirectory(
   const config = context.services.agentContext?.config;
   if (!config) return;
 
+  // 【補足】スキルを再読み込みし、完了したら true、タイムアウト・失敗なら false を返す内部関数。
+  // 手順:
+  //   1. 100ms 後に、他の進行中表示がなければ「Refreshing skills...」を表示するタイマーを仕掛ける
+  //   2. Promise.race で「reloadSkills() の完了」と「3 秒タイムアウト」の早い方を待つ
+  //   3. 完了していればコマンド一覧も更新（新スキルがスラッシュコマンドとして使えるようになる）
+  //   4. finally で両タイマーを解除し、自分が出した進行中表示だけを消す
+  // 戻り値は後段で「完了メッセージを出すか」の判定に使われる。
   const reloadDirectoryResources = async (): Promise<boolean> => {
     let pendingItemSet = false;
     let reloadTimeout: ReturnType<typeof setTimeout> | undefined;
@@ -158,6 +176,10 @@ async function performAddDirectory(
     );
   }
 
+  // 【補足】永続化する場合は、先に settings.local.json（Local スコープ）の
+  // permissions.additionalDirectories に追記する。updateValue は現在値を受け取って新しい値を返す
+  // 更新関数を取る。既存値が配列でない・文字列以外を含む場合に備えて型ガードで文字列だけ残し、
+  // 重複追加は避ける。保存に失敗（saved が false）したらワークスペースにも追加せず中断する。
   if (effectiveChoice === 'persist') {
     const saved = context.services.settings.updateValue(
       SettingScope.Local,
@@ -176,6 +198,7 @@ async function performAddDirectory(
     if (!saved) return;
   }
 
+  // 【補足】ワークスペース（ツールがファイルにアクセスしてよい範囲）に登録する。
   try {
     config.getWorkspaceContext().addDirectory(resolvedPath);
   } catch (err) {
@@ -211,6 +234,8 @@ async function performAddDirectory(
 
   const resourcesReloaded = await reloadDirectoryResources();
 
+  // 【補足】成功メッセージは、再読み込みが完了し、かつ要求どおりの信頼方法になった場合だけ出す。
+  // 'persist' が 'memory' に格下げされた場合は既に警告を出しているため、重ねて表示しない。
   if (resourcesReloaded && effectiveChoice === choice) {
     context.ui.addItem(
       {
@@ -225,6 +250,8 @@ async function performAddDirectory(
   }
 }
 
+// 【補足】/add-dir 本体。completion は引数入力中のディレクトリ名補完、
+// showCompletionLoading: false は補完中のローディング表示を出さない指定。
 export const addDirCommand: SlashCommand = {
   name: 'add-dir',
   description: 'Add a directory to the workspace context',
@@ -250,6 +277,9 @@ export const addDirCommand: SlashCommand = {
     // trust-choice step, so the user can pick everything in one place.
     // パスが省略されたら AddWorkspaceDirectory ダイアログを開く。
     // ディレクトリ名を補完しながらパスを入力し、信頼するかどうかも同じ画面で選べる。
+    // 【補足】ダイアログの操作はコールバックで届くため、new Promise で包み、
+    // 送信（onSubmit）かキャンセル（onCancel）のどちらかで resolve するまでコマンドを待機させる。
+    // `void` は「Promise の結果を意図的に待たない」ことを示す書き方（lint の未処理 Promise 警告対策）。
     if (!trimmed) {
       await new Promise<void>((resolve) => {
         context.ui.setCustomDialog(
@@ -298,6 +328,7 @@ export const addDirCommand: SlashCommand = {
       const absolutePath = isNetwork
         ? trimmed
         : path.resolve(config.getTargetDir(), resolvePath(trimmed));
+      // 【補足】存在しない・ディレクトリでない場合は例外を投げ、下の catch でエラー表示に変換する。
       if (!fs.existsSync(absolutePath)) {
         throw new Error(`Directory does not exist: ${absolutePath}`);
       }
@@ -322,6 +353,7 @@ export const addDirCommand: SlashCommand = {
       return;
     }
 
+    // 【補足】信頼方法の選択ダイアログを出し、選択結果（閉じた場合は null）を Promise で受け取る。
     const choice = await new Promise<AddDirTrustChoice | null>((resolve) => {
       context.ui.setCustomDialog(
         React.createElement(AddDirTrustSelector, {

@@ -4,6 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` で起動したデーモン（daemon、常駐 HTTP サーバー）を
+// 外部から操作するための、SDK 側の HTTP クライアント本体。
+// - `DaemonClient`: デーモン全体（主ワークスペース = primary workspace）向けの API。
+//   セッション作成・プロンプト送信・SSE イベント購読・権限（permission）応答・MCP / スキル /
+//   拡張機能 / 設定 / Git / ファイル操作など、デーモンの REST ルート 1 つにつき 1 メソッドを持つ
+//   巨大なファサード（facade）クラス。
+// - `WorkspaceDaemonClient`: `client.workspaceById()` / `workspaceByCwd()` で得られる、
+//   特定ワークスペースに限定した（`/workspaces/:id/...` 形式の）API 群。
+// - 実際の通信は `DaemonTransport`（既定は `RestSseTransport`。ACP の WebSocket / HTTP 版もある）に
+//   委譲し、タイムアウト・中断（AbortSignal）・エラー変換（`DaemonHttpError`）は
+//   このファイルの `fetchWithTimeout()` / `failOnError()` / `jsonRequest()` に集約している。
+// - 主な利用者: packages/sdk-typescript/src/daemon/DaemonSessionClient.ts（セッション単位のラッパー）、
+//   negotiateTransport.ts、packages/web-shell/client/daemon/（Web Shell UI）、daemon-mcp/serve-bridge など。
+// - Java でいえば「OkHttp で書いた API クライアントクラス」に近いが、戻り値はすべて Promise（非同期）で、
+//   リクエスト/レスポンスの形は interface（構造的型付け）で表している。
+// - 新しいデーモンの機能は `capabilities().features` の文字列タグで告知される。古いデーモンとの
+//   互換性のため、多くのメソッドは「呼ぶ前に該当タグを確認（pre-flight）せよ」と注記している。
 import type {
   ManagedPackagePreparationRequest,
   ManagedPackagePreparation,
@@ -380,6 +397,10 @@ const WORKSPACE_MEMORY_REMEMBER_PATH = '/workspace/memory/remember';
 const WORKSPACE_MEMORY_FORGET_PATH = '/workspace/memory/forget';
 const WORKSPACE_MEMORY_DREAM_PATH = '/workspace/memory/dream';
 
+// 【補足】ワークスペースの成果物ライブラリ（artifact library）ストリームの SSE イベント 1 件を検証して
+// 型付きイベントに変換する。`workspaceArtifactLibraryStream()` から呼ばれる。
+// バージョン `v` が 1 でない・必須フィールドの型が違うなど、想定外の形なら undefined を返して捨てる
+// （デーモンが不正なデータを返しても UI 側に壊れた値を流さないための防御）。
 function parseArtifactLibraryStreamEvent(
   eventName: string | undefined,
   data: Record<string, unknown>,
@@ -495,6 +516,9 @@ function parseArtifactLibraryStreamEvent(
   }
 }
 
+// 【補足】セッション内コンテンツ生成（generateSessionContent 等）のストリームイベント 1 件を検証する。
+// `started` / 途中経過 / 完了などの種類ごとに必須フィールド（requestId, model, トークン数など）を
+// チェックし、形が合わなければ undefined を返して無視する。
 function parseSessionGenerationEvent(
   value: unknown,
 ): DaemonSessionGenerationEvent | undefined {
@@ -568,18 +592,35 @@ function parseSessionGenerationEvent(
  * so applications that want daemon-mode (cross-client attach, shared MCP
  * pool, network reachability) can opt in without disturbing the existing
  * `query()` flow that subprocess-mode users rely on.
+ *
+ * 日本語
+ * `qwen serve` デーモン向けの SDK 側 HTTP クライアント。`ProcessTransport` の兄弟にあたる。
+ * ProcessTransport は `qwen --input-format stream-json` を実行する子プロセスを標準入出力（stdio）で
+ * 操作するのに対し、DaemonClient はデーモンの HTTP ルート（POST /session、
+ * POST /session/:id/prompt、GET /session/:id/events など）を呼び出し、ACP 形式のイベントを返す。
+ *
+ * 両者は互換ではない — 話すプロトコルが異なる（stream-json と ACP NDJSON）。DaemonClient を
+ * ProcessTransport の隣に置くことで、デーモンモード（複数クライアントからの同一セッション接続、
+ * 共有 MCP プール、ネットワーク越しの到達性）を使いたいアプリはそれを選べ、サブプロセスモードの
+ * 利用者が依存している既存の `query()` の流れは乱さない。
+ * 【補足】ここで定義している `DaemonClientOptions` は `new DaemonClient(opts)` に渡す設定オブジェクト。
  */
 export interface DaemonClientOptions {
-  /** Daemon base URL (e.g. `http://127.0.0.1:4170`). Trailing slash is stripped. */
+  /** Daemon base URL (e.g. `http://127.0.0.1:4170`). Trailing slash is stripped. （デーモンのベース URL（例: `http://127.0.0.1:4170`）。末尾のスラッシュは取り除かれる） */
   baseUrl: string;
-  /** Bearer token; required for non-loopback daemon binds. */
+  /** Bearer token; required for non-loopback daemon binds. （Bearer トークン。ループバック以外のアドレスで待ち受けるデーモンでは必須） */
   token?: string;
-  /** Attribution for Qwen subscription browser links. Defaults to desktop on the daemon. */
+  /** Attribution for Qwen subscription browser links. Defaults to desktop on the daemon. （Qwen サブスクリプションのブラウザリンクに付ける流入元の属性。デーモン側の既定は desktop） */
   subscriptionPaywallScene?: 'cli' | 'desktop' | 'plugin';
   /**
    * Override the global `fetch` for tests. Defaults to `globalThis.fetch`.
    * Note: AbortController/AbortSignal must be Node-native for the default
    * to work (jsdom's polyfill is incompatible with undici).
+   *
+   * 日本語
+   * テスト用にグローバルの `fetch` を差し替える。既定は `globalThis.fetch`。
+   * 注意: 既定の fetch を使う場合、AbortController / AbortSignal は Node ネイティブのものである必要がある
+   * （jsdom のポリフィル（polyfill）は undici と互換性がない）。
    */
   fetch?: typeof globalThis.fetch;
   /**
@@ -597,6 +638,19 @@ export interface DaemonClientOptions {
    * daemon's advertised session budget instead, and use this value only when
    * it is set explicitly.
    * Defaults to 30s. Set to `0` or `Infinity` to disable.
+   *
+   * 日本語
+   * 1 回のリクエストごとのタイムアウト（ミリ秒）。短時間で終わるメソッド（`health`、`capabilities`、
+   * `listWorkspaceSessions`、読み取り専用のステータス系ルート、`setSessionModel`、`cancel`、
+   * `respondToPermission`）に適用され、応答しないデーモンが呼び出し側を無期限にブロックしないようにする。
+   * `prompt()` には **適用しない** — モデル呼び出しとツール実行のターンは数分かかり得るため、prompt は
+   * 明示的に `fetchTimeoutMs` を迂回する。キャンセルは任意引数の `signal` で行う。
+   * ストリーミング（`subscribeEvents`）も、長時間開きっぱなしの SSE 本体には適用しないが、
+   * 最初の接続フェーズ（リクエスト送信 → ヘッダー受信まで）には `fetchTimeoutMs` を適用する。
+   * ACP 子プロセスのハンドシェイクを待つルート（`createOrAttachSession`、`resetWorktreeSession`、
+   * セッション復元）は、デーモンが告知するセッション予算（session budget）から自分でタイムアウトを決め、
+   * この値は明示的に設定された場合にだけ使う。
+   * 既定は 30 秒。`0` または `Infinity` で無効化。
    */
   fetchTimeoutMs?: number;
   /**
@@ -605,6 +659,13 @@ export interface DaemonClientOptions {
    * SSE wait finishes. Defaults to 5. Set to `0` or `Infinity` to
    * disable; `null` is accepted for direct
    * `/capabilities.limits` passthrough.
+   *
+   * 日本語
+   * セッションごとに、受け付け済みだが未完了のローカル `prompt()` 呼び出し数の上限。
+   * 202 を返すデーモンでは、一時的な SSE 待ちが終わるまで枠（slot）を保持し続ける。
+   * 既定は 5。`0` または `Infinity` で無効化。`/capabilities.limits` の値をそのまま渡せるよう
+   * `null` も受け付ける。
+   * 【補足】上限超過時は `DaemonPendingPromptLimitError` を投げる（`reservePromptSlot()` 参照）。
    */
   maxPendingPromptsPerSession?: number | null;
   /**
@@ -614,16 +675,31 @@ export interface DaemonClientOptions {
    * `AcpHttpTransport` to use JSON-RPC over WebSocket or HTTP. Rewind APIs
    * intentionally use direct REST even when an ACP transport is configured so
    * owner routing and strict mutation authentication remain authoritative.
+   *
+   * 日本語
+   * 差し替え可能なトランスポート（transport、通信層）。省略すると `RestSseTransport` が自動生成される —
+   * これにより既存の REST + SSE の挙動を呼び出し側の変更なしで維持する。`AcpWsTransport` や
+   * `AcpHttpTransport` を渡すと WebSocket / HTTP 上の JSON-RPC を使う。巻き戻し（rewind）API は、
+   * ACP トランスポートが設定されていても意図的に直接 REST を使う。これはオーナー（owner）への
+   * ルーティングと厳格な変更系認証（strict mutation authentication）を確実に効かせるため。
    */
   transport?: DaemonTransport;
 }
 
+// 【補足】以下はタイムアウトなどの定数群。値の多くはデーモン側（packages/cli/src/serve/ や
+// acp-bridge）の期限と揃えてあり、「サーバー側の期限 + 余裕（headroom）」にすることで、
+// デーモンがまだ処理中なのにクライアントが先に諦めてしまう競合を防いでいる。
 const DEFAULT_SESSION_LIST_PAGE_SIZE = 20;
 
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 const CAPABILITY_PREFLIGHT_TTL_MS = 60_000;
 // Provider mutations persist before their bounded runtime sync. A default
 // client deadline could report failure while the daemon still completes it.
+//
+// 日本語
+// プロバイダー（provider）の変更は、上限付きのランタイム同期より前に永続化される。
+// クライアント側に既定の期限を設けると、デーモンは処理を完了させているのにクライアントは失敗と
+// 報告してしまう可能性がある（そのため既定は 0 = タイムアウトなし）。
 const DEFAULT_PROVIDER_MUTATION_TIMEOUT_MS = 0;
 const SUBSCRIPTION_ACTIVATION_TIMEOUT_MS = 65_000;
 const DEFAULT_SESSION_RESTORE_TIMEOUT_MS = 70_000;
@@ -633,15 +709,16 @@ const GITHUB_SETUP_DEFAULT_TIMEOUT_MS = 90_000;
 const CHANNEL_NOTIFY_DEFAULT_TIMEOUT_MS = 35_000;
 // Keep in sync with DEFAULT_ENSURE_TIMEOUT_MS in
 // packages/cli/src/serve/workspace-runtime-coordinator.ts.
+// packages/cli/src/serve/workspace-runtime-coordinator.ts の DEFAULT_ENSURE_TIMEOUT_MS と値を揃えること。
 const WORKSPACE_RUNTIME_ENSURE_SERVER_DEADLINE_MS = 60_000;
 const WORKSPACE_RUNTIME_ENSURE_CLIENT_HEADROOM_MS = 2_000;
 const WORKSPACE_RUNTIME_ENSURE_TIMEOUT_MS =
   WORKSPACE_RUNTIME_ENSURE_SERVER_DEADLINE_MS +
   WORKSPACE_RUNTIME_ENSURE_CLIENT_HEADROOM_MS;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-// Keep in sync with acp-bridge bridge.ts and CLI serve/server.ts.
+// Keep in sync with acp-bridge bridge.ts and CLI serve/server.ts. （acp-bridge の bridge.ts と CLI の serve/server.ts と値を揃えること）
 const DEFAULT_MAX_PENDING_PROMPTS_PER_SESSION = 5;
-// Server deadline + headroom so the client never races the daemon's own budget.
+// Server deadline + headroom so the client never races the daemon's own budget. （サーバー側の期限 + 余裕時間にして、クライアントがデーモン自身の予算と競合しないようにする）
 const MCP_RESTART_DEFAULT_TIMEOUT_MS =
   MCP_RESTART_SERVER_DEADLINE_MS + MCP_RESTART_CLIENT_HEADROOM_MS;
 const CLIENT_ID_HEADER = 'X-Qwen-Client-Id';
@@ -655,6 +732,8 @@ function channelEventsQuerySuffix(
   if (query?.types?.length) params.set('type', query.types.join(','));
   // One parameter per name: a Channel name may contain a comma, so a joined
   // list could not be split back into the names the caller asked for.
+  // 名前ごとに 1 つのクエリパラメータにする: チャネル（Channel）名にはカンマが含まれ得るので、
+  // カンマ区切りで連結すると、呼び出し側が指定した名前に分割し直せなくなる。
   for (const channel of query?.channels ?? [])
     params.append('channel', channel);
   if (query?.since !== undefined) params.set('since', query.since);
@@ -697,6 +776,9 @@ function normalizePermissionRuleInput(rule: string): string {
   return trimmed;
 }
 
+// 【補足】`maxPendingPromptsPerSession` オプションを正規化する。undefined → 既定値 5、
+// null / 0 / Infinity → Infinity（上限なし）、負数や小数 → TypeError。
+// コンストラクタと、DaemonSessionClient 等が `/capabilities.limits` の値を渡すときに使われる。
 export function normalizePendingPromptLimit(
   value: number | null | undefined,
 ): number {
@@ -716,6 +798,12 @@ export function normalizePendingPromptLimit(
  * end-anchored), but CodeQL's ReDoS detector flags any `\/+$` pattern as a
  * polynomial-regex risk on attacker-controlled input. Hand-rolling the loop
  * sidesteps the rule entirely.
+ *
+ * 日本語
+ * ベース URL 末尾のスラッシュを、正規表現を使わず単純な文字列操作で取り除く。素直に書けば
+ * `replace(/\/+$/, '')` だが、これは末尾アンカー付きなので実際は線形時間で動く。しかし CodeQL の
+ * ReDoS 検出器は `\/+$` というパターンを「攻撃者が制御できる入力に対する多項式時間の正規表現リスク」として
+ * 一律に警告する。ループを手書きすることでこのルール自体を回避している。
  */
 function stripTrailingSlashes(url: string): string {
   let end = url.length;
@@ -723,11 +811,15 @@ function stripTrailingSlashes(url: string): string {
   return end === url.length ? url : url.slice(0, end);
 }
 
+// 【補足】リクエスト ID（UUID v4 形式）を生成する。`crypto.randomUUID()` は安全なコンテキスト
+// （HTTPS や localhost）でしか使えないため、無い場合は乱数バイトから UUID v4 を組み立てる。
 function createDaemonRequestId(): string {
   if (typeof globalThis.crypto.randomUUID === 'function') {
     return globalThis.crypto.randomUUID();
   }
   // HTTP origins can expose getRandomValues without the secure-context-only randomUUID.
+  // HTTP のオリジンでは、セキュアコンテキスト専用の randomUUID は無くても getRandomValues は使えることがある。
+  // 【補足】bytes[6] と bytes[8] のビット操作は、UUID v4 の「バージョン 4」「バリアント」ビットを立てるため。
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6]! & 0x0f) | 0x40;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
@@ -781,6 +873,22 @@ function parseSkillArchiveResult(
  *      `undefined` here means the constructor's `?? readTokenFromEnv()`
  *      fallback chain treats both "unset" and "set-but-empty"
  *      identically — no header sent.
+ *
+ * 日本語
+ * デーモンの Bearer トークンを SDK 側で環境変数から補完する。デーモン側の `--token` CLI オプションが
+ * `QWEN_SERVER_TOKEN` にフォールバックするのと同じ挙動にし、シェルで
+ * `export QWEN_SERVER_TOKEN=...` している開発者が `DaemonClient` を作るたびに値を渡さなくて済むようにする。
+ *
+ * 3 つの観点で防御的に作っている:
+ *   1. **ブラウザで安全**: `globalThis.process` を経由して参照する。この SDK は `@qwen-code/web-shell` から
+ *      import されるため、`process.env[...]` と直接書くとブラウザ用バンドルではモジュール読み込み時に
+ *      例外になる。ブラウザのグローバルには `process` が無いので、ここでは素直に `undefined` を返す。
+ *   2. **前後の空白を除去**: `qwen-serve` ユーザーガイドの CLI フラグ節に書かれたデーモン側の trim 挙動と合わせる。
+ *      `$(cat token.txt)` で末尾に改行が付く場合に便利。
+ *   3. **空文字 / 空白のみは未設定扱い**: 古い `export QWEN_SERVER_TOKEN=""` が残っていると、
+ *      Authorization ヘッダーがトークン無しの `Bearer ` として送られてしまう。デーモンは拒否するが
+ *      原因が分かりにくい。ここで `undefined` を返すことで、コンストラクタの `?? readTokenFromEnv()`
+ *      というフォールバック連鎖が「未設定」と「設定済みだが空」を同じに扱う — ヘッダーは送られない。
  */
 function readTokenFromEnv(): string | undefined {
   try {
@@ -802,11 +910,23 @@ function readTokenFromEnv(): string | undefined {
 // `import { DaemonHttpError } from './DaemonClient.js'` continues to
 // work. The class itself lives in DaemonHttpError.ts to break the
 // import chain from RestSseTransport → DaemonClient (browser bundle).
+//
+// 日本語
+// DaemonHttpError を専用モジュールから再エクスポート（re-export）し、既存の
+// `import { DaemonHttpError } from './DaemonClient.js'` が引き続き動くようにする。クラス本体は
+// DaemonHttpError.ts にあり、RestSseTransport → DaemonClient という import の連鎖
+// （ブラウザ用バンドルで問題になる）を断ち切っている。
 export { DaemonHttpError } from './DaemonHttpError.js';
 
 /**
  * SDK-side representation of the daemon's `prompt_queue_full` condition.
  * Mirrors the bridge-side `PromptQueueFullError` wire data.
+ *
+ * 日本語
+ * デーモンの `prompt_queue_full`（プロンプト待ち行列が満杯）状態の SDK 側表現。
+ * ブリッジ側の `PromptQueueFullError` が送るデータと同じ形を持つ。
+ * 【補足】ローカルの `reservePromptSlot()` で上限超過した場合と、デーモンが 503 で拒否した場合
+ * （`failOnError()` で変換）の両方で投げられる。
  */
 export class DaemonPendingPromptLimitError extends Error {
   declare readonly sessionId: string;
@@ -822,6 +942,7 @@ export class DaemonPendingPromptLimitError extends Error {
   }
 }
 
+// 【補足】要求したセッション ID と異なる ID をデーモンが返したときのプロトコル違反エラー。
 export class DaemonSessionIdProtocolError extends Error {
   constructor(
     readonly requestedSessionId: string,
@@ -840,6 +961,9 @@ export interface DaemonTurnError extends DaemonHttpError {
 
 export const EXTENSION_ARCHIVE_UPLOAD_TIMEOUT_MS = 120_000;
 
+// 【補足】型ガード（type guard、戻り値型 `error is DaemonTurnError`）。true を返すと、呼び出し側の
+// if ブロック内で TypeScript が `error` を DaemonTurnError 型として扱える（Java の instanceof + キャストに相当）。
+// ターン実行中のエラー（SSE の turn_error 由来）かどうかを `_daemonTurnError` マーカーで判定する。
 export function isDaemonTurnError(error: unknown): error is DaemonTurnError {
   return (
     typeof error === 'object' &&
@@ -855,6 +979,11 @@ export { isDaemonSessionPrInfo } from './session-pr.js';
  * no longer on the session's active history path. Daemon action layers and
  * UI shells both recover from this contract, so the predicate lives here to
  * keep the copies from drifting.
+ *
+ * 日本語
+ * 要求されたチェックポイントがセッションの現在の履歴パス上に無くなったため、デーモンがセッションの
+ * 分岐（branch）を拒否したことを表す。デーモンのアクション層と UI シェルの両方がこの取り決めを使って
+ * 回復処理をするので、両者のコピーがずれないよう判定関数をここに置いている。
  */
 export function isStaleBranchPointError(
   error: unknown,
@@ -877,11 +1006,23 @@ export interface CreateSessionRequest {
    * daemon-knows-best path. A non-empty `workspaceCwd` that doesn't
    * canonicalize to a registered workspace yields a
    * `400 workspace_mismatch` `DaemonHttpError`.
+   *
+   * 日本語
+   * デーモンに登録済みでなければならないワークスペースのパス。省略すると SDK は `cwd` フィールドを送らず、
+   * デーモンのルートは主ワークスペース（primary workspace）にフォールバックする。明示したいなら
+   * `caps.workspaceCwd` を、`multi_workspace_sessions` が告知されていれば信頼済みの
+   * `caps.workspaces[].cwd` を渡す。デーモンに任せるなら省略する。空でない `workspaceCwd` が
+   * 登録済みワークスペースに正規化（canonicalize）できない場合は `400 workspace_mismatch` の
+   * `DaemonHttpError` になる。
    */
   workspaceCwd?: string;
   /**
    * UUID v1-v5 to assign to a new thread session. This is creation, not an
    * idempotent attach; use load/resume after an ambiguous response.
+   *
+   * 日本語
+   * 新しいスレッドセッションに割り当てる UUID（v1〜v5）。これは新規作成であって冪等な接続（attach）ではない。
+   * 応答が曖昧だった場合（成功したか分からない場合）は load / resume を使うこと。
    */
   sessionId?: string;
   modelServiceId?: string;
@@ -899,12 +1040,23 @@ export interface CreateSessionRequest {
    * `400 invalid_session_scope`. Old daemons silently
    * ignore the field — clients should pre-flight
    * `caps.features.session_scope_override` before sending.
+   *
+   * 日本語
+   * リクエスト単位のセッションスコープ（session scope）指定。本番のデーモンの既定は `'single'` で、
+   * 同じワークスペースへの `POST /session` 呼び出しを 1 つの共有セッションにまとめる。ここで
+   * `sessionScope: 'thread'` を渡すと、この呼び出し専用の別セッションを強制的に作る。逆向きの指定
+   * （既定が `'thread'` のデーモンに対してリクエスト単位で `'single'`）もサポートされているが、
+   * 現状デーモンの既定は `'single'` に固定されている。省略するとデーモン全体の既定を引き継ぐ。
+   *
+   * 受け付けるのは `'single'` と `'thread'` のみで、それ以外は `400 invalid_session_scope` になる。
+   * 古いデーモンはこのフィールドを黙って無視するので、送る前に
+   * `caps.features.session_scope_override` を確認（pre-flight）すべき。
    */
   sessionScope?: 'single' | 'thread';
   approvalMode?: string;
-  /** Immutable creator attribution stored with a newly created session. */
+  /** Immutable creator attribution stored with a newly created session. （新規作成されたセッションと一緒に保存される、変更不可の作成元情報） */
   sourceType?: string;
-  /** Optional source-specific identifier. Requires `sourceType`. */
+  /** Optional source-specific identifier. Requires `sourceType`. （作成元ごとの任意の識別子。`sourceType` が必要） */
   sourceId?: string;
   /**
    * Create the session in an isolated git worktree. The daemon creates
@@ -913,6 +1065,13 @@ export interface CreateSessionRequest {
    * auto-generated slug, or `{ slug: 'my-task' }` for a named one.
    * Requires the workspace to be a git repository. Worktree sessions
    * are always created with `sessionScope: 'thread'`.
+   *
+   * 日本語
+   * 隔離された git ワークツリー（worktree）内にセッションを作る。デーモンは
+   * `<repoRoot>/.qwen/worktrees/<slug>` にワークツリーを作成し、セッションの作業ディレクトリをそこへ移す。
+   * `{}` を渡すとスラッグ（slug、識別名）は自動生成、`{ slug: 'my-task' }` なら名前付き。
+   * ワークスペースが git リポジトリである必要がある。ワークツリーセッションは常に
+   * `sessionScope: 'thread'` で作られる。
    */
   worktree?: { slug?: string };
   /**
@@ -920,6 +1079,11 @@ export interface CreateSessionRequest {
    * session. The session runs in the same working directory but on
    * the new branch. Mutually exclusive with `worktree`. Branch
    * sessions are always created with `sessionScope: 'thread'`.
+   *
+   * 日本語
+   * セッション開始前に新しい git ブランチを作成してチェックアウトする。セッションは同じ作業ディレクトリで、
+   * ただし新しいブランチ上で動く。`worktree` とは同時指定できない。ブランチセッションは常に
+   * `sessionScope: 'thread'` で作られる。
    */
   branch?: { name: string };
 }
@@ -928,37 +1092,55 @@ export interface CreateSessionRequest {
  * Fields accepted by `POST /session/:id/resume`. Resume restores the full
  * journal without history replay, so the load-only replay fields are not
  * part of this request — the daemon neither uses nor validates them there.
+ *
+ * 日本語
+ * `POST /session/:id/resume` が受け付けるフィールド。resume は履歴の再生（replay）なしで
+ * ジャーナル（journal、セッション記録）全体を復元するので、load 専用の再生関連フィールドは
+ * このリクエストには含まれない — デーモンはそこではそれらを使いも検証もしない。
  */
 export interface ResumeSessionRequest {
   /**
    * Workspace path the daemon must have registered. Omit to let the daemon use
    * its advertised primary workspace, mirroring `createOrAttachSession`.
+   *
+   * 日本語
+   * デーモンに登録済みでなければならないワークスペースのパス。省略するとデーモンが告知している
+   * 主ワークスペースを使う（`createOrAttachSession` と同じ挙動）。
    */
   workspaceCwd?: string;
   approvalMode?: string;
-  /** Restore-time attribution for legacy/unattributed sessions. */
+  /** Restore-time attribution for legacy/unattributed sessions. （旧来の / 作成元情報を持たないセッションに、復元時に付ける作成元情報） */
   sourceType?: string;
-  /** Optional source-specific identifier. Requires `sourceType`. */
+  /** Optional source-specific identifier. Requires `sourceType`. （作成元ごとの任意の識別子。`sourceType` が必要） */
   sourceId?: string;
   /**
    * Client-side deadline for this restore request. `0` disables the client
    * timer and relies on the daemon's own restore deadline.
+   *
+   * 日本語
+   * この復元リクエストに対するクライアント側の期限。`0` でクライアントのタイマーを無効にし、
+   * デーモン自身の復元期限に任せる。
    */
   timeoutMs?: number;
-  /** Aborts the restore and, for load, replay attachment hydration. */
+  /** Aborts the restore and, for load, replay attachment hydration. （復元を中断する。load の場合は再生中の添付ファイル読み込みも中断する） */
   signal?: AbortSignal;
 }
 
 /**
  * Fields accepted by `POST /session/:id/load`: the shared restore fields
  * plus the replay-shaping fields below, which only load consumes.
+ *
+ * 日本語
+ * `POST /session/:id/load` が受け付けるフィールド: 共通の復元フィールドに加え、load だけが使う
+ * 以下の再生（replay）形状指定フィールドを持つ。
+ * 【補足】`extends ResumeSessionRequest` は Java のインターフェース継承と同じで、親のフィールドをすべて含む。
  */
 export interface RestoreSessionRequest extends ResumeSessionRequest {
-  /** Latest persisted records to include in the initial load replay. */
+  /** Latest persisted records to include in the initial load replay. （最初の load 再生に含める、永続化済みレコードの最新件数） */
   historyPageSize?: number;
-  /** Load-only live-turn replay projection. Omit for the complete journal. */
+  /** Load-only live-turn replay projection. Omit for the complete journal. （load 専用: 実行中ターンの再生の詳細度。省略するとジャーナル全体） */
   liveReplayMode?: 'full' | 'summary';
-  /** Load-only response projection for durable replay; defaults to full. */
+  /** Load-only response projection for durable replay; defaults to full. （load 専用: 永続化済み再生のレスポンス詳細度。既定は full） */
   compactedReplayMode?: 'full' | 'summary';
 }
 
@@ -969,31 +1151,36 @@ export interface WorktreeResetSessionRequest {
    * Workspace path the daemon must have registered. Omit to let the daemon use
    * its advertised primary workspace, mirroring restores — pass the session's
    * workspace path for sessions on other workspaces.
+   *
+   * 日本語
+   * デーモンに登録済みでなければならないワークスペースのパス。省略するとデーモンが告知している
+   * 主ワークスペースを使う（復元系と同じ）。他のワークスペースのセッションでは、そのセッションの
+   * ワークスペースパスを渡すこと。
    */
   workspaceCwd?: string;
   modelServiceId?: string;
   approvalMode?: string;
-  /** Attribution stamped on the replacement session. */
+  /** Attribution stamped on the replacement session. （置き換え後のセッションに付ける作成元情報） */
   sourceType?: string;
-  /** Optional source-specific identifier. Requires `sourceType`. */
+  /** Optional source-specific identifier. Requires `sourceType`. （作成元ごとの任意の識別子。`sourceType` が必要） */
   sourceId?: string;
 }
 
 export interface PromptRequest {
-  /** Per-prompt projection for all subscribers and ring replay; defaults to full. */
+  /** Per-prompt projection for all subscribers and ring replay; defaults to full. （このプロンプトについて全購読者とリングバッファ再生に流すイベントの詳細度。既定は full） */
   eventDetailMode?: 'full' | 'summary';
   prompt: PromptContentBlock[];
-  /** Opt in when the daemon advertises `turn_skill_file_snapshot`. */
+  /** Opt in when the daemon advertises `turn_skill_file_snapshot`. （デーモンが `turn_skill_file_snapshot` を告知している場合に有効化する（スキルファイルをターン開始時点で固定する）） */
   pinSkills?: boolean;
-  /** Decline before admission if a captured skill could require unsupported session effects. Requires pinSkills. */
+  /** Decline before admission if a captured skill could require unsupported session effects. Requires pinSkills. （取り込んだスキルが未対応のセッション効果を要求し得るなら、受け付け前に拒否する。pinSkills が必要） */
   requireSessionSkillEffects?: boolean;
-  /** Lowercase SHA-256 of the intended skill material. Requires pinSkills. */
+  /** Lowercase SHA-256 of the intended skill material. Requires pinSkills. （意図したスキル素材の SHA-256（小文字 16 進）。pinSkills が必要） */
   expectedSkillDigest?: string;
   pinExtensions?: boolean;
   expectedExtensionGeneration?: number;
-  /** Deliver the successful final answer directly through a channel worker. */
+  /** Deliver the successful final answer directly through a channel worker. （成功した最終回答を、チャネルワーカー経由で直接配信する） */
   delivery?: DaemonChannelDelivery;
-  /** Optional ACP _meta passthrough. */
+  /** Optional ACP _meta passthrough. （任意の ACP `_meta` をそのまま転送する） */
   _meta?: Record<string, unknown> | null;
   /**
    * Per-prompt wallclock cap (positive integer ms).
@@ -1007,12 +1194,26 @@ export interface PromptRequest {
    * tag) silently ignore the field — pre-flight
    * `caps.features.includes('prompt_absolute_deadline')` before
    * relying on it.
+   *
+   * 日本語
+   * プロンプト 1 回あたりの実時間（wallclock）上限（正の整数、ミリ秒）。
+   * 実際の期限は `min(サーバーのフラグ, この値)` — リクエストで短くはできるが延ばすことはできない。
+   * 省略時はサーバーの `--prompt-deadline-ms` フラグだけが効く（両方未設定なら無制限）。
+   * 期限切れになるとデーモンは 504 + `errorKind: 'prompt_deadline_exceeded'` を返す。
+   *
+   * `prompt_absolute_deadline` 機能を持たないデーモンはこのフィールドを黙って無視するので、
+   * 頼る前に `caps.features.includes('prompt_absolute_deadline')` を確認すること。
    */
   deadlineMs?: number;
   /**
    * Caller-supplied deduplication key (1–200 chars). Retries with the same
    * key after an uncertain admission return the original prompt admission
    * instead of enqueueing a duplicate turn.
+   *
+   * 日本語
+   * 呼び出し側が指定する重複排除キー（1〜200 文字）。受け付けられたかどうか不明な状態の後に
+   * 同じキーで再試行すると、重複したターンを積む代わりに最初のプロンプト受け付け結果が返る。
+   * 【補足】ネットワーク断などで「送れたか分からない」ときに安全に再送するための冪等キー（idempotency key）。
    */
   idempotencyKey?: string;
   [key: string]: unknown;
@@ -1021,10 +1222,15 @@ export interface PromptRequest {
 /**
  * 202 Accepted envelope returned by non-blocking
  * `POST /session/:id/prompt`.
+ *
+ * 日本語
+ * ノンブロッキングの `POST /session/:id/prompt` が返す 202 Accepted のレスポンス本体。
+ * 【補足】202 は「受け付けたが処理は未完了」の意味。実際の結果は SSE の turn_complete / turn_error
+ * イベントで後から届くので、`promptId` で対応付け、`lastEventId` から購読を再開する。
  */
 export interface NonBlockingPromptAccepted {
   promptId: string;
-  /** The admitted skill-file digest, present when pinSkills was accepted. */
+  /** The admitted skill-file digest, present when pinSkills was accepted. （受け付けられたスキルファイルのダイジェスト。pinSkills が受理された場合に存在する） */
   skillDigest?: string;
   sessionSkillEffectsChecked?: true;
   extensionGeneration?: number;
@@ -1035,14 +1241,19 @@ export interface NonBlockingPromptAccepted {
    * {@link SubscribeOptions.epoch} so a daemon restart in between is
    * detected (`state_resync_required` reason `epoch_reset`). Absent on
    * older daemons.
+   *
+   * 日本語
+   * `lastEventId` を生成したイベントバスのエポック（epoch）トークン。このレスポンスから SSE の再開位置を
+   * 決めるクライアントは、これを {@link SubscribeOptions.epoch} で返送し、間にデーモンが再起動していたら
+   * 検知できるようにすべき（理由 `epoch_reset` の `state_resync_required` になる）。古いデーモンでは無い。
    */
   eventEpoch?: string;
-  /** True when the daemon deduplicated this request via `idempotencyKey`. */
+  /** True when the daemon deduplicated this request via `idempotencyKey`. （`idempotencyKey` によりデーモンがこのリクエストを重複排除した場合に true） */
   deduplicated?: boolean;
 }
 
 export interface SubscribeOptions {
-  /** Resume from after this event id (`Last-Event-ID` header). */
+  /** Resume from after this event id (`Last-Event-ID` header). （このイベント ID の次から再開する（`Last-Event-ID` ヘッダー）） */
   lastEventId?: number;
   /**
    * Epoch token of the bus that produced {@link lastEventId}, learned from
@@ -1051,15 +1262,28 @@ export interface SubscribeOptions {
    * alongside `Last-Event-ID`; a daemon whose bus epoch differs forces a
    * resync instead of guessing from event-id arithmetic. Ignored without
    * {@link lastEventId}; old daemons ignore the header entirely.
+   *
+   * 日本語
+   * {@link lastEventId} を生成したイベントバスのエポックトークン。load / resume のレスポンス
+   * （`eventEpoch`）、202 のプロンプト応答、または前回の購読の `X-Qwen-Event-Epoch` レスポンスヘッダーから
+   * 得られる。`Last-Event-ID` と一緒に送られ、バスのエポックが異なるデーモンはイベント ID の計算から
+   * 推測する代わりに再同期（resync）を強制する。{@link lastEventId} が無ければ無視され、
+   * 古いデーモンはこのヘッダー自体を無視する。
+   * 【補足】デーモン再起動でイベント ID が 0 から振り直されると、古い ID で再開すると取りこぼしや
+   * 重複が起きる。エポックはそれを見分けるための「バスの世代番号」。
    */
   epoch?: string;
   /**
    * Receives the daemon's current bus epoch when the subscription learns
    * it from the `X-Qwen-Event-Epoch` response header. Persist it and pass
    * it back via {@link epoch} on reconnect.
+   *
+   * 日本語
+   * 購読が `X-Qwen-Event-Epoch` レスポンスヘッダーからデーモンの現在のバスエポックを知ったときに呼ばれる。
+   * これを保存し、再接続時に {@link epoch} で返送すること。
    */
   onEpoch?: (epoch: string) => void;
-  /** Aborts the subscription cleanly. */
+  /** Aborts the subscription cleanly. （購読をきれいに中断する） */
   signal?: AbortSignal;
   /**
    * Per-subscriber backlog cap requested from the daemon. Forwarded as
@@ -1071,23 +1295,42 @@ export interface SubscribeOptions {
    * before opting in. Useful for cold reconnects with a large
    * `Last-Event-ID: 0` replay backlog so the force-pushed replay
    * frames don't trip the warn / eviction path on the first publish.
+   *
+   * 日本語
+   * デーモンに要求する、購読者ごとの未送信イベントの上限（backlog cap）。`GET /session/:id/events` に
+   * `?maxQueued=N` として転送される。デーモン側の範囲は `[16, 2048]`（既定 256）で、範囲外や
+   * 10 進数以外の値は `400 invalid_max_queued` になる。`slow_client_warning` 機能を持たない古いデーモンは
+   * このパラメータを黙って無視するので、使う前に `caps.features.slow_client_warning` を確認すべき。
+   * `Last-Event-ID: 0` で大量の再生が発生するコールド再接続（cold reconnect）のときに有用で、
+   * 強制送信される再生フレームが最初の配信で警告 / 切断（eviction）経路に引っかからないようにできる。
    */
   maxQueued?: number;
-  /** Client identity forwarded on REST/SSE subscriptions. */
+  /** Client identity forwarded on REST/SSE subscriptions. （REST/SSE 購読で転送されるクライアント識別子） */
   clientId?: string;
-  /** Diagnostic-only reason for opening this REST/SSE connection. */
+  /** Diagnostic-only reason for opening this REST/SSE connection. （診断専用: この REST/SSE 接続を開いた理由） */
   sseConnectReason?: DaemonSseConnectReason;
-  /** Diagnostic-only predecessor of this REST/SSE connection. */
+  /** Diagnostic-only predecessor of this REST/SSE connection. （診断専用: この REST/SSE 接続の前身の接続 ID） */
   previousSseStreamId?: string;
   /**
    * Called after a REST/SSE handshake is accepted. The id is undefined when
    * an older daemon or intermediary omits a valid stream-id response header.
+   *
+   * 日本語
+   * REST/SSE のハンドシェイクが受理された後に呼ばれる。古いデーモンや中継サーバーが有効な
+   * ストリーム ID レスポンスヘッダーを付けなかった場合、ID は undefined になる。
    */
   onSseStreamAccepted?: (streamId: string | undefined) => void;
-  /** Called when the subscription is ready to receive session events. */
+  /** Called when the subscription is ready to receive session events. （購読がセッションイベントを受け取れる状態になったときに呼ばれる） */
   onEventStreamReady?: () => void;
 }
 
+// 【補足】デーモン操作 API の本体クラス。状態として持つのは主に次のもの:
+// - 接続情報（baseUrl, token, _fetch, transport）とタイムアウト設定（fetchTimeoutMs）
+// - capabilities のキャッシュ（capabilityFeatures, 有効期限 CAPABILITY_PREFLIGHT_TTL_MS）と、
+//   古い応答で新しいキャッシュを上書きしないための世代カウンター（*Generation）
+// - プロンプト同時実行数のローカル計数（promptCounts）、添付ファイルアップロードの同時実行制御（最大 2 本）
+// メソッドの大半は「URL を組み立て → fetchWithTimeout() で送信 → 失敗なら failOnError() で例外化 →
+// JSON を型付きで返す」という同じ形をしている。
 export class DaemonClient {
   private readonly baseUrl: string;
   private readonly token: string | undefined;
@@ -1110,6 +1353,13 @@ export class DaemonClient {
   // cache, and once the shared promise settles the next caller issues a
   // fresh request. A caller arriving while one is still pending shares that
   // read, so a reload racing an in-flight request is not authoritative.
+  //
+  // 日本語
+  // workspace-providers 読み取りの「実行中リクエストの重複排除（in-flight dedup）」用マップ。キーは
+  // 完全に解決済みのリクエスト URL なので、ルート（主ワークスペース）とワークスペース別のスコープが
+  // 混同されることはない（#11604）。エントリはリクエストが保留中の間だけ存在する: これはキャッシュではなく、
+  // 共有 Promise が確定（settle）したら次の呼び出しは新しいリクエストを出す。保留中に来た呼び出しは
+  // その読み取りを共有するので、実行中のリクエストと競合したリロードの結果は最新を保証しない。
   private readonly workspaceProvidersInFlight = new Map<
     string,
     Promise<DaemonWorkspaceProvidersStatus>
@@ -1121,16 +1371,27 @@ export class DaemonClient {
    * Pluggable transport layer. Defaults to `RestSseTransport` when
    * no explicit transport is supplied — preserving the pre-abstraction
    * REST+SSE behavior with zero breaking changes.
+   *
+   * 日本語
+   * 差し替え可能なトランスポート層。明示的に渡されなければ `RestSseTransport` が既定 —
+   * 抽象化される前の REST + SSE の挙動を、互換性を壊さずに維持する。
    */
   readonly transport: DaemonTransport;
   // Lazy singleton so clients that never touch auth pay no allocation cost.
   // Exposed via the readonly `auth` accessor below.
+  // 遅延生成のシングルトン（lazy singleton）にして、認証を使わないクライアントは生成コストを払わない。
+  // 下の読み取り専用アクセサ `auth` から公開する。
   private _authFlow?: DaemonAuthFlow;
 
   /**
    * High-level auth helper. Wraps the four
    * `*DeviceFlow*` methods with a `start(...).awaitCompletion()` shape
    * for the common "log in remotely" UX. Lazy-constructed.
+   *
+   * 日本語
+   * 高レベルの認証ヘルパー。4 つの `*DeviceFlow*` メソッドをまとめ、「リモートからログインする」という
+   * よくある UX 向けに `start(...).awaitCompletion()` という形で提供する。初回アクセス時に生成される。
+   * 【補足】`get auth()` は TypeScript のゲッター（getter）。呼び出し側は `client.auth` とプロパティのように使う。
    */
   get auth(): DaemonAuthFlow {
     if (!this._authFlow) {
@@ -1139,6 +1400,8 @@ export class DaemonClient {
     return this._authFlow;
   }
 
+  // 【補足】コンストラクタ: オプションを正規化して保存するだけで、ネットワーク通信はしない
+  // （デーモンへの接続確認が必要なら health() / capabilities() を呼ぶ）。
   constructor(opts: DaemonClientOptions) {
     this.baseUrl = stripTrailingSlashes(opts.baseUrl);
     this.subscriptionPaywallQuery = opts.subscriptionPaywallScene
@@ -1149,6 +1412,9 @@ export class DaemonClient {
     // `export QWEN_SERVER_TOKEN=...` in their shell don't have to
     // thread the value through every construction. See
     // `readTokenFromEnv` above for browser-safety + trim semantics.
+    // トークンが明示的に渡されなければ環境変数 QWEN_SERVER_TOKEN にフォールバックする。
+    // シェルで `export QWEN_SERVER_TOKEN=...` しているクライアントが、生成のたびに値を渡さなくて済むようにするため。
+    // ブラウザでの安全性と trim の扱いは上の `readTokenFromEnv` を参照。
     this.token = opts.token ?? readTokenFromEnv();
     this._fetch =
       opts.fetch ??
@@ -1162,6 +1428,13 @@ export class DaemonClient {
     // before it could complete. The `0` sentinel is the documented
     // disable value, so we collapse all "doesn't make sense" inputs onto
     // it instead of defending the math at every call site.
+    //
+    // 日本語
+    // 0 以下や有限でない値は 0（= 無効）に丸める。これが無いと、`-1` や `NaN` を渡した呼び出し側が
+    // `fetchWithTimeout` 内の `Number.isFinite` チェックをすり抜け（NaN は isFinite で弾かれるが負数は通る）、
+    // タイムアウトが丸ごと無効になるか、`setTimeout(-1)` → 即座に中断となって全リクエストが完了前に
+    // 殺されてしまう。`0` は文書化された「無効」値なので、意味をなさない入力はすべてそこに寄せ、
+    // 呼び出し箇所ごとに計算を防御しなくて済むようにしている。
     this.hasExplicitFetchTimeout = opts.fetchTimeoutMs !== undefined;
     const raw = opts.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
     this.fetchTimeoutMs = Number.isFinite(raw) && raw > 0 ? raw : 0;
@@ -1177,7 +1450,11 @@ export class DaemonClient {
     return this.promptLimit;
   }
 
-  /** @internal */
+  // 【補足】セッションごとのローカルなプロンプト枠（slot）を 1 つ確保し、解放用の関数を返す。
+  // - 上限（limit）に達していれば DaemonPendingPromptLimitError を投げ、デーモンへ送る前に早期失敗させる。
+  // - 返す関数は何度呼んでも 1 回分しか減らさない（`released` フラグで二重解放を防ぐ）。
+  // - 主な呼び出し元: このクラスの prompt()、DaemonSessionClient.ts（promptNonBlocking の前に枠を確保）。
+  /** @internal （内部用 API。SDK 内部からのみ使う想定） */
   reservePromptSlot(sessionId: string, limit = this.promptLimit): () => void {
     if (limit === Infinity) return () => {};
     const promptCounts = this.promptCounts;
@@ -1205,6 +1482,16 @@ export class DaemonClient {
    * compose. Streaming endpoints (subscribeEvents) call `_fetch` directly
    * to skip the timeout — long-lived SSE connections must not be killed
    * by it.
+   *
+   * 日本語
+   * fetch 呼び出しをクライアント単位の `fetchTimeoutMs` で包む。呼び出し側が自前の `signal` を渡した場合は
+   * `AbortSignal.any` で両方のシグナルがリクエストを中断できるようにし、呼び出し側のキャンセルと
+   * 呼び出しごとのタイムアウトを合成する。ストリーミング系のエンドポイント（subscribeEvents）は
+   * タイムアウトを避けるため `_fetch` を直接呼ぶ — 長時間続く SSE 接続をこのタイムアウトで殺してはならない。
+   * 【補足】引数の意味:
+   *   - consume: レスポンス本体を読む処理。これを渡すと本体の読み取り中もタイマーが有効なまま。
+   *   - perCallTimeoutMs: この呼び出しだけのタイムアウト（0 なら無効）。
+   *   - mode: 'transport' なら差し替え可能なトランスポート経由、'rest' なら常に素の REST（_fetch）。
    */
   private async fetchWithTimeout<T = Response>(
     url: string,
@@ -1235,6 +1522,22 @@ export class DaemonClient {
     // inputs still coerce back to the client-wide default so callers
     // can pass a derived expression without defending the math at
     // every site.
+    //
+    // 日本語
+    // `consume` が渡された場合、タイマーはコールバック全体（本体の読み取り + パース）の間ずっと有効でなければ
+    // ならない。以前の `Response` を返す形では、ヘッダーが届いた瞬間にタイマーを解除していたため、
+    // 本体の途中で止まったプロキシに対して `await res.json()` すると `fetchTimeoutMs` を過ぎても
+    // 無期限に固まり得た。本体を読むコードをコールバックとして渡せば、その実行もタイマーの範囲に入る。
+    // 合成した中断シグナルは fetch の本体ストリームにも伝わるので、タイマーが発火すれば読み取り中の
+    // `res.json()` もきれいに reject される。
+    //
+    // `perCallTimeoutMs` は、1 回の呼び出し（例: デーモンが MCP の再探索を最大 300 秒待つ
+    // `restartMcpServer`）がクライアント全体の既定値を上書きできるようにするもの。
+    //
+    // 有限で 0 以上の値を受け付ける — `0` も含む。`restartMcpServer` の JSDoc で「タイムアウトを完全に無効化」
+    // と文書化しているためで、0 は下の `!effectiveTimeoutMs` の真偽判定でタイムアウト無しの分岐に入る。
+    // NaN や負数はクライアント全体の既定値に戻すので、呼び出し側は計算で求めた値をそのまま渡してよく、
+    // 呼び出し箇所ごとに防御しなくて済む。
     let effectiveTimeoutMs = this.fetchTimeoutMs;
     if (
       perCallTimeoutMs !== undefined &&
@@ -1260,6 +1563,16 @@ export class DaemonClient {
     // timeout = accumulating timers + retained closures. Clearing
     // in `finally` releases each timer the moment its fetch (and
     // body consume callback, if any) settles.
+    //
+    // 日本語
+    // `AbortSignal.timeout()` ではなく、AbortController + 解除可能な setTimeout を使う
+    // （ポリフィルの `abortTimeout` も同じ形で、一度発火するだけで解除できない）。素早く完了するリクエストに
+    // 長い `fetchTimeoutMs`（例: 既定の 30 秒）を付けると、fetch が返った後も保留中のタイマーが
+    // イベントループに登録されたまま残る。リクエスト数が多い × タイムアウトが長い = タイマーとクロージャが
+    // 溜まっていく。`finally` で解除すれば、fetch（と本体読み取りのコールバック）が確定した瞬間に
+    // 各タイマーが解放される。
+    // 【補足】`unref()` は Node.js のタイマーが「プロセス終了を引き止めない」ようにする指定。ブラウザには無いので
+    // 存在チェックしてから呼んでいる。
     const ctrl = new AbortController();
     const timer = setTimeout(() => {
       ctrl.abort(new DOMException('timeout', 'TimeoutError'));
@@ -1283,8 +1596,10 @@ export class DaemonClient {
     }
   }
 
-  // -- Plumbing -----------------------------------------------------------
+  // -- Plumbing ----------------------------------------------------------- （内部の共通処理）
 
+  // 【補足】リクエストヘッダーを組み立てる。トークンがあれば `Authorization: Bearer ...`、
+  // クライアント ID があれば `X-Qwen-Client-Id` を付ける（デーモン側でどのクライアントからの要求かを識別する）。
   private headers(
     extra: Record<string, string> = {},
     clientId?: string,
@@ -1295,6 +1610,12 @@ export class DaemonClient {
     return out;
   }
 
+  // 【補足】エラーレスポンス（2xx 以外）を例外オブジェクトに変換する。投げずに「返す」ので、
+  // 呼び出し側は `throw await this.failOnError(res, label)` と書く。
+  // - 同じ名前の宣言が 3 つ並んでいるのは TypeScript のオーバーロード（overload）。最初の 2 つは型の宣言だけで、
+  //   3 つ目が実装。sessionId を渡したときだけ戻り値に DaemonPendingPromptLimitError が含まれ得る。
+  // - 処理: 本体を 1 回だけ読む → JSON なら error / data から表示用メッセージを取り出す →
+  //   503 + `prompt_queue_full` なら専用エラー、それ以外は DaemonHttpError（Retry-After ヘッダーも保持）。
   private async failOnError(
     res: Response,
     label: string,
@@ -1313,6 +1634,11 @@ export class DaemonClient {
     // parse-failure, leaving a subsequent `res.text()` empty — so go via
     // text() and attempt JSON parsing ourselves; raw text is a useful
     // fallback (the daemon may surface text/plain on upstream errors).
+    //
+    // 日本語
+    // 本体は 1 回だけ読む。`res.json()` はパースに失敗してもストリームを消費してしまい、その後の
+    // `res.text()` は空になる — そのため text() で読み、JSON パースは自前で試みる。生のテキストも
+    // フォールバックとして有用（デーモンは上流のエラーで text/plain を返すことがある）。
     let body: unknown = undefined;
     try {
       const text = await res.text();
@@ -1324,7 +1650,7 @@ export class DaemonClient {
         }
       }
     } catch {
-      /* body unreadable */
+      /* body unreadable （本体を読めなかった） */
     }
     const errorBody =
       body && typeof body === 'object' && !Array.isArray(body)
@@ -1336,6 +1662,8 @@ export class DaemonClient {
         : `HTTP ${res.status}`;
     // Only unwrap opaque JSON-RPC 5xx responses. Specific top-level errors may
     // intentionally hide diagnostic data that should not become display text.
+    // 中身の見えない JSON-RPC の 5xx レスポンスだけを展開する。個別のトップレベルエラーは、
+    // 表示用テキストにすべきでない診断情報を意図的に隠している場合がある。
     if (
       res.status >= 500 &&
       errorBody?.['error'] === 'Internal error' &&
@@ -1378,6 +1706,10 @@ export class DaemonClient {
     );
   }
 
+  // 【補足】JSON を返す一般的なルート用の共通ヘルパー。body があれば JSON 化して Content-Type を付け、
+  // 2xx 以外なら failOnError() で例外化、成功ならレスポンス JSON を型 T として返す。
+  // ジェネリクス `<T>` は Java と同様に、呼び出し側が期待する戻り値の型を指定するためのもの
+  // （ただし実行時に型チェックはされない点に注意: `as T` は単なる型の宣言）。
   private async jsonRequest<T>(
     path: string,
     label: string,
@@ -1411,7 +1743,7 @@ export class DaemonClient {
     );
   }
 
-  /** @internal */
+  /** @internal （内部用 API。WorkspaceDaemonClient から使う） */
   async workspaceJsonRequest<T>(
     workspaceSelector: string,
     path: string,
@@ -1432,7 +1764,7 @@ export class DaemonClient {
     );
   }
 
-  /** @internal */
+  /** @internal （内部用 API。WorkspaceDaemonClient から使う） */
   async *workspaceArtifactLibraryStream(
     workspaceSelector: string,
     opts: { signal?: AbortSignal; clientId?: string } = {},
@@ -1461,7 +1793,7 @@ export class DaemonClient {
     }
   }
 
-  /** @internal */
+  /** @internal （内部用の API） */
   async sessionExportRequest(
     path: string,
     label: string,
@@ -1497,7 +1829,7 @@ export class DaemonClient {
     );
   }
 
-  /** @internal */
+  /** @internal （内部用 API。WorkspaceDaemonClient から使う） */
   async workspaceNoContentRequest(
     workspaceSelector: string,
     path: string,
@@ -1520,7 +1852,7 @@ export class DaemonClient {
           try {
             await res.body?.cancel();
           } catch {
-            /* body already consumed or no body */
+            /* body already consumed or no body （本体は消費済みか、本体が無い） */
           }
           return;
         }
@@ -1536,6 +1868,8 @@ export class DaemonClient {
     );
   }
 
+  // 【補足】特定ワークスペース向けのクライアントを作る。ID またはパス（cwd）を URL エンコードして保持し、
+  // `/workspaces/<selector>/...` 形式のルートを呼ぶ WorkspaceDaemonClient を返す（通信自体はこの DaemonClient を共有）。
   workspaceById(workspaceId: string): WorkspaceDaemonClient {
     return new WorkspaceDaemonClient(this, urlEncode(workspaceId));
   }
@@ -1549,6 +1883,12 @@ export class DaemonClient {
    * HTTP status and response-body handling belong to the caller. The timeout
    * covers the connection through response headers, not a streaming body;
    * pass a signal to cancel body consumption, or `0` to disable the timer.
+   *
+   * 日本語
+   * ACP への変換をせず、デーモンのルートにネイティブの REST リクエストを送る。HTTP ステータスと
+   * レスポンス本体の扱いは呼び出し側の責任。タイムアウトはレスポンスヘッダー受信までの接続を対象とし、
+   * ストリーミングの本体は対象外。本体の読み取りを取り消すには signal を渡し、タイマーを無効にするなら `0` を渡す。
+   * 【補足】path は `/` で始まる相対パスでなければならず、別オリジンへ飛ぶような値は拒否される（SSRF 対策）。
    */
   async requestRest(
     path: string,
@@ -1583,7 +1923,7 @@ export class DaemonClient {
     );
   }
 
-  // -- Lifecycle / discovery ---------------------------------------------
+  // -- Lifecycle / discovery --------------------------------------------- （ライフサイクル / 機能の検出）
 
   async health(): Promise<{ status: string }> {
     return await this.fetchWithTimeout(
@@ -1596,6 +1936,12 @@ export class DaemonClient {
     );
   }
 
+  // 【補足】`GET /capabilities` でデーモンが対応している機能（features タグ）や上限値（limits）を取得する。
+  // 副作用として次の 2 つをキャッシュする:
+  //   1. features の集合（CAPABILITY_PREFLIGHT_TTL_MS = 60 秒有効）— requireCapability() の一部で使う。
+  //   2. limits.sessionRestoreTimeoutMs — セッション作成 / 復元のタイムアウト計算に使う。
+  // `generation`（世代番号）を比較しているのは、並行して複数回呼ばれたとき、古いリクエストの結果が
+  // 後から届いて新しいキャッシュを上書きしないようにするため。
   async capabilities(): Promise<DaemonCapabilities> {
     const generation = ++this.capabilitiesGeneration;
     this.capabilityFeatures = undefined;
@@ -1648,6 +1994,15 @@ export class DaemonClient {
    * A daemon that supports it advertises the `web_shell_brand` feature tag, so
    * callers can preflight instead of relying on the 404 an older daemon returns;
    * either way, treat branding as optional and fall back rather than fail.
+   *
+   * 日本語
+   * Web Shell の製品名とロゴ。デーモンが運用者向け設定スコープ（システム既定・ユーザー・システム）から解決する。
+   * ワークスペース設定は一切関与しない。空オブジェクトなら、クライアントは組み込みのブランドを使うべき。
+   *
+   * `capabilities()` と分けているのは、あちらのレスポンスの取り決めが「クライアントは接続して試すことで
+   * 機能を調べる」ものであり、周辺の設定値を入れるものではないため。対応するデーモンは `web_shell_brand`
+   * 機能タグを告知するので、古いデーモンが返す 404 に頼らず事前確認できる。いずれにせよブランド表示は
+   * 任意の機能として扱い、失敗させずにフォールバックすること。
    */
   async brand(): Promise<DaemonBrand> {
     return await this.fetchWithTimeout(
@@ -1666,6 +2021,12 @@ export class DaemonClient {
    * `channel_delivery` capability before calling across mixed daemon versions.
    * A successful capability check does not guarantee worker liveness; callers
    * must treat 503 `channel_worker_unavailable` as an expected outcome.
+   *
+   * 日本語
+   * 主ワークスペースのチャネルワーカー（channel worker）を通じて、テキストを直接送信する。
+   * エージェントのセッションを作ったりプロンプトを送ったりはしない。バージョンの混在したデーモンに対して
+   * 呼ぶ前に `channel_delivery` 機能を確認すること。機能確認が成功してもワーカーが生きている保証はないので、
+   * 呼び出し側は 503 `channel_worker_unavailable` を想定内の結果として扱う必要がある。
    */
   async notify(
     req: DaemonChannelNotifyRequest,
@@ -1683,6 +2044,10 @@ export class DaemonClient {
     );
   }
 
+  // 【補足】指定した機能タグをデーモンが告知していなければ DaemonCapabilityMissingError を投げる。
+  // 「古いデーモンが未知のオプションを黙って無視し、意図と違う動作をする」事故を防ぐための事前確認（pre-flight）。
+  // 一部のタグ（session_source_metadata など）は TTL 付きキャッシュを使い、実行中の capabilities()
+  // リクエストがあればその完了を待つ。それ以外は毎回新しく capabilities() を取得する。
   async requireCapability(capability: string): Promise<void> {
     let supported: boolean;
     if (
@@ -1706,6 +2071,8 @@ export class DaemonClient {
     } else {
       // Scope-sensitive writes rely on a fresh check to reject older daemons
       // that silently ignore unsupported options (for example memory scope).
+      // スコープに依存する書き込みは、未対応のオプション（例: メモリのスコープ）を黙って無視する古いデーモンを
+      // 弾くため、毎回最新の確認に頼る。
       const caps = await this.capabilities();
       supported =
         Array.isArray(caps.features) && caps.features.includes(capability);
@@ -1722,6 +2089,10 @@ export class DaemonClient {
    * Consolidated daemon status report (`GET /daemon/status`). The default
    * `summary` detail reads cheap in-memory counters; `full` adds per-session,
    * ACP-connection, auth, and workspace diagnostics sections.
+   *
+   * 日本語
+   * デーモンの状態をまとめたレポート（`GET /daemon/status`）。既定の `summary` はメモリ上の軽いカウンターを読む。
+   * `full` ではセッション別・ACP 接続・認証・ワークスペースの診断セクションが加わる。
    */
   async daemonStatus(
     detail: DaemonStatusReportDetail = 'summary',
@@ -1733,7 +2104,7 @@ export class DaemonClient {
     );
   }
 
-  /** Check the daemon installation; refresh bypasses its cached release check. */
+  /** Check the daemon installation; refresh bypasses its cached release check. （デーモンのインストール状態を確認する。refresh はキャッシュ済みのリリース確認を無視する） */
   async daemonUpdateStatus(refresh = false): Promise<DaemonUpdateStatus> {
     return await this.jsonRequest<DaemonUpdateStatus>(
       `/daemon/update${refresh ? '?refresh=true' : ''}`,
@@ -1742,7 +2113,7 @@ export class DaemonClient {
     );
   }
 
-  /** Download and verify the checked release without activating it. */
+  /** Download and verify the checked release without activating it. （確認済みのリリースをダウンロード・検証する（まだ有効化はしない）） */
   async prepareDaemonUpdate(): Promise<DaemonUpdateStatus> {
     return await this.jsonRequest<DaemonUpdateStatus>(
       '/daemon/update/prepare',
@@ -1751,7 +2122,7 @@ export class DaemonClient {
     );
   }
 
-  /** Activate a prepared release and restart the daemon after responding. */
+  /** Activate a prepared release and restart the daemon after responding. （準備済みのリリースを有効化し、応答後にデーモンを再起動する） */
   async restartDaemonForUpdate(): Promise<DaemonUpdateStatus> {
     return await this.jsonRequest<DaemonUpdateStatus>(
       '/daemon/update/restart',
@@ -1766,6 +2137,12 @@ export class DaemonClient {
    * from the durable local usage history (global, cross-project). `range`
    * scopes the summary (default `today`); `heatmapDays` sets the heatmap
    * window (default ~6 months, server-clamped to 1..366).
+   *
+   * 日本語
+   * ローカルのトークン使用量ダッシュボード（`GET /usage/dashboard`）を集計して取得する: 選択した期間の
+   * 合計値と、直近の日別ヒートマップ。永続化されたローカルの使用履歴（全体・プロジェクト横断）から読む。
+   * `range` は集計期間（既定 `today`）、`heatmapDays` はヒートマップの期間（既定 約 6 か月、
+   * サーバー側で 1..366 に丸められる）。
    */
   async usageDashboard(
     opts: { range?: DaemonUsageRange; heatmapDays?: number } = {},
@@ -1941,6 +2318,11 @@ export class DaemonClient {
     // The stash/force flows chain several git commands server-side, each
     // with its own budget, so callers can outsize the client's default
     // fetch timeout instead of aborting mid-flow while the daemon runs on.
+    //
+    // 日本語
+    // stash / force の処理はサーバー側で複数の git コマンドをそれぞれの予算で連続実行するので、
+    // 呼び出し側はクライアントの既定の fetch タイムアウトより長い値を指定でき、デーモンがまだ処理中なのに
+    // 途中で中断してしまうことを避けられる。
     timeoutMs?: number,
   ): Promise<DaemonGitCheckoutResult> {
     return await this.jsonRequest<DaemonGitCheckoutResult>(
@@ -1982,6 +2364,11 @@ export class DaemonClient {
     // The stash/force flows chain several git commands server-side, each
     // with its own budget, so callers can outsize the client's default
     // fetch timeout instead of aborting mid-flow while the daemon runs on.
+    //
+    // 日本語
+    // stash / force の処理はサーバー側で複数の git コマンドをそれぞれの予算で連続実行するので、
+    // 呼び出し側はクライアントの既定の fetch タイムアウトより長い値を指定でき、デーモンがまだ処理中なのに
+    // 途中で中断してしまうことを避けられる。
     timeoutMs?: number,
   ): Promise<DaemonGitPullResult> {
     return await this.jsonRequest<DaemonGitPullResult>(
@@ -2133,6 +2520,14 @@ export class DaemonClient {
    * skipped entirely when the fetch timeout is disabled, because a
    * consumer-supplied fetch that never settles would otherwise pin the
    * URL to a dead promise for this client's lifetime.
+   *
+   * 日本語
+   * 冪等な workspace-providers の GET を、リクエスト保留中は解決済み URL ごとに重複排除する。
+   * 同じリソースを同時に呼んだ呼び出し側は 1 つのリクエストを共有し、同じ値（または同じ reject）を受け取る。
+   * 共有 Promise の確定後に来た呼び出しは必ず新しく取得し、保留中に来た呼び出しはその読み取りを共有する
+   * （実行中リクエストと競合したリロードの結果は最新を保証しない）。fetch のタイムアウトが無効なときは
+   * 重複排除を丸ごと行わない。利用者が差し替えた fetch が永遠に確定しないと、その URL がこのクライアントの
+   * 寿命の間ずっと死んだ Promise に固定されてしまうため。
    */
   requestWorkspaceProviders(
     path: string,
@@ -2155,12 +2550,21 @@ export class DaemonClient {
     // deadline" sentinel: with no bound on the request, an entry whose
     // promise never settles could never be reclaimed, so fall back to one
     // request per caller.
+    //
+    // 日本語
+    // `fetchTimeoutMs: 0`（または Infinity）は文書化された「リクエスト期限なし」の値。リクエストに上限が無いと、
+    // Promise が確定しないエントリを二度と回収できないので、呼び出しごとに 1 リクエストに戻す。
     if (!this.fetchTimeoutMs) return request;
     this.workspaceProvidersInFlight.set(url, request);
     // Drop the entry on settle (single microtask, both outcomes) so a
     // settled request never poisons or delays the next caller. The cleanup
     // handler swallows the rejection for this chain only — every real
     // caller still observes it.
+    //
+    // 日本語
+    // 確定したら（成功・失敗とも 1 マイクロタスクで）エントリを消し、確定済みのリクエストが次の呼び出しを
+    // 汚染したり遅らせたりしないようにする。後始末ハンドラはこのチェーン上でだけ reject を握りつぶす —
+    // 実際の呼び出し側はすべて reject を受け取る。
     const forget = () => {
       if (this.workspaceProvidersInFlight.get(url) === request) {
         this.workspaceProvidersInFlight.delete(url);
@@ -2171,6 +2575,12 @@ export class DaemonClient {
     // drop a still-pending entry once the deadline has clearly passed
     // instead of letting a dead request shadow later callers. Identity-
     // guarded and never aborts anything on its own.
+    //
+    // 日本語
+    // 中断シグナルを無視するトランスポートへの安全策: 設定したタイムアウトは fetch を中断するが、
+    // Promise を強制的に確定させることはできない。そこで期限を明らかに過ぎたら保留中のエントリを消し、
+    // 死んだリクエストが後続の呼び出しを覆い隠さないようにする。ID（同一オブジェクトか）を確認したうえで消し、
+    // それ自体は何も中断しない。
     const watchdog = setTimeout(forget, this.fetchTimeoutMs + 1_000);
     if (typeof watchdog === 'object' && watchdog && 'unref' in watchdog) {
       (watchdog as { unref: () => void }).unref();
@@ -2679,7 +3089,7 @@ export class DaemonClient {
     }
   }
 
-  // -- Workspace files (workspace files) -------------------------------
+  // -- Workspace files (workspace files) ------------------------------- （ワークスペースのファイル操作）
 
   async readWorkspaceFile(
     filePath: string,
@@ -2763,6 +3173,10 @@ export class DaemonClient {
   /**
    * Directory-name suggestions for an absolute path prefix, for flows that
    * pick a path outside any registered workspace (e.g. "Add workspace").
+   *
+   * 日本語
+   * 絶対パスの接頭辞に対するディレクトリ名の候補。登録済みワークスペースの外にあるパスを選ぶ操作
+   * （例: 「ワークスペースを追加」）向け。
    */
   async workspacePathSuggestions(prefix: string): Promise<unknown> {
     const query = new URLSearchParams({ prefix });
@@ -2850,6 +3264,15 @@ export class DaemonClient {
    * no upload progress); plain `fetch` otherwise. Progress is browser-only:
    * requesting it where `XMLHttpRequest` is unavailable fails before sending.
    *
+   * 日本語
+   * バイナリをワークスペースにアップロードする。旧来の主ワークスペース向け `uploadWorkspaceFile` と
+   * ワークスペース指定版の両方が使う、生の POST の共通処理で、URL パスとルート名を引数で受け取る。
+   * 認証ヘッダー、タイムアウト / 中断の合成、進捗通知の通信手段、`DaemonHttpError` の生成を 1 か所にまとめる。
+   *
+   * `req.onProgress` が渡されたら `XMLHttpRequest` を使い（`fetch` はアップロードの進捗を取れない）、
+   * そうでなければ素の `fetch` を使う。進捗はブラウザ専用: `XMLHttpRequest` が無い環境で要求すると
+   * 送信前に失敗する。
+   *
    * @internal
    */
   async uploadFileToPath(
@@ -2907,6 +3330,8 @@ export class DaemonClient {
         }
         // Match the XHR path's parse-then-shape-check so the two transports
         // fail identically on malformed 2xx bodies.
+        // XHR 側の「パースしてから形を確認」と同じ処理にして、2xx なのに本体が壊れている場合に
+        // 2 つの通信手段が同じように失敗するようにする。
         return parse(body);
       },
       req.timeoutMs,
@@ -2947,6 +3372,8 @@ export class DaemonClient {
       let abortListener: (() => void) | undefined;
       // Detach the abort listener once the request settles so a long-lived
       // signal does not retain a reference to this XHR after completion.
+      // リクエストが確定したら中断リスナーを外し、長寿命のシグナルが完了後もこの XHR への参照を
+      // 保持し続けないようにする。
       const cleanup = () => {
         if (abortListener && req.signal) {
           req.signal.removeEventListener('abort', abortListener);
@@ -2972,6 +3399,7 @@ export class DaemonClient {
         }
         if (xhr.status >= 200 && xhr.status < 300) {
           // Validate successful bodies consistently with fetch.
+          // 成功時の本体を fetch 側と同じ基準で検証する。
           try {
             resolve(parse(body));
           } catch (error) {
@@ -3025,7 +3453,7 @@ export class DaemonClient {
     );
   }
 
-  // -- Workspace memory (workspace memory/agents) ------------------------------
+  // -- Workspace memory (workspace memory/agents) ------------------------------ （ワークスペースのメモリ（QWEN.md 等）とエージェント）
 
   /**
    * Fetch the daemon's `QWEN.md` / `AGENTS.md` snapshot. Read-only;
@@ -3045,6 +3473,20 @@ export class DaemonClient {
    * to read the global file, which sits outside the bound workspace and
    * so is refused by `readWorkspaceFile`. Daemons that predate it ignore
    * the flag and return metadata only.
+   *
+   * 日本語
+   * デーモンの `QWEN.md` / `AGENTS.md` のスナップショットを取得する。読み取り専用。未知のデーモンに対して
+   * 呼ぶ前に `caps.features.workspace_memory` を確認すること。紐付いたワークスペースのルートにも
+   * `~/.qwen` にもメモリファイルが無ければ、`initialized: false` と空の `files` 配列を返す。
+   *
+   * v1 が探すのは紐付いたワークスペースのルートと、ユーザーのグローバル `~/.qwen` ディレクトリだけ —
+   * 親ディレクトリをたどったり、ワークスペース配下を再帰的に探したりはしない。ルートの補助関数
+   * `walkWorkspaceForMemory` は将来の階層モード用に上方向へたどるループ本体を残しているが、
+   * このリリースでは 1 回目で break する。
+   *
+   * `includeContent` を指定すると各ファイルの本文も返す。グローバルのファイルはワークスペースの外にあり
+   * `readWorkspaceFile` では拒否されるので、これが唯一の読み取り手段。この機能より古いデーモンは
+   * フラグを無視してメタデータだけを返す。
    */
   async workspaceMemory(options?: {
     includeContent?: boolean;
@@ -3069,6 +3511,13 @@ export class DaemonClient {
    * When the daemon advertises `workspace_memory`, expect 200 with
    * `{ ok, filePath, bytesWritten, mode }`; older daemons without the
    * capability return 404.
+   *
+   * 日本語
+   * ワークスペースまたはグローバルのスコープで `QWEN.md` に追記、または置き換える。
+   * 厳格な変更系ゲート（strict mutation gate）は、信頼されたループバックからの呼び出しならトークン無しでも通すが、
+   * 古いデーモンや信頼されていない埋め込み環境では `token_required` を返すことがある。
+   * デーモンが `workspace_memory` を告知していれば `{ ok, filePath, bytesWritten, mode }` 付きの 200 を期待できる。
+   * その機能が無い古いデーモンは 404 を返す。
    */
   async writeWorkspaceMemory(
     req: DaemonWriteMemoryRequest,
@@ -3094,6 +3543,11 @@ export class DaemonClient {
    * Queue a hidden managed-memory remember task for the daemon's bound
    * workspace. This does not require an existing session; callers should
    * poll `getWorkspaceMemoryRememberTask()` until the task is terminal.
+   *
+   * 日本語
+   * デーモンに紐付いたワークスペースに対し、非表示の managed-memory「記憶（remember）」タスクを積む。
+   * 既存のセッションは不要。呼び出し側はタスクが終了状態になるまで `getWorkspaceMemoryRememberTask()` を
+   * ポーリングすること。
    */
   async rememberWorkspaceMemory(
     content: string,
@@ -3102,6 +3556,8 @@ export class DaemonClient {
     if (opts.scope) {
       // An old daemon silently ignores `scope` and auto-routes the write;
       // pre-flight so the degradation is a loud capability error instead.
+      // 古いデーモンは `scope` を黙って無視して書き込み先を自動で決めてしまうので、事前確認して
+      // 「静かな劣化」ではなく、目に見える機能不足エラーにする。
       await this.requireCapability(
         opts.scope === 'project'
           ? 'workspace_memory_remember_project_scope'
@@ -3141,6 +3597,8 @@ export class DaemonClient {
     if (opts.scope) {
       // Without the tag an old daemon runs an UNSCOPED forget that can
       // delete entries from both stores — pre-flight instead of degrading.
+      // このタグが無い古いデーモンはスコープ指定なしの forget を実行し、両方のストアから項目を消しかねない —
+      // 劣化させずに事前確認する。
       await this.requireCapability('workspace_memory_forget_scope');
     }
     return await this.jsonRequest<DaemonWorkspaceMemoryForgetTask>(
@@ -3193,7 +3651,7 @@ export class DaemonClient {
     );
   }
 
-  // -- Workspace agents (workspace memory/agents) ------------------------------
+  // -- Workspace agents (workspace memory/agents) ------------------------------ （ワークスペースのエージェント（サブエージェント定義））
 
   async listWorkspaceAgents(): Promise<DaemonWorkspaceAgentsStatus> {
     return await this.fetchWithTimeout(
@@ -3212,6 +3670,10 @@ export class DaemonClient {
    * Create a project- or user-level subagent. 409 `agent_already_exists`
    * when a same-name agent is already registered at the chosen level;
    * 422 `invalid_config` for validation failures.
+   *
+   * 日本語
+   * プロジェクトレベルまたはユーザーレベルのサブエージェント（subagent）を作成する。選んだレベルに
+   * 同名のエージェントが既に登録されていれば 409 `agent_already_exists`、検証エラーなら 422 `invalid_config`。
    */
   async createWorkspaceAgent(
     req: DaemonCreateAgentRequest,
@@ -3333,6 +3795,14 @@ export class DaemonClient {
    * `{ scope: 'global' }` to update the user-level definition
    * specifically. Without the scope the daemon resolves through the
    * default precedence (project > user) and updates the project entry.
+   *
+   * 日本語
+   * プロジェクトレベルまたはユーザーレベルのサブエージェント定義を更新する。組み込み / 拡張機能 /
+   * セッションレベルのエージェントは読み取り専用で 403 `agent_readonly`、存在しなければ 404 `agent_not_found`。
+   *
+   * 任意の `scope` は削除ヘルパーと同じ扱い: プロジェクトのエージェントが同名のユーザーレベルの
+   * エージェントを覆い隠している場合、`{ scope: 'global' }` を渡すとユーザーレベルの定義を明示的に更新できる。
+   * scope が無ければデーモンは既定の優先順位（プロジェクト > ユーザー）で解決し、プロジェクトの方を更新する。
    */
   async updateWorkspaceAgent(
     agentType: string,
@@ -3367,6 +3837,11 @@ export class DaemonClient {
    * `scope` query narrows deletion to one level when the same name
    * exists at both. Idempotent for SDK callers — both 204 (deleted)
    * and 404 (already gone) resolve successfully.
+   *
+   * 日本語
+   * プロジェクトレベルまたはユーザーレベルのサブエージェント定義を削除する。同じ名前が両方のレベルに
+   * ある場合、任意の `scope` クエリで削除対象を一方に絞れる。SDK の呼び出し側から見て冪等 —
+   * 204（削除した）と 404（既に無い）のどちらも成功として resolve する。
    */
   async deleteWorkspaceAgent(
     agentType: string,
@@ -3387,7 +3862,7 @@ export class DaemonClient {
           try {
             await res.body?.cancel();
           } catch {
-            /* body already consumed or no body */
+            /* body already consumed or no body （本体は消費済みか、本体が無い） */
           }
           return;
         }
@@ -3399,6 +3874,12 @@ export class DaemonClient {
         // agent was deleted when the request never reached a route
         // that understands workspace agents. Failing on non-
         // structured 404s makes routing errors visible.
+        //
+        // 日本語
+        // デーモンが明示的に `agent_not_found` と言った場合に限り冪等として扱う。素の 404（例: HTTP プロキシが
+        // 返す汎用ページ、ルートを知らない古いデーモン、誤ったロードバランサーの振り分け）まで握りつぶすと、
+        // ワークスペースのエージェントを理解するルートにリクエストが届いていないのに、SDK の呼び出し側は
+        // 削除できたと思い込んでしまう。構造化されていない 404 は失敗させ、ルーティングの誤りを見えるようにする。
         if (res.status === 404) {
           const err = await this.failOnError(
             res,
@@ -3453,7 +3934,7 @@ export class DaemonClient {
     );
   }
 
-  // -- Sessions ----------------------------------------------------------
+  // -- Sessions ---------------------------------------------------------- （セッション）
 
   async getStandaloneSessionOptions(): Promise<DaemonStandaloneSessionOptions> {
     await this.requireCapability(STANDALONE_SESSION_OPTIONS_CAPABILITY);
@@ -3761,6 +4242,17 @@ export class DaemonClient {
     // input. The SDK should be a transparent layer here: passing the
     // caller's value verbatim lets the server's validation surface
     // bugs that would otherwise hide as "wrong workspace bound".
+    //
+    // 日本語
+    // `cwd` を省略すると、デーモンは主ワークスペースにフォールバックする。JSON.stringify は値が `undefined` の
+    // プロパティを取り除くので、`cwd: undefined` は通信上「`cwd` キーなし」になり、サーバーは文書化された
+    // フォールバックの経路を通る。
+    //
+    // 定義済みの `workspaceCwd` は空文字も含めてすべてそのまま送る。真偽値で判定すると
+    // `workspaceCwd: ""`（クライアント側のバグの可能性が高い）を黙って捨ててしまい、不正な入力に対して
+    // 明確な 400 を返す代わりにサーバーがフォールバックしてしまう。ここでは SDK を透過的な層にすべきで、
+    // 呼び出し側の値をそのまま渡すことで、「違うワークスペースに紐付いた」という形で隠れてしまうバグを
+    // サーバーの検証で表面化させる。
     return await this.fetchWithTimeout(
       `${this.baseUrl}/session`,
       {
@@ -3779,6 +4271,14 @@ export class DaemonClient {
           // invalid_session_scope` surface the bug. Same shape the
           // bridge's own validation uses (`httpAcpBridge.ts:
           // spawnOrAttach`); SDK should be a transparent layer here.
+          //
+          // 日本語
+          // （真偽値判定ではなく）`!== undefined` で判定し、バグのある呼び出し側が `sessionScope: '' | null` を
+          // 渡したときにフィールドが黙って消されないようにする — デーモンの `400 invalid_session_scope` で
+          // バグを表面化させる。ブリッジ自身の検証（`httpAcpBridge.ts: spawnOrAttach`）と同じ形で、
+          // SDK はここで透過的な層であるべき。
+          // 【補足】`...(条件 ? { key: value } : {})` は「条件が真のときだけプロパティを足す」TypeScript/JavaScript の
+          // 定番イディオム（スプレッド構文）。
           ...(req.sessionScope !== undefined
             ? { sessionScope: req.sessionScope }
             : {}),
@@ -3812,6 +4312,11 @@ export class DaemonClient {
       // the generic request deadline abandons a spawn the daemon still
       // completes. Floored, unlike a restore, whose budget an operator may
       // deliberately pin below the spawn cost.
+      //
+      // 日本語
+      // セッション作成は ACP 子プロセスのハンドシェイクを待つ: これを汎用のリクエスト期限で計ると、
+      // デーモンは完了させる起動（spawn）をクライアントが見捨ててしまう。復元とは違って下限を設ける。
+      // 復元の予算は運用者が意図的に起動コストより低く固定している可能性があるため。
       this.resolveSessionSpawnTimeoutMs(),
     );
   }
@@ -3819,6 +4324,10 @@ export class DaemonClient {
   /**
    * Enumerate the session catalog for a workspace. Used by session-picker UIs.
    * Returns an empty list (not 404) when the workspace has no sessions.
+   *
+   * 日本語
+   * ワークスペースのセッション一覧（session catalog）を列挙する。セッション選択 UI で使われる。
+   * ワークスペースにセッションが無いときは（404 ではなく）空のリストを返す。
    */
   async listWorkspaceSessions(
     workspaceCwd: string,
@@ -3885,6 +4394,8 @@ export class DaemonClient {
     }
     // The ACP session/list mapping carries neither liveOnly nor sortBy; force
     // native REST rather than silently serving a different result.
+    // ACP の session/list への対応付けは liveOnly も sortBy も運ばないので、別の結果を黙って返すことのないよう
+    // ネイティブの REST を強制する。
     return await this.jsonRequest<DaemonSessionListPage>(
       `/workspace/${urlEncode(workspaceCwd)}/sessions?${query.toString()}`,
       'GET /workspace/sessions',
@@ -3899,6 +4410,12 @@ export class DaemonClient {
    * pre-flight `session_catalog_batch` once and use qualified session lists
    * on older daemons. Continue each workspace with its own returned cursor;
    * default batch cursors differ from legacy numeric list cursors.
+   *
+   * 日本語
+   * 独立した複数のワークスペースのページを、1 回のネイティブ REST リクエストで読む。呼び出し側は
+   * `session_catalog_batch` を一度だけ事前確認し、古いデーモンではワークスペース指定のセッション一覧を使う。
+   * 各ワークスペースは、それぞれ返されたカーソルで続きを読むこと。バッチの既定カーソルは
+   * 旧来の数値の一覧カーソルとは形式が異なる。
    */
   async listSessionsCatalog(
     request: DaemonSessionCatalogRequest,
@@ -3931,6 +4448,11 @@ export class DaemonClient {
    * sessions via `GET /workspace/:id/sessions/search`. Returns one summary +
    * snippet per matching session, most recently modified first. Requires a
    * daemon new enough to serve the route — older daemons answer 404.
+   *
+   * 日本語
+   * `GET /workspace/:id/sessions/search` で、ワークスペースの永続化済みセッション全体からユーザー /
+   * アシスタントのメッセージ内容を検索する。一致したセッションごとに要約 1 件 + 抜粋を、更新が新しい順に返す。
+   * このルートを提供できる新しいデーモンが必要 — 古いデーモンは 404 を返す。
    */
   async searchWorkspaceSessions(
     workspaceCwd: string,
@@ -3960,6 +4482,16 @@ export class DaemonClient {
    * probe on every poll would double request volume. Consumers preflight
    * the capability once from their already-loaded capabilities and fall
    * back to the full session catalog when it is absent.
+   *
+   * 日本語
+   * `GET /workspaces/:workspace/sessions/live-state` で、ワークスペースのメモリ上だけの
+   * ライブ状態スナップショットを読む: 揮発性の状態を持つ稼働中セッションの完全な集合と、
+   * メモリ上のセッション一覧のバージョン（等価比較用トークン）。常にネイティブの REST を使い、
+   * 差し替え可能な ACP トランスポートは使わない。
+   *
+   * このメソッドは意図的に `requireCapability('workspace_session_live_state')` で事前確認しない —
+   * ポーリングのたびに機能確認するとリクエスト数が倍になるため。利用側は読み込み済みの capabilities で
+   * 一度だけ確認し、無ければ完全なセッション一覧にフォールバックする。
    */
   getWorkspaceSessionLiveState(
     workspaceCwd: string,
@@ -3972,6 +4504,11 @@ export class DaemonClient {
    * Read complete memory-only snapshots for selected workspaces in one native
    * REST request. Callers pre-flight `workspace_session_live_state_batch` once
    * and use the single-workspace route on older daemons.
+   *
+   * 日本語
+   * 選択した複数ワークスペースの、メモリ上だけの完全なスナップショットを 1 回のネイティブ REST リクエストで読む。
+   * 呼び出し側は `workspace_session_live_state_batch` を一度だけ事前確認し、古いデーモンでは
+   * 単一ワークスペース用のルートを使う。
    */
   getSessionsLiveState(
     request: DaemonSessionLiveStateBatchRequest,
@@ -3993,6 +4530,10 @@ export class DaemonClient {
   /** Deadline for the whole recovery batch. Explicit per-request/global values
    * win. Otherwise each member gets the restore budget, capped by the platform
    * timer limit; zero means no deadline.
+   *
+   * 日本語
+   * 復旧バッチ全体の期限。リクエスト単位 / クライアント全体の明示的な値が優先される。
+   * そうでなければ各メンバーに復元予算を割り当て、プラットフォームのタイマー上限で頭打ちにする。0 は期限なし。
    */
   private resolveRestartRecoveryTimeoutMs(
     perRequestTimeoutMs: number | undefined,
@@ -4012,6 +4553,11 @@ export class DaemonClient {
    * `POST /sessions/recovery`. Read-only: no session is loaded and the
    * response carries no prompt content. Requires a daemon new enough to
    * serve the route.
+   *
+   * 日本語
+   * `POST /sessions/recovery` で、最新のプロンプトが確定しなかった（デーモン再起動などで中断された）
+   * セッションを一覧する。読み取り専用: セッションを読み込むことはなく、レスポンスにプロンプトの内容は含まれない。
+   * このルートを提供できる新しいデーモンが必要。
    */
   getRestartRecoveries(
     request: DaemonRestartRecoveryBatchRequest,
@@ -4037,6 +4583,10 @@ export class DaemonClient {
    * Continue selected restart-interrupted sessions via
    * `POST /sessions/recovery/continue`. The daemon serializes the batch,
    * loads each session when needed, and returns one result per session.
+   *
+   * 日本語
+   * `POST /sessions/recovery/continue` で、再起動により中断された選択済みセッションを続行する。
+   * デーモンはバッチを順番に処理し、必要なら各セッションを読み込み、セッションごとに 1 件の結果を返す。
    */
   continueRestartRecoveries(
     request: DaemonRestartRecoveryContinueRequest,
@@ -4198,7 +4748,7 @@ export class DaemonClient {
     );
   }
 
-  /** Admit an interrupted turn without adding a user message. */
+  /** Admit an interrupted turn without adding a user message. （ユーザーメッセージを追加せずに、中断されたターンを受け付けて再開させる） */
   async continueSession(
     sessionId: string,
     opts: {
@@ -4264,6 +4814,30 @@ export class DaemonClient {
    * `resumeSession`) instead; for `worktree_reset_interrupted` — the
    * agreeing-links shape — retrying this reset against the superseded session
    * is the repair.
+   *
+   * 日本語
+   * ワークツリーセッションのチェックアウトの所有権を、新しい置き換え用セッションへ移す
+   * （`POST /session/:id/worktree-reset`、機能 `session_worktree_reset_v1`）。成功すると 200 で、
+   * 置き換え後セッションの作成時と同じ形のレスポンスを返す。このルートは呼び出し側のクライアント ID を
+   * 一切読まないので、このメソッドも受け取らない — ただしレスポンスは登録と無縁ではない: 新規の移譲では、
+   * 実行する起動用にオーナー形式の `clientId` を発行して置き換え後セッションに登録し、本体で返す。
+   * 確定済みの移譲を冪等に再開した場合は返さない。この登録は接続（attach）ではなく（置き換え後セッションの
+   * 接続数には影響しない）、自動で切り離されることもない — 発行された ID を使い続けないなら
+   * `detachSession` に渡すこと。そうしないと置き換え後セッションはデーモンのアイドル時の後片付けに到達しない。
+   * 409 の型付き本体はリセットのエラー分類を表す: `worktree_reset_unsupported`（ワークツリーセッションではない）、
+   * `worktree_reset_active`（関係するセッションが処理中）、`worktree_reset_invalid_state`（所有権の状態が
+   * 壊れているか曖昧。このリクエストが始めた途中の移譲はロールバックされるが、以前から中断していた状態は
+   * 運用者の修復用にそのまま残す）。
+   * サイドカー（sidecar）のリンクが一致している、クラッシュした移譲はここで自己修復される: 確定前のもの
+   * （マーカーがまだこのセッションを指す、またはマーカーが無く置き換え後セッションが休眠中）はロールバックして
+   * 同じリクエスト内でやり直し、確定済みのもの（マーカーが置き換え後セッションを指す）は冪等に完了させる。
+   * それ以外の中断した形 — リンクの不一致、無効なマーカー、第三のセッションを指すマーカー、
+   * マーカー無しで置き換え後セッションがまだ稼働中 — は `worktree_reset_invalid_state`（確定済みの
+   * 置き換え後セッションが処理中なら `worktree_reset_active`）として報告し、手を付けない: 再試行しても
+   * 同じ状態を読んで同じ 409 を返すだけなので収束せず、再試行ループではなく運用者による修復が必要。
+   * `worktree_reset_interrupted`、`worktree_session_superseded`、`worktree_marker_missing` は
+   * 代わりに復元系（`loadSession` / `resumeSession`）に属する。`worktree_reset_interrupted`
+   * （リンクが一致している形）の場合は、置き換えられた側のセッションに対してこのリセットを再試行することが修復になる。
    */
   async resetWorktreeSession(
     sessionId: string,
@@ -4302,6 +4876,11 @@ export class DaemonClient {
    * Reconstruct a registered worktree from its managed snapshot. The server
    * owns archive selection; callers provide the owning workspace, never a
    * raw archive path or restore target. Secondary workspaces require cwd.
+   *
+   * 日本語
+   * 登録済みのワークツリーを、管理されたスナップショットから再構築する。どのアーカイブを使うかはサーバーが決める。
+   * 呼び出し側が渡すのは所属するワークスペースだけで、生のアーカイブパスや復元先は決して渡さない。
+   * 主ワークスペース以外では cwd が必要。
    */
   async restoreWorktreeSession(
     sessionId: string,
@@ -4356,6 +4935,13 @@ export class DaemonClient {
    * `worktree_branch_unsupported` (not a managed worktree session),
    * `worktree_already_branched` (the worktree already has a branch), and
    * `branch_already_exists` (the requested name is taken).
+   *
+   * 日本語
+   * 切り離された（detached HEAD の）管理ワークツリーを、現在の HEAD の位置で名前付きブランチにする
+   * （「ここでブランチを作成」、`POST /session/:id/worktree-branch`、機能 `session_worktree_branch_v1`）。
+   * セッション・チェックアウト・マーカーのオーナーはそのままで、ブランチのメタデータだけが変わる。
+   * 409 の型付き本体: `worktree_branch_unsupported`（管理ワークツリーのセッションではない）、
+   * `worktree_already_branched`（ワークツリーが既にブランチを持つ）、`branch_already_exists`（指定名が使用済み）。
    */
   async createWorktreeBranch(
     sessionId: string,
@@ -4396,6 +4982,15 @@ export class DaemonClient {
    * (`local_checkout_dirty`). `to: 'worktree'` creates a detached managed
    * worktree from the session's current checkout with its dirty state.
    * Refuses while a prompt is active.
+   *
+   * 日本語
+   * 同じセッションを、管理ワークツリーとローカルのチェックアウトの間で、作業内容ごと移動する
+   * （「引き継ぎ（Hand off）」、`POST /session/:id/worktree-handoff`、機能 `session_worktree_handoff_v1`）。
+   * `to: 'local'` はワークツリーのブランチをローカルのチェックアウトでチェックアウトし（コミットのある
+   * detached なワークツリーなら先にブランチを作る。`name` で自動命名を上書き）、追跡中ファイルの未コミット変更を
+   * 適用する。ローカルのチェックアウトはクリーンでなければならない（`local_checkout_dirty`）。
+   * `to: 'worktree'` はセッションの現在のチェックアウトから、未コミット状態ごと detached な管理ワークツリーを作る。
+   * プロンプトが実行中のときは拒否する。
    */
   async handoffWorktreeSession(
     sessionId: string,
@@ -4522,6 +5117,11 @@ export class DaemonClient {
    * Send a prompt from `sessionId` to another session: a new one, in its own
    * workspace or another registered one, or any other active session there.
    * The target reports back to `sessionId` when its turn finishes.
+   *
+   * 日本語
+   * `sessionId` から別のセッションへプロンプトを送る: 新しいセッション（自分のワークスペースまたは
+   * 他の登録済みワークスペース）か、そこにある他の稼働中セッション。送り先はターンが終わると
+   * `sessionId` に結果を報告する。
    */
   async sendToSubSession(
     sessionId: string,
@@ -4548,6 +5148,7 @@ export class DaemonClient {
         return (await res.json()) as DaemonSubSessionSendResult;
       },
       // The daemon may spawn or restore the session before answering.
+      // デーモンは応答する前にセッションを起動または復元することがある（そのため起動用のタイムアウトを使う）。
       this.resolveSessionSpawnTimeoutMs(),
     );
   }
@@ -4571,6 +5172,9 @@ export class DaemonClient {
   /**
    * Read one live session's runtime status and optional persisted
    * summary metadata.
+   *
+   * 日本語
+   * 稼働中セッション 1 件の実行時ステータスと、任意で永続化済みの要約メタデータを読む。
    */
   async sessionStatus(
     sessionId: string,
@@ -4781,6 +5385,11 @@ export class DaemonClient {
    * control actions, the definition name for `run-saved`, and the caller's own
    * start key for `run-script` — two concurrent starts under one key start one
    * run. `input` is read by the two start actions only.
+   *
+   * 日本語
+   * ワークフロー（workflow）の実行を制御する、または新しく開始する。`taskId` の意味はアクションで異なる:
+   * 制御系アクションでは実行 ID、`run-saved` では定義名、`run-script` では呼び出し側が決める開始キー
+   * （同じキーで同時に 2 回開始しても実行は 1 つだけ）。`input` を読むのは 2 つの開始アクションだけ。
    */
   async sessionWorkflowTaskAction(
     sessionId: string,
@@ -4812,6 +5421,7 @@ export class DaemonClient {
         action,
         // Sent only when supplied, so a control action's body is what it was
         // before start input existed.
+        // 指定されたときだけ送る。こうすれば制御系アクションの本体は、開始入力が導入される前と同じになる。
         ...(input?.args !== undefined ? { args: input.args } : {}),
         ...(input?.sourceRef !== undefined
           ? { sourceRef: input.sourceRef }
@@ -4904,6 +5514,12 @@ export class DaemonClient {
    * with optional `cwd` body) and identical error envelopes from the
    * daemon, so they collapse into a single fetch path that only
    * differs in the URL suffix and the route name reported on errors.
+   *
+   * 日本語
+   * `loadSession` / `resumeSession` の共通の通信処理。両ルートは通信上の形（POST /session/:id/{load|resume}、
+   * 任意の `cwd` を含む本体）もデーモンからのエラー形式も同一なので、URL の末尾とエラー時に報告する
+   * ルート名だけが異なる 1 つの fetch 経路にまとめている。
+   * 【補足】load は過去の履歴を再生（replay）してクライアントに流し直し、resume は再生せずに状態だけを復元する。
    */
   private async restoreSession(
     action: 'load' | 'resume',
@@ -4987,6 +5603,14 @@ export class DaemonClient {
    * `DEFAULT_SESSION_RESTORE_TIMEOUT_MS`. Restore uses the result as-is;
    * create and worktree reset go through `resolveSessionSpawnTimeoutMs`, which
    * floors it.
+   *
+   * 日本語
+   * ACP 子プロセスのハンドシェイク後にしかデーモンが応答しないリクエストの期限。
+   * `limits.sessionRestoreTimeoutMs` から決める。この値は本来「復元」用の設定値: デーモンは初期化タイムアウトから
+   * 導出するが、運用者が低く固定することもあるので、起動（spawn）にとってはハンドシェイクのコストの目安であって
+   * 上限ではない。capabilities を一度も読まずに作成するクライアントには導出元の値が無いので、
+   * `DEFAULT_SESSION_RESTORE_TIMEOUT_MS` にフォールバックする。復元はこの結果をそのまま使い、
+   * 作成とワークツリーリセットは下限を設ける `resolveSessionSpawnTimeoutMs` を経由する。
    */
   private resolveSessionOperationTimeoutMs(): number {
     if (this.hasExplicitFetchTimeout) {
@@ -5023,6 +5647,27 @@ export class DaemonClient {
    * `resumeSession` stay unbounded under an over-ceiling
    * `--session-restore-timeout-ms`, which #14622 requires ("Restore must keep
    * its `0` pass-through"). The bound below covers the spawn routes only.
+   *
+   * 日本語
+   * ACP 子プロセスを起動する 2 つのルート（作成とワークツリーリセット）の期限。運用者は
+   * `--session-restore-timeout-ms` を、`--initialize-timeout-ms` が許す起動コストよりずっと低く固定することがあり、
+   * しかもこの復元用の設定は別の作業を計るものなので、導出した予算に、これらのルートが以前使っていた
+   * 汎用のリクエスト期限という下限を設ける: 短い復元予算で作成が短くなってはならない。
+   * 復元は下限なしの予算を使う。そこで低く固定するのは意図的だから。
+   *
+   * 明示されたクライアント期限はそのまま返すので、運用者自身の値が変更されずに `fetchWithTimeout` に届く —
+   * 明示的な `0` は期限なしを意味する。（`resolveSessionOperationTimeoutMs` は `MAX_TIMER_DELAY_MS` を超える
+   * 明示値も `0` に変換するので、上限超えの場合も無制限のまま。これは以前からの挙動で、ここでは対象外。）
+   * 一方、*導出された* `0` は別の意味を持つ: `resolveSessionOperationTimeoutMs` は、告知された予算 + 余裕が
+   * `MAX_TIMER_DELAY_MS` を溢れたときにこれを返し、`fetchWithTimeout` はそれを同じく「期限なし」と読む。
+   * すると起動はタイマーも AbortSignal も付けずに行われ、止まったデーモンが作成やワークツリーリセットを
+   * プロセスの寿命いっぱい握り続け得る。そこで溢れた分は `MAX_TIMER_DELAY_MS`（タイマーで表せる最大の遅延）に
+   * 丸め、この 2 ルートでは導出された期限が必ず有限になるようにする。復元は意図的に例外:
+   * `resolveRestoreTimeoutMs` は同じ導出 `0` を `fetchWithTimeout` に渡すので、上限超えの
+   * `--session-restore-timeout-ms` の下では `loadSession` と `resumeSession` は無制限のまま。これは #14622 の
+   * 要件（「復元は `0` の素通しを維持すること」）。下の上限処理は起動系ルートだけが対象。
+   * 【補足】MAX_TIMER_DELAY_MS = 2^31-1 ミリ秒（約 24.8 日）。これを超える値を setTimeout に渡すと
+   * Node.js/ブラウザでは即時発火してしまうため、この値が実質的な上限になる。
    */
   private resolveSessionSpawnTimeoutMs(): number {
     const timeoutMs = this.resolveSessionOperationTimeoutMs();
@@ -5050,6 +5695,18 @@ export class DaemonClient {
    * The trust-folder gate inside core's `setApprovalMode` rejects
    * privileged modes in untrusted folders; the route surfaces that
    * with HTTP 403 + `errorKind: 'auth_env_error'`.
+   *
+   * 日本語
+   * 稼働中セッションの承認モード（approval mode）を変更する。
+   * デーモンは ACP 子プロセスのセッション単位の `Config` に変更を適用し、`approval_mode_changed` イベントを配信する。
+   * `opts.persist: true` を渡すと、ワークスペースの設定ファイルにも `tools.approvalMode` を書き込む。
+   * 指定しなければ変更はセッション内だけに留まり、記録が有効ならそのセッションのトランスクリプトから
+   * 復元される。ユーザーのホスト設定は汚さない。
+   *
+   * 呼ぶ前に `caps.features.session_approval_mode_control` を確認すること — 古いデーモンはこのルートを 404 で拒否する。
+   *
+   * core の `setApprovalMode` にある信頼フォルダ（trust folder）のゲートは、信頼されていないフォルダでの
+   * 特権モードを拒否する。ルートはそれを HTTP 403 + `errorKind: 'auth_env_error'` として返す。
    */
   async setSessionApprovalMode(
     sessionId: string,
@@ -5197,6 +5854,24 @@ export class DaemonClient {
    * `recap` may be `null` on too-short histories or transient model
    * failures (a 200 response with `recap: null`), per the best-effort
    * contract of the core helper.
+   *
+   * 日本語
+   * セッションの「どこまでやったか」を 1 文で要約（recap）させる。`generateSessionRecap`
+   * （core/services/sessionRecap.ts）を ACP の制御チャネルの拡張メソッド経由で呼ぶので、要約は
+   * デーモンの ACP 子プロセス内で、稼働中の LlmClient のチャット履歴をもとに計算される。
+   *
+   * 変更系ゲートは非厳格 — 姿勢は `/session/:id/prompt` と同じ（トークンを消費するが状態は変えない）。
+   * 遅いモデルでは裏のサイドクエリが既定の 30 秒より長くかかり得るので、呼び出しごとの `fetchTimeoutMs`
+   * ラッパーを使わずに `_fetch` を直接呼ぶ。recap 非対応の古いデーモンは 404 を返す —
+   * 呼ぶ前に `caps.features.session_recap` を確認すること。
+   *
+   * キャンセル: 任意の `signal` が中断するのはローカルの HTTP fetch だけ。デーモンには伝わらない —
+   * ブリッジ側の待機は 60 秒の `SESSION_RECAP_TIMEOUT_MS` という安全策まで続き、ACP 子プロセス内の
+   * サイドクエリは常に最後まで実行される（v1 ではプロセスをまたぐ中断の仕組みが無い）。将来、帯域コストに
+   * 見合うならリクエスト ID ベースのキャンセル用拡張メソッドで、端から端まで本物のシグナルを通す予定。
+   *
+   * 履歴が短すぎる場合やモデルの一時的な失敗では、core ヘルパーのベストエフォートの取り決めに従い、
+   * `recap` が `null` になり得る（`recap: null` の 200 レスポンス）。
    */
   async recapSession(
     sessionId: string,
@@ -5223,6 +5898,11 @@ export class DaemonClient {
    * `session_mod_rows` in `capabilities.features` before calling. The daemon
    * waits for the row's `ui.render` hooks, which can take as long as a model
    * call. `signal` aborts only the local fetch.
+   *
+   * 日本語
+   * 稼働中セッションの Mod に、REST でトランスクリプトの 1 行（row）を問い合わせる。呼ぶ前に
+   * `capabilities.features` に `session_mod_rows` があるか確認すること。デーモンはその行の `ui.render` フックを待つので、
+   * モデル呼び出しと同じくらい時間がかかることがある。`signal` が中断するのはローカルの fetch だけ。
    */
   async askSessionModRow(
     sessionId: string,
@@ -5263,6 +5943,12 @@ export class DaemonClient {
   /**
    * Stream answer snapshots; reconnects resume the same model request.
    * Callers must preflight `capabilities.features` for `session_btw_stream`.
+   *
+   * 日本語
+   * 回答のスナップショットをストリームで受け取る。再接続すると同じモデルリクエストの続きから再開する。
+   * 呼び出し側は `capabilities.features` に `session_btw_stream` があるか事前確認する必要がある。
+   * 【補足】`async *` は非同期ジェネレーター（async generator）。呼び出し側は `for await (const x of ...)` で
+   * 値を 1 つずつ受け取る（Java の Iterator を非同期にしたようなもの）。
    */
   async *streamSessionBtw(
     sessionId: string,
@@ -5426,6 +6112,8 @@ export class DaemonClient {
     return (await res.json()) as DaemonSessionBtwResult;
   }
 
+  // 【補足】セッションに添付ファイル（最大 8 MiB）をアップロードする。512 KiB を超え、かつデーモンが
+  // `session_attachment_chunk_upload` に対応していれば、分割（chunk）アップロード（uploadAttachmentChunks）を使う。
   async uploadSessionAttachment(
     sessionId: string,
     data: Blob,
@@ -5485,6 +6173,8 @@ export class DaemonClient {
     );
   }
 
+  // 【補足】デーモンが分割アップロードに対応しているかを判定する。結果は 60 秒キャッシュし、
+  // 同時に複数呼ばれても `/capabilities` へのリクエストは 1 本だけにまとめる（attachmentCapabilitiesRequest を共有）。
   private async supportsAttachmentChunks(
     signal?: AbortSignal,
   ): Promise<boolean> {
@@ -5539,6 +6229,9 @@ export class DaemonClient {
     return waitForAttachmentRequest(this.attachmentCapabilitiesRequest, signal);
   }
 
+  // 【補足】添付ファイルのアップロードの同時実行数を最大 2 本に制限する簡易セマフォ（semaphore）。
+  // 空きが無ければ attachmentUploadQueue に並んで待ち、解放（releaseAttachmentUpload）時に先頭を起こす。
+  // 待機中に中断された場合はキューから自分を取り除く（既に起こされていた場合は枠を返す）。
   private async acquireAttachmentUpload(
     signal?: AbortSignal,
   ): Promise<() => void> {
@@ -5569,6 +6262,11 @@ export class DaemonClient {
     else this.activeAttachmentUploads--;
   }
 
+  // 【補足】分割アップロードの本体。おおまかな流れ:
+  //   1. アップロードを作成し uploadId と有効期限を得る。
+  //   2. データを分割して順に送る（Retry-After 付きの失敗などは再試行する）。
+  //   3. 完了を通知して添付ファイルの参照を得る。
+  // 途中で失敗・中断した場合は後始末を試み、デーモンに届かなければ有効期限切れで自然に掃除される。
   private async uploadAttachmentChunks(
     sessionId: string,
     data: Blob,
@@ -5760,7 +6458,7 @@ export class DaemonClient {
             'rest',
           );
         } catch {
-          /* Expiry cleans up when the daemon is unreachable. */
+          /* Expiry cleans up when the daemon is unreachable. （デーモンに到達できない場合は、有効期限切れで後始末される） */
         }
       }
       opts?.signal?.throwIfAborted();
@@ -5828,6 +6526,8 @@ export class DaemonClient {
         const bytes = new Uint8Array(await res.arrayBuffer());
         // This package also targets browsers, where Node's Buffer is absent.
         // Chunking keeps the spread call below the engine's argument limit.
+        // このパッケージはブラウザも対象で、ブラウザには Node の Buffer が無い（そのため Base64 化を自前で行う）。
+        // 分割することで、下のスプレッド呼び出しがエンジンの引数の個数上限を超えないようにする。
         let binary = '';
         for (let offset = 0; offset < bytes.length; offset += 0x8000) {
           binary += String.fromCharCode(
@@ -5898,6 +6598,13 @@ export class DaemonClient {
    * image blocks alongside the text — pre-flight the
    * `session_attachments` capability; older daemons ignore the
    * field and drop the media.
+   *
+   * 日本語
+   * セッションのターンがまだ実行中の間に入力されたユーザーメッセージを待ち行列に積む（mid-turn message）。
+   * ACP 子プロセスはツールの実行の合間にこれを取り出すので、モデルはターンが終わる前にそれを見られる。
+   * 受け付けたリクエストはすべてデーモンが所有する。呼び出し側が ID を指定すれば、曖昧な状況での再試行が冪等になる。
+   * `opts.content` はテキストと一緒に画像などのメディアのコンテンツブロックを運ぶ —
+   * `session_attachments` 機能を事前確認すること。古いデーモンはこのフィールドを無視してメディアを捨てる。
    */
   async enqueueMidTurnMessage(
     sessionId: string,
@@ -5914,6 +6621,11 @@ export class DaemonClient {
     // can't wedge this promise forever (the caller in `actions.ts` awaits it).
     // The helper composes any caller signal with its timeout controller. Legacy
     // callers use this to cancel a push when the active turn settles.
+    //
+    // 日本語
+    // 他のメソッドと同様に `fetchWithTimeout` を通し、止まったデーモンがこの Promise を永遠に固めないようにする
+    // （`actions.ts` の呼び出し側がこれを await している）。このヘルパーは呼び出し側のシグナルとタイムアウト用の
+    // コントローラーを合成する。旧来の呼び出し側は、実行中のターンが確定したときの送信取り消しにこれを使う。
     return await this.fetchWithTimeout(
       `${this.baseUrl}/session/${urlEncode(sessionId)}/mid-turn-message`,
       {
@@ -5960,6 +6672,18 @@ export class DaemonClient {
    * `requested: true` means user messages were waiting and the agent was
    * asked, not that a response was cut. Only available when the daemon
    * advertises `session_mid_turn_send_now`.
+   *
+   * 日本語
+   * セッションの待ち行列にあるターン中メッセージを、エージェントの次のツール境界ではなく「今すぐ」届けるよう
+   * デーモンに依頼する: フォアグラウンドのターンがストリーミング中のモデル応答は打ち切られ、その応答が
+   * ツール呼び出しを始めていた場合やツール実行中の場合は、ターンは `cancelled` で終わり、プロンプトの
+   * FIFO が許すときにデーモンがメッセージを昇格（promote、通常のプロンプト化）させる。
+   * 先に積まれたプロンプトがツール境界でメッセージを受け取ることもあるし、そのプロンプトが確定したときに
+   * 昇格されることもある。それ以外（チャネル・cron・バックグラウンドのターンなど）では、このリクエストが
+   * 無い場合と同じく、ツール境界で、またはターン終了時の昇格で届けられる。どちらも起きない狭い時間帯は
+   * プロトコルのリファレンスに列挙されている。
+   * `requested: true` は「ユーザーメッセージが待っていてエージェントに依頼した」という意味で、
+   * 応答を打ち切ったことを意味しない。デーモンが `session_mid_turn_send_now` を告知している場合のみ利用可能。
    */
   async sendMidTurnMessagesNow(
     sessionId: string,
@@ -6017,6 +6741,12 @@ export class DaemonClient {
    * instead of resending accepted messages at the idle boundary. Only available
    * when the daemon advertises `session_mid_turn_message_query` — older
    * daemons answer 404 and callers keep the legacy behavior.
+   *
+   * 日本語
+   * セッションのターン中メッセージの照合用スナップショットを取得する: デーモンの待ち行列にまだ残っている
+   * メッセージと、上限付きの終了済み ID のリング（ring buffer）。呼び出し側はアイドル境界で受け付け済みの
+   * メッセージを再送する代わりに、これと突き合わせる。デーモンが `session_mid_turn_message_query` を
+   * 告知している場合のみ利用可能 — 古いデーモンは 404 を返し、呼び出し側は旧来の挙動を続ける。
    */
   async getMidTurnMessages(
     sessionId: string,
@@ -6046,6 +6776,10 @@ export class DaemonClient {
    * currently running prompt (`state: 'running'`) and any FIFO-waiting
    * prompts (`state: 'queued'`). Returns an empty array when no prompts
    * are pending.
+   *
+   * 日本語
+   * デーモンのセッション単位の保留中プロンプトの待ち行列を一覧する。現在実行中のプロンプト（`state: 'running'`）と、
+   * FIFO で待っているプロンプト（`state: 'queued'`）を含む。保留中のプロンプトが無ければ空配列を返す。
    */
   async getPendingPrompts(
     sessionId: string,
@@ -6071,6 +6805,11 @@ export class DaemonClient {
    * prompts this aborts them so the FIFO skips dispatch; for the running
    * prompt this triggers a cancel. Returns `{ removed: false }` when the
    * promptId is not found.
+   *
+   * 日本語
+   * デーモンの保留中の待ち行列から特定のプロンプトを取り除く。待機中のプロンプトなら中断して FIFO が
+   * 実行を飛ばすようにし、実行中のプロンプトならキャンセルを発生させる。promptId が見つからなければ
+   * `{ removed: false }` を返す。
    */
   async removePendingPrompt(
     sessionId: string,
@@ -6102,6 +6841,13 @@ export class DaemonClient {
    * already bound to this session.
    * Prefer `DaemonSessionClient.shellCommand()` when available because it
    * forwards the session-bound client id automatically.
+   *
+   * 日本語
+   * セッションに対して、デーモン側で直接シェルコマンドを実行する。デーモンは「セッションの直接シェル」を
+   * 有効にして起動され、かつ Bearer 認証か信頼されたループバックの運用者権限を持っている必要がある。
+   * 呼び出し側も、このセッションに紐付いたクライアント ID を指定しなければならない。
+   * 利用できるなら `DaemonSessionClient.shellCommand()` を優先すること。セッションに紐付いたクライアント ID を
+   * 自動で転送してくれるため。
    */
   async shellCommand(
     sessionId: string,
@@ -6138,6 +6884,17 @@ export class DaemonClient {
    * is MCP-discovered) or open a new session.
    *
    * Pre-flight `caps.features.workspace_tool_toggle` before calling.
+   *
+   * 日本語
+   * ワークスペースの `tools.disabled` 設定リストで、ツール名の有効 / 無効を切り替える。厳格な変更系ゲートは、
+   * 信頼されたループバックの運用者権限か、リスナーの認証情報を受け付ける。デーモンは設定ファイルを直接書き換え、
+   * 稼働中の全セッションの SSE バスに `tool_toggled` イベントを配信する。
+   *
+   * 稼働中セッションで既に登録済みのツールは、さかのぼって登録解除されることは **ない**。切り替えは次に
+   * ACP 子プロセスを起動したときに効く — 稼働中のツール一覧に変更を反映したいリスナーは、
+   * （ツールが MCP 由来なら）`POST /workspace/mcp/:server/restart` も呼ぶか、新しいセッションを開くこと。
+   *
+   * 呼ぶ前に `caps.features.workspace_tool_toggle` を確認すること。
    */
   async setWorkspaceToolEnabled(
     toolName: string,
@@ -6185,6 +6942,12 @@ export class DaemonClient {
    *
    * Pre-flight
    * `caps.features.includes('workspace_skill_settings_toggle')` before calling.
+   *
+   * 日本語
+   * スキル（Skill）を読み込まずに、名前でワークスペースのスキル設定を更新する。稼働中の ACP セッションは
+   * レスポンスが返る前にスキルの検証とコマンド一覧を更新する。`activation` は更新が遅延したか部分的だったかを報告する。
+   *
+   * 呼ぶ前に `caps.features.includes('workspace_skill_settings_toggle')` を確認すること。
    */
   async setWorkspaceSkillEnabled(
     skillName: string,
@@ -6221,6 +6984,11 @@ export class DaemonClient {
    * Pre-flight
    * `caps.features.includes('workspace_skill_settings_batch_toggle')` before
    * calling.
+   *
+   * 日本語
+   * 最大 100 個の名前について、ワークスペースのスキル設定を 1 回の書き込みで更新する。
+   *
+   * 呼ぶ前に `caps.features.includes('workspace_skill_settings_batch_toggle')` を確認すること。
    */
   async setWorkspaceSkillsEnabled(
     skillNames: readonly string[],
@@ -6248,7 +7016,7 @@ export class DaemonClient {
     );
   }
 
-  /** Save User Skill preferences by exact name; runtime propagation is asynchronous. */
+  /** Save User Skill preferences by exact name; runtime propagation is asynchronous. （ユーザーのスキル設定を正確な名前で保存する。実行時への反映は非同期） */
   setUserSkillsActivation(
     skillNames: readonly string[],
     activation: DaemonUserSkillActivation,
@@ -6313,7 +7081,7 @@ export class DaemonClient {
     );
   }
 
-  /** @internal */
+  /** @internal （内部用の API） */
   async installConfigSkillToPath(
     path: string,
     request: DaemonSkillConfigInstallRequest,
@@ -6345,7 +7113,7 @@ export class DaemonClient {
     }
   }
 
-  /** @internal */
+  /** @internal （内部用の API） */
   async installSkillArchiveToPath(
     path: string,
     request: DaemonSkillArchiveInstallRequest,
@@ -6369,7 +7137,7 @@ export class DaemonClient {
     }
   }
 
-  /** @internal */
+  /** @internal （内部用の API） */
   async skillInstallAttemptAtPath(
     path: string,
     options?: DaemonSkillInstallOptions,
@@ -6651,7 +7419,7 @@ export class DaemonClient {
     );
   }
 
-  /** @internal */
+  /** @internal （内部用 API。WorkspaceDaemonClient から使う） */
   async workspaceVoiceTranscriptionRequest(
     workspaceSelector: string,
     audio: DaemonVoiceAudioInput,
@@ -6735,6 +7503,10 @@ export class DaemonClient {
    * Record the primary workspace as trusted in the daemon host's
    * trusted-folders file. Requires operator authority over the daemon (the
    * loopback primary listener or a real bearer credential).
+   *
+   * 日本語
+   * 主ワークスペースを、デーモンホストの trusted-folders ファイルに「信頼済み」として記録する。
+   * デーモンに対する運用者権限（ループバックの主リスナー、または本物の Bearer 認証情報）が必要。
    */
   async grantWorkspaceTrust(opts?: {
     clientId?: string;
@@ -6763,6 +7535,13 @@ export class DaemonClient {
    * daemon exposes the permissions surface. A write still needs a live ACP
    * session so the active child can receive the update; without one the
    * daemon rejects the request with `permission_session_required`.
+   *
+   * 日本語
+   * 権限ルールのリストを 1 つ丸ごと置き換える。
+   *
+   * `capabilities.features` に `workspace_permissions` が含まれていれば、デーモンは権限（permissions）の API を
+   * 公開している。ただし書き込みには、稼働中の子プロセスが更新を受け取れるよう稼働中の ACP セッションが必要で、
+   * 無ければデーモンは `permission_session_required` で拒否する。
    */
   async setWorkspacePermissionRules(
     scope: DaemonPermissionScope,
@@ -6785,6 +7564,13 @@ export class DaemonClient {
    * Convenience helper that appends a single rule to the specified scope/type
    * list. Performs a non-atomic read-modify-write: GETs the current rules,
    * appends the new rule locally, then POSTs the full replacement list.
+   *
+   * 日本語
+   * 指定した scope / type のリストにルールを 1 件追加する便利ヘルパー。アトミックではない
+   * 読み取り→変更→書き込み（read-modify-write）を行う: 現在のルールを GET し、ローカルで追加し、
+   * 置き換え後の完全なリストを POST する。
+   * （remarks の訳）並行利用には安全ではない — GET と POST の間に他から変更されると、その変更は黙って上書きされる
+   * （更新の消失 / TOCTOU）。
    *
    * @remarks Not safe for concurrent use — a concurrent modification between
    * the GET and POST will be silently overwritten (lost-update / TOCTOU).
@@ -6811,6 +7597,12 @@ export class DaemonClient {
    * Convenience helper that removes a single rule from the specified scope/type
    * list. Performs a non-atomic read-modify-write: GETs the current rules,
    * removes the rule locally, then POSTs the full replacement list.
+   *
+   * 日本語
+   * 指定した scope / type のリストからルールを 1 件削除する便利ヘルパー。アトミックではない
+   * 読み取り→変更→書き込みを行う: 現在のルールを GET し、ローカルで削除し、置き換え後の完全なリストを POST する。
+   * （remarks の訳）並行利用には安全ではない — GET と POST の間に他から変更されると、その変更は黙って上書きされる
+   * （更新の消失 / TOCTOU）。
    *
    * @remarks Not safe for concurrent use — a concurrent modification between
    * the GET and POST will be silently overwritten (lost-update / TOCTOU).
@@ -6853,6 +7645,21 @@ export class DaemonClient {
    * restart all entries for a pooled server.
    *
    * Pre-flight `caps.features.workspace_mcp_restart` before calling.
+   *
+   * 日本語
+   * 設定済みの MCP サーバーを、ACP 子プロセスの `McpClientManager` を通じて再起動する。デーモンは稼働中の
+   * 予算（budget）スナップショットを事前に確認する。ソフトな拒否（探索中、無効化されたサーバー、
+   * `enforce` モードで予算超過になる場合）は `{restarted: false, skipped: true, reason}` 付きの 200 OK で返る。
+   * ハードなエラー（不明なサーバー名、稼働中の ACP チャネルが無い）だけが 2xx 以外になる。
+   *
+   * デーモン側の再起動は stdio MCP の探索を最大 5 分待つ。SDK の既定値はその予算に 30 秒の余裕を足したもので、
+   * 遅いが正常な再起動を、デーモンが作業中なのにクライアント側で中断しないようにしている。
+   * 脅威モデル上もっと短い上限が必要なら `timeoutMs` を指定でき、`0` でタイムアウトを完全に無効化できる。
+   *
+   * `entryIndex` はプールされたエントリの 1 つをインデックスで指定する。`'*'` でプールされたサーバーの
+   * 全エントリを再起動する。
+   *
+   * 呼ぶ前に `caps.features.workspace_mcp_restart` を確認すること。
    */
   async restartMcpServer(
     serverName: string,
@@ -6914,6 +7721,11 @@ export class DaemonClient {
    * it so it re-reads settings.json (channels / proxy / per-channel model).
    * Requires an enabled runtime selection; otherwise the route responds 409.
    * Pre-flight the dynamic `channel_reload` capability.
+   *
+   * 日本語
+   * デーモンが管理するチャネルワーカーを再読み込みする: デーモンはワーカーを停止・再起動し、
+   * settings.json（channels / proxy / チャネルごとのモデル）を読み直させる。ランタイムの選択が有効になっている
+   * 必要があり、そうでなければルートは 409 を返す。動的な `channel_reload` 機能を事前確認すること。
    */
   async reloadChannelWorker(opts?: {
     clientId?: string;
@@ -7262,6 +8074,11 @@ export class DaemonClient {
    * `mcp_server_added` SSE event to all live sessions. Callers
    * pre-flight `caps.features.mcp_server_runtime_mutation` before
    * calling — older daemons return 404.
+   *
+   * 日本語
+   * 実行時の MCP サーバーを追加（または置き換え）する。デーモンは設定を検証してサーバーを起動し、
+   * 稼働中の全セッションに `mcp_server_added` SSE イベントを送る。呼び出し側は呼ぶ前に
+   * `caps.features.mcp_server_runtime_mutation` を確認すること — 古いデーモンは 404 を返す。
    */
   async addRuntimeMcpServer(
     request: DaemonRuntimeMcpAddRequest,
@@ -7295,6 +8112,12 @@ export class DaemonClient {
    * returns 200 with `{ skipped: true, reason: 'not_present' }`.
    * Pre-flight `caps.features.mcp_server_runtime_mutation` before
    * calling.
+   *
+   * 日本語
+   * 実行時の MCP サーバーを名前で削除する。デーモンはサーバープロセスを終了し、ランタイムの上書き設定（overlay）から
+   * 取り除き、`mcp_server_removed` SSE イベントを送る。HTTP レベルでは冪等: サーバーが最初から無ければ
+   * デーモンは `{ skipped: true, reason: 'not_present' }` 付きの 200 を返す。
+   * 呼ぶ前に `caps.features.mcp_server_runtime_mutation` を確認すること。
    */
   async removeRuntimeMcpServer(
     name: string,
@@ -7331,6 +8154,15 @@ export class DaemonClient {
    * body. Pass `opts.force: true` to overwrite unconditionally.
    *
    * Pre-flight `caps.features.workspace_init` before calling.
+   *
+   * 日本語
+   * デーモンに紐付いたワークスペースのルートに `QWEN.md` のひな形を作る。機械的な処理だけ — LLM は呼ばない。
+   * デーモンは空ファイルを書く。AI に内容を埋めさせたいクライアントは、続けて `POST /session/:id/prompt` を呼ぶこと。
+   *
+   * 既定では上書きを拒否する — ファイルが存在し空白以外の内容を持つ場合、デーモンは既存のパスとサイズを
+   * 本体に含めて 409 `workspace_init_conflict` を返す。`opts.force: true` を渡すと無条件に上書きする。
+   *
+   * 呼ぶ前に `caps.features.workspace_init` を確認すること。
    */
   async initWorkspace(opts?: {
     force?: boolean;
@@ -7375,6 +8207,10 @@ export class DaemonClient {
    * Switch the active model for a session. Backed by ACP's currently-unstable
    * `unstable_setSessionModel`; the daemon also publishes a `model_switched`
    * event so cross-client UIs can update.
+   *
+   * 日本語
+   * セッションで使うモデルを切り替える。ACP の現時点では不安定版（unstable）の `unstable_setSessionModel` を使う。
+   * デーモンは `model_switched` イベントも配信するので、他のクライアントの UI も更新できる。
    */
   async setSessionModel(
     sessionId: string,
@@ -7409,6 +8245,11 @@ export class DaemonClient {
    * and approval mode from the live session Config; the caller supplies
    * only the turn's admitted prompt id and the mark direction. Clearing a
    * mark is client-local and has no wire call.
+   *
+   * 日本語
+   * ターンごとの「満足 / 不満足」の評価を、セッションのテレメトリ（telemetry）に `user_feedback` イベントとして記録する。
+   * モデルと承認モードはデーモンが稼働中セッションの Config から埋める。呼び出し側が渡すのは、
+   * ターンの受け付け済みプロンプト ID と評価の向きだけ。評価の取り消しはクライアント内だけの処理で、通信は発生しない。
    */
   async rateSessionTurn(
     sessionId: string,
@@ -7479,6 +8320,8 @@ export class DaemonClient {
     );
     // ACP returns configOptions only; a successful Workflow mode write has
     // already committed the session state before acknowledging the request.
+    // ACP は configOptions しか返さない。Workflow モードの書き込みが成功した場合、リクエストに応答する前に
+    // セッション状態は既に確定済み（そのため persisted を true とみなす）。
     return configId === 'workflow_mode' && this.transport.type !== 'rest'
       ? { ...result, persisted: result.persisted ?? true }
       : result;
@@ -7516,6 +8359,11 @@ export class DaemonClient {
    * zero sessions, so hosts can switch language before creating one.
    * Pre-flight `caps.features.includes('user_language_sync')` — daemons that
    * predate the route or were built without settings persistence 404.
+   *
+   * 日本語
+   * セッションを必要としない、ユーザーレベルの言語設定の同期（`POST /language`）。セッションが 0 個でも成功するので、
+   * ホストはセッション作成前に言語を切り替えられる。`caps.features.includes('user_language_sync')` を事前確認すること —
+   * このルートより古いデーモンや、設定の永続化なしでビルドされたデーモンは 404 を返す。
    */
   async setUserLanguage(
     language: string,
@@ -7546,6 +8394,21 @@ export class DaemonClient {
    * `DaemonSessionClient`) should prefer {@link promptNonBlocking}
    * and correlate via their existing event stream to avoid the extra
    * connection.
+   *
+   * 日本語
+   * エージェントにプロンプトを送る。ブロッキング（旧来の 200）とノンブロッキング（202 + SSE の `turn_complete`）の
+   * 両方のデーモン応答に対応する。
+   *
+   * 202 を返すデーモンでは、対応する `turn_complete` / `turn_error` を待つために **一時的な** SSE 購読を開く。
+   * 既に長寿命の SSE 購読を管理している呼び出し側（例: `DaemonSessionClient`）は、余分な接続を避けるため
+   * {@link promptNonBlocking} を使い、既存のイベントストリームで対応付けるべき。
+   * 【補足】処理の流れ:
+   *   1. pinSkills 等が指定されていれば必要な機能タグを事前確認する。
+   *   2. reservePromptSlot() でローカルの同時実行枠を確保（超過なら即エラー）。
+   *   3. POST /session/:id/prompt を送る（fetchTimeoutMs は適用しない。中断は signal で）。
+   *   4. 202 なら _awaitTurnComplete() で SSE を購読し、同じ promptId の turn_complete を待って結果を返す。
+   *      200 なら本体をそのまま PromptResult として返す。
+   *   5. どの経路でも最後に枠を解放する（try/finally）。
    */
   async prompt(
     sessionId: string,
@@ -7620,6 +8483,19 @@ export class DaemonClient {
    * Note: this method does not enforce the local pending-prompt cap.
    * Callers that need early-fail behavior should use {@link prompt} or
    * reserve a slot before calling this method.
+   *
+   * 日本語
+   * 投げっぱなし（fire-and-forget）のプロンプト送信。ターンの完了を待たずに 202 の受け付け応答
+   * （`{ promptId, lastEventId }`）を返す。呼び出し側は、セッションの SSE ストリーム上で `promptId` が一致する
+   * `turn_complete` / `turn_error` を観測する責任を負う。
+   *
+   * 既に長寿命の SSE 購読を維持している呼び出し側（`DaemonSessionClient` など）に推奨される経路 —
+   * {@link prompt} が 202 時の一時的なフォールバックのために開く余分な SSE 接続を避けられる。
+   *
+   * 旧来の 200 を返すデーモンでは `prompt()` にフォールバックする。
+   *
+   * 注意: このメソッドはローカルの保留中プロンプト数の上限を強制しない。早期に失敗させたい呼び出し側は
+   * {@link prompt} を使うか、このメソッドを呼ぶ前に枠を確保すること。
    */
   async promptNonBlocking(
     sessionId: string,
@@ -7651,6 +8527,9 @@ export class DaemonClient {
     return (await res.json()) as PromptResult;
   }
 
+  // 【補足】PromptRequest に pinSkills / pinExtensions / requireSessionSkillEffects が付いている場合、
+  // それに必要な機能タグ（turn_skill_file_snapshot など）をデーモンが告知しているか確認する。
+  // 不要なら undefined を返し、余計な capabilities() 呼び出しを避ける（呼び出し側は `if (check) await check`）。
   private requirePinnedPromptCapability(
     req: PromptRequest,
     signal?: AbortSignal,
@@ -7738,6 +8617,11 @@ export class DaemonClient {
     return accepted;
   }
 
+  // 【補足】202 で受け付けられたプロンプトの完了を、一時的な SSE 購読で待つ。
+  // - lastEventId（と eventEpoch）から購読を再開するので、202 応答から購読開始までの間に出たイベントも取りこぼさない。
+  // - matchTurnEvent() で同じ promptId の turn_complete を見つけたら結果を返し、turn_error なら例外を投げる。
+  // - 呼び出し側の signal で中断された場合は、デーモン側のターンも cancel()（interrupted）で止めに行く。
+  // - finally で sseAbort を中断し、一時的な SSE 接続を必ず閉じる。
   private async _awaitTurnComplete(
     sessionId: string,
     promptId: string,
@@ -7757,6 +8641,8 @@ export class DaemonClient {
         // Cursor and epoch both come from the 202 envelope: a daemon
         // restart between the 202 and this subscribe is detected as an
         // epoch mismatch instead of silently mis-resuming (DAEMON-001).
+        // カーソルとエポックはどちらも 202 応答から取る: 202 とこの購読の間にデーモンが再起動していれば、
+        // 黙って誤った位置から再開する代わりにエポック不一致として検知される（DAEMON-001）。
         ...(eventEpoch !== undefined ? { epoch: eventEpoch } : {}),
         signal: composedSignal,
       });
@@ -7792,6 +8678,11 @@ export class DaemonClient {
    * `fetchTimeoutMs`. Older daemons return 404 for
    * `/heartbeat`; clients should pre-flight
    * `caps.features.client_heartbeat` before calling.
+   *
+   * 日本語
+   * このセッションについて、デーモンの「最終確認時刻」の記録を更新する（ハートビート）。このルートは短時間で終わる —
+   * 診断と将来の失効（revocation）ポリシーのためのもの — ので、標準の `fetchTimeoutMs` を通す。
+   * 古いデーモンは `/heartbeat` に 404 を返す。クライアントは呼ぶ前に `caps.features.client_heartbeat` を確認すべき。
    */
   async heartbeat(
     sessionId: string,
@@ -7835,17 +8726,21 @@ export class DaemonClient {
         }
         // Drain so undici doesn't keep the socket pinned waiting for
         // the consumer (matches the respondToPermission rationale).
+        // 本体を捨てて（drain）、undici が利用者を待ってソケットを保持し続けないようにする（respondToPermission と同じ理由）。
         try {
           await res.body?.cancel();
         } catch {
-          /* body already consumed or no body */
+          /* body already consumed or no body （本体は消費済みか、本体が無い） */
         }
       },
     );
   }
 
-  // -- Events stream -----------------------------------------------------
+  // -- Events stream ----------------------------------------------------- （イベントストリーム）
 
+  // 【補足】セッションのイベント（SSE）を購読する非同期ジェネレーター。`for await (const ev of client.subscribeEvents(id))`
+  // の形で使い、メッセージ本文の差分・ツール呼び出し・権限要求・ターン完了などのイベントを順に受け取る。
+  // 接続が切れたら opts.lastEventId / epoch を指定して呼び直せば続きから再開できる。
   async *subscribeEvents(
     sessionId: string,
     opts: SubscribeOptions = {},
@@ -7854,6 +8749,12 @@ export class DaemonClient {
     // connect-phase timeout, Last-Event-ID, epoch pairing, maxQueued,
     // content-type validation, and SSE parsing (for REST) or JSON-RPC
     // notification filtering (for ACP transports).
+    //
+    // 日本語
+    // 処理はすべてトランスポートに委譲する。トランスポートは接続フェーズのタイムアウト、Last-Event-ID、
+    // エポックの対応付け、maxQueued、Content-Type の検証、そして SSE のパース（REST の場合）または
+    // JSON-RPC 通知の絞り込み（ACP トランスポートの場合）を担当する。
+    // 【補足】`yield*` は別のジェネレーターが出す値をそのまま自分の値として流す構文（委譲）。
     yield* this.transport.subscribeEvents(sessionId, {
       lastEventId: opts.lastEventId,
       epoch: opts.epoch,
@@ -7869,12 +8770,16 @@ export class DaemonClient {
     });
   }
 
-  // -- Permissions -------------------------------------------------------
+  // -- Permissions ------------------------------------------------------- （権限（permission）の応答）
 
   /**
    * Cast a permission vote. Returns true when the daemon accepted the vote,
    * false on 404 (request unknown or already resolved by another client —
    * the typical "lost the race" outcome under multi-client fan-out).
+   *
+   * 日本語
+   * 権限要求に投票する（許可 / 拒否を返す）。デーモンが投票を受け付けたら true、404（不明な要求、または
+   * 別のクライアントが既に解決済み — 複数クライアントへ同時配信したときの典型的な「競争に負けた」結果）なら false を返す。
    */
   async respondToPermission(
     requestId: string,
@@ -7896,10 +8801,15 @@ export class DaemonClient {
           // pool. Use `res.body?.cancel()` rather than `await res.json()`
           // because the daemon returns `{}` (no useful payload here) and
           // cancel is cheaper than a parse round-trip.
+          //
+          // 日本語
+          // 本体を捨てて、undici が利用者を待って下層のソケットを保持し続けないようにする。権限投票が頻繁な
+          // 長時間稼働のクライアントでは、これをしないとコネクションプールを使い果たす。デーモンは `{}`（ここでは
+          // 有用な中身なし）を返すので、`await res.json()` ではなく `res.body?.cancel()` を使う。パースするより安い。
           try {
             await res.body?.cancel();
           } catch {
-            /* body already consumed or no body */
+            /* body already consumed or no body （本体は消費済みか、本体が無い） */
           }
           return true;
         }
@@ -7907,7 +8817,7 @@ export class DaemonClient {
           try {
             await res.body?.cancel();
           } catch {
-            /* body already consumed or no body */
+            /* body already consumed or no body （本体は消費済みか、本体が無い） */
           }
           return false;
         }
@@ -7921,6 +8831,11 @@ export class DaemonClient {
    * should prefer this once `capabilities.features` includes
    * `session_permission_vote`; the legacy request-id-only route remains for
    * older daemons.
+   *
+   * 日本語
+   * 明示的なデーモンセッションに対して権限の投票をする。`capabilities.features` に `session_permission_vote` が
+   * 含まれるようになったら、新しいクライアントはこちらを優先すべき。リクエスト ID だけを使う旧来のルートは
+   * 古いデーモン向けに残っている。
    */
   async respondToSessionPermission(
     sessionId: string,
@@ -7940,7 +8855,7 @@ export class DaemonClient {
           try {
             await res.body?.cancel();
           } catch {
-            /* body already consumed or no body */
+            /* body already consumed or no body （本体は消費済みか、本体が無い） */
           }
           return true;
         }
@@ -7948,7 +8863,7 @@ export class DaemonClient {
           try {
             await res.body?.cancel();
           } catch {
-            /* body already consumed or no body */
+            /* body already consumed or no body （本体は消費済みか、本体が無い） */
           }
           return false;
         }
@@ -7960,11 +8875,15 @@ export class DaemonClient {
     );
   }
 
-  // -- Session lifecycle ---------------------------------------------------
+  // -- Session lifecycle --------------------------------------------------- （セッションのライフサイクル）
 
   /**
    * Close a daemon session. The daemon treats DELETE as idempotent for SDK
    * callers: both 204 (closed) and 404 (already gone) resolve successfully.
+   *
+   * 日本語
+   * デーモンのセッションを閉じる。デーモンは SDK の呼び出し側に対して DELETE を冪等に扱う:
+   * 204（閉じた）と 404（既に無い）のどちらも成功として resolve する。
    */
   async closeSession(sessionId: string, clientId?: string): Promise<void> {
     return await this.fetchWithTimeout(
@@ -7978,7 +8897,7 @@ export class DaemonClient {
           try {
             await res.body?.cancel();
           } catch {
-            /* body already consumed or no body */
+            /* body already consumed or no body （本体は消費済みか、本体が無い） */
           }
           return;
         }
@@ -8000,7 +8919,7 @@ export class DaemonClient {
           try {
             await res.body?.cancel();
           } catch {
-            /* body already consumed or no body */
+            /* body already consumed or no body （本体は消費済みか、本体が無い） */
           }
           return;
         }
@@ -8104,7 +9023,7 @@ export class DaemonClient {
     );
   }
 
-  // -- Auth device-flow ---------------------------------------------------
+  // -- Auth device-flow --------------------------------------------------- （認証のデバイスフロー（device flow））
 
   async getSubscriptionConfig(
     opts: { signal?: AbortSignal } = {},
@@ -8236,6 +9155,16 @@ export class DaemonClient {
    * for the same provider is an idempotent take-over and returns the
    * existing entry rather than starting a fresh IdP request. The
    * `attached` field on the result distinguishes the two cases.
+   *
+   * 日本語
+   * 指定したプロバイダーで OAuth のデバイスフロー（device flow）ログインを開始する。デーモンはバックグラウンドで
+   * IdP（認証サーバー）をポーリングし、型付きの `auth_device_flow_*` SSE イベントを送る。呼び出し側は
+   * `getDeviceFlow(...)` でポーリングすることもできる。
+   *
+   * プロバイダーごとのシングルトン: 同じプロバイダーのフローが保留中のときに再度呼ぶと、冪等な引き継ぎとなり、
+   * 新しい IdP リクエストを始めずに既存のエントリを返す。結果の `attached` フィールドで 2 つの場合を区別できる。
+   * 【補足】デバイスフロー = 画面に表示されたコードを別の端末のブラウザで入力してログインする方式
+   * （入力手段の乏しい CLI やリモート環境向け）。
    */
   async startDeviceFlow(opts: {
     providerId: DaemonAuthProviderId;
@@ -8270,6 +9199,12 @@ export class DaemonClient {
     // the in-flight GET -- only the post-await guard would notice, but
     // that runs only after the body is already settled (or the
     // daemon-side `fetchTimeoutMs` fires, which can be 30s+).
+    //
+    // 日本語
+    // `signal` を `fetchWithTimeout` に渡し、リクエストごとの `fetchTimeoutMs` のコントローラーと合成させる。
+    // これが無いと、ポーリング中に中断した `awaitCompletion` の呼び出し側は実行中の GET を取り消せない —
+    // await 後のガードでしか気付けないが、それは本体が確定した後（またはデーモン側の `fetchTimeoutMs`
+    // （30 秒以上になり得る）が発火した後）にしか実行されない。
     return await this.fetchWithTimeout(
       `${this.baseUrl}/workspace/auth/device-flow/${urlEncode(deviceFlowId)}`,
       { headers: this.headers({}, opts.clientId), signal: opts.signal },
@@ -8289,6 +9224,10 @@ export class DaemonClient {
    * Cancel a pending device-flow. Idempotent: terminal entries return
    * 204 (no-op); unknown ids return 404 — both resolve here, matching
    * the SDK's `closeSession` shape.
+   *
+   * 日本語
+   * 保留中のデバイスフローを取り消す。冪等: 終了済みのエントリは 204（何もしない）、不明な ID は 404 を返す —
+   * どちらもここでは resolve し、SDK の `closeSession` と同じ形にしている。
    */
   async cancelDeviceFlow(
     deviceFlowId: string,
@@ -8305,7 +9244,7 @@ export class DaemonClient {
           try {
             await res.body?.cancel();
           } catch {
-            /* body already consumed or no body */
+            /* body already consumed or no body （本体は消費済みか、本体が無い） */
           }
           return;
         }
@@ -8317,7 +9256,7 @@ export class DaemonClient {
     );
   }
 
-  /** Snapshot of persisted auth credentials + currently pending device-flows. */
+  /** Snapshot of persisted auth credentials + currently pending device-flows. （永続化済みの認証情報と、現在保留中のデバイスフローのスナップショット） */
   async getAuthStatus(
     opts: { clientId?: string } = {},
   ): Promise<DaemonAuthStatusSnapshot> {
@@ -8436,7 +9375,7 @@ export class DaemonClient {
     );
   }
 
-  /** Requests a process-local workspace in a daemon-managed empty directory. */
+  /** Requests a process-local workspace in a daemon-managed empty directory. （デーモンが管理する空ディレクトリに、プロセス内だけのワークスペースを作るよう要求する） */
   async addScratchWorkspace(): Promise<{
     id: string;
     cwd: string;
@@ -8466,7 +9405,7 @@ export class DaemonClient {
     );
   }
 
-  /** Starts an asynchronous clone of `url` into a new `target` directory. */
+  /** Starts an asynchronous clone of `url` into a new `target` directory. （`url` を新しい `target` ディレクトリへ非同期に clone し始める） */
   async startGitWorkspaceClone(input: {
     url: string;
     target: string;
@@ -8519,12 +9458,18 @@ export class DaemonClient {
     );
   }
 
-  // -- Lifecycle / disposal ------------------------------------------------
+  // -- Lifecycle / disposal ------------------------------------------------ （ライフサイクル / 破棄）
 
   /**
    * Release transport resources (WS close, etc.). Idempotent.
    * After `dispose()`, further calls to `fetch` / `subscribeEvents`
    * on the underlying transport throw `DaemonTransportClosedError`.
+   *
+   * 日本語
+   * トランスポートの資源（WebSocket の接続など）を解放する。冪等。
+   * `dispose()` 後に下層のトランスポートで `fetch` / `subscribeEvents` を呼ぶと `DaemonTransportClosedError` を投げる。
+   * 【補足】世代カウンターを進めることで、dispose 前に始まった capabilities() の結果が後から届いても
+   * キャッシュに書き込まれないようにしている。
    */
   dispose(): void {
     this.restoreBudgetGeneration = ++this.capabilitiesGeneration;
@@ -8538,6 +9483,11 @@ export class DaemonClient {
     // DaemonTransportClosedError — matching how every other post-dispose
     // request behaves. The settle handlers' identity guard keeps a late
     // settle from deleting a newer entry after this clear.
+    //
+    // 日本語
+    // 実行中のエントリを捨てると、次の workspace-providers 呼び出しは新しいリクエストを始め、破棄済みの
+    // トランスポートが DaemonTransportClosedError で拒否する — 他の dispose 後のリクエストと同じ挙動になる。
+    // 確定ハンドラーの同一性チェックにより、この clear の後に遅れて確定したものが新しいエントリを消すことはない。
     this.workspaceProvidersInFlight.clear();
     this.transport.dispose();
   }
@@ -8574,7 +9524,7 @@ export class DaemonClient {
     );
   }
 
-  /** Stale and oversized writes resolve with their outcome; other failures throw. */
+  /** Stale and oversized writes resolve with their outcome; other failures throw. （古い書き込みや大きすぎる書き込みは結果を伴って resolve し、それ以外の失敗は例外を投げる） */
   async setGeneratedUiState(
     sessionId: string,
     cardId: string,
@@ -8590,7 +9540,7 @@ export class DaemonClient {
         body: JSON.stringify(write),
       },
       async (res) => {
-        // 409 also covers the card limit, which is an error without an outcome.
+        // 409 also covers the card limit, which is an error without an outcome. （409 はカード数の上限にも使われ、これは結果を伴わないエラー）
         if (res.status !== 409 && res.status !== 413 && !res.ok)
           throw await this.failOnError(res, label);
         const body = (await res.json()) as {
@@ -8649,7 +9599,7 @@ export class DaemonClient {
     );
   }
 
-  // -- Session artifacts ---------------------------------------------------
+  // -- Session artifacts --------------------------------------------------- （セッションの成果物（artifact））
 
   async listSessionArtifacts(
     sessionId: string,
@@ -8693,17 +9643,20 @@ export class DaemonClient {
     );
   }
 
-  // -- Session metadata ----------------------------------------------------
+  // -- Session metadata ---------------------------------------------------- （セッションのメタデータ）
 
   /**
    * Patch mutable session metadata and return the effective stored metadata
    * reported by the daemon.
+   *
+   * 日本語
+   * セッションの変更可能なメタデータを部分更新し、デーモンが報告する実際に保存されたメタデータを返す。
    */
   async updateSessionMetadata(
     sessionId: string,
     metadata: {
       displayName?: string;
-      /** Best-effort initial title for a session without a custom title. */
+      /** Best-effort initial title for a session without a custom title. （独自タイトルを持たないセッション向けの、ベストエフォートの初期タイトル） */
       initialDisplayName?: string;
       pr?: Omit<DaemonSessionPrInfo, 'issues'>;
     },
@@ -8730,6 +9683,8 @@ export class DaemonClient {
             // Per-entry gate: a buggy or hostile daemon response cannot
             // surface a non-http(s) url or malformed number downstream (the
             // tooltip renders these as links). Valid entries survive.
+            // エントリごとの検査: バグのある、または悪意あるデーモンの応答が、http(s) 以外の URL や不正な番号を
+            // 下流に流せないようにする（ツールチップはこれらをリンクとして描画する）。正しいエントリは残す。
             const valid = body.prs.filter(isDaemonSessionPrInfo);
             if (valid.length > 0) result.prs = valid;
           }
@@ -8741,6 +9696,12 @@ export class DaemonClient {
   }
 }
 
+// 【補足】特定のワークスペースに限定したクライアント。DaemonClient.workspaceById() / workspaceByCwd() で生成される。
+// - `workspaceSelector` は URL エンコード済みのワークスペース ID またはパスで、多くのメソッドは
+//   `/workspaces/<selector>/...` 形式のルートを `client.workspaceJsonRequest()` 経由で呼ぶ。
+// - 通信・認証・タイムアウトは親の DaemonClient のものをそのまま共有する（自分では状態を持たない）。
+// - コンストラクタ引数に `private readonly` を付けると、その引数が同名のフィールドとして自動的に定義される
+//   （TypeScript のパラメータプロパティ。Java でいう「フィールド宣言 + コンストラクタでの代入」を 1 行で書く記法）。
 export class WorkspaceDaemonClient {
   constructor(
     private readonly client: DaemonClient,
@@ -8753,6 +9714,7 @@ export class WorkspaceDaemonClient {
     clientId?: string,
   ): Promise<DaemonRestoredSession> {
     // workspaceByCwd stores an encoded URL selector, not a filesystem path.
+    // workspaceByCwd が保存しているのはファイルシステムのパスではなく、URL エンコードされたセレクター（そのためデコードする）。
     const selector = decodeURIComponent(this.workspaceSelector);
     const workspaceCwd =
       req.workspaceCwd ??
@@ -8982,6 +9944,11 @@ export class WorkspaceDaemonClient {
    * file manager (Finder/Explorer/xdg-open). Only advertised via the
    * `workspace_local_open` capability; on a headless host the daemon answers
    * 501 `local_path_open_unavailable`.
+   *
+   * 日本語
+   * このワークスペースのディレクトリを、デーモンホストの OS のファイルマネージャー（Finder / Explorer / xdg-open）で
+   * 開くよう依頼する。`workspace_local_open` 機能でのみ告知される。ヘッドレスなホストではデーモンは
+   * 501 `local_path_open_unavailable` を返す。
    */
   async openLocally(): Promise<void> {
     await this.client.workspaceJsonRequest(
@@ -8997,6 +9964,11 @@ export class WorkspaceDaemonClient {
    * directory (Terminal.app/wt.exe/a Linux terminal emulator). Only
    * advertised via the `workspace_local_terminal` capability; on a headless
    * host the daemon answers 501 `local_path_open_unavailable`.
+   *
+   * 日本語
+   * このワークスペースのディレクトリでターミナルウィンドウ（Terminal.app / wt.exe / Linux の端末エミュレーター）を
+   * 開くよう、デーモンホストに依頼する。`workspace_local_terminal` 機能でのみ告知される。ヘッドレスなホストでは
+   * デーモンは 501 `local_path_open_unavailable` を返す。
    */
   async openTerminalLocally(): Promise<void> {
     await this.client.workspaceJsonRequest(
@@ -9011,6 +9983,11 @@ export class WorkspaceDaemonClient {
    * Send text directly through this exact workspace's channel worker.
    * A successful capability pre-flight does not guarantee worker liveness;
    * callers must treat 503 `channel_worker_unavailable` as an expected outcome.
+   *
+   * 日本語
+   * まさにこのワークスペースのチャネルワーカーを通じて、テキストを直接送信する。
+   * 機能の事前確認が成功してもワーカーが生きている保証はないので、呼び出し側は 503 `channel_worker_unavailable` を
+   * 想定内の結果として扱う必要がある。
    */
   notify(
     req: DaemonChannelNotifyRequest,
@@ -9363,6 +10340,10 @@ export class WorkspaceDaemonClient {
   /**
    * Return confirmed Git-ignored paths for at most 256 inputs.
    * Paths are relative to cwd, or the workspace root when cwd is omitted.
+   *
+   * 日本語
+   * 最大 256 個の入力パスのうち、Git で無視（ignore）されることが確認されたパスを返す。
+   * パスは cwd からの相対、cwd 省略時はワークスペースのルートからの相対。
    */
   workspaceGitIgnoredPaths(
     paths: readonly string[],
@@ -9485,6 +10466,11 @@ export class WorkspaceDaemonClient {
     // The stash/force flows chain several git commands server-side, each
     // with its own budget, so callers can outsize the client's default
     // fetch timeout instead of aborting mid-flow while the daemon runs on.
+    //
+    // 日本語
+    // stash / force の処理はサーバー側で複数の git コマンドをそれぞれの予算で連続実行するので、
+    // 呼び出し側はクライアントの既定の fetch タイムアウトより長い値を指定でき、デーモンがまだ処理中なのに
+    // 途中で中断してしまうことを避けられる。
     timeoutMs?: number,
   ): Promise<DaemonGitCheckoutResult> {
     const params = new URLSearchParams();
@@ -9591,6 +10577,13 @@ export class WorkspaceDaemonClient {
     // with its own budget, so callers can outsize the client's default
     // fetch timeout. A string binds a managed worktree to its owning session;
     // a number preserves the existing per-call timeout position.
+    //
+    // 日本語
+    // stash / force の処理はサーバー側で複数の git コマンドをそれぞれの予算で連続実行するので、
+    // 呼び出し側はクライアントの既定の fetch タイムアウトより長い値を指定できる。文字列を渡すと管理ワークツリーを
+    // 所有セッションに結び付け、数値を渡すと従来の「呼び出しごとのタイムアウト」の引数位置を保つ。
+    // 【補足】1 つの引数が string と number の両方を受け付けるユニオン型（`string | number`）。
+    // 後方互換のため、実行時に typeof で判定して意味を切り替えている。
     sessionIdOrTimeout?: string | number,
     timeoutMs?: number,
   ): Promise<DaemonGitPullResult> {
@@ -9699,6 +10692,8 @@ export class WorkspaceDaemonClient {
     if (sessionId != null) params.set('sessionId', sessionId);
     // An empty repo means "not supplied" (resolve locally); omit it so the
     // route never sees a supplied-but-empty value it must reject.
+    // 空の repo は「指定なし」（ローカルで解決する）を意味する。省略して、ルートが「指定されたが空」という
+    // 拒否すべき値を受け取らないようにする。
     if (repo != null && repo !== '') params.set('repo', repo);
     const query = params.toString();
     const suffix = `/github/prs/${number}/files${query ? `?${query}` : ''}`;
@@ -9896,7 +10891,7 @@ export class WorkspaceDaemonClient {
     return this.memoryImportRequest('/preview', 'POST', source, clientId);
   }
 
-  /** A successful submission is a durable receipt, not a completed import. */
+  /** A successful submission is a durable receipt, not a completed import. （送信の成功は「受け付けの永続的な受領証」であって、取り込み完了ではない） */
   submitMemoryImport(
     request: DaemonMemoryImportRequest,
     clientId?: string,
@@ -10109,6 +11104,8 @@ export class WorkspaceDaemonClient {
     }
     // The ACP session/list mapping carries neither liveOnly nor sortBy; force
     // native REST rather than silently serving a different result.
+    // ACP の session/list への対応付けは liveOnly も sortBy も運ばないので、別の結果を黙って返すことのないよう
+    // ネイティブの REST を強制する。
     return await this.client.workspaceJsonRequest<DaemonSessionListPage>(
       this.workspaceSelector,
       `/sessions?${query.toString()}`,
@@ -10141,6 +11138,15 @@ export class WorkspaceDaemonClient {
    * probe on every poll would double request volume. Consumers preflight
    * the capability once from their already-loaded capabilities and fall
    * back to the full session catalog when it is absent.
+   *
+   * 日本語
+   * このワークスペースの、メモリ上だけのライブ状態スナップショットを読む: 揮発性の状態を持つ稼働中セッションの
+   * 完全な集合と、メモリ上のセッション一覧のバージョン（等価比較用トークン）。常にネイティブの REST を使い、
+   * 差し替え可能な ACP トランスポートは使わない。
+   *
+   * このメソッドは意図的に `requireCapability('workspace_session_live_state')` で事前確認しない —
+   * ポーリングのたびに機能確認するとリクエスト数が倍になるため。利用側は読み込み済みの capabilities で
+   * 一度だけ確認し、無ければ完全なセッション一覧にフォールバックする。
    */
   getSessionLiveState(
     opts: { clientId?: string; timeoutMs?: number } = {},
@@ -10158,6 +11164,10 @@ export class WorkspaceDaemonClient {
    * workspace.
    * The daemon performs replay locally without attaching to the session or
    * starting ACP. This method always uses native REST transport.
+   *
+   * 日本語
+   * このワークスペースの、稼働中（アーカイブされていない）の永続化済みセッションのトランスクリプトを 1 ページ読む。
+   * デーモンはセッションに接続したり ACP を起動したりせず、ローカルで再生を行う。このメソッドは常にネイティブの REST を使う。
    */
   getSessionTranscriptPage(
     sessionId: string,
@@ -10171,7 +11181,7 @@ export class WorkspaceDaemonClient {
     );
   }
 
-  /** Read all persisted calls in one turn without loading or attaching a session. */
+  /** Read all persisted calls in one turn without loading or attaching a session. （セッションを読み込んだり接続したりせずに、1 ターン分の永続化済みツール呼び出しをすべて読む） */
   getSessionToolCalls(
     sessionId: string,
     turnId: string,
@@ -10198,7 +11208,7 @@ export class WorkspaceDaemonClient {
     );
   }
 
-  /** Read one sparse page of persisted navigation turns in this workspace. */
+  /** Read one sparse page of persisted navigation turns in this workspace. （このワークスペースの、永続化済みのナビゲーション用ターン一覧を疎な 1 ページ分読む） */
   getSessionTurnIndexPage(
     sessionId: string,
     opts: DaemonSessionTurnIndexPageOptions = {},
@@ -10211,7 +11221,7 @@ export class WorkspaceDaemonClient {
     );
   }
 
-  /** Export an active persisted session from this registered workspace. */
+  /** Export an active persisted session from this registered workspace. （この登録済みワークスペースから、稼働中の永続化済みセッションをエクスポートする） */
   exportSession(
     sessionId: string,
     opts: {
@@ -10226,7 +11236,7 @@ export class WorkspaceDaemonClient {
     );
   }
 
-  /** Export an archived persisted session from this registered workspace. */
+  /** Export an archived persisted session from this registered workspace. （この登録済みワークスペースから、アーカイブ済みの永続化セッションをエクスポートする） */
   exportArchivedSession(
     sessionId: string,
     opts: {
@@ -10519,6 +11529,8 @@ export class WorkspaceDaemonClient {
   setWorkspaceSetting(
     // The workspace-qualified settings route is workspace-only (see
     // QUALIFIED_WRITE_SCOPES); only the primary DaemonClient writes user scope.
+    // ワークスペース指定の設定ルートはワークスペーススコープ専用（QUALIFIED_WRITE_SCOPES を参照）。
+    // ユーザースコープに書き込むのは主の DaemonClient だけ。
     scope: 'workspace',
     key: string,
     value: unknown,
@@ -10587,6 +11599,10 @@ export class WorkspaceDaemonClient {
   /**
    * Record this workspace as trusted in the daemon host's trusted-folders
    * file. Requires operator authority over the daemon.
+   *
+   * 日本語
+   * このワークスペースを、デーモンホストの trusted-folders ファイルに「信頼済み」として記録する。
+   * デーモンに対する運用者権限が必要。
    */
   grantWorkspaceTrust(opts?: {
     clientId?: string;
@@ -10896,12 +11912,23 @@ export class WorkspaceDaemonClient {
  * is defensive against non-Node runtimes — browsers / edge workers /
  * stripped-down V8 hosts that may consume the SDK and ship an
  * incomplete `AbortSignal` shape.
+ *
+ * 日本語
+ * `AbortSignal.timeout` は、このパッケージが対応するすべての Node バージョンにある
+ * （`engines.node >=22.0.0` はネイティブで持つ）。下の機能検出は、Node 以外のランタイム —
+ * ブラウザ / エッジワーカー / 機能を削った V8 ホストなど、SDK を使うが `AbortSignal` の実装が不完全な環境 —
+ * に対する防御。
  */
 // Exported solely for direct unit testing — production callers go
 // through `fetchWithTimeout` above. The polyfill branch only fires on
 // runtimes where `AbortSignal.timeout` isn't natively available
 // (non-Node hosts), which can't easily be exercised from the public
 // API surface in unit tests.
+//
+// 日本語
+// 直接ユニットテストするためだけに export している — 本番の呼び出しは上の `fetchWithTimeout` を通る。
+// ポリフィル側の分岐は `AbortSignal.timeout` がネイティブに無いランタイム（Node 以外のホスト）でしか動かず、
+// ユニットテストで公開 API から再現するのは難しいため。
 export function abortTimeout(ms: number): AbortSignal {
   const tFn = (
     AbortSignal as unknown as { timeout?: (ms: number) => AbortSignal }
@@ -10921,6 +11948,16 @@ export function abortTimeout(ms: number): AbortSignal {
   // leave `name` at its default ("Error"), so callers doing
   // `if (err.name === 'TimeoutError')` would see the polyfill
   // differently from the native runtime.
+  //
+  // 日本語
+  // `.unref()` で、素早く完了する fetch の後にこのタイマーの発火を待ってイベントループが生き続けることを防ぐ
+  // （呼び出しは `await` されているので、イベントループが長生きするのは呼び出し側の問題でありここの責任ではない）。
+  // また、別の経路（合成した callerSignal が先に中断する）でコントローラーが中断したときもタイマーを解除し、
+  // ポリフィル経路で大量の短い呼び出しを行ってもタイマーが溜まらないようにする。
+  // ネイティブの `AbortSignal.timeout()` は `name === 'TimeoutError'` の DOMException で中断する（WHATWG 仕様）。
+  // コンストラクタのシグネチャは `new DOMException(message, name)` — `new DOMException('TimeoutError')` と
+  // 書くと *message* が "TimeoutError" になり `name` は既定の "Error" のままなので、
+  // `if (err.name === 'TimeoutError')` と判定する呼び出し側から見て、ポリフィルとネイティブで挙動が変わってしまう。
   const handle = setTimeout(
     () => ctrl.abort(new DOMException('timeout', 'TimeoutError')),
     ms,
@@ -10950,8 +11987,22 @@ export function abortTimeout(ms: number): AbortSignal {
  * time. It does NOT support every native edge-case (cleanup of remaining
  * listeners after the first fire is best-effort), but for `fetch`-style
  * single-shot use the difference is invisible.
+ *
+ * 日本語
+ * `AbortSignal.any` は、このパッケージが対応するすべての Node バージョンにネイティブで存在する
+ * （`engines.node >=22.0.0` が持つ）。下のポリフィル側の分岐は、`AbortSignal.any` を持たない Node 以外の
+ * ランタイム（ブラウザ / エッジワーカー / 機能を削った V8 ホスト）に対する防御 — それが無いと、
+ * そうした呼び出し側はストリーミング以外のすべてのメソッドで
+ * `TypeError: AbortSignal.any is not a function` を投げてしまう。
+ *
+ * ポリフィルは新しいコントローラーを作り、入力シグナルのどれかで最初に起きた中断（呼び出し時点で既に
+ * 中断済みのものを含む）を転送する。ネイティブのあらゆる境界ケースを再現するわけではない（最初の発火後の
+ * 残りのリスナーの後始末はベストエフォート）が、`fetch` のような 1 回きりの用途では違いは見えない。
+ * 【補足】「複数の中断シグナルのどれか 1 つでも中断されたら中断される」合成シグナルを作る。
+ * 呼び出し側のキャンセルとタイムアウトを同時に効かせるために fetchWithTimeout() などで使う。
  */
 // Exported solely for direct unit testing — see note on `abortTimeout`.
+// 直接ユニットテストするためだけに export している — `abortTimeout` の注記を参照。
 export function composeAbortSignals(signals: AbortSignal[]): AbortSignal {
   const anyFn = (
     AbortSignal as unknown as { any?: (s: AbortSignal[]) => AbortSignal }
@@ -10964,6 +12015,12 @@ export function composeAbortSignals(signals: AbortSignal[]): AbortSignal {
   // never fires for the lifetime of the SDK client) accumulate one
   // listener per SDK call — slow leak that retains the closure +
   // controller of every prior call.
+  //
+  // 日本語
+  // 入力ごとのリスナーを記録しておき、最初の中断（どの入力が発火しても）ですべて外せるようにする。これが無いと、
+  // 長寿命の AbortSignal を使い回す呼び出し側（例: SDK クライアントの寿命の間ずっと発火しない
+  // セッション単位のキャンセルシグナル）は、SDK の呼び出しごとにリスナーが 1 つずつ溜まる —
+  // 過去のすべての呼び出しのクロージャとコントローラーを保持し続ける、ゆっくりしたメモリリークになる。
   const cleanups: Array<() => void> = [];
   const detachAll = () => {
     while (cleanups.length > 0) {
@@ -10971,7 +12028,7 @@ export function composeAbortSignals(signals: AbortSignal[]): AbortSignal {
       try {
         fn?.();
       } catch {
-        /* swallow */
+        /* swallow （例外は握りつぶす） */
       }
     }
   };
@@ -10990,6 +12047,7 @@ export function composeAbortSignals(signals: AbortSignal[]): AbortSignal {
   }
   // Also detach if our composed controller aborts via some other path
   // (e.g. its consumer aborted independently — defense-in-depth).
+  // 合成したコントローラーが別の経路で中断された場合（例: 利用者が独自に中断した）にも外す — 多層防御。
   ctrl.signal.addEventListener('abort', detachAll, { once: true });
   return ctrl.signal;
 }
@@ -11003,6 +12061,14 @@ export function composeAbortSignals(signals: AbortSignal[]): AbortSignal {
  * Extracted so both `DaemonClient._awaitTurnComplete` (temporary SSE
  * fallback) and `DaemonSessionClient.prompt` (existing subscription
  * path) share the same matching logic.
+ *
+ * 日本語
+ * デーモンの SSE イベントが、`promptId` に一致する `turn_complete` または `turn_error` かどうかを調べる。
+ * `turn_complete` なら `PromptResult` を返し、`turn_error` なら `DaemonHttpError` を投げ、
+ * 一致しない / 無関係なイベントなら `undefined` を返す。
+ *
+ * `DaemonClient._awaitTurnComplete`（一時的な SSE によるフォールバック）と `DaemonSessionClient.prompt`
+ * （既存の購読を使う経路）が同じ照合ロジックを共有するために切り出している。
  */
 export function matchTurnEvent(
   event: DaemonEvent,
@@ -11059,12 +12125,17 @@ export function matchTurnEvent(
   return undefined;
 }
 
+// 【補足】prompt 系の戻り値が 202 の受け付け応答（NonBlockingPromptAccepted）か、完了済みの PromptResult かを
+// 判別する型ガード。`promptId` と `lastEventId` の両方を持てば受け付け応答とみなす。
 export function isNonBlockingAccepted(
   result: NonBlockingPromptAccepted | PromptResult,
 ): result is NonBlockingPromptAccepted {
   return 'promptId' in result && 'lastEventId' in result;
 }
 
+// 【補足】Promise を AbortSignal で「待つのをやめられる」ようにするヘルパー。元のリクエスト自体は止めずに、
+// 呼び出し側だけが中断理由（signal.reason）で reject される。共有中の capabilities リクエストやアップロード枠待ちを、
+// 1 人の呼び出し側の中断で巻き添えにしないために使う。
 function waitForAttachmentRequest<T>(
   request: Promise<T>,
   signal?: AbortSignal,

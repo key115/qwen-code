@@ -5,6 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /export スラッシュコマンドの定義。現在の会話をプレーンテキストにして出力する。
+//   - /export <ファイル名> … ダイアログを出さず、カレントディレクトリ（process.cwd()）にファイル保存する
+//   - /export（引数なし）   … ExportDialog（components/ExportDialog.tsx）を開き、クリップボードへのコピーか保存を選ばせる
+// テキスト化とファイル名の整形は ui/utils/conversationExport.ts が担当する。
+// BuiltinCommandLoader.ts で組み込みコマンドとして登録される。
+
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getErrorMessage, type Message } from '@qwen-code/core';
@@ -23,6 +29,8 @@ import {
   type SlashCommandActionReturn,
 } from './types.js';
 
+// 【補足】ファイル名を正規化（拡張子の補完など。conversationExport.ts の normalizeExportFilename 参照）し、
+// カレントディレクトリ基準の絶対パスに UTF-8 で書き込む。戻り値は書き込んだ絶対パス（結果表示用）。
 async function writeExportFile(
   fileName: string,
   content: string,
@@ -33,6 +41,10 @@ async function writeExportFile(
   return filePath;
 }
 
+// 【補足】エクスポート対象のメッセージ一覧を取得する。
+// UI はコマンド実行時に "/export ..." という入力自体をシステムメッセージ（subtype: 'local_command'）として
+// 履歴の末尾に記録している。それがエクスポート結果に混ざらないよう、末尾がこのコマンドの入力そのものなら取り除く。
+// 元の配列を壊さないよう、スプレッド構文 [...arr] で浅いコピーを作ってから pop() している。
 function getConversationMessages(
   context: CommandContext,
   commandName: string,
@@ -61,6 +73,9 @@ function getConversationMessages(
   return messages;
 }
 
+// 【補足】ダイアログのボタン（コピー / 保存）から呼ばれる共通処理。
+// action を実行して成功メッセージ or エラーメッセージを画面に追加し、結果に関わらず finally でダイアログを閉じる。
+// errorVerb はエラー文 "Failed to <verb> conversation" に埋め込む動詞（'copy' / 'export'）。
 async function runAndDismiss(
   context: CommandContext,
   action: () => Promise<string>,
@@ -116,6 +131,8 @@ export const exportCommand: SlashCommand = {
       }
     }
 
+    // 【補足】引数なしの場合: 会話内容から既定のファイル名を作り、ダイアログを返す。
+    // 戻り値の { type: 'custom_dialog', component } は ui/hooks/slashCommandProcessor.ts が画面に表示する。
     const defaultFilename = buildDefaultExportFilename(messages);
 
     return {

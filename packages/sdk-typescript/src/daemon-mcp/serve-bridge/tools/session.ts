@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッション管理系の MCP ツール（session_create / session_load /
+// session_resume / session_close / session_update_metadata / session_list / session_set_model /
+// session_context）を定義する。tools/index.ts の allTools() から呼ばれる。
+// 作成・読込・再開したセッションは state.defaultSessionId（既定セッション）になり、
+// 同時に sse.ts の startEventStream() で常時 SSE 購読を始める（prompt ツールの応答収集に必要）。
 import { z } from 'zod';
 import { tool } from '../../tool.js';
 import { formatJsonResult } from '../../formatters.js';
@@ -11,6 +16,7 @@ import type { BridgeState } from '../types.js';
 import { startEventStream, stopEventStream } from '../sse.js';
 import { handler, resolveSessionId } from '../helpers.js';
 
+// 【補足】tool() の戻り値はスキーマ型がツールごとに違うため any[] で返す（下の eslint 特殊コメントで警告を抑止）。
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export function sessionTools(state: BridgeState): any[] {
   return [
@@ -36,6 +42,8 @@ export function sessionTools(state: BridgeState): any[] {
           .describe('Session scope.'),
       },
       handler(async (args) => {
+        // 【補足】createOrAttachSession は daemon の「セッション作成または既存への接続」API。
+        // workspace_cwd 省略時は bin.ts の QWEN_WORKSPACE_CWD 由来の state.workspaceCwd を使う。
         const session = await state.client.createOrAttachSession({
           workspaceCwd: args.workspace_cwd ?? state.workspaceCwd,
           sessionId: args.session_id,
@@ -43,6 +51,8 @@ export function sessionTools(state: BridgeState): any[] {
           sessionScope: args.session_scope,
         });
         // Stop old SSE only after new session is confirmed
+        // 新しいセッションが確定してから古い SSE を止める
+        // 【補足】作成に失敗した場合に、既存セッションの SSE まで失わないようにするための順序。
         if (
           state.defaultSessionId &&
           state.defaultSessionId !== session.sessionId
@@ -51,6 +61,7 @@ export function sessionTools(state: BridgeState): any[] {
         }
         state.defaultSessionId = session.sessionId;
         // Start persistent SSE connection for this session
+        // このセッションの常時 SSE 接続を開始する
         startEventStream(state, session.sessionId);
         return formatJsonResult(session);
       }),
@@ -68,6 +79,7 @@ export function sessionTools(state: BridgeState): any[] {
           workspaceCwd: args.workspace_cwd ?? state.workspaceCwd,
         });
         // Stop old SSE only after load is confirmed
+        // 読み込み（load）が確定してから古い SSE を止める
         if (
           state.defaultSessionId &&
           state.defaultSessionId !== result.sessionId
@@ -92,6 +104,7 @@ export function sessionTools(state: BridgeState): any[] {
           workspaceCwd: args.workspace_cwd ?? state.workspaceCwd,
         });
         // Stop old SSE only after resume is confirmed
+        // 再開（resume）が確定してから古い SSE を止める
         if (
           state.defaultSessionId &&
           state.defaultSessionId !== result.sessionId
@@ -119,6 +132,8 @@ export function sessionTools(state: BridgeState): any[] {
           await state.client.closeSession(sessionId);
         } finally {
           // Always clean up SSE even if closeSession throws
+          // closeSession が例外を投げても SSE は必ず片付ける
+          // 【補足】try/finally なので、例外は呼び出し元（handler ラッパー）に伝わりつつ後始末は実行される。
           stopEventStream(state, sessionId);
           if (state.defaultSessionId === sessionId) {
             state.defaultSessionId = undefined;

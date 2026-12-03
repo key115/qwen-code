@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 起動時に表示するウェルカムヘッダーの簡素版（CLI 名 + バージョンのみ）。
+// components/AppHeader.tsx で、装飾付きのカスタムヘッダーの描画が例外で失敗したときの
+// フォールバック（Error Boundary の fallback）として使われる。失敗しにくいよう最小限の構成にしてある。
 import { Box, Text } from 'ink';
 import { theme } from '../semantic-colors.js';
 import type { CliWelcomeHeaderProps } from './WelcomeHeaderProps.js';

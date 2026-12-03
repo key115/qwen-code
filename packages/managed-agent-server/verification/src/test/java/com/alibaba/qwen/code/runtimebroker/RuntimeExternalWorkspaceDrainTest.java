@@ -53,11 +53,24 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// 【補足】このファイルの役割: 外部（EXTERNAL）ワークスペース用プロビジョナーでの「ドレイン（drain）」の処理順序を検証するテスト。
+// ドレイン = Harness（エージェントの実行単位）のセッションを閉じる際に、ランタイムを安全に止めて資源を手放す一連の手順:
+//   detach（セッション切り離し）→ ack（完了済みツール実行結果の受領確認 acknowledgeV2）→ stop（ワーカー停止。
+//   受領書 RuntimeDrainReceipt を得て DB にコミット）→ cleanup（releaseRetired: ストレージ保持者の物理的な後片付け）
+// 重要な不変条件:
+//   - ack が失敗したら stop しない（結果を受け取ったとランタイムに伝える前に止めると結果が失われる）
+//   - 受領書を DB にコミットしてから cleanup する。再起動後は受領書があれば stop をやり直さず cleanup だけ再試行する
+//   - 操作権（claim）やライフサイクル権限（lifecycle authority）が失効・変更されたら stop/cleanup に進まない
+// Fixture（末尾）は H2 + 偽の時計 + イベント記録付きのプロビジョナー/トランスポートのスタブで、各段階の失敗を注入できる。
+// verifySessionDrainResumesOriginal / verifyStorageRetirementResumesOriginal は MySQL 版の
+// RuntimeExternalWorkspaceDrainMySqlIT からも呼ばれる（package-private な static メソッド）。
 /** Broker sequencing witnesses; physical SQL ownership and native provider proof need separate integration tests.
  * Broker の処理順序を確認するテスト。SQL 上の物理的な所有権とネイティブプロバイダーの証拠には
  * 別の統合テストが必要である。
  */
 class RuntimeExternalWorkspaceDrainTest {
+    // 【補足】ack（受領確認）の応答が失われるとドレインは失敗し、stop は呼ばれず受領書も無い。
+    // ack を直して再ドレインすると ack → stop → cleanup の順に進み、RELEASED になる。
     @Test
     void lostMandatoryAckNeverStopsAndRetryCommitsReceiptBeforeRetiredCleanup() {
         try (var fixture = new Fixture()) {
@@ -76,6 +89,8 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】ワーカーがセッション切り離し（detach）を拒否した場合、ack の後で初めて stop に格上げ（escalate）する。
+    // 停止済みセッションの解放より前に受領書が保存され、セッションは RELEASED になる。
     @Test
     void refusedDetachEscalatesOnlyAfterAckAndPersistsBeforeStoppedSessionRelease() {
         try (var fixture = new Fixture()) {
@@ -90,6 +105,8 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】cleanup が失敗して受領書だけコミット済みの状態で Broker を再起動すると、
+    // 次のドレインはワーカーへの呼び出し（detach/ack/stop）を一切せず cleanup だけを再試行し、受領書も元のまま。
     @Test
     void restartWithCommittedReceiptMakesNoWorkerCallsAndRetriesOnlyCleanup() {
         try (var fixture = new Fixture()) {
@@ -110,6 +127,8 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】stop の応答が遅れている間に時計を 120 秒進めて操作権を失効させ、その後 stop を完了させる。
+    // 遅れて来た受領書は保存されず、cleanup も行われない（失効した操作権での書き込みを防ぐフェンシング）。
     @Test
     void lateNativeStopCannotPersistReceiptOrClearAfterItsClaimExpires() {
         try (var fixture = new Fixture()) {
@@ -128,6 +147,8 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】ack の応答待ちの間にライフサイクル操作権（コントロールプレーンのクローズ操作の権限）が変わった場合、
+    // runtime_admission_closed で拒否し、stop にも cleanup にも進まない。
     @Test
     void lifecycleClaimChangedWhileAckWaitsCannotReachNativeStop() {
         try (var fixture = new Fixture()) {
@@ -152,6 +173,9 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】DB から読み直したバインディングには要求単位の権限が含まれない（installLifecycleGate が null にする）が、
+    // cleanup にはドレイン要求時に明示的に渡した権限がそのまま届くことを確認する。
+    // cleanup 直前に権限が失効すると拒否され、受領書は残り DRAINING のまま（次回の再試行に備える）。
     @Test
     void retiredCleanupKeepsExplicitAuthorityAfterRepositoryDropsTransientScope() {
         try (var fixture = new Fixture()) {
@@ -178,6 +202,9 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】外部プロバイダーの最初の応答が一時的なエラー（408/429/5xx）なら再試行可能エラーとして返し、
+    // バインディングは PROVISIONING・seed とハンドルを保持したまま。Broker 再起動後の再取得では
+    // 同じ seed・ハンドル・世代で ensure → provision をやり直す（reconcile ＝既存の照合ではなく作り直し）。
     @ParameterizedTest
     @ValueSource(ints = {408, 429, 502, 503, 504})
     void initialRetryableProviderResponseKeepsSeedAndHandleAndRetryReprovisionsOriginal(int status) throws IOException {
@@ -208,6 +235,8 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】JSON でない 200 応答（不正な成功＝502 扱い）や 403（権限なし）は再試行不可とし、
+    // バインディングを RECOVERY_BLOCKED にする（何が起きたか分からないので自動では続けない）。
     @ParameterizedTest
     @ValueSource(ints = {200, 403})
     void malformedSuccessAndForbiddenProviderResponsesRemainBlocked(int status) throws IOException {
@@ -226,11 +255,18 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】H2 上で verifySessionDrainResumesOriginal を実行する。
     @Test
     void sessionDrainAttestsAndStopsTheOriginalUnleasedBinding() throws Exception {
         verifySessionDrainResumesOriginal(newDataSource());
     }
 
+    // 【補足】まだリース（起動済みランタイム）を持たないバインディングのセッションドレイン。
+    //   1. 別 Broker が操作権を持っている間は runtime_close_claim_pending で待たされ、何も呼ばれない
+    //   2. 解放後のドレインは、元の seed でランタイムを起動して実体検証し、それから停止する
+    //      （ensure → provision → attest → stop）。勝手に新しい ID のランタイムを作らない
+    //   3. RELEASED・受領書あり、verifyHarnessStopped（停止確認）も通る
+    //   4. その後、別セッションは新しいバインディングで取得できる
     static void verifySessionDrainResumesOriginal(DataSource source) throws Exception {
         try (var fixture = new Fixture(source, "session")) {
             var original = fixture.bindings.findOrCreate(fixture.request());
@@ -266,11 +302,18 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】H2 上で verifyStorageRetirementResumesOriginal を実行する。
     @Test
     void storageRetirementRetriesTheOriginalWhenAttestationFails() throws IOException {
         verifyStorageRetirementResumesOriginal(newDataSource());
     }
 
+    // 【補足】ワークスペース共有（isolation=workspace）のワーカーをストレージ退役（retireStorageBinding）で止めるシナリオ。
+    //   1. 起動が 503 で失敗し、ハンドルだけある PROVISIONING のバインディングを作る
+    //   2. セッション単位のドレインやストレージのフェンスをしても、共有ワーカーは止めない（イベントなし）
+    //   3. 退役: プロバイダー利用不可 → 再試行可能エラー / 実体検証失敗 → workspace_close_identity_unverified。
+    //      どちらも元の seed で再試行され、状態・ハンドルは保たれ、stop は呼ばれない
+    //   4. 検証が通れば RELEASED になり、3 回とも同じ seed が使われている
     static void verifyStorageRetirementResumesOriginal(DataSource source) throws IOException {
         try (var fixture = new Fixture(source, "workspace")) {
             fixture.providerResponds(503);
@@ -318,11 +361,14 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】ホスト型ワークスペースでは許可されていない（ファイル系でない）ツールの実行は、ワーカーへ送る前に
+    // 400 runtime_payload_invalid で拒否され、実行記録は not_started / workspace_tool_unsupported で完了扱いになる。
+    // 完了扱いなので、その後のセッション解放とドレインは通常どおり進む。
     @Test
     void actualHostedDeferredProducerRejectsNonFileBeforeDispatch() {
         try (var fixture = new Fixture()) {
             fixture.service.acquire("harness", "runtime", "bootstrap").toCompletableFuture().join();
-            String payload = "{\"toolName\":\"web_fetch\",\"input\":{\"url\":\"https://example.test\"}}";
+            String payload = "{\"toolName\":\"web_fetch\",\"input\":{\"url\":\"https://example.test\"}}"; // 【補足】ファイル操作ではないツール（web_fetch）の実行要求
             var prepared = fixture.prepare(payload);
             fixture.events.clear();
             var error = assertThrows(CompletionException.class, () -> fixture.service.startExecution("harness", "runtime",
@@ -345,6 +391,8 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】許可されたツールでも PREPARED（準備済み・未実行）の実行記録があれば、セッション解放は runtime_session_busy、
+    // ドレインも失敗し、ワーカーには何も呼ばれない（未処理の実行を置き去りにしない）。
     @Test
     void anAllowedPreparedExecutionStillBlocksReleaseAndDrain() {
         try (var fixture = new Fixture()) {
@@ -362,6 +410,7 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】受領書コミット済みのバインディングが再起動で LOST にされても、ドレインは受領書を使って cleanup だけ行い RELEASED にする。
     @Test
     void restartLostWithCommittedReceiptDrainsPastTheStaleSessionAndReleases() {
         try (var fixture = new Fixture()) {
@@ -406,6 +455,8 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
+    // 【補足】受領書なしで LOST にされた（ワーカーはまだ生きている）場合、ドレインはワーカーを stop して受領書を得てから
+    // cleanup し、バインディングとセッションを RELEASED にする。
     @Test
     void restartLostLiveWorkerWithoutReceiptStopsForReceiptAndReleases() {
         try (var fixture = new Fixture()) {
@@ -503,6 +554,7 @@ class RuntimeExternalWorkspaceDrainTest {
         });
     }
 
+    // 【補足】テストから現在時刻（now）を自由に進められる時計。リース失効を待たずに再現するために使う。
     private static final class MutableClock extends Clock {
         private Instant now = Instant.parse("2026-10-26T00:00:00Z");
         public ZoneId getZone() { return ZoneOffset.UTC; }
@@ -510,6 +562,12 @@ class RuntimeExternalWorkspaceDrainTest {
         public Instant instant() { return now; }
     }
 
+    // 【補足】テスト環境一式。主なフィールド:
+    //   - events: スタブが呼ばれた順に "ensure"/"provision"/"attest"/"detach"/"ack"/"stop"/"cleanup" 等を記録する
+    //   - failAck / failCleanup / refuseDetach / failAttestation / pendingAck / pendingStop: 各段階の失敗・遅延の注入スイッチ
+    //   - lifecycleCurrent / expireAtCleanup / authority: ライフサイクル権限の検査を再現する
+    //   - bindings（本物の JDBC リポジトリ）と repository（サービスに渡す方。installLifecycleGate でプロキシに差し替え可能）
+    // 最初に作られるバインディングの ID は固定で "binding"（binding() で参照）。
     private static final class Fixture implements AutoCloseable {
         private final MutableClock clock = new MutableClock();
         private final RuntimeScope scope;
@@ -543,6 +601,9 @@ class RuntimeExternalWorkspaceDrainTest {
         private HttpServer providerServer;
         private ExternalHttpRuntimeClient providerClient;
         private CompletableFuture<RuntimeDrainReceipt> pendingStop;
+        // 【補足】外部ワークスペース用プロビジョナーのスタブ。受付・ensure・停止可否の判定は本物（bootIdentity）に委ね、
+        // provision / reconcile / stopDrained はイベントを記録して偽のリース・受領書を返す。
+        // stopDrained では「実行記録があるなら ack 済みであること」を検査し、ack 前の停止を検出する。
         private final RuntimeProvisioner provider = new RuntimeProvisioner() {
             public String kind() { return ExternalWorkspaceProvisioner.KIND; }
             public RuntimeProvisionRequest createRequest(RuntimeScope selected, String isolation) {
@@ -586,6 +647,8 @@ class RuntimeExternalWorkspaceDrainTest {
                 return pendingStop == null ? CompletableFuture.completedFuture(receipt(binding)) : pendingStop;
             }
         };
+        // 【補足】ランタイム通信のスタブ。release=detach、releaseRetired=cleanup、acknowledgeV2=ack に対応する。
+        // cleanup では「受領書がコミット済みで、現在のバインディングと一致し、操作権が有効」であることを検査する。
         private final RuntimeTransport transport = new RuntimeTransport() {
             public CompletionStage<RuntimeAttestation> attest(RuntimeLease lease, RuntimeProvisionRequest request, RuntimeProvisionSeed seed) {
                 events.add("attest");
@@ -657,6 +720,8 @@ class RuntimeExternalWorkspaceDrainTest {
             this(newDataSource(), "session");
         }
 
+        // 【補足】初期化手順: スキーマ作成 → 偽時計付き DataSource → 各リポジトリ → 本物の外部プロビジョナー（通信はすべて失敗するスタブ）
+        // → EXTERNAL ストレージ登録・ワークスペース実体化・Harness セッション行の挿入 → サービス生成。
         Fixture(DataSource source, String isolation) {
             ManagedSchema.initialize(source);
             this.source = fakeClockDataSource(source, clock);
@@ -699,6 +764,7 @@ class RuntimeExternalWorkspaceDrainTest {
             service = newService();
         }
 
+        // 【補足】コントロールプレーン側の Harness セッション行（ma_session）を直接挿入する。
         void insertSession(String harnessSessionId) {
             jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, gmt_create, gmt_modified, workspace_id,"
                     + " workspace_generation, workspace_storage_id, cwd_relative, context_config_ref, context_revision,"
@@ -708,6 +774,7 @@ class RuntimeExternalWorkspaceDrainTest {
                     WorkspaceExecutionProfile.POLICY_REF, "hosted-workspace-external-files/1");
         }
 
+        // 【補足】サービスを（再）生成する。close → newService で Broker の再起動を表現する。
         RuntimeBrokerService newService() {
             return RuntimeBrokerTestAccess.service(
                     ignored -> CompletableFuture.completedFuture(scope),
@@ -745,6 +812,7 @@ class RuntimeExternalWorkspaceDrainTest {
                 throw new RuntimeBrokerException(409, "runtime_admission_closed", "Lifecycle claim changed", false);
             }
         }
+        // 【補足】常に指定ステータスで "not-json" を返す偽の外部プロバイダーを立て、provision をそこへ向ける。
         void providerResponds(int status) throws IOException {
             providerServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             providerServer.createContext("/provision", exchange -> {
@@ -755,7 +823,7 @@ class RuntimeExternalWorkspaceDrainTest {
                 exchange.close();
             });
             providerServer.start();
-            providerClient = new ExternalHttpRuntimeClient(URI.create("http://127.0.0.1:" + providerServer.getAddress().getPort()),
+            providerClient = new ExternalHttpRuntimeClient(URI.create("http://127.0.0.1:" + providerServer.getAddress().getPort()), // 【補足】偽プロバイダーへ接続するクライアント
                     "test-provider-token-1234", Duration.ofSeconds(5));
         }
         RuntimeProvisionRequest request() {
@@ -774,6 +842,7 @@ class RuntimeExternalWorkspaceDrainTest {
             return service.prepareExecution("harness", "runtime", "key", Map.of("sessionId", "runtime", "promptId", "turn",
                     "callId", "call", "argsDigest", "sha256:" + DigestUtils.sha256Hex(payload)), null).toCompletableFuture().join();
         }
+        // 【補足】セッション取得 → ストレージ所有権の取得 → write_file ツールを準備・実行し、完了と ack まで済ませる共通準備。
         void acquireAndExecute() {
             service.acquire("harness", "runtime", "bootstrap").toCompletableFuture().join();
             // The control plane claims storage ownership for the admitted Session
@@ -787,6 +856,7 @@ class RuntimeExternalWorkspaceDrainTest {
             assertTrue(executions.findByExecutionCallId(prepared.getExecutionCallId()).isSettled());
             assertTrue(events.contains("ack"));
         }
+        // 【補足】Harness セッションのドレインを同期的に実行する（失敗時は CompletionException）。retire はストレージ退役。
         void drain() { service.drainHarnessSession("tenant", "harness").toCompletableFuture().join(); }
         void retire(RuntimeBindingRecord binding) {
             service.retireStorageBinding("tenant", "workspace", "retire",

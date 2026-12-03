@@ -8,6 +8,13 @@ import { describe, expect, it } from 'vitest';
 import { summarizeTrajectory } from './summarizeTrajectory';
 import type { Trajectory, TrajectoryRow } from './types';
 
+// 【補足】このファイルの役割: trajectory/summarizeTrajectory.ts の summarizeTrajectory() を検証する。
+// この関数はトラジェクトリ全体の集計（ターン数、リクエスト/ツール数、失敗数、メインセッションのリクエスト合計時間、
+// 経過時間 elapsedMs、稼働時間 activeMs、タイムラインに描けた行数、開始時刻欠落・計測欠落の件数）を計算し、
+// トラジェクトリパネルの概要表示（client/components/artifacts/TrajectoryOverview.tsx 等）で使われる。
+// 方針: 「記録が無い」と「0」を区別する（記録が無ければ undefined、実測 0 なら 0）。
+
+// 【補足】T は基準のエポックミリ秒。request / tool は時間情報の有無を細かく制御できる行ファクトリ。
 const T = 1_700_000_000_000;
 
 function request(
@@ -73,6 +80,12 @@ function trajectory(rows: TrajectoryRow[]): Trajectory {
 }
 
 describe('summarizeTrajectory', () => {
+  // 【補足】代表的な入力での全項目の期待値:
+  // - requestCount 3（A, S, B）、toolCount 4、失敗はリクエスト B とツール Y の 1 件ずつ
+  // - mainRequestMs = A(1000) + B(500) = 1500（サブエージェント S は含めない）
+  // - elapsedMs = 最初の開始 T から最後の終了 T+4500 まで = 4500
+  // - activeMs = 0〜1600ms と 4000〜4500ms の稼働区間の合計 = 2100（並列区間は重複して数えない）
+  // - plottedCount 5（開始時刻のある行）、missingStartCount 1（Z: 所要時間だけ）、missingTimingCount 1（W: 計測なし）
   it('counts projected rows and measures parallel spans and idle gaps', () => {
     const summary = summarizeTrajectory(
       trajectory([
@@ -100,6 +113,8 @@ describe('summarizeTrajectory', () => {
     });
   });
 
+  // 【補足】開始時刻の欠落（A, B）と計測自体の欠落（C）を別々に数える。開始時刻のある行が 1 つも無ければ
+  // 経過時間・稼働時間は計算できないので undefined。所要時間の合計（mainRequestMs）は開始時刻が無くても出せる。
   it('keeps missing starts distinct from missing durations', () => {
     const summary = summarizeTrajectory(
       trajectory([
@@ -115,6 +130,8 @@ describe('summarizeTrajectory', () => {
     expect(summary.missingTimingCount).toBe(1);
   });
 
+  // 【補足】実測 0ms のメインリクエストは 0 として表示する。メインのリクエストが無くサブエージェントだけなら
+  // mainRequestMs は undefined（0 ではない）だが、リクエスト数と稼働時間には含める。
   it('distinguishes measured zero and absent main requests', () => {
     expect(
       summarizeTrajectory(trajectory([request('A', 0, T, 0)])),
@@ -129,6 +146,7 @@ describe('summarizeTrajectory', () => {
     expect(subagent.activeMs).toBe(300);
   });
 
+  // 【補足】ツールの失敗判定では、計測フレーム由来の toolStatus をブロックの status より優先する（失敗は B の 1 件）。
   it('uses tool status in preference to the block status', () => {
     const summary = summarizeTrajectory(
       trajectory([

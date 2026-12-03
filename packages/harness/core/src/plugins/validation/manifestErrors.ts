@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: プラグインのマニフェスト（plugin.json や marketplace.json）の
+// 読み込み・検証エラーを「人間が読める 1 行の文字列」に整形するユーティリティ。
+// - formatManifestError(): plugins/pluginLoader.ts でマニフェスト読み込み失敗時の parseError 作成に使う。
+// - formatZodIssues(): plugins/management/marketplaceManager.ts でマーケットプレイスの
+//   マニフェスト検証エラーをメッセージに埋め込むのに使う。
+// Zod は TypeScript のスキーマ検証ライブラリ（Java の Bean Validation に近い役割）で、
+// 検証失敗時は ZodError に issue（どのパスで何が違反したか）の配列が入る。
 import { ZodError } from 'zod';
 
 import { getErrorMessage } from '../../utils/errors.js';
@@ -16,6 +23,20 @@ import { getErrorMessage } from '../../utils/errors.js';
  *
  * Plain string output, suitable for embedding in error messages,
  * diagnostics, and CLI status lines that must stay single-line.
+ *
+ * 日本語
+ * ZodError を人間が読める 1 行に平坦化する。同じ親パス・同じメッセージで繰り返される
+ * 配列要素の問題はインデックス範囲にまとめる（例: `skills[0-9]: Path must start with ./`）。
+ *
+ * 戻り値はプレーンな文字列なので、1 行に収める必要があるエラーメッセージ・診断・
+ * CLI のステータス行にそのまま埋め込める。
+ *
+ * 【補足】処理の流れ:
+ * 1. 各 issue のパス末尾が数値（配列インデックス）でなければ `path: message` をそのまま出力。
+ * 2. 数値なら「親パス + メッセージ」をキーにグループ化し、インデックスを集める。
+ * 3. 出力時にインデックスをソート・重複除去し、連続する番号を `0-9` のような範囲に圧縮する。
+ * 例: skills[0], skills[1], skills[2], skills[5] が同じ違反 → `skills[0-2,5]: ...`
+ * 出力順は最初に出現した順を保つ（output 配列にグループオブジェクトを先に積むため）。
  */
 export function formatZodIssues(error: ZodError): string {
   type IssueGroup = {
@@ -25,6 +46,8 @@ export function formatZodIssues(error: ZodError): string {
   };
   type OutputEntry = string | IssueGroup;
 
+  // 【補足】キーは `親パス\0メッセージ`。\0（NUL 文字）は通常のパスやメッセージに
+  // 現れないため、区切り文字として衝突しにくい。
   const groups = new Map<
     string,
     IssueGroup
@@ -78,6 +101,17 @@ export function formatZodIssues(error: ZodError): string {
  *
  * Use this whenever a manifest is read from disk and may fail at any
  * stage of the read → JSON.parse → schema.parse pipeline.
+ *
+ * 日本語
+ * マニフェストの読み込み・パース・検証エラーを、表示用の文字列に整形する。
+ *
+ * - JSON 構文エラー → 元のメッセージ（例: "Unexpected token } ..."）
+ * - Zod の検証エラー → `path: message; path: message`
+ *
+ * マニフェストをディスクから読み、「読み込み → JSON.parse → schema.parse」の
+ * どの段階でも失敗しうる場面で使う。
+ * 【補足】引数が unknown 型なのは、catch 節で受けた値（TypeScript では型が保証されない）を
+ * そのまま渡せるようにするため。
  */
 export function formatManifestError(error: unknown): string {
   if (error instanceof ZodError) {

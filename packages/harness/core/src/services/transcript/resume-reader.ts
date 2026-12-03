@@ -40,6 +40,17 @@ import type {
   ResumeTranscriptResult,
 } from './repository.js';
 
+// 【補足】このファイルの役割: セッション再開（resume）のためにトランスクリプト JSONL を「予算付き」で読み込み、
+// TranscriptIndex（./index.ts）を組み立てて投影関数（project）に渡す。
+// - readBoundedTranscriptIndex(): 全履歴を読み込む（全ブランチを見る必要がある利用者向け）
+// - readBoundedTranscript(): 通常の resume 用。ファイルが大きければ、最新の確定済み compact 境界より後ろ（末尾）
+//   と、その前にある必要なメタデータだけを読む「compact-tail」戦略でメモリを節約する
+// 読み取りの前後でファイルのスナップショット（snapshot.ts）を照合し、途中で書き換えられていたら 'snapshot' エラーにする。
+// 主な呼び出し元: store.ts / repository.ts の resume 読み取り、../worktree-discovery.ts【推測】。
+// 予算・キャンセル管理は resume-read-budget.ts の ResumeReadAttempt に委ねる。
+
+// 【補足】JSONL ファイル内の 1 レコードの物理位置。byteOffset/byteLength でファイル内の範囲、
+// order はファイル全体での出現順（0 始まりの通し番号）、line は行番号。
 interface Position {
   readonly byteOffset: number;
   readonly byteLength: number;
@@ -47,12 +58,12 @@ interface Position {
   readonly line: number;
 }
 
-/** 全文件 UUID 去重只保留最后位置和会话，不保留已裁掉正文的图信息。 */
+/** 全文件 UUID 去重只保留最后位置和会话，不保留已裁掉正文的图信息。 （ファイル全体のメッセージ UUID を重複排除し、最後に現れた位置とセッション ID だけを持つ。本文を捨てた部分の親子グラフ情報は保持しない。） */
 interface MessageDescriptor extends Position {
   readonly sessionId: string;
 }
 
-/** 边界按物理记录保存；同 UUID 的不同版本可能具有不同提交状态。 */
+/** 边界按物理记录保存；同 UUID 的不同版本可能具有不同提交状态。 （compact 境界は物理レコード単位で保存する。同じ UUID でも版ごとに確定（commit）状態が異なる場合があるため。） */
 interface CompactDescriptor extends Position {
   readonly type: 'system';
   readonly uuid: string;
@@ -66,6 +77,15 @@ interface ReplacementPosition extends Position {
   readonly targets: readonly string[];
 }
 
+// 【補足】1 回目の走査で集める「構造情報」（本文は持たず位置だけ）。
+// - messages: UUID → 最後の位置とセッション ID
+// - compacts: compact 境界（会話を要約して古い履歴を区切ったレコード）の一覧
+// - metadata / latestMetadata: タイトル等のメタデータ位置。latestMetadata はキーごとに最後の 1 件だけ（後勝ち）
+// - snapshots: file-history-snapshot（ファイル変更履歴）の位置。messageId をキーにする
+// - replacements: content-replacement（過去メッセージの内容差し替え）の位置と対象 UUID
+// - commits: compact が確定したかの記録（active-leaf レコードから）
+// - marker: このセッションの現在の葉（最新メッセージ）UUID
+// - mixedSession: 他セッションのメッセージが混在しているか（混在時は compact-tail を使わない）
 interface Structure {
   readonly messages: Map<string, MessageDescriptor>;
   readonly compacts: CompactDescriptor[];
@@ -87,10 +107,25 @@ type ProjectResume = (
 /**
  * 默认单遍保留的源文件字节上限。超限只降级回两遍流式读取，不拒绝读取；
  * 解码后堆占用约为源字节的数倍，阈值保证超大文件不会比两遍路径更差。
+ *
+ * 日本語
+ * 既定で「1 回の走査結果を保持して再利用する（single pass）」ときの元ファイルのバイト数上限。
+ * 超えても読み取りを拒否はせず、2 回走査するストリーミング読み込みに切り替えるだけ。
+ * デコード後のヒープ使用量は元のバイト数の数倍になるので、この閾値によって巨大ファイルでも
+ * 2 回走査の経路よりメモリ面で悪くならないようにしている。
  */
 const DEFAULT_SINGLE_PASS_RETENTION_CAP_BYTES = 256 * 1024 * 1024;
 
-/** Full history boundary for consumers that must inspect every persisted branch. */
+/** Full history boundary for consumers that must inspect every persisted branch. （保存されている全ブランチを調べる必要がある利用者向けの、全履歴読み込みの入口。） */
+// 【補足】処理の流れ:
+// 1. 予算カウンターをリセットし、ファイルを開く（存在しなければ null）
+// 2. fd の stat からスナップショットを取り、サイズが保持上限を超えていれば 'unsafe'
+// 3. scanner で全行を走査し、エントリ行ごとに保持量・構造量を予算に申告して lines に溜める
+// 4. スナップショットを照合（途中で書き換わっていないか）→ TranscriptIndex を構築
+// 5. 呼び出し側の project(index) で必要な形に変換し、最後にもう一度スナップショットを照合して返す
+// yieldToEventLoop() は setImmediate を await して、長い処理の合間にイベントループへ制御を返す
+// （他の I/O やタイマーが飢餓状態にならないようにするため）。
+// <T> はジェネリクス（Java の <T> と同じ）。project の戻り値型がそのまま関数の戻り値型になる。
 export async function readBoundedTranscriptIndex<T>(
   filePath: string,
   attempt: ResumeReadAttempt,
@@ -128,6 +163,11 @@ export async function readBoundedTranscriptIndex<T>(
         // 嵌套项数量已由 retain() 的 maxNestedItems 预算约束，不重复计入结构
         // 条目预算；结构条目只统计解码后的物理记录数，避免嵌套密集的历史在
         // 其余预算均满足时仍被双重计数拒绝。
+        // インデックス、互換グラフ、投影用コンテナの分の容量をあらかじめ確保（予約）する。
+        // 入れ子要素数は retain() の maxNestedItems 予算で既に制約しているので、構造エントリ予算には
+        // 重ねて数えない。構造エントリはデコード後の物理レコード数だけを数える。こうしないと、
+        // 入れ子の多い履歴が他の予算をすべて満たしているのに二重計上で拒否されてしまう。
+        // 【補足】768 + nested * 24 はメモリ使用量の概算見積もり（バイト）。
         attempt.addStructure(768 + nested * 24, 1);
         lines.push(line);
       },
@@ -157,7 +197,18 @@ export async function readBoundedTranscriptIndex<T>(
   }
 }
 
-/** Repository 的内部恢复读取；借用一个 descriptor 和一个 attempt，不结束租约。 */
+/** Repository 的内部恢复读取；借用一个 descriptor 和一个 attempt，不结束租约。 （Repository 内部で使う resume 読み取り。1 つの fd と 1 つの attempt を借りて使うだけで、attempt のリース（利用権）は終了させない＝finish() は呼び出し側の責任。） */
+// 【補足】compact-tail 戦略の全体像（2 段階）:
+// 第 1 段階（構造収集）: 全行を走査し、本文は持たずに位置情報だけを Structure に集める（collectStructure）。
+//   予算が全部 Infinity なら、ついでにエントリ行そのものも firstPassLines に保持して後で再利用する。
+// 境界選択: selectSafeBoundary() で「末尾から読み始めてよい確定済み compact 境界」を選ぶ。
+//   見つかれば start = その境界のバイト位置。見つからなければ start = 0（全文を読む）。
+// 前置き（prefix）の決定: start より前にあっても必要なもの（メタデータ、末尾メッセージに紐づく
+//   file-history-snapshot や content-replacement）の位置を prefix に集め、バイト位置順に並べる。
+// 第 2 段階（本文読み込み）: prefix と start 以降の行だけを保持し（retain）、TranscriptIndex を構築して project に渡す。
+//   1 回目の結果を再利用できない場合は、prefix の隣接レコードをまとめて読み、続けて start 以降を読む。
+// 最後に、他セッションのメッセージが投影結果に混じっていないか、スナップショットが変わっていないかを確認する。
+// historical（過去時点の閲覧）や resumeSessionAt（特定時点からの fork）の場合は境界を使わず全文を読む。
 export async function readBoundedTranscript(
   filePath: string,
   options: ResumeTranscriptReadOptions,
@@ -182,6 +233,8 @@ export async function readBoundedTranscript(
       options.view === 'historical' || !!options.resumeSessionAt;
     // historical / fork 必须完整保留正文；超过保留预算属于容量超限（budget），
     // 不是不可信结构，不能报成 unsafe。
+    // historical / fork では本文を完全に保持する必要がある。保持予算を超えるのは容量超過（budget）であって
+    // 信頼できない構造ではないので、unsafe として報告してはいけない。
     if (historical && snapshot.size > attempt.limits.maxRetainedBytes)
       throw new ResumeReadError('budget');
     const structure: Structure = {
@@ -198,6 +251,10 @@ export async function readBoundedTranscript(
     // 默认无预算读取复用第一遍解码结果，避免对同一文件第二遍全量读取与解码；
     // 显式传入任一有限预算的调用方保持两遍流式读取，内存峰值仍受预算约束。
     // 保留量超过内部上限时中途降级回两遍，超大文件内存画像不劣于两遍路径。
+    // 既定の「予算なし」読み取りでは 1 回目のデコード結果を再利用し、同じファイルを 2 回目に全部読み直して
+    // デコードし直すのを避ける。有限の予算を 1 つでも明示した呼び出し側は 2 回走査のストリーミング読み込みのままにし、
+    // メモリのピークを予算で抑える。保持量が内部上限を超えたら途中で 2 回走査に切り替え、
+    // 巨大ファイルでもメモリ特性が 2 回走査の経路より悪くならないようにする。
     let reuseFirstPass = Object.values(attempt.limits).every(
       (value) => value === Infinity,
     );
@@ -235,6 +292,10 @@ export async function readBoundedTranscript(
     }
 
     // 全文件 UUID 的 Map 初次插入顺序与旧 index 保持一致，不使用局部索引的 keys。
+    // ファイル全体の UUID を持つ Map の最初の挿入順は、従来のインデックスと同じ順序になる。
+    // 部分範囲だけで作ったインデックスのキーは使わない。
+    // 【補足】JS の Map は挿入順を保持する（Java の LinkedHashMap に近い）。messageUuids は project() に渡され、
+    // 末尾だけ読んだ場合でも「ファイル全体に存在する UUID」として重複判定等に使われる【推測】。
     attempt.addStructure(16 * structure.messages.size, structure.messages.size);
     const messageUuids = Array.from(structure.messages.keys());
     const selectedUuids = new Set<string>();
@@ -276,6 +337,8 @@ export async function readBoundedTranscript(
       }
       prefix.sort((left, right) => left.byteOffset - right.byteOffset);
     }
+    // 【補足】ここから第 2 段階。構造情報はもう不要なので解放し、構造予算をリセットしてから、
+    // 第 2 段階で実際に持ち続けるもの（UUID 一覧と prefix）の分だけ申告し直す。
     structure.messages.clear();
     structure.compacts.length = 0;
     structure.metadata.length = 0;
@@ -303,12 +366,17 @@ export async function readBoundedTranscript(
       // index、兼容图及投影只复制引用；在派生前为这些线性容器预留结构额度。
       // 嵌套项数量由 retain() 的 maxNestedItems 预算约束，此处条目数只统计
       // 物理记录，与 readBoundedTranscriptIndex 的口径保持一致。
+      // インデックス、互換グラフ、投影は参照をコピーするだけ。これらを派生させる前に、線形コンテナ分の構造予算を確保する。
+      // 入れ子要素数は retain() の maxNestedItems 予算で制約済みなので、ここでのエントリ数は物理レコードだけを数え、
+      // readBoundedTranscriptIndex と同じ数え方にそろえる。
       attempt.addStructure(768 + nested * 24, 1);
       lines.push(line);
     };
     if (reuseFirstPass) {
       // 第一遍已解码全文件；按物理位置过滤尾段 + 前缀元数据直接复用。
       // order/line 天然处于全文件域，与两遍重读拼回的结果一致。
+      // 1 回目で全ファイルをデコード済み。物理位置で「末尾部分 + 前置きメタデータ」に絞り込んでそのまま再利用する。
+      // order / line は元々ファイル全体基準なので、2 回読み直して継ぎ合わせた結果と一致する。
       const prefixOffsets = new Set(
         prefix.map((position) => position.byteOffset),
       );
@@ -320,6 +388,11 @@ export async function readBoundedTranscript(
     } else {
       // 只合并相邻记录，避免为每条元数据重新分配扫描缓冲、发起 read。
       // 保留全文件 order；不能将范围内局部序号用于 compact 提交判定。
+      // 隣り合うレコードだけをまとめて 1 回の読み取りにし、メタデータ 1 件ごとに走査バッファを確保し直して
+      // read を発行するのを避ける。order はファイル全体基準のものを保つ。範囲内だけの局部番号を
+      // compact の確定判定に使ってはいけない。
+      // 【補足】`{ ...line, ...prefix[current++] }` はスプレッド構文で、走査結果の位置情報（範囲内の局部値）を
+      // 1 回目で記録した全体基準の Position で上書きしている。
       for (let first = 0; first < prefix.length; ) {
         let end = first + 1;
         let endOffset = prefix[first].byteOffset + prefix[first].byteLength + 1;
@@ -346,6 +419,8 @@ export async function readBoundedTranscript(
         filePath,
         (line, nested) => {
           // 前缀 commit 与尾段边界必须处于同一全文件 order 域。
+          // 前置き部分の commit 記録と末尾部分の境界は、同じ「ファイル全体基準の order」で比較できなければならない。
+          // 【補足】start から読み始めると order は 0 から振り直されるので、境界の order を足して全体基準に戻している。
           retain({ ...line, order: line.order + (boundary?.order ?? 0) }, nested);
         },
         {
@@ -377,6 +452,8 @@ export async function readBoundedTranscript(
     const result = await project(index, messageUuids, lines.length);
     await yieldToEventLoop();
     attempt.check();
+    // 【補足】復元した会話チェーンに別セッションのメッセージが混ざっていたら、誤った履歴を
+    // 別セッションに見せてしまう恐れがあるので 'unsafe' として拒否する。
     if (
       result.chain.some(
         (message) => message.sessionId && message.sessionId !== sessionId,
@@ -399,6 +476,12 @@ export async function readBoundedTranscript(
   }
 }
 
+// 【補足】第 1 段階で 1 行ごとに呼ばれ、エントリの種類に応じて Structure に位置情報を振り分ける。
+// - 会話メッセージ: messages に登録。compact 境界なら compacts にも追加。別セッションなら mixedSession=true
+// - file-history-snapshot: snapshots に登録
+// - content-replacement: 差し替え対象の UUID 一覧とともに replacements に登録
+// - それ以外のメタデータ: 後勝ちでよい種類は latestMetadata（キー単位で上書き）、そうでないものは metadata に追加。
+//   active-leaf なら現在の葉（marker）と compact 確定記録（commits）も更新する
 function collectStructure(
   structure: Structure,
   line: ScannedTranscriptLine,
@@ -447,6 +530,9 @@ function collectStructure(
     structure.replacements.push({ ...position, targets });
   } else {
     // 只折叠 reducer 的 last-write-wins 标量；提交和 Worktree 历史事实不得折叠。
+    // 畳み込む（最後の 1 件だけ残す）のは、reducer が「後勝ち（last-write-wins）」で扱うスカラー値だけ。
+    // commit（active-leaf）や Worktree の履歴的な事実（worktree-state）は畳み込んではいけない。
+    // 【補足】summary は leafUuid ごと、その他はタイプ + セッション ID ごとに 1 件。key が undefined なら全件残す。
     const key =
       entry.type === 'summary'
         ? `summary:${entry.leafUuid}`
@@ -469,6 +555,12 @@ function collectStructure(
   }
 }
 
+// 【補足】末尾から読み始めてよい compact 境界を選ぶ。どれか 1 つでも条件を満たさなければ undefined（全文読み）。
+// 1. ファイルが COMPACT_TAIL_THRESHOLD_BYTES 以下、または他セッション混在 → 使わない（小さいなら全文で十分）
+// 2. preserved でなく、このセッションのもので、確定済み（committed）の境界のうち最後のものを選ぶ
+// 3. その境界が親を持つ（parentUuid !== null）なら独立した起点ではないので使わない
+// 4. 境界より後ろに preserved な境界があれば使わない（前半の一部を保持すべき compact のため）
+// 5. 現在の葉メッセージが境界より前・不明・別セッションなら使わない（末尾だけでは葉に辿り着けない）
 function selectSafeBoundary(
   structure: Structure,
   snapshot: TranscriptFileSnapshot,
@@ -490,6 +582,9 @@ function selectSafeBoundary(
   // Writer 每次 compact 都写物理根边界（parentUuid=null，旧父节点保存在
   // logicalParentUuid），多次 compact 的会话最新边界同样是根；带父节点的边界
   // 不是可裁剪的独立起点，退回受限全读。
+  // Writer は compact のたびに物理的なルート境界（parentUuid=null。元の親は logicalParentUuid に保存）を書く。
+  // 何度も compact したセッションでも最新の境界はルートになる。親を持つ境界は、前を切り捨ててよい
+  // 独立した起点ではないので、制限付きの全文読みに戻す。
   if (!boundary || boundary.parentUuid !== null) return undefined;
   const start = boundary.byteOffset;
   for (const candidate of structure.compacts) {
@@ -498,6 +593,8 @@ function selectSafeBoundary(
   }
   // collectResumeMessages 在普通截点清空旧正文，parent/provider 修复只消费尾段；
   // 不在这里重新证明已经被兼容层裁掉的图，全文件 UUID 种子仍独立保留。
+  // collectResumeMessages は通常の区切り点で古い本文を捨て、親子関係やプロバイダー向けの修復は末尾部分だけを使う。
+  // 互換レイヤーが既に切り捨てたグラフをここで改めて検証し直すことはしない。ファイル全体の UUID 一覧（種）は別途保持される。
   const leaf = structure.marker?.leafUuid;
   if (leaf) {
     const target = structure.messages.get(leaf);
@@ -507,6 +604,8 @@ function selectSafeBoundary(
   return boundary;
 }
 
+// 【補足】構造予算用に文字列のメモリ量を概算する。UTF-8 バイト数の 2 倍としているのは、
+// JS の文字列が内部的に UTF-16（1 文字 2 バイト）で保持されることを踏まえた見積もり【推測】。
 function stringBytes(...values: Array<string | null | undefined>): number {
   let bytes = 0;
   for (const value of values)
@@ -525,6 +624,8 @@ function snapshotFromStat(stat: Stats): TranscriptFileSnapshot {
   };
 }
 
+// 【補足】開いている fd の stat と、パスから開き直した stat の両方がスナップショットと一致することを確認する。
+// fd 側だけだと「同じパスに別ファイルが置き換えられた」ケースを見逃すため、パス側も確認している。
 async function assertSnapshot(
   filePath: string,
   handle: FileHandle,

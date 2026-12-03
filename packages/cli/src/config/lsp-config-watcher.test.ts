@@ -10,6 +10,17 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { LspConfigWatcher } from './lsp-config-watcher.js';
 
+// 【補足】このファイルの役割: lsp-config-watcher.ts の LspConfigWatcher の単体テスト。
+// LspConfigWatcher はプロジェクトルートの .lsp.json（LSP サーバーの設定ファイル）を監視し、
+// 内容が意味的に変わったとき（created / modified / deleted / invalid）にリスナーへ通知する。
+// llm.tsx で生成され、通知を受けると LSP の実行状態を再読み込みする。
+// 検証内容: 書式だけの変更や BOM の有無では通知しない、不正 JSON・読み込みエラーの通知、
+// リスナー失敗時の再試行、デバウンス（短時間の重複イベントをまとめる）、停止時の後始末、
+// ハングしたリスナーのタイムアウト。
+//
+// 【補足】モックの意図: chokidar（ファイル監視ライブラリ）の watch() を偽物に差し替え、
+// on() で登録されたハンドラーを handlers に保存しておく。テストからハンドラーを直接呼べば、
+// 実際のファイルシステムイベントを待たずに 'add' / 'change' を発生させられる。
 // Keep chokidar fully in-process so watcher lifecycle tests can trigger file
 // events deterministically without arming real filesystem watchers.
 //
@@ -32,6 +43,8 @@ const chokidarMock = vi.hoisted(() => {
   };
 });
 
+// 【補足】デバッグログの出力内容（info / warn）を検証するためのモック。
+// vi.mock の中で core パッケージの createDebugLogger だけを差し替え、他は本物を使う。
 const debugLoggerMock = vi.hoisted(() => ({
   info: vi.fn(),
   warn: vi.fn(),
@@ -60,6 +73,7 @@ type TestableWatcher = {
   notifyListener(event: unknown): Promise<boolean>;
 };
 
+// 【補足】作成した一時ディレクトリを記録し、afterEach でまとめて削除する。
 const tempDirs: string[] = [];
 
 function makeTempDir(): string {
@@ -85,6 +99,9 @@ describe('LspConfigWatcher', () => {
     expect(fs.existsSync(path.join(dir, '.lsp.json'))).toBe(false);
   });
 
+  // 【補足】handleChange() は private な処理だが、TestableWatcher 型にキャストして直接呼ぶ。
+  // 1 回目の書き込みで 'created' を通知し、2 回目はインデントを変えただけ（内容は同じ）なので通知しない。
+  // 書式の変更で LSP サーバーを無駄に再起動しないための挙動。
   it('notifies on create and suppresses formatting-only changes', async () => {
     const dir = makeTempDir();
     const watcher = new LspConfigWatcher(dir) as unknown as TestableWatcher;
@@ -166,6 +183,8 @@ describe('LspConfigWatcher', () => {
     });
   });
 
+  // 【補足】.lsp.json という名前のディレクトリを作り、読み込みエラー（EISDIR）を起こす。
+  // JSON の構文エラーとは別のメッセージで通知されることを確認する。
   it('reports read errors separately from invalid JSON', async () => {
     const dir = makeTempDir();
     const configPath = path.join(dir, '.lsp.json');
@@ -188,6 +207,8 @@ describe('LspConfigWatcher', () => {
     );
   });
 
+  // 【補足】1 回目のリスナー呼び出しを失敗（reject）させる。失敗した内容を「通知済み」と記録しないので、
+  // 同じ内容のまま再度 handleChange() しても、もう一度通知される（再読み込みの再試行ができる）。
   it('retries the same config content when listener notification fails', async () => {
     const dir = makeTempDir();
     const configPath = path.join(dir, '.lsp.json');
@@ -213,6 +234,8 @@ describe('LspConfigWatcher', () => {
     });
   });
 
+  // 【補足】vi.useFakeTimers() で setTimeout を偽の時計に置き換え、advanceTimersByTimeAsync() で
+  // 時間を進める。add と change が立て続けに来ても、DEBOUNCE_MS 経過後に 1 回だけ通知される。
   it('debounces duplicate filesystem events', async () => {
     vi.useFakeTimers();
     const dir = makeTempDir();
@@ -232,6 +255,8 @@ describe('LspConfigWatcher', () => {
     await watcher.stopWatching();
   });
 
+  // 【補足】1 回目の chokidar.watch() を例外にしても、警告ログを出すだけで、次の startWatching() で
+  // 再度監視を開始できる（失敗状態のまま固まらない）。
   it('allows retrying startWatching after watcher initialization fails', async () => {
     const dir = makeTempDir();
     const watcher = new LspConfigWatcher(dir);
@@ -254,6 +279,8 @@ describe('LspConfigWatcher', () => {
     expect(chokidarMock.watcher.close).toHaveBeenCalledOnce();
   });
 
+  // 【補足】close() を保留中の Promise にして「停止処理の途中」を再現する。その間に来たイベントでは
+  // リスナーを呼ばず、タイマーも残さない（getTimerCount() が 0）ことを確認する。
   it('ignores filesystem events after stopWatching begins', async () => {
     vi.useFakeTimers();
     const dir = makeTempDir();
@@ -282,6 +309,8 @@ describe('LspConfigWatcher', () => {
     await stopPromise;
   });
 
+  // 【補足】Node.js のタイマーは既定でプロセスの終了を引き止める。unref() されていれば、
+  // デバウンス待ちのタイマーが残っていても CLI が終了できる。hasRef() が false であることを確認。
   it('unrefs the debounce timer', async () => {
     const dir = makeTempDir();
     const configPath = path.join(dir, '.lsp.json');
@@ -301,6 +330,9 @@ describe('LspConfigWatcher', () => {
     await watcher.stopWatching();
   });
 
+  // 【補足】リスナー（再読み込み処理）の実行中に stopWatching() しても、その完了を待ってから
+  // 監視を閉じる（途中で打ち切って中途半端な状態を残さないため）。
+  // await Promise.resolve() はマイクロタスクを 1 回進めて、まだ停止していないことを確かめるための待ち。
   it('waits for an active listener before stopping', async () => {
     vi.useFakeTimers();
     const dir = makeTempDir();
@@ -338,6 +370,8 @@ describe('LspConfigWatcher', () => {
     expect(chokidarMock.watcher.close).toHaveBeenCalledOnce();
   });
 
+  // 【補足】「drain」は実行中の通知処理の完了を待つための Promise。リスナー実行中に次の変更が来ても、
+  // 待つべき Promise が「何もしない」ものに置き換わらず、停止時に実行中のリスナーを正しく待つことを確認する。
   it('does not replace the active drain with a no-op drain', async () => {
     vi.useFakeTimers();
     const dir = makeTempDir();
@@ -402,6 +436,8 @@ describe('LspConfigWatcher', () => {
     );
   });
 
+  // 【補足】タイムアウトした後でリスナーが遅れて reject しても、未処理の Promise 拒否（unhandled rejection）
+  // にならず、警告ログもタイムアウト時の 1 回だけであることを確認する。
   it('swallows listener rejection that arrives after timeout', async () => {
     vi.useFakeTimers();
     const dir = makeTempDir();

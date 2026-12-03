@@ -5,6 +5,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ツール表示で共通に使う小さな部品と判定関数を集めたもの。
+// - isShellTool: ツール名がシェル系（bash / PowerShell 等）か判定する。
+// - ToolStatusIndicator: 行頭の状態記号（待機・実行中アニメーション・成功・確認中・取消・エラー）。
+// - ToolInfo: ツール名と説明の 1 行表示。
+// - McpProgressIndicator: MCP ツールが通知する進捗のバー表示。
+// - TrailingIndicator: 強調表示時に行末へ付ける「←」。
+// 利用元: ToolMessage.tsx、ShellToolMessage.tsx、DenseToolMessage.tsx など各ツール表示コンポーネント。
 import React from 'react';
 import { useThemeRevision } from '../../hooks/useThemeRevision.js';
 import { Box, Text } from 'ink';
@@ -38,6 +45,7 @@ export function isShellTool(name: string): boolean {
   );
 }
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列で、この 3 値以外は型エラーになる。
 export type TextEmphasis = 'high' | 'medium' | 'low';
 
 type ToolStatusIndicatorProps = {
@@ -45,6 +53,12 @@ type ToolStatusIndicatorProps = {
   isFocused?: boolean;
 };
 
+// 【補足】実行中のツールに表示する「点滅（パルス）」アニメーション。
+// setInterval で 1.2 秒ごとにフレーム番号を進め、FEED_MARKER.toolExecutingFrames の記号を順に切り替える。
+// - isVisible() が false（画面外にスクロール済み）のときは更新を飛ばし、無駄な再描画を減らす。
+// - useEffect の戻り値（クリーンアップ関数）で、アンマウント時にタイマーを必ず解除する。
+// - debugState.debugNumAnimatedComponents はデバッグ用に動作中アニメーション数を数えるカウンター。
+// shouldAnimate が false（設定でスピナー無効）なら静止記号を表示する。
 export const ToolStatusPulseFrames: React.FC<{
   shouldAnimate: boolean;
   isVisible?: () => boolean;
@@ -89,6 +103,9 @@ export const ToolStatusPulse: React.FC<{
   );
 };
 
+// 【補足】useTerminalViewport で自分が画面内に見えているかを調べ、見えていないときはアニメーションを止める。
+// 代替画面バッファー（alternate buffer: 全画面モード）では可視判定を省略して常に動かす。
+// 確認待ち（Confirming）はフォーカス中ならフォーカス色、そうでなければ警告色で表示する。
 export const ToolStatusIndicator: React.FC<ToolStatusIndicatorProps> = ({
   status: coreStatus,
   isFocused,
@@ -147,6 +164,8 @@ type ToolInfoProps = {
   originalRequestName?: string;
 };
 
+// 【補足】originalRequestName はモデルが最初に要求したツール名。別名やリダイレクトで実際のツール名と
+// 異なる場合に「(redirection from 元の名前)」と添える。キャンセル済みは取り消し線で表示する。
 export const ToolInfo: React.FC<ToolInfoProps> = ({
   name,
   description,
@@ -200,6 +219,10 @@ export const McpProgressIndicator: React.FC<McpProgressIndicatorProps> = ({
   message,
   barWidth,
 }) => {
+  // 【補足】進捗バーの計算。
+  // - total がある: 進捗率（%）と、その割合に応じた塗りつぶし幅を出す。
+  // - total がない（全体量が不明）: 進捗値を (barWidth + 1) で割った余りを幅にし、伸び縮みで「動いている」ことだけを示す。
+  // NaN や範囲外の値が来ても 0〜barWidth に収める。█ が完了部分、░ が残り部分。
   const percentage =
     total && total > 0
       ? Math.min(100, Math.round((progress / total) * 100))

@@ -37,6 +37,14 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+// 【補足】このファイルの役割: WorkspaceIdentityReattestationStore（persistence モジュール）の単体テスト。
+// 旧形式（legacy）のローカルストレージ識別情報は数値のデバイス番号（st_dev。例 "16777234"）を含むため、
+// macOS の再起動などでデバイス番号が変わると同じディレクトリでも「別物」と判定されてしまう。
+// このストアは、運用者が明示的に実行するオフライン処理で、変わっていないルートを
+// ボリューム UUID ベースの安定した識別情報（stable identity）へ「再認証（re-attestation）」する。
+// 処理は plan()（変更内容の棚卸し）→ begin()（DB にフェンス＝排他の印を立てる）→ complete()（ファイルと DB を書き換え）の 3 段階。
+// テストは H2 インメモリ DB（MySQL 互換モード）と @TempDir の一時ディレクトリを使い、
+// 実ファイルシステムの識別情報は StorageIdentityReader の差し替え（AtomicReference で値を切り替え）で模擬する。
 class WorkspaceIdentityReattestationStoreTest {
     private static final ObjectMapper JSON = new ObjectMapper().enable(DeserializationFeature.USE_LONG_FOR_INTS);
     private static final String VOLUME = "0123456789abcdef0123456789abcdef";
@@ -52,6 +60,14 @@ class WorkspaceIdentityReattestationStoreTest {
     private ObjectNode input;
     private ContextBinding binding;
 
+    // 【補足】各テスト前の共通準備（JUnit 5 の @BeforeEach）:
+    // 1. テストごとに別名の H2 DB を作り（UUID で衝突回避）、ManagedSchema.initialize で本番と同じテーブルを作成する。
+    // 2. 一時ディレクトリ root をワークスペースのマウント先として設定し、検証済みリカバリ機能を有効化する。
+    // 3. 識別情報リーダーを匿名クラスで用意する。read() は新形式、readLegacy() は旧形式（数値デバイス番号）を返し、
+    //    それぞれ observed / numeric の AtomicReference をテストから書き換えて「ディスクの状態変化」を再現する。
+    // 4. 旧形式の識別情報のままストレージを登録（guard.register）し、その後 observed をボリューム UUID 版に切り替える。
+    //    これで「登録時は旧形式、現在は安定 ID が読める」という再認証の前提状態になる。
+    // 5. 再認証リクエスト input（operationId・テナント・ストレージ・旧 physicalKey・ホスト・ボリューム）を組み立てる。
     @BeforeEach
     void setup() throws Exception {
         root = temp.toRealPath();
@@ -81,6 +97,14 @@ class WorkspaceIdentityReattestationStoreTest {
         binding = new ContextBinding("tenant", "workspace", 1, "storage", ".", "config", 1);
     }
 
+    // 【補足】正常系の一連の流れを検証する。
+    // 1. 旧デバイス番号が変わる（再起動を模擬）と、旧形式のままでは guard.verify が失敗することを確認。
+    // 2. plan() はマーカーファイルを書き換えない（読み取り専用の棚卸し）。
+    // 3. begin() 後はフェンス中なので verify は引き続き失敗し、complete() 後に初めて成功する。
+    // 4. 完了後: physical_id が安定 ID ベースの新キーになる／マーカーが version 3 になる／
+    //    操作レコードに元マーカーの内容（Base64）が証跡として残る。
+    // 5. 同じ plan で begin/complete を再実行しても mount_revision が増えない（冪等性）。
+    // 6. 最後にボリューム UUID 自体が変わると verify が失敗する＝安定 ID がきちんと照合に使われている。
     @Test
     void explicitUpgradeRetainsOldEvidenceAndStableKeyAcrossTransientDeviceChange() throws Exception {
         byte[] original = Files.readAllBytes(root.resolve(WorkspaceStorageMarkers.FILE_NAME));
@@ -109,6 +133,10 @@ class WorkspaceIdentityReattestationStoreTest {
         assertThatThrownBy(() -> guard.verify(binding)).isInstanceOf(RuntimeException.class);
     }
 
+    // 【補足】再認証は「同じディレクトリのまま」であることが前提。ホスト・inode・作成時刻・ボリュームの
+    // いずれかが変わっていれば plan() が identity_changed で拒否することを確認する（別物を誤って引き継がないため）。
+    // また plan 後に登録情報（registration_revision）が変わると begin() が inventory_changed で拒否し、
+    // その場合フェンス（fence_operation_id）が一切残らないこと＝失敗時に中途半端な排他状態を作らないことも検証する。
     @Test
     void refusesChangedInodeBirthHostVolumeAndUnlistedAliasWithoutInstallingFence() throws Exception {
         var stable = observed.get();
@@ -126,6 +154,13 @@ class WorkspaceIdentityReattestationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage WHERE fence_operation_id IS NOT NULL", Long.class)).isZero();
     }
 
+    // 【補足】complete() 途中の失敗と再試行（retry）を検証する。
+    // 1. begin 後にマーカーファイルが外部から書き換えられると complete() は marker_changed で失敗するが、
+    //    フェンスは DB に残る（durable）。他の処理がその間にストレージを使わないようにするため。
+    // 2. 内容の違う同じ operationId のリクエストは operation_conflict で拒否される。
+    // 3. マーカーを元に戻し、前回の書き込み途中を模した一時ファイル（*.tmp、途中までのバイト列）を置いても、
+    //    同一リクエストで complete() を再実行すれば最終内容（after）に正しく置き換わる。
+    // 4. 完了後に登録情報が変わってから complete を呼ぶと committed_alias_changed で検出される。
     @Test
     void markerConflictLeavesDurableFenceAndExactRequestCanRetry() throws Exception {
         JsonNode plan = store.plan(input);
@@ -147,6 +182,8 @@ class WorkspaceIdentityReattestationStoreTest {
         assertThatThrownBy(() -> store.complete(plan)).hasMessageContaining("committed_alias_changed");
     }
 
+    // 【補足】ストレージを使用中の実行（member_count > 0）や保持者（holder_id）がいる間は complete() が
+    // writers_active で拒否し、それらの値を勝手に消さないことを検証する。オフライン処理の前提が崩れていれば止めるため。
     @Test
     void activeHolderAndExecutionMembershipCannotBeClearedByTheUpgrade() throws Exception {
         JsonNode plan = store.plan(input);
@@ -159,6 +196,8 @@ class WorkspaceIdentityReattestationStoreTest {
         assertThat(jdbc.queryForObject("SELECT holder_id FROM ma_storage_owner", String.class)).isEqualTo("a".repeat(64));
     }
 
+    // 【補足】同じホスト・同じルートを指す別の所有者行（別 physical_id）がある場合、
+    // マーカーをコピーしただけの別所有者を統合してしまわないよう plan() が overlapping_owner で拒否することを確認する。
     @Test
     void copiedMarkerOnOverlappingOwnerDoesNotAuthorizeMerge() throws Exception {
         jdbc.update("INSERT INTO ma_storage_owner (physical_id, mount_host_id, mount_root, storage_kind)"
@@ -166,6 +205,8 @@ class WorkspaceIdentityReattestationStoreTest {
         assertThatThrownBy(() -> store.plan(input)).hasMessageContaining("overlapping_owner");
     }
 
+    // 【補足】登録途中（FENCE_ONLY で revision 未確定）のエイリアス（同じ物理ストレージを指す論理ストレージ）が
+    // あると plan() は alias_inventory_conflict で拒否し、操作レコードも作らないことを確認する。
     @Test
     void incompleteAliasRegistrationCannotJoinTheUpgrade() {
         jdbc.update("UPDATE ma_storage SET registration_state = 'FENCE_ONLY', registration_revision = NULL");
@@ -173,6 +214,11 @@ class WorkspaceIdentityReattestationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation WHERE operation_kind = 'STORAGE_MIGRATION'", Long.class)).isZero();
     }
 
+    // 【補足】RUNNING のターン（エージェントへの 1 回の依頼処理）がある場合の扱いを検証する。
+    // 原則は turn_active で拒否。例外として「Hosted Harness のリカバリ待ちで停止済み（parked）」、つまり
+    // error_code = hosted_harness_recovery_blocked かつ送信試行済み（is_submission_attempted = TRUE）のターンだけは
+    // 実行中ではないとみなして完了を許し、そのステータスとエラーコードは変えずに残す。
+    // エラーコードが別物、または未送信の場合はまだ拒否されることも順に確認している。
     @Test
     void onlyAParkedHarnessTurnCanRetainItsStatusAcrossTheIdentityUpgrade() throws Exception {
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, status, gmt_create, gmt_modified,"
@@ -195,6 +241,14 @@ class WorkspaceIdentityReattestationStoreTest {
         assertThat(jdbc.queryForObject("SELECT error_code FROM ma_turn", String.class)).isEqualTo("hosted_harness_recovery_blocked");
     }
 
+    // 【補足】セッション用 git ワークツリー（worktree）の識別アンカーが混在する場合の扱いを検証する。
+    // アンカー文字列は旧形式 "(dev=…,ino=…):作成時刻" と新形式 "macos-volume/1:<ボリューム UUID>:<inode>:作成時刻" の 2 種類。
+    // - session-legacy: ルートも完了情報も旧形式 → WorktreeFiles.reattest で新形式に変換される。
+    // - session-stable: すべて新形式 → verify で照合するだけで、plan/identity は一切変更せずに引き継ぐ。
+    // - session-mixed: ルートは旧形式・完了情報は新形式 → reattest 対象（モックは既存の新形式 identity を保持して返す）。
+    // モック（Mockito の thenAnswer）は「旧形式アンカー以外で reattest が呼ばれたら例外」を投げ、
+    // 新形式のワークツリーを誤って再変換していないことを保証する。reattest 2 回・verify 1 回の呼び出し回数も確認。
+    // 最後に complete 後、3 セッションすべてが新しい physical_id・READY・revision 2 になっていることを検証する。
     @Test
     void mixedAnchorInventoryUpgradesLegacyWorktreesAndCarriesStableOnesUnchanged() throws Exception {
         String prefix = "macos-volume/1:" + VOLUME + ":";
@@ -246,6 +300,8 @@ class WorkspaceIdentityReattestationStoreTest {
                 String.class, nextKey)).containsExactlyInAnyOrder("session-legacy", "session-stable", "session-mixed");
     }
 
+    // 【補足】新形式アンカーでも (1) 別ボリューム UUID を指すもの、(2) ルートは新形式なのに完了情報が旧形式という
+    // 世代の食い違いがあるもの、はどちらも worktree_identity_conflict で拒否し、フェンスを残さないことを確認する。
     @Test
     void stableAnchorsOutsideTheAttestedVolumeOrGenerationAreRefusedWithoutFence() throws Exception {
         String foreign = "macos-volume/1:" + "a".repeat(32) + ":";
@@ -262,6 +318,9 @@ class WorkspaceIdentityReattestationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage WHERE fence_operation_id IS NOT NULL", Long.class)).isZero();
     }
 
+    // 【補足】テスト用に完了済み（READY）のセッションワークツリーを 1 件作る補助メソッド。
+    // DB（ma_session_worktree と対応する操作レコード）と、ディスク上の .qwen-managed-worktrees/<id>.json（計画）・
+    // <id>.ready（完了時の識別情報）の両方を揃える。本番ストアは DB とファイルの一致を確認するため両方必要。
     private Plan seedCheckout(String sessionId, String rootIdentity, String commonIdentity, String identityJson) throws Exception {
         String worktreeId = UUID.randomUUID().toString().replace("-", "");
         String directory = ".qwen-managed-worktrees/" + worktreeId;
@@ -282,12 +341,14 @@ class WorkspaceIdentityReattestationStoreTest {
         return plan;
     }
 
+    // 【補足】ワークツリー完了時の識別情報 JSON（作業ツリー本体・.git ファイル・gitdir それぞれのアンカー）を作る。
     private String completion(String target, String gitfile, String gitdirIdentity) {
         return JSON.createObjectNode().put("target", target).put("gitfile", gitfile)
                 .put("gitdir", root.resolve(".git/worktrees/checkout").toString())
                 .put("gitdirIdentity", gitdirIdentity).toString();
     }
 
+    // 【補足】plan の inventory.worktrees 配列から worktree_id が一致する行を探す。無ければテスト失敗。
     private static JsonNode row(JsonNode rows, String worktreeId) {
         for (JsonNode row : rows) {
             if (worktreeId.equals(row.path("worktree_id").asText())) {

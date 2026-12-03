@@ -11,6 +11,15 @@ import {
   replayCompleteEvent,
 } from './utils/mockDaemon';
 
+// 【補足】このファイルの役割: 入力欄（composer）の音声入力（voice dictation）で、エラー・
+// 「音声が検出されない」・マイク権限拒否のフィードバックが、英語 / 中国語に正しく翻訳されて表示され、
+// 閉じる（dismiss）ことができ、閉じた後に再試行できることを検証する Playwright E2E テスト。
+// - 音声認識はデーモンの WebSocket（/voice/stream）経由。page.routeWebSocket() でモックし、
+//   クライアントからの start / stop メッセージに対して error / interim / final を返す。
+// - 入力中の下書きが音声エラーで消えないことも確認する。
+
+// 【補足】Chromium の起動オプション。偽のマイク/カメラデバイスを使い、権限ダイアログも自動許可する
+// ことで、CI 上でも getUserMedia()（マイク取得）が成功するようにする。
 test.use({
   launchOptions: {
     args: [
@@ -20,6 +29,7 @@ test.use({
   },
 });
 
+// 【補足】言語ごとの期待される UI 文言（ボタン名・メッセージ）。UI 側の翻訳文字列と一致する必要がある。
 const labels = {
   en: {
     start: 'Start voice dictation',
@@ -41,6 +51,9 @@ const labels = {
   },
 } as const;
 
+// 【補足】UI 言語を設定し、音声入力を有効（tap モード＝タップで開始/停止）にしたシナリオで
+// セッション画面を開き、マイクボタンが出るまで待つ共通処理。
+// `keyof typeof labels` は labels のキー（'en' | 'zh-CN'）だけを受け付ける型。
 async function openVoiceSession(
   page: Page,
   testInfo: TestInfo,
@@ -66,7 +79,12 @@ async function openVoiceSession(
   ).toBeVisible();
 }
 
+// 【補足】以下の 3 テストを英語・中国語の両方で実行する。
 for (const language of ['en', 'zh-CN'] as const) {
+  // 【補足】サーバーが英語のエラー文（音声モデル未設定）を返しても、UI はその言語に翻訳して表示する。
+  // 手順: 下書きを入力 → マイク開始 → エラー表示（ボタンの色がエラー色に変わり、title にも文言）
+  // → 閉じる（英語はクリック、中国語はキーボードの Enter）→ 色が元に戻り、下書きは残り、
+  // WebSocket 接続は 1 回だけ → もう一度押すと新しい接続（2 回目）で再試行できる。
   test(`localizes and dismisses voice errors, then permits retry (${language})`, async ({
     page,
   }, testInfo) => {
@@ -99,6 +117,8 @@ for (const language of ['en', 'zh-CN'] as const) {
     await idle.click();
     const bubble = page.getByText(labels[language].error, { exact: true });
     await expect(bubble).toBeVisible();
+    // 【補足】エラー状態のマイクボタンは、アクセシブル名にエラー文を含む「再試行」ボタンになる。
+    // replace() は文言中の正規表現の特殊文字（. や ( 等）をエスケープして文字どおりに一致させるため。
     const retry = page.getByRole('button', {
       name: new RegExp(
         labels[language].error.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
@@ -148,6 +168,8 @@ for (const language of ['en', 'zh-CN'] as const) {
     expect(connections).toBe(2);
   });
 
+  // 【補足】開始 → 停止しても認識結果が空（interim も final も空文字）のとき、
+  // 「音声が検出されない」案内が翻訳されて表示され、閉じるとマイクボタンが初期状態に戻ることを確認する。
   test(`localizes and dismisses no-speech feedback (${language})`, async ({
     page,
   }, testInfo) => {
@@ -188,6 +210,8 @@ for (const language of ['en', 'zh-CN'] as const) {
   test(`keeps long voice feedback and close control within a narrow viewport (${language})`, async ({
     page,
   }, testInfo) => {
+    // 【補足】スマホ幅（390px）で getUserMedia() を NotAllowedError（マイク権限拒否）で失敗させ、
+    // 長い権限案内文と閉じるボタンが画面内に収まり、閉じるボタンが右上側に配置されることを確認する。
     await page.setViewportSize({ width: 390, height: 844 });
     await page.addInitScript(() => {
       navigator.mediaDevices.getUserMedia = async () => {

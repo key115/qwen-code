@@ -12,6 +12,12 @@
 
 import type { LoadedPlugin } from '@qwen-code/core';
 
+// 【補足】このファイルの役割: スコープ（local / project / user / builtin / flag）の表示名と並び順、
+// およびプラグイン詳細画面の行（フィールド）を組み立てる関数を提供する。
+// - 利用箇所: installedPluginPresentation.ts（buildPluginDetailFields, getPluginScope, SCOPE_LABELS）など。
+// - スコープとは「プラグインの設定がどこに属するか」: flag = 起動時フラグで指定、local/project = プロジェクト配下、
+//   user = ユーザーのホーム設定、builtin = 製品に同梱。
+
 // ---------------------------------------------------------------------------
 // Scope ordering — determines visual sort in the installed list
 // ---------------------------------------------------------------------------
@@ -47,6 +53,8 @@ export const SCOPE_ORDER: Record<string, number> = {
 // タブに表示するため、プラグインをスコープ別に分類する。
 // マーケットプレイス由来のものは、プロジェクト設定に由来する場合を除き user に入れる。
 export function getPluginScope(plugin: LoadedPlugin): string {
+  // 【注意: 実装との差異】上の説明には「プロジェクト設定由来なら user 以外」とあるが、この関数は 'project' を返さない。
+  // project スコープは呼び出し側が installScope として渡す値で表現される（installedPluginPresentation.ts 参照）。
   const src = plugin.source;
   if (src === 'builtin') return 'builtin';
   if (src === 'local') return 'local';
@@ -87,6 +95,10 @@ export function buildPluginDetailFields(
   installScope?: string,
   canToggle: boolean = true,
 ): PluginDetailField[] {
+  // 【補足】返す配列の並び: Status（切り替え行 or 表示のみ）→ Version → Scope → Description → Author →
+  // Source → Path → Homepage / Repository（操作行）→ Uninstall（操作行）。値がない項目は省く。
+  // isEnabledOverride が渡されれば（設定上の有効状態）それを優先し、なければ plugin.enabled が false でない限り有効とみなす。
+  // canToggle=false（設定変更が許されない場合など）のときは Status を操作不可の info 行にする。
   const fields: PluginDetailField[] = [];
   const isEnabled = isEnabledOverride ?? plugin.enabled !== false;
 
@@ -149,9 +161,10 @@ export function buildPluginDetailFields(
   // See ManagePlugins.tsx plugin-details view for integration.
   // コンポーネントの詳細は PluginComponentsDisplay が表示する。
   // 組み込み方は ManagePlugins.tsx の plugin-details 画面を参照。
+  // 【注意: 実装との差異】現在の ManagePlugins.tsx は薄い入口だけで、詳細画面は InstalledPluginsView.tsx 側にある。
 
   // Actions
-  // 操作
+  // 操作の項目（Enter で実行できる行）
   if (plugin.manifest.homepage) {
     fields.push({
       kind: 'action',

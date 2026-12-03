@@ -14,9 +14,27 @@ import {
   parseStandaloneSession,
 } from '../../src/daemon/standalone-sessions.js';
 
+// 【補足】このファイルの役割: DaemonClient の「スタンドアロンセッション（standalone session）」API の
+// ユニットテスト。スタンドアロンセッションとは、特定のプロジェクト（ワークスペース）に紐付かない会話
+// （トップレベルの「New Chat」など）で、REST ルート `/standalone/...` で操作する。
+// 実装: src/daemon/DaemonClient.ts（createStandaloneSession など）と
+// src/daemon/standalone-sessions.ts（応答検証 parse* とエラー型）。設計: docs/design/standalone-daemon-sessions.md
+// 主な検証観点:
+//   1. capability ゲート: 各操作の前に GET /capabilities で機能対応を確認し、未対応なら
+//      ルートを呼ばずに DaemonCapabilityMissingError で失敗する。
+//   2. セッション ID（UUID）はクライアント側で生成・正規化（小文字化）してから送る。
+//   3. 作成結果が「不明」（通信断・タイムアウト・不正応答など）な場合は、同じ ID で 1 回だけ
+//      照会（exact lookup）して実際の状態を recovery に記録し、
+//      DaemonStandaloneCreationOutcomeUnknownError で返す（二重作成を避けるため）。
+//   4. デーモン応答は実行時に検証し、不正なら DaemonStandaloneProtocolError にする。
+
+// 【補足】テストで使う固定のセッション ID（UUID v4 形式）と、その大文字版。
+// 大文字版は「クライアントが小文字に正規化して送るか」を確認するのに使う。
+
 const SESSION_ID = '550e8400-e29b-41d4-a716-446655440000';
 const UPPER_SESSION_ID = SESSION_ID.toUpperCase();
 
+// 【補足】fetch モックが記録するリクエスト。body は文字列ボディのみ記録（JSON 送信の確認用）。
 interface CapturedRequest {
   url: string;
   method: string;
@@ -32,6 +50,10 @@ function jsonResponse(status: number, body: unknown): Response {
   });
 }
 
+// 【補足】GET /capabilities の応答を作るヘルパー。
+// enabled: standalone_sessions_v1（セッション操作全般）を含めるか。
+// optionsEnabled: standalone_session_options_v1（作成時の選択肢取得）を含めるか。既定は enabled と同じ。
+// スプレッド構文 `...(条件 ? [x] : [])` で条件付きで配列要素を追加している。
 function capabilityResponse(
   enabled = true,
   optionsEnabled = enabled,
@@ -46,6 +68,8 @@ function capabilityResponse(
   });
 }
 
+// 【補足】GET /standalone/session-options の正常応答サンプル（現在のモデル、承認モード、プロバイダー一覧）。
+// 関数にしているのは、各テストが新しいオブジェクトを受け取り、互いに影響しないようにするため。
 function standaloneOptions() {
   return {
     v: 1,
@@ -75,6 +99,7 @@ function standaloneOptions() {
   };
 }
 
+// 【補足】セッション一覧・照会で返る概要（summary）。context.kind が 'standalone' であることが必須。
 function standaloneSummary(sessionId = SESSION_ID) {
   return {
     sessionId,
@@ -85,6 +110,8 @@ function standaloneSummary(sessionId = SESSION_ID) {
   };
 }
 
+// 【補足】作成（POST /standalone/sessions）の応答。概要に加えて、接続状態（attached）、作成した
+// クライアント ID、プロジェクトレス出力ディレクトリ（会話ごとの作業用ディレクトリ）とその状態を含む。
 function standaloneSession(sessionId = SESSION_ID) {
   return {
     ...standaloneSummary(sessionId),
@@ -95,6 +122,8 @@ function standaloneSession(sessionId = SESSION_ID) {
   };
 }
 
+// 【補足】load / resume（既存セッションの復元）の応答。attached: true、セッション状態 state、
+// 最後のイベント ID（lastEventId、以降のイベントを再生・購読する起点）を含む。
 function restoredStandaloneSession(sessionId = SESSION_ID) {
   return {
     ...standaloneSession(sessionId),
@@ -104,6 +133,9 @@ function restoredStandaloneSession(sessionId = SESSION_ID) {
   };
 }
 
+// 【補足】リクエストを calls に記録し、応答は reply 関数で決める fetch モック。
+// reply が例外を投げたり、中断されるまで解決しない Promise を返したりすることで、
+// 通信断やタイムアウトを再現できる。
 function recordingFetch(
   reply: (req: CapturedRequest) => Response | Promise<Response>,
 ): { fetch: typeof globalThis.fetch; calls: CapturedRequest[] } {
@@ -135,10 +167,15 @@ function recordingFetch(
 }
 
 describe('DaemonClient standalone sessions', () => {
+  // 【補足】一部のテストは vi.stubGlobal で crypto を差し替えるので、毎回元に戻す。
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
+  // 【補足】startupConfig（モデル・推論強度の初期指定）を使う作成では、session_startup_config
+  // capability も事前確認（preflight）すること。未対応なら作成リクエストを送らずに失敗し、
+  // 呼ばれたのは /capabilities だけになる。テスト名の「outside creation recovery」は、
+  // この失敗が「作成結果不明」の回復処理の対象にならない（そもそも送信していない）という意味。
   it('preflights startup capability outside creation recovery', async () => {
     const { fetch, calls } = recordingFetch(() => capabilityResponse());
     const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -155,6 +192,8 @@ describe('DaemonClient standalone sessions', () => {
     );
   });
 
+  // 【補足】startupConfig がそのまま POST ボディに入り、応答の startupConfigApplied
+  // （実際に適用された設定と、有効になった推論設定 effectiveReasoning）が呼び出し側に返ること。
   it('serializes and confirms standalone startup selection', async () => {
     const startupConfig = {
       modelServiceId: 'gpt-5.4(openai)',
@@ -193,6 +232,7 @@ describe('DaemonClient standalone sessions', () => {
     });
   });
 
+  // 【補足】推論強度を指定しない（モデルのみ）場合、確認応答に推論関連のフィールドが無くても受理すること。
   it('accepts a model-only standalone confirmation without reasoning fields', async () => {
     const startupConfig = { modelServiceId: 'gpt-4.1(openai)' };
     const { fetch, calls } = recordingFetch((request) =>
@@ -221,6 +261,9 @@ describe('DaemonClient standalone sessions', () => {
     ).toEqual({ sessionId: SESSION_ID, startupConfig });
   });
 
+  // 【補足】サーバーが作成に成功したと明確に応答したのに、startupConfigApplied が無い（undefined）
+  // または要求と食い違う（effort が 'high' でなく 'medium'）場合は「did not confirm」で失敗すること。
+  // 結果は確定している（不明ではない）ので、照会による回復（GET /standalone/...）は行わない。
   it.each([
     undefined,
     {
@@ -261,6 +304,8 @@ describe('DaemonClient standalone sessions', () => {
     },
   );
 
+  // 【補足】選択肢取得には専用 capability（standalone_session_options_v1）が必要。
+  // セッション機能があっても options 用 capability が無ければ、ルートを呼ばずに失敗すること。
   it('gates standalone options with their dedicated capability', async () => {
     const { fetch, calls } = recordingFetch(() =>
       capabilityResponse(true, false),
@@ -276,6 +321,7 @@ describe('DaemonClient standalone sessions', () => {
     ]);
   });
 
+  // 【補足】capability 確認後に GET /standalone/session-options を呼び、検証済みの値を返すこと。
   it('reads and validates standalone options', async () => {
     const { fetch, calls } = recordingFetch((request) =>
       request.url.endsWith('/capabilities')
@@ -293,6 +339,11 @@ describe('DaemonClient standalone sessions', () => {
     });
   });
 
+  // 【補足】選択肢応答の実行時検証。各ケースは [不正な応答ボディ, エラーメッセージに含まれるべき文字列]。
+  // - workspaceCwd / acpChannelLive: ワークスペース内部情報が漏れていたら拒否
+  // - v: 2: 未知のスキーマバージョン
+  // - providers / errors の型違い、不正な status / approvalMode、visionModelId や isCurrent の型違い
+  // TypeScript の型はコンパイル時にしか効かないので、外部から来た JSON は実行時に検証する必要がある。
   it.each([
     [
       { ...standaloneOptions(), workspaceCwd: '/conversations' },
@@ -353,6 +404,7 @@ describe('DaemonClient standalone sessions', () => {
     );
   });
 
+  // 【補足】standalone_sessions_v1 が無いデーモンでは一覧取得もルートを呼ばずに失敗すること。
   it('gates standalone operations before calling their routes', async () => {
     const { fetch, calls } = recordingFetch(() => capabilityResponse(false));
     const client = new DaemonClient({ baseUrl: 'http://daemon', fetch });
@@ -366,6 +418,8 @@ describe('DaemonClient standalone sessions', () => {
     ]);
   });
 
+  // 【補足】個別取得（get）とエクスポート（export）も同様に capability ゲートされること。
+  // 各ケースは [名前, 操作を実行する関数]。
   it.each([
     ['get', (client: DaemonClient) => client.getStandaloneSession(SESSION_ID)],
     [
@@ -388,6 +442,7 @@ describe('DaemonClient standalone sessions', () => {
     },
   );
 
+  // 【補足】一覧取得でオプション未指定なら、クエリ文字列を付けないこと（空の `?` や undefined 値を送らない）。
   it('omits optional list query parameters when no options are provided', async () => {
     const { fetch, calls } = recordingFetch((request) =>
       request.url.endsWith('/capabilities')
@@ -401,6 +456,10 @@ describe('DaemonClient standalone sessions', () => {
     expect(calls[1]?.url).toBe('http://daemon/standalone/sessions');
   });
 
+  // 【補足】sessionId 未指定の作成では、クライアントが UUID v4 を生成して POST ボディに含めること。
+  // 正規表現は UUID v4 の形式（13 文字目が '4'、17 文字目が 8/9/a/b）を確認している。
+  // ID をクライアントで先に決めるのは、通信断で結果が分からなくなっても同じ ID で照会できるようにするため。
+  // また、cwd / workspaceCwd などワークスペース用のフィールドを送らないことも確認する。
   it('generates the UUID before create and sends only standalone fields', async () => {
     const { fetch, calls } = recordingFetch((request) => {
       if (request.url.endsWith('/capabilities')) return capabilityResponse();
@@ -432,6 +491,10 @@ describe('DaemonClient standalone sessions', () => {
     expect(created.sessionId).toBe(body['sessionId']);
   });
 
+  // 【補足】crypto.randomUUID が無い環境（古いブラウザや非セキュアコンテキスト）でも、
+  // crypto.getRandomValues で 16 バイトを得て UUID v4 を組み立てられること。
+  // 乱数を全 0x00 / 全 0xff に固定し、バージョン（4）とバリアント（8〜b）のビットが
+  // 正しく設定されることを境界値で確認する。
   it.each([
     [0x00, '00000000-0000-4000-8000-000000000000'],
     [0xff, 'ffffffff-ffff-4fff-bfff-ffffffffffff'],
@@ -460,6 +523,7 @@ describe('DaemonClient standalone sessions', () => {
     },
   );
 
+  // 【補足】呼び出し側が ID を渡した場合は crypto 自体が無くても動き、ID は小文字に正規化されて送られること。
   it('preserves a caller UUID without requiring browser crypto', async () => {
     vi.stubGlobal('crypto', undefined);
     const { fetch, calls } = recordingFetch((request) =>
@@ -477,6 +541,7 @@ describe('DaemonClient standalone sessions', () => {
     expect(calls[1]?.body).toBe(JSON.stringify({ sessionId: SESSION_ID }));
   });
 
+  // 【補足】作成応答の modelApplied（指定モデルが実際に適用されたか）が呼び出し側に見えること。
   it('exposes modelApplied from the create response', async () => {
     const { fetch } = recordingFetch((request) => {
       if (request.url.endsWith('/capabilities')) return capabilityResponse();
@@ -495,6 +560,8 @@ describe('DaemonClient standalone sessions', () => {
     expect(created.modelApplied).toBe(false);
   });
 
+  // 【補足】parseStandaloneSession を直接呼び、modelApplied が boolean でなければ
+  // DaemonStandaloneProtocolError（メッセージに期待した型を含む）になることを確認する。
   it('rejects a create response with a non-boolean modelApplied', () => {
     expect(() =>
       parseStandaloneSession(
@@ -510,6 +577,8 @@ describe('DaemonClient standalone sessions', () => {
     ).toThrow(/expected modelApplied boolean/);
   });
 
+  // 【補足】任意フィールド lastUserPromptAt（最後にユーザーが発言した時刻）が、
+  // 個別取得・一覧の両方の検証を通過して保持されること。無いセッションには勝手に付与されないこと。
   it('preserves optional last user prompt time through standalone summary validation', async () => {
     const summary = {
       ...standaloneSummary(),
@@ -539,6 +608,13 @@ describe('DaemonClient standalone sessions', () => {
     expect(page.sessions[1]).not.toHaveProperty('lastUserPromptAt');
   });
 
+  // 【補足】大文字の ID を渡しても全ルートで小文字に正規化されたパスが使われることと、
+  // スタンドアロン API 一式（作成・一覧・取得・load・resume・ディレクトリ修復・リネーム・
+  // エクスポート・アーカイブ・アーカイブ解除・削除）の HTTP メソッド/パス/クエリ/ボディ/
+  // クライアント ID ヘッダーをまとめて確認する。
+  // モック fetch は URL パスで応答を振り分け、想定外の URL には 500 を返す。
+  // 注意点: load の timeoutMs はクライアント側の設定なのでボディに含まれない。
+  // エクスポートは JSON ではなく Markdown 本文と Content-Disposition のファイル名を返す。
   it('canonicalizes a caller UUID and exercises the complete route family', async () => {
     const { fetch, calls } = recordingFetch((request) => {
       const url = new URL(request.url);
@@ -735,6 +811,7 @@ describe('DaemonClient standalone sessions', () => {
     });
   });
 
+  // 【補足】ID 照会で 202（まだ作成処理中）が返った場合、{ state: 'creating' } として返すこと。
   it('preserves exact lookup 202 creating responses', async () => {
     const { fetch } = recordingFetch((request) =>
       request.url.endsWith('/capabilities')
@@ -749,6 +826,7 @@ describe('DaemonClient standalone sessions', () => {
     });
   });
 
+  // 【補足】照会した ID と異なるセッションが返ってきたら、プロトコル違反として拒否すること。
   it('rejects an exact lookup response for a different session id', async () => {
     const { fetch } = recordingFetch((request) =>
       request.url.endsWith('/capabilities')
@@ -765,6 +843,8 @@ describe('DaemonClient standalone sessions', () => {
     ).rejects.toBeInstanceOf(DaemonStandaloneProtocolError);
   });
 
+  // 【補足】loadStandaloneSession の timeoutMs（25ms）がクライアント既定より優先されること。
+  // 24ms 時点ではまだ中断されず、25ms ちょうどで TimeoutError になる境界を確認している。
   it('honors a standalone restore timeout override', async () => {
     vi.useFakeTimers();
     try {
@@ -792,6 +872,13 @@ describe('DaemonClient standalone sessions', () => {
     }
   });
 
+  // 【補足】作成リクエストが通信レベルで失敗（connection reset）した場合の回復処理。
+  // サーバー側で作成されたかどうか分からないため:
+  //   1. 作成は再送しない（createAttempts が 1 のまま。再送すると二重作成や競合の恐れ）。
+  //   2. 同じ ID で GET /standalone/sessions/<id> を 1 回だけ照会する。
+  //   3. 見つかったので recovery.state = 'existing' として、
+  //      DaemonStandaloneCreationOutcomeUnknownError で返す。
+  // isStandaloneCreationOutcomeUnknown は、このエラーかどうかを判定する型ガード関数。
   it('performs one exact lookup after a transport-level unknown outcome', async () => {
     let createAttempts = 0;
     const { fetch, calls } = recordingFetch((request) => {
@@ -827,6 +914,8 @@ describe('DaemonClient standalone sessions', () => {
     ).toHaveLength(1);
   });
 
+  // 【補足】回復のための照会自体も失敗（500）した場合は、recovery.state = 'unknown' とし、
+  // 照会時のエラー（DaemonHttpError）を recovery.error に記録すること。
   it('reports unknown recovery when the exact lookup also fails', async () => {
     const { fetch } = recordingFetch((request) => {
       const url = new URL(request.url);
@@ -856,6 +945,9 @@ describe('DaemonClient standalone sessions', () => {
     });
   });
 
+  // 【補足】ID を自動生成した作成がタイムアウト（fetchTimeoutMs: 10ms）した場合でも、
+  // 生成した ID がエラーに入り、その ID で照会して回復できること。
+  // randomUUID が使えない環境（crypto を getRandomValues のみに差し替え）でも同様に動くことを両方確認する。
   it.each([true, false])(
     'recovers the generated UUID after a create transport timeout (randomUUID available: %s)',
     async (randomUUIDAvailable) => {
@@ -913,6 +1005,9 @@ describe('DaemonClient standalone sessions', () => {
     },
   );
 
+  // 【補足】デーモン自身が「作成結果不明」を構造化エラー（code: standalone_creation_outcome_unknown）で
+  // 返した場合も回復処理を行い、照会結果 202 を recovery.state = 'creating' として記録すること。
+  // 元のエラー（500）は originalError に保持される。
   it('maps structured unknown outcome to an exact creating recovery', async () => {
     const { fetch } = recordingFetch((request) => {
       const url = new URL(request.url);
@@ -938,6 +1033,9 @@ describe('DaemonClient standalone sessions', () => {
     });
   });
 
+  // 【補足】200 だが内容が不正（context.kind が 'workspace'）な作成応答は、結果不明として扱うこと。
+  // 照会が 404 なら recovery.state = 'absent'（作成されていない）となり、
+  // originalError には応答検証エラー（DaemonStandaloneProtocolError）が入る。
   it('treats a malformed successful create as unknown and records 404 recovery', async () => {
     const { fetch } = recordingFetch((request) => {
       const url = new URL(request.url);
@@ -968,6 +1066,8 @@ describe('DaemonClient standalone sessions', () => {
     });
   });
 
+  // 【補足】409（競合）のように作成失敗が確定している場合は、回復処理（照会）をせず、
+  // DaemonHttpError をそのまま投げること。calls が 2 件（capabilities + 作成）だけであることで照会なしを確認する。
   it('does not recover or wrap a definite create rejection', async () => {
     const { fetch, calls } = recordingFetch((request) =>
       request.url.endsWith('/capabilities')
@@ -991,6 +1091,7 @@ describe('DaemonClient standalone sessions', () => {
     expect(calls).toHaveLength(2);
   });
 
+  // 【補足】一覧にワークスペース由来（sourceType: 'workspace'）のセッションが混ざっていたら拒否すること。
   it('rejects malformed list responses at runtime', async () => {
     const { fetch } = recordingFetch((request) =>
       request.url.endsWith('/capabilities')
@@ -1011,6 +1112,8 @@ describe('DaemonClient standalone sessions', () => {
     );
   });
 
+  // 【補足】load 応答の state 型違いと、ディレクトリ修復応答の不正な状態（許されるのは 'ready' / 'recreated' のみで 'missing' は不可）を拒否すること。
+  // response 変数を書き換えて、同じモックで複数の不正応答を順に試している。
   it('rejects malformed restore and directory responses at runtime', async () => {
     let response: unknown = {
       ...restoredStandaloneSession(),
@@ -1037,6 +1140,9 @@ describe('DaemonClient standalone sessions', () => {
     ).rejects.toBeInstanceOf(DaemonStandaloneProtocolError);
   });
 
+  // 【補足】リネーム応答（displayName が数値）、アーカイブ応答（errors[].code が数値）、
+  // アーカイブ解除応答（必須の errors 配列が欠落）、削除応答（fileCleanupPending が欠落）を
+  // それぞれ拒否すること。
   it('rejects malformed metadata and batch responses at runtime', async () => {
     let response: unknown = { sessionId: SESSION_ID, displayName: 42 };
     const { fetch } = recordingFetch((request) =>

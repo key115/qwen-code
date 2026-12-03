@@ -50,6 +50,20 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 
+// 【補足】このファイルの役割: ToolPublicationDataStore の「非同期検証（asynchronous verification）」の単体テスト。
+// ツール公開（tool publication）とは、Harness がツール実行結果（stdout/stderr のセグメント、リソース、
+// 最終結果 terminal など）をオブジェクトストレージ（OSS）に PUT し、その記録を DB に残す仕組み。
+// 流れ:
+//   1. publishSegment / publishResource / seal / prefix / finish などの API がバイト列を受け取り、
+//      トランザクションの外でストレージに PUT し、操作（ma_operation）を PENDING として受け付ける。
+//   2. 後から ToolPublicationVerifier（バックグラウンドのワーカー）が verifyNextOperation() で
+//      ストレージから読み戻し（readback）、ダイジェスト（SHA-256）を照合して SUCCEEDED / FAILED にする。
+//   3. 一時的な失敗は verification_next_at を先に延ばして再試行、恒久的な失敗（改ざん・権限拒否）は FAILED で確定。
+// 主に検証している観点: 受付と検証の分離・再起動耐性、一時/恒久エラーの区別、claim（処理権）の
+// リースと世代番号（claim_generation）による古いワーカーの締め出し（フェンス）、セッション復旧ブロック時の挙動。
+// - Bucket: メモリ上の偽オブジェクトストア。PUT/読み込みの回数を数え、CountDownLatch で処理を途中停止させたり、
+//   失敗を注入したりできる（Mockito ではなく手書きのテストダブル）。
+// - サブクラス ToolPublicationAsyncVerificationMySqlIT が dataSource() を上書きして実 MySQL で再実行する。
 public class ToolPublicationAsyncVerificationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private PublicationJournalFixture fixture;
@@ -57,6 +71,9 @@ public class ToolPublicationAsyncVerificationTest {
     private Bucket bucket;
     private JsonNode key;
 
+    // 【補足】各テストの前に、スキーマ作成 → 偽バケット作成 → PublicationJournalFixture でセッション・実行・
+    // 出力キャプチャ（capture-1）・公開 ID（pub-1）を予約（reserve）し、検証対象のデータストアを作る。
+    // key はセッションを識別する JSON（tenantId / workspaceId / sessionId）。
     @BeforeEach
     void setup() {
         DataSource source = dataSource();
@@ -68,6 +85,8 @@ public class ToolPublicationAsyncVerificationTest {
         data = replacement();
     }
 
+    // 【補足】テストごとの H2 インメモリ DB。LOCK_TIMEOUT=10000 は並行テストでロック待ちが起きても
+    // 10 秒までは待つための設定。MySQL 版の結合テストはこのメソッドを上書きする。
     protected DataSource dataSource() {
         JdbcDataSource source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:async-publication-" + UUID.randomUUID()
@@ -75,6 +94,9 @@ public class ToolPublicationAsyncVerificationTest {
         return source;
     }
 
+    // 【補足】同じ DB を使う新しい ToolPublicationDataStore を作る（＝サーバー再起動後の別インスタンスを模擬）。
+    // operationTimeout は操作全体の期限、claimTimeout は検証ワーカーが claim を保持できる時間。
+    // VerificationBudget は検証時の読み込み量の上限（16MiB/秒相当、最大 25 分）。
     private ToolPublicationDataStore replacement() {
         return replacement(Duration.ofSeconds(10), Duration.ofSeconds(2));
     }
@@ -85,22 +107,29 @@ public class ToolPublicationAsyncVerificationTest {
                 new ToolPublicationDataStore.VerificationBudget(16 * 1024 * 1024, Duration.ofMinutes(25)));
     }
 
+    // 【補足】自動起床（wake）を無効にした検証ワーカーを作る。runOnce() を手動で呼んだときだけ検証が進むので、
+    // テストが検証のタイミングを完全に制御できる。try-with-resources で close() される。
     private ToolPublicationVerifier manualVerifier(ToolPublicationDataStore store) {
         ToolPublicationVerifier verifier = new ToolPublicationVerifier(store, 2);
         store.setVerificationWakeup(() -> {});
         return verifier;
     }
 
+    // 【補足】操作 ID の現在状態（state / receipt / error を持つ JSON）を取得するヘルパー。
     private JsonNode status(String operation) {
         return data.operationStatus(key, "pub-1", PUBLICATION_TOKEN, operation);
     }
 
+    // 【補足】文字列を stdout のセグメント（ordinal 番目）として公開するヘルパー。期待ダイジェストも渡す。
     private JsonNode publish(String operation, int ordinal, String value) {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
         return data.publishSegment(key, "pub-1", PUBLICATION_TOKEN, operation, "stdout", ordinal,
                 bytes, ToolPublicationContract.sha256(bytes));
     }
 
+    // 【補足】セグメントの公開は即座には PENDING を返し、検証ワーカーが 1 回動くと SUCCEEDED になること、
+    // その受領記録（receipt: captureId / streamId / ordinal / byteLength / digest）が正しいこと、
+    // 同じ要求を再送すると同じ結果（冪等）が返ることを、stdout と stderr の両方で検証する。
     @ParameterizedTest
     @ValueSource(strings = {"stdout", "stderr"})
     void asynchronousSegmentVerificationPreservesTheSegmentReceipt(String stream) {
@@ -120,10 +149,12 @@ public class ToolPublicationAsyncVerificationTest {
                 bytes, digest)).isEqualTo(verified);
     }
 
+    // 【補足】指定操作の次回検証時刻を「今」にして、すぐ検証対象になるようにするヘルパー（再試行待ちのスキップ）。
     private void due(String operation) {
         fixture.jdbc.update("UPDATE ma_operation SET verification_next_at = " + ManagedSchemaTime.SQL_NOW + " WHERE operation_id = ?", operation);
     }
 
+    // 【補足】セッションの recovery_status を BLOCKED_* に変える（障害で復旧がブロックされた状態を作る）ヘルパー。
     private void blockRecovery(String recovery) {
         new TransactionTemplate(fixture.manager).executeWithoutResult(status ->
                 assertThat(fixture.sessions.blockRecovery("tenant-1", "session-1", WRITER_TOKEN,
@@ -131,6 +162,9 @@ public class ToolPublicationAsyncVerificationTest {
                                 recovery, "test_recovery")).recoveryStatus()).isEqualTo(recovery));
     }
 
+    // 【補足】DB 内の検証要求 JSON が壊れている（null や不完全な "{"）操作があっても、例外が走査ループの外に
+    // 漏れず、その操作だけ invalid_request で FAILED になり、後ろの正常な操作の検証は続くことを検証する。
+    // 1 件の壊れたデータで検証キュー全体が止まるのを防ぐため。
     @ParameterizedTest
     @ValueSource(strings = {"null", "{"})
     void malformedCandidateInputsFailWithoutEscapingTheScan(String encoded) {
@@ -150,6 +184,10 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(bucket.opens).hasValue(1);
     }
 
+    // 【補足】7 種類の操作（セグメント、インライン/オブジェクトのリソース、seal、prefix、インライン/オブジェクトの terminal）
+    // について、受付直後は PENDING で読み込みも VERIFIED もまだ無いこと、データストアを作り直しても
+    // （再起動相当）クライアントが再送せずに検証が完了し SUCCEEDED になることを検証する。
+    // 受付時に検証要求を DB に永続化しているので、プロセスが落ちても検証が失われない。
     @ParameterizedTest
     @ValueSource(strings = {"segment", "inline-resource", "object-resource", "seal", "prefix", "inline-terminal", "object-terminal"})
     void acceptedInputsSurviveReplacementWithoutReposting(String kind) {
@@ -194,8 +232,13 @@ public class ToolPublicationAsyncVerificationTest {
     @org.springframework.scheduling.annotation.EnableScheduling
     @org.springframework.boot.context.properties.EnableConfigurationProperties(
             com.alibaba.qwen.code.managedagent.config.ManagedAgentProperties.class)
+    // 【補足】springSchedulingDrainsAcceptedWork 用の最小 Spring 設定。@EnableScheduling で @Scheduled を有効にし、
+    // ManagedAgentProperties（qwen.managed-agent.* の設定プロパティ）をバインドする。
     static class SchedulingHarness {}
 
+    // 【補足】Spring の ApplicationContextRunner で本番に近い Bean 構成（設定プロパティ、スケジューラー、
+    // 各リポジトリ）を組み立て、@Scheduled による定期起床で受付済みの操作が自動的に検証されることを検証する。
+    // OSS クライアント Bean が作られない（偽バケットが使われる）ことや、並列度設定が反映されることも確認する。
     @Test
     void springSchedulingDrainsAcceptedWork() {
         data = replacement(Duration.ofMinutes(5), Duration.ofSeconds(2));
@@ -206,7 +249,7 @@ public class ToolPublicationAsyncVerificationTest {
                 .withUserConfiguration(SchedulingHarness.class,
                         com.alibaba.qwen.code.managedagent.config.ToolPublicationConfiguration.class)
                 .withPropertyValues("qwen.managed-agent.tool-publication.enabled=true",
-                        "qwen.managed-agent.tool-publication.service-base-url=https://test.invalid",
+                        "qwen.managed-agent.tool-publication.service-base-url=https://test.invalid", // 実在しないダミー URL（.invalid ドメイン）
                         "qwen.managed-agent.tool-publication.execution-bytes=104857600",
                         "qwen.managed-agent.tool-publication.session-bytes=104857600",
                         "qwen.managed-agent.tool-publication.tenant-bytes=104857600",
@@ -240,6 +283,10 @@ public class ToolPublicationAsyncVerificationTest {
                 });
     }
 
+    // 【補足】PUT はリクエスト処理の中で完了してから応答する（PUT が終わるまで応答しない）一方、
+    // 読み戻し検証はリクエストの外（ワーカー）で行われ、その間状態は PENDING のままであることを検証する。
+    // Bucket の putStarted/putRelease、readStarted/readRelease の Latch で処理を途中で止めて状態を観察する。
+    // Bucket 側でも「トランザクション中にストレージ I/O をしていない」ことを assert している（DB ロック長時間保持の防止）。
     @Test
     void readbackRunsOutsideTheRequestAndTransactionsWhilePutMustFinishFirst() throws Exception {
         bucket.blockPut = true;
@@ -262,6 +309,10 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(status("blocked").path("state").asText()).isEqualTo("SUCCEEDED");
     }
 
+    // 【補足】is_verification_ready（検証可能フラグ）を立てたトランザクションがコミットされるまで、
+    // publishSegment は応答を返さないことを検証する。
+    // トランザクションマネージャーを匿名クラスでラップし、コミット直前で Latch により停止させる。
+    // 停止中は他接続から見てフラグが false（未コミット）、解放後に true になる。
     @Test
     void acceptanceWaitsForTheReadyTransactionToCommit() throws Exception {
         CountDownLatch ready = new CountDownLatch(1);
@@ -309,6 +360,9 @@ public class ToolPublicationAsyncVerificationTest {
         }
     }
 
+    // 【補足】prefix 操作の検証中に一時的な読み込み失敗が起きた場合、PENDING のまま再試行待ちになり、
+    // その間スロット（キャプチャごとに同時 1 操作）は保持されて次の公開は busy で拒否されること、
+    // 再試行で成功し、再アップロード（PUT）は発生しないことを検証する。
     @Test
     void temporaryFailureKeepsThePrefixSlotAndRetriesWithoutReuploading() {
         verified(data).publishSegment(key, "pub-1", PUBLICATION_TOKEN, "seed", "stdout", 0, new byte[] {1}, null);
@@ -328,6 +382,9 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(bucket.puts).hasValue(puts);
     }
 
+    // 【補足】ストレージ上のバイト列が改ざんされていた（ダイジェスト不一致）場合は恒久的失敗として FAILED、
+    // リソースは QUARANTINED（隔離）になり、期限切れ後に状態を見ても、同じ要求を再送しても、
+    // recoverOperation でも復活しないことを検証する。使用バイト数（5 バイト）はそのまま計上される。
     @Test
     void permanentFailureRemainsTerminalAndSameRequestDoesNotReviveIt() {
         publish("bad", 0, "bytes");
@@ -350,6 +407,8 @@ public class ToolPublicationAsyncVerificationTest {
                 .isEqualTo(5);
     }
 
+    // 【補足】権限拒否（ACCESS_DENIED）による恒久的失敗では、期限を待たずにスロットが解放され、
+    // 次の公開をすぐ受け付けて検証できることを検証する。
     @Test
     void permanentFailureReleasesItsSlotBeforeItsDeadline() {
         publish("denied", 0, "bytes");
@@ -368,6 +427,10 @@ public class ToolPublicationAsyncVerificationTest {
             "true,managed_tool_publication_claim_lost", "false,managed_tool_publication_claim_lost",
             "true,managed_tool_publication_claim_expired", "false,managed_tool_publication_claim_expired",
             "true,managed_tool_publication_operation_expired", "false,managed_tool_publication_operation_expired"})
+    // 【補足】409 系の一時的エラー（busy / claim_lost / claim_expired / operation_expired）が claim 前（Mockito の spy で
+    // 1 回だけ例外を投げさせる）でも claim 後（読み込み時）でも、PENDING のまま再試行時刻が設定され、
+    // 期限が来るまで再検証されず、期限後に成功することを検証する（@CsvSource で 8 通り）。
+    // doThrow(error).doCallRealMethod(): 1 回目は例外、2 回目以降は本物のメソッドを呼ぶ Mockito の書き方。
     void transientVerificationErrorsRetryBeforeAndAfterClaim(boolean beforeClaim, String code) {
         data = replacement(Duration.ofMinutes(5), Duration.ofSeconds(2));
         publish("retry", 0, "bytes");
@@ -402,6 +465,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(bucket.puts).hasValue(1);
     }
 
+    // 【補足】分類できない読み込み失敗（IllegalArgumentException など）は「データ破損」の証拠にならないので、
+    // 隔離（QUARANTINED）せず CANDIDATE のまま再試行し、後で成功することを検証する。
     @Test
     void unclassifiedReadFailureCannotCertifyCorruption() {
         publish("retry", 0, "healthy");
@@ -418,6 +483,9 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(bucket.puts).hasValue(1);
     }
 
+    // 【補足】読み込みの途中（midRead フック）でセッションの復旧がブロックされた場合、操作は fenced（締め出し）で
+    // FAILED になるが、正常なデータ（CANDIDATE）を隔離したりストレージから消したりしないことを検証する。
+    // midRead 実行後に 1.1 秒 sleep し、claim の期限切れなどが確実に効くタイミングを作っている【推測】。
     @Test
     void recoveryBlockDuringReadFailsWithoutQuarantiningHealthyCandidate() {
         data = replacement(Duration.ofMinutes(2), Duration.ofSeconds(3));
@@ -444,6 +512,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(bucket.puts).hasValue(1);
     }
 
+    // 【補足】claim 前に復旧ブロック（3 種）が起きていれば、ストレージを読みに行かずに fenced で FAILED にし、
+    // データは CANDIDATE のまま残すことを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"BLOCKED_EXECUTION", "BLOCKED_RESOURCE", "BLOCKED_WORKSPACE"})
     void recoveryBlockBeforeClaimFailsWithoutReadingHealthyCandidate(String recovery) {
@@ -465,6 +535,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(status("resource").path("state").asText()).isEqualTo("FAILED");
     }
 
+    // 【補足】最終結果（terminal）の finish 操作が claim 前に復旧ブロックされた場合、FAILED で確定し、
+    // リソース行・使用量・ストレージのオブジェクトが片付けられる（ロールバック）ことを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"BLOCKED_EXECUTION", "BLOCKED_RESOURCE", "BLOCKED_WORKSPACE"})
     void recoveryBlockBeforeClaimPermanentlyFailsAcceptedTerminal(String recovery) {
@@ -488,6 +560,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(bucket.puts).hasValue(1);
     }
 
+    // 【補足】キャプチャのスロット（active_operation_id）が一時的に別の操作に取られていた場合、
+    // 読み込みせず PENDING で待ち、スロットが戻れば再試行で成功することを検証する。
     @Test
     void lostSlotBeforeClaimCanRetryAfterTheSlotIsRestored() {
         publish("slot", 0, "bytes");
@@ -502,6 +576,9 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(bucket.puts).hasValue(1);
     }
 
+    // 【補足】読み込み中に claim の期限が切れた試行は、失敗の種類（一時的/権限拒否）にかかわらず
+    // すぐに再 claim されず、次回検証時刻を未来にして延期されることを検証する。
+    // 期限切れの claim で得た結果を信用しないため。
     @ParameterizedTest
     @ValueSource(strings = {"temporary", "denied"})
     void expiredAttemptDefersInsteadOfImmediatelyReclaiming(String failure) throws Exception {
@@ -531,6 +608,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(bucket.puts).hasValue(1);
     }
 
+    // 【補足】ストレージの権限拒否は 403 / managed_tool_publication_storage_denied の恒久的失敗になり、
+    // エラー応答に内部の診断メッセージ（"private backend diagnostics"）が漏れないことを検証する（情報漏えい防止）。
     @Test
     void storageDenialIsPermanentAndDoesNotExposeStorageDetails() {
         publish("denied", 0, "bytes");
@@ -548,6 +627,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(bucket.puts).hasValue(1);
     }
 
+    // 【補足】期限切れで EXPIRED になった操作を recoverOperation で復活させると、元の入力のまま検証が再開されて
+    // SUCCEEDED になり、最初の期限（deadline）は延長されず、再 PUT もされないことを検証する。
     @Test
     void expiredQueueRecoversTheOriginalInputsWithoutChangingItsFirstDeadline() {
         publish("expired", 0, "bytes");
@@ -568,6 +649,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(bucket.puts).hasValue(1);
     }
 
+    // 【補足】prefix 操作は期限切れ後に復活できないこと、seal 操作は復活できるが、その間にセグメントが
+    // 追加されていたら内容が変わったので managed_tool_result_conflict で FAILED になることを検証する。
     @Test
     void expiredPrefixCannotRecoverAndSealRecoveryRejectsAddedSegments() {
         verified(data).publishSegment(key, "pub-1", PUBLICATION_TOKEN, "seed", "stdout", 0, new byte[] {1}, null);
@@ -591,6 +674,9 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(status("seal").path("error").path("code").asText()).isEqualTo("managed_tool_result_conflict");
     }
 
+    // 【補足】検証ワーカー 1 が読み込み中に止まっている間に、claim の期限が切れてワーカー 2 が引き継ぎ（takeover）、
+    // claim_generation（世代番号）を進めて検証を完了させる。その後ワーカー 1 が再開しても、
+    // 古い世代なので結果（改ざん後のデータによる失敗判定）を書き込めないことを検証する。
     @Test
     void leaseTakeoverFencesLateCorruptionAndCompletion() throws Exception {
         data = replacement(Duration.ofMinutes(2), Duration.ofMinutes(1));
@@ -620,6 +706,9 @@ public class ToolPublicationAsyncVerificationTest {
                 .isEqualTo("VERIFIED");
     }
 
+    // 【補足】古いワーカーが「破損したデータ」を読んだとしても、後継ワーカーが claim 済みなら、
+    // 古いワーカーがリソースやキャプチャを隔離（quarantine）できないことを検証する。
+    // corruptBlockedRead で古いワーカーの読み込みだけを破損させ、blockSuccessor で後継を途中停止させて順序を制御する。
     @Test
     void staleCorruptReadCannotQuarantineTheSuccessorsCandidate() throws Exception {
         data = replacement(Duration.ofMinutes(2), Duration.ofMinutes(1));
@@ -655,6 +744,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(status("takeover").path("state").asText()).isEqualTo("SUCCEEDED");
     }
 
+    // 【補足】上と同じ締め出しを、seal / prefix 操作（キャプチャ全体を走査する検証）で確認する。
+    // 後継が claim すると世代番号が 1 増え、古いワーカーの破損判定は反映されず最終的に SUCCEEDED になる。
     @ParameterizedTest
     @ValueSource(strings = {"seal", "prefix"})
     void staleCorruptScanCannotQuarantineTheSuccessorsPublication(String scan) throws Exception {
@@ -707,6 +798,9 @@ public class ToolPublicationAsyncVerificationTest {
                 .isEqualTo(ToolPublicationContract.sha256(bytes));
     }
 
+    // 【補足】検証済み操作の再送は保存済み結果を返すだけでストレージを読まないこと、
+    // 同じスロット・同じ内容を別の操作 ID（alias）で送っても新しい操作を作らず直ちに完了することを検証する。
+    // その後データが改ざんされると、実際に読み込む操作で検出されて隔離され、以後の再送も拒否される。
     @Test
     void historicalReplayDoesNotReadAndAnotherIdForTheSameSlotCompletesDirectly() {
         publish("original", 0, "bytes");
@@ -726,6 +820,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThatThrownBy(() -> publish("original", 0, "bytes")).hasMessageContaining("quarantined");
     }
 
+    // 【補足】PUT の結果が不明（例外）の場合、操作は RETRYABLE になり検証対象にならないこと、
+    // クライアントが同じ要求を再送すると、既に PUT 済み（putIfAbsent）なので再 PUT せずに受け付けられることを検証する。
     @Test
     void unknownPutResultStaysRetryableUntilTheSameRequestIsAccepted() {
         bucket.failPut = true;
@@ -740,6 +836,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(status("retry").path("state").asText()).isEqualTo("SUCCEEDED");
     }
 
+    // 【補足】通常構成の検証ワーカーは、受付コミット時の通知（wakeup）で自動的に検証を始めること、
+    // データストアを作り直した後も wake() で以前に受け付けた操作を拾って検証することを検証する。
     @Test
     void configuredVerifierWakesOnCommitAndScansAcceptedWorkAfterReplacement() {
         try (var verifier = new ToolPublicationVerifier(data, 2)) {
@@ -756,6 +854,8 @@ public class ToolPublicationAsyncVerificationTest {
         }
     }
 
+    // 【補足】セッションのアクティベーションやキャプチャの許可（grant）が期限切れの間は検証を延期し（PENDING）、
+    // 期限が更新されたら検証が成功することを検証する。期限切れを恒久的失敗にしないための確認。
     @Test
     void lapsedActivationDefersAcceptedWorkUntilItIsRenewed() {
         publish("lapse", 0, "bytes");
@@ -783,6 +883,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(status("lapse").path("state").asText()).isEqualTo("SUCCEEDED");
     }
 
+    // 【補足】finish（最終結果の確定）の検証が失敗した場合、キャプチャは OPEN に戻り、失敗した terminal リソースは
+    // 削除されて、別の操作 ID で finish をやり直せることを検証する。
     @Test
     void failedFinishReleasesThePublicationForALaterFinish() {
         publish("segment", 0, "bytes");
@@ -813,6 +915,9 @@ public class ToolPublicationAsyncVerificationTest {
         assertThat(status("finish").path("state").asText()).isEqualTo("FAILED");
     }
 
+    // 【補足】writer のリース切れ・別 writer への引き継ぎ（takeover）で締め出された（fenced）操作は、
+    // ストレージを読まずに FAILED になり、状態確認を何度しても期限が延長されず、再送でも復活しないこと、
+    // 別のトークンでは状態を参照できない（scope conflicts）ことを検証する。
     @ParameterizedTest
     @CsvSource({"lease,READY", "takeover,READY", "lease,BLOCKED_EXECUTION", "takeover,BLOCKED_EXECUTION"})
     void fencedAcceptedWorkFailsWithoutReadingAndStatusDoesNotReviveOrRenewIt(String cause, String recovery) {
@@ -848,6 +953,8 @@ public class ToolPublicationAsyncVerificationTest {
                 .hasMessageContaining("scope conflicts");
     }
 
+    // 【補足】seal（ストリームの確定）の検証で、セグメント数が足りない・多すぎる・ダイジェスト不一致の場合、
+    // FAILED になり、seal マニフェストがキャプチャに設定されないことを検証する。
     @ParameterizedTest
     @ValueSource(strings = {"missing", "extra", "digest"})
     void sealValidationFailuresNeverInstallASeal(String damage) {
@@ -863,6 +970,11 @@ public class ToolPublicationAsyncVerificationTest {
                 .isZero();
     }
 
+    // 【補足】完全なキャプチャ（stdout/stderr の seal、ページ、マニフェスト、最終結果 envelope）を一通り公開し、
+    // finish の検証がマニフェストまで含めて整合性を確認することを検証する（@CsvSource で 3 通り）:
+    // - 正常: SUCCEEDED になり finished() で結果 envelope が取れる。
+    // - invalid: マニフェストのテナント ID が違う → FAILED。
+    // - readFailure: 分類不能な読み込み失敗 → FINISHING / CANDIDATE のまま PENDING、再試行で成功。
     @ParameterizedTest
     @CsvSource({"false,false", "true,false", "false,true"})
     void finishVerifiesTheCompleteCaptureAndRejectsChangedManifestIdentity(boolean invalid, boolean readFailure) {
@@ -940,6 +1052,8 @@ public class ToolPublicationAsyncVerificationTest {
         }
     }
 
+    // 【補足】finish は先行する操作（predecessor）の検証完了を待ち、先行操作が失敗したら
+    // managed_tool_publication_predecessor_failed で FAILED になることを検証する。
     @Test
     void finishWaitsForItsPredecessorAndFailsWhenThePredecessorFails() {
         publish("predecessor", 0, "bytes");
@@ -966,6 +1080,8 @@ public class ToolPublicationAsyncVerificationTest {
         assertThatThrownBy(() -> data.finished(key, "pub-1", WRITER_TOKEN)).hasMessageContaining("no finished");
     }
 
+    // 【補足】ツール実行の最終結果（terminal）の JSON を作るヘルパー。textLength で大きさを変え、
+    // 小さければ DB にインライン保存、大きければ（70000 など）オブジェクトストレージ保存の経路を通す。
     private static byte[] terminal(int textLength) {
         var result = JSON.createObjectNode().put("executionStatus", "success");
         result.putArray("responseParts").add("x".repeat(textLength));
@@ -975,6 +1091,11 @@ public class ToolPublicationAsyncVerificationTest {
         return (" " + result).getBytes(StandardCharsets.UTF_8);
     }
 
+    // 【補足】テスト用の偽オブジェクトストア（ToolPublicationObjectStore の実装）。
+    // - objects: キー → バイト列のメモリ上の保存先。puts / opens: PUT 回数と読み込み回数。
+    // - *Started / *Release の CountDownLatch: 処理を途中で止め、テスト側から再開させるための仕掛け。
+    // - failRead / failPut / readFailure: 1 回だけ失敗を注入するフラグ。midRead: 読み込み途中で実行するフック。
+    // - 各メソッドで「DB トランザクション中に呼ばれていない」ことを assert する。
     private static final class Bucket implements ToolPublicationObjectStore {
         private final Map<String, byte[]> objects = new ConcurrentHashMap<>();
         private final AtomicInteger puts = new AtomicInteger();
@@ -1077,6 +1198,7 @@ public class ToolPublicationAsyncVerificationTest {
             objects.remove(key);
         }
 
+        // 【補足】Latch を最大 10 秒待つヘルパー。タイムアウトしたらテストが永久に止まらないよう例外にする。
         private static void await(CountDownLatch latch) {
             try {
                 if (!latch.await(10, TimeUnit.SECONDS)) {

@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: JsonOutputAdapter（`--output-format json` / `text` 用の非ストリーミング出力アダプター）の単体テスト。
+// JsonOutputAdapter は実行中のメッセージ（system / user / assistant / tool_result）を配列に溜め、
+// emitResult() の時点で 1 つの JSON 配列として stdout に書き出す（text 形式なら最終回答の文字列だけ）。
+// 生成元は packages/cli/src/nonInteractiveCli.ts の runNonInteractive。ここが壊れると、
+// `qwen -p "..." --output-format json` の出力を解析するスクリプトや CI が誤動作する。
+// 主な検証内容:
+//   1. LLM ストリームイベント（Content / Thought / ToolCallRequest / Finished）→ コンテンツブロックへの変換
+//   2. 種類の違うブロックは別々の assistant メッセージに分割されること
+//   3. result メッセージの中身（成功/エラー、usage、stats、summary）と text モード時の stdout / stderr 出力
+//   4. 巨大なツール結果が 64 KiB の上限内に切り詰められること
+// 【補足】テストは process.stdout.write を spy して実出力を止め、書かれた文字列を JSON.parse して検証する。
 import { Buffer } from 'node:buffer';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Config, ServerLlmStreamEvent } from '@qwen-code/qwen-code-core';
@@ -15,6 +26,8 @@ import {
   HEADLESS_TOOL_RESULT_TEXT_TRUNCATION_MARKER,
 } from './headless-tool-result-text-projection.js';
 
+// 【補足】アダプターが使う Config のメソッド（セッション ID / モデル名 / 出力形式）だけを持つ最小モック。
+// getOutputFormat は既定で 'json'。text モードのテストでは vi.mocked(...).mockReturnValue で上書きする。
 function createMockConfig(): Config {
   return {
     getSessionId: vi.fn().mockReturnValue('test-session-id'),
@@ -26,6 +39,7 @@ function createMockConfig(): Config {
 describe('JsonOutputAdapter', () => {
   let adapter: JsonOutputAdapter;
   let mockConfig: Config;
+  // 【補足】各テストの前に新しいアダプターと stdout の spy を作り、後で spy を元に戻す（テスト間で状態を共有しない）。
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let stdoutWriteSpy: any;
 
@@ -41,20 +55,25 @@ describe('JsonOutputAdapter', () => {
     stdoutWriteSpy.mockRestore();
   });
 
+  // 【補足】startAssistantMessage を続けて呼んでも壊れない（前の状態をリセットして新しいメッセージを始める）ことを確認する。
   describe('startAssistantMessage', () => {
     it('should reset state for new message', () => {
       adapter.startAssistantMessage();
-      adapter.startAssistantMessage(); // Start second message
+      adapter.startAssistantMessage(); // Start second message （2 つ目のメッセージを開始）
       // Should not throw
+      // （例外を投げないこと）
       expect(() => adapter.finalizeAssistantMessage()).not.toThrow();
     });
   });
 
+  // 【補足】LLM のストリームイベント（ServerLlmStreamEvent）を受け取り、組み立て中の assistant メッセージに
+  // 正しいコンテンツブロックとして反映されることを検証する。各テストの前に startAssistantMessage で開始しておく。
   describe('processEvent', () => {
     beforeEach(() => {
       adapter.startAssistantMessage();
     });
 
+    // 【補足】連続する Content イベント（テキストの断片）は 1 つの text ブロックに連結される（"Hello" + " World"）。
     it('should append text content from Content events', () => {
       const event: ServerLlmStreamEvent = {
         type: LlmEventType.Content,
@@ -76,6 +95,7 @@ describe('JsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】Citation（引用元情報）イベントの文字列もテキストとして本文に追記される。
     it('should append citation content from Citation events', () => {
       const event: ServerLlmStreamEvent = {
         type: LlmEventType.Citation,
@@ -90,6 +110,7 @@ describe('JsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】Citation の値が文字列でない不正なイベントは無視され、ブロックが作られないことを確認する（防御的処理）。
     it('should ignore non-string citation values', () => {
       const event: ServerLlmStreamEvent = {
         type: LlmEventType.Citation,
@@ -101,6 +122,8 @@ describe('JsonOutputAdapter', () => {
       expect(message.message.content).toHaveLength(0);
     });
 
+    // 【補足】Thought（モデルの思考過程）イベントは thinking ブロックになり、本文は「subject: description」、
+    // signature には subject が入る。
     it('should append thinking from Thought events', () => {
       const event: ServerLlmStreamEvent = {
         type: LlmEventType.Thought,
@@ -120,6 +143,7 @@ describe('JsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】description が空でも thinking ブロックが作られ、signature に subject が入ることを確認する。
     it('should handle thinking with only subject', () => {
       const event: ServerLlmStreamEvent = {
         type: LlmEventType.Thought,
@@ -137,6 +161,8 @@ describe('JsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】ToolCallRequest（モデルからのツール呼び出し要求）は tool_use ブロックになり、
+    // callId → id、name → name、args → input に対応付けられる。
     it('should append tool use from ToolCallRequest events', () => {
       const event: ServerLlmStreamEvent = {
         type: LlmEventType.ToolCallRequest,
@@ -160,6 +186,9 @@ describe('JsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】以下 4 テストは stop_reason の決まり方を検証する。tool_use ブロックだけのメッセージは
+    // 「ツール呼び出しのために止まった」ことを示す 'tool_use' に、text / thinking を含む場合は null になる。
+    // SDK 側は stop_reason を見て「ツール実行待ちか」を判断するため、この値の取り違えは致命的。
     it('should set stop_reason to tool_use when message contains only tool_use blocks', () => {
       adapter.processEvent({
         type: LlmEventType.ToolCallRequest,
@@ -229,6 +258,8 @@ describe('JsonOutputAdapter', () => {
       expect(message.message.stop_reason).toBe('tool_use');
     });
 
+    // 【補足】Finished イベントの usageMetadata（Gemini 形式: promptTokenCount 等）が、
+    // SDK 形式の usage（input_tokens / output_tokens / cache_read_input_tokens / total_tokens）に変換されることを確認する。
     it('should update usage from Finished event', () => {
       const usageMetadata = {
         promptTokenCount: 100,
@@ -256,6 +287,7 @@ describe('JsonOutputAdapter', () => {
 
     it('should finalize pending blocks on Finished event', () => {
       // Add some text first
+      // （まずテキストを追加しておく）
       adapter.processEvent({
         type: LlmEventType.Content,
         value: 'Some text',
@@ -268,9 +300,11 @@ describe('JsonOutputAdapter', () => {
       adapter.processEvent(event);
 
       // Should not throw when finalizing
+      // （確定時に例外を投げないこと。Finished で未完了ブロックが閉じられていても finalize できる）
       expect(() => adapter.finalizeAssistantMessage()).not.toThrow();
     });
 
+    // 【補足】確定（finalize）後に届いたイベントは無視され、確定済みメッセージの内容が変わらないことを確認する（二重出力・改変の防止）。
     it('should ignore events after finalization', () => {
       adapter.finalizeAssistantMessage();
       const originalContent =
@@ -286,11 +320,14 @@ describe('JsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】組み立て中の assistant メッセージを確定して CLIAssistantMessage を返す処理を検証する。
   describe('finalizeAssistantMessage', () => {
     beforeEach(() => {
       adapter.startAssistantMessage();
     });
 
+    // 【補足】確定したメッセージに type / uuid / session_id / parent_tool_use_id（メインエージェントなので null）/
+    // role / model / content が正しく入ることを確認する。
     it('should build and emit a complete assistant message', () => {
       adapter.processEvent({
         type: LlmEventType.Content,
@@ -308,6 +345,7 @@ describe('JsonOutputAdapter', () => {
       expect(message.message.content).toHaveLength(1);
     });
 
+    // 【補足】finalize を 2 回呼んでも同じ内容が返る（冪等である）ことを確認する。
     it('should return same message on subsequent calls', () => {
       adapter.processEvent({
         type: LlmEventType.Content,
@@ -320,6 +358,11 @@ describe('JsonOutputAdapter', () => {
       expect(message1).toEqual(message2);
     });
 
+    // 【補足】重要な制約の検証: 1 つの assistant メッセージには 1 種類のブロックしか入れない。
+    // text の後に thinking が来たら、text のメッセージを先に確定して別メッセージにする。
+    // private な messages 配列を `as unknown as {...}` で覗き、assistant メッセージが 2 件あり、
+    // それぞれのブロック種別が 1 種類以下であることを確かめている。
+    // filter 内の `(msg): msg is {...} => ...` は型ガード（戻り値が true なら msg をその型として扱える TypeScript の構文）。
     it('should split different block types into separate assistant messages', () => {
       adapter.processEvent({
         type: LlmEventType.Content,
@@ -371,6 +414,7 @@ describe('JsonOutputAdapter', () => {
       }
     });
 
+    // 【補足】startAssistantMessage を呼ばずに finalize すると 'Message not started' で例外になる（呼び出し順の誤りを早期に検出）。
     it('should throw if message not started', () => {
       adapter = new JsonOutputAdapter(mockConfig);
       expect(() => adapter.finalizeAssistantMessage()).toThrow(
@@ -379,6 +423,9 @@ describe('JsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】実行の最後に呼ばれ、result メッセージを作って出力する emitResult を検証する。
+  // 各テストの前に 'Response text' という assistant メッセージを 1 つ確定させておき、
+  // result 文字列がそこから取り出されることを前提にしている。
   describe('emitResult', () => {
     beforeEach(() => {
       adapter.startAssistantMessage();
@@ -389,6 +436,8 @@ describe('JsonOutputAdapter', () => {
       adapter.finalizeAssistantMessage();
     });
 
+    // 【補足】json モードでは stdout への 1 回の書き込みが JSON 配列であり、その中の result メッセージに
+    // is_error=false、subtype='success'、result（直近の assistant テキスト）、duration_ms、num_turns が入る。
     it('should emit success result as JSON array', () => {
       adapter.emitResult({
         isError: false,
@@ -418,6 +467,7 @@ describe('JsonOutputAdapter', () => {
       expect(resultMessage.num_turns).toBe(1);
     });
 
+    // 【補足】text モード（--output-format text）では JSON ではなく最終回答の文字列 + 改行だけを stdout に出す。
     it('should emit success result as text to stdout in text mode', () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(OutputFormat.TEXT);
 
@@ -433,6 +483,8 @@ describe('JsonOutputAdapter', () => {
       expect(output).toBe('Response text\n');
     });
 
+    // 【補足】text モードでエラーの場合は stdout ではなく stderr にエラーメッセージを書く（シェルで出力を分けられるように）。
+    // stderr の spy はこのテスト内で作成・復元している。
     it('should emit error result to stderr in text mode', () => {
       const stderrWriteSpy = vi
         .spyOn(process.stderr, 'write')
@@ -454,6 +506,7 @@ describe('JsonOutputAdapter', () => {
       stderrWriteSpy.mockRestore();
     });
 
+    // 【補足】summary を渡すと、assistant のテキストではなく summary が最終結果として出力される。
     it('should use custom summary in text mode', () => {
       vi.mocked(mockConfig.getOutputFormat).mockReturnValue(OutputFormat.TEXT);
 
@@ -470,6 +523,7 @@ describe('JsonOutputAdapter', () => {
       expect(output).toBe('Custom summary text\n');
     });
 
+    // 【補足】errorMessage を渡さないエラーでも、空行ではなく既定の 'Unknown error' が出ることを確認する。
     it('should handle empty error message in text mode', () => {
       const stderrWriteSpy = vi
         .spyOn(process.stderr, 'write')
@@ -486,11 +540,13 @@ describe('JsonOutputAdapter', () => {
       expect(stderrWriteSpy).toHaveBeenCalled();
       const output = stderrWriteSpy.mock.calls[0][0] as string;
       // When no errorMessage is provided, the default 'Unknown error' is used
+      // （errorMessage が与えられない場合は既定値 'Unknown error' が使われる）
       expect(output).toBe('Unknown error\n');
 
       stderrWriteSpy.mockRestore();
     });
 
+    // 【補足】json モードのエラー時は is_error=true、subtype='error_during_execution'、error.message にメッセージが入る。
     it('should emit error result', () => {
       adapter.emitResult({
         isError: true,
@@ -515,6 +571,7 @@ describe('JsonOutputAdapter', () => {
       expect(resultMessage.error?.message).toBe('Test error');
     });
 
+    // 【補足】json モードでも summary が assistant テキストより優先されて result に入る。
     it('should use provided summary over extracted text', () => {
       adapter.emitResult({
         isError: false,
@@ -537,6 +594,7 @@ describe('JsonOutputAdapter', () => {
       expect(resultMessage.result).toBe('Custom summary');
     });
 
+    // 【補足】渡した usage（トークン使用量の合計）がそのまま result メッセージに載ることを確認する。
     it('should include usage information', () => {
       const usage = {
         input_tokens: 100,
@@ -565,6 +623,7 @@ describe('JsonOutputAdapter', () => {
       expect(resultMessage.usage).toEqual(usage);
     });
 
+    // 【補足】セッション統計（SessionMetrics: ツール呼び出し回数、承認/拒否の内訳、変更行数など）がそのまま result に載ることを確認する。
     it('should include stats when provided', () => {
       const stats = {
         models: {},
@@ -609,7 +668,9 @@ describe('JsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】ユーザー入力（Gemini 形式の Part 配列）が SDK 形式の user メッセージに変換されて溜められることを検証する。
   describe('emitUserMessage', () => {
+    // 【補足】{ text } の Part が { type: 'text', text } のコンテンツブロックに変換されることを確認する。
     it('should add user message to collection', () => {
       const parts: Part[] = [{ text: 'Hello user' }];
       adapter.emitUserMessage(parts);
@@ -642,6 +703,7 @@ describe('JsonOutputAdapter', () => {
       }
     });
 
+    // 【補足】parent_tool_use_id を省略した場合に null になることを確認する（メインエージェント宛てのメッセージ）。
     it('should handle parent_tool_use_id', () => {
       const parts: Part[] = [{ text: 'Tool response' }];
       adapter.emitUserMessage(parts);
@@ -664,11 +726,16 @@ describe('JsonOutputAdapter', () => {
       );
 
       // emitUserMessage currently sets parent_tool_use_id to null
+      // （emitUserMessage は現状 parent_tool_use_id を null に設定する）
       expect(userMessage.parent_tool_use_id).toBeNull();
     });
   });
 
+  // 【補足】ツールの実行結果が user メッセージ内の tool_result ブロックとして出力されることを検証する
+  // （Anthropic 形式の API と同様、ツール結果は「ユーザー側の発話」として扱われる）。
   describe('emitToolResult', () => {
+    // 【補足】resultDisplay の文字列が content に入り、tool_use_id にリクエストの callId、is_error=false が設定される。
+    // find のコールバックは長い型ガードで「content[0] が tool_result の user メッセージ」を探している。
     it('should emit tool result message', () => {
       const request = {
         callId: 'tool-1',
@@ -730,6 +797,7 @@ describe('JsonOutputAdapter', () => {
       });
     });
 
+    // 【補足】response.error が設定されていれば is_error=true になることを確認する（モデル/SDK がツール失敗を判別するため）。
     it('should mark error tool results', () => {
       const request = {
         callId: 'tool-1',
@@ -778,6 +846,9 @@ describe('JsonOutputAdapter', () => {
       expect(block.is_error).toBe(true);
     });
 
+    // 【補足】約 100KB のツール出力でも、JSON エンコード後のバイト数が上限（HEADLESS_TOOL_RESULT_TEXT_JSON_BYTE_BUDGET = 64 KiB）
+    // 以下に切り詰められ、切り詰めマーカーが含まれることを確認する。
+    // 巨大な出力をそのまま出すと SDK 側のパーサーやパイプを圧迫するため（headless-tool-result-text-projection.ts 参照）。
     it('serializes a bounded tool result in JSON output', () => {
       const display = 'HEAD-' + 'x'.repeat(100_000) + '-TAIL';
       adapter.emitToolResult(
@@ -816,6 +887,8 @@ describe('JsonOutputAdapter', () => {
       expect(content).not.toBe(display);
     });
 
+    // 【補足】text モードでも、内部に溜めておく tool_result は切り詰め済みのプレビューだけになる（メモリ節約）ことと、
+    // 最終的に stdout に出るのは assistant の回答 'done' だけで、ツール結果の扱いに影響されないことを確認する。
     it('retains only the bounded preview while text output stays unchanged', () => {
       mockConfig = {
         ...createMockConfig(),
@@ -870,6 +943,7 @@ describe('JsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】system メッセージ（subtype と任意の data を持つ。例: init、model_fallback）が溜められ出力されることを検証する。
   describe('emitSystemMessage', () => {
     it('should add system message to collection', () => {
       adapter.emitSystemMessage('test_subtype', { data: 'value' });
@@ -897,6 +971,7 @@ describe('JsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】セッション ID とモデル名が Config から取得されることを確認する（各メッセージの session_id / model の出どころ）。
   describe('getSessionId and getModel', () => {
     it('should return session ID from config', () => {
       expect(adapter.getSessionId()).toBe('test-session-id');
@@ -909,6 +984,8 @@ describe('JsonOutputAdapter', () => {
     });
   });
 
+  // 【補足】system → user → assistant → result の順に呼んだとき、出力配列がその順序を保ち、全種類が含まれることを確認する。
+  // JSON 出力の利用者は配列の順序を会話の時系列として読むため。
   describe('multiple messages in collection', () => {
     it('should collect all messages and emit as array', () => {
       adapter.emitSystemMessage('init', {});

@@ -29,6 +29,13 @@ import org.junit.jupiter.api.Test;
 // 同じ読み取りを確認しているが、このモジュールからはそのテストを参照できない。
 // Surefire はモジュール内で同じフォークを再利用し、検証コードは呼び出し
 // 時の carrierCount() からストリーム数を決めるため、各テスト後にプロパティを元に戻す。
+//
+// 【補足】このファイルの役割: HarnessEventStreamPinningTest.carrierCount()（仮想スレッドの
+// キャリアスレッド数＝実際に OS スレッドとして動く数を求めるヘルパー）の読み取り規則を固定するテスト。
+// 背景: Java 21 の仮想スレッド（virtual thread）は少数のキャリアスレッド上で動く。仮想スレッドが
+// 「ピン留め（pinning）」されてキャリアを占有すると他の仮想スレッドが進めなくなるため、PinningTest は
+// キャリア数と同数以上のストリームを同時に開いて詰まらないかを確かめる。その「数」の算出を誤ると
+// 検証自体が無意味になるので、ここで算出ロジックを単体で検証している。
 final class HarnessEventStreamCarrierCountTest {
     private static final String KEY =
             "jdk.virtualThreadScheduler.parallelism";
@@ -66,6 +73,7 @@ final class HarnessEventStreamCarrierCountTest {
                 () -> HarnessEventStreamPinningTest.carrierCount());
     }
 
+    // 【補足】プロパティ未設定なら、JDK の既定と同じく CPU コア数（availableProcessors）を返すことを確認する。
     @Test
     void fallsBackToTheProcessorCount() {
         System.clearProperty(KEY);

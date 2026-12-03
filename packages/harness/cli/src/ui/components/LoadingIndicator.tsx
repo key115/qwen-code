@@ -5,6 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: モデルが応答を生成している間に入力欄の上に出る「処理中」表示。
+// 例:「⠋ Thinking… (esc to cancel, 12s)  Reticulating splines…」
+// - スピナー（ModelRespondingSpinner）＋ 現在の状態文言（primaryText）＋「Esc で中断・経過時間」＋
+//   遊び心のある一言（wittyPhrase）を並べる。
+// - ストリーミング状態（StreamingState: Idle / Responding / WaitingForConfirmation）は
+//   contexts/StreamingContext から取得する。Idle かつ表示文言も無ければ何も描画しない。
+// 呼び出し元は components/StatusRow.tsx。inline=true は 1 行に収める表示、false は端末幅に応じて
+// 横並び / 縦積みを切り替える表示。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../semantic-colors.js';
@@ -58,12 +66,15 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
     return null;
   }
 
+  // 【補足】表示文言は、呼び出し側から渡された文言（フックの statusMessage など）を優先し、
+  // 無ければ応答中のときだけ既定の「モデル処理中」ラベルを使う。`||` は左辺が空文字列でも右辺を使う。
   const primaryText =
     currentLoadingPhrase ||
     (streamingState === StreamingState.Responding
       ? getModelProgressLabel(null, i18n.get)
       : undefined);
 
+  // 【補足】「(esc to cancel, 1m 5s)」のような中断案内と経過時間。60 秒未満は「12s」、以上は formatDuration で整形。
   const cancelAndTimerContent =
     showCancelAndTimer && streamingState === StreamingState.Responding
       ? i18n.get('status.loading.cancelAndTimer', {
@@ -74,6 +85,8 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
         })
       : null;
 
+  // 【補足】一言フレーズは、設定で有効（showWit）かつ表示文言が既定の「モデル処理中」ラベルのときだけ出す。
+  // ツール実行中などの具体的な状態表示を一言フレーズで紛らわしくしないため。
   const wittyPhraseNode =
     !forceRealStatusOnly &&
     showWit &&
@@ -127,9 +140,13 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
     );
   }
 
+  // 【補足】通常表示。JSX 内のコメント「Main loading line」は読み込み中の主な表示行、「Spacer」は
+  // 右側コンテンツ（rightContent）を右端へ寄せるための伸縮する余白。
+  // 端末幅が狭い（isNarrow）場合は、経過時間・一言・右側コンテンツを下の行へ移して縦に積む。
+  // 確認待ち（WaitingForConfirmation）のときはスピナーを止め、固定の記号「⠏」を表示する。
   return (
     <Box paddingLeft={0} flexDirection="column">
-      {/* Main loading line（読み込み中の主な表示行） */}
+      {/* Main loading line */}
       <Box
         width="100%"
         flexDirection={isNarrow ? 'column' : 'row'}
@@ -163,7 +180,7 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
           )}
           {!isNarrow && wittyPhraseNode}
         </Box>
-        {!isNarrow && <Box flexGrow={1}>{/* Spacer（余白） */}</Box>}
+        {!isNarrow && <Box flexGrow={1}>{/* Spacer */}</Box>}
         {!isNarrow && rightContent && <Box>{rightContent}</Box>}
       </Box>
       {isNarrow && cancelAndTimerContent && (

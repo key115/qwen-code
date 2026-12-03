@@ -15,6 +15,22 @@ import {
   type Rectangle,
 } from '../utils/rectangles';
 
+// 【補足】このファイルの役割: タッチ端末（iPhone 13 エミュレーション）や狭い幅で、サイドバーの
+// セッション一覧（Recent など）の各行が、タイトル・PR リンク・ゴール（goal）マーカー・実行中/要対応の
+// 状態マーカー・「More actions」ボタンを重ならずに配置し、タップ操作やキーボード（Escape）操作が
+// 正しく届くことを検証する Playwright E2E テスト。
+// - シナリオは ./utils/sessionListDensityFixture.ts（多数のセッションを詰め込んだ密度検証用フィクスチャ）。
+// - 起動は ./visuals/harness.ts の installScenario / gotoSession を使う。
+// - 矩形の重なり判定は ../utils/rectangles.ts の rectanglesAreDisjoint（許容誤差付き）。
+// テストは boundingBox()（画面上の矩形座標）を大量に取り、レイアウトを数値で検証する。
+// 失敗時の調査用に testInfo.attach で座標 JSON やスクリーンショットをレポートに添付している。
+
+// 【補足】折り返し（wrap）レイアウトの共通検証。以下を全部チェックする:
+// 1. More ボタンの高さが 26px であること。
+// 2. すべてのメタデータ要素と More ボタンが行の矩形内に収まっていること（はみ出しなし）。
+// 3. 各メタデータ要素が More ボタンと重ならないこと（タップの誤爆防止）。
+// 4. メタデータ要素同士も互いに重ならないこと。
+// label は失敗メッセージに出す識別子。`readonly Rectangle[]` は変更不可の配列型（Java の List.of 相当の読み取り専用ビュー）。
 function expectWrappedMetadataLayout(
   boxes: readonly Rectangle[],
   row: Rectangle,
@@ -57,6 +73,9 @@ function expectWrappedMetadataLayout(
   }
 }
 
+// 【補足】メニュー内にキーボードフォーカスが入ったことを確認してから Escape を押して閉じる。
+// フォーカスがまだメニュー外にあると、Escape がドロワー（サイドバー）全体を閉じてしまうなど
+// 意図しない要素に届くため、先に待つ。
 async function closeMenuWithEscape(menu: Locator) {
   await expect
     .poll(
@@ -68,12 +87,21 @@ async function closeMenuWithEscape(menu: Locator) {
   await menu.press('Escape');
 }
 
+// 【補足】CDP（Chrome DevTools Protocol）で本物のタッチイベントを送る必要があるため、Chromium 限定のグループ。
+// WebKit では CDP が使えないので test.skip で飛ばす。
 test.describe('Chromium CDP drawer gestures', () => {
   test.skip(
     ({ browserName }) => browserName === 'webkit',
     'These gestures require Chromium CDP.',
   );
 
+  // 【補足】モバイルでサイドバーはドロワー（dialog）として開き、その中のセッション行の「More actions」は
+  // ボトムシート（action sheet）として開く。このテストは次を検証する:
+  // 1. Escape はシート（やその中のサブメニュー）だけを閉じ、ドロワーは開いたまま、フォーカスは More ボタンに戻る。
+  // 2. PR リンクやシートのダブルクリックで、誤ってセッション名の変更（Rename）入力が始まらない。
+  // 3. シートの中身があふれる高さ（viewport 高 280px）で、指のスワイプ（CDP のタッチイベント）でシート内がスクロールできる。
+  // 4. 最後に More ボタン上で Escape を押すとドロワー自体が閉じる。
+  // reducedMotion: 'reduce' でアニメーションを抑えて安定化している。
   test('Drawer menus scope Escape and allow native touch scrolling @smoke', async ({
     browser,
   }, testInfo) => {
@@ -86,6 +114,9 @@ test.describe('Chromium CDP drawer gestures', () => {
     });
     try {
       const page = await context.newPage();
+      // 【補足】最後のセッションを複製して「続行が必要（needsContinuation）」かつゴール付きの行を追加する。
+      // ドロワー幅は狭幅（data-narrow）扱いにならないので、この行は折り返さない（nowrap）ことを確認する。
+      // `at(-1)!` は配列の末尾要素を取り、`!`（非 null アサーション）で undefined でないと型に伝える。
       const scenario = createSessionListDensityScenario();
       scenario.sessions.push({
         ...scenario.sessions.at(-1)!,
@@ -125,6 +156,8 @@ test.describe('Chromium CDP drawer gestures', () => {
         .boundingBox();
       if (!titleBox) throw new Error('The long session title is not laid out.');
       expect(titleBox.width).toBeGreaterThan(110);
+      // 【補足】PR リンクの遷移は preventDefault で止めたうえでダブルクリックし、
+      // ダブルクリックが行の「名前変更」操作として誤解釈されないことを確認する。
       const prLink = row.locator('a[href]');
       await prLink.evaluate((link) => {
         link.addEventListener('click', (event) => event.preventDefault());
@@ -158,6 +191,8 @@ test.describe('Chromium CDP drawer gestures', () => {
       await expect(
         page.locator('[data-slot="dropdown-menu-content"]'),
       ).toHaveCount(0);
+      // 【補足】requestAnimationFrame を 2 回待つ＝ブラウザーの描画を 2 フレーム進める。
+      // メニュー表示直後のフォーカス移動が反映されるのを待つための定番の待ち方。
       await page.evaluate(
         () =>
           new Promise<void>((resolve) =>
@@ -179,6 +214,8 @@ test.describe('Chromium CDP drawer gestures', () => {
       );
       // Wait for the vaul slide-in animation to settle inside the viewport
       // before dispatching coordinate-based CDP touch events.
+      // （座標指定の CDP タッチイベントを送る前に、vaul（ボトムシートのライブラリ）のスライドイン
+      // アニメーションが画面内で止まるのを待つ。前回と今回の y 座標の差が 0.5px 未満になれば静止とみなす）
       let lastBoxY = Number.NaN;
       await expect
         .poll(async () => {
@@ -201,6 +238,9 @@ test.describe('Chromium CDP drawer gestures', () => {
       expect(overflow, 'The fixture must force menu overflow').toBeGreaterThan(
         0,
       );
+      // 【補足】CDP の Input.dispatchTouchEvent で、シートの下 80% から上 20% の位置まで
+      // 4 段階に指を動かすスワイプを再現する。その後 scrollTop が 0 より大きければ
+      // ブラウザー本来のタッチスクロールが効いている（ドラッグで閉じる処理などに奪われていない）。
       const client = await context.newCDPSession(page);
       const x = bounds.x + bounds.width / 2;
       const startY = bounds.y + bounds.height * 0.8;
@@ -261,6 +301,16 @@ test.describe('Chromium CDP drawer gestures', () => {
   });
 });
 
+// 【補足】Web Shell を他ページに埋め込んだ（embedded）場合、ビューポートは 1000px と広くても、
+// ホスト要素（host-shell）の幅が 200px なら、セッション行はホスト自身の幅に基づいて狭幅レイアウト
+// （data-narrow、メタデータの折り返し）になるべき、ということを検証する。
+// navigation-rail-harness.html は埋め込みを再現する E2E 用のハーネスページ。検証内容:
+// - PR が複数あるときは最新 1 件＋残数のカプセル（例: '#52484 +1'）にまとめられる。
+// - 実行中・質問待ち・続行待ち・スケジュールタスク由来など、状態マーカーの組み合わせごとに
+//   expectWrappedMetadataLayout で重なり・はみ出しが無いこと。
+// - PR カプセルの右端でも実際にリンクがクリック対象になること（elementFromPoint で確認）。
+// - 「Show 2 more」で隠れた行を展開でき、状態マーカーだけの行は折り返さないこと。
+// - 幅 280px にすると 1 行に収まる行では、要素が同じ行の高さ中央に揃うこと。
 test('A touch embedded host sizes dense rows by its own width @smoke', async ({
   browser,
 }, testInfo) => {
@@ -302,6 +352,10 @@ test('A touch embedded host sizes dense rows by its own width @smoke', async ({
       },
       branch: { name: 'feature/density', baseBranch: 'main' },
     });
+    // 【補足】以降は、上で追加した PR・ゴール付きの行をスプレッド構文（...）で複製し、状態フラグだけを
+    // 変えた行を追加していく。crowded: スケジュールタスク由来＋実行中＋質問待ちで最も混み合う行、
+    // continuation: 続行待ち、loading-only: 実行中のみ、status-only: PR もゴールも無い実行中、
+    // single-line: 280px 幅なら 1 行に収まる短い行。
     const embeddedMetadata = scenario.sessions.at(-1)!;
     scenario.sessions.push({
       ...embeddedMetadata,
@@ -353,6 +407,7 @@ test('A touch embedded host sizes dense rows by its own width @smoke', async ({
       hasActivePrompt: true,
     });
     await installScenario(page, scenario, baseURL);
+    // 【補足】ホスト要素の幅だけを 200px に絞る。ビューポート幅ではなくホスト幅で狭幅判定されることの検証。
     await page.goto('/e2e/navigation-rail-harness.html?narrow');
     await page.getByTestId('host-shell').evaluate((host) => {
       host.style.width = '200px';
@@ -401,6 +456,8 @@ test('A touch embedded host sizes dense rows by its own width @smoke', async ({
     ).toBeVisible();
     await closeMenuWithEscape(sheet);
     await expect(sheet).toHaveCount(0);
+    // 【補足】最も混み合う行（タイトル 'Run'）。スケジュールタスク由来のアイコン（14px）と
+    // 実行中ドットがタイトルの高さ中央に揃うこと、全メタデータが重ならないことを検証する。
     const crowdedRow = sidebar
       .getByTestId('recent-sessions')
       .locator('[data-web-shell-session-title]')
@@ -500,6 +557,9 @@ test('A touch embedded host sizes dense rows by its own width @smoke', async ({
       'embedded-crowded-density',
     );
     // The capsule's right edge is clickable at its centre, not its corners.
+    // （カプセルの右端は、角ではなく縦方向の中央でクリックできる。右端から 2px 内側・高さの中央の点で
+    // elementFromPoint を呼び、最前面の要素が PR リンク内であることを確認する。失敗時の調査用に
+    // その点の要素の HTML や pointer-events を添付する）
     const position = {
       x: crowdedPrBox.width - 2,
       y: crowdedPrBox.height / 2,
@@ -533,6 +593,7 @@ test('A touch embedded host sizes dense rows by its own width @smoke', async ({
       countHit.isLink,
       'the stacked PR count must remain a real link hit',
     ).toBe(true);
+    // 【補足】trial: true は「実際にはクリックせず、クリック可能か（覆われていないか等）のチェックだけ行う」指定。
     await crowdedPr.click({ trial: true, position });
     await page.screenshot({
       path: testInfo.outputPath('embedded-200-crowded.png'),
@@ -550,6 +611,8 @@ test('A touch embedded host sizes dense rows by its own width @smoke', async ({
     ).toBeVisible();
     await closeMenuWithEscape(sheet);
     await expect(sheet).toHaveCount(0);
+    // 【補足】続行待ちの行。sessionMetaSlotReserved（More ボタン分の場所を確保する要素）が
+    // display: contents になり、折り返し時にメタデータが More ボタンの下に回り込めることを確認する。
     const continuationRow = sidebar
       .getByTestId('recent-sessions')
       .locator('[data-web-shell-session-title]')
@@ -629,6 +692,7 @@ test('A touch embedded host sizes dense rows by its own width @smoke', async ({
     await closeMenuWithEscape(sheet);
     await expect(sheet).toHaveCount(0);
     await expect(continuationMore).toBeFocused();
+    // 【補足】Recent は最初 5 件だけ表示し、残りは「Show N more」で展開する仕様。
     const recent = sidebar.getByTestId('recent-sessions');
     await expect(recent.locator('[data-web-shell-session-title]')).toHaveCount(
       5,
@@ -697,6 +761,8 @@ test('A touch embedded host sizes dense rows by its own width @smoke', async ({
       'embedded-loading-only-density',
     );
 
+    // 【補足】PR もゴールも無い「実行中のみ」の行は、折り返す必要が無いので nowrap のまま、
+    // アクション領域が行の上下 2px 内側に収まり、More ボタンが行の縦中央に揃うことを確認する。
     const statusOnlyTitle = recent
       .locator('[data-web-shell-session-title]')
       .filter({ hasText: 'Loading without PR or goal' });
@@ -747,6 +813,8 @@ test('A touch embedded host sizes dense rows by its own width @smoke', async ({
       1,
     );
 
+    // 【補足】ホスト幅を 280px に広げ、短いタイトル 'A' の行が本当に 1 行に収まる（各要素の縦中央の差が 1px 以下）
+    // 状態で、要素が More ボタンと重ならず、More が行の縦中央に揃うことを確認する。
     await page.getByTestId('host-shell').evaluate((host) => {
       host.style.width = '280px';
     });
@@ -820,6 +888,13 @@ test('A touch embedded host sizes dense rows by its own width @smoke', async ({
   }
 });
 
+// 【補足】ビューポート幅 240px のタッチ端末で、Recent の各行について次を検証する:
+// 1. タッチ端末ではホバーが無いので、Pin/Archive は行に直接出さず「More actions」（幅 26px）だけを常時表示する。
+// 2. 状態の異なる行（実行中・質問待ち・承認待ち・続行待ち）それぞれで、メタデータが重ならず行内に収まる。
+// 3. 折り返された状態マーカーの右端付近（More ボタンより下）をタップすると、More ではなく行本体として
+//    扱われ、そのセッションに遷移してドロワーが閉じる。タイトル右端のタップも同様。
+// 4. 最後にビューポートを 1280px に広げ、通常サイドバーでメニュー外をクリックすると、メニューが閉じ、
+//    More ボタンにフォーカスが戻らず（ポインター操作なので）、body の pointer-events が元に戻る。
 test('Recent touch rows keep actions reachable and preserve pointer focus @smoke', async ({
   browser,
 }, testInfo) => {
@@ -861,6 +936,8 @@ test('Recent touch rows keep actions reachable and preserve pointer focus @smoke
       },
       branch: { name: 'feature/density', baseBranch: 'main' },
     });
+    // 【補足】状態ごとの行の定義。statusClass は、その行に表示されるはずの状態マーカーの CSS クラス名の一部
+    // （CSS Modules でクラス名にハッシュが付くため、[class*="..."] の部分一致で探す）。
     const statusRows = [
       {
         sessionId: 'recent-running-density',
@@ -1045,6 +1122,8 @@ test('Recent touch rows keep actions reachable and preserve pointer focus @smoke
       'running and goal must not overlap in either dimension',
     ).toBe(true);
     await runningGoal.click({ trial: true });
+    // 【補足】状態ごとの行をループで検証する。sessionAttention（要対応）の行は実行中スピナーも併せて
+    // 出るのでマーカーが 2 個、それ以外は 1 個になる。
     for (const metadata of statusRows) {
       const candidateRow = recent
         .locator('[data-web-shell-session-title]')
@@ -1121,6 +1200,8 @@ test('Recent touch rows keep actions reachable and preserve pointer focus @smoke
         .boundingBox();
       if (!actionBox) throw new Error('The action layer is not laid out.');
       expect(actionBox.height).toBeCloseTo(moreBox.height, 1);
+      // 【補足】行の右端 4px 内側、かつ状態マーカーの高さ（More ボタンより下の行）の点。
+      // ここはアクション領域ではないので、タップすれば行本体のクリック（セッションを開く）になるはず。
       const point = {
         x: rowBox.x + rowBox.width - 4,
         y: statusBox.y + statusBox.height / 2,
@@ -1218,6 +1299,8 @@ test('Recent touch rows keep actions reachable and preserve pointer focus @smoke
     ).toBeEnabled();
     await closeMenuWithEscape(sheet);
     await expect(sheet).toHaveCount(0);
+    // 【補足】ビューポートを広げるとドロワーは消え、通常の常設サイドバーになる。Radix 系のメニューは
+    // 開いている間 body に pointer-events: none を設定することがあるので、閉じた後に元の値へ戻ることを確認する。
     await page.setViewportSize({ width: 1280, height: 700 });
     await expect(
       page.getByRole('dialog', { name: 'Workspace sidebar' }),

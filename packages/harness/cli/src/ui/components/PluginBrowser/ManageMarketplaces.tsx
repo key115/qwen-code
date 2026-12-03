@@ -18,6 +18,12 @@
 // プラグイン一覧のマーケットプレイスタブ。
 // 設定済みの取得元と状態を一覧にし、プラグインの件数や最終更新日時の確認、更新、削除、取得元の追加、自動更新の切り替えを提供する。
 
+// 【補足】このファイルの役割（補足）:
+// - 呼び出し元: PluginSettings.tsx の「Marketplaces」タブ（/plugins marketplace add <src> の場合は addSource が渡され追加画面から始まる）。
+// - マーケットプレイスとは、プラグインのカタログ（一覧マニフェスト）を配布する取得元（Git リポジトリ・URL・ローカルパス等）。
+// - 内部の画面状態 InternalView: list（一覧）/ details（詳細と操作）/ confirm-remove（削除の y/n 確認）/ add（追加フォーム）。
+// - 実際の更新・削除処理は core の plugin-management（updateMarketplaceForCommand など）に委譲し、
+//   CLI のコマンド版（/plugins marketplace update 等）と同じ処理を共有している。
 import type React from 'react';
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { Box, Text } from 'ink';
@@ -57,7 +63,7 @@ import {
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
-// 型
+// 型の定義
 
 type InternalView = 'list' | 'details' | 'confirm-remove' | 'add';
 
@@ -67,6 +73,7 @@ interface MarketplaceState {
   manifest: PluginMarketplace | null;
 }
 
+// 【補足】一覧の先頭に置く「+ Add marketplace...」行の識別キー。実在のマーケットプレイス名と衝突しない特殊な値にしている。
 const ADD_MARKETPLACE_KEY = '__add_marketplace__';
 const noop = () => {};
 
@@ -114,6 +121,8 @@ export function ManageMarketplaces({
     [settings.merged.blockedMarketplaces],
   );
 
+  // 【補足】アンマウント（画面破棄）を検知するフラグ。非同期処理の完了後に破棄済みの画面へ setState しないために使う。
+  // `() => () => {...}` は「cleanup 関数を返す effect 関数」で、アンマウント時だけ false にする。
   const mountedRef = useRef(true);
   useEffect(
     () => () => {
@@ -135,6 +144,9 @@ export function ManageMarketplaces({
         ([name]) => !blockedMarketplaceSet.has(name.toLowerCase()),
       );
 
+      // 【補足】Promise.allSettled は全マーケットプレイスのマニフェスト読み込みを並列に実行し、一部が失敗しても
+      // 全結果（fulfilled/rejected）を返す（Promise.all と違い 1 件の失敗で全体が失敗しない）。
+      // 失敗したものは manifest: null として「not loaded」表示になる。
       const manifests = await Promise.allSettled(
         entries.map(([name]) => getMarketplace(name)),
       );
@@ -226,6 +238,11 @@ export function ManageMarketplaces({
     [marketplaces],
   );
 
+  // 【補足】マーケットプレイスの更新（Git の取得など時間がかかる処理）。
+  // 1 秒ごとに残り時間を表示するカウントダウンを setInterval で回し、進捗メッセージが来るたびに
+  // startedAt をリセットする（進捗がある限りタイムアウトまでの残り時間を延長して表示する）。
+  // unref() は「このタイマーだけのために Node.js プロセスを終了させずに待たない」指定。
+  // finally で必ずタイマーを止める。
   const handleRefresh = useCallback(
     async (name: string) => {
       setProcessing(true);
@@ -264,6 +281,8 @@ export function ManageMarketplaces({
     [loadMarketplaces],
   );
 
+  // 【補足】マーケットプレイスの削除。core 側の removeMarketplaceForCommand は、そのマーケットプレイスから
+  // インストール済みのプラグインもアンインストールする（確認画面で件数を事前に表示している）。
   const handleRemove = useCallback(
     async (name: string) => {
       setProcessing(true);
@@ -303,6 +322,8 @@ export function ManageMarketplaces({
     [loadMarketplaces],
   );
 
+  // 【補足】選択中マーケットプレイス由来でインストール済みのプラグイン ID 一覧。詳細画面の「Installed」件数と、
+  // 削除確認画面の「これらがアンインストールされます」表示に使う。
   const selectedInstalledPluginIds = useMemo(
     () =>
       selectedMarketplace
@@ -332,6 +353,8 @@ export function ManageMarketplaces({
   // ---------------------------------------------------------------------------
   // 詳細画面のフィールド
 
+  // 【補足】詳細画面の行定義。情報行（action なし）、区切り行（label が '──' で始まる）、操作行（action あり）がある。
+  // 区切り行は上下キーの移動で飛ばされる（下の detailActionHandlers 参照）。
   interface DetailField {
     label: string;
     value: string;
@@ -469,6 +492,8 @@ export function ManageMarketplaces({
     [],
   );
 
+  // 【補足】y/n は「アクション」として定義されていない通常の文字入力なので、フォールバックハンドラー
+  // （どのアクションにも当たらなかったキーを受け取る処理）で拾う。修飾キー付きの入力は無視する。
   const confirmRemoveFallbackHandler = useCallback(
     (key: Key): boolean | void => {
       if (key.insertable && !key.ctrl && !key.alt && !key.cmd) {
@@ -527,7 +552,7 @@ export function ManageMarketplaces({
   // ---------------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------------
-  // 描画
+  // 描画の処理（view の値ごとに画面を切り替える）
 
   if (loading) {
     return (
@@ -538,7 +563,7 @@ export function ManageMarketplaces({
   }
 
   // --- Add View ---
-  // 追加画面
+  // 追加画面の表示
   if (view === 'add') {
     return (
       <AddMarketplace
@@ -600,7 +625,7 @@ export function ManageMarketplaces({
   }
 
   // --- Details View ---
-  // 詳細画面
+  // 詳細画面の表示
   if (view === 'details' && selectedMarketplace) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -663,7 +688,7 @@ export function ManageMarketplaces({
   }
 
   // --- List View ---
-  // --- 一覧表示 ---
+  // --- 一覧の表示 ---
   return (
     <Box flexDirection="column">
       <SettingsListPanel

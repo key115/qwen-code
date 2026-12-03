@@ -18,12 +18,28 @@ import { ToolNames } from './tool-names.js';
 import { Kind } from './tools.js';
 import { content, fnCall, fnResponse } from '../test-utils/model-fixtures.js';
 
+// 【補足】このファイルの役割: advisor ツール（./advisor.ts の AdvisorTool）の単体テスト。
+// advisor は「作業中のメインモデル（executor）が、別の助言用モデル（advisor）に作業状況を
+// 見せて意見をもらう」ためのツール。テストでは次の点を検証する:
+// - advisor モデルへ渡す入力（executor のシステム指示・ツール宣言・会話記録）が正しく
+//   切り出され、思考過程（thought）やバイナリ、advisor 呼び出し以降のパートが除去されること
+// - モデル解決失敗・使用回数上限・プロバイダーエラー時に例外を投げず「助言なしで続行」の結果を返すこと
+// - サブエージェント内ではそのエージェントの会話を使い、無ければ安全側（fail closed）で失敗すること
+// - ユーザー中断（AbortSignal）だけは例外として伝播すること
+// 実際の LLM 通信は runForkedAgent()（../agents/forkedAgent.ts）が行うため、これをモックして
+// 呼び出し引数（モデル名・入力 JSON など）を検査する。
+
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される変数を作るための仕組み。
+// vi.mock() はファイル先頭へ巻き上げ（hoist）られて import より前に実行されるため、
+// 通常の const ではファクトリ内から参照できない。
 const mockRunForkedAgent = vi.hoisted(() => vi.fn());
 
+// 【補足】runForkedAgent を差し替え、実際のモデル問い合わせを発生させない。
 vi.mock('../agents/forkedAgent.js', () => ({
   runForkedAgent: mockRunForkedAgent,
 }));
 
+// 【補足】advisor の返答例（構造化レビュー形式）。既定のモック戻り値として使う。
 const review = {
   verdict: 'The approach is sound.',
   risks: 'Retries are not covered.',
@@ -32,6 +48,7 @@ const review = {
 };
 
 // A runForkedAgent result from the advisor model.
+// advisor モデルから返ってきた runForkedAgent の結果オブジェクトを作るヘルパー。
 function forked(
   text: string,
   jsonResult: unknown,
@@ -40,6 +57,14 @@ function forked(
   return { text, jsonResult, usage, model: 'advisor-model' };
 }
 
+// 【補足】AdvisorTool が参照する Config のメソッドだけを持つ偽オブジェクトを作る。
+// - history: executor の会話履歴。省略時は「ユーザー依頼 → read_file 呼び出し → 結果 →
+//   モデル応答（テキスト・思考・画像・advisor 呼び出し・呼び出し後テキスト）」の既定履歴を使う。
+//   既定履歴は sanitize の各ケース（思考除去・バイナリ省略・呼び出し後の切り捨て）を一度に確認できる形。
+// - dispatchedInstruction: 指定すると getDispatchedGenerationConfig()（直近で実際に送った設定）を
+//   生やす。スプレッド `...(cond && {...})` は条件が真のときだけプロパティを追加する TS/JS の定番表現。
+// `as unknown as Config` は必要なメソッドだけの部分オブジェクトを Config 型として扱うためのキャスト
+// （Java の強制キャストに近く、型チェックを意図的に回避している）。
 function makeConfig(
   history?: Content[],
   dispatchedInstruction?: string,
@@ -94,10 +119,13 @@ function makeConfig(
   } as unknown as Config;
 }
 
+// 【補足】ツールを生成 → build({})（パラメータ検証して呼び出しオブジェクトを作る）→ execute() まで
+// 一気に行うショートカット。
 const run = (config = makeConfig()) =>
   new AdvisorTool(config).build({}).execute(new AbortController().signal);
 
 // The JSON user message of the first runForkedAgent call.
+// 最初の runForkedAgent 呼び出しに渡されたユーザーメッセージ（JSON 文字列）をパースして返す。
 const forkedInput = () =>
   JSON.parse(mockRunForkedAgent.mock.calls[0][0].userMessage) as Record<
     string,
@@ -105,11 +133,16 @@ const forkedInput = () =>
   >;
 
 describe('AdvisorTool', () => {
+  // 【補足】各テスト前にモックの呼び出し記録を消し、既定では「正常な助言が返る」状態にする。
   beforeEach(() => {
     vi.clearAllMocks();
     mockRunForkedAgent.mockResolvedValue(forked(review.recommendation, review));
   });
 
+  // 【補足】advisor モデル設定は "セレクタ\0エンドポイント" 形式（NUL 文字区切り）でエンドポイントを
+  // 持てる。モデル名の解決後もエンドポイント部（空文字含む）がそのまま runForkedAgent に渡ること、
+  // UI 表示（getDescription）にはセレクタ部だけが出ることを確認する。
+  // エンドポイントが落ちると、ユーザーが選んだ接続先ではなく別の接続先へ問い合わせてしまう。
   it.each(['https://advisor.example/v1', ''])(
     'forwards the selected registry endpoint %s',
     async (endpoint) => {
@@ -127,6 +160,9 @@ describe('AdvisorTool', () => {
     },
   );
 
+  // 【補足】advisor は遅延ツール（shouldDefer）なので、モデルは `tool_call` ツール経由
+  // （args.name = 'Advisor'）で呼ぶことがある。その形式でも呼び出し位置を見つけ、
+  // それより前のパートだけを会話記録として渡す（大文字の 'Advisor' でも一致すること）ことを確認する。
   it('takes the transcript before a deferred Advisor invocation', async () => {
     const result = await run(
       makeConfig([
@@ -146,6 +182,8 @@ describe('AdvisorTool', () => {
     ]);
   });
 
+  // 【補足】一時的に別モデル/別指示で送信した直後は、現在の設定ではなく「実際に送った設定」
+  // （getDispatchedGenerationConfig）のシステム指示を advisor に見せることを確認する。
   it('reports the dispatched executor instruction after a temporary model request', async () => {
     await run(makeConfig(undefined, 'temporary model instruction'));
     expect(forkedInput()['executorSystemInstruction']).toBe(
@@ -153,6 +191,9 @@ describe('AdvisorTool', () => {
     );
   });
 
+  // 【補足】ツールの「契約」を検証: 名前、種別 Kind.Think（ファイル変更などをしない思考補助系）、
+  // パラメータなし（additionalProperties: false で余計な引数は検証エラー）、
+  // 既定権限が 'allow'（ユーザー確認なしで実行可）であること。
   it('declares an empty, no-permission tool contract', async () => {
     const tool = new AdvisorTool(makeConfig());
 
@@ -167,6 +208,15 @@ describe('AdvisorTool', () => {
     expect(() => tool.build({ extra: true } as never)).toThrow();
   });
 
+  // 【補足】正常系の中心となるテスト。次をまとめて確認する:
+  // 1. 実行中の subagentNameContext が 'advisor'（ログ/テレメトリ上の呼び出し元名）になっている
+  // 2. runForkedAgent に設定モデル・中断シグナル・フォールバック無効・advisor 専用システム指示・
+  //    空履歴（親会話のキャッシュを共有しない）が渡る
+  // 3. 入力 JSON に executor のシステム指示・ツール宣言・会話記録が入り、会話記録からは
+  //    思考過程・advisor 呼び出し以降のテキスト・advisor 呼び出し自体が除かれ、画像は
+  //    '<binary omitted>' に置換される
+  // 4. 結果は UI 用の advisor_advice 表示を持ち、モデル向け本文に「助言は権限付与ではない」旨が付く
+  // 5. 構造化出力（jsonSchema）は要求しない（自由形式の助言を受け取る）
   it('uses the configured model with full sanitized evidence and no tools', async () => {
     let source: string | undefined;
     mockRunForkedAgent.mockImplementationOnce(async () => {
@@ -223,6 +273,9 @@ describe('AdvisorTool', () => {
     expect(mockRunForkedAgent.mock.calls[0][0].jsonSchema).toBeUndefined();
   });
 
+  // 【補足】advisor 側の失敗（プロバイダーエラー、空白だけの返答）でも例外を投げず、
+  // error 付きの結果と「Continue the task（助言なしで続行せよ）」をモデルに返すことを確認する。
+  // 例外にすると executor のターン全体が止まってしまうため。
   it('returns provider and empty-response failures to the executor without throwing', async () => {
     mockRunForkedAgent.mockRejectedValueOnce(new Error('provider unavailable'));
     const tool = new AdvisorTool(makeConfig());
@@ -242,6 +295,9 @@ describe('AdvisorTool', () => {
     expect(schemaFailure.error?.message).toContain('no readable guidance');
   });
 
+  // 【補足】'fast' は「高速モデル」を指す別名だが、makeConfig の getFastModel() は undefined を返すため
+  // 解決できない。その場合に executor のモデルへ黙って切り替えず（自分自身に助言を求める形になり無意味）、
+  // 問い合わせ自体を行わずにエラー結果を返すことを確認する。
   it('does not fall back to the executor when the Advisor model no longer resolves', async () => {
     const config = {
       ...makeConfig(),
@@ -254,6 +310,7 @@ describe('AdvisorTool', () => {
     expect(result.error?.message).toBe('Advisor model is no longer available.');
   });
 
+  // 【補足】jsonResult（構造化レビュー）が無い Markdown の自由形式テキストでも、そのまま助言として扱うこと。
   it('keeps free-form advice without requiring review fields', async () => {
     const advice =
       '## Next step\nInspect the failing request, then revise the hypothesis.';
@@ -272,6 +329,8 @@ describe('AdvisorTool', () => {
     });
   });
 
+  // 【補足】セッション内の使用回数上限（tryConsumeAdvisorUse() が false）に達したら、
+  // モデルへ問い合わせずに上限到達のメッセージを返すこと（コスト暴走の防止）。
   it('returns the usage limit without issuing another request', async () => {
     const config = makeConfig();
     config.tryConsumeAdvisorUse = () => false;
@@ -283,6 +342,12 @@ describe('AdvisorTool', () => {
     expect(mockRunForkedAgent).not.toHaveBeenCalled();
   });
 
+  // 【補足】サブエージェント内から呼ばれた場合の挙動。
+  // runWithAgentContext / runWithAgentChat は AsyncLocalStorage（非同期処理をまたいで値を引き継ぐ
+  // Node.js の仕組み。Java の ThreadLocal に近い）に「現在のエージェント ID と会話」を設定する。
+  // 前半: 子エージェントの会話（child-only evidence）が使われ、メイン会話（fix the bug）は送られないこと。
+  // 後半: エージェント ID はあるのに会話が無い場合、メイン会話で代用せずエラーにすること
+  //       （fail closed: 誤って別エージェントの会話を外部モデルへ送らないための安全側の設計）。
   it('uses the active subagent conversation and fails closed without it', async () => {
     const config = makeConfig();
     const child = makeConfig([
@@ -314,6 +379,8 @@ describe('AdvisorTool', () => {
     expect(mockRunForkedAgent).not.toHaveBeenCalled();
   });
 
+  // 【補足】問い合わせ中にユーザーが中断（AbortController.abort）した場合は、エラー結果に変換せず
+  // 例外をそのまま再送出すること。これによりツール呼び出しが「失敗」ではなく「キャンセル」として扱われる。
   it('propagates cancellation', async () => {
     const controller = new AbortController();
     const abortError = new Error('cancelled');

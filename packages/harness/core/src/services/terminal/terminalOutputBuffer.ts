@@ -5,19 +5,36 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: PTY 端末セッションの生の出力（ANSI エスケープを含む文字列）を、
+// メモリ上限付きで保持するバッファ。長時間動くプロセスの出力を無制限に溜めるとメモリを圧迫するため、
+// 「先頭（head）」と「末尾（tail）」だけを残し、中間は捨てて省略文字数だけ数える。
+// 呼び出し元: packages/harness/core/src/services/pty/ptySessionService.ts
+// （PTY からのデータを append()、状態取得時に raw_tail として tailText() を返す）。
+
+// 【補足】先頭と末尾を残すリングバッファ風の出力バッファ。
+// 例: maxChars=10 なら head に最初の 5 文字、tail に最新の 5 文字を保持し、
+// 間の文字は omittedChars に数だけ記録して「[... N characters omitted ...]」と表示する。
 export class TerminalOutputBuffer {
   private readonly headBudget: number;
   private readonly tailBudget: number;
   private head = '';
+  // 【補足】末尾はチャンク（受信単位）の配列で持ち、毎回の文字列連結コストを避けている。
   private tailChunks: string[] = [];
   private tailLength = 0;
   private omittedChars = 0;
 
+  // 【補足】既定の上限は 1M 文字。その半分を head、残りを tail の予算に割り当てる。
   constructor(private readonly maxChars = 1024 * 1024) {
     this.headBudget = Math.floor(maxChars / 2);
     this.tailBudget = maxChars - this.headBudget;
   }
 
+  // 【補足】出力チャンクを追加する。
+  //  1. head に空きがあれば、入る分だけ head に入れ、残りを tail 側へ回す
+  //  2. tail にチャンクを積む
+  //  3. tail が予算を超えたら、古いチャンクから捨てる（一部だけはみ出す場合は先頭を切り詰める）
+  //     捨てた文字数は omittedChars に加算
+  // maxChars <= 0 の場合は何も保持せず、全文字を省略扱いにする。
   append(chunk: string): void {
     if (!chunk) return;
     if (this.maxChars <= 0) {
@@ -54,6 +71,9 @@ export class TerminalOutputBuffer {
     }
   }
 
+  // 【補足】出力の最後の部分を最大 maxChars 文字（既定 12000）で返す。モデルに返す raw_tail 用。
+  // - tail だけで足りれば tail の末尾 maxChars 文字
+  // - 足りなければ「head の末尾 + 省略マーカー + tail」で埋める（マーカーすら入らなければマーカーの末尾だけ）
   tailText(maxChars = 12000): string {
     if (this.tailLength >= maxChars) {
       return this.sliceTailFromEnd(maxChars);
@@ -72,6 +92,7 @@ export class TerminalOutputBuffer {
     return headPart + marker + tailStr;
   }
 
+  // 【補足】保持している全体（head + 省略マーカー + tail）を返す。省略が無ければマーカーは付けない。
   toString(): string {
     const tail = this.materializeTail();
     if (this.omittedChars <= 0) {
@@ -80,6 +101,8 @@ export class TerminalOutputBuffer {
     return this.head + this.omittedMarker() + tail;
   }
 
+  // 【補足】tail のチャンク配列を 1 つの文字列に結合して返す。結合結果を配列に書き戻して
+  // キャッシュし、次回以降の再結合を避ける（遅延結合）。
   private materializeTail(): string {
     if (this.tailChunks.length === 0) return '';
     if (this.tailChunks.length === 1) return this.tailChunks[0];
@@ -93,6 +116,7 @@ export class TerminalOutputBuffer {
     return tail.slice(tail.length - maxChars);
   }
 
+  // 【補足】省略された文字数を示すマーカー文字列（省略が無ければ空文字）。
   private omittedMarker(): string {
     if (this.omittedChars <= 0) return '';
     return `\n[... ${this.omittedChars} characters omitted ...]\n`;

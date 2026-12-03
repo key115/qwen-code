@@ -19,6 +19,16 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+// 【補足】このファイルの役割: ClientFilesRelayStore（クライアント側ファイルシステムを Runtime/Harness から
+// JSON-RPC で読み書きする「クライアントファイル中継」の永続化）の単体テスト。H2 インメモリ DB を使う。
+// 主な検証観点:
+// - 登録（binding）: トークンはハッシュだけを保存し、再登録のたびに世代（generation）が +1 される。
+// - 要求キュー（request）: 投入順の取得、重複 ID の拒否、応答（answer）/失敗（fail）は QUEUED の行にだけ効く。
+// - フェンシング（fencing）: 古い世代・別の接続 ID・期限切れからの遅れた操作で状態を壊さない。
+// - 補償（restore）: 登録が途中で失敗したとき、前の接続の世代へ安全に巻き戻す。
+// - 定期掃除: 期限切れ要求の EXPIRED 化、古い確定済み行の削除、期限切れ接続のクローズ。
+// 実際の呼び出し元は control-plane の ClientFilesRelayService。
+// 実 MySQL での同時登録デッドロックは ClientFilesRelayRegistrationMySqlIT が別途検証する。
 class ClientFilesRelayStoreTest {
     private JdbcTemplate jdbc;
     private ClientFilesRelayStore store;
@@ -39,6 +49,8 @@ class ClientFilesRelayStoreTest {
         tenant = UUID.randomUUID().toString();
     }
 
+    // 【補足】register の引数は (tenant, session, actor, 種別, トークンのハッシュ, 有効期限, 現在時刻, 接続 ID)。
+    // 時刻はテストで制御しやすいよう long のミリ秒値を直接渡している。
     @Test
     void registerPersistsOnlyTheTokenDigestAndFindReadsItBack() {
         String tokenHash = "a".repeat(64);
@@ -51,6 +63,7 @@ class ClientFilesRelayStoreTest {
                 .isEqualTo(tokenHash);
     }
 
+    // 【補足】テナントが分からない経路（クライアントからの接続でセッション ID しか無い場合など）向けの検索。【推測】
     @Test
     void findBySessionResolvesTheBindingWithoutTheTenant() {
         Binding binding = tx(() -> store.register(tenant, session, actor, "local-files",
@@ -59,6 +72,8 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.findBySession("missing"))).isNull();
     }
 
+    // 【補足】8 本の仮想スレッドが同時に再登録しても、世代番号が重複せず（全員違う値）、最終世代が 8 になること。
+    // セッション行のロックで登録が直列化されていることの確認（MySQL 版は *MySqlIT 側）。
     @Test
     void concurrentRegistrationsAdvanceGenerationsWithoutLostUpdates() throws Exception {
         int threads = 8;
@@ -89,6 +104,7 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.find(tenant, session)).generation()).isEqualTo(threads);
     }
 
+    // 【補足】再登録は同じ 1 行を更新する（行は増えない）。作成時刻は最初のまま、更新時刻・actor・トークンは新しい値。
     @Test
     void reRegisterAdvancesTheGenerationAndKeepsCreationTime() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
@@ -101,6 +117,8 @@ class ClientFilesRelayStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_client_files_binding", Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】close(tenant, session, 世代, 時刻): 古い世代 1 からの close は無視され（接続は有効のまま）、
+    // 現行世代 2 なら閉じられる。2 回目の close は false（既に閉じている）。
     @Test
     void closeFencesStaleGenerationsAndIsIdempotentOnlyForTheOwner() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
@@ -112,6 +130,8 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.find(tenant, session)).state()).isEqualTo(ClientFilesModels.STATE_CLOSED);
     }
 
+    // 【補足】要求は投入順に取り出され、同じ世代で同じ request_id を再投入すると一意制約違反
+    // （DuplicateKeyException）になる。
     @Test
     void enqueueOrdersRequestsAndRejectsDuplicateIdentities() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
@@ -124,6 +144,8 @@ class ClientFilesRelayStoreTest {
                 .isInstanceOf(DuplicateKeyException.class);
     }
 
+    // 【補足】応答（answer）と失敗（fail）はキュー上の要求を 1 回だけ確定させる。確定済みへの 2 回目の answer は
+    // false で、最初の応答内容が残る。
     @Test
     void answerAndFailOnlyConsumeQueuedRequests() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
@@ -139,6 +161,9 @@ class ClientFilesRelayStoreTest {
                 String.class)).isEqualTo(ClientFilesModels.ERROR_OFFLINE);
     }
 
+    // 【補足】同じ request_id "0" がテナント違い・セッション違い・世代違いで存在しても、確定操作は
+    // (tenant, session, 世代, request_id) が一致する 1 行にしか効かないこと。さらに StoreLockTrace で実際の
+    // UPDATE 文を観測し、すべてのキー列と期限・接続 ID・接続状態の条件が WHERE 句に含まれることも確認する。
     @Test
     void settlementKeysIsolateRepeatedIdsAcrossTenantsSessionsAndGenerations() {
         for (String[] scope : List.of(new String[] {tenant, session}, new String[] {"other-tenant", session},
@@ -166,6 +191,9 @@ class ClientFilesRelayStoreTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"session_id", "binding_generation", "request_id"})
+    // 【補足】要求行の session_id / binding_generation / request_id のどれかを DB 上で直接書き換えて
+    // 「キーの不整合」を作り、その状態では answer/fail のどちらも行を確定させないことを確認する。
+    // 正規化した主キーと、元の要求の識別情報の両方が一致しなければならない、という二重チェックの検証。
     void settlementRequiresBothCanonicalKeyAndOriginalRequestIdentity(String corruption) {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
         tx(() -> store.register(tenant, "other-session", actor, "local-files", "b".repeat(64), 9_000L, 1_000L, "conn"));
@@ -182,6 +210,8 @@ class ClientFilesRelayStoreTest {
                 .isEqualTo(ClientFilesModels.REQUEST_QUEUED);
     }
 
+    // 【補足】failQueued（接続切断時に、その世代の未処理要求をまとめて失敗させる）は指定した世代 1 の要求だけを
+    // 対象にし、新しい世代 2 の要求は残す。
     @Test
     void failQueuedTearsDownOnlyTheOwnedGeneration() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
@@ -192,6 +222,8 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.queuedCount(tenant, session, 2L, 3_000L))).isEqualTo(1);
     }
 
+    // 【補足】expireBefore(時刻, 上限件数): 期限切れかつ QUEUED の要求だけを EXPIRED にし、1 回あたりの件数を
+    // 上限で抑える（大量行を 1 トランザクションで更新しないため）。応答済みの req-3 は対象外。
     @Test
     void expireBeforeSweepsOnlyOverdueQueuedRequestsBoundedByLimit() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
@@ -206,6 +238,7 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.queuedCount(tenant, session, 1L, 2_000L))).isZero();
     }
 
+    // 【補足】掃除処理がまだ走っていなくても、期限切れの要求はキューの件数（上限判定に使う）に数えない。
     @Test
     void queuedCountExcludesExpiredButUnwalkedRows() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
@@ -217,6 +250,7 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.queuedCount(tenant, session, 1L, 1_000L))).isEqualTo(1);
     }
 
+    // 【補足】期限切れの有効な接続だけを閉じ、閉じた接続を返す（呼び出し側が後始末に使う）。
     @Test
     void closeExpiredBindingsClosesOnlyOverdueActiveBindings() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 5_000L, 1_000L, "conn"));
@@ -232,6 +266,7 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.closeExpiredBindings(10_000L, 10))).isEmpty();
     }
 
+    // 【補足】保持期間を過ぎた確定済み（応答済み・失敗）の要求行だけを物理削除し、新しい行と未処理の行は残す。
     @Test
     void deleteSettledBeforeDropsOnlyOldSettledRows() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
@@ -254,6 +289,7 @@ class ClientFilesRelayStoreTest {
                 Integer.class)).isEqualTo(1);
     }
 
+    // 【補足】要求のキーに世代を含めているので、再登録後に同じ JSON-RPC ID が再利用されても衝突しない。
     @Test
     void requestKeyIsGenerationScopedSoRestartedIdsDoNotCollide() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
@@ -271,6 +307,7 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.request(tenant, session, 1L, "0")).payloadJson()).isEqualTo("{\"gen\":1}");
     }
 
+    // 【補足】マルチテナント分離: 別テナントが同じセッション ID を使っていても、検索・クローズは互いに影響しない。
     @Test
     void tenantsSharingASessionIdStayIsolated() {
         String otherTenant = UUID.randomUUID().toString();
@@ -282,6 +319,7 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.find(otherTenant, session)).active()).isTrue();
     }
 
+    // 【補足】期限切れの要求は、配送（queued）にも確定（answer/fail）にも使われない。
     @Test
     void expiredRequestsAreNeitherDeliveredNorSettled() {
         tx(() -> store.register(tenant, session, actor, "local-files", "a".repeat(64), 9_000L, 1_000L, "conn"));
@@ -298,6 +336,8 @@ class ClientFilesRelayStoreTest {
                 String.class)).isEqualTo(ClientFilesModels.REQUEST_QUEUED);
     }
 
+    // 【補足】restore(tenant, session, 失敗した世代, 戻し先の Binding, 時刻) は登録失敗時の補償処理。
+    // 現在の世代が「失敗した世代」と一致するときだけ巻き戻し、2 回目以降は何もしない（冪等かつフェンス付き）。
     @Test
     void restoreIsFencedAndRewindsToTheConnectedGeneration() {
         Binding first = tx(() -> store.register(tenant, session, actor, "local-files",
@@ -330,6 +370,8 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.find(tenant, session)).generation()).isEqualTo(first.generation());
     }
 
+    // 【補足】補償が遅れて届く間に「登録解除」や「さらに新しい登録」がコミットされていた場合、
+    // 補償はそれらを打ち消してはならない。
     @Test
     void restoreDoesNotReopenARevokedBindingOrClobberANewerRegistration() {
         Binding first = tx(() -> store.register(tenant, session, actor, "local-files",
@@ -352,6 +394,8 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.find(tenant, session)).tokenHash()).isEqualTo("c".repeat(64));
     }
 
+    // 【補足】registerCapturingPrevious は「新しい登録」と「それによって置き換えた直前の登録」を同じロックの中で
+    // 取得して返す。補償処理の戻し先として正しい（実際に置き換えた）Binding を得るために必要。
     @Test
     void registerCapturingPreviousReturnsTheAtomicallyReplacedBinding() {
         ClientFilesModels.RegisterOutcome first = tx(() -> store.registerCapturingPrevious(
@@ -375,6 +419,8 @@ class ClientFilesRelayStoreTest {
                 .isEqualTo(second.binding().generation());
     }
 
+    // 【補足】補償後に同じ世代番号が再割り当てされるケース。世代番号だけでは古い接続 conn-b と新しい接続 conn-c を
+    // 区別できないので、確定操作は接続 ID でもフェンスする必要がある。
     @Test
     void settlementIsFencedOnTheConnectionIdentityAcrossGenerationReuse() {
         tx(() -> store.register(tenant, session, actor, "local-files",
@@ -407,6 +453,8 @@ class ClientFilesRelayStoreTest {
                 .responseJson()).isEqualTo("{\"new\":true}");
     }
 
+    // 【補足】各ストア操作を 1 トランザクションで実行するヘルパー（本番ではサービス層の @Transactional に相当）。
+    // 戻り値あり（Supplier）と戻り値なし（Runnable）のオーバーロードがある。
     private <T> T tx(Supplier<T> work) {
         return transactions.execute(status -> work.get());
     }

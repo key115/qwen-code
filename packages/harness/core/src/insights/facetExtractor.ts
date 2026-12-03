@@ -18,9 +18,20 @@ import { readCache, writeCache, isCacheFresh } from './cache.js';
 import type { SessionMeta, SessionFacets } from './types.js';
 import { runLogger } from '../utils/runLogger.js';
 
+// 【補足】このファイルの役割: /insights パイプラインの Phase 2「ファセット抽出」。
+// 1 セッション分のユーザー発言（先頭 10 件・合計 4000 文字まで）を LLM に渡し、
+// 話題・言語・意図・感情・複雑度などを JSON Schema に沿った構造化データ（SessionFacets）として返させる。
+// pipeline.ts の generateInsights() から、セッションごとに並列で呼ばれる。
+// 結果は cache.ts の facets キャッシュに保存し、トランスクリプトが更新されない限り LLM を再度呼ばない。
+
+// 【補足】LLM に送る量の上限。トークン消費とレイテンシを抑えるため、
+// 会話の冒頭（＝何をしたかったセッションかが最も表れる部分）だけを使う。
 const MAX_MESSAGES_FOR_EXTRACTION = 10;
 const MAX_CONTENT_LENGTH = 4000;
 
+// 【補足】LLM に返させる JSON の形を定める JSON Schema。modelRequest.ts の generateInsight() が
+// システムプロンプトに埋め込み、さらに応答の検証（SchemaValidator）にも使う。
+// 形が合わない応答は再試行の対象になる。`Record<string, unknown>` は Java の Map<String, Object> 相当。
 const FACETS_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
@@ -68,6 +79,8 @@ const FACETS_SCHEMA: Record<string, unknown> = {
   ],
 };
 
+// 【補足】ファセット抽出用のシステムプロンプト（LLM への指示文）。リストを短く保つこと、
+// 言語名・トピックを小文字に正規化すること、口調から感情を、作業内容から複雑度を判定することを指示している。
 const SYSTEM_PROMPT = `You are an expert at analyzing coding conversations. Given the following user messages from a coding assistant session, extract structured semantic facets.
 
 Rules:
@@ -81,6 +94,14 @@ Rules:
 /**
  * Extracts semantic facets from a session using AI.
  * Results are cached per session ID; cache is invalidated when the transcript file changes.
+ *
+ * 日本語
+ * AI を使って 1 セッションから意味的ファセットを抽出する。
+ * 結果はセッション ID ごとにキャッシュされ、トランスクリプトファイルが変わるとキャッシュは無効になる。
+ *
+ * 【補足】この関数は例外を投げない設計: 内容が空なら既定値（キャッシュにも保存）、
+ * LLM 呼び出しが失敗したら既定値（こちらはキャッシュしない＝次回再試行される）を返す。
+ * これにより pipeline.ts の Promise.all が 1 件の失敗で全体失敗にならない。
  */
 export async function extractFacets(
   session: SessionMeta,
@@ -90,6 +111,7 @@ export async function extractFacets(
   const cacheKey = session.id;
 
   // Check cache
+  // キャッシュを確認する
   const cacheFresh = await isCacheFresh(
     'facets',
     cacheKey,
@@ -103,9 +125,11 @@ export async function extractFacets(
   }
 
   // Cache miss — load transcript content
+  // キャッシュミス — トランスクリプトの内容を読み込む
   const content = await loadSessionContent(session.filePath);
   if (!content) {
     // Return default facets for empty sessions
+    // 空のセッションには既定のファセットを返す
     const defaultFacets: SessionFacets = {
       sessionId: session.id,
       topics: [],
@@ -134,6 +158,8 @@ export async function extractFacets(
       promptId: 'insights-extract-facets',
     });
 
+    // 【補足】LLM の出力（unknown 型）を、下の as* 関数で型安全に SessionFacets へ変換する。
+    // スキーマ検証済みでも、想定外の値が来た場合に備えて既定値へフォールバックする。
     const facets: SessionFacets = {
       sessionId: session.id,
       topics: asStringArray(result['topics']),
@@ -152,6 +178,7 @@ export async function extractFacets(
     );
 
     // Return default facets on failure rather than breaking the pipeline
+    // 失敗時はパイプライン全体を止めず、既定のファセットを返す
     const fallbackFacets: SessionFacets = {
       sessionId: session.id,
       topics: [],
@@ -165,6 +192,10 @@ export async function extractFacets(
   }
 }
 
+// 【補足】LLM に渡す本文を作る。ユーザー発言のうち UI 非表示のものと圧縮要約を除き、
+// 先頭 MAX_MESSAGES_FOR_EXTRACTION 件を、合計 MAX_CONTENT_LENGTH 文字に収まるよう切り詰めて
+// '---' 区切りで連結する。有効なテキストが無ければ null。
+// `(m): m is UserMessage => ...` は型述語（type predicate）で、filter 後の配列型を UserMessage[] に絞り込む。
 async function loadSessionContent(filePath: string): Promise<string | null> {
   try {
     const loadResult = await new TranscriptRepository().resolveSession(
@@ -201,6 +232,8 @@ async function loadSessionContent(filePath: string): Promise<string | null> {
   }
 }
 
+// 【補足】以下の as* 関数は、LLM の応答（unknown）を検証しつつ目的の型に変換するヘルパー。
+// 不正な値なら空配列・'neutral'・'low' などの安全な既定値に置き換える。
 function asStringArray(value: unknown): string[] {
   if (Array.isArray(value)) {
     return value.filter((item): item is string => typeof item === 'string');

@@ -8,6 +8,12 @@ import type {
   TrajectoryLifecycleProjection,
 } from './project-trajectory-lifecycle';
 
+// 【補足】このファイルの役割: project-trajectory-lifecycle.ts で統合したライフサイクル情報を、
+// 「最近の実行（executions）」一覧の表示用の行（TrajectoryExecutionRow）に変換する。
+// - components/artifacts/TrajectoryPanel.tsx / TrajectoryExecutions.tsx / TrajectoryDetail.tsx が利用。
+// 【補足】一覧の 1 行。name はリクエストならモデル名、ツールならツール名。status:
+// 'conflict' = 同じ実行について矛盾する情報がある、'interrupted' / 'not_started' = 中断・未開始など。
+// historyRowKey は対応するトラジェクトリ表の行（「履歴の記録を表示」で移動するため）。
 export interface TrajectoryExecutionRow {
   key: string;
   entry: TrajectoryLifecycleEntry;
@@ -27,6 +33,13 @@ export interface TrajectoryExecutionRow {
   historyRowKey?: string;
 }
 
+// 【補足】変換手順:
+//   1. 表示中のセッション以外のエントリは除外する（identity が無ければ空）。
+//   2. ステータスを決める: 矛盾あり → 'conflict'、終了済み → ツールは executionStatus / リクエストは outcome、
+//      実行中かつライブ受信中 → 'running'、それ以外 → 'unknown'。
+//   3. 終了済みなら所要時間を設定（未開始のツールは無し）。
+//   4. 並び順: 実行中を先頭に、次に終了（無ければ開始）時刻の新しい順、同点はキー順。
+//   5. リクエストとツールそれぞれ最大 256 件だけ残し、残りは omitted として数を返す。
 export function projectTrajectoryExecutions(
   lifecycle: TrajectoryLifecycleProjection,
   identity?: { sessionId: string; scope?: string },

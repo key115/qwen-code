@@ -8,6 +8,17 @@ use std::sync::Arc;
 
 use super::ToolState;
 
+// 【補足】このファイルの役割: MCP ツール `type_text_chars` の macOS 実装。
+// 文字を 1 文字ずつ、指定した間隔（delay_ms）を空けて対象プロセスへキー入力として送る。
+// 速すぎる入力を取りこぼすアプリ向けで、それ以外は type_text と同じ CGEvent 方式
+// （フォーカスを奪わずに対象 pid へ直接イベントを送る）を使う。
+// tools/mod.rs の build_registry ではツール一覧に登録されず、mcp-server 側の
+// ToolRegistry::invoke が `type_text_chars` を type_text の非推奨エイリアスとして解決する。
+// 実際のキー送信は input/keyboard.rs の type_text_with_delay() が行う。
+
+// 【補足】ツール本体。`_state` は現状使っていないが、他ツールと同じコンストラクタ形
+// （ToolState の共有参照 Arc を受け取る）に揃えるため保持している【推測】。
+// Arc は Java でいう「参照カウント付きの共有ポインタ」で、複数スレッドから安全に共有できる。
 pub struct TypeTextCharsTool {
     _state: Arc<ToolState>,
 }
@@ -18,6 +29,9 @@ impl TypeTextCharsTool {
     }
 }
 
+// 【補足】ツール定義（名前・説明・入力 JSON Schema）は一度だけ生成して使い回す。
+// OnceLock は Java の遅延初期化シングルトン（double-checked locking）に相当する。
+// description や input_schema は LLM に提示される文字列なので、変更すると AI の振る舞いが変わる。
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn def() -> &'static ToolDef {
@@ -54,6 +68,13 @@ impl Tool for TypeTextCharsTool {
         def()
     }
 
+    // 【補足】ツール呼び出しの処理手順:
+    // 1. 引数（pid, text, delay_ms, 要素指定）を取り出して検証する。
+    // 2. element_token / element_index から対象ウィンドウと要素を解決する。
+    // 3. 要素を retain（参照保持）し、バックグラウンド入力ゲートで配送先を確認する。
+    // 4. 必要なら要素へ AX フォーカスを移し、1 文字ずつキーイベントを送る。
+    // 引数エラーは `match ... Err(e) => return e` で早期 return する（Java の例外の代わりに
+    // Result 型でエラーを返す Rust の流儀）。
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         let pid = match args.require_i32("pid") {
@@ -87,6 +108,9 @@ impl Tool for TypeTextCharsTool {
             Ok(r) => r,
             Err(e) => return e,
         };
+        // 【補足】resolved は列挙型（enum）で、要素指定なし（None）か、
+        // 特定ウィンドウの要素（Element）のどちらか。下の match で
+        // (要素インデックス, ウィンドウID) の組に変換する。Java の switch + instanceof に近い。
         let element_cache = crate::ax::cache::BoundElementCache::from_resolved(&resolved);
         let (element_index, window_id) = match resolved {
             cua_driver_core::element_token::ResolvedElement::None => (None, window_id_arg),
@@ -158,6 +182,9 @@ impl Tool for TypeTextCharsTool {
         }
         drop(element_guard);
 
+        // 【補足】キー送信は同期的にスレッドを sleep するため、非同期ランタイム（tokio）の
+        // ワーカーを塞がないよう spawn_blocking で別スレッドに逃がす。
+        // 結果は二重の Result: 外側がタスク実行自体の失敗（panic 等）、内側が入力処理の失敗。
         let text_len = text.chars().count();
         let result = tokio::task::spawn_blocking(move || {
             crate::input::keyboard::type_text_with_delay(pid, &text, delay_ms)
